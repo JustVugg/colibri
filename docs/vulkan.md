@@ -2684,6 +2684,14 @@ lock were the ramp, not the shaders. An idle CUDA context beside the Vulkan proc
 not lift the clock, nor does the frame structure (one frame a forward is worse: the host
 records 5 ms before the device starts).
 
+`COLI_VK_KEEPALIVE=1` keeps the card from idling: a thread submits `shaders/vk_idle.spv` (one
+invocation spinning `COLI_VK_KEEPALIVE_N` rounds of an integer recurrence, 400000 by default,
+about 5 ms) again and again on a queue of a compute-capable family other than the chain's
+(`COLI_VK_KEEPALIVE_FAM=n` chooses; a spare queue of the chain's own family time-slices with
+it and halves the decode). The ramp is shorter and the clock stays up in the waits: on the
+3070 +5 % over 200 tokens (52 to 55 tok/s), +2 to 3 % over 600 (63 to 64.5; with the hybrid
+steps 67.7), for 10 to 15 W more. Off by default; the run's lines say what it did.
+
 A round trip of the two timelines measured 7 us on the card. The host pool is cached
 system RAM (it was write-combined, which made the CPU's reads 25 times slower; the
 device reads both at the same speed). A prompt chunk keeps the full table and reads the
