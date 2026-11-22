@@ -624,6 +624,7 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
             const int first = tail && i > m->ptail_after && tf > s0 ? tf : s0;
             if (first >= se) continue;
             double ta = now_s();
+            PH_START;
             XT(stream_prefetch)(i, se - first);
             for (int c0 = first; ok && c0 < se; c0 += rows) {
                 if (coli_prompt_break()) { stopped = 1; break; }
@@ -632,21 +633,27 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
                 v41u_chunk_tables(ch, m, start, pb, nr, f.csB, cs_, wl);   /* the RoPE rows (the list's window half is up) */
                 ok = cc_begin() && cc_write(ch->cs, 0, cs_, (size_t)(f.csB + (nr + ch->rmax - 1) * rd) * sizeof(float)) &&
                      cc_copy(ch->xs, 0, ch->lw_xs, (size_t)lc * HD, (size_t)nr * HD) && cc_copy(ch->hpf, 0, ch->lw_hp, (size_t)lc * hr, (size_t)nr * hr);
+                PH_MARK(PH_OTHER);
                 if (ok && l->engram_index >= 0) ok = v41u_engram(ch, m, i, nr, pb, er);
                 ok = ok && v41u_pre(ch, m, ch->fna[i], ch->o_hca[i], ch->hpa, ch->hpf, ch->o_an[i], nr) &&
                      v41u_attention(ch, m, i, &f) && v41u_post(ch, m, ch->hpa, nr) &&
                      v41u_pre(ch, m, ch->fnf[i], ch->o_hcf[i], ch->hpf, ch->hpa, ch->o_fn[i], nr) &&
                      cc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && v41u_shared(ch, m, l, nr) &&
                      cc_copy(ch->lw_xs, (size_t)lc * HD, ch->xs, 0, (size_t)nr * HD) && cc_copy(ch->lw_hp, (size_t)lc * hr, ch->hpf, 0, (size_t)nr * hr) &&
-                     cc_copy(ch->lw_ds, (size_t)lc * D, ch->ds, 0, (size_t)nr * D) && cc_submit(1);
+                     cc_copy(ch->lw_ds, (size_t)lc * D, ch->ds, 0, (size_t)nr * D);
+                PH_MARK(PH_CENQ);
+                ok = ok && cc_submit(1);
+                PH_MARK(PH_CWAIT);
                 if (ok) memcpy(ch->lw_in + (size_t)lc * D, cc_ptr(ch->h2d), (size_t)nr * D * sizeof(float));
             }
             m->t_attn += now_s() - ta;
             if (!ok || stopped) break;
             const double t1 = now_s();
+            PH_MARK(PH_OTHER);
             moe_run_at(m, l, &m->cache[i], "layers", i, c->n_routed, c->n_activated, ch->lw_in + (size_t)(first - s0) * D, se - first,
                        ch->lw_out + (size_t)(first - s0) * D, 0);
             ch->host_ms += (now_s() - t1) * 1e3;
+            ph_t0_ = g_ph_live ? now_s() : 0;   /* moe_run_at's parts marked themselves */
             for (int c0 = first; ok && c0 < se; c0 += rows) {   /* each chunk's FFN branch into its streams */
                 const int nr = se - c0 < rows ? se - c0 : rows, lc = c0 - s0;
                 memcpy(cc_ptr(ch->routed), ch->lw_out + (size_t)lc * D, (size_t)nr * D * sizeof(float));
@@ -654,7 +661,10 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
                 ok = cc_begin() && cc_copy(ch->xs, 0, ch->lw_xs, (size_t)lc * HD, (size_t)nr * HD) &&
                      cc_copy(ch->hpf, 0, ch->lw_hp, (size_t)lc * hr, (size_t)nr * hr) && cc_copy(ch->ds, 0, ch->lw_ds, (size_t)lc * D, (size_t)nr * D) &&
                      cc_ops()->ew(ch->br, ch->routed, ch->ds, NULL, NULL, &add) && v41u_post(ch, m, ch->hpf, nr) &&
-                     cc_copy(ch->lw_xs, (size_t)lc * HD, ch->xs, 0, (size_t)nr * HD) && cc_submit(1);
+                     cc_copy(ch->lw_xs, (size_t)lc * HD, ch->xs, 0, (size_t)nr * HD);
+                PH_MARK(PH_CENQ);
+                ok = ok && cc_submit(1);
+                PH_MARK(PH_CWAIT);
             }
         }
         /* the segment's streams and mixes (every row's, or the prompt's last) and, after the last

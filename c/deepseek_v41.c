@@ -3276,8 +3276,9 @@ static void moe_gate(Model *m, Layer *l, int E, int topk, float *scores,
 
 /* V41_PHASES=1: a probe, each served turn's decode time by phase on stderr, in ms a token
  * (ph_report); off, a mark costs one load. */
-enum { PH_ENGRAM, PH_HC, PH_ATTN, PH_GATE, PH_ISSUE, PH_CPUEXP, PH_SHARED, PH_JOIN, PH_SUM, PH_HEAD, PH_OTHER, PH_N };
-static const char *const g_ph_name[PH_N] = {"engram", "hc", "attention", "gate", "issue", "cpu experts", "shared", "join", "sum", "head", "other"};
+enum { PH_ENGRAM, PH_HC, PH_ATTN, PH_GATE, PH_ISSUE, PH_CPUEXP, PH_SHARED, PH_JOIN, PH_SUM, PH_HEAD, PH_CENQ, PH_CWAIT, PH_OTHER, PH_N };
+static const char *const g_ph_name[PH_N] = {"engram", "hc", "attention", "gate", "issue", "cpu experts", "shared", "join", "sum", "head",
+                                            "chain enqueue", "chain wait", "other"};
 static double g_ph[PH_N];
 static int g_ph_on = -1, g_ph_live;   /* live: this forward is a decode step's (one row) */
 static inline int ph_on(void) {
