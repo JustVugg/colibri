@@ -3424,16 +3424,24 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     int dim = m->c.dim, draws = rows * topk, backbone = !strcmp(kind, "layers");
     uint8_t *taken = xmalloc((size_t)draws * 2, "device draws"), *want = taken + draws;
     const float **dev = xmalloc((size_t)draws * sizeof(*dev), "device rows");
+    /* V41_SHARED_FIRST=1: the shared expert before the routed batch. Its matrices on the device
+     * (cu_dense.h), the CPU waits for them either way, but after the issue they also wait for
+     * the batch, which reads the host pool's share over PCIe (COLI_VK_HYBRID_PCIE) for as long
+     * as the CPU would have computed its own pairs. The sum's order is the same. */
+    static int shared_first = -1;
+    if (shared_first < 0) { const char *e = getenv("V41_SHARED_FIRST"); shared_first = e && *e == '1'; }
+    float *shared = xmalloc((size_t)rows * dim * sizeof(float), "shared expert");
     PH_START;
+    if (with_shared && shared_first) shared_ffn_down(m, l, xc, rows, shared);
+    PH_MARK(PH_SHARED);
     for (int r = 0; backbone && r < rows; r++) rt_count(layer, chosen + r * topk, topk);
     int ndev = XT(issue)(v41_tier_layer(m, kind, layer), xc, rows, topk, chosen, taken);
     PH_MARK(PH_ISSUE);
     for (int d = 0; d < draws; d++) { want[d] = !taken[d]; if (taken[d] && backbone) ehit_mark(m, layer, chosen[d]); }
     float *contrib = xmalloc((size_t)draws * dim * sizeof(float), "expert contributions");
-    float *shared = xmalloc((size_t)rows * dim * sizeof(float), "shared expert");
     moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib);
     PH_MARK(PH_CPUEXP);
-    if (with_shared) shared_ffn_down(m, l, xc, rows, shared);
+    if (with_shared && !shared_first) shared_ffn_down(m, l, xc, rows, shared);
     PH_MARK(PH_SHARED);
     if (ndev && !XT(join)(dev)) {   /* the batch failed (the tier stops): those draws here */
         moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, taken, contrib);

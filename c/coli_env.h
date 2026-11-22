@@ -920,6 +920,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"V41_PHASES", CE_BOOL, CE_DSV41, 0, NULL},
     {"V41_PREFILL_TAIL", CE_INT, CE_DSV41, 0, NULL},
     {"V41_READ_DEPTH", CE_INT, CE_DSV41, 0, NULL},
+    {"V41_SHARED_FIRST", CE_BOOL, CE_DSV41, 0, NULL},
     {"V41_SPEC_FORCE", CE_BOOL, CE_DSV41, 0, NULL},
     {"V41_STATS", CE_BOOL, CE_DSV41, 0, NULL},
     {"V41_TRACE", CE_BOOL, CE_DSV41, 0, NULL},
