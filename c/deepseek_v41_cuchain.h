@@ -101,6 +101,14 @@ static int v41u_rows_env(void) {
     if (rows < 0) { const char *e = getenv("COLI_CUDA_V41_ROWS"); rows = e && atoi(e) > 0 ? atoi(e) : 256; }
     return rows;
 }
+/* V41_CUDA_DECODE=1: a step of at most one chunk too (a decode step, a short prompt) runs its
+ * layers here, its state staying on the device between steps, instead of forward_full's
+ * matrices one call at a time */
+static int v41u_decode_env(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_CUDA_DECODE"); on = e && *e == '1'; }
+    return on;
+}
 static int v41u_seg_rows(const V41U *ch) {
     const int s = v41u_seg_env();
     return s < 2 * ch->rows ? 2 * ch->rows : s / ch->rows * ch->rows;
@@ -503,7 +511,7 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
     V41U *ch = g_v41u;
     v41u_lower(m, start);   /* this forward writes from start: nothing the device holds past it is the host's */
     const int W = ch->W, LR = W + ch->K, rows = n < ch->rows ? n : ch->rows;
-    if (n <= rows) return 0;   /* a prompt of more than one chunk */
+    if (n <= rows && !v41u_decode_env()) return 0;   /* a prompt of more than one chunk */
     /* in segments of whole chunks, as even as they come, up to v41u_seg_rows each */
     const int chunks = (n + rows - 1) / rows, nseg = (n + v41u_seg_rows(ch) - 1) / v41u_seg_rows(ch);
     const int cand = v41u_cand_on(c);
