@@ -926,7 +926,7 @@ void vkt_note(int layer, int eid, const VktExpertSrc *src) {
     }
     v->state = VS_QUEUED; set_place(v, dev); T.queued++; if (kd) T.xque++; else T.dque[dev]++; T.promos[kd]++;
     pthread_mutex_lock(&T.mx);
-    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){layer, eid, dev, buf, NULL}; T.qn++;
+    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){layer, eid, dev, buf, NULL, NULL, 0}; T.qn++;
     pthread_cond_signal(&T.cv);
     pthread_mutex_unlock(&T.mx);
 }
@@ -979,7 +979,7 @@ static void promote(int layer, int e) {
     }
     v->up = 1; T.queued++; T.dque[0]++; T.upromos++;
     pthread_mutex_lock(&T.mx);
-    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){layer, e, 0, NULL, v->hex}; T.qn++;
+    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){layer, e, 0, NULL, v->hex, NULL, 0}; T.qn++;
     pthread_cond_signal(&T.cv);
     pthread_mutex_unlock(&T.mx);
 }
