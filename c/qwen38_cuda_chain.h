@@ -1508,10 +1508,13 @@ static int q38cc_promote_partial_on(void) {
     if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_PROMOTE_PARTIAL"); on = !(e && *e == '0'); }
     return on;
 }
-/* COLI_CUDA_CHAIN_PROMOTE_FILE: a forward's promotions from the file at most (16; each a read of its expert) */
+/* COLI_CUDA_CHAIN_PROMOTE_FILE: a forward's promotions from the file at most (32; each a read of its expert).
+ * Qwen3.8-Flash-Next UD-IQ2_XS under a 24 GB RAM cap on an RTX PRO 4000, three answers of 256 tokens: 8 a forward
+ * 13.9 / 6.6 / 6.5 s (the third slower than without promotions, 5.4-5.9: the card learns too slowly), 16
+ * 13.8 / 5.7-5.9 / 4.1-4.5, 32 13.2 / 5.2 / 3.8 s and the least read at the third (0.5 GB against 2-3) */
 static int q38cc_promote_file(void) {
     static int n = -1;
-    if (n < 0) { const char *e = getenv("COLI_CUDA_CHAIN_PROMOTE_FILE"); n = e && *e ? atoi(e) : 16; if (n < 0) n = 0; if (n > 64) n = 64; }
+    if (n < 0) { const char *e = getenv("COLI_CUDA_CHAIN_PROMOTE_FILE"); n = e && *e ? atoi(e) : 32; if (n < 0) n = 0; if (n > 64) n = 64; }
     return n;
 }
 /* a ring place whose copy landed (or never held one); -1 none */
