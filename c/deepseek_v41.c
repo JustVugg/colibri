@@ -3761,6 +3761,9 @@ static int cluster_worker_run(const char *snap, int port) {
  * slots genuinely cannot all be live at once. */
 /* with_shared 0: the routed experts only (the dense chain runs the shared expert on the
  * device and adds it there, in the same place of the sum). */
+/* the CUDA chain's router logits for the rows moe_run_at is given (deepseek_v41_cuchain.h): set around
+ * its call, NULL otherwise */
+static const float *g_v41_pre_scores;
 static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int layer,
                        int E, int topk, const float *x, int n, float *out, int with_shared) {
     Cfg *c = &m->c;
@@ -3774,7 +3777,8 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
         int *chosen = xmalloc((size_t)n * topk * sizeof(int), "routing");
         float *weights = xmalloc((size_t)n * topk * sizeof(float), "routing weights");
         float *scores = xmalloc((size_t)n * E * sizeof(float), "gate scores");
-        mvb_rows(scores, E, &l->gate_w, x, dim, n);
+        if (g_v41_pre_scores) memcpy(scores, g_v41_pre_scores, (size_t)n * E * sizeof(float));
+        else mvb_rows(scores, E, &l->gate_w, x, dim, n);
         for (int r = 0; r < n; r++)
             moe_gate(m, l, E, topk, scores + (size_t)r * E, chosen + r * topk, weights + r * topk);
         free(scores);
@@ -3794,7 +3798,8 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
         float *outc = out + (size_t)r0 * dim;
         PH_START;
         float *scores = xmalloc((size_t)rows * E * sizeof(float), "gate scores");
-        mvb_rows(scores, E, &l->gate_w, xc, dim, rows);   /* the chunk's gate logits at once */
+        if (g_v41_pre_scores) memcpy(scores, g_v41_pre_scores + (size_t)r0 * E, (size_t)rows * E * sizeof(float));
+        else mvb_rows(scores, E, &l->gate_w, xc, dim, rows);   /* the chunk's gate logits at once */
         for (int r = 0; r < rows; r++)
             moe_gate(m, l, E, topk, scores + (size_t)r * E,
                      chosen + r * topk, weights + r * topk);

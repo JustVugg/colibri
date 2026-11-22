@@ -47,9 +47,9 @@ typedef struct {
     CcBuf **win, **ckv, **ikey, **ring;
     int *kv_valid, *ccap, win_valid;
     CcBuf *xs, *xn, *mix, *hpa, *hpf, *col, *nrm, *qa, *qr, *q, *kv, *heads, *grp, *br, *craw, *cscr;
-    CcBuf *iq, *ihw, *isc, *cs, *erows, *ekv, *gs, *us, *hs, *ds, *h2d, *xd, *hpd, *pull, *routed;
+    CcBuf *iq, *ihw, *isc, *cs, *erows, *ekv, *gs, *us, *hs, *ds, *h2d, *xd, *hpd, *pull, *routed, *gsc;
     CcBuf *lw_xs, *lw_hp, *lw_ds, *lw_list, *lw_mask;
-    float *lw_in, *lw_out;
+    float *lw_in, *lw_out, *lw_sc;   /* lw_sc: the segment's router logits (the gate on the device, gsc) */
     size_t lw_cap;
     unsigned long long forwards;
     double host_ms;
@@ -107,6 +107,11 @@ static int v41u_rows_env(void) {
 static int v41u_decode_env(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("V41_CUDA_DECODE"); on = e && *e == '1'; }
+    return on;
+}
+static int v41u_gate_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_CUDA_GATE"); on = !(e && *e == '0'); }
     return on;
 }
 static int v41u_seg_rows(const V41U *ch) {
@@ -281,7 +286,8 @@ static int v41u_scratch(V41U *ch, Model *m, int rows, int ctx) {
            v41u_res(&ch->ekv, r * (size_t)D * (H + 1), CC_DEV) && v41u_res(&ch->gs, r * c->moe_inter, CC_DEV) &&
            v41u_res(&ch->us, r * c->moe_inter, CC_DEV) && v41u_res(&ch->hs, r * c->moe_inter, CC_DEV) &&
            v41u_res(&ch->ds, r * D, CC_DEV) && v41u_res(&ch->h2d, r * D, CC_DOWN) &&
-           v41u_res(&ch->xd, r * HD, CC_DOWN) && v41u_res(&ch->hpd, r * hr, CC_DOWN) && v41u_res(&ch->routed, r * D, CC_UP);
+           v41u_res(&ch->xd, r * HD, CC_DOWN) && v41u_res(&ch->hpd, r * hr, CC_DOWN) && v41u_res(&ch->routed, r * D, CC_UP) &&
+           v41u_res(&ch->gsc, r * c->n_routed, CC_DOWN);
 }
 
 /* ---- one layer's pieces (deepseek_v41_chain.h's, op for op) --------------------------------- */
@@ -588,7 +594,9 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
         if (a) ch->lw_in = a;
         float *b = a ? (float *)realloc(ch->lw_out, (size_t)per * D * sizeof(float)) : NULL;
         if (b) ch->lw_out = b;
-        ok = a && b;
+        float *g = b ? (float *)realloc(ch->lw_sc, (size_t)per * c->n_routed * sizeof(float)) : NULL;
+        if (g) ch->lw_sc = g;
+        ok = a && b && g;
         if (ok) ch->lw_cap = (size_t)per;
     }
     float *hp0 = ok ? (float *)calloc((size_t)rows * hr, sizeof(float)) : NULL;
@@ -625,6 +633,8 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
             if (first >= se) continue;
             double ta = now_s();
             PH_START;
+            /* the router's logits in the frame (V41_CUDA_GATE=0: moe_run_at's own call, on the CPU or the device) */
+            ColiCudaTensor *gt = v41u_gate_on() ? v41u_tb(&l->gate_w) : NULL;
             XT(stream_prefetch)(i, se - first);
             for (int c0 = first; ok && c0 < se; c0 += rows) {
                 if (coli_prompt_break()) { stopped = 1; break; }
@@ -639,19 +649,23 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
                      v41u_attention(ch, m, i, &f) && v41u_post(ch, m, ch->hpa, nr) &&
                      v41u_pre(ch, m, ch->fnf[i], ch->o_hcf[i], ch->hpf, ch->hpa, ch->o_fn[i], nr) &&
                      cc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && v41u_shared(ch, m, l, nr) &&
+                     (!gt || cc_ops()->matmul(gt, ch->nrm, 0, ch->gsc, 0, nr)) &&
                      cc_copy(ch->lw_xs, (size_t)lc * HD, ch->xs, 0, (size_t)nr * HD) && cc_copy(ch->lw_hp, (size_t)lc * hr, ch->hpf, 0, (size_t)nr * hr) &&
                      cc_copy(ch->lw_ds, (size_t)lc * D, ch->ds, 0, (size_t)nr * D);
                 PH_MARK(PH_CENQ);
                 ok = ok && cc_submit(1);
                 PH_MARK(PH_CWAIT);
                 if (ok) memcpy(ch->lw_in + (size_t)lc * D, cc_ptr(ch->h2d), (size_t)nr * D * sizeof(float));
+                if (ok && gt) memcpy(ch->lw_sc + (size_t)lc * c->n_routed, cc_ptr(ch->gsc), (size_t)nr * c->n_routed * sizeof(float));
             }
             m->t_attn += now_s() - ta;
             if (!ok || stopped) break;
             const double t1 = now_s();
             PH_MARK(PH_OTHER);
+            g_v41_pre_scores = gt ? ch->lw_sc + (size_t)(first - s0) * c->n_routed : NULL;
             moe_run_at(m, l, &m->cache[i], "layers", i, c->n_routed, c->n_activated, ch->lw_in + (size_t)(first - s0) * D, se - first,
                        ch->lw_out + (size_t)(first - s0) * D, 0);
+            g_v41_pre_scores = NULL;
             ch->host_ms += (now_s() - t1) * 1e3;
             ph_t0_ = g_ph_live ? now_s() : 0;   /* moe_run_at's parts marked themselves */
             for (int c0 = first; ok && c0 < se; c0 += rows) {   /* each chunk's FFN branch into its streams */
