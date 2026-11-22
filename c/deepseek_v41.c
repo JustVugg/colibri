@@ -3418,6 +3418,94 @@ static void moe_vk_cpu(Model *m, LCache *cache, const char *kind, int layer, int
     free(down); free(gathered); free(uniq);
 }
 
+/* V41_FETCH_AHEAD (on): a step's experts the CPU computes from its cache, read from the disk by a
+ * thread of their own while the tier's join runs (the host pool's pairs on the CPU, the device's
+ * batch), so the reads overlap that work instead of coming before it; moe_vk_cpu then finds them
+ * in the cache. One persistent thread, so its OpenMP team (expert_fetch's readers) stays. */
+static struct {
+    pthread_mutex_t mx; pthread_cond_t cv, done;
+    int started, have, busy, n, layer;
+    Model *m; LCache *cache; const char *kind;
+    int eid[64];
+    unsigned long long jobs, loads;
+} g_fa = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0, NULL, NULL, NULL, {0}, 0, 0};
+static int fa_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_FETCH_AHEAD"); on = !(e && *e == '0'); }
+    return on;
+}
+/* the misses among eid[0..n) read into this layer's cache, as expert_slots_at reads them, without
+ * its counts and marks (moe_vk_cpu's own call makes them) */
+static void fa_prefetch(Model *m, LCache *cache, const char *kind, int layer, const int *eid, int n) {
+    int miss_eid[64]; Slot *miss_slot[64]; int misses = 0;
+    for (int k = 0; k < n && misses < cache->cap; k++) {
+        int found = 0;
+        for (int i = 0; i < cache->n && !found; i++) found = cache->slot[i].eid == eid[k];
+        for (int i = 0; i < misses && !found; i++) found = miss_eid[i] == eid[k];
+        if (found) continue;
+        Slot *victim = cache->n < cache->cap ? &cache->slot[cache->n++] : &cache->slot[v41_victim(m, cache, kind, layer)];
+        victim->used = ++m->clock;
+        victim->eid = -1;
+        miss_slot[misses] = victim; miss_eid[misses] = eid[k]; misses++;
+    }
+    if (misses) expert_fetch(m, kind, layer, miss_slot, miss_eid, misses);
+    g_fa.loads += (unsigned long long)misses;
+}
+static void *fa_main(void *arg) {
+    (void)arg;
+#if defined(_OPENMP)
+    omp_set_num_threads(expert_read_depth());   /* the readers, not a second team of the CPU's width */
+#endif
+    pthread_mutex_lock(&g_fa.mx);
+    for (;;) {
+        while (!g_fa.have) pthread_cond_wait(&g_fa.cv, &g_fa.mx);
+        g_fa.have = 0;
+        pthread_mutex_unlock(&g_fa.mx);
+        fa_prefetch(g_fa.m, g_fa.cache, g_fa.kind, g_fa.layer, g_fa.eid, g_fa.n);
+        pthread_mutex_lock(&g_fa.mx);
+        g_fa.busy = 0;
+        pthread_cond_broadcast(&g_fa.done);
+    }
+    return NULL;
+}
+/* hand the step's wanted experts (want[d], their ids chosen[d]) to the reader; 1 when it took them */
+static int fa_start(Model *m, LCache *cache, const char *kind, int layer, const int *chosen, const uint8_t *want, int draws) {
+    if (!fa_on()) return 0;
+    int n = 0, ids[64];
+    for (int d = 0; d < draws && n < 64; d++) {
+        if (!want[d]) continue;
+        int seen = 0;
+        for (int i = 0; i < n && !seen; i++) seen = ids[i] == chosen[d];
+        if (!seen) ids[n++] = chosen[d];
+    }
+    if (!n) return 0;
+    int quick = 1;   /* every one already in the cache: nothing to read ahead */
+    for (int k = 0; k < n && quick; k++) {
+        int found = 0;
+        for (int i = 0; i < cache->n && !found; i++) found = cache->slot[i].eid == ids[k];
+        quick = found;
+    }
+    if (quick) return 0;
+    pthread_mutex_lock(&g_fa.mx);
+    if (!g_fa.started) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, fa_main, NULL) != 0) { pthread_mutex_unlock(&g_fa.mx); return 0; }
+        pthread_detach(th);
+        g_fa.started = 1;
+    }
+    g_fa.m = m; g_fa.cache = cache; g_fa.kind = kind; g_fa.layer = layer; g_fa.n = n;
+    memcpy(g_fa.eid, ids, (size_t)n * sizeof(int));
+    g_fa.have = 1; g_fa.busy = 1; g_fa.jobs++;
+    pthread_cond_signal(&g_fa.cv);
+    pthread_mutex_unlock(&g_fa.mx);
+    return 1;
+}
+static void fa_wait(void) {
+    pthread_mutex_lock(&g_fa.mx);
+    while (g_fa.busy) pthread_cond_wait(&g_fa.done, &g_fa.mx);
+    pthread_mutex_unlock(&g_fa.mx);
+}
+
 /* kind "layers" (the backbone) or "mtp" (a DSpark stage, the tier's extra layer: no
  * history row and no EMAP mark, as on the CPU path) */
 static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, int layer, int topk, const float *xc,
@@ -3444,15 +3532,20 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     PH_MARK(PH_ISSUE);
     for (int d = 0; d < draws; d++) { want[d] = !taken[d]; if (taken[d] && backbone) ehit_mark(m, layer, chosen[d]); }
     float *contrib = xmalloc((size_t)draws * dim * sizeof(float), "expert contributions");
-    moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib);
+    /* the cache's misses read during the join (V41_FETCH_AHEAD), then computed after it; the sum
+     * below takes every contribution in the same order either way */
+    const int ahead = ndev && fa_start(m, cache, kind, layer, chosen, want, draws);
+    if (!ahead) moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib);
     PH_MARK(PH_CPUEXP);
     if (with_shared && !shared_first) shared_ffn_down(m, l, xc, rows, shared);
     PH_MARK(PH_SHARED);
-    if (ndev && !XT(join)(dev)) {   /* the batch failed (the tier stops): those draws here */
+    const int joined = !ndev || XT(join)(dev);
+    PH_MARK(PH_JOIN);
+    if (ahead) { fa_wait(); moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib); PH_MARK(PH_CPUEXP); }
+    if (!joined) {   /* the batch failed (the tier stops): those draws here */
         moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, taken, contrib);
         memset(taken, 0, (size_t)draws);
     }
-    PH_MARK(PH_JOIN);
     for (int r = 0; r < rows; r++) {
         float *o = outc + (size_t)r * dim;
         memset(o, 0, (size_t)dim * sizeof(float));
