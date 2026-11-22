@@ -59,13 +59,19 @@ typedef struct {
     uint8_t dev;                       /* the device it is on or on its way to (0, or 1: COLI_VK_DEV2's) */
     uint8_t host;                      /* dev 0 with its tensors in the host pool (coli_vk_tier_host_pool): the
                                         * primary device reads them over PCIe, in a batch and in the dense chain */
-    uint8_t up;                        /* T.full: on its way from the host pool to the device (promote) */
-    ColiVkExpert *hex;                 /* T.full: its copy in the host pool (ex itself while host) */
+    uint8_t up;                        /* on its way from the host pool to the device (promote; T.ppart too) */
+    uint8_t down;                      /* T.ppart: a device resident a promotion displaces, 1 chosen, 2 its copy on
+                                        * its way down into the host pool place the newcomer left (pp_down) */
+    ColiVkExpert *hex;                 /* T.full: its copy in the host pool (ex itself while host); T.ppart: while
+                                        * up, the host pool tensors it leaves */
 } VSlot;
-/* dev: the place (place_of); src: a promotion's host pool copy, copied up instead of buf */
-typedef struct { int layer, eid, dev; uint8_t *buf; ColiVkExpert *src; } VQ;
-/* hg, hu, hd: vkt_put's copy in the host pool beside a device's (T.full) */
-typedef struct { int layer, eid, ok, copy_failed; ColiVkTensor *g, *u, *d, *hg, *hu, *hd; } VDone;
+/* dev: the place (place_of); src: a promotion's host pool copy, copied up instead of buf; dst (T.ppart): a
+ * victim's way down, its device copy src into the host pool tensors dst; victim1: the resident a T.ppart
+ * promotion displaces, + 1 (0: none) */
+typedef struct { int layer, eid, dev; uint8_t *buf; ColiVkExpert *src; ColiVkExpert *dst; int victim1; } VQ;
+/* hg, hu, hd: vkt_put's copy in the host pool beside a device's (T.full); down: a victim's copy landed in dx
+ * (T.ppart); victim1: the promotion's victim, + 1 */
+typedef struct { int layer, eid, ok, copy_failed; ColiVkTensor *g, *u, *d, *hg, *hu, *hd; int down; ColiVkExpert *dx; int victim1; } VDone;
 /* streaming: a staging slot (an expert's three tensors on the device, filled again for
  * every expert it carries) and a sub-batch in flight */
 enum { SS_FREE = 0, SS_FILLED, SS_BUSY };
@@ -116,6 +122,12 @@ static struct {
     int full, promote_rate, upromos;
     ColiVkExpert **dfree; int ndfree, cdfree;
     unsigned long long ups, up_victims, vram_routed;
+    /* A host pool that holds some of the experts (T.ppart, COLI_VK_TIER_PROMOTE_PARTIAL): a routed one
+     * moves up to the device as with T.full, and the coldest device resident of its size goes down into
+     * the place it left there, its bytes copied back (pp_down); downs: on their way, pp_ups / pp_downs /
+     * pp_drops: done, and residents that left the tier to make the first room */
+    int ppart, pp_downs_pending;
+    unsigned long long pp_ups, pp_downs, pp_drops, pp_fail;
     unsigned long long dec_routed, dec_vram;   /* the same in steps of up to VKT_UP_ROWS rows (decode, a verify) */
     size_t stage_room;                 /* left out of the budget for a prompt chunk's staging (VktConfig.stage) */
     /* the second device (COLI_VK_DEV2) */
@@ -428,6 +440,7 @@ size_t vkt_expert_bytes(int H, int F, VktFmt gu, VktFmt dn) {
 
 /* ---- the uploader -------------------------------------------------------------- */
 static void push_done(int layer, int eid, int ok, int copy_failed, ColiVkTensor *t[3], ColiVkTensor *h[3]);
+static void push_done_v(int layer, int eid, int ok, int copy_failed, ColiVkTensor *t[3], ColiVkTensor *h[3], int victim1);
 /* A promotion (promote): the expert's host pool copy to new device tensors, by the device's
  * copy engine. Refused for room, it waits for the victim's free as an upload does. */
 static void promote_copy(const VQ *e) {
@@ -457,9 +470,12 @@ static void promote_copy(const VQ *e) {
         for (int k = 0; k < 3; k++) { coli_vk_tensor_free(t[k]); t[k] = NULL; }
         ok = 0; copy_failed = 1;
     }
-    push_done(e->layer, e->eid, ok, copy_failed, t, NULL);
+    push_done_v(e->layer, e->eid, ok, copy_failed, t, NULL, e->victim1);
 }
 static void push_done(int layer, int eid, int ok, int copy_failed, ColiVkTensor *t[3], ColiVkTensor *h[3]) {
+    push_done_v(layer, eid, ok, copy_failed, t, h, 0);
+}
+static void push_done_v(int layer, int eid, int ok, int copy_failed, ColiVkTensor *t[3], ColiVkTensor *h[3], int victim1) {
     pthread_mutex_lock(&T.mx);
     if (T.ndone == T.cdone) {
         int nc = T.cdone ? 2 * T.cdone : 64;
@@ -472,7 +488,8 @@ static void push_done(int layer, int eid, int ok, int copy_failed, ColiVkTensor 
         }
         T.done = n; T.cdone = nc;
     }
-    T.done[T.ndone++] = (VDone){layer, eid, ok, copy_failed, t[0], t[1], t[2], h ? h[0] : NULL, h ? h[1] : NULL, h ? h[2] : NULL};
+    T.done[T.ndone++] = (VDone){layer, eid, ok, copy_failed, t[0], t[1], t[2], h ? h[0] : NULL, h ? h[1] : NULL, h ? h[2] : NULL,
+                                0, NULL, victim1};
     T.busy = 0; pthread_cond_broadcast(&T.cv_done);
     pthread_mutex_unlock(&T.mx);
 }
@@ -490,6 +507,22 @@ static void *uploader(void *arg) {
         if (T.stop) { pthread_mutex_unlock(&T.mx); return NULL; }
         VQ e = T.q[T.qh]; T.qh = (T.qh + 1) % VKT_QCAP; T.qn--; T.busy = 1;
         pthread_mutex_unlock(&T.mx);
+        if (e.dst) {   /* T.ppart: a victim's device copy into the host pool tensors a promotion left */
+            ColiVkTensor *dt[3], *st[3];
+            coli_vk_xb_expert_tensors(e.dst, &dt[0], &dt[1], &dt[2]);
+            coli_vk_xb_expert_tensors(e.src, &st[0], &st[1], &st[2]);
+            const int ok = dt[0] && dt[1] && dt[2] && st[0] && st[1] && st[2] && coli_vk_tensor_copy(dt, st, 3);
+            pthread_mutex_lock(&T.mx);
+            if (T.ndone == T.cdone) {
+                int nc = T.cdone ? 2 * T.cdone : 64;
+                VDone *n = realloc(T.done, (size_t)nc * sizeof(*n));
+                if (n) { T.done = n; T.cdone = nc; }
+            }
+            if (T.ndone < T.cdone) T.done[T.ndone++] = (VDone){e.layer, e.eid, ok, !ok, NULL, NULL, NULL, NULL, NULL, NULL, 1, e.dst, 0};
+            T.busy = 0; pthread_cond_broadcast(&T.cv_done);
+            pthread_mutex_unlock(&T.mx);
+            continue;
+        }
         if (e.src) { promote_copy(&e); continue; }
         const uint8_t *b = e.buf;
         const int fi = form_of(e.layer);
@@ -610,9 +643,51 @@ static void quiesce(void) {
         VSlot *v = slot(d[i].layer, d[i].eid);
         int dv = v->dev, pl = place_of(v), kd = kind_of(d[i].layer);
         if (d[i].ok && (dv == 0 || T.d2) && busy[dv ? 1 : 0]) { d[kept++] = d[i]; continue; }
+        if (d[i].down) {   /* T.ppart: a victim's bytes are in the host pool place a promotion left: it is there now */
+            T.pp_downs_pending--;
+            if (d[i].ok && v->down == 2 && v->state == VS_RESIDENT && !v->host) {
+                ColiVkExpert *gone = v->ex;
+                v->ex = d[i].dx; v->host = 1; v->down = 0; T.dres[0]--;   /* the host pool's count: it took the place */
+                coli_vk_xb_expert_free(gone);
+                T.pp_downs++; T.up_victims++; T.evictions++;
+                note_change(d[i].layer * T.c.experts + d[i].eid);
+                pthread_mutex_lock(&T.mx); T.room_gen++; pthread_cond_broadcast(&T.cv_room); pthread_mutex_unlock(&T.mx);
+            } else {   /* the copy failed: the victim stays on the device, the place is free again */
+                if (v->down == 2) v->down = 0;
+                coli_vk_xb_expert_free(d[i].dx); T.dres[2]--; T.pp_fail++;
+            }
+            continue;
+        }
         if (v->up) {   /* a promotion from the host pool: the device's copy takes the slot, the pool's stays */
             v->up = 0; T.queued--; T.dque[0]--;
             ColiVkExpert *e = d[i].ok ? coli_vk_xb_expert(d[i].g, d[i].u, d[i].d) : NULL;
+            VSlot *w = d[i].victim1 ? &T.s[d[i].victim1 - 1] : NULL;
+            if (e && T.ppart) {   /* its host pool tensors go to the victim it displaces (pp_down), or free */
+                ColiVkExpert *left = v->hex;
+                v->ex = e; v->host = 0; v->hex = NULL; T.dres[0]++; T.ups++; T.pp_ups++;
+                note_change(d[i].layer * T.c.experts + d[i].eid);
+                T.uploads++; T.upload_bytes += coli_vk_tensor_bytes(d[i].g) + coli_vk_tensor_bytes(d[i].u) + coli_vk_tensor_bytes(d[i].d);
+                int queued = 0;
+                if (w && w->down == 1 && w->state == VS_RESIDENT && !w->host && !w->dev && w->ex && left) {
+                    pthread_mutex_lock(&T.mx);
+                    if (T.qn < VKT_QCAP) {
+                        const int wi = (int)(w - T.s);
+                        T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){wi / T.c.experts, wi % T.c.experts, 0, NULL, w->ex, left, 0}; T.qn++;
+                        pthread_cond_signal(&T.cv);
+                        queued = 1;
+                    }
+                    pthread_mutex_unlock(&T.mx);
+                }
+                if (queued) { w->down = 2; T.pp_downs_pending++; }
+                else {
+                    if (w && w->down == 1) w->down = 0;
+                    if (left) coli_vk_xb_expert_free(left);
+                    T.dres[2]--;
+                }
+                continue;
+            }
+            if (w && w->down == 1) w->down = 0;
+            if (T.ppart) v->hex = NULL;   /* the promotion failed: it stays in the pool, its tensors its own */
             if (e) {
                 v->ex = e; v->host = 0; T.dres[0]++; T.dres[2]--; T.ups++;
                 note_change(d[i].layer * T.c.experts + d[i].eid);
@@ -676,6 +751,11 @@ static void quiesce(void) {
             for (int k = 0; k < 3; k++) { ColiVkTensor *t = k == 0 ? d[i].hg : k == 1 ? d[i].hu : d[i].hd; if (t) coli_vk_tensor_free(t); }
             VSlot *v = slot(d[i].layer, d[i].eid);
             int kd = kind_of(d[i].layer);
+            if (d[i].down) {   /* a way down that cannot wait: the victim stays, the place is free */
+                T.pp_downs_pending--; if (v->down == 2) v->down = 0;
+                coli_vk_xb_expert_free(d[i].dx); T.dres[2]--; T.pp_fail++;
+                continue;
+            }
             T.failed++; T.f_sets++;
             if (v->up) { v->up = 0; T.queued--; T.dque[0]--; continue; }   /* a promotion: it stays in the pool */
             T.queued--; if (kd) T.xque--; else T.dque[place_of(v)]--;
@@ -747,7 +827,7 @@ static int peek_victim(int k, uint64_t hs) {
     while (T.ncand[k]) {
         int i = T.cand[k][0];
         VSlot *v = &T.s[i];
-        if (v->state != VS_RESIDENT || (T.full && v->host)) { drop_victim(k); continue; }
+        if (v->state != VS_RESIDENT || (T.full && v->host) || v->up || v->down) { drop_victim(k); continue; }
         uint64_t cs = score(v);
         /* T.full: a swap copies nothing back and no CPU time goes into it, so any hotter one wins */
         return hs > (T.full ? cs + ((uint64_t)VKT_UP_MARGIN << 8) : cs + (cs >> 2) + (4u << 8)) ? i : -1;
@@ -860,8 +940,10 @@ int vkt_wants(int layer, int eid) {
  * while the engine goes on; the expert keeps its host pool entry until they landed (quiesce).
  * Only where the victim's device copy is read by nothing in flight before it is freed: the
  * dense chain's books after its frame (vkt_dev_count), or a batch's step after its issue. */
+static void promote_part(int layer, int e);
 static void promote(int layer, int e) {
     VSlot *v = slot(layer, e);
+    if (T.ppart) { promote_part(layer, e); return; }
     if (!T.full || v->state != VS_RESIDENT || !v->host || v->up || !v->hex || kind_of(layer) || T.upromos >= T.promote_rate) return;
     int victim = -1, from = vcls_of(layer);
     if (T.dres[0] + T.dque[0] >= T.dmax[0] && (victim = pick_victim(layer, score(v), &from)) < 0) return;
@@ -887,6 +969,62 @@ static void promote(int layer, int e) {
     v->up = 1; T.queued++; T.dque[0]++; T.upromos++;
     pthread_mutex_lock(&T.mx);
     T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){layer, e, 0, NULL, v->hex}; T.qn++;
+    pthread_cond_signal(&T.cv);
+    pthread_mutex_unlock(&T.mx);
+}
+
+/* T.ppart: the device resident of layer's size (its pad class: the host pool place the newcomer
+ * leaves holds its tensors) a newcomer of score hs displaces: the coldest, when the newcomer beats it
+ * by promote's margin; -1 none. A scan of every slot: a few a forward. */
+static int pp_victim(int layer, uint64_t hs) {
+    const int cls = T.per_layer ? T.lcls[layer] : 0;
+    int best = -1; uint64_t bs = 0;
+    for (int l = 0; l < T.main_layers; l++) {
+        if ((T.per_layer ? T.lcls[l] : 0) != cls) continue;
+        for (int x = 0; x < T.c.experts; x++) {
+            VSlot *w = slot(l, x);
+            if (w->state != VS_RESIDENT || w->host || w->dev || w->up || w->down || !w->ex) continue;
+            const uint64_t sc = score(w);
+            if (best < 0 || sc < bs) { best = l * T.c.experts + x; bs = sc; }
+        }
+    }
+    return best >= 0 && hs > bs + ((uint64_t)VKT_UP_MARGIN << 8) ? best : -1;
+}
+/* T.ppart: a routed host pool expert moves up to the device (by the copy engine, as promote's), and
+ * the resident it displaces is chosen now (down = 1): when the newcomer has landed (quiesce) the
+ * victim's device copy goes down into the host pool tensors it left (pp_down), and the victim's device
+ * copy is freed when that copy lands. The first room: with the device full and no victim on its way
+ * down, the coldest leaves the tier (the CPU's cache or the disk from then on). */
+static void promote_part(int layer, int e) {
+    VSlot *v = slot(layer, e);
+    if (v->state != VS_RESIDENT || !v->host || v->dev || v->up || v->down || !v->ex || kind_of(layer) ||
+        T.upromos >= T.promote_rate) return;
+    const uint64_t hs = score(v);
+    const int victim = pp_victim(layer, hs);
+    if (victim < 0) return;
+    if (T.dres[0] + T.dque[0] >= T.dmax[0]) {   /* no room: one leaves the tier, unless a way down is making it */
+        if (T.pp_downs_pending) return;
+        VSlot *w = &T.s[victim];
+        if (T.nevict == T.cevict) {
+            int nc = T.cevict ? 2 * T.cevict : 64;
+            int *n = realloc(T.evict, (size_t)nc * sizeof(int));
+            if (!n) return;
+            T.evict = n; T.cevict = nc;
+        }
+        w->state = VS_EVICT; T.resident--; T.dres[0]--; T.evictions++; T.pp_drops++;
+        T.evict[T.nevict++] = victim;
+        pthread_mutex_lock(&T.mx); T.evict_pending = T.nevict + T.ndfree; pthread_mutex_unlock(&T.mx);
+        quiesce();   /* nothing in flight: freed now; else at the join, and the next forward promotes */
+        return;
+    }
+    pthread_mutex_lock(&T.mx);
+    int qfull = T.qn >= VKT_QCAP;
+    pthread_mutex_unlock(&T.mx);
+    if (qfull) { T.qfull++; return; }
+    T.s[victim].down = 1;
+    v->hex = v->ex; v->up = 1; T.queued++; T.dque[0]++; T.upromos++;
+    pthread_mutex_lock(&T.mx);
+    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){layer, e, 0, NULL, v->hex, NULL, victim + 1}; T.qn++;
     pthread_cond_signal(&T.cv);
     pthread_mutex_unlock(&T.mx);
 }
@@ -2662,7 +2800,7 @@ static int issue(int layer, const float *x, int S, int K, const int *idx, const 
     T.inflight = 1; T.S = S; T.K = K; T.steps++;
     /* T.full: the batch is in flight with the experts it took: a victim's device copy is
      * freed at its join */
-    for (int i = 0; T.full && S <= VKT_UP_ROWS && i < n; i++)
+    for (int i = 0; (T.full || T.ppart) && S <= VKT_UP_ROWS && i < n; i++)
         if (idx[i] >= 0 && idx[i] < E && layer < T.main_layers) promote(layer, idx[i]);
     if (layer >= T.main_layers) T.extra_served += (unsigned long long)took;
     if (T.d2_inflight) { T.d2_served += (unsigned long long)(total - rows0); T.d2_steps++; }
@@ -3048,6 +3186,19 @@ static void host_init(long long all) {
     }
     T.full = rate > 0 && !T.d2 && fit >= all;
     if (!T.full) T.h_exact = 0;
+    /* a host pool short of every expert: promotions with their victim's bytes copied back, a few a
+     * forward (COLI_VK_TIER_PROMOTE_PARTIAL=0: none, the warm start's set and vkt_note's churn alone;
+     * =n: up to n a forward) */
+    {
+        const char *pp = getenv("COLI_VK_TIER_PROMOTE_PARTIAL");
+        const int ppr = pp && *pp ? atoi(pp) : 0;
+#ifdef VKT_PPART_OK   /* the CUDA tier (cu_tier.c): its tensor copy goes either way and takes the source's form */
+        T.ppart = !T.full && !T.d2 && ppr > 0 && !(pe && *pe && atoi(pe) <= 0);
+#else
+        T.ppart = 0; (void)ppr;
+#endif
+        if (T.ppart) rate = ppr;
+    }
     /* Short of every expert the device leaves: the CPU computes the rest from the engine's
      * RAM caches, which were sized from the same free RAM. Their least (ram_floor) comes out of
      * the pool's room and the pool's bytes out of them (ram_given); an engine that cannot lower
@@ -3073,7 +3224,7 @@ static void host_init(long long all) {
     if (held < per) lim = (size_t)held * (T.h_exact ? T.h_bytes : T.exp_bytes) + (T.h_exact ? T.h_max : 0) + 4096;
     coli_vk_tier_pool_limit_dev(2, lim);
     T.dmax[2] = (int)fit; T.max_resident += (int)fit; T.h_budget = lim;
-    T.promote_rate = T.full ? rate : 0;
+    T.promote_rate = T.full || T.ppart ? rate : 0;
     if (given) T.c.ram_given(T.c.ram_ctx, lim);
     char hb[32];
     if (T.full)
@@ -3086,6 +3237,9 @@ static void host_init(long long all) {
                         "(the %lld its memory leaves%s%s%s%s; COLI_VK_TIER_HOST=0 off, COLI_VK_TIER_HOST_GB sets it)\n",
                 T.engine, T.dmax[2], human((double)lim, hb, sizeof hb), left, fit < left ? ", not all of them" : "",
                 hh[0] ? ": the driver's heap for it leaves " : "", hh, hl);
+    if (T.ppart)
+        fprintf(stderr, VKT_TAG " tier %s: promotions from the host pool, up to %d a forward, each device resident they "
+                        "displace copied down into the place the newcomer left (COLI_VK_TIER_PROMOTE_PARTIAL)\n", T.engine, T.promote_rate);
 }
 
 int vkt_host_pool_on(void) { return T.on && T.dmax[2] > 0; }
@@ -3551,6 +3705,9 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
         else
             fprintf(stderr, " | host pool: resident %d (budget %d, %s of %s)", T.dres[2], T.dmax[2],
                     human((double)ph.used, hh, sizeof hh), human((double)T.h_budget, hb, sizeof hb));
+        if (T.ppart)
+            fprintf(stderr, ", %llu moved up, %llu went down in their place, %llu left the tier, %llu failed",
+                    T.pp_ups, T.pp_downs, T.pp_drops, T.pp_fail);
         if (T.chain_served)
             fprintf(stderr, "; of the chain's routed experts %.1f%% in the device's memory, %.1f%% of a decode step's",
                     100.0 * T.vram_routed / T.chain_served, T.dec_routed ? 100.0 * T.dec_vram / T.dec_routed : 0.0);

@@ -141,6 +141,7 @@ static const CuTierOps *cut_ops(void) {
 #define vkt_warm_report cut_warm_report
 
 #define VKT_TAG "[CUDA]"
+#define VKT_PPART_OK 1   /* partial-pool promotions (COLI_VK_TIER_PROMOTE_PARTIAL): cu_tensor_copy copies down too */
 #ifndef COLI_VULKAN
 #define COLI_VULKAN 1   /* vk_tier.c's body */
 #define CUT_VULKAN_DEFINED 1
