@@ -796,6 +796,17 @@ static int room_dev(int layer) {
     return -1;
 }
 
+/* room_dev for an expert the CPU computed (vkt_note, vkt_wants): with T.ppart the device's last
+ * VKT_PP_SLACK places are the promotions' (the newcomer's upload lands in one, its victim's way down
+ * frees one), or the CPU's churn would take every place a promotion makes */
+#define VKT_PP_SLACK 2
+static int room_dev_note(int layer) {
+    if (!T.ppart || kind_of(layer)) return room_dev(layer);
+    if (T.dres[0] + T.dque[0] < T.dmax[0] - VKT_PP_SLACK) return 0;
+    if (T.dres[2] + T.dque[2] < T.dmax[2]) return 2;
+    return -1;
+}
+
 /* ---- placement ------------------------------------------------------------------ */
 static uint64_t score(const VSlot *v) { return tier_lfru_score(v->heat, v->last, T.tick); }
 
@@ -883,7 +894,7 @@ void vkt_note(int layer, int eid, const VktExpertSrc *src) {
     if (T.promos[kd] >= T.promo_cap) { T.rated++; return; }
     const __typeof__(T.form[0]) *fm = &T.form[form_of(layer)];
     if (fm->gu_scales && (!src->gs || !src->us || !src->ds)) return;
-    int victim = -1, dev = room_dev(layer), vc = vcls_of(layer);
+    int victim = -1, dev = room_dev_note(layer), vc = vcls_of(layer);
     /* T.full: the device's residents give way to promote's, which keeps their host pool copy */
     if (dev < 0 && (T.full || !v->heat || (victim = pick_victim(layer, score(v), &vc)) < 0)) return;
     if (victim >= 0) dev = place_of(&T.s[victim]);   /* the newcomer takes its place, on its device or in the host pool */
@@ -926,7 +937,7 @@ int vkt_wants(int layer, int eid) {
     VSlot *v = slot(layer, eid);
     if (v->state != VS_NONE || T.promos[kind_of(layer)] >= T.promo_cap) return 0;
     int from;
-    if (room_dev(layer) < 0 && (T.full || !v->heat || pick_victim(layer, score(v), &from) < 0)) return 0;
+    if (room_dev_note(layer) < 0 && (T.full || !v->heat || pick_victim(layer, score(v), &from) < 0)) return 0;
     pthread_mutex_lock(&T.mx);
     int qfull = T.qn >= VKT_QCAP;
     pthread_mutex_unlock(&T.mx);
