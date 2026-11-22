@@ -3274,6 +3274,27 @@ static void moe_gate(Model *m, Layer *l, int E, int topk, float *scores,
     for (int k = 0; k < topk; k++) weights[k] *= c->route_scale;
 }
 
+/* V41_PHASES=1: a probe, each served turn's decode time by phase on stderr, in ms a token
+ * (ph_report); off, a mark costs one load. */
+enum { PH_ENGRAM, PH_HC, PH_ATTN, PH_GATE, PH_ISSUE, PH_CPUEXP, PH_SHARED, PH_JOIN, PH_SUM, PH_HEAD, PH_OTHER, PH_N };
+static const char *const g_ph_name[PH_N] = {"engram", "hc", "attention", "gate", "issue", "cpu experts", "shared", "join", "sum", "head", "other"};
+static double g_ph[PH_N];
+static int g_ph_on = -1, g_ph_live;   /* live: this forward is a decode step's (one row) */
+static inline int ph_on(void) {
+    if (g_ph_on < 0) { const char *e = getenv("V41_PHASES"); g_ph_on = e && *e == '1'; }
+    return g_ph_on;
+}
+#define PH_START double ph_t0_ = g_ph_live ? now_s() : 0
+#define PH_MARK(i) do { if (g_ph_live) { const double t_ = now_s(); g_ph[i] += t_ - ph_t0_; ph_t0_ = t_; } } while (0)
+static void ph_report(int tokens) {
+    if (ph_on() <= 0 || tokens < 1) return;
+    double total = 0; for (int i = 0; i < PH_N; i++) total += g_ph[i];
+    fprintf(stderr, "[v41] phases, ms a token over %d:", tokens);
+    for (int i = 0; i < PH_N; i++) fprintf(stderr, " %s %.2f", g_ph_name[i], 1e3 * g_ph[i] / tokens);
+    fprintf(stderr, " | sum %.2f\n", 1e3 * total / tokens);
+    memset(g_ph, 0, sizeof g_ph);
+}
+
 #define MOE_TOPK_MAX 64
 /* Positions routed together. Bounded so the per-chunk scratch stays a few
  * megabytes however long the prompt is, and so the experts one chunk asks for
@@ -3403,17 +3424,22 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     int dim = m->c.dim, draws = rows * topk, backbone = !strcmp(kind, "layers");
     uint8_t *taken = xmalloc((size_t)draws * 2, "device draws"), *want = taken + draws;
     const float **dev = xmalloc((size_t)draws * sizeof(*dev), "device rows");
+    PH_START;
     for (int r = 0; backbone && r < rows; r++) rt_count(layer, chosen + r * topk, topk);
     int ndev = XT(issue)(v41_tier_layer(m, kind, layer), xc, rows, topk, chosen, taken);
+    PH_MARK(PH_ISSUE);
     for (int d = 0; d < draws; d++) { want[d] = !taken[d]; if (taken[d] && backbone) ehit_mark(m, layer, chosen[d]); }
     float *contrib = xmalloc((size_t)draws * dim * sizeof(float), "expert contributions");
     float *shared = xmalloc((size_t)rows * dim * sizeof(float), "shared expert");
     moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib);
+    PH_MARK(PH_CPUEXP);
     if (with_shared) shared_ffn_down(m, l, xc, rows, shared);
+    PH_MARK(PH_SHARED);
     if (ndev && !XT(join)(dev)) {   /* the batch failed (the tier stops): those draws here */
         moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, taken, contrib);
         memset(taken, 0, (size_t)draws);
     }
+    PH_MARK(PH_JOIN);
     for (int r = 0; r < rows; r++) {
         float *o = outc + (size_t)r * dim;
         memset(o, 0, (size_t)dim * sizeof(float));
@@ -3431,6 +3457,7 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
         const float *sh = shared + (size_t)r * dim;
         if (with_shared) for (int i = 0; i < dim; i++) o[i] += sh[i];
     }
+    PH_MARK(PH_SUM);
     free(shared); free(contrib); free(taken); free(dev);
 }
 /* The tier's streaming (a big prompt chunk's cold experts on the device): a group of a
@@ -3752,12 +3779,14 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
         int rows = n - r0 < block ? n - r0 : block;
         const float *xc = x + (size_t)r0 * dim;
         float *outc = out + (size_t)r0 * dim;
+        PH_START;
         float *scores = xmalloc((size_t)rows * E * sizeof(float), "gate scores");
         mvb_rows(scores, E, &l->gate_w, xc, dim, rows);   /* the chunk's gate logits at once */
         for (int r = 0; r < rows; r++)
             moe_gate(m, l, E, topk, scores + (size_t)r * E,
                      chosen + r * topk, weights + r * topk);
         free(scores);
+        PH_MARK(PH_GATE);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
         if (XT(ready)() && v41_tier_layer(m, kind, layer) < XT(layers)()) {   /* the backbone, a stage the tier took */
             /* in MOE_ROW_CHUNK pieces, as before: the tier's buffers are sized for that many */
@@ -4776,6 +4805,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
     int start_pos = m->pos;
     const int n_all = n, start_all = start_pos;   /* the prompt's rows, whatever the tail does */
     int tail_after = -1, tail = v41_prefill_tail(c, n, spec_batch, keep_rows, &tail_after);
+    g_ph_live = n == 1 && ph_on() > 0;
     /* The index-key schedule for a batched step: which layer publishes at each of its
      * sub-steps. It has to be known before the layers run, because a layer that comes
      * later in the stack still publishes before this layer's later rows read. */
@@ -4899,7 +4929,9 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
          * before this one wrote into (the window rings, the compressor, the index keys) */
         if (coli_prompt_break()) { stopped = 1; break; }
         Layer *l = &m->L[layer];
+        PH_START;
         if (l->engram_index >= 0) engram_run(m, layer, h, n, start_pos);
+        PH_MARK(PH_ENGRAM);
         for (int k = 0; k < targets; k++) {
             if (c->spec_targets[k] != layer) continue;
             for (int t = 0; t < n; t++) {
@@ -4932,7 +4964,9 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         trace("attn_pre", layer, pre + (size_t)trace_row * hc, hc);
         trace("attn_post", layer, post + (size_t)trace_row * hc, hc);
         trace("attn_comb", layer, comb + (size_t)trace_row * hc * hc, hc * hc);
+        PH_MARK(PH_HC);
         attention_run(m, layer, branch_in, n, start_pos, branch_out);
+        PH_MARK(PH_ATTN);
         trace("attn_out", layer, branch_out + (size_t)trace_row * dim, dim);
         for (int t = 0; t < n; t++)
             coli_hc_post(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
@@ -4957,7 +4991,9 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         }
         /* Every position's FFN input is ready before any expert is read, which is
          * what lets the block share both the reads and the matmuls. */
+        PH_MARK(PH_HC);
         moe_run(m, layer, branch_in, n, branch_out);
+        ph_t0_ = g_ph_live ? now_s() : 0;   /* moe_run's parts marked themselves */
         if (trace_row >= 0 && trace_row < n) {
             trace("ffn_in", layer, branch_in + (size_t)trace_row * dim, dim);
             trace("ffn_out", layer, branch_out + (size_t)trace_row * dim, dim);
@@ -4967,6 +5003,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
                          residual + (size_t)t * hc * dim, post + (size_t)t * hc,
                          comb + (size_t)t * hc * hc, hc, dim);
         memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));   /* the FFN's, for the next block */
+        PH_MARK(PH_HC);
         if (layer == tail_after && tail > 0 && tail < n)   /* v41_prefill_tail: the prompt's tail from here on */
             v41_take_tail(m, h, pre_mix, &n, &start_pos, tail, targets, &trace_row);
     }
@@ -4987,7 +5024,9 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         }
         if (t == n - 1) trace("final", -1, collapsed, dim);
         rms_into(branch_in, collapsed, m->norm.w, dim, c->norm_eps);
+        PH_START;
         mvb(logits + (size_t)(rows_out ? t : 0) * c->vocab, &m->head, branch_in);
+        PH_MARK(PH_HEAD);
     }
     trace("logits", -1, logits + (size_t)(rows_out ? n - 1 : 0) * c->vocab, c->vocab);
     {   /* DUMP=<path>: every logits row this forward computed, for the gates that compare bits */
@@ -6059,6 +6098,7 @@ static void v41_mux_finish(Model *m, V41MuxReq *r) {
         rss_gb(), r->rq.n_prompt, r->limited,
     };
     coli_serve_write_done(stdout, r->id, &done);
+    ph_report(r->emitted);
     serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, r->rq.n_prompt, r->emitted,
                m->t_disk - r->rq.disk0, 0.0, m->t_expert - r->rq.expert0, m->t_attn - r->rq.attn0,
                m->t_engram - r->rq.engram0, (unsigned long long)(m->forwards - r->rq.forwards0));
@@ -6408,6 +6448,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             rss_gb(), n_prompt, limited,
         };
         coli_serve_write_done(stdout, command.id, &done);
+        ph_report(emitted);
         serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, n_prompt, emitted,
                    m->t_disk - disk0, 0.0, m->t_expert - expert0, m->t_attn - attn0,
                    m->t_engram - engram0, (unsigned long long)(m->forwards - forwards0));
