@@ -83,32 +83,37 @@ __global__ void __launch_bounds__(256) ccd_mhc_split_k(const float *x, const flo
     for (int i = tid; i < nm; i += 256) ms[i] = mx[p.m_off + s * p.m_row + i] * r;
     __syncthreads();
     if (tid != 0) return;
+    /* the split and the Sinkhorn steps in shared memory (red's room, no longer read), written out once:
+     * the same operations in the same order as on hp itself, so the same bits, without a global
+     * memory round trip on every one of the steps' dependent reads */
+    float *hl = red;
     const int hb = p.hp_off + s * p.hp_row, pb = p.prm_off;
     for (int i = 0; i < H; i++) {
-        hp[hb + i] = ccd_sig(ms[i] * prm[pb] + prm[pb + 3 + i]) + p.hc_eps;
-        hp[hb + H + i] = 2.f * ccd_sig(ms[H + i] * prm[pb + 1] + prm[pb + 3 + H + i]);
+        hl[i] = ccd_sig(ms[i] * prm[pb] + prm[pb + 3 + i]) + p.hc_eps;
+        hl[H + i] = 2.f * ccd_sig(ms[H + i] * prm[pb + 1] + prm[pb + 3 + H + i]);
     }
-    const int cb = hb + 2 * H, mo = 2 * H;
+    const int cb = 2 * H, mo = 2 * H;
     for (int row = 0; row < H; row++) {
         float mxv = -3.0e38f;
         for (int col = 0; col < H; col++) {
             float v = ms[mo + row * H + col] * prm[pb + 2] + prm[pb + 3 + mo + row * H + col];
-            hp[cb + row * H + col] = v;
+            hl[cb + row * H + col] = v;
             if (v > mxv) mxv = v;
         }
         float sum = 0.f;
-        for (int col = 0; col < H; col++) { float v = expf(hp[cb + row * H + col] - mxv); hp[cb + row * H + col] = v; sum += v; }
-        for (int col = 0; col < H; col++) hp[cb + row * H + col] = hp[cb + row * H + col] / sum + p.hc_eps;
+        for (int col = 0; col < H; col++) { float v = expf(hl[cb + row * H + col] - mxv); hl[cb + row * H + col] = v; sum += v; }
+        for (int col = 0; col < H; col++) hl[cb + row * H + col] = hl[cb + row * H + col] / sum + p.hc_eps;
     }
     float sums[8];
-    for (int col = 0; col < H; col++) { float sm = 0.f; for (int row = 0; row < H; row++) sm += hp[cb + row * H + col]; sums[col] = sm; }
-    for (int row = 0; row < H; row++) for (int col = 0; col < H; col++) hp[cb + row * H + col] /= sums[col] + p.hc_eps;
+    for (int col = 0; col < H; col++) { float sm = 0.f; for (int row = 0; row < H; row++) sm += hl[cb + row * H + col]; sums[col] = sm; }
+    for (int row = 0; row < H; row++) for (int col = 0; col < H; col++) hl[cb + row * H + col] /= sums[col] + p.hc_eps;
     for (int it = 1; it < p.iters; it++) {
-        for (int row = 0; row < H; row++) { float sm = 0.f; for (int col = 0; col < H; col++) sm += hp[cb + row * H + col]; sums[row] = sm; }
-        for (int row = 0; row < H; row++) for (int col = 0; col < H; col++) hp[cb + row * H + col] /= sums[row] + p.hc_eps;
-        for (int col = 0; col < H; col++) { float sm = 0.f; for (int row = 0; row < H; row++) sm += hp[cb + row * H + col]; sums[col] = sm; }
-        for (int row = 0; row < H; row++) for (int col = 0; col < H; col++) hp[cb + row * H + col] /= sums[col] + p.hc_eps;
+        for (int row = 0; row < H; row++) { float sm = 0.f; for (int col = 0; col < H; col++) sm += hl[cb + row * H + col]; sums[row] = sm; }
+        for (int row = 0; row < H; row++) for (int col = 0; col < H; col++) hl[cb + row * H + col] /= sums[row] + p.hc_eps;
+        for (int col = 0; col < H; col++) { float sm = 0.f; for (int row = 0; row < H; row++) sm += hl[cb + row * H + col]; sums[col] = sm; }
+        for (int row = 0; row < H; row++) for (int col = 0; col < H; col++) hl[cb + row * H + col] /= sums[col] + p.hc_eps;
     }
+    for (int i = 0; i < 2 * H + H * H; i++) hp[hb + i] = hl[i];
 }
 __global__ void ccd_mhc_ew_k(int mode, const float *x, const float *mx, const float *hp, float *y, CcMhc p) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -225,7 +230,9 @@ __global__ void __launch_bounds__(256) ccd_pa_scores_k(const float *q, const flo
     const int s = blockIdx.x, hg = blockIdx.y * 64, tid = threadIdx.x, H = p.H, hd = p.hd, n = p.cnt;
     const int lb = p.l_off + s * p.l_row, qb = p.q_off + s * p.q_row;
     const int hb = tid >> 4, jb = tid & 15;
-    for (int t0 = 0; t0 < n; t0 += 64) {
+    /* the tiles of 64 listed rows over gridDim.z blocks (a few rows: decode's one): each (head, row)'s
+     * score is still one thread's, in the same order */
+    for (int t0 = (int)blockIdx.z * 64; t0 < n; t0 += 64 * (int)gridDim.z) {
         __syncthreads();
         if (tid < 64) se[tid] = t0 + tid < n ? list[lb + t0 + tid] : -1;
         float acc[4][4];
@@ -339,7 +346,11 @@ static int cc_ds_attn(CcBuf *q, CcBuf *win, CcBuf *cmp, CcBuf *list, CcBuf *prm,
     const float *cm = fp(cmp ? cmp : win);
     const int *ls = reinterpret_cast<const int *>(fp(list));
     const char *e = getenv("COLI_CUDA_DSV4_PA");   /* 0: a block a (head, row) for every row */
-    if (p->S >= CC_DS_PA_MIN && p->hd % 64 == 0 && !(e && *e == '0')) {
+    /* below CC_DS_PA_MIN rows too (decode), its scores' tiles spread over blocks: the same bits as
+     * ccd_attn_k's, 64 heads reading a listed row once (COLI_CUDA_DSV4_PA_SMALL=0: ccd_attn_k) */
+    static int small = -1;
+    if (small < 0) { const char *f = getenv("COLI_CUDA_DSV4_PA_SMALL"); small = !(f && *f == '0'); }
+    if ((p->S >= CC_DS_PA_MIN || small) && p->hd % 64 == 0 && !(e && *e == '0')) {
         const size_t per = (size_t)p->H * p->cnt * sizeof(float);
         int R = (int)(((size_t)CC_DS_PA_MB << 20) / per);
         if (R < 1) R = 1;
@@ -351,7 +362,8 @@ static int cc_ds_attn(CcBuf *q, CcBuf *win, CcBuf *cmp, CcBuf *list, CcBuf *prm,
             CcDsAttn x = *p;
             x.S = p->S - r0 < R ? p->S - r0 : R;
             x.l_off += r0 * p->l_row; x.q_off += r0 * p->q_row; x.o_off += r0 * p->o_row;
-            coli_launch(ccd_pa_scores_k, dim3((unsigned)x.S, hgs), 256, 0, c->stream, fp(q), fp(win), cm, ls, fpw(g_ccd_scr), x);
+            const unsigned tz = x.S >= CC_DS_PA_MIN ? 1u : (unsigned)((p->cnt + 63) / 64);
+            coli_launch(ccd_pa_scores_k, dim3((unsigned)x.S, hgs, tz), 256, 0, c->stream, fp(q), fp(win), cm, ls, fpw(g_ccd_scr), x);
             coli_launch(ccd_pa_weights_k, dim3((unsigned)x.S, (unsigned)p->H), 256, 0, c->stream, ls, fp(prm), fpw(g_ccd_scr), fpw(g_ccd_den), x);
             coli_launch(ccd_pa_out_k, dim3((unsigned)x.S, (unsigned)(p->hd / 64), hgs), 256, 0, c->stream, fp(win), cm, ls,
                         fp(g_ccd_scr), fp(g_ccd_den), fpw(out), x);
