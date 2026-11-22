@@ -3436,6 +3436,10 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     if (with_shared && shared_first) shared_ffn_down(m, l, xc, rows, shared);
     PH_MARK(PH_SHARED);
     for (int r = 0; backbone && r < rows; r++) rt_count(layer, chosen + r * topk, topk);
+    if (backbone && rt_tracing()) {   /* ROUTE_TRACE: every row's choice, a line each */
+        for (int r = 0; r < rows; r++) rt_trace(layer, r, chosen + r * topk, weights + r * topk, topk);
+        rt_trace_end();
+    }
     int ndev = XT(issue)(v41_tier_layer(m, kind, layer), xc, rows, topk, chosen, taken);
     PH_MARK(PH_ISSUE);
     for (int d = 0; d < draws; d++) { want[d] = !taken[d]; if (taken[d] && backbone) ehit_mark(m, layer, chosen[d]); }
