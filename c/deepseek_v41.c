@@ -3731,7 +3731,13 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
         free(sc);
         LCache *nc = &m->cache[nl];
         const int tln = v41_tier_layer(m, kind, nl);
-        for (int k = 0; k < topk && bn < 4; k++) {
+        static int la_k = -1, la_n = -1;   /* V41_LOOKAHEAD_K: the predicted ranks looked at; V41_LOOKAHEAD_N: reads at most */
+        if (la_k < 0) {
+            const char *e = getenv("V41_LOOKAHEAD_K"), *f = getenv("V41_LOOKAHEAD_N");
+            la_k = e && atoi(e) > 0 ? atoi(e) : 4; la_n = f && atoi(f) > 0 ? atoi(f) : 3;   /* 4 and 3: as fast as 6 and 4, a third of the reads */
+            if (la_n > 8) la_n = 8;
+        }
+        for (int k = 0; k < topk && k < la_k && bn < la_n; k++) {
             int have = XT(resident)(tln, pch[k]);
             for (int i = 0; i < nc->n && !have; i++) have = nc->slot[i].eid == pch[k];
             if (!have) bids[bn++] = pch[k];
