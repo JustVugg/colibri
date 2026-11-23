@@ -2477,6 +2477,9 @@ static float hy_bf16(float v) {
     b &= 0xffff0000u; memcpy(&v, &b, 4);
     return v;
 }
+static inline float hy_pow2(int k) {   /* 2^k for k in [-126, 127], exactly */
+    const uint32_t b = (uint32_t)(k + 127) << 23; float f; memcpy(&f, &b, 4); return f;
+}
 static float hy_e4m3(float x) {   /* |x| <= 448: the nearest E4M3 value, ties to even */
     float a = fabsf(x), r;
     if (a == 0.f) return x;
@@ -2490,32 +2493,35 @@ static float hy_e4m3(float x) {   /* |x| <= 448: the nearest E4M3 value, ties to
         const int E = (int)((b >> 23) & 0xffu) - 127;
         uint32_t sig = 0x800000u | (b & 0x7fffffu), q = sig >> 20, rem = sig & 0xfffffu;
         if (rem > 0x80000u || (rem == 0x80000u && (q & 1u))) q++;
-        r = ldexpf((float)q, E - 3);
+        r = (float)q * hy_pow2(E - 3);   /* exact, as ldexpf's */
     }
     return x < 0.f ? -r : r;
 }
-static void hy_act_v4(float *h, const float *g, const float *u, int I, float limit, float w) {
-    for (int o = 0; o < I; o++) {
+/* hy_act_v4 for the values [b0, b1) of one block of 128 (b0 a multiple of 128): the elementwise part,
+ * then the block's scale and its E4M3 values. Blocks are independent, so a team takes them apart */
+static void hy_act_v4_blk(float *h, const float *g, const float *u, int b0, int b1, float limit, float w) {
+    for (int o = b0; o < b1; o++) {
         float gv = hy_bf16(g[o]), uv = hy_bf16(u[o]);
         if (limit > 0.f) { gv = gv < limit ? gv : limit; uv = uv < -limit ? -limit : uv > limit ? limit : uv; }
         const float sg = gv >= 0.f ? 1.f / (1.f + expf(-gv)) : expf(gv) / (1.f + expf(gv));
         h[o] = hy_bf16(gv * sg * uv * w);
     }
-    for (int b0 = 0; b0 < I; b0 += 128) {
-        const int b1 = b0 + 128 < I ? b0 + 128 : I;
-        float amax = 0.f;
-        for (int o = b0; o < b1; o++) amax = fmaxf(amax, fabsf(h[o]));
-        const float m = fmaxf(amax, 1e-4f);
-        uint32_t mb; memcpy(&mb, &m, 4);
-        const int E = (int)((mb >> 23) & 0xffu) - 127;
-        int e = (mb & 0x7fffffu) <= 0x600000u ? E - 8 : E - 7;
-        e = e < -126 ? -126 : e > 126 ? 126 : e;
-        for (int o = b0; o < b1; o++) {
-            float v = ldexpf(h[o], -e);
-            v = v < -448.f ? -448.f : v > 448.f ? 448.f : v;
-            h[o] = ldexpf(hy_e4m3(v), e);
-        }
+    float amax = 0.f;
+    for (int o = b0; o < b1; o++) amax = fmaxf(amax, fabsf(h[o]));
+    const float m = fmaxf(amax, 1e-4f);
+    uint32_t mb; memcpy(&mb, &m, 4);
+    const int E = (int)((mb >> 23) & 0xffu) - 127;
+    int e = (mb & 0x7fffffu) <= 0x600000u ? E - 8 : E - 7;
+    e = e < -126 ? -126 : e > 126 ? 126 : e;
+    const float down = hy_pow2(-e), up = hy_pow2(e);   /* 2^+-e times a value: ldexpf's result, a multiply */
+    for (int o = b0; o < b1; o++) {
+        float v = h[o] * down;
+        v = v < -448.f ? -448.f : v > 448.f ? 448.f : v;
+        h[o] = hy_e4m3(v) * up;
     }
+}
+static void hy_act_v4(float *h, const float *g, const float *u, int I, float limit, float w) {
+    for (int b0 = 0; b0 < I; b0 += 128) hy_act_v4_blk(h, g, u, b0, b0 + 128 < I ? b0 + 128 : I, limit, w);
 }
 /* pw: the pairs' route weights for DeepSeek V4's expert (hy_act_v4, the weight in the row as
  * the device's), NULL for SwiGLU */
@@ -2607,14 +2613,25 @@ static int host_pairs(const VktHostExpert *const *hx, const float *const *xr, in
                 host_rows(gu + (size_t)q0 * 2 * I + o, 2 * I, &ag[g], &pg[g], xo + q0, row, h->tg, D, tmp, rs, h->gsgu);
             }
         }
-        #pragma omp for schedule(static)
-        for (int q = 0; q < np; q++) {
-            const float *g = gu + (size_t)q * 2 * I, *u = g + I; float *h = hh + (size_t)q * I;
-            if (pw) { hy_act_v4(h, g, u, I, limit, pw[ord[q]]); continue; }
-            for (int o = 0; o < I; o++) {
-                float gv = g[o], uv = u[o];
-                if (limit > 0.f) { gv = gv < limit ? gv : limit; uv = uv < -limit ? -limit : uv > limit ? limit : uv; }
-                h[o] = gv / (1.f + expf(-gv)) * uv;
+        if (pw) {   /* DeepSeek V4's activation by blocks of 128 over the team (a step's pair or two had been
+                     * one thread's each, the rest of the team at the barrier); pw is the team's, so every
+                     * thread takes this branch */
+            const int nb = (I + 127) / 128;
+            #pragma omp for schedule(static)
+            for (int t = 0; t < np * nb; t++) {
+                const int q = t / nb, b0 = (t % nb) * 128;
+                const float *g = gu + (size_t)q * 2 * I, *u = g + I;
+                hy_act_v4_blk(hh + (size_t)q * I, g, u, b0, b0 + 128 < I ? b0 + 128 : I, limit, pw[ord[q]]);
+            }
+        } else {
+            #pragma omp for schedule(static)
+            for (int q = 0; q < np; q++) {
+                const float *g = gu + (size_t)q * 2 * I, *u = g + I; float *h = hh + (size_t)q * I;
+                for (int o = 0; o < I; o++) {
+                    float gv = g[o], uv = u[o];
+                    if (limit > 0.f) { gv = gv < limit ? gv : limit; uv = uv < -limit ? -limit : uv > limit ? limit : uv; }
+                    h[o] = gv / (1.f + expf(-gv)) * uv;
+                }
             }
         }
         if (!f8) {   /* f8 is the team's, so every thread takes the same branch */

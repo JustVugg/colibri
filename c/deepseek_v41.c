@@ -3493,9 +3493,10 @@ static struct {
     int eid[64];
     unsigned long long jobs, loads;
     /* the look-ahead (V41_LOOKAHEAD): the next layer's predicted experts, read after this layer's */
-    int bn, blayer, busy2, stop2, rn, rlayer;
+    int bn, blayer, busy2, stop2, rn, rlayer, wlayer;   /* wlayer: the cache the worker reads into now, -1 none */
     LCache *bcache;
     int beid[8], reid[8];   /* reid: what it read, for the next layer to count as used */
+    int pn, player, peid[8];   /* the look-ahead before (its reads, once a new one starts) */
     unsigned long long bjobs;
 } g_fa = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0, NULL, NULL, NULL, {0}, 0, 0};
 /* V41_LOOKAHEAD (on): in a decode step the CUDA chain's frame also computes the next layer's router logits
@@ -3550,22 +3551,31 @@ static void *fa_main(void *arg) {
     for (;;) {
         while (!g_fa.have) pthread_cond_wait(&g_fa.cv, &g_fa.mx);
         g_fa.have = 0;
-        const int nb = g_fa.bn, bl = g_fa.blayer;
-        int beid[8];
+        /* the job, taken whole: the next may be handed in while this one's look-ahead runs */
+        const int na = g_fa.n, al = g_fa.layer, nb = g_fa.bn, bl = g_fa.blayer;
+        int aeid[64], beid[8];
+        memcpy(aeid, g_fa.eid, (size_t)na * sizeof(int));
         memcpy(beid, g_fa.beid, (size_t)nb * sizeof(int));
-        LCache *bc = g_fa.bcache;
+        LCache *ac = g_fa.cache, *bc = g_fa.bcache;
+        Model *m = g_fa.m; const char *kind = g_fa.kind;
+        g_fa.wlayer = na ? al : -1;
         pthread_mutex_unlock(&g_fa.mx);
-        const int got = g_fa.n ? fa_prefetch(g_fa.m, g_fa.cache, g_fa.kind, g_fa.layer, g_fa.eid, g_fa.n) : 0;
+        const int got = na ? fa_prefetch(m, ac, kind, al, aeid, na) : 0;
         pthread_mutex_lock(&g_fa.mx);
         g_fa.loads += (unsigned long long)got; g_fa_loads += (unsigned long long)got;
-        g_fa.busy = 0;
+        g_fa.busy = 0; g_fa.wlayer = -1;
         pthread_cond_broadcast(&g_fa.done);
+        if (g_fa.rn) { g_fa.pn = g_fa.rn; g_fa.player = g_fa.rlayer; memcpy(g_fa.peid, g_fa.reid, (size_t)g_fa.rn * sizeof(int)); }
         g_fa.rn = 0; g_fa.rlayer = bl;
-        for (int k = 0; k < nb && !g_fa.stop2; k++) {   /* the look-ahead, one expert at a time */
+        /* the look-ahead, one expert at a time, until the next job comes (it is about the layer after) */
+        for (int k = 0; k < nb && !g_fa.stop2 && !g_fa.have; k++) {
+            g_fa.wlayer = bl;
             pthread_mutex_unlock(&g_fa.mx);
-            const int r = fa_prefetch(g_fa.m, bc, g_fa.kind, bl, &beid[k], 1);
+            const int r = fa_prefetch(m, bc, kind, bl, &beid[k], 1);
             pthread_mutex_lock(&g_fa.mx);
+            g_fa.wlayer = -1;
             if (r) { g_fa.reid[g_fa.rn++] = beid[k]; g_fa_bloads++; }
+            pthread_cond_broadcast(&g_fa.done);
         }
         g_fa.busy2 = 0;
         pthread_cond_broadcast(&g_fa.done);
@@ -3602,23 +3612,32 @@ static int fa_start(Model *m, LCache *cache, const char *kind, int layer, const 
     memcpy(g_fa.eid, ids, (size_t)n * sizeof(int));
     g_fa.bn = bn > 8 ? 8 : bn; g_fa.bcache = bcache; g_fa.blayer = blayer;
     if (g_fa.bn) memcpy(g_fa.beid, bids, (size_t)g_fa.bn * sizeof(int));
-    g_fa.have = 1; g_fa.busy = 1; g_fa.busy2 = 1; g_fa.stop2 = 0; g_fa.jobs += n > 0; g_fa.bjobs += g_fa.bn > 0;
+    g_fa.have = 1; g_fa.busy = n > 0; g_fa.busy2 = 1; g_fa.stop2 = 0; g_fa.jobs += n > 0; g_fa.bjobs += g_fa.bn > 0;
     pthread_cond_signal(&g_fa.cv);
     pthread_mutex_unlock(&g_fa.mx);
     return n > 0;
 }
 /* the look-ahead stopped after the read in flight and waited for: before a layer touches its cache. How
  * many of the experts it read into `layer`'s cache are among ids[0..n) (counted as used) */
+/* a layer about to be computed: the look-ahead into its cache reads no more (the one in flight ends) */
+static void fa_stop_ahead(int layer) {
+    if (!g_fa.started) return;
+    pthread_mutex_lock(&g_fa.mx);
+    if (g_fa.busy2 && g_fa.rlayer == layer) g_fa.stop2 = 1;
+    pthread_mutex_unlock(&g_fa.mx);
+}
 static void fa_wait_ahead(int layer, const int *ids, const uint8_t *want, int n) {
     if (!g_fa.started) return;
     pthread_mutex_lock(&g_fa.mx);
-    g_fa.stop2 = 1;
-    while (g_fa.busy || g_fa.busy2) pthread_cond_wait(&g_fa.done, &g_fa.mx);
-    g_fa.stop2 = 0;
-    if (g_fa.rlayer == layer && ids)
-        for (int k = 0; k < g_fa.rn; k++)
-            for (int d = 0; d < n; d++) if (want[d] && ids[d] == g_fa.reid[k]) { g_fa_bused++; break; }
-    g_fa.rn = 0;
+    if (g_fa.busy2 && g_fa.rlayer == layer) g_fa.stop2 = 1;
+    while (g_fa.wlayer == layer || (g_fa.busy2 && g_fa.rlayer == layer)) pthread_cond_wait(&g_fa.done, &g_fa.mx);   /* the reads into this cache done */
+    for (int w = 0; w < 2 && ids; w++) {   /* what the look-ahead read into this layer's cache, used here */
+        int *rn = w ? &g_fa.pn : &g_fa.rn; const int *re = w ? g_fa.peid : g_fa.reid;
+        if ((w ? g_fa.player : g_fa.rlayer) != layer) continue;
+        for (int k = 0; k < *rn; k++)
+            for (int d = 0; d < n; d++) if (want[d] && ids[d] == re[k]) { g_fa_bused++; break; }
+        *rn = 0;
+    }
     pthread_mutex_unlock(&g_fa.mx);
 }
 static void fa_wait(void) {
@@ -3657,11 +3676,7 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
      * below takes every contribution in the same order either way */
     /* the look-ahead into this layer's cache done before it is read; then the next layer's predicted
      * experts that neither the tier nor its cache holds (a decode row, the chain's logits) */
-    {
-        const double tl = g_ph_live ? now_s() : 0;
-        fa_wait_ahead(layer, chosen, want, draws);
-        if (g_ph_live) g_ph_lawait += now_s() - tl;
-    }
+    fa_stop_ahead(layer);   /* waited for only before this layer's cache is read (fa_wait_ahead) */
     int bids[8], bn = 0;
     const int nl = layer + 1;
     if (ndev && backbone && rows == 1 && g_v41_next_scores && la_on() && nl < m->c.n_layers && topk <= MOE_TOPK_MAX && la_ready()) {
@@ -3680,7 +3695,12 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
         }
     }
     const int ahead = ndev && fa_start(m, cache, kind, layer, chosen, want, draws, bn ? &m->cache[nl] : NULL, nl, bids, bn);
-    if (!ahead) moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib);
+    if (!ahead) {
+        const double tl = g_ph_live ? now_s() : 0;
+        fa_wait_ahead(layer, chosen, want, draws);
+        if (g_ph_live) g_ph_lawait += now_s() - tl;
+        moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib);
+    }
     PH_MARK(PH_CPUEXP);
     if (with_shared && !shared_first) shared_ffn_down(m, l, xc, rows, shared);
     PH_MARK(PH_SHARED);
@@ -3689,6 +3709,7 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     if (ahead) {
         const double tw = g_ph_live ? now_s() : 0;
         fa_wait();
+        fa_wait_ahead(layer, chosen, want, draws);
         if (g_ph_live) g_ph_fawait += now_s() - tw;
         moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib); PH_MARK(PH_CPUEXP);
     }
