@@ -97,6 +97,7 @@ static struct {
     int inflight, failed, nrows;
     std::vector<ColiVkTensor *> pending;   /* freed while a batch was in flight */
     ColiVkXbStats st;
+    uint8_t *dS; size_t scap;          /* a split step's host pool parts, copied up (cu_issue_core) */
 } C;
 
 /* COLI_VK_DEV2: the tier's second device (vk_tier.c's d2: its own residents, its own batch beside
@@ -757,21 +758,69 @@ static int cu_issue_batched(ColiVkExpert *const *ex, const int *rows, int count,
     const uint4 *gh = bd_xq_quant_rows(C.dG, tot, (int)I, st);
     return gh && bd_gemv_batch_launch(Dn, n, e0->d->fmt, C.tab, e0->d->I, e0->d->O, e0->d->rowWords, gh, tot, C.smem_max, st);
 }
+/* a split part's bytes: gate's and up's first cols rows, down's first cols columns (rows padded to words) */
+static size_t cu_split_bytes(const ColiVkExpert *e, int cols, size_t *dcb) {
+    *dcb = (cu_row_bytes(e->d->fmt, cols) + 3) / 4 * 4;
+    const size_t a = ((size_t)cols * e->g->rowWords * 4 + 255) / 256 * 256, b = ((size_t)cols * e->u->rowWords * 4 + 255) / 256 * 256;
+    return a + b + ((size_t)e->d->O * *dcb + 255) / 256 * 256;
+}
+static int cu_issue_core(ColiVkExpert *const *ex, const int *rows, int count, const float *const *xrows, const float *wrows,
+                         ColiVkExpert *const *pex, const float *const *pxr, const float *pw, int pn, int cols);
 static int cu_xb_issue_w(ColiVkExpert *const *ex, const int *rows, int count, const float *const *xrows, const float *wrows) {
-    if (!C.xb || C.inflight || cu_sub_any() || count < 1 || !cu_set()) return 0;
+    return cu_issue_core(ex, rows, count, xrows, wrows, NULL, NULL, NULL, 0, 0);
+}
+/* the batch and pn host pool experts over their first cols of the hidden dimension (the CPU the rest) */
+static int cu_xb_issue_split(ColiVkExpert *const *ex, const int *rows, int count, const float *const *xrows, const float *wrows,
+                             ColiVkExpert *const *pex, const float *const *pxr, const float *pw, int pn, int cols) {
+    if (g_exact || pn < 1 || cols < 256 || cols % 256 || cols >= C.I) return 0;
+    for (int q = 0; q < pn; q++) {
+        const ColiVkExpert *e = pex[q];
+        if (!e || !e->g->hw || !e->u->hw || !e->d->hw || !cu_bd_fmt(e->g->fmt) || !cu_bd_fmt(e->d->fmt) ||
+            e->g->O != C.I || e->d->I != C.I || e->d->O != C.D) return 0;
+    }
+    return cu_issue_core(ex, rows, count, xrows, wrows, pex, pxr, pw, pn, cols);
+}
+static int cu_issue_core(ColiVkExpert *const *ex, const int *rows, int count, const float *const *xrows, const float *wrows,
+                         ColiVkExpert *const *pex, const float *const *pxr, const float *pw, int pn, int cols) {
+    if (!C.xb || C.inflight || cu_sub_any() || count < 0 || (count < 1 && pn < 1) || !cu_set()) return 0;
     int tot = 0;
     for (int c = 0; c < count; c++) tot += rows[c];
-    if (tot < 1 || !cu_grow(tot)) return 0;
+    if (tot + pn < 1 || !cu_grow(tot + pn)) return 0;
     const size_t D = (size_t)C.D, I = (size_t)C.I;
     for (int j = 0; j < tot; j++) {
         memcpy(C.hX + (size_t)j * D, xrows[j], D * 4);
         C.hW[j] = wrows ? wrows[j] : 1.f;
     }
+    for (int q = 0; q < pn; q++) {
+        memcpy(C.hX + (size_t)(tot + q) * D, pxr[q], D * 4);
+        C.hW[tot + q] = pw ? pw[q] : 1.f;
+    }
+    size_t need = 0, dcb = 0;
+    for (int q = 0; q < pn; q++) need += cu_split_bytes(pex[q], cols, &dcb);
+    if (need > C.scap) {
+        cudaFree(C.dS); C.dS = NULL; C.scap = 0;
+        if (cudaMalloc(&C.dS, need) != cudaSuccess) { cudaGetLastError(); return 0; }
+        C.scap = need;
+    }
+    const int all = tot + pn;
     cudaStream_t st = C.xs;
     int ok = cudaEventRecord(C.e0, st) == cudaSuccess &&
-             cudaMemcpyAsync(C.dX, C.hX, (size_t)tot * D * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-             (C.act != 2 || cudaMemcpyAsync(C.dW, C.hW, (size_t)tot * 4, cudaMemcpyHostToDevice, st) == cudaSuccess);
-    const int batched = ok && cu_issue_batched(ex, rows, count, tot, st);
+             cudaMemcpyAsync(C.dX, C.hX, (size_t)all * D * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+             (C.act != 2 || cudaMemcpyAsync(C.dW, C.hW, (size_t)all * 4, cudaMemcpyHostToDevice, st) == cudaSuccess);
+    /* the split parts' bytes up first (the copy engine, the host pool's pinned rows), so their copies run under the
+     * batch's kernels */
+    for (size_t q = 0, off = 0; ok && q < (size_t)pn; q++) {
+        const ColiVkExpert *e = pex[q];
+        const size_t sz = cu_split_bytes(e, cols, &dcb);
+        const size_t ga = ((size_t)cols * e->g->rowWords * 4 + 255) / 256 * 256, ua = ((size_t)cols * e->u->rowWords * 4 + 255) / 256 * 256;
+        uint8_t *sg = C.dS + off, *su = sg + ga, *sd = su + ua;
+        ok = cudaMemcpyAsync(sg, e->g->hw, (size_t)cols * e->g->rowWords * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+             cudaMemcpyAsync(su, e->u->hw, (size_t)cols * e->u->rowWords * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+             cudaMemcpy2DAsync(sd, dcb, e->d->hw, (size_t)e->d->rowWords * 4, cu_row_bytes(e->d->fmt, cols), (size_t)e->d->O,
+                               cudaMemcpyHostToDevice, st) == cudaSuccess;
+        off += sz;
+    }
+    const int batched = ok && count > 0 && cu_issue_batched(ex, rows, count, tot, st);
     if (!batched) cudaGetLastError();   /* a declined batch's launch error, if any: the loop does it all */
     for (int c = 0, r0 = 0; c < count && ok && !batched; r0 += rows[c], c++) {
         const int n = rows[c];
@@ -785,7 +834,52 @@ static int cu_xb_issue_w(ColiVkExpert *const *ex, const int *rows, int count, co
         if (C.act == 2) cu_act_v4_k<<<dim3((unsigned)((I + 127) / 128), (unsigned)n), 128, 0, st>>>(g, C.dW + r0, n, (int)I);
         ok = cudaPeekAtLastError() == cudaSuccess && cu_gemv(C.dY + (size_t)r0 * D, g, e->d, n, st);
     }
-    ok = ok && cudaMemcpyAsync(C.hY, C.dY, (size_t)tot * D * 4, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+    /* the split parts, one launch a matrix for all of them where their form is one (a layer's), as the batch */
+    int pbat = ok && pn > 1 && pn <= BD_BATCH_MAX;
+    for (int q = 1; pbat && q < pn; q++)
+        pbat = pex[q]->g->fmt == pex[0]->g->fmt && pex[q]->u->fmt == pex[0]->g->fmt && pex[q]->d->fmt == pex[0]->d->fmt &&
+               pex[q]->g->rowWords == pex[0]->g->rowWords && pex[q]->u->rowWords == pex[0]->g->rowWords &&
+               pex[q]->d->rowWords == pex[0]->d->rowWords;
+    pbat = pbat && pex[0]->u->fmt == pex[0]->g->fmt && pex[0]->u->rowWords == pex[0]->g->rowWords;
+    if (pbat) {
+        BdBatch G = {}, U = {}, Dn = {};
+        const size_t ga = ((size_t)cols * pex[0]->g->rowWords * 4 + 255) / 256 * 256;
+        for (int q = 0, off = 0; q < pn; q++) {
+            const size_t sz = cu_split_bytes(pex[q], cols, &dcb);
+            G.W[q] = (const bd_u32 *)(C.dS + off); G.y[q] = C.dG + (size_t)(tot + q) * I; G.r[q] = tot + q;
+            U.W[q] = (const bd_u32 *)(C.dS + off + ga); U.y[q] = C.dU + (size_t)(tot + q) * I; U.r[q] = tot + q;
+            Dn.W[q] = (const bd_u32 *)(C.dS + off + 2 * ga); Dn.y[q] = C.dY + (size_t)(tot + q) * D; Dn.r[q] = q;
+            off += (int)sz;
+        }
+        const uint4 *gx = bd_xq_quant_rows(C.dX, all, (int)D, st);
+        pbat = gx && bd_gemv_batch_launch(G, pn, pex[0]->g->fmt, C.tab, (int)D, cols, pex[0]->g->rowWords, gx, all, C.smem_max, st) &&
+               bd_gemv_batch_launch(U, pn, pex[0]->g->fmt, C.tab, (int)D, cols, pex[0]->g->rowWords, gx, all, C.smem_max, st);
+        if (pbat) {   /* the activations over the rows' first cols only (their blocks of 128 are the row's) */
+            float *g = C.dG + (size_t)tot * I, *u = C.dU + (size_t)tot * I;
+            cu_act_k<<<(unsigned)(((long)pn * (long)I + 255) / 256), 256, 0, st>>>(g, u, (long)pn * (long)I, C.act, C.limit, C.a, C.b);
+            if (C.act == 2) cu_act_v4_k<<<dim3((unsigned)((cols + 127) / 128), (unsigned)pn), 128, 0, st>>>(g, C.dW + tot, pn, (int)I);
+            const uint4 *gh = cudaPeekAtLastError() == cudaSuccess ? bd_xq_quant_rows(g, pn, cols, st, (int)I) : nullptr;
+            pbat = gh && bd_gemv_batch_launch(Dn, pn, pex[0]->d->fmt, C.tab, cols, (int)D, (int)(dcb / 4), gh, pn, C.smem_max, st);
+        }
+        if (!pbat) cudaGetLastError();   /* the loop below does them one by one */
+    }
+    for (size_t q = 0, off = 0; ok && !pbat && q < (size_t)pn; q++) {   /* the split parts: views of the copies, cols wide */
+        const ColiVkExpert *e = pex[q];
+        const size_t sz = cu_split_bytes(e, cols, &dcb);
+        const size_t ga = ((size_t)cols * e->g->rowWords * 4 + 255) / 256 * 256, ua = ((size_t)cols * e->u->rowWords * 4 + 255) / 256 * 256;
+        ColiVkTensor tg = *e->g, tu = *e->u, td = *e->d;
+        tg.w = C.dS + off; tg.O = cols; tu.w = C.dS + off + ga; tu.O = cols;
+        td.w = C.dS + off + ga + ua; td.I = cols; td.rowWords = (int)(dcb / 4);
+        const size_t r = (size_t)tot + q;
+        float *g = C.dG + r * I, *u = C.dU + r * I;
+        ok = cu_gemv(g, C.dX + r * D, &tg, 1, st) && cu_gemv(u, C.dX + r * D, &tu, 1, st);
+        if (!ok) break;
+        cu_act_k<<<(unsigned)((cols + 255) / 256), 256, 0, st>>>(g, u, (long)cols, C.act, C.limit, C.a, C.b);
+        if (C.act == 2) cu_act_v4_k<<<dim3((unsigned)((cols + 127) / 128), 1u), 128, 0, st>>>(g, C.dW + r, 1, cols);
+        ok = cudaPeekAtLastError() == cudaSuccess && cu_gemv(C.dY + r * D, g, &td, 1, st);
+        off += sz;
+    }
+    ok = ok && cudaMemcpyAsync(C.hY, C.dY, (size_t)all * D * 4, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
          cudaEventRecord(C.e1, st) == cudaSuccess;
     if (!ok) {   /* nothing to join: the caller computes these experts */
         cudaStreamSynchronize(st);
@@ -796,7 +890,7 @@ static int cu_xb_issue_w(ColiVkExpert *const *ex, const int *rows, int count, co
         std::lock_guard<std::mutex> lk(C.mx);
         C.inflight = 1;
     }
-    C.nrows = tot;
+    C.nrows = all;
     C.st.batches++; C.st.experts += (unsigned long long)count; C.st.rows += (unsigned long long)tot;
     C.st.gemv_batches++;
     return 1;
@@ -1116,6 +1210,6 @@ static const CuTierOps g_ops = {
     cu_xb_expert_tensors, cu_xb_expert_entry, cu_xb_issue_w, cu_xb_issue_dev, cu_xb_join, cu_xb_join_dev, cu_xb_busy_dev,
     cu_xb_stats,
     cu_xb_step_begin, cu_xb_step_sum, cu_xb_step_end, cu_xb_sub_fit, cu_xb_sub_reserve, cu_xb_sub_issue, cu_xb_sub_issue_step,
-    cu_xb_sub_join, cu_xb_sub_busy, cu_xb_sub_copy, cu_xb_sub_copy_drop,
+    cu_xb_sub_join, cu_xb_sub_busy, cu_xb_sub_copy, cu_xb_sub_copy_drop, cu_xb_issue_split,
 };
 extern "C" COLI_CUDA_DLLEXPORT const CuTierOps *coli_cuda_tier_ops(void) { return &g_ops; }

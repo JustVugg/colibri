@@ -190,6 +190,9 @@ static struct {
     int hy_big;                          /* a prompt step's host pool experts of at most hy_big rows on the CPU too (0: none) */
     unsigned long long hyb_steps, hyb_pairs;
     VktHostExpert *hy_v; const VktHostExpert **hy_hx; const float **hy_x;
+    ColiVkExpert **hy_ex;                /* the pairs' tier experts (a split step's device parts) */
+    int hy_split, hy_dev0;               /* a split step's columns on the device (0: none), its rows after hy_dev0 */
+    unsigned long long hy_split_steps, hy_split_pairs;
     float *hy_gu, *hy_hh, *hy_out, *hy_w, *hy_xb; const float **hy_src; int hy_nx, hy_xcap;
     unsigned long long hy_steps, hy_pairs; double hy_ms;
     int max_dev_rows;
@@ -1777,6 +1780,15 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
 }
 static int host_pairs(const VktHostExpert *const *hx, const float *const *xr, int np, int D, int I,
                       float limit, int nt, float *gu, float *hh, float *dn, const float *pw);
+static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, int np, int D, int I,
+                        float limit, int nt, float *gu, float *hh, float *dn, const float *pw, int a0);
+/* COLI_VK_HYBRID_SPLIT=cols: a decode row's host pool pairs split with the device (VKT_SPLIT_OK, the CUDA tier),
+ * cols a multiple of 256 below the hidden width; 0 (the default) none */
+static int hybrid_split_cols(void) {
+    static int c = -1;
+    if (c < 0) { const char *e = getenv("COLI_VK_HYBRID_SPLIT"); c = e && *e ? atoi(e) : 0; if (c < 0 || c % 256) c = 0; }
+    return c;
+}
 static int join_big(const float **rows) {
     double t0 = vkt_now_ms(), tc = t0 - T.t_issued;
     T.cpu_ms += tc;
@@ -2544,7 +2556,14 @@ static void hy_act_v4(float *h, const float *g, const float *u, int I, float lim
  * the device's), NULL for SwiGLU */
 static int host_pairs(const VktHostExpert *const *hx, const float *const *xr, int np, int D, int I,
                       float limit, int nt, float *gu, float *hh, float *dn, const float *pw) {
+    return host_pairs_a(hx, xr, np, D, I, limit, nt, gu, hh, dn, pw, 0);
+}
+/* a0 > 0 (a split step, every pair one row): the hidden dimension from a0 on only, gate's and up's rows and
+ * down's columns; the device computed the rest */
+static int host_pairs_a(const VktHostExpert *const *hx, const float *const *xr, int np, int D, int I,
+                        float limit, int nt, float *gu, float *hh, float *dn, const float *pw, int a0) {
     if (np < 1) return 1;
+    if (a0 < 0 || a0 >= I || a0 % 256) return 0;
     /* The pairs of one expert side by side (q: their place in ord), a group reading the
      * expert's rows once for all of its pairs: a prompt step's experts of a few rows, or the
      * rows of a decode step's draft that share one. gu and hh go in that order, dn in p's. */
@@ -2602,11 +2621,13 @@ static int host_pairs(const VktHostExpert *const *hx, const float *const *xr, in
         /* a group's rows by eight (gq_rows_f8 where the type has the kernel; colibri's int4 pairs
          * in fours through host_rows4), one by one where not or where eight would cross gate into
          * up; the rows handed out as hy_sched says (schedule(runtime)) */
-        const int cgu = (2 * I + 7) / 8, cd = (D + 7) / 8;
+        const int cgu = a0 ? 2 * ((I - a0) / 8) : (2 * I + 7) / 8, cd = (D + 7) / 8, chf = (I - a0) / 8;
         #pragma omp for schedule(runtime)
         for (int64_t c = 0; c < (int64_t)ng * cgu; c++) {
             if (!tmp) continue;
-            const int g = (int)(c / cgu), o0 = (int)(c % cgu) * 8, o1 = o0 + 8 < 2 * I ? o0 + 8 : 2 * I, q0 = gs[g];
+            const int g = (int)(c / cgu), k_ = (int)(c % cgu);
+            const int o0 = a0 ? (k_ < chf ? a0 + 8 * k_ : I + a0 + 8 * (k_ - chf)) : k_ * 8;
+            const int o1 = o0 + 8 < 2 * I ? o0 + 8 : 2 * I, q0 = gs[g];
             const VktHostExpert *h = hx[ord[q0]];
             const int whole = o1 - o0 == 8 && (o1 <= I || o0 >= I);
             if (whole && h->tg >= 0 && gq_f8_ok(h->tg, D)) {
@@ -2633,10 +2654,10 @@ static int host_pairs(const VktHostExpert *const *hx, const float *const *xr, in
         if (pw) {   /* DeepSeek V4's activation by blocks of 128 over the team (a step's pair or two had been
                      * one thread's each, the rest of the team at the barrier); pw is the team's, so every
                      * thread takes this branch */
-            const int nb = (I + 127) / 128;
+            const int nb = (I + 127) / 128 - a0 / 128;
             #pragma omp for schedule(static)
             for (int t = 0; t < np * nb; t++) {
-                const int q = t / nb, b0 = (t % nb) * 128;
+                const int q = t / nb, b0 = a0 + (t % nb) * 128;
                 const float *g = gu + (size_t)q * 2 * I, *u = g + I;
                 hy_act_v4_blk(hh + (size_t)q * I, g, u, b0, b0 + 128 < I ? b0 + 128 : I, limit, pw[ord[q]]);
             }
@@ -2644,7 +2665,7 @@ static int host_pairs(const VktHostExpert *const *hx, const float *const *xr, in
             #pragma omp for schedule(static)
             for (int q = 0; q < np; q++) {
                 const float *g = gu + (size_t)q * 2 * I, *u = g + I; float *h = hh + (size_t)q * I;
-                for (int o = 0; o < I; o++) {
+                for (int o = a0; o < I; o++) {
                     float gv = g[o], uv = u[o];
                     if (limit > 0.f) { gv = gv < limit ? gv : limit; uv = uv < -limit ? -limit : uv > limit ? limit : uv; }
                     h[o] = gv / (1.f + expf(-gv)) * uv;
@@ -2654,7 +2675,8 @@ static int host_pairs(const VktHostExpert *const *hx, const float *const *xr, in
         if (!f8) {   /* f8 is the team's, so every thread takes the same branch */
             #pragma omp for schedule(static)
             for (int g = 0; g < ng; g++)
-                if (gq_act_set(&ah[g], hh + (size_t)gs[g] * I, gs[g + 1] - gs[g], I) || hy_act_prep(&ph[g], &ah[g])) {
+                if ((a0 && gs[g + 1] - gs[g] != 1) ||
+                    gq_act_set(&ah[g], hh + (size_t)gs[g] * I + a0, gs[g + 1] - gs[g], I - a0) || hy_act_prep(&ph[g], &ah[g])) {
                     #pragma omp atomic write
                     err = 1;
                 }
@@ -2664,10 +2686,12 @@ static int host_pairs(const VktHostExpert *const *hx, const float *const *xr, in
             if (!tmp) continue;
             const int g = (int)(c / cd), o0 = (int)(c % cd) * 8, o1 = o0 + 8 < D ? o0 + 8 : D, q0 = gs[g];
             const VktHostExpert *h = hx[ord[q0]];
-            if (o1 - o0 == 8 && h->td >= 0 && gq_f8_ok(h->td, I)) {
-                gq_rows_f8(dy + (size_t)q0 * D + o0, D, &ah[g], h->d + (size_t)o0 * h->rd, (int64_t)h->rd, h->td, I, 8);
+            if (o1 - o0 == 8 && h->td >= 0 && gq_f8_ok(h->td, I - a0)) {
+                gq_rows_f8(dy + (size_t)q0 * D + o0, D, &ah[g], h->d + (size_t)o0 * h->rd + (a0 ? gq_row_bytes(h->td, a0) : 0),
+                           (int64_t)h->rd, h->td, I - a0, 8);
                 continue;
             }
+            if (a0) continue;   /* a split step's types all take gq_rows_f8 (the issue checked) */
             const size_t nsc = h->gsd ? (size_t)(I + h->gsd - 1) / h->gsd : 1;
             if (o1 - o0 == 8 && h->td < 0) {
                 for (int o = o0; o < o1; o += 4)
@@ -2723,7 +2747,8 @@ static int grow_hy(int n, int np) {
         float *u = realloc(T.hy_hh, (size_t)nc * I * sizeof(float)); if (u) T.hy_hh = u;
         float *o = realloc(T.hy_out, (size_t)nc * H * sizeof(float)); if (o) T.hy_out = o;
         float *w = realloc(T.hy_w, (size_t)nc * sizeof(float)); if (w) T.hy_w = w;
-        if (!v || !h || !x || !g || !u || !o || !w) return 0;
+        ColiVkExpert **ex = realloc(T.hy_ex, (size_t)nc * sizeof(*ex)); if (ex) T.hy_ex = ex;
+        if (!v || !h || !x || !g || !u || !o || !w || !ex) return 0;
         T.cho = nc;
     }
     return 1;
@@ -2781,6 +2806,7 @@ static int issue(int layer, const float *x, int S, int K, const int *idx, const 
         if (v->state != VS_RESIDENT) continue;
         if (hyb && v->host && grow_hy(n, T.hy_n + 1) && host_view(layer, e, &T.hy_v[T.hy_n])) {
             T.hy_x[T.hy_n] = hy_keep_x(x + (size_t)(i / K) * H); T.hy_w[T.hy_n] = w ? w[i] : 1.f;
+            T.hy_ex[T.hy_n] = v->ex;
             T.hy_of[i] = T.hy_n++;
             continue;
         }
@@ -2868,6 +2894,21 @@ static int issue(int layer, const float *x, int S, int K, const int *idx, const 
     }
     for (int g = 0; g < ng; g++) T.grp[T.touched[g]] = -1;
     /* one batch per device, both in flight at once */
+    T.hy_split = 0;
+#ifdef VKT_SPLIT_OK
+    {   /* COLI_VK_HYBRID_SPLIT: a decode row's host pool pairs split over the hidden dimension, the device the
+         * first columns (copied up for the step), the CPU the rest; their sum at the join */
+        const int a = hybrid_split_cols();
+        int ok = a > 0 && T.hy_n > 0 && S == 1 && !T.d2 && a < T.c.inter && grow_rows(total + T.hy_n);
+        for (int p = 0; ok && p < T.hy_n; p++)
+            ok = T.hy_ex[p] && T.hy_v[p].tg >= 0 && T.hy_v[p].td >= 0 && gq_f8_ok(T.hy_v[p].tg, T.c.hidden) &&
+                 gq_f8_ok(T.hy_v[p].td, T.c.inter - a);
+        if (ok && coli_vk_xb_issue_split(T.bex, T.brows, n0, T.bx, w ? T.bw : NULL, T.hy_ex, T.hy_x, T.hy_w, T.hy_n, a)) {
+            T.d0_inflight = 1; T.hy_split = a; T.hy_dev0 = total; T.hy_split_steps++; T.hy_split_pairs += (unsigned long long)T.hy_n;
+        }
+    }
+    if (!T.hy_split)
+#endif
     T.d0_inflight = n0 > 0 && coli_vk_xb_issue_w(T.bex, T.brows, n0, T.bx, w ? T.bw : NULL);
     T.d2_inflight = 0; T.d2_rows0 = rows0;
     if (n0 < ng) {
@@ -2917,8 +2958,8 @@ int vkt_join(const float **rows) {
     const int hn = T.hy_n;
     int hok = 1;
     if (hn) {
-        hok = host_pairs(T.hy_hx, T.hy_x, hn, T.c.hidden, T.c.inter, T.c.act_limit, 0,
-                         T.hy_gu, T.hy_hh, T.hy_out, T.c.act == VKT_ACT_SWIGLU_V4 ? T.hy_w : NULL);
+        hok = host_pairs_a(T.hy_hx, T.hy_x, hn, T.c.hidden, T.c.inter, T.c.act_limit, 0,
+                           T.hy_gu, T.hy_hh, T.hy_out, T.c.act == VKT_ACT_SWIGLU_V4 ? T.hy_w : NULL, T.hy_split);
         double th = vkt_now_ms() - t0;
         T.hy_ms += th; T.hy_steps++; T.hy_pairs += (unsigned long long)hn;
         tc += th; t0 += th;
@@ -2926,6 +2967,12 @@ int vkt_join(const float **rows) {
     }
     T.cpu_ms += tc;
     int ok = !T.d0_inflight || coli_vk_xb_join(T.by, &dms);
+    if (ok && T.hy_split && hn)   /* a split step: the device's columns' part of each pair added to the CPU's */
+        for (int p = 0; p < hn; p++) {
+            float *o = T.hy_out + (size_t)p * T.c.hidden; const float *dv = T.by[T.hy_dev0 + p];
+            for (int k = 0; k < T.c.hidden; k++) o[k] += dv[k];
+        }
+    T.hy_split = 0;
     int ok1 = !T.d2_inflight || coli_vk_xb_join_dev(1, T.by + T.d2_rows0, &dms1);
     T.d0_inflight = T.d2_inflight = 0;
     double tw = vkt_now_ms() - t0;

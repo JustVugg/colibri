@@ -82,6 +82,7 @@ static const CuTierOps *cut_ops(void) {
 #define coli_vk_xb_expert_tensors(...) (cut_ops()->xb_expert_tensors(__VA_ARGS__))
 #define coli_vk_xb_expert_entry(...) (cut_ops()->xb_expert_entry(__VA_ARGS__))
 #define coli_vk_xb_issue_w(...) (cut_ops()->xb_issue_w(__VA_ARGS__))
+#define coli_vk_xb_issue_split(...) (cut_ops()->xb_issue_split ? cut_ops()->xb_issue_split(__VA_ARGS__) : 0)
 #define coli_vk_xb_issue_dev(...) (cut_ops()->xb_issue_dev(__VA_ARGS__))
 #define coli_vk_xb_join(...) (cut_ops()->xb_join(__VA_ARGS__))
 #define coli_vk_xb_join_dev(...) (cut_ops()->xb_join_dev(__VA_ARGS__))
@@ -142,6 +143,7 @@ static const CuTierOps *cut_ops(void) {
 #define vkt_warm_report cut_warm_report
 
 #define VKT_TAG "[CUDA]"
+#define VKT_SPLIT_OK 1   /* the host pool's experts split with the CPU (COLI_VK_HYBRID_SPLIT): xb_issue_split */
 #define VKT_PPART_OK 1   /* partial-pool promotions (COLI_VK_TIER_PROMOTE_PARTIAL): cu_tensor_copy copies down too */
 #ifndef COLI_VULKAN
 #define COLI_VULKAN 1   /* vk_tier.c's body */

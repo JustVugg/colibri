@@ -98,6 +98,11 @@ typedef struct {
     int    (*xb_sub_busy)(int h);
     int    (*xb_sub_copy)(int h, ColiVkTensor *const *dst, ColiVkTensor *const *src, int n);
     void   (*xb_sub_copy_drop)(void);
+    /* xb_issue_w and pn more rows: experts of the host pool (pex[q], its row pxr[q], weight pw[q]) over the
+     * first cols of the hidden dimension only, their bytes copied up for the step (the CPU computes the
+     * rest: COLI_VK_HYBRID_SPLIT); their rows after the batch's at the join */
+    int    (*xb_issue_split)(ColiVkExpert *const *ex, const int *rows, int count, const float *const *xrows, const float *wrows,
+                             ColiVkExpert *const *pex, const float *const *pxr, const float *pw, int pn, int cols);
 } CuTierOps;
 
 /* The table. Its calls need the CUDA device open (coli_cuda_init first): available() says

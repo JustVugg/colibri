@@ -1942,8 +1942,8 @@ static int bd_gemv_launch(float *y, const float *x, const bd_u32 *W, const bd_u3
 
 /* ---- one launch for a decode step's experts: bd_gemv_i8_k<T, 1, GQ> for each, a block's z its expert ----
  * Up to BD_BATCH_MAX matrices of one type and shape, each against one row of x quantized once for all of
- * them (rows r[z] of gq's Stot): each block's steps and sums are bd_gemv_i8_k<T, 1, true, false>'s, so each
- * output the bits of its own launch. A routed expert's gate, up or down for every expert of a layer step,
+ * them (rows r[z] of gq's Stot): each block's steps and sums are bd_gemv_i8_k<T, 1, true, false>'s, the same
+ * bits as the form without GQ, so each output the bits of its own launch. A routed expert's gate, up or down for every expert of a layer step,
  * one launch instead of one each (and x quantized once instead of once a matrix). */
 #define BD_BATCH_MAX 16
 struct BdBatch { const bd_u32 *W[BD_BATCH_MAX]; float *y[BD_BATCH_MAX]; int r[BD_BATCH_MAX]; };
@@ -1977,16 +1977,17 @@ __global__ static void __launch_bounds__(256) bd_gemv_i8_bk(BdBatch P, const bd_
         if (ln == 0 && live) y[o] = v;
     }
 }
-/* the n matrices' launch(es) for rows r[] of gq (Stot rows of I, bdx_quant's form): 0 where the single
- * launch would not take the GQ form with one row (the caller launches each), 1 done */
+/* the n matrices' launch for rows r[] of gq (Stot rows of I, bdx_quant's form): 0 where the shared memory
+ * does not hold the tables (the caller launches each), 1 done */
 template <int T>
 static int bd_gemv_batch_t(const BdBatch &P, int n, const bd_u32 *tab, int I, int O, int rowWords, const uint4 *gq, int Stot,
                            size_t smem_max, cudaStream_t st) {
     const int lpr = bd_lpr(I), rows_b = 256 / lpr;
     int bx = (O + rows_b - 1) / rows_b;
     if (bx > BD_GEMV_BLOCKS) bx = BD_GEMV_BLOCKS;
-    const size_t block_bytes = (size_t)((O + bx - 1) / bx) * rowWords * 4, sm = (size_t)bd_tab_words(T) * 4;
-    if (!bd_gemv_preq(I, 1, bx, block_bytes) || bd_gemv_i8_smem(T, I, 1) > smem_max || sm > smem_max) return 0;
+    /* the GQ form whether or not the single launch would take it: the same bits either way (bd_gemv_preq) */
+    const size_t sm = (size_t)bd_tab_words(T) * 4;
+    if (bd_gemv_i8_smem(T, I, 1) > smem_max || sm > smem_max) return 0;
     static unsigned raised;
     bd_smem_raise((const void *)bd_gemv_i8_bk<T>, sm, smem_max, &raised);
     coli_launch(bd_gemv_i8_bk<T>, dim3((unsigned)bx, 1u, (unsigned)n), 256, sm, st, P, tab, I, O, rowWords, lpr, gq, Stot);
@@ -2005,12 +2006,12 @@ static int bd_gemv_batch_launch(const BdBatch &P, int n, int fmt, const bd_u32 *
 }
 /* S rows of I (packed) quantized into the stream's scratch as bdx_quant's form, the scratch's record
  * set to them; NULL: no scratch */
-static const uint4 *bd_xq_quant_rows(const float *x, int S, int I, cudaStream_t st) {
+static const uint4 *bd_xq_quant_rows(const float *x, int S, int I, cudaStream_t st, int xr = 0) {   /* xr: row stride (0: I) */
     BdXqHeld *h = nullptr;
     uint4 *gq = (uint4 *)bd_xq_scratch(st, bd_x_bytes(I, S), &h);
     if (!gq) return nullptr;
-    bdx_quant_launch(x, S, I, I, gq, st);
-    *h = {x, S, I};
+    bdx_quant_launch(x, S, I, xr > 0 ? xr : I, gq, st);
+    *h = {xr > 0 && xr != I ? nullptr : x, S, I};   /* strided rows: no record a packed call could take for its x */
     return gq;
 }
 #endif
