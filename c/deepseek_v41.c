@@ -1255,7 +1255,8 @@ typedef struct {
      * checkpoint's FP4 and scales (an MXFP4 GGUF's are laid out so); and while the Vulkan
      * tier reads one held interleaved, its file rows (vk_slot_src, dropped after). */
     int gt[3];
-    uint8_t *vk_rows;
+    uint8_t *vk_rows; size_t vk_rows_n;
+    int pin;   /* the tier's uploader reads its bytes in place (vkt_note_ref): not a victim until released */
 } Slot;
 
 /* The six buffers of a slot, in the order expert_read_list emits them. */
@@ -2095,14 +2096,28 @@ static int v41_tier_layer(const Model *m, const char *kind, int layer) {
 /* The slot a full cache gives up: the least recently used, and before it the least
  * recently used of those whose expert the Vulkan tier holds (vkt_ram_first). */
 static int v41_victim(const Model *m, const LCache *cache, const char *kind, int layer) {
-    int oldest = 0, dev = -1, tl = v41_tier_layer(m, kind, layer);
-    for (int i = 1; i < cache->n; i++)
-        if (cache->slot[i].used < cache->slot[oldest].used) oldest = i;
-    for (int i = 0; i < cache->n; i++)
-        if (cache->slot[i].eid >= 0 && XT(ram_first)(tl, cache->slot[i].eid) &&
-            (dev < 0 || cache->slot[i].used < cache->slot[dev].used)) dev = i;
-    if (dev >= 0) { XT(ram_gave)(); return dev; }
-    return oldest;
+    const int tl = v41_tier_layer(m, kind, layer);
+    for (;;) {   /* a slot the tier's uploader reads (pin) is skipped; all of them so: one is released when its copy lands */
+        int oldest = -1, dev = -1;
+        for (int i = 0; i < cache->n; i++) {
+            if (__atomic_load_n(&cache->slot[i].pin, __ATOMIC_ACQUIRE)) continue;
+            if (oldest < 0 || cache->slot[i].used < cache->slot[oldest].used) oldest = i;
+            if (cache->slot[i].eid >= 0 && XT(ram_first)(tl, cache->slot[i].eid) &&
+                (dev < 0 || cache->slot[i].used < cache->slot[dev].used)) dev = i;
+        }
+        if (dev >= 0) { XT(ram_gave)(); return dev; }
+        if (oldest >= 0) return oldest;
+        sched_yield();
+    }
+}
+/* the tier's uploader done with a slot's bytes (vkt_note_ref) */
+static void slot_unpin(void *p) { __atomic_fetch_sub(&((Slot *)p)->pin, 1, __ATOMIC_RELEASE); }
+/* V41_NOTE_REF (on): the tier's note reads a cache slot's expert in place, the slot held back until it is
+ * up (its staging copy had been on the engine's thread, 2 ms a token of a decode); 0: the copy */
+static int note_ref_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_NOTE_REF"); on = !(e && *e == '0'); }
+    return on;
 }
 static Slot *expert_slot_at(Model *m, LCache *cache, const char *kind, int layer, int eid) {
     if (!strcmp(kind, "layers")) ehit_mark(m, layer, eid);
@@ -2197,13 +2212,13 @@ static void cache_init(Model *m, LCache *cache, int ecap, int stage) {
     cache->slot = xmalloc((size_t)ecap * sizeof(Slot), "expert slots");
     for (int k = 0; k < ecap; k++) {
         Slot *s = &cache->slot[k];
-        s->eid = -1; s->used = 0;
+        s->eid = -1; s->used = 0; s->pin = 0;
         /* One window per tensor, page-aligned and with ST_DIRECT_ALIGN of slack
          * past its payload. The slack is not padding for its own sake: it is what
          * lets st_read_range_rep turn an unaligned safetensors range into one
          * aligned O_DIRECT pread, instead of bouncing every expert through a
          * scratch buffer and copying it again (see the expert reader). */
-        s->gt[0] = s->gt[1] = s->gt[2] = -1; s->vk_rows = NULL;
+        s->gt[0] = s->gt[1] = s->gt[2] = -1; s->vk_rows = NULL; s->vk_rows_n = 0;
         for (int part = 0; part < V41_EXPERT_TENSORS; part++) {
             size_t bytes = (size_t)(stage ? stage_part_bytes(m, part) : slot_part_bytes(m, part)) + ST_DIRECT_ALIGN;
             void *window = NULL;
@@ -3280,7 +3295,8 @@ enum { PH_ENGRAM, PH_HC, PH_ATTN, PH_GATE, PH_ISSUE, PH_CPUEXP, PH_SHARED, PH_JO
 static const char *const g_ph_name[PH_N] = {"engram", "hc", "attention", "gate", "issue", "cpu experts", "shared", "join", "sum", "head",
                                             "chain enqueue", "chain wait", "other"};
 static unsigned long long g_fa_loads, g_fa_bloads, g_fa_bused;   /* the fetch thread's reads, look-ahead's, those used */
-static double g_ph[PH_N], g_ph_note, g_ph_slots, g_ph_fawait, g_ph_pairs, g_ph_lawait;   /* inside "cpu experts": the tier's notes, the cache's
+static double g_ph[PH_N], g_ph_note, g_ph_slots, g_ph_fawait, g_ph_pairs, g_ph_lawait, g_ph_note_ilv;
+static unsigned long long g_ph_nnote, g_ph_nilv;   /* inside "cpu experts": the tier's notes, the cache's
                                                                               * lookups, the fetch thread's wait, the pairs' kernel */
 static int g_ph_on = -1, g_ph_live;   /* live: this forward is a decode step's (one row) */
 static inline int ph_on(void) {
@@ -3294,8 +3310,10 @@ static void ph_report(int tokens) {
     double total = 0; for (int i = 0; i < PH_N; i++) total += g_ph[i];
     fprintf(stderr, "[v41] phases, ms a token over %d:", tokens);
     for (int i = 0; i < PH_N; i++) fprintf(stderr, " %s %.2f", g_ph_name[i], 1e3 * g_ph[i] / tokens);
-    fprintf(stderr, " | sum %.2f (of cpu experts: notes %.2f, cache lookups %.2f, fetch wait %.2f, pairs %.2f)", 1e3 * total / tokens,
-            1e3 * g_ph_note / tokens, 1e3 * g_ph_slots / tokens, 1e3 * g_ph_fawait / tokens, 1e3 * g_ph_pairs / tokens);
+    fprintf(stderr, " | sum %.2f (of cpu experts: notes %.2f (%.2f a token, of them interleaved %.2f in %.2f ms), cache lookups %.2f, fetch wait %.2f, pairs %.2f)",
+            1e3 * total / tokens, 1e3 * g_ph_note / tokens, (double)g_ph_nnote / tokens, (double)g_ph_nilv / tokens, 1e3 * g_ph_note_ilv / tokens,
+            1e3 * g_ph_slots / tokens, 1e3 * g_ph_fawait / tokens, 1e3 * g_ph_pairs / tokens);
+    g_ph_note_ilv = 0; g_ph_nnote = g_ph_nilv = 0;
     fprintf(stderr, " | fetched %.2f a token, looked ahead %.2f of them used %.2f, its wait %.2f ms\n", (double)g_fa_loads / tokens,
             (double)g_fa_bloads / tokens, (double)g_fa_bused / tokens, 1e3 * g_ph_lawait / tokens);
     g_ph_lawait = 0;
@@ -3351,6 +3369,24 @@ static int vk_slot_ilv(const Slot *s) {
     for (int k = 0; k < 3; k++) if (s->gt[k] >= 0 && gq_r16_base(s->gt[k]) >= 0) return 1;
     return 0;
 }
+/* one buffer of the file's rows kept for the next (a fresh malloc of an expert's matrix came from mmap,
+ * its pages zeroed while the engine waited; a note's rows are dropped right after the note) */
+static pthread_mutex_t g_vkr_mx = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *g_vkr_spare; static size_t g_vkr_spare_n;
+static uint8_t *vkr_get(size_t n) {
+    uint8_t *p = NULL;
+    pthread_mutex_lock(&g_vkr_mx);
+    if (g_vkr_spare && g_vkr_spare_n >= n) { p = g_vkr_spare; g_vkr_spare = NULL; }
+    pthread_mutex_unlock(&g_vkr_mx);
+    return p ? p : malloc(n);
+}
+static void vkr_put(uint8_t *p, size_t n) {
+    if (!p) return;
+    pthread_mutex_lock(&g_vkr_mx);
+    if (!g_vkr_spare || g_vkr_spare_n < n) { uint8_t *o = g_vkr_spare; g_vkr_spare = p; g_vkr_spare_n = n; p = o; }
+    pthread_mutex_unlock(&g_vkr_mx);
+    free(p);
+}
 static VktExpertSrc vk_slot_src(const Model *m, Slot *s) {
     if (!vk_slot_ilv(s)) return (VktExpertSrc){s->w1, s->w3, s->w2, s->s1, s->s3, s->s2};
     const uint8_t *w[3] = {s->w1, s->w3, s->w2}, *out[3];
@@ -3361,7 +3397,7 @@ static VktExpertSrc vk_slot_src(const Model *m, Slot *s) {
         b[k] = base >= 0 ? gq_row_bytes(base, shape[k][1]) * shape[k][0] : 0;
         total += b[k];
     }
-    if (!s->vk_rows && !(s->vk_rows = malloc((size_t)total))) {
+    if (!s->vk_rows && (s->vk_rows_n = (size_t)total, !(s->vk_rows = vkr_get((size_t)total)))) {
         fprintf(stderr, "OOM: a GGUF expert's rows for the Vulkan tier\n"); exit(1); }
     uint8_t *at = s->vk_rows;
     for (int k = 0; k < 3; k++) {
@@ -3371,7 +3407,7 @@ static VktExpertSrc vk_slot_src(const Model *m, Slot *s) {
     }
     return (VktExpertSrc){out[0], out[1], out[2], s->s1, s->s3, s->s2};
 }
-static void vk_drop_rows(Slot *s) { free(s->vk_rows); s->vk_rows = NULL; }
+static void vk_drop_rows(Slot *s) { vkr_put(s->vk_rows, s->vk_rows_n); s->vk_rows = NULL; s->vk_rows_n = 0; }
 
 /* V41_CPU_PAIRS (on): a decode step's or a verify's experts from the cache (up to GQ_EXACT_ROWS rows)
  * through the tier's host pool kernel, XT(host_pairs_w): every expert of the step in one parallel
@@ -3473,10 +3509,17 @@ static void moe_vk_cpu(Model *m, LCache *cache, const char *kind, int layer, int
             const double tn = g_ph_live ? now_s() : 0;
             if (!vk_slot_ilv(slot[u]) || XT(wants)(tl, uniq[u0 + u])) {   /* converted only for the tier to take */
                 VktExpertSrc src = vk_slot_src(m, slot[u]);
-                XT(note)(tl, uniq[u0 + u], &src);
+                if (!vk_slot_ilv(slot[u]) && note_ref_on()) {   /* the slot's own bytes: read in place, the slot held */
+                    __atomic_fetch_add(&slot[u]->pin, 1, __ATOMIC_ACQ_REL);
+                    if (!XT(note_ref)(tl, uniq[u0 + u], &src, slot_unpin, slot[u])) slot_unpin(slot[u]);
+                } else XT(note)(tl, uniq[u0 + u], &src);
                 vk_drop_rows(slot[u]);
             }
-            if (g_ph_live) g_ph_note += now_s() - tn;
+            if (g_ph_live) {
+                const double dt = now_s() - tn;
+                g_ph_note += dt; g_ph_nnote++;
+                if (vk_slot_ilv(slot[u])) { g_ph_note_ilv += dt; g_ph_nilv++; }
+            }
         }
     }
     free(down); free(gathered); free(uniq);

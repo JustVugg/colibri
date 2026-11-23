@@ -266,6 +266,7 @@ void vkt_warm_report(const char *engine, int n, double seconds);
 int  vkt_put(int layer, int eid, const VktExpertSrc *src);   /* any thread */
 void vkt_put_done(void);
 void vkt_note(int layer, int eid, const VktExpertSrc *src);
+int  vkt_note_ref(int layer, int eid, const VktExpertSrc *src, void (*rel)(void *), void *relc);
 int  vkt_issue(int layer, const float *x, int S, int K, const int *idx, uint8_t *taken);
 /* vkt_issue with the route weights w[S*K] (beside idx), for VKT_ACT_SWIGLU_V4, which
  * applies them on the device; the other activations ignore them. */
@@ -408,6 +409,7 @@ static inline void vkt_warm_report(const char *e,int n,double s){(void)e;(void)n
 static inline int  vkt_put(int l,int e,const VktExpertSrc *s){(void)l;(void)e;(void)s;return 0;}
 static inline void vkt_put_done(void){}
 static inline void vkt_note(int l,int e,const VktExpertSrc *s){(void)l;(void)e;(void)s;}
+static inline int vkt_note_ref(int l,int e,const VktExpertSrc *s,void (*r)(void *),void *c){(void)l;(void)e;(void)s;(void)r;(void)c;return 0;}
 static inline int  vkt_issue(int l,const float *x,int S,int K,const int *i,uint8_t *t){(void)l;(void)x;(void)S;(void)K;(void)i;(void)t;return 0;}
 static inline int  vkt_issue_w(int l,const float *x,int S,int K,const int *i,const float *w,uint8_t *t){(void)l;(void)x;(void)S;(void)K;(void)i;(void)w;(void)t;return 0;}
 static inline int  vkt_wants(int l,int e){(void)l;(void)e;return 0;}

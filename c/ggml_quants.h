@@ -2753,6 +2753,9 @@ static void gq_r16_unpack(int t, uint8_t *dst, const uint8_t *src, int rows, int
     if (gq_r16_base(t) < 0) return;
     const int base = gq_r16_base(t), bb = GQ_TYPES[base].bytes, nb = I / GQ_TYPES[base].blck, gb = gq_r16_group_bytes(t);
     const int64_t rb = (int64_t)nb * bb;
+    /* groups apart over the team (a routed expert's matrix back to the file's rows on its way to a
+     * device tier, on the engine's thread): each group's rows its own bytes */
+    #pragma omp parallel for schedule(static) if (rows >= 256)
     for (int g = 0; g < rows / 16; g++)
         for (int b = 0; b < nb; b++)
             for (int r = 0; r < 16; r++)

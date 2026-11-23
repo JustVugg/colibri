@@ -68,7 +68,9 @@ typedef struct {
 /* dev: the place (place_of); src: a promotion's host pool copy, copied up instead of buf; dst (T.ppart): a
  * victim's way down, its device copy src into the host pool tensors dst; victim1: the resident a T.ppart
  * promotion displaces, + 1 (0: none) */
-typedef struct { int layer, eid, dev; uint8_t *buf; ColiVkExpert *src; ColiVkExpert *dst; int victim1; } VQ;
+/* rel (vkt_note_ref): the expert's bytes read in place from rs, the caller's, and rel(relc) once they are up */
+typedef struct { int layer, eid, dev; uint8_t *buf; ColiVkExpert *src; ColiVkExpert *dst; int victim1;
+                 VktExpertSrc rs; void (*rel)(void *); void *relc; } VQ;
 /* hg, hu, hd: vkt_put's copy in the host pool beside a device's (T.full); down: a victim's copy landed in dx
  * (T.ppart); victim1: the promotion's victim, + 1 */
 typedef struct { int layer, eid, ok, copy_failed; ColiVkTensor *g, *u, *d, *hg, *hu, *hd; int down; ColiVkExpert *dx; int victim1; } VDone;
@@ -530,6 +532,10 @@ static void *uploader(void *arg) {
         const size_t guc = T.form[fi].gu_codes, dc = T.form[fi].d_codes, gus = T.form[fi].gu_scales;
         const uint8_t *g = b, *u = g + guc, *d = u + guc;
         const uint8_t *gs = d + dc, *us = gs + gus, *ds = us + gus;
+        if (e.rel) {   /* vkt_note_ref: the caller's bytes where they are */
+            g = (const uint8_t *)e.rs.g; u = (const uint8_t *)e.rs.u; d = (const uint8_t *)e.rs.d;
+            gs = (const uint8_t *)e.rs.gs; us = (const uint8_t *)e.rs.us; ds = (const uint8_t *)e.rs.ds;
+        }
         ColiVkTensor *t[3];
         int ok = 0, r = 0, gave = 0;
         /* Refused: the pool is at its budget until the engine thread frees the victim
@@ -557,7 +563,8 @@ static void *uploader(void *arg) {
             pthread_mutex_unlock(&T.mx);
             if (stop || gave) break;
         }
-        stage_put(e.buf, T.form[fi].stage_bytes);
+        if (e.rel) e.rel(e.relc);
+        else stage_put(e.buf, T.form[fi].stage_bytes);
         if (!ok) t[0] = t[1] = t[2] = NULL;
         push_done(e.layer, e.eid, ok, gave && !ok ? 2 : r < 0, t, NULL);   /* 2: given up for a give-back */
     }
@@ -673,7 +680,7 @@ static void quiesce(void) {
                     pthread_mutex_lock(&T.mx);
                     if (T.qn < VKT_QCAP) {
                         const int wi = (int)(w - T.s);
-                        T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){wi / T.c.experts, wi % T.c.experts, 0, NULL, w->ex, left, 0}; T.qn++;
+                        T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){wi / T.c.experts, wi % T.c.experts, 0, NULL, w->ex, left, 0, {0}, NULL, NULL}; T.qn++;
                         pthread_cond_signal(&T.cv);
                         queued = 1;
                     }
@@ -928,28 +935,37 @@ static void stage_copy(uint8_t *dst, const uint8_t *const *src, const size_t *le
         }
     }
 }
-void vkt_note(int layer, int eid, const VktExpertSrc *src) {
-    if (!T.on || !src || layer < 0 || layer >= T.c.layers || eid < 0 || eid >= T.c.experts) return;
+/* vkt_note and vkt_note_ref: 1 = queued (rel given: src's bytes read in place until rel(relc)) */
+static int note_in(int layer, int eid, const VktExpertSrc *src, void (*rel)(void *), void *relc);
+void vkt_note(int layer, int eid, const VktExpertSrc *src) { (void)note_in(layer, eid, src, NULL, NULL); }
+/* vkt_note without its copy: the uploader reads src's bytes where they are, and calls rel(relc) once
+ * they are on the device (or the expert was given up). 0: not taken, the caller's bytes are its own again
+ * at once. For a caller whose bytes stay put until then (an engine's cache slot it holds back) */
+int vkt_note_ref(int layer, int eid, const VktExpertSrc *src, void (*rel)(void *), void *relc) {
+    return rel ? note_in(layer, eid, src, rel, relc) : 0;
+}
+static int note_in(int layer, int eid, const VktExpertSrc *src, void (*rel)(void *), void *relc) {
+    if (!T.on || !src || layer < 0 || layer >= T.c.layers || eid < 0 || eid >= T.c.experts) return 0;
     VSlot *v = slot(layer, eid);
-    if (v->state != VS_NONE || !src->g || !src->u || !src->d) return;
+    if (v->state != VS_NONE || !src->g || !src->u || !src->d) return 0;
     /* the extra layers (an MTP head's) come last in a forward: their promotions are
      * counted apart, or the model's layers would always have spent the rate first */
     const int kd = kind_of(layer);
-    if (T.promos[kd] >= T.promo_cap) { T.rated++; return; }
+    if (T.promos[kd] >= T.promo_cap) { T.rated++; return 0; }
     const __typeof__(T.form[0]) *fm = &T.form[form_of(layer)];
-    if (fm->gu_scales && (!src->gs || !src->us || !src->ds)) return;
+    if (fm->gu_scales && (!src->gs || !src->us || !src->ds)) return 0;
     int victim = -1, dev = room_dev_note(layer), vc = vcls_of(layer);
     /* T.full: the device's residents give way to promote's, which keeps their host pool copy */
-    if (dev < 0 && (T.full || !v->heat || (victim = pick_victim(layer, score(v), &vc)) < 0)) return;
+    if (dev < 0 && (T.full || !v->heat || (victim = pick_victim(layer, score(v), &vc)) < 0)) return 0;
     if (victim >= 0) dev = place_of(&T.s[victim]);   /* the newcomer takes its place, on its device or in the host pool */
     pthread_mutex_lock(&T.mx);
     int qfull = T.qn >= VKT_QCAP;
     pthread_mutex_unlock(&T.mx);
-    if (qfull) { T.qfull++; return; }
-    uint8_t *buf = stage_get(fm->stage_bytes);
-    if (!buf) return;
+    if (qfull) { T.qfull++; return 0; }
+    uint8_t *buf = rel ? NULL : stage_get(fm->stage_bytes);
+    if (!rel && !buf) return 0;
     if (victim >= 0) drop_victim(vc);
-    {   /* gate, up, down codes, then their scales: the layout the uploader reads */
+    if (!rel) {   /* gate, up, down codes, then their scales: the layout the uploader reads */
         const uint8_t *seg[6] = {src->g, src->u, src->d, src->gs, src->us, src->ds};
         size_t len[6] = {fm->gu_codes, fm->gu_codes, fm->d_codes, fm->gu_scales, fm->gu_scales, fm->d_scales};
         int ns = 3;
@@ -963,7 +979,7 @@ void vkt_note(int layer, int eid, const VktExpertSrc *src) {
         if (T.nevict == T.cevict) {
             int nc = T.cevict ? 2 * T.cevict : 64;
             int *n = realloc(T.evict, (size_t)nc * sizeof(int));
-            if (!n) { w->state = VS_RESIDENT; T.resident++; if (kd) T.xres++; else T.dres[place_of(w)]++; T.evictions--; free(buf); return; }
+            if (!n) { w->state = VS_RESIDENT; T.resident++; if (kd) T.xres++; else T.dres[place_of(w)]++; T.evictions--; free(buf); return 0; }
             T.evict = n; T.cevict = nc;
         }
         T.evict[T.nevict++] = victim;
@@ -972,9 +988,10 @@ void vkt_note(int layer, int eid, const VktExpertSrc *src) {
     }
     v->state = VS_QUEUED; set_place(v, dev); T.queued++; if (kd) T.xque++; else T.dque[dev]++; T.promos[kd]++;
     pthread_mutex_lock(&T.mx);
-    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){layer, eid, dev, buf, NULL, NULL, 0}; T.qn++;
+    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){layer, eid, dev, buf, NULL, NULL, 0, rel ? *src : (VktExpertSrc){0}, rel, relc}; T.qn++;
     pthread_cond_signal(&T.cv);
     pthread_mutex_unlock(&T.mx);
+    return 1;
 }
 
 /* vkt_note's decision without its copy: the same tests, in the same order. */
@@ -1025,7 +1042,7 @@ static void promote(int layer, int e) {
     }
     v->up = 1; T.queued++; T.dque[0]++; T.upromos++;
     pthread_mutex_lock(&T.mx);
-    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){layer, e, 0, NULL, v->hex, NULL, 0}; T.qn++;
+    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){layer, e, 0, NULL, v->hex, NULL, 0, {0}, NULL, NULL}; T.qn++;
     pthread_cond_signal(&T.cv);
     pthread_mutex_unlock(&T.mx);
 }
@@ -1081,7 +1098,7 @@ static void promote_part(int layer, int e) {
     T.s[victim].down = 1;
     v->hex = v->ex; v->up = 1; T.queued++; T.dque[0]++; T.upromos++;
     pthread_mutex_lock(&T.mx);
-    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){layer, e, 0, NULL, v->hex, NULL, victim + 1}; T.qn++;
+    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){layer, e, 0, NULL, v->hex, NULL, victim + 1, {0}, NULL, NULL}; T.qn++;
     pthread_cond_signal(&T.cv);
     pthread_mutex_unlock(&T.mx);
 }
@@ -3944,7 +3961,11 @@ void vkt_shutdown(void) {
     else if (T.inflight && T.d0_inflight) coli_vk_xb_join(T.by, NULL);
     if (T.d2_inflight) coli_vk_xb_join_dev(1, big ? T.d2_y : T.by + T.d2_rows0, NULL);   /* the second device's batch */
     T.inflight = T.big = T.d0_inflight = T.d2_inflight = 0;
-    for (int i = 0; i < T.qn; i++) free(T.q[(T.qh + i) % VKT_QCAP].buf);
+    for (int i = 0; i < T.qn; i++) {
+        VQ *q = &T.q[(T.qh + i) % VKT_QCAP];
+        if (q->rel) q->rel(q->relc);
+        free(q->buf);
+    }
     T.qn = 0;
     stage_drop();
     if (coli_vk_available()) {
