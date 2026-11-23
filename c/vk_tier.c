@@ -494,6 +494,7 @@ static void push_done_v(int layer, int eid, int ok, int copy_failed, ColiVkTenso
     pthread_mutex_unlock(&T.mx);
 }
 
+static void stage_put(uint8_t *b, size_t n);   /* a note's staging buffer back (vkt_note) */
 static void *uploader(void *arg) {
     (void)arg;
     for (;;) {
@@ -556,7 +557,7 @@ static void *uploader(void *arg) {
             pthread_mutex_unlock(&T.mx);
             if (stop || gave) break;
         }
-        free(e.buf);
+        stage_put(e.buf, T.form[fi].stage_bytes);
         if (!ok) t[0] = t[1] = t[2] = NULL;
         push_done(e.layer, e.eid, ok, gave && !ok ? 2 : r < 0, t, NULL);   /* 2: given up for a give-back */
     }
@@ -884,6 +885,49 @@ static void new_forward(void) {
 /* The bytes of an expert the CPU just computed pass by: promote it when there is
  * room, or when it is hot enough to displace the coldest resident. The copy is the
  * only cost on this thread; the uploader does the rest. */
+/* A note's staging buffer: kept for the next note of the same size once the uploader is done with it
+ * (a fresh malloc of an expert's size came from mmap, the kernel zeroing its pages while the engine
+ * waited), and the expert's bytes copied into it by the CPU's team in slices: the engine's thread
+ * copied an expert of 9.8 MiB alone, several a decode step (DeepSeek V4.1 on CUDA), while the
+ * forward waited. The same bytes. */
+#define VKT_STAGE_KEEP 8
+static struct { pthread_mutex_t mx; uint8_t *b[VKT_STAGE_KEEP]; size_t n[VKT_STAGE_KEEP]; } g_stage = {PTHREAD_MUTEX_INITIALIZER, {0}, {0}};
+static uint8_t *stage_get(size_t n) {
+    uint8_t *b = NULL;
+    pthread_mutex_lock(&g_stage.mx);
+    for (int i = 0; i < VKT_STAGE_KEEP && !b; i++)
+        if (g_stage.b[i] && g_stage.n[i] == n) { b = g_stage.b[i]; g_stage.b[i] = NULL; }
+    pthread_mutex_unlock(&g_stage.mx);
+    return b ? b : malloc(n);
+}
+static void stage_put(uint8_t *b, size_t n) {
+    if (!b) return;
+    pthread_mutex_lock(&g_stage.mx);
+    for (int i = 0; i < VKT_STAGE_KEEP && b; i++)
+        if (!g_stage.b[i]) { g_stage.b[i] = b; g_stage.n[i] = n; b = NULL; }
+    pthread_mutex_unlock(&g_stage.mx);
+    free(b);   /* all kept: this one goes */
+}
+static void stage_drop(void) {
+    pthread_mutex_lock(&g_stage.mx);
+    for (int i = 0; i < VKT_STAGE_KEEP; i++) { free(g_stage.b[i]); g_stage.b[i] = NULL; }
+    pthread_mutex_unlock(&g_stage.mx);
+}
+/* n segments into dst one after another, in slices of 256 KiB over the team */
+static void stage_copy(uint8_t *dst, const uint8_t *const *src, const size_t *len, int n) {
+    size_t off[8], tot = 0;
+    for (int i = 0; i < n; i++) { off[i] = tot; tot += len[i]; }
+    const size_t CH = (size_t)256 << 10;
+    const long long nc = (long long)((tot + CH - 1) / CH);
+    #pragma omp parallel for schedule(static) if (nc > 4)
+    for (long long c = 0; c < nc; c++) {
+        const size_t a = (size_t)c * CH, b = a + CH < tot ? a + CH : tot;
+        for (int i = 0; i < n; i++) {
+            const size_t s0 = off[i], s1 = off[i] + len[i], lo = a > s0 ? a : s0, hi = b < s1 ? b : s1;
+            if (lo < hi) memcpy(dst + lo, src[i] + (lo - s0), hi - lo);
+        }
+    }
+}
 void vkt_note(int layer, int eid, const VktExpertSrc *src) {
     if (!T.on || !src || layer < 0 || layer >= T.c.layers || eid < 0 || eid >= T.c.experts) return;
     VSlot *v = slot(layer, eid);
@@ -902,15 +946,17 @@ void vkt_note(int layer, int eid, const VktExpertSrc *src) {
     int qfull = T.qn >= VKT_QCAP;
     pthread_mutex_unlock(&T.mx);
     if (qfull) { T.qfull++; return; }
-    uint8_t *buf = malloc(fm->stage_bytes);
+    uint8_t *buf = stage_get(fm->stage_bytes);
     if (!buf) return;
     if (victim >= 0) drop_victim(vc);
-    uint8_t *p = buf;
-    memcpy(p, src->g, fm->gu_codes); p += fm->gu_codes;
-    memcpy(p, src->u, fm->gu_codes); p += fm->gu_codes;
-    memcpy(p, src->d, fm->d_codes);  p += fm->d_codes;
-    if (fm->gu_scales) { memcpy(p, src->gs, fm->gu_scales); p += fm->gu_scales; memcpy(p, src->us, fm->gu_scales); p += fm->gu_scales; }
-    if (fm->d_scales) memcpy(p, src->ds, fm->d_scales);
+    {   /* gate, up, down codes, then their scales: the layout the uploader reads */
+        const uint8_t *seg[6] = {src->g, src->u, src->d, src->gs, src->us, src->ds};
+        size_t len[6] = {fm->gu_codes, fm->gu_codes, fm->d_codes, fm->gu_scales, fm->gu_scales, fm->d_scales};
+        int ns = 3;
+        if (fm->gu_scales) ns = 5;
+        if (fm->d_scales) { if (ns == 3) { seg[3] = src->ds; len[3] = fm->d_scales; ns = 4; } else ns = 6; }
+        stage_copy(buf, seg, len, ns);
+    }
     if (victim >= 0) {
         VSlot *w = &T.s[victim];
         w->state = VS_EVICT; T.resident--; if (kd) T.xres--; else T.dres[place_of(w)]--; T.evictions++;
@@ -3883,6 +3929,7 @@ void vkt_shutdown(void) {
     T.inflight = T.big = T.d0_inflight = T.d2_inflight = 0;
     for (int i = 0; i < T.qn; i++) free(T.q[(T.qh + i) % VKT_QCAP].buf);
     T.qn = 0;
+    stage_drop();
     if (coli_vk_available()) {
         quiesce();
         size_t n = (size_t)T.c.layers * T.c.experts;

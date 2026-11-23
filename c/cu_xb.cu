@@ -711,6 +711,52 @@ static int cu_grow(int rows) {
     C.st.scratch_bytes = n * (2 * D + 2 * I + 1) * 4;
     return 1;
 }
+/* A decode step's experts (one row each, one form: a layer's) in one launch a matrix (bd_gemv_batch_launch):
+ * x quantized once for gate and up, the activations over every row at once, the hidden rows quantized
+ * once for down. Each output the bits of the expert's own launches; the launches a step from 8 an
+ * expert to 7 (DeepSeek V4.1: the step's issue on the CPU, before its own experts, from 75 us a layer).
+ * COLI_CUDA_XB_BATCH=0: one expert at a time. 1 = launched (0: nothing the caller's loop needs undone,
+ * it recomputes every output) */
+static int cu_xb_batch_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_XB_BATCH"); on = !(e && *e == '0'); }
+    return on;
+}
+static int cu_issue_batched(ColiVkExpert *const *ex, const int *rows, int count, int tot, cudaStream_t st) {
+    if (g_exact || !cu_xb_batch_on() || tot < 2 || tot > BD_BATCH_MAX) return 0;
+    const ColiVkExpert *e0 = NULL;
+    for (int c = 0; c < count; c++) {
+        if (rows[c] > 1) return 0;
+        if (!rows[c]) continue;
+        const ColiVkExpert *e = ex[c];
+        if (!cu_bd_fmt(e->g->fmt) || !cu_bd_fmt(e->d->fmt)) return 0;
+        if (!e0) { e0 = e; continue; }
+        if (e->g->fmt != e0->g->fmt || e->u->fmt != e0->g->fmt || e->d->fmt != e0->d->fmt || e->g->I != e0->g->I || e->g->O != e0->g->O ||
+            e->u->I != e0->g->I || e->u->O != e0->g->O || e->d->I != e0->d->I || e->d->O != e0->d->O ||
+            e->g->rowWords != e0->g->rowWords || e->u->rowWords != e0->g->rowWords || e->d->rowWords != e0->d->rowWords) return 0;
+    }
+    if (!e0 || e0->u->fmt != e0->g->fmt || e0->u->rowWords != e0->g->rowWords) return 0;
+    const size_t D = (size_t)C.D, I = (size_t)C.I;
+    BdBatch G = {}, U = {}, Dn = {};
+    int n = 0;
+    for (int c = 0, r0 = 0; c < count; r0 += rows[c], c++) {
+        if (!rows[c]) continue;
+        const ColiVkExpert *e = ex[c];
+        G.W[n] = (const bd_u32 *)e->g->w; G.y[n] = C.dG + (size_t)r0 * I; G.r[n] = r0;
+        U.W[n] = (const bd_u32 *)e->u->w; U.y[n] = C.dU + (size_t)r0 * I; U.r[n] = r0;
+        Dn.W[n] = (const bd_u32 *)e->d->w; Dn.y[n] = C.dY + (size_t)r0 * D; Dn.r[n] = r0;
+        n++;
+    }
+    const uint4 *gx = bd_xq_quant_rows(C.dX, tot, (int)D, st);
+    if (!gx || !bd_gemv_batch_launch(G, n, e0->g->fmt, C.tab, e0->g->I, e0->g->O, e0->g->rowWords, gx, tot, C.smem_max, st) ||
+        !bd_gemv_batch_launch(U, n, e0->g->fmt, C.tab, e0->g->I, e0->g->O, e0->g->rowWords, gx, tot, C.smem_max, st)) return 0;
+    const long ne = (long)tot * (long)I;
+    cu_act_k<<<(unsigned)((ne + 255) / 256), 256, 0, st>>>(C.dG, C.dU, ne, C.act, C.limit, C.a, C.b);
+    if (C.act == 2) cu_act_v4_k<<<dim3((unsigned)((I + 127) / 128), (unsigned)tot), 128, 0, st>>>(C.dG, C.dW, tot, (int)I);
+    if (cudaPeekAtLastError() != cudaSuccess) return 0;
+    const uint4 *gh = bd_xq_quant_rows(C.dG, tot, (int)I, st);
+    return gh && bd_gemv_batch_launch(Dn, n, e0->d->fmt, C.tab, e0->d->I, e0->d->O, e0->d->rowWords, gh, tot, C.smem_max, st);
+}
 static int cu_xb_issue_w(ColiVkExpert *const *ex, const int *rows, int count, const float *const *xrows, const float *wrows) {
     if (!C.xb || C.inflight || cu_sub_any() || count < 1 || !cu_set()) return 0;
     int tot = 0;
@@ -725,7 +771,9 @@ static int cu_xb_issue_w(ColiVkExpert *const *ex, const int *rows, int count, co
     int ok = cudaEventRecord(C.e0, st) == cudaSuccess &&
              cudaMemcpyAsync(C.dX, C.hX, (size_t)tot * D * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
              (C.act != 2 || cudaMemcpyAsync(C.dW, C.hW, (size_t)tot * 4, cudaMemcpyHostToDevice, st) == cudaSuccess);
-    for (int c = 0, r0 = 0; c < count && ok; r0 += rows[c], c++) {
+    const int batched = ok && cu_issue_batched(ex, rows, count, tot, st);
+    if (!batched) cudaGetLastError();   /* a declined batch's launch error, if any: the loop does it all */
+    for (int c = 0, r0 = 0; c < count && ok && !batched; r0 += rows[c], c++) {
         const int n = rows[c];
         if (!n) continue;
         const ColiVkExpert *e = ex[c];

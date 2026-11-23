@@ -296,9 +296,11 @@ __global__ void __launch_bounds__(256) ccd_pa_weights_k(const int *list, const f
     __syncthreads();
     for (int j = tid; j < n; j += 256) { const float v = row[j], w = v > CC_DS_NEG_INF ? expf(v - best) : 0.f; row[j] = w; sw[j] = w; }
     __syncthreads();
-    if (tid == 0) {
+    if (tid == 0) {   /* a row the list leaves out (-1) has its weight 0 (its score -inf): d + 0 is d, so no
+                       * check on the list, which went to global memory every step of the serial sum */
         float d = expf(prm[p.sink_off + h] - best);
-        for (int j = 0; j < n; j++) if (list[lb + j] >= 0) d += sw[j];
+#pragma unroll 8
+        for (int j = 0; j < n; j++) d += sw[j];
         den[(size_t)s * H + h] = d;
     }
 }
@@ -349,6 +351,72 @@ __global__ void __launch_bounds__(256) ccd_pa_out_k(const float *win, const floa
         }
     }
 }
+/* a decode step's rows (below CC_DS_PA_MIN): the scores of 16 heads by 16 listed rows a block, each
+ * (head, row) one thread's sum over the head's dims in order, as ccd_pa_scores_k's; chunks of 256
+ * dims of q and of the 16 rows in shared memory, loaded by every thread at once (the tiled kernel's
+ * loads went one after the other, 87 us for 128 rows) */
+#define CCD_P1_C 256
+__global__ void __launch_bounds__(256) ccd_pa1_scores_k(const float *q, const float *win, const float *cmp, const int *list,
+                                                        float *scr, CcDsAttn p) {
+    __shared__ float sq[16 * CCD_P1_C];
+    __shared__ float sk[16 * (CCD_P1_C + 1)];
+    __shared__ int se[16];
+    const int s = blockIdx.x, hg = blockIdx.y * 16, j0 = blockIdx.z * 16, tid = threadIdx.x, H = p.H, hd = p.hd, n = p.cnt;
+    const int lb = p.l_off + s * p.l_row, qb = p.q_off + s * p.q_row;
+    const int hb = tid >> 4, jb = tid & 15, h = hg + hb, j = j0 + jb;
+    if (tid < 16) se[tid] = j0 + tid < n ? list[lb + j0 + tid] : -1;
+    float acc = 0.f;
+    for (int c0 = 0; c0 < hd; c0 += CCD_P1_C) {
+        const int cw = hd - c0 < CCD_P1_C ? hd - c0 : CCD_P1_C;
+        __syncthreads();
+#pragma unroll 4
+        for (int k = tid; k < 16 * CCD_P1_C; k += 256) {
+            const int r = k / CCD_P1_C, ii = k % CCD_P1_C, hh = hg + r, e = se[r];
+            sq[k] = hh < H && ii < cw ? q[qb + hh * hd + c0 + ii] : 0.f;
+            sk[r * (CCD_P1_C + 1) + ii] = e >= 0 && ii < cw ? ccd_kv(win, cmp, e, p.nwin, p.w_off, p.c_off, hd, c0 + ii) : 0.f;
+        }
+        __syncthreads();
+        const float *a = sq + hb * CCD_P1_C, *b = sk + jb * (CCD_P1_C + 1);
+        for (int ii = 0; ii < cw; ii++) acc += a[ii] * b[ii];
+    }
+    if (h < H && j < n) scr[((size_t)s * H + h) * n + j] = se[jb] >= 0 ? acc * p.scale : CC_DS_NEG_INF;
+}
+/* the output of a decode step's rows: 16 heads by 16 dims a block, each (head, dim) one thread's sum
+ * over the list in order, as ccd_pa_out_k's; tiles of 64 listed rows' 16 dims and their weights */
+#define CCD_P1_T 256   /* listed rows a tile (33.5 KiB of shared memory): fewer rounds of loads and barriers */
+__global__ void __launch_bounds__(256) ccd_pa1_out_k(const float *win, const float *cmp, const int *list, const float *scr,
+                                                     const float *den, float *out, CcDsAttn p) {
+    __shared__ float sk[CCD_P1_T * 17];
+    __shared__ float sw[16 * (CCD_P1_T + 1)];
+    __shared__ int se[CCD_P1_T];
+    const int s = blockIdx.x, d0 = blockIdx.y * 16, hg = blockIdx.z * 16, tid = threadIdx.x, H = p.H, hd = p.hd, n = p.cnt;
+    const int lb = p.l_off + s * p.l_row;
+    const int hb = tid >> 4, ib = tid & 15, h = hg + hb;
+    float acc = 0.f;
+    for (int t0 = 0; t0 < n; t0 += CCD_P1_T) {
+        __syncthreads();
+        for (int k = tid; k < CCD_P1_T; k += 256) se[k] = t0 + k < n ? list[lb + t0 + k] : -1;
+        __syncthreads();
+#pragma unroll 8
+        for (int k = tid; k < CCD_P1_T * 16; k += 256) {
+            const int jj = k >> 4, ii = k & 15, e = se[jj];
+            sk[jj * 17 + ii] = e >= 0 && d0 + ii < hd ? ccd_kv(win, cmp, e, p.nwin, p.w_off, p.c_off, hd, d0 + ii) : 0.f;
+            const int hh = k / CCD_P1_T, j2 = k % CCD_P1_T, h2 = hg + hh;
+            const float w = h2 < H && t0 + j2 < n ? scr[((size_t)s * H + h2) * n + t0 + j2] : 0.f;
+            sw[hh * (CCD_P1_T + 1) + j2] = (p.flags & 1) ? ccd_bf16r(w) : w;
+        }
+        __syncthreads();
+        const int m = n - t0 < CCD_P1_T ? n - t0 : CCD_P1_T;
+        for (int jj = 0; jj < m; jj++) {
+            if (se[jj] < 0) continue;
+            acc += sw[hb * (CCD_P1_T + 1) + jj] * sk[jj * 17 + ib];
+        }
+    }
+    if (h < H && d0 + ib < hd) {
+        const float o = acc / den[(size_t)s * H + h];
+        out[p.o_off + s * p.o_row + h * hd + d0 + ib] = (p.flags & 1) ? ccd_bf16r(o) : o;
+    }
+}
 #define CC_DS_PA_MIN 8
 #define CC_DS_PA_MB 64
 static CcBuf *g_ccd_scr, *g_ccd_den;
@@ -361,8 +429,8 @@ static int cc_ds_attn(CcBuf *q, CcBuf *win, CcBuf *cmp, CcBuf *list, CcBuf *prm,
     const char *e = getenv("COLI_CUDA_DSV4_PA");   /* 0: a block a (head, row) for every row */
     /* below CC_DS_PA_MIN rows too (decode), its scores' tiles spread over blocks: the same bits as
      * ccd_attn_k's, 64 heads reading a listed row once (COLI_CUDA_DSV4_PA_SMALL=0: ccd_attn_k) */
-    static int small = -1;
-    if (small < 0) { const char *f = getenv("COLI_CUDA_DSV4_PA_SMALL"); small = !(f && *f == '0'); }
+    const char *f = getenv("COLI_CUDA_DSV4_PA_SMALL");   /* 2: the prompt's tiled kernels; read each call, as e (the tests) */
+    const int small = f && *f ? atoi(f) : 1;
     if ((p->S >= CC_DS_PA_MIN || small) && p->hd % 64 == 0 && !(e && *e == '0')) {
         const size_t per = (size_t)p->H * p->cnt * sizeof(float);
         int R = (int)(((size_t)CC_DS_PA_MB << 20) / per);
@@ -377,6 +445,15 @@ static int cc_ds_attn(CcBuf *q, CcBuf *win, CcBuf *cmp, CcBuf *list, CcBuf *prm,
             CcDsAttn x = *p;
             x.S = p->S - r0 < R ? p->S - r0 : R;
             x.l_off += r0 * p->l_row; x.q_off += r0 * p->q_row; x.o_off += r0 * p->o_row;
+            if (x.S < CC_DS_PA_MIN && small == 1) {   /* 16 heads by 16 rows, then by 16 dims, a block */
+                const unsigned h16 = (unsigned)((p->H + 15) / 16);
+                coli_launch(ccd_pa1_scores_k, dim3((unsigned)x.S, h16, (unsigned)((p->cnt + 15) / 16)), 256, 0, c->stream, fp(q), fp(win), cm, ls,
+                            fpw(g_ccd_scr), x);
+                coli_launch(ccd_pa_weights_k, dim3((unsigned)x.S, (unsigned)p->H), 256, 0, c->stream, ls, fp(prm), fpw(g_ccd_scr), fpw(g_ccd_den), x);
+                coli_launch(ccd_pa1_out_k, dim3((unsigned)x.S, (unsigned)((p->hd + 15) / 16), h16), 256, 0, c->stream, fp(win), cm, ls,
+                            fp(g_ccd_scr), fp(g_ccd_den), fpw(out), x);
+                continue;
+            }
             const unsigned tz = x.S >= CC_DS_PA_MIN ? 1u : (unsigned)((p->cnt + 63) / 64);
             coli_launch(ccd_pa_scores_k, dim3((unsigned)x.S, hgs, tz), 256, 0, c->stream, fp(q), fp(win), cm, ls, fpw(g_ccd_scr), x, na);
             coli_launch(ccd_pa_weights_k, dim3((unsigned)x.S, (unsigned)p->H), 256, 0, c->stream, ls, fp(prm), fpw(g_ccd_scr), fpw(g_ccd_den), x);

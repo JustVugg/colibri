@@ -3279,7 +3279,9 @@ static void moe_gate(Model *m, Layer *l, int E, int topk, float *scores,
 enum { PH_ENGRAM, PH_HC, PH_ATTN, PH_GATE, PH_ISSUE, PH_CPUEXP, PH_SHARED, PH_JOIN, PH_SUM, PH_HEAD, PH_CENQ, PH_CWAIT, PH_OTHER, PH_N };
 static const char *const g_ph_name[PH_N] = {"engram", "hc", "attention", "gate", "issue", "cpu experts", "shared", "join", "sum", "head",
                                             "chain enqueue", "chain wait", "other"};
-static double g_ph[PH_N];
+static unsigned long long g_fa_loads, g_fa_bloads, g_fa_bused;   /* the fetch thread's reads, look-ahead's, those used */
+static double g_ph[PH_N], g_ph_note, g_ph_slots, g_ph_fawait, g_ph_pairs, g_ph_lawait;   /* inside "cpu experts": the tier's notes, the cache's
+                                                                              * lookups, the fetch thread's wait, the pairs' kernel */
 static int g_ph_on = -1, g_ph_live;   /* live: this forward is a decode step's (one row) */
 static inline int ph_on(void) {
     if (g_ph_on < 0) { const char *e = getenv("V41_PHASES"); g_ph_on = e && *e == '1'; }
@@ -3292,8 +3294,13 @@ static void ph_report(int tokens) {
     double total = 0; for (int i = 0; i < PH_N; i++) total += g_ph[i];
     fprintf(stderr, "[v41] phases, ms a token over %d:", tokens);
     for (int i = 0; i < PH_N; i++) fprintf(stderr, " %s %.2f", g_ph_name[i], 1e3 * g_ph[i] / tokens);
-    fprintf(stderr, " | sum %.2f\n", 1e3 * total / tokens);
-    memset(g_ph, 0, sizeof g_ph);
+    fprintf(stderr, " | sum %.2f (of cpu experts: notes %.2f, cache lookups %.2f, fetch wait %.2f, pairs %.2f)", 1e3 * total / tokens,
+            1e3 * g_ph_note / tokens, 1e3 * g_ph_slots / tokens, 1e3 * g_ph_fawait / tokens, 1e3 * g_ph_pairs / tokens);
+    fprintf(stderr, " | fetched %.2f a token, looked ahead %.2f of them used %.2f, its wait %.2f ms\n", (double)g_fa_loads / tokens,
+            (double)g_fa_bloads / tokens, (double)g_fa_bused / tokens, 1e3 * g_ph_lawait / tokens);
+    g_ph_lawait = 0;
+    g_fa_loads = g_fa_bloads = g_fa_bused = 0;
+    memset(g_ph, 0, sizeof g_ph); g_ph_note = g_ph_slots = g_ph_fawait = g_ph_pairs = 0;
 }
 
 #define MOE_TOPK_MAX 64
@@ -3366,6 +3373,53 @@ static VktExpertSrc vk_slot_src(const Model *m, Slot *s) {
 }
 static void vk_drop_rows(Slot *s) { free(s->vk_rows); s->vk_rows = NULL; }
 
+/* V41_CPU_PAIRS (on): a decode step's or a verify's experts from the cache (up to GQ_EXACT_ROWS rows)
+ * through the tier's host pool kernel, XT(host_pairs_w): every expert of the step in one parallel
+ * region, the file's rows by eight (gq_rows_f8) and DeepSeek V4's activation with the route weight in
+ * it, as the host pool's and the device's experts are computed. The row kernels one expert at a
+ * time (expert_ffn_rows) were a quarter of a decode's CPU time for a tenth of its experts. Slots
+ * the tier's kernel cannot read (rows interleaved by 16, a type without gq_rows_f8, gate and up of
+ * two types) and GQ_EXACT=1 keep expert_ffn_rows. 1 = done. */
+static int v41_cpu_pairs_env(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_CPU_PAIRS"); on = !(e && *e == '0'); }
+    return on;
+}
+static int moe_cpu_pairs(Model *m, Slot *const *slot, const int *head, const int *next, int ne,
+                         int topk, const float *xc, const float *weights, float *contrib) {
+    Cfg *c = &m->c;
+    const int dim = c->dim, inter = c->moe_inter;
+    if (ne < 1 || ne > MOE_ROW_CHUNK || !v41_cpu_pairs_env() || gq_exact_mode() || !XT(ready)()) return 0;
+    VktHostExpert hx[MOE_ROW_CHUNK];
+    int np = 0;
+    for (int u = 0; u < ne; u++) {
+        const Slot *s = slot[u];
+        if (!s || s->gt[0] < 0 || s->gt[1] != s->gt[0] || s->gt[2] < 0 || vk_slot_ilv(s) ||
+            !gq_f8_ok(s->gt[0], dim) || !gq_f8_ok(s->gt[2], inter)) return 0;
+        hx[u] = (VktHostExpert){s->w1, s->w3, s->w2, s->gt[0], s->gt[2], (size_t)gq_row_bytes(s->gt[0], dim),
+                                (size_t)gq_row_bytes(s->gt[2], inter), NULL, NULL, NULL, 0, 0};
+        for (int d = head[u]; d >= 0; d = next[d]) np++;
+    }
+    const VktHostExpert **hp = malloc((size_t)np * sizeof(*hp));
+    const float **xr = malloc((size_t)np * sizeof(*xr));
+    float *w = malloc((size_t)np * sizeof(float)), *gu = malloc((size_t)np * 3 * inter * sizeof(float));
+    float *dn = malloc((size_t)np * dim * sizeof(float));
+    int *dd = malloc((size_t)np * sizeof(int)), ok = hp && xr && w && gu && dn && dd;
+    if (ok) {
+        int p = 0;
+        for (int u = 0; u < ne; u++)
+            for (int d = head[u]; d >= 0; d = next[d], p++) {
+                hp[p] = &hx[u]; xr[p] = xc + (size_t)(d / topk) * dim; w[p] = weights[d]; dd[p] = d;
+            }
+        const double started = now_s();
+        ok = XT(host_pairs_w)(hp, xr, np, dim, inter, c->swiglu_limit, 0, gu, gu + (size_t)np * 2 * inter, dn, w);
+        m->t_expert += now_s() - started;
+        for (int q = 0; ok && q < np; q++) memcpy(contrib + (size_t)dd[q] * dim, dn + (size_t)q * dim, (size_t)dim * sizeof(float));
+    }
+    free(hp); free(xr); free(w); free(gu); free(dn); free(dd);
+    return ok;
+}
+
 /* The draws want[d] of a block on the CPU into contrib[d] = w x expert(x): moe_run_at's
  * expert-major union over those draws only. */
 static void moe_vk_cpu(Model *m, LCache *cache, const char *kind, int layer, int topk, const float *xc, int rows,
@@ -3393,26 +3447,36 @@ static void moe_vk_cpu(Model *m, LCache *cache, const char *kind, int layer, int
     for (int u0 = 0; u0 < n_uniq; u0 += step) {
         int ne = n_uniq - u0 < step ? n_uniq - u0 : step;
         Slot *slot[MOE_ROW_CHUNK];
+        const double ts = g_ph_live ? now_s() : 0;
         expert_slots_at(m, cache, kind, layer, uniq + u0, ne, slot);
+        if (g_ph_live) g_ph_slots += now_s() - ts;
+        const double tc = g_ph_live ? now_s() : 0;
+        const int paired = rows <= GQ_EXACT_ROWS &&
+                           moe_cpu_pairs(m, slot, head + u0, next, ne, topk, xc, weights, contrib);
+        if (g_ph_live && paired) g_ph_pairs += now_s() - tc;
         for (int u = 0; u < ne; u++) {
             int cnt = count[u0 + u], at = 0;
-            for (int d = head[u0 + u]; d >= 0; d = next[d], at++)
-                memcpy(gathered + (size_t)at * dim, xc + (size_t)(d / topk) * dim, (size_t)dim * sizeof(float));
-            expert_ffn_rows(m, slot[u], gathered, cnt, down);
-            at = 0;
-            for (int d = head[u0 + u]; d >= 0; d = next[d], at++) {
-                float w = weights[d];
-                float *dst = contrib + (size_t)d * dim;
-                const float *src = down + (size_t)at * dim;
-                for (int i = 0; i < dim; i++) dst[i] = w * src[i];
+            if (!paired) {
+                for (int d = head[u0 + u]; d >= 0; d = next[d], at++)
+                    memcpy(gathered + (size_t)at * dim, xc + (size_t)(d / topk) * dim, (size_t)dim * sizeof(float));
+                expert_ffn_rows(m, slot[u], gathered, cnt, down);
+                at = 0;
+                for (int d = head[u0 + u]; d >= 0; d = next[d], at++) {
+                    float w = weights[d];
+                    float *dst = contrib + (size_t)d * dim;
+                    const float *src = down + (size_t)at * dim;
+                    for (int i = 0; i < dim; i++) dst[i] = w * src[i];
+                }
             }
             m->hits += (uint64_t)(cnt - 1);
             const int tl = v41_tier_layer(m, kind, layer);
+            const double tn = g_ph_live ? now_s() : 0;
             if (!vk_slot_ilv(slot[u]) || XT(wants)(tl, uniq[u0 + u])) {   /* converted only for the tier to take */
                 VktExpertSrc src = vk_slot_src(m, slot[u]);
                 XT(note)(tl, uniq[u0 + u], &src);
                 vk_drop_rows(slot[u]);
             }
+            if (g_ph_live) g_ph_note += now_s() - tn;
         }
     }
     free(down); free(gathered); free(uniq);
@@ -3428,7 +3492,33 @@ static struct {
     Model *m; LCache *cache; const char *kind;
     int eid[64];
     unsigned long long jobs, loads;
+    /* the look-ahead (V41_LOOKAHEAD): the next layer's predicted experts, read after this layer's */
+    int bn, blayer, busy2, stop2, rn, rlayer;
+    LCache *bcache;
+    int beid[8], reid[8];   /* reid: what it read, for the next layer to count as used */
+    unsigned long long bjobs;
 } g_fa = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0, NULL, NULL, NULL, {0}, 0, 0};
+/* V41_LOOKAHEAD (on): in a decode step the CUDA chain's frame also computes the next layer's router logits
+ * on this layer's FFN input (g_v41_next_scores); that layer's top experts which neither the tier nor its
+ * cache holds are read by the fetch thread after this layer's misses, while this layer's join runs, and
+ * the next layer finds them in its cache. The prediction only chooses what to read: the next layer routes
+ * on its own logits, and what was read wrong is a cache entry (the reads stop at the next layer). */
+static const float *g_v41_next_scores;
+static volatile const uint32_t *g_v41_next_mark;   /* NULL: the logits are there; else they are once *mark == seq */
+static uint32_t g_v41_next_seq;
+/* the late frame's mark seen (the next layer's logits landed), within about 300 us; 0: the look-ahead skips the layer */
+static int la_ready(void) {
+    if (!g_v41_next_mark) return 1;
+    const double t0 = now_s();
+    while (*g_v41_next_mark != g_v41_next_seq) { if (now_s() - t0 > 3e-4) return 0; }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return 1;
+}
+static int la_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_LOOKAHEAD"); on = !(e && *e == '0'); }
+    return on;
+}
 static int fa_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("V41_FETCH_AHEAD"); on = !(e && *e == '0'); }
@@ -3436,7 +3526,7 @@ static int fa_on(void) {
 }
 /* the misses among eid[0..n) read into this layer's cache, as expert_slots_at reads them, without
  * its counts and marks (moe_vk_cpu's own call makes them) */
-static void fa_prefetch(Model *m, LCache *cache, const char *kind, int layer, const int *eid, int n) {
+static int fa_prefetch(Model *m, LCache *cache, const char *kind, int layer, const int *eid, int n) {
     int miss_eid[64]; Slot *miss_slot[64]; int misses = 0;
     for (int k = 0; k < n && misses < cache->cap; k++) {
         int found = 0;
@@ -3449,7 +3539,7 @@ static void fa_prefetch(Model *m, LCache *cache, const char *kind, int layer, co
         miss_slot[misses] = victim; miss_eid[misses] = eid[k]; misses++;
     }
     if (misses) expert_fetch(m, kind, layer, miss_slot, miss_eid, misses);
-    g_fa.loads += (unsigned long long)misses;
+    return misses;
 }
 static void *fa_main(void *arg) {
     (void)arg;
@@ -3460,16 +3550,31 @@ static void *fa_main(void *arg) {
     for (;;) {
         while (!g_fa.have) pthread_cond_wait(&g_fa.cv, &g_fa.mx);
         g_fa.have = 0;
+        const int nb = g_fa.bn, bl = g_fa.blayer;
+        int beid[8];
+        memcpy(beid, g_fa.beid, (size_t)nb * sizeof(int));
+        LCache *bc = g_fa.bcache;
         pthread_mutex_unlock(&g_fa.mx);
-        fa_prefetch(g_fa.m, g_fa.cache, g_fa.kind, g_fa.layer, g_fa.eid, g_fa.n);
+        const int got = g_fa.n ? fa_prefetch(g_fa.m, g_fa.cache, g_fa.kind, g_fa.layer, g_fa.eid, g_fa.n) : 0;
         pthread_mutex_lock(&g_fa.mx);
+        g_fa.loads += (unsigned long long)got; g_fa_loads += (unsigned long long)got;
         g_fa.busy = 0;
+        pthread_cond_broadcast(&g_fa.done);
+        g_fa.rn = 0; g_fa.rlayer = bl;
+        for (int k = 0; k < nb && !g_fa.stop2; k++) {   /* the look-ahead, one expert at a time */
+            pthread_mutex_unlock(&g_fa.mx);
+            const int r = fa_prefetch(g_fa.m, bc, g_fa.kind, bl, &beid[k], 1);
+            pthread_mutex_lock(&g_fa.mx);
+            if (r) { g_fa.reid[g_fa.rn++] = beid[k]; g_fa_bloads++; }
+        }
+        g_fa.busy2 = 0;
         pthread_cond_broadcast(&g_fa.done);
     }
     return NULL;
 }
 /* hand the step's wanted experts (want[d], their ids chosen[d]) to the reader; 1 when it took them */
-static int fa_start(Model *m, LCache *cache, const char *kind, int layer, const int *chosen, const uint8_t *want, int draws) {
+static int fa_start(Model *m, LCache *cache, const char *kind, int layer, const int *chosen, const uint8_t *want, int draws,
+                    LCache *bcache, int blayer, const int *bids, int bn) {
     if (!fa_on()) return 0;
     int n = 0, ids[64];
     for (int d = 0; d < draws && n < 64; d++) {
@@ -3478,14 +3583,14 @@ static int fa_start(Model *m, LCache *cache, const char *kind, int layer, const 
         for (int i = 0; i < n && !seen; i++) seen = ids[i] == chosen[d];
         if (!seen) ids[n++] = chosen[d];
     }
-    if (!n) return 0;
     int quick = 1;   /* every one already in the cache: nothing to read ahead */
     for (int k = 0; k < n && quick; k++) {
         int found = 0;
         for (int i = 0; i < cache->n && !found; i++) found = cache->slot[i].eid == ids[k];
         quick = found;
     }
-    if (quick) return 0;
+    if (quick) n = 0;
+    if (!n && bn < 1) return 0;
     pthread_mutex_lock(&g_fa.mx);
     if (!g_fa.started) {
         pthread_t th;
@@ -3495,10 +3600,26 @@ static int fa_start(Model *m, LCache *cache, const char *kind, int layer, const 
     }
     g_fa.m = m; g_fa.cache = cache; g_fa.kind = kind; g_fa.layer = layer; g_fa.n = n;
     memcpy(g_fa.eid, ids, (size_t)n * sizeof(int));
-    g_fa.have = 1; g_fa.busy = 1; g_fa.jobs++;
+    g_fa.bn = bn > 8 ? 8 : bn; g_fa.bcache = bcache; g_fa.blayer = blayer;
+    if (g_fa.bn) memcpy(g_fa.beid, bids, (size_t)g_fa.bn * sizeof(int));
+    g_fa.have = 1; g_fa.busy = 1; g_fa.busy2 = 1; g_fa.stop2 = 0; g_fa.jobs += n > 0; g_fa.bjobs += g_fa.bn > 0;
     pthread_cond_signal(&g_fa.cv);
     pthread_mutex_unlock(&g_fa.mx);
-    return 1;
+    return n > 0;
+}
+/* the look-ahead stopped after the read in flight and waited for: before a layer touches its cache. How
+ * many of the experts it read into `layer`'s cache are among ids[0..n) (counted as used) */
+static void fa_wait_ahead(int layer, const int *ids, const uint8_t *want, int n) {
+    if (!g_fa.started) return;
+    pthread_mutex_lock(&g_fa.mx);
+    g_fa.stop2 = 1;
+    while (g_fa.busy || g_fa.busy2) pthread_cond_wait(&g_fa.done, &g_fa.mx);
+    g_fa.stop2 = 0;
+    if (g_fa.rlayer == layer && ids)
+        for (int k = 0; k < g_fa.rn; k++)
+            for (int d = 0; d < n; d++) if (want[d] && ids[d] == g_fa.reid[k]) { g_fa_bused++; break; }
+    g_fa.rn = 0;
+    pthread_mutex_unlock(&g_fa.mx);
 }
 static void fa_wait(void) {
     pthread_mutex_lock(&g_fa.mx);
@@ -3534,14 +3655,43 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     float *contrib = xmalloc((size_t)draws * dim * sizeof(float), "expert contributions");
     /* the cache's misses read during the join (V41_FETCH_AHEAD), then computed after it; the sum
      * below takes every contribution in the same order either way */
-    const int ahead = ndev && fa_start(m, cache, kind, layer, chosen, want, draws);
+    /* the look-ahead into this layer's cache done before it is read; then the next layer's predicted
+     * experts that neither the tier nor its cache holds (a decode row, the chain's logits) */
+    {
+        const double tl = g_ph_live ? now_s() : 0;
+        fa_wait_ahead(layer, chosen, want, draws);
+        if (g_ph_live) g_ph_lawait += now_s() - tl;
+    }
+    int bids[8], bn = 0;
+    const int nl = layer + 1;
+    if (ndev && backbone && rows == 1 && g_v41_next_scores && la_on() && nl < m->c.n_layers && topk <= MOE_TOPK_MAX && la_ready()) {
+        const int E = m->c.n_routed;
+        float *sc = xmalloc((size_t)E * sizeof(float), "look-ahead scores");
+        int pch[MOE_TOPK_MAX]; float pw[MOE_TOPK_MAX];
+        memcpy(sc, g_v41_next_scores, (size_t)E * sizeof(float));
+        moe_gate(m, &m->L[nl], E, topk, sc, pch, pw);
+        free(sc);
+        LCache *nc = &m->cache[nl];
+        const int tln = v41_tier_layer(m, kind, nl);
+        for (int k = 0; k < topk && bn < 4; k++) {
+            int have = XT(resident)(tln, pch[k]);
+            for (int i = 0; i < nc->n && !have; i++) have = nc->slot[i].eid == pch[k];
+            if (!have) bids[bn++] = pch[k];
+        }
+    }
+    const int ahead = ndev && fa_start(m, cache, kind, layer, chosen, want, draws, bn ? &m->cache[nl] : NULL, nl, bids, bn);
     if (!ahead) moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib);
     PH_MARK(PH_CPUEXP);
     if (with_shared && !shared_first) shared_ffn_down(m, l, xc, rows, shared);
     PH_MARK(PH_SHARED);
     const int joined = !ndev || XT(join)(dev);
     PH_MARK(PH_JOIN);
-    if (ahead) { fa_wait(); moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib); PH_MARK(PH_CPUEXP); }
+    if (ahead) {
+        const double tw = g_ph_live ? now_s() : 0;
+        fa_wait();
+        if (g_ph_live) g_ph_fawait += now_s() - tw;
+        moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib); PH_MARK(PH_CPUEXP);
+    }
     if (!joined) {   /* the batch failed (the tier stops): those draws here */
         moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, taken, contrib);
         memset(taken, 0, (size_t)draws);
