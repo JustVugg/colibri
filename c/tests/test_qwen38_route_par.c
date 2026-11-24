@@ -26,8 +26,8 @@ int main(void){
             b[e]=a[e];
         }
         int ia[Q38_MAX_TOPK],ib[Q38_MAX_TOPK];float ga[Q38_MAX_TOPK],gb[Q38_MAX_TOPK];
-        q38_route_probs(a,E,K,0,norm,0,NULL,ia,ga);
-        q38_route_probs(b,E,K,0,norm,1,NULL,ib,gb);
+        q38_route_probs(a,E,K,0,norm,0,NULL,NULL,ia,ga);
+        q38_route_probs(b,E,K,0,norm,1,NULL,NULL,ib,gb);
         bad+=memcmp(ia,ib,(size_t)K*sizeof(int))||memcmp(ga,gb,(size_t)K*sizeof(float))||memcmp(a,b,(size_t)E*sizeof(float));
         tied+=kind==0;nan_rows+=kind==1||kind==2;
         for(int z=0;z<K;z++)if(!(a[ia[z]]>-1.f)||a[ia[z]]==0.f){fell++;break;}
