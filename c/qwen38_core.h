@@ -5699,6 +5699,40 @@ static int q38_mask_load(const Cfg *c) {
     if(!getenv("USAGE_SAVE")){setenv("USAGE_SAVE","0",1);fprintf(stderr,"[mask] the routing history stays as it was (USAGE_SAVE=1 saves it)\n");}
     return 1;
 }
+/* ---- Q38_ROUTE_TAU=t: residency-aware routing on the CUDA tier (default off; NOT exact) ----
+ * After the model's normal top-k, a pick the tier does not hold in VRAM at that moment whose
+ * gate (as the model normalises it) is below t gives its slot to the best expert the tier does
+ * hold that is not picked yet; a pick at or above t stays, misses, and earns the heat that
+ * promotes it. It is Q38_EXPERT_MASK_TAU's rule (q38_mask_pick) with "allowed" = "resident
+ * now" (qt_resident_row, one lock a row), so there is no mask file and nothing goes stale.
+ * It changes WHICH experts compute a token: the output is not the model's, and because
+ * residency depends on what ran before and on upload timing, two runs of one prompt can
+ * differ; judge it with a teacher-forced NLL comparison, not text. Refused together with
+ * Q38_EXPERT_MASK; the CUDA chain routes on the host under it (its device route knows no
+ * residency rule). The routing history is not saved under it (USAGE_SAVE=1 saves it): a
+ * replaced pick would teach the history its own residents. */
+static double g_q38_route_tau;   /* 0 off */
+/* Reads Q38_ROUTE_TAU after q38_mask_load (unset, empty or 0: off). 0 = refused (the engine stops). */
+static int q38_route_tau_load(const Cfg *c) {
+    g_q38_route_tau=0;
+    const char *ts=getenv("Q38_ROUTE_TAU");
+    if(!ts||!*ts)return 1;
+    char *end;double t=strtod(ts,&end);
+    if(*end||!(t>=0&&t<1)){fprintf(stderr,"[route-tau] Q38_ROUTE_TAU=%s refused (0 <= t < 1; 0 = off)\n",ts);return 0;}
+    if(!(t>0))return 1;
+    if(g_q38_mask){fprintf(stderr,"[route-tau] Q38_ROUTE_TAU refused together with Q38_EXPERT_MASK\n");return 0;}
+    g_q38_route_tau=t;g_q38_mask_from=c->topk;g_q38_mask_tau=t;   /* q38_mask_pick: the normal top-k, then TAU against the resident row */
+    g_q38_mask_routed=g_q38_mask_outside=g_q38_mask_replaced=0;
+    fprintf(stderr,"[route-tau] Q38_ROUTE_TAU=%s: NOT EXACT: a routed pick VRAM does not hold with gate below %s goes to the best resident "
+                   "expert not picked (the CUDA tier's layers only); the output depends on residency\n",ts,ts);
+    if(!getenv("USAGE_SAVE")){setenv("USAGE_SAVE","0",1);fprintf(stderr,"[route-tau] the routing history stays as it was (USAGE_SAVE=1 saves it)\n");}
+    return 1;
+}
+/* The layer's resident row as q38_mask_pick's allow (res: E bytes of scratch); NULL when the
+ * switch is off or the tier does not hold this layer (the MTP head's, no tier). */
+static const uint8_t *q38_route_tau_row(int layer,uint8_t *res) {
+    return g_q38_route_tau>0&&qt_resident_row(layer,res)?res:NULL;
+}
 /* After the tier's start (a GGUF's warm start): how many allowed experts it holds. */
 static void q38_mask_tier_report(const Cfg *c) {
     if(!g_q38_mask||!qt_ready())return;
@@ -5712,11 +5746,12 @@ static void q38_mask_tier_report(const Cfg *c) {
 }
 /* At exit: routes outside the list (0 with the hard mask), TAU's replacements, the tier's misses. */
 static void q38_mask_report(void) {
-    if(!g_q38_mask)return;
+    if(!g_q38_mask&&!(g_q38_route_tau>0))return;
     QtCounters q;int on=qt_counters(&q);
     char tier[96]="(no VRAM tier)";
     if(on)snprintf(tier,sizeof tier,"VRAM tier hits %llu, misses %llu",(unsigned long long)q.hits,(unsigned long long)q.miss);
-    fprintf(stderr,"[mask] routes outside the mask: %llu of %llu routed (%.2f %%), replaced %llu; %s\n",g_q38_mask_outside,
+    fprintf(stderr,"%s: %llu of %llu routed (%.2f %%), replaced %llu; %s\n",
+            g_q38_mask?"[mask] routes outside the mask":"[route-tau] routes VRAM did not hold, kept (gate >= t)",g_q38_mask_outside,
             g_q38_mask_routed,g_q38_mask_routed?100.0*g_q38_mask_outside/g_q38_mask_routed:0.0,g_q38_mask_replaced,tier);
 }
 
@@ -5758,9 +5793,14 @@ static void q38_topk_onepass(const float *p,int E,int K,int layer,int *idx,float
 /* lg: the router's raw row, turned into its softmax terms in place; idx, gates: K each.
  * Reads nothing shared (rt_router_pick only sets a warn-once flag), so rows may run in
  * parallel. */
-static void q38_route_probs(float *lg,int E,int K,int layer,int norm_topk,int onepass,int *idx,float *gates) {
-    const uint8_t *allow=q38_mask_row(layer);   /* Q38_EXPERT_MASK (and its soft variants) */
-    q38_mask_logits(allow,lg,E);
+/* the allow row q38_route_probs takes for a layer: Q38_EXPERT_MASK's, else Q38_ROUTE_TAU's resident
+ * row (res: E bytes, read once a call), else NULL */
+static const uint8_t *q38_route_allow(int layer,uint8_t *res) {
+    const uint8_t *allow=q38_mask_row(layer);
+    return allow?allow:q38_route_tau_row(layer,res);
+}
+static void q38_route_probs(float *lg,int E,int K,int layer,int norm_topk,int onepass,const uint8_t *allow,int *idx,float *gates) {
+    q38_mask_logits(allow,lg,E);   /* allow: q38_route_allow's row, NULL for the plain top-k */
     float mx=lg[0];for(int e=1;e<E;e++)if(lg[e]>mx)mx=lg[e];
     double all=0;for(int e=0;e<E;e++){lg[e]=expf(lg[e]-mx);all+=lg[e];}
     float val[Q38_MAX_TOPK];
@@ -6036,9 +6076,11 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
     else q38_dense_matmul(m,logits,x,&l->router,S,H,E);
     if(!idx_in){
         const int onepass=q38_route_par_on(),par=onepass&&S>=g_q38_route_par_min;
+        uint8_t resident[Q38_MAX_EXPERTS];
+        const uint8_t *allow=q38_route_allow(layer,resident);
         #pragma omp parallel for schedule(static) if(par)
         for(int s=0;s<S;s++)
-            q38_route_probs(logits+(int64_t)s*E,E,K,layer,c->norm_topk,onepass,idx+(int64_t)s*K,gates+(int64_t)s*K);
+            q38_route_probs(logits+(int64_t)s*E,E,K,layer,c->norm_topk,onepass,allow,idx+(int64_t)s*K,gates+(int64_t)s*K);
         for(int s=0;s<S;s++)rt_route(layer,row0+s,idx+(int64_t)s*K,gates+(int64_t)s*K,K);
     }
     /* the CUDA tier's residents of the row run on the device from here on (qt_take adds them
@@ -6220,7 +6262,8 @@ static void q38_moe_decode_ex(Model *m,Layer *l,int layer,const float *x,int S,f
         if(logits_in)memcpy(logits,logits_in+(int64_t)s*E,(size_t)E*sizeof(float));
         else q38_dense_matmul(m,logits,xs,&l->router,1,H,E);
         int idx[Q38_MAX_TOPK];float route_gates[Q38_MAX_TOPK];
-        q38_route_probs(logits,E,K,layer,c->norm_topk,q38_route_par_on(),idx,route_gates);
+        uint8_t resident[Q38_MAX_EXPERTS];   /* Q38_ROUTE_TAU: what VRAM holds now, a row at a time */
+        q38_route_probs(logits,E,K,layer,c->norm_topk,q38_route_par_on(),q38_route_allow(layer,resident),idx,route_gates);
         rt_route(layer,s,idx,route_gates,K); /* shared counts + post-normalization trace */
         if(g_q38_dump)q38_dump_add(layer,xs,idx,route_gates,K,H);
         /* Resident experts run on the GPU from here on (asynchronously); the
@@ -6394,10 +6437,12 @@ static void q38_moe_prefill(Model *m,Layer *l,int layer,const float *x,
         if(logits_in)memcpy(logits,logits_in+(int64_t)base*E,(size_t)rows*E*sizeof(float));
         else q38_dense_matmul(m,logits,x+(int64_t)base*H,&l->router,rows,H,E);
         const int onepass=q38_route_par_on(),par=onepass&&rows>=g_q38_route_par_min;
+        uint8_t resident[Q38_MAX_EXPERTS];   /* Q38_ROUTE_TAU, once a chunk */
+        const uint8_t *allow=q38_route_allow(layer,resident);
         #pragma omp parallel for schedule(static) if(par)
         for(int s=0;s<rows;s++) {
             int selected[Q38_MAX_TOPK];float gates[Q38_MAX_TOPK];
-            q38_route_probs(logits+(int64_t)s*E,E,K,layer,c->norm_topk,onepass,selected,gates);
+            q38_route_probs(logits+(int64_t)s*E,E,K,layer,c->norm_topk,onepass,allow,selected,gates);
             for(int rank=0;rank<K;rank++)routes[s*K+rank]=(Q38RouteAssignment){selected[rank],gates[rank]};
         }
         for(int s=0;s<rows;s++) {
