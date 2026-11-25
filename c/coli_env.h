@@ -618,6 +618,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"EXPERT_DROP",                      CE_INT   , CE_OLMOE                                        , 0             , NULL},
     {"EXPERT_WORKER", CE_STR, CE_COLIBRI | CE_GLM53 | CE_DSV41, 0, NULL},
     {"FUSED3",                           CE_STR   , CE_OLMOE                                        , 0             , NULL},
+    {"G53_CUDA_GATE", CE_BOOL, CE_GLM53, 0, NULL},
     {"G53_DIRECT", CE_BOOL, CE_GLM53, 0, NULL},
     {"G53_LEDGER_FLOOR", CE_STR, CE_GLM53, 0, NULL},
     {"G53_LOOKAHEAD", CE_BOOL, CE_GLM53, 0, NULL},

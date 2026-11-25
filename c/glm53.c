@@ -1333,6 +1333,12 @@ static float siluf_(float x) { return x / (1.0f + expf(-x)); }
  * layer (288 x 4096), 21 ms of a decode token over 42 layers and 211 s of a 9870-token prompt.
  * A prompt's tokens go by blocks of 8 transposed, so one weight meets 8 tokens at once; a few
  * tokens, 8 experts a task, eight independent sums. */
+/* a chain's router logits for the rows ffn_layer_ex is given and the next layer's for a decode
+ * row (glm53_cuchain.h, G53_CUDA_GATE): set around its call, NULL otherwise */
+static const float *g_g53_pre_scores;
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+static const float *g_g53_next_scores;
+#endif
 #define G53_RB 8
 static void g53_router_dots(const float *w, int E, int D, const float *x, int T, float *out) {
     if (T >= G53_RB) {
@@ -2514,7 +2520,8 @@ static void g53la_step(GModel *m, int index, const float *x, const int *chosen) 
     const int E = c->n_experts, D = c->hidden, K = c->topk;
     float *choice = malloc((size_t)E * sizeof(float));
     if (!choice) return;
-    g53_router_dots(ln->router, E, D, x, 1, choice);
+    if (g_g53_next_scores) memcpy(choice, g_g53_next_scores, (size_t)E * sizeof(float));
+    else g53_router_dots(ln->router, E, D, x, 1, choice);
     for (int e = 0; e < E; e++) choice[e] = sigmoidf_(choice[e]) + (ln->rbias ? ln->rbias[e] : 0.0f);
     int pred[EL_RANKS];
     const int np = K < EL_RANKS ? K : EL_RANKS;
@@ -3489,7 +3496,8 @@ static void ffn_layer_ex(GModel *m, const GLayer *l, int index, const float *x,
 
     /* --- primo tempo: il router, per ogni token (every token's logits at once, g53_router_dots;
      * then each token's choice, on its own: the routes recorded after, in token order) --- */
-    g53_router_dots(l->router, c->n_experts, c->hidden, x, tokens, scores);
+    if (g_g53_pre_scores) memcpy(scores, g_g53_pre_scores, (size_t)tokens * c->n_experts * sizeof(float));
+    else g53_router_dots(l->router, c->n_experts, c->hidden, x, tokens, scores);
     #pragma omp parallel for schedule(static) if (tokens > 1)
     for (int t = 0; t < tokens; t++) {
         float *score = scores + (size_t)t * c->n_experts;
