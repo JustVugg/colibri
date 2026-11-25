@@ -1327,6 +1327,69 @@ static float sigmoidf_(float x) {
 }
 static float siluf_(float x) { return x / (1.0f + expf(-x)); }
 
+/* The router's logits, out[t * E + e] = w[e] . x[t], each dot summed over d in order from 0 as
+ * the one-at-a-time loop did (the same bits: a lane of a vector or one of eight sums is that
+ * loop's chain). That loop ran on one thread and waited on every add: 0.5-0.8 ms a token and a
+ * layer (288 x 4096), 21 ms of a decode token over 42 layers and 211 s of a 9870-token prompt.
+ * A prompt's tokens go by blocks of 8 transposed, so one weight meets 8 tokens at once; a few
+ * tokens, 8 experts a task, eight independent sums. */
+#define G53_RB 8
+static void g53_router_dots(const float *w, int E, int D, const float *x, int T, float *out) {
+    if (T >= G53_RB) {
+        const int nb = (T + G53_RB - 1) / G53_RB;
+        float *xt = malloc((size_t)nb * D * G53_RB * sizeof(float));   /* xt[b][d][j]: token b*8+j's d, 0 past T */
+        if (xt) {
+            #pragma omp parallel for schedule(static)
+            for (int b = 0; b < nb; b++)
+                for (int d = 0; d < D; d++)
+                    for (int j = 0; j < G53_RB; j++) {
+                        const int t = b * G53_RB + j;
+                        xt[((size_t)b * D + d) * G53_RB + j] = t < T ? x[(size_t)t * D + d] : 0.0f;
+                    }
+            #pragma omp parallel for schedule(static) collapse(2)
+            for (int e = 0; e < E; e++)
+                for (int b = 0; b < nb; b++) {
+                    const float *we = w + (size_t)e * D, *xb = xt + (size_t)b * D * G53_RB;
+                    float acc[G53_RB] = {0};
+                    for (int d = 0; d < D; d++) {
+                        const float wv = we[d];
+                        for (int j = 0; j < G53_RB; j++) acc[j] += wv * xb[(size_t)d * G53_RB + j];
+                    }
+                    for (int j = 0; j < G53_RB; j++) { const int t = b * G53_RB + j; if (t < T) out[(size_t)t * E + e] = acc[j]; }
+                }
+            free(xt);
+            return;
+        }
+    }
+    const int ng = (E + G53_RB - 1) / G53_RB;
+    #pragma omp parallel for schedule(static) collapse(2) if (T * ng > 4)
+    for (int t = 0; t < T; t++)
+        for (int g = 0; g < ng; g++) {
+            const float *row = x + (size_t)t * D;
+            const int e0 = g * G53_RB;
+            float *o = out + (size_t)t * E + e0;
+            if (E - e0 < G53_RB) {
+                for (int e = e0; e < E; e++) {
+                    const float *we = w + (size_t)e * D;
+                    float sum = 0.0f;
+                    for (int d = 0; d < D; d++) sum += we[d] * row[d];
+                    o[e - e0] = sum;
+                }
+                continue;
+            }
+            const float *w0 = w + (size_t)e0 * D;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+            for (int d = 0; d < D; d++) {
+                const float xd = row[d];
+                s0 += w0[d] * xd;                 s1 += w0[(size_t)D + d] * xd;
+                s2 += w0[2 * (size_t)D + d] * xd; s3 += w0[3 * (size_t)D + d] * xd;
+                s4 += w0[4 * (size_t)D + d] * xd; s5 += w0[5 * (size_t)D + d] * xd;
+                s6 += w0[6 * (size_t)D + d] * xd; s7 += w0[7 * (size_t)D + d] * xd;
+            }
+            o[0] = s0; o[1] = s1; o[2] = s2; o[3] = s3; o[4] = s4; o[5] = s5; o[6] = s6; o[7] = s7;
+        }
+}
+
 /* SwiGLU clampata: il gate ha solo il tetto, up e' limitato da entrambi i lati.
  * Vale sia per l'MLP denso che per gli esperti -- il testo di GLM-5.3 NON usa
  * la SiLU semplice, ed e' un errore che darebbe un modello che parla bene e
@@ -2451,13 +2514,8 @@ static void g53la_step(GModel *m, int index, const float *x, const int *chosen) 
     const int E = c->n_experts, D = c->hidden, K = c->topk;
     float *choice = malloc((size_t)E * sizeof(float));
     if (!choice) return;
-    #pragma omp parallel for schedule(static)
-    for (int e = 0; e < E; e++) {
-        const float *w = ln->router + (size_t)e * D;
-        float sum = 0.0f;
-        for (int d = 0; d < D; d++) sum += w[d] * x[d];
-        choice[e] = sigmoidf_(sum) + (ln->rbias ? ln->rbias[e] : 0.0f);
-    }
+    g53_router_dots(ln->router, E, D, x, 1, choice);
+    for (int e = 0; e < E; e++) choice[e] = sigmoidf_(choice[e]) + (ln->rbias ? ln->rbias[e] : 0.0f);
     int pred[EL_RANKS];
     const int np = K < EL_RANKS ? K : EL_RANKS;
     for (int k = 0; k < np; k++) {
@@ -3425,18 +3483,16 @@ static void ffn_layer_ex(GModel *m, const GLayer *l, int index, const float *x,
     const int topk = c->topk;
     int *chosen = malloc((size_t)tokens * topk * sizeof(int));
     float *weight = malloc((size_t)tokens * topk * sizeof(float));
-    float *score = malloc((size_t)c->n_experts * sizeof(float));
-    if (!chosen || !weight || !score) { fprintf(stderr, "OOM in router\n"); exit(1); }
+    float *scores = malloc((size_t)tokens * c->n_experts * sizeof(float));
+    if (!chosen || !weight || !scores) { fprintf(stderr, "OOM in router\n"); exit(1); }
 
-    /* --- primo tempo: il router, per ogni token --- */
+    /* --- primo tempo: il router, per ogni token (every token's logits at once, g53_router_dots;
+     * then each token's choice, on its own: the routes recorded after, in token order) --- */
+    g53_router_dots(l->router, c->n_experts, c->hidden, x, tokens, scores);
+    #pragma omp parallel for schedule(static) if (tokens > 1)
     for (int t = 0; t < tokens; t++) {
-        const float *row = x + (size_t)t * c->hidden;
-        for (int e = 0; e < c->n_experts; e++) {
-            const float *w = l->router + (size_t)e * c->hidden;
-            float sum = 0.0f;
-            for (int d = 0; d < c->hidden; d++) sum += w[d] * row[d];
-            score[e] = sigmoidf_(sum);
-        }
+        float *score = scores + (size_t)t * c->n_experts;
+        for (int e = 0; e < c->n_experts; e++) score[e] = sigmoidf_(score[e]);
         /* la selezione usa score+bias, il PESO usa lo score puro: la
          * distinzione e' sottile e sbagliarla cambia quali esperti contano
          * quanto. */
@@ -3459,13 +3515,13 @@ static void ffn_layer_ex(GModel *m, const GLayer *l, int index, const float *x,
         }
         for (int k = 0; k < topk; k++)
             mine_w[k] = mine_w[k] / (total + 1e-20f) * c->routed_scale;
-
-        /* Record the exact experts and post-normalisation gates applied by
-         * this layer. The shared helper also bumps .coli_usage counters. */
-        rt_route(index, t, mine, mine_w, topk);
     }
+    /* Record the exact experts and post-normalisation gates applied by
+     * this layer. The shared helper also bumps .coli_usage counters. */
+    for (int t = 0; t < tokens; t++)
+        rt_route(index, t, chosen + (size_t)t * topk, weight + (size_t)t * topk, topk);
     rt_trace_end();
-    free(score);
+    free(scores);
 
     /* --- secondo e terzo tempo, a blocchi che stanno in cache ---
      *
