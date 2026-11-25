@@ -2648,52 +2648,65 @@ static void ffn_vk_cpu(GModel *m, int index, const float *x, int rows, int K, co
  * computes: the CPU and the device's batch wait for the disk. Here a decode row's misses get their
  * slots on the engine's thread (the least recently used, as expert_block_reserve picks them, after
  * the row's hits are touched so none of them is a victim) and a thread of their own reads them while
- * the CPU computes the hits and the tier's join runs; then they are computed. The same products in
- * the same places (ctb by pair), summed in rank order as before. G53_FETCH_AHEAD=0: off. */
+ * the CPU computes the hits and the tier's join runs (G53_FETCH_THREADS readers, 4, each taking the next);
+ * then they are computed. The same products in the same places (ctb by pair), summed in rank order as
+ * before. G53_FETCH_AHEAD=0: off. */
 static int g53fa_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("G53_FETCH_AHEAD"); on = !(e && *e == '0'); }
     return on;
 }
 #define G53FA_MAX 32
+#define G53FA_THREADS 8
+/* the readers share one list: each takes the next miss, the last to finish says so */
 static struct {
     pthread_mutex_t mx; pthread_cond_t cv, done;
-    int started, have, busy, layer, n, ids[G53FA_MAX], slots[G53FA_MAX];
+    int started, busy, layer, n, next, finished, ids[G53FA_MAX], slots[G53FA_MAX];
+    unsigned gen;
     GModel *m;
-} g_g53fa = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, -1, 0, {0}, {0}, NULL};
+} g_g53fa = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, -1, 0, 0, 0, {0}, {0}, 0, NULL};
 static unsigned long long g_g53fa_reads, g_g53fa_steps;
 static double g_g53fa_wait_s;
+static int g53fa_threads(void) {   /* G53_FETCH_THREADS: the readers (4) */
+    static int n = -1;
+    if (n < 0) { const char *e = getenv("G53_FETCH_THREADS"); n = e && atoi(e) > 0 ? atoi(e) : 4; if (n > G53FA_THREADS) n = G53FA_THREADS; }
+    return n;
+}
 static void *g53fa_main(void *arg) {
     (void)arg;
+    unsigned seen = 0;
     pthread_mutex_lock(&g_g53fa.mx);
     for (;;) {
-        while (!g_g53fa.have) pthread_cond_wait(&g_g53fa.cv, &g_g53fa.mx);
-        g_g53fa.have = 0;
-        GModel *m = g_g53fa.m;
-        const int layer = g_g53fa.layer, n = g_g53fa.n;
-        int ids[G53FA_MAX], slots[G53FA_MAX];
-        memcpy(ids, g_g53fa.ids, (size_t)n * sizeof(int)); memcpy(slots, g_g53fa.slots, (size_t)n * sizeof(int));
-        pthread_mutex_unlock(&g_g53fa.mx);
-        for (int k = 0; k < n; k++) expert_read(m, layer, ids[k], &m->ecache[layer].s[slots[k]]);
-        pthread_mutex_lock(&g_g53fa.mx);
-        g_g53fa.busy = 0;
-        pthread_cond_broadcast(&g_g53fa.done);
+        while (g_g53fa.gen == seen || g_g53fa.next >= g_g53fa.n) {
+            if (g_g53fa.gen != seen) seen = g_g53fa.gen;   /* a list already taken: wait for the next */
+            pthread_cond_wait(&g_g53fa.cv, &g_g53fa.mx);
+        }
+        seen = g_g53fa.gen;
+        while (g_g53fa.next < g_g53fa.n) {
+            const int k = g_g53fa.next++, layer = g_g53fa.layer, eid = g_g53fa.ids[k], slot = g_g53fa.slots[k];
+            GModel *m = g_g53fa.m;
+            pthread_mutex_unlock(&g_g53fa.mx);
+            expert_read(m, layer, eid, &m->ecache[layer].s[slot]);
+            pthread_mutex_lock(&g_g53fa.mx);
+            if (++g_g53fa.finished == g_g53fa.n) { g_g53fa.busy = 0; pthread_cond_broadcast(&g_g53fa.done); }
+        }
     }
     return NULL;
 }
-/* the misses of layer (ids, their reserved slots) to the thread: 0 when it could not start */
+/* the misses of layer (ids, their reserved slots) to the readers: 0 when none could start */
 static int g53fa_post(GModel *m, int layer, const int *ids, const int *slots, int n) {
     pthread_mutex_lock(&g_g53fa.mx);
-    if (!g_g53fa.started) {
+    while (g_g53fa.started < g53fa_threads()) {
         pthread_t th;
-        if (pthread_create(&th, NULL, g53fa_main, NULL) != 0) { pthread_mutex_unlock(&g_g53fa.mx); return 0; }
+        if (pthread_create(&th, NULL, g53fa_main, NULL) != 0) break;
         pthread_detach(th);
-        g_g53fa.started = 1;
+        g_g53fa.started++;
     }
-    g_g53fa.m = m; g_g53fa.layer = layer; g_g53fa.n = n;
+    if (!g_g53fa.started) { pthread_mutex_unlock(&g_g53fa.mx); return 0; }
+    g_g53fa.m = m; g_g53fa.layer = layer; g_g53fa.n = n; g_g53fa.next = 0; g_g53fa.finished = 0;
     memcpy(g_g53fa.ids, ids, (size_t)n * sizeof(int)); memcpy(g_g53fa.slots, slots, (size_t)n * sizeof(int));
-    g_g53fa.have = 1; g_g53fa.busy = 1;
-    pthread_cond_signal(&g_g53fa.cv);
+    g_g53fa.busy = 1; g_g53fa.gen++;
+    pthread_cond_broadcast(&g_g53fa.cv);
     pthread_mutex_unlock(&g_g53fa.mx);
     g_g53fa_reads += (unsigned long long)n; g_g53fa_steps++;
     return 1;
