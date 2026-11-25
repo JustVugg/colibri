@@ -717,6 +717,7 @@ static int g53u_forward_seg(GModel *m, GSession *s, G53U *ch, float *streams, in
                 return -1;
             }
             const GLayer *l = &m->layer[i];
+            double tq = g53p_on() && nr == 1 ? now_s() : 0;   /* G53_PHASES: a decode row's parts */
             if (pending) {   /* the FFN branch of the layer before: shared + routed, written back */
                 CcEw add = {CC_EW_ADD, nr * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
                 ok = cc_ew(ch->br, ch->ds, ch->routed, NULL, NULL, &add) && g53u_post(ch, m, nr);
@@ -742,25 +743,31 @@ static int g53u_forward_seg(GModel *m, GSession *s, G53U *ch, float *streams, in
             if (ok) XT(stream_prefetch)(i, nr);
             ok = ok && cc_finish();
             m->t_attn += now_s() - ta;
+            if (tq) G53P_MARK(G53P_FRAME, tq);
             if (!ok) break;
             g53u_pull(ch, m, s, pulled, i + 1, pb, nr); pulled = i + 1;
             /* A2: the shared expert, while the host computes the routed experts */
             ok = cc_begin() && g53u_mlp(ch, m, &l->rg, &l->ru, &l->rd, ch->ds, nr) && cc_submit(0);
+            if (tq) G53P_MARK(G53P_TAIL, tq);
             const double t1 = now_s();
             g_g53_pre_scores = gt ? (const float *)cc_ptr(ch->gsc) : NULL;
             g_g53_next_scores = gt2 ? (const float *)cc_ptr(ch->gsc2) : NULL;
             ffn_layer_ex(m, l, i, (const float *)cc_ptr(ch->h2d), nr, ch->host_routed, 0);
             g_g53_pre_scores = g_g53_next_scores = NULL;
+            if (tq) tq = now_s();
             memcpy(cc_ptr(ch->routed), ch->host_routed, (size_t)nr * D * sizeof(float));
             const double dt = now_s() - t1; ch->host_ms += dt * 1e3; m->t_ffn += dt;
             ok = ok && cc_begin();
+            if (tq) G53P_MARK(G53P_TAIL, tq);
             pending = 1;
         }
         if (ok && pending) {
             CcEw add = {CC_EW_ADD, nr * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
             ok = cc_ew(ch->br, ch->ds, ch->routed, NULL, NULL, &add) && g53u_post(ch, m, nr);
         }
+        double te = g53p_on() && nr == 1 ? now_s() : 0;
         ok = ok && cc_copy(ch->xd, 0, ch->xs, 0, (size_t)nr * HD) && cc_submit(1);
+        if (te) G53P_MARK(G53P_FRAME, te);
         if (!ok) goto lost;
         g53u_pull(ch, m, s, pulled, L, pb, nr);
         memcpy(outs + (size_t)c0 * HD, cc_ptr(ch->xd), (size_t)nr * HD * sizeof(float));
