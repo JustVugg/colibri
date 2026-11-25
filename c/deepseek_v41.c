@@ -3778,7 +3778,9 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
         ExpertLedger *el = v41_ledger(m);
         if (el) {   /* the likeliest the tier and the cache lack, by measured precision (V41_LEDGER) */
             V41Have have = {tln, nc};
-            bn = el_plan(el, nl, pch, topk, v41_have, &have, bids, 8);
+            static int most = -1;   /* V41_LEDGER_MAX: reads a layer at most (the RAM cache holds --cap a layer) */
+            if (most < 0) { const char *e = getenv("V41_LEDGER_MAX"); most = e && atoi(e) > 0 ? atoi(e) : 8; if (most > 8) most = 8; }
+            bn = el_plan(el, nl, pch, topk, v41_have, &have, bids, most);
         } else
         for (int k = 0; k < topk && k < la_k && bn < la_n; k++) {
             int have = XT(resident)(tln, pch[k]);
