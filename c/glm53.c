@@ -2366,6 +2366,18 @@ static void expert_read(GModel *m, int layer, int eid, Slot *slot) {
 /* Lo slot dell'esperto chiesto, letto se non c'e'. La vittima e' quella usata
  * meno di recente. */
 static double now_s(void);
+/* G53_PHASES=1: a decode token's time by part, printed a turn (the [glm53] phases: line): the chain's frame
+ * before the routed experts (attention, mixes, router), the routing, the look-ahead, the tier's issue, the
+ * CPU's experts (their reads included), the wait for the device's, the weighted sum, the rest of the layer
+ * (the shared expert's frame, the branch sum). Decode rows only (one row). */
+enum { G53P_FRAME, G53P_ROUTE, G53P_LA, G53P_ISSUE, G53P_CPU, G53P_JOIN, G53P_SUM, G53P_TAIL, G53P_N };
+static double g53p_t[G53P_N];
+static int g53p_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("G53_PHASES"); on = e && *e == '1'; }
+    return on;
+}
+#define G53P_MARK(k, t) do { if (g53p_on()) { const double n_ = now_s(); g53p_t[k] += n_ - (t); (t) = n_; } } while (0)
 static void ehit_mark(GModel *m, int layer, int eid);
 static void hits_emit(GModel *m);
 static void emap_emit(GModel *m);
@@ -2856,7 +2868,9 @@ static void ffn_layer_vk(GModel *m, int index, const float *x, int tokens, const
         const float *xb = x + (size_t)t0 * D;
         const int *ib = chosen + (size_t)t0 * K;
         const float *wb = weight + (size_t)t0 * K;
+        double tp = g53p_on() && rows == 1 ? now_s() : 0;
         const int ndev = XT(issue)(index, xb, rows, K, ib, taken);   /* returns at once */
+        if (tp) G53P_MARK(G53P_ISSUE, tp);
         for (int i = 0; i < n; i++) {
             if (taken[i]) ehit_mark(m, index, ib[i]);
             want[i] = !taken[i] && wb[i] != 0.0f;    /* ffn_layer skips a zero weight too */
@@ -2870,7 +2884,9 @@ static void ffn_layer_vk(GModel *m, int index, const float *x, int tokens, const
             ffn_vk_cpu(m, index, xb, rows, K, ib, late, ctb, sg, su, tmp, xg, 1);
             m->hits -= fa;   /* expert_read counted them as misses; ffn_vk_cpu's lookups found them */
         }
+        if (tp) G53P_MARK(G53P_CPU, tp);
         const int joined = ndev ? XT(join)(dev) : 1;
+        if (tp) G53P_MARK(G53P_JOIN, tp);
         if (!joined) {                              /* the batch failed (the tier stops): those pairs here */
             for (int i = 0; i < n; i++) want[i] = taken[i] && wb[i] != 0.0f;
             ffn_vk_cpu(m, index, xb, rows, K, ib, want, ctb, sg, su, tmp, xg, 0);
@@ -2887,6 +2903,7 @@ static void ffn_layer_vk(GModel *m, int index, const float *x, int tokens, const
                 for (int d = 0; d < D; d++) dst[d] += scale * src[d];
             }
         }
+        if (tp) G53P_MARK(G53P_SUM, tp);
     }
     free(taken); free(want); free(dev); free(ctb);
 }
@@ -3695,6 +3712,8 @@ static void ffn_layer_ex(GModel *m, const GLayer *l, int index, const float *x,
     }
 
     const int topk = c->topk;
+    double tr = g53p_on() && tokens == 1 ? now_s() : 0;
+    (void)tr;
     int *chosen = malloc((size_t)tokens * topk * sizeof(int));
     float *weight = malloc((size_t)tokens * topk * sizeof(float));
     float *scores = malloc((size_t)tokens * c->n_experts * sizeof(float));
@@ -3782,8 +3801,10 @@ static void ffn_layer_ex(GModel *m, const GLayer *l, int index, const float *x,
     /* CLUSTER_WORKERS wins over the device tier: the routed experts were put on
      * other machines on purpose, and the tier keeps what it already holds. */
     if (XT(ready)() && !g_glm53_cluster_n) {   /* the expert tier: routed experts in rank order after the shared */
+        if (tr) G53P_MARK(G53P_ROUTE, tr);
         g53la_wait(index, chosen, tokens == 1 ? topk : 0);   /* the reads into this layer's cache done */
         if (tokens == 1 && g53la_on()) g53la_step(m, index, x, chosen);   /* the next layer's, read while this one computes */
+        if (tr) G53P_MARK(G53P_LA, tr);
         ffn_layer_vk(m, index, x, tokens, chosen, weight, out, sg, su, tmp, xg);
         free(row_w); free(row_t); free(xg); free(tmp); free(su); free(sg); free(weight); free(chosen);
         return;
@@ -6003,6 +6024,15 @@ static int serve_one(GModel *m, Tok *tokenizer, ServeReq *q) {
     if (emitted > 0)   /* the turn's disk: the layers' wait for expert reads (fetch-ahead's included), the reads */
         fprintf(stderr, "[glm53] disk: %.2f ms a token waited, %.2f expert reads a token (prompt included)\n",
                 1e3 * (m->t_disk - s_disk) / emitted, (double)(m->miss - s_miss) / emitted);
+    if (emitted > 0 && g53p_on()) {   /* G53_PHASES: a decode token's parts, ms */
+        static const char *nm[G53P_N] = {"frame", "route", "lookahead", "issue", "cpu", "join", "sum", "tail"};
+        double all = 0; char line[512]; int o = 0;
+        for (int k = 0; k < G53P_N; k++) all += g53p_t[k];
+        for (int k = 0; k < G53P_N && o < (int)sizeof line - 40; k++)
+            o += snprintf(line + o, sizeof line - o, " %s %.2f", nm[k], 1e3 * g53p_t[k] / emitted);
+        fprintf(stderr, "[glm53] phases (ms a token):%s; %.2f of %.2f\n", line, 1e3 * all / emitted, 1e3 * elapsed / emitted);
+    }
+    memset(g53p_t, 0, sizeof g53p_t);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
     glm53_vk_report(m, "turn");
     if (g_g53fa_steps && emitted > 0) {   /* G53_FETCH_AHEAD: a decode step's misses read during the layer */
