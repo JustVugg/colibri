@@ -2468,7 +2468,9 @@ static void g53la_step(GModel *m, int index, const float *x, const int *chosen) 
     free(choice);
     G53Have have = {m, nl};
     int ids[8];
-    const int n = el_plan(el, nl, pred, np, g53_have, &have, ids, 8);
+    static int most = -1;   /* G53_LOOKAHEAD_MAX: reads a layer at most (the RAM cache is small beside the host pool) */
+    if (most < 0) { const char *e = getenv("G53_LOOKAHEAD_MAX"); most = e && atoi(e) > 0 ? atoi(e) : 8; if (most > 8) most = 8; }
+    const int n = el_plan(el, nl, pred, np, g53_have, &have, ids, most);
     g_g53la_steps++;
     g53la_post(m, nl, ids, n);
 }
