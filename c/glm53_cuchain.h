@@ -36,7 +36,7 @@
 #define G53U_HOST 0
 #define G53U_DEV  1
 #define G53U_BOTH 2
-#define G53U_ROWS 256   /* a prompt chunk's rows through the chain (COLI_CUDA_G53_ROWS) */
+#define G53U_ROWS 1024  /* a prompt chunk's rows through the chain (COLI_CUDA_G53_ROWS): each chunk loads the cold experts it routes once (t100, a 9870-token prompt: 256 rows 501 s and 588 GB from the disk, 1024 350 s and 279 GB, 2048 320 s and 168 GB; the device kept 1782, 1645 and 1462 experts) */
 
 typedef struct {
     int ok, failed, rows, cap;
