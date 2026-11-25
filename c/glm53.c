@@ -5641,6 +5641,7 @@ static int serve_one(GModel *m, Tok *tokenizer, ServeReq *q) {
     serve_line("ACCEPT %llu %d\n", q->id, prompt_tokens);
     const double started = now_s();
     const double s_attn = m->t_attn, s_ffn = m->t_ffn, s_disk = m->t_disk, s_head = m->t_head;
+    const long s_miss = m->miss;
     const uint64_t s_fw = m->forwards;
     int emitted = 0, limited = 0;
     /* 0 con logprobs>0 = "leggi e fermati" (modalita jev), non un default da
@@ -5953,6 +5954,9 @@ static int serve_one(GModel *m, Tok *tokenizer, ServeReq *q) {
                elapsed > 0 ? emitted / elapsed : 0.0,
                m->miss + m->hits ? 100.0 * m->hits / (double)(m->hits + m->miss) : 0.0,
                rss_gb(), prompt_tokens, limited);
+    if (emitted > 0)   /* the turn's disk: the layers' wait for expert reads (fetch-ahead's included), the reads */
+        fprintf(stderr, "[glm53] disk: %.2f ms a token waited, %.2f expert reads a token (prompt included)\n",
+                1e3 * (m->t_disk - s_disk) / emitted, (double)(m->miss - s_miss) / emitted);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
     glm53_vk_report(m, "turn");
     if (g_g53fa_steps && emitted > 0) {   /* G53_FETCH_AHEAD: a decode step's misses read during the layer */
