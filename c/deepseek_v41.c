@@ -88,6 +88,8 @@
 #include "prompt_break.h"   /* a served prompt that a STOP or CANCEL stops between two layers */
 #include "pin_pool.h"   /* riuso del prefisso tra turni (shared) */
 #include "spec_draft.h" /* the verify depth from DSpark's confidence (SpecGate) */
+#include "expert_ledger.h" /* which experts to read ahead, by measured precision (V41_LEDGER) */
+static ExpertLedger g_v41_el;   /* the look-ahead's ledger (v41_ledger), off until a decode step asks */
 #include <pthread.h>   /* ehit_mark publishes the lazy HITS table under a lock */
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -3317,6 +3319,15 @@ static void ph_report(int tokens) {
     fprintf(stderr, " | fetched %.2f a token, looked ahead %.2f of them used %.2f, its wait %.2f ms\n", (double)g_fa_loads / tokens,
             (double)g_fa_bloads / tokens, (double)g_fa_bused / tokens, 1e3 * g_ph_lawait / tokens);
     g_ph_lawait = 0;
+    if (g_v41_el.on && g_v41_el.scored) {   /* the interest ledger: its precision by source and rank */
+        fprintf(stderr, "[v41] ledger: %llu predictions scored, %.1f%% chosen, %.2f reads planned a token | router",
+                g_v41_el.scored, 100.0 * (double)g_v41_el.hits / (double)g_v41_el.scored, (double)g_v41_el.planned / tokens);
+        for (int r = 0; r < g_v41_el.topk; r++) fprintf(stderr, " %.2f", el_p(&g_v41_el, EL_ROUTER, r));
+        fprintf(stderr, " | repeat");
+        for (int r = 0; r < g_v41_el.topk; r++) fprintf(stderr, " %.2f", el_p(&g_v41_el, EL_REPEAT, r));
+        fprintf(stderr, "\n");
+        g_v41_el.scored = g_v41_el.hits = g_v41_el.planned = 0;
+    }
     g_fa_loads = g_fa_bloads = g_fa_bused = 0;
     memset(g_ph, 0, sizeof g_ph); g_ph_note = g_ph_slots = g_ph_fawait = g_ph_pairs = 0;
 }
@@ -3568,6 +3579,32 @@ static int fa_on(void) {
     if (on < 0) { const char *e = getenv("V41_FETCH_AHEAD"); on = !(e && *e == '0'); }
     return on;
 }
+/* V41_LEDGER (on): the look-ahead's reads chosen by the interest ledger (expert_ledger.h): the next
+ * layer's router ranks and the experts the token before chose there, each source and rank with
+ * its measured precision; the likeliest the tier and cache lack read first, up to 8, none under
+ * V41_LEDGER_FLOOR (0.3). 0: the fixed rule (V41_LOOKAHEAD_K ranks, V41_LOOKAHEAD_N reads). */
+static int g_v41_el_tried;
+static ExpertLedger *v41_ledger(const Model *m) {
+    if (!g_v41_el_tried) {
+        g_v41_el_tried = 1;
+        const char *e = getenv("V41_LEDGER");
+        if (!(e && *e == '0')) {
+            const char *f = getenv("V41_LEDGER_FLOOR");
+            const float floor = f && *f ? (float)atof(f) : 0.3f;
+            if (el_init(&g_v41_el, m->c.n_layers, m->c.n_activated, 1024, floor))
+                fprintf(stderr, "[v41] look-ahead by the interest ledger: router ranks and the token before's experts, "
+                                "read likeliest first, none under %.2f (V41_LEDGER=0: the first %s ranks)\n", floor, "V41_LOOKAHEAD_K");
+        }
+    }
+    return g_v41_el.on ? &g_v41_el : NULL;
+}
+typedef struct { int tln; const LCache *nc; } V41Have;
+static int v41_have(void *ctx, int eid) {
+    const V41Have *h = ctx;
+    if (XT(resident)(h->tln, eid)) return 1;
+    for (int i = 0; i < h->nc->n; i++) if (h->nc->slot[i].eid == eid) return 1;
+    return 0;
+}
 /* the misses among eid[0..n) read into this layer's cache, as expert_slots_at reads them, without
  * its counts and marks (moe_vk_cpu's own call makes them) */
 static int fa_prefetch(Model *m, LCache *cache, const char *kind, int layer, const int *eid, int n) {
@@ -3707,6 +3744,7 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     if (with_shared && shared_first) shared_ffn_down(m, l, xc, rows, shared);
     PH_MARK(PH_SHARED);
     for (int r = 0; backbone && r < rows; r++) rt_count(layer, chosen + r * topk, topk);
+    if (backbone && rows == 1 && g_v41_el.on) el_resolve(&g_v41_el, layer, chosen, topk);   /* the ledger's predictions for it scored */
     if (backbone && rt_tracing()) {   /* ROUTE_TRACE: every row's choice, a line each */
         for (int r = 0; r < rows; r++) rt_trace(layer, r, chosen + r * topk, weights + r * topk, topk);
         rt_trace_end();
@@ -3737,6 +3775,11 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
             la_k = e && atoi(e) > 0 ? atoi(e) : 4; la_n = f && atoi(f) > 0 ? atoi(f) : 3;   /* 4 and 3: as fast as 6 and 4, a third of the reads */
             if (la_n > 8) la_n = 8;
         }
+        ExpertLedger *el = v41_ledger(m);
+        if (el) {   /* the likeliest the tier and the cache lack, by measured precision (V41_LEDGER) */
+            V41Have have = {tln, nc};
+            bn = el_plan(el, nl, pch, topk, v41_have, &have, bids, 8);
+        } else
         for (int k = 0; k < topk && k < la_k && bn < la_n; k++) {
             int have = XT(resident)(tln, pch[k]);
             for (int i = 0; i < nc->n && !have; i++) have = nc->slot[i].eid == pch[k];
