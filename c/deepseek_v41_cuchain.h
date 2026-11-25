@@ -103,12 +103,12 @@ static int v41u_rows_env(void) {
     if (rows < 0) { const char *e = getenv("COLI_CUDA_V41_ROWS"); rows = e && atoi(e) > 0 ? atoi(e) : 256; }
     return rows;
 }
-/* V41_CUDA_DECODE=1: a step of at most one chunk too (a decode step, a short prompt) runs its
+/* V41_CUDA_DECODE (on; 0 off): a step of at most one chunk too (a decode step, a short prompt) runs its
  * layers here, its state staying on the device between steps, instead of forward_full's
  * matrices one call at a time */
 static int v41u_decode_env(void) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("V41_CUDA_DECODE"); on = e && *e == '1'; }
+    if (on < 0) { const char *e = getenv("V41_CUDA_DECODE"); on = !(e && *e == '0'); }   /* on (t116); 0: forward_full's */
     return on;
 }
 static int v41u_gate_on(void) {
