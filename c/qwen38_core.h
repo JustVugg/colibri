@@ -1285,8 +1285,19 @@ static const gguf_tensor *q38_gg(const char *hf,int *norm) {
     return g?q38_gg_find(g):NULL;
 }
 static int64_t q38_gg_numel(const gguf_tensor *t) { return t->ne[0]*t->ne[1]*t->ne[2]*t->ne[3]; }
+/* Q38_DIRECT=0: an expert's read (64 KiB or more) through the page cache, as before. On, past
+ * it (gguf_read_direct): read once from the disk, a buffered copy of it only takes room the RAM
+ * cache and the host pool need, and under a RAM cap (a cgroup counts the page cache) the kernel
+ * reclaims and refaults it around the engine's threads, as G53_DIRECT measured for GLM-5.3. */
+static int q38_direct(void) {
+    static int on=-1;
+    if(on<0){const char *e=getenv("Q38_DIRECT");on=e&&*e?atoi(e)!=0:1;}
+    return on;
+}
 static void q38_gg_read(const gguf_tensor *t,void *dst,int64_t off,int64_t n) {
-    if(gguf_read(q38_gg_ctx_of(t),t,dst,off,n)){fprintf(stderr,"GGUF %s: read failed\n",t->name);exit(1);}
+    const gguf_ctx *g=q38_gg_ctx_of(t);
+    int r=n>=65536&&q38_direct()?gguf_read_direct(g,t,dst,off,n):gguf_read(g,t,dst,off,n);
+    if(r){fprintf(stderr,"GGUF %s: read failed\n",t->name);exit(1);}
 }
 static void q38_gg_read_f32(const gguf_tensor *t,float *dst) {
     if(gguf_read_f32(q38_gg_ctx_of(t),t,dst)){fprintf(stderr,"GGUF %s: read failed (type %s)\n",t->name,gq_type_name(t->type));exit(1);}
@@ -4619,6 +4630,10 @@ enum { Q38_ROWS_NONE = 0, Q38_ROWS_F32 = 1, Q38_ROWS_X2 = 2, Q38_ROWS_GQ = 3 };
  * expert, a few rows each: a 32-row chunk of ISTA's Qwen3.8 spent a third of its threads'
  * time waiting at their barriers. Here a layer is two regions for all its experts. */
 #define Q38_GROUPED_ROWS 256
+/* a hybrid layer's host share of a prompt chunk on the CUDA chain (idx_in: the device routed it,
+ * dev_in: the assignments the card computes): the misses grouped by expert over the whole chunk,
+ * each read once a chunk (in waves of the RAM cache), not once a group of Q38_GROUPED_ROWS */
+#define Q38_HOSTED_ROWS 8192
 /* how a routed expert's matrix takes its input here: f32 (int4-g64), int8 per 32
  * (int2-g32, int2-g16, int3-g16), a GGUF block type's integer form (gq_act), or not
  * at all (GQ_EXACT=1's float path among them) */
@@ -4759,7 +4774,7 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
     static int on=-1;
     if(on<0){const char *e=getenv("Q38_MOE_GROUPED");on=!(e&&e[0]=='0');}
     Cfg *c=&m->c;const int H=c->hidden,E=c->experts,K=c->topk,I=c->inter,SI=c->shared_inter;
-    if(!on||S<1||S>Q38_GROUPED_ROWS||!(q38_layer_int4(m,layer)||g_q38_gguf||q38_layer_fp8_rows(m,layer))||H%32||I%32)return 0;
+    if(!on||S<1||S>(idx_in?Q38_HOSTED_ROWS:Q38_GROUPED_ROWS)||!(q38_layer_int4(m,layer)||g_q38_gguf||q38_layer_fp8_rows(m,layer))||H%32||I%32)return 0;
     /* the device tiers take experts per row; the statistics hooks keep the loop's order. The
      * CUDA tier: a decode row's residents go to the device (qt_issue) and the rest are
      * grouped here, as without it; more rows keep the loop. */
