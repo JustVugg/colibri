@@ -1,0 +1,23 @@
+{
+  "backends": [
+    {
+      "url": "http://127.0.0.1:8001",
+      "models": [
+        "qwen3.6-colibri"
+      ],
+      "capabilities": [
+        "chat"
+      ]
+    }
+  ],
+  "delegates": [
+    {
+      "model": "gemma-4-e2b",
+      "model_path": "/Users/creemac/.lmstudio/models/lmstudio-community/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-Q4_K_M.gguf",
+      "binary": "/opt/homebrew/bin/llama-server",
+      "host": "127.0.0.1",
+      "port": 8002,
+      "load_mode": "mlock"
+    }
+  ]
+}

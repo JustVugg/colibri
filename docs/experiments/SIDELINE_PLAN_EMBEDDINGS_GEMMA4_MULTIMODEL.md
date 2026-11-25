@@ -859,6 +859,9 @@ python3 -m colibri.cli router --config /path/to/qwen-gemma-router.json \
 
 The delegate is started and stopped with the router. Clients select either
 `"qwen3.6-colibri"` or `"gemma-4-e2b"` in the request's `model` field.
+An operator-ready template is checked in at
+`configs/qwen-gemma-router.example.json`; replace `model_path` if the GGUF
+resides elsewhere.
 
 ### 7.11 Managed delegate implementation status (2026-11-18)
 
@@ -880,3 +883,18 @@ Implemented in commit `2250d250`:
 This completes the supporting-model delegation milestone. Native Gemma
 compatibility, direct Colibri Gemma inference, and multimodal `mmproj`
 support remain optional future work.
+
+### 7.12 Next operational action
+
+Run the combined service on the host containing the Qwen and Gemma artifacts,
+then verify:
+
+1. `GET /health` reports both the native Qwen backend and the managed
+   llama.cpp delegate as available.
+2. `GET /v1/models` lists `qwen3.6-colibri` and `gemma-4-e2b`.
+3. Identical chat requests routed with each model ID reach the intended
+   backend.
+4. Stopping the router also removes the managed `llama-server` child.
+
+This is an operational smoke test only; it does not require native Colibri
+Gemma support or multimodal projector loading.

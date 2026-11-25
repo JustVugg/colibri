@@ -4,7 +4,7 @@
 Config:
   {"backends": [{"url": "http://127.0.0.1:8000",
                  "models": ["qwen3.6-colibri"],
-                  "capabilities": ["chat"]}],
+                 "capabilities": ["chat"]}],
    "delegates": [{"model": "gemma-4-e2b",
                   "model_path": "/path/to/model.gguf",
                   "port": 8002}]}
