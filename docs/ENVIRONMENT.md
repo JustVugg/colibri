@@ -897,6 +897,7 @@ usage rewrite; the shared `USAGE_SAVE=0` covers this engine too.
 | `COLI_V4_TIER_PREWARM` | `0` (off) | Opt-in VRAM tier prewarm before `READY`: ranks routed experts globally by `.coli_usage` frequency and uploads the most-used experts into VRAM mirrors (grow-only, respecting the VRAM reserve) before filling the RAM cache with the remaining ranked experts (skipping VRAM residents). When no usage history exists, VRAM prewarm is skipped cleanly and falls back to demand loading. Skipped when `COLI_V4_PREWARM=0`. |
 | `COLI_V4_TIER_PREWARM_AHEAD` | `1` | With `COLI_V4_TIER_PREWARM=1`: read-ahead width (`1..8`, clamped to a layer's RAM slots) for parallel disk reads during VRAM tier prewarm while keeping VRAM uploads serial in rank order. |
 | `V4_LAZY_SHARED` | `0` (off) | Opt-in: skip the eager host shared-expert forward when the fused GPU MoE path (`dsv4_cuda_moe`) computes the shared expert directly from GPU-resident `sg`/`su`/`sd`; every fallback or CPU path still runs the host shared-expert forward on demand. |
+| `V4_STRIPE` | `0` (off) | Opt-in: when `COLI_MODEL_MIRROR` has at least two replicas and an aligned direct read is at least 1 MiB, split the read across two replicas in parallel according to `COLI_DISK_WEIGHTS` shares (mirrors `COLI_MIR_STRIPE` in `colibri.c`). Falls back to a single-replica read when disabled, below 1 MiB, or when only one replica is available. |
 
 **Reproducible greedy runs (#1136):** greedy text on this engine varies with
 the expert-cache state — hot experts run the vectorized `rows16` kernel, cold
