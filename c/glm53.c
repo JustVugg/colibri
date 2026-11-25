@@ -3659,8 +3659,11 @@ static void ffn_layer_ex(GModel *m, const GLayer *l, int index, const float *x,
     }
     /* Record the exact experts and post-normalisation gates applied by
      * this layer. The shared helper also bumps .coli_usage counters. */
-    for (int t = 0; t < tokens; t++)
-        rt_route(index, t, chosen + (size_t)t * topk, weight + (size_t)t * topk, topk);
+    for (int t = 0; t < tokens; t++) {
+        const int *mine = chosen + (size_t)t * topk;
+        const float *mine_w = weight + (size_t)t * topk;
+        rt_route(index, t, mine, mine_w, topk);
+    }
     rt_trace_end();
     free(scores);
 
