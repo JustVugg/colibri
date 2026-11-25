@@ -73,6 +73,7 @@ static void bd_fix(int t, uint8_t *b) {
 }
 
 static bd_u32 *g_tab;
+static int g_batch_ok;   /* shapes whose batched launch was checked bit for bit */
 static size_t g_smem;
 static int g_glu;   /* types and shapes whose gate and up went through bd_glu_launch */
 /* silu(g) * u as CC_EW_SWIGLU (cuda_chain.cu's cc_ew_k) has it */
@@ -106,6 +107,23 @@ static void check(int t, int I, int O, int bench) {
     ok &= cudaDeviceSynchronize() == cudaSuccess;
     cudaMemcpy(one, yd, (size_t)SM * O * 4, cudaMemcpyDeviceToHost);
     if (!ok) { printf("FAIL %s [%d x %d]: the launch failed (%s)\n", ref_name(t), O, I, cudaGetErrorString(cudaGetLastError())); fails++; goto out; }
+    if (!bench) {   /* the batched launch (a decode step's experts, x quantized once): each row the bits of its own launch */
+        BdBatch P = {};
+        float *yb = NULL;
+        cudaMalloc(&yb, (size_t)SM * O * 4);
+        cudaMemset(yb, 0, (size_t)SM * O * 4);
+        for (int s = 0; s < SM; s++) { P.W[s] = wd; P.y[s] = yb + (size_t)s * O; P.r[s] = s; }
+        const uint4 *gq = bd_xq_quant_rows(xd, SM, I, 0);
+        if (gq && bd_gemv_batch_launch(P, SM, fmt, g_tab, I, O, rw, gq, SM, g_smem, 0)) {
+            float *b = (float *)malloc((size_t)SM * O * 4);
+            const int okb = cudaDeviceSynchronize() == cudaSuccess;
+            cudaMemcpy(b, yb, (size_t)SM * O * 4, cudaMemcpyDeviceToHost);
+            if (!okb || memcmp(b, one, (size_t)SM * O * 4)) { printf("FAIL %s [%d x %d]: the batched launch's rows differ from their own launches\n", ref_name(t), O, I); fails++; }
+            else g_batch_ok++;
+            free(b);
+        }
+        cudaFree(yb);
+    }
     {
         /* against the CPU: the integer form's sums from its own codes, or the dequantized row */
         int idot = bdi_has(t);
@@ -798,6 +816,10 @@ int main(void) {
     }
     for (size_t i = 0; i < sizeof types / sizeof *types; i++)
         for (size_t k = 0; k < sizeof shapes / sizeof *shapes; k++) check(types[i], shapes[k][0], shapes[k][1], 0);
+    {   /* a routed expert's shapes (DeepSeek V4.1's gate and down), where the batched launch takes them */
+        const int et[] = {16, 17, 18, 19, 22, 10, 8, 14};
+        for (size_t i = 0; i < sizeof et / sizeof *et; i++) { check(et[i], 5120, 2304, 0); check(et[i], 2304, 5120, 0); }
+    }
     printf("glu: %d types and shapes, gate and up of 1 to 4 rows in one pass, the bits of the two GEMVs and the SwiGLU\n", g_glu);
     /* the routed experts: the commonest pairs of the published files, one row and a verify's */
     /* {22, 6} and {12, 7}: unsloth's Dynamic V3.1 Qwen3.8 files, IQ2_S gate and up with a Q5_0 down (UD-IQ2_XS),
@@ -837,6 +859,7 @@ int main(void) {
             for (size_t k = 0; k < sizeof bs / sizeof *bs; k++) check(bt[i], bs[k][0], bs[k][1], 1);
     }
     cudaFree(g_tab);
+    printf("the batched launch checked bit for bit on %d shapes\n", g_batch_ok);
     printf(fails ? "FAILED: %d\n" : "OK\n", fails);
     return fails != 0;
 }

@@ -36,7 +36,7 @@
 #define G53U_HOST 0
 #define G53U_DEV  1
 #define G53U_BOTH 2
-#define G53U_ROWS 256   /* a prompt chunk's rows through the chain (COLI_CUDA_G53_ROWS) */
+#define G53U_ROWS 1024  /* a prompt chunk's rows through the chain (COLI_CUDA_G53_ROWS): each chunk loads the cold experts it routes once (t100, a 9870-token prompt: 256 rows 501 s and 588 GB from the disk, 1024 350 s and 279 GB, 2048 320 s and 168 GB; the device kept 1782, 1645 and 1462 experts) */
 
 typedef struct {
     int ok, failed, rows, cap;
@@ -45,12 +45,13 @@ typedef struct {
     CcBuf *prm;
     size_t *o_in, *o_post, *o_hca, *o_hcf, *o_qn, *o_kn, *o_ikw, *o_ikb, *o_ape, *o_conv, *o_kda;
     ColiCudaTensor **fna, **fnf;              /* the mHC mix matrices, f32 */
+    ColiCudaTensor **rt;                      /* a MoE layer's router, f32 (G53_CUDA_GATE); NULL: the host's */
     CcBuf **kbt, **kbv;                       /* an MLA layer's k_b ([H*K x Q]) and v_b ([H*V x K]) as floats */
     CcBuf **lat, **ik, **ig, **pk, **win, **st;
     int *kv_valid, *pool_valid;
     CcBuf *xs, *xn, *col, *nrm, *br, *mix, *hp, *gs, *us, *hs, *ds, *qkv3, *cm, *kf, *kb, *kg, *klow, *ky;
     CcBuf *ikd, *iq, *ihw, *igd, *isc, *sel, *qa, *q, *kvs, *qabs, *clat, *ctx;
-    CcBuf *h2d, *kvd, *xd, *routed;
+    CcBuf *h2d, *kvd, *xd, *routed, *gsc, *gsc2;   /* gsc: the rows' router logits; gsc2: a decode row's next layer's */
     size_t kvd_layer;
     float *host_routed;
     float *rec; int rec_base, rec_len, rec_cap, rec_ok;
@@ -65,6 +66,13 @@ static int g53u_rows_env(void) {
     static int r = -1;
     if (r < 0) { const char *e = getenv("COLI_CUDA_G53_ROWS"); r = e && atoi(e) > 0 ? atoi(e) : G53U_ROWS; }
     return r;
+}
+/* G53_CUDA_GATE (on): the router's logits in the frame on the device, a decode row's next layer's too for
+ * the look-ahead, instead of the host's from its float copy (4.7 MB a layer read a token); 0: the host's */
+static int g53u_gate_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("G53_CUDA_GATE"); on = !(e && *e == '0'); }
+    return on;
 }
 static int g53u_res(CcBuf **b, size_t floats, int kind) { return cc_reserve(b, (floats ? floats : 1) * sizeof(float), kind); }
 
@@ -182,6 +190,8 @@ static size_t g53u_plan_bytes(const GModel *m, int ctx) {
     const size_t r = (size_t)g53u_rows_env(), MI = (size_t)(c->dense_inter > c->moe_inter ? c->dense_inter : c->moe_inter);
     const size_t width = (size_t)coli_sparse_index_width(c->index_topk, c->index_kpool, c->index_kpool_tail);
     size_t b = 0;
+    const size_t E = (size_t)c->n_experts;
+    if (g53u_gate_on()) b += (L - (size_t)c->first_dense) * E * D * 4 + (r + 1) * E * 4;   /* the routers, the logits */
     for (size_t i = 0; i < L; i++) {
         b += 2 * nm * H * D * 4 + (2 * D + 2 * (3 + nm)) * 4;
         if (c->is_full[i]) {
@@ -235,6 +245,7 @@ static int g53u_setup(GModel *m) {
     CcBuf ***bufs[] = {&ch->kbt, &ch->kbv, &ch->lat, &ch->ik, &ch->ig, &ch->pk, &ch->win, &ch->st};
     for (size_t k = 0; !why && k < sizeof bufs / sizeof *bufs; k++) if (!(*bufs[k] = (CcBuf **)calloc((size_t)L, sizeof(CcBuf *)))) why = "memory";
     if (!why && (!(ch->fna = (ColiCudaTensor **)calloc((size_t)L, sizeof *ch->fna)) || !(ch->fnf = (ColiCudaTensor **)calloc((size_t)L, sizeof *ch->fnf)) ||
+                 !(ch->rt = (ColiCudaTensor **)calloc((size_t)L, sizeof *ch->rt)) ||
                  !(ch->kv_valid = (int *)calloc((size_t)L, sizeof(int))) || !(ch->pool_valid = (int *)calloc((size_t)L, sizeof(int)))))
         why = "memory";
     /* the parameter arena */
@@ -282,6 +293,9 @@ static int g53u_setup(GModel *m) {
         const GLayer *l = &m->layer[i];
         if (!coli_cuda_tensor_upload(&ch->fna[i], l->hc_attn_fn, NULL, 0, HD, nm, g_cud.dev) ||
             !coli_cuda_tensor_upload(&ch->fnf[i], l->hc_ffn_fn, NULL, 0, HD, nm, g_cud.dev)) { why = "a mix matrix the device refused"; break; }
+        /* the router as floats, for the frame's logits: refused, that layer's stay the host's */
+        if (g53u_gate_on() && i >= c->first_dense && l->router &&
+            !coli_cuda_tensor_upload(&ch->rt[i], l->router, NULL, 0, D, c->n_experts, g_cud.dev)) ch->rt[i] = NULL;
         Mat *w[16]; const int nw = g53u_layer_mats(m, i, w);
         for (int k = 0; k < nw && !why; k++) {
             if (w[k]->vk_hgemv) continue;   /* below, as floats */
@@ -325,7 +339,8 @@ static int g53u_scratch(G53U *ch, const GModel *m, int rows, int ctx) {
              g53u_res(&ch->hp, r * (2 * H + H * H), CC_DEV) && g53u_res(&ch->gs, r * MI, CC_DEV) &&
              g53u_res(&ch->us, r * MI, CC_DEV) && g53u_res(&ch->hs, r * MI, CC_DEV) && g53u_res(&ch->ds, r * D, CC_DEV) &&
              g53u_res(&ch->h2d, r * D, CC_DOWN) && g53u_res(&ch->kvd, (size_t)c->n_layers * ch->kvd_layer, CC_DOWN) &&
-             g53u_res(&ch->xd, r * HD, CC_DOWN) && g53u_res(&ch->routed, r * D, CC_UP);
+             g53u_res(&ch->xd, r * HD, CC_DOWN) && g53u_res(&ch->routed, r * D, CC_UP) &&
+             g53u_res(&ch->gsc, r * (size_t)c->n_experts, CC_DOWN) && g53u_res(&ch->gsc2, (size_t)c->n_experts, CC_DOWN);
     if (ok && P > 0)
         ok = g53u_res(&ch->qkv3, 3 * r * P, CC_DEV) && g53u_res(&ch->cm, r * 3 * P, CC_DEV) && g53u_res(&ch->kf, r * P, CC_DEV) &&
              g53u_res(&ch->kb, r * c->kda_heads, CC_DEV) && g53u_res(&ch->kg, r * P, CC_DEV) &&
@@ -584,7 +599,11 @@ static int g53u_forward_seg(GModel *m, GSession *s, G53U *ch, float *streams, in
             }
             /* A1; while it runs, the tier loads the experts this layer will likely stream (a big
              * prompt chunk only) */
-            ok = cc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && cc_submit(0);
+            ColiCudaTensor *gt = ch->rt ? ch->rt[i] : NULL;
+            ColiCudaTensor *gt2 = gt && nr == 1 && g53la_on() && i + 1 < L ? ch->rt[i + 1] : NULL;
+            ok = cc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) &&
+                 (!gt || cc_matmul(gt, ch->nrm, 0, ch->gsc, 0, nr)) && (!gt2 || cc_matmul(gt2, ch->nrm, 0, ch->gsc2, 0, 1)) &&
+                 cc_submit(0);
             if (ok) XT(stream_prefetch)(i, nr);
             ok = ok && cc_finish();
             m->t_attn += now_s() - ta;
@@ -593,7 +612,10 @@ static int g53u_forward_seg(GModel *m, GSession *s, G53U *ch, float *streams, in
             /* A2: the shared expert, while the host computes the routed experts */
             ok = cc_begin() && g53u_mlp(ch, m, &l->rg, &l->ru, &l->rd, ch->ds, nr) && cc_submit(0);
             const double t1 = now_s();
+            g_g53_pre_scores = gt ? (const float *)cc_ptr(ch->gsc) : NULL;
+            g_g53_next_scores = gt2 ? (const float *)cc_ptr(ch->gsc2) : NULL;
             ffn_layer_ex(m, l, i, (const float *)cc_ptr(ch->h2d), nr, ch->host_routed, 0);
+            g_g53_pre_scores = g_g53_next_scores = NULL;
             memcpy(cc_ptr(ch->routed), ch->host_routed, (size_t)nr * D * sizeof(float));
             const double dt = now_s() - t1; ch->host_ms += dt * 1e3; m->t_ffn += dt;
             ok = ok && cc_begin();
