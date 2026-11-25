@@ -110,6 +110,7 @@ static size_t g_g53_cud;    /* the room the dense matrices take there (cud_open)
 #include "coli_env.h"
 #include "serve_poll.h"          /* CANCEL a meta' turno (#1332) */
 #include "route_trace.h"
+#include "expert_ledger.h"   /* G53_LOOKAHEAD: which experts to read ahead, by measured precision */
 #include "decode_batch.h"   /* coli_submit_ext, coli_logprob_tail: canale logprobs */
 #include "pin_pool.h"       /* piu scatti annidati dello stato */
 #include <time.h>
@@ -2321,6 +2322,159 @@ static void expert_block_read(GModel *m, int index, const int *ids, int here,
 }
 
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
+/* ---- G53_LOOKAHEAD: the next MoE layer's experts read while this one computes ----------
+ * A decode step on the expert tier reads the experts neither the tier nor the RAM cache holds
+ * when their layer comes (ffn_vk_cpu: expert_block_read, then the compute): the disk waits for
+ * the layer and the layer for the disk. Once a layer has routed, the next MoE layer's router
+ * runs on this layer's input (the input changes little from one layer to the next), and the
+ * interest ledger (expert_ledger.h: each prediction scored when its layer routes, by source and
+ * rank) picks the likeliest the next layer's tier and cache lack, up to 8, none under
+ * G53_LEDGER_FLOOR (0.3). A thread reads them into that layer's cache while this layer computes
+ * and stops when the layer arrives (g53la_wait), the read in flight finished. The prediction only
+ * chooses what to read: the layer routes on its own input, and a wrong read is a cache entry.
+ * G53_LOOKAHEAD=0: off. */
+static ExpertLedger g_g53_el;
+static int g_g53_el_tried;
+static struct {
+    pthread_mutex_t mx; pthread_cond_t cv, done;
+    int started, have, busy, stop, layer, n, ids[8], wlayer, rlayer, rn, rids[8];
+    GModel *m;
+} g_g53la = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER,
+             0, 0, 0, 0, -1, 0, {0}, -1, -1, 0, {0}, NULL};
+static unsigned long long g_g53la_reads, g_g53la_used, g_g53la_steps;
+static int g53la_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("G53_LOOKAHEAD"); on = !(e && *e == '0'); }
+    return on;
+}
+static ExpertLedger *g53_ledger(const GModel *m) {
+    if (!g_g53_el_tried) {
+        g_g53_el_tried = 1;
+        const char *f = getenv("G53_LEDGER_FLOOR");
+        const float floor = f && *f ? (float)atof(f) : 0.3f;
+        if (el_init(&g_g53_el, m->c.n_layers, m->c.topk, 1024, floor))
+            fprintf(stderr, "[glm53] look-ahead: the next MoE layer's likeliest experts read while this one computes "
+                            "(router ranks and the token before's, by measured precision; none under %.2f; G53_LOOKAHEAD=0 off)\n", floor);
+    }
+    return g_g53_el.on ? &g_g53_el : NULL;
+}
+/* eid into layer's RAM cache when it is not there: the least recently used slot (expert_block_reserve's
+ * choice without the tier's preference, which this thread does not ask). 1 when it read. */
+static int g53la_read_one(GModel *m, int layer, int eid) {
+    LCache *cache = &m->ecache[layer];
+    for (int j = 0; j < cache->n; j++) if (cache->s[j].eid == eid) return 0;
+    Slot *victim;
+    if (cache->n < cache->cap) victim = &cache->s[cache->n++];
+    else {
+        int lru = 0;
+        for (int j = 1; j < cache->n; j++) if (cache->s[j].used < cache->s[lru].used) lru = j;
+        victim = &cache->s[lru];
+    }
+    victim->used = ++m->clock;
+    victim->eid = -1;
+    expert_read(m, layer, eid, victim);
+    return 1;
+}
+static void *g53la_main(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_g53la.mx);
+    for (;;) {
+        while (!g_g53la.have) pthread_cond_wait(&g_g53la.cv, &g_g53la.mx);
+        g_g53la.have = 0;
+        const int layer = g_g53la.layer, n = g_g53la.n;
+        int ids[8];
+        memcpy(ids, g_g53la.ids, (size_t)n * sizeof(int));
+        GModel *m = g_g53la.m;
+        g_g53la.rlayer = layer; g_g53la.rn = 0;
+        for (int k = 0; k < n && !g_g53la.stop && !g_g53la.have; k++) {
+            g_g53la.wlayer = layer;
+            pthread_mutex_unlock(&g_g53la.mx);
+            const int got = g53la_read_one(m, layer, ids[k]);
+            pthread_mutex_lock(&g_g53la.mx);
+            g_g53la.wlayer = -1;
+            if (got) { g_g53la.rids[g_g53la.rn++] = ids[k]; g_g53la_reads++; }
+            pthread_cond_broadcast(&g_g53la.done);
+        }
+        if (!g_g53la.have) g_g53la.busy = 0;
+        pthread_cond_broadcast(&g_g53la.done);
+    }
+    return NULL;
+}
+static void g53la_post(GModel *m, int layer, const int *ids, int n) {
+    if (n < 1) return;
+    pthread_mutex_lock(&g_g53la.mx);
+    if (!g_g53la.started) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, g53la_main, NULL) != 0) { pthread_mutex_unlock(&g_g53la.mx); return; }
+        pthread_detach(th);
+        g_g53la.started = 1;
+    }
+    g_g53la.m = m; g_g53la.layer = layer; g_g53la.n = n > 8 ? 8 : n;
+    memcpy(g_g53la.ids, ids, (size_t)g_g53la.n * sizeof(int));
+    g_g53la.have = 1; g_g53la.busy = 1; g_g53la.stop = 0;
+    pthread_cond_signal(&g_g53la.cv);
+    pthread_mutex_unlock(&g_g53la.mx);
+}
+/* layer about to use its cache: the reads into it stop after the one in flight; those the layer's
+ * own routing (chosen[0..k)) uses are counted */
+static void g53la_wait(int layer, const int *chosen, int k) {
+    if (!g_g53la.started) return;
+    pthread_mutex_lock(&g_g53la.mx);
+    if (g_g53la.busy && g_g53la.rlayer == layer) g_g53la.stop = 1;
+    while (g_g53la.wlayer == layer || (g_g53la.busy && g_g53la.rlayer == layer && !g_g53la.have))
+        pthread_cond_wait(&g_g53la.done, &g_g53la.mx);
+    if (g_g53la.rlayer == layer) {
+        for (int r = 0; r < g_g53la.rn; r++)
+            for (int j = 0; j < k; j++) if (chosen[j] == g_g53la.rids[r]) { g_g53la_used++; break; }
+        g_g53la.rn = 0; g_g53la.rlayer = -1;
+    }
+    pthread_mutex_unlock(&g_g53la.mx);
+}
+typedef struct { GModel *m; int layer; } G53Have;
+static int g53_have(void *ctx, int eid) {
+    const G53Have *h = ctx;
+    if (XT(resident)(h->layer, eid)) return 1;
+    const LCache *cache = &h->m->ecache[h->layer];
+    for (int j = 0; j < cache->n; j++) if (cache->s[j].eid == eid) return 1;
+    return 0;
+}
+/* a decode row's routing of layer index done (chosen): the ledger scores it, and the next MoE
+ * layer's router on the same input picks what to read ahead */
+static void g53la_step(GModel *m, int index, const float *x, const int *chosen) {
+    const Cfg *c = &m->c;
+    ExpertLedger *el = g53_ledger(m);
+    if (!el) return;
+    el_resolve(el, index, chosen, c->topk);
+    const int nl = index + 1;
+    if (nl >= m->layer_end || nl < c->first_dense || !m->layer[nl].router) return;
+    const GLayer *ln = &m->layer[nl];
+    const int E = c->n_experts, D = c->hidden, K = c->topk;
+    float *choice = malloc((size_t)E * sizeof(float));
+    if (!choice) return;
+    #pragma omp parallel for schedule(static)
+    for (int e = 0; e < E; e++) {
+        const float *w = ln->router + (size_t)e * D;
+        float sum = 0.0f;
+        for (int d = 0; d < D; d++) sum += w[d] * x[d];
+        choice[e] = sigmoidf_(sum) + (ln->rbias ? ln->rbias[e] : 0.0f);
+    }
+    int pred[EL_RANKS];
+    const int np = K < EL_RANKS ? K : EL_RANKS;
+    for (int k = 0; k < np; k++) {
+        int best = 0;
+        for (int e = 1; e < E; e++) if (choice[e] > choice[best]) best = e;
+        pred[k] = best; choice[best] = -INFINITY;
+    }
+    free(choice);
+    G53Have have = {m, nl};
+    int ids[8];
+    const int n = el_plan(el, nl, pred, np, g53_have, &have, ids, 8);
+    g_g53la_steps++;
+    g53la_post(m, nl, ids, n);
+}
+#endif
+
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
 /* ---- the routed experts on the Vulkan device (COLI_VULKAN=1) -----------------------
  * The shared tier (vk_tier.c) keeps a cache of routed experts on the device: warm from
  * .coli_usage, then adapting (an expert the CPU computes is offered to it, promoted when
@@ -3352,6 +3506,8 @@ static void ffn_layer_ex(GModel *m, const GLayer *l, int index, const float *x,
     /* CLUSTER_WORKERS wins over the device tier: the routed experts were put on
      * other machines on purpose, and the tier keeps what it already holds. */
     if (XT(ready)() && !g_glm53_cluster_n) {   /* the expert tier: routed experts in rank order after the shared */
+        g53la_wait(index, chosen, tokens == 1 ? topk : 0);   /* the reads into this layer's cache done */
+        if (tokens == 1 && g53la_on()) g53la_step(m, index, x, chosen);   /* the next layer's, read while this one computes */
         ffn_layer_vk(m, index, x, tokens, chosen, weight, out, sg, su, tmp, xg);
         free(row_w); free(row_t); free(xg); free(tmp); free(su); free(sg); free(weight); free(chosen);
         return;
@@ -5603,6 +5759,18 @@ static int serve_one(GModel *m, Tok *tokenizer, ServeReq *q) {
                rss_gb(), prompt_tokens, limited);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
     glm53_vk_report(m, "turn");
+    if (g_g53la_steps && emitted > 0) {   /* G53_LOOKAHEAD: its reads and the ledger's precision this turn */
+        fprintf(stderr, "[glm53] look-ahead: %.2f reads a token, %.2f of them used", (double)g_g53la_reads / emitted, (double)g_g53la_used / emitted);
+        if (g_g53_el.on && g_g53_el.scored) {
+            fprintf(stderr, " | ledger %.1f%% of %llu predictions chosen | router", 100.0 * (double)g_g53_el.hits / (double)g_g53_el.scored, g_g53_el.scored);
+            for (int r = 0; r < g_g53_el.topk; r++) fprintf(stderr, " %.2f", el_p(&g_g53_el, EL_ROUTER, r));
+            fprintf(stderr, " | repeat");
+            for (int r = 0; r < g_g53_el.topk; r++) fprintf(stderr, " %.2f", el_p(&g_g53_el, EL_REPEAT, r));
+            g_g53_el.scored = g_g53_el.hits = g_g53_el.planned = 0;
+        }
+        fprintf(stderr, "\n");
+        g_g53la_reads = g_g53la_used = g_g53la_steps = 0;
+    }
 #endif
 #ifdef COLI_CUDA
     g53u_report();
