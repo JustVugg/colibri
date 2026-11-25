@@ -943,6 +943,7 @@ usage rewrite; the shared `USAGE_SAVE=0` covers this engine too.
 | `V4_NP_MIN_CONF` | `0` (off) | With `V4_NEXT_PREFETCH=1`: minimum predicted routing confidence (`0`..`1`, weight share over top-k) required for a non-resident guess to issue a disk read or VRAM upload. |
 | `V4_NP_TOKEN_MB` | `0` (unlimited) | With `V4_NEXT_PREFETCH=1`: per-forward byte budget in MB for prefetch reads (charged one store record per admitted non-resident guess; logs `npprof` lines to stderr). |
 | `V4_PREFETCH_NO_CREDIT` | `0` (off) | Latched at expert-store open: when `1`, lookups tagged as prefetches (`coli_v4_expert_lookup_set_prefetch(1)`) do not increment hot-expert usage, layer request, hit, or heat counters. |
+| `V4_GPU_HOT_CACHE` | `0` (off) | Opt-in GPU/RAM tier deduplication and frequency-based CUDA mirror residency: tracks resident VRAM expert mirrors in a bitmap so the RAM expert cache evicts GPU-resident duplicates first (`ram_first`), promotes incoming experts into resident VRAM slots only when their routing frequency exceeds the coldest resident victim, and streams colder experts through 16 transient ring slots (`V4_GPU_STREAM_SLOTS`) without displacing hot VRAM residents. |
 
 **Reproducible greedy runs (#1136):** greedy text on this engine varies with
 the expert-cache state — hot experts run the vectorized `rows16` kernel, cold

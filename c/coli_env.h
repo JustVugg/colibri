@@ -1062,6 +1062,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"V4_DUMP_MOE",                      CE_PATH  , CE_DSV4                                         , 0             , NULL},
     {"V4_DUMP_MOE2",                     CE_PATH  , CE_DSV4                                         , 0             , NULL},
     {"V4_EXPERT_UNION",                  CE_BOOL  , CE_DSV4                                         , 0             , NULL},
+    {"V4_GPU_HOT_CACHE", CE_BOOL, CE_DSV4, 0, NULL},
     {"V4_GPU_RESIDENT_FIRST", CE_BOOL, CE_DSV4, 0, NULL},
     {"V4_GPU_ROUTE_REUSE", CE_BOOL, CE_DSV4, 0, NULL},
     {"V4_HC_TEAM", CE_INT, CE_DSV4, 0, NULL},
