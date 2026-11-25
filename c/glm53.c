@@ -2420,7 +2420,7 @@ static ExpertLedger *g53_ledger(const GModel *m) {
     if (!g_g53_el_tried) {
         g_g53_el_tried = 1;
         const char *f = getenv("G53_LEDGER_FLOOR");
-        const float floor = f && *f ? (float)atof(f) : 0.3f;
+        const float floor = f && *f ? (float)atof(f) : 0.85f;   /* t101/t105: lower floors read more and lost */
         if (el_init(&g_g53_el, m->c.n_layers, m->c.topk, 1024, floor))
             fprintf(stderr, "[glm53] look-ahead: the next MoE layer's likeliest experts read while this one computes "
                             "(router ranks and the token before's, by measured precision; none under %.2f; G53_LOOKAHEAD=0 off)\n", floor);
@@ -2534,7 +2534,7 @@ static void g53la_step(GModel *m, int index, const float *x, const int *chosen) 
     G53Have have = {m, nl};
     int ids[8];
     static int most = -1;   /* G53_LOOKAHEAD_MAX: reads a layer at most (the RAM cache is small beside the host pool) */
-    if (most < 0) { const char *e = getenv("G53_LOOKAHEAD_MAX"); most = e && atoi(e) > 0 ? atoi(e) : 8; if (most > 8) most = 8; }
+    if (most < 0) { const char *e = getenv("G53_LOOKAHEAD_MAX"); most = e && atoi(e) > 0 ? atoi(e) : 2; if (most > 8) most = 8; }
     const int n = el_plan(el, nl, pred, np, g53_have, &have, ids, most);
     g_g53la_steps++;
     g53la_post(m, nl, ids, n);
@@ -2650,10 +2650,11 @@ static void ffn_vk_cpu(GModel *m, int index, const float *x, int rows, int K, co
  * the row's hits are touched so none of them is a victim) and a thread of their own reads them while
  * the CPU computes the hits (G53_FETCH_THREADS readers, 4, each taking the next); then they are
  * computed, before the tier's join, so the device's batch still runs under them. The same products in the same places (ctb by pair), summed in rank order as
- * before. G53_FETCH_AHEAD=0: off. */
+ * before. Off by default (G53_FETCH_AHEAD=1 on): on an i5-13500 at 65 W the disk's wait fell but the
+ * token took 6% longer, the reads costing the experts' threads more than they saved (t107, t109). */
 static int g53fa_on(void) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("G53_FETCH_AHEAD"); on = !(e && *e == '0'); }
+    if (on < 0) { const char *e = getenv("G53_FETCH_AHEAD"); on = e && *e == '1'; }   /* off: t107/t109 measured it slower */
     return on;
 }
 #define G53FA_MAX 32
