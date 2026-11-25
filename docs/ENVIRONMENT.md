@@ -898,6 +898,7 @@ usage rewrite; the shared `USAGE_SAVE=0` covers this engine too.
 | `COLI_V4_TIER_PREWARM_AHEAD` | `1` | With `COLI_V4_TIER_PREWARM=1`: read-ahead width (`1..8`, clamped to a layer's RAM slots) for parallel disk reads during VRAM tier prewarm while keeping VRAM uploads serial in rank order. |
 | `V4_LAZY_SHARED` | `0` (off) | Opt-in: skip the eager host shared-expert forward when the fused GPU MoE path (`dsv4_cuda_moe`) computes the shared expert directly from GPU-resident `sg`/`su`/`sd`; every fallback or CPU path still runs the host shared-expert forward on demand. |
 | `V4_STRIPE` | `0` (off) | Opt-in: when `COLI_MODEL_MIRROR` has at least two replicas and an aligned direct read is at least 1 MiB, split the read across two replicas in parallel according to `COLI_DISK_WEIGHTS` shares (mirrors `COLI_MIR_STRIPE` in `colibri.c`). Falls back to a single-replica read when disabled, below 1 MiB, or when only one replica is available. |
+| `V4_PREFIX_CKPT_DIR`, `V4_PREFIX_CKPT_DISK_MB` | `<model>/.coli_ckpt`, `4096` | Content-keyed disk prefix checkpoint directory (`ck2_<identity>_<ids>.bin`, SHA-256 trailer, temp+rename) and LRU size cap in MiB. Only engine-named files are trimmed or swept. |
 
 **Reproducible greedy runs (#1136):** greedy text on this engine varies with
 the expert-cache state — hot experts run the vectorized `rows16` kernel, cold
