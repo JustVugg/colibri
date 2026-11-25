@@ -893,6 +893,7 @@ usage rewrite; the shared `USAGE_SAVE=0` covers this engine too.
 | `V4_MHC_CHAIN_HCACHE` | `1` (on) | With `V4_MHC_CHAIN=1`, cache the per-`(layer, site)` mHC weight plan slot indices (revalidated by tensor name) instead of rescanning layer tensor names on every decode step. Set `=0` to disable for A/B comparison. |
 | `V4_MHC_CHAIN_VERIFY` | `0` (off) | Implies `V4_MHC_CHAIN=1` and also runs the unchained GPU mHC path on shadow device mirrors, byte-comparing input/output streams, `x`, `post`, `comb`, materialized streams, and cached handles, reporting any mismatches to stderr. |
 | `V4_HOST_CLEANUP` | `0` (off) | Reuse grow-only static scratch slots in decode attention instead of per-token `calloc`/`malloc`/`free`, skip the CPU input FP8 activation quantization when the GPU projections already produced `qa` and `kv`, and cache the `DSV4_CUDA_WO_DECODE` environment lookup once. |
+| `DSV4_CUDA_STREAM_PRIORITY` | `0` (off) | `=1` creates the DeepSeek V4 CUDA inference streams (`stream`, `aux`) at the device's highest stream priority (`cudaStreamCreateWithPriority` / `cudaDeviceGetStreamPriorityRange`), so background kernels on default-priority streams yield SMs to inference kernels as blocks retire. Unset or `0` keeps the default stream priority. |
 
 **Reproducible greedy runs (#1136):** greedy text on this engine varies with
 the expert-cache state — hot experts run the vectorized `rows16` kernel, cold
