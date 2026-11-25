@@ -1008,6 +1008,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"V4_LAYER_FUSED", CE_INT, CE_DSV4, 0, NULL},
     {"V4_LAYER_FUSED_EMIT", CE_INT, CE_DSV4, 0, NULL},
     {"V4_LAYER_FUSED_VERIFY", CE_INT, CE_DSV4, 0, NULL},
+    {"V4_LAZY_SHARED", CE_BOOL, CE_DSV4, 0, NULL},
     {"V4_LOADER_LANES",                  CE_INT   , CE_DSV4                                         , 0             , NULL},
     {"V4_MHC_CHAIN", CE_BOOL, CE_DSV4, 0, NULL},
     {"V4_MHC_CHAIN_HCACHE", CE_BOOL, CE_DSV4, 0, NULL},
