@@ -2648,8 +2648,8 @@ static void ffn_vk_cpu(GModel *m, int index, const float *x, int rows, int K, co
  * computes: the CPU and the device's batch wait for the disk. Here a decode row's misses get their
  * slots on the engine's thread (the least recently used, as expert_block_reserve picks them, after
  * the row's hits are touched so none of them is a victim) and a thread of their own reads them while
- * the CPU computes the hits and the tier's join runs (G53_FETCH_THREADS readers, 4, each taking the next);
- * then they are computed. The same products in the same places (ctb by pair), summed in rank order as
+ * the CPU computes the hits (G53_FETCH_THREADS readers, 4, each taking the next); then they are
+ * computed, before the tier's join, so the device's batch still runs under them. The same products in the same places (ctb by pair), summed in rank order as
  * before. G53_FETCH_AHEAD=0: off. */
 static int g53fa_on(void) {
     static int on = -1;
@@ -2788,12 +2788,13 @@ static void ffn_layer_vk(GModel *m, int index, const float *x, int tokens, const
         uint8_t late[G53FA_MAX];
         const int fa = rows == 1 && n <= G53FA_MAX && g53fa_on() ? g53fa_split(m, index, ib, n, want, late) : 0;
         ffn_vk_cpu(m, index, xb, rows, K, ib, want, ctb, sg, su, tmp, xg, 1);
-        const int joined = ndev ? XT(join)(dev) : 1;
-        if (fa) {   /* the misses, read meanwhile */
+        if (fa) {   /* the misses, read meanwhile: computed before the join, while the device still works
+                     * (after it, t107: the disk's wait fell ~10 ms a token and the token took 6% longer) */
             g53fa_wait(m);
             ffn_vk_cpu(m, index, xb, rows, K, ib, late, ctb, sg, su, tmp, xg, 1);
             m->hits -= fa;   /* expert_read counted them as misses; ffn_vk_cpu's lookups found them */
         }
+        const int joined = ndev ? XT(join)(dev) : 1;
         if (!joined) {                              /* the batch failed (the tier stops): those pairs here */
             for (int i = 0; i < n; i++) want[i] = taken[i] && wb[i] != 0.0f;
             ffn_vk_cpu(m, index, xb, rows, K, ib, want, ctb, sg, su, tmp, xg, 0);
