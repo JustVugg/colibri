@@ -3129,6 +3129,17 @@ static int q38cc_dm_layer_lm(Q38CChain *ch, Model *m, Layer *l, int i, int n, in
     ch->dm_steps++;
     return ok;
 }
+/* COLI_CUDA_CHAIN_PROMPT_HYBRID (on): a prompt chunk's hybrid layer (experts neither the card nor the
+ * host pool holds: a RAM cap) as a decode step's: the card computes its residents, the host only the
+ * rest, grouped by expert over the chunk (q38cc_dm_serve, q38_moe_decode_grouped with the card's
+ * routes), each read once a chunk. 0: the host computes every expert of such a layer (q38_moe_ex), the
+ * card's residents read from the file again, in groups of the RAM cache's cap / top-k rows:
+ * Qwen3.8-Flash-Next UD-IQ2_XS under a 32 GB cap read 157 GB for a 9870-token prompt. */
+static int q38cc_prompt_hybrid(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_PROMPT_HYBRID"); on = !(e && *e == '0'); }
+    return on;
+}
 /* COLI_CUDA_CHAIN_MOE_GROUP=0: a long prompt's routed experts a chunk at a time */
 static int q38cc_moe_group_on(void) {
     static int on = -1;
@@ -3764,7 +3775,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
             ok = ok && (c->is_attn[i] ? q38cc_attention(ch, m, l, i, n, pb) : q38cc_deltanet(ch, m, l, i, n, c0, ns));
             ok = ok && q38cc_gr_apply(ch, m, ch->inj_a, n);
             ok = ok && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m);
-            if (ok && dm && (n <= Q38CC_DM_ROWS || !ch->dm_part[i])) {   /* routed in the frame; a hybrid layer's host share once the next is recorded */
+            if (ok && dm && (n <= Q38CC_DM_ROWS || !ch->dm_part[i] || q38cc_prompt_hybrid())) {   /* routed in the frame; a hybrid layer's host share once the next is recorded */
                 unsigned v = 0;
                 ch->dm_ran[i] = 1;
                 ok = q38cc_dm_layer(ch, m, l, i, n, &v);

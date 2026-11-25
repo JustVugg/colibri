@@ -4630,6 +4630,10 @@ enum { Q38_ROWS_NONE = 0, Q38_ROWS_F32 = 1, Q38_ROWS_X2 = 2, Q38_ROWS_GQ = 3 };
  * expert, a few rows each: a 32-row chunk of ISTA's Qwen3.8 spent a third of its threads'
  * time waiting at their barriers. Here a layer is two regions for all its experts. */
 #define Q38_GROUPED_ROWS 256
+/* a hybrid layer's host share of a prompt chunk on the CUDA chain (idx_in: the device routed it,
+ * dev_in: the assignments the card computes): the misses grouped by expert over the whole chunk,
+ * each read once a chunk (in waves of the RAM cache), not once a group of Q38_GROUPED_ROWS */
+#define Q38_HOSTED_ROWS 8192
 /* how a routed expert's matrix takes its input here: f32 (int4-g64), int8 per 32
  * (int2-g32, int2-g16, int3-g16), a GGUF block type's integer form (gq_act), or not
  * at all (GQ_EXACT=1's float path among them) */
@@ -4770,7 +4774,7 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
     static int on=-1;
     if(on<0){const char *e=getenv("Q38_MOE_GROUPED");on=!(e&&e[0]=='0');}
     Cfg *c=&m->c;const int H=c->hidden,E=c->experts,K=c->topk,I=c->inter,SI=c->shared_inter;
-    if(!on||S<1||S>Q38_GROUPED_ROWS||!(q38_layer_int4(m,layer)||g_q38_gguf||q38_layer_fp8_rows(m,layer))||H%32||I%32)return 0;
+    if(!on||S<1||S>(idx_in?Q38_HOSTED_ROWS:Q38_GROUPED_ROWS)||!(q38_layer_int4(m,layer)||g_q38_gguf||q38_layer_fp8_rows(m,layer))||H%32||I%32)return 0;
     /* the device tiers take experts per row; the statistics hooks keep the loop's order. The
      * CUDA tier: a decode row's residents go to the device (qt_issue) and the rest are
      * grouped here, as without it; more rows keep the loop. */
