@@ -2663,6 +2663,7 @@ static void ffn_layer_vk(GModel *m, int index, const float *x, int tokens, const
             ffn_vk_cpu(m, index, xb, rows, K, ib, want, ctb, sg, su, tmp, xg, 0);
             memset(taken, 0, (size_t)n);
         }
+        #pragma omp parallel for schedule(static) if (rows > 8)   /* a row's ranks in order: the same sums */
         for (int t = 0; t < rows; t++) {
             float *dst = out + (size_t)(t0 + t) * D;
             for (int k = 0; k < K; k++) {
