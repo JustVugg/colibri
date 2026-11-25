@@ -148,7 +148,10 @@ class V4MoeBatchBooksSourceTest(unittest.TestCase):
                       "hot_repin_locked(policy, state, key.layer);"):
             find(counter, books, where="hot_count_locked")
         lookup = function_body(self.text, "static int hot_lookup(")
-        find(lookup, "if (counted) hot_count_locked(policy, state, key);",
+        # V4_PREFETCH_NO_CREDIT: a prefetch-tagged lookup is counted nowhere
+        find(lookup, "int credit = counted && (!policy->prefetch_no_credit || !v4_lookup_prefetch_tls);",
+             where="hot_lookup")
+        find(lookup, "if (credit) hot_count_locked(policy, state, key);",
              where="hot_lookup")
         for books in ("policy->usage[", "rt_count(", "layer_requests"):
             self.assertNotIn(books, lookup,
