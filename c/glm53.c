@@ -2643,6 +2643,114 @@ static void ffn_vk_cpu(GModel *m, int index, const float *x, int rows, int K, co
     }
     free(uq); free(rws); free(slot_of); free(to_read);
 }
+/* ---- G53_FETCH_AHEAD: a decode step's missing experts read while the layer computes the rest ----------
+ * ffn_vk_cpu reads the experts neither the tier nor the RAM cache holds (expert_block_read), then
+ * computes: the CPU and the device's batch wait for the disk. Here a decode row's misses get their
+ * slots on the engine's thread (the least recently used, as expert_block_reserve picks them, after
+ * the row's hits are touched so none of them is a victim) and a thread of their own reads them while
+ * the CPU computes the hits and the tier's join runs; then they are computed. The same products in
+ * the same places (ctb by pair), summed in rank order as before. G53_FETCH_AHEAD=0: off. */
+static int g53fa_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("G53_FETCH_AHEAD"); on = !(e && *e == '0'); }
+    return on;
+}
+#define G53FA_MAX 32
+static struct {
+    pthread_mutex_t mx; pthread_cond_t cv, done;
+    int started, have, busy, layer, n, ids[G53FA_MAX], slots[G53FA_MAX];
+    GModel *m;
+} g_g53fa = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, -1, 0, {0}, {0}, NULL};
+static unsigned long long g_g53fa_reads, g_g53fa_steps;
+static double g_g53fa_wait_s;
+static void *g53fa_main(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_g53fa.mx);
+    for (;;) {
+        while (!g_g53fa.have) pthread_cond_wait(&g_g53fa.cv, &g_g53fa.mx);
+        g_g53fa.have = 0;
+        GModel *m = g_g53fa.m;
+        const int layer = g_g53fa.layer, n = g_g53fa.n;
+        int ids[G53FA_MAX], slots[G53FA_MAX];
+        memcpy(ids, g_g53fa.ids, (size_t)n * sizeof(int)); memcpy(slots, g_g53fa.slots, (size_t)n * sizeof(int));
+        pthread_mutex_unlock(&g_g53fa.mx);
+        for (int k = 0; k < n; k++) expert_read(m, layer, ids[k], &m->ecache[layer].s[slots[k]]);
+        pthread_mutex_lock(&g_g53fa.mx);
+        g_g53fa.busy = 0;
+        pthread_cond_broadcast(&g_g53fa.done);
+    }
+    return NULL;
+}
+/* the misses of layer (ids, their reserved slots) to the thread: 0 when it could not start */
+static int g53fa_post(GModel *m, int layer, const int *ids, const int *slots, int n) {
+    pthread_mutex_lock(&g_g53fa.mx);
+    if (!g_g53fa.started) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, g53fa_main, NULL) != 0) { pthread_mutex_unlock(&g_g53fa.mx); return 0; }
+        pthread_detach(th);
+        g_g53fa.started = 1;
+    }
+    g_g53fa.m = m; g_g53fa.layer = layer; g_g53fa.n = n;
+    memcpy(g_g53fa.ids, ids, (size_t)n * sizeof(int)); memcpy(g_g53fa.slots, slots, (size_t)n * sizeof(int));
+    g_g53fa.have = 1; g_g53fa.busy = 1;
+    pthread_cond_signal(&g_g53fa.cv);
+    pthread_mutex_unlock(&g_g53fa.mx);
+    g_g53fa_reads += (unsigned long long)n; g_g53fa_steps++;
+    return 1;
+}
+static void g53fa_wait(GModel *m) {
+    const double t0 = now_s();
+    pthread_mutex_lock(&g_g53fa.mx);
+    while (g_g53fa.busy) pthread_cond_wait(&g_g53fa.done, &g_g53fa.mx);
+    pthread_mutex_unlock(&g_g53fa.mx);
+    const double w = now_s() - t0;
+    g_g53fa_wait_s += w; m->t_disk += w;
+}
+/* a decode row's wanted pairs (want[0..n), ids ib) split: those whose expert the RAM cache holds stay
+ * in want, the others move to late with their slots reserved and posted to the thread. The number of
+ * misses posted; 0 leaves want as it was. */
+static int g53fa_split(GModel *m, int index, const int *ib, int n, uint8_t *want, uint8_t *late) {
+    LCache *cache = &m->ecache[index];
+    int miss[G53FA_MAX], nm = 0;
+    for (int i = 0; i < n; i++) {
+        late[i] = 0;
+        if (!want[i]) continue;
+        int found = 0;
+        for (int j = 0; j < cache->n && !found; j++)
+            if (cache->s[j].eid == ib[i]) { cache->s[j].used = ++m->clock; found = 1; }   /* a hit: not a victim below */
+        if (found) continue;
+        int dup = 0;
+        for (int k = 0; k < nm; k++) if (miss[k] == ib[i]) dup = 1;
+        if (!dup && nm < G53FA_MAX) miss[nm++] = ib[i];
+    }
+    if (nm < 1 || nm > cache->cap / 2) return 0;   /* nothing to read, or too much of the cache to hold back */
+    int slots[G53FA_MAX];
+    for (int k = 0; k < nm; k++) {   /* expert_block_reserve's victim, without its hit mark (ffn_vk_cpu makes it later) */
+        Slot *victim;
+        if (cache->n < cache->cap) victim = &cache->s[cache->n++];
+        else {
+            int lru = 0, dev = -1;
+            for (int j = 1; j < cache->n; j++)
+                if (cache->s[j].used < cache->s[lru].used) lru = j;
+            for (int j = 0; j < cache->n; j++)
+                if (cache->s[j].eid >= 0 && XT(ram_first)(index, cache->s[j].eid) &&
+                    (dev < 0 || cache->s[j].used < cache->s[dev].used)) dev = j;
+            if (dev >= 0) { lru = dev; XT(ram_gave)(); }
+            victim = &cache->s[lru];
+        }
+        victim->used = ++m->clock;
+        victim->eid = -1;
+        slots[k] = (int)(victim - cache->s);
+    }
+    if (!g53fa_post(m, index, miss, slots, nm)) {
+        for (int k = 0; k < nm; k++) expert_read(m, index, miss[k], &cache->s[slots[k]]);   /* no thread: read here */
+        return 0;
+    }
+    for (int i = 0; i < n; i++)
+        if (want[i]) for (int k = 0; k < nm; k++) if (ib[i] == miss[k]) { want[i] = 0; late[i] = 1; break; }
+    return nm;
+}
+
 static void ffn_layer_vk(GModel *m, int index, const float *x, int tokens, const int *chosen,
                          const float *weight, float *out, float *sg, float *su, float *tmp, float *xg) {
     const Cfg *c = &m->c;
@@ -2664,8 +2772,16 @@ static void ffn_layer_vk(GModel *m, int index, const float *x, int tokens, const
             if (taken[i]) ehit_mark(m, index, ib[i]);
             want[i] = !taken[i] && wb[i] != 0.0f;    /* ffn_layer skips a zero weight too */
         }
+        uint8_t late[G53FA_MAX];
+        const int fa = rows == 1 && n <= G53FA_MAX && g53fa_on() ? g53fa_split(m, index, ib, n, want, late) : 0;
         ffn_vk_cpu(m, index, xb, rows, K, ib, want, ctb, sg, su, tmp, xg, 1);
-        if (ndev && !XT(join)(dev)) {               /* the batch failed (the tier stops): those pairs here */
+        const int joined = ndev ? XT(join)(dev) : 1;
+        if (fa) {   /* the misses, read meanwhile */
+            g53fa_wait(m);
+            ffn_vk_cpu(m, index, xb, rows, K, ib, late, ctb, sg, su, tmp, xg, 1);
+            m->hits -= fa;   /* expert_read counted them as misses; ffn_vk_cpu's lookups found them */
+        }
+        if (!joined) {                              /* the batch failed (the tier stops): those pairs here */
             for (int i = 0; i < n; i++) want[i] = taken[i] && wb[i] != 0.0f;
             ffn_vk_cpu(m, index, xb, rows, K, ib, want, ctb, sg, su, tmp, xg, 0);
             memset(taken, 0, (size_t)n);
@@ -5826,6 +5942,12 @@ static int serve_one(GModel *m, Tok *tokenizer, ServeReq *q) {
                rss_gb(), prompt_tokens, limited);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
     glm53_vk_report(m, "turn");
+    if (g_g53fa_steps && emitted > 0) {   /* G53_FETCH_AHEAD: a decode step's misses read during the layer */
+        fprintf(stderr, "[glm53] fetch-ahead: %.2f reads a token in %.2f of %d layers, waited %.2f ms a token\n",
+                (double)g_g53fa_reads / emitted, (double)g_g53fa_steps / emitted, m->c.n_layers - m->c.first_dense,
+                1e3 * g_g53fa_wait_s / emitted);
+        g_g53fa_reads = g_g53fa_steps = 0; g_g53fa_wait_s = 0.0;
+    }
     if (g_g53la_steps && emitted > 0) {   /* G53_LOOKAHEAD: its reads and the ledger's precision this turn */
         fprintf(stderr, "[glm53] look-ahead: %.2f reads a token, %.2f of them used", (double)g_g53la_reads / emitted, (double)g_g53la_used / emitted);
         if (g_g53_el.on && g_g53_el.scored) {
