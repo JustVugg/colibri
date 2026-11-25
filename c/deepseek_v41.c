@@ -3588,12 +3588,12 @@ static ExpertLedger *v41_ledger(const Model *m) {
     if (!g_v41_el_tried) {
         g_v41_el_tried = 1;
         const char *e = getenv("V41_LEDGER");
-        if (!(e && *e == '0')) {
+        if (e && *e == '1') {   /* off by default: t98/t102 measured it no faster than the fixed rule here */
             const char *f = getenv("V41_LEDGER_FLOOR");
             const float floor = f && *f ? (float)atof(f) : 0.3f;
             if (el_init(&g_v41_el, m->c.n_layers, m->c.n_activated, 1024, floor))
                 fprintf(stderr, "[v41] look-ahead by the interest ledger: router ranks and the token before's experts, "
-                                "read likeliest first, none under %.2f (V41_LEDGER=0: the first %s ranks)\n", floor, "V41_LOOKAHEAD_K");
+                                "read likeliest first, none under %.2f (unset: the first %s ranks)\n", floor, "V41_LOOKAHEAD_K");
         }
     }
     return g_v41_el.on ? &g_v41_el : NULL;
