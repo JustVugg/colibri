@@ -344,6 +344,8 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
     const int hg = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int K = p.K, R = p.R;
     float *qs = hs_, *qrs = qs + HG * K, *sc = qrs + HG * R, *rd = sc + HG * 64;
+    /* GLM-5.3's latent (512): the values' loop on pairs of dims and fours of weights (sc aligned to 16 bytes then) */
+    const bool v2 = K == 512 && (R & 3) == 0 && !(p.lat_off & 1) && !(p.lat_row & 1);
     for (int x = tid; x < HG * K; x += 256) {
         const int h = x / K, i = x - h * K;
         qs[x] = qa[p.qa_off + s * p.qa_row + (hg * HG + h) * p.qa_seg + i];
@@ -422,18 +424,40 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
             __syncthreads();
         }
         if (tid < HG && live[tid]) ll[tid] = ll[tid] * cr[tid] + rd[tid * 64];
-        #pragma unroll
-        for (int k = 0; k < 4; k++) {   /* each live head's dims, the positions in order */
-            const int i = tid + 256 * k;
-            if (i >= K) break;
+        if (v2) {   /* a latent of 512: a thread's two adjacent dims, a position's pair in one load, four positions' weights in one */
             #pragma unroll
-            for (int h = 0; h < HG; h++) if (live[h]) acc[h][k] *= cr[h];
-            for (int j = 0; j < cnt; j++) {
-                const int t = tp[j];
-                if (t < 0) continue;
-                const float v = lc[p.lat_off + t * p.lat_row + i];
+            for (int h = 0; h < HG; h++) if (live[h]) { acc[h][0] *= cr[h]; acc[h][1] *= cr[h]; }
+            for (int j0 = 0; j0 < cnt; j0 += 4) {
+                int tq[4]; float2 v[4];
                 #pragma unroll
-                for (int h = 0; h < HG; h++) if (live[h]) acc[h][k] += sc[h * 64 + j] * v;
+                for (int q = 0; q < 4; q++) {
+                    tq[q] = j0 + q < cnt ? tp[j0 + q] : -1;
+                    v[q] = tq[q] >= 0 ? *reinterpret_cast<const float2 *>(lc + p.lat_off + tq[q] * p.lat_row + 2 * tid) : make_float2(0.f, 0.f);
+                }
+                #pragma unroll
+                for (int h = 0; h < HG; h++) {
+                    if (!live[h]) continue;
+                    const float4 w4 = *reinterpret_cast<const float4 *>(sc + h * 64 + j0);
+                    const float w[4] = {w4.x, w4.y, w4.z, w4.w};
+                    #pragma unroll
+                    for (int q = 0; q < 4; q++)   /* the positions in order, each dim's chain as before */
+                        if (tq[q] >= 0) { acc[h][0] += w[q] * v[q].x; acc[h][1] += w[q] * v[q].y; }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {   /* each live head's dims, the positions in order */
+                const int i = tid + 256 * k;
+                if (i >= K) break;
+                #pragma unroll
+                for (int h = 0; h < HG; h++) if (live[h]) acc[h][k] *= cr[h];
+                for (int j = 0; j < cnt; j++) {
+                    const int t = tp[j];
+                    if (t < 0) continue;
+                    const float v = lc[p.lat_off + t * p.lat_row + i];
+                    #pragma unroll
+                    for (int h = 0; h < HG; h++) if (live[h]) acc[h][k] += sc[h * 64 + j] * v;
+                }
             }
         }
         __syncthreads();
@@ -442,6 +466,7 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
     for (int h = 0; h < HG; h++) {
         const float inv = ll[h] > 0.f ? 1.f / ll[h] : 0.f;
         const int o0 = p.o_off + s * p.o_row + (hg * HG + h) * p.o_seg;
+        if (v2) { ob[o0 + 2 * tid] = acc[h][0] * inv; ob[o0 + 2 * tid + 1] = acc[h][1] * inv; continue; }
         #pragma unroll
         for (int k = 0; k < 4; k++) {
             const int i = tid + 256 * k;
