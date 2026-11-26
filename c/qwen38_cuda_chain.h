@@ -104,7 +104,7 @@ typedef struct {
     int ms_want, ms_n, ms_bad;
     unsigned long long ms_layers, ms_experts, ms_slots, ms_left; double ms_bytes, ms_copy_ms;
     int ms_seg, *lmh_ids; size_t lmh_cap;   /* Q38_LM_HYBRID: a segment's layer staged once (ms_mark kept), its routes */
-    unsigned long long lmh_layers, lmh_prompts;
+    unsigned long long lmh_layers, lmh_prompts; double lmh_route_ms, lmh_stage_ms, lmh_chunk_ms;
     CcBuf *ps; int ps_valid;   /* a prompt-end snapshot's DeltaNet states and PLE ring, copied down by the frame (q38cc_snap_down) */
     Q38CCLane lane2; int lane_cur, lane_rows;  /* a prompt chunk's other lane (q38cc_chunk_lanes), the lane whose buffers are in, the rows its host arrays hold */
     unsigned long long lane_chunks;
@@ -3605,6 +3605,7 @@ static int q38cc_lmh_ok(Q38CChain *ch, Model *m, int seg) {
 static int q38cc_lmh_routes(Q38CChain *ch, Model *m, Layer *l, int i, int g0, int gn, int rows) {
     Cfg *c = &m->c; int E = c->experts, K = c->topk;
     const size_t io = (size_t)i * ch->rows * K;
+    const double t0 = now_s();
     for (int c0 = g0; c0 < g0 + gn; c0 += rows) {
         const int n = g0 + gn - c0 < rows ? g0 + gn - c0 : rows;
         CcRoute rp = {n, E, K, 0, 0, E, 0, 0, (int)io, K, (int)io, K, 1, 1, c->norm_topk ? 1 : 0, 1.f, 1.f, 0.f};
@@ -3616,12 +3617,16 @@ static int q38cc_lmh_routes(Q38CChain *ch, Model *m, Layer *l, int i, int g0, in
         if (!ok) return 0;
         memcpy(ch->lmh_ids + (size_t)(c0 - g0) * K, (const int *)cc_ptr(ch->dm_idsd) + io, (size_t)n * K * sizeof(int));
     }
-    return q38cc_lmh_stage(ch, m, i, gn, ch->lmh_ids);
+    const double t1 = now_s();
+    const int ok = q38cc_lmh_stage(ch, m, i, gn, ch->lmh_ids);
+    ch->lmh_route_ms += (t1 - t0) * 1e3; ch->lmh_stage_ms += (now_s() - t1) * 1e3;
+    return ok;
 }
 /* a chunk's hybrid layer i, its mixer read: the card's residents, the host's slots past the
  * staging, the sum, the segment's staged experts into ms_y and added */
 static int q38cc_lmh_chunk(Q38CChain *ch, Model *m, Layer *l, int i, int n) {
     unsigned v = 0;
+    const double t0 = now_s();
     cc_host_wait_arm(ch->dm_hfl);
     int ok = q38cc_dm_layer_a(ch, m, l, i, n, &v);
     ch->ms_seg = 1;
@@ -3632,6 +3637,7 @@ static int q38cc_lmh_chunk(Q38CChain *ch, Model *m, Layer *l, int i, int n) {
         CcEw add = {CC_EW_ADD, n * m->c.hidden, m->c.hidden, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
         ok = q38cc_ms_card(ch, m, i, n) && cc_ew(ch->dm_y, ch->dm_y, ch->ms_y, NULL, NULL, &add);
     }
+    ch->lmh_chunk_ms += (now_s() - t0) * 1e3;   /* recorded and the host's share served (the frame runs on after) */
     return ok;
 }
 static int q38cc_forward_lm(Model *m, Q38CChain *ch, const int *ids, int S, int pos_base, int nlogits,
@@ -4447,7 +4453,9 @@ static void q38cc_report(Model *m) {
                 ch->ms_layers, ch->ms_experts, ch->ms_bytes / 1073741824.0, ch->ms_copy_ms, ch->ms_slots, ch->ms_left);
     if (ch->lmh_prompts)
         fprintf(stderr, "[chain] qwen38: Q38_LM_HYBRID: %llu prompts layer by layer with hybrid layers, %llu of their layer steps "
-                        "staged their missed experts once a segment (Q38_LM_HYBRID=0: chunk by chunk)\n", ch->lmh_prompts, ch->lmh_layers);
+                        "staged their missed experts once a segment (Q38_LM_HYBRID=0: chunk by chunk); %.1f ms routing the chunks, "
+                        "%.1f ms staging (the RAM cache and the disk, the copies), %.1f ms recording the chunks and serving the host's slots\n",
+                ch->lmh_prompts, ch->lmh_layers, ch->lmh_route_ms, ch->lmh_stage_ms, ch->lmh_chunk_ms);
     if (ch->dm_skip)
         fprintf(stderr, "[chain] qwen38: %llu hybrid layer steps without a slot of the host's: the device went on without its word "
                         "(COLI_CUDA_CHAIN_HOST_SKIP=0: it waits)\n", ch->dm_skip);
