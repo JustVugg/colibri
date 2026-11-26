@@ -1769,33 +1769,33 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
         cnt_b = rows_b = nst_b = 0; cur = NULL; \
     } while (0)
     int pre_o = 0;   /* prefill_on: where the next streamed expert without a slot is looked for */
+    /* between the resident experts' sub-batches, a sub-batch in flight: the first streamed experts without a slot
+     * loaded and uploaded into the free slots now (the copy engine idle, the engine thread about to wait), where their
+     * fill waited for the residents to end and then for each other; never a join for it. The same experts in the same
+     * sub-batches. */
+#define PREFILL_GROUP() do { \
+        int gid_[64], gsl_[64], gn_ = 0, nfree_ = 0, room_ = T.st_per < 64 ? T.st_per : 64; \
+        for (int i_ = 0; i_ < T.st_n && nfree_ < room_; i_++) if (T.st[i_].state == SS_FREE) gsl_[nfree_++] = i_; \
+        while (pre_o < no && gn_ < nfree_) { \
+            const int e2_ = order[pre_o++]; \
+            if (cls[e2_] == BC_STREAM && eslot[e2_] < 0) gid_[gn_++] = e2_; \
+        } \
+        if (gn_) { \
+            uint8_t gok_[64], gpool_[64]; \
+            for (int i_ = 0; i_ < gn_; i_++) gpool_[i_] = T.bpool ? T.bpool[gid_[i_]] : 0; \
+            st_fill_group(layer, gid_, gsl_, gn_, gok_, gpool_, (int)(T.sk % 2));   /* the next sub-batch's half */ \
+            for (int i_ = 0; i_ < gn_; i_++) { \
+                if (gok_[i_]) { eslot[gid_[i_]] = gsl_[i_]; T.st_prefill++; } \
+                else if (gpool_[i_]) { cls[gid_[i_]] = BC_DEV; T.bpool[gid_[i_]] = 0; } \
+                else { cls[gid_[i_]] = BC_CPU; T.st_kept++; T.st_kept_rows += (unsigned long long)cnt[gid_[i_]]; } \
+            } \
+        } \
+    } while (0)
     for (int o = 0; o < no && !T.big_fail; o++) {
         int e = order[o];
         /* An earlier group fill can have reassigned this expert to the CPU.
          * Its entry remains in order[], but has no resident device tensor. */
         if (cls[e] == BC_CPU) continue;
-        if (cls[e] == BC_DEV && !cur && T.sk > 0 && pre_o < no && prefill_on()) {
-            /* between the resident experts' sub-batches, a sub-batch in flight: the first streamed experts without a
-             * slot loaded and uploaded into the free slots now (the copy engine idle, the engine thread waiting), where
-             * their fill waited for the residents to end and then for each other; never a join for it. The same
-             * experts in the same sub-batches. */
-            int gid[64], gsl[64], gn = 0, nfree = 0, room = T.st_per < 64 ? T.st_per : 64;
-            for (int i = 0; i < T.st_n && nfree < room; i++) if (T.st[i].state == SS_FREE) gsl[nfree++] = i;
-            while (pre_o < no && gn < nfree) {
-                const int e2 = order[pre_o++];
-                if (cls[e2] == BC_STREAM && eslot[e2] < 0) gid[gn++] = e2;
-            }
-            if (gn) {
-                uint8_t gok[64], gpool[64];
-                for (int i = 0; i < gn; i++) gpool[i] = T.bpool ? T.bpool[gid[i]] : 0;
-                st_fill_group(layer, gid, gsl, gn, gok, gpool, (int)(T.sk % 2));   /* the next sub-batch's half */
-                for (int i = 0; i < gn; i++) {
-                    if (gok[i]) { eslot[gid[i]] = gsl[i]; T.st_prefill++; }
-                    else if (gpool[i]) { cls[gid[i]] = BC_DEV; T.bpool[gid[i]] = 0; }   /* not copied: read in place */
-                    else { cls[gid[i]] = BC_CPU; T.st_kept++; T.st_kept_rows += (unsigned long long)cnt[gid[i]]; }
-                }
-            }
-        }
         int sl = -1;
         if (cls[e] == BC_STREAM) {
             if (nst_b >= T.st_per) SUBMIT_CURRENT();
@@ -1844,6 +1844,7 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
             if (rows_b && rows_b + (cnt[e] - r0 < half ? cnt[e] - r0 : half) > half) SUBMIT_CURRENT();
             if (T.big_fail) break;
             if (!cur) {   /* a new sub-batch in half sk % 2: the one there before is joined first */
+                if (cls[e] == BC_DEV && T.sk > 0 && pre_o < no && prefill_on()) PREFILL_GROUP();
                 curh = (int)(T.sk % 2);
                 if (coli_vk_xb_sub_busy(curh) && !st_join_half(curh)) break;
                 cur = &T.hf[curh]; cur->n = cur->nslot = 0;
@@ -1870,6 +1871,7 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
     }
     SUBMIT_CURRENT();
 #undef SUBMIT_CURRENT
+#undef PREFILL_GROUP
     coli_vk_xb_sub_copy_drop();   /* copies no submit took (a step that ended early): their slots go back free */
     free(order); free(bex); free(brows); free(bx); free(bw); free(bidx); free(eslot);
     total += d2_taken;
