@@ -653,8 +653,8 @@ static int cc_mla_core(CcBuf *qabs, CcBuf *qr, CcBuf *lat, CcBuf *rope, CcBuf *s
         (p->R > 0 && (!rope || !qr)) || p->pos_base < 0 || p->kv_start < 0 || p->kv_start > p->pos_base || p->S > 65535) return 0;
     CcMlaCore b = *p;
     if (!sel) b.sel_row = 0;
-    static int hg_on = -1;
-    if (hg_on < 0) { const char *e = getenv("COLI_CUDA_MLA_HG"); hg_on = !(e && *e == '0'); }
+    const char *hge = getenv("COLI_CUDA_MLA_HG");   /* each call: the test runs both kernels */
+    const int hg_on = !(hge && *hge == '0');
     /* a prompt chunk's rows' heads in groups (ccg_mla_core_hg_k): 16 or 8 of them where H divides and their queries
      * fit; fewer than 16 rows (a decode step, a verify) keep a block a head, which spreads them over the device */
     const size_t s16 = (size_t)(16 * (p->K + p->R) + 2 * 16 * 64) * sizeof(float), s8 = (size_t)(8 * (p->K + p->R) + 2 * 8 * 64) * sizeof(float);

@@ -199,6 +199,21 @@ static void test_mla_core(int H, int K, int R, int S, int pb, int kv_start, int 
     char what[160];
     snprintf(what, sizeof what, "mla core H %d K %d R %d S %d pos %d kv_start %d list %d: err %.2e", H, K, R, S, pb, kv_start, list, e);
     ck(ok && e < 2e-6 && !bad(y.data(), y.size()), what);
+    /* the block a head (COLI_CUDA_MLA_HG=0) and the default (a block a row's 16 or 8 heads from 16 rows): the same bits */
+#ifdef _WIN32
+    _putenv_s("COLI_CUDA_MLA_HG", "0");
+#else
+    setenv("COLI_CUDA_MLA_HG", "0", 1);
+#endif
+    const int ok0 = T->begin() && T->zero(ob, 0, (size_t)S * orow) && T->mla_core(qb, rb, lb, R ? pb2 : NULL, list ? sb : NULL, ob, &cp) && T->submit(1);
+#ifdef _WIN32
+    _putenv_s("COLI_CUDA_MLA_HG", "");
+#else
+    unsetenv("COLI_CUDA_MLA_HG");
+#endif
+    std::vector<float> y0 = down<float>(ob, (size_t)S * orow);
+    snprintf(what, sizeof what, "mla core H %d K %d R %d S %d: a block a head and the default, the same bits", H, K, R, S);
+    ck(ok0 && !memcmp(y0.data(), y.data(), y.size() * sizeof(float)), what);
     CcBuf *all[] = {qb, rb, lb, pb2, sb, ob};
     for (CcBuf *x : all) T->free(x);
 }
@@ -410,6 +425,9 @@ int main(void) {
     printf("mla\n");
     test_mla_core(3, 64, 0, 3, 20, 0, 0); test_mla_core(2, 512, 0, 4, 300, 0, 1); test_mla_core(4, 512, 64, 2, 900, 100, 1);
     test_mla_core(64, 512, 0, 1, 2100, 0, 1); test_mla_core(1, 1000, 32, 5, 70, 7, 0);
+    /* a prompt chunk's rows: 16 heads a block (GLM-5.3's shape with the list, a rope part), 8 (a causal range) */
+    test_mla_core(64, 512, 0, 20, 2100, 0, 1); test_mla_core(16, 512, 64, 17, 900, 100, 1); test_mla_core(8, 64, 0, 33, 300, 0, 0);
+    test_mla_core(64, 512, 0, 16, 50, 0, 0); test_mla_core(24, 128, 16, 40, 130, 3, 1);
     test_mla_rows(); test_hgemv(0); test_hgemv(1);
     printf("kpool\n");
     test_kpool(3, 20, 4, 16, 2, 8, 1); test_kpool(2, 9, 1, 16, 4, 8, 1); test_kpool(4, 300, 4, 64, 4, 64, 1);
