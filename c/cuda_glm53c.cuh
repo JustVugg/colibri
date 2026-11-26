@@ -807,8 +807,10 @@ static int cc_mla_core(CcBuf *qabs, CcBuf *qr, CcBuf *lat, CcBuf *rope, CcBuf *s
     const size_t s16 = (size_t)(16 * (p->K + p->R) + 2 * 16 * 64) * sizeof(float), s8 = (size_t)(8 * (p->K + p->R) + 2 * 8 * 64) * sizeof(float);
     const int want8 = hge && atoi(hge) == 8;   /* COLI_CUDA_MLA_HG=8: groups of 8 */
     const int HG = !hg_on || p->S < 16 ? 0 : !want8 && p->H % 16 == 0 && s16 <= 48 * 1024 ? 16 : p->H % 8 == 0 && s8 <= 48 * 1024 ? 8 : 0;
-    const char *pqe = getenv("COLI_CUDA_MLA_PQ");   /* 4: a warp scores four positions at once */
-    const int PQ = pqe && atoi(pqe) == 4 ? 4 : 1;
+    /* a warp scores four positions at once (COLI_CUDA_MLA_PQ, 4; 1: one): bench_glm_attn, a GLM-5.3 chunk of 1024 rows at
+     * positions 8192 on with 2048 selected, 16 heads a block 68.2 ms with one, 55.1 with four (8 heads 78.5 and 65.4) */
+    const char *pqe = getenv("COLI_CUDA_MLA_PQ");
+    const int PQ = pqe && atoi(pqe) == 1 ? 1 : 4;
     const bool V2 = p->K == 512 && (p->R & 3) == 0 && !(p->lat_off & 1) && !(p->lat_row & 1);
     const float *q2 = p->R > 0 ? fp(qr) : fp(qabs), *r2 = p->R > 0 ? fp(rope) : fp(lat);
     const int *sl = b.sel_row > 0 ? (const int *)fp(sel) : (const int *)nullptr;
