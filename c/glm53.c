@@ -1733,14 +1733,27 @@ typedef struct {
     size_t own_len;
     int own_al;                           /* own came from posix_memalign: compat_aligned_free */
     int metal_registered;
+    int cu_pinned;                        /* own page-locked for the CUDA tier's copies (G53_SLOT_PIN) */
     uint64_t used;
     uint8_t *vk_rows;                     /* a GGUF expert held interleaved: the file's rows for the
                                            * Vulkan tier while it reads them (glm53_slot_src) */
 } Slot;
 typedef struct LCache { Slot *s; int n, cap; } LCache;
 static void g53_slot_free(Slot *s) {
+#ifdef COLI_CUDA
+    if (s->cu_pinned && s->own) coli_cuda_host_unregister(s->own);
+    s->cu_pinned = 0;
+#endif
     if (s->own_al) compat_aligned_free(s->own); else free(s->own);
     s->own = NULL; s->own_al = 0;
+}
+/* G53_SLOT_PIN (on, the CUDA tier): a RAM cache slot's memory page-locked at its first allocation, so that a
+ * prompt's cold expert in a GGUF block format goes up from it by the copy engine (the tier's tensor_upload_rows)
+ * where it was copied into a host image and that image copied through the driver's staging. The same bytes. */
+static int g53_slot_pin_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("G53_SLOT_PIN"); on = !(e && *e == '0'); }
+    return on;
 }
 /* O_DIRECT for the routed experts' reads (G53_DIRECT=0: through the page cache, as before).
  * An expert read from the disk is wanted once, and a buffered read is copied into the page
@@ -2289,6 +2302,9 @@ static void expert_read(GModel *m, int layer, int eid, Slot *slot) {
             coli_metal_register(slot->own, slot->own_len);
             slot->metal_registered = 1;
         }
+#endif
+#ifdef COLI_CUDA
+        if (xt_cuda() && g53_slot_pin_on() && coli_cuda_host_register(slot->own, slot->own_len)) slot->cu_pinned = 1;
 #endif
     }
 

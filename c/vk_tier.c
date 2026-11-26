@@ -232,6 +232,7 @@ static struct {
     uint32_t *pred; uint8_t *pred_ok;     /* per layer: the last big step's rows per expert */
     unsigned long long st_steps, st_experts, st_rows, st_bytes, st_subs, st_sums, st_kept, st_kept_rows, pf_n, pf_used;
     double st_up_ms, st_load_ms, st_put_ms, st_commit_ms;   /* the cold experts' fill: all, the engine's reads, the conversions, the copies */
+    unsigned long long st_direct;                           /* matrices up from page-locked RAM as they are (st_put) */
     /* pool_copy (COLI_VK_TIER_POOL_COPY): a big step's host pool experts of block types go
      * through the slots too, copied there on the device (st_copy_group) instead of read in
      * place by the GEMMs; bpool[e] marks them in the step */
@@ -1319,6 +1320,13 @@ static int st_alloc(void) {
  * (else the CPU computes it). The engine loads them on this thread, several at once
  * when it can (load_batch: its parallel reads); the conversions into the slots run in
  * parallel, each expert into its own slot. */
+#ifdef VKT_UPLOAD_ROWS
+static int upload_rows_on(void) {   /* COLI_VK_TIER_UPLOAD_ROWS (on): a block format's rows from page-locked RAM as they are */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_TIER_UPLOAD_ROWS"); on = !(e && *e == '0'); }
+    return on;
+}
+#endif
 static int st_put(int layer, int eid, VStage *v, const VktExpertSrc *src, int par) {
     const int H = T.c.hidden, F = T.c.inter;
     /* the slots hold form 0; with forms by layer a slot takes each layer's in turn */
@@ -1328,6 +1336,14 @@ static int st_put(int layer, int eid, VStage *v, const VktExpertSrc *src, int pa
     for (int k = 0; k < 3; k++) {
         uint8_t *rows; size_t stride; float *sc;
         int I = k < 2 ? H : F, O = k < 2 ? F : H;
+#ifdef VKT_UPLOAD_ROWS
+        const VktFmt ff = k < 2 ? fm->gu : fm->dn;
+        if (ff.kind >= VKT_SRC_GGML && upload_rows_on() &&
+            coli_vk_tensor_upload_rows(v->t[k], k < 2 ? fm->gu_fmt : fm->dn_fmt, I, O, k < 2 ? fm->gu_gs : fm->dn_gs, codes[k])) {
+            __atomic_fetch_add(&T.st_direct, 1ull, __ATOMIC_RELAXED);
+            continue;
+        }
+#endif
         if (!(T.per_layer ? coli_vk_tensor_refill_as(v->t[k], k < 2 ? fm->gu_fmt : fm->dn_fmt, I, O, k < 2 ? fm->gu_gs : fm->dn_gs,
                                                      &rows, &stride, &sc)
                           : coli_vk_tensor_refill(v->t[k], &rows, &stride, &sc))) return 0;
@@ -1401,10 +1417,14 @@ static void st_fill_group(int layer, const int *eids, const int *slots, int n, u
         if (got < 0 || got > left) got = 0;
         if (got) {
             double t0 = vkt_now_ms();
+            const unsigned long long dir0 = T.st_direct;
             #pragma omp parallel for schedule(dynamic, 1) if (T.st_par)
             for (int j = 0; j < got; j++)
                 ok[base + j] = (uint8_t)st_put(layer, eids[base + j], &T.st[slots[base + j]], &srcs[j], 0);
             ms += vkt_now_ms() - t0; T.st_put_ms += vkt_now_ms() - t0;
+            /* rows going up from the engine's slots: their copies done before the slots are given back */
+            if (T.st_direct != dir0 && !coli_vk_tensor_commit(NULL, 0))
+                for (int j = 0; j < got; j++) ok[base + j] = 0;
             for (int j = 0; j < got; j++) T.c.release(T.c.load_ctx, hs[j]);
             base += got;
             continue;
@@ -1418,8 +1438,10 @@ static void st_fill_group(int layer, const int *eids, const int *slots, int n, u
         T.st_load_ms += vkt_now_ms() - tl1;
         if (loaded) {
             double t0 = vkt_now_ms();
+            const unsigned long long dir0 = T.st_direct;
             ok[base] = (uint8_t)st_put(layer, eids[base], &T.st[slots[base]], &src, T.st_par);
             ms += vkt_now_ms() - t0; T.st_put_ms += vkt_now_ms() - t0;
+            if (T.st_direct != dir0 && !coli_vk_tensor_commit(NULL, 0)) ok[base] = 0;
             T.c.release(T.c.load_ctx, h);
         }
         base++;
@@ -3889,7 +3911,8 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
                 T.st_up_ms > 0 ? (double)T.st_bytes / T.st_up_ms / 1e6 : 0.0, T.st_rows, T.st_subs, T.pf_n, T.pf_used,
                 T.st_kept, T.st_kept_rows);
         if (T.st_load_ms + T.st_put_ms + T.st_commit_ms > 0)
-            fprintf(stderr, " (the engine's reads %.0f ms, the conversions %.0f ms, the copies %.0f ms)", T.st_load_ms, T.st_put_ms, T.st_commit_ms);
+            fprintf(stderr, " (the engine's reads %.0f ms, the conversions %.0f ms, the copies %.0f ms; %llu matrices up as they are)",
+                    T.st_load_ms, T.st_put_ms, T.st_commit_ms, T.st_direct);
         if (T.st_sums) fprintf(stderr, ", %llu steps summed on the device", T.st_sums);
         if (T.pc_experts) {
             char hc[32];
