@@ -520,6 +520,65 @@ __global__ void __launch_bounds__(256) ccg_hgemv_rows_k(const float *x, const fl
         }
     }
 }
+/* mode 0 for a prompt chunk's rows (COLI_CUDA_MLA_HGT, on): a block 8 rows by 32 outputs of a head, the head's
+ * rows of w and the rows of x in shared memory 256 columns at a time, a warp 4 rows by 8 outputs. Each output's
+ * lanes take ccg_hgemv_rows_k's columns in its order (lane, lane + 32, ...: 256 is a multiple of 32) into the
+ * same butterfly: the same bits, with w read once for 8 rows instead of once a row (a GLM-5.3 prompt chunk of
+ * 1024 rows read the 25 and 33 MB of k_b and v_b a thousand times a layer). */
+#define HGT_R 8
+#define HGT_O 32
+#define HGT_C 256
+__global__ void __launch_bounds__(256) ccg_hgemv_tile_k(const float *x, const float *w, float *y, const float *g, CcHgemv p) {
+    COLI_PDL_WAIT();
+    __shared__ float xs[HGT_R][HGT_C], ws[HGT_O][HGT_C];
+    const int h = blockIdx.z, s0 = (int)blockIdx.y * HGT_R, o0 = (int)blockIdx.x * HGT_O, tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    const int rg = (wp >> 2) * 4, og = (wp & 3) * 8;   /* the warp's 4 rows and 8 outputs */
+    const long xh = (long)p.x_off + (long)h * p.x_seg, wh = (long)p.w_off + ((long)h * p.hstride + p.hoff) * p.I;
+    float acc[4][8];
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        #pragma unroll
+        for (int o = 0; o < 8; o++) acc[r][o] = 0.f;
+    }
+    for (int c0 = 0; c0 < p.I; c0 += HGT_C) {
+        const int cn = p.I - c0 < HGT_C ? p.I - c0 : HGT_C;
+        for (int t = tid; t < HGT_R * HGT_C; t += 256) {
+            const int r = t / HGT_C, i = t - r * HGT_C, s = s0 + r;
+            xs[r][i] = s < p.S && i < cn ? x[xh + (long)s * p.x_row + c0 + i] : 0.f;
+        }
+        for (int t = tid; t < HGT_O * HGT_C; t += 256) {
+            const int o = t / HGT_C, i = t - o * HGT_C;
+            ws[o][i] = o0 + o < p.n && i < cn ? w[wh + (long)(o0 + o) * p.I + c0 + i] : 0.f;
+        }
+        __syncthreads();
+        for (int i = lane; i < cn; i += 32) {
+            float xv[4], wv[8];
+            #pragma unroll
+            for (int r = 0; r < 4; r++) xv[r] = xs[rg + r][i];
+            #pragma unroll
+            for (int o = 0; o < 8; o++) wv[o] = ws[og + o][i];
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                #pragma unroll
+                for (int o = 0; o < 8; o++) acc[r][o] += wv[o] * xv[r];
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        const int s = s0 + rg + r;
+        #pragma unroll
+        for (int o = 0; o < 8; o++) {
+            const int oo = o0 + og + o;
+            float tot = cg_warp_sum(acc[r][o]);
+            if (lane == 0 && s < p.S && oo < p.n) {
+                if (p.has_gate) tot *= 1.f / (1.f + expf(-g[p.g_off + s * p.g_row + h * p.n + oo]));
+                y[p.y_off + s * p.y_row + h * p.y_seg + oo] = tot;
+            }
+        }
+    }
+}
 __global__ void __launch_bounds__(256) ccg_hgemv_trans_k(const float *x, const float *w, float *y, CcHgemv p) {
     COLI_PDL_WAIT();
     __shared__ float xs[1024];
@@ -686,7 +745,11 @@ static int cc_mla_hgemv(CcBuf *w, CcBuf *x, CcBuf *y, CcBuf *gate, const CcHgemv
     CcCtx *c = live();
     if (!c || !p || !w || !x || !y || p->S < 1 || p->S > 65535 || p->H < 1 || p->H > 65535 || p->n < 1 || p->I < 1 ||
         (p->trans && p->n > 1024) || (p->has_gate && !gate && !p->trans)) return 0;
+    const char *te = getenv("COLI_CUDA_MLA_HGT");   /* each call: the test runs both kernels */
     if (p->trans) coli_launch(ccg_hgemv_trans_k, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(x), fp(w), fpw(y), *p);
+    else if (p->S >= HGT_R && !(te && *te == '0'))   /* a prompt chunk's rows: w read once for 8 of them */
+        coli_launch(ccg_hgemv_tile_k, dim3((unsigned)((p->n + HGT_O - 1) / HGT_O), (unsigned)((p->S + HGT_R - 1) / HGT_R), (unsigned)p->H), 256, 0,
+                    c->stream, fp(x), fp(w), fpw(y), p->has_gate ? fp(gate) : fp(x), *p);
     else {
         long rows = (long)p->H * p->n, wg = (rows + 7) / 8;
         if (wg > 4096) wg = 4096;

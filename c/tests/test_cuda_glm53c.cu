@@ -275,8 +275,11 @@ static void test_mla_rows(void) {
     T->free(pb); T->free(cb);
 }
 /* the per-head block matmuls of a float matrix, rows (the gate) and transposed */
-static void test_hgemv(int trans) {
-    const int S = 3, H = 3, n = trans ? 24 : 20, I = 128, hstride = n + 9, hoff = 5, O = (H - 1) * hstride + hoff + n + 2, woff = 6;
+static void test_hgemv_at(int trans, int S, int H, int n, int I, int gate);
+static void test_hgemv(int trans) { test_hgemv_at(trans, 3, 3, trans ? 24 : 20, 128, !trans); }
+/* rows of S at or past 8 take the tiled kernel (COLI_CUDA_MLA_HGT): the same bits as the warp an output's */
+static void test_hgemv_at(int trans, int S, int H, int n, int I, int gate) {
+    const int hstride = n + 9, hoff = 5, O = (H - 1) * hstride + hoff + n + 2, woff = 6;
     std::vector<float> W = fvec((size_t)O * I + woff, 0.1f);
     const int xin = trans ? n : I, xseg = xin + 3, xrow = H * xseg + 1, yout = trans ? I : n, yseg = yout + 2, yrow = H * yseg;
     std::vector<float> x = fvec((size_t)S * xrow + 7, 1.f), g = fvec((size_t)S * H * n, 2.f), ref((size_t)S * yrow, 0.f);
@@ -287,17 +290,31 @@ static void test_hgemv(int trans) {
             ys[i] = (float)a;
         } else for (int o = 0; o < n; o++) {
             double a = 0; for (int i = 0; i < I; i++) a += (double)W[woff + (size_t)(h * hstride + hoff + o) * I + i] * xs[i];
-            ys[o] = (float)a * sigm(g[(size_t)s * H * n + h * n + o]);
+            ys[o] = (float)a * (gate ? sigm(g[(size_t)s * H * n + h * n + o]) : 1.f);
         }
     }
     CcBuf *wb = upf(W), *xb = upf(x), *gb = upf(g), *yb = T->buf((size_t)S * yrow * 4, CC_DEV);
-    CcHgemv p = {trans, S, H, n, hstride, hoff, 7, xrow, xseg, 0, yrow, yseg, 0, H * n, !trans, I, woff};
-    const int ok = T->begin() && T->zero(yb, 0, (size_t)S * yrow) && T->mla_hgemv(wb, xb, yb, trans ? NULL : gb, &p) && T->submit(1);
+    CcHgemv p = {trans, S, H, n, hstride, hoff, 7, xrow, xseg, 0, yrow, yseg, 0, H * n, gate, I, woff};
+    const int ok = T->begin() && T->zero(yb, 0, (size_t)S * yrow) && T->mla_hgemv(wb, xb, yb, gate ? gb : NULL, &p) && T->submit(1);
     std::vector<float> y = down<float>(yb, (size_t)S * yrow);
     const double e = relmax(y.data(), ref.data(), y.size());
-    char what[120];
-    snprintf(what, sizeof what, "hgemv float trans %d: err %.2e", trans, e);
+    char what[160];
+    snprintf(what, sizeof what, "hgemv float trans %d S %d H %d n %d I %d gate %d: err %.2e", trans, S, H, n, I, gate, e);
     ck(ok && e < 2e-6, what);
+#ifdef _WIN32
+    _putenv_s("COLI_CUDA_MLA_HGT", "0");
+#else
+    setenv("COLI_CUDA_MLA_HGT", "0", 1);
+#endif
+    const int ok0 = T->begin() && T->zero(yb, 0, (size_t)S * yrow) && T->mla_hgemv(wb, xb, yb, gate ? gb : NULL, &p) && T->submit(1);
+#ifdef _WIN32
+    _putenv_s("COLI_CUDA_MLA_HGT", "");
+#else
+    unsetenv("COLI_CUDA_MLA_HGT");
+#endif
+    std::vector<float> y0 = down<float>(yb, (size_t)S * yrow);
+    snprintf(what, sizeof what, "hgemv float trans %d S %d n %d I %d: the warp an output and the default, the same bits", trans, S, n, I);
+    ck(ok0 && !memcmp(y0.data(), y.data(), y.size() * sizeof(float)), what);
     CcBuf *all[] = {wb, xb, gb, yb};
     for (CcBuf *b : all) T->free(b);
 }
@@ -429,6 +446,9 @@ int main(void) {
     test_mla_core(64, 512, 0, 20, 2100, 0, 1); test_mla_core(16, 512, 64, 17, 900, 100, 1); test_mla_core(8, 64, 0, 33, 300, 0, 0);
     test_mla_core(64, 512, 0, 16, 50, 0, 0); test_mla_core(24, 128, 16, 40, 130, 3, 1);
     test_mla_rows(); test_hgemv(0); test_hgemv(1);
+    /* a prompt chunk's rows: k_b's and v_b's shapes, a gate, columns past a tile of 256 and not of 32 */
+    test_hgemv_at(0, 33, 4, 512, 192, 0); test_hgemv_at(0, 16, 2, 256, 512, 0); test_hgemv_at(0, 20, 3, 20, 128, 1);
+    test_hgemv_at(0, 9, 5, 37, 300, 1); test_hgemv_at(1, 12, 3, 24, 128, 0);
     printf("kpool\n");
     test_kpool(3, 20, 4, 16, 2, 8, 1); test_kpool(2, 9, 1, 16, 4, 8, 1); test_kpool(4, 300, 4, 64, 4, 64, 1);
     test_kpool(1, 2, 4, 16, 2, 4, 0); test_kpool(2, 30, 16, 16, 2, 6, 1); test_kpool(2, 1000, 4, 32, 4, 128, 1);
