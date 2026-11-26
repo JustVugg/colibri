@@ -27,6 +27,7 @@
 #ifndef DEEPSEEK_V41_CUCHAIN_H
 #define DEEPSEEK_V41_CUCHAIN_H
 #include "cuda_chain.h"
+#include "xtier_pf.h"
 
 typedef struct {
     int start, n, pb, nr;
@@ -535,6 +536,7 @@ static int v41u_state_pull(V41U *ch, Model *m, int start, int E, const size_t *p
  * last layer and its FFN mix back into h and pre_mix (every row when all, else the last), the
  * host's state as the CPU would have left it. Returns the layers run (all of them), 0: not
  * taken (h and pre_mix untouched; *lost: a frame failed). */
+static XtPf g_v41_xtpf;   /* the tier's prefetch of a prompt layer beside its attention (xtier_pf.h) */
 static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, int spec, int all, int *lost) {
     *lost = 0;
     Cfg *c = &m->c;
@@ -669,7 +671,8 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
             /* a decode row: the next layer's router on this layer's FFN input too (the fetch thread's look-ahead) */
             ColiCudaTensor *gt2 = gt && la_on() && se - first == 1 && i + 1 < L ? v41u_tb(&m->L[i + 1].gate_w) : NULL;
             if (gt2 && !ch->lw_nx && !(ch->lw_nx = (float *)malloc((size_t)c->n_routed * sizeof(float)))) gt2 = NULL;
-            XT(stream_prefetch)(i, se - first);
+            if (se - first >= 16) xtpf_post(&g_v41_xtpf, i, se - first);   /* beside the attention (xtier_pf.h) */
+            else XT(stream_prefetch)(i, se - first);
             for (int c0 = first; ok && c0 < se; c0 += rows) {
                 if (coli_prompt_break()) { stopped = 1; break; }
                 const int nr = se - c0 < rows ? se - c0 : rows, pb = start + c0, lc = c0 - s0;
@@ -708,6 +711,7 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
                     PH_MARK(PH_CENQ);
                 }
             }
+            xtpf_wait(&g_v41_xtpf);   /* the prefetch done before the layer's routed experts, or a way out */
             m->t_attn += now_s() - ta;
             if (!ok || stopped) break;
             const double t1 = now_s();

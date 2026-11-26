@@ -32,6 +32,7 @@
 #ifndef GLM53_CUCHAIN_H
 #define GLM53_CUCHAIN_H
 #include "cuda_chain.h"
+#include "xtier_pf.h"
 
 #define G53U_HOST 0
 #define G53U_DEV  1
@@ -581,6 +582,7 @@ static int g53u_mla(G53U *ch, const GModel *m, const GLayer *l, int i, int n, in
  * rows (ffn_layer_ex over all of them, the same sums a row), then each chunk's branch sum and mix. outs gets
  * the streams after the last layer. L; 0 with *lost (a frame failed); -1 stopped between layers; -2 the
  * segment's memory refused (chunk by chunk instead, nothing run). */
+static XtPf g_g53_xtpf;   /* the tier's prefetch of a layer beside its attention (xtier_pf.h) */
 static int g53u_forward_lm(GModel *m, GSession *s, G53U *ch, const float *streams, float *outs, int n, int start, int rows, int *lost) {
     const double lm_t0 = now_s(), lm_a0 = m->t_attn, lm_f0 = m->t_ffn, lm_d0 = m->t_disk;   /* G53_PHASES: the prompt's parts */
     double ph_pf = 0, ph_mla = 0, ph_kda = 0, ph_dense = 0, ph_pull = 0;   /* G53_PHASES: the attention's parts */
@@ -628,7 +630,7 @@ static int g53u_forward_lm(GModel *m, GSession *s, G53U *ch, const float *stream
             const int dense = i < c->first_dense;
             ColiCudaTensor *gt = !dense && ch->rt ? ch->rt[i] : NULL;
             const double ta = now_s();
-            if (!dense) XT(stream_prefetch)(i, sn);   /* the tier loads what the layer will likely stream meanwhile */
+            if (!dense) xtpf_post(&g_g53_xtpf, i, sn);   /* the tier loads what the layer will likely stream meanwhile */
             ph_pf += now_s() - ta;
             for (int c0 = s0; c0 < se; c0 += rows) {   /* the attention, a chunk a frame */
                 const int nr = se - c0 < rows ? se - c0 : rows, pb = start + c0;
@@ -657,6 +659,11 @@ static int g53u_forward_lm(GModel *m, GSession *s, G53U *ch, const float *stream
                 }
                 ch->where = G53U_DEV;
                 ph_pull += now_s() - tp;
+            }
+            {
+                const double tw = now_s();
+                xtpf_wait(&g_g53_xtpf);   /* the prefetch done before the layer's routed experts */
+                ph_pf += now_s() - tw;
             }
             m->t_attn += now_s() - ta;
             if (dense) continue;
@@ -688,6 +695,7 @@ static int g53u_forward_lm(GModel *m, GSession *s, G53U *ch, const float *stream
                            (now_s() - lm_t0) - (m->t_attn - lm_a0) - (m->t_ffn - lm_f0));
     return L;
 lost:
+    xtpf_wait(&g_g53_xtpf);
     cc_finish();
     *lost = 1;
     return 0;
