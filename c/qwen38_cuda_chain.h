@@ -2123,10 +2123,11 @@ static int q38cc_stage_table(Q38CChain *ch, Model *m) {
      * (q38cc_stage_part). COLI_CUDA_CHAIN_STAGE_RING=0: every layer from the staging's start */
     const size_t S = ch->dm_stage_size;
     size_t pos = 0;
-    /* Q38_MISS_STAGE with a hybrid layer: the staging is the hybrid layers' missed experts', the framed
-     * layers' pooled experts read where they are */
+    /* Q38_MISS_STAGE where most layers are hybrid (a RAM cap): the staging is the hybrid layers' missed
+     * experts', the framed layers' pooled experts read where they are. Where fewer are, the framed
+     * layers stage their pools as before and the hybrid layers' misses stay the host's */
     int ms_hyb = 0;
-    if (q38cc_ms_on()) for (int i = 0; i < L; i++) ms_hyb |= ch->dm_part[i];
+    if (q38cc_ms_on()) { int nh = 0; for (int i = 0; i < L; i++) nh += ch->dm_part[i] != 0; ms_hyb = 2 * nh > L; }
     for (int i = 0; i < L; i++) {
         int h = 0; int64_t gb = 0, db = 0;
         ch->dm_fro[i] = k;
