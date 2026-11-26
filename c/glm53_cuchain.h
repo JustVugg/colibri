@@ -583,6 +583,7 @@ static int g53u_mla(G53U *ch, const GModel *m, const GLayer *l, int i, int n, in
  * segment's memory refused (chunk by chunk instead, nothing run). */
 static int g53u_forward_lm(GModel *m, GSession *s, G53U *ch, const float *streams, float *outs, int n, int start, int rows, int *lost) {
     const double lm_t0 = now_s(), lm_a0 = m->t_attn, lm_f0 = m->t_ffn, lm_d0 = m->t_disk;   /* G53_PHASES: the prompt's parts */
+    double ph_pf = 0, ph_mla = 0, ph_kda = 0, ph_dense = 0, ph_pull = 0;   /* G53_PHASES: the attention's parts */
     const Cfg *c = &m->c; const int D = c->hidden, H = c->hc_mult, HD = H * D, hr = 2 * H + H * H, L = c->n_layers, E = c->n_experts;
     int per = g53u_seg_rows(rows);
     if (per > (n + rows - 1) / rows * rows) per = (n + rows - 1) / rows * rows;
@@ -628,9 +629,11 @@ static int g53u_forward_lm(GModel *m, GSession *s, G53U *ch, const float *stream
             ColiCudaTensor *gt = !dense && ch->rt ? ch->rt[i] : NULL;
             const double ta = now_s();
             if (!dense) XT(stream_prefetch)(i, sn);   /* the tier loads what the layer will likely stream meanwhile */
+            ph_pf += now_s() - ta;
             for (int c0 = s0; c0 < se; c0 += rows) {   /* the attention, a chunk a frame */
                 const int nr = se - c0 < rows ? se - c0 : rows, pb = start + c0;
                 const size_t lc = (size_t)(c0 - s0);
+                const double tf = now_s();
                 int ok = cc_begin() && cc_copy(ch->xs, 0, ch->lw_xs, lc * HD, (size_t)nr * HD) &&
                          g53u_pre(ch, m, ch->fna[i], ch->o_hca[i], ch->o_in[i], nr) &&
                          (c->is_full[i] ? g53u_mla(ch, m, l, i, nr, pb) : g53u_kda(ch, m, l, i, nr)) &&
@@ -644,6 +647,8 @@ static int g53u_forward_lm(GModel *m, GSession *s, G53U *ch, const float *stream
                          cc_copy(ch->lw_xs, lc * HD, ch->xs, 0, (size_t)nr * HD) && cc_copy(ch->lw_hp, lc * hr, ch->hp, 0, (size_t)nr * hr) &&
                          cc_copy(ch->lw_ds, lc * D, ch->ds, 0, (size_t)nr * D);
                 if (!ok || !cc_submit(1)) goto lost;
+                const double tp = now_s();
+                if (dense) ph_dense += tp - tf; else if (c->is_full[i]) ph_mla += tp - tf; else ph_kda += tp - tf;
                 g53u_pull(ch, m, s, i, i + 1, pb, nr);   /* kvd holds this chunk's rows of the layer until the next frame */
                 if (c->is_full[i]) ch->kv_valid[i] = pb + nr;
                 if (!dense) {
@@ -651,6 +656,7 @@ static int g53u_forward_lm(GModel *m, GSession *s, G53U *ch, const float *stream
                     if (gt) memcpy(ch->lw_sc + lc * E, cc_ptr(ch->gsc), (size_t)nr * E * sizeof(float));
                 }
                 ch->where = G53U_DEV;
+                ph_pull += now_s() - tp;
             }
             m->t_attn += now_s() - ta;
             if (dense) continue;
@@ -677,7 +683,8 @@ static int g53u_forward_lm(GModel *m, GSession *s, G53U *ch, const float *stream
             memcpy(outs + (size_t)c0 * HD, cc_ptr(ch->xd), (size_t)nr * HD * sizeof(float));
         }
     }
-    if (g53p_on()) fprintf(stderr, "[glm53] prompt of %d rows layer by layer: %.2f s, attention %.2f s, routed experts %.2f s (disk waited %.2f s), the rest %.2f s\n", n, now_s() - lm_t0, m->t_attn - lm_a0, m->t_ffn - lm_f0, m->t_disk - lm_d0,
+    if (g53p_on()) fprintf(stderr, "[glm53] prompt of %d rows layer by layer: %.2f s, attention %.2f s (the tier's prefetch %.2f s, MLA frames %.2f s, KDA frames %.2f s, dense layers' frames %.2f s, pulls %.2f s), routed experts %.2f s (disk waited %.2f s), the rest %.2f s\n", n, now_s() - lm_t0, m->t_attn - lm_a0,
+                           ph_pf, ph_mla, ph_kda, ph_dense, ph_pull, m->t_ffn - lm_f0, m->t_disk - lm_d0,
                            (now_s() - lm_t0) - (m->t_attn - lm_a0) - (m->t_ffn - lm_f0));
     return L;
 lost:
