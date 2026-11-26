@@ -3792,11 +3792,12 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     const int joined = !ndev || XT(join)(dev);
     PH_MARK(PH_JOIN);
     if (ahead) {
-        const double tw = g_ph_live ? now_s() : 0;
+        const double tw = now_s();
         fa_wait();
         fa_wait_ahead(layer, chosen, want, draws);
         if (g_ph_live) g_ph_fawait += now_s() - tw;
         moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib); PH_MARK(PH_CPUEXP);
+        if (ndev && rows > 1) XT(cpu_late)((now_s() - tw) * 1e3);   /* the tier's CPU row time is these pairs' */
     }
     if (!joined) {   /* the batch failed (the tier stops): those draws here */
         moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, taken, contrib);

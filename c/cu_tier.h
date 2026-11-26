@@ -34,6 +34,7 @@ void cut_report(const char *scope, unsigned long long ram_hits, unsigned long lo
 size_t cut_expert_bytes(int hidden, int inter, VktFmt gate_up, VktFmt down);
 int  cut_step_rows(int S, int block);
 int  cut_stream_prefetch(int layer, int S);
+void cut_cpu_late(double ms);
 int  cut_devices(void);
 int  cut_layers(void);
 int  cut_ram_first(int layer, int eid);
@@ -84,6 +85,7 @@ static inline void cut_report(const char *s,unsigned long long r,unsigned long l
 static inline size_t cut_expert_bytes(int h,int i,VktFmt a,VktFmt b){(void)h;(void)i;(void)a;(void)b;return 0;}
 static inline int  cut_step_rows(int S,int b){return S<b?S:b;}
 static inline int  cut_stream_prefetch(int l,int S){(void)l;(void)S;return 0;}
+static inline void cut_cpu_late(double ms){(void)ms;}
 static inline int  cut_devices(void){return 0;}
 static inline int  cut_layers(void){return 0;}
 static inline int  cut_ram_first(int l,int e){(void)l;(void)e;return 0;}

@@ -299,6 +299,11 @@ int  vkt_step_rows(int S, int block);
  * layer's routing in the previous big step (else the history); an expert it misses
  * is streamed after the routing, one it adds costs an upload. Returns how many. */
 int  vkt_stream_prefetch(int layer, int S);
+/* an engine that computed its CPU pairs of the last big step after vkt_join (deepseek_v41's
+ * V41_FETCH_AHEAD): their milliseconds, so the CPU's row time the stream threshold takes is the
+ * pairs' and not the few microseconds between the issue and the join (which made it 0.0000 ms a
+ * row there and kept every cold expert of a prompt on the CPU) */
+void vkt_cpu_late(double ms);
 /* How many devices hold experts: 0 (the tier is off), 1, or 2 (COLI_VK_DEV2's too). */
 int  vkt_devices(void);
 /* The layers the tier serves: VktConfig.layers plus the extra layers it took (an MTP
@@ -421,6 +426,7 @@ static inline void vkt_report(const char *s,unsigned long long r,unsigned long l
 static inline size_t vkt_expert_bytes(int h,int i,VktFmt a,VktFmt b){(void)h;(void)i;(void)a;(void)b;return 0;}
 static inline int  vkt_step_rows(int S,int b){return S<b?S:b;}
 static inline int  vkt_stream_prefetch(int l,int S){(void)l;(void)S;return 0;}
+static inline void vkt_cpu_late(double ms){(void)ms;}
 static inline int  vkt_devices(void){return 0;}
 static inline int  vkt_layers(void){return 0;}
 static inline int  vkt_ram_first(int l,int e){(void)l;(void)e;return 0;}

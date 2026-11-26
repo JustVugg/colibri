@@ -221,6 +221,7 @@ static struct {
     int st_half_cap;                      /* sub-batch rows a refused scratch left (0: none refused) */
     VStage *st;
     double bw_up, cpu_row_ms;             /* measured: bytes per ms into a slot; CPU ms per (row, expert) */
+    double late_prev, late_tc; int late_pairs;   /* the last big step's join: its estimate before, its time, its CPU pairs (vkt_cpu_late) */
     int big, big_fail, big_n, big_taken, said_fwd;
     unsigned sk;                          /* sub-batches issued in this step */
     VSub hf[2];                           /* the two in flight */
@@ -1828,6 +1829,7 @@ static int join_big(const float **rows) {
         T.d2_inflight = 0;
     }
     int cpu_pairs = T.big_n - T.big_taken - hn;   /* the engine's own */
+    T.late_prev = T.cpu_row_ms; T.late_tc = tc; T.late_pairs = cpu_pairs;   /* vkt_cpu_late corrects it */
     if (cpu_pairs >= 32 && tc > 0) {
         double r = tc / cpu_pairs;
         T.cpu_row_ms = T.cpu_row_ms > 0 ? 0.8 * T.cpu_row_ms + 0.2 * r : r;
@@ -1856,6 +1858,13 @@ static int join_big(const float **rows) {
     return 1;
 }
 
+void vkt_cpu_late(double ms) {
+    if (!T.on || T.late_pairs < 32 || ms <= 0) return;
+    const double r = (T.late_tc + ms) / T.late_pairs;
+    T.cpu_row_ms = T.late_prev > 0 ? 0.8 * T.late_prev + 0.2 * r : r;
+    T.cpu_ms += ms;
+    T.late_pairs = 0;
+}
 /* layer's likely streamed experts into the free slots, while the device runs its attention */
 int vkt_stream_prefetch(int layer, int S) {
     if (!T.on || !T.st_ok || T.inflight || layer < 0 || layer >= T.main_layers || S < T.gemm_rows) return 0;
@@ -2954,9 +2963,11 @@ static int issue(int layer, const float *x, int S, int K, const int *idx, const 
     return took;
 }
 int vkt_issue(int layer, const float *x, int S, int K, const int *idx, uint8_t *taken) {
+    T.late_pairs = 0;   /* vkt_cpu_late corrects only the join of the step it follows */
     return issue(layer, x, S, K, idx, NULL, taken);
 }
 int vkt_issue_w(int layer, const float *x, int S, int K, const int *idx, const float *w, uint8_t *taken) {
+    T.late_pairs = 0;
     return issue(layer, x, S, K, idx, w, taken);
 }
 
