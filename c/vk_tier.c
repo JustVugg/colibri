@@ -235,6 +235,7 @@ static struct {
     unsigned long long st_steps, st_experts, st_rows, st_bytes, st_subs, st_sums, st_kept, st_kept_rows, pf_n, pf_used;
     double st_up_ms, st_load_ms, st_put_ms, st_commit_ms;   /* the cold experts' fill: all, the engine's reads, the conversions, the copies */
     unsigned long long st_direct;                           /* matrices up from page-locked RAM as they are (st_put) */
+    unsigned long long st_prefill;                          /* streamed experts filled beside the residents' sub-batches */
     /* pool_copy (COLI_VK_TIER_POOL_COPY): a big step's host pool experts of block types go
      * through the slots too, copied there on the device (st_copy_group) instead of read in
      * place by the GEMMs; bpool[e] marks them in the step */
@@ -1322,6 +1323,17 @@ static int st_alloc(void) {
  * (else the CPU computes it). The engine loads them on this thread, several at once
  * when it can (load_batch: its parallel reads); the conversions into the slots run in
  * parallel, each expert into its own slot. */
+/* COLI_VK_TIER_PREFILL (on, the CUDA tier: its host pool copies wait in a half's list for that half's next issue, the
+ * next sub-batch's): a step's first cold experts filled beside its residents' sub-batches */
+static int prefill_on(void) {
+#ifdef VKT_SUB_OUT
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_TIER_PREFILL"); on = !(e && *e == '0'); }
+    return on;
+#else
+    return 0;
+#endif
+}
 #ifdef VKT_SUB_OUT
 static int sub_out_on(void) {   /* COLI_VK_TIER_SUB_OUT (on): a prompt step's device rows straight into its page-locked rows */
     static int on = -1;
@@ -1756,11 +1768,34 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
         } \
         cnt_b = rows_b = nst_b = 0; cur = NULL; \
     } while (0)
+    int pre_o = 0;   /* prefill_on: where the next streamed expert without a slot is looked for */
     for (int o = 0; o < no && !T.big_fail; o++) {
         int e = order[o];
         /* An earlier group fill can have reassigned this expert to the CPU.
          * Its entry remains in order[], but has no resident device tensor. */
         if (cls[e] == BC_CPU) continue;
+        if (cls[e] == BC_DEV && !cur && T.sk > 0 && pre_o < no && prefill_on()) {
+            /* between the resident experts' sub-batches, a sub-batch in flight: the first streamed experts without a
+             * slot loaded and uploaded into the free slots now (the copy engine idle, the engine thread waiting), where
+             * their fill waited for the residents to end and then for each other; never a join for it. The same
+             * experts in the same sub-batches. */
+            int gid[64], gsl[64], gn = 0, nfree = 0, room = T.st_per < 64 ? T.st_per : 64;
+            for (int i = 0; i < T.st_n && nfree < room; i++) if (T.st[i].state == SS_FREE) gsl[nfree++] = i;
+            while (pre_o < no && gn < nfree) {
+                const int e2 = order[pre_o++];
+                if (cls[e2] == BC_STREAM && eslot[e2] < 0) gid[gn++] = e2;
+            }
+            if (gn) {
+                uint8_t gok[64], gpool[64];
+                for (int i = 0; i < gn; i++) gpool[i] = T.bpool ? T.bpool[gid[i]] : 0;
+                st_fill_group(layer, gid, gsl, gn, gok, gpool, (int)(T.sk % 2));   /* the next sub-batch's half */
+                for (int i = 0; i < gn; i++) {
+                    if (gok[i]) { eslot[gid[i]] = gsl[i]; T.st_prefill++; }
+                    else if (gpool[i]) { cls[gid[i]] = BC_DEV; T.bpool[gid[i]] = 0; }   /* not copied: read in place */
+                    else { cls[gid[i]] = BC_CPU; T.st_kept++; T.st_kept_rows += (unsigned long long)cnt[gid[i]]; }
+                }
+            }
+        }
         int sl = -1;
         if (cls[e] == BC_STREAM) {
             if (nst_b >= T.st_per) SUBMIT_CURRENT();
@@ -3942,8 +3977,9 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
                 T.st_up_ms > 0 ? (double)T.st_bytes / T.st_up_ms / 1e6 : 0.0, T.st_rows, T.st_subs, T.pf_n, T.pf_used,
                 T.st_kept, T.st_kept_rows);
         if (T.st_load_ms + T.st_put_ms + T.st_commit_ms > 0)
-            fprintf(stderr, " (the engine's reads %.0f ms, the conversions %.0f ms, the copies %.0f ms; %llu matrices up as they are)",
-                    T.st_load_ms, T.st_put_ms, T.st_commit_ms, T.st_direct);
+            fprintf(stderr, " (the engine's reads %.0f ms, the conversions %.0f ms, the copies %.0f ms; %llu matrices up as they are; "
+                            "%llu experts filled beside the residents)",
+                    T.st_load_ms, T.st_put_ms, T.st_commit_ms, T.st_direct, T.st_prefill);
         if (T.st_sums) fprintf(stderr, ", %llu steps summed on the device", T.st_sums);
         if (T.pc_experts) {
             char hc[32];
