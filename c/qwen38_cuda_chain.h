@@ -105,6 +105,7 @@ typedef struct {
     unsigned long long ms_layers, ms_experts, ms_slots, ms_left; double ms_bytes, ms_copy_ms;
     int ms_seg, *lmh_ids; size_t lmh_cap;   /* Q38_LM_HYBRID: a segment's layer staged once (ms_mark kept), its routes */
     unsigned long long lmh_layers, lmh_prompts; double lmh_route_ms, lmh_stage_ms, lmh_chunk_ms;
+    double lm_attn_ms, lm_moe_ms, lm_all_ms;   /* a layer-major prompt's first passes, its other layers' expert passes, all of it */
     /* Q38_LMH_PREFETCH (q38pf_*): the thread that reads a hybrid layer's likely misses into ms_bounce
      * during its attention; lmh_hist [L * E] the slots each missed expert had when its layer last
      * staged (lmh_hok the layers that did), pf_place, pf_lid, pf_lpl and pf_busy the stage's places */
@@ -3842,7 +3843,9 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
  * host's again) */
 static int q38cc_forward_lm(Model *m, Q38CChain *ch, const int *ids, int S, int pos_base, int nlogits,
                             float *hyper_h, int want_streams, float *logit, int rows) {
+    const double t0 = now_s();
     const int r = q38cc_forward_lm_run(m, ch, ids, S, pos_base, nlogits, hyper_h, want_streams, logit, rows);
+    ch->lm_all_ms += (now_s() - t0) * 1e3;
     q38pf_wait(ch->pf);
     if (ch->pf) ch->pf->layer = -1;
     return r;
@@ -3881,6 +3884,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
              * beside all of the first pass instead of the first chunk's attention alone (the
              * staging is free once the layer before read its weights). Each chunk takes the ops it
              * took, on the same values: the streams after the attention wait in hyper_all */
+            const double ta = now_s();
             for (int c0 = g0; c0 < g0 + gn; c0 += rows) {
                 int n = g0 + gn - c0 < rows ? g0 + gn - c0 : rows, pb = pos_base + c0;
                 if (!q38cc_frame_begin(ch)) { free(cs_all); return -1; }
@@ -3898,6 +3902,8 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 q38cc_kv_down(ch, m, i, n, pb);
                 if (c->is_attn[i]) ch->kv_valid[i] = pb + n;
             }
+            ch->lm_attn_ms += (now_s() - ta) * 1e3;
+            const double tm = now_s();
             const int hyb_i = hyb && ch->dm_part[i];   /* Q38_LM_HYBRID: its routes first, its misses staged once */
             if (hyb_i && !q38cc_lmh_routes(ch, m, l, i, g0, gn, rows)) { free(cs_all); return -1; }
             for (int c0 = g0, gs = g0, ge = g0; c0 < g0 + gn; c0 += rows) {
@@ -3942,6 +3948,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 ch->dn_where = Q38CC_DEV; ch->host_zero = 0;
             }
             if (hyb_i) q38cc_lmh_end(ch);
+            else ch->lm_moe_ms += (now_s() - tm) * 1e3;
         }
         if (q38cc_df(m)) {   /* the segment's rows into the drafter's cache */
             if (!q38cc_frame_begin(ch)) { free(cs_all); return -1; }
@@ -4664,6 +4671,9 @@ static void q38cc_report(Model *m) {
                         "staged their missed experts once a segment (Q38_LM_HYBRID=0: chunk by chunk); %.1f ms routing the chunks, "
                         "%.1f ms staging (the RAM cache and the disk, the copies), %.1f ms recording the chunks and serving the host's slots\n",
                 ch->lmh_prompts, ch->lmh_layers, ch->lmh_route_ms, ch->lmh_stage_ms, ch->lmh_chunk_ms);
+    if (ch->lm_all_ms > 0)
+        fprintf(stderr, "[chain] qwen38: layer-major prompts: %.1f ms in all, %.1f ms the layers' first passes (attention, DeltaNet), "
+                        "%.1f ms the expert passes of layers not hybrid\n", ch->lm_all_ms, ch->lm_attn_ms, ch->lm_moe_ms);
     if (ch->pf && ch->pf->posted)
         fprintf(stderr, "[chain] qwen38: Q38_LMH_PREFETCH: %llu layers' likely misses read during their attention, %llu experts "
                         "in %.1f ms (%.1f ms waited for), %llu of them staged, %llu not\n",
