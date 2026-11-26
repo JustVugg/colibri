@@ -623,6 +623,13 @@ def env_for_engine(a, arch, plan=None):
             if perf and phys and perf < phys:
                 env["OMP_NUM_THREADS"] = str(bound_team(phys, cgroup_cpu_quota(), allowed_cpu_count()))
                 env.setdefault("COLI_VK_HYBRID_SCHED", "dynamic")
+                # GLM-5.3: the team bound one a core, in order (t169-t175, the same machine, six 256-token
+                # turns): unbound 7.70-7.80 tok/s over five runs (Linux put two threads on some P-cores and
+                # left E-cores idle), OMP_PLACES=cores OMP_PROC_BIND=close 8.07-8.24 over three. libgomp's
+                # binding, Linux only (measured there).
+                if arch == "glm53" and sys.platform != "win32":
+                    env.setdefault("OMP_PLACES", "cores")
+                    env.setdefault("OMP_PROC_BIND", "close")
                 # the team as measured: omp_tune.h's probe would see the E-cores' slower region
                 # and take them out again
                 env.pop("COLI_OMP_TEAM_AUTO", None)
