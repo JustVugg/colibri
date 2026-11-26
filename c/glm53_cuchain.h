@@ -585,6 +585,7 @@ static int g53u_mla(G53U *ch, const GModel *m, const GLayer *l, int i, int n, in
 static XtPf g_g53_xtpf;   /* the tier's prefetch of a layer beside its attention (xtier_pf.h) */
 static int g53u_forward_lm(GModel *m, GSession *s, G53U *ch, const float *streams, float *outs, int n, int start, int rows, int *lost) {
     const double lm_t0 = now_s(), lm_a0 = m->t_attn, lm_f0 = m->t_ffn, lm_d0 = m->t_disk;   /* G53_PHASES: the prompt's parts */
+    const double lm_xi = m->t_xissue, lm_xc = m->t_xcpu, lm_xj = m->t_xjoin, lm_xs = m->t_xsum;
     double ph_pf = 0, ph_mla = 0, ph_kda = 0, ph_dense = 0, ph_pull = 0;   /* G53_PHASES: the attention's parts */
     const Cfg *c = &m->c; const int D = c->hidden, H = c->hc_mult, HD = H * D, hr = 2 * H + H * H, L = c->n_layers, E = c->n_experts;
     int per = g53u_seg_rows(rows);
@@ -690,8 +691,9 @@ static int g53u_forward_lm(GModel *m, GSession *s, G53U *ch, const float *stream
             memcpy(outs + (size_t)c0 * HD, cc_ptr(ch->xd), (size_t)nr * HD * sizeof(float));
         }
     }
-    if (g53p_on()) fprintf(stderr, "[glm53] prompt of %d rows layer by layer: %.2f s, attention %.2f s (the tier's prefetch %.2f s, MLA frames %.2f s, KDA frames %.2f s, dense layers' frames %.2f s, pulls %.2f s), routed experts %.2f s (disk waited %.2f s), the rest %.2f s\n", n, now_s() - lm_t0, m->t_attn - lm_a0,
+    if (g53p_on()) fprintf(stderr, "[glm53] prompt of %d rows layer by layer: %.2f s, attention %.2f s (the tier's prefetch %.2f s, MLA frames %.2f s, KDA frames %.2f s, dense layers' frames %.2f s, pulls %.2f s), routed experts %.2f s (disk waited %.2f s; issue %.2f, CPU share %.2f, join %.2f, sums %.2f), the rest %.2f s\n", n, now_s() - lm_t0, m->t_attn - lm_a0,
                            ph_pf, ph_mla, ph_kda, ph_dense, ph_pull, m->t_ffn - lm_f0, m->t_disk - lm_d0,
+                           m->t_xissue - lm_xi, m->t_xcpu - lm_xc, m->t_xjoin - lm_xj, m->t_xsum - lm_xs,
                            (now_s() - lm_t0) - (m->t_attn - lm_a0) - (m->t_ffn - lm_f0));
     return L;
 lost:

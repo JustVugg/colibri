@@ -778,6 +778,7 @@ typedef struct {
      * vuoti su Flash perche' il motore non emetteva nulla). Tempi di fase
      * cumulativi dall'avvio; il turno ne prende la differenza. */
     double t_attn, t_ffn, t_disk, t_head;
+    double t_xissue, t_xcpu, t_xjoin, t_xsum;   /* G53_PHASES: a prompt step's routed experts, issue / CPU share / join / sums */
     uint64_t forwards;
     uint8_t **ehit;                       /* [layer][expert] toccato in questo turno */
     /* torre vision: presente solo se il checkpoint la porta */
@@ -2961,8 +2962,10 @@ static void ffn_layer_vk(GModel *m, int index, const float *x, int tokens, const
         const int *ib = chosen + (size_t)t0 * K;
         const float *wb = weight + (size_t)t0 * K;
         double tp = g53p_on() && rows == 1 ? now_s() : 0;
+        double tq = g53p_on() && rows > 1 ? now_s() : 0, tq1;
         const int ndev = XT(issue)(index, xb, rows, K, ib, taken);   /* returns at once */
         if (tp) G53P_MARK(G53P_ISSUE, tp);
+        if (tq) { tq1 = now_s(); m->t_xissue += tq1 - tq; tq = tq1; }
         for (int i = 0; i < n; i++) {
             if (taken[i]) ehit_mark(m, index, ib[i]);
             want[i] = !taken[i] && wb[i] != 0.0f;    /* ffn_layer skips a zero weight too */
@@ -2977,8 +2980,10 @@ static void ffn_layer_vk(GModel *m, int index, const float *x, int tokens, const
             m->hits -= fa;   /* expert_read counted them as misses; ffn_vk_cpu's lookups found them */
         }
         if (tp) G53P_MARK(G53P_CPU, tp);
+        if (tq) { tq1 = now_s(); m->t_xcpu += tq1 - tq; tq = tq1; }
         const int joined = ndev ? XT(join)(dev) : 1;
         if (tp) G53P_MARK(G53P_JOIN, tp);
+        if (tq) { tq1 = now_s(); m->t_xjoin += tq1 - tq; tq = tq1; }
         if (!joined) {                              /* the batch failed (the tier stops): those pairs here */
             for (int i = 0; i < n; i++) want[i] = taken[i] && wb[i] != 0.0f;
             ffn_vk_cpu(m, index, xb, rows, K, ib, want, ctb, sg, su, tmp, xg, 0);
@@ -2996,6 +3001,7 @@ static void ffn_layer_vk(GModel *m, int index, const float *x, int tokens, const
             }
         }
         if (tp) G53P_MARK(G53P_SUM, tp);
+        if (tq) m->t_xsum += now_s() - tq;
     }
     free(taken); free(want); free(dev); free(ctb);
 }

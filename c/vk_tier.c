@@ -226,6 +226,8 @@ static struct {
     unsigned sk;                          /* sub-batches issued in this step */
     VSub hf[2];                           /* the two in flight */
     float *sy; size_t csy;                /* the step's device rows, S*K*hidden */
+    int *ypos; int cypos, sy_arena, apos;  /* VKT_SUB_OUT: pair i's row of sy (sub-batch order), the next free one */
+    size_t sy_pin;                         /* sy's bytes page-locked (0: none) */
     float *sy_step;                       /* the backend's whole-step rows instead (coli_vk_xb_step_begin), or NULL */
     int big_valid;                        /* the step's routed assignments (idx >= 0) */
     int *bcnt, *bofs, *blist, *bcls, cblist; /* per expert of the step: rows, first row, class; the rows grouped */
@@ -1320,6 +1322,16 @@ static int st_alloc(void) {
  * (else the CPU computes it). The engine loads them on this thread, several at once
  * when it can (load_batch: its parallel reads); the conversions into the slots run in
  * parallel, each expert into its own slot. */
+#ifdef VKT_SUB_OUT
+static int sub_out_on(void) {   /* COLI_VK_TIER_SUB_OUT (on): a prompt step's device rows straight into its page-locked rows */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_TIER_SUB_OUT"); on = !(e && *e == '0'); }
+    return on;
+}
+#define SUB_OUT(h, dst) ((void)coli_vk_xb_sub_out((h), (dst)))
+#else
+#define SUB_OUT(h, dst) ((void)0)
+#endif
 #ifdef VKT_UPLOAD_ROWS
 static int upload_rows_on(void) {   /* COLI_VK_TIER_UPLOAD_ROWS (on): a block format's rows from page-locked RAM as they are */
     static int on = -1;
@@ -1660,6 +1672,9 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
         }
     }
     if ((size_t)n * H > T.csy) {
+#ifdef VKT_SUB_OUT
+        if (T.sy_pin) { vkt_host_unpin(T.sy); T.sy_pin = 0; }
+#endif
         float *ny = realloc(T.sy, (size_t)n * H * sizeof(float));
         if (!ny) return 0;
         T.sy = ny; T.csy = (size_t)n * H;
@@ -1678,6 +1693,19 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
     }
 #endif
     float *SY = T.sy_step ? T.sy_step : T.sy;
+    T.sy_arena = 0; T.apos = 0;
+#ifdef VKT_SUB_OUT
+    /* the sub-batches' rows come down into sy one after another, in sub-batch order (pair i at its row ypos[i]), where
+     * each half's rows were copied there one by one at its join; sy page-locked once a size */
+    if (!T.sy_step && !nd2 && (ndev || nst) && sub_out_on()) {
+        if (T.cypos < n) {
+            int *np_ = realloc(T.ypos, (size_t)n * sizeof(int));
+            if (np_) { T.ypos = np_; T.cypos = n; }
+        }
+        if (T.cypos >= n && !T.sy_pin && vkt_host_pin(T.sy, T.csy * sizeof(float))) T.sy_pin = T.csy * sizeof(float);
+        T.sy_arena = T.cypos >= n && T.sy_pin >= (size_t)n * H * sizeof(float);
+    }
+#endif
     T.can_balance = 0;
     /* the order: resident experts, then the streamed ones already in a slot, then the rest */
     int *order = malloc((size_t)E * sizeof(int)), no = 0;
@@ -1712,10 +1740,12 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
     int curh = 0;
 #define SUBMIT_CURRENT() do { \
         if (cnt_b) { \
+            if (T.sy_arena && !T.big_fail) SUB_OUT(curh, SY + (size_t)T.apos * H); \
             int okk = !T.big_fail && (T.sy_step ? coli_vk_xb_sub_issue_step(curh, bex, brows, cnt_b, bidx, bw) \
                                                 : coli_vk_xb_sub_issue(curh, bex, brows, cnt_b, bx, bw)); \
             if (okk) { \
                 for (int q = 0; q < rows_b; q++) { taken[bidx[q]] = 1; T.map[bidx[q]] = bidx[q]; } \
+                if (T.sy_arena) T.apos += rows_b; \
                 total += rows_b; T.st_subs++; T.sk++; \
                 T.inflight = 1; \
             } else { \
@@ -1790,7 +1820,8 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
                 bx[rows_b + q] = x + (size_t)(i / K) * H;
                 bw[rows_b + q] = w ? w[i] : 1.0f;
                 bidx[rows_b + q] = i;
-                cur->yout[rows_b + q] = SY + (size_t)i * H;
+                if (T.sy_arena) { T.ypos[i] = T.apos + rows_b + q; cur->yout[rows_b + q] = SY + (size_t)T.ypos[i] * H; }
+                else cur->yout[rows_b + q] = SY + (size_t)i * H;
             }
             rows_b += take; cur->n = rows_b;
             if (sl >= 0) {
@@ -1880,7 +1911,7 @@ static int join_big_run(const float **rows) {
     int ok = !T.big_fail;
     const float *SY = T.sy_step ? T.sy_step : T.sy;
     for (int i = 0; i < T.big_n; i++)
-        rows[i] = !(ok && ok1 && hok) ? NULL : T.map[i] >= 0 ? SY + (size_t)i * T.c.hidden
+        rows[i] = !(ok && ok1 && hok) ? NULL : T.map[i] >= 0 ? SY + (size_t)(T.sy_arena ? T.ypos[i] : i) * T.c.hidden
                 : hn && T.hy_of[i] >= 0 ? T.hy_out + (size_t)T.hy_of[i] * T.c.hidden : NULL;
     for (int i = 0; T.st && i < T.st_n; i++) if (T.st[i].state == SS_BUSY) { T.st[i].state = SS_FREE; T.st[i].pending = 0; }
     if (!ok) {
@@ -4119,6 +4150,10 @@ void vkt_shutdown(void) {
     free(g_old_seq); g_old_seq = T.layer_seq;
     free(T.grp); free(T.map); free(T.touched); free(T.bex); free(T.brows); free(T.bfirst);
     free(T.bx); free(T.by); free(T.bw); free(T.evict); free(T.done); free(T.dfree);
+#ifdef VKT_SUB_OUT
+    if (T.sy_pin) { vkt_host_unpin(T.sy); T.sy_pin = 0; }
+#endif
+    free(T.ypos); T.ypos = NULL; T.cypos = 0;
     free(T.st); free(T.sy); free(T.bcnt); free(T.bofs); free(T.bcls); free(T.blist); free(T.pred); free(T.pred_ok);
     for (int h = 0; h < 2; h++) { free(T.hf[h].slot); free(T.hf[h].yout); }
     free(T.d2_idx); free(T.d2_y); free(T.d2_bex); free(T.d2_brows); free(T.d2_bx); free(T.d2_bw);

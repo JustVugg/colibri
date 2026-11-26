@@ -69,6 +69,10 @@ static const CuTierOps *cut_ops(void) {
 #define coli_vk_tensor_refill_as(...) (cut_ops()->tensor_refill_as(__VA_ARGS__))
 #define VKT_UPLOAD_ROWS 1   /* st_put: a block format's rows from page-locked RAM straight to the device (tensor_upload_rows) */
 #define coli_vk_tensor_upload_rows(...) (cut_ops()->tensor_upload_rows ? cut_ops()->tensor_upload_rows(__VA_ARGS__) : 0)
+#define VKT_SUB_OUT 1   /* a prompt step's device rows in sub-batch order in its page-locked output rows (xb_sub_out) */
+#define vkt_host_pin(p, n) (cut_ops()->host_pin ? cut_ops()->host_pin((p), (n)) : 0)
+#define vkt_host_unpin(p) do { if (cut_ops()->host_unpin) cut_ops()->host_unpin(p); } while (0)
+#define coli_vk_xb_sub_out(...) (cut_ops()->xb_sub_out ? cut_ops()->xb_sub_out(__VA_ARGS__) : 0)
 #define VKT_STEP_X 1   /* a big step's rows up once for its sub-batches (xb_step_x) */
 #define coli_vk_xb_step_x(...) (cut_ops()->xb_step_x ? cut_ops()->xb_step_x(__VA_ARGS__) : 0)
 #define coli_vk_tensor_copy(...) (cut_ops()->tensor_copy(__VA_ARGS__))

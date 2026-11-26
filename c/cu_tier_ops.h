@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define CU_TIER_OPS_VERSION 3
+#define CU_TIER_OPS_VERSION 4
 
 typedef struct {
     int version;                 /* CU_TIER_OPS_VERSION */
@@ -110,6 +110,11 @@ typedef struct {
      * (no host image), queued on the copy stream the next tensor_commit waits for; 0 where it cannot (a pageable source,
      * other formats: vk_tier then converts into an image as before) */
     int    (*tensor_upload_rows)(ColiVkTensor *t, int fmt, int I, int O, int gs, const uint8_t *rows);
+    /* version 4: half h's next sub-batch's output rows straight into dst (page-locked, the yout rows one after another from
+     * dst on); 0 where not, and the join copies them as before */
+    int    (*xb_sub_out)(int h, float *dst);
+    int    (*host_pin)(void *p, size_t bytes);   /* page-locked for the device's copies (cudaHostRegister); 0 on failure */
+    void   (*host_unpin)(void *p);
 } CuTierOps;
 
 /* The table. Its calls need the CUDA device open (coli_cuda_init first): available() says

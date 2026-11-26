@@ -1062,6 +1062,7 @@ static struct CuSub {
     cudaStream_t st; cudaEvent_t e0, e1, ecp; int made, ecp_set;   /* ecp: after its copies into the slots */
     size_t cap; float *dX, *dG, *dU, *dY, *dW, *hX, *hY, *hW; int *dI, *hI;   /* dI, hI: the gathered rows' tokens */
     int inflight, nrows;
+    float *out_next, *out;   /* cu_xb_sub_out: the next issue's rows straight into the caller's page-locked rows; out: this one's */
     std::vector<CuCopy> cp;
 } g_sub[2];
 static int cu_stream_on(void) {
@@ -1182,7 +1183,10 @@ static int cu_mm(float *y, const float *x, const ColiVkTensor *t, int n, cudaStr
     return cu_gemv(y, x, t, n, st);
 }
 static int cu_xb_sub_issue(int h, ColiVkExpert *const *ex, const int *rows, int count, const float *const *xrows, const float *wrows) {
-    if (h < 0 || h > 1 || !C.xb || C.inflight || g_sub[h].inflight || count < 1 || !cu_set()) return 0;
+    if (h < 0 || h > 1) return 0;
+    float *const out_next = g_sub[h].out_next;   /* cu_xb_sub_out's, for this issue only: never one after */
+    g_sub[h].out_next = NULL;
+    if (!C.xb || C.inflight || g_sub[h].inflight || count < 1 || !cu_set()) return 0;
     CuSub *b = &g_sub[h];
     int tot = 0;
     for (int c = 0; c < count; c++) tot += rows[c];
@@ -1237,11 +1241,13 @@ static int cu_xb_sub_issue(int h, ColiVkExpert *const *ex, const int *rows, int 
         if (C.act == 2) cu_act_v4_k<<<dim3((unsigned)((I + 127) / 128), (unsigned)n), 128, 0, st>>>(g, b->dW + r0, n, (int)I);
         ok = cudaPeekAtLastError() == cudaSuccess && cu_mm(b->dY + (size_t)r0 * D, g, e->d, n, st);
     }
-    ok = ok && cudaMemcpyAsync(b->hY, b->dY, (size_t)tot * D * 4, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+    b->out = out_next;
+    ok = ok && cudaMemcpyAsync(b->out ? b->out : b->hY, b->dY, (size_t)tot * D * 4, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
          cudaEventRecord(b->e1, st) == cudaSuccess;
     if (!ok) {   /* nothing to join: the caller computes these experts */
         cudaStreamSynchronize(st);
         cudaGetLastError();
+        b->out = NULL;
         return 0;
     }
     b->inflight = 1; b->nrows = tot;
@@ -1266,10 +1272,30 @@ static int cu_xb_sub_join(int h, float *const *yout, double *ms) {
         for (ColiVkTensor *x : C.pending) tensor_release(x);
         C.pending.clear();
     }
+    float *const src = b->out ? b->out : b->hY;
+    b->out = NULL;
     if (e != cudaSuccess) return 0;
-    for (int j = 0; j < b->nrows; j++) memcpy(yout[j], b->hY + (size_t)j * C.D, (size_t)C.D * 4);
+    for (int j = 0; j < b->nrows; j++)   /* rows that came down where they belong are not copied */
+        if (yout[j] != src + (size_t)j * C.D) memmove(yout[j], src + (size_t)j * C.D, (size_t)C.D * 4);
     if (ms) *ms = t;
     C.st.sub_ms += t;
+    return 1;
+}
+static int cu_host_pin(void *p, size_t bytes) {
+    if (!p || !bytes || !cu_set()) return 0;
+    if (cudaHostRegister(p, bytes, cudaHostRegisterPortable) != cudaSuccess) { cudaGetLastError(); return 0; }
+    return 1;
+}
+static void cu_host_unpin(void *p) { if (p && cu_set() && cudaHostUnregister(p) != cudaSuccess) cudaGetLastError(); }
+/* the next sub-batch issued on half h: its output rows straight into dst (page-locked; the caller's yout rows from dst on,
+ * one after another), where they were copied out of the half's own host rows at its join. 0: not (pageable memory, the
+ * half busy), and the join copies as before. The same bytes. */
+static int cu_xb_sub_out(int h, float *dst) {
+    if (h < 0 || h > 1 || !dst || g_sub[h].inflight) return 0;
+    cudaPointerAttributes pa;
+    if (cudaPointerGetAttributes(&pa, dst) != cudaSuccess) { cudaGetLastError(); return 0; }
+    if (pa.type != cudaMemoryTypeHost) return 0;
+    g_sub[h].out_next = dst;
     return 1;
 }
 static int cu_xb_sub_busy(int h) { return h >= 0 && h <= 1 && g_sub[h].inflight; }
@@ -1293,6 +1319,6 @@ static const CuTierOps g_ops = {
     cu_xb_stats,
     cu_xb_step_begin, cu_xb_step_sum, cu_xb_step_end, cu_xb_sub_fit, cu_xb_sub_reserve, cu_xb_sub_issue, cu_xb_sub_issue_step,
     cu_xb_sub_join, cu_xb_sub_busy, cu_xb_sub_copy, cu_xb_sub_copy_drop, cu_xb_issue_split,
-    cu_xb_step_x, cu_tensor_upload_rows,
+    cu_xb_step_x, cu_tensor_upload_rows, cu_xb_sub_out, cu_host_pin, cu_host_unpin,
 };
 extern "C" COLI_CUDA_DLLEXPORT const CuTierOps *coli_cuda_tier_ops(void) { return &g_ops; }
