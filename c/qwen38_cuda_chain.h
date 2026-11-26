@@ -105,6 +105,11 @@ typedef struct {
     unsigned long long ms_layers, ms_experts, ms_slots, ms_left; double ms_bytes, ms_copy_ms;
     int ms_seg, *lmh_ids; size_t lmh_cap;   /* Q38_LM_HYBRID: a segment's layer staged once (ms_mark kept), its routes */
     unsigned long long lmh_layers, lmh_prompts; double lmh_route_ms, lmh_stage_ms, lmh_chunk_ms;
+    /* Q38_LMH_PREFETCH (q38pf_*): the thread that reads a hybrid layer's likely misses into ms_bounce
+     * during its attention; lmh_hist [L * E] the slots each missed expert had when its layer last
+     * staged (lmh_hok the layers that did), pf_place, pf_lid, pf_lpl and pf_busy the stage's places */
+    struct Q38Pf *pf; int *lmh_hist; uint8_t *lmh_hok;
+    int *pf_place, *pf_lid, *pf_lpl; uint8_t *pf_busy; CcFetch *pf_fr;
     CcBuf *ps; int ps_valid;   /* a prompt-end snapshot's DeltaNet states and PLE ring, copied down by the frame (q38cc_snap_down) */
     Q38CCLane lane2; int lane_cur, lane_rows;  /* a prompt chunk's other lane (q38cc_chunk_lanes), the lane whose buffers are in, the rows its host arrays hold */
     unsigned long long lane_chunks;
@@ -2668,6 +2673,149 @@ static int q38cc_ms_copy(const Slot *s, char *dst, size_t pg, const int64_t eb[3
     }
     return 1;
 }
+/* layer i's staging geometry: its places (0 none), an expert's stride, the gate's padded bytes and
+ * an expert's span in it, the three matrices' bytes */
+static int q38cc_ms_geom(Q38CChain *ch, Model *m, int i, size_t *st, size_t *pg, size_t *span, int64_t eb[3]) {
+    int64_t gb = 0, db = 0;
+    size_t s = 0;
+    int cap = 0;
+    if (q38cc_pool_types(m, i, &gb, &db)) { s = q38cc_lstride(ch, i); cap = s ? (int)(ch->dm_stage_size / s) : 0; }
+    if (cap > m->c.experts) cap = m->c.experts;
+    *st = s; *pg = Q38CC_PAD(gb); *span = 2 * *pg + (size_t)db; eb[0] = gb; eb[1] = gb; eb[2] = db;
+    return cap;
+}
+/* n experts of layer i (ids) through the RAM cache into ms_bounce, expert j at place[j] (j when
+ * place is NULL), in waves of the cache's slots, each copied before the next recycles them: 1, 0
+ * where they are not in the file's block rows */
+static int q38cc_ms_fill(Q38CChain *ch, Model *m, int i, const int *ids, const int *place, int n, Slot **sl) {
+    size_t st, pg, span;
+    int64_t eb[3];
+    if (q38cc_ms_geom(ch, m, i, &st, &pg, &span, eb) < 1) return 0;
+    char *bh = (char *)cc_ptr(ch->ms_bounce);
+    const int wcap = m->cache[i].cap < 1 ? 1 : m->cache[i].cap;
+    for (int j0 = 0; j0 < n; j0 += wcap) {
+        const int nw = n - j0 < wcap ? n - j0 : wcap;
+        if (nw >= 2 && q38_expert_get_batch(m, i, ids + j0, nw, sl + j0)) {
+            int bad = 0;
+            #pragma omp parallel for schedule(dynamic, 1) reduction(|:bad)
+            for (int j = j0; j < j0 + nw; j++) bad |= !q38cc_ms_copy(sl[j], bh + (size_t)(place ? place[j] : j) * st, pg, eb);
+            if (bad) return 0;
+        } else
+            for (int j = j0; j < j0 + nw; j++)
+                if (!q38cc_ms_copy(q38_expert_get(m, i, ids[j]), bh + (size_t)(place ? place[j] : j) * st, pg, eb)) return 0;
+    }
+    return 1;
+}
+/* Q38_LMH_PREFETCH (on): a layer-major segment's hybrid layer, the experts its stage will likely take
+ * read through the RAM cache into ms_bounce by a thread while the card runs the layer's attention and
+ * routes, where the stage read them after the routes with the card idle: those neither the card nor
+ * the host pool holds that had Q38_MISS_STAGE_MIN slots or more when the layer last staged, the most
+ * routed first, as many as the staging holds (before the layer ever staged: all of them, where they
+ * fit). The stage keeps the routes' own choice (q38cc_ms_load's), the prefetched in their places and
+ * the rest read then, and only the places it chose go over the bus: the same experts and the same
+ * bits. Q38_LMH_PREFETCH=0: the stage reads them all. */
+static int q38pf_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_LMH_PREFETCH"); on = !(e && *e == '0'); }
+    return on;
+}
+typedef struct Q38Pf {
+    pthread_t th; pthread_mutex_t mx; pthread_cond_t cv;
+    Q38CChain *ch; Model *m; int quit, busy, layer, n, ok;
+    int *ids, *at; Slot **sl;   /* [E]: the prefetched by place, an expert's place (-1 none), the RAM cache's slots */
+    unsigned long long posted, read, used, waste; double read_ms, wait_ms;
+} Q38Pf;
+static void *q38pf_main(void *p) {
+    Q38Pf *pf = (Q38Pf *)p;
+    pthread_mutex_lock(&pf->mx);
+    for (;;) {
+        while (!pf->busy && !pf->quit) pthread_cond_wait(&pf->cv, &pf->mx);
+        if (pf->quit) break;
+        const int layer = pf->layer, n = pf->n;
+        pthread_mutex_unlock(&pf->mx);
+        const double t0 = now_s();
+        const int ok = q38cc_ms_fill(pf->ch, pf->m, layer, pf->ids, NULL, n, pf->sl);
+        const double dt = (now_s() - t0) * 1e3;
+        pthread_mutex_lock(&pf->mx);
+        pf->ok = ok; pf->read += (unsigned long long)n; pf->read_ms += dt; pf->busy = 0;
+        pthread_cond_broadcast(&pf->cv);
+    }
+    pthread_mutex_unlock(&pf->mx);
+    return NULL;
+}
+static void q38pf_wait(Q38Pf *pf) {   /* the thread's reads done (before anything else touches the RAM cache or ms_bounce) */
+    if (!pf) return;
+    pthread_mutex_lock(&pf->mx);
+    if (pf->busy) {
+        const double t0 = now_s();
+        while (pf->busy) pthread_cond_wait(&pf->cv, &pf->mx);
+        pf->wait_ms += (now_s() - t0) * 1e3;
+    }
+    pthread_mutex_unlock(&pf->mx);
+}
+static Q38Pf *q38pf_of(Q38CChain *ch, Model *m) {
+    if (ch->pf) return ch->pf;
+    const int E = m->c.experts, L = m->c.layers;
+    Q38Pf *pf = (Q38Pf *)calloc(1, sizeof *pf);
+    if (!pf) return NULL;
+    pf->ids = (int *)malloc((size_t)E * sizeof(int)); pf->at = (int *)malloc((size_t)E * sizeof(int));
+    pf->sl = (Slot **)malloc((size_t)E * sizeof(Slot *));
+    if (!ch->lmh_hist) ch->lmh_hist = (int *)calloc((size_t)L * E, sizeof(int));
+    if (!ch->lmh_hok) ch->lmh_hok = (uint8_t *)calloc((size_t)L, 1);
+    if (!ch->pf_place) ch->pf_place = (int *)malloc((size_t)E * sizeof(int));
+    if (!ch->pf_lid) ch->pf_lid = (int *)malloc((size_t)E * sizeof(int));
+    if (!ch->pf_lpl) ch->pf_lpl = (int *)malloc((size_t)E * sizeof(int));
+    if (!ch->pf_busy) ch->pf_busy = (uint8_t *)malloc((size_t)E);
+    if (!ch->pf_fr) ch->pf_fr = (CcFetch *)malloc((size_t)E * sizeof(CcFetch));
+    if (!pf->ids || !pf->at || !pf->sl || !ch->lmh_hist || !ch->lmh_hok || !ch->pf_place || !ch->pf_lid || !ch->pf_lpl ||
+        !ch->pf_busy || !ch->pf_fr) {
+        free(pf->ids); free(pf->at); free(pf->sl); free(pf); return NULL;
+    }
+    pf->ch = ch; pf->m = m; pf->layer = -1;
+    pthread_mutex_init(&pf->mx, NULL); pthread_cond_init(&pf->cv, NULL);
+    if (pthread_create(&pf->th, NULL, q38pf_main, pf)) { free(pf->ids); free(pf->at); free(pf->sl); free(pf); return NULL; }
+    ch->pf = pf;
+    fprintf(stderr, "[chain] qwen38: a hybrid layer's likely misses read during its attention (Q38_LMH_PREFETCH=0 off)\n");
+    return pf;
+}
+/* layer i of a layer-major segment, before its attention: its likely misses to the thread */
+static void q38pf_post(Q38CChain *ch, Model *m, int i) {
+    if (!q38pf_on() || ch->ms_bad || !ch->ms_bounce) return;
+    Q38Pf *pf = q38pf_of(ch, m);
+    if (!pf) return;
+    q38pf_wait(pf);
+    pf->layer = -1;
+    size_t st, pg, span;
+    int64_t eb[3];
+    const int E = m->c.experts, cap = q38cc_ms_geom(ch, m, i, &st, &pg, &span, eb), need = q38cc_ms_min();
+    if (cap < 1) return;
+    const uint8_t *res = ch->dm_res + (size_t)i * E;
+    const int *h = ch->lmh_hist + (size_t)i * E;
+    int *ids = pf->ids, n = 0;
+    if (ch->lmh_hok[i]) {
+        for (int e = 0; e < E; e++) if (!res[e] && h[e] >= need) ids[n++] = e;
+        if (n > cap) {   /* the most routed first, as q38cc_ms_load */
+            for (int q = 0; q < cap; q++) {
+                int best = q;
+                for (int r = q + 1; r < n; r++)
+                    if (h[ids[r]] > h[ids[best]] || (h[ids[r]] == h[ids[best]] && ids[r] < ids[best])) best = r;
+                int t = ids[q]; ids[q] = ids[best]; ids[best] = t;
+            }
+            n = cap;
+        }
+    } else {
+        for (int e = 0; e < E; e++) if (!res[e]) ids[n++] = e;
+        if (n > cap) n = 0;
+    }
+    if (!n) return;
+    for (int e = 0; e < E; e++) pf->at[e] = -1;
+    for (int k = 0; k < n; k++) pf->at[ids[k]] = k;
+    q38la_idle(ch->la);
+    pthread_mutex_lock(&pf->mx);
+    pf->layer = i; pf->n = n; pf->ok = 0; pf->busy = 1; pf->posted++;
+    pthread_cond_signal(&pf->cv);
+    pthread_mutex_unlock(&pf->mx);
+}
 /* layer i's nc candidates (ms_cand, their slots counted in ms_cnt, which it zeroes): those with
  * Q38_MISS_STAGE_MIN slots or more, the most routed first, as many as the staging holds, over the
  * bus into it, their entries in ms_img and ms_mark set (ms_n the experts, 0 none) */
@@ -2675,6 +2823,7 @@ static int q38cc_ms_load(Q38CChain *ch, Model *m, int i, int nc) {
     Cfg *c = &m->c; int E = c->experts;
     int *cnt = ch->ms_cnt, *cand = ch->ms_cand;
     ch->ms_n = 0;
+    q38pf_wait(ch->pf);   /* its reads in the RAM cache and ms_bounce done */
     int64_t gb = 0, db = 0;
     size_t st = 0;
     int cap = 0;
@@ -2705,6 +2854,47 @@ static int q38cc_ms_load(Q38CChain *ch, Model *m, int i, int nc) {
     CcExpert *img = (CcExpert *)cc_ptr(ch->ms_img);
     Slot **sl = (Slot **)ch->ms_slot;
     const int wcap = m->cache[i].cap < 1 ? 1 : m->cache[i].cap;
+    Q38Pf *pf = ch->pf;
+    if (pf && pf->layer == i && pf->ok && pf->n > 0 && pf->n <= cap) {   /* Q38_LMH_PREFETCH: the chosen in their places */
+        int *place = ch->pf_place, *lid = ch->pf_lid, *lpl = ch->pf_lpl, nl = 0;
+        uint8_t *busy = ch->pf_busy;
+        memset(busy, 0, (size_t)cap);
+        for (int j = 0; j < h; j++) {
+            const int p = pf->at[cand[j]];
+            if (p >= 0 && p < pf->n) { place[j] = p; busy[p] = 1; } else { lid[nl] = cand[j]; lpl[nl++] = j; }
+        }
+        pf->used += (unsigned long long)(h - nl); pf->waste += (unsigned long long)(pf->n - (h - nl));
+        for (int k = 0, fp = 0; k < nl; k++) {   /* the rest at the free places, read now */
+            while (busy[fp]) fp++;
+            place[lpl[k]] = fp; busy[fp] = 1; lpl[k] = fp;
+        }
+        pf->layer = -1;
+        if (nl && !q38cc_ms_fill(ch, m, i, lid, lpl, nl, sl)) {
+            fprintf(stderr, "[chain] qwen38: layer %d's missed experts are not in the file's block rows\n", i);
+            return 0;
+        }
+        CcFetch *fr = ch->pf_fr;
+        int nr = 0;
+        for (int p = 0; p < cap;) {   /* the chosen places over the bus, a run at a time */
+            if (!busy[p]) { p++; continue; }
+            const int a = p;
+            while (p < cap && busy[p]) p++;
+            fr[nr].src = bh + (size_t)a * st; fr[nr].dst = (size_t)a * st; fr[nr].bytes = (size_t)(p - a - 1) * st + span; nr++;
+        }
+        if (nr && !cc_fetch(ch->dm_stage, fr, nr)) return 0;
+        memset(img, 0, (size_t)E * sizeof *img);
+        for (int j = 0; j < h; j++) {
+            const char *g = dbase + (size_t)place[j] * st;
+            CcExpert *x = &img[cand[j]];
+            x->g = g; x->u = g + pg; x->d = g + 2 * pg;
+            ch->ms_mark[cand[j]] = 1;
+        }
+        __sync_synchronize();   /* the entries (mapped memory) before the card's copy of them */
+        ch->ms_n = h; ch->ms_layers++; ch->ms_experts += (unsigned long long)h;
+        ch->ms_bytes += (double)h * (double)st; ch->ms_copy_ms += (now_s() - t0) * 1e3;
+        return 1;
+    }
+    if (pf) pf->layer = -1;
     for (int j0 = 0; j0 < h; j0 += wcap) {   /* waves of the RAM cache's slots, each copied before the next recycles them */
         const int nw = h - j0 < wcap ? h - j0 : wcap;
         if (nw >= 2 && q38_expert_get_batch(m, i, cand + j0, nw, sl + j0)) {
@@ -2764,6 +2954,12 @@ static int q38cc_lmh_stage(Q38CChain *ch, Model *m, int i, int nr, const int *id
     for (int a = 0; a < nr * K; a++) {
         const int e = ids[a];
         if (e >= 0 && e < E && !res[e] && cnt[e]++ == 0) cand[nc++] = e;
+    }
+    if (ch->lmh_hist) {   /* Q38_LMH_PREFETCH's guess for the layer's next stage */
+        int *hh = ch->lmh_hist + (size_t)i * E;
+        memset(hh, 0, (size_t)E * sizeof(int));
+        for (int q = 0; q < nc; q++) hh[cand[q]] = cnt[cand[q]];
+        ch->lmh_hok[i] = 1;
     }
     if (!q38cc_ms_load(ch, m, i, nc)) return 0;
     if (ch->ms_n) ch->lmh_layers++;
@@ -3640,8 +3836,19 @@ static int q38cc_lmh_chunk(Q38CChain *ch, Model *m, Layer *l, int i, int n) {
     ch->lmh_chunk_ms += (now_s() - t0) * 1e3;   /* recorded and the host's share served (the frame runs on after) */
     return ok;
 }
+static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, int pos_base, int nlogits,
+                                float *hyper_h, int want_streams, float *logit, int rows);
+/* q38cc_forward_lm_run, Q38_LMH_PREFETCH's thread idle after it however it ended (the RAM cache is the
+ * host's again) */
 static int q38cc_forward_lm(Model *m, Q38CChain *ch, const int *ids, int S, int pos_base, int nlogits,
                             float *hyper_h, int want_streams, float *logit, int rows) {
+    const int r = q38cc_forward_lm_run(m, ch, ids, S, pos_base, nlogits, hyper_h, want_streams, logit, rows);
+    q38pf_wait(ch->pf);
+    if (ch->pf) ch->pf->layer = -1;
+    return r;
+}
+static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, int pos_base, int nlogits,
+                                float *hyper_h, int want_streams, float *logit, int rows) {
     Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, L = c->layers, E = c->experts, V = c->vocab, K = c->topk;
     int half = c->rotary_dim / 2;
     ch->hyp = NULL; ch->hoff = 0;
@@ -3668,6 +3875,7 @@ static int q38cc_forward_lm(Model *m, Q38CChain *ch, const int *ids, int S, int 
              * declines the step and q38_serve_prefill puts back the state it copied */
             if (coli_prompt_break()) { cc_finish(); free(cs_all); return 2; }
             Layer *l = &m->L[i];
+            if (hyb && ch->dm_part[i]) q38pf_post(ch, m, i);   /* Q38_LMH_PREFETCH: its likely misses read meanwhile */
             /* the layer's attention (or DeltaNet) for every chunk first, then its experts for every
              * chunk: a chunk's experts read only its own rows, and the layer's copy over the bus runs
              * beside all of the first pass instead of the first chunk's attention alone (the
@@ -4456,6 +4664,10 @@ static void q38cc_report(Model *m) {
                         "staged their missed experts once a segment (Q38_LM_HYBRID=0: chunk by chunk); %.1f ms routing the chunks, "
                         "%.1f ms staging (the RAM cache and the disk, the copies), %.1f ms recording the chunks and serving the host's slots\n",
                 ch->lmh_prompts, ch->lmh_layers, ch->lmh_route_ms, ch->lmh_stage_ms, ch->lmh_chunk_ms);
+    if (ch->pf && ch->pf->posted)
+        fprintf(stderr, "[chain] qwen38: Q38_LMH_PREFETCH: %llu layers' likely misses read during their attention, %llu experts "
+                        "in %.1f ms (%.1f ms waited for), %llu of them staged, %llu not\n",
+                ch->pf->posted, ch->pf->read, ch->pf->read_ms, ch->pf->wait_ms, ch->pf->used, ch->pf->waste);
     if (ch->dm_skip)
         fprintf(stderr, "[chain] qwen38: %llu hybrid layer steps without a slot of the host's: the device went on without its word "
                         "(COLI_CUDA_CHAIN_HOST_SKIP=0: it waits)\n", ch->dm_skip);
