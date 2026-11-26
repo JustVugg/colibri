@@ -372,51 +372,28 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
             tp[tid] = t;
         }
         __syncthreads();
-        for (int g0 = warp; g0 < cnt; g0 += 32) {   /* a warp four positions (g0, +8, +16, +24): each query value read once for them */
-            int tq[4], lo[4], ro[4];
+        for (int j = warp; j < cnt; j += 8) {   /* a warp a position: its latent once, every head's dot */
+            const int t = tp[j];
+            float a[HG];
             #pragma unroll
-            for (int q = 0; q < 4; q++) {
-                const int j = g0 + 8 * q;
-                tq[q] = j < cnt ? tp[j] : -1;
-                const int t = tq[q] >= 0 ? tq[q] : 0;
-                lo[q] = p.lat_off + t * p.lat_row; ro[q] = p.rope_off + t * p.rope_row;
-            }
-            float a[4][HG];
-            #pragma unroll
-            for (int q = 0; q < 4; q++) {
-                #pragma unroll
-                for (int h = 0; h < HG; h++) a[q][h] = 0.f;
-            }
-            for (int i = lane; i < K; i += 32) {   /* each (position, head)'s dot: the lane's columns in order, as before */
-                float v[4];
-                #pragma unroll
-                for (int q = 0; q < 4; q++) v[q] = tq[q] >= 0 ? lc[lo[q] + i] : 0.f;
-                #pragma unroll
-                for (int h = 0; h < HG; h++) {
-                    const float qv = qs[h * K + i];
+            for (int h = 0; h < HG; h++) a[h] = 0.f;
+            if (t >= 0) {
+                const int lo = p.lat_off + t * p.lat_row, ro = p.rope_off + t * p.rope_row;
+                for (int i = lane; i < K; i += 32) {
+                    const float v = lc[lo + i];
                     #pragma unroll
-                    for (int q = 0; q < 4; q++) a[q][h] += qv * v[q];
+                    for (int h = 0; h < HG; h++) a[h] += qs[h * K + i] * v;
                 }
-            }
-            for (int i = lane; i < R; i += 32) {
-                float v[4];
-                #pragma unroll
-                for (int q = 0; q < 4; q++) v[q] = tq[q] >= 0 ? rc[ro[q] + i] : 0.f;
-                #pragma unroll
-                for (int h = 0; h < HG; h++) {
-                    const float qv = qrs[h * R + i];
+                for (int i = lane; i < R; i += 32) {
+                    const float v = rc[ro + i];
                     #pragma unroll
-                    for (int q = 0; q < 4; q++) a[q][h] += qv * v[q];
+                    for (int h = 0; h < HG; h++) a[h] += qrs[h * R + i] * v;
                 }
             }
             #pragma unroll
-            for (int q = 0; q < 4; q++) {
-                const int j = g0 + 8 * q;
-                #pragma unroll
-                for (int h = 0; h < HG; h++) {
-                    const float tot = cg_warp_sum(a[q][h]);
-                    if (lane == 0 && j < cnt) sc[h * 64 + j] = tq[q] >= 0 ? tot * p.scale : -3.0e38f;
-                }
+            for (int h = 0; h < HG; h++) {
+                const float tot = cg_warp_sum(a[h]);
+                if (lane == 0) sc[h * 64 + j] = t >= 0 ? tot * p.scale : -3.0e38f;
             }
         }
         __syncthreads();
@@ -740,8 +717,7 @@ static int cc_mla_core(CcBuf *qabs, CcBuf *qr, CcBuf *lat, CcBuf *rope, CcBuf *s
     /* a prompt chunk's rows' heads in groups (ccg_mla_core_hg_k): 16 or 8 of them where H divides and their queries
      * fit; fewer than 16 rows (a decode step, a verify) keep a block a head, which spreads them over the device */
     const size_t s16 = (size_t)(16 * (p->K + p->R) + 2 * 16 * 64) * sizeof(float), s8 = (size_t)(8 * (p->K + p->R) + 2 * 8 * 64) * sizeof(float);
-    const int want8 = hge && atoi(hge) == 8;   /* COLI_CUDA_MLA_HG=8: groups of 8 (two blocks a multiprocessor where 16's registers fit one) */
-    const int HG = !hg_on || p->S < 16 ? 0 : !want8 && p->H % 16 == 0 && s16 <= 48 * 1024 ? 16 : p->H % 8 == 0 && s8 <= 48 * 1024 ? 8 : 0;
+    const int HG = !hg_on || p->S < 16 ? 0 : p->H % 16 == 0 && s16 <= 48 * 1024 ? 16 : p->H % 8 == 0 && s8 <= 48 * 1024 ? 8 : 0;
     const float *q2 = p->R > 0 ? fp(qr) : fp(qabs), *r2 = p->R > 0 ? fp(rope) : fp(lat);
     const int *sl = b.sel_row > 0 ? (const int *)fp(sel) : (const int *)nullptr;
     if (HG == 16) coli_launch(ccg_mla_core_hg_k<16>, dim3((unsigned)(p->H / 16), (unsigned)p->S), 256, s16, c->stream, fp(qabs), q2, fp(lat), r2, sl, fpw(clat), b);
