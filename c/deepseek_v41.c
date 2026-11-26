@@ -3290,12 +3290,21 @@ static double g_ph[PH_N], g_ph_note, g_ph_slots, g_ph_fawait, g_ph_pairs, g_ph_l
 static unsigned long long g_ph_nnote, g_ph_nilv;   /* inside "cpu experts": the tier's notes, the cache's
                                                                               * lookups, the fetch thread's wait, the pairs' kernel */
 static int g_ph_on = -1, g_ph_live;   /* live: this forward is a decode step's (one row) */
+static double g_php[PH_N]; static int g_php_live;   /* the same marks over a prompt's forward, in seconds (ph_prompt_report) */
 static inline int ph_on(void) {
     if (g_ph_on < 0) { const char *e = getenv("V41_PHASES"); g_ph_on = e && *e == '1'; }
     return g_ph_on;
 }
-#define PH_START double ph_t0_ = g_ph_live ? now_s() : 0
-#define PH_MARK(i) do { if (g_ph_live) { const double t_ = now_s(); g_ph[i] += t_ - ph_t0_; ph_t0_ = t_; } } while (0)
+#define PH_START double ph_t0_ = g_ph_live || g_php_live ? now_s() : 0
+#define PH_MARK(i) do { if (g_ph_live || g_php_live) { const double t_ = now_s(); \
+                            if (g_ph_live) g_ph[i] += t_ - ph_t0_; else g_php[i] += t_ - ph_t0_; ph_t0_ = t_; } } while (0)
+static void ph_prompt_report(int n) {   /* V41_PHASES=1: a prompt's forward by phase, once it is done */
+    if (!g_php_live) return;
+    fprintf(stderr, "[deepseek_v41] prompt of %d rows by phase (s):", n);
+    for (int i = 0; i < PH_N; i++) if (g_php[i] >= 0.005) fprintf(stderr, " %s %.2f", g_ph_name[i], g_php[i]);
+    fprintf(stderr, "\n");
+    memset(g_php, 0, sizeof g_php);
+}
 static void ph_report(int tokens) {
     if (ph_on() <= 0 || tokens < 1) return;
     double total = 0; for (int i = 0; i < PH_N; i++) total += g_ph[i];
@@ -5324,6 +5333,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
     const int n_all = n, start_all = start_pos;   /* the prompt's rows, whatever the tail does */
     int tail_after = -1, tail = v41_prefill_tail(c, n, spec_batch, keep_rows, &tail_after);
     g_ph_live = n == 1 && ph_on() > 0;
+    g_php_live = n > 1 && ph_on() > 0;
     /* The index-key schedule for a batched step: which layer publishes at each of its
      * sub-steps. It has to be known before the layers run, because a layer that comes
      * later in the stack still publishes before this layer's later rows read. */
@@ -5566,6 +5576,8 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
     m->last_rows = n;
     m->last_from = start_all;
     m->forwards++;
+    ph_prompt_report(n_all);
+    g_php_live = 0;
     free(collapsed); free(comb); free(post); free(pre);
     free(residual); free(branch_out); free(branch_in); free(pre_mix); free(h);
 }
