@@ -231,7 +231,7 @@ static struct {
     int *bcnt, *bofs, *blist, *bcls, cblist; /* per expert of the step: rows, first row, class; the rows grouped */
     uint32_t *pred; uint8_t *pred_ok;     /* per layer: the last big step's rows per expert */
     unsigned long long st_steps, st_experts, st_rows, st_bytes, st_subs, st_sums, st_kept, st_kept_rows, pf_n, pf_used;
-    double st_up_ms;
+    double st_up_ms, st_load_ms, st_put_ms, st_commit_ms;   /* the cold experts' fill: all, the engine's reads, the conversions, the copies */
     /* pool_copy (COLI_VK_TIER_POOL_COPY): a big step's host pool experts of block types go
      * through the slots too, copied there on the device (st_copy_group) instead of read in
      * place by the GEMMs; bpool[e] marks them in the step */
@@ -1394,15 +1394,17 @@ static void st_fill_group(int layer, const int *eids, const int *slots, int n, u
      * A partial batch is capacity, not a reason to serialize all remaining reads. */
     for (int base = 0; base < n;) {
         int left = n - base;
+        const double tl = vkt_now_ms();
         int got = T.c.load_batch && left >= 2
                 ? T.c.load_batch(T.c.load_ctx, layer, eids + base, left, srcs, hs) : 0;
+        T.st_load_ms += vkt_now_ms() - tl;
         if (got < 0 || got > left) got = 0;
         if (got) {
             double t0 = vkt_now_ms();
             #pragma omp parallel for schedule(dynamic, 1) if (T.st_par)
             for (int j = 0; j < got; j++)
                 ok[base + j] = (uint8_t)st_put(layer, eids[base + j], &T.st[slots[base + j]], &srcs[j], 0);
-            ms += vkt_now_ms() - t0;
+            ms += vkt_now_ms() - t0; T.st_put_ms += vkt_now_ms() - t0;
             for (int j = 0; j < got; j++) T.c.release(T.c.load_ctx, hs[j]);
             base += got;
             continue;
@@ -1411,10 +1413,13 @@ static void st_fill_group(int layer, const int *eids, const int *slots, int n, u
          * still convert in parallel (COLI_VK_TIER_STREAM_PAR=0 keeps one thread). */
         void *h = NULL; VktExpertSrc src;
         ok[base] = 0;
-        if (T.c.load(T.c.load_ctx, layer, eids[base], &src, &h)) {
+        const double tl1 = vkt_now_ms();
+        const int loaded = T.c.load(T.c.load_ctx, layer, eids[base], &src, &h);
+        T.st_load_ms += vkt_now_ms() - tl1;
+        if (loaded) {
             double t0 = vkt_now_ms();
             ok[base] = (uint8_t)st_put(layer, eids[base], &T.st[slots[base]], &src, T.st_par);
-            ms += vkt_now_ms() - t0;
+            ms += vkt_now_ms() - t0; T.st_put_ms += vkt_now_ms() - t0;
             T.c.release(T.c.load_ctx, h);
         }
         base++;
@@ -1428,6 +1433,7 @@ static void st_fill_group(int layer, const int *eids, const int *slots, int n, u
     for (int i = 0; i < n; i++) if (ok[i])
         for (int k = 0; k < 3; k++) tensors[nt++] = T.st[slots[i]].t[k];
     if (nt && !coli_vk_tensor_commit(tensors, nt)) memset(ok, 0, (size_t)n);
+    T.st_commit_ms += vkt_now_ms() - t0;
     int done = 0;
     for (int i = 0; i < n; i++) {
         VStage *v = &T.st[slots[i]];
@@ -3868,6 +3874,8 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
                 T.st_steps, T.st_experts, human((double)T.st_bytes, hs, sizeof hs),
                 T.st_up_ms > 0 ? (double)T.st_bytes / T.st_up_ms / 1e6 : 0.0, T.st_rows, T.st_subs, T.pf_n, T.pf_used,
                 T.st_kept, T.st_kept_rows);
+        if (T.st_load_ms + T.st_put_ms + T.st_commit_ms > 0)
+            fprintf(stderr, " (the engine's reads %.0f ms, the conversions %.0f ms, the copies %.0f ms)", T.st_load_ms, T.st_put_ms, T.st_commit_ms);
         if (T.st_sums) fprintf(stderr, ", %llu steps summed on the device", T.st_sums);
         if (T.pc_experts) {
             char hc[32];
