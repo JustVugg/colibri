@@ -296,14 +296,49 @@ static size_t cu_tensor_alloc_bytes(int fmt, int I, int O, int gs, size_t *scale
     return (size_t)cu_row_words(fmt, I) * 4 * (size_t)O;
 }
 
+/* A device pool tensor's host images come from page-locked memory (COLI_CUDA_TIER_STAGE_MB, 512;
+ * 0 off), taken in order and given back when the images that hold it are committed: its copies go
+ * to the device at the bus's speed, where a calloc'd image's went through the driver's own staging
+ * (an RTX PRO 4000 on PCIe 4.0 x8: 1.8 to 4.5 GB/s for a prompt's cold experts), after the page
+ * faults of fresh pages. An image that does not fit is calloc'd as before; the same bytes either way. */
+static struct {
+    std::mutex mx; uint8_t *base; size_t cap, off; long live; int tried;
+    unsigned long long taken, missed;
+} g_stg;
+static uint8_t *stg_take(size_t n) {
+    std::lock_guard<std::mutex> lk(g_stg.mx);
+    if (!g_stg.tried) {
+        g_stg.tried = 1;
+        const char *e = getenv("COLI_CUDA_TIER_STAGE_MB");
+        const long mb = e && *e ? atol(e) : 512;
+        void *p = NULL;
+        if (mb > 0 && cudaHostAlloc(&p, (size_t)mb << 20, cudaHostAllocPortable) == cudaSuccess) {
+            g_stg.base = (uint8_t *)p; g_stg.cap = (size_t)mb << 20;
+        } else if (mb > 0) cudaGetLastError();
+    }
+    const size_t a = (g_stg.off + 4095) & ~(size_t)4095;
+    if (!g_stg.base || a > g_stg.cap || n > g_stg.cap - a) { g_stg.missed++; return NULL; }
+    g_stg.off = a + n; g_stg.live++; g_stg.taken++;
+    return g_stg.base + a;
+}
+static void img_free(uint8_t *p) {   /* an image, page-locked or calloc'd */
+    if (!p) return;
+    if (g_stg.base && p >= g_stg.base && p < g_stg.base + g_stg.cap) {
+        std::lock_guard<std::mutex> lk(g_stg.mx);
+        if (--g_stg.live <= 0) { g_stg.live = 0; g_stg.off = 0; }
+    } else free(p);
+}
 /* the rows and scales to fill: the host pool's mapping, else a host image (committed later) */
 static int hand_out(ColiVkTensor *t, uint8_t **rows, size_t *stride, float **scales) {
     if (C.pool[t->pool].host) {
         memset(t->hw, 0, t->wbytes);
         *rows = t->hw; *scales = t->hs;
     } else {
-        free(t->img);
-        t->img = (uint8_t *)calloc(1, t->wbytes + t->sbytes);
+        img_free(t->img);
+        const size_t n = t->wbytes + t->sbytes;
+        t->img = stg_take(n);
+        if (t->img) memset(t->img, 0, n);
+        else t->img = (uint8_t *)calloc(1, n);
         if (!t->img) return 0;
         *rows = t->img; *scales = (float *)(t->img + t->wbytes);
     }
@@ -337,7 +372,7 @@ static ColiVkTensor *tensor_new(int k, int fmt, int I, int O, int gs, size_t pad
 static void tensor_release(ColiVkTensor *t) {   /* C.mx held */
     pool_give(t->pool, t->wr); pool_give(t->pool, t->sr);
     C.pool[t->pool].tensors--; C.pool[t->pool].payload -= t->wbytes + t->sbytes;
-    free(t->img); free(t);
+    img_free(t->img); free(t);
 }
 static int cu_tier_tensor_pad(int dev, ColiVkTensor **t, int fmt, int I, int O, int gs, size_t pad_w, size_t pad_s,
                               uint8_t **rows, size_t *stride, float **scales) {
@@ -381,7 +416,7 @@ static int cu_tensor_commit(ColiVkTensor *const *t, int n) {
         ok &= cudaStreamSynchronize(cs) == cudaSuccess;
     }
     cu_set();
-    for (int i = 0; i < n; i++) if (t[i]) { free(t[i]->img); t[i]->img = NULL; }
+    for (int i = 0; i < n; i++) if (t[i]) { img_free(t[i]->img); t[i]->img = NULL; }
     if (!ok) cudaGetLastError();
     return ok;
 }
