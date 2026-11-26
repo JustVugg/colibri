@@ -77,6 +77,7 @@ struct ColiVkTensor {
     uint8_t *w; float *s;              /* what the kernels read (the host pool's: device pointers of the mapping) */
     uint8_t *hw; float *hs;            /* the host pool's rows and scales as the CPU reads them */
     uint8_t *img;                      /* a device pool tensor's host image until it is committed */
+    uint8_t *pimg; size_t pimg_cap;    /* a streaming slot's image page-locked, kept for its refills (COLI_CUDA_TIER_PIN_IMG) */
 };
 struct ColiVkExpert { ColiVkTensor *g, *u, *d; };
 
@@ -302,7 +303,7 @@ static int hand_out(ColiVkTensor *t, uint8_t **rows, size_t *stride, float **sca
         memset(t->hw, 0, t->wbytes);
         *rows = t->hw; *scales = t->hs;
     } else {
-        free(t->img);
+        if (t->img != t->pimg) free(t->img);
         t->img = (uint8_t *)calloc(1, t->wbytes + t->sbytes);
         if (!t->img) return 0;
         *rows = t->img; *scales = (float *)(t->img + t->wbytes);
@@ -337,7 +338,9 @@ static ColiVkTensor *tensor_new(int k, int fmt, int I, int O, int gs, size_t pad
 static void tensor_release(ColiVkTensor *t) {   /* C.mx held */
     pool_give(t->pool, t->wr); pool_give(t->pool, t->sr);
     C.pool[t->pool].tensors--; C.pool[t->pool].payload -= t->wbytes + t->sbytes;
-    free(t->img); free(t);
+    if (t->img != t->pimg) free(t->img);
+    if (t->pimg) cudaFreeHost(t->pimg);
+    free(t);
 }
 static int cu_tier_tensor_pad(int dev, ColiVkTensor **t, int fmt, int I, int O, int gs, size_t pad_w, size_t pad_s,
                               uint8_t **rows, size_t *stride, float **scales) {
@@ -381,12 +384,36 @@ static int cu_tensor_commit(ColiVkTensor *const *t, int n) {
         ok &= cudaStreamSynchronize(cs) == cudaSuccess;
     }
     cu_set();
-    for (int i = 0; i < n; i++) if (t[i]) { free(t[i]->img); t[i]->img = NULL; }
+    for (int i = 0; i < n; i++) if (t[i]) { if (t[i]->img != t[i]->pimg) free(t[i]->img); t[i]->img = NULL; }   /* a kept image stays */
     if (!ok) cudaGetLastError();
     return ok;
 }
+/* A refilled tensor's image (a streaming slot's, refilled for every cold expert it takes): page-locked once at its
+ * capacity and kept, where each refill took a fresh calloc (pages faulted in and zeroed by the kernel) and the commit
+ * copied it through the driver's staging; zeroed as calloc's, the same bytes. COLI_CUDA_TIER_PIN_IMG=0: as before. */
+static int pin_img_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_TIER_PIN_IMG"); on = !(e && *e == '0'); }
+    return on;
+}
+static int hand_out_refill(ColiVkTensor *t, uint8_t **rows, size_t *stride, float **scales) {
+    if (C.pool[t->pool].host || !pin_img_on()) return hand_out(t, rows, stride, scales);
+    const size_t need = t->wcap + t->scap;
+    if (!t->pimg || t->pimg_cap < need) {
+        if (t->pimg) { cudaFreeHost(t->pimg); t->pimg = NULL; t->pimg_cap = 0; }
+        void *m = NULL;
+        if (cudaHostAlloc(&m, need, cudaHostAllocPortable) != cudaSuccess) { cudaGetLastError(); return hand_out(t, rows, stride, scales); }
+        t->pimg = (uint8_t *)m; t->pimg_cap = need;
+    }
+    if (t->img && t->img != t->pimg) free(t->img);
+    t->img = t->pimg;
+    memset(t->img, 0, t->wbytes + t->sbytes);
+    *rows = t->img; *scales = (float *)(t->img + t->wbytes);
+    *stride = (size_t)t->rowWords * 4;
+    return 1;
+}
 static int cu_tensor_refill(ColiVkTensor *t, uint8_t **rows, size_t *stride, float **scales) {
-    return t && cu_set() && hand_out(t, rows, stride, scales);
+    return t && cu_set() && hand_out_refill(t, rows, stride, scales);
 }
 static int cu_tensor_refill_as(ColiVkTensor *t, int fmt, int I, int O, int gs, uint8_t **rows, size_t *stride, float **scales) {
     if (!t || !cu_set() || !cu_fmt_ok(fmt, I, gs)) return 0;
@@ -399,7 +426,7 @@ static int cu_tensor_refill_as(ColiVkTensor *t, int fmt, int I, int O, int gs, u
         C.pool[t->pool].payload += wb + sb - t->wbytes - t->sbytes;
     }
     t->fmt = fmt; t->I = I; t->O = O; t->gs = gs; t->rowWords = rw; t->wbytes = wb; t->sbytes = sb;
-    return hand_out(t, rows, stride, scales);
+    return hand_out_refill(t, rows, stride, scales);
 }
 /* t refilled as fmt/I/O/gs straight from rows in page-locked host memory (a RAM cache slot the engine registered): a
  * block format's O rows of cu_row_bytes each with no padding to a word, and its one scale (1, convert_par's), queued on
@@ -423,7 +450,8 @@ static int cu_tensor_upload_rows(ColiVkTensor *t, int fmt, int I, int O, int gs,
         C.pool[t->pool].payload += wb + sb - t->wbytes - t->sbytes;
     }
     t->fmt = fmt; t->I = I; t->O = O; t->gs = gs; t->rowWords = rw; t->wbytes = wb; t->sbytes = sb;
-    free(t->img); t->img = NULL;   /* an image from before would be committed over these bytes */
+    if (t->img != t->pimg) free(t->img);
+    t->img = NULL;   /* an image from before would be committed over these bytes */
     const int ok = cudaMemcpyAsync(t->w, rows, wb, cudaMemcpyHostToDevice, C.cs) == cudaSuccess &&
                    cudaMemcpyAsync(t->s, &one, sb, cudaMemcpyHostToDevice, C.cs) == cudaSuccess;
     if (!ok) cudaGetLastError();

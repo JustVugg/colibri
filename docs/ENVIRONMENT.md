@@ -68,6 +68,7 @@ knobs:
 
 | Variable | Default | Effect |
 |---|---|---|
+| `COLI_CUDA_TIER_PIN_IMG` | on | The CUDA expert tier's streaming slots: the host image a cold expert is converted into, page-locked once a slot and kept for its refills, where each refill took a fresh zeroed allocation and its copy up went through the driver's staging. The same bytes. `0`: as before. |
 | `COLI_ENV_STRICT` | `0` | `=1` turns those warnings into `exit(2)`. For CI and for anyone who wants the guarantee rather than the notice. |
 | `COLI_ENV_DUMP` | `0` | `=1` prints every variable this engine reads, its type, and whether it is currently set — the fastest answer to "is my export reaching the engine?" |
 
