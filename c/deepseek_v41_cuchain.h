@@ -726,7 +726,7 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
                        ch->lw_out + (size_t)(first - s0) * D, 0);
             g_v41_pre_scores = NULL; g_v41_next_scores = NULL; g_v41_next_mark = NULL;
             ch->host_ms += (now_s() - t1) * 1e3;
-            ph_t0_ = g_ph_live ? now_s() : 0;   /* moe_run_at's parts marked themselves */
+            ph_t0_ = g_ph_live || g_php_live ? now_s() : 0;   /* moe_run_at's parts marked themselves */
             for (int c0 = first; ok && c0 < se; c0 += rows) {   /* each chunk's FFN branch into its streams */
                 const int nr = se - c0 < rows ? se - c0 : rows, lc = c0 - s0;
                 memcpy(cc_ptr(ch->routed), ch->lw_out + (size_t)lc * D, (size_t)nr * D * sizeof(float));

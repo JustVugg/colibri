@@ -5521,7 +5521,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
          * what lets the block share both the reads and the matmuls. */
         PH_MARK(PH_HC);
         moe_run(m, layer, branch_in, n, branch_out);
-        ph_t0_ = g_ph_live ? now_s() : 0;   /* moe_run's parts marked themselves */
+        ph_t0_ = g_ph_live || g_php_live ? now_s() : 0;   /* moe_run's parts marked themselves */
         if (trace_row >= 0 && trace_row < n) {
             trace("ffn_in", layer, branch_in + (size_t)trace_row * dim, dim);
             trace("ffn_out", layer, branch_out + (size_t)trace_row * dim, dim);
