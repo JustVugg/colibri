@@ -1323,12 +1323,14 @@ static int st_alloc(void) {
  * (else the CPU computes it). The engine loads them on this thread, several at once
  * when it can (load_batch: its parallel reads); the conversions into the slots run in
  * parallel, each expert into its own slot. */
-/* COLI_VK_TIER_PREFILL (on, the CUDA tier: its host pool copies wait in a half's list for that half's next issue, the
- * next sub-batch's): a step's first cold experts filled beside its residents' sub-batches */
+/* COLI_VK_TIER_PREFILL=1 (off; the CUDA tier only: its host pool copies wait in a half's list for that half's next issue,
+ * the next sub-batch's): a step's first cold experts filled beside its residents' sub-batches. t177, GLM-5.3 Flash's warm
+ * 9.6k ledger: about 7 experts a layer found a free slot (the attention's prefetch had taken the rest), the prompt 36.49
+ * and 36.3x s against 36.30 without: no gain, so not by default. */
 static int prefill_on(void) {
 #ifdef VKT_SUB_OUT
     static int on = -1;
-    if (on < 0) { const char *e = getenv("COLI_VK_TIER_PREFILL"); on = !(e && *e == '0'); }
+    if (on < 0) { const char *e = getenv("COLI_VK_TIER_PREFILL"); on = e && *e == '1'; }
     return on;
 #else
     return 0;
