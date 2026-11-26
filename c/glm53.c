@@ -2685,6 +2685,72 @@ static int glm53_vk_load(void *ctx, int index, int e, VktExpertSrc *src, void **
     return glm53_vk_load_batch(ctx, index, &e, 1, src, h) == 1;
 }
 static void glm53_vk_unhold(void *ctx, void *h) { (void)ctx; glm53_drop_rows((Slot *)h); }
+/* G53_CPU1 (on): a decode row's CPU experts of a block at once, where each was mlp3_rows' three calls (a parallel
+ * region each, split statically over cores of two speeds: some 15 a layer). x quantized once, every expert's gate
+ * and up rows in one region handed out dynamically, swiglu_clamped, each activation quantized, every down row in a
+ * second region: gq_row_all on the same rows and the same quantized activations as mm takes for one row
+ * (gq_matmul_act's path below GQ_EXACT_ROWS), so the same bits. 0, nothing done: a block whose matrices are not
+ * all plain GGUF blocks the integer kernels take. */
+static int g53_cpu1_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("G53_CPU1"); on = !(e && *e == '0'); }
+    return on;
+}
+static int g53_cpu1(GModel *m, int index, const float *x, const int *eids, int here, const int *slot_of,
+                    const uint8_t *want, const int *ib, int n, float *ctb) {
+    const Cfg *c = &m->c;
+    const int D = c->hidden;
+    if (here < 1 || here > 64) return 0;
+    LCache *cache = &m->ecache[index];
+    Mat G[64], U[64], Dn[64];
+    for (int u = 0; u < here; u++) {
+        expert_mats(m, index, &cache->s[slot_of[u]], &G[u], &U[u], &Dn[u]);
+        const Mat *w[3] = {&G[u], &U[u], &Dn[u]};
+        for (int k = 0; k < 3; k++)
+            if (w[k]->fmt != G53_GGML || w[k]->resident || !w[k]->q4 || gq_r16_base(w[k]->gs) >= 0 || !gq_int_ok(w[k]->gs, w[k]->columns))
+                return 0;
+        if (G[u].rows != G[0].rows || U[u].rows != G[0].rows || G[u].columns != D || U[u].columns != D ||
+            Dn[u].columns != G[0].rows || Dn[u].rows != D) return 0;
+    }
+    const int F = G[0].rows;
+    static float *buf; static size_t cap;
+    const size_t need = (size_t)here * (2 * (size_t)F + (size_t)D);
+    if (need > cap) {
+        float *nb = (float *)realloc(buf, need * sizeof(float));
+        if (!nb) return 0;
+        buf = nb; cap = need;
+    }
+    float *sg = buf, *su = sg + (size_t)here * F, *y = su + (size_t)here * F;
+    gq_act ax; memset(&ax, 0, sizeof ax);
+    if (gq_act_set(&ax, x, 1, D)) { gq_act_free(&ax); return 0; }
+    const int64_t rgu0 = gq_row_bytes(G[0].gs, D);
+    (void)rgu0;
+    #pragma omp parallel for schedule(dynamic, 16)
+    for (long r = 0; r < (long)here * 2 * F; r++) {
+        const int u = (int)(r / (2 * F)), rr = (int)(r % (2 * F)), k = rr >= F, o = k ? rr - F : rr;
+        const Mat *w = k ? &U[u] : &G[u];
+        gq_row_all((k ? su : sg) + (size_t)u * F + o, F, &ax, w->q4 + (size_t)o * (size_t)gq_row_bytes(w->gs, D), w->gs, D);
+    }
+    gq_act_free(&ax);
+    for (int u = 0; u < here; u++) swiglu_clamped(sg + (size_t)u * F, su + (size_t)u * F, F, c->swiglu_limit);
+    gq_act ad[64];
+    memset(ad, 0, sizeof ad);
+    int bad = 0;
+    for (int u = 0; u < here && !bad; u++) bad = gq_act_set(&ad[u], sg + (size_t)u * F, 1, F) != 0;
+    if (!bad) {
+        #pragma omp parallel for schedule(dynamic, 16)
+        for (long r = 0; r < (long)here * D; r++) {
+            const int u = (int)(r / D), o = (int)(r % D);
+            gq_row_all(y + (size_t)u * D + o, D, &ad[u], Dn[u].q4 + (size_t)o * (size_t)gq_row_bytes(Dn[u].gs, F), Dn[u].gs, F);
+        }
+    }
+    for (int u = 0; u < here; u++) gq_act_free(&ad[u]);
+    if (bad) return 0;
+    for (int u = 0; u < here; u++)
+        for (int i = 0; i < n; i++)
+            if (want[i] && ib[i] == eids[u]) memcpy(ctb + (size_t)i * D, y + (size_t)u * D, (size_t)D * sizeof(float));
+    return 1;
+}
 /* Pairs i of one block that want[i] marks, on the CPU: their experts in first-seen
  * order, in blocks of the layer's cache slots as ffn_layer reads them, each computed
  * once for all its rows into ctb[i]. note: offer each to the tier. */
@@ -2707,10 +2773,20 @@ static void ffn_vk_cpu(GModel *m, int index, const float *x, int rows, int K, co
     for (int base = 0; base < nu; base += block) {
         const int here = base + block <= nu ? block : nu - base;
         expert_block_read(m, index, uq + base, here, slot_of, to_read);
+        /* a decode row: the block's experts at once (G53_CPU1), then each one's books and note as below */
+        const int at_once = rows == 1 && g53_cpu1_on() && g53_cpu1(m, index, x, uq + base, here, slot_of, want, ib, n, ctb);
         for (int u = 0; u < here; u++) {
             const int eid = uq[base + u];
             Slot *slot = &cache->s[slot_of[u]];
             slot->used = ++m->clock;
+            if (at_once) {
+                if (note && (!g53_gx_ilv(m, index) || XT(wants)(index, eid))) {
+                    VktExpertSrc src = glm53_slot_src(m, index, slot);
+                    XT(note)(index, eid, &src);
+                    glm53_drop_rows(slot);
+                }
+                continue;
+            }
             Mat gate, up, down;
             expert_mats(m, index, slot, &gate, &up, &down);
             int R = 0;
