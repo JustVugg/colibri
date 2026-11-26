@@ -37,7 +37,7 @@
 #define G53U_HOST 0
 #define G53U_DEV  1
 #define G53U_BOTH 2
-#define G53U_SEG 8192   /* (t115, the 9870-token ledger: 0 150 s and 287 GB from the disk, 2048 126 s and 164 GB, 4096 108 s and 104 GB, 8192 100 s and 77 GB) a longer prompt's rows layer by layer (COLI_CUDA_G53_SEG): a segment of whole chunks through every layer before the next, each MoE layer's routed experts once for the segment's rows */
+#define G53U_SEG 16384  /* (t115, the 9870-token ledger: 0 150 s and 287 GB from the disk, 2048 126 s and 164 GB, 4096 108 s and 104 GB, 8192 100 s and 77 GB; t149 with the MLA core in head groups, 8192 78.5 s and 77 GB, 16384 70.5 s and 48 GB, the answers as fast) a longer prompt's rows layer by layer (COLI_CUDA_G53_SEG): a segment of whole chunks through every layer before the next, each MoE layer's routed experts once for the segment's rows */
 #define G53U_ROWS 1024  /* a prompt chunk's rows through the chain (COLI_CUDA_G53_ROWS): each chunk loads the cold experts it routes once (t100, a 9870-token prompt: 256 rows 501 s and 588 GB from the disk, 1024 350 s and 279 GB, 2048 320 s and 168 GB; the device kept 1782, 1645 and 1462 experts) */
 
 typedef struct {
