@@ -618,27 +618,36 @@ __global__ void __launch_bounds__(256) ccg_dsa_pool_keys_k(const float *kc, cons
 /* mode 4: a thread a (pool, head) for the head's dot, then a thread a pool joining the heads in
  * mode 2's order: the same bits as the selection's own scoring. The dots and the scores, as the
  * pooled keys, round sparse_index.h's steps in its order with nothing contracted into an FMA. */
+/* CC_DSA_PT tiles of P pools a block, the row's queries in shared memory once for them, each head's column d at d * IH
+ * + h (a warp, one pool's heads, on consecutive banks: as h * ID + d they shared one bank, 32 ways); each dot the same
+ * steps in the same order */
+#define CC_DSA_PT 8
 __global__ void __launch_bounds__(256) ccg_dsa_pool_scores_k(const float *iq, const float *hw, const float *pk, float *sc, CcDsaPick p) {
     COLI_PDL_WAIT();
     __shared__ float qs[4096], ws[64], dh[256];
     const int s = blockIdx.y, tid = threadIdx.x;
-    const int P = 256 / p.IH > 0 ? 256 / p.IH : 1, nvis = (p.pos_base + s + 1) / p.pool, p0 = (int)blockIdx.x * P;
-    if (p0 >= nvis) return;
+    const int P = 256 / p.IH > 0 ? 256 / p.IH : 1, nvis = (p.pos_base + s + 1) / p.pool, pb0 = (int)blockIdx.x * P * CC_DSA_PT;
+    if (pb0 >= nvis) return;
     const int nq = p.IH * p.ID, qb = p.q_off + s * p.q_row;
-    for (int i = tid; i < nq; i += 256) qs[i] = iq[qb + i];
+    for (int i = tid; i < nq; i += 256) { const int hh = i / p.ID, d = i - hh * p.ID; qs[d * p.IH + hh] = iq[qb + i]; }
     for (int h = tid; h < p.IH; h += 256) ws[h] = hw[p.w_off + s * p.w_row + h] / p.wdiv;
     __syncthreads();
-    const int j = tid / p.IH, h = tid - j * p.IH, pp = p0 + j;
-    if (j < P && pp < nvis) {
-        float dot = 0.f;
-        for (int d = 0; d < p.ID; d++) dot = CG_ADD(dot, CG_MUL(qs[h * p.ID + d], pk[p.pk_off + pp * p.ID + d]));
-        dh[tid] = dot;
-    }
-    __syncthreads();
-    if (tid < P && p0 + tid < nvis) {
-        float score = 0.f;
-        for (int gg = 0; gg < p.IH; gg++) { const float dot = dh[tid * p.IH + gg]; if (dot > 0.f) score = CG_ADD(score, CG_MUL(CG_MUL(ws[gg], dot), p.scale)); }
-        sc[s * p.sc_row + p0 + tid] = score;
+    const int j = tid / p.IH, h = tid - j * p.IH;
+    for (int t = 0; t < CC_DSA_PT; t++) {
+        const int p0 = pb0 + t * P, pp = p0 + j;
+        if (p0 >= nvis) break;   /* the same for the whole block */
+        if (j < P && pp < nvis) {
+            float dot = 0.f;
+            for (int d = 0; d < p.ID; d++) dot = CG_ADD(dot, CG_MUL(qs[d * p.IH + h], pk[p.pk_off + pp * p.ID + d]));
+            dh[tid] = dot;
+        }
+        __syncthreads();
+        if (tid < P && p0 + tid < nvis) {
+            float score = 0.f;
+            for (int gg = 0; gg < p.IH; gg++) { const float dot = dh[tid * p.IH + gg]; if (dot > 0.f) score = CG_ADD(score, CG_MUL(CG_MUL(ws[gg], dot), p.scale)); }
+            sc[s * p.sc_row + p0 + tid] = score;
+        }
+        __syncthreads();
     }
 }
 __device__ float cg_pool_score(const float *qs, const float *ws, const float *pk, int pp, const CcDsaPick &p) {
@@ -775,7 +784,7 @@ static int cc_dsa_pool_select(CcBuf *iq, CcBuf *hw, CcBuf *pk, CcBuf *sc, CcBuf 
     const int np = (p->pos_base + p->S) / p->pool;
     int scored = 0;
     if (np >= CC_DSA_GRID) {
-        const int P = 256 / p->IH > 0 ? 256 / p->IH : 1;
+        const int P = (256 / p->IH > 0 ? 256 / p->IH : 1) * CC_DSA_PT;
         coli_launch(ccg_dsa_pool_scores_k, dim3((unsigned)((np + P - 1) / P), (unsigned)p->S), 256, 0, c->stream, fp(iq), fp(hw), fp(pk),
                     fpw(sc), *p);
         if (!launched(c, "dsa pool scores")) return 0;
