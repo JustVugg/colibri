@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define CU_TIER_OPS_VERSION 2
+#define CU_TIER_OPS_VERSION 1
 
 typedef struct {
     int version;                 /* CU_TIER_OPS_VERSION */
@@ -103,10 +103,6 @@ typedef struct {
      * rest: COLI_VK_HYBRID_SPLIT); their rows after the batch's at the join */
     int    (*xb_issue_split)(ColiVkExpert *const *ex, const int *rows, int count, const float *const *xrows, const float *wrows,
                              ColiVkExpert *const *pex, const float *const *pxr, const float *pw, int pn, int cols);
-    /* version 2: a device tensor refilled as fmt/I/O/gs straight from a block format's rows in RAM (no host
-     * image), queued on the copy stream the next tensor_commit waits for; 0 where it cannot (vk_tier then
-     * converts into an image as before) */
-    int    (*tensor_upload_rows)(ColiVkTensor *t, int fmt, int I, int O, int gs, const uint8_t *rows);
 } CuTierOps;
 
 /* The table. Its calls need the CUDA device open (coli_cuda_init first): available() says

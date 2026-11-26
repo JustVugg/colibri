@@ -67,8 +67,6 @@ static const CuTierOps *cut_ops(void) {
 #define coli_vk_tensor_commit(...) (cut_ops()->tensor_commit(__VA_ARGS__))
 #define coli_vk_tensor_refill(...) (cut_ops()->tensor_refill(__VA_ARGS__))
 #define coli_vk_tensor_refill_as(...) (cut_ops()->tensor_refill_as(__VA_ARGS__))
-#define VKT_UPLOAD_ROWS 1   /* st_put: a block format's rows straight to the device (tensor_upload_rows) */
-#define coli_vk_tensor_upload_rows(...) (cut_ops()->tensor_upload_rows ? cut_ops()->tensor_upload_rows(__VA_ARGS__) : 0)
 #define coli_vk_tensor_copy(...) (cut_ops()->tensor_copy(__VA_ARGS__))
 #define coli_vk_tensor_free(...) (cut_ops()->tensor_free(__VA_ARGS__))
 #define coli_vk_tensor_bytes(...) (cut_ops()->tensor_bytes(__VA_ARGS__))
