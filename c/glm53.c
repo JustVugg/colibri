@@ -2223,6 +2223,13 @@ static int glm53_expert_read_replica(GModel *m, const ERef *ref, int layer, int 
     return rep;
 }
 
+/* G53_READ_SPLIT=0: an expert's pieces one after the other (expert_read) */
+static int g53_read_split(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("G53_READ_SPLIT"); on = !(e && *e == '0'); }
+    return on;
+}
+static __thread int g53_rs_here;   /* expert_read called where its pieces may take the team (expert_block_read's serial reads) */
 static void expert_read(GModel *m, int layer, int eid, Slot *slot) {
     const ERef *ref = &m->eref[(size_t)layer * m->c.n_experts + eid];
     int metal_slot = 0;
@@ -2316,6 +2323,12 @@ static void expert_read(GModel *m, int layer, int eid, Slot *slot) {
             st_pread_full(fd, slot->own, m->e_slot, ref->off[0], "expert");
         }
     } else {
+        /* G53_READ_SPLIT (on): an expert's pieces as reads of their own on the team's threads, where no
+         * parallel region holds the call (a decode layer's one or two misses, expert_block_read): the
+         * three reads at once instead of in turn. The bytes and where they land are the same. */
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(g53_rs_here && !omp_in_parallel())
+#endif
         for (int p = 0; p < GLM53_EXPERT_PIECES; p++) {
             if (!e_len_at(m, layer, p)) continue;
             int fd = rep > 0 ? st_fd_rep(&m->S, ref->fd[p], rep) : ref->fd[p];
@@ -2467,13 +2480,17 @@ static void expert_block_read(GModel *m, int index, const int *ids, int here,
     const int reads = expert_block_reserve(m, index, ids, here, slot_of, to_read);
     double t_batch0;
     t_batch0 = now_s();
+    /* two reads or fewer: one after the other, each one's pieces at once (G53_READ_SPLIT) */
+    const int split = g53_read_split() && reads <= 2;
+    g53_rs_here = split;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) if(!split && reads > 1)
 #endif
     for (int r = 0; r < reads; r++) {
         const int i = to_read[r];
         expert_read(m, index, ids[i], &cache->s[slot_of[i]]);
     }
+    g53_rs_here = 0;
     m->t_disk += now_s() - t_batch0;  /* fuori dalla regione omp: e' il muro del batch */
 }
 
