@@ -404,45 +404,45 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
             }
         }
         } else {
-        for (int g0 = warp; g0 < cnt; g0 += 32) {   /* a warp four positions (g0, +8, +16, +24): each query value read once for them */
-            int tq[4], lo[4], ro[4];
+        for (int g0 = warp; g0 < cnt; g0 += 8 * PQ) {   /* a warp PQ positions (g0, +8, ...): each query value read once for them */
+            int tq[PQ], lo[PQ], ro[PQ];
             #pragma unroll
-            for (int q = 0; q < 4; q++) {
+            for (int q = 0; q < PQ; q++) {
                 const int j = g0 + 8 * q;
                 tq[q] = j < cnt ? tp[j] : -1;
                 const int t = tq[q] >= 0 ? tq[q] : 0;
                 lo[q] = p.lat_off + t * p.lat_row; ro[q] = p.rope_off + t * p.rope_row;
             }
-            float a[4][HG];
+            float a[PQ][HG];
             #pragma unroll
-            for (int q = 0; q < 4; q++) {
+            for (int q = 0; q < PQ; q++) {
                 #pragma unroll
                 for (int h = 0; h < HG; h++) a[q][h] = 0.f;
             }
             for (int i = lane; i < K; i += 32) {   /* each (position, head)'s dot: the lane's columns in order */
-                float v[4];
+                float v[PQ];
                 #pragma unroll
-                for (int q = 0; q < 4; q++) v[q] = tq[q] >= 0 ? lc[lo[q] + i] : 0.f;
+                for (int q = 0; q < PQ; q++) v[q] = tq[q] >= 0 ? lc[lo[q] + i] : 0.f;
                 #pragma unroll
                 for (int h = 0; h < HG; h++) {
                     const float qv = qs[h * K + i];
                     #pragma unroll
-                    for (int q = 0; q < 4; q++) a[q][h] += qv * v[q];
+                    for (int q = 0; q < PQ; q++) a[q][h] += qv * v[q];
                 }
             }
             for (int i = lane; i < R; i += 32) {
-                float v[4];
+                float v[PQ];
                 #pragma unroll
-                for (int q = 0; q < 4; q++) v[q] = tq[q] >= 0 ? rc[ro[q] + i] : 0.f;
+                for (int q = 0; q < PQ; q++) v[q] = tq[q] >= 0 ? rc[ro[q] + i] : 0.f;
                 #pragma unroll
                 for (int h = 0; h < HG; h++) {
                     const float qv = qrs[h * R + i];
                     #pragma unroll
-                    for (int q = 0; q < 4; q++) a[q][h] += qv * v[q];
+                    for (int q = 0; q < PQ; q++) a[q][h] += qv * v[q];
                 }
             }
             #pragma unroll
-            for (int q = 0; q < 4; q++) {
+            for (int q = 0; q < PQ; q++) {
                 const int j = g0 + 8 * q;
                 #pragma unroll
                 for (int h = 0; h < HG; h++) {
@@ -810,14 +810,19 @@ static int cc_mla_core(CcBuf *qabs, CcBuf *qr, CcBuf *lat, CcBuf *rope, CcBuf *s
     /* a warp scores four positions at once (COLI_CUDA_MLA_PQ, 4; 1: one): bench_glm_attn, a GLM-5.3 chunk of 1024 rows at
      * positions 8192 on with 2048 selected, 16 heads a block 68.2 ms with one, 55.1 with four (8 heads 78.5 and 65.4) */
     const char *pqe = getenv("COLI_CUDA_MLA_PQ");
-    const int PQ = pqe && atoi(pqe) == 1 ? 1 : 4;
+    const int PQ = pqe && atoi(pqe) == 1 ? 1 : pqe && atoi(pqe) == 8 ? 8 : pqe && atoi(pqe) == 2 ? 2 : 4;
     const bool V2 = p->K == 512 && (p->R & 3) == 0 && !(p->lat_off & 1) && !(p->lat_row & 1);
     const float *q2 = p->R > 0 ? fp(qr) : fp(qabs), *r2 = p->R > 0 ? fp(rope) : fp(lat);
     const int *sl = b.sel_row > 0 ? (const int *)fp(sel) : (const int *)nullptr;
 #define CG_MLA_HG(HG_, PQ_, V2_, SM_) coli_launch(ccg_mla_core_hg_k<HG_, PQ_, V2_>, dim3((unsigned)(p->H / HG_), (unsigned)p->S), 256, SM_, \
                                                c->stream, fp(qabs), q2, fp(lat), r2, sl, fpw(clat), b)
-    if (HG == 16 && V2) { if (PQ == 4) CG_MLA_HG(16, 4, true, s16); else CG_MLA_HG(16, 1, true, s16); }
-    else if (HG == 8 && V2) { if (PQ == 4) CG_MLA_HG(8, 4, true, s8); else CG_MLA_HG(8, 1, true, s8); }
+    if (HG == 16 && V2) {
+        if (PQ == 4) CG_MLA_HG(16, 4, true, s16); else if (PQ == 8) CG_MLA_HG(16, 8, true, s16);
+        else if (PQ == 2) CG_MLA_HG(16, 2, true, s16); else CG_MLA_HG(16, 1, true, s16);
+    } else if (HG == 8 && V2) {
+        if (PQ == 4) CG_MLA_HG(8, 4, true, s8); else if (PQ == 8) CG_MLA_HG(8, 8, true, s8);
+        else if (PQ == 2) CG_MLA_HG(8, 2, true, s8); else CG_MLA_HG(8, 1, true, s8);
+    }
     else if (HG == 16) CG_MLA_HG(16, 1, false, s16);
     else if (HG == 8) CG_MLA_HG(8, 1, false, s8);
 #undef CG_MLA_HG
