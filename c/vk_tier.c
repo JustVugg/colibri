@@ -1649,6 +1649,12 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
     /* the step's token rows once and its output rows in place, where the backend can
      * (not beside the second device: its rows come back as before) */
     T.sy_step = !nd2 && (ndev || nst) ? coli_vk_xb_step_begin(S, K, x) : NULL;
+#ifdef VKT_STEP_X
+    {   /* the step's rows up once, its sub-batches gathering theirs on the device; any step's rows before forgotten */
+        const int up = !T.sy_step && (ndev || nst);
+        coli_vk_xb_step_x(up ? S : 0, up ? x : NULL);
+    }
+#endif
     float *SY = T.sy_step ? T.sy_step : T.sy;
     T.can_balance = 0;
     /* the order: resident experts, then the streamed ones already in a slot, then the rest */
@@ -1810,7 +1816,15 @@ static int hybrid_split_cols(void) {
     if (c < 0) { const char *e = getenv("COLI_VK_HYBRID_SPLIT"); c = e && *e ? atoi(e) : 0; if (c < 0 || c % 256) c = 0; }
     return c;
 }
-static int join_big(const float **rows) {
+static int join_big_run(const float **rows);
+static int join_big(const float **rows) {   /* join_big_run, the step's rows on the device forgotten after it */
+    const int r = join_big_run(rows);
+#ifdef VKT_STEP_X
+    coli_vk_xb_step_x(0, NULL);
+#endif
+    return r;
+}
+static int join_big_run(const float **rows) {
     double t0 = vkt_now_ms(), tc = t0 - T.t_issued;
     T.cpu_ms += tc;
     /* the host pool's pairs of few rows, while the device computes its batches */

@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define CU_TIER_OPS_VERSION 1
+#define CU_TIER_OPS_VERSION 2
 
 typedef struct {
     int version;                 /* CU_TIER_OPS_VERSION */
@@ -103,6 +103,9 @@ typedef struct {
      * rest: COLI_VK_HYBRID_SPLIT); their rows after the batch's at the join */
     int    (*xb_issue_split)(ColiVkExpert *const *ex, const int *rows, int count, const float *const *xrows, const float *wrows,
                              ColiVkExpert *const *pex, const float *const *pxr, const float *pw, int pn, int cols);
+    /* version 2: a big step's S token rows up once (x, S x D), so that its sub-batches gather their rows on the
+     * device instead of packing each pair's row on the host and copying it up; (0, NULL) forgets them */
+    int    (*xb_step_x)(int S, const float *x);
 } CuTierOps;
 
 /* The table. Its calls need the CUDA device open (coli_cuda_init first): available() says

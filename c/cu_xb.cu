@@ -1032,7 +1032,7 @@ static void cu_xb_stats(ColiVkXbStats *st) {
 struct CuCopy { void *d; const void *s; size_t n; };
 static struct CuSub {
     cudaStream_t st; cudaEvent_t e0, e1, ecp; int made, ecp_set;   /* ecp: after its copies into the slots */
-    size_t cap; float *dX, *dG, *dU, *dY, *dW, *hX, *hY, *hW;
+    size_t cap; float *dX, *dG, *dU, *dY, *dW, *hX, *hY, *hW; int *dI, *hI;   /* dI, hI: the gathered rows' tokens */
     int inflight, nrows;
     std::vector<CuCopy> cp;
 } g_sub[2];
@@ -1045,9 +1045,9 @@ static int cu_sub_any(void) { return g_sub[0].inflight || g_sub[1].inflight; }
 static size_t cu_sub_dev_row(void) { return ((size_t)2 * C.D + (size_t)2 * C.I + 1) * 4; }
 static size_t cu_sub_host_row(void) { return ((size_t)2 * C.D + 1) * 4; }
 static void cu_sub_free(CuSub *b) {
-    cudaFree(b->dX); cudaFree(b->dG); cudaFree(b->dU); cudaFree(b->dY); cudaFree(b->dW);
-    cudaFreeHost(b->hX); cudaFreeHost(b->hY); cudaFreeHost(b->hW);
-    b->dX = b->dG = b->dU = b->dY = b->dW = b->hX = b->hY = b->hW = NULL; b->cap = 0;
+    cudaFree(b->dX); cudaFree(b->dG); cudaFree(b->dU); cudaFree(b->dY); cudaFree(b->dW); cudaFree(b->dI);
+    cudaFreeHost(b->hX); cudaFreeHost(b->hY); cudaFreeHost(b->hW); cudaFreeHost(b->hI);
+    b->dX = b->dG = b->dU = b->dY = b->dW = b->hX = b->hY = b->hW = NULL; b->dI = b->hI = NULL; b->cap = 0;
 }
 static int cu_sub_grow(CuSub *b, int rows) {
     if (!b->made) {
@@ -1064,13 +1064,49 @@ static int cu_sub_grow(CuSub *b, int rows) {
         cudaMalloc(&b->dU, n * I * 4) != cudaSuccess || cudaMalloc(&b->dY, n * D * 4) != cudaSuccess ||
         cudaMalloc(&b->dW, n * 4) != cudaSuccess || cudaHostAlloc(&b->hX, n * D * 4, cudaHostAllocPortable) != cudaSuccess ||
         cudaHostAlloc(&b->hY, n * D * 4, cudaHostAllocPortable) != cudaSuccess ||
-        cudaHostAlloc(&b->hW, n * 4, cudaHostAllocPortable) != cudaSuccess) {
+        cudaHostAlloc(&b->hW, n * 4, cudaHostAllocPortable) != cudaSuccess ||
+        cudaMalloc(&b->dI, n * 4) != cudaSuccess || cudaHostAlloc(&b->hI, n * 4, cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
         cu_sub_free(b);
         return 0;
     }
     b->cap = n;
     return 1;
+}
+/* A big step's token rows on the device (cu_xb_step_x): its sub-batches gather each pair's row there by its token
+ * (cu_gather_rows_k) instead of the host packing it into hX and copying hX up, K copies of every row (a GLM-5.3
+ * 9.6k-token prompt: 1.6 million rows, 25 GB packed and copied). The rows are copies: the same bits.
+ * COLI_CUDA_TIER_GATHER=0: packed as before. */
+static struct { float *d; size_t cap; const float *h; int S; cudaStream_t st; cudaEvent_t ev; int made, set; } g_xt;
+static int cu_gather_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_TIER_GATHER"); on = !(e && *e == '0'); }
+    return on;
+}
+static int cu_xb_step_x(int S, const float *x) {
+    g_xt.h = NULL; g_xt.S = 0;
+    if (!x || S < 1 || !cu_gather_on() || !C.xb || !cu_set()) return 0;
+    if (!g_xt.made) {
+        if (cudaStreamCreateWithFlags(&g_xt.st, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&g_xt.ev, cudaEventDisableTiming) != cudaSuccess) { cudaGetLastError(); return 0; }
+        g_xt.made = 1;
+    }
+    const size_t n = (size_t)S * C.D;
+    if (n > g_xt.cap) {
+        cudaFree(g_xt.d); g_xt.d = NULL; g_xt.cap = 0;
+        if (cudaMalloc(&g_xt.d, n * 4) != cudaSuccess) { cudaGetLastError(); g_xt.d = NULL; return 0; }
+        g_xt.cap = n;
+    }
+    if (cudaMemcpyAsync(g_xt.d, x, n * 4, cudaMemcpyHostToDevice, g_xt.st) != cudaSuccess ||
+        cudaEventRecord(g_xt.ev, g_xt.st) != cudaSuccess) { cudaGetLastError(); return 0; }
+    g_xt.h = x; g_xt.S = S; g_xt.set = 1;
+    return 1;
+}
+__global__ static void cu_gather_rows_k(float *dst, const float *src, const int *idx, int D) {
+    const int r = blockIdx.x;
+    const float4 *s4 = reinterpret_cast<const float4 *>(src + (size_t)idx[r] * D);
+    float4 *d4 = reinterpret_cast<float4 *>(dst + (size_t)r * D);
+    for (int i = threadIdx.x; i < D / 4; i += blockDim.x) d4[i] = s4[i];
 }
 /* the largest sub-batch up to rows whose two halves fit half the card's free memory (what
  * the halves hold already counts as free) and extra_budget of page-locked RAM */
@@ -1124,8 +1160,15 @@ static int cu_xb_sub_issue(int h, ColiVkExpert *const *ex, const int *rows, int 
     for (int c = 0; c < count; c++) tot += rows[c];
     if (tot < 1 || (size_t)tot > b->cap) return 0;
     const size_t D = (size_t)C.D, I = (size_t)C.I;
+    /* the rows by their token where the step's rows are on the device (cu_xb_step_x), else packed */
+    int gather = g_xt.h && g_xt.d && D % 4 == 0;
+    for (int j = 0; j < tot && gather; j++) {
+        const ptrdiff_t off = xrows[j] - g_xt.h;
+        if (off < 0 || off >= (ptrdiff_t)g_xt.S * (ptrdiff_t)D || off % (ptrdiff_t)D) gather = 0;
+        else b->hI[j] = (int)(off / (ptrdiff_t)D);
+    }
     for (int j = 0; j < tot; j++) {
-        memcpy(b->hX + (size_t)j * D, xrows[j], D * 4);
+        if (!gather) memcpy(b->hX + (size_t)j * D, xrows[j], D * 4);
         b->hW[j] = wrows ? wrows[j] : 1.f;
     }
     cudaStream_t st = b->st;
@@ -1139,8 +1182,19 @@ static int cu_xb_sub_issue(int h, ColiVkExpert *const *ex, const int *rows, int 
     b->cp.clear();
     ok = ok && cudaEventRecord(b->ecp, st) == cudaSuccess;
     if (ok) b->ecp_set = 1;
-    ok = ok && cudaMemcpyAsync(b->dX, b->hX, (size_t)tot * D * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
-         (C.act != 2 || cudaMemcpyAsync(b->dW, b->hW, (size_t)tot * 4, cudaMemcpyHostToDevice, st) == cudaSuccess);
+    if (gather) {
+        ok = ok && cudaStreamWaitEvent(st, g_xt.ev, 0) == cudaSuccess &&
+             cudaMemcpyAsync(b->dI, b->hI, (size_t)tot * 4, cudaMemcpyHostToDevice, st) == cudaSuccess;
+        if (ok) {
+            cu_gather_rows_k<<<(unsigned)tot, 256, 0, st>>>(b->dX, g_xt.d, b->dI, (int)D);
+            ok = cudaPeekAtLastError() == cudaSuccess;
+            static int said;
+            if (!said++) fprintf(stderr, "[CUDA] expert batch: a prompt step's rows up once and gathered on the device for its sub-batches "
+                                         "(COLI_CUDA_TIER_GATHER=0: packed on the host)\n");
+        }
+    } else
+        ok = ok && cudaMemcpyAsync(b->dX, b->hX, (size_t)tot * D * 4, cudaMemcpyHostToDevice, st) == cudaSuccess;
+    ok = ok && (C.act != 2 || cudaMemcpyAsync(b->dW, b->hW, (size_t)tot * 4, cudaMemcpyHostToDevice, st) == cudaSuccess);
     int gemm = 0;
     for (int c = 0, r0 = 0; c < count && ok; r0 += rows[c], c++) {
         const int n = rows[c];
@@ -1211,5 +1265,6 @@ static const CuTierOps g_ops = {
     cu_xb_stats,
     cu_xb_step_begin, cu_xb_step_sum, cu_xb_step_end, cu_xb_sub_fit, cu_xb_sub_reserve, cu_xb_sub_issue, cu_xb_sub_issue_step,
     cu_xb_sub_join, cu_xb_sub_busy, cu_xb_sub_copy, cu_xb_sub_copy_drop, cu_xb_issue_split,
+    cu_xb_step_x,
 };
 extern "C" COLI_CUDA_DLLEXPORT const CuTierOps *coli_cuda_tier_ops(void) { return &g_ops; }

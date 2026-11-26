@@ -67,6 +67,8 @@ static const CuTierOps *cut_ops(void) {
 #define coli_vk_tensor_commit(...) (cut_ops()->tensor_commit(__VA_ARGS__))
 #define coli_vk_tensor_refill(...) (cut_ops()->tensor_refill(__VA_ARGS__))
 #define coli_vk_tensor_refill_as(...) (cut_ops()->tensor_refill_as(__VA_ARGS__))
+#define VKT_STEP_X 1   /* a big step's rows up once for its sub-batches (xb_step_x) */
+#define coli_vk_xb_step_x(...) (cut_ops()->xb_step_x ? cut_ops()->xb_step_x(__VA_ARGS__) : 0)
 #define coli_vk_tensor_copy(...) (cut_ops()->tensor_copy(__VA_ARGS__))
 #define coli_vk_tensor_free(...) (cut_ops()->tensor_free(__VA_ARGS__))
 #define coli_vk_tensor_bytes(...) (cut_ops()->tensor_bytes(__VA_ARGS__))
