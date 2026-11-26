@@ -740,7 +740,8 @@ static int cc_mla_core(CcBuf *qabs, CcBuf *qr, CcBuf *lat, CcBuf *rope, CcBuf *s
     /* a prompt chunk's rows' heads in groups (ccg_mla_core_hg_k): 16 or 8 of them where H divides and their queries
      * fit; fewer than 16 rows (a decode step, a verify) keep a block a head, which spreads them over the device */
     const size_t s16 = (size_t)(16 * (p->K + p->R) + 2 * 16 * 64) * sizeof(float), s8 = (size_t)(8 * (p->K + p->R) + 2 * 8 * 64) * sizeof(float);
-    const int HG = !hg_on || p->S < 16 ? 0 : p->H % 16 == 0 && s16 <= 48 * 1024 ? 16 : p->H % 8 == 0 && s8 <= 48 * 1024 ? 8 : 0;
+    const int want8 = hge && atoi(hge) == 8;   /* COLI_CUDA_MLA_HG=8: groups of 8 (two blocks a multiprocessor where 16's registers fit one) */
+    const int HG = !hg_on || p->S < 16 ? 0 : !want8 && p->H % 16 == 0 && s16 <= 48 * 1024 ? 16 : p->H % 8 == 0 && s8 <= 48 * 1024 ? 8 : 0;
     const float *q2 = p->R > 0 ? fp(qr) : fp(qabs), *r2 = p->R > 0 ? fp(rope) : fp(lat);
     const int *sl = b.sel_row > 0 ? (const int *)fp(sel) : (const int *)nullptr;
     if (HG == 16) coli_launch(ccg_mla_core_hg_k<16>, dim3((unsigned)(p->H / 16), (unsigned)p->S), 256, s16, c->stream, fp(qabs), q2, fp(lat), r2, sl, fpw(clat), b);
