@@ -442,11 +442,12 @@ int main(void) {
     printf("mla\n");
     test_mla_core(3, 64, 0, 3, 20, 0, 0); test_mla_core(2, 512, 0, 4, 300, 0, 1); test_mla_core(4, 512, 64, 2, 900, 100, 1);
     test_mla_core(64, 512, 0, 1, 2100, 0, 1); test_mla_core(1, 1000, 32, 5, 70, 7, 0);
-    /* a prompt chunk's rows: 16 heads a block (GLM-5.3's shape with the list, a rope part), 8 (a causal range) */
+    test_mla_rows(); test_hgemv(0); test_hgemv(1);
+    /* after the cases above (their random inputs as they were): a prompt chunk's rows, the MLA core 16 heads a block
+     * (GLM-5.3's shape with the list, a rope part) and 8 (a causal range); k_b's and v_b's shapes, a gate, columns
+     * past a tile of 256 and not of 32 */
     test_mla_core(64, 512, 0, 20, 2100, 0, 1); test_mla_core(16, 512, 64, 17, 900, 100, 1); test_mla_core(8, 64, 0, 33, 300, 0, 0);
     test_mla_core(64, 512, 0, 16, 50, 0, 0); test_mla_core(24, 128, 16, 40, 130, 3, 1);
-    test_mla_rows(); test_hgemv(0); test_hgemv(1);
-    /* a prompt chunk's rows: k_b's and v_b's shapes, a gate, columns past a tile of 256 and not of 32 */
     test_hgemv_at(0, 33, 4, 512, 192, 0); test_hgemv_at(0, 16, 2, 256, 512, 0); test_hgemv_at(0, 20, 3, 20, 128, 1);
     test_hgemv_at(0, 9, 5, 37, 300, 1); test_hgemv_at(1, 12, 3, 24, 128, 0);
     printf("kpool\n");
