@@ -401,6 +401,31 @@ static int cu_tensor_refill_as(ColiVkTensor *t, int fmt, int I, int O, int gs, u
     t->fmt = fmt; t->I = I; t->O = O; t->gs = gs; t->rowWords = rw; t->wbytes = wb; t->sbytes = sb;
     return hand_out(t, rows, stride, scales);
 }
+/* t refilled as fmt/I/O/gs straight from rows in RAM: a block format's O rows of cu_row_bytes each with no padding to
+ * a word (the device's stride the same), and its one scale (1, convert_par's), queued on the copy stream; the commit
+ * that follows waits for them (its stream sync). A pageable source is staged by the driver before the call returns,
+ * so the caller may reuse it at once. The bytes convert_par writes into a host image, without the image and its
+ * page faults. 0: not this way (a host pool's or the second device's tensor, padded rows, other formats). */
+static int cu_tensor_upload_rows(ColiVkTensor *t, int fmt, int I, int O, int gs, const uint8_t *rows) {
+    static const float one = 1.0f;
+    if (!t || !rows || fmt < 100 || !cu_set() || !cu_fmt_ok(fmt, I, gs) || t->pool == 3 || C.pool[t->pool].host) return 0;
+    if (!cu_grouped(fmt)) gs = 0;
+    const size_t rb = cu_row_bytes(fmt, I), sf = cu_scale_floats(fmt, I, O, gs);
+    if (rb % 4 || sf != 1) return 0;
+    const int rw = cu_row_words(fmt, I);
+    const size_t wb = (size_t)rw * 4 * (size_t)O, sb = sf * sizeof(float);
+    if (wb > t->wcap || sb > t->scap) return 0;
+    {
+        std::lock_guard<std::mutex> lk(C.mx);
+        C.pool[t->pool].payload += wb + sb - t->wbytes - t->sbytes;
+    }
+    t->fmt = fmt; t->I = I; t->O = O; t->gs = gs; t->rowWords = rw; t->wbytes = wb; t->sbytes = sb;
+    free(t->img); t->img = NULL;   /* an image from before would be committed over these bytes */
+    const int ok = cudaMemcpyAsync(t->w, rows, wb, cudaMemcpyHostToDevice, C.cs) == cudaSuccess &&
+                   cudaMemcpyAsync(t->s, &one, sb, cudaMemcpyHostToDevice, C.cs) == cudaSuccess;
+    if (!ok) cudaGetLastError();
+    return ok;
+}
 /* src (the host pool) into dst (device memory) by the copy engine, all n before it returns */
 static int cu_tensor_copy(ColiVkTensor *const *dst, ColiVkTensor *const *src, int n) {
     if (!cu_set()) return 0;
@@ -1211,5 +1236,6 @@ static const CuTierOps g_ops = {
     cu_xb_stats,
     cu_xb_step_begin, cu_xb_step_sum, cu_xb_step_end, cu_xb_sub_fit, cu_xb_sub_reserve, cu_xb_sub_issue, cu_xb_sub_issue_step,
     cu_xb_sub_join, cu_xb_sub_busy, cu_xb_sub_copy, cu_xb_sub_copy_drop, cu_xb_issue_split,
+    cu_tensor_upload_rows,
 };
 extern "C" COLI_CUDA_DLLEXPORT const CuTierOps *coli_cuda_tier_ops(void) { return &g_ops; }
