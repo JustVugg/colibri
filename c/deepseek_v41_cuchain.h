@@ -90,13 +90,15 @@ static int v41u_cand_on(const Cfg *c) {   /* deepseek_v41_chain.h's v41c_cand_on
     int cs = c->candidate_source;
     return cs >= 0 && cs < c->n_layers && c->index_source[cs] && c->compress_ratio[cs] > 0;
 }
-/* A prompt's rows layer by layer, at most COLI_CUDA_V41_SEG of them (4096) at once: a longer one
+/* A prompt's rows layer by layer, at most COLI_CUDA_V41_SEG of them (16384) at once: a longer one
  * goes in segments of whole chunks, each through every layer before the next, so what a prompt's
  * rows hold on the device (their streams, mixes, shared expert and candidate mask) stays what
  * the tier left the chain (v41u_plan_bytes). */
 static int v41u_seg_env(void) {
     static int seg = -1;
-    if (seg < 0) { const char *e = getenv("COLI_CUDA_V41_SEG"); seg = e && atoi(e) > 0 ? atoi(e) : 4096; }
+    /* 16384 (t151, the 9.6k ledger: 4096, three segments, 63.2 s and 102 GB from the disk; one segment 57.1 s and 74 GB,
+     * the same answer and the answers as fast); a segment the device refuses halves (v41u_forward_lm) */
+    if (seg < 0) { const char *e = getenv("COLI_CUDA_V41_SEG"); seg = e && atoi(e) > 0 ? atoi(e) : 16384; }
     return seg;
 }
 static int v41u_rows_env(void) {
