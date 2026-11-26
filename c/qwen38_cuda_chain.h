@@ -103,6 +103,8 @@ typedef struct {
     CcBuf *ms_bounce, *ms_tab, *ms_img, *ms_y; int *ms_cnt, *ms_cand; uint8_t *ms_mark; void **ms_slot;
     int ms_want, ms_n, ms_bad;
     unsigned long long ms_layers, ms_experts, ms_slots, ms_left; double ms_bytes, ms_copy_ms;
+    int ms_seg, *lmh_ids; size_t lmh_cap;   /* Q38_LM_HYBRID: a segment's layer staged once (ms_mark kept), its routes */
+    unsigned long long lmh_layers, lmh_prompts;
     CcBuf *ps; int ps_valid;   /* a prompt-end snapshot's DeltaNet states and PLE ring, copied down by the frame (q38cc_snap_down) */
     Q38CCLane lane2; int lane_cur, lane_rows;  /* a prompt chunk's other lane (q38cc_chunk_lanes), the lane whose buffers are in, the rows its host arrays hold */
     unsigned long long lane_chunks;
@@ -2665,23 +2667,21 @@ static int q38cc_ms_copy(const Slot *s, char *dst, size_t pg, const int64_t eb[3
     }
     return 1;
 }
-/* layer i's missed slots (dm_dev 0) of a chunk of n rows: their experts over the bus into the
- * staging, their entries in ms_img, the slots marked the card's (ms_n the experts, 0 none) */
-static int q38cc_ms_stage(Q38CChain *ch, Model *m, int i, int n, const int *ids) {
-    Cfg *c = &m->c; int E = c->experts, K = c->topk;
+/* layer i's nc candidates (ms_cand, their slots counted in ms_cnt, which it zeroes): those with
+ * Q38_MISS_STAGE_MIN slots or more, the most routed first, as many as the staging holds, over the
+ * bus into it, their entries in ms_img and ms_mark set (ms_n the experts, 0 none) */
+static int q38cc_ms_load(Q38CChain *ch, Model *m, int i, int nc) {
+    Cfg *c = &m->c; int E = c->experts;
+    int *cnt = ch->ms_cnt, *cand = ch->ms_cand;
     ch->ms_n = 0;
-    int64_t gb, db;
-    if (!q38cc_pool_types(m, i, &gb, &db)) return 1;
-    const size_t st = q38cc_lstride(ch, i), pg = Q38CC_PAD(gb), span = 2 * pg + (size_t)db;
-    const int64_t eb[3] = {gb, gb, db};
-    int cap = (int)(ch->dm_stage_size / st);
+    int64_t gb = 0, db = 0;
+    size_t st = 0;
+    int cap = 0;
+    if (q38cc_pool_types(m, i, &gb, &db)) { st = q38cc_lstride(ch, i); cap = st ? (int)(ch->dm_stage_size / st) : 0; }
     if (cap > E) cap = E;
-    if (cap < 1) return 1;
-    int *cnt = ch->ms_cnt, *cand = ch->ms_cand, nc = 0;
-    for (int a = 0; a < n * K; a++) {
-        const int e = ids[a];
-        if (!ch->dm_dev[a] && e >= 0 && e < E && cnt[e]++ == 0) cand[nc++] = e;
-    }
+    if (cap < 1) { for (int q = 0; q < nc; q++) cnt[cand[q]] = 0; return 1; }
+    const size_t pg = Q38CC_PAD(gb), span = 2 * pg + (size_t)db;
+    const int64_t eb[3] = {gb, gb, db};
     /* an expert's copy (1.45 to 2.09 MB at ~13 GB/s, and the host's copy into page-locked RAM) costs
      * about as much as six or seven of its slots on the host: those with fewer stay the host's */
     const int need = q38cc_ms_min();
@@ -2727,17 +2727,50 @@ static int q38cc_ms_stage(Q38CChain *ch, Model *m, int i, int n, const int *ids)
         x->g = g; x->u = g + pg; x->d = g + 2 * pg;
         ch->ms_mark[cand[j]] = 1;
     }
+    __sync_synchronize();   /* the entries (mapped memory) before the card's copy of them */
+    ch->ms_n = h; ch->ms_layers++; ch->ms_experts += (unsigned long long)h;
+    ch->ms_bytes += (double)h * (double)st; ch->ms_copy_ms += (now_s() - t0) * 1e3;
+    return 1;
+}
+/* layer i's missed slots (dm_dev 0) of a chunk of n rows: their experts over the bus into the
+ * staging (q38cc_ms_load), the slots marked the card's */
+static int q38cc_ms_stage(Q38CChain *ch, Model *m, int i, int n, const int *ids) {
+    Cfg *c = &m->c; int E = c->experts, K = c->topk;
+    int *cnt = ch->ms_cnt, *cand = ch->ms_cand, nc = 0;
+    for (int a = 0; a < n * K; a++) {
+        const int e = ids[a];
+        if (!ch->dm_dev[a] && e >= 0 && e < E && cnt[e]++ == 0) cand[nc++] = e;
+    }
+    if (!q38cc_ms_load(ch, m, i, nc)) return 0;
+    if (!ch->ms_n) return 1;
     unsigned long long left = 0, took = 0;
     for (int a = 0; a < n * K; a++) {
         const int e = ids[a];
         if (ch->dm_dev[a] || e < 0 || e >= E) continue;
         if (ch->ms_mark[e]) { ch->dm_dev[a] = 1; took++; } else left++;
     }
-    for (int j = 0; j < h; j++) ch->ms_mark[cand[j]] = 0;
-    __sync_synchronize();   /* the entries (mapped memory) before the card's copy of them */
-    ch->ms_n = h; ch->ms_layers++; ch->ms_experts += (unsigned long long)h; ch->ms_slots += took; ch->ms_left += left;
-    ch->ms_bytes += (double)h * (double)st; ch->ms_copy_ms += (now_s() - t0) * 1e3;
+    for (int q = 0; q < ch->ms_n; q++) ch->ms_mark[cand[q]] = 0;
+    ch->ms_slots += took; ch->ms_left += left;
     return 1;
+}
+/* Q38_LM_HYBRID: a layer-major segment's layer i, the routes of its nr rows (ids): the experts
+ * neither the card nor the host pool holds over the bus once for every chunk of the segment
+ * (q38cc_ms_load), ms_mark kept for the chunks' serves (q38cc_lmh_end clears it) */
+static int q38cc_lmh_stage(Q38CChain *ch, Model *m, int i, int nr, const int *ids) {
+    Cfg *c = &m->c; int E = c->experts, K = c->topk;
+    const uint8_t *res = ch->dm_res + (size_t)i * E;
+    int *cnt = ch->ms_cnt, *cand = ch->ms_cand, nc = 0;
+    for (int a = 0; a < nr * K; a++) {
+        const int e = ids[a];
+        if (e >= 0 && e < E && !res[e] && cnt[e]++ == 0) cand[nc++] = e;
+    }
+    if (!q38cc_ms_load(ch, m, i, nc)) return 0;
+    if (ch->ms_n) ch->lmh_layers++;
+    return 1;
+}
+static void q38cc_lmh_end(Q38CChain *ch) {
+    for (int q = 0; q < ch->ms_n; q++) ch->ms_mark[ch->ms_cand[q]] = 0;
+    ch->ms_n = 0;
 }
 /* the card's call of the staged experts of layer i (q38cc_ms_stage's) into ms_y, once their copy landed: after the
  * layer's sum, in the layer's dm_hid, which that sum has read */
@@ -2793,6 +2826,14 @@ static int q38cc_dm_serve(Q38CChain *ch, Model *m, int i, int n, unsigned v) {
     if (big && ch->ms_want && nmiss) {   /* Q38_MISS_STAGE: the missed experts the staging holds go to the card */
         if (!q38cc_ms_stage(ch, m, i, n, ids)) return 0;
         if (ch->ms_n) { const int was = nmiss; nmiss = 0; for (int a = 0; a < n * K; a++) nmiss += !ch->dm_dev[a]; ch->dm_pairs -= (unsigned long long)(was - nmiss); }
+    } else if (big && ch->ms_seg && ch->ms_n && nmiss) {   /* Q38_LM_HYBRID: the segment's staged experts (q38cc_lmh_stage) */
+        int took = 0;
+        for (int a = 0; a < n * K; a++) {
+            const int e = ids[a];
+            if (!ch->dm_dev[a] && e >= 0 && e < E && ch->ms_mark[e]) { ch->dm_dev[a] = 1; took++; }
+        }
+        ch->ms_slots += (unsigned long long)took; ch->ms_left += (unsigned long long)(nmiss - took);
+        ch->dm_pairs -= (unsigned long long)took; nmiss -= took;
     }
     if (!npc && !nmiss && q38cc_dm_skips(ch, n, 0)) { ch->dm_skip++; ch->dm_spin_ms += (t1 - t0) * 1e3; return 1; }   /* the device went on */
     if (nmiss && !q38_moe_decode_grouped(m, &m->L[i], i, x, n, ch->host_routed, NULL, 1, 0, ids, w, ch->dm_dev)) {
@@ -3531,6 +3572,67 @@ static void q38cc_df_ctx(Model *m, int n, int pos0) {
     DfDrafter *df = q38cc_df(m);
     if (df && !df_ctx(df, n, pos0)) { fprintf(stderr, "[dflash] the drafter's rows failed: drafts off\n"); df->on = 0; }
 }
+/* ---- Q38_LM_HYBRID: a layer-major prompt's hybrid layers (local, on) -----------------------
+ * Under a RAM cap every layer is hybrid, and q38cc_forward_lm declined the prompt: chunk by chunk,
+ * each chunk's layer staged its missed experts again (Q38_MISS_STAGE), 64 GiB over the bus and 42 GB
+ * from the disk for a 9.9k-token prompt whose experts are 40 GB. Layer by layer, a hybrid layer's
+ * chunks route first (the mixer and the router, the same ops as their second pass), the experts
+ * neither the card nor the host pool holds that the segment's rows take go over the bus once
+ * (q38cc_lmh_stage), and then each chunk runs the layer as the chunk path's Q38_MISS_STAGE layer:
+ * its residents on the card, the host's slots past the staging served before its sum, the staged
+ * experts' call into ms_y added after. Q38_LM_HYBRID=0: such a prompt chunk by chunk. */
+static int q38cc_lmh_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_LM_HYBRID"); on = !(e && *e == '0'); }
+    return on;
+}
+/* a prompt with hybrid layers can go layer by layer: the staging the misses' alone, its buffers */
+static int q38cc_lmh_ok(Q38CChain *ch, Model *m, int seg) {
+    if (!q38cc_lmh_on() || !q38cc_ms_on() || ch->ms_bad || !ch->dm_stage || ch->ls_n > 0 || !cc_fetch_ready()) return 0;
+    for (int j = 0; j < m->c.layers; j++) if (ch->dm_frn[j] > 0) return 0;
+    if (!q38cc_ms_ready(ch, m) || ch->ms_bad) return 0;
+    const size_t need = (size_t)seg * m->c.topk;
+    if (ch->lmh_cap < need) {
+        int *a = realloc(ch->lmh_ids, need * sizeof(int));
+        if (!a) return 0;
+        ch->lmh_ids = a; ch->lmh_cap = need;
+    }
+    return 1;
+}
+/* layer i's routes for the segment's chunks (their mixer and router, as their second pass will
+ * compute them) into lmh_ids, then its missed experts staged once (q38cc_lmh_stage). 1, 0 lost */
+static int q38cc_lmh_routes(Q38CChain *ch, Model *m, Layer *l, int i, int g0, int gn, int rows) {
+    Cfg *c = &m->c; int E = c->experts, K = c->topk;
+    const size_t io = (size_t)i * ch->rows * K;
+    for (int c0 = g0; c0 < g0 + gn; c0 += rows) {
+        const int n = g0 + gn - c0 < rows ? g0 + gn - c0 : rows;
+        CcRoute rp = {n, E, K, 0, 0, E, 0, 0, (int)io, K, (int)io, K, 1, 1, c->norm_topk ? 1 : 0, 1.f, 1.f, 0.f};
+        if (!q38cc_frame_begin(ch)) return 0;
+        ch->hyp = ch->hyper_all; ch->hoff = c0 - g0;
+        int ok = q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m) &&
+                 cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n) && cc_route(ch->lg, NULL, ch->dm_ids, ch->dm_w, &rp) &&
+                 cc_copy(ch->dm_idsd, io, ch->dm_ids, io, (size_t)n * K) && cc_submit(1);
+        if (!ok) return 0;
+        memcpy(ch->lmh_ids + (size_t)(c0 - g0) * K, (const int *)cc_ptr(ch->dm_idsd) + io, (size_t)n * K * sizeof(int));
+    }
+    return q38cc_lmh_stage(ch, m, i, gn, ch->lmh_ids);
+}
+/* a chunk's hybrid layer i, its mixer read: the card's residents, the host's slots past the
+ * staging, the sum, the segment's staged experts into ms_y and added */
+static int q38cc_lmh_chunk(Q38CChain *ch, Model *m, Layer *l, int i, int n) {
+    unsigned v = 0;
+    cc_host_wait_arm(ch->dm_hfl);
+    int ok = q38cc_dm_layer_a(ch, m, l, i, n, &v);
+    ch->ms_seg = 1;
+    if (ok && v) ok = q38cc_dm_serve(ch, m, i, n, v);
+    ch->ms_seg = 0;
+    ok = ok && q38cc_dm_layer_b(ch, m, i, n, v);
+    if (ok && ch->ms_n) {
+        CcEw add = {CC_EW_ADD, n * m->c.hidden, m->c.hidden, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+        ok = q38cc_ms_card(ch, m, i, n) && cc_ew(ch->dm_y, ch->dm_y, ch->ms_y, NULL, NULL, &add);
+    }
+    return ok;
+}
 static int q38cc_forward_lm(Model *m, Q38CChain *ch, const int *ids, int S, int pos_base, int nlogits,
                             float *hyper_h, int want_streams, float *logit, int rows) {
     Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, L = c->layers, E = c->experts, V = c->vocab, K = c->topk;
@@ -3538,8 +3640,10 @@ static int q38cc_forward_lm(Model *m, Q38CChain *ch, const int *ids, int S, int 
     ch->hyp = NULL; ch->hoff = 0;
     if (!q38cc_dm_begin(ch, m, rows)) return cc_lost() ? -1 : 0;
     if (q38cc_dm_tab(ch, rows) != ch->dm_tabb) return 0;   /* nothing stages: the chunks read it either way */
-    for (int i = 0; i < L; i++) if (ch->dm_part[i]) return 0;   /* a hybrid layer: the chunks' host steps */
+    int hyb = 0;
+    for (int i = 0; i < L; i++) hyb |= ch->dm_part[i];
     const int SEG = (q38cc_lm_rows() / rows > 0 ? q38cc_lm_rows() / rows : 1) * rows, seg = S < SEG ? S : SEG;
+    if (hyb && !q38cc_lmh_ok(ch, m, seg)) return cc_lost() ? -1 : 0;   /* a hybrid layer: the chunks' host steps */
     int nlast = 0;   /* the rows of the last chunk: each layer's routes in dm_idsd are its */
     if (!cc_reserve(&ch->hyper_all, (size_t)seg * W * 4, CC_DEV)) return 0;
     float *cs_all = half ? malloc((size_t)S * half * 2 * sizeof(float)) : NULL;   /* every row's angles, once */
@@ -3579,10 +3683,12 @@ static int q38cc_forward_lm(Model *m, Q38CChain *ch, const int *ids, int S, int 
                 q38cc_kv_down(ch, m, i, n, pb);
                 if (c->is_attn[i]) ch->kv_valid[i] = pb + n;
             }
+            const int hyb_i = hyb && ch->dm_part[i];   /* Q38_LM_HYBRID: its routes first, its misses staged once */
+            if (hyb_i && !q38cc_lmh_routes(ch, m, l, i, g0, gn, rows)) { free(cs_all); return -1; }
             for (int c0 = g0, gs = g0, ge = g0; c0 < g0 + gn; c0 += rows) {
                 int n = g0 + gn - c0 < rows ? g0 + gn - c0 : rows;
                 if (c0 >= ge) {   /* the next chunks' routed experts in one call (q38cc_moe_group_rows), or this chunk's alone */
-                    const int G = q38cc_moe_group_rows(ch, m, c0, g0 + gn, rows);
+                    const int G = hyb_i ? 0 : q38cc_moe_group_rows(ch, m, c0, g0 + gn, rows);
                     gs = c0; ge = G > 0 ? c0 + G : c0;
                     if (G > 0 && !q38cc_moe_group(ch, m, l, i, c0, g0, G, rows, c0 == g0, c0 + G >= g0 + gn)) { free(cs_all); return -1; }
                 }
@@ -3590,6 +3696,7 @@ static int q38cc_forward_lm(Model *m, Q38CChain *ch, const int *ids, int S, int 
                 ch->hyp = ch->hyper_all; ch->hoff = c0 - g0;
                 int ok = 1;
                 if (c0 < ge) ok = ok && q38cc_moe_group_take(ch, m, l, i, c0 - gs, n);
+                else if (hyb_i) ok = ok && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m) && q38cc_lmh_chunk(ch, m, l, i, n);
                 else ok = ok && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m) &&
                           q38cc_dm_layer_lm(ch, m, l, i, n, c0 == g0, c0 + n >= g0 + gn);
                 ok = ok && q38cc_moe_apply(ch, m, n, ch->dm_y);
@@ -3604,7 +3711,7 @@ static int q38cc_forward_lm(Model *m, Q38CChain *ch, const int *ids, int S, int 
                 double t0 = now_s();
                 ok = ok && cc_submit(1);   /* the frame's stream: the next staged layer's copy goes on beside the next frames */
                 m->timers.seconds[Q38_TM_DENSE_MATMUL] += now_s() - t0; ch->wait_ms += (now_s() - t0) * 1e3;
-                if (!ok) { free(cs_all); return -1; }
+                if (!ok || (hyb_i && cc_host_wait_gave_up(ch->dm_hfl, "qwen38"))) { if (hyb_i) q38cc_lmh_end(ch); free(cs_all); return -1; }
                 if (want_streams && i == L - 1) memcpy(hyper_h + (size_t)c0 * W, cc_ptr(ch->hypd), (size_t)n * W * 4);   /* the frame is done */
                 /* layer i's books for these rows (q38cc_dm_books' for one layer; its K/V rows went down after the first pass) */
                 const int *idv = (const int *)cc_ptr(ch->dm_idsd) + (size_t)i * ch->rows * K;
@@ -3619,6 +3726,7 @@ static int q38cc_forward_lm(Model *m, Q38CChain *ch, const int *ids, int S, int 
                 if (i == L - 1) nlast = n;
                 ch->dn_where = Q38CC_DEV; ch->host_zero = 0;
             }
+            if (hyb_i) q38cc_lmh_end(ch);
         }
         if (q38cc_df(m)) {   /* the segment's rows into the drafter's cache */
             if (!q38cc_frame_begin(ch)) { free(cs_all); return -1; }
@@ -3635,6 +3743,7 @@ static int q38cc_forward_lm(Model *m, Q38CChain *ch, const int *ids, int S, int 
     }
     memcpy(logit, cc_ptr(ch->outd), (size_t)nlogits * V * sizeof(float));
     ch->lm_forwards++;
+    if (hyb) ch->lmh_prompts++;
     return 1;
 }
 
@@ -4335,6 +4444,9 @@ static void q38cc_report(Model *m) {
         fprintf(stderr, "[chain] qwen38: Q38_MISS_STAGE: %llu prompt layer steps had %llu missed experts (%.1f GiB) copied to the card "
                         "in %.1f ms, %llu slots computed there, %llu left to the host\n",
                 ch->ms_layers, ch->ms_experts, ch->ms_bytes / 1073741824.0, ch->ms_copy_ms, ch->ms_slots, ch->ms_left);
+    if (ch->lmh_prompts)
+        fprintf(stderr, "[chain] qwen38: Q38_LM_HYBRID: %llu prompts layer by layer with hybrid layers, %llu of their layer steps "
+                        "staged their missed experts once a segment (Q38_LM_HYBRID=0: chunk by chunk)\n", ch->lmh_prompts, ch->lmh_layers);
     if (ch->dm_skip)
         fprintf(stderr, "[chain] qwen38: %llu hybrid layer steps without a slot of the host's: the device went on without its word "
                         "(COLI_CUDA_CHAIN_HOST_SKIP=0: it waits)\n", ch->dm_skip);
