@@ -333,7 +333,7 @@ __global__ void __launch_bounds__(256) ccg_mla_core_k(const float *qa, const flo
  * chunk of 1024 rows took ~400 ms a layer). A warp a position: its lanes' strided partials of each head's
  * dot in order, the same butterfly; each head's tile max, exponents and the same sum tree (red's halving
  * from 64 values: the steps past 64 add zeros); each thread's dims of every head, positions in order. */
-template <int HG>
+template <int HG, int PQ, bool V2>
 __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const float *qr, const float *lc, const float *rc, const int *sel,
                                                          float *ob, CcMlaCore p) {
     COLI_PDL_WAIT();
@@ -344,8 +344,9 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
     const int hg = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int K = p.K, R = p.R;
     float *qs = hs_, *qrs = qs + HG * K, *sc = qrs + HG * R, *rd = sc + HG * 64;
-    /* GLM-5.3's latent (512): the values' loop on pairs of dims and fours of weights (sc aligned to 16 bytes then) */
-    const bool v2 = K == 512 && (R & 3) == 0 && !(p.lat_off & 1) && !(p.lat_row & 1);
+    /* V2, GLM-5.3's latent (512; the launch checks it): the values' loop on pairs of dims and fours of weights (sc aligned
+     * to 16 bytes then); PQ 4: a warp scores four positions at once, each query value read once for them */
+    constexpr int DPT = V2 ? 2 : 4;
     for (int x = tid; x < HG * K; x += 256) {
         const int h = x / K, i = x - h * K;
         qs[x] = qa[p.qa_off + s * p.qa_row + (hg * HG + h) * p.qa_seg + i];
@@ -363,9 +364,12 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
         if (c >= 0) { n = c; list = true; }
     }
     __syncthreads();
-    float acc[HG][4];
+    float acc[HG][DPT];
     #pragma unroll
-    for (int h = 0; h < HG; h++) { acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.f; }
+    for (int h = 0; h < HG; h++) {
+        #pragma unroll
+        for (int k = 0; k < DPT; k++) acc[h][k] = 0.f;
+    }
     for (int t0 = 0; t0 < n; t0 += 64) {
         const int cnt = n - t0 < 64 ? n - t0 : 64;
         if (tid < 64) {
@@ -374,6 +378,7 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
             tp[tid] = t;
         }
         __syncthreads();
+        if (PQ == 1) {
         for (int j = warp; j < cnt; j += 8) {   /* a warp a position: its latent once, every head's dot */
             const int t = tp[j];
             float a[HG];
@@ -397,6 +402,55 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
                 const float tot = cg_warp_sum(a[h]);
                 if (lane == 0) sc[h * 64 + j] = t >= 0 ? tot * p.scale : -3.0e38f;
             }
+        }
+        } else {
+        for (int g0 = warp; g0 < cnt; g0 += 32) {   /* a warp four positions (g0, +8, +16, +24): each query value read once for them */
+            int tq[4], lo[4], ro[4];
+            #pragma unroll
+            for (int q = 0; q < 4; q++) {
+                const int j = g0 + 8 * q;
+                tq[q] = j < cnt ? tp[j] : -1;
+                const int t = tq[q] >= 0 ? tq[q] : 0;
+                lo[q] = p.lat_off + t * p.lat_row; ro[q] = p.rope_off + t * p.rope_row;
+            }
+            float a[4][HG];
+            #pragma unroll
+            for (int q = 0; q < 4; q++) {
+                #pragma unroll
+                for (int h = 0; h < HG; h++) a[q][h] = 0.f;
+            }
+            for (int i = lane; i < K; i += 32) {   /* each (position, head)'s dot: the lane's columns in order */
+                float v[4];
+                #pragma unroll
+                for (int q = 0; q < 4; q++) v[q] = tq[q] >= 0 ? lc[lo[q] + i] : 0.f;
+                #pragma unroll
+                for (int h = 0; h < HG; h++) {
+                    const float qv = qs[h * K + i];
+                    #pragma unroll
+                    for (int q = 0; q < 4; q++) a[q][h] += qv * v[q];
+                }
+            }
+            for (int i = lane; i < R; i += 32) {
+                float v[4];
+                #pragma unroll
+                for (int q = 0; q < 4; q++) v[q] = tq[q] >= 0 ? rc[ro[q] + i] : 0.f;
+                #pragma unroll
+                for (int h = 0; h < HG; h++) {
+                    const float qv = qrs[h * R + i];
+                    #pragma unroll
+                    for (int q = 0; q < 4; q++) a[q][h] += qv * v[q];
+                }
+            }
+            #pragma unroll
+            for (int q = 0; q < 4; q++) {
+                const int j = g0 + 8 * q;
+                #pragma unroll
+                for (int h = 0; h < HG; h++) {
+                    const float tot = cg_warp_sum(a[q][h]);
+                    if (lane == 0 && j < cnt) sc[h * 64 + j] = tq[q] >= 0 ? tot * p.scale : -3.0e38f;
+                }
+            }
+        }
         }
         __syncthreads();
         for (int h = warp; h < HG; h += 8) {   /* each head's tile max (exact in any order) and exponents */
@@ -424,7 +478,7 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
             __syncthreads();
         }
         if (tid < HG && live[tid]) ll[tid] = ll[tid] * cr[tid] + rd[tid * 64];
-        if (v2) {   /* a latent of 512: a thread's two adjacent dims, a position's pair in one load, four positions' weights in one */
+        if (V2) {   /* a latent of 512: a thread's two adjacent dims, a position's pair in one load, four positions' weights in one */
             #pragma unroll
             for (int h = 0; h < HG; h++) if (live[h]) { acc[h][0] *= cr[h]; acc[h][1] *= cr[h]; }
             for (int j0 = 0; j0 < cnt; j0 += 4) {
@@ -446,7 +500,7 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
             }
         } else {
             #pragma unroll
-            for (int k = 0; k < 4; k++) {   /* each live head's dims, the positions in order */
+            for (int k = 0; k < DPT; k++) {   /* each live head's dims, the positions in order */
                 const int i = tid + 256 * k;
                 if (i >= K) break;
                 #pragma unroll
@@ -466,9 +520,9 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
     for (int h = 0; h < HG; h++) {
         const float inv = ll[h] > 0.f ? 1.f / ll[h] : 0.f;
         const int o0 = p.o_off + s * p.o_row + (hg * HG + h) * p.o_seg;
-        if (v2) { ob[o0 + 2 * tid] = acc[h][0] * inv; ob[o0 + 2 * tid + 1] = acc[h][1] * inv; continue; }
+        if (V2) { ob[o0 + 2 * tid] = acc[h][0] * inv; ob[o0 + 2 * tid + 1] = acc[h][DPT - 1] * inv; continue; }
         #pragma unroll
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < DPT; k++) {
             const int i = tid + 256 * k;
             if (i >= K) break;
             ob[o0 + i] = acc[h][k] * inv;
@@ -751,11 +805,20 @@ static int cc_mla_core(CcBuf *qabs, CcBuf *qr, CcBuf *lat, CcBuf *rope, CcBuf *s
     /* a prompt chunk's rows' heads in groups (ccg_mla_core_hg_k): 16 or 8 of them where H divides and their queries
      * fit; fewer than 16 rows (a decode step, a verify) keep a block a head, which spreads them over the device */
     const size_t s16 = (size_t)(16 * (p->K + p->R) + 2 * 16 * 64) * sizeof(float), s8 = (size_t)(8 * (p->K + p->R) + 2 * 8 * 64) * sizeof(float);
-    const int HG = !hg_on || p->S < 16 ? 0 : p->H % 16 == 0 && s16 <= 48 * 1024 ? 16 : p->H % 8 == 0 && s8 <= 48 * 1024 ? 8 : 0;
+    const int want8 = hge && atoi(hge) == 8;   /* COLI_CUDA_MLA_HG=8: groups of 8 */
+    const int HG = !hg_on || p->S < 16 ? 0 : !want8 && p->H % 16 == 0 && s16 <= 48 * 1024 ? 16 : p->H % 8 == 0 && s8 <= 48 * 1024 ? 8 : 0;
+    const char *pqe = getenv("COLI_CUDA_MLA_PQ");   /* 4: a warp scores four positions at once */
+    const int PQ = pqe && atoi(pqe) == 4 ? 4 : 1;
+    const bool V2 = p->K == 512 && (p->R & 3) == 0 && !(p->lat_off & 1) && !(p->lat_row & 1);
     const float *q2 = p->R > 0 ? fp(qr) : fp(qabs), *r2 = p->R > 0 ? fp(rope) : fp(lat);
     const int *sl = b.sel_row > 0 ? (const int *)fp(sel) : (const int *)nullptr;
-    if (HG == 16) coli_launch(ccg_mla_core_hg_k<16>, dim3((unsigned)(p->H / 16), (unsigned)p->S), 256, s16, c->stream, fp(qabs), q2, fp(lat), r2, sl, fpw(clat), b);
-    else if (HG == 8) coli_launch(ccg_mla_core_hg_k<8>, dim3((unsigned)(p->H / 8), (unsigned)p->S), 256, s8, c->stream, fp(qabs), q2, fp(lat), r2, sl, fpw(clat), b);
+#define CG_MLA_HG(HG_, PQ_, V2_, SM_) coli_launch(ccg_mla_core_hg_k<HG_, PQ_, V2_>, dim3((unsigned)(p->H / HG_), (unsigned)p->S), 256, SM_, \
+                                               c->stream, fp(qabs), q2, fp(lat), r2, sl, fpw(clat), b)
+    if (HG == 16 && V2) { if (PQ == 4) CG_MLA_HG(16, 4, true, s16); else CG_MLA_HG(16, 1, true, s16); }
+    else if (HG == 8 && V2) { if (PQ == 4) CG_MLA_HG(8, 4, true, s8); else CG_MLA_HG(8, 1, true, s8); }
+    else if (HG == 16) CG_MLA_HG(16, 1, false, s16);
+    else if (HG == 8) CG_MLA_HG(8, 1, false, s8);
+#undef CG_MLA_HG
     else coli_launch(ccg_mla_core_k, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(qabs), q2, fp(lat), r2, sl, fpw(clat), b);
     return launched(c, "mla core");
 }

@@ -214,6 +214,24 @@ static void test_mla_core(int H, int K, int R, int S, int pb, int kv_start, int 
     std::vector<float> y0 = down<float>(ob, (size_t)S * orow);
     snprintf(what, sizeof what, "mla core H %d K %d R %d S %d: a block a head and the default, the same bits", H, K, R, S);
     ck(ok0 && !memcmp(y0.data(), y.data(), y.size() * sizeof(float)), what);
+    /* four positions a warp (COLI_CUDA_MLA_PQ=4), with groups of 16 and of 8 heads: the same bits again */
+    const char *hgs[2] = {"16", "8"};
+    for (int g = 0; g < 2; g++) {
+#ifdef _WIN32
+        _putenv_s("COLI_CUDA_MLA_PQ", "4"); _putenv_s("COLI_CUDA_MLA_HG", hgs[g]);
+#else
+        setenv("COLI_CUDA_MLA_PQ", "4", 1); setenv("COLI_CUDA_MLA_HG", hgs[g], 1);
+#endif
+        const int okp = T->begin() && T->zero(ob, 0, (size_t)S * orow) && T->mla_core(qb, rb, lb, R ? pb2 : NULL, list ? sb : NULL, ob, &cp) && T->submit(1);
+#ifdef _WIN32
+        _putenv_s("COLI_CUDA_MLA_PQ", ""); _putenv_s("COLI_CUDA_MLA_HG", "");
+#else
+        unsetenv("COLI_CUDA_MLA_PQ"); unsetenv("COLI_CUDA_MLA_HG");
+#endif
+        std::vector<float> yp = down<float>(ob, (size_t)S * orow);
+        snprintf(what, sizeof what, "mla core H %d K %d R %d S %d: four positions a warp, heads by %s, the same bits", H, K, R, S, hgs[g]);
+        ck(okp && !memcmp(yp.data(), y.data(), y.size() * sizeof(float)), what);
+    }
     CcBuf *all[] = {qb, rb, lb, pb2, sb, ob};
     for (CcBuf *x : all) T->free(x);
 }
