@@ -109,6 +109,7 @@ static size_t g_g53_cud;    /* the room the dense matrices take there (cud_open)
 #endif
 #include "compat.h"
 #include "coli_env.h"
+#include "coli_team_pin.h"  /* COLI_TEAM_PIN: a decode's team pinned one a core, a prompt's free */
 #include "serve_poll.h"          /* CANCEL a meta' turno (#1332) */
 #include "route_trace.h"
 #include "expert_ledger.h"   /* G53_LOOKAHEAD: which experts to read ahead, by measured precision */
@@ -2550,6 +2551,7 @@ static int g53la_read_one(GModel *m, int layer, int eid) {
 }
 static void *g53la_main(void *arg) {
     (void)arg;
+    coli_team_unpin_self();   /* not its starter's pinned core */
     pthread_mutex_lock(&g_g53la.mx);
     for (;;) {
         while (!g_g53la.have) pthread_cond_wait(&g_g53la.cv, &g_g53la.mx);
@@ -2855,6 +2857,7 @@ static int g53fa_threads(void) {   /* G53_FETCH_THREADS: the readers (4) */
 }
 static void *g53fa_main(void *arg) {
     (void)arg;
+    coli_team_unpin_self();   /* not its starter's pinned core */
     unsigned seen = 0;
     pthread_mutex_lock(&g_g53fa.mx);
     for (;;) {
@@ -3503,6 +3506,7 @@ typedef struct {
 } Glm53Readahead;
 
 static void *glm53_readahead_run(void *arg) {
+    coli_team_unpin_self();   /* not its starter's pinned core */
     Glm53Readahead *r = arg;
     LCache *cache = &r->m->ecache[r->layer];
     for (;;) {
@@ -4758,6 +4762,7 @@ static void glm_echo(unsigned long long id, int pos, int token,
  * n - need are left unset. */
 static float *forward_span_rows(GModel *m, GSession *s, const int *tokens, int n,
                                 const float *vision, int n_vision, int need) {
+    coli_team_mode(n <= 8);   /* COLI_TEAM_PIN=1: a decode step's (or a verify's few rows) team pinned, a prompt's free */
     const Cfg *c = &m->c;
     const int H = c->hc_mult;
     const int start = s->filled;   /* NON 'base': nel ciclo dei layer e' gia' preso */

@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include "xtier.h"
+#include "coli_team_pin.h"
 
 typedef struct {
     pthread_t th; pthread_mutex_t mx; pthread_cond_t cv;
@@ -28,6 +29,7 @@ static int xtpf_on(void) {
 }
 static void *xtpf_main(void *arg) {
     XtPf *p = (XtPf *)arg;
+    coli_team_unpin_self();   /* not its starter's pinned core */
     pthread_mutex_lock(&p->mx);
     for (;;) {
         while (!p->busy) pthread_cond_wait(&p->cv, &p->mx);

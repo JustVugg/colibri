@@ -623,6 +623,12 @@ def env_for_engine(a, arch, plan=None):
             if perf and phys and perf < phys:
                 env["OMP_NUM_THREADS"] = str(bound_team(phys, cgroup_cpu_quota(), allowed_cpu_count()))
                 env.setdefault("COLI_VK_HYBRID_SCHED", "dynamic")
+                # GLM-5.3: a decode's team pinned one a core by the engine (coli_team_pin.h), a prompt's
+                # left free. Bound for the whole run (OMP_PROC_BIND=close) its decode gained 5% (t175) but
+                # a server's first long prompt took 7 s longer (t179): the helper threads inherited the
+                # bound main thread's core.
+                if arch == "glm53" and sys.platform.startswith("linux"):
+                    env.setdefault("COLI_TEAM_PIN", "1")
                 # the team as measured: omp_tune.h's probe would see the E-cores' slower region
                 # and take them out again
                 env.pop("COLI_OMP_TEAM_AUTO", None)

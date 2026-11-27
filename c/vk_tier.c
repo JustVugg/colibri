@@ -25,6 +25,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <time.h>
+#include "coli_team_pin.h"
 #include "compat.h"
 #include <errno.h>
 #include "vk_tier.h"
@@ -508,6 +509,7 @@ static void push_done_v(int layer, int eid, int ok, int copy_failed, ColiVkTenso
 static void stage_put(uint8_t *b, size_t n);   /* a note's staging buffer back (vkt_note) */
 static void *uploader(void *arg) {
     (void)arg;
+    coli_team_unpin_self();   /* not its starter's pinned core (coli_team_pin.h) */
     for (;;) {
         pthread_mutex_lock(&T.mx);
         while (!T.qn && !T.stop) pthread_cond_wait(&T.cv, &T.mx);
