@@ -3585,7 +3585,7 @@ typedef struct {
 } Glm53Readahead;
 
 static void *glm53_readahead_run(void *arg) {
-    coli_team_unpin_self();   /* not its starter's pinned core */
+    coli_team_unpin_only();   /* not its starter's pinned core (a short-lived thread: its id not kept) */
     Glm53Readahead *r = arg;
     LCache *cache = &r->m->ecache[r->layer];
     for (;;) {
