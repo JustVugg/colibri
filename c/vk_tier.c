@@ -238,6 +238,7 @@ static struct {
     unsigned long long st_direct;                           /* matrices up from page-locked RAM as they are (st_put) */
     unsigned long long st_prefill;                          /* streamed experts filled beside the residents' sub-batches */
     int idle_ok; unsigned long long idle_n; double idle_ms;  /* COLI_VK_TIER_IDLE: the CPU's experts the engine computed while a join would wait */
+    double idle_step_ms;                                     /* this step's: the CPU share's time the stream rule measures includes it */
     /* pool_copy (COLI_VK_TIER_POOL_COPY): a big step's host pool experts of block types go
      * through the slots too, copied there on the device (st_copy_group) instead of read in
      * place by the GEMMs; bpool[e] marks them in the step */
@@ -1511,7 +1512,7 @@ static int st_join_half(int h) {
     if (T.idle_ok) {   /* the engine's CPU experts while the device still computes this half */
         const double ti = vkt_now_ms();
         while (!coli_vk_xb_sub_ready(h) && T.c.cpu_idle(T.c.load_ctx)) T.idle_n++;
-        T.idle_ms += vkt_now_ms() - ti;
+        T.idle_ms += vkt_now_ms() - ti; T.idle_step_ms += vkt_now_ms() - ti;
     }
 #endif
     double dms = 0, t0 = vkt_now_ms();
@@ -1678,7 +1679,7 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
     }
     T.st_kept += (unsigned long long)nkept; T.st_kept_rows += (unsigned long long)kept_rows;
     if (!ndev && !nst && !nd2 && !T.hy_n) return 0;
-    T.idle_ok = 0;
+    T.idle_ok = 0; T.idle_step_ms = 0;
 #ifdef VKT_SUB_READY
     if (nkept && T.c.cpu_plan && T.c.cpu_idle && idle_on()) {   /* the CPU's experts, computed while the joins would wait */
         int *ce = malloc((size_t)nkept * sizeof(int)), nc = 0;
@@ -1971,6 +1972,7 @@ static int join_big_run(const float **rows) {
         T.d2_inflight = 0;
     }
     int cpu_pairs = T.big_n - T.big_taken - hn;   /* the engine's own */
+    tc += T.idle_step_ms; T.idle_step_ms = 0;     /* its experts computed inside the issue (COLI_VK_TIER_IDLE) count too */
     T.late_prev = T.cpu_row_ms; T.late_tc = tc; T.late_pairs = cpu_pairs;   /* vkt_cpu_late corrects it */
     if (cpu_pairs >= 32 && tc > 0) {
         double r = tc / cpu_pairs;
