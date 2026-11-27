@@ -7135,6 +7135,7 @@ static int vk_in_ram(void *ctx, int layer, int e) {
  * ram_given): fewer slots a layer, top-k at least (COLI_VK_TIER_HOST_GB sizes the pool
  * instead, and the cache keeps its size); the windows of the slots past it go. */
 static size_t g_v41_vk_slot_bytes;
+static int g_v41_cache_floor;   /* V41_CACHE_FLOOR's slots a layer (the tier's ram_floor) */
 static void vk_ram_given(void *ctx, size_t bytes) {
     Model *m = ctx;
     const Cfg *c = &m->c;
@@ -7147,6 +7148,7 @@ static void vk_ram_given(void *ctx, size_t bytes) {
         LCache *lc = &m->cache[i];
         if (!lc->slot) continue;
         int cap = lc->cap - cut;
+        if (cap < g_v41_cache_floor) cap = g_v41_cache_floor;
         if (cap < c->n_activated) cap = c->n_activated;
         if (cap < lc->n) cap = lc->n;   /* slots filled already stay */
         if (cap > lc->cap) cap = lc->cap;
@@ -7266,6 +7268,19 @@ static void vk_tier_start(Model *m, const char *snap, int cap) {
     const char *tm = getenv("COLI_VK_TIER_MTP");
     int want_mtp = tm && *tm ? *tm != '0' : !v41_tier_shares_ram();
     int stages = want_mtp && m->spec.active && c->spec_routed <= c->n_routed && c->spec_activated <= MOE_TOPK_MAX ? c->n_mtp : 0;
+    /* V41_CACHE_FLOOR (16): the RAM cache slots a layer the host pool leaves (at least top-k, at most the cache's). Its least
+     * had been top-k, 6: on an i5-13500 with 64 GB the pool took 41.8 GiB and the cache kept 6 slots a layer, the CPU's experts
+     * read from the disk over and over; 16 (the pool 38 GiB) gave six 256-token answers 9.70-9.74 tok/s against 9.11-9.17
+     * (t184, in turns). */
+    int floor_slots = c->n_activated;
+    {
+        const char *fe = getenv("V41_CACHE_FLOOR");
+        const int want_floor = fe && *fe ? atoi(fe) : xt_cuda() ? 16 : 0;   /* measured on the CUDA tier; the Vulkan one keeps top-k */
+        if (want_floor > floor_slots) floor_slots = want_floor;
+        if (floor_slots > cap) floor_slots = cap;
+        if (floor_slots < c->n_activated) floor_slots = c->n_activated;
+    }
+    g_v41_cache_floor = floor_slots;
     VktConfig vc = {.engine = "deepseek_v41", .layers = c->n_layers, .experts = c->n_routed,
                     .hidden = c->dim, .inter = c->moe_inter, .topk = c->n_activated,
                     .gate_up = gu, .down = dn, .layer_gate_up = lgu, .layer_down = ldn,
@@ -7273,7 +7288,7 @@ static void vk_tier_start(Model *m, const char *snap, int cap) {
                     .extra_layers = stages, .extra_gate_up = f, .extra_down = f,
                     .max_rows = MOE_ROW_CHUNK * c->n_activated,
                     .ram_reserve = expert * (size_t)cap * (size_t)c->n_layers,
-                    .ram_floor = expert * (size_t)c->n_activated * (size_t)c->n_layers, .ram_given = vk_ram_given,
+                    .ram_floor = expert * (size_t)floor_slots * (size_t)c->n_layers, .ram_given = vk_ram_given,
                     .ram_later = v41_state_later(m) + v41_ps_plan(),
                     .dense_bytes = v41_tier_dense_bytes(m), .chain_bytes = v41_tier_chain_bytes(m), .in_ram = vk_in_ram, .ram_ctx = m,
                     .load = vk_load, .release = vk_unhold, .load_ctx = m, .load_batch = vk_load_batch};
