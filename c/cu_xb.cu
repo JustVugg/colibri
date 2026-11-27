@@ -1327,6 +1327,14 @@ static int cu_xb_sub_out(int h, float *dst) {
     return 1;
 }
 static int cu_xb_sub_busy(int h) { return h >= 0 && h <= 1 && g_sub[h].inflight; }
+static int cu_xb_sub_ready(int h) {   /* its event recorded after the copy down has completed (no wait) */
+    if (h < 0 || h > 1 || !g_sub[h].inflight) return 1;
+    cudaSetDevice(C.dev);
+    const cudaError_t e = cudaEventQuery(g_sub[h].e1);
+    if (e == cudaSuccess) return 1;
+    if (e != cudaErrorNotReady) { cudaGetLastError(); return 1; }   /* the join reports it */
+    return 0;
+}
 
 /* the grouped step: not here (the tier then packs each sub-batch's rows) */
 static float *cu_xb_step_begin(int S, int K, const float *x) { (void)S; (void)K; (void)x; return NULL; }
@@ -1347,6 +1355,6 @@ static const CuTierOps g_ops = {
     cu_xb_stats,
     cu_xb_step_begin, cu_xb_step_sum, cu_xb_step_end, cu_xb_sub_fit, cu_xb_sub_reserve, cu_xb_sub_issue, cu_xb_sub_issue_step,
     cu_xb_sub_join, cu_xb_sub_busy, cu_xb_sub_copy, cu_xb_sub_copy_drop, cu_xb_issue_split,
-    cu_xb_step_x, cu_tensor_upload_rows, cu_xb_sub_out, cu_host_pin, cu_host_unpin,
+    cu_xb_step_x, cu_tensor_upload_rows, cu_xb_sub_out, cu_host_pin, cu_host_unpin, cu_xb_sub_ready,
 };
 extern "C" COLI_CUDA_DLLEXPORT const CuTierOps *coli_cuda_tier_ops(void) { return &g_ops; }

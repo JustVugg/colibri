@@ -223,6 +223,13 @@ typedef struct {
      * the first ones in order. A partial batch is consumed and released before the
      * next batch; 0 falls back to load for the next expert. */
     int  (*load_batch)(void *ctx, int layer, const int *eids, int n, VktExpertSrc *srcs, void **h);
+    /* Optional, the CUDA tier (COLI_VK_TIER_IDLE): a prompt step's experts the CPU keeps from the start,
+     * handed to the engine once the step is planned (cpu_plan, on the engine thread, inside vkt_issue);
+     * then, each time the step would wait for a sub-batch still on the device, cpu_idle(ctx) computes one
+     * of them into the engine's rows, as its CPU share would after the issue, and says whether any is
+     * left. The engine skips those after the issue. Called on the engine thread; no tier call from them. */
+    void (*cpu_plan)(void *ctx, int layer, const int *eids, int n);
+    int  (*cpu_idle)(void *ctx);
     /* Optional: layers past `layers` (an MTP head's) whose experts the engine holds in another
      * form (extra_gate_up, extra_down), with the same geometry: index them layers..
      * layers+extra_layers-1 in every call. They never stream (an MTP head's steps are a few

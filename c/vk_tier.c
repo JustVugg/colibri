@@ -237,6 +237,7 @@ static struct {
     double st_up_ms, st_load_ms, st_put_ms, st_commit_ms;   /* the cold experts' fill: all, the engine's reads, the conversions, the copies */
     unsigned long long st_direct;                           /* matrices up from page-locked RAM as they are (st_put) */
     unsigned long long st_prefill;                          /* streamed experts filled beside the residents' sub-batches */
+    int idle_ok; unsigned long long idle_n; double idle_ms;  /* COLI_VK_TIER_IDLE: the CPU's experts the engine computed while a join would wait */
     /* pool_copy (COLI_VK_TIER_POOL_COPY): a big step's host pool experts of block types go
      * through the slots too, copied there on the device (st_copy_group) instead of read in
      * place by the GEMMs; bpool[e] marks them in the step */
@@ -1329,6 +1330,13 @@ static int st_alloc(void) {
  * the next sub-batch's): a step's first cold experts filled beside its residents' sub-batches. t177, GLM-5.3 Flash's warm
  * 9.6k ledger: about 7 experts a layer found a free slot (the attention's prefetch had taken the rest), the prompt 36.49
  * and 36.3x s against 36.30 without: no gain, so not by default. */
+#ifdef VKT_SUB_READY
+static int idle_on(void) {   /* COLI_VK_TIER_IDLE (on): the CPU's experts of a prompt step computed while its joins would wait */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_TIER_IDLE"); on = !(e && *e == '0'); }
+    return on;
+}
+#endif
 static int prefill_on(void) {
 #ifdef VKT_SUB_OUT
     static int on = -1;
@@ -1499,6 +1507,13 @@ static void st_fill_group(int layer, const int *eids, const int *slots, int n, u
 static int st_join_half(int h) {
     VSub *b = &T.hf[h];
     if (!coli_vk_xb_sub_busy(h)) return 1;
+#ifdef VKT_SUB_READY
+    if (T.idle_ok) {   /* the engine's CPU experts while the device still computes this half */
+        const double ti = vkt_now_ms();
+        while (!coli_vk_xb_sub_ready(h) && T.c.cpu_idle(T.c.load_ctx)) T.idle_n++;
+        T.idle_ms += vkt_now_ms() - ti;
+    }
+#endif
     double dms = 0, t0 = vkt_now_ms();
     int ok = coli_vk_xb_sub_join(h, b->yout, &dms);
     T.wait_ms += vkt_now_ms() - t0;
@@ -1663,6 +1678,18 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
     }
     T.st_kept += (unsigned long long)nkept; T.st_kept_rows += (unsigned long long)kept_rows;
     if (!ndev && !nst && !nd2 && !T.hy_n) return 0;
+    T.idle_ok = 0;
+#ifdef VKT_SUB_READY
+    if (nkept && T.c.cpu_plan && T.c.cpu_idle && idle_on()) {   /* the CPU's experts, computed while the joins would wait */
+        int *ce = malloc((size_t)nkept * sizeof(int)), nc = 0;
+        if (ce) {
+            for (int e = 0; e < E && nc < nkept; e++) if (cls[e] == BC_CPU) ce[nc++] = e;
+            T.c.cpu_plan(T.c.load_ctx, layer, ce, nc);
+            free(ce);
+            T.idle_ok = 1;
+        }
+    }
+#endif
     /* The backend counts both halves, activation buffers, descriptor windows and
      * growth before allocating. Leave half of available RAM for CPU work too. */
     int half = T.st_half < n ? T.st_half : n;
@@ -1894,6 +1921,7 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
         }
         return 0;
     }
+    T.idle_ok = 0;   /* the joins after the issue: the engine's own CPU share runs then */
     T.steps++; T.served += (unsigned long long)total; T.st_steps++;
     T.S = S; T.K = K;
     T.t_issued = vkt_now_ms();
@@ -3984,8 +4012,8 @@ void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long lo
                 T.st_kept, T.st_kept_rows);
         if (T.st_load_ms + T.st_put_ms + T.st_commit_ms > 0)
             fprintf(stderr, " (the engine's reads %.0f ms, the conversions %.0f ms, the copies %.0f ms; %llu matrices up as they are; "
-                            "%llu experts filled beside the residents)",
-                    T.st_load_ms, T.st_put_ms, T.st_commit_ms, T.st_direct, T.st_prefill);
+                            "%llu experts filled beside the residents; %llu CPU experts computed while a join would wait, %.0f ms)",
+                    T.st_load_ms, T.st_put_ms, T.st_commit_ms, T.st_direct, T.st_prefill, T.idle_n, T.idle_ms);
         if (T.st_sums) fprintf(stderr, ", %llu steps summed on the device", T.st_sums);
         if (T.pc_experts) {
             char hc[32];

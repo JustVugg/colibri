@@ -2773,6 +2773,71 @@ static int g53_cpu1(GModel *m, int index, const float *x, const int *eids, int h
 /* Pairs i of one block that want[i] marks, on the CPU: their experts in first-seen
  * order, in blocks of the layer's cache slots as ffn_layer reads them, each computed
  * once for all its rows into ctb[i]. note: offer each to the tier. */
+/* COLI_VK_TIER_IDLE (the CUDA tier): a prompt step's experts the CPU keeps from the start, computed while the tier's
+ * issue waits for a sub-batch still on the device (vk_tier.h's cpu_plan/cpu_idle), each as ffn_vk_cpu computes it: its
+ * rows gathered in pair order, one mlp3_rows, its products into ctb by pair. ffn_layer_vk then leaves them out of the
+ * CPU share after the issue and gives the tier their notes there (none from inside the issue; a slot reused meanwhile
+ * gives none). The same products in the same places, summed in rank order as before. */
+static struct {
+    int on, index, rows, K, n, next, cap, rcap;
+    GModel *m; const float *x, *wb; const int *ib;
+    float *ctb, *sg, *su, *tmp, *xg;
+    int *eids, *slot_e, *rws; uint8_t *done;
+} g_g53i;
+static void g53i_plan(void *ctx, int layer, const int *eids, int n) {
+    (void)ctx;
+    if (!g_g53i.on || layer != g_g53i.index || n < 1 || n > g_g53i.cap) return;
+    memcpy(g_g53i.eids, eids, (size_t)n * sizeof(int));
+    g_g53i.n = n; g_g53i.next = 0;
+}
+static int g53i_idle(void *ctx) {
+    (void)ctx;
+    if (!g_g53i.on || g_g53i.next >= g_g53i.n) return 0;
+    GModel *m = g_g53i.m;
+    const Cfg *c = &m->c;
+    const int D = c->hidden, index = g_g53i.index, K = g_g53i.K, n = g_g53i.rows * K, eid = g_g53i.eids[g_g53i.next++];
+    int so[1], tr[1];
+    expert_block_read(m, index, &eid, 1, so, tr);
+    Slot *slot = &m->ecache[index].s[so[0]];
+    slot->used = ++m->clock;
+    Mat gate, up, down;
+    expert_mats(m, index, slot, &gate, &up, &down);
+    int R = 0;
+    for (int i = 0; i < n; i++) if (g_g53i.wb[i] != 0.0f && g_g53i.ib[i] == eid) {
+        memcpy(g_g53i.xg + (size_t)R * D, g_g53i.x + (size_t)(i / K) * D, (size_t)D * sizeof(float));
+        g_g53i.rws[R++] = i;
+    }
+    if (R) {
+        mlp3_rows(g_g53i.tmp, g_g53i.xg, R, &gate, &up, &down, c->swiglu_limit, g_g53i.sg, g_g53i.su);
+        for (int r = 0; r < R; r++)
+            memcpy(g_g53i.ctb + (size_t)g_g53i.rws[r] * D, g_g53i.tmp + (size_t)r * D, (size_t)D * sizeof(float));
+    }
+    g_g53i.done[eid] = 1; g_g53i.slot_e[eid] = so[0];
+    return g_g53i.next < g_g53i.n;
+}
+/* the step's job set up before its issue (0: not this step's: a decode row, the job's arrays not to be had) */
+static int g53i_begin(GModel *m, int index, const float *x, int rows, int K, const int *ib, const float *wb,
+                      float *ctb, float *sg, float *su, float *tmp, float *xg) {
+    const int E = m->c.n_experts;
+    if (rows < 2 || E < 1) return 0;
+    if (g_g53i.cap < E) {
+        free(g_g53i.eids); free(g_g53i.slot_e); free(g_g53i.done);
+        g_g53i.eids = malloc((size_t)E * sizeof(int)); g_g53i.slot_e = malloc((size_t)E * sizeof(int)); g_g53i.done = malloc((size_t)E);
+        g_g53i.cap = g_g53i.eids && g_g53i.slot_e && g_g53i.done ? E : 0;
+        if (!g_g53i.cap) return 0;
+    }
+    if (g_g53i.rcap < rows * K) {
+        free(g_g53i.rws);
+        g_g53i.rws = malloc((size_t)rows * K * sizeof(int));
+        g_g53i.rcap = g_g53i.rws ? rows * K : 0;
+        if (!g_g53i.rcap) return 0;
+    }
+    memset(g_g53i.done, 0, (size_t)E);
+    g_g53i.m = m; g_g53i.index = index; g_g53i.x = x; g_g53i.rows = rows; g_g53i.K = K; g_g53i.ib = ib; g_g53i.wb = wb;
+    g_g53i.ctb = ctb; g_g53i.sg = sg; g_g53i.su = su; g_g53i.tmp = tmp; g_g53i.xg = xg;
+    g_g53i.n = g_g53i.next = 0; g_g53i.on = 1;
+    return 1;
+}
 static void ffn_vk_cpu(GModel *m, int index, const float *x, int rows, int K, const int *ib,
                        const uint8_t *want, float *ctb, float *sg, float *su, float *tmp,
                        float *xg, int note) {
@@ -2966,12 +3031,26 @@ static void ffn_layer_vk(GModel *m, int index, const float *x, int tokens, const
         const float *wb = weight + (size_t)t0 * K;
         double tp = g53p_on() && rows == 1 ? now_s() : 0;
         double tq = g53p_on() && rows > 1 ? now_s() : 0, tq1;
+        const int idle = g53i_begin(m, index, xb, rows, K, ib, wb, ctb, sg, su, tmp, xg);   /* COLI_VK_TIER_IDLE */
         const int ndev = XT(issue)(index, xb, rows, K, ib, taken);   /* returns at once */
+        g_g53i.on = 0;
         if (tp) G53P_MARK(G53P_ISSUE, tp);
         if (tq) { tq1 = now_s(); m->t_xissue += tq1 - tq; tq = tq1; }
         for (int i = 0; i < n; i++) {
             if (taken[i]) ehit_mark(m, index, ib[i]);
             want[i] = !taken[i] && wb[i] != 0.0f;    /* ffn_layer skips a zero weight too */
+        }
+        if (idle && g_g53i.next) {   /* the experts computed while the issue waited: not again; their notes now */
+            for (int i = 0; i < n; i++) if (want[i] && g_g53i.done[ib[i]]) want[i] = 0;
+            for (int u = 0; u < g_g53i.next; u++) {
+                const int eid = g_g53i.eids[u];
+                Slot *slot = &m->ecache[index].s[g_g53i.slot_e[eid]];
+                if (slot->eid == eid && (!g53_gx_ilv(m, index) || XT(wants)(index, eid))) {
+                    VktExpertSrc src = glm53_slot_src(m, index, slot);
+                    XT(note)(index, eid, &src);
+                    glm53_drop_rows(slot);
+                }
+            }
         }
         uint8_t late[G53FA_MAX];
         const int fa = rows == 1 && n <= G53FA_MAX && g53fa_on() ? g53fa_split(m, index, ib, n, want, late) : 0;
@@ -6438,7 +6517,8 @@ static void glm53_vk_tier_start(GModel *m) {
 #endif
                         .in_ram = glm53_in_ram, .ram_ctx = m,
                         .load = glm53_vk_load, .release = glm53_vk_unhold, .load_ctx = m,
-                        .load_batch = glm53_vk_load_batch};
+                        .load_batch = glm53_vk_load_batch,
+                        .cpu_plan = g53i_plan, .cpu_idle = g53i_idle};
 #ifdef COLI_VULKAN
         if (!xt_cuda()) atexit(coli_vk_shutdown);   /* before the tier's start, which makes the expert batch's pipelines and can still refuse (no room): the device goes at exit either way, after the tier's teardown */
 #endif

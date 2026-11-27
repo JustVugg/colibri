@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define CU_TIER_OPS_VERSION 4
+#define CU_TIER_OPS_VERSION 5
 
 typedef struct {
     int version;                 /* CU_TIER_OPS_VERSION */
@@ -115,6 +115,8 @@ typedef struct {
     int    (*xb_sub_out)(int h, float *dst);
     int    (*host_pin)(void *p, size_t bytes);   /* page-locked for the device's copies (cudaHostRegister); 0 on failure */
     void   (*host_unpin)(void *p);
+    /* version 5: half h's sub-batch done on the device (its copy down landed) without waiting; 1 when none is in flight */
+    int    (*xb_sub_ready)(int h);
 } CuTierOps;
 
 /* The table. Its calls need the CUDA device open (coli_cuda_init first): available() says
