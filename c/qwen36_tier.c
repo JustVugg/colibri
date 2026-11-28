@@ -488,6 +488,12 @@ static void *uploader(void *arg){
             ColiCudaTensor *a=v->tg,*b=v->tu,*ct=v->td;
             v->tg=v->tu=v->td=NULL;
             aid=(int)v->ar-1; v->ar=0;   /* the newcomer takes the victim's slot, same device */
+            if(G_exact && aslot>=0 && G_lsl[vl]!=G_lsl[layer]){
+                /* never write past the victim's slot: an exact slot holds only its own size */
+                qt_slot_give(vl,(size_t)aslot*256u);
+                long long o=qt_slot_take(layer); aslot = o<0 ? -1 : (int)(o/256);
+                G.used[hdi] = G.used[hdi] - qt_ebytes(vl) + qt_ebytes(layer);   /* the budget counts each expert at its slot's size */
+            }
             G.uploading=1;
             pthread_mutex_unlock(&G.mx);
             /* Every expert has the same geometry: write the newcomer into the
