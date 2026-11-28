@@ -2057,8 +2057,8 @@ def server_probe(base, api_key=None, timeout=1.5):
         return None
 
 def server_restarting(base, api_key=None, timeout=1.5):
-    """Is the coli serve at `base` starting its engine again? Its /health answers 503
-    "restarting" while it does (openai_server.keep_engine, #2290): server_probe sees no
+    """Is the coli serve at `base` starting its engine (again)? Its /health answers 503
+    "restarting" (or "loading", before the first engine is up) while it does (openai_server.keep_engine, #2290): server_probe sees no
     server then, and a chat must wait for this one rather than start a second."""
     import urllib.request, urllib.error
     req=urllib.request.Request(base.rstrip("/")+"/health")
@@ -2068,7 +2068,8 @@ def server_restarting(base, api_key=None, timeout=1.5):
         return False
     except urllib.error.HTTPError as e:
         try:
-            return e.code==503 and json.loads(e.read().decode("utf-8","replace")).get("status")=="restarting"
+            # "loading": its first engine is still starting, which a chat waits for too
+            return e.code==503 and json.loads(e.read().decode("utf-8","replace")).get("status") in ("restarting","loading")
         except Exception:
             return False
         finally:
@@ -3368,7 +3369,7 @@ def cmd_chat(a):
         base=getattr(a,"attach",None) or "http://127.0.0.1:8000"
         mid=server_probe(base, getattr(a,"api_key",None))
         if not mid and server_restarting(base, getattr(a,"api_key",None)):
-            sp=Spinner(f"{base} is starting its engine again…"); sp.start()
+            sp=Spinner(f"{base} is starting its engine…"); sp.start()
             try:
                 while not mid and server_restarting(base, getattr(a,"api_key",None)):
                     time.sleep(1); mid=server_probe(base, getattr(a,"api_key",None))

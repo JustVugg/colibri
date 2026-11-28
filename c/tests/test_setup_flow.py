@@ -2302,7 +2302,8 @@ class ServerControl(HomeTestCase):
 
     def test_actual_protected_colibri_health_remains_ready_without_a_pidfile(self):
         from openai_server import APIServer
-        server = APIServer(("127.0.0.1", 0), None, "health-control", api_key="fixture-key")
+        # a stand-in engine: with none at all the server reports "loading" (503)
+        server = APIServer(("127.0.0.1", 0), object(), "health-control", api_key="fixture-key")
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:

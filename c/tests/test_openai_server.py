@@ -3365,6 +3365,30 @@ class EngineRestartTest(unittest.TestCase):
         server.scheduler.resume()
         self.assertEqual(status(), (200, "ok", None))
 
+    def test_health_and_requests_answer_503_while_the_first_engine_loads(self):
+        server = APIServer(("127.0.0.1", 0), None, "test-model", "secret", 16)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(base + "/health", timeout=2)
+        with caught.exception as error:
+            self.assertEqual((error.code, json.load(error)["status"], error.headers["Retry-After"]),
+                             (503, "loading", "1"))
+        request = Request(base + "/v1/chat/completions", method="POST",
+                          data=json.dumps({"model": "test-model",
+                                           "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                          headers={"Authorization": "Bearer secret",
+                                   "Content-Type": "application/json"})
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(request, timeout=2)
+        with caught.exception as error:
+            self.assertEqual((error.code, json.load(error)["error"]["code"],
+                              error.headers["Retry-After"]), (503, "engine_loading", "1"))
+
     def _server(self, engine):
         server = APIServer(("127.0.0.1", 0), engine, "test-model", "secret", 16)
         self.addCleanup(server.server_close)
