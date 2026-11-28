@@ -5459,5 +5459,6 @@ static const ColiCudaChainOps g_cc_ops = {
     CC_GRAPH_OPS,
     cc_relattn_pb, cc_ink2_kv_put,
     cc_relattn_kv16_set,
+    cc_mla_lat16_set,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

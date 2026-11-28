@@ -1856,14 +1856,14 @@ chain_count() {
   n=$(sed -n "s/^\[VK\] $1 chain: \([0-9][0-9]*\) forwards.*/\1/p" "$2" | tail -1)
   echo "${n:-0}"
 }
-logits_close() {  # <cpu.f32> <vk.f32>: max |diff| within 1e-4 of the largest |logit|
-  $PY - "$1" "$2" <<'PY'
-import array, sys
+logits_close() {  # <cpu.f32> <vk.f32>: max |diff| within 1e-4 (LOGITS_TOL) of the largest |logit|
+  LOGITS_TOL=${LOGITS_TOL:-1e-4} $PY - "$1" "$2" <<'PY'
+import array, os, sys
 a = array.array("f", open(sys.argv[1], "rb").read()); b = array.array("f", open(sys.argv[2], "rb").read())
 d = max(abs(x - y) for x, y in zip(a, b)) if a and len(a) == len(b) else float("inf")
 m = max(abs(x) for x in a) if a else 0.0
 print(f"max |logit diff| {d:.2e} of {m:.2e}")
-sys.exit(0 if d <= 1e-4 * m else 1)
+sys.exit(0 if d <= float(os.environ["LOGITS_TOL"]) * m else 1)
 PY
 }
 chain_gate() {  # <engine> <tag> <tol 0|1> <env...> -- <argv...>   (CPUENV: the CPU arm's own settings)
@@ -2888,8 +2888,10 @@ family_glm_chain() {
   CHAIN_MUX_STEPS=0 $PY tests/vulkan_chain_mux.py ./colibri glm_tiny_serve 3 SERVE_BATCH=1 IDOT=0 COLI_VK_CHAIN_MUX=0
   rm -f mux.log chain-mux.usage
 
-  # glm53
+  # glm53. Its MLA latent mirror in float32 (COLI_VK_KV16=0) for the gates against the CPU's bits; the float16 one
+  # (the default) after them, within 1e-3
   local ids bits
+  local -x COLI_VK_KV16=0
   ids=$($PY -c "print(','.join(str((i*37+5)%120+2) for i in range(100)))")
   mla_gate glm53 "chain glm53 decode" 1 GLM53_BITS=32 -- --model glm53_stream-i4 --ids 5,7,9,11,13,17,19,23 --greedy 8
   for bits in 32 8 4; do
@@ -2909,9 +2911,19 @@ family_glm_chain() {
   CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=4 COLI_VK_CHAIN_ROWS=3
   CHAIN_SERVE_SLOTS=2 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32 KV_SLOTS=2
   COLI_VK_CHAIN=2 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32
+  # the latent mirror in float16 (COLI_VK_KV16, the default): the device reads each position's latent rounded to
+  # the nearest half (the host's stays float32, a host row uploaded rounds the same way), the tokens the CPU's and
+  # the logits within 1e-3 of the largest (the float32 mirror's within 1e-6 above)
+  LOGITS_TOL=1e-3 mla_gate glm53 "chain glm53 decode, float16 latent" 1 COLI_VK_KV16=1 GLM53_BITS=32 -- --model glm53_stream-i4 --ids 5,7,9,11,13,17,19,23 --greedy 8
+  grep -q "latent mirror in float16" vk.log || { cat vk.log; fail "chain glm53 float16 latent: the mirror is not float16"; }
+  LOGITS_TOL=1e-3 mla_gate glm53 "chain glm53 100-token prompt, float16 latent, chain chunks of 3" 1 COLI_VK_KV16=1 GLM53_BITS=4 COLI_VK_CHAIN_ROWS=3 -- --model glm53_stream-i4 --ids $ids --greedy 4
+  LOGITS_TOL=1e-3 mla_gate glm53 "chain glm53 an image, float16 latent" 1 COLI_VK_KV16=1 GLM53_BITS=32 -- --model glm53_mm_tiny --ids 103,117,268,268,268,268,120,121 --patches glm53_mm_tiny/patches.f32 --grid 4x4 --greedy 4
+  FAULT_BACK=7 REBUILD=1 LOGITS_TOL=1e-3 mla_gate glm53 "chain glm53 float16 latent, device lost" 1 COLI_VK_KV16=1 GLM53_BITS=32 GLM53_PREFILL_CHUNK=16 -- --model glm53_stream-i4 --ids $ids --greedy 6
+  CHAIN_SERVE_TOL=2e-3 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32 COLI_VK_KV16=1
+  CHAIN_SERVE_TOL=2e-3 CHAIN_SERVE_SLOTS=2 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32 KV_SLOTS=2 COLI_VK_KV16=1
   # the prefix store on the chain: a new conversation on the same system prompt, a conversation back
   # after another system prompt took the slot, two slots; the logits of a fresh read on the same chain
-  COLI_GLM53_FIXTURE=glm53_stream-i4 GLM53_PS_BACKEND=vulkan $PY -m unittest tests.test_glm53_prefix_store ||
+  COLI_VK_KV16=1 COLI_GLM53_FIXTURE=glm53_stream-i4 GLM53_PS_BACKEND=vulkan $PY -m unittest tests.test_glm53_prefix_store ||
     fail "chain glm53: the prefix store"
   echo "OK chain glm53 the prefix store: a stored prefix's logits a fresh read's, the same top five within 1e-4"
   # a pin restored over rows another branch rewrote: the KDA state goes up from the pin,
@@ -2919,6 +2931,7 @@ family_glm_chain() {
   # engine processes, see vulkan_partial_glm.sh; the per-row GEMV for every prompt
   # length, so a cold prompt and a short resumed tail take the same kernels)
   COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_GEMM_MIN_S=0 COLI_USAGE=$PWD/chain.usage COLI_VK_TIER=0 $PY tests/glm53_pin_branch_harness.py --binary ./glm53 --fixture glm53_mm_tiny --tol 1e-5
+  COLI_VK_KV16=1 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_GEMM_MIN_S=0 COLI_USAGE=$PWD/chain.usage COLI_VK_TIER=0 $PY tests/glm53_pin_branch_harness.py --binary ./glm53 --fixture glm53_mm_tiny --tol 1e-5
   unset OMP_NUM_THREADS CAP_RAISE
 }
 
@@ -4167,7 +4180,7 @@ family_prefill_glm() {
   pf_runs "pf_mla glm53 '--model glm53_stream-i4 --ids $ids --greedy 4'" glm53 "glm53 int4 trunk" vk.log 200 COLI_VK_TIER_GB=0.0002 GLM53_BITS=4
   PF_PREFETCH=1 mla_gate colibri "pf colibri prefetch across chunks" 1 $PF_FORCE COLI_VK_TIER_GB=0.0003 COLI_VK_CHAIN_ROWS=64 SNAP=glm_tiny REF=glm_tiny/ref_long.json TF=1 -- 2 16 16
   PF_PREFETCH=1 pf_check colibri vk.log "pf colibri prefetch across chunks" forced
-  PF_PREFETCH=1 mla_gate glm53 "pf glm53 prefetch across chunks" 1 $PF_FORCE COLI_VK_TIER_GB=0.0002 COLI_VK_CHAIN_ROWS=64 GLM53_BITS=4 GLM53_PREFILL_CHUNK=200 -- --model glm53_stream-i4 --ids "$ids" --greedy 4
+  PF_PREFETCH=1 mla_gate glm53 "pf glm53 prefetch across chunks" 1 $PF_FORCE COLI_VK_KV16=0 COLI_VK_TIER_GB=0.0002 COLI_VK_CHAIN_ROWS=64 GLM53_BITS=4 GLM53_PREFILL_CHUNK=200 -- --model glm53_stream-i4 --ids "$ids" --greedy 4
   PF_PREFETCH=1 pf_check glm53 vk.log "pf glm53 prefetch across chunks" forced
   make clean >/dev/null 2>&1 || true
   make colibri glm53 VK=1 EXTRA_CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
@@ -4679,7 +4692,7 @@ kv_split_glm53() {
     --patches glm53_mm_tiny/patches.f32 --grid 4x4 --greedy 4
   CHAINMODE=2 kv_mla_gate glm53 "kv glm53 prompts only" 1 16 4 GLM53_BITS=32 GLM53_PREFILL_CHUNK=16 -- $M --ids $ids --greedy 6
   # COLI_VK_KV_SPLIT=0: the whole mirrors, as before the split
-  mla_gate glm53 "kv glm53 split off" 1 COLI_VK_KV_SPLIT=0 COLI_VK_KV_DEVICE_ROWS=16 COLI_VK_KV_BLOCK=4 GLM53_BITS=32 -- $M --ids $ids --greedy 4
+  mla_gate glm53 "kv glm53 split off" 1 COLI_VK_KV_SPLIT=0 COLI_VK_KV_DEVICE_ROWS=16 COLI_VK_KV_BLOCK=4 GLM53_BITS=32 COLI_VK_KV16=0 -- $M --ids $ids --greedy 4
   if grep -qa 'KV cache split' vk.log; then cat vk.log; fail "kv glm53 split off: the split ran"; fi
   FAULT_BACK=7 REBUILD=1 kv_mla_gate glm53 "kv glm53 device lost, the KDA state rebuilt" 1 16 4 GLM53_BITS=32 GLM53_PREFILL_CHUNK=16 \
     -- $M --ids $ids --greedy 6

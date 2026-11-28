@@ -716,7 +716,7 @@ static int k3c_mirror(K3Chain *ch, const Model *m, int rows) {
     for (int i = ch->lo; i < ch->lo + ch->n; i++) {
         if (m->L[i].kda) continue;
         vkc_free(ch->kv[i].lat); vkc_free(ch->kv[i].rope); vkc_free(ch->ik[i]);
-        ch->kv[i] = (VkcMlaCache){NULL, NULL, 0}; ch->ik[i] = NULL;
+        ch->kv[i] = (VkcMlaCache){NULL, NULL, 0, 0}; ch->ik[i] = NULL;
         ch->kv_valid[i] = 0;
     }
     ch->cap = 0; ch->dev_rows = 0;
