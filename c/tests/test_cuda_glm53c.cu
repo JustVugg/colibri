@@ -425,7 +425,6 @@ int main(void) {
     printf("mla\n");
     test_mla_core(3, 64, 0, 3, 20, 0, 0); test_mla_core(2, 512, 0, 4, 300, 0, 1); test_mla_core(4, 512, 64, 2, 900, 100, 1);
     test_mla_core(64, 512, 0, 1, 2100, 0, 1); test_mla_core(1, 1000, 32, 5, 70, 7, 0);
-    test_mla_core(2, 512, 0, 4, 300, 0, 1, 1); test_mla_core(64, 512, 0, 1, 2100, 0, 1, 1); test_mla_core(4, 512, 64, 2, 900, 100, 1, 1);
     test_mla_rows(); test_hgemv(0); test_hgemv(1);
     printf("kpool\n");
     test_kpool(3, 20, 4, 16, 2, 8, 1); test_kpool(2, 9, 1, 16, 4, 8, 1); test_kpool(4, 300, 4, 64, 4, 64, 1);
@@ -440,6 +439,8 @@ int main(void) {
         test_dsa_select(1, 9000, 32, 128, 2048, 0); test_dsa_select(2, 30, 64, 64, 2048, 1);
         test_hgemv_q8(4, 32, 192, 32, 0); test_hgemv_q8(64, 256, 512, 256, 0); test_hgemv_q8(3, 20, 64, 29, 5);
     }
+    /* the MLA core over float16 caches (GLM-5.3's KV16 mirror): last, so the cases before keep their random draws */
+    test_mla_core(2, 512, 0, 4, 300, 0, 1, 1); test_mla_core(64, 512, 0, 1, 2100, 0, 1, 1); test_mla_core(4, 512, 64, 2, 900, 100, 1, 1);
     T->shutdown();
     printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);
     return fails != 0;
