@@ -1095,7 +1095,12 @@ const sleepMs=ms=>new Promise(r=>setTimeout(r,ms));
 const pretty=id=>String(id||'').replace(/-colibri$/,'').split('-').map(w=>w?w[0].toUpperCase()+w.slice(1):w).join('-');
 
 let HEALTH=null,MODELS=[],online=false,model=ST.model;
-async function refresh(){
+/* One refresh at a time. A gateway that stops answering (a Windows console paused by a
+   selection, #3164) got a new pair every 8 s, and within 24 s the browser's six connections
+   to this host all waited on it: the next chat request was never sent. */
+let refreshing=null;
+function refresh(){return refreshing||(refreshing=refreshNow().finally(()=>{refreshing=null}))}
+async function refreshNow(){
   try{const [h,m]=await Promise.all([jget('/health'),jget('/v1/models')]);HEALTH=h;MODELS=m.data||[];online=true}
   catch(e){online=false;HEALTH=null}
   if(online&&model&&!MODELS.some(x=>x.id===model))model=null;
@@ -1526,7 +1531,7 @@ const TIER=[[58,71,80],[90,155,216],[78,214,165]],TNAME=['Disco','RAM','VRAM'];
    grid inside. A block lights up when the step routed through it; white = this step,
    amber = already used in this answer, the base colour = where the expert lives. */
 const LM={rows:0,cols:0,bw:0,bh:0,tier:null,heat:null,pulse:null,used:null,seq:0,queue:[],nextAt:0,turn:false,lastPoll:0,interval:400,frames:0,lastTry:0,dirty:true,
-  async full(){this.lastTry=performance.now();
+  async full(){if(this.fulling)return;this.fulling=true;this.lastTry=performance.now();
     try{const d=await jget('/experts');if(!d.rows){this.placeholder('Il motore non ha ancora pubblicato la mappa.');return}
       const n=d.rows*d.cols,rebuild=d.rows!==this.rows||d.cols!==this.cols;
       if(rebuild){this.pulse=new Float32Array(n);this.used=new Float32Array(n)}
@@ -1539,7 +1544,7 @@ const LM={rows:0,cols:0,bw:0,bh:0,tier:null,heat:null,pulse:null,used:null,seq:0
       $('#mapSub').textContent=`${pretty(model||'')} · ${d.rows} blocchi da ${d.cols} esperti`;
       $('#mapTierbar').innerHTML=tot.map((v,k)=>v?`<i style="flex:${v};background:rgb(${TIER[k]})"></i>`:'').reverse().join('');
       $('#mapTotals').textContent=`VRAM ${nf(tot[2])} · RAM ${nf(tot[1])} · Disco ${nf(tot[0])} esperti`}
-    catch(e){this.placeholder('In attesa del motore...')}},
+    catch(e){this.placeholder('In attesa del motore...')}finally{this.fulling=false}},
   placeholder(t){$$('.blocks').forEach(c=>{if(!c._cards)c.innerHTML=`<p class="sub blocks__wait">${t}</p>`})},
   build(c){c.innerHTML='';c._cards=[];
     for(let r=0;r<this.rows;r++){const el=document.createElement('div');el.className='blk';el.dataset.r=r;
@@ -1554,11 +1559,12 @@ const LM={rows:0,cols:0,bw:0,bh:0,tier:null,heat:null,pulse:null,used:null,seq:0
   visible(){return app.dataset.view==='map'||(app.dataset.preview==='open'&&panelMode==='experts')},
   async poll(){const now=performance.now();
     if(!this.rows){if(this.visible()&&now-this.lastTry>2000)this.full();return}
-    if(!(this.turn||this.visible())||this.sync)return;if(now-this.lastPoll<this.interval)return;this.lastPoll=now;
+    /* one poll at a time, as refresh(): a poll that does not come back must not take another connection */
+    if(!(this.turn||this.visible())||this.sync||this.polling)return;if(now-this.lastPoll<this.interval)return;this.lastPoll=now;this.polling=true;
     try{const d=await jget('/experts?since='+this.seq);if(d.live_seq<this.seq){this.seq=d.live_seq;return}
       const steps=d.steps||[];this.seq=d.live_seq;
       if(this.turn&&steps.length){const gap=Math.max(30,Math.min(220,this.interval/steps.length));for(const s of steps)this.queue.push({s,gap})}
-      const live=$('#mapLive');live.dataset.ok=String(this.turn);live.lastChild.textContent=this.turn?`dal vivo · ${nf(this.frames)} passi in questa risposta`:steps.length?"fermo · il motore sta rispondendo a un'altra richiesta":'fermo'}catch(e){}},
+      const live=$('#mapLive');live.dataset.ok=String(this.turn);live.lastChild.textContent=this.turn?`dal vivo · ${nf(this.frames)} passi in questa risposta`:steps.length?"fermo · il motore sta rispondendo a un'altra richiesta":'fermo'}catch(e){}finally{this.polling=false}},
   step(now){if(!this.rows)return;
     if(this.queue.length&&now>=this.nextAt){const {s,gap}=this.queue.shift();this.nextAt=now+gap;this.frames++;this.dirty=true;
       for(let k=0;k+4<=s.length;k+=4){const i=parseInt(s.substr(k,4),16);if(i<this.pulse.length){this.pulse[i]=1;this.used[i]=Math.min(1,this.used[i]+.25)}}}

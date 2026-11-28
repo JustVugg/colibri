@@ -7,6 +7,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Windows: a click in colibri's console no longer stops the chat.** With the console's QuickEdit
+  a click in its window starts a selection, and until it ends every program writing to the console
+  waits: the gateway and the chat UI log a line a request, so after two or three chats the page
+  stayed on "Reading the prompt" and its request never reached the gateway (#3164). `coli serve`,
+  `coli web` and `coli ui` turn QuickEdit off in their console while they run and put it back at
+  exit; a selection made from the window menu still pauses the console. The chat page also polls
+  the gateway one request at a time, so a gateway that stops answering no longer takes the
+  browser's six connections to the page and locks the chat out.
+
 - **`coli setup` no longer promises a slow laptop CPU the speed of its RAM.** It estimated a decode on
   the CPU from the RAM's bandwidth alone, so an i7-1355U laptop (RAM as fast as a desktop's, a third of
   its compute) was offered Inkling-2-Mini at 11 tok/s where it decodes at 3. The setup now also
