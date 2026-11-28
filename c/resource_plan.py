@@ -2017,6 +2017,7 @@ def qwen38_int4_sidecar(info):
     2.01 MB at 3, 1.32 MB vq2, 0.82 MB vq1 on the release), priced the same way: by the
     record its index states, whatever the name, so a format this list does not know yet is
     never priced with the FP8 bytes (a 188-expert cap where RAM held 512, 2026-10-14).
+    The copy names the sidecar (`qwen38_lowbit`): the CUDA tier streams mxfp4's records.
     A checkpoint whose shards carry no routed experts, the sidecar being their only copy,
     takes its sparse layers from the index (which states the config's): priced by the
     shards' layers it had none, a cap of 0 slots, or with the MTP head on one made of the
@@ -3829,15 +3830,17 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     physical_cpus = physical_cpu_count() if physical_cpus is None else physical_cpus
     cpu_sockets = cpu_socket_count() if cpu_sockets is None else cpu_sockets
     resolved = info["resolved_family"]
-    if info.get("qwen38_int4_experts") and info.get("qwen38_sidecar") != "int4g64":
-        # qwen38's CUDA tier takes native FP8 experts and a whole int4-g64 sidecar
-        # (its int4 mode, priced by the sidecar's records); with a low-bit sidecar
-        # it stays off (trunk included): plan the CPU.
-        name = info.get("qwen38_sidecar")
+    # qwen38's CUDA tier takes native FP8 experts, a whole int4-g64 sidecar, and the
+    # mxfp4 sidecar's records (fmt 7); with another sidecar it stays off (trunk included),
+    # and the Vulkan tier takes no mxfp4 record: plan the CPU.
+    sidecar = info.get("qwen38_sidecar")
+    vulkan_tier = _vk_flag(env_now, "COLI_VULKAN") and not _vk_flag(env_now, "COLI_CUDA")
+    if info.get("qwen38_int4_experts") and (sidecar not in ("int4g64", "mxfp4") or (sidecar == "mxfp4" and vulkan_tier)):
         if gpu_indices or vram_gb > 0:
+            name = "int4-g64" if sidecar == "int4g64" else sidecar
             raise ValueError(
-                f"Qwen3.8 {name} experts (experts-{name}/) run on the CPU; the GPU tier "
-                "takes the FP8 experts and the int4-g64 sidecar")
+                f"Qwen3.8 {name} experts (experts-{sidecar}/) run on the CPU; the GPU tier "
+                "takes the FP8 experts, int4-g64, and mxfp4 (CUDA)")
         gpus = []
     if not resolved.descriptor.supports_accelerator:
         if gpu_indices:
