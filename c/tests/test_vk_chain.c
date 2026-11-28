@@ -1598,6 +1598,7 @@ static void test_mla(MlaCase c) {
         CHECK(ok3 && e3 < 5e-3 && !dd && !dh && !bad(y3, (size_t)S * D),
               "mla H %d K %d R %d S %d pos %d list %d, float16 caches: ok %d err %.2e, %zu host rows' floats differ from float32's, "
               "%zu mirror halves from the host's rounding", H, K, R, S, pb, c.list, ok3, e3, dd, dh);
+        if (getenv("VKC_TEST_VERBOSE")) printf("mla float16 caches H %d K %d R %d S %d: err %.2e, host rows %zu, mirror %zu\n", H, K, R, S, e3, dd, dh);
         vkc_free(hc.lat); vkc_free(hc.rope); vkc_free(ob3); vkc_free(dn3); free(y3); free(lh); free(rh); free(got);
     }
     /* the same layer over the split cache (vk_kvsplit.h): a device of a few blocks of 4,
