@@ -872,6 +872,21 @@ static inline int cc_ink2_caps(void) {
     const ColiCudaChainOps *t = cc_ops();
     return t && t->size >= offsetof(ColiCudaChainOps, ink2_caps) + sizeof t->ink2_caps && t->ink2_caps ? t->ink2_caps() : 0;
 }
+/* the graph ops (graph_begin .. graph_free): 0 from a backend before them or without them (HIP) */
+static inline int cc_graph_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, graph_free) + sizeof t->graph_free && t->graph_begin && t->graph_end &&
+           t->graph_launch && t->graph_free;
+}
+static inline int cc_graph_begin(void) { return cc_graph_ready() ? cc_ops()->graph_begin() : 0; }
+static inline void *cc_graph_end(int *broke) { *broke = 0; return cc_graph_ready() ? cc_ops()->graph_end(broke) : NULL; }
+static inline int cc_graph_launch(void *g) { return cc_graph_ready() && g ? cc_ops()->graph_launch(g) : 0; }
+static inline void cc_graph_free(void *g) { if (g && cc_graph_ready()) cc_ops()->graph_free(g); }
+static inline int cc_graph_scratch_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, graph_scratch) + sizeof t->graph_scratch && t->graph_scratch;
+}
+static inline const void *cc_graph_scratch(void) { return cc_graph_scratch_ready() ? cc_ops()->graph_scratch() : NULL; }
 static inline int cc_fetch_wait_at(int bank) { return cc_fetch_at_ready() ? cc_ops()->fetch_wait_at(bank) : 0; }
 static inline int cc_fetch_done_at(int bank) { return cc_fetch_at_ready() ? cc_ops()->fetch_done_at(bank) : 0; }
 static inline int cc_ew_norm_ready(void) {
