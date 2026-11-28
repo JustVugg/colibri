@@ -7688,6 +7688,13 @@ class Engine:
         # does (Clef), so the record carries the caller's values, not the gateway's
         # defaults (systemone_decision_record). None: the default form.
         self.decide_record = self.caps.get("decide_record")
+        # ctx=N: the context the engine actually holds (qwen38: KV bank and max positions);
+        # a smaller one than asked is the ceiling compaction, /v1/models and max_tokens use
+        held = self.caps.get("ctx", "")
+        if held.isdigit() and int(held) > 0 and (not self.context_limit or int(held) < self.context_limit):
+            self.context_limit = int(held)
+            if self.max_tokens:
+                self.max_tokens = min(self.max_tokens, self.context_limit)   # no turn outgrows it
         self.dispatcher = threading.Thread(target=self._dispatch_stdout,
                                            name="colibri-stdout", daemon=True)
         self.dispatcher.start()

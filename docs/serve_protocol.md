@@ -40,7 +40,10 @@ leave the server's flag unknown. glm53, qwen38, qwen36 and deepseek_v41 emit it;
 the engine runs at most N requests at once over its `KV_SLOTS` slots (glm53: `1`, one
 request at a time, each slot a cached conversation); the server then keeps the others
 in its queue instead of sending a `SUBMIT` the engine would answer `SLOT_BUSY`. Without
-it the server runs as many requests at once as there are slots.
+it the server runs as many requests at once as there are slots. `ctx=N` (qwen38) is the
+context the engine actually holds; when it is below the one the server planned, the
+server lowers its context limit (the compaction ceiling and `/v1/models`
+`context_length`) and its `max_tokens` to it.
 
 Two more keys say what kind of engine answers. `decide=1`: the engine takes
 `DECIDE` (below), and the gateway sends `POST /v1/systemone` to it as one record
@@ -173,7 +176,7 @@ turn: `HWINFO`, `PERF`, `ENTROPY`, `GPUS`, `TIERS`, `EMAP`, `HITS` (formats belo
 |---|---|---|
 | `TIERS` | `TIERS <vram> <ram> <disk> <vram_gb> <ram_gb>` | expert count per tier + resident bytes |
 | `HWINFO` | `HWINFO <cores> <ram_total> <ram_avail> <ngpu> <vram_total> <cpu>\|<gpu>` | host snapshot (GBs are floats) |
-| `CAPS` | `CAPS key=value ...` | handshake only, between `READY` and `STAT`: what the engine loaded (`vision=0\|1`) |
+| `CAPS` | `CAPS key=value ...` | handshake only, between `READY` and `STAT`: what the engine loaded (`vision=0\|1`, `ctx=N`, ...) |
 | `LOAD_FAIL` | `LOAD_FAIL kind=<kind> <detail>` | handshake only, instead of `READY`: why the model did not load (`nomem`, `io`, `format`, `unsupported`); the engine exits after it |
 | `EMAP` | `EMAP <rows> <cols> <hex>` | one byte per expert, row-major over `rows×cols` (sparse layers +MTP × experts): `byte = (tier<<6) \| heat` — 2-bit tier (0 disk / 1 RAM / 2 VRAM), 6-bit log₂-bucketed usage heat |
 | `HITS` | `HITS <rows> <cols> <hex>` | 1 bit per expert, experts routed since the previous `HITS` |

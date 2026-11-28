@@ -8937,6 +8937,23 @@ class EngineCapsTest(unittest.TestCase):
                     engine.close()
 
 
+    def test_caps_ctx_lowers_the_context_limit_and_max_tokens(self):
+        def limits(line, max_tokens=1024):
+            process = FakeProcess(lambda _process, _frame: None)
+            process.stdout = BlockingStream(READY + line + b"STAT 0 0 0 0\n")
+            with patch("openai_server.ARCH", "qwen38"), \
+                 patch("openai_server.chat_context_env", return_value=4096), \
+                 patch("openai_server.subprocess.Popen", return_value=process):
+                engine = Engine("qwen38", "model", max_tokens=max_tokens)
+            engine.close()
+            return engine.context_limit, engine.max_tokens
+        self.assertEqual(limits(b""), (4096, 1024))
+        self.assertEqual(limits(b"CAPS vision=0 ctx=99999\n"), (4096, 1024))   # never raised
+        self.assertEqual(limits(b"CAPS vision=0 ctx=2048\n"), (2048, 1024))
+        self.assertEqual(limits(b"CAPS ctx=512\n"), (512, 512))   # no turn outgrows it
+        self.assertEqual(limits(b"CAPS ctx=bad\n"), (4096, 1024))
+
+
 class EngineLoadFailTest(unittest.TestCase):
     """An engine that cannot load says `LOAD_FAIL kind=<kind> <detail>` and exits
     before READY; the gateway raises the kind, not "exited unexpectedly"."""
