@@ -88,6 +88,7 @@ typedef struct {
     /* the rows ops' tables (cc_ink2_rows_ready): each row's convolution states' address, each state layer's K and V
      * addresses a row (INK2CC_MXR a layer), each row's position; the split's tiles (mx_nc) */
     CcBuf *mx_rtab, *mx_ktab, *mx_vtab, *mx_pos; int mx_nc_glob, mx_nc_loc, mx_rows_ops;
+    unsigned long long mx_g_capture, mx_g_launch, mx_g_eager;   /* the multiplexed steps' whole-forward graphs */
 } Ink2CuChain;
 #define INK2CC_MXR 16   /* a multiplexed step's rows at most (KV_SLOTS <= 16): the tables' stride */
 typedef struct Ink2ccConv {
@@ -1079,16 +1080,16 @@ static int ink2cc_full_run(Ink2CuChain *ch, Model *m, int n, int last, int nc_gl
     if (!e) {
         cc_graph_free(old->exec);
         *old = (Ink2CcGraph){key, fp, ch->g_tick, NULL};
-        ch->g_eager++;
+        ch->g_eager++; ch->mx_g_eager += mx != 0;
         return ink2cc_full_ops(ch, m, n, last, nc_glob, mx);
     }
     e->tick = ch->g_tick;
-    if (e->exec) { ch->g_full_launch++; return cc_graph_launch(e->exec); }
+    if (e->exec) { ch->g_full_launch++; ch->mx_g_launch += mx != 0; return cc_graph_launch(e->exec); }
     void *x = NULL; int ok = 0, broke = 1;
     if (cc_graph_begin()) {
         ok = ink2cc_full_ops(ch, m, n, last, nc_glob, mx);
         x = cc_graph_end(&broke);
-        if (x && ok) { e->exec = x; ch->g_full_capture++; return cc_graph_launch(x); }
+        if (x && ok) { e->exec = x; ch->g_full_capture++; ch->mx_g_capture += mx != 0; return cc_graph_launch(x); }
         cc_graph_free(x);
         if (!x && !broke) return 0;
     } else if (cc_lost()) return 0;
@@ -1397,6 +1398,10 @@ static void ink2cc_mux_report(Model *m) {
                     "a step), %llu on the CPU's path; %d conversation%s state on the card, %llu handed over\n",
             g_ink_mux_slots, ch->mux_steps, ch->mux_rows, ch->mux_steps ? (double)ch->mux_rows / (double)ch->mux_steps : 0.0,
             ch->mux_host_steps, ch->nconv, ch->nconv == 1 ? "'s" : "s'", ch->conv_handed);
+    if (ch->mux_steps)
+        fprintf(stderr, "[CUDA] inkling2 chain: KV_SLOTS=%d: the steps' whole forward %llu replayed from a CUDA graph, %llu captured, "
+                        "%llu eager (a graph's buffers moved)%s\n", g_ink_mux_slots, ch->mx_g_launch, ch->mx_g_capture, ch->mx_g_eager,
+                ch->mx_rows_ops ? "" : "; the rows ops missing: a row a call, no graph");
 }
 
 /* Every layer for S rows from host rows xh, the last row's logits (softcapped) into `logit`;
