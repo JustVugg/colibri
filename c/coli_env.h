@@ -672,6 +672,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"GLM53_MAXT",                       CE_INT   , CE_GLM53                                        , 0             , NULL},
     {"GLM53_NUCLEUS", CE_BOOL, CE_GLM53, 0, NULL},
     {"GLM53_PREFILL_CHUNK",              CE_INT   , CE_GLM53                                        , 0             , NULL},
+    {"GLM53_MUX", CE_INT, CE_GLM53, 0, NULL},
     {"GLM53_REWIND", CE_INT, CE_GLM53, 0, NULL},
     {"GLM53_VERBOSE",                    CE_BOOL  , CE_GLM53                                        , 0             , NULL},
     {"GLM_SEGMENT_DBITS",                CE_STR   , CE_COLIBRI                                      , 0             , NULL},

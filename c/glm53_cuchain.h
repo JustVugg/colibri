@@ -57,7 +57,16 @@ typedef struct {
     float *rec; int rec_base, rec_len, rec_cap, rec_ok;
     unsigned long long forwards;
     double host_ms;
+    /* KV_SLOTS > 1 (glm53.c's serve_mux): a place a session on the card (g53u_place_*), as glm53_chain.h's */
+    struct G53uPlace *pl; int npl, pl_cur, pl_full;
+    unsigned long long pl_clock, pl_handed, pl_switches;
 } G53U;
+typedef struct G53uPlace {
+    const GSession *s; unsigned long long used;
+    CcBuf **lat, **ik, **ig, **pk, **win, **st;
+    int *kv_valid, *pool_valid, where;
+    float *rec; int rec_base, rec_len, rec_cap, rec_ok;
+} G53uPlace;
 
 static G53U *g_g53u;
 static int g_g53u_off;   /* declined for good */
@@ -408,9 +417,128 @@ static void g53u_pull(G53U *ch, const GModel *m, GSession *s, int from, int to, 
 
 /* ---- the KDA state between the host and the device --------------------------------------- */
 static void g53u_rec_reset(G53U *ch, int base) { ch->rec_base = base; ch->rec_len = 0; ch->rec_ok = 1; }
+/* ---- several sessions at once (KV_SLOTS > 1): a place a session on the card, glm53_chain.h's places on CUDA ---- */
+static int g53u_places_want(const G53U *ch) { return g_g53_mux && ch && ch->ok && !ch->failed && coli_kv_plan() && ch->cap > 0; }
+static void g53u_place_save(G53U *ch) {
+    if (!ch->pl || ch->pl_cur < 0) return;
+    G53uPlace *p = &ch->pl[ch->pl_cur];
+    p->s = ch->owner; p->lat = ch->lat; p->ik = ch->ik; p->ig = ch->ig; p->pk = ch->pk; p->win = ch->win; p->st = ch->st;
+    p->kv_valid = ch->kv_valid; p->pool_valid = ch->pool_valid; p->where = ch->where;
+    p->rec = ch->rec; p->rec_base = ch->rec_base; p->rec_len = ch->rec_len; p->rec_cap = ch->rec_cap; p->rec_ok = ch->rec_ok;
+}
+static void g53u_place_load(G53U *ch, int k) {
+    G53uPlace *p = &ch->pl[k];
+    ch->owner = p->s; ch->lat = p->lat; ch->ik = p->ik; ch->ig = p->ig; ch->pk = p->pk; ch->win = p->win; ch->st = p->st;
+    ch->kv_valid = p->kv_valid; ch->pool_valid = p->pool_valid; ch->where = p->where;
+    ch->rec = p->rec; ch->rec_base = p->rec_base; ch->rec_len = p->rec_len; ch->rec_cap = p->rec_cap; ch->rec_ok = p->rec_ok;
+    ch->pl_cur = k;
+}
+static int g53u_place_of(const G53U *ch, const GSession *s) {
+    if (!ch || !ch->pl || !s) return -1;
+    for (int k = 0; k < ch->npl; k++) if (k != ch->pl_cur && ch->pl[k].s == s) return k;
+    return ch->owner == s ? ch->pl_cur : -1;
+}
+static size_t g53u_place_bytes(const G53U *ch, const GModel *m) {
+    const Cfg *c = &m->c; size_t b = 0;
+    for (int i = 0; i < c->n_layers; i++)
+        b += c->is_full[i] ? (size_t)ch->cap * (c->kv_lora + 2 * c->index_hd) * 4 + ((size_t)ch->cap / c->index_kpool + 1) * c->index_hd * 4
+                           : (size_t)3 * c->kda_proj * c->conv_k * 4 + (size_t)c->kda_heads * c->kda_hd * c->kda_hd * 4;
+    return b;
+}
+static void g53u_place_free(const GModel *m, G53uPlace *p) {
+    for (int i = 0; i < m->c.n_layers; i++) {
+        if (p->lat) cc_free(p->lat[i]);
+        if (p->ik) cc_free(p->ik[i]);
+        if (p->ig) cc_free(p->ig[i]);
+        if (p->pk) cc_free(p->pk[i]);
+        if (p->win) cc_free(p->win[i]);
+        if (p->st) cc_free(p->st[i]);
+    }
+    free(p->lat); free(p->ik); free(p->ig); free(p->pk); free(p->win); free(p->st); free(p->kv_valid); free(p->pool_valid); free(p->rec);
+    memset(p, 0, sizeof *p);
+}
+static int g53u_place_new(G53U *ch, const GModel *m) {
+    const Cfg *c = &m->c; const int L = c->n_layers, ID = c->index_hd, pool = c->index_kpool;
+    if (ch->pl_full || ch->npl >= g_n_slots) return -1;
+    size_t fr = 0, tot = 0;
+    coli_cuda_mem_info(coli_cuda_device_at(0), &fr, &tot);
+    const size_t need = g53u_place_bytes(ch, m);
+    G53uPlace p; memset(&p, 0, sizeof p); p.where = G53U_HOST;
+    int ok = need + ((size_t)512 << 20) <= fr;
+    if (ok) {
+        p.lat = (CcBuf **)calloc((size_t)L, sizeof(CcBuf *)); p.ik = (CcBuf **)calloc((size_t)L, sizeof(CcBuf *));
+        p.ig = (CcBuf **)calloc((size_t)L, sizeof(CcBuf *)); p.pk = (CcBuf **)calloc((size_t)L, sizeof(CcBuf *));
+        p.win = (CcBuf **)calloc((size_t)L, sizeof(CcBuf *)); p.st = (CcBuf **)calloc((size_t)L, sizeof(CcBuf *));
+        p.kv_valid = (int *)calloc((size_t)L, sizeof(int)); p.pool_valid = (int *)calloc((size_t)L, sizeof(int));
+        ok = p.lat && p.ik && p.ig && p.pk && p.win && p.st && p.kv_valid && p.pool_valid;
+    }
+    for (int i = 0; i < L && ok; i++) {
+        if (c->is_full[i])
+            ok = (p.lat[i] = cc_buf((size_t)ch->cap * c->kv_lora * sizeof(float), CC_DEV)) &&
+                 (p.ik[i] = cc_buf((size_t)ch->cap * ID * sizeof(float), CC_DEV)) && (p.ig[i] = cc_buf((size_t)ch->cap * ID * sizeof(float), CC_DEV)) &&
+                 (p.pk[i] = cc_buf((size_t)(ch->cap / pool + 1) * ID * sizeof(float), CC_DEV));
+        else
+            ok = (p.win[i] = cc_buf((size_t)3 * c->kda_proj * c->conv_k * sizeof(float), CC_DEV)) &&
+                 (p.st[i] = cc_buf((size_t)c->kda_heads * c->kda_hd * c->kda_hd * sizeof(float), CC_DEV));
+    }
+    if (ok) { ch->pl[ch->npl] = p; return ch->npl++; }
+    g53u_place_free(m, &p);
+    ch->pl_full = 1;
+    fprintf(stderr, "[CUDA] glm53 chain: %d session%s state on the card (one more takes %.2f GiB, %.2f GiB free); the others hand "
+                    "a place over\n", ch->npl, ch->npl == 1 ? "'s" : "s'", need / 1073741824.0, fr / 1073741824.0);
+    return -1;
+}
+static void g53u_sync_host(const GModel *m, const GSession *s);
+static int g53u_place_enter(G53U *ch, const GModel *m, const GSession *s) {
+    if (!ch->pl) {
+        if (!(ch->pl = (G53uPlace *)calloc((size_t)g_n_slots, sizeof(G53uPlace)))) return 0;
+        ch->npl = 1; ch->pl_cur = 0;
+        g53u_place_save(ch);
+        fprintf(stderr, "[CUDA] glm53 chain: KV_SLOTS=%d: each session's state on the card while there is room (%.2f GiB a "
+                        "session at %d positions), a decode step of each in turn\n", g_n_slots, g53u_place_bytes(ch, m) / 1073741824.0, ch->cap);
+    }
+    ch->pl_clock++;
+    int k = g53u_place_of(ch, s);
+    if (k == ch->pl_cur) { ch->pl[k].used = ch->pl_clock; return 1; }
+    g53u_place_save(ch);
+    if (k < 0) {
+        for (int j = 0; j < ch->npl && k < 0; j++) if (!ch->pl[j].s) k = j;
+        if (k < 0) k = g53u_place_new(ch, m);
+        if (k < 0) {   /* hand the oldest over: its session's state to the host */
+            for (int j = 0; j < ch->npl; j++) if (k < 0 || ch->pl[j].used < ch->pl[k].used) k = j;
+            if (k < 0) return 0;
+            g53u_place_load(ch, k);
+            g53u_sync_host(m, ch->owner);
+            if (ch->where == G53U_DEV) return 0;   /* the device went on the way */
+            ch->pl_handed++;
+        }
+        g53u_place_load(ch, k);
+        ch->owner = s; ch->where = G53U_HOST;
+        for (int i = 0; i < m->c.n_layers; i++) ch->kv_valid[i] = ch->pool_valid[i] = 0;
+    } else g53u_place_load(ch, k);
+    ch->pl[k].used = ch->pl_clock;
+    ch->pl_switches++;
+    return 1;
+}
+static void g53u_places_report(void) {
+    G53U *ch = g_g53u;
+    if (!ch || !ch->pl) return;
+    int held = 0; for (int k = 0; k < ch->npl; k++) held += ch->pl[k].s != NULL || k == ch->pl_cur;
+    fprintf(stderr, "[CUDA] glm53 chain: KV_SLOTS=%d: %d sessions' state on the card (%d places), %llu switches between them, "
+                    "%llu handed over\n", g_n_slots, held, ch->npl, ch->pl_switches, ch->pl_handed);
+}
 /* the host's copy of s's KDA state made current (before anything reads it there) */
 static void g53u_sync_host(const GModel *m, const GSession *s) {
     G53U *ch = g_g53u;
+    const int pk = g53u_place_of(ch, s);
+    if (ch && ch->ok && pk >= 0 && pk != ch->pl_cur) {   /* a parked place: its state read back where it is */
+        if (ch->pl[pk].where != G53U_DEV) return;
+        const int cur = ch->pl_cur;
+        g53u_place_save(ch); g53u_place_load(ch, pk);
+        g53u_sync_host(m, s);
+        g53u_place_save(ch); g53u_place_load(ch, cur);
+        return;
+    }
     if (!ch || !ch->ok || ch->owner != s || ch->where != G53U_DEV || !s) return;
     const Cfg *c = &m->c;
     const size_t ns = (size_t)c->kda_heads * c->kda_hd * c->kda_hd, nw = (size_t)3 * c->kda_proj * c->conv_k;
@@ -423,8 +551,16 @@ static void g53u_sync_host(const GModel *m, const GSession *s) {
     ch->where = G53U_BOTH;
     g53u_rec_reset(ch, s->filled);
 }
-static void g53u_host_wrote(const GSession *s) { if (g_g53u && g_g53u->owner == s) g_g53u->where = G53U_HOST; }
-static void g53u_session_gone(const GSession *s) { if (g_g53u && g_g53u->owner == s) { g_g53u->owner = NULL; g_g53u->where = G53U_HOST; } }
+static void g53u_host_wrote(const GSession *s) {
+    if (g_g53u && g_g53u->owner == s) g_g53u->where = G53U_HOST;
+    const int pk = g53u_place_of(g_g53u, s);
+    if (pk >= 0 && pk != g_g53u->pl_cur) g_g53u->pl[pk].where = G53U_HOST;
+}
+static void g53u_session_gone(const GSession *s) {
+    if (g_g53u && g_g53u->owner == s) { g_g53u->owner = NULL; g_g53u->where = G53U_HOST; }
+    const int pk = g53u_place_of(g_g53u, s);
+    if (pk >= 0 && pk != g_g53u->pl_cur) { g_g53u->pl[pk].s = NULL; g_g53u->pl[pk].where = G53U_HOST; }
+}
 /* the CPU runs s's layers from `start`: the device's state stale after, the MLA rows from start on */
 static void g53u_cpu_one(const GModel *m, G53U *ch, int start) {
     ch->where = G53U_HOST;
@@ -435,14 +571,54 @@ static void g53u_cpu_one(const GModel *m, G53U *ch, int start) {
 }
 static void g53u_cpu_step(const GModel *m, const GSession *s, int start) {
     G53U *ch = g_g53u;
+    const int pk = g53u_place_of(ch, s);
+    if (ch && ch->ok && pk >= 0 && pk != ch->pl_cur) {   /* a parked place: its state current on the host, its rows stale */
+        g53u_sync_host(m, s);
+        G53uPlace *p = &ch->pl[pk];
+        p->where = G53U_HOST;
+        for (int i = 0; i < m->c.n_layers; i++) {
+            if (p->kv_valid[i] > start) p->kv_valid[i] = start;
+            if (p->pool_valid[i] > start / m->c.index_kpool) p->pool_valid[i] = start / m->c.index_kpool;
+        }
+        return;
+    }
     if (!ch || !ch->ok || ch->owner != s) return;
     g53u_sync_host(m, s);
     g53u_cpu_one(m, ch, start);
 }
 /* the device lost: the host's state rebuilt on the CPU from the recorded input rows when the device
  * held the newest, the chain off from here on */
+static void g53u_rebuild(GModel *m, GSession *s, G53U *ch, int upto) {
+    const Cfg *c = &m->c; const int H = c->hc_mult, D = c->hidden;
+    if (!ch->rec_ok || ch->rec_base + ch->rec_len < upto) {
+        fprintf(stderr, "[CUDA] glm53 chain: the device was lost with a KDA state its recorded rows do not describe -- stopping "
+                        "(COLI_CUDA_CHAIN=0 keeps the state on the CPU)\n");
+        exit(1);
+    }
+    const int n = upto - ch->rec_base;
+    if (n <= 0) return;
+    float *xs = (float *)malloc((size_t)n * H * D * sizeof(float)), *xn = (float *)malloc((size_t)n * H * D * sizeof(float));
+    if (!xs || !xn) { fprintf(stderr, "OOM rebuilding the state\n"); exit(1); }
+    for (int t = 0; t < n; t++) for (int h = 0; h < H; h++) memcpy(xs + ((size_t)t * H + h) * D, ch->rec + (size_t)t * D, (size_t)D * sizeof(float));
+    run_layers(m, s, xs, xn, n, ch->rec_base, 0, c->n_layers);
+    free(xs); free(xn);
+}
 static void g53u_recover(GModel *m, GSession *s, int start, int dev) {
     G53U *ch = g_g53u;
+    if (ch->pl) {   /* the parked places whose sessions' newest KDA state was on the card: rebuilt first */
+        const int cur = ch->pl_cur;
+        for (int k = 0; k < ch->npl; k++) {
+            if (k == cur || !ch->pl[k].s || ch->pl[k].where != G53U_DEV) continue;
+            g53u_place_save(ch); g53u_place_load(ch, k);
+            GSession *ps = (GSession *)ch->owner;
+            fprintf(stderr, "[CUDA] glm53 chain: the device was lost; rebuilding a parked session's state of %d positions on the CPU\n",
+                    ps->filled - ch->rec_base);
+            g53u_rebuild(m, ps, ch, ps->filled);
+            ch->where = G53U_HOST;
+            g53u_place_save(ch);
+        }
+        g53u_place_load(ch, cur);
+    }
     const int had = ch->owner == s && dev;
     ch->ok = 0; ch->failed = 1; ch->owner = NULL; ch->where = G53U_HOST;
     g_g53u_off = 1;
@@ -629,7 +805,9 @@ static int g53u_forward(GModel *m, GSession *s, float *streams, int n, int start
     G53U *ch = g_g53u;
     if (!ch->ok || ch->failed) return 0;
     const Cfg *c = &m->c; const int L = c->n_layers, D = c->hidden, H = c->hc_mult, HD = H * D;
-    if (ch->owner != s) {   /* another session takes the device */
+    if (ch->owner != s && g53u_places_want(ch) && g53u_place_enter(ch, m, s)) {
+        /* its place: its state and rows on the card as it left them */
+    } else if (ch->owner != s) {   /* another session takes the device */
         if (ch->owner) g53u_sync_host(m, ch->owner);
         ch->owner = s; ch->where = G53U_HOST;
         for (int i = 0; i < L; i++) ch->kv_valid[i] = ch->pool_valid[i] = 0;

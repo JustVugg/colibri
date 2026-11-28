@@ -2913,6 +2913,17 @@ family_glm_chain() {
   CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32
   CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=4 COLI_VK_CHAIN_ROWS=3
   CHAIN_SERVE_SLOTS=2 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32 KV_SLOTS=2
+  # several conversations at once (serve_mux, KV_SLOTS > 1): a decode step of each in turn, every request's frames the
+  # ones it gets alone, on the CPU and on the chain with each session's state in a place of its own (and handed over
+  # as before with the mirrors unplanned); two at once through the chain, every frame the CPU's
+  local placed='glm53 chain: KV_SLOTS=[0-9]*: [1-9][0-9]* sessions.state on the device'
+  MUX_IDS=numeric $PY tests/serve_mux_check.py ./glm53 glm53_serve 4 GLM53_BITS=32 || fail "mux glm53 4 slots, the CPU"
+  MUX_IDS=numeric MUX_LONG=3 $PY tests/serve_mux_check.py ./glm53 glm53_serve 3 GLM53_BITS=32 || fail "mux glm53 3 slots, long prompts"
+  MUX_IDS=numeric MUX_TOL=1e-4 MUX_EXPECT="$placed" $PY tests/serve_mux_check.py ./glm53 glm53_serve 4 GLM53_BITS=32 COLI_VULKAN=1 COLI_VK_CHAIN=1 ||
+    fail "mux glm53 4 slots, the chain's places"
+  MUX_IDS=numeric MUX_TOL=1e-4 $PY tests/serve_mux_check.py ./glm53 glm53_serve 4 GLM53_BITS=32 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_KV_PLAN=0 ||
+    fail "mux glm53 4 slots, the chain handed over"
+  CHAIN_SERVE_SLOTS=2 CHAIN_SERVE_PAIRS=1 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32 KV_SLOTS=2
   COLI_VK_CHAIN=2 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32
   # the prefix store on the chain: a new conversation on the same system prompt, a conversation back
   # after another system prompt took the slot, two slots; the logits of a fresh read on the same chain
