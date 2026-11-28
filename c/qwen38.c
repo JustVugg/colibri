@@ -3287,6 +3287,9 @@ static int serve_one_turn(Model *m, ServeReq *q){
  * so a conversation's next turn reuses its prompt as a lone serve's does. */
 static int g_q38_mux_slots = 1;
 static Q38Seq *g_q38_mux_seq;              /* [slots]: the conversations the Model does not hold */
+#ifndef COLI_CUDA
+static unsigned char *g_q38_mux_busy;      /* the slots whose requests run (qwen38_core.h declares it with the CUDA chain) */
+#endif
 static Q38PrefixCache *g_q38_mux_prefix;   /* [slots]: their prefix caches */
 static int g_q38_mux_cur;                  /* the slot the Model holds, -1 when every one is parked */
 
@@ -3311,6 +3314,7 @@ static size_t q38_state_later(Model *m){
 typedef struct {
     ServeReq q;
     int active, stop, cancel, limited;
+    int waiting; unsigned long long wseq;   /* read, waiting for a place on the card (q38_mux_room), in arrival order */
     int *ids, np, gen;
     float *lo;                      /* the logits the next pick reads */
     Q38ReqClock clk;
@@ -3328,6 +3332,9 @@ static void q38_mux_bind(Model *m,int slot){
         Q38PrefixCache t=g_q38_prefix; g_q38_prefix=g_q38_mux_prefix[x]; g_q38_mux_prefix[x]=t;
     }
     g_q38_mux_cur=slot;
+#ifdef COLI_CUDA
+    q38cc_mux_enter(m,slot);   /* its place's arrays the chain's (-1: the chain's back into their place) */
+#endif
 }
 
 /* Slot 0 is the Model's own state; the others get theirs here. 0: out of memory. */
@@ -3352,6 +3359,7 @@ static void q38_mux_free(Model *m){
  * ERROR of a cancel. */
 static void q38_mux_finish(Model *m,Q38MuxReq *r){
     free(r->lo);r->lo=NULL;free(r->ids);r->ids=NULL;r->active=0;
+    if(g_q38_mux_busy&&r->q.slot>=0&&r->q.slot<g_q38_mux_slots)g_q38_mux_busy[r->q.slot]=0;   /* its place may go to a waiting one */
     if(r->cancel){coli_serve_write_error(stdout,r->q.id,"CANCELLED");return;}
     if(r->stop)r->limited=0;
     unsigned char tail[3];int tail_n=0;
@@ -3413,6 +3421,44 @@ static int q38_mux_pick(Model *m,Q38MuxReq *r,const int *eos_ids,int n_eos,int *
     *tk_out=tk;return 1;
 }
 
+/* KV_SLOTS on the CUDA chain: can slot's conversation start now with its state on the card (its own place, a free
+ * one, one more, or a not running conversation's)? It waits otherwise, and the running ones keep their places and
+ * their speed: a step with one conversation short of a place would run every row on the CPU's path. 1 without the
+ * chain's places. */
+static unsigned long long g_q38_wclock;
+static int q38_mux_room(Model *m,int slot){
+#ifdef COLI_CUDA
+    if(g_cuda_chain)return q38cc_mux_room(m,slot);
+#endif
+    (void)m;(void)slot;return 1;
+}
+/* a read request's prompt and first token, when it has a place */
+static void q38_mux_admit(Model *m,Q38MuxReq *r){
+    r->waiting=0;
+    q38_mux_bind(m,r->q.slot);
+    int ok=q38_serve_start(m,&r->q,&r->ids,&r->np,&r->lo,&r->clk,0);
+    free(r->q.payload);r->q.payload=NULL;
+    if(!ok)return;
+    q38_vision_detach(m);   /* the image's rows are the prompt's: no decode row reads them */
+    r->active=1;r->limited=1;
+    if(g_q38_mux_busy)g_q38_mux_busy[r->q.slot]=1;
+}
+/* the waiting requests that find a place start, the oldest first (a later one does not pass it) */
+static int g_q38_waits;
+static void q38_mux_admit_waiting(Model *m,Q38MuxReq *rq,int n){
+    for(;;){
+        int k=-1;
+        for(int i=0;i<n;i++)if(rq[i].waiting&&(k<0||rq[i].wseq<rq[k].wseq))k=i;
+        if(k<0)return;
+        if(!q38_mux_room(m,rq[k].q.slot)){
+            if(!g_q38_waits++)fprintf(stderr,"[qwen38] KV_SLOTS=%d: a conversation waits for a place on the card (the others "
+                                             "keep theirs and their speed; it starts when one of them ends)\n",n);
+            return;
+        }
+        q38_mux_admit(m,&rq[k]);
+    }
+}
+
 /* One command: a SUBMIT on a free slot starts its request, STOP and CANCEL mark the
  * request they name, IMAGE waits for its SUBMIT. -1 at the end of the input. */
 static int q38_serve_take_image(FILE *out,ColiServeCommand *command);
@@ -3431,6 +3477,12 @@ static int q38_mux_read(Model *m,Q38MuxReq *rq,int n){
         for(int i=0;i<n;i++)if(rq[i].active&&!strcmp(rq[i].q.id,command.id)){
             if(command.kind==COLI_SERVE_COMMAND_STOP)rq[i].stop=1; else rq[i].cancel=1;
         }
+        for(int i=0;i<n;i++)if(rq[i].waiting&&!strcmp(rq[i].q.id,command.id)){
+            if(command.kind==COLI_SERVE_COMMAND_CANCEL){   /* cancelled before it started: as a cancelled prompt ends */
+                coli_serve_write_error(stdout,rq[i].q.id,"CANCELLED");
+                free(rq[i].q.payload);rq[i].q.payload=NULL;rq[i].waiting=0;
+            } else rq[i].stop=1;   /* stopped: it starts and its first pick ends it */
+        }
         coli_serve_command_dispose(&command);return 0;
     }
     if(command.kind==COLI_SERVE_COMMAND_IMAGE)return q38_serve_take_image(stdout,&command);
@@ -3440,7 +3492,7 @@ static int q38_mux_read(Model *m,Q38MuxReq *rq,int n){
         coli_serve_command_dispose(&command);return 0;
     }
     Q38MuxReq *r=&rq[command.slot];
-    if(r->active){
+    if(r->active||r->waiting){
         coli_serve_write_error(stdout,command.id,"SLOT_BUSY");
         coli_serve_command_dispose(&command);return 0;
     }
@@ -3451,28 +3503,30 @@ static int q38_mux_read(Model *m,Q38MuxReq *rq,int n){
     r->q.payload=(char*)coli_serve_command_take_payload(&command);r->q.plen=(int)command.payload_bytes;
     r->q.logprobs=command.logprobs;r->q.pin=command.pin;
     coli_serve_command_dispose(&command);
-    q38_mux_bind(m,r->q.slot);
-    int ok=q38_serve_start(m,&r->q,&r->ids,&r->np,&r->lo,&r->clk,0);
-    free(r->q.payload);r->q.payload=NULL;
-    if(!ok)return 0;
-    q38_vision_detach(m);   /* the image's rows are the prompt's: no decode row reads them */
-    r->active=1;r->limited=1;
+    r->waiting=1;r->wseq=++g_q38_wclock;   /* it starts when its conversation has a place (q38_mux_admit_waiting) */
     return 1;
 }
 
 static void serve_mux(Model *m){
     int n=g_q38_mux_slots,V=m->c.vocab,input_eof=0;
     Q38MuxReq *rq=(Q38MuxReq*)calloc((size_t)n,sizeof *rq);
+    unsigned char *busy=(unsigned char*)calloc((size_t)n,1);
+    g_q38_mux_busy=busy;
     Q38Row *rows=(Q38Row*)malloc((size_t)n*sizeof *rows);
     int *tok=(int*)malloc((size_t)n*sizeof(int)),*who=(int*)malloc((size_t)n*sizeof(int));
-    if(!rq||!rows||!tok||!who){fprintf(stderr,"[serve] out of memory\n");exit(1);}
+    if(!rq||!busy||!rows||!tok||!who){fprintf(stderr,"[serve] out of memory\n");exit(1);}
     int eos_ids[4];int n_eos=serve_eos_ids(eos_ids,4,m->c.eos_id,V);
     unsigned long long steps=0,nrows=0;
     fprintf(stderr,"[qwen38] serving %d conversations at once (KV_SLOTS)\n",n);
+#ifdef COLI_CUDA
+    q38cc_mux_init(m);   /* each conversation's state on the card while there is room */
+#endif
     for(;;){
+        q38_mux_admit_waiting(m,rq,n);
         int active=0;for(int i=0;i<n;i++)active+=rq[i].active;
         /* idle: wait for a command; decoding: take one only when one is there */
         if(!input_eof&&(!active||coli_stdin_readable())&&q38_mux_read(m,rq,n)<0)input_eof=1;
+        q38_mux_admit_waiting(m,rq,n);
         active=0;for(int i=0;i<n;i++)active+=rq[i].active;
         if(!active){if(input_eof)break;continue;}
         int S=0,ended=0;
@@ -3484,7 +3538,19 @@ static void serve_mux(Model *m){
         if(S){
             /* every conversation parked: the rows read theirs from g_q38_mux_seq */
             q38_mux_bind(m,-1);
-            float *lo=q38_forward_rows(m,rows,tok,S);
+            float *lo=NULL;
+#ifdef COLI_CUDA
+            if(g_cuda_chain){   /* on the card, each row on its conversation's place; else the CPU's path */
+                lo=falloc((int64_t)S*V);
+                if(!q38cc_mux_step(m,rows,tok,S,lo)){free(lo);lo=NULL;q38cc_mux_host(m,rows,S,0);}
+            }
+#endif
+            if(!lo){
+                lo=q38_forward_rows(m,rows,tok,S);
+#ifdef COLI_CUDA
+                q38cc_mux_host(m,rows,S,1);   /* the host's state the newer one for these conversations */
+#endif
+            }
             steps++;nrows+=(unsigned long long)S;
             for(int s=0;s<S;s++){
                 Q38MuxReq *r=&rq[who[s]];
@@ -3502,7 +3568,12 @@ static void serve_mux(Model *m){
     }
     fprintf(stderr,"[qwen38] KV_SLOTS=%d: %llu decode steps, %llu rows (%.2f a step)\n",n,steps,nrows,
             steps?(double)nrows/(double)steps:0.0);
-    free(rq);free(rows);free(tok);free(who);
+#ifdef COLI_CUDA
+    q38cc_mux_report(m);
+#endif
+    if(g_q38_waits)fprintf(stderr,"[qwen38] KV_SLOTS=%d: requests waited for a place on the card %d time%s\n",n,g_q38_waits,g_q38_waits==1?"":"s");
+    g_q38_mux_busy=NULL;
+    free(rq);free(busy);free(rows);free(tok);free(who);
 }
 
 static void serve_loop(Model *m){

@@ -5484,6 +5484,13 @@ static void q38_embed_row(Model *m,int id,int abs_pos,float *out);   /* below; t
 #include "cuda_chain.h"
 #include "dflash_cuda.h"        /* COLI_DFLASH: DFlash2's drafter on the CUDA chain's device */
 static DfDrafter g_q38_df;
+/* qwen38.c's serve_mux (KV_SLOTS > 1): its conversations, the one the Model holds, and the slots whose requests run
+ * now; the chain's places read them (q38cc_conv_*) */
+static int g_q38_mux_slots;
+static Q38Seq *g_q38_mux_seq;
+static int g_q38_mux_cur;
+static unsigned char *g_q38_mux_busy;
+static void q38_seq_swap(Model *m,Q38Seq *q);   /* below: a lost device rebuilds a parked conversation */
 #include "qwen38_cuda_chain.h"  /* COLI_CUDA_CHAIN: every layer's dense chain on the CUDA device */
 #endif
 
