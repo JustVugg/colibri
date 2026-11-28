@@ -3650,7 +3650,7 @@ static int q38cc_conv_new(Q38CChain *ch, Model *m) {
     Q38ccConv v = {.slot = -1, .dn_where = Q38CC_HOST};
     int ok = need + ((size_t)512 << 20) <= fr;
     if (ok) {
-        v.rec = calloc((size_t)L, sizeof *v.rec); v.ring = calloc((size_t)L, sizeof *v.ring);
+        v.rec = calloc((size_t)L + 1, sizeof *v.rec); v.ring = calloc((size_t)L + 1, sizeof *v.ring);   /* the chain's own: L + 1 */
         v.kc = calloc((size_t)L + 1, sizeof *v.kc); v.vc = calloc((size_t)L + 1, sizeof *v.vc);
         v.ik = calloc((size_t)L + 1, sizeof *v.ik); v.pk = calloc((size_t)L + 1, sizeof *v.pk);
         v.kv_valid = calloc((size_t)L + 1, sizeof(int)); v.pk_valid = calloc((size_t)L + 1, sizeof(int));
@@ -3975,13 +3975,25 @@ static int q38cc_mux_step(Model *m, const Q38Row *rows, const int *ids, int S, f
         if ((ok = k >= 0)) { ch->conv[k].used = ch->conv_clock; e[s] = &ch->conv[k]; }
     }
     int n = 0, failed_before = ch->failed;
+    float *hyper = NULL;
+    if (ok) {   /* each row's four streams, its token's embedding in each (q38_forward_rows' start) */
+        Cfg *c = &m->c; const int H = c->hidden, W = c->hc_width, C = c->hc_count;
+        ok = (hyper = falloc((int64_t)S * W)) != NULL;
+        for (int s = 0; s < S && ok; s++) {
+            if (ids[s] < 0 || ids[s] >= c->vocab) { ok = 0; break; }
+            float *x = hyper + (int64_t)s * W;
+            q38_weight_row(&m->embed, ids[s], x);
+            for (int b = 1; b < C; b++) memcpy(x + (int64_t)b * H, x, (size_t)H * sizeof(float));
+        }
+    }
     if (ok) {
         ch->mx_rows = rows; ch->mx_conv = e;
         m->mux_rows = rows;   /* the host's PLE rows read each row's history (q38cc_ple_rows) */
-        n = q38cc_forward(m, ids, S, 0, S, NULL, 0, NULL, logit);
+        n = q38cc_forward(m, ids, S, 0, S, hyper, 0, NULL, logit);
         m->mux_rows = NULL;
         ch->mx_rows = NULL; ch->mx_conv = NULL;
     }
+    free(hyper);
     free(e);
     if (ch->failed && !failed_before) return 0;   /* lost: every place's state rebuilt on the host */
     if (ch->conv_cur >= 0) q38cc_conv_load(ch, ch->conv_cur);
