@@ -3710,6 +3710,12 @@ static void inkling_layers_forward_range(Model *m, float *x, int S, int pos0,
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
 static int64_t ink_cs_cells(Cfg *c, int bank, int layer);
 #endif
+/* serve_mux's (KV_SLOTS > 1) conversations the Model does not hold, the slot it holds (-1 when every one is parked),
+ * the slots whose requests run: the chains' places read them (ink2c_conv_*, ink2cc_conv_*) */
+static InkSeq *g_ink_mux_seq;
+static int g_ink_mux_cur;
+static unsigned char *g_ink_mux_busy;
+static void ink_seq_swap(Model *m, InkSeq *q);
 #ifdef COLI_VULKAN
 #include "inkling_chain.h"   /* COLI_VK_CHAIN: every layer's dense chain on the device */
 #include "inkling2_chain.h"  /* the same for Inkling-2 */
@@ -3717,12 +3723,6 @@ static int64_t ink_cs_cells(Cfg *c, int bank, int layer);
 #ifdef COLI_CUDA
 #include "cuda_chain.h"
 #include "kv16.h"            /* kv16_pack: the float16 mirrors (COLI_CUDA_KV16) */
-/* serve_mux's (KV_SLOTS > 1) conversations, the one the Model holds, the slots whose requests run: the chain's places
- * read them (ink2cc_conv_*) */
-static InkSeq *g_ink_mux_seq;
-static int g_ink_mux_cur;
-static unsigned char *g_ink_mux_busy;
-static void ink_seq_swap(Model *m, InkSeq *q);
 #include "inkling2_cuchain.h"   /* COLI_CUDA_CHAIN: Inkling-2's on a CUDA device */
 #endif
 
@@ -5044,11 +5044,6 @@ static void serve_tiers_emap(Model *m) {
  * each (ink_step_rows): the matrices and the experts are read once for all of them.
  * A request's frames are a lone request's; they interleave by id. As alone, CANCEL
  * ends a request with DONE and STOP is not read. */
-#ifndef COLI_CUDA
-static InkSeq *g_ink_mux_seq;   /* [slots]: the conversations the Model does not hold */
-static int g_ink_mux_cur;       /* the slot the Model holds, -1 when every one is parked */
-static unsigned char *g_ink_mux_busy;
-#endif
 
 typedef struct {
     SReq q;
@@ -5068,12 +5063,18 @@ static void ink_mux_bind(Model *m, int slot) {
 #ifdef COLI_CUDA
     ink2cc_mux_enter(m, slot);   /* its place's arrays the chain's (-1: the chain's back into their place) */
 #endif
+#ifdef COLI_VULKAN
+    ink2c_mux_enter(m, slot);
+#endif
 }
 /* KV_SLOTS on the CUDA chain: can slot's conversation start now with its state on the card? It waits otherwise, the
  * running ones keeping their places and speed (a step with one conversation short of a place would run on the CPU) */
 static int ink_mux_room(Model *m, int slot) {
 #ifdef COLI_CUDA
     if (g_cu_chain) return ink2cc_mux_room(m, slot);
+#endif
+#ifdef COLI_VULKAN
+    if (g_vk_chain) return ink2c_mux_room(m, slot);
 #endif
     (void)m; (void)slot; return 1;
 }
@@ -5133,6 +5134,9 @@ static void serve_mux(Model *m, Tok *T) {
     fprintf(stderr, "[inkling] serving %d conversations at once (KV_SLOTS)\n", n);
 #ifdef COLI_CUDA
     ink2cc_mux_init(m);   /* each conversation's state on the card while there is room */
+#endif
+#ifdef COLI_VULKAN
+    ink2c_mux_init(m);    /* the same on the Vulkan device */
 #endif
     for (;;) {
         for (;;) {   /* the waiting requests that find a place start, the oldest first */
@@ -5211,10 +5215,19 @@ static void serve_mux(Model *m, Tok *T) {
                 if (!ink2cc_mux_step(m, rows, tok, S, lo)) { free(lo); lo = NULL; ink2cc_mux_host(m, rows, S, 0); }
             }
 #endif
+#ifdef COLI_VULKAN
+            if (!lo && g_vk_chain) {   /* the same on the Vulkan device */
+                lo = falloc((int64_t)S * V);
+                if (!ink2c_mux_step(m, rows, tok, S, lo)) { free(lo); lo = NULL; }
+            }
+#endif
             if (!lo) {
                 lo = ink_step_rows(m, rows, tok, S);
 #ifdef COLI_CUDA
                 ink2cc_mux_host(m, rows, S, 1);   /* the host's state the newer one for these conversations */
+#endif
+#ifdef COLI_VULKAN
+                ink2c_mux_host(m, rows, S);
 #endif
             }
             steps++; nrows += (unsigned long long)S;
@@ -5238,6 +5251,9 @@ static void serve_mux(Model *m, Tok *T) {
             steps ? (double)nrows / (double)steps : 0.0);
 #ifdef COLI_CUDA
     ink2cc_mux_report(m);
+#endif
+#ifdef COLI_VULKAN
+    ink2c_mux_report(m);
 #endif
     if (waits) fprintf(stderr, "[inkling] KV_SLOTS=%d: requests waited for a place on the card %d time%s\n", n, waits, waits == 1 ? "" : "s");
     ink_mux_bind(m, 0);

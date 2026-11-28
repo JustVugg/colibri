@@ -5099,6 +5099,11 @@ family_mux() {
   $PY -c 'import sys; sys.path.insert(0, "tests"); from test_gguf_import import write_inkling2_mini_pair as w; w("ink2m_mux")'
   byte_tokenizer ink2m_mux/gg 256
   mux_engine inkling ink2m_mux/gg
+  # its dense chain's places (inkling2_chain.h, ink2c_conv_*): each conversation's state on the device, every step's
+  # rows on the chain, a decode step's bits for each row (vkc_gemm_rows 0): the frames as alone, byte for byte
+  local placed='inkling2 chain: KV_SLOTS=[0-9]*: [1-9][0-9]* decode steps of several conversations on the device'
+  MUX_EXPECT="$placed" mux_gate inkling ink2m_mux/gg 4 COLI_VULKAN=1 COLI_VK_CHAIN=1
+  MUX_LONG=3 MUX_EXPECT="$placed" mux_gate inkling ink2m_mux/gg 3 COLI_VULKAN=1 COLI_VK_CHAIN=1
   $PY tools/make_kimi_k3_tiny.py --output ./kimi_k3_tiny --force
   byte_tokenizer kimi_k3_tiny 256
   # the tier's experts compute as the CPU's with K3_IDOT=0 (float activations); with
