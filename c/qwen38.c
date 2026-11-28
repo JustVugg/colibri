@@ -3958,6 +3958,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[qwen38] Q38_KV_HOSTBANK=0: no CUDA chain, so the host bank stays\n");
         g_q38_kv_defer = 0;
     }
+    if (g_cuda_chain && !q38_trunk_host_keep()) q38_trunk_card_only(&m, 1);
     q38_df_attach(&m);   /* COLI_DFLASH=<dir>: DFlash2's drafter, in the MTP head's place */
     /* The MTP head stays on the CPU beside the CUDA chain, and its drafts cost more than they
      * save there (an RTX PRO 4000, Qwen3.8-Flash-Next IQ2_XS with the host pool: plain decode
