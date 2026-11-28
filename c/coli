@@ -4355,7 +4355,7 @@ def main():
     # clamps to it and the control silently does nothing above 1024 (#889).
     common.add_argument("--ngen", type=int, default=None)  # rete di sicurezza: la fine vera la decidono gli stop token
     common.add_argument("--topp", type=float, default=0); common.add_argument("--topk", type=int, default=0)
-    common.add_argument("--effort", choices=("minimal","low","medium","high","xhigh"),
+    common.add_argument("--effort", choices=("minimal","low","medium","high","max","xhigh"),
                         default=None)   # quanto il modello riflette prima di rispondere
     # --think / --no-think: se riflettere del tutto. Spento, il prompt chiude
     # subito il blocco e la risposta arriva alla prima parola.
