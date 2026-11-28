@@ -4971,7 +4971,7 @@ static int q38cc_seg_ops(Q38CChain *ch, Model *m, int i, int seg, int n, int c0,
         ok = ok && q38cc_deltanet(ch, m, l, i, n, c0, ns);
     } else ok = cc_matmul(q38cc_t(ch, &l->o), ch->ctx, 0, ch->blk, 0, n);
     ok = ok && q38cc_gr_apply(ch, m, ch->inj_a, n) && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m);
-    if (dm) { unsigned v = 0; return ok && q38cc_dm_layer(ch, m, l, i, n, &v) && !v; }   /* no host word: nothing hosted */
+    if (dm) { unsigned v = 0; return ok && q38cc_dm_layer(ch, m, l, i, n, &v, NULL, 0, NULL) && !v; }   /* no host word: nothing hosted */
     return ok && cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n) &&
            cc_copy(ch->lgd, 0, ch->lg, 0, (size_t)n * c->experts) && cc_copy(ch->mixd, 0, ch->mixed, 0, (size_t)n * c->hidden);
 }
@@ -5289,7 +5289,7 @@ static int q38cc_mux_push(Q38CChain *ch, Model *m, int c0, int n) {
             const int t0 = v->kv_valid[i], k = pos - t0;
             for (int h = 0; h < KVH && ok; h++) {
                 const size_t src = ((size_t)h * m->kv_cap + t0) * D, dst = ((size_t)h * v->cap + t0) * D;
-                ok = q38cc_kv_up(ch, v->kc[i], dst, q->K[i] + src, (size_t)k * D) && q38cc_kv_up(ch, v->vc[i], dst, q->V[i] + src, (size_t)k * D);
+                ok = q38cc_kv_up(ch, v->kc[i], dst, q->K[i], (int64_t)src, (size_t)k * D) && q38cc_kv_up(ch, v->vc[i], dst, q->V[i], (int64_t)src, (size_t)k * D);
             }
             ok = ok && cc_write(v->ik[i], (size_t)t0 * ID, q->IK[i] + (size_t)t0 * ID, (size_t)k * ID * 4);
             v->kv_valid[i] = pos;

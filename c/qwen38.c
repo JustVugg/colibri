@@ -1254,7 +1254,7 @@ static Q38Spec g_q38_run_spec;   /* generate()'s, reported by main() */
  * row), as qwen36 and colibri.c write it; it used to be the last row only. */
 static FILE *g_dump = NULL; static int g_dump_init = 0; static long g_dump_rows = 0;
 static void dump_logits(const float *lo, int n) {
-    if (!g_dump_init) { g_dump_init = 1; const char *p = getenv("DUMP"); if (p && *p) g_dump = fopen(p, "wb"); }
+    if (!g_dump_init) { g_dump_init = 1; g_dump_rows = 0; const char *p = getenv("DUMP"); if (p && *p) g_dump = fopen(p, "wb"); }
     if (g_dump) { fwrite(lo, sizeof(float), (size_t)n, g_dump); fflush(g_dump); g_dump_rows++; }
 }
 
@@ -4009,6 +4009,9 @@ static void q38_dho_start(Model *m) {
 
 #ifndef QWEN38_TEST_SERVE
 int main(int argc, char **argv) {
+    /* DUMP: a fresh file each run (the engine tests call main() again in one process) */
+    if (g_dump) fclose(g_dump);
+    g_dump = NULL; g_dump_init = 0;
     coli_env_check(CE_QWEN38, "qwen38");
     coli_env_dump(CE_QWEN38, "qwen38");
     /* Physical-core team sizing, as colibri/inkling/kimi_k3/olmoe/deepseek-v41
