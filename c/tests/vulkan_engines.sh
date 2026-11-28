@@ -5127,6 +5127,13 @@ family_mux_deepseek() {
   mux_build deepseek_v41 deepseek-v4
   $PY tools/make_dsv41_tiny.py --out dsv41_tiny --emit-ref dsv41_tiny/ref.json
   mux_engine deepseek_v41 dsv41_tiny
+  # V4.1's dense chain with several conversations: each one's window rings, compressed rows and index keys in a place
+  # of its own, a lone decode step of each in turn (the frames as alone within the device's sums); the mirrors
+  # unplanned, every conversation's rows up from the host whole as it takes the device
+  local placed='deepseek_v41 chain: KV_SLOTS=[0-9]*: [1-9][0-9]* conversations. state on the device'
+  MUX_TOL=1e-4 MUX_EXPECT="$placed" mux_gate deepseek_v41 dsv41_tiny 4 COLI_VULKAN=1 COLI_VK_CHAIN=1
+  MUX_TOL=1e-4 MUX_LONG=3 MUX_EXPECT="$placed" mux_gate deepseek_v41 dsv41_tiny 3 COLI_VULKAN=1 COLI_VK_CHAIN=1
+  MUX_TOL=1e-4 mux_gate deepseek_v41 dsv41_tiny 4 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_KV_PLAN=0
   # V4's fixture speaks <tNNN> tokens; the check's prompts are bytes
   $PY tools/make_deepseek_v4_tiny.py --output deepseek_v4_mux --force
   byte_tokenizer deepseek_v4_mux 128

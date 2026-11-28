@@ -1956,12 +1956,18 @@ tier for the plan's room whole, a margin more where it could split:
 | short prompts after it | 58-63 | 72-83 |
 
 **Several conversations at once (the other engines).** qwen38, OLMoE, Inkling,
-Kimi K3, MiMo, DeepSeek V4 and V4.1 decode `KV_SLOTS`' conversations together too, but
+Kimi K3, MiMo and DeepSeek V4 decode `KV_SLOTS`' conversations together too, but
 their dense chain keeps one conversation's state on the device, so it stays off with
 more than one slot (a `[VK] <engine>: KV_SLOTS=n: the dense chain is off` line says
 so): the dense part runs on the CPU, and the routed-expert tier serves the experts of
-every conversation's row. `tests/vulkan_engines.sh mux` checks each engine's frames
-against the same requests served alone, on the CPU and with the tier.
+every conversation's row. DeepSeek V4.1 and GLM-5.3 keep each conversation's state on
+the device in a place of its own (V4.1: its window rings, compressed rows and index
+keys; GLM-5.3: its KDA states and MLA mirrors), one device and the mirrors planned whole
+(`COLI_KV_PLAN`), and run a lone decode step of each conversation in turn on the chain
+(`[VK] deepseek_v41 chain: KV_SLOTS=n: ... conversations' state on the device`); a
+conversation past the places takes a place over from the host's copy. `tests/vulkan_engines.sh mux`
+checks each engine's frames against the same requests served alone, on the CPU, with the
+tier and, for those two, on the chain's places.
 
 **Several conversations at once (colibri).** `KV_SLOTS`' batched decode (one row from
 each active conversation, each at its own position) runs on the chain: the norms, the

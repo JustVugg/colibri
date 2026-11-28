@@ -23,7 +23,8 @@
  *
  * Not here: a decode step, a speculative verify, DSpark's targets, a model past the device's
  * memory (a matrix the dense budget does not take, scratch refused): forward_full runs the
- * layers; KV_SLOTS above 1. COLI_CUDA_CHAIN=0: never. COLI_CUDA_V41_ROWS: a chunk's rows (256). */
+ * layers. KV_SLOTS above 1: each conversation's prompts, its rows up from the host when another's ran before
+ * (v41u_mux_enter). COLI_CUDA_CHAIN=0: never. COLI_CUDA_V41_ROWS: a chunk's rows (256). */
 #ifndef DEEPSEEK_V41_CUCHAIN_H
 #define DEEPSEEK_V41_CUCHAIN_H
 #include "coli_kv_plan.h"   /* COLI_KV_PLAN: the KV for the whole context at once */
@@ -84,6 +85,14 @@ static void v41u_lower(Model *m, int pos) {
     }
 }
 
+/* KV_SLOTS > 1: v41_mux_bind bound slot's conversation; its prompt's rows go up from the host whole (the chain runs
+ * prompts only: each one's upload is a small part of it) */
+static int g_v41u_held;   /* the conversation the device's rows are, slot + 1 (0 none) */
+static void v41u_mux_enter(Model *m, int slot) {
+    if (slot < 0 || slot + 1 == g_v41u_held) return;
+    v41u_lower(m, 0);
+    g_v41u_held = slot + 1;
+}
 static int v41u_cand_on(const Cfg *c) {   /* deepseek_v41_chain.h's v41c_cand_on */
     int cs = c->candidate_source;
     return cs >= 0 && cs < c->n_layers && c->index_source[cs] && c->compress_ratio[cs] > 0;
@@ -140,7 +149,7 @@ static size_t v41u_plan_bytes(const Model *m, int ctx) {
 static int v41u_wanted(Model *m) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN"); on = !(e && *e == '0'); }
-    return on && !g_v41u_off && g_v41_mux_slots <= 1 && xt_cuda() && g_cud.on && m->gguf && cc_available() && cc_dsv4_ready();
+    return on && !g_v41u_off && xt_cuda() && g_cud.on && m->gguf && cc_available() && cc_dsv4_ready();
 }
 /* the struct, its device's context, the parameters, every layer's matrices and state: 0 =
  * declined (the CPU runs the layers from then on) */
