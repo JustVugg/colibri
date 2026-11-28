@@ -1142,12 +1142,13 @@ __device__ __forceinline__ bool bd_dec16(int t, const bd_u32 *__restrict__ W, bd
  * grid-stride (each block prepares x once for more rows). chain_gemv_bd.comp's arrangement. */
 #define BD_GEMV_NR 4
 #define BD_GEMV_BLOCKS 256
-/* The GEMVs' grid cap: BD_GEMV_BLOCKS blocks for the integer forms, four times that for the float
+/* The GEMVs' grid cap: bd_gemv_cap_auto's blocks for the integer forms (four a multiprocessor on a CUDA
+ * card of 64 SMs or more, else BD_GEMV_BLOCKS), four times that for the float
  * and BF16 forms (8 rows a block), unless COLI_CUDA_BD_BLOCKS says otherwise: "n" n blocks, "nx" n
  * blocks a multiprocessor of the current device (a card of 170 SMs held 256 blocks to 1.5 a
  * multiprocessor), the float and BF16 forms four times that. Each output row is one warp's
  * (lpr lanes'), its steps and butterfly the same whatever the grid; the grid only sets how many
- * rows a block walks, so the bits are the same. Unset, empty or not a count: the default. */
+ * rows a block walks, so the bits are the same. Unset, empty or not a count: bd_gemv_cap_auto. */
 static int g_bd_blocks_force = -1;   /* tests: a cap over the environment (0: the default) */
 /* COLI_CUDA_BD_BLOCKS's value: n of 1 to 2^20, *per_sm 1 for "nx"; 0 for the default */
 static inline int bd_gemv_cap_parse(const char *e, int *per_sm) {

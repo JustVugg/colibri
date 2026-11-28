@@ -1606,7 +1606,9 @@ cuda-dflash-check: backend_cuda.o cuda_chain.o
 cuda-bd-check: tests/test_cuda_bd.cu tests/cuda_bd_ref.c ggml_quants.h backend_cuda.cu backend_cuda.h cuda_bd.cuh blockdec_host.h fp8_format.h backend_gpu_compat.h
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	$(CC) $(filter-out -Xclang -fopenmp,$(CFLAGS)) -fno-openmp -fPIC -c tests/cuda_bd_ref.c -o tests/cuda_bd_ref.o
-	"$(GPUCC)" $(GPUFLAGS) tests/test_cuda_bd.cu $(if $(filter 1,$(HIP)),-x none) tests/cuda_bd_ref.o -o cuda_bd_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	# On Windows the link is MSVC's, but gq_matmul_f32's 32 KB stack row makes MinGW gcc emit a stack
+	# probe (___chkstk_ms) that only libgcc defines: link the libgcc the object was compiled against.
+	"$(GPUCC)" $(GPUFLAGS) tests/test_cuda_bd.cu $(if $(filter 1,$(HIP)),-x none) tests/cuda_bd_ref.o $(if $(IS_WIN),"$(shell $(CC) -print-libgcc-file-name)") -o cuda_bd_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	./cuda_bd_test$(EXE)
 
 hip-test:
