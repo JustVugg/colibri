@@ -983,8 +983,8 @@ static int q38c_push_kv(Q38Chain *ch, Model *m, int i, int pos_base, int n_rows)
     int D = c->head_dim, KVH = c->kv_heads, ID = c->idx_dim, R = c->idx_ratio;
     if (ch->pk_valid[i] > pos_base / R) ch->pk_valid[i] = pos_base / R;   /* blocks this step rewrites */
     if (ch->ks.on) {   /* the split: the window placed, the K/V rows below pos_base of its blocks uploaded */
-        VkcKvPart pt[2] = {{KVH, D, m->K[i], (size_t)m->kv_cap * D, ch->kc[i], 0, 0},
-                           {KVH, D, m->V[i], (size_t)m->kv_cap * D, ch->vc[i], 0, 0}};
+        VkcKvPart pt[2] = {{KVH, D, m->K[i], (size_t)m->kv_cap * D, ch->kc[i], 0, q38_kv16()},
+                           {KVH, D, m->V[i], (size_t)m->kv_cap * D, ch->vc[i], 0, q38_kv16()}};
         vkc_kv_place(&ch->ks, ch->attn_ord[i], pos_base, n_rows);
         ok = vkc_kv_push(&ch->ks, ch->attn_ord[i], pt, 2, pos_base);
     }
@@ -992,16 +992,12 @@ static int q38c_push_kv(Q38Chain *ch, Model *m, int i, int pos_base, int n_rows)
     int t0 = ch->kv_valid[i], n = pos_base - t0;
     for (int h = 0; h < KVH && ok && !ch->ks.on; h++) {
         size_t src = ((size_t)h * m->kv_cap + t0) * D, dst = ((size_t)h * ch->dev_rows + t0) * D;
-        if (ch->kvh) {   /* the host's float16 values as halves, at half the offset (D even) */
-            uint16_t *hk = malloc((size_t)n * D * 2 * sizeof(uint16_t)), *hv = hk ? hk + (size_t)n * D : NULL;
-            ok = hk != NULL;
-            if (ok) {
-                kv16_pack(hk, m->K[i] + src, (int64_t)n * D); kv16_pack(hv, m->V[i] + src, (int64_t)n * D);
-                ok = vkc_write(ch->kc[i], dst / 2, hk, (size_t)n * D * 2) && vkc_write(ch->vc[i], dst / 2, hv, (size_t)n * D * 2);
-            }
-            free(hk);
-        } else
-            ok = vkc_write(ch->kc[i], dst, m->K[i] + src, (size_t)n * D * 4) && vkc_write(ch->vc[i], dst, m->V[i] + src, (size_t)n * D * 4);
+        if (ch->kvh)   /* the host's float16 bank as it is (Q38_KV=f16), at half the offset (D even) */
+            ok = vkc_write(ch->kc[i], dst / 2, q38_kv_at(m->K[i], (int64_t)src), (size_t)n * D * 2) &&
+                 vkc_write(ch->vc[i], dst / 2, q38_kv_at(m->V[i], (int64_t)src), (size_t)n * D * 2);
+        else
+            ok = vkc_kv_write(ch->kc[i], dst, q38_kv_at(m->K[i], (int64_t)src), (size_t)n * D, q38_kv16()) &&
+                 vkc_kv_write(ch->vc[i], dst, q38_kv_at(m->V[i], (int64_t)src), (size_t)n * D, q38_kv16());
     }
     ok = ok && vkc_write(ch->ik[i], (size_t)t0 * ID, m->IK[i] + (size_t)t0 * ID, (size_t)n * ID * 4);
     ch->kv_valid[i] = pos_base;
@@ -1079,7 +1075,7 @@ static int q38c_attention(Q38Chain *ch, Model *m, Layer *l, int i, int n, int pb
         ri[s] = (VkcRegion){(size_t)(pb + s) * ID, (size_t)s * ipw + (size_t)IQ * ID, (size_t)ID};
     }
     size_t ko = (size_t)ch->attn_ord[i] * q38c_kv_stride(ch, c);
-    VkcKvPart pk_ = {KVH, D, m->K[i], (size_t)m->kv_cap * D, ch->kc[i], 0, 0}, pv_ = {KVH, D, m->V[i], (size_t)m->kv_cap * D, ch->vc[i], 0, 0};
+    VkcKvPart pk_ = {KVH, D, m->K[i], (size_t)m->kv_cap * D, ch->kc[i], 0, q38_kv16()}, pv_ = {KVH, D, m->V[i], (size_t)m->kv_cap * D, ch->vc[i], 0, q38_kv16()};
     ok = (ch->ks.on ? vkc_kv_store(&ch->ks, ch->attn_ord[i], &pk_, ch->k, 0, (size_t)kvo, (size_t)D, pb, n) &&
                       vkc_kv_store(&ch->ks, ch->attn_ord[i], &pv_, ch->v, 0, (size_t)kvo, (size_t)D, pb, n)
                     : ch->kvh ? vkc_copy_regions_h(ch->kc[i], ch->k, rg, n * KVH) && vkc_copy_regions_h(ch->vc[i], ch->v, rg, n * KVH)
@@ -1108,7 +1104,7 @@ static int q38c_attention(Q38Chain *ch, Model *m, Layer *l, int i, int n, int pb
     if (ch->ks.on) {   /* the split: the selection's listed positions in two parts */
         VkcKvGqa a = {&ch->ks, ch->attn_ord[i], ch->q, ch->kc[i], ch->vc[i], ch->q, ch->sel, NULL, ch->ctx, n, QH, KVH, D, D, pb,
                       0, 0, 0, 0, qo, 2 * D, 1, D, qo, 2 * D, QH * D, 0, q38c_selrow(c), 1.f / sqrtf((float)D),
-                      m->K[i], m->V[i], (size_t)m->kv_cap * D, (size_t)D, (size_t)m->kv_cap * D, (size_t)D, 0};
+                      m->K[i], m->V[i], (size_t)m->kv_cap * D, (size_t)D, (size_t)m->kv_cap * D, (size_t)D, q38_kv16()};
         return ok && vkc_qsa(ch->ip, NULL, ch->pk[i], NULL, ch->qsc, ch->sel, &ps) && vkc_kv_gqa(&a) &&
                vkc_matmul(q38c_t(&l->o), ch->ctx, 0, ch->blk, 0, n);
     }
@@ -1223,11 +1219,12 @@ static void q38c_kv_down(Q38Chain *ch, Model *m, int i, int n, int pb) {
     Cfg *c = &m->c; int kvo = c->kv_heads * c->head_dim, ID = c->idx_dim;
     if (!q38c_attn_at(c, i)) return;
     const float *kv = (const float *)vkc_ptr(ch->kvd) + (size_t)ch->attn_ord[i] * q38c_kv_stride(ch, c);
+    const int kv16 = q38_kv16();
     for (int s = 0; s < n; s++) {
         for (int h = 0; h < c->kv_heads; h++) {
             size_t dst = ((size_t)h * m->kv_cap + pb + s) * c->head_dim, src = (size_t)s * kvo + (size_t)h * c->head_dim;
-            memcpy(m->K[i] + dst, kv + src, c->head_dim * sizeof(float));
-            memcpy(m->V[i] + dst, kv + (size_t)ch->rows * kvo + src, c->head_dim * sizeof(float));
+            q38_kv_put(kv16, m->K[i], (int64_t)dst, kv + src, c->head_dim);
+            q38_kv_put(kv16, m->V[i], (int64_t)dst, kv + (size_t)ch->rows * kvo + src, c->head_dim);
         }
         memcpy(m->IK[i] + (size_t)(pb + s) * ID, kv + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, ID * sizeof(float));
     }
