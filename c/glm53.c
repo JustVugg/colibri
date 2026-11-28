@@ -799,6 +799,7 @@ static int g53u_wanted(const GModel *m);
 #endif
 static int g_g53_mux;   /* serve_mux runs (KV_SLOTS > 1, GLM53_MUX unset or 1): the chains keep places (glm53_chain.h) */
 static int g_n_slots;   /* KV_SLOTS (slots_init) */
+static int g_g53_places_plan = -1;   /* the places the expert tier left room for (g53_places_plan_bytes), -1 unplanned */
 #ifdef COLI_VULKAN
 /* the dense chain (glm53_chain.h): the session's KDA state between the host and the device */
 static void g53c_sync_host(const GModel *m, const GSession *s);
@@ -6024,6 +6025,47 @@ static int g53_slot_ctx_env(void) {
     int t = mt ? atoi(mt) : 8192;
     return t < 64 ? 64 : t;
 }
+/* KV_SLOTS > 1 with the multiplexed serve and COLI_KV_PLAN: the sessions' places past the chain's own, kept out of
+ * the expert tier's budget when it is sized: as many as half the device's free memory holds then (qwen38's and
+ * deepseek_v41's rule), a place at a slot's context. Read before slots_init, as it reads them. The chains admit a
+ * planned place leaving 64 MiB free instead of 512 (glm53_chain.h, glm53_cuchain.h), and a Vulkan chain's prompt
+ * chunks leave the room too (vkc_set_places_room). Without it the tier took the device's memory and one session
+ * held the only place: GLM-5.3 Flash at 16384 positions, 4 conversations, about 900 hand-overs in 4 answers. */
+static size_t g53_places_plan_bytes(const GModel *m) {
+    const char *ks = getenv("KV_SLOTS"), *mx = getenv("GLM53_MUX");
+    int n = ks ? atoi(ks) : 1;
+    if (n > GLM53_MAX_SLOTS) n = GLM53_MAX_SLOTS;
+    if (n < 2 || (mx && *mx == '0') || !coli_kv_plan()) return 0;
+    size_t fr = 0;
+#ifdef COLI_CUDA
+    if (xt_cuda()) {
+        if (!g53u_wanted(m)) return 0;
+        size_t tot = 0; coli_cuda_mem_info(coli_cuda_device_at(0), &fr, &tot);
+    }
+#endif
+#ifdef COLI_VULKAN
+    if (!xt_cuda()) {
+        if (!g_vk_ready || g_g53_partial) return 0;   /* a partial chain keeps no places */
+        fr = vkc_dev_avail();
+    }
+#endif
+    if (!fr) return 0;
+    const Cfg *c = &m->c; const size_t rows = (size_t)g53_slot_ctx_env();
+    size_t per = 0;
+    for (int i = 0; i < c->n_layers; i++)
+        per += c->is_full[i] ? rows * (c->kv_lora + 2 * (size_t)c->index_hd) * 4 + (rows / c->index_kpool + 1) * c->index_hd * 4
+                             : (size_t)3 * c->kda_proj * c->conv_k * 4 + (size_t)c->kda_heads * c->kda_hd * c->kda_hd * 4;
+    const size_t margin = (size_t)512 << 20, avail = fr / 2;
+    int p = 1;
+    while (p < n && (size_t)p * per + margin <= avail) p++;
+    g_g53_places_plan = p;
+    fprintf(stderr, "[glm53] KV plan: %d of KV_SLOTS=%d sessions keep their state on the device, %.2f GiB each\n",
+            p, n, per / 1073741824.0);
+#ifdef COLI_VULKAN
+    if (!xt_cuda()) vkc_set_places_room((size_t)(p - 1) * per);
+#endif
+    return (size_t)(p - 1) * per;
+}
 /* The state a serve allocates once it runs: every slot's session at GLM53_MAXT
  * (session_open's latent, index keys and gates; the KDA layers' state), which the
  * tier's host pool must leave in RAM. Read before slots_init, as it reads them. */
@@ -6107,6 +6149,7 @@ static void glm53_vk_tier_start(GModel *m) {
                         .in_ram = glm53_in_ram, .ram_ctx = m,
                         .load = glm53_vk_load, .release = glm53_vk_unhold, .load_ctx = m,
                         .load_batch = glm53_vk_load_batch};
+        vc.chain_bytes += g53_places_plan_bytes(m);   /* KV_SLOTS > 1: the sessions' places past the chain's own */
 #ifdef COLI_VULKAN
         if (!xt_cuda()) atexit(coli_vk_shutdown);   /* before the tier's start, which makes the expert batch's pipelines and can still refuse (no room): the device goes at exit either way, after the tier's teardown */
 #endif

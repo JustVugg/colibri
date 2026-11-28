@@ -251,11 +251,12 @@ static void g53c_place_free(G53Chain *ch, G53cPlace *p) {
 /* one more place, when the device has its room; -1 none */
 static int g53c_place_new(G53Chain *ch, const GModel *m) {
     const Cfg *c = &m->c; const int L = ch->lo + ch->n, ID = c->index_hd, pool = c->index_kpool;
-    if (ch->pl_full || ch->npl >= g_n_slots) return -1;
+    if (ch->pl_full || ch->npl >= g_n_slots || (g_g53_places_plan > 0 && ch->npl >= g_g53_places_plan)) return -1;
     const size_t need = g53c_place_bytes(ch, m), fr = vkc_dev_avail();
     G53cPlace p = {0};
     p.where = G53C_HOST;
-    int ok = need + ((size_t)512 << 20) <= fr;
+    /* a place the plan kept room for leaves 64 MiB free; one past a plan, 512 */
+    int ok = need + ((size_t)(g_g53_places_plan > 0 ? 64 : 512) << 20) <= fr;
     if (ok) {
         p.kv = calloc((size_t)L, sizeof *p.kv); p.ik = calloc((size_t)L, sizeof *p.ik); p.ig = calloc((size_t)L, sizeof *p.ig);
         p.pk = calloc((size_t)L, sizeof *p.pk); p.win = calloc((size_t)L, sizeof *p.win); p.st = calloc((size_t)L, sizeof *p.st);

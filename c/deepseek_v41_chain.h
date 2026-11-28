@@ -372,6 +372,7 @@ static size_t v41c_places_plan_bytes(Model *m) {
     g_v41c_places_plan = p;
     fprintf(stderr, "[v41] KV plan: %d of KV_SLOTS=%d conversations keep their state on the device, %.2f GiB each\n",
             p, g_v41_mux_slots, per / 1073741824.0);
+    vkc_set_places_room((size_t)(p - 1) * per);   /* the prompt chunks leave it too */
     return (size_t)(p - 1) * per;
 }
 static int v41c_places_want(const V41Chain *ch) {
@@ -411,7 +412,8 @@ static int v41c_place_new(V41Chain *ch, Model *m) {
     if (ch->pl_full || ch->npl >= g_v41_mux_slots || (g_v41c_places_plan > 0 && ch->npl >= g_v41c_places_plan)) return -1;
     const size_t need = v41c_place_bytes(ch, m), fr = vkc_dev_avail();
     V41cPlace p; memset(&p, 0, sizeof p); p.slot = -1; p.Wd = ch->Wd;
-    int ok = need + ((size_t)512 << 20) <= fr;
+    /* a place the plan kept room for leaves 64 MiB free; one past a plan, 512 */
+    int ok = need + ((size_t)(g_v41c_places_plan > 0 ? 64 : 512) << 20) <= fr;
     if (ok) {
         p.win = calloc((size_t)L, sizeof *p.win); p.ckv = calloc((size_t)L, sizeof *p.ckv); p.ikey = calloc((size_t)L, sizeof *p.ikey);
         p.kv_valid = calloc((size_t)L, sizeof(int)); p.ccap = calloc((size_t)L, sizeof(int));

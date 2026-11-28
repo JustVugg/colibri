@@ -459,12 +459,13 @@ static void g53u_place_free(const GModel *m, G53uPlace *p) {
 }
 static int g53u_place_new(G53U *ch, const GModel *m) {
     const Cfg *c = &m->c; const int L = c->n_layers, ID = c->index_hd, pool = c->index_kpool;
-    if (ch->pl_full || ch->npl >= g_n_slots) return -1;
+    if (ch->pl_full || ch->npl >= g_n_slots || (g_g53_places_plan > 0 && ch->npl >= g_g53_places_plan)) return -1;
     size_t fr = 0, tot = 0;
     coli_cuda_mem_info(coli_cuda_device_at(0), &fr, &tot);
     const size_t need = g53u_place_bytes(ch, m);
     G53uPlace p; memset(&p, 0, sizeof p); p.where = G53U_HOST;
-    int ok = need + ((size_t)512 << 20) <= fr;
+    /* a place the plan kept room for leaves 64 MiB free; one past a plan, 512 */
+    int ok = need + ((size_t)(g_g53_places_plan > 0 ? 64 : 512) << 20) <= fr;
     if (ok) {
         p.lat = (CcBuf **)calloc((size_t)L, sizeof(CcBuf *)); p.ik = (CcBuf **)calloc((size_t)L, sizeof(CcBuf *));
         p.ig = (CcBuf **)calloc((size_t)L, sizeof(CcBuf *)); p.pk = (CcBuf **)calloc((size_t)L, sizeof(CcBuf *));
