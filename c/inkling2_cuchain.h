@@ -483,7 +483,8 @@ static void ink2cc_host_wrote(Model *m, int zero) {
 /* Pull device convolution rings back to host m->cs only when the device is newer (lazy sync). */
 static void ink2cc_sync_cs(Model *m) {
     Ink2CuChain *ch = ink2cc_of(m);
-    if (!ch || !ch->ok || ch->cs_where != INK2CC_DEV || !ch->csd_n || cc_lost()) return;
+    /* a failed chain's state is rebuilt from the tokens (ink2cc_recover): nothing to bring home */
+    if (!ch || !ch->ok || ch->failed || ch->cs_where != INK2CC_DEV || !ch->csd_n || cc_lost()) return;
     if (!cc_begin() || !cc_copy(ch->csd, 0, ch->rings, 0, ch->csd_n) || !cc_submit(1)) return;
     Cfg *c = &m->c;
     const float *csd = (const float *)cc_ptr(ch->csd);
@@ -1061,6 +1062,12 @@ static int ink2cc_full_run(Ink2CuChain *ch, Model *m, int n, int last, int nc_gl
  * lone one's; a decode step runs a row of each conversation in one forward (ink2cc_mux_step): the matrices and the
  * experts once for all, each row's convolutions and attention on its own place, every row's logits. A request
  * without a place waits for one (inkling.c's serve_mux); a running conversation's place is never handed over. */
+/* the chain's places hold the conversations' state (ink_seq_swap leaves it to them); not when it failed: a rebuild
+ * (ink2cc_mux_lost) swaps conversations on the host's arrays alone */
+static int ink2cc_places_on(Model *m) {
+    const Ink2CuChain *ch = ink2cc_of(m);
+    return g_cu_chain && ch && ch->ok && !ch->failed && ch->conv != NULL;
+}
 static size_t ink2cc_conv_bytes(const Ink2CuChain *ch, Model *m) {
     Cfg *c = &m->c; size_t b = ch->csd_n * sizeof(float);
     for (int i = 0; i < ch->NS; i++) b += 2 * (size_t)L_KV(c, i) * kv_ring_rows(c, i, m->max_t) * L_HD(c, i) * (ch->kvh ? 2 : sizeof(float));

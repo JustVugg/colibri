@@ -3960,14 +3960,18 @@ static float *step(Model *m, const int *ids, int S, int pos0, int *tf_out) {
 /* ---- several conversations at once (KV_SLOTS>1, serve_mux) ------------------- */
 static void ink_seq_swap(Model *m, InkSeq *q) {
 #ifdef COLI_CUDA
-    ink2cc_sync_cs(m);
+    /* the chain's state is one conversation's: to the host before the Model trades it, the next one's up from the host
+     * after. With places (ink2cc_conv_*) each conversation keeps its own on the card, ink2cc_mux_enter loads it: neither
+     * (the Model may hold no conversation's arrays here, every one parked) */
+    const int places = ink2cc_places_on(m);
+    if (!places) ink2cc_sync_cs(m);
 #endif
     float **K = m->K, **V = m->V; int len = m->kv_len; kv_prefix p = m->kvp;
     m->K = q->K; m->V = q->V; m->kv_len = q->kv_len; m->kvp = q->kvp;
     q->K = K; q->V = V; q->kv_len = len; q->kvp = p;
     for (int j = 0; j < 4; j++) { float **cs = m->cs[j]; m->cs[j] = q->cs[j]; q->cs[j] = cs; }
 #ifdef COLI_CUDA
-    ink2cc_host_wrote(m, 0);
+    if (!places) ink2cc_host_wrote(m, 0);
 #endif
 }
 /* A conversation's state of its own, the shape the Model's has at its max_t. */
