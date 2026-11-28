@@ -664,7 +664,17 @@ static void t_gguf_upload_at(void *dev, size_t cap, const void *w, int fmt, int 
 static Q38CChain *t_srv_ch;
 static Model *t_srv_m;
 static int t_srv_n;
-static int t_serve_layer1(unsigned v) { return q38cc_dm_serve(t_srv_ch, t_srv_m, 1, t_srv_n, v); }
+/* the fake card waits for the host's word where a device would: with the host-share thread on
+ * (COLI_CUDA_CHAIN_HOST_THREAD) that thread writes it, else the share is served here, inline */
+static int t_serve_layer1(unsigned v) {
+    if (g_q38cc_hs_state > 0) {
+        volatile unsigned *hw = (volatile unsigned *)cc_ptr(t_srv_ch->dm_hfl);
+        const double t0 = now_s();
+        while (*hw < v) if (now_s() - t0 > 30.0) return 0;
+        return 1;
+    }
+    return q38cc_dm_serve(t_srv_ch, t_srv_m, 1, t_srv_n, v);
+}
 static int t_layer_has_graph(const Q38CChain *ch, int i) {
     if (!ch || !ch->gr) return 0;
     for (int s = 0; s < Q38G_SEGS; s++)
