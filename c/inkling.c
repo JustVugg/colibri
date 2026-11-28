@@ -5438,12 +5438,14 @@ static int ink_mux_mtp(Model *m, Tok *T, InkMuxReq *r) {
     return 1;
 }
 
-/* The next chunk of a slot's prompt (INK_MUX_CHUNK rows, default 256), the slot bound: a whole
- * step each, cut where the prefix store keeps the state (ink_ps_marks), so the decoding slots
- * step between two chunks of a long prompt. 1 when the prompt is read (r->lo its logits). */
-static int ink_mux_read(Model *m, InkMuxReq *r) {
-    static int chunk = 0;
-    if (!chunk) { const char *e = getenv("INK_MUX_CHUNK"); chunk = e && atoi(e) > 0 ? atoi(e) : 256; }
+/* The next chunk of a slot's prompt (INK_MUX_CHUNK rows; by default 256 while another slot decodes, 2048 when
+ * none does, so a lone prompt reads in wide steps), the slot bound: a whole step each, cut where the prefix
+ * store keeps the state (ink_ps_marks), so the decoding slots step between two chunks of a long prompt. 1 when
+ * the prompt is read (r->lo its logits). */
+static int ink_mux_read(Model *m, InkMuxReq *r, int solo_prefill) {
+    static int env_chunk = -1;
+    if (env_chunk < 0) { const char *e = getenv("INK_MUX_CHUNK"); env_chunk = e && atoi(e) > 0 ? atoi(e) : 0; }
+    const int chunk = env_chunk > 0 ? env_chunk : (solo_prefill ? 2048 : 256);
     if (r->mk < r->nm && r->at == r->marks[r->mk]) { ink_ps_save(m, r->ids, r->at); r->mk++; }
     const int end = r->mk < r->nm ? r->marks[r->mk] : r->np;
     const int n = end - r->at < chunk ? end - r->at : chunk;
@@ -5614,11 +5616,13 @@ static void serve_mux(Model *m, Tok *T) {
             steps++; nrows += (unsigned long long)S;
         }
         /* then one chunk of one prompt being read (round robin), its slot bound */
+        int any_dec = 0;   /* a slot decoding: the prompt's chunk stays short */
+        for (int j = 0; j < n && !any_dec; j++) if (rq[j].active && !rq[j].reading) any_dec = 1;
         for (int k = 0; k < n; k++) {
             int i = (rr_read + k) % n;
-            if (!rq[i].active || !rq[i].reading) continue;
+            if (!rq[i].active || !rq[i].reading || rq[i].cancel) continue;
             ink_mux_bind(m, i);
-            if (ink_mux_read(m, &rq[i])) rq[i].reading = 0;
+            if (ink_mux_read(m, &rq[i], !any_dec)) rq[i].reading = 0;
             rr_read = i + 1;
             break;
         }
