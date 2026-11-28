@@ -47,6 +47,7 @@ layout(push_constant) uniform P {
     int r_off, r_row, relp_off, tau_off;
     float scale;
     int has_sink, sink_off;
+    int tab;                    // VkcRelAttn.tab: 0 here (a multiplexed step runs chain_relattn.comp)
     int s0, rb, jc, nc;
 } p;
 

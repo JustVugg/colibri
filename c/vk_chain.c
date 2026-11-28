@@ -3691,11 +3691,11 @@ int vkc_ink2_dconv(VkcBuf *x, VkcBuf *dyn, VkcBuf *prm, VkcBuf *ring, const VkcI
     KC.kind = PK_DNCONV;
     if (!pipe || p->S < 0 || p->C < 1 || p->K < 1 || p->K > 9 || p->hd < 1 || p->C % p->hd) return 0;
     if (p->S == 0) return open_frame() && !KC.lost;
-    int32_t pc[13] = {2, p->S, p->C, p->K, p->x_off, p->x_row, p->d_off, p->d_row, p->st_off, p->ring_off, p->hd, 0, p->snap};
+    int32_t pc[14] = {2, p->S, p->C, p->K, p->x_off, p->x_row, p->d_off, p->d_row, p->st_off, p->ring_off, p->hd, 0, p->snap, p->tab};
     memcpy(&pc[11], &p->fc, 4);
     VkcBind bd[4] = {B(x, 1), B(dyn, 0), B(prm, 0), B(ring, 1)};
     uint32_t gx, gy; grid(((uint64_t)p->C + 255) / 256, &gx, &gy);
-    return record(pipe, bd, 4, pc, sizeof pc, gx, gy, 1);
+    return record(pipe, bd, 4, pc, sizeof pc, gx, gy, p->tab > 0 ? (uint32_t)p->S : 1);   /* tab: a row a z */
 }
 int vkc_sconv(VkcBuf *x, VkcBuf *w, VkcBuf *ring, const VkcSconv *p) {
     VkPipeline pipe = kx_pipe(0);
@@ -3705,7 +3705,7 @@ int vkc_sconv(VkcBuf *x, VkcBuf *w, VkcBuf *ring, const VkcSconv *p) {
     if (p->mode == 0) {
         VkcBind bd[3] = {B(x, 1), B(w, 0), B(ring, 1)};
         grid(((uint64_t)p->C + 63) / 64, &gx, &gy);
-        return record(pipe, bd, 3, p, sizeof *p, gx, gy, 1);
+        return record(pipe, bd, 3, p, sizeof *p, gx, gy, p->tab > 0 ? (uint32_t)p->S : 1);   /* tab: a row a z */
     }
     VkcBind bd[1] = {B(x, 1)};
     grid(((uint64_t)p->n + 63) / 64, &gx, &gy);
@@ -3757,7 +3757,7 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
             /* the tiles: a workgroup a KV head and tile with its query heads (chain_relattn_tile.comp SPLIT),
              * the same partials as mode 1's */
             const int G = p->H / p->KVH;
-            VkPipeline sp = G <= 4 && vkc_relattn_tile_dec(-1) ? kt_pipe(G, p->hd > 128 ? 2 : 1, 1) : VK_NULL_HANDLE;
+            VkPipeline sp = G <= 4 && p->tab <= 0 && vkc_relattn_tile_dec(-1) ? kt_pipe(G, p->hd > 128 ? 2 : 1, 1) : VK_NULL_HANDLE;
             if (sp) {
                 int rb, jc;
                 kt_block(G, p->hd, &rb, &jc);
@@ -3775,7 +3775,7 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
     int S = p->S, rr = attn_slice_rows(S, p->pos_base, (double)p->H * p->hd, 1, p->H), ok = 1;
     /* a prompt chunk's rows: chain_relattn_tile.comp, rb rows of a KV head's G heads a workgroup */
     const int G = p->H / p->KVH, tile_rows = vkc_relattn_tile_rows(-1);
-    VkPipeline tp = tile_rows > 0 && S >= tile_rows && G <= 4 ? kt_pipe(G, p->hd > 128 ? 2 : 1, 0) : VK_NULL_HANDLE;
+    VkPipeline tp = tile_rows > 0 && S >= tile_rows && G <= 4 && p->tab <= 0 ? kt_pipe(G, p->hd > 128 ? 2 : 1, 0) : VK_NULL_HANDLE;
     if (tp) {
         int rb, jc;
         kt_block(G, p->hd, &rb, &jc);
