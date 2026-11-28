@@ -139,6 +139,7 @@ def main():
             "architectures": ["NemotronHForCausalLM"],
             "model_type": "nemotron_h",
             "vocab_size": vocab,
+            "max_position_embeddings": 4096,
             "hidden_size": hidden,
             "intermediate_size": moe_inter,
             "layers_block_type": block_types,

@@ -331,6 +331,7 @@ typedef struct {
     int n_mamba, n_attn, n_moe, n_mlp;
 
     int vocab, hidden, inter;
+    int max_pos;            /* llm_config max_position_embeddings, 0 = unknown */
     int n_heads, n_kv_heads, head_dim;
     /* Mamba-2 */
     int mamba_heads, mamba_head_dim, ssm_state, conv_kernel, n_groups;
@@ -602,6 +603,7 @@ static void nemo_load(NemoModel *m, const char *dir, int ram_cap_slots) {
 
     NemoCfg *c = &m->c;
     c->vocab = (int)jnum(lc, "vocab_size", 131072);
+    c->max_pos = (int)jnum(lc, "max_position_embeddings", 0);
     c->hidden = (int)jnum(lc, "hidden_size", 4096);
     c->inter = (int)jnum(lc, "intermediate_size", 2688);
     c->n_heads = (int)jnum(lc, "num_attention_heads", 32);
@@ -1075,13 +1077,86 @@ static int nemo_argmax(const float *v, int n) {
     return bi;
 }
 
+static int nemo_sample(const float *logits, int n, float temp, float top_p, uint64_t *rng) {
+    if (temp <= 1e-6f) return nemo_argmax(logits, n);
+    float mx = logits[0];
+    for (int i = 1; i < n; i++) if (logits[i] > mx) mx = logits[i];
+    /* Simple top-p sampling over top-64 candidates */
+    int top_i[64];
+    float top_p_arr[64];
+    int k = 0;
+    float inv_t = 1.0f / temp;
+    for (int i = 0; i < n; i++) {
+        float v = logits[i];
+        if (k < 64) {
+            int j = k++;
+            while (j > 0 && logits[top_i[j - 1]] < v) { top_i[j] = top_i[j - 1]; j--; }
+            top_i[j] = i;
+        } else if (v > logits[top_i[63]]) {
+            int j = 63;
+            while (j > 0 && logits[top_i[j - 1]] < v) { top_i[j] = top_i[j - 1]; j--; }
+            top_i[j] = i;
+        }
+    }
+    float sum = 0.0f;
+    for (int i = 0; i < k; i++) {
+        top_p_arr[i] = expf((logits[top_i[i]] - mx) * inv_t);
+        sum += top_p_arr[i];
+    }
+    float cut = top_p * sum;
+    float acc = 0.0f;
+    int m = 0;
+    for (; m < k; m++) { acc += top_p_arr[m]; if (acc >= cut) { m++; break; } }
+    if (m < 1) m = 1;
+    /* xorshift64* */
+    uint64_t x = *rng ? *rng : 0x9e3779b97f4a7c15ULL;
+    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+    *rng = x;
+    float r = (float)((x * 0x2545F4914F6CDD1DULL) >> 40) * (1.0f / 16777216.0f) * acc;
+    float c = 0.0f;
+    for (int i = 0; i < m; i++) { c += top_p_arr[i]; if (c >= r) return top_i[i]; }
+    return top_i[m - 1];
+}
+
 #include "nemotron_cuda_chain.h"
 
 /* ----------------------------------------------------- CLI & --serve --------- */
 
+enum { NEMO_CTL_NONE = 0, NEMO_CTL_STOP, NEMO_CTL_CANCEL };
+
+/* Commands that arrive while the turn `active_id` runs, read only when stdin
+ * already has bytes (serve_poll.h: never block the decode loop). STOP/CANCEL
+ * for this turn end it; for another id they are ignored, as between turns.
+ * One state, one request: a SUBMIT now is refused, like qwen38.c. EOF only
+ * stops the reading; the turn finishes and its DONE is still written. */
+static int nemo_serve_poll(const ColiServeWireProfile *wire, const char *active_id, int *input_eof) {
+    int ctl = NEMO_CTL_NONE;
+    while (ctl != NEMO_CTL_CANCEL && coli_serve_stdin_ready()) {
+        ColiServeCommand c;
+        ColiServeReadResult rr = coli_serve_read_command(stdin, wire, &c);
+        if (rr == COLI_SERVE_READ_EOF) { *input_eof = 1; break; }
+        if (rr == COLI_SERVE_READ_IGNORED) continue;
+        if (rr != COLI_SERVE_READ_OK) {
+            coli_serve_write_error(stdout, c.id[0] ? c.id : "0", "bad serve command");
+        } else if (c.kind == COLI_SERVE_COMMAND_STOP || c.kind == COLI_SERVE_COMMAND_CANCEL) {
+            if (!strcmp(c.id, active_id))
+                ctl = c.kind == COLI_SERVE_COMMAND_CANCEL ? NEMO_CTL_CANCEL : NEMO_CTL_STOP;
+        } else if (c.kind == COLI_SERVE_COMMAND_SUBMIT) {
+            coli_serve_write_error(stdout, c.id, "engine busy");
+        } else {
+            coli_serve_write_error(stdout, c.id, "unsupported command");
+        }
+        coli_serve_command_dispose(&c);
+    }
+    return ctl;
+}
+
 int main(int argc, char **argv) {
     coli_cpu_check();
-    const char *dir = NULL;
+    const char *dir = getenv("SNAP");
+    if (!dir || !dir[0]) dir = getenv("MODEL_DIR");
+    if (!dir || !dir[0]) dir = getenv("MODEL");
+    if (!dir || !dir[0]) dir = getenv("COLI_MODEL");
     const char *prompt = NULL;
     const char *dump_logits = NULL;
     const char *img_bin = NULL;
@@ -1089,6 +1164,8 @@ int main(int argc, char **argv) {
     int max_tokens = 64, ctx = 4096, cap = 64, serve = 0;
     const char *env_ctx = getenv("CTX");
     if (env_ctx && atoi(env_ctx) > 0) ctx = atoi(env_ctx);
+    const char *env_serve = getenv("SERVE");
+    if (env_serve && atoi(env_serve) != 0) serve = 1;
     int force_cpu = 0, gpu_dev = 0, gpu_slots = 0;
     float temp = 0.0f, top_p = 0.95f;
     int top_k = 40;
@@ -1111,7 +1188,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--image-f32") && i + 3 < argc) {
             img_bin = argv[++i]; img_h = atoi(argv[++i]); img_w = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--serve")) serve = 1;
-        else if (argv[i][0] != '-' && !dir) dir = argv[i];
+        else if (argv[i][0] != '-') {
+            /* openai_server.py passes cap as positional argv[1] when MODEL is in env */
+            char *endp = NULL;
+            long val = strtol(argv[i], &endp, 10);
+            if (endp && *endp == '\0' && val > 0 && dir) cap = (int)val;
+            else dir = argv[i];
+        }
     }
     if (getenv("COLI_NEMOTRON_CPU") && atoi(getenv("COLI_NEMOTRON_CPU")) != 0) force_cpu = 1;
     if (!dir) {
@@ -1121,6 +1204,11 @@ int main(int argc, char **argv) {
 
     NemoModel m;
     nemo_load(&m, dir, cap);
+    /* KV is pre-allocated for the whole context: never above what the model was trained on */
+    if (m.c.max_pos > 0 && ctx > m.c.max_pos) {
+        fprintf(stderr, "[nemotron] context %d above max_position_embeddings %d: using %d\n", ctx, m.c.max_pos, m.c.max_pos);
+        ctx = m.c.max_pos;
+    }
     NemoState st;
     nemo_state_init(&st, &m.c, ctx);
     NemoCuda cu;
@@ -1140,43 +1228,116 @@ int main(int argc, char **argv) {
         if (tf) { fclose(tf); tok_load(&tok, tok_path); has_tok = 1; }
     }
 
+    int stop_ids[32];
+    int n_stops = 0;
+    {
+        const char *src = NULL;
+        n_stops = coli_load_stop_ids(dir, stop_ids, 32, &src);
+        if (n_stops <= 0) { stop_ids[0] = m.c.eos_id; n_stops = 1; }
+    }
+
     if (serve) {
+        coli_serve_stdio_init();
         coli_serve_write_ready_caps(stdout, rss_gb(), m.vision ? "vision=1" : "vision=0");
-        char *line = NULL;
-        size_t lcap = 0;
-        while (compat_getline(&line, &lcap, stdin) > 0) {
-            if (!strncmp(line, "QUIT", 4)) break;
-            if (!strncmp(line, "KV_CLEAR", 8)) {
-                nemo_state_clear(&st, &m.c);
-                if (cu.active) nemo_cuda_state_clear(&cu, &m.c);
-                fprintf(stdout, "OK\n"); fflush(stdout);
+        ColiServeWireProfile wire = {
+            .max_header_bytes = 4096,
+            .max_payload_bytes = 16 * 1024 * 1024,
+            .max_extension_bytes = 64 * 1024,
+            .max_tokens = ctx,
+            .require_exact_lf = 0,
+            .require_finite_sampling = 0,
+            .allow_extension_bytes = 0,
+            .allow_prefix_hint = 0
+        };
+        int *ids = (int *)xmalloc((size_t)ctx * sizeof(int), "serve_ids");
+        uint64_t rng = seed;
+        int input_eof = 0;
+        for (;;) {
+            ColiServeCommand cmd;
+            ColiServeReadResult rr = coli_serve_read_command(stdin, &wire, &cmd);
+            if (rr == COLI_SERVE_READ_EOF) break;
+            if (rr == COLI_SERVE_READ_IGNORED) continue;
+            if (rr != COLI_SERVE_READ_OK) {
+                coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "bad serve command");
+                coli_serve_command_dispose(&cmd);
                 continue;
             }
-            if (!strncmp(line, "PROMPT_TOKENS ", 14)) {
-                int ids[8192], n = 0;
-                char *p = line + 14;
-                while (*p && n < 8192) {
-                    while (*p == ' ' || *p == '\t') p++;
-                    if (!*p || *p == '\n' || *p == '\r') break;
-                    ids[n++] = (int)strtol(p, &p, 10);
-                }
-                nemo_state_clear(&st, &m.c);
-                if (cu.active) nemo_cuda_state_clear(&cu, &m.c);
-                for (int i = 0; i < n; i++) {
-                    if (cu.active) nemo_cuda_forward_one(&cu, &m, &st, ids[i], NULL, i == n - 1);
-                    else nemo_forward_one(&m, &st, ids[i], NULL, i == n - 1);
-                }
-                for (int g = 0; g < max_tokens; g++) {
-                    int next = nemo_argmax(m.logits, m.c.vocab);
-                    fprintf(stdout, "TOK %d\n", next); fflush(stdout);
-                    if (next == m.c.eos_id) break;
-                    if (cu.active) nemo_cuda_forward_one(&cu, &m, &st, next, NULL, 1);
-                    else nemo_forward_one(&m, &st, next, NULL, 1);
-                }
-                fprintf(stdout, "DONE\n"); fflush(stdout);
+            if (cmd.kind == COLI_SERVE_COMMAND_STOP || cmd.kind == COLI_SERVE_COMMAND_CANCEL) {
+                /* no turn is running: nothing to stop, and STOP must not end the serve loop */
+                coli_serve_command_dispose(&cmd);
+                continue;
             }
+            if (cmd.kind != COLI_SERVE_COMMAND_SUBMIT) {
+                coli_serve_write_error(stdout, cmd.id, "unsupported command");
+                coli_serve_command_dispose(&cmd);
+                continue;
+            }
+            int n = 0;
+            if (has_tok && cmd.payload && cmd.payload_bytes > 0) {
+                n = tok_encode(&tok, (const char *)cmd.payload, (int)cmd.payload_bytes, ids, ctx);
+            }
+            if (n <= 0) { ids[0] = m.c.bos_id; n = 1; }
+            if (n >= ctx) {
+                coli_serve_write_error(stdout, cmd.id, "CONTEXT_EXCEEDED");
+                coli_serve_command_dispose(&cmd);
+                continue;
+            }
+            nemo_state_clear(&st, &m.c);
+            if (cu.active) nemo_cuda_state_clear(&cu, &m.c);
+            uint64_t hits0 = cu.active ? cu.vram_hits : m.expert_hits;
+            uint64_t miss0 = cu.active ? cu.vram_misses : m.expert_misses;
+
+            int ctl = NEMO_CTL_NONE;
+            for (int i = 0; i < n && ctl == NEMO_CTL_NONE; i++) {
+                if (cu.active) nemo_cuda_forward_one(&cu, &m, &st, ids[i], NULL, i == n - 1);
+                else nemo_forward_one(&m, &st, ids[i], NULL, i == n - 1);
+                if (!input_eof) ctl = nemo_serve_poll(&wire, cmd.id, &input_eof);
+            }
+            int limit = cmd.max_tokens > 0 ? cmd.max_tokens : (ctx - n);
+            if (limit > ctx - n) limit = ctx - n;
+            double t0 = now_s();
+            int gen = 0, len_lim = 0;
+            for (int g = 0; g < limit && ctl == NEMO_CTL_NONE; g++) {
+                int next = nemo_sample(m.logits, m.c.vocab, cmd.temperature,
+                                       cmd.top_p > 0.0f ? cmd.top_p : 0.95f, &rng);
+                int is_stop = (next == m.c.eos_id);
+                for (int s = 0; s < n_stops && !is_stop; s++)
+                    if (next == stop_ids[s]) is_stop = 1;
+                if (is_stop) break;
+                gen++;
+                if (has_tok) {
+                    char buf[256];
+                    int len = tok_decode(&tok, &next, 1, buf, (int)sizeof(buf));
+                    if (len > 0) coli_serve_write_data(stdout, cmd.id, buf, (size_t)len);
+                }
+                if (g + 1 == limit) { len_lim = 1; break; }
+                if (!input_eof) ctl = nemo_serve_poll(&wire, cmd.id, &input_eof);
+                if (ctl != NEMO_CTL_NONE) break;
+                if (cu.active) nemo_cuda_forward_one(&cu, &m, &st, next, NULL, 1);
+                else nemo_forward_one(&m, &st, next, NULL, 1);
+            }
+            if (ctl == NEMO_CTL_CANCEL) {
+                coli_serve_write_error(stdout, cmd.id, "CANCELLED");
+                coli_serve_command_dispose(&cmd);
+                if (input_eof) break;
+                continue;
+            }
+            double dt = now_s() - t0;
+            uint64_t dh = (cu.active ? cu.vram_hits : m.expert_hits) - hits0;
+            uint64_t dm = (cu.active ? cu.vram_misses : m.expert_misses) - miss0;
+            ColiServeDone done = {
+                .completion_tokens = gen,
+                .tokens_per_second = dt > 1e-6 ? (double)gen / dt : 0.0,
+                .cache_hit_percent = (dh + dm) ? (100.0 * (double)dh / (double)(dh + dm)) : 100.0,
+                .rss_gb = rss_gb(),
+                .prompt_tokens = n,
+                .length_limited = len_lim
+            };
+            coli_serve_write_done(stdout, cmd.id, &done);
+            coli_serve_command_dispose(&cmd);
+            if (input_eof) break; /* EOF during the turn: the turn finished, nobody is left to read */
         }
-        free(line);
+        free(ids);
     } else {
         int ids[4096], n = 0;
         if (prompt && has_tok) {

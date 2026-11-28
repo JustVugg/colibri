@@ -215,7 +215,7 @@ def torch_forward(fixture_dir, token_ids, chw_img=None):
 
 
 def main():
-    binary = sys.argv[1]
+    binary = os.path.abspath(sys.argv[1])  # a relative path breaks if the runner's cwd differs
     extra_modes = [("cpu", ["--cpu"]), ("auto", [])]
     for quant in ("f32", "mixed"):
         with tempfile.TemporaryDirectory() as td:

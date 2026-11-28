@@ -211,6 +211,12 @@ static int nemo_cuda_init(NemoCuda *cu, NemoModel *m, int max_ctx, int dev, int 
         for (int a = 0; a < c->n_attn; a++) {
             cu->d_k_cache[a] = (float *)ops->alloc((size_t)max_ctx * kv_dim * sizeof(float));
             cu->d_v_cache[a] = (float *)ops->alloc((size_t)max_ctx * kv_dim * sizeof(float));
+            /* the context's KV is the large allocation: a NULL here crashed the first token with an illegal access */
+            if (!cu->d_k_cache[a] || !cu->d_v_cache[a]) {
+                fprintf(stderr, "[nemotron] VRAM: no room for the KV of %d context tokens (%.1f GiB); lower the context\n",
+                        max_ctx, (double)c->n_attn * 2 * max_ctx * kv_dim * sizeof(float) / 1073741824.0);
+                return -1;
+            }
             ops->memset_zero(cu->d_k_cache[a], (size_t)max_ctx * kv_dim * sizeof(float));
             ops->memset_zero(cu->d_v_cache[a], (size_t)max_ctx * kv_dim * sizeof(float));
         }
