@@ -640,8 +640,9 @@ static int ink2cc_attn_dyn(Ink2CuChain *ch, Model *m, int i, int v, int n, int p
         CcRelAttn a = {n, H, KV, hd, 0, cap, local ? c->window : 0, L_EXT(c, i), dr,
                         0, H * hd, 0, H * hd, 0, 0, 0, (int)vs, kvo, 0, H * dr, (int)ch->o_relp[i], local ? R : 0,
                         (float)(1.0 / sqrt((double)hd)), 1, 2 * R};
+        /* a global layer's row in one tile runs it whole, as its conversation alone does (nc_glob 1): the same bits */
         return cc_relattn_rows(ch->q, ch->mx_ktab, ch->mx_vtab, v * INK2CC_MXR, ch->ctx, ch->kvs, ch->r, ch->prm, ch->ts, ch->mx_pos,
-                               nc >= 2 ? ch->rel_part : NULL, nc, &a) &&
+                               nc >= 2 ? ch->rel_part : NULL, nc, !local, &a) &&
                cc_ink2_kv_put_rows(ch->mx_ktab, ch->mx_vtab, v * INK2CC_MXR, ch->kvs, ch->mx_pos, n, KV, hd, cap, (int)vs);
     }
     if (ch->mx_rows) {   /* a multiplexed step: each row's attention and K/V on its own conversation's place, at its position */

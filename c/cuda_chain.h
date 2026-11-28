@@ -554,7 +554,7 @@ typedef struct ColiCudaChainOps {
     int  (*sconv_rows)(CcBuf *x, CcBuf *w, CcBuf *tab, int tab_off, int rows, const CcSconv *p);
     int  (*ink2_dconv_rows)(CcBuf *x, CcBuf *dyn, CcBuf *st, CcBuf *tab, int tab_off, int rows, const CcInk2Dconv *p);
     int  (*relattn_rows)(CcBuf *q, CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau,
-                         CcBuf *pos, CcBuf *part, int nc, const CcRelAttn *p);
+                         CcBuf *pos, CcBuf *part, int nc, int whole1, const CcRelAttn *p);
     int  (*ink2_kv_put_rows)(CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *kvs, CcBuf *pos, int rows, int KV, int hd, int cap, int vs_off);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
@@ -961,8 +961,8 @@ static inline int cc_ink2_dconv_rows(CcBuf *x, CcBuf *dyn, CcBuf *st, CcBuf *tab
     return cc_ink2_rows_ready() ? cc_ops()->ink2_dconv_rows(x, dyn, st, tab, tab_off, rows, p) : 0;
 }
 static inline int cc_relattn_rows(CcBuf *q, CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp,
-                                  CcBuf *tau, CcBuf *pos, CcBuf *part, int nc, const CcRelAttn *p) {
-    return cc_ink2_rows_ready() ? cc_ops()->relattn_rows(q, ktab, vtab, tab_off, o, kvs, r, relp, tau, pos, part, nc, p) : 0;
+                                  CcBuf *tau, CcBuf *pos, CcBuf *part, int nc, int whole1, const CcRelAttn *p) {
+    return cc_ink2_rows_ready() ? cc_ops()->relattn_rows(q, ktab, vtab, tab_off, o, kvs, r, relp, tau, pos, part, nc, whole1, p) : 0;
 }
 static inline int cc_ink2_kv_put_rows(CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *kvs, CcBuf *pos, int rows, int KV, int hd, int cap,
                                       int vs_off) {

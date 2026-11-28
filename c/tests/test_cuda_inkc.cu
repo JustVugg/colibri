@@ -329,21 +329,25 @@ static void test_rows_attn(int R, int H, int KVH, int hd, int dr, int ext, int w
     CcBuf *part = nc >= 2 ? T->buf((size_t)R * H * nc * (hd + 2) * 4, CC_DEV) : NULL;
     CcBuf *kt = addr_tab(kb), *vt = addr_tab(vb), *bpos = T->buf((size_t)R * 4, CC_UP);
     memcpy(T->ptr(bpos), pos.data(), (size_t)R * 4);
-    setenv("COLI_CUDA_RELATTN_SPLIT", split ? "1" : "0", 1);
-    setenv("COLI_CUDA_RELATTN_TILE", "0", 1);
     if (kv16) T->relattn_kv16(1);
+    /* the reference: each row alone as a lone decode runs it (relattn_pb): a window's tiles all, a global layer's split
+     * only past one tile (nc_glob 1 below 129 positions) */
+    std::vector<CcBuf *> pbs(R);
     int ok = T->begin();
-    for (int s = 0; s < R && ok; s++) {   /* each row alone, its offsets */
-        CcRelAttn a = {1, H, KVH, hd, pos[s], cap, window, ext, dr, s * H * hd, H * hd, s * H * hd, H * hd, 0, 0, s * kvo, vs + s * kvo, kvo,
+    for (int s = 0; s < R && ok; s++) {
+        pbs[s] = T->buf(4, CC_UP);
+        memcpy(T->ptr(pbs[s]), &pos[s], 4);
+        const int alone = window > 0 ? nc : ((pos[s] + 1 + 127) / 128 > 1 ? nc : 1);
+        CcRelAttn a = {1, H, KVH, hd, 0, cap, window, ext, dr, s * H * hd, H * hd, s * H * hd, H * hd, 0, 0, s * kvo, vs + s * kvo, kvo,
                        s * H * dr, H * dr, 0, toff + s, scale, 1, soff + s * H};
-        ok = T->relattn(bq, kb[s], vb[s], o1, bk, br, bp, bt, &a);
+        ok = T->relattn_pb(bq, kb[s], vb[s], o1, bk, br, bp, bt, pbs[s], alone >= 2 ? part : NULL, alone, &a) && T->submit(1) && T->begin();
     }
     CcRelAttn p = {R, H, KVH, hd, 0, cap, window, ext, dr, 0, H * hd, 0, H * hd, 0, 0, 0, vs, kvo, 0, H * dr, 0, toff, scale, 1, soff};
-    ok = ok && T->relattn_rows(bq, kt, vt, 0, o2, bk, br, bp, bt, bpos, part, nc, &p) && T->submit(1);
+    ok = ok && T->relattn_rows(bq, kt, vt, 0, o2, bk, br, bp, bt, bpos, part, nc, window == 0, &p) && T->submit(1);
+    for (int s = 0; s < R; s++) if (pbs[s]) T->free(pbs[s]);
     /* then the step's own K/V into each row's ring at its position (ink2_kv_put_rows), against the host's */
     ok = ok && T->begin() && T->ink2_kv_put_rows(kt, vt, 0, bk, bpos, R, KVH, hd, cap, vs) && T->submit(1);
     if (kv16) T->relattn_kv16(0);
-    unsetenv("COLI_CUDA_RELATTN_SPLIT"); unsetenv("COLI_CUDA_RELATTN_TILE");
     size_t d = ok ? bits_differ(down(o1, 0, q.size()), down(o2, 0, q.size())) : 1, dk = 0;
     for (int s = 0; s < R && ok; s++) for (int h = 0; h < KVH; h++) {
         const size_t at = ((size_t)h * cap + (size_t)(pos[s] % cap)) * hd;
@@ -421,6 +425,7 @@ int main(void) {
     test_rows_attn(4, 24, 8, 128, 16, 1024, 0, 1400, 1, 0);
     test_rows_attn(3, 6, 2, 64, 16, 128, 100, 100, 1, 0);
     test_rows_attn(5, 24, 8, 128, 16, 1024, 0, 1400, 1, 1);
+    test_rows_attn(4, 24, 8, 128, 16, 1024, 512, 512, 1, 0);
     test_relattn_h(3, 300, 0, 303, 256, 64, 32, 1, 3, 1);
     printf("loop gate\n");
     {
