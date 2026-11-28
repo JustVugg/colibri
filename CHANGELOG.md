@@ -47,6 +47,51 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - **`DSV4_CUDA_REQUIRE=1` makes DeepSeek V4 exit when its GPU tier does not start** (missing
   backend DLL or CUDA runtime, init failure, unsupported device), with the cause on stderr,
   instead of running the whole model on the CPU at a fraction of the speed. Default off.
+- **qwen38: the MXFP4 experts (`experts-mxfp4/`, `Q38_EXPERT_LOWBIT=mxfp4`) stream to the CUDA
+  expert tier**, fmt 7 in the tier's copy mode (`qt_init_mxfp4`): an expert the CPU computed goes
+  to the card when it is hot, its nibbles and ue8m0 scale bytes as the record has them, and the
+  card computes it with the grouped MXFP4 kernels; the tier's warm start reads the most used
+  records at load. Before, `COLI_CUDA=1` kept these experts on the CPU, and the RAM held the whole
+  working set. An expert takes 3.2 MiB of VRAM against 6.0 MiB for FP8. The planner prices the card
+  with the records and no longer refuses a GPU for this sidecar (it still does for the int4 and
+  low-bit ones, and for MXFP4 under the Vulkan tier). `make -C c qwen38-tiny-mxfp4-check` checks
+  it on the fake backend: with every group refused the last logits are the CPU run's to the bit,
+  with the fake computing the residents the tokens are the oracle's;
+  `tests/test_qwen36_tier_mxfp4.c` pins the staging and the uploads.
+- **qwen38: the grouped MoE takes MXFP4 experts** (`experts-mxfp4/`, `Q38_EXPERT_LOWBIT=mxfp4`):
+  decode rows, MTP verifies and prompt chunks are grouped by expert in two parallel regions a
+  layer, as for int4-g64 and the GGUF types, through `quant.h`'s new `matmul_mxfp4_rows` (the same
+  per-row arithmetic as `matmul_mxfp4`, now one shared inline). Before, each MXFP4 assignment ran
+  alone, three parallel regions per expert and row. Bit-identical to the decode loop:
+  `make -C c qwen38-tiny-mxfp4-grouped-check` on a 256-wide MXFP4 fixture.
+- **qwen38: `Q38_ROUTE_PAR=1`** (default off): the router's top-k in one pass over the experts,
+  and a grouped or prompt-batch block of `Q38_ROUTE_PAR_MIN` (16) rows or more routed in one
+  parallel region; the three copies of the routing code are now one (`q38_route_probs`). Exact:
+  `tests/test_qwen38_route_par.c` checks 50,000 random rows (ties, NaN, fallback ranks).
+- **qwen38: `Q38_GROUP_KEEP=1`** (default off): the grouped MoE keeps its per-assignment buffers
+  (46 MB at 256 rows of Qwen3.8) between calls instead of allocating them at every layer.
+- **qwen38: `Q38_CC_GRAPH=1` with a GGUF's routed experts in the frame.** The switch turned
+  itself off whenever the routed experts ran in the frame, so a GGUF with its experts on the card
+  issued about 2,000 ops a decode step one by one, bound by the host's launches. A layer whose
+  slots are all the card's now ends its last segment with its router, routes, shared expert and
+  experts; a layer with a hosted slot or a staged copy runs op by op as before, and so does the
+  layer after a hosted one. The int4 experts in the frame take the same path; not measured. The
+  address of the scratch the GGUF block matrices quantize into (the chain's `graph_scratch` op) is
+  in a segment's fingerprint, so a graph captured before the scratch moved (a prompt's rows grow
+  it) is never replayed; a DLL without the op keeps a GGUF's switch off. RTX 5090, Qwen3.8-Flash-Next IQ1_M, every expert on the card, served greedy, two sessions
+  each way of four requests from 32 to 4,634 prompt tokens: decode 49.4-52.5 tok/s to 82.6-92.7,
+  the same text in every request.
+- **qwen38: `Q38_CC_GRAPH=1` replays a decode step's chain segments as CUDA graphs** (default
+  off). With the CUDA chain on and the routed experts on the host's step (FP8 or MXFP4 experts),
+  a decode step or a verify launched about forty ops a layer one by one; the ops whose arguments
+  are a function of the layer and the rows alone (the hyper-connection reads, the projections,
+  the DeltaNet block, the router and its copies, the shared expert) are now captured on a
+  segment's second sight and replayed with one launch each, keyed by the rows and a fingerprint
+  of every device address they touch. The tokens and the logits are the ops' own, bit for bit;
+  the position's ops (K/V rows, QSA, the attention, the PLE layer) still run one by one. A
+  verify's rollback copies the DeltaNet copies into the live state instead of swapping buffers
+  while graphs are on. A capture an op breaks turns the switch off for the run.
+
 ### Changed
 
 - **qwen36, qwen38: `DUMP` writes every sampled row, `SNAP` falls back to `COLI_MODEL`.** `DUMP=<path>` used
@@ -68,60 +113,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   to the device through one staging buffer (`Q36_GGUF_STAGE_KB`, 64 MiB), and is read back from
   the file only if the CPU ever needs it. New optional backend export:
   `coli_cuda_tensor_upload_rows`.
-### New
-
-- **qwen38: the MXFP4 experts (`experts-mxfp4/`, `Q38_EXPERT_LOWBIT=mxfp4`) stream to the CUDA
-  expert tier**, fmt 7 in the tier's copy mode (`qt_init_mxfp4`): an expert the CPU computed goes
-  to the card when it is hot, its nibbles and ue8m0 scale bytes as the record has them, and the
-  card computes it with the grouped MXFP4 kernels; the tier's warm start reads the most used
-  records at load. Before, `COLI_CUDA=1` kept these experts on the CPU, and the RAM held the whole
-  working set. An expert takes 3.2 MiB of VRAM against 6.0 MiB for FP8. The planner prices the card
-  with the records and no longer refuses a GPU for this sidecar (it still does for the int4 and
-  low-bit ones, and for MXFP4 under the Vulkan tier). `make -C c qwen38-tiny-mxfp4-check` checks
-  it on the fake backend: with every group refused the last logits are the CPU run's to the bit,
-  with the fake computing the residents the tokens are the oracle's;
-  `tests/test_qwen36_tier_mxfp4.c` pins the staging and the uploads.
-### New
-
-- **qwen38: the grouped MoE takes MXFP4 experts** (`experts-mxfp4/`, `Q38_EXPERT_LOWBIT=mxfp4`):
-  decode rows, MTP verifies and prompt chunks are grouped by expert in two parallel regions a
-  layer, as for int4-g64 and the GGUF types, through `quant.h`'s new `matmul_mxfp4_rows` (the same
-  per-row arithmetic as `matmul_mxfp4`, now one shared inline). Before, each MXFP4 assignment ran
-  alone, three parallel regions per expert and row. Bit-identical to the decode loop:
-  `make -C c qwen38-tiny-mxfp4-grouped-check` on a 256-wide MXFP4 fixture.
-- **qwen38: `Q38_ROUTE_PAR=1`** (default off): the router's top-k in one pass over the experts,
-  and a grouped or prompt-batch block of `Q38_ROUTE_PAR_MIN` (16) rows or more routed in one
-  parallel region; the three copies of the routing code are now one (`q38_route_probs`). Exact:
-  `tests/test_qwen38_route_par.c` checks 50,000 random rows (ties, NaN, fallback ranks).
-- **qwen38: `Q38_GROUP_KEEP=1`** (default off): the grouped MoE keeps its per-assignment buffers
-  (46 MB at 256 rows of Qwen3.8) between calls instead of allocating them at every layer.
-### New
-
-- **qwen38: `Q38_CC_GRAPH=1` with a GGUF's routed experts in the frame.** The switch turned
-  itself off whenever the routed experts ran in the frame, so a GGUF with its experts on the card
-  issued about 2,000 ops a decode step one by one, bound by the host's launches. A layer whose
-  slots are all the card's now ends its last segment with its router, routes, shared expert and
-  experts; a layer with a hosted slot or a staged copy runs op by op as before, and so does the
-  layer after a hosted one. The int4 experts in the frame take the same path; not measured. A
-  new optional op, `graph_scratch` (`cuda_chain.h`), gives the address of the scratch the GGUF
-  block matrices quantize into: it is in a segment's fingerprint, so a graph captured before the
-  scratch moved (a prompt's rows grow it) is never replayed; an older DLL keeps a GGUF's switch
-  off. RTX 5090, Qwen3.8-Flash-Next IQ1_M, every expert on the card, served greedy, two sessions
-  each way of four requests from 32 to 4,634 prompt tokens: decode 49.4-52.5 tok/s to 82.6-92.7,
-  the same text in every request.
-
-- **qwen38: `Q38_CC_GRAPH=1` replays a decode step's chain segments as CUDA graphs** (default
-  off). With the CUDA chain on and the routed experts on the host's step (FP8 or MXFP4 experts),
-  a decode step or a verify launched about forty ops a layer one by one; the ops whose arguments
-  are a function of the layer and the rows alone (the hyper-connection reads, the projections,
-  the DeltaNet block, the router and its copies, the shared expert) are now captured on a
-  segment's second sight and replayed with one launch each, keyed by the rows and a fingerprint
-  of every device address they touch. The tokens and the logits are the ops' own, bit for bit;
-  the position's ops (K/V rows, QSA, the attention, the PLE layer) still run one by one. A
-  verify's rollback copies the DeltaNet copies into the live state instead of swapping buffers
-  while graphs are on. New optional ops in `cuda_chain.h` (`graph_begin`, `graph_end`,
-  `graph_launch`, `graph_free`; absent on HIP). A capture an op breaks turns the switch off for
-  the run.
 
 ## [2.2.0] - 2026-11-21
 
