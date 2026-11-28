@@ -3287,9 +3287,7 @@ static int serve_one_turn(Model *m, ServeReq *q){
  * so a conversation's next turn reuses its prompt as a lone serve's does. */
 static int g_q38_mux_slots = 1;
 static Q38Seq *g_q38_mux_seq;              /* [slots]: the conversations the Model does not hold */
-#ifndef COLI_CUDA
-static unsigned char *g_q38_mux_busy;      /* the slots whose requests run (qwen38_core.h declares it with the CUDA chain) */
-#endif
+/* g_q38_mux_busy: the slots whose requests run (qwen38_core.h, before the chains) */
 static Q38PrefixCache *g_q38_mux_prefix;   /* [slots]: their prefix caches */
 static int g_q38_mux_cur;                  /* the slot the Model holds, -1 when every one is parked */
 
@@ -3334,6 +3332,9 @@ static void q38_mux_bind(Model *m,int slot){
     g_q38_mux_cur=slot;
 #ifdef COLI_CUDA
     q38cc_mux_enter(m,slot);   /* its place's arrays the chain's (-1: the chain's back into their place) */
+#endif
+#ifdef COLI_VULKAN
+    q38c_mux_enter(m,slot);
 #endif
 }
 
@@ -3430,6 +3431,9 @@ static int q38_mux_room(Model *m,int slot){
 #ifdef COLI_CUDA
     if(g_cuda_chain)return q38cc_mux_room(m,slot);
 #endif
+#ifdef COLI_VULKAN
+    if(g_vk_chain)return q38c_mux_room(m,slot);
+#endif
     (void)m;(void)slot;return 1;
 }
 /* a read request's prompt and first token, when it has a place */
@@ -3521,6 +3525,9 @@ static void serve_mux(Model *m){
 #ifdef COLI_CUDA
     q38cc_mux_init(m);   /* each conversation's state on the card while there is room */
 #endif
+#ifdef COLI_VULKAN
+    q38c_mux_init(m);    /* the same on the Vulkan chain, or the chain off */
+#endif
     for(;;){
         q38_mux_admit_waiting(m,rq,n);
         int active=0;for(int i=0;i<n;i++)active+=rq[i].active;
@@ -3545,10 +3552,19 @@ static void serve_mux(Model *m){
                 if(!q38cc_mux_step(m,rows,tok,S,lo)){free(lo);lo=NULL;q38cc_mux_host(m,rows,S,0);}
             }
 #endif
+#ifdef COLI_VULKAN
+            if(!lo&&g_vk_chain){
+                lo=falloc((int64_t)S*V);
+                if(!q38c_mux_step(m,rows,tok,S,lo)){free(lo);lo=NULL;q38c_mux_host(m,rows,S,0);}
+            }
+#endif
             if(!lo){
                 lo=q38_forward_rows(m,rows,tok,S);
 #ifdef COLI_CUDA
                 q38cc_mux_host(m,rows,S,1);   /* the host's state the newer one for these conversations */
+#endif
+#ifdef COLI_VULKAN
+                q38c_mux_host(m,rows,S,1);
 #endif
             }
             steps++;nrows+=(unsigned long long)S;
@@ -3570,6 +3586,9 @@ static void serve_mux(Model *m){
             steps?(double)nrows/(double)steps:0.0);
 #ifdef COLI_CUDA
     q38cc_mux_report(m);
+#endif
+#ifdef COLI_VULKAN
+    q38c_mux_report(m);
 #endif
     if(g_q38_waits)fprintf(stderr,"[qwen38] KV_SLOTS=%d: requests waited for a place on the card %d time%s\n",n,g_q38_waits,g_q38_waits==1?"":"s");
     g_q38_mux_busy=NULL;
@@ -3911,11 +3930,8 @@ int main(int argc, char **argv) {
     if(g_vk_ready&&!qt_ready())
         g_vk_chain=coli_vk_chain_decide("qwen38",vkt_wanted()&&m.c.experts>0,
                                         coli_vk_device_igpu_many_cu()?COLI_VK_CHAIN_ON:COLI_VK_CHAIN_OFF);
-    if(g_vk_chain&&g_q38_mux_slots>1){
-        g_vk_chain=0;
-        fprintf(stderr,"[VK] qwen38: KV_SLOTS=%d: the dense chain is off (it keeps one conversation's state on the device); "
-                       "the expert tier runs every conversation's experts\n",g_q38_mux_slots);
-    }
+    /* KV_SLOTS > 1: the chain takes places (each conversation's state on the device) or turns off at serve_mux's
+     * start (q38c_mux_init), as it did here before */
     q38c_start(&m);      /* the layers that fit the device, before anything of the chain goes up (a partial chain placed now; qwen38_chain.h) */
     if(g_vk_chain&&!vkc_init())g_vk_chain=0;
     q38_dho_start(&m);   /* COLI_VK_DENSE_HOST: the trunk on the device only, before the tier sizes its budget */
@@ -4541,7 +4557,7 @@ static void q38_vk_tier_start(Model *m,int cap){
                   .ram_floor=q38_vk_tier_ram_reserve(m,c->topk,ram_expert,igpu),.ram_given=q38_vk_ram_given,
                   .ram_later=q38_state_later(m)+q38_ps_plan(m),
                   .dense_bytes=q38_vk_dense_bytes(m),
-                  .chain_bytes=g_vk_chain?q38c_late_bytes(m,q38_vk_chain_ctx(m)):0,
+                  .chain_bytes=g_vk_chain?q38c_late_bytes(m,q38_vk_chain_ctx(m))+q38c_places_bytes(m):0,
                   .stage=g_vk_chain,   /* the chain stages a prompt chunk's host pool experts */
                   .in_ram=q38_vk_in_ram,.ram_ctx=m,
                   .load=q38_vk_load,.release=q38_vk_release,.load_ctx=m,.load_batch=q38_vk_load_batch,
