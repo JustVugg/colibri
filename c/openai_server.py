@@ -4835,11 +4835,25 @@ def expand_glm53_images(messages, model_dir):
 DSV41_IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
 
 
+def _dsv41_no_placeholder(text, param):
+    """encoding.py _validate_no_image_sp_tokens: the placeholder only ever comes from an image
+    part, so text carrying it would put an image token past the image checks and counts.
+    It runs in expand_dsv41_images, i.e. on the chat endpoints (the vendor's encode_messages
+    path); /v1/systemone text, an endpoint the vendor does not have, renders without it."""
+    if isinstance(text, str) and DSV41_IMAGE_PLACEHOLDER in text:
+        raise APIError(400, f"text must not contain the image placeholder "
+                            f"{DSV41_IMAGE_PLACEHOLDER}; send images as image content parts.",
+                       param)
+
+
 def expand_dsv41_images(messages, model_dir, max_tokens=None):
     """Replace image parts with their placeholder span and pull out the patches."""
     images, rewritten = [], []
     for index, message in enumerate(messages):
         content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(message, dict):
+            for field in ("content", "reasoning_content"):
+                _dsv41_no_placeholder(message.get(field), f"messages.{index}.{field}")
         if not isinstance(content, list):
             rewritten.append(message)
             continue
@@ -4850,6 +4864,7 @@ def expand_dsv41_images(messages, model_dir, max_tokens=None):
             kind = part.get("type")
             if kind == "text":
                 pieces.append(_text_part(part, index, position))
+                _dsv41_no_placeholder(pieces[-1], f"messages.{index}.content.{position}.text")
             elif kind in ("image_url", "input_image"):
                 url = _image_part_url(part, kind)
                 data = _image_bytes_from_url(url)
@@ -5140,25 +5155,45 @@ def render_chat_glm53(messages, enable_thinking=False, reasoning_effort=None, to
 #   <｜System｜>             leads the conversation when there is a system message or a
 #                           reasoning-effort line; also precedes a mid-conversation one
 #   Reasoning Effort: N     index 0 only, thinking mode only, N in 1..100
-#   <｜User｜> / <｜Assistant｜>
+#   <｜User｜> / <｜Assistant｜> / <｜latest_reminder｜>
 #   <think> or </think>     the generation cue: open in thinking mode, closed otherwise
+#   <｜action｜> etc.        a user turn's `task` token (encoding.py DS_TASK_SP_TOKENS)
 #   assistant turns end with <｜end▁of▁sentence｜>
 #
 # Two details the reference hides in its control flow, both reproduced below. First,
-# <think> and </think> straddle a turn boundary: the OPENING token is the transition the
-# reference appends after a user turn, the CLOSING one belongs to the assistant turn that
-# follows, so an assistant turn always starts with one or the other and there is no such
-# thing as a past assistant turn without a </think>. Second, the reference drops the
-# reasoning of turns before the last user message -- except when the conversation declares
-# tools, where it keeps every one of them (`if any(m.get("tools") ...)`), because a tool
-# call is only interpretable next to the reasoning that produced it.
+# <｜Assistant｜> and the <think>/</think> after it are the TRANSITION the reference appends
+# after a user (or mid-conversation system) turn, not part of the assistant turn; the
+# assistant turn itself carries only `reasoning</think>` when its reasoning is kept and
+# nothing at all when it is dropped. Second, the reference drops the reasoning of turns
+# before the last user message -- except when the conversation declares tools, where it
+# keeps every one of them (`if any(m.get("tools") ...)`), because a tool call is only
+# interpretable next to the reasoning that produced it.
 DSV41_BOS = "<｜begin▁of▁sentence｜>"
 DSV41_EOS = "<｜end▁of▁sentence｜>"
 DSV41_SYSTEM = "<｜System｜>"
 DSV41_USER = "<｜User｜>"
 DSV41_ASSISTANT = "<｜Assistant｜>"
-# encoding.py REASONING_EFFORT_MAPPINGS; the default there is "high"
-DSV41_EFFORT = {"minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 100}
+DSV41_REMINDER = "<｜latest_reminder｜>"
+# encoding.py REASONING_EFFORT_MAPPINGS (default "high"), plus the gateway's generic level
+# names: xhigh = max, minimal = low, medium = high
+DSV41_EFFORT = {"minimal": 50, "low": 50, "medium": 75, "high": 75, "max": 100, "xhigh": 100}
+# encoding.py DS_TASK_SP_TOKENS: internal classification tasks a user turn can end on
+DSV41_TASKS = {"action": "<｜action｜>", "query": "<｜query｜>",
+               "authority": "<｜authority｜>", "domain": "<｜domain｜>",
+               "title": "<｜title｜>", "read_url": "<｜read_url｜>"}
+
+
+def dsv41_effort_budget(effort):
+    """encoding.py render_reasoning_effort: an int in [1, 100] or a named level; a level it
+    does not know is a 400, not a silent fallback."""
+    if effort in (None, "none"):
+        return DSV41_EFFORT["high"]
+    if type(effort) is int and 1 <= effort <= 100:      # not bool, as in the reference
+        return effort
+    if isinstance(effort, str) and effort in DSV41_EFFORT:
+        return DSV41_EFFORT[effort]
+    raise APIError(400, "DeepSeek V4.1 `reasoning_effort` must be an integer in [1, 100] or "
+                        "one of minimal, low, medium, high, max, xhigh.", "reasoning_effort")
 
 
 def _dsv41_tools_block(tools):
@@ -5190,10 +5225,13 @@ def _dsv41_merge_turns(messages):
         role = message.get("role")
         if role == "developer":
             role = "system"
-        if role not in ("system", "user", "assistant", "tool"):
+        if role not in ("system", "user", "assistant", "tool", "latest_reminder"):
             raise APIError(400, f"Unsupported role {role!r}.", f"messages.{index}.role")
         raw = message.get("content")
         text = content_text(raw, f"messages.{index}.content") if raw is not None else ""
+        if isinstance(raw, list):
+            # encoding.py joins a message's content blocks with a blank line
+            text = "\n\n".join(part["text"] for part in raw)
         if role == "assistant":
             reasoning = message.get("reasoning_content")
             if reasoning is not None and not isinstance(reasoning, str):
@@ -5207,12 +5245,25 @@ def _dsv41_merge_turns(messages):
             block = ({"kind": "tool_result", "id": result_id if isinstance(result_id, str) else "",
                       "text": v41_dsml.render_tool_result(text)} if role == "tool"
                      else {"kind": "text", "id": "", "text": text})
-            if turns and turns[-1]["role"] == "user":
+            task = message.get("task") if role == "user" else None
+            if task is not None and (not isinstance(task, str) or task not in DSV41_TASKS):
+                raise APIError(400, f"Unsupported task {task!r}.", f"messages.{index}.task")
+            # merge_tool_messages: a user message never joins a turn that ends on a task
+            if turns and turns[-1]["role"] == "user" and (role == "tool"
+                                                         or turns[-1]["task"] is None):
                 turns[-1]["parts"].append(block)
             else:
-                turns.append({"role": "user", "parts": [block]})
+                turns.append({"role": "user", "parts": [block], "task": task})
+        elif role == "latest_reminder":
+            turns.append({"role": role, "content": text})
         else:
-            turns.append({"role": "system", "content": text})
+            # a system message may declare its own tools, rendered after its content
+            tools = message.get("tools")
+            if tools is not None and not isinstance(tools, list):
+                raise APIError(400, "`tools` must be an array.", f"messages.{index}.tools")
+            if tools:
+                text += "\n\n" + _dsv41_tools_block(tools)
+            turns.append({"role": "system", "content": text, "tools": bool(tools)})
     # A parallel-call round trip arrives in whatever order the client's tools finished;
     # the model reads them positionally, so restore the order it called them in.
     order = {}
@@ -5483,9 +5534,11 @@ def render_chat_dsv41(messages, enable_thinking=False, reasoning_effort=None, to
     into the following user turn.
 
     add_generation_prompt=False continues a trailing assistant turn: the last turn is rendered
-    open -- its <think></think> block and content as a PAST turn, but without the closing
-    <｜end▁of▁sentence｜> and with no cue appended. That is the same drop-the-terminator move as
-    deepseek_v4, whose EOS this shares; the model resumes from the content it was handed.
+    open -- as a PAST turn after the transition the turn before it appends (so in chat mode it
+    carries no </think> of its own, in thinking mode its reasoning and </think>), but without
+    the closing <｜end▁of▁sentence｜> and with no cue appended. That is the same
+    drop-the-terminator move as deepseek_v4, whose EOS this shares; the model resumes from
+    the content it was handed.
     """
     if not isinstance(messages, list) or not messages:
         raise APIError(400, "`messages` must be a non-empty array.", "messages")
@@ -5512,49 +5565,73 @@ def render_chat_dsv41(messages, enable_thinking=False, reasoning_effort=None, to
             # No system message: the reference renders tools on an empty one, so the block
             # arrives as <｜System｜> + "\n\n" + tools. Keep that exact byte layout.
             turns.insert(0, {"role": "system", "content": "\n\n" + tools_text})
-    budget = DSV41_EFFORT.get(reasoning_effort or "high", 75)
+    # validated in both modes, as the reference does, though only thinking mode prints it
+    budget = dsv41_effort_budget(reasoning_effort)
     effort = (f"Reasoning Effort: {budget} (range 1-100, the higher the value, the more "
               f"thorough the reasoning)\n\n") if enable_thinking else ""
-    # find_last_user_index: a mid-conversation system message counts as a user turn,
-    # because it is one of the two things the reference puts an assistant header after.
+    # find_last_user_index: a mid-conversation system message counts as a user turn, a user
+    # turn made only of tool results does not (the current turn goes on across them).
     last_user = -1
     for index, turn in enumerate(turns):
-        if turn["role"] == "user" or (turn["role"] == "system" and index > 0):
+        if ((turn["role"] == "user" and any(p["kind"] == "text" for p in turn["parts"]))
+                or (turn["role"] == "system" and index > 0)):
             last_user = index
     # With tools on the table the reference keeps every turn's reasoning; without them it
     # drops the reasoning of everything before the last user message. A client that sends
     # the reasoning back gets the kept form too: the engine holds those turns as they were
     # generated, and with them stripped the next turn reads the whole conversation again
     # (resends_reasoning).
-    drop_thinking = not tools and not resends_reasoning(messages)
+    drop_thinking = (not tools and not any(turn.get("tools") for turn in turns)
+                     and not resends_reasoning(messages))
     prompt = [DSV41_BOS]
+    # a transition or task token with no assistant turn rendered after it yet: the prompt
+    # already ends inside an assistant slot (a trailing reminder sits in that slot too)
+    pending = False
     for index, turn in enumerate(turns):
         role = turn["role"]
+        last = index == len(turns) - 1
+        if index == 0 and (effort or role == "system"):
+            prompt.append(DSV41_SYSTEM + effort)
         if role == "system":
-            prompt.append(DSV41_SYSTEM)
-            if index == 0:
-                prompt.append(effort)
-            prompt.append(turn["content"])
+            prompt.append((DSV41_SYSTEM if index > 0 else "") + turn["content"])
+        elif role == "latest_reminder":
+            prompt.append(DSV41_REMINDER + turn["content"])
         elif role == "user":
-            if index == 0 and effort:
-                prompt.append(DSV41_SYSTEM + effort)
-            prompt.append(DSV41_USER)
-            prompt.append("\n\n".join(part["text"] for part in turn["parts"]))
+            prompt.append(DSV41_USER + "\n\n".join(part["text"] for part in turn["parts"]))
         else:
-            keep = enable_thinking and (not drop_thinking or index > last_user)
-            prompt.append(DSV41_ASSISTANT)
-            prompt.append(f"<think>{turn.get('reasoning_content') or ''}</think>"
-                          if keep else "</think>")
+            # a turn answering a task never carries reasoning (prev_has_task)
+            keep = (enable_thinking and not (index and turns[index - 1].get("task"))
+                    and (not drop_thinking or index > last_user))
+            if keep:
+                prompt.append((turn.get("reasoning_content") or "") + "</think>")
             prompt.append(turn["content"])
             if turn.get("tool_calls"):
                 prompt.append(v41_dsml.render_tool_calls(turn["tool_calls"]))
             # A continued turn is the last message rendered open: no EOS, no cue below.
-            if add_generation_prompt or index != len(turns) - 1:
+            if add_generation_prompt or not last:
                 prompt.append(DSV41_EOS)
-    # the generation cue, exactly as render_message appends it after a user turn
-    if add_generation_prompt:
-        prompt.append(DSV41_ASSISTANT)
-        prompt.append("<think>" if enable_thinking and len(turns) - 1 >= last_user else "</think>")
+            pending = False
+        # the reference's transition, appended only before an assistant turn (or a reminder)
+        # and at the end of the conversation
+        if last and not add_generation_prompt:
+            break
+        if not last and turns[index + 1]["role"] not in ("assistant", "latest_reminder"):
+            continue
+        task = turn.get("task")
+        if task == "action":
+            prompt.append(DSV41_ASSISTANT + ("<think>" if enable_thinking else "</think>"))
+        if task:
+            prompt.append(DSV41_TASKS[task])
+        elif role == "user" or (role == "system" and index > 0):
+            prompt.append(DSV41_ASSISTANT + ("<think>" if enable_thinking and (
+                not drop_thinking or index >= last_user) else "</think>"))
+        else:
+            continue
+        pending = True
+    # A generation prompt after a turn the reference appends no cue to (an assistant, the
+    # leading system message): the cue it would append after a user turn.
+    if add_generation_prompt and not pending:
+        prompt.append(DSV41_ASSISTANT + ("<think>" if enable_thinking else "</think>"))
     return "".join(prompt)
 
 
@@ -6586,7 +6663,12 @@ def _anthropic_block_text(blocks, param, images=None):
         if not isinstance(block.get("text"), str):
             raise APIError(400, "Text blocks require a string `text` field.", f"{where}.text")
         parts.append(block["text"])
-    return "".join(parts)
+    return _anthropic_join(parts)
+
+
+def _anthropic_join(texts):
+    # encoding.py joins a V4.1 message's content blocks (tool results too) on a blank line
+    return ("\n\n" if ARCH == "deepseek_v41" else "").join(texts)
 
 
 def anthropic_to_openai(body):
@@ -6686,7 +6768,7 @@ def anthropic_to_openai(body):
                                "unsupported_content_type")
         # tool results precede the user's own text: they answer the previous assistant turn
         messages.extend(results)
-        text = "".join(texts)
+        text = _anthropic_join(texts)
         if role == "assistant":
             if text or reasoning or calls:
                 entry = {"role": "assistant", "content": text or None}
@@ -11365,7 +11447,9 @@ class APIHandler(BaseHTTPRequestHandler):
         efforts = ((None, "none", "off", "minimal", "low", "medium", "high", "xhigh", "no_think", "max")
                    if ARCH == "hy4_flash" else
                    (None, "none", "off", "minimal", "low", "medium", "high", "xhigh"))
-        if reasoning_effort not in efforts:
+        if ARCH == "deepseek_v41":
+            dsv41_effort_budget(reasoning_effort)   # encoding.py's own levels and 1..100 budget
+        elif reasoning_effort not in efforts:
             raise APIError(400, "`reasoning_effort` must be none, off, minimal, low, medium, high, or xhigh.",
                            "reasoning_effort")
         # COLI_THINK=1 makes thinking the default when the client sends NEITHER reasoning_effort
@@ -11443,11 +11527,15 @@ class APIHandler(BaseHTTPRequestHandler):
                                           tools, tool_choice, audio_out=audio_clips,
                                           add_generation_prompt=add_generation_prompt,
                                           preserve_thinking=preserve_thinking)
+            # the reply to a V4.1 task is the answer, even with thinking on: the reference
+            # gives the turn after any task (action too) no reasoning and no </think>
+            reasoning_reply = enable_thinking and not (
+                ARCH == "deepseek_v41" and prompt.endswith(tuple(DSV41_TASKS.values())))
             exceeded = self._context_pressure(body, prompt) if compact and attempt == 0 else None
             if exceeded is None:
                 try:
                     self.generation(body, prompt, request_id, True, tools, tool_choice,
-                                    enable_thinking=enable_thinking,
+                                    enable_thinking=reasoning_reply,
                                     add_generation_prompt=add_generation_prompt,
                                     audio=b"".join(audio_clips) if audio_clips else None,
                                     image=image, compaction=report, fit=compact and attempt == 0)
