@@ -3107,6 +3107,11 @@ static void host_init(long long all) {
 
 int vkt_host_pool_on(void) { return T.on && T.dmax[2] > 0; }
 size_t vkt_stage_room(void) { return vkt_host_pool_on() ? T.stage_room : 0; }
+size_t vkt_budget_unfilled(void) {
+    if (!T.on || !T.s) return 0;
+    ColiVkPoolStats ps; coli_vk_pool_stats(1, &ps);
+    return T.budget > ps.total ? T.budget - ps.total : 0;
+}
 
 /* vkt_give_back: whole blocks of the tier's pool on the primary device, the coldest first (the
  * scores of the residents with a range in each; an empty one first of all), until they hold
