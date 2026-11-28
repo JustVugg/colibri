@@ -4045,7 +4045,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         int ok = 1, pending = 0, pend_i = -1;   /* pend_i: the hybrid layer the host serves after recording the next */
         unsigned pend_v = 0;
         const int hs = dm && q38cc_hs_on(ch, n);   /* COLI_CUDA_CHAIN_HOST_THREAD: the shares on their own thread */
-        int hs_used = 0;
+        int hs_used = 0, pend_hs = 0;   /* pend_hs: the layer before posted its share to the thread (no graph after it, as after pend_v) */
         CcBuf *routed = ch->routed;              /* where the layer before left its routed sum */
         /* Q38_CC_GRAPH: a decode step's or a verify's segments as graphs (q38cc_seg) */
         const int gr = ch->g_on && S <= Q38_SPEC_ROWS && !ch->hyp && !q38cc_df(m);
@@ -4056,7 +4056,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
              * with no host share of the layer before still to serve (q38cc_seg may free a graph, which waits for the
              * stream, and the stream waits for that share: the device's 30 s wait, then the chain lost) */
             const int gl = gr && (!dm || (n <= Q38CC_DM_ROWS && !q38cc_dm_hosted(ch, i, n) && q38cc_dm_tab(ch, n) != ch->dm_tabb &&
-                                          !pend_v && (!pending || routed == ch->dm_y)));
+                                          !pend_v && !pend_hs && (!pending || routed == ch->dm_y)));
             const unsigned long long fp = gl ? q38g_fp(ch, m, i) : 0;
             if (gl) {   /* q38cc_seg's segments, in the order of the ops below (the router and its copies in them) */
                 int apply = pending;
@@ -4066,7 +4066,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
                 if (c->is_attn[i]) ok = ok && q38cc_attn_mid(ch, m, i, n, pb) && q38cc_seg(ch, m, i, 1, n, c0, ns, 0, dm, fp);
                 if (dm) {   /* the routed experts ran in the segment: on as the op-by-op branch below goes on */
                     ch->dm_ran[i] = 1; ch->dm_steps = steps + 1;
-                    pend_i = i; routed = ch->dm_y; pending = 1;   /* pend_v: 0 (gl) */
+                    pend_i = i; routed = ch->dm_y; pending = 1; pend_hs = 0;   /* pend_v: 0 (gl) */
                     continue;
                 }
             } else {
@@ -4089,7 +4089,9 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
                         q38cc_srv_post(sv, i, n, v, fg - 100, fd - 100, (const int *)cc_ptr(ch->dm_idsd) + io, (const float *)cc_ptr(ch->dm_wd) + io,
                                        ch->dm_res + (size_t)i * E, q38cc_dm_skips(ch, n, 0));
                         posted = 1;
-                    } else if (ok && v && hs) { q38cc_hs_post(ch, m, i, n, v); posted = hs_used = 1; }
+                    }
+                    pend_hs = 0;
+                    if (!posted && ok && v && hs) { q38cc_hs_post(ch, m, i, n, v); posted = hs_used = pend_hs = 1; }
                     ok = ok && q38cc_dm_layer_b(ch, m, i, n, v);
                     if (posted) v = 0;
                     if (ok && pend_v) ok = q38cc_dm_serve(ch, m, pend_i, n, pend_v);

@@ -46,13 +46,15 @@ class Qwen38HostShareSourceTest(unittest.TestCase):
         h = self.h
         a = find(h, "ok = q38cc_dm_layer_a(ch, m, l, i, n, &v);", where="forward")
         srv = find(h, "q38cc_srv_post(sv, i, n, v,", a, where="forward")
-        hs = find(h, "q38cc_hs_post(ch, m, i, n, v); posted = hs_used = 1;", a, where="forward")
+        hs = find(h, "q38cc_hs_post(ch, m, i, n, v); posted = hs_used = pend_hs = 1;", a, where="forward")
         b = find(h, "ok = ok && q38cc_dm_layer_b(ch, m, i, n, v);", a, where="forward")
         self.assertLess(a, srv)
         self.assertLess(srv, hs)
         self.assertLess(hs, b)
         self.assertLess(b, find(h, "if (posted) v = 0;", a, where="forward"))
         self.assertIn("const int hs = dm && q38cc_hs_on(ch, n);", h)
+        # the layer after a share the thread serves stays op by op, as after one the recording thread serves
+        self.assertIn("!pend_v && !pend_hs && (!pending || routed == ch->dm_y)", h)
 
     def test_the_results_wait_for_the_thread(self):
         h = self.h
