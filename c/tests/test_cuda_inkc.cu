@@ -18,6 +18,10 @@
 #include "../backend_cuda.h"
 #include "../cuda_chain.h"
 #include "../kv16.h"
+#ifdef _WIN32   /* MSVC's CRT has no setenv/unsetenv: the cases switch the tile paths through the environment */
+static int setenv(const char *n, const char *v, int) { return _putenv_s(n, v); }
+static int unsetenv(const char *n) { return _putenv_s(n, ""); }
+#endif
 
 static const ColiCudaChainOps *T;
 static int fails;
