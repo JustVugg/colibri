@@ -1132,6 +1132,91 @@ static const char *embed_norm_name(shards *S) {
 /* `want` is the element count the forward pass indexes with (config dims): a short tensor used to
  * be read past its end at inference, so it is refused here, as qwen36's load_t_n and olmoe's load_t do
  * (#1824). want < 0: no count to check against (load_t). */
+/* COLI_VK_TIER_WARM_MBPS (off by default): a byte-rate cap on the start's disk reads (model_init, pins_load and
+ * the tier's warm start; never during inference). Some boards hang an NVMe and a NIC off one chipset link,
+ * where a multi-GB/s start burst starved the NIC's DMA into driver resets (NDIS event 10400, a 2.5GbE NIC
+ * on Windows); a cap of a few hundred MB/s kept the link alive. */
+static pthread_mutex_t g_ink_pace_mx = PTHREAD_MUTEX_INITIALIZER;
+static int g_ink_pace_active = 0;
+static double g_ink_pace_t0 = 0.0;
+static double g_ink_pace_bytes = 0.0;
+static int g_ink_pace_mbps = -1;
+
+/* the warm start's reader threads: COLI_VK_TIER_WARM_THREADS, 4 by default */
+static int ink_warm_threads(void) {
+    int wth = 4;
+    const char *wte = getenv("COLI_VK_TIER_WARM_THREADS");
+    if (wte && *wte) {
+        int v = atoi(wte);
+        if (v > 0) wth = v;
+    }
+#ifdef _OPENMP
+    int max_th = omp_get_max_threads();
+    if (max_th > 0 && wth > max_th) wth = max_th;
+#endif
+    return wth;
+}
+
+static int ink_warm_mbps(void) {
+    if (g_ink_pace_mbps < 0) {
+        const char *e = getenv("COLI_VK_TIER_WARM_MBPS");
+        int v = e && *e ? atoi(e) : 0;
+        g_ink_pace_mbps = v > 0 ? v : 0;
+    }
+    return g_ink_pace_mbps;
+}
+
+static void ink_pace_begin(void) {
+    int mbps = ink_warm_mbps();
+    pthread_mutex_lock(&g_ink_pace_mx);
+    g_ink_pace_active = mbps > 0 ? 1 : 0;
+    g_ink_pace_t0 = now_s();
+    g_ink_pace_bytes = 0.0;
+    pthread_mutex_unlock(&g_ink_pace_mx);
+}
+
+static void ink_pace_end(void) {
+    pthread_mutex_lock(&g_ink_pace_mx);
+    g_ink_pace_active = 0;
+    pthread_mutex_unlock(&g_ink_pace_mx);
+}
+
+static void ink_pace_bytes(size_t nb) {
+    if (!g_ink_pace_active || nb == 0) return;
+    int mbps = ink_warm_mbps();
+    if (mbps <= 0) return;
+    double sleep_s = 0.0;
+    pthread_mutex_lock(&g_ink_pace_mx);
+    if (g_ink_pace_active) {
+        double now = now_s();
+        if (g_ink_pace_t0 <= 0.0) g_ink_pace_t0 = now;
+        /* at most 50 ms of credit, so a pause (device init, allocations) never releases an unpaced burst */
+        double expected = g_ink_pace_bytes / ((double)mbps * 1e6);
+        if (now - g_ink_pace_t0 > expected + 0.05) {
+            g_ink_pace_t0 = now;
+            g_ink_pace_bytes = 0.0;
+        }
+        g_ink_pace_bytes += (double)nb;
+        double target = g_ink_pace_t0 + g_ink_pace_bytes / ((double)mbps * 1e6);
+        sleep_s = target - now;
+    }
+    pthread_mutex_unlock(&g_ink_pace_mx);
+    if (sleep_s > 0.0005) {
+#ifdef _WIN32
+        DWORD ms = (DWORD)(sleep_s * 1000.0 + 0.5);
+        if (ms < 1) ms = 1;
+        Sleep(ms);
+#else
+        usleep((useconds_t)(sleep_s * 1e6));
+#endif
+    }
+}
+
+static int ink_u64_cmp(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
 static float *load_tn(Model *m, const char *name, int64_t want) {
     int64_t n = st_numel(&m->S, name);
     if (n < 0) { fprintf(stderr, "missing %s\n", name); exit(1); }
@@ -1151,6 +1236,7 @@ static float *load_tn(Model *m, const char *name, int64_t want) {
         uint8_t *raw = malloc((size_t)t->nbytes);
         if (!raw) { fprintf(stderr, "OOM reading %s\n", name); exit(1); }
         st_pread_full(t->fd, raw, t->nbytes, t->off, name);
+        ink_pace_bytes((size_t)t->nbytes);
         for (int64_t r = 0; r < rows; r++)
             if (gq_dequant_row(type, raw + r * rb, p + r * cols, cols)) {
                 fprintf(stderr, "%s: cannot read %s rows\n", name, gq_type_name(type)); exit(1); }
@@ -1158,6 +1244,7 @@ static float *load_tn(Model *m, const char *name, int64_t want) {
         return p;
     }
     st_read_f32(&m->S, name, p, 0);
+    ink_pace_bytes((size_t)t->nbytes);
     return p;
 }
 static float *load_t(Model *m, const char *name) { return load_tn(m, name, -1); }
@@ -1178,14 +1265,17 @@ static float load_scalar(Model *m, const char *name, float dflt) {
 }
 
 /* chunked pread: a single pread caps at ~2.1 GB on Linux, and the bf16
- * embed/lm_head tensors are 2.47 GB — loop in 1 GB slices */
+ * embed/lm_head tensors are 2.47 GB — loop in 1 GB slices (or 2 MiB slices
+ * when startup pacing is active, so no single NVMe read blasts the chipset). */
 static void pread_all(int fd, void *buf, int64_t nb, int64_t off) {
     char *p = buf;
+    const int64_t max_chunk = g_ink_pace_active ? (2 << 20) : (1 << 30);
     while (nb > 0) {
-        int64_t chunk = nb < (1<<30) ? nb : (1<<30);
+        int64_t chunk = nb < max_chunk ? nb : max_chunk;
         ssize_t got = pread(fd, p, (size_t)chunk, off);
         if (got <= 0) { perror("pread chunk"); exit(1); }
         p += got; off += got; nb -= got;
+        if (g_ink_pace_active) ink_pace_bytes((size_t)got);
     }
 }
 
@@ -1283,6 +1373,7 @@ static Wt load_w(Model *m, const char *name, int gpu_ok) {
     } else {
         w.f = falloc(t->numel);
         st_read_f32(&m->S, name, w.f, 0);
+        ink_pace_bytes((size_t)t->nbytes);
     }
     return w;
 }
@@ -1352,7 +1443,8 @@ static void read_f32_slice(shards *S, const char *name, float *out, int64_t off,
     int esz = (t->dtype == 2) ? 4 : 2;
     void *raw = malloc((size_t)cnt * esz);
     if (!raw) { fprintf(stderr,"OOM slice %s\n",name); exit(1); }
-    if (pread(t->fd, raw, (size_t)cnt*esz, t->off + off*esz) != (ssize_t)(cnt*esz)) { perror("pread slice"); exit(1); }
+    if (g_ink_pace_active) pread_all(t->fd, raw, cnt * esz, t->off + off * esz);
+    else if (pread(t->fd, raw, (size_t)cnt*esz, t->off + off*esz) != (ssize_t)(cnt*esz)) { perror("pread slice"); exit(1); }
     if (t->dtype == 2) memcpy(out, raw, (size_t)cnt*4);
     else if (t->dtype == 0) { uint16_t *p = raw; for (int64_t i = 0; i < cnt; i++) out[i] = bf16_to_f32(p[i]); }
     else                    { uint16_t *p = raw; for (int64_t i = 0; i < cnt; i++) out[i] = f16_to_f32(p[i]); }
@@ -1364,7 +1456,8 @@ static void read_f32_slice(shards *S, const char *name, float *out, int64_t off,
 static void read_u8_slice(shards *S, const char *name, uint8_t *out, int64_t boff, int64_t nb) {
     st_tensor *t = st_find(S, name);
     if (!t) { fprintf(stderr, "missing tensor: %s\n", name); exit(1); }
-    if (pread(t->fd, out, (size_t)nb, t->off + boff) != (ssize_t)nb) { perror("pread u8 slice"); exit(1); }
+    if (g_ink_pace_active) pread_all(t->fd, out, nb, t->off + boff);
+    else if (pread(t->fd, out, (size_t)nb, t->off + boff) != (ssize_t)nb) { perror("pread u8 slice"); exit(1); }
     posix_fadvise(t->fd, t->off + boff, nb, POSIX_FADV_DONTNEED);
 }
 
@@ -1727,6 +1820,9 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
         }
     }
 #endif
+    if (ink_warm_mbps() > 0)
+        fprintf(stderr, "[inkling] startup disk pacing: %d MB/s cap (COLI_VK_TIER_WARM_MBPS)\n", ink_warm_mbps());
+    ink_pace_begin();
     if (load_boundaries && m->c.v2) {
         m->embed      = load_w(m, "model.llm.embed.weight", 0);
         m->embed_norm = st_has(&m->S, "model.llm.embed_norm.weight") ? load_tn(m, "model.llm.embed_norm.weight", m->c.hidden) : NULL;
@@ -1867,6 +1963,7 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
             m->cs[j][i] = calloc((int64_t)C * (K-1), sizeof(float));
         }
     }
+    ink_pace_end();
     for (int v = c->n_layers; v < c->n_state; v++) {   /* the loop's later passes, as their weight layers */
         const int w = ink_wl(c, v), kvdim = L_KV(c, w) * L_HD(c, w);
         if (allocate_state && w >= layer_begin && w < layer_end)
@@ -2406,8 +2503,15 @@ static void pins_load(Model *m, const char *snap) {
     }
     if (np) {
         double t0 = now_s();
-        #pragma omp parallel for schedule(dynamic,1)
-        for (int j = 0; j < np; j++) slot_fill(m, pl[j], ps[j]);
+        ink_pace_begin();
+        if (ink_warm_mbps() > 0) {   /* paced: the warm start's reader threads */
+            #pragma omp parallel for schedule(dynamic,1) num_threads(ink_warm_threads())
+            for (int j = 0; j < np; j++) slot_fill(m, pl[j], ps[j]);
+        } else {
+            #pragma omp parallel for schedule(dynamic,1)
+            for (int j = 0; j < np; j++) slot_fill(m, pl[j], ps[j]);
+        }
+        ink_pace_end();
         fprintf(stderr, "[pin] %d experts pinned (%d/layer) from %s in %.1fs\n",
                 np, m->npin, up, now_s()-t0);
     }
@@ -2884,29 +2988,56 @@ static void ink_tier_warm(Model *m, const char *engine) {
     int n = pl && pe && !(warm && *warm == '0') ? XT(plan)(pl, pe, all) : 0;
     if (n > 0) {
         double t0 = now_s();
-        /* Cap concurrent warm-start disk reads (default 4, override via COLI_VK_TIER_WARM_THREADS)
-         * so loading gigabytes of experts off a chipset-attached NVMe does not saturate shared
-         * PCIe lanes and starve NIC/audio DMA on the same chipset bridge. */
-        int wth = 4;
-        const char *wte = getenv("COLI_VK_TIER_WARM_THREADS");
-        if (wte && *wte) {
-            int v = atoi(wte);
-            if (v > 0) wth = v;
+        /* Cap concurrent warm-start disk reads (COLI_VK_TIER_WARM_THREADS, default 4) and, opt-in, their
+         * byte rate (COLI_VK_TIER_WARM_MBPS) so loading gigabytes of experts off a chipset-attached NVMe
+         * does not saturate the lanes it shares with other devices. */
+        int wth = ink_warm_threads();
+        int mbps = ink_warm_mbps();
+        /* When warming every sparse expert of the model, sort by (layer, eid) so reads
+         * sweep sequentially file-by-file instead of seeking randomly across 24 shards. */
+        int all_sparse = 0;
+        for (int l = 0; l < c->n_layers; l++) if (c->sparse[l]) all_sparse += c->n_experts;
+        if (all_sparse > 0 && n >= all_sparse) {
+            uint64_t *ord = malloc((size_t)n * sizeof(uint64_t));
+            if (ord) {
+                for (int i = 0; i < n; i++)
+                    ord[i] = ((uint64_t)(uint32_t)pl[i] << 32) | (uint32_t)pe[i];
+                qsort(ord, (size_t)n, sizeof(uint64_t), ink_u64_cmp);
+                for (int i = 0; i < n; i++) {
+                    pl[i] = (int)(ord[i] >> 32);
+                    pe[i] = (int)(ord[i] & 0xFFFFFFFFu);
+                }
+                free(ord);
+            }
         }
-#ifdef _OPENMP
-        int max_th = omp_get_max_threads();
-        if (max_th > 0 && wth > max_th) wth = max_th;
-#endif
-        #pragma omp parallel for schedule(dynamic, 4) num_threads(wth)
-        for (int i = 0; i < n; i++) {
-            Slot tmp;
-            if (ink_vk_tmp_slot(m, &tmp, pe[i])) {
-                slot_fill(m, pl[i], &tmp);
-                VktExpertSrc src = ink_vk_slot_src(m, pl[i], &tmp);
-                XT(put)(pl[i], pe[i], &src);
-            } else XT(put)(pl[i], pe[i], NULL);   /* no memory: the planned slot is released */
-            ink_vk_tmp_free(&tmp);
+        if (mbps > 0)
+            fprintf(stderr, "%s tier %s: warm start pacing %d experts (%d thread%s, %d MB/s cap%s)...\n",
+                    XT_TAG, engine, n, wth, wth == 1 ? "" : "s", mbps,
+                    (all_sparse > 0 && n >= all_sparse) ? ", sequential" : "");
+        ink_pace_begin();
+        if (wth <= 1) {
+            for (int i = 0; i < n; i++) {
+                Slot tmp;
+                if (ink_vk_tmp_slot(m, &tmp, pe[i])) {
+                    slot_fill(m, pl[i], &tmp);
+                    VktExpertSrc src = ink_vk_slot_src(m, pl[i], &tmp);
+                    XT(put)(pl[i], pe[i], &src);
+                } else XT(put)(pl[i], pe[i], NULL);   /* no memory: the planned slot is released */
+                ink_vk_tmp_free(&tmp);
+            }
+        } else {
+            #pragma omp parallel for schedule(dynamic, 4) num_threads(wth)
+            for (int i = 0; i < n; i++) {
+                Slot tmp;
+                if (ink_vk_tmp_slot(m, &tmp, pe[i])) {
+                    slot_fill(m, pl[i], &tmp);
+                    VktExpertSrc src = ink_vk_slot_src(m, pl[i], &tmp);
+                    XT(put)(pl[i], pe[i], &src);
+                } else XT(put)(pl[i], pe[i], NULL);   /* no memory: the planned slot is released */
+                ink_vk_tmp_free(&tmp);
+            }
         }
+        ink_pace_end();
         XT(put_done)();
         XT(warm_report)(engine, n, now_s() - t0);
     }
