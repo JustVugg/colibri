@@ -5095,7 +5095,7 @@ family_mux() {
   mux_engine inkling tiny_inkling
   # Inkling-2-Mini from a GGUF (llama.cpp's layout): the fixture names its byte tokens <0x41>, which a byte-level
   # tokenizer never reads (every prompt empty, every request "empty prompt"); one token a byte in its place
-  rm -rf ink2m_mux
+  rm -rf ink2m_mux && mkdir ink2m_mux
   $PY -c 'import sys; sys.path.insert(0, "tests"); from test_gguf_import import write_inkling2_mini_pair as w; w("ink2m_mux")'
   byte_tokenizer ink2m_mux/gg 256
   mux_engine inkling ink2m_mux/gg
