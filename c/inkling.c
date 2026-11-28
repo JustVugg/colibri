@@ -5554,7 +5554,7 @@ int main(int argc, char **argv) {
         const char *ks = getenv("KV_SLOTS");   /* the conversations decoded at once */
         if (ks && *ks) {
             char *end = NULL; long v = strtol(ks, &end, 10);
-            if (end == ks || *end || v < 1 || v > 16) { fprintf(stderr, "KV_SLOTS must be between 1 and 16\n"); return 2; }
+            if (end == ks || *end || v < 1 || v > 64) { fprintf(stderr, "KV_SLOTS must be between 1 and 64\n"); return 2; }
             g_ink_mux_slots = (int)v;
         }
         Model m; model_init(&m, snap, cap, bits);

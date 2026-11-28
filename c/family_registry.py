@@ -1477,7 +1477,7 @@ FAMILIES = (
         # e' una ghigliottina che cade DENTRO al blocco di pensiero e chiude il
         # turno senza risposta (#1278). 16384 e' il valore che hanno gia' tutte
         # le famiglie con lo stesso contesto massimo di 1048576.
-        limits=FamilyLimits(8192, 1048576, 1024, 16384, 16, 8, "CTX_MAX"),
+        limits=FamilyLimits(8192, 1048576, 1024, 16384, 64, 8, "CTX_MAX"),
         # image: Inkling-2's pictures (expand_inkling2_images); the engine says CAPS vision=1
         # only when it loaded the tower, and Inkling's handshake says nothing (text)
         capabilities=FamilyCapabilities(False, False, True, True, image=True),

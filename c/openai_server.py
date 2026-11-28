@@ -11156,8 +11156,8 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
         raise ValueError("max_queue cannot be negative")
     if queue_timeout <= 0:
         raise ValueError("queue_timeout must be positive")
-    if not 1 <= kv_slots <= 16:
-        raise ValueError("kv_slots must be between 1 and 16")
+    if not 1 <= kv_slots <= 64:
+        raise ValueError("kv_slots must be between 1 and 64")
     pending_family = family
     pending_model_id = model_id
     pending_engine = engine
