@@ -1039,7 +1039,7 @@ int main(void) {
         {   /* what a launch takes from COLI_CUDA_BD_BLOCKS here: "nx" against this card's SMs */
             const char *e = getenv("COLI_CUDA_BD_BLOCKS");
             int px = 0, pn = bd_gemv_cap_parse(e, &px);
-            long wl = !pn ? BD_GEMV_BLOCKS : px ? (long)pn * sms : pn;
+            long wl = !pn ? bd_gemv_cap_auto() : px ? (long)pn * sms : pn;
             const int want = wl > (1L << 20) ? 1 << 20 : (int)wl;
             check_ok(bd_gemv_cap() == want, "grid: the environment's cap (COLI_CUDA_BD_BLOCKS) is the one a launch takes");
             printf("grid: COLI_CUDA_BD_BLOCKS=%s: %d blocks a launch (%d for the float forms)\n", e ? e : "(unset)", bd_gemv_cap(), 4 * bd_gemv_cap());
