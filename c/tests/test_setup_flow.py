@@ -2743,7 +2743,10 @@ class WindowsToolchainTests(unittest.TestCase):
             return setup_flow.toolchain(here=str(C_DIR))
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        # ignore_cleanup_errors: a server this test starts in the background may still be
+        # writing home/logs/serve.log here when the cleanup runs, and Windows refuses to
+        # unlink a file another process holds open (WinError 32). Linux is unchanged.
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
         base = self.tmp.name
         self.msys2 = self.tree(os.path.join(base, "msys64"), [
