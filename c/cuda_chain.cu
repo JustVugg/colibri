@@ -6996,17 +6996,6 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_sk(const float *__res
     if (n < CC_ATTN_DEC_MIN || n > nmax || cc_attn_s_out(p, s)) return;
     cc_attn_decg_dev<G, -1, KT>(q, kc, vc, xs, p, nb, 0, 0, hc, tpp, 0);   /* TPP -1: the runtime tpp */
 }
-static int cc_attn_s_blocks(int nmax, int hc) {
-    const int F = 1024 / hc, cand[3] = {nmax, 64 * F, 128 * F};
-    int best = 1;
-    for (int i = 0; i < 3; i++) {
-        const int n = cand[i];
-        if (n < 1 || n > nmax) continue;
-        const int L = cc_attn_dec_len(n, hc), m = (n + L - 1) / L;
-        if (m > best) best = m;
-    }
-    return best;
-}
 static int cc_attn_s_plan(CcCtx *c, const CcAttnS *ps, int *split, int *gq, int *hc, int *nb, size_t *need) {
     const CcAttn *p = &ps->a;
     if (p->S < 1 || p->S > CC_ATTN_S_ROWS || p->S > CC_ATTN_DEC_ROWS || p->H < 1 || p->KVH < 1 || p->H % p->KVH || p->hd < 1 ||
@@ -7341,7 +7330,7 @@ static int cc_gr_read(ColiCudaTensor *down, ColiCudaTensor *up, ColiCudaTensor *
             (fmti == 1 && !sci)) return -1;
     }
     CcNorm np = {p->n * p->C, p->H, p->C, 0, p->W, p->H, 0, p->W, p->H, p->norm_off, p->C, CC_NORM_ADD1, p->eps, 1.f};
-    coli_launch(cc_norm_k, grid1((size_t)np.nseg, 1), 256, 0, c->stream, fp(hcs), fp(prm), fpw(hn), np);
+    coli_launch(cc_norm_k<0>, grid1((size_t)np.nseg, 1), 256, 0, c->stream, fp(hcs), fp(prm), fpw(hn), np);
     coli_launch(cc_gr_di_k, dim3((unsigned)(p->R + (has_inj ? p->C : 0)), (unsigned)p->n), 256, 0, c->stream,
                 fp(hn), wd, scd, fmtd, wi, sci, fmti, fpw(low), has_inj ? fpw(inj) : nullptr, p->W, p->R, p->C, p->fc);
     coli_launch(cc_gr_upmix_k, dim3((unsigned)((p->H + 7) / 8), (unsigned)p->n), 256, 0, c->stream,
