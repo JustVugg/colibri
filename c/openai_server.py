@@ -9250,12 +9250,15 @@ class APIHandler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
                 return
             if path == "/health":
-                if not engine_alive(self.server.engine) or self.server.scheduler.paused:
+                engine = self.server.engine
+                if engine is None or not engine_alive(engine) or self.server.scheduler.paused:
                     # The HTTP side answering is not the service answering (#2290): a
                     # supervisor or a load balancer sees the engine gone while it is.
-                    self.send_json(503, {"status": "restarting" if self.server.keeps_engine
-                                         else "engine_down"}, request_id,
-                                   {"Retry-After": "5"})
+                    # Before the first engine is up the server already answers: "loading".
+                    status = ("restarting" if self.server.keeps_engine
+                              else "loading" if engine is None else "engine_down")
+                    self.send_json(503, {"status": status}, request_id,
+                                   {"Retry-After": "1" if status == "loading" else "5"})
                     return
                 # Liveness is always public; hardware/scheduler internals only when a
                 # request is authed (or no key set), so a configured key isn't leaked
@@ -9382,6 +9385,9 @@ class APIHandler(BaseHTTPRequestHandler):
             # served model answers whatever name was asked for.
             if path != "/v1/systemone":
                 self.check_model(body)
+            if self.server.engine is None:
+                raise APIError(503, "The model is still loading.", None, "engine_loading",
+                               "server_error", {"Retry-After": "1"})
             if is_image_engine(self.server.engine) and path in TEXT_ENDPOINTS:
                 raise APIError(400, f"`{self.server.model_id}` is an image generation model and "
                                     "does not chat: POST /v1/images/generations instead.",
@@ -11319,6 +11325,10 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
     # milliseconds rather than loading hundreds of GB and leaking a child.
     server = APIServer((host, port), None, model_id, api_key, max_tokens, origins,
                        max_queue, queue_timeout, kv_slots, allowed_hosts=allowed_hosts)
+    # Answer HTTP while the engine loads (minutes for a large model): /health says
+    # "loading" and a request gets a 503 with Retry-After instead of a refused connection.
+    http_thread = threading.Thread(target=server.serve_forever, name="colibri-http", daemon=True)
+    http_thread.start()
     runtime = None
     stopping = threading.Event()
     previous_sigterm = signal.getsignal(signal.SIGTERM)
@@ -11402,13 +11412,16 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
             signal.signal(signal.SIGBREAK,
                           lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
         try:
-            server.serve_forever()
+            while http_thread.is_alive():
+                http_thread.join(0.5)
         except KeyboardInterrupt:
             pass
     finally:
         with server.engine_swap:
             stopping.set()
         signal.signal(signal.SIGTERM, previous_sigterm)
+        server.shutdown()
+        http_thread.join(timeout=2)
         server.scheduler.close()
         server.server_close()
         # the engine running now: keep_engine may have replaced the first one

@@ -653,8 +653,9 @@ class ServerRestartingTest(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_port}"
 
-    def test_only_a_503_restarting_counts(self):
-        for code, status, expected in ((503, "restarting", True), (503, "engine_down", False),
+    def test_only_a_503_restarting_or_loading_counts(self):
+        for code, status, expected in ((503, "restarting", True), (503, "loading", True),
+                                       (503, "engine_down", False),
                                        (200, "ok", False)):
             with self.subTest(code=code, status=status):
                 self.assertIs(self.coli.server_restarting(self._health_server(code, status)),
