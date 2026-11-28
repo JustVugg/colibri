@@ -5203,6 +5203,7 @@ typedef struct {
     SReq q;
     int active, cancel, limited, forwards;
     int reading, at, nm, mk, marks[2];   /* a prompt read a chunk a turn (ink_mux_read): the next position */
+    int pend;                   /* the drafter's last token sent and not fed yet (ink_mux_mtp), -1 none */
     int *ids, np, gen;
     float *lo;                  /* the logits the next pick reads (NULL when next_tk is pre-sampled) */
     int has_tk, next_tk;        /* pre-sampled next token (skips per-step falloc+memcpy in serve_mux) */
@@ -5264,6 +5265,48 @@ static int ink_mux_pick(Model *m, Tok *T, InkMuxReq *r, float rep, int *tk_out) 
     *tk_out = tk; return 1;
 }
 
+/* A token of an active request out, as ink_mux_pick sends it (greedy, no logprobs): 1 when the
+ * request goes on, 0 when it ended. */
+static int ink_mux_emit(Model *m, Tok *T, InkMuxReq *r, int tk) {
+    if (r->cancel || r->gen >= r->q.max_tok) { ink_mux_finish(m, r); return 0; }
+    if (tk == m->c.eos) { r->limited = 0; ink_mux_finish(m, r); return 0; }
+    if (r->nhist < 128) r->hist[r->nhist++] = tk;
+    else { memmove(r->hist, r->hist + 1, 127*sizeof(int)); r->hist[127] = tk; }
+    char buf[512];
+    int nb = tok_decode(T, &tk, 1, buf, sizeof(buf)-1);
+    coli_serve_write_data(stdout, r->q.id, buf, (size_t)nb);
+    r->gen++;
+    if (r->gen >= r->q.max_tok) { ink_mux_finish(m, r); return 0; }
+    return 1;
+}
+/* INK2_MTP on the Vulkan chain while one slot alone decodes (its slot bound): a greedy request's
+ * tokens a draft-and-verify step at a time, as serve_one's. The step's last token goes out and
+ * stays unfed (r->pend): the next turn feeds it, through the drafter again, or as a multiplexed
+ * row when another slot has a request by then. 0 when the request ended. */
+static int ink_mux_mtp_ok(Model *m, const InkMuxReq *r, float rep) {
+#ifdef COLI_VULKAN
+    return m->mtp && g_vk_chain && g_ink2mc && r->q.temp <= 0.f && rep == 1.f && r->q.logprobs == 0 && !r->reading &&
+           !r->has_tk;
+#else
+    (void)m; (void)r; (void)rep; return 0;
+#endif
+}
+static int ink_mux_mtp(Model *m, Tok *T, InkMuxReq *r) {
+    if (r->lo) {
+        const int tk = sample_logits(r->lo, m->c.unpad_vocab, 0.f, 1.f);
+        free(r->lo); r->lo = NULL;
+        if (!ink_mux_emit(m, T, r, tk)) return 0;
+        r->pend = tk;
+    }
+    if (r->cancel) { ink_mux_finish(m, r); return 0; }
+    int blk[INK2M_MAXB];
+    const int nb = ink2m_step(m, r->pend, r->np + r->gen - 1, blk);
+    r->pend = -1; r->forwards++;
+    for (int j = 0; j < nb; j++) if (!ink_mux_emit(m, T, r, blk[j])) return 0;
+    r->pend = blk[nb - 1];
+    return 1;
+}
+
 /* The next chunk of a slot's prompt (INK_MUX_CHUNK rows, default 256), the slot bound: a whole
  * step each, cut where the prefix store keeps the state (ink_ps_marks), so the decoding slots
  * step between two chunks of a long prompt. 1 when the prompt is read (r->lo its logits). */
@@ -5305,6 +5348,7 @@ static void ink_mux_drain_cmds(Model *m, Tok *T, InkMuxReq *rq, int n, int *inpu
                 else {
                     InkMuxReq *t = &rq[command.slot];
                     memset(t, 0, sizeof *t);
+                    t->pend = -1;
                     snprintf(t->q.id, sizeof(t->q.id), "%s", command.id);
                     t->q.max_tok = command.max_tokens; t->q.temp = command.temperature;
                     t->q.logprobs = command.logprobs; t->q.pin = command.pin;
@@ -5341,7 +5385,7 @@ static void serve_mux(Model *m, Tok *T) {
     float *x_buf = falloc((int64_t)n * D);
     if (!rq || !rows || !tok || !who || !x_buf) { fprintf(stderr, "[serve] out of memory\n"); exit(1); }
     float rep = ink_rep_pen(m);
-    unsigned long long steps = 0, nrows = 0;
+    unsigned long long steps = 0, nrows = 0, mtp_steps = 0;
     int rr_read = 0;
     fprintf(stderr, "[inkling] serving %d conversations at once (KV_SLOTS; slot 0 %d tokens, the others %d)\n",
             n, ink_slot_ctx(0), ink_slot_ctx(1));
@@ -5357,9 +5401,19 @@ static void serve_mux(Model *m, Tok *T) {
             coli_serve_write_error(stdout, rq[i].q.id, "CANCELLED");
             free(rq[i].ids); rq[i].ids = NULL; rq[i].active = rq[i].reading = 0;
         }
+        int nact = 0, solo = -1;
+        for (int i = 0; i < n; i++) if (rq[i].active) { nact++; solo = i; }
+        if (nact == 1 && ink_mux_mtp_ok(m, &rq[solo], rep)) {   /* one slot alone: the drafter (INK2_MTP) */
+            ink_mux_bind(m, solo);
+            if (!ink_mux_mtp(m, T, &rq[solo])) ended = 1;
+            mtp_steps++;
+        } else
         for (int i = 0; i < n; i++) if (rq[i].active && !rq[i].reading) {
             int tk;
-            if (!ink_mux_pick(m, T, &rq[i], rep, &tk)) { ended = 1; continue; }
+            if (rq[i].pend >= 0) {   /* the drafter's last token, sent: fed as this step's row */
+                if (rq[i].cancel) { ink_mux_finish(m, &rq[i]); ended = 1; continue; }
+                tk = rq[i].pend; rq[i].pend = -1;
+            } else if (!ink_mux_pick(m, T, &rq[i], rep, &tk)) { ended = 1; continue; }
             rows[S] = (InkRow){&g_ink_mux_seq[i], rq[i].np + rq[i].gen - 1}; tok[S] = tk; who[S] = i; S++;
         }
         if (S) {
@@ -5447,8 +5501,8 @@ static void serve_mux(Model *m, Tok *T) {
             serve_tiers_emap(m);
         }
     }
-    fprintf(stderr, "[inkling] KV_SLOTS=%d: %llu decode steps, %llu rows (%.2f a step)\n", n, steps, nrows,
-            steps ? (double)nrows / (double)steps : 0.0);
+    fprintf(stderr, "[inkling] KV_SLOTS=%d: %llu decode steps, %llu rows (%.2f a step), %llu drafter steps of one slot alone\n",
+            n, steps, nrows, steps ? (double)nrows / (double)steps : 0.0, mtp_steps);
     free(x_buf);
     ink_mux_bind(m, 0);
     free(rq); free(rows); free(tok); free(who);

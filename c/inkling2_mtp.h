@@ -634,15 +634,17 @@ static int ink2mc_save(Model *m, int pb, int n) {
     if (!mc || n > VKC_DMOE_ROWS) return 0;
     size_t o = 0; int ok = 1;
     VkcRegion rg[VKC_DMOE_ROWS * 64];
+    const int k0 = ink2c_cur();   /* the slot the Model holds (KV_SLOTS) */
     for (int v = 0; v < ch->NS && ok; v++) {
-        const int cap = ch->cap[v], KV = L_KV(c, v), hd = L_HD(c, v);
+        const int cap = ch->cap[k0 * ch->NS + v], KV = L_KV(c, v), hd = L_HD(c, v);
+        const size_t ko = ch->koff[k0 * ch->NS + v];   /* the slot's region: halves under kvh, floats else */
         if (cap >= m->max_t) continue;
         if (n * KV > VKC_DMOE_ROWS * 64) return 0;
         int nr = 0;
         for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++, nr++) {
             const size_t off = ((size_t)h * cap + (size_t)(pb + r) % cap) * hd, s = o + (size_t)nr * hd;
             /* float16 mirrors (ch->kvh): the row's halves as words, two a word, at half the offsets (hd is even) */
-            rg[nr] = ch->kvh ? (VkcRegion){s / 2, off / 2, (size_t)hd / 2} : (VkcRegion){s, off, (size_t)hd};
+            rg[nr] = ch->kvh ? (VkcRegion){s / 2, (ko + off) / 2, (size_t)hd / 2} : (VkcRegion){s, ko + off, (size_t)hd};
             memcpy(mc->hsv + s, m->K[v] + off, hd * sizeof(float));
             memcpy(mc->hsv + mc->sv_n + s, m->V[v] + off, hd * sizeof(float));
         }
@@ -658,22 +660,26 @@ static int ink2mc_rollback(Model *m, int t, int n, int a) {
     Cfg *c = &m->c;
     size_t o = 0; int ok = vkc_begin();
     VkcRegion rg[VKC_DMOE_ROWS * 64];
+    const int k0 = ink2c_cur();   /* the slot the Model holds (KV_SLOTS) */
+    const size_t rb = (size_t)k0 * ch->csd_n;
     for (int v = 0; v < ch->NS && ok; v++) {
-        const int cap = ch->cap[v], KV = L_KV(c, v), hd = L_HD(c, v);
+        const int cap = ch->cap[k0 * ch->NS + v], KV = L_KV(c, v), hd = L_HD(c, v);
+        const size_t ko = ch->koff[k0 * ch->NS + v];
         if (cap >= m->max_t) continue;
         int nr = 0, k = 0;
         for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++, k++) {
             if (r <= a) continue;
             const size_t off = ((size_t)h * cap + (size_t)(t + r) % cap) * hd, s = o + (size_t)k * hd;
-            rg[nr++] = ch->kvh ? (VkcRegion){off / 2, s / 2, (size_t)hd / 2} : (VkcRegion){off, s, (size_t)hd};   /* as saved */
+            rg[nr++] = ch->kvh ? (VkcRegion){(ko + off) / 2, s / 2, (size_t)hd / 2} : (VkcRegion){ko + off, s, (size_t)hd};   /* as saved */
             memcpy(m->K[v] + off, mc->hsv + s, hd * sizeof(float));
             memcpy(m->V[v] + off, mc->hsv + mc->sv_n + s, hd * sizeof(float));
         }
         ok = vkc_copy_regions(ch->kc[v], mc->ksv, rg, nr) && vkc_copy_regions(ch->vc[v], mc->vsv, rg, nr);
         o += (size_t)k * hd;
     }
-    ok = ok && (!ch->csd_n || (vkc_copy(ch->rings, 0, ch->rings, (size_t)(a + 1) * ch->csd_n, ch->csd_n) &&
-                               vkc_copy(ch->csd, 0, ch->rings, 0, ch->csd_n))) && vkc_submit(1);
+    ch->cs_where[k0] = INK2C_BOTH; ch->host_zero[k0] = 0;
+    ok = ok && (!ch->csd_n || (vkc_copy(ch->rings, rb, ch->rings, rb + (size_t)(a + 1) * ch->csd_n * ch->nslot, ch->csd_n) &&
+                               vkc_copy(ch->csd, 0, ch->rings, rb, ch->csd_n))) && vkc_submit(1);
     if (!ok) return 0;
     const float *csd = (const float *)vkc_ptr(ch->csd);
     for (int i = 0; i < ch->NS; i++) for (int b = 0; b < 4; b++)
@@ -843,7 +849,7 @@ static int ink2mc_step(Model *m, int tok, int t, int *out) {
     float *x = falloc((int64_t)n * D), *lg = falloc(V), *vl = falloc((int64_t)n * V);
     for (int s = 0; s < n; s++) ink2m_embed(m, ids[s], x + (int64_t)s * D);
     double t1 = now_s();
-    ch->vrows = n; ch->snap = (int)ch->csd_n; ch->vlog = vl;
+    ch->vrows = n; ch->snap = (int)(ch->csd_n * ch->nslot); ch->vlog = vl;   /* KV_SLOTS: past every slot's states */
     const int took = ink2c_forward(m, x, n, t, 0, lg);
     ch->vrows = 0; ch->snap = 0; ch->vlog = NULL;
     free(x); free(lg);

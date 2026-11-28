@@ -776,11 +776,12 @@ static void ink2c_dmoe_done(Ink2Chain *ch, Model *m, int i, int v, int n, const 
  * step (m->mux_rows: row s the next token of its own slot, at its own position; pos_base unused):
  * every row's logits, S * unpad_vocab into `logit`. 0 = not taken: xh is as it was and the caller
  * runs the step on the CPU (after ink2c_recover when the device was lost). 1 = taken. */
+static int ch_vrows_of(Model *m) { Ink2Chain *ch = ink2c_of(m); return ch && ch->vrows; }
 static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, float *logit) {
     if (!g_vk_chain) return 0;
     if (g_vk_chain == COLI_VK_CHAIN_PREFILL && S <= 2) return 0;   /* prompts only: decode on the CPU */
     const InkRow *mr = m->mux_rows;
-    if (mr && want_x) return 0;
+    if (mr && (ch_vrows_of(m) || want_x)) return 0;
     Ink2Chain *ch = ink2c_setup(m);
     if (!ch || ch->failed) return 0;
     Cfg *c = &m->c; int D = c->hidden, L = c->n_layers, E = c->n_experts, blkn = c->res_block > 0 ? c->res_block : 1;
@@ -809,7 +810,11 @@ static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, f
     vkc_relattn_part(ch->relpart);   /* a decode step's attention split over its positions */
     int *dq = dmoe ? malloc((size_t)2 * c->n_state * sizeof(int)) : NULL, ndq = 0;   /* this frame's in-frame steps (i, v) */
     if (dmoe && !dq) { free(xfin); return 0; }
-    if (g_ink2mc && !ink2mc_prepare(m, rows)) {
+    /* the drafter's captures: a one-conversation forward's rows only (a multiplexed frame's are not
+     * consecutive positions of one conversation; the drafts then only miss context, the tokens stay
+     * the target's) */
+    const int mc_on = g_ink2mc && !mr;
+    if (mc_on && !ink2mc_prepare(m, rows)) {
         g_ink2mc = 0;
         fprintf(stderr, "[VK] INK2_MTP: the drafter is off from here on (plain decode)\n");
     }
@@ -830,7 +835,7 @@ static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, f
             rp[s] = mr ? mr[c0 + s].pos : pb + s;
         }
         if (!vkc_begin() || !vkc_write(ch->x, 0, xh + (size_t)c0 * D, (size_t)n * D * sizeof(float)) ||
-            !ink2c_push_state(ch, m) || (ch->vrows && !ink2mc_save(m, pb, n)) || (g_ink2mc && !ink2mc_begin(m, pb, n))) goto lost;
+            !ink2c_push_state(ch, m) || (ch->vrows && !ink2mc_save(m, pb, n)) || (mc_on && !ink2mc_begin(m, pb, n))) goto lost;
         if (mr) {   /* the rows' tables (o_mux): their states' base, then a state layer's region, ring and position a row */
             const int NK = ch->nslot;
             int *tb = calloc((size_t)NK * (1 + 3 * (size_t)ch->NS), sizeof(int));
@@ -875,7 +880,7 @@ static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, f
             Layer *l = &m->L[i]; Ink2Layer *x2 = l->x2;
             int local = c->local[i];
             if (pending) ok = ink2c_join(ch, m, pi, pv, n, prev_dev ? ch->dm.y : ch->routed);
-            if (ok && g_ink2mc) ok = ink2mc_capture(m, st, ch->x, n);   /* the stream after st layer steps */
+            if (ok && mc_on && g_ink2mc) ok = ink2mc_capture(m, st, ch->x, n);   /* the stream after st layer steps */
             const int dl = dmoe && n <= ch->kvl_rows && ink2c_dmoe_on(ch, m, i);   /* its experts here, no wait */
             const int msg = lp && pass > 0;   /* a later pass: this layer's four messages */
             if (ok && lp && i == ls) {
@@ -969,10 +974,10 @@ static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, f
             pending = 1; pi = i; pv = v; prev_dev = 0;
         }
         if (ok && pending) ok = ink2c_join(ch, m, pi, pv, n, prev_dev ? ch->dm.y : ch->routed);
-        if (ok && g_ink2mc) ok = ink2mc_capture(m, steps, ch->x, n);
+        if (ok && mc_on && g_ink2mc) ok = ink2mc_capture(m, steps, ch->x, n);
         /* the output's mix of the block states and the last stream: the rows the final norm reads */
         ok = ok && ink2c_mix(ch, ch->x, B, ch->o_outq, ch->hq, n, D);
-        if (ok && g_ink2mc) ok = ink2mc_capture(m, steps + 1, ch->hq, n) && ink2mc_commit(m, n);
+        if (ok && mc_on && g_ink2mc) ok = ink2mc_capture(m, steps + 1, ch->hq, n) && ink2mc_commit(m, n);
         if (ok && want_x) ok = vkc_copy(ch->xd, 0, ch->hq, 0, (size_t)n * D);
         if (ok && ch->csd_n) {   /* the convolution states, for the host: the slot's, or each row's */
             if (!mr) ok = vkc_copy(ch->csd, 0, ch->rings, (size_t)ch->fslot * ch->csd_n, ch->csd_n);
@@ -1049,6 +1054,7 @@ static void ink2c_report(Model *m) {
 static void ink2c_start(Model *m) {
     g_vk_chain = g_ink2c_want ? coli_vk_chain_decide("inkling2", vkt_ready(), INKLING_CHAIN_IGPU) : 0;
     if (g_vk_chain && g_ink_mux_slots > 1) {
+        if (g_ink2mc) fprintf(stderr, "[VK] inkling2: KV_SLOTS=%d: the drafter (INK2_MTP) runs while one slot alone decodes\n", g_ink_mux_slots);
         fprintf(stderr, "[VK] inkling2: KV_SLOTS=%d: the dense chain holds every slot's state (slot 0 %d tokens, the others %d)\n",
                 g_ink_mux_slots, ink_slot_ctx(0), ink_slot_ctx(1));
     }
