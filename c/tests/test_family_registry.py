@@ -110,6 +110,27 @@ MINIMAX_M3_FIXTURE = FamilyDescriptor(
 )
 
 
+# a Qwen3.8 text config (the 2.4T-class geometry); its context bound is the test's to vary
+QWEN38_TEXT = {
+    "model_type": "qwen4_exp_text",
+    "num_hidden_layers": 48, "hidden_size": 2560, "vocab_size": 248320,
+    "max_position_embeddings": 524288, "eos_token_id": 248044,
+    "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256,
+    "rope_parameters": {"partial_rotary_factor": 0.25},
+    "layer_types": ["linear_attention"] * 36 + ["full_attention"] * 12,
+    "indexer_kv_heads": 1, "indexer_head_dim": 256,
+    "indexer_n_heads": 4, "indexer_budget": 2048, "indexer_compress_ratio": 4,
+    "linear_num_value_heads": 48, "linear_num_key_heads": 16,
+    "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+    "linear_conv_kernel_dim": 4, "hc_count": 4, "hc_lowrank": 320,
+    "ple_layer_ids": [2], "ple_embed_dim": 2560,
+    "ple_conv_kernel_size": 4, "ngram_size": 3,
+    "heads_per_ngram": 8, "split_ngram_parts": 128,
+    "num_experts": 512, "moe_intermediate_size": 640,
+    "num_experts_per_tok": 10, "shared_expert_intermediate_size": 640,
+}
+
+
 class FamilyRegistryTest(unittest.TestCase):
     def test_qwen36_public_metadata_advertises_gateway_tool_support(self):
         family = next(family for family in FAMILIES if family.id == "qwen36")
@@ -336,28 +357,22 @@ class FamilyRegistryTest(unittest.TestCase):
         # int(256 * 1.001) is 256, so the derived-dimension check never sees
         # that the factor is larger than the head. The indexer dim is the
         # head dim too, or the sparse-indexer check would reject it first.
-        text = {
-            "model_type": "qwen4_exp_text",
-            "num_hidden_layers": 48, "hidden_size": 2560, "vocab_size": 248320,
-            "max_position_embeddings": 262144, "eos_token_id": 248044,
-            "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256,
-            "rope_parameters": {"partial_rotary_factor": 1.001},
-            "layer_types": ["linear_attention"] * 36 + ["full_attention"] * 12,
-            "indexer_kv_heads": 1, "indexer_head_dim": 256,
-            "indexer_n_heads": 4, "indexer_budget": 2048, "indexer_compress_ratio": 4,
-            "linear_num_value_heads": 48, "linear_num_key_heads": 16,
-            "linear_key_head_dim": 128, "linear_value_head_dim": 128,
-            "linear_conv_kernel_dim": 4, "hc_count": 4, "hc_lowrank": 320,
-            "ple_layer_ids": [2], "ple_embed_dim": 2560,
-            "ple_conv_kernel_size": 4, "ngram_size": 3,
-            "heads_per_ngram": 8, "split_ngram_parts": 128,
-            "num_experts": 512, "moe_intermediate_size": 640,
-            "num_experts_per_tok": 10, "shared_expert_intermediate_size": 640,
-        }
+        text = dict(QWEN38_TEXT, rope_parameters={"partial_rotary_factor": 1.001})
         family = _build_registry(FAMILIES)[1]["qwen4_exp_text"]
         over = type("R", (), {"descriptor": family, "family_config": text, "model_dir": "."})()
         with self.assertRaisesRegex(ValueError, "partial_rotary_factor"):
             planner_geometry(over, 32)
+
+    def test_qwen38_context_up_to_512k_within_max_position_embeddings(self):
+        text = dict(QWEN38_TEXT)
+        family = _build_registry(FAMILIES)[1]["qwen4_exp_text"]
+        self.assertEqual(family.limits.max_context, 524288)
+        R = lambda cfg: type("R", (), {"descriptor": family, "family_config": cfg, "model_dir": "."})()
+        self.assertGreater(planner_geometry(R(text), 524288).context_state_bytes, 0)
+        with self.assertRaisesRegex(ValueError, "exceeds max_position_embeddings"):
+            planner_geometry(R(dict(text, max_position_embeddings=262144)), 524288)
+        with self.assertRaisesRegex(ValueError, "native engine limits"):
+            planner_geometry(R(dict(text, max_position_embeddings=1048576)), 32)
         exact = json.loads(json.dumps(text))
         exact["rope_parameters"]["partial_rotary_factor"] = 1.0
         ok = type("R", (), {"descriptor": family, "family_config": exact, "model_dir": "."})()

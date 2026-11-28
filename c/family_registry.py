@@ -417,7 +417,7 @@ def _qwen38_geometry(config, context, _model_dir):
     vocab = _required_int(config, "vocab_size", family)
     max_positions = _required_int(config, "max_position_embeddings", family)
     eos = _required_int(config, "eos_token_id", family, 0)
-    if layers > 512 or hidden > 65536 or max_positions > 262144 or eos >= vocab:
+    if layers > 512 or hidden > 65536 or max_positions > 524288 or eos >= vocab:
         raise ValueError(f"{family}: model dimensions exceed the native engine limits")
     if context > max_positions:
         raise ValueError(f"{family}: context {context} exceeds max_position_embeddings "
@@ -1671,7 +1671,7 @@ FAMILIES = (
         resident_inventory=_qwen38_resident_inventory,
         fixed_resident_inventory=_qwen38_fixed_resident_inventory,
         config_section="text_config",
-        limits=FamilyLimits(8192, 262144, 1024, 8192, 16, 1, "Q38_MAXT"),
+        limits=FamilyLimits(8192, 524288, 1024, 8192, 16, 1, "Q38_MAXT"),
         capabilities=FamilyCapabilities(True, False, False, True, image=True),
         has_gateway_adapter=True,
         # Like Qwen3.6, direct `coli run` is intentionally not exposed until
