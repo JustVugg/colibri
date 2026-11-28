@@ -165,8 +165,8 @@ static Q38Weight w_f32(int rows,int cols,float scale){
 
 typedef struct { Model m; Layer L[2]; Q38Seq seq[2]; } Fake;
 
-static void fake_kv(float ***K,float ***V,float ***IK){
-    *K=(float**)calloc(2,sizeof(float*));*V=(float**)calloc(2,sizeof(float*));*IK=(float**)calloc(2,sizeof(float*));
+static void fake_kv(void ***K,void ***V,float ***IK){   /* float rows: an argv run keeps Q38_KV at f32 (main pins it) */
+    *K=(void**)calloc(2,sizeof(void*));*V=(void**)calloc(2,sizeof(void*));*IK=(float**)calloc(2,sizeof(float*));
     /* zeroed: the rows no step wrote are compared too */
     (*K)[0]=(float*)calloc((size_t)TKVH*TCAP*TD,sizeof(float));(*V)[0]=(float*)calloc((size_t)TKVH*TCAP*TD,sizeof(float));
     (*IK)[0]=(float*)calloc((size_t)TCAP*TID,sizeof(float));
@@ -190,7 +190,7 @@ static void fake_init(Fake *f){
     for(int q=0;q<2;q++)fake_kv(&f->seq[q].K,&f->seq[q].V,&f->seq[q].IK);
     g_rng=saved;
 }
-static void kv_free(float **K,float **V,float **IK){
+static void kv_free(void **K,void **V,float **IK){
     if(K){free(K[0]);free(K);} if(V){free(V[0]);free(V);} if(IK){free(IK[0]);free(IK);}
 }
 static void fake_free(Fake *f){
@@ -205,7 +205,7 @@ static void fake_free(Fake *f){
 static Fake g_f[NMODE];   /* [0] Q38_QSA_PK=0 (the reference), [1] =1, [2] =2 */
 
 static int same_rows(const float *a,const float *b,int64_t n){return !memcmp(a,b,(size_t)n*sizeof(float));}
-static int state_same(float **K0,float **V0,float **IK0,float **K1,float **V1,float **IK1){
+static int state_same(void **K0,void **V0,float **IK0,void **K1,void **V1,float **IK1){
     return same_rows(K0[0],K1[0],(int64_t)TKVH*TCAP*TD)&&same_rows(V0[0],V1[0],(int64_t)TKVH*TCAP*TD)&&
            same_rows(IK0[0],IK1[0],(int64_t)TCAP*TID);
 }
@@ -331,7 +331,7 @@ static int part3_bench(void){
         L[k].qn=falloc(D);L[k].kn=falloc(D);L[k].idx_qn=falloc(ID);L[k].idx_kn=falloc(ID);
         fill(L[k].qn,D,0.2f);fill(L[k].kn,D,0.2f);fill(L[k].idx_qn,ID,0.2f);fill(L[k].idx_kn,ID,0.2f);
         m[k].L=&L[k];m[k].kv_cap=CAP;
-        m[k].K=(float**)calloc(2,sizeof(float*));m[k].V=(float**)calloc(2,sizeof(float*));m[k].IK=(float**)calloc(2,sizeof(float*));
+        m[k].K=(void**)calloc(2,sizeof(void*));m[k].V=(void**)calloc(2,sizeof(void*));m[k].IK=(float**)calloc(2,sizeof(float*));
         m[k].K[0]=falloc((int64_t)KVH*CAP*D);m[k].V[0]=falloc((int64_t)KVH*CAP*D);m[k].IK[0]=falloc((int64_t)CAP*ID);
         fill(m[k].K[0],(int64_t)KVH*CTX*D,0.5f);fill(m[k].V[0],(int64_t)KVH*CTX*D,0.5f);fill(m[k].IK[0],(int64_t)CTX*ID,1.0f);
         g_rng=saved;
@@ -366,6 +366,7 @@ static int part3_bench(void){
 }
 
 int main(void){
+    g_q38_kv16=0;   /* the fixtures hold float K/V rows */
     /* the pooling helper is the old loop */
     {
         float kn[64],IK[8*64],a[64],b[64];fill(kn,64,0.3f);fill(IK,8*64,2.f);
