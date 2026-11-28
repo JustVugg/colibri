@@ -2663,7 +2663,6 @@ static int q38cc_dm_route_gu(Q38CChain *ch, Model *m, Layer *l, int i, int n, un
     int ok = cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n) && cc_route(ch->lg, NULL, ch->dm_ids, ch->dm_w, &rp) &&
              cc_copy(ch->dm_idsd, io, ch->dm_ids, io, (size_t)n * K) && cc_copy(ch->dm_wd, io, ch->dm_w, io, (size_t)n * K);
     *v = 0;
-<<<<<<< HEAD
     if (posted) *posted = 0;
     if (ok && q38cc_dm_hosted(ch, i, n)) {
         if (q38la_on() && ch->la_idsd && n <= Q38CC_DM_ROWS && i + 1 < c->layers) {   /* the next layer's routes, read with the word */
