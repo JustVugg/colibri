@@ -4795,8 +4795,15 @@ static int ink_ps_on(void) {
     }
     return g_ink_ps.on;
 }
-/* the store's budget, decided when the engine plans its RAM: a tier's host pool leaves it (ram_later) */
-static size_t ink_ps_plan(void) { ink_ps_on(); return g_ink_ps.on ? g_ink_ps.budget : 0; }
+/* the store's budget, decided when the engine plans its RAM: a tier's host pool leaves it (ram_later). None
+ * under the CUDA chain's KV_SLOTS, whose K/V is on the card alone (no host rows to keep) */
+static size_t ink_ps_plan(void) {
+#ifdef COLI_CUDA
+    if (g_ink2cc_want && g_ink_mux_slots > 1) return 0;
+#endif
+    ink_ps_on();
+    return g_ink_ps.on ? g_ink_ps.budget : 0;
+}
 /* the global layers' K and V rows, head by head */
 static int ink_ps_parts(Model *m, ColiPsPart *parts) {
     Cfg *c = &m->c; int n = 0;

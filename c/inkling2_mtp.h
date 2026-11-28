@@ -203,6 +203,7 @@ static Ink2Mtp *ink2m_load(Model *m, const char *snap) {
         if (st_numel(&m->S, (snprintf(nm, sizeof nm, "layers.%d.self_attn.q_proj.weight", i), nm)) != (int64_t)qo * D ||
             st_numel(&m->S, (snprintf(nm, sizeof nm, "layers.%d.self_attn.k_proj_ctx.weight", i), nm)) != (int64_t)kvo * D ||
             st_numel(&m->S, (snprintf(nm, sizeof nm, "layers.%d.mlp.gate_proj.weight", i), nm)) != (int64_t)mt->I * D) {
+            m->S = keep; st_destroy(&sm);
             fprintf(stderr, "inkling2 mtp: layer %d's matrices do not match mtp_config\n", i); exit(1);
         }
     }
@@ -215,9 +216,11 @@ static Ink2Mtp *ink2m_load(Model *m, const char *snap) {
     mt->hout_b = ink2m_vec(m, "markov_head.hidden_out.bias", D);
     if (st_numel(&m->S, "markov_head.rnn_proj.weight") != (int64_t)3 * mt->R * (2 * mt->R + 2 * D) ||
         st_numel(&m->S, "markov_head.markov_w1.weight") != (int64_t)c->vocab * mt->R) {
+        m->S = keep; st_destroy(&sm);
         fprintf(stderr, "inkling2 mtp: the markov head's matrices do not match mtp_config\n"); exit(1);
     }
     m->S = keep;
+    st_destroy(&sm);   /* every tensor read above: the drafter's shards closed, not left open */
     const char *ke = getenv("INK2_MTP_K");
     mt->K = ke && atoi(ke) > 0 ? atoi(ke) : 3;
     if (mt->K > mt->B - 1) mt->K = mt->B - 1;
@@ -638,7 +641,7 @@ static int ink2mc_save(Model *m, int pb, int n) {
     for (int v = 0; v < ch->NS && ok; v++) {
         const int cap = ch->cap[k0 * ch->NS + v], KV = L_KV(c, v), hd = L_HD(c, v);
         const size_t ko = ch->koff[k0 * ch->NS + v];   /* the slot's region: halves under kvh, floats else */
-        if (cap >= m->max_t) continue;
+        if (cap <= 0 || cap >= m->max_t) continue;   /* none held, or the whole context: no ring rows to keep */
         if (n * KV > VKC_DMOE_ROWS * 64) return 0;
         int nr = 0;
         for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++, nr++) {
@@ -665,7 +668,7 @@ static int ink2mc_rollback(Model *m, int t, int n, int a) {
     for (int v = 0; v < ch->NS && ok; v++) {
         const int cap = ch->cap[k0 * ch->NS + v], KV = L_KV(c, v), hd = L_HD(c, v);
         const size_t ko = ch->koff[k0 * ch->NS + v];
-        if (cap >= m->max_t) continue;
+        if (cap <= 0 || cap >= m->max_t) continue;   /* none held, or the whole context: no ring rows to keep */
         int nr = 0, k = 0;
         for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++, k++) {
             if (r <= a) continue;
