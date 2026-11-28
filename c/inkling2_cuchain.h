@@ -670,18 +670,22 @@ static int ink2cc_admit(Model *m, int need, int *held) {
 static void ink2cc_slots_report(Model *m) {
     Ink2CuChain *ch = ink_kv_card_only() ? ink2cc_setup(m) : NULL;
     if (!ch || !ch->q8_kv) return;
-    const size_t step = ink2cc_slot_bytes(&m->c, ch->NS, 67584) - ink2cc_slot_bytes(&m->c, ch->NS, 65536);
+    /* a slot's whole bytes at two sizes, not a rate: the sliding layers' rings stop growing at their
+     * window, so a short slot costs more a token than a long one */
+    const int full = ink_slot_ctx(1) + 64;   /* ink2cc_slot_fit's cap for a slot past 0 */
+    const size_t b2048 = ink2cc_slot_bytes(&m->c, ch->NS, 2048), bfull = ink2cc_slot_bytes(&m->c, ch->NS, full);
     int r[2];
     for (int k = 0; k < 2; k++) {
         r[k] = ink2cc_slot_reach(ch, m, k) - 8;
         if (r[k] > ink_slot_ctx(k)) r[k] = ink_slot_ctx(k);
         if (r[k] < 0) r[k] = 0;
     }
-    fprintf(stderr, "[CUDA] inkling2 chain: KV_SLOTS=%d keeps every slot's K/V on the card alone (packed Q8, %.1f MiB "
-                    "per 2048 tokens): with %.2f GiB free now slot 0 reaches %d of its %d tokens and another slot %d of "
-                    "its %d, each alone; a request is clamped to what its slot can reach when it arrives, a prompt past "
-                    "it refused (CONTEXT_EXCEEDED)\n",
-            ch->nslot, step / 1048576.0, ink_cuda_free_bytes() / 1073741824.0, r[0], ink_slot_ctx(0), r[1], ink_slot_ctx(1));
+    fprintf(stderr, "[CUDA] inkling2 chain: KV_SLOTS=%d keeps every slot's K/V on the card alone (packed Q8: %.1f MiB "
+                    "a slot of 2048 tokens, %.1f MiB one at its KV_SLOT_CTX of %d): with %.2f GiB free now slot 0 reaches "
+                    "%d of its %d tokens and another slot %d of its %d, each alone; a request is clamped to what its slot "
+                    "can reach when it arrives, a prompt past it refused (CONTEXT_EXCEEDED)\n",
+            ch->nslot, b2048 / 1048576.0, bfull / 1048576.0, ink_slot_ctx(1), ink2cc_free_b(ch, m) / 1073741824.0,
+            r[0], ink_slot_ctx(0), r[1], ink_slot_ctx(1));
 }
 /* the K/V mirrors at the host's layout, made again when the host's cache was */
 static int ink2cc_mirror(Ink2CuChain *ch, Model *m) {

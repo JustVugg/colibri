@@ -4988,7 +4988,8 @@ static int ink_serve_start(Model *m, Tok *T, SReq *q, int **ids_out, int *np_out
         q->max_tok = budget;
     }
 #ifdef COLI_CUDA
-    {   /* the slot's K/V grown to this request now, so no step of it finds the card full */
+    {   /* the slot's K/V grown to this request now, so no step of it finds the card full for them
+         * (the chain's scratch is not reserved here: a step that cannot grow it is refused, ink_mux_refuse) */
         int held = 0;
         if (!ink2cc_admit(m, np + q->max_tok + 8, &held)) {
             const char *bad = card_reject(np, q->max_tok, held);
