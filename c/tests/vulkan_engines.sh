@@ -5098,6 +5098,17 @@ family_mux() {
   $PY tools/make_tiny_inkling.py tiny_inkling
   $PY -c 'import sys; from pathlib import Path; sys.path.insert(0, "."); from tests.test_inkling_prefix_serve import ensure_tokenizer; ensure_tokenizer(Path("tiny_inkling"))'
   mux_engine inkling tiny_inkling
+  # Inkling-2-Mini from a GGUF (llama.cpp's layout): the fixture names its byte tokens <0x41>, which a byte-level
+  # tokenizer never reads (every prompt empty, every request "empty prompt"); one token a byte in its place
+  rm -rf ink2m_mux && mkdir ink2m_mux
+  $PY -c 'import sys; sys.path.insert(0, "tests"); from test_gguf_import import write_inkling2_mini_pair as w; w("ink2m_mux")'
+  byte_tokenizer ink2m_mux/gg 256
+  mux_engine inkling ink2m_mux/gg
+  # its dense chain's places (inkling2_chain.h, ink2c_conv_*): each conversation's state on the device, every step's
+  # rows on the chain, a decode step's bits for each row (vkc_gemm_rows 0): the frames as alone, byte for byte
+  local placed='inkling2 chain: KV_SLOTS=[0-9]*: [1-9][0-9]* decode steps of several conversations on the device'
+  MUX_EXPECT="$placed" mux_gate inkling ink2m_mux/gg 4 COLI_VULKAN=1 COLI_VK_CHAIN=1
+  MUX_LONG=3 MUX_EXPECT="$placed" mux_gate inkling ink2m_mux/gg 3 COLI_VULKAN=1 COLI_VK_CHAIN=1
   $PY tools/make_kimi_k3_tiny.py --output ./kimi_k3_tiny --force
   byte_tokenizer kimi_k3_tiny 256
   # the tier's experts compute as the CPU's with K3_IDOT=0 (float activations); with
