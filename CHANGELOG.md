@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **qwen38's CUDA chain no longer loses the card when a decode step's host share stalls behind the driver.**
+  Under WDDM with another program using the card, a recording call could block after a hybrid layer's
+  signal while the device waited for the host's word; after 30 s the chain was lost. The share now
+  goes to a thread of its own at the signal (`COLI_CUDA_CHAIN_HOST_THREAD`, on; `0` restores the old
+  path). RTX 50 with a 3D application open: two stalls in two runs before, none in five after.
 - **`coli setup` no longer promises a slow laptop CPU the speed of its RAM.** It estimated a decode on
   the CPU from the RAM's bandwidth alone, so an i7-1355U laptop (RAM as fast as a desktop's, a third of
   its compute) was offered Inkling-2-Mini at 11 tok/s where it decodes at 3. The setup now also
