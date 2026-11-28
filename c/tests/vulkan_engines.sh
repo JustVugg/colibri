@@ -2952,6 +2952,7 @@ family_glm_chain_sanitize() {
   echo "OK asan: the chain's ops"
   glm_chain_fixtures
   export OMP_NUM_THREADS=2 CAP_RAISE=0
+  local -x COLI_VK_KV16=0   # glm53's frames against the CPU's: the float32 latent, as glm-chain's (colibri does not read it)
   msan() {  # <engine> <tag> <env and argv...>
     local eng=$1 tag=$2; shift 2
     rm -f chain.usage
