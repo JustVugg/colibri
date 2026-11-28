@@ -42,6 +42,7 @@
  * beside the chain. A device lost while it holds that state: the engine rebuilds it
  * on the CPU from the prefix record and continues there (q38cc_recover).
  * COLI_CUDA_CHAIN_FAULT=n fakes the loss at the n-th frame. */
+#include "coli_kv_plan.h"   /* COLI_KV_PLAN: the places at the whole context, planned at the tier */
 #include "cuda_chain.h"
 
 #define Q38CC_HOST 0
@@ -3596,6 +3597,7 @@ static void q38cc_pd_end(Q38CChain *ch, int S, int pd, double sec) {
  * each row's attention, DeltaNet and PLE on its own place. A conversation finds a place when it opens (the whole
  * context at once, never grown) or waits for one (qwen38.c's serve_mux, as qwen36's); a place a running
  * conversation holds is never handed to another (g_q38_mux_busy). With one conversation nothing here runs. */
+static int g_q38cc_places = -1;   /* the planned places (q38cc_places_reserve), -1 unplanned */
 static size_t q38cc_conv_bytes(const Q38CChain *ch, Model *m) {
     Cfg *c = &m->c;
     const size_t kvo = (size_t)c->kv_heads * c->head_dim, cap = (size_t)m->kv_cap;
@@ -3644,6 +3646,7 @@ static int q38cc_pool_ok(const Q38CChain *ch) {
 static int q38cc_conv_new(Q38CChain *ch, Model *m) {
     Cfg *c = &m->c; const int L = c->layers;
     if (ch->conv_full || ch->nconv >= g_q38_mux_slots) return -1;
+    if (g_q38cc_places > 0 && ch->nconv >= g_q38cc_places) { ch->conv_full = 1; return -1; }   /* the plan's count */
     const size_t need = q38cc_conv_bytes(ch, m);
     size_t fr = 0, tot = 0;
     coli_cuda_mem_info(ch->dev, &fr, &tot);
@@ -3713,6 +3716,40 @@ static int q38cc_conv_get(Q38CChain *ch, Model *m, int slot, int evict) {
     v->slot = slot; v->dn_where = Q38CC_HOST; v->host_zero = 0;
     for (int i = 0; i <= m->c.layers; i++) { v->kv_valid[i] = 0; v->pk_valid[i] = 0; }
     return k;
+}
+/* KV_SLOTS > 1 with COLI_KV_PLAN: the places past the chain's own, their room kept out of the experts' budget when
+ * the tier sets it (qt_reserve_fn, from the room the trunk leaves: half of it where experts share it, all but 1 GiB
+ * without them), as qwen36's; past them a conversation waits for a place. g_q38cc_places: the planned count. */
+static Model *g_q38cc_plan_model;
+static size_t q38cc_place_bytes_est(Model *m) {   /* q38cc_conv_bytes before the chain exists: its element's guess */
+    Cfg *c = &m->c;
+    const int ctx = m->kv_cap > 0 ? m->kv_cap : m->max_t > 0 ? m->max_t : qwen38_max_ctx();
+    const size_t kvo = (size_t)c->kv_heads * c->head_dim, cap = (size_t)(ctx > 0 ? ctx : 1);
+    const size_t nb = cap / (c->idx_ratio > 0 ? c->idx_ratio : 1) + 1;
+    const size_t nr = (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim, nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
+    size_t b = 0;
+    for (int i = 0; i < c->layers; i++)
+        b += c->is_attn[i] ? 2 * kvo * cap * (q38cc_kvh() ? 2 : 4) + ((size_t)c->idx_dim * cap + (size_t)c->idx_dim * nb) * 4
+                           : (nr + nc) * 4;
+    if (c->ple_layer >= 0) b += 2 * q38cc_ple_cells(c) * 4;
+    return b;
+}
+static size_t q38cc_places_reserve(size_t room, int experts) {
+    Model *m = g_q38cc_plan_model;
+    if (!m || g_q38_mux_slots < 2 || !coli_kv_plan()) return 0;
+    const size_t per = q38cc_place_bytes_est(m), margin = (size_t)512 << 20, gib = (size_t)1 << 30;
+    const size_t avail = experts ? room / 2 : (room > gib ? room - gib : 0);
+    int p = 1;
+    while (p < g_q38_mux_slots && (size_t)p * per + margin <= avail) p++;
+    g_q38cc_places = p;
+    fprintf(stderr, "[qwen38] KV plan: %d of KV_SLOTS=%d conversations keep their whole context on the card, %.2f GiB each%s\n",
+            p, g_q38_mux_slots, per / 1073741824.0, p < g_q38_mux_slots ? "; the others wait for a place (a shorter --ctx holds more)" : "");
+    return p > 1 ? (size_t)(p - 1) * per + margin : 0;
+}
+static void q38cc_places_plan_at_tier(Model *m) {
+    if (g_q38_mux_slots < 2 || !coli_kv_plan()) return;
+    g_q38cc_plan_model = m;
+    qt_reserve_fn(q38cc_places_reserve);
 }
 /* can slot's conversation start now with its state on the card? (qwen38.c's serve_mux waits otherwise) */
 static int q38cc_mux_room(Model *m, int slot) {

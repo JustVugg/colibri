@@ -4285,12 +4285,15 @@ static int q38cc_env_on(void);
 /* the chain's own device memory (COLI_CUDA_CHAIN=1), offered as a component of its own before
  * the tier sizes the experts' budget: the chain allocates it after q38_tier_start, and the
  * experts would take that room first; 0: no chain */
+static size_t q38cc_places_reserve(size_t room,int experts);   /* qwen38_cuda_chain.h */
+static void q38cc_places_plan_at_tier(Model *m);
 static int q38_tier_offer_chain(Model *m) {
     if(!q38cc_env_on())return 0;
     size_t rb=q38cc_reserve_bytes(m);
     qt_trunk_offer("chain",0,rb);
     fprintf(stderr,"[qtier] qwen38: %.2f GiB kept for the CUDA chain (its mirrors at %d positions, its scratch and own matrices)\n",
             rb/1073741824.0,m->kv_cap>0?m->kv_cap:m->max_t>0?m->max_t:qwen38_max_ctx());
+    q38cc_places_plan_at_tier(m);   /* KV_SLOTS > 1: the places past the chain's own, out of the experts' budget */
     return 1;
 }
 #endif
