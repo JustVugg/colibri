@@ -171,6 +171,12 @@ def _engine_error(fields, message):
         else:
             limit = fields[2] if len(fields) > 2 else "the context"
             used = fields[1] if len(fields) > 1 else "?"
+        if kv.get("limit") == "device_memory" and kv.get("capacity") == "0":
+            # Inkling-2 KV_SLOTS on CUDA: the other slots' requests hold the whole card for now.
+            # Busy, not a context of 0 tokens: a 400 would send the client compacting for nothing.
+            return APIError(429, "The GPU memory for this conversation's KV cache is held by other "
+                                 "requests right now; retry when they finish.", None, "device_busy",
+                            "rate_limit_error", {"Retry-After": "5"})
         error = APIError(400,
                          f"This model's maximum context length is {limit} tokens, however your "
                          f"messages resulted in at least {used} tokens. Please shorten the "

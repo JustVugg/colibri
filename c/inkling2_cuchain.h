@@ -529,6 +529,18 @@ static int ink2cc_slot_takes(size_t bytes, int tokens, size_t free_b) {
     if (fault < 0) { const char *e = getenv("INK2_CC_SLOT_FAULT"); fault = e && *e ? atoi(e) : 0; }
     return fault > 0 ? tokens <= fault : bytes <= free_b;
 }
+/* The free memory a slot's K/V may take (ink_cuda_free_bytes). INK2_CC_SLOTS_MIB=n (tests): n MiB
+ * for every slot's K/V together, less what they hold now, as a card that n MiB fill. */
+static size_t ink2cc_free_b(Ink2CuChain *ch, Model *m) {
+    static long long mib = -1;
+    if (mib < 0) { const char *e = getenv("INK2_CC_SLOTS_MIB"); mib = e && *e ? atoll(e) : 0; }
+    if (mib <= 0) return ink_cuda_free_bytes();
+    size_t held = 0;
+    for (int k = 0; k < ch->nslot; k++)
+        if (ch->slot_kv[k]) held += ink2cc_slot_bytes(&m->c, ch->NS, ch->smax[k]);
+    const size_t budget = (size_t)mib << 20;
+    return held < budget ? budget - held : 0;
+}
 /* Allocate or grow slot k's single packed Q8 KV buffer in VRAM to `need` tokens (115.5 MiB at 2048 tokens).
  * Rounded to 2048-token steps so subagents never reallocate; preserves live prefix rows [0..kv_len) on growth. */
 static int ink2cc_slot_fit(Ink2CuChain *ch, Model *m, int k, int need) {
@@ -556,7 +568,7 @@ static int ink2cc_slot_fit(Ink2CuChain *ch, Model *m, int k, int need) {
         nvq[v] = off; off += INK2CC_ALIGN128(nrow * (size_t)hd);
         nvs[v] = off; off += INK2CC_ALIGN128(nrow * sizeof(float));
     }
-    CcBuf *nb = ink2cc_slot_takes(off, cap_alloc, ink_cuda_free_bytes()) ? cc_buf(off, CC_DEV) : NULL;
+    CcBuf *nb = ink2cc_slot_takes(off, cap_alloc, ink2cc_free_b(ch, m)) ? cc_buf(off, CC_DEV) : NULL;
     if (!nb) { free(nkq); free(nks); free(nvq); free(nvs); free(ncap); return 0; }
     if (ch->slot_kv[k]) {
         int keep = hs.kv_len > 0 && hs.kv_len <= cap_alloc ? hs.kv_len : 0;
@@ -604,7 +616,7 @@ static int ink2cc_ensure_slot(Ink2CuChain *ch, Model *m, int k) {
  * in ink2cc_slot_fit's steps (the old buffer stays until the new one is filled). */
 static int ink2cc_slot_reach(Ink2CuChain *ch, Model *m, int k) {
     const int lim = ink_slot_ctx(k) + 64;
-    const size_t free_b = ink_cuda_free_bytes();
+    const size_t free_b = ink2cc_free_b(ch, m);
     int t = ch->slot_kv[k] ? ch->smax[k] : 0;
     for (int n = t - t % 2048 + 2048; ; n += 2048) {
         if (n > lim) n = lim;
@@ -614,15 +626,35 @@ static int ink2cc_slot_reach(Ink2CuChain *ch, Model *m, int k) {
     }
     return t;
 }
+/* Slot k's reach (ink2cc_slot_reach), made `want` rows where the card has too little by giving back
+ * the K/V of idle slots past 0, the largest first: a slot keeps its K/V after its request (the next
+ * turn reuses the prefix) until another slot needs the room, and that conversation then starts
+ * over. Slot 0, the main conversation, keeps its own; a slot with a request on it is never touched. */
+static int ink2cc_slot_room(Ink2CuChain *ch, Model *m, int k, int want) {
+    int r;
+    while ((r = ink2cc_slot_reach(ch, m, k)) < want) {
+        int j = -1;
+        for (int i = 1; i < ch->nslot; i++)
+            if (i != k && ch->slot_kv[i] && ink_mux_slot_idle(i) && (j < 0 || ch->smax[i] > ch->smax[j])) j = i;
+        if (j < 0) break;
+        fprintf(stderr, "[CUDA] inkling2 chain: slot %d's K/V (%d tokens) given back for slot %d; no request on it, "
+                        "its next one reads its prompt anew\n", j, ch->smax[j], k);
+        cc_free(ch->slot_kv[j]); ch->slot_kv[j] = NULL; ch->smax[j] = 0;
+        InkSeq *q = &g_ink_mux_seq[j];   /* parked: the Model holds slot k */
+        q->kv_len = 0; q->max_t = 0; kv_prefix_clear(&q->kvp);
+    }
+    return r;
+}
 /* Admission where the K/V are the card's alone (ink_kv_card_only): the context the Model's slot
- * can serve now, at most `ctx` -- its K/V's reach less kv_alloc's 8 rows -- so a request is
- * clamped or refused before it steps; and that K/V grown to the request's `need` rows before it
- * is accepted (0: the card refused them, *held the context the slot keeps). */
-static int ink2cc_admit_ctx(Model *m, int ctx) {
+ * can serve now, at most `ctx` -- its K/V's reach less kv_alloc's 8 rows, idle slots' K/V given
+ * back for the request's `want` tokens -- so a request is clamped or refused before it steps; and
+ * that K/V grown to the request's `need` rows before it is accepted (0: the card refused them,
+ * *held the context the slot keeps). */
+static int ink2cc_admit_ctx(Model *m, int ctx, int want) {
     if (!ink_kv_card_only()) return ctx;
     Ink2CuChain *ch = ink2cc_setup(m);
     if (!ch || ch->failed || !ch->q8_kv) return 0;
-    const int r = ink2cc_slot_reach(ch, m, ink2cc_cur()) - 8;
+    const int r = ink2cc_slot_room(ch, m, ink2cc_cur(), (want < ctx ? want : ctx) + 8) - 8;
     return r < 0 ? 0 : r < ctx ? r : ctx;
 }
 static int ink2cc_admit(Model *m, int need, int *held) {

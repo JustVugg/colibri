@@ -237,6 +237,7 @@ typedef struct { InkSeq *seq; int pos; } InkRow;
 static int g_ink_mux_slots = 1;   /* KV_SLOTS: the conversations a serve decodes at once */
 static InkSeq *g_ink_mux_seq;     /* [slots]: the conversations the Model does not hold */
 static int g_ink_mux_cur;         /* the slot the Model holds, -1 when every one is parked */
+static int ink_mux_slot_idle(int k);   /* no request on slot k now (serve_mux) */
 /* KV_SLOTS on the CUDA chain: every slot's K/V is the card's alone, packed Q8 (kv_alloc gives the
  * host none). A step the chain declines has no CPU step to fall to there: step_mm returns NULL
  * and sets g_ink_step_refused, serve_mux ends the request with an ERROR (ink_mux_refuse). */
@@ -4970,7 +4971,8 @@ static int ink_serve_start(Model *m, Tok *T, SReq *q, int **ids_out, int *np_out
     if (np <= 0) { coli_serve_write_error(stdout,q->id,"empty prompt"); free(ids); return 0; }
     int ctx_max = ink_cur_ctx();   /* KV_SLOTS: this slot's (KV_SLOT_CTX past slot 0) */
 #ifdef COLI_CUDA
-    ctx_max = ink2cc_admit_ctx(m, ctx_max);   /* its K/V on the card alone: what the card can hold of it now */
+    /* its K/V on the card alone: what the card can hold of it now, idle slots' K/V given back for it */
+    ctx_max = ink2cc_admit_ctx(m, ctx_max, q->max_tok > ctx_max - np ? ctx_max : np + q->max_tok);
 #endif
     int budget = coli_serve_budget(np, q->max_tok, ctx_max, q->logprobs > 0);
     if (budget < 0) {
@@ -5406,6 +5408,9 @@ typedef struct {
     InkReqClock clk;
 } InkMuxReq;
 
+static InkMuxReq *g_ink_mux_rq;   /* serve_mux's requests, one a slot */
+static int ink_mux_slot_idle(int k) { return g_ink_mux_rq && !g_ink_mux_rq[k].active; }
+
 static void ink_mux_bind(Model *m, int slot) {
     if (g_ink_mux_cur == slot) return;
     if (g_ink_mux_cur >= 0) ink_seq_swap(m, &g_ink_mux_seq[g_ink_mux_cur]);
@@ -5592,6 +5597,7 @@ static void serve_mux(Model *m, Tok *T) {
     int *tok = malloc((size_t)n * sizeof(int)), *who = malloc((size_t)n * sizeof(int));
     float *x_buf = falloc((int64_t)n * D);
     if (!rq || !rows || !tok || !who || !x_buf) { fprintf(stderr, "[serve] out of memory\n"); exit(1); }
+    g_ink_mux_rq = rq;
     float rep = ink_rep_pen(m);
     unsigned long long steps = 0, nrows = 0, mtp_steps = 0;
     int rr_read = 0;
@@ -5724,6 +5730,7 @@ static void serve_mux(Model *m, Tok *T) {
             n, steps, nrows, steps ? (double)nrows / (double)steps : 0.0, mtp_steps);
     free(x_buf);
     ink_mux_bind(m, 0);
+    g_ink_mux_rq = NULL;
     free(rq); free(rows); free(tok); free(who);
 }
 
