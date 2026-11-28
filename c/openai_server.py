@@ -6857,6 +6857,9 @@ DEFAULT_QWEN36_CHAT_STOP_SEQUENCES = ("<|im_end|>", "<|im_start|>")
 # atexit teardown writes HEAT_FILE). EOF is only observed between turns,
 # so an in-flight generation delays exit; override for impatient scripts.
 _ENGINE_DRAIN_S = float(os.environ.get("COLI_ENGINE_DRAIN_S", "30"))
+# How long abort_stalled waits per try for the engine's stdout to close once the
+# process is killed: the OMP re-exec holds it until the job is closed.
+_ENGINE_REAP_S = 5.0
 
 
 def parse_stop_sequences(body):
@@ -8161,8 +8164,17 @@ def _win_kill_on_close_job(pid):
         PROCESS_SET_QUOTA, PROCESS_TERMINATE = 0x0100, 0x0001
 
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # argtypes too: without them a 64-bit HANDLE argument is passed as a C int
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
         k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         k32.OpenProcess.restype = wintypes.HANDLE
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
         job = k32.CreateJobObjectW(None, None)
         if not job:
             return None
@@ -8181,6 +8193,21 @@ def _win_kill_on_close_job(pid):
         return job
     except Exception:
         return None   # never let process bookkeeping break starting the engine
+
+
+def _release_engine_job(engine):
+    """Close this engine's Windows job handle once. Every engine start creates one, so a
+    handle left open leaked one per restart and kept KILL_ON_JOB_CLOSE from firing."""
+    job = getattr(engine, "_win_job", None)
+    if sys.platform != "win32" or not isinstance(job, int) or job <= 0:
+        return
+    import ctypes
+    from ctypes import wintypes
+    close = ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    if close(job):
+        engine._win_job = None
 
 
 def _write_all(stream, data, frame):
@@ -8521,6 +8548,7 @@ class Engine:
         try:
             read_engine_turn(self.process.stdout, READY, keep, self.caps)
         except RuntimeError as error:
+            _release_engine_job(self)
             failure = parse_load_fail(bytes(boot))
             if failure is not None:
                 raise EngineLoadError(*failure) from None
@@ -8560,7 +8588,9 @@ class Engine:
     def alive(self):
         """The process runs and its output is still read: after the dispatcher stops, every
         request fails, so an engine whose process outlived its reader counts as gone too."""
-        return not self.closed and self.dispatcher_error is None and self.process.poll() is None
+        # The OMP re-exec may leave a child owning stdout after its launcher exits: the
+        # reader sees EOF only when the last engine process actually dies.
+        return not self.closed and self.dispatcher_error is None and self.dispatcher.is_alive()
 
     def stalled_reason(self):
         """A request with no frame for stall_timeout (decode_stall_timeout once it is
@@ -8587,7 +8617,9 @@ class Engine:
         return None
 
     def abort_stalled(self, reason):
-        """Do not admit work on a replacement until the old process is reaped."""
+        """Do not admit work on a replacement until the old process is reaped. That includes
+        its stdout: the OMP re-exec outlives the launcher (see `alive`), so the job holding
+        it is closed and the reader has to reach EOF before this says yes."""
         with self.pending_lock:
             self.closed = True
         if self.process.poll() is None:
@@ -8599,6 +8631,11 @@ class Engine:
         if self.process.poll() is None:
             return False
         self._fail_pending(RuntimeError(reason))
+        _release_engine_job(self)
+        if self.dispatcher is not threading.current_thread():
+            self.dispatcher.join(timeout=_ENGINE_REAP_S)
+            if self.dispatcher.is_alive():
+                return False
         return True
 
     @staticmethod
@@ -9369,6 +9406,7 @@ class Engine:
                         self.process.wait(timeout=5)
                     except subprocess.TimeoutExpired:
                         pass
+        _release_engine_job(self)
         if self.dispatcher is not threading.current_thread():
             self.dispatcher.join(timeout=5)
 
@@ -12136,6 +12174,14 @@ def keep_engine(server, start, stopping, watch=ENGINE_WATCH_S, delays=ENGINE_RES
             dead.close()          # reaps the process and fails what it still held
         except Exception as error:
             print(f"[gateway] closing the dead engine: {error}", file=sys.stderr)
+        _release_engine_job(dead)
+        # Drain admitted calls before replacing the process: their finally blocks
+        # return slot leases and may still publish pins from the old KV.
+        with server.scheduler.condition:
+            while server.scheduler.active:
+                if stopping.is_set():
+                    return
+                server.scheduler.condition.wait(0.05)
         # what /v1/systemone photographed lived in the dead engine's KV
         server.pinned_prefixes.clear()
         delay, ceiling = delays
@@ -12161,6 +12207,7 @@ def keep_engine(server, start, stopping, watch=ENGINE_WATCH_S, delays=ENGINE_RES
                 server.max_tokens = getattr(server.engine, "max_tokens", None) or server.max_tokens
         if fresh is not None:     # the server stopped while it loaded
             fresh.close()
+            _release_engine_job(fresh)
             return
         server.scheduler.resume()
         print(f"[gateway] the engine is running again (restart {server.engine_restarts})",
@@ -12309,6 +12356,7 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
         # the engine running now: keep_engine may have replaced the first one
         for running in {id(e): e for e in (server.engine, runtime) if e is not None}.values():
             running.close()
+            _release_engine_job(running)   # the image engine keeps its job here too
 
 
 def main():

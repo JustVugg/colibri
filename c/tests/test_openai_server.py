@@ -3562,6 +3562,63 @@ class EngineRestartTest(unittest.TestCase):
             process.kill()
             engine.close()
 
+    def test_stalled_engine_is_reaped_only_when_its_stdout_closes(self):
+        """The OMP re-exec outlives the launcher process and keeps the pipe: until the
+        reader sees EOF the old engine still holds its RAM and VRAM, so no replacement."""
+        process = FakeProcess(lambda process, frame: None)
+        with patch("openai_server.subprocess.Popen", return_value=process):
+            engine = Engine("olmoe", "model")
+
+        def launcher_only():
+            process.returncode = 0          # the launcher is gone, its child is not
+        try:
+            with patch.object(process, "kill", side_effect=launcher_only), \
+                 patch("openai_server._ENGINE_REAP_S", 0.05):
+                self.assertFalse(engine.abort_stalled("stalled"))
+                self.assertTrue(engine.dispatcher.is_alive())
+                process.stdout.close()      # the job closed: the child dies, EOF
+                self.assertTrue(engine.abort_stalled("stalled"))
+            self.assertFalse(engine.dispatcher.is_alive())
+        finally:
+            process.stdout.close()
+            engine.close()
+
+    def test_engine_alive_follows_the_reader_not_the_launcher(self):
+        process = FakeProcess(lambda process, frame: None)
+        with patch("openai_server.subprocess.Popen", return_value=process):
+            engine = Engine("olmoe", "model")
+        try:
+            process.returncode = 0          # the launcher exited, its re-exec still writes
+            self.assertTrue(engine.alive)
+            process.stdout.close()
+            engine.dispatcher.join(timeout=2)
+            self.assertFalse(engine.alive)
+        finally:
+            engine.close()
+
+    def test_restart_waits_for_admitted_calls_before_the_swap(self):
+        dead = _DeadableEngine("old")
+        server = self._server(dead)
+        fresh = _DeadableEngine("replacement")
+        stopping = threading.Event()
+        lease = server.scheduler.admit()
+        lease.__enter__()                   # a call admitted on the old engine
+        dead.alive = False
+        watcher = threading.Thread(target=openai_server.keep_engine,
+            args=(server, lambda: fresh, stopping, 0.01, (0.01, 0.02), 0.01), daemon=True)
+        watcher.start()
+        try:
+            time.sleep(0.2)
+            self.assertIs(server.engine, dead)   # its finally has not run yet
+            lease.__exit__(None, None, None)
+            deadline = time.monotonic() + 2
+            while server.engine is not fresh and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIs(server.engine, fresh)
+        finally:
+            stopping.set()
+            watcher.join(timeout=2)
+
     def test_stall_timeout_counts_from_the_requests_last_frame(self):
         process = FakeProcess(lambda process, frame: None)
         env = dict(os.environ, COLI_ENGINE_STALL_TIMEOUT="60")
