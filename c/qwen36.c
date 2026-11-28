@@ -9821,11 +9821,11 @@ static void q36_pes_commit(Model *m) {
 
 /* the snapshot's state into the Model, its n positions the record; the devices' rows past them
  * are the abandoned turn's (the chains' watermarks come down to n) */
-static void q36_pes_put(Model *m, int n) {
-    q36_pin_state_put(m, g_q36_pes.st);
+static void q36_snap_put(Model *m, const int *ids, const Q36PinState *st, int n) {
+    q36_pin_state_put(m, st);
     m->kv_len = n;
     kv_prefix_clear(&m->kvp);
-    kv_prefix_record(&m->kvp, g_q36_pes.ids, 0, n);
+    kv_prefix_record(&m->kvp, ids, 0, n);
 #ifdef COLI_VULKAN
     q36c_rollback(m, -1, n);
 #endif
@@ -9845,7 +9845,7 @@ static int q36_pes_restore(Model *m, const int *ids, int np, const float **logit
         memcmp(g_q36_pes.ids, ids, (size_t)n * sizeof(int)) != 0) return 0;
     if (!kv_prefix_holds(&m->kvp, g_q36_pes.ids, n) ||
         !q36_ring_holds(m->ring_pos, m->kv_ring, n - m->c.window + 1, n)) { g_q36_pes.len = 0; return 0; }
-    q36_pes_put(m, n);
+    q36_snap_put(m, g_q36_pes.ids, g_q36_pes.st, n);
     if (n == np) *logit = g_q36_pes.logit;
     return n;
 }
@@ -9863,10 +9863,81 @@ static int q36_pes_after_abort(Model *m, int pos_base, int S) {
     if (m->ring_pos && m->kv_ring)
         for (int t = pos_base; t < pos_base + S && t < pos_base + m->kv_ring; t++) m->ring_pos[t % m->kv_ring] = -1;
     if (!q36_ring_holds(m->ring_pos, m->kv_ring, n - m->c.window + 1, n)) return 0;
-    q36_pes_put(m, n);
+    q36_snap_put(m, g_q36_pes.ids, g_q36_pes.st, n);
     if (getenv("COLI_PREFIX_LOG"))
         fprintf(stderr, "[PREFIX] the read stopped at %d: back to the prompt-end snapshot, %d tokens\n", pos_base, n);
     return 1;
+}
+
+/* The turn snapshot: the DeltaNet state where a user turn's reply opens (the prompt's last
+ * <|im_start|>), taken while that turn's first prompt is read. Qwen3.6's template drops a past
+ * reply's <think> block once the next user message comes, so the conversation the next user turn
+ * resends leaves the held state right after that reply's `<|im_start|>assistant\n`, before every
+ * prompt-end snapshot of the turn's tool rounds: an agent session read its whole conversation
+ * again on every user turn (20-38k tokens a turn on a 35B model). The K/V rows stay where they are,
+ * as the prompt-end snapshot's do, and kv_prefix_holds says whether they still stand. The tool
+ * rounds keep it: only a prompt whose last message is a user's own (not a <tool_response>), or
+ * one it no longer begins, takes a new one. COLI_TURN_SNAPSHOT=0 (or COLI_PROMPT_SNAPSHOT=0,
+ * COLI_KV_PREFIX=0) turns it off. */
+static struct { int *ids; int len, cap; Q36PinState *st; } g_q36_tts;
+
+static int q36_tts_on(const Model *m) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_TURN_SNAPSHOT"); on = !(e && *e == '0'); }
+    return on && q36_pes_on() && !QWEN_GRAPH(m);
+}
+
+/* Where a read of ids[from, np) keeps the turn snapshot: the last opener `turn`, or -1 */
+static int q36_tts_cut(const Model *m, const int *ids, int np, int from, int turn) {
+    if (turn < 0 || !q36_tts_on(m) || m->kvp.tainted || g_q36_park.on) return -1;
+    int t = np - 1;
+    while (t > 0 && ids[t] != turn) t--;
+    if (t <= from) return -1;
+    const int n = g_q36_tts.len;
+    if (n > 0 && n < np && !memcmp(g_q36_tts.ids, ids, (size_t)n * sizeof(int))) {
+        /* the one held begins this prompt: a new one only where a user's own message comes before */
+        int u = t - 1;
+        while (u > 0 && ids[u] != turn) u--;
+        if (ids[u] != turn) return -1;
+        unsigned char txt[512]; int k = 0;
+        for (int i = u + 1; i < t && k < 32; i++) { int bn = 0; decode_id_to_bytes(ids[i], txt + k, &bn); k += bn; }
+        static const char tool[] = "user\n<tool_response>";
+        if (k < 5 || memcmp(txt, "user\n", 5) || (k >= (int)sizeof tool - 1 && !memcmp(txt, tool, sizeof tool - 1))) return -1;
+    }
+    return t;
+}
+
+/* After a read up to t: the state there, with its ids */
+static void q36_tts_save(Model *m, const int *ids, int t) {
+    if (m->kv_len != t) return;
+    const double t0 = now_s();
+    g_q36_tts.len = 0;
+    if (g_q36_tts.cap < t) {
+        int *grown = (int *)realloc(g_q36_tts.ids, (size_t)t * sizeof(int));
+        if (!grown) return;
+        g_q36_tts.ids = grown; g_q36_tts.cap = t;
+    }
+    if (!(g_q36_tts.st = q36_pin_state_save(m, g_q36_tts.st))) return;
+    memcpy(g_q36_tts.ids, ids, (size_t)t * sizeof(int));
+    g_q36_tts.len = t;
+    if (getenv("COLI_PREFIX_LOG")) {
+        fprintf(stderr, "[PREFIX] turn snapshot at %d tokens, %.1f ms\n", t, (now_s() - t0) * 1e3);
+        fflush(stderr);
+    }
+}
+
+/* The turn snapshot back when it begins this prompt and its rows still stand: its length, or 0 */
+static int q36_tts_restore(Model *m, const int *ids, int np) {
+    const int n = g_q36_tts.len;
+    if (!q36_tts_on(m) || n < 1 || n >= np || !g_q36_tts.st ||
+        memcmp(g_q36_tts.ids, ids, (size_t)n * sizeof(int)) != 0) return 0;
+    if (!kv_prefix_holds(&m->kvp, g_q36_tts.ids, n) ||
+        !q36_ring_holds(m->ring_pos, m->kv_ring, n - m->c.window + 1, n)) {
+        if (!g_q36_park.on) g_q36_tts.len = 0;   /* a parked conversation brings its rows back */
+        return 0;
+    }
+    q36_snap_put(m, g_q36_tts.ids, g_q36_tts.st, n);
+    return n;
 }
 
 /* Allocate (once) or reuse the KV cache across requests. Grows only when a
@@ -10903,14 +10974,12 @@ static int serve_eos_ids(int *ids, int cap){
     return n;
 }
 
-#ifdef QWEN36_METAL_GRAPH
 /* The token that opens a turn of the chat template, -1 without one. */
 static int serve_turn_id(void){
     for(int k=0;k<g_nspecial;k++)
         if(!strcmp(g_sp_str[k],"<|im_start|>")) return g_sp_id[k];
     return -1;
 }
-#endif
 
 /* Un CANCEL per la richiesta in corso, visto SENZA bloccare (#1332).
  *
@@ -11291,6 +11360,11 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
             fprintf(stderr, "[PREFIX] resuming from the prompt-end snapshot: %d of %d prompt tokens\n", reuse, np);
             fflush(stderr);
         }
+        /* a new user turn: the last one's reply resent without its <think> block */
+        if (!reuse && (reuse = q36_tts_restore(m, ids, np)) && getenv("COLI_PREFIX_LOG")) {
+            fprintf(stderr, "[PREFIX] resuming from the turn snapshot: %d of %d prompt tokens\n", reuse, np);
+            fflush(stderr);
+        }
     }
     /* the prompt the store holds further than the slot does: another conversation's on the same
      * system prompt, or this one's before another took the slot (q36_ps_take) */
@@ -11388,6 +11462,16 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
             free(step_ex_control(m, ids + at, marks[k] - at, at, 1, interruptible ? &control : NULL));
             prefill_control = control.result;
             if (!prefill_control) { q36_ps_save(m, ids, marks[k], 1); at = marks[k]; }
+        }
+        /* and where the reply opens, the state the next user turn starts from (q36_tts_cut);
+         * the marks never pass it */
+        const int cut = q->logprobs == 0 && !q->pin && !q36_attention_only(m) ? q36_tts_cut(m, ids, np, reuse, serve_turn_id()) : -1;
+        if (!prefill_control && cut >= at) {
+            if (cut > at) {
+                free(step_ex_control(m, ids + at, cut - at, at, 1, interruptible ? &control : NULL));
+                prefill_control = control.result;
+            }
+            if (!prefill_control) { q36_tts_save(m, ids, cut); at = cut; }
         }
         if (!prefill_control) {
             lo = step_ex_control(m, ids + at, np - at, at, 1,
