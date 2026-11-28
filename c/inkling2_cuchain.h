@@ -99,6 +99,18 @@ static void ink2cc_fatal(const char *what) {
     fprintf(stderr, "[CUDA] inkling2 chain: %s -- stopping (COLI_CUDA_CHAIN=0 keeps the state on the CPU)\n", what);
     exit(1);
 }
+/* Why the chain declined its last step. With KV_SLOTS>1 the K/V are the card's alone
+ * (ink_kv_card_only), so the engine has no CPU step to fall to and ends the request with it. */
+static const char *g_ink2cc_why = "the chain declined the step";
+/* INK2_CC_STEP_FAULT=n (tests, KV_SLOTS>1): the n-th step asked of the chain (a prompt chunk or
+ * a multiplexed decode step) is declined, as a card with no memory left declines it. */
+static int ink2cc_step_fault(void) {
+    static long fault = -1, asked;
+    if (fault < 0) { const char *e = getenv("INK2_CC_STEP_FAULT"); fault = e && *e ? atol(e) : 0; }
+    if (fault <= 0 || ++asked != fault) return 0;
+    g_ink2cc_why = "INK2_CC_STEP_FAULT";
+    return 1;
+}
 static int ink2cc_maxb(const Cfg *c) {
     int blk = c->res_block > 0 ? c->res_block : 1;
     return (c->n_layers + blk - 1) / blk;
@@ -497,12 +509,31 @@ static Ink2ccHost ink2cc_host(Model *m, int k) {
     InkSeq *q = &g_ink_mux_seq[k];
     return (Ink2ccHost){q->K, q->V, q->cs, q->max_t, q->kv_len};
 }
-/* Lazily allocate or grow slot k's single packed Q8 KV buffer in VRAM (115.5 MiB at 2048 tokens).
+/* The bytes of a slot's packed Q8 K/V at `tokens` tokens (ink2cc_slot_fit's layout). */
+static size_t ink2cc_slot_bytes(const Cfg *c, int NS, int tokens) {
+    size_t b = 0;
+    for (int v = 0; v < NS; v++) {
+        const size_t nrow = (size_t)L_KV(c, v) * kv_ring_rows(c, v, tokens);
+        b += 2 * (INK2CC_ALIGN128(nrow * (size_t)L_HD(c, v)) + INK2CC_ALIGN128(nrow * sizeof(float)));
+    }
+    return b;
+}
+/* Whether the card takes `bytes` more for a slot's K/V of `tokens` tokens: its free memory `free_b`
+ * (ink_cuda_free_bytes). On Windows a cudaMalloc past the card's memory spills into shared system
+ * memory instead of failing, so the count is what stops a slot there; and the driver counts this
+ * process's own allocations only (measured: another program's 29.8 GiB left the figure where it
+ * was), so the bound is on what the engine itself takes -- its experts, the chain, the slots.
+ * INK2_CC_SLOT_FAULT=n (tests): no slot past n tokens, as a full card. */
+static int ink2cc_slot_takes(size_t bytes, int tokens, size_t free_b) {
+    static int fault = -1;
+    if (fault < 0) { const char *e = getenv("INK2_CC_SLOT_FAULT"); fault = e && *e ? atoi(e) : 0; }
+    return fault > 0 ? tokens <= fault : bytes <= free_b;
+}
+/* Allocate or grow slot k's single packed Q8 KV buffer in VRAM to `need` tokens (115.5 MiB at 2048 tokens).
  * Rounded to 2048-token steps so subagents never reallocate; preserves live prefix rows [0..kv_len) on growth. */
-static int ink2cc_ensure_slot(Ink2CuChain *ch, Model *m, int k) {
+static int ink2cc_slot_fit(Ink2CuChain *ch, Model *m, int k, int need) {
     Cfg *c = &m->c;
     Ink2ccHost hs = ink2cc_host(m, k);
-    int need = hs.max_t;
     if (need < 1) need = 1;
     if (ch->slot_kv[k] && need <= ch->smax[k]) return 1;
     int step = 2048;
@@ -525,7 +556,7 @@ static int ink2cc_ensure_slot(Ink2CuChain *ch, Model *m, int k) {
         nvq[v] = off; off += INK2CC_ALIGN128(nrow * (size_t)hd);
         nvs[v] = off; off += INK2CC_ALIGN128(nrow * sizeof(float));
     }
-    CcBuf *nb = cc_buf(off, CC_DEV);
+    CcBuf *nb = ink2cc_slot_takes(off, cap_alloc, ink_cuda_free_bytes()) ? cc_buf(off, CC_DEV) : NULL;
     if (!nb) { free(nkq); free(nks); free(nvq); free(nvs); free(ncap); return 0; }
     if (ch->slot_kv[k]) {
         int keep = hs.kv_len > 0 && hs.kv_len <= cap_alloc ? hs.kv_len : 0;
@@ -564,6 +595,61 @@ static int ink2cc_ensure_slot(Ink2CuChain *ch, Model *m, int k) {
     }
     free(nkq); free(nks); free(nvq); free(nvs); free(ncap);
     return 1;
+}
+/* slot k's K/V at its conversation's rows (kv_alloc's max_t): there already once its request was admitted */
+static int ink2cc_ensure_slot(Ink2CuChain *ch, Model *m, int k) {
+    return ink2cc_slot_fit(ch, m, k, ink2cc_host(m, k).max_t);
+}
+/* The tokens slot k's K/V can reach on the card now: what it holds, or what the free memory takes
+ * in ink2cc_slot_fit's steps (the old buffer stays until the new one is filled). */
+static int ink2cc_slot_reach(Ink2CuChain *ch, Model *m, int k) {
+    const int lim = ink_slot_ctx(k) + 64;
+    const size_t free_b = ink_cuda_free_bytes();
+    int t = ch->slot_kv[k] ? ch->smax[k] : 0;
+    for (int n = t - t % 2048 + 2048; ; n += 2048) {
+        if (n > lim) n = lim;
+        if (n <= t || !ink2cc_slot_takes(ink2cc_slot_bytes(&m->c, ch->NS, n), n, free_b)) break;
+        t = n;
+        if (n == lim) break;
+    }
+    return t;
+}
+/* Admission where the K/V are the card's alone (ink_kv_card_only): the context the Model's slot
+ * can serve now, at most `ctx` -- its K/V's reach less kv_alloc's 8 rows -- so a request is
+ * clamped or refused before it steps; and that K/V grown to the request's `need` rows before it
+ * is accepted (0: the card refused them, *held the context the slot keeps). */
+static int ink2cc_admit_ctx(Model *m, int ctx) {
+    if (!ink_kv_card_only()) return ctx;
+    Ink2CuChain *ch = ink2cc_setup(m);
+    if (!ch || ch->failed || !ch->q8_kv) return 0;
+    const int r = ink2cc_slot_reach(ch, m, ink2cc_cur()) - 8;
+    return r < 0 ? 0 : r < ctx ? r : ctx;
+}
+static int ink2cc_admit(Model *m, int need, int *held) {
+    if (!ink_kv_card_only()) return 1;
+    Ink2CuChain *ch = ink2cc_setup(m);
+    const int k = ink2cc_cur();
+    if (ch && !ch->failed && ch->q8_kv && ink2cc_slot_fit(ch, m, k, need > m->max_t ? need : m->max_t)) return 1;
+    *held = ch && ch->slot_kv[k] && ch->smax[k] > 8 ? ch->smax[k] - 8 : 0;
+    return 0;
+}
+/* KV_SLOTS on the chain, said once as the serve starts: CTX_MAX and KV_SLOT_CTX only bound a
+ * slot, the card's free memory decides how far its K/V goes. */
+static void ink2cc_slots_report(Model *m) {
+    Ink2CuChain *ch = ink_kv_card_only() ? ink2cc_setup(m) : NULL;
+    if (!ch || !ch->q8_kv) return;
+    const size_t step = ink2cc_slot_bytes(&m->c, ch->NS, 67584) - ink2cc_slot_bytes(&m->c, ch->NS, 65536);
+    int r[2];
+    for (int k = 0; k < 2; k++) {
+        r[k] = ink2cc_slot_reach(ch, m, k) - 8;
+        if (r[k] > ink_slot_ctx(k)) r[k] = ink_slot_ctx(k);
+        if (r[k] < 0) r[k] = 0;
+    }
+    fprintf(stderr, "[CUDA] inkling2 chain: KV_SLOTS=%d keeps every slot's K/V on the card alone (packed Q8, %.1f MiB "
+                    "per 2048 tokens): with %.2f GiB free now slot 0 reaches %d of its %d tokens and another slot %d of "
+                    "its %d, each alone; a request is clamped to what its slot can reach when it arrives, a prompt past "
+                    "it refused (CONTEXT_EXCEEDED)\n",
+            ch->nslot, step / 1048576.0, ink_cuda_free_bytes() / 1073741824.0, r[0], ink_slot_ctx(0), r[1], ink_slot_ctx(1));
 }
 /* the K/V mirrors at the host's layout, made again when the host's cache was */
 static int ink2cc_mirror(Ink2CuChain *ch, Model *m) {
@@ -1310,6 +1396,7 @@ static int ink2cc_forward_ex(Model *m, float *xh, int S, int pos_base, int want_
     if (g_cu_chain == 2 && S <= 2) { ink2cc_sync_cs(m); return 0; }   /* prompts only: decode on the CPU */
     if (m->mux_rows) { ink2cc_sync_cs(m); return 0; }
     Ink2CuChain *ch = ink2cc_setup(m);
+    g_ink2cc_why = "the chain declined the step";
     if (!ch || ch->failed) { ink2cc_sync_cs(m); return 0; }
     Cfg *c = &m->c; int D = c->hidden, L = c->n_layers, blkn = c->res_block > 0 ? c->res_block : 1;
     int mirror_ok = ink2cc_mirror(ch, m);
@@ -1330,6 +1417,10 @@ static int ink2cc_forward_ex(Model *m, float *xh, int S, int pos_base, int want_
     }
     if (!scr_ok) {
         ink2cc_sync_cs(m);
+        if (ch->q8_kv) {   /* no per-matrix path without host K/V: this request ends, the other slots' K/V stay */
+            g_ink2cc_why = "the device refused the memory for the prompt's rows or the slot's K/V";
+            return 0;
+        }
         fprintf(stderr, "[CUDA] inkling2 chain: device memory for %d rows refused; per-matrix path\n", rows);
         ink2cc_free_own(m, ch);
         ch->failed = 1;
@@ -1636,6 +1727,7 @@ static int ink2cc_mux_full_run(Ink2CuChain *ch, Model *m, int S, int nc_cap, int
 static int ink2cc_forward_mux(Model *m, float *xh, int S, int *greedy_toks, const float **logits_out) {
     if (!g_cu_chain || g_cu_chain == 2 || !m->mux_rows || S < 1) return 0;
     Ink2CuChain *ch = ink2cc_setup(m);
+    g_ink2cc_why = "the chain declined the step";
     if (!ch || ch->failed || !ch->q8_kv || S > ch->nslot) return 0;
     Cfg *c = &m->c;
     const int D = c->hidden, L = c->n_layers, V = c->unpad_vocab;
@@ -1648,12 +1740,18 @@ static int ink2cc_forward_mux(Model *m, float *xh, int S, int *greedy_toks, cons
         if (rk[s] < 0 || rk[s] >= ch->nslot || rp[s] >= mr[s].seq->max_t) return 0;
         if (rp[s] > max_pos) max_pos = rp[s];
     }
+    g_ink2cc_why = "the device refused the memory for the step";
     for (int s = 0; s < S; s++)
         if (!ink2cc_ensure_slot(ch, m, rk[s])) return 0;
     if (!ink2cc_scratch(ch, m, S)) return 0;
     const int dmoe = ink2cc_dmoe(ch, m, S);
-    if (!dmoe) return 0;
-    for (int li = 0; li < L; li++) if (!ch->dm_on[li]) return 0;
+    int dm_all = dmoe;
+    for (int li = 0; li < L && dm_all; li++) dm_all = ch->dm_on[li];
+    if (!dm_all) {
+        g_ink2cc_why = "a multiplexed step needs every layer's routed experts in the frame: all of them on the device "
+                       "(the tier's budget), no TOPP, ROUTE_TRACE or COLI_CUDA_CHAIN_MOE=0";
+        return 0;
+    }
     const int want_greedy = greedy_toks != NULL && cc_pick_rows_ready() && !getenv("COLI_LOGIT_DUMP");
     if (!cc_reserve(&ch->fin, (size_t)S * D * sizeof(float), CC_DEV) ||
         !cc_reserve(&ch->out_dev, (size_t)S * V * sizeof(float), CC_DEV)) return 0;
@@ -1900,7 +1998,7 @@ static void ink2cc_start(Model *m) {
     g_cu_chain = 0;
     if (!m->c.v2 || !g_cuda || !g_ink2cc_want) return;
     const char *e = getenv("COLI_CUDA_CHAIN");
-    if (g_ink_mux_slots > 1 && !cc_ink2_mux_ready()) {
+    if (g_ink_mux_slots > 1 && !(cc_ink2_mux_ready() && cc_dev_addr_ready())) {
         fprintf(stderr, "[CUDA] inkling2: KV_SLOTS=%d: the CUDA backend has no multi-slot mux ops (an older DLL); dense chain off\n",
                 g_ink_mux_slots);
         return;
@@ -1917,7 +2015,17 @@ static void ink2cc_start(Model *m) {
         return;
     }
     g_cu_chain = e && *e == '2' ? 2 : 1;
+    if (g_cu_chain == 2 && g_ink_mux_slots > 1) {   /* the slots' K/V are the card's alone: no CPU decode to hand the state to */
+        fprintf(stderr, "[CUDA] inkling2: COLI_CUDA_CHAIN=2 (prompts only) does not go with KV_SLOTS=%d, whose K/V stay on the "
+                        "card: the chain decodes too\n", g_ink_mux_slots);
+        g_cu_chain = 1;
+    }
     atexit(cc_shutdown);
     fprintf(stderr, "[CUDA] inkling2: dense chain on%s%s (COLI_CUDA_CHAIN%s)\n", g_cu_chain == 2 ? " for prompts" : "",
             g_ink_mux_slots > 1 ? ", KV_SLOTS batched Q8 KV" : "", e && *e ? "" : " unset: Inkling-2-Mini's default");
+    if (g_ink_mux_slots > 1 && !ink2cc_setup(m)) {   /* before any request: kv_alloc gives every slot K/V on the host instead */
+        fprintf(stderr, "[CUDA] inkling2: KV_SLOTS=%d: the chain's setup failed, so the slots keep their K/V on the host and "
+                        "the dense matrices run a call at a time\n", g_ink_mux_slots);
+        g_cu_chain = 0;
+    }
 }

@@ -698,6 +698,8 @@ static const ColiEnvVar coli_env_table[] = {
     {"IDOT_GS",                          CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"INK2C_MUX_ROWS",                   CE_INT   , CE_INKLING                                      , 0             , NULL},
     {"INK2_CC_GRAPH",                    CE_BOOL  , CE_INKLING                                      , 0             , NULL},
+    {"INK2_CC_SLOT_FAULT",               CE_INT   , CE_INKLING                                      , 0             , NULL},
+    {"INK2_CC_STEP_FAULT",               CE_INT   , CE_INKLING                                      , 0             , NULL},
     {"INK2_METAL",                       CE_BOOL  , CE_INKLING                                      , 0             , NULL},
     {"INK2_MTP",                         CE_BOOL  , CE_INKLING                                      , 0             , NULL},
     {"INK2_MTP_ADAPT",                   CE_BOOL  , CE_INKLING                                      , 0             , NULL},
