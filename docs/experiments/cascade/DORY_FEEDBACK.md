@@ -1,5 +1,31 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## CASCADE-FB-017: resident discriminator stops additive plan
+
+One private `gcc -E`,0.24s, exits0/no timeout using actual failed-build
+child-Make provider flags, NOT the differing final test-host flags.
+GPU_TIER define/forced pthread header/tuning defines preserved; no backend
+compiled. All input seals and18 retained-object hashes checked.
+
+Five public layer definitions survive: data/free/load/plan/validate.
+Frozen prediction was three, so driver assert HOLD/complete=false is
+preserved, no retry. Read-only saved-output evaluation records definitions/
+hashes and explains raw alias-filter underprediction: #undef restores load/
+free names for resident wrappers. Outputs sealed at evaluation, not falsely
+backdated to the driver. Whole probe wall2.26s includes admission/private copy;
+do not add nested preprocessor wall again.
+
+Blind resident addition rejected; zero compilation/link/matched arms/native/
+GPU execution. Original18 objects unchanged, no private .o. Minimal scope:
+share unchanged real GPU get/set accessor bodies under resident-or-helper
+unit selection, retain production export ownership, link helper only into
+test, qualify exact two exports plus edge behavior. Not implemented/released;
+missing amalgamation generator/source authority must be resolved first.
+This addresses only two names; remaining nine stay explicit.
+
+G3 partial/G5 HOLD, Python negatives and recipient audit disablement unchanged.
+See`V4_RESIDENT_PREPROCESS.md` and preserved raw/evaluated receipts.
+
 ## CASCADE-FB-016: cached-object closure and conditional link plan
 
 Pinned `nm -g -P` reads18 original link objects in0.64s: their exact project

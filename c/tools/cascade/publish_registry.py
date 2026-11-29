@@ -632,6 +632,37 @@ def main():
             "evidence": closure_path.name,
             "finding": "18 cached object nm tables reproduce11 unresolved names. Transitive source frontier has10 provisional providers and3 potentially duplicated layer exports; not exact missing-object closure. Frozen conditional link test has no compilation/link execution credit.",
             "G5": "HOLD"})
+    resident_path = OUT / "V4-resident-preprocess-evaluation.json"
+    if resident_path.exists():
+        resident = json.loads(resident_path.read_text())
+        raw = json.loads((OUT / "V4-resident-preprocess-results.json").read_text())
+        registry["V4_resident_preprocessing"] = {
+            "id": resident["id"], "evidence": ["V4-resident-preprocess-plan.json",
+                "V4-resident-preprocess-results.json", resident_path.name, "V4_RESIDENT_PREPROCESS.md"],
+            "preprocessing_exit_code": resident["preprocessing_exit_code"],
+            "strict_driver_complete": raw["complete"], "driver_error": raw["error"],
+            "duplicate_names": [r["symbol"] for r in resident["duplicate_definitions"]],
+            "prediction_revision": resident["prediction_revision"],
+            "decision": resident["decision"], "minimal_repair_scope": resident["minimal_repair_scope"],
+            "compilations": 0, "links": 0, "matched_link_arms_executed": 0,
+            "old_negative_receipt_waived": False, "G5": "HOLD"}
+        registry["evidence_cost"]["V4_resident_preprocessing"] = {
+            "wall_s": raw["wall_s"], "preprocessing_wall_s_nested_not_additive": raw["steps"][0]["wall_s"],
+            "preprocessing_commands": 1, "compilations": 0, "links": 0, "GPU_jobs": 0}
+        registry["next_experiment"]["status"] = "RESIDENT_ADDITION_REJECTED_HELPER_SOURCE_AUTHORITY_OPEN"
+        registry["next_experiment"]["minimum_test"] = (
+            "Locate authoritative amalgamation/source-edit route, then freeze an unchanged-body two-accessor helper split with exact export, behavior and resident-ownership checks. "
+            "No implementation/build release yet; nine other missing symbols remain, no full-C retry or recipient audit.")
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 12
+        cue["cascade"]["actual_results"].append(resident_path.name)
+        cue["cascade"]["next_actions"] = [registry["next_experiment"]["minimum_test"],
+            "Preserve successful -E command separately from strict three-versus-five prediction HOLD; no runtime/default changes"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-017", "to": "Dory", "kind": "resident_provider_preprocessing_stop",
+            "evidence": resident_path.name,
+            "finding": "One captured-child-flags -E command exits0; five layer conflicts survive versus predicted three. Raw strict driver assertion HOLD retained, saved-output read-only evaluation confirms; zero compilations/links. Reject whole resident addition; two-real-accessor helper split only scoped, nine other names unresolved.",
+            "G5": "HOLD"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

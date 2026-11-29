@@ -76,3 +76,11 @@ provisional units and flags3 duplicate layer exports. Rank exact preprocessing
 of the conflicting provider ahead of compilation. Conditional two-arm
 link plan is frozen but source admission HOLD; no blind unit sweep or inferred
 missing-object closure. See`V4_SYMBOL_CLOSURE.md`.
+
+Exact child-configuration resident preprocessing now confirms **five**
+conflicting layer definitions (including post-#undef load/free wrappers).
+The source three-name prediction fails and is preserved; additive plan stops
+before compilation. NO_CHANGE ranks above whole-resident linkage. Scope an
+unchanged-body two-accessor helper split after source-generation authority
+is established, then separate export/behavior qualification; nine other
+original missing names remain open. See`V4_RESIDENT_PREPROCESS.md`.

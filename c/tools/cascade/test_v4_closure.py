@@ -3,6 +3,7 @@ import json
 import unittest
 
 from analyze_v4_closure import nm_symbols, sha, source_exports, source_frontier, source_units, strip_literals
+from preprocess_v4_resident import definition_records, provider_command
 from run_regression import OUT, ROOT
 
 
@@ -81,6 +82,55 @@ unsigned long long g_v4_a, g_v4_b;
         self.assertEqual([a["id"] for a in plan["matched_link_arms"]],
                          ["A-original", "B-provider-closure"])
         self.assertIn("HOLD", plan["G5"])
+
+    def test_provider_probe_preserves_actual_child_flags_not_host_link_flags(self):
+        freeze = json.loads((OUT / "V4-resident-preprocess-plan.json").read_text())
+        self.assertEqual(provider_command(freeze["original_provider_command"]), freeze["command"])
+        changes = [(a, b) for a, b in zip(freeze["original_provider_command"], freeze["command"]) if a != b]
+        self.assertEqual(len(changes), 4)
+        self.assertIn("-DCOLI_V4_GPU_TIER", freeze["command"])
+        self.assertIn("-include", freeze["command"])
+        self.assertNotIn("-DCOLI_V4_TEST_HOOKS", freeze["command"])
+        self.assertNotIn("-c", freeze["command"])
+        self.assertIn("-E", freeze["command"])
+
+    def test_definition_evidence_excludes_prototypes_and_balances_string_braces(self):
+        rows = definition_records('int coli_f(int x);\nint coli_f(int x) { char *s = "}"; if(x) {x++;} return x; }',
+                                  ["coli_f"])
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["definition"].endswith("return x; }"))
+        with self.assertRaises(AssertionError):
+            definition_records("int coli_f(int x);", ["coli_f"])
+
+    def test_preprocess_success_never_hides_strict_driver_negative(self):
+        raw = json.loads((OUT / "V4-resident-preprocess-results.json").read_text())
+        result = json.loads((OUT / "V4-resident-preprocess-evaluation.json").read_text())
+        self.assertFalse(raw["complete"])
+        self.assertEqual(raw["error"]["type"], "AssertionError")
+        self.assertEqual(len(raw["steps"]), 1)
+        self.assertEqual(raw["steps"][0]["exit_code"], 0)
+        self.assertFalse(raw["steps"][0]["timed_out"])
+        self.assertTrue(raw["steps"][0]["owned_job_closed"])
+        self.assertEqual(result["raw_receipt_sha256"], sha(OUT / "V4-resident-preprocess-results.json"))
+        self.assertFalse(result["old_negative_receipt_waived"])
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["new_preprocessing_commands"], 0)
+        self.assertEqual(result["new_compilations"], 0)
+        self.assertEqual(result["new_links"], 0)
+        self.assertEqual(result["private_objects_produced"], [])
+        self.assertTrue(result["retained_objects_unchanged"])
+
+    def test_five_surviving_conflicts_stop_both_links_and_scope_real_helpers_only(self):
+        result = json.loads((OUT / "V4-resident-preprocess-evaluation.json").read_text())
+        expected = {"coli_v4_layer_" + s for s in ("data", "free", "load", "plan", "validate")}
+        self.assertEqual({r["symbol"] for r in result["duplicate_definitions"]}, expected)
+        self.assertEqual(result["matched_link_arms_executed"], 0)
+        scope = result["minimal_repair_scope"]
+        self.assertEqual(scope["status"], "SOURCE_DESIGN_ONLY_NOT_IMPLEMENTED_OR_RELEASED")
+        self.assertEqual(len(scope["remaining_original_unresolved_names"]), 9)
+        self.assertEqual(scope["exports"], ["coli_v4_layer_gpu", "coli_v4_layer_gpu_set"])
+        self.assertEqual({r["symbol"] for r in result["gpu_helper_definitions"]}, set(scope["exports"]))
+        self.assertIn("HOLD", result["G5"])
 
 
 if __name__ == "__main__":

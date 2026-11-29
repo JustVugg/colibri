@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 11,
+        "version": 12,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1555,15 +1555,16 @@
             "full-regression-summary.json",
             "targeted-stage-summary.json",
             "C-continuation-summary.json",
-            "V4-symbol-closure-analysis.json"
+            "V4-symbol-closure-analysis.json",
+            "V4-resident-preprocess-evaluation.json"
           ],
           "regression": "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
           "acceptance_status": "retained_default_off_bounded_G4_G5_pending",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Preprocess exact frozen V4 provider frontier to resolve layer export conflicts and inactive/header-local references. Only a conflict-free admitted subset may reach bounded object compilation and exact nm closure, then two matched private link arms; no full retry or recipient release.",
-            "NO_CHANGE for runtime/defaults; retain all prior negatives, partial G3 and recipient G5 HOLD"
+            "Locate authoritative amalgamation/source-edit route, then freeze an unchanged-body two-accessor helper split with exact export, behavior and resident-ownership checks. No implementation/build release yet; nine other missing symbols remain, no full-C retry or recipient audit.",
+            "Preserve successful -E command separately from strict three-versus-five prediction HOLD; no runtime/default changes"
           ]
         }
       },
@@ -2097,6 +2098,14 @@
         "evidence": "V4-symbol-closure-analysis.json",
         "finding": "18 cached object nm tables reproduce11 unresolved names. Transitive source frontier has10 provisional providers and3 potentially duplicated layer exports; not exact missing-object closure. Frozen conditional link test has no compilation/link execution credit.",
         "G5": "HOLD"
+      },
+      {
+        "id": "CASCADE-FB-017",
+        "to": "Dory",
+        "kind": "resident_provider_preprocessing_stop",
+        "evidence": "V4-resident-preprocess-evaluation.json",
+        "finding": "One captured-child-flags -E command exits0; five layer conflicts survive versus predicted three. Raw strict driver assertion HOLD retained, saved-output read-only evaluation confirms; zero compilations/links. Reject whole resident addition; two-real-accessor helper split only scoped, nine other names unresolved.",
+        "G5": "HOLD"
       }
     ],
     "coverage": {
@@ -2258,6 +2267,14 @@
         "GPU_jobs": 0,
         "compilations": 0,
         "links": 0
+      },
+      "V4_resident_preprocessing": {
+        "wall_s": 2.2596415000007255,
+        "preprocessing_wall_s_nested_not_additive": 0.24242870000307448,
+        "preprocessing_commands": 1,
+        "compilations": 0,
+        "links": 0,
+        "GPU_jobs": 0
       }
     },
     "live_recheck": {
@@ -2281,8 +2298,8 @@
     },
     "next_experiment": {
       "id": "CASCADE-Q36-G5-PROPOSAL",
-      "status": "V4_LINK_PLAN_FROZEN_SOURCE_ADMISSION_HOLD",
-      "minimum_test": "Preprocess exact frozen V4 provider frontier to resolve layer export conflicts and inactive/header-local references. Only a conflict-free admitted subset may reach bounded object compilation and exact nm closure, then two matched private link arms; no full retry or recipient release.",
+      "status": "RESIDENT_ADDITION_REJECTED_HELPER_SOURCE_AUTHORITY_OPEN",
+      "minimum_test": "Locate authoritative amalgamation/source-edit route, then freeze an unchanged-body two-accessor helper split with exact export, behavior and resident-ownership checks. No implementation/build release yet; nine other missing symbols remain, no full-C retry or recipient audit.",
       "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
@@ -3618,6 +3635,73 @@
       "new_compilations": 0,
       "new_links": 0,
       "passed_credit": false,
+      "G5": "HOLD"
+    },
+    "V4_resident_preprocessing": {
+      "id": "CASCADE-V4-RESIDENT-EVALUATION-001",
+      "evidence": [
+        "V4-resident-preprocess-plan.json",
+        "V4-resident-preprocess-results.json",
+        "V4-resident-preprocess-evaluation.json",
+        "V4_RESIDENT_PREPROCESS.md"
+      ],
+      "preprocessing_exit_code": 0,
+      "strict_driver_complete": false,
+      "driver_error": {
+        "type": "AssertionError",
+        "message": "('Unexpected preprocessing result; HOLD', ['coli_v4_layer_data', 'coli_v4_layer_free', 'coli_v4_layer_load', 'coli_v4_layer_plan', 'coli_v4_layer_validate'])"
+      },
+      "duplicate_names": [
+        "coli_v4_layer_data",
+        "coli_v4_layer_free",
+        "coli_v4_layer_load",
+        "coli_v4_layer_plan",
+        "coli_v4_layer_validate"
+      ],
+      "prediction_revision": "Raw source alias filtering suppresses load/free across the whole unit, but #undef restores the public names for resident wrappers. Preprocessed definition evidence supersedes that partial lexical prediction.",
+      "decision": "REJECT_BLIND_RESIDENT_ADDITION; stop frozen additive plan before compilation",
+      "minimal_repair_scope": {
+        "status": "SOURCE_DESIGN_ONLY_NOT_IMPLEMENTED_OR_RELEASED",
+        "choice": "Shared real layer-GPU accessor unit, not entire resident provider or fake stubs",
+        "new_test_unit": "COLI_V4_UNIT_LAYER_GPU_HELPERS",
+        "exports": [
+          "coli_v4_layer_gpu",
+          "coli_v4_layer_gpu_set"
+        ],
+        "source": "Move the two existing accessor bodies unchanged into a shared region guarded by LAYER_RESIDENT OR LAYER_GPU_HELPERS; resident object retains existing ownership, test-only helper object exports only these two. Do not compile the whole resident unit for tests.",
+        "wiring": "Add helper object to test prerequisites/link list only; retain production target list/resident ownership; use existing per-unit flags and dependency generation. Generator not found in current c tree: determine authoritative edit/generation route before implementation.",
+        "qualification": [
+          "Verbatim-body and public-signature equality against original source",
+          "Exact helper nm exports: only two accessors, no five conflicting layer names",
+          "Actual helper null/missing/weight/bare-name lookup and set/get tests, unchanged semantics",
+          "Retained resident preprocessing confirms unchanged existing export ownership",
+          "Track remaining nine original unresolved names separately; do not claim full closure"
+        ],
+        "remaining_original_unresolved_names": [
+          "coli_v4_engine_config",
+          "coli_v4_gpu_resident_first",
+          "coli_v4_head_cache_load",
+          "coli_v4_hot_split_on",
+          "coli_v4_hybrid_enabled",
+          "coli_v4_indexer_compressed_values",
+          "g_v4_hyb_cpu_n",
+          "g_v4_hyb_gpu_n",
+          "g_v4_hyb_upload_n"
+        ],
+        "forbidden": [
+          "stubs",
+          "LTO/GC switch",
+          "backend disabling",
+          "original-cache writes",
+          "full regression retry",
+          "model/server start",
+          "promotion"
+        ]
+      },
+      "compilations": 0,
+      "links": 0,
+      "matched_link_arms_executed": 0,
+      "old_negative_receipt_waived": false,
       "G5": "HOLD"
     }
   }

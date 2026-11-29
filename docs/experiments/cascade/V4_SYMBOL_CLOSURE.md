@@ -72,3 +72,8 @@ survive, stop the frozen additive test before compilation and propose a
 separately scoped helper-unit/link-wiring design instead of paying for10 units.
 Original Python Make/Vulkan negatives, native execution and actual-recipient
 HTTP/tools/cancellation/default/rollback remain open.
+
+Successor discriminator completed: [resident-provider preprocessing](V4_RESIDENT_PREPROCESS.md).
+Five layer conflicts survive, not the three lexical candidates. The strict
+expectation HOLD remains recorded. Frozen additive plan stops before any
+compilation/link; only a narrow two-accessor helper design is scoped.

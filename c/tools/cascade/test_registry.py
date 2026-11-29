@@ -148,7 +148,9 @@ class RegistryTests(unittest.TestCase):
             self.assertFalse(retained["reviewed_integration"])
             self.assertFalse(retained["default_promoted"])
             self.assertFalse(retained["installed"])
-            expected = ("V4_LINK_PLAN_FROZEN_SOURCE_ADMISSION_HOLD"
+            expected = ("RESIDENT_ADDITION_REJECTED_HELPER_SOURCE_AUTHORITY_OPEN"
+                        if "V4_resident_preprocessing" in self.registry
+                        else "V4_LINK_PLAN_FROZEN_SOURCE_ADMISSION_HOLD"
                         if "V4_symbol_closure" in self.registry
                         else "NATIVE_C_RECEIPT_EVALUATED_PYTHON_AND_RECIPIENT_AUDIT_OPEN"
                         if "native_C_continuation" in self.registry
