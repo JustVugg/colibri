@@ -134,6 +134,8 @@ typedef struct {
     unsigned long long conv_clock, conv_handed, mux_steps, mux_rows, mux_host_steps, pool_reopens, conv_shrinks, mirror_cuts;
     const Q36Row *mx_rows; Q36cConv **mx_conv;
     int rows_lim;   /* a step's rows at most, once the device refused a larger step's scratch its budget showed free (#3170) */
+    size_t kv_given;   /* the KV split's room given to the steps after the device refused their scratch beside it (#3170) */
+    size_t kv_short;   /* what the device refused of the KV mirrors' plans, kept free at every plan after (#3170) */
 } Q36Chain;
 
 static int g_vk_chain = 0;     /* COLI_VK_CHAIN decided on, and the chain's pipelines are up */
@@ -871,10 +873,10 @@ static int q36c_mirror(Q36Chain *ch, Model *m, int need) {
      * V100 with its weights mapped took the split's 1496 MiB from four fifths of a budget, the first layers' mirrors
      * held 1.4 GB, the step's one row was refused and the whole prompt went to the CPU): what this pass took goes back
      * and the plan runs again with a quarter of what it put on the device kept free, at most three times. */
-    size_t extra = 0;
+    size_t extra = ch->kv_short;   /* what earlier plans learnt the device refuses */
     int plan = 0;
     for (int attempt = 0; ; attempt++) {
-    g_vkc_kv_keep = step_room + extra;
+    g_vkc_kv_keep = step_room + extra + ch->kv_given;
     g_vkc_kv_quiet = ch->kvh;   /* a float16 mirror that would split is planned again as floats: that plan says it */
     plan = ch->n_attn ? vkc_kv_plan(&ch->ks, q36c_name(ch), leq, row, cap, 1, 0, held) : 1;
     g_vkc_kv_quiet = 0;
@@ -941,7 +943,7 @@ static int q36c_mirror(Q36Chain *ch, Model *m, int need) {
     }
     coli_event("[VK] qwen36 chain: the device refused the KV cache's %.0f MiB on it, its budget showing them free; "
                "planned again with %.0f MiB more kept free", on_dev / 1048576.0, (extra + cut) / 1048576.0);
-    extra += cut;
+    extra += cut; ch->kv_short = extra;
     }
     ch->cap = cap; ch->host_cap = m->kv_cap;
     if (owed) {
@@ -1870,8 +1872,28 @@ static int q36c_forward_seg(Model *m, Q36Chain *ch, float *xh, int S, int pos_ba
     }
     int sok = mirror_ok && q36c_scratch(ch, m, srows);
     /* a device whose budget shows memory it does not give refuses the scratch its free memory sized (#3170: after
-     * the KV split planned again, a V100's steps of 512 rows): halved, down to 16 rows, and the ceiling kept */
-    while (mirror_ok && !sok && srows > 16) {
+     * the KV split planned again, a V100's steps of 512 rows). Past 256 rows the step is halved; at 256 the split
+     * gives the step its room (the mirror planned again with that much more kept free, at most twice: 16-row
+     * steps took a 21K-token prompt 1346 s against 971 with 256); past that halved again, down to 16 rows, the
+     * ceiling kept. */
+    for (int give = 0; mirror_ok && !sok && srows > 16; ) {
+        if (srows <= 256 && ch->ks.on && !ch->conv && give < 2) {
+            const size_t more = (size_t)srows * q36c_chunk_row_bytes(ch, m);
+            for (int i = ch->lo; i < ch->lo + ch->n; i++) {
+                if (!c->is_attn[i]) continue;
+                vkc_free(ch->kc[i]); vkc_free(ch->vc[i]); ch->kc[i] = ch->vc[i] = NULL;
+                ch->kv_rows[i] = -1; ch->kv_valid[i] = 0;
+            }
+            vkc_kv_free(&ch->ks); ch->cap = 0; ch->mirror_cuts++;
+            ch->kv_given += more; give++;
+            coli_event("[VK] qwen36 chain: the device refused a step's scratch for %d rows beside the KV cache, its budget "
+                       "showing it free; the KV cache planned again with %.0f MiB more kept free", srows, ch->kv_given / 1048576.0);
+            mirror_ok = q36c_mirror(ch, m, pos_base + S);
+            if (mirror_ok && ch->ks.on && rows > ch->ks.chunk) rows = ch->ks.chunk;
+            if (srows > rows && rows >= 16) { int r2 = 16; while (r2 < rows) r2 *= 2; if (r2 < srows) srows = r2; }
+            sok = mirror_ok && q36c_scratch(ch, m, srows);
+            continue;
+        }
         int lim = 16;
         while (lim * 2 < srows) lim *= 2;
         coli_event("[VK] qwen36 chain: the device refused a step's scratch for %d rows, its budget showing it free; "
