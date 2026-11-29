@@ -275,6 +275,10 @@ int vkc_mla_ready(void);
 typedef struct { int S, H, K, R, pos_base, kv_start, qa_off, qa_row, qa_seg, qr_off, qr_row, qr_seg,
                  lat_off, lat_row, rope_off, rope_row, sel_off, sel_row, o_off, o_row, o_seg; float scale; } VkcMlaCore;
 int vkc_mla_core(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *p);
+/* the same over float16 caches (h: lat and rope in halves, lat_off/lat_row/rope_off/rope_row in halves) */
+int vkc_mla_core_h(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *p, int h);
+/* 1 when the MLA shaders take float16 caches (a VkcMlaCache with h) and the float16 copy is there */
+int vkc_mla_lat16_ready(void);
 /* chain_mla.comp modes 1 and 2: nseg segments, segment g at row g / per_row, index
  * g % per_row: x_off + row*x_row + j*x_seg (y likewise; y may be x).
  * RoPE: the first rd floats rotate with the cos/sin pairs at cs_off + row*cs_row, the
@@ -336,7 +340,10 @@ typedef struct {
                                    * (the host keeps them in float16: colibri's KV16) */
 } VkcMla;
 typedef struct { VkcBuf *qa, *q, *kv, *qabs, *clat, *ctx; int rows; } VkcMlaScratch;
-typedef struct { VkcBuf *lat, *rope; int cap; } VkcMlaCache;   /* [cap][K] and [cap][R] (rope NULL with R 0) */
+/* [cap][K] and [cap][R] (rope NULL with R 0); h: both in float16, two a word (vkc_mla_lat16_ready; offsets and
+ * rows in halves, K and R even), the new rows rounded to the nearest float16 as vkc_mla_qkv writes them and the
+ * float32 ones copied to down for the host's cache; a host row uploaded into it rounds the same way (kv16_pack) */
+typedef struct { VkcBuf *lat, *rope; int cap; int h; } VkcMlaCache;
 /* scratch for `rows` rows (grows, never shrinks); free releases it */
 int  vkc_mla_scratch(VkcMlaScratch *s, const VkcMla *m, int rows);
 void vkc_mla_scratch_free(VkcMlaScratch *s);
@@ -695,6 +702,9 @@ int vkc_dsv4_swiglu(VkcBuf *a, VkcBuf *b, VkcBuf *y, const VkcDsSwiglu *p);
  * the cap; below 256 keep the rows that fit, at least one. Decided once per engine
  * and printed as a [VK] line. */
 int vkc_chunk_rows(const char *engine, size_t row_bytes);
+/* The room an engine's plan keeps on device 0 for its conversations' places (KV_SLOTS > 1,
+ * COLI_KV_PLAN): set when the tier is sized, before the first chunk; vkc_chunk_rows leaves it. */
+void vkc_set_places_room(size_t bytes);
 /* 1 when the chunk is the budget's (COLI_VK_CHAIN_ROWS unset or "auto"): an engine that
  * blocks a prompt on the host before the chain (MiMo's MIMO_CHUNK, DeepSeek V4's
  * V4_PREFILL_CHUNK) then hands the chain blocks of the chain's chunk; with

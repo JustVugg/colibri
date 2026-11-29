@@ -37,8 +37,9 @@ served modalities are known before the first request. Today the one key is `visi
 declares a tower whose tensors are not in the container). Engines that say nothing
 leave the server's flag unknown. glm53, qwen38, qwen36 and deepseek_v41 emit it;
 `openai_server.py` derives `/v1/models` `input_modalities` from it. `concurrent=N` says
-the engine runs at most N requests at once over its `KV_SLOTS` slots (glm53: `1`, one
-request at a time, each slot a cached conversation); the server then keeps the others
+the engine runs at most N requests at once over its `KV_SLOTS` slots (glm53: its slots, a
+decode step of each running request in turn; `1` with `GLM53_MUX=0`, one request at a time,
+each slot a cached conversation); the server then keeps the others
 in its queue instead of sending a `SUBMIT` the engine would answer `SLOT_BUSY`. Without
 it the server runs as many requests at once as there are slots.
 

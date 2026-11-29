@@ -1856,14 +1856,14 @@ chain_count() {
   n=$(sed -n "s/^\[VK\] $1 chain: \([0-9][0-9]*\) forwards.*/\1/p" "$2" | tail -1)
   echo "${n:-0}"
 }
-logits_close() {  # <cpu.f32> <vk.f32>: max |diff| within 1e-4 of the largest |logit|
-  $PY - "$1" "$2" <<'PY'
-import array, sys
+logits_close() {  # <cpu.f32> <vk.f32>: max |diff| within 1e-4 (LOGITS_TOL) of the largest |logit|
+  LOGITS_TOL=${LOGITS_TOL:-1e-4} $PY - "$1" "$2" <<'PY'
+import array, os, sys
 a = array.array("f", open(sys.argv[1], "rb").read()); b = array.array("f", open(sys.argv[2], "rb").read())
 d = max(abs(x - y) for x, y in zip(a, b)) if a and len(a) == len(b) else float("inf")
 m = max(abs(x) for x in a) if a else 0.0
 print(f"max |logit diff| {d:.2e} of {m:.2e}")
-sys.exit(0 if d <= 1e-4 * m else 1)
+sys.exit(0 if d <= float(os.environ["LOGITS_TOL"]) * m else 1)
 PY
 }
 chain_gate() {  # <engine> <tag> <tol 0|1> <env...> -- <argv...>   (CPUENV: the CPU arm's own settings)
@@ -2893,8 +2893,10 @@ family_glm_chain() {
   CHAIN_MUX_STEPS=0 $PY tests/vulkan_chain_mux.py ./colibri glm_tiny_serve 3 SERVE_BATCH=1 IDOT=0 COLI_VK_CHAIN_MUX=0
   rm -f mux.log chain-mux.usage
 
-  # glm53
+  # glm53. Its MLA latent mirror in float32 (COLI_VK_KV16=0) for the gates against the CPU's bits; the float16 one
+  # (the default) after them, within 1e-3
   local ids bits
+  local -x COLI_VK_KV16=0
   ids=$($PY -c "print(','.join(str((i*37+5)%120+2) for i in range(100)))")
   mla_gate glm53 "chain glm53 decode" 1 GLM53_BITS=32 -- --model glm53_stream-i4 --ids 5,7,9,11,13,17,19,23 --greedy 8
   for bits in 32 8 4; do
@@ -2913,10 +2915,35 @@ family_glm_chain() {
   CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32
   CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=4 COLI_VK_CHAIN_ROWS=3
   CHAIN_SERVE_SLOTS=2 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32 KV_SLOTS=2
+  # several conversations at once (serve_mux, KV_SLOTS > 1): a decode step of each in turn, every request's frames the
+  # ones it gets alone, on the CPU and on the chain with each session's state in a place of its own (and handed over
+  # as before with the mirrors unplanned); two at once through the chain, every frame the CPU's
+  local placed='glm53 chain: KV_SLOTS=[0-9]*: [1-9][0-9]* sessions. state on the device'
+  MUX_IDS=numeric $PY tests/serve_mux_check.py ./glm53 glm53_serve 4 GLM53_BITS=32 || fail "mux glm53 4 slots, the CPU"
+  MUX_IDS=numeric MUX_LONG=3 $PY tests/serve_mux_check.py ./glm53 glm53_serve 3 GLM53_BITS=32 || fail "mux glm53 3 slots, long prompts"
+  MUX_IDS=numeric MUX_TOL=1e-4 MUX_EXPECT="$placed" $PY tests/serve_mux_check.py ./glm53 glm53_serve 4 GLM53_BITS=32 COLI_VULKAN=1 COLI_VK_CHAIN=1 ||
+    fail "mux glm53 4 slots, the chain's places"
+  # the places with the float16 latent (the default; the family keeps float32 against the CPU): each request together
+  # as it is alone, both on the chain
+  MUX_IDS=numeric MUX_TOL=1e-4 MUX_EXPECT="$placed" $PY tests/serve_mux_check.py ./glm53 glm53_serve 4 GLM53_BITS=32 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_KV16=1 ||
+    fail "mux glm53 4 slots, the chain's places, float16 latent"
+  MUX_IDS=numeric MUX_TOL=1e-4 $PY tests/serve_mux_check.py ./glm53 glm53_serve 4 GLM53_BITS=32 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_KV_PLAN=0 ||
+    fail "mux glm53 4 slots, the chain handed over"
+  CHAIN_SERVE_SLOTS=2 CHAIN_SERVE_PAIRS=1 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32 KV_SLOTS=2
   COLI_VK_CHAIN=2 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32
+  # the latent mirror in float16 (COLI_VK_KV16, the default): the device reads each position's latent rounded to
+  # the nearest half (the host's stays float32, a host row uploaded rounds the same way), the tokens the CPU's and
+  # the logits within 1e-3 of the largest (the float32 mirror's within 1e-6 above)
+  LOGITS_TOL=1e-3 mla_gate glm53 "chain glm53 decode, float16 latent" 1 COLI_VK_KV16=1 GLM53_BITS=32 -- --model glm53_stream-i4 --ids 5,7,9,11,13,17,19,23 --greedy 8
+  grep -q "latent mirror in float16" vk.log || { cat vk.log; fail "chain glm53 float16 latent: the mirror is not float16"; }
+  LOGITS_TOL=1e-3 mla_gate glm53 "chain glm53 100-token prompt, float16 latent, chain chunks of 3" 1 COLI_VK_KV16=1 GLM53_BITS=4 COLI_VK_CHAIN_ROWS=3 -- --model glm53_stream-i4 --ids $ids --greedy 4
+  LOGITS_TOL=1e-3 mla_gate glm53 "chain glm53 an image, float16 latent" 1 COLI_VK_KV16=1 GLM53_BITS=32 -- --model glm53_mm_tiny --ids 103,117,268,268,268,268,120,121 --patches glm53_mm_tiny/patches.f32 --grid 4x4 --greedy 4
+  FAULT_BACK=7 REBUILD=1 LOGITS_TOL=1e-3 mla_gate glm53 "chain glm53 float16 latent, device lost" 1 COLI_VK_KV16=1 GLM53_BITS=32 GLM53_PREFILL_CHUNK=16 -- --model glm53_stream-i4 --ids $ids --greedy 6
+  CHAIN_SERVE_TOL=2e-3 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32 COLI_VK_KV16=1
+  CHAIN_SERVE_TOL=2e-3 CHAIN_SERVE_SLOTS=2 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32 KV_SLOTS=2 COLI_VK_KV16=1
   # the prefix store on the chain: a new conversation on the same system prompt, a conversation back
   # after another system prompt took the slot, two slots; the logits of a fresh read on the same chain
-  COLI_GLM53_FIXTURE=glm53_stream-i4 GLM53_PS_BACKEND=vulkan $PY -m unittest tests.test_glm53_prefix_store ||
+  COLI_VK_KV16=1 COLI_GLM53_FIXTURE=glm53_stream-i4 GLM53_PS_BACKEND=vulkan $PY -m unittest tests.test_glm53_prefix_store ||
     fail "chain glm53: the prefix store"
   echo "OK chain glm53 the prefix store: a stored prefix's logits a fresh read's, the same top five within 1e-4"
   # a pin restored over rows another branch rewrote: the KDA state goes up from the pin,
@@ -2924,6 +2951,7 @@ family_glm_chain() {
   # engine processes, see vulkan_partial_glm.sh; the per-row GEMV for every prompt
   # length, so a cold prompt and a short resumed tail take the same kernels)
   COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_GEMM_MIN_S=0 COLI_USAGE=$PWD/chain.usage COLI_VK_TIER=0 $PY tests/glm53_pin_branch_harness.py --binary ./glm53 --fixture glm53_mm_tiny --tol 1e-5
+  COLI_VK_KV16=1 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_GEMM_MIN_S=0 COLI_USAGE=$PWD/chain.usage COLI_VK_TIER=0 $PY tests/glm53_pin_branch_harness.py --binary ./glm53 --fixture glm53_mm_tiny --tol 1e-5
   unset OMP_NUM_THREADS CAP_RAISE
 }
 
@@ -2939,6 +2967,7 @@ family_glm_chain_sanitize() {
   echo "OK asan: the chain's ops"
   glm_chain_fixtures
   export OMP_NUM_THREADS=2 CAP_RAISE=0
+  local -x COLI_VK_KV16=0   # glm53's frames against the CPU's: the float32 latent, as glm-chain's (colibri does not read it)
   msan() {  # <engine> <tag> <env and argv...>
     local eng=$1 tag=$2; shift 2
     rm -f chain.usage
@@ -4172,7 +4201,7 @@ family_prefill_glm() {
   pf_runs "pf_mla glm53 '--model glm53_stream-i4 --ids $ids --greedy 4'" glm53 "glm53 int4 trunk" vk.log 200 COLI_VK_TIER_GB=0.0002 GLM53_BITS=4
   PF_PREFETCH=1 mla_gate colibri "pf colibri prefetch across chunks" 1 $PF_FORCE COLI_VK_TIER_GB=0.0003 COLI_VK_CHAIN_ROWS=64 SNAP=glm_tiny REF=glm_tiny/ref_long.json TF=1 -- 2 16 16
   PF_PREFETCH=1 pf_check colibri vk.log "pf colibri prefetch across chunks" forced
-  PF_PREFETCH=1 mla_gate glm53 "pf glm53 prefetch across chunks" 1 $PF_FORCE COLI_VK_TIER_GB=0.0002 COLI_VK_CHAIN_ROWS=64 GLM53_BITS=4 GLM53_PREFILL_CHUNK=200 -- --model glm53_stream-i4 --ids "$ids" --greedy 4
+  PF_PREFETCH=1 mla_gate glm53 "pf glm53 prefetch across chunks" 1 $PF_FORCE COLI_VK_KV16=0 COLI_VK_TIER_GB=0.0002 COLI_VK_CHAIN_ROWS=64 GLM53_BITS=4 GLM53_PREFILL_CHUNK=200 -- --model glm53_stream-i4 --ids "$ids" --greedy 4
   PF_PREFETCH=1 pf_check glm53 vk.log "pf glm53 prefetch across chunks" forced
   make clean >/dev/null 2>&1 || true
   make colibri glm53 VK=1 EXTRA_CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
@@ -4684,7 +4713,7 @@ kv_split_glm53() {
     --patches glm53_mm_tiny/patches.f32 --grid 4x4 --greedy 4
   CHAINMODE=2 kv_mla_gate glm53 "kv glm53 prompts only" 1 16 4 GLM53_BITS=32 GLM53_PREFILL_CHUNK=16 -- $M --ids $ids --greedy 6
   # COLI_VK_KV_SPLIT=0: the whole mirrors, as before the split
-  mla_gate glm53 "kv glm53 split off" 1 COLI_VK_KV_SPLIT=0 COLI_VK_KV_DEVICE_ROWS=16 COLI_VK_KV_BLOCK=4 GLM53_BITS=32 -- $M --ids $ids --greedy 4
+  mla_gate glm53 "kv glm53 split off" 1 COLI_VK_KV_SPLIT=0 COLI_VK_KV_DEVICE_ROWS=16 COLI_VK_KV_BLOCK=4 GLM53_BITS=32 COLI_VK_KV16=0 -- $M --ids $ids --greedy 4
   if grep -qa 'KV cache split' vk.log; then cat vk.log; fail "kv glm53 split off: the split ran"; fi
   FAULT_BACK=7 REBUILD=1 kv_mla_gate glm53 "kv glm53 device lost, the KDA state rebuilt" 1 16 4 GLM53_BITS=32 GLM53_PREFILL_CHUNK=16 \
     -- $M --ids $ids --greedy 6
@@ -5098,6 +5127,17 @@ family_mux() {
   $PY tools/make_tiny_inkling.py tiny_inkling
   $PY -c 'import sys; from pathlib import Path; sys.path.insert(0, "."); from tests.test_inkling_prefix_serve import ensure_tokenizer; ensure_tokenizer(Path("tiny_inkling"))'
   mux_engine inkling tiny_inkling
+  # Inkling-2-Mini from a GGUF (llama.cpp's layout): the fixture names its byte tokens <0x41>, which a byte-level
+  # tokenizer never reads (every prompt empty, every request "empty prompt"); one token a byte in its place
+  rm -rf ink2m_mux && mkdir ink2m_mux
+  $PY -c 'import sys; sys.path.insert(0, "tests"); from test_gguf_import import write_inkling2_mini_pair as w; w("ink2m_mux")'
+  byte_tokenizer ink2m_mux/gg 256
+  mux_engine inkling ink2m_mux/gg
+  # its dense chain's places (inkling2_chain.h, ink2c_conv_*): each conversation's state on the device, every step's
+  # rows on the chain, a decode step's bits for each row (vkc_gemm_rows 0): the frames as alone, byte for byte
+  local placed='inkling2 chain: KV_SLOTS=[0-9]*: [1-9][0-9]* decode steps of several conversations on the device'
+  MUX_EXPECT="$placed" mux_gate inkling ink2m_mux/gg 4 COLI_VULKAN=1 COLI_VK_CHAIN=1
+  MUX_LONG=3 MUX_EXPECT="$placed" mux_gate inkling ink2m_mux/gg 3 COLI_VULKAN=1 COLI_VK_CHAIN=1
   $PY tools/make_kimi_k3_tiny.py --output ./kimi_k3_tiny --force
   byte_tokenizer kimi_k3_tiny 256
   # the tier's experts compute as the CPU's with K3_IDOT=0 (float activations); with
@@ -5116,6 +5156,13 @@ family_mux_deepseek() {
   mux_build deepseek_v41 deepseek-v4
   $PY tools/make_dsv41_tiny.py --out dsv41_tiny --emit-ref dsv41_tiny/ref.json
   mux_engine deepseek_v41 dsv41_tiny
+  # V4.1's dense chain with several conversations: each one's window rings, compressed rows and index keys in a place
+  # of its own, a lone decode step of each in turn (the frames as alone within the device's sums); the mirrors
+  # unplanned, every conversation's rows up from the host whole as it takes the device
+  local placed='deepseek_v41 chain: KV_SLOTS=[0-9]*: [1-9][0-9]* conversations. state on the device'
+  MUX_TOL=1e-4 MUX_EXPECT="$placed" mux_gate deepseek_v41 dsv41_tiny 4 COLI_VULKAN=1 COLI_VK_CHAIN=1
+  MUX_TOL=1e-4 MUX_LONG=3 MUX_EXPECT="$placed" mux_gate deepseek_v41 dsv41_tiny 3 COLI_VULKAN=1 COLI_VK_CHAIN=1
+  MUX_TOL=1e-4 mux_gate deepseek_v41 dsv41_tiny 4 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_KV_PLAN=0
   # V4's fixture speaks <tNNN> tokens; the check's prompts are bytes
   $PY tools/make_deepseek_v4_tiny.py --output deepseek_v4_mux --force
   byte_tokenizer deepseek_v4_mux 128

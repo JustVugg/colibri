@@ -74,6 +74,7 @@
 #include "coli_kv_plan.h"   /* COLI_KV_PLAN: the KV for the whole context at once */
 #include "vk_chain.h"
 #include "vk_kvsplit.h"
+#include "kv16.h"           /* kv16_pack: the host's latent rows rounded into a float16 mirror */
 
 #define G53C_HOST 0
 #define G53C_DEV  1
@@ -92,6 +93,8 @@ typedef struct {
     VkcMlaCache *kv; VkcBuf **ik, **ig, **pk, **win, **st;
     int *kv_valid, *pool_valid;
     int *mla_ord, n_mla, dev_rows;            /* the MLA layers' order; device latent rows a layer */
+    int lat16;                                /* the latent mirror in float16 (g53c_lat16_want, the whole mirror) */
+    uint16_t *lat16_up; size_t lat16_cap;     /* a host row block rounded before its upload */
     VkcKvSplit ks;                            /* the split past the device's budget (ks.on) */
     VkcMlaCache kvtmp;                        /* the split: a step's new rows before their slots */
     VkcMlaScratch sc;
@@ -105,7 +108,17 @@ typedef struct {
     float *rec; int rec_base, rec_len, rec_cap, rec_ok;
     unsigned long long forwards;
     double host_ms;
+    /* KV_SLOTS > 1 (glm53.c's serve_mux): a place a session, its KDA states and windows and its MLA mirrors on the
+     * device (g53c_place_*); pl_cur the place the chain's arrays are now (the owner's) */
+    struct G53cPlace *pl; int npl, pl_cur, pl_full, pl_off;
+    unsigned long long pl_clock, pl_handed, pl_switches;
 } G53Chain;
+typedef struct G53cPlace {
+    const GSession *s; unsigned long long used;
+    VkcMlaCache *kv; VkcBuf **ik, **ig, **pk, **win, **st;
+    int *kv_valid, *pool_valid, where;
+    float *rec; int rec_base, rec_len, rec_cap, rec_ok;
+} G53cPlace;
 
 static G53Chain *g_g53c;
 static int g_vk_chain = 0;
@@ -185,6 +198,136 @@ static ColiVkTensor *g53c_tensor(const Mat *wc) {
 /* ---- the KDA state between the host and the device --------------------------------- */
 /* (each covers both chains: the second device's first, see the top) */
 static void g53c_rec_reset(G53Chain *ch, int base) { ch->rec_base = base; ch->rec_len = 0; ch->rec_ok = 1; }
+
+/* ---- several sessions at once (KV_SLOTS > 1, serve_mux) ------------------------------------------
+ * A place a session on the device: its KDA layers' states and windows, its MLA layers' latent mirrors, index keys,
+ * pool gates and pooled keys, their watermarks, and the input rows since the host's copy of its KDA state was
+ * current (g53c_recover rebuilds a place's from them). The chain's own arrays are the place of the session it runs
+ * now (its owner); another session's step loads that one's place (pointers, not copies), so a decode step of each
+ * conversation in turn reads and writes the device and the host only for its own rows. Places only for a whole
+ * chain on one device with the mirrors planned whole (COLI_KV_PLAN, no split); otherwise the owner hands over as
+ * before (the host's copy current, the next one's rows up from the host). */
+static int g53c_places_want(const G53Chain *ch) {
+    return g_g53_mux && ch && ch->ok && !ch->failed && !ch->pl_off && !g_g53c2 && !ch->ks.on && coli_kv_plan() && ch->cap > 0;
+}
+static void g53c_place_save(G53Chain *ch) {
+    if (!ch->pl || ch->pl_cur < 0) return;
+    G53cPlace *p = &ch->pl[ch->pl_cur];
+    p->s = ch->owner; p->kv = ch->kv; p->ik = ch->ik; p->ig = ch->ig; p->pk = ch->pk; p->win = ch->win; p->st = ch->st;
+    p->kv_valid = ch->kv_valid; p->pool_valid = ch->pool_valid; p->where = ch->where;
+    p->rec = ch->rec; p->rec_base = ch->rec_base; p->rec_len = ch->rec_len; p->rec_cap = ch->rec_cap; p->rec_ok = ch->rec_ok;
+}
+static void g53c_place_load(G53Chain *ch, int k) {
+    G53cPlace *p = &ch->pl[k];
+    ch->owner = p->s; ch->kv = p->kv; ch->ik = p->ik; ch->ig = p->ig; ch->pk = p->pk; ch->win = p->win; ch->st = p->st;
+    ch->kv_valid = p->kv_valid; ch->pool_valid = p->pool_valid; ch->where = p->where;
+    ch->rec = p->rec; ch->rec_base = p->rec_base; ch->rec_len = p->rec_len; ch->rec_cap = p->rec_cap; ch->rec_ok = p->rec_ok;
+    ch->pl_cur = k;
+}
+/* the place of s (k), -1 none; the chain's own when s is its owner */
+static int g53c_place_of(const G53Chain *ch, const GSession *s) {
+    if (!ch || !ch->pl || !s) return -1;
+    for (int k = 0; k < ch->npl; k++) if (k != ch->pl_cur && ch->pl[k].s == s) return k;
+    return ch->owner == s ? ch->pl_cur : -1;
+}
+static size_t g53c_place_bytes(const G53Chain *ch, const GModel *m) {
+    const Cfg *c = &m->c; size_t b = 0;
+    for (int i = ch->lo; i < ch->lo + ch->n; i++)
+        b += c->is_full[i] ? (size_t)ch->dev_rows * c->kv_lora * (ch->lat16 ? 2 : 4) + 2 * (size_t)ch->cap * c->index_hd * 4 +
+                             ((size_t)ch->cap / c->index_kpool + 1) * c->index_hd * 4
+                           : (size_t)3 * c->kda_proj * c->conv_k * 4 + (size_t)c->kda_heads * c->kda_hd * c->kda_hd * 4;
+    return b;
+}
+static void g53c_place_free(G53Chain *ch, G53cPlace *p) {
+    for (int i = 0; i < ch->lo + ch->n; i++) {
+        if (p->kv) vkc_free(p->kv[i].lat);
+        if (p->ik) vkc_free(p->ik[i]);
+        if (p->ig) vkc_free(p->ig[i]);
+        if (p->pk) vkc_free(p->pk[i]);
+        if (p->win) vkc_free(p->win[i]);
+        if (p->st) vkc_free(p->st[i]);
+    }
+    free(p->kv); free(p->ik); free(p->ig); free(p->pk); free(p->win); free(p->st); free(p->kv_valid); free(p->pool_valid);
+    free(p->rec);
+    memset(p, 0, sizeof *p);
+}
+/* one more place, when the device has its room; -1 none */
+static int g53c_place_new(G53Chain *ch, const GModel *m) {
+    const Cfg *c = &m->c; const int L = ch->lo + ch->n, ID = c->index_hd, pool = c->index_kpool;
+    if (ch->pl_full || ch->npl >= g_n_slots || (g_g53_places_plan > 0 && ch->npl >= g_g53_places_plan)) return -1;
+    const size_t need = g53c_place_bytes(ch, m), fr = vkc_dev_avail();
+    G53cPlace p = {0};
+    p.where = G53C_HOST;
+    /* a place the plan kept room for leaves 64 MiB free; one past a plan, 512 */
+    int ok = need + ((size_t)(g_g53_places_plan > 0 ? 64 : 512) << 20) <= fr;
+    if (ok) {
+        p.kv = calloc((size_t)L, sizeof *p.kv); p.ik = calloc((size_t)L, sizeof *p.ik); p.ig = calloc((size_t)L, sizeof *p.ig);
+        p.pk = calloc((size_t)L, sizeof *p.pk); p.win = calloc((size_t)L, sizeof *p.win); p.st = calloc((size_t)L, sizeof *p.st);
+        p.kv_valid = calloc((size_t)L, sizeof(int)); p.pool_valid = calloc((size_t)L, sizeof(int));
+        ok = p.kv && p.ik && p.ig && p.pk && p.win && p.st && p.kv_valid && p.pool_valid;
+    }
+    for (int i = ch->lo; i < L && ok; i++) {
+        if (c->is_full[i]) {
+            /* the chain's latent element (float16 with COLI_VK_KV16): a place's rows go up and are read as its own */
+            p.kv[i].lat = vkc_buf((size_t)ch->dev_rows * c->kv_lora * (ch->lat16 ? 2 : sizeof(float)), VKC_DEV);
+            p.kv[i].cap = ch->dev_rows; p.kv[i].h = ch->lat16;
+            p.ik[i] = vkc_buf((size_t)ch->cap * ID * sizeof(float), VKC_DEV);
+            p.ig[i] = vkc_buf((size_t)ch->cap * ID * sizeof(float), VKC_DEV);
+            p.pk[i] = vkc_buf((size_t)(ch->cap / pool + 1) * ID * sizeof(float), VKC_DEV);
+            ok = p.kv[i].lat && p.ik[i] && p.ig[i] && p.pk[i];
+        } else {
+            p.win[i] = vkc_buf((size_t)3 * c->kda_proj * c->conv_k * sizeof(float), VKC_DEV);
+            p.st[i] = vkc_buf((size_t)c->kda_heads * c->kda_hd * c->kda_hd * sizeof(float), VKC_DEV);
+            ok = p.win[i] && p.st[i];
+        }
+    }
+    if (ok) { ch->pl[ch->npl] = p; return ch->npl++; }
+    g53c_place_free(ch, &p);
+    ch->pl_full = 1;
+    fprintf(stderr, "[VK] glm53 chain: %d session%s state on the device (one more takes %.2f GiB, %.2f GiB free); the "
+                    "others hand a place over\n", ch->npl, ch->npl == 1 ? "'s" : "s'", need / 1073741824.0, fr / 1073741824.0);
+    return -1;
+}
+static void g53c_places_report(void) {
+    G53Chain *ch = g_g53c;
+    if (!ch || !ch->pl) return;
+    int held = 0; for (int k = 0; k < ch->npl; k++) held += ch->pl[k].s != NULL || k == ch->pl_cur;
+    fprintf(stderr, "[VK] glm53 chain: KV_SLOTS=%d: %d sessions' state on the device (%d places), %llu switches between them, "
+                    "%llu handed over\n", g_n_slots, held, ch->npl, ch->pl_switches, ch->pl_handed);
+}
+static int g53c_sync_one(const GModel *m, const GSession *s, G53Chain *ch);
+/* s takes the device: its place's arrays the chain's; a new one when it has none, else the place used longest ago
+ * (its session's state read back to the host first: it is taken up from there when it comes back) */
+static int g53c_place_enter(G53Chain *ch, const GModel *m, const GSession *s) {
+    if (!ch->pl) {
+        if (!(ch->pl = calloc((size_t)g_n_slots, sizeof *ch->pl))) return 0;
+        ch->npl = 1; ch->pl_cur = 0;
+        g53c_place_save(ch);   /* the chain's own arrays: the first place, its owner's */
+        fprintf(stderr, "[VK] glm53 chain: KV_SLOTS=%d: each session's state on the device while there is room (%.2f GiB a "
+                        "session at %d positions), a decode step of each in turn\n", g_n_slots, g53c_place_bytes(ch, m) / 1073741824.0, ch->cap);
+    }
+    ch->pl_clock++;
+    int k = g53c_place_of(ch, s);
+    if (k == ch->pl_cur) { ch->pl[k].used = ch->pl_clock; return 1; }
+    g53c_place_save(ch);
+    if (k < 0) {
+        for (int j = 0; j < ch->npl && k < 0; j++) if (!ch->pl[j].s) k = j;
+        if (k < 0) k = g53c_place_new(ch, m);
+        if (k < 0) {   /* hand the oldest over: its session's state to the host */
+            for (int j = 0; j < ch->npl; j++) if (k < 0 || ch->pl[j].used < ch->pl[k].used) k = j;
+            if (k < 0) return 0;
+            g53c_place_load(ch, k);
+            if (!g53c_sync_one(m, ch->owner, ch)) return 0;
+            ch->pl_handed++;
+        }
+        g53c_place_load(ch, k);
+        ch->owner = s; ch->where = G53C_HOST;
+        for (int i = 0; i < ch->lo + ch->n; i++) ch->kv_valid[i] = ch->pool_valid[i] = 0;
+    } else g53c_place_load(ch, k);
+    ch->pl[k].used = ch->pl_clock;
+    ch->pl_switches++;
+    return 1;
+}
 /* One chain's copy of s's KDA state read back into the host's (DEV: BOTH); 0 = the
  * device was lost on the way (where stays DEV). */
 static int g53c_sync_one(const GModel *m, const GSession *s, G53Chain *ch) {
@@ -204,6 +347,16 @@ static int g53c_sync_one(const GModel *m, const GSession *s, G53Chain *ch) {
 /* The host's copy of s's KDA state made current (before anything reads it there). */
 static void g53c_sync_host(const GModel *m, const GSession *s) {
     G53Chain *ch = g_g53c, *ch2 = g_g53c2;
+    int pk = g53c_place_of(ch, s);
+    if (pk >= 0 && pk != ch->pl_cur) {   /* a parked place: its state read back where it is */
+        if (ch->pl[pk].where != G53C_DEV) return;
+        const int cur = ch->pl_cur;
+        g53c_place_save(ch); g53c_place_load(ch, pk);
+        if (g53c_sync_one(m, s, ch)) g53c_rec_reset(ch, s->filled);
+        else fprintf(stderr, "[VK] glm53 chain: the device was lost holding a session's KDA state\n");
+        g53c_place_save(ch); g53c_place_load(ch, cur);
+        return;
+    }
     int dev = (ch && ch->ok && ch->owner == s && ch->where == G53C_DEV) ||
               (ch2 && ch2->ok && ch2->owner == s && ch2->where == G53C_DEV);
     if (!dev || !s) return;
@@ -216,6 +369,9 @@ static void g53c_sync_host(const GModel *m, const GSession *s) {
 /* The host wrote s's KDA state (a restored pin or state). */
 static void g53c_host_wrote(const GSession *s) {
     for (int d = 0; d < 2; d++) { G53Chain *ch = g53c_of(d); if (ch && ch->owner == s) ch->where = G53C_HOST; }
+    G53Chain *ch = g_g53c;
+    int pk = g53c_place_of(ch, s);
+    if (pk >= 0 && pk != ch->pl_cur) ch->pl[pk].where = G53C_HOST;   /* a parked place's state goes up again too */
 }
 /* s goes away: whatever the devices hold for it goes with it. */
 static void g53c_session_gone(const GSession *s) {
@@ -223,6 +379,9 @@ static void g53c_session_gone(const GSession *s) {
         G53Chain *ch = g53c_of(d);
         if (ch && ch->owner == s) { ch->owner = NULL; ch->where = G53C_HOST; }
     }
+    G53Chain *ch = g_g53c;
+    int pk = g53c_place_of(ch, s);
+    if (pk >= 0 && pk != ch->pl_cur) { ch->pl[pk].s = NULL; ch->pl[pk].where = G53C_HOST; }   /* its place is free */
 }
 /* The CPU runs one chain's layers of s from `start`: the device's state stale after (and
  * the MLA rows from start on). */
@@ -237,6 +396,17 @@ static void g53c_cpu_one(const GModel *m, G53Chain *ch, int start) {
 /* A CPU forward of s from `start`: its state current on the host first. */
 static void g53c_cpu_step(const GModel *m, const GSession *s, int start) {
     G53Chain *ch = g_g53c;
+    int pk = g53c_place_of(ch, s);
+    if (ch && ch->ok && pk >= 0 && pk != ch->pl_cur) {   /* a parked place: its state current on the host, its rows stale */
+        g53c_sync_host(m, s);
+        G53cPlace *p = &ch->pl[pk];
+        p->where = G53C_HOST;
+        for (int i = ch->lo; i < ch->lo + ch->n; i++) {
+            if (p->kv_valid[i] > start) p->kv_valid[i] = start;
+            if (p->pool_valid[i] > start / m->c.index_kpool) p->pool_valid[i] = start / m->c.index_kpool;
+        }
+        return;
+    }
     if (!ch || !ch->ok || ch->owner != s) return;
     g53c_sync_host(m, s);
     for (int d = 0; d < 2; d++) { G53Chain *x = g53c_of(d); if (x && x->ok && x->owner == s) g53c_cpu_one(m, x, start); }
@@ -312,6 +482,18 @@ static int g53c_res(VkcBuf **b, size_t floats, int kind) {
 }
 static int g53c_scratch(G53Chain *ch, const GModel *m, int rows, int ctx);
 
+/* COLI_VK_KV16 (on): the MLA layers' latent mirror in float16 where the device takes it (vkc_mla_lat16_ready) and
+ * the mirror is whole; the host's cache stays float32, so the device's attention reads each position's latent
+ * rounded to the nearest half. Half the latent's room: the plan keeps twice the context before the split (which
+ * keeps float32). The index keys, pool gates and pooled keys stay float32. */
+static int g53c_lat16_env(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_KV16"); on = !(e && *e == '0'); }
+    return on;
+}
+static int g53c_lat16_want(const Cfg *c) {
+    return g53c_lat16_env() && c->kv_lora % 2 == 0 && (!vkc_ready() || vkc_mla_lat16_ready());
+}
 /* The fit (vkc_fit), before any upload: each layer's device bytes (the mHC mixes and its
  * matrices as g53c_setup uploads them, its share of the parameter arena, a KDA layer's
  * state and window, an MLA layer's caches at the first size g53c_mirror gives them), the
@@ -338,7 +520,8 @@ static void g53c_fit_plan(GModel *m) {
         }
         lb[i] += g53c_arena_floats(c, i) * sizeof(float);
         if (c->is_full[i])
-            mir[i] = vkc_fit_buf((size_t)cap0 * c->kv_lora * sizeof(float)) + 2 * vkc_fit_buf((size_t)ctx0 * ID * sizeof(float)) +
+            mir[i] = vkc_fit_buf((size_t)cap0 * c->kv_lora * (g53c_lat16_want(c) ? 2 : sizeof(float))) +
+                     2 * vkc_fit_buf((size_t)ctx0 * ID * sizeof(float)) +
                      vkc_fit_buf((size_t)(ctx0 / c->index_kpool + 1) * ID * sizeof(float));
         else
             lb[i] += vkc_fit_buf((size_t)3 * P * c->conv_k * sizeof(float)) +
@@ -586,25 +769,42 @@ static int g53c_mirror(G53Chain *ch, const GModel *m, int need, int limit, int r
     if (coli_kv_plan()) cap = limit;   /* planned: the slot's whole context at the first, never grown (coli_kv_plan.h) */
     if (cap > limit) cap = limit;
     if (cap < need) return 0;
-    size_t row = (size_t)c->kv_lora * sizeof(float);
-    if (ch->n_mla && !vkc_kv_plan(&ch->ks, g53c_name(ch), ch->n_mla, row, cap, rows, 1, (size_t)ch->n_mla * ch->dev_rows * row)) return 0;
+    /* float16 first (half the room); a mirror that still needs the split keeps float32, which the split's slots take */
+    int h = g53c_lat16_want(c);
+    size_t row = (size_t)c->kv_lora * (h ? 2 : sizeof(float)), held = (size_t)ch->n_mla * ch->dev_rows * c->kv_lora * (ch->lat16 ? 2 : 4);
+    g_vkc_kv_quiet = h;   /* the float16 trial says nothing: the plan that stands does */
+    const int planned = !ch->n_mla || vkc_kv_plan(&ch->ks, g53c_name(ch), ch->n_mla, row, cap, rows, 1, held);
+    g_vkc_kv_quiet = 0;
+    if (!planned) return 0;
+    if (h && ch->ks.on) {
+        h = 0; row = (size_t)c->kv_lora * sizeof(float);
+        if (ch->n_mla && !vkc_kv_plan(&ch->ks, g53c_name(ch), ch->n_mla, row, cap, rows, 1, held)) return 0;
+    }
     int dr = ch->ks.on ? ch->ks.rows : cap;
     for (int i = lo; i < hi; i++) {
         if (!c->is_full[i]) continue;
         vkc_free(ch->kv[i].lat); vkc_free(ch->ik[i]); vkc_free(ch->ig[i]); vkc_free(ch->pk[i]);
-        ch->kv[i] = (VkcMlaCache){NULL, NULL, 0}; ch->ik[i] = ch->ig[i] = ch->pk[i] = NULL;
+        ch->kv[i] = (VkcMlaCache){NULL, NULL, 0, 0}; ch->ik[i] = ch->ig[i] = ch->pk[i] = NULL;
         ch->kv_valid[i] = ch->pool_valid[i] = 0;
     }
     ch->cap = 0; ch->dev_rows = 0;
     for (int i = lo; i < hi; i++) {
         if (!c->is_full[i]) continue;
-        ch->kv[i].lat = vkc_buf((size_t)dr * c->kv_lora * sizeof(float), VKC_DEV); ch->kv[i].cap = dr;
+        ch->kv[i].lat = vkc_buf((size_t)dr * c->kv_lora * (h ? 2 : sizeof(float)), VKC_DEV); ch->kv[i].cap = dr; ch->kv[i].h = h;
         ch->ik[i] = vkc_buf((size_t)cap * ID * sizeof(float), VKC_DEV);
         ch->ig[i] = vkc_buf((size_t)cap * ID * sizeof(float), VKC_DEV);
         ch->pk[i] = vkc_buf((size_t)(cap / pool + 1) * ID * sizeof(float), VKC_DEV);
         if (!ch->kv[i].lat || !ch->ik[i] || !ch->ig[i] || !ch->pk[i]) return 0;
     }
-    ch->cap = cap; ch->dev_rows = dr;
+    ch->cap = cap; ch->dev_rows = dr; ch->lat16 = h;
+    static int said = -1;
+    if (ch->n_mla && said != h) {
+        said = h;
+        fprintf(stderr, "[VK] %s chain: the MLA latent mirror in %s (%.1f MiB a layer at %d positions)%s\n", g53c_name(ch),
+                h ? "float16" : "float32", (double)dr * c->kv_lora * (h ? 2 : 4) / 1048576.0, dr,
+                h ? "" : g53c_lat16_env() ? (ch->ks.on ? "; the split keeps float32" : "; the device takes no float16 latent")
+                                          : "; COLI_VK_KV16=0");
+    }
     return 1;
 }
 
@@ -631,7 +831,17 @@ static int g53c_push(G53Chain *ch, const GModel *m, const GSession *s, int start
             ok = vkc_kv_push(&ch->ks, ch->mla_ord[i], &pl, 1, start);
         }
         if (n <= 0 || !ok) continue;
-        ok = (ch->ks.on || vkc_write(ch->kv[i].lat, (size_t)t0 * K, ls->latent + (size_t)t0 * K, (size_t)n * K * sizeof(float))) &&
+        if (ok && !ch->ks.on && ch->kv[i].h) {   /* float16: the host's rows rounded as the device rounds its own */
+            size_t e = (size_t)n * K;
+            if (ch->lat16_cap < e) {
+                uint16_t *nb = realloc(ch->lat16_up, e * sizeof *nb);
+                if (!nb) return 0;
+                ch->lat16_up = nb; ch->lat16_cap = e;
+            }
+            kv16_pack(ch->lat16_up, ls->latent + (size_t)t0 * K, (int64_t)e);
+            ok = vkc_write(ch->kv[i].lat, (size_t)t0 * K / 2, ch->lat16_up, e * 2);
+        } else if (ok && !ch->ks.on) ok = vkc_write(ch->kv[i].lat, (size_t)t0 * K, ls->latent + (size_t)t0 * K, (size_t)n * K * sizeof(float));
+        ok = ok &&
              vkc_write(ch->ik[i], (size_t)t0 * ID, ls->ikeys + (size_t)t0 * ID, (size_t)n * ID * sizeof(float)) &&
              vkc_write(ch->ig[i], (size_t)t0 * ID, ls->igates + (size_t)t0 * ID, (size_t)n * ID * sizeof(float));
         ch->kv_valid[i] = start;
@@ -733,13 +943,50 @@ static void g53c_retry(void) {
     if (g_vk_chain || !ch || !ch->ok || !ch->failed || g_g53c2 || !vkc_chain_retry("glm53")) return;
     ch->owner = NULL; ch->where = G53C_HOST;
     for (int i = 0; i < ch->lo + ch->n; i++) ch->kv_valid[i] = ch->pool_valid[i] = 0;
+    for (int k = 0; ch->pl && k < ch->npl; k++) {   /* every place's session from the host, which g53c_recover made current */
+        if (k == ch->pl_cur) continue;
+        G53cPlace *p = &ch->pl[k];
+        p->s = NULL; p->where = G53C_HOST;
+        for (int i = 0; i < ch->lo + ch->n; i++) p->kv_valid[i] = p->pool_valid[i] = 0;
+    }
     ch->failed = 0; g_vk_chain = g_g53c_mode ? g_g53c_mode : 1;
+}
+/* the CPU rebuilds the devices' layers of s up to `upto` from the loaded place's recorded rows */
+static void g53c_rebuild(GModel *m, GSession *s, G53Chain *ch, int upto, int hi, const char *nm) {
+    const Cfg *c = &m->c; int H = c->hc_mult, D = c->hidden;
+    if (!ch->rec_ok || ch->rec_base + ch->rec_len < upto) {
+        fprintf(stderr, "[VK] %s chain: the device was lost with a KDA state its recorded rows do not describe -- stopping "
+                        "(COLI_VK_CHAIN=0 keeps the state on the CPU)\n", nm);
+        exit(1);
+    }
+    int n = upto - ch->rec_base;
+    if (n <= 0) return;
+    float *xs = malloc((size_t)n * H * D * sizeof(float)), *xn = malloc((size_t)n * H * D * sizeof(float));
+    if (!xs || !xn) { fprintf(stderr, "OOM rebuilding the state\n"); exit(1); }
+    for (int t = 0; t < n; t++) for (int h = 0; h < H; h++)
+        memcpy(xs + ((size_t)t * H + h) * D, ch->rec + (size_t)t * D, (size_t)D * sizeof(float));
+    run_layers(m, s, xs, xn, n, ch->rec_base, 0, hi);
+    free(xs); free(xn);
 }
 static void g53c_recover(GModel *m, GSession *s, int start, int dev0, int dev2, const G53Chain *who) {
     G53Chain *ch = g_g53c, *ch2 = g_g53c2;
     if (g_vk_chain) g_g53c_mode = g_vk_chain;
     g_vk_chain = 0;
     if (!ch) return;
+    if (ch->pl) {   /* the parked places whose sessions' newest KDA state was on the device: rebuilt first */
+        const int cur = ch->pl_cur;
+        for (int k = 0; k < ch->npl; k++) {
+            if (k == cur || !ch->pl[k].s || ch->pl[k].where != G53C_DEV) continue;
+            g53c_place_save(ch); g53c_place_load(ch, k);
+            GSession *ps = (GSession *)ch->owner;
+            fprintf(stderr, "[VK] %s chain: %s; rebuilding a parked session's state of %d positions on the host's path\n",
+                    g53c_name(who), vkc_lost_any() ? "the device was lost" : "the chain stopped, the device stays", ps->filled - ch->rec_base);
+            g53c_rebuild(m, ps, ch, ps->filled, ch->lo + ch->n, g53c_name(who));
+            ch->where = G53C_HOST;
+            g53c_place_save(ch);
+        }
+        g53c_place_load(ch, cur);
+    }
     int had = ch->owner == s && (dev0 || dev2);
     int hi = ch->lo + ch->n + (dev2 && ch2 ? ch2->n : 0);   /* the layers whose state the devices held */
     for (int d = 0; d < 2; d++) {
@@ -892,7 +1139,9 @@ static int g53c_forward(GModel *m, GSession *s, float *streams, int n, int start
     if (g_vk_chain == COLI_VK_CHAIN_PREFILL && n <= 2) return 0;
     if (ch2 && (!ch2->ok || ch2->failed || ch2->lo != ch->lo + ch->n)) ch2 = NULL;
     const Cfg *c = &m->c; int L = c->n_layers, D = c->hidden, H = c->hc_mult, HD = H * D;
-    if (ch->owner != s) {                       /* another session takes the devices */
+    if (ch->owner != s && g53c_places_want(ch) && g53c_place_enter(ch, m, s)) {
+        /* its place: its state and rows on the device as it left them */
+    } else if (ch->owner != s) {                /* another session takes the devices */
         if (ch->owner) g53c_sync_host(m, ch->owner);
         for (int d = 0; d < 2; d++) {
             G53Chain *x = g53c_of(d);
