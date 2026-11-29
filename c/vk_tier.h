@@ -384,6 +384,9 @@ int  vkt_host_pairs_w(const VktHostExpert *const *hx, const float *const *xr, in
 int  vkt_host_pool_on(void);
 /* the device memory the budget left for a prompt chunk's staging (VktConfig.stage), 0 none */
 size_t vkt_stage_room(void);
+/* the device memory the tier's budget has still to take on its primary device (its blocks
+ * grow as the experts arrive), 0 off or full */
+size_t vkt_budget_unfilled(void);
 /* host[e]: 1 where layer `layer`'s expert e is in vkt_dev_table's entries from the host pool
  * (a prompt chunk stages those into VRAM: vk_dmoe.h); returns how many, -1 when off */
 int  vkt_dev_host(int layer, uint8_t *host);
@@ -403,6 +406,7 @@ size_t vkt_take_back(size_t bytes);
 #else
 static inline int vkt_host_pool_on(void){return 0;}
 static inline size_t vkt_stage_room(void){return 0;}
+static inline size_t vkt_budget_unfilled(void){return 0;}
 static inline int vkt_dev_host(int l,uint8_t *h){(void)l;(void)h;return -1;}
 static inline int vkt_score(int l,uint64_t *s){(void)l;(void)s;return -1;}
 static inline size_t vkt_give_back(size_t b){(void)b;return 0;}

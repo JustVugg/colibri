@@ -694,6 +694,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"GLM53_DUMP_INDEX",                 CE_BOOL  , CE_GLM53                                        , 0             , NULL},
     {"GLM53_EXPERT_GB",                  CE_FLOAT , CE_GLM53                                        , 0             , NULL},
     {"GLM53_MAXT",                       CE_INT   , CE_GLM53                                        , 0             , NULL},
+    {"GLM53_MUX", CE_INT, CE_GLM53, 0, NULL},
     {"GLM53_NUCLEUS", CE_BOOL, CE_GLM53, 0, NULL},
     {"GLM53_PREFILL_CHUNK",              CE_INT   , CE_GLM53                                        , 0             , NULL},
     {"GLM53_REWIND", CE_INT, CE_GLM53, 0, NULL},

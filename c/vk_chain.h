@@ -702,6 +702,9 @@ int vkc_dsv4_swiglu(VkcBuf *a, VkcBuf *b, VkcBuf *y, const VkcDsSwiglu *p);
  * the cap; below 256 keep the rows that fit, at least one. Decided once per engine
  * and printed as a [VK] line. */
 int vkc_chunk_rows(const char *engine, size_t row_bytes);
+/* The room an engine's plan keeps on device 0 for its conversations' places (KV_SLOTS > 1,
+ * COLI_KV_PLAN): set when the tier is sized, before the first chunk; vkc_chunk_rows leaves it. */
+void vkc_set_places_room(size_t bytes);
 /* 1 when the chunk is the budget's (COLI_VK_CHAIN_ROWS unset or "auto"): an engine that
  * blocks a prompt on the host before the chain (MiMo's MIMO_CHUNK, DeepSeek V4's
  * V4_PREFILL_CHUNK) then hands the chain blocks of the chain's chunk; with
