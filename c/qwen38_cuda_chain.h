@@ -1954,6 +1954,13 @@ static void q38cc_pool_init(Model *m) {
     }
     free(hot);
     if (ch->pool_n == all && full) q38cc_promote_init(ch, m);
+    /* the partial pool's promotions where the pool lacks experts the card leaves (the SSD's regime). A pool that
+     * holds every one of them but not the card's own (a RAM cap the card's set leaves room in) keeps the card's
+     * set: a promotion there put out an expert RAM held nowhere else, which the file then gave back (an RTX 5090,
+     * Qwen3.8 IQ1_M at --ram 16: 1671 of 1671 pooled, 0.3-1.4 GB read a request, decode 15-55% slower) */
+    else if (q38cc_promote_partial_on() && q38cc_promote_rate() > 0 && g_q38_gguf && !(gbs && *gbs) && ch->pool_n > 0 && ch->pool_n >= left)
+        fprintf(stderr, "[chain] qwen38: the host pool holds every expert the card leaves (%d): the card keeps its set, no "
+                        "promotions from the file\n", ch->pool_n);
     else if (q38cc_promote_partial_on() && q38cc_promote_rate() > 0 && g_q38_gguf && !(gbs && *gbs) && ch->pool_n > 0 && ch->pool_of) {
         /* the SSD's regime: the card learns the conversation from the experts the pool and the file give it */
         size_t mx = 0;
