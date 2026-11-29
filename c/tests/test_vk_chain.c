@@ -1548,7 +1548,7 @@ static void test_mla(MlaCase c) {
         for (int o = 0; o < D; o++) { double t = 0; for (int i = 0; i < H * V; i++) t += (double)Wo[(size_t)o * H * V + i] * ctx[i]; ref[(size_t)s * D + o] = (float)t; }
     }
     /* the device */
-    VkcMlaCache cc = {up(lat, (size_t)cap * K), R ? up(rope, (size_t)cap * R) : NULL, cap};
+    VkcMlaCache cc = {up(lat, (size_t)cap * K), R ? up(rope, (size_t)cap * R) : NULL, cap, 0};
     VkcMlaScratch scr = {0};
     VkcBuf *xb = vkc_buf((size_t)(S * D + 16) * 4, VKC_DEV), *csb = R ? up(cs, (size_t)S * R) : NULL;
     VkcBuf *gb = up(gate, (size_t)S * H * V), *ob = vkc_buf((size_t)S * D * 4, VKC_DEV);
@@ -1572,6 +1572,35 @@ static void test_mla(MlaCase c) {
           "ok %d err %.2e latent %.2e rope %.2e", H, Q, R, V, K, c.q_lora, S, pb, c.kv_start, c.style, c.split, c.list, c.gate,
           c.fq, c.fkv, c.fo, ok, e, el, er);
     if (getenv("VKC_TEST_VERBOSE")) printf("mla case H %d K %d S %d: err %.2e latent %.2e rope %.2e\n", H, K, S, e, el, er);
+    /* the same layer over float16 caches (a VkcMlaCache with h: GLM-5.3's KV16 mirror): the earlier rows the host's
+     * rounded (kv16_pack), the step's rows rounded on the device to the same halves, the host's copy of them the
+     * float32 path's bits, the output within the halves' rounding of the reference */
+    if (!(K % 2) && !(R % 2) && vkc_mla_lat16_ready()) {
+        uint16_t *lh = malloc((size_t)cap * K * 2), *rh = malloc((size_t)cap * (R ? R : 1) * 2);
+        kv16_pack(lh, lat, (int64_t)cap * K);
+        if (R) kv16_pack(rh, rope, (int64_t)cap * R);
+        VkcMlaCache hc = {vkc_buf((size_t)cap * K * 2, VKC_DEV), R ? vkc_buf((size_t)cap * R * 2, VKC_DEV) : NULL, cap, 1};
+        VkcBuf *ob3 = vkc_buf((size_t)S * D * 4, VKC_DEV), *dn3 = vkc_buf((size_t)S * KR * 4, VKC_DOWN);
+        int ok3 = hc.lat && (!R || hc.rope) && vkc_begin() && vkc_write(hc.lat, 0, lh, (size_t)cap * K * 2) &&
+                  (!R || vkc_write(hc.rope, 0, rh, (size_t)cap * R * 2)) && vkc_write(xb, 16, x, (size_t)S * D * 4) &&
+                  vkc_mla_qkv(&m, &scr, xb, 16, S, pb, csb, &hc, dn3, 0) && vkc_submit(0) &&
+                  vkc_begin() && vkc_write(sb, 0, sel, (size_t)S * selrow * 4) &&
+                  vkc_mla_attn(&m, &scr, S, pb, c.kv_start, &hc, c.list ? sb : NULL, 0, selrow, c.gate ? gb : NULL, 0, ob3, 0) &&
+                  vkc_submit(1);
+        float *y3 = down(ob3, 0, (size_t)S * D), *nl3 = (float *)vkc_ptr(dn3);
+        double e3 = relerr(y3, ref, (size_t)S * D, 1e-3);
+        size_t dd = 0, dh = 0;
+        for (size_t i = 0; i < (size_t)S * KR; i++) dd += memcmp(&nl3[i], &nl[i], 4) != 0;
+        uint16_t *got = malloc((size_t)S * K * 2);
+        if (ok3 && vkc_read(hc.lat, (size_t)pb * K / 2, got, (size_t)S * K * 2))
+            for (size_t i = 0; i < (size_t)S * K; i++) dh += got[i] != kv16_from(nl3[i]);
+        else ok3 = 0;
+        CHECK(ok3 && e3 < 5e-3 && !dd && !dh && !bad(y3, (size_t)S * D),
+              "mla H %d K %d R %d S %d pos %d list %d, float16 caches: ok %d err %.2e, %zu host rows' floats differ from float32's, "
+              "%zu mirror halves from the host's rounding", H, K, R, S, pb, c.list, ok3, e3, dd, dh);
+        if (getenv("VKC_TEST_VERBOSE")) printf("mla float16 caches H %d K %d R %d S %d: err %.2e, host rows %zu, mirror %zu\n", H, K, R, S, e3, dd, dh);
+        vkc_free(hc.lat); vkc_free(hc.rope); vkc_free(ob3); vkc_free(dn3); free(y3); free(lh); free(rh); free(got);
+    }
     /* the same layer over the split cache (vk_kvsplit.h): a device of a few blocks of 4,
      * the positions before them in the host's rows (lat, rope as given) */
     if (vkc_kvs_ready()) {
@@ -1581,8 +1610,8 @@ static void test_mla(MlaCase c) {
         int plan = vkc_kv_plan(&ks, "test", 1, (size_t)KR * 4, cap, S, c.list, 0);
         unsetenv("COLI_VK_KV_DEVICE_ROWS"); unsetenv("COLI_VK_KV_BLOCK");
         if (plan == 2) {
-            VkcMlaCache dc = {vkc_buf((size_t)ks.rows * K * 4, VKC_DEV), R ? vkc_buf((size_t)ks.rows * R * 4, VKC_DEV) : NULL, ks.rows};
-            VkcMlaCache tc = {vkc_buf((size_t)S * K * 4, VKC_DEV), R ? vkc_buf((size_t)S * R * 4, VKC_DEV) : NULL, S};
+            VkcMlaCache dc = {vkc_buf((size_t)ks.rows * K * 4, VKC_DEV), R ? vkc_buf((size_t)ks.rows * R * 4, VKC_DEV) : NULL, ks.rows, 0};
+            VkcMlaCache tc = {vkc_buf((size_t)S * K * 4, VKC_DEV), R ? vkc_buf((size_t)S * R * 4, VKC_DEV) : NULL, S, 0};
             VkcKvPart pt[2] = {{1, K, lat, 0, dc.lat, 0, 0}, {1, R ? R : 1, rope, 0, dc.rope, 0, 0}};
             VkcBuf *ob2 = vkc_buf((size_t)S * D * 4, VKC_DEV), *dn2 = vkc_buf((size_t)S * KR * 4, VKC_DOWN);
             vkc_kv_place(&ks, 0, pb, S);

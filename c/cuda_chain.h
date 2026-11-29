@@ -556,6 +556,9 @@ typedef struct ColiCudaChainOps {
     int  (*relattn_rows)(CcBuf *q, CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau,
                          CcBuf *pos, CcBuf *part, int nc, int whole1, const CcRelAttn *p);
     int  (*ink2_kv_put_rows)(CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *kvs, CcBuf *pos, int rows, int KV, int hd, int cap, int vs_off);
+    /* mla_lat16: the latent and rope caches mla_core reads in float16 (offsets in halves) for the calls after; returns
+     * the one before (on < 0: asks) */
+    int  (*mla_lat16)(int on);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -968,6 +971,12 @@ static inline int cc_ink2_kv_put_rows(CcBuf *ktab, CcBuf *vtab, int tab_off, CcB
                                       int vs_off) {
     return cc_ink2_rows_ready() ? cc_ops()->ink2_kv_put_rows(ktab, vtab, tab_off, kvs, pos, rows, KV, hd, cap, vs_off) : 0;
 }
+/* GLM-5.3's latent mirror in float16 (mla_lat16): 1 when the module takes it and the float16 copies (kvh) */
+static inline int cc_mla_lat16_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, mla_lat16) + sizeof t->mla_lat16 && t->mla_lat16 && cc_kvh_ready();
+}
+static inline int cc_mla_lat16(int on) { return cc_mla_lat16_ready() ? cc_ops()->mla_lat16(on) : 0; }
 #endif
 
 #ifdef __cplusplus
