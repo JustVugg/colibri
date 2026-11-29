@@ -2884,6 +2884,29 @@
       },
       "old_skip_waived": false,
       "G5": "HOLD"
+    },
+    "configured_full_CPU_admission": {
+      "id": "CASCADE-Q36-G5-CONFIGURED-002",
+      "source_commit": "b61df330e0d15514c6fb0797701d5aaf03a76665",
+      "admitted": true,
+      "native_inventory_entries": 295,
+      "evidence": [
+        "full-regression-plan.json",
+        "full-regression-plan-v2.json",
+        "full-regression-preflight.json",
+        "full-regression-preflight-v2.json"
+      ],
+      "original_OS_dry_run_failure_preserved": true,
+      "scope": "Full configured Windows CPU C/Python inventory, canonical pinned fixtures, explicit skip ledger; admission is not regression success",
+      "GPU_jobs": 0,
+      "G5": "HOLD"
+    },
+    "recipient_HTTP_audit_proposal": {
+      "id": "CASCADE-Q36-G5-HTTP-PROPOSAL-001",
+      "evidence": "recipient-http-audit-proposal.json",
+      "status": "disabled until configured receipt evaluated and separate GPU release",
+      "GPU_jobs_launched": 0,
+      "measured_gain": null
     }
   }
 }

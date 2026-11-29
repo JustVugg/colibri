@@ -148,7 +148,9 @@ class RegistryTests(unittest.TestCase):
             self.assertFalse(retained["reviewed_integration"])
             self.assertFalse(retained["default_promoted"])
             self.assertFalse(retained["installed"])
-            expected = ("FIXTURE_REPAIRS_VALIDATED_GENERATED_QWEN_G5_SCOPE_OPEN"
+            expected = ("CONFIGURED_FULL_CPU_RECEIPT_EVALUATED_ACTUAL_RECIPIENT_AUDIT_OPEN"
+                        if "configured_full_CPU_regression" in self.registry
+                        else "FIXTURE_REPAIRS_VALIDATED_GENERATED_QWEN_G5_SCOPE_OPEN"
                         if "fixture_repairs" in self.registry
                         else "BASELINE_DISCRIMINATED_REQUIRED_FIXTURE_GAPS_OPEN"
                         if "regression_discrimination" in self.registry

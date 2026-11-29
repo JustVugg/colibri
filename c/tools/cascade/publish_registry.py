@@ -471,6 +471,43 @@ def main():
             "evidence": ["fixture-repair-results.json"] + [r["evidence"] for r in receipts],
             "finding": "All28 targeted OMP/path/stand-in-server tests pass with hostile OMP environment after test-only fixes; prior failures remain immutable. Provisioning setup failures/costs are retained rather than hidden.",
             "G5": "HOLD until required configured scope actually passes"})
+    full_admission_path = OUT / "full-regression-preflight-v2.json"
+    if full_admission_path.exists():
+        admission = json.loads(full_admission_path.read_text())
+        registry["configured_full_CPU_admission"] = {
+            "id": admission["experiment"], "source_commit": admission["source_commit"],
+            "admitted": admission["complete"], "native_inventory_entries": len(admission["C_inventory"]),
+            "evidence": ["full-regression-plan.json", "full-regression-plan-v2.json",
+                         "full-regression-preflight.json", "full-regression-preflight-v2.json"],
+            "original_OS_dry_run_failure_preserved": True,
+            "scope": "Full configured Windows CPU C/Python inventory, canonical pinned fixtures, explicit skip ledger; admission is not regression success",
+            "GPU_jobs": 0, "G5": "HOLD"}
+        registry["recipient_HTTP_audit_proposal"] = {
+            "id": "CASCADE-Q36-G5-HTTP-PROPOSAL-001",
+            "evidence": "recipient-http-audit-proposal.json",
+            "status": "disabled until configured receipt evaluated and separate GPU release",
+            "GPU_jobs_launched": 0, "measured_gain": None}
+    full_summary_path = OUT / "full-regression-summary.json"
+    if full_summary_path.exists():
+        full = json.loads(full_summary_path.read_text())
+        registry["configured_full_CPU_regression"] = {
+            key: full[key] for key in
+            ("id", "source_commit", "complete", "configured_successful",
+             "C_inventory", "C_build_complete", "C_executed", "C_status_counts",
+             "C_execution_complete", "Python_native_prerequisites_complete",
+             "Python_discovery_complete", "Python_tests_run", "Python_status_counts",
+             "Python_skip_classes", "mandatory_methods_not_passed", "G5", "remaining")}
+        registry["configured_full_CPU_regression"]["evidence"] = [
+            "full-regression-results.json", "full-regression-summary.json", "FULL_REGRESSION_RESULTS.md"]
+        registry["evidence_cost"]["configured_full_CPU_regression"] = full["cost"]
+        registry["procedure"]["gate_status"]["G5"] = full["G5"]
+        registry["next_experiment"]["status"] = "CONFIGURED_FULL_CPU_RECEIPT_EVALUATED_ACTUAL_RECIPIENT_AUDIT_OPEN"
+        registry["next_experiment"]["minimum_test"] = "Resolve recorded configured failures/mandatory gaps without waiving negatives, then separately release actual-recipient HTTP/tool/cancel/default/rollback audit"
+        registry["feedback"].append({
+            "id": "CASCADE-FB-012", "to": "Dory", "kind": "full_configured_CPU_receipt",
+            "evidence": "full-regression-summary.json",
+            "finding": "Fresh configured native/Python inventory and per-test skip/negative ledger retained; no admission/completion/skip is passed gain or promotion",
+            "G5": full["G5"]})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)
