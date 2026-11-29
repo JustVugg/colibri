@@ -1,0 +1,82 @@
+{
+  "base": "ab98f29f8acef3a48dc37838c3d896c9acc9b908",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "private_directory": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-serving-25idokkb",
+  "flags": [
+    "-D_FILE_OFFSET_BITS=64",
+    "-O3",
+    "-march=x86-64-v3",
+    "-fopenmp",
+    "-fno-fast-math",
+    "-ffp-contract=off",
+    "-DCOLI_CUDA",
+    "-Wno-unused-function",
+    "-Wno-unused-parameter"
+  ],
+  "link_flags": [
+    "-lm",
+    "-fopenmp",
+    "-static",
+    "-lpsapi"
+  ],
+  "steps": [
+    {
+      "reused_oracle_log": "original-oracle-0.log",
+      "log_sha256": "c529520f24e9cd07c5b5343dff6a396fa3087eb5d7478af317c2f16ebf147d41",
+      "output": "serve sampler: 1612 of 1612 draws as the full sort, argmax at temperature 0\r\nPASSED"
+    },
+    {
+      "reused_oracle_log": "candidate-oracle-0.log",
+      "log_sha256": "c529520f24e9cd07c5b5343dff6a396fa3087eb5d7478af317c2f16ebf147d41",
+      "output": "serve sampler: 1612 of 1612 draws as the full sort, argmax at temperature 0\r\nPASSED"
+    },
+    {
+      "reused_oracle_log": "candidate-oracle-1.log",
+      "log_sha256": "c529520f24e9cd07c5b5343dff6a396fa3087eb5d7478af317c2f16ebf147d41",
+      "output": "serve sampler: 1612 of 1612 draws as the full sort, argmax at temperature 0\r\nPASSED"
+    }
+  ],
+  "gpu_jobs": 0,
+  "installed_changes": false,
+  "complete": true,
+  "instrumented_header_sha256": "1ac0881f3515b113a9fde77ccda733bda91eee01509fe6f68d3a6b94b9ddb4ef",
+  "instrumented_engine_sha256": "d55490bb345266df5726f3e980a48969d5e1d04465eb4673e37d75ef3532e6c8",
+  "prior_failures": [
+    "CP1252 staging read repaired to UTF-8",
+    "cmd setup quoting failed after successful hosts/oracles; no model/GPU work. Reuse hosts; parse reviewed static SET lines."
+  ],
+  "backend_provenance": {
+    "kind": "retained installed reference binary, copied read-only to private staging",
+    "fresh_build_failure": "CUDA13 toolkit missing cuda_profiler_api.h; no kernel patch or new toolkit download",
+    "source_revision_of_binary": null,
+    "source_revision_note": "Unknown binary build revision; do not label it a fresh integration-base CUDA build",
+    "same_backend_all_arms": true,
+    "copied_files": [
+      "coli_cuda.dll",
+      "cudart64_12.dll"
+    ]
+  },
+  "artifacts": {
+    "candidate.exe": {
+      "bytes": 3219992,
+      "sha256": "30228d805608ec20bc09f45b2182eee38cb70e398a6500bf9dd651a94f2c2670"
+    },
+    "coli_cuda.dll": {
+      "bytes": 118558208,
+      "sha256": "e73e6c5aa2d6d5ef6486265b3db6582676b893017937f5e0cd5aaed9f8420cf6"
+    },
+    "cudart64_12.dll": {
+      "bytes": 573952,
+      "sha256": "c2c9a9c22a9bcba90e261825968836787b331038047a26770cffb7a583c28344"
+    },
+    "original.exe": {
+      "bytes": 3218595,
+      "sha256": "487d4e29eaa9cb286545c0e01b71acb1dc3f04fbef66ceed5900bf124fcce169"
+    }
+  },
+  "compiler": "gcc.exe (MinGW-W64 x86_64-ucrt-posix-seh, built by Brecht Sanders, r3) 16.2.0",
+  "finalization_wall_seconds": 0.5173375000013039,
+  "observed_prior_compile_oracle_seconds_rounded": 113.91,
+  "total_build_seconds": null,
+  "cost_note": "113.91 seconds is the sum of observed prior compile/oracle command durations, rounded; finalization excludes them. Total setup/developer wall time not instrumented."
+}

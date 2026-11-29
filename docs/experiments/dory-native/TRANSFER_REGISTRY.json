@@ -2010,8 +2010,8 @@
     "next_experiment": {
       "id": "CASCADE-Q36-SERVE-001",
       "plan": "docs/experiments/cascade/serving-admission.json",
-      "status": "REQUESTED_NOT_ADMITTED",
-      "approval_receipt": null,
+      "status": "USER_AUTHORIZED_BOUNDED_LOCAL_TRIAL",
+      "approval_receipt": "CASCADE-AUTH-20261129-001",
       "request_url": "https://github.com/JustVugg/colibri/pull/3161#issuecomment-7239912265",
       "inventory": "docs/experiments/cascade/recipient-inventory.json",
       "local_candidate_catalog": "docs/experiments/cascade/local-model-candidates.json",

@@ -3,10 +3,10 @@
   "version": 1,
   "cue": "DORY-M03",
   "procedure": "ADAPTIVE_TRANSFER_DOE, existing G0-G5",
-  "status": "REQUESTED_NOT_ADMITTED",
-  "admission_owner": "parent (Dory coordinating session)",
+  "status": "USER_AUTHORIZED_BOUNDED_LOCAL_TRIAL",
+  "admission_owner": "user explicitly authorizes autonomous bounded trial; Cascade serializes its private work",
   "request_url": "https://github.com/JustVugg/colibri/pull/3161#issuecomment-7239912265",
-  "approval_receipt": null,
+  "approval_receipt": "CASCADE-AUTH-20261129-001",
   "gpu_jobs_launched": 0,
   "measured_model_results": null,
   "target": {
@@ -45,7 +45,37 @@
       "Compare diagnostic-off original vs candidate-off control; verify selector on route",
       "Finite logits/full sampled token equality in load/correctness gate",
       "No kernel, activation regime, tensor representation or offload change"
-    ]
+    ],
+    "actual_backend_provenance": {
+      "kind": "retained installed reference binary, copied read-only to private staging",
+      "fresh_build_failure": "CUDA13 toolkit missing cuda_profiler_api.h; no kernel patch or new toolkit download",
+      "source_revision_of_binary": null,
+      "source_revision_note": "Unknown binary build revision; do not label it a fresh integration-base CUDA build",
+      "same_backend_all_arms": true,
+      "copied_files": [
+        "coli_cuda.dll",
+        "cudart64_12.dll"
+      ]
+    },
+    "artifacts": {
+      "candidate.exe": {
+        "bytes": 3219992,
+        "sha256": "30228d805608ec20bc09f45b2182eee38cb70e398a6500bf9dd651a94f2c2670"
+      },
+      "coli_cuda.dll": {
+        "bytes": 118558208,
+        "sha256": "e73e6c5aa2d6d5ef6486265b3db6582676b893017937f5e0cd5aaed9f8420cf6"
+      },
+      "cudart64_12.dll": {
+        "bytes": 573952,
+        "sha256": "c2c9a9c22a9bcba90e261825968836787b331038047a26770cffb7a583c28344"
+      },
+      "original.exe": {
+        "bytes": 3218595,
+        "sha256": "487d4e29eaa9cb286545c0e01b71acb1dc3f04fbef66ceed5900bf124fcce169"
+      }
+    },
+    "runtime_revision_known": false
   },
   "environment": {
     "SERVE": "1",
@@ -160,5 +190,6 @@
     "G4_G5": "not admitted; full API/tools/cancel/recovery/rollback and configured regression before integration"
   },
   "rollback": "Terminate private processes, remove no installed files; retain original runtime/profile/model hashes. Parent alone integrates any shared patch.",
-  "feedback": "Append observed fractions, pair results, failures and decision to existing TRANSFER_REGISTRY.json cascade section; preserve synthetic negatives"
+  "feedback": "Append observed fractions, pair results, failures and decision to existing TRANSFER_REGISTRY.json cascade section; preserve synthetic negatives",
+  "execution_caveat": "Retained backend binary revision unknown; same hash in all arms. Ambient desktop allowed/preserved, no physical exclusivity claim or deployment."
 }

@@ -10,6 +10,8 @@ OUT = Path(__file__).resolve().parents[3] / "docs/experiments/cascade"
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--request-url")
+    p.add_argument("--approved", action="store_true",
+                   help="Bind the existing explicit user approval receipt, never inferred from queue state")
     args = p.parse_args()
     inventory = json.loads((OUT / "recipient-inventory.json").read_text())
     prompts = {
@@ -107,6 +109,19 @@ def main():
         "rollback": "Terminate private processes, remove no installed files; retain original runtime/profile/model hashes. Parent alone integrates any shared patch.",
         "feedback": "Append observed fractions, pair results, failures and decision to existing TRANSFER_REGISTRY.json cascade section; preserve synthetic negatives",
     }
+    if args.approved:
+        receipt = json.loads((OUT / "autonomous-approval.json").read_text())
+        assert receipt["verbatim"] == "Appproved all for authonomous development"
+        plan["status"] = "USER_AUTHORIZED_BOUNDED_LOCAL_TRIAL"
+        plan["approval_receipt"] = receipt["id"]
+        plan["admission_owner"] = "user explicitly authorizes autonomous bounded trial; Cascade serializes its private work"
+        build_path = OUT / "serving-build.json"
+        if build_path.exists():
+            build = json.loads(build_path.read_text())
+            plan["build_block"]["actual_backend_provenance"] = build.get("backend_provenance")
+            plan["build_block"]["artifacts"] = build.get("artifacts")
+            plan["build_block"]["runtime_revision_known"] = False
+            plan["execution_caveat"] = "Retained backend binary revision unknown; same hash in all arms. Ambient desktop allowed/preserved, no physical exclusivity claim or deployment."
     (OUT / "serving-admission.json").write_text(json.dumps(plan, indent=2) + "\n")
     print(json.dumps({"id": plan["id"], "status": plan["status"],
                       "target": plan["target"], "blocks": plan["workload_blocks"],

@@ -92,8 +92,12 @@ class RegistryTests(unittest.TestCase):
         self.assertFalse(inventory["execution_ready"])
         plan = json.loads((OUT / "serving-admission.json").read_text())
         self.assertEqual(plan["target"]["weights_sha256"], inventory["weight_sha256"])
-        self.assertEqual(plan["status"], "REQUESTED_NOT_ADMITTED")
-        self.assertIsNone(plan["approval_receipt"])
+        if plan["approval_receipt"] is None:
+            self.assertEqual(plan["status"], "REQUESTED_NOT_ADMITTED")
+        else:
+            receipt = json.loads((OUT / "autonomous-approval.json").read_text())
+            self.assertEqual(plan["approval_receipt"], receipt["id"])
+            self.assertEqual(plan["status"], "USER_AUTHORIZED_BOUNDED_LOCAL_TRIAL")
         self.assertIsNone(plan["measured_model_results"])
         self.assertEqual(plan["gpu_jobs_launched"], 0)
         self.assertEqual(plan["phase_B"]["per_block_pairs"], [["off", "on"], ["on", "off"]])
