@@ -61,6 +61,8 @@ def main():
         admission = json.loads(args.admission.read_text())
         binding = json.loads((OUT / "prefix-fixture-binding-results.json").read_text())
         assert admission["complete"] and binding["complete"]
+        assert admission["plan_sha256"] == digest(plan_path), "admission plan drift"
+        assert admission["source_commit"] == full["source_commit"], "admission source drift"
     assert (c / "cascade-inventory.mk").read_text() == APPENDED
     make = full["make_command"]
     cc = next(x[3:] for x in make if x.startswith("CC="))
@@ -73,6 +75,8 @@ def main():
     env["PATH"] = str(Path(cc).parent) + os.pathsep + str(UTIL) + os.pathsep + env["PATH"]
     report = {"experiment": plan["id"], "preflight": not args.execute,
               "source_commit": full["source_commit"], "plan_sha256": digest(plan_path),
+              "driver_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT).decode().strip(),
+              "driver_sha256": digest(Path(__file__)),
               "original_receipt_sha256": digest(OUT / "full-regression-results.json"),
               "private_directory": str(private), "steps": [], "C_tests": [],
               "complete": False, "GPU_jobs": 0, "old_negatives_waived": False,

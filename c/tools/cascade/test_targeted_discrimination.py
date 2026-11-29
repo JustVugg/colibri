@@ -53,6 +53,24 @@ class TargetedTests(unittest.TestCase):
         self.assertFalse(valid_pe(raw))
         self.assertFalse(valid_pe(b"MZ"))
 
+    def test_cache_admission_preserves_initial_hold_and_only_explained_refresh(self):
+        old = json.loads((OUT / "C-cache-preflight.json").read_text())
+        new = json.loads((OUT / "C-cache-preflight-v2.json").read_text())
+        diagnostic = json.loads((OUT / "C-cache-invalidation-diagnostic.json").read_text())
+        self.assertFalse(old["complete"])
+        self.assertTrue(new["complete"])
+        self.assertEqual(new["sealed_cache_verified"], 135)
+        self.assertEqual(new["native_source_files_verified"], 666)
+        self.assertEqual(new["sealed_entries_planned_for_rebuild"], old["sealed_entries_planned_for_rebuild"])
+        self.assertEqual(new["sealed_entries_planned_for_rebuild"],
+                         ["tests/test_olmoe_segment_lifecycle.exe"])
+        self.assertEqual(new["configured_unique_entries"] + sum(n-1 for n in new["duplicate_aliases"].values()),
+                         new["configured_entries"])
+        self.assertTrue(diagnostic["dry_run_only"])
+        self.assertEqual(diagnostic["native_compilations"], 0)
+        self.assertFalse(diagnostic["old_failure_waived"])
+        self.assertIn("Historical", new["compiler_seal_scope"])
+
 
 if __name__ == "__main__":
     unittest.main()
