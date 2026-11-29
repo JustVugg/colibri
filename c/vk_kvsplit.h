@@ -209,6 +209,10 @@ static size_t vkc_dev_avail(void) {
  * layer): the decision compares those bytes with the budget, the tables cover cap
  * positions and the split keeps the same rows in every layer. */
 static int g_vkc_kv_quiet;   /* a trial plan (an engine asking whether a smaller row avoids the split): no line */
+/* the room an engine's step needs beside a split mirror (its scratch for some rows and a margin): the split leaves
+ * it. Without it the split took four fifths of the free memory and the step the rest: Qwen3.8-27B on a V100 with
+ * 1.5 GiB left beside its weights had no room for one row, and the whole prompt ran on the CPU (#3170) */
+static size_t g_vkc_kv_keep;
 static int vkc_kv_plan_need(VkcKvSplit *ks, const char *engine, int nl, size_t row_bytes, int cap, int chunk, int selects,
                             size_t held, size_t need_bytes) {
     vkc_kv_free(ks);
@@ -226,6 +230,7 @@ static int vkc_kv_plan_need(VkcKvSplit *ks, const char *engine, int nl, size_t r
     } else {
         size_t avail = vkc_dev_avail() + held;
         size_t room = avail / 10 * 8;          /* a fifth for scratch, frames and the rest */
+        if (g_vkc_kv_keep) { const size_t left = avail > g_vkc_kv_keep ? avail - g_vkc_kv_keep : 0; if (left < room) room = left; }
         if (need <= room) return 1;
         rows = (long)(room / ((size_t)nl * row_bytes));
     }

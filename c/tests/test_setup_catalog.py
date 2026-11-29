@@ -84,7 +84,8 @@ class Recommendation(unittest.TestCase):
         self.assertEqual({r["entry"].id: r["status"] for r in rows}["qwen36-35b"], "tight")
 
     def test_nothing_fits(self):
-        rows = setup_catalog.recommend(4 * GB, 1000 * GB)
+        # 2 GB: below the smallest entry's 3 (Ternary-Bonsai-2-4B, which 4 GB runs)
+        rows = setup_catalog.recommend(2 * GB, 1000 * GB)
         self.assertIsNone(recommended(rows))
         self.assertFalse(any(r["fits"] for r in rows))
 
@@ -112,6 +113,23 @@ class Recommendation(unittest.TestCase):
         speeds = {r["entry"].id: r["est"]["tok_s"] for r in rows if r.get("est")}
         self.assertEqual(recommended(rows), max(speeds, key=speeds.get))
         self.assertEqual(recommended(rows), "qwen38-flash-next-iq2xs")
+
+    def test_the_ternary_models_are_offered_never_the_default(self):
+        # listed and installable by id; where they fit and the others do not, nothing is chosen for the machine
+        rows = setup_catalog.recommend(4 * GB, 1000 * GB)
+        fit = {r["entry"].id for r in rows if r["fits"]}
+        self.assertIn("bonsai-4b", fit)
+        self.assertIsNone(recommended(rows))
+        rows = setup_catalog.recommend(64 * GB, 1000 * GB)
+        self.assertNotIn(recommended(rows), ("bonsai-27b", "bonsai-9b", "bonsai-4b"))
+
+    def test_a_backend_the_entry_lacks_is_estimated_as_the_cpu(self):
+        fit = {"ram": 32 * GB, "ram_avail": None, "ram_gbs": 60.0, "cpu_gbs": None, "integrated": None, "disk": None,
+               "disk_gbs": None, "cards": [{"name": "a card", "vram": 16 * GB, "gbs": 400.0}]}
+        rows = {r["entry"].id: r for r in setup_catalog.recommend(32 * GB, 1000 * GB, fit=fit,
+                                                                   backends={"qwen36": "vulkan"})}
+        self.assertEqual(rows["bonsai-27b"]["est"]["backend"], "cpu")
+        self.assertEqual(rows["qwen36-35b"]["est"]["backend"], "vulkan")
 
     def test_the_image_model_is_offered_never_the_default(self):
         with mock.patch.object(setup_catalog, "CATALOG",

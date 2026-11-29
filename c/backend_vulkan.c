@@ -297,6 +297,8 @@ static struct {
     uint64_t cap[2], used[2], peak[2];
     uint64_t win[2];               /* the cap is the mapped window (vk_mem_window), not COLI_VK_DEVICE_CAP_MB */
     unsigned long long refused[2];
+    uint64_t short_b[2];           /* COLI_VK_DEVICE_SHORT_MB (tests, with the cap): allocations refused that many bytes before
+                                    * the cap the budget reports, as a driver whose budget shows memory it does not give (#3170) */
     VkMemRec *rec; size_t nrec, crec;
 } g_mem = {.mx = PTHREAD_MUTEX_INITIALIZER};
 static uint64_t vk_mem_key(VkDeviceMemory m) { uint64_t k = 0; memcpy(&k, &m, sizeof m); return k; }
@@ -323,7 +325,7 @@ static VkResult vk_mem_alloc(VkDevice d, const VkMemoryAllocateInfo *ai, const V
     uint64_t n = ai->allocationSize;
     if (counted) {
         pthread_mutex_lock(&g_mem.mx);
-        if (g_mem.cap[k] && g_mem.used[k] + n > g_mem.cap[k]) {
+        if (g_mem.cap[k] && g_mem.used[k] + n + g_mem.short_b[k] > g_mem.cap[k]) {
             g_mem.refused[k]++;
             pthread_mutex_unlock(&g_mem.mx);
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -385,12 +387,16 @@ static void vk_mem_device(int k, VkPhysicalDevice phys, VkDevice d, uint32_t tak
     g_mem.dev[k] = d; g_mem.device_types[k] = mask;
     memcpy(g_mem.retry_type[k], retry, sizeof retry);
     g_mem.cap[k] = mb > 0 ? (uint64_t)(mb * 1048576.0) : 0;
+    {   const char *sh = getenv("COLI_VK_DEVICE_SHORT_MB");
+        const double smb = sh && *sh && g_mem.cap[k] ? atof(sh) : 0.0;
+        g_mem.short_b[k] = smb > 0 ? (uint64_t)(smb * 1048576.0) : 0; }
     g_mem.win[k] = 0;
     g_mem.used[k] = g_mem.peak[k] = 0; g_mem.refused[k] = 0;
     pthread_mutex_unlock(&g_mem.mx);
     if (g_mem.cap[k])
-        fprintf(stderr, "[VK] COLI_VK_DEVICE_CAP_MB=%s: %s takes at most %.3f MiB of device memory\n",
-                e, k ? "the second device" : "the device", (double)g_mem.cap[k] / 1048576.0);
+        fprintf(stderr, "[VK] COLI_VK_DEVICE_CAP_MB=%s: %s takes at most %.3f MiB of device memory%s\n",
+                e, k ? "the second device" : "the device", (double)g_mem.cap[k] / 1048576.0,
+                g_mem.short_b[k] ? " (COLI_VK_DEVICE_SHORT_MB: its allocations refused that much sooner)" : "");
 }
 /* A discrete device left on the mapped path (COLI_VK_STAGED=0, or no staging buffer) whose
  * host-visible device-local heap, `memtype`'s, is under a quarter of its device memory (no

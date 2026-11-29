@@ -176,6 +176,64 @@ static int   g_gguf = 0;
 static int   g_gguf_dry = 0;       /* GGUF_CHECK=1: validate every tensor the loader wants, read none */
 static int   g_gguf_plain = 0;     /* qwen3moe, qwen3, lfm3: llama.cpp's names for a Qwen3 layer (ffn_norm after attention) */
 static int   g_ssm_a_direct = 0, g_dn_tiled = 0;
+/* prism.hadamard (Prism ML's ternary Bonsai GGUFs, e.g. Ternary-Bonsai-2-27B): every matrix the file
+ * names in weight_names was multiplied offline by an orthogonal blockwise rotation along its input, so it
+ * gives W x only from the activation in the same basis, A(x) = H (D x): D the file's sign vector for
+ * that input width, H a normalized Sylvester Walsh-Hadamard transform on each block of block_size.
+ * token_embd's rows (inverse_weight_names) are stored in that basis too and come back with A^-1 = D H.
+ * The matrices keep their ternary blocks as they are; a row of activations costs I log2(block) adds.
+ * gdn_v_grouped: the DeltaNet output projection (ssm_out) was rotated with its value heads grouped by key
+ * head while the file's other tensors keep llama.cpp's tiled order, so its input goes from tiled
+ * [hd, nk, rep] to grouped [hd, rep, nk] before the rotation (QW hd_rep, hd_nk).
+ * Version 2 (tied_output, the small models): no output.weight, the head reads token_embd's rotated rows,
+ * so its input is rotated as a named matrix's is. */
+static int g_hd_block, g_hd_n, g_hd_embed, g_hd_hits, g_hd_vgrouped, g_hd_tied;
+static int g_hd_width[8]; static float *g_hd_sign[8];
+static char **g_hd_names; static uint64_t g_hd_names_n;
+static void q36_fwht(float *x, int n) {   /* in place, normalized: H_n / sqrt(n), its own inverse */
+    int h = 1;
+    if (n >= 8) {   /* the first three stages on 8 values at a time in registers, the same sums in the same order:
+                     * 1.5 ms of a 27B token's 64 layers against 4.4 a stage at a time */
+        for (int i = 0; i < n; i += 8) {
+            const float a0 = x[i] + x[i+1], a1 = x[i] - x[i+1], a2 = x[i+2] + x[i+3], a3 = x[i+2] - x[i+3];
+            const float a4 = x[i+4] + x[i+5], a5 = x[i+4] - x[i+5], a6 = x[i+6] + x[i+7], a7 = x[i+6] - x[i+7];
+            const float b0 = a0 + a2, b2 = a0 - a2, b1 = a1 + a3, b3 = a1 - a3, b4 = a4 + a6, b6 = a4 - a6, b5 = a5 + a7, b7 = a5 - a7;
+            x[i] = b0 + b4; x[i+4] = b0 - b4; x[i+1] = b1 + b5; x[i+5] = b1 - b5;
+            x[i+2] = b2 + b6; x[i+6] = b2 - b6; x[i+3] = b3 + b7; x[i+7] = b3 - b7;
+        }
+        h = 8;
+    }
+    for (; h < n; h <<= 1)
+        for (int i = 0; i < n; i += h << 1)
+            for (int j = i; j < i + h; j++) { const float a = x[j], b = x[j + h]; x[j] = a + b; x[j + h] = a - b; }
+    const float k = 1.f / sqrtf((float)n);
+    for (int i = 0; i < n; i++) x[i] *= k;
+}
+/* one row: A(x) = H (D x) for the input of a rotated matrix, or A^-1(y) = D (H y) (inv) for an embedding row */
+static void q36_hd_row(float *x, int I, const float *sign, int inv) {
+    if (!inv) for (int i = 0; i < I; i++) x[i] *= sign[i];
+    for (int b = 0; b + g_hd_block <= I; b += g_hd_block) q36_fwht(x + b, g_hd_block);
+    if (inv) for (int i = 0; i < I; i++) x[i] *= sign[i];
+}
+static const float *q36_hd_sign_of(int I) {
+    for (int k = 0; k < g_hd_n; k++) if (g_hd_width[k] == I) return g_hd_sign[k];
+    return NULL;
+}
+/* the sign vector a matrix of the file reads its input with, NULL when it is not rotated */
+static const float *q36_hd_of(const char *name, int I) {
+    if (!g_hd_block || !name) return NULL;
+    for (uint64_t k = 0; k < g_hd_names_n; k++) {
+        if (!g_hd_names[k] || strcmp(g_hd_names[k], name)) continue;
+        const float *sg = q36_hd_sign_of(I);
+        if (!sg || I % g_hd_block) {
+            fprintf(stderr, "GGUF %s: rotated (prism.hadamard) along an input of %d no sign vector of the file covers -- refusing\n", name, I);
+            exit(1);
+        }
+        g_hd_hits++;
+        return sg;
+    }
+    return NULL;
+}
 #ifdef COLI_SEGMENT_ADAPTER
 #include "segment_runtime.h"
 #include "segment_adapters.h"
@@ -1158,8 +1216,11 @@ typedef struct { const float *w; int8_t *q; float *sc; int I, O; uint8_t *q4; fl
                  uint8_t *gq; int gq_type; float gs; int wf16; int gq_gone;
                  int mapped; /* q/sc are canonical.qc's pages (qwen_dense_mapped), or gq the GGUF's
                               * (the Metal graph, qwen_gguf_map): never freed */
-                 int q8r16, q4r16; } QW;   /* q8r16: q's rows interleaved by 16 (idot.h i8r16_*, q36_trunk_q8_interleave);
-                                             * q4r16: q4's and sg's likewise (idot.h i4r16_*, q36_q4_interleave_one) */
+                 int q8r16, q4r16;
+                 const float *hd; int hd_rep, hd_nk; } QW;
+/* q8r16: q's rows interleaved by 16 (idot.h i8r16_*, q36_trunk_q8_interleave); q4r16: q4's and sg's likewise
+ * (idot.h i4r16_*, q36_q4_interleave_one). hd: prism.hadamard's signs for I when the file rotated this matrix
+ * (q36_hd_of); hd_rep > 1: its input's value heads from tiled to grouped first (gdn_v_grouped, ssm_out). */
 static void qw_free(QW *w) {
 #ifdef COLI_VULKAN
     if (w->vk) coli_vk_tensor_free((ColiVkTensor *)w->vk);
@@ -2258,7 +2319,31 @@ static double g_q36_exp_bytes __attribute__((unused));   /* read only where GQ_R
 static void q36_codes_now(QW *w);
 static void q36_gq_reload(QW *w);
 static void q36_gq_drop(QW *w);
-static void matmul_d(float *y, const float *x, const QW *w, int S, int I, int O){
+static void matmul_d_body(float *y, const float *x, const QW *w, int S, int I, int O);
+/* prism.hadamard: S rows of x as the rotated matrix w reads them (A(x), ssm_out's heads grouped first), a copy
+ * to free; NULL when w is not rotated. matmul_d and every device path fed from the host read it. */
+static float *q36_hd_copy(const QW *w, const float *x, int S, int I) {
+    if (!w || !w->hd) return NULL;
+    float *xr = malloc((size_t)S * I * sizeof(float));
+    if (!xr) { fprintf(stderr, "OOM rotating an activation (prism.hadamard)\n"); exit(1); }
+    if (w->hd_rep > 1) {   /* value heads tiled (head k + nk r) to grouped (head r + rep k), each hd wide */
+        const int rep = w->hd_rep, nk = w->hd_nk, hdim = I / (rep * nk);
+        #pragma omp parallel for schedule(static) if (S > 1)
+        for (int s = 0; s < S; s++)
+            for (int k = 0; k < nk; k++) for (int r = 0; r < rep; r++)
+                memcpy(xr + (int64_t)s * I + (size_t)(r + rep * k) * hdim, x + (int64_t)s * I + (size_t)(k + nk * r) * hdim, (size_t)hdim * sizeof(float));
+    } else memcpy(xr, x, (size_t)S * I * sizeof(float));
+    #pragma omp parallel for schedule(static) if (S > 1)
+    for (int s = 0; s < S; s++) q36_hd_row(xr + (int64_t)s * I, I, w->hd, 0);
+    return xr;
+}
+/* a rotated matrix (prism.hadamard) reads A(x): the rows rotated into a copy, the product as for any matrix */
+static void matmul_d(float *y, const float *x, const QW *w, int S, int I, int O) {
+    float *xr = q36_hd_copy(w, x, S, I);
+    matmul_d_body(y, xr ? xr : x, w, S, I, O);
+    free(xr);
+}
+static void matmul_d_body(float *y, const float *x, const QW *w, int S, int I, int O){
 #ifdef COLI_QWEN_BATCH_TEST
     g_qwen_matmul_d_calls++;
 #endif
@@ -2401,11 +2486,40 @@ static void q36_trunk_q8_interleave(Model *m) {
 /* A dense matrix the tier placed in VRAM (handle+1 kept in the Layer, 0 = CPU):
  * a device matmul, or 0 and the caller runs matmul_d as before. The
  * tier turns a failing handle off itself, so the fallback is permanent. */
+/* the tier's lm_head (qt_lmhead_matmul) on the rows a rotated head reads (prism.hadamard) */
+static int q36_qt_lmhead(Model *m, float *y, const float *x, int I, int O) {
+    float *xr = q36_hd_copy(&m->lm_head, x, 1, I);
+    const int ok = qt_lmhead_matmul(y, xr ? xr : x, I, O);
+    free(xr);
+    return ok;
+}
+/* prism.hadamard: the rotated matrix each placed handle holds (qdw_place), so its device product reads A(x) too */
+static const QW **g_qtd_hd; static int g_qtd_hd_n;
+static void q36_qtd_hd_note(int h, const QW *w) {
+    if (!w->hd || h < 0) return;
+    if (h >= g_qtd_hd_n) {
+        const int n = h + 64;
+        const QW **t = realloc(g_qtd_hd, (size_t)n * sizeof *t);
+        if (!t) { fprintf(stderr, "OOM prism.hadamard handles\n"); exit(1); }
+        for (int k = g_qtd_hd_n; k < n; k++) t[k] = NULL;
+        g_qtd_hd = t; g_qtd_hd_n = n;
+    }
+    g_qtd_hd[h] = w;
+}
+static inline const QW *q36_qtd_hd_of(int hp1) { return hp1 > 0 && hp1 - 1 < g_qtd_hd_n ? g_qtd_hd[hp1 - 1] : NULL; }
 static inline int qtd_batch(int hp1, float *y, const float *x, int S, int I, int O){
-    return hp1 > 0 && qt_dense_matmul_batch(hp1 - 1, y, x, S, I, O);
+    if (hp1 <= 0) return 0;
+    float *xr = q36_hd_copy(q36_qtd_hd_of(hp1), x, S, I);
+    const int ok = qt_dense_matmul_batch(hp1 - 1, y, xr ? xr : x, S, I, O);
+    free(xr);
+    return ok;
 }
 static inline int qtd(int hp1, float *y, const float *x, int I, int O){
-    return hp1 > 0 && qt_dense_matmul(hp1 - 1, y, x, I, O);
+    if (hp1 <= 0) return 0;
+    float *xr = q36_hd_copy(q36_qtd_hd_of(hp1), x, 1, I);
+    const int ok = qt_dense_matmul(hp1 - 1, y, xr ? xr : x, I, O);
+    free(xr);
+    return ok;
 }
 /* Bytes of w's dense-i8 copy (int8 rows + per-row scales), 0 when there is
  * none (COLI_DENSE_I8=0): nothing to offer, the CPU path stands. */
@@ -2468,9 +2582,11 @@ static int qdw_place(const QW *w, int dev){
         int h = src || r ? qt_dense_init_fmt(src, r, NULL, fmt, w->I, w->O, dev) : -1;
         free(rows);
         if (h >= 0) q36_gq_drop((QW *)w);   /* the device's copy is the one read from here on */
+        q36_qtd_hd_note(h, w);
         return h >= 0 ? h + 1 : 0;
     }
     int h = qt_dense_init(w->q, w->sc, w->I, w->O, dev);
+    q36_qtd_hd_note(h, w);
     return h >= 0 ? h + 1 : 0;
 }
 
@@ -3457,6 +3573,17 @@ static void load_tq(Model *m, const char *name, int I, int O, int quantize, cons
         const gguf_tensor *t = gg_tensor(name);
         memset(out, 0, sizeof *out); out->I = I; out->O = O;
         if (!t) { fprintf(stderr, "GGUF: missing %s\n", name); exit(1); }
+        out->hd = q36_hd_of(t->name, I);
+        if (!out->hd && g_hd_tied && !strcmp(t->name, "token_embd.weight") && !strcmp(name, "lm_head.weight"))
+            out->hd = q36_hd_sign_of(I);   /* version 2: the head is the rotated embedding */
+        if (out->hd && g_hd_vgrouped && strstr(t->name, ".ssm_out.")) {
+            const int vh = m->c.dn_vheads, nk = m->c.dn_kheads;
+            if (vh <= 0 || nk <= 0 || vh % nk || I % vh) {
+                fprintf(stderr, "GGUF %s: prism.hadamard gdn_v_grouped with %d value and %d key heads over %d -- refusing\n", t->name, vh, nk, I);
+                exit(1);
+            }
+            out->hd_rep = vh / nk; out->hd_nk = nk;
+        }
         if (t->ne[0] != I || gg_numel(t) != (int64_t)I * O) {
             fprintf(stderr, "GGUF %s: shape [%lld x %lld], config implies [%d x %d] -- refusing\n",
                     t->name, (long long)t->ne[0], (long long)(gg_numel(t) / t->ne[0]), I, O); exit(1);
@@ -4056,6 +4183,56 @@ static long q36_kv_arr_int(const gguf_kv *kv, uint64_t k) {
     case GGUF_T_I64: return (long)((const int64_t *)kv->arr)[k];
     default: return -1;
     }
+}
+/* prism.hadamard from the file's metadata (see g_hd_block): 0 when the file declares no rotation, 1 when it
+ * does. Anything this engine does not implement refuses the file, as the format asks:
+ * read without the rotation it would only give noise. */
+static int q36_hd_open(const gguf_ctx *g) {
+    if (!gguf_get(g, "prism.hadamard.version")) return 0;
+    const int64_t ver = gguf_get_int(g, "prism.hadamard.version", 0), B = gguf_get_int(g, "prism.hadamard.block_size", 0);
+    const char *tr = gguf_get_str(g, "prism.hadamard.transform"), *ax = gguf_get_str(g, "prism.hadamard.axis"),
+               *sm = gguf_get_str(g, "prism.hadamard.sign_mode");
+    const gguf_kv *wd = gguf_get(g, "prism.hadamard.sign_widths"), *sv = gguf_get(g, "prism.hadamard.sign_values"),
+                  *wn = gguf_get(g, "prism.hadamard.weight_names"), *iv = gguf_get(g, "prism.hadamard.inverse_weight_names"),
+                  *vg = gguf_get(g, "prism.hadamard.gdn_v_grouped");
+    const gguf_kv *to = gguf_get(g, "prism.hadamard.tied_output");
+    const int tied = to && to->v.u;
+    if ((ver != 1 && ver != 2) || (ver == 2) != tied || (tied && gguf_find(g, "output.weight")) || B < 2 || (B & (B - 1)) || B > (1 << 16) || !tr || strcmp(tr, "normalized-sylvester-walsh-hadamard") ||
+        !ax || strcmp(ax, "input-last-dimension") || !sm || strcmp(sm, "explicit") ||
+        !wd || wd->type != GGUF_T_ARRAY || !wd->arr || !wd->n || wd->n > 8 || !sv || sv->type != GGUF_T_ARRAY || !sv->arr ||
+        !wn || wn->type != GGUF_T_ARRAY || !wn->strs || (iv && (iv->type != GGUF_T_ARRAY || (iv->n && !iv->strs)))) {
+        fprintf(stderr, "GGUF: a prism.hadamard rotation this engine does not implement (version %lld, block %lld, %s, %s, signs %s) -- refusing\n",
+                (long long)ver, (long long)B, tr ? tr : "?", ax ? ax : "?", sm ? sm : "?");
+        exit(1);
+    }
+    uint64_t at = 0;
+    for (uint64_t k = 0; k < wd->n; k++) {
+        const long n = q36_kv_arr_int(wd, k);
+        if (n <= 0 || n % B || at + (uint64_t)n > sv->n) { fprintf(stderr, "GGUF: prism.hadamard sign width %ld does not fit its blocks or values -- refusing\n", n); exit(1); }
+        float *sg = malloc((size_t)n * sizeof(float));
+        if (!sg) { fprintf(stderr, "OOM prism.hadamard signs\n"); exit(1); }
+        for (long i = 0; i < n; i++) {
+            const long v = q36_kv_arr_int(sv, at + (uint64_t)i);
+            if (v != 1 && v != -1) { fprintf(stderr, "GGUF: prism.hadamard sign %ld is not +1 or -1 -- refusing\n", v); exit(1); }
+            sg[i] = (float)v;
+        }
+        g_hd_width[k] = (int)n; g_hd_sign[k] = sg; at += (uint64_t)n;
+    }
+    if (at != sv->n) { fprintf(stderr, "GGUF: prism.hadamard has %llu signs for widths of %llu -- refusing\n", (unsigned long long)sv->n, (unsigned long long)at); exit(1); }
+    g_hd_n = (int)wd->n; g_hd_block = (int)B; g_hd_names = wn->strs; g_hd_names_n = wn->n;
+    for (uint64_t k = 0; iv && k < iv->n; k++) {
+        if (iv->strs[k] && !strcmp(iv->strs[k], "token_embd.weight")) { g_hd_embed = 1; continue; }
+        fprintf(stderr, "GGUF: prism.hadamard inverse rotation of %s, which this engine does not implement -- refusing\n", iv->strs[k] ? iv->strs[k] : "?");
+        exit(1);
+    }
+    g_hd_vgrouped = vg && vg->v.u;
+    g_hd_tied = tied;
+    if (tied && !g_hd_embed) { fprintf(stderr, "GGUF: prism.hadamard ties the head to an embedding it does not rotate -- refusing\n"); exit(1); }
+    fprintf(stderr, "[gguf] prism.hadamard: %llu matrices in a rotated basis (blocks of %d, %d sign vectors%s%s%s); "
+                    "the activations they read are rotated to match\n",
+            (unsigned long long)g_hd_names_n, g_hd_block, g_hd_n, g_hd_embed ? ", the embedding's rows rotated back" : "",
+            g_hd_vgrouped ? ", ssm_out's value heads grouped" : "", g_hd_tied ? ", the head tied to it" : "");
+    return 1;
 }
 static void gguf_model_eos(const gguf_ctx *g) {
     const gguf_kv *eog = gguf_get(g, "tokenizer.ggml.eog_token_ids");
@@ -7820,7 +7997,12 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
         const float *xb = x + (int64_t)base * H;
         extern double g_dn_sub[4];
         double _d0 = tm_now();
-        int gpu_block = qt_dnproj_ready(layer) && qt_dnproj_matmul_batch(layer, qkvz, xb, rows, H, proj_dim);
+        int gpu_block = 0;
+        if (qt_dnproj_ready(layer)) {   /* prism.hadamard: qkv and z read the same rotated rows */
+            float *xr = q36_hd_copy(&l->dn_qkv, xb, rows, H);
+            gpu_block = qt_dnproj_matmul_batch(layer, qkvz, xr ? xr : xb, rows, H, proj_dim);
+            free(xr);
+        }
         if (!gpu_block) {
             matmul_d(qkvb, xb, &l->dn_qkv, rows, H, conv_dim);
             matmul_d(zb,   xb, &l->dn_z,   rows, H, value_dim);
@@ -8373,7 +8555,7 @@ static void q36_mtp_lm_head(Model *m, const float *row, float *logits) {
         return;
     }
 #endif
-    if (!qt_lmhead_matmul(logits, row, c->hidden, c->vocab)) matmul_d(logits, row, &m->lm_head, 1, c->hidden, c->vocab);
+    if (!q36_qt_lmhead(m, logits, row, c->hidden, c->vocab)) matmul_d(logits, row, &m->lm_head, 1, c->hidden, c->vocab);
 }
 /* The scores of the lm_head rows ids[0..n) on one normed row, on the host: the MTP head's draft
  * list (Q36_MTP_VOCAB). Without host rows, the whole vocabulary and then the listed ids. */
@@ -8418,6 +8600,8 @@ static void q36_embed_row(Model *m, int id, int pos, float *row) {
         if (!qem_row(&m->embed_native, id, row, (size_t)D)) { fprintf(stderr, "invalid embedding row for token %d\n", id); exit(1); }
     } else
         memcpy(row, m->embed + (int64_t)id*D, D*sizeof(float));
+    if (g_hd_embed && !(vrow >= 0 && vrow < m->vis_rows_n))
+        q36_hd_row(row, D, q36_hd_sign_of(D), 1);   /* prism.hadamard: a token's row back from the rotated basis */
     if (m->c.muse && !(vrow >= 0 && vrow < m->vis_rows_n)) rmsnorm_plain(row, row, D, m->c.eps);   /* Muse Spark: the token's row normalised */
 }
 #ifdef QWEN36_METAL_GRAPH
@@ -8660,7 +8844,7 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
             serve_echo(g_echo_id, pos_base, ids[0], NULL, c->vocab, 0);
         for (int p = 0; p + 1 < S; p++) {
             rmsnorm_row(erow, x + (int64_t)p*D, m->final_norm, D, c->eps);
-            if (!qt_lmhead_matmul(elog, erow, D, c->vocab))
+            if (!q36_qt_lmhead(m, elog, erow, D, c->vocab))
                 matmul_d(elog, erow, &m->lm_head, 1, D, c->vocab);
             q36_logits_out(c, elog, c->vocab);
             serve_echo(g_echo_id, pos_base + p + 1, ids[p+1], elog, c->vocab, g_echo_k);
@@ -8678,7 +8862,7 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
     for (int r = 0; r < nlogits; r++) {
         float *lr = logit + (int64_t)r * c->vocab;
         rmsnorm_row(last, x + (int64_t)(S - nlogits + r)*D, m->final_norm, D, c->eps);
-        if (!qt_lmhead_matmul(lr, last, D, c->vocab))
+        if (!q36_qt_lmhead(m, lr, last, D, c->vocab))
             matmul_d(lr, last, &m->lm_head, 1, D, c->vocab);
     }
     q36_logits_out(c, logit, (int64_t)nlogits * c->vocab);   /* the chain's too */
@@ -8841,7 +9025,7 @@ static float *q36_step_rows(Model *m, const Q36Row *rows, const int *ids, int S,
     /* the head once for every row; the CUDA tier's copy answers a row at a time */
     int on_card = 1;
     for (int s = 0; s < S && on_card; s++)
-        on_card = qt_lmhead_matmul(logit + (int64_t)s * c->vocab, last + (int64_t)s*D, D, c->vocab);
+        on_card = q36_qt_lmhead(m, logit + (int64_t)s * c->vocab, last + (int64_t)s*D, D, c->vocab);
     if (!on_card) matmul_d(logit, last, &m->lm_head, S, D, c->vocab);
     q36_logits_out(c, logit, (int64_t)S * c->vocab);
     if (tm_on()) { tm_add(S, 5, tm_now()-_th); g_tm_dec_tokens += S; }
@@ -12434,6 +12618,7 @@ int main(int argc, char **argv) {
         if (getenv("GGUF_CHECK")) {
             /* everything the engine would load, checked against the header alone */
             g_gguf = 1; g_gguf_dry = 1; g_ssm_a_direct = 1; g_dn_tiled = 1;
+            q36_hd_open(&g_gg);
             static Model mc; model_init(&mc, snap, 1, 4);
             int unused = gguf_report_unused(&mc.c);
             int tok = load_tokenizer_gguf(&g_gg);
@@ -12444,6 +12629,20 @@ int main(int argc, char **argv) {
             return tok ? 2 : 0;
         }
         g_gguf = 1; g_ssm_a_direct = 1; g_dn_tiled = 1;
+        {   const int hd = q36_hd_open(&g_gg);
+            if (hd) {   /* CUDA rotates (the chain's hadamard op, or the host's rows before a tier product); Vulkan and Metal do not yet */
+                const char *vk = getenv("COLI_VULKAN"), *me = getenv("COLI_METAL");
+                if ((vk && *vk == '1') || (me && *me == '1'))
+                    fprintf(stderr, "[gguf] prism.hadamard: Vulkan and Metal do not rotate the activations yet; %s\n",
+#ifdef COLI_CUDA
+                            "CUDA or the CPU"
+#else
+                            "the CPU"
+#endif
+                    );
+                setenv("COLI_VULKAN", "0", 1); setenv("COLI_METAL", "0", 1);
+            }
+        }
         fprintf(stderr, "[gguf] %s: %d file(s), %d tensors, read in place (native ggml types, no conversion)\n",
                 gp, g_gg.n_files, g_gg.n_tensors);
         /* The CUDA tier and chain take a GGUF's blocks (cuda_bd.cuh) when the backend has the
@@ -12621,6 +12820,15 @@ int main(int argc, char **argv) {
     g_expert_gs = m.c.expert_gs;
     if (g_expert_gs) fprintf(stderr, "[qwen36] group-scaled experts: gs=%d\n", g_expert_gs);
     fprintf(stderr, "resident weights loaded in %.1fs | RSS after load: %.2f GB\n", m.dense_load_s, rss_gb());
+    if (g_hd_embed && !q36_hd_sign_of(m.c.hidden)) {
+        fprintf(stderr, "GGUF: prism.hadamard rotates the embedding's rows with no sign vector of the hidden width %d -- refusing\n", m.c.hidden);
+        return 1;
+    }
+    if (g_hd_block && (uint64_t)g_hd_hits != g_hd_names_n) {   /* a rotated matrix read by another loader would be noise */
+        fprintf(stderr, "GGUF: prism.hadamard names %llu rotated matrices, the engine read %d of them through the rotation -- refusing\n",
+                (unsigned long long)g_hd_names_n, g_hd_hits);
+        return 1;
+    }
 #ifdef COLI_VULKAN
     /* After the weights: the dense matrices upload at their first matmul_d.
      * No device (or COLI_VULKAN unset) leaves g_vk_ready 0, the CPU path. */
@@ -12947,7 +13155,8 @@ int main(int argc, char **argv) {
         const Q36Checkpoint profile_checkpoint = q36_qualified_checkpoint(snap);
         if (q36cc_env_on() && q36cc_setup(&m, g_q36_mux_slots, &profile_checkpoint)) { g_cuda_chain = 1; chain_up = 1; atexit(cc_shutdown); }
 #endif
-        if (!chain_up && dn_gpu_env_on()) {
+        /* prism.hadamard: the per-layer DeltaNet step reads the host's rows into in_proj and out_proj without the rotation */
+        if (!chain_up && dn_gpu_env_on() && !g_hd_block) {
             int n = 0; double vram = 0;
             for (int i = 0; i < m.c.n_layers; i++) {
                 if (m.c.is_attn[i] || !m.L[i].qth_dnout || !qt_dnproj_ready(i)) continue;

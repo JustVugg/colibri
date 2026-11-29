@@ -234,7 +234,10 @@ class TheCatalogFigures(unittest.TestCase):
             with self.subTest(entry=e.id):
                 if e.modality != "text":
                     continue
-                self.assertGreater(e.active_gb, e.dense_read_gb)
+                if e.experts_gb:   # a dense model (the ternary ones) reads all of it, no expert past the dense part
+                    self.assertGreater(e.active_gb, e.dense_read_gb)
+                else:
+                    self.assertEqual(e.active_gb, e.dense_read_gb)
                 self.assertGreater(e.layers, 0)
                 self.assertLessEqual(e.active_gb, e.resident_gb + e.experts_gb)
                 self.assertLess(e.resident_gb + e.experts_gb, e.disk_gb * 1.05 + 1)

@@ -7,6 +7,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Vulkan: a card whose budget shows memory it does not give keeps a long prompt on the GPU.** A
+  V100 with Qwen3.8-27B at `--ctx 45056`: the device refused the split KV cache its budget showed free,
+  the chain gave up with part of it still held, and the 21K-token prompt ran on the CPU (#3170). The
+  KV cache and a step's scratch are now planned again smaller when the device refuses them, and the
+  split says how much context would fit on the card whole. With that fault simulated on an RTX PRO
+  4000, a 4.8K-token prompt took 38 s against 357.
 - **`tools/datapoint.py` measures Qwen3-Coder again.** Its persistent campaign rendered the prompts
   with the qwen36 family's template instead of the checkpoint's own, so Qwen3-Coder-30B-A3B ended
   every rotating prompt on its first token (0 tokens, 0.00 tok/s) while chat worked (#3174). The
@@ -44,6 +50,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### New
 
+- **Prism ML's ternary Qwen3.8 models run on CUDA and the CPU.** The Ternary Bonsai `Q2_0` files
+  (every weight -1, 0 or +1; Apache-2.0) store their matrices in a rotated basis (`prism.hadamard`),
+  and the qwen36 engine now rotates the activations to match, on the CPU and on the CUDA chain (a new
+  op of the CUDA module). On an RTX PRO 4000 Ternary-Bonsai-2.5-27B (7.9 GB) decodes at 29.8 to 41.5
+  tok/s, 44.3 to 74.7 with its MTP head and three drafts, against 19.7 to 20.9 for unsloth's
+  UD-Q4_K_XL of Qwen3.8-27B. On a Ryzen 7 PRO 8700GE's CPU: 6.8 to 7.5 tok/s (9.2 to 14.8 with the
+  head) against 2.9 to 3.6; 2-9B at 21.6 to 23.3, 2-4B at 34.8 to 39.2. `coli setup` lists them
+  (`bonsai-27b`, `bonsai-9b`, `bonsai-4b`) without choosing them on its own. Vulkan and Metal do not
+  rotate yet: these files run there on the CPU (docs/gguf.md).
 - **`COLI_HF_XET=1`: `coli setup` downloads through `huggingface_hub` (Xet).** On a host where the
   built-in downloader measured 17 to 38 MB/s, `huggingface_hub` with `hf_xet` measured about 96 MB/s
   (#3179). Opt-in: every file is checked as before, the log names the downloader and each large

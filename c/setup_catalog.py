@@ -72,6 +72,12 @@ class CatalogModel:
     layers: int = 0
     tpf: float = 0.0
     cost: str = ""
+    # The backends that run this checkpoint where its family has more (empty: every one the family has).
+    # A backend outside it is estimated and run as the CPU (prism.hadamard's files: CUDA rotates, Vulkan not yet).
+    backends: tuple = ()
+    # False: listed and installable by id, never the setup's automatic choice (a new kind of checkpoint, until its
+    # place among the defaults is decided)
+    default_pick: bool = True
 
 
 CATALOG = (
@@ -92,6 +98,34 @@ CATALOG = (
         summary="coding model with tool calls, no thinking; int4-gs64 container",
         prebuilt_since="2.0.0", doc="docs/qwen36.md#qwen3-coder-30b-a3b",
         resident_gb=1.85, experts_gb=16.31, dense_read_gb=1.23, active_gb=2.25, layers=48),
+    CatalogModel(
+        id="bonsai-27b", family="qwen36", name="Ternary-Bonsai-2.5-27B Q2_0",
+        repo="prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+        include=("Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",), disk_gb=7.91,
+        # docs/gguf.md: every weight -1, 0 or +1 (7.9 GB with the MTP head), all of it read a token
+        ram_min_gb=10, ram_good_gb=12, dense_gb=7.9, rank=35, size_class="small",
+        summary="Qwen3.8-27B in ternary weights (Prism ML, Apache 2.0) with its MTP head; dense, thinking and tools",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/gguf.md#prism-mls-ternary-files-prismhadamard",
+        license_note="Apache 2.0; Prism ML asks for \"Created using Bonsai by Prism ML\" where it is deployed",
+        resident_gb=7.91, experts_gb=0.0, dense_read_gb=7.55, active_gb=7.55, layers=64, backends=("cuda", "cpu"), default_pick=False),
+    CatalogModel(
+        id="bonsai-9b", family="qwen36", name="Ternary-Bonsai-2-9B Q2_0",
+        repo="prism-ml/Ternary-Bonsai-2-9B-gguf",
+        include=("Ternary-Bonsai-2-9B-Q2_0.gguf",), disk_gb=2.56,
+        ram_min_gb=4, ram_good_gb=6, dense_gb=2.6, rank=18, size_class="small",
+        summary="Qwen3.8-9B in ternary weights (Prism ML, Apache 2.0), for 4 to 8 GB of RAM",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/gguf.md#prism-mls-ternary-files-prismhadamard",
+        license_note="Apache 2.0; Prism ML asks for \"Created using Bonsai by Prism ML\" where it is deployed",
+        resident_gb=2.56, experts_gb=0.0, dense_read_gb=2.27, active_gb=2.27, layers=32, backends=("cuda", "cpu"), default_pick=False),
+    CatalogModel(
+        id="bonsai-4b", family="qwen36", name="Ternary-Bonsai-2-4B Q2_0",
+        repo="prism-ml/Ternary-Bonsai-2-4B-gguf",
+        include=("Ternary-Bonsai-2-4B-Q2_0.gguf",), disk_gb=1.21,
+        ram_min_gb=3, ram_good_gb=4, dense_gb=1.2, rank=12, size_class="small",
+        summary="Qwen3.8-4B in ternary weights (Prism ML, Apache 2.0), for the smallest machines",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/gguf.md#prism-mls-ternary-files-prismhadamard",
+        license_note="Apache 2.0; Prism ML asks for \"Created using Bonsai by Prism ML\" where it is deployed",
+        resident_gb=1.21, experts_gb=0.0, dense_read_gb=1.21, active_gb=1.21, layers=32, backends=("cuda", "cpu"), default_pick=False),
     CatalogModel(
         id="inkling2-mini", family="inkling", name="Inkling-2-Mini UD-Q4_K_XL",
         repo="unsloth/Inkling-2-Mini-GGUF",
@@ -341,6 +375,8 @@ def _recommend_measured(rows, fit, backends):
     for r in rows:
         if r["fits"] and r["entry"].modality == "text":
             backend = backends.get(r["entry"].family, "cpu")
+            if r["entry"].backends and backend not in r["entry"].backends:
+                backend = "cpu"   # a backend this checkpoint does not run on (prism.hadamard on Vulkan): the CPU's figures
             est = model_fit.estimate(r["entry"], fit, backend)
             if est.get("tier"):
                 r["est"] = dict(est, backend=backend)
