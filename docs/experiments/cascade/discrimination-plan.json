@@ -1,0 +1,57 @@
+{
+  "id": "CASCADE-Q36-G5-DISCRIMINATE-001",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "prior_evidence": "regression-summary.json and regression-triage.json are immutable; no status is relabelled",
+  "baseline": "ab98f29f8acef3a48dc37838c3d896c9acc9b908",
+  "retained": "4eb227b872e01225b1ea9c4fb9293201bf279505",
+  "design": "Failure-only source/configuration discrimination. Reuse original retained/original cell as historical observation, not timing replicate. Three new cells; no speed inference or full G5 credit.",
+  "cells": [
+    {"source": "baseline", "configuration": "original"},
+    {"source": "retained", "configuration": "corrected"},
+    {"source": "baseline", "configuration": "corrected"}
+  ],
+  "selectors": [
+    "tests.test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores",
+    "tests.test_gguf_byte_overflow.GgufByteOverflow",
+    "tests.test_gguf_internal_types.GgufInternalTypes",
+    "tests.test_gguf_split_path.GgufSplitPath",
+    "tests.test_gguf_wide_values.GgufWideValues",
+    "tests.test_st_gguf_expert_count.FusedExpertCount",
+    "tests.test_mimo_chat_template.MimoTemplateTest.test_template_fixture_is_the_release",
+    "tests.test_qwen3_coder_chat_template.Qwen3CoderTemplateTest.test_template_fixture_is_the_release",
+    "tests.test_qwen_image_cli.LauncherTest.test_need_model_wants_the_processor_tokenizer",
+    "tests.test_setup_flow.ServerControl.test_a_taken_port_moves_to_the_next_free_one",
+    "tests.test_setup_flow.ServerControl.test_finish_keeps_config_when_the_port_does_not_change",
+    "tests.test_setup_flow.ServerControl.test_no_ui_reaches_the_launcher",
+    "tests.test_setup_flow.ServerControl.test_start_status_stop"
+  ],
+  "original": {
+    "archive": "git -c core.autocrlf=true archive --format=zip REV; verify selected files against prior snapshot hashes",
+    "environment": "same sanitized original runner environment, OMP_NUM_THREADS=2, COLI_CUDA/CHAIN=0, COLI_VULKAN/VK_CHAIN=0, COLI_NO_OMP_TUNE=1; no CC"
+  },
+  "corrected": {
+    "archive": "git -c core.autocrlf=false archive --format=zip REV; verify selected files and release template bytes against git blobs before execution",
+    "environment": "same sanitized environment, explicit CC=pinned GCC; omit forced OMP_NUM_THREADS and COLI_VULKAN/VK_CHAIN; no backend libraries or model executables staged",
+    "unchanged": "test source, assertions, production source and expected release hashes",
+    "selector": "DORY_CPU_SAMPLE_RADIX=1; these boundary tests do not themselves qualify model sampling"
+  },
+  "predictions": [
+    "Baseline/original reproduces prior environment, compiler and fixture failures without radix implementation.",
+    "Corrected compiler/env/canonical-byte checks agree across baseline and retained sources.",
+    "Windows path assertion and server teardown may remain failed on both sources; preserve rather than weaken tests.",
+    "Any new discrepancy is HOLD and requires its own diagnosis, not an automatic retry."
+  ],
+  "budget": {
+    "maximum_test_cells": 3,
+    "maximum_cell_wall_s": 180,
+    "maximum_total_wall_s": 600,
+    "concurrency": 1,
+    "automatic_retry": false,
+    "GPU_model_starts": 0
+  },
+  "required_fixture_frontier": {
+    "missing": "Generated Qwen model/seed/dump/forward-state, live model cancellation and configured full Make C suite remain required",
+    "this_step": "Resolve byte identity and compiler fixture prerequisites first, without installing dependencies or copying user model files",
+    "G5": "HOLD regardless of discrimination outcome"
+  }
+}
