@@ -2267,11 +2267,11 @@ tests/test_qwen36_tokenizer_o200k$(EXE): tests/test_qwen36_tokenizer_o200k.c qwe
 	$(CC) $(QWEN36_CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(QWEN36_LDFLAGS)
 
 # The serve sampler draws the same tokens as a sort of the whole vocabulary.
-tests/test_qwen36_sample$(EXE): tests/test_qwen36_sample.c qwen36_sample.h
+tests/test_qwen36_sample$(EXE): tests/test_qwen36_sample.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 # Complete rank/RNG/fallback oracle for the default-off shared CPU sorter.
-tests/test_qwen36_sample_radix$(EXE): tests/test_qwen36_sample_radix.c qwen36_sample.h
+tests/test_qwen36_sample_radix$(EXE): tests/test_qwen36_sample_radix.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 # Reproducible local timing evidence; intentionally not a noisy CI perf gate.
