@@ -244,9 +244,16 @@ def _plan(agent, where, model, ctx, key, backend, ui):
                 "model": "colibri-ui/" + model}
         return {"OPENCODE_CONFIG_CONTENT": json.dumps(conf, separators=(",", ":"))}, ["-m", "colibri-ui/" + model]
     if agent == "codex":   # Codex speaks only the Responses API: server.py translates it to colibri's chat API
-        prov = '{name="colibri",base_url="%s/v1",env_key="COLIBRI_API_KEY",wire_api="responses"}' % ui.rstrip("/")
-        return {"COLIBRI_API_KEY": key}, ["-c", "model_provider=colibri_ui", "-c", "model_providers.colibri_ui=" + prov,
-                                          "-c", "model_context_window=%d" % ctx, "-m", model]
+        base = ui.rstrip("/") + "/v1"
+        return {"COLIBRI_API_KEY": key}, [
+            "-c", "model_provider=colibri_ui",
+            "-c", "model_providers.colibri_ui.name=colibri",
+            "-c", "model_providers.colibri_ui.base_url=" + base,
+            "-c", "model_providers.colibri_ui.env_key=COLIBRI_API_KEY",
+            "-c", "model_providers.colibri_ui.wire_api=responses",
+            "-c", "model_context_window=%d" % ctx,
+            "-m", model,
+        ]
     if agent in ("pi", "openclaw", "hermes"):
         return {}, None   # filled by launch(): they need files of their own
     raise ValueError("agent not wired")
@@ -361,6 +368,8 @@ def _open_windows(agent, path, argv, env, folder, title, banner, win):
     if not d:
         return False, "non trovo la cartella temporanea di Windows"
     lines = ["@echo off", "title " + title]
+    if "TERM" not in env:
+        lines.append('set "TERM="')
     if win.get("path"):
         lines.append('set "PATH=%s;%s"' % (os.path.dirname(path.replace("\\", "/")).replace("/", "\\"), win["path"]))
     for k, v in env.items():

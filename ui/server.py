@@ -176,7 +176,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
+            except ConnectionError:
                 self.close_connection = True
             finally:
                 resp.close()
@@ -331,7 +331,9 @@ def main():
             Handler.models = models
         except Exception as e:   # noqa: BLE001 - a tree without colibri's setup modules: no Models page
             print("colibri UI: no Models page (%s: %s)" % (type(e).__name__, e), file=sys.stderr)
-    srv = ThreadingHTTPServer((a.host, a.port), Handler)
+    class UIServer(ThreadingHTTPServer):
+        request_queue_size = 64
+    srv = UIServer((a.host, a.port), Handler)
     srv.daemon_threads = True
     print("colibri UI: http://%s:%d  (the gateway: %s)" % (a.host, a.port, a.backend), flush=True)
     try:
