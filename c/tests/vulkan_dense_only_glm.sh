@@ -183,10 +183,14 @@ dho_family_glm() {
   echo "OK dense-only colibri auto on a CPU device: host copies kept"
 
   # glm53: f32, int8 and int4 trunks, streamed and resident experts, prefill and chain
-  # chunks, the tier off, an image, swiglu_limit 0, prompts only, the per-matrix path alone
+  # chunks, the tier off, an image, swiglu_limit 0, prompts only, the per-matrix path alone;
+  # the MLA latent mirror in float32 (COLI_VK_KV16=0, the CPU's bits), the float16 default
+  # in the gate after the decode's
+  local -x COLI_VK_KV16=0
   local ids bits
   ids=$($PY -c "print(','.join(str((i*37+5)%120+2) for i in range(100)))")
   dho_mla_gate glm53 "dense-only glm53 decode" 1 GLM53_BITS=32 -- --model glm53_stream-i4 --ids 5,7,9,11,13,17,19,23 --greedy 8
+  LOGITS_TOL=1e-3 dho_mla_gate glm53 "dense-only glm53 decode, float16 latent" 1 COLI_VK_KV16=1 GLM53_BITS=32 -- --model glm53_stream-i4 --ids 5,7,9,11,13,17,19,23 --greedy 8
   for bits in 32 8 4; do
     dho_mla_gate glm53 "dense-only glm53 100-token prompt, ${bits}-bit trunk" 1 GLM53_BITS=$bits -- --model glm53_stream-i4 --ids $ids --greedy 4
   done
@@ -238,6 +242,7 @@ dho_family_glm_sanitize() {
   export ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 UBSAN_OPTIONS=print_stacktrace=1
   glm_chain_fixtures
   export OMP_NUM_THREADS=2 CAP_RAISE=0
+  local -x COLI_VK_KV16=0   # glm53's frames against the CPU's: the float32 latent (colibri does not read it)
   dsan() {  # <engine> <tag> <lost 0|1> <env and argv...>
     local eng=$1 tag=$2 lost=$3; shift 3
     rm -f chain.usage

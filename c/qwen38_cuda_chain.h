@@ -42,6 +42,7 @@
  * beside the chain. A device lost while it holds that state: the engine rebuilds it
  * on the CPU from the prefix record and continues there (q38cc_recover).
  * COLI_CUDA_CHAIN_FAULT=n fakes the loss at the n-th frame. */
+#include "coli_kv_plan.h"   /* COLI_KV_PLAN: the places at the whole context, planned at the tier */
 #include "cuda_chain.h"
 
 #define Q38CC_HOST 0
@@ -209,7 +210,19 @@ typedef struct {
      * the last frame that was looked at) */
     int promo_hits, pr_wi, pr_wn; unsigned pr_wroute[Q38CC_PROMO_WIN], pr_wmiss[Q38CC_PROMO_WIN];
     unsigned long long routes, pr_routes0, pr_reads0, pr_braked;
+    /* KV_SLOTS > 1 (qwen38.c's serve_mux): a place a conversation, its K/V, index and pooled keys, DeltaNet
+     * state and PLE ring on the card (q38cc_conv_*); conv_cur the place the chain's arrays are now; a
+     * multiplexed step's rows and their places (q38cc_mux_step) */
+    struct Q38ccConv *conv; int nconv, conv_cur, conv_full;
+    unsigned long long conv_clock, conv_handed, mux_steps, mux_rows, mux_host_steps;
+    const Q38Row *mx_rows; struct Q38ccConv **mx_conv;
+    CcBuf *mx_pcs[16];   /* a row's pooled keys' angles (q38cc_attention_mx): the host writes them before the frame runs */
 } Q38CChain;
+typedef struct Q38ccConv {
+    int slot; unsigned long long used;
+    CcBuf **rec, **ring, **kc, **vc, **ik, **pk, *ple_ring;
+    int *kv_valid, *pk_valid, cap, dn_where, host_zero;
+} Q38ccConv;
 static Q38CChain *q38cc_of(Model *m) { return (Q38CChain *)m->cchain; }
 /* layer i is an attention layer: the MTP head's (i == c.layers) is */
 static int q38cc_attn_at(const Cfg *c, int i) { return i < c->layers ? c->is_attn[i] != 0 : 1; }
@@ -572,7 +585,11 @@ static Q38CChain *q38cc_setup(Model *m, int mux_slots) {
     if (m->cchain) return ((Q38CChain *)m->cchain)->ok ? (Q38CChain *)m->cchain : NULL;
     if (!cc_available()) { fprintf(stderr, "[chain] qwen38: the CUDA backend has no chain (an older DLL); the per-matrix path\n"); return NULL; }
     if (!qt_ready()) { fprintf(stderr, "[chain] qwen38: no CUDA expert tier; the chain stays off\n"); return NULL; }
-    if (mux_slots > 1) { fprintf(stderr, "[chain] qwen38: KV_SLOTS > 1 keeps one state per conversation on the host; the chain stays off\n"); return NULL; }
+    /* several conversations: each its place on the card (q38cc_conv_*), unless the MTP head drafts, which follows one */
+    if (mux_slots > 1 && q38cc_mtp_planned(m)) {
+        fprintf(stderr, "[chain] qwen38: KV_SLOTS > 1 with the MTP head (it drafts for one conversation): the conversations' state on the host, the chain stays off\n");
+        return NULL;
+    }
     if (m->range_begin != 0 || m->range_end != L || !m->lm_head.rows || !q38cc_geometry_ok(c)) {
         fprintf(stderr, "[chain] qwen38: a model or geometry its kernels do not take; the per-matrix path\n");
         return NULL;
@@ -1121,19 +1138,22 @@ static void q38cc_ple_rows(Model *m, const int *ids, int c0, int n, float *emb) 
     Cfg *c = &m->c; int E = c->ngram_heads * c->ngram_head_dim;
     for (int r = 0; r < n; r++) {
         int s = c0 + r; float *e = emb + (size_t)r * E;
-        int64_t p1 = m->ple_history_len >= 1 ? m->ple_history[m->ple_history_len - 1] : c->eos_id;
-        int64_t p2 = m->ple_history_len >= 2 ? m->ple_history[m->ple_history_len - 2] : c->eos_id;
-        if (m->ple_pref && s < m->ple_pref_rows)
+        Q38Seq *q = m->mux_rows ? m->mux_rows[s].seq : NULL;   /* a multiplexed step: each row its own conversation's history */
+        int64_t *hist = q ? q->ple_history : m->ple_history;
+        int *hlen = q ? &q->ple_history_len : &m->ple_history_len;
+        int64_t p1 = *hlen >= 1 ? hist[*hlen - 1] : c->eos_id;
+        int64_t p2 = *hlen >= 2 ? hist[*hlen - 2] : c->eos_id;
+        if (!q && m->ple_pref && s < m->ple_pref_rows)
             memcpy(e, m->ple_pref + (int64_t)s * c->ngram_heads * c->ngram_head_dim, (size_t)E * sizeof(float));
         else for (int h = 0; h < c->ngram_heads; h++) {
             int ng = h < c->heads_per_ngram ? 2 : 3;
             q38_ple_row(m, q38_hash_row(m, h, ng, ids[s], p1, p2), e + (int64_t)h * c->ngram_head_dim);
         }
-        if (ids[s] == c->eos_id) m->ple_history_len = 0;
-        else if (m->ple_history_len == 0) { m->ple_history[0] = ids[s]; m->ple_history_len = 1; }
-        else if (m->ple_history_len == 1) { m->ple_history[1] = ids[s]; m->ple_history_len = 2; }
-        else { m->ple_history[0] = m->ple_history[1]; m->ple_history[1] = ids[s]; }
-        if (s < m->snap_rows) {
+        if (ids[s] == c->eos_id) *hlen = 0;
+        else if (*hlen == 0) { hist[0] = ids[s]; *hlen = 1; }
+        else if (*hlen == 1) { hist[1] = ids[s]; *hlen = 2; }
+        else { hist[0] = hist[1]; hist[1] = ids[s]; }
+        if (!q && s < m->snap_rows) {
             memcpy(m->snap_ple_history[s], m->ple_history, sizeof(m->snap_ple_history[s]));
             m->snap_ple_history_len[s] = m->ple_history_len;
         }
@@ -3394,11 +3414,13 @@ static void q38cc_srv_books(Q38CChain *ch) {
     ch->sv_jobs = j; ch->sv_slots = sl; ch->sv_ns = ns;
 }
 /* after the frame: every layer's books from its ids, and the K/V rows */
+static void q38cc_kv_down_mx(Q38CChain *ch, Model *m, int i, int n, int c0);   /* below: a multiplexed step's */
 static void q38cc_dm_books(Q38CChain *ch, Model *m, int n, int pb) {
     Cfg *c = &m->c; int L = c->layers, K = c->topk;
     for (int i = 0; i < L; i++) {
         if (!ch->dm_ran[i]) continue;
-        q38cc_kv_down(ch, m, i, n, pb);
+        if (ch->mx_rows) q38cc_kv_down_mx(ch, m, i, n, 0);   /* each row into its own conversation (one chunk) */
+        else q38cc_kv_down(ch, m, i, n, pb);
         const int *ids = (const int *)cc_ptr(ch->dm_idsd) + (size_t)i * ch->rows * K;
         for (int s = 0; s < n; s++) { rt_count(i, ids + s * K, K); if (!ch->own) qt_chain_count(i, ids + s * K, K); }
         for (int j = 0; j < n * K; j++) if (ids[j] >= 0) {
@@ -4093,18 +4115,485 @@ static void q38cc_pd_end(Q38CChain *ch, int S, int pd, double sec) {
  * read-out; logit: the last nlogits rows' logits (a greedy caller's picks instead, in
  * m->greedy_out, q38cc_greedy_ok). 0 = not taken (nothing changed, or the device was lost
  * and the state rebuilt: the CPU runs the step), 1 = done. */
+/* ---- several conversations at once (KV_SLOTS > 1) ------------------------------
+ * A place a conversation on the card: its attention layers' K/V (float16 with the chain's mirrors), index keys
+ * and pooled keys at the whole context, its DeltaNet layers' state and conv ring, its PLE ring, as the chain's
+ * own arrays hold one conversation's. The conversation the Model holds (q38_mux_bind) has its place's arrays in
+ * the chain's (q38cc_conv_load), so its prompt runs as a lone conversation's. A decode step runs a row of each
+ * conversation in one forward (q38cc_mux_step): the matrices, the router and the experts once for all of them,
+ * each row's attention, DeltaNet and PLE on its own place. A conversation finds a place when it opens (the whole
+ * context at once, never grown) or waits for one (qwen38.c's serve_mux, as qwen36's); a place a running
+ * conversation holds is never handed to another (g_q38_mux_busy). With one conversation nothing here runs. */
+static int g_q38cc_places = -1;   /* the planned places (q38cc_places_reserve), -1 unplanned */
+static size_t q38cc_conv_bytes(const Q38CChain *ch, Model *m) {
+    Cfg *c = &m->c;
+    const size_t kvo = (size_t)c->kv_heads * c->head_dim, cap = (size_t)m->kv_cap;
+    const size_t nb = cap / (c->idx_ratio > 0 ? c->idx_ratio : 1) + 1;
+    const size_t nr = (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim, nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
+    size_t b = 0;
+    for (int i = 0; i < c->layers; i++)
+        b += c->is_attn[i] ? 2 * kvo * cap * (ch->kvh ? 2 : 4) + ((size_t)c->idx_dim * cap + (size_t)c->idx_dim * nb) * 4
+                           : (nr + nc) * 4;
+    if (ch->ple_ring) b += (size_t)ch->ple_nslots * q38cc_ple_cells(c) * 4;
+    return b;
+}
+static void q38cc_conv_free(Model *m, Q38ccConv *v) {
+    const int L = m->c.layers;
+    for (int i = 0; i <= L; i++) {
+        if (i < L && v->rec) cc_free(v->rec[i]);
+        if (i < L && v->ring) cc_free(v->ring[i]);
+        if (v->kc) cc_free(v->kc[i]);
+        if (v->vc) cc_free(v->vc[i]);
+        if (v->ik) cc_free(v->ik[i]);
+        if (v->pk) cc_free(v->pk[i]);
+    }
+    cc_free(v->ple_ring);
+    free(v->rec); free(v->ring); free(v->kc); free(v->vc); free(v->ik); free(v->pk); free(v->kv_valid); free(v->pk_valid);
+    memset(v, 0, sizeof *v); v->slot = -1;
+}
+static void q38cc_conv_save(Q38CChain *ch) {
+    if (!ch->conv || ch->conv_cur < 0) return;
+    Q38ccConv *v = &ch->conv[ch->conv_cur];
+    v->rec = ch->rec; v->ring = ch->ring; v->kc = ch->kc; v->vc = ch->vc; v->ik = ch->ik; v->pk = ch->pk;
+    v->ple_ring = ch->ple_ring; v->kv_valid = ch->kv_valid; v->pk_valid = ch->pk_valid; v->cap = ch->cap;
+    v->dn_where = ch->dn_where; v->host_zero = ch->host_zero;
+}
+static void q38cc_conv_load(Q38CChain *ch, int k) {
+    Q38ccConv *v = &ch->conv[k];
+    ch->rec = v->rec; ch->ring = v->ring; ch->kc = v->kc; ch->vc = v->vc; ch->ik = v->ik; ch->pk = v->pk;
+    ch->ple_ring = v->ple_ring; ch->kv_valid = v->kv_valid; ch->pk_valid = v->pk_valid; ch->cap = v->cap;
+    ch->dn_where = v->dn_where; ch->host_zero = v->host_zero; ch->snap_valid = 0;
+    ch->conv_cur = k;
+}
+/* the chain takes places: one device, every layer, no MTP head (nothing drafts with several conversations) */
+static int q38cc_pool_ok(const Q38CChain *ch) {
+    return ch && ch->ok && !ch->failed && g_q38_mux_slots > 1 && !ch->mtp_on;
+}
+/* One more place, when the card has the room for it (and 512 MiB besides): the whole context at once */
+static int q38cc_conv_new(Q38CChain *ch, Model *m) {
+    Cfg *c = &m->c; const int L = c->layers;
+    if (ch->conv_full || ch->nconv >= g_q38_mux_slots) return -1;
+    if (g_q38cc_places > 0 && ch->nconv >= g_q38cc_places) { ch->conv_full = 1; return -1; }   /* the plan's count */
+    const size_t need = q38cc_conv_bytes(ch, m);
+    size_t fr = 0, tot = 0;
+    coli_cuda_mem_info(ch->dev, &fr, &tot);
+    Q38ccConv v = {.slot = -1, .dn_where = Q38CC_HOST};
+    int ok = need + ((size_t)512 << 20) <= fr;
+    if (ok) {
+        v.rec = calloc((size_t)L + 1, sizeof *v.rec); v.ring = calloc((size_t)L + 1, sizeof *v.ring);   /* the chain's own: L + 1 */
+        v.kc = calloc((size_t)L + 1, sizeof *v.kc); v.vc = calloc((size_t)L + 1, sizeof *v.vc);
+        v.ik = calloc((size_t)L + 1, sizeof *v.ik); v.pk = calloc((size_t)L + 1, sizeof *v.pk);
+        v.kv_valid = calloc((size_t)L + 1, sizeof(int)); v.pk_valid = calloc((size_t)L + 1, sizeof(int));
+        ok = v.rec && v.ring && v.kc && v.vc && v.ik && v.pk && v.kv_valid && v.pk_valid;
+    }
+    const size_t kvo = (size_t)c->kv_heads * c->head_dim, cap = (size_t)m->kv_cap;
+    const size_t nb = cap / (c->idx_ratio > 0 ? c->idx_ratio : 1) + 1;
+    const size_t nr = (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim, nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
+    for (int i = 0; i < L && ok; i++) {
+        if (c->is_attn[i])
+            ok = (v.kc[i] = cc_buf(kvo * cap * (ch->kvh ? 2 : 4), CC_DEV)) && (v.vc[i] = cc_buf(kvo * cap * (ch->kvh ? 2 : 4), CC_DEV)) &&
+                 (v.ik[i] = cc_buf((size_t)c->idx_dim * cap * 4, CC_DEV)) && (v.pk[i] = cc_buf((size_t)c->idx_dim * nb * 4, CC_DEV));
+        else ok = (v.rec[i] = cc_buf(nr * 4, CC_DEV)) && (v.ring[i] = cc_buf(nc * 4, CC_DEV));
+    }
+    if (ok && ch->ple_ring) ok = (v.ple_ring = cc_buf((size_t)ch->ple_nslots * q38cc_ple_cells(c) * 4, CC_DEV)) != NULL;
+    if (ok) { v.cap = m->kv_cap; ch->conv[ch->nconv] = v; return ch->nconv++; }
+    q38cc_conv_free(m, &v);
+    ch->conv_full = 1;
+    fprintf(stderr, "[chain] qwen38: the state of %d conversation%s stays on the card (one more takes %.2f GiB, %.2f GiB are "
+                    "free); the others wait for a place\n", ch->nconv, ch->nconv == 1 ? "" : "s", need / 1073741824.0, fr / 1073741824.0);
+    return -1;
+}
+/* a place's DeltaNet state and PLE ring into its conversation's host arrays (the Model's while it holds it) */
+static int q38cc_conv_down(Q38CChain *ch, Model *m, Q38ccConv *v) {
+    if (v->slot < 0 || v->dn_where != Q38CC_DEV) return 1;
+    Cfg *c = &m->c;
+    const int held = v->slot == g_q38_mux_cur;
+    float **rec = held ? m->DN_rec : g_q38_mux_seq[v->slot].DN_rec, **cv = held ? m->DN_conv : g_q38_mux_seq[v->slot].DN_conv;
+    float *ple = held ? m->PLE_conv_state : g_q38_mux_seq[v->slot].PLE_conv_state;
+    const size_t nr = (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim, nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
+    int ok = rec && cv;
+    for (int i = 0; i < c->layers && ok; i++) {
+        if (c->is_attn[i]) continue;
+        ok = cc_read(v->rec[i], 0, rec[i], nr * 4) && cc_read(v->ring[i], 0, cv[i], nc * 4);
+    }
+    if (ok && v->ple_ring && ple) ok = cc_read(v->ple_ring, (size_t)ch->ple_slot[0] * q38cc_ple_cells(c), ple, q38cc_ple_cells(c) * 4);
+    if (ok) v->dn_where = Q38CC_BOTH;
+    return ok;
+}
+/* slot's place: its own, a free one, one more, or the least recently used one whose conversation is not running
+ * (evict: its state to its host arrays first; its K/V rows are the host's already); -1 none */
+static int q38cc_conv_get(Q38CChain *ch, Model *m, int slot, int evict) {
+    for (int k = 0; k < ch->nconv; k++) if (ch->conv[k].slot == slot) return k;
+    int k = -1;
+    for (int j = 0; j < ch->nconv && k < 0; j++) if (ch->conv[j].slot < 0) k = j;
+    if (k < 0) k = q38cc_conv_new(ch, m);
+    if (k < 0 && evict) {
+        for (int j = 0; j < ch->nconv; j++) {
+            const int s = ch->conv[j].slot;
+            if (g_q38_mux_busy && s >= 0 && s < g_q38_mux_slots && g_q38_mux_busy[s]) continue;   /* a running conversation's */
+            if (ch->conv[j].used != ch->conv_clock && (k < 0 || ch->conv[j].used < ch->conv[k].used)) k = j;
+        }
+        if (k < 0) return -1;
+        if (k == ch->conv_cur) q38cc_conv_save(ch);
+        if (!q38cc_conv_down(ch, m, &ch->conv[k])) return -1;
+        ch->conv_handed++;
+    }
+    if (k < 0) return -1;
+    Q38ccConv *v = &ch->conv[k];   /* the conversation's state is the host's: it goes up at its next step */
+    v->slot = slot; v->dn_where = Q38CC_HOST; v->host_zero = 0;
+    for (int i = 0; i <= m->c.layers; i++) { v->kv_valid[i] = 0; v->pk_valid[i] = 0; }
+    return k;
+}
+/* KV_SLOTS > 1 with COLI_KV_PLAN: the places past the chain's own, their room kept out of the experts' budget when
+ * the tier sets it (qt_reserve_fn, from the room the trunk leaves: half of it where experts share it, all but 1 GiB
+ * without them), as qwen36's; past them a conversation waits for a place. g_q38cc_places: the planned count. */
+static Model *g_q38cc_plan_model;
+static size_t q38cc_place_bytes_est(Model *m) {   /* q38cc_conv_bytes before the chain exists: its element's guess */
+    Cfg *c = &m->c;
+    const int ctx = m->kv_cap > 0 ? m->kv_cap : m->max_t > 0 ? m->max_t : qwen38_max_ctx();
+    const size_t kvo = (size_t)c->kv_heads * c->head_dim, cap = (size_t)(ctx > 0 ? ctx : 1);
+    const size_t nb = cap / (c->idx_ratio > 0 ? c->idx_ratio : 1) + 1;
+    const size_t nr = (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim, nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
+    size_t b = 0;
+    for (int i = 0; i < c->layers; i++)
+        b += c->is_attn[i] ? 2 * kvo * cap * (q38cc_kvh() ? 2 : 4) + ((size_t)c->idx_dim * cap + (size_t)c->idx_dim * nb) * 4
+                           : (nr + nc) * 4;
+    if (c->ple_layer >= 0) b += 2 * q38cc_ple_cells(c) * 4;
+    return b;
+}
+static size_t q38cc_places_reserve(size_t room, int experts) {
+    Model *m = g_q38cc_plan_model;
+    if (!m || g_q38_mux_slots < 2 || !coli_kv_plan()) return 0;
+    const size_t per = q38cc_place_bytes_est(m), margin = (size_t)512 << 20, gib = (size_t)1 << 30;
+    const size_t avail = experts ? room / 2 : (room > gib ? room - gib : 0);
+    int p = 1;
+    while (p < g_q38_mux_slots && (size_t)p * per + margin <= avail) p++;
+    g_q38cc_places = p;
+    fprintf(stderr, "[qwen38] KV plan: %d of KV_SLOTS=%d conversations keep their whole context on the card, %.2f GiB each%s\n",
+            p, g_q38_mux_slots, per / 1073741824.0, p < g_q38_mux_slots ? "; the others wait for a place (a shorter --ctx holds more)" : "");
+    return p > 1 ? (size_t)(p - 1) * per + margin : 0;
+}
+static void q38cc_places_plan_at_tier(Model *m) {
+    if (g_q38_mux_slots < 2 || !coli_kv_plan()) return;
+    g_q38cc_plan_model = m;
+    qt_reserve_fn(q38cc_places_reserve);
+}
+/* can slot's conversation start now with its state on the card? (qwen38.c's serve_mux waits otherwise) */
+static int q38cc_mux_room(Model *m, int slot) {
+    Q38CChain *ch = q38cc_of(m);
+    if (!g_cuda_chain || !ch || !ch->conv || !q38cc_pool_ok(ch)) return 1;
+    for (int k = 0; k < ch->nconv; k++) {
+        const int s = ch->conv[k].slot;
+        if (s == slot || s < 0 || s >= g_q38_mux_slots || !g_q38_mux_busy || !g_q38_mux_busy[s]) return 1;
+    }
+    return q38cc_conv_new(ch, m) >= 0;
+}
+/* serve_mux's start: the chain's own arrays (the mirrors at the whole context) become the held conversation's place */
+static void q38cc_mux_init(Model *m) {
+    Q38CChain *ch = q38cc_of(m);
+    if (!g_cuda_chain || !q38cc_pool_ok(ch) || ch->conv || !q38cc_mirror(ch, m)) return;
+    if (!(ch->conv = calloc((size_t)g_q38_mux_slots, sizeof *ch->conv))) return;
+    for (int k = 0; k < g_q38_mux_slots; k++) ch->conv[k].slot = -1;
+    ch->nconv = 1; ch->conv_cur = 0;
+    q38cc_conv_save(ch);
+    ch->conv[0].slot = g_q38_mux_cur;
+    ch->conv[0].used = ++ch->conv_clock;
+    fprintf(stderr, "[chain] qwen38: KV_SLOTS=%d: each conversation's state on the card while there is room (%.2f GiB a "
+                    "conversation at %d positions), its decode rows with the others' in one step\n",
+            g_q38_mux_slots, q38cc_conv_bytes(ch, m) / 1073741824.0, m->kv_cap);
+}
+/* The device lost with places' state on it: each such conversation's state rebuilt on the CPU from its record */
+static void q38cc_mux_lost(Model *m) {
+    Q38CChain *ch = q38cc_of(m);
+    if (!ch || !ch->conv) return;
+    q38cc_conv_save(ch);
+    for (int k = 0; k < ch->nconv; k++) {
+        Q38ccConv *v = &ch->conv[k];
+        if (v->slot < 0 || v->dn_where != Q38CC_DEV) continue;
+        const int held = v->slot == g_q38_mux_cur;
+        if (!held) q38_seq_swap(m, &g_q38_mux_seq[v->slot]);
+        q38cc_recover(m, m->kv_len);
+        if (!held) q38_seq_swap(m, &g_q38_mux_seq[v->slot]);
+        v->dn_where = Q38CC_HOST;
+    }
+}
+/* The Model now holds slot's conversation (q38_mux_bind): its place's arrays become the chain's; -1 (every
+ * conversation parked): the chain's arrays back into their place */
+static void q38cc_mux_enter(Model *m, int slot) {
+    Q38CChain *ch = q38cc_of(m);
+    if (!g_cuda_chain || !ch || !ch->conv || !q38cc_pool_ok(ch)) return;
+    q38cc_conv_save(ch);
+    if (slot < 0) return;
+    ch->conv_clock++;
+    int k = q38cc_conv_get(ch, m, slot, 1);
+    if (k >= 0) { q38cc_conv_load(ch, k); ch->conv[k].used = ch->conv_clock; return; }
+    /* no place (every one a running conversation's: serve_mux waits for one before it binds, so a prompt's
+     * stop or the CPU's step got here): the chain's arrays stay where they are, the conversation's state the
+     * host's, which the next forward uploads */
+    ch->dn_where = Q38CC_HOST; ch->host_zero = 0; ch->snap_valid = 0;
+    for (int i = 0; i <= m->c.layers; i++) { ch->kv_valid[i] = 0; ch->pk_valid[i] = 0; }
+    if (ch->conv_cur >= 0) ch->conv[ch->conv_cur].slot = -1;   /* that place's conversation goes through the host */
+}
+/* A step on the CPU's path (q38_forward_rows) for these rows: their places' state to the host before, and after
+ * it (after) the host's is the newer one */
+static void q38cc_mux_host(Model *m, const Q38Row *rows, int S, int after) {
+    Q38CChain *ch = q38cc_of(m);
+    if (!g_cuda_chain || !ch || !ch->conv || ch->failed) return;   /* lost: q38cc_mux_lost rebuilt every state already */
+    q38cc_conv_save(ch);
+    for (int s = 0; s < S; s++) {
+        const int slot = (int)(rows[s].seq - g_q38_mux_seq);
+        for (int k = 0; k < ch->nconv; k++) {
+            Q38ccConv *v = &ch->conv[k];
+            if (v->slot != slot) continue;
+            if (!after) { if (!q38cc_conv_down(ch, m, v)) { q38cc_mux_lost(m); return; } }
+            else {
+                v->dn_where = Q38CC_HOST; v->host_zero = 0;
+                for (int i = 0; i < m->c.layers; i++) if (m->c.is_attn[i] && v->kv_valid[i] > rows[s].pos) v->kv_valid[i] = rows[s].pos;
+            }
+        }
+    }
+    ch->mux_host_steps += after != 0;
+    if (ch->conv_cur >= 0) q38cc_conv_load(ch, ch->conv_cur);
+}
+/* A multiplexed step's places, before its frame: a DeltaNet state and PLE ring the host holds go up, and every K/V
+ * and index-key row a place lacks below its row's position (the rows a prompt or the CPU's path wrote) */
+static int q38cc_mux_push(Q38CChain *ch, Model *m, int c0, int n) {
+    Cfg *c = &m->c; int D = c->head_dim, KVH = c->kv_heads, ID = c->idx_dim, R = c->idx_ratio, ok = 1;
+    const size_t nr = (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim, nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
+    for (int s = 0; s < n && ok; s++) {
+        Q38ccConv *v = ch->mx_conv[c0 + s];
+        const Q38Seq *q = ch->mx_rows[c0 + s].seq;
+        const int pos = ch->mx_rows[c0 + s].pos;
+        if (v->dn_where == Q38CC_HOST) {
+            for (int i = 0; i < c->layers && ok; i++) {
+                if (c->is_attn[i]) continue;
+                if (v->host_zero) ok = cc_zero(v->rec[i], 0, nr) && cc_zero(v->ring[i], 0, nc);
+                else ok = cc_write(v->rec[i], 0, q->DN_rec[i], nr * 4) && cc_write(v->ring[i], 0, q->DN_conv[i], nc * 4);
+            }
+            if (ok && v->ple_ring && q->PLE_conv_state) {
+                const size_t pc = q38cc_ple_cells(c), off = (size_t)ch->ple_slot[0] * pc;
+                ok = v->host_zero ? cc_zero(v->ple_ring, off, pc) : cc_write(v->ple_ring, off, q->PLE_conv_state, pc * 4);
+            }
+            v->dn_where = Q38CC_BOTH;
+        }
+        for (int i = 0; i < c->layers && ok; i++) {
+            if (!c->is_attn[i]) continue;
+            if (v->pk_valid[i] > pos / R) v->pk_valid[i] = pos / R;   /* blocks this step rewrites */
+            if (v->kv_valid[i] >= pos) continue;
+            const int t0 = v->kv_valid[i], k = pos - t0;
+            for (int h = 0; h < KVH && ok; h++) {
+                const size_t src = ((size_t)h * m->kv_cap + t0) * D, dst = ((size_t)h * v->cap + t0) * D;
+                ok = q38cc_kv_up(ch, v->kc[i], dst, q->K[i] + src, (size_t)k * D) && q38cc_kv_up(ch, v->vc[i], dst, q->V[i] + src, (size_t)k * D);
+            }
+            ok = ok && cc_write(v->ik[i], (size_t)t0 * ID, q->IK[i] + (size_t)t0 * ID, (size_t)k * ID * 4);
+            v->kv_valid[i] = pos;
+            if (v->pk_valid[i] > t0 / R) v->pk_valid[i] = t0 / R;
+        }
+    }
+    return ok;
+}
+/* A multiplexed step's attention: the projections over every row, then each row's caches, pooled keys, selection
+ * and attention on its own conversation's place at its own position (one row each, q38cc_attention's arithmetic) */
+static int q38cc_attention_mx(Q38CChain *ch, Model *m, Layer *l, int i, int n, int c0) {
+    Cfg *c = &m->c;
+    int QH = c->q_heads, KVH = c->kv_heads, D = c->head_dim, kvo = KVH * D, qo = QH * 2 * D, half = c->rotary_dim / 2;
+    int IQ = c->idx_qheads, ID = c->idx_dim, R = c->idx_ratio, ipw = (IQ + 1) * ID;
+    int ok = cc_matmul(q38cc_t(ch, &l->q), ch->mixed, 0, ch->q, 0, n) && cc_matmul(q38cc_t(ch, &l->k), ch->mixed, 0, ch->k, 0, n) &&
+             cc_matmul(q38cc_t(ch, &l->v), ch->mixed, 0, ch->v, 0, n) && cc_matmul(q38cc_t(ch, &l->idx_qk), ch->mixed, 0, ch->ip, 0, n);
+    CcNorm kn = {n * KVH, D, KVH, 0, kvo, D, 0, kvo, D, (int)ch->o_kn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
+    CcNorm qn = {n * QH, D, QH, 0, qo, 2 * D, 0, qo, 2 * D, (int)ch->o_qn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
+    CcNorm in = {n * IQ, ID, IQ, 0, ipw, ID, 0, ipw, ID, (int)ch->o_iqn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
+    ok = ok && cc_norm(ch->k, ch->prm, ch->k, &kn) && cc_norm(ch->q, ch->prm, ch->q, &qn) && cc_norm(ch->ip, ch->prm, ch->ip, &in);
+    if (ok && half) {
+        CcRope rk = {n * KVH, KVH, 0, kvo, D, half, 0, 2 * half}, rq = {n * QH, QH, 0, qo, 2 * D, half, 0, 2 * half};
+        CcRope ri = {n * IQ, IQ, 0, ipw, ID, half, 0, 2 * half};
+        ok = cc_rope(ch->k, ch->cs, &rk) && cc_rope(ch->q, ch->cs, &rq) && cc_rope(ch->ip, ch->cs, &ri);
+    }
+    if (ok && q38_kv16()) {
+        CcEw r = {CC_EW_F16, n * kvo, kvo, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
+        ok = cc_ew(ch->k, ch->k, NULL, NULL, NULL, &r) && cc_ew(ch->v, ch->v, NULL, NULL, NULL, &r);
+    }
+    if (!ok) return 0;
+    const size_t ko = (size_t)ch->attn_ord[i] * q38cc_kv_stride(ch, c);
+    ok = cc_copy(ch->kvd, ko, ch->k, 0, (size_t)n * kvo) && cc_copy(ch->kvd, ko + (size_t)ch->rows * kvo, ch->v, 0, (size_t)n * kvo);
+    CcRegion *rg = malloc(sizeof *rg * (size_t)(KVH > 1 ? KVH : 1)), ri[1];
+    if (!rg) return 0;
+    for (int s = 0; s < n && ok; s++) {   /* the index keys back, compact (q38cc_kv_down_mx reads them) */
+        ri[0] = (CcRegion){ko + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, (size_t)s * ipw + (size_t)IQ * ID, (size_t)ID};
+        ok = cc_copy_regions(ch->kvd, ch->ip, ri, 1);
+    }
+    const int nbmax = (int)(cc_bytes(ch->qsc) / 4 / (2 * (size_t)ch->rows));
+    for (int s = 0; s < n && ok; s++) {
+        Q38ccConv *v = ch->mx_conv[c0 + s];
+        const int pos = ch->mx_rows[c0 + s].pos;
+        for (int h = 0; h < KVH; h++)
+            rg[h] = (CcRegion){((size_t)h * v->cap + pos) * D, (size_t)s * kvo + (size_t)h * D, (size_t)D};
+        ri[0] = (CcRegion){(size_t)pos * ID, (size_t)s * ipw + (size_t)IQ * ID, (size_t)ID};
+        ok = (ch->kvh ? cc_copy_regions_h(v->kc[i], ch->k, rg, KVH) && cc_copy_regions_h(v->vc[i], ch->v, rg, KVH)
+                      : cc_copy_regions(v->kc[i], ch->k, rg, KVH) && cc_copy_regions(v->vc[i], ch->v, rg, KVH)) &&
+             cc_copy_regions(v->ik[i], ch->ip, ri, 1);
+        const int nb = (pos + 1) / R, b0 = v->pk_valid[i];   /* the pooled keys of the blocks this row completes */
+        /* each row its own angles' buffer (q38cc_mux_step reserved them before the frame): the frame runs after
+         * every row's are written, and two conversations' blocks differ (the layers of one row write the same ones) */
+        if (ok && nb > b0) {
+            CcBuf *pcs = ch->mx_pcs[s];
+            float *pc = (float *)cc_ptr(pcs);
+            if (half) for (int b = b0; b < nb; b++) for (int j = 0; j < half; j++) {
+                float ang = (float)(b * R) / powf(c->theta, (float)(2 * j) / c->rotary_dim);
+                pc[((b - b0) * half + j) * 2] = cosf(ang); pc[((b - b0) * half + j) * 2 + 1] = sinf(ang);
+            }
+            CcQsa pp = {0, ID, R, b0, half, 0, 0, 0, 0, 0, 0, 0, 0, c->eps, 0, (int)ch->o_ikn[i], 0, nb - b0};
+            ok = cc_qsa(v->ik[i], ch->prm, v->pk[i], pcs, NULL, NULL, &pp);
+            v->pk_valid[i] = nb;
+        }
+        CcQsa ps = {1, ID, R, 0, 0, 1, pos, c->idx_budget, IQ, s * ipw, ipw, nbmax, q38cc_selrow(c), c->eps, 0, 0, 0, 0};
+        CcAttn at = {1, QH, KVH, D, pos, v->cap, s * qo, qo, 2 * D, s * qo + D, qo, 2 * D, 1, s * QH * D, QH * D, 0, q38cc_selrow(c),
+                     1.f / sqrtf((float)D), 0, 0};
+        ok = ok && cc_qsa(ch->ip, NULL, v->pk[i], NULL, ch->qsc, ch->sel, &ps) &&
+             (ch->kvh ? cc_attn_h(ch->q, v->kc[i], v->vc[i], ch->ctx, ch->q, ch->sel, &at)
+                      : cc_attn(ch->q, v->kc[i], v->vc[i], ch->ctx, ch->q, ch->sel, &at));
+    }
+    free(rg);
+    return ok && cc_matmul(q38cc_t(ch, &l->o), ch->ctx, 0, ch->blk, 0, n);
+}
+/* A multiplexed step's DeltaNet layer: each row's conv and recurrence on its own place's state */
+static int q38cc_deltanet_mx(Q38CChain *ch, Model *m, Layer *l, int i, int n, int c0) {
+    Cfg *c = &m->c;
+    int VH = c->dn_vheads, CD = c->dn_conv_dim, V = VH * c->dn_vdim;
+    int ok = cc_matmul(q38cc_t(ch, &l->dn_qkv), ch->mixed, 0, ch->qkv, 0, n) && cc_matmul(q38cc_t(ch, &l->dn_z), ch->mixed, 0, ch->z, 0, n) &&
+             cc_matmul(q38cc_t(ch, &l->dn_b), ch->mixed, 0, ch->ab, 0, n) &&
+             cc_matmul(q38cc_t(ch, &l->dn_a), ch->mixed, 0, ch->ab, (size_t)ch->rows * VH, n);
+    for (int s = 0; s < n && ok; s++) {
+        Q38ccConv *v = ch->mx_conv[c0 + s];
+        CcDnConv cp = {1, CD, c->dn_convk, s * CD, CD, s * CD, CD, -1, 1, (int)ch->o_conv[i], 0, 0, 0};
+        CcDnRec rp = {1, VH, c->dn_kheads, c->dn_vdim, c->dn_kheads * c->dn_kdim, s * CD, CD, s * VH, VH,
+                      ch->rows * VH + s * VH, VH, s * V, V, s * V, V, -1,
+                      1 | (g_q38_a_direct ? 2 : 0) | (g_q38_dn_tiled ? 4 : 0), c->eps,
+                      1.f / sqrtf((float)c->dn_kdim), 0, 0, (int)ch->o_dn[i], 0};
+        ok = cc_dnconv(ch->qkv, ch->prm, v->ring[i], ch->cv, NULL, &cp) &&
+             cc_dnrec(c->dn_kdim, ch->cv, ch->ab, ch->z, v->rec[i], ch->prm, ch->dny, NULL, &rp);
+    }
+    return ok && cc_matmul(q38cc_t(ch, &l->dn_out), ch->dny, 0, ch->blk, 0, n);
+}
+/* A multiplexed step's PLE layer: the gate over every row, each row's conv on its own place's ring */
+static int q38cc_ple_mx(Q38CChain *ch, Model *m, int n, int c0) {
+    Cfg *c = &m->c; Layer *l = &m->L[c->ple_layer];
+    int W = c->hc_width, H = c->hidden, E = c->ngram_heads * c->ngram_head_dim;
+    const size_t pc = q38cc_ple_cells(c);
+    int ok = cc_write(ch->emb, 0, ch->host_emb, (size_t)n * E * 4) && cc_copy(ch->embd, 0, ch->emb, 0, (size_t)n * E) &&
+             cc_matmul(q38cc_tb(ch, &l->ple_key), ch->embd, 0, ch->keys, 0, n) &&
+             cc_matmul(q38cc_tb(ch, &l->ple_value), ch->embd, 0, ch->val, 0, n);
+    CcPle g = {0, n, c->hc_count, H, c->ple_convk, c->ngram_size, 0, q38cc_ho(ch, W), 0, -1, 0, c->eps, (int)ch->o_ple, 0, 0};
+    ok = ok && cc_ple(ch->keys, q38cc_hb(ch), ch->val, ch->prm, ch->gated, ch->normv, NULL, NULL, &g);
+    ok = ok && cc_reserve(&ch->gseg, (size_t)W * 4, CC_DEV) && cc_reserve(&ch->nseg, (size_t)W * 4, CC_DEV);
+    for (int s = 0; s < n && ok; s++) {
+        Q38ccConv *v = ch->mx_conv[c0 + s];
+        CcBuf *gb = ch->gated, *nb = ch->normv;
+        if (s) {
+            ok = cc_copy(ch->gseg, 0, ch->gated, (size_t)s * W, (size_t)W) && cc_copy(ch->nseg, 0, ch->normv, (size_t)s * W, (size_t)W);
+            gb = ch->gseg; nb = ch->nseg;
+        }
+        CcPle cv = {1, 1, c->hc_count, H, c->ple_convk, c->ngram_size, 0, q38cc_ho(ch, W) + s * W, 0, -1,
+                    0, c->eps, 0, (int)ch->o_pconv, (int)((size_t)ch->ple_slot[0] * pc)};
+        ok = ok && cc_ple(NULL, q38cc_hb(ch), NULL, NULL, gb, nb, ch->prm, v->ple_ring, &cv);
+    }
+    return ok;
+}
+/* A multiplexed step's K, V and index-key rows into each row's conversation's host arrays, at its position */
+static void q38cc_kv_down_mx(Q38CChain *ch, Model *m, int i, int n, int c0) {
+    Cfg *c = &m->c; int kvo = c->kv_heads * c->head_dim, ID = c->idx_dim;
+    if (!q38cc_attn_at(c, i)) return;
+    const float *kv = (const float *)cc_ptr(ch->kvd) + (size_t)ch->attn_ord[i] * q38cc_kv_stride(ch, c);
+    for (int s = 0; s < n; s++) {
+        Q38Seq *q = ch->mx_rows[c0 + s].seq;
+        const int pos = ch->mx_rows[c0 + s].pos;
+        for (int h = 0; h < c->kv_heads; h++) {
+            size_t dst = ((size_t)h * m->kv_cap + pos) * c->head_dim, src = (size_t)s * kvo + (size_t)h * c->head_dim;
+            memcpy(q->K[i] + dst, kv + src, c->head_dim * sizeof(float));
+            memcpy(q->V[i] + dst, kv + (size_t)ch->rows * kvo + src, c->head_dim * sizeof(float));
+        }
+        memcpy(q->IK[i] + (size_t)pos * ID, kv + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, ID * sizeof(float));
+    }
+}
+static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlogits, float *hyper_h,
+                         int want_streams, float *mixed_h, float *logit);
+/* One decode step of several conversations on the CUDA chain: row s the token ids[s] at rows[s].pos of
+ * rows[s].seq, every conversation parked (q38_mux_bind(m, -1)). S rows of logits into logit; 0: not taken (the
+ * CPU's path then, after q38cc_mux_host). */
+static int q38cc_mux_step(Model *m, const Q38Row *rows, const int *ids, int S, float *logit) {
+    Q38CChain *ch = q38cc_of(m);
+    if (!g_cuda_chain || !ch || !ch->conv || !q38cc_pool_ok(ch) || S < 1 || S > q38cc_rows_env() || S > 16) return 0;
+    {   /* each row's pooled keys' angles, reserved here: a buffer grown inside the frame waits for the stream, which a
+         * hybrid layer holds until the host serves it */
+        Cfg *c = &m->c; const int R = c->idx_ratio > 0 ? c->idx_ratio : 1;
+        const size_t pcb = (size_t)(m->kv_cap / R + 1) * (c->rotary_dim > 0 ? c->rotary_dim : 2) * 4;
+        for (int s = 0; s < S; s++) if (!cc_reserve(&ch->mx_pcs[s], pcb, CC_UP)) return 0;
+    }
+    Q38ccConv **e = malloc((size_t)S * sizeof *e);
+    if (!e) return 0;
+    q38cc_conv_save(ch);
+    ch->conv_clock++;
+    int ok = 1;
+    for (int s = 0; s < S && ok; s++) {
+        int k = q38cc_conv_get(ch, m, (int)(rows[s].seq - g_q38_mux_seq), 1);
+        if ((ok = k >= 0)) { ch->conv[k].used = ch->conv_clock; e[s] = &ch->conv[k]; }
+    }
+    int n = 0, failed_before = ch->failed;
+    float *hyper = NULL;
+    if (ok) {   /* each row's four streams, its token's embedding in each (q38_forward_rows' start) */
+        Cfg *c = &m->c; const int H = c->hidden, W = c->hc_width, C = c->hc_count;
+        ok = (hyper = falloc((int64_t)S * W)) != NULL;
+        for (int s = 0; s < S && ok; s++) {
+            if (ids[s] < 0 || ids[s] >= c->vocab) { ok = 0; break; }
+            float *x = hyper + (int64_t)s * W;
+            q38_weight_row(&m->embed, ids[s], x);
+            for (int b = 1; b < C; b++) memcpy(x + (int64_t)b * H, x, (size_t)H * sizeof(float));
+        }
+    }
+    if (ok) {
+        ch->mx_rows = rows; ch->mx_conv = e;
+        m->mux_rows = rows;   /* the host's PLE rows read each row's history (q38cc_ple_rows) */
+        n = q38cc_forward(m, ids, S, 0, S, hyper, 0, NULL, logit);
+        m->mux_rows = NULL;
+        ch->mx_rows = NULL; ch->mx_conv = NULL;
+    }
+    free(hyper);
+    free(e);
+    if (ch->failed && !failed_before) return 0;   /* lost: every place's state rebuilt on the host */
+    if (ch->conv_cur >= 0) q38cc_conv_load(ch, ch->conv_cur);
+    if (n) {
+        ch->mux_steps++; ch->mux_rows += (unsigned long long)S;
+        for (int s = 0; s < S; s++) {   /* each conversation's record, as q38_forward_rows keeps it */
+            Q38Seq *q = rows[s].seq;
+            q->kv_len = rows[s].pos + 1;
+            if (q->kvp.len > rows[s].pos) q->kvp.len = rows[s].pos;
+            kv_prefix_record(&q->kvp, ids + s, rows[s].pos, 1);
+        }
+    }
+    return n;
+}
+static void q38cc_mux_report(Model *m) {
+    Q38CChain *ch = q38cc_of(m);
+    if (!ch || !ch->conv) return;
+    fprintf(stderr, "[chain] qwen38: KV_SLOTS=%d: %llu decode steps of several conversations on the card (%llu rows, %.2f a step), "
+                    "%llu on the CPU's path; %d conversation%s state on the card, %llu handed over\n",
+            g_q38_mux_slots, ch->mux_steps, ch->mux_rows, ch->mux_steps ? (double)ch->mux_rows / (double)ch->mux_steps : 0.0,
+            ch->mux_host_steps, ch->nconv, ch->nconv == 1 ? "'s" : "s'", ch->conv_handed);
+}
 static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlogits, float *hyper_h,
                          int want_streams, float *mixed_h, float *logit) {
-    if (!g_cuda_chain || m->mux_rows) return 0;
     Q38CChain *ch = q38cc_of(m);
+    /* a multiplexed step only through q38cc_mux_step (its rows' places in ch->mx_conv) */
+    if (!g_cuda_chain || (m->mux_rows && !(ch && ch->mx_rows))) return 0;
     if (!ch || !ch->ok || ch->failed) return 0;
+    const Q38Row *mx = ch->mx_rows;
     Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, L = c->layers, E = c->experts, V = c->vocab;
     int CH = q38cc_rows_env(), rows = S < CH ? S : CH;
     if (m->snap_rows > 1 && !q38cc_spec_slots(ch, m, m->snap_rows)) {
         fprintf(stderr, "[chain] qwen38: device memory for a verify's %d copies refused; this verify on the CPU\n", m->snap_rows);
         return 0;
     }
-    if (!q38cc_mirror(ch, m) || !q38cc_scratch(ch, m, rows) || (want_streams && !cc_reserve(&ch->hypd, (size_t)rows * W * 4, CC_DOWN)) ||
+    if ((!mx && !q38cc_mirror(ch, m)) || !q38cc_scratch(ch, m, rows) || (want_streams && !cc_reserve(&ch->hypd, (size_t)rows * W * 4, CC_DOWN)) ||
         (nlogits > 2 && !cc_reserve(&ch->outd, (size_t)nlogits * V * 4, CC_DOWN)) ||
         (mixed_h && !cc_reserve(&ch->find, (size_t)rows * H * 4, CC_DOWN))) {
         fprintf(stderr, "[chain] qwen38: device memory for %d rows refused; the per-matrix path\n", rows);
@@ -4114,7 +4603,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
     }
     Q38CCSrv *sv = NULL;   /* a decode step's pooled slots on the server's threads (q38cc_srv_of) */
     int pd = -1; double pd_t0 = 0;   /* a decode step's path for its pooled experts (q38cc_pd_begin) and its start */
-    const int greedy = !mixed_h && q38cc_greedy_ok(m, S, nlogits);   /* the rows' argmax only (q38_forward sized logit for it) */
+    const int greedy = !mixed_h && !mx && q38cc_greedy_ok(m, S, nlogits);   /* a multiplexed step's rows sample apart */   /* the rows' argmax only (q38_forward sized logit for it) */
     if (greedy && (!cc_reserve(&ch->outdev, (size_t)nlogits * V * 4, CC_DEV) || !cc_reserve(&ch->gpick, (size_t)nlogits * 8, CC_DOWN))) {
         if (cc_lost()) goto lost;
         fprintf(stderr, "[chain] qwen38: device memory for a greedy step's logits refused; this step on the CPU\n");
@@ -4148,7 +4637,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         if (half) {
             float *cs = (float *)cc_ptr(ch->cs);
             for (int s = 0; s < n; s++) for (int j = 0; j < half; j++) {
-                float ang = (float)(pb + s) / powf(c->theta, (float)(2 * j) / c->rotary_dim);
+                float ang = (float)(mx ? mx[c0 + s].pos : pb + s) / powf(c->theta, (float)(2 * j) / c->rotary_dim);
                 cs[(s * half + j) * 2] = cosf(ang); cs[(s * half + j) * 2 + 1] = sinf(ang);
             }
         }
@@ -4165,7 +4654,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         }
         if (dm) memset(ch->dm_ran, 0, (size_t)L);
         /* a short prompt's chunk with the pool's slots on the CPU: two lanes (q38cc_chunk_lanes) */
-        int lanes = dm && q38cc_lanes_on() && n >= q38cc_lanes_min() && ns == 0 && q38cc_pc_step(ch, n) && q38cc_dm_tab(ch, n) == ch->dm_tabd;
+        int lanes = !mx && dm && q38cc_lanes_on() && n >= q38cc_lanes_min() && ns == 0 && q38cc_pc_step(ch, n) && q38cc_dm_tab(ch, n) == ch->dm_tabd;
         for (int i = 0; i < L && lanes; i++) lanes = !ch->dm_part[i];
         if (lanes && !q38cc_lane_ready(ch, m, n)) {
             if (cc_lost()) goto lost;
@@ -4186,7 +4675,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
                            (const float *)cc_ptr(ch->mixd), (float *)cc_ptr(ch->dm_hy));
         if (dm) cc_host_wait_arm(ch->dm_hfl);
         if (!q38cc_frame_begin(ch) || !q38cc_hyper_in(ch, hyper_h + (size_t)c0 * W, n, W) ||
-            !q38cc_push_state(ch, m, pb)) goto lost;
+            !(mx ? q38cc_mux_push(ch, m, c0, n) : q38cc_push_state(ch, m, pb))) goto lost;
         if (dm && q38cc_dm_tab(ch, n) == ch->dm_tabb && !q38cc_stage_from(ch, m, 0)) goto lost;   /* the first staged layer's copy */
         int ok = 1, pending = 0, pend_i = -1;   /* pend_i: the hybrid layer the host serves after recording the next */
         unsigned pend_v = 0;
@@ -4195,9 +4684,10 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
             Layer *l = &m->L[i];
             if (pending) ok = q38cc_moe_apply(ch, m, n, routed);
             if (ok && pending) q38cc_df_tap(m, ch, i - 1, n, 0);   /* DFlash2's drafter: layer i - 1's rows */
-            if (ok && i == c->ple_layer) ok = q38cc_ple(ch, m, n, c0, ns);
+            if (ok && i == c->ple_layer) ok = mx ? q38cc_ple_mx(ch, m, n, c0) : q38cc_ple(ch, m, n, c0, ns);
             ok = ok && q38cc_gr_read(ch, m, &l->attn_gr, ch->o_an[i], n, ch->inj_a);
-            ok = ok && (c->is_attn[i] ? q38cc_attention(ch, m, l, i, n, pb) : q38cc_deltanet(ch, m, l, i, n, c0, ns));
+            ok = ok && (c->is_attn[i] ? (mx ? q38cc_attention_mx(ch, m, l, i, n, c0) : q38cc_attention(ch, m, l, i, n, pb))
+                                      : (mx ? q38cc_deltanet_mx(ch, m, l, i, n, c0) : q38cc_deltanet(ch, m, l, i, n, c0, ns)));
             ok = ok && q38cc_gr_apply(ch, m, ch->inj_a, n);
             ok = ok && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m);
             if (ok && dm && (n <= Q38CC_DM_ROWS || !ch->dm_part[i] || q38cc_prompt_hybrid())) {   /* routed in the frame; a hybrid layer's host share once the next is recorded */
@@ -4238,7 +4728,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
             ok = ok && cc_submit(1);   /* A1 */
             m->timers.seconds[Q38_TM_DENSE_MATMUL] += now_s() - t0; ch->wait_ms += (now_s() - t0) * 1e3;
             if (!ok) break;
-            q38cc_kv_down(ch, m, i, n, pb);
+            if (mx) q38cc_kv_down_mx(ch, m, i, n, c0); else q38cc_kv_down(ch, m, i, n, pb);
             ok = q38cc_frame_begin(ch) && q38cc_shared(ch, m, l, i, n) && cc_submit(0);   /* A2 */
             double t1 = now_s();
             if (ch->la) q38la_idle(ch->la);
@@ -4274,8 +4764,14 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         if (dm) q38cc_dm_books(ch, m, n, pb);
         if (want_streams) memcpy(hyper_h + (size_t)c0 * W, cc_ptr(ch->hypd), (size_t)n * W * 4);
         if (mixed_h) memcpy(mixed_h + (size_t)c0 * H, cc_ptr(ch->find), (size_t)n * H * 4);
-        for (int i = 0; i < L; i++) if (c->is_attn[i]) ch->kv_valid[i] = pb + n;
-        ch->dn_where = Q38CC_DEV; ch->host_zero = 0;
+        if (mx) for (int s = 0; s < n; s++) {   /* each row's place: its row on the card, its state there */
+            Q38ccConv *v = ch->mx_conv[c0 + s];
+            for (int i = 0; i < L; i++) if (c->is_attn[i]) v->kv_valid[i] = mx[c0 + s].pos + 1;
+            v->dn_where = Q38CC_DEV; v->host_zero = 0;
+        } else {
+            for (int i = 0; i < L; i++) if (c->is_attn[i]) ch->kv_valid[i] = pb + n;
+            ch->dn_where = Q38CC_DEV; ch->host_zero = 0;
+        }
     }
     q38cc_dm_end(ch);
     if (greedy) {
@@ -4294,6 +4790,15 @@ lost:   /* a frame failed: the device is gone (or would not take a command); the
     if (sv) { q38cc_srv_close(sv, 0, ch->dm_seq); q38cc_srv_books(ch); }
     if (!cc_lost()) cc_finish();
     q38cc_dm_end(ch);
+    if (mx) {   /* a multiplexed step: every place's conversation rebuilt on the CPU, the Model holding none */
+        const Q38Row *keep = m->mux_rows;
+        m->mux_rows = NULL; ch->mx_rows = NULL;
+        g_cuda_chain = 0; ch->failed = 1;
+        fprintf(stderr, "[chain] qwen38: a frame of a %d-conversation step failed; the CPU runs from here on\n", S);
+        q38cc_mux_lost(m);
+        m->mux_rows = keep;
+        return 0;
+    }
     q38cc_recover(m, pos_base);
     return 0;
 }

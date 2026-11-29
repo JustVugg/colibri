@@ -22,6 +22,12 @@ layout(std430, binding = 0) readonly buffer QA { float qa[]; };
 layout(std430, binding = 1) readonly buffer QR { float qrb[]; };
 layout(std430, binding = 2) readonly buffer LC { float lc[]; };
 layout(std430, binding = 3) readonly buffer RC { float rc[]; };
+// LAT16: the latent and rope caches float16, two a word (vk_chain.c, a VkcMlaCache with h; offsets in halves)
+layout(constant_id = 0) const bool LAT16 = false;
+layout(std430, binding = 2) readonly buffer LCH { uint lch[]; };
+layout(std430, binding = 3) readonly buffer RCH { uint rch[]; };
+float lf(int i) { return LAT16 ? unpackHalf2x16(lch[i >> 1])[i & 1] : lc[i]; }
+float rf(int i) { return LAT16 ? unpackHalf2x16(rch[i >> 1])[i & 1] : rc[i]; }
 layout(std430, binding = 4) readonly buffer SL { int sel[]; };
 layout(std430, binding = 5) writeonly buffer OB { float ob[]; };
 layout(std430, binding = 7) buffer XB { float xs[]; };   // per (row, head, block): m, l, acc[K]
@@ -96,8 +102,8 @@ void main() {
             float a = 0.0;
             if (t >= 0) {
                 int lo = LAT_OFF + t * LAT_ROW, ro = ROPE_OFF + t * ROPE_ROW;
-                for (int i = lane; i < K_; i += sgs) a += qs[i] * lc[lo + i];
-                for (int i = lane; i < R_; i += sgs) a += qrs[i] * rc[ro + i];
+                for (int i = lane; i < K_; i += sgs) a += qs[i] * lf(lo + i);
+                for (int i = lane; i < R_; i += sgs) a += qrs[i] * rf(ro + i);
             }
             float tot = subgroupAdd(a);
             if (subgroupElect()) sc[j] = t >= 0 ? tot * SCALE : -3.0e38;
@@ -120,7 +126,7 @@ void main() {
         for (int g = 0; g < nsg; g++) l += red[g];
         for (int i = tid; i < K_; i += 256) {
             float acc = 0.0;
-            for (int j = 0; j < cnt; j++) { int t = tp[j]; if (t >= 0) acc += sc[j] * lc[LAT_OFF + t * LAT_ROW + i]; }
+            for (int j = 0; j < cnt; j++) { int t = tp[j]; if (t >= 0) acc += sc[j] * lf(LAT_OFF + t * LAT_ROW + i); }
             xs[xo + 2 + i] = acc;
         }
         if (tid == 0) { xs[xo] = m; xs[xo + 1] = l; }

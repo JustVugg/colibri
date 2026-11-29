@@ -243,12 +243,19 @@ static int cc_kda_rec(int KD, CcBuf *m, CcBuf *f, CcBuf *b, CcBuf *g, CcBuf *prm
     return launched(c, "kda rec");
 }
 /* ---- MLA (chain_mla.comp, chain_hgemv.comp's float rows) --------------------------------- */
+static int g_cc_mla16;   /* mla_lat16: the caches cc_mla_core reads in float16 */
 __device__ __forceinline__ float cg_warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += cc_shfl_xor(v, o);   /* cuda_chain.cu's: HIP has no __shfl_xor_sync */
     return v;
 }
-/* mode 0, the core: a block a (head, row), the softmax online over tiles of 64 positions */
-__global__ void __launch_bounds__(256) ccg_mla_core_k(const float *qa, const float *qr, const float *lc, const float *rc, const int *sel,
+/* mode 0, the core: a block a (head, row), the softmax online over tiles of 64 positions; LT the latent and rope
+ * caches' element (float16: mla_lat16, offsets in halves) */
+__device__ __forceinline__ float ccg_mla_ld(const float *p) { return *p; }
+__device__ __forceinline__ float ccg_mla_ld(const __half *p) { return __half2float(*p); }
+__device__ __forceinline__ float2 ccg_mla_ld2(const float *p) { return *reinterpret_cast<const float2 *>(p); }
+__device__ __forceinline__ float2 ccg_mla_ld2(const __half *p) { return __half22float2(*reinterpret_cast<const __half2 *>(p)); }
+template <typename LT>
+__global__ void __launch_bounds__(256) ccg_mla_core_k(const float *qa, const float *qr, const LT *lc, const LT *rc, const int *sel,
                                                       float *ob, CcMlaCore p) {
     COLI_PDL_WAIT();
     __shared__ float qs[1024], qrs[128], sc[64], red[256];
@@ -279,8 +286,8 @@ __global__ void __launch_bounds__(256) ccg_mla_core_k(const float *qa, const flo
             float a = 0.f;
             if (t >= 0) {
                 const int lo = p.lat_off + t * p.lat_row, ro = p.rope_off + t * p.rope_row;
-                for (int i = lane; i < p.K; i += 32) a += qs[i] * lc[lo + i];
-                for (int i = lane; i < p.R; i += 32) a += qrs[i] * rc[ro + i];
+                for (int i = lane; i < p.K; i += 32) a += qs[i] * ccg_mla_ld(lc + lo + i);
+                for (int i = lane; i < p.R; i += 32) a += qrs[i] * ccg_mla_ld(rc + ro + i);
             }
             const float tot = cg_warp_sum(a);
             if (lane == 0) sc[j] = t >= 0 ? tot * p.scale : -3.0e38f;
@@ -311,7 +318,7 @@ __global__ void __launch_bounds__(256) ccg_mla_core_k(const float *qa, const flo
                 float a = acc[k] * corr;
                 for (int j = 0; j < cnt; j++) {
                     const int t = tp[j];
-                    if (t >= 0) a += sc[j] * lc[p.lat_off + t * p.lat_row + i];
+                    if (t >= 0) a += sc[j] * ccg_mla_ld(lc + p.lat_off + t * p.lat_row + i);
                 }
                 acc[k] = a;
             }
@@ -333,8 +340,8 @@ __global__ void __launch_bounds__(256) ccg_mla_core_k(const float *qa, const flo
  * chunk of 1024 rows took ~400 ms a layer). A warp a position: its lanes' strided partials of each head's
  * dot in order, the same butterfly; each head's tile max, exponents and the same sum tree (red's halving
  * from 64 values: the steps past 64 add zeros); each thread's dims of every head, positions in order. */
-template <int HG, int PQ, bool V2>
-__global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const float *qr, const float *lc, const float *rc, const int *sel,
+template <int HG, int PQ, bool V2, typename LT>
+__global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const float *qr, const LT *lc, const LT *rc, const int *sel,
                                                          float *ob, CcMlaCore p) {
     COLI_PDL_WAIT();
     extern __shared__ float hs_[];
@@ -387,12 +394,12 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
             if (t >= 0) {
                 const int lo = p.lat_off + t * p.lat_row, ro = p.rope_off + t * p.rope_row;
                 for (int i = lane; i < K; i += 32) {
-                    const float v = lc[lo + i];
+                    const float v = ccg_mla_ld(lc + lo + i);
                     #pragma unroll
                     for (int h = 0; h < HG; h++) a[h] += qs[h * K + i] * v;
                 }
                 for (int i = lane; i < R; i += 32) {
-                    const float v = rc[ro + i];
+                    const float v = ccg_mla_ld(rc + ro + i);
                     #pragma unroll
                     for (int h = 0; h < HG; h++) a[h] += qrs[h * R + i] * v;
                 }
@@ -422,7 +429,7 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
             for (int i = lane; i < K; i += 32) {   /* each (position, head)'s dot: the lane's columns in order */
                 float v[PQ];
                 #pragma unroll
-                for (int q = 0; q < PQ; q++) v[q] = tq[q] >= 0 ? lc[lo[q] + i] : 0.f;
+                for (int q = 0; q < PQ; q++) v[q] = tq[q] >= 0 ? ccg_mla_ld(lc + lo[q] + i) : 0.f;
                 #pragma unroll
                 for (int h = 0; h < HG; h++) {
                     const float qv = qs[h * K + i];
@@ -433,7 +440,7 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
             for (int i = lane; i < R; i += 32) {
                 float v[PQ];
                 #pragma unroll
-                for (int q = 0; q < PQ; q++) v[q] = tq[q] >= 0 ? rc[ro[q] + i] : 0.f;
+                for (int q = 0; q < PQ; q++) v[q] = tq[q] >= 0 ? ccg_mla_ld(rc + ro[q] + i) : 0.f;
                 #pragma unroll
                 for (int h = 0; h < HG; h++) {
                     const float qv = qrs[h * R + i];
@@ -486,7 +493,7 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
                 #pragma unroll
                 for (int q = 0; q < 4; q++) {
                     tq[q] = j0 + q < cnt ? tp[j0 + q] : -1;
-                    v[q] = tq[q] >= 0 ? *reinterpret_cast<const float2 *>(lc + p.lat_off + tq[q] * p.lat_row + 2 * tid) : make_float2(0.f, 0.f);
+                    v[q] = tq[q] >= 0 ? ccg_mla_ld2(lc + p.lat_off + tq[q] * p.lat_row + 2 * tid) : make_float2(0.f, 0.f);
                 }
                 #pragma unroll
                 for (int h = 0; h < HG; h++) {
@@ -508,7 +515,7 @@ __global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const 
                 for (int j = 0; j < cnt; j++) {
                     const int t = tp[j];
                     if (t < 0) continue;
-                    const float v = lc[p.lat_off + t * p.lat_row + i];
+                    const float v = ccg_mla_ld(lc + p.lat_off + t * p.lat_row + i);
                     #pragma unroll
                     for (int h = 0; h < HG; h++) if (live[h]) acc[h][k] += sc[h * 64 + j] * v;
                 }
@@ -814,8 +821,14 @@ static int cc_mla_core(CcBuf *qabs, CcBuf *qr, CcBuf *lat, CcBuf *rope, CcBuf *s
     const bool V2 = p->K == 512 && (p->R & 3) == 0 && !(p->lat_off & 1) && !(p->lat_row & 1);
     const float *q2 = p->R > 0 ? fp(qr) : fp(qabs), *r2 = p->R > 0 ? fp(rope) : fp(lat);
     const int *sl = b.sel_row > 0 ? (const int *)fp(sel) : (const int *)nullptr;
-#define CG_MLA_HG(HG_, PQ_, V2_, SM_) coli_launch(ccg_mla_core_hg_k<HG_, PQ_, V2_>, dim3((unsigned)(p->H / HG_), (unsigned)p->S), 256, SM_, \
-                                               c->stream, fp(qabs), q2, fp(lat), r2, sl, fpw(clat), b)
+    /* the caches in float16 (mla_lat16): offsets and rows in halves, two a word */
+    if (g_cc_mla16 && ((p->K | p->R | p->lat_off | p->lat_row | p->rope_off | p->rope_row) & 1)) return 0;
+    const __half *lh = (const __half *)fp(lat), *rh = p->R > 0 ? (const __half *)fp(rope) : lh;
+#define CG_MLA_HG(HG_, PQ_, V2_, SM_) do { \
+        if (g_cc_mla16) coli_launch(ccg_mla_core_hg_k<HG_, PQ_, V2_, __half>, dim3((unsigned)(p->H / HG_), (unsigned)p->S), 256, SM_, \
+                                    c->stream, fp(qabs), q2, lh, rh, sl, fpw(clat), b); \
+        else coli_launch(ccg_mla_core_hg_k<HG_, PQ_, V2_, float>, dim3((unsigned)(p->H / HG_), (unsigned)p->S), 256, SM_, \
+                         c->stream, fp(qabs), q2, fp(lat), r2, sl, fpw(clat), b); } while (0)
     if (HG == 16 && V2) {
         if (PQ == 4) CG_MLA_HG(16, 4, true, s16); else if (PQ == 8) CG_MLA_HG(16, 8, true, s16);
         else if (PQ == 2) CG_MLA_HG(16, 2, true, s16); else CG_MLA_HG(16, 1, true, s16);
@@ -826,8 +839,16 @@ static int cc_mla_core(CcBuf *qabs, CcBuf *qr, CcBuf *lat, CcBuf *rope, CcBuf *s
     else if (HG == 16) CG_MLA_HG(16, 1, false, s16);
     else if (HG == 8) CG_MLA_HG(8, 1, false, s8);
 #undef CG_MLA_HG
-    else coli_launch(ccg_mla_core_k, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(qabs), q2, fp(lat), r2, sl, fpw(clat), b);
+    else if (g_cc_mla16) coli_launch(ccg_mla_core_k<__half>, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(qabs), q2, lh, rh, sl, fpw(clat), b);
+    else coli_launch(ccg_mla_core_k<float>, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(qabs), q2, fp(lat), r2, sl, fpw(clat), b);
     return launched(c, "mla core");
+}
+/* mla_lat16: the latent and rope caches mla_core reads in float16 for the calls after; returns the one before
+ * (on < 0: asks) */
+static int cc_mla_lat16_set(int on) {
+    const int was = g_cc_mla16;
+    if (on >= 0) g_cc_mla16 = on != 0;
+    return was;
 }
 static int cc_mla_rope(CcBuf *x, CcBuf *cs, CcBuf *y, const CcMlaRow *p) {
     CcCtx *c = live();
