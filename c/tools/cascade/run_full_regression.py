@@ -176,7 +176,10 @@ def main():
                     result = run([c / binary], f"C-{index:04d}", min(60, 300-(time.perf_counter()-start)))
                     text = (private / result["private_log"]).read_text(encoding="utf-8", errors="replace")
                     skips = [s for s in text.splitlines() if re.search(r"\bskip(?:ped)?\b", s, re.I)]
-                    report["C_tests"].append({"binary": binary, **result, "skip_text": skips[:20]})
+                    status = ("failed" if result["exit_code"] != 0 or result["timed_out"] else
+                              "zero_exit_with_skip_text_not_full_pass_credit" if skips else "pass")
+                    report["C_tests"].append({"binary": binary, **result, "status": status,
+                                              "skip_text": skips[:20]})
                 report["C_execution_complete"] = len(report["C_tests"]) == len(bins)
             deps = run([*make, "-j4", "cascade-python-deps"], "build-Python-native-prerequisites", 180)
             report["python_native_prerequisites_complete"] = deps["exit_code"] == 0 and not deps["timed_out"]
