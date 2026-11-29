@@ -223,6 +223,13 @@ typedef struct {
      * the first ones in order. A partial batch is consumed and released before the
      * next batch; 0 falls back to load for the next expert. */
     int  (*load_batch)(void *ctx, int layer, const int *eids, int n, VktExpertSrc *srcs, void **h);
+    /* Optional, the CUDA tier (COLI_VK_TIER_IDLE): a prompt step's experts the CPU keeps from the start,
+     * handed to the engine once the step is planned (cpu_plan, on the engine thread, inside vkt_issue);
+     * then, each time the step would wait for a sub-batch still on the device, cpu_idle(ctx) computes one
+     * of them into the engine's rows, as its CPU share would after the issue, and says whether any is
+     * left. The engine skips those after the issue. Called on the engine thread; no tier call from them. */
+    void (*cpu_plan)(void *ctx, int layer, const int *eids, int n);
+    int  (*cpu_idle)(void *ctx);
     /* Optional: layers past `layers` (an MTP head's) whose experts the engine holds in another
      * form (extra_gate_up, extra_down), with the same geometry: index them layers..
      * layers+extra_layers-1 in every call. They never stream (an MTP head's steps are a few
@@ -267,6 +274,7 @@ void vkt_warm_report(const char *engine, int n, double seconds);
 int  vkt_put(int layer, int eid, const VktExpertSrc *src);   /* any thread */
 void vkt_put_done(void);
 void vkt_note(int layer, int eid, const VktExpertSrc *src);
+int  vkt_note_ref(int layer, int eid, const VktExpertSrc *src, void (*rel)(void *), void *relc);
 int  vkt_issue(int layer, const float *x, int S, int K, const int *idx, uint8_t *taken);
 /* vkt_issue with the route weights w[S*K] (beside idx), for VKT_ACT_SWIGLU_V4, which
  * applies them on the device; the other activations ignore them. */
@@ -299,6 +307,11 @@ int  vkt_step_rows(int S, int block);
  * layer's routing in the previous big step (else the history); an expert it misses
  * is streamed after the routing, one it adds costs an upload. Returns how many. */
 int  vkt_stream_prefetch(int layer, int S);
+/* an engine that computed its CPU pairs of the last big step after vkt_join (deepseek_v41's
+ * V41_FETCH_AHEAD): their milliseconds, so the CPU's row time the stream threshold takes is the
+ * pairs' and not the few microseconds between the issue and the join (which made it 0.0000 ms a
+ * row there and kept every cold expert of a prompt on the CPU) */
+void vkt_cpu_late(double ms);
 /* How many devices hold experts: 0 (the tier is off), 1, or 2 (COLI_VK_DEV2's too). */
 int  vkt_devices(void);
 /* The layers the tier serves: VktConfig.layers plus the extra layers it took (an MTP
@@ -402,6 +415,7 @@ typedef struct { const uint8_t *g, *u, *d; int tg, td; size_t rgu, rd; const flo
 static inline int vkt_dev_table_hybrid(int l,uint32_t *e,VktHostExpert *h){(void)l;(void)e;(void)h;return -1;}
 static inline int vkt_dev_entry(int l,int e,uint32_t *t,uint32_t *th,VktHostExpert *h,uint8_t *o){(void)l;(void)e;(void)t;(void)th;(void)h;(void)o;return -1;}
 static inline int vkt_host_pairs(const VktHostExpert *const *h,const float *const *x,int n,int D,int I,float l,int t,float *g,float *u,float *o){(void)h;(void)x;(void)n;(void)D;(void)I;(void)l;(void)t;(void)g;(void)u;(void)o;return 0;}
+static inline int vkt_host_pairs_w(const VktHostExpert *const *h,const float *const *x,int n,int D,int I,float l,int t,float *g,float *u,float *o,const float *w){(void)h;(void)x;(void)n;(void)D;(void)I;(void)l;(void)t;(void)g;(void)u;(void)o;(void)w;return 0;}
 static inline int vkt_dev_changes(unsigned s,int *c,int m){(void)s;(void)c;(void)m;return -1;}
 static inline int  vkt_wanted(void){return 0;}
 static inline int  vkt_init(const VktConfig *c, uint32_t *const *h){(void)c;(void)h;return 0;}
@@ -412,6 +426,7 @@ static inline void vkt_warm_report(const char *e,int n,double s){(void)e;(void)n
 static inline int  vkt_put(int l,int e,const VktExpertSrc *s){(void)l;(void)e;(void)s;return 0;}
 static inline void vkt_put_done(void){}
 static inline void vkt_note(int l,int e,const VktExpertSrc *s){(void)l;(void)e;(void)s;}
+static inline int vkt_note_ref(int l,int e,const VktExpertSrc *s,void (*r)(void *),void *c){(void)l;(void)e;(void)s;(void)r;(void)c;return 0;}
 static inline int  vkt_issue(int l,const float *x,int S,int K,const int *i,uint8_t *t){(void)l;(void)x;(void)S;(void)K;(void)i;(void)t;return 0;}
 static inline int  vkt_issue_w(int l,const float *x,int S,int K,const int *i,const float *w,uint8_t *t){(void)l;(void)x;(void)S;(void)K;(void)i;(void)w;(void)t;return 0;}
 static inline int  vkt_wants(int l,int e){(void)l;(void)e;return 0;}
@@ -423,6 +438,7 @@ static inline void vkt_report(const char *s,unsigned long long r,unsigned long l
 static inline size_t vkt_expert_bytes(int h,int i,VktFmt a,VktFmt b){(void)h;(void)i;(void)a;(void)b;return 0;}
 static inline int  vkt_step_rows(int S,int b){return S<b?S:b;}
 static inline int  vkt_stream_prefetch(int l,int S){(void)l;(void)S;return 0;}
+static inline void vkt_cpu_late(double ms){(void)ms;}
 static inline int  vkt_devices(void){return 0;}
 static inline int  vkt_layers(void){return 0;}
 static inline int  vkt_ram_first(int l,int e){(void)l;(void)e;return 0;}

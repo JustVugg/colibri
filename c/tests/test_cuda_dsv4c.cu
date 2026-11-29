@@ -153,6 +153,19 @@ static void test_attn(int S, int H, int hd, int nwin, int ncmp, int cnt, int fla
     }
     char m[200]; snprintf(m, sizeof m, "attn S %d H %d hd %d cnt %d flags %d: rel err %.2e", S, H, hd, cnt, flags, e);
     ck(ok && e < ((flags & 1) ? 8e-3 : 2e-4), m);
+    if (S < 8 && hd % 64 == 0) {   /* a decode step's kernels (16 heads by 16 rows) against the one-block kernel and the tiled ones */
+        for (const char *v : {"0", "2"}) {
+            setenv("COLI_CUDA_DSV4_PA_SMALL", v, 1);
+            ok = T->begin() && T->ds_attn(qb, wb, cb, lb, sb, o0, &p) && T->submit(1);
+            unsetenv("COLI_CUDA_DSV4_PA_SMALL");
+            auto g0 = down<float>(o0, (size_t)S * orow);
+            int same = 1;
+            for (int s = 0; s < S; s++) same &= !memcmp(&got[(size_t)s * orow + 2], &g0[(size_t)s * orow + 2], (size_t)H * hd * 4);
+            snprintf(m, sizeof m, "attn S %d H %d hd %d cnt %d flags %d: a decode step's kernels give the %s kernel's bits", S, H, hd, cnt, flags,
+                     *v == '0' ? "one-block" : "tiled");
+            ck(ok && same, m);
+        }
+    }
     if (S >= 8 && hd % 64 == 0) {   /* the prompt passes against the one-block kernel, bit for bit */
         setenv("COLI_CUDA_DSV4_PA", "0", 1);
         ok = T->begin() && T->ds_attn(qb, wb, cb, lb, sb, o0, &p) && T->submit(1);
@@ -365,6 +378,8 @@ int main(void) {
     test_index(1, 63, 4, 64, 128, 8, 4, 2, 0); test_index(5, 40, 4, 8, 16, 6, 3, 2, 1); test_index(3, 900, 4, 64, 128, 512, 16, 8, 0);
     test_index(2, 130, 1, 4, 8, 20, 5, 3, 1);
     printf("engram\n"); test_engram(3, 4, 64); test_engram(2, 4, 5120);
+    /* a decode step's attention at DeepSeek V4.1's shape, last: the random draws of the tests above stay theirs */
+    test_attn(1, 64, 512, 128, 300, 200, 0); test_attn(1, 64, 512, 128, 900, 1100, 1); test_attn(2, 20, 192, 16, 60, 77, 1);
     T->shutdown();
     printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);
     return fails != 0;

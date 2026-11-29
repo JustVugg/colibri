@@ -612,6 +612,27 @@ def env_for_engine(a, arch, plan=None):
             if sys.platform != "win32":
                 env.setdefault("OMP_PROC_BIND", "close")
                 env.setdefault("OMP_PLACES", "cores")
+    # DeepSeek V4.1 and GLM-5.3 streaming on the CUDA tier: the CPU computes the host pool's expert
+    # pairs while the card computes its own, so on a hybrid CPU every physical core helps once the pairs
+    # are handed out as they come (COLI_VK_HYBRID_SCHED=dynamic), and a few promotions a forward move a
+    # partial host pool's hot experts onto the card (COLI_VK_TIER_PROMOTE_PARTIAL=4), with a decode
+    # row's pool pairs split with the card (COLI_VK_HYBRID_SPLIT=512). Measured on an i5-13500 (6 P + 8
+    # E cores), an RTX PRO 4000 24 GB and 64 GB, six 256-token turns (t116): V4.1 4.6-5.4 -> 12.4-13.5
+    # tok/s, GLM-5.3 Flash 5.6-6.4 -> 9.2-9.6. Qwen3.8, mostly on the card, lost 10-40% with the whole
+    # team, so the others keep theirs. Each is a default: a variable the user set wins.
+    if arch in ("deepseek_v41", "glm53") and env.get("COLI_CUDA") == "1":
+        env.setdefault("COLI_VK_TIER_PROMOTE_PARTIAL", "4")
+        env.setdefault("COLI_VK_HYBRID_SPLIT", "512")
+        if env.get("COLI_OMP_TEAM_AUTO") and not env.get("COLI_NO_OMP_TUNE"):
+            from resource_plan import (performance_core_count, physical_cpu_count, bound_team,
+                                       cgroup_cpu_quota, allowed_cpu_count)
+            perf, phys = performance_core_count(), physical_cpu_count()
+            if perf and phys and perf < phys:
+                env["OMP_NUM_THREADS"] = str(bound_team(phys, cgroup_cpu_quota(), allowed_cpu_count()))
+                env.setdefault("COLI_VK_HYBRID_SCHED", "dynamic")
+                # the team as measured: omp_tune.h's probe would see the E-cores' slower region
+                # and take them out again
+                env.pop("COLI_OMP_TEAM_AUTO", None)
     env["NGEN"] = str(ngen_for(a, family=arch))
     if a.temp is not None: env["COLI_TEMP"] = str(a.temp)
     # SNAP is how every engine but GLM learns its model directory. env_for()
