@@ -1,0 +1,58 @@
+"""Fixture/configuration proof and cache-admission helper tests; no workload rerun."""
+import json
+import struct
+import unittest
+from continue_c_regression import valid_pe
+from run_regression import OUT
+
+
+class TargetedTests(unittest.TestCase):
+    def test_unmodified_prefix_contract_passes_on_correct_fixture(self):
+        result = json.loads((OUT / "targeted-discrimination-results.json").read_text())
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["prefix_tests_run"], 6)
+        self.assertTrue(all(r["status"] == "pass" for r in result["prefix_outcomes"]))
+        self.assertTrue(all(r["byte_identical_to_base"] for r in result["source_controls"]))
+        self.assertTrue(result["OLMOE_rule_identical_to_base"])
+        self.assertIn("qwen36_tiny_v320_c/model-globals.safetensors", result["fixture_files"])
+        self.assertEqual(result["GPU_jobs"], 0)
+        self.assertFalse(result["old_negatives_waived"])
+
+    def test_fresh_probes_do_not_prove_original_failure_resolved(self):
+        result = json.loads((OUT / "targeted-discrimination-results.json").read_text())
+        self.assertEqual([r["condition"] for r in result["probes"]], ["sanitized", "explicit-native"])
+        for probe in result["probes"]:
+            self.assertTrue(probe["olmoe_target_found"])
+            self.assertTrue(probe["preprocessing_succeeded"])
+            self.assertTrue(all(c["exit_code"] == 0 for c in probe["preprocessor_calls"]))
+        original = json.loads((OUT / "full-regression-summary.json").read_text())
+        self.assertFalse(original["configured_successful"])
+        self.assertTrue(any("test_makefile_vk_obj" in r["id"] for r in original["negative_python_events"]))
+
+    def test_fixture_binding_is_strict_and_preserves_global128(self):
+        result = json.loads((OUT / "prefix-fixture-binding-results.json").read_text())
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["tests_run"], 9)
+        self.assertTrue(result["original128_preserved"])
+        self.assertTrue(all(r["status"] == "pass" for r in result["outcomes"]))
+        self.assertTrue(result["owned_job_closed"])
+        self.assertIn("HOLD", result["G5"])
+
+    def test_PE_bounds_reject_truncated_and_wrong_ABI_cache(self):
+        raw = bytearray(260)
+        raw[:2] = b"MZ"
+        struct.pack_into("<I", raw, 60, 64)
+        raw[64:68] = b"PE\0\0"
+        struct.pack_into("<HH", raw, 68, 0x8664, 1)
+        struct.pack_into("<H", raw, 84, 112)
+        struct.pack_into("<H", raw, 88, 0x20B)
+        struct.pack_into("<II", raw, 200 + 16, 4, 256)
+        self.assertTrue(valid_pe(raw))
+        self.assertFalse(valid_pe(raw[:259]))
+        struct.pack_into("<H", raw, 68, 0x14C)
+        self.assertFalse(valid_pe(raw))
+        self.assertFalse(valid_pe(b"MZ"))
+
+
+if __name__ == "__main__":
+    unittest.main()
