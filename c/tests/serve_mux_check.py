@@ -17,6 +17,7 @@ usage: serve_mux_check.py <engine> <snapshot> <slots> [KEY=VALUE ...]   (extra e
 MUX_LONG=k: prompts k times longer. MUX_TOL: compare logprobs within this bound instead of byte for byte (an engine whose
 batched kernels sum in another order). MUX_IDS=numeric: request ids 1, 2, ... instead of
 r0, r1, ...; MUX_GBYTES=1: the grammar-bytes field (0) before the options (colibri).
+MUX_EXPECT: a regular expression the multiplexed session's stderr must match (the steps ran where the gate says).
 """
 import os
 import re
@@ -176,6 +177,10 @@ def main():
         print("\n".join(bad))
         print(err[-3000:])
         sys.exit(f"FAIL: {len(bad)} of {len(order)} requests differ from the same request served alone")
+    expect = os.environ.get("MUX_EXPECT")
+    if expect and not re.search(expect, err):
+        print(err[-3000:])
+        sys.exit(f"FAIL: the multiplexed session's stderr has no {expect!r}")
     m = re.search(r"(\d+) decode steps, (\d+) rows", err)
     if not m or int(m.group(2)) <= int(m.group(1)):
         print(err[-3000:])

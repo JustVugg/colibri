@@ -66,6 +66,7 @@ static int g_cuda = 0;
 static int g_ink_cuda_dev = 0;   /* GPU_DEV */
 static int g_cu_chain = 0;       /* Inkling-2's CUDA chain on (1), for prompts only (2) (inkling2_cuchain.h) */
 static int g_ink2cc_want = 0;    /* planned at the tier's start: the tier leaves its memory */
+static int g_ink2cc_q8 = 0;      /* KV_SLOTS on the chain's packed Q8 slots, the K/V the card's alone (ink2cc_q8_ok) */
 #endif
 #ifdef COLI_METAL
 /* Apple-GPU expert MoE (opt-in, COLI_METAL=1). Reuses colibri's batched
@@ -244,7 +245,7 @@ static int ink_mux_slot_idle(int k);   /* no request on slot k now (serve_mux) *
 static int g_ink_step_refused;
 static int ink_kv_card_only(void) {
 #ifdef COLI_CUDA
-    return g_cu_chain && g_ink_mux_slots > 1;
+    return g_cu_chain && g_ink2cc_q8;
 #else
     return 0;
 #endif
@@ -2976,13 +2977,13 @@ static int ink_ctx_max(void);
 static int ink_slot_ctx(int k);
 static size_t ink_kv_later(const Model *m) {
 #ifdef COLI_CUDA
-    if (g_ink2cc_want && g_ink_mux_slots > 1) return 0;   /* device-canonical Q8 KV in CUDA mux chain */
+    if (g_ink2cc_q8) return 0;   /* device-canonical Q8 KV in CUDA mux chain */
 #endif
     const Cfg *c = &m->c;
     size_t b = 0;
     for (int k = 0; k < (g_ink_mux_slots > 1 ? g_ink_mux_slots : 1); k++) {
         int t = ink_slot_ctx(k);
-        if (t > 65536) t = 65536;   /* the K/V grows with the prompt (kv_alloc): 64k planned up front at most */
+        if (t > 65536 && g_ink_mux_slots <= 1) t = 65536;   /* one slot's K/V grows with the prompt (kv_alloc): 64k planned up front at most */
         t += 8;
         for (int i = 0; i < c->n_state; i++)   /* the loop's later passes keep their own (Inkling-2-Mini) */
             b += 2 * (size_t)L_KV(c, i) * (size_t)kv_ring_rows(c, i, t) * (size_t)L_HD(c, i) * sizeof(float);
@@ -3189,6 +3190,7 @@ static void ink_vk_tier_start(Model *m) {
  * backend alone, as before: its experts on the CPU. */
 static size_t ink2cc_plan_bytes(const Model *m);   /* inkling2_cuchain.h */
 static int ink2cc_wanted(const Cfg *c);             /* inkling2_cuchain.h */
+static int ink2cc_q8_ok(void);                      /* inkling2_cuchain.h */
 static ColiCudaTensor *ink2cc_mat(Wt *w, int I, int O);   /* inkling2_cuchain.h */
 /* Inkling-2 from a GGUF on the CUDA build: the attention's block-format matrices and the head on
  * the device as the file has them (cuda_bd.cuh; matmul_w reads W.cut), before the tier measures
@@ -3229,7 +3231,8 @@ static void ink_cu_tier_start(Model *m) {
      * whose experts it runs in the frame, and off for the others: there it measured no faster than the
      * matrices a call at a time) planned here, before the tier sizes itself: the tier leaves its
      * buffers and K/V mirrors */
-    g_ink2cc_want = c->v2 && g_cuda && !XT(ready)() && ink2cc_wanted(c);
+    g_ink2cc_want = c->v2 && g_cuda && !XT(ready)() && ink2cc_wanted(c);   /* KV_SLOTS > 1: Q8 slots, or places (ink2cc_mux_init) */
+    g_ink2cc_q8 = g_ink2cc_want && ink2cc_q8_ok();   /* the K/V the card's alone: none planned on the host */
     if (!c->v2 || !g_cuda || XT(ready)() || !cut_wanted()) return;   /* cut_wanted: COLI_VK_TIER=0 keeps it off */
     int dev = getenv("GPU_DEV") ? atoi(getenv("GPU_DEV")) : 0;
     if (!coli_cuda_init(&dev, 1)) { fprintf(stderr, "[CUDA] tier inkling: device %d unavailable; the experts stay on the CPU\n", dev); return; }
@@ -3880,6 +3883,10 @@ static void inkling_layers_forward_range(Model *m, float *x, int S, int pos0,
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
 static int64_t ink_cs_cells(Cfg *c, int bank, int layer);
 #endif
+/* serve_mux's (KV_SLOTS > 1) slots whose requests run: the chains' places read them (ink2c_conv_*, ink2cc_conv_*),
+ * as they read g_ink_mux_seq and g_ink_mux_cur */
+static unsigned char *g_ink_mux_busy;
+static void ink_seq_swap(Model *m, InkSeq *q);
 #ifdef COLI_VULKAN
 #include "inkling_chain.h"   /* COLI_VK_CHAIN: every layer's dense chain on the device */
 #include "inkling2_chain.h"  /* the same for Inkling-2 */
@@ -4145,25 +4152,39 @@ static int step_greedy(Model *m, int tok, int pos0, int *tok_out) {
 /* ---- several conversations at once (KV_SLOTS>1, serve_mux) ------------------- */
 static void ink_seq_swap(Model *m, InkSeq *q) {
 #ifdef COLI_CUDA
-    if (g_ink_mux_slots <= 1) ink2cc_sync_cs(m);
+    /* the chain's state is one conversation's: to the host before the Model trades it, the next one's up from the host
+     * after. With places (ink2cc_conv_*) each conversation keeps its own on the card, ink2cc_mux_enter loads it; the
+     * Q8 slots hold every slot's: neither (the Model may hold no conversation's arrays here, every one parked) */
+    const int places = ink2cc_places_on(m) || g_ink2cc_q8;
+    if (!places) ink2cc_sync_cs(m);
 #endif
     float **K = m->K, **V = m->V; int len = m->kv_len, mt = m->max_t; kv_prefix p = m->kvp;
     m->K = q->K; m->V = q->V; m->kv_len = q->kv_len; m->max_t = q->max_t; m->kvp = q->kvp;
     q->K = K; q->V = V; q->kv_len = len; q->max_t = mt; q->kvp = p;
     for (int j = 0; j < 4; j++) { float **cs = m->cs[j]; m->cs[j] = q->cs[j]; q->cs[j] = cs; }
 #ifdef COLI_CUDA
-    if (g_ink_mux_slots <= 1) ink2cc_host_wrote(m, 0);
+    if (!places) ink2cc_host_wrote(m, 0);
 #endif
 }
-/* A conversation's state of its own: its convolution banks; its K/V and its prefix record
- * come with its first request (kv_alloc, at that request's length, up to its slot's context). */
-static void ink_seq_alloc(Model *m, InkSeq *q) {
+/* A conversation's state of its own (slot k): its convolution banks, and its K/V and prefix record at its
+ * slot's context (KV_SLOT_CTX past slot 0). The CUDA chain's Q8 slots keep the K/V on the card alone: none here. */
+static int ink_slot_ctx(int k);
+static void ink_seq_alloc(Model *m, InkSeq *q, int k) {
     Cfg *c = &m->c;
     memset(q, 0, sizeof *q);
     for (int j = 0; j < 4; j++) q->cs[j] = calloc(c->n_state, sizeof(float*));
     for (int i = 0; i < c->n_state; i++)
         for (int j = 0; j < 4; j++)
             if (m->cs[j][i]) q->cs[j][i] = calloc((size_t)ink_cs_cells(c, j, i), sizeof(float));
+    if (ink_kv_card_only()) return;
+    q->max_t = ink_slot_ctx(k) + 8;
+    q->K = calloc(c->n_state, sizeof(float*)); q->V = calloc(c->n_state, sizeof(float*));
+    for (int i = 0; i < c->n_state; i++) {
+        const int64_t rows = kv_ring_rows(c, i, q->max_t);
+        q->K[i] = falloc((int64_t)L_KV(c, i) * rows * L_HD(c, i));
+        q->V[i] = falloc((int64_t)L_KV(c, i) * rows * L_HD(c, i));
+    }
+    kv_prefix_alloc(&q->kvp, q->max_t);
 }
 
 /* One decode step of several conversations: row s is the token ids[s] at
@@ -4180,22 +4201,6 @@ static float *ink_step_rows(Model *m, const InkRow *rows, const int *ids, int S)
         if (m->embed_norm) rmsnorm_row(x + (int64_t)s*D, x + (int64_t)s*D, m->embed_norm, D, c->eps);
     }
     m->mux_rows = rows;
-#ifdef COLI_VULKAN
-    if (g_vk_chain && c->v2) {   /* Inkling-2's dense chain: every row's slot on the device (inkling2_chain.h) */
-        float *lo = falloc((int64_t)S * c->unpad_vocab);
-        if (ink2c_forward(m, x, S, 0, 0, lo)) {
-            m->mux_rows = NULL;
-            for (int s = 0; s < S; s++) {
-                rows[s].seq->kv_len = rows[s].pos + 1;
-                kv_prefix_record(&rows[s].seq->kvp, ids + s, rows[s].pos, 1);
-            }
-            free(x);
-            return lo;
-        }
-        free(lo);
-        ink2c_cpu_rows(m, rows, S);   /* the rows' K/V and states are the host's alone */
-    }
-#endif
     inkling_layers_forward_range(m, x, S, 0, 0, c->n_layers);
     m->mux_rows = NULL;
     for (int s = 0; s < S; s++) {
@@ -4564,7 +4569,7 @@ static int ink_ctx_max(void) {
 }
 /* KV_SLOTS>1: the context of cache slot k. Slot 0 (the main conversation) keeps CTX_MAX; the
  * others KV_SLOT_CTX (default 16384, never above CTX_MAX), so N slots do not each take the whole
- * context's K/V (ink_kv_later, ink2c_plan_bytes). */
+ * context's K/V (ink_kv_later, ink_seq_alloc). */
 static int ink_slot_ctx(int k) {
     int cm = ink_ctx_max();
     if (g_ink_mux_slots <= 1 || k <= 0) return cm;
@@ -4823,7 +4828,7 @@ static int ink_ps_on(void) {
  * under the CUDA chain's KV_SLOTS, whose K/V is on the card alone (no host rows to keep) */
 static size_t ink_ps_plan(void) {
 #ifdef COLI_CUDA
-    if (g_ink2cc_want && g_ink_mux_slots > 1) return 0;
+    if (g_ink2cc_q8) return 0;
 #endif
     ink_ps_on();
     return g_ink_ps.on ? g_ink_ps.budget : 0;
@@ -5388,25 +5393,25 @@ static void serve_tiers_emap(Model *m) {
 
 /* ---- several conversations at once (KV_SLOTS>1) -------------------------------
  * The gateway's cache slots, each a conversation with a state of its own (InkSeq).
- * A SUBMIT on a free slot starts its request at once through ink_serve_start, on that
- * slot's state: its prefix reuse and photos work as a lone serve's. Then every step
- * picks the next token of each active request and runs one forward over a row of
- * each (ink_step_rows): the matrices and the experts are read once for all of them.
- * A request's frames are a lone request's; they interleave by id. As alone, CANCEL
- * ends a request with DONE and STOP is not read. */
-/* (g_ink_mux_seq / g_ink_mux_cur forward-declared near InkSeq) */
+ * A SUBMIT on a free slot waits until its conversation has room on the device (ink_mux_room),
+ * then starts through ink_serve_start on that slot's state: its prefix reuse and photos work
+ * as a lone serve's, a plain prompt is read a chunk a turn between the decode steps. Then
+ * every step picks the next token of each active request and runs one forward over a row of
+ * each: the matrices and the experts are read once for all of them. A request's frames are a
+ * lone request's; they interleave by id. As alone, CANCEL ends a request with DONE and STOP is
+ * not read. */
 
 typedef struct {
     SReq q;
     int active, cancel, limited, forwards;
     int reading, at, nm, mk, marks[2];   /* a prompt read a chunk a turn (ink_mux_read): the next position */
-    int pend;                   /* the drafter's last token sent and not fed yet (ink_mux_mtp), -1 none */
     int *ids, np, gen;
     float *lo;                  /* the logits the next pick reads (NULL when next_tk is pre-sampled) */
     int has_tk, next_tk;        /* pre-sampled next token (skips per-step falloc+memcpy in serve_mux) */
     char lptail[1024];          /* pre-computed logprob tail when q.logprobs > 0 and has_tk */
     int hist[128], nhist;       /* the repetition penalty's history, as serve_one keeps it */
     InkReqClock clk;
+    int waiting, slot; unsigned long long wseq;   /* read, waiting for a place on the card (ink_mux_room), in arrival order */
 } InkMuxReq;
 
 static InkMuxReq *g_ink_mux_rq;   /* serve_mux's requests, one a slot */
@@ -5417,11 +5422,34 @@ static void ink_mux_bind(Model *m, int slot) {
     if (g_ink_mux_cur >= 0) ink_seq_swap(m, &g_ink_mux_seq[g_ink_mux_cur]);
     if (slot >= 0) ink_seq_swap(m, &g_ink_mux_seq[slot]);
     g_ink_mux_cur = slot;
+#ifdef COLI_CUDA
+    ink2cc_mux_enter(m, slot);   /* its place's arrays the chain's (-1: the chain's back into their place) */
+#endif
+#ifdef COLI_VULKAN
+    ink2c_mux_enter(m, slot);
+#endif
+}
+/* KV_SLOTS on a chain: can slot's conversation start now with its state on the device? It waits otherwise, the
+ * running ones keeping their places and speed (a step with one conversation short of a place would run on the CPU).
+ * The CUDA chain's Q8 slots size a request against the card when it starts instead (ink2cc_admit). */
+static int ink_mux_room(Model *m, int slot) {
+#ifdef COLI_CUDA
+    if (g_cu_chain) return ink2cc_mux_room(m, slot);
+#endif
+#ifdef COLI_VULKAN
+    if (g_vk_chain) return ink2c_mux_room(m, slot);
+#endif
+    (void)m; (void)slot; return 1;
+}
+/* a request's slot free again (its place may go to a waiting one) */
+static void ink_mux_free(InkMuxReq *r) {
+    if (g_ink_mux_busy && r->slot >= 0 && r->slot < g_ink_mux_slots) g_ink_mux_busy[r->slot] = 0;
 }
 
 /* A request's end, as serve_one ends one. */
 static void ink_mux_finish(Model *m, InkMuxReq *r) {
     free(r->lo); r->lo = NULL; free(r->ids); r->ids = NULL; r->active = 0; r->has_tk = 0;
+    ink_mux_free(r);
     if (r->cancel) r->limited = 0;
     double dt = now_s() - r->clk.t0;
     double tot = (double)(m->hits - r->clk.h0 + m->miss - r->clk.m0);
@@ -5444,6 +5472,7 @@ static void ink_mux_refuse(Model *m, InkMuxReq *r, int slot) {
     ink_refuse_error(r->q.id, slot, r->reading ? r->at : r->np + r->gen - 1);
     free(r->lo); r->lo = NULL; free(r->ids); r->ids = NULL;
     r->active = r->reading = r->has_tk = 0;
+    ink_mux_free(r);
 }
 
 /* The next token of an active request, as serve_one's loop picks and sends it: 1
@@ -5474,49 +5503,6 @@ static int ink_mux_pick(Model *m, Tok *T, InkMuxReq *r, float rep, int *tk_out) 
     *tk_out = tk; return 1;
 }
 
-/* A token of an active request out, as ink_mux_pick sends it (greedy, no logprobs): 1 when the
- * request goes on, 0 when it ended. */
-static int ink_mux_emit(Model *m, Tok *T, InkMuxReq *r, int tk) {
-    if (r->cancel || r->gen >= r->q.max_tok) { ink_mux_finish(m, r); return 0; }
-    if (tk == m->c.eos) { r->limited = 0; ink_mux_finish(m, r); return 0; }
-    if (r->nhist < 128) r->hist[r->nhist++] = tk;
-    else { memmove(r->hist, r->hist + 1, 127*sizeof(int)); r->hist[127] = tk; }
-    char buf[512];
-    int nb = tok_decode(T, &tk, 1, buf, sizeof(buf)-1);
-    coli_serve_write_data(stdout, r->q.id, buf, (size_t)nb);
-    r->gen++;
-    if (r->gen >= r->q.max_tok) { ink_mux_finish(m, r); return 0; }
-    return 1;
-}
-/* INK2_MTP on the Vulkan chain while one slot alone decodes (its slot bound): a greedy request's
- * tokens a draft-and-verify step at a time, as serve_one's. The step's last token goes out and
- * stays unfed (r->pend): the next turn feeds it, through the drafter again, or as a multiplexed
- * row when another slot has a request by then. 0 when the request ended. */
-static int ink_mux_mtp_ok(Model *m, const InkMuxReq *r, float rep) {
-#ifdef COLI_VULKAN
-    return m->mtp && g_vk_chain && g_ink2mc && r->q.temp <= 0.f && rep == 1.f && r->q.logprobs == 0 && !r->reading &&
-           !r->has_tk;
-#else
-    (void)m; (void)r; (void)rep; return 0;
-#endif
-}
-static int ink_mux_mtp(Model *m, Tok *T, InkMuxReq *r) {
-    if (r->lo) {
-        const int tk = sample_logits(r->lo, m->c.unpad_vocab, 0.f, 1.f);
-        free(r->lo); r->lo = NULL;
-        if (!ink_mux_emit(m, T, r, tk)) return 0;
-        r->pend = tk;
-    }
-    if (r->cancel) { ink_mux_finish(m, r); return 0; }
-    int blk[INK2M_MAXB];
-    const int nb = ink2m_step(m, r->pend, r->np + r->gen - 1, blk);
-    if (g_ink_step_refused) { ink_mux_refuse(m, r, g_ink_mux_cur); return 0; }   /* not the drafter's end of text: no step ran */
-    r->pend = -1; r->forwards++;
-    for (int j = 0; j < nb; j++) if (!ink_mux_emit(m, T, r, blk[j])) return 0;
-    r->pend = blk[nb - 1];
-    return 1;
-}
-
 /* The next chunk of a slot's prompt (INK_MUX_CHUNK rows; by default 256 while another slot decodes, 2048 when
  * none does, so a lone prompt reads in wide steps), the slot bound: a whole step each, cut where the prefix
  * store keeps the state (ink_ps_marks), so the decoding slots step between two chunks of a long prompt. 1 when
@@ -5538,8 +5524,9 @@ static int ink_mux_read(Model *m, InkMuxReq *r, int solo_prefill) {
     return 1;
 }
 
-/* Drain ready SUBMIT / CANCEL / IMAGE commands from stdin (blocking only when block!=0). */
-static void ink_mux_drain_cmds(Model *m, Tok *T, InkMuxReq *rq, int n, int *input_eof, int block) {
+/* Drain ready SUBMIT / CANCEL / IMAGE commands from stdin (blocking only when block!=0). A SUBMIT waits for
+ * its start (serve_mux, the oldest first), CANCEL ends a waiting one at once. */
+static void ink_mux_drain_cmds(InkMuxReq *rq, int n, int *input_eof, int block, unsigned long long *wclock) {
     while (!*input_eof && (block || coli_stdin_readable())) {
         block = 0;
         ColiServeCommand command;
@@ -5554,15 +5541,18 @@ static void ink_mux_drain_cmds(Model *m, Tok *T, InkMuxReq *rq, int n, int *inpu
         if (result == COLI_SERVE_READ_OK) {
             if (command.kind == COLI_SERVE_COMMAND_CANCEL) {
                 for (int i = 0; i < n; i++) if (rq[i].active && !strcmp(rq[i].q.id, command.id)) rq[i].cancel = 1;
+                for (int i = 0; i < n; i++) if (rq[i].waiting && !strcmp(rq[i].q.id, command.id)) {   /* before it started */
+                    coli_serve_write_error(stdout, rq[i].q.id, "CANCELLED");
+                    free(rq[i].q.payload); rq[i].q.payload = NULL; free(rq[i].q.img); rq[i].q.img = NULL; rq[i].waiting = 0;
+                }
             } else if (command.kind == COLI_SERVE_COMMAND_IMAGE) {
                 ink_image_hold(&command);
             } else if (command.kind == COLI_SERVE_COMMAND_SUBMIT) {
                 if (command.slot < 0 || command.slot >= n) coli_serve_write_error(stdout, command.id, "invalid cache slot");
-                else if (rq[command.slot].active) coli_serve_write_error(stdout, command.slot >= 0 ? command.id : "", "SLOT_BUSY");
+                else if (rq[command.slot].active || rq[command.slot].waiting) coli_serve_write_error(stdout, command.id, "SLOT_BUSY");
                 else {
                     InkMuxReq *t = &rq[command.slot];
                     memset(t, 0, sizeof *t);
-                    t->pend = -1;
                     snprintf(t->q.id, sizeof(t->q.id), "%s", command.id);
                     t->q.max_tok = command.max_tokens; t->q.temp = command.temperature;
                     t->q.logprobs = command.logprobs; t->q.pin = command.pin;
@@ -5571,19 +5561,7 @@ static void ink_mux_drain_cmds(Model *m, Tok *T, InkMuxReq *rq, int n, int *inpu
                     t->q.audio = coli_serve_command_extension(&command);
                     t->q.payload = (char *)coli_serve_command_take_payload(&command);
                     ink_image_attach(&t->q);
-                    ink_mux_bind(m, command.slot);
-                    int at = -1;
-                    int ok = ink_serve_start(m, T, &t->q, &t->ids, &t->np, &t->lo, &t->clk, 0, &at);
-                    free(t->q.payload); t->q.payload = NULL; t->q.audio = NULL;
-                    free(t->q.img); t->q.img = NULL;
-                    if (ok) {
-                        t->active = 1; t->limited = 1; t->forwards = 1;
-                        for (int i = (t->np > 128 ? t->np - 128 : 0); i < t->np; i++) t->hist[t->nhist++] = t->ids[i];
-                        if (!t->lo) {   /* its prompt a chunk a turn, between the decode steps */
-                            t->reading = 1; t->at = at; t->mk = 0;
-                            t->nm = ink_ps_marks(T, t->ids, t->np, at, t->marks);
-                        }
-                    }
+                    t->slot = command.slot; t->waiting = 1; t->wseq = ++*wclock;   /* it starts when it has a place */
                 }
             }
             coli_serve_command_dispose(&command);
@@ -5591,54 +5569,107 @@ static void ink_mux_drain_cmds(Model *m, Tok *T, InkMuxReq *rq, int n, int *inpu
     }
 }
 
+/* the waiting requests that find a place start, the oldest first */
+static void ink_mux_admit(Model *m, Tok *T, InkMuxReq *rq, int n, int *waits) {
+    for (;;) {
+        int k = -1;
+        for (int i = 0; i < n; i++) if (rq[i].waiting && (k < 0 || rq[i].wseq < rq[k].wseq)) k = i;
+        if (k < 0) return;
+        if (!ink_mux_room(m, rq[k].slot)) {
+            if (!(*waits)++) fprintf(stderr, "[inkling] KV_SLOTS=%d: a conversation waits for a place on the device (the others "
+                                             "keep theirs and their speed; it starts when one of them ends)\n", n);
+            return;
+        }
+        InkMuxReq *t = &rq[k];
+        t->waiting = 0;
+        ink_mux_bind(m, t->slot);
+        int at = -1;
+        int ok = ink_serve_start(m, T, &t->q, &t->ids, &t->np, &t->lo, &t->clk, 0, &at);
+        free(t->q.payload); t->q.payload = NULL; t->q.audio = NULL;
+        free(t->q.img); t->q.img = NULL;
+        if (ok) {
+            t->active = 1; t->limited = 1; t->forwards = 1;
+            if (g_ink_mux_busy) g_ink_mux_busy[t->slot] = 1;
+            for (int i = (t->np > 128 ? t->np - 128 : 0); i < t->np; i++) t->hist[t->nhist++] = t->ids[i];
+            if (!t->lo) {   /* its prompt a chunk a turn, between the decode steps */
+                t->reading = 1; t->at = at; t->mk = 0;
+                t->nm = ink_ps_marks(T, t->ids, t->np, at, t->marks);
+            }
+        }
+    }
+}
+
+/* S rows' logits (lo, S * V) to each row's pre-sampled next token */
+static void ink_mux_sample(InkMuxReq *rq, const int *who, int S, float *lo, int V, float rep) {
+    double *us = alloca((size_t)S * sizeof(double));
+    for (int s = 0; s < S; s++) us[s] = rq[who[s]].q.temp > 0.f ? rng_next() : 0.0;
+    #pragma omp parallel for schedule(static) if(S >= 4)
+    for (int s = 0; s < S; s++) {
+        InkMuxReq *t = &rq[who[s]];
+        float *row_lo = lo + (int64_t)s * V;
+        if (rep > 1.f) apply_rep_penalty(row_lo, V, t->hist, t->nhist, rep);
+        int tk = sample_logits_u(row_lo, V, t->q.temp, t->q.top_p, us[s]);
+        t->lptail[0] = 0;
+        if (t->q.logprobs > 0) coli_logprob_tail(t->lptail, sizeof t->lptail, row_lo, V, tk, t->q.logprobs);
+        t->next_tk = tk; t->has_tk = 1;
+        t->forwards++;
+    }
+}
+
 static void serve_mux(Model *m, Tok *T) {
-    int n = g_ink_mux_slots, V = m->c.unpad_vocab, D = m->c.hidden, input_eof = 0;
+    int n = g_ink_mux_slots, V = m->c.unpad_vocab, input_eof = 0;
     InkMuxReq *rq = calloc((size_t)n, sizeof *rq);
+    unsigned char *busy = calloc((size_t)n, 1);
     InkRow *rows = malloc((size_t)n * sizeof *rows);
     int *tok = malloc((size_t)n * sizeof(int)), *who = malloc((size_t)n * sizeof(int));
+#ifdef COLI_CUDA
+    const int D = m->c.hidden;
     float *x_buf = falloc((int64_t)n * D);
-    if (!rq || !rows || !tok || !who || !x_buf) { fprintf(stderr, "[serve] out of memory\n"); exit(1); }
-    g_ink_mux_rq = rq;
+    if (!x_buf) { fprintf(stderr, "[serve] out of memory\n"); exit(1); }
+#endif
+    if (!rq || !busy || !rows || !tok || !who) { fprintf(stderr, "[serve] out of memory\n"); exit(1); }
+    g_ink_mux_rq = rq; g_ink_mux_busy = busy;
+    unsigned long long wclock = 0; int waits = 0;
     float rep = ink_rep_pen(m);
-    unsigned long long steps = 0, nrows = 0, mtp_steps = 0;
+    unsigned long long steps = 0, nrows = 0;
     int rr_read = 0;
     fprintf(stderr, "[inkling] serving %d conversations at once (KV_SLOTS; slot 0 %d tokens, the others %d)\n",
             n, ink_slot_ctx(0), ink_slot_ctx(1));
 #ifdef COLI_CUDA
-    ink2cc_slots_report(m);   /* on the CUDA chain: what the card can hold of those */
+    ink2cc_slots_report(m);   /* the CUDA chain's Q8 slots: what the card can hold of those */
+    ink2cc_mux_init(m);       /* else each conversation's state on the card while there is room (places) */
+#endif
+#ifdef COLI_VULKAN
+    ink2c_mux_init(m);        /* the same on the Vulkan device */
 #endif
     for (;;) {
-        int active = 0; for (int i = 0; i < n; i++) active += rq[i].active;
+        int active = 0; for (int i = 0; i < n; i++) active += rq[i].active || rq[i].waiting;
         /* Drain all ready SUBMIT/CANCEL/IMAGE commands before stepping so bursts batch into one forward */
-        ink_mux_drain_cmds(m, T, rq, n, &input_eof, !active);
+        ink_mux_drain_cmds(rq, n, &input_eof, !active, &wclock);
+        ink_mux_admit(m, T, rq, n, &waits);
         active = 0; for (int i = 0; i < n; i++) active += rq[i].active;
-        if (!active) { if (input_eof) break; continue; }
+        if (!active) {
+            int waiting = 0; for (int i = 0; i < n; i++) waiting += rq[i].waiting;
+            if (input_eof && !waiting) break;
+            continue;
+        }
         int S = 0, ended = 0;
         for (int i = 0; i < n; i++) if (rq[i].active && rq[i].reading && rq[i].cancel) {   /* as a lone prompt's CANCEL */
             coli_prompt_break_log(1, rq[i].at, rq[i].np);
             coli_serve_write_error(stdout, rq[i].q.id, "CANCELLED");
             free(rq[i].ids); rq[i].ids = NULL; rq[i].active = rq[i].reading = 0;
+            ink_mux_free(&rq[i]);
         }
-        int nact = 0, solo = -1;
-        for (int i = 0; i < n; i++) if (rq[i].active) { nact++; solo = i; }
-        if (nact == 1 && ink_mux_mtp_ok(m, &rq[solo], rep)) {   /* one slot alone: the drafter (INK2_MTP) */
-            ink_mux_bind(m, solo);
-            if (!ink_mux_mtp(m, T, &rq[solo])) ended = 1;
-            mtp_steps++;
-        } else
         for (int i = 0; i < n; i++) if (rq[i].active && !rq[i].reading) {
             int tk;
-            if (rq[i].pend >= 0) {   /* the drafter's last token, sent: fed as this step's row */
-                if (rq[i].cancel) { ink_mux_finish(m, &rq[i]); ended = 1; continue; }
-                tk = rq[i].pend; rq[i].pend = -1;
-            } else if (!ink_mux_pick(m, T, &rq[i], rep, &tk)) { ended = 1; continue; }
+            if (!ink_mux_pick(m, T, &rq[i], rep, &tk)) { ended = 1; continue; }
             rows[S] = (InkRow){&g_ink_mux_seq[i], rq[i].np + rq[i].gen - 1}; tok[S] = tk; who[S] = i; S++;
         }
         if (S) {
             ink_mux_bind(m, -1);   /* every conversation parked: the rows read theirs */
             int handled = 0;
 #ifdef COLI_CUDA
-            if (g_cu_chain && m->c.v2 && !(ink_kv_card_only() && ink2cc_step_fault())) {
+            if (g_ink2cc_q8 && g_cu_chain && m->c.v2 && !ink2cc_step_fault()) {   /* the Q8 slots, every row in one forward */
                 for (int s = 0; s < S; s++) {
                     wt_row_f32(m->embed, (int64_t)tok[s] * D, x_buf + (int64_t)s * D, D);
                     if (m->embed_norm) rmsnorm_row(x_buf + (int64_t)s * D, x_buf + (int64_t)s * D, m->embed_norm, D, m->c.eps);
@@ -5660,22 +5691,11 @@ static void serve_mux(Model *m, Tok *T) {
                     }
                     handled = 1;
                 } else if (ink2cc_forward_mux(m, x_buf, S, NULL, &lo_ro)) {
-                    double u_rng[64];
                     for (int s = 0; s < S; s++) {
                         rows[s].seq->kv_len = rows[s].pos + 1;
                         kv_prefix_record(&rows[s].seq->kvp, tok + s, rows[s].pos, 1);
-                        u_rng[s] = rq[who[s]].q.temp > 0.f ? rng_next() : 0.0;
                     }
-                    #pragma omp parallel for schedule(static) if(S >= 4)
-                    for (int s = 0; s < S; s++) {
-                        InkMuxReq *t = &rq[who[s]];
-                        float *lr = (float *)(lo_ro + (size_t)s * V);
-                        if (rep > 1.f) apply_rep_penalty(lr, V, t->hist, t->nhist, rep);
-                        int tk = sample_logits_u(lr, V, t->q.temp, t->q.top_p, u_rng[s]);
-                        t->lptail[0] = 0;
-                        if (t->q.logprobs > 0) coli_logprob_tail(t->lptail, sizeof t->lptail, lr, V, tk, t->q.logprobs);
-                        t->next_tk = tk; t->has_tk = 1; t->forwards++;
-                    }
+                    ink_mux_sample(rq, who, S, (float *)lo_ro, V, rep);
                     handled = 1;
                 }
                 m->mux_rows = NULL;
@@ -5686,20 +5706,29 @@ static void serve_mux(Model *m, Tok *T) {
                 ended = handled = 1;
             }
             if (!handled) {
-                float *lo = ink_step_rows(m, rows, tok, S);
-                double *us = alloca((size_t)S * sizeof(double));
-                for (int s = 0; s < S; s++) us[s] = rq[who[s]].q.temp > 0.f ? rng_next() : 0.0;
-                #pragma omp parallel for schedule(static) if(S >= 4)
-                for (int s = 0; s < S; s++) {
-                    InkMuxReq *t = &rq[who[s]];
-                    float *row_lo = lo + (int64_t)s * V;
-                    if (rep > 1.f) apply_rep_penalty(row_lo, V, t->hist, t->nhist, rep);
-                    int tk = sample_logits_u(row_lo, V, t->q.temp, t->q.top_p, us[s]);
-                    t->lptail[0] = 0;
-                    if (t->q.logprobs > 0) coli_logprob_tail(t->lptail, sizeof t->lptail, row_lo, V, tk, t->q.logprobs);
-                    t->next_tk = tk; t->has_tk = 1;
-                    t->forwards++;
+                float *lo = NULL;
+#ifdef COLI_CUDA
+                if (g_cu_chain) {   /* on the card, each row on its conversation's place; else the CPU's path */
+                    lo = falloc((int64_t)S * V);
+                    if (!ink2cc_mux_step(m, rows, tok, S, lo)) { free(lo); lo = NULL; ink2cc_mux_host(m, rows, S, 0); }
                 }
+#endif
+#ifdef COLI_VULKAN
+                if (!lo && g_vk_chain) {   /* the same on the Vulkan device */
+                    lo = falloc((int64_t)S * V);
+                    if (!ink2c_mux_step(m, rows, tok, S, lo)) { free(lo); lo = NULL; }
+                }
+#endif
+                if (!lo) {
+                    lo = ink_step_rows(m, rows, tok, S);
+#ifdef COLI_CUDA
+                    ink2cc_mux_host(m, rows, S, 1);   /* the host's state the newer one for these conversations */
+#endif
+#ifdef COLI_VULKAN
+                    ink2c_mux_host(m, rows, S);
+#endif
+                }
+                ink_mux_sample(rq, who, S, lo, V, rep);
                 free(lo);
             }
             steps++; nrows += (unsigned long long)S;
@@ -5727,12 +5756,19 @@ static void serve_mux(Model *m, Tok *T) {
             serve_tiers_emap(m);
         }
     }
-    fprintf(stderr, "[inkling] KV_SLOTS=%d: %llu decode steps, %llu rows (%.2f a step), %llu drafter steps of one slot alone\n",
-            n, steps, nrows, steps ? (double)nrows / (double)steps : 0.0, mtp_steps);
+    fprintf(stderr, "[inkling] KV_SLOTS=%d: %llu decode steps, %llu rows (%.2f a step)\n", n, steps, nrows,
+            steps ? (double)nrows / (double)steps : 0.0);
+#ifdef COLI_CUDA
+    ink2cc_mux_report(m);
     free(x_buf);
+#endif
+#ifdef COLI_VULKAN
+    ink2c_mux_report(m);
+#endif
+    if (waits) fprintf(stderr, "[inkling] KV_SLOTS=%d: requests waited for a place on the device %d time%s\n", n, waits, waits == 1 ? "" : "s");
     ink_mux_bind(m, 0);
-    g_ink_mux_rq = NULL;
-    free(rq); free(rows); free(tok); free(who);
+    g_ink_mux_rq = NULL; g_ink_mux_busy = NULL;
+    free(rq); free(busy); free(rows); free(tok); free(who);
 }
 
 static void serve_loop(Model *m, Tok *T) {
@@ -5929,10 +5965,11 @@ int main(int argc, char **argv) {
 #endif
         char tkp[2048]; snprintf(tkp, sizeof(tkp), "%s/tokenizer.json", snap);
         Tok T; tok_load(&T, tkp);
-        if (g_ink_mux_slots > 1) {   /* a state for every slot (slot 0 is the Model's); K/V come with requests */
+        if (g_ink_mux_slots > 1) {   /* every slot's state at its context (KV_SLOT_CTX past slot 0); slot 0 is the Model's */
+            kv_alloc(&m, ink_slot_ctx(0) + 8);
             g_ink_mux_seq = calloc((size_t)g_ink_mux_slots, sizeof *g_ink_mux_seq);
             if (!g_ink_mux_seq) { fprintf(stderr, "[serve] out of memory for %d conversations\n", g_ink_mux_slots); return 1; }
-            for (int i = 1; i < g_ink_mux_slots; i++) ink_seq_alloc(&m, &g_ink_mux_seq[i]);
+            for (int i = 1; i < g_ink_mux_slots; i++) ink_seq_alloc(&m, &g_ink_mux_seq[i], i);
             g_ink_mux_cur = 0;
         }
         coli_rt_term_arm();   /* SIGTERM must reach the save below (#1629) */

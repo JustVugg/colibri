@@ -5485,6 +5485,8 @@ static const ColiCudaChainOps g_cc_ops = {
     CC_GRAPH_OPS,
     cc_relattn_pb, cc_ink2_kv_put,
     cc_relattn_kv16_set,
+    cc_sconv_rows, cc_ink2_dconv_rows, cc_relattn_rows, cc_ink2_kv_put_rows,
+    cc_mla_lat16_set,
     cc_sconv_mux, cc_ink2_dconv_mux, cc_relattn_q8, cc_ink2_kv_put_q8, cc_ink2_softcap,
     cc_sconv_packed, cc_ink2_dconv_packed, cc_relattn_q8_packed, cc_ink2_kv_put_q8_packed,
 };

@@ -275,6 +275,10 @@ int vkc_mla_ready(void);
 typedef struct { int S, H, K, R, pos_base, kv_start, qa_off, qa_row, qa_seg, qr_off, qr_row, qr_seg,
                  lat_off, lat_row, rope_off, rope_row, sel_off, sel_row, o_off, o_row, o_seg; float scale; } VkcMlaCore;
 int vkc_mla_core(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *p);
+/* the same over float16 caches (h: lat and rope in halves, lat_off/lat_row/rope_off/rope_row in halves) */
+int vkc_mla_core_h(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *p, int h);
+/* 1 when the MLA shaders take float16 caches (a VkcMlaCache with h) and the float16 copy is there */
+int vkc_mla_lat16_ready(void);
 /* chain_mla.comp modes 1 and 2: nseg segments, segment g at row g / per_row, index
  * g % per_row: x_off + row*x_row + j*x_seg (y likewise; y may be x).
  * RoPE: the first rd floats rotate with the cos/sin pairs at cs_off + row*cs_row, the
@@ -336,7 +340,10 @@ typedef struct {
                                    * (the host keeps them in float16: colibri's KV16) */
 } VkcMla;
 typedef struct { VkcBuf *qa, *q, *kv, *qabs, *clat, *ctx; int rows; } VkcMlaScratch;
-typedef struct { VkcBuf *lat, *rope; int cap; } VkcMlaCache;   /* [cap][K] and [cap][R] (rope NULL with R 0) */
+/* [cap][K] and [cap][R] (rope NULL with R 0); h: both in float16, two a word (vkc_mla_lat16_ready; offsets and
+ * rows in halves, K and R even), the new rows rounded to the nearest float16 as vkc_mla_qkv writes them and the
+ * float32 ones copied to down for the host's cache; a host row uploaded into it rounds the same way (kv16_pack) */
+typedef struct { VkcBuf *lat, *rope; int cap; int h; } VkcMlaCache;
 /* scratch for `rows` rows (grows, never shrinks); free releases it */
 int  vkc_mla_scratch(VkcMlaScratch *s, const VkcMla *m, int rows);
 void vkc_mla_scratch_free(VkcMlaScratch *s);
@@ -417,7 +424,7 @@ int vkc_mhc(int mode, VkcBuf *x, VkcBuf *m, VkcBuf *hp, VkcBuf *prm, VkcBuf *y, 
  * a build without the shader keeps every other op, and that engine's chain off).
  * chain_sconv.comp (mode 0: the depthwise causal short convolution, residual inside, in
  * place, its ring carried; mode 1: x *= fc over n floats; mode 2: x /= fc) */
-typedef struct { int mode, S, C, CK, x_off, x_row, w_off, ring_off, n; float fc; int tab; } VkcSconv;   /* tab > 0: a ring a row (chain_sconv.comp) */
+typedef struct { int mode, S, C, CK, x_off, x_row, w_off, ring_off, n; float fc; } VkcSconv;
 int  vkc_sconv_ready(void);
 int  vkc_sconv(VkcBuf *x, VkcBuf *w, VkcBuf *ring, const VkcSconv *p);
 /* chain_relattn.comp: attention with a relative-position bias bank, a per-row scale
@@ -425,8 +432,7 @@ int  vkc_sconv(VkcBuf *x, VkcBuf *w, VkcBuf *ring, const VkcSconv *p);
 typedef struct { int S, H, KVH, hd, pos_base, cap, window, ext, d_rel;
                  int q_off, q_row, o_off, o_row, k_off, v_off, ks_off, vs_off, kv_row;
                  int r_off, r_row, relp_off, tau_off; float scale;
-                 int has_sink, sink_off;
-                 int tab; } VkcRelAttn;   /* Inkling-2: a sink logit per (row, head) in tau at sink_off; tab > 0: a conversation a row (chain_relattn.comp) */
+                 int has_sink, sink_off; } VkcRelAttn;   /* Inkling-2: a sink logit per (row, head) in tau at sink_off */
 int  vkc_relattn_ready(void);
 int  vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBuf *r, VkcBuf *relp, VkcBuf *tau,
                  const VkcRelAttn *p);
@@ -459,7 +465,7 @@ int  vkc_relattn_tile_dec(int on);
  *                  hd channels), (conv + input) / fc, the state of K-1 inputs a channel in ring */
 typedef struct { int S, D, nb, x_off, x_row, b_off, b_row, w_off, y_off, y_row; float eps, scale; } VkcInk2Mix;
 typedef struct { int nseg, n, per_row, x_off, x_row, has_w, w_off; float thr; } VkcInk2Clip;
-typedef struct { int S, C, K, hd, x_off, x_row, d_off, d_row, st_off, ring_off; float fc; int snap, tab; } VkcInk2Dconv;   /* snap > 0: the state after each row s also at ring_off + (s+1)*snap (an MTP verify); tab > 0: a state a row (chain_ink2.comp) */
+typedef struct { int S, C, K, hd, x_off, x_row, d_off, d_row, st_off, ring_off; float fc; int snap; } VkcInk2Dconv;   /* snap > 0: the state after each row s also at ring_off + (s+1)*snap (an MTP verify) */
 int  vkc_ink2_ready(void);
 int  vkc_ink2_mix(VkcBuf *x, VkcBuf *blk, VkcBuf *prm, VkcBuf *y, const VkcInk2Mix *p);
 int  vkc_ink2_clip(VkcBuf *x, VkcBuf *prm, const VkcInk2Clip *p);

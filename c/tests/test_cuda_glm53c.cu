@@ -26,6 +26,7 @@
 #include <vector>
 #include "../backend_cuda.h"
 #include "../cuda_chain.h"
+#include "../kv16.h"
 extern "C" {   /* tests/cuda_glm53c_ref.c */
 int glm53c_ref_kda_scratch(int H, int KD, int VD);
 int glm53c_ref_kda_step(float *out, float *state, float *window, const float *qkv, const float *conv_w, const float *gate,
@@ -155,11 +156,21 @@ static void test_kda_rows(int H, int KD, int S, int flags) {
 
 /* the attention core over random caches: a causal range from kv_start, or every other row a list
  * of every other position newest first with a skipped entry */
-static void test_mla_core(int H, int K, int R, int S, int pb, int kv_start, int list) {
+/* h: the latent and rope caches in float16 (mla_lat16, GLM-5.3's KV16 mirror), against the reference over the
+ * values they hold (each rounded to the nearest half) */
+static void test_mla_core(int H, int K, int R, int S, int pb, int kv_start, int list, int h = 0) {
+    if (h && !(T->size >= offsetof(ColiCudaChainOps, mla_lat16) + sizeof T->mla_lat16 && T->mla_lat16)) {
+        printf("  skip the float16 latent (an older module)\n"); return;
+    }
     const int cap = pb + S + 3, qseg = K + 5, qrow = H * qseg + 2, rseg = R + 3, rrow = H * rseg + 1, oseg = K + 1, orow = H * oseg;
     const float scale = 0.07f;
     std::vector<float> qa = fvec((size_t)S * qrow + 4, 1.f), qr = fvec((size_t)S * rrow + 4, 1.f);
     std::vector<float> lat = fvec((size_t)cap * K + 2, 1.f), rope = fvec((size_t)cap * (R ? R : 1) + 2, 1.f);
+    std::vector<uint16_t> lath, ropeh;
+    if (h) {
+        for (float &x : lat) { lath.push_back(kv16_from(x)); x = kv16_to(lath.back()); }
+        for (float &x : rope) { ropeh.push_back(kv16_from(x)); x = kv16_to(ropeh.back()); }
+    }
     const int selrow = 2 + cap;
     std::vector<int> sel((size_t)S * selrow, 0);
     for (int s = 0; s < S; s++) {
@@ -190,14 +201,18 @@ static void test_mla_core(int H, int K, int R, int S, int pb, int kv_start, int 
             ref[(size_t)s * orow + h * oseg + i] = (float)a;
         }
     }
-    CcBuf *qb = upf(qa), *rb = upf(qr), *lb = upf(lat), *pb2 = upf(rope), *sb = up(sel.data(), sel.size() * 4);
+    CcBuf *qb = upf(qa), *rb = upf(qr), *sb = up(sel.data(), sel.size() * 4);
+    CcBuf *lb = h ? up(lath.data(), lath.size() * 2) : upf(lat), *pb2 = h ? up(ropeh.data(), ropeh.size() * 2) : upf(rope);
     CcBuf *ob = T->buf((size_t)S * orow * 4, CC_DEV);
     CcMlaCore cp = {S, H, K, R, pb, kv_start, 4, qrow, qseg, 4, rrow, rseg, 2, K, 2, R, 0, list ? selrow : 0, 0, orow, oseg, scale};
+    if (h) T->mla_lat16(1);
     const int ok = T->begin() && T->zero(ob, 0, (size_t)S * orow) && T->mla_core(qb, rb, lb, R ? pb2 : NULL, list ? sb : NULL, ob, &cp) && T->submit(1);
+    if (h) T->mla_lat16(0);
     std::vector<float> y = down<float>(ob, (size_t)S * orow);
     const double e = relmax(y.data(), ref.data(), y.size());
     char what[160];
-    snprintf(what, sizeof what, "mla core H %d K %d R %d S %d pos %d kv_start %d list %d: err %.2e", H, K, R, S, pb, kv_start, list, e);
+    snprintf(what, sizeof what, "mla core H %d K %d R %d S %d pos %d kv_start %d list %d%s: err %.2e", H, K, R, S, pb, kv_start, list,
+             h ? ", float16 caches" : "", e);
     ck(ok && e < 2e-6 && !bad(y.data(), y.size()), what);
     CcBuf *all[] = {qb, rb, lb, pb2, sb, ob};
     for (CcBuf *x : all) T->free(x);
@@ -424,6 +439,8 @@ int main(void) {
         test_dsa_select(1, 9000, 32, 128, 2048, 0); test_dsa_select(2, 30, 64, 64, 2048, 1);
         test_hgemv_q8(4, 32, 192, 32, 0); test_hgemv_q8(64, 256, 512, 256, 0); test_hgemv_q8(3, 20, 64, 29, 5);
     }
+    /* the MLA core over float16 caches (GLM-5.3's KV16 mirror): last, so the cases before keep their random draws */
+    test_mla_core(2, 512, 0, 4, 300, 0, 1, 1); test_mla_core(64, 512, 0, 1, 2100, 0, 1, 1); test_mla_core(4, 512, 64, 2, 900, 100, 1, 1);
     T->shutdown();
     printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);
     return fails != 0;
