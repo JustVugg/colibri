@@ -1,0 +1,56 @@
+{
+  "id": "CASCADE-Q36-G5-CPU-001",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "source": "git HEAD captured by runner; immutable private full-repository archive",
+  "purpose": "First configured CPU regression block, not completion of full G5",
+  "configuration": {
+    "platform": "Windows x86-64",
+    "compiler": "same pinned local GCC as retained-build.json",
+    "flags": "retained serving flags minus COLI_CUDA; same arithmetic flags",
+    "runtime_selector": "1 for Python discovery; unset/1/other for sampler C fixtures",
+    "CPU_only": true,
+    "installed_changes": false,
+    "external_dependencies_installed": false
+  },
+  "c_fixtures": [
+    "test_qwen36_sample",
+    "test_qwen36_sample_radix",
+    "test_qwen36_prefill_control",
+    "test_qwen36_serve_framing",
+    "test_qwen36_json_escape",
+    "test_qwen36_eos"
+  ],
+  "python": {
+    "discovery": "all c/tests/test_*.py, standard unittest",
+    "mandatory": ["tests.test_qwen36_sample_radix"],
+    "results": "persist individual pass/failure/error/skip and subtest failures",
+    "known_missing_before_execution": [
+      "torch",
+      "transformers",
+      "safetensors",
+      "tokenizers",
+      "fastapi",
+      "generated tiny Qwen models and compiled engine fixtures"
+    ],
+    "missing_policy": "Retain skips/import failures. No dependency installation, test weakening or automatic rerun."
+  },
+  "budget": {
+    "maximum_total_wall_s": 900,
+    "maximum_build_wall_s": 120,
+    "maximum_python_wall_s": 600,
+    "concurrency": 1,
+    "GPU_model_starts": 0,
+    "automatic_retry": false
+  },
+  "decision": {
+    "pass": "Only credit executed matching-identity tests; cannot close full G5 with required fixtures missing",
+    "failure": "Preserve failure before any baseline discrimination; do not infer caused by radix",
+    "unresolved": [
+      "full Make C suite",
+      "mandatory generated model sampling/seed/dump/forward-state and live cancellation checks",
+      "actual-model API/tool/cancellation qualification",
+      "other-model held-out coverage",
+      "reviewed integration and backend source provenance"
+    ]
+  }
+}
