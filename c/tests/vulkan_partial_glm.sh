@@ -133,12 +133,14 @@ ptl_mla() {
 ptl_mla_plan() {
   local tag=$1 fx=$2 log=$3; shift 3
   $PY - "$fx" "$log" "$@" <<'PY' || fail "$tag: coli plan predicts otherwise"
-import re, sys
+import os, re, sys
 sys.path.insert(0, ".")
 import resource_plan as rp
 fx, log = sys.argv[1], sys.argv[2]
 env = dict(a.split("=", 1) for a in sys.argv[3:] if "=" in a)
 env.update(COLI_VULKAN="1", COLI_VK_CHAIN="1")
+# the latent's element, as the engine read it from the environment (the family sets it)
+if "COLI_VK_KV16" in os.environ: env.setdefault("COLI_VK_KV16", os.environ["COLI_VK_KV16"])
 lines = open(log, errors="replace").read().splitlines()
 f = [l for l in lines if l.startswith("[VK] glm53 chain fit: ")][-1]
 num = lambda key: int(re.search(key + r" (\d+) B", f)[1])
@@ -325,6 +327,9 @@ ptl_family_glm() {
   unset CHAIN_SERVE_EXPECT
 
   # ---- glm53: the six-layer fixture (KDA and MLA alternating), N forced
+  # the MLA latent mirror in float32 (COLI_VK_KV16=0): the CPU's bits, and the fits these gates
+  # count; the float16 default is the gate after them and glm-chain's
+  local -x COLI_VK_KV16=0
   local ids lids F="--model glm53_l6s-i4" M="--model glm53_mm_tiny --ids 103,117,268,268,268,268,120,121 --patches glm53_mm_tiny/patches.f32 --grid 4x4" bits
   ids=$($PY -c "print(','.join(str((i*37+5)%120+2) for i in range(100)))")
   lids=$(pf_ids 200 2 120)
@@ -390,6 +395,8 @@ ptl_family_glm() {
   # engine's prompt takes the blocked attention, the warm one's short tail the per-row
   # one, which agree to rounding (CI's runners differed at one position by 1e-6).
   COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_CHAIN_LAYERS=2 COLI_USAGE=$PWD/chain.usage COLI_VK_TIER=0 $PY tests/glm53_pin_branch_harness.py --binary ./glm53 --fixture glm53_mm_tiny --tol 1e-5
+  # the float16 latent (the default) on a partial chain: the CPU's tokens, logits within 1e-3
+  LOGITS_TOL=1e-3 ptl_mla glm53 "partial glm53 float16 latent, 3 of 6 layers" 3 COLI_VK_KV16=1 GLM53_BITS=32 -- $F --ids $ids --greedy 4
   rm -rf glm_tiny_shx glm53_l6 glm53_l6s-i4 glm53_l6_serve chain.usage
   rm -f ptl-probe.err ptl-ram*.log same-*.log same-*.tok same-*.f32
   unset OMP_NUM_THREADS CAP_RAISE
@@ -427,6 +434,7 @@ ptl_family_glm_sanitize() {
   ptl_mla_san colibri "asan partial colibri device only, MTP" 2 COLI_VK_CHAIN_LAYERS=2 COLI_VK_DENSE_HOST=0 COLI_SPEC_GATE=0 SNAP=glm_tiny_mtp REF=glm_tiny_mtp/ref_glm.json DRAFT=2 ./colibri 64 16 16
   ptl_mla_san colibri "asan partial colibri the KV split" 3 COLI_VK_CHAIN_LAYERS=3 COLI_VK_KV_DEVICE_ROWS=8 COLI_VK_KV_BLOCK=4 $G ./colibri 64 16 16
   ptl_mla_san colibri "asan partial colibri device lost" 2 COLI_VK_CHAIN_LAYERS=2 COLI_VK_CHAIN_FAULT=12 $G ./colibri 64 16 16
+  local -x COLI_VK_KV16=0   # glm53's gates below count the float32 mirror's fits, as the family's
   ptl_mla_san glm53 "asan partial glm53 3 of 6 layers, chain chunks of 3" 3 COLI_VK_CHAIN_LAYERS=3 GLM53_BITS=4 COLI_VK_CHAIN_ROWS=3 ./glm53 $F --ids $ids --greedy 4
   ptl_mla_run ptl-probe.err glm53 COLI_VK_DEVICE_CAP_MB=256 COLI_VK_TIER_RESERVE_GB=0.04 GLM53_BITS=32 -- $F --ids $ids --greedy 4
   cap=$(PTL_PROBE_CAP_MB=256 ptl_calc cap glm53 ptl-probe.err 2)

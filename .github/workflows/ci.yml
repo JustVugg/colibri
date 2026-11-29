@@ -502,10 +502,10 @@ jobs:
           # DeepSeek's in legs of their own (their fixtures pin another transformers)
           - family: mux
             req: c/tools/requirements-qwen38-tiny.txt
-            extra: numpy pillow
+            extra: numpy pillow gguf>=0.19   # Inkling-2-Mini's fixture is a GGUF
           - family: mux-sanitize
             req: c/tools/requirements-qwen38-tiny.txt
-            extra: numpy pillow
+            extra: numpy pillow gguf>=0.19   # Inkling-2-Mini's fixture is a GGUF
           - family: mux-deepseek
             req: c/tools/requirements-deepseek-v4-tiny.txt
             extra: sympy pillow
