@@ -7,6 +7,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Tool calls to a `"strict": true` tool keep the nullable parameters the model left out, as null**
+  (#3184). OpenAI's strict mode lists every parameter in `required` and makes the optional ones
+  nullable; Qwen writes only the parameters it uses, so such a call was refused and its XML stayed in
+  the reply's content (HolmesGPT took it as its final answer, 3 of 4 calls lost in the report). On a
+  strict tool a missing required parameter whose schema allows null now comes back as `null`, in every
+  family's parser (Anthropic's `strict` tools too); one whose schema does not allow null still refuses
+  the call, and a tool without `strict` is read as before. The Qwen parser now says which call it left
+  in the text and why (`[api] qwen tool call to 'name' not taken: missing required 'cluster'`): before,
+  a second call refused beside one that parsed said nothing.
 - **Vulkan: a card whose budget shows memory it does not give keeps a long prompt on the GPU.** A
   V100 with Qwen3.8-27B at `--ctx 45056`: the device refused the split KV cache its budget showed free,
   the chain gave up with part of it still held, and the 21K-token prompt ran on the CPU (#3170). The
