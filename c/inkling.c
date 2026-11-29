@@ -5966,7 +5966,7 @@ int main(int argc, char **argv) {
         char tkp[2048]; snprintf(tkp, sizeof(tkp), "%s/tokenizer.json", snap);
         Tok T; tok_load(&T, tkp);
         if (g_ink_mux_slots > 1) {   /* every slot's state at its context (KV_SLOT_CTX past slot 0); slot 0 is the Model's */
-            kv_alloc(&m, ink_slot_ctx(0) + 8);
+            if (!ink_kv_card_only()) kv_alloc(&m, ink_slot_ctx(0) + 8);   /* the Q8 slots grow on the card with each request (ink2cc_admit) */
             g_ink_mux_seq = calloc((size_t)g_ink_mux_slots, sizeof *g_ink_mux_seq);
             if (!g_ink_mux_seq) { fprintf(stderr, "[serve] out of memory for %d conversations\n", g_ink_mux_slots); return 1; }
             for (int i = 1; i < g_ink_mux_slots; i++) ink_seq_alloc(&m, &g_ink_mux_seq[i], i);
