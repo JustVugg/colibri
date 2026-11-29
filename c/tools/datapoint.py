@@ -289,6 +289,9 @@ def _measure_persistent_request(engine, prompt, max_new):
     stats = engine.generate(prompt, max_new, 0.0, 1.0, on_text, cache_slot=0)
     wall = time.monotonic() - start
     tok_count = int(stats["completion_tokens"])
+    if tok_count == 0:
+        print("[datapoint] the request ended on its first token (0 tokens): no decode speed for it; "
+              "a template the checkpoint was not trained on does this (#3174)", file=sys.stderr)
     tok_s = float(stats["tokens_per_second"])
     # The engine's own decode rate is authoritative.  This reconstructed
     # duration is useful for a compact table and avoids conflating prefill with
@@ -358,6 +361,12 @@ def run_persistent_engine(engine, snap, prompt, max_new, warmup_runs, warm_runs,
         physical_cores = physical_core_count()
     env = _persistent_environment(family, max_new, memory_gb, physical_cores)
     runtime.ARCH = family.id
+    # The checkpoint's own template, as `coli serve` takes it (#3174): with ARCH alone a
+    # Qwen3-Coder snapshot got the qwen36 family's pre-closed <think> block, which its
+    # template has no notion of, and ended most turns on the first token (#2590 for tune).
+    detect = getattr(runtime, "detect_chat_flavor", None)
+    if detect is not None:
+        runtime.CHAT_FLAVOR = detect(family.id, snap)
     rendered = _render_prompt(runtime, prompt)
     rendered_rotating = [_render_prompt(runtime, item)
                          for item in rotating_prompts]

@@ -186,6 +186,24 @@ class PersistentDatapointTest(unittest.TestCase):
                 f"rendered:{messages[0]['content']}:{enable_thinking}"),
         )
 
+    def test_prompts_take_the_checkpoints_own_template(self):
+        # #3174: a Qwen3-Coder snapshot was rendered with the qwen36 family's template
+        # (ARCH alone) and ended most turns on the first token; the server's flavor is used.
+        runtime = self._runtime()
+        runtime.detect_chat_flavor = lambda family_id, snap: f"flavor-of-{snap}"
+        runtime.render_chat_for_arch = lambda messages, enable_thinking: (
+            f"{runtime.CHAT_FLAVOR}:{messages[0]['content']}")
+        with tempfile.TemporaryDirectory() as tmp:
+            executable = Path(tmp) / "deepseek_v4"
+            executable.touch()
+            with mock.patch.dict(os.environ, {}, clear=True):
+                datapoint.run_persistent_engine(
+                    str(executable), "/model", "hello", 8, 0, 1, 16,
+                    memory_gb=64, runtime=runtime, physical_cores=8)
+        calls = self.instances[0].calls
+        self.assertEqual(len(calls), 6)
+        self.assertTrue(all(call[0].startswith("flavor-of-/model:") for call in calls), calls)
+
     def test_default_campaign_uses_rotating_prompts_as_primary_workload(self):
         runtime = self._runtime()
         with tempfile.TemporaryDirectory() as tmp:
