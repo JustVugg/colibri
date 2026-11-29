@@ -23,13 +23,18 @@ The **build** fails at the `tests/test_deepseek_v4.exe` link after497.76s
 (total499.18s), with11 distinct undefined names. There is no native test
 failure/pass result because execution never starts.
 
-Read-only audit `C-continuation-build-failure-audit.json` maps five undefined
-functions to `COLI_V4_UNIT_LAYER_RESIDENT`, `COLI_V4_UNIT_HEAD_CACHE` and
-`COLI_V4_UNIT_EXPERT_STORE_AUTO`, none present in the actual link command.
+Read-only corrected audit `C-continuation-build-failure-audit-v2.json` maps
+all11 undefined names to `COLI_V4_UNIT_LAYER_RESIDENT`, `COLI_V4_UNIT_HEAD_CACHE`,
+`COLI_V4_UNIT_BLOCK_HYBRID`, `COLI_V4_UNIT_INDEXER` and `COLI_V4_UNIT_RUNTIME`,
+none present in the actual link command. V1 is retained: its hand-labelled
+map incorrectly attributed three hybrid functions to EXPERT_STORE_AUTO.
+V2 derives and records actual source guard lines; this corrects analysis,
+not the runtime/build result.
 The V4 source, unit lists, child Makefile and focused parent link block match
 integration base. This supports a pre-existing wiring hypothesis, **not a
-matched baseline reproduction or a validated repair**. Unmapped names remain
-explicit; no guessed stub, disabled backend, extra units or retry was applied.
+matched baseline reproduction or a validated repair**. The map is not a
+transitive object-symbol closure; no guessed stub, disabled backend,
+extra units or retry was applied.
 The observed configuration is Windows/LTO=0; this does not establish failure
 of the baseline's default or other LTO/link configurations.
 

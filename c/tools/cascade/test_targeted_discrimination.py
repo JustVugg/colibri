@@ -3,7 +3,7 @@ import json
 import struct
 import unittest
 from continue_c_regression import valid_pe
-from run_regression import OUT
+from run_regression import OUT, ROOT
 
 
 class TargetedTests(unittest.TestCase):
@@ -98,6 +98,26 @@ class TargetedTests(unittest.TestCase):
         self.assertEqual(result["new_builds_or_retries"], 0)
         self.assertEqual(result["native_test_executions"], 0)
         self.assertFalse(result["availability_is_passed_credit"])
+
+    def test_corrected_provider_units_match_actual_source_guard_lines(self):
+        result = json.loads((OUT / "C-continuation-build-failure-audit-v2.json").read_text())
+        source = (ROOT / "c/deepseek_v4.c").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(result["source_provider_map"]), 11)
+        self.assertEqual({r["symbol"] for r in result["source_provider_map"]},
+                         set(result["undefined_symbols"]))
+        self.assertEqual(len({r["guarded_unit"] for r in result["source_provider_map"]}), 5)
+        for row in result["source_provider_map"]:
+            self.assertEqual(source[row["unit_guard_line"] - 1], "#ifdef " + row["guarded_unit"])
+            self.assertIn(row["symbol"], source[row["definition_line"] - 1])
+            enclosing = [line for line in source[:row["definition_line"]]
+                         if line.startswith("#ifdef COLI_V4_UNIT_")][-1]
+            self.assertEqual(enclosing, "#ifdef " + row["guarded_unit"])
+            self.assertFalse(row["provider_in_link_command"])
+            if row["symbol"] in {"coli_v4_hybrid_enabled", "coli_v4_hot_split_on",
+                                 "coli_v4_gpu_resident_first"}:
+                self.assertEqual(row["guarded_unit"], "COLI_V4_UNIT_BLOCK_HYBRID")
+        self.assertEqual(result["supersedes_source_map"], "C-continuation-build-failure-audit.json")
+        self.assertEqual(result["new_builds_or_retries"], 0)
 
 
 if __name__ == "__main__":

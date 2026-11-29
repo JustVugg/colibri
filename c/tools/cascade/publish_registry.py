@@ -572,7 +572,7 @@ def main():
         registry["procedure"]["gate_status"]["G5"] = continuation["G5"]
         registry["next_experiment"]["status"] = "NATIVE_C_RECEIPT_EVALUATED_PYTHON_AND_RECIPIENT_AUDIT_OPEN"
         registry["next_experiment"]["minimum_test"] = "Analyze V4 missing-provider object closure and freeze a matched link-only test before any repair/retry; retain native no-execution disposition and Python inspection negatives. No recipient audit release yet."
-        audit_path = OUT / "C-continuation-build-failure-audit.json"
+        audit_path = OUT / "C-continuation-build-failure-audit-v2.json"
         if audit_path.exists():
             audit = json.loads(audit_path.read_text())
             registry["native_C_link_failure_audit"] = {
@@ -581,12 +581,14 @@ def main():
                 "source_provider_map": audit["source_provider_map"],
                 "V4_test_link_block_identical_to_integration_base": audit["V4_test_link_block_identical_to_integration_base"],
                 "configuration_scope": audit["configuration_scope"],
+                "supersedes_source_map": audit["supersedes_source_map"],
+                "correction": audit["correction"],
                 "inference": audit["inference"],
                 "only_approved_cached_binary_changed": audit["only_approved_cached_binary_changed"],
                 "post_failure_available_unique_entries": audit["post_failure_available_unique_entries"],
                 "passed_credit": False}
         cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
-        cue["version"] = 9
+        cue["version"] = 10
         cue["cascade"]["actual_results"].append("C-continuation-summary.json")
         cue["cascade"]["next_actions"] = [
             "Matched V4 link-only closure discrimination before any further native build; no stubs/backend/LTO changes to force pass",
@@ -595,6 +597,11 @@ def main():
             "id": "CASCADE-FB-014", "to": "Dory", "kind": "identity_gated_native_C_continuation",
             "evidence": "C-continuation-summary.json", "G5": continuation["G5"],
             "finding": "Native receipt and duplicate/skip/negative ledger retained; no earlier unsuccessful suite or recipient audit waived"})
+        registry["feedback"].append({
+            "id": "CASCADE-FB-015", "to": "Dory", "kind": "source_provider_map_correction",
+            "evidence": "C-continuation-build-failure-audit-v2.json",
+            "finding": "V1 mislabelled three hybrid functions; corrected to BLOCK_HYBRID from actual guard lines. All11 names now mapped to five absent direct-provider units; not transitive closure or a validated repair.",
+            "G5": "HOLD; no runtime/build/execution change"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

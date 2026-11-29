@@ -1,5 +1,16 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## Correction: direct V4 source-provider map (CASCADE-FB-015)
+
+V1 audit at876b0941 manually mislabelled three hybrid functions as
+EXPERT_STORE_AUTO. Actual guard is **BLOCK_HYBRID**. Original audit is retained,
+superseded by`C-continuation-build-failure-audit-v2.json`, deriving unit/guard
+lines from source and mapping all11 undefined names to five absent direct
+providers: LAYER_RESIDENT, HEAD_CACHE, BLOCK_HYBRID, INDEXER, RUNTIME.
+This is not transitive symbol closure or a qualified repair. No compile/link/
+native execution was added; G5 and no-execution disposition are unchanged.
+The preceding PR comment's partial manual map is corrected by this feedback.
+
 ## Native C continuation stopped: CASCADE-Q36-G5-C-CONTINUE-002
 
 Identity-gated continuation preserves source `e434b69a` and original flags.

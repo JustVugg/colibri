@@ -15,7 +15,7 @@ def digest(path):
 
 
 def main():
-    target = OUT / "C-continuation-build-failure-audit.json"
+    target = OUT / "C-continuation-build-failure-audit-v2.json"
     assert not target.exists()
     result_path = OUT / "C-cache-continuation-results-v2.json"
     result = json.loads(result_path.read_text())
@@ -31,21 +31,32 @@ def main():
                    if "-o tests/test_deepseek_v4.exe " in line)
     linked = [w for w in command if w.endswith(".o")]
     lines = (c / "deepseek_v4.c").read_text(encoding="utf-8").splitlines()
-    # Named definitions below are source-reviewed, not inferred from reference/call sites.
+    # Source-reviewed definition prefixes, not reference/call-site matches.
+    # Derive the enclosing amalgamation unit from source instead of hand labels.
     definitions = {
-        "coli_v4_layer_gpu": ("void *coli_v4_layer_gpu(", "COLI_V4_UNIT_LAYER_RESIDENT"),
-        "coli_v4_head_cache_load": ("int coli_v4_head_cache_load(", "COLI_V4_UNIT_HEAD_CACHE"),
-        "coli_v4_hybrid_enabled": ("int coli_v4_hybrid_enabled(", "COLI_V4_UNIT_EXPERT_STORE_AUTO"),
-        "coli_v4_hot_split_on": ("int coli_v4_hot_split_on(", "COLI_V4_UNIT_EXPERT_STORE_AUTO"),
-        "coli_v4_gpu_resident_first": ("int coli_v4_gpu_resident_first(", "COLI_V4_UNIT_EXPERT_STORE_AUTO")
+        "coli_v4_layer_gpu": "void *coli_v4_layer_gpu(",
+        "coli_v4_layer_gpu_set": "int coli_v4_layer_gpu_set(",
+        "coli_v4_head_cache_load": "int coli_v4_head_cache_load(",
+        "coli_v4_hybrid_enabled": "int coli_v4_hybrid_enabled(",
+        "coli_v4_hot_split_on": "int coli_v4_hot_split_on(",
+        "coli_v4_gpu_resident_first": "int coli_v4_gpu_resident_first(",
+        "coli_v4_engine_config": "const ColiDeepSeekV4Config *coli_v4_engine_config(",
+        "coli_v4_indexer_compressed_values": "const float *coli_v4_indexer_compressed_values(",
+        "g_v4_hyb_cpu_n": "unsigned long long g_v4_hyb_gpu_n, g_v4_hyb_cpu_n;",
+        "g_v4_hyb_gpu_n": "unsigned long long g_v4_hyb_gpu_n, g_v4_hyb_cpu_n;",
+        "g_v4_hyb_upload_n": "unsigned long long g_v4_hyb_upload_n, g_v4_hyb_skip_n;"
     }
     providers = []
     for symbol in symbols:
         if symbol not in definitions:
             continue
-        prefix, unit = definitions[symbol]
+        prefix = definitions[symbol]
         line = next(i + 1 for i, s in enumerate(lines) if s.startswith(prefix))
+        unit_line = max(i for i in range(line)
+                        if re.fullmatch(r"#ifdef COLI_V4_UNIT_\w+", lines[i]))
+        unit = lines[unit_line].split()[1]
         providers.append({"symbol": symbol, "definition_line": line, "guarded_unit": unit,
+                          "unit_guard_line": unit_line + 1,
                           "provider_in_link_command": unit + ".o" in linked,
                           "provider_object_available": (c / (unit + ".o")).exists()})
     sources = []
@@ -71,13 +82,15 @@ def main():
     unique = list(dict.fromkeys(row["binary"] for row in cache["artifacts"]))
     available = [name for name in unique if (c / name).is_file()]
     receipt = {
-        "id": "CASCADE-Q36-C-LINK-FAILURE-AUDIT-001",
+        "id": "CASCADE-Q36-C-LINK-FAILURE-AUDIT-002",
+        "supersedes_source_map": "C-continuation-build-failure-audit.json",
+        "correction": "V1 manually misattributed three hybrid functions to EXPERT_STORE_AUTO; actual enclosing unit is BLOCK_HYBRID. V2 derives guard lines from source and maps all eleven names. Original receipt retained; build/no-execution disposition unchanged.",
         "result_sha256": digest(result_path), "private_log_sha256": digest(log),
         "link_target": "tests/test_deepseek_v4.exe", "undefined_symbols": symbols,
         "linked_objects": linked, "source_provider_map": providers,
         "configuration_scope": "Captured Windows regression with LTO=0; no claim that default/other-LTO baseline links fail",
         "source_identity": sources, "V4_test_link_block_identical_to_integration_base": same_rule,
-        "inference": "The five source-mapped undefined functions have guarded provider units absent from the actual link command; remaining undefined names are not mapped here. Source and link-block identity support a pre-existing wiring hypothesis, but no matched baseline link or proposed repair is executed here.",
+        "inference": "All eleven observed undefined names map to five source units absent from the actual link command. This is a direct-provider map, not transitive object-symbol closure. Source and link-block identity support a pre-existing wiring hypothesis, but no matched baseline link or proposed repair is executed here.",
         "sealed_cache_changes_after_failure": changes,
         "only_approved_cached_binary_changed": all(
             r["binary"] == "tests/test_olmoe_segment_lifecycle.exe" for r in changes),
