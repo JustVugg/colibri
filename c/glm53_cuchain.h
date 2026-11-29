@@ -33,12 +33,14 @@
 #define GLM53_CUCHAIN_H
 #include "coli_kv_plan.h"   /* COLI_KV_PLAN: the KV for the whole context at once */
 #include "cuda_chain.h"
+#include "xtier_pf.h"
 #include "kv16.h"           /* kv16_pack: the host's latent rows rounded into a float16 mirror */
 
 #define G53U_HOST 0
 #define G53U_DEV  1
 #define G53U_BOTH 2
-#define G53U_ROWS 256   /* a prompt chunk's rows through the chain (COLI_CUDA_G53_ROWS) */
+#define G53U_SEG 16384  /* (t115, the 9870-token ledger: 0 150 s and 287 GB from the disk, 2048 126 s and 164 GB, 4096 108 s and 104 GB, 8192 100 s and 77 GB; t149 with the MLA core in head groups, 8192 78.5 s and 77 GB, 16384 70.5 s and 48 GB, the answers as fast) a longer prompt's rows layer by layer (COLI_CUDA_G53_SEG): a segment of whole chunks through every layer before the next, each MoE layer's routed experts once for the segment's rows */
+#define G53U_ROWS 1024  /* a prompt chunk's rows through the chain (COLI_CUDA_G53_ROWS): each chunk loads the cold experts it routes once (t100, a 9870-token prompt: 256 rows 501 s and 588 GB from the disk, 1024 350 s and 279 GB, 2048 320 s and 168 GB; the device kept 1782, 1645 and 1462 experts) */
 
 typedef struct {
     int ok, failed, rows, cap;
@@ -47,6 +49,7 @@ typedef struct {
     CcBuf *prm;
     size_t *o_in, *o_post, *o_hca, *o_hcf, *o_qn, *o_kn, *o_ikw, *o_ikb, *o_ape, *o_conv, *o_kda;
     ColiCudaTensor **fna, **fnf;              /* the mHC mix matrices, f32 */
+    ColiCudaTensor **rt;                      /* a MoE layer's router, f32 (G53_CUDA_GATE); NULL: the host's */
     CcBuf **kbt, **kbv;                       /* an MLA layer's k_b ([H*K x Q]) and v_b ([H*V x K]) as floats */
     CcBuf **lat, **ik, **ig, **pk, **win, **st;
     int *kv_valid, *pool_valid;
@@ -54,7 +57,10 @@ typedef struct {
     uint16_t *lat16_up; size_t lat16_cap;     /* a host row block rounded before its upload */
     CcBuf *xs, *xn, *col, *nrm, *br, *mix, *hp, *gs, *us, *hs, *ds, *qkv3, *cm, *kf, *kb, *kg, *klow, *ky;
     CcBuf *ikd, *iq, *ihw, *igd, *isc, *sel, *qa, *q, *kvs, *qabs, *clat, *ctx;
-    CcBuf *h2d, *kvd, *xd, *routed;
+    CcBuf *h2d, *kvd, *xd, *routed, *gsc, *gsc2;   /* gsc: the rows' router logits; gsc2: a decode row's next layer's */
+    CcBuf *lw_xs, *lw_hp, *lw_ds;             /* a segment's rows between two layers (g53u_forward_lm): streams, mixes, shared expert */
+    float *lw_in, *lw_out, *lw_sc;            /* the segment's FFN inputs, routed sums and router logits on the host */
+    size_t lw_cap;
     size_t kvd_layer;
     float *host_routed;
     float *rec; int rec_base, rec_len, rec_cap, rec_ok;
@@ -78,6 +84,25 @@ static int g53u_rows_env(void) {
     static int r = -1;
     if (r < 0) { const char *e = getenv("COLI_CUDA_G53_ROWS"); r = e && atoi(e) > 0 ? atoi(e) : G53U_ROWS; }
     return r;
+}
+/* COLI_CUDA_G53_SEG (G53U_SEG rows): a prompt of more than a chunk goes in segments of whole chunks, each
+ * through every layer before the next; a MoE layer's routed experts are computed once for the segment's
+ * rows, so a cold expert is read once a segment instead of once a chunk. 0: chunk by chunk as before */
+static int g53u_seg_env(void) {
+    static int s = -1;
+    if (s < 0) { const char *e = getenv("COLI_CUDA_G53_SEG"); s = e ? atoi(e) : G53U_SEG; if (s < 0) s = 0; }
+    return s;
+}
+static int g53u_seg_rows(int rows) {   /* whole chunks, at least two */
+    const int s = g53u_seg_env();
+    return !s ? 0 : s < 2 * rows ? 2 * rows : s / rows * rows;
+}
+/* G53_CUDA_GATE (on): the router's logits in the frame on the device, a decode row's next layer's too for
+ * the look-ahead, instead of the host's from its float copy (4.7 MB a layer read a token); 0: the host's */
+static int g53u_gate_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("G53_CUDA_GATE"); on = !(e && *e == '0'); }
+    return on;
 }
 static int g53u_res(CcBuf **b, size_t floats, int kind) { return cc_reserve(b, (floats ? floats : 1) * sizeof(float), kind); }
 
@@ -195,6 +220,8 @@ static size_t g53u_plan_bytes(const GModel *m, int ctx) {
     const size_t r = (size_t)g53u_rows_env(), MI = (size_t)(c->dense_inter > c->moe_inter ? c->dense_inter : c->moe_inter);
     const size_t width = (size_t)coli_sparse_index_width(c->index_topk, c->index_kpool, c->index_kpool_tail);
     size_t b = 0;
+    const size_t E = (size_t)c->n_experts;
+    if (g53u_gate_on()) b += (L - (size_t)c->first_dense) * E * D * 4 + (r + 1) * E * 4;   /* the routers, the logits */
     for (size_t i = 0; i < L; i++) {
         b += 2 * nm * H * D * 4 + (2 * D + 2 * (3 + nm)) * 4;
         if (c->is_full[i]) {
@@ -207,6 +234,9 @@ static size_t g53u_plan_bytes(const GModel *m, int ctx) {
     row += ID + IH * ID + IH + ID + (size_t)ctx / c->index_kpool + 1 + 1 + width;    /* the indexer's */
     row += (size_t)c->q_lora + NH * c->qk_nope + K + 2 * NH * K + NH * c->v_head;   /* the MLA's */
     b += r * row * 4 + L * r * (K + 2 * ID) * 4;
+    size_t sp = (size_t)g53u_seg_rows((int)r);   /* the segment's rows (g53u_forward_lm) */
+    if (sp > (size_t)ctx) sp = (size_t)ctx;
+    b += sp * (H * D + 2 * H + H * H + D) * 4;
     return b + ((size_t)64 << 20);
 }
 /* the chain could run, before the dense part is placed: switched on, the device's ops there, the
@@ -248,6 +278,7 @@ static int g53u_setup(GModel *m) {
     CcBuf ***bufs[] = {&ch->kbt, &ch->kbv, &ch->lat, &ch->ik, &ch->ig, &ch->pk, &ch->win, &ch->st};
     for (size_t k = 0; !why && k < sizeof bufs / sizeof *bufs; k++) if (!(*bufs[k] = (CcBuf **)calloc((size_t)L, sizeof(CcBuf *)))) why = "memory";
     if (!why && (!(ch->fna = (ColiCudaTensor **)calloc((size_t)L, sizeof *ch->fna)) || !(ch->fnf = (ColiCudaTensor **)calloc((size_t)L, sizeof *ch->fnf)) ||
+                 !(ch->rt = (ColiCudaTensor **)calloc((size_t)L, sizeof *ch->rt)) ||
                  !(ch->kv_valid = (int *)calloc((size_t)L, sizeof(int))) || !(ch->pool_valid = (int *)calloc((size_t)L, sizeof(int)))))
         why = "memory";
     /* the parameter arena */
@@ -295,6 +326,9 @@ static int g53u_setup(GModel *m) {
         const GLayer *l = &m->layer[i];
         if (!coli_cuda_tensor_upload(&ch->fna[i], l->hc_attn_fn, NULL, 0, HD, nm, g_cud.dev) ||
             !coli_cuda_tensor_upload(&ch->fnf[i], l->hc_ffn_fn, NULL, 0, HD, nm, g_cud.dev)) { why = "a mix matrix the device refused"; break; }
+        /* the router as floats, for the frame's logits: refused, that layer's stay the host's */
+        if (g53u_gate_on() && i >= c->first_dense && l->router &&
+            !coli_cuda_tensor_upload(&ch->rt[i], l->router, NULL, 0, D, c->n_experts, g_cud.dev)) ch->rt[i] = NULL;
         Mat *w[16]; const int nw = g53u_layer_mats(m, i, w);
         for (int k = 0; k < nw && !why; k++) {
             if (w[k]->vk_hgemv) continue;   /* below, as floats */
@@ -338,7 +372,8 @@ static int g53u_scratch(G53U *ch, const GModel *m, int rows, int ctx) {
              g53u_res(&ch->hp, r * (2 * H + H * H), CC_DEV) && g53u_res(&ch->gs, r * MI, CC_DEV) &&
              g53u_res(&ch->us, r * MI, CC_DEV) && g53u_res(&ch->hs, r * MI, CC_DEV) && g53u_res(&ch->ds, r * D, CC_DEV) &&
              g53u_res(&ch->h2d, r * D, CC_DOWN) && g53u_res(&ch->kvd, (size_t)c->n_layers * ch->kvd_layer, CC_DOWN) &&
-             g53u_res(&ch->xd, r * HD, CC_DOWN) && g53u_res(&ch->routed, r * D, CC_UP);
+             g53u_res(&ch->xd, r * HD, CC_DOWN) && g53u_res(&ch->routed, r * D, CC_UP) &&
+             g53u_res(&ch->gsc, r * (size_t)c->n_experts, CC_DOWN) && g53u_res(&ch->gsc2, (size_t)c->n_experts, CC_DOWN);
     if (ok && P > 0)
         ok = g53u_res(&ch->qkv3, 3 * r * P, CC_DEV) && g53u_res(&ch->cm, r * 3 * P, CC_DEV) && g53u_res(&ch->kf, r * P, CC_DEV) &&
              g53u_res(&ch->kb, r * c->kda_heads, CC_DEV) && g53u_res(&ch->kg, r * P, CC_DEV) &&
@@ -576,6 +611,133 @@ static int g53u_mla(G53U *ch, const GModel *m, const GLayer *l, int i, int n, in
 }
 
 /* ---- the forward ------------------------------------------------------------------------- */
+/* g53u_forward_seg's rows layer by layer (COLI_CUDA_G53_SEG): segments of whole chunks of `rows`, each through
+ * every layer before the next. A layer's attention runs a chunk at a time, as chunk by chunk (each chunk's
+ * frame after the one before, the same kernels on the same rows), its streams, mixes and shared expert kept on
+ * the device in lw_xs, lw_hp and lw_ds; a MoE layer's routed experts run once on the host for the segment's
+ * rows (ffn_layer_ex over all of them, the same sums a row), then each chunk's branch sum and mix. outs gets
+ * the streams after the last layer. L; 0 with *lost (a frame failed); -1 stopped between layers; -2 the
+ * segment's memory refused (chunk by chunk instead, nothing run). */
+static XtPf g_g53_xtpf;   /* the tier's prefetch of a layer beside its attention (xtier_pf.h) */
+static int g53u_forward_lm(GModel *m, GSession *s, G53U *ch, const float *streams, float *outs, int n, int start, int rows, int *lost) {
+    const double lm_t0 = now_s(), lm_a0 = m->t_attn, lm_f0 = m->t_ffn, lm_d0 = m->t_disk;   /* G53_PHASES: the prompt's parts */
+    const double lm_xi = m->t_xissue, lm_xc = m->t_xcpu, lm_xj = m->t_xjoin, lm_xs = m->t_xsum;
+    double ph_pf = 0, ph_mla = 0, ph_kda = 0, ph_dense = 0, ph_pull = 0;   /* G53_PHASES: the attention's parts */
+    const Cfg *c = &m->c; const int D = c->hidden, H = c->hc_mult, HD = H * D, hr = 2 * H + H * H, L = c->n_layers, E = c->n_experts;
+    int per = g53u_seg_rows(rows);
+    if (per > (n + rows - 1) / rows * rows) per = (n + rows - 1) / rows * rows;
+    for (int got = 0; !got;) {   /* the segment's rows on the device; refused, segments half as long */
+        got = g53u_res(&ch->lw_xs, (size_t)per * HD, CC_DEV) && g53u_res(&ch->lw_hp, (size_t)per * hr, CC_DEV) &&
+              g53u_res(&ch->lw_ds, (size_t)per * D, CC_DEV);
+        if (got) break;
+        cc_free(ch->lw_xs); cc_free(ch->lw_hp); cc_free(ch->lw_ds); ch->lw_xs = ch->lw_hp = ch->lw_ds = NULL;
+        if (per <= 2 * rows) return -2;
+        per = (per / 2 + rows - 1) / rows * rows;
+    }
+    if (ch->lw_cap < (size_t)per) {
+        float *a = (float *)realloc(ch->lw_in, (size_t)per * D * sizeof(float));
+        if (a) ch->lw_in = a;
+        float *b = a ? (float *)realloc(ch->lw_out, (size_t)per * D * sizeof(float)) : NULL;
+        if (b) ch->lw_out = b;
+        float *g = b ? (float *)realloc(ch->lw_sc, (size_t)per * E * sizeof(float)) : NULL;
+        if (g) ch->lw_sc = g;
+        if (!a || !b || !g) return -2;
+        ch->lw_cap = (size_t)per;
+    }
+    static int said;
+    if (!said++) fprintf(stderr, "[CUDA] glm53 chain: a prompt of %d rows layer by layer in segments of %d, chunks of %d "
+                                 "(COLI_CUDA_G53_SEG, COLI_CUDA_G53_ROWS)\n", n, per < n ? per : n, rows);
+    const CcEw add = {CC_EW_ADD, 0, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    for (int s0 = 0; s0 < n; s0 += per) {
+        const int se = s0 + per < n ? s0 + per : n, sn = se - s0;
+        if (!cc_begin() || !g53u_push(ch, m, s, start + s0)) goto lost;
+        for (int c0 = s0; c0 < se; c0 += rows) {   /* the segment's streams, a chunk at a time */
+            const int nr = se - c0 < rows ? se - c0 : rows;
+            if (!cc_write(ch->lw_xs, (size_t)(c0 - s0) * HD, streams + (size_t)c0 * HD, (size_t)nr * HD * sizeof(float))) goto lost;
+        }
+        if (!cc_submit(1)) goto lost;
+        for (int i = 0; i < L; i++) {
+            if (g_layer_halt && (i > 0 || s0 > 0) && g_layer_halt(g_layer_halt_arg)) {   /* between two layers, as run_layers */
+                if (!cc_finish()) goto lost;
+                g_halted_at_layer = i;
+                g_halted_on_device = 1;
+                return -1;
+            }
+            const GLayer *l = &m->layer[i];
+            const int dense = i < c->first_dense;
+            ColiCudaTensor *gt = !dense && ch->rt ? ch->rt[i] : NULL;
+            const double ta = now_s();
+            if (!dense) xtpf_post(&g_g53_xtpf, i, sn);   /* the tier loads what the layer will likely stream meanwhile */
+            ph_pf += now_s() - ta;
+            for (int c0 = s0; c0 < se; c0 += rows) {   /* the attention, a chunk a frame */
+                const int nr = se - c0 < rows ? se - c0 : rows, pb = start + c0;
+                const size_t lc = (size_t)(c0 - s0);
+                const double tf = now_s();
+                int ok = cc_begin() && cc_copy(ch->xs, 0, ch->lw_xs, lc * HD, (size_t)nr * HD) &&
+                         g53u_pre(ch, m, ch->fna[i], ch->o_hca[i], ch->o_in[i], nr) &&
+                         (c->is_full[i] ? g53u_mla(ch, m, l, i, nr, pb) : g53u_kda(ch, m, l, i, nr)) &&
+                         g53u_post(ch, m, nr) && g53u_pre(ch, m, ch->fnf[i], ch->o_hcf[i], ch->o_post[i], nr);
+                if (dense)
+                    ok = ok && g53u_mlp(ch, m, &l->dg, &l->du, &l->dd, ch->br, nr) && g53u_post(ch, m, nr) &&
+                         cc_copy(ch->lw_xs, lc * HD, ch->xs, 0, (size_t)nr * HD);
+                else
+                    ok = ok && cc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && (!gt || cc_matmul(gt, ch->nrm, 0, ch->gsc, 0, nr)) &&
+                         g53u_mlp(ch, m, &l->rg, &l->ru, &l->rd, ch->ds, nr) &&
+                         cc_copy(ch->lw_xs, lc * HD, ch->xs, 0, (size_t)nr * HD) && cc_copy(ch->lw_hp, lc * hr, ch->hp, 0, (size_t)nr * hr) &&
+                         cc_copy(ch->lw_ds, lc * D, ch->ds, 0, (size_t)nr * D);
+                if (!ok || !cc_submit(1)) goto lost;
+                const double tp = now_s();
+                if (dense) ph_dense += tp - tf; else if (c->is_full[i]) ph_mla += tp - tf; else ph_kda += tp - tf;
+                g53u_pull(ch, m, s, i, i + 1, pb, nr);   /* kvd holds this chunk's rows of the layer until the next frame */
+                if (c->is_full[i]) ch->kv_valid[i] = pb + nr;
+                if (!dense) {
+                    memcpy(ch->lw_in + lc * D, cc_ptr(ch->h2d), (size_t)nr * D * sizeof(float));
+                    if (gt) memcpy(ch->lw_sc + lc * E, cc_ptr(ch->gsc), (size_t)nr * E * sizeof(float));
+                }
+                ch->where = G53U_DEV;
+                ph_pull += now_s() - tp;
+            }
+            {
+                const double tw = now_s();
+                xtpf_wait(&g_g53_xtpf);   /* the prefetch done before the layer's routed experts */
+                ph_pf += now_s() - tw;
+            }
+            m->t_attn += now_s() - ta;
+            if (dense) continue;
+            const double t1 = now_s();   /* the routed experts once for the segment's rows */
+            g_g53_pre_scores = gt ? ch->lw_sc : NULL;
+            ffn_layer_ex(m, l, i, ch->lw_in, sn, ch->lw_out, 0);
+            g_g53_pre_scores = NULL;
+            const double dt = now_s() - t1; ch->host_ms += dt * 1e3; m->t_ffn += dt;
+            for (int c0 = s0; c0 < se; c0 += rows) {   /* each chunk's branch: shared + routed, mixed into its streams */
+                const int nr = se - c0 < rows ? se - c0 : rows;
+                const size_t lc = (size_t)(c0 - s0);
+                CcEw a = add; a.n = nr * D;
+                memcpy(cc_ptr(ch->routed), ch->lw_out + lc * D, (size_t)nr * D * sizeof(float));
+                const int ok = cc_begin() && cc_copy(ch->xs, 0, ch->lw_xs, lc * HD, (size_t)nr * HD) &&
+                               cc_copy(ch->hp, 0, ch->lw_hp, lc * hr, (size_t)nr * hr) && cc_copy(ch->ds, 0, ch->lw_ds, lc * D, (size_t)nr * D) &&
+                               cc_ew(ch->br, ch->ds, ch->routed, NULL, NULL, &a) && g53u_post(ch, m, nr) &&
+                               cc_copy(ch->lw_xs, lc * HD, ch->xs, 0, (size_t)nr * HD) && cc_submit(1);   /* routed is the next chunk's */
+                if (!ok) goto lost;
+            }
+        }
+        for (int c0 = s0; c0 < se; c0 += rows) {   /* the segment's streams after the last layer */
+            const int nr = se - c0 < rows ? se - c0 : rows;
+            if (!cc_begin() || !cc_copy(ch->xd, 0, ch->lw_xs, (size_t)(c0 - s0) * HD, (size_t)nr * HD) || !cc_submit(1)) goto lost;
+            memcpy(outs + (size_t)c0 * HD, cc_ptr(ch->xd), (size_t)nr * HD * sizeof(float));
+        }
+    }
+    if (g53p_on()) fprintf(stderr, "[glm53] prompt of %d rows layer by layer: %.2f s, attention %.2f s (the tier's prefetch %.2f s, MLA frames %.2f s, KDA frames %.2f s, dense layers' frames %.2f s, pulls %.2f s), routed experts %.2f s (disk waited %.2f s; issue %.2f, CPU share %.2f, join %.2f, sums %.2f), the rest %.2f s\n", n, now_s() - lm_t0, m->t_attn - lm_a0,
+                           ph_pf, ph_mla, ph_kda, ph_dense, ph_pull, m->t_ffn - lm_f0, m->t_disk - lm_d0,
+                           m->t_xissue - lm_xi, m->t_xcpu - lm_xc, m->t_xjoin - lm_xj, m->t_xsum - lm_xs,
+                           (now_s() - lm_t0) - (m->t_attn - lm_a0) - (m->t_ffn - lm_f0));
+    return L;
+lost:
+    xtpf_wait(&g_g53_xtpf);
+    cc_finish();
+    *lost = 1;
+    return 0;
+}
 /* every layer for n rows of `streams` (the session's positions start..), the streams after the
  * last layer back into it: L; 0 = not taken (memory refused, the streams untouched), or *lost = 1
  * (a frame failed); -1 = g_layer_halt stopped it between two layers */
@@ -589,6 +751,14 @@ static int g53u_forward_seg(GModel *m, GSession *s, G53U *ch, float *streams, in
     }
     float *outs = (float *)malloc((size_t)n * HD * sizeof(float));
     if (!outs) return 0;
+    if (n > rows && g53u_seg_env()) {   /* layer by layer in segments; -2: their memory refused, chunk by chunk below */
+        const int r = g53u_forward_lm(m, s, ch, streams, outs, n, start, rows, lost);
+        if (r != -2) {
+            if (r == L) { memcpy(streams, outs, (size_t)n * HD * sizeof(float)); ch->forwards++; }
+            free(outs);
+            return r;
+        }
+    }
     for (int c0 = 0; c0 < n; c0 += rows) {
         const int nr = n - c0 < rows ? n - c0 : rows, pb = start + c0;
         if (!cc_begin() || !g53u_push(ch, m, s, pb) || !cc_write(ch->xs, 0, streams + (size_t)c0 * HD, (size_t)nr * HD * sizeof(float)))
@@ -603,6 +773,7 @@ static int g53u_forward_seg(GModel *m, GSession *s, G53U *ch, float *streams, in
                 return -1;
             }
             const GLayer *l = &m->layer[i];
+            double tq = g53p_on() && nr == 1 ? now_s() : 0;   /* G53_PHASES: a decode row's parts */
             if (pending) {   /* the FFN branch of the layer before: shared + routed, written back */
                 CcEw add = {CC_EW_ADD, nr * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
                 ok = cc_ew(ch->br, ch->ds, ch->routed, NULL, NULL, &add) && g53u_post(ch, m, nr);
@@ -620,26 +791,39 @@ static int g53u_forward_seg(GModel *m, GSession *s, G53U *ch, float *streams, in
             }
             /* A1; while it runs, the tier loads the experts this layer will likely stream (a big
              * prompt chunk only) */
-            ok = cc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && cc_submit(0);
+            ColiCudaTensor *gt = ch->rt ? ch->rt[i] : NULL;
+            ColiCudaTensor *gt2 = gt && nr == 1 && g53la_on() && i + 1 < L ? ch->rt[i + 1] : NULL;
+            ok = cc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) &&
+                 (!gt || cc_matmul(gt, ch->nrm, 0, ch->gsc, 0, nr)) && (!gt2 || cc_matmul(gt2, ch->nrm, 0, ch->gsc2, 0, 1)) &&
+                 cc_submit(0);
             if (ok) XT(stream_prefetch)(i, nr);
             ok = ok && cc_finish();
             m->t_attn += now_s() - ta;
+            if (tq) G53P_MARK(G53P_FRAME, tq);
             if (!ok) break;
             g53u_pull(ch, m, s, pulled, i + 1, pb, nr); pulled = i + 1;
             /* A2: the shared expert, while the host computes the routed experts */
             ok = cc_begin() && g53u_mlp(ch, m, &l->rg, &l->ru, &l->rd, ch->ds, nr) && cc_submit(0);
+            if (tq) G53P_MARK(G53P_TAIL, tq);
             const double t1 = now_s();
+            g_g53_pre_scores = gt ? (const float *)cc_ptr(ch->gsc) : NULL;
+            g_g53_next_scores = gt2 ? (const float *)cc_ptr(ch->gsc2) : NULL;
             ffn_layer_ex(m, l, i, (const float *)cc_ptr(ch->h2d), nr, ch->host_routed, 0);
+            g_g53_pre_scores = g_g53_next_scores = NULL;
+            if (tq) tq = now_s();
             memcpy(cc_ptr(ch->routed), ch->host_routed, (size_t)nr * D * sizeof(float));
             const double dt = now_s() - t1; ch->host_ms += dt * 1e3; m->t_ffn += dt;
             ok = ok && cc_begin();
+            if (tq) G53P_MARK(G53P_TAIL, tq);
             pending = 1;
         }
         if (ok && pending) {
             CcEw add = {CC_EW_ADD, nr * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
             ok = cc_ew(ch->br, ch->ds, ch->routed, NULL, NULL, &add) && g53u_post(ch, m, nr);
         }
+        double te = g53p_on() && nr == 1 ? now_s() : 0;
         ok = ok && cc_copy(ch->xd, 0, ch->xs, 0, (size_t)nr * HD) && cc_submit(1);
+        if (te) G53P_MARK(G53P_FRAME, te);
         if (!ok) goto lost;
         g53u_pull(ch, m, s, pulled, L, pb, nr);
         memcpy(outs + (size_t)c0 * HD, cc_ptr(ch->xd), (size_t)nr * HD * sizeof(float));
@@ -699,7 +883,11 @@ static int g53u_forward(GModel *m, GSession *s, float *streams, int n, int start
     return done;
 }
 /* a served prompt's chunk with the chain on: its rows */
-static int g53u_prefill_rows(GModel *m) { return g53u_wanted(m) && !g_g53u_off ? g53u_rows_env() : 0; }
+static int g53u_prefill_rows(GModel *m) {   /* a segment's rows when the prompt goes layer by layer */
+    if (!g53u_wanted(m) || g_g53u_off) return 0;
+    const int r = g53u_rows_env(), sg = g53u_seg_rows(r);
+    return sg > r ? sg : r;
+}
 static void g53u_report(void) {
     G53U *ch = g_g53u;
     if (!ch || !ch->forwards) return;

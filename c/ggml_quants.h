@@ -2902,6 +2902,9 @@ static void gq_r16_unpack(int t, uint8_t *dst, const uint8_t *src, int rows, int
     if (gq_r16_base(t) < 0) return;
     const int base = gq_r16_base(t), bb = GQ_TYPES[base].bytes, nb = I / GQ_TYPES[base].blck, gb = gq_r16_group_bytes(t);
     const int64_t rb = (int64_t)nb * bb;
+    /* groups apart over the team (a routed expert's matrix back to the file's rows on its way to a
+     * device tier, on the engine's thread): each group's rows its own bytes */
+    #pragma omp parallel for schedule(static) if (rows >= 256)
     for (int g = 0; g < rows / 16; g++)
         for (int b = 0; b < nb; b++)
             for (int r = 0; r < 16; r++)
@@ -4261,6 +4264,27 @@ GQ_F8_SV gq_sv_iq2_n(const uint8_t *const *b, int sc, __m256 D, int ib, __m256 *
 }
 GQ_F8_SV gq_sv_iq2_xs(const uint8_t *const *b, __m256 D, int ib, __m256 *sv0, __m256 *sv1) { gq_sv_iq2_n(b, 66, D, ib, sv0, sv1); }
 GQ_F8_SV gq_sv_iq2_s(const uint8_t *const *b, __m256 D, int ib, __m256 *sv0, __m256 *sv1) { gq_sv_iq2_n(b, 74, D, ib, sv0, sv1); }
+/* IQ1_S: a sub-block's four groups of the grid (levels -1, 0, 1) as 8 g + delta, delta -1 or +1 by
+ * the word's top bit (gq_sb_iq1_s's values, never 0): |v| as the bytes, v's signs on x */
+GQ_SB_FN __m256i gq_ug_iq1_s(const uint8_t *b, int ib, __m256i *sg) {
+    const uint8_t *qs = b + 2 + 4 * ib; const uint32_t qh = gq_rd16(b + 34 + 2 * ib);
+    const int8_t *G = GGML_IQ1S_GRID;
+    __m256i v = _mm256_setr_epi64x(gq_ld64(G + 8 * (qs[0] | ((qh & 7) << 8))), gq_ld64(G + 8 * (qs[1] | (((qh >> 3) & 7) << 8))),
+                                   gq_ld64(G + 8 * (qs[2] | (((qh >> 6) & 7) << 8))), gq_ld64(G + 8 * (qs[3] | (((qh >> 9) & 7) << 8))));
+    v = _mm256_add_epi8(v, v); v = _mm256_add_epi8(v, v); v = _mm256_add_epi8(v, v);   /* 8 g, byte-wise */
+    v = _mm256_add_epi8(v, _mm256_set1_epi8((char)(1 - (int)((qh >> 14) & 2))));   /* no branch: the bit is a coin */
+    *sg = v;
+    return _mm256_abs_epi8(v);
+}
+/* IQ1_S's scale per 32, d (2 s + 1) / 8 as gq_ublk's product: s in bits 12-14 of the sub-block's
+ * 16-bit word (16-bit loads: the last word ends the 50-byte block) */
+GQ_F8_SV gq_sv_iq1_s(const uint8_t *const *b, __m256 D, int ib, __m256 *sv0, __m256 *sv1) {
+    const int off = 34 + 2 * ib;
+    const __m256i qh = _mm256_setr_epi32(gq_rd16(b[0] + off), gq_rd16(b[1] + off), gq_rd16(b[2] + off), gq_rd16(b[3] + off),
+                                         gq_rd16(b[4] + off), gq_rd16(b[5] + off), gq_rd16(b[6] + off), gq_rd16(b[7] + off));
+    const __m256i ls = _mm256_add_epi32(_mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(qh, 12), _mm256_set1_epi32(7)), 1), _mm256_set1_epi32(1));
+    *sv0 = *sv1 = _mm256_mul_ps(_mm256_mul_ps(D, _mm256_cvtepi32_ps(ls)), _mm256_set1_ps(0.125f));
+}
 #define GQ_F8R(NAME, BYTES, UG, SV, PER16) \
 GQ_SB_FN void NAME(GQ_F8_ARGS) { \
     GQ_F8_ZERO \
@@ -4291,6 +4315,7 @@ GQ_F8R(gq_f8_iq3_s, 110, gq_ug_iq3_s, gq_sv_iq3_s, 0)
 GQ_F8R(gq_f8_iq2_xxs, 66, gq_ug_iq2_xxs, gq_sv_iq2_xxs, 0)
 GQ_F8R(gq_f8_iq2_xs, 74, gq_ug_iq2_xs, gq_sv_iq2_xs, 1)
 GQ_F8R(gq_f8_iq2_s, 82, gq_ug_iq2_s, gq_sv_iq2_s, 1)
+GQ_F8R(gq_f8_iq1_s, 50, gq_ug_iq1_s, gq_sv_iq1_s, 0)
 #define GQ_F8_N(CALL) do { switch (n) { case 1: { const int S = 1; CALL; } break; case 2: { const int S = 2; CALL; } break; \
         case 3: { const int S = 3; CALL; } break; default: { const int S = 4; CALL; } break; } } while (0)
 #endif
@@ -4299,7 +4324,7 @@ static inline int gq_f8_ok(int t, int I) {
 #ifdef GQ_F8_ON
     if (gq_exact_mode()) return 0;
     switch (t) {
-    case GQ_IQ4_XS: case GQ_IQ2_XXS: case GQ_IQ2_XS: case GQ_IQ2_S: case GQ_IQ3_XXS: case GQ_IQ3_S:
+    case GQ_IQ4_XS: case GQ_IQ2_XXS: case GQ_IQ2_XS: case GQ_IQ2_S: case GQ_IQ3_XXS: case GQ_IQ3_S: case GQ_IQ1_S:
     case GQ_Q4_K: case GQ_Q5_K: case GQ_Q6_K: case GQ_Q3_K: return I % 256 == 0;
     case GQ_Q8_0: case GQ_IQ4_NL: case GQ_Q5_0: case GQ_Q5_1: return I % 32 == 0;
     case GQ_Q2_0: return I % 64 == 0;
@@ -4325,6 +4350,7 @@ static void gq_rows_f8(float *y, int ystride, const gq_act *a, const uint8_t *ro
             case GQ_IQ2_S: GQ_F8_N(gq_f8_iq2_s(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_IQ3_XXS: GQ_F8_N(gq_f8_iq3_xxs(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_IQ3_S: GQ_F8_N(gq_f8_iq3_s(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
+            case GQ_IQ1_S: GQ_F8_N(gq_f8_iq1_s(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_Q4_K: GQ_F8_N(gq_f8_q45_k(ys, ystride, rw, rb, xq, dx, xs, I, S, 0)); break;
             case GQ_Q5_K: GQ_F8_N(gq_f8_q45_k(ys, ystride, rw, rb, xq, dx, xs, I, S, 1)); break;
             case GQ_Q6_K: GQ_F8_N(gq_f8_q6_k(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
