@@ -1,4 +1,5 @@
 """Bounded private CPU dependency + existing independent Qwen oracle generation."""
+import argparse
 import hashlib
 import io
 import json
@@ -6,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import urllib.request
@@ -18,13 +20,20 @@ def digest(path):
 
 
 def main():
-    destination = OUT / "qwen-fixture-build.json"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--plan", type=Path, default=OUT / "qwen-fixture-plan.json")
+    parser.add_argument("--output", type=Path, default=OUT / "qwen-fixture-build.json")
+    args = parser.parse_args()
+    destination = args.output
     assert not destination.exists(), "No implicit retry/overwrite"
     repair = json.loads((OUT / "fixture-repair-results.json").read_text())
     assert repair["complete"] and repair["exit_code"] == 0
     assert repair["counts"]["pass"] > 0
     assert all(repair["counts"][s] == 0 for s in ("skip", "failure", "error", "subtest_failure"))
-    plan = json.loads((OUT / "qwen-fixture-plan.json").read_text())
+    plan = json.loads(args.plan.read_text())
+    tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    platform_tag = sysconfig.get_platform().replace("-", "_")
+    assert f"-{tag}-{tag}-{platform_tag}.whl" in plan["dependencies"]["torch"], "wheel/interpreter ABI mismatch before environment creation"
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT).decode().strip()
     private = Path(tempfile.mkdtemp(prefix="cascade-qwen-fixture-",
                                   dir=Path(os.environ["LOCALAPPDATA"]) / "Temp/opencode"))
@@ -42,7 +51,8 @@ def main():
                PIP_DISABLE_PIP_VERSION_CHECK="1", HF_HOME=str(private / "hf-cache"))
     began = time.perf_counter()
     report = {"experiment": plan["id"], "source_commit": commit,
-              "plan_sha256": digest(OUT / "qwen-fixture-plan.json"),
+              "plan_sha256": digest(args.plan),
+              "python_version": sys.version, "python_tag": tag, "platform_tag": platform_tag,
               "private_directory": str(private), "steps": [], "complete": False,
               "GPU_model_starts": 0, "installed_changes": False, "G5": "HOLD: fixture provisioning only"}
 
