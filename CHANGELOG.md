@@ -7,6 +7,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **CUDA: Qwen3.8-27B keeps its chain at a long context.** The CUDA tier kept room for the chain's KV
+  mirrors as floats, which the chain holds as float16: at the default 64K context UD-Q4_K_XL's trunk lost
+  21 matrices to the CPU on a 24 GB card and the chain stayed off, 8.6-9.5 tok/s and a 1209-token
+  prompt in 55 s. Counted at their size, the chain runs: 17.6-24.7 tok/s without drafts, the prompt in
+  1.5 s. Flint's experts get the room too (10143 of 12544 on the card instead of 9137).
+- **DFlash2: a drafter the card has no room for gives its memory back.** Its weights stayed on the card
+  after its rows were refused, and the chain's prompt chunks were left so little room that a 1209-token
+  prompt took 67 s instead of 1.5.
 - **Vulkan: a card whose budget shows memory it does not give keeps a long prompt on the GPU.** A
   V100 with Qwen3.8-27B at `--ctx 45056`: the device refused the split KV cache its budget showed free,
   the chain gave up with part of it still held, and the 21K-token prompt ran on the CPU (#3170). The
@@ -50,6 +58,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### New
 
+- **The MTP head drafts by itself for a dense model that has one.** Qwen3.8-27B's GGUFs carry their
+  checkpoint's head (inside UD-Q4_K_XL, the v3.1 file beside the others), and with `Q36_MTP` unset it
+  now drafts, three drafts a verify, where its drafts run on the device or the decode is the CPU's. The
+  head runs on the Vulkan device too now (it was the CPU's beside the Vulkan chain), when it leaves the
+  chain's KV cache room. UD-Q4_K_XL at 64K: an RTX PRO 4000 39.4-57.5 tok/s with CUDA (17.6-24.7
+  without drafts), 18.5-26.9 with Vulkan (13.6-15.9); a Ryzen 7 PRO 8700GE's CPU 5.3-7.8 (3.3-4.0). On
+  CUDA and the CPU the texts are those without drafts (on Vulkan a verify's batched rows can round a near
+  tie the other way); `Q36_MTP=0` keeps the head off. Beside a Vulkan chain the head decides at its first
+  draft and stays off where it would not leave the KV cache room at the context's length.
+- **`coli setup` offers Qwen3.8-27B and Flint from unsloth's GGUFs** (`qwen38-27b`, `qwen38-27b-iq2`,
+  `flint`, `flint-q3`). UD-IQ2_XXS fits an 8 to 12 GB card whole (46.4-71.9 tok/s with CUDA and its
+  head, 15.8-18.6 with Vulkan on 12 GB and 18.6-25.9 with its head on 16) where UD-Q4_K_XL runs at 3.3 to 6 there; a 32 GB machine without a card
+  now gets Flint UD-Q3_K_XL, about 20 tok/s on its CPU against 6 for Qwen3.6-35B-A3B.
 - **Prism ML's ternary Qwen3.8 models run on CUDA, Vulkan and the CPU.** The Ternary Bonsai `Q2_0`
   files (every weight -1, 0 or +1; Apache-2.0) store their matrices in a rotated basis
   (`prism.hadamard`), and the qwen36 engine now rotates the activations to match, on the CPU and on
