@@ -67,3 +67,7 @@ Even an empty union would not establish an actual link, CRT resolution,
 indexer/compressor numerics/cache behavior, snapshot ABI, native regression,
 model transfer, G3, recipient APIs or G5. Earlier helper integration blockers
 and all negative receipts remain. No promotion or installation.
+
+Successor [stopped INDEXER trial](V4_INDEXER_RESULTS.md) records successful
+compile/nm but a strict export-prediction mismatch. The original frozen plan
+is retained; COMPRESSOR was not admitted or compiled.

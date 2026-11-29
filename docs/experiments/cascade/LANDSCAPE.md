@@ -155,3 +155,10 @@ COMPRESSOR companion; freeze max2 compile/nm with measured-dependency admission,
 not open provider sweep. No native command yet, one measured name remains.
 No snapshot/layout rewrite or inferred empty/full-link result.
 See`V4_INDEXER_SCOPE.md`.
+
+Indexer compile/nm succeeds but frozen export prediction fails: set_count,
+like reserve, is Vulkan-only, so11 not12 actual exports. Stop before companion
+admission. Saved evidence shows six compressor needs within whitelist, no
+collision, but candidate remains unqualified; no empty/full-link claim.
+Cheapest next step is guard-corrected unused-stage plan using the existing
+sealed object/nm, never rebuilding to erase the negative. G5 HOLD.

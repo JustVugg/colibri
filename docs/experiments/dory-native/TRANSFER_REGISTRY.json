@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 21,
+        "version": 22,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1565,15 +1565,17 @@
             "V4-engine-config-summary.json",
             "V4-hybrid-state-scope.json",
             "V4-hybrid-state-summary.json",
-            "V4-indexer-scope.json"
+            "V4-indexer-scope.json",
+            "V4-indexer-closure-results.json",
+            "V4-indexer-closure-evaluation.json"
           ],
           "regression": "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
           "acceptance_status": "retained_default_off_bounded_G4_G5_pending",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Execute frozen unchanged INDEXER compile/nm; admit unchanged COMPRESSOR only if measured uncovered names are within its frozen exports. No other provider, layout/header/source edit, snapshot alias substitution, link or regression retry.",
-            "One observed project-symbol name remains; empty union is conditional only and never full-link/model/G5 credit"
+            "Use full recorded Vulkan guard to review corrected 11-export oracle, then freeze distinct unused-stage continuation reusing sealed INDEXER object/nm with no rebuild. No COMPRESSOR command or link released by read-only evaluation.",
+            "Retain failed 12-versus-11 prediction and all G5 gaps; measured six-dependency candidate union is not admitted or empty"
           ]
         }
       },
@@ -2187,6 +2189,14 @@
         "evidence": "V4-indexer-scope.json",
         "finding": "Actual live10-field/snapshot7-field private definitions differ; snapshot getter renamed. No guessed layout or merge. Freeze unchanged INDEXER then at most one measured-dependency-admitted COMPRESSOR compile/nm,80s cap, no native commands executed; empty union only predicted.",
         "G5": "HOLD"
+      },
+      {
+        "id": "CASCADE-FB-027",
+        "to": "Dory",
+        "kind": "indexer_export_prediction_hold",
+        "evidence": "V4-indexer-closure-evaluation.json",
+        "finding": "One unchanged compile/nm exits0 but export gate HOLD:11 vs predicted12, set_count is Vulkan-only alongside reserve. Raw failure preserved; COMPRESSOR not admitted/compiled. Read-only saved-symbol evaluation finds six whitelisted compressor needs, no retry or full/empty-union credit.",
+        "G5": "HOLD"
       }
     ],
     "coverage": {
@@ -2413,6 +2423,12 @@
         "wall_s": 0.015116599999601021,
         "native_commands": 0,
         "GPU_jobs": 0
+      },
+      "V4_indexer_stopped_trial": {
+        "wall_s": 2.753225400010706,
+        "compilations": 1,
+        "nm_inspections": 1,
+        "GPU_jobs": 0
       }
     },
     "live_recheck": {
@@ -2436,8 +2452,8 @@
     },
     "next_experiment": {
       "id": "CASCADE-Q36-G5-PROPOSAL",
-      "status": "INDEXER_UNCHANGED_UNIT_CONDITIONAL_COMPRESSOR_PLAN_FROZEN",
-      "minimum_test": "Execute frozen unchanged INDEXER compile/nm; admit unchanged COMPRESSOR only if measured uncovered names are within its frozen exports. No other provider, layout/header/source edit, snapshot alias substitution, link or regression retry.",
+      "status": "INDEXER_EXPORT_ORACLE_HOLD_COMPRESSOR_NOT_ADMITTED",
+      "minimum_test": "Use full recorded Vulkan guard to review corrected 11-export oracle, then freeze distinct unused-stage continuation reusing sealed INDEXER object/nm with no rebuild. No COMPRESSOR command or link released by read-only evaluation.",
       "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
@@ -4564,6 +4580,52 @@
         "automatic_retries": 0
       },
       "native_commands": 0,
+      "integrated": false,
+      "G5": "HOLD"
+    },
+    "V4_indexer_stopped_trial": {
+      "id": "CASCADE-V4-INDEXER-STOP-EVALUATION-001",
+      "evidence": [
+        "V4-indexer-closure-results.json",
+        "V4-indexer-closure-evaluation.json",
+        "V4_INDEXER_RESULTS.md"
+      ],
+      "raw_complete": false,
+      "raw_error": {
+        "type": "AssertionError",
+        "message": "Unexpected project exports: indexer"
+      },
+      "frozen_export_gate": "HOLD_RETAINED",
+      "expected_exports": 12,
+      "actual_exports": 11,
+      "missing_predicted_export": [
+        "coli_v4_indexer_set_count"
+      ],
+      "diagnosis": "Frozen source prediction excluded reserve but overlooked set_count in the same Vulkan-only block. Original flags define no COLI_VULKAN, so both exports are absent. No source repair or backend change indicated by this result.",
+      "measured_new_dependencies": [
+        "coli_v4_compressor_advance",
+        "coli_v4_compressor_bind_weights",
+        "coli_v4_compressor_create_with_options",
+        "coli_v4_compressor_destroy",
+        "coli_v4_compressor_reset",
+        "coli_v4_compressor_step"
+      ],
+      "prior_qualified_union_retained": [
+        "coli_v4_indexer_compressed_values"
+      ],
+      "candidate_partial_union_not_qualified": [
+        "coli_v4_compressor_advance",
+        "coli_v4_compressor_bind_weights",
+        "coli_v4_compressor_create_with_options",
+        "coli_v4_compressor_destroy",
+        "coli_v4_compressor_reset",
+        "coli_v4_compressor_step"
+      ],
+      "companion_admitted": false,
+      "companion_compiled": false,
+      "object_sha256": "661918c54716c700a410f011da9149714bfcc7a43ee27bfecd9b074cad4961cf",
+      "depfile_sha256": "6b79307db7bdca56561cf4d9fce207fac200f2385283c474736340efae1cef52",
+      "old_negative_waived": false,
       "integrated": false,
       "G5": "HOLD"
     }

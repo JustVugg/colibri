@@ -1,5 +1,26 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## CASCADE-FB-027: INDEXER export prediction HOLD, no companion release
+
+Frozen test executes exactly1 unchanged compile+1nm, both exit0/no timeout/
+jobs closed.2.75s executor, compiler0.80s/nm0.03s nested. Strict export oracle
+stops:11 actual vs12 expected. Public compressed-values accessor exists;
+missing expected set_count is in SAME Vulkan-only source block as reserve.
+Flags contain no Vulkan define. This is a source-prediction error, not an
+observed compile/runtime defect; raw complete=false/assertion preserved.
+
+No COMPRESSOR admission or compilation, no retry/automatic continuation.
+Read-only saved-output evaluation pins full guard,11 real exports/no collision
+and6 measured uncovered compressor calls. They fit frozen whitelist, but S1
+failed before S2, so evaluation cannot grant execution. Prior qualified union
+still one original name; candidate partial union six new dependencies, neither
+is empty/full-link success. All copied inputs/18 original objects unchanged.
+
+Next review corrected guard-aware oracle and freeze distinct unused-stage
+continuation reusing sealed INDEXER object/nm, no rebuild.0 link/native/GPU/
+integration/full-regression/waiver this turn. Existing G5 gaps retained.
+See`V4_INDEXER_RESULTS.md`.
+
 ## CASCADE-FB-026: real indexer/snapshot scope, unchanged-unit plan
 
 Actual private live indexer has10 fields; snapshot copy has7, omitting

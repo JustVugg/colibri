@@ -937,6 +937,44 @@ def main():
             "evidence": indexer_scope_path.name,
             "finding": "Actual live10-field/snapshot7-field private definitions differ; snapshot getter renamed. No guessed layout or merge. Freeze unchanged INDEXER then at most one measured-dependency-admitted COMPRESSOR compile/nm,80s cap, no native commands executed; empty union only predicted.",
             "G5": "HOLD"})
+    indexer_evaluation_path = OUT / "V4-indexer-closure-evaluation.json"
+    if indexer_evaluation_path.exists():
+        indexer_evaluation = json.loads(indexer_evaluation_path.read_text())
+        indexer_result = json.loads((OUT / "V4-indexer-closure-results.json").read_text())
+        assert not indexer_result["complete"] and not indexer_evaluation["old_negative_waived"]
+        registry["V4_indexer_stopped_trial"] = {
+            "id": indexer_evaluation["id"], "evidence": ["V4-indexer-closure-results.json",
+                indexer_evaluation_path.name, "V4_INDEXER_RESULTS.md"],
+            "raw_complete": False, "raw_error": indexer_result["error"],
+            "frozen_export_gate": indexer_evaluation["frozen_export_gate"],
+            "expected_exports": indexer_evaluation["expected_project_export_count"],
+            "actual_exports": indexer_evaluation["actual_project_export_count"],
+            "missing_predicted_export": indexer_evaluation["missing_predicted_export"],
+            "diagnosis": indexer_evaluation["diagnosis"],
+            "measured_new_dependencies": indexer_evaluation["measured_new_indexer_project_dependencies"],
+            "prior_qualified_union_retained": indexer_evaluation["prior_qualified_project_union_retained"],
+            "candidate_partial_union_not_qualified": indexer_evaluation["candidate_partial_project_union_not_qualified"],
+            "companion_admitted": False, "companion_compiled": False,
+            "object_sha256": indexer_evaluation["object_sha256"],
+            "depfile_sha256": indexer_evaluation["depfile_sha256"],
+            "old_negative_waived": False, "integrated": False, "G5": "HOLD"}
+        registry["evidence_cost"]["V4_indexer_stopped_trial"] = {
+            "wall_s": indexer_result["wall_s"], "compilations": indexer_result["compile_commands"],
+            "nm_inspections": indexer_result["nm_commands"], "GPU_jobs": 0}
+        registry["next_experiment"]["status"] = "INDEXER_EXPORT_ORACLE_HOLD_COMPRESSOR_NOT_ADMITTED"
+        registry["next_experiment"]["minimum_test"] = (
+            "Use full recorded Vulkan guard to review corrected 11-export oracle, then freeze distinct unused-stage continuation "
+            "reusing sealed INDEXER object/nm with no rebuild. No COMPRESSOR command or link released by read-only evaluation.")
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 22
+        cue["cascade"]["actual_results"].extend(["V4-indexer-closure-results.json", indexer_evaluation_path.name])
+        cue["cascade"]["next_actions"] = [registry["next_experiment"]["minimum_test"],
+            "Retain failed 12-versus-11 prediction and all G5 gaps; measured six-dependency candidate union is not admitted or empty"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-027", "to": "Dory", "kind": "indexer_export_prediction_hold",
+            "evidence": indexer_evaluation_path.name,
+            "finding": "One unchanged compile/nm exits0 but export gate HOLD:11 vs predicted12, set_count is Vulkan-only alongside reserve. Raw failure preserved; COMPRESSOR not admitted/compiled. Read-only saved-symbol evaluation finds six whitelisted compressor needs, no retry or full/empty-union credit.",
+            "G5": "HOLD"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)
