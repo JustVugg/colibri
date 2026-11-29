@@ -2103,11 +2103,14 @@ static int v41_victim(const Model *m, const LCache *cache, const char *kind, int
 }
 /* the tier's uploader done with a slot's bytes (vkt_note_ref) */
 static void slot_unpin(void *p) { __atomic_fetch_sub(&((Slot *)p)->pin, 1, __ATOMIC_RELEASE); }
-/* V41_NOTE_REF (on): the tier's note reads a cache slot's expert in place, the slot held back until it is
- * up (its staging copy had been on the engine's thread, 2 ms a token of a decode); 0: the copy */
+/* V41_NOTE_REF=1: the tier's note reads a cache slot's expert in place, the slot held back until it is up
+ * (its staging copy is on the engine's thread, 2 ms a token of a decode). Off: the tier's upload returns
+ * before the device has the bytes (the copy engine on CUDA, imported host pages on Vulkan), the slot is
+ * released then and the cache refills it under the copy: partial-dsk's cold experts streamed answered
+ * 0 to 2 of 6 tokens right on both tiers, every run another, against 6 of 6 with the copy. */
 static int note_ref_on(void) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("V41_NOTE_REF"); on = !(e && *e == '0'); }
+    if (on < 0) { const char *e = getenv("V41_NOTE_REF"); on = e && *e == '1'; }
     return on;
 }
 static Slot *expert_slot_at(Model *m, LCache *cache, const char *kind, int layer, int eid) {
