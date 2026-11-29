@@ -123,3 +123,11 @@ instead of inferring codegen from preprocessing. No Make/header/layout edits;
 private fixture never enters rule-derived inventory. Eight measured names
 remain; six hybrid and opaque indexer are separately gated, not combined
 replicates or assumed closed. See`V4_ENGINE_CONFIG_QUALIFICATION.md`.
+
+Private engine-config trial passes actual owner object comparisons and718
+CPU checks; helper exactly1 export/0 undefineds, full25 owner undefined names
+unchanged. Object union now7 (6 hybrid-state + opaque indexer), not full link.
+No Make/native integration; layer-specific blockers remain. Next rank is
+shared hybrid selector/cache/counter ownership design, with exact feature
+branches/process semantics, not copied statics or repeated accessor tests.
+See`V4_ENGINE_CONFIG_RESULTS.md`.

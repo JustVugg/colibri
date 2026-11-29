@@ -148,7 +148,9 @@ class RegistryTests(unittest.TestCase):
             self.assertFalse(retained["reviewed_integration"])
             self.assertFalse(retained["default_promoted"])
             self.assertFalse(retained["installed"])
-            expected = ("ENGINE_CONFIG_QUALIFICATION_FROZEN_EIGHT_OBSERVED_NAMES"
+            expected = ("ENGINE_CONFIG_PRIVATE_QUALIFIED_SEVEN_SYMBOLS_OPEN"
+                        if "V4_private_engine_config_qualification" in self.registry
+                        else "ENGINE_CONFIG_QUALIFICATION_FROZEN_EIGHT_OBSERVED_NAMES"
                         if "V4_engine_config_qualification_freeze" in self.registry
                         else "HEAD_CACHE_OBJECT_CLOSED_EIGHT_SYMBOLS_OPEN"
                         if "V4_head_cache_object_closure" in self.registry

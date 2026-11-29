@@ -811,6 +811,35 @@ def main():
             "evidence": engine_scope_path.name,
             "finding": "Real null-safe config pointer body and RUNTIME ownership pinned. Private unchanged-body/helper trial frozen with real owner objects and CPU pointer/non-mutation checks; headers/Make/layout unchanged. Not implemented/executed. Eight observed names remain, six hybrid plus opaque indexer separately tracked and seven-name remainder only conditional.",
             "G5": "HOLD"})
+    engine_summary_path = OUT / "V4-engine-config-summary.json"
+    if engine_summary_path.exists():
+        engine_summary = json.loads(engine_summary_path.read_text())
+        engine_result = json.loads((OUT / "V4-engine-config-qualification-results.json").read_text())
+        assert engine_result["complete"], "Do not credit an incomplete accessor trial"
+        registry["V4_private_engine_config_qualification"] = {
+            **engine_summary,
+            "evidence": ["V4-engine-config-qualification-results.json", engine_summary_path.name,
+                         "V4-engine-config-private-candidate.patch", "V4_ENGINE_CONFIG_RESULTS.md"]}
+        registry["evidence_cost"]["V4_private_engine_config_qualification"] = {
+            "executor_wall_s": engine_summary["executor_wall_s"],
+            "compilations": engine_summary["compile_commands"],
+            "preprocess_commands": engine_summary["preprocess_commands"],
+            "nm_inspections": engine_summary["nm_commands"], "helper_runs": 1,
+            "GPU_jobs": 0, "scope": engine_summary["cost_scope"]}
+        registry["next_experiment"]["status"] = "ENGINE_CONFIG_PRIVATE_QUALIFIED_SEVEN_SYMBOLS_OPEN"
+        registry["next_experiment"]["minimum_test"] = (
+            "Scope six real hybrid selector/counter symbols with one storage owner, exact cached environment semantics, auto setter and feature branches; "
+            "freeze a bounded private qualification before edits. Opaque indexer remains separate; preserve all helper integration blockers and no full-link/regression release.")
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 18
+        cue["cascade"]["actual_results"].append(engine_summary_path.name)
+        cue["cascade"]["next_actions"] = [registry["next_experiment"]["minimum_test"],
+            "Seven-name object union is not a full link, native regression, cross-model gain or G5/default/installation credit"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-023", "to": "Dory", "kind": "private_engine_config_owner_and_behavior_qualification",
+            "evidence": engine_summary_path.name,
+            "finding": "Private unchanged accessor passes actual original/candidate RUNTIME symbol ownership and all25 undefined names equality, one helper export/zero undefineds,718 CPU pointer/non-mutation checks.10.49s executor, no retries/integration/full link. Recomputed union7 names; six hybrid and opaque indexer separate.",
+            "G5": "HOLD"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

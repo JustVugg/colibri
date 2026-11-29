@@ -1,5 +1,28 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## CASCADE-FB-023: real engine-config private qualification passes
+
+Frozen unchanged-body trial completes in10.49s,3 preprocess/5 compile/3 nm/
+1 helper link+run,0 retries/continuation/GPU/full links. Actual baseline and
+candidate RUNTIME objects have equal project symbol kinds and full defined/
+undefined sets (all25 undefined names); getter ownership retained once each.
+Helper actual nm is only engine_config T, zero undefineds. Controls never
+co-linked or included in closure union.
+
+One CPU fixture passes718 original-body-reference and independent pointer/
+NULL/distinct-instance/repeated/mutated-config/full-engine non-mutation checks.
+Real header layout:engine1,646,848 bytes,heap4,940,544 (<64MiB). No engine
+open/destroy/model/backend calls. Heads/layer artifacts reused without retest;
+18 original objects and all other original native inputs unchanged.
+
+Private source-only patch published, not applied. Measured symbol union now
+7 names:6 hybrid-state and1 opaque indexer. Not full-link or regression credit.
+Layer fixture/Make oracle, scratch prerequisites and layer-resident codegen
+integration blockers remain; RUNTIME accessor proof does not close them.
+Next scope actual shared hybrid state/cache/feature ownership before another
+bounded test. Python/G3/cross-model/recipient gaps and G5 HOLD unchanged.
+See`V4_ENGINE_CONFIG_RESULTS.md`.
+
 ## CASCADE-FB-022: unchanged engine-config accessor trial frozen only
 
 Pin exact `return engine ? &engine->config : NULL;` body, real internal-header

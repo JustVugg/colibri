@@ -70,3 +70,7 @@ Prior helper fixture/scratch wiring and resident-codegen blockers are not
 repaired here. No Make integration, original failing link, full regression,
 HEAD_CACHE I/O, model/G3/performance, API/tools/cancellation/default/rollback
 or installation credit follows. Runtime/defaults stay NO_CHANGE; G5 HOLD.
+
+Successor [private engine-config results](V4_ENGINE_CONFIG_RESULTS.md) passes
+the frozen trial, including actual owner objects. The original plan remains
+immutable; working native code and all Make integration remain untouched.

@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 17,
+        "version": 18,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1561,15 +1561,16 @@
             "V4-helper-summary.json",
             "V4-remaining-partition.json",
             "V4-head-cache-closure-results.json",
-            "V4-engine-config-scope.json"
+            "V4-engine-config-scope.json",
+            "V4-engine-config-summary.json"
           ],
           "regression": "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
           "acceptance_status": "retained_default_off_bounded_G4_G5_pending",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Implement and qualify only frozen private unchanged engine-config accessor packaging: real header layout, baseline/candidate RUNTIME object ownership, one-symbol helper and CPU identity/non-mutation oracle. No Make integration or full link; six hybrid-state names and opaque indexer remain separate.",
-            "Eight observed unresolved names remain; seven-name remainder is conditional prediction only, not G5/model/default credit"
+            "Scope six real hybrid selector/counter symbols with one storage owner, exact cached environment semantics, auto setter and feature branches; freeze a bounded private qualification before edits. Opaque indexer remains separate; preserve all helper integration blockers and no full-link/regression release.",
+            "Seven-name object union is not a full link, native regression, cross-model gain or G5/default/installation credit"
           ]
         }
       },
@@ -2151,6 +2152,14 @@
         "evidence": "V4-engine-config-scope.json",
         "finding": "Real null-safe config pointer body and RUNTIME ownership pinned. Private unchanged-body/helper trial frozen with real owner objects and CPU pointer/non-mutation checks; headers/Make/layout unchanged. Not implemented/executed. Eight observed names remain, six hybrid plus opaque indexer separately tracked and seven-name remainder only conditional.",
         "G5": "HOLD"
+      },
+      {
+        "id": "CASCADE-FB-023",
+        "to": "Dory",
+        "kind": "private_engine_config_owner_and_behavior_qualification",
+        "evidence": "V4-engine-config-summary.json",
+        "finding": "Private unchanged accessor passes actual original/candidate RUNTIME symbol ownership and all25 undefined names equality, one helper export/zero undefineds,718 CPU pointer/non-mutation checks.10.49s executor, no retries/integration/full link. Recomputed union7 names; six hybrid and opaque indexer separate.",
+        "G5": "HOLD"
       }
     ],
     "coverage": {
@@ -2349,6 +2358,15 @@
         "wall_s": 0.06542050000280142,
         "native_commands": 0,
         "GPU_jobs": 0
+      },
+      "V4_private_engine_config_qualification": {
+        "executor_wall_s": 10.492333800008055,
+        "compilations": 5,
+        "preprocess_commands": 3,
+        "nm_inspections": 3,
+        "helper_runs": 1,
+        "GPU_jobs": 0,
+        "scope": "Nested command times not additive; engineering qualification, not inference performance"
       }
     },
     "live_recheck": {
@@ -2372,8 +2390,8 @@
     },
     "next_experiment": {
       "id": "CASCADE-Q36-G5-PROPOSAL",
-      "status": "ENGINE_CONFIG_QUALIFICATION_FROZEN_EIGHT_OBSERVED_NAMES",
-      "minimum_test": "Implement and qualify only frozen private unchanged engine-config accessor packaging: real header layout, baseline/candidate RUNTIME object ownership, one-symbol helper and CPU identity/non-mutation oracle. No Make integration or full link; six hybrid-state names and opaque indexer remain separate.",
+      "status": "ENGINE_CONFIG_PRIVATE_QUALIFIED_SEVEN_SYMBOLS_OPEN",
+      "minimum_test": "Scope six real hybrid selector/counter symbols with one storage owner, exact cached environment semantics, auto setter and feature branches; freeze a bounded private qualification before edits. Opaque indexer remains separate; preserve all helper integration blockers and no full-link/regression release.",
       "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
@@ -4134,6 +4152,65 @@
       "native_source_changes": 0,
       "integrated": false,
       "G5": "HOLD"
+    },
+    "V4_private_engine_config_qualification": {
+      "id": "CASCADE-V4-ENGINE-CONFIG-SUMMARY-001",
+      "result_sha256": "96e5092004eaabcb38068d61c11fe8581c5b835c2b8e88406a26adcb6d356f79",
+      "plan_sha256": "88f64f15641f248e5e235341a367b49f6d92417b1dd4956de8f770d6cf213f1c",
+      "private_patch_sha256": "dd9a41ca99de52092b98c44e13c15986136454d42189fc531a1ebbc1dec0eae5",
+      "decision": "PRIVATE_ENGINE_CONFIG_QUALIFICATION_PASS; seven original symbols remain in union, not full-link/regression/G5",
+      "owner_project_symbol_tables_equal": true,
+      "owner_all_defined_names_equal": true,
+      "owner_all_undefined_sets_equal": true,
+      "owner_undefined_count": 25,
+      "helper_nm": "coli_v4_engine_config T 0 \n",
+      "behavior": {
+        "checks": 718,
+        "matched": true,
+        "engine_bytes": 1646848,
+        "fixture_heap_bytes": 4940544,
+        "GPU_calls": 0
+      },
+      "remaining_original_symbol_union": [
+        "coli_v4_gpu_resident_first",
+        "coli_v4_hot_split_on",
+        "coli_v4_hybrid_enabled",
+        "coli_v4_indexer_compressed_values",
+        "g_v4_hyb_cpu_n",
+        "g_v4_hyb_gpu_n",
+        "g_v4_hyb_upload_n"
+      ],
+      "scope": "Private unchanged accessor with actual original/candidate RUNTIME objects and CPU identity/non-mutation oracle; no production link/engine execution or Make integration",
+      "compile_commands": 5,
+      "preprocess_commands": 3,
+      "nm_commands": 3,
+      "links": 1,
+      "native_helper_runs": 1,
+      "executor_wall_s": 10.492333800008055,
+      "cost_scope": "Nested command times not additive; engineering qualification, not inference performance",
+      "all_other_original_inputs_unchanged": true,
+      "original_objects_unchanged": true,
+      "layer_head_reused_without_rerun": true,
+      "valid_x86_64_fixture_PE": true,
+      "repository_native_source_changed": false,
+      "integrated": false,
+      "installed_changed": false,
+      "native_regression_inventory_execution_credit": 0,
+      "full_regression_retries": 0,
+      "GPU_jobs": 0,
+      "old_negatives_waived": false,
+      "remaining_integration_blockers": [
+        "layer-helper fixture/Make oracle gate",
+        "shared scratch consumer helper prerequisite",
+        "layer-resident owner-codegen qualification"
+      ],
+      "G5": "HOLD; seven original union names, native/Python/model/G3/recipient gaps remain",
+      "evidence": [
+        "V4-engine-config-qualification-results.json",
+        "V4-engine-config-summary.json",
+        "V4-engine-config-private-candidate.patch",
+        "V4_ENGINE_CONFIG_RESULTS.md"
+      ]
     }
   }
 }
