@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 23,
+        "version": 24,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1568,15 +1568,16 @@
             "V4-indexer-scope.json",
             "V4-indexer-closure-results.json",
             "V4-indexer-closure-evaluation.json",
-            "V4-indexer-continuation-summary.json"
+            "V4-indexer-continuation-summary.json",
+            "V4-exact-object-link-plan.json"
           ],
           "regression": "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
           "acceptance_status": "retained_default_off_bounded_G4_G5_pending",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Freeze exact-object matched private original-versus-provider link-only experiment, with one shared test object and no provider rebuilds. No native execution/integration or full-regression release; prior wiring/codegen/snapshot/Python/G3/recipient gaps remain.",
-            "Original export-prediction HOLD stays immutable; empty project union is not actual link/regression/model/default/G5 credit"
+            "Execute frozen exact-object matched private links: one shared test compile/nm, A original18 exact eleven-name failure then B plus six sealed providers. No provider rebuild/native execution/full regression; any drift or mismatch stops.",
+            "Actual link success remains predicted; empty object union is not runtime/integration/G5 qualification"
           ]
         }
       },
@@ -2206,6 +2207,14 @@
         "evidence": "V4-indexer-continuation-summary.json",
         "finding": "New source-derived11-export admission preserves old12-versus11 failure and reuses sealed INDEXER/nm. One COMPRESSOR compile/nm qualifies8 exports, empty recomputed project union, zero INDEXER replay.16.28s executor; no links/native/GPU/integration/full regression.",
         "G5": "HOLD"
+      },
+      {
+        "id": "CASCADE-FB-029",
+        "to": "Dory",
+        "kind": "exact_object_matched_link_freeze",
+        "evidence": "V4-exact-object-link-plan.json",
+        "finding": "Freeze only:616 inputs and24 sealed objects checked; one unchanged common test compile/nm, A original18 expected11 missing names gates B plus6 existing providers.125s total;0 provider rebuild/preprocess/native/GPU/full regression/retries. No native command or actual link result this freeze; all negative receipts retained.",
+        "G5": "HOLD"
       }
     ],
     "coverage": {
@@ -2447,6 +2456,11 @@
         "indexer_nm_reruns": 0,
         "GPU_jobs": 0,
         "scope": "Executor walls, not development/calendar time; nested command times not additive, no inference measurement"
+      },
+      "V4_exact_object_link_freeze": {
+        "wall_s": 0.4620373999932781,
+        "native_commands": 0,
+        "GPU_jobs": 0
       }
     },
     "live_recheck": {
@@ -2470,8 +2484,8 @@
     },
     "next_experiment": {
       "id": "CASCADE-Q36-G5-PROPOSAL",
-      "status": "PROJECT_SYMBOL_UNION_CLOSED_ACTUAL_LINK_UNQUALIFIED",
-      "minimum_test": "Freeze exact-object matched private original-versus-provider link-only experiment, with one shared test object and no provider rebuilds. No native execution/integration or full-regression release; prior wiring/codegen/snapshot/Python/G3/recipient gaps remain.",
+      "status": "EXACT_OBJECT_MATCHED_LINK_PLAN_FROZEN_NOT_EXECUTED",
+      "minimum_test": "Execute frozen exact-object matched private links: one shared test compile/nm, A original18 exact eleven-name failure then B plus six sealed providers. No provider rebuild/native execution/full regression; any drift or mismatch stops.",
       "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
@@ -4843,6 +4857,65 @@
         "V4-indexer-continuation-summary.json",
         "V4_INDEXER_CONTINUATION_RESULTS.md"
       ]
+    },
+    "V4_exact_object_matched_link_freeze": {
+      "id": "CASCADE-V4-EXACT-OBJECT-LINK-002",
+      "status": "FROZEN_NOT_EXECUTED",
+      "evidence": [
+        "V4-exact-object-link-plan.json",
+        "V4_EXACT_OBJECT_LINK_PLAN.md"
+      ],
+      "original_objects": [
+        "COLI_V4_UNIT_ST.o",
+        "COLI_V4_UNIT_CONFIG.o",
+        "COLI_V4_UNIT_MATH.o",
+        "COLI_V4_UNIT_ROUTE_BF16.o",
+        "COLI_V4_UNIT_SPARSE_ATTENTION.o",
+        "COLI_V4_UNIT_RESOURCE_PLAN.o",
+        "COLI_V4_UNIT_PROMPT.o",
+        "COLI_V4_UNIT_KV_CACHE.o",
+        "COLI_V4_UNIT_ATTENTION_CACHE.o",
+        "COLI_V4_UNIT_LAYER.o",
+        "COLI_V4_UNIT_EXPERT_STORE_HOT_ROWS16_TEST.o",
+        "COLI_V4_UNIT_NATIVE_QUANT_BATCH_TEST.o",
+        "COLI_V4_UNIT_EXPERT_ROWS16.o",
+        "COLI_V4_UNIT_NATIVE_QUANT.o",
+        "COLI_V4_UNIT_NATIVE_QUANT_DUAL.o",
+        "COLI_V4_UNIT_NATIVE_QUANT_ROWS16.o",
+        "COLI_V4_UNIT_GPU.o",
+        "backend_loader_dsv4.o"
+      ],
+      "provider_objects": [
+        "provider-layer.o",
+        "provider-engine.o",
+        "provider-hybrid.o",
+        "provider-head.o",
+        "provider-indexer.o",
+        "provider-compressor.o"
+      ],
+      "input_count_verified": 616,
+      "limits": {
+        "compiler_jobs": 1,
+        "test_compilations": 1,
+        "provider_rebuilds": 0,
+        "nm_commands": 1,
+        "preprocess_commands": 0,
+        "compile_timeout_s": 45,
+        "nm_timeout_s": 5,
+        "link_commands": 2,
+        "link_timeout_per_arm_s": 30,
+        "total_wall_s": 125,
+        "native_runs": 0,
+        "GPU_jobs": 0,
+        "full_regression_retries": 0,
+        "automatic_retries": 0
+      },
+      "predictions_are_measured_results": false,
+      "evidence_test_negative": "Initial118-test discovery had1 faulty worktree-versus-sealed byte-hash comparison; LF/CRLF diagnosis and test correction retained in V4_EXACT_OBJECT_LINK_PLAN.md. Plan/exact-byte admission unchanged.",
+      "native_commands_this_freeze": 0,
+      "integrated": false,
+      "old_negative_waived": false,
+      "G5": "HOLD"
     }
   }
 }

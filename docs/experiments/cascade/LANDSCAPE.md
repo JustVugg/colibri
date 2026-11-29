@@ -170,3 +170,9 @@ actual link and CRT/OpenMP resolution unproven. Cheapest next discriminator
 is a frozen exact-object A-original/B-provider link-only experiment using one
 shared test object, not provider rebuilds or full regression. No native
 integration/model gain/G5 promotion follows.
+
+Exact-object matched link plan now frozen:616 original inputs checked,18
+original+6 provider objects sealed, one shared test source compile/nm and at
+most2 links/125s. A exact expected11-name failure gates B; no provider rebuild,
+native run or full-regression. Both actual link outcomes still predictions.
+Original negatives, integration blockers and G5 HOLD retained.

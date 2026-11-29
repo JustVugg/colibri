@@ -1,5 +1,26 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## CASCADE-FB-029: exact-object matched private links frozen only
+
+Replace broad old frontier with sealed18 original+6 qualified providers.
+Freeze validates616 original input seals/all24 objects, provider provenance,
+saved nm/depfiles, compiler/cc1/collect2/ld/nm and selected runtime archives.
+No provider rebuild/reference/owner/fixture control object is admitted.
+
+One common unchanged test source compile under original FINAL-HOST flags,
+one nm admission, then A original18 expected exact11 distinct missing project
+names/no timeout. Only expected A failure allows B with6 providers added,
+otherwise identical common object/flags/libraries/environment and output path
+different. B exit0/valid x86-64 PE is prediction, never runtime execution.
+
+Max1 compile45s+1nm5s+2links30s each,125s total serial.0 preprocess/provider
+rebuild/native/GPU/full-regression/retries. Any identity/symbol/collision or A
+mismatch stops with raw receipt, no oracle change/alternate library/provider.
+This step0 native commands; actual links remain unmeasured. Prior export
+prediction failure immutable, empty symbol union not actual-link/G5 credit.
+All helper integration/snapshot/native/Python/G3/model/recipient gaps retained.
+See`V4_EXACT_OBJECT_LINK_PLAN.md`.
+
 ## CASCADE-FB-028: guard-corrected unused COMPRESSOR stage closes project union
 
 Distinct `CASCADE-V4-INDEXER-CONTINUE-002` freezes source-derived11 exports

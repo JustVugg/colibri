@@ -23,6 +23,7 @@ Bounded transfer proposal on `feat/colibri-optimisation-cascade`, based on
 - [Real indexer layout/alias scope](V4_INDEXER_SCOPE.md): live10-field vs snapshot7-field definitions differ; alias is not missing public symbol. Unchanged INDEXER/conditional COMPRESSOR object-only probe frozen (max2 compile/nm), not executed; no guessed layout or empty-union claim.
 - [INDEXER stopped result](V4_INDEXER_RESULTS.md): compile/nm exit0 but11 exports vs frozen12; set_count is also Vulkan-only. Raw prediction HOLD retained, COMPRESSOR not admitted, no retry or empty-union credit. Read-only evaluation preserves object and measured six-provider boundary.
 - [Guard-corrected unused-stage continuation](V4_INDEXER_CONTINUATION_RESULTS.md): original failure preserved; saved INDEXER reused without compile/nm replay, one COMPRESSOR compile/nm passes and closes project-symbol union. No actual link/native run/integration or G5 credit.
+- [Exact-object matched private link plan](V4_EXACT_OBJECT_LINK_PLAN.md): 18 original+6 sealed providers, one shared test object, A expected failure gates B; max2 links/125s, no provider rebuild/native execution. Frozen only; actual links unmeasured.
 - [Measured Qwen native-serving result](SERVING_RESULTS.md): four exact-output G2 pairs after explicit user approval; not G3–G5, integration or deployment.
 - [Held-out confirmation and candidate-on profile](HELDOUT_RESULTS.md): 263-token/seed73 confirmation; 2083-token block cancelled at fixed capacity. Partial G3 scope only.
 - [Results and limitations](RESULTS.md)

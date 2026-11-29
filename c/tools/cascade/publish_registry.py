@@ -1004,6 +1004,36 @@ def main():
             "evidence": indexer_continuation_summary_path.name,
             "finding": "New source-derived11-export admission preserves old12-versus11 failure and reuses sealed INDEXER/nm. One COMPRESSOR compile/nm qualifies8 exports, empty recomputed project union, zero INDEXER replay.16.28s executor; no links/native/GPU/integration/full regression.",
             "G5": "HOLD"})
+    exact_link_path = OUT / "V4-exact-object-link-plan.json"
+    if exact_link_path.exists():
+        exact_link = json.loads(exact_link_path.read_text())
+        registry["V4_exact_object_matched_link_freeze"] = {
+            "id": exact_link["id"], "status": exact_link["status"],
+            "evidence": [exact_link_path.name, "V4_EXACT_OBJECT_LINK_PLAN.md"],
+            "original_objects": exact_link["original_objects"],
+            "provider_objects": exact_link["provider_objects"],
+            "input_count_verified": exact_link["input_count_verified"],
+            "limits": exact_link["limits"],
+            "predictions_are_measured_results": False,
+            "evidence_test_negative": "Initial118-test discovery had1 faulty worktree-versus-sealed byte-hash comparison; LF/CRLF diagnosis and test correction retained in V4_EXACT_OBJECT_LINK_PLAN.md. Plan/exact-byte admission unchanged.",
+            "native_commands_this_freeze": 0, "integrated": False,
+            "old_negative_waived": False, "G5": "HOLD"}
+        registry["evidence_cost"]["V4_exact_object_link_freeze"] = {
+            "wall_s": exact_link["freeze_wall_s"], "native_commands": 0, "GPU_jobs": 0}
+        registry["next_experiment"]["status"] = "EXACT_OBJECT_MATCHED_LINK_PLAN_FROZEN_NOT_EXECUTED"
+        registry["next_experiment"]["minimum_test"] = (
+            "Execute frozen exact-object matched private links: one shared test compile/nm, A original18 exact eleven-name failure "
+            "then B plus six sealed providers. No provider rebuild/native execution/full regression; any drift or mismatch stops.")
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 24
+        cue["cascade"]["actual_results"].append(exact_link_path.name)
+        cue["cascade"]["next_actions"] = [registry["next_experiment"]["minimum_test"],
+            "Actual link success remains predicted; empty object union is not runtime/integration/G5 qualification"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-029", "to": "Dory", "kind": "exact_object_matched_link_freeze",
+            "evidence": exact_link_path.name,
+            "finding": "Freeze only:616 inputs and24 sealed objects checked; one unchanged common test compile/nm, A original18 expected11 missing names gates B plus6 existing providers.125s total;0 provider rebuild/preprocess/native/GPU/full regression/retries. No native command or actual link result this freeze; all negative receipts retained.",
+            "G5": "HOLD"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

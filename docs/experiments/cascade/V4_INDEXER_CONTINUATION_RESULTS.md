@@ -69,3 +69,6 @@ Evidence: `V4-indexer-continuation-plan.json`,
 `V4-indexer-continuation-results.json`,
 `V4-indexer-continuation-summary.json`, original negative/evaluation and
 `test_v4_indexer_continuation.py`. **G5 HOLD.**
+
+Successor [exact-object matched link plan](V4_EXACT_OBJECT_LINK_PLAN.md)
+freezes this smallest discriminator without executing either link.
