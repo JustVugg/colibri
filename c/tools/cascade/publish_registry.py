@@ -749,6 +749,37 @@ def main():
             "evidence": partition_path.name,
             "finding": "Helper proof retained but integration HOLD: reference fixture lacks normal Make gate; scratch consumer does not build newly shared helper. Nine names partition6 hybrid/1 head/1 indexer/1 engine. Unchanged HEAD_CACHE/ST object closure is lowest-cost next test, frozen one compile/nm only, not executed.",
             "G5": "HOLD"})
+    head_result_path = OUT / "V4-head-cache-closure-results.json"
+    if head_result_path.exists():
+        head_result = json.loads(head_result_path.read_text())
+        assert head_result["complete"], "Evaluate stopped head receipt before publishing a closed frontier"
+        registry["V4_head_cache_object_closure"] = {
+            "id": head_result["id"], "evidence": [head_result_path.name, "V4_HEAD_CACHE_RESULTS.md"],
+            "complete": head_result["complete"], "decision": head_result.get("decision"),
+            "project_definitions": head_result.get("project_definitions"),
+            "project_undefined": head_result.get("project_undefined"),
+            "sealed_providers": head_result.get("project_undefined_sealed_providers"),
+            "remaining_original_unresolved_symbol_union": head_result.get("recomputed_original_unresolved_after_object_union"),
+            "object_sha256": head_result.get("object_sha256"), "depfile_sha256": head_result.get("depfile_sha256"),
+            "scope": head_result.get("scope"), "native_regression_execution_credit": 0,
+            "links": 0, "native_runs": 0, "integrated": False, "G5": "HOLD"}
+        registry["evidence_cost"]["V4_head_cache_object_closure"] = {
+            "wall_s": head_result["wall_s"], "compilations": head_result["compile_commands"],
+            "nm_inspections": head_result["nm_commands"], "GPU_jobs": 0}
+        registry["next_experiment"]["status"] = "HEAD_CACHE_OBJECT_CLOSED_EIGHT_SYMBOLS_OPEN"
+        registry["next_experiment"]["minimum_test"] = (
+            "Scope the null-safe engine-config accessor split with unchanged-body/ownership proof before another bounded test; "
+            "track six hybrid-state names and opaque indexer separately, preserve new head object seals. Helper integration blockers and G5/recipient HOLD remain.")
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 16
+        cue["cascade"]["actual_results"].append(head_result_path.name)
+        cue["cascade"]["next_actions"] = [registry["next_experiment"]["minimum_test"],
+            "Object-symbol closure is not an actual link, head-cache I/O/lifecycle, native regression or model gain"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-021", "to": "Dory", "kind": "unchanged_head_cache_object_closure",
+            "evidence": head_result_path.name,
+            "finding": "One unchanged-source compile and one nm pass:5 project exports,3 project undefined names supplied by sealed ST, no export collisions. Recomputed union leaves8 original names;0 links/native runs/integration/full-regression retry. Prior negatives and helper wiring/codegen blockers remain.",
+            "G5": "HOLD"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

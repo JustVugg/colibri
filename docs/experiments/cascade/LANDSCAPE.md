@@ -107,3 +107,11 @@ next discriminator is unchanged HEAD_CACHE object closure: recorded ST supplies
 all3 direct project calls, no predicted export collision. One compile+nm/45s
 plan frozen only; no full link or I/O proof. Helper accessor re-testing ranks
 below this decision-changing unchanged-unit test.
+
+HEAD_CACHE object hypothesis confirmed by one unchanged-source compile/nm:
+five project exports, three project dependencies already supplied by ST,
+no collisions. Recomputed union now eight original names; no full link or
+I/O/regression proof. Preserve the new object instead of recompiling by habit.
+Next low-cost source design is the engine-config pointer accessor, with
+six hybrid state names and opaque indexer separately gated. Runtime/default
+NO_CHANGE, helper integration blockers and G5 HOLD remain.

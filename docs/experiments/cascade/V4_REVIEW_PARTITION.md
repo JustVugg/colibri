@@ -71,3 +71,7 @@ This cannot qualify head-cache I/O/lifecycle behavior, native regression,
 other-model transfer, G3 or actual-recipient APIs/tools/cancellation/default/
 rollback. G5 remains HOLD. Prior negative receipts and private helper proof
 are preserved unchanged.
+
+Successor: [unchanged HEAD_CACHE result](V4_HEAD_CACHE_RESULTS.md) confirms the
+predicted object closure with one compile/one nm. The recomputed union leaves
+eight original names; no actual link, I/O test or integration occurred.

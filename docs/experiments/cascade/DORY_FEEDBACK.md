@@ -1,5 +1,26 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## CASCADE-FB-021: unchanged HEAD_CACHE object closes against sealed ST
+
+Frozen one-compile/one-nm test passes unchanged-source private copy.
+616 input seals/18 retained objects/5 helper artifacts checked. Compile
+exit0/no timeout1.03s;nm exit0/no timeout0.03s;executor wall4.37s total.
+Actual5 strong project exports and exactly3 project undefined names:
+st_find/st_read_at/st_tensor_shard all supplied by sealed ST; no project
+collision with retained/helper symbols. Object+depfile sealed for future
+identity-matched reuse; copied source and original objects unchanged.
+
+Measured symbol-union recomputation leaves8 original names (6 hybrid,
+1 indexer,1 engine config), NOT an executed link success. Library unresolveds
+retained as not link-verified.0 links/native runs/GPU/full-regression retries,
+0 native-regression inventory execution credit, no I/O/lifecycle claim.
+
+Next scope engine-config accessor ownership/body qualification while retaining
+hybrid static-state/indexer-private-layout boundaries. Helper fixture/scratch
+wiring and resident-codegen integration blockers stay open. All earlier
+negatives, partialG3/model uncertainty/Python/recipient G5 HOLD retained.
+See`V4_HEAD_CACHE_RESULTS.md`.
+
 ## CASCADE-FB-020: review holds integration; nine dependencies partitioned
 
 Private helper proof remains valid in its stated scope, not integration-ready:
