@@ -382,7 +382,8 @@ class OmpThreadsForEveryEngineTest(unittest.TestCase):
                                      temp=None, cap=None)
 
     def test_other_engines_get_physical_cores(self):
-        with mock.patch("resource_plan.physical_cpu_count", return_value=6), \
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch("resource_plan.physical_cpu_count", return_value=6), \
              mock.patch("resource_plan.performance_core_count", return_value=None), \
              mock.patch("resource_plan.cgroup_cpu_quota", return_value=None), \
              mock.patch("resource_plan.allowed_cpu_count", return_value=None):
