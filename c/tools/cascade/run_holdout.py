@@ -25,6 +25,8 @@ def compare(a, b):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--phase", choices=("screen", "profile"), required=True)
+    p.add_argument("--completed-only", action="store_true",
+                   help="Explicitly apply the documented partial-block continuation, never retry a failed block")
     args = p.parse_args()
     plan_raw = (OUT / "heldout-plan.json").read_bytes()
     plan = json.loads(plan_raw)
@@ -66,7 +68,15 @@ def main():
     prior = None
     if args.phase == "profile":
         prior = json.loads((OUT / "heldout-screen.json").read_text())
-        assert prior["complete"] and not prior.get("error")
+        if args.completed_only:
+            continuation = json.loads((OUT / "heldout-continuation.json").read_text())
+            assert continuation["parent_experiment"] == plan["id"]
+            assert not continuation["retry_failed_block"]
+            assert "CONTEXT_EXCEEDED" in prior["error"]["message"]
+            assert len(prior["pairs"]) == 2
+            report["continuation"] = continuation
+        else:
+            assert prior["complete"] and not prior.get("error")
         assert prior["plan_sha256"] == report["plan_sha256"]
         prior_wall = prior["total_wall_s"]
     deadline = campaign_start + plan["budget"]["maximum_total_wall_s"] - prior_wall
@@ -76,6 +86,8 @@ def main():
     else:
         cells = []
         for block in plan["workload_blocks"]:
+            if args.completed_only and block["id"] not in continuation["eligible_profile_blocks"]:
+                continue
             pairs = [pair for pair in prior["pairs"] if pair["block"] == block["id"]]
             assert len(pairs) == 2
             if all(pair["request_rate_change_pct"] > 0 for pair in pairs):

@@ -44,6 +44,18 @@ class HoldoutTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "output_sha256"):
             compare(a, b)
 
+    def test_capacity_failure_is_preserved_not_retried(self):
+        screen = json.loads((OUT / "heldout-screen.json").read_text())
+        continuation = json.loads((OUT / "heldout-continuation.json").read_text())
+        self.assertFalse(screen["complete"])
+        self.assertIn("CONTEXT_EXCEEDED prompt_tokens=2083", screen["error"]["message"])
+        self.assertEqual(len(screen["pairs"]), 2)
+        self.assertEqual(continuation["eligible_profile_blocks"], ["heldout_mid"])
+        self.assertEqual(continuation["cancelled_blocks"], ["heldout_long"])
+        self.assertFalse(continuation["retry_failed_block"])
+        self.assertEqual(continuation["additional_starts_maximum"], 1)
+        self.assertEqual(screen["runs"][-1]["requests"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
