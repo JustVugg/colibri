@@ -33,7 +33,8 @@ class RegistryTests(unittest.TestCase):
     def test_no_false_model_promotion(self):
         self.assertFalse(self.results["promoted"])
         if "native_transfer_trials" in self.registry:
-            self.assertEqual(self.registry["coverage"]["full_model_runs"], 15 if "held_out_trials" in self.registry else 10)
+            expected = 19 if "retained_implementation" in self.registry else 15 if "held_out_trials" in self.registry else 10
+            self.assertEqual(self.registry["coverage"]["full_model_runs"], expected)
         else:
             self.assertEqual(self.registry["coverage"]["full_model_runs"], 0)
         self.assertIsNone(self.registry["coverage"]["overall_model_gain"])
@@ -142,7 +143,14 @@ class RegistryTests(unittest.TestCase):
         self.assertFalse(trial["production_accepted"])
         self.assertIn("Partial", self.registry["procedure"]["gate_status"]["G3"])
         self.assertEqual(self.registry["coverage"]["held_out_successful_processes"], 5)
-        self.assertEqual(self.registry["next_experiment"]["status"], "NEXT_SOURCE_QUALIFICATION_NOT_EXECUTED")
+        if "retained_implementation" in self.registry:
+            retained = self.registry["retained_implementation"]
+            self.assertFalse(retained["reviewed_integration"])
+            self.assertFalse(retained["default_promoted"])
+            self.assertFalse(retained["installed"])
+            self.assertEqual(self.registry["next_experiment"]["status"], "CONFIGURED_REGRESSION_SCOPE_NEXT_NOT_EXECUTED")
+        else:
+            self.assertEqual(self.registry["next_experiment"]["status"], "NEXT_SOURCE_QUALIFICATION_NOT_EXECUTED")
 
 
 if __name__ == "__main__":

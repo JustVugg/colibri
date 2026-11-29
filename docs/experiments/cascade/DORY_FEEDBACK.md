@@ -1,5 +1,32 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## Retained-source update: CASCADE-Q36-G4-001
+
+`dd513f20` retains the measured sorter default-off in the integration-base
+shared `c/qwen36_sample.h`, preserving upstream's existing logit dump and all
+equations/RNG/tie order. Standard includes moved only to the header's include
+section; normalized whole-header equivalence to the measured prototype passes.
+Environment registry/docs and self-contained C/Python regression hooks are added.
+
+Actual retained-header CPU gates pass1612/1612 draws and609 rank/RNG checks
+in each of unset/1/other modes. A newly compiled **uninstrumented** native host
+is pinned in `retained-build.json`; it uses the identical reference CUDA DLL.
+Four radix × prefix corners match the prototype outputs/counts/stops. Native
+environment dumps verify actual default/explicit0/1 forwarding; prefix-on
+reaches263-position snapshot reuse, prefix-off does not. No model RNG-state
+probe or full-vector forward-state comparison is implied.
+
+Single-cell-per-corner request-rate contrasts: +120.35% prefix-off and
++149.40% prefix-on; latency savings0.6465/0.6674s. This saturated design has no
+noise estimate: reciprocal throughput changes do not prove an algorithmic
+synergy, and these are not pooled with older pairs.
+
+`RETAINED_RESULTS.md` records the bounded G4 scope and remaining G5/API/tools/
+cancel/review gaps. Source build/CPU gates68.94s; native four-start campaign
+31.75s. Installed reference/config/tokenizer/full-weight hashes still match.
+Selectively review the shared-source/test commit; do not bulk-merge Cascade
+history into Dory or overwrite parallel code. No default promotion or install.
+
 ## Held-out update: CASCADE-Q36-G3-001
 
 New263-token prompt/seed73 confirms +122.15/+123.08% native request-rate gain

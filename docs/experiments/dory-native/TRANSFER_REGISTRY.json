@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 3,
+        "version": 4,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1546,16 +1546,18 @@
             "serving-summary.json",
             "heldout-screen.json",
             "heldout-profile.json",
-            "heldout-summary.json"
+            "heldout-summary.json",
+            "retained-build.json",
+            "retained-native.json",
+            "retained-summary.json"
           ],
-          "regression": "Paired outputs/tokens/counts/stops/RNG calls agree; no API/tool/cancel/full-suite G5",
+          "regression": "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
-          "acceptance_status": "partial_held_out_confirmation_not_production_accepted",
+          "acceptance_status": "retained_default_off_bounded_G4_G5_pending",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Retain exact default-off helper in shared source; test actual retained build before G4/G5",
-            "Use native tokenizer-only budget checks before future GPU startup",
-            "Do not spend a device-sampler rewrite without isolating residual transfer/sync costs"
+            "Freeze configured G5 scope, mandatory fixtures and API/tools/cancel/default/rollback audits",
+            "Keep default off and installed reference untouched until reviewed integration"
           ]
         }
       },
@@ -1772,7 +1774,7 @@
       "Q36": {
         "M01": "conditional_exact_float_Q5_Q6",
         "M02": "conditional_exact_float_Q5_Q6",
-        "M03": "synthetic_qualified_not_model_qualified",
+        "M03": "shared default-off source; Qwen3.5-9B retained path checked, other recipients unqualified",
         "M04": "already_present",
         "M05": "arithmetic_mismatch"
       },
@@ -1795,7 +1797,7 @@
       },
       "Qwen3.5-9B-Q6_K": {
         "engine": "qwen36",
-        "M03": "G2 plus263-token seed73 confirmation, candidate-on sampler/request16.06%; not whole-family or G4/G5"
+        "M03": "bounded retained-header CPU and native CUDA/prefix G4 checked; G5 pending"
       }
     },
     "dependency_edges": [
@@ -1977,18 +1979,36 @@
         ],
         "effort_saved": null,
         "decision": "Reuse registered JSON native tokenizer for preflight; no fake elapsed-hours saving"
+      },
+      {
+        "id": "CASCADE-FB-008",
+        "to": "Dory",
+        "kind": "retained_shared_source_and_interaction",
+        "finding": "Measured helper retained on integration-base branch without prototype profiling wrapper; original logit-dump/equations preserved. Default absent/0 stays qsort; exact1 opt-in. Four native prefix x radix corners match prototype outputs/counts/stops.",
+        "evidence": "retained-summary.json",
+        "source_commit": "dd513f205872908436e8fc001652ec0d47bc61d0",
+        "limits": [
+          "one model, hardware, seed/context and full-sort regime",
+          "retained backend binary source revision remains unknown",
+          "no full-vector forward-state or model RNG-state dump",
+          "GPU memory is sampled device-wide including desktop; process peak RSS does not isolate scratch",
+          "full API/tool/cancel/configured G5 and reviewed integration remain pending"
+        ],
+        "next": "Selectively review shared source/test commit; do not overwrite Dory branch or infer G5/default promotion"
       }
     ],
     "coverage": {
       "synthetic_cases": 18,
       "oracle_runs": 3,
-      "full_model_runs": 15,
-      "production_changes": 0,
+      "full_model_runs": 19,
+      "production_changes": 2,
       "overall_model_gain": null,
       "experimental_effort_saved": null,
       "efficiency": "Bounded one mechanism and two vocabulary sizes; avoided unsupported Inkling/Q38 sweeps, no time saving quantified",
-      "full_model_run_scope": "15 successful native serving processes across G2/partial held-out confirmation, one recipient; not G5",
-      "held_out_successful_processes": 5
+      "full_model_run_scope": "19 successful native processes across prototype/partial held-out/retained paths; one recipient, not G5",
+      "held_out_successful_processes": 5,
+      "production_change_scope": "Two runtime source files on isolated branch, default off; build/test/docs also updated. No installed changes.",
+      "retained_path_model_starts": 4
     },
     "open_risks": [
       "model prefill/decode tokens/s",
@@ -2021,12 +2041,12 @@
         "G1": "Serving-config sampler oracle pass; paired actual token/output/RNG-call equality, not full-vector forward-state qualification",
         "G2": "Four same-build native full-sort serving pairs, positive effects in both histories; limited ambient-desktop screen, not exclusive-device qualification",
         "G3": "Partial:263 native tokens/new prompt/seed73 confirmed;2083-token block rejected at cap2048 without retry; other models/precision/depth unqualified",
-        "G4": "not run: retained shared production implementation remains next",
-        "G5": "not run"
+        "G4": "bounded retained sampler/default/CUDA/prompt-snapshot integration passed; actual default/explicit-off/on and four-corner prefix paths reached",
+        "G5": "pending full configured regression/API/tools/cancellation/artifact/rollback scope"
       },
       "assurance_streak_credits": 0,
       "canonical_compliance": "not claimed",
-      "NO_CHANGE": "Production incumbent retained; promising G2 candidate advances to held-out G3 before shared-code integration",
+      "NO_CHANGE": "Installed incumbent retained; shared branch code default off. Source qualified only for bounded G4 scope, no reviewed merge.",
       "minimal_fix": "test-only sort substitution, preserving upstream compat/dump",
       "alternative": "device sampling deferred: RNG/arithmetic/ABI cost exceeds this pilot",
       "affected_fraction": null,
@@ -2075,7 +2095,12 @@
         "profile_wall_s": 7.481686500002979,
         "postprocessing_and_preservation_wall_s": null
       },
-      "native_total_starts_including_setup_and_capacity_rejects": 17
+      "native_total_starts_including_setup_and_capacity_rejects": 21,
+      "retained_source_and_native": {
+        "source_build_CPU_gate_wall_s": 68.94415340000705,
+        "native_wall_s": 31.745178799988935,
+        "model_starts": 4
+      }
     },
     "live_recheck": {
       "dory_head": "6e39487b9ff9c7c5b811b4298b944c81955da520",
@@ -2094,19 +2119,22 @@
       "state": "draft; human review pending",
       "feedback": "docs/experiments/cascade/DORY_FEEDBACK.md",
       "dory_issue_delivery": "Attempt failed: g-damilano/colibri has issues disabled. Feedback is published on the Cascade branch and PR, not acknowledged by Dory.",
-      "integration": "G2 plus partial held-out/reprofile evidence on isolated branch; no reviewed merge, G4/G5 or installation"
+      "integration": "Shared default-off source retained and bounded G4 qualified on isolated branch; full G5/review/merge/installation remain pending"
     },
     "next_experiment": {
-      "id": "CASCADE-Q36-G4-PROPOSAL",
-      "status": "NEXT_SOURCE_QUALIFICATION_NOT_EXECUTED",
-      "minimum_test": "Retain measured guarded radix helper default-off in shared qwen36_sample.h; exact-config rank/RNG tests, then retained-path native correctness/API/cancel and configured regression before integration",
-      "owner": "Cascade proposal, parent shared-code integration; user standing autonomous-development authority",
+      "id": "CASCADE-Q36-G5-PROPOSAL",
+      "status": "CONFIGURED_REGRESSION_SCOPE_NEXT_NOT_EXECUTED",
+      "minimum_test": "Frozen private retained-source build, mandatory sampler/rank and Qwen fixtures, configured regression/API/tools/cancel/default/rollback scope; preserve skips and baseline failures",
+      "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
       "production_accepted": false,
       "risks": [
-        "backend binary source revision unknown",
-        "full-vector/API/lifecycle/configured G5 still missing"
+        "one model, hardware, seed/context and full-sort regime",
+        "retained backend binary source revision remains unknown",
+        "no full-vector forward-state or model RNG-state dump",
+        "GPU memory is sampled device-wide including desktop; process peak RSS does not isolate scratch",
+        "full API/tool/cancel/configured G5 and reviewed integration remain pending"
       ],
       "pr": "https://github.com/JustVugg/colibri/pull/3161"
     },
@@ -2395,6 +2423,67 @@
         "gpu_jobs_for_qualification": 0,
         "measured_experiment_hours_saved": null
       }
+    },
+    "retained_implementation": {
+      "id": "CASCADE-Q36-G4-001",
+      "source_commit": "dd513f205872908436e8fc001652ec0d47bc61d0",
+      "source_paths": [
+        "c/qwen36_sample.h",
+        "c/coli_env.h"
+      ],
+      "test_build_paths": [
+        "c/Makefile",
+        "c/tests/test_qwen36_sample_radix.c",
+        "c/tests/test_qwen36_sample_radix.py"
+      ],
+      "default": "off; only exact startup string1 enables",
+      "normal_host_no_prototype_wrapper": true,
+      "artifacts": {
+        "coli_cuda.dll": {
+          "bytes": 118558208,
+          "sha256": "e73e6c5aa2d6d5ef6486265b3db6582676b893017937f5e0cd5aaed9f8420cf6"
+        },
+        "cudart64_12.dll": {
+          "bytes": 573952,
+          "sha256": "c2c9a9c22a9bcba90e261825968836787b331038047a26770cffb7a583c28344"
+        },
+        "retained.exe": {
+          "bytes": 3219300,
+          "sha256": "2bee10f4fdcb37ede2ccc8038b2df695e4c1c6be60e411b8a1b888666d1da8f1"
+        }
+      },
+      "backend_provenance": {
+        "kind": "retained installed reference binary, copied read-only to private staging",
+        "fresh_build_failure": "CUDA13 toolkit missing cuda_profiler_api.h; no kernel patch or new toolkit download",
+        "source_revision_of_binary": null,
+        "source_revision_note": "Unknown binary build revision; do not label it a fresh integration-base CUDA build",
+        "same_backend_all_arms": true,
+        "copied_files": [
+          "coli_cuda.dll",
+          "cudart64_12.dll"
+        ]
+      },
+      "G4": "bounded retained sampler/default/CUDA/prompt-snapshot integration passed",
+      "G5": "pending full configured regression/API/tools/cancellation/artifact/rollback scope",
+      "limits": [
+        "one model, hardware, seed/context and full-sort regime",
+        "retained backend binary source revision remains unknown",
+        "no full-vector forward-state or model RNG-state dump",
+        "GPU memory is sampled device-wide including desktop; process peak RSS does not isolate scratch",
+        "full API/tool/cancel/configured G5 and reviewed integration remain pending"
+      ],
+      "evidence": [
+        "retained-plan.json",
+        "retained-build.json",
+        "retained-native.json",
+        "retained-summary.json",
+        "retained-runtime-audit.json",
+        "retained-preservation.json"
+      ],
+      "production_source_on_branch": true,
+      "reviewed_integration": false,
+      "default_promoted": false,
+      "installed": false
     }
   }
 }

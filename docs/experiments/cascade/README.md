@@ -3,6 +3,7 @@
 Bounded transfer proposal on `feat/colibri-optimisation-cascade`, based on
 `upstream/dev` `ab98f29f`, not on unmerged Dory code.
 
+- [Retained shared sampler and bounded G4 results](RETAINED_RESULTS.md): measured mechanism now in `c/qwen36_sample.h`, default-off, with self-contained rank/RNG tests and a normal native host. Full G5/review/installation remain pending.
 - [Measured Qwen native-serving result](SERVING_RESULTS.md): four exact-output G2 pairs after explicit user approval; not G3–G5, integration or deployment.
 - [Held-out confirmation and candidate-on profile](HELDOUT_RESULTS.md): 263-token/seed73 confirmation; 2083-token block cancelled at fixed capacity. Partial G3 scope only.
 - [Results and limitations](RESULTS.md)
@@ -79,7 +80,7 @@ ledger. It cleans up only its owned engine. `audit_serving_logs.py` verifies
 preserved private stderr identities and full-chain activation without publishing
 machine paths. `serving-preservation.json` verifies post-run original full-weight,
 configuration/tokenizer and installed-reference hashes. No installed change.
-The bounded native gains are model/regime/hardware-specific; no whole-G3/G4/G5,
+The bounded native gains are model/regime/hardware-specific; no whole-G3 or full-G5,
 canonical CALR/AST compliance, 10/10/5 streak, deployment, aggregate model gain
 or global convergence is claimed.
 
@@ -122,4 +123,40 @@ unresolved historical external-source locator. Preserve those failures.
 Review this isolated PR; parent can selectively apply the additive registry
 section and test-only tools. Do not merge upstream history into Dory merely
 to copy evidence. Rollback is reverting isolated Cascade commits; no runtime
-rollback is needed because no runtime was changed.
+rollback is needed for the installed system because no installed runtime was changed.
+
+## Shared source retained, default off
+
+Source commit `dd513f20` retains the measured guarded sorter in
+`c/qwen36_sample.h`. It keeps `coli_logit_dump`, probabilities, FP64 sums/CDF,
+ties and RNG behavior intact. Only exact startup value
+`DORY_CPU_SAMPLE_RADIX=1` enables it; unset/0/other keep qsort. The historical
+name is retained, with a Qwen-only environment-registry entry and reference
+documentation. No private Inkling/Qwen3.8 sampler is changed.
+
+`retained-build.json` pins a newly compiled, uninstrumented native host and
+the same retained CUDA/runtime binaries. Six actual-header CPU runs pass:
+1612-draw oracle and609-check rank/RNG/fallback oracle in unset/1/other modes.
+`retained-native.json` covers the complete radix × prefix four-corner design.
+Actual default and explicit-off paths match the prototype; prefix-on must
+actually restore/reuse263 positions. One cell per corner qualifies this
+integration scope, not a general interaction performance estimate.
+
+The self-contained regression fixture is
+`c/tests/test_qwen36_sample_radix.c`; Make's C suite discovers its explicit
+rule, and `make test-python` builds it before the three-state Python driver.
+Set `QWEN36_RADIX_REQUIRED=1` in a configured standalone suite to prohibit a
+missing-fixture skip. Evidence-only CI additionally compiles/runs the CPU
+gates without Dory Git history or any model/GPU.
+
+Do not rerun into existing evidence files. A fresh CPU-only qualification can
+write a new receipt with:
+
+```sh
+python c/tools/cascade/qualify_retained.py --cc gcc --cpu-only --output NEW_RETAINED_CPU_RECEIPT.json
+```
+
+Rollback for users testing the opt-in is leaving the selector absent/0.
+Shared source review may revert the isolated implementation commit; no
+automatic default promotion, merge or installed replacement is authorized by
+the observed gains. The next experiment is configured G5 regression/audit.

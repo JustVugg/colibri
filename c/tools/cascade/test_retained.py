@@ -46,6 +46,42 @@ class RetainedTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "output_sha256"):
             same_output(result, dict(result, output_sha256="bad"))
 
+    def test_actual_four_corners_default_and_prefix_paths(self):
+        native = json.loads((OUT / "retained-native.json").read_text())
+        self.assertTrue(native["complete"])
+        cells = native["cells"]
+        self.assertEqual({(r["prefix"], r["radix"]) for r in cells},
+                         {(0, 0), (0, 1), (1, 0), (1, 1)})
+        self.assertIsNone(cells[0]["selector"])
+        self.assertIn("(unset)", cells[0]["selector_environment_observation"])
+        for cell in cells:
+            self.assertTrue(cell["complete"])
+            self.assertTrue(cell["owned_process_exited"])
+            self.assertEqual(cell["exit_code"], 0)
+            self.assertEqual(cell["runtime_fallback_errors"], 0)
+            self.assertEqual(cell["sampled_prefix_reuse_reached"], bool(cell["prefix"]))
+            self.assertTrue(all(r["diagnostic"] is None for r in cell["requests"]))
+            for a, b in zip(cells[0]["requests"], cell["requests"]):
+                same_output(a, b)
+        for contrast in native["contrasts"]:
+            off = next(r for r in cells if r["prefix"] == contrast["prefix"] and r["radix"] == 0)
+            on = next(r for r in cells if r["prefix"] == contrast["prefix"] and r["radix"] == 1)
+            self.assertEqual(contrast["sampled_request_rate_change_pct"],
+                             100*(off["requests"][1]["wall_s"]/on["requests"][1]["wall_s"]-1))
+        self.assertEqual(len(json.loads((OUT / "retained-start-ledger.json").read_text())["attempts"]), 4)
+
+    def test_audit_preservation_and_no_G5_promotion_claim(self):
+        summary = json.loads((OUT / "retained-summary.json").read_text())
+        self.assertTrue(summary["shared_source_retained"])
+        self.assertFalse(summary["promoted"])
+        self.assertFalse(summary["installed_changes"])
+        self.assertIn("pending", summary["G5"])
+        audit = json.loads((OUT / "retained-runtime-audit.json").read_text())
+        self.assertTrue(audit["passed"])
+        self.assertEqual(len(audit["runs"]), 4)
+        self.assertTrue(all(all(r["checks"].values()) for r in audit["runs"]))
+        self.assertTrue(json.loads((OUT / "retained-preservation.json").read_text())["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

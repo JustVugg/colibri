@@ -298,6 +298,52 @@ def main():
             "risks": ["backend binary source revision unknown", "full-vector/API/lifecycle/configured G5 still missing"],
             "pr": "https://github.com/JustVugg/colibri/pull/3161"}
         registry["publication"]["integration"] = "G2 plus partial held-out/reprofile evidence on isolated branch; no reviewed merge, G4/G5 or installation"
+    retained_path = OUT / "retained-summary.json"
+    if retained_path.exists():
+        retained = json.loads(retained_path.read_text())
+        build = json.loads((OUT / "retained-build.json").read_text())
+        registry["retained_implementation"] = {
+            "id": retained["experiment"], "source_commit": retained["source_commit"],
+            "source_paths": ["c/qwen36_sample.h", "c/coli_env.h"],
+            "test_build_paths": ["c/Makefile", "c/tests/test_qwen36_sample_radix.c", "c/tests/test_qwen36_sample_radix.py"],
+            "default": retained["default"], "normal_host_no_prototype_wrapper": True,
+            "artifacts": build["artifacts"], "backend_provenance": build["backend_provenance"],
+            "G4": retained["G4"], "G5": retained["G5"], "limits": retained["limits"],
+            "evidence": ["retained-plan.json", "retained-build.json", "retained-native.json",
+                         "retained-summary.json", "retained-runtime-audit.json", "retained-preservation.json"],
+            "production_source_on_branch": True, "reviewed_integration": False,
+            "default_promoted": False, "installed": False}
+        registry["coverage"]["production_changes"] = 2
+        registry["coverage"]["production_change_scope"] = "Two runtime source files on isolated branch, default off; build/test/docs also updated. No installed changes."
+        registry["coverage"]["full_model_runs"] += 4
+        registry["coverage"]["full_model_run_scope"] = "19 successful native processes across prototype/partial held-out/retained paths; one recipient, not G5"
+        registry["coverage"]["retained_path_model_starts"] = 4
+        registry["evidence_cost"]["retained_source_and_native"] = retained["cost"]
+        registry["evidence_cost"]["native_total_starts_including_setup_and_capacity_rejects"] = 21
+        registry["procedure"]["gate_status"]["G4"] = retained["G4"] + "; actual default/explicit-off/on and four-corner prefix paths reached"
+        registry["procedure"]["gate_status"]["G5"] = retained["G5"]
+        registry["procedure"]["NO_CHANGE"] = "Installed incumbent retained; shared branch code default off. Source qualified only for bounded G4 scope, no reviewed merge."
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 4
+        cue["cascade"]["actual_results"].extend(["retained-build.json", "retained-native.json", "retained-summary.json"])
+        cue["cascade"]["acceptance_status"] = "retained_default_off_bounded_G4_G5_pending"
+        cue["cascade"]["regression"] = "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit"
+        cue["cascade"]["next_actions"] = ["Freeze configured G5 scope, mandatory fixtures and API/tools/cancel/default/rollback audits",
+                                          "Keep default off and installed reference untouched until reviewed integration"]
+        registry["compatibility"]["Q36"]["M03"] = "shared default-off source; Qwen3.5-9B retained path checked, other recipients unqualified"
+        registry["compatibility"]["Qwen3.5-9B-Q6_K"]["M03"] = "bounded retained-header CPU and native CUDA/prefix G4 checked; G5 pending"
+        registry["feedback"].append({
+            "id": "CASCADE-FB-008", "to": "Dory", "kind": "retained_shared_source_and_interaction",
+            "finding": "Measured helper retained on integration-base branch without prototype profiling wrapper; original logit-dump/equations preserved. Default absent/0 stays qsort; exact1 opt-in. Four native prefix x radix corners match prototype outputs/counts/stops.",
+            "evidence": "retained-summary.json", "source_commit": retained["source_commit"],
+            "limits": retained["limits"], "next": "Selectively review shared source/test commit; do not overwrite Dory branch or infer G5/default promotion"})
+        registry["next_experiment"] = {
+            "id": "CASCADE-Q36-G5-PROPOSAL", "status": "CONFIGURED_REGRESSION_SCOPE_NEXT_NOT_EXECUTED",
+            "minimum_test": "Frozen private retained-source build, mandatory sampler/rank and Qwen fixtures, configured regression/API/tools/cancel/default/rollback scope; preserve skips and baseline failures",
+            "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
+            "gpu_jobs_launched": 0, "model_gain": None, "production_accepted": False,
+            "risks": retained["limits"], "pr": "https://github.com/JustVugg/colibri/pull/3161"}
+        registry["publication"]["integration"] = "Shared default-off source retained and bounded G4 qualified on isolated branch; full G5/review/merge/installation remain pending"
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)
