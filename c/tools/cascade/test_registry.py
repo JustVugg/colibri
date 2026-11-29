@@ -15,6 +15,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_unique_versioned_complete_records(self):
         r = self.registry
+        self.assertIsInstance(r["evidence_cost"], dict)
         identities = [(c["id"], c["version"]) for c in r["cues"]]
         self.assertEqual(len(identities), len(set(identities)))
         for c in r["cues"]:
@@ -31,7 +32,10 @@ class RegistryTests(unittest.TestCase):
 
     def test_no_false_model_promotion(self):
         self.assertFalse(self.results["promoted"])
-        self.assertEqual(self.registry["coverage"]["full_model_runs"], 0)
+        if "native_transfer_trials" in self.registry:
+            self.assertEqual(self.registry["coverage"]["full_model_runs"], 10)
+        else:
+            self.assertEqual(self.registry["coverage"]["full_model_runs"], 0)
         self.assertIsNone(self.registry["coverage"]["overall_model_gain"])
         self.assertEqual(len(self.results["cases"]), 18)
         for case in self.results["cases"]:
@@ -116,6 +120,21 @@ class RegistryTests(unittest.TestCase):
         for model in catalog["candidates"]:
             self.assertEqual(model["engine_family"], "qwen36")
             self.assertTrue(model["tensor_bounds_present"])
+
+    def test_native_transfer_links_match_recorded_results(self):
+        summary = json.loads((OUT / "serving-summary.json").read_text())
+        trial = self.registry["native_transfer_trials"][0]
+        self.assertEqual(trial["observed"], summary["blocks"])
+        self.assertFalse(trial["production_accepted"])
+        self.assertFalse(summary["promoted"])
+        self.assertIsNone(summary["aggregate_model_gain"])
+        audit = json.loads((OUT / "serving-runtime-audit.json").read_text())
+        self.assertTrue(audit["passed"])
+        self.assertEqual(len(audit["runs"]), 10)
+        for run in audit["runs"]:
+            self.assertTrue(run["log_hash_matches"])
+            self.assertTrue(run["full_chain_activated"])
+            self.assertEqual(run["fallback_error_matches"], 0)
 
 
 if __name__ == "__main__":

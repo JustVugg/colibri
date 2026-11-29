@@ -153,7 +153,7 @@ def main():
         "failures": ["Windows large-file flag missing before timing; repaired",
                      "Edge fixture invocation omitted mode; corrected; no test result from invalid invocation"],
         "interference": "No live process monitor during timings; queue documented idle on initial inspection. End-of-test process check found no Dory/Colibri/compiler/profiler processes. This is not continuous isolation proof.",
-        "uncertainty": "Five fresh paired processes per block, raw pairs/dispersion retained; no fitted posterior or cross-model aggregate"},
+        "uncertainty": "Five fresh paired processes per block, raw pairs/dispersion retained; no fitted posterior or cross-model aggregate"}
     registry["live_recheck"] = {
         "dory_head": "6e39487b9ff9c7c5b811b4298b944c81955da520",
         "relation": "One concurrent UI/model-switch repair after frozen donor; git diff is empty for shared sampler, transfer registry and GPU coordination",
@@ -183,6 +183,65 @@ def main():
             "gpu_jobs_launched": 0, "model_gain": None}
         registry["compatibility"]["Qwen3.5-9B-Q6_K"] = {
             "engine": "qwen36", "M03": "source compatible and file inventoried; model execution pending admission"}
+    summary_path = OUT / "serving-summary.json"
+    if summary_path.exists():
+        summary = json.loads(summary_path.read_text())
+        screen = json.loads((OUT / "serving-screen.json").read_text())
+        diagnostic = json.loads((OUT / "serving-diagnostic.json").read_text())
+        ledger = json.loads((OUT / "serving-start-ledger.json").read_text())
+        registry["native_transfer_trials"] = [{
+            "id": summary["experiment"], "recipient": "Qwen3.5-9B-Q6_K", "mechanism": "M03",
+            "observed": summary["blocks"], "evidence": [
+                "docs/experiments/cascade/serving-diagnostic.json",
+                "docs/experiments/cascade/serving-screen.json",
+                "docs/experiments/cascade/serving-summary.json",
+                "docs/experiments/cascade/serving-build.json",
+                "docs/experiments/cascade/serving-edges.json",
+                "docs/experiments/cascade/serving-preservation.json",
+                "docs/experiments/cascade/serving-runtime-audit.json",
+                "docs/experiments/cascade/serving-diagnostic-setup-rejected.json"],
+            "screen_runner_source_commit": git("rev-parse", "f3a898cf").decode().strip(),
+            "backend_provenance": summary["backend_provenance"],
+            "limitations": summary["limitations"],
+            "production_accepted": False, "G3_G4_G5": "pending",
+            "residual_bottleneck": {
+                "kind": "inferred, not post-change profiling",
+                "prediction": "Smaller sampler cost should expose more forward/prefill time, especially long context",
+                "next_action": "Measure candidate-on decomposition during held-out confirmation; do not add isolated gains"}}]
+        registry["coverage"]["full_model_runs"] = sum(r["complete"] for r in diagnostic["runs"] + screen["runs"])
+        registry["coverage"]["full_model_run_scope"] = "10 successful native serving processes, one recipient, no full-suite G5 qualification"
+        registry["evidence_cost"]["native_starts_including_rejected_setup"] = len(ledger["attempts"])
+        registry["evidence_cost"]["native_serving_cost"] = summary["cost"]
+        registry["procedure"]["gate_status"]["G0"] = "Measured native whole-sampler fractions at two histories; no family-wide affected fraction"
+        registry["procedure"]["gate_status"]["G1"] = "Serving-config sampler oracle pass; paired actual token/output/RNG-call equality, not full-vector forward-state qualification"
+        registry["procedure"]["gate_status"]["G2"] = "Four same-build native full-sort serving pairs, positive effects in both histories; limited ambient-desktop screen, not exclusive-device qualification"
+        registry["procedure"]["NO_CHANGE"] = "Production incumbent retained; promising G2 candidate advances to held-out G3 before shared-code integration"
+        registry["compatibility"]["Qwen3.5-9B-Q6_K"]["M03"] = "promising native full-sort G2; greedy unchanged; other regimes unqualified"
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 2
+        cue["cascade"].update({
+            "actual_results": ["sample-screen.json", "serving-diagnostic.json", "serving-screen.json", "serving-summary.json"],
+            "regression": "Paired outputs/tokens/counts/stops/RNG calls agree; no API/tool/cancel/full-suite G5",
+            "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
+            "acceptance_status": "promising_recipient_native_G2_not_promoted",
+            "next_actions": ["Held-out context/prompt and candidate-on bottleneck reprofile",
+                             "Confirm attention-only Qwen3 recipient if useful, then shared default-off G4/G5"]})
+        registry["feedback"].append({
+            "id": "CASCADE-FB-004", "to": "Dory", "kind": "measured_recipient_transfer",
+            "finding": "Qwen3.5-9B through qwen36 reaches same sampler: four full-sort serving pairs agree on outputs/tokens/RNG calls and improve native request rate at both histories",
+            "evidence": "serving-summary.json", "limits": summary["limitations"],
+            "next": "Use measured recipient sampler fractions rather than copying Dory percentages; preserve unsupported nucleus/Inkling/Q38 transfers"})
+        registry["feedback"].append({
+            "id": "CASCADE-FB-005", "to": "Dory", "kind": "experimental_infrastructure",
+            "finding": "Native Q36 requires both COLI_CUDA=1 and COLI_CUDA_CHAIN=1. One rejected setup exposed the distinction.",
+            "evidence": "serving-diagnostic-setup-rejected.json",
+            "implemented_guard": "run_serving.validate_environment rejects missing native enable or mismatched cache/speculation/concurrency before process spawn",
+            "effort_saved": None, "next": "Reuse source-derived launch contracts, but continue verifying reached runtime routes and loaded artifact identity"})
+        registry["next_experiment"]["status"] = "G2_SCREEN_COMPLETED_PENDING_HELD_OUT_G3"
+        registry["next_experiment"]["model_gain"] = None
+        registry["next_experiment"]["per_block_results"] = "serving-summary.json"
+        registry["next_experiment"]["gpu_jobs_launched"] = 10
+        registry["publication"]["integration"] = "G2 evidence published on isolated branch; not merged, reviewed or installed"
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

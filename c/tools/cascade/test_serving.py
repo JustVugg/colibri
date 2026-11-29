@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 from build_serving import instrument
-from run_serving import Engine, atomic
+from run_serving import Engine, atomic, validate_environment
 
 
 class ServingHarnessTests(unittest.TestCase):
@@ -64,6 +64,61 @@ class ServingHarnessTests(unittest.TestCase):
         plan = json.loads((root / "docs/experiments/cascade/serving-admission.json").read_text())
         self.assertEqual(plan["environment"]["COLI_CUDA"], "1")
         self.assertEqual(plan["environment"]["COLI_CUDA_CHAIN"], "1")
+        env = dict(plan["environment"])
+        validate_environment(env)
+        del env["COLI_CUDA"]
+        with self.assertRaisesRegex(ValueError, "COLI_CUDA=1"):
+            validate_environment(env)
+
+    def test_model_pair_receipts_and_cost_bounds(self):
+        root = Path(__file__).resolve().parents[3]
+        out = root / "docs/experiments/cascade"
+        screen = json.loads((out / "serving-screen.json").read_text())
+        self.assertTrue(screen["complete"])
+        self.assertEqual(len(screen["runs"]), 8)
+        self.assertEqual(len(screen["complete_pairs"]), 4)
+        for pair in screen["complete_pairs"]:
+            group = [r for r in screen["runs"] if r["block"] == pair["block"] and r["repeat"] == pair["repeat"]]
+            self.assertEqual(len(group), 2)
+            off = next(r for r in group if r["radix"] == 0)
+            on = next(r for r in group if r["radix"] == 1)
+            for a, b in zip(off["requests"], on["requests"]):
+                for key in ("output_sha256", "prompt_tokens", "generated_tokens", "limit_reached"):
+                    self.assertEqual(a[key], b[key])
+                for key in ("token_hash", "rng_calls", "calls"):
+                    self.assertEqual(a["diagnostic"][key], b["diagnostic"][key])
+                self.assertEqual(a["diagnostic"]["profile"], 0)
+                self.assertEqual(b["diagnostic"]["profile"], 0)
+            effect = 100 * (off["requests"][1]["wall_s"] / on["requests"][1]["wall_s"] - 1)
+            self.assertEqual(effect, pair["sampled_request_rate_change_pct"])
+            for run in group:
+                self.assertTrue(run["owned_process_exited"])
+                self.assertEqual(run["exit_code"], 0)
+        ledger = json.loads((out / "serving-start-ledger.json").read_text())
+        self.assertEqual(len(ledger["attempts"]), 11)
+        self.assertLessEqual(len(ledger["attempts"]), ledger["maximum_starts"])
+        rejected = json.loads((out / "serving-diagnostic-setup-rejected.json").read_text())
+        self.assertFalse(rejected["complete"])
+        self.assertEqual(rejected["runs"][0]["requests"], [])
+
+    def test_serving_identity_edges_and_preservation(self):
+        root = Path(__file__).resolve().parents[3]
+        out = root / "docs/experiments/cascade"
+        build = json.loads((out / "serving-build.json").read_text())
+        self.assertTrue(build["complete"])
+        for phase in ("diagnostic", "screen"):
+            receipt = json.loads((out / f"serving-{phase}.json").read_text())
+            for run in receipt["runs"]:
+                for name, module in run["loaded_modules"].items():
+                    self.assertEqual(module["sha256"], build["artifacts"][name]["sha256"])
+        edges = json.loads((out / "serving-edges.json").read_text())
+        self.assertEqual(edges["flags"], build["flags"])
+        self.assertEqual(edges["link_flags"], build["link_flags"])
+        for run in edges["runs"]:
+            self.assertIn("609 checks, 0 failures", run["output"])
+        preservation = json.loads((out / "serving-preservation.json").read_text())
+        self.assertTrue(preservation["passed"])
+        self.assertTrue(all(preservation["checks"].values()))
 
 
 if __name__ == "__main__":

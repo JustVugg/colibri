@@ -3,6 +3,7 @@
 Bounded transfer proposal on `feat/colibri-optimisation-cascade`, based on
 `upstream/dev` `ab98f29f`, not on unmerged Dory code.
 
+- [Measured Qwen native-serving result](SERVING_RESULTS.md): four exact-output G2 pairs after explicit user approval; not G3–G5, integration or deployment.
 - [Results and limitations](RESULTS.md)
 - [Frozen qualifying plan](PLAN.md)
 - [Recipient landscape and dependencies](LANDSCAPE.md)
@@ -17,9 +18,10 @@ Bounded transfer proposal on `feat/colibri-optimisation-cascade`, based on
 Draft PR: https://github.com/JustVugg/colibri/pull/3161 (human review pending).
 
 Dory owns source discoveries; Cascade owns these trials/proposals. Parent
-(Dory coordinating session) is the **single shared-code integration and GPU
-admission owner**. No edits to Dory's working tree, no installed change and no
-GPU job. Parent has not adopted this interface extension yet: it is a reviewable
+(Dory coordinating session) remains the **single shared-code integration owner**.
+The user explicitly authorized the private local GPU trial, which Cascade ran
+serially. No edits to Dory's working tree and no installed change.
+Parent has not adopted this interface extension yet: it is a reviewable
 proposal, not a claim of two running producers sharing a deployed database.
 
 The existing Dory registry's original top-level values remain structurally
@@ -60,13 +62,25 @@ Evidence-only CI needs neither donor Git history nor compiler:
 python c/tools/cascade/test_registry.py -v
 ```
 
-No automation authorizes model/GPU timing. Parent must admit a subsequent
-matched Q36 serving test before execution; the next plan is in RESULTS.md.
-The concrete bounded request is now `serving-admission.json`, supported by a
-full-file recipient hash and metadata inventory. Its status is
-`REQUESTED_NOT_ADMITTED`; none of its model measurements exists yet.
-No G2–G5, canonical CALR/AST compliance, 10/10/5 streak, deployment, model
-speedup or global convergence is claimed.
+The user subsequently explicitly approved autonomous development; see
+`autonomous-approval.json`. The version2 `serving-admission.json` records that
+authority, the corrected native CUDA enable flag, frozen token counts and
+the single preserved setup-replacement start. Model observations are in
+`serving-diagnostic.json` and `serving-screen.json`; source/artifact/runtime
+identities are in `serving-build.json`. The fresh CUDA build lacked a toolkit
+header, so the private trial reused the identical retained reference DLL in
+both arms, with unknown binary source revision explicitly disclosed.
+This receipt is not permission for other users/hosts or automatic further jobs.
+The original pending request remains preserved as historical planning.
+
+`run_serving.py` refuses to overwrite a result or exceed the persistent start
+ledger. It cleans up only its owned engine. `audit_serving_logs.py` verifies
+preserved private stderr identities and full-chain activation without publishing
+machine paths. `serving-preservation.json` verifies post-run original full-weight,
+configuration/tokenizer and installed-reference hashes. No installed change.
+The bounded native G2 gains are model/regime/hardware-specific; no G3–G5,
+canonical CALR/AST compliance, 10/10/5 streak, deployment, aggregate model gain
+or global convergence is claimed.
 
 ## Feedback to Dory / rollback
 

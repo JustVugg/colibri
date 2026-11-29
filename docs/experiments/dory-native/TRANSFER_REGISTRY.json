@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 1,
+        "version": 2,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1539,13 +1539,19 @@
             "interaction": "allocator/TLS/libc/RNG and rank size; Inkling/Q38 seeded semantics block blind replacement"
           },
           "minimum_test": "Deferred: synthetic actual-vocab vectors, ties/subnormals/invalid/fallbacks and exact RNG draw/state oracle; only parent-admitted matched serving for actual sample regime.",
-          "actual_results": "sample-screen.json",
-          "regression": "three sampler oracle runs; no full model regression",
-          "confidence": "bounded synthetic evidence",
-          "acceptance_status": "qualified_component_only",
+          "actual_results": [
+            "sample-screen.json",
+            "serving-diagnostic.json",
+            "serving-screen.json",
+            "serving-summary.json"
+          ],
+          "regression": "Paired outputs/tokens/counts/stops/RNG calls agree; no API/tool/cancel/full-suite G5",
+          "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
+          "acceptance_status": "promising_recipient_native_G2_not_promoted",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Matched Q36 serving and peak RAM before promotion"
+            "Held-out context/prompt and candidate-on bottleneck reprofile",
+            "Confirm attention-only Qwen3 recipient if useful, then shared default-off G4/G5"
           ]
         }
       },
@@ -1785,7 +1791,7 @@
       },
       "Qwen3.5-9B-Q6_K": {
         "engine": "qwen36",
-        "M03": "source compatible and file inventoried; model execution pending admission"
+        "M03": "promising native full-sort G2; greedy unchanged; other regimes unqualified"
       }
     },
     "dependency_edges": [
@@ -1905,16 +1911,50 @@
         "finding": "Archived llama pin requested sampling source returned 404; independent current pin uses src/llama-sampler.cpp",
         "evidence": "LANDSCAPE.md",
         "next": "Repair external source locators without rewriting historical results"
+      },
+      {
+        "id": "CASCADE-FB-004",
+        "to": "Dory",
+        "kind": "measured_recipient_transfer",
+        "finding": "Qwen3.5-9B through qwen36 reaches same sampler: four full-sort serving pairs agree on outputs/tokens/RNG calls and improve native request rate at both histories",
+        "evidence": "serving-summary.json",
+        "limits": [
+          "One recipient/model/hardware/quantisation, full-sort sampled regime only; no universal nucleus gain",
+          "Native protocol latency, not HTTP/OpenCode/full-agent latency; public synthetic prompt bytes are fixed",
+          "Desktop left active, no physical GPU exclusion; greedy controls diagnose but cannot eliminate drift",
+          "Retained backend source revision unknown; this is not a freshly compiled integration-base CUDA backend",
+          "No full-vector forward-state comparison or task-quality/tool/cancellation/API regression in this trial",
+          "Prefill interval wraps q36_serve_start, including native tokenization/setup, not pure GPU prefill kernel time",
+          "Native decode tok/s includes sampling; inter-DATA intervals are not guaranteed individual token ITLs",
+          "Request empirical p95 has only two observations per arm; inter-DATA intervals are correlated, not independent population-tail samples",
+          "Load time is fresh-process startup with warm OS/file/driver caches, not a controlled cold-cache or power-cold measurement",
+          "GPU used memory is device-wide and sampled at nominal50ms; exact process VRAM allocation peak unmeasured",
+          "Peak RSS is the engine working-set high-water; private bytes are sampled, no helper children expected",
+          "Unknown aggregate workload weights and other models: no aggregate gain or saved engineering-hours claimed",
+          "Configured full-suite G5, held-out G3 and retained shared implementation G4 are pending"
+        ],
+        "next": "Use measured recipient sampler fractions rather than copying Dory percentages; preserve unsupported nucleus/Inkling/Q38 transfers"
+      },
+      {
+        "id": "CASCADE-FB-005",
+        "to": "Dory",
+        "kind": "experimental_infrastructure",
+        "finding": "Native Q36 requires both COLI_CUDA=1 and COLI_CUDA_CHAIN=1. One rejected setup exposed the distinction.",
+        "evidence": "serving-diagnostic-setup-rejected.json",
+        "implemented_guard": "run_serving.validate_environment rejects missing native enable or mismatched cache/speculation/concurrency before process spawn",
+        "effort_saved": null,
+        "next": "Reuse source-derived launch contracts, but continue verifying reached runtime routes and loaded artifact identity"
       }
     ],
     "coverage": {
       "synthetic_cases": 18,
       "oracle_runs": 3,
-      "full_model_runs": 0,
+      "full_model_runs": 10,
       "production_changes": 0,
       "overall_model_gain": null,
       "experimental_effort_saved": null,
-      "efficiency": "Bounded one mechanism and two vocabulary sizes; avoided unsupported Inkling/Q38 sweeps, no time saving quantified"
+      "efficiency": "Bounded one mechanism and two vocabulary sizes; avoided unsupported Inkling/Q38 sweeps, no time saving quantified",
+      "full_model_run_scope": "10 successful native serving processes, one recipient, no full-suite G5 qualification"
     },
     "open_risks": [
       "model prefill/decode tokens/s",
@@ -1943,16 +1983,16 @@
         "WORKLOAD_MANIFEST.json"
       ],
       "gate_status": {
-        "G0": "partial: source applicability; model affected fraction unknown",
-        "G1": "bounded PASS: 1612-draw oracle in three arms; complete ranks/edge/fallback/RNG/TLS 609 checks in three selector modes",
-        "G2": "not run: no short/long model inference",
+        "G0": "Measured native whole-sampler fractions at two histories; no family-wide affected fraction",
+        "G1": "Serving-config sampler oracle pass; paired actual token/output/RNG-call equality, not full-vector forward-state qualification",
+        "G2": "Four same-build native full-sort serving pairs, positive effects in both histories; limited ambient-desktop screen, not exclusive-device qualification",
         "G3": "not run",
         "G4": "not run",
         "G5": "not run"
       },
       "assurance_streak_credits": 0,
       "canonical_compliance": "not claimed",
-      "NO_CHANGE": "retained production baseline; selected pending serving evidence",
+      "NO_CHANGE": "Production incumbent retained; promising G2 candidate advances to held-out G3 before shared-code integration",
       "minimal_fix": "test-only sort substitution, preserving upstream compat/dump",
       "alternative": "device sampling deferred: RNG/arithmetic/ABI cost exceeds this pilot",
       "affected_fraction": null,
@@ -1973,21 +2013,28 @@
     },
     "source_snapshot_sha256": "b68bc8511ddae8c730c57bb16b579fcef429616cd0e2a0e75e7b5c01bbc85529",
     "source_canonical_sha256": "72ad476fc033122bdd215f00804adf936f8843a692e4b653ae3623caf7d0f21e",
-    "evidence_cost": [
-      {
-        "fresh_timed_processes": 270,
-        "timed_draws": 810,
-        "gpu_jobs": 0,
-        "timed_sampler_roi_seconds": 3.1556398999560002,
-        "total_setup_build_wall_seconds": null,
-        "failures": [
-          "Windows large-file flag missing before timing; repaired",
-          "Edge fixture invocation omitted mode; corrected; no test result from invalid invocation"
-        ],
-        "interference": "No live process monitor during timings; queue documented idle on initial inspection. End-of-test process check found no Dory/Colibri/compiler/profiler processes. This is not continuous isolation proof.",
-        "uncertainty": "Five fresh paired processes per block, raw pairs/dispersion retained; no fitted posterior or cross-model aggregate"
+    "evidence_cost": {
+      "fresh_timed_processes": 270,
+      "timed_draws": 810,
+      "gpu_jobs": 0,
+      "timed_sampler_roi_seconds": 3.1556398999560002,
+      "total_setup_build_wall_seconds": null,
+      "failures": [
+        "Windows large-file flag missing before timing; repaired",
+        "Edge fixture invocation omitted mode; corrected; no test result from invalid invocation"
+      ],
+      "interference": "No live process monitor during timings; queue documented idle on initial inspection. End-of-test process check found no Dory/Colibri/compiler/profiler processes. This is not continuous isolation proof.",
+      "uncertainty": "Five fresh paired processes per block, raw pairs/dispersion retained; no fitted posterior or cross-model aggregate",
+      "native_starts_including_rejected_setup": 11,
+      "native_serving_cost": {
+        "starts_including_failed_setup": 11,
+        "diagnostic_wall_s": 16.71332419999817,
+        "screen_wall_s": 63.763358899988816,
+        "failed_setup_wall_s": 7.282074600007036,
+        "build_total_wall_s": null,
+        "observed_prior_compile_oracle_s_rounded": 113.91
       }
-    ],
+    },
     "live_recheck": {
       "dory_head": "6e39487b9ff9c7c5b811b4298b944c81955da520",
       "relation": "One concurrent UI/model-switch repair after frozen donor; git diff is empty for shared sampler, transfer registry and GPU coordination",
@@ -2005,20 +2052,176 @@
       "state": "draft; human review pending",
       "feedback": "docs/experiments/cascade/DORY_FEEDBACK.md",
       "dory_issue_delivery": "Attempt failed: g-damilano/colibri has issues disabled. Feedback is published on the Cascade branch and PR, not acknowledged by Dory.",
-      "integration": "not merged; parent shared-code approval and GPU admission pending"
+      "integration": "G2 evidence published on isolated branch; not merged, reviewed or installed"
     },
     "next_experiment": {
       "id": "CASCADE-Q36-SERVE-001",
       "plan": "docs/experiments/cascade/serving-admission.json",
-      "status": "USER_AUTHORIZED_BOUNDED_LOCAL_TRIAL",
+      "status": "G2_SCREEN_COMPLETED_PENDING_HELD_OUT_G3",
       "approval_receipt": "CASCADE-AUTH-20261129-001",
       "request_url": "https://github.com/JustVugg/colibri/pull/3161#issuecomment-7239912265",
       "inventory": "docs/experiments/cascade/recipient-inventory.json",
       "local_candidate_catalog": "docs/experiments/cascade/local-model-candidates.json",
       "model": "Qwen3.5-9B",
       "weights_sha256": "b2ccc477f0a2449de299bef560b63e498cae94a2f3a3bae13df01168d77773e6",
-      "gpu_jobs_launched": 0,
-      "model_gain": null
-    }
+      "gpu_jobs_launched": 10,
+      "model_gain": null,
+      "per_block_results": "serving-summary.json"
+    },
+    "native_transfer_trials": [
+      {
+        "id": "CASCADE-Q36-SERVE-001",
+        "recipient": "Qwen3.5-9B-Q6_K",
+        "mechanism": "M03",
+        "observed": [
+          {
+            "block": "short",
+            "prompt_tokens": 51,
+            "baseline_sampler_fraction_request": 0.6393628536662208,
+            "baseline_sampler_fraction_decode": 0.6578889560923405,
+            "estimated_clock_pair_overhead_s": 3.9685e-08,
+            "estimated_total_clock_overhead_s": 1.26992e-06,
+            "same_build_request_rate_changes_pct": [
+              130.30330041664993,
+              129.6295693716239
+            ],
+            "median_pair_request_rate_change_pct": 129.9664348941369,
+            "greedy_control_changes_pct": [
+              -0.2896187947972306,
+              0.021415139511105075
+            ],
+            "summaries_by_radix_flag": {
+              "0": {
+                "median_load_s": 5.965793900002609,
+                "median_sampled_decode_tokens_s": 28.111,
+                "median_sampled_request_tokens_s": 27.328530931029803,
+                "median_sampled_ttft_s": 0.05606445000739768,
+                "median_sampled_wall_s": 1.1709377000006498,
+                "empirical_sampled_request_p95_s_n2": 1.1714913000032539,
+                "median_inter_DATA_s": 0.03595009999116883,
+                "empirical_inter_DATA_p95_s": 0.036472599997068755,
+                "inter_DATA_count": 62,
+                "median_native_prefill_processing_tokens_s": 1580.9613567500928,
+                "median_engine_peak_working_set_bytes": 2773690368.0,
+                "median_engine_sampled_peak_private_bytes": 8408614912.0,
+                "median_total_gpu_sampled_peak_used_bytes": 9185689600.0
+              },
+              "1": {
+                "median_load_s": 5.946842400007881,
+                "median_sampled_decode_tokens_s": 67.124,
+                "median_sampled_request_tokens_s": 62.846491815666454,
+                "median_sampled_ttft_s": 0.03507030000764644,
+                "median_sampled_wall_s": 0.5091791000086232,
+                "empirical_sampled_request_p95_s_n2": 0.5101657000050182,
+                "median_inter_DATA_s": 0.015280100000381935,
+                "empirical_inter_DATA_p95_s": 0.015719900009571575,
+                "inter_DATA_count": 62,
+                "median_native_prefill_processing_tokens_s": 1589.5244033661504,
+                "median_engine_peak_working_set_bytes": 2773585920.0,
+                "median_engine_sampled_peak_private_bytes": 8396294144.0,
+                "median_total_gpu_sampled_peak_used_bytes": 9189064704.0
+              }
+            },
+            "decision": "promising_requires_held_out_confirmation",
+            "confidence": "two pairs per workload, no population confidence interval"
+          },
+          {
+            "block": "long",
+            "prompt_tokens": 1437,
+            "baseline_sampler_fraction_request": 0.5170138402560047,
+            "baseline_sampler_fraction_decode": 0.656634863018177,
+            "estimated_clock_pair_overhead_s": 3.9685e-08,
+            "estimated_total_clock_overhead_s": 1.26992e-06,
+            "same_build_request_rate_changes_pct": [
+              85.39536667506427,
+              86.49381176089499
+            ],
+            "median_pair_request_rate_change_pct": 85.94458921797963,
+            "greedy_control_changes_pct": [
+              0.15923419023815555,
+              0.34881372180060044
+            ],
+            "summaries_by_radix_flag": {
+              "0": {
+                "median_load_s": 5.943204950002837,
+                "median_sampled_decode_tokens_s": 27.959,
+                "median_sampled_request_tokens_s": 22.039164355195553,
+                "median_sampled_ttft_s": 0.33072105000610463,
+                "median_sampled_wall_s": 1.4519749500032049,
+                "empirical_sampled_request_p95_s_n2": 1.4565273000043817,
+                "median_inter_DATA_s": 0.03601824999350356,
+                "empirical_inter_DATA_p95_s": 0.03829490000498481,
+                "inter_DATA_count": 62,
+                "median_native_prefill_processing_tokens_s": 4679.346967540303,
+                "median_engine_peak_working_set_bytes": 2773501952.0,
+                "median_engine_sampled_peak_private_bytes": 9522597888.0,
+                "median_total_gpu_sampled_peak_used_bytes": 10017914880.0
+              },
+              "1": {
+                "median_load_s": 5.943969699997979,
+                "median_sampled_decode_tokens_s": 67.56,
+                "median_sampled_request_tokens_s": 40.98025412016169,
+                "median_sampled_ttft_s": 0.3096369999984745,
+                "median_sampled_wall_s": 0.780863899999531,
+                "empirical_sampled_request_p95_s_n2": 0.7810057000024244,
+                "median_inter_DATA_s": 0.015192649996606633,
+                "empirical_inter_DATA_p95_s": 0.015576600009808317,
+                "inter_DATA_count": 62,
+                "median_native_prefill_processing_tokens_s": 4683.155997982883,
+                "median_engine_peak_working_set_bytes": 2773719040.0,
+                "median_engine_sampled_peak_private_bytes": 9523109888.0,
+                "median_total_gpu_sampled_peak_used_bytes": 10016522240.0
+              }
+            },
+            "decision": "promising_requires_held_out_confirmation",
+            "confidence": "two pairs per workload, no population confidence interval"
+          }
+        ],
+        "evidence": [
+          "docs/experiments/cascade/serving-diagnostic.json",
+          "docs/experiments/cascade/serving-screen.json",
+          "docs/experiments/cascade/serving-summary.json",
+          "docs/experiments/cascade/serving-build.json",
+          "docs/experiments/cascade/serving-edges.json",
+          "docs/experiments/cascade/serving-preservation.json",
+          "docs/experiments/cascade/serving-runtime-audit.json",
+          "docs/experiments/cascade/serving-diagnostic-setup-rejected.json"
+        ],
+        "screen_runner_source_commit": "f3a898cfd4b5a217bd041c524f968e14a14e9a49",
+        "backend_provenance": {
+          "kind": "retained installed reference binary, copied read-only to private staging",
+          "fresh_build_failure": "CUDA13 toolkit missing cuda_profiler_api.h; no kernel patch or new toolkit download",
+          "source_revision_of_binary": null,
+          "source_revision_note": "Unknown binary build revision; do not label it a fresh integration-base CUDA build",
+          "same_backend_all_arms": true,
+          "copied_files": [
+            "coli_cuda.dll",
+            "cudart64_12.dll"
+          ]
+        },
+        "limitations": [
+          "One recipient/model/hardware/quantisation, full-sort sampled regime only; no universal nucleus gain",
+          "Native protocol latency, not HTTP/OpenCode/full-agent latency; public synthetic prompt bytes are fixed",
+          "Desktop left active, no physical GPU exclusion; greedy controls diagnose but cannot eliminate drift",
+          "Retained backend source revision unknown; this is not a freshly compiled integration-base CUDA backend",
+          "No full-vector forward-state comparison or task-quality/tool/cancellation/API regression in this trial",
+          "Prefill interval wraps q36_serve_start, including native tokenization/setup, not pure GPU prefill kernel time",
+          "Native decode tok/s includes sampling; inter-DATA intervals are not guaranteed individual token ITLs",
+          "Request empirical p95 has only two observations per arm; inter-DATA intervals are correlated, not independent population-tail samples",
+          "Load time is fresh-process startup with warm OS/file/driver caches, not a controlled cold-cache or power-cold measurement",
+          "GPU used memory is device-wide and sampled at nominal50ms; exact process VRAM allocation peak unmeasured",
+          "Peak RSS is the engine working-set high-water; private bytes are sampled, no helper children expected",
+          "Unknown aggregate workload weights and other models: no aggregate gain or saved engineering-hours claimed",
+          "Configured full-suite G5, held-out G3 and retained shared implementation G4 are pending"
+        ],
+        "production_accepted": false,
+        "G3_G4_G5": "pending",
+        "residual_bottleneck": {
+          "kind": "inferred, not post-change profiling",
+          "prediction": "Smaller sampler cost should expose more forward/prefill time, especially long context",
+          "next_action": "Measure candidate-on decomposition during held-out confirmation; do not add isolated gains"
+        }
+      }
+    ]
   }
 }

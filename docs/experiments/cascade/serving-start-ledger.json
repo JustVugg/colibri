@@ -22,6 +22,62 @@
       "repeat": 0,
       "radix": 0,
       "reserved": true
+    },
+    {
+      "phase": "screen",
+      "block": "short",
+      "repeat": 0,
+      "radix": 0,
+      "reserved": true
+    },
+    {
+      "phase": "screen",
+      "block": "short",
+      "repeat": 0,
+      "radix": 1,
+      "reserved": true
+    },
+    {
+      "phase": "screen",
+      "block": "short",
+      "repeat": 1,
+      "radix": 1,
+      "reserved": true
+    },
+    {
+      "phase": "screen",
+      "block": "short",
+      "repeat": 1,
+      "radix": 0,
+      "reserved": true
+    },
+    {
+      "phase": "screen",
+      "block": "long",
+      "repeat": 0,
+      "radix": 0,
+      "reserved": true
+    },
+    {
+      "phase": "screen",
+      "block": "long",
+      "repeat": 0,
+      "radix": 1,
+      "reserved": true
+    },
+    {
+      "phase": "screen",
+      "block": "long",
+      "repeat": 1,
+      "radix": 1,
+      "reserved": true
+    },
+    {
+      "phase": "screen",
+      "block": "long",
+      "repeat": 1,
+      "radix": 0,
+      "reserved": true
     }
   ]
 }

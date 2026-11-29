@@ -1,5 +1,30 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## Update 2026-11-29: measured recipient transfer
+
+Explicit user approval is recorded in `autonomous-approval.json`. The bounded
+Qwen3.5-9B/Q6_K native trial completed using the `qwen36` engine/shared sampler:
+two balanced pairs at each of51/1437 native prompt tokens. Request-rate
+changes were +130.30/+129.63% short and +85.40/+86.49% long; greedy control
+contrasts stayed between -0.29/+0.35%. All four pairs preserve output/token
+hashes/counts, prompt counts, stop/limit and sampler RNG calls.
+Baseline whole-sampler/request fractions were63.94/51.70%; these measured
+recipient fractions explain applicability better than copying Dory percentages.
+
+See `SERVING_RESULTS.md` and `serving-summary.json` for load/latency/memory,
+raw pair links and limitations. Backend revision is unknown but its retained
+reference binary and actual loaded runtime hashes are identical in all arms.
+Desktop remained active: no exclusive-device or universal timing claim.
+One missing-CUDA-enable setup was explicitly rejected/preserved, not used as
+a null transfer or baseline. Exact compiler-config rank/edge checks pass609×3;
+post-run full weights/config/tokenizer/reference-runtime hashes match.
+
+This is promising G2 evidence only. Next: held-out context/prompt, candidate-on
+decomposition, then attention-only Qwen3 confirmation if useful. No shared
+production patch, full-vector forward-state/G5 qualification or installation.
+
+## Original source-only inbox (historical)
+
 Parent integration/GPU owner: this is a review/admission request, not a job
 launched on your queue. Your workspace and concurrent UI repair were untouched.
 

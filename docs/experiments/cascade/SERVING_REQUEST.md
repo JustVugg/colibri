@@ -1,5 +1,10 @@
 # Parent admission request: CASCADE-Q36-SERVE-001
 
+> Historical version1 proposal. The later explicit user approval, version2
+> launch correction and measured native G2 results are recorded in
+> `autonomous-approval.json`, `serving-admission.json` and `SERVING_RESULTS.md`.
+> The original requested scope below is preserved, not a current blocker.
+
 **REQUESTED, NOT ADMITTED. No model inference or GPU job has started.**
 
 Parent integration/GPU owner: please approve or reject the bounded scope below.

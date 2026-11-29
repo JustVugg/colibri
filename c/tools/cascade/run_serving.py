@@ -29,6 +29,15 @@ def atomic(path, value):
     os.replace(tmp, path)
 
 
+def validate_environment(env):
+    """Source-derived launch contract; reject configuration errors before spawn."""
+    for name, value in (("COLI_CUDA", "1"), ("COLI_CUDA_CHAIN", "1"),
+                        ("KV_SLOTS", "1"), ("COLI_KV_PREFIX", "0"),
+                        ("COLI_LOOKUP", "0"), ("Q36_MTP", "0")):
+        if env.get(name) != value:
+            raise ValueError(f"native serving preflight requires {name}={value}")
+
+
 class Memory(C.Structure):
     _fields_ = [("cb", C.c_ulong), ("PageFaultCount", C.c_ulong)] + [
         (name, C.c_size_t) for name in ("PeakWorkingSetSize", "WorkingSetSize",
@@ -259,6 +268,7 @@ def main():
     env.update(plan["environment"])
     env["SNAP"] = str(Path(os.environ["LOCALAPPDATA"]) / "Colibri/models/qwen35-9b-q6")
     env["CASCADE_SAMPLE_PROFILE"] = "1" if args.phase == "diagnostic" else "0"
+    validate_environment(env)
     report = {"experiment": plan["id"], "phase": args.phase, "approval": approval["id"],
               "source_build": build["base"], "artifacts": build["artifacts"],
               "conditions": plan["environment"], "runs": [], "complete_pairs": [],
