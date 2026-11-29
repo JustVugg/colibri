@@ -5632,6 +5632,12 @@ static void v41_mux_bind(Model *m, int slot) {
     if (g_v41_mux_cur >= 0) v41_seq_swap(m, &g_v41_mux_seq[g_v41_mux_cur]);
     if (slot >= 0) v41_seq_swap(m, &g_v41_mux_seq[slot]);
     g_v41_mux_cur = slot;
+#ifdef COLI_VULKAN
+    v41c_mux_enter(m, slot);   /* the dense chain takes the bound conversation up: its place, or its rows from the host */
+#endif
+#ifdef COLI_CUDA
+    v41u_mux_enter(m, slot);   /* the CUDA chain's prompts: the bound conversation's rows from the host */
+#endif
 }
 /* A conversation's state of its own, as model_load gives the Model's and model_reset
  * clears it; slot 0's place holds only the pointer arrays. */
@@ -6724,7 +6730,13 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
             slots[S] = i; tok[S] = tk; S++;
         }
         if (S) {
-            forward_rows(m, slots, tok, S, lo);
+            int lone = 0;
+#ifdef COLI_VULKAN
+            lone = g_vk_chain != 0;   /* the dense chain: a lone decode step of each conversation in turn, each on its place */
+#endif
+            if (lone)
+                for (int s = 0; s < S; s++) { v41_mux_bind(m, slots[s]); forward(m, tok + s, 1, lo + (size_t)s * V); }
+            else forward_rows(m, slots, tok, S, lo);
             steps++; nrows += (unsigned long long)S;
             for (int s = 0; s < S; s++) memcpy(rq[slots[s]].logits, lo + (size_t)s * V, (size_t)V * sizeof(float));
         }
@@ -6732,6 +6744,9 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
     }
     fprintf(stderr, "[v41] KV_SLOTS=%d: %llu decode steps, %llu rows (%.2f a step)\n", n, steps, nrows,
             steps ? (double)nrows / (double)steps : 0.0);
+#ifdef COLI_VULKAN
+    v41c_places_report();
+#endif
     v41_mux_bind(m, 0);
     for (int i = 0; i < n; i++) free(rq[i].logits);
     free(rq); free(slots); free(tok); free(lo); free(ids); free(pending_image);
@@ -7113,7 +7128,10 @@ static size_t v41_cu_dense_bytes(const Model *m) {
 static size_t v41_tier_chain_bytes(Model *m) {
 #ifdef COLI_CUDA
     const char *e = getenv("COLI_CUDA_CHAIN");
-    if (xt_cuda() && m->gguf && !(e && *e == '0') && g_v41_mux_slots <= 1) return v41u_plan_bytes(m, m->c.max_positions);
+    if (xt_cuda() && m->gguf && !(e && *e == '0')) return v41u_plan_bytes(m, m->c.max_positions);
+#endif
+#ifdef COLI_VULKAN
+    if (!xt_cuda()) return v41c_places_plan_bytes(m);   /* KV_SLOTS > 1: the dense chain's places past its own */
 #endif
     (void)m;
     return 0;

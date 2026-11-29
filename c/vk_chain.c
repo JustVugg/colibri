@@ -4045,6 +4045,8 @@ int vkc_chunk_auto(void) {
     const char *e = getenv("COLI_VK_CHAIN_ROWS");
     return !(e && *e) || !strcmp(e, "auto");
 }
+static size_t g_places_room;   /* vkc_set_places_room */
+void vkc_set_places_room(size_t bytes) { g_places_room = bytes; }
 int vkc_chunk_rows(const char *engine, size_t row_bytes) {
     const char *e = getenv("COLI_VK_CHAIN_ROWS");
     if (e && *e && strcmp(e, "auto") != 0) {
@@ -4067,6 +4069,13 @@ int vkc_chunk_rows(const char *engine, size_t row_bytes) {
     /* the room the tier's budget left for a chunk's host pool experts (vk_dmoe.h), not
      * for rows: Qwen3.8's chunks took it and every prompt after the first read the pool */
     if (g_kd == 0) free_b -= (double)vkt_stage_room();
+    /* and the places the engine's plan kept out of the tier: DeepSeek V4.1's chunks took the
+     * 450 MiB left for three of them, and three of four conversations handed one place over */
+    if (g_kd == 0) free_b -= (double)g_places_room;
+    /* With places planned, also what the tier's budget has still to take: V4.1's warm start
+     * fills part of it, the rest arrives as the experts pass, and the chunks sized from the
+     * memory free before that left a third place 0.20 GiB where it wanted 0.21 */
+    if (g_kd == 0 && g_places_room) free_b -= (double)vkt_budget_unfilled();
     if (free_b < 0) free_b = 0;
     double fit = row_bytes ? free_b / 2 / (double)row_bytes : cap;
     int rows = fit >= cap ? cap : (int)fit;
