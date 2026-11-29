@@ -1,5 +1,25 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## Failure-only baseline discrimination: CASCADE-Q36-G5-DISCRIMINATE-001
+
+Plan frozen at `ae7ffa4f`; three CPU cells,76.77s, zero GPU/model starts.
+The integration base under the original configuration reproduces **all16
+prior negative IDs/statuses**, with no new negative IDs. This rules out
+radix as a necessary cause of those original observations, not all possible
+regressions.
+
+Explicit `CC` resolves the five missing-compiler fixture classes; canonical
+Git-blob snapshots pass both release-template byte gates on both sources.
+Corrected retained/baseline record12/13 pass events respectively, but the pair
+is **not fully concordant**. Three OMP subtests still fail on both:
+`COLI_NO_OMP_TUNE=1` also blocks defaults, so removing the thread-count override
+alone was insufficient. Windows image-path failure persists; teardown errors
+vary by method (two retained, one baseline). No repeat to chase clean results.
+
+`DISCRIMINATION_RESULTS.md` preserves this counterexample and residual scope.
+Old negatives are not waived. Mandatory generated Qwen fixtures, actual-model
+API/tools/cancel, full configured suite and G5 remain open; default stays off.
+
 ## Configured CPU regression block: CASCADE-Q36-G5-CPU-001
 
 Frozen source `4eb227b8`: all six selected native fixtures build and pass

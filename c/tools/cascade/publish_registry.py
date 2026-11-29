@@ -386,6 +386,26 @@ def main():
             "finding": "Frozen CPU regression with individual outcomes; missing fixtures and failures are not credited as passes or attributed to radix.",
             "evidence": "regression-summary.json", "G5": regression["G5"],
             "next": "Resolve decision-relevant required-fixture/baseline gaps only; no repeat performance sweep"})
+    discrimination_path = OUT / "discrimination-summary.json"
+    if discrimination_path.exists():
+        discrimination = json.loads(discrimination_path.read_text())
+        registry["regression_discrimination"] = {
+            "id": discrimination["experiment"],
+            "evidence": ["discrimination-plan.json", "discrimination-results.json",
+                         "discrimination-summary.json", "DISCRIMINATION_RESULTS.md"],
+            "original_baseline_reproduced_all_prior_negative_ids": discrimination["original_baseline_reproduced_all_prior_negative_ids"],
+            "corrected_pair_identical_test_status_signatures": discrimination["corrected_pair_identical_test_status_signatures"],
+            "remaining_corrected_retained_negatives": discrimination["corrected_retained_negatives"],
+            "G5": "HOLD", "old_negatives_waived": False, "cost": discrimination["cost"]}
+        registry["evidence_cost"]["failure_only_discrimination"] = discrimination["cost"]
+        registry["next_experiment"]["status"] = "BASELINE_DISCRIMINATED_REQUIRED_FIXTURE_GAPS_OPEN"
+        registry["next_experiment"]["minimum_test"] = "Resolve remaining baseline platform/teardown and mandatory generated Qwen fixture gaps, then missing configured model/API/tool/cancel checks. No full-suite or timing retry credited."
+        registry["feedback"].append({
+            "id": "CASCADE-FB-010", "to": "Dory", "kind": "matched_failure_discrimination",
+            "evidence": "discrimination-summary.json",
+            "finding": discrimination["interpretation"],
+            "remaining": discrimination["corrected_retained_negatives"],
+            "G5": "HOLD; no prior negative waived"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

@@ -148,7 +148,9 @@ class RegistryTests(unittest.TestCase):
             self.assertFalse(retained["reviewed_integration"])
             self.assertFalse(retained["default_promoted"])
             self.assertFalse(retained["installed"])
-            expected = ("CPU_BLOCK_EXECUTED_REQUIRED_G5_GAPS_OPEN"
+            expected = ("BASELINE_DISCRIMINATED_REQUIRED_FIXTURE_GAPS_OPEN"
+                        if "regression_discrimination" in self.registry
+                        else "CPU_BLOCK_EXECUTED_REQUIRED_G5_GAPS_OPEN"
                         if "configured_CPU_regression" in self.registry
                         else "CONFIGURED_REGRESSION_SCOPE_NEXT_NOT_EXECUTED")
             self.assertEqual(self.registry["next_experiment"]["status"], expected)

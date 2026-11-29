@@ -2005,6 +2005,40 @@
         "evidence": "regression-summary.json",
         "G5": "HOLD: partial CPU regression, mandatory generated-model/configured full-suite and actual-model API/tool/cancel coverage unresolved",
         "next": "Resolve decision-relevant required-fixture/baseline gaps only; no repeat performance sweep"
+      },
+      {
+        "id": "CASCADE-FB-010",
+        "to": "Dory",
+        "kind": "matched_failure_discrimination",
+        "evidence": "discrimination-summary.json",
+        "finding": "All original negative IDs reproduce without radix, but corrected cells are not fully concordant; platform/environment/teardown gaps remain. No full regression claim or old failure-to-pass relabelling is justified.",
+        "remaining": [
+          [
+            "test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='inkling')",
+            "subtest_failure"
+          ],
+          [
+            "test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='kimi')",
+            "subtest_failure"
+          ],
+          [
+            "test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='olmoe')",
+            "subtest_failure"
+          ],
+          [
+            "test_qwen_image_cli.LauncherTest.test_need_model_wants_the_processor_tokenizer",
+            "failure"
+          ],
+          [
+            "test_setup_flow.ServerControl.test_a_taken_port_moves_to_the_next_free_one",
+            "error"
+          ],
+          [
+            "test_setup_flow.ServerControl.test_finish_keeps_config_when_the_port_does_not_change",
+            "error"
+          ]
+        ],
+        "G5": "HOLD; no prior negative waived"
       }
     ],
     "coverage": {
@@ -2116,6 +2150,11 @@
         "GPU_model_starts": 0,
         "no_implicit_retry": true,
         "raw_receipt_sha256": "0487e6ee3caf9b64465dcd944635a3c27cb5ca96d0f64326ec531f9ad0534698"
+      },
+      "failure_only_discrimination": {
+        "wall_s": 76.76552839999204,
+        "cells": 3,
+        "GPU_model_starts": 0
       }
     },
     "live_recheck": {
@@ -2139,8 +2178,8 @@
     },
     "next_experiment": {
       "id": "CASCADE-Q36-G5-PROPOSAL",
-      "status": "CPU_BLOCK_EXECUTED_REQUIRED_G5_GAPS_OPEN",
-      "minimum_test": "Resolve decision-relevant required-fixture and observed baseline failures before any full G5 claim; no automatic timing retry",
+      "status": "BASELINE_DISCRIMINATED_REQUIRED_FIXTURE_GAPS_OPEN",
+      "minimum_test": "Resolve remaining baseline platform/teardown and mandatory generated Qwen fixture gaps, then missing configured model/API/tool/cancel checks. No full-suite or timing retry credited.",
       "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
@@ -2656,6 +2695,50 @@
       "GPU_model_starts": 0,
       "installed_changes": false,
       "promoted": false
+    },
+    "regression_discrimination": {
+      "id": "CASCADE-Q36-G5-DISCRIMINATE-001",
+      "evidence": [
+        "discrimination-plan.json",
+        "discrimination-results.json",
+        "discrimination-summary.json",
+        "DISCRIMINATION_RESULTS.md"
+      ],
+      "original_baseline_reproduced_all_prior_negative_ids": true,
+      "corrected_pair_identical_test_status_signatures": false,
+      "remaining_corrected_retained_negatives": [
+        [
+          "test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='inkling')",
+          "subtest_failure"
+        ],
+        [
+          "test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='kimi')",
+          "subtest_failure"
+        ],
+        [
+          "test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='olmoe')",
+          "subtest_failure"
+        ],
+        [
+          "test_qwen_image_cli.LauncherTest.test_need_model_wants_the_processor_tokenizer",
+          "failure"
+        ],
+        [
+          "test_setup_flow.ServerControl.test_a_taken_port_moves_to_the_next_free_one",
+          "error"
+        ],
+        [
+          "test_setup_flow.ServerControl.test_finish_keeps_config_when_the_port_does_not_change",
+          "error"
+        ]
+      ],
+      "G5": "HOLD",
+      "old_negatives_waived": false,
+      "cost": {
+        "wall_s": 76.76552839999204,
+        "cells": 3,
+        "GPU_model_starts": 0
+      }
     }
   }
 }
