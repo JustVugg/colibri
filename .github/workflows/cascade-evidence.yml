@@ -19,3 +19,4 @@ jobs:
           python-version: '3.11'
       - run: python c/tools/cascade/test_registry.py -v
       - run: python c/tools/cascade/test_serving.py -v
+      - run: python c/tools/cascade/test_holdout.py -v

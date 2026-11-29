@@ -1,5 +1,32 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## Held-out update: CASCADE-Q36-G3-001
+
+New263-token prompt/seed73 confirms +122.15/+123.08% native request-rate gain
+in two balanced pairs; greedy controls +0.25/+0.52%. Candidate-on profiling
+matches the unprofiled candidate's output/token/count/stop/RNG-call trajectory.
+Measured CPU sampler share is16.06% request wall/19.57% decode wall. The
+remaining decode wall is not a kernel profile; do not label it GPU time.
+CPU-sampler elimination alone has a conditional19.13% request-gain ceiling;
+device transfer/sync effects are unisolated, so this is not a bound on all
+possible device-sampling benefits.
+
+The other frozen prompt has2083 tokens and was rejected at fixed2048 capacity.
+It was not trimmed/retried; only the completed block was reprofiled. Six of
+ten starts were used, with raw failed records preserved. This is **partial**
+context/seed G3 evidence, not long-block/architecture/precision qualification.
+
+New shared experimental-infrastructure cue: CPU-only `token_budget.c` reuses
+the native tokenizer. All four observed counts (51/1437/263/2083) match; the
+bad input is now rejected before any model/GPU start. This guard was added
+after the failure, not retroactively credited. No saved-hours estimate.
+See `HELDOUT_RESULTS.md`, `heldout-summary.json`, `heldout-runtime-audit.json`,
+`heldout-preservation.json` and `token-budget-qualification.json`.
+
+Next priority is retaining the measured default-off shared implementation and
+G4/G5 regression, not a blind extra sweep. Original weights/config/tokenizer
+and installed reference-runtime hashes still match; no production change.
+
 ## Update 2026-11-29: measured recipient transfer
 
 Explicit user approval is recorded in `autonomous-approval.json`. The bounded

@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 2,
+        "version": 3,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1543,15 +1543,19 @@
             "sample-screen.json",
             "serving-diagnostic.json",
             "serving-screen.json",
-            "serving-summary.json"
+            "serving-summary.json",
+            "heldout-screen.json",
+            "heldout-profile.json",
+            "heldout-summary.json"
           ],
           "regression": "Paired outputs/tokens/counts/stops/RNG calls agree; no API/tool/cancel/full-suite G5",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
-          "acceptance_status": "promising_recipient_native_G2_not_promoted",
+          "acceptance_status": "partial_held_out_confirmation_not_production_accepted",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Held-out context/prompt and candidate-on bottleneck reprofile",
-            "Confirm attention-only Qwen3 recipient if useful, then shared default-off G4/G5"
+            "Retain exact default-off helper in shared source; test actual retained build before G4/G5",
+            "Use native tokenizer-only budget checks before future GPU startup",
+            "Do not spend a device-sampler rewrite without isolating residual transfer/sync costs"
           ]
         }
       },
@@ -1791,7 +1795,7 @@
       },
       "Qwen3.5-9B-Q6_K": {
         "engine": "qwen36",
-        "M03": "promising native full-sort G2; greedy unchanged; other regimes unqualified"
+        "M03": "G2 plus263-token seed73 confirmation, candidate-on sampler/request16.06%; not whole-family or G4/G5"
       }
     },
     "dependency_edges": [
@@ -1838,6 +1842,14 @@
       [
         "batch_capacity",
         "cancel_memory_gates"
+      ],
+      [
+        "native_token_budget",
+        "model_launch"
+      ],
+      [
+        "model_launch",
+        "serving"
       ]
     ],
     "ranking": [
@@ -1944,17 +1956,39 @@
         "implemented_guard": "run_serving.validate_environment rejects missing native enable or mismatched cache/speculation/concurrency before process spawn",
         "effort_saved": null,
         "next": "Reuse source-derived launch contracts, but continue verifying reached runtime routes and loaded artifact identity"
+      },
+      {
+        "id": "CASCADE-FB-006",
+        "to": "Dory",
+        "kind": "held_out_confirmation_and_reprofile",
+        "finding": "263-token held-out prompt/seed73 gives+122.15/+123.08% native request rate; candidate CPU sampler16.06% request/19.57% decode wall. Remainder is not a GPU-kernel profile.",
+        "evidence": "heldout-summary.json",
+        "decision": "Prioritize retaining shared mechanism and G4/G5; no additive gain or complete G3 claim"
+      },
+      {
+        "id": "CASCADE-FB-007",
+        "to": "Dory",
+        "kind": "negative_capacity_and_infrastructure",
+        "finding": "Frozen long prompt has2083 native tokens, exceeds2048 capacity. Cancelled without trimming/retry; native CPU-only token-budget probe matches all four observed counts and rejects it with zero model/GPU starts.",
+        "evidence": [
+          "heldout-screen.json",
+          "token-budget-qualification.json",
+          "heldout-token-preflight.json"
+        ],
+        "effort_saved": null,
+        "decision": "Reuse registered JSON native tokenizer for preflight; no fake elapsed-hours saving"
       }
     ],
     "coverage": {
       "synthetic_cases": 18,
       "oracle_runs": 3,
-      "full_model_runs": 10,
+      "full_model_runs": 15,
       "production_changes": 0,
       "overall_model_gain": null,
       "experimental_effort_saved": null,
       "efficiency": "Bounded one mechanism and two vocabulary sizes; avoided unsupported Inkling/Q38 sweeps, no time saving quantified",
-      "full_model_run_scope": "10 successful native serving processes, one recipient, no full-suite G5 qualification"
+      "full_model_run_scope": "15 successful native serving processes across G2/partial held-out confirmation, one recipient; not G5",
+      "held_out_successful_processes": 5
     },
     "open_risks": [
       "model prefill/decode tokens/s",
@@ -1986,8 +2020,8 @@
         "G0": "Measured native whole-sampler fractions at two histories; no family-wide affected fraction",
         "G1": "Serving-config sampler oracle pass; paired actual token/output/RNG-call equality, not full-vector forward-state qualification",
         "G2": "Four same-build native full-sort serving pairs, positive effects in both histories; limited ambient-desktop screen, not exclusive-device qualification",
-        "G3": "not run",
-        "G4": "not run",
+        "G3": "Partial:263 native tokens/new prompt/seed73 confirmed;2083-token block rejected at cap2048 without retry; other models/precision/depth unqualified",
+        "G4": "not run: retained shared production implementation remains next",
         "G5": "not run"
       },
       "assurance_streak_credits": 0,
@@ -2033,7 +2067,15 @@
         "failed_setup_wall_s": 7.282074600007036,
         "build_total_wall_s": null,
         "observed_prior_compile_oracle_s_rounded": 113.91
-      }
+      },
+      "held_out_campaign": {
+        "starts": 6,
+        "maximum_starts": 10,
+        "screen_wall_s": 38.2541773999983,
+        "profile_wall_s": 7.481686500002979,
+        "postprocessing_and_preservation_wall_s": null
+      },
+      "native_total_starts_including_setup_and_capacity_rejects": 17
     },
     "live_recheck": {
       "dory_head": "6e39487b9ff9c7c5b811b4298b944c81955da520",
@@ -2052,21 +2094,21 @@
       "state": "draft; human review pending",
       "feedback": "docs/experiments/cascade/DORY_FEEDBACK.md",
       "dory_issue_delivery": "Attempt failed: g-damilano/colibri has issues disabled. Feedback is published on the Cascade branch and PR, not acknowledged by Dory.",
-      "integration": "G2 evidence published on isolated branch; not merged, reviewed or installed"
+      "integration": "G2 plus partial held-out/reprofile evidence on isolated branch; no reviewed merge, G4/G5 or installation"
     },
     "next_experiment": {
-      "id": "CASCADE-Q36-SERVE-001",
-      "plan": "docs/experiments/cascade/serving-admission.json",
-      "status": "G2_SCREEN_COMPLETED_PENDING_HELD_OUT_G3",
-      "approval_receipt": "CASCADE-AUTH-20261129-001",
-      "request_url": "https://github.com/JustVugg/colibri/pull/3161#issuecomment-7239912265",
-      "inventory": "docs/experiments/cascade/recipient-inventory.json",
-      "local_candidate_catalog": "docs/experiments/cascade/local-model-candidates.json",
-      "model": "Qwen3.5-9B",
-      "weights_sha256": "b2ccc477f0a2449de299bef560b63e498cae94a2f3a3bae13df01168d77773e6",
-      "gpu_jobs_launched": 10,
+      "id": "CASCADE-Q36-G4-PROPOSAL",
+      "status": "NEXT_SOURCE_QUALIFICATION_NOT_EXECUTED",
+      "minimum_test": "Retain measured guarded radix helper default-off in shared qwen36_sample.h; exact-config rank/RNG tests, then retained-path native correctness/API/cancel and configured regression before integration",
+      "owner": "Cascade proposal, parent shared-code integration; user standing autonomous-development authority",
+      "gpu_jobs_launched": 0,
       "model_gain": null,
-      "per_block_results": "serving-summary.json"
+      "production_accepted": false,
+      "risks": [
+        "backend binary source revision unknown",
+        "full-vector/API/lifecycle/configured G5 still missing"
+      ],
+      "pr": "https://github.com/JustVugg/colibri/pull/3161"
     },
     "native_transfer_trials": [
       {
@@ -2222,6 +2264,137 @@
           "next_action": "Measure candidate-on decomposition during held-out confirmation; do not add isolated gains"
         }
       }
-    ]
+    ],
+    "held_out_trials": [
+      {
+        "id": "CASCADE-Q36-G3-001",
+        "observed": [
+          {
+            "id": "heldout_mid",
+            "prompt_tokens": 263,
+            "pairs": [
+              {
+                "block": "heldout_mid",
+                "repeat": 0,
+                "exact_outputs_tokens_stops_rng_calls": true,
+                "request_rate_change_pct": 122.15011960300939,
+                "greedy_control_change_pct": 0.24937825761190968
+              },
+              {
+                "block": "heldout_mid",
+                "repeat": 1,
+                "exact_outputs_tokens_stops_rng_calls": true,
+                "request_rate_change_pct": 123.08347490554654,
+                "greedy_control_change_pct": 0.5179354000049985
+              }
+            ],
+            "candidate_on_profile": {
+              "sampler_s": 0.0867088,
+              "prefill_and_setup_s": 0.0964904,
+              "decode_wall_s": 0.4429671,
+              "request_wall_s": 0.539859600001364,
+              "decode_remainder_not_GPU_time_s": 0.3562583,
+              "sampler_fraction_request": 0.16061361139040767,
+              "sampler_fraction_decode": 0.19574546281202373,
+              "largest_observed_wall_interval": "native_decode_remainder_not_GPU_time",
+              "full_sampler_elimination_request_gain_upper_pct": 19.134645685219787
+            },
+            "prediction_check": {
+              "both_request_pairs_positive": true,
+              "candidate_fraction_below_preregistered_30pct": true
+            },
+            "decision": "context_seed_confirmation_only; G4/G5 and other-model coverage remain pending",
+            "radix_0": {
+              "median_sampled_wall_s": 1.205856299995503,
+              "median_sampled_decode_tokens_s": 28.883,
+              "median_sampled_ttft_s": 0.12140219999855617,
+              "median_engine_peak_rss_bytes": 2773551104.0,
+              "median_total_device_sampled_peak_bytes": 9356279808.0
+            },
+            "radix_1": {
+              "median_sampled_wall_s": 0.5416739499996766,
+              "median_sampled_decode_tokens_s": 72.0275,
+              "median_sampled_ttft_s": 0.09998015000019222,
+              "median_engine_peak_rss_bytes": 2773583872.0,
+              "median_total_device_sampled_peak_bytes": 9356279808.0
+            }
+          },
+          {
+            "id": "heldout_long",
+            "pairs": [],
+            "decision": "deferred_capacity_no_retry",
+            "observed_error": {
+              "type": "RuntimeError",
+              "message": "native request error: ERROR greedy CONTEXT_EXCEEDED prompt_tokens=2083 requested=32 capacity=2048"
+            }
+          }
+        ],
+        "screen_complete": false,
+        "failure": {
+          "type": "RuntimeError",
+          "message": "native request error: ERROR greedy CONTEXT_EXCEEDED prompt_tokens=2083 requested=32 capacity=2048"
+        },
+        "continuation": {
+          "id": "CASCADE-Q36-G3-CONTINUE-001",
+          "parent_experiment": "CASCADE-Q36-G3-001",
+          "authority": "Standing explicit autonomous-development approval; this decision does not retry the failed workload",
+          "source_evidence": "heldout-screen.json",
+          "observed_failure": "Native request ERROR greedy CONTEXT_EXCEEDED prompt_tokens=2083 requested=32 capacity=2048",
+          "decision": "Cancel heldout_long and all remaining starts for that block; preserve original inputs, context cap and partial evidence. Profile only the already completed heldout_mid block.",
+          "eligible_profile_blocks": [
+            "heldout_mid"
+          ],
+          "cancelled_blocks": [
+            "heldout_long"
+          ],
+          "additional_starts_maximum": 1,
+          "same_prompt_seed_and_artifacts_required": true,
+          "retry_failed_block": false,
+          "claim": "Partial held-out context/seed evidence only; no long-block or full G3 pass"
+        },
+        "cost": {
+          "starts": 6,
+          "maximum_starts": 10,
+          "screen_wall_s": 38.2541773999983,
+          "profile_wall_s": 7.481686500002979,
+          "postprocessing_and_preservation_wall_s": null
+        },
+        "decision": "263-token seed73 confirmation; 2083-token capacity rejection preserved; no full G3 or promotion",
+        "evidence": [
+          "heldout-plan.json",
+          "heldout-screen.json",
+          "heldout-profile.json",
+          "heldout-summary.json",
+          "heldout-runtime-audit.json",
+          "heldout-preservation.json"
+        ],
+        "limitations": [
+          "New contexts/prompts/seed on one Qwen3.5-9B model, not held-out architecture/hardware/precision",
+          "Same retained CUDA backend source revision remains unknown; hashes match",
+          "Native protocol, not HTTP/agent latency; desktop coexistence, not physical exclusion",
+          "Two paired process repetitions per block; no population confidence interval",
+          "Only candidate-on profiled on held-out inputs; pilot baseline fractions belong to different workloads",
+          "Decode remainder is a wall interval including forward/transport; it is not measured GPU kernel time",
+          "The CPU-sampler elimination ceiling excludes possible transfer/synchronization effects of device sampling; those are unisolated",
+          "No full-vector forward-state, cancellation/tool/API or configured G5 regression qualification"
+        ],
+        "production_accepted": false
+      }
+    ],
+    "experimental_infrastructure": {
+      "native_token_budget": {
+        "implementation": "c/tools/cascade/token_budget.c",
+        "launch_guard": "c/tools/cascade/token_preflight.py and run_holdout.py",
+        "qualified_route": "registered Qwen JSON tokenizer, raw native prompt, no implicit BOS",
+        "evidence": [
+          "token-budget-qualification.json",
+          "heldout-token-preflight.json"
+        ],
+        "applied_to_original_heldout_screen": false,
+        "models_loaded_for_qualification": 0,
+        "gpu_jobs_for_qualification": 0,
+        "measured_experiment_hours_saved": null
+      }
+    }
   }
 }

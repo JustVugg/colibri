@@ -19,9 +19,12 @@ def main():
     result = {"experiment": plan["id"], "scope": screen["scope"],
               "production_changed": False, "promoted": False, "blocks": [],
               "screen_complete": screen["complete"], "screen_failure": screen.get("error"),
+              "prediction_longer_context_dilutes_gain": None,
+              "context_prediction_status": "not assessed when long workload is capacity-rejected; do not reuse pilot as a substitute replicate",
               "partial_continuation": profile.get("continuation"),
               "cost": {"starts": len(ledger["attempts"]), "maximum_starts": plan["budget"]["maximum_starts"],
-                       "screen_wall_s": screen["total_wall_s"], "profile_wall_s": profile["total_wall_s"]},
+                       "screen_wall_s": screen["total_wall_s"], "profile_wall_s": profile["total_wall_s"],
+                       "postprocessing_and_preservation_wall_s": None},
               "limits": [
                   "New contexts/prompts/seed on one Qwen3.5-9B model, not held-out architecture/hardware/precision",
                   "Same retained CUDA backend source revision remains unknown; hashes match",
@@ -29,11 +32,13 @@ def main():
                   "Two paired process repetitions per block; no population confidence interval",
                   "Only candidate-on profiled on held-out inputs; pilot baseline fractions belong to different workloads",
                   "Decode remainder is a wall interval including forward/transport; it is not measured GPU kernel time",
+                  "The CPU-sampler elimination ceiling excludes possible transfer/synchronization effects of device sampling; those are unisolated",
                   "No full-vector forward-state, cancellation/tool/API or configured G5 regression qualification"]}
     lines = ["# Held-out Qwen confirmation and candidate-on profile", "",
              "**Scoped context/prompt/seed confirmation; no production/default change.**",
              "Same pinned Qwen3.5-9B/Q6_K/F32 engine and backend, seed73 (pilot42).",
-             "Two new prompt/context blocks; two AB/BA pairs each, profiling off.",
+             "Two blocks were preregistered; only the 263-token block completed two AB/BA",
+             "pairs. The 2,083-token block was rejected at capacity 2,048 and cancelled.",
              "Separate candidate-on profiling preserves the trace-free candidate trajectory.", "",
              "| Native prompt tokens | Paired native request-rate changes | Greedy control changes | Candidate sampler/request | Candidate sampler/decode |",
              "|---:|---|---|---:|---:|"]
@@ -43,7 +48,7 @@ def main():
         if len(pairs) != 2:
             result["blocks"].append({"id": name, "pairs": pairs,
                 "decision": "deferred_capacity_no_retry", "observed_error": screen.get("error")})
-            lines.append(f'| heldout_long: rejected at2083 | No candidate timing; cap2048 | cancelled | not measured | not measured |')
+            lines.append('| heldout_long: rejected at 2,083 | No candidate timing; cap 2,048 | cancelled | not measured | not measured |')
             continue
         profiles = [r for r in profile["runs"] if r["block"] == name]
         if not profiles:
@@ -91,6 +96,7 @@ def main():
     if len(confirmed) == 2:
         medians = [statistics.median(p["request_rate_change_pct"] for p in b["pairs"]) for b in confirmed]
         result["prediction_longer_context_dilutes_gain"] = medians[0] > medians[1]
+        result["context_prediction_status"] = "assessed within held-out blocks only"
     lines += ["", "## Residual opportunity and stopping decision", "",
               "The post-change wall decomposition is measured separately from performance",
               "pairs. Do not compare candidate-on held-out fractions with pilot baseline",
@@ -112,6 +118,8 @@ def main():
               "## Cost, preservation and limits", "",
               f'New campaign: {len(ledger["attempts"])} starts (cap10), '
               f'{screen["total_wall_s"]:.2f}s screen + {profile["total_wall_s"]:.2f}s diagnostics.',
+              "Postprocessing and preservation-check wall time are not included in those",
+              "native experiment durations; no fully instrumented total developer-cost claim.",
               "The long input was rejected at2083 native tokens against cap2048. It was",
               "not trimmed/retried and its remaining starts were cancelled. One explicit",
               "partial continuation profiled only the completed263-token block; this is",

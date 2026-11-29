@@ -33,7 +33,7 @@ class RegistryTests(unittest.TestCase):
     def test_no_false_model_promotion(self):
         self.assertFalse(self.results["promoted"])
         if "native_transfer_trials" in self.registry:
-            self.assertEqual(self.registry["coverage"]["full_model_runs"], 10)
+            self.assertEqual(self.registry["coverage"]["full_model_runs"], 15 if "held_out_trials" in self.registry else 10)
         else:
             self.assertEqual(self.registry["coverage"]["full_model_runs"], 0)
         self.assertIsNone(self.registry["coverage"]["overall_model_gain"])
@@ -135,6 +135,14 @@ class RegistryTests(unittest.TestCase):
             self.assertTrue(run["log_hash_matches"])
             self.assertTrue(run["full_chain_activated"])
             self.assertEqual(run["fallback_error_matches"], 0)
+        held = json.loads((OUT / "heldout-summary.json").read_text())
+        trial = self.registry["held_out_trials"][0]
+        self.assertEqual(trial["observed"], held["blocks"])
+        self.assertFalse(trial["screen_complete"])
+        self.assertFalse(trial["production_accepted"])
+        self.assertIn("Partial", self.registry["procedure"]["gate_status"]["G3"])
+        self.assertEqual(self.registry["coverage"]["held_out_successful_processes"], 5)
+        self.assertEqual(self.registry["next_experiment"]["status"], "NEXT_SOURCE_QUALIFICATION_NOT_EXECUTED")
 
 
 if __name__ == "__main__":

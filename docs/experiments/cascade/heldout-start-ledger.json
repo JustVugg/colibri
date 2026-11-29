@@ -31,6 +31,12 @@
       "block": "heldout_long",
       "repeat": 0,
       "radix": 0
+    },
+    {
+      "phase": "profile",
+      "block": "heldout_mid",
+      "repeat": 0,
+      "radix": 1
     }
   ]
 }

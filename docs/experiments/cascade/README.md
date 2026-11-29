@@ -4,6 +4,7 @@ Bounded transfer proposal on `feat/colibri-optimisation-cascade`, based on
 `upstream/dev` `ab98f29f`, not on unmerged Dory code.
 
 - [Measured Qwen native-serving result](SERVING_RESULTS.md): four exact-output G2 pairs after explicit user approval; not G3–G5, integration or deployment.
+- [Held-out confirmation and candidate-on profile](HELDOUT_RESULTS.md): 263-token/seed73 confirmation; 2083-token block cancelled at fixed capacity. Partial G3 scope only.
 - [Results and limitations](RESULTS.md)
 - [Frozen qualifying plan](PLAN.md)
 - [Recipient landscape and dependencies](LANDSCAPE.md)
@@ -78,9 +79,40 @@ ledger. It cleans up only its owned engine. `audit_serving_logs.py` verifies
 preserved private stderr identities and full-chain activation without publishing
 machine paths. `serving-preservation.json` verifies post-run original full-weight,
 configuration/tokenizer and installed-reference hashes. No installed change.
-The bounded native G2 gains are model/regime/hardware-specific; no G3–G5,
+The bounded native gains are model/regime/hardware-specific; no whole-G3/G4/G5,
 canonical CALR/AST compliance, 10/10/5 streak, deployment, aggregate model gain
 or global convergence is claimed.
+
+## Held-out successor and capacity preflight
+
+`heldout-plan.json` froze two new prompts, seed73, AB/BA orders and a separate
+10-start budget before execution. The263-token block completed two pairs and
+one candidate-on profile with identical trajectories. The other prompt had2083
+native tokens, exceeding the unchanged2048 capacity; its remaining work was
+cancelled, not shortened/retried. `heldout-continuation.json` permits profiling
+only the completed block. Six starts were used; the original11-start ledger
+and all earlier observations remain untouched.
+
+`token_budget.c` reuses Colibri's existing native tokenizer without loading a
+model or building CUDA. `token-budget-qualification.json` verifies all four
+observed counts (51/1437/263/2083). The CPU-only guard rejects the2083-token
+prompt with exit4 and zero model/GPU starts; see `heldout-token-preflight.json`.
+It was added **after** the recorded capacity failure, not retroactively claimed
+to have protected the original run. Future `run_holdout.py` launches require
+that qualified guard and matching source/tokenizer/executable identities.
+
+To qualify/use this guard on this approved Windows setup:
+
+```sh
+python c/tools/cascade/qualify_token_budget.py --output NEW_QUALIFICATION.json
+python c/tools/cascade/token_preflight.py --qualification NEW_QUALIFICATION.json --prompts docs/experiments/cascade/heldout-prompts.json --tokenizer PATH_TO_REGISTERED_TOKENIZER_JSON --output NEW_RECEIPT.json
+```
+
+Expected exit4 means capacity denied, not model inference failure. Only the
+registered JSON/raw-native-prompt route is qualified; do not substitute it for
+HTTP chat-template or unrelated tokenizer contracts. No experiment-hours
+saving is quantified. Runtime plan byte hashes preserve their original
+LF/CRLF form; CI permits only that exact newline transport equivalence.
 
 ## Feedback to Dory / rollback
 

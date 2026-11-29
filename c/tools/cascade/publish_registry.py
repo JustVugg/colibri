@@ -242,6 +242,62 @@ def main():
         registry["next_experiment"]["per_block_results"] = "serving-summary.json"
         registry["next_experiment"]["gpu_jobs_launched"] = 10
         registry["publication"]["integration"] = "G2 evidence published on isolated branch; not merged, reviewed or installed"
+    holdout_path = OUT / "heldout-summary.json"
+    if holdout_path.exists():
+        held = json.loads(holdout_path.read_text())
+        hs = json.loads((OUT / "heldout-screen.json").read_text())
+        hp = json.loads((OUT / "heldout-profile.json").read_text())
+        completed = sum(r["complete"] for r in hs["runs"] + hp["runs"])
+        registry["held_out_trials"] = [{
+            "id": held["experiment"], "observed": held["blocks"],
+            "screen_complete": held["screen_complete"], "failure": held["screen_failure"],
+            "continuation": held["partial_continuation"], "cost": held["cost"],
+            "decision": "263-token seed73 confirmation; 2083-token capacity rejection preserved; no full G3 or promotion",
+            "evidence": ["heldout-plan.json", "heldout-screen.json", "heldout-profile.json",
+                         "heldout-summary.json", "heldout-runtime-audit.json", "heldout-preservation.json"],
+            "limitations": held["limits"], "production_accepted": False}]
+        registry["coverage"]["full_model_runs"] += completed
+        registry["coverage"]["full_model_run_scope"] = "15 successful native serving processes across G2/partial held-out confirmation, one recipient; not G5"
+        registry["coverage"]["held_out_successful_processes"] = completed
+        registry["evidence_cost"]["held_out_campaign"] = held["cost"]
+        registry["evidence_cost"]["native_total_starts_including_setup_and_capacity_rejects"] = 17
+        registry["procedure"]["gate_status"]["G3"] = "Partial:263 native tokens/new prompt/seed73 confirmed;2083-token block rejected at cap2048 without retry; other models/precision/depth unqualified"
+        registry["procedure"]["gate_status"]["G4"] = "not run: retained shared production implementation remains next"
+        registry["dependency_edges"].extend([["native_token_budget", "model_launch"], ["model_launch", "serving"]])
+        registry["compatibility"]["Qwen3.5-9B-Q6_K"]["M03"] = "G2 plus263-token seed73 confirmation, candidate-on sampler/request16.06%; not whole-family or G4/G5"
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 3
+        cue["cascade"]["actual_results"].extend(["heldout-screen.json", "heldout-profile.json", "heldout-summary.json"])
+        cue["cascade"]["acceptance_status"] = "partial_held_out_confirmation_not_production_accepted"
+        cue["cascade"]["next_actions"] = [
+            "Retain exact default-off helper in shared source; test actual retained build before G4/G5",
+            "Use native tokenizer-only budget checks before future GPU startup",
+            "Do not spend a device-sampler rewrite without isolating residual transfer/sync costs"]
+        registry["feedback"].extend([
+            {"id": "CASCADE-FB-006", "to": "Dory", "kind": "held_out_confirmation_and_reprofile",
+             "finding": "263-token held-out prompt/seed73 gives+122.15/+123.08% native request rate; candidate CPU sampler16.06% request/19.57% decode wall. Remainder is not a GPU-kernel profile.",
+             "evidence": "heldout-summary.json", "decision": "Prioritize retaining shared mechanism and G4/G5; no additive gain or complete G3 claim"},
+            {"id": "CASCADE-FB-007", "to": "Dory", "kind": "negative_capacity_and_infrastructure",
+             "finding": "Frozen long prompt has2083 native tokens, exceeds2048 capacity. Cancelled without trimming/retry; native CPU-only token-budget probe matches all four observed counts and rejects it with zero model/GPU starts.",
+             "evidence": ["heldout-screen.json", "token-budget-qualification.json", "heldout-token-preflight.json"],
+             "effort_saved": None, "decision": "Reuse registered JSON native tokenizer for preflight; no fake elapsed-hours saving"}])
+        registry["experimental_infrastructure"] = {
+            "native_token_budget": {
+                "implementation": "c/tools/cascade/token_budget.c",
+                "launch_guard": "c/tools/cascade/token_preflight.py and run_holdout.py",
+                "qualified_route": "registered Qwen JSON tokenizer, raw native prompt, no implicit BOS",
+                "evidence": ["token-budget-qualification.json", "heldout-token-preflight.json"],
+                "applied_to_original_heldout_screen": False,
+                "models_loaded_for_qualification": 0, "gpu_jobs_for_qualification": 0,
+                "measured_experiment_hours_saved": None}}
+        registry["next_experiment"] = {
+            "id": "CASCADE-Q36-G4-PROPOSAL", "status": "NEXT_SOURCE_QUALIFICATION_NOT_EXECUTED",
+            "minimum_test": "Retain measured guarded radix helper default-off in shared qwen36_sample.h; exact-config rank/RNG tests, then retained-path native correctness/API/cancel and configured regression before integration",
+            "owner": "Cascade proposal, parent shared-code integration; user standing autonomous-development authority",
+            "gpu_jobs_launched": 0, "model_gain": None, "production_accepted": False,
+            "risks": ["backend binary source revision unknown", "full-vector/API/lifecycle/configured G5 still missing"],
+            "pr": "https://github.com/JustVugg/colibri/pull/3161"}
+        registry["publication"]["integration"] = "G2 plus partial held-out/reprofile evidence on isolated branch; no reviewed merge, G4/G5 or installation"
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

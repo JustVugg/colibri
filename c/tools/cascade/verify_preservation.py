@@ -9,7 +9,10 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model-dir", type=Path, required=True)
     p.add_argument("--reference-runtime", type=Path, required=True)
+    p.add_argument("--output", type=Path, default=OUT / "serving-preservation.json")
     args = p.parse_args()
+    if args.output.exists():
+        raise RuntimeError("Refusing to overwrite an earlier preservation receipt")
     inventory = json.loads((OUT / "recipient-inventory.json").read_text())
     build = json.loads((OUT / "serving-build.json").read_text())
     link = json.loads((args.model_dir / "gguf.json").read_text())
@@ -23,7 +26,7 @@ def main():
     report = {"scope": "Read-only post-trial hashes against pre-trial inventory/copied reference identities",
               "checks": receipts, "passed": all(receipts.values()),
               "does_not_prove": "No claim about unrelated installed files or task-quality regression coverage"}
-    atomic(OUT / "serving-preservation.json", report)
+    atomic(args.output, report)
     print(json.dumps(report, indent=2))
     if not report["passed"]:
         raise SystemExit(1)

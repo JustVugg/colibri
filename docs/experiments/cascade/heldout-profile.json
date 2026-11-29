@@ -1,0 +1,297 @@
+{
+  "experiment": "CASCADE-Q36-G3-001",
+  "phase": "profile",
+  "plan_sha256": "6c14338be79ab926fc8dd20335fff6785a5ed0aad19d6a78e74769e32cf4675e",
+  "runner_sha256": "e8a6caaa96f68489021d10c757e5ce84056909ab3272740072621e3dcd4d85dc",
+  "source_commit": "805759468b195e3e5f6ad50eedcffa07f0d264ee",
+  "artifacts": {
+    "candidate.exe": {
+      "bytes": 3219992,
+      "sha256": "30228d805608ec20bc09f45b2182eee38cb70e398a6500bf9dd651a94f2c2670"
+    },
+    "coli_cuda.dll": {
+      "bytes": 118558208,
+      "sha256": "e73e6c5aa2d6d5ef6486265b3db6582676b893017937f5e0cd5aaed9f8420cf6"
+    },
+    "cudart64_12.dll": {
+      "bytes": 573952,
+      "sha256": "c2c9a9c22a9bcba90e261825968836787b331038047a26770cffb7a583c28344"
+    },
+    "original.exe": {
+      "bytes": 3218595,
+      "sha256": "487d4e29eaa9cb286545c0e01b71acb1dc3f04fbef66ceed5900bf124fcce169"
+    }
+  },
+  "environment": {
+    "SERVE": "1",
+    "SERVE_BATCH": "1",
+    "KV_SLOTS": "1",
+    "SEED": "73",
+    "Q36_MAXT": "2048",
+    "COLI_KV_PREFIX": "0",
+    "COLI_LOOKUP": "0",
+    "Q36_MTP": "0",
+    "COLI_CUDA_CHAIN": "1",
+    "OMP_NUM_THREADS": "8",
+    "COLI_NO_OMP_TUNE": "1",
+    "USAGE_SAVE": "0",
+    "COLI_CUDA": "1"
+  },
+  "runs": [
+    {
+      "block": "heldout_mid",
+      "repeat": 0,
+      "radix": 1,
+      "requests": [
+        {
+          "request": "greedy",
+          "prompt_tokens": 263,
+          "generated_tokens": 32,
+          "limit_reached": 1,
+          "wall_s": 0.4685396999993827,
+          "ttft_s": 0.11200979999557603,
+          "inter_DATA_s": [
+            0.01167570000689011,
+            0.011460299996542744,
+            0.011474400002043694,
+            0.011466399999335408,
+            0.011470400000689551,
+            0.011557399993762374,
+            0.011515600010170601,
+            0.011589299989282154,
+            0.01160100000561215,
+            0.011459700006525964,
+            0.011476999992737547,
+            0.011475899998913519,
+            0.011546399997314438,
+            0.011448600009316579,
+            0.01142470000195317,
+            0.01146469998639077,
+            0.011504900001455098,
+            0.011460400011856109,
+            0.011461899994174019,
+            0.011443199997302145,
+            0.011465100003988482,
+            0.011493300000438467,
+            0.011494799997308291,
+            0.011483599999337457,
+            0.011491199998999946,
+            0.011433599996962585,
+            0.011496899998746812,
+            0.011499100000946783,
+            0.011438000001362525,
+            0.011442300005001016,
+            0.011525099995196797
+          ],
+          "emitted_tokens_per_total_wall_s": 68.29730757082518,
+          "native_decode_tokens_per_s": 89.801,
+          "output_sha256": "f603f2fcd813a476c48bdf8a5ad04aa41649c28ee905a971b2a9b488d15bd133",
+          "output_bytes": 112,
+          "native_PROF": [
+            "0.356343",
+            "263",
+            "32",
+            "0.000000",
+            "0.000000",
+            "0.000000",
+            "0.000000",
+            "0.000000",
+            "32"
+          ],
+          "diagnostic": {
+            "request": "greedy",
+            "calls": 32,
+            "rng_calls": 0,
+            "token_hash": "52dd3bdb6e5deb16",
+            "profile": 1,
+            "sampler_s": 0.0007034,
+            "prefill_s": 0.1118751,
+            "decode_s": 0.3563427,
+            "radix": 1
+          },
+          "prefill_tokens_per_s": 2350.835887520994,
+          "sampler_fraction_request_wall": 0.001501260192041201,
+          "sampler_fraction_native_decode_wall": 0.001973942499734104,
+          "ideal_full_removal_upper_gain_pct": 0.15035173628059617
+        },
+        {
+          "request": "sampled",
+          "prompt_tokens": 263,
+          "generated_tokens": 32,
+          "limit_reached": 1,
+          "wall_s": 0.539859600001364,
+          "ttft_s": 0.09914190000563394,
+          "inter_DATA_s": [
+            0.014104599991696887,
+            0.01411960000405088,
+            0.014076299994485453,
+            0.01441540000087116,
+            0.014503099999274127,
+            0.014836400005151518,
+            0.01402119999693241,
+            0.014080699998885393,
+            0.014081600005738437,
+            0.014038699999218807,
+            0.014054700004635379,
+            0.014152899995679036,
+            0.014285600002040155,
+            0.014627700002165511,
+            0.014106099988566712,
+            0.014093700010562316,
+            0.014208599997800775,
+            0.0140796999912709,
+            0.01401520000945311,
+            0.014162199993734248,
+            0.01431090000551194,
+            0.014400999993085861,
+            0.014030500009539537,
+            0.014022799994563684,
+            0.014169899994158186,
+            0.01432570000179112,
+            0.014158500009216368,
+            0.01413969999703113,
+            0.01426549999450799,
+            0.014473400005954318,
+            0.014101399996434338
+          ],
+          "emitted_tokens_per_total_wall_s": 59.27467067348464,
+          "native_decode_tokens_per_s": 72.24,
+          "output_sha256": "f603f2fcd813a476c48bdf8a5ad04aa41649c28ee905a971b2a9b488d15bd133",
+          "output_bytes": 112,
+          "native_PROF": [
+            "0.442967",
+            "263",
+            "32",
+            "0.000000",
+            "0.000000",
+            "0.000000",
+            "0.000000",
+            "0.000000",
+            "32"
+          ],
+          "diagnostic": {
+            "request": "sampled",
+            "calls": 32,
+            "rng_calls": 32,
+            "token_hash": "52dd3bdb6e5deb16",
+            "profile": 1,
+            "sampler_s": 0.0867088,
+            "prefill_s": 0.0964904,
+            "decode_s": 0.4429671,
+            "radix": 1
+          },
+          "prefill_tokens_per_s": 2725.6597547528045,
+          "sampler_fraction_request_wall": 0.16061361139040767,
+          "sampler_fraction_native_decode_wall": 0.19574546281202373,
+          "ideal_full_removal_upper_gain_pct": 19.134645685219787
+        }
+      ],
+      "complete": true,
+      "pid": 29856,
+      "load_s": 6.026861000005738,
+      "loaded_modules": {
+        "coli_cuda.dll": {
+          "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-serving-25idokkb\\c\\coli_cuda.dll",
+          "sha256": "e73e6c5aa2d6d5ef6486265b3db6582676b893017937f5e0cd5aaed9f8420cf6"
+        },
+        "cudart64_12.dll": {
+          "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-serving-25idokkb\\c\\cudart64_12.dll",
+          "sha256": "c2c9a9c22a9bcba90e261825968836787b331038047a26770cffb7a583c28344"
+        }
+      },
+      "warmup": {
+        "request": "warmup",
+        "prompt_tokens": 51,
+        "generated_tokens": 8,
+        "limit_reached": 1,
+        "wall_s": 0.23989369999617338,
+        "ttft_s": 0.15886529999261256,
+        "inter_DATA_s": [
+          0.011708000005455688,
+          0.011511499993503094,
+          0.01152610000281129,
+          0.011454100007540546,
+          0.01150029999553226,
+          0.011495600003399886,
+          0.011574299991480075
+        ],
+        "emitted_tokens_per_total_wall_s": 33.34810376482422,
+        "native_decode_tokens_per_s": 98.919,
+        "output_sha256": "8d85aa3b87d04355de65c944bac59383a786573928b3e6f9d875d690dd5d4997",
+        "output_bytes": 37,
+        "native_PROF": [
+          "0.080874",
+          "51",
+          "8",
+          "0.000000",
+          "0.000000",
+          "0.000000",
+          "0.000000",
+          "0.000000",
+          "8"
+        ],
+        "diagnostic": {
+          "request": "warmup",
+          "calls": 8,
+          "rng_calls": 0,
+          "token_hash": "05d3f3753145ac6c",
+          "profile": 1,
+          "sampler_s": 0.0001537,
+          "prefill_s": 0.1586742,
+          "decode_s": 0.0808739,
+          "radix": 1
+        },
+        "prefill_tokens_per_s": 321.41331104867714,
+        "sampler_fraction_request_wall": 0.0006407004435816852,
+        "sampler_fraction_native_decode_wall": 0.0019004895275237129,
+        "ideal_full_removal_upper_gain_pct": 0.06411112038142708
+      },
+      "exit_code": 0,
+      "owned_process_exited": true,
+      "memory": {
+        "samples": 120,
+        "target_interval_s": 0.05,
+        "observer_api_seconds": 0.013199300083215348,
+        "engine_peak_working_set_bytes": 2773565440,
+        "engine_sampled_peak_private_bytes": 8639946752,
+        "total_device_sampled_peak_used_bytes": 9356279808,
+        "total_device_min_used_bytes": 2124148736,
+        "total_device_util_range_pct": [
+          0,
+          94
+        ],
+        "scope": "engine process; total GPU includes desktop/foreign allocations. Sampled GPU peak is a lower bound, not isolated process VRAM."
+      },
+      "private_log_basename": "heldout-profile-heldout_mid-0-1.log",
+      "private_log_sha256": "a798afe0a423961d06922a26924b5af71768d2bd0366daca3b59711b2a472f58",
+      "private_memory_series_basename": "heldout-profile-heldout_mid-0-1-memory.json",
+      "private_memory_series_sha256": "c8662c9d83cd0f1db27624d6e0a00a3b9303d0739437d4315f19e59cb62b09f6",
+      "fallback_errors": 0,
+      "profile_off_trajectory_matches": true
+    }
+  ],
+  "pairs": [],
+  "complete": true,
+  "promoted": false,
+  "scope": "held-out native Qwen3.5-9B prompt/context/seed confirmation; not other models or G4/G5",
+  "isolation": "single experimental engine family; ambient desktop not forcibly excluded",
+  "continuation": {
+    "id": "CASCADE-Q36-G3-CONTINUE-001",
+    "parent_experiment": "CASCADE-Q36-G3-001",
+    "authority": "Standing explicit autonomous-development approval; this decision does not retry the failed workload",
+    "source_evidence": "heldout-screen.json",
+    "observed_failure": "Native request ERROR greedy CONTEXT_EXCEEDED prompt_tokens=2083 requested=32 capacity=2048",
+    "decision": "Cancel heldout_long and all remaining starts for that block; preserve original inputs, context cap and partial evidence. Profile only the already completed heldout_mid block.",
+    "eligible_profile_blocks": [
+      "heldout_mid"
+    ],
+    "cancelled_blocks": [
+      "heldout_long"
+    ],
+    "additional_starts_maximum": 1,
+    "same_prompt_seed_and_artifacts_required": true,
+    "retry_failed_block": false,
+    "claim": "Partial held-out context/seed evidence only; no long-block or full G3 pass"
+  },
+  "total_wall_s": 7.481686500002979
+}

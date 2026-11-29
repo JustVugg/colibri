@@ -8,6 +8,7 @@ import re
 import subprocess
 import time
 from run_serving import OUT, Engine, atomic, fingerprint, validate_environment
+from token_preflight import check_budgets
 
 
 def compare(a, b):
@@ -92,6 +93,15 @@ def main():
             assert len(pairs) == 2
             if all(pair["request_rate_change_pct"] > 0 for pair in pairs):
                 cells.append((block["id"], 0, 1))
+    selected = {block: prompts[block] for block, _, _ in cells}
+    selected["warmup"] = warmup
+    report["native_token_preflight"] = check_budgets(
+        selected, Path(env["SNAP"]) / "tokenizer.json")
+    if not report["native_token_preflight"]["fits_all"]:
+        report["error"] = {"type": "NativeTokenBudget", "message": "Capacity preflight rejected before any model start"}
+        report["total_wall_s"] = time.perf_counter() - campaign_start
+        atomic(output, report)
+        raise RuntimeError(report["error"]["message"])
     atomic(output, report)
     try:
         for block, repeat, flag in cells:
@@ -115,9 +125,11 @@ def main():
                     assert Path(module["path"]).parent == exe.parent
                     assert module["sha256"] == plan["artifacts"][name]["sha256"]
                 run["warmup"] = engine.ask("warmup", warmup, 8, 0.)
+                assert run["warmup"]["prompt_tokens"] == report["native_token_preflight"]["prompts"]["warmup"]["native_prompt_tokens"]
                 assert any(re.search(r"\[chain\] qwen36: 32 layers on CUDA device", s) for s in engine.logs)
                 for name, temperature in (("greedy", 0.), ("sampled", .7)):
                     result = engine.ask(name, prompts[block], 32, temperature)
+                    assert result["prompt_tokens"] == report["native_token_preflight"]["prompts"][block]["native_prompt_tokens"]
                     if result["prompt_tokens"] + 32 > 2048:
                         raise RuntimeError("held-out prompt capacity; no truncation/shape reduction permitted")
                     diag = result["diagnostic"]
