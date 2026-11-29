@@ -23,6 +23,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--plan", type=Path, default=OUT / "qwen-fixture-plan.json")
     parser.add_argument("--output", type=Path, default=OUT / "qwen-fixture-build.json")
+    parser.add_argument("--resume", type=Path)
     args = parser.parse_args()
     destination = args.output
     assert not destination.exists(), "No implicit retry/overwrite"
@@ -35,11 +36,22 @@ def main():
     platform_tag = sysconfig.get_platform().replace("-", "_")
     assert f"-{tag}-{tag}-{platform_tag}.whl" in plan["dependencies"]["torch"], "wheel/interpreter ABI mismatch before environment creation"
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT).decode().strip()
-    private = Path(tempfile.mkdtemp(prefix="cascade-qwen-fixture-",
-                                  dir=Path(os.environ["LOCALAPPDATA"]) / "Temp/opencode"))
-    raw = subprocess.check_output(["git", "-c", "core.autocrlf=false", "archive", "--format=zip", commit], cwd=ROOT)
-    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-        archive.extractall(private / "source")
+    prior = None
+    if args.resume:
+        prior = json.loads(args.resume.read_text(encoding="utf-8"))
+        assert plan["resume_prior_receipt"] == args.resume.name
+        assert not prior["complete"] and prior["error"]["type"] == "UnicodeDecodeError"
+        assert prior["steps"][-1]["name"] == "resolve-binary-dependencies"
+        assert prior["steps"][-1]["exit_code"] == 0
+        assert not any(s["name"] == "install-private-pinned-wheels" for s in prior["steps"])
+        private = Path(prior["private_directory"])
+        commit = prior["source_commit"]
+    else:
+        private = Path(tempfile.mkdtemp(prefix="cascade-qwen-fixture-",
+                                      dir=Path(os.environ["LOCALAPPDATA"]) / "Temp/opencode"))
+        raw = subprocess.check_output(["git", "-c", "core.autocrlf=false", "archive", "--format=zip", commit], cwd=ROOT)
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            archive.extractall(private / "source")
     c = private / "source/c"
     env_path = private / "venv"
     keep = {"systemroot", "windir", "comspec", "temp", "tmp", "path", "pathext",
@@ -55,6 +67,10 @@ def main():
               "python_version": sys.version, "python_tag": tag, "platform_tag": platform_tag,
               "private_directory": str(private), "steps": [], "complete": False,
               "GPU_model_starts": 0, "installed_changes": False, "G5": "HOLD: fixture provisioning only"}
+    if prior:
+        report["resumed_resolution_sha256"] = digest(private / "resolution.json")
+        report["prior_receipt_sha256"] = digest(args.resume)
+        report["prior_setup_cost_s"] = prior["wall_s"]
 
     def checkpoint():
         report["wall_s"] = time.perf_counter() - began
@@ -89,7 +105,8 @@ def main():
 
     checkpoint()
     try:
-        run([sys.executable, "-m", "venv", env_path], "create-private-venv")
+        if not prior:
+            run([sys.executable, "-m", "venv", env_path], "create-private-venv")
         python = env_path / "Scripts/python.exe"
         requirements = [
             "torch @ " + plan["dependencies"]["torch"],
@@ -98,10 +115,11 @@ def main():
             "numpy==" + plan["dependencies"]["numpy"]
         ]
         resolution = private / "resolution.json"
-        run([python, "-m", "pip", "install", "--dry-run", "--ignore-installed",
-             "--only-binary=:all:", "--no-input", "--index-url", "https://pypi.org/simple",
-             "--report", resolution, *requirements], "resolve-binary-dependencies")
-        installs = json.loads(resolution.read_text())["install"]
+        if not prior:
+            run([python, "-m", "pip", "install", "--dry-run", "--ignore-installed",
+                 "--only-binary=:all:", "--no-input", "--index-url", "https://pypi.org/simple",
+                 "--report", resolution, *requirements], "resolve-binary-dependencies")
+        installs = json.loads(resolution.read_text(encoding="utf-8"))["install"]
         packages = []
         for package in installs:
             remaining = 900 - (time.perf_counter() - began)
