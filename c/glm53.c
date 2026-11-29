@@ -6051,9 +6051,17 @@ static size_t g53_places_plan_bytes(const GModel *m) {
 #endif
     if (!fr) return 0;
     const Cfg *c = &m->c; const size_t rows = (size_t)g53_slot_ctx_env();
+    /* the latent's element as the chain will take it (COLI_VK_KV16, COLI_CUDA_KV16: float16 where the device does) */
+    size_t le = 4;
+#ifdef COLI_CUDA
+    if (xt_cuda()) le = g53u_lat16_want(c) ? 2 : 4;
+#endif
+#ifdef COLI_VULKAN
+    if (!xt_cuda()) le = g53c_lat16_want(c) ? 2 : 4;
+#endif
     size_t per = 0;
     for (int i = 0; i < c->n_layers; i++)
-        per += c->is_full[i] ? rows * (c->kv_lora + 2 * (size_t)c->index_hd) * 4 + (rows / c->index_kpool + 1) * c->index_hd * 4
+        per += c->is_full[i] ? rows * c->kv_lora * le + rows * 2 * (size_t)c->index_hd * 4 + (rows / c->index_kpool + 1) * c->index_hd * 4
                              : (size_t)3 * c->kda_proj * c->conv_k * 4 + (size_t)c->kda_heads * c->kda_hd * c->kda_hd * 4;
     const size_t margin = (size_t)512 << 20, avail = fr / 2;
     int p = 1;

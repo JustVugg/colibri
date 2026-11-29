@@ -233,7 +233,7 @@ static int g53c_place_of(const G53Chain *ch, const GSession *s) {
 static size_t g53c_place_bytes(const G53Chain *ch, const GModel *m) {
     const Cfg *c = &m->c; size_t b = 0;
     for (int i = ch->lo; i < ch->lo + ch->n; i++)
-        b += c->is_full[i] ? (size_t)ch->dev_rows * c->kv_lora * 4 + 2 * (size_t)ch->cap * c->index_hd * 4 +
+        b += c->is_full[i] ? (size_t)ch->dev_rows * c->kv_lora * (ch->lat16 ? 2 : 4) + 2 * (size_t)ch->cap * c->index_hd * 4 +
                              ((size_t)ch->cap / c->index_kpool + 1) * c->index_hd * 4
                            : (size_t)3 * c->kda_proj * c->conv_k * 4 + (size_t)c->kda_heads * c->kda_hd * c->kda_hd * 4;
     return b;
@@ -268,8 +268,9 @@ static int g53c_place_new(G53Chain *ch, const GModel *m) {
     }
     for (int i = ch->lo; i < L && ok; i++) {
         if (c->is_full[i]) {
-            p.kv[i].lat = vkc_buf((size_t)ch->dev_rows * c->kv_lora * sizeof(float), VKC_DEV);
-            p.kv[i].cap = ch->dev_rows;
+            /* the chain's latent element (float16 with COLI_VK_KV16): a place's rows go up and are read as its own */
+            p.kv[i].lat = vkc_buf((size_t)ch->dev_rows * c->kv_lora * (ch->lat16 ? 2 : sizeof(float)), VKC_DEV);
+            p.kv[i].cap = ch->dev_rows; p.kv[i].h = ch->lat16;
             p.ik[i] = vkc_buf((size_t)ch->cap * ID * sizeof(float), VKC_DEV);
             p.ig[i] = vkc_buf((size_t)ch->cap * ID * sizeof(float), VKC_DEV);
             p.pk[i] = vkc_buf((size_t)(ch->cap / pool + 1) * ID * sizeof(float), VKC_DEV);

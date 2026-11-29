@@ -471,7 +471,8 @@ static int g53u_place_of(const G53U *ch, const GSession *s) {
 static size_t g53u_place_bytes(const G53U *ch, const GModel *m) {
     const Cfg *c = &m->c; size_t b = 0;
     for (int i = 0; i < c->n_layers; i++)
-        b += c->is_full[i] ? (size_t)ch->cap * (c->kv_lora + 2 * c->index_hd) * 4 + ((size_t)ch->cap / c->index_kpool + 1) * c->index_hd * 4
+        b += c->is_full[i] ? (size_t)ch->cap * c->kv_lora * (ch->lat16 ? 2 : 4) + (size_t)ch->cap * 2 * c->index_hd * 4 +
+                             ((size_t)ch->cap / c->index_kpool + 1) * c->index_hd * 4
                            : (size_t)3 * c->kda_proj * c->conv_k * 4 + (size_t)c->kda_heads * c->kda_hd * c->kda_hd * 4;
     return b;
 }
@@ -505,7 +506,7 @@ static int g53u_place_new(G53U *ch, const GModel *m) {
     }
     for (int i = 0; i < L && ok; i++) {
         if (c->is_full[i])
-            ok = (p.lat[i] = cc_buf((size_t)ch->cap * c->kv_lora * sizeof(float), CC_DEV)) &&
+            ok = (p.lat[i] = cc_buf((size_t)ch->cap * c->kv_lora * (ch->lat16 ? 2 : sizeof(float)), CC_DEV)) &&   /* the chain's element */
                  (p.ik[i] = cc_buf((size_t)ch->cap * ID * sizeof(float), CC_DEV)) && (p.ig[i] = cc_buf((size_t)ch->cap * ID * sizeof(float), CC_DEV)) &&
                  (p.pk[i] = cc_buf((size_t)(ch->cap / pool + 1) * ID * sizeof(float), CC_DEV));
         else
