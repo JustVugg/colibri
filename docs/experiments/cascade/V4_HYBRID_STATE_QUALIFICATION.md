@@ -76,3 +76,7 @@ Prior fixture/oracle/scratch/resident-codegen integration blockers remain.
 No Make integration, native-regression inventory credit, model/G3 gain or
 recipient API/tools/cancellation/default/rollback release. NO_CHANGE remains
 the runtime/default incumbent; no promotion, installation or convergence claim.
+
+Successor [private hybrid results](V4_HYBRID_STATE_RESULTS.md) passes the frozen
+trial once; opaque indexer alone remains in the recomputed original symbol
+union. The original plan is unchanged and no native integration followed.

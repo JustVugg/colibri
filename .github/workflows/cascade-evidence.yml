@@ -49,5 +49,6 @@ jobs:
       - run: python c/tools/cascade/test_v4_engine_config.py -v
       - run: python c/tools/cascade/test_v4_engine_execution.py -v
       - run: python c/tools/cascade/test_v4_hybrid_state.py -v
+      - run: python c/tools/cascade/test_v4_hybrid_execution.py -v
       - run: python c/tools/check_env_registry.py
       - run: python c/tools/cascade/qualify_retained.py --cc gcc --cpu-only --output cascade-ci-retained.json

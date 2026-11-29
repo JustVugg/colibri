@@ -139,3 +139,11 @@ Bounded private full-rank branch/fresh-process/separate-observer trial frozen
 only; no native run or state reset. Seven measured names remain, opaque indexer
 tracked separately; no indexer-only closure until actual future qualification.
 See`V4_HYBRID_STATE_QUALIFICATION.md`.
+
+Private hybrid trial now passes actual owner tables/all69 undefined names,
+four-cell visibility and24 fresh-process/10,416 cache/auto/shared-storage
+checks. Only opaque indexer remains in original project-symbol union; this is
+not full-link success. Next cheapest decision is source scope of real indexer
+layout and snapshot aliases, comparing whole-unit reuse against a safe shared
+accessor. No copied layout, repeated prior qualification or inference gain.
+Private prototypes stay unintegrated; all original G5 gaps remain.

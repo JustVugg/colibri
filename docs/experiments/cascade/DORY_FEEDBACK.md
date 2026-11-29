@@ -1,5 +1,31 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## CASCADE-FB-025: private hybrid selector/storage qualification passes
+
+Frozen complete real group passes once in14.77s executor.6 preprocess/
+10 compile/6nm/2 helper links/24 serial fresh CPU processes, all exits0/no
+timeout/jobs closed,0 retries/continuation/GPU/full links/full regression.
+Original/candidate BLOCK_HYBRID owners preserve project kinds and full defined/
+undefined names (all69 undefineds). Tier-on4 function+6 data helper exports,
+only atoi/getenv undefined; tier-off empty, no inactive selector runs.
+
+24 startup cases pass10,416 original-body/reference+independent cached-env,
+late-env-change, signed raw auto setter and separate-observer storage checks.
+Actual extern addresses/candidate-reference independence/zero-init/cross-TU
+writes/reads/non-target preservation/ULL max-wrap/both EMAs/getter non-mutation
+covered. Reference symbol inspection batched into frozen nm calls, not extras.
+No pooling cases as speed replicates or fitting a throughput interaction.
+
+Layer/head/engine artifacts reused,18 original objects/other native inputs
+unchanged. Private source-only patch published, not applied. Recomputed original
+project-symbol union leaves opaque indexer compressed-values accessor only,
+NOT successful full link. Next scope real private layout/snapshot aliases
+before any further test; no guessed struct/dummy accessor.
+
+Prior fixture/oracle/scratch/resident-codegen integration blockers, Python/
+native-regression/G3/model/recipient gaps and G5 HOLD remain.
+See`V4_HYBRID_STATE_RESULTS.md`.
+
 ## CASCADE-FB-024: complete hybrid selector/storage scope frozen
 
 Six unresolved names are not a safe standalone shim. Scope pins four original

@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 19,
+        "version": 20,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1563,15 +1563,16 @@
             "V4-head-cache-closure-results.json",
             "V4-engine-config-scope.json",
             "V4-engine-config-summary.json",
-            "V4-hybrid-state-scope.json"
+            "V4-hybrid-state-scope.json",
+            "V4-hybrid-state-summary.json"
           ],
           "regression": "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
           "acceptance_status": "retained_default_off_bounded_G4_G5_pending",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Implement only frozen private complete hybrid selector/storage move, preserve actual BLOCK_HYBRID ownership, qualify full-rank feature visibility and 24 fresh-process cached-env/auto/cross-TU storage oracles. No Make integration/full link; opaque indexer and prior integration/G5 blockers stay separate.",
-            "Seven measured union names remain; one-name remainder is conditional only, no native execution or gain from this freeze"
+            "Scope actual opaque indexer structure and macro-renamed snapshot ownership without guessed/copied layout; freeze the smallest safe accessor/whole-unit closure discriminator before any edit. Reuse qualified artifacts; no full link or integration until prior fixture/scratch/resident-codegen blockers are addressed.",
+            "One original project-symbol union name is not an actual full link, regression, model gain or G5/default/installation result"
           ]
         }
       },
@@ -2169,6 +2170,14 @@
         "evidence": "V4-hybrid-state-scope.json",
         "finding": "Six missing names expand to four real functions/six external objects plus private auto/caches. Full ownership and exact atoi/cache/raw-auto/feature semantics pinned. Private 2x2 branch+24 fresh-process/observer-TU qualification frozen, not implemented/executed; opaque indexer separate, seven measured names unchanged.",
         "G5": "HOLD"
+      },
+      {
+        "id": "CASCADE-FB-025",
+        "to": "Dory",
+        "kind": "private_real_hybrid_state_qualification",
+        "evidence": "V4-hybrid-state-summary.json",
+        "finding": "Private complete group passes actual owner names/kinds/all69 undefined names, 2x2 visibility,24 fresh-process/10416 cached-env/auto/cross-TU checks.14.77s executor, no retries/integration/full link; only opaque indexer remains in original project symbol union.",
+        "G5": "HOLD"
       }
     ],
     "coverage": {
@@ -2381,6 +2390,15 @@
         "wall_s": 0.0762789000000339,
         "native_commands": 0,
         "GPU_jobs": 0
+      },
+      "V4_private_hybrid_state_qualification": {
+        "executor_wall_s": 14.771693899994716,
+        "compilations": 10,
+        "preprocess_commands": 6,
+        "nm_inspections": 6,
+        "fresh_process_cases": 24,
+        "GPU_jobs": 0,
+        "scope": "Nested times not additive; startup profiles are correctness cases, not timing replicates or model workload blocks"
       }
     },
     "live_recheck": {
@@ -2404,8 +2422,8 @@
     },
     "next_experiment": {
       "id": "CASCADE-Q36-G5-PROPOSAL",
-      "status": "HYBRID_STATE_QUALIFICATION_FROZEN_SEVEN_OBSERVED_NAMES",
-      "minimum_test": "Implement only frozen private complete hybrid selector/storage move, preserve actual BLOCK_HYBRID ownership, qualify full-rank feature visibility and 24 fresh-process cached-env/auto/cross-TU storage oracles. No Make integration/full link; opaque indexer and prior integration/G5 blockers stay separate.",
+      "status": "HYBRID_PRIVATE_QUALIFIED_OPAQUE_INDEXER_ONLY_UNION",
+      "minimum_test": "Scope actual opaque indexer structure and macro-renamed snapshot ownership without guessed/copied layout; freeze the smallest safe accessor/whole-unit closure discriminator before any edit. Reuse qualified artifacts; no full link or integration until prior fixture/scratch/resident-codegen blockers are addressed.",
       "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
@@ -4299,6 +4317,145 @@
       "native_commands": 0,
       "integrated": false,
       "G5": "HOLD"
+    },
+    "V4_private_hybrid_state_qualification": {
+      "id": "CASCADE-V4-HYBRID-STATE-SUMMARY-001",
+      "result_sha256": "4416d10a369441c524955cdb7841ac9da1a1a60f6e0b007993cfbd39f2e7d33f",
+      "plan_sha256": "1e272dc8c2c30928f3b1f915fdecdee9a475787ee80bb377fc9a5f0e79786b9c",
+      "private_patch_sha256": "a73dca8e7ea3896c39547327bfe77ca9872852e3ffd2dc79423eb1a9d2e597f2",
+      "candidate_source_sha256_sealed_after_execution": "bd926c0fc3075b2deacc93999c6e74566089ab69b0573752cbd00c856ff5fb49",
+      "decision": "PRIVATE_HYBRID_STATE_PASS; opaque indexer alone in symbol union, not full-link/regression/G5",
+      "owner_all_defined_names_equal": true,
+      "owner_all_undefined_sets_equal": true,
+      "owner_undefined_count": 69,
+      "helper_cells": {
+        "T0D0": {
+          "GPU_TIER": 0,
+          "DUAL_EXPERT_LOADER": 0,
+          "definitions": [],
+          "undefined": [],
+          "object_sha256": "550cf45382255e29e31fa0528434e31257dc67356ba94c3387e55c94cbf749b5"
+        },
+        "T0D1": {
+          "GPU_TIER": 0,
+          "DUAL_EXPERT_LOADER": 1,
+          "definitions": [],
+          "undefined": [],
+          "object_sha256": "550cf45382255e29e31fa0528434e31257dc67356ba94c3387e55c94cbf749b5"
+        },
+        "T1D0": {
+          "GPU_TIER": 1,
+          "DUAL_EXPERT_LOADER": 0,
+          "definitions": [
+            "coli_v4_gpu_resident_first",
+            "coli_v4_hot_split_auto",
+            "coli_v4_hot_split_on",
+            "coli_v4_hybrid_enabled",
+            "g_v4_hyb_cpu_n",
+            "g_v4_hyb_fill_bw",
+            "g_v4_hyb_gpu_n",
+            "g_v4_hyb_host_bw",
+            "g_v4_hyb_skip_n",
+            "g_v4_hyb_upload_n"
+          ],
+          "undefined": [
+            "atoi",
+            "getenv"
+          ],
+          "object_sha256": "81a1647048c6921c4332d2f4d219415a65cac2758e9cd703c415f5e5c20a1481"
+        },
+        "T1D1": {
+          "GPU_TIER": 1,
+          "DUAL_EXPERT_LOADER": 1,
+          "definitions": [
+            "coli_v4_gpu_resident_first",
+            "coli_v4_hot_split_auto",
+            "coli_v4_hot_split_on",
+            "coli_v4_hybrid_enabled",
+            "g_v4_hyb_cpu_n",
+            "g_v4_hyb_fill_bw",
+            "g_v4_hyb_gpu_n",
+            "g_v4_hyb_host_bw",
+            "g_v4_hyb_skip_n",
+            "g_v4_hyb_upload_n"
+          ],
+          "undefined": [
+            "atoi",
+            "getenv"
+          ],
+          "object_sha256": "73a559312db84d1ea71a277169673685df8d6ee4a39d0c81caf610c91a5c5518"
+        }
+      },
+      "fresh_process_cases": 24,
+      "total_checks": 10416,
+      "case_coverage": {
+        "T1D0": [
+          "P00",
+          "P01",
+          "P02",
+          "P03",
+          "P04",
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10",
+          "P11"
+        ],
+        "T1D1": [
+          "P00",
+          "P01",
+          "P02",
+          "P03",
+          "P04",
+          "P05",
+          "P06",
+          "P07",
+          "P08",
+          "P09",
+          "P10",
+          "P11"
+        ]
+      },
+      "remaining_original_symbol_union": [
+        "coli_v4_indexer_compressed_values"
+      ],
+      "preprocess_commands": 6,
+      "compile_commands": 10,
+      "nm_commands": 6,
+      "links": 2,
+      "native_selector_processes": 24,
+      "executor_wall_s": 14.771693899994716,
+      "scope": "Private real selectors/storage, actual T1D1 owner objects, 2x2 helper visibility, two reference variants and cross-TU fresh-process CPU oracle. Not a production/full link, model or performance trial.",
+      "cost_scope": "Nested times not additive; startup profiles are correctness cases, not timing replicates or model workload blocks",
+      "qualified_artifacts_reused_without_retest": [
+        "layer helper",
+        "HEAD_CACHE",
+        "engine-config helper"
+      ],
+      "all_other_original_inputs_unchanged": true,
+      "original_objects_unchanged": true,
+      "remaining_integration_blockers": [
+        "layer-helper fixture/Make oracle gate",
+        "shared scratch consumer helper prerequisite",
+        "layer-resident owner-codegen qualification"
+      ],
+      "repository_native_source_changed": false,
+      "integrated": false,
+      "installed_changed": false,
+      "GPU_jobs": 0,
+      "full_links": 0,
+      "full_regression_retries": 0,
+      "native_regression_inventory_execution_credit": 0,
+      "old_negatives_waived": false,
+      "G5": "HOLD; opaque indexer and integration/native/Python/G3/model/recipient gaps remain",
+      "evidence": [
+        "V4-hybrid-state-qualification-results.json",
+        "V4-hybrid-state-summary.json",
+        "V4-hybrid-state-private-candidate.patch",
+        "V4_HYBRID_STATE_RESULTS.md"
+      ]
     }
   }
 }

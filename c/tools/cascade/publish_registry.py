@@ -874,6 +874,37 @@ def main():
             "evidence": hybrid_scope_path.name,
             "finding": "Six missing names expand to four real functions/six external objects plus private auto/caches. Full ownership and exact atoi/cache/raw-auto/feature semantics pinned. Private 2x2 branch+24 fresh-process/observer-TU qualification frozen, not implemented/executed; opaque indexer separate, seven measured names unchanged.",
             "G5": "HOLD"})
+    hybrid_summary_path = OUT / "V4-hybrid-state-summary.json"
+    if hybrid_summary_path.exists():
+        hybrid_summary = json.loads(hybrid_summary_path.read_text())
+        hybrid_result = json.loads((OUT / "V4-hybrid-state-qualification-results.json").read_text())
+        assert hybrid_result["complete"], "Do not credit an incomplete hybrid trial"
+        registry["V4_private_hybrid_state_qualification"] = {
+            **hybrid_summary,
+            "evidence": ["V4-hybrid-state-qualification-results.json", hybrid_summary_path.name,
+                         "V4-hybrid-state-private-candidate.patch", "V4_HYBRID_STATE_RESULTS.md"]}
+        registry["evidence_cost"]["V4_private_hybrid_state_qualification"] = {
+            "executor_wall_s": hybrid_summary["executor_wall_s"],
+            "compilations": hybrid_summary["compile_commands"],
+            "preprocess_commands": hybrid_summary["preprocess_commands"],
+            "nm_inspections": hybrid_summary["nm_commands"],
+            "fresh_process_cases": hybrid_summary["fresh_process_cases"],
+            "GPU_jobs": 0, "scope": hybrid_summary["cost_scope"]}
+        registry["next_experiment"]["status"] = "HYBRID_PRIVATE_QUALIFIED_OPAQUE_INDEXER_ONLY_UNION"
+        registry["next_experiment"]["minimum_test"] = (
+            "Scope actual opaque indexer structure and macro-renamed snapshot ownership without guessed/copied layout; "
+            "freeze the smallest safe accessor/whole-unit closure discriminator before any edit. "
+            "Reuse qualified artifacts; no full link or integration until prior fixture/scratch/resident-codegen blockers are addressed.")
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 20
+        cue["cascade"]["actual_results"].append(hybrid_summary_path.name)
+        cue["cascade"]["next_actions"] = [registry["next_experiment"]["minimum_test"],
+            "One original project-symbol union name is not an actual full link, regression, model gain or G5/default/installation result"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-025", "to": "Dory", "kind": "private_real_hybrid_state_qualification",
+            "evidence": hybrid_summary_path.name,
+            "finding": "Private complete group passes actual owner names/kinds/all69 undefined names, 2x2 visibility,24 fresh-process/10416 cached-env/auto/cross-TU checks.14.77s executor, no retries/integration/full link; only opaque indexer remains in original project symbol union.",
+            "G5": "HOLD"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)
