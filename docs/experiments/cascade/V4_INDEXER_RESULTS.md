@@ -52,3 +52,8 @@ to replace the failed receipt. No continuation is released by this evaluation.
 
 All earlier helper wiring/resident-codegen/native-regression/Python/G3/model/
 recipient gaps remain. G5 HOLD.
+
+Successor [guard-corrected continuation](V4_INDEXER_CONTINUATION_RESULTS.md)
+has a distinct frozen admission, reuses this INDEXER object/nm without replay,
+and qualifies only the unused COMPRESSOR stage. This failed receipt and its
+frozen twelve-export prediction remain unchanged.

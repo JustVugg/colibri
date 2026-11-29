@@ -148,7 +148,9 @@ class RegistryTests(unittest.TestCase):
             self.assertFalse(retained["reviewed_integration"])
             self.assertFalse(retained["default_promoted"])
             self.assertFalse(retained["installed"])
-            expected = ("INDEXER_EXPORT_ORACLE_HOLD_COMPRESSOR_NOT_ADMITTED"
+            expected = ("PROJECT_SYMBOL_UNION_CLOSED_ACTUAL_LINK_UNQUALIFIED"
+                        if "V4_indexer_unused_stage_closure" in self.registry
+                        else "INDEXER_EXPORT_ORACLE_HOLD_COMPRESSOR_NOT_ADMITTED"
                         if "V4_indexer_stopped_trial" in self.registry
                         else "INDEXER_UNCHANGED_UNIT_CONDITIONAL_COMPRESSOR_PLAN_FROZEN"
                         if "V4_indexer_scope_freeze" in self.registry

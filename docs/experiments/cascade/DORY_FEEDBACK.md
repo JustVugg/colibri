@@ -1,5 +1,28 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## CASCADE-FB-028: guard-corrected unused COMPRESSOR stage closes project union
+
+Distinct `CASCADE-V4-INDEXER-CONTINUE-002` freezes source-derived11 exports
+(exclude BOTH functions in full Vulkan guard), saved object/depfile/nm log and
+all input/provider identities. Old complete=false12-versus11 prediction HOLD
+remains byte-identical, not relabelled PASS. Six measured compressor needs
+meet frozen whitelist under this NEW admission.
+
+Only unused COMPRESSOR compile+nm execute, both successful;8 strong exports,
+no project collision/new uncovered name. INDEXER rebuilds0/nm reruns0.
+Continuation16.28s, old stopped executor2.75s;sum19.03s nonoverlapping executor
+cost, not development/calendar/inference time or nested-time double count.
+All copied inputs/18 originals/INDEXER object unchanged. Source/Make/layouts
+unchanged; no accessor shim/backend toggle or automatic failure retry.
+
+Independent union replay:18 retained objects+6 qualified providers, no project
+remainder. NO actual link or CRT/OpenMP/numerical/cache/snapshot ABI proof.
+0 links/native/GPU/integration/install/full-regression and0 inventory execution
+credit. Next freeze exact-object matched private link-only test, shared test
+object and no provider rebuilds; do not turn empty union into G5 completion.
+Prior integration/Python/G3/model/recipient gaps retained.
+See`V4_INDEXER_CONTINUATION_RESULTS.md`.
+
 ## CASCADE-FB-027: INDEXER export prediction HOLD, no companion release
 
 Frozen test executes exactly1 unchanged compile+1nm, both exit0/no timeout/

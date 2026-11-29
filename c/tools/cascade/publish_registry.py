@@ -975,6 +975,35 @@ def main():
             "evidence": indexer_evaluation_path.name,
             "finding": "One unchanged compile/nm exits0 but export gate HOLD:11 vs predicted12, set_count is Vulkan-only alongside reserve. Raw failure preserved; COMPRESSOR not admitted/compiled. Read-only saved-symbol evaluation finds six whitelisted compressor needs, no retry or full/empty-union credit.",
             "G5": "HOLD"})
+    indexer_continuation_summary_path = OUT / "V4-indexer-continuation-summary.json"
+    if indexer_continuation_summary_path.exists():
+        continuation_summary = json.loads(indexer_continuation_summary_path.read_text())
+        continuation_result = json.loads((OUT / "V4-indexer-continuation-results.json").read_text())
+        assert continuation_result["complete"] and continuation_result["raw_negative_unchanged"]
+        registry["V4_indexer_unused_stage_closure"] = {
+            **continuation_summary,
+            "evidence": ["V4-indexer-continuation-plan.json", "V4-indexer-continuation-results.json",
+                         indexer_continuation_summary_path.name, "V4_INDEXER_CONTINUATION_RESULTS.md"]}
+        registry["evidence_cost"]["V4_indexer_unused_stage_closure"] = {
+            "executor_wall_s": continuation_summary["continuation_executor_wall_s"],
+            "compilations": continuation_summary["new_compile_commands"],
+            "nm_inspections": continuation_summary["new_nm_commands"],
+            "indexer_rebuilds": 0, "indexer_nm_reruns": 0, "GPU_jobs": 0,
+            "scope": continuation_summary["cost_scope"]}
+        registry["next_experiment"]["status"] = "PROJECT_SYMBOL_UNION_CLOSED_ACTUAL_LINK_UNQUALIFIED"
+        registry["next_experiment"]["minimum_test"] = (
+            "Freeze exact-object matched private original-versus-provider link-only experiment, with one shared test object "
+            "and no provider rebuilds. No native execution/integration or full-regression release; prior wiring/codegen/snapshot/Python/G3/recipient gaps remain.")
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 23
+        cue["cascade"]["actual_results"].append(indexer_continuation_summary_path.name)
+        cue["cascade"]["next_actions"] = [registry["next_experiment"]["minimum_test"],
+            "Original export-prediction HOLD stays immutable; empty project union is not actual link/regression/model/default/G5 credit"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-028", "to": "Dory", "kind": "guard_corrected_unused_compressor_stage",
+            "evidence": indexer_continuation_summary_path.name,
+            "finding": "New source-derived11-export admission preserves old12-versus11 failure and reuses sealed INDEXER/nm. One COMPRESSOR compile/nm qualifies8 exports, empty recomputed project union, zero INDEXER replay.16.28s executor; no links/native/GPU/integration/full regression.",
+            "G5": "HOLD"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

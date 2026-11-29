@@ -162,3 +162,11 @@ admission. Saved evidence shows six compressor needs within whitelist, no
 collision, but candidate remains unqualified; no empty/full-link claim.
 Cheapest next step is guard-corrected unused-stage plan using the existing
 sealed object/nm, never rebuilding to erase the negative. G5 HOLD.
+
+Guard-corrected distinct admission now qualifies only unused COMPRESSOR:
+8 strong project exports, saved INDEXER reused with0 compile/nm replay,
+original failed oracle receipt unchanged. Project-symbol union is empty;
+actual link and CRT/OpenMP resolution unproven. Cheapest next discriminator
+is a frozen exact-object A-original/B-provider link-only experiment using one
+shared test object, not provider rebuilds or full regression. No native
+integration/model gain/G5 promotion follows.
