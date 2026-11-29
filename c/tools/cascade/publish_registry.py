@@ -406,6 +406,71 @@ def main():
             "finding": discrimination["interpretation"],
             "remaining": discrimination["corrected_retained_negatives"],
             "G5": "HOLD; no prior negative waived"})
+    fixture_repair_path = OUT / "fixture-repair-results.json"
+    if fixture_repair_path.exists():
+        repair = json.loads(fixture_repair_path.read_text())
+        registry["fixture_repairs"] = {
+            "id": repair["experiment"], "source_commit": repair["source_commit"],
+            "evidence": ["fixture-repair-plan.json", "fixture-repair-results.json"],
+            "counts": repair["counts"], "tests_run": repair["tests_run"],
+            "hostile_environment": repair["hostile_environment"],
+            "production_changes": False, "old_negatives_waived": False,
+            "scope": "OMP test isolation, complete native path assertion and owned-Popen server cleanup only",
+            "G5": "HOLD"}
+        registry["evidence_cost"]["fixture_repairs"] = {"wall_s": repair["wall_s"], "GPU_jobs": 0}
+        receipts = []
+        for name in ("qwen-fixture-build.json", "qwen-fixture-build-v2.json", "qwen-fixture-build-v3.json"):
+            path = OUT / name
+            if path.exists():
+                generated = json.loads(path.read_text())
+                receipts.append({"evidence": name, "id": generated["experiment"],
+                                 "complete": generated["complete"], "error": generated.get("error"),
+                                 "wall_s": generated["wall_s"], "source_commit": generated["source_commit"]})
+        registry["generated_fixture_provisioning"] = {
+            "attempts": receipts, "last_stage_complete": bool(receipts and receipts[-1]["complete"]),
+            "scope": "Private CPU environment and independent existing Torch full-reference recipe; not cross-model performance or completed G5"}
+        registry["evidence_cost"]["generated_fixture_provisioning"] = {
+            "wall_s": sum(r["wall_s"] for r in receipts), "GPU_jobs": 0,
+            "setup_failures_preserved": sum(not r["complete"] for r in receipts)}
+        mandatory_path = OUT / "qwen-mandatory-results.json"
+        if mandatory_path.exists():
+            mandatory = json.loads(mandatory_path.read_text())
+            registry["mandatory_Qwen_fixture_block"] = {
+                "id": mandatory["experiment"], "source_commit": mandatory["source_commit"],
+                "evidence": ["qwen-mandatory-plan.json", "qwen-mandatory-results.json"],
+                "complete": mandatory["complete"], "error": mandatory.get("error"),
+                "arms": [{"selector": r["selector"], "tests_run": r.get("tests_run"),
+                          "counts": r.get("counts")} for r in mandatory["arms"]],
+                "G5": mandatory["G5"], "promoted": False}
+            registry["evidence_cost"]["mandatory_Qwen_fixture_block"] = {"wall_s": mandatory["wall_s"], "GPU_jobs": 0}
+        enabled_path = OUT / "qwen-enabled-results.json"
+        if enabled_path.exists():
+            enabled = json.loads(enabled_path.read_text())
+            registry["Qwen_enabled_continuation"] = {
+                "id": enabled["experiment"], "complete": enabled["complete"],
+                "evidence": ["qwen-enabled-plan.json", "qwen-enabled-results.json"],
+                "source_commit": enabled["source_commit"], "counts": enabled.get("counts"),
+                "excluded_capability": enabled["excluded_capability"],
+                "old_skip_waived": False, "G5": "HOLD"}
+            registry["evidence_cost"]["Qwen_enabled_continuation"] = {"wall_s": enabled["wall_s"], "GPU_jobs": 0}
+        registry["next_experiment"]["status"] = "FIXTURE_REPAIRS_VALIDATED_GENERATED_QWEN_G5_SCOPE_OPEN"
+        registry["next_experiment"]["minimum_test"] = "Fresh full configured regression using pinned independent fixtures and explicit capability/skip ledger; actual-recipient HTTP/tool/cancel/default/rollback artifact audit remains separate"
+        enabled_passed = enabled_path.exists() and json.loads(enabled_path.read_text())["complete"]
+        registry["procedure"]["gate_status"]["G5"] = (
+            "HOLD:28 fixture-repair tests pass; independent generated Qwen fixtures ready;78 executed methods pass unset/on in separately frozen blocks, one unsupported capability skip retained. Full configured and actual-recipient HTTP/tool/cancel/default/rollback scope open."
+            if receipts and receipts[-1]["complete"] and enabled_passed else
+            "HOLD: fixture-repair/provisioning/mandatory receipts retain actual pass/error/skip scope; no configured G5 completion")
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 6
+        cue["cascade"]["actual_results"].append("fixture-stage-summary.json")
+        cue["cascade"]["next_actions"] = [
+            "Run fresh full configured suite with pinned generated fixtures and explicit capability ledger",
+            "Qualify actual-recipient HTTP/tools/cancel/default/rollback scope; keep default off and prior negatives intact"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-011", "to": "Dory", "kind": "strict_test_fixture_repairs_and_provisioning",
+            "evidence": ["fixture-repair-results.json"] + [r["evidence"] for r in receipts],
+            "finding": "All28 targeted OMP/path/stand-in-server tests pass with hostile OMP environment after test-only fixes; prior failures remain immutable. Provisioning setup failures/costs are retained rather than hidden.",
+            "G5": "HOLD until required configured scope actually passes"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

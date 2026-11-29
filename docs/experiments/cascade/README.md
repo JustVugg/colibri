@@ -6,6 +6,7 @@ Bounded transfer proposal on `feat/colibri-optimisation-cascade`, based on
 - [Retained shared sampler and bounded G4 results](RETAINED_RESULTS.md): measured mechanism now in `c/qwen36_sample.h`, default-off, with self-contained rank/RNG tests and a normal native host. Full G5/review/installation remain pending.
 - [Configured CPU regression results](REGRESSION_RESULTS.md): six native fixtures pass; full Python discovery has explicit failures/errors/skips. G5 remains HOLD; no retry or failure relabelling.
 - [Failure-only baseline discrimination](DISCRIMINATION_RESULTS.md): all 16 original negative events reproduce on integration base. Canonical fixtures and explicit compiler resolve prerequisites, but corrected cells retain platform/environment/teardown negatives and are not fully concordant.
+- [Strict fixture repairs and generated-Qwen G5 progress](FIXTURE_STAGE_RESULTS.md): test-only OMP/path/owned-server lifecycle fixes pass28/28 under hostile OMP settings. Independent full-layer reference fixtures are privately generated and pinned; all setup failures/costs remain visible. See the receipt for mandatory native/API block status, not a full G5 claim.
 - [Measured Qwen native-serving result](SERVING_RESULTS.md): four exact-output G2 pairs after explicit user approval; not G3–G5, integration or deployment.
 - [Held-out confirmation and candidate-on profile](HELDOUT_RESULTS.md): 263-token/seed73 confirmation; 2083-token block cancelled at fixed capacity. Partial G3 scope only.
 - [Results and limitations](RESULTS.md)

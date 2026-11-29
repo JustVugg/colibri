@@ -1,0 +1,104 @@
+{
+  "id": "CASCADE-Q36-G5-FIXTURE-STAGE-001",
+  "repair": {
+    "source_commit": "50c7698be4031f740a799bff19220e40f3ff5010",
+    "tests_run": 28,
+    "counts": {
+      "pass": 28,
+      "skip": 0,
+      "failure": 0,
+      "error": 0,
+      "subtest_failure": 0
+    },
+    "wall_s": 29.237657699995907,
+    "hostile_environment": {
+      "OMP_NUM_THREADS": "2",
+      "COLI_NO_OMP_TUNE": "1"
+    },
+    "production_changes": false,
+    "old_negatives_waived": false
+  },
+  "provisioning": [
+    {
+      "id": "CASCADE-Q36-G5-GENERATE-001",
+      "complete": false,
+      "error": {
+        "type": "RuntimeError",
+        "message": "resolve-binary-dependencies failed; preserve log, no automatic retry"
+      },
+      "wall_s": 5.599243100004969
+    },
+    {
+      "id": "CASCADE-Q36-G5-GENERATE-002",
+      "complete": false,
+      "error": {
+        "type": "UnicodeDecodeError",
+        "message": "'charmap' codec can't decode byte 0x81 in position 35830: character maps to <undefined>"
+      },
+      "wall_s": 22.598264500004007
+    },
+    {
+      "id": "CASCADE-Q36-G5-GENERATE-003",
+      "complete": true,
+      "error": null,
+      "wall_s": 116.31060050000087
+    }
+  ],
+  "generated_fixture_ready": true,
+  "mandatory_block": {
+    "id": "CASCADE-Q36-G5-MANDATORY-001",
+    "source_commit": "1e5c1308a79915c785ee3751cb897673c7f6affa",
+    "complete": false,
+    "error": {
+      "type": "AssertionError",
+      "message": "No missing-fixture/skipped gate credit"
+    },
+    "host_sha256": "7ff9a14efa371767310b3c5805ac8497d86b6f8f98e0daabc5c18393ad64d574",
+    "arms": [
+      {
+        "selector": null,
+        "tests_run": 79,
+        "counts": {
+          "pass": 78,
+          "skip": 1,
+          "failure": 0,
+          "error": 0,
+          "subtest_failure": 0
+        }
+      }
+    ],
+    "wall_s": 47.01396290000412
+  },
+  "enabled_continuation": {
+    "id": "CASCADE-Q36-G5-ENABLED-001",
+    "complete": true,
+    "counts": {
+      "pass": 78,
+      "skip": 0,
+      "failure": 0,
+      "error": 0,
+      "subtest_failure": 0
+    },
+    "tests_run": 78,
+    "error": null,
+    "wall_s": 7.0078741000033915,
+    "excluded_capability": {
+      "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_a_changed_turn_reuses_up_to_where_it_changes",
+      "prior_status": "skip",
+      "reason": "Existing RESUMES_MIDWAY=False guard; recurrent Qwen is not an attention-only arbitrary-midway-state restorer",
+      "source": "c/tests/prefix_serve_harness.py:394-403 and c/tests/test_qwen36_prefix_serve.py",
+      "identity_gate": "Both capability/contract source files must be byte-identical to integration-base Git blobs before the continuation",
+      "credit": "No midway-restoration capability or passing-test credit; prior skip remains visible"
+    }
+  },
+  "G5": "HOLD",
+  "remaining": [
+    "full configured regression with required fixtures and explicit skip ledger",
+    "actual recipient-model HTTP/tool/cancellation/default/rollback artifact audit",
+    "partial G3 and cross-model transfer coverage",
+    "unknown retained CUDA backend source revision and reviewed integration"
+  ],
+  "GPU_jobs": 0,
+  "installed_changes": false,
+  "promoted": false
+}

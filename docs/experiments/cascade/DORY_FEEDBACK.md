@@ -1,5 +1,41 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## Strict fixture repairs and independent oracle provisioning
+
+`50c7698b` changes tests only: isolate default-OMP expectations from ambient
+settings; require the full native missing-tokenizer path; capture/wait owned
+stand-in server Popen handles before removing fixture directories. No production
+sampler or launcher behavior is changed, no exceptions are suppressed, and the
+physical-core expectation remains6. **28/28 targeted tests pass**, no skips,
+29.24s, even with OMP_NUM_THREADS=2 and COLI_NO_OMP_TUNE=1.
+
+Independent generated Qwen fixtures are ready. Preserve the two earlier setup
+failures: wrong cp313 wheel against actual CPython3.14.6(5.60s), then Windows
+cp1252 decoding of UTF-8 resolved-package metadata(22.60s). The third frozen
+plan resumes the content-hashed successful resolution, without recreating its
+venv or repeating resolution. Private binary packages total163477370 wheel
+bytes;819371998 environment bytes. `pip check`, existing full-layer Torch
+generator and existing ebits8 converter pass;21 teacher-forcing positions,
+all generated file/package hashes pinned. Resume/install/generate cost116.31s.
+Installed Python, models and runtime are untouched.
+
+`qwen-mandatory-plan.json` freezes default/unset versus exact1 mandatory
+seed/dump/TF/prefix/snapshot/cancel and existing local API/tool checks using a
+fresh CPU host and those fixtures. Missing selected tests may not skip. Consult
+`qwen-mandatory-results.json` / `FIXTURE_STAGE_RESULTS.md` for actual outcome;
+do not infer completion from fixture presence. Original negatives remain
+immutable, G3/cross-model/full configured G5 and actual-recipient HTTP/tool/
+cancel/default/rollback coverage still require their own evidence.
+
+Actual result: fresh CPU host `7ff9a14e…`,38.67s build. The unset arm ran79
+methods:78 pass and1 inherited unsupported-midway-restoration capability
+skip. Its strict block remains HOLD, rather than waiving the skip. A separately
+frozen continuation verified unchanged capability-source blobs and ran the
+exact hashed78 executed-method IDs with radix1: **78/78 pass, no skips/errors**,
+7.01s, no rebuild or default-arm repeat. Native seed/dump/teacher-forcing,
+snapshot/prefix/prefill cancellation and local API/tool checks have this
+specific generated-CPU-fixture evidence, not actual-recipient HTTP/agent proof.
+
 ## Failure-only baseline discrimination: CASCADE-Q36-G5-DISCRIMINATE-001
 
 Plan frozen at `ae7ffa4f`; three CPU cells,76.77s, zero GPU/model starts.

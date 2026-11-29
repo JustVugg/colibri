@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 5,
+        "version": 6,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1550,15 +1550,16 @@
             "retained-build.json",
             "retained-native.json",
             "retained-summary.json",
-            "regression-summary.json"
+            "regression-summary.json",
+            "fixture-stage-summary.json"
           ],
           "regression": "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
           "acceptance_status": "retained_default_off_bounded_G4_G5_pending",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Resolve required-fixture and baseline-discrimination gaps recorded in regression-summary.json",
-            "Keep default off; no full G5, reviewed merge or installation credit"
+            "Run fresh full configured suite with pinned generated fixtures and explicit capability ledger",
+            "Qualify actual-recipient HTTP/tools/cancel/default/rollback scope; keep default off and prior negatives intact"
           ]
         }
       },
@@ -2039,6 +2040,19 @@
           ]
         ],
         "G5": "HOLD; no prior negative waived"
+      },
+      {
+        "id": "CASCADE-FB-011",
+        "to": "Dory",
+        "kind": "strict_test_fixture_repairs_and_provisioning",
+        "evidence": [
+          "fixture-repair-results.json",
+          "qwen-fixture-build.json",
+          "qwen-fixture-build-v2.json",
+          "qwen-fixture-build-v3.json"
+        ],
+        "finding": "All28 targeted OMP/path/stand-in-server tests pass with hostile OMP environment after test-only fixes; prior failures remain immutable. Provisioning setup failures/costs are retained rather than hidden.",
+        "G5": "HOLD until required configured scope actually passes"
       }
     ],
     "coverage": {
@@ -2086,7 +2100,7 @@
         "G2": "Four same-build native full-sort serving pairs, positive effects in both histories; limited ambient-desktop screen, not exclusive-device qualification",
         "G3": "Partial:263 native tokens/new prompt/seed73 confirmed;2083-token block rejected at cap2048 without retry; other models/precision/depth unqualified",
         "G4": "bounded retained sampler/default/CUDA/prompt-snapshot integration passed; actual default/explicit-off/on and four-corner prefix paths reached",
-        "G5": "HOLD: partial CPU regression, mandatory generated-model/configured full-suite and actual-model API/tool/cancel coverage unresolved"
+        "G5": "HOLD:28 fixture-repair tests pass; independent generated Qwen fixtures ready;78 executed methods pass unset/on in separately frozen blocks, one unsupported capability skip retained. Full configured and actual-recipient HTTP/tool/cancel/default/rollback scope open."
       },
       "assurance_streak_credits": 0,
       "canonical_compliance": "not claimed",
@@ -2155,6 +2169,23 @@
         "wall_s": 76.76552839999204,
         "cells": 3,
         "GPU_model_starts": 0
+      },
+      "fixture_repairs": {
+        "wall_s": 29.237657699995907,
+        "GPU_jobs": 0
+      },
+      "generated_fixture_provisioning": {
+        "wall_s": 144.50810810000985,
+        "GPU_jobs": 0,
+        "setup_failures_preserved": 2
+      },
+      "mandatory_Qwen_fixture_block": {
+        "wall_s": 47.01396290000412,
+        "GPU_jobs": 0
+      },
+      "Qwen_enabled_continuation": {
+        "wall_s": 7.0078741000033915,
+        "GPU_jobs": 0
       }
     },
     "live_recheck": {
@@ -2178,8 +2209,8 @@
     },
     "next_experiment": {
       "id": "CASCADE-Q36-G5-PROPOSAL",
-      "status": "BASELINE_DISCRIMINATED_REQUIRED_FIXTURE_GAPS_OPEN",
-      "minimum_test": "Resolve remaining baseline platform/teardown and mandatory generated Qwen fixture gaps, then missing configured model/API/tool/cancel checks. No full-suite or timing retry credited.",
+      "status": "FIXTURE_REPAIRS_VALIDATED_GENERATED_QWEN_G5_SCOPE_OPEN",
+      "minimum_test": "Fresh full configured regression using pinned independent fixtures and explicit capability/skip ledger; actual-recipient HTTP/tool/cancel/default/rollback artifact audit remains separate",
       "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
@@ -2739,6 +2770,120 @@
         "cells": 3,
         "GPU_model_starts": 0
       }
+    },
+    "fixture_repairs": {
+      "id": "CASCADE-Q36-G5-FIXTURE-001",
+      "source_commit": "50c7698be4031f740a799bff19220e40f3ff5010",
+      "evidence": [
+        "fixture-repair-plan.json",
+        "fixture-repair-results.json"
+      ],
+      "counts": {
+        "pass": 28,
+        "skip": 0,
+        "failure": 0,
+        "error": 0,
+        "subtest_failure": 0
+      },
+      "tests_run": 28,
+      "hostile_environment": {
+        "OMP_NUM_THREADS": "2",
+        "COLI_NO_OMP_TUNE": "1"
+      },
+      "production_changes": false,
+      "old_negatives_waived": false,
+      "scope": "OMP test isolation, complete native path assertion and owned-Popen server cleanup only",
+      "G5": "HOLD"
+    },
+    "generated_fixture_provisioning": {
+      "attempts": [
+        {
+          "evidence": "qwen-fixture-build.json",
+          "id": "CASCADE-Q36-G5-GENERATE-001",
+          "complete": false,
+          "error": {
+            "type": "RuntimeError",
+            "message": "resolve-binary-dependencies failed; preserve log, no automatic retry"
+          },
+          "wall_s": 5.599243100004969,
+          "source_commit": "1cbb508717d5ee23132aeff230b92bbd3e4fae4c"
+        },
+        {
+          "evidence": "qwen-fixture-build-v2.json",
+          "id": "CASCADE-Q36-G5-GENERATE-002",
+          "complete": false,
+          "error": {
+            "type": "UnicodeDecodeError",
+            "message": "'charmap' codec can't decode byte 0x81 in position 35830: character maps to <undefined>"
+          },
+          "wall_s": 22.598264500004007,
+          "source_commit": "3d18488234317e6663ecedaf2d1836598953e5cb"
+        },
+        {
+          "evidence": "qwen-fixture-build-v3.json",
+          "id": "CASCADE-Q36-G5-GENERATE-003",
+          "complete": true,
+          "error": null,
+          "wall_s": 116.31060050000087,
+          "source_commit": "3d18488234317e6663ecedaf2d1836598953e5cb"
+        }
+      ],
+      "last_stage_complete": true,
+      "scope": "Private CPU environment and independent existing Torch full-reference recipe; not cross-model performance or completed G5"
+    },
+    "mandatory_Qwen_fixture_block": {
+      "id": "CASCADE-Q36-G5-MANDATORY-001",
+      "source_commit": "1e5c1308a79915c785ee3751cb897673c7f6affa",
+      "evidence": [
+        "qwen-mandatory-plan.json",
+        "qwen-mandatory-results.json"
+      ],
+      "complete": false,
+      "error": {
+        "type": "AssertionError",
+        "message": "No missing-fixture/skipped gate credit"
+      },
+      "arms": [
+        {
+          "selector": null,
+          "tests_run": 79,
+          "counts": {
+            "pass": 78,
+            "skip": 1,
+            "failure": 0,
+            "error": 0,
+            "subtest_failure": 0
+          }
+        }
+      ],
+      "G5": "HOLD: mandatory generated-Qwen block, not full configured suite/actual-model API/tools",
+      "promoted": false
+    },
+    "Qwen_enabled_continuation": {
+      "id": "CASCADE-Q36-G5-ENABLED-001",
+      "complete": true,
+      "evidence": [
+        "qwen-enabled-plan.json",
+        "qwen-enabled-results.json"
+      ],
+      "source_commit": "1e5c1308a79915c785ee3751cb897673c7f6affa",
+      "counts": {
+        "pass": 78,
+        "skip": 0,
+        "failure": 0,
+        "error": 0,
+        "subtest_failure": 0
+      },
+      "excluded_capability": {
+        "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_a_changed_turn_reuses_up_to_where_it_changes",
+        "prior_status": "skip",
+        "reason": "Existing RESUMES_MIDWAY=False guard; recurrent Qwen is not an attention-only arbitrary-midway-state restorer",
+        "source": "c/tests/prefix_serve_harness.py:394-403 and c/tests/test_qwen36_prefix_serve.py",
+        "identity_gate": "Both capability/contract source files must be byte-identical to integration-base Git blobs before the continuation",
+        "credit": "No midway-restoration capability or passing-test credit; prior skip remains visible"
+      },
+      "old_skip_waived": false,
+      "G5": "HOLD"
     }
   }
 }
