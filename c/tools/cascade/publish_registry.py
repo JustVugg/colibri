@@ -840,6 +840,40 @@ def main():
             "evidence": engine_summary_path.name,
             "finding": "Private unchanged accessor passes actual original/candidate RUNTIME symbol ownership and all25 undefined names equality, one helper export/zero undefineds,718 CPU pointer/non-mutation checks.10.49s executor, no retries/integration/full link. Recomputed union7 names; six hybrid and opaque indexer separate.",
             "G5": "HOLD"})
+    hybrid_scope_path = OUT / "V4-hybrid-state-scope.json"
+    if hybrid_scope_path.exists():
+        hybrid_scope = json.loads(hybrid_scope_path.read_text())
+        hybrid_plan = json.loads((OUT / "V4-hybrid-state-qualification-plan.json").read_text())
+        registry["V4_hybrid_state_qualification_freeze"] = {
+            "id": hybrid_plan["id"], "evidence": [hybrid_scope_path.name,
+                "V4-hybrid-state-qualification-plan.json", "V4_HYBRID_STATE_QUALIFICATION.md"],
+            "plan_status": hybrid_plan["status"], "owner": hybrid_scope["owner"],
+            "six_original_names": hybrid_scope["six_original_unresolved_names"],
+            "complete_functions": hybrid_scope["required_complete_helper_functions"],
+            "external_storage": hybrid_scope["required_external_storage"],
+            "cache_semantics": hybrid_scope["cache_semantics"],
+            "opaque_indexer_separate": hybrid_scope["opaque_indexer_separate"],
+            "currently_measured_original_union": hybrid_plan["currently_measured_original_unresolved_union"],
+            "conditional_prediction": hybrid_plan["prediction_if_all_gates_pass"],
+            "limits": hybrid_plan["limits"], "native_commands": 0,
+            "integrated": False, "G5": "HOLD"}
+        registry["evidence_cost"]["V4_hybrid_state_scope_freeze"] = {
+            "wall_s": hybrid_scope["wall_s"], "native_commands": 0, "GPU_jobs": 0}
+        registry["next_experiment"]["status"] = "HYBRID_STATE_QUALIFICATION_FROZEN_SEVEN_OBSERVED_NAMES"
+        registry["next_experiment"]["minimum_test"] = (
+            "Implement only frozen private complete hybrid selector/storage move, preserve actual BLOCK_HYBRID ownership, "
+            "qualify full-rank feature visibility and 24 fresh-process cached-env/auto/cross-TU storage oracles. "
+            "No Make integration/full link; opaque indexer and prior integration/G5 blockers stay separate.")
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 19
+        cue["cascade"]["actual_results"].append(hybrid_scope_path.name)
+        cue["cascade"]["next_actions"] = [registry["next_experiment"]["minimum_test"],
+            "Seven measured union names remain; one-name remainder is conditional only, no native execution or gain from this freeze"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-024", "to": "Dory", "kind": "hybrid_selector_storage_scope_freeze",
+            "evidence": hybrid_scope_path.name,
+            "finding": "Six missing names expand to four real functions/six external objects plus private auto/caches. Full ownership and exact atoi/cache/raw-auto/feature semantics pinned. Private 2x2 branch+24 fresh-process/observer-TU qualification frozen, not implemented/executed; opaque indexer separate, seven measured names unchanged.",
+            "G5": "HOLD"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

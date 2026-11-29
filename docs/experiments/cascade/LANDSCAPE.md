@@ -131,3 +131,11 @@ No Make/native integration; layer-specific blockers remain. Next rank is
 shared hybrid selector/cache/counter ownership design, with exact feature
 branches/process semantics, not copied statics or repeated accessor tests.
 See`V4_ENGINE_CONFIG_RESULTS.md`.
+
+Hybrid scope now pins a complete4-function/6-object group, not six missing
+names in isolation. Cached atoi decisions, auto setter/private state, skip/
+bandwidth companions and GPU/dual branches are inseparable ownership proof.
+Bounded private full-rank branch/fresh-process/separate-observer trial frozen
+only; no native run or state reset. Seven measured names remain, opaque indexer
+tracked separately; no indexer-only closure until actual future qualification.
+See`V4_HYBRID_STATE_QUALIFICATION.md`.

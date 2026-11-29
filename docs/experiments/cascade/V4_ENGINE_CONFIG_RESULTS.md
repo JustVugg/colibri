@@ -77,3 +77,8 @@ API/tools/cancellation/default/rollback remain. G5 HOLD.
 Evidence: raw `V4-engine-config-qualification-results.json`, independently
 sealed `V4-engine-config-summary.json`, source-only proposal and
 `test_v4_engine_execution.py`.
+
+Successor [hybrid selector/storage scope](V4_HYBRID_STATE_QUALIFICATION.md)
+freezes a complete ownership/caching/branch trial without executing it.
+This seven-name measured union remains current; earlier qualified artifacts
+are to be reused, not rebuilt for the next phase.

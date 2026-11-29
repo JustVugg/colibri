@@ -1,5 +1,27 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## CASCADE-FB-024: complete hybrid selector/storage scope frozen
+
+Six unresolved names are not a safe standalone shim. Scope pins four original
+function bodies (including auto setter), all six real external objects (skip
+counter and both bandwidth EMAs included), private auto value and local cached
+decisions. BLOCK_HYBRID remains one owner; no copied statics, reset seam, exact1
+parser or dummy counters. Raw signed auto setter and original atoi semantics
+must survive; missing/empty hot-auto differs from nonempty whitespace off.
+
+Frozen private qualification:2x2 GPU_TIER×DUAL visibility, actual T1D1 owner
+objects,4 helper cells,2 original-reference variants, separate observer TU,
+12 startup profiles per tier-on binary=24 fresh CPU processes. Freeze independent
+expected constants, late-env mutations, auto[0,1,-3,7,0], all-object address/write
+coherence/zero-init/unsigned wrap and getter non-mutation. Tier-off no selector
+runs, no performance fit or pooled replicates.
+
+Caps6 preprocess/10 compile/6nm/2 helper links/24 runs, serial compiler,300s,
+0 retries/continuation/GPU/full links/full-regression. NOT implemented/executed.
+Reuse sealed previous proofs, opaque indexer separate. Seven observed names
+unchanged; indexer-only remainder is conditional. Prior integration/Python/G3/
+model/recipient gaps and G5 HOLD retained. See`V4_HYBRID_STATE_QUALIFICATION.md`.
+
 ## CASCADE-FB-023: real engine-config private qualification passes
 
 Frozen unchanged-body trial completes in10.49s,3 preprocess/5 compile/3 nm/
