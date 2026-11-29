@@ -38,9 +38,13 @@ ROUTE GATE: PASS — proceed to engine insertion.
    Q2_K S=1: 18.3/23.5 GFLOPS (unpack 36-48%) — same class as Q4_K, min terms.
    IQ4_XS S=1: 19.4/28.0 (unpack 46-67%).
    Q3_K S=1: 3.0/3.0 GFLOPS (unpack 92-95%!) — catastrophic; the 3-bit
-   hmask/quan decode dominates everything. ~10x headroom if ever fused, but
-   the IQ3 file ships only 1-2 such early layers, so it stays an optional
-   follow-up, not part of C24's engine step.
+    hmask/quan decode dominates everything. ~10x headroom if ever fused, but
+    this is a synthetic shape/kernel result, not evidence of a main-path
+    serving bottleneck. A physical audit of the available IQ2 and IQ3 GGUFs
+    (2026-11-19; `phaseC26_q3k_scope_audit.txt`) found Q3_K only in
+    `blk.40.ffn_down_exps.weight`, the MTP head; with MTP disabled it is not
+    used by ordinary serving. Do not prioritize Q3_K for the IQ2 serving
+    path on this result alone.
 
 6. Calibration (machine-state tie to C18/C22): shipped fused XXS kernels
    35.8 / 23.5-25.0 GFLOPS flat; rowall XXS at large S 52.7-52.8 / 77.9-78.5

@@ -6347,11 +6347,19 @@ def _engine_timing_stats(fields):
         "prefill_chunk_max_s",
         "prefill_deltanet_s", "prefill_attention_s", "prefill_moe_s",
         "prefill_shared_s", "prefill_router_s", "prefill_lm_head_s",
+        "prefill_dn_proj_s", "prefill_dn_conv_s", "prefill_dn_state_norm_s",
+        "prefill_dn_out_proj_s",
         "prefill_moe_hold_s", "prefill_moe_mm_s", "prefill_moe_act_s",
+        "decode_deltanet_s", "decode_attention_s", "decode_moe_s",
+        "decode_shared_s", "decode_router_s", "decode_head_s", "decode_step_s",
+        "decode_expert_fetch_s", "decode_expert_compute_s",
+        "decode_dn_proj_s", "decode_dn_conv_s", "decode_dn_recur_norm_s",
+        "decode_dn_norm_out_s",
         "first_sample_s", "first_emit_after_prefill_s",
     }
     int_fields = {
         "prefill_moe_experts", "prefill_moe_pairs", "prefill_moe_calls",
+        "decode_engine_tokens",
     }
     for entry in fields[7:]:
         key, sep, value = entry.partition("=")
@@ -6394,6 +6402,20 @@ def _engine_timing_stats(fields):
                              "no_matching_disk_snapshot"):
                 raise ValueError("invalid prefix reuse miss reason")
             out[key] = value
+        elif key.startswith("exec_"):
+            # Q36_EXEC_PROFILE=1: opt-in experimental OpenMP work accounting.
+            # These are request-scoped descriptive fields; unknown future
+            # region names remain numeric rather than silently discarded.
+            if key.endswith(("_calls", "_workers", "_team_min", "_team_max", "profile")):
+                count = int(value)
+                if count < 0:
+                    raise ValueError(f"invalid exec profile count: {key}")
+                out[key] = count
+            elif key.endswith("_s"):
+                seconds = float(value)
+                if not math.isfinite(seconds) or seconds < 0:
+                    raise ValueError(f"invalid exec profile timing: {key}")
+                out[key] = seconds
     return out
 
 
@@ -9550,9 +9572,16 @@ class APIHandler(BaseHTTPRequestHandler):
                     "prefill_chunk_max_s",
                     "prefill_deltanet_s", "prefill_attention_s", "prefill_moe_s",
                     "prefill_shared_s", "prefill_router_s", "prefill_lm_head_s",
+                    "prefill_dn_proj_s", "prefill_dn_conv_s", "prefill_dn_state_norm_s",
+                    "prefill_dn_out_proj_s",
                     "prefill_moe_hold_s", "prefill_moe_mm_s", "prefill_moe_act_s",
                     "prefill_moe_bytes", "prefill_moe_experts", "prefill_moe_pairs",
-                    "prefill_moe_calls",
+                    "prefill_moe_calls", "decode_engine_tokens", "decode_deltanet_s",
+                    "decode_attention_s", "decode_moe_s", "decode_shared_s",
+                    "decode_router_s", "decode_head_s", "decode_step_s",
+                    "decode_expert_fetch_s", "decode_expert_compute_s",
+                    "decode_dn_proj_s", "decode_dn_conv_s", "decode_dn_recur_norm_s",
+                    "decode_dn_norm_out_s",
                     "first_sample_s", "first_emit_after_prefill_s",
                 ):
                     value = stats.get(name)

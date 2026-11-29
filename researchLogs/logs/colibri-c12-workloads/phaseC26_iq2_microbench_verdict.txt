@@ -1,0 +1,44 @@
+C26 IQ2_XXS routed-MoE microbenchmark verdict
+(2026-11-19; OMP=6; Apple ARM NEON + DOTPROD)
+
+Question
+--------
+Does a different IQ2_XXS decode strategy beat the current expert-row path
+at the active expert batch sizes, while preserving exact results?
+
+Method
+------
+Recompiled and ran c22_iq2s_iq3s_bench.c without modifying the serving
+kernel. The IQ2_XXS gate/up shape is I=2048, O=512. The harness compares
+gq_row_all (current engine row path), the fused register-resident kernel,
+and an explicit decode-once dot. It sweeps S=1,4,8,38,137,411,455 and
+reports the minimum of three timed batches per cell. Its random-weight
+prechecks compare 8 output rows x 2 activation rows.
+
+Results
+-------
+- Bit-exact prechecks passed: maxdiff 0 for both gq_row_all vs decode-once
+  and gq_row_all vs fused.
+- At S=1, current row path was 23.7 GFLOPS and fused 23.5 GFLOPS: no
+  measurable fused-kernel gain in this run.
+- At S=4/8/38/137/411/455, current row path was respectively
+  26.3/30.5/34.8/35.8/36.0/35.9 GFLOPS; fused was
+  23.6/23.7/22.2/21.3/21.4/21.4 GFLOPS.
+- The explicit decode-once+OMP candidate reached 57.0/81.1/151.0/
+  167.5/172.9/173.1 GFLOPS across those S values, but that candidate's
+  internal OMP parallelism is not a drop-in comparison with the serving
+  engine's existing outer expert/output-row scheduling. Do not infer a
+  serving speedup from it.
+
+Verdict
+-------
+No new kernel is justified. The serving path already selects the fused
+XXS kernel for the one-row decode case and uses a decode-once strategy for
+multi-row input (see gq_row_all in c/ggml_quants.h). The observed
+multi-row advantage over the always-fused variant validates that split;
+it is not a new optimization opportunity. S=1 shows no material gap for
+this shape in this run. This is a microbenchmark only: random weights,
+single run, no end-to-end A/B. Keep serving code unchanged.
+
+Artifact: phaseC26_iq2_microbench_omp6.jsonl
+Harness: c22_iq2s_iq3s_bench.c

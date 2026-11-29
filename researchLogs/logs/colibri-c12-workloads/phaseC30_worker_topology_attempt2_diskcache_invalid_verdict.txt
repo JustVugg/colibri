@@ -1,0 +1,1 @@
+C30 attempt 2 was retained as invalid: exact repeat prompts cannot live-reuse and every arm restored a disk snapshot. Attempt 3 uses a cache-off seed and a true next turn.

@@ -1,0 +1,33 @@
+C26 Q3_K serving-path scope audit
+(2026-11-19; local physical GGUF headers, IQ2_XXS and IQ3_XXS)
+
+Finding
+-------
+The Q3_K performance result in the C24 synthetic expert-kernel benchmark
+does not describe an ordinary serving layer in either available IQ2_XXS or
+IQ3_XXS model. Both physical GGUF files contain their sole Q3_K tensor at:
+
+  blk.40.ffn_down_exps.weight [512, 2048, 256] Q3_K
+
+The same blk.40 MTP head contains the two Q2_K expert tensors:
+
+  blk.40.ffn_gate_exps.weight [2048, 512, 256] Q2_K
+  blk.40.ffn_up_exps.weight   [2048, 512, 256] Q2_K
+
+The IQ2 file's only Q3_K tensor is therefore in the MTP head, and MTP is
+disabled in the canonical IQ2 service after its negative C25 A/B result.
+A Q3_K kernel cannot improve ordinary IQ2 TTFT or decode with that setting.
+Do not pursue this kernel unless MTP is reconsidered for a new reason.
+
+The ordinary IQ2 and IQ3 layers do include IQ4_XS down experts at blk.34,
+blk.38 and blk.39. The C24 sizing bench measured IQ4_XS S==1 materially
+faster than Q3_K (19.4 / 28.0 GFLOPS at OMP=1 / 6); any study of those layers
+is a distinct, lower-priority candidate and must first show meaningful
+end-to-end contribution.
+
+Files checked
+-------------
+- Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ2_XXS.gguf
+- Qwen3.6-35B-A3B-UD-IQ3_XXS/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf
+
+Header-only inspection with c/tools/gguf_reader.py; 753 tensors in each.

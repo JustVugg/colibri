@@ -1,0 +1,83 @@
+C26 IQ2_XXS TTFT and decode profile verdict
+(2026-11-19; CPU, OMP=6, Q36_MTP=0, prompt cache off)
+
+Q3_K scope gate
+---------------
+The C24 Q3_K result is synthetic-kernel sizing, not a normal IQ2 serving
+hotspot. Physical IQ2 and IQ3 GGUFs place Q3_K/Q2_K only in the blk.40 MTP
+head; MTP remains disabled after the negative C25 A/B. Scope details are in
+phaseC26_q3k_scope_audit.txt. No Q3_K kernel was implemented.
+
+Cold long-prefill profile
+-------------------------
+- 10,924 prompt tokens, 10 generated tokens, no prefix reuse:
+  prefill 358.3 s; DeltaNet 107.6 s; attention 58.6 s; MoE 189.2 s;
+  shared 13.3 s and router 8.1 s (subsets/overlapping diagnostics).
+- A separate long-context sustained decode request used 10,950 prompt
+  tokens and generated 128 tokens. TTFT/prefill was 360.8 s; components:
+  DeltaNet 106.6 s, attention 59.2 s, MoE 192.2 s. The two cold TTFT
+  samples are close to the C25 10,924-token result (344.2 s), but this is
+  not a paired performance comparison and timer-enabled single runs do not
+  establish a regression or gain.
+- DeltaNet prefill sub-stages in the 10,950-token run:
+  projections 58.4 s, convolution 11.2 s, recurrence+norm 16.6 s,
+  output projection 20.4 s. This agrees directionally with C25; the broad
+  timer still combines qkv/z/alpha/beta projections.
+
+Decode profile
+--------------
+- At a 39-token prompt, 256-token deterministic completion: 10.27 tok/s.
+  Request-scoped engine phase totals over 255 engine tokens:
+  MoE 14.44 s (56.6 ms/token), DeltaNet 7.09 s (27.8 ms/token),
+  attention 1.72 s (6.8 ms/token), LM head 1.59 s (6.2 ms/token).
+- At a 10,950-token prompt, 128-token deterministic completion:
+  7.34 tok/s. Request-scoped phase totals over 127 engine tokens:
+  MoE 8.28 s (65.2 ms/token), attention 4.90 s (38.6 ms/token),
+  DeltaNet 3.47 s (27.3 ms/token), LM head 0.75 s (5.9 ms/token).
+  Shared and router timers are subsets of MoE.
+- Long-context DeltaNet decode sub-stages: projections 1.96 s,
+  convolution 0.23 s, recurrence+norm 0.48 s, norm+out 0.78 s.
+  These stage totals approximately reconcile with the DeltaNet phase timer.
+- The sharp attention increase between short and long context is expected
+  context scaling, not a kernel A/B result. MoE is the largest measured
+  decode phase at both tested contexts; at long context attention is second.
+- The short and long decode rates are directional single-run observations,
+  not comparable as a speedup ratio because context differs. No kernel or
+  behavior change was tested. The request-scoped decode timers are gated by
+  COLI_TIMERS and inactive in the canonical service.
+
+Follow-up MoE subphase profile
+------------------------------
+The existing Q36_MOE_PROF counters were enabled for one more cold
+10,924-token request (`phaseC26_iq2_moe_profile_verdict.txt`). MoE took
+179.1 s; expert matmul took 153.45 s (85.7% of MoE), SiLU activation
+3.70 s (2.1%), and expert hold 0.68 s (0.4%). This confirms the routed
+expert matmul as the leading IQ2 TTFT candidate and agrees with the older
+C14/C18 profile. It does not demonstrate a new speedup or imply that the
+remaining MoE time is all one optimizable operation.
+
+Conclusion / next step
+----------------------
+The default IQ2 path is not Q3_K-bound. The fresh profile does not justify
+an immediate kernel change: MoE remains the largest phase and attention
+becomes substantial at long decode context. Select one narrowly scoped
+candidate from existing MoE/attention code, then require an exact-output
+gate and interleaved real-model A/B with repeated runs before adoption.
+DeltaNet's input projections remain a possible TTFT study, but need
+qkv/z/alpha/beta attribution before proposing a kernel.
+
+Artifacts
+---------
+- phaseC26_q3k_scope_audit.txt
+- phaseC26_iq2_profile.json (cold long prefill, 10-token ledger answer)
+- phaseC26_iq2_decode_profile.json (39-token prompt, 256-token output)
+- phaseC26_iq2_longdecode_profile.json (10,950-token prompt, 128-token output)
+- phaseC26_iq2_moe_profile.json (cold MoE subphase profile)
+- serve-c26-iq2-profile.log
+- serve-c26-iq2-decode-profile.log
+- serve-c26-iq2-longdecode-profile.log
+- serve-c26-iq2-moe-profile.log
+- c26_iq2_*_profile.py and c26_iq2_*_profile_launch.sh
+
+Canonical IQ2_XXS service was restored with prompt cache enabled and
+verified healthy on 127.0.0.1:8001.

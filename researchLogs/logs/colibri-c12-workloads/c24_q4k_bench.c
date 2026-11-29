@@ -22,8 +22,10 @@
  * Q5_K (176-byte blocks, the 5-bit code from qh@16) -- C16's file facts:
  * gate Q4_K / up Q4_K / down Q5_K. The 12K decode anchor rides both types.
  * S sweeps the C14-measured per-expert row counts.
- * Straggler sizing (no fused candidate here, rowall/unpack only): the
- * Q2_K/Q3_K/IQ4_XS early-layer types the IQ3 file ships (1-2 layers).
+ * Straggler sizing (no fused candidate here, rowall/unpack only): Q2_K,
+ * Q3_K and IQ4_XS. A later physical GGUF audit showed Q2_K/Q3_K are in the
+ * blk.40 MTP head (not ordinary serving layers); keep these rows as synthetic
+ * kernel sizing only. IQ4_XS does occur in ordinary layers.
  * Calibration: the shipped fused XXS kernels (ties machine state to C18/C22).
  *
  * Build (from c/):
@@ -302,7 +304,8 @@ int main(void) {
     /* the target: Q4_K_M's expert shapes -- gate/up Q4_K, down Q5_K (C16 file facts) */
     run_shape("gate_up", GQ_Q4_K, 2048, 512, Ss, 7, threads, 1);
     run_shape("down_q5k", GQ_Q5_K, 512,  2048, Ss, 7, threads, 1);
-    /* straggler sizing: the IQ3 file's early-layer types (no fused candidate yet) */
+    /* straggler sizing: Q2_K/Q3_K are synthetic MTP-head cases; IQ4_XS also
+     * occurs in ordinary layers (see phaseC26_q3k_scope_audit.txt). */
     run_shape("down_q4k_stray", GQ_Q4_K, 512, 2048, Ss, 7, threads, 1);
     run_shape("gate_up_q2k", GQ_Q2_K,  2048, 512, Ss, 7, threads, 0);
     run_shape("down_q2k",    GQ_Q2_K,  512,  2048, Ss, 7, threads, 0);

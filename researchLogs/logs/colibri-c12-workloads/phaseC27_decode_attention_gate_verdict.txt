@@ -1,0 +1,64 @@
+C27 decode-attention SGEMV / fp32-KV-mirror gate
+(2026-11-29; Apple ARM; OMP_NUM_THREADS=6; VECLIB_MAXIMUM_THREADS=6)
+
+Question
+--------
+Can the scalar S=1 fp16-KV attention loop be accelerated by widening K/V to
+fp32 and using Accelerate SGEMV, either per token or from a persistent mirror?
+The expanded run also tests SGEMV under the scalar loop's OMP-over-heads
+schedule, rather than only serial BLAS calls.
+
+Method
+------
+`c27_decode_attention_gate.c` reproduces one Qwen36 full-attention layer's
+decode shape: 16 query heads, 2 KV heads, head dimension 256, fp16 K/V cache,
+score -> fp32 softmax -> context. It compares:
+
+  scalar:       current kv16_dot_lanes + kv16_axpy loop, OMP over heads
+  widen+sgemv:  K/V widened on each token, then serial Accelerate SGEMV
+  serial-sgemv: same SGEMV work with a pre-widened fp32 mirror (upper bound)
+  outer-sgemv:  pre-widened mirror, OMP across the 16 independent heads
+
+Outer SGEMV ran twice: `VECLIB_MAXIMUM_THREADS=1` (six OMP workers, no
+nested BLAS pool) and `=6` (nested/default Accelerate scheduling).
+
+The run used T={4096,12288,24576,49152}; full output is
+`phaseC27_decode_attention_gate.txt`.
+
+Result
+------
+The parallelism concern was valid at 4K: outer-SGEMV reached 2.51x (`VECLIB=1`)
+and 2.04x (`VECLIB=6`) the scalar path from a pre-widened mirror. It does not
+survive at the contexts relevant to the observer:
+
+  T=12K: outer SGEMV 0.99x (`VECLIB=1`), 0.94x (`=6`)
+  T=24K: outer SGEMV 1.13x (`VECLIB=1`), 1.04x (`=6`)
+  T=49K: outer SGEMV 0.75x (`VECLIB=1`), 0.88x (`=6`)
+
+Serial SGEMV was 0.38-0.48x at 12K-49K. Per-token widening plus serial SGEMV
+was 0.26-0.33x. The 24K outer result is a small microbenchmark-only signal,
+well below an implementation threshold and reversed at 49K; it is not an
+end-to-end serving win.
+
+Numerics were close in absolute terms (score <= 1.75e-10, context <=
+8.20e-08), but performance fails before a tolerance-contract serving path
+would be justified.
+
+Memory
+------
+The fp32 K/V mirror costs 4 KiB/token/full-attention-layer. The benchmark
+measured 192 MiB at 49,152 tokens for one layer; retaining it for Qwen36's ten
+full-attention layers would require about 1.875 GiB at that context and 3.05
+GiB at the 80K service cap, in addition to the existing cache. Since even this
+upper-bound mirror is slower than scalar decode, it is not a viable trade.
+
+Verdict
+-------
+NEGATIVE for a serving implementation. The expanded scheduling control closes
+the original ambiguity: BLAS outer parallelism helps at small context but has
+no stable long-context benefit, while the mirror cost remains substantial.
+Do not implement SGEMV or fp32-KV mirrors in the serving path.
+
+The next targeted gate was C28: same-numerics ARM-NEON implementations of
+kv16_dot_lanes / kv16_axpy. It passed bit exactness but was 0.96x/0.87x/0.93x
+at 12K/24K/49K, so it also does not justify an engine edit.

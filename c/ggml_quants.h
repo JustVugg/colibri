@@ -3289,6 +3289,22 @@ static void gq_matmul_act(float *y, const gq_act *a, const uint8_t *W, int t, in
      * kernels. */
     if (a->S > GQ_FUSED_ROWS && gq_f8_ok(t, I)) {
         const int G8 = O / 8;
+#ifdef Q36_EXEC_MOE_HOOKS
+        if (q36_exec_moe_active()) {
+            double xp = q36_exec_moe_begin(); int team = 1;
+            #pragma omp parallel
+            {
+                int tid = omp_get_thread_num();
+                if (tid == 0) team = omp_get_num_threads();
+                double xb = q36_exec_moe_begin();
+                #pragma omp for schedule(dynamic, 1) nowait
+                for (int g = 0; g < G8; g++) gq_rows_f8(y + 8 * g, O, a, W + (int64_t)8 * g * rb, rb, t, I, 8);
+                q36_exec_moe_worker(tid, xb);
+                #pragma omp barrier
+            }
+            q36_exec_moe_end(xp, team);
+        } else
+#endif
         #pragma omp parallel for schedule(dynamic, 1)
         for (int g = 0; g < G8; g++) gq_rows_f8(y + 8 * g, O, a, W + (int64_t)8 * g * rb, rb, t, I, 8);
         for (int o = 8 * G8; o < O; o++) gq_row_all(y + o, O, a, W + (int64_t)o * rb, t, I);

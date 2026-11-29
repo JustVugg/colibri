@@ -1,0 +1,36 @@
+C28 ARM-NEON decode-attention gate
+(2026-11-29; Apple ARM; OMP_NUM_THREADS=6)
+
+Question
+--------
+Does a handwritten, bit-exact NEON implementation of the fp16 KV dot and
+AXPY loops improve scalar decode attention beyond compiler-generated code?
+
+Method
+------
+`c28_neon_decode_attention_gate.c` uses Qwen36's S=1 shape (16 query heads,
+2 KV heads, head width 256) and preserves the current 32 independent dot
+accumulators plus scalar halving reduction. It first compares result bits for
+all widths 1..64 and then stepped widths through 256; only an exact candidate
+is timed. The timed cell mirrors scalar decode attention: score, softmax, and
+context over T cached fp16 K/V rows, OMP across heads.
+
+Result
+------
+Exactness: PASS.
+
+  T=4K:  scalar 0.000930 s, NEON 0.000776 s, 1.20x
+  T=12K: scalar 0.001931 s, NEON 0.002013 s, 0.96x
+  T=24K: scalar 0.003687 s, NEON 0.004216 s, 0.87x
+  T=49K: scalar 0.007924 s, NEON 0.008549 s, 0.93x
+
+Assembly inspection of the existing compiler-generated scalar routines showed
+`fcvtl` fp16-to-fp32 conversion and vector FMA instructions already emitted.
+The handwritten version therefore reproduces vector work the compiler is
+already doing and adds no long-context advantage.
+
+Verdict
+-------
+NEGATIVE. Keep the current compiler-generated KV scalar loops. Do not add an
+in-tree NEON alternative. The next decode investigation must target a larger
+algorithmic/layout opportunity than replacing these intrinsics.

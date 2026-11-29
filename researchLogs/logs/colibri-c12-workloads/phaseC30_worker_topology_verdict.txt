@@ -1,0 +1,50 @@
+C30a worker-topology baseline verdict — 2026-11-29
+===================================================
+
+Status: descriptive baseline only; no canonical-worker change.
+
+Valid attempt:
+  `phaseC30_worker_topology.jsonl` contains attempt 3.  All four seed
+  requests were cold (zero reused prompt tokens), with disk prompt cache
+  disabled.  All four paired decode requests had `prefix_reuse_source` equal
+  to `live_state` and retained 10,935 tokens of their 10,958-token next-turn
+  prompts.  The client originally marked them invalid because it incorrectly
+  required nearly every token to be reused; the 23-token appended turn is
+  expected.  The analyzer now derives validity from the immutable engine
+  timing fields instead.
+
+Arms (one cooled sample each; seed prefill / live-prefix decode):
+  native auto: 282.416 s / 11.348 tok/s
+  OMP=6:       227.987 s / 11.882 tok/s
+  OMP=4:       278.019 s / 11.217 tok/s
+  OMP=5:       261.752 s / 11.167 tok/s
+
+OMP=6 is the descriptive winner in this sequence: +4.7% decode rate relative
+to auto and +5.9% relative to explicit OMP=4.  It also has the lowest
+attention time (23.77 ms/token) and fastest prefill.  That is not evidence to
+change the default because:
+
+* this is one sample per arm, in fixed auto/6/4/5 order;
+* cold prefill changes the OS page/cache state despite 15-minute no-work
+  intervals (seed starting free memory ranged 61–69%);
+* the auto arm is expected to select the four Apple performance cores, but
+  neither the existing timing schema nor macOS exposed verified worker/core
+  residency;
+* phase tradeoffs differ: OMP=6 improves attention/DeltaNet wall time but has
+  a somewhat larger MoE wall component than some alternatives.  Existing
+  timers cannot say whether that reflects productive work, barriers, runtime
+  scheduling, stalls, or P/E-core residency.
+
+Earlier attempts are retained, not pooled:
+  * attempt 1: shared disk snapshots invalidated later cold-prefill arms;
+  * attempt 2: exact-repeat prompts cannot live-prefix reuse and consequently
+    measured disk restores.
+
+Next action:
+  C30b. Add default-off `Q36_EXEC_PROFILE=1` work accounting around the
+  dominant decode/prefill OpenMP regions, recording wall span, participating
+  workers, and per-worker loop-body min/max/sum plus unassigned capacity.
+  Then perform a reverse-order replicated C30 run (5/4/6/auto), with the
+  accounting trace enabled only for the controlled requests.  Do not alter
+  canonical OMP=6 until that evidence separates useful worker work from
+  synchronization, scheduling, memory, and topology effects.

@@ -1,0 +1,1 @@
+C30 reverse-order replication, 2026-11-29: all four seed/decode pairs completed with valid live-state reuse, but Q36_EXEC_PROFILE produced no exec_* timing fields. It is descriptive C30a-only evidence, not C30b evidence; do not pool it with C30a or use it for worker-accounting conclusions.

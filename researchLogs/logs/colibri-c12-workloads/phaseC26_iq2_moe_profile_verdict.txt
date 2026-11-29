@@ -1,0 +1,43 @@
+C26 IQ2_XXS routed-MoE subphase profile
+(2026-11-19; 10,924-token cold prefill; OMP=6; MTP/cache off)
+
+Result
+------
+- Prefill / TTFT: 334.9 s, no reused tokens.
+- Broad component timers: MoE 179.1 s, DeltaNet 99.5 s,
+  attention 53.7 s, shared 12.3 s, router 8.0 s. Shared/router are
+  overlapping subsets/diagnostics, not additive.
+- Existing Q36_MOE_PROF request counters:
+  - expert matmul: 153.45 s (85.7% of the MoE phase; 45.8% of TTFT)
+  - SiLU activation: 3.70 s (2.1% of MoE)
+  - expert hold: 0.68 s (0.4% of MoE)
+  - expert bytes counted: 9.46 GB; 9,892 expert holds; 3,495,680
+    routed token/expert pairs; 40 MoE calls.
+- The counters leave about 21.3 s of the measured MoE phase outside those
+  buckets; do not assume the buckets are exhaustive.
+
+Interpretation
+--------------
+This confirms routed expert matmul is the clearest IQ2 TTFT candidate;
+weight hold and activation are small. It is consistent with prior C14/C18
+profiling, not a new kernel-speed result. Existing code uses the IQ2
+quantized expert path (`gq_matmul2_act` / `gq_row_all` and the ARM IQ2_XXS
+dot kernel). No numerical path was changed and no A/B was run.
+
+Next engineering gate
+---------------------
+Inspect/profile the IQ2_XXS ARM dot inner loop and build a standalone
+representative bench for a bit-exact candidate. Do not switch to the int8
+expert path without a separate accuracy gate: it changes numerics. Require
+bit-exact output comparison and repeated interleaved TTFT/decode A/B before
+adopting any same-numerics kernel.
+
+Artifacts
+---------
+- phaseC26_iq2_moe_profile.json — full request and profiler counters.
+- serve-c26-iq2-moe-profile.log — COLI_TIMERS and Q36_MOE_PROF run.
+- c26_iq2_moe_profile.py / c26_iq2_moe_profile_launch.sh — request and
+  safe restore launcher.
+
+Canonical IQ2_XXS service was restored with prompt cache enabled and
+verified healthy on 127.0.0.1:8001.

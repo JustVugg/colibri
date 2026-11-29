@@ -1,0 +1,56 @@
+C29 grouped-query decode-attention traversal
+(2026-11-29; Apple M4; OMP_NUM_THREADS=6; IQ2_XXS)
+
+Question
+--------
+Can S=1 attention exploit Qwen3.6's GQA ratio (16 query heads / 2 KV heads)
+by keeping each fp16 K or V row local while two or more of its eight query
+consumers use it, without changing any per-head numerical operation?
+
+Standalone gate
+---------------
+The current traversal assigns an OMP task to every Q head.  C29 instead uses
+tasks `(kv_head, q_head_tile)`, makes time outermost within a task, and tests
+tile sizes 2, 4 and 8.  Every dot retains `kv16_dot_lanes`, every head's
+softmax has the same input/order, and every context retains its ascending-token
+`kv16_axpy` sequence.
+
+                     4K     12K     24K     49K
+  tile 2            1.18x   1.01x   1.06x   1.13x
+  tile 4            1.16x   1.02x   1.02x   1.06x
+  tile 8            0.83x   0.69x   0.68x   0.69x
+
+All score and context arrays were bit-identical.  Tile 2 is the correct
+reuse/utilization balance in this isolated cell: eight tasks occupy six OMP
+workers; tile 8 leaves only two tasks and loses decisively.
+
+Controlled engine integration
+-----------------------------
+The exact tile-2 path is implemented only behind `Q36_ATTN_GQA_TILE=2`, and
+only for ordinary S=1, non-multiplexed, full attention with no ring/window or
+sink.  It reserves two independent score rows per OMP worker and is otherwise
+off by default.  A deterministic 21,835-prompt-token, 128-output-token
+real-model sequence used cache off, MTP off, lookup off and alternating arms:
+
+  arm   output SHA-256                                              attn ms/token  decode tok/s
+  off1  d71cb2962080b68186ce74306a96c268ba4f888ffe33f755d94f1bf8fddcbf7e  58.880       6.955
+  on1   d71cb2962080b68186ce74306a96c268ba4f888ffe33f755d94f1bf8fddcbf7e  68.600       6.556
+  on2   d71cb2962080b68186ce74306a96c268ba4f888ffe33f755d94f1bf8fddcbf7e  71.814       6.068
+  off2  d71cb2962080b68186ce74306a96c268ba4f888ffe33f755d94f1bf8fddcbf7e  68.201       5.899
+
+Correctness PASS: all generated output hashes are identical.
+
+Performance verdict
+-------------------
+INCONCLUSIVE; do not enable by default.  The four cold process/prompt arms
+monotonically slowed in wall, prefill and non-attention decode phases
+(prefill 597.9 -> 649.3 -> 689.4 -> 717.1 s), including the final OFF arm.
+This thermal/system-state drift is larger than the expected ~6% 22K attention
+gain and invalidates the sequence as a causal serving comparison.  It also
+means the two slower ON measurements cannot yet reject the exact design.
+
+The canonical service remains `Q36_ATTN_GQA_TILE` unset.  A future gate must
+use cooled/interleaved repetitions or an equivalent stable-state harness and
+report attention ms/token separately.  If it fails under that design, inspect
+whole-engine cache contention and scheduling rather than extending the tile:
+the 8-head organization is already ruled out by C29.

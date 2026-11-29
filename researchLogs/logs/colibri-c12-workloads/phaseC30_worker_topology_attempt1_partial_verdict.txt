@@ -1,0 +1,1 @@
+C30 attempt 1 was retained as partial decode-only evidence: shared disk snapshots invalidated later prefill arms; see attempt1 files.

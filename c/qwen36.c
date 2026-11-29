@@ -121,6 +121,13 @@ static int qwen36_max_ctx(void) {
 #include "tok_unicode_o200k.h"  /* is_U/is_X: the case classes of o200k's letter rules (Flint) */
 #include "tok_unicode_flint.h"  /* is_PS: [\p{P}\p{S}] (Flint) */
 #include "qwen38_nfc.h"         /* NFC, the tokenizer.json normalizer (Clef) */
+/* Hooks used only by ggml_quants.h when this engine enables C30b.  Keeping
+ * them undefined in other engines leaves their kernels byte-for-byte alone. */
+static int q36_exec_moe_active(void);
+static double q36_exec_moe_begin(void);
+static void q36_exec_moe_worker(int tid, double started);
+static void q36_exec_moe_end(double started, int team);
+#define Q36_EXEC_MOE_HOOKS 1
 #include "qwen36_tier.h"   /* optional CUDA VRAM expert tier */
 #include "vk_tier.h"       /* optional Vulkan routed-expert tier (COLI_VULKAN=1; stubs without VK=1) */
 #include "route_trace.h"   /* the tier's expert history (.coli_usage), kept only while the tier is on */
@@ -1589,6 +1596,69 @@ static double g_dn_pre_sub[4];                 /* prefill DN: proj, conv, state+
 double g_tm_step=0;                           /* step() total (decode) */
 static double g_xf_load=0, g_xf_run=0;        /* expert_ffn path: expert fetch (misses) vs compute, decode */
 static double g_tm_win_moe=0; static int g_tm_win_n=0;
+/* C30b: request-scoped OpenMP accounting.  It is deliberately opt-in: these
+ * clocks describe the loop envelope (including work assignment), not CPU time
+ * or a claim that the residual is a barrier.  The residual is named
+ * "unassigned capacity": it may be barriers, scheduling, page/cache stalls,
+ * time outside the instrumented loop, or measurement boundaries. */
+#define Q36_EXEC_REGIONS 9
+#define Q36_EXEC_THREADS 64
+enum { XPRE_ATTN, XDEC_ATTN, XPRE_DN_CONV, XPRE_DN_REC, XDEC_DN_REC,
+       XPRE_MOE, XDEC_MOE_GU, XDEC_MOE_DOWN, XDEC_MOE_MATMUL };
+typedef struct {
+    double wall_ms, capacity_ms, body_ms, body[Q36_EXEC_THREADS];
+    int calls, team_min, team_max, used[Q36_EXEC_THREADS];
+} Q36ExecRegion;
+typedef struct { int on; Q36ExecRegion r[Q36_EXEC_REGIONS]; } Q36ExecProfile;
+static Q36ExecProfile g_exec;
+static int q36_exec_on(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("Q36_EXEC_PROFILE"); cached = e && *e == '1';
+        if (cached) fprintf(stderr, "[exec-profile] C30b accounting armed (single-slot requests only)\n");
+    }
+    return cached;
+}
+static void q36_exec_reset(void) { if (q36_exec_on()) memset(&g_exec, 0, sizeof(g_exec)), g_exec.on = 1; }
+static double q36_exec_begin(void) { return g_exec.on ? tm_now() : 0.0; }
+static void q36_exec_worker(int region, int tid, double started) {
+    if (!g_exec.on || tid < 0 || tid >= Q36_EXEC_THREADS) return;
+    g_exec.r[region].body[tid] += tm_now() - started; g_exec.r[region].used[tid] = 1;
+}
+static void q36_exec_end(int region, double started, int team) {
+    if (!g_exec.on) return;
+    Q36ExecRegion *r = &g_exec.r[region]; double wall = tm_now() - started;
+    r->wall_ms += wall; r->capacity_ms += wall * team; r->calls++;
+    if (!r->team_min || team < r->team_min) r->team_min = team;
+    if (team > r->team_max) r->team_max = team;
+}
+static int q36_exec_moe_active(void) { return g_exec.on; }
+static double q36_exec_moe_begin(void) { return q36_exec_begin(); }
+static void q36_exec_moe_worker(int tid, double started) { q36_exec_worker(XPRE_MOE, tid, started); }
+static void q36_exec_moe_end(double started, int team) { q36_exec_end(XPRE_MOE, started, team); }
+static void q36_exec_emit(void) {
+    static const char *name[Q36_EXEC_REGIONS] = {
+        "pre_attn", "dec_attn", "pre_dn_conv", "pre_dn_rec", "dec_dn_rec",
+        "pre_moe", "dec_moe_gu", "dec_moe_down", "dec_moe_matmul"
+    };
+    if (!g_exec.on) return;
+    printf(" exec_profile=1");
+    for (int i = 0; i < Q36_EXEC_REGIONS; i++) {
+        Q36ExecRegion *r = &g_exec.r[i];
+        if (!r->calls) continue;
+        double mn = 0, mx = 0, sum = 0; int n = 0;
+        for (int t = 0; t < Q36_EXEC_THREADS; t++) if (r->used[t]) {
+            double v = r->body[t]; if (!n || v < mn) mn = v; if (v > mx) mx = v; sum += v; n++;
+        }
+        r->body_ms = sum;
+        printf(" exec_%s_calls=%d exec_%s_wall_s=%.6f exec_%s_capacity_s=%.6f"
+               " exec_%s_body_s=%.6f exec_%s_worker_min_s=%.6f exec_%s_worker_max_s=%.6f"
+               " exec_%s_workers=%d exec_%s_team_min=%d exec_%s_team_max=%d",
+               name[i], r->calls, name[i], r->wall_ms/1e3, name[i], r->capacity_ms/1e3,
+               name[i], sum/1e3, name[i], mn/1e3, name[i], mx/1e3,
+               name[i], n, name[i], r->team_min, name[i], r->team_max);
+    }
+}
 static void tm_add(int S, int idx, double ms){
     if(S==1){
         g_tm_dec[idx]+=ms;
@@ -1674,6 +1744,22 @@ static int q36_attn_rowblock(void) {
     if (n < 0) n = 0;
     if (n > 64) n = 64;
     return n;
+}
+
+/* Exact S=1 GQA cache traversal.  Qwen3.6 maps eight query heads onto each
+ * KV head.  The ordinary decode loop schedules every query head separately,
+ * so the same [time][head_dim] K/V stream is traversed by up to eight workers.
+ * A tile makes time outermost for a small group of those query heads: a K or V
+ * row remains hot while its consumers run, but each query retains its exact
+ * dot reduction, softmax and ascending-token context FMA sequence.
+ *
+ * Off by default pending fixture and real-model A/B.  Only 2 is currently
+ * eligible: C29 showed it preserves six-worker utilization and improves 24K/
+ * 49K; tiles 4/8 did not produce a sufficient stable gain. */
+static int q36_attn_gqa_tile(void) {
+    const char *e = getenv("Q36_ATTN_GQA_TILE");
+    if (!e || !*e) return 0;
+    return atoi(e) == 2 ? 2 : 0;
 }
 
 /* ---- C15 sgemm prefill attention (Q36_ATTN_SGEMM=1) ---------------------------
@@ -5607,7 +5693,17 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
         nth = omp_get_max_threads();
 #endif
         float *scb = falloc((int64_t)rbn * nth * m->kv_cap);
-        #pragma omp parallel for collapse(2) schedule(static)
+        double _xp = q36_exec_begin();
+        int _xteam = 1;
+        #pragma omp parallel
+        {
+        int _xtid = 0;
+#ifdef _OPENMP
+        _xtid = omp_get_thread_num();
+        if (_xtid == 0) _xteam = omp_get_num_threads();
+#endif
+        double _xb = q36_exec_begin();
+        #pragma omp for collapse(2) schedule(static) nowait
         for (int hh = 0; hh < H; hh++) {
             for (int s0 = 0; s0 < S; s0 += rbn) {
                 int tid = 0;
@@ -5645,9 +5741,63 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
                 }
             }
         }
+        q36_exec_worker(XPRE_ATTN, _xtid, _xb);
+        #pragma omp barrier
+        }
+        q36_exec_end(XPRE_ATTN, _xp, _xteam);
         free(scb);
-    } else
-    #pragma omp parallel for collapse(2) schedule(static)
+    } else if (S == 1 && !mr && !ring && !win && !l->sinks && hd == kvd &&
+               q36_attn_gqa_tile() == 2 && q_per_kv % 2 == 0) {
+        /* C29's bit-exact GQA decode traversal.  For the approved two-head
+         * tile there are eight independent tasks (2 KV heads x 4 tiles), so
+         * OMP=6 remains occupied while each task consumes a K/V cache row for
+         * both queries before advancing in time.  Do not use this for any
+         * special attention form until it has its own gate. */
+        const int gt = q36_attn_gqa_tile(), qpos = pos_base;
+        #pragma omp parallel for schedule(static)
+        for (int task = 0; task < KV * (q_per_kv / gt); task++) {
+            int kvh = task / (q_per_kv / gt);
+            int h0 = (task % (q_per_kv / gt)) * gt;
+            const void *Kl = m->K[layer], *Vl = m->V[layer];
+            int tid = 0;
+#ifdef _OPENMP
+            tid = omp_get_thread_num();
+#endif
+            const int t0 = 0;
+            const float *qbase = query + (int64_t)(kvh*q_per_kv + h0)*hd;
+            /* Two score rows per worker were allocated with the normal
+             * scratch.  They cannot alias another worker's row. */
+            float *scbase = m->attn_sc + (int64_t)tid * gt * m->kv_cap;
+            for (int t = t0; t <= qpos; t++) {
+                int64_t ki = q36_kv_at(m, layer, kvh, t);
+                for (int j = 0; j < gt; j++)
+                    scbase[(int64_t)j * m->kv_cap + t] =
+                        q36_kv_dot(qbase + (int64_t)j*hd, Kl, ki, kvd) * scale;
+            }
+            for (int j = 0; j < gt; j++)
+                softmax_row(scbase + (int64_t)j*m->kv_cap + t0, qpos + 1 - t0);
+            float *cxbase = ctx + (int64_t)(kvh*q_per_kv + h0)*hd;
+            for (int j = 0; j < gt; j++)
+                for (int dd = 0; dd < kvd; dd++) cxbase[(int64_t)j*hd + dd] = 0;
+            for (int t = t0; t <= qpos; t++) {
+                int64_t vi = q36_kv_at(m, layer, kvh, t);
+                for (int j = 0; j < gt; j++)
+                    q36_kv_axpy(cxbase + (int64_t)j*hd,
+                                scbase[(int64_t)j*m->kv_cap + t], Vl, vi, kvd);
+            }
+        }
+    } else {
+    double _xp = q36_exec_begin();
+    int _xteam = 1;
+    #pragma omp parallel
+    {
+    int _xtid = 0;
+#ifdef _OPENMP
+    _xtid = omp_get_thread_num();
+    if (_xtid == 0) _xteam = omp_get_num_threads();
+#endif
+    double _xb = q36_exec_begin();
+    #pragma omp for collapse(2) schedule(static) nowait
     for (int hh = 0; hh < H; hh++) {
         for (int s = 0; s < S; s++) {
             int kvh = hh / q_per_kv;
@@ -5687,6 +5837,11 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
                 for (int dd = 0; dd < kvd; dd++) cx[dd] += a * vrow[dd];
             }
         }
+    }
+    q36_exec_worker(S == 1 ? XDEC_ATTN : XPRE_ATTN, _xtid, _xb);
+    #pragma omp barrier
+    }
+    q36_exec_end(S == 1 ? XDEC_ATTN : XPRE_ATTN, _xp, _xteam);
     }
     if (ring)   /* the step's rows into the ring: its last `ring` (an earlier one would be overwritten here) */
         for (int s = !mr && S > ring ? S - ring : 0; s < S; s++) {
@@ -6347,13 +6502,23 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     } else
 #endif
     {
-    #pragma omp parallel for schedule(static)
+    double _xp_gu = q36_exec_begin(); int _xteam_gu = 1;
+    #pragma omp parallel
+    {
+    int _xtid_gu = omp_get_thread_num();
+    if (_xtid_gu == 0) _xteam_gu = omp_get_num_threads();
+    double _xb_gu = q36_exec_begin();
+    #pragma omp for schedule(static) nowait
     for (int r = 0; r < n * 2 * gI; r++) {
         int k = r / (2 * gI), rr = (r % (2 * gI)) * u;
         const uint8_t *wg = gq_slot_W(sl[k], gx, 0), *wu = gq_slot_W(sl[k], gx, 1);   /* C3: file views answer the rows */
         if (rr < I) gq_rows_u(GU + (int64_t)k * 2 * I + rr, u, pax, wg + (int64_t)rr * rbg, gx->hg, D);
         else        gq_rows_u(GU + (int64_t)k * 2 * I + rr, u, pax, wu + (int64_t)(rr - I) * rbu, gx->hu, D);
     }
+    q36_exec_worker(XDEC_MOE_GU, _xtid_gu, _xb_gu);
+    #pragma omp barrier
+    }
+    q36_exec_end(XDEC_MOE_GU, _xp_gu, _xteam_gu);
     }
     }   /* C10b: the gq gate/up else */
     for (int k = 0; k < n; k++) {
@@ -6391,13 +6556,23 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     } else
 #endif
     {
-    #pragma omp parallel for schedule(static)
+    double _xp_down = q36_exec_begin(); int _xteam_down = 1;
+    #pragma omp parallel
+    {
+    int _xtid_down = omp_get_thread_num();
+    if (_xtid_down == 0) _xteam_down = omp_get_num_threads();
+    double _xb_down = q36_exec_begin();
+    #pragma omp for schedule(static) nowait
     for (int r = 0; r < n * gD; r++) {
         int k = r / gD, o = (r % gD) * u;
         gq_act one = *pah; one.S = 1; one.q = pah->q + (int64_t)k * I; one.d = pah->d + (int64_t)k * (I / 32); one.s = pah->s + (int64_t)k * (I / 16);
         one.l4 = pah->l4 ? pah->l4 + (int64_t)k * (I / 4) : NULL;
         gq_rows_u(Y + (int64_t)k * D + o, u, &one, gq_slot_W(sl[k], gx, 2) + (int64_t)o * rbd, gx->hd, I);
     }
+    q36_exec_worker(XDEC_MOE_DOWN, _xtid_down, _xb_down);
+    #pragma omp barrier
+    }
+    q36_exec_end(XDEC_MOE_DOWN, _xp_down, _xteam_down);
     }
     }   /* C10b: the gq down else */
     /* accumulate in expert-id order, as the general path does: same sums, same bits */
@@ -7108,7 +7283,17 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
         }
         /* recurrent gated delta rule over the value heads (heads are
          * independent -> parallel; kv/delta thread-local) */
-        #pragma omp parallel for schedule(static)
+        double _xp_rec = q36_exec_begin();
+        int _xteam_rec = 1;
+        #pragma omp parallel
+        {
+        int _xtid_rec = 0;
+#ifdef _OPENMP
+        _xtid_rec = omp_get_thread_num();
+        if (_xtid_rec == 0) _xteam_rec = omp_get_num_threads();
+#endif
+        double _xb_rec = q36_exec_begin();
+        #pragma omp for schedule(static) nowait
         for (int h = 0; h < vh; h++) {
             float kvl[512], dl[512];   /* vdim <= 512 */
             float *Sh = rec + (int64_t)h * kdim * vdim;
@@ -7135,9 +7320,13 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
             for (int vv = 0; vv < vdim; vv++) ov[vv] = 0.f;
             for (int kk = 0; kk < kdim; kk++) {
                 float qkd = qd[kk]; const float *Sr = Sh + (int64_t)kk * vdim;
-                for (int vv = 0; vv < vdim; vv++) ov[vv] += qkd * Sr[vv];
+            for (int vv = 0; vv < vdim; vv++) ov[vv] += qkd * Sr[vv];
             }
         }
+        q36_exec_worker(XDEC_DN_REC, _xtid_rec, _xb_rec);
+        #pragma omp barrier
+        }
+        q36_exec_end(XDEC_DN_REC, _xp_rec, _xteam_rec);
         if (tm_on() && S==1){ double t=tm_now(); g_dn_sub[2]+=t-_d0; _d0=t; }
         /* a verify: the state this row leaves, for the rollback of a draft rejected
          * after it (q36_spec_rollback) */
@@ -8858,7 +9047,9 @@ static void ensure_kv(Model *m){
     m->attn_sc_thr = omp_get_max_threads();
     if (m->attn_sc_thr < 1) m->attn_sc_thr = 1;
 #endif
-    m->attn_sc = falloc((int64_t)m->attn_sc_thr * m->max_t);
+    /* Reserve two rows per worker for the opt-in exact GQA decode tile; the
+     * ordinary loop uses its first row exactly as before. */
+    m->attn_sc = falloc((int64_t)2 * m->attn_sc_thr * m->max_t);
     m->kv_cap = m->max_t;
     /* The record describes those same positions, so it survives with them. If
      * its own allocation fails, reuse simply stops: this is an optimisation and
@@ -9647,6 +9838,7 @@ typedef struct {
     double tokenize_s, prefix_match_s, snapshot_restore_s, snapshot_store_s;
     double prefill_embedding_s, prefill_chunk_avg_s, prefill_chunk_max_s;
     double prefill_deltanet_s, prefill_attention_s, prefill_moe_s;
+    double prefill_dn_proj_s, prefill_dn_conv_s, prefill_dn_state_norm_s, prefill_dn_out_proj_s;
     double prefill_shared_s, prefill_router_s, prefill_lm_head_s;
     double prefill_moe_hold_s, prefill_moe_mm_s, prefill_moe_act_s, prefill_moe_bytes;
     long prefill_moe_experts, prefill_moe_pairs, prefill_moe_calls;
@@ -9686,6 +9878,9 @@ static int q36_pcache_ok(void) {
 static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, float **lo_out,
                            Q36ReqClock *clk){
     int *ids=NULL, np=0;
+    /* C30b is request-scoped. Multiplexed requests are excluded: their
+     * workers would combine independent conversations into one trace. */
+    if (g_q36_mux_slots == 1) q36_exec_reset();
     clk->snapshot_store_s = 0.0;
     double tokenize_started = now_s();
     encode_text(q->payload, &ids, &np);          /* payload is raw prompt text; qwen36 adds no BOS */
@@ -9873,6 +10068,10 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     clk->prefill_deltanet_s = (g_tm_pre[0] - prefill_tm_start[0]) / 1000.0;
     clk->prefill_attention_s = (g_tm_pre[1] - prefill_tm_start[1]) / 1000.0;
     clk->prefill_moe_s = (g_tm_pre[2] - prefill_tm_start[2]) / 1000.0;
+    clk->prefill_dn_proj_s = (g_dn_pre_sub[0] - dn_pre_sub_start[0]) / 1000.0;
+    clk->prefill_dn_conv_s = (g_dn_pre_sub[1] - dn_pre_sub_start[1]) / 1000.0;
+    clk->prefill_dn_state_norm_s = (g_dn_pre_sub[2] - dn_pre_sub_start[2]) / 1000.0;
+    clk->prefill_dn_out_proj_s = (g_dn_pre_sub[3] - dn_pre_sub_start[3]) / 1000.0;
     clk->prefill_shared_s = (g_tm_pre[3] - prefill_tm_start[3]) / 1000.0;
     clk->prefill_router_s = (g_tm_pre[4] - prefill_tm_start[4]) / 1000.0;
     clk->prefill_lm_head_s = (g_tm_pre[5] - prefill_tm_start[5]) / 1000.0;
@@ -9929,6 +10128,12 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
 }
 
 static void serve_one_turn(Model *m, ServeReq *q){
+    double req_dec_start[6], req_dn_start[4];
+    long req_dec_tokens_start = g_tm_dec_tokens;
+    double req_step_start = g_tm_step, req_xf_load_start = g_xf_load,
+           req_xf_run_start = g_xf_run;
+    memcpy(req_dec_start, g_tm_dec, sizeof req_dec_start);
+    memcpy(req_dn_start, g_dn_sub, sizeof req_dn_start);
     int *ids=NULL, np=0; float *lo=NULL; Q36ReqClock clk;
     if(!q36_serve_start(m,q,&ids,&np,&lo,&clk)) return;
     clk.first_sample_s=-1.0; clk.first_emit_after_prefill_s=-1.0;
@@ -9989,6 +10194,20 @@ static void serve_one_turn(Model *m, ServeReq *q){
     free(lo); free(ids);
     double dt=now_s()-t0;
     hits_emit(m);
+    if (tm_on()) {
+        fprintf(stderr, "[timers] request decode: %ld engine tokens",
+                g_tm_dec_tokens - req_dec_tokens_start);
+        for (int i = 0; i < 6; i++)
+            fprintf(stderr, " %s=%.1fms",
+                    (const char *[]){"dn", "attn", "moe", "shared", "router", "head"}[i],
+                    g_tm_dec[i] - req_dec_start[i]);
+        fprintf(stderr, " step=%.1fms expert_fetch=%.1fms expert_compute=%.1fms\n",
+                g_tm_step - req_step_start, g_xf_load - req_xf_load_start,
+                g_xf_run - req_xf_run_start);
+        fprintf(stderr, "[timers] request decode dn-sub: proj %.1f | conv %.1f | l2n+rec %.1f | norm+out %.1f ms\n",
+                g_dn_sub[0]-req_dn_start[0], g_dn_sub[1]-req_dn_start[1],
+                g_dn_sub[2]-req_dn_start[2], g_dn_sub[3]-req_dn_start[3]);
+    }
     {
         double disk=m->t_disk-s_disk, moe=tm_sum(2)-s_moe;
         /* microsecond resolution: a tiny-fixture turn on a fast runner is under
@@ -10022,12 +10241,39 @@ static void serve_one_turn(Model *m, ServeReq *q){
                " prefill_moe_bytes=%.0f prefill_moe_experts=%ld prefill_moe_pairs=%ld"
                " prefill_moe_calls=%ld",
                clk.prefill_moe_hold_s, clk.prefill_moe_mm_s, clk.prefill_moe_act_s,
-               clk.prefill_moe_bytes, clk.prefill_moe_experts, clk.prefill_moe_pairs,
-               clk.prefill_moe_calls);
+                clk.prefill_moe_bytes, clk.prefill_moe_experts, clk.prefill_moe_pairs,
+                clk.prefill_moe_calls);
+    if (tm_on()) {
+        printf(" prefill_dn_proj_s=%.6f prefill_dn_conv_s=%.6f"
+               " prefill_dn_state_norm_s=%.6f prefill_dn_out_proj_s=%.6f",
+               clk.prefill_dn_proj_s, clk.prefill_dn_conv_s,
+               clk.prefill_dn_state_norm_s, clk.prefill_dn_out_proj_s);
+        printf(" decode_engine_tokens=%ld"
+               " decode_deltanet_s=%.6f decode_attention_s=%.6f decode_moe_s=%.6f"
+               " decode_shared_s=%.6f decode_router_s=%.6f decode_head_s=%.6f"
+               " decode_step_s=%.6f decode_expert_fetch_s=%.6f decode_expert_compute_s=%.6f"
+               " decode_dn_proj_s=%.6f decode_dn_conv_s=%.6f"
+               " decode_dn_recur_norm_s=%.6f decode_dn_norm_out_s=%.6f",
+               g_tm_dec_tokens - req_dec_tokens_start,
+               (g_tm_dec[0] - req_dec_start[0]) / 1000.0,
+               (g_tm_dec[1] - req_dec_start[1]) / 1000.0,
+               (g_tm_dec[2] - req_dec_start[2]) / 1000.0,
+               (g_tm_dec[3] - req_dec_start[3]) / 1000.0,
+               (g_tm_dec[4] - req_dec_start[4]) / 1000.0,
+               (g_tm_dec[5] - req_dec_start[5]) / 1000.0,
+               (g_tm_step - req_step_start) / 1000.0,
+               (g_xf_load - req_xf_load_start) / 1000.0,
+               (g_xf_run - req_xf_run_start) / 1000.0,
+               (g_dn_sub[0] - req_dn_start[0]) / 1000.0,
+               (g_dn_sub[1] - req_dn_start[1]) / 1000.0,
+               (g_dn_sub[2] - req_dn_start[2]) / 1000.0,
+               (g_dn_sub[3] - req_dn_start[3]) / 1000.0);
+    }
     if (clk.first_sample_s >= 0)
         printf(" first_sample_s=%.6f", clk.first_sample_s);
     if (clk.first_emit_after_prefill_s >= 0)
         printf(" first_emit_after_prefill_s=%.6f", clk.first_emit_after_prefill_s);
+    q36_exec_emit();
     putchar('\n');
     fflush(stdout);
     {char scope[96]; snprintf(scope, sizeof scope, "turn %s", q->id); q36_spec_report(&spec, scope);}
@@ -11801,8 +12047,8 @@ static int qwen36_segment_engine_open(
     if (engine->model.attn_sc_thr < 1) engine->model.attn_sc_thr = 1;
 #endif
     size_t scratch_cells;
-    if (coli_segment_size_mul((size_t)engine->model.attn_sc_thr,
-                              options->context_tokens, &scratch_cells)) {
+    if (coli_segment_size_mul((size_t)2 * engine->model.attn_sc_thr,
+                               options->context_tokens, &scratch_cells)) {
         qwen36_segment_model_destroy(engine);
         pthread_mutex_destroy(&engine->run_lock); free(engine);
         return coli_segment_adapter_error(error, error_size,

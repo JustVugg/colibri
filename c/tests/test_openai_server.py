@@ -8623,5 +8623,19 @@ class ServedModalityTest(unittest.TestCase):
             self.assertEqual(len(engine.calls), 1)
 
 
+class EngineTimingParserTest(unittest.TestCase):
+    def test_request_phase_timing_fields_are_parsed(self):
+        fields = (
+            "STAT 2 8.5 0 1.2 100 0 3 4 5 6 7 "
+            "prefill_dn_proj_s=1.5 decode_engine_tokens=1 "
+            "decode_attention_s=0.25 decode_dn_proj_s=0.1"
+        ).split()
+        parsed = openai_server._engine_timing_stats(fields)
+        self.assertEqual(parsed["prefill_dn_proj_s"], 1.5)
+        self.assertEqual(parsed["decode_engine_tokens"], 1)
+        self.assertEqual(parsed["decode_attention_s"], 0.25)
+        self.assertEqual(parsed["decode_dn_proj_s"], 0.1)
+
+
 if __name__ == "__main__":
     unittest.main()
