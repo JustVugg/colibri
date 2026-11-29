@@ -1,0 +1,8 @@
+{
+  "experiment": "CASCADE-Q36-G5-CPU-001",
+  "private_raw_receipt_basename": "regression-cpu-raw.json",
+  "raw_receipt_sha256": "0487e6ee3caf9b64465dcd944635a3c27cb5ca96d0f64326ec531f9ad0534698",
+  "summary": "regression-summary.json",
+  "no_implicit_retry": true,
+  "reason": "Private full tracebacks retained; only curated test statuses published"
+}

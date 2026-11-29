@@ -298,6 +298,16 @@ def main():
             "risks": ["backend binary source revision unknown", "full-vector/API/lifecycle/configured G5 still missing"],
             "pr": "https://github.com/JustVugg/colibri/pull/3161"}
         registry["publication"]["integration"] = "G2 plus partial held-out/reprofile evidence on isolated branch; no reviewed merge, G4/G5 or installation"
+    donor_refresh = OUT / "donor-refresh.json"
+    if donor_refresh.exists():
+        refresh = json.loads(donor_refresh.read_text())
+        registry["donor_refresh"] = {
+            "receipt": donor_refresh.name, "id": refresh["id"],
+            "source_commit": refresh["source_commit"],
+            "documents_hashed": len(refresh["inventory"]),
+            "mechanisms_indexed": len(refresh["mechanism_index"]),
+            "scope": refresh["scope"], "decision": refresh["decision"],
+            "next_rank": refresh["next_rank"], "new_target_gain": None}
     retained_path = OUT / "retained-summary.json"
     if retained_path.exists():
         retained = json.loads(retained_path.read_text())
@@ -344,6 +354,38 @@ def main():
             "gpu_jobs_launched": 0, "model_gain": None, "production_accepted": False,
             "risks": retained["limits"], "pr": "https://github.com/JustVugg/colibri/pull/3161"}
         registry["publication"]["integration"] = "Shared default-off source retained and bounded G4 qualified on isolated branch; full G5/review/merge/installation remain pending"
+    regression_path = OUT / "regression-summary.json"
+    if regression_path.exists():
+        regression = json.loads(regression_path.read_text())
+        registry["configured_CPU_regression"] = {
+            "id": regression["experiment"], "source_commit": regression["source_commit"],
+            "evidence": ["regression-plan.json", "regression-preflight.json",
+                         "regression-cpu.json", "regression-summary.json",
+                         "regression-triage.json", "REGRESSION_RESULTS.md"],
+            "completed": regression["completed"],
+            "python_counts": regression["python_counts"],
+            "python_tests_run": regression["python_tests_run"],
+            "native_steps": [{k: s[k] for k in ("name", "exit_code", "timed_out")} for s in regression["steps"]],
+            "G5": regression["G5"], "attribution": regression["attribution"],
+            "limits": regression["limits"], "GPU_model_starts": 0,
+            "installed_changes": False, "promoted": False}
+        registry["procedure"]["gate_status"]["G5"] = regression["G5"]
+        registry["next_experiment"]["status"] = "CPU_BLOCK_EXECUTED_REQUIRED_G5_GAPS_OPEN"
+        registry["next_experiment"]["minimum_test"] = "Resolve decision-relevant required-fixture and observed baseline failures before any full G5 claim; no automatic timing retry"
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 5
+        cue["cascade"]["actual_results"].append("regression-summary.json")
+        cue["cascade"]["next_actions"] = [
+            "Resolve required-fixture and baseline-discrimination gaps recorded in regression-summary.json",
+            "Keep default off; no full G5, reviewed merge or installation credit"]
+        registry["evidence_cost"]["configured_CPU_regression"] = {
+            "wall_s": regression["wall_s"], "GPU_model_starts": 0,
+            "no_implicit_retry": True, "raw_receipt_sha256": regression["raw_receipt_sha256"]}
+        registry["feedback"].append({
+            "id": "CASCADE-FB-009", "to": "Dory", "kind": "configured_CPU_regression_scope",
+            "finding": "Frozen CPU regression with individual outcomes; missing fixtures and failures are not credited as passes or attributed to radix.",
+            "evidence": "regression-summary.json", "G5": regression["G5"],
+            "next": "Resolve decision-relevant required-fixture/baseline gaps only; no repeat performance sweep"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

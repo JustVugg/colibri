@@ -148,7 +148,10 @@ class RegistryTests(unittest.TestCase):
             self.assertFalse(retained["reviewed_integration"])
             self.assertFalse(retained["default_promoted"])
             self.assertFalse(retained["installed"])
-            self.assertEqual(self.registry["next_experiment"]["status"], "CONFIGURED_REGRESSION_SCOPE_NEXT_NOT_EXECUTED")
+            expected = ("CPU_BLOCK_EXECUTED_REQUIRED_G5_GAPS_OPEN"
+                        if "configured_CPU_regression" in self.registry
+                        else "CONFIGURED_REGRESSION_SCOPE_NEXT_NOT_EXECUTED")
+            self.assertEqual(self.registry["next_experiment"]["status"], expected)
         else:
             self.assertEqual(self.registry["next_experiment"]["status"], "NEXT_SOURCE_QUALIFICATION_NOT_EXECUTED")
 

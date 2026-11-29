@@ -52,6 +52,21 @@ class RegressionTests(unittest.TestCase):
         self.assertIn("test_qwen36_sample_radix", plan["c_fixtures"])
         self.assertIn("torch", plan["python"]["known_missing_before_execution"])
 
+    @unittest.skipUnless((OUT / "regression-summary.json").exists(), "CPU regression receipt not yet published")
+    def test_curated_receipt_preserves_failures_without_G5_credit(self):
+        summary = json.loads((OUT / "regression-summary.json").read_text())
+        self.assertIn("HOLD", summary["G5"])
+        self.assertFalse(summary["promoted"])
+        self.assertEqual(summary["GPU_model_starts"], 0)
+        self.assertFalse(summary["installed_changes"])
+        pointer = json.loads((OUT / "regression-cpu.json").read_text())
+        self.assertEqual(summary["raw_receipt_sha256"], pointer["raw_receipt_sha256"])
+        for row in summary["outcomes"]:
+            self.assertNotIn("detail", row)
+            self.assertEqual(len(row["private_detail_sha256"]), 64)
+        for status, count in summary["python_counts"].items():
+            self.assertEqual(count, sum(r["status"] == status for r in summary["outcomes"]))
+
 
 if __name__ == "__main__":
     unittest.main()

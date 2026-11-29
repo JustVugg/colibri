@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 4,
+        "version": 5,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1549,15 +1549,16 @@
             "heldout-summary.json",
             "retained-build.json",
             "retained-native.json",
-            "retained-summary.json"
+            "retained-summary.json",
+            "regression-summary.json"
           ],
           "regression": "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
           "acceptance_status": "retained_default_off_bounded_G4_G5_pending",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Freeze configured G5 scope, mandatory fixtures and API/tools/cancel/default/rollback audits",
-            "Keep default off and installed reference untouched until reviewed integration"
+            "Resolve required-fixture and baseline-discrimination gaps recorded in regression-summary.json",
+            "Keep default off; no full G5, reviewed merge or installation credit"
           ]
         }
       },
@@ -1995,6 +1996,15 @@
           "full API/tool/cancel/configured G5 and reviewed integration remain pending"
         ],
         "next": "Selectively review shared source/test commit; do not overwrite Dory branch or infer G5/default promotion"
+      },
+      {
+        "id": "CASCADE-FB-009",
+        "to": "Dory",
+        "kind": "configured_CPU_regression_scope",
+        "finding": "Frozen CPU regression with individual outcomes; missing fixtures and failures are not credited as passes or attributed to radix.",
+        "evidence": "regression-summary.json",
+        "G5": "HOLD: partial CPU regression, mandatory generated-model/configured full-suite and actual-model API/tool/cancel coverage unresolved",
+        "next": "Resolve decision-relevant required-fixture/baseline gaps only; no repeat performance sweep"
       }
     ],
     "coverage": {
@@ -2042,7 +2052,7 @@
         "G2": "Four same-build native full-sort serving pairs, positive effects in both histories; limited ambient-desktop screen, not exclusive-device qualification",
         "G3": "Partial:263 native tokens/new prompt/seed73 confirmed;2083-token block rejected at cap2048 without retry; other models/precision/depth unqualified",
         "G4": "bounded retained sampler/default/CUDA/prompt-snapshot integration passed; actual default/explicit-off/on and four-corner prefix paths reached",
-        "G5": "pending full configured regression/API/tools/cancellation/artifact/rollback scope"
+        "G5": "HOLD: partial CPU regression, mandatory generated-model/configured full-suite and actual-model API/tool/cancel coverage unresolved"
       },
       "assurance_streak_credits": 0,
       "canonical_compliance": "not claimed",
@@ -2100,6 +2110,12 @@
         "source_build_CPU_gate_wall_s": 68.94415340000705,
         "native_wall_s": 31.745178799988935,
         "model_starts": 4
+      },
+      "configured_CPU_regression": {
+        "wall_s": 556.2814841999934,
+        "GPU_model_starts": 0,
+        "no_implicit_retry": true,
+        "raw_receipt_sha256": "0487e6ee3caf9b64465dcd944635a3c27cb5ca96d0f64326ec531f9ad0534698"
       }
     },
     "live_recheck": {
@@ -2123,8 +2139,8 @@
     },
     "next_experiment": {
       "id": "CASCADE-Q36-G5-PROPOSAL",
-      "status": "CONFIGURED_REGRESSION_SCOPE_NEXT_NOT_EXECUTED",
-      "minimum_test": "Frozen private retained-source build, mandatory sampler/rank and Qwen fixtures, configured regression/API/tools/cancel/default/rollback scope; preserve skips and baseline failures",
+      "status": "CPU_BLOCK_EXECUTED_REQUIRED_G5_GAPS_OPEN",
+      "minimum_test": "Resolve decision-relevant required-fixture and observed baseline failures before any full G5 claim; no automatic timing retry",
       "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
@@ -2424,6 +2440,40 @@
         "measured_experiment_hours_saved": null
       }
     },
+    "donor_refresh": {
+      "receipt": "donor-refresh.json",
+      "id": "CASCADE-DONOR-REFRESH-002",
+      "source_commit": "4bf90a9725fc3081a00ab70cfccf0631d19f71a6",
+      "documents_hashed": 10,
+      "mechanisms_indexed": 18,
+      "scope": "Read-only source/queue refresh; working-file content hashes are authoritative, not assumed equal to commit",
+      "decision": {
+        "M03": "Continue configured regression and retain default-off; existing measured target scope unchanged.",
+        "M01_M02": "Unresolved exact float-route eligibility and backend source identity; do not change activation precision to force applicability.",
+        "M04": "Qwen already has arena; no incremental saving assigned.",
+        "M05_M08": "Recipient arithmetic/tree eligibility unproven; no direct kernel transplant.",
+        "M09": "Donor G2 rejection preserved; do not reopen without distinct mechanism.",
+        "M13_M18": "Newer diagnostics/lifecycle/tokenizer candidates are source-only, held or control-unqualified in donor; no inferred transferable gain."
+      },
+      "next_rank": [
+        {
+          "rank": 1,
+          "action": "Resolve cheap configured regression gaps for already-large M03 gain",
+          "value": "Protect retention; no new tuning claim"
+        },
+        {
+          "rank": 2,
+          "action": "Held-out same-sampler model/regime eligibility and mandatory fixture availability",
+          "value": "Expand proof only if cheap compatible fixtures exist"
+        },
+        {
+          "rank": 3,
+          "action": "M01/M02 actual unchanged-precision route inventory",
+          "value": "No GPU test until affected fraction and backend source are resolved"
+        }
+      ],
+      "new_target_gain": null
+    },
     "retained_implementation": {
       "id": "CASCADE-Q36-G4-001",
       "source_commit": "dd513f205872908436e8fc001652ec0d47bc61d0",
@@ -2484,6 +2534,128 @@
       "reviewed_integration": false,
       "default_promoted": false,
       "installed": false
+    },
+    "configured_CPU_regression": {
+      "id": "CASCADE-Q36-G5-CPU-001",
+      "source_commit": "4eb227b872e01225b1ea9c4fb9293201bf279505",
+      "evidence": [
+        "regression-plan.json",
+        "regression-preflight.json",
+        "regression-cpu.json",
+        "regression-summary.json",
+        "regression-triage.json",
+        "REGRESSION_RESULTS.md"
+      ],
+      "completed": true,
+      "python_counts": {
+        "pass": 3131,
+        "skip": 787,
+        "failure": 4,
+        "error": 9,
+        "subtest_failure": 3,
+        "expected_failure": 0,
+        "unexpected_success": 0
+      },
+      "python_tests_run": 3906,
+      "native_steps": [
+        {
+          "name": "test_qwen36_sample-build",
+          "exit_code": 0,
+          "timed_out": false
+        },
+        {
+          "name": "test_qwen36_sample-None",
+          "exit_code": 0,
+          "timed_out": false
+        },
+        {
+          "name": "test_qwen36_sample-1",
+          "exit_code": 0,
+          "timed_out": false
+        },
+        {
+          "name": "test_qwen36_sample-other",
+          "exit_code": 0,
+          "timed_out": false
+        },
+        {
+          "name": "test_qwen36_sample_radix-build",
+          "exit_code": 0,
+          "timed_out": false
+        },
+        {
+          "name": "test_qwen36_sample_radix-None",
+          "exit_code": 0,
+          "timed_out": false
+        },
+        {
+          "name": "test_qwen36_sample_radix-1",
+          "exit_code": 0,
+          "timed_out": false
+        },
+        {
+          "name": "test_qwen36_sample_radix-other",
+          "exit_code": 0,
+          "timed_out": false
+        },
+        {
+          "name": "test_qwen36_prefill_control-build",
+          "exit_code": 0,
+          "timed_out": false
+        },
+        {
+          "name": "test_qwen36_prefill_control-1",
+          "exit_code": 0,
+          "timed_out": false
+        },
+        {
+          "name": "test_qwen36_serve_framing-build",
+          "exit_code": 0,
+          "timed_out": false
+        },
+        {
+          "name": "test_qwen36_serve_framing-1",
+          "exit_code": 0,
+          "timed_out": false
+        },
+        {
+          "name": "test_qwen36_json_escape-build",
+          "exit_code": 0,
+          "timed_out": false
+        },
+        {
+          "name": "test_qwen36_json_escape-1",
+          "exit_code": 0,
+          "timed_out": false
+        },
+        {
+          "name": "test_qwen36_eos-build",
+          "exit_code": 0,
+          "timed_out": false
+        },
+        {
+          "name": "test_qwen36_eos-1",
+          "exit_code": 0,
+          "timed_out": false
+        },
+        {
+          "name": "python-discovery",
+          "exit_code": 1,
+          "timed_out": false
+        }
+      ],
+      "G5": "HOLD: partial CPU regression, mandatory generated-model/configured full-suite and actual-model API/tool/cancel coverage unresolved",
+      "attribution": "Any failures are unqualified observations, not attributed to radix without matched baseline discrimination.",
+      "limits": [
+        "full Make C suite",
+        "mandatory generated model sampling/seed/dump/forward-state and live cancellation checks",
+        "actual-model API/tool/cancellation qualification",
+        "other-model held-out coverage",
+        "reviewed integration and backend source provenance"
+      ],
+      "GPU_model_starts": 0,
+      "installed_changes": false,
+      "promoted": false
     }
   }
 }

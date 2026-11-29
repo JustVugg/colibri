@@ -1,5 +1,25 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## Configured CPU regression block: CASCADE-Q36-G5-CPU-001
+
+Frozen source `4eb227b8`: all six selected native fixtures build and pass
+(sampler/rank three-state oracles, prefill controls, framing, JSON escaping,
+EOS). Full Python discovery completes in the bounded Windows Job: standard
+runner3906 tests, with3131 pass events,787 skips,4 failures,9 errors and3
+failed subtests. These event categories are not additive unique-test counts.
+Cost556.28s; zero GPU/model starts, no dependency installation or retry.
+
+**G5 HOLD**, not a clean regression result. `REGRESSION_RESULTS.md` and
+`regression-triage.json` retain compiler-lookup/environment conflicts,
+Windows path/teardown errors and CRLF-sensitive fixture digests. LF-normalized
+template hashes match expected/base blobs, but original byte gates stay failed.
+No observed failure is attributed to radix without matched discrimination.
+Raw logs/tracebacks remain private with hashes; curated IDs/statuses are public.
+
+Read-only donor refresh hashes all ten governing documents and indexes18 live
+mechanisms at `4bf90a97`; it neither replaces the immutable donor snapshot nor
+assigns new recipient gains to source-only/held diagnostics and lifecycle cues.
+
 ## Retained-source update: CASCADE-Q36-G4-001
 
 `dd513f20` retains the measured sorter default-off in the integration-base
