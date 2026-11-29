@@ -75,6 +75,7 @@
 #include "coli_kv_plan.h"   /* COLI_KV_PLAN: the KV for the whole context at once */
 #include "vk_chain.h"
 #include "vk_kvsplit.h"
+#include "coli_event_log.h"   /* a KV cache that does not fit, a chain that gives up: in colibri-logs/gpu.log too */
 #include "vk_dmoe.h"
 
 #define Q36C_GGUF_ROWS 16   /* a GGUF's steps of more rows than this decline (q36c_forward) */
@@ -132,6 +133,7 @@ typedef struct {
     int pool_closed;   /* q36c_pool_off closed the places: a conversation that enters opens them again (q36c_pool_reopen) */
     unsigned long long conv_clock, conv_handed, mux_steps, mux_rows, mux_host_steps, pool_reopens, conv_shrinks, mirror_cuts;
     const Q36Row *mx_rows; Q36cConv **mx_conv;
+    int rows_lim;   /* a step's rows at most, once the device refused a larger step's scratch its budget showed free (#3170) */
 } Q36Chain;
 
 static int g_vk_chain = 0;     /* COLI_VK_CHAIN decided on, and the chain's pipelines are up */
@@ -861,12 +863,40 @@ static int q36c_mirror(Q36Chain *ch, Model *m, int need) {
     if (ch->cap && cap != ch->cap)
         fprintf(stderr, "[VK] qwen36 chain: the KV mirror grows from %d to %d positions (%.1f MiB more, %.1f MiB of them from the "
                         "expert tier)\n", ch->cap, cap, more / 1048576.0, took / 1048576.0);
-    int plan = ch->n_attn ? vkc_kv_plan(&ch->ks, q36c_name(ch), leq, row, cap, 1, 0, held) : 1;
+    /* a split leaves a step its room: the scratch of 256 rows and the margin (#3170: the split took four fifths of
+     * what the weights left and a step found none, the whole prompt on the CPU) */
+    const size_t step_room = (size_t)256 * q36c_chunk_row_bytes(ch, m) + Q36C_KV_MARGIN;
+    const size_t plan_av = vkc_dev_avail() + held, row_whole = row;
+    /* A device whose budget shows memory it does not give refuses the mirror the plan sized to that budget (#3170: a
+     * V100 with its weights mapped took the split's 1496 MiB from four fifths of a budget, the first layers' mirrors
+     * held 1.4 GB, the step's one row was refused and the whole prompt went to the CPU): what this pass took goes back
+     * and the plan runs again with a quarter of what it put on the device kept free, at most three times. */
+    size_t extra = 0;
+    int plan = 0;
+    for (int attempt = 0; ; attempt++) {
+    g_vkc_kv_keep = step_room + extra;
+    g_vkc_kv_quiet = ch->kvh;   /* a float16 mirror that would split is planned again as floats: that plan says it */
+    plan = ch->n_attn ? vkc_kv_plan(&ch->ks, q36c_name(ch), leq, row, cap, 1, 0, held) : 1;
+    g_vkc_kv_quiet = 0;
     if (plan && ch->ks.on && ch->kvh) {   /* the split reads float32: the mirrors go back to it, planned again */
         fprintf(stderr, "[VK] qwen36 chain: the KV mirror splits past the device's budget: float32 from here on\n");
         vkc_kv_free(&ch->ks); ch->kvh = 0; row *= 2;
         for (int i = ch->lo; i < ch->lo + ch->n; i++) ch->kv_rows[i] = -1;   /* every mirror again, as floats */
         plan = vkc_kv_plan(&ch->ks, q36c_name(ch), leq, row, cap, 1, 0, held);
+    }
+    g_vkc_kv_keep = 0;
+    if (plan && ch->ks.on && leq > 0 && row_whole > 0 && !attempt) {   /* the context the device would hold whole, said once a size */
+        const size_t room = plan_av > step_room ? plan_av - step_room : 0;
+        long whole = (long)((room / 10 * 8) / ((size_t)leq * row_whole));
+        if (whole > cap) whole = cap;
+        static int said_cap;
+        if (said_cap != cap) {
+            said_cap = cap;
+            coli_event("[VK] qwen36 chain: the KV cache for %d positions does not fit beside the weights on this device "
+                       "(%.2f GiB free for it and a step): about %ld positions would fit whole (--ctx %ld); past them a "
+                       "layer keeps %d positions on the device and reads the rest from RAM", cap, plan_av / 1073741824.0,
+                       whole, whole / 256 * 256, ch->ks.rows);
+        }
     }
     if (!plan) { ch->cap = 0; return 0; }
     if (ch->ks.on && (c->attn_sinks || c->win_layer)) {   /* the split's attention knows no window or sinks */
@@ -886,7 +916,32 @@ static int q36c_mirror(Q36Chain *ch, Model *m, int need) {
         ch->kv_rows[i] = rows;
         ch->kc[i] = vkc_buf((size_t)KV * ch->kv_rows[i] * c->k_head_dim * q36c_kves(ch), VKC_DEV);
         ch->vc[i] = vkc_buf((size_t)KV * ch->kv_rows[i] * c->k_head_dim * q36c_kves(ch), VKC_DEV);
-        if (!ch->kc[i] || !ch->vc[i]) { ch->cap = 0; return 0; }
+        if (!ch->kc[i] || !ch->vc[i]) break;
+    }
+    int refused = 0;
+    size_t on_dev = 0;   /* what this plan puts on the device */
+    for (int i = ch->lo; i < ch->lo + ch->n; i++) {
+        if (!c->is_attn[i]) continue;
+        if (!ch->kc[i] || !ch->vc[i]) refused = 1;
+        on_dev += (size_t)2 * KV * (q36c_ring(m, i) ? m->kv_ring : ch->dev_rows) * c->k_head_dim * q36c_kves(ch);
+    }
+    if (!refused) break;
+    for (int i = ch->lo; i < ch->lo + ch->n; i++) {   /* nothing of this pass stays: the next plan, or the per-matrix path, has it */
+        if (!c->is_attn[i]) continue;
+        vkc_free(ch->kc[i]); vkc_free(ch->vc[i]); ch->kc[i] = ch->vc[i] = NULL;
+        ch->kv_valid[i] = 0; ch->kv_rows[i] = -1;
+    }
+    vkc_kv_free(&ch->ks);
+    held = 0;   /* the device's free memory has the mirrors back */
+    const size_t cut = on_dev / 4 > Q36C_KV_MARGIN ? on_dev / 4 : Q36C_KV_MARGIN;
+    if (attempt >= 3 || !ch->n_attn) {
+        coli_event("[VK] qwen36 chain: the device refused the KV cache's %.0f MiB on it %d times, its budget showing them "
+                   "free; the per-matrix path", on_dev / 1048576.0, attempt + 1);
+        ch->cap = 0; return 0;
+    }
+    coli_event("[VK] qwen36 chain: the device refused the KV cache's %.0f MiB on it, its budget showing them free; "
+               "planned again with %.0f MiB more kept free", on_dev / 1048576.0, (extra + cut) / 1048576.0);
+    extra += cut;
     }
     ch->cap = cap; ch->host_cap = m->kv_cap;
     if (owed) {
@@ -1792,7 +1847,9 @@ static int q36c_forward_seg(Model *m, Q36Chain *ch, float *xh, int S, int pos_ba
         q36c_conv_load(ch, ch->conv_cur);
         if (!mirror_ok) { q36c_pool_off(ch, m); mirror_ok = q36c_mirror(ch, m, pos_base + S); }
     } else mirror_ok = q36c_mirror(ch, m, pos_base + S);
-    int CH = mirror_ok ? q36c_chunk_rows(ch, m) : 1, rows = S < CH ? S : CH;
+    int CH = mirror_ok ? q36c_chunk_rows(ch, m) : 1;
+    if (ch->rows_lim > 0 && CH > ch->rows_lim) CH = ch->rows_lim;
+    int rows = S < CH ? S : CH;
     if (ch->ks.on && rows > ch->ks.chunk) rows = ch->ks.chunk;   /* a step's rows fit the split's window */
     int half = c->rotary_dim / 2;
     if (m->snap_rows > 0 && !q36c_spec_slots(ch, m, m->snap_rows)) {
@@ -1811,13 +1868,37 @@ static int q36c_forward_seg(Model *m, Q36Chain *ch, float *xh, int S, int pos_ba
         if (srows > top) srows = top;
         if (srows < rows) srows = rows;
     }
-    if (!mirror_ok || !q36c_scratch(ch, m, srows) || (lf && !q36c_res(&ch->lfd, (size_t)L * 3 * D, VKC_DOWN)) ||
+    int sok = mirror_ok && q36c_scratch(ch, m, srows);
+    /* a device whose budget shows memory it does not give refuses the scratch its free memory sized (#3170: after
+     * the KV split planned again, a V100's steps of 512 rows): halved, down to 16 rows, and the ceiling kept */
+    while (mirror_ok && !sok && srows > 16) {
+        int lim = 16;
+        while (lim * 2 < srows) lim *= 2;
+        coli_event("[VK] qwen36 chain: the device refused a step's scratch for %d rows, its budget showing it free; "
+                   "steps of %d rows from here on", srows, lim);
+        srows = lim; ch->rows_lim = lim;
+        if (rows > srows) rows = srows;
+        sok = q36c_scratch(ch, m, srows);
+    }
+    if (!sok || (lf && !q36c_res(&ch->lfd, (size_t)L * 3 * D, VKC_DOWN)) ||
         (want_x && !q36c_res(&ch->xd, (size_t)rows * D, VKC_DOWN)) ||
         (nlogits > 1 && (!q36c_res(&ch->fin, (size_t)nlogits * D, VKC_DEV) ||
                          !q36c_res(&ch->outd, (size_t)nlogits * c->vocab, VKC_DOWN)))) {
-        fprintf(stderr, "[VK] qwen36 chain: device memory for %d rows refused; per-matrix path\n", rows);
         ch->failed = 1;
         if (ch->conv) q36c_mux_drop(m);   /* the conversations' states the device holds, to the host */
+        size_t gave = 0;
+        if (!ch->conv) {   /* the KV mirror back to the per-matrix path, which runs next (#3170: it kept 1.5 GB of a full card) */
+            for (int i = ch->lo; i < ch->lo + ch->n; i++) {
+                if (!c->is_attn[i]) continue;
+                gave += vkc_bytes(ch->kc[i]) + vkc_bytes(ch->vc[i]);
+                vkc_free(ch->kc[i]); vkc_free(ch->vc[i]); ch->kc[i] = ch->vc[i] = NULL;
+                ch->kv_rows[i] = -1; ch->kv_valid[i] = 0;
+            }
+            vkc_kv_free(&ch->ks); ch->cap = 0;
+        }
+        if (gave) coli_event("[VK] qwen36 chain: device memory for %d rows refused; per-matrix path (the KV mirror's %.0f MiB "
+                             "given back to it)", rows, gave / 1048576.0);
+        else coli_event("[VK] qwen36 chain: device memory for %d rows refused; per-matrix path", rows);
         return 0;
     }
     /* a verify's rows get a decode step's bits, and so do a multiplexed step's: the GEMV that

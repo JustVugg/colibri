@@ -4312,6 +4312,33 @@ kv_qwen36_fixtures() {
   $PY tools/make_qwen36_tiny.py --out qwen36_tiny --ref-mode full --emit-ref qwen36_tiny/ref_full.json
   $PY tools/convert_qwen36.py --model qwen36_tiny --out qwen36_tiny_c --ebits 8
 }
+# #3170: a device whose budget shows memory its allocations do not get (a V100 with mapped weights; here
+# COLI_VK_DEVICE_SHORT_MB under COLI_VK_DEVICE_CAP_MB). The dense fixture under a 1048 MiB cap, the shortfall
+# stepped until the device refuses a step's scratch (halved down to 16 rows) and then the KV mirror (planned
+# again with less room, then given up): each time the per-matrix path has the memory back, and the tokens
+# are the CPU's. Stepped rather than fixed, so the fixture's sizes do not decide the test.
+kv_short_qwen36() {
+  local R=qwen38_27b_kv/ref_full.json sh scratch=0 mirror=0
+  env OMP_NUM_THREADS=2 COLI_DENSE_I8=0 SNAP=qwen38_27b_kv_c ./qwen36 8 8 $R > cpu.log 2>&1 || { cat cpu.log; fail "kv qwen36 short: the CPU misses the oracle"; }
+  for sh in $(seq 1030 1047); do
+    env OMP_NUM_THREADS=2 COLI_DENSE_I8=0 SNAP=qwen38_27b_kv_c COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_DEVICE_CAP_MB=1048 \
+      COLI_VK_DEVICE_SHORT_MB=$sh ./qwen36 8 8 $R > vk.log 2>&1 || { cat vk.log; fail "kv qwen36 short $sh: the run misses the oracle"; }
+    same_tokens cpu.log vk.log "kv qwen36 short $sh"
+    if grep -qa "refused a step's scratch for .* rows, its budget showing it free; steps of" vk.log; then
+      grep -qa "rows refused; per-matrix path (the KV mirror's .* MiB given back to it)" vk.log || \
+        grep -qa "chain: [0-9]* forwards" vk.log || { cat vk.log; fail "kv qwen36 short $sh: the scratch halved, then neither the chain nor the mirror given back"; }
+      scratch=$sh
+    fi
+    if grep -qa "refused the KV cache's .* MiB on it, its budget showing them free; planned again" vk.log; then
+      grep -qa "refused the KV cache's .* MiB on it [0-9]* times" vk.log || grep -qa "chain: [0-9]* forwards" vk.log || \
+        { cat vk.log; fail "kv qwen36 short $sh: the mirror planned again, then neither the chain nor the per-matrix path"; }
+      mirror=$sh; break
+    fi
+  done
+  [ $scratch -gt 0 ] || fail "kv qwen36 short: no shortfall from 1030 to 1047 MiB refused a step's scratch"
+  [ $mirror -gt 0 ] || fail "kv qwen36 short: no shortfall from 1030 to 1047 MiB refused the KV mirror"
+  echo "OK kv qwen36 short: tokens = CPU; the scratch halved at $scratch MiB short, the mirror planned again at $mirror"
+}
 kv_split_qwen36() {
   kv_qwen36_fixtures
   local R=qwen36_kv/ref_full.json
@@ -4322,6 +4349,7 @@ kv_split_qwen36() {
   kv_gate qwen36 "kv qwen36 tier off, tiled GEMM" 1 24 4 COLI_VK_TIER=0 COLI_VK_GEMM_MIN_S=2 COLI_DENSE_I8=0 SNAP=qwen36_kv_c -- 8 8 $R
   CPUENV=COLI_DENSE_IDOT=0 kv_gate qwen36 "kv qwen36 int8 trunk" 1 16 4 SNAP=qwen36_kv_c -- 8 8 $R
   kv_gate qwen36 "kv qwen36 dense model" 1 16 4 COLI_DENSE_I8=0 SNAP=qwen38_27b_kv_c -- 8 8 qwen38_27b_kv/ref_full.json
+  kv_short_qwen36
   CHAINMODE=2 kv_gate qwen36 "kv qwen36 prompts only" 1 16 4 COLI_DENSE_I8=0 SNAP=qwen36_kv_c -- 8 8 $R
   # COLI_VK_KV_SPLIT=0: the whole mirrors, as before the split
   chain_gate qwen36 "kv qwen36 split off" 1 COLI_VK_KV_SPLIT=0 COLI_VK_KV_DEVICE_ROWS=16 COLI_VK_KV_BLOCK=4 COLI_DENSE_I8=0 SNAP=qwen36_kv_c -- 8 8 $R
