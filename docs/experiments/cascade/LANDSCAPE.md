@@ -147,3 +147,11 @@ not full-link success. Next cheapest decision is source scope of real indexer
 layout and snapshot aliases, comparing whole-unit reuse against a safe shared
 accessor. No copied layout, repeated prior qualification or inference gain.
 Private prototypes stay unintegrated; all original G5 gaps remain.
+
+Indexer source now shows10 live vs7 snapshot fields and an aliased snapshot
+accessor; shared prefix does not prove ABI/type compatibility. Prefer unchanged
+INDEXER object to a risky layout split. Six lexical calls suggest one known
+COMPRESSOR companion; freeze max2 compile/nm with measured-dependency admission,
+not open provider sweep. No native command yet, one measured name remains.
+No snapshot/layout rewrite or inferred empty/full-link result.
+See`V4_INDEXER_SCOPE.md`.

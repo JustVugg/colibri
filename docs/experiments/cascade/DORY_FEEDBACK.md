@@ -1,5 +1,27 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## CASCADE-FB-026: real indexer/snapshot scope, unchanged-unit plan
+
+Actual private live indexer has10 fields; snapshot copy has7, omitting
+scratch_buf/scratch_cap/in_use. Same prefix is NOT C-type/ABI equivalence
+proof; no size/offset/runtime failure measured. Eight snapshot macros rename
+old functions, including compressed-values=>snapshot_copy_indexer_values,
+then undef them. Freeze both actual bodies/layouts/aliases, no copied guessed
+type, layout merge, dummy accessor or snapshot-name substitution.
+
+Rank unchanged INDEXER first over new layout/accessor split. Six source calls
+have known real COMPRESSOR providers; inline/disabled-Vulkan references remain
+source evidence, not measured nm undefineds. Freeze staged one INDEXER
+compile/nm, then at most one unchanged COMPRESSOR only if actual uncovered
+names fit its frozen export whitelist. Any other name/collision/failure stops.
+
+Caps2 compile+2nm, serial,80s;0 preprocess/link/native/GPU/full-regression/
+retries. NOT executed; no native source edits/integration. One measured
+project-symbol name remains; empty remainder only conditional. Even empty
+union would not prove full link, I/O/numerics/cache, snapshot ABI or G5.
+Prior integration/Python/G3/model/recipient gaps retained.
+See`V4_INDEXER_SCOPE.md`.
+
 ## CASCADE-FB-025: private hybrid selector/storage qualification passes
 
 Frozen complete real group passes once in14.77s executor.6 preprocess/

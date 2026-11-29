@@ -905,6 +905,38 @@ def main():
             "evidence": hybrid_summary_path.name,
             "finding": "Private complete group passes actual owner names/kinds/all69 undefined names, 2x2 visibility,24 fresh-process/10416 cached-env/auto/cross-TU checks.14.77s executor, no retries/integration/full link; only opaque indexer remains in original project symbol union.",
             "G5": "HOLD"})
+    indexer_scope_path = OUT / "V4-indexer-scope.json"
+    if indexer_scope_path.exists():
+        indexer_scope = json.loads(indexer_scope_path.read_text())
+        indexer_plan = json.loads((OUT / "V4-indexer-closure-plan.json").read_text())
+        registry["V4_indexer_scope_freeze"] = {
+            "id": indexer_plan["id"], "evidence": [indexer_scope_path.name,
+                "V4-indexer-closure-plan.json", "V4_INDEXER_SCOPE.md"],
+            "plan_status": indexer_plan["status"],
+            "live_layout_fields": indexer_scope["actual_live_layout"]["field_count"],
+            "snapshot_layout_fields": indexer_scope["actual_snapshot_layout"]["field_count"],
+            "same_prefix_does_not_prove_ABI_equivalence": True,
+            "snapshot_macro_aliases": indexer_scope["snapshot_macro_aliases"],
+            "decision": indexer_scope["decision"],
+            "lexical_companion_calls": indexer_scope["lexical_companion_calls"],
+            "predictions": indexer_plan["predictions"], "limits": indexer_plan["limits"],
+            "native_commands": 0, "integrated": False, "G5": "HOLD"}
+        registry["evidence_cost"]["V4_indexer_scope_freeze"] = {
+            "wall_s": indexer_scope["wall_s"], "native_commands": 0, "GPU_jobs": 0}
+        registry["next_experiment"]["status"] = "INDEXER_UNCHANGED_UNIT_CONDITIONAL_COMPRESSOR_PLAN_FROZEN"
+        registry["next_experiment"]["minimum_test"] = (
+            "Execute frozen unchanged INDEXER compile/nm; admit unchanged COMPRESSOR only if measured uncovered names are within its frozen exports. "
+            "No other provider, layout/header/source edit, snapshot alias substitution, link or regression retry.")
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 21
+        cue["cascade"]["actual_results"].append(indexer_scope_path.name)
+        cue["cascade"]["next_actions"] = [registry["next_experiment"]["minimum_test"],
+            "One observed project-symbol name remains; empty union is conditional only and never full-link/model/G5 credit"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-026", "to": "Dory", "kind": "actual_indexer_layout_alias_scope",
+            "evidence": indexer_scope_path.name,
+            "finding": "Actual live10-field/snapshot7-field private definitions differ; snapshot getter renamed. No guessed layout or merge. Freeze unchanged INDEXER then at most one measured-dependency-admitted COMPRESSOR compile/nm,80s cap, no native commands executed; empty union only predicted.",
+            "G5": "HOLD"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

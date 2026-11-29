@@ -80,3 +80,7 @@ recipient API/tools/cancellation/default/rollback gaps remain.
 Evidence: raw `V4-hybrid-state-qualification-results.json`, independent
 `V4-hybrid-state-summary.json`, source-only proposal, frozen plan and
 `test_v4_hybrid_execution.py`.
+
+Successor [real indexer scope](V4_INDEXER_SCOPE.md) records differing private
+layouts and snapshot aliases, and freezes an unchanged-unit conditional
+provider test without executing it. This one-name measured boundary remains.

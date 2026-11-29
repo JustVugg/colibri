@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 20,
+        "version": 21,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1564,15 +1564,16 @@
             "V4-engine-config-scope.json",
             "V4-engine-config-summary.json",
             "V4-hybrid-state-scope.json",
-            "V4-hybrid-state-summary.json"
+            "V4-hybrid-state-summary.json",
+            "V4-indexer-scope.json"
           ],
           "regression": "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
           "acceptance_status": "retained_default_off_bounded_G4_G5_pending",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Scope actual opaque indexer structure and macro-renamed snapshot ownership without guessed/copied layout; freeze the smallest safe accessor/whole-unit closure discriminator before any edit. Reuse qualified artifacts; no full link or integration until prior fixture/scratch/resident-codegen blockers are addressed.",
-            "One original project-symbol union name is not an actual full link, regression, model gain or G5/default/installation result"
+            "Execute frozen unchanged INDEXER compile/nm; admit unchanged COMPRESSOR only if measured uncovered names are within its frozen exports. No other provider, layout/header/source edit, snapshot alias substitution, link or regression retry.",
+            "One observed project-symbol name remains; empty union is conditional only and never full-link/model/G5 credit"
           ]
         }
       },
@@ -2178,6 +2179,14 @@
         "evidence": "V4-hybrid-state-summary.json",
         "finding": "Private complete group passes actual owner names/kinds/all69 undefined names, 2x2 visibility,24 fresh-process/10416 cached-env/auto/cross-TU checks.14.77s executor, no retries/integration/full link; only opaque indexer remains in original project symbol union.",
         "G5": "HOLD"
+      },
+      {
+        "id": "CASCADE-FB-026",
+        "to": "Dory",
+        "kind": "actual_indexer_layout_alias_scope",
+        "evidence": "V4-indexer-scope.json",
+        "finding": "Actual live10-field/snapshot7-field private definitions differ; snapshot getter renamed. No guessed layout or merge. Freeze unchanged INDEXER then at most one measured-dependency-admitted COMPRESSOR compile/nm,80s cap, no native commands executed; empty union only predicted.",
+        "G5": "HOLD"
       }
     ],
     "coverage": {
@@ -2399,6 +2408,11 @@
         "fresh_process_cases": 24,
         "GPU_jobs": 0,
         "scope": "Nested times not additive; startup profiles are correctness cases, not timing replicates or model workload blocks"
+      },
+      "V4_indexer_scope_freeze": {
+        "wall_s": 0.015116599999601021,
+        "native_commands": 0,
+        "GPU_jobs": 0
       }
     },
     "live_recheck": {
@@ -2422,8 +2436,8 @@
     },
     "next_experiment": {
       "id": "CASCADE-Q36-G5-PROPOSAL",
-      "status": "HYBRID_PRIVATE_QUALIFIED_OPAQUE_INDEXER_ONLY_UNION",
-      "minimum_test": "Scope actual opaque indexer structure and macro-renamed snapshot ownership without guessed/copied layout; freeze the smallest safe accessor/whole-unit closure discriminator before any edit. Reuse qualified artifacts; no full link or integration until prior fixture/scratch/resident-codegen blockers are addressed.",
+      "status": "INDEXER_UNCHANGED_UNIT_CONDITIONAL_COMPRESSOR_PLAN_FROZEN",
+      "minimum_test": "Execute frozen unchanged INDEXER compile/nm; admit unchanged COMPRESSOR only if measured uncovered names are within its frozen exports. No other provider, layout/header/source edit, snapshot alias substitution, link or regression retry.",
       "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
@@ -4456,6 +4470,102 @@
         "V4-hybrid-state-private-candidate.patch",
         "V4_HYBRID_STATE_RESULTS.md"
       ]
+    },
+    "V4_indexer_scope_freeze": {
+      "id": "CASCADE-V4-INDEXER-CLOSURE-001",
+      "evidence": [
+        "V4-indexer-scope.json",
+        "V4-indexer-closure-plan.json",
+        "V4_INDEXER_SCOPE.md"
+      ],
+      "plan_status": "FROZEN_NOT_EXECUTED",
+      "live_layout_fields": 10,
+      "snapshot_layout_fields": 7,
+      "same_prefix_does_not_prove_ABI_equivalence": true,
+      "snapshot_macro_aliases": {
+        "coli_v4_indexer_create": "snapshot_copy_indexer_create",
+        "coli_v4_indexer_bind_weights": "snapshot_copy_indexer_bind_weights",
+        "coli_v4_indexer_reset": "snapshot_copy_indexer_reset",
+        "coli_v4_indexer_destroy": "snapshot_copy_indexer_destroy",
+        "coli_v4_indexer_step": "snapshot_copy_indexer_step",
+        "coli_v4_indexer_step_projected": "snapshot_copy_indexer_step_projected",
+        "coli_v4_indexer_compressed_values": "snapshot_copy_indexer_values",
+        "coli_v4_indexer_compressed_count": "snapshot_copy_indexer_count"
+      },
+      "decision": "Prefer unchanged INDEXER then at most one measured-dependency-admitted unchanged COMPRESSOR object over a new layout/accessor split",
+      "lexical_companion_calls": [
+        "coli_v4_compressor_advance",
+        "coli_v4_compressor_bind_weights",
+        "coli_v4_compressor_create_with_options",
+        "coli_v4_compressor_destroy",
+        "coli_v4_compressor_reset",
+        "coli_v4_compressor_step"
+      ],
+      "predictions": {
+        "indexer_project_exports": [
+          "coli_v4_indexer_advance",
+          "coli_v4_indexer_bind_weights",
+          "coli_v4_indexer_compressed_count",
+          "coli_v4_indexer_compressed_values",
+          "coli_v4_indexer_create",
+          "coli_v4_indexer_destroy",
+          "coli_v4_indexer_reset",
+          "coli_v4_indexer_select_batch",
+          "coli_v4_indexer_set_count",
+          "coli_v4_indexer_step",
+          "coli_v4_indexer_step_projected",
+          "coli_v4_indexer_view"
+        ],
+        "disabled_vulkan_export": "coli_v4_indexer_reserve",
+        "expected_new_indexer_project_dependencies": [
+          "coli_v4_compressor_advance",
+          "coli_v4_compressor_bind_weights",
+          "coli_v4_compressor_create_with_options",
+          "coli_v4_compressor_destroy",
+          "coli_v4_compressor_reset",
+          "coli_v4_compressor_step"
+        ],
+        "companion_export_admission_whitelist": [
+          "coli_v4_compressor_advance",
+          "coli_v4_compressor_bind_weights",
+          "coli_v4_compressor_create",
+          "coli_v4_compressor_create_with_options",
+          "coli_v4_compressor_destroy",
+          "coli_v4_compressor_reset",
+          "coli_v4_compressor_step",
+          "coli_v4_compressor_view"
+        ],
+        "compressor_project_exports": [
+          "coli_v4_compressor_advance",
+          "coli_v4_compressor_bind_weights",
+          "coli_v4_compressor_create",
+          "coli_v4_compressor_create_with_options",
+          "coli_v4_compressor_destroy",
+          "coli_v4_compressor_reset",
+          "coli_v4_compressor_step",
+          "coli_v4_compressor_view"
+        ],
+        "final_original_project_symbol_union": [],
+        "are_measured_results": false
+      },
+      "limits": {
+        "compiler_jobs": 1,
+        "compile_commands": 2,
+        "compile_per_command_s": 30,
+        "compile_total_s": 60,
+        "nm_commands": 2,
+        "nm_per_command_s": 5,
+        "total_wall_s": 80,
+        "preprocess_commands": 0,
+        "links": 0,
+        "native_runs": 0,
+        "GPU_jobs": 0,
+        "full_regression_retries": 0,
+        "automatic_retries": 0
+      },
+      "native_commands": 0,
+      "integrated": false,
+      "G5": "HOLD"
     }
   }
 }

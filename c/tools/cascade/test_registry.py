@@ -148,7 +148,9 @@ class RegistryTests(unittest.TestCase):
             self.assertFalse(retained["reviewed_integration"])
             self.assertFalse(retained["default_promoted"])
             self.assertFalse(retained["installed"])
-            expected = ("HYBRID_PRIVATE_QUALIFIED_OPAQUE_INDEXER_ONLY_UNION"
+            expected = ("INDEXER_UNCHANGED_UNIT_CONDITIONAL_COMPRESSOR_PLAN_FROZEN"
+                        if "V4_indexer_scope_freeze" in self.registry
+                        else "HYBRID_PRIVATE_QUALIFIED_OPAQUE_INDEXER_ONLY_UNION"
                         if "V4_private_hybrid_state_qualification" in self.registry
                         else "HYBRID_STATE_QUALIFICATION_FROZEN_SEVEN_OBSERVED_NAMES"
                         if "V4_hybrid_state_qualification_freeze" in self.registry
