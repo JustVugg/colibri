@@ -2419,7 +2419,7 @@ extern "C" int coli_cuda_tensor_upload(ColiCudaTensor **tensor,
     if(fmt==2||fmt==4){ /* same nibble layout: offset-binary -> signed in place */
         offset_to_signed_s4<<<(unsigned)((t->weight_bytes+255)/256),256>>>((uint8_t*)t->weights,t->weight_bytes);
         if(!cuda_ok(cudaGetLastError(),"int4 weight conversion")){coli_cuda_tensor_free(t);return 0;}}
-    if (fmt && fmt != 6) {
+    if (!fmt_scale_free(fmt)) {
         if (t->view) {
             if (!g_upload_view_s || tensor_scale_bytes(t) > g_upload_view_sb) { coli_cuda_tensor_free(t); return 0; }
             t->scales = static_cast<float *>(g_upload_view_s);
