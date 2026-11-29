@@ -37,6 +37,7 @@ extern "C" int coli_cuda_tensor_glu_async(ColiCudaTensor *tg, ColiCudaTensor *tu
 /* the caller's word for this thread's next matmul: x as it was at the stream's last one (its
  * quantization kept) */
 extern "C" void coli_cuda_bd_x_same(int on);
+extern "C" const void *coli_cuda_bd_scratch_of(void *stream);
 extern "C" int coli_cuda_tensor_gemv_rows_async(ColiCudaTensor *t, const int *ids_dev, float *y_dev, const float *x_dev, int n, void *stream);
 /* and the routed experts' kernels (cc_moe), on the same terms, and a resident tensor's device copy */
 extern "C" int coli_cuda_tensor_dev(const ColiCudaTensor *t, const void **w, const float **sc, int *gs);
@@ -5406,7 +5407,10 @@ static void cc_graph_free(void *g) {
     }
     (void)cudaGetLastError();
 }
-static const void *cc_graph_scratch(void) { return nullptr; }
+static const void *cc_graph_scratch(void) {   /* g_cc directly: cur() would move t_cc_seq */
+    const CcCtx *c = g_cur >= 0 ? &g_cc[g_cur] : nullptr;
+    return c && c->up ? coli_cuda_bd_scratch_of((void *)c->stream) : nullptr;
+}
 #define CC_GRAPH_OPS cc_graph_begin, cc_graph_end, cc_graph_launch, cc_graph_free, cc_graph_scratch
 #else
 #define CC_GRAPH_OPS nullptr, nullptr, nullptr, nullptr, nullptr
