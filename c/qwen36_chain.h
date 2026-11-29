@@ -106,6 +106,7 @@ typedef struct {
     int kvh, kvh_set;                          /* the mirrors in float16 (q36c_kvh_want), decided at the first */
     VkcKvSplit ks;                             /* the split past the device's budget (ks.on) */
     VkcBuf *prm;                               /* every norm / conv / DeltaNet parameter */
+    size_t o_hd[8]; VkcBuf *hdx;               /* prism.hadamard: each sign vector's offset in prm, a rotated input's rows */
     size_t *o_in, *o_post, *o_qn, *o_kn, *o_conv, *o_dn, o_final;
     size_t *o_snk;                             /* Flint: a layer's sink logits in prm */
     size_t *o_ra, *o_rf, *o_pre, *o_pf;        /* Muse Spark: residual gates (alpha | beta), pre_en, post_fn */
@@ -314,6 +315,12 @@ static Q36Chain *q36c_setup_dev(Model *m, int d) {
                 c->head_dim, c->dn_kdim, c->dn_vdim);
         return NULL;
     }
+    if (g_hd_block && (!vkc_hadamard_ready() || g_hd_block > 4096 || c->n_experts > 0 || c->muse || c->lfm3)) {
+        fprintf(stderr, "[VK] qwen36 chain: %s; per-matrix path\n", !vkc_hadamard_ready() ?
+                "no prism.hadamard rotation (chain_hadamard.spv)" :
+                "prism.hadamard's rotation on the chain covers the dense Qwen3.5 layers and blocks up to 4096 only");
+        return NULL;
+    }
     VkcFit *fit = d ? &g_q36c_fit2 : g_q36c_fit_on ? &g_q36c_fit : NULL;
     int lo = d ? g_q36c_fit.n : 0, n = fit ? fit->n : L;
     ch->lo = lo;
@@ -351,6 +358,7 @@ static Q36Chain *q36c_setup_dev(Model *m, int d) {
         }
     }
     ch->o_final = np; np += D;
+    for (int k = 0; k < g_hd_n; k++) { ch->o_hd[k] = np; np += (size_t)g_hd_width[k]; }   /* prism.hadamard's signs */
     float *arena = calloc(np, sizeof(float));
     if (!arena) return NULL;
     for (int i = lo; i < lo + n; i++) {
@@ -380,6 +388,7 @@ static Q36Chain *q36c_setup_dev(Model *m, int d) {
         }
     }
     memcpy(arena + ch->o_final, m->final_norm, D * sizeof(float));
+    for (int k = 0; k < g_hd_n; k++) memcpy(arena + ch->o_hd[k], g_hd_sign[k], (size_t)g_hd_width[k] * sizeof(float));
     ch->prm = vkc_buf(np * sizeof(float), VKC_DEV);
     int ok = ch->prm && vkc_begin() && vkc_write(ch->prm, 0, arena, np * sizeof(float)) && vkc_submit(1);
     free(arena);
@@ -679,7 +688,26 @@ static int q36c_bufs(Q36Chain *ch, Model *m, int rows) {
              q36c_res(&ch->cs, 2 * r * c->rotary_dim, VKC_UP);
     if (ok && m->kv_ring)   /* the sliding layers' rings: a long step's window, linear (the window's rows before it and its own) */
         ok = q36c_res(&ch->kg, (r + c->window) * kvo, VKC_DEV) && q36c_res(&ch->vg, (r + c->window) * kvo, VKC_DEV);   /* floats: a float16 mirror's fit */
+    if (ok && g_hd_block) {   /* prism.hadamard: a rotated input, as wide as the widest sign vector */
+        int wmax = 0;
+        for (int k = 0; k < g_hd_n; k++) if (g_hd_width[k] > wmax) wmax = g_hd_width[k];
+        ok = q36c_res(&ch->hdx, r * (size_t)wmax, VKC_DEV);
+    }
     return ok;
+}
+/* prism.hadamard (qwen36.c q36_hd_row): a matrix the file rotated reads its input rows rotated, into ch->hdx first;
+ * any other is vkc_matmul as before (the CUDA chain's q36cc_mm) */
+static int q36c_hd_in(Q36Chain *ch, const QW *w, VkcBuf *x, size_t xo, int n) {
+    int k = 0;
+    while (k < g_hd_n && g_hd_width[k] != w->I) k++;
+    if (k == g_hd_n || !ch->hdx || (size_t)n * w->I * sizeof(float) > vkc_bytes(ch->hdx)) return 0;
+    VkcHadamard p = {(uint32_t)n, (uint32_t)w->I, (uint32_t)g_hd_block, (uint32_t)(w->hd_rep > 1 ? w->hd_rep : 1), (uint32_t)w->hd_nk,
+                     (uint32_t)xo, 0, (uint32_t)ch->o_hd[k], 1.f / sqrtf((float)g_hd_block)};
+    return vkc_hadamard(x, ch->prm, ch->hdx, &p);
+}
+static int q36c_mm(Q36Chain *ch, const QW *w, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int n) {
+    if (!w->hd) return vkc_matmul(vk_qw_tensor(w), x, xo, y, yo, n);
+    return q36c_hd_in(ch, w, x, xo, n) && vkc_matmul(vk_qw_tensor(w), ch->hdx, 0, y, yo, n);
 }
 /* The mirrors in float16 where the host's cache is (q36_kv16) and the device reads one
  * (vkc_kvh_ready): the host's numbers in half the memory and half a decode step's reads after
@@ -1483,7 +1511,7 @@ static int q36c_attn_out(Q36Chain *ch, Model *m, Layer *l, int n) {
         VkcEw g = {VKC_EW_HEADGATE, n * H * hd, hd, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
         if (!vkc_ew(ch->ctx, ch->ctx, ch->agb, NULL, NULL, &g)) return 0;
     }
-    return vkc_matmul(vk_qw_tensor(&l->o), ch->ctx, 0, ch->tmp, 0, n);
+    return q36c_mm(ch, &l->o, ch->ctx, 0, ch->tmp, 0, n);
 }
 /* The attention's rows before its cache: q, k and v, their norms and RoPE, K and V as the
  * host's cache holds them */
@@ -1492,9 +1520,9 @@ static int q36c_attn_qkv(Q36Chain *ch, Model *m, Layer *l, int i, int n) {
     int H = c->q_heads, KV = c->kv_heads, hd = c->head_dim, qdim = c->q_head_dim, kvd = c->k_head_dim;
     int qo = H * qdim, kvo = KV * kvd, half = c->rotary_dim / 2;
     if (c->nope_layer && c->nope_layer[i]) half = 0;   /* Flint: a layer without RoPE */
-    int ok = vkc_matmul(vk_qw_tensor(&l->q), ch->nrm, 0, ch->q, 0, n) &&
-             vkc_matmul(vk_qw_tensor(&l->k), ch->nrm, 0, ch->k, 0, n) &&
-             vkc_matmul(vk_qw_tensor(&l->v), ch->nrm, 0, ch->v, 0, n);
+    int ok = q36c_mm(ch, &l->q, ch->nrm, 0, ch->q, 0, n) &&
+             q36c_mm(ch, &l->k, ch->nrm, 0, ch->k, 0, n) &&
+             q36c_mm(ch, &l->v, ch->nrm, 0, ch->v, 0, n);
     if (ok && (c->muse || c->lfm3)) ok = vkc_matmul(vk_qw_tensor(&l->ag), ch->nrm, 0, ch->agb, 0, n);
     /* LFM3: a sliding layer's angles are the second table (q36c_forward_seg) */
     const int cso = c->lfm3 && c->win_layer && c->win_layer[i] ? ch->rows * c->rotary_dim : 0;
@@ -1617,8 +1645,8 @@ static int q36c_shortconv_mx(Q36Chain *ch, Model *m, Layer *l, int i, int n, int
 static int q36c_deltanet(Q36Chain *ch, Model *m, Layer *l, int i, int n, int c0, int ns) {
     Cfg *c = &m->c;
     int vh = c->dn_vheads, CD = c->dn_conv_dim, vd = vh * c->dn_vdim;
-    int ok = vkc_matmul(vk_qw_tensor(&l->dn_qkv), ch->nrm, 0, ch->qkv, 0, n) &&
-             vkc_matmul(vk_qw_tensor(&l->dn_z), ch->nrm, 0, ch->z, 0, n) &&
+    int ok = q36c_mm(ch, &l->dn_qkv, ch->nrm, 0, ch->qkv, 0, n) &&
+             q36c_mm(ch, &l->dn_z, ch->nrm, 0, ch->z, 0, n) &&
              vkc_matmul(ch->t_ab[i], ch->nrm, 0, ch->ab, 0, n);
     int segs = ns > 1 ? ns : 1;
     for (int r = 0; r < segs && ok; r++) {
@@ -1632,7 +1660,7 @@ static int q36c_deltanet(Q36Chain *ch, Model *m, Layer *l, int i, int n, int c0,
         ok = vkc_dnconv(ch->qkv, ch->prm, ch->ring[i], ch->cv, cs, &cp) &&
              vkc_dnrec(c->dn_kdim, ch->cv, ch->ab, ch->z, ch->rec[i], ch->prm, ch->dny, rs, &rp);
     }
-    return ok && vkc_matmul(vk_qw_tensor(&l->dn_out), ch->dny, 0, ch->tmp, 0, n);
+    return ok && q36c_mm(ch, &l->dn_out, ch->dny, 0, ch->tmp, 0, n);
 }
 /* A multiplexed step's rows (ch->mx_rows from c0): the projections over all of them, each
  * row's cache, attention and DeltaNet on its own conversation's place (one row each) */
@@ -1665,8 +1693,8 @@ static int q36c_attention_mx(Q36Chain *ch, Model *m, Layer *l, int i, int n, int
 static int q36c_deltanet_mx(Q36Chain *ch, Model *m, Layer *l, int i, int n, int c0) {
     Cfg *c = &m->c;
     int vh = c->dn_vheads, CD = c->dn_conv_dim, vd = vh * c->dn_vdim;
-    int ok = vkc_matmul(vk_qw_tensor(&l->dn_qkv), ch->nrm, 0, ch->qkv, 0, n) &&
-             vkc_matmul(vk_qw_tensor(&l->dn_z), ch->nrm, 0, ch->z, 0, n) &&
+    int ok = q36c_mm(ch, &l->dn_qkv, ch->nrm, 0, ch->qkv, 0, n) &&
+             q36c_mm(ch, &l->dn_z, ch->nrm, 0, ch->z, 0, n) &&
              vkc_matmul(ch->t_ab[i], ch->nrm, 0, ch->ab, 0, n);
     for (int s = 0; s < n && ok; s++) {
         Q36cConv *v = ch->mx_conv[c0 + s];
@@ -1678,7 +1706,7 @@ static int q36c_deltanet_mx(Q36Chain *ch, Model *m, Layer *l, int i, int n, int 
         ok = vkc_dnconv(ch->qkv, ch->prm, v->ring[i], ch->cv, NULL, &cp) &&
              vkc_dnrec(c->dn_kdim, ch->cv, ch->ab, ch->z, v->rec[i], ch->prm, ch->dny, NULL, &rp);
     }
-    return ok && vkc_matmul(vk_qw_tensor(&l->dn_out), ch->dny, 0, ch->tmp, 0, n);
+    return ok && q36c_mm(ch, &l->dn_out, ch->dny, 0, ch->tmp, 0, n);
 }
 /* A multiplexed step's places, before its frame: a DeltaNet state the host holds goes up,
  * and every KV row a place lacks below its row's position (the rows the host's path or a
@@ -1731,10 +1759,10 @@ static int q36c_shared(Q36Chain *ch, Model *m, Layer *l, int i, int n) {
     int ok = 1, SI = l->sh_I;   /* shared_inter, or a Flint dense layer's MLP width */
     if (SI > 0) {
         VkcEw p = {VKC_EW_SWIGLU, n * SI, SI, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-        ok = vkc_matmul(vk_qw_tensor(&l->sh_g), ch->h2, 0, ch->gs, 0, n) &&
-             vkc_matmul(vk_qw_tensor(&l->sh_u), ch->h2, 0, ch->us, 0, n) &&
+        ok = q36c_mm(ch, &l->sh_g, ch->h2, 0, ch->gs, 0, n) &&
+             q36c_mm(ch, &l->sh_u, ch->h2, 0, ch->us, 0, n) &&
              vkc_ew(ch->hs, ch->gs, ch->us, NULL, NULL, &p) &&
-             vkc_matmul(vk_qw_tensor(&l->sh_d), ch->hs, 0, ch->ds, 0, n);
+             q36c_mm(ch, &l->sh_d, ch->hs, 0, ch->ds, 0, n);
     }
     if (ok && ch->t_sg[i]) ok = vkc_matmul(ch->t_sg[i], ch->h2, 0, ch->sgd, 0, n);
     return ok;
@@ -2057,7 +2085,7 @@ static int q36c_forward_seg(Model *m, Q36Chain *ch, float *xh, int S, int pos_ba
         if (ok && lo_n > 0) {
             int dst = c0 + lo0 - (S - nlogits);
             ok = q36c_norm(ch->x, (size_t)lo0 * D, ch->prm, ch->o_final, ch->fin, (size_t)dst * D, lo_n, D, c->eps) &&
-                 vkc_matmul(vk_qw_tensor(&m->lm_head), ch->fin, (size_t)dst * D, ch->outd, (size_t)dst * c->vocab, lo_n);
+                 q36c_mm(ch, &m->lm_head, ch->fin, (size_t)dst * D, ch->outd, (size_t)dst * c->vocab, lo_n);
         }
         double t0 = tm_now();
         ok = ok && vkc_submit(1);

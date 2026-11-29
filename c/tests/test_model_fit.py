@@ -175,7 +175,13 @@ class ThePick(unittest.TestCase):
 
     def test_a_small_card_holds_the_dense_part_and_some_experts(self):
         model, est = pick(machine(32, 45, [("NVIDIA GeForce RTX 3060", 12)]), "cuda")
-        self.assertEqual((model, est["tier"]), ("qwen36-35b", "hybrid"))
+        # the ternary 27B (7.9 GB) fits the card whole, ahead of Qwen3.6-35B-A3B half on it
+        self.assertEqual((model, est["tier"]), ("bonsai-27b", "gpu"))
+        self.assertGreater(est["tok_s"], model_fit.SMOOTH)
+        rows = setup_catalog.recommend(32 * GB, 1000 * GB, fit=machine(32, 45, [("NVIDIA GeForce RTX 3060", 12)]),
+                                       backends={"qwen36": "cuda"})
+        est = {r["entry"].id: r.get("est") for r in rows}["qwen36-35b"]
+        self.assertEqual(est["tier"], "hybrid")   # the next one: the dense part and some experts on the card
         self.assertGreater(est["tok_s"], model_fit.SMOOTH)
 
     def test_a_24_gb_card_runs_qwen38_half_on_it(self):
@@ -215,7 +221,7 @@ class ThePick(unittest.TestCase):
     def test_the_disk_and_the_ram_still_decide(self):
         self.assertEqual(pick(machine(4, 20), "cpu")[0], None)
         model, _ = pick(machine(64, 60, [("NVIDIA GeForce RTX 4090", 24)]), "cuda", disk_gb=60)
-        self.assertEqual(model, "qwen36-35b")   # Qwen3.8's 80 GB do not fit the disk
+        self.assertEqual(model, "bonsai-27b")   # Qwen3.8's 80 GB do not fit the disk; the ternary 27B's 7.9 do
 
     def test_the_menu_lists_the_smooth_ones_by_capability_then_the_rest(self):
         rows = setup_catalog.recommend(67 * GB, 160 * GB, fit=D,

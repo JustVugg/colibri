@@ -73,10 +73,10 @@ class CatalogModel:
     tpf: float = 0.0
     cost: str = ""
     # The backends that run this checkpoint where its family has more (empty: every one the family has).
-    # A backend outside it is estimated and run as the CPU (prism.hadamard's files: CUDA rotates, Vulkan not yet).
+    # A backend outside it is estimated and run as the CPU (prism.hadamard's files: CUDA and Vulkan rotate, Metal not yet).
     backends: tuple = ()
-    # False: listed and installable by id, never the setup's automatic choice (a new kind of checkpoint, until its
-    # place among the defaults is decided)
+    # False: listed and installable by id, never the setup's automatic choice (Ternary-Bonsai-2-9B and 4B: fast enough
+    # that the choice's weight on speed would put a 4B before far more capable models on an 8 GB laptop)
     default_pick: bool = True
 
 
@@ -107,7 +107,7 @@ CATALOG = (
         summary="Qwen3.8-27B in ternary weights (Prism ML, Apache 2.0) with its MTP head; dense, thinking and tools",
         post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/gguf.md#prism-mls-ternary-files-prismhadamard",
         license_note="Apache 2.0; Prism ML asks for \"Created using Bonsai by Prism ML\" where it is deployed",
-        resident_gb=7.91, experts_gb=0.0, dense_read_gb=7.55, active_gb=7.55, layers=64, backends=("cuda", "cpu"), default_pick=False),
+        resident_gb=7.91, experts_gb=0.0, dense_read_gb=7.55, active_gb=7.55, layers=64, backends=("cuda", "vulkan", "cpu")),
     CatalogModel(
         id="bonsai-9b", family="qwen36", name="Ternary-Bonsai-2-9B Q2_0",
         repo="prism-ml/Ternary-Bonsai-2-9B-gguf",
@@ -116,7 +116,7 @@ CATALOG = (
         summary="Qwen3.8-9B in ternary weights (Prism ML, Apache 2.0), for 4 to 8 GB of RAM",
         post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/gguf.md#prism-mls-ternary-files-prismhadamard",
         license_note="Apache 2.0; Prism ML asks for \"Created using Bonsai by Prism ML\" where it is deployed",
-        resident_gb=2.56, experts_gb=0.0, dense_read_gb=2.27, active_gb=2.27, layers=32, backends=("cuda", "cpu"), default_pick=False),
+        resident_gb=2.56, experts_gb=0.0, dense_read_gb=2.27, active_gb=2.27, layers=32, backends=("cuda", "vulkan", "cpu"), default_pick=False),
     CatalogModel(
         id="bonsai-4b", family="qwen36", name="Ternary-Bonsai-2-4B Q2_0",
         repo="prism-ml/Ternary-Bonsai-2-4B-gguf",
@@ -125,7 +125,7 @@ CATALOG = (
         summary="Qwen3.8-4B in ternary weights (Prism ML, Apache 2.0), for the smallest machines",
         post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/gguf.md#prism-mls-ternary-files-prismhadamard",
         license_note="Apache 2.0; Prism ML asks for \"Created using Bonsai by Prism ML\" where it is deployed",
-        resident_gb=1.21, experts_gb=0.0, dense_read_gb=1.21, active_gb=1.21, layers=32, backends=("cuda", "cpu"), default_pick=False),
+        resident_gb=1.21, experts_gb=0.0, dense_read_gb=1.21, active_gb=1.21, layers=32, backends=("cuda", "vulkan", "cpu"), default_pick=False),
     CatalogModel(
         id="inkling2-mini", family="inkling", name="Inkling-2-Mini UD-Q4_K_XL",
         repo="unsloth/Inkling-2-Mini-GGUF",

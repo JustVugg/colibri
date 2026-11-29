@@ -1340,6 +1340,32 @@ static VkPipeline cp2h_pipe(void) {
     VkSpecializationInfo si = {1, &me, 4, &on};
     return CP2.pipe_h = make_pipe(CP2.mod, &si);
 }
+/* ---- prism.hadamard's activation rotation (chain_hadamard.comp), made on first use ---- */
+static struct { VkShaderModule mod; VkPipeline pipe; int tried; } g_hdm[2];
+#define HDM (g_hdm[g_kd])
+static VkPipeline hdm_pipe(void) {
+    if (HDM.pipe || HDM.tried || !vkc_ready()) return HDM.pipe;
+    HDM.tried = 1;
+    if ((HDM.mod = load_module(KC.core.spv_path, "chain_hadamard.spv"))) HDM.pipe = make_pipe(HDM.mod, NULL);
+    return HDM.pipe;
+}
+static void hdm_shutdown(void) {
+    if (HDM.pipe) vkDestroyPipeline(KC.dev, HDM.pipe, NULL);
+    if (HDM.mod) vkDestroyShaderModule(KC.dev, HDM.mod, NULL);
+    memset(&HDM, 0, sizeof HDM);
+}
+int vkc_hadamard_ready(void) { return hdm_pipe() != VK_NULL_HANDLE; }
+int vkc_hadamard(VkcBuf *x, VkcBuf *sg, VkcBuf *y, const VkcHadamard *p) {
+    if (!x || !sg || !y || !p || !p->n || p->B < 2 || (p->B & (p->B - 1)) || p->B > 4096 || p->I < p->B || p->I % p->B) return 0;
+    if (p->rep > 1 && (x == y || !p->nk || p->I % (p->rep * p->nk))) return 0;
+    if (((uint64_t)p->x_off + (uint64_t)p->n * p->I) * 4 > x->bytes || ((uint64_t)p->y_off + (uint64_t)p->n * p->I) * 4 > y->bytes ||
+        ((uint64_t)p->s_off + p->I) * 4 > sg->bytes) return 0;
+    VkPipeline pp = hdm_pipe();
+    if (!pp) return 0;
+    KC.kind = PK_EW;
+    VkcBind bd[3] = {B(x, 0), B(sg, 0), B(y, 1)};
+    return record(pp, bd, 3, p, sizeof *p, p->I / p->B, p->n, 1);
+}
 static void cp2_shutdown(void) {
     if (CP2.pipe_h) vkDestroyPipeline(KC.dev, CP2.pipe_h, NULL);
     if (CP2.pipe) vkDestroyPipeline(KC.dev, CP2.pipe, NULL);
@@ -4290,6 +4316,7 @@ void vkc_shutdown(void) {
     kx_shutdown();
     kab_shutdown();
     cp2_shutdown();
+    hdm_shutdown();
     ke_shutdown();
     kf_shutdown();
     kva_shutdown();

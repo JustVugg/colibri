@@ -50,15 +50,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### New
 
-- **Prism ML's ternary Qwen3.8 models run on CUDA and the CPU.** The Ternary Bonsai `Q2_0` files
-  (every weight -1, 0 or +1; Apache-2.0) store their matrices in a rotated basis (`prism.hadamard`),
-  and the qwen36 engine now rotates the activations to match, on the CPU and on the CUDA chain (a new
-  op of the CUDA module). On an RTX PRO 4000 Ternary-Bonsai-2.5-27B (7.9 GB) decodes at 29.8 to 41.5
-  tok/s, 44.3 to 74.7 with its MTP head and three drafts, against 19.7 to 20.9 for unsloth's
-  UD-Q4_K_XL of Qwen3.8-27B. On a Ryzen 7 PRO 8700GE's CPU: 6.8 to 7.5 tok/s (9.2 to 14.8 with the
-  head) against 2.9 to 3.6; 2-9B at 21.6 to 23.3, 2-4B at 34.8 to 39.2. `coli setup` lists them
-  (`bonsai-27b`, `bonsai-9b`, `bonsai-4b`) without choosing them on its own. Vulkan and Metal do not
-  rotate yet: these files run there on the CPU (docs/gguf.md).
+- **Prism ML's ternary Qwen3.8 models run on CUDA, Vulkan and the CPU.** The Ternary Bonsai `Q2_0`
+  files (every weight -1, 0 or +1; Apache-2.0) store their matrices in a rotated basis
+  (`prism.hadamard`), and the qwen36 engine now rotates the activations to match, on the CPU and on
+  the CUDA and Vulkan chains (a new op of each). On an RTX PRO 4000 Ternary-Bonsai-2.5-27B (7.9 GB)
+  decodes at 29.8 to 41.5 tok/s with CUDA, 44.3 to 74.7 with its MTP head and three drafts, against
+  19.7 to 20.9 for unsloth's UD-Q4_K_XL of Qwen3.8-27B; with Vulkan at 17.9 to 21.6 against 13.6 to
+  15.6. On a Ryzen 7 PRO 8700GE's CPU: 6.8 to 7.5 tok/s (9.2 to 14.8 with the head) against 2.9 to
+  3.6; 2-9B at 21.6 to 23.3, 2-4B at 34.8 to 39.2. `coli setup` offers `bonsai-27b` among its choices
+  and lists `bonsai-9b` and `bonsai-4b` without choosing them on its own. Metal does not rotate yet
+  (docs/gguf.md).
 - **`COLI_HF_XET=1`: `coli setup` downloads through `huggingface_hub` (Xet).** On a host where the
   built-in downloader measured 17 to 38 MB/s, `huggingface_hub` with `hf_xet` measured about 96 MB/s
   (#3179). Opt-in: every file is checked as before, the log names the downloader and each large
