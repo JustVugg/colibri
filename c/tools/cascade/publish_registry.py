@@ -571,7 +571,26 @@ def main():
             "wall_s": continuation["wall_s"], "GPU_jobs": 0}
         registry["procedure"]["gate_status"]["G5"] = continuation["G5"]
         registry["next_experiment"]["status"] = "NATIVE_C_RECEIPT_EVALUATED_PYTHON_AND_RECIPIENT_AUDIT_OPEN"
-        registry["next_experiment"]["minimum_test"] = "Discriminate remaining native/inspection negatives with matched scope, account for skip coverage, then separately release actual-recipient HTTP/tools/cancel/default/rollback qualification"
+        registry["next_experiment"]["minimum_test"] = "Analyze V4 missing-provider object closure and freeze a matched link-only test before any repair/retry; retain native no-execution disposition and Python inspection negatives. No recipient audit release yet."
+        audit_path = OUT / "C-continuation-build-failure-audit.json"
+        if audit_path.exists():
+            audit = json.loads(audit_path.read_text())
+            registry["native_C_link_failure_audit"] = {
+                "id": audit["id"], "evidence": audit_path.name,
+                "link_target": audit["link_target"], "undefined_symbols": audit["undefined_symbols"],
+                "source_provider_map": audit["source_provider_map"],
+                "V4_test_link_block_identical_to_integration_base": audit["V4_test_link_block_identical_to_integration_base"],
+                "configuration_scope": audit["configuration_scope"],
+                "inference": audit["inference"],
+                "only_approved_cached_binary_changed": audit["only_approved_cached_binary_changed"],
+                "post_failure_available_unique_entries": audit["post_failure_available_unique_entries"],
+                "passed_credit": False}
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 9
+        cue["cascade"]["actual_results"].append("C-continuation-summary.json")
+        cue["cascade"]["next_actions"] = [
+            "Matched V4 link-only closure discrimination before any further native build; no stubs/backend/LTO changes to force pass",
+            "Preserve all original Python negatives and actual-recipient audit HOLD; no C execution/G5 promotion credit"]
         registry["feedback"].append({
             "id": "CASCADE-FB-014", "to": "Dory", "kind": "identity_gated_native_C_continuation",
             "evidence": "C-continuation-summary.json", "G5": continuation["G5"],

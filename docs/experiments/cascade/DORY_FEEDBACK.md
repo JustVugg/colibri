@@ -1,5 +1,29 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## Native C continuation stopped: CASCADE-Q36-G5-C-CONTINUE-002
+
+Identity-gated continuation preserves source `e434b69a` and original flags.
+Build exits2 at the DeepSeek-V4 unit-test link,497.76s/499.18s total, no timeout.
+**No native C test executes**; no passed or skipped coverage is credited.
+No build retry, extra-unit/stub patch, backend disabling or GPU audit follows.
+
+Read-only link audit retains11 distinct undefined names. Five mapped functions
+belong to LAYER_RESIDENT, HEAD_CACHE and EXPERT_STORE_AUTO units absent from
+the link command; remaining names are not yet mapped. V4 source/unit lists/
+Makefiles and the parent link block match integration base, supporting a wiring
+hypothesis, not a measured baseline reproduction or qualified fix.
+
+After failure, only the approved cached OLMOE binary differs among the135
+sealed entries; three pre-refresh backup hashes match.276 unique binaries
+are available afterward, with no execution/completeness credit. Preserve the
+original135 inventory as well as new failure evidence; a future fix must seal
+any newly reusable artifacts rather than blindly rebuilding completed work.
+
+Next: smallest source/object-symbol closure analysis and matched link-only
+qualification for the V4 failure, before another full-C release. Original
+Python inspection negatives and actual-recipient HTTP/tools/cancel/default/
+rollback remain open. G5 HOLD. See`C_CONTINUATION_RESULTS.md`.
+
 ## Prefix320 discrimination and sealed C-cache continuation
 
 Frozen `ba3daa7f` block completes in10.80s: existing full-layer Torch generator

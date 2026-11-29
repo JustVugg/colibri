@@ -71,6 +71,34 @@ class TargetedTests(unittest.TestCase):
         self.assertFalse(diagnostic["old_failure_waived"])
         self.assertIn("Historical", new["compiler_seal_scope"])
 
+    def test_native_continuation_failure_never_becomes_execution_credit(self):
+        result = json.loads((OUT / "C-cache-continuation-results-v2.json").read_text())
+        summary = json.loads((OUT / "C-continuation-summary.json").read_text())
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["C_tests"], [])
+        build = next(r for r in result["steps"] if r["name"] == "remaining-build")
+        self.assertEqual(build["exit_code"], 2)
+        self.assertFalse(build["timed_out"])
+        self.assertTrue(build["owned_job_closed"])
+        self.assertEqual(summary["unique_entries_executed"], 0)
+        self.assertTrue(all(n == 0 for n in summary["status_counts"].values()))
+        self.assertFalse(summary["old_full_suite_receipt_waived"])
+        self.assertIn("HOLD", summary["G5"])
+
+    def test_link_source_hypothesis_is_not_a_repaired_or_retried_build(self):
+        result = json.loads((OUT / "C-continuation-build-failure-audit.json").read_text())
+        self.assertEqual(len(result["undefined_symbols"]), 11)
+        self.assertEqual(len(result["source_provider_map"]), 5)
+        self.assertTrue(all(not r["provider_in_link_command"] for r in result["source_provider_map"]))
+        self.assertTrue(all(r["byte_identical_to_integration_base"] for r in result["source_identity"]))
+        self.assertTrue(result["V4_test_link_block_identical_to_integration_base"])
+        self.assertIn("LTO=0", result["configuration_scope"])
+        self.assertTrue(result["only_approved_cached_binary_changed"])
+        self.assertTrue(all(r["backup_matches"] for r in result["preserved_prior_artifacts"]))
+        self.assertEqual(result["new_builds_or_retries"], 0)
+        self.assertEqual(result["native_test_executions"], 0)
+        self.assertFalse(result["availability_is_passed_credit"])
+
 
 if __name__ == "__main__":
     unittest.main()

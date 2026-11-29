@@ -50,3 +50,22 @@ Sampler → increased transient scratch → measure peak RAM before promotion.
 
 No production improvement is accepted in this screen, so bottleneck reevaluation
 remains a follow-on measurement, not an invented cascade of gains.
+
+## Current qualification frontier (2026-11-29)
+
+M03 has retained-path, workload-specific measured evidence; this does not
+change the original screen's scope or establish another model's gain.
+G5 remains HOLD. Cheapest decision-changing next work is V4 link-provider
+closure analysis, then a separately frozen link-only discrimination.
+The Windows/LTO=0 C continuation stopped before native execution; retrying
+the full suite now would pay cost without a new discriminating hypothesis.
+NO_CHANGE preserves the negative and all cached artifacts. A minimal
+test-link dependency repair is only a hypothesis until complete symbol closure
+and matched original/repaired commands are checked. Enabling LTO, disabling
+backends, stubbing symbols or dropping inventory entries are not substitutes.
+
+Targeted prefix-store fixture geometry is now discriminated (six unchanged
+contracts and nine routing/native checks), but original Python Make/Vulkan
+full-context negatives remain open. Recipient HTTP/tools/cancel/default/
+rollback admission stays disabled. No inference reprofiling or GPU job is
+released by these CPU qualification results.
