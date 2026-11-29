@@ -45,13 +45,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### New
 
-- **Prism ML's ternary Qwen3.8 models run on the CPU.** The Ternary Bonsai `Q2_0` files (every weight
-  -1, 0 or +1; Apache-2.0) store their matrices in a rotated basis (`prism.hadamard`), and the qwen36
-  engine now rotates the activations to match. On a 16-thread CPU host Ternary-Bonsai-2-27B (7.63 GB)
-  decodes at 6.8 to 7.4 tok/s, against 2.9 to 3.6 for unsloth's UD-Q4_K_XL of Qwen3.8-27B and 5.3 to
-  5.8 for its UD-IQ2_XXS of the same size; 2.5-27B with its MTP head and three drafts at 9.2 to 14.8;
-  2-9B at 21.6 to 23.3; 2-4B at 34.8 to 39.2. A rotation the engine does not implement is refused; the
-  GPU paths do not apply it yet, so these files run on the CPU (docs/gguf.md).
+- **Prism ML's ternary Qwen3.8 models run on CUDA and the CPU.** The Ternary Bonsai `Q2_0` files
+  (every weight -1, 0 or +1; Apache-2.0) store their matrices in a rotated basis (`prism.hadamard`),
+  and the qwen36 engine now rotates the activations to match, on the CPU and on the CUDA chain (a new
+  op of the CUDA module). On an RTX PRO 4000 Ternary-Bonsai-2.5-27B (7.9 GB) decodes at 29.8 to 41.5
+  tok/s, 44.3 to 74.7 with its MTP head and three drafts, against 19.7 to 20.9 for unsloth's
+  UD-Q4_K_XL of Qwen3.8-27B. On a Ryzen 7 PRO 8700GE's CPU: 6.8 to 7.5 tok/s (9.2 to 14.8 with the
+  head) against 2.9 to 3.6; 2-9B at 21.6 to 23.3, 2-4B at 34.8 to 39.2. `coli setup` lists them
+  (`bonsai-27b`, `bonsai-9b`, `bonsai-4b`) without choosing them on its own. Vulkan and Metal do not
+  rotate yet: these files run there on the CPU (docs/gguf.md).
 - **qwen36: teacher forcing (`TF=1`), colibri's for this engine.** On a `.json` reference the
   engine feeds `full_ids` through the model as a prompt, 256 rows at a time, reads every row's
   logits out and compares each position's argmax with the reference's `tf_pred`, the prompt's

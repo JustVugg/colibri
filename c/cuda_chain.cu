@@ -5359,6 +5359,7 @@ static int cc_relattn_tile_dec(void) {   /* off: on an RTX PRO 4000 the decode r
 static int g_cc_rel16;       /* Inkling's rings in float16 (cuda_inkc.cuh, relattn_kv16) */
 #include "cuda_inkc.cuh"    /* Inkling's and Inkling-2's ops */
 #include "cuda_dflash.cuh"  /* DFlash2's drafter's convolution */
+#include "cuda_hadamard.cuh"  /* prism.hadamard's activation rotation */
 /* graphs: the ops between graph_begin and graph_end recorded on the stream, instantiated once and
  * replayed with one launch. HIP: no graphs, NULL entries. */
 #if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
@@ -5461,5 +5462,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_relattn_kv16_set,
     cc_sconv_rows, cc_ink2_dconv_rows, cc_relattn_rows, cc_ink2_kv_put_rows,
     cc_mla_lat16_set,
+    cc_hadamard,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

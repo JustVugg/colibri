@@ -426,7 +426,8 @@ def pick(rows):
     """The row `coli setup` offers first among those that fit, each with its estimate in
     row["est"]: the one worth the most (worth), a tie to the faster, then the smaller download.
     None when nothing fits."""
-    text = [r for r in rows if r["fits"] and r["entry"].modality == "text" and (r.get("est") or {}).get("tier")]
+    text = [r for r in rows if r["fits"] and r["entry"].modality == "text" and (r.get("est") or {}).get("tier")
+            and getattr(r["entry"], "default_pick", True)]
     if not text:
         return None
     return max(text, key=lambda r: (worth(r), r["est"]["tok_s"], -r["entry"].disk_gb))

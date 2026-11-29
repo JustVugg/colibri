@@ -317,6 +317,11 @@ typedef struct { int n, g_off, u_off, y_off; float b1, b2; } CcSitu;
  * blocks of B rows (x[r-1] 0 at a block's first row), k_t = prm[b_off + t C + c] plus (flags 2: times 1 plus)
  * kp[kp_off + r kp_row + t kp_tap + g kp_g], g = c / gs (flags 1: c % (C / gs)); y apart from x */
 typedef struct { int n, C, B, gs, x_off, x_row, kp_off, kp_row, kp_tap, kp_g, y_off, y_row, b_off, flags; } CcDfConv;
+/* hadamard: prism.hadamard's activation rotation (cuda_hadamard.cuh). n packed rows of I floats from x_off into y from
+ * y_off: with rep > 1 the value heads go from tiled (k + nk r) to grouped (r + rep k) first, each I / (rep nk) wide;
+ * then times the signs at sg[s_off ..], and each block of B (a power of two, at most 8192) a Sylvester Walsh-Hadamard
+ * transform times k (1 / sqrt(B), the host's float). y must not be x when rep > 1. */
+typedef struct { int n, I, B, rep, nk, x_off, y_off, s_off; float k; } CcHadamard;
 /* the top K (<= 32) of R rows of V scores, best first, ties to the lower column: values at out[o_off + r o_row + j],
  * their columns as ints at out[o_off + r o_row + K + j]; splits (1 to 256) slices of a row in the first pass, its
  * candidates in sc (R splits 2K floats) (cuda_dflash.cuh) */
@@ -559,6 +564,8 @@ typedef struct ColiCudaChainOps {
     /* mla_lat16: the latent and rope caches mla_core reads in float16 (offsets in halves) for the calls after; returns
      * the one before (on < 0: asks) */
     int  (*mla_lat16)(int on);
+    /* prism.hadamard's activation rotation (CcHadamard) */
+    int  (*hadamard)(CcBuf *x, CcBuf *sg, CcBuf *y, const CcHadamard *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -977,6 +984,12 @@ static inline int cc_mla_lat16_ready(void) {
     return t && t->size >= offsetof(ColiCudaChainOps, mla_lat16) + sizeof t->mla_lat16 && t->mla_lat16 && cc_kvh_ready();
 }
 static inline int cc_mla_lat16(int on) { return cc_mla_lat16_ready() ? cc_ops()->mla_lat16(on) : 0; }
+/* prism.hadamard's rotation: 1 when the module has it (a DLL before it has not: the chain then stays off for such a file) */
+static inline int cc_hadamard_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, hadamard) + sizeof t->hadamard && t->hadamard;
+}
+static inline int cc_hadamard(CcBuf *x, CcBuf *sg, CcBuf *y, const CcHadamard *p) { return cc_hadamard_ready() ? cc_ops()->hadamard(x, sg, y, p) : 0; }
 #endif
 
 #ifdef __cplusplus

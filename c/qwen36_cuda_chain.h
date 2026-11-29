@@ -78,6 +78,7 @@ typedef struct {
     int rows;                                  /* scratch capacity in rows */
     int cap, host_cap;                         /* the host's kv_cap the mirrors follow */
     CcBuf *prm;                                /* every norm / conv / DeltaNet parameter */
+    size_t o_hd[8]; CcBuf *hdx;                /* prism.hadamard: each sign vector's offset in prm, a rotated input's rows */
     size_t *o_in, *o_post, *o_qn, *o_kn, *o_conv, *o_dn, o_final;
     size_t *o_snk;                             /* Flint: a layer's sink logits in prm */
     size_t *o_ra, *o_rf, *o_pre, *o_pf;        /* Muse Spark: residual gates (alpha | beta), pre_en, post_fn */
@@ -421,6 +422,12 @@ static Q36CChain *q36cc_setup(Model *m, int mux_slots, const Q36Checkpoint *chec
         fprintf(stderr, "[chain] qwen36: the CUDA backend has no LFM3 convolution and head gate (an older DLL); the per-matrix path\n");
         return NULL;
     }
+    if (g_hd_block && (!cc_hadamard_ready() || g_hd_block > 8192 || c->n_experts > 0 || c->muse || c->lfm3)) {
+        fprintf(stderr, "[chain] qwen36: %s; the per-matrix path\n", !cc_hadamard_ready() ?
+                "the CUDA backend has no prism.hadamard rotation (an older DLL)" :
+                "prism.hadamard's rotation on the chain covers the dense Qwen3.5 layers and blocks up to 8192 only");
+        return NULL;
+    }
     if (c->muse && !cc_muse_ready()) {
         fprintf(stderr, "[chain] qwen36: the CUDA backend has no Muse Spark norms and gates (an older DLL); the per-matrix path\n");
         return NULL;
@@ -535,6 +542,7 @@ static Q36CChain *q36cc_setup(Model *m, int mux_slots, const Q36Checkpoint *chec
         }
     }
     ch->o_final = np; np += D;
+    for (int k = 0; k < g_hd_n; k++) { ch->o_hd[k] = np; np += (size_t)g_hd_width[k]; }   /* prism.hadamard's signs */
     float *arena = calloc(np, sizeof(float));
     if (!arena) { if (ch->device_profile) cc_select_qwen36_profile(0); return NULL; }
     for (int i = 0; i < L; i++) {
@@ -565,6 +573,7 @@ static Q36CChain *q36cc_setup(Model *m, int mux_slots, const Q36Checkpoint *chec
         }
     }
     memcpy(arena + ch->o_final, m->final_norm, D * sizeof(float));
+    for (int k = 0; k < g_hd_n; k++) memcpy(arena + ch->o_hd[k], g_hd_sign[k], (size_t)g_hd_width[k] * sizeof(float));
     ch->prm = cc_buf(np * sizeof(float), CC_DEV);
     int ok = ch->prm && cc_begin() && cc_write(ch->prm, 0, arena, np * sizeof(float)) && cc_submit(1);
     free(arena);
@@ -635,6 +644,19 @@ static Q36CChain *q36cc_setup(Model *m, int mux_slots, const Q36Checkpoint *chec
 }
 
 /* the scratch buffers for `rows` rows */
+/* prism.hadamard (qwen36.c q36_hd_row): a matrix the file rotated reads its input rows rotated, into ch->hdx first;
+ * any other is cc_matmul. w: the host's matrix the tensor holds (NULL: never rotated). */
+static int q36cc_hd_in(Q36CChain *ch, const QW *w, CcBuf *x, size_t xo, int n) {
+    int k = 0;
+    while (k < g_hd_n && g_hd_width[k] != w->I) k++;
+    if (k == g_hd_n || !ch->hdx || (size_t)n * w->I * sizeof(float) > cc_bytes(ch->hdx)) return 0;
+    CcHadamard p = {n, w->I, g_hd_block, w->hd_rep, w->hd_nk, (int)xo, 0, (int)ch->o_hd[k], 1.f / sqrtf((float)g_hd_block)};
+    return cc_hadamard(x, ch->prm, ch->hdx, &p);
+}
+static int q36cc_mm(Q36CChain *ch, ColiCudaTensor *t, const QW *w, CcBuf *x, size_t xo, CcBuf *y, size_t yo, int n) {
+    if (!w || !w->hd) return cc_matmul(t, x, xo, y, yo, n);
+    return q36cc_hd_in(ch, w, x, xo, n) && cc_matmul(t, ch->hdx, 0, y, yo, n);
+}
 static int q36cc_bufs(Q36CChain *ch, Model *m, int rows) {
     Cfg *c = &m->c; int D = c->hidden, H = c->q_heads, KV = c->kv_heads, hd = c->head_dim;
     int qo = H * c->q_head_dim, kvo = KV * c->k_head_dim, vd = c->dn_vheads * c->dn_vdim;
@@ -662,6 +684,11 @@ static int q36cc_bufs(Q36CChain *ch, Model *m, int rows) {
     if (ok && c->lfm3)
         ok = cc_reserve(&ch->qkvz, r * 3 * D * F, CC_DEV) && cc_reserve(&ch->agb, r * H * F, CC_DEV) &&
              cc_reserve(&ch->cs, 2 * r * c->rotary_dim * F, CC_UP) && cc_reserve(&ch->csd, 2 * r * c->rotary_dim * F, CC_DEV);
+    if (ok && g_hd_block) {   /* prism.hadamard: a rotated input, as wide as the widest sign vector */
+        int wmax = 0;
+        for (int k = 0; k < g_hd_n; k++) if (g_hd_width[k] > wmax) wmax = g_hd_width[k];
+        ok = cc_reserve(&ch->hdx, r * (size_t)wmax * F, CC_DEV);
+    }
     if (ok && m->kv_ring && cc_attn_wr_ready())   /* the device's rings: a long step's window, linear */
         ok = cc_reserve(&ch->kg, (r + c->window) * kvo * q36cc_kves(), CC_DEV) && cc_reserve(&ch->vg, (r + c->window) * kvo * q36cc_kves(), CC_DEV);
     return ok;
@@ -1240,7 +1267,7 @@ static int q36cc_attn_out(Q36CChain *ch, Model *m, int i, int n) {
         CcEw g = {CC_EW_HEADGATE, n * H * hd, hd, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
         if (!cc_ew(ch->ctx, ch->ctx, ch->agb, NULL, NULL, &g)) return 0;
     }
-    return cc_matmul(ch->t_o[i], ch->ctx, 0, ch->tmp, 0, n);
+    return q36cc_mm(ch, ch->t_o[i], &m->L[i].o, ch->ctx, 0, ch->tmp, 0, n);
 }
 /* The attention's rows before its cache (q36c_attn_qkv's twin) */
 static int q36cc_attn_qkv(Q36CChain *ch, Model *m, Layer *l, int i, int n) {
@@ -1248,9 +1275,9 @@ static int q36cc_attn_qkv(Q36CChain *ch, Model *m, Layer *l, int i, int n) {
     int H = c->q_heads, KV = c->kv_heads, hd = c->head_dim, qdim = c->q_head_dim, kvd = c->k_head_dim;
     int qo = H * qdim, kvo = KV * kvd, half = c->rotary_dim / 2;
     if (c->nope_layer && c->nope_layer[i]) half = 0;   /* Flint: a layer without RoPE */
-    int ok = cc_matmul(ch->t_q[i], ch->nrm, 0, ch->q, 0, n) &&
-             cc_matmul(ch->t_k[i], ch->nrm, 0, ch->k, 0, n) &&
-             cc_matmul(ch->t_v[i], ch->nrm, 0, ch->v, 0, n);
+    int ok = q36cc_mm(ch, ch->t_q[i], &l->q, ch->nrm, 0, ch->q, 0, n) &&
+             q36cc_mm(ch, ch->t_k[i], &l->k, ch->nrm, 0, ch->k, 0, n) &&
+             q36cc_mm(ch, ch->t_v[i], &l->v, ch->nrm, 0, ch->v, 0, n);
     if (ok && (c->muse || c->lfm3)) ok = cc_matmul(ch->t_ag[i], ch->nrm, 0, ch->agb, 0, n);
     /* LFM3: a sliding layer's angles are the second table (q36cc_forward) */
     const int cso = c->lfm3 && c->win_layer && c->win_layer[i] ? ch->rows * c->rotary_dim : 0;
@@ -1390,13 +1417,14 @@ static int q36cc_snap_tab(Q36CChain *ch, Model *m, int i, int c0, int ns, int *r
     return 1;
 }
 static int q36cc_deltanet(Q36CChain *ch, Model *m, int i, int n, int c0, int ns) {
+    Layer *l = &m->L[i];   /* its matrices' rotation (prism.hadamard) */
     Cfg *c = &m->c;
     int vh = c->dn_vheads, CD = c->dn_conv_dim, vd = vh * c->dn_vdim, PD = CD + vd;
     /* one in_proj: rows of qkv ++ z, PD wide; two (q36cc_dnp): n rows of qkv, then n of z */
     const int two = ch->t_dnz[i] != NULL, qr = two ? CD : PD, zr = two ? vd : PD;
     const size_t z0 = two ? (size_t)n * CD : (size_t)CD;
-    int ok = cc_matmul(ch->t_dnp[i], ch->nrm, 0, ch->qkvz, 0, n) &&
-             (!two || cc_matmul(ch->t_dnz[i], ch->nrm, 0, ch->qkvz, z0, n)) &&
+    int ok = q36cc_mm(ch, ch->t_dnp[i], &l->dn_qkv, ch->nrm, 0, ch->qkvz, 0, n) &&
+             (!two || q36cc_mm(ch, ch->t_dnz[i], &l->dn_z, ch->nrm, 0, ch->qkvz, z0, n)) &&
              cc_matmul(ch->t_ab[i], ch->nrm, 0, ch->ab, 0, n);
     int rec_off = 0, ring_off = 0;
     const int one = ns > 1 && q36cc_snap_tab(ch, m, i, c0, ns, &rec_off, &ring_off);
@@ -1414,7 +1442,7 @@ static int q36cc_deltanet(Q36CChain *ch, Model *m, int i, int n, int c0, int ns)
         ok = cc_dnconv(ch->qkvz, ch->prm, ch->ring[i], ch->cv, cs, &cp) &&
              cc_dnrec(c->dn_kdim, ch->cv, ch->ab, ch->qkvz, ch->rec[i], ch->prm, ch->dny, rs, &rp);
     }
-    return ok && cc_matmul(ch->t_dno[i], ch->dny, 0, ch->tmp, 0, n);
+    return ok && q36cc_mm(ch, ch->t_dno[i], &l->dn_out, ch->dny, 0, ch->tmp, 0, n);
 }
 /* A multiplexed step's rows (ch->mx_rows from c0): q36c_attention_mx's twin */
 static int q36cc_attention_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, int c0) {
@@ -1448,8 +1476,8 @@ static int q36cc_deltanet_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, in
     int vh = c->dn_vheads, CD = c->dn_conv_dim, vd = vh * c->dn_vdim, PD = CD + vd;
     const int two = ch->t_dnz[i] != NULL, qr = two ? CD : PD, zr = two ? vd : PD;   /* as q36cc_deltanet */
     const size_t z0 = two ? (size_t)n * CD : (size_t)CD;
-    int ok = cc_matmul(ch->t_dnp[i], ch->nrm, 0, ch->qkvz, 0, n) &&
-             (!two || cc_matmul(ch->t_dnz[i], ch->nrm, 0, ch->qkvz, z0, n)) &&
+    int ok = q36cc_mm(ch, ch->t_dnp[i], &l->dn_qkv, ch->nrm, 0, ch->qkvz, 0, n) &&
+             (!two || q36cc_mm(ch, ch->t_dnz[i], &l->dn_z, ch->nrm, 0, ch->qkvz, z0, n)) &&
              cc_matmul(ch->t_ab[i], ch->nrm, 0, ch->ab, 0, n);
     for (int s = 0; s < n && ok; s++) {
         Q36ccConv *v = ch->mx_conv[c0 + s];
@@ -1463,7 +1491,7 @@ static int q36cc_deltanet_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, in
         ok = cc_dnconv(ch->qkvz, ch->prm, v->ring[i], ch->cv, sl >= 0 ? ch->ring_snap[sl][i] : NULL, &cp) &&
              cc_dnrec(c->dn_kdim, ch->cv, ch->ab, ch->qkvz, v->rec[i], ch->prm, ch->dny, sl >= 0 ? ch->rec_snap[sl][i] : NULL, &rp);
     }
-    return ok && cc_matmul(ch->t_dno[i], ch->dny, 0, ch->tmp, 0, n);
+    return ok && q36cc_mm(ch, ch->t_dno[i], &l->dn_out, ch->dny, 0, ch->tmp, 0, n);
 }
 /* A multiplexed step's places before its frame (q36c_mux_push's twin, the CUDA ring rules) */
 static int q36cc_mux_push(Q36CChain *ch, Model *m, int c0, int n) {
@@ -1516,20 +1544,26 @@ static int q36cc_shared(Q36CChain *ch, Model *m, Layer *l, int i, int n) {
     if (SI > 0) {
         CcEw p = {CC_EW_SWIGLU, n * SI, SI, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
         int glu = -1;
+        /* prism.hadamard: gate and up read the same rotated rows (one sign vector, the hidden width's) */
+        CcBuf *in = ch->h2;
+        if (l->sh_g.hd || l->sh_u.hd) {
+            if (l->sh_g.hd != l->sh_u.hd || !q36cc_hd_in(ch, &l->sh_g, ch->h2, 0, n)) return 0;
+            in = ch->hdx;
+        }
         if (!ch->device_profile || (q36_has_request_rules(ch->device_profile) && !q36cc_permits(ch, Q36_SHARED_SWIGLU) && q36cc_swiglu_override() < 0))
-            glu = cc_matmul_glu(ch->t_shg[i], ch->t_shu[i], ch->h2, ch->hs, n);
+            glu = cc_matmul_glu(ch->t_shg[i], ch->t_shu[i], in, ch->hs, n);
         else if (q36cc_shared_swiglu(ch) && !l->sh_g.gq && !l->sh_u.gq) {
             if (ch->request_phase == Q36CC_REQUEST_PREFILL && ch->swiglu_pair_rows == n && !ch->mx_rows &&
                 q36cc_permits(ch, Q36_SHARED_SWIGLU) && q36cc_swiglu_override() < 0 && SI == 512 &&
                 !m->c.router_sigmoid && !q36_dense_l(&m->c, i))
-                glu = cc_swiglu_pair_codes(ch->t_shg[i], ch->t_shu[i], ch->h2, ch->hs, n);
+                glu = cc_swiglu_pair_codes(ch->t_shg[i], ch->t_shu[i], in, ch->hs, n);
             else
-                glu = cc_matmul_swiglu(ch->t_shg[i], ch->t_shu[i], ch->h2, 0, ch->hs, 0, n);
+                glu = cc_matmul_swiglu(ch->t_shg[i], ch->t_shu[i], in, 0, ch->hs, 0, n);
         }
-        ok = glu > 0 || (glu < 0 && cc_matmul(ch->t_shg[i], ch->h2, 0, ch->gs, 0, n) &&
-                                    cc_matmul(ch->t_shu[i], ch->h2, 0, ch->us, 0, n) &&
+        ok = glu > 0 || (glu < 0 && cc_matmul(ch->t_shg[i], in, 0, ch->gs, 0, n) &&
+                                    cc_matmul(ch->t_shu[i], in, 0, ch->us, 0, n) &&
                                     cc_ew(ch->hs, ch->gs, ch->us, NULL, NULL, &p));
-        ok = ok && cc_matmul(ch->t_shd[i], ch->hs, 0, ch->ds, 0, n);
+        ok = ok && q36cc_mm(ch, ch->t_shd[i], &l->sh_d, ch->hs, 0, ch->ds, 0, n);
     }
     if (ok && ch->t_sg[i] && !(ch->rgf[i] && n <= Q36CC_RG_ROWS)) ok = cc_matmul(ch->t_sg[i], ch->h2, 0, ch->sgd, 0, n);
     return ok;
@@ -2609,7 +2643,7 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
         if (ok && lo_n > 0) {
             int dst = c0 + lo0 - (S - nlogits);
             ok = q36cc_norm(ch->x, (size_t)lo0 * D, ch->prm, ch->o_final, ch->fin, (size_t)dst * D, lo_n, D, c->eps) &&
-                 cc_matmul(ch->t_lm, ch->fin, (size_t)dst * D, ch->out, (size_t)dst * c->vocab, lo_n) &&
+                 q36cc_mm(ch, ch->t_lm, &m->lm_head, ch->fin, (size_t)dst * D, ch->out, (size_t)dst * c->vocab, lo_n) &&
                  cc_copy(ch->outd, (size_t)dst * c->vocab, ch->out, (size_t)dst * c->vocab, (size_t)lo_n * c->vocab);
         }
         double t0 = tm_now();

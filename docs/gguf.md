@@ -112,7 +112,7 @@ Prism ML's Ternary Bonsai models (Apache-2.0, built from Qwen3.8) store every we
 
 The weights are stored in a rotated basis, and the file says so in `prism.hadamard.*`. Every matrix it names reads its input as H (D x): D is the file's sign vector for that input width, H a normalized Walsh-Hadamard transform on each block of 1024. The embedding's rows come back with D (H z). With `gdn_v_grouped`, the input of the DeltaNet output projection goes from llama.cpp's tiled value-head order to the grouped one first. The small models' version 2 ties the head to the rotated embedding, so the head reads its input rotated too. The engine applies all of this (`[gguf] prism.hadamard: 401 matrices in a rotated basis ...`). It refuses a file whose rotation it does not implement, and a file whose named matrices it did not all read through it: without the rotation the model gives noise.
 
-Measured on a 16-thread CPU host (8 cores, DDR4), three short answers, greedy, no draft head:
+Measured on a Ryzen 7 PRO 8700GE (8 cores, 16 threads, DDR5), three short answers, greedy:
 
 | file | size | decode, tok/s |
 |---|---|---|
@@ -126,7 +126,22 @@ Measured on a 16-thread CPU host (8 cores, DDR4), three short answers, greedy, n
 
 The MTP head of the `-mtp` file is an ordinary one (Q4_0, not rotated): `Q36_MTP=1` drafts with it as with unsloth's 27B, the same text as without.
 
-The rotation costs about 1.5 ms of a token's 64 layers. It runs on the CPU only for now: with `COLI_CUDA=1` or `COLI_VULKAN=1` the engine says so and keeps the CPU. The `PTQ1_0` and `PQ2_0` files use types of Prism ML's own runtime and are refused.
+The rotation costs about 1.5 ms of a token's 64 layers on the CPU.
+
+**CUDA** rotates too: the chain runs a `hadamard` op before each rotated matrix (the CPU's sums in the same order, so the same bits), and a product the tier runs outside the chain gets its rows rotated on the host. Ternary-Bonsai-2-27B on an RTX PRO 4000 (24 GB), the same three answers:
+
+| path | decode, tok/s |
+|---|---|
+| the CUDA chain | 29.8-41.2 |
+| the per-matrix tier (`COLI_CUDA_CHAIN=0`) | 5.9-6.2 |
+| Ternary-Bonsai-2.5-27B `Q2_0-mtp` on the CUDA chain, no drafts | 29.8-41.5 |
+| the same, `Q36_MTP=1` (its MTP head on the card, one draft) | 37.9-60.4 |
+| the same, `Q36_MTP=1 Q36_MTP_DRAFTS=3` | 44.3-74.7 |
+| Qwen3.8-27B `UD-Q4_K_XL` on the CUDA chain, for comparison | 19.7-20.9 |
+
+The texts are the CPU's, with drafts or without. The MTP head on the card rotates the row its head (the trunk's rotated lm_head) reads; its own layer is not rotated. A CUDA module from before the op keeps the chain off for these files (the per-matrix path, said in the log), and the separate DeltaNet step on the card stays off for them. **Vulkan and Metal** do not rotate yet: with `COLI_VULKAN=1` the engine says so and runs CUDA or the CPU.
+
+The `PTQ1_0` and `PQ2_0` files use types of Prism ML's own runtime and are refused.
 
 ## Ollama's files
 
