@@ -549,6 +549,16 @@ typedef struct ColiCudaChainOps {
     /* relattn, relattn_pb and ink2_kv_put over rings (kc, vc) of float16, offsets in halves, for the calls after
      * (on 1) or of float32 (0); returns the one before, on < 0 asks */
     int  (*relattn_kv16)(int on);
+    /* a decode step's rows each of its own conversation (inkling2_cuchain.h's places): their state at the device
+     * addresses tab holds from entry tab_off, row s at pos[s] (cuda_inkc.cuh) */
+    int  (*sconv_rows)(CcBuf *x, CcBuf *w, CcBuf *tab, int tab_off, int rows, const CcSconv *p);
+    int  (*ink2_dconv_rows)(CcBuf *x, CcBuf *dyn, CcBuf *st, CcBuf *tab, int tab_off, int rows, const CcInk2Dconv *p);
+    int  (*relattn_rows)(CcBuf *q, CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau,
+                         CcBuf *pos, CcBuf *part, int nc, int whole1, const CcRelAttn *p);
+    int  (*ink2_kv_put_rows)(CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *kvs, CcBuf *pos, int rows, int KV, int hd, int cap, int vs_off);
+    /* mla_lat16: the latent and rope caches mla_core reads in float16 (offsets in halves) for the calls after; returns
+     * the one before (on < 0: asks) */
+    int  (*mla_lat16)(int on);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -941,6 +951,32 @@ static inline int cc_relattn_kv16_ready(void) {
     return t && t->size >= offsetof(ColiCudaChainOps, relattn_kv16) + sizeof t->relattn_kv16 && t->relattn_kv16 && cc_kvh_ready();
 }
 static inline int cc_relattn_kv16(int on) { return cc_relattn_kv16_ready() ? cc_ops()->relattn_kv16(on) : 0; }
+/* the rows ops (sconv_rows .. ink2_kv_put_rows): 1 when the module has them and device addresses (the tables') */
+static inline int cc_ink2_rows_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, ink2_kv_put_rows) + sizeof t->ink2_kv_put_rows && t->sconv_rows &&
+           t->ink2_dconv_rows && t->relattn_rows && t->ink2_kv_put_rows && cc_dev_addr_ready();
+}
+static inline int cc_sconv_rows(CcBuf *x, CcBuf *w, CcBuf *tab, int tab_off, int rows, const CcSconv *p) {
+    return cc_ink2_rows_ready() ? cc_ops()->sconv_rows(x, w, tab, tab_off, rows, p) : 0;
+}
+static inline int cc_ink2_dconv_rows(CcBuf *x, CcBuf *dyn, CcBuf *st, CcBuf *tab, int tab_off, int rows, const CcInk2Dconv *p) {
+    return cc_ink2_rows_ready() ? cc_ops()->ink2_dconv_rows(x, dyn, st, tab, tab_off, rows, p) : 0;
+}
+static inline int cc_relattn_rows(CcBuf *q, CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp,
+                                  CcBuf *tau, CcBuf *pos, CcBuf *part, int nc, int whole1, const CcRelAttn *p) {
+    return cc_ink2_rows_ready() ? cc_ops()->relattn_rows(q, ktab, vtab, tab_off, o, kvs, r, relp, tau, pos, part, nc, whole1, p) : 0;
+}
+static inline int cc_ink2_kv_put_rows(CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *kvs, CcBuf *pos, int rows, int KV, int hd, int cap,
+                                      int vs_off) {
+    return cc_ink2_rows_ready() ? cc_ops()->ink2_kv_put_rows(ktab, vtab, tab_off, kvs, pos, rows, KV, hd, cap, vs_off) : 0;
+}
+/* GLM-5.3's latent mirror in float16 (mla_lat16): 1 when the module takes it and the float16 copies (kvh) */
+static inline int cc_mla_lat16_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, mla_lat16) + sizeof t->mla_lat16 && t->mla_lat16 && cc_kvh_ready();
+}
+static inline int cc_mla_lat16(int on) { return cc_mla_lat16_ready() ? cc_ops()->mla_lat16(on) : 0; }
 #endif
 
 #ifdef __cplusplus
