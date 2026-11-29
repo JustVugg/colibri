@@ -148,7 +148,9 @@ class RegistryTests(unittest.TestCase):
             self.assertFalse(retained["reviewed_integration"])
             self.assertFalse(retained["default_promoted"])
             self.assertFalse(retained["installed"])
-            expected = ("PRIVATE_HELPER_QUALIFIED_NINE_DEPENDENCIES_OPEN"
+            expected = ("HELPER_INTEGRATION_HELD_HEAD_CACHE_OBJECT_PLAN_FROZEN"
+                        if "V4_remaining_review_partition" in self.registry
+                        else "PRIVATE_HELPER_QUALIFIED_NINE_DEPENDENCIES_OPEN"
                         if "V4_private_helper_qualification" in self.registry
                         else "HELPER_SOURCE_ROUTE_RESOLVED_QUALIFICATION_FROZEN"
                         if "V4_helper_qualification_freeze" in self.registry

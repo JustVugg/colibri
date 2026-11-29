@@ -99,3 +99,11 @@ uses only unused stages/no -E rerun. No repository-native integration or full
 link/regression credit. Next rank: review private proposal and source-partition
 nine remaining dependencies; never interpret this packaging proof as model
 speedup or serving qualification. See`V4_HELPER_RESULTS.md`.
+
+Private review now blocks integration on missing fixture oracle/gate and
+scratch consumer helper prerequisite; resident object codegen remains open.
+Nine dependencies partition6 hybrid/1 head-cache/1 indexer/1 engine. Cheapest
+next discriminator is unchanged HEAD_CACHE object closure: recorded ST supplies
+all3 direct project calls, no predicted export collision. One compile+nm/45s
+plan frozen only; no full link or I/O proof. Helper accessor re-testing ranks
+below this decision-changing unchanged-unit test.

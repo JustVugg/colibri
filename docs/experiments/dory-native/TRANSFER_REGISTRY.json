@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 14,
+        "version": 15,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1558,15 +1558,16 @@
             "V4-symbol-closure-analysis.json",
             "V4-resident-preprocess-evaluation.json",
             "V4-source-authority.json",
-            "V4-helper-summary.json"
+            "V4-helper-summary.json",
+            "V4-remaining-partition.json"
           ],
           "regression": "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
           "acceptance_status": "retained_default_off_bounded_G4_G5_pending",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Review private two-accessor proposal, then source-partition nine remaining engine/hybrid/head/indexer dependencies and freeze the smallest decision-changing test before any integration or full-link retry. G5/recipient release remains HOLD.",
-            "Preserve original checker HOLD; helper scope earns no native-regression, full-link, model gain or default/installation credit"
+            "Execute frozen single unchanged HEAD_CACHE compile/nm closure test against sealed ST; no links or native runs. Before helper integration, resolve fixture gate/reference-producer and shared scratch-target prerequisite findings plus resident compile boundary.",
+            "Keep nine-name partition and predicted eight-name union distinct from measured full-link/model/regression coverage"
           ]
         }
       },
@@ -2124,6 +2125,14 @@
         "evidence": "V4-helper-summary.json",
         "finding": "Private helper nm exports exactly two project names/no project undefineds;12967 CPU checks and child fake-Make1/1/2/3 pass. Resident preprocessed ownership preserved. Original split-line-static checker HOLD retained; separate unused-stage continuation repeats no preprocessing. Private proposal only; nine names remain.",
         "G5": "HOLD"
+      },
+      {
+        "id": "CASCADE-FB-020",
+        "to": "Dory",
+        "kind": "private_helper_review_and_nine_dependency_partition",
+        "evidence": "V4-remaining-partition.json",
+        "finding": "Helper proof retained but integration HOLD: reference fixture lacks normal Make gate; scratch consumer does not build newly shared helper. Nine names partition6 hybrid/1 head/1 indexer/1 engine. Unchanged HEAD_CACHE/ST object closure is lowest-cost next test, frozen one compile/nm only, not executed.",
+        "G5": "HOLD"
       }
     ],
     "coverage": {
@@ -2306,6 +2315,11 @@
         "sum_nonoverlapping_executor_wall_s": 5.942378299994743,
         "scope": "Executor walls only, not calendar/development time; nested command times not additive. Functional evidence, not inference speed.",
         "GPU_jobs": 0
+      },
+      "V4_review_partition": {
+        "wall_s": 0.02807060000486672,
+        "native_commands": 0,
+        "GPU_jobs": 0
       }
     },
     "live_recheck": {
@@ -2329,8 +2343,8 @@
     },
     "next_experiment": {
       "id": "CASCADE-Q36-G5-PROPOSAL",
-      "status": "PRIVATE_HELPER_QUALIFIED_NINE_DEPENDENCIES_OPEN",
-      "minimum_test": "Review private two-accessor proposal, then source-partition nine remaining engine/hybrid/head/indexer dependencies and freeze the smallest decision-changing test before any integration or full-link retry. G5/recipient release remains HOLD.",
+      "status": "HELPER_INTEGRATION_HELD_HEAD_CACHE_OBJECT_PLAN_FROZEN",
+      "minimum_test": "Execute frozen single unchanged HEAD_CACHE compile/nm closure test against sealed ST; no links or native runs. Before helper integration, resolve fixture gate/reference-producer and shared scratch-target prerequisite findings plus resident compile boundary.",
       "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
@@ -3851,6 +3865,139 @@
         "V4-helper-private-candidate.patch",
         "V4_HELPER_RESULTS.md"
       ]
+    },
+    "V4_remaining_review_partition": {
+      "id": "CASCADE-V4-REVIEW-PARTITION-001",
+      "evidence": [
+        "V4-remaining-partition.json",
+        "V4-head-cache-closure-plan.json",
+        "V4_REVIEW_PARTITION.md"
+      ],
+      "review_disposition": "PRIVATE_HELPER_PROOF_RETAINED; INTEGRATION_HOLD",
+      "review_findings": [
+        {
+          "id": "V4-REVIEW-001",
+          "severity": "integration_blocker",
+          "finding": "New fixture calls reference-only symbols but proposal supplies neither reference producer nor explicit Make gate. Rule-derived inventory does not auto-register arbitrary .c files; do not infer a new suite failure just from its presence.",
+          "evidence": "c/Makefile:538-551 and private candidate fixture/absence of tests/test_v4_layer_gpu_helpers$(EXE):",
+          "required": "Keep fixture private or provide reviewed standalone oracle build and explicit gated rule before integration."
+        },
+        {
+          "id": "V4-REVIEW-002",
+          "severity": "integration_blocker",
+          "finding": "Shared V4_TEST_LINK_OBJS now includes helper, but dsv4-route-scratch-test's submake request does not build helper. First-use target may lack its object; source finding only, no CUDA/scratch link run.",
+          "evidence": "tests/test_v4_route_scratch_cuda.c Makefile.deepseek-v4.units Makefile.deepseek-v4\n\t$(MAKE) -f Makefile.deepseek-v4 ARCH=$(ARCH) deepseek-v4-test-objs \\\n\t\tCOLI_V4_UNIT_ST.o COLI_V4_UNIT_CONFIG.o COLI_V4_UNIT_MATH.o COLI_V4_UNIT_SPARSE_ATTENTION.o \\\n\t\tCOLI_V4_UNIT_ROUTE_BF16.o COLI_V4_UNIT_RESOURCE_PLAN.o COLI_V4_UNIT_PROMPT.o \\\n\t\tCOLI_V4_UNIT_NATIVE_QUANT.o COLI_V4_UNIT_NATIVE_QUANT_DUAL.o COLI_V4_UNIT_NATIVE_QUANT_ROWS16.o \\\n\t\tCOLI_V4_UNIT_EXPERT_ROWS16.o $(V4_HOT_TEST_OBJ) $(V4_BATCH_TEST_OBJ) \\\n\t\tbackend_loader_dsv4.o COLI_V4_UNIT_GPU_HOOK.o\n\t$(CC) $(CFLAGS) -DCOLI_V4_TEST_HOOKS $< $(filter-out COLI_V4_UNIT_GPU.o,$(V4_TEST_LINK_OBJS)) \\\n\t\tCOLI_V4_UNIT_GPU_HOOK.o -o dsv4_route_scratch_cuda_test$(EXE) -pthread $(LDFLAGS)\n\t./dsv4_route_scratch_cuda_test$(EXE) 0\n\t./dsv4_route_scratch_cuda_test$(EXE) 1",
+          "required": "Cover all consumers of changed link list with explicit helper build/prerequisites and fake-compiler first-use test; no GPU execution needed."
+        },
+        {
+          "id": "V4-REVIEW-003",
+          "severity": "qualification_boundary",
+          "finding": "Moving internal-header inclusion before resident reference aliases changes declaration ordering; resident preprocessed exports/accessor tokens match, but full resident object/engine was not compiled.",
+          "required": "Retain scope boundary; separately gate resident compile/declaration correctness before repository integration."
+        }
+      ],
+      "partition": [
+        {
+          "group": "hybrid_state",
+          "unit": "COLI_V4_UNIT_BLOCK_HYBRID",
+          "original_missing_names": [
+            "coli_v4_hybrid_enabled",
+            "coli_v4_hot_split_on",
+            "coli_v4_gpu_resident_first",
+            "g_v4_hyb_cpu_n",
+            "g_v4_hyb_gpu_n",
+            "g_v4_hyb_upload_n"
+          ]
+        },
+        {
+          "group": "head_cache",
+          "unit": "COLI_V4_UNIT_HEAD_CACHE",
+          "original_missing_names": [
+            "coli_v4_head_cache_load"
+          ]
+        },
+        {
+          "group": "indexer_view",
+          "unit": "COLI_V4_UNIT_INDEXER",
+          "original_missing_names": [
+            "coli_v4_indexer_compressed_values"
+          ]
+        },
+        {
+          "group": "engine_view",
+          "unit": "COLI_V4_UNIT_RUNTIME",
+          "original_missing_names": [
+            "coli_v4_engine_config"
+          ]
+        }
+      ],
+      "head_cache_prediction": {
+        "exports": [
+          "coli_st_read_at_engine",
+          "coli_v4_head_cache_bytes",
+          "coli_v4_head_cache_data",
+          "coli_v4_head_cache_load",
+          "coli_v4_head_cache_probe"
+        ],
+        "project_dependencies": [
+          "coli_st_find",
+          "coli_st_tensor_shard",
+          "coli_st_read_at"
+        ],
+        "sealed_providers": {
+          "coli_st_find": [
+            "COLI_V4_UNIT_ST.o"
+          ],
+          "coli_st_tensor_shard": [
+            "COLI_V4_UNIT_ST.o"
+          ],
+          "coli_st_read_at": [
+            "COLI_V4_UNIT_ST.o"
+          ]
+        },
+        "predicted_export_collisions": [],
+        "is_measured_object_closure": false
+      },
+      "ranked_options": [
+        {
+          "rank": 1,
+          "choice": "Unchanged HEAD_CACHE object-only closure",
+          "rationale": "No source repair; one compile/nm can test predicted full provider coverage from retained ST, removes one original name if true. Lowest immediate dependency uncertainty/cost."
+        },
+        {
+          "rank": 2,
+          "choice": "engine-config accessor packaging",
+          "rationale": "Tiny body but new source edit/ownership/behavior proof needed; defer behind unchanged-unit discriminator."
+        },
+        {
+          "rank": 3,
+          "choice": "hybrid selector/counter shared unit",
+          "rationale": "Six names but static initialization/shared state and feature branches make a naive copied shim unsafe; separate process/branch tests needed."
+        },
+        {
+          "rank": 4,
+          "choice": "private indexer accessor layout",
+          "rationale": "Opaque type and snapshot aliases require deliberate internal ownership design; no type punning."
+        }
+      ],
+      "next_plan_status": "FROZEN_NOT_EXECUTED",
+      "next_limits": {
+        "compiler_jobs": 1,
+        "compile_commands": 1,
+        "compile_timeout_s": 30,
+        "nm_commands": 1,
+        "nm_timeout_s": 5,
+        "total_wall_s": 45,
+        "preprocess_commands": 0,
+        "links": 0,
+        "native_runs": 0,
+        "GPU_jobs": 0,
+        "full_regression_retries": 0,
+        "automatic_retries": 0
+      },
+      "native_commands": 0,
+      "integrated": false,
+      "G5": "HOLD"
     }
   }
 }

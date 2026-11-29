@@ -718,6 +718,37 @@ def main():
             "evidence": helper_summary_path.name,
             "finding": "Private helper nm exports exactly two project names/no project undefineds;12967 CPU checks and child fake-Make1/1/2/3 pass. Resident preprocessed ownership preserved. Original split-line-static checker HOLD retained; separate unused-stage continuation repeats no preprocessing. Private proposal only; nine names remain.",
             "G5": "HOLD"})
+    partition_path = OUT / "V4-remaining-partition.json"
+    if partition_path.exists():
+        partition = json.loads(partition_path.read_text())
+        head_plan = json.loads((OUT / "V4-head-cache-closure-plan.json").read_text())
+        registry["V4_remaining_review_partition"] = {
+            "id": partition["id"], "evidence": [partition_path.name, "V4-head-cache-closure-plan.json",
+                                              "V4_REVIEW_PARTITION.md"],
+            "review_disposition": partition["review_disposition"],
+            "review_findings": partition["review_findings"],
+            "partition": [{key: row[key] for key in ("group", "unit", "original_missing_names")}
+                          for row in partition["partition"]],
+            "head_cache_prediction": partition["head_cache_prediction"],
+            "ranked_options": partition["ranked_options"],
+            "next_plan_status": head_plan["status"], "next_limits": head_plan["limits"],
+            "native_commands": 0, "integrated": False, "G5": "HOLD"}
+        registry["evidence_cost"]["V4_review_partition"] = {
+            "wall_s": partition["wall_s"], "native_commands": 0, "GPU_jobs": 0}
+        registry["next_experiment"]["status"] = "HELPER_INTEGRATION_HELD_HEAD_CACHE_OBJECT_PLAN_FROZEN"
+        registry["next_experiment"]["minimum_test"] = (
+            "Execute frozen single unchanged HEAD_CACHE compile/nm closure test against sealed ST; no links or native runs. "
+            "Before helper integration, resolve fixture gate/reference-producer and shared scratch-target prerequisite findings plus resident compile boundary.")
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 15
+        cue["cascade"]["actual_results"].append(partition_path.name)
+        cue["cascade"]["next_actions"] = [registry["next_experiment"]["minimum_test"],
+            "Keep nine-name partition and predicted eight-name union distinct from measured full-link/model/regression coverage"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-020", "to": "Dory", "kind": "private_helper_review_and_nine_dependency_partition",
+            "evidence": partition_path.name,
+            "finding": "Helper proof retained but integration HOLD: reference fixture lacks normal Make gate; scratch consumer does not build newly shared helper. Nine names partition6 hybrid/1 head/1 indexer/1 engine. Unchanged HEAD_CACHE/ST object closure is lowest-cost next test, frozen one compile/nm only, not executed.",
+            "G5": "HOLD"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

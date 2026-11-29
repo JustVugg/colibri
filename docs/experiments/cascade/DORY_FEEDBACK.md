@@ -1,5 +1,29 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## CASCADE-FB-020: review holds integration; nine dependencies partitioned
+
+Private helper proof remains valid in its stated scope, not integration-ready:
+new fixture references an original-body oracle without normal Make producer/
+gate; rule-derived inventory does not auto-register arbitrary C files. Shared
+link list also feeds scratch target, whose child request lacks helper. No
+scratch/CUDA failure executed or inferred as measured. Resident codegen gap
+remains separate from observed preprocessed ownership.
+
+Nine original missing names partition exactly6 hybrid selectors/counters,
+1 head-cache load,1 opaque-indexer view,1 engine-config pointer. Source bodies,
+storage/guard risks and exact coverage retained. No static-state duplication,
+stubs, private-layout guesses or workload/backend changes proposed.
+
+Rank unchanged HEAD_CACHE unit first: all3 direct ST dependencies appear in
+the sealed ST symbol table,5 predicted exports collide with none retained.
+Freeze `CASCADE-V4-HEAD-CLOSURE-001`: one private unchanged compile+nm,45s cap,
+0 links/native/GPU/full-regression/retries. Not executed. Predicted8-name
+union after adding it is not a full link or correctness result.
+
+NO_CHANGE runtime and helper integration HOLD retained; no new native commands
+in this review. G3/model/Python/recipient gaps and G5 HOLD unchanged.
+See`V4_REVIEW_PARTITION.md`.
+
 ## CASCADE-FB-019: private real-accessor helper qualifies, nine names open
 
 Frozen unchanged-body split generated privately; production target list,

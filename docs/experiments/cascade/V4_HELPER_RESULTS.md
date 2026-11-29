@@ -72,3 +72,8 @@ actual-recipient API/tools/cancellation/default/rollback release.
 
 Raw/negative receipt, continuation plan/result, summary, private patch and
 `test_v4_helper_execution.py` retain the complete evidence boundary.
+
+Successor [review/partition](V4_REVIEW_PARTITION.md) holds integration on
+fixture/scratch-target wiring and resident-codegen gaps while retaining this
+private helper proof. It freezes an unchanged-unit HEAD_CACHE object test;
+it does not repeat this qualification or apply the patch.
