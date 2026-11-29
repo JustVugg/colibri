@@ -264,6 +264,8 @@ def main():
               "conditions": plan["environment"], "runs": [], "complete_pairs": [],
               "complete": False, "model_gain": None, "production_changed": False,
               "isolation": "one experimental engine at a time; desktop remains active, no exclusive physical-GPU claim"}
+    report["measurement_scope"] = "native SUBMIT/DATA/DONE serving, not HTTP/OpenCode agent latency"
+    report["runner_sha256"] = fingerprint(Path(__file__))
     destination = OUT / ("serving-" + args.phase + ".json")
     if destination.exists():
         raise RuntimeError("Refusing to overwrite prior model evidence; review explicitly before another campaign")
@@ -309,6 +311,9 @@ def main():
                 for name, temperature in (("greedy", 0.), ("sampled", .7)):
                     result = engine.ask(name, prompts[block], 32, temperature)
                     assert result["prompt_tokens"] + 32 <= 2048
+                    frozen = next(b["actual_native_tokens"] for b in plan["workload_blocks"] if b["id"] == block)
+                    if frozen is not None:
+                        assert result["prompt_tokens"] == frozen, "native prompt count drift"
                     assert result["diagnostic"] and result["diagnostic"]["radix"] == flag
                     assert result["diagnostic"]["rng_calls"] == (0 if temperature == 0 else result["diagnostic"]["calls"])
                     run["requests"].append(result)

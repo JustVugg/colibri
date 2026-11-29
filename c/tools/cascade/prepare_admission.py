@@ -130,6 +130,23 @@ def main():
             "decision": "One explicit mechanical launch correction under autonomous approval, not a performance rescue. Preserve initial ten useful starts and count one rejected setup separately.",
             "extra_starts_authorized_by_interpretation": 1}
         plan["cost_bounds"]["total_model_process_starts_max"] = 11
+        diagnostic_path = OUT / "serving-diagnostic.json"
+        if diagnostic_path.exists():
+            diagnostic = json.loads(diagnostic_path.read_text())
+            if diagnostic["complete"]:
+                plan["preflight_native_token_counts_frozen"] = True
+                for block in plan["workload_blocks"]:
+                    run = next(r for r in diagnostic["runs"] if r["block"] == block["id"])
+                    block["actual_native_tokens"] = run["requests"][-1]["prompt_tokens"]
+                    block["native_token_count_source"] = "serving-diagnostic.json"
+                plan["phase_B"]["updated_prior"] = {
+                    "observed_baseline_sampler_fractions": {
+                        r["block"]: r["requests"][-1]["sampler_fraction_request_wall"]
+                        for r in diagnostic["runs"]},
+                    "prediction": "Useful positive full-sort request gain plausible in both blocks, diluted more by long prefill; greedy should remain unchanged. Actual distribution-sort cost and ambient drift remain unknown.",
+                    "conditional_model": "1/(1-f+f/k), f is whole sampler fraction and k must be measured whole-sampler acceleration; sort-only gain cannot be applied to the whole f",
+                    "numeric_model_gain_prediction": None,
+                    "diagnostic_not_pooled_with_screen": True}
     (OUT / "serving-admission.json").write_text(json.dumps(plan, indent=2) + "\n")
     print(json.dumps({"id": plan["id"], "status": plan["status"],
                       "target": plan["target"], "blocks": plan["workload_blocks"],

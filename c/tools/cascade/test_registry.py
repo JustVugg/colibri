@@ -106,7 +106,11 @@ class RegistryTests(unittest.TestCase):
             data = prompts[block["prompt_key"]].encode()
             self.assertEqual(len(data), block["prompt_bytes"])
             self.assertEqual(hashlib.sha256(data).hexdigest(), block["prompt_utf8_sha256"])
-            self.assertIsNone(block["actual_native_tokens"])
+            if plan.get("preflight_native_token_counts_frozen"):
+                self.assertGreater(block["actual_native_tokens"], 0)
+                self.assertLessEqual(block["actual_native_tokens"] + 32, 2048)
+            else:
+                self.assertIsNone(block["actual_native_tokens"])
         catalog = json.loads((OUT / "local-model-candidates.json").read_text())
         self.assertGreaterEqual(len(catalog["candidates"]), 6)
         for model in catalog["candidates"]:

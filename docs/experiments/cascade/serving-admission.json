@@ -107,12 +107,13 @@
       "prompt_key": "short",
       "prompt_utf8_sha256": "a633db7c20aed0d2a2dea014a08a1a140cf0a1070498432c9acb51607896fe2b",
       "prompt_bytes": 184,
-      "actual_native_tokens": null,
+      "actual_native_tokens": 51,
       "token_gate": "Freeze ACCEPT token count in CPU/preflight; short < long and long + 32 <= 2048; do not silently truncate",
       "max_generated_tokens": 32,
       "temperature": 0.7,
       "top_p": 1.0,
-      "cache": "prefix off; fixed complete native layer/DeltaNet state; no skipped layers"
+      "cache": "prefix off; fixed complete native layer/DeltaNet state; no skipped layers",
+      "native_token_count_source": "serving-diagnostic.json"
     },
     {
       "id": "long",
@@ -120,12 +121,13 @@
       "prompt_key": "long",
       "prompt_utf8_sha256": "ce9823e5d4e9bca553d03ea4a381e47886f9dd2ac2fe2a4bd22dfdd3e5f47e38",
       "prompt_bytes": 4546,
-      "actual_native_tokens": null,
+      "actual_native_tokens": 1437,
       "token_gate": "Freeze ACCEPT token count in CPU/preflight; short < long and long + 32 <= 2048; do not silently truncate",
       "max_generated_tokens": 32,
       "temperature": 0.7,
       "top_p": 1.0,
-      "cache": "prefix off; fixed complete native layer/DeltaNet state; no skipped layers"
+      "cache": "prefix off; fixed complete native layer/DeltaNet state; no skipped layers",
+      "native_token_count_source": "serving-diagnostic.json"
     }
   ],
   "phase_A": {
@@ -163,7 +165,17 @@
     "checkpoint": "Atomically persist both arms and identities after every complete pair; preserve failed/incomplete runs, never count them as complete",
     "precision": "No logits, tensor, RNG or state change beyond equivalent sorting",
     "decision": "Require exact tokens/text/count/stop, matched contexts and positive useful effect per block with controls consistent with noise. No pooled history estimates. Clear loss/negligible benefit closes that workload; do not spend G3-G5 rescuing it.",
-    "augmentation": "No automatic extra pairs. Request one additional balanced pair only if noise/controls could change retention; no sweep"
+    "augmentation": "No automatic extra pairs. Request one additional balanced pair only if noise/controls could change retention; no sweep",
+    "updated_prior": {
+      "observed_baseline_sampler_fractions": {
+        "short": 0.6393628536662208,
+        "long": 0.5170138402560047
+      },
+      "prediction": "Useful positive full-sort request gain plausible in both blocks, diluted more by long prefill; greedy should remain unchanged. Actual distribution-sort cost and ambient drift remain unknown.",
+      "conditional_model": "1/(1-f+f/k), f is whole sampler fraction and k must be measured whole-sampler acceleration; sort-only gain cannot be applied to the whole f",
+      "numeric_model_gain_prediction": null,
+      "diagnostic_not_pooled_with_screen": true
+    }
   },
   "measurements": [
     "spawn-to-READY cold setup and first-request latency separately from warm ROI",
@@ -198,5 +210,6 @@
     "reason": "COLI_CUDA_CHAIN selects the route but native runtime also requires COLI_CUDA=1; initial warmup never reached chain and yielded no measured requests",
     "decision": "One explicit mechanical launch correction under autonomous approval, not a performance rescue. Preserve initial ten useful starts and count one rejected setup separately.",
     "extra_starts_authorized_by_interpretation": 1
-  }
+  },
+  "preflight_native_token_counts_frozen": true
 }
