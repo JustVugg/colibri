@@ -1,0 +1,127 @@
+{
+  "id": "CASCADE-V4-MATCHED-LINK-001",
+  "status": "FROZEN_CONDITIONAL_NOT_EXECUTED",
+  "analysis_sha256": "2977c37bb4d432436da7137f663afbc657e3637776fc6d48919e7279bb8be231",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "purpose": "Discriminate missing test-link provider closure in the exact Windows/LTO=0 block, not inference speed or G5 completion",
+  "alternatives": [
+    {
+      "choice": "NO_CHANGE",
+      "decision": "Retain negative; no cost, no qualification progress"
+    },
+    {
+      "choice": "add provider dependencies to private link only",
+      "decision": "Conditional smallest causal test; no repository repair yet"
+    },
+    {
+      "choice": "enable LTO/GC, disable backend or stub symbols",
+      "decision": "Rejected: changes code retention/semantics instead of qualifying provider wiring"
+    },
+    {
+      "choice": "full-regression retry",
+      "decision": "Rejected until matched link evidence"
+    }
+  ],
+  "private_isolation": "New approved-temp directory; copy sealed inputs/objects, never write into original failed cache, installed artifacts or Dory",
+  "configuration": "Original exact compiler/flags, LTO=0, no CUDA/Vulkan/Metal compilation, no extra defines except original per-unit selection",
+  "compiler": {
+    "path": "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+    "sha256": "7e7ed95e0333c76afa593cbb732a4f22c37a9420b091a66b0ebb27077bf3a9b4"
+  },
+  "original_link_command": [
+    "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+    "-D_FILE_OFFSET_BITS=64",
+    "-O3",
+    "-march=x86-64-v3",
+    "-fopenmp",
+    "-Wall",
+    "-Wextra",
+    "-Wno-unused-parameter",
+    "-Wno-misleading-indentation",
+    "-Wno-unused-function",
+    "-D_FILE_OFFSET_BITS=64",
+    "-fno-fast-math",
+    "-ffp-contract=off",
+    "-MMD",
+    "-MP",
+    "-DCOLI_V4_TEST_HOOKS",
+    "tests/test_deepseek_v4.c",
+    "COLI_V4_UNIT_ST.o",
+    "COLI_V4_UNIT_CONFIG.o",
+    "COLI_V4_UNIT_MATH.o",
+    "COLI_V4_UNIT_ROUTE_BF16.o",
+    "COLI_V4_UNIT_SPARSE_ATTENTION.o",
+    "COLI_V4_UNIT_RESOURCE_PLAN.o",
+    "COLI_V4_UNIT_PROMPT.o",
+    "COLI_V4_UNIT_KV_CACHE.o",
+    "COLI_V4_UNIT_ATTENTION_CACHE.o",
+    "COLI_V4_UNIT_LAYER.o",
+    "COLI_V4_UNIT_EXPERT_STORE_HOT_ROWS16_TEST.o",
+    "COLI_V4_UNIT_NATIVE_QUANT_BATCH_TEST.o",
+    "COLI_V4_UNIT_EXPERT_ROWS16.o",
+    "COLI_V4_UNIT_NATIVE_QUANT.o",
+    "COLI_V4_UNIT_NATIVE_QUANT_DUAL.o",
+    "COLI_V4_UNIT_NATIVE_QUANT_ROWS16.o",
+    "COLI_V4_UNIT_GPU.o",
+    "backend_loader_dsv4.o",
+    "-o",
+    "tests/test_deepseek_v4.exe",
+    "-pthread",
+    "-lm",
+    "-fopenmp",
+    "-static",
+    "-lpsapi"
+  ],
+  "provisional_additional_objects": [
+    "COLI_V4_UNIT_ATTENTION.o",
+    "COLI_V4_UNIT_ATTENTION_BATCH.o",
+    "COLI_V4_UNIT_BLOCK_HYBRID.o",
+    "COLI_V4_UNIT_COMPRESSOR.o",
+    "COLI_V4_UNIT_EXPERT_STORE_AUTO.o",
+    "COLI_V4_UNIT_HEAD_CACHE.o",
+    "COLI_V4_UNIT_INDEXER.o",
+    "COLI_V4_UNIT_LAYER_RESIDENT.o",
+    "COLI_V4_UNIT_RUNTIME.o",
+    "expert_store_registry.o"
+  ],
+  "source_admission": "HOLD for compiling the entire lexical frontier: inactive code, local/header identifiers and potential duplicate providers must first be pruned by exact-configuration preprocessing. This is a frozen staged test, not permission for a blind object sweep.",
+  "exact_closure_admission": [
+    "Verify analysis, original object, compiler and all native input seals before commands",
+    "Treat source frontier as over-approximation, including inactive branches and locals, never as an exact compile/link dependency list",
+    "Preprocess only frozen frontier units with exact original macros/flags, retain linemarkers/output hashes, resolve source ambiguities and prune inactive or duplicate variant providers before compilation; unresolved ambiguity is HOLD",
+    "Compile test source once with original link-command compile flags into one private object; use that identical object in both arms",
+    "Build only the preprocessor-admitted subset of the frozen missing-provider list with original compile flags and per-unit define; registry has no per-unit define",
+    "Run nm on all private objects; require every strong undefined project symbol supplied exactly once, no new or ambiguous project symbols and no duplicate strong definitions. Header-local/inactive lexical identifiers need not appear in actual nm tables",
+    "If actual closure needs anything outside frozen list, any compiler failure/timeout/drift/duplicate is HOLD; do not add units or retry",
+    "Record system-library unresolved names separately; only actual link success can qualify those"
+  ],
+  "matched_link_arms": [
+    {
+      "id": "A-original",
+      "inputs": "same private test object plus original sealed object list and original link flags",
+      "expected": "Nonzero exit with same eleven project undefined names, no unexpected project names"
+    },
+    {
+      "id": "B-provider-closure",
+      "inputs": "A plus exact nm-qualified frozen provider objects; only output pathname differs otherwise",
+      "expected": "Exit0, no timeout, owned job retired, valid x86-64 PE"
+    }
+  ],
+  "limits": {
+    "compiler_jobs": 1,
+    "max_compilations": 11,
+    "max_preprocessor_commands": 10,
+    "preprocess_total_s": 60,
+    "max_link_commands": 2,
+    "compile_per_command_s": 90,
+    "compile_total_s": 600,
+    "link_per_arm_s": 60,
+    "total_wall_s": 810,
+    "native_test_executions": 0,
+    "GPU_jobs": 0,
+    "automatic_retries": 0
+  },
+  "stop": "No full Make invocation, no runtime test, no source/Make repair, no model/server start. Any failed admission stops both links. Preserve all raw negatives and costs.",
+  "decision": "Only A matched failure plus B successful link supports a narrow test-dependency repair proposal; neither arm proves baseline default build, correctness, performance or G5.",
+  "G5": "HOLD; Python negatives, native execution and recipient API/tools/cancel/default/rollback remain open"
+}

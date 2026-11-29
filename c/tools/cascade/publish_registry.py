@@ -602,6 +602,36 @@ def main():
             "evidence": "C-continuation-build-failure-audit-v2.json",
             "finding": "V1 mislabelled three hybrid functions; corrected to BLOCK_HYBRID from actual guard lines. All11 names now mapped to five absent direct-provider units; not transitive closure or a validated repair.",
             "G5": "HOLD; no runtime/build/execution change"})
+    closure_path = OUT / "V4-symbol-closure-analysis.json"
+    if closure_path.exists():
+        closure = json.loads(closure_path.read_text())
+        link_plan = json.loads((OUT / "V4-matched-link-plan.json").read_text())
+        registry["V4_symbol_closure"] = {
+            "id": closure["id"], "evidence": [closure_path.name, "V4-matched-link-plan.json",
+                                           "V4_SYMBOL_CLOSURE.md"],
+            "objects_inspected": len(closure["object_rows"]),
+            "exact_existing_unresolved_project_symbols": closure["object_project_symbols_unresolved"],
+            "source_frontier": closure["source_frontier"],
+            "scope": closure["scope"], "plan_status": link_plan["status"],
+            "source_admission": link_plan["source_admission"],
+            "limits": link_plan["limits"], "new_compilations": 0, "new_links": 0,
+            "passed_credit": False, "G5": "HOLD"}
+        registry["evidence_cost"]["V4_symbol_closure"] = {
+            "wall_s": closure["wall_s"], "GPU_jobs": 0, "compilations": 0, "links": 0}
+        registry["next_experiment"]["status"] = "V4_LINK_PLAN_FROZEN_SOURCE_ADMISSION_HOLD"
+        registry["next_experiment"]["minimum_test"] = (
+            "Preprocess exact frozen V4 provider frontier to resolve layer export conflicts and inactive/header-local references. "
+            "Only a conflict-free admitted subset may reach bounded object compilation and exact nm closure, then two matched private link arms; no full retry or recipient release.")
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 11
+        cue["cascade"]["actual_results"].append(closure_path.name)
+        cue["cascade"]["next_actions"] = [registry["next_experiment"]["minimum_test"],
+            "NO_CHANGE for runtime/defaults; retain all prior negatives, partial G3 and recipient G5 HOLD"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-016", "to": "Dory", "kind": "V4_object_closure_and_conditional_link_plan",
+            "evidence": closure_path.name,
+            "finding": "18 cached object nm tables reproduce11 unresolved names. Transitive source frontier has10 provisional providers and3 potentially duplicated layer exports; not exact missing-object closure. Frozen conditional link test has no compilation/link execution credit.",
+            "G5": "HOLD"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

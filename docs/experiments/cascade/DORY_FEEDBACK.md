@@ -1,5 +1,27 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## CASCADE-FB-016: cached-object closure and conditional link plan
+
+Pinned `nm -g -P` reads18 original link objects in0.64s: their exact project
+undefined-minus-defined union matches all11 failed-link names. Conservative
+source transitivity reaches10 provisional providers, not just the five direct
+units. Source scan flags three layer exports potentially duplicated between
+LAYER_RESIDENT and retained LAYER;57 identifiers remain unmapped/header-local/
+inactive. This is not measured missing-object closure or a qualified fix.
+
+`V4-matched-link-plan.json` freezes a conditional private two-arm experiment:
+exact preprocessing resolves source conflicts first; admitted subset only,
+one shared compiled test object, exact nm closure/duplicate gate, then original
+versus added-provider link. No source repair, LTO/GC change, backend disabling,
+stubs or full-suite retry. Source admission HOLD; **zero compilations/links**.
+Caps10 preprocess/11 compile/2 link, one compiler,810s total, zero native/GPU
+execution/retries. Next cheapest probe is conflicting layer-provider
+preprocessing; surviving duplicates stop admission before compilation.
+
+All original negative receipts, G3 partial status, recipient audit disablement
+and G5 HOLD remain. Live donor interface/queue is sealed in the analysis;
+no Dory work or integration released. See`V4_SYMBOL_CLOSURE.md`.
+
 ## Correction: direct V4 source-provider map (CASCADE-FB-015)
 
 V1 audit at876b0941 manually mislabelled three hybrid functions as

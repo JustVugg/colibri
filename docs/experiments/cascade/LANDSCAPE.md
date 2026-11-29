@@ -69,3 +69,10 @@ contracts and nine routing/native checks), but original Python Make/Vulkan
 full-context negatives remain open. Recipient HTTP/tools/cancel/default/
 rollback admission stays disabled. No inference reprofiling or GPU job is
 released by these CPU qualification results.
+
+V4 cached-object union now confirms all11 missing project symbols from18
+sealed link objects. Conservative transitive source frontier reaches10
+provisional units and flags3 duplicate layer exports. Rank exact preprocessing
+of the conflicting provider ahead of compilation. Conditional two-arm
+link plan is frozen but source admission HOLD; no blind unit sweep or inferred
+missing-object closure. See`V4_SYMBOL_CLOSURE.md`.
