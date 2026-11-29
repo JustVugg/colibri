@@ -31,7 +31,23 @@ from prefix_serve_harness import ServeEngine, byte_level_vocab  # noqa: E402
 
 HERE = Path(__file__).resolve().parent.parent
 ENGINE = HERE / ("qwen36.exe" if sys.platform == "win32" else "qwen36")
-FIXTURE = Path(os.environ.get("QWEN36_TINY", HERE / "qwen36_tiny_c"))
+
+
+def fixture_path(env=None):
+    env = os.environ if env is None else env
+    return Path(env.get("QWEN36_PREFIX_STORE_TINY",
+                        env.get("QWEN36_TINY", HERE / "qwen36_tiny_c")))
+
+
+def require_store_vocab(fixture):
+    config = json.loads((fixture / "config.json").read_text(encoding="utf-8"))
+    vocab = config.get("text_config", config).get("vocab_size")
+    if vocab != 320:
+        raise ValueError(f"prefix-store fixture requires vocab_size=320, got {vocab}; "
+                         "set QWEN36_PREFIX_STORE_TINY to the 320-token fixture")
+
+
+FIXTURE = fixture_path()
 
 OPEN = b"<|im_start|>"
 SYSTEM = OPEN + b"system\n" + b"You are a careful agent. Read every file before you edit it, run the tests, " \
@@ -57,6 +73,7 @@ def chat(*turns):
 class Qwen36PrefixStoreTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        require_store_vocab(FIXTURE)  # tokenizer below declares IDs through319
         cls.dir = Path(tempfile.mkdtemp(prefix="q36ps_"))
         for f in FIXTURE.iterdir():
             if f.is_file() and f.name != "tokenizer.json":   # copies: a symlink needs a privilege on Windows
@@ -186,6 +203,27 @@ class Qwen36PrefixStoreTest(unittest.TestCase):
                 break
         log = e.close()
         self.assertEqual(log.count("prompt tokens from the store"), 0, "a read-out took a stored prefix")
+
+
+class PrefixStoreFixtureConfigurationTest(unittest.TestCase):
+    def test_dedicated_fixture_takes_precedence(self):
+        self.assertEqual(fixture_path({"QWEN36_TINY": "v128", "QWEN36_PREFIX_STORE_TINY": "v320"}),
+                         Path("v320"))
+        self.assertEqual(fixture_path({"QWEN36_TINY": "legacy"}), Path("legacy"))
+
+    def test_wrong_vocabulary_is_rejected_before_native_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            (fixture / "config.json").write_text('{"vocab_size":128}')
+            with self.assertRaisesRegex(ValueError, "requires vocab_size=320, got 128"):
+                require_store_vocab(fixture)
+
+    def test_expected_vocabulary_supports_text_config_wrapper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            for config in ({"vocab_size": 320}, {"text_config": {"vocab_size": 320}}):
+                (fixture / "config.json").write_text(json.dumps(config))
+                require_store_vocab(fixture)
 
 
 if __name__ == "__main__":
