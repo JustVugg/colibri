@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 16,
+        "version": 17,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1560,15 +1560,16 @@
             "V4-source-authority.json",
             "V4-helper-summary.json",
             "V4-remaining-partition.json",
-            "V4-head-cache-closure-results.json"
+            "V4-head-cache-closure-results.json",
+            "V4-engine-config-scope.json"
           ],
           "regression": "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
           "acceptance_status": "retained_default_off_bounded_G4_G5_pending",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Scope the null-safe engine-config accessor split with unchanged-body/ownership proof before another bounded test; track six hybrid-state names and opaque indexer separately, preserve new head object seals. Helper integration blockers and G5/recipient HOLD remain.",
-            "Object-symbol closure is not an actual link, head-cache I/O/lifecycle, native regression or model gain"
+            "Implement and qualify only frozen private unchanged engine-config accessor packaging: real header layout, baseline/candidate RUNTIME object ownership, one-symbol helper and CPU identity/non-mutation oracle. No Make integration or full link; six hybrid-state names and opaque indexer remain separate.",
+            "Eight observed unresolved names remain; seven-name remainder is conditional prediction only, not G5/model/default credit"
           ]
         }
       },
@@ -2142,6 +2143,14 @@
         "evidence": "V4-head-cache-closure-results.json",
         "finding": "One unchanged-source compile and one nm pass:5 project exports,3 project undefined names supplied by sealed ST, no export collisions. Recomputed union leaves8 original names;0 links/native runs/integration/full-regression retry. Prior negatives and helper wiring/codegen blockers remain.",
         "G5": "HOLD"
+      },
+      {
+        "id": "CASCADE-FB-022",
+        "to": "Dory",
+        "kind": "engine_config_accessor_scope_and_qualification_freeze",
+        "evidence": "V4-engine-config-scope.json",
+        "finding": "Real null-safe config pointer body and RUNTIME ownership pinned. Private unchanged-body/helper trial frozen with real owner objects and CPU pointer/non-mutation checks; headers/Make/layout unchanged. Not implemented/executed. Eight observed names remain, six hybrid plus opaque indexer separately tracked and seven-name remainder only conditional.",
+        "G5": "HOLD"
       }
     ],
     "coverage": {
@@ -2335,6 +2344,11 @@
         "compilations": 1,
         "nm_inspections": 1,
         "GPU_jobs": 0
+      },
+      "V4_engine_config_scope_freeze": {
+        "wall_s": 0.06542050000280142,
+        "native_commands": 0,
+        "GPU_jobs": 0
       }
     },
     "live_recheck": {
@@ -2358,8 +2372,8 @@
     },
     "next_experiment": {
       "id": "CASCADE-Q36-G5-PROPOSAL",
-      "status": "HEAD_CACHE_OBJECT_CLOSED_EIGHT_SYMBOLS_OPEN",
-      "minimum_test": "Scope the null-safe engine-config accessor split with unchanged-body/ownership proof before another bounded test; track six hybrid-state names and opaque indexer separately, preserve new head object seals. Helper integration blockers and G5/recipient HOLD remain.",
+      "status": "ENGINE_CONFIG_QUALIFICATION_FROZEN_EIGHT_OBSERVED_NAMES",
+      "minimum_test": "Implement and qualify only frozen private unchanged engine-config accessor packaging: real header layout, baseline/candidate RUNTIME object ownership, one-symbol helper and CPU identity/non-mutation oracle. No Make integration or full link; six hybrid-state names and opaque indexer remain separate.",
       "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
@@ -4061,6 +4075,63 @@
       "native_regression_execution_credit": 0,
       "links": 0,
       "native_runs": 0,
+      "integrated": false,
+      "G5": "HOLD"
+    },
+    "V4_engine_config_qualification_freeze": {
+      "id": "CASCADE-V4-ENGINE-CONFIG-QUALIFICATION-001",
+      "evidence": [
+        "V4-engine-config-scope.json",
+        "V4-engine-config-qualification-plan.json",
+        "V4_ENGINE_CONFIG_QUALIFICATION.md"
+      ],
+      "plan_status": "FROZEN_NOT_IMPLEMENTED_OR_EXECUTED",
+      "owner": "COLI_V4_UNIT_RUNTIME",
+      "original_accessor_sha256": "8741d9e910e889b12e6058a0e6113b1ab70c9e35aa440aea4480df9d197433cb",
+      "separate_open_groups": {
+        "hybrid_state": [
+          "coli_v4_gpu_resident_first",
+          "coli_v4_hot_split_on",
+          "coli_v4_hybrid_enabled",
+          "g_v4_hyb_cpu_n",
+          "g_v4_hyb_gpu_n",
+          "g_v4_hyb_upload_n"
+        ],
+        "opaque_indexer": [
+          "coli_v4_indexer_compressed_values"
+        ]
+      },
+      "predicted_original_symbol_union_if_helper_passes": [
+        "coli_v4_gpu_resident_first",
+        "coli_v4_hot_split_on",
+        "coli_v4_hybrid_enabled",
+        "coli_v4_indexer_compressed_values",
+        "g_v4_hyb_cpu_n",
+        "g_v4_hyb_gpu_n",
+        "g_v4_hyb_upload_n"
+      ],
+      "predictions_are_measured_results": false,
+      "limits": {
+        "compiler_jobs": 1,
+        "preprocess_commands": 3,
+        "preprocess_total_s": 30,
+        "compile_commands": 5,
+        "compile_total_s": 120,
+        "nm_commands": 3,
+        "nm_total_s": 15,
+        "links": 1,
+        "link_timeout_s": 15,
+        "native_helper_runs": 1,
+        "native_helper_timeout_s": 10,
+        "fixture_heap_cap_bytes": 67108864,
+        "total_wall_s": 180,
+        "full_links": 0,
+        "full_regression_retries": 0,
+        "GPU_jobs": 0,
+        "automatic_retries": 0
+      },
+      "native_commands": 0,
+      "native_source_changes": 0,
       "integrated": false,
       "G5": "HOLD"
     }

@@ -67,3 +67,7 @@ unchanged object over rebuilding it without an identity-specific reason.
 Partial G3, cross-model transfer, original Python negatives and disabled
 recipient API/tools/cancellation/default/rollback remain open. No promotion,
 installation, inferred speedup or convergence credit.
+
+Successor [engine-config scope/freeze](V4_ENGINE_CONFIG_QUALIFICATION.md)
+defines the next accessor-only qualification without executing it. Reuse this
+sealed HEAD_CACHE object; eight-name measured union remains the current result.

@@ -1,5 +1,26 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## CASCADE-FB-022: unchanged engine-config accessor trial frozen only
+
+Pin exact `return engine ? &engine->config : NULL;` body, real internal-header
+engine layout and RUNTIME export ownership. Private owner-or-helper region
+proposal only; no source/Make/header/unit-list edit or native command this step.
+No copied layout, stub, public inline/API replacement or configuration copy.
+
+Frozen qualification requires3 preprocessing outputs, original/candidate
+RUNTIME object definition-kind/undefined-set equality, one-strong-symbol helper
+with no undefineds, original-body reference and CPU pointer/non-mutation oracle.
+5 compilations/3nm/1 helper link+run, serial compiler,180s total cap;0 automatic
+retry/continuation/GPU/full links/full regression. Fixture stays in private
+qualification directory and Makefiles unchanged, avoiding prior integration
+fixture/shared-consumer gaps. Reuse qualified layer/head artifacts, no retest.
+
+Eight measured original names remain. Six hybrid cached-state/counter names
+and opaque indexer are explicitly separate; seven-name remainder is only
+conditional on future qualification success. Prior helper integration blockers,
+Python negatives, partialG3/model/recipient gaps and G5 HOLD unchanged.
+See`V4_ENGINE_CONFIG_QUALIFICATION.md`.
+
 ## CASCADE-FB-021: unchanged HEAD_CACHE object closes against sealed ST
 
 Frozen one-compile/one-nm test passes unchanged-source private copy.

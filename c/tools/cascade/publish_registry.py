@@ -780,6 +780,37 @@ def main():
             "evidence": head_result_path.name,
             "finding": "One unchanged-source compile and one nm pass:5 project exports,3 project undefined names supplied by sealed ST, no export collisions. Recomputed union leaves8 original names;0 links/native runs/integration/full-regression retry. Prior negatives and helper wiring/codegen blockers remain.",
             "G5": "HOLD"})
+    engine_scope_path = OUT / "V4-engine-config-scope.json"
+    if engine_scope_path.exists():
+        engine_scope = json.loads(engine_scope_path.read_text())
+        engine_plan = json.loads((OUT / "V4-engine-config-qualification-plan.json").read_text())
+        registry["V4_engine_config_qualification_freeze"] = {
+            "id": engine_plan["id"], "evidence": [engine_scope_path.name,
+                "V4-engine-config-qualification-plan.json", "V4_ENGINE_CONFIG_QUALIFICATION.md"],
+            "plan_status": engine_plan["status"], "owner": engine_scope["owner"],
+            "original_accessor_sha256": engine_scope["original_accessor"]["definition_sha256"],
+            "separate_open_groups": engine_scope["separate_open_groups"],
+            "predicted_original_symbol_union_if_helper_passes": engine_plan["predicted_original_symbol_union_if_helper_passes"],
+            "predictions_are_measured_results": False,
+            "limits": engine_plan["limits"], "native_commands": 0,
+            "native_source_changes": 0, "integrated": False, "G5": "HOLD"}
+        registry["evidence_cost"]["V4_engine_config_scope_freeze"] = {
+            "wall_s": engine_scope["wall_s"], "native_commands": 0, "GPU_jobs": 0}
+        registry["next_experiment"]["status"] = "ENGINE_CONFIG_QUALIFICATION_FROZEN_EIGHT_OBSERVED_NAMES"
+        registry["next_experiment"]["minimum_test"] = (
+            "Implement and qualify only frozen private unchanged engine-config accessor packaging: real header layout, "
+            "baseline/candidate RUNTIME object ownership, one-symbol helper and CPU identity/non-mutation oracle. "
+            "No Make integration or full link; six hybrid-state names and opaque indexer remain separate.")
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 17
+        cue["cascade"]["actual_results"].append(engine_scope_path.name)
+        cue["cascade"]["next_actions"] = [registry["next_experiment"]["minimum_test"],
+            "Eight observed unresolved names remain; seven-name remainder is conditional prediction only, not G5/model/default credit"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-022", "to": "Dory", "kind": "engine_config_accessor_scope_and_qualification_freeze",
+            "evidence": engine_scope_path.name,
+            "finding": "Real null-safe config pointer body and RUNTIME ownership pinned. Private unchanged-body/helper trial frozen with real owner objects and CPU pointer/non-mutation checks; headers/Make/layout unchanged. Not implemented/executed. Eight observed names remain, six hybrid plus opaque indexer separately tracked and seven-name remainder only conditional.",
+            "G5": "HOLD"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

@@ -115,3 +115,11 @@ I/O/regression proof. Preserve the new object instead of recompiling by habit.
 Next low-cost source design is the engine-config pointer accessor, with
 six hybrid state names and opaque indexer separately gated. Runtime/default
 NO_CHANGE, helper integration blockers and G5 HOLD remain.
+
+Engine-config accessor trial is now frozen, not executed: unchanged body,
+real header layout and production RUNTIME ownership, plus private one-symbol
+helper. Actual baseline/candidate RUNTIME object comparisons are required
+instead of inferring codegen from preprocessing. No Make/header/layout edits;
+private fixture never enters rule-derived inventory. Eight measured names
+remain; six hybrid and opaque indexer are separately gated, not combined
+replicates or assumed closed. See`V4_ENGINE_CONFIG_QUALIFICATION.md`.
