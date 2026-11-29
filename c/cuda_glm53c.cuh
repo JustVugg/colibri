@@ -243,12 +243,17 @@ static int cc_kda_rec(int KD, CcBuf *m, CcBuf *f, CcBuf *b, CcBuf *g, CcBuf *prm
     return launched(c, "kda rec");
 }
 /* ---- MLA (chain_mla.comp, chain_hgemv.comp's float rows) --------------------------------- */
+static int g_cc_mla16;   /* mla_lat16: the caches cc_mla_core reads in float16 */
 __device__ __forceinline__ float cg_warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += cc_shfl_xor(v, o);   /* cuda_chain.cu's: HIP has no __shfl_xor_sync */
     return v;
 }
-/* mode 0, the core: a block a (head, row), the softmax online over tiles of 64 positions */
-__global__ void __launch_bounds__(256) ccg_mla_core_k(const float *qa, const float *qr, const float *lc, const float *rc, const int *sel,
+/* mode 0, the core: a block a (head, row), the softmax online over tiles of 64 positions; LT the latent and rope
+ * caches' element (float16: mla_lat16, offsets in halves) */
+__device__ __forceinline__ float ccg_mla_ld(const float *p) { return *p; }
+__device__ __forceinline__ float ccg_mla_ld(const __half *p) { return __half2float(*p); }
+template <typename LT>
+__global__ void __launch_bounds__(256) ccg_mla_core_k(const float *qa, const float *qr, const LT *lc, const LT *rc, const int *sel,
                                                       float *ob, CcMlaCore p) {
     COLI_PDL_WAIT();
     __shared__ float qs[1024], qrs[128], sc[64], red[256];
@@ -279,8 +284,8 @@ __global__ void __launch_bounds__(256) ccg_mla_core_k(const float *qa, const flo
             float a = 0.f;
             if (t >= 0) {
                 const int lo = p.lat_off + t * p.lat_row, ro = p.rope_off + t * p.rope_row;
-                for (int i = lane; i < p.K; i += 32) a += qs[i] * lc[lo + i];
-                for (int i = lane; i < p.R; i += 32) a += qrs[i] * rc[ro + i];
+                for (int i = lane; i < p.K; i += 32) a += qs[i] * ccg_mla_ld(lc + lo + i);
+                for (int i = lane; i < p.R; i += 32) a += qrs[i] * ccg_mla_ld(rc + ro + i);
             }
             const float tot = cg_warp_sum(a);
             if (lane == 0) sc[j] = t >= 0 ? tot * p.scale : -3.0e38f;
@@ -311,7 +316,7 @@ __global__ void __launch_bounds__(256) ccg_mla_core_k(const float *qa, const flo
                 float a = acc[k] * corr;
                 for (int j = 0; j < cnt; j++) {
                     const int t = tp[j];
-                    if (t >= 0) a += sc[j] * lc[p.lat_off + t * p.lat_row + i];
+                    if (t >= 0) a += sc[j] * ccg_mla_ld(lc + p.lat_off + t * p.lat_row + i);
                 }
                 acc[k] = a;
             }
@@ -530,9 +535,23 @@ static int cc_mla_core(CcBuf *qabs, CcBuf *qr, CcBuf *lat, CcBuf *rope, CcBuf *s
         (p->R > 0 && (!rope || !qr)) || p->pos_base < 0 || p->kv_start < 0 || p->kv_start > p->pos_base || p->S > 65535) return 0;
     CcMlaCore b = *p;
     if (!sel) b.sel_row = 0;
-    coli_launch(ccg_mla_core_k, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(qabs), p->R > 0 ? fp(qr) : fp(qabs),
-                fp(lat), p->R > 0 ? fp(rope) : fp(lat), b.sel_row > 0 ? (const int *)fp(sel) : (const int *)nullptr, fpw(clat), b);
+    const int *sl = b.sel_row > 0 ? (const int *)fp(sel) : (const int *)nullptr;
+    if (g_cc_mla16) {   /* the caches in float16: offsets and rows in halves, two a word */
+        if ((p->K | p->R | p->lat_off | p->lat_row | p->rope_off | p->rope_row) & 1) return 0;
+        const __half *lh = (const __half *)fp(lat), *rh = p->R > 0 ? (const __half *)fp(rope) : lh;
+        coli_launch(ccg_mla_core_k<__half>, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(qabs), p->R > 0 ? fp(qr) : fp(qabs),
+                    lh, rh, sl, fpw(clat), b);
+    } else
+        coli_launch(ccg_mla_core_k<float>, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(qabs), p->R > 0 ? fp(qr) : fp(qabs),
+                    fp(lat), p->R > 0 ? fp(rope) : fp(lat), sl, fpw(clat), b);
     return launched(c, "mla core");
+}
+/* mla_lat16: the latent and rope caches mla_core reads in float16 for the calls after; returns the one before
+ * (on < 0: asks) */
+static int cc_mla_lat16_set(int on) {
+    const int was = g_cc_mla16;
+    if (on >= 0) g_cc_mla16 = on != 0;
+    return was;
 }
 static int cc_mla_rope(CcBuf *x, CcBuf *cs, CcBuf *y, const CcMlaRow *p) {
     CcCtx *c = live();

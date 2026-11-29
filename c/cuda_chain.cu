@@ -7079,6 +7079,8 @@ static const ColiCudaChainOps g_cc_ops = {
     CC_GRAPH_OPS,
     cc_relattn_pb, cc_ink2_kv_put,
     cc_relattn_kv16_set,
+    cc_sconv_rows, cc_ink2_dconv_rows, cc_relattn_rows, cc_ink2_kv_put_rows,
+    cc_mla_lat16_set,
     CC_STEP_OPS,
     cc_pick_rows_mb,
     cc_gr_read, cc_combine_apply,

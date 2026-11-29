@@ -33,6 +33,7 @@
 #define GLM53_CUCHAIN_H
 #include "coli_kv_plan.h"   /* COLI_KV_PLAN: the KV for the whole context at once */
 #include "cuda_chain.h"
+#include "kv16.h"           /* kv16_pack: the host's latent rows rounded into a float16 mirror */
 
 #define G53U_HOST 0
 #define G53U_DEV  1
@@ -49,6 +50,8 @@ typedef struct {
     CcBuf **kbt, **kbv;                       /* an MLA layer's k_b ([H*K x Q]) and v_b ([H*V x K]) as floats */
     CcBuf **lat, **ik, **ig, **pk, **win, **st;
     int *kv_valid, *pool_valid;
+    int lat16;                                /* the latent mirror in float16 (g53u_lat16_want) */
+    uint16_t *lat16_up; size_t lat16_cap;     /* a host row block rounded before its upload */
     CcBuf *xs, *xn, *col, *nrm, *br, *mix, *hp, *gs, *us, *hs, *ds, *qkv3, *cm, *kf, *kb, *kg, *klow, *ky;
     CcBuf *ikd, *iq, *ihw, *igd, *isc, *sel, *qa, *q, *kvs, *qabs, *clat, *ctx;
     CcBuf *h2d, *kvd, *xd, *routed;
@@ -62,6 +65,15 @@ typedef struct {
 static G53U *g_g53u;
 static int g_g53u_off;   /* declined for good */
 
+/* COLI_CUDA_KV16 (on): the MLA layers' latent mirror in float16 where the module takes it (mla_lat16); the host's
+ * cache stays float32, so the device's core reads each position's latent rounded to the nearest half. Half the
+ * latent's room. The index keys, pool gates and pooled keys stay float32. */
+static int g53u_lat16_env(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_KV16"); on = !(e && *e == '0'); }
+    return on;
+}
+static int g53u_lat16_want(const Cfg *c) { return g53u_lat16_env() && c->kv_lora % 2 == 0 && (!cc_ready() || cc_mla_lat16_ready()); }
 static int g53u_rows_env(void) {
     static int r = -1;
     if (r < 0) { const char *e = getenv("COLI_CUDA_G53_ROWS"); r = e && atoi(e) > 0 ? atoi(e) : G53U_ROWS; }
@@ -187,7 +199,7 @@ static size_t g53u_plan_bytes(const GModel *m, int ctx) {
         b += 2 * nm * H * D * 4 + (2 * D + 2 * (3 + nm)) * 4;
         if (c->is_full[i]) {
             b += (NH * K * c->qk_nope + NH * c->v_head * K) * 4 + ((size_t)c->q_lora + K + 2 * ID + (size_t)c->index_kpool * ID) * 4;
-            b += ((size_t)ctx * (K + 2 * ID) + ((size_t)ctx / c->index_kpool + 1) * ID) * 4;
+            b += (size_t)ctx * K * (g53u_lat16_want(c) ? 2 : 4) + ((size_t)ctx * 2 * ID + ((size_t)ctx / c->index_kpool + 1) * ID) * 4;
         } else b += (3 * P * c->conv_k * 2 + (size_t)c->kda_heads * c->kda_hd * c->kda_hd + c->kda_heads + P + c->kda_hd) * 4;
     }
     size_t row = 2 * H * D + 4 * D + nm + 2 * H + H * H + 3 * MI + 2 * D + H * D;   /* streams, mixes, the MLP, h2d, xd, routed */
@@ -360,13 +372,21 @@ static int g53u_mirror(G53U *ch, const GModel *m, int need, int limit) {
         ch->kv_valid[i] = ch->pool_valid[i] = 0;
     }
     ch->cap = 0;
+    const int h = g53u_lat16_want(c);
     for (int i = 0; i < L; i++) {
         if (!c->is_full[i]) continue;
-        if (!(ch->lat[i] = cc_buf((size_t)cap * c->kv_lora * sizeof(float), CC_DEV)) ||
+        if (!(ch->lat[i] = cc_buf((size_t)cap * c->kv_lora * (h ? 2 : sizeof(float)), CC_DEV)) ||
             !(ch->ik[i] = cc_buf((size_t)cap * ID * sizeof(float), CC_DEV)) || !(ch->ig[i] = cc_buf((size_t)cap * ID * sizeof(float), CC_DEV)) ||
             !(ch->pk[i] = cc_buf((size_t)(cap / pool + 1) * ID * sizeof(float), CC_DEV))) return 0;
     }
-    ch->cap = cap;
+    ch->cap = cap; ch->lat16 = h;
+    static int said = -1;
+    if (said != h) {
+        said = h;
+        fprintf(stderr, "[CUDA] glm53 chain: the MLA latent mirror in %s (%.1f MiB a layer at %d positions)%s\n", h ? "float16" : "float32",
+                (double)cap * c->kv_lora * (h ? 2 : 4) / 1048576.0, cap,
+                h ? "" : g53u_lat16_env() ? "; the module takes no float16 latent" : "; COLI_CUDA_KV16=0");
+    }
     return 1;
 }
 /* the uploads that make the device the owner's below `start` (into the open frame) */
@@ -387,7 +407,17 @@ static int g53u_push(G53U *ch, const GModel *m, const GSession *s, int start) {
         const int t0 = ch->kv_valid[i], n = start - t0;
         if (ch->pool_valid[i] > start / c->index_kpool) ch->pool_valid[i] = start / c->index_kpool;   /* rows from start change */
         if (n <= 0) continue;
-        ok = cc_write(ch->lat[i], (size_t)t0 * K, ls->latent + (size_t)t0 * K, (size_t)n * K * sizeof(float)) &&
+        if (ch->lat16) {   /* float16: the host's rows rounded as the device rounds its own */
+            const size_t e = (size_t)n * K;
+            if (ch->lat16_cap < e) {
+                uint16_t *nb = realloc(ch->lat16_up, e * sizeof *nb);
+                if (!nb) return 0;
+                ch->lat16_up = nb; ch->lat16_cap = e;
+            }
+            kv16_pack(ch->lat16_up, ls->latent + (size_t)t0 * K, (int64_t)e);
+            ok = cc_write(ch->lat[i], (size_t)t0 * K / 2, ch->lat16_up, e * 2);
+        } else ok = cc_write(ch->lat[i], (size_t)t0 * K, ls->latent + (size_t)t0 * K, (size_t)n * K * sizeof(float));
+        ok = ok &&
              cc_write(ch->ik[i], (size_t)t0 * ID, ls->ikeys + (size_t)t0 * ID, (size_t)n * ID * sizeof(float)) &&
              cc_write(ch->ig[i], (size_t)t0 * ID, ls->igates + (size_t)t0 * ID, (size_t)n * ID * sizeof(float));
         ch->kv_valid[i] = start;
@@ -510,6 +540,8 @@ static int g53u_mla(G53U *ch, const GModel *m, const GLayer *l, int i, int n, in
     const size_t ko = (size_t)i * ch->kvd_layer;
     CcNorm qn = {n, QL, 1, 0, QL, QL, 0, QL, QL, (int)ch->o_qn[i], 0, 0, c->eps, 1.f};
     CcNorm kn = {n, K, 1, 0, K, K, pb * K, K, K, (int)ch->o_kn[i], 0, 0, c->eps, 1.f};
+    CcNorm kn16 = {n, K, 1, 0, K, K, 0, K, K, (int)ch->o_kn[i], 0, 0, c->eps, 1.f};   /* float16: normalized in place first */
+    const CcRegion lr = {(size_t)pb * K, 0, (size_t)n * K};
     CcMlaRow ln = {n, 1, 0, ID, 0, 0, ID, 0, pb * ID, ID, 0, 0, 0, (int)ch->o_ikw[i], (int)ch->o_ikb[i], l->ik_nb != NULL, 1e-5f};
     const int done = (pb + n) / pool, p0 = ch->pool_valid[i];
     CcDsaPool kp = {done > p0 ? done - p0 : 0, pool, p0, ID, 0, ID, (int)ch->o_ape[i], 0, 0, ID};
@@ -521,8 +553,10 @@ static int g53u_mla(G53U *ch, const GModel *m, const GLayer *l, int i, int n, in
     const int ok =
         cc_matmul(g53u_tensor(&l->qa), ch->nrm, 0, ch->qa, 0, n) && cc_norm(ch->qa, ch->prm, ch->qa, &qn) &&
         cc_matmul(g53u_tensor(&l->qb), ch->qa, 0, ch->q, 0, n) &&
-        cc_matmul(g53u_tensor(&l->kva), ch->nrm, 0, ch->kvs, 0, n) && cc_norm(ch->kvs, ch->prm, ch->lat[i], &kn) &&
-        cc_copy(ch->kvd, ko, ch->lat[i], (size_t)pb * K, (size_t)n * K) &&
+        cc_matmul(g53u_tensor(&l->kva), ch->nrm, 0, ch->kvs, 0, n) &&
+        (ch->lat16 ? cc_norm(ch->kvs, ch->prm, ch->kvs, &kn16) && cc_copy_regions_h(ch->lat[i], ch->kvs, &lr, 1) &&
+                     cc_copy(ch->kvd, ko, ch->kvs, 0, (size_t)n * K)
+                   : cc_norm(ch->kvs, ch->prm, ch->lat[i], &kn) && cc_copy(ch->kvd, ko, ch->lat[i], (size_t)pb * K, (size_t)n * K)) &&
         cc_matmul(g53u_tensor(&l->iwq), ch->qa, 0, ch->iq, 0, n) &&
         cc_matmul(g53u_tensor(&l->iwk), ch->nrm, 0, ch->ikd, 0, n) &&
         cc_mla_lnorm(ch->ikd, ch->prm, ch->ik[i], &ln) &&
@@ -534,7 +568,7 @@ static int g53u_mla(G53U *ch, const GModel *m, const GLayer *l, int i, int n, in
         cc_dsa_pool_keys(ch->ik[i], ch->ig[i], ch->prm, ch->pk[i], &kp) &&
         cc_dsa_pool_select(ch->iq, ch->ihw, ch->pk[i], ch->isc, ch->sel, &sp) &&
         cc_mla_hgemv(ch->kbt[i], ch->q, ch->qabs, NULL, &qa) &&
-        cc_mla_core(ch->qabs, NULL, ch->lat[i], NULL, ch->sel, ch->clat, &cp) &&
+        (cc_mla_lat16(ch->lat16) >= 0) && cc_mla_core(ch->qabs, NULL, ch->lat[i], NULL, ch->sel, ch->clat, &cp) &&
         cc_mla_hgemv(ch->kbv[i], ch->clat, ch->ctx, NULL, &va) &&
         cc_matmul(g53u_tensor(&l->o), ch->ctx, 0, ch->br, 0, n);
     if (ok && done > ch->pool_valid[i]) ch->pool_valid[i] = done;
