@@ -122,9 +122,9 @@ def loaded_modules(proc):
 
 
 class Engine:
-    def __init__(self, exe, env):
+    def __init__(self, exe, env, timeout_s=240):
         self.begin = time.perf_counter()
-        self.deadline = self.begin + 240
+        self.deadline = self.begin + timeout_s
         self.events = queue.Queue()
         self.diagnostics = {}
         self.logs = []
