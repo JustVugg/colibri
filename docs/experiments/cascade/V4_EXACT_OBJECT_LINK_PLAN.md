@@ -68,3 +68,7 @@ worktree135861 bytes/hash `e0dd7442690bf939489b9c898d1d1e8ea4a62953afdc9ef7e6f4d
 to check the recorded original source seal, not the worktree representation.
 The frozen plan is unchanged and still requires exact original bytes:
 this does not permit normalized-byte admission in the future executor.
+
+Successor [matched private link results](V4_EXACT_OBJECT_LINK_RESULTS.md)
+executes this frozen plan once. The plan's original status/predictions remain
+unchanged; measured outcomes are recorded in separate result/summary receipts.

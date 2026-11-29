@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 24,
+        "version": 25,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1569,15 +1569,16 @@
             "V4-indexer-closure-results.json",
             "V4-indexer-closure-evaluation.json",
             "V4-indexer-continuation-summary.json",
-            "V4-exact-object-link-plan.json"
+            "V4-exact-object-link-plan.json",
+            "V4-exact-object-link-summary.json"
           ],
           "regression": "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
           "acceptance_status": "retained_default_off_bounded_G4_G5_pending",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Execute frozen exact-object matched private links: one shared test compile/nm, A original18 exact eleven-name failure then B plus six sealed providers. No provider rebuild/native execution/full regression; any drift or mismatch stops.",
-            "Actual link success remains predicted; empty object union is not runtime/integration/G5 qualification"
+            "Inspect the linked test harness side effects/fixture prerequisites and freeze one bounded private executable test only if supported; no runtime command released here. Parent integration and all earlier wiring/codegen/Python/G3/recipient gaps remain.",
+            "Matched link PASS only; native inventory execution0 and integration/runtime/G3/model/recipient G5 remain unqualified"
           ]
         }
       },
@@ -2215,6 +2216,14 @@
         "evidence": "V4-exact-object-link-plan.json",
         "finding": "Freeze only:616 inputs and24 sealed objects checked; one unchanged common test compile/nm, A original18 expected11 missing names gates B plus6 existing providers.125s total;0 provider rebuild/preprocess/native/GPU/full regression/retries. No native command or actual link result this freeze; all negative receipts retained.",
         "G5": "HOLD"
+      },
+      {
+        "id": "CASCADE-FB-030",
+        "to": "Dory",
+        "kind": "private_matched_actual_link_pass",
+        "evidence": "V4-exact-object-link-summary.json",
+        "finding": "One shared test compile/nm, A exact11-name failure exits1 then B plus6 sealed providers exits0/valid AMD64 PE.4.447s executor,0 provider rebuild/native/GPU/full regression/integration. All24 objects/616 inputs/frozen evidence unchanged; original negatives retained. Actual private link only, not runtime/G5.",
+        "G5": "HOLD"
       }
     ],
     "coverage": {
@@ -2461,6 +2470,16 @@
         "wall_s": 0.4620373999932781,
         "native_commands": 0,
         "GPU_jobs": 0
+      },
+      "V4_exact_object_matched_links": {
+        "executor_wall_s": 4.447427100007189,
+        "test_compilations": 1,
+        "nm_commands": 1,
+        "links": 2,
+        "provider_rebuilds": 0,
+        "native_runs": 0,
+        "GPU_jobs": 0,
+        "cost_scope": "Executor wall including identity/copy checks; nested command durations not additive; excludes development/calendar time, no inference gain measured"
       }
     },
     "live_recheck": {
@@ -2484,8 +2503,8 @@
     },
     "next_experiment": {
       "id": "CASCADE-Q36-G5-PROPOSAL",
-      "status": "EXACT_OBJECT_MATCHED_LINK_PLAN_FROZEN_NOT_EXECUTED",
-      "minimum_test": "Execute frozen exact-object matched private links: one shared test compile/nm, A original18 exact eleven-name failure then B plus six sealed providers. No provider rebuild/native execution/full regression; any drift or mismatch stops.",
+      "status": "PRIVATE_MATCHED_LINK_PASS_RUNTIME_UNQUALIFIED",
+      "minimum_test": "Inspect the linked test harness side effects/fixture prerequisites and freeze one bounded private executable test only if supported; no runtime command released here. Parent integration and all earlier wiring/codegen/Python/G3/recipient gaps remain.",
       "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
@@ -4916,6 +4935,89 @@
       "integrated": false,
       "old_negative_waived": false,
       "G5": "HOLD"
+    },
+    "V4_exact_object_matched_link_results": {
+      "id": "CASCADE-V4-EXACT-LINK-SUMMARY-001",
+      "result_sha256": "37babaadc1cd26d7b646802f25adff748f745a244b7bd58f8ed080254562fa62",
+      "plan_sha256": "ef615107873483141afb17e72fe415631e8a187ec18ce824867e632bdad7f1f2",
+      "driver_sha256": "d8f89ecc6b8ef1ab0d372c3894ff52d1f5fc988bf2e655d5eb8e73661ceaff0e",
+      "decision": "MATCHED_PRIVATE_LINK_CLOSURE_PASS; no native execution/integration/regression/G5",
+      "A_exit_code": 1,
+      "A_project_undefined": [
+        "coli_v4_engine_config",
+        "coli_v4_gpu_resident_first",
+        "coli_v4_head_cache_load",
+        "coli_v4_hot_split_on",
+        "coli_v4_hybrid_enabled",
+        "coli_v4_indexer_compressed_values",
+        "coli_v4_layer_gpu",
+        "coli_v4_layer_gpu_set",
+        "g_v4_hyb_cpu_n",
+        "g_v4_hyb_gpu_n",
+        "g_v4_hyb_upload_n"
+      ],
+      "B_exit_code": 0,
+      "B_valid_x86_64_PE": true,
+      "B_executable_sha256": "f328ee3b4ecd98420bb8f30ce2537614ebc7bb04d3ff3a1f5927f43ba3ae9467",
+      "test_object_sha256": "524ef4ea8102d226283f121aa7039a969d974563c0beb554a6eb3f1427a0c2e5",
+      "test_depfile_sha256": "96d1d6f43eb13a1bd2626c0e64e3f8d0bf5102fe69834ee3e766dff63e62b4ae",
+      "same_test_object_both_arms": true,
+      "all24_original_provider_objects_unchanged": true,
+      "all616_original_inputs_unchanged": true,
+      "all_frozen_evidence_and_tools_unchanged": true,
+      "strong_symbol_collisions": [],
+      "test_compilations": 1,
+      "nm_commands": 1,
+      "link_commands": 2,
+      "provider_rebuilds": 0,
+      "native_runs": 0,
+      "GPU_jobs": 0,
+      "full_regression_retries": 0,
+      "automatic_retries": 0,
+      "executor_wall_s": 4.447427100007189,
+      "cost_scope": "Executor wall including identity/copy checks; nested command durations not additive; excludes development/calendar time, no inference gain measured",
+      "command_results": [
+        {
+          "label": "compile-test",
+          "exit_code": 0,
+          "timed_out": false,
+          "owned_job_closed": true,
+          "wall_s": 1.285573300003307
+        },
+        {
+          "label": "nm-test",
+          "exit_code": 0,
+          "timed_out": false,
+          "owned_job_closed": true,
+          "wall_s": 0.03185789998678956
+        },
+        {
+          "label": "A-original",
+          "exit_code": 1,
+          "timed_out": false,
+          "owned_job_closed": true,
+          "wall_s": 0.10691020000376739
+        },
+        {
+          "label": "B-provider",
+          "exit_code": 0,
+          "timed_out": false,
+          "owned_job_closed": true,
+          "wall_s": 0.10067220000200905
+        }
+      ],
+      "scope": "Actual private test-link closure under captured Windows CPU LTO=0 flags only. Not repository-native wiring, runtime/numerical/cache/snapshot ABI or model transfer proof.",
+      "old_negatives_unchanged": true,
+      "old_negative_waived": false,
+      "integrated": false,
+      "native_regression_inventory_execution_credit": 0,
+      "G5": "HOLD",
+      "next": "Inspect the linked test harness side effects/fixture prerequisites and freeze one bounded private executable test only if supported; no runtime command released here. Parent integration and all earlier wiring/codegen/Python/G3/recipient gaps remain.",
+      "evidence": [
+        "V4-exact-object-link-results.json",
+        "V4-exact-object-link-summary.json",
+        "V4_EXACT_OBJECT_LINK_RESULTS.md"
+      ]
     }
   }
 }

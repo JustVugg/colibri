@@ -1,5 +1,25 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## CASCADE-FB-030: exact matched private actual link PASS
+
+Frozen125s test executes once in4.447s total executor, one shared unchanged
+test compile/nm, A-original18 exits1 with exact11 missing project names/no
+timeout, then B adds only6 sealed providers and exits0/valid AMD64 PE.
+Same test object/flags/libraries/environment, different output path. No provider
+rebuild/nm replay, native run, GPU, full-regression retry or integration.
+
+Strong COFF definitions checked separately from COMDAT. Fresh test object adds
+no uncovered project names/collision. Independent saved-output summary verifies
+all24 objects/616 inputs/logs/PE/shared object/depfile/frozen evidence/tools
+unchanged; old negative receipts remain byte-identical. Actual static library/
+CRT resolution now qualified only for this exact private test link.
+
+No runtime/numerical/cache/snapshot ABI, model gain or G5 claim; native inventory
+execution credit0. Next inspect harness side effects/fixtures then freeze one
+bounded private executable test only if supported; no runtime release here.
+All helper integration/codegen/Python/G3/model/recipient gaps retained.
+See`V4_EXACT_OBJECT_LINK_RESULTS.md`.
+
 ## CASCADE-FB-029: exact-object matched private links frozen only
 
 Replace broad old frontier with sealed18 original+6 qualified providers.

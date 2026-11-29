@@ -176,3 +176,11 @@ original+6 provider objects sealed, one shared test source compile/nm and at
 most2 links/125s. A exact expected11-name failure gates B; no provider rebuild,
 native run or full-regression. Both actual link outcomes still predictions.
 Original negatives, integration blockers and G5 HOLD retained.
+
+Exact matched links now measured: A original18 reproduces exact11-name failure,
+B adds6 sealed providers and links AMD64 PE successfully, same shared test
+object.4.447s executor, no provider rebuild or native execution. This narrows
+actual private static-link uncertainty, not runtime/numerics/snapshot ABI or
+repository integration. Next inspect runtime side effects/fixture prerequisites
+before freezing bounded private execution; no runtime command released yet.
+Prior negatives and all remaining G5 gaps preserved.

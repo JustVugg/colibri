@@ -1034,6 +1034,32 @@ def main():
             "evidence": exact_link_path.name,
             "finding": "Freeze only:616 inputs and24 sealed objects checked; one unchanged common test compile/nm, A original18 expected11 missing names gates B plus6 existing providers.125s total;0 provider rebuild/preprocess/native/GPU/full regression/retries. No native command or actual link result this freeze; all negative receipts retained.",
             "G5": "HOLD"})
+    exact_link_summary_path = OUT / "V4-exact-object-link-summary.json"
+    if exact_link_summary_path.exists():
+        exact_link_summary = json.loads(exact_link_summary_path.read_text())
+        assert exact_link_summary["A_exit_code"] == 1 and exact_link_summary["B_exit_code"] == 0
+        assert exact_link_summary["old_negatives_unchanged"]
+        registry["V4_exact_object_matched_link_results"] = {
+            **exact_link_summary,
+            "evidence": ["V4-exact-object-link-results.json", exact_link_summary_path.name,
+                         "V4_EXACT_OBJECT_LINK_RESULTS.md"]}
+        registry["evidence_cost"]["V4_exact_object_matched_links"] = {
+            "executor_wall_s": exact_link_summary["executor_wall_s"],
+            "test_compilations": 1, "nm_commands": 1, "links": 2,
+            "provider_rebuilds": 0, "native_runs": 0, "GPU_jobs": 0,
+            "cost_scope": exact_link_summary["cost_scope"]}
+        registry["next_experiment"]["status"] = "PRIVATE_MATCHED_LINK_PASS_RUNTIME_UNQUALIFIED"
+        registry["next_experiment"]["minimum_test"] = exact_link_summary["next"]
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 25
+        cue["cascade"]["actual_results"].append(exact_link_summary_path.name)
+        cue["cascade"]["next_actions"] = [exact_link_summary["next"],
+            "Matched link PASS only; native inventory execution0 and integration/runtime/G3/model/recipient G5 remain unqualified"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-030", "to": "Dory", "kind": "private_matched_actual_link_pass",
+            "evidence": exact_link_summary_path.name,
+            "finding": "One shared test compile/nm, A exact11-name failure exits1 then B plus6 sealed providers exits0/valid AMD64 PE.4.447s executor,0 provider rebuild/native/GPU/full regression/integration. All24 objects/616 inputs/frozen evidence unchanged; original negatives retained. Actual private link only, not runtime/G5.",
+            "G5": "HOLD"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)
