@@ -48,7 +48,7 @@ def classify_skip(reason):
     return "unresolved_skip"
 
 
-def setup():
+def setup(plan):
     generated = json.loads((OUT / "qwen-fixture-build-v3.json").read_text())
     host = json.loads((OUT / "qwen-mandatory-results.json").read_text())
     assert generated["complete"]
@@ -86,21 +86,30 @@ def setup():
             "CC=" + str(cc).replace("\\", "/"), "PYTHON=" + sys.executable.replace("\\", "/"),
             "SHELL=" + str(SHELL).replace("\\", "/"), "ARCH=x86-64-v3", "LTO=0",
             "EXTRA_CFLAGS=-D_FILE_OFFSET_BITS=64 -fno-fast-math -ffp-contract=off"]
+    if plan.get("Make_OS"):
+        assert os.name == "nt" and plan["Make_OS"] == "Windows_NT"
+        make.append("OS=Windows_NT")
     return private, c, env, make, commit
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--plan", type=Path, default=OUT / "full-regression-plan.json")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--admission", type=Path, default=OUT / "full-regression-preflight.json")
     args = parser.parse_args()
-    target = OUT / ("full-regression-preflight.json" if args.preflight else "full-regression-results.json")
+    target = args.output or OUT / ("full-regression-preflight.json" if args.preflight else "full-regression-results.json")
     assert not target.exists(), "No implicit retry or overwrite"
     if not args.preflight:
-        admission = json.loads((OUT / "full-regression-preflight.json").read_text())
+        admission = json.loads(args.admission.read_text())
         assert admission["complete"], "Make preflight required before compilation"
-    plan_path = OUT / "full-regression-plan.json"
+    plan_path = args.plan
     plan = json.loads(plan_path.read_text())
-    private, c, env, make, commit = setup()
+    if plan.get("extends"):
+        parent = json.loads((OUT / plan["extends"]).read_text())
+        plan = dict(parent, **plan)
+    private, c, env, make, commit = setup(plan)
     began = time.perf_counter()
     report = {"experiment": plan["id"], "preflight": args.preflight,
               "source_commit": commit, "plan_sha256": digest(plan_path),
