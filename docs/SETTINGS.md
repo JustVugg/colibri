@@ -107,6 +107,16 @@ The run configuration, state and logs live in `COLI_SETUP_HOME` (default
 catalog entries (a mirror or a private repository); `HF_ENDPOINT` and
 `HF_TOKEN` are honoured by the downloads.
 
+`COLI_HF_XET=1` (opt-in) downloads each file through `huggingface_hub`, with
+Xet where `hf_xet` is installed (`pip install huggingface_hub hf_xet`): about
+96 MB/s against 17 to 38 MB/s for the built-in downloader on one measured host
+(#3179). colibri checks every file's size and hash after it, as for its own
+downloads. The setup log says which downloader runs, and the rate of each file
+of 64 MiB or more. The built-in downloader stays the default (no package
+needed, a `.part` file resumes) and takes over when the library is missing,
+fails on a file, or is `huggingface_hub` 2.5.0, which broke downloads on the
+reporter's host. Not used with `--via-windows`.
+
 **`convert`**
 
 | Flag | Default | Meaning |

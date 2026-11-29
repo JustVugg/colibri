@@ -494,6 +494,64 @@ def bytes_present(model_dir, files, extra_dirs=()):
     return total
 
 
+# COLI_HF_XET=1 (#3179): each file through huggingface_hub's own download (Xet where hf_xet is installed: about
+# 96 MB/s against 17 to 38 for the built-in one on the report's host), the same size and hash checks after it.
+# Off by default: the built-in downloader needs no package and resumes a .part file. A failure, a library that
+# does not import or a version known to break downloads goes back to the built-in one, and says so.
+XET_BAD_VERSIONS = {"2.5.0"}   # an httpx decoder TypeError on the report's VM (#3179)
+
+
+def xet_wanted():
+    return os.environ.get("COLI_HF_XET", "").strip().lower() in ("1", "yes", "on", "true")
+
+
+def _say(notify, text):
+    if notify:
+        notify(text)
+
+
+def xet_hub(notify=None):
+    """huggingface_hub when COLI_HF_XET asks for it and it can be used, else None (each case said)"""
+    if not xet_wanted():
+        return None
+    try:
+        import huggingface_hub as hub
+    except Exception as error:   # noqa: BLE001 - any import failure means the built-in path
+        _say(notify, f"COLI_HF_XET: huggingface_hub does not import ({error}); the built-in downloader")
+        return None
+    version = getattr(hub, "__version__", "?")
+    if version in XET_BAD_VERSIONS:
+        _say(notify, f"COLI_HF_XET: huggingface_hub {version} breaks downloads on some hosts (#3179); "
+                     "the built-in downloader (install another version to use it)")
+        return None
+    try:
+        import hf_xet  # noqa: F401
+        xet = True
+    except Exception:   # noqa: BLE001
+        xet = False
+    _say(notify, f"downloader: huggingface_hub {version}, " + ("Xet" if xet else "no hf_xet installed: its plain HTTP"))
+    return hub
+
+
+def download_file_hub(hub, repo, revision, model_dir, spec, *, token=None, progress=None, verify=True, notify=None):
+    """spec's file into model_dir by huggingface_hub (COLI_HF_XET); the rate said for a file of 64 MiB or more"""
+    dest = safe_join(model_dir, spec["path"])
+    size = int(spec["size"])
+    started = time.time()
+    got = hub.hf_hub_download(repo_id=repo, filename=spec["path"], revision=revision,
+                              local_dir=model_dir, token=token or None)
+    if os.path.abspath(got) != os.path.abspath(dest):
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copyfile(got, dest)
+    if os.path.getsize(dest) != size or (verify and not verify_file(dest, spec)):
+        raise DownloadError(f"{spec['path']}: huggingface_hub's file does not match the listing's size or hash")
+    seconds = max(time.time() - started, 1e-6)
+    if size >= (64 << 20):
+        _say(notify, f"{spec['path']}: {size / 1e9:.2f} GB in {seconds:.0f} s, {human_rate(size / seconds)} (huggingface_hub)")
+    if progress:
+        progress(size, size, size)
+
+
 def download_repo(repo, revision, model_dir, files, *, token=None, progress=None,
                   base=None, opener=None, curl=None, retries=5, verify=True, extra_dirs=(),
                   notify=None):
@@ -512,6 +570,7 @@ def download_repo(repo, revision, model_dir, files, *, token=None, progress=None
     total = sum(int(s["size"]) for s in files)
     done_before = 0
     session_before = 0
+    hub = None if curl else xet_hub(notify)   # COLI_HF_XET (#3179); Windows' curl.exe stays the WSL transport
     for spec in files:
         dest = safe_join(model_dir, spec["path"])
         size = int(spec["size"])
@@ -544,6 +603,20 @@ def download_repo(repo, revision, model_dir, files, *, token=None, progress=None
             on_bytes(size, size, 0)
             continue
         url = file_url(repo, revision, spec["path"], base)
+        if hub is not None and not located:   # a whole file goes the built-in way: checked, not fetched again
+            try:
+                download_file_hub(hub, repo, revision, model_dir, spec, token=token, progress=on_bytes,
+                                  verify=verify, notify=notify)
+                session_before += size if reported["fresh"] is None else reported["fresh"]
+                done_before += size
+                on_bytes(size, size, size)
+                continue
+            except Exception as error:   # noqa: BLE001 - its errors are many; the built-in path is the answer to all
+                _say(notify, f"COLI_HF_XET: {spec['path']} failed through huggingface_hub ({error}); "
+                             "the built-in downloader from here on")
+                hub = None
+                if os.path.exists(dest) and not verify_file(dest, spec):
+                    os.remove(dest)   # what it left is not the file: the built-in path starts it again
         if curl:
             download_file_windows(url, dest, spec, curl, token=token, progress=on_bytes, verify=verify)
         else:
