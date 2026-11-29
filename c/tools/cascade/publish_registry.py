@@ -508,6 +508,29 @@ def main():
             "evidence": "full-regression-summary.json",
             "finding": "Fresh configured native/Python inventory and per-test skip/negative ledger retained; no admission/completion/skip is passed gain or promotion",
             "G5": full["G5"]})
+        repair_path = OUT / "dependency-repair-results.json"
+        if repair_path.exists():
+            repair = json.loads(repair_path.read_text())
+            registry["sampler_Make_dependency_repair"] = {
+                "id": repair["experiment"], "source_commit": repair["source_commit"],
+                "complete": repair["complete"], "dependency_checks": repair["dependency_checks"],
+                "evidence": ["dependency-repair-plan.json", "dependency-repair-results.json"],
+                "old_full_suite_failure_waived": False, "G5": "HOLD"}
+            registry["evidence_cost"]["sampler_Make_dependency_repair"] = {"wall_s": repair["wall_s"], "GPU_jobs": 0}
+        cache_path = OUT / "full-regression-cache-inventory.json"
+        if cache_path.exists():
+            cache = json.loads(cache_path.read_text())
+            registry["configured_C_cache"] = {
+                "evidence": cache_path.name, "available_entries": cache["available_entries"],
+                "configured_entries": cache["configured_entries"], "scope": cache["scope"],
+                "passed_credit": False, "reuse_gate": cache["reuse_gate"]}
+        registry["next_experiment"]["minimum_test"] = "Pin a vocabulary-appropriate prefix-store fixture and discriminate remaining OLMOE/Make/Vulkan inspection failures. Separately freeze any identity-verified C-cache continuation; do not rebuild completed artifacts or repeat the full suite blindly. Actual-recipient audit stays disabled pending evaluation/release."
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 7
+        cue["cascade"]["actual_results"].append("full-regression-summary.json")
+        cue["cascade"]["next_actions"] = [
+            "Resolve fixture-geometry and remaining Make inspection gaps with smallest source/configuration tests",
+            "Use hash-verified cached C artifacts only under separately frozen continuation; no full-suite success or actual-recipient audit credit yet"]
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

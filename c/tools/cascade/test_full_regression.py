@@ -48,6 +48,46 @@ class FullRegressionTests(unittest.TestCase):
         self.assertIn("OS=Windows_NT", new["make_command"])
         self.assertTrue(all(s["exit_code"] == 0 and not s["timed_out"] for s in new["steps"]))
 
+    def test_configured_timeout_and_all_statuses_remain_visible(self):
+        raw = json.loads((OUT / "full-regression-results.json").read_text())
+        summary = json.loads((OUT / "full-regression-summary.json").read_text())
+        self.assertFalse(raw["complete"])
+        self.assertFalse(raw["configured_successful"])
+        build = next(s for s in raw["steps"] if s["name"] == "build-full-C")
+        self.assertTrue(build["timed_out"])
+        # Windows Job closure can yield exit0: timeout, not exit alone, controls admission.
+        self.assertEqual(build["exit_code"], 0)
+        self.assertFalse(raw["C_build_complete"])
+        self.assertEqual(raw["C_tests"], [])
+        self.assertEqual(summary["C_executed"], 0)
+        self.assertTrue(raw["python_discovery_complete"])
+        self.assertEqual(raw["mandatory_methods_not_passed"], [])
+        for status, count in raw["python_counts"].items():
+            self.assertEqual(count, sum(r["status"] == status for r in raw["python_outcomes"]))
+        self.assertEqual(sum(summary["Python_skip_classes"].values()), raw["python_counts"]["skip"])
+        self.assertIn("HOLD", summary["G5"])
+        self.assertFalse(summary["old_negatives_waived"])
+
+    def test_narrow_repair_keeps_compiler_header_invalidation(self):
+        result = json.loads((OUT / "dependency-repair-results.json").read_text())
+        self.assertTrue(result["complete"])
+        self.assertEqual(len(result["dependency_checks"]), 2)
+        self.assertTrue(all(s["exit_code"] == s["expected_exit_code"] and s["owned_job_closed"]
+                            for s in result["steps"]))
+        self.assertTrue(all(c["current_before"] and c["header_change_requires_rebuild"]
+                            and c["compiler_generated_header_path"].endswith("qwen36_sample.h")
+                            for c in result["dependency_checks"]))
+        self.assertFalse(result["old_negatives_waived"])
+        self.assertIn("HOLD", result["G5"])
+
+    def test_cache_availability_is_not_passed_coverage(self):
+        result = json.loads((OUT / "full-regression-cache-inventory.json").read_text())
+        self.assertEqual(result["available_entries"], sum(r["available"] for r in result["artifacts"]))
+        self.assertEqual(result["available_with_depfile"],
+                         sum(r["available"] and r["depfile_available"] for r in result["artifacts"]))
+        self.assertTrue(all(not r["passed_credit"] for r in result["artifacts"]))
+        self.assertEqual(result["native_test_processes_started"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

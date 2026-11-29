@@ -1,0 +1,85 @@
+{
+  "experiment": "CASCADE-Q36-G5-DEPS-001",
+  "source_commit": "f1c3d9024eac820b783b6f0dfc8d344b5377f8dd",
+  "plan_sha256": "69c23b03dd6e8e2f5bc5b097f2db716ccb4540a347673dca5b2114e522c9b3e0",
+  "private_directory": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-full-regression-kce_ger4",
+  "steps": [
+    {
+      "name": "existing-header-policy",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "owned_job_closed": true,
+      "private_log": "existing-header-policy.log",
+      "log_sha256": "68676d6deb1d2d91365f1d224bcfafcf75eea7d0f487a3c9defdaa9458313d3e"
+    },
+    {
+      "name": "test_qwen36_sample-Make-build",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "owned_job_closed": true,
+      "private_log": "test_qwen36_sample-Make-build.log",
+      "log_sha256": "5f83871966cc64defbf94b7bcab779f4d28baaeb3456361052643e7e610e1d15"
+    },
+    {
+      "name": "test_qwen36_sample-current",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "owned_job_closed": true,
+      "private_log": "test_qwen36_sample-current.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "test_qwen36_sample-header-change-rebuild",
+      "exit_code": 1,
+      "expected_exit_code": 1,
+      "owned_job_closed": true,
+      "private_log": "test_qwen36_sample-header-change-rebuild.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "test_qwen36_sample_radix-Make-build",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "owned_job_closed": true,
+      "private_log": "test_qwen36_sample_radix-Make-build.log",
+      "log_sha256": "1af193e6beccaa9b2534d114636510a03d26939525acf28635edf02ce9238964"
+    },
+    {
+      "name": "test_qwen36_sample_radix-current",
+      "exit_code": 0,
+      "expected_exit_code": 0,
+      "owned_job_closed": true,
+      "private_log": "test_qwen36_sample_radix-current.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "test_qwen36_sample_radix-header-change-rebuild",
+      "exit_code": 1,
+      "expected_exit_code": 1,
+      "owned_job_closed": true,
+      "private_log": "test_qwen36_sample_radix-header-change-rebuild.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "dependency_checks": [
+    {
+      "binary": "tests/test_qwen36_sample.exe",
+      "compiler_generated_header_path": "tests/../qwen36_sample.h",
+      "depfile_sha256": "fecfb83043c37d56261897c56c393c31ae9a18ff18d8e356f8155f01cf1f4f19",
+      "current_before": true,
+      "header_change_requires_rebuild": true
+    },
+    {
+      "binary": "tests/test_qwen36_sample_radix.exe",
+      "compiler_generated_header_path": "tests/../qwen36_sample.h",
+      "depfile_sha256": "659e873b06115e1ae2ab994b1472bc72c736a798876ba2adb6bee444d75ecfb8",
+      "current_before": true,
+      "header_change_requires_rebuild": true
+    }
+  ],
+  "complete": true,
+  "GPU_jobs": 0,
+  "old_negatives_waived": false,
+  "G5": "HOLD: one Make dependency defect only",
+  "wall_s": 5.396915899997111
+}

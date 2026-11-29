@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 6,
+        "version": 7,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1551,15 +1551,16 @@
             "retained-native.json",
             "retained-summary.json",
             "regression-summary.json",
-            "fixture-stage-summary.json"
+            "fixture-stage-summary.json",
+            "full-regression-summary.json"
           ],
           "regression": "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
           "acceptance_status": "retained_default_off_bounded_G4_G5_pending",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Run fresh full configured suite with pinned generated fixtures and explicit capability ledger",
-            "Qualify actual-recipient HTTP/tools/cancel/default/rollback scope; keep default off and prior negatives intact"
+            "Resolve fixture-geometry and remaining Make inspection gaps with smallest source/configuration tests",
+            "Use hash-verified cached C artifacts only under separately frozen continuation; no full-suite success or actual-recipient audit credit yet"
           ]
         }
       },
@@ -2053,6 +2054,14 @@
         ],
         "finding": "All28 targeted OMP/path/stand-in-server tests pass with hostile OMP environment after test-only fixes; prior failures remain immutable. Provisioning setup failures/costs are retained rather than hidden.",
         "G5": "HOLD until required configured scope actually passes"
+      },
+      {
+        "id": "CASCADE-FB-012",
+        "to": "Dory",
+        "kind": "full_configured_CPU_receipt",
+        "evidence": "full-regression-summary.json",
+        "finding": "Fresh configured native/Python inventory and per-test skip/negative ledger retained; no admission/completion/skip is passed gain or promotion",
+        "G5": "HOLD: actual-recipient HTTP/tools/cancel/default-selector/rollback audit and any configured failures/gaps remain unresolved"
       }
     ],
     "coverage": {
@@ -2100,7 +2109,7 @@
         "G2": "Four same-build native full-sort serving pairs, positive effects in both histories; limited ambient-desktop screen, not exclusive-device qualification",
         "G3": "Partial:263 native tokens/new prompt/seed73 confirmed;2083-token block rejected at cap2048 without retry; other models/precision/depth unqualified",
         "G4": "bounded retained sampler/default/CUDA/prompt-snapshot integration passed; actual default/explicit-off/on and four-corner prefix paths reached",
-        "G5": "HOLD:28 fixture-repair tests pass; independent generated Qwen fixtures ready;78 executed methods pass unset/on in separately frozen blocks, one unsupported capability skip retained. Full configured and actual-recipient HTTP/tool/cancel/default/rollback scope open."
+        "G5": "HOLD: actual-recipient HTTP/tools/cancel/default-selector/rollback audit and any configured failures/gaps remain unresolved"
       },
       "assurance_streak_credits": 0,
       "canonical_compliance": "not claimed",
@@ -2186,6 +2195,16 @@
       "Qwen_enabled_continuation": {
         "wall_s": 7.0078741000033915,
         "GPU_jobs": 0
+      },
+      "configured_full_CPU_regression": {
+        "wall_s": 1178.5626905999961,
+        "failed_preflight_s": 1.080330299999332,
+        "corrected_preflight_s": 0.7963441000028979,
+        "GPU_jobs": 0
+      },
+      "sampler_Make_dependency_repair": {
+        "wall_s": 5.396915899997111,
+        "GPU_jobs": 0
       }
     },
     "live_recheck": {
@@ -2209,8 +2228,8 @@
     },
     "next_experiment": {
       "id": "CASCADE-Q36-G5-PROPOSAL",
-      "status": "FIXTURE_REPAIRS_VALIDATED_GENERATED_QWEN_G5_SCOPE_OPEN",
-      "minimum_test": "Fresh full configured regression using pinned independent fixtures and explicit capability/skip ledger; actual-recipient HTTP/tool/cancel/default/rollback artifact audit remains separate",
+      "status": "CONFIGURED_FULL_CPU_RECEIPT_EVALUATED_ACTUAL_RECIPIENT_AUDIT_OPEN",
+      "minimum_test": "Pin a vocabulary-appropriate prefix-store fixture and discriminate remaining OLMOE/Make/Vulkan inspection failures. Separately freeze any identity-verified C-cache continuation; do not rebuild completed artifacts or repeat the full suite blindly. Actual-recipient audit stays disabled pending evaluation/release.",
       "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
@@ -2907,6 +2926,89 @@
       "status": "disabled until configured receipt evaluated and separate GPU release",
       "GPU_jobs_launched": 0,
       "measured_gain": null
+    },
+    "configured_full_CPU_regression": {
+      "id": "CASCADE-Q36-G5-CONFIGURED-002",
+      "source_commit": "e434b69acad4cd134ef80a06f5825fec24ef9e25",
+      "complete": false,
+      "configured_successful": false,
+      "C_inventory": 295,
+      "C_build_complete": false,
+      "C_executed": 0,
+      "C_status_counts": {
+        "pass": 0,
+        "failed": 0,
+        "zero_exit_with_skip_text_not_full_pass_credit": 0
+      },
+      "C_execution_complete": false,
+      "Python_native_prerequisites_complete": true,
+      "Python_discovery_complete": true,
+      "Python_tests_run": 3925,
+      "Python_status_counts": {
+        "pass": 3221,
+        "skip": 711,
+        "failure": 3,
+        "error": 6,
+        "subtest_failure": 3,
+        "expected_failure": 0,
+        "unexpected_success": 0
+      },
+      "Python_skip_classes": {
+        "binary_unavailable": 208,
+        "platform_or_backend_scope": 116,
+        "fixture_or_model_unavailable": 220,
+        "unresolved_skip": 75,
+        "dependency_unavailable": 91,
+        "known_capability_not_passed": 1
+      },
+      "mandatory_methods_not_passed": [],
+      "G5": "HOLD: actual-recipient HTTP/tools/cancel/default-selector/rollback audit and any configured failures/gaps remain unresolved",
+      "remaining": [
+        "Every failed/unbuilt/skipped configuration remains explicit; no suite-completion or source-causation inference from process exit alone",
+        "Optional missing dependency/fixture/backend skips are not executed proof",
+        "Actual-recipient HTTP/tool/cancellation and artifact/default-selector/rollback qualification not launched by this CPU plan",
+        "Partial G3, other-model transfer, unknown CUDA backend source revision and reviewed integration remain open"
+      ],
+      "evidence": [
+        "full-regression-results.json",
+        "full-regression-summary.json",
+        "FULL_REGRESSION_RESULTS.md"
+      ]
+    },
+    "sampler_Make_dependency_repair": {
+      "id": "CASCADE-Q36-G5-DEPS-001",
+      "source_commit": "f1c3d9024eac820b783b6f0dfc8d344b5377f8dd",
+      "complete": true,
+      "dependency_checks": [
+        {
+          "binary": "tests/test_qwen36_sample.exe",
+          "compiler_generated_header_path": "tests/../qwen36_sample.h",
+          "depfile_sha256": "fecfb83043c37d56261897c56c393c31ae9a18ff18d8e356f8155f01cf1f4f19",
+          "current_before": true,
+          "header_change_requires_rebuild": true
+        },
+        {
+          "binary": "tests/test_qwen36_sample_radix.exe",
+          "compiler_generated_header_path": "tests/../qwen36_sample.h",
+          "depfile_sha256": "659e873b06115e1ae2ab994b1472bc72c736a798876ba2adb6bee444d75ecfb8",
+          "current_before": true,
+          "header_change_requires_rebuild": true
+        }
+      ],
+      "evidence": [
+        "dependency-repair-plan.json",
+        "dependency-repair-results.json"
+      ],
+      "old_full_suite_failure_waived": false,
+      "G5": "HOLD"
+    },
+    "configured_C_cache": {
+      "evidence": "full-regression-cache-inventory.json",
+      "available_entries": 135,
+      "configured_entries": 295,
+      "scope": "Read-only inventory after all C-build/Python stages; does not reconstruct availability at timeout",
+      "passed_credit": false,
+      "reuse_gate": "Any later continuation must freeze a separate bounded plan, verify source/build/dependency identity and binary completeness before execution; no rebuild/test retry launched here"
     }
   }
 }

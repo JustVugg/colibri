@@ -42,6 +42,33 @@ Private logs/tracebacks remain content-hashed; full per-test/skip ledger is in
 
 ## Remaining scope
 
+### Narrow follow-up and retained counterexamples
+
+- The full C build reached its600s cap. Windows Job closure returned exit0,
+  but `timed_out=true` correctly blocked C execution; no C test passed credit
+  is assigned. Post-run inventory finds135/295 configured entries available
+  with depfiles. These include artifacts available after Python prerequisites,
+  not reconstructed build progress at timeout. They are hash-indexed for a
+  separately frozen cache-preserving continuation, not automatically reused.
+- One Python failure names Cascade's two manual `qwen36_sample.h` Make
+  prerequisites. Existing policy requires compiler-generated dependencies.
+  `dependency-repair-plan.json` removes only those redundant prerequisites.
+  `dependency-repair-results.json` passes the unchanged policy test and verifies
+  for both targets: fresh `.d` includes the sampler header, `make -q` returns0
+  when current and1 after a hypothetical header update. Cost5.40s. The original
+  full-suite failure remains unchanged and full-suite success is not inferred.
+- Six prefix-store errors show a tokenizer declaring320 pieces with special
+  token300 against the128-vocabulary fixture (`token id300 out of range0..127`).
+  This is a recorded fixture-geometry incompatibility. Do not alter the model's
+  vocabulary or expected cache semantics to force a pass; provision a separately
+  pinned fixture appropriate for that existing contract before retesting it.
+- The remaining Make command-inspection failures concern
+  `test_olmoe_segment_real`; the Vulkan scan reports that `colibri` cannot be
+  preprocessed in itsVK=1 configuration. These are not attributed to radix
+  without further source/configuration discrimination.
+
+Original negatives and all711 skip events retain IDs and reason hashes.
+
 - Every failed/unbuilt/skipped configuration remains explicit; no suite-completion or source-causation inference from process exit alone
 - Optional missing dependency/fixture/backend skips are not executed proof
 - Actual-recipient HTTP/tool/cancellation and artifact/default-selector/rollback qualification not launched by this CPU plan

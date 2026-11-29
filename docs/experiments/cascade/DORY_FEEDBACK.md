@@ -1,5 +1,33 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## Fresh configured CPU receipt: CASCADE-Q36-G5-CONFIGURED-002
+
+Canonical source `e434b69a`,295 configured C entries, pinned generated fixtures,
+explicit compiler/platform and opt-in selector. The first OS-sanitization
+dry-run failure is preserved; corrected dry-run keeps the same inventory.
+
+Full C build hits its600s bound; Job exit0 is **not** success because timeout
+is true. C execution phase is not entered. Post-run read-only cache inventory
+hashes135 available entries/depfiles; no passed-test credit and no automatic
+build/test retry. Python native prerequisites complete; full discovery:
+testsRun3925,3221 pass events,711 skips,3 failures,6 errors,3 failed subtests.
+All78 mandatory methods pass. Counts include class/subtest events, not an
+additive unique-test total. Campaign1178.56s, zero GPU jobs.
+
+The no-manual-header failure directly names Cascade's two sampler Make rules.
+Frozen narrow repair removes only redundant header prerequisites and relies
+on existing -MMD/-MP. The unchanged policy test passes; both generated depfiles
+name the sampler header, with make-q current0 / hypothetical-header-update1.
+Repair5.40s, source/runtime/math/assertions unchanged. Old failure not waived.
+
+Prefix-store errors expose320-token chat markers over the128-vocab fixture;
+provision a separate valid fixture rather than changing cache/model semantics.
+OLMOE command-inspection and Vulkan preprocess failures still need source/
+configuration discrimination. Preserve all711 skip IDs/reasons. Actual-recipient
+HTTP/tools/cancel/default/rollback proposal remains **disabled**, not launched.
+Full configured G5, partial G3/cross-model proof, CUDA source identity and
+reviewed integration remain open. See`FULL_REGRESSION_RESULTS.md`.
+
 ## Strict fixture repairs and independent oracle provisioning
 
 `50c7698b` changes tests only: isolate default-OMP expectations from ambient
