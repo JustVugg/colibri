@@ -84,3 +84,10 @@ before compilation. NO_CHANGE ranks above whole-resident linkage. Scope an
 unchanged-body two-accessor helper split after source-generation authority
 is established, then separate export/behavior qualification; nine other
 original missing names remain open. See`V4_RESIDENT_PREPROCESS.md`.
+
+Source-route blocker now resolved locally: docs, direct compile rules and
+retained Git diffs support maintenance of checked-in amalgamation; original
+generator not recovered. Keep generated-labelled metadata/production lists
+unchanged. Next rank is private unchanged-body two-accessor packaging under
+the frozen180s helper-only qualification, not full-link retry. It is not
+implemented/executed; nine other missing symbols and all G5 gaps remain.

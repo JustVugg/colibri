@@ -1,5 +1,29 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## CASCADE-FB-018: source route resolved; helper qualification frozen
+
+Checked-in `docs/deepseek-v4.md` identifies the amalgamation as production;
+child Make compiles it directly. Retained Git diffs show direct maintenance
+of source (7eb6addc) and unit metadata (e88f4494). Generator/split-layer
+source absent from tracked tree and accessible named-path history; no
+generator recovered or external generation consistency claimed.
+
+Selected repository-local route: direct reviewed source/Make edits. Keep
+generated-labelled .units, public/internal headers and production target
+list unchanged; use explicit test-only helper target membership instead.
+
+`CASCADE-V4-HELPER-QUALIFICATION-001` freezes verbatim original two-accessor
+bodies and staged private source/preprocessor/nm/original-body-reference/
+CPU-behavior/Make-dependency checks. Resident ownership must stay identical;
+helper exports exactly two real symbols, no five layer conflicts or project
+undefineds. Caps2 preprocessing/3 compilation/1 link/1 CPU helper run, serial
+compiler,180s total,0 retries/GPU/full-regression. **Not implemented/executed**.
+Nine other original missing symbols remain separately listed.
+
+Single registry and frontier updated; native source/defaults/installed/Dory
+untouched. Existing negatives, partialG3, other-model uncertainty, disabled
+recipient qualification and G5 HOLD remain. See`V4_HELPER_QUALIFICATION.md`.
+
 ## CASCADE-FB-017: resident discriminator stops additive plan
 
 One private `gcc -E`,0.24s, exits0/no timeout using actual failed-build

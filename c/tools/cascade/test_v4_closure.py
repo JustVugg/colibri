@@ -4,6 +4,7 @@ import unittest
 
 from analyze_v4_closure import nm_symbols, sha, source_exports, source_frontier, source_units, strip_literals
 from preprocess_v4_resident import definition_records, provider_command
+from freeze_v4_helper import NAMES
 from run_regression import OUT, ROOT
 
 
@@ -131,6 +132,60 @@ unsigned long long g_v4_a, g_v4_b;
         self.assertEqual(scope["exports"], ["coli_v4_layer_gpu", "coli_v4_layer_gpu_set"])
         self.assertEqual({r["symbol"] for r in result["gpu_helper_definitions"]}, set(scope["exports"]))
         self.assertIn("HOLD", result["G5"])
+
+    def test_source_authority_has_positive_direct_maintenance_evidence(self):
+        authority = json.loads((OUT / "V4-source-authority.json").read_text())
+        self.assertEqual(authority["tracked_generator_matches"], [])
+        self.assertEqual(authority["accessible_generator_history_stdout"], "")
+        checks = authority["checks"]
+        self.assertTrue(all(c["exit_code"] == 0 for c in checks))
+        self.assertTrue(any("7eb6addc" in " ".join(c["command"]) and
+                            "diff --git a/c/deepseek_v4.c" in c["stdout"] for c in checks))
+        self.assertTrue(any("e88f4494" in " ".join(c["command"]) and
+                            "+V4_SEGMENT_UNIT" in c["stdout"] for c in checks))
+        self.assertIn("Original generator/source fragments not recovered", authority["boundary"])
+        self.assertEqual(authority["compilations"], 0)
+        self.assertEqual(authority["native_source_changes"], 0)
+
+    def test_helper_originals_pin_complete_bodies_and_generated_metadata_unchanged(self):
+        authority = json.loads((OUT / "V4-source-authority.json").read_text())
+        source = (ROOT / "c/deepseek_v4.c").read_text(encoding="utf-8")
+        definitions = definition_records(source, NAMES)
+        self.assertEqual([r["definition"] for r in authority["original_accessor_definitions"]],
+                         [r["definition"] for r in definitions])
+        self.assertEqual([r["definition_sha256"] for r in authority["original_accessor_definitions"]],
+                         [r["definition_sha256"] for r in definitions])
+        self.assertIn("c/Makefile.deepseek-v4.units", authority["do_not_edit"])
+        self.assertNotIn("c/Makefile.deepseek-v4.units", authority["planned_edit_locus"])
+        self.assertEqual(len(authority["live_donor_document_sha256"]), 10)
+
+    def test_helper_qualification_freeze_links_evidence_and_separates_nine_names(self):
+        plan = json.loads((OUT / "V4-helper-qualification-plan.json").read_text())
+        self.assertEqual(plan["authority_sha256"], sha(OUT / "V4-source-authority.json"))
+        self.assertEqual(plan["status"], "FROZEN_NOT_IMPLEMENTED_OR_EXECUTED")
+        self.assertEqual(plan["released_commands_this_turn"], 0)
+        self.assertEqual([s["id"] for s in plan["stages"]],
+                         ["S0-source", "S1-preprocess", "S2-symbols", "S3-reference", "S4-behavior", "S5-wiring"])
+        old = json.loads((OUT / "V4-symbol-closure-analysis.json").read_text())
+        self.assertEqual(set(plan["nine_separate_original_unresolved_names"]),
+                         set(old["object_project_symbols_unresolved"]) - set(NAMES))
+        self.assertEqual(len(plan["nine_separate_original_unresolved_names"]), 9)
+        self.assertIn("NOT final host-link flags", plan["toolchain"]["provider_flags_from"])
+        self.assertIn("G5", plan["scope_limit"])
+        self.assertIn("HOLD", plan["G5"])
+
+    def test_helper_plan_budget_does_not_release_full_link_or_backend_work(self):
+        plan = json.loads((OUT / "V4-helper-qualification-plan.json").read_text())
+        limits = plan["limits"]
+        self.assertEqual(limits["max_preprocessor_commands"], 2)
+        self.assertEqual(limits["max_compile_commands"], 3)
+        self.assertEqual(limits["max_link_commands"], 1)
+        self.assertEqual(limits["native_helper_runs"], 1)
+        self.assertEqual(limits["GPU_jobs"], 0)
+        self.assertEqual(limits["full_regression_retries"], 0)
+        self.assertEqual(limits["automatic_retries"], 0)
+        self.assertLessEqual(limits["total_wall_s"], 180)
+        self.assertIn("Production target object list unchanged", plan["implementation_contract"]["resident_ownership"])
 
 
 if __name__ == "__main__":

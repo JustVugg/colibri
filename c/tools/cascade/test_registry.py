@@ -148,7 +148,9 @@ class RegistryTests(unittest.TestCase):
             self.assertFalse(retained["reviewed_integration"])
             self.assertFalse(retained["default_promoted"])
             self.assertFalse(retained["installed"])
-            expected = ("RESIDENT_ADDITION_REJECTED_HELPER_SOURCE_AUTHORITY_OPEN"
+            expected = ("HELPER_SOURCE_ROUTE_RESOLVED_QUALIFICATION_FROZEN"
+                        if "V4_helper_qualification_freeze" in self.registry
+                        else "RESIDENT_ADDITION_REJECTED_HELPER_SOURCE_AUTHORITY_OPEN"
                         if "V4_resident_preprocessing" in self.registry
                         else "V4_LINK_PLAN_FROZEN_SOURCE_ADMISSION_HOLD"
                         if "V4_symbol_closure" in self.registry

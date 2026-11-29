@@ -73,3 +73,7 @@ are evaluated. No full-regression retry or recipient release follows.
   complete definition snippets, hashes and unimplemented repair scope.
 - `c/tools/cascade/test_v4_closure.py`: independent command-delta, parser,
   negative-preservation and stop/scope checks.
+
+Successor: [source route and frozen helper qualification](V4_HELPER_QUALIFICATION.md)
+resolves the repository-local direct-edit route without recovering a generator
+or changing generated-labelled metadata. No helper has yet been implemented.

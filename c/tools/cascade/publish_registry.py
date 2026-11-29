@@ -663,6 +663,34 @@ def main():
             "evidence": resident_path.name,
             "finding": "One captured-child-flags -E command exits0; five layer conflicts survive versus predicted three. Raw strict driver assertion HOLD retained, saved-output read-only evaluation confirms; zero compilations/links. Reject whole resident addition; two-real-accessor helper split only scoped, nine other names unresolved.",
             "G5": "HOLD"})
+    authority_path = OUT / "V4-source-authority.json"
+    if authority_path.exists():
+        authority = json.loads(authority_path.read_text())
+        helper_plan = json.loads((OUT / "V4-helper-qualification-plan.json").read_text())
+        registry["V4_helper_qualification_freeze"] = {
+            "id": helper_plan["id"], "evidence": [authority_path.name, "V4-helper-qualification-plan.json",
+                                                "V4_HELPER_QUALIFICATION.md"],
+            "source_route": authority["decision"], "source_route_boundary": authority["boundary"],
+            "plan_status": helper_plan["status"], "limits": helper_plan["limits"],
+            "remaining_original_unresolved_names": helper_plan["nine_separate_original_unresolved_names"],
+            "native_source_changes": 0, "native_commands_executed": 0,
+            "passed_credit": False, "G5": "HOLD"}
+        registry["evidence_cost"]["V4_source_authority"] = {
+            "wall_s": authority["wall_s"], "GPU_jobs": 0, "compilations": 0, "links": 0}
+        registry["next_experiment"]["status"] = "HELPER_SOURCE_ROUTE_RESOLVED_QUALIFICATION_FROZEN"
+        registry["next_experiment"]["minimum_test"] = (
+            "Prototype unchanged-body two-accessor shared region and test-only Make wiring in private sealed copy, then execute only frozen helper qualification after source gates. "
+            "Preserve resident exports/production lists; nine other missing names, original negatives and recipient audit remain open.")
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 13
+        cue["cascade"]["actual_results"].append(authority_path.name)
+        cue["cascade"]["next_actions"] = [registry["next_experiment"]["minimum_test"],
+            "No implementation or native result from source-route/plan freeze; no G5/default/installation claim"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-018", "to": "Dory", "kind": "repository_source_authority_and_helper_plan",
+            "evidence": authority_path.name,
+            "finding": "Docs/direct compile rules/direct Git edits support checked-in amalgamation maintenance; generator unrecovered, .units metadata and production target list untouched. Two-accessor literal/body/symbol/behavior/resident-ownership qualification frozen only, no native implementation/commands.",
+            "G5": "HOLD"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

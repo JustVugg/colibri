@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 12,
+        "version": 13,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1556,15 +1556,16 @@
             "targeted-stage-summary.json",
             "C-continuation-summary.json",
             "V4-symbol-closure-analysis.json",
-            "V4-resident-preprocess-evaluation.json"
+            "V4-resident-preprocess-evaluation.json",
+            "V4-source-authority.json"
           ],
           "regression": "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
           "acceptance_status": "retained_default_off_bounded_G4_G5_pending",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Locate authoritative amalgamation/source-edit route, then freeze an unchanged-body two-accessor helper split with exact export, behavior and resident-ownership checks. No implementation/build release yet; nine other missing symbols remain, no full-C retry or recipient audit.",
-            "Preserve successful -E command separately from strict three-versus-five prediction HOLD; no runtime/default changes"
+            "Prototype unchanged-body two-accessor shared region and test-only Make wiring in private sealed copy, then execute only frozen helper qualification after source gates. Preserve resident exports/production lists; nine other missing names, original negatives and recipient audit remain open.",
+            "No implementation or native result from source-route/plan freeze; no G5/default/installation claim"
           ]
         }
       },
@@ -2106,6 +2107,14 @@
         "evidence": "V4-resident-preprocess-evaluation.json",
         "finding": "One captured-child-flags -E command exits0; five layer conflicts survive versus predicted three. Raw strict driver assertion HOLD retained, saved-output read-only evaluation confirms; zero compilations/links. Reject whole resident addition; two-real-accessor helper split only scoped, nine other names unresolved.",
         "G5": "HOLD"
+      },
+      {
+        "id": "CASCADE-FB-018",
+        "to": "Dory",
+        "kind": "repository_source_authority_and_helper_plan",
+        "evidence": "V4-source-authority.json",
+        "finding": "Docs/direct compile rules/direct Git edits support checked-in amalgamation maintenance; generator unrecovered, .units metadata and production target list untouched. Two-accessor literal/body/symbol/behavior/resident-ownership qualification frozen only, no native implementation/commands.",
+        "G5": "HOLD"
       }
     ],
     "coverage": {
@@ -2275,6 +2284,12 @@
         "compilations": 0,
         "links": 0,
         "GPU_jobs": 0
+      },
+      "V4_source_authority": {
+        "wall_s": 1.1138663999881828,
+        "GPU_jobs": 0,
+        "compilations": 0,
+        "links": 0
       }
     },
     "live_recheck": {
@@ -2298,8 +2313,8 @@
     },
     "next_experiment": {
       "id": "CASCADE-Q36-G5-PROPOSAL",
-      "status": "RESIDENT_ADDITION_REJECTED_HELPER_SOURCE_AUTHORITY_OPEN",
-      "minimum_test": "Locate authoritative amalgamation/source-edit route, then freeze an unchanged-body two-accessor helper split with exact export, behavior and resident-ownership checks. No implementation/build release yet; nine other missing symbols remain, no full-C retry or recipient audit.",
+      "status": "HELPER_SOURCE_ROUTE_RESOLVED_QUALIFICATION_FROZEN",
+      "minimum_test": "Prototype unchanged-body two-accessor shared region and test-only Make wiring in private sealed copy, then execute only frozen helper qualification after source gates. Preserve resident exports/production lists; nine other missing names, original negatives and recipient audit remain open.",
       "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
@@ -3702,6 +3717,49 @@
       "links": 0,
       "matched_link_arms_executed": 0,
       "old_negative_receipt_waived": false,
+      "G5": "HOLD"
+    },
+    "V4_helper_qualification_freeze": {
+      "id": "CASCADE-V4-HELPER-QUALIFICATION-001",
+      "evidence": [
+        "V4-source-authority.json",
+        "V4-helper-qualification-plan.json",
+        "V4_HELPER_QUALIFICATION.md"
+      ],
+      "source_route": "Use checked-in c/deepseek_v4.c as repository-maintained production source; direct source/Make edits are the supported local route evidenced by docs, compile rules and history. Leave generated-labelled unit metadata untouched for this split.",
+      "source_route_boundary": "Original generator/source fragments not recovered. No claim about inaccessible refs, upstream author intent, external generator availability, regenerated equality or canonical CALR/AST compliance.",
+      "plan_status": "FROZEN_NOT_IMPLEMENTED_OR_EXECUTED",
+      "limits": {
+        "parallel_compiler_jobs": 1,
+        "max_preprocessor_commands": 2,
+        "preprocess_total_s": 20,
+        "max_compile_commands": 3,
+        "compile_total_s": 90,
+        "max_link_commands": 1,
+        "link_timeout_s": 15,
+        "native_helper_runs": 1,
+        "native_helper_timeout_s": 10,
+        "fake_compiler_make_commands": 4,
+        "fake_make_total_s": 20,
+        "total_wall_s": 180,
+        "full_regression_retries": 0,
+        "GPU_jobs": 0,
+        "automatic_retries": 0
+      },
+      "remaining_original_unresolved_names": [
+        "coli_v4_engine_config",
+        "coli_v4_gpu_resident_first",
+        "coli_v4_head_cache_load",
+        "coli_v4_hot_split_on",
+        "coli_v4_hybrid_enabled",
+        "coli_v4_indexer_compressed_values",
+        "g_v4_hyb_cpu_n",
+        "g_v4_hyb_gpu_n",
+        "g_v4_hyb_upload_n"
+      ],
+      "native_source_changes": 0,
+      "native_commands_executed": 0,
+      "passed_credit": false,
       "G5": "HOLD"
     }
   }
