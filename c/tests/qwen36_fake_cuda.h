@@ -160,7 +160,7 @@ static int fake_upload_view_n, fake_upload_view_absent;
 int coli_cuda_tensor_upload_view(ColiCudaTensor **t, const void *w, const float *s, int fmt, int I, int O,
                                  int device, int gs, void *dw, size_t dwb, void *ds, size_t dsb) {
     if (!t) return !fake_upload_view_absent;
-    if (fake_upload_view_absent || !dw || !dwb || (fmt && fmt != 6 && (!ds || !dsb))) return 0;
+    if (fake_upload_view_absent || !dw || !dwb || (fmt && fmt != 6 && fmt != 9 && (!ds || !dsb))) return 0;
     if (!upload_common(t, w, s, fmt, I, O, device, gs)) return 0;
     fake_upload_view_n++;
     return 1;
