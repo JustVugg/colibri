@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 13,
+        "version": 14,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1557,15 +1557,16 @@
             "C-continuation-summary.json",
             "V4-symbol-closure-analysis.json",
             "V4-resident-preprocess-evaluation.json",
-            "V4-source-authority.json"
+            "V4-source-authority.json",
+            "V4-helper-summary.json"
           ],
           "regression": "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
           "acceptance_status": "retained_default_off_bounded_G4_G5_pending",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Prototype unchanged-body two-accessor shared region and test-only Make wiring in private sealed copy, then execute only frozen helper qualification after source gates. Preserve resident exports/production lists; nine other missing names, original negatives and recipient audit remain open.",
-            "No implementation or native result from source-route/plan freeze; no G5/default/installation claim"
+            "Review private two-accessor proposal, then source-partition nine remaining engine/hybrid/head/indexer dependencies and freeze the smallest decision-changing test before any integration or full-link retry. G5/recipient release remains HOLD.",
+            "Preserve original checker HOLD; helper scope earns no native-regression, full-link, model gain or default/installation credit"
           ]
         }
       },
@@ -2115,6 +2116,14 @@
         "evidence": "V4-source-authority.json",
         "finding": "Docs/direct compile rules/direct Git edits support checked-in amalgamation maintenance; generator unrecovered, .units metadata and production target list untouched. Two-accessor literal/body/symbol/behavior/resident-ownership qualification frozen only, no native implementation/commands.",
         "G5": "HOLD"
+      },
+      {
+        "id": "CASCADE-FB-019",
+        "to": "Dory",
+        "kind": "private_real_accessor_helper_qualification",
+        "evidence": "V4-helper-summary.json",
+        "finding": "Private helper nm exports exactly two project names/no project undefineds;12967 CPU checks and child fake-Make1/1/2/3 pass. Resident preprocessed ownership preserved. Original split-line-static checker HOLD retained; separate unused-stage continuation repeats no preprocessing. Private proposal only; nine names remain.",
+        "G5": "HOLD"
       }
     ],
     "coverage": {
@@ -2290,6 +2299,13 @@
         "GPU_jobs": 0,
         "compilations": 0,
         "links": 0
+      },
+      "V4_private_helper_qualification": {
+        "initial_executor_wall_s": 1.4157988999941153,
+        "continuation_executor_wall_s": 4.526579400000628,
+        "sum_nonoverlapping_executor_wall_s": 5.942378299994743,
+        "scope": "Executor walls only, not calendar/development time; nested command times not additive. Functional evidence, not inference speed.",
+        "GPU_jobs": 0
       }
     },
     "live_recheck": {
@@ -2313,8 +2329,8 @@
     },
     "next_experiment": {
       "id": "CASCADE-Q36-G5-PROPOSAL",
-      "status": "HELPER_SOURCE_ROUTE_RESOLVED_QUALIFICATION_FROZEN",
-      "minimum_test": "Prototype unchanged-body two-accessor shared region and test-only Make wiring in private sealed copy, then execute only frozen helper qualification after source gates. Preserve resident exports/production lists; nine other missing names, original negatives and recipient audit remain open.",
+      "status": "PRIVATE_HELPER_QUALIFIED_NINE_DEPENDENCIES_OPEN",
+      "minimum_test": "Review private two-accessor proposal, then source-partition nine remaining engine/hybrid/head/indexer dependencies and freeze the smallest decision-changing test before any integration or full-link retry. G5/recipient release remains HOLD.",
       "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
@@ -3761,6 +3777,80 @@
       "native_commands_executed": 0,
       "passed_credit": false,
       "G5": "HOLD"
+    },
+    "V4_private_helper_qualification": {
+      "id": "CASCADE-V4-HELPER-SUMMARY-001",
+      "raw_negative_sha256": "4f85b926e72d6f289713e67273a7f6e2bd6bdc8823a2f7f35eaee809bf25d1b8",
+      "continuation_sha256": "bb2d8f09df67d1b2bd5d1ea742e1416fec34c2c2c24a9b35d1cfbecd70a41de2",
+      "private_candidate_patch_sha256": "b810d3321ee8be535801364e4149162d3344798f90780deea10b97ed6d365b6e",
+      "decision": "SCOPED_HELPER_PASS_PRIVATE_ONLY; no full-link/regression/G5 claim",
+      "original_checker_HOLD_retained": true,
+      "scope": "Private two-accessor packaging, exact object symbols, preprocessed resident ownership, original-body CPU oracle, child Make stand-in dependency checks and static parent request/link membership. No parent link or resident object/engine build executed.",
+      "stages": {
+        "S0-source": true,
+        "S1-preprocess": true,
+        "S2-symbols": true,
+        "S3-reference": true,
+        "S4-behavior": true,
+        "S5-wiring": true
+      },
+      "behavior": {
+        "checks": 12967,
+        "matched": true,
+        "GPU_calls": 0
+      },
+      "helper_nm": "__mingw_snprintf U         \ncoli_v4_layer_gpu T 0 \ncoli_v4_layer_gpu_set T 100 \nstrcmp U         \n",
+      "fake_make_compile_counts": [
+        1,
+        1,
+        2,
+        3
+      ],
+      "parent_request_and_link_static_membership_count": 2,
+      "original_objects_unchanged": true,
+      "changed_original_private_inputs": [
+        "Makefile",
+        "Makefile.deepseek-v4",
+        "deepseek_v4.c"
+      ],
+      "private_native_input_preservation_verified_after_execution": true,
+      "valid_x86_64_PE": true,
+      "total_preprocess_commands": 2,
+      "total_compilations": 3,
+      "total_links": 1,
+      "total_helper_runs": 1,
+      "total_fake_make_commands": 4,
+      "initial_executor_wall_s": 1.4157988999941153,
+      "continuation_executor_wall_s": 4.526579400000628,
+      "sum_nonoverlapping_executor_wall_s": 5.942378299994743,
+      "cost_scope": "Executor walls only, not calendar/development time; nested command times not additive. Functional evidence, not inference speed.",
+      "remaining_original_unresolved_names": [
+        "coli_v4_engine_config",
+        "coli_v4_gpu_resident_first",
+        "coli_v4_head_cache_load",
+        "coli_v4_hot_split_on",
+        "coli_v4_hybrid_enabled",
+        "coli_v4_indexer_compressed_values",
+        "g_v4_hyb_cpu_n",
+        "g_v4_hyb_gpu_n",
+        "g_v4_hyb_upload_n"
+      ],
+      "native_regression_execution_credit": 0,
+      "GPU_jobs": 0,
+      "default_changed": false,
+      "repository_native_source_changed": false,
+      "installed_changed": false,
+      "reviewed_integration": false,
+      "full_regression_retries": 0,
+      "G5": "HOLD; nine other V4 names, original Python negatives, partial G3 and actual-recipient qualification remain open",
+      "evidence": [
+        "V4-helper-qualification-results.json",
+        "V4-helper-continuation-plan.json",
+        "V4-helper-continuation-results.json",
+        "V4-helper-summary.json",
+        "V4-helper-private-candidate.patch",
+        "V4_HELPER_RESULTS.md"
+      ]
     }
   }
 }

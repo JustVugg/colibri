@@ -44,5 +44,6 @@ jobs:
       - run: python c/tools/cascade/test_full_regression.py -v
       - run: python c/tools/cascade/test_targeted_discrimination.py -v
       - run: python c/tools/cascade/test_v4_closure.py -v
+      - run: python c/tools/cascade/test_v4_helper_execution.py -v
       - run: python c/tools/check_env_registry.py
       - run: python c/tools/cascade/qualify_retained.py --cc gcc --cpu-only --output cascade-ci-retained.json

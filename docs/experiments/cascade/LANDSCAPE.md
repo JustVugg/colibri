@@ -91,3 +91,11 @@ generator not recovered. Keep generated-labelled metadata/production lists
 unchanged. Next rank is private unchanged-body two-accessor packaging under
 the frozen180s helper-only qualification, not full-link retry. It is not
 implemented/executed; nine other missing symbols and all G5 gaps remain.
+
+Private helper qualification now passes exact object symbols,12,967 CPU
+checks, retained preprocessed ownership and stand-in dependency checks.
+An initial checker false positive is preserved; separately frozen continuation
+uses only unused stages/no -E rerun. No repository-native integration or full
+link/regression credit. Next rank: review private proposal and source-partition
+nine remaining dependencies; never interpret this packaging proof as model
+speedup or serving qualification. See`V4_HELPER_RESULTS.md`.

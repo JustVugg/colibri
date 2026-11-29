@@ -1,5 +1,31 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## CASCADE-FB-019: private real-accessor helper qualifies, nine names open
+
+Frozen unchanged-body split generated privately; production target list,
+unit metadata, headers, working runtime, installed artifacts and Dory unchanged.
+Resident preprocessing preserves external ownership and literal-bearing
+accessor tokens. Actual helper nm: exactly layer_gpu/layer_gpu_set definitions,
+only snprintf/strcmp undefined; no project undefined or five layer conflicts.
+One CPU harness passes12,967 reference/independent edge checks. Child fake-Make
+counts1/1/2/3 prove build/noop/header/flag responses; parent request/link
+membership static only, no parent link or resident object build.
+
+Original run stops after2 successful -E commands: line-based checker falsely
+labels split-line `static inline` load_fail as external. Raw assertion HOLD/
+complete=false retained. Separate frozen unused-stage continuation classifies
+the full declaration prefix, then independently checks actual object symbols;
+no preprocessing/native command repeated. Total2 preprocess/3 compile/1
+helper link+run/4 stand-in Make,0 GPU/full-regression retry. Executors1.42s+
+4.53s=5.94s, not calendar/development time or inference gain.
+
+18 retained object seals unchanged. Private proposal published as
+`V4-helper-private-candidate.patch`, not applied/integrated. Helper earns0
+native-regression execution credit. Nine other undefined names remain.
+Next review/source-partition before any new bounded test; original Python
+negatives, partialG3, cross-model uncertainty and recipient audit HOLD remain.
+See`V4_HELPER_RESULTS.md`.
+
 ## CASCADE-FB-018: source route resolved; helper qualification frozen
 
 Checked-in `docs/deepseek-v4.md` identifies the amalgamation as production;

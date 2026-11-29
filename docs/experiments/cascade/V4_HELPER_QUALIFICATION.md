@@ -74,3 +74,8 @@ separately in the frozen plan. Passing would not repair the full link or
 qualify native regression, model transfer, G3, serving APIs or G5.
 Implementation and native commands have not been released/executed by this
 source-authority/freezing step. Prior failed/negative receipts remain intact.
+
+Successor execution: [private helper results](V4_HELPER_RESULTS.md). Scoped
+private qualification passes after a preserved checker HOLD and separately
+frozen unused-stage continuation. This original plan remains immutable;
+no working native source or full-regression result was replaced.

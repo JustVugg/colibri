@@ -1,0 +1,37 @@
+{
+  "id": "CASCADE-V4-HELPER-CONTINUE-002",
+  "extends": "V4-helper-qualification-plan.json",
+  "raw_negative_sha256": "4f85b926e72d6f289713e67273a7f6e2bd6bdc8823a2f7f35eaee809bf25d1b8",
+  "original_plan_sha256": "66b30d51b3245a247ef9c7b995e774d4d1daf3313000f03155c36ad2d0f05ce0",
+  "driver_sha256": "f878e3ba87c9cb7508a10cb50c64ce62fc21e3ce23fec462736865d913db78a5",
+  "justification": "Saved -E output proves coli_load_fail is split-line static inline; old line-only source checker misclassified it. Preserve failed receipt. Correct declaration-prefix classification agrees with annotations; exact nm gate still required. No native source change or repeated command.",
+  "saved_output_seal_scope": "Private candidate/output seals recorded during post-failure admission, not retrospectively claimed as original-driver checkpoints",
+  "private_input_seals": {
+    "deepseek_v4.c": "6044c83385af2f4c6c4dc46b7a09ee6fc9e258cb787932a37e37c15e57d75c6e",
+    "Makefile": "855fbab573c0b1b0e8c886a7825cac631e84eb8269341ad0bfc02d445e4dfe74",
+    "Makefile.deepseek-v4": "e22997d84ecb20e02612787f4d762a5b2455c5cef65ed7e8ea4d505a7a303664",
+    "Makefile.deepseek-v4.units": "514c1d9c8d0d926a9743d85ec22ae83d8e0a4e1387321bc92ac65b6b1e9872ba",
+    "deepseek_v4_internal.h": "15b05f7f3ebea2e55960c37bd301bce53a8607042c0ffd43b941c28fb636e6dc",
+    "deepseek_v4.h": "2c15027e3a4602c33178d18d20b708bb045f8ec54845d87212322ff16bf5e29e",
+    "candidate-resident.i": "4328e02e04688cc891aa02bbd93379ca5f28f646da1be849a6edd547adf70ebd",
+    "candidate-helper.i": "c639733012cae520763641e10fbcde71d344e0e09dbc9eeae07ccec8318c52d8",
+    "tests/test_v4_layer_gpu_helpers.c": "fe8e8964494b27dcd626e1b375a7d55eddbc614dbc269bce369edc3514e12039"
+  },
+  "limits": {
+    "preprocess_commands": 0,
+    "compile_commands": 3,
+    "compile_total_s": 90,
+    "links": 1,
+    "link_timeout_s": 15,
+    "helper_runs": 1,
+    "helper_timeout_s": 10,
+    "fake_make_commands": 4,
+    "fake_make_total_s": 20,
+    "total_wall_s": 120,
+    "GPU_jobs": 0,
+    "full_regression_retries": 0,
+    "automatic_retries": 0
+  },
+  "stop": "Any gate/timeout fails closed with no further continuation automatically; no whole-link or full-regression build.",
+  "G5": "HOLD"
+}

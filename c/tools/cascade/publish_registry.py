@@ -691,6 +691,33 @@ def main():
             "evidence": authority_path.name,
             "finding": "Docs/direct compile rules/direct Git edits support checked-in amalgamation maintenance; generator unrecovered, .units metadata and production target list untouched. Two-accessor literal/body/symbol/behavior/resident-ownership qualification frozen only, no native implementation/commands.",
             "G5": "HOLD"})
+    helper_summary_path = OUT / "V4-helper-summary.json"
+    if helper_summary_path.exists():
+        helper_summary = json.loads(helper_summary_path.read_text())
+        registry["V4_private_helper_qualification"] = {
+            **helper_summary,
+            "evidence": ["V4-helper-qualification-results.json", "V4-helper-continuation-plan.json",
+                         "V4-helper-continuation-results.json", helper_summary_path.name,
+                         "V4-helper-private-candidate.patch", "V4_HELPER_RESULTS.md"]}
+        registry["evidence_cost"]["V4_private_helper_qualification"] = {
+            "initial_executor_wall_s": helper_summary["initial_executor_wall_s"],
+            "continuation_executor_wall_s": helper_summary["continuation_executor_wall_s"],
+            "sum_nonoverlapping_executor_wall_s": helper_summary["sum_nonoverlapping_executor_wall_s"],
+            "scope": helper_summary["cost_scope"], "GPU_jobs": 0}
+        registry["next_experiment"]["status"] = "PRIVATE_HELPER_QUALIFIED_NINE_DEPENDENCIES_OPEN"
+        registry["next_experiment"]["minimum_test"] = (
+            "Review private two-accessor proposal, then source-partition nine remaining engine/hybrid/head/indexer dependencies "
+            "and freeze the smallest decision-changing test before any integration or full-link retry. G5/recipient release remains HOLD.")
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 14
+        cue["cascade"]["actual_results"].append(helper_summary_path.name)
+        cue["cascade"]["next_actions"] = [registry["next_experiment"]["minimum_test"],
+            "Preserve original checker HOLD; helper scope earns no native-regression, full-link, model gain or default/installation credit"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-019", "to": "Dory", "kind": "private_real_accessor_helper_qualification",
+            "evidence": helper_summary_path.name,
+            "finding": "Private helper nm exports exactly two project names/no project undefineds;12967 CPU checks and child fake-Make1/1/2/3 pass. Resident preprocessed ownership preserved. Original split-line-static checker HOLD retained; separate unused-stage continuation repeats no preprocessing. Private proposal only; nine names remain.",
+            "G5": "HOLD"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)
