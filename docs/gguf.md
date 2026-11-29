@@ -139,7 +139,20 @@ The rotation costs about 1.5 ms of a token's 64 layers on the CPU.
 | the same, `Q36_MTP=1 Q36_MTP_DRAFTS=3` | 44.3-74.7 |
 | Qwen3.8-27B `UD-Q4_K_XL` on the CUDA chain, for comparison | 19.7-20.9 |
 
-The texts are the CPU's, with drafts or without. The MTP head on the card rotates the row its head (the trunk's rotated lm_head) reads; its own layer is not rotated. A CUDA module from before the op keeps the chain off for these files (the per-matrix path, said in the log), and the separate DeltaNet step on the card stays off for them. **Vulkan and Metal** do not rotate yet: with `COLI_VULKAN=1` the engine says so and runs CUDA or the CPU.
+The texts are the CPU's, with drafts or without. The MTP head on the card rotates the row its head (the trunk's rotated lm_head) reads; its own layer is not rotated. A CUDA module from before the op keeps the chain off for these files (the per-matrix path, said in the log), and the separate DeltaNet step on the card stays off for them.
+
+**Vulkan** rotates the same way on its chain (`chain_hadamard.comp`, blocks up to 4096); a dense model's MTP head runs on the CPU beside the Vulkan chain, as for unsloth's 27B. On the same RTX PRO 4000 with Vulkan:
+
+| file | decode, tok/s |
+|---|---|
+| Ternary-Bonsai-2-27B | 17.8-21.4 |
+| Ternary-Bonsai-2.5-27B `Q2_0-mtp`, no drafts | 17.9-21.6 |
+| the same, `Q36_MTP=1 Q36_MTP_DRAFTS=3` (the head on the CPU) | 11.6-13.6 |
+| Qwen3.8-27B `UD-Q4_K_XL` (unsloth) | 13.6-15.6 |
+
+With its head on the CPU the MTP head slows a Vulkan decode down: leave it off there. **Metal** does not rotate yet: with `COLI_METAL=1` the engine says so and keeps the CPU.
+
+`coli setup` offers `bonsai-27b` (the 2.5-27B with its MTP head) among its choices: on a machine where it fits the card or the RAM it is often the one chosen. `bonsai-9b` and `bonsai-4b` are listed and installed by name (`coli setup --model bonsai-4b`) but never chosen on their own: the choice weighs speed, and a 4B would come before far more capable models on an 8 GB laptop.
 
 The `PTQ1_0` and `PQ2_0` files use types of Prism ML's own runtime and are refused.
 

@@ -12630,17 +12630,11 @@ int main(int argc, char **argv) {
         }
         g_gguf = 1; g_ssm_a_direct = 1; g_dn_tiled = 1;
         {   const int hd = q36_hd_open(&g_gg);
-            if (hd) {   /* CUDA rotates (the chain's hadamard op, or the host's rows before a tier product); Vulkan and Metal do not yet */
-                const char *vk = getenv("COLI_VULKAN"), *me = getenv("COLI_METAL");
-                if ((vk && *vk == '1') || (me && *me == '1'))
-                    fprintf(stderr, "[gguf] prism.hadamard: Vulkan and Metal do not rotate the activations yet; %s\n",
-#ifdef COLI_CUDA
-                            "CUDA or the CPU"
-#else
-                            "the CPU"
-#endif
-                    );
-                setenv("COLI_VULKAN", "0", 1); setenv("COLI_METAL", "0", 1);
+            if (hd) {   /* CUDA and Vulkan rotate (their chains' hadamard op, or the host's rows before a per-matrix product);
+                         * the Metal graph does not yet */
+                const char *me = getenv("COLI_METAL");
+                if (me && *me == '1') fprintf(stderr, "[gguf] prism.hadamard: the Metal graph does not rotate the activations yet; the CPU\n");
+                setenv("COLI_METAL", "0", 1);
             }
         }
         fprintf(stderr, "[gguf] %s: %d file(s), %d tensors, read in place (native ggml types, no conversion)\n",

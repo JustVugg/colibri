@@ -117,6 +117,13 @@ int  vkc_zero(VkcBuf *dst, size_t off, size_t n);
  * COLI_VK_COPY_GRID=0 never), else one copy command */
 typedef struct { size_t dst, src, n; } VkcRegion;
 int  vkc_copy_regions(VkcBuf *dst, VkcBuf *src, const VkcRegion *r, int n);
+/* prism.hadamard's activation rotation (chain_hadamard.comp): n packed rows of I floats from x_off into y from y_off;
+ * with rep > 1 the value heads go from tiled (k + nk q) to grouped (q + rep k) first, each I / (rep nk) wide; then
+ * times the signs at sg[s_off ..] and each block of B (a power of two, at most 4096) a Sylvester Walsh-Hadamard
+ * transform times k (1 / sqrt(B)): qwen36.c q36_hd_row's bits. y must not be x when rep > 1. ready: its pipeline made. */
+typedef struct { uint32_t n, I, B, rep, nk, x_off, y_off, s_off; float k; } VkcHadamard;
+int  vkc_hadamard_ready(void);
+int  vkc_hadamard(VkcBuf *x, VkcBuf *sg, VkcBuf *y, const VkcHadamard *p);
 int  vkc_write(VkcBuf *dst, size_t off, const void *src, size_t bytes);   /* through the frame's staging */
 /* synchronous: finishes what is in flight, copies, waits (the open frame, if any, is submitted first) */
 int  vkc_read(VkcBuf *src, size_t off, void *dst, size_t bytes);
