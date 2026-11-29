@@ -99,6 +99,43 @@ CATALOG = (
         prebuilt_since="2.0.0", doc="docs/qwen36.md#qwen3-coder-30b-a3b",
         resident_gb=1.85, experts_gb=16.31, dense_read_gb=1.23, active_gb=2.25, layers=48),
     CatalogModel(
+        id="qwen38-27b", family="qwen36", name="Qwen3.8-27B UD-Q4_K_XL",
+        repo="unsloth/Qwen3.8-27B-GGUF",
+        include=("Qwen3.8-27B-UD-Q4_K_XL.gguf",), disk_gb=17.66,
+        # docs/qwen38.md: dense, 64 layers; its MTP head inside the file drafts by itself (Q36_MTP unset), about two
+        # tokens a forward (1.6 to 3.6 measured); all of it read a token but the embedding and the head's layer
+        ram_min_gb=20, ram_good_gb=24, dense_gb=17.0, rank=38, size_class="small",
+        summary="dense 27B with thinking, tools and its MTP head; unsloth's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/qwen36.md#the-dense-27b",
+        resident_gb=17.66, experts_gb=0.0, dense_read_gb=16.6, active_gb=16.6, layers=64, tpf=2.0),
+    CatalogModel(
+        id="qwen38-27b-iq2", family="qwen36", name="Qwen3.8-27B UD-IQ2_XXS",
+        repo="unsloth/Qwen3.8-27B-GGUF",
+        include=("Qwen3.8-27B-UD-IQ2_XXS.gguf", "MTP/mtp-Qwen3.8-27B-Q4_0.gguf"), disk_gb=8.58,
+        # the 27B whole on an 8 to 12 GB card (18 tok/s with Vulkan at 8 GB, 43 to 72 with CUDA and the MTP head,
+        # against 3.3 and 6 for UD-Q4_K_XL there); its MTP head the separate Q4_0 file
+        ram_min_gb=10, ram_good_gb=12, dense_gb=7.2, rank=30, size_class="small",
+        summary="the dense 27B in 2-bit weights with its MTP head, for 8 to 12 GB cards; unsloth's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/qwen36.md#the-dense-27b",
+        resident_gb=8.58, experts_gb=0.0, dense_read_gb=6.88, active_gb=6.88, layers=64, tpf=2.0),
+    CatalogModel(
+        id="flint", family="qwen36", name="Flint UD-Q4_K_XL",
+        repo="unsloth/Flint-GGUF",
+        include=("flint-UD-Q4_K_XL.gguf",), disk_gb=25.05,
+        # docs/qwen36.md#flint: 40B, 2.5B active (256 experts, 6 a token), 49 layers; the dense part 1.9 GB
+        ram_min_gb=8, ram_good_gb=28, dense_gb=1.9, rank=29, size_class="small",
+        summary="40B MoE, 2.5B active, text and tools, Apache 2.0; unsloth's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/qwen36.md#flint",
+        resident_gb=1.9, experts_gb=23.15, dense_read_gb=1.6, active_gb=2.14, layers=49),
+    CatalogModel(
+        id="flint-q3", family="qwen36", name="Flint UD-Q3_K_XL",
+        repo="unsloth/Flint-GGUF",
+        include=("flint-UD-Q3_K_XL.gguf",), disk_gb=18.49,
+        ram_min_gb=7, ram_good_gb=21, dense_gb=1.9, rank=27, size_class="small",
+        summary="Flint with 3-bit experts, for 16 to 24 GB of RAM; unsloth's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/qwen36.md#flint",
+        resident_gb=1.95, experts_gb=16.54, dense_read_gb=1.62, active_gb=2.01, layers=49),
+    CatalogModel(
         id="bonsai-27b", family="qwen36", name="Ternary-Bonsai-2.5-27B Q2_0",
         repo="prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
         include=("Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",), disk_gb=7.91,

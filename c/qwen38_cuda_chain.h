@@ -4621,7 +4621,10 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
     if (q38cc_df(m)) {   /* DFlash2's drafter: a chunk's rows, or a layer-major segment's */
         int need = rows;
         if (S > rows && q38cc_layer_major()) { int SEG = (q38cc_lm_rows() / rows > 0 ? q38cc_lm_rows() / rows : 1) * rows; need = S < SEG ? S : SEG; }
-        if (!df_reserve(&g_q38_df, need, m->kv_cap)) { fprintf(stderr, "[dflash] device memory for the drafter's rows refused: drafts off\n"); g_q38_df.on = 0; }
+        if (!df_reserve(&g_q38_df, need, m->kv_cap)) {   /* and its weights off the device, as qwen36's */
+            fprintf(stderr, "[dflash] device memory for the drafter's rows refused: drafts off, the drafter's memory back to the chain\n");
+            cc_finish(); df_free(&g_q38_df);
+        }
     }
     double w0 = ch->wait_ms, h0 = ch->host_ms;
     ch->pc_prompt = q38cc_pc_take(ch, m, S);   /* a short prompt's pooled experts on the CPU */
