@@ -148,7 +148,11 @@ class RegistryTests(unittest.TestCase):
             self.assertFalse(retained["reviewed_integration"])
             self.assertFalse(retained["default_promoted"])
             self.assertFalse(retained["installed"])
-            expected = ("CONFIGURED_FULL_CPU_RECEIPT_EVALUATED_ACTUAL_RECIPIENT_AUDIT_OPEN"
+            expected = ("NATIVE_C_RECEIPT_EVALUATED_PYTHON_AND_RECIPIENT_AUDIT_OPEN"
+                        if "native_C_continuation" in self.registry
+                        else "TARGETED_PREFIX_VALIDATED_C_CONTINUATION_OPEN_AUDIT_HELD"
+                        if "targeted_fixture_and_configuration" in self.registry
+                        else "CONFIGURED_FULL_CPU_RECEIPT_EVALUATED_ACTUAL_RECIPIENT_AUDIT_OPEN"
                         if "configured_full_CPU_regression" in self.registry
                         else "FIXTURE_REPAIRS_VALIDATED_GENERATED_QWEN_G5_SCOPE_OPEN"
                         if "fixture_repairs" in self.registry

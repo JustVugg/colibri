@@ -1445,7 +1445,7 @@
       },
       {
         "id": "DORY-M03",
-        "version": 7,
+        "version": 8,
         "original_mechanism_id": "M03",
         "source_commit": "f84e14b1631d27cf5c9b20cd0fb7cdcf2fc97bbb",
         "source_registry_id": "DORY-STATIC-TRANSFER-2026-11-28",
@@ -1552,15 +1552,17 @@
             "retained-summary.json",
             "regression-summary.json",
             "fixture-stage-summary.json",
-            "full-regression-summary.json"
+            "full-regression-summary.json",
+            "targeted-stage-summary.json"
           ],
           "regression": "Actual retained-header1612-draw and609-check gates x3; normal-host prefix x radix four corners; no full configured G5 credit",
           "confidence": "two balanced process pairs per history; model/hardware/regime bounded, no confidence interval",
           "acceptance_status": "retained_default_off_bounded_G4_G5_pending",
           "pr": "https://github.com/JustVugg/colibri/pull/3161",
           "next_actions": [
-            "Resolve fixture-geometry and remaining Make inspection gaps with smallest source/configuration tests",
-            "Use hash-verified cached C artifacts only under separately frozen continuation; no full-suite success or actual-recipient audit credit yet"
+            "Evaluate exact-source native C continuation and explicit duplicate/skip ledger",
+            "Retain unresolved full-suite inspection negatives; bind fixture geometries separately before fresh Python qualification",
+            "No actual-recipient audit, other-model gain or G5 credit from targeted fixture/probe evidence"
           ]
         }
       },
@@ -2062,6 +2064,14 @@
         "evidence": "full-regression-summary.json",
         "finding": "Fresh configured native/Python inventory and per-test skip/negative ledger retained; no admission/completion/skip is passed gain or promotion",
         "G5": "HOLD: actual-recipient HTTP/tools/cancel/default-selector/rollback audit and any configured failures/gaps remain unresolved"
+      },
+      {
+        "id": "CASCADE-FB-013",
+        "to": "Dory",
+        "kind": "prefix320_fixture_and_cache_admission",
+        "evidence": "targeted-stage-summary.json",
+        "finding": "320 fixture resolves the six native prefix-store errors under the unchanged contract; dedicated routing keeps128 and320 workload geometries separate. Focused Make/Vulkan probes succeed in both environments but do not reproduce or close the original all-target/flavour/full-suite failures.",
+        "G5": "HOLD; admission is not C execution"
       }
     ],
     "coverage": {
@@ -2205,6 +2215,14 @@
       "sampler_Make_dependency_repair": {
         "wall_s": 5.396915899997111,
         "GPU_jobs": 0
+      },
+      "targeted_fixture_discrimination": {
+        "wall_s": 10.804072899991297,
+        "GPU_jobs": 0
+      },
+      "prefix_fixture_binding": {
+        "wall_s": 1.5170402000076137,
+        "GPU_jobs": 0
       }
     },
     "live_recheck": {
@@ -2228,8 +2246,8 @@
     },
     "next_experiment": {
       "id": "CASCADE-Q36-G5-PROPOSAL",
-      "status": "CONFIGURED_FULL_CPU_RECEIPT_EVALUATED_ACTUAL_RECIPIENT_AUDIT_OPEN",
-      "minimum_test": "Pin a vocabulary-appropriate prefix-store fixture and discriminate remaining OLMOE/Make/Vulkan inspection failures. Separately freeze any identity-verified C-cache continuation; do not rebuild completed artifacts or repeat the full suite blindly. Actual-recipient audit stays disabled pending evaluation/release.",
+      "status": "TARGETED_PREFIX_VALIDATED_C_CONTINUATION_OPEN_AUDIT_HELD",
+      "minimum_test": "Evaluate frozen cache-preserving native continuation. Retain original all-target Make/Vulkan failures despite focused non-reproduction; separately configure128 and320 Python fixtures before any full requalification. Recipient GPU audit remains disabled.",
       "owner": "Cascade qualification proposal; parent/maintainer reviewed shared-code integration",
       "gpu_jobs_launched": 0,
       "model_gain": null,
@@ -3009,6 +3027,73 @@
       "scope": "Read-only inventory after all C-build/Python stages; does not reconstruct availability at timeout",
       "passed_credit": false,
       "reuse_gate": "Any later continuation must freeze a separate bounded plan, verify source/build/dependency identity and binary completeness before execution; no rebuild/test retry launched here"
+    },
+    "targeted_fixture_and_configuration": {
+      "id": "CASCADE-Q36-G5-TARGETED-STAGE-001",
+      "evidence": [
+        "targeted-discrimination-plan.json",
+        "targeted-discrimination-results.json",
+        "prefix-fixture-binding-plan.json",
+        "prefix-fixture-binding-results.json",
+        "targeted-stage-summary.json",
+        "TARGETED_STAGE_RESULTS.md"
+      ],
+      "unmodified_prefix_store": {
+        "source_commit": "ba3daa7f3c53276f7c9383ee4a39ac4ff4ef726c",
+        "tests": 6,
+        "all_pass": true,
+        "host_sha256": "7ff9a14efa371767310b3c5805ac8497d86b6f8f98e0daabc5c18393ad64d574",
+        "wall_s": 10.804072899991297
+      },
+      "fixture_binding": {
+        "source_commit": "a99666bbad739323785b6efa95495bb21bae4228",
+        "tests": 9,
+        "all_pass": true,
+        "original128_preserved": true,
+        "wall_s": 1.5170402000076137
+      },
+      "focused_probes": [
+        {
+          "condition": "sanitized",
+          "OLMOE_command_found": true,
+          "Vulkan_preprocessing_succeeded": true
+        },
+        {
+          "condition": "explicit-native",
+          "OLMOE_command_found": true,
+          "Vulkan_preprocessing_succeeded": true
+        }
+      ],
+      "interpretation": "320 fixture resolves the six native prefix-store errors under the unchanged contract; dedicated routing keeps128 and320 workload geometries separate. Focused Make/Vulkan probes succeed in both environments but do not reproduce or close the original all-target/flavour/full-suite failures.",
+      "old_negatives_waived": false,
+      "G5": "HOLD"
+    },
+    "C_cache_continuation_admission": {
+      "evidence": [
+        "C-cache-continuation-plan.json",
+        "C-cache-preflight.json",
+        "C-cache-invalidation-diagnostic.json",
+        "C-cache-continuation-plan-v2.json",
+        "C-cache-preflight-v2.json"
+      ],
+      "original_preflight_complete": false,
+      "v2_preflight_complete": true,
+      "native_sources_verified": 666,
+      "sealed_cached_entries": 135,
+      "configured_raw_entries": 295,
+      "configured_unique_entries": 291,
+      "duplicate_aliases": {
+        "tests/test_v4_hybrid_policy.exe": 2,
+        "tests/test_k3_fill_budget.exe": 2,
+        "tests/test_v4_gpu_devices.exe": 2,
+        "tests/test_v4_bank_pair.exe": 2
+      },
+      "allowed_planned_refresh": [
+        "tests/test_olmoe_segment_lifecycle.exe"
+      ],
+      "historical_compiler_byte_identity": "not retrospectively reconstructed; current compiler hash and prior path/version are explicit",
+      "native_passed_credit": false,
+      "G5": "HOLD"
     }
   }
 }

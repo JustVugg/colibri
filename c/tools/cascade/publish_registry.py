@@ -531,6 +531,51 @@ def main():
         cue["cascade"]["next_actions"] = [
             "Resolve fixture-geometry and remaining Make inspection gaps with smallest source/configuration tests",
             "Use hash-verified cached C artifacts only under separately frozen continuation; no full-suite success or actual-recipient audit credit yet"]
+    targeted_path = OUT / "targeted-stage-summary.json"
+    if targeted_path.exists():
+        stage = json.loads(targeted_path.read_text())
+        registry["targeted_fixture_and_configuration"] = {
+            "id": stage["id"], "evidence": ["targeted-discrimination-plan.json",
+                "targeted-discrimination-results.json", "prefix-fixture-binding-plan.json",
+                "prefix-fixture-binding-results.json", "targeted-stage-summary.json", "TARGETED_STAGE_RESULTS.md"],
+            "unmodified_prefix_store": stage["unmodified_prefix_store"],
+            "fixture_binding": stage["fixture_binding"], "focused_probes": stage["focused_probes"],
+            "interpretation": stage["interpretation"], "old_negatives_waived": False, "G5": "HOLD"}
+        registry["C_cache_continuation_admission"] = {
+            "evidence": ["C-cache-continuation-plan.json", "C-cache-preflight.json",
+                         "C-cache-invalidation-diagnostic.json", "C-cache-continuation-plan-v2.json",
+                         "C-cache-preflight-v2.json"],
+            **stage["C_admission"], "native_passed_credit": False, "G5": "HOLD"}
+        registry["evidence_cost"]["targeted_fixture_discrimination"] = {
+            "wall_s": stage["unmodified_prefix_store"]["wall_s"], "GPU_jobs": 0}
+        registry["evidence_cost"]["prefix_fixture_binding"] = {
+            "wall_s": stage["fixture_binding"]["wall_s"], "GPU_jobs": 0}
+        registry["next_experiment"]["status"] = "TARGETED_PREFIX_VALIDATED_C_CONTINUATION_OPEN_AUDIT_HELD"
+        registry["next_experiment"]["minimum_test"] = "Evaluate frozen cache-preserving native continuation. Retain original all-target Make/Vulkan failures despite focused non-reproduction; separately configure128 and320 Python fixtures before any full requalification. Recipient GPU audit remains disabled."
+        cue = next(c for c in registry["cues"] if c["id"] == "DORY-M03")
+        cue["version"] = 8
+        cue["cascade"]["actual_results"].append("targeted-stage-summary.json")
+        cue["cascade"]["next_actions"] = [
+            "Evaluate exact-source native C continuation and explicit duplicate/skip ledger",
+            "Retain unresolved full-suite inspection negatives; bind fixture geometries separately before fresh Python qualification",
+            "No actual-recipient audit, other-model gain or G5 credit from targeted fixture/probe evidence"]
+        registry["feedback"].append({
+            "id": "CASCADE-FB-013", "to": "Dory", "kind": "prefix320_fixture_and_cache_admission",
+            "evidence": "targeted-stage-summary.json", "finding": stage["interpretation"],
+            "G5": "HOLD; admission is not C execution"})
+    continuation_path = OUT / "C-continuation-summary.json"
+    if continuation_path.exists():
+        continuation = json.loads(continuation_path.read_text())
+        registry["native_C_continuation"] = continuation
+        registry["evidence_cost"]["native_C_continuation"] = {
+            "wall_s": continuation["wall_s"], "GPU_jobs": 0}
+        registry["procedure"]["gate_status"]["G5"] = continuation["G5"]
+        registry["next_experiment"]["status"] = "NATIVE_C_RECEIPT_EVALUATED_PYTHON_AND_RECIPIENT_AUDIT_OPEN"
+        registry["next_experiment"]["minimum_test"] = "Discriminate remaining native/inspection negatives with matched scope, account for skip coverage, then separately release actual-recipient HTTP/tools/cancel/default/rollback qualification"
+        registry["feedback"].append({
+            "id": "CASCADE-FB-014", "to": "Dory", "kind": "identity_gated_native_C_continuation",
+            "evidence": "C-continuation-summary.json", "G5": continuation["G5"],
+            "finding": "Native receipt and duplicate/skip/negative ledger retained; no earlier unsuccessful suite or recipient audit waived"})
     donor["cascade"] = registry
     target = ROOT / source_path
     target.parent.mkdir(parents=True, exist_ok=True)

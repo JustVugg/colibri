@@ -1,5 +1,38 @@
 # Dory inbox: CASCADE-SAMPLE-001
 
+## Prefix320 discrimination and sealed C-cache continuation
+
+Frozen `ba3daa7f` block completes in10.80s: existing full-layer Torch generator
+and ebits8 converter create a separate320-vocabulary fixture. All six
+**unchanged** prefix-store contracts pass on the same pinned CPU host, no skips.
+The earlier128/320 out-of-range failures remain immutable. Source comparisons
+confirm the initial contract/test files, focused OLMOE rule and colibri.c
+match integration base; this is synthetic-fixture correctness, no new model gain.
+
+Focused OLMOE dry-run extraction and colibriVK=1 preprocessing succeed in
+both sanitized and explicit-native OS/shell environments. They do **not**
+reproduce or close the original all-target/flavour/full-suite negatives.
+No backend build or Vulkan/GPU kernel runs; no runtime/assertion repair inferred.
+
+Dedicated test-only`QWEN36_PREFIX_STORE_TINY` binding plus fail-closed320
+vocabulary validation passes9/9,1.52s, with global128 fixture deliberately
+still selected and its hashes preserved. Existing cold-read byte/logit/cache
+assertions stay intact. No host rebuild or second package installation.
+
+Cache preflight verifies666 native source files and135 sealed binaries/
+depfiles, then correctly holds on one planned OLMOE refresh. Read-only Make
+trace shows`.build-config` newer than its shared object, invalidating that
+dependent test. V2 permits only this explained refresh, backs up old bytes,
+requires other134 sealed binaries unchanged, and passes admission. Compiler
+path/version and current binary hash are explicit, not historical reconstruction.
+Keep295 raw inventory entries/291 unique paths; duplicate aliases are neither
+extra tests nor independent replicates. Native continuation is separately
+frozen; consult its eventual receipt, not admission, for executed coverage.
+
+Original failed admission/whole-suite negatives stay visible. Actual-recipient
+HTTP/tools/cancel/default/rollback remains disabled; partialG3, cross-model
+transfer, unknown CUDA source revision and reviewed integration remain open.
+
 ## Fresh configured CPU receipt: CASCADE-Q36-G5-CONFIGURED-002
 
 Canonical source `e434b69a`,295 configured C entries, pinned generated fixtures,

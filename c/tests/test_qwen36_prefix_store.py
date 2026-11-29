@@ -16,6 +16,9 @@ The fixture's byte tokenizer gains the special token that opens a message (<|im_
 fixture's 320), so the engine finds where a prompt's messages start. On the CPU every logit is the fresh
 read's; QWEN36_PS_BACKEND=vulkan|cuda runs both engines on that chain, where a prompt cut elsewhere adds
 its tiles in another order: the same top five, within 1e-4.
+
+QWEN36_PREFIX_STORE_TINY selects this 320-token fixture separately from
+QWEN36_TINY when the seed/dump/teacher-forcing tests use their 128-token fixture.
 """
 import json
 import os
