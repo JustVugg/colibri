@@ -1,8 +1,23 @@
 name: Cascade evidence
 on:
+  push:
+    branches: ['feat/colibri-optimisation-cascade']
+    paths:
+      - 'c/tools/cascade/**'
+      - 'c/qwen36_sample.h'
+      - 'c/coli_env.h'
+      - 'c/Makefile'
+      - 'c/tests/test_qwen36_sample*'
+      - 'docs/experiments/cascade/**'
+      - 'docs/experiments/dory-native/TRANSFER_REGISTRY.json'
+      - '.github/workflows/cascade-evidence.yml'
   pull_request:
     paths:
       - 'c/tools/cascade/**'
+      - 'c/qwen36_sample.h'
+      - 'c/coli_env.h'
+      - 'c/Makefile'
+      - 'c/tests/test_qwen36_sample*'
       - 'docs/experiments/cascade/**'
       - 'docs/experiments/dory-native/TRANSFER_REGISTRY.json'
       - '.github/workflows/cascade-evidence.yml'
@@ -20,3 +35,5 @@ jobs:
       - run: python c/tools/cascade/test_registry.py -v
       - run: python c/tools/cascade/test_serving.py -v
       - run: python c/tools/cascade/test_holdout.py -v
+      - run: python c/tools/cascade/test_retained.py -v
+      - run: python c/tools/cascade/qualify_retained.py --cc gcc --cpu-only --output cascade-ci-retained.json

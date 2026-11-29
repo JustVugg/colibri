@@ -122,11 +122,12 @@ def loaded_modules(proc):
 
 
 class Engine:
-    def __init__(self, exe, env, timeout_s=240):
+    def __init__(self, exe, env, timeout_s=240, expect_diagnostics=True):
         self.begin = time.perf_counter()
         self.deadline = self.begin + timeout_s
         self.events = queue.Queue()
         self.diagnostics = {}
+        self.expect_diagnostics = expect_diagnostics
         self.logs = []
         self.proc = subprocess.Popen([str(exe)], cwd=exe.parent, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -208,7 +209,7 @@ class Engine:
                 break
         # stderr record precedes DONE in native code, but the pipe reader can lag.
         until = min(self.deadline, time.perf_counter() + 2)
-        while rid not in self.diagnostics and time.perf_counter() < until:
+        while getattr(self, "expect_diagnostics", True) and rid not in self.diagnostics and time.perf_counter() < until:
             time.sleep(.001)
         diag = self.diagnostics.get(rid)
         generated = int(done[3])
