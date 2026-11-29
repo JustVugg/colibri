@@ -171,7 +171,7 @@ class ThePick(unittest.TestCase):
         self.assertEqual((model, est["tier"]), ("inkling2-mini-iq2", "ram"))
 
     def test_a_desktop_with_32_gb_and_no_card(self):
-        self.assertEqual(pick(machine(32, 50), "cpu")[0], "qwen36-35b")
+        self.assertEqual(pick(machine(32, 50), "cpu")[0], "flint-q3")   # 2 GB a token of 2.5B active: from RAM fastest
 
     def test_a_small_card_holds_the_dense_part_and_some_experts(self):
         model, est = pick(machine(32, 45, [("NVIDIA GeForce RTX 3060", 12)]), "cuda")
@@ -221,7 +221,7 @@ class ThePick(unittest.TestCase):
     def test_the_disk_and_the_ram_still_decide(self):
         self.assertEqual(pick(machine(4, 20), "cpu")[0], None)
         model, _ = pick(machine(64, 60, [("NVIDIA GeForce RTX 4090", 24)]), "cuda", disk_gb=60)
-        self.assertEqual(model, "bonsai-27b")   # Qwen3.8's 80 GB do not fit the disk; the ternary 27B's 7.9 do
+        self.assertEqual(model, "qwen38-27b")   # Qwen3.8's 80 GB do not fit the disk; the dense 27B's 17.7 on the card do
 
     def test_the_menu_lists_the_smooth_ones_by_capability_then_the_rest(self):
         rows = setup_catalog.recommend(67 * GB, 160 * GB, fit=D,
