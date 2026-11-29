@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **`tools/datapoint.py` measures Qwen3-Coder again.** Its persistent campaign rendered the prompts
+  with the qwen36 family's template instead of the checkpoint's own, so Qwen3-Coder-30B-A3B ended
+  every rotating prompt on its first token (0 tokens, 0.00 tok/s) while chat worked (#3174). The
+  prompts now take the template `coli serve` uses, and a request that ends on its first token is
+  said instead of passing as a 0.00 tok/s row.
 - **Windows: a click in colibri's console no longer stops the chat.** With the console's QuickEdit
   a click in its window starts a selection, and until it ends every program writing to the console
   waits: the gateway and the chat UI log a line a request, so after two or three chats the page
@@ -39,6 +44,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### New
 
+- **`COLI_HF_XET=1`: `coli setup` downloads through `huggingface_hub` (Xet).** On a host where the
+  built-in downloader measured 17 to 38 MB/s, `huggingface_hub` with `hf_xet` measured about 96 MB/s
+  (#3179). Opt-in: every file is checked as before, the log names the downloader and each large
+  file's rate, and the built-in downloader takes over when the library is missing, fails, or is the
+  2.5.0 the report found broken.
 - **qwen36: teacher forcing (`TF=1`), colibri's for this engine.** On a `.json` reference the
   engine feeds `full_ids` through the model as a prompt, 256 rows at a time, reads every row's
   logits out and compares each position's argmax with the reference's `tf_pred`, the prompt's
