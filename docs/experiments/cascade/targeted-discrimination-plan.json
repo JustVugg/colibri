@@ -1,0 +1,43 @@
+{
+  "id": "CASCADE-Q36-G5-TARGETED-001",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "prior": "Preserve full-regression-results.json and its3 failures/6 errors/3 failed subtests/711 skips, C timeout and no-C-execution disposition",
+  "scope": "Small CPU fixture/configuration discrimination only; no full-suite repeat, C-cache execution or GPU recipient release",
+  "source_controls": [
+    "Compare prefix-store and Make/Vulkan test files to integration-base blobs",
+    "Compare focused OLMOE rule and colibri preprocessing source to integration base",
+    "Reuse pinned unchanged CPU host only after source/header/hash checks"
+  ],
+  "Make_Vulkan_probe": {
+    "conditions": [
+      "Original sanitized worker environment with no OS/SHELL marker",
+      "Same source/compiler/Make with native OS=Windows_NT and explicit approved sh"
+    ],
+    "operations": [
+      "Read Make EXE and AUTODEP_BINS via existing test helper",
+      "Ask existing helper for only OLMOE focused-rule dry-run command and capture its output key",
+      "Dry-run only colibri VK=1, then use existing Vulkan test helper to preprocess only that source and retain exact stderr/flags"
+    ],
+    "constraints": "No whole-flavour test scan, backend build, test assertion change, Vulkan kernel or real GPU work",
+    "prediction": "Environment/command extraction or preprocessing configuration may explain observations; no causal attribution until captured"
+  },
+  "prefix_fixture": {
+    "environment": "Reuse pinned private CPU Torch environment from qwen-fixture-build-v3.json; verify lock and generator source identities; no package changes or downloads",
+    "recipe": "Existing make_qwen36_tiny.py --ref-mode full --vocab320 --seed20260817 --emit-ref, followed by existing convert_qwen36.py --ebits8",
+    "independence": "Existing independent Torch full-layer reference, never C-derived",
+    "input_block": "320 vocabulary is the existing prefix-store contract's required geometry; the128 fixture and its recorded errors remain unchanged",
+    "tests": "Exactly tests.test_qwen36_prefix_store.Qwen36PrefixStoreTest: six unchanged methods, no skips permitted",
+    "selector": "DORY_CPU_SAMPLE_RADIX=1; greedy prefix/logit equivalence checks do not constitute new sampler speed or cross-model gain proof",
+    "prediction": "Proper320-vocab input resolves out-of-range token300 errors without changing weights, numerical/cold-reference assertions or cache semantics"
+  },
+  "budget": {
+    "maximum_total_wall_s": 180,
+    "maximum_probe_wall_s": 45,
+    "maximum_generation_wall_s": 60,
+    "maximum_test_wall_s": 60,
+    "GPU_jobs": 0,
+    "automatic_retry": false
+  },
+  "stop": "Unexpected source/artifact mismatch, failed generator/test or timeout is HOLD with logs; no retries/precision changes/test weakening",
+  "G5": "HOLD regardless: full C execution, any remaining full-suite negatives and actual-recipient audit are not credited here"
+}
