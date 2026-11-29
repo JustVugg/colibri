@@ -74,6 +74,7 @@
 #include "coli_kv_plan.h"   /* COLI_KV_PLAN: the KV for the whole context at once */
 #include "vk_chain.h"
 #include "vk_kvsplit.h"
+#include "kv16.h"           /* kv16_pack: the host's latent rows rounded into a float16 mirror */
 
 #define G53C_HOST 0
 #define G53C_DEV  1
@@ -92,6 +93,8 @@ typedef struct {
     VkcMlaCache *kv; VkcBuf **ik, **ig, **pk, **win, **st;
     int *kv_valid, *pool_valid;
     int *mla_ord, n_mla, dev_rows;            /* the MLA layers' order; device latent rows a layer */
+    int lat16;                                /* the latent mirror in float16 (g53c_lat16_want, the whole mirror) */
+    uint16_t *lat16_up; size_t lat16_cap;     /* a host row block rounded before its upload */
     VkcKvSplit ks;                            /* the split past the device's budget (ks.on) */
     VkcMlaCache kvtmp;                        /* the split: a step's new rows before their slots */
     VkcMlaScratch sc;
@@ -478,6 +481,18 @@ static int g53c_res(VkcBuf **b, size_t floats, int kind) {
 }
 static int g53c_scratch(G53Chain *ch, const GModel *m, int rows, int ctx);
 
+/* COLI_VK_KV16 (on): the MLA layers' latent mirror in float16 where the device takes it (vkc_mla_lat16_ready) and
+ * the mirror is whole; the host's cache stays float32, so the device's attention reads each position's latent
+ * rounded to the nearest half. Half the latent's room: the plan keeps twice the context before the split (which
+ * keeps float32). The index keys, pool gates and pooled keys stay float32. */
+static int g53c_lat16_env(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_KV16"); on = !(e && *e == '0'); }
+    return on;
+}
+static int g53c_lat16_want(const Cfg *c) {
+    return g53c_lat16_env() && c->kv_lora % 2 == 0 && (!vkc_ready() || vkc_mla_lat16_ready());
+}
 /* The fit (vkc_fit), before any upload: each layer's device bytes (the mHC mixes and its
  * matrices as g53c_setup uploads them, its share of the parameter arena, a KDA layer's
  * state and window, an MLA layer's caches at the first size g53c_mirror gives them), the
@@ -504,7 +519,8 @@ static void g53c_fit_plan(GModel *m) {
         }
         lb[i] += g53c_arena_floats(c, i) * sizeof(float);
         if (c->is_full[i])
-            mir[i] = vkc_fit_buf((size_t)cap0 * c->kv_lora * sizeof(float)) + 2 * vkc_fit_buf((size_t)ctx0 * ID * sizeof(float)) +
+            mir[i] = vkc_fit_buf((size_t)cap0 * c->kv_lora * (g53c_lat16_want(c) ? 2 : sizeof(float))) +
+                     2 * vkc_fit_buf((size_t)ctx0 * ID * sizeof(float)) +
                      vkc_fit_buf((size_t)(ctx0 / c->index_kpool + 1) * ID * sizeof(float));
         else
             lb[i] += vkc_fit_buf((size_t)3 * P * c->conv_k * sizeof(float)) +
@@ -752,25 +768,42 @@ static int g53c_mirror(G53Chain *ch, const GModel *m, int need, int limit, int r
     if (coli_kv_plan()) cap = limit;   /* planned: the slot's whole context at the first, never grown (coli_kv_plan.h) */
     if (cap > limit) cap = limit;
     if (cap < need) return 0;
-    size_t row = (size_t)c->kv_lora * sizeof(float);
-    if (ch->n_mla && !vkc_kv_plan(&ch->ks, g53c_name(ch), ch->n_mla, row, cap, rows, 1, (size_t)ch->n_mla * ch->dev_rows * row)) return 0;
+    /* float16 first (half the room); a mirror that still needs the split keeps float32, which the split's slots take */
+    int h = g53c_lat16_want(c);
+    size_t row = (size_t)c->kv_lora * (h ? 2 : sizeof(float)), held = (size_t)ch->n_mla * ch->dev_rows * c->kv_lora * (ch->lat16 ? 2 : 4);
+    g_vkc_kv_quiet = h;   /* the float16 trial says nothing: the plan that stands does */
+    const int planned = !ch->n_mla || vkc_kv_plan(&ch->ks, g53c_name(ch), ch->n_mla, row, cap, rows, 1, held);
+    g_vkc_kv_quiet = 0;
+    if (!planned) return 0;
+    if (h && ch->ks.on) {
+        h = 0; row = (size_t)c->kv_lora * sizeof(float);
+        if (ch->n_mla && !vkc_kv_plan(&ch->ks, g53c_name(ch), ch->n_mla, row, cap, rows, 1, held)) return 0;
+    }
     int dr = ch->ks.on ? ch->ks.rows : cap;
     for (int i = lo; i < hi; i++) {
         if (!c->is_full[i]) continue;
         vkc_free(ch->kv[i].lat); vkc_free(ch->ik[i]); vkc_free(ch->ig[i]); vkc_free(ch->pk[i]);
-        ch->kv[i] = (VkcMlaCache){NULL, NULL, 0}; ch->ik[i] = ch->ig[i] = ch->pk[i] = NULL;
+        ch->kv[i] = (VkcMlaCache){NULL, NULL, 0, 0}; ch->ik[i] = ch->ig[i] = ch->pk[i] = NULL;
         ch->kv_valid[i] = ch->pool_valid[i] = 0;
     }
     ch->cap = 0; ch->dev_rows = 0;
     for (int i = lo; i < hi; i++) {
         if (!c->is_full[i]) continue;
-        ch->kv[i].lat = vkc_buf((size_t)dr * c->kv_lora * sizeof(float), VKC_DEV); ch->kv[i].cap = dr;
+        ch->kv[i].lat = vkc_buf((size_t)dr * c->kv_lora * (h ? 2 : sizeof(float)), VKC_DEV); ch->kv[i].cap = dr; ch->kv[i].h = h;
         ch->ik[i] = vkc_buf((size_t)cap * ID * sizeof(float), VKC_DEV);
         ch->ig[i] = vkc_buf((size_t)cap * ID * sizeof(float), VKC_DEV);
         ch->pk[i] = vkc_buf((size_t)(cap / pool + 1) * ID * sizeof(float), VKC_DEV);
         if (!ch->kv[i].lat || !ch->ik[i] || !ch->ig[i] || !ch->pk[i]) return 0;
     }
-    ch->cap = cap; ch->dev_rows = dr;
+    ch->cap = cap; ch->dev_rows = dr; ch->lat16 = h;
+    static int said = -1;
+    if (ch->n_mla && said != h) {
+        said = h;
+        fprintf(stderr, "[VK] %s chain: the MLA latent mirror in %s (%.1f MiB a layer at %d positions)%s\n", g53c_name(ch),
+                h ? "float16" : "float32", (double)dr * c->kv_lora * (h ? 2 : 4) / 1048576.0, dr,
+                h ? "" : g53c_lat16_env() ? (ch->ks.on ? "; the split keeps float32" : "; the device takes no float16 latent")
+                                          : "; COLI_VK_KV16=0");
+    }
     return 1;
 }
 
@@ -797,7 +830,17 @@ static int g53c_push(G53Chain *ch, const GModel *m, const GSession *s, int start
             ok = vkc_kv_push(&ch->ks, ch->mla_ord[i], &pl, 1, start);
         }
         if (n <= 0 || !ok) continue;
-        ok = (ch->ks.on || vkc_write(ch->kv[i].lat, (size_t)t0 * K, ls->latent + (size_t)t0 * K, (size_t)n * K * sizeof(float))) &&
+        if (ok && !ch->ks.on && ch->kv[i].h) {   /* float16: the host's rows rounded as the device rounds its own */
+            size_t e = (size_t)n * K;
+            if (ch->lat16_cap < e) {
+                uint16_t *nb = realloc(ch->lat16_up, e * sizeof *nb);
+                if (!nb) return 0;
+                ch->lat16_up = nb; ch->lat16_cap = e;
+            }
+            kv16_pack(ch->lat16_up, ls->latent + (size_t)t0 * K, (int64_t)e);
+            ok = vkc_write(ch->kv[i].lat, (size_t)t0 * K / 2, ch->lat16_up, e * 2);
+        } else if (ok && !ch->ks.on) ok = vkc_write(ch->kv[i].lat, (size_t)t0 * K, ls->latent + (size_t)t0 * K, (size_t)n * K * sizeof(float));
+        ok = ok &&
              vkc_write(ch->ik[i], (size_t)t0 * ID, ls->ikeys + (size_t)t0 * ID, (size_t)n * ID * sizeof(float)) &&
              vkc_write(ch->ig[i], (size_t)t0 * ID, ls->igates + (size_t)t0 * ID, (size_t)n * ID * sizeof(float));
         ch->kv_valid[i] = start;

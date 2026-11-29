@@ -1161,7 +1161,9 @@ def _glm53_chain_layout(info, env, vulkan):
                 except ValueError:
                     ctx0 = 8192
             cap0 = min(ctx0, 32768)
-            size += (vk_buf_bytes(cap0 * kvl * 4) + 2 * vk_buf_bytes(ctx0 * ID * 4) +
+            # the latent in float16 (COLI_VK_KV16, on; g53c_lat16_want), the index keys and gates float32
+            lat = 2 if str(env.get("COLI_VK_KV16", "1"))[:1] != "0" and kvl % 2 == 0 else 4
+            size += (vk_buf_bytes(cap0 * kvl * lat) + 2 * vk_buf_bytes(ctx0 * ID * 4) +
                      vk_buf_bytes((ctx0 // pool + 1) * ID * 4))
         else:
             a = p + "self_attn."
