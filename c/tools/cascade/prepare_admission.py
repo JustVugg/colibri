@@ -121,7 +121,15 @@ def main():
             plan["build_block"]["actual_backend_provenance"] = build.get("backend_provenance")
             plan["build_block"]["artifacts"] = build.get("artifacts")
             plan["build_block"]["runtime_revision_known"] = False
-            plan["execution_caveat"] = "Retained backend binary revision unknown; same hash in all arms. Ambient desktop allowed/preserved, no physical exclusivity claim or deployment."
+        plan["execution_caveat"] = "Retained backend binary revision unknown; same hash in all arms. Ambient desktop allowed/preserved, no physical exclusivity claim or deployment."
+        plan["version"] = 2
+        plan["environment"]["COLI_CUDA"] = "1"
+        plan["setup_correction"] = {
+            "prior_evidence": "serving-diagnostic-setup-rejected.json",
+            "reason": "COLI_CUDA_CHAIN selects the route but native runtime also requires COLI_CUDA=1; initial warmup never reached chain and yielded no measured requests",
+            "decision": "One explicit mechanical launch correction under autonomous approval, not a performance rescue. Preserve initial ten useful starts and count one rejected setup separately.",
+            "extra_starts_authorized_by_interpretation": 1}
+        plan["cost_bounds"]["total_model_process_starts_max"] = 11
     (OUT / "serving-admission.json").write_text(json.dumps(plan, indent=2) + "\n")
     print(json.dumps({"id": plan["id"], "status": plan["status"],
                       "target": plan["target"], "blocks": plan["workload_blocks"],

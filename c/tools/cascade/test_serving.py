@@ -59,6 +59,12 @@ class ServingHarnessTests(unittest.TestCase):
         self.assertEqual(auth["verbatim"], "Appproved all for authonomous development")
         self.assertIn("No termination of unowned processes or interruption of applications", auth["preservation"])
 
+    def test_cuda_enable_is_distinct_from_chain_selector(self):
+        root = Path(__file__).resolve().parents[3]
+        plan = json.loads((root / "docs/experiments/cascade/serving-admission.json").read_text())
+        self.assertEqual(plan["environment"]["COLI_CUDA"], "1")
+        self.assertEqual(plan["environment"]["COLI_CUDA_CHAIN"], "1")
+
 
 if __name__ == "__main__":
     unittest.main()

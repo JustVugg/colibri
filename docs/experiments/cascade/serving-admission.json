@@ -1,6 +1,6 @@
 {
   "id": "CASCADE-Q36-SERVE-001",
-  "version": 1,
+  "version": 2,
   "cue": "DORY-M03",
   "procedure": "ADAPTIVE_TRANSFER_DOE, existing G0-G5",
   "status": "USER_AUTHORIZED_BOUNDED_LOCAL_TRIAL",
@@ -89,7 +89,8 @@
     "COLI_CUDA_CHAIN": "1",
     "OMP_NUM_THREADS": "8",
     "COLI_NO_OMP_TUNE": "1",
-    "USAGE_SAVE": "0"
+    "USAGE_SAVE": "0",
+    "COLI_CUDA": "1"
   },
   "environment_rules": [
     "SNAP is the existing registered qwen35-9b-q6 directory, read-only",
@@ -175,7 +176,7 @@
     "total experiment/setup/build/monitor wall time, all starts including failures"
   ],
   "cost_bounds": {
-    "total_model_process_starts_max": 10,
+    "total_model_process_starts_max": 11,
     "wall_timeout_seconds_per_start": 240,
     "campaign_wall_cap_seconds": 1800,
     "concurrency": 1,
@@ -191,5 +192,11 @@
   },
   "rollback": "Terminate private processes, remove no installed files; retain original runtime/profile/model hashes. Parent alone integrates any shared patch.",
   "feedback": "Append observed fractions, pair results, failures and decision to existing TRANSFER_REGISTRY.json cascade section; preserve synthetic negatives",
-  "execution_caveat": "Retained backend binary revision unknown; same hash in all arms. Ambient desktop allowed/preserved, no physical exclusivity claim or deployment."
+  "execution_caveat": "Retained backend binary revision unknown; same hash in all arms. Ambient desktop allowed/preserved, no physical exclusivity claim or deployment.",
+  "setup_correction": {
+    "prior_evidence": "serving-diagnostic-setup-rejected.json",
+    "reason": "COLI_CUDA_CHAIN selects the route but native runtime also requires COLI_CUDA=1; initial warmup never reached chain and yielded no measured requests",
+    "decision": "One explicit mechanical launch correction under autonomous approval, not a performance rescue. Preserve initial ten useful starts and count one rejected setup separately.",
+    "extra_starts_authorized_by_interpretation": 1
+  }
 }

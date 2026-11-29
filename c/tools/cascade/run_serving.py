@@ -287,9 +287,10 @@ def main():
             atomic(destination, report)
             ledger_path = OUT / "serving-start-ledger.json"
             ledger = json.loads(ledger_path.read_text()) if ledger_path.exists() else {
-                "experiment": plan["id"], "maximum_starts": 10, "attempts": []}
-            if len(ledger["attempts"]) >= 10:
-                raise RuntimeError("ten-start bound exhausted; no implicit retry")
+                "experiment": plan["id"], "maximum_starts": plan["cost_bounds"]["total_model_process_starts_max"], "attempts": []}
+            ledger["maximum_starts"] = plan["cost_bounds"]["total_model_process_starts_max"]
+            if len(ledger["attempts"]) >= ledger["maximum_starts"]:
+                raise RuntimeError("published start bound exhausted; no implicit retry")
             ledger["attempts"].append({"phase": args.phase, "block": block,
                                        "repeat": repeat, "radix": flag, "reserved": True})
             atomic(ledger_path, ledger)
@@ -302,7 +303,7 @@ def main():
                     if name in build["artifacts"]:
                         assert item["sha256"] == build["artifacts"][name]["sha256"]
                     assert Path(item["path"]).parent == exe.parent
-                engine.ask("warmup", prompts["short"], 8, 0.)
+                run["warmup"] = engine.ask("warmup", prompts["short"], 8, 0.)
                 if not any(re.search(r"\[chain\] qwen36: 32 layers on CUDA device", x) for x in engine.logs):
                     raise RuntimeError("required full CUDA chain not reached; no CPU fallback trial")
                 for name, temperature in (("greedy", 0.), ("sampled", .7)):
@@ -319,6 +320,9 @@ def main():
                 if engine:
                     run["memory"] = engine.observer.summary()
                     run["private_native_log_sha256"] = hashlib.sha256("\n".join(engine.logs).encode()).hexdigest()
+                    log = exe.parent.parent / f'{args.phase}-{block}-{repeat}-{flag}.log'
+                    log.write_text("\n".join(engine.logs) + "\n", encoding="utf-8")
+                    run["private_native_log_basename"] = log.name
                     engine.close()
                     run["exit_code"] = engine.proc.returncode
                     run["owned_process_exited"] = engine.proc.poll() is not None
