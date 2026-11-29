@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import shlex
 import struct
 import subprocess
@@ -42,17 +43,22 @@ def valid_pe(raw):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--plan", type=Path, default=OUT / "C-cache-continuation-plan.json")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--admission", type=Path, default=OUT / "C-cache-preflight.json")
     args = parser.parse_args()
-    target = OUT / ("C-cache-continuation-results.json" if args.execute else "C-cache-preflight.json")
+    target = args.output or OUT / ("C-cache-continuation-results.json" if args.execute else "C-cache-preflight.json")
     assert not target.exists(), "No implicit retry/overwrite"
-    plan_path = OUT / "C-cache-continuation-plan.json"
+    plan_path = args.plan
     plan = json.loads(plan_path.read_text())
+    if plan.get("extends"):
+        plan = dict(json.loads((OUT / plan["extends"]).read_text()), **plan)
     full = json.loads((OUT / "full-regression-results.json").read_text())
     cache = json.loads((OUT / "full-regression-cache-inventory.json").read_text())
     private = Path(full["private_directory"])
     c = private / "c"
     if args.execute:
-        admission = json.loads((OUT / "C-cache-preflight.json").read_text())
+        admission = json.loads(args.admission.read_text())
         binding = json.loads((OUT / "prefix-fixture-binding-results.json").read_text())
         assert admission["complete"] and binding["complete"]
     assert (c / "cascade-inventory.mk").read_text() == APPENDED
@@ -73,6 +79,8 @@ def main():
               "G5": plan["G5"]}
     began = time.perf_counter()
     prefix = "continue-C" if args.execute else "preflight-C"
+    if plan.get("log_label"):
+        prefix += "-" + plan["log_label"]
 
     def checkpoint():
         report["wall_s"] = time.perf_counter() - began
@@ -141,6 +149,9 @@ def main():
         assert bins == full["C_inventory"]
         assert (c / "cascade-flags.txt").read_text() == full["Make_expanded_configuration"]
         report["configured_entries"] = len(bins)
+        unique_bins = list(dict.fromkeys(bins))
+        report["configured_unique_entries"] = len(unique_bins)
+        report["duplicate_aliases"] = {name: bins.count(name) for name in unique_bins if bins.count(name) > 1}
         if not args.execute:
             dry = run([*make, "-n", "cascade-build"], "remaining-dry-run", 30)
             assert dry["exit_code"] == 0 and not dry["timed_out"]
@@ -156,14 +167,36 @@ def main():
             redo = sorted(set(outputs) & {r["binary"] for r in sealed})
             report["planned_outputs"] = outputs
             report["sealed_entries_planned_for_rebuild"] = redo
-            assert not redo, "unexpected cached artifact invalidation; no compilation released"
+            allowed = set(plan.get("allowed_cached_rebuilds", []))
+            assert set(redo) <= allowed, "unexpected cached artifact invalidation; no compilation released"
             report["complete"] = True
         else:
+            allowed = plan.get("allowed_cached_rebuilds", [])
+            preserved = []
+            backup = private / ("sealed-before-" + plan.get("log_label", "continuation"))
+            assert not backup.exists(), "Do not overwrite prior cache preservation"
+            backup.mkdir()
+            for name in allowed + plan.get("preserve_rebuilt_objects", []):
+                path = c / name
+                if path.exists():
+                    saved = backup / name
+                    saved.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(path, saved)
+                    preserved.append({"path": name, "before_sha256": digest(path),
+                                      "saved_relative_path": str(saved.relative_to(private)).replace("\\", "/")})
+            report["preserved_prior_artifacts"] = preserved
+            checkpoint()
             build = run([*make, "-j4", "cascade-build"], "remaining-build", 1200)
             assert build["exit_code"] == 0 and not build["timed_out"], "C build HOLD, no retry"
             report["C_build_complete"] = True
+            report["refreshed_artifacts"] = [{"path": r["path"], "before_sha256": r["before_sha256"],
+                                             "after_sha256": digest(c / r["path"])} for r in preserved]
+            report["unrefreshed_sealed_entries_preserved"] = all(
+                digest(c / r["binary"]) == r["sha256"] for r in sealed if r["binary"] not in allowed)
+            assert report["unrefreshed_sealed_entries_preserved"], "unapproved cached binary replacement"
             start = time.perf_counter()
-            for index, binary in enumerate(bins):
+            execution_bins = unique_bins if plan.get("duplicate_inventory_entries") else bins
+            for index, binary in enumerate(execution_bins):
                 remaining = 600 - (time.perf_counter() - start)
                 if remaining <= 0:
                     raise TimeoutError("C execution budget")
@@ -177,7 +210,7 @@ def main():
                 report["C_tests"].append({"binary": binary, "sha256": digest(path),
                                           **row, "status": status, "skip_text": skips[:20]})
                 checkpoint()
-            report["complete"] = len(report["C_tests"]) == len(bins)
+            report["complete"] = len(report["C_tests"]) == len(execution_bins)
             report["all_native_exits_successful"] = all(r["exit_code"] == 0 and not r["timed_out"] for r in report["C_tests"])
     except BaseException as exc:
         report["error"] = {"type": type(exc).__name__, "message": str(exc)}
