@@ -26,7 +26,14 @@ def digest(data):
 
 
 def generate_header():
-    baseline = (ROOT / "c/qwen36_sample.h").read_bytes()
+    # Historical prototype generator must not recursively adapt retained source.
+    raw = run(["git", "show", "ab98f29f:c/qwen36_sample.h"], cwd=ROOT)
+    expected = json.loads((ROOT / "docs/experiments/cascade/sample-screen.json").read_text())["sha256"]["baseline_header"]
+    lf = raw.replace(b"\r\n", b"\n")
+    variants = (raw, lf, lf.replace(b"\n", b"\r\n"))
+    baseline = next((b for b in variants if digest(b) == expected), None)
+    if baseline is None:
+        raise RuntimeError("Frozen baseline bytes no longer reproduce; do not silently change historical evidence")
     donor = run(["git", "show", f"{DORY}:c/qwen36_sample.h"], cwd=ROOT)
     text = donor.decode()
     helpers = text[text.index("/* Explicit reference/fallback:"):text.index("/* The whole vocabulary sorted. */")]
@@ -78,8 +85,10 @@ def main():
         tmp = Path(tmp)
         generated = tmp / "candidate.h"
         generated.write_text(candidate)
+        original = tmp / "original.h"
+        original.write_bytes(baseline)
         executables = {}
-        for mode, header in [("baseline", ROOT / "c/qwen36_sample.h"), ("candidate", generated)]:
+        for mode, header in [("baseline", original), ("candidate", generated)]:
             exe = tmp / (mode + ".exe")
             command = [args.cc, *results["flags"], "-I", ROOT / "c",
                        f'-DCASCADE_HEADER="{header.as_posix()}"',

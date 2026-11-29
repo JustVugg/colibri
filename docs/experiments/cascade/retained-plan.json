@@ -1,0 +1,104 @@
+{
+  "id": "CASCADE-Q36-G4-001",
+  "version": 1,
+  "approval": "CASCADE-AUTH-20261129-001",
+  "owner": "Cascade branch; parent integrates shared code via reviewed PR",
+  "source_identity": {
+    "header": "c/qwen36_sample.h",
+    "normalized_header_sha256": "d1790464ed3be64df7bc2741d836fafc2d505e2d0ef72f61b30782925ceed625",
+    "prototype_equivalent": true,
+    "normalization": "LF newlines; remove only float.h and limits.h include lines for include-placement equivalence",
+    "prototype_reference": "serving-build.json / sample-screen.json; no profiling wrapper retained"
+  },
+  "build": {
+    "same_host_flags_as": "serving-build.json",
+    "instrumentation": "none in retained host",
+    "backend": "same pinned retained reference CUDA DLL/runtime; binary source revision still unknown",
+    "fresh_source_snapshot": true,
+    "installed_overwrite": false
+  },
+  "cpu_gates": [
+    "actual retained header independent 1612-draw oracle, selector unset/1/other",
+    "self-contained complete rank/fallback/DAZ/OOM/TLS/RNG-state oracle in c/tests/test_qwen36_sample_radix.c",
+    "source equivalence, environment registry and docs"
+  ],
+  "environment": {
+    "SERVE": "1",
+    "SERVE_BATCH": "1",
+    "KV_SLOTS": "1",
+    "SEED": "73",
+    "Q36_MAXT": "2048",
+    "COLI_KV_PREFIX": "0",
+    "COLI_LOOKUP": "0",
+    "Q36_MTP": "0",
+    "COLI_CUDA_CHAIN": "1",
+    "OMP_NUM_THREADS": "8",
+    "COLI_NO_OMP_TUNE": "1",
+    "USAGE_SAVE": "0",
+    "COLI_CUDA": "1",
+    "COLI_PREFIX_LOG": "1",
+    "COLI_ENV_DUMP": "1",
+    "COLI_ENV_STRICT": "1"
+  },
+  "prompt": {
+    "source": "heldout-prompts.json",
+    "key": "heldout_mid",
+    "native_tokens": 263,
+    "max_generated": 32,
+    "seed": 73,
+    "temperature": 0.7,
+    "top_p": 1.0
+  },
+  "factors": {
+    "radix": [
+      0,
+      1
+    ],
+    "prefix_reuse": [
+      0,
+      1
+    ]
+  },
+  "cells": [
+    {
+      "prefix": 0,
+      "radix": 0
+    },
+    {
+      "prefix": 0,
+      "radix": 1
+    },
+    {
+      "prefix": 1,
+      "radix": 1
+    },
+    {
+      "prefix": 1,
+      "radix": 0
+    }
+  ],
+  "rank": "full four-corner 2x2, no aliased interaction; one bounded process per cell, not a confidence interval",
+  "requests": [
+    "same original short greedy warmup,8 tokens",
+    "263-token greedy control,32 tokens",
+    "same263-token full-sort sampled continuation,32 tokens; repeats prompt to exercise reuse"
+  ],
+  "prediction": {
+    "correctness": "retained unset/explicit0/1 and prototype produce same emitted hashes/counts/stops at matching seed/input",
+    "prefix": "prefix1 sampled request reaches snapshot/reuse; prefix0 reaches none",
+    "interaction": "prefix work elimination changes latency fraction, not sorting/RNG semantics; do not add isolated speedups"
+  },
+  "gates": {
+    "stop": "Any identity, source, correctness, route, capacity, fallback or reuse-attribution mismatch is HOLD, no retry",
+    "G4_scope": "retained shared sampler plus actual native CUDA/prefix path only",
+    "G5": "not credited by these CPU/four-cell gates; configured suite/API/tools/cancel/rollback still required"
+  },
+  "budget": {
+    "maximum_model_starts": 4,
+    "maximum_total_wall_s": 600,
+    "maximum_process_wall_s": 180,
+    "concurrency": 1,
+    "automatic_retry": false
+  },
+  "rollback": "Leave selector absent/0 for original qsort; revert isolated shared-source commit if review rejects; installed reference untouched"
+}
