@@ -355,11 +355,14 @@ static int q36cc_attn_wc(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, 
  * as float32: the tier's room for them. A float16 mirror takes half, and the half it leaves goes
  * to the prompt's chunk rows: with the tier's room halved, Flint UD-Q3_K_XL with 7 GiB free on
  * an RTX PRO 4000 took 2048 rows a chunk instead of 4096, its 4K-token prompt 1768 -> 1190 tok/s */
+/* the KV mirrors' bytes at ctx positions, at the mirror's own element (float16 unless COLI_CUDA_KV16=0): counted
+ * in floats, a float16 mirror's reserve was twice its size, and at 64K positions Qwen3.8-27B UD-Q4_K_XL's trunk lost
+ * 21 matrices to the CPU on a 24 GB card and the chain stayed off (9.4 tok/s against 20.7) */
 static size_t q36cc_mirror_at(Model *m, int ctx) {
     Cfg *c = &m->c;
     if (ctx < 1) return 0;
     int R = c->win_layer && cc_attn_wr_ready() ? q36_ring_for(c, ctx) : 0;
-    size_t row = (size_t)c->kv_heads * c->k_head_dim * 2 * sizeof(float), kv = 0;
+    size_t row = (size_t)c->kv_heads * c->k_head_dim * 2 * q36cc_kves(), kv = 0;
     for (int i = 0; i < c->n_layers; i++)
         if (c->is_attn[i]) kv += row * (size_t)(R && c->win_layer[i] ? R : ctx);
     return kv;
@@ -2442,8 +2445,10 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
     /* DFlash2's drafter (dflash_cuda.h): the rows after its target layers, each chunk's keys and values */
     DfDrafter *df = g_q36_df.on && !ch->mx_rows ? &g_q36_df : NULL;
     if (df && !df_reserve(df, rows, m->kv_cap)) {
-        fprintf(stderr, "[dflash] device memory for the drafter's rows refused: drafts off\n");
-        df->on = 0; df = NULL;
+        /* its weights off the device too: kept there, they left the chain's prompt chunks little room (Qwen3.8-27B
+         * UD-Q4_K_XL at 64K on 24 GB: a 1209-token prompt 67 s against 1.5) */
+        fprintf(stderr, "[dflash] device memory for the drafter's rows refused: drafts off, the drafter's memory back to the chain\n");
+        cc_finish(); df_free(df); df = NULL;
     }
     int snapped = 0, x_staged = 0;
     double w0 = ch->wait_ms, h0 = ch->host_ms;

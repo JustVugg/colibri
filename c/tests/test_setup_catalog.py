@@ -57,7 +57,8 @@ class CatalogAgreesWithTheRegistry(unittest.TestCase):
 class Recommendation(unittest.TestCase):
     def test_laptop_with_27_gb_gets_the_model_that_runs_from_ram(self):
         rows = setup_catalog.recommend(27 * GB, 800 * GB)
-        self.assertEqual(recommended(rows), "qwen36-35b")
+        # Flint UD-Q3_K_XL whole in RAM: about 20 tok/s on the CPU, Qwen3.6-35B-A3B about 6
+        self.assertEqual(recommended(rows), "flint-q3")
         status = {r["entry"].id: r["status"] for r in rows}
         self.assertEqual(status["mimo-v2.6-flash"], "needs-ram")
         self.assertEqual(status["glm-5.2"], "good")
@@ -96,8 +97,8 @@ class Recommendation(unittest.TestCase):
         status = {r["entry"].id: r["status"] for r in rows}
         self.assertEqual(status["qwen36-35b"], "needs-disk")
         self.assertEqual(status["glm-5.2"], "needs-disk")
-        # one the disk holds: the small ones, worth about the same on this CPU
-        self.assertIn(recommended(rows), ("qwen3-coder-30b", "inkling2-mini-iq2", "inkling2-mini"))
+        # one the disk holds: the small ones; Flint's 3-bit experts (18.5 GB) decode fastest on this CPU
+        self.assertIn(recommended(rows), ("flint-q3", "qwen3-coder-30b", "inkling2-mini-iq2", "inkling2-mini"))
         self.assertEqual(status[recommended(rows)], "good")
 
     def test_a_partial_download_counts_toward_the_disk(self):

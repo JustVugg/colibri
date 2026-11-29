@@ -683,6 +683,51 @@ head's heads a block in the decode); the same card, prompts of 1000, 4000 and
 | UD-Q4_K_XL, before | 556 / 290 / 160 tok/s | 19.2 / 12.1 tok/s |
 | UD-Q4_K_XL, now | 762 / 804 / 810 tok/s | 21.0 / 19.8 tok/s |
 
+#### The fastest defaults: the MTP head, a long context, a smaller card
+
+unsloth's UD-Q4_K_XL carries the checkpoint's MTP head as one more layer, and its other files take the
+v3.1 head beside them (`MTP/mtp-Qwen3.8-27B-Q4_0.gguf`, linked by `coli import` or `coli setup`). With
+`Q36_MTP` unset the head drafts by itself, three drafts a verify, wherever its drafts run on the device
+or the decode is the CPU's (`[mtp] the checkpoint's MTP head drafts`); `Q36_MTP=0` keeps it off. Beside
+the Vulkan chain the head runs on the device too, as on CUDA, when its matrices and the chain's KV cache
+whole fit there; else it stays off (on the CPU it would slow a Vulkan decode).
+
+The CUDA chain's reserve for its KV mirrors counted them as floats where they are float16: at the
+default 64K context it kept 8.6 GB from the trunk where 4.3 were needed, the trunk lost 21 matrices to
+the CPU on a 24 GB card, and the chain stayed off (`the shared expert's gate of layer 56 is not on a
+device`).
+
+Three short answers (a fact, a Python function, Italian prose) and a 1209-token prompt, greedy, through
+`coli serve`'s engine at the default 64K context:
+
+| UD-Q4_K_XL | before (tok/s) | now (tok/s) | prompt, now |
+|---|---|---|---|
+| RTX PRO 4000 (24 GB), CUDA | 8.6-9.5 | 39.4-57.5 (no drafts 17.6-24.7) | 835 tok/s (22 before) |
+| the same card, Vulkan | 13.6-15.9 | 18.5-26.9 | 471 tok/s |
+| Ryzen 7 PRO 8700GE, CPU | 3.3-4.0 | 5.3-7.8 | 29 tok/s |
+
+On CUDA and the CPU the texts are those without drafts. On Vulkan a verify's rows take the chain's
+batched kernels, whose sums can round a near tie the other way: here the Italian answer of the 24 GB
+run matched CUDA's with drafts and not Vulkan's own without them. More drafts help code and cost the rest (five: 70.9 tok/s for the
+function, 24.4 for the prompt's answer, against 57.5 and 48.3 with three); the gate's own depth
+(`Q36_MTP_DRAFTS=auto`) measured slower than three on every answer.
+
+On a smaller card the file decides. UD-Q4_K_XL (17.7 GB) does not fit 12 GB: the Vulkan chain keeps 48
+of 64 layers on the device and runs the rest on the CPU (3.9-4.2 tok/s; 3.3 at 8 GB), and the CUDA chain
+does not start (6 tok/s on the per-matrix path). UD-IQ2_XXS (7.2 GB) fits whole:
+
+| UD-IQ2_XXS | decode |
+|---|---|
+| CUDA, 24 GB or a 10 GB budget (`--vram 10`), its MTP head | 46.4-71.9 tok/s |
+| Vulkan, 8 or 12 GB (`COLI_VK_DEVICE_CAP_MB`), no head: at 64K it would not leave the KV cache room (`[mtp] the checkpoint's MTP head stays off`) | 15.8-18.6 tok/s |
+| Vulkan, 16 GB, its MTP head | 18.6-25.9 tok/s |
+| Ryzen 7 PRO 8700GE, CPU, its MTP head | 7.3-10.3 tok/s |
+
+`coli setup` offers both files (`qwen38-27b`, `qwen38-27b-iq2`) and picks by the machine.
+
+A DFlash2 drafter (`COLI_DFLASH`) whose rows the card refuses now gives its memory back: kept, it left
+the chain's prompt chunks so little room that a 1209-token prompt took 67 s instead of 1.5.
+
 #### Images
 
 Qwen3.8-27B reads images. Its vision tower is the ViT of the whole family
@@ -836,6 +881,14 @@ unset a CUDA build hands such a file to the Vulkan chain on the same card
 ([gguf.md](gguf.md)); the CUDA column is its run with `COLI_VULKAN=0`, all on
 the CPU. UD-IQ3_XXS costs as much quality as UD-Q2_K_XL for one more GB:
 UD-Q3_K_XL is the smallest file that keeps most of it.
+
+At the default 64K context the CUDA tier used to keep 1.9 GB for the full-attention layers' KV
+mirrors as floats, which the chain holds as float16 ([the dense 27B](#the-fastest-defaults-the-mtp-head-a-long-context-a-smaller-card)):
+with it counted at its size UD-Q4_K_XL's experts get 18.2 GB of the card instead of 16.4, 10143 of
+12544 experts there instead of 9137. Through `coli serve`'s engine, the expert cache the engine sizes
+(every expert in RAM on 62 GB), three short answers and an 1135-token prompt at 64K: 87.6-90.6 tok/s
+with CUDA (the prompt at 1905 tok/s), 69.4-82.3 with Vulkan, 9.9-18.8 on a Ryzen 7 PRO 8700GE's CPU.
+`coli setup` offers UD-Q4_K_XL and UD-Q3_K_XL (`flint`, `flint-q3`).
 
 ### Muse Spark Open
 
