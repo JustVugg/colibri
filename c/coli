@@ -56,6 +56,43 @@ if sys.platform == "win32":
         try: s.reconfigure(encoding="utf-8")
         except (AttributeError, OSError): pass
 
+
+def console_quickedit_off():
+    """Windows: turn the console's QuickEdit off while a server runs in it, and back on at exit.
+
+    With QuickEdit a click in the console window starts a selection, and until it ends (Esc,
+    Enter, a right click) every program that writes to the console waits in its write. The
+    gateway and the chat UI log a line a request, so their next request hangs, and the page's
+    polls take the browser's six connections to the host, so a chat request is never sent
+    (#3164: the page says it is reading the prompt, and nothing comes). The engine stops at its
+    next line too. The mode belongs to the console, so the engine and the UI it starts are
+    covered. A selection made from the window menu (Edit > Mark) still pauses the console."""
+    if sys.platform != "win32":
+        return
+    try:
+        import atexit, ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        # CONIN$ rather than stdin: the console's input even when stdin is a pipe
+        h = k32.CreateFileW("CONIN$", 0xC0000000, 3, None, 3, 0, None)   # read|write, share both, open existing
+        if not h or h == wintypes.HANDLE(-1).value:
+            return                                  # no console (a service, a hidden start)
+        mode = wintypes.DWORD()
+        QUICK_EDIT, EXTENDED = 0x0040, 0x0080
+        if not k32.GetConsoleMode(h, ctypes.byref(mode)) or not mode.value & QUICK_EDIT:
+            return
+        if k32.SetConsoleMode(h, (mode.value | EXTENDED) & ~QUICK_EDIT):
+            atexit.register(k32.SetConsoleMode, h, mode.value)
+            print("  QuickEdit is off in this console while colibri runs: a selection in it "
+                  "pauses every program writing here", flush=True)
+    except (OSError, AttributeError, ValueError):
+        pass
+
 # realpath, not abspath: on a merged-/usr system /bin and /sbin are symlinks
 # to /usr/bin, and an installed launcher invoked as /bin/coli would otherwise
 # derive /libexec/colibri instead of /usr/libexec/colibri (#1689).
@@ -3701,6 +3738,7 @@ def serve_model_id(a):
 
 def cmd_serve(a):
     need_model(a.model)
+    console_quickedit_off()
     family=resolve_model(a.model).descriptor
     arch=family.id
     if not family.has_gateway_adapter:
@@ -4012,6 +4050,7 @@ def cmd_ui(a):
     server = ui_server()
     if server is None:
         sys.exit(f"{C.yel}the chat UI is not in this tree{C.r} (ui/server.py next to coli, one level up, or in libexec)")
+    console_quickedit_off()
     shown = "127.0.0.1" if a.host in ("0.0.0.0", "") else a.host
     url = f"http://{shown}:{a.port}/"
     print(f"  {C.dim}the chat UI on {url}, the gateway at {a.backend} "
