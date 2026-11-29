@@ -12,7 +12,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   the chain gave up with part of it still held, and the 21K-token prompt ran on the CPU (#3170). The
   KV cache and a step's scratch are now planned again smaller when the device refuses them, and the
   split says how much context would fit on the card whole. With that fault simulated on an RTX PRO
-  4000, a 4.8K-token prompt took 78 s against 357.
+  4000, a 4.8K-token prompt took 38 s against 357.
 - **Windows: a click in colibri's console no longer stops the chat.** With the console's QuickEdit
   a click in its window starts a selection, and until it ends every program writing to the console
   waits: the gateway and the chat UI log a line a request, so after two or three chats the page
