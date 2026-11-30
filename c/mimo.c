@@ -390,6 +390,9 @@ static int dw_matmul_vk(float *y, const float *x, int S, const DW *d) {
 static void dw_reload(DW *d);   /* below, beside the loaders it re-runs */
 #endif
 
+#if defined(COLI_CUDA) && !defined(COLI_VULKAN)
+static void dw_reload(DW *d);   /* below, beside the loaders it re-runs */
+#endif
 #ifdef COLI_CUDA
 /* the format a DW goes to the CUDA device in (cu_dense.h): f32, int8 rows with a scale, a GGUF's
  * blocks; -1 for bf16 and FP8, which stay on the CPU */
@@ -405,6 +408,8 @@ static void dw_matmul(float *y, const float *x, int S, const DW *d) {
 #ifdef COLI_VULKAN
     if (dw_matmul_vk(y, x, S, d)) return;
     if (d->vk_gone) dw_reload((DW *)d);   /* the CPU needs a matrix the device held alone (a lost device) */
+#elif defined(COLI_CUDA)
+    if (d->vk_gone) dw_reload((DW *)d);   /* the CPU needs a matrix the card held alone (a lost device) */
 #endif
     switch (d->fmt) {
     case DW_F32:  matmul(y, x, (const float *)d->w, S, d->I, d->O); break;
@@ -460,7 +465,7 @@ static void dw_from_f32(DW *d, float *w, int O, int I) {
     }
 }
 
-#ifdef COLI_VULKAN
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
 enum { DWK_NONE = 0, DWK_BF16, DWK_FP8, DWK_QKV };
 /* What dw_reload needs to read the matrix back exactly as it was loaded: its name,
  * its loader, the MIMO_DENSE_BITS it was loaded under (the tower forces its own). */
@@ -602,16 +607,18 @@ static void load_qkv(DW *d, shards *S, const Cfg *c, int li) {
     for (int ch = 0; ch < T; ch++) for (int r = 0; r < v_rows; r++) order[w++] = ch * rpc + q_rows + k_rows + r;
     dw_load_fp8(d, S, name, O, c->hidden, row_block, scale_rows, order);
     free(row_block); free(order);
-#ifdef COLI_VULKAN
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
     d->vk_kind = DWK_QKV; d->vk_li = li;   /* read back through this function: the de-interleave */
 #endif
 }
 
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+/* A matrix whose host copy was dropped (COLI_VK_DENSE_HOST, COLI_CUDA_DENSE_HOST) and that
+ * the CPU needs after all: read it back from the checkpoint with the loader and the
+ * MIMO_DENSE_BITS it was first read with, the same bytes, and keep it from there on. */
 #ifdef COLI_VULKAN
-/* A matrix whose host copy was dropped (COLI_VK_DENSE_HOST) and that the CPU needs
- * after all: read it back from the checkpoint with the loader and the MIMO_DENSE_BITS
- * it was first read with, the same bytes, and keep it from there on. */
 static size_t dw_bytes(const DW *d);
+#endif
 static pthread_mutex_t g_dw_dho_mx = PTHREAD_MUTEX_INITIALIZER;
 static shards *g_dw_dho_S;
 static const Cfg *g_dw_dho_c;
@@ -633,7 +640,9 @@ static void dw_reload(DW *d) {
         d->w = t.w; d->s = t.s; d->nblk = t.nblk;
         free(t.vk_name);
         d->vk_gone = 0;
+#ifdef COLI_VULKAN
         coli_vk_dense_host_reloaded(dw_bytes(d));
+#endif
     }
     pthread_mutex_unlock(&g_dw_dho_mx);
 }
@@ -1604,6 +1613,9 @@ static void head_cpu(Model *m, const float *hc, int nc, float *lc, int all_rows,
 #ifdef COLI_VULKAN
 #include "mimo_chain.h"   /* COLI_VK_CHAIN: every layer's dense chain on the device */
 #endif
+#ifdef COLI_CUDA
+#include "mimo_cuchain.h" /* COLI_CUDA_CHAIN: the same chain on the CUDA device */
+#endif
 
 /* One block of n tokens at m->pos. logits: NULL, or [n, V] (all rows) when
  * all_rows, else [V] for the last row. */
@@ -1632,8 +1644,14 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
     /* The rows the CPU computes: all of them, or with the dense chain on (COLI_VK_CHAIN,
      * mimo_chain.h) the ones it did not (a lost device), from where the host's caches end. */
     int done = 0;
+#ifdef COLI_CUDA
+    if (g_mcu_on && !trace) {
+        done = mcu_forward(m, h, n, m->pos, logits, all_rows);
+        if (done < n) mcu_cpu_step(m, m->pos + done);
+    }
+#endif
 #ifdef COLI_VULKAN
-    if (g_vk_chain && !trace) {
+    if (g_vk_chain && !trace && !done) {
         done = mc_forward(m, h, n, m->pos, logits, all_rows, xn, tmp);
         if (done < n) mc_cpu_step(m, m->pos + done);
     }
@@ -1755,6 +1773,11 @@ static int prefill(Model *m, const int *ids, int n, float *logits, float *all_lo
         MimoChain *ch = mc_setup(m);
         if (ch && !ch->failed) chunk = mc_chunk_rows(ch, m);
     }
+#endif
+#ifdef COLI_CUDA
+    /* the CUDA chain's chunk (COLI_CUDA_CHAIN_ROWS, 512): a long prompt's MoE steps big enough for the tier
+     * to stream its cold experts to the card (not with a read-out, which holds a block's logits) */
+    if (!getenv("MIMO_CHUNK") && g_mcu_on && !g_mcu_off && !echo) chunk = mcu_rows_env();
 #endif
     if (chunk < 1) chunk = 1;
     int used = 0, V = m->c.vocab;
@@ -2083,7 +2106,7 @@ static size_t mimo_cu_dense_bytes(const Model *m) {
 /* what the dense part still puts on the tier's device: on CUDA, cu_dense.h's budget */
 static size_t mimo_tier_dense_bytes(const Model *m) {
 #ifdef COLI_CUDA
-    if (xt_cuda()) return g_mimo_cud;
+    if (xt_cuda()) return g_mcu_dho ? 0 : g_mimo_cud;   /* placed already (mcu_dho_start) */
 #endif
 #ifdef COLI_VULKAN
     if (!xt_cuda())
@@ -2202,6 +2225,9 @@ static void vk_tier_start(Model *m) {
                     .ram_floor = (size_t)(m->e_bytes + 8192) * (size_t)c->topk * (size_t)nmoe, .ram_given = vk_ram_given,
                     .ram_later = later + mimo_ps_plan(),
                     .dense_bytes = mimo_tier_dense_bytes(m),
+#ifdef COLI_CUDA
+                    .chain_bytes = xt_cuda() && g_mcu_on ? mcu_plan_bytes(m) : 0,
+#endif
                     .in_ram = vk_in_ram, .ram_ctx = m,
                     .load = mimo_vk_load, .release = mimo_vk_release, .load_ctx = m, .load_batch = mimo_vk_load_batch};
 #ifdef COLI_VULKAN
@@ -2361,6 +2387,9 @@ static int pin_state_load(Model *m, const PinState *st) {
     }
 #ifdef COLI_VULKAN
     mc_rings_rewritten(m);   /* the dense chain's copies of the rings go up again */
+#endif
+#ifdef COLI_CUDA
+    mcu_rings_rewritten(m);
 #endif
     return 1;
 }
@@ -2540,6 +2569,9 @@ static void mimo_unpark(Model *m) {
 #ifdef COLI_VULKAN
         mc_cpu_step(m, 0);   /* the host's rows from 0 are the conversation's again: the mirrors go up again */
 #endif
+#ifdef COLI_CUDA
+        mcu_cpu_step(m, 0);
+#endif
     } else coli_park_free(&g_mimo_park);
     free(p);
 }
@@ -2656,6 +2688,9 @@ static int mimo_ps_take(Model *m, const int *ids, int np, int held) {
     kv_prefix_record(&m->kvp, ids, 0, P);
 #ifdef COLI_VULKAN
     mc_cpu_step(m, 0);   /* the host's rows from 0 are the conversation's: the mirrors go up again */
+#endif
+#ifdef COLI_CUDA
+    mcu_cpu_step(m, 0);
 #endif
     if (getenv("COLI_PREFIX_LOG")) {
         fprintf(stderr, "[PREFIX] %d of %d prompt tokens from the store (%d blocks of %d and a checkpoint; the slot held %d)\n",
@@ -3076,6 +3111,9 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
 #ifdef COLI_VULKAN
         mc_report(m, "turn");
 #endif
+#ifdef COLI_CUDA
+        mcu_report("turn");
+#endif
         coli_serve_command_dispose(&command);
     }
     coli_ps_report(&g_mimo_ps);
@@ -3088,7 +3126,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
  * asked for Vulkan and quietly stayed on the CPU says so. */
 static void vk_report(const Model *m) {
 #ifdef COLI_CUDA
-    if (xt_cuda()) { cut_report("run", m->hits, m->miss); cud_report("mimo"); return; }
+    if (xt_cuda()) { cut_report("run", m->hits, m->miss); cud_report("mimo"); mcu_report("run"); return; }
 #endif
 #ifdef COLI_VULKAN
     if (!g_vk_ready) return;
@@ -3235,6 +3273,16 @@ int main(int argc, char **argv) {
                 g_mimo_cu = 1;
                 xt_use_cuda(1);
                 g_mimo_cud = cud_open("mimo", coli_cuda_device_at(0), mimo_cu_dense_bytes(m));
+                /* the chain (mimo_cuchain.h) runs where the dense part went up whole: the tier leaves its mirrors' room */
+                if (g_mimo_cud && g_mimo_cud >= mimo_cu_dense_bytes(m)) mcu_decide(m);
+                else if (g_cud.on) fprintf(stderr, "[CUDA] mimo chain: the dense part does not fit the card whole (%.2f GB); the per-matrix path\n",
+                                           mimo_cu_dense_bytes(m) / 1e9);
+                mcu_dho_start(m);   /* the chain's matrices up now and their host copies dropped, before the tier sizes its host pool */
+                /* the CUDA tier's partial promotions (vk_tier.c): the host pool holds part of the experts, and up to 4 a
+                 * forward that the card read from it or the CPU computed move up to the card, each victim copied down into
+                 * the place left. MiMo-V2.6 Flash Q2_K_S on an RTX PRO 4000: the decode about a tenth faster, a 2832-token
+                 * prompt 107.5 -> 95.5 s. COLI_VK_TIER_PROMOTE_PARTIAL=0 keeps them off. */
+                if (!getenv("COLI_VK_TIER_PROMOTE_PARTIAL")) setenv("COLI_VK_TIER_PROMOTE_PARTIAL", "4", 1);
                 vk_tier_start(m);
                 if (!cut_ready()) { xt_use_cuda(0); g_mimo_cu = 0; g_cud.on = 0; }
             }

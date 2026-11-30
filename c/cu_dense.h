@@ -124,7 +124,8 @@ static size_t cud_open_whole(const char *engine, int dev, size_t dense, size_t e
  * handle (NULL before its first use), *no set once it stays the CPU's. */
 static int cud_mm(void **h, int *no, float *y, const float *x, int S, int fmt, const void *w, const float *s,
                   int O, int I, int gs) {
-    if (!g_cud.on || *no || S < 1 || !w || !pthread_equal(pthread_self(), g_cud.thread)) return 0;
+    /* w may be gone where the card holds the matrix already (an engine that dropped its host copy) */
+    if (!g_cud.on || *no || S < 1 || (!w && !*h) || !pthread_equal(pthread_self(), g_cud.thread)) return 0;
 #ifdef _OPENMP
     if (omp_in_parallel()) return 0;
 #endif

@@ -94,6 +94,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### New
 
+- **MiMo-V2.6 on CUDA: every layer on the CUDA chain.** With the routed experts on the CUDA tier the
+  CPU ran MiMo's attention and the dense matrices went to the card a call at a time, a prompt in blocks of
+  64 rows. Every layer of a prompt chunk and of a decode step now runs on the card (`mimo_cuchain.h`, the
+  Vulkan chain's layout on the CUDA chain's ops: the sliding windows and sink logits, the KV mirrors with
+  the host's caches canonical), a prompt in blocks of 512, the host running the routed experts. The dense
+  matrices live on the card only, which gives the tier's host pool their 5.25 GiB of RAM, a full layer's
+  mirror holds 16384 positions (`COLI_CUDA_KV_ROWS`; past them the per-matrix path, the mirrors for the
+  whole context had cost the tier 757 experts), and MiMo turns on the CUDA tier's partial promotions.
+  ggml-org's MiMo-V2.6-Flash Q2_K_S on an RTX PRO 4000 with 62 GB of RAM: a 2832-token prompt 296.5 ->
+  86.9 s (Vulkan 123.9), the third round of four 64-token answers 22.6-22.8 -> 26.8-29.7 tok/s summed.
+  `make CUDA=1 mimo-cuda-chain-check` holds it to the CPU's tokens on the tiny fixture.
+
 - **Qwen-Image on CUDA: every block of a denoising step and the VAE decoder on the card.** A CUDA build of `qwenimage` runs the diffusion transformer as one chain of the CUDA
   ops (`qwenimage_cuchain.h`): the weights as the file holds them (a GGUF's blocks through the
   tensor-core tiles), the attention a new full tensor-core op (`attn_full`, every image row over the
