@@ -371,7 +371,7 @@ static float e4m3_dec(unsigned c) {
     return sign ? -n : n;
 }
 static unsigned e4m3_enc(float v) {   /* coli_e4m3fn_encode, |v| <= 448 */
-    const unsigned neg = signbit(v) ? 0x80u : 0u;
+    const unsigned neg = std::signbit(v) ? 0x80u : 0u;
     const float m = fabsf(v);
     if (!m) return neg;
     if (m >= 448.0f) return neg | 0x7eu;
