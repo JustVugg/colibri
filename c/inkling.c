@@ -416,6 +416,77 @@ static void ink_gx_round(const Model *m, int layer, Slot *const *use, int64_t ba
     }
 }
 
+/* A decode step's GGUF experts (S == 1, INK_GX_GROUP): every expert's gate and up rows in one parallel region
+ * and every expert's down rows in one more, instead of three regions an expert (sixteen a layer): the kernels
+ * coli_ggml_matmul{,2} run for one activation row, gq_r16_rows on an R16 form's groups of 16 and gq_row_all on
+ * a row, so each output keeps its bits; the activations over the threads too. -1: a type or a shape these
+ * kernels do not take (the pair loop runs). Inkling-2-Mini's decode: a quarter of its samples were in libgomp. */
+static inline int ink_gx_unit_of(int t, int O) {
+#ifdef GQ_R16_ON
+    if (gq_r16_base(t) >= 0) return O % 16 == 0 ? 16 : 0;
+#endif
+    return 1;
+}
+static inline void ink_gx_unit(float *y, const gq_act *a, const uint8_t *W, int t, int I, int o, int u) {
+    const int64_t rb = gq_row_bytes(t, I);
+#ifdef GQ_R16_ON
+    if (u == 16) { gq_r16_rows(t, y + o, 16, W + (int64_t)o * rb, a, I); return; }
+#endif
+    for (int j = 0; j < u; j++) gq_row_all(y + o + j, 1, a, W + (int64_t)(o + j) * rb, t, I);
+}
+static int ink_gx_decode(const Model *m, int layer, Slot *const *use, int n, const float *x, float *hb, InkGxScratch *sc) {
+    const int D = m->c.hidden, I = m->c.moe_inter;
+    const int *t3 = m->gx_h + 3 * layer;
+    const int tg = t3[0], tu = t3[1], td = t3[2];
+    if (!gq_int_ok(tg, D) || !gq_int_ok(tu, D) || !gq_int_ok(td, I)) return -1;
+    const int ug = ink_gx_unit_of(tg, I), uu = ink_gx_unit_of(tu, I), ud = ink_gx_unit_of(td, D);
+    if (!ug || !uu || !ud) return -1;
+    if (n > 64) return -1;
+    static gq_act ax, ah;   /* the engine's thread: the workers read them through the pointers below */
+    gq_act *pax = &ax, *pah = &ah;
+    if (gq_act_set(pax, x, 1, D)) return -1;
+    int pr[64], np = 0;   /* the pairs that compute: rows of sc->g / sc->u / sc->h */
+    for (int t = 0; t < n; t++) if (use[t]) pr[np++] = t;
+    if (np < 1) return 0;
+    const int gG = I / ug, gU = I / uu, per = gG + gU;
+    float *G = sc->g, *U = sc->u, *Hh = sc->h;
+    #pragma omp parallel for schedule(static)
+    for (int r = 0; r < np * per; r++) {
+        const int k = r / per, q = r % per;
+        const Slot *e = use[pr[k]];
+        if (q < gG) ink_gx_unit(G + (int64_t)k * I, pax, e->p13, tg, D, q * ug, ug);
+        else        ink_gx_unit(U + (int64_t)k * I, pax, e->p13 + (int64_t)I * gq_row_bytes(tg, D), tu, D, (q - gG) * uu, uu);
+    }
+    const Layer *ly = &m->L[layer];
+    #pragma omp parallel for schedule(static)
+    for (int k = 0; k < np; k++) {
+        float *gr = G + (int64_t)k * I, *ur = U + (int64_t)k * I;
+        const Slot *e = use[pr[k]];
+        if (ly->xgsc) {
+            const float gsc = ly->xgsc[e->eid], usc = ly->xusc[e->eid];
+            for (int i = 0; i < I; i++) { gr[i] *= gsc; ur[i] *= usc; }
+        }
+        ink_glu(&m->c, gr, ur, I);
+    }
+    if (gq_act_set(pah, G, np, I)) return -1;   /* row k: expert k's hidden, quantized as on its own */
+    const int gD = D / ud;
+    #pragma omp parallel for schedule(static)
+    for (int r = 0; r < np * gD; r++) {
+        const int k = r / gD, o = (r % gD) * ud;
+        gq_act one = *pah; one.S = 1; one.q = pah->q + (int64_t)k * I; one.d = pah->d + (int64_t)k * (I / 32);
+        one.s = pah->s + (int64_t)k * (I / 16); one.l4 = pah->l4 ? pah->l4 + (int64_t)k * (I / 4) : NULL;
+        ink_gx_unit(Hh + (int64_t)k * D, &one, use[pr[k]]->p2, td, I, o, ud);
+    }
+    for (int k = 0; k < np; k++) {
+        const Slot *e = use[pr[k]];
+        float *hr = hb + (int64_t)pr[k] * D;
+        const float *src = Hh + (int64_t)k * D;
+        if (ly->xdsc) { const float dsc = ly->xdsc[e->eid]; for (int d = 0; d < D; d++) hr[d] = src[d] * dsc; }
+        else memcpy(hr, src, (size_t)D * sizeof(float));
+    }
+    return 0;
+}
+
 /* TOPP=p (0..1): top-p adattivo sui routed — tieni gli esperti fino al peso
  * cumulato p. 0 = spento (default): tutti i topk, calcolo invariato. */
 static float g_topp = 0.f;
@@ -3488,7 +3559,7 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out, c
     float *g = falloc(2*I), *u = g + I, *hh = falloc(D);
     /* a prompt's GGUF experts by expert (ink_gx_round): the round's outputs in hb too */
     static InkGxScratch gx_sc;
-    const int gx_grp = m->gx && S > 1 && ink_gx_group_on() && ink_gx_scratch(&gx_sc, round_cap, D, I);
+    const int gx_grp = m->gx && ink_gx_group_on() && ink_gx_scratch(&gx_sc, round_cap, D, I);
     float *hb = m->xg64 || gx_grp ? falloc((int64_t)round_cap*D) : NULL;   /* the round's outputs, read ahead */
     int q4 = m->xq && m->rb13*2 == D;   /* packed int4 vs int8 container */
     int shared_done = 0;                /* set when overlapped with the last GPU round */
@@ -3673,8 +3744,9 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out, c
             m->t_expert += now_s() - te;
             continue;
         }
-        if (gx_grp) {   /* a prompt's GGUF experts by expert, then the sum: a token's pairs in their order, the tokens over the threads */
-            ink_gx_round(m, layer, use, base, end, K, x, hb, &gx_sc);
+        if (gx_grp) {   /* a prompt's GGUF experts by expert (a step's in two regions), then the sum: a token's pairs in their order, the tokens over the threads */
+            if (S > 1 || ink_gx_decode(m, layer, use, (int)(end - base), x, hb, &gx_sc))
+                ink_gx_round(m, layer, use, base, end, K, x, hb, &gx_sc);
             const int s0 = (int)(base / K), s1 = (int)((end - 1) / K);
             #pragma omp parallel for schedule(static)
             for (int s = s0; s <= s1; s++) {
