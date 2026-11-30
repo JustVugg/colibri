@@ -18324,6 +18324,13 @@ static void v4_mainh_tap(const ColiDeepSeekV4Config *config, int layer_id,
     if (target == V4_MAINH_TARGETS - 1) g_mainh_abs[ring] = position;
 }
 
+static const float *v4_mainh_get(int64_t position) {
+    if (!g_mainh_ring || position < 0) return NULL;
+    int slot = (int)(position % V4_MAINH_RING);
+    if (g_mainh_abs[slot] != position) return NULL;
+    return g_mainh_ring +
+        (size_t)slot * V4_MAINH_TARGETS * g_mainh_dim;
+}
 
 #include "deepseek_v4_dspark.inc"
 
