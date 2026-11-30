@@ -888,6 +888,11 @@ static int v41c_setup(Model *m) { return v41c_setup_dev(m, 0); }
 /* The compressed rows of the kv_source layers, whole or split: planned when the whole
  * mirrors would grow (and at the first forward); once split, the split stays. ctx: the
  * positions the forward reaches. 0 = the device refused the split's rows. */
+static size_t v41c_chunk_row_bytes(V41Chain *ch, Model *m, int ctx);
+/* What the plan leaves a prompt step beside the split's rows (as deepseek_v4's, qwen36's and glm53's: #3170):
+ * the free memory vkc_chunk_rows takes half of for 256 rows, the tier's staging room it takes off first, and a
+ * margin; planned for the served context the split took four fifths of what the device had free. */
+#define V41C_KV_MARGIN ((size_t)128 << 20)
 static int v41c_plan(V41Chain *ch, Model *m, int ctx) {
     Cfg *c = &m->c;
     if (!ch->nsl || ch->ks.on) return 1;
@@ -904,7 +909,10 @@ static int v41c_plan(V41Chain *ch, Model *m, int ctx) {
     ch->planned = 1;
     /* a window of half the slots, the rest pinned by the indexer's picks; the forward's
      * chunks shrink to what the window takes (v41c_forward) */
-    if (vkc_kv_plan_need(&ch->ks, v41c_name(ch), ch->nsl, (size_t)hd * sizeof(float), tcap, 1, 1, held, need) != 2) return 1;
+    g_vkc_kv_keep = vkc_chunk_auto() ? 2 * (size_t)256 * v41c_chunk_row_bytes(ch, m, ctx) + (ch->d ? 0 : vkt_stage_room()) + V41C_KV_MARGIN : 0;
+    const int plan = vkc_kv_plan_need(&ch->ks, v41c_name(ch), ch->nsl, (size_t)hd * sizeof(float), tcap, 1, 1, held, need);
+    g_vkc_kv_keep = 0;
+    if (plan != 2) return 1;
     for (int i = 0; i < L; i++) {
         if (ch->sli[i] < 0) continue;
         vkc_free(ch->ckv[i]);
@@ -940,6 +948,9 @@ static int v41c_cache(V41Chain *ch, Model *m, int i, int rows) {
  * mask) at the forward's context, the window ring's row, and the routed experts' outputs. */
 static int v41c_chunk_rows(V41Chain *ch, Model *m, int ctx) {
     if (!vkc_chunk_auto()) return v41c_rows();
+    return vkc_chunk_rows(v41c_name(ch), v41c_chunk_row_bytes(ch, m, ctx));
+}
+static size_t v41c_chunk_row_bytes(V41Chain *ch, Model *m, int ctx) {
     size_t wcap = ch->wcap;
     g_v41c_count = 0; v41c_scratch(ch, m, 1, ctx); long long b1 = g_v41c_count;
     g_v41c_count = 0; v41c_scratch(ch, m, 2, ctx); long long b2 = g_v41c_count;
@@ -951,7 +962,7 @@ static int v41c_chunk_rows(V41Chain *ch, Model *m, int ctx) {
      * output beside the rank-order contribution buffer. */
     row += 2 * ((size_t)c->dim + c->moe_inter) * sizeof(float);
     if (ch->ks.on) row += (size_t)(ch->W + ch->K) * sizeof(int);
-    return vkc_chunk_rows(v41c_name(ch), row);
+    return row;
 }
 /* The window rings for chunks of `rows`: W + rows rows each (a chunk never overwrites a
  * row one of its earlier queries reads); a ring that grows is mirrored again. */
