@@ -657,6 +657,12 @@ def env_for_engine(a, arch, plan=None):
     # E cores), an RTX PRO 4000 24 GB and 64 GB, six 256-token turns (t116): V4.1 4.6-5.4 -> 12.4-13.5
     # tok/s, GLM-5.3 Flash 5.6-6.4 -> 9.2-9.6. Qwen3.8, mostly on the card, lost 10-40% with the whole
     # team, so the others keep theirs. Each is a default: a variable the user set wins.
+    # The partial promotions on Vulkan too: its tier copies a victim down by the copy engine where uploads
+    # are staged (a card without Resizable BAR; with it the tier keeps them off by itself). GLM-5.3 Flash
+    # on that RTX PRO 4000, four 300-token answers a serve, two serves a side alternated (t326): decode
+    # 4.47 -> 5.23 and 5.50 -> 5.95 tok/s on average, 10-12% from the second answer, the prompt the same.
+    if arch in ("deepseek_v41", "glm53") and env.get("COLI_CUDA") != "1" and env.get("COLI_VULKAN") != "0":
+        env.setdefault("COLI_VK_TIER_PROMOTE_PARTIAL", "4")
     if arch in ("deepseek_v41", "glm53") and env.get("COLI_CUDA") == "1":
         env.setdefault("COLI_VK_TIER_PROMOTE_PARTIAL", "4")
         env.setdefault("COLI_VK_HYBRID_SPLIT", "512")
