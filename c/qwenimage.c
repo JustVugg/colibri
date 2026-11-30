@@ -73,6 +73,10 @@ static q36_tensor *g_metal_input, *g_metal_output;
 #include "backend_vulkan.h"
 static int g_vk_ready, g_vk_tried;
 #endif
+#ifdef COLI_CUDA
+/* CUDA=1: the DiT's every block a step on the card (qwenimage_cuchain.h; COLI_CUDA=0 keeps the CPU's) */
+#include "backend_cuda.h"
+#endif
 
 static double now_s(void) { return compat_now_s(); }
 static void *xmalloc(size_t n){
@@ -160,6 +164,8 @@ typedef struct {
     int gpu;        /* may run on the GPU (COLI_VULKAN): the DiT's matrices */
     void *vk;       /* its device copy, made on first use */
     int vk_off;     /* the upload failed: this one stays on the CPU */
+    void *cu;       /* its CUDA copy (qwenimage_cuchain.h), made when the chain starts or at its first product there */
+    int cu_off;     /* the card refused it, or the backend does not take its type: the CPU's */
 #ifdef COLI_METAL
     q36_tensor *metal_weight, *metal_scale;
 #endif
@@ -366,6 +372,9 @@ static void lin_free(Lin *l){
 #ifdef COLI_VULKAN
     if (l->vk) coli_vk_tensor_free((ColiVkTensor *)l->vk);
 #endif
+#ifdef COLI_CUDA
+    if (l->cu) coli_cuda_tensor_free((ColiCudaTensor *)l->cu);
+#endif
     free(l->own); free(l->own_sc); memset(l, 0, sizeof *l);
 }
 static size_t lin_bytes(const Lin *l){
@@ -447,8 +456,14 @@ static void qi_metal_cleanup(void){
 }
 #endif
 
+#ifdef COLI_CUDA
+static int qcc_linear(float *y, const float *x, int M, const Lin *l);   /* qwenimage_cuchain.h: a product on the CUDA card */
+#endif
 static inline void linear(float *y, const float *x, int M, const Lin *l){
     double t0 = g_prof ? now_s() : 0;
+#ifdef COLI_CUDA
+    if (qcc_linear(y, x, M, l)) { if (g_prof) g_t_lin += now_s() - t0; return; }
+#endif
     if (!qi_vk_linear(y, x, M, l)
 #ifdef COLI_METAL
         && !qi_metal_linear(y, x, M, l)
@@ -823,6 +838,9 @@ static void dit_config(Dit *d, const char *model){
 #ifdef COLI_VULKAN
 static void qic_plan(Dit *d);   /* qwenimage_chain.h: the blocks the device keeps */
 #endif
+#ifdef COLI_CUDA
+static void qcc_plan(Dit *d);   /* qwenimage_cuchain.h: the CUDA chain, its weights up */
+#endif
 static void dit_load(Dit *d, const char *model){
     if (d->loaded) return;
     char dir[2048]; qi_part(model, "transformer", dir, sizeof dir);
@@ -871,6 +889,9 @@ static void dit_load(Dit *d, const char *model){
     fprintf(stderr, "[qwenimage] transformer: %d blocks, %.2f GB resident (%s), %.1f s\n",
             d->layers, (bytes + lin_bytes(&d->mod) + lin_bytes(&d->txt1) + lin_bytes(&d->txt2)) / 1e9,
             qi_storage(g_bits), now_s() - t0);
+#ifdef COLI_CUDA
+    qcc_plan(d);   /* the CUDA chain first: a build with Vulkan too then keeps its device for the rest */
+#endif
 #ifdef COLI_VULKAN
     /* after the DiT's weights, once: a missing device costs one line */
     if (!g_vk_tried) {
@@ -1084,6 +1105,12 @@ static void dit_step_free(DitStep *s){
     free(s->kbuf); free(s->vbuf); free(s->cs); free(s->sn); free(s->x); scratch_free(&s->w);
 }
 
+#ifdef COLI_CUDA
+#include "qwenimage_cuchain.h"   /* a CUDA build: every block of a step on the CUDA device */
+#ifdef QI_HAVE_VAE
+#include "qwenimage_vae_cu.h"    /* and the VAE decoder after it */
+#endif
+#endif
 #ifdef COLI_VULKAN
 #include "qwenimage_chain.h"   /* COLI_VK_CHAIN: every block of a step on the device */
 #ifdef QI_HAVE_VAE
@@ -1094,6 +1121,9 @@ static void dit_step_free(DitStep *s){
 /* The VAE decode: on the device when the transformer's chain runs, else (or when the
  * device's decode fails) the CPU's. */
 static int qi_vae_decode(QiVae *v, const float *z, int h, int w, uint8_t *rgba, float *out_f){
+#ifdef COLI_CUDA
+    if (g_qcc.on && !g_qcc.failed && qcv_decode(v, z, h, w, rgba, out_f) == 0) return 0;
+#endif
 #ifdef COLI_VULKAN
     if (g_qic_on > 0 && !g_qic.failed && !g_qic.streamed && qvv_decode(v, z, h, w, rgba, out_f) == 0) return 0;
 #endif
@@ -1101,6 +1131,9 @@ static int qi_vae_decode(QiVae *v, const float *z, int h, int w, uint8_t *rgba, 
 }
 #endif
 static void dit_forward(Dit *d, const Prefix *p, DitStep *s, const float *lat, float t, float *out){
+#ifdef COLI_CUDA
+    if (qcc_forward(d, p, s, lat, t, out)) return;
+#endif
 #ifdef COLI_VULKAN
     if (qic_forward(d, p, s, lat, t, out)) return;
 #endif
@@ -2057,6 +2090,12 @@ static int run_oracle(Engine *e, const char *refdir){
 /* Once, at the end: how many products the GPU actually took, so a run that
  * asked for Vulkan and quietly stayed on the CPU says so. */
 static void qi_gpu_report(void){
+#ifdef COLI_CUDA
+    qcc_report();
+#ifdef QI_HAVE_VAE
+    if (g_qcv.decodes) fprintf(stderr, "[CUDA] qwenimage vae: %llu decodes on the device\n", g_qcv.decodes);
+#endif
+#endif
 #ifdef COLI_METAL
     if (g_metal_ready || g_metal_calls)
         fprintf(stderr, "[Metal] qwenimage: %llu DiT projections on the GPU\n", g_metal_calls);
@@ -2083,7 +2122,8 @@ static void usage(void){
         "       COLI_IMG_METAL=1 (a METAL=1 build): DiT projections with int8 rows and f32 activations on Apple GPUs\n"
         "       COLI_VK_QI_RESIDENT=n  transformer blocks kept on the GPU (default: what its free memory holds)\n"
         "       COLI_VULKAN=1 (a VK=1 build): the transformer on the GPU; COLI_VK_CHAIN=0 keeps each step's blocks\n"
-        "                    off the device chain (the matrices one by one)\n");
+        "                    off the device chain (the matrices one by one)\n"
+        "       a CUDA=1 build: every block of a step on the CUDA device; COLI_CUDA=0 or COLI_CUDA_CHAIN=0 keeps the CPU's\n");
 }
 
 int main(int argc, char **argv){

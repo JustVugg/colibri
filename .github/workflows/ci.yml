@@ -2412,6 +2412,9 @@ jobs:
           make gliner_decide.exe CUDA_DLL=1
           test -f gliner_decide.exe || { echo "gliner_decide CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "gliner_decide.exe built against the DLL loader"
+          make qwenimage.exe CUDA_DLL=1
+          test -f qwenimage.exe || { echo "qwenimage CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
+          echo "qwenimage.exe built against the DLL loader"
           # the table inkling.exe's ink_cuda_* forward through (backend_cuda_ink.h)
           objdump -p coli_cuda.dll | grep -q "coli_cuda_ink_ops" || { echo "coli_cuda.dll does not export coli_cuda_ink_ops" >&2; exit 1; }
       - name: make cuda-dsv4-dll and cuda-dsv4-dg-dll (DeepSeek V4, as the release ships them)
@@ -2473,6 +2476,7 @@ jobs:
             c/olmoe.exe
             c/laya.exe
             c/gliner_decide.exe
+            c/qwenimage.exe
 
   python:
     name: Python tests

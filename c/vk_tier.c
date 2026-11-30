@@ -3554,6 +3554,14 @@ static void host_init(long long all) {
 
 int vkt_host_pool_on(void) { return T.on && T.dmax[2] > 0; }
 size_t vkt_stage_room(void) { return vkt_host_pool_on() ? T.stage_room : 0; }
+int vkt_holds_all(void) {
+    if (!T.on || !T.s) return 0;
+    const long long all = (long long)T.main_layers * T.c.experts;
+    pthread_mutex_lock(&T.mx);
+    const int held = (long long)T.dmax[0] >= all && (long long)T.dres[0] >= all;
+    pthread_mutex_unlock(&T.mx);
+    return held;
+}
 size_t vkt_budget_unfilled(void) {
     if (!T.on || !T.s) return 0;
     ColiVkPoolStats ps; coli_vk_pool_stats(1, &ps);

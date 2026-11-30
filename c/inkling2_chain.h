@@ -713,10 +713,26 @@ static int ink2c_dmoe(Ink2Chain *ch, Model *m, int rows) {
         if (any && !ch->escale) return 0;
         ch->dm.escale = ch->escale;
     }
+    /* a prompt chunk's rows too (COLI_VK_CHAIN_MOE_ROWS, on): a GGUF's experts through the grouped GEMMs with SiTU-GLU and
+     * the NVFP4 layers' scales from the table's words 19 and 20 (vk_chain.c's vkc_moe_rows); its K/V rows wait in kvl
+     * for the frame's end, as a decode step's. Before, a chunk waited for the device at every one of its 48 steps and
+     * the tier ran the experts from the host: a 2934-token prompt of UD-Q4_K_XL took 10.1 s on an RTX PRO 4000. */
+    static int rows_on = -1;
+    if (rows_on < 0) { const char *e = getenv("COLI_VK_CHAIN_MOE_ROWS"); rows_on = !(e && *e == '0'); }
+    ch->dm.big = rows_on;
     if ((g_topp > 0.f && g_topp < 1.f) || rt_fp || c->n_shared > 0 ||
         !vkc_dmoe_prepare(&ch->dm, 0, c->n_layers, c->n_experts, c->topk, c->hidden, c->moe_inter, rows)) return 0;
-    if (!ch->kvl && !(ch->kvl = vkc_buf((size_t)ch->NS * 2 * VKC_DMOE_ROWS * ch->kvo_max * sizeof(float), VKC_DOWN))) return 0;
-    ch->kvl_rows = VKC_DMOE_ROWS;
+    const int want = rows > VKC_DMOE_ROWS && rows_on ? rows : VKC_DMOE_ROWS;
+    if (ch->kvl && ch->kvl_rows < want) { vkc_free(ch->kvl); ch->kvl = NULL; ch->kvl_rows = 0; }
+    if (!ch->kvl) {
+        ch->kvl = vkc_buf((size_t)ch->NS * 2 * want * ch->kvo_max * sizeof(float), VKC_DOWN);
+        ch->kvl_rows = ch->kvl ? want : 0;
+        if (!ch->kvl && want > VKC_DMOE_ROWS) {   /* no room for a chunk's: a decode step's (the chunks take the host's step) */
+            ch->kvl = vkc_buf((size_t)ch->NS * 2 * VKC_DMOE_ROWS * ch->kvo_max * sizeof(float), VKC_DOWN);
+            ch->kvl_rows = ch->kvl ? VKC_DMOE_ROWS : 0;
+        }
+        if (!ch->kvl) return 0;
+    }
     return 1;
 }
 static int ink2c_dmoe_on(Ink2Chain *ch, Model *m, int i) {
@@ -758,7 +774,13 @@ static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, f
     if (!ch || ch->failed) return 0;
     Cfg *c = &m->c; int D = c->hidden, L = c->n_layers, E = c->n_experts, blkn = c->res_block > 0 ? c->res_block : 1;
     int mirror_ok = mx || ink2c_mirror(ch, m);
-    int CH = mirror_ok ? ink2c_chunk_rows(ch, m) : 1, rows = mx ? S : S < CH ? S : CH;
+    int CH = mirror_ok ? ink2c_chunk_rows(ch, m) : 1;
+    {   /* a chunk's routed experts in the frame keep its K/V rows in kvl till the frame's end: at most 1024 rows a chunk */
+        static int rows_on = -1;
+        if (rows_on < 0) { const char *e = getenv("COLI_VK_CHAIN_MOE_ROWS"); rows_on = !(e && *e == '0'); }
+        if (rows_on && CH > 1024) CH = 1024;
+    }
+    int rows = mx ? S : S < CH ? S : CH;
     if (!mirror_ok || (!mx && pos_base + S > m->max_t) || !ink2c_scratch(ch, m, rows) ||
         (want_x && !vkc_reserve(&ch->xd, (size_t)rows * D * sizeof(float), VKC_DOWN))) {
         fprintf(stderr, "[VK] inkling2 chain: device memory for %d rows refused; per-matrix path\n", rows);

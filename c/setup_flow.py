@@ -410,7 +410,7 @@ TEXT_HINTS = {
     "cuda-win32": "the Windows CUDA build needs the CUDA Toolkit and MSVC: see docs/windows.md",
     "cuda-win32-release": ("unpack the release's windows-x86_64-cuda.zip next to the engines "
                            "(coli_cuda.dll and the CUDA builds of colibri, glm53, qwen36, qwen38, "
-                           "kimi_k3, deepseek_v41, mimo, inkling, olmoe, laya and gliner_decide)"),
+                           "kimi_k3, deepseek_v41, mimo, inkling, olmoe, laya, gliner_decide and qwenimage)"),
     "build-other": "install gcc (with OpenMP) and make from your distribution",
     "vulkan-other": ("install the Vulkan loader development files, glslc (shaderc) and the "
                      "Mesa Vulkan drivers from your distribution"),
@@ -486,8 +486,9 @@ VULKAN_IGPU_MEASURED = frozenset({"qwen36", "qwen38"})
 #:     docs/cuda.md measures them (OLMoE 316 tok/s of decode against 32.5 on the CPU,
 #:     Laya 0.69 s a request against 11.4-13.0).
 #:
-#: The remaining engine, qwenimage, has no CUDA path (Vulkan and the CPU): it is not
-#: here, so it is not built with CUDA.
+#:   backend_cuda.o through the dense chain (qwen_image: qwenimage_cuchain.h): every block
+#:     of a diffusion step on the card, the weights as the file holds them, the attention
+#:     on the tensor cores (cc_attn_full); COLI_CUDA=1 turns it on.
 CUDA_ENGINES = {
     "qwen36": {"object": "backend_cuda.o"},
     "qwen38": {"object": "backend_cuda.o"},
@@ -500,6 +501,7 @@ CUDA_ENGINES = {
     "olmoe": {"object": "backend_cuda.o"},
     "laya": {"object": "backend_cuda.o"},
     "gliner_decide": {"object": "backend_cuda.o"},
+    "qwen_image": {"object": "backend_cuda.o"},
     "deepseek_v4": {"object": "backend_cuda_dsv4.o", "min_compute": 60,
                     "min_toolkit": (12, 0), "no_tc_below": (12, 8)},
 }
@@ -772,7 +774,7 @@ RELEASE_VULKAN = ("linux-x86_64.tar.gz", "windows-x86_64.zip")
 #: ink_ops table), and the oldest card its DLL runs on: CUDA_ARCH=portable is SASS for sm_80
 #: and newer plus compute_120 PTX.
 WINDOWS_CUDA_ENGINES = ("glm", "glm53", "qwen36", "qwen38", "kimi", "deepseek_v41", "mimo", "inkling",
-                        "olmoe", "laya", "gliner_decide")
+                        "olmoe", "laya", "gliner_decide", "qwen_image")
 WINDOWS_CUDA_FLOOR = 80
 RELEASE_CUDA_WIN32 = "windows-x86_64-cuda.zip"
 #: The engines the package got later, each with the last release whose package lacks it:

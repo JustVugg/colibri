@@ -818,6 +818,37 @@ cache.
 
 ![Qwen3-Coder-30B-A3B in coli web](media/qwen3-coder-web.png)
 
+#### unsloth's GGUFs (the setup's `qwen3-coder`)
+
+`coli setup --model qwen3-coder` downloads
+[`unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF`](https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF)'s
+UD-Q4_K_XL (17.7 GB) and `qwen3-coder-q3` its UD-Q3_K_XL (13.8 GB), read in place (`arch qwen3moe`); the
+int4 container above stays installable as `qwen3-coder-30b`. Served through `coli serve` with the 64K default
+context, four answers of 256 tokens and a 2624-token document (its prompt tokens over the time to the first
+token), machine D (RTX PRO 4000, 24 GB) and A (Ryzen 7 PRO 8700GE, 16 threads, the CPU; 128-token answers):
+
+| file | backend | decode | prompt |
+|---|---|---|---|
+| UD-Q4_K_XL | CUDA | 123.9-124.8 tok/s | 2923 tok/s |
+| UD-Q4_K_XL | Vulkan | 107.5-109.0 tok/s | 2378 tok/s |
+| UD-Q4_K_XL | CPU (A) | 26.1-27.5 tok/s warm | 67 tok/s |
+| UD-Q3_K_XL | CPU (A) | 28.9-30.4 tok/s warm | 67 tok/s |
+| int4 gs64 container | CPU (A) | 23.7-24.7 tok/s warm | 75 tok/s |
+
+On Vulkan every one of the 6144 experts stays on the card: the KV mirror is planned for the positions the card
+holds beside them (58368 of the 65536), and grows past them only when a conversation gets there. Before, the
+mirror took the whole context's 5.25 GiB from the expert tier at the first request, 1986 experts went to the
+CPU, and the same server decoded at 27-48 tok/s with the document's prompt at 539 tok/s
+([vulkan.md](vulkan.md#the-kv-mirror-beside-every-expert)).
+
+With CUDA the tier does it: where every expert fits with less of the room it keeps for the chain's KV mirrors
+(the whole context's), it gives the experts what they lack (0.21 GB here) and the chain plans its mirrors for
+the positions the rest holds beside a 4096-row prompt chunk (62464), growing past them an eighth at a time by
+taking experts back (`qt_mirror_room`, `q36cc_plan_cap`). Qwen3.6-35B-A3B UD-Q4_K_M at its 128K default on the
+same card: 67584 positions planned, every one of its 10240 experts on the card, 105.3-109.2 tok/s and a
+2670-token prompt at 4041 tok/s, against 96.1-98.3 and 335 with the whole context's room kept, the same text as
+`--ctx 16384`.
+
 ### Flint
 
 [RecursiveSI/flint](https://huggingface.co/RecursiveSI/flint) (Apache-2.0) is
