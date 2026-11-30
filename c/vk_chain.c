@@ -2495,16 +2495,30 @@ static int ev_nowait(void) {
  * Radeon RX 9060 XT on AMD's own driver; an RTX PRO 4000 made to skip the wait answered the
  * same way). The probe, once, before any step: a frame writes 1, waits for the event, writes 2;
  * the host sees the 1, waits 20 ms, and must still find the 1 before it sets the event. A
- * frame that never starts in 2 s counts as a frame that does not wait. 0: the steps run on
- * the timelines instead (vkc_ev_ready 0, COLI_VK_HYBRID_EVENTS=0's frames). */
+ * frame that never starts in 2 s counts as a frame that does not wait. The frame also reads
+ * the host's data the way a step reads the CPU's sum (chain_ew), from two places the host
+ * writes before it sets the event: one the frame read before the wait too, one it did not.
+ * A frame must read the second as the host wrote it, which is what the steps rely on: each
+ * step's sum has a place its frame has not read (vk_dmoe.h, vkc_hyb_slot). The first may come
+ * back as it was (an RTX PRO 4000: the second step of a frame to read one place read the step
+ * before's sum about half the time), said once. 0: the steps run on the timelines instead
+ * (vkc_ev_ready 0, COLI_VK_HYBRID_EVENTS=0's frames). */
 static int ev_probe(void) {
     if (KC.cur >= 0 || KC.lost) return 0;
-    VkcBuf *b = vkc_buf(256, VKC_DOWN);
+    VkcBuf *b = vkc_buf(256, VKC_DOWN), *u = vkc_buf(512, VKC_UP), *o = vkc_buf(768, VKC_DOWN);
     volatile uint32_t *v = b ? (volatile uint32_t *)vkc_ptr(b) : NULL;
-    if (!v) { if (b) vkc_free(b); return 0; }
+    float *uh = u ? (float *)vkc_ptr(u) : NULL, *oh = o ? (float *)vkc_ptr(o) : NULL;
+    if (!v || !uh || !oh) { vkc_free(b); vkc_free(u); vkc_free(o); return 0; }
     v[0] = 0;
-    if (!vkc_begin()) { vkc_free(b); return 0; }
+    for (int k = 0; k < 128; k++) uh[k] = 1.f;
+    for (int k = 0; k < 192; k++) oh[k] = 0.f;
+    if (!vkc_begin()) { vkc_free(b); vkc_free(u); vkc_free(o); return 0; }
     VkcFrame *f = open_frame();
+    VkcEw rd0 = {VKC_EW_ADD, 64, 64, 1, 0, 0, 0, 0, 0, 0, 0, 1.f};          /* o[0..63] = 2 u[0..63], before the wait */
+    VkcEw rd1 = {VKC_EW_ADD, 64, 64, 1, 0, 0, 64, 0, 0, 0, 0, 1.f};         /* after it: the place read before */
+    VkcEw rd2 = {VKC_EW_ADD, 64, 64, 1, 0, 0, 128, 64, 64, 0, 0, 1.f};      /* and the one not read before */
+    if (!vkc_ew(o, u, u, NULL, NULL, &rd0)) { vkc_submit(1); vkc_free(b); vkc_free(u); vkc_free(o); return 0; }
+    barrier_now(f->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);   /* read before the host sees the 1 */
     VkMemoryBarrier toh = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
                            .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
     VkMemoryBarrier fromh = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
@@ -2512,24 +2526,39 @@ static int ev_probe(void) {
     vkCmdFillBuffer(f->cmd, b->buf, b->r.off, 4, 1);
     vkCmdPipelineBarrier(f->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &toh, 0, NULL, 0, NULL);
     if (!ev_nowait()) vkCmdWaitEvents(f->cmd, 1, &g_ev.h[0], VK_PIPELINE_STAGE_HOST_BIT, ALL_STAGES, 1, &fromh, 0, NULL, 0, NULL);
+    const int rd_ok = vkc_ew(o, u, u, NULL, NULL, &rd1) && vkc_ew(o, u, u, NULL, NULL, &rd2);
+    barrier_now(f->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     vkCmdFillBuffer(f->cmd, b->buf, b->r.off, 4, 2);
     const unsigned long long serial = KC.serial;
-    if (!vkc_submit(0)) { vkSetEvent(KC.dev, g_ev.h[0]); vkc_free(b); return 0; }
+    if (!vkc_submit(0)) { vkSetEvent(KC.dev, g_ev.h[0]); vkc_free(b); vkc_free(u); vkc_free(o); return 0; }
     double t0 = vkc_now_ms();   /* spun, once: no sleep that every platform has */
     while (v[0] == 0 && vkc_now_ms() - t0 < 2000.0) {}
     const uint32_t started = v[0];
     for (t0 = vkc_now_ms(); started == 1 && vkc_now_ms() - t0 < 20.0; ) {}
     const uint32_t held = v[0];
+    for (int k = 0; k < 128; k++) uh[k] = 3.f;   /* the host's data, before the event (the steps' order) */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_sfence();
+#endif
     vkSetEvent(KC.dev, g_ev.h[0]);
     const int done = vkc_wait_serial(serial);
     const uint32_t after = v[0];
     vkResetEvent(KC.dev, g_ev.h[0]);
-    vkc_free(b);
-    const int ok = done && started == 1 && held == 1 && after == 2;
-    if (!ok)
+    int fresh = rd_ok, kept = 0;   /* the place not read before as written; the one read before as it was */
+    for (int k = 0; k < 64; k++) { fresh &= oh[128 + k] == 6.f; kept |= oh[64 + k] != 6.f; }
+    vkc_free(b); vkc_free(u); vkc_free(o);
+    const int ok = done && started == 1 && held == 1 && after == 2 && fresh;
+    if (done && started == 1 && held == 1 && after == 2 && !fresh)
+        fprintf(stderr, "[VK] chain: a frame waiting for an event the host sets read the host's data from before it (%s); "
+                "the hybrid steps run on the timelines\n", rd_ok ? "a place it had not read" : "the read not recorded");
+    else if (!ok)
         fprintf(stderr, "[VK] chain: this driver does not hold a frame at an event the host sets while it runs "
                 "(the probe: started %u, after 20 ms %u, at the end %u); the hybrid steps run on the timelines\n",
                 started, held, after);
+    else if (kept && getenv("COLI_VK_HYB_CHECK"))
+        fprintf(stderr, "[VK] chain: a frame reads host memory it read before an event the host sets as it was (each hybrid "
+                "step's CPU sum takes a place its frame has not read)\n");
     return ok;
 }
 /* AMD's own driver (COLI_VK_TEST_AMD_OWN=1 in tests: any driver) */
@@ -2548,8 +2577,9 @@ static int ev_amd_own(VkPhysicalDeviceDriverProperties *dp) {
  * Windows, Qwen3.6 with every expert resident) answered in loops with them, and soundly with
  * COLI_VK_HYBRID_EVENTS=0, where the gate measured the timelines' steps slower than the
  * device's own reads of the host pool and kept those (#2583). The probe checks that a frame
- * waits; a driver whose frame waits and still reads the host's rows as they were before the
- * host wrote them would pass it, and only that card can tell the two apart.
+ * waits, and that it reads the host's data written before the event in a place it had not
+ * read; an RTX PRO 4000 read a place it had read already as it was, which vk_dmoe.h's places
+ * for the CPU's sums now avoid. Whether the Radeon's loops were that is not known.
  * COLI_VK_HYBRID_EVENTS=1 tries the events there, the probe still deciding. */
 static void ev_setup(void) {
     const char *e = getenv("COLI_VK_HYBRID_EVENTS");
