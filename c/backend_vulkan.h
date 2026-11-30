@@ -238,6 +238,10 @@ int    coli_vk_tensor_commit(ColiVkTensor *const *t, int n);
  * nothing. 0 = no room, no memory, or (the copy) the device is lost: free them. */
 int    coli_vk_tier_tensor_like(int dev, ColiVkTensor **t, const ColiVkTensor *src, size_t pad_w, size_t pad_s);
 int    coli_vk_tensor_copy(ColiVkTensor *const *dst, ColiVkTensor *const *src, int n);
+/* 1 when coli_vk_tensor_copy also goes the other way, a staged device tensor of device 0 into a host
+ * pool tensor of its layout (a partial host pool's promotions, COLI_VK_TIER_PROMOTE_PARTIAL): staged
+ * uploads and no second device */
+int    coli_vk_tier_copies_down(void);
 /* coli_vk_tensor_copy into tier tensors with room for their sources (the streaming's slots,
  * coli_vk_tier_tensor_pad's): each takes its source's format and shape first, as
  * coli_vk_tensor_refill_as does; with mapped memory the CPU copies. All n before it
