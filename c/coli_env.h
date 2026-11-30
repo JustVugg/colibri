@@ -154,7 +154,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_BD_MMQ", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_BD_TILE2", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_BD_TILES", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
-    {"COLI_CUDA_CHAIN", CE_INT, CE_COLIBRI | CE_INKLING | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_LAYA | CE_GLINER | CE_KIMI | CE_DSV41 | CE_QWENIMAGE, 0, NULL},
+    {"COLI_CUDA_CHAIN", CE_INT, CE_COLIBRI | CE_INKLING | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_LAYA | CE_GLINER | CE_KIMI | CE_DSV41 | CE_QWENIMAGE | CE_MIMO, 0, NULL},
     {"COLI_CUDA_CHAIN_BENCH", CE_STR, CE_QWEN, 0, NULL}, /* Selects a CUDA chain benchmark. Its presence makes the CUDA kernels reread kernel settings. Default unset. */
     {"COLI_CUDA_CHAIN_FAULT", CE_INT, CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_CHAIN_FLASH", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
@@ -188,7 +188,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_CHAIN_PROMPT_STAGE_MB", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_QKV", CE_STR, CE_OLMOE, 0, NULL},
     {"COLI_CUDA_CHAIN_ROUTER_GATE", CE_STR, CE_QWEN, 0, NULL},
-    {"COLI_CUDA_CHAIN_ROWS", CE_INT, CE_OLMOE | CE_QWEN | CE_QWEN38, 0, NULL},
+    {"COLI_CUDA_CHAIN_ROWS", CE_INT, CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_MIMO, 0, NULL},
     {"COLI_CUDA_CHAIN_SERVE_THREADS", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_STAGE_RING", CE_BOOL, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_TEST", CE_BOOL, CE_QWEN, 0, NULL}, /* Presence enables test-mode kernel settings, including when set to 0. Default unset. */
@@ -196,6 +196,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_DENSE", CE_INT, CE_COLIBRI | CE_KIMI | CE_DSV4 | CE_GLM53 | CE_DSV41 | CE_MIMO, 0, NULL},
     {"COLI_CUDA_DENSE_BM", CE_INT, CE_QWEN, 0, NULL}, /* Dense tensor-core tile or kernel mode. Default automatic. */
     {"COLI_CUDA_DENSE_GB", CE_INT, CE_COLIBRI | CE_KIMI | CE_DSV4 | CE_GLM53 | CE_DSV41 | CE_MIMO, 0, NULL},
+    {"COLI_CUDA_DENSE_HOST", CE_STR, CE_MIMO, 0, NULL},
     {"COLI_CUDA_DENSE_I8", CE_BOOL, CE_QWEN, 0, NULL}, /* INT8 dense Tensor Core dispatch. Defaults to the active profile, or off in test mode without a benchmark. */
     {"COLI_CUDA_DNCONV_FAST", CE_INT, CE_QWEN, 0, NULL}, /* DeltaNet convolution mode. Default 1 enables the tiled long-prompt path. */
     {"COLI_CUDA_DNREC_CFG", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
@@ -230,6 +231,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_HOST_WAIT_S", CE_FLOAT, CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_CUDA_K3_ROWS", CE_INT, CE_KIMI, 0, NULL},
     {"COLI_CUDA_KV16", CE_STR, CE_QWEN | CE_INKLING | CE_GLM53, 0, NULL},
+    {"COLI_CUDA_KV_ROWS", CE_INT, CE_MIMO, 0, NULL},
     {"COLI_CUDA_L2_GRAN", CE_INT, CE_QWEN, 0, NULL}, /* L2 fetch granularity in bytes. Default 128. Zero leaves the device limit alone. */
     {"COLI_CUDA_MOE_BATCH",              CE_STR   , CE_DSV4                                         , 0             , NULL},
     {"COLI_CUDA_MOE_BATCH_MIN",          CE_STR   , CE_DSV4                                         , 0             , NULL},

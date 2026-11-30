@@ -244,6 +244,30 @@ unsloth's GLM-5.3 UD-IQ1_S (217 GB), an RTX PRO 4000 (24 GB, PCIe 4.0 x8), an i5
 
 The card holds the 12.5 GiB of dense matrices and the chain's 3.1 GiB, and the tier 581 experts instead of 2190 (Vulkan's chain leaves it 580). A decode profile (`PROF=1`, 64 tokens): the attention 29.2 s on the CPU, 3.3 s with the chain; the rest is the routed experts the card does not hold, from the disk and on the CPU.
 
+### MiMo-V2.6 on CUDA: every layer on the CUDA chain (`mimo_cuchain.h`)
+
+On the CUDA tier the CPU ran MiMo's attention and `cu_dense.h` multiplied each dense matrix on the card a call at a time, a prompt in blocks of 64 rows. With the routed experts on the CUDA tier, every layer now runs on the card, a prompt chunk and a decode step alike, the Vulkan chain's layout (`mimo_chain.h`) on `cuda_chain.cu`'s ops:
+
+- **A layer:** the routed sum of the layer before joins the residual, the input norm, the fused qkv, partial RoPE (the CPU's own angles), the value scale, the new K/V rows into the card's mirrors, the attention with the layer's sliding window and sink logits (`cc_attn_w`; a decode row reads a windowed layer's ring in place, `cc_attn_wr`), o_proj, the residual add and the post-attention norm; layer 0's dense MLP. Then the host's routed experts (the tier's batch and the CPU's share). The head on the last row.
+- **The mirrors:** the host's caches stay canonical and each step's rows reach them when its last frame is done, so a lost device loses nothing and the CPU runs on from where they end. The card mirrors them head-major, the values as wide as the keys (MiMo's are 128 wide, its keys 192): a value row's last 64 floats are never written and only reach the outputs the chain drops before o_proj, so the existing attention kernels take them. A full layer's mirror holds `COLI_CUDA_KV_ROWS` positions (16384), planned once: past them a step takes the per-matrix path.
+- **The matrices:** `cu_dense.h`'s copies (`DW.cu`), a GGUF's blocks, int8 rows or f32; the release's FP8 and BF16 have no CUDA form (`MIMO_DENSE_BITS=8` makes them int8). With the chain on they go up at start and their host copies are dropped, as the Vulkan chain's `COLI_VK_DENSE_HOST` does, which leaves the tier's host pool that RAM; the CPU reads one back from the checkpoint if it needs it after all (`COLI_CUDA_DENSE_HOST=1` keeps them).
+- **A prompt** runs in blocks of `COLI_CUDA_CHAIN_ROWS` (512) rather than `MIMO_CHUNK`'s 64, so its MoE steps are big enough for the tier to stream cold experts to the card.
+- **Not here:** a dense part that does not fit `cu_dense.h`'s budget whole, a matrix with no CUDA form, `KV_SLOTS` > 1, `MIMO_TRACE`: the per-matrix path. `COLI_CUDA_CHAIN=0`: never.
+
+`make CUDA=1 mimo-cuda-chain-check` holds the chain to the CPU's tokens (and the CPU's f32 tokens to Xiaomi's oracle) on the tiny fixture: an f32 and an int8 trunk, the prompt in one chunk, in chunks of 3 rows, in the engine's blocks of 3 and of 1, mirrors of 12 positions with the per-matrix path past them, and there a card whose matmuls fail (`COLI_GPU_FAIL_AFTER=0`: the matrices read back).
+
+ggml-org's MiMo-V2.6-Flash-MOPD Q2_K_S (106 GB) at the default 131072-position context, an RTX PRO 4000 (24 GB, PCIe 4.0 x8), an i5-13500 and 62 GB of RAM, `coli serve`, four 64-token answers three times over (two serves a side, alternated) and a 2832-token document:
+
+| | per-matrix path (before) | the CUDA chain (now) | Vulkan (its chain) |
+|---|---|---|---|
+| first round | 3.50-4.85 tok/s | 3.59-4.90 | 3.04-3.93 |
+| second round | 4.85-6.03 | 4.91-6.88 | 4.25-5.17 |
+| third round | 5.19-6.14 | 5.43-8.71 | |
+| the four answers, third round, summed | 22.6, 22.8 | 29.7, 26.8 | |
+| 2832-token prompt | 296.5 s (10 tok/s) | 86.9 s (33 tok/s) | 123.9 s (23 tok/s) |
+
+The same document gives the same answer on every path. A decode token is the experts' on this machine, about 95% of it: those the card holds, the host pool's computed by the CPU, and the rest from the disk. So the chain gives the decode little by itself; the decode's gain is the tier's: the dense matrices' host copies dropped give its host pool 42.0 GiB of RAM instead of 37.2, and its partial promotions, on for MiMo (`COLI_VK_TIER_PROMOTE_PARTIAL=4`; `0` keeps them off), move up to 4 experts a forward that the card read from the host pool or the CPU computed onto the card, so the third round is the fastest. Mirrors for the whole context (7 GB) had left the tier 1184 experts instead of 1937 and the decode a tenth slower: hence `COLI_CUDA_KV_ROWS`.
+
 ## OLMoE on the card (`olmoe_cuda_chain.h`)
 
 OLMoE-1B-7B is small enough to hold whole on a card (Q4_K_M: 3.9 GiB of experts and 0.6 GiB of

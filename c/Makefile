@@ -1844,6 +1844,12 @@ mimo-tiny-generate:
 mimo-tiny-check: mimo-tiny-generate mimo$(EXE)
 	$(PYTHON) tests/mimo_tiny_harness.py --binary ./mimo$(EXE) --fixture ./mimo_tiny
 
+# MiMo-V2.6's CUDA chain (mimo_cuchain.h) against the CPU and the oracle on the tiny fixture, on a
+# machine with a card: make CUDA=1 mimo-cuda-chain-check
+.PHONY: mimo-cuda-chain-check
+mimo-cuda-chain-check: mimo-tiny-generate mimo$(EXE)
+	$(PYTHON) tests/mimo_cuda_chain_harness.py --binary ./mimo$(EXE) --fixture ./mimo_tiny
+
 # The same fixture served: KV prefix reuse, System One photos (the windowed layers'
 # rings, pictures, nested and stale photos), and /v1/systemone and chat logprobs
 # through the gateway. Every comparison is against a cold engine.
