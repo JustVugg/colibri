@@ -16,7 +16,9 @@
  *                   joined in their order;
  *   cc_ds_cand      the candidate blocks;
  *   cc_ds_topk      the top-k of each row's scores, ties to the lower column;
- *   cc_ds_engram    the engram gate into each stream. */
+ *   cc_ds_engram    the engram gate into each stream;
+ *   cc_ds_round     DeepSeek V4's roundings (bf16, E4M3 or E2M1 per block, the Hadamard transform);
+ *   cc_ds_swiglu    DeepSeek V4's SwiGLU between the shared expert's roundings. */
 #ifndef CUDA_DSV4C_CUH
 #define CUDA_DSV4C_CUH
 
@@ -755,5 +757,142 @@ static int cc_ds_engram(CcBuf *kv, CcBuf *prm, CcBuf *x, const CcDsEngram *p) {
     if (!c || !p || !kv || !prm || !x || p->S < 1 || p->H < 1 || p->D < 1) return 0;
     coli_launch(ccd_engram_k, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(kv), fp(prm), fpw(x), *p);
     return launched(c, "ds engram");
+}
+
+/* ---- DeepSeek V4's roundings (chain_dsv4.comp's mode 7, the same steps) --------------------------
+ * Segment g (row g / per_row, index j = g % per_row) is len floats at x_off + row*x_row + j*x_seg,
+ * written to y at y_off + row*y_row + j*y_seg (in place when x is y), as the engine's C rounds them:
+ * kind 0 bf16 (coli_bf16_round), a thread a value; kinds 1 and 2 E4M3 and E2M1 per block of `block`
+ * values (coli_fp8_activation_qdq_ref, coli_fp4_activation_qdq_ref: the scale 2^e the smallest that
+ * holds the block's largest magnitude), a block of threads a (segment, block); kind 3 the Hadamard
+ * transform in the CPU's butterfly order, then times hscale to bf16 (coli_hadamard_bf16_ref), a block
+ * of threads a segment. flags 1: an E4M3 or E2M1 result to bf16 after. Every step is exact in f32 or
+ * rounds once as the CPU does. */
+__device__ __forceinline__ float ccd_pow2(int k) { return __uint_as_float((unsigned)(k + 127) << 23); }   /* 2^k, -126..127 */
+/* |x| <= 448: the nearest E4M3 value, ties to even (coli_e4m3fn_encode, then _decode) */
+__device__ __forceinline__ float ccd_e4m3r(float x) {
+    const float a = fabsf(x);
+    float r;
+    if (a == 0.f) return x;
+    if (a >= 448.f) r = 448.f;
+    else if (a < 0.015625f) {   /* below 2^-6: the subnormal codes, steps of 2^-9 */
+        float f = floorf(a * 512.f);
+        const float fr = a * 512.f - f;
+        if (fr > 0.5f || (fr == 0.5f && ((int)f & 1))) f += 1.f;
+        r = f * 0.001953125f;
+    } else {                    /* 1.mmm x 2^E: three mantissa bits */
+        const unsigned b = __float_as_uint(a);
+        const int E = (int)((b >> 23) & 0xffu) - 127;
+        unsigned q = (0x800000u | (b & 0x7fffffu)) >> 20;
+        const unsigned rem = b & 0xfffffu;
+        if (rem > 0x80000u || (rem == 0x80000u && (q & 1u))) q++;
+        r = (float)q * ccd_pow2(E - 3);
+    }
+    return x < 0.f ? -r : r;
+}
+/* |x| <= 6: the nearest E2M1 value, a tie to the smaller magnitude, zero as +0 (the CPU keeps the
+ * first of two equal distances in code order) */
+__device__ __forceinline__ float ccd_e2m1r(float x) {
+    const float a = fabsf(x);
+    float r;
+    if (a <= 0.25f) return 0.f;
+    if (a <= 0.75f) r = 0.5f;
+    else if (a <= 1.25f) r = 1.f;
+    else if (a <= 1.75f) r = 1.5f;
+    else if (a <= 2.5f) r = 2.f;
+    else if (a <= 3.5f) r = 3.f;
+    else if (a <= 5.f) r = 4.f;
+    else r = 6.f;
+    return x < 0.f ? -r : r;
+}
+__global__ void __launch_bounds__(256) ccd_round_k(const float *x, float *y, CcDsRound p) {
+    COLI_PDL_WAIT();
+    __shared__ float sm[4096];
+    __shared__ float red[256];
+    const int g = blockIdx.x, tid = threadIdx.x, kind = p.kind, per = p.per_row, len = p.len;
+    if (kind == 0) {
+        const long long t = (long long)g * 256 + tid;
+        if (t >= (long long)p.nseg * len) return;
+        const int sg = (int)(t / len), i = (int)(t - (long long)sg * len), row = sg / per, j = sg - row * per;
+        y[p.y_off + row * p.y_row + j * p.y_seg + i] = ccd_bf16r(x[p.x_off + row * p.x_row + j * p.x_seg + i]);
+        return;
+    }
+    if (kind == 3) {
+        if (g >= p.nseg) return;
+        const int row = g / per, j = g - row * per;
+        const int xb = p.x_off + row * p.x_row + j * p.x_seg, yb = p.y_off + row * p.y_row + j * p.y_seg;
+        for (int i = tid; i < len; i += 256) sm[i] = x[xb + i];
+        __syncthreads();
+        for (int w = 1; w < len; w *= 2) {
+            for (int k = tid; k < len / 2; k += 256) {
+                const int base = (k / w) * 2 * w, i = k - (k / w) * w;
+                const float l = sm[base + i], r = sm[base + w + i];
+                sm[base + i] = l + r;
+                sm[base + w + i] = l - r;
+            }
+            __syncthreads();
+        }
+        for (int i = tid; i < len; i += 256) y[yb + i] = ccd_bf16r(sm[i] * p.hscale);
+        return;
+    }
+    const int nblk = (len + p.block - 1) / p.block, sg = g / nblk, bk = g - sg * nblk;
+    if (sg >= p.nseg) return;
+    const int row = sg / per, j = sg - row * per, i = bk * p.block + tid;
+    const int live = tid < p.block && i < len;
+    const int xa = p.x_off + row * p.x_row + j * p.x_seg + i, ya = p.y_off + row * p.y_row + j * p.y_seg + i;
+    const float v = live ? x[xa] : 0.f;
+    red[tid] = fabsf(v);
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) red[tid] = fmaxf(red[tid], red[tid + off]);
+        __syncthreads();
+    }
+    /* m = (1 + man / 2^23) * 2^E. E4M3: 448 = 1.75 * 2^8, so m <= 448 * 2^e from e = E - 8 when the mantissa
+     * is at most 1.75, else from E - 7; E2M1: 6 = 1.5 * 2^2, from E - 2 when it is at most 1.5, else E - 1 */
+    const float m = kind == 1 ? fmaxf(red[0], 1.0e-4f) : fmaxf(red[0], 6.f * ccd_pow2(-126));
+    const unsigned mb = __float_as_uint(m), man = mb & 0x7fffffu;
+    const int E = (int)((mb >> 23) & 0xffu) - 127;
+    int e = kind == 1 ? (man <= 0x600000u ? E - 8 : E - 7) : (man <= 0x400000u ? E - 2 : E - 1);
+    e = e < -126 ? -126 : e > 126 ? 126 : e;
+    const float sv = v * ccd_pow2(-e);
+    float r = kind == 1 ? ccd_e4m3r(fmaxf(-448.f, fminf(sv, 448.f))) * ccd_pow2(e)
+                        : ccd_e2m1r(fmaxf(-6.f, fminf(sv, 6.f))) * ccd_pow2(e);
+    if (p.flags & 1) r = ccd_bf16r(r);
+    if (live) y[ya] = r;
+}
+static int cc_ds_round(CcBuf *x, CcBuf *y, const CcDsRound *p) {
+    CcCtx *c = live();
+    if (!c || !p || !x || !y || p->nseg < 0 || p->per_row < 1 || p->len < 1 || p->kind < 0 || p->kind > 3) return 0;
+    if (p->nseg == 0) return 1;
+    long long blocks;
+    if (p->kind == 0) blocks = ((long long)p->nseg * p->len + 255) / 256;
+    else if (p->kind == 3) {
+        if (p->len > 4096 || (p->len & (p->len - 1))) return 0;
+        blocks = p->nseg;
+    } else {
+        if (p->block < 1 || p->block > 256) return 0;
+        blocks = (long long)p->nseg * ((p->len + p->block - 1) / p->block);
+    }
+    if (blocks > 0x7fffffffLL) return 0;
+    coli_launch(ccd_round_k, (unsigned)blocks, 256, 0, c->stream, fp(x), fpw(y), *p);
+    return launched(c, "ds round");
+}
+
+/* ---- DeepSeek V4's SwiGLU (chain_dsv4.comp's mode 8, coli_v4_swiglu): g = bf16(a), u = bf16(b),
+ * with lim > 0 g = min(g, lim) and u clamped to +-lim; y = bf16(g * sigmoid(g) * u) -------------- */
+__global__ void __launch_bounds__(256) ccd_swiglu4_k(const float *a, const float *b, float *y, CcDsSwiglu p) {
+    COLI_PDL_WAIT();
+    const long long t = (long long)blockIdx.x * 256 + threadIdx.x;
+    if (t >= p.n) return;
+    float g = ccd_bf16r(a[p.a_off + t]), u = ccd_bf16r(b[p.b_off + t]);
+    if (p.lim > 0.f) { g = fminf(g, p.lim); u = fmaxf(-p.lim, fminf(u, p.lim)); }
+    y[p.y_off + t] = ccd_bf16r(g * ccd_sig(g) * u);
+}
+static int cc_ds_swiglu(CcBuf *a, CcBuf *b, CcBuf *y, const CcDsSwiglu *p) {
+    CcCtx *c = live();
+    if (!c || !p || !a || !b || !y || p->n < 0) return 0;
+    if (p->n == 0) return 1;
+    coli_launch(ccd_swiglu4_k, (unsigned)(((long long)p->n + 255) / 256), 256, 0, c->stream, fp(a), fp(b), fpw(y), *p);
+    return launched(c, "ds swiglu");
 }
 #endif
