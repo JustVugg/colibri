@@ -198,6 +198,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   instead of running the whole model on the CPU at a fraction of the speed. Default off.
 ### Changed
 
+- **CPU: Inkling's and qwen36's MoE prompts stop waiting on their own threads.** Inkling computed a
+  prompt's every (token, expert) pair as its own GEMV, each expert's rows read once a pair: a round's pairs
+  go by expert now, its activation, gather and sum and the routing over the threads, and a decode step's
+  experts in two parallel regions instead of sixteen a layer (`INK_GX_GROUP=0`: as before). qwen36 ran a
+  prompt expert's gather, SwiGLU and sum on the engine's thread (`MOE_GQ_PAR=0`: as before), and its
+  attention converts each float16 key row once for four query heads (`kv16_dot_lanes_x4`). The same text
+  on every model. A Ryzen 7 8700GE, a 1000-token prompt: Inkling-2-Mini UD-Q4_K_XL 20.6-22.4 -> 31.1-33.7
+  tok/s and its decode 9.4-9.7 -> 10.1-11.0, UD-IQ2_XXS 20.5-21.0 -> 28.6-29.2, Qwen3-Coder-30B-A3B
+  UD-Q4_K_XL 99.6 -> 115.7 warm.
+
 - **qwen36, qwen38: `DUMP` writes every sampled row, `SNAP` falls back to `COLI_MODEL`.** `DUMP=<path>` used
   to keep the last token's logits only; it now appends every row a token is sampled from, raw f32,
   vocab floats a row, as colibri.c's `dump_logits` does, so a comparison sees the whole path, not
