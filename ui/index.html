@@ -1228,22 +1228,22 @@ function liveMd(el){const segs=[],caret=document.createElement('span');caret.cla
 
 /* ================================================= web search (SearXNG on the engine's machine, via /web/*) */
 let WEBOK=false,CITE=null;const WEB_ROUNDS=3;
-const WEB_TOOLS=[{type:'function',function:{name:'cerca',description:'Cerca sul web. Usalo per fatti recenti, notizie, prezzi, versioni, date, o quando non sei sicuro di una cosa. Restituisce risultati numerati con titolo, link ed estratto.',parameters:{type:'object',properties:{query:{type:'string',description:'la ricerca: poche parole, nella lingua più adatta'}},required:['query']}}},
-  {type:'function',function:{name:'apri',description:"Legge il testo di una pagina web (tagliato a qualche migliaio di caratteri). Usalo su un link dei risultati quando l'estratto non basta.",parameters:{type:'object',properties:{url:{type:'string',description:'il link da leggere'}},required:['url']}}}];
-const webSystem=()=>`Oggi è ${new Date().toLocaleDateString(LOC,{weekday:'long',day:'numeric',month:'long',year:'numeric'})}. Hai due strumenti: cerca (una ricerca sul web) e apri (legge una pagina). La tua memoria è vecchia e può sbagliare: per persone, progetti, aziende, prodotti, numeri, date, notizie o qualunque fatto da verificare, chiama cerca prima di rispondere, con la ricerca che decidi tu. Non cercare per saluti, domande su di te, calcoli, testi creativi o spiegazioni generali. Cita una fonte con il suo numero tra parentesi quadre, per esempio [1], solo se quel numero è tra i risultati che hai ricevuto; senza risultati non scrivere numeri. Rispondi nella lingua dell'utente.`;
+const WEB_TOOLS=[{type:'function',function:{name:'search',description:'Search the web. Use it for recent facts, news, prices, versions, dates, or when you are not sure of something. Returns numbered results with title, link and snippet.',parameters:{type:'object',properties:{query:{type:'string',description:'the search: a few words, in the language that fits best'}},required:['query']}}},
+  {type:'function',function:{name:'open',description:'Read the text of a web page (cut to a few thousand characters). Use it on a link from the results when the snippet is not enough.',parameters:{type:'object',properties:{url:{type:'string',description:'the link to read'}},required:['url']}}}];
+const webSystem=()=>`Today is ${new Date().toLocaleDateString('en-US',{weekday:'long',day:'numeric',month:'long',year:'numeric'})}. You have two tools: search (a web search) and open (reads a page). Your memory is old and can be wrong: for people, projects, companies, products, numbers, dates, news or any fact worth checking, call search before answering, with a query you choose. Do not search for greetings, questions about yourself, calculations, creative writing or general explanations. Cite a source by its number in square brackets, for example [1], only if that number is among the results you received; with no results write no numbers. Always answer in the language of the user's last message, whatever language the search results are in.`;
 const host=u=>{try{return new URL(u).hostname.replace(/^www\./,'')}catch(e){return ''}};
 async function runWebTool(c,a,signal){let args={};try{args=JSON.parse(c.args||'{}')}catch(e){}
-  const step={kind:c.name==='apri'?'open':'search',q:String(args.query||args.q||''),url:String(args.url||''),state:'run',results:[]};a.steps.push(step);
+  const step={kind:c.name==='open'?'open':'search',q:String(args.query||args.q||''),url:String(args.url||''),state:'run',results:[]};a.steps.push(step);
   const cite=(u,title)=>{let n=a.sources.findIndex(x=>x.url===u)+1;if(!n){a.sources.push({url:u,title:title||u});n=a.sources.length}return n};
-  try{if(step.kind==='search'){if(!step.q)throw new Error('ricerca vuota');
+  try{if(step.kind==='search'){if(!step.q)throw new Error('empty search');
       const r=await fetch(url('/web/search?n=6&q='+encodeURIComponent(step.q)),{headers:H(),signal});const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);
       const lines=d.results.map(x=>{const n=cite(x.url,x.title);step.results.push(n);return `[${n}] ${x.title}\n${x.url}${x.date?` (${x.date})`:''}\n${x.snippet}`});
-      step.state='ok';return (d.answers&&d.answers.length?`Risposta diretta: ${d.answers.join(' ')}\n\n`:'')+(lines.length?`Risultati per "${step.q}":\n\n${lines.join('\n\n')}`:`Nessun risultato per "${step.q}".`)}
-    if(!/^https?:\/\//.test(step.url))throw new Error('link non valido');
+      step.state='ok';return (d.answers&&d.answers.length?`Direct answer: ${d.answers.join(' ')}\n\n`:'')+(lines.length?`Results for "${step.q}":\n\n${lines.join('\n\n')}`:`No results for "${step.q}".`)}
+    if(!/^https?:\/\//.test(step.url))throw new Error('invalid link');
     const r=await fetch(url('/web/page?max=4000&url='+encodeURIComponent(step.url)),{headers:H(),signal});const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);
     const n=cite(d.url,d.title);step.results=[n];step.title=d.title;step.state='ok';
-    return `[${n}] ${d.title||''}\n${d.url}\n\n${d.text}${d.truncated?'\n[testo tagliato]':''}`}
-  catch(e){if(signal.aborted)throw e;step.state='err';step.err=String(e.message||e);return `Errore: ${step.err}`}}
+    return `[${n}] ${d.title||''}\n${d.url}\n\n${d.text}${d.truncated?'\n[text cut]':''}`}
+  catch(e){if(signal.aborted)throw e;step.state='err';step.err=String(e.message||e);return `Error: ${step.err}`}}
 function stepsHTML(a){if(!a.steps||!a.steps.length)return '';
   return `<div class="wsteps">${a.steps.map(s=>`<div class="wstep is-${s.state}"><svg class="ic ic--sm"><use href="#${s.kind==='open'?'i-link':'i-search'}"/></svg><span>${s.kind==='open'?'Legge':'Cerca'} <b>${esc(s.kind==='open'?(s.title||host(s.url)||s.url):s.q)}</b></span><small>${s.state==='run'?'<span class="dots"><i></i><i></i><i></i></span>':s.state==='err'?esc(s.err):s.kind==='search'?`${s.results.length} risultati`:`[${s.results[0]}]`}</small></div>`).join('')}</div>`}
 function sourcesHTML(a){if(!a.sources||!a.sources.length)return '';
@@ -1371,7 +1371,7 @@ ta.addEventListener('input',()=>{fit();lastInput=performance.now();if(!busy&&M.m
 function setPill(s,text){$('#pill').dataset.s=s;$('#pillText').textContent=text}
 /* a user turn with documents: their text first, each with its name, then what the user wrote */
 function msgText(m){if(!m.docs||!m.docs.length)return m.content||'';
-  return m.docs.map(d=>'Documento allegato "'+d.name+'"'+(d.pages?' ('+d.pages+(d.pages===1?' pagina':' pagine')+')':'')+':\n\n'+(d.text||'(nessun testo: le pagine sono allegate come immagini)')).join('\n\n---\n\n')+'\n\n---\n\n'+(m.content||'')}
+  return m.docs.map(d=>'Attached document "'+d.name+'"'+(d.pages?' ('+d.pages+(d.pages===1?' page':' pages')+')':'')+':\n\n'+(d.text||'(no text: the pages are attached as images)')).join('\n\n---\n\n')+'\n\n---\n\n'+(m.content||'')}
 function apiMsg(m){const t=msgText(m);const base={role:m.role,content:m.images&&m.images.length&&readsImages()?[...(t?[{type:'text',text:t}]:[]),...m.images.map(u=>({type:'image_url',image_url:{url:u}}))]:t};
   if(m.role==='assistant'&&m.reasoning&&m.reasoning.trim())base.reasoning_content=m.reasoning;return base}
 async function submit(){let v=ta.value.trim();if((!v&&!pending.length&&!pdocs.length)||busy)return;
@@ -1485,7 +1485,7 @@ async function generate(cont){
     /* the round as the model wrote it (so the server's saved state still matches), then the results */
     msgs.push({role:'assistant',content:roundText,...(roundReason.trim()?{reasoning_content:roundReason}:{}),tool_calls:live.map((c,i)=>({id:c.id||`call_${round}_${i}`,type:'function',function:{name:c.name,arguments:c.args||'{}'}}))});
     phase='tool';setPill('tool','Cerca sul web');if(M.token===t)setAnim('read');
-    for(const [i,c] of live.entries()){const res=round<WEB_ROUNDS?await runWebTool(c,a,ctl.signal):'Limite di ricerche raggiunto per questa risposta: rispondi ora con quello che hai trovato, citando le fonti.';repaint();msgs.push({role:'tool',tool_call_id:c.id||`call_${round}_${i}`,name:c.name,content:res})}
+    for(const [i,c] of live.entries()){const res=round<WEB_ROUNDS?await runWebTool(c,a,ctl.signal):'Search limit reached for this answer: answer now with what you found, citing the sources.';repaint();msgs.push({role:'tool',tool_call_id:c.id||`call_${round}_${i}`,name:c.name,content:res})}
     if(a.content&&!a.content.endsWith('\n'))a.content+='\n\n';
     phase='reading';setPill('reading','Legge i risultati');repaint()}
     a.finish=finish||'incomplete';
