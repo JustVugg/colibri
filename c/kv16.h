@@ -188,6 +188,41 @@ static inline void kv16_dot_lanes_x2(float out[2], const float *x0, const float 
     out[1] = a1[0];
 }
 
+/* Four queries against one float16 key row, each lane's chain kv16_dot_lanes': with AVX-512 the 32 lanes in two
+ * zmm a query (lanes 0-15 and 16-31, the same products in the same order as the four ymm), the key's 32 elements
+ * converted once for the four (8 accumulators, 2 key registers: no spills); without it two kv16_dot_lanes_x2.
+ * Bit-identical to four kv16_dot_lanes calls. */
+static inline void kv16_dot_lanes_x4(float out[4], const float *x0, const float *x1, const float *x2, const float *x3,
+                                     const uint16_t *w, int I) {
+#if defined(KV16_F16C) && defined(__AVX512F__)
+    float a[4][MATMUL_F32_LANES];
+    const float *xs[4] = {x0, x1, x2, x3};
+    __m512 l0 = _mm512_setzero_ps(), h0 = l0, l1 = l0, h1 = l0, l2 = l0, h2 = l0, l3 = l0, h3 = l0;
+    int i = 0;
+    for (; i + 32 <= I; i += 32) {
+        const __m512 wl = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(w + i)));
+        const __m512 wh = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(w + i + 16)));
+        l0 = _mm512_fmadd_ps(_mm512_loadu_ps(x0 + i), wl, l0); h0 = _mm512_fmadd_ps(_mm512_loadu_ps(x0 + i + 16), wh, h0);
+        l1 = _mm512_fmadd_ps(_mm512_loadu_ps(x1 + i), wl, l1); h1 = _mm512_fmadd_ps(_mm512_loadu_ps(x1 + i + 16), wh, h1);
+        l2 = _mm512_fmadd_ps(_mm512_loadu_ps(x2 + i), wl, l2); h2 = _mm512_fmadd_ps(_mm512_loadu_ps(x2 + i + 16), wh, h2);
+        l3 = _mm512_fmadd_ps(_mm512_loadu_ps(x3 + i), wl, l3); h3 = _mm512_fmadd_ps(_mm512_loadu_ps(x3 + i + 16), wh, h3);
+    }
+    _mm512_storeu_ps(a[0], l0); _mm512_storeu_ps(a[0] + 16, h0);
+    _mm512_storeu_ps(a[1], l1); _mm512_storeu_ps(a[1] + 16, h1);
+    _mm512_storeu_ps(a[2], l2); _mm512_storeu_ps(a[2] + 16, h2);
+    _mm512_storeu_ps(a[3], l3); _mm512_storeu_ps(a[3] + 16, h3);
+    for (int j = 0; i + j < I; j++) {
+        const float wv = kv16_to(w[i+j]);
+        for (int q = 0; q < 4; q++) a[q][j] = MATMUL_F32_MADD(a[q][j], xs[q][i+j], wv);
+    }
+    for (int h = MATMUL_F32_LANES/2; h > 0; h >>= 1)
+        for (int j = 0; j < h; j++) for (int q = 0; q < 4; q++) a[q][j] += a[q][j+h];
+    for (int q = 0; q < 4; q++) out[q] = a[q][0];
+#else
+    kv16_dot_lanes_x2(out, x0, x1, w, I);
+    kv16_dot_lanes_x2(out + 2, x2, x3, w, I);
+#endif
+}
 /* Two/four outputs accumulating one float16 value row: converts x once in
  * registers, bit-identical to individual kv16_axpy calls. */
 static inline void kv16_axpy_x2(float *y0, float *y1, float a0, float a1, const uint16_t *x, int n) {
