@@ -3560,6 +3560,22 @@ Qwen3-Coder-30B UD-Q4_K_XL at the 64K default context on an RTX PRO 4000 (24 GB)
 keeps all 6144 and the same server decodes at 107.5-109.0 tok/s, the prompt at 2378 tok/s, with the same text as
 `--ctx 16384` (whose mirror fitted beside them already).
 
+glm53's chain plans its MLA mirror the same way: what the plan leaves beside the latent rows is the indexer's
+keys, gates and pooled keys (they go up whole after it) and a prompt step's room, the free memory a chunk of 256
+rows takes (`vkc_chunk_rows` takes half of what is free) with the tier's staging room and a margin; where the free
+memory lacks that beside the whole mirror, the tier gives it back first (`vkt_give_back`). Without it the float16
+latent at the whole context took that room: on an RTX PRO 4000 with 62 GB, GLM-5.3 Flash UD-IQ2_XXS at the default
+context had prompt chunks of 91 rows instead of v2.2.0's 256, and a 1000-token prompt went at 11.6-14.1 tok/s
+(v2.2.0: 16.1-17.5); with the room the tier gave back 1 GiB, the chunks are 256 rows again and the prompt goes at
+20.9-23.4 tok/s, the decode at 5.2-5.5 (dev 4.5-5.7, v2.2.0 5.1-5.6).
+
+deepseek_v4's and deepseek_v41's chains plan their compressed rows for the served context, which past the
+device's budget split: the split leaves a prompt step the same room (256 rows, the tier's staging room and a
+margin), and the tier gives nothing back for it (the whole mirror does not fit at a million tokens anyway). DeepSeek
+V4 Flash UD-IQ1_S on that card had 1025 MiB of split rows on the device and prompt chunks of 224 rows (v2.2.0: 512);
+with the room, 625 MiB (7808 positions a layer, a row's newest 3968) and chunks of 256 rows, a 1000-token prompt
+15.4-19.3 -> 16.2-19.7 tok/s, the decode the same (6.1-6.3).
+
 ## Adding an engine to the tier
 
 Every MoE engine here is on the tier ([the table above](#the-routed-expert-tier-vk_tierc));

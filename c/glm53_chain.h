@@ -486,6 +486,7 @@ static int g53c_scratch(G53Chain *ch, const GModel *m, int rows, int ctx);
  * the mirror is whole; the host's cache stays float32, so the device's attention reads each position's latent
  * rounded to the nearest half. Half the latent's room: the plan keeps twice the context before the split (which
  * keeps float32). The index keys, pool gates and pooled keys stay float32. */
+#define G53C_KV_MARGIN ((size_t)128 << 20)   /* g53c_mirror: past a prompt step's room, for what the driver's budget lags */
 static int g53c_lat16_env(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_VK_KV16"); on = !(e && *e == '0'); }
@@ -694,8 +695,12 @@ static int g53c_setup(GModel *m) { return g53c_setup_dev(m, 0); }
  * reservations (the MLA scratch as vkc_mla_scratch sizes it, the indexer's scores at
  * the session's capacity), and the routed experts' outputs (the tier's rows, the
  * host's sum) for it. */
+static size_t g53c_row_bytes(G53Chain *ch, const GModel *m, int ctx);
 static int g53c_rows(G53Chain *ch, const GModel *m, int ctx) {
     if (!vkc_chunk_auto()) return vkc_chunk_rows(g53c_name(ch), 0);
+    return vkc_chunk_rows(g53c_name(ch), g53c_row_bytes(ch, m, ctx));
+}
+static size_t g53c_row_bytes(G53Chain *ch, const GModel *m, int ctx) {
     const Cfg *c = &m->c;
     size_t mla = 0;
     for (int i = ch->lo; i < ch->lo + ch->n; i++) if (c->is_full[i]) {
@@ -713,7 +718,7 @@ static int g53c_rows(G53Chain *ch, const GModel *m, int ctx) {
      * buffers even when the tier takes every routed assignment. */
     size_t wide = c->dense_inter > c->moe_inter ? c->dense_inter : c->moe_inter;
     row += 2 * (wide + c->hidden) * sizeof(float);
-    return vkc_chunk_rows(g53c_name(ch), row);
+    return row;
 }
 
 static int g53c_scratch(G53Chain *ch, const GModel *m, int rows, int ctx) {
@@ -772,14 +777,37 @@ static int g53c_mirror(G53Chain *ch, const GModel *m, int need, int limit, int r
     /* float16 first (half the room); a mirror that still needs the split keeps float32, which the split's slots take */
     int h = g53c_lat16_want(c);
     size_t row = (size_t)c->kv_lora * (h ? 2 : sizeof(float)), held = (size_t)ch->n_mla * ch->dev_rows * c->kv_lora * (ch->lat16 ? 2 : 4);
+    /* What the plan leaves beside the latent rows: the index keys, pool gates and pooled keys, which go up whole
+     * after it, and a prompt step's room: the free memory vkc_chunk_rows takes half of for 256 rows, the tier's
+     * staging room it takes off first, and a margin (qwen36's rule, #3170). Planned for the whole context
+     * (coli_kv_plan.h), the float16 latent took the room of v2.2.0's 256-row chunks: GLM-5.3 Flash's came out 91
+     * rows, its 1000-token prompt 17.5 -> 14 tok/s (an RTX PRO 4000 with 62 GB). Where the free memory lacks it
+     * beside the whole mirror the tier gives it back first (vkt_give_back, the primary's coldest experts), as
+     * qwen36's mirror takes its room. */
+    const size_t idx_room = (size_t)ch->n_mla * (2 * (size_t)cap * ID + (size_t)(cap / pool + 1) * ID) * sizeof(float),
+                 idx_held = (size_t)ch->n_mla * (ch->cap ? 2 * (size_t)ch->cap * ID + (size_t)(ch->cap / pool + 1) * ID : 0) * sizeof(float);
+    const size_t step_room = vkc_chunk_auto() && ch->n_mla ?
+        2 * (size_t)256 * g53c_row_bytes(ch, m, limit) + (vkc_device_now() == 0 ? vkt_stage_room() : 0) + G53C_KV_MARGIN : 0;
+    if (ch->n_mla && step_room && vkc_device_now() == 0 && vkt_ready()) {
+        double used = 0, bud = 0;
+        const size_t want = (size_t)ch->n_mla * cap * row + idx_room + step_room, av = vkc_dev_avail() + held + idx_held;
+        if (coli_vk_mem_budget_dev(0, &used, &bud) && av < want) {
+            const size_t took = vkt_give_back(want - av);
+            if (took)
+                fprintf(stderr, "[VK] %s chain: the expert tier gave back %.1f MiB for the MLA mirror at %d positions and a "
+                                "prompt step of 256 rows beside it\n", g53c_name(ch), took / 1048576.0, cap);
+        }
+    }
+    g_vkc_kv_keep = idx_room + step_room;
     g_vkc_kv_quiet = h;   /* the float16 trial says nothing: the plan that stands does */
-    const int planned = !ch->n_mla || vkc_kv_plan(&ch->ks, g53c_name(ch), ch->n_mla, row, cap, rows, 1, held);
+    const int planned = !ch->n_mla || vkc_kv_plan(&ch->ks, g53c_name(ch), ch->n_mla, row, cap, rows, 1, held + idx_held);
     g_vkc_kv_quiet = 0;
-    if (!planned) return 0;
+    if (!planned) { g_vkc_kv_keep = 0; return 0; }
     if (h && ch->ks.on) {
         h = 0; row = (size_t)c->kv_lora * sizeof(float);
-        if (ch->n_mla && !vkc_kv_plan(&ch->ks, g53c_name(ch), ch->n_mla, row, cap, rows, 1, held)) return 0;
+        if (ch->n_mla && !vkc_kv_plan(&ch->ks, g53c_name(ch), ch->n_mla, row, cap, rows, 1, held + idx_held)) { g_vkc_kv_keep = 0; return 0; }
     }
+    g_vkc_kv_keep = 0;
     int dr = ch->ks.on ? ch->ks.rows : cap;
     for (int i = lo; i < hi; i++) {
         if (!c->is_full[i]) continue;

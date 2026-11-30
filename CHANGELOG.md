@@ -7,6 +7,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Vulkan: GLM-5.3's and DeepSeek V4's prompts keep their chunk beside the KV planned for the whole
+  context.** Planned at the first request (`COLI_KV_PLAN`), GLM-5.3's float16 MLA mirror for 131072
+  positions took the free memory a prompt chunk is sized from: on an RTX PRO 4000 with 62 GB, GLM-5.3 Flash
+  UD-IQ2_XXS's chunks came out 91 rows instead of v2.2.0's 256, and a 1000-token prompt went at 11.6-14.1
+  tok/s against v2.2.0's 16.1-17.5. The plan now leaves a step of 256 rows, the tier's staging room and a
+  margin (as qwen36's does, #3170) and the indexer's keys it did not count, the tier giving back what the
+  free memory lacks: chunks of 256 rows, the prompt at 20.9-23.4 tok/s, the decode as before (5.2-5.6).
+  DeepSeek V4's and V4.1's split compressed rows leave the same room: V4 Flash UD-IQ1_S's chunks 224 -> 256
+  rows, its prompt 15.4-19.3 -> 16.2-19.7 tok/s.
 - **Vulkan: the experts the CPU computes in a hybrid step reach the layer's sum.** In a decode step
   the CPU computes the host pool's experts while the frame waits at an event the host sets, and the frame
   then adds the CPU's sum. Every step's sum went to one place, and a frame that had read it once (a frame
