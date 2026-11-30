@@ -7429,6 +7429,11 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     return 0;
 }
 
+static int moe_gq_par_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("MOE_GQ_PAR"); on = !(e && *e == '0'); }
+    return on;
+}
 static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, const int *idx, const float *val) {
     Cfg *c = &m->c; const int D = q36_eh(c), K = c->topk, I = c->inter, E = c->n_experts;
     const GqExp *gx = &m->gqx[layer];
@@ -7468,6 +7473,12 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
         const int *tl = tok + cnt[e]; const float *wl = wt + cnt[e];
         ColiExpertView ev; q36_gq_expert_acquire(&store, layer, e, &ev);   /* leased: the lookahead's PILOT loads may not evict it mid-matmul */
         const uint8_t *wg = ev.gate.data, *wu = ev.up.data, *wd = ev.down.data;
+        /* the expert's loops past its matmuls over the threads too (MOE_GQ_PAR, on): its rows' gather, the
+         * activation and the sum. A prompt's team waited on them, an expert at a time: a quarter of a Coder
+         * prompt's samples in libgomp. A row is a token of its own within one expert, so each output's sum
+         * keeps its order (the experts one after the other), and every element's arithmetic is its own. */
+        const int par = moe_gq_par_on() && n > 1;
+        #pragma omp parallel for schedule(static) if (par)
         for (int r = 0; r < n; r++) memcpy(X + (int64_t)r * D, x + (int64_t)tl[r] * D, sizeof(float) * (size_t)D);
         const int ex = f8 && !gq_act_set(&act, X, n, D);
         if (ex) {
@@ -7483,9 +7494,16 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
             gq_matmul(G, X, wg, gx->hg, n, D, I);
             gq_matmul(U, X, wu, gx->hu, n, D, I);
         }
-        if (gx->sg) for (int64_t q = 0; q < (int64_t)n * I; q++) G[q] *= gx->sg[e];
-        if (gx->su) for (int64_t q = 0; q < (int64_t)n * I; q++) U[q] *= gx->su[e];
-        for (int64_t q = 0; q < (int64_t)n * I; q++) { float gv = G[q]; G[q] = (gv / (1.f + expf(-gv))) * U[q]; }
+        {
+            const float sgv = gx->sg ? gx->sg[e] : 1.f, suv = gx->su ? gx->su[e] : 1.f;
+            const int64_t nq = (int64_t)n * I;
+            #pragma omp parallel for schedule(static) if (par)
+            for (int64_t q = 0; q < nq; q++) {
+                if (gx->sg) G[q] *= sgv;
+                if (gx->su) U[q] *= suv;
+                float gv = G[q]; G[q] = (gv / (1.f + expf(-gv))) * U[q];
+            }
+        }
         if (ex && !gq_act_set(&ah, G, n, I)) {
             const int64_t rbd = gq_row_bytes(gx->hd, I);
             #pragma omp parallel for schedule(static)
@@ -7493,11 +7511,13 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
         } else
         gq_matmul(Y, G, wd, gx->hd, n, I, D);
         coli_expert_release(&store, &ev);
-        if (gx->sd) for (int64_t q = 0; q < (int64_t)n * D; q++) Y[q] *= gx->sd[e];
-        if (m->L[layer].post_en)   /* Muse Spark: every expert's output scaled, then normalised */
-            for (int r = 0; r < n; r++) rmsnorm_scaled(Y + (int64_t)r * D, Y + (int64_t)r * D, m->L[layer].post_en, D, c->post_eps);
+        #pragma omp parallel for schedule(static) if (par)
         for (int r = 0; r < n; r++) {
-            float *os = out + (int64_t)tl[r] * D; const float *ys = Y + (int64_t)r * D; const float w = wl[r];
+            float *ys = Y + (int64_t)r * D;
+            if (gx->sd) for (int d = 0; d < D; d++) ys[d] *= gx->sd[e];
+            if (m->L[layer].post_en)   /* Muse Spark: every expert's output scaled, then normalised */
+                rmsnorm_scaled(ys, ys, m->L[layer].post_en, D, c->post_eps);
+            float *os = out + (int64_t)tl[r] * D; const float w = wl[r];
             for (int d = 0; d < D; d++) os[d] += w * ys[d];
         }
     }

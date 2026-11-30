@@ -710,6 +710,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"GPU_DEV",                          CE_INT   , CE_INKLING                                      , 0             , NULL},
     {"GQ_EXACT", CE_STR, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"GQ_NODECODE", CE_STR, CE_QWEN, 0, NULL},
+    {"MOE_GQ_PAR", CE_BOOL, CE_QWEN, 0, NULL},
     {"GRAMMAR",                          CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"GRAMMAR_DRAFT",                    CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"HEAT_FILE",                        CE_STR   , CE_QWEN | CE_QWEN38, 0             , NULL},
