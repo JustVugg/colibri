@@ -2487,6 +2487,21 @@ static int ev_nowait(void) {
     if (v < 0) { const char *e = getenv("COLI_VK_TEST_EV_NOWAIT"); v = e && *e == '1'; }
     return v;
 }
+/* the blocks of a pool that hold nothing, given back (a pool keeps one empty block otherwise) */
+static void pool_trim(int kind) {
+    VkcPool *P = &KC.pool[kind];
+    for (int k = P->p.nb - 1; k >= 0; k--) {
+        if (!P->p.b[k].present || P->p.b[k].live) continue;
+        VkcBlock *e = P->p.b[k].user;
+        if (e) { if (e->map) vkUnmapMemory(KC.dev, e->mem); vkFreeMemory(KC.dev, e->mem, NULL); free(e); }
+        vka_pool_drop_block(&P->p, k);
+    }
+}
+static int pool_blocks(int kind) {
+    int n = 0;
+    for (int k = 0; k < KC.pool[kind].p.nb; k++) n += KC.pool[kind].p.b[k].present;
+    return n;
+}
 /* Does a frame that waits for a host-set event really wait? A hybrid step's frame waits for
  * the event the host sets once its experts are done, while that frame runs. The specification
  * now asks for an event set before the frame that waits for it is submitted
@@ -2503,7 +2518,16 @@ static int ev_nowait(void) {
  * back as it was (an RTX PRO 4000: the second step of a frame to read one place read the step
  * before's sum about half the time), said once. 0: the steps run on the timelines instead
  * (vkc_ev_ready 0, COLI_VK_HYBRID_EVENTS=0's frames). */
+static int ev_probe_run(void);
+/* the probe leaves the host-written pool as it found it: a block it made there, kept empty, was a
+ * block more than the chain had held (a device's budget under COLI_VK_DEVICE_CAP_MB counts it) */
 static int ev_probe(void) {
+    const int up = pool_blocks(VKC_UP);
+    const int ok = ev_probe_run();
+    if (!up) pool_trim(VKC_UP);
+    return ok;
+}
+static int ev_probe_run(void) {
     if (KC.cur >= 0 || KC.lost) return 0;
     VkcBuf *b = vkc_buf(256, VKC_DOWN), *u = vkc_buf(512, VKC_UP), *o = vkc_buf(768, VKC_DOWN);
     volatile uint32_t *v = b ? (volatile uint32_t *)vkc_ptr(b) : NULL;
