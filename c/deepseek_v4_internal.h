@@ -873,8 +873,8 @@ typedef struct { float *kv, *score; int rows, projection, ratio, head_dim, rotat
 int coli_v4_compressor_view(ColiDeepSeekV4CompressorState *state, ColiV4CompressorView *view);
 typedef struct { float *keys; int count, capacity, head_dim; ColiDeepSeekV4CompressorState *compressor; } ColiV4IndexerView;
 int coli_v4_indexer_view(ColiDeepSeekV4Indexer *state, ColiV4IndexerView *view);
-#ifdef COLI_VULKAN
-/* The dense chain (deepseek_v4_chain.h, COLI_VK_CHAIN): a layer's attention state as its
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+/* The dense chains (deepseek_v4_chain.h, COLI_VK_CHAIN; deepseek_v4_cuchain.h): a layer's attention state as its
  * units keep it, so the chain can mirror it on the device and write back what a forward
  * changed, as the CPU would have left it. The views point into the live state.
  *   attention  the window ring [window][head_dim] (position % window), the compressed
