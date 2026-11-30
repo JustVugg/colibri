@@ -3524,6 +3524,22 @@ pins, prompt-cache extensions and divergent prompts, and the prefix-reuse tests;
 Validation on the local Lavapipe device covers numerical correctness, not hardware
 throughput. A discrete GPU has not been measured for this change.
 
+### The KV mirror beside every expert
+
+Planned (`COLI_KV_PLAN`, the default), qwen36's chain sizes the KV mirror for the whole context at its first
+forward, and the expert tier gives up the room it lacks. Where the tier holds every expert of the model
+(`vkt_holds_all`: the warm start through, nothing on the CPU), the plan instead takes the positions the card's
+free memory holds beside them (four fifths of it, less a 2048-row prompt chunk's scratch and the staging the
+tier keeps), and past those positions the mirror grows as without the plan, an eighth more at a time, taking from
+the tier only when a conversation reaches them; a mirror grown past the plan shrinks back to it for a shorter
+conversation after, and the tier has that room again. A tier that holds only some experts plans as before.
+
+Qwen3-Coder-30B UD-Q4_K_XL at the 64K default context on an RTX PRO 4000 (24 GB): the whole context's mirror took
+5.25 GiB of the tier at the first request and sent 1986 of its 6144 experts to the CPU, so a chat decoded at
+27-48 tok/s and a 2624-token prompt went at 539 tok/s; planned beside every expert (58368 positions), the tier
+keeps all 6144 and the same server decodes at 107.5-109.0 tok/s, the prompt at 2378 tok/s, with the same text as
+`--ctx 16384` (whose mirror fitted beside them already).
+
 ## Adding an engine to the tier
 
 Every MoE engine here is on the tier ([the table above](#the-routed-expert-tier-vk_tierc));

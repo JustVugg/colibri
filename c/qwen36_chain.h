@@ -102,6 +102,8 @@ typedef struct {
     int cap;                                   /* positions the mirrors hold (q36c_mirror: grown with the context, at most kv_cap) */
     int host_cap;                              /* the host's kv_cap when they were planned (its sliding layers' form) */
     size_t keep;                               /* what the KV mirror leaves free before the prompt scratch exists (q36c_mirror) */
+    int beside_said;                           /* the mirror planned beside every expert, said once (q36c_mirror) */
+    int beside_cap;                            /* the positions that plan held (a mirror grown past them may shrink back) */
     int dev_rows;                              /* device KV rows a layer: cap, or the split's */
     int kvh, kvh_set;                          /* the mirrors in float16 (q36c_kvh_want), decided at the first */
     VkcKvSplit ks;                             /* the split past the device's budget (ks.on) */
@@ -786,6 +788,7 @@ static size_t q36c_late_bytes(Model *m, int ctx) {
  * of context, whose tier then held 1.41 GiB of experts against 3.67 at 8K (decode 43.1
  * against 49.4 tok/s on an RTX PRO 4000 at 7.4 GB). */
 #define Q36C_KV_MARGIN ((size_t)256 << 20)
+#define Q36C_BESIDE_ROWS 2048   /* the prompt chunk a mirror planned beside every expert leaves room for */
 static int q36c_mirror(Q36Chain *ch, Model *m, int need) {
     Cfg *c = &m->c; int KV = c->kv_heads;
     if (need < 1) need = 1;
@@ -799,7 +802,9 @@ static int q36c_mirror(Q36Chain *ch, Model *m, int need) {
      * card's room a short conversation decoded at 61-71 tok/s against 75-91 before it (#2733). One
      * device, the chain's whole stack (the tier's room is the primary's). */
     size_t owed = 0;
-    if (!coli_kv_plan() && ch->cap > 0 && ch->d == 0 && !q36c_of(m, 1) && ch->cap > 2 * (need > Q36C_KV_START ? need : Q36C_KV_START)) {
+    /* planned beside every expert (below), a mirror grown past that plan goes the same way: the tier has its room back */
+    if ((!coli_kv_plan() || (ch->beside_cap > 0 && ch->cap > ch->beside_cap)) && ch->cap > 0 && ch->d == 0 && !q36c_of(m, 1) &&
+        ch->cap > 2 * (need > Q36C_KV_START ? need : Q36C_KV_START)) {
         for (int i = ch->lo; i < ch->lo + ch->n; i++) {
             if (!c->is_attn[i]) continue;
             owed += vkc_bytes(ch->kc[i]) + vkc_bytes(ch->vc[i]);
@@ -809,13 +814,14 @@ static int q36c_mirror(Q36Chain *ch, Model *m, int need) {
         ch->kvh_set = 0;   /* every mirror went: float16 again where a split had made them float32 */
         ch->cap = 0; ch->dev_rows = 0; ch->mirror_cuts++;
     }
-    int cap = ch->cap;
+    int cap = ch->cap, planned = 0;
     if (cap >= need) {
         if (ch->host_cap == m->kv_cap) return 1;
         /* the host's capacity moved: a sliding layer may have turned from its first rows into a
          * ring (q36c_ring), the rest keep theirs */
     } else if (coli_kv_plan() && top >= need) {
         cap = top;   /* planned: the whole context at the first forward, whole or split, never grown (coli_kv_plan.h) */
+        planned = 1;
     } else {
         cap = need + (need / 8 > 1024 ? need / 8 : 1024);
         if (cap < Q36C_CONV_ROWS) cap = Q36C_CONV_ROWS;
@@ -831,6 +837,39 @@ static int q36c_mirror(Q36Chain *ch, Model *m, int need) {
     int leq = nf + (nr ? (int)(((size_t)nr * m->kv_ring + cap - 1) / cap) : 0);
     size_t held = 0;
     for (int i = ch->lo; i < ch->lo + ch->n; i++) if (c->is_attn[i] && ch->kc[i]) held += vkc_bytes(ch->kc[i]) + vkc_bytes(ch->vc[i]);
+    /* Planned, where the whole context's mirror would send experts out of a tier that holds every one of the model's
+     * (vkt_holds_all): the plan takes the positions the device has room for beside them and a prompt chunk of
+     * Q36C_BESIDE_ROWS rows, and past them the mirror grows as without the plan (an eighth more a time), taking from
+     * the tier only when a conversation reaches there. Before, Qwen3-Coder-30B UD-Q4_K_XL at the 64K default context
+     * on an RTX PRO 4000 gave the tier's 5.25 GiB (1986 of its 6144 experts) to positions a chat never reached, at the
+     * first request: decode 27-48 tok/s and a 2.6K-token prompt at 539 tok/s, against 106-107 and 2492 with every
+     * expert on the card (--ctx 16384). Not for a second device's layers (their tier is the primary's). */
+    int beside = 0;   /* once planned so, a growth past it stays an eighth more (the tier then holds fewer than all) */
+    if (planned && cap > need && !ch->d && nf > 0 && (ch->beside_said || vkt_holds_all())) {
+        const size_t av = vkc_dev_avail() + held, rings = nr ? (size_t)nr * m->kv_ring * row : 0;
+        const size_t floor = (size_t)Q36C_BESIDE_ROWS * q36c_chunk_row_bytes(ch, m) + vkt_stage_room() + Q36C_KV_MARGIN;
+        size_t room = av / 10 * 8;   /* vkc_kv_plan_need's: the mirror whole in four fifths of the free memory */
+        if (av > floor && av - floor < room) room = av - floor;
+        if (av <= floor) room = 0;
+        const long fit = room > rings ? (long)((room - rings) / ((size_t)nf * row)) : 0;
+        if (fit < cap) {
+            int grow = need + (need / 8 > 1024 ? need / 8 : 1024);
+            if (grow < Q36C_CONV_ROWS) grow = Q36C_CONV_ROWS;
+            grow = (grow + 1023) / 1024 * 1024;
+            int c2 = fit > grow ? (int)(fit / 1024 * 1024) : grow;
+            if (c2 > top) c2 = top;
+            if (c2 >= need && c2 < cap) {
+                cap = c2; beside = 1;
+                if (fit >= grow) ch->beside_cap = cap;   /* the plan's own size, not a growth past it */
+                leq = nf + (nr ? (int)(((size_t)nr * m->kv_ring + cap - 1) / cap) : 0);
+                if (!ch->beside_said) {
+                    ch->beside_said = 1;
+                    fprintf(stderr, "[VK] qwen36 chain: the KV mirror for the whole context (%d positions) would send experts out "
+                                    "of the tier; %d positions planned beside every expert, the mirror grows past them\n", top, cap);
+                }
+            }
+        }
+    }
     /* the full layers' rows past Q36C_KV_START come out of the tier where the device lacks
      * them, so a long conversation's prompt chunks are the size a short one's are: once the
      * prompt scratch exists, what it lacks for a chunk of the most rows stays free (and a
@@ -880,7 +919,8 @@ static int q36c_mirror(Q36Chain *ch, Model *m, int need) {
      * Qwen3.6 on an 8 GB card's room, a 44K-token prompt took the 498 MiB the mirror lacked
      * from the tier, split, and ran past 25 minutes (#2733) */
     size_t target = more + keep;
-    {
+    if (beside) target = more + Q36C_KV_MARGIN;   /* the room it was sized to: from the tier only what the device lacks */
+    else {
         const size_t whole = (size_t)leq * cap * row / 8 * 10 + ((size_t)1 << 20);
         /* one that can split asks a margin more: asked to the plan's edge, the tier's 498 MiB left
          * the free memory the driver then reported short of it, and the mirror split anyway */

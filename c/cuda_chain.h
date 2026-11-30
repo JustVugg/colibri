@@ -166,7 +166,8 @@ typedef struct {
                      0 = fmt's; a matrix's rows as the file has them, padded to words */
     int lay_S, lay_s0;   /* parts 2 only: hid as a parts 1 of lay_S rows left it (0: S), this call's
                             S rows its rows lay_s0.. (a prompt chunk's lanes sum their own rows) */
-    /* cc_ink2_caps' CC_INK2_MOE, a decode step's rows (S up to CC_MOE_FRAME_ROWS) only:
+    /* cc_ink2_caps' CC_INK2_MOE, a decode step's rows (S up to CC_MOE_FRAME_ROWS), with CC_INK2_MOE_ROWS a prompt
+     * chunk's of a GGUF's experts too:
      * esc_off > 0, each expert's scales outside its matrices, float pairs (gate's and up's one
      * number, then down's) at byte esc_off of the table's buffer, entry t_off + e's pair at
      * t_off + e (Inkling-2's NVFP4 layers from a GGUF: the gate's and up's outputs times the
@@ -317,6 +318,14 @@ typedef struct { int n, g_off, u_off, y_off; float b1, b2; } CcSitu;
  * blocks of B rows (x[r-1] 0 at a block's first row), k_t = prm[b_off + t C + c] plus (flags 2: times 1 plus)
  * kp[kp_off + r kp_row + t kp_tap + g kp_g], g = c / gs (flags 1: c % (C / gs)); y apart from x */
 typedef struct { int n, C, B, gs, x_off, x_row, kp_off, kp_row, kp_tap, kp_g, y_off, y_row, b_off, flags; } CcDfConv;
+/* vae: Qwen-Image's VAE decoder's two steps of its convolutions that are not a GEMM (vk_chain.h's VkcVae, field for
+ * field: chain_vae.comp's arithmetic): mode 0 a band's 3x3 taps [kx][ky][c] a pixel (up 1: x nearest-upsampled 2x),
+ * mode 1 the DupUp3D shortcut added; maps channel-last, offsets in floats, tab int32 [Co][4] */
+typedef struct { int mode, C, H, W, up, Ho, Wo, y0, n, x_off, o_off, Co, dupC; } CcVae;
+/* attn_full: every query row of a head over every key of T, no causal limit (vk_chain.h's VkcAttnFull, field for
+ * field): q[q_off + i*q_row + h*hd + d], k and v at k_off and v_off + t*kv_row + h*hd + d, the output at
+ * o_off + i*o_row + h*hd + d, the softmax's scale; offsets and rows in floats, multiples of 4; hd 64 or 128 */
+typedef struct { int S, T, H, hd, q_off, q_row, k_off, v_off, kv_row, o_off, o_row; float scale; } CcAttnFull;
 /* hadamard: prism.hadamard's activation rotation (cuda_hadamard.cuh). n packed rows of I floats from x_off into y from
  * y_off: with rep > 1 the value heads go from tiled (k + nk r) to grouped (r + rep k) first, each I / (rep nk) wide;
  * then times the signs at sg[s_off ..], and each block of B (a power of two, at most 8192) a Sylvester Walsh-Hadamard
@@ -566,9 +575,14 @@ typedef struct ColiCudaChainOps {
     int  (*mla_lat16)(int on);
     /* prism.hadamard's activation rotation (CcHadamard) */
     int  (*hadamard)(CcBuf *x, CcBuf *sg, CcBuf *y, const CcHadamard *p);
+    /* full attention over every key (vk_chain.h's VkcAttnFull, Qwen-Image's diffusion transformer): f16 mma */
+    int  (*attn_full)(CcBuf *qkv, CcBuf *o, const CcAttnFull *p);
+    /* Qwen-Image's VAE decoder's taps and DupUp3D shortcut (CcVae) */
+    int  (*vae)(CcBuf *x, CcBuf *o, CcBuf *tab, const CcVae *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
+#define CC_INK2_MOE_ROWS 4   /* CC_INK2_MOE's in a prompt chunk's rows too, a GGUF's experts (the f16 tiles' SiTU-GLU and scales) */
 /* the table's size without the optional ops: a backend at least this big has the chain */
 #define CC_OPS_BASE_SIZE (offsetof(ColiCudaChainOps, route))
 
@@ -990,6 +1004,18 @@ static inline int cc_hadamard_ready(void) {
     return t && t->size >= offsetof(ColiCudaChainOps, hadamard) + sizeof t->hadamard && t->hadamard;
 }
 static inline int cc_hadamard(CcBuf *x, CcBuf *sg, CcBuf *y, const CcHadamard *p) { return cc_hadamard_ready() ? cc_ops()->hadamard(x, sg, y, p) : 0; }
+/* full attention (CcAttnFull): 1 when the module has it (a DLL before it has not: Qwen-Image's chain then the encoders') */
+static inline int cc_attn_full_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, attn_full) + sizeof t->attn_full && t->attn_full;
+}
+static inline int cc_attn_full(CcBuf *qkv, CcBuf *o, const CcAttnFull *p) { return cc_attn_full_ready() ? cc_ops()->attn_full(qkv, o, p) : 0; }
+/* the VAE decoder's op (CcVae): 1 when the module has it (an older DLL: the CPU decodes) */
+static inline int cc_vae_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, vae) + sizeof t->vae && t->vae;
+}
+static inline int cc_vae(CcBuf *x, CcBuf *o, CcBuf *tab, const CcVae *p) { return cc_vae_ready() ? cc_ops()->vae(x, o, tab, p) : 0; }
 #endif
 
 #ifdef __cplusplus

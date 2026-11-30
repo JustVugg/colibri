@@ -555,6 +555,40 @@ __global__ void __launch_bounds__(256) ccg_mla_rope_k(const float *x, const floa
     }
     if (copy_rest) for (int i = p.rd + tid; i < p.seg_len; i += 256) y[yb + i] = x[xb + i];
 }
+/* ccg_mla_rope_k's arithmetic with spb segments a block (spb * rd <= 512): a block of 256 threads on one segment of
+ * rd 128 left half of them idle and paid a barrier a segment, 98304 of them a Qwen-Image step's q at 1024x1024 (10.7
+ * ms a call, a third of the step on an RTX PRO 4000); the segments read whole before any is written (y may be x) */
+__global__ void __launch_bounds__(256) ccg_mla_rope_pk(const float *x, const float *cs, float *y, CcMlaRow p, int copy_rest, int spb) {
+    COLI_PDL_WAIT();
+    __shared__ float red[512];
+    const int g0 = (int)(blockIdx.x + blockIdx.y * gridDim.x) * spb, tid = threadIdx.x, half = p.rd / 2;
+    for (int e = tid; e < spb * p.rd; e += 256) {
+        const int s = e / p.rd, i = e - s * p.rd, g = g0 + s;
+        if (g >= p.nseg) continue;
+        const int row = g / p.per_row, j = g - row * p.per_row;
+        red[e] = x[p.x_off + row * p.x_row + j * p.x_seg + i];
+    }
+    __syncthreads();
+    for (int e = tid; e < spb * half; e += 256) {
+        const int s = e / half, i = e - s * half, g = g0 + s;
+        if (g >= p.nseg) continue;
+        const int row = g / p.per_row, j = g - row * p.per_row, yb = p.y_off + row * p.y_row + j * p.y_seg, cb = p.cs_off + row * p.cs_row;
+        const float *r = red + s * p.rd;
+        const float c = cs[cb + 2 * i], sn = cs[cb + 2 * i + 1];
+        const float a = p.style == 1 ? r[2 * i] : r[i], b = p.style == 1 ? r[2 * i + 1] : r[i + half];
+        y[yb + i] = CG_SUB(CG_MUL(a, c), CG_MUL(b, sn));
+        y[yb + i + half] = CG_ADD(CG_MUL(b, c), CG_MUL(a, sn));
+    }
+    if (copy_rest) {
+        const int rest = p.seg_len - p.rd;
+        for (int e = tid; e < spb * rest; e += 256) {
+            const int s = e / rest, i = p.rd + (e - s * rest), g = g0 + s;
+            if (g >= p.nseg) continue;
+            const int row = g / p.per_row, j = g - row * p.per_row;
+            y[p.y_off + row * p.y_row + j * p.y_seg + i] = x[p.x_off + row * p.x_row + j * p.x_seg + i];
+        }
+    }
+}
 __global__ void __launch_bounds__(256) ccg_mla_lnorm_k(const float *x, const float *prm, float *y, CcMlaRow p) {
     COLI_PDL_WAIT();
     __shared__ float red[256];
@@ -854,8 +888,16 @@ static int cc_mla_rope(CcBuf *x, CcBuf *cs, CcBuf *y, const CcMlaRow *p) {
     CcCtx *c = live();
     if (!c || !p || !x || !cs || !y || p->nseg < 0 || p->rd < 2 || p->rd > 256 || (p->rd & 1) || p->rd > p->seg_len || p->per_row < 1) return 0;
     if (p->nseg == 0) return 1;
-    dim3 g; cg_grid(p->nseg, &g);
-    coli_launch(ccg_mla_rope_k, g, 256, 0, c->stream, (const float *)fp(x), fp(cs), fpw(y), *p, x != y);
+    /* several segments a block (ccg_mla_rope_pk), the same bits; one a block where a segment's rotation fills it */
+    const int spb = p->rd <= 128 ? 512 / p->rd < 8 ? 512 / p->rd : 8 : 1;
+    dim3 g;
+    if (spb > 1) {
+        cg_grid((p->nseg + spb - 1) / spb, &g);
+        coli_launch(ccg_mla_rope_pk, g, 256, 0, c->stream, (const float *)fp(x), fp(cs), fpw(y), *p, x != y, spb);
+    } else {
+        cg_grid(p->nseg, &g);
+        coli_launch(ccg_mla_rope_k, g, 256, 0, c->stream, (const float *)fp(x), fp(cs), fpw(y), *p, x != y);
+    }
     return launched(c, "mla rope");
 }
 static int cc_mla_lnorm(CcBuf *x, CcBuf *prm, CcBuf *y, const CcMlaRow *p) {

@@ -384,6 +384,9 @@ int  vkt_host_pairs_w(const VktHostExpert *const *hx, const float *const *xr, in
 int  vkt_host_pool_on(void);
 /* the device memory the budget left for a prompt chunk's staging (VktConfig.stage), 0 none */
 size_t vkt_stage_room(void);
+/* 1 when every expert of the model's main layers is resident on the primary device now (the warm start through);
+ * then the device's free memory is what the experts leave, and taking any of it back from the tier sends some out */
+int vkt_holds_all(void);
 /* the device memory the tier's budget has still to take on its primary device (its blocks
  * grow as the experts arrive), 0 off or full */
 size_t vkt_budget_unfilled(void);
@@ -406,6 +409,7 @@ size_t vkt_take_back(size_t bytes);
 #else
 static inline int vkt_host_pool_on(void){return 0;}
 static inline size_t vkt_stage_room(void){return 0;}
+static inline int vkt_holds_all(void){return 0;}
 static inline size_t vkt_budget_unfilled(void){return 0;}
 static inline int vkt_dev_host(int l,uint8_t *h){(void)l;(void)h;return -1;}
 static inline int vkt_score(int l,uint64_t *s){(void)l;(void)s;return -1;}

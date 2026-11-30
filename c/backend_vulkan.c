@@ -5748,7 +5748,7 @@ static int xb_grp_record(XbCtx *X, VkCommandBuffer cmd, int slot, ColiVkExpert *
     }
     const uint64_t tab = mode == 3 ? vk_addr(g_bdtab[0]->wbuf) : 0;   /* blockdec_table.h's, read by address */
     for (int v = 0; v < 2; v++) {   /* v 1: gate+up (out I), v 0: down (out D) */
-        uint32_t et[16], *it = X->grp_it[slot][v].ptr;
+        uint32_t et[16] = {0}, *it = X->grp_it[slot][v].ptr;   /* word 13 a scale the grouped shaders read (0: none) */
         int n = 0, O = v ? I : D, bo = bov[v];
         for (int c = 0; c < count; c++) {
             const ColiVkTensor *a = v ? ex[c]->g : ex[c]->d, *b = v ? ex[c]->u : NULL;

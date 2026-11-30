@@ -91,13 +91,32 @@ CATALOG = (
         doc="docs/qwen36.md",
         resident_gb=2.96, experts_gb=18.12, dense_read_gb=1.94, active_gb=2.51, layers=40),
     CatalogModel(
-        id="qwen3-coder-30b", family="qwen36", name="Qwen3-Coder-30B-A3B",
-        repo="Justvugg/Qwen3-Coder-30B-A3B-colibri-int4", disk_gb=19.4,
-        # docs/qwen36.md: 6.5 GB resident at 32 experts/layer, 15.2 GB with all 128.
+        id="qwen3-coder", family="qwen36", name="Qwen3-Coder-30B-A3B UD-Q4_K_XL",
+        repo="unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+        include=("Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf",), disk_gb=17.67,
+        # docs/qwen36.md#qwen3-coder-30b-a3b: 48 layers, 128 experts, 8 a token; the dense part 1.0 GB. Every expert
+        # on a 24 GB card: 111-117 tok/s with CUDA, 106-107 with Vulkan (RTX PRO 4000)
+        ram_min_gb=8, ram_good_gb=18, dense_gb=1.0, rank=20, size_class="small",
+        summary="coding model with tool calls, no thinking; unsloth's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/qwen36.md#qwen3-coder-30b-a3b",
+        resident_gb=1.02, experts_gb=16.63, dense_read_gb=0.85, active_gb=1.89, layers=48),
+    CatalogModel(
+        id="qwen3-coder-q3", family="qwen36", name="Qwen3-Coder-30B-A3B UD-Q3_K_XL",
+        repo="unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+        include=("Qwen3-Coder-30B-A3B-Instruct-UD-Q3_K_XL.gguf",), disk_gb=13.81,
+        ram_min_gb=7, ram_good_gb=15, dense_gb=1.0, rank=18, size_class="small",
+        summary="Qwen3-Coder with 3-bit experts, for 16 GB of RAM or a 16 GB card; unsloth's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.3.0", doc="docs/qwen36.md#qwen3-coder-30b-a3b",
+        resident_gb=1.02, experts_gb=12.78, dense_read_gb=0.85, active_gb=1.65, layers=48),
+    CatalogModel(
+        id="qwen3-coder-30b", family="qwen36", name="Qwen3-Coder-30B-A3B int4",
+        repo="Colibri-Engine/Qwen3-Coder-30B-A3B-colibri-int4", disk_gb=19.4,
+        # docs/qwen36.md: 6.5 GB resident at 32 experts/layer, 15.2 GB with all 128. The GGUF above (qwen3-coder) is
+        # the setup's choice now; this id keeps the container for the folders that hold it
         ram_min_gb=8, ram_good_gb=18, dense_gb=3.6, rank=20, size_class="small",
         summary="coding model with tool calls, no thinking; int4-gs64 container",
         prebuilt_since="2.0.0", doc="docs/qwen36.md#qwen3-coder-30b-a3b",
-        resident_gb=1.85, experts_gb=16.31, dense_read_gb=1.23, active_gb=2.25, layers=48),
+        resident_gb=1.85, experts_gb=16.31, dense_read_gb=1.23, active_gb=2.25, layers=48, default_pick=False),
     CatalogModel(
         id="qwen38-27b", family="qwen36", name="Qwen3.8-27B UD-Q4_K_XL",
         repo="unsloth/Qwen3.8-27B-GGUF",
@@ -120,7 +139,7 @@ CATALOG = (
         resident_gb=8.58, experts_gb=0.0, dense_read_gb=6.88, active_gb=6.88, layers=64, tpf=2.0),
     CatalogModel(
         id="flint", family="qwen36", name="Flint UD-Q4_K_XL",
-        repo="unsloth/Flint-GGUF",
+        repo="unsloth/flint-GGUF",
         include=("flint-UD-Q4_K_XL.gguf",), disk_gb=25.05,
         # docs/qwen36.md#flint: 40B, 2.5B active (256 experts, 6 a token), 49 layers; the dense part 1.9 GB
         ram_min_gb=8, ram_good_gb=28, dense_gb=1.9, rank=29, size_class="small",
@@ -129,7 +148,7 @@ CATALOG = (
         resident_gb=1.9, experts_gb=23.15, dense_read_gb=1.6, active_gb=2.14, layers=49),
     CatalogModel(
         id="flint-q3", family="qwen36", name="Flint UD-Q3_K_XL",
-        repo="unsloth/Flint-GGUF",
+        repo="unsloth/flint-GGUF",
         include=("flint-UD-Q3_K_XL.gguf",), disk_gb=18.49,
         ram_min_gb=7, ram_good_gb=21, dense_gb=1.9, rank=27, size_class="small",
         summary="Flint with 3-bit experts, for 16 to 24 GB of RAM; unsloth's GGUF",

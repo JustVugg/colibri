@@ -474,6 +474,34 @@ half in the matrices. A discrete card has not been measured on this path yet; th
 matrices-one-by-one path took a 512x512 step in 4.5 s on an RTX 5060 Ti 16 GB
 (#1910), the attention still on the CPU.
 
+### CUDA
+
+A `make qwenimage CUDA=1` build runs the transformer on the CUDA card by itself (`COLI_CUDA=0` or
+`COLI_CUDA_CHAIN=0` keeps the CPU's): `qwenimage_cuchain.h` is the Vulkan chain's twin on the CUDA ops,
+every block of a step on the card with the image rows resident from `img_in` to `proj_out`. The products
+are the chain's matmul on the weights as the file holds them (a GGUF's blocks through the backend's f16
+tensor-core tiles, int8 rows, bf16, f32), the attention the chain's full attention (`cc_attn_full`: every
+image row of a head over the prompt's keys and the image's, f16 `mma.sync`, the softmax online in float),
+and the VAE decodes there too (`qwenimage_vae_cu.h`: the same taps and GEMMs as on Vulkan). The prompt's
+prefix through the blocks and the timestep's modulation use the transformer's matrices on the card as well
+(at 1024x1024 the encoding 8.1 -> 7.3 s, the eight steps 17.3 -> 15.9 s); the text encoder stays on the CPU
+(on the card it saved nothing measurable). The whole
+transformer stays on the card or the CPU runs it: a card without room for every block and a 1024x1024
+step's buffers says so at the start (the Q4_K_M GGUF's is 4.1 GB, the int8 checkpoint's 7.1).
+
+Measured on an RTX PRO 4000 (24 GB, 70 W) with the Turbo Q4_K_M GGUF and the Qwen3-VL-8B UD-Q4_K_XL text
+encoder, 8 steps, one `qwenimage` run (load included):
+
+| | 512x512 | 1024x1024 |
+|---|---|---|
+| CPU (the same machine's 14 cores) | 96 s, 10.1 s a step | |
+| Vulkan, the chain | 15.2 s, 0.58 s a step | 46.6 s, 4.2 s a step, VAE 4.3 s |
+| CUDA | 12.1 s, 0.41 s a step | 23.7 s, 1.59 s a step, VAE 3.4 s |
+
+Against the CPU's 512x512 picture the CUDA one scores 29.4 dB and the Vulkan one 29.8 (the device sums in
+other orders and the products take f16 operands, and eight steps carry that on); by eye they cannot be
+told apart. The VAE on the card gives the CPU's pixels within one in 255 (95.9 dB).
+
 Every stage of the engine is checked against the diffusers pipeline: on the
 real checkpoint in f32 the text encoder, all eight denoising steps and the VAE
 agree to about one part in a million, and of the million bytes of the final

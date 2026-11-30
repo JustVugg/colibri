@@ -139,6 +139,7 @@ typedef struct {
      * to: dm_frx each expert's first region in dm_fr (-1: none), dm_used and dm_rfr a layer's list */
     int dm_routed, dm_routed_said, *dm_frx; uint8_t *dm_used; CcFetch *dm_rfr; unsigned long long dm_routed_steps;
     int rows_max;   /* a prompt chunk's rows (q36cc_rows_max) */
+    int plan_said;  /* the mirrors planned short of the context (q36cc_plan_room), said once */
     CcBuf *dm_tab, *dm_ids, *dm_w, *dm_idsd, *dm_wd, *dm_hid, *dm_y, *dm_hy, *dm_dfl, *dm_hfl;
     float *dm_g, *dm_u, *dm_hh;
     unsigned long long dm_steps, dm_hyb, dm_pairs;   /* layer steps in the frame, the hybrid ones, slots the host computed */
@@ -714,16 +715,19 @@ static int q36cc_kv_up(CcBuf *dst, size_t at, const void *base, int64_t idx, siz
  * host's ring): position t in row t % ring on both sides. 0 for a full layer. */
 static int q36cc_ring(Model *m, int i) { return cc_attn_wr_ready() && q36_kv_rows(m, i) != m->max_t ? m->kv_ring : 0; }
 #define Q36CC_CONV_ROWS 2048
-/* Reallocate at the host capacity. The caller reloads valid KV rows after a resize. */
-static int q36cc_mirror_exact(Q36CChain *ch, Model *m) {
+static int q36cc_exact_cap(Q36CChain *ch, Model *m, int upto);
+/* Reallocate at the host capacity (or what the plan holds, q36cc_exact_cap; upto the positions the step reaches).
+ * The caller reloads valid KV rows after a resize. */
+static int q36cc_mirror_exact(Q36CChain *ch, Model *m, int upto) {
     Cfg *c = &m->c; int KV = c->kv_heads;
-    if (ch->cap != m->kv_cap) {
+    const int cap = q36cc_exact_cap(ch, m, upto);
+    if (ch->cap != cap) {
         for (int i = 0; i < c->n_layers; i++) {
             if (!c->is_attn[i]) continue;
             cc_free(ch->kc[i]); cc_free(ch->vc[i]); ch->kc[i] = ch->vc[i] = NULL;
             ch->kv_valid[i] = 0;
             int R = q36cc_ring(m, i);
-            ch->kv_rows[i] = R ? R : m->kv_cap;
+            ch->kv_rows[i] = R ? R : cap;
             size_t bytes = (size_t)KV * ch->kv_rows[i] * c->k_head_dim * q36cc_kves();
             ch->kc[i] = cc_buf(bytes, CC_DEV);
             ch->vc[i] = cc_buf(bytes, CC_DEV);
@@ -732,23 +736,89 @@ static int q36cc_mirror_exact(Q36CChain *ch, Model *m) {
              * outside: in a ring those rows are other positions', or never written */
             if (R && (!cc_zero(ch->kc[i], 0, bytes / sizeof(float)) || !cc_zero(ch->vc[i], 0, bytes / sizeof(float)))) { ch->cap = 0; return 0; }
         }
-        ch->cap = m->kv_cap;
+        ch->cap = cap;
     }
     return 1;
 }
-static int q36cc_mirror(Q36CChain *ch, Model *m) {
-    if (!q36cc_prompt_cache_enabled(ch)) return q36cc_mirror_exact(ch, m);
-    if (ch->cap > 0 && ch->host_cap == m->kv_cap && ch->cap >= m->kv_cap) return 1;
+static void q36cc_room_from_tier(Q36CChain *ch, size_t need);
+static size_t q36cc_mirror_held(Q36CChain *ch, Model *m);
+static size_t q36cc_row_bytes(const Model *m);
+static int q36cc_rows_max(Q36CChain *ch, Model *m);
+/* The room planned mirrors take at first where the tier gave part of the mirrors' room to its experts so that every
+ * one fits (qt_mirror_room): that room, and at most what leaves the device a prompt chunk of the chain's rows (the
+ * scratch not yet held) and a margin beside it, `own` the bytes the mirrors being planned hold now; (size_t)-1, the
+ * whole context's. The room alone left Qwen3.6-35B-A3B Q4_K_M at the 128K default on an RTX PRO 4000 too little
+ * beside a whole context's mirror for a 2670-token prompt's 1.17 GB of chunk: the prompt on the per-matrix path at
+ * 128 tok/s. */
+static size_t q36cc_plan_room(Q36CChain *ch, Model *m, size_t own) {
+    size_t room = qt_mirror_room(), fr = 0, tot = 0;
+    if (room == (size_t)-1 || !coli_cuda_mem_info(ch->dev, &fr, &tot)) return room;
+    const size_t row = q36cc_row_bytes(m), rows = (size_t)q36cc_rows_max(ch, m);
+    const size_t chunk = rows * row, held = (size_t)ch->rows * row;
+    const size_t floor = (chunk > held ? chunk - held : 0) + ((size_t)256 << 20), av = fr + own;
+    if (av <= floor) return 0;
+    return av - floor < room ? av - floor : room;
+}
+/* The positions planned mirrors take (coli_kv_plan): `top`, or the ones q36cc_plan_room holds and at least `need`
+ * and an eighth more; past them they grow an eighth more at a time, the room taken back from the tier
+ * (q36cc_room_from_tier, q36cc_conv_room). */
+static int q36cc_plan_cap(Q36CChain *ch, Model *m, int top, int need, size_t own) {
+    const size_t room = q36cc_plan_room(ch, m, own);
+    if (room == (size_t)-1 || q36cc_mirror_at(m, top) <= room) return top;
+    int fit = 0;
+    for (int t = 1024; t <= top; t += 1024) { if (q36cc_mirror_at(m, t) > room) break; fit = t; }
+    int grow = need + (need / 8 > 1024 ? need / 8 : 1024);
+    grow = (grow + 1023) / 1024 * 1024;
+    int cap = fit > grow ? fit : grow;
+    if (cap > top) cap = top;
+    if (!ch->plan_said && cap < top) {
+        ch->plan_said = 1;
+        fprintf(stderr, "[chain] qwen36: the KV mirrors planned for %d of the %d positions (%.2f GB, beside every expert and a "
+                        "%d-row prompt chunk); past them they grow by taking experts back\n",
+                cap, top, q36cc_mirror_at(m, cap) / 1e9, q36cc_rows_max(ch, m));
+    }
+    return cap;
+}
+/* The exact mirror's positions (a chain without the prompt cache: a card without a profile): the host's capacity, or
+ * where the tier took part of the mirrors' room for its experts what the plan holds (q36cc_plan_cap) and at least the
+ * step's positions, a mirror that holds them already kept. The host's capacity alone held Qwen3.6-35B-A3B Q4_K_M's
+ * whole 128K context (2.68 GB) on an RTX PRO 4000 with 0.03 GB left: a 2670-token prompt's chunk refused, the prompt
+ * on the per-matrix path at 129 tok/s. */
+static int q36cc_exact_cap(Q36CChain *ch, Model *m, int upto) {
+    if (!coli_kv_plan() || qt_mirror_room() == (size_t)-1) return m->kv_cap;
+    int need = upto > Q36CC_CONV_ROWS ? upto : Q36CC_CONV_ROWS;
+    if (need > m->kv_cap) need = m->kv_cap;
+    if (ch->cap >= need && ch->cap <= m->kv_cap) return ch->cap;
+    return q36cc_plan_cap(ch, m, m->kv_cap, need, q36cc_mirror_held(ch, m));
+}
+/* upto: the positions the step reaches (0: none yet) */
+static int q36cc_mirror(Q36CChain *ch, Model *m, int upto) {
+    if (!q36cc_prompt_cache_enabled(ch)) return q36cc_mirror_exact(ch, m, upto);
+    /* the host's capacity, or where the tier took part of the mirrors' room for its experts (q36cc_plan_cap) the
+     * positions the step reaches: planned, the host holds the whole context from the first request */
+    int hold = m->kv_cap;
+    if (coli_kv_plan() && qt_mirror_room() != (size_t)-1) {
+        hold = upto > Q36CC_CONV_ROWS ? upto : Q36CC_CONV_ROWS;
+        if (hold > m->kv_cap) hold = m->kv_cap;
+    }
+    if (ch->cap > 0 && ch->host_cap == m->kv_cap && ch->cap >= hold) return 1;
     Cfg *c = &m->c; int KV = c->kv_heads, hd = c->k_head_dim;
     const int top = qwen36_max_ctx() > m->kv_cap ? qwen36_max_ctx() : m->kv_cap;
-    int need = m->kv_cap > Q36CC_CONV_ROWS ? m->kv_cap : Q36CC_CONV_ROWS;
+    int need = hold > Q36CC_CONV_ROWS ? hold : Q36CC_CONV_ROWS;
     if (need > top) need = top;
     int cap = ch->cap;
-    if (cap < need && coli_kv_plan()) cap = top;   /* planned: the whole context at the first, never grown (coli_kv_plan.h) */
+    /* planned: the whole context at the first, never grown (coli_kv_plan.h), unless the tier took part of the mirrors'
+     * room for every expert (q36cc_plan_cap) */
+    if (cap < need && coli_kv_plan()) cap = q36cc_plan_cap(ch, m, top, need, q36cc_mirror_held(ch, m));
     if (cap < need) {
         cap = need + (need / 8 > 1024 ? need / 8 : 1024);
         cap = (cap + 1023) / 1024 * 1024;
         if (cap > top) cap = top;
+    }
+    {   /* a mirror past the tier's room for it: what the device lacks from the tier */
+        size_t want = q36cc_mirror_at(m, cap), held = 0;
+        for (int i = 0; i < c->n_layers; i++) if (c->is_attn[i] && ch->kc[i]) held += 2 * cc_bytes(ch->kc[i]);
+        if (want > held) q36cc_room_from_tier(ch, want - held + ((size_t)256 << 20));
     }
     CcBuf *old[256]; int n_old = 0, in_f = 0;
     for (int i = 0; i < c->n_layers; i++) {
@@ -966,6 +1036,7 @@ static int q36cc_conv_grow(Q36CChain *ch, Model *m, int k, int need) {
     int cap = v->cap ? 2 * v->cap : Q36CC_CONV_ROWS;
     if (cap < need) cap = (need + 1023) / 1024 * 1024;
     if (cap > m->kv_cap || coli_kv_plan()) cap = m->kv_cap;   /* planned: the whole context at once */
+    if (coli_kv_plan()) cap = q36cc_plan_cap(ch, m, m->kv_cap, need, q36cc_conv_kv_bytes(m, v->cap));   /* or what it plans */
     if (cap < need) return 0;
     if (!q36cc_conv_room(ch, m, k, q36cc_conv_kv_bytes(m, cap) - q36cc_conv_kv_bytes(m, v->cap))) return 0;
     for (int i = 0; i < c->n_layers; i++) {
@@ -995,6 +1066,7 @@ static int q36cc_conv_new(Q36CChain *ch, Model *m) {
     size_t nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1) * sizeof(float), dn = 0;
     for (int i = 0; i < L; i++) if (!c->is_attn[i]) dn += nr + nc;
     int cap0 = m->kv_cap < Q36CC_CONV_ROWS || coli_kv_plan() ? m->kv_cap : Q36CC_CONV_ROWS;
+    if (coli_kv_plan()) cap0 = q36cc_plan_cap(ch, m, m->kv_cap, m->kv_cap < Q36CC_CONV_ROWS ? m->kv_cap : Q36CC_CONV_ROWS, 0);
     size_t need = dn + q36cc_conv_kv_bytes(m, cap0), avail = q36cc_free_bytes(ch);
     Q36ccConv v = {.slot = -1, .dn_where = Q36CC_HOST};
     int ok = need + ((size_t)512 << 20) <= avail;
@@ -2321,6 +2393,14 @@ static int q36cc_rows_max(Q36CChain *ch, Model *m) {
     size_t row = q36cc_row_bytes(m), fr = 0, tot = 0, stage = q36cc_stage_est(ch, m);
     coli_cuda_mem_info(ch->dev, &fr, &tot);
     size_t room = fr > stage ? (fr - stage) / 2 : 0;
+    if (stage) {   /* the staging's check keeps the mirrors' room to the context free beside it (q36cc_stage_table): the chunk
+                    * gets what both leave, or the staging found none and a chunk's host-pool experts took the host's step
+                    * (Flint UD-Q4_K_XL, 4096 rows: a 2525-token prompt at 267 tok/s on an RTX PRO 4000) */
+        const size_t full = q36cc_mirror_bytes(m, qwen36_max_ctx()), held = q36cc_mirror_held(ch, m);
+        const size_t left = full > held ? full - held : 0, keep = stage + left + ((size_t)256 << 20);
+        const size_t r2 = fr > keep ? fr - keep : 0;
+        if (r2 < room) room = r2;
+    }
     int r = 4096;
     while (r > 256 && (size_t)r * row > room) r /= 2;
     fprintf(stderr, "[chain] qwen36: %d rows per prompt chunk (%.0f KiB a row, %.1f GB free on the device; COLI_CUDA_CHAIN_ROWS sets it)\n",
@@ -2335,7 +2415,7 @@ static void q36cc_warm_buffers(Model *m) {
     Q36CChain *ch = q36cc_of(m);
     if (!ch || !ch->ok || ch->failed || !ch->device_profile) return;
     int CH = q36cc_rows_max(ch, m);
-    if (!q36cc_mirror(ch, m) || !q36cc_scratch(ch, m, CH)) return;
+    if (!q36cc_mirror(ch, m, 0) || !q36cc_scratch(ch, m, CH)) return;
     if (m->c.n_experts > 0 && ch->dm_on) {
         const char *ef = getenv("COLI_CUDA_MOE_FUSED");
         int fused = ef && !strcmp(ef, "1");
@@ -2406,21 +2486,23 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
             mirror_ok = q36cc_conv_grow(ch, m, ch->conv_cur, pos_base + S);
             q36cc_conv_load(ch, ch->conv_cur);
         }
-        if (!mirror_ok) { q36cc_pool_off(ch, m); mirror_ok = q36cc_mirror(ch, m); }
+        if (!mirror_ok) { q36cc_pool_off(ch, m); mirror_ok = q36cc_mirror(ch, m, pos_base + S); }
     } else if (!ch->mx_rows) {
-        if (!q36cc_prompt_cache_enabled(ch) && ch->cap != m->kv_cap)
-            q36cc_mirror_room(ch, m, m->kv_cap, q36cc_mirror_held(ch, m));
-        mirror_ok = q36cc_mirror(ch, m);
+        if (!q36cc_prompt_cache_enabled(ch)) {
+            const int xc = q36cc_exact_cap(ch, m, pos_base + S);
+            if (ch->cap != xc) q36cc_mirror_room(ch, m, xc, q36cc_mirror_held(ch, m));
+        }
+        mirror_ok = q36cc_mirror(ch, m, pos_base + S);
         if (!mirror_ok && q36cc_prompt_cache_enabled(ch) && !cc_lost()) {
             /* Growth with slack keeps the valid rows on the card. Under memory pressure,
              * the host's current rows allow the exact-size mirror to replace one layer at a time. */
             q36cc_dm_flush_books(ch, m);
-            q36cc_mirror_room(ch, m, m->kv_cap, q36cc_mirror_held(ch, m));
-            mirror_ok = q36cc_mirror_exact(ch, m);
+            q36cc_mirror_room(ch, m, q36cc_exact_cap(ch, m, pos_base + S), q36cc_mirror_held(ch, m));
+            mirror_ok = q36cc_mirror_exact(ch, m, pos_base + S);
             if (mirror_ok) ch->host_cap = m->kv_cap;
         }
         if (!mirror_ok && !cc_lost() && q36cc_stage_drop(ch)) {
-            mirror_ok = q36cc_mirror_exact(ch, m);
+            mirror_ok = q36cc_mirror_exact(ch, m, pos_base + S);
             if (mirror_ok) ch->host_cap = m->kv_cap;
         }
     }
@@ -2435,7 +2517,10 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
                          !cc_reserve(&ch->out, (size_t)nlogits * c->vocab * sizeof(float), CC_DEV) ||
                          !cc_reserve(&ch->outd, (size_t)nlogits * c->vocab * sizeof(float), CC_DOWN)))) {
         q36cc_dm_flush_books(ch, m);
-        fprintf(stderr, "[chain] qwen36: device memory for %d rows refused; the per-matrix path\n", rows);
+        size_t fr = 0, tot = 0;
+        coli_cuda_mem_info(ch->dev, &fr, &tot);
+        fprintf(stderr, "[chain] qwen36: device memory for %d rows refused (%.2f GB free, the KV mirrors %d positions, %.2f GB); "
+                        "the per-matrix path\n", rows, fr / 1e9, ch->cap, q36cc_mirror_held(ch, m) / 1e9);
         ch->failed = 1;
         if (ch->device_profile) cc_select_qwen36_profile(0);
         ch->device_profile = Q36_GPU_NONE;

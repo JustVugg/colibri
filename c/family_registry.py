@@ -1844,7 +1844,9 @@ FAMILIES = (
         capabilities=FamilyCapabilities(False, False, False, False),
         has_gateway_adapter=True,
         has_cli_adapter=True,
-        supports_accelerator=False,
+        # a CUDA build runs the transformer and the VAE on the card (qwenimage_cuchain.h), a Vulkan one with
+        # COLI_VULKAN=1 (qwenimage_chain.h); no tier to size
+        supports_accelerator=True,
         modality="image",
         tokenizer_file="processor/tokenizer.json",
     ),

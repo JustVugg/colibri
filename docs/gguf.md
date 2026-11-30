@@ -152,6 +152,15 @@ The texts are the CPU's, with drafts or without. The MTP head on the card rotate
 
 With its head on the CPU the MTP head slows a Vulkan decode down: leave it off there. **Metal** does not rotate yet: with `COLI_METAL=1` the engine says so and keeps the CPU.
 
+The two small ones on the same card through `coli serve`, four answers of 256 tokens and a 2670-token document (its prompt tokens over the time to the first token); a prompt's dense `Q2_0` matrices go through the CUDA backend's tensor-core tiles (they took only routed experts before, the 9B's prompt 1196 tok/s and the 4B's 2150):
+
+| file | CUDA, decode | CUDA, prompt | Vulkan, decode | Vulkan, prompt |
+|---|---|---|---|---|
+| Ternary-Bonsai-2-9B `Q2_0` | 100.9-105.2 | 2704 | 56.8-60.5 | 1665 |
+| Ternary-Bonsai-2-4B `Q2_0` | 175.7-183.0 | 4114 | 109.2-110.6 | 2502 |
+
+On the CPU of machine A the same document's prompt reads at 88 and 143 tok/s.
+
 `coli setup` offers `bonsai-27b` (the 2.5-27B with its MTP head) among its choices: on a machine where it fits the card or the RAM it is often the one chosen. `bonsai-9b` and `bonsai-4b` are listed and installed by name (`coli setup --model bonsai-4b`) but never chosen on their own: the choice weighs speed, and a 4B would come before far more capable models on an 8 GB laptop.
 
 The `PTQ1_0` and `PQ2_0` files use types of Prism ML's own runtime and are refused.
