@@ -28,6 +28,7 @@ PROXIED = ("/v1/", "/health", "/profile", "/experts", "/power")
 MODELS = "/models/"   # the Models page: what fits this machine, search, download and switch models
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host", "content-length"}
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
+KATEX_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".woff2": "font/woff2"}
 
 
 def host_name(value):
@@ -158,15 +159,18 @@ class Handler(BaseHTTPRequestHandler):
     def _static(self):
         path = urllib.parse.urlparse(self.path).path
         name = "index.html" if path in ("/", "/index.html") else None
-        if name is None:
+        # the chat's math renderer (ui/katex): its own files, nothing above that folder
+        if path.startswith("/katex/") and ".." not in path and os.path.splitext(path)[1] in KATEX_TYPES:
+            name = path[1:]
+        if name is None or not os.path.isfile(os.path.join(HERE, name)):
             self.send_error(404)
             return
         with open(os.path.join(HERE, name), "rb") as f:
             body = f.read()
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", KATEX_TYPES.get(os.path.splitext(name)[1], "text/html; charset=utf-8"))
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "no-store" if name == "index.html" else "max-age=86400")
         self.end_headers()
         self.wfile.write(body)
 

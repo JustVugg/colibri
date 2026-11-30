@@ -57,6 +57,12 @@ Swiftlet is licensed under Apache License 2.0. The kernels were modified for
 Colibri's checked descriptor, batched dispatch, buffer ownership, and fallback
 contract. This repository's `LICENSE` contains the applicable Apache 2.0 text.
 
+## KaTeX (vendored: `ui/katex/`)
+
+The chat UI renders math with KaTeX 0.19.1 (https://github.com/KaTeX/KaTeX): its
+`katex.min.js`, `katex.min.css` and woff2 fonts, unmodified. KaTeX is licensed under the MIT
+License; its text is in `ui/katex/LICENSE`.
+
 ## DeepGEMM sm120 headers (fetched, not vendored: `c/third_party/deepgemm/`)
 
 The DeepSeek V4 CUDA tier's DeepGEMM flavour (`make cuda-dsv4-dg-dll`,

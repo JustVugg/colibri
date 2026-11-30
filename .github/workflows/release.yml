@@ -244,6 +244,7 @@ jobs:
           # the chat UI (coli web, coli ui) sits next to coli: its page and its server
           mkdir -p dist/ui
           cp ui/index.html ui/server.py ui/agents.py ui/responses_shim.py ui/web.py ui/models.py ui/docs.py ui/README.md dist/ui/
+          cp -R ui/katex dist/ui/
           cd dist
           if [ "${{ matrix.ext }}" = ".exe" ]; then
             7z a colibri-${TAG}-${{ matrix.name }}.zip *
@@ -380,7 +381,7 @@ jobs:
           echo "$out" | grep -q "colibri" || { echo "FAIL: coli did not run"; exit 1; }
           echo "OK: coli locates the engine in the published archive"
           # Same reasoning for the chat UI: the files are there and its modules import.
-          test -f ui/index.html && test -f ui/server.py && test -f ui/docs.py || { echo "FAIL: chat UI missing from archive"; exit 1; }
+          test -f ui/index.html && test -f ui/server.py && test -f ui/docs.py && test -f ui/katex/katex.min.js || { echo "FAIL: chat UI missing from archive"; exit 1; }
           # the Models page imports colibri's setup modules from next to coli: packaged too
           python3 -c "import sys; sys.path.insert(0, 'ui'); import models, os; assert os.path.samefile(models.COLI_DIR, '.'); print('OK: ui/models.py imports from', models.COLI_DIR)" \
             || { echo "FAIL: packaged ui/models.py does not import"; exit 1; }

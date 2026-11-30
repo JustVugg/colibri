@@ -4030,6 +4030,9 @@ install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE)
 	$(INSTALL) -m 644 tools/*.py tools/iq3xxs_grid.json $(DESTDIR)$(LIBEXECDIR)/tools/
 	$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)/ui
 	$(INSTALL) -m 644 ../ui/*.py ../ui/index.html $(DESTDIR)$(LIBEXECDIR)/ui/
+	$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)/ui/katex/fonts
+	$(INSTALL) -m 644 ../ui/katex/katex.min.js ../ui/katex/katex.min.css ../ui/katex/LICENSE $(DESTDIR)$(LIBEXECDIR)/ui/katex/
+	$(INSTALL) -m 644 ../ui/katex/fonts/*.woff2 $(DESTDIR)$(LIBEXECDIR)/ui/katex/fonts/
 
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/coli

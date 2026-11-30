@@ -34,7 +34,10 @@ passes on). That gives anyone who can reach the port those routes, with no key.
 - **Chat**: streaming, the reasoning in its own block (open or closed while it streams, the
   choice kept), Markdown, copy, regenerate and continue, conversations kept in the browser.
   A turn stopped while it was still reasoning continues inside its open block (Qwen3.6 and
-  Qwen3.8). HTML code blocks open as a page in the right panel.
+  Qwen3.8). HTML code blocks open as a page in the right panel. Math renders with KaTeX
+  (`katex/`, served by `server.py`, so it works offline): `$...$` and `\(...\)` inline,
+  `$$...$$` and `\[...\]` on their own line; a `$` with a space after it or a digit after the
+  closing one stays text ("$5 and $10"), and math inside code is left alone.
 - **Pictures**: "attach an image" appears only when the model card lists image input, which
   the gateway does only when the engine loaded its vision tower; pictures are resized to
   1280 px in the browser.
