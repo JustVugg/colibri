@@ -4582,6 +4582,30 @@ static void test_prewarm_moe(void) {
     printf("prewarm moe: chain_moe pipelines made: %llu, %llu, then %llu at first use\n", s1.moe_pipes - s0.moe_pipes,
            s2.moe_pipes - s1.moe_pipes, s3.moe_pipes - s2.moe_pipes);
 }
+#include "../omp_tune.h"
+#include "../vk_dmoe.h"
+/* The places of the hybrid steps' CPU sums (vk_dmoe.h, vkc_hyb_slot): a decode step's the next
+ * of VKC_HYB_SLOTS in turn, a prompt chunk's after them, and a place the frame being recorded
+ * has read already sends that frame off first. A device keeps host memory a frame has read in
+ * its caches: an RTX PRO 4000's second step of a frame to read one place read the step
+ * before's sum. */
+static void test_hyb_slots(void) {
+    VkcDmoe d; memset(&d, 0, sizeof d); d.D = 64;
+    int ok = vkc_begin(), own = 1;
+    const unsigned long long f0 = vkc_serial();
+    size_t at[VKC_HYB_SLOTS];
+    for (int k = 0; k < VKC_HYB_SLOTS && ok; k++) {
+        at[k] = vkc_hyb_slot(&d, 0);
+        own &= at[k] == (size_t)k * VKC_DMOE_ROWS * 64;
+    }
+    CHECK(ok && own && vkc_serial() == f0, "hyb slots: a frame's first %d decode steps take places of their own, the frame open", VKC_HYB_SLOTS);
+    CHECK(vkc_hyb_slot(&d, 0) == 0 && vkc_serial() == f0 + 1, "hyb slots: a place the frame read already sends it off first");
+    const size_t b0 = vkc_hyb_slot(&d, 1);
+    CHECK(b0 == (size_t)VKC_HYB_SLOTS * VKC_DMOE_ROWS * 64 && vkc_serial() == f0 + 1, "hyb slots: a prompt chunk's place after the decode's");
+    CHECK(vkc_hyb_slot(&d, 1) == b0 && vkc_serial() == f0 + 2, "hyb slots: the chunk's place again in one frame: the frame off first");
+    CHECK(vkc_hyb_slot(&d, 0) == (size_t)VKC_DMOE_ROWS * 64 && vkc_serial() == f0 + 2, "hyb slots: the next decode place, read in an earlier frame");
+    CHECK(vkc_submit(1), "hyb slots: the frames done");
+}
 int main(int argc, char **argv) {
     test_hyb_gate();   /* no device needed */
     const char *spv = argc > 1 ? argv[1] : "shaders/qmatmul.spv";
@@ -4614,6 +4638,7 @@ int main(int argc, char **argv) {
         vkc_shutdown(); coli_vk_shutdown(); return 0;
     }
     test_prewarm_moe();   /* first: no chain_moe pipeline made before it */
+    test_hyb_slots();
     int fmts[4] = {1, 4, 10, 11};
     VkcStats sv0; vkc_stats(&sv0);
     for (int k = 0; k < 4; k++) {

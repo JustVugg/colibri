@@ -7,6 +7,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Vulkan: the experts the CPU computes in a hybrid step reach the layer's sum.** In a decode step
+  the CPU computes the host pool's experts while the frame waits at an event the host sets, and the frame
+  then adds the CPU's sum. Every step's sum went to one place, and a frame that had read it once (a frame
+  holds a few layers' steps) could read the step before's from the device's cache: on an RTX PRO 4000,
+  Flint UD-Q4_K_XL with the hybrid gate off, 5115 of 18547 rows with CPU pairs left their CPU experts out.
+  Now and then an answer broke ("l'utente ch'ha mandato dì jë tu scrë"), and one prompt gave other texts
+  from run to run. Each step's sum goes to a place its frame has not read (16 places in turn, a prompt
+  chunk's after them; a place read already sends the frame off first), and the probe at start checks that
+  a frame waiting at the host's event reads the host's data in such a place, the timelines' frames where
+  it does not. 51418 rows checked against the full table, none off; the decode and the prompt as fast as
+  before (83.7-91.9 tok/s, the 2525-token prompt at 1556-1601 tok/s), the Italian answer sound in 5 runs of 5.
+  `COLI_VK_HYB_CHECK=1` checks every decode step that way.
 - **Vulkan: a model whose experts all fit on the card keeps them at the 64K default context.** The KV
   mirror was planned for the whole context at the first request and took the room from the expert tier:
   Qwen3-Coder-30B UD-Q4_K_XL on a 24 GB card sent 1986 of its 6144 experts to the CPU for positions a chat
