@@ -219,12 +219,13 @@ static size_t v4u_plan_bytes(ColiV4Engine *engine, int ctx) {
     v4u_scratch(&t, rows, E, t.W + (K > 0 ? K : 1));
     size_t b = (size_t)g_v4u_count;
     g_v4u_count = -1;
-    b += v4u_offsets(&t) * sizeof(float);
+    const int placed = g_v4u && g_v4u->ok;   /* v4u_preload set it up: its parameters, rings and windows are there */
+    if (!placed) b += v4u_offsets(&t) * sizeof(float);
     for (int i = 0; i < t.L; i++) {
         const V4uLayer *ly = &t.ly[i];
-        b += (size_t)(t.W + rows) * t.hd * sizeof(float);
-        if (ly->ratio > 0) b += ((size_t)2 * ly->crows * ly->cproj + (size_t)(E / ly->ratio + 1) * t.hd) * sizeof(float);
-        if (ly->idx) b += ((size_t)2 * 8 * 2 * t.ID + (size_t)(E / 4 + 1) * t.ID) * sizeof(float);
+        if (!placed) b += (size_t)(t.W + rows) * t.hd * sizeof(float);
+        if (ly->ratio > 0) b += ((size_t)(placed ? 0 : 2 * ly->crows * ly->cproj) + (size_t)(E / ly->ratio + 1) * t.hd) * sizeof(float);
+        if (ly->idx) b += ((size_t)(placed ? 0 : 2 * 8 * 2 * t.ID) + (size_t)(E / 4 + 1) * t.ID) * sizeof(float);
     }
     free(t.ly);
     return b + ((size_t)64 << 20);   /* the GEMMs' passing scratch and the allocator's rounding */
@@ -850,6 +851,60 @@ lost:   /* a frame failed: the chain goes off, the CPU runs this forward again f
     v4u_lower(0);
     v4u_drop(ch, "a frame failed");
     return 0;
+}
+/* At the CUDA tier's start, before it sizes its budget (v4_cu_open): the head's device copy (the resident one
+ * head_scores_ggml multiplies; uploaded at its first use, after the tier had filled the card, it found no room and
+ * the CPU read its 298 MB a token, V4 Flash UD-IQ1_S's Q4_K) and, with the chain wanted, its matrices and state, so
+ * that the tier sizes from what they leave. */
+/* the bytes of a GGUF block matrix's arena slot (cu_dense.h's cud_bytes at its base type), 0 for a float one */
+static size_t v4u_slot(int type, int O, int I) {
+    const int b = gq_r16_base(type), f = 100 + (b >= 0 ? b : type);
+    return cud_float(f) ? 0 : cud_arena_slot(cud_bytes(f, O, I, 0));
+}
+/* the arena for the chain's block matrices and the head (cud_arena_open): their slots, as v4u_setup takes them */
+static size_t v4u_arena_bytes(ColiV4Engine *engine, const ColiSafetensorsTensor *head) {
+    static const char *const mats[] = {"attn.wq_a.weight", "attn.wq_b.weight", "attn.wkv.weight", "attn.wo_b.weight",
+        "ffn.shared_experts.w1.weight", "ffn.shared_experts.w2.weight", "ffn.shared_experts.w3.weight", "attn.compressor.wkv.weight",
+        "attn.compressor.wgate.weight", "attn.indexer.compressor.wkv.weight", "attn.indexer.compressor.wgate.weight",
+        "attn.indexer.weights_proj.weight", "attn.indexer.wq_b.weight", "attn.wo_a.weight"};
+    const ColiDeepSeekV4Config *c = &engine->config;
+    size_t n = 0;
+    for (int i = 0; i < c->num_hidden_layers && i < COLI_V4_MAX_LAYERS; i++) {
+        if (!engine->dense_resident.ready[i]) return 0;
+        const ColiDeepSeekV4LayerWeights *w = &engine->dense_resident.layers[i];
+        for (size_t k = 0; k < sizeof mats / sizeof *mats; k++) {
+            char name[COLI_V4_MAX_TENSOR_NAME];
+            const ColiDeepSeekV4TensorSpec *ws = NULL;
+            snprintf(name, sizeof name, "layers.%d.%s", i, mats[k]);
+            if (!coli_v4_layer_data(w, name, &ws) || !ws || ws->rank != 2 || !st_is_ggml(ws->dtype)) continue;
+            const int type = st_ggml_type(ws->dtype), O = (int)ws->shape[0], I = (int)ws->shape[1];
+            const int wo = !strcmp(mats[k], "attn.wo_a.weight"), og = c->o_groups > 0 ? c->o_groups : 1;
+            n += wo ? (size_t)og * v4u_slot(type, O / og, I) : v4u_slot(type, O, I);
+        }
+    }
+    if (head && st_is_ggml(head->dtype)) n += v4u_slot(st_ggml_type(head->dtype), c->vocab_size, c->hidden_size);
+    return n;
+}
+static void v4u_preload(ColiV4Engine *engine) {
+    const ColiSafetensorsIndex *index = engine ? engine->target_index : NULL;
+    const ColiSafetensorsTensor *head = index ? coli_st_find(index, "head.weight") : NULL;
+    {   /* the arena for the block matrices about to go up (the chain's, the head) */
+        const size_t want = v4u_wanted(engine) ? v4u_arena_bytes(engine, head) : 0;
+        const int fits = want && g_cud.used + want <= g_cud.budget + (g_cud.budget >> 3), opened = fits && cud_arena_open(want);
+        fprintf(stderr, "[CUDA] deepseek_v4: the dense matrices in one block of %.2f GiB: %s\n", want / 1073741824.0,
+                opened ? "on the card" : !want ? "nothing to place" : !fits ? "past the dense budget" : "refused, a block a matrix");
+    }
+    if (head && st_is_ggml(head->dtype)) {
+        const int type = st_ggml_type(head->dtype), d = engine->config.hidden_size, vocab = engine->config.vocab_size;
+        const int64_t rb = gq_row_bytes(type, d);
+        const void *resident = rb > 0 && head->nbytes == rb * (int64_t)vocab
+            ? coli_v4_head_cache_data(engine, coli_st_tensor_shard(index, head), (uint64_t)head->off, (size_t)head->nbytes) : NULL;
+        ColiCudaTensor *t = resident ? cud_tensor(resident, 100 + type, vocab, d) : NULL;
+        fprintf(stderr, "[CUDA] deepseek_v4: the head (%s, %.0f MiB) %s\n", gq_type_name(type), head->nbytes / 1048576.0,
+                t ? "on the card before the tier sizes itself" : resident ? "stays on the CPU: the card did not take it" :
+                "stays on the CPU: no resident copy");
+    }
+    if (v4u_wanted(engine)) v4u_setup(engine);
 }
 static void v4u_close(void) {
     V4UChain *ch = g_v4u;

@@ -17220,12 +17220,14 @@ static int v4_tier_dense(void) {
  * budget; on Vulkan, the dense weights the per-matrix path places (a chain placed all it places) */
 static size_t v4_tier_dense_bytes(const ColiV4Engine *engine) {
 #ifdef COLI_CUDA
-    if (xt_cuda()) return g_v4_cu_dense ? g_v4_cu_budget : 0;
+    /* the matrices placed before the tier (v4u_preload: the head, the chain's) are in the device's usage already */
+    if (xt_cuda()) return g_v4_cu_dense ? (g_v4_cu_budget > g_cud.used ? g_v4_cu_budget - g_cud.used : 0) : 0;
 #endif
     return v4_tier_dense() && !v4c_partial() && !v4c_whole()
         ? (size_t)(engine->dense_resident.total_bytes - engine->dense_resident.dropped_bytes + engine->head_cache.bytes) : 0;
 }
 #ifdef COLI_CUDA
+static void v4u_preload(ColiV4Engine *engine);                 /* deepseek_v4_cuchain.h */
 static size_t v4u_plan_bytes(ColiV4Engine *engine, int ctx);   /* deepseek_v4_cuchain.h */
 static int v4u_wanted(const ColiV4Engine *engine);
 static int v4u_plan_ctx(const ColiV4Engine *engine);
@@ -17749,6 +17751,7 @@ static void v4_cu_open(const ColiV4Engine *engine) {
         g_v4_cu_dense = g_v4_cu_budget > 0;
     }
     xt_use_cuda(1);
+    if (g_v4_cu_dense) v4u_preload((ColiV4Engine *)engine);   /* the head and the chain's matrices first: the tier sizes after them */
     v4_vk_tier_start(engine);   /* its budget leaves the dense matrices their room (v4_tier_dense_bytes) */
     if (!coli_v4_vk_tier) { xt_use_cuda(0); g_v4_cu_on = g_v4_cu_dense = 0; g_cud.on = 0; return; }
     if (g_v4_cu_dense) {
