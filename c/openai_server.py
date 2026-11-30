@@ -9587,6 +9587,13 @@ class APIHandler(BaseHTTPRequestHandler):
                     value = stats.get(name)
                     if isinstance(value, (int, float)) and not isinstance(value, bool):
                         timings[name] = value
+                # C30b: exec_* names are dynamic (exec_<region>_<metric>), so they
+                # cannot live in the fixed allowlist above. Copy every numeric one
+                # the engine reported, or the JSONL drops the worker accounting.
+                for name, value in stats.items():
+                    if name.startswith("exec_") and isinstance(value, (int, float)) \
+                            and not isinstance(value, bool):
+                        timings[name] = value
                 for name in ("prefix_reuse_source", "prefix_reuse_miss"):
                     value = stats.get(name)
                     if isinstance(value, str):
