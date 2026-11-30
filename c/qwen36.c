@@ -6537,6 +6537,12 @@ static inline void attention_task(const Model *m, const Layer *l, int layer,
                 const int j = t - t0;
                 const uint16_t *krow16 = (const uint16_t *)Kl + q36_kv_at(m, layer, kvh, t);
                 int g = 0;
+                for (; g + 3 < gq; g += 4) {   /* the key row converted once for four heads (the same bits) */
+                    float d4[4];
+                    kv16_dot_lanes_x4(d4, qbase + (int64_t)g*hd, qbase + (int64_t)(g + 1)*hd, qbase + (int64_t)(g + 2)*hd,
+                                      qbase + (int64_t)(g + 3)*hd, krow16, kvd);
+                    for (int q = 0; q < 4; q++) sc[(int64_t)(g + q)*ss + j] = d4[q] * scale;
+                }
                 for (; g + 1 < gq; g += 2) {
                     float d2[2];
                     kv16_dot_lanes_x2(d2, qbase + (int64_t)g*hd, qbase + (int64_t)(g + 1)*hd, krow16, kvd);
