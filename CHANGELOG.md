@@ -115,6 +115,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### New
 
+- **Vulkan: partial host pool promotions (GLM-5.3, DeepSeek V4.1).** Where the host pool does not hold
+  every expert the card leaves, `COLI_VK_TIER_PROMOTE_PARTIAL` was the CUDA tier's only: Vulkan's tensor copy
+  went one way. Where uploads are staged (a card without Resizable BAR), the copy engine now copies a
+  displaced resident down into the pool place its newcomer left, a resident of the newcomer's form; mapped
+  memory and a second device keep them off. `coli` sets `4` for GLM-5.3 and DeepSeek V4.1 on Vulkan too:
+  GLM-5.3 Flash UD-IQ2_XXS on an RTX PRO 4000 with 62 GB, four 300-token answers a serve, two pairs of
+  serves alternated, decode 4.47 -> 5.23 and 5.50 -> 5.95 tok/s on average, the prompt the same.
+- **GLM-5.3 on Vulkan: the indexer's keys and gates on the card for a window.** A step reads them only to
+  pool the pools it completes; every complete pool's key stays whole. The card holds them for two pools
+  past a step's most rows (8200 positions, 4 MiB a layer each instead of 64 at the 131072 default), the
+  rows moved to the window's start when they would pass its end, with the same bits: on that card the
+  tier 14.51 -> 15.80 GiB (181 more experts). `COLI_VK_IDX_WINDOW=0`: the whole context.
+- **DeepSeek V4 Flash on the CUDA tier: DeepSeek V4.1's streaming recipe.** Its engine sized its RAM
+  cache before the tier and gave none back, so the tier's host pool held 40-92 experts and nothing could
+  move up. `coli` now sets the cache at its least (`COLI_V4_EXPERT_SLOTS=22`), the partial promotions (`4`)
+  and the hybrid split (`512`) with `COLI_CUDA=1`: UD-IQ1_S on that card, a pool of 6015 experts in 38.75
+  GiB, a 1000-token prompt 16.0-22.9 -> 19.2-28.0 tok/s, the fourth 300-token answer 6.38-6.69 ->
+  7.07-7.08 (the first 5.90-6.08 -> 5.12-5.14, the hot experts placed as a conversation goes). On Vulkan
+  the same lost, so the cache keeps its size there.
 - **MiMo-V2.6 on CUDA: every layer on the CUDA chain.** With the routed experts on the CUDA tier the
   CPU ran MiMo's attention and the dense matrices went to the card a call at a time, a prompt in blocks of
   64 rows. Every layer of a prompt chunk and of a decode step now runs on the card (`mimo_cuchain.h`, the
