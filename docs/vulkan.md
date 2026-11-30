@@ -2613,6 +2613,26 @@ the CUDA chain on the same card and clock 14.1 (its GGUF 13.3). The gate keeps w
 is faster; its probe is two warm forwards and four measured ones a phase
 (`COLI_VK_HYB_GATE_DEBUG=1` prints each).
 
+**Each step's CPU sum in a place its frame has not read.** The device waits at the host's
+event, but the sum it then reads can come from that same L2: a frame holds a few layers'
+steps (the chain sends a frame off every four layers), and with every step's sum in one
+place, a step could read the step before's sum instead. On the RTX PRO 4000, Flint
+UD-Q4_K_XL with the gate off, 5115 of 18547 rows with CPU pairs lost their CPU experts that
+way, all in frames the chain had sent off already (5112 of 9836 there), none of the 8277
+whose frame went off with the host's flush (the frame's first read of the place). Most answers survived it; now and then one broke
+("l'utente ch'ha mandato dì jë tu scrë"), and the same prompt gave other texts from run to
+run. Each decode step's sum now goes to the next of 16 places of 8 rows, a prompt chunk's
+to one after them, and a place the frame being recorded has read already sends that frame
+off first (`vkc_hyb_slot`). The probe at start (`ev_probe`) checks the property the places
+rely on: a frame waiting at the host's event must read the host's data in a place it had
+not read before, or the steps take the timelines. `COLI_VK_HYB_CHECK=1` checks the steps
+themselves: each decode step on events also runs its layer with the full table, and once
+the frame is done each row's sum is compared with that one, and the CPU's sum as the device
+read it with the one the host wrote (the chain's line at a turn's end gives the counts; run
+it with `COLI_VK_HYBRID_GATE=0`, the check costs time). With the places: 51418 rows
+checked, none off by more than 5% (the worst 0.0012, the CPU's int8 activations) and none
+read other than written.
+
 **The card's clocks.** Under the chain's decode an RTX 3070 ran at 780 to 960 MHz over a
 200-token answer while the CUDA chain held 1755 on the same card from its first
 millisecond. The driver's governor ramps the clock up slowly, about 100 MHz every quarter
