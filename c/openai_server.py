@@ -745,6 +745,59 @@ def _declared_kinds(declared, root, depth=8):
     return None
 
 
+def _strict_tool(fn):
+    """A tool declared in OpenAI's strict mode: `"strict": true` on its function (or on a bare function object)."""
+    return isinstance(fn, dict) and fn.get("strict") is True
+
+
+def _strict_missing(fn, args):
+    """The required parameters a call to fn left out, after a strict tool's nullable ones are filled into args as null.
+
+    OpenAI's strict mode lists every parameter in `required` and makes the optional ones nullable
+    ({"anyOf": [{"type": "string"}, {"type": "null"}]}, or "type": ["string", "null"]), and a strict-mode
+    server returns each of them, null where the model had nothing to say. Qwen writes only the parameters
+    it uses, as its template teaches, so a call that left one out was refused and its text stayed in the
+    reply (HolmesGPT, #3184). A required parameter whose schema does not allow null is still missing, and a
+    tool without `strict` fills nothing."""
+    params = fn.get("parameters") if isinstance(fn, dict) else None
+    params = params if isinstance(params, dict) else {}
+    props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+    missing = [key for key in (params.get("required") or []) if key not in args]
+    if missing and _strict_tool(fn):
+        for key in missing:
+            kinds = _declared_kinds(props.get(key), params)
+            if kinds is not None and "null" in kinds:
+                args[key] = None
+        missing = [key for key in missing if key not in args]
+    return missing
+
+
+def _strict_fill_calls(calls, tools):
+    """Every family's calls to a strict tool, with the nullable required parameters the model left out as null
+    (_strict_missing). A call whose arguments are not a JSON object stays as it is."""
+    strict = {}
+    for tool in tools or ():
+        fn = tool.get("function", tool) if isinstance(tool, dict) else None
+        if _strict_tool(fn) and isinstance(fn.get("name"), str):
+            strict[fn["name"]] = fn
+    for call in (calls or ()) if strict else ():
+        function = call.get("function") if isinstance(call, dict) else None
+        fn = strict.get(function.get("name")) if isinstance(function, dict) else None
+        if fn is None:
+            continue
+        try:
+            args = json.loads(function.get("arguments") or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(args, dict):
+            continue
+        before = len(args)
+        _strict_missing(fn, args)
+        if len(args) != before:
+            function["arguments"] = json.dumps(args, ensure_ascii=False, allow_nan=False)
+    return calls
+
+
 def _declared_type(declared, root):
     """The one type the GLM-form parsers coerce to: the first declared that is not null."""
     return next((kind for kind in _declared_kinds(declared, root) or () if kind != "null"), None)
@@ -941,6 +994,7 @@ def parse_glm_tool_calls_strict(reply, tools):
 
     declared = {_tool_function(tool).get("name"): _tool_function(tool).get("parameters") or {}
                 for tool in tools}
+    functions = {_tool_function(tool).get("name"): _tool_function(tool) for tool in tools}
     calls = []
     boxes = list(_BOX_RE.finditer(reply))
     outside = _BOX_RE.sub("", reply)
@@ -977,7 +1031,7 @@ def parse_glm_tool_calls_strict(reply, tools):
                 invalid("argument does not match its declared type")
             args[key] = parsed
             cursor = match.end()
-        if any(key not in args for key in params.get("required") or []):
+        if _strict_missing(functions[name], args):
             invalid("missing required argument")
         try:
             arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
@@ -1244,6 +1298,13 @@ def parse_arch_tool_calls_spans(reply, tools, tool_reply=None):
 
 
 def _parse_arch_tool_calls(reply, tools, tool_reply, track_spans):
+    """The family's parse, its calls to a strict tool with the nullable parameters the model left out as
+    null (_strict_fill_calls, #3184)."""
+    content, calls, box_map, content_map = _parse_family_tool_calls(reply, tools, tool_reply, track_spans)
+    return content, _strict_fill_calls(calls, tools), box_map, content_map
+
+
+def _parse_family_tool_calls(reply, tools, tool_reply, track_spans):
     """parse_arch_tool_calls plus the tool-call stage's maps: `(content, tool_calls,
     box_map, content_map)`.
 
@@ -3290,7 +3351,7 @@ def parse_qwen_tool_calls(reply, tools=None, *, strip_text=True):
     anything the schema did not promise."""
     schema = {}
     roots = {}
-    required = {}
+    fns = {}
     closed = set()
     for tool in (tools or []):
         fn = tool.get("function", tool) if isinstance(tool, dict) else {}
@@ -3300,27 +3361,36 @@ def parse_qwen_tool_calls(reply, tools=None, *, strip_text=True):
             if isinstance(params, dict):
                 schema[name] = params
                 roots[name] = fn.get("parameters")
-                required[name] = set((fn.get("parameters") or {}).get("required") or [])
+                fns[name] = fn
                 if (fn.get("parameters") or {}).get("additionalProperties") is False:
                     closed.add(name)
 
+    def refuse(name, why):
+        """A call left in the text, said with its reason: before, only a reply with no call at all said
+        anything, and a second call refused beside a first that parsed said nothing (#3184)"""
+        sys.stderr.write(f"[api] qwen tool call to {name!r} not taken: {why}\n")
+        sys.stderr.flush()
+
     def make_call(name, body):
         if tools and name not in schema:
-            return None
+            return refuse(name, "the request declares no such tool")
         args = {}
         if QWEN_PARAM_RE.sub("", body).strip():
-            return None
+            return refuse(name, "text outside its parameters")
         for key, raw in QWEN_PARAM_RE.findall(body):
             key = key.strip()
-            if key in args or (name in closed and key not in schema[name]):
-                return None
+            if key in args:
+                return refuse(name, f"parameter {key!r} twice")
+            if name in closed and key not in schema[name]:
+                return refuse(name, f"parameter {key!r} is not declared (additionalProperties is false)")
             declared = (schema.get(name) or {}).get(key) or {}
             try:
                 args[key] = _qwen_argument(raw, declared, roots.get(name))
             except (TypeError, ValueError):
-                return None
-        if required.get(name, set()) - set(args):
-            return None
+                return refuse(name, f"parameter {key!r} does not match its declared type")
+        missing = _strict_missing(fns.get(name), args)
+        if missing:
+            return refuse(name, "missing required " + ", ".join(repr(key) for key in missing))
         return {
             "id": f"call_{uuid.uuid4().hex[:24]}",
             "type": "function",
@@ -5860,6 +5930,8 @@ def anthropic_tools(body):
             function = {"name": name, "parameters": schema or {"type": "object", "properties": {}}}
             if isinstance(tool.get("description"), str):
                 function["description"] = tool["description"]
+            if tool.get("strict") is True:   # Anthropic's strict tools, as OpenAI's (_strict_missing)
+                function["strict"] = True
             tools.append({"type": "function", "function": function})
         tools = tools or None
 
