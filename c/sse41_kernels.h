@@ -59,7 +59,6 @@ static inline __m128 colibri_sse41_max_ps(__m128 a, __m128 b) { return _mm_max_p
 /*
  * Prefetch (SSE 1+, always available). Identical to AVX2/FMA path.
  */
-static inline void colibri_sse41_prefetch(const void *p) { _mm_prefetch(p, _MM_HINT_T0); }
 
 /* Grouped-int4 kernels for the SSE4.1 tier. Callers select even group sizes
  * and pass a multiple of four output rows; scalar dispatch handles the rest.

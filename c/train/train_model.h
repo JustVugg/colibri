@@ -75,10 +75,6 @@ static void tt_swiglu_fwd_b(const QT *gate, const QT *up, const QT *down,
     matmul_qt(y,h,(QT*)down,S);
     free(h);
 }
-static void tt_swiglu_fwd(const QT *gate, const QT *up, const QT *down,
-                          const float *x, float *g, float *u, float *y){
-    tt_swiglu_fwd_b(gate,up,down,x,g,u,y,1);
-}
 /* backward: dx += gate^T dg + up^T du (frozen weights, no dW anywhere) */
 static void tt_swiglu_bwd_b(const QT *gate, const QT *up, const QT *down,
                             const float *g, const float *u, const float *dy,
@@ -91,10 +87,6 @@ static void tt_swiglu_bwd_b(const QT *gate, const QT *up, const QT *down,
     train_qt_bwd_dx(gate,dg,dx,S);
     train_qt_bwd_dx(up,du,dx,S);
     free(dh); free(dg); free(du);
-}
-static void tt_swiglu_bwd(const QT *gate, const QT *up, const QT *down,
-                          const float *g, const float *u, const float *dy, float *dx){
-    tt_swiglu_bwd_b(gate,up,down,g,u,dy,dx,1);
 }
 
 /* ---------- per-layer activation stash ---------- */

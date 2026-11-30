@@ -1305,7 +1305,6 @@ static int alloc_hostvis_mt(size_t bytes, VkBuffer *buf, VkDeviceMemory *mem, vo
 /* Priority class of subsequent allocations (VK_EXT_memory_priority; no-op without it).
  * Scratches/KV force 1.0 internally; weight uploads take whatever is current — the
  * engine sets 0.4 around the bulk expert-tier fill, dense stays at the 0.75 default. */
-void coli_vk_alloc_priority(float p) { G.prio = p < 0 ? 0 : p > 1 ? 1 : p; }
 
 #ifdef VK_EXT_memory_budget
 /* Usage and budget of the device memory in GB (vk_device_memory_budget). */
@@ -3932,13 +3931,6 @@ int coli_vk_expert_group_take2(float *y) {
     memcpy(y, G2.y.ptr, G2.pending_yb);
     return 1;
 }
-int coli_vk_expert_group2(ColiVkTensor *const *gates, ColiVkTensor *const *ups,
-                          ColiVkTensor *const *downs, const int *rows, int count,
-                          float *y, const float *x) {
-    if (G2.inflight) return 0;
-    if (!eg2_prepare_submit(gates, ups, downs, rows, count, x)) return 0;
-    return coli_vk_expert_group_take2(y);
-}
 
 /* ---- MLA absorb attention core -------------------------------------------------
  * The KV latent (L, [rows,K]) and rope (R, [rows,Rd]) caches live in persistent
@@ -6065,9 +6057,6 @@ static void xb_stats(const XbCtx *X, ColiVkXbStats *st) {
     st->chain_gemv_batches = X->cgv_batches + X->cbd_batches;
 }
 void coli_vk_xb_stats(ColiVkXbStats *st) { xb_stats(&g_xb[0], st); }
-void coli_vk_xb_stats_dev(int dev, ColiVkXbStats *st) {
-    if (dev == 0 || dev == 1) xb_stats(&g_xb[dev], st); else memset(st, 0, sizeof(*st));
-}
 
 /* ---- sub-batches: a big prefill step as several batches, two in flight ----------------
  * The single batch above holds a whole step in the scratch at once. A big prefill step

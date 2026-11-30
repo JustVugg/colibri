@@ -477,20 +477,6 @@ static int vkc_kv_rows_alloc(VkcKvSplit *ks, int S, size_t need) {
 /* The host's entries of DeepSeek's lists: row s reads ks->cold[ks->lo[s] + j], j <
  * ks->cnt[s]: its entries e >= base (sel[s*sel_row + j], j < cnt) whose index e - base
  * is in a block the device does not hold, as e - base, in list order. */
-static int vkc_kv_cold_fixed(VkcKvSplit *ks, int li, int S, const int *sel, int sel_row, int cnt, int base) {
-    const VkcKvTab *t = &ks->t[li];
-    if (!vkc_kv_rows_alloc(ks, S, (size_t)S * (cnt > 0 ? cnt : 1))) return 0;
-    size_t nc = 0;
-    for (int s = 0; s < S; s++) {
-        const int *r = sel + (size_t)s * sel_row;
-        ks->lo[s] = (int)nc; ks->cnt[s] = 0; ks->causal[s] = 0;
-        for (int j = 0; j < cnt; j++) {
-            int e = r[j] - base;
-            if (r[j] >= base && (e / ks->B >= t->nblk || t->bt[e / ks->B] < 0)) { ks->cold[nc++] = e; ks->cnt[s]++; }
-        }
-    }
-    return 1;
-}
 
 /* The host's positions for each row of the step: row s reads ks->cold[ks->lo[s] + j],
  * j < ks->cnt[s]. Causal (sel NULL, or a row whose count is negative): [first, the
