@@ -8278,14 +8278,16 @@ class Engine:
         # the dispatcher never parses a tail for a request that did not ask for one.
         generated_logprobs = []
 
-        def _cancel():
+        refused = None     # the caller's APIError from on_accept: raised once the engine stopped
+
+        def _cancel(why=None):
             # #2290: the client left mid-turn. The admission (the slot) stays this
             # request's until the engine stops, so say so: without a line the server
             # looks healthy and idle while every later request queues behind it.
             nonlocal cancel_sent, cancel_at
             cancel_sent = True
             cancel_at = time.monotonic()
-            sys.stderr.write(f"[api] {request_id}: the client left while the engine was "
+            sys.stderr.write(f"[api] {request_id}: {why or 'the client left'} while the engine was "
                              f"{'generating' if produced else 'reading the prompt'}; "
                              "cancelling, the slot frees when the engine stops\n")
             self._write_frame(request_id, f"CANCEL {request_id}\n".encode(), "CANCEL")
@@ -8293,18 +8295,25 @@ class Engine:
         def _cancelled():
             sys.stderr.write(f"[api] {request_id}: the engine stopped "
                              f"{time.monotonic() - cancel_at:.1f} s after the cancel; the slot is free\n")
-            return ClientCancelled()
+            return refused or ClientCancelled()
 
         def _accept(info):
             # #597: commit exactly once, on the first of ACCEPT / DATA / DONE. A new engine sends
             # ACCEPT before any output, so on_accept fires before prefill and a preceding
             # CONTEXT_EXCEEDED never reaches here (it propagates as a 400 with nothing committed).
             # An older engine that never sends ACCEPT still commits on its first DATA/DONE.
-            nonlocal accepted
+            # on_accept may turn the prompt down with an APIError (context compaction, by the
+            # engine's count): the turn is cancelled and the error raised when the engine stops,
+            # by #2290's rule, as nothing was committed.
+            nonlocal accepted, refused
             if not accepted:
                 accepted = True
                 if on_accept is not None:
-                    on_accept(info)
+                    try:
+                        on_accept(info)
+                    except APIError as error:
+                        refused = error
+                        _cancel("the prompt was turned down at its accept")
 
         while True:
             try:
@@ -10095,7 +10104,7 @@ class APIHandler(BaseHTTPRequestHandler):
 
     def generation(self, body, prompt, request_id, chat, tools=None, tool_choice=None,
                    enable_thinking=False, audio=None, image=None,
-                   add_generation_prompt=True, compaction=None):
+                   add_generation_prompt=True, compaction=None, fit=False):
         # COLI_DEBUG tees the engine transaction to stderr: 1 = decoded output stream only,
         # 2 = both sides (rendered prompt + output). render_chat already folds prior turns and
         # tool results into `prompt`, so level 2 is the full conversation the engine saw.
@@ -10112,6 +10121,29 @@ class APIHandler(BaseHTTPRequestHandler):
         # tools and tool_choice come from chat_completion() already processed/filtered
         if chat and tool_choice == "none":
             tools = None          # client forbade tools: never surface tool_calls
+
+        def fits(info=None):
+            """fit (context compaction): the engine's own count of the prompt, at its ACCEPT,
+            leaves the answer the room _context_pressure promises (up to a quarter of the
+            context), or the turn is refused as context_length_exceeded and the conversation
+            compacted. The pressure check before it estimates by characters, and a prompt of
+            code has more tokens a character than the chat's prose measured: it passed, and the
+            engine cut the answer to what was left of the context."""
+            used = (info or {}).get("prompt_tokens")
+            limit = getattr(self.server, "context_limit", None)
+            if not fit or used is None or not limit:
+                return
+            room = min(maximum, limit // 4)
+            if used + room <= limit:
+                return
+            print(f"[compact] the engine counts {used} prompt tokens: {limit - used} left for the answer, "
+                  f"less than {room}; compacting first", file=sys.stderr)
+            error = APIError(400, f"This model's maximum context length is {limit} tokens, however your "
+                             f"messages resulted in {used} tokens, which leaves less than {room} for the "
+                             f"answer.", "messages", "context_length_exceeded")
+            error.context = (used, limit)
+            raise error
+
         prefer_slot = None
         cache_key = None
         if cache_slot is None and self.server.kv_slots > 1:
@@ -10155,6 +10187,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
                     self.client_disconnected, grammar=grammar, stopped=generation_stopped,
                     **({"on_tool": sideband.feed} if sideband.enabled else {}),
+                    **({"on_accept": fits} if fit else {}),
                     **({"audio": audio} if audio else {}),
                     **({"image": image} if image is not None else {}),
                     **({"on_echo": prompt_echoes.append} if engine_k and echo else {}),
@@ -10322,6 +10355,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 nonlocal connected
                 if stream_started[0]:
                     return
+                fits(_accept_info)
                 stream_started[0] = True
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -10582,7 +10616,7 @@ class APIHandler(BaseHTTPRequestHandler):
                                     enable_thinking=enable_thinking,
                                     add_generation_prompt=add_generation_prompt,
                                     audio=b"".join(audio_clips) if audio_clips else None,
-                                    image=image, compaction=report)
+                                    image=image, compaction=report, fit=compact and attempt == 0)
                     return
                 except APIError as error:
                     context = getattr(error, "context", None)
