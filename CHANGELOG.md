@@ -115,6 +115,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### New
 
+- **DeepSeek V4 on Vulkan: a GGUF's experts on the block routes.** The expert batch kept V4 off the decode
+  kernel and the grouped GEMM, so a GGUF's experts went one at a time, three dispatches each. V4's activation
+  now runs in `chain_moe.comp` and the grouped block GEMMs, its route weights sit past the batch's x rows, and
+  the V4 pass rounds the hidden rows between gate+up and down on both routes. V4 Flash UD-IQ1_S on an RTX PRO
+  4000 with 62 GB, a 1000-token prompt and 300 tokens, four answers a serve, two serves a side alternated: the
+  tier's device time 120.1 -> 47.3-52.4 s, the prompt 19.5-19.8 -> 21.1-21.3 tok/s after the first answer, the
+  decode 6.32-6.40 -> 6.62-7.09; the CPU's experts bound it from there.
 - **MiMo-V2.6 on CUDA: every layer on the CUDA chain.** With the routed experts on the CUDA tier the
   CPU ran MiMo's attention and the dense matrices went to the card a call at a time, a prompt in blocks of
   64 rows. Every layer of a prompt chunk and of a decode step now runs on the card (`mimo_cuchain.h`, the

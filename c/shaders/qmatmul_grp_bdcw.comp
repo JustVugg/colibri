@@ -41,8 +41,21 @@ float situ_tanh(float v) { return abs(v) < 0.000244140625 ? v : tanh(v); }
 // the expert's scale outside its matrices (etab word 13: chain_moe.comp's entry words 19 and 20, Inkling-2's NVFP4
 // experts from a GGUF; 0 = none): gate's and up's products times it before the activation, down's after
 float grp_esc(uint eb) { uint v = etab[eb + 13u]; return v == 0u ? 1.0 : uintBitsToFloat(v); }
+float bf16r_glu(float v) {   // round to nearest even, as coli_bf16_round
+    uint b = floatBitsToUint(v);
+    if ((b & 0x7f800000u) != 0x7f800000u) b += 0x7fffu + ((b >> 16) & 1u);
+    return uintBitsToFloat(b & 0xffff0000u);
+}
+// act 2, DeepSeek V4's (qmatmul_gate_up_bd.comp's act_v4): gate and up to bf16, clamped, g * sigmoid(g) * u in the
+// CPU's stable form; the backend's batch then rounds the hidden rows (expert_act_v4.comp) before down
 float glu(float g, float u) {
     if (p.act == 1) return p.a * situ_tanh(g / p.a) * (1.0 / (1.0 + exp(-g))) * (p.b * situ_tanh(u / p.b));
+    if (p.act == 2) {
+        g = bf16r_glu(g); u = bf16r_glu(u);
+        if (p.limit > 0.0) { g = min(g, p.limit); u = max(-p.limit, min(u, p.limit)); }
+        float s = g >= 0.0 ? 1.0 / (1.0 + exp(-g)) : exp(g) / (1.0 + exp(g));
+        return g * s * u;
+    }
     if (p.limit > 0.0) { if (g > p.limit) g = p.limit; if (u > p.limit) u = p.limit; if (u < -p.limit) u = -p.limit; }
     return (g / (1.0 + exp(-g))) * u;
 }
