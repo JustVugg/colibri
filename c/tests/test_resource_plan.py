@@ -2754,18 +2754,24 @@ class VulkanPartialChainGlm53Test(unittest.TestCase):
                 self.assertEqual(fit["layers"], layers)
                 self.assertEqual(fit["fixed"] - vk_fit_pools(0), 4847872)
                 self.assertEqual((fit["n"], fit["tail"]), (6, True))
-        small = vk_chain_fit(self.info, "glm53", {"COLI_VULKAN": "1", "COLI_VK_CHAIN": "1", "GLM53_BITS": "4",
-                                                  "COLI_VK_CHAIN_ROWS": "7", "GLM53_MAXT": "300", "COLI_KV_PLAN": "0",
-                                                  "COLI_VK_KV16": "0"}, device)
-        self.assertEqual(small["fixed"] - vk_fit_pools(0), 155904)
-        self.assertEqual(small["layers"], want["4"][0])
-        # planned (COLI_KV_PLAN, the default): an MLA layer's mirror at the serve slot's context (GLM53_MAXT, 8192),
-        # its latent rows at most 32768, as glm53_chain.h's g53c_fit_plan counts it; every other byte the same
         from resource_plan import vk_buf_bytes
         kvl, ID, pool = 64, 32, 2
+        # a chunk of 7 rows: the index keys and gates for a window of two pools past them (g53c_icap,
+        # COLI_VK_IDX_WINDOW, on) instead of the mirror's 256 positions; COLI_VK_IDX_WINDOW=0 the 256
+        window = 2 * (vk_buf_bytes(256 * ID * 4) - vk_buf_bytes((2 * pool + 7) * ID * 4))
+        for on in ("1", "0"):
+            with self.subTest(chunk=7, window=on):
+                small = vk_chain_fit(self.info, "glm53", {"COLI_VULKAN": "1", "COLI_VK_CHAIN": "1", "GLM53_BITS": "4",
+                                                          "COLI_VK_CHAIN_ROWS": "7", "GLM53_MAXT": "300", "COLI_KV_PLAN": "0",
+                                                          "COLI_VK_KV16": "0", "COLI_VK_IDX_WINDOW": on}, device)
+                self.assertEqual(small["fixed"] - vk_fit_pools(0), 155904)
+                self.assertEqual(small["layers"], [x - window if i % 2 and on == "1" else x for i, x in enumerate(want["4"][0])])
+        # planned (COLI_KV_PLAN, the default): an MLA layer's mirror at the serve slot's context (GLM53_MAXT, 8192),
+        # its latent rows at most 32768, the index keys and gates at most two pools past the 8192 rows a step takes,
+        # as glm53_chain.h's g53c_fit_plan counts it; every other byte the same
 
         def mirror(ctx, lat=4):
-            return (vk_buf_bytes(min(ctx, 32768) * kvl * lat) + 2 * vk_buf_bytes(ctx * ID * 4) +
+            return (vk_buf_bytes(min(ctx, 32768) * kvl * lat) + 2 * vk_buf_bytes(min(ctx, 2 * pool + 8192) * ID * 4) +
                     vk_buf_bytes((ctx // pool + 1) * ID * 4))
         for maxt in (None, "300", "40000"):
             for kv16 in ("0", None):   # the latent in float32, then in float16 (COLI_VK_KV16, the default)
