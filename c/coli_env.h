@@ -732,6 +732,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"INK2_MTP_ORACLE",                  CE_BOOL  , CE_INKLING                                      , 0             , NULL},
     {"INK_DENSE_Q4",                     CE_STR   , CE_INKLING                                      , 0             , NULL},
     {"INK_FILL_ASYNC",                   CE_BOOL  , CE_INKLING                                      , 0             , NULL},
+    {"INK_GX_GROUP",                     CE_BOOL  , CE_INKLING                                      , 0             , NULL},
     {"INK_FILL_DELAY_US",                CE_INT   , CE_INKLING                                      , 0             , NULL},
     {"INK_FILL_DIRECT",                  CE_BOOL  , CE_INKLING                                      , 0             , NULL},
     {"INK_FILL_THREADS",                 CE_INT   , CE_INKLING                                      , 0             , NULL},

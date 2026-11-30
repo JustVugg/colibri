@@ -339,6 +339,83 @@ static void ink_gx_expert(const Model *m, int layer, const Slot *e, const float 
     if (ly->xdsc) { const float ds = ly->xdsc[e->eid]; for (int64_t d = 0; d < D; d++) hh[d] *= ds; }
 }
 
+/* A prompt round's GGUF experts by expert (INK_GX_GROUP, on): each slot's pairs in one call of n rows, so
+ * x is quantized once for them and each weight row read once, not once a pair (and three parallel regions an
+ * expert instead of three a pair). The outputs go into hb at their pair's place (t - base) for the caller to
+ * sum in pair order, as the per-pair loop does. Each row keeps its own bits where the type has an R16 form
+ * (NVFP4, Q8_0, the K-quants held so: gq_matmul_act runs gq_r16_rows for any number of rows); past
+ * GQ_EXACT_ROWS rows a type without one takes gq_matmul_act's prompt kernels, as every engine's prompt does.
+ * Inkling-2-Mini UD-Q4_K_XL on a Ryzen 7 8700GE: 45% of a prompt's time was gq_r16_nvfp4_rows a pair at a time. */
+static int ink_gx_group_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("INK_GX_GROUP"); on = !(e && *e == '0'); }
+    return on;
+}
+typedef struct { float *x, *g, *u, *h; Slot **gs; int *gi, *gp, *go, *gf; int64_t cap, rows; } InkGxScratch;
+static int ink_gx_scratch(InkGxScratch *sc, int64_t n, int64_t D, int64_t I) {
+    if (n <= sc->cap) return 1;
+    free(sc->x); free(sc->g); free(sc->u); free(sc->h); free(sc->gs); free(sc->gi); free(sc->gp); free(sc->go); free(sc->gf);
+    memset(sc, 0, sizeof *sc);
+    sc->x = malloc((size_t)(n * D) * sizeof(float)); sc->h = malloc((size_t)(n * D) * sizeof(float));
+    sc->g = malloc((size_t)(n * I) * sizeof(float)); sc->u = malloc((size_t)(n * I) * sizeof(float));
+    sc->gs = malloc((size_t)n * sizeof(Slot *)); sc->gi = malloc((size_t)n * sizeof(int)); sc->gp = malloc((size_t)n * sizeof(int));
+    sc->go = malloc((size_t)(n + 1) * sizeof(int)); sc->gf = malloc((size_t)(n + 1) * sizeof(int));
+    if (!sc->x || !sc->h || !sc->g || !sc->u || !sc->gs || !sc->gi || !sc->gp || !sc->go || !sc->gf) return 0;
+    sc->cap = n;
+    return 1;
+}
+static void ink_gx_round(const Model *m, int layer, Slot *const *use, int64_t base, int64_t end, int K, const float *x,
+                         float *hb, InkGxScratch *sc) {
+    const int64_t D = m->c.hidden, I = m->c.moe_inter;
+    const int n = (int)(end - base);
+    int ng = 0;
+    for (int t = 0; t < n; t++) {   /* the round's slots in the order the pairs name them */
+        Slot *e = use[t];
+        if (!e) { sc->gi[t] = -1; continue; }
+        int gj = -1;
+        for (int j = ng - 1; j >= 0 && gj < 0; j--) if (sc->gs[j] == e) gj = j;
+        if (gj < 0) { gj = ng++; sc->gs[gj] = e; sc->go[gj + 1] = 0; }
+        sc->gi[t] = gj; sc->go[gj + 1]++;
+    }
+    sc->go[0] = 0;
+    for (int j = 0; j < ng; j++) { sc->go[j + 1] += sc->go[j]; sc->gf[j] = sc->go[j]; }
+    for (int t = 0; t < n; t++) if (sc->gi[t] >= 0) sc->gp[sc->gf[sc->gi[t]]++] = t;
+    const int *t3 = m->gx_h + 3 * layer;
+    const Layer *ly = &m->L[layer];
+    for (int j = 0; j < ng; j++) {
+        const Slot *e = sc->gs[j];
+        const int *rows = sc->gp + sc->go[j], nr = sc->go[j + 1] - sc->go[j];
+        #pragma omp parallel for schedule(static) if (nr > 4)
+        for (int r = 0; r < nr; r++)
+            memcpy(sc->x + (int64_t)r * D, x + ((base + rows[r]) / K) * D, (size_t)D * sizeof(float));
+        ColiTensorView vg = { COLI_TENSOR_GGML, COLI_SCALE_NONE, e->p13, NULL, 0, 0, I, D, 1, (uint32_t)t3[0], NULL };
+        ColiTensorView vu = vg;
+        vu.data = e->p13 + I * gq_row_bytes(t3[0], D); vu.block_columns = (uint32_t)t3[1];
+        ColiTensorView vd = { COLI_TENSOR_GGML, COLI_SCALE_NONE, e->p2, NULL, 0, 0, D, I, 1, (uint32_t)t3[2], NULL };
+        if (coli_ggml_matmul2(sc->g, &vg, sc->u, &vu, sc->x, nr)) { fprintf(stderr, "layer %d: GGUF expert gate/up failed\n", layer); exit(1); }
+        /* the rows' activations over the threads (Inkling-2's softcapped SwiGLU: two tanhf and an expf an
+         * element, the CPU's time once the weights are read once an expert); each element's arithmetic its own */
+        #pragma omp parallel for schedule(static) if (nr > 1)
+        for (int r = 0; r < nr; r++) {
+            float *gr = sc->g + (int64_t)r * I, *ur = sc->u + (int64_t)r * I;
+            if (ly->xgsc) {
+                const float gsc = ly->xgsc[e->eid], usc = ly->xusc[e->eid];
+                for (int64_t k = 0; k < I; k++) { gr[k] *= gsc; ur[k] *= usc; }
+            }
+            ink_glu(&m->c, gr, ur, I);
+        }
+        if (coli_ggml_matmul(sc->h, &vd, sc->g, nr)) { fprintf(stderr, "layer %d: GGUF expert down failed\n", layer); exit(1); }
+        const float dsc = ly->xdsc ? ly->xdsc[e->eid] : 1.f;
+        #pragma omp parallel for schedule(static) if (nr > 4)
+        for (int r = 0; r < nr; r++) {
+            float *hr = hb + (int64_t)rows[r] * D;
+            const float *src = sc->h + (int64_t)r * D;
+            if (ly->xdsc) for (int64_t d = 0; d < D; d++) hr[d] = src[d] * dsc;
+            else memcpy(hr, src, (size_t)D * sizeof(float));
+        }
+    }
+}
+
 /* TOPP=p (0..1): top-p adattivo sui routed — tieni gli esperti fino al peso
  * cumulato p. 0 = spento (default): tutti i topk, calcolo invariato. */
 static float g_topp = 0.f;
@@ -3332,17 +3409,23 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out, c
     int  *fl    = malloc((size_t)S*K*sizeof(int));
     uint8_t *fresh = malloc((size_t)S*K);   /* the round's pairs whose expert is being read */
     int nfill = 0;
-    /* pass 1: routing + slot bookkeeping (serial) */
+    /* pass 1: routing (the tokens over the threads: a prompt's S x K x E choices were serial while the team
+     * waited; each token's arithmetic as before, its sigmoids computed once instead of once a pick) */
+    int64_t keff_sum = 0;
+    #pragma omp parallel for schedule(static) reduction(+:keff_sum) if (S > 1)
     for (int s = 0; s < S; s++) {
         float *lg = logits + (int64_t)s*ET;
         int *si = idx + (int64_t)s*K;
+        float chv[1024];   /* sigmoid(routed) + correction bias, a token's (past 1024 experts computed a pick at a time) */
+        float *ch = E <= 1024 ? chv : NULL;
+        if (ch) for (int e = 0; e < E; e++) ch[e] = sigmoidf(lg[e]) + l->rbias[e];
         /* selection: sigmoid(routed) + correction bias, top-K */
         for (int kk = 0; kk < K; kk++) {
             int best = -1; float bv = -1e30f;
             for (int e = 0; e < E; e++) {
                 int taken = 0; for (int j = 0; j < kk; j++) if (si[j]==e){taken=1;break;}
-                float ch = sigmoidf(lg[e]) + l->rbias[e];
-                if (!taken && ch > bv) { bv = ch; best = e; }
+                float che = ch ? ch[e] : sigmoidf(lg[e]) + l->rbias[e];
+                if (!taken && che > bv) { bv = che; best = e; }
             }
             /* SEC: all-NaN logits leave best at -1, and lg[-1] / eusage[-1] are
              * next. See rt_router_pick in route_trace.h. */
@@ -3365,7 +3448,6 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out, c
          * senza bias, quindi i pesi non sono garantiti decrescenti: si riordina la
          * coppia (peso, id) prima di tagliare, come fa colibri.c. */
         keff[s] = K;
-        m->ereq += K;
         if (g_topp > 0.f && g_topp < 1.f) {
             for (int a = 1; a < K; a++) { int ii = si[a]; float ww = w[a]; int b = a-1;
                 while (b >= 0 && w[b] < ww) { w[b+1] = w[b]; si[b+1] = si[b]; b--; }
@@ -3375,8 +3457,10 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out, c
             for (int kk = 0; kk < K; kk++) { cum += w[kk];
                 if (cum >= g_topp * tot) { keff[s] = kk+1; break; } }
         }
-        m->euse += keff[s];
+        keff_sum += keff[s];
     }
+    m->ereq += (int64_t)S * K;
+    m->euse += keff_sum;
     if (shw) for (int s = 0; s < S; s++) for (int j = 0; j < ns; j++) shw[(int64_t)j*S + s] = wgt[(int64_t)s*(K+ns) + K + j];
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
     if (XT(ready)()) {   /* the expert tier (Vulkan's or CUDA's) takes the layer from here (ink_vk_moe) */
@@ -3402,7 +3486,10 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out, c
     int cap = m->cache[layer].cap; if (cap < 1) cap = 1;
     int round_cap = slot_round_cap(m, layer);
     float *g = falloc(2*I), *u = g + I, *hh = falloc(D);
-    float *hb = m->xg64 ? falloc((int64_t)round_cap*D) : NULL;   /* the round's outputs, read ahead */
+    /* a prompt's GGUF experts by expert (ink_gx_round): the round's outputs in hb too */
+    static InkGxScratch gx_sc;
+    const int gx_grp = m->gx && S > 1 && ink_gx_group_on() && ink_gx_scratch(&gx_sc, round_cap, D, I);
+    float *hb = m->xg64 || gx_grp ? falloc((int64_t)round_cap*D) : NULL;   /* the round's outputs, read ahead */
     int q4 = m->xq && m->rb13*2 == D;   /* packed int4 vs int8 container */
     int shared_done = 0;                /* set when overlapped with the last GPU round */
     int64_t npair = (int64_t)S*K;
@@ -3582,6 +3669,22 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out, c
                 float *os = out + (int64_t)s*D;
                 const float wk = wgt[(int64_t)s*(K+ns) + kk], *hp = hb + (t - base)*D;
                 for (int d = 0; d < D; d++) os[d] += wk * hp[d];
+            }
+            m->t_expert += now_s() - te;
+            continue;
+        }
+        if (gx_grp) {   /* a prompt's GGUF experts by expert, then the sum: a token's pairs in their order, the tokens over the threads */
+            ink_gx_round(m, layer, use, base, end, K, x, hb, &gx_sc);
+            const int s0 = (int)(base / K), s1 = (int)((end - 1) / K);
+            #pragma omp parallel for schedule(static)
+            for (int s = s0; s <= s1; s++) {
+                float *os = out + (int64_t)s*D;
+                for (int kk = 0; kk < K; kk++) {
+                    const int64_t t = (int64_t)s*K + kk;
+                    if (t < base || t >= end || !use[t - base]) continue;
+                    const float wk = wgt[(int64_t)s*(K+ns) + kk], *hp = hb + (t - base)*D;
+                    for (int d = 0; d < D; d++) os[d] += wk * hp[d];
+                }
             }
             m->t_expert += now_s() - te;
             continue;
