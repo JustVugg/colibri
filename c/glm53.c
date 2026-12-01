@@ -4963,7 +4963,11 @@ static float *forward_prefill(GModel *m, GSession *s, const int *tokens, int n,
                               int (*halt)(void *), void *halt_arg) {
     const Cfg *c = &m->c;
     const char *setting = getenv("GLM53_PREFILL_CHUNK");
-    int chunk = setting ? atoi(setting) : 128;
+    /* 1024 rows on the CPU (a device chain's budget sets its own below): each chunk reads every layer's experts the RAM
+     * cache lacks again, and a chunk's experts take few rows each, each row its own GEMV below 16. GLM-5.3-Flash
+     * UD-IQ2_XXS on an i5-13500 with 62 GB, a 900-token prompt: 128 rows 4.7-4.8 tok/s and 888 expert reads a token,
+     * 512 5.8-6.0 and 371, 1024 6.5-6.6 and 233, the decode the same; the chunk's buffers about half a GB */
+    int chunk = setting ? atoi(setting) : 1024;
 #ifdef COLI_VULKAN
     /* the dense chain with a chunk from the budget: blocks of its chunk, so a long
      * prompt's MoE steps are big ones the tier can stream */

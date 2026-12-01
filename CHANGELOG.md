@@ -240,6 +240,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   instead of running the whole model on the CPU at a fraction of the speed. Default off.
 ### Changed
 
+- **GLM-5.3 on the CPU: a prompt in chunks of 1024 rows instead of 128.** Each chunk read every layer's experts
+  the RAM cache lacks again, and its experts took a few rows each, each row its own GEMV. GLM-5.3-Flash
+  UD-IQ2_XXS on an i5-13500 with 62 GB and no GPU, a 900-token prompt: 4.7-4.8 -> 6.5-6.6 tok/s, the expert
+  reads 888 -> 233 a token, the decode the same (512 rows: 5.8-6.0). A device chain keeps its budget's chunk;
+  `GLM53_PREFILL_CHUNK` sets it.
 - **CPU: Inkling's and qwen36's MoE prompts stop waiting on their own threads.** Inkling computed a
   prompt's every (token, expert) pair as its own GEMV, each expert's rows read once a pair: a round's pairs
   go by expert now, its activation, gather and sum and the routing over the threads, and a decode step's
