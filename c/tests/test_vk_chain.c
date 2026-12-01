@@ -413,6 +413,27 @@ static void test_ew_gate(void) {
 /* A diffusion step's attention (vkc_attn_full, Qwen-Image's DiT): S query rows, each over
  * all T key rows, token-major in one buffer (q, then k and v at their offsets), heads of
  * hd; S and T away from the shader's tiles of 64. */
+/* #2793: a scratch buffer grown (vkc_reserve) after the open frame has used it. Freeing the old one submits that
+ * frame; the caller goes on recording, so the frame must be open again: the op after it is recorded and run. */
+static void test_reserve_in_frame(void) {
+    int n = 512;
+    float *a = fvec(n, 2.f), *b = fvec(n, 2.f), *ref = malloc(n * sizeof *ref);
+    for (int i = 0; i < n; i++) ref[i] = a[i] + 2.f * b[i];
+    VkcBuf *ab = up(a, n), *bb = up(b, n), *s = NULL;
+    VkcEw p = {VKC_EW_ADD, n, n, 1, 0, 0, 0, 0, 0, 0, 0, 1.f};
+    int ok = vkc_reserve(&s, (size_t)n * 4, VKC_DEV) && vkc_begin();
+    ok = ok && vkc_ew(s, ab, bb, NULL, NULL, &p);                 /* the frame has used s */
+    int grown = ok && vkc_reserve(&s, (size_t)4 * n * 4, VKC_DEV);   /* frees it: the frame goes off */
+    int op1 = grown && vkc_ew(ab, ab, bb, NULL, NULL, &p);        /* the caller's next ops */
+    int op2 = op1 && vkc_ew(s, ab, bb, NULL, NULL, &p);
+    vkc_submit(1);
+    float *y = down(s, 0, n);
+    double err = relerr(y, ref, n, 1e-3);
+    CHECK(ok && grown && op1 && op2 && vkc_bytes(s) >= (size_t)4 * n * 4 && err < 1e-6,
+          "reserve in an open frame: ok %d grown %d ops %d %d, err %.2e", ok, grown, op1, op2, err);
+    free(y); vkc_free(ab); vkc_free(bb); vkc_free(s); free(a); free(b); free(ref);
+}
+
 static void test_attn_full_k(int S, int T, int H, int hd, int coop);
 static void test_attn_full(int S, int T, int H, int hd) { test_attn_full_k(S, T, H, hd, 0); }
 static void test_attn_full_k(int S, int T, int H, int hd, int coop) {
@@ -5135,6 +5156,7 @@ int main(int argc, char **argv) {
         printf("attn full coop done\n");
     } else printf("attn full coop: no matrix units here\n");
     test_ew_gate();
+    test_reserve_in_frame();
     test_vae_ops(5, 7, 3, 0, 0, 5); test_vae_ops(5, 7, 3, 1, 3, 4); test_vae_ops(4, 4, 16, 1, 0, 8);
     printf("vae ops done\n");
     /* few experts: one subgroup takes a row where E fits four subgroups' lanes (last: their

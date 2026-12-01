@@ -369,8 +369,14 @@ void vkc_free(VkcBuf *b) {   /* on the device that made it, whichever is current
 int vkc_reserve(VkcBuf **b, size_t bytes, int kind) {
     if (*b && (*b)->bytes >= bytes && (*b)->kind == kind) return 1;
     size_t want = bytes;
+    /* Freeing a buffer the open frame has used submits that frame and waits for it (vkc_free_here). The caller is
+     * in the middle of recording and goes on with its next op, so the frame is opened again: without it every
+     * record after this returned 0 with the device alive and nothing refused, and the chain stopped (#2793: a
+     * prompt chunk whose expert step needs bigger scratch at a later layer than the frame's first). */
+    const int was_open = KC.cur >= 0;
     if (*b) { want = (*b)->bytes + (*b)->bytes / 2; if (want < bytes) want = bytes; vkc_free(*b); }
     *b = vkc_buf(want, kind);
+    if (was_open && KC.cur < 0 && !KC.lost && !vkc_begin()) return 0;
     return *b != NULL;
 }
 void *vkc_ptr(const VkcBuf *b) { return b ? b->ptr : NULL; }
