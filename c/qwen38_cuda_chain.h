@@ -2280,14 +2280,22 @@ static CcBuf *q38cc_dm_tab(Q38CChain *ch, int n) {
 }
 /* layer i has slots the host computes in a step of n rows */
 static int q38cc_dm_hosted(Q38CChain *ch, int i, int n) { return q38cc_pc_step(ch, n) ? ch->dm_partd[i] : ch->dm_part[i]; }
+struct Q38CCSrv;
+static void q38cc_srv_post(struct Q38CCSrv *sv, int layer, int n, unsigned v, int tg, int td, const int *ids, const float *w,
+                           const uint8_t *res, int skip);
+static void q38cc_hs_post(Q38CChain *ch, Model *m, int i, int n, unsigned v);
 /* a step's layer i up to its routes: the router, the routes (and their copy down), the host's
- * word where the host has slots (*v), the shared expert */
-static int q38cc_dm_route(Q38CChain *ch, Model *m, Layer *l, int i, int n, unsigned *v) {
+ * word where the host has slots (*v), the shared expert. posted (a decode step's, q38cc_dm_layer):
+ * the host's share handed over right after the signal, before any later call of this recording,
+ * to the pool's server (*posted 1) or to the host-share thread (hs, *posted 2); 0: the caller
+ * serves *v */
+static int q38cc_dm_route(Q38CChain *ch, Model *m, Layer *l, int i, int n, unsigned *v, struct Q38CCSrv *sv, int hs, int *posted) {
     Cfg *c = &m->c; int H = c->hidden, E = c->experts, K = c->topk, io = i * ch->rows * K;
     CcRoute rp = {n, E, K, 0, 0, E, 0, 0, io, K, io, K, 1, 1, c->norm_topk ? 1 : 0, 1.f, 1.f, 0.f};
     int ok = cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n) && cc_route(ch->lg, NULL, ch->dm_ids, ch->dm_w, &rp) &&
              cc_copy(ch->dm_idsd, io, ch->dm_ids, io, (size_t)n * K) && cc_copy(ch->dm_wd, io, ch->dm_w, io, (size_t)n * K);
     *v = 0;
+    if (posted) *posted = 0;
     if (ok && q38cc_dm_hosted(ch, i, n)) {
         if (q38la_on() && ch->la_idsd && n <= Q38CC_DM_ROWS && i + 1 < c->layers) {   /* the next layer's routes, read with the word */
             CcRoute lp = {n, E, K, 0, 0, E, 0, 0, 0, K, 0, K, 1, 1, c->norm_topk ? 1 : 0, 1.f, 1.f, 0.f};
@@ -2295,6 +2303,12 @@ static int q38cc_dm_route(Q38CChain *ch, Model *m, Layer *l, int i, int n, unsig
                  cc_copy(ch->la_idsd, (size_t)(i + 1) * ch->rows * K, ch->la_ids, 0, (size_t)n * K);
         }
         *v = ++ch->dm_seq; ok = ok && cc_copy(ch->mixd, 0, ch->mixed, 0, (size_t)n * H) && cc_signal(ch->dm_dfl, 0, *v);
+        int fg, fd;
+        if (ok && posted && sv && qt_chain_layer_format(i, &fg, &fd) && fg >= 100 && fd >= 100) {   /* the server's from here */
+            q38cc_srv_post(sv, i, n, *v, fg - 100, fd - 100, (const int *)cc_ptr(ch->dm_idsd) + io, (const float *)cc_ptr(ch->dm_wd) + io,
+                           ch->dm_res + (size_t)i * E, q38cc_dm_skips(ch, n, 0));
+            *posted = 1;
+        } else if (ok && posted && hs) { q38cc_hs_post(ch, m, i, n, *v); *posted = 2; }
     }
     return ok && q38cc_shared(ch, m, l, i, n);
 }
@@ -2311,7 +2325,7 @@ static int q38cc_dm_card(Q38CChain *ch, Model *m, int i, int n) {
 }
 /* layer i up to the device's own experts: q38cc_dm_route, then q38cc_dm_card */
 static int q38cc_dm_layer_a(Q38CChain *ch, Model *m, Layer *l, int i, int n, unsigned *v) {
-    return q38cc_dm_route(ch, m, l, i, n, v) && q38cc_dm_card(ch, m, i, n);
+    return q38cc_dm_route(ch, m, l, i, n, v, NULL, 0, NULL) && q38cc_dm_card(ch, m, i, n);
 }
 /* the rest: the host's word where it has slots, the sum of the slots into dm_y; hid as a
  * q38cc_dm_card of lay_S rows left it, these n rows its rows lay_s0.. (0, 0: this step's) */
@@ -2328,8 +2342,13 @@ static int q38cc_dm_sum(Q38CChain *ch, Model *m, int i, int n, unsigned v, CcBuf
     return ok;
 }
 static int q38cc_dm_layer_b(Q38CChain *ch, Model *m, int i, int n, unsigned v) { return q38cc_dm_sum(ch, m, i, n, v, ch->dm_hid, 0, 0); }
-static int q38cc_dm_layer(Q38CChain *ch, Model *m, Layer *l, int i, int n, unsigned *v) {
-    return q38cc_dm_layer_a(ch, m, l, i, n, v) && q38cc_dm_layer_b(ch, m, i, n, *v);
+/* a decode step's layer i whole (q38cc_dm_step): the host's share handed over at the signal where
+ * sv or hs take it (*v then 0), the device's wait for its word the same either way */
+static int q38cc_dm_layer(Q38CChain *ch, Model *m, Layer *l, int i, int n, unsigned *v, struct Q38CCSrv *sv, int hs, int *posted) {
+    unsigned vw = 0;   /* the word the device waits for */
+    const int ok = q38cc_dm_route(ch, m, l, i, n, &vw, sv, hs, posted) && q38cc_dm_card(ch, m, i, n) && q38cc_dm_layer_b(ch, m, i, n, vw);
+    *v = *posted ? 0 : vw;
+    return ok;
 }
 /* np pooled slots on the CPU, their rows where the pool holds them (g[p]: gate, up and down at
  * 0, Q38CC_PAD(gate bytes), twice that), x[p] each slot's input row: gate and up, SwiGLU, down
@@ -2811,12 +2830,13 @@ static int q38cc_ms_card(Q38CChain *ch, Model *m, int i, int n) {
     return cc_fetch_wait() && cc_copy_regions(ch->ms_tab, ch->ms_img, &r, 1) &&
            cc_moe(ch->ms_tab, ch->mixed, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->ms_y, NULL, &mp) && cc_fetch_done();
 }
+static int g_q38cc_hs_abort;   /* the host-share thread's jobs given up (q38cc_hs_join) */
 static int q38cc_dm_serve(Q38CChain *ch, Model *m, int i, int n, unsigned v) {
     Cfg *c = &m->c; int H = c->hidden, E = c->experts, K = c->topk;
     volatile unsigned *dw = (volatile unsigned *)cc_ptr(ch->dm_dfl);
     double t0 = now_s();
     for (unsigned long spin = 0; *dw < v; spin++)
-        if ((spin & 0xFFFFu) == 0 && (cc_lost() || now_s() - t0 > 60.0)) {
+        if ((spin & 0xFFFFu) == 0 && (cc_lost() || __atomic_load_n(&g_q38cc_hs_abort, __ATOMIC_ACQUIRE) || now_s() - t0 > 60.0)) {
             fprintf(stderr, "[chain] qwen38: the device did not reach layer %d's routes in 60 s\n", i);
             return 0;
         }
@@ -3228,6 +3248,117 @@ static int q38cc_srv_close(Q38CCSrv *sv, int ok, unsigned vmax) {
         }
     Q38CC_ST(&sv->open, 0);
     return !Q38CC_LD(&sv->err);
+}
+/* ---- the host-share thread: a decode step's hybrid layers' host shares off the recording thread ----
+ * A decode step's hybrid layer has the device wait (cc_wait_host) for the host's word, which the host
+ * writes once it has computed the slots the card lacks (q38cc_dm_serve). The recording thread served
+ * that share only once it had recorded the layer after, so every CUDA runtime call of that layer
+ * stood between the device's wait and the word. A call that waits for the stream parked in that wait
+ * (a launch past the driver's queue, a synchronization, a free, or a driver call that waits for the
+ * context's lock while another program uses the card under WDDM) then waited for a device that
+ * waited for it: at COLI_CUDA_HOST_WAIT_S (30 s) the device went on without the host's rows, the
+ * chain was lost on a card that was fine and the CPU computed from there. Now q38cc_dm_route hands
+ * each share, in order, to one thread of its own right after the layer's signal, before any later
+ * call of the recording (the pool's server takes its jobs at the same point); nothing of a decode
+ * step is served on the recording thread while it is on. The share's work is the same function;
+ * it makes no chain op but reading its buffers, the recording thread makes no expert call while a
+ * job runs, and the tier's notes take the tier's own lock. The recording thread joins the thread
+ * before the frame's results (q38cc_hs_join), and a lost frame gives the jobs up and lets the device
+ * go (q38cc_hs_lost). COLI_CUDA_CHAIN_HOST_THREAD=0: the recording thread serves each share once it
+ * has recorded the layer after, as before. */
+typedef struct {
+    Q38CChain *ch[Q38CC_SRV_RING]; Model *m[Q38CC_SRV_RING];
+    int li[Q38CC_SRV_RING], ln[Q38CC_SRV_RING]; unsigned lv[Q38CC_SRV_RING];
+    unsigned posted, done; int err;
+    pthread_mutex_t mx; pthread_cond_t cv; pthread_t th;
+} Q38CCHs;
+static Q38CCHs g_q38cc_hs;
+static int g_q38cc_hs_state;   /* 0 not tried, 1 running, -1 off */
+static void *q38cc_hs_main(void *arg) {
+    Q38CCHs *h = (Q38CCHs *)arg;
+    for (;;) {
+        const unsigned d = Q38CC_LD(&h->done);
+        for (unsigned long spin = 0; Q38CC_LD(&h->posted) == d; spin++) {
+            if (spin < (1u << 18)) { q38cc_relax(); continue; }   /* a decode step's next layer comes within microseconds */
+            pthread_mutex_lock(&h->mx);
+            while (Q38CC_LD(&h->posted) == d) pthread_cond_wait(&h->cv, &h->mx);
+            pthread_mutex_unlock(&h->mx);
+            break;
+        }
+        const unsigned k = d % Q38CC_SRV_RING;
+        Q38CChain *ch = h->ch[k];
+        const int ok = !Q38CC_LD(&h->err) && !Q38CC_LD(&g_q38cc_hs_abort) && q38cc_dm_serve(ch, h->m[k], h->li[k], h->ln[k], h->lv[k]);
+        if (!ok) {   /* the device is not left waiting for this word: the chain is lost at the join */
+            Q38CC_ST(&h->err, 1);
+            __sync_synchronize(); ((volatile unsigned *)cc_ptr(ch->dm_hfl))[0] = h->lv[k]; __sync_synchronize();
+        }
+        Q38CC_ST(&h->done, d + 1);
+    }
+    return NULL;
+}
+/* a step of n rows hands its shares to the thread (started on the first, COLI_CUDA_CHAIN_HOST_THREAD read once) */
+static int q38cc_hs_on(Q38CChain *ch, int n) {
+    if (n > Q38CC_DM_ROWS || !ch->dm_on) return 0;
+    if (g_q38cc_hs_state == 0) {
+        const char *e = getenv("COLI_CUDA_CHAIN_HOST_THREAD");
+        g_q38cc_hs_state = -1;
+        if (!(e && *e == '0')) {
+            pthread_mutex_init(&g_q38cc_hs.mx, NULL); pthread_cond_init(&g_q38cc_hs.cv, NULL);
+            if (!pthread_create(&g_q38cc_hs.th, NULL, q38cc_hs_main, &g_q38cc_hs)) { pthread_detach(g_q38cc_hs.th); g_q38cc_hs_state = 1; }
+        }
+        fprintf(stderr, "[chain] qwen38: a decode step's host shares on %s (COLI_CUDA_CHAIN_HOST_THREAD=0: the recording thread's)\n",
+                g_q38cc_hs_state > 0 ? "a thread of their own" : "the recording thread");
+    }
+    return g_q38cc_hs_state > 0;
+}
+static void q38cc_hs_post(Q38CChain *ch, Model *m, int i, int n, unsigned v) {
+    Q38CCHs *h = &g_q38cc_hs;
+    const unsigned p = h->posted;
+    while (p - Q38CC_LD(&h->done) >= Q38CC_SRV_RING) q38cc_relax();   /* a forward posts at most its layers */
+    const unsigned k = p % Q38CC_SRV_RING;
+    h->ch[k] = ch; h->m[k] = m; h->li[k] = i; h->ln[k] = n; h->lv[k] = v;
+    Q38CC_ST(&h->posted, p + 1);
+    pthread_mutex_lock(&h->mx); pthread_cond_signal(&h->cv); pthread_mutex_unlock(&h->mx);
+}
+/* every posted share done; fail: give the rest up (their words written, the device let go). 0: a
+ * share failed, the chain is lost */
+static int q38cc_hs_join(int fail) {
+    Q38CCHs *h = &g_q38cc_hs;
+    if (g_q38cc_hs_state <= 0) return 1;
+    if (fail) Q38CC_ST(&g_q38cc_hs_abort, 1);
+    const unsigned p = Q38CC_LD(&h->posted);
+    const long long t0 = q38cc_ns();
+    for (unsigned long spin = 0; Q38CC_LD(&h->done) != p; spin++) {
+        q38cc_relax();
+        if ((spin & 0xFFFFu) == 0 && q38cc_ns() - t0 > 90000000000LL) {
+            fprintf(stderr, "[chain] qwen38: the host-share thread did not end its jobs in 90 s\n");
+            Q38CC_ST(&g_q38cc_hs_abort, 1);
+            return 0;   /* the thread keeps its jobs: the chain is lost and this thread posts no more */
+        }
+    }
+    const int ok = !Q38CC_LD(&h->err);
+    Q38CC_ST(&h->err, 0); Q38CC_ST(&g_q38cc_hs_abort, 0);
+    return ok;
+}
+/* a lost frame (q38cc_forward's lost path, before its cc_finish): jobs still out given up, and the
+ * device let go past every word the frame recorded */
+static void q38cc_hs_lost(Q38CChain *ch) {
+    if (g_q38cc_hs_state > 0 && Q38CC_LD(&g_q38cc_hs.done) != Q38CC_LD(&g_q38cc_hs.posted)) {
+        (void)q38cc_hs_join(1);
+        __sync_synchronize(); ((volatile unsigned *)cc_ptr(ch->dm_hfl))[0] = ch->dm_seq; __sync_synchronize();
+    }
+}
+/* a framed layer i of a step of n rows (q38cc_forward): q38cc_dm_layer, its share handed over at the
+ * signal where sv or hs take it (*hs_used: the thread has one); else the hybrid layer before's share
+ * (*pend_i, *pend_v) served now, this layer recorded, and this layer's left for the next */
+static int q38cc_dm_step(Q38CChain *ch, Model *m, Layer *l, int i, int n, Q38CCSrv *sv, int hs, int *pend_i, unsigned *pend_v,
+                         int *hs_used) {
+    unsigned v = 0; int posted = 0;
+    int ok = q38cc_dm_layer(ch, m, l, i, n, &v, sv, hs, &posted);
+    if (posted == 2) *hs_used = 1;
+    if (ok && *pend_v) ok = q38cc_dm_serve(ch, m, *pend_i, n, *pend_v);
+    *pend_i = i; *pend_v = v;
+    return ok;
 }
 /* the chain's side of the server: an expert's place in the pool, the forwards that take it, the books */
 static const uint8_t *q38cc_srv_where(void *ctx, int k) {
@@ -3878,7 +4009,7 @@ static int q38cc_lane_a(Q38CChain *ch, Model *m, int i, int n, int c0, int pb, i
     ok = ok && q38cc_gr_apply(ch, m, ch->inj_a, n);
     ok = ok && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m);
     ch->dm_ran[i] = 1;
-    return ok && q38cc_dm_route(ch, m, l, i, n, v);
+    return ok && q38cc_dm_route(ch, m, l, i, n, v, NULL, 0, NULL);
 }
 /* both lanes' slots of layer i on the device in one call (lane A's buffers in): lane B's rows,
  * routes and weights after lane A's in A's buffers, the experts' weights read once for the chunk */
@@ -4689,6 +4820,8 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         if (dm && q38cc_dm_tab(ch, n) == ch->dm_tabb && !q38cc_stage_from(ch, m, 0)) goto lost;   /* the first staged layer's copy */
         int ok = 1, pending = 0, pend_i = -1;   /* pend_i: the hybrid layer the host serves after recording the next */
         unsigned pend_v = 0;
+        const int hs = dm && q38cc_hs_on(ch, n);   /* a decode step's host shares on their own thread (q38cc_hs_post) */
+        int hs_used = 0;
         CcBuf *routed = ch->routed;              /* where the layer before left its routed sum */
         for (int i = 0; i < L && ok; i++) {
             Layer *l = &m->L[i];
@@ -4719,16 +4852,8 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
                     pend_i = -1; routed = ch->dm_y; pending = 1;
                     continue;
                 }
-                ok = q38cc_dm_layer(ch, m, l, i, n, &v);
-                int fg, fd;
-                if (ok && v && sv && qt_chain_layer_format(i, &fg, &fd) && fg >= 100 && fd >= 100) {   /* the server's from here */
-                    const size_t io = (size_t)i * ch->rows * c->topk;
-                    q38cc_srv_post(sv, i, n, v, fg - 100, fd - 100, (const int *)cc_ptr(ch->dm_idsd) + io, (const float *)cc_ptr(ch->dm_wd) + io,
-                                   ch->dm_res + (size_t)i * E, q38cc_dm_skips(ch, n, 0));
-                    v = 0;
-                }
-                if (ok && pend_v) ok = q38cc_dm_serve(ch, m, pend_i, n, pend_v);
-                pend_i = i; pend_v = v; routed = ch->dm_y; pending = 1;
+                ok = q38cc_dm_step(ch, m, l, i, n, sv, hs, &pend_i, &pend_v, &hs_used);   /* the share handed over at the signal */
+                routed = ch->dm_y; pending = 1;
                 continue;
             }
             ok = ok && cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n) &&
@@ -4767,6 +4892,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
          * the experts the chain promotes, which land on their own (q38cc_promote_settle); a prompt
          * chunk's, everything (its stagings) */
         ok = ok && (n > Q38CC_DM_ROWS ? cc_finish() : cc_submit(1));
+        if (hs_used) ok = q38cc_hs_join(!ok) && ok;   /* the host-share thread's jobs, joined either way */
         if (ch->la) q38la_idle(ch->la);
         if (sv) { ok = q38cc_srv_close(sv, ok, ch->dm_seq) && ok; q38cc_srv_books(ch); sv = NULL; }
         m->timers.seconds[Q38_TM_DENSE_MATMUL] += now_s() - t0; ch->wait_ms += (now_s() - t0) * 1e3;
@@ -4798,6 +4924,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
 lost:   /* a frame failed: the device is gone (or would not take a command); the CPU takes over */
     q38cc_pd_end(ch, S, pd, 0);
     if (sv) { q38cc_srv_close(sv, 0, ch->dm_seq); q38cc_srv_books(ch); }
+    q38cc_hs_lost(ch);   /* the host-share thread's jobs given up, the device let go */
     if (!cc_lost()) cc_finish();
     q38cc_dm_end(ch);
     if (mx) {   /* a multiplexed step: every place's conversation rebuilt on the CPU, the Model holding none */
