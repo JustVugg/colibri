@@ -115,6 +115,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### New
 
+- **DeepSeek V4 Flash on CUDA: every layer on the CUDA chain.** With the dense matrices on the card the
+  CPU still ran everything between them, a host round trip a matrix: the hyper-connections, the
+  compressors, the indexer and the sparse attention, 49 of a decode step's 170 ms. A prompt chunk's and a
+  decode step's layers now run on the card (`deepseek_v4_cuchain.h`, the Vulkan chain's layout op for op),
+  the host running the routed experts only, with V4's roundings where the CPU makes them (`cc_ds_round` and
+  `cc_ds_swiglu`, bit for bit against the engine's C). UD-IQ1_S on an RTX PRO 4000 with 62 GB, a 1000-token
+  prompt and 300 tokens, four answers a serve, two serves a side alternated: the prompt 20.3-21.0 ->
+  32.6-32.7 tok/s the first time and 27.4-28.0 -> 54.6-59.2 after, the decode 5.08-5.15 -> 7.16-7.23 the first
+  answer and 7.04-7.05 -> 9.35-9.89 the fourth. The chain's matrices and the head then go up in one block before
+  the tier sizes itself (uploaded at their first use they took 1 GiB more than their bytes, and the head stayed on
+  the CPU): the fourth answer's decode 8.99-10.01 -> 11.13-11.32 tok/s in a second pair of serves.
+  `COLI_CUDA_V4_CHAIN=0`: the CPU between the matrices.
+- **Kimi K3 on Vulkan: the planned MLA mirror leaves a prompt step its room.** As GLM-5.3's (#3202): the
+  mirror planned for the whole context went up after the tier had filled the card and took the room a
+  prompt chunk is sized from, the DSA layers' index keys after it uncounted. The plan now leaves them, a
+  step of 256 rows, the tier's staging room and a margin, the tier giving back what the free memory lacks.
 - **Vulkan: partial host pool promotions (GLM-5.3, DeepSeek V4.1).** Where the host pool does not hold
   every expert the card leaves, `COLI_VK_TIER_PROMOTE_PARTIAL` was the CUDA tier's only: Vulkan's tensor copy
   went one way. Where uploads are staged (a card without Resizable BAR), the copy engine now copies a

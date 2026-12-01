@@ -5639,5 +5639,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_hadamard,
     cc_attn_full,
     cc_vae,
+    cc_ds_round, cc_ds_swiglu,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
