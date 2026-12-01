@@ -7,6 +7,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **CUDA: Inkling's and Kimi K3's kernels wait for the kernel before them.** On a card of sm_90 or
+  later (H100, RTX 50 series, RTX PRO Blackwell) the chain starts each kernel as a programmatic dependent
+  launch: it is set up while the kernel before it ends, and its first statement waits for that kernel's
+  writes. The 14 kernels of Inkling and Inkling-2 and Kimi K3's two had no such wait, so they could start
+  reading their input before the kernel ahead had finished writing it (no wrong answer was seen). They wait
+  now, and `test_cuda_pdl_wait.py` covers their files. KairaCode found it for Inkling in #3177.
 - **Vulkan: GLM-5.3's and DeepSeek V4's prompts keep their chunk beside the KV planned for the whole
   context.** Planned at the first request (`COLI_KV_PLAN`), GLM-5.3's float16 MLA mirror for 131072
   positions took the free memory a prompt chunk is sized from: on an RTX PRO 4000 with 62 GB, GLM-5.3 Flash

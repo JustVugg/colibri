@@ -10,6 +10,7 @@
  *   situ: y[y_off + i] = b1*tanh(g/b1)*sigmoid(g)*b2*tanh(u/b2), the CPU's situf_ in its order. */
 
 __global__ static void ccg_ares_mix_k(const float *x, const float *blk, const float *prm, float *y, CcAres p) {
+    COLI_PDL_WAIT();
     const int s = (int)(blockIdx.x + blockIdx.y * gridDim.x), tid = (int)threadIdx.x;
     if (s >= p.S) return;   /* uniform over the block */
     __shared__ double rms[256], rdt[256];
@@ -45,6 +46,7 @@ __global__ static void ccg_ares_mix_k(const float *x, const float *blk, const fl
     }
 }
 __global__ static void ccg_situ_k(const float *g, const float *u, float *y, CcSitu p) {
+    COLI_PDL_WAIT();
     const long i = (long)(blockIdx.x + blockIdx.y * gridDim.x) * 256 + threadIdx.x;
     if (i >= p.n) return;
     const float gv = g[p.g_off + i], uv = u[p.u_off + i];
