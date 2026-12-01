@@ -175,6 +175,34 @@ DeepSeek V4 Flash UD-IQ1_S (82.5 GB) on an RTX PRO 4000 (24 GB, PCIe 4.0 x8) wit
 
 The same models on the CPU, Vulkan and CUDA, one machine and one build: [gpu-parity.md](gpu-parity.md).
 
+### DeepSeek V4 with a GGUF on CUDA: every layer on the CUDA chain (`deepseek_v4_cuchain.h`)
+
+With the dense matrices on the card the CPU still ran everything between them, a host round trip a matrix: the hyper-connections, the compressors, the indexer, the sparse attention. On DeepSeek V4 Flash UD-IQ1_S that was 49 of a decode step's 170 ms (`DSV4_DECODE_PROF`). A forward of a prompt chunk or of a decode step now runs every layer on the card, the Vulkan chain's layout (`deepseek_v4_chain.h`) op for op on `cuda_chain.cu`'s ops and their DeepSeek twins (`cuda_dsv4c.cuh`):
+
+- **A layer:** frame A1 (the FFN branch of the layer before written back, the attention site's split, collapse and norm, the attention with the compressor, the indexer's keys, queries, scores and top-k on a ratio-4 layer, the sparse attention with the sink, `wo_a` by its output groups and `wo_b`, the FFN site's split, collapse and norm, its rows down to the host), the host's routed experts (`coli_v4_moe_routed`: the router, the tier's batch and the CPU's share) while frame A2 runs the shared expert.
+- **The roundings:** V4 rounds to bf16 after nearly every step and an fp8 matrix's input to E4M3 per 128, the indexer's keys and queries through the Hadamard transform to E2M1: the chain rounds where the CPU does (`cc_ds_round`, `cc_ds_swiglu`, bit for bit against the engine's C in `tests/test_cuda_dsv4c.cu`). A 908-token prompt and 48 tokens gave the same greedy text as the CPU's path with every matrix on the card.
+- **The matrices:** `cu_dense.h`'s copies, the per-call path's own (`cud_tensor`); the loader's bf16 and f32 rows (unsloth's compressor and indexer matrices, the mHC mixes) as their ggml types. The block matrices and the head go up in one allocation before the tier sizes itself (`v4u_preload`, `cu_dense.h`'s arena): uploaded at their first use, after the tier had filled the card, they took about 1 GiB more than their bytes (898 allocations' rounding) and the head (UD-IQ1_S's Q4_K, 298 MB) found no room, the CPU reading it every token.
+- **The state:** the window ring, the compressed rows, the compressors' rings, the indexer's keys and ring go up as far as the card does not hold them and come back as the CPU would leave them; every host write lowers the card's watermarks. The compressed rows are planned at the served context up to 16384 positions (the tier leaves them and a chunk's scratch: 524 MiB at V4 Flash's), past it they grow with the conversation.
+- **Not here:** a forward past the attention's 3072 entries, a model whose matrices the card does not hold, `KV_SLOTS` above 1: the CPU runs those layers between the card's matrices, as before. `COLI_CUDA_V4_CHAIN=0`: never. `COLI_CUDA_V4_ROWS`: a prompt chunk's rows (256).
+
+The README's protocol on an RTX PRO 4000 (PCIe 4.0 x8), an i5-13500 and 62 GB of RAM, `coli serve` with `COLI_CUDA=1` (the tier's recipe `coli` sets for V4 Flash there: the engine's cache at its least, the partial promotions and the hybrid split), a 1000-token prompt and 300 tokens, four answers a serve, two serves a side alternated in each table:
+
+| | the CPU between the matrices | the CUDA chain, the head on the CPU |
+|---|---|---|
+| prompt, the first answer | 20.3-21.0 tok/s | 32.6-32.7 tok/s |
+| prompt, the later ones | 27.4-28.0 tok/s | 54.6-59.2 tok/s |
+| decode, the first answer | 5.08-5.15 tok/s | 7.16-7.23 tok/s |
+| decode, the fourth | 7.04-7.05 tok/s | 9.35-9.89 tok/s |
+
+| | the chain, the head on the CPU | the chain, the head and the matrices in one block |
+|---|---|---|
+| prompt, the first answer | 31.0-31.3 tok/s | 32.8-33.1 tok/s |
+| prompt, the later ones | 54.3-59.2 tok/s | 52.9-58.9 tok/s |
+| decode, the first answer | 7.10-7.22 tok/s | 7.53-7.60 tok/s |
+| decode, the fourth | 8.99-10.01 tok/s | 11.13-11.32 tok/s |
+
+The chain's room leaves the tier 2305 experts instead of 2392 (15.19 against 15.75 GiB), the head on the card.
+
 ### DeepSeek V4.1 with a GGUF on CUDA: a prompt on the CUDA chain (`deepseek_v41_cuchain.h`)
 
 On the CUDA tier the CPU ran a prompt's layers: the sparse attention, the hyper-connections and the router were three fifths of a 4104-token prompt of V4.1-Flash UD-IQ1_S (526 s on an RTX PRO 4000). A prompt of more than one chunk (`COLI_CUDA_V41_ROWS`, 256 rows) now runs on the card layer by layer, as the Vulkan chain's `v41c_prompt_lw`, with `cuda_chain.cu`'s ops and their DeepSeek twins (`cuda_dsv4c.cuh`):

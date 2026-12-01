@@ -274,6 +274,14 @@ typedef struct { int S, pos_base, ratio, IH, ID, width, q_off, q_row, w_off, w_r
 typedef struct { int S, pos_base, ratio, width, block, topb, sc_row, mask_row, mask_off; } CcDsCand;   /* the mask a byte an entry */
 typedef struct { int S, width, topk, sc_row, l_off, l_row, base, order; } CcDsTopk;
 typedef struct { int S, H, D, kv_off, kv_row, x_off, x_row, qw_off, kw_off; float eps; } CcDsEngram;
+/* DeepSeek V4's roundings and SwiGLU (cuda_dsv4c.cuh; vk_chain.h's vkc_dsv4_round and vkc_dsv4_swiglu, the
+ * same fields in the same order) */
+#define CC_DS_BF16     0
+#define CC_DS_E4M3     1
+#define CC_DS_E2M1     2
+#define CC_DS_HADAMARD 3
+typedef struct { int kind, nseg, per_row, len, block, flags, x_off, x_row, x_seg, y_off, y_row, y_seg; float hscale; } CcDsRound;
+typedef struct { int n, a_off, b_off, y_off; float lim; } CcDsSwiglu;
 /* GLM-5.3's (and Kimi K3's) linear attention (cuda_glm53c.cuh), the Vulkan chain's vkc_kda_conv
  * and vkc_kda_rec_flags with the same fields in the same order (vk_chain.h has their contract):
  * the short convolution's window and the recurrence's state on the device across calls; from
@@ -579,6 +587,9 @@ typedef struct ColiCudaChainOps {
     int  (*attn_full)(CcBuf *qkv, CcBuf *o, const CcAttnFull *p);
     /* Qwen-Image's VAE decoder's taps and DupUp3D shortcut (CcVae) */
     int  (*vae)(CcBuf *x, CcBuf *o, CcBuf *tab, const CcVae *p);
+    /* DeepSeek V4's roundings and its shared expert's SwiGLU (CcDsRound, CcDsSwiglu; cc_dsv4r_ready) */
+    int  (*ds_round)(CcBuf *x, CcBuf *y, const CcDsRound *p);
+    int  (*ds_swiglu)(CcBuf *a, CcBuf *b, CcBuf *y, const CcDsSwiglu *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -710,6 +721,12 @@ static inline int cc_ds_topk(CcBuf *sc, CcBuf *list, const CcDsTopk *p) { return
 static inline int cc_ds_engram(CcBuf *kv, CcBuf *prm, CcBuf *x, const CcDsEngram *p) {
     return cc_dsv4_ready() ? cc_ops()->ds_engram(kv, prm, x, p) : 0;
 }
+static inline int cc_dsv4r_ready(void) {   /* DeepSeek V4's roundings: a backend that has them */
+    const ColiCudaChainOps *t = cc_ops();
+    return cc_dsv4_ready() && t->size >= offsetof(ColiCudaChainOps, ds_swiglu) + sizeof t->ds_swiglu && t->ds_round && t->ds_swiglu;
+}
+static inline int cc_ds_round(CcBuf *x, CcBuf *y, const CcDsRound *p) { return cc_dsv4r_ready() ? cc_ops()->ds_round(x, y, p) : 0; }
+static inline int cc_ds_swiglu(CcBuf *a, CcBuf *b, CcBuf *y, const CcDsSwiglu *p) { return cc_dsv4r_ready() ? cc_ops()->ds_swiglu(a, b, y, p) : 0; }
 /* GLM-5.3's layer ops: the module has them */
 static inline int cc_glm53_ready(void) {
     const ColiCudaChainOps *t = cc_ops();

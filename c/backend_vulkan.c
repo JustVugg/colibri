@@ -2473,9 +2473,10 @@ static int pool_suballoc(VkWPool *P, size_t bytes, VkBuffer *buf, void **ptr, Vk
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = bytes ? bytes : 4, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
-    if (pool_staged(P)) { bi.usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT; up_sharing(&g_up[P->dev], &bi); }
-    /* the host pool's: the source of a copy to the device (coli_vk_tensor_copy), on the uploader's queue */
-    else if (P->host) { bi.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT; up_sharing(&g_up[P->dev], &bi); }
+    /* a staged pool's: filled by the uploader, and the source of a partial host pool's way down (coli_vk_tensor_copy) */
+    if (pool_staged(P)) { bi.usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT; up_sharing(&g_up[P->dev], &bi); }
+    /* the host pool's: the source of a copy to the device and the place of one from it (coli_vk_tensor_copy), on the uploader's queue */
+    else if (P->host) { bi.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT; up_sharing(&g_up[P->dev], &bi); }
     if (pool_bda(P)) bi.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 #ifdef VK_EXT_external_memory_host
     /* the host pool's buffers may land in an imported block (pool_import): declared at creation */
@@ -6610,7 +6611,39 @@ int coli_vk_tier_tensor_like(int dev, ColiVkTensor **t, const ColiVkTensor *src,
  * the device's copy engine (staged uploads; nothing to do with mapped memory), all n
  * before this returns: the bytes go over the bus once, none through the CPU. Any thread;
  * the n tensors on one device. 0 = the copy failed (the device is lost): free them. */
+/* coli_vk_tensor_copy the other way (vk_tier's partial host pool: a promotion's victim into the host pool
+ * place its newcomer left): src device 0's staged tensors, dst host pool tensors of their layout; the copy
+ * engine moves the rows and the scales, and they are the CPU's before this returns. Mapped memory has no
+ * way down here (coli_vk_tier_copies_down). */
+static int tensor_copy_down(ColiVkTensor *const *dst, ColiVkTensor *const *src, int n) {
+    VkUp *u = &g_up[0];
+    pthread_mutex_lock(&u->mx);
+    int ok = u->on;
+    for (int k = 0; k < n && ok; k++) {
+        const ColiVkTensor *s = src[k]; const ColiVkTensor *d = dst[k];
+        if (!s || !d || d->pool != &g_hpool || s->dev || !pool_staged(s->pool) || s->fmt != d->fmt || s->I != d->I ||
+            s->O != d->O || s->gs != d->gs || s->rowWords != d->rowWords || s->wbytes != d->wbytes) { ok = 0; break; }
+        size_t sb = scale_floats(s->fmt, s->I, s->O, s->gs) * sizeof(float);
+        if (!(ok = up_open(u))) break;
+        VkBufferCopy cw = {0, 0, s->wbytes}, cs = {0, 0, sb};
+        vkCmdCopyBuffer(u->cmd[u->cur], s->wbuf, d->wbuf, 1, &cw);
+        if (sb) vkCmdCopyBuffer(u->cmd[u->cur], s->sbuf, d->sbuf, 1, &cs);
+        u->bytes += s->wbytes + sb; u->copies += 1 + (sb != 0);
+        if (k == 0 && up_fault("down")) ok = up_fail(u, VK_ERROR_OUT_OF_DEVICE_MEMORY, "down");
+    }
+    if (ok && u->open) {   /* the copies' writes made visible to the host's reads (a fence alone does not) */
+        VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(u->cmd[u->cur], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    ok = up_finish(u, 0) && ok;
+    if (!ok) up_failed(0, "the tensors did not come down");
+    pthread_mutex_unlock(&u->mx);
+    return ok;
+}
+int coli_vk_tier_copies_down(void) { return G.ready && g_up[0].on && !G2.ready; }
 int coli_vk_tensor_copy(ColiVkTensor *const *dst, ColiVkTensor *const *src, int n) {
+    if (n > 0 && dst[0] && dst[0]->pool == &g_hpool) return tensor_copy_down(dst, src, n);
     int dev = -1;
     for (int k = 0; k < n; k++) if (dst[k] && pool_staged(dst[k]->pool)) dev = dst[k]->dev;
     if (dev < 0) return 1;
