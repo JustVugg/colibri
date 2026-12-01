@@ -233,6 +233,17 @@ static const char *kc_kind_name(int kind) { return kind == VKC_UP ? "host-writte
 #define VKC_BLOCK ((uint64_t)64 << 20)
 static int pool_grow(VkcPool *P, uint64_t need) {
     uint64_t cap = vka_block_size_for(&P->p, need);
+    if (P == &KC.pool[VKC_DEV]) {   /* do not ask the driver for more than its budget (#2975) */
+        double used = 0, bud = 0;
+        if (coli_vk_mem_budget_dev(g_kd, &used, &bud)) {
+            uint64_t free_b = bud > used ? (uint64_t)((bud - used) * 1e9) : 0;
+            if (cap > free_b) {
+                uint64_t min_cap = (need + 4095) & ~(uint64_t)4095;
+                if (min_cap > free_b) return 0;
+                cap = min_cap;
+            }
+        }
+    }
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = cap, .memoryTypeIndex = P->memtype};
 #ifdef VK_EXT_memory_priority
@@ -396,6 +407,11 @@ VkcBuf *vkc_buf_addr(size_t bytes, uint64_t *addr) {
     if (vkCreateBuffer(KC.dev, &bi, NULL, &b->buf) != VK_SUCCESS) { free(b); return NULL; }
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(KC.dev, b->buf, &req);
+    double used = 0, bud = 0;
+    if (coli_vk_mem_budget_dev(g_kd, &used, &bud)) {
+        uint64_t free_b = bud > used ? (uint64_t)((bud - used) * 1e9) : 0;
+        if (req.size > free_b) { vkDestroyBuffer(KC.dev, b->buf, NULL); free(b); return NULL; }
+    }
     VkMemoryAllocateFlagsInfo fl = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &fl,
