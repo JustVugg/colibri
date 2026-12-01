@@ -1014,10 +1014,6 @@ static void ink2c_report(Model *m) {
  * a lone step's do: the host's state stays the newest, and a step the chain does not take runs on the CPU's path
  * from it. A request without a place waits for one (inkling.c's serve_mux); a running conversation's place is never
  * handed over. */
-static int ink2c_places_on(Model *m) {
-    const Ink2Chain *ch = ink2c_of(m);
-    return g_vk_chain && ch && ch->ok && !ch->failed && ch->conv != NULL;
-}
 static size_t ink2c_conv_bytes(const Ink2Chain *ch, Model *m) {
     Cfg *c = &m->c; size_t b = ch->csd_n * sizeof(float);
     for (int i = 0; i < ch->NS; i++) b += 2 * (size_t)L_KV(c, i) * kv_ring_rows(c, i, m->max_t) * L_HD(c, i) * (ch->kvh ? 2 : sizeof(float));

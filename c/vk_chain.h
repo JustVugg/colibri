@@ -176,7 +176,6 @@ int  vkc_attn_block_rows(void);
  * unnormalized at o_off + s*o_row + h*vd and (m, l) at st_off + (s*H + h)*2. Blocked for
  * any S, its tiles at multiples of their size: a row's bits do not depend on the step
  * around it. No lists, sink or ring; 0 without the blocked pipeline. */
-int  vkc_attn_part(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, const VkcAttnW *p, int blk, int anchor, int st_off);
 /* The same over chunks of `ch` positions (a multiple of 16), nz of them, chunk z's part at
  * o_off + z*o_z + s*o_row + h*vd and (m, l) at st_off + z*st_z + (s*H + h)*2 (vkc_kvs_join
  * joins them): a decode row's positions over many workgroups. */
