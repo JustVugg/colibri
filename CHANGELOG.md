@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **Windows: a model's load no longer freezes the network card on some boards.** A big tensor (Inkling-2-Mini's
+  embeddings at 883 MiB, Qwen3.8's at 1.2 GiB) went to the disk in one `ReadFile` of up to 2 GiB. On an AMD
+  X670E board whose NVMe shares the chipset's PCIe switch with a Realtek 2.5GbE card, one read over 256 MiB
+  froze the card's receive ring until a restart. Each read now asks for 16 MiB at most, which on that board
+  read faster (5.1 GB/s against 4.3). From KairaCode's #3139 (#3177).
 - **CUDA: Inkling's and Kimi K3's kernels wait for the kernel before them.** On a card of sm_90 or
   later (H100, RTX 50 series, RTX PRO Blackwell) the chain starts each kernel as a programmatic dependent
   launch: it is set up while the kernel before it ends, and its first statement waits for that kernel's
