@@ -115,6 +115,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### New
 
+- **The chat draws the math in an answer.** Models write formulas as LaTeX (`$x^2$`, `\[...\]`), and the
+  chat showed them raw. The page now turns them into MathML, which the browser draws with its own math font,
+  with no library, font or file added. `$...$` and `\(...\)` are inline, `$$...$$`, `\[...\]` and a bare
+  `\begin{align}` (or equation, gather, multline) are display math, in the answer and the reasoning, also while
+  they stream. An inline `$` follows Pandoc's rule and pairs only with the next dollar, so "$5 and $10" and
+  `` `$HOME` `` stay text. Fractions, roots, scripts, sums and limits, Greek letters, `\mathbb` and the other
+  alphabets, accents, `\left`/`\right`, matrices, `cases` and `aligned` are covered; a command it does not know
+  shows its name in red, and a formula it cannot read stays as it was written. Each character goes through the
+  page's escaping, so a tag inside a formula is text. Asked for in #3196 (@GrahamIrwin).
 - **DeepSeek V4 on Vulkan: a GGUF's experts on the block routes.** The expert batch kept V4 off the decode
   kernel and the grouped GEMM, so a GGUF's experts went one at a time, three dispatches each. V4's activation
   now runs in `chain_moe.comp` and the grouped block GEMMs, its route weights sit past the batch's x rows, and
