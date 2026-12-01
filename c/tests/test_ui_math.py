@@ -28,6 +28,8 @@ ANSWER = "\n".join([
     r"| norm | $|x|$ |",
     "",
     r"Tags $\text{<img src=x onerror=alert(1)>}$ are text, and $\frac{1}{$ stays as written.",
+    "",
+    r"Bars $|x| - 1$, $\binom{n}{k} = {n \choose k}$ and a [link](https://example.com/$y$).",
 ])
 
 
@@ -107,10 +109,10 @@ class MathRenderTest(unittest.TestCase):
     def check_answer(self):
         p = self.page
         md = p.locator(".md").last
-        self.assertEqual(md.locator("math").count(), 5)
+        self.assertEqual(md.locator("math").count(), 7)
         self.assertEqual(md.locator(".mathblock math[display=block]").count(), 2)
         self.assertEqual(md.locator("math msup").first.text_content(), "x2")
-        self.assertEqual(md.locator("mfrac").count(), 1)
+        self.assertEqual(md.locator("mfrac").count(), 3)
         self.assertEqual(md.locator("mtable mtr").count(), 2)
         self.assertEqual(md.locator("table.mdtable math").count(), 1)
         self.assertEqual(md.locator("img").count(), 0)
@@ -121,6 +123,13 @@ class MathRenderTest(unittest.TestCase):
         self.assertIn(r"$\frac{1}{$ stays as written", text)
         self.assertEqual(md.locator("code").filter(has_text="$HOME").count(), 1)
         self.assertEqual(md.locator("annotation").first.text_content(), "x^2 + y^2 = r^2")
+        # the bars of |x| close before the minus, which stays a subtraction
+        bars = md.locator("math").nth(5)
+        self.assertEqual(bars.locator('mo[lspace="0"]').count(), 2)
+        self.assertEqual(bars.locator('mo[form="prefix"]').count(), 0)
+        self.assertEqual(md.locator('mfrac[linethickness="0"]').count(), 2)
+        # a formula in a link's address is part of the address
+        self.assertEqual(md.locator('a[href="https://example.com/$y$"]').filter(has_text="link").count(), 1)
 
     def test_math_streams_and_reopens(self):
         p = self.page

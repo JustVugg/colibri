@@ -1229,7 +1229,12 @@ function texMath(src){let i=0,depth=0,font='';const n=src.length,E=esc;
   const at=(h,k)=>({h,k:k||'ord'});
   const space=em=>at(`<mspace width="${em}em"></mspace>`,'sp');
   const mo=(c,attrs)=>`<mo${attrs||''}>${E(c)}</mo>`;
-  const opAtom=c=>at(mo(c,TX_FENCE.has(c)?' stretchy="false"':''),TX_RELCH.has(c)?'rel':TX_BINCH.has(c)?'bin':'([{⟨⌈⌊⟮'.includes(c)?'open':')]}⟩⌉⌋⟯'.includes(c)?'close':c===','||c===';'?'punct':'op');
+  // TeX's classes for what the browser would space as an operator: a bar opens or closes (list()
+  // counts them), dots are inner, ! and ? close, so -1 in "|x| - 1" and "n! - 1" is a subtraction
+  const tight=' lspace="0" rspace="0"';
+  const opAtom=c=>c==='|'||c==='‖'?at(mo(c,' stretchy="false"'+tight),'bar'+c)
+    :'…⋯⋮⋱'.includes(c)?at(mo(c,tight),'inner'):c==='!'||c==='?'?at(mo(c,tight),'close')
+    :at(mo(c,TX_FENCE.has(c)?' stretchy="false"':''),TX_RELCH.has(c)?'rel':TX_BINCH.has(c)?'bin':'([{⟨⌈⌊⟮'.includes(c)?'open':')]}⟩⌉⌋⟯'.includes(c)?'close':c===','||c===';'?'punct':'op');
   const letter=c=>{if(font==='rm')return `<mi mathvariant="normal">${E(c)}</mi>`;
     if(font){const s=texStyled(c,font);if(s!==c)return `<mi>${s}</mi>`;
       if(font==='bf'||font==='bfit'||font==='sfbf')return `<mi style="font-weight:bold">${E(c)}</mi>`}
@@ -1287,12 +1292,13 @@ function texMath(src){let i=0,depth=0,font='';const n=src.length,E=esc;
     return {h,k:a.k,fn:a.fn}}
 
   // one row of atoms, up to a closing brace, a cell, a line, \end, \right or \middle
-  function list(){if(++depth>60)bad();let out=[],num=null;
+  const FRAC={over:['',''],atop:['',''],choose:['(',')'],brace:['{','}'],brack:['[',']']};
+  function list(){if(++depth>60)bad();let out=[],num=null,how=null;const bars={};
     for(;;){ws();if(i>=n)break;const c=src[i];
       if(c==='}'||c==='&')break;
       if(c==='\\'){const k=peekName();
         if(k==='\\'||k==='cr'||k==='end'||k==='right'||k==='middle')break;
-        if(k==='over'){name();num=out;out=[];continue}
+        if(FRAC[k]&&!num){name();num=out;out=[];how=k;continue}
         if(k==='displaystyle'||k==='textstyle'||k==='scriptstyle'||k==='scriptscriptstyle'){name();const r=list();
           const a=k==='displaystyle'?'displaystyle="true" scriptlevel="0"':k==='textstyle'?'displaystyle="false" scriptlevel="0"':k==='scriptstyle'?'displaystyle="false" scriptlevel="1"':'displaystyle="false" scriptlevel="2"';
           out.push(at(`<mstyle ${a}>${row(r)}</mstyle>`));break}
@@ -1301,11 +1307,19 @@ function texMath(src){let i=0,depth=0,font='';const n=src.length,E=esc;
       if(a.fn){const prev=out[out.length-1];if(prev&&(prev.k==='ord'))out.push(space(.1667));
         out.push(a);ws();out.push(at(mo('\u2061',` lspace="0" rspace="${/^[([]|^\\left|^\\big/.test(src.slice(i,i+6))?0:.1667}em"`),'fa'));continue}
       // a sign after a relation, an operator, an opening fence or a comma: -2 in "= -2" is not a subtraction
+      // a bar | opens, the next one closes it: |x| - 1 and |-3|
+      if(a.k.startsWith('bar')){const b=a.k.slice(3);bars[b]=(bars[b]||0)+1;a.k=bars[b]%2?'open':'close'}
       const prev=out[out.length-1];
       if(a.k==='bin'&&prev&&/^(rel|bin|open|punct|op|fa)$/.test(prev.k)&&a.h.startsWith('<mo>'))a.h=a.h.replace('<mo>','<mo form="prefix">');
       out.push(a)}
     depth--;
-    if(num)return [at(`<mfrac>${row(num)}${row(out)}</mfrac>`)];
+    // dots take a thin space as TeX gives them, but next to a fence, a relation or a sign
+    // (whose own space is there) and after a comma
+    out.forEach((a,j)=>{if(a.k!=='inner'||!a.h.startsWith('<mo'+tight))return;
+      const side=(b,after)=>!b||/^(open|close|bin|rel|sp|fa)$/.test(b.k)||(!after&&b.k==='punct')?0:.1667;
+      a.h=a.h.replace(tight,` lspace="${side(out[j-1],false)}em" rspace="${side(out[j+1],true)}em"`)});
+    if(num){const f=FRAC[how],fr=`<mfrac${how==='over'?'':' linethickness="0"'}>${row(num)}${row(out)}</mfrac>`;
+      return [at(f[0]?`<mrow>${fence(f[0],'prefix')}${fr}${fence(f[1],'postfix')}</mrow>`:fr)]}
     return out}
 
   // rows of cells, up to \end or the end of the formula
@@ -1378,6 +1392,8 @@ function texMath(src){let i=0,depth=0,font='';const n=src.length,E=esc;
     if(TX.ord[k]!==undefined)return at(`<mi mathvariant="normal">${E(TX.ord[k])}</mi>`);
     if(TX.bin[k]!==undefined)return at(mo(TX.bin[k]),'bin');
     if(TX.rel[k]!==undefined)return at(mo(TX.rel[k],TX_FENCE.has(TX.rel[k])?' stretchy="false"':''),'rel');
+    if(k==='lvert'||k==='lVert')return at(mo(TX.punct[k],' stretchy="false"'+tight),'open');
+    if(k==='rvert'||k==='rVert')return at(mo(TX.punct[k],' stretchy="false"'+tight),'close');
     if(TX.punct[k]!==undefined)return opAtom(TX.punct[k]);
     if(TX.large[k]!==undefined)return {h:mo(TX.large[k],' largeop="true" movablelimits="true"'),k:'op',lim:true};
     if(TX.ints[k]!==undefined)return at(mo(TX.ints[k],' largeop="true"'),'op');
@@ -1460,13 +1476,14 @@ function texToMathML(src,display){const key=(display?'D':'I')+src;if(MATH_CACHE.
 /* Cut the formulas out of a markdown block: $$..$$ and \[..\] as display math, $..$ and \(..\)
    inline, a bare \begin{align}..\end{align} (and equation, gather, multline) as display math.
    An inline $ follows Pandoc: a non-space right after the opening $, a non-space right before the
-   closing one, and no digit right after it, so "$5 and $10" stays text. `Code` is left alone,
-   \$ is a dollar. Each formula leaves a mark of two control characters the escaping keeps. */
+   closing one, and no digit right after it, so "$5 and $10" stays text. `Code` and the address
+   of a [link](https://...) are left alone, \$ is a dollar. Each formula leaves a mark of two control characters the escaping keeps. */
 function mathCut(text){if(!/[$\\]/.test(text))return {s:text,list:[]};
   text=text.replace(/[\u0002\u0003]/g,'');let out='',i=0;const list=[],n=text.length;
   const put=(src,disp,rawText)=>{const h=texToMathML(src,disp);if(h==null){out+=rawText;return}list.push(h);out+='\u0002'+(list.length-1)+'\u0003'};
   while(i<n){const c=text[i];
     if(c==='`'){const j=text.indexOf('`',i+1);if(j<0){out+=text.slice(i);break}out+=text.slice(i,j+1);i=j+1;continue}
+    if(c===']'&&text[i+1]==='('){const m=/^\]\(https?:\/\/[^)\s]+\)/.exec(text.slice(i,i+2100));if(m){out+=m[0];i+=m[0].length;continue}}
     if(c==='\\'){const d=text[i+1];
       if(d==='$'){out+='$';i+=2;continue}
       if(d==='('||d==='['){const close=d==='('?'\\)':'\\]',j=text.indexOf(close,i+2);
@@ -1487,7 +1504,7 @@ const mathPut=(html,list)=>list.length?html.replace(/\u0002(\d+)\u0003/g,(m,k)=>
 
 /* ================================================= markdown (safe: everything escaped first) */
 function inline(s){return s.replace(/`([^`]+)`/g,(m,c)=>`<code class="inl">${c}</code>`).replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>').replace(/(^|[^*])\*([^*\s][^*]*)\*/g,'$1<em>$2</em>')
-  .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>')}
+  .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s\u0002\u0003]+)\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>')}
 function mdBlock(text){const mt=mathCut(text),lines=esc(mt.s).split('\n');let out='',list=null,para=[],table=[];
   const flushP=()=>{if(para.length){out+=`<p>${inline(para.join('<br>'))}</p>`;para=[]}};
   const flushL=()=>{if(list){out+=`</${list}>`;list=null}};
