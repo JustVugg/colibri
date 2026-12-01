@@ -34,7 +34,8 @@ passes on). That gives anyone who can reach the port those routes, with no key.
 - **Chat**: streaming, the reasoning in its own block (open or closed while it streams, the
   choice kept), Markdown, copy, regenerate and continue, conversations kept in the browser.
   A turn stopped while it was still reasoning continues inside its open block (Qwen3.6 and
-  Qwen3.8). HTML code blocks open as a page in the right panel.
+  Qwen3.8). HTML code blocks open as a page in the right panel. LaTeX math (`$...$`, `$$...$$`,
+  `\(...\)`, `\[...\]`) is drawn as MathML by the browser itself, no library needed.
 - **Pictures**: in vision chat, the browser limits the longest side of each image to
   1280 px. To edit a picture, choose a model with `image_editing`, attach one PNG, JPEG
   or WebP, and describe the change. Regenerate sends the same original file again.
