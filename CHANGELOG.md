@@ -115,6 +115,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### New
 
+- **DeepSeek V4 on Vulkan: a GGUF's experts on the block routes.** The expert batch kept V4 off the decode
+  kernel and the grouped GEMM, so a GGUF's experts went one at a time, three dispatches each. V4's activation
+  now runs in `chain_moe.comp` and the grouped block GEMMs, its route weights sit past the batch's x rows, and
+  the V4 pass rounds the hidden rows between gate+up and down on both routes. V4 Flash UD-IQ1_S on an RTX PRO
+  4000 with 62 GB, a 1000-token prompt and 300 tokens, four answers a serve, two serves a side alternated: the
+  tier's device time 120.1 -> 47.3-52.4 s, the prompt 19.5-19.8 -> 21.1-21.3 tok/s after the first answer, the
+  decode 6.32-6.40 -> 6.62-7.09; the CPU's experts bound it from there.
 - **DeepSeek V4 Flash on CUDA: every layer on the CUDA chain.** With the dense matrices on the card the
   CPU still ran everything between them, a host round trip a matrix: the hyper-connections, the
   compressors, the indexer and the sparse attention, 49 of a decode step's 170 ms. A prompt chunk's and a
