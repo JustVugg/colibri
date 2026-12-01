@@ -212,3 +212,7 @@ buffer). The cause rides the `STAT` line as an eighth token (`PROMPT_TOO_LONG`,
 right hint instead of an empty answer: `:reset` clears a full history, a
 shorter prompt (or a larger `CTX`) fits an over-long turn. Raise `CTX` or
 shorten the prompt; in chat, `\x02RESET` clears a full history.
+
+On the legacy interactive path, `coli chat` sends each prompt as one complete
+UTF-8 line. A `HISTORY_FULL` refusal leaves the history in place. Enter
+`:reset` explicitly, then enter your next prompt.
