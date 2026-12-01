@@ -2283,7 +2283,7 @@ static int q38cc_dm_hosted(Q38CChain *ch, int i, int n) { return q38cc_pc_step(c
 struct Q38CCSrv;
 static void q38cc_srv_post(struct Q38CCSrv *sv, int layer, int n, unsigned v, int tg, int td, const int *ids, const float *w,
                            const uint8_t *res, int skip);
-static void q38cc_hs_post(Q38CChain *ch, Model *m, int i, int n, unsigned v);
+static int q38cc_hs_post(Q38CChain *ch, Model *m, int i, int n, unsigned v);
 /* a step's layer i up to its routes: the router, the routes (and their copy down), the host's
  * word where the host has slots (*v), the shared expert. posted (a decode step's, q38cc_dm_layer):
  * the host's share handed over right after the signal, before any later call of this recording,
@@ -2308,7 +2308,7 @@ static int q38cc_dm_route(Q38CChain *ch, Model *m, Layer *l, int i, int n, unsig
             q38cc_srv_post(sv, i, n, *v, fg - 100, fd - 100, (const int *)cc_ptr(ch->dm_idsd) + io, (const float *)cc_ptr(ch->dm_wd) + io,
                            ch->dm_res + (size_t)i * E, q38cc_dm_skips(ch, n, 0));
             *posted = 1;
-        } else if (ok && posted && hs) { q38cc_hs_post(ch, m, i, n, *v); *posted = 2; }
+        } else if (ok && posted && hs && q38cc_hs_post(ch, m, i, n, *v)) *posted = 2;
     }
     return ok && q38cc_shared(ch, m, l, i, n);
 }
@@ -3264,8 +3264,9 @@ static int q38cc_srv_close(Q38CCSrv *sv, int ok, unsigned vmax) {
  * it makes no chain op but reading its buffers, the recording thread makes no expert call while a
  * job runs, and the tier's notes take the tier's own lock. The recording thread joins the thread
  * before the frame's results (q38cc_hs_join), and a lost frame gives the jobs up and lets the device
- * go (q38cc_hs_lost). COLI_CUDA_CHAIN_HOST_THREAD=0: the recording thread serves each share once it
- * has recorded the layer after, as before. */
+ * go (q38cc_hs_lost). The thread starts with the first share handed to it: a model whose experts are
+ * all on the card never starts it. COLI_CUDA_CHAIN_HOST_THREAD=0: the recording thread serves each
+ * share once it has recorded the layer after, as before. */
 typedef struct {
     Q38CChain *ch[Q38CC_SRV_RING]; Model *m[Q38CC_SRV_RING];
     int li[Q38CC_SRV_RING], ln[Q38CC_SRV_RING]; unsigned lv[Q38CC_SRV_RING];
@@ -3273,7 +3274,7 @@ typedef struct {
     pthread_mutex_t mx; pthread_cond_t cv; pthread_t th;
 } Q38CCHs;
 static Q38CCHs g_q38cc_hs;
-static int g_q38cc_hs_state;   /* 0 not tried, 1 running, -1 off */
+static int g_q38cc_hs_state;   /* 0 not read, 2 on but not started (no share yet), 1 running, -1 off */
 static void *q38cc_hs_main(void *arg) {
     Q38CCHs *h = (Q38CCHs *)arg;
     for (;;) {
@@ -3296,22 +3297,30 @@ static void *q38cc_hs_main(void *arg) {
     }
     return NULL;
 }
-/* a step of n rows hands its shares to the thread (started on the first, COLI_CUDA_CHAIN_HOST_THREAD read once) */
+/* a step of n rows hands its shares to the thread (COLI_CUDA_CHAIN_HOST_THREAD read once) */
 static int q38cc_hs_on(Q38CChain *ch, int n) {
     if (n > Q38CC_DM_ROWS || !ch->dm_on) return 0;
     if (g_q38cc_hs_state == 0) {
         const char *e = getenv("COLI_CUDA_CHAIN_HOST_THREAD");
-        g_q38cc_hs_state = -1;
-        if (!(e && *e == '0')) {
-            pthread_mutex_init(&g_q38cc_hs.mx, NULL); pthread_cond_init(&g_q38cc_hs.cv, NULL);
-            if (!pthread_create(&g_q38cc_hs.th, NULL, q38cc_hs_main, &g_q38cc_hs)) { pthread_detach(g_q38cc_hs.th); g_q38cc_hs_state = 1; }
-        }
-        fprintf(stderr, "[chain] qwen38: a decode step's host shares on %s (COLI_CUDA_CHAIN_HOST_THREAD=0: the recording thread's)\n",
-                g_q38cc_hs_state > 0 ? "a thread of their own" : "the recording thread");
+        g_q38cc_hs_state = e && *e == '0' ? -1 : 2;
     }
     return g_q38cc_hs_state > 0;
 }
-static void q38cc_hs_post(Q38CChain *ch, Model *m, int i, int n, unsigned v) {
+/* the thread, started for the first share handed to it: none where every expert is on the card.
+ * 0: it did not start, the recording thread serves */
+static int q38cc_hs_up(void) {
+    if (g_q38cc_hs_state == 2) {
+        g_q38cc_hs_state = -1;
+        pthread_mutex_init(&g_q38cc_hs.mx, NULL); pthread_cond_init(&g_q38cc_hs.cv, NULL);
+        if (!pthread_create(&g_q38cc_hs.th, NULL, q38cc_hs_main, &g_q38cc_hs)) { pthread_detach(g_q38cc_hs.th); g_q38cc_hs_state = 1; }
+        fprintf(stderr, "[chain] qwen38: a decode step's host shares on %s (COLI_CUDA_CHAIN_HOST_THREAD=0: the recording thread's)\n",
+                g_q38cc_hs_state == 1 ? "a thread of their own" : "the recording thread (its thread did not start)");
+    }
+    return g_q38cc_hs_state == 1;
+}
+/* 0: not taken (the thread did not start), the caller serves */
+static int q38cc_hs_post(Q38CChain *ch, Model *m, int i, int n, unsigned v) {
+    if (!q38cc_hs_up()) return 0;
     Q38CCHs *h = &g_q38cc_hs;
     const unsigned p = h->posted;
     while (p - Q38CC_LD(&h->done) >= Q38CC_SRV_RING) q38cc_relax();   /* a forward posts at most its layers */
@@ -3319,12 +3328,13 @@ static void q38cc_hs_post(Q38CChain *ch, Model *m, int i, int n, unsigned v) {
     h->ch[k] = ch; h->m[k] = m; h->li[k] = i; h->ln[k] = n; h->lv[k] = v;
     Q38CC_ST(&h->posted, p + 1);
     pthread_mutex_lock(&h->mx); pthread_cond_signal(&h->cv); pthread_mutex_unlock(&h->mx);
+    return 1;
 }
 /* every posted share done; fail: give the rest up (their words written, the device let go). 0: a
  * share failed, the chain is lost */
 static int q38cc_hs_join(int fail) {
     Q38CCHs *h = &g_q38cc_hs;
-    if (g_q38cc_hs_state <= 0) return 1;
+    if (g_q38cc_hs_state != 1) return 1;
     if (fail) Q38CC_ST(&g_q38cc_hs_abort, 1);
     const unsigned p = Q38CC_LD(&h->posted);
     const long long t0 = q38cc_ns();
@@ -3343,7 +3353,7 @@ static int q38cc_hs_join(int fail) {
 /* a lost frame (q38cc_forward's lost path, before its cc_finish): jobs still out given up, and the
  * device let go past every word the frame recorded */
 static void q38cc_hs_lost(Q38CChain *ch) {
-    if (g_q38cc_hs_state > 0 && Q38CC_LD(&g_q38cc_hs.done) != Q38CC_LD(&g_q38cc_hs.posted)) {
+    if (g_q38cc_hs_state == 1 && Q38CC_LD(&g_q38cc_hs.done) != Q38CC_LD(&g_q38cc_hs.posted)) {
         (void)q38cc_hs_join(1);
         __sync_synchronize(); ((volatile unsigned *)cc_ptr(ch->dm_hfl))[0] = ch->dm_seq; __sync_synchronize();
     }

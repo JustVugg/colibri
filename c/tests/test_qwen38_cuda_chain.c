@@ -162,7 +162,9 @@ static void t_host_share(void) {
     unsetenv("COLI_CUDA_CHAIN_HOST_THREAD");
     printf(" a decode step's hybrid layers' host shares while the recording thread's launches wait for the stream\n");
     int late = 0;
-    int ok = t_hybrid_forward(2, 2, -1, -1, &late);
+    int ok = t_hybrid_forward(3, 0, -1, -1, &late);
+    tk(ok && !late && g_q38cc_hs_state == 2, "every expert on the card: no share, the thread not even started");
+    ok = t_hybrid_forward(2, 2, -1, -1, &late);
     tk(ok && !late && g_q38cc_hs_state == 1, "two hybrid layers, the next layer's launches past the queue: the host's word comes");
     ok = t_hybrid_forward(6, 6, -1, -1, &late);
     tk(ok && !late, "six hybrid layers in a row");

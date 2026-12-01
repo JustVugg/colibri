@@ -17,6 +17,7 @@ tests/test_qwen38_cuda_chain.c stages that with a fake device; this pins the sha
 - the thread writes the word of a job it cannot serve, so the device never waits on a failure;
 - q38cc_dm_serve, which runs on that thread, calls no chain op but the pointer and state reads
   (cc_ptr, cc_lost, cc_host_word_skip), and its spin also stops on a give-up;
+- the thread starts with the first share handed to it (never where every expert is on the card);
 - COLI_CUDA_CHAIN_HOST_THREAD=0 keeps the old path, read once, and is registered.
 
   python -m unittest tests.test_qwen38_host_share_source
@@ -55,7 +56,7 @@ class Qwen38HostShareSourceTest(unittest.TestCase):
                          "struct Q38CCSrv *sv, int hs, int *posted) {")
         sig = find(f, "cc_signal(ch->dm_dfl, 0, *v)", where="q38cc_dm_route")
         srv = find(f, "q38cc_srv_post(sv, i, n, *v,", sig, where="q38cc_dm_route")
-        hs = find(f, "q38cc_hs_post(ch, m, i, n, *v); *posted = 2;", sig, where="q38cc_dm_route")
+        hs = find(f, "q38cc_hs_post(ch, m, i, n, *v)) *posted = 2;", sig, where="q38cc_dm_route")
         shared = find(f, "q38cc_shared(ch, m, l, i, n)", sig, where="q38cc_dm_route")
         self.assertLess(srv, hs)
         self.assertLess(hs, shared)
@@ -121,7 +122,13 @@ class Qwen38HostShareSourceTest(unittest.TestCase):
         self.assertEqual(self.h.count('getenv("COLI_CUDA_CHAIN_HOST_THREAD")'), 1)
         on = body(self.h, "static int q38cc_hs_on(Q38CChain *ch, int n) {")
         self.assertIn("if (n > Q38CC_DM_ROWS || !ch->dm_on) return 0;", on)
-        self.assertIn("if (!(e && *e == '0'))", on)
+        self.assertIn("g_q38cc_hs_state = e && *e == '0' ? -1 : 2;", on)
+        # the thread starts for the first share handed to it, never where every expert is on the card
+        self.assertNotIn("pthread_create", on)
+        up = body(self.h, "static int q38cc_hs_up(void) {")
+        self.assertIn("pthread_create(&g_q38cc_hs.th, NULL, q38cc_hs_main, &g_q38cc_hs)", up)
+        post = body(self.h, "static int q38cc_hs_post(Q38CChain *ch, Model *m, int i, int n, unsigned v) {")
+        self.assertTrue(post.split("\n")[1].strip().startswith("if (!q38cc_hs_up()) return 0;"))
         self.assertIn('{"COLI_CUDA_CHAIN_HOST_THREAD", CE_BOOL, CE_QWEN38, 0, NULL},', read("coli_env.h"))
         env = (C.parent / "docs" / "ENVIRONMENT.md").read_text(encoding="utf-8")
         self.assertIn("| `COLI_CUDA_CHAIN_HOST_THREAD` | on |", env)
