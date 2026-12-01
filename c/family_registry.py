@@ -653,7 +653,7 @@ def _kimi_geometry(config, context, _model_dir):
 
 # Il default di GLM53_PREFILL_CHUNK in glm53.c. Se cambia li', cambia qui:
 # e' una costante con due consumatori.
-_GLM53_PREFILL_CHUNK = 128
+_GLM53_PREFILL_CHUNK = 1024
 
 
 def _glm53_dense_in_ram(on_disk_bytes):
