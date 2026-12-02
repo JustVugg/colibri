@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-02
+
 ### Fixed
 
 - **CUDA: Qwen3.8's hybrid decode steps no longer stall on the host's share.** With experts both on the
