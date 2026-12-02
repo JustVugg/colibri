@@ -158,6 +158,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   an RTX 3070 (#3189), both by kreuzzelg; the staging buffer's free-memory check covers the bytes it asks
   for (#3154, for #2975) and a give-back keeps its books when a picked block does not empty (#3036, for
   #3035), both by ZacharyZcR.
+- **Claude Code's requests keep the model's thinking.** Claude Code sends `"thinking": {"type": "adaptive"}`
+  with every `/v1/messages` request, and colibri took anything but `enabled` as thinking off. `adaptive` now
+  leaves the family's default, as a request with no `thinking` does (on for Qwen3.8, MiMo and LFM3, or for
+  every family under `COLI_THINK=1`), `disabled` turns it off, and any other `type` is refused with a 400
+  (#3216, dinhkarate). `coli chat`'s context refusals are tested byte for byte: a long UTF-8 prompt reaches
+  the engine whole and once, and a full history recovers only after `:reset` (#3213, bherald).
 - **Tool calls.** The arguments of Inkling-2's, Kimi K3's and Mistral's tool calls stay valid JSON, with no
   NaN or Infinity, as the other parsers' do (#3146, chuenchen309; #3051, KairaCode). Qwen-form arguments
   take their type through `anyOf`, `oneOf`, `allOf` and `$ref`, the schemas pydantic and FastMCP write
