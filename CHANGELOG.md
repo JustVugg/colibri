@@ -7,6 +7,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **CUDA: Qwen3.8's hybrid decode steps no longer stall on the host's share.** With experts both on the
+  card and on the host, a decode step's hybrid layer has the device wait for the slots the CPU computes.
+  The recording thread served that share only after recording the next layer, so a CUDA call of that layer
+  that waits for the stream (a full launch queue, a free, the context's lock under WDDM) waited for a device
+  that waited for it, until `COLI_CUDA_HOST_WAIT_S` ran out and the chain was lost. The share is now handed
+  right after the layer's signal to the pool's server or to a host-share thread of its own.
+  `COLI_CUDA_CHAIN_HOST_THREAD=0` keeps the old order. On an RTX PRO 4000 the hybrid decode at `--vram 8`
+  and the full card run at the same speed as before. KairaCode's #3212.
 - **Windows: a model's load no longer freezes the network card on some boards.** A big tensor (Inkling-2-Mini's
   embeddings at 883 MiB, Qwen3.8's at 1.2 GiB) went to the disk in one `ReadFile` of up to 2 GiB. On an AMD
   X670E board whose NVMe shares the chipset's PCIe switch with a Realtek 2.5GbE card, one read over 256 MiB
