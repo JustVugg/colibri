@@ -485,6 +485,10 @@ chat template; GLM, Inkling, Kimi K3, Qwen3.8, OLMoE, and DeepSeek V4 prompts ar
 interchangeable. Where the engine exposes a reasoning mode, extended thinking
 is enabled with `{"thinking": {"type": "enabled"}}` and translated to that
 architecture's reasoning protocol; OLMoE disables it explicitly.
+`{"type": "disabled"}` turns it off, and `{"type": "adaptive"}` (what Claude Code
+sends) leaves the choice to the model: the family's default, as with no
+`thinking` field (on for Qwen3.8, MiMo and LFM3, or for every family under
+`COLI_THINK=1`). Any other `type` is refused.
 
 Tool use follows the per-engine matrix above. Unsupported engines reject active
 tool declarations and choices explicitly instead of feeding another

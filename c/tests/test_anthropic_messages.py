@@ -470,6 +470,44 @@ class MessagesHTTPTest(unittest.TestCase):
         self.assertIn("Reasoning Effort", self.engine.prompts[-1])
         self.assertTrue(self.engine.prompts[-1].endswith("<|assistant|><think>"))
 
+    # Claude Code sends this with every request, whatever the model's name
+    ADAPTIVE = {"thinking": {"type": "adaptive", "display": "omitted"},
+                "output_config": {"effort": "high"}}
+
+    def test_adaptive_thinking_keeps_the_models_default(self):
+        for arch, flavor, env in (("glm", None, {}), ("glm", None, {"COLI_THINK": "1"}),
+                                  ("qwen36", "qwen38", {}), ("mimo", None, {})):
+            with self.subTest(arch=arch, flavor=flavor, env=env), \
+                    patch("openai_server.ARCH", arch), patch("openai_server.CHAT_FLAVOR", flavor), \
+                    patch.dict(os.environ, env):
+                self.post(self.base_body()).close()
+                self.post(self.base_body(**self.ADAPTIVE)).close()
+                self.post(self.base_body(thinking={"type": "disabled"})).close()
+                default, adaptive, disabled = self.engine.prompts[-3:]
+                self.assertEqual(adaptive, default)
+                if arch != "glm" or env:   # these families think unless told not to
+                    self.assertNotEqual(disabled, default)
+
+    def test_adaptive_thinking_returns_the_reasoning_of_a_model_that_thinks(self):
+        self.engine.script = ("reasoning</think>answer",)
+        with patch("openai_server.ARCH", "qwen36"), patch("openai_server.CHAT_FLAVOR", "qwen38"), \
+                self.post(self.base_body(**self.ADAPTIVE)) as response:
+            payload = json.load(response)
+        self.assertEqual(payload["content"], [
+            {"type": "thinking", "thinking": "reasoning", "signature": "colibri-local"},
+            {"type": "text", "text": "answer"},
+        ])
+
+    def test_unknown_thinking_type_is_refused(self):
+        for thinking in ({}, {"type": "on"}, {"type": None}):
+            with self.subTest(thinking=thinking):
+                with self.assertRaises(HTTPError) as caught:
+                    self.post(self.base_body(thinking=thinking))
+                with caught.exception as response:
+                    self.assertEqual(response.code, 400)
+                    self.assertIn("`thinking.type`", json.load(response)["error"]["message"])
+        self.assertEqual(self.engine.prompts, [])
+
     def test_thinking_enabled_returns_separate_blocks(self):
         self.engine.script = ("reasoning</think>answer",)
         with self.post(self.base_body(thinking={"type": "enabled"})) as response:
