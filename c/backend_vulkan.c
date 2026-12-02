@@ -125,6 +125,9 @@ static int vk_integrated(VkPhysicalDevice phys) {
 #define PC_MAX_BYTES ((size_t)1 << 30)
 static struct { VkDevice dev; VkPipelineCache pc; int dirty, had; char path[1024]; } g_pc[PC_MAXDEV];
 static pthread_mutex_t g_pc_mx = PTHREAD_MUTEX_INITIALIZER;
+/* the bytes the driver's last vkGetPipelineCacheData gave (-1 before one, -2 when it failed): Lavapipe of
+ * Mesa 26.2 gives less than a header, so no file is written there (tests/test_vk_pcache.c reads it) */
+static long g_pc_last_bytes = -1;
 static int pc_mkdir(const char *p) {
 #ifdef _WIN32
     return CreateDirectoryA(p, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
@@ -158,8 +161,14 @@ static void pc_save(int i) {
     pthread_mutex_lock(&g_pc_mx);
     size_t n = 0;
     void *data = NULL;
-    if (g_pc[i].pc && g_pc[i].path[0] && vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, NULL) == VK_SUCCESS &&
-        n >= 32 && n <= PC_MAX_BYTES && (data = malloc(n)) &&
+    int got = g_pc[i].pc && g_pc[i].path[0] && vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, NULL) == VK_SUCCESS;
+    if (g_pc[i].pc && g_pc[i].path[0]) {
+        static int told;
+        g_pc_last_bytes = got ? (long)n : -2;
+        if (got && n < 32 && !told++)
+            fprintf(stderr, "[VK] pipeline cache: the driver gives %zu bytes of cache data, less than its header: no file kept\n", n);
+    }
+    if (got && n >= 32 && n <= PC_MAX_BYTES && (data = malloc(n)) &&
         vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, data) == VK_SUCCESS) {
         char tmp[1100];
 #ifdef _WIN32
