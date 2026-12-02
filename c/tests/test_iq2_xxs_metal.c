@@ -63,6 +63,14 @@ static void *lifetime_gpu_thread(void *opaque) {
     pthread_mutex_lock(&c->lock); c->ok=ok; c->done=1; pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->lock);
     return NULL;
 }
+static void *lifetime_old_gemm_thread(void *opaque) {
+    lifetime_call *c=(lifetime_call *)opaque;
+    pthread_mutex_lock(&c->lock); c->started=1; pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->lock);
+    int ok=coli_metal_gemm(c->out,c->d,c->weights,
+                          (const float *)((const char *)c->weights+8192),1,1,c->I,c->O,0);
+    pthread_mutex_lock(&c->lock); c->ok=ok; c->done=1; pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->lock);
+    return NULL;
+}
 static void *lifetime_unregister_thread(void *opaque) {
     lifetime_call *c=(lifetime_call *)opaque;
     pthread_mutex_lock(&c->lock); c->started=1; pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->lock);
@@ -164,6 +172,34 @@ static int run_shutdown_regression(void) {
     pthread_cond_destroy(&shutdown_call.cv); pthread_mutex_destroy(&shutdown_call.lock);
     pthread_cond_destroy(&init_call.cv); pthread_mutex_destroy(&init_call.lock);
     gq_act_free(&act); free(a); return ok?0:1;
+}
+static int run_old_gemm_shutdown_regression(void) {
+    const int I=256,O=8; const size_t page=16384;
+    unsigned char *a=NULL; float x[256], out[8];
+    if (posix_memalign((void **)&a,page,page)) return 1;
+    memset(a,0,page);
+    for (int i=0;i<I;i++) x[i]=1.f;
+    for (int i=0;i<O;i++) { ((float *)(a+8192))[i]=1.f; out[i]=1.f; }
+    if (!coli_metal_register_checked(a,page)) { free(a); return 1; }
+    lifetime_call gpu={NULL,x,a,out,I,O,PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER,0,0,0};
+    lifetime_call shutdown_call={0};
+    pthread_mutex_init(&shutdown_call.lock,NULL); pthread_cond_init(&shutdown_call.cv,NULL);
+    pthread_t gt,st; int ok=1;
+    coli_metal_test_pause_before_commit(1);
+    ok &= !pthread_create(&gt,NULL,lifetime_old_gemm_thread,&gpu);
+    ok &= coli_metal_test_wait_paused(5000);
+    ok &= !pthread_create(&st,NULL,lifetime_shutdown_thread,&shutdown_call);
+    ok &= call_started(&shutdown_call) && coli_metal_test_wait_registry_closed(5000);
+    pthread_mutex_lock(&shutdown_call.lock); ok &= !shutdown_call.done; pthread_mutex_unlock(&shutdown_call.lock);
+    coli_metal_test_resume_before_commit();
+    pthread_join(gt,NULL); pthread_join(st,NULL);
+    ok &= gpu.ok && shutdown_call.done;
+    for (int i=0;i<O;i++) ok &= out[i]==0.f;
+    ok &= coli_metal_init();
+    printf("  %-28s %s\n","old GEMM shutdown",ok?"ok":"MISMATCH");
+    pthread_cond_destroy(&gpu.cv); pthread_mutex_destroy(&gpu.lock);
+    pthread_cond_destroy(&shutdown_call.cv); pthread_mutex_destroy(&shutdown_call.lock);
+    free(a); return ok?0:1;
 }
 #endif
 
@@ -532,6 +568,7 @@ int main(void) {
     failed |= benchmark_shape(5120,17408,8,3);
 #ifndef C30E_NUMERIC_ONLY
     failed |= run_shutdown_regression();
+    failed |= run_old_gemm_shutdown_regression();
 #endif
     coli_metal_shutdown();
     return failed ? 1 : 0;

@@ -984,21 +984,21 @@ static uint64_t g_slab_generation;
 // separate, unresolved backend-wide requirement.
 static std::mutex g_registry_lifecycle_mtx;
 static bool g_registry_closed = true; // guarded by g_slab_mtx
-static size_t g_iq2_calls;
-static std::condition_variable g_iq2_calls_drained;
-// IQ2 public calls must retain the backend until host output consumption,
+static size_t g_guarded_calls;
+static std::condition_variable g_guarded_calls_drained;
+// A guarded public call retains backend state through host output consumption,
 // not merely until the GPU completion handler releases the mapping lease.
-// Other public backend operations still need equivalent coverage.
-struct Iq2CallGuard {
+// Not all public backend operations are guarded yet.
+struct BackendCallGuard {
   bool active = false;
-  Iq2CallGuard() {
+  BackendCallGuard() {
     std::lock_guard<std::mutex> lk(g_slab_mtx);
-    if (!g_registry_closed) { ++g_iq2_calls; active=true; }
+    if (!g_registry_closed) { ++g_guarded_calls; active=true; }
   }
-  ~Iq2CallGuard() {
+  ~BackendCallGuard() {
     if (!active) return;
     std::lock_guard<std::mutex> lk(g_slab_mtx);
-    if (--g_iq2_calls==0) g_iq2_calls_drained.notify_all();
+    if (--g_guarded_calls==0) g_guarded_calls_drained.notify_all();
   }
 };
 
@@ -1497,7 +1497,7 @@ extern "C" void coli_metal_shutdown(void) {
   }
   {
     std::unique_lock<std::mutex> lk(g_slab_mtx);
-    g_iq2_calls_drained.wait(lk,[]{ return g_iq2_calls==0; });
+    g_guarded_calls_drained.wait(lk,[]{ return g_guarded_calls==0; });
   }
   // The regular retirement path also joins an unregister already in progress.
   // Never wait for leases under the registry lock.
@@ -1933,6 +1933,8 @@ extern "C" int coli_metal_attn_decode(const float* x,
     const void* kvb_w,const float* kvb_s,int kvb_fmt,int kvb_gs,
     const void* o_w,const float* o_s,int o_fmt,int o_gs,
     float* Lc,float* Rc,int S,int pos_base,int st0,float eps,float theta,float ascale,float* out){
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if(!g_dev) return 0;
   if(st0!=0 || S<1) return 0;     // partial-KV -> CPU (S no longer capped)
   SlabLeaseScope lease_scope;
@@ -1988,6 +1990,8 @@ extern "C" int coli_metal_layer_decode(float *x,
     float *Lc, float *Rc, int S, int pos_base, int st0,
     float eps, float theta, float ascale,
     float *inrm_out, float *nrm_out, float *sh_out, int *idx_out, float *w_out, int *keff_out) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if(!g_dev) return 0;
   if(st0!=0 || S<1 || S>AMAXS || E!=256 || K!=8) return 0;
   SlabLeaseScope lease_scope;
@@ -2085,6 +2089,8 @@ extern "C" int coli_metal_layer_decode(float *x,
 static id<MTLBuffer> g_gx, g_gy; static size_t g_gx_cap, g_gy_cap;
 extern "C" int coli_metal_gemm(float *y, const float *x, const void *wp, const float *sp,
                                int fmt, int S, int I, int O, int gs) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if (!g_dev || (fmt!=1 && fmt!=2 && fmt!=4)) return 0;
   SlabLeaseScope lease_scope;
   @autoreleasepool {
@@ -2092,6 +2098,7 @@ extern "C" int coli_metal_gemm(float *y, const float *x, const void *wp, const f
     if(!wbytes||!sbytes) return 0;
     uint64_t wa=0,sa=0; id<MTLBuffer> wb=resolve(wp,wbytes,&wa), sb=resolve(sp,sbytes,&sa);
     if(!wb||!sb) return 0;
+    test_pause_before_commit();
     size_t woff=wa-(uint64_t)[wb gpuAddress], soff=sa-(uint64_t)[sb gpuAddress];
     g_gx=ensure(g_gx,&g_gx_cap,(size_t)S*I*4); g_gy=ensure(g_gy,&g_gy_cap,(size_t)S*O*4);
     memcpy([g_gx contents],x,(size_t)S*I*4);
@@ -2306,7 +2313,7 @@ extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
                                                const int8_t *xq, const float *dx,
                                                const void *weights, int I, int O,
                                                ColiMetalIq2Timing *timing) {
-  Iq2CallGuard call;
+  BackendCallGuard call;
   if (!call.active) return 0;
   if (timing) memset(timing,0,sizeof *timing);
   const double total_start=timing?mnow():0.0;
@@ -2399,7 +2406,7 @@ extern "C" int coli_metal_iq2_xxs_gemv(ColiMetalTensor **tp, float *y,
 extern "C" int coli_metal_iq2_xxs_gemm(ColiMetalTensor **tp, float *y,
                                        const int8_t *xq, const float *dx,
                                        const void *weights, int batch, int I, int O) {
-  Iq2CallGuard call;
+  BackendCallGuard call;
   if (!call.active) return 0;
   if (!g_dev || !g_iq2_xxs || !g_iq2_gemm || !g_iq2_width_ok || !y || !xq || !dx ||
       !weights || batch<=0 || batch>64 || I<=0 || O<=0 || (I%256)!=0)
@@ -2475,7 +2482,7 @@ extern "C" int coli_metal_iq2_xxs_gemm(ColiMetalTensor **tp, float *y,
 extern "C" int coli_metal_iq2_xxs_multi(const int8_t *xq, const float *dx, int batch,
                                         const void *const *weights, float *const *out,
                                         int count, int I, int O) {
-  Iq2CallGuard call;
+  BackendCallGuard call;
   if (!call.active) return 0;
   if (!g_dev || !g_iq2_xxs || !g_iq2_gemm || !g_iq2_width_ok || !xq || !dx ||
       !weights || !out || count<=0 || count>512 || batch<=0 || batch>64 ||
@@ -2695,7 +2702,9 @@ extern "C" int coli_metal_moe_block(int nb, int D, int Iinter, int fmt, int qgs,
                          const void *const *g, const void *const *u, const void *const *d,
                          const float *const *gs, const float *const *us, const float *const *ds,
                          const float *xg, const int *xoff, const int *nr,
-                         const int *rows, const float *rw, float *out, int S) {
+                          const int *rows, const float *rw, float *out, int S) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   (void)S;
   @autoreleasepool {
     int R = 0; for (int e=0;e<nb;e++) R += nr[e];
@@ -2715,7 +2724,9 @@ extern "C" int coli_metal_moe_block_clamped(int nb, int D, int Iinter, int fmt, 
                          const float *const *gs, const float *const *us, const float *const *ds,
                          const float *xg, const int *xoff, const int *nr,
                          const int *rows, const float *rw, float *out, int S,
-                         float swiglu_limit) {
+                          float swiglu_limit) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   (void)S;
   if (!(swiglu_limit > 0.0f)) return 0;
   @autoreleasepool {
@@ -2743,7 +2754,9 @@ extern "C" ColiMetalMoeHandle* coli_metal_moe_block_begin(int nb, int D, int Iin
                          const void *const *g, const void *const *u, const void *const *d,
                          const float *const *gs, const float *const *us, const float *const *ds,
                          const float *xg, const int *xoff, const int *nr,
-                         const int *rows, const float *rw) {
+                          const int *rows, const float *rw) {
+  BackendCallGuard call;
+  if (!call.active) return nullptr;
   @autoreleasepool {
     int R = 0; for (int e=0;e<nb;e++) R += nr[e];
     if (R == 0 || !g_dev) return nullptr;

@@ -650,6 +650,11 @@ recorded below before any qualification claim.
 
 #### IQ2 numerical and shutdown progress (2026-12-03; still not E1 safety qualified)
 
+- Local checkpoint `2827a5de` preserves the partial E1 implementation, focused
+  regression test, this master and the E0 supporting document. It is explicitly
+  **not safety-qualified**. Generated artifacts, raw logs and unrelated files
+  were excluded; no remote push or history rewrite was performed. Subsequent
+  work is tracked below and is not implied to be in that checkpoint.
 - The retained fixture computes CPU-integer-versus-f32 and GPU-versus-f32
   against the same deterministic f32 value and denominator; all original
   measurements are printed. `c/.c30e-build/iq2_guard_test` exits 0 under a
@@ -697,6 +702,35 @@ recorded below before any qualification claim.
   `.c30e-build/qwen36.checked-reg.log`). This fixes status bookkeeping only:
   unregister still does not protect CPU fallback readers and the zero-copy
   mapping's destruction/partial-registration unwind is not yet qualified.
+
+#### Post-checkpoint backend admission progress
+
+- Extended the shutdown call guard to the registered attention decode, layer
+  decode and older GEMM entry points, synchronous MoE entry points, and the
+  submission phase of async MoE begin. Shutdown now waits for these guarded
+  public calls as well as IQ2 calls before teardown. This is a partial
+  implementation only: other public operations and async-handle completion or
+  abandonment are not yet covered, and no new controlled race has been run for
+  these added entry points. CPU fallback owner lifetime remains unresolved.
+- `c/.c30e-build/backend_metal.guarded.o` compiled successfully; the isolated
+  `iq2_guarded_test` exited 0 under a 90-second subprocess timeout, with logs
+  in `c/.c30e-build/iq2_guarded_test.out` and `.err`. This confirms no detected
+  regression in the existing IQ2 suite, not correctness of the added guards.
+  Next add deterministic controlled tests for the newly guarded operations and
+  explicitly design async handle ownership/abandonment, then cover the other
+  public backend operations and fallback owners.
+- Added a controlled older GEMM fixture: after both registered weight and scale
+  ranges resolve, pause before submission, start shutdown, observe closed
+  admission and blocked shutdown, then resume and check the zero-weight result
+  and reinitialization. `c/.c30e-build/iq2_oldgemm_test` exits 0 within a
+  90-second process timeout and reports both `old GEMM shutdown ok` and
+  `IQ2 shutdown/reinit ok`; logs use that binary's `.out` and `.err` names.
+  This does not test attention, layer decode, MoE, or host mapping destruction.
+  SHA-256: backend source
+  `47e998e1805ac37665e438df61382d78ebcb45d6c1dae3fc6dcddc1d0fc461d1`,
+  test source `75b16f625f493e7413f4ad82f7f38d63180e78a0ee17cacc36b5a7a1df40b85b`,
+  backend object `f79f2f410dc037b7168b5851e567ef391aa5792d62847f57fba192ecba422bcc`,
+  test binary `a7936343278dbe27feaf5ad6038f971cca8740bfa483383a011acc67b58d354e`.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
