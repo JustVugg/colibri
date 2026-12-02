@@ -1,0 +1,41 @@
+{
+  "sha256": "395832522d8d57afa11fbda85aaac1fc0d5789b9b5542df61b6f5508b07abc0b",
+  "elapsed_client_s": 28.36720812501153,
+  "timings": {
+    "request_prepare_s": 0.0003062079777009785,
+    "queue_wait_s": 1.7417012713849545e-05,
+    "engine_submit_to_accept_s": 0.000257750041782856,
+    "accept_to_first_output_s": 3.418409540958237,
+    "engine_ttft_s": 3.4186672910000198,
+    "engine_call_s": 28.353334999992512,
+    "request_to_engine_done_s": 28.353658624982927,
+    "decode_tokens_per_sec": 10.266830221590466,
+    "prefill_s": 3.412559,
+    "prompt_tokens": 39,
+    "reused_prompt_tokens": 0,
+    "tokenize_s": 0.000138,
+    "prefix_match_s": 1e-06,
+    "snapshot_restore_s": 0.0,
+    "snapshot_store_s": 0.0,
+    "prefill_embedding_s": 8.1e-05,
+    "prefill_chunk_count": 1,
+    "prefill_chunk_avg_s": 3.372422,
+    "prefill_chunk_max_s": 3.372422,
+    "prefill_deltanet_s": 0.361703,
+    "prefill_attention_s": 0.101517,
+    "prefill_moe_s": 2.901587,
+    "prefill_shared_s": 0.054527,
+    "prefill_router_s": 0.02736,
+    "prefill_lm_head_s": 0.040045,
+    "first_sample_s": 2.5e-05,
+    "first_emit_after_prefill_s": 5.3e-05,
+    "prefix_reuse_source": "none",
+    "prefix_reuse_miss": "no_live_state"
+  },
+  "usage": {
+    "prompt_tokens": 39,
+    "completion_tokens": 256,
+    "total_tokens": 295
+  },
+  "answer": "# Implementing a Queue Using Two Stacks: A Detailed Python Tutorial\n\n## Table of Contents\n\n1. [Introduction](#introduction)\n2. [Why Use Two Stacks?](#why-use-two-stacks)\n3. [Core Concepts: Stack vs. Queue](#core-concepts)\n4. [The Invariant](#the-invariant)\n5. [Algorithm Design](#algorithm-design)\n6. [Worked Example](#worked-example)\n7. [Python Implementation](#python-implementation)\n8. [Complexity Analysis](#complexity-analysis)\n9. [Testing and Verification](#testing-and-verification)\n10. [Common Pitfalls](#common-pitfalls)\n11. [Extensions and Variations](#extensions-and-variations)\n12. [Summary](#summary)\n\n---\n\n## 1. Introduction\n\nA **queue** is a fundamental data structure that follows the **FIFO** (First-In, First-Out) principle: the first element added is the first one removed. Common operations include:\n\n- `enqueue(item)`: Add an element to the rear\n- `dequeue()`: Remove and return the element from the front"
+}

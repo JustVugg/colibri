@@ -1,0 +1,12 @@
+{
+  "state": "complete_restored",
+  "started_at": "2026-11-29T01:24:19.740294+00:00",
+  "cool_seconds": 900,
+  "arms": [
+    "auto",
+    "six",
+    "four",
+    "five"
+  ],
+  "updated_at": "2026-11-29T03:25:24.966896+00:00"
+}

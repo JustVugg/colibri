@@ -1,0 +1,78 @@
+{
+  "arms": {
+    "auto": {
+      "seed": {
+        "prompt_tokens": 10935,
+        "prefill_s": 1e-06,
+        "prefill_attention_s": 0.0,
+        "prefill_deltanet_s": 0.0,
+        "prefill_moe_s": 0.0
+      },
+      "decode": {
+        "valid_reuse": false,
+        "prompt_tokens": 10935,
+        "reused_prompt_tokens": 10935,
+        "decode_tokens_per_sec": 10.65554993120288,
+        "attention_ms_per_token": 24.262532786885245,
+        "moe_ms_per_token": 41.707811475409834,
+        "deltanet_ms_per_token": 19.143786885245902
+      }
+    },
+    "six": {
+      "seed": {
+        "prompt_tokens": 10935,
+        "prefill_s": 0.0,
+        "prefill_attention_s": 0.0,
+        "prefill_deltanet_s": 0.0,
+        "prefill_moe_s": 0.0
+      },
+      "decode": {
+        "valid_reuse": false,
+        "prompt_tokens": 10935,
+        "reused_prompt_tokens": 10935,
+        "decode_tokens_per_sec": 11.738523921438249,
+        "attention_ms_per_token": 23.344934426229507,
+        "moe_ms_per_token": 36.848557377049175,
+        "deltanet_ms_per_token": 17.81945081967213
+      }
+    },
+    "four": {
+      "seed": {
+        "prompt_tokens": 10935,
+        "prefill_s": 1e-06,
+        "prefill_attention_s": 0.0,
+        "prefill_deltanet_s": 0.0,
+        "prefill_moe_s": 0.0
+      },
+      "decode": {
+        "valid_reuse": false,
+        "prompt_tokens": 10935,
+        "reused_prompt_tokens": 10935,
+        "decode_tokens_per_sec": 11.630973648637282,
+        "attention_ms_per_token": 24.197057377049177,
+        "moe_ms_per_token": 34.34542622950819,
+        "deltanet_ms_per_token": 19.276647540983607
+      }
+    },
+    "five": {
+      "seed": {
+        "prompt_tokens": 10935,
+        "prefill_s": 0.0,
+        "prefill_attention_s": 0.0,
+        "prefill_deltanet_s": 0.0,
+        "prefill_moe_s": 0.0
+      },
+      "decode": {
+        "valid_reuse": false,
+        "prompt_tokens": 10935,
+        "reused_prompt_tokens": 10935,
+        "decode_tokens_per_sec": 11.650528074084871,
+        "attention_ms_per_token": 25.301696721311473,
+        "moe_ms_per_token": 35.30055737704919,
+        "deltanet_ms_per_token": 17.573844262295083
+      }
+    }
+  },
+  "valid_decode_arms": [],
+  "verdict": "descriptive only: one cooled arm per topology is insufficient for an adoption decision; reverse-order replication is required before changing the canonical OMP setting"
+}

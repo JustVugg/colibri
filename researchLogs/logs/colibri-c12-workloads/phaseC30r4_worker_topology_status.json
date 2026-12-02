@@ -1,0 +1,14 @@
+{
+  "state": "failed_restored",
+  "started_at": "2026-11-29T06:28:23.423778+00:00",
+  "cool_seconds": 900,
+  "arms": [
+    "auto",
+    "six",
+    "four",
+    "five"
+  ],
+  "exec_profile": "1",
+  "updated_at": "2026-11-29T08:47:20.241120+00:00",
+  "message": "experiment exit 2"
+}

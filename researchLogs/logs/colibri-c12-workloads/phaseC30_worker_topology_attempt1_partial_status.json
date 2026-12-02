@@ -1,0 +1,13 @@
+{
+  "state": "complete_restored_manual",
+  "started_at": "2026-11-28T23:16:24.342915+00:00",
+  "cool_seconds": 900,
+  "arms": [
+    "auto",
+    "six",
+    "four",
+    "five"
+  ],
+  "updated_at": "2026-11-29T01:23:00.356316+00:00",
+  "message": "C30 completed; restoration awk lookup failed, then canonical healthy gateway and engine were verified and observer attached manually"
+}

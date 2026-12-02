@@ -1,0 +1,41 @@
+{
+  "sha256": "a94728acf7da4b051549c3950b9fc3fb5a78f2cabc1a19807a5dcb0972b8d07d",
+  "elapsed_client_s": 378.3034200419788,
+  "timings": {
+    "request_prepare_s": 0.0006861250149086118,
+    "queue_wait_s": 1.8291990272700787e-05,
+    "engine_submit_to_accept_s": 0.024668917001690716,
+    "accept_to_first_output_s": 360.8137921249727,
+    "engine_ttft_s": 360.83846104197437,
+    "engine_call_s": 378.2813063749927,
+    "request_to_engine_done_s": 378.2820107919979,
+    "decode_tokens_per_sec": 7.338252306675167,
+    "prefill_s": 360.803764,
+    "prompt_tokens": 10950,
+    "reused_prompt_tokens": 0,
+    "tokenize_s": 0.024477,
+    "prefix_match_s": 1e-06,
+    "snapshot_restore_s": 1e-06,
+    "snapshot_store_s": 0.0,
+    "prefill_embedding_s": 0.018056,
+    "prefill_chunk_count": 1,
+    "prefill_chunk_avg_s": 360.743377,
+    "prefill_chunk_max_s": 360.743377,
+    "prefill_deltanet_s": 106.578473,
+    "prefill_attention_s": 59.191785,
+    "prefill_moe_s": 192.226016,
+    "prefill_shared_s": 13.477528,
+    "prefill_router_s": 8.290339,
+    "prefill_lm_head_s": 0.041422,
+    "first_sample_s": 3.1e-05,
+    "first_emit_after_prefill_s": 0.00041,
+    "prefix_reuse_source": "none",
+    "prefix_reuse_miss": "no_live_state"
+  },
+  "usage": {
+    "prompt_tokens": 10950,
+    "completion_tokens": 128,
+    "total_tokens": 11078
+  },
+  "answer": "# Implementing a Queue Using Two Stacks\n\nA queue is a linear data structure that follows the **First-In, First-Out (FIFO)** principle: the first element added to the queue is the first one to be removed. In contrast, a stack follows the **Last-In, First-Out (LIFO)** principle. By combining two stacks, we can simulate the behavior of a queue efficiently.\n\n## 1. The Invariant\n\nThe core invariant of this implementation is that the **front** of the queue is always at the **top** of the `output_stack` (also called the `dequeue_stack`). The"
+}

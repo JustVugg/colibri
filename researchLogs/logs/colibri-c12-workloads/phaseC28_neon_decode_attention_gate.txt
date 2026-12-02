@@ -1,0 +1,5 @@
+c28 NEON decode-attention gate: exactness PASS
+T=4096 reps=20 | scalar 0.000930s | neon 0.000776s | speedup 1.20x
+T=12288 reps=10 | scalar 0.001931s | neon 0.002013s | speedup 0.96x
+T=24576 reps=5 | scalar 0.003687s | neon 0.004216s | speedup 0.87x
+T=49152 reps=3 | scalar 0.007924s | neon 0.008549s | speedup 0.93x

@@ -1,0 +1,5 @@
+c29 GQA decode-attention gate: H=16 KVH=2 group=8 HD=256 OMP=on
+T=4096 reps=30 | baseline 0.001007s | gqa2 0.000851s 1.18x exact | gqa4 0.000868s 1.16x exact | gqa8 0.001216s 0.83x exact
+T=12288 reps=12 | baseline 0.002546s | gqa2 0.002525s 1.01x exact | gqa4 0.002500s 1.02x exact | gqa8 0.003695s 0.69x exact
+T=24576 reps=6 | baseline 0.005085s | gqa2 0.004783s 1.06x exact | gqa4 0.004961s 1.02x exact | gqa8 0.007432s 0.68x exact
+T=49152 reps=3 | baseline 0.010446s | gqa2 0.009241s 1.13x exact | gqa4 0.009884s 1.06x exact | gqa8 0.015206s 0.69x exact

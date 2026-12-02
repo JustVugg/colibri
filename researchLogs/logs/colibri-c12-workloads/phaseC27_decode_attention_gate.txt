@@ -1,0 +1,14 @@
+=== VECLIB_MAXIMUM_THREADS=1 (outer OMP has the six host threads) ===
+c27 decode-attention gate: hd=256 H=16 KVH=2 OMP=on
+T=4096 reps=10 | scalar 0.001400s | widen 0.001407s | serial-sgemv 0.000939s | outer-omp-sgemv 0.000557s | widen+serial 0.002346s | serial speedup 1.49x | outer speedup 2.51x | cold speedup 0.60x | score maxdiff abs 1.746e-10 rel 4.704e-07 | ctx abs 8.196e-08 rel 3.393e-03 | fp32 mirror 16.0 MiB
+T=12288 reps=5 | scalar 0.002438s | widen 0.003123s | serial-sgemv 0.006119s | outer-omp-sgemv 0.002452s | widen+serial 0.009242s | serial speedup 0.40x | outer speedup 0.99x | cold speedup 0.26x | score maxdiff abs 8.731e-11 rel 5.694e-07 | ctx abs 5.960e-08 rel 1.839e-03 | fp32 mirror 48.0 MiB
+T=24576 reps=3 | scalar 0.006224s | widen 0.005795s | serial-sgemv 0.012845s | outer-omp-sgemv 0.005513s | widen+serial 0.018640s | serial speedup 0.48x | outer speedup 1.13x | cold speedup 0.33x | score maxdiff abs 5.821e-11 rel 6.713e-07 | ctx abs 4.750e-08 rel 1.308e-03 | fp32 mirror 96.0 MiB
+T=49152 reps=2 | scalar 0.012065s | widen 0.013587s | serial-sgemv 0.027821s | outer-omp-sgemv 0.016108s | widen+serial 0.041408s | serial speedup 0.43x | outer speedup 0.75x | cold speedup 0.29x | score maxdiff abs 2.183e-11 rel 4.915e-07 | ctx abs 6.240e-08 rel 4.234e-03 | fp32 mirror 192.0 MiB
+checksum -0.523320637
+=== VECLIB_MAXIMUM_THREADS=6 (nested/default Accelerate scheduling) ===
+c27 decode-attention gate: hd=256 H=16 KVH=2 OMP=on
+T=4096 reps=10 | scalar 0.001039s | widen 0.000901s | serial-sgemv 0.000702s | outer-omp-sgemv 0.000509s | widen+serial 0.001603s | serial speedup 1.48x | outer speedup 2.04x | cold speedup 0.65x | score maxdiff abs 1.746e-10 rel 4.704e-07 | ctx abs 8.196e-08 rel 3.393e-03 | fp32 mirror 16.0 MiB
+T=12288 reps=5 | scalar 0.002438s | widen 0.003224s | serial-sgemv 0.006186s | outer-omp-sgemv 0.002599s | widen+serial 0.009410s | serial speedup 0.39x | outer speedup 0.94x | cold speedup 0.26x | score maxdiff abs 8.731e-11 rel 5.694e-07 | ctx abs 5.960e-08 rel 1.839e-03 | fp32 mirror 48.0 MiB
+T=24576 reps=3 | scalar 0.006349s | widen 0.006389s | serial-sgemv 0.013362s | outer-omp-sgemv 0.006080s | widen+serial 0.019751s | serial speedup 0.48x | outer speedup 1.04x | cold speedup 0.32x | score maxdiff abs 5.821e-11 rel 6.713e-07 | ctx abs 4.750e-08 rel 1.308e-03 | fp32 mirror 96.0 MiB
+T=49152 reps=2 | scalar 0.010042s | widen 0.011952s | serial-sgemv 0.026089s | outer-omp-sgemv 0.011367s | widen+serial 0.038041s | serial speedup 0.38x | outer speedup 0.88x | cold speedup 0.26x | score maxdiff abs 2.183e-11 rel 4.915e-07 | ctx abs 6.240e-08 rel 4.234e-03 | fp32 mirror 192.0 MiB
+checksum -0.523320637
