@@ -230,6 +230,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   mirror planned for the whole context went up after the tier had filled the card and took the room a
   prompt chunk is sized from, the DSA layers' index keys after it uncounted. The plan now leaves them, a
   step of 256 rows, the tier's staging room and a margin, the tier giving back what the free memory lacks.
+- **GLM-5.3, DeepSeek V4.1 and Qwen3.8 stream their experts faster on the CUDA tier** (#3168). Where
+  the experts come from RAM or the SSD, the card gathers a step's rows itself (`COLI_CUDA_TIER_GATHER`),
+  GLM-5.3's RAM slots are pinned and go up as they are (`G53_SLOT_PIN`), a step's outputs come back
+  straight into pinned rows (`COLI_VK_TIER_SUB_OUT`), the tier's images sit in pinned memory
+  (`COLI_CUDA_TIER_PIN_IMG`), the CPU computes its experts while the card is busy (`COLI_VK_TIER_IDLE`),
+  the prefetch runs beside a step instead of inside it (`COLI_TIER_PF_ASYNC`), and DeepSeek V4.1's RAM
+  cache keeps 16 slots a layer on CUDA (`V41_CACHE_FLOOR`, top-k before). GLM-5.3 computes a decode
+  step's CPU experts in two parallel regions instead of three an expert (`G53_CPU1`, the same bits), and
+  its CUDA chain runs a row's 16 MLA heads in one block (`COLI_CUDA_MLA_HG`), the per-head GEMVs as tiles
+  (`COLI_CUDA_MLA_HGT`) and a prompt in segments of 16384 rows (`COLI_CUDA_G53_SEG`, V4.1's
+  `COLI_CUDA_V41_SEG`). On an RTX PRO 4000 with 62 GB of RAM, an
+  agent's prompt of about 10K tokens: GLM-5.3 Flash UD-IQ2_XXS 115.8 -> 40 s on a warm server, DeepSeek
+  V4.1 107.4 -> 54-55 s and its decode 9.1-9.4 -> 9.7-9.9 tok/s; Qwen3.8-Flash-Next with 32 GB of RAM
+  309 -> 22.5 s. Each switch set to `0` keeps the path before.
 - **Vulkan: partial host pool promotions (GLM-5.3, DeepSeek V4.1).** Where the host pool does not hold
   every expert the card leaves, `COLI_VK_TIER_PROMOTE_PARTIAL` was the CUDA tier's only: Vulkan's tensor copy
   went one way. Where uploads are staged (a card without Resizable BAR), the copy engine now copies a
