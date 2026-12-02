@@ -112,6 +112,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   passes ("Metal engine on the Apple GPU") and the plan shows the Apple GPU as unified memory with
   no VRAM budget; when it is off it warns and names the variable; a Metal build on a Mac with no
   Metal GPU found says so. (#2921)
+- **Setup: a model the engine has run stays ready.** GLM-5.2's repository ships a `.coli_usage`, the
+  experts' history that the engine adds to every run and saves back. The setup checked it against its
+  download size like a weight file, so after the first run `coli start` said the installation was not
+  complete, and a new `coli setup` fetched the repository's copy again over the model's own history. The
+  engine's `.coli_*` files now count at any size, and a download keeps the one on disk. (#3211)
 
 ### New
 

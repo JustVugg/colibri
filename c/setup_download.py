@@ -454,14 +454,24 @@ def split_dirs(value):
     return [part.strip() for part in re.split(r"[;,]", value or "") if part.strip()]
 
 
+def engine_state(spec):
+    """A file the engine writes as it runs: `.coli_usage` (the experts it routed to,
+    which it adds every run to and saves back) and the other `.coli_*` files. A
+    repository may ship one as a starting point (GLM-5.2's has a `.coli_usage`), but
+    from the first run on the copy on disk is the model's own: it counts at any size,
+    and a download keeps it instead of fetching the repository's again (#3211)."""
+    return os.path.basename(spec["path"]).startswith(".coli_")
+
+
 def locate(model_dir, spec, extra_dirs=()):
     """Where the file `spec` describes is, whole: in model_dir at its path, or, for a
     model split across drives, a shard in one of extra_dirs under its own name (the
     engine indexes the .safetensors of every extra folder by file name and reads
-    everything else from model_dir only). None when it is in neither."""
+    everything else from model_dir only). None when it is in neither. The engine's
+    own state (engine_state) is there at any size."""
     size = int(spec["size"])
     path = safe_join(model_dir, spec["path"])
-    if os.path.exists(path) and os.path.getsize(path) == size:
+    if os.path.isfile(path) and (os.path.getsize(path) == size or engine_state(spec)):
         return path
     name = os.path.basename(spec["path"])
     if name.endswith(".safetensors"):
@@ -594,6 +604,10 @@ def download_repo(repo, revision, model_dir, files, *, token=None, progress=None
                 progress({"file": _spec["path"], "file_done": have, "file_total": size,
                           "done": _base + have, "total": total, "fresh": _session + fresh})
 
+        if located and engine_state(spec):   # the engine's own copy, whatever its size or bytes now
+            done_before += size
+            on_bytes(size, size, 0)
+            continue
         found = located if extra_dirs else None
         if found and found != dest:
             if verify and not verify_file(found, spec):
