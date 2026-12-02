@@ -3311,6 +3311,26 @@ static void gq_matmul_act(float *y, const gq_act *a, const uint8_t *W, int t, in
         return;
     }
 #endif
+#ifdef Q36_EXEC_MOE_HOOKS
+    /* The architecture-independent row loop (the one arm64 takes for IQ2_XXS).
+     * Same kernels, same static row partition, plus per-thread active time.
+     * The caller names the region; dense callers leave it unset. */
+    if (q36_exec_moe_active()) {
+        double xp = q36_exec_moe_begin(); int team = 1;
+        #pragma omp parallel
+        {
+            int tid = omp_get_thread_num();
+            if (tid == 0) team = omp_get_num_threads();
+            double xb = q36_exec_moe_begin();
+            #pragma omp for schedule(static) nowait
+            for (int o = 0; o < O; o++) gq_row_all(y + o, O, a, W + (int64_t)o * rb, t, I);
+            q36_exec_moe_worker(tid, xb);
+            #pragma omp barrier
+        }
+        q36_exec_moe_end(xp, team);
+        return;
+    }
+#endif
     #pragma omp parallel for schedule(static)
     for (int o = 0; o < O; o++) gq_row_all(y + o, O, a, W + (int64_t)o * rb, t, I);
 }
@@ -3322,6 +3342,26 @@ static void gq_matmul2_act(float *y1, const uint8_t *W1, int t1, float *y2, cons
 #endif
 #ifdef GQ_F8_ON
     if (a->S > GQ_FUSED_ROWS && (gq_f8_ok(t1, I) || gq_f8_ok(t2, I))) { gq_matmul_act(y1, a, W1, t1, O); gq_matmul_act(y2, a, W2, t2, O); return; }
+#endif
+#ifdef Q36_EXEC_MOE_HOOKS
+    if (q36_exec_moe_active()) {
+        double xp = q36_exec_moe_begin(); int team = 1;
+        #pragma omp parallel
+        {
+            int tid = omp_get_thread_num();
+            if (tid == 0) team = omp_get_num_threads();
+            double xb = q36_exec_moe_begin();
+            #pragma omp for schedule(static) nowait
+            for (int r = 0; r < 2 * O; r++) {
+                if (r < O) gq_row_all(y1 + r, O, a, W1 + (int64_t)r * rb1, t1, I);
+                else       gq_row_all(y2 + (r - O), O, a, W2 + (int64_t)(r - O) * rb2, t2, I);
+            }
+            q36_exec_moe_worker(tid, xb);
+            #pragma omp barrier
+        }
+        q36_exec_moe_end(xp, team);
+        return;
+    }
 #endif
     #pragma omp parallel for schedule(static)
     for (int r = 0; r < 2 * O; r++) {

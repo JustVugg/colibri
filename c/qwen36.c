@@ -110,6 +110,14 @@ static int qwen36_max_ctx(void) {
 #include "cpu_check.h"   /* the processor runs what this build assumes, or it says so (#1979) */
 #include "serve_poll.h"       /* CANCEL a meta' turno (#1332) */
 #include "cli_args.h"
+/* Hooks used only by ggml_quants.h when this engine enables C30b.  Keeping
+ * them undefined in other engines leaves their kernels byte-for-byte alone. */
+static int q36_exec_moe_active(void);
+static int q36_exec_moe_enter(int region);
+static double q36_exec_moe_begin(void);
+static void q36_exec_moe_worker(int tid, double started);
+static void q36_exec_moe_end(double started, int team);
+#define Q36_EXEC_MOE_HOOKS 1
 #include "st.h"
 #include "omp_tune.h"
 #include "kv_prefix.h"
@@ -121,13 +129,6 @@ static int qwen36_max_ctx(void) {
 #include "tok_unicode_o200k.h"  /* is_U/is_X: the case classes of o200k's letter rules (Flint) */
 #include "tok_unicode_flint.h"  /* is_PS: [\p{P}\p{S}] (Flint) */
 #include "qwen38_nfc.h"         /* NFC, the tokenizer.json normalizer (Clef) */
-/* Hooks used only by ggml_quants.h when this engine enables C30b.  Keeping
- * them undefined in other engines leaves their kernels byte-for-byte alone. */
-static int q36_exec_moe_active(void);
-static double q36_exec_moe_begin(void);
-static void q36_exec_moe_worker(int tid, double started);
-static void q36_exec_moe_end(double started, int team);
-#define Q36_EXEC_MOE_HOOKS 1
 #include "qwen36_tier.h"   /* optional CUDA VRAM expert tier */
 #include "vk_tier.h"       /* optional Vulkan routed-expert tier (COLI_VULKAN=1; stubs without VK=1) */
 #include "route_trace.h"   /* the tier's expert history (.coli_usage), kept only while the tier is on */
@@ -1601,16 +1602,40 @@ static double g_tm_win_moe=0; static int g_tm_win_n=0;
  * or a claim that the residual is a barrier.  The residual is named
  * "unassigned capacity": it may be barriers, scheduling, page/cache stalls,
  * time outside the instrumented loop, or measurement boundaries. */
-#define Q36_EXEC_REGIONS 9
+#define Q36_EXEC_REGIONS 19
 #define Q36_EXEC_THREADS 64
-enum { XPRE_ATTN, XDEC_ATTN, XPRE_DN_CONV, XPRE_DN_REC, XDEC_DN_REC,
-       XPRE_MOE, XDEC_MOE_GU, XDEC_MOE_DOWN, XDEC_MOE_MATMUL };
+/* C30d: whole-phase envelopes (pre/verify/dec_moe_whole) are parents of the
+ * inner regions (pre_moe, verify_moe, dec_moe_gu, dec_moe_down); the hold
+ * regions are subsets of their envelope.  Only the envelopes may be summed
+ * into the top-level wall ledger, never parent + child.  Prefill and
+ * speculative verification are separated by the engine's own prefill signal,
+ * not by S.
+ *
+ * Attention has one region per phase.  The C15 SGEMM prefill path runs inside
+ * Accelerate's own (opaque) thread pool, so it is booked as the serial
+ * pre_attn_sgemm region: engine-side wall, team=1, no worker bodies.  That
+ * records the cost without claiming a worker topology the engine does not own.
+ *
+ * DeltaNet recurrence is one ledger call per DeltaNet layer per row that takes
+ * the per-row path (ordinary decode and speculative verification rows; a
+ * prompt block uses the batched path).  The model has 30 linear-attention
+ * (DeltaNet) layers and 10 full-attention layers, so dec_dn_rec_calls is
+ * 30 x decode rows and verify_dn_rec_calls is 30 x verify rows.  The factor 30
+ * is the layer count, not a per-layer multiplicity. */
+enum { XPRE_ATTN, XDEC_ATTN, XVERIFY_ATTN, XPRE_ATTN_SGEMM,
+       XPRE_DN_CONV, XPRE_DN_REC, XDEC_DN_REC, XVERIFY_DN_REC,
+       XPRE_MOE, XDEC_MOE_GU, XDEC_MOE_DOWN, XDEC_MOE_MATMUL,
+       XVERIFY_MOE, XVERIFY_MOE_WHOLE, XVERIFY_MOE_HOLD,
+       XPRE_MOE_WHOLE, XPRE_MOE_HOLD, XDEC_MOE_WHOLE, XDEC_MOE_HOLD };
 typedef struct {
     double wall_ms, capacity_ms, body_ms, body[Q36_EXEC_THREADS];
     int calls, team_min, team_max, used[Q36_EXEC_THREADS];
 } Q36ExecRegion;
 typedef struct { int on; Q36ExecRegion r[Q36_EXEC_REGIONS]; } Q36ExecProfile;
 static Q36ExecProfile g_exec;
+/* Defined with the prompt timers; the attention and DeltaNet ledgers use the
+ * same exact prefill signal as the MoE envelope selector. */
+static int q36_prefill_active(void);
 static int q36_exec_on(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -1625,21 +1650,33 @@ static void q36_exec_worker(int region, int tid, double started) {
     if (!g_exec.on || tid < 0 || tid >= Q36_EXEC_THREADS) return;
     g_exec.r[region].body[tid] += tm_now() - started; g_exec.r[region].used[tid] = 1;
 }
-static void q36_exec_end(int region, double started, int team) {
-    if (!g_exec.on) return;
-    Q36ExecRegion *r = &g_exec.r[region]; double wall = tm_now() - started;
+static void q36_exec_add(int region, double wall, int team) {
+    if (!g_exec.on || wall < 0) return;
+    Q36ExecRegion *r = &g_exec.r[region];
     r->wall_ms += wall; r->capacity_ms += wall * team; r->calls++;
     if (!r->team_min || team < r->team_min) r->team_min = team;
     if (team > r->team_max) r->team_max = team;
 }
-static int q36_exec_moe_active(void) { return g_exec.on; }
+static void q36_exec_end(int region, double started, int team) {
+    if (!g_exec.on) return;
+    q36_exec_add(region, tm_now() - started, team);
+}
+/* The routed-expert kernels are shared with the dense trunk (gq_matmul is used
+ * for dense GGUF rows too).  The MoE caller names its ledger region; every
+ * other caller leaves the hook unset so dense work is never booked as MoE. */
+static int g_moe_hook_region = -1;
+static int q36_exec_moe_active(void) { return g_exec.on && g_moe_hook_region >= 0; }
+static int q36_exec_moe_enter(int region) { int prev = g_moe_hook_region; g_moe_hook_region = region; return prev; }
 static double q36_exec_moe_begin(void) { return q36_exec_begin(); }
-static void q36_exec_moe_worker(int tid, double started) { q36_exec_worker(XPRE_MOE, tid, started); }
-static void q36_exec_moe_end(double started, int team) { q36_exec_end(XPRE_MOE, started, team); }
+static void q36_exec_moe_worker(int tid, double started) { q36_exec_worker(g_moe_hook_region, tid, started); }
+static void q36_exec_moe_end(double started, int team) { q36_exec_end(g_moe_hook_region, started, team); }
 static void q36_exec_emit(void) {
     static const char *name[Q36_EXEC_REGIONS] = {
-        "pre_attn", "dec_attn", "pre_dn_conv", "pre_dn_rec", "dec_dn_rec",
-        "pre_moe", "dec_moe_gu", "dec_moe_down", "dec_moe_matmul"
+        "pre_attn", "dec_attn", "verify_attn", "pre_attn_sgemm",
+        "pre_dn_conv", "pre_dn_rec", "dec_dn_rec", "verify_dn_rec",
+        "pre_moe", "dec_moe_gu", "dec_moe_down", "dec_moe_matmul",
+        "verify_moe", "verify_moe_whole", "verify_moe_hold",
+        "pre_moe_whole", "pre_moe_hold", "dec_moe_whole", "dec_moe_hold"
     };
     if (!g_exec.on) return;
     printf(" exec_profile=1");
@@ -5673,8 +5710,12 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
         /* C15 sgemm prefill attention (Q36_ATTN_SGEMM=1): the two GEMM-shaped
          * passes go to Accelerate. Not bit-exact by design -- the tolerance
          * contract is the correctness gate (see the helper's comment above).
-         * Runs serially here: cblas_sgemm drives its own thread pool. */
+         * Runs serially here: cblas_sgemm drives its own thread pool.  The
+         * ledger therefore records the engine-side wall only (team=1, no
+         * worker bodies): Accelerate's internal topology is not ours to claim. */
+        double _xp_sg = q36_exec_begin();
         q36_attn_prefill_sgemm(m, layer, query, ctx, S, pos_base);
+        q36_exec_end(XPRE_ATTN_SGEMM, _xp_sg, 1);
     } else if (rbn >= 2 && !mr && !ring && !win && !l->sinks && S > 1) {
         /* Row-blocked prefill attention (Q36_ATTN_ROWBLOCK=N): the score and
          * context passes handle N query rows per trip over the cache, so each
@@ -5693,6 +5734,7 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
         nth = omp_get_max_threads();
 #endif
         float *scb = falloc((int64_t)rbn * nth * m->kv_cap);
+        int _xreg = q36_prefill_active() ? XPRE_ATTN : XVERIFY_ATTN;
         double _xp = q36_exec_begin();
         int _xteam = 1;
         #pragma omp parallel
@@ -5741,10 +5783,10 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
                 }
             }
         }
-        q36_exec_worker(XPRE_ATTN, _xtid, _xb);
+        q36_exec_worker(_xreg, _xtid, _xb);
         #pragma omp barrier
         }
-        q36_exec_end(XPRE_ATTN, _xp, _xteam);
+        q36_exec_end(_xreg, _xp, _xteam);
         free(scb);
     } else if (S == 1 && !mr && !ring && !win && !l->sinks && hd == kvd &&
                q36_attn_gqa_tile() == 2 && q_per_kv % 2 == 0) {
@@ -5787,6 +5829,8 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
             }
         }
     } else {
+    int _xreg = S == 1 ? XDEC_ATTN
+                       : (q36_prefill_active() ? XPRE_ATTN : XVERIFY_ATTN);
     double _xp = q36_exec_begin();
     int _xteam = 1;
     #pragma omp parallel
@@ -5838,10 +5882,10 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
             }
         }
     }
-    q36_exec_worker(S == 1 ? XDEC_ATTN : XPRE_ATTN, _xtid, _xb);
+    q36_exec_worker(_xreg, _xtid, _xb);
     #pragma omp barrier
     }
-    q36_exec_end(S == 1 ? XDEC_ATTN : XPRE_ATTN, _xp, _xteam);
+    q36_exec_end(_xreg, _xp, _xteam);
     }
     if (ring)   /* the step's rows into the ring: its last `ring` (an earlier one would be overwritten here) */
         for (int s = !mr && S > ring ? S - ring : 0; s < S; s++) {
@@ -6451,7 +6495,9 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     if (u == 16 && (I % 16 || D % 16)) return -1;
     Slot *sl[64]; int ids[64]; float w[64]; int n = 0;
     for (int k = 0; k < K; k++) if (idx[k] >= 0) { ids[n] = idx[k]; w[n] = val[k]; n++; }
+    double _xh0 = g_exec.on ? tm_now() : 0.0;
     for (int k = 0; k < n; k++) sl[k] = expert_hold(m, layer, ids[k]);
+    if (g_exec.on) q36_exec_add(XDEC_MOE_HOLD, tm_now() - _xh0, 1);
     for (int k = 0; k < n; k++) if (sl[k]->eid != ids[k]) {
         fprintf(stderr, "qwen36: held expert slot changed while fetching layer %d expert %d\n",
                 layer, ids[k]);
@@ -6588,13 +6634,29 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     return 0;
 }
 
+static int q36_prefill_active(void);   /* exact phase signal, defined with the prefill timer */
+
 static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, const int *idx, const float *val) {
     Cfg *c = &m->c; const int D = q36_eh(c), K = c->topk, I = c->inter, E = c->n_experts;
     const GqExp *gx = &m->gqx[layer];
     int mp = S > 1 && q36_moe_prof();
     if (mp) g_mp_calls++;
     static int nodec = -1; if (nodec < 0) { const char *e = getenv("GQ_NODECODE"); nodec = e && *e == '1'; }
-    if (S == 1 && !nodec && !moe_gq_decode(m, layer, x, out, idx, val)) return;
+    if (S == 1 && !nodec) {
+        double _xd_whole = q36_exec_begin();
+        int _dec_ok = !moe_gq_decode(m, layer, x, out, idx, val);
+        q36_exec_end(XDEC_MOE_WHOLE, _xd_whole, 1);
+        if (_dec_ok) return;
+    }
+    /* S>1 is verify/prefill.  An S==1 fallback that the decode kernel declined is the
+     * decode-mode generic path (dec_moe_matmul), never prefill: the forward's mode is
+     * never mislabelled, and the failed probe above is its own small sample. */
+    int _pref = (S > 1) ? q36_prefill_active() : 0;
+    int _whole_reg = (S == 1) ? XDEC_MOE_MATMUL : (_pref ? XPRE_MOE_WHOLE : XVERIFY_MOE_WHOLE);
+    int _inner_reg = (S == 1) ? XDEC_MOE_MATMUL : (_pref ? XPRE_MOE : XVERIFY_MOE);
+    int _hold_reg  = (S == 1) ? XDEC_MOE_HOLD  : (_pref ? XPRE_MOE_HOLD : XVERIFY_MOE_HOLD);
+    double _xp_whole = q36_exec_begin();
+    int _prev_hook = q36_exec_moe_enter(_inner_reg);
     int *cnt = calloc((size_t)E + 1, sizeof(int)), *tok = malloc(sizeof(int) * (size_t)S * K);
     float *wt = falloc((int64_t)S * K);
     for (int r = 0; r < S * K; r++) if (idx[r] >= 0) cnt[idx[r] + 1]++;
@@ -6611,7 +6673,9 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
         int n = cnt[e + 1] - cnt[e]; if (!n) continue;
         const int *tl = tok + cnt[e]; const float *wl = wt + cnt[e];
         double _h0 = mp ? tm_now() : 0;
+        double _xh0 = g_exec.on ? tm_now() : 0.0;
         Slot *sl = expert_hold(m, layer, e);
+        if (g_exec.on) q36_exec_add(_hold_reg, tm_now() - _xh0, 1);
         if (mp) {
             g_mp_hold += tm_now() - _h0;
             g_mp_experts++;
@@ -6664,6 +6728,8 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
         if (mp) g_mp_mm += tm_now() - _d0;
         slot_release(sl);
     }
+    q36_exec_moe_enter(_prev_hook);
+    q36_exec_end(_whole_reg, _xp_whole, 1);
     gq_act_free(&act);
     free(cnt); free(tok); free(wt); free(fill); free(X); free(G); free(U); free(Y); free(AQ); free(HQ); free(AS);
 }
@@ -7283,6 +7349,11 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
         }
         /* recurrent gated delta rule over the value heads (heads are
          * independent -> parallel; kv/delta thread-local) */
+        /* One ledger call per DeltaNet layer per row on this path.  There are
+         * 30 DeltaNet layers, so the factor 30 is the layer count: decode rows
+         * book dec_dn_rec, speculative-verify rows book verify_dn_rec. */
+        int _xreg_rec = q36_prefill_active() ? XPRE_DN_REC
+                       : (S == 1 ? XDEC_DN_REC : XVERIFY_DN_REC);
         double _xp_rec = q36_exec_begin();
         int _xteam_rec = 1;
         #pragma omp parallel
@@ -7323,10 +7394,10 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
             for (int vv = 0; vv < vdim; vv++) ov[vv] += qkd * Sr[vv];
             }
         }
-        q36_exec_worker(XDEC_DN_REC, _xtid_rec, _xb_rec);
+        q36_exec_worker(_xreg_rec, _xtid_rec, _xb_rec);
         #pragma omp barrier
         }
-        q36_exec_end(XDEC_DN_REC, _xp_rec, _xteam_rec);
+        q36_exec_end(_xreg_rec, _xp_rec, _xteam_rec);
         if (tm_on() && S==1){ double t=tm_now(); g_dn_sub[2]+=t-_d0; _d0=t; }
         /* a verify: the state this row leaves, for the rollback of a draft rejected
          * after it (q36_spec_rollback) */
@@ -7538,6 +7609,7 @@ typedef struct {
     int chunk_count;
 } Q36PrefillTiming;
 static Q36PrefillTiming *g_q36_prefill_timing;
+static int q36_prefill_active(void) { return g_q36_prefill_timing != NULL; }
 static void q36_prefill_chunk_record(double seconds) {
     Q36PrefillTiming *timing = g_q36_prefill_timing;
     if (!timing || seconds < 0.0) return;
