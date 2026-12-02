@@ -32,7 +32,7 @@ and on NVIDIA cards through CUDA. [Which one for my machine](#which-model-for-my
 
 ```
 $ ./coli chat
-  colibri v2.2.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
+  colibri v2.3.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
   ✓ ready in 32s · resident 9.9 GB
   › ciao!
   ◆ Ciao! Come posso aiutarti oggi?
@@ -233,14 +233,14 @@ a fast NVMe drive helps most)
 |---|---|---|---|---|---|
 | DeepSeek V4 Flash REAP 150B: 132 of the 256 experts | `deepseek-v4-flash-reap` | 85 GB | 16 / 32 GB | CUDA, Vulkan | |
 | **DeepSeek V4 Flash** (284B): tools | `deepseek-v4-flash` | 167 GB | 16 / 32 GB | CUDA, Vulkan | 0.93 tok/s with 32 GB (Ryzen 7 5800X), 1.24 with 63 GB (Ryzen 9 5950X), CPU only; 1.5-1.6 with CUDA (RTX 5080, 32 GB, two NVMe) |
-| **MiMo-V2.6 Flash** (309B): vision and tools | `mimo-v2.6-flash` | 172 GB | 32 / 52 GB | Vulkan | 2.34-3.37 tok/s (A, CPU) |
+| **MiMo-V2.6 Flash** (309B): vision and tools | `mimo-v2.6-flash` | 172 GB | 32 / 52 GB | CUDA, Vulkan | 2.34-3.37 tok/s (A, CPU) |
 | **Qwen3.8-Flash-Next** (125B + 51B n-gram): vision and tools | `qwen38-flash-next` | 186 GB | 24 / 32 GB | CUDA, Vulkan (integrated too) | 1.91-2.56 tok/s with 32-96 experts per layer; 3.99 with the optional int4 experts (A, CPU) |
 | **Qwen3.8-Flash-Next** UD-IQ2_XS: 2-bit experts and its MTP head (unsloth's GGUF) | `qwen38-flash-next-iq2xs` | 80 GB | 16 / 54 GB | CUDA, Vulkan (integrated too) | 55.8-56.6 tok/s with CUDA, 36.3-36.7 with Vulkan, half on the card; 7.5-8.2 on the CPU (D) |
 | Qwen3.8-Flash-Next UD-IQ3_XXS: 3-bit experts and its MTP head (unsloth's GGUF) | `qwen38-flash-next-iq3` | 88 GB | 16 / 62 GB | CUDA, Vulkan (integrated too) | 41.5-41.6 tok/s with CUDA, 33.0-33.4 with Vulkan, half on the card (D) |
 | **GLM-5.2** (744B): the reference model, with the MTP head | `glm-5.2` | 429 GB | 16 / 24 GB | CUDA, Vulkan | 0.05-0.1 tok/s cold on a 25 GB laptop; 1.83 on a 128 GB Ryzen AI Max+ 395; 9.0-9.2 on 6x RTX 5090 |
 | GLM-5.3 (744B): the same engine, no MTP head | `glm-5.3` | 419 GB | 16 / 24 GB | CUDA, Vulkan | |
 | **Inkling** (975B): int4 experts, bf16 dense weights | `inkling` | 514 GB | 120 / 128 GB as downloaded; 25 GB after a [dense conversion](docs/inkling.md) | CUDA, Vulkan | 0.25 tok/s (Ryzen 9 7900, 187 GB, RTX A6000) |
-| MiMo-V2.6 Pro (1.02T): vision and tools | `mimo-v2.6-pro` | 564 GB | 54 / 64 GB | Vulkan | 0.66-0.79 tok/s (A, CPU) |
+| MiMo-V2.6 Pro (1.02T): vision and tools | `mimo-v2.6-pro` | 564 GB | 54 / 64 GB | CUDA, Vulkan | 0.66-0.79 tok/s (A, CPU) |
 | **Kimi K3** (2.8T): the largest | `kimi-k3` | 1.56 TB | 32 / 64 GB | CUDA, Vulkan | about 9.4 s per token, experts read at 6.3 GB/s |
 | **Kimi K3.1 Pro** (2.8T): K3 with sparse attention past 2048 tokens | `kimi-k3.1-pro` | 1.56 TB | 32 / 64 GB | CUDA, Vulkan | |
 
@@ -403,6 +403,12 @@ Unpack it over the main archive and the setup picks CUDA.
   experts it does not hold run on the CPU. On an RTX PRO 4000,
   Qwen3.6-35B-A3B UD-Q4_K_M decodes at 104.8 tok/s and reads a prompt at 3,491,
   OLMoE at 354.6 and 10,418 ([the table](#three-backends-on-one-machine)).
+- **DeepSeek V4 Flash, MiMo-V2.6 and Qwen-Image on the chain too**, the host running only the
+  routed experts the card does not hold. On the same card: DeepSeek V4 Flash UD-IQ1_S reads a
+  1000-token prompt at 54.6-59.2 tok/s after the first answer and decodes the fourth at 11.1-11.3
+  (27.4-28.0 and 7.0 without the chain);
+  MiMo-V2.6-Flash Q2_K_S reads a 2,832-token prompt in 86.9 s instead of 296.5; Qwen-Image-2.1
+  Turbo draws 1024x1024 in 8 steps in 23.7 s, against 46.6 with Vulkan ([cuda.md](docs/cuda.md)).
 - **A routed-expert tier on the card for every engine** (`cu_tier.h`), and the
   dense matrices on it for DeepSeek V4, V4.1, Kimi K3, GLM-5.3 and MiMo
   (`cu_dense.h`).
@@ -488,12 +494,13 @@ full, the scoring rules and where it does not help:
 
 ## The chat in the browser
 
-`coli web` starts the model and the chat in front of it, and opens the chat in the browser;
-so does the one-step setup. `coli ui` opens the same chat next to a `coli serve` that already
-runs, on this machine or another. Reasoning in its own block, pictures for models with a
-vision tower, documents (PDF, Word, OpenDocument, PowerPoint, web pages, text) read into the
-message, web search, the expert map, a live monitor, System One, the Models page, and coding
-agents opened already pointed at colibri. Seven languages, a light and a dark theme. See
+`coli web` starts the model and the chat in front of it, and opens the chat in the browser; so
+does the one-step setup. `coli ui` opens the same chat next to a `coli serve` that already
+runs, on this machine or another. Reasoning in its own block, the formulas a model writes in
+LaTeX drawn as math, pictures for models with a vision tower (and Qwen-Image's edits of one),
+documents (PDF, Word, OpenDocument, PowerPoint, web pages, text) read into the message, web
+search, the expert map, a live monitor, System One, the Models page, and coding agents opened
+already pointed at colibri. Seven languages, a light and a dark theme. See
 [ui/README.md](ui/README.md).
 
 <p align="center">
@@ -556,7 +563,8 @@ running `coli serve`, or starts one with `--model`. See [docs/tui.md](docs/tui.m
   it must be a regular file with a text suffix or `.pdf`, within 64 MiB and
   2 million characters. A PDF is parsed in a separate process with a time and
   memory limit, by `pdftotext` (poppler) or `pypdf`;
-- **pictures out** with Qwen-Image-2.1 on `POST /v1/images/generations`,
+- **pictures out** with Qwen-Image-2.1 on `POST /v1/images/generations`, and a picture edited on
+  `POST /v1/images/edits`,
   and drawn inside the terminal by `coli chat`
   ([qwen-image.md](docs/qwen-image.md));
 - **decisions** on `POST /v1/systemone` ([above](#system-one-a-decision-with-a-probability));
@@ -670,19 +678,22 @@ second, from each model's page:
 | Inkling-Small UD-IQ2_XXS | 77 GB | Vulkan | 15.1-33.1 | 10.92-11.53 ([vulkan.md](docs/vulkan.md)) |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | 84 GB | CUDA | 478-492 | 41.5 † |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | 84 GB | Vulkan | 276 | 33.0-33.4 † |
+| MiMo-V2.6-Flash Q2_K_S | 106 GB | CUDA | 2,832 tokens in 86.9 s | 5.4-8.7 ([cuda.md](docs/cuda.md#mimo-v26-on-cuda-every-layer-on-the-cuda-chain-mimo_cuchainh)) |
 | MiMo-V2.6-Flash Q2_K_S | 106 GB | Vulkan | 8.2 | 7.8 ([gguf.md](docs/gguf.md)) |
 | DeepSeek V4 Flash 0731 UD-IQ2_XXS | 85 GB | Vulkan | 19.7-20.4 | 6.18-6.25 ([vulkan.md](docs/vulkan.md)) |
-| DeepSeek V4 Flash UD-IQ1_S | 83 GB | CUDA | 18.3-18.6 | 6.1 † |
-| DeepSeek V4 Flash UD-IQ1_S | 83 GB | Vulkan | 21.5-22.0 | 6.4-6.5 † |
+| DeepSeek V4 Flash UD-IQ1_S | 83 GB | CUDA | 54.6-59.2 | 9.4-11.3 ‡ |
+| DeepSeek V4 Flash UD-IQ1_S | 83 GB | Vulkan | 21.1-21.3 | 6.6-7.1 ‡ |
 | DeepSeek V4.1 Flash UD-IQ1_S | | Vulkan | 31.8 over 3,403 tokens | 5.01-5.29 ([deepseek-v41.md](docs/deepseek-v41.md)) |
 | GLM-5.3-Flash UD-IQ2_XXS | 95 GB | CUDA | 17.1-17.5 | 5.2 † |
-| GLM-5.3-Flash UD-IQ2_XXS | 95 GB | Vulkan | 17.5-17.7 | 5.5-5.6 † |
+| GLM-5.3-Flash UD-IQ2_XXS | 95 GB | Vulkan | 20.9-23.4 | 5.2-6.0 ‡ |
 | Muse Spark Open UD-IQ1_S | 176 GB | Vulkan | 5.0-5.3 | 1.55-1.58 ([qwen36.md](docs/qwen36.md#muse-spark-open)) |
 | Mistral-Large-4 UD-IQ1_S | 233 GB | CUDA | 240 tokens in 66-82 s | 1.34-1.36 ([mistral-large4.md](docs/mistral-large4.md)) |
 | GLM-5.2 UD-IQ1_S | 202 GB | Vulkan | | 0.633-0.658 ([gguf.md](docs/gguf.md)) |
 | Kimi K3 UD-IQ1_S | 594 GB | Vulkan | 31 tokens in 46.5 s | 0.349 ([gguf.md](docs/gguf.md)) |
 
-† Measured for this release on machine D: a 1000-token prompt, then 300 tokens of decode.
+† Measured for 2.2.0 on machine D: a 1000-token prompt, then 300 tokens of decode.
+‡ Measured for 2.3.0 on machine D the same way, four answers a server: the prompt after the first
+answer, the decode of the later ones.
 
 ### Long contexts and agents
 
