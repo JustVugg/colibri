@@ -773,14 +773,16 @@ def _strict_missing(fn, args):
 
 
 def _strict_fill_calls(calls, tools):
-    """Every family's calls to a strict tool, with the nullable required parameters the model left out as null
-    (_strict_missing). A call whose arguments are not a JSON object stays as it is."""
+    """Fill omitted nullable parameters of strict calls and reject calls still missing required keys.
+
+    A call whose arguments are not a JSON object stays as it is."""
     strict = {}
     for tool in tools or ():
         fn = tool.get("function", tool) if isinstance(tool, dict) else None
         if _strict_tool(fn) and isinstance(fn.get("name"), str):
             strict[fn["name"]] = fn
-    for call in (calls or ()) if strict else ():
+    rejected = set()
+    for i, call in enumerate(calls or ()) if strict else ():
         function = call.get("function") if isinstance(call, dict) else None
         fn = strict.get(function.get("name")) if isinstance(function, dict) else None
         if fn is None:
@@ -792,10 +794,16 @@ def _strict_fill_calls(calls, tools):
         if not isinstance(args, dict):
             continue
         before = len(args)
-        _strict_missing(fn, args)
+        missing = _strict_missing(fn, args)
+        if missing:
+            sys.stderr.write(f"[api] strict tool call to {function['name']!r} not taken: "
+                             f"missing required {', '.join(map(repr, missing))}\n")
+            sys.stderr.flush()
+            rejected.add(i)
+            continue
         if len(args) != before:
             function["arguments"] = json.dumps(args, ensure_ascii=False, allow_nan=False)
-    return calls
+    return [call for i, call in enumerate(calls) if i not in rejected] if rejected else calls
 
 
 def _declared_type(declared, root):
@@ -1474,7 +1482,7 @@ class ToolTextStream:
                 if first < end:
                     self.emit(content[target + first - begin:target + end - begin])
             self.buf = ""
-            return calls                 # the parse the caller would make (one parse, one log line)
+            return _strict_fill_calls(calls, self.tools)
         self.buf = ""
         return None
 
