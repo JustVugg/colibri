@@ -10881,8 +10881,15 @@ class APIHandler(BaseHTTPRequestHandler):
         thinking = body.get("thinking")
         if thinking is not None and not isinstance(thinking, dict):
             raise APIError(400, "`thinking` must be an object.", "thinking")
-        enable_thinking = bool(thinking and thinking.get("type") == "enabled")
-        if not enable_thinking and thinking is None:
+        kind = None if thinking is None else thinking.get("type")
+        if thinking is not None and kind not in ("enabled", "disabled", "adaptive"):
+            raise APIError(400, "`thinking.type` must be enabled, disabled or adaptive.",
+                           "thinking.type", "invalid_value")
+        # `adaptive` (what Claude Code sends) leaves it to the model whether to think:
+        # here that is the family's default, as for a request with no `thinking`.
+        model_decides = kind in (None, "adaptive")
+        enable_thinking = kind == "enabled"
+        if not enable_thinking and model_decides:
             if chat_flavor() in ("qwen38", "lfm3") or ARCH == "mimo":
                 enable_thinking = True
             elif os.environ.get("COLI_THINK", "0") == "1":
@@ -10899,7 +10906,7 @@ class APIHandler(BaseHTTPRequestHandler):
             translated["tool_choice"] = tool_choice
         if tool_choice == "none":
             tools = None
-        default_effort = "xhigh" if chat_flavor() == "qwen38" and thinking is None else "high"
+        default_effort = "xhigh" if chat_flavor() == "qwen38" and model_decides else "high"
         add_generation_prompt = resolve_generation_prompt(messages, body)
         prompt = render_chat_for_arch(messages, enable_thinking,
                                       default_effort if enable_thinking else None,
