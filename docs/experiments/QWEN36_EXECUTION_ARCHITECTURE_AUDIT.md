@@ -166,7 +166,80 @@ Use per-thread slots and one reduction after the region—no atomics in the
 inner loop—and append request-scoped aggregates through the existing `STAT`
 timing channel. Extend the observer only after this schema exists.
 
-### C30c — resource-specific diagnostics
+### C30c — task and dependency map (complete, investigation only)
+
+The full catalogue and dependency map is `C30C_TASK_DEPENDENCY_MAP.md`
+(2026-12-01): every prefill and decode task with inputs, outputs, shared
+state, prerequisites, completion requirements and dependency class; layer-
+and token-level graphs; independent-but-sequential work; early-available
+inputs; overlap assessment for master serial duties, expert loading, memory
+preparation and cache operations; and granularity limits. It also resolves
+four open questions: decode runs forwards of width 1..6 because prompt-lookup
+speculation is on by default; the per-request `decode_*` timers cover only
+S==1 forwards, so verify time appears only as the gap to the gateway decode
+wall (1–99 % of it over 111 turns, median 62 %, correlation 0.965); verify MoE
+has no `exec_*` region; and the `XPRE_MOE` hook is compiled out by include
+order (`ggml_quants.h` is reached at `qwen36.c:113`, before the hook
+declarations and define at 126–130), not by anything IQ2-specific. IQ2_XXS
+expert loading is zero-copy mmap whose page faults land inside the expert
+matmul.
+
+The first measurement this map calls for — instrumenting `moe_gq_run` so
+prefill and verify MoE are visible — is a code change and needs an authorised
+maintenance window; it was not made here.
+
+### C30d — MoE observability completion (implemented, offline-qualified)
+
+C30d closes the MoE blind spot left by C30b/C30c without touching scheduling,
+worker allocation or kernel mathematics.
+
+**Corrected root cause.** The C30c map said the `XPRE_MOE` hook was compiled
+out only by include order. That was incomplete: `GQ_F8_ON` is defined only
+under `__AVX2__ && __FMA__ && __F16C__` (`ggml_quants.h:2817`), so on the arm64
+host the whole `GQ_F8_ON` branch containing the hook (`:3292`) does not exist.
+The include order (`st.h` before the define) was a second, latent defect; it is
+fixed by moving the hook declarations and `#define Q36_EXEC_MOE_HOOKS 1` above
+`#include "st.h"`.
+
+**Design.** The routed-expert row kernels are shared with the dense trunk
+(`gq_matmul` at `qwen36.c:2548`), so a hook cannot simply hard-code a MoE
+region. `q36_exec_moe_enter(region)` sets a caller-selected region (default
+`-1`); `q36_exec_moe_active()` is true only when profiling is armed *and* a MoE
+caller selected a region. The two architecture-independent row loops —
+`gq_matmul_act` (`o < O`) and `gq_matmul2_act` (`r < 2O`) — now have the same
+per-thread body accounting as the x86 f8 loop, with identical row kernels and
+static partition. Dense callers leave the region unset and take the original
+loop unchanged.
+
+**Region ledger (16).** Existing: `pre_attn`, `dec_attn`, `pre_dn_conv`,
+`pre_dn_rec`, `dec_dn_rec`, `pre_moe`, `dec_moe_gu`, `dec_moe_down`,
+`dec_moe_matmul`. Added: `verify_moe`, `verify_moe_whole`, `verify_moe_hold`
+for speculative verification; `pre_moe_whole`, `pre_moe_hold` for prompt
+prefill; `dec_moe_whole`, `dec_moe_hold` for ordinary decode. Verify and
+prefill are separated by the engine's exact `g_q36_prefill_timing` signal
+(set only around the prompt forward), not by forward width. `dec_moe_matmul`
+carries the S==1 generic fallback when the decode kernel declines, so decode
+work is never mislabelled as prefill. Parent and child share no ledger slot:
+only the envelopes may enter a top-level wall sum.
+
+**Qualification.** `c30d_preflight.py` passes 36 offline checks: include
+ordering; enum/emit agreement; three source hook sites (x86 f8 + two generic)
+and exactly two in arm64-preprocessed code owned by `gq_matmul_act` /
+`gq_matmul2_act`; single-owner envelopes; hooked/plain loops calling the same
+row kernel; a clean scratch build (only pre-existing cblas deprecation
+warnings); the header compiling without the hook define; and the model
+invariants (IQ2_XXS, 40 layers, 256 experts, topk 8, inter 512).
+
+The runtime gate (`--jsonl`) is strict. It requires positive evidence in one
+request of prompt prefill, ordinary decode and speculative verification, the
+full telemetry for every mandatory region, multi-threaded worker accounting,
+parent/subset ordering, the 40:10 MoE/attention call ratios and a complete
+decode ledger. A missing mode, region, key or relation fails qualification.
+Runtime activation, overhead measurement and the accounted+unaccounted
+reconciliation need a restart and remain pending a supervised manual run; the
+live server was not restarted or contacted.
+
+### C30c-1 — resource-specific diagnostics
 
 Run only after a phase/work-accounting signal:
 
