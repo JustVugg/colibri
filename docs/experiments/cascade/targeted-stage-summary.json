@@ -1,0 +1,86 @@
+{
+  "id": "CASCADE-Q36-G5-TARGETED-STAGE-001",
+  "unmodified_prefix_store": {
+    "source_commit": "ba3daa7f3c53276f7c9383ee4a39ac4ff4ef726c",
+    "tests": 6,
+    "all_pass": true,
+    "host_sha256": "7ff9a14efa371767310b3c5805ac8497d86b6f8f98e0daabc5c18393ad64d574",
+    "wall_s": 10.804072899991297
+  },
+  "fixture_binding": {
+    "source_commit": "a99666bbad739323785b6efa95495bb21bae4228",
+    "tests": 9,
+    "all_pass": true,
+    "original128_preserved": true,
+    "wall_s": 1.5170402000076137
+  },
+  "source_controls": [
+    {
+      "path": "c/tests/test_qwen36_prefix_store.py",
+      "byte_identical_to_base": true,
+      "current_sha256": "9dfcef97a8f8da3f2b3969762a97bafc2393485c0d17f05206a4708a3c670439",
+      "base_sha256": "9dfcef97a8f8da3f2b3969762a97bafc2393485c0d17f05206a4708a3c670439"
+    },
+    {
+      "path": "c/tests/test_makefile_deps.py",
+      "byte_identical_to_base": true,
+      "current_sha256": "86138a5096674e494a4374d1aa78221662257ae97e947ede481790b0b32d975a",
+      "base_sha256": "86138a5096674e494a4374d1aa78221662257ae97e947ede481790b0b32d975a"
+    },
+    {
+      "path": "c/tests/test_makefile_vk_obj.py",
+      "byte_identical_to_base": true,
+      "current_sha256": "e9aa0379df5618aa05940e96cf0e4cca7d4caf2f0aeca67faef6d472578d343a",
+      "base_sha256": "e9aa0379df5618aa05940e96cf0e4cca7d4caf2f0aeca67faef6d472578d343a"
+    },
+    {
+      "path": "c/colibri.c",
+      "byte_identical_to_base": true,
+      "current_sha256": "e932efc452e1e21576d27bf43c322bcda4df90c8159fff7f56bab8cd29a8f331",
+      "base_sha256": "e932efc452e1e21576d27bf43c322bcda4df90c8159fff7f56bab8cd29a8f331"
+    }
+  ],
+  "OLMOE_rule_identical_to_base": true,
+  "focused_probes": [
+    {
+      "condition": "sanitized",
+      "OLMOE_command_found": true,
+      "Vulkan_preprocessing_succeeded": true
+    },
+    {
+      "condition": "explicit-native",
+      "OLMOE_command_found": true,
+      "Vulkan_preprocessing_succeeded": true
+    }
+  ],
+  "interpretation": "320 fixture resolves the six native prefix-store errors under the unchanged contract; dedicated routing keeps128 and320 workload geometries separate. Focused Make/Vulkan probes succeed in both environments but do not reproduce or close the original all-target/flavour/full-suite failures.",
+  "C_admission": {
+    "original_preflight_complete": false,
+    "v2_preflight_complete": true,
+    "native_sources_verified": 666,
+    "sealed_cached_entries": 135,
+    "configured_raw_entries": 295,
+    "configured_unique_entries": 291,
+    "duplicate_aliases": {
+      "tests/test_v4_hybrid_policy.exe": 2,
+      "tests/test_k3_fill_budget.exe": 2,
+      "tests/test_v4_gpu_devices.exe": 2,
+      "tests/test_v4_bank_pair.exe": 2
+    },
+    "allowed_planned_refresh": [
+      "tests/test_olmoe_segment_lifecycle.exe"
+    ],
+    "historical_compiler_byte_identity": "not retrospectively reconstructed; current compiler hash and prior path/version are explicit"
+  },
+  "G5": "HOLD",
+  "remaining": [
+    "Evaluate separately frozen C continuation; admission is not execution/pass",
+    "Original full-suite Make/Vulkan inspection negatives remain unresolved despite focused non-reproduction",
+    "Fresh configured Python regression must bind prefix320 separately from mandatory128 fixture",
+    "Actual-recipient HTTP/tool/cancel/default/rollback audit remains disabled pending evaluation/release",
+    "Partial G3, other-model transfer, unknown CUDA binary source revision and reviewed integration remain open"
+  ],
+  "GPU_jobs": 0,
+  "old_negatives_waived": false,
+  "promoted": false
+}

@@ -1,0 +1,133 @@
+{
+  "id": "CASCADE-V4-HYBRID-STATE-SUMMARY-001",
+  "result_sha256": "4416d10a369441c524955cdb7841ac9da1a1a60f6e0b007993cfbd39f2e7d33f",
+  "plan_sha256": "1e272dc8c2c30928f3b1f915fdecdee9a475787ee80bb377fc9a5f0e79786b9c",
+  "private_patch_sha256": "a73dca8e7ea3896c39547327bfe77ca9872852e3ffd2dc79423eb1a9d2e597f2",
+  "candidate_source_sha256_sealed_after_execution": "bd926c0fc3075b2deacc93999c6e74566089ab69b0573752cbd00c856ff5fb49",
+  "decision": "PRIVATE_HYBRID_STATE_PASS; opaque indexer alone in symbol union, not full-link/regression/G5",
+  "owner_all_defined_names_equal": true,
+  "owner_all_undefined_sets_equal": true,
+  "owner_undefined_count": 69,
+  "helper_cells": {
+    "T0D0": {
+      "GPU_TIER": 0,
+      "DUAL_EXPERT_LOADER": 0,
+      "definitions": [],
+      "undefined": [],
+      "object_sha256": "550cf45382255e29e31fa0528434e31257dc67356ba94c3387e55c94cbf749b5"
+    },
+    "T0D1": {
+      "GPU_TIER": 0,
+      "DUAL_EXPERT_LOADER": 1,
+      "definitions": [],
+      "undefined": [],
+      "object_sha256": "550cf45382255e29e31fa0528434e31257dc67356ba94c3387e55c94cbf749b5"
+    },
+    "T1D0": {
+      "GPU_TIER": 1,
+      "DUAL_EXPERT_LOADER": 0,
+      "definitions": [
+        "coli_v4_gpu_resident_first",
+        "coli_v4_hot_split_auto",
+        "coli_v4_hot_split_on",
+        "coli_v4_hybrid_enabled",
+        "g_v4_hyb_cpu_n",
+        "g_v4_hyb_fill_bw",
+        "g_v4_hyb_gpu_n",
+        "g_v4_hyb_host_bw",
+        "g_v4_hyb_skip_n",
+        "g_v4_hyb_upload_n"
+      ],
+      "undefined": [
+        "atoi",
+        "getenv"
+      ],
+      "object_sha256": "81a1647048c6921c4332d2f4d219415a65cac2758e9cd703c415f5e5c20a1481"
+    },
+    "T1D1": {
+      "GPU_TIER": 1,
+      "DUAL_EXPERT_LOADER": 1,
+      "definitions": [
+        "coli_v4_gpu_resident_first",
+        "coli_v4_hot_split_auto",
+        "coli_v4_hot_split_on",
+        "coli_v4_hybrid_enabled",
+        "g_v4_hyb_cpu_n",
+        "g_v4_hyb_fill_bw",
+        "g_v4_hyb_gpu_n",
+        "g_v4_hyb_host_bw",
+        "g_v4_hyb_skip_n",
+        "g_v4_hyb_upload_n"
+      ],
+      "undefined": [
+        "atoi",
+        "getenv"
+      ],
+      "object_sha256": "73a559312db84d1ea71a277169673685df8d6ee4a39d0c81caf610c91a5c5518"
+    }
+  },
+  "fresh_process_cases": 24,
+  "total_checks": 10416,
+  "case_coverage": {
+    "T1D0": [
+      "P00",
+      "P01",
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "P06",
+      "P07",
+      "P08",
+      "P09",
+      "P10",
+      "P11"
+    ],
+    "T1D1": [
+      "P00",
+      "P01",
+      "P02",
+      "P03",
+      "P04",
+      "P05",
+      "P06",
+      "P07",
+      "P08",
+      "P09",
+      "P10",
+      "P11"
+    ]
+  },
+  "remaining_original_symbol_union": [
+    "coli_v4_indexer_compressed_values"
+  ],
+  "preprocess_commands": 6,
+  "compile_commands": 10,
+  "nm_commands": 6,
+  "links": 2,
+  "native_selector_processes": 24,
+  "executor_wall_s": 14.771693899994716,
+  "scope": "Private real selectors/storage, actual T1D1 owner objects, 2x2 helper visibility, two reference variants and cross-TU fresh-process CPU oracle. Not a production/full link, model or performance trial.",
+  "cost_scope": "Nested times not additive; startup profiles are correctness cases, not timing replicates or model workload blocks",
+  "qualified_artifacts_reused_without_retest": [
+    "layer helper",
+    "HEAD_CACHE",
+    "engine-config helper"
+  ],
+  "all_other_original_inputs_unchanged": true,
+  "original_objects_unchanged": true,
+  "remaining_integration_blockers": [
+    "layer-helper fixture/Make oracle gate",
+    "shared scratch consumer helper prerequisite",
+    "layer-resident owner-codegen qualification"
+  ],
+  "repository_native_source_changed": false,
+  "integrated": false,
+  "installed_changed": false,
+  "GPU_jobs": 0,
+  "full_links": 0,
+  "full_regression_retries": 0,
+  "native_regression_inventory_execution_credit": 0,
+  "old_negatives_waived": false,
+  "G5": "HOLD; opaque indexer and integration/native/Python/G3/model/recipient gaps remain"
+}

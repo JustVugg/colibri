@@ -1,0 +1,66 @@
+{
+  "id": "CASCADE-V4-ENGINE-CONFIG-SCOPE-001",
+  "review_commit": "25ec367a1d3198356c8018c59e6c45b55e878870",
+  "native_source_commit": "e434b69acad4cd134ef80a06f5825fec24ef9e25",
+  "driver_sha256": "9536e2d58fc4d430fce8db7b1c30ac0870f56878dd03ea024dbe12527e38e092",
+  "head_closure_sha256": "d07674d1cf05f05872695269faf2cee805e12becdb17a6b28ef20ae3b9a405d3",
+  "original_accessor": {
+    "symbol": "coli_v4_engine_config",
+    "definition_sha256": "8741d9e910e889b12e6058a0e6113b1ab70c9e35aa440aea4480df9d197433cb",
+    "definition": "const ColiDeepSeekV4Config *coli_v4_engine_config(const ColiV4Engine *engine) {\n    return engine ? &engine->config : NULL;\n}",
+    "source_line": 12681
+  },
+  "source_sha256": "2325bba02b67334d175c87545a75379470da8a264f5a4cd52ac26c74b1942a6c",
+  "internal_header_sha256": "15b05f7f3ebea2e55960c37bd301bce53a8607042c0ffd43b941c28fb636e6dc",
+  "owner": "COLI_V4_UNIT_RUNTIME",
+  "layout": {
+    "path": "c/deepseek_v4_internal.h",
+    "struct": "ColiV4Engine",
+    "struct_line": 1294,
+    "field": "ColiDeepSeekV4Config config",
+    "layout_copy_or_guess_allowed": false
+  },
+  "mechanism": "Packaging a real const configuration pointer accessor; no configuration validation, copy, allocation, RNG or backend invocation in its unchanged body",
+  "separate_open_groups": {
+    "hybrid_state": [
+      "coli_v4_gpu_resident_first",
+      "coli_v4_hot_split_on",
+      "coli_v4_hybrid_enabled",
+      "g_v4_hyb_cpu_n",
+      "g_v4_hyb_gpu_n",
+      "g_v4_hyb_upload_n"
+    ],
+    "opaque_indexer": [
+      "coli_v4_indexer_compressed_values"
+    ]
+  },
+  "alternatives": [
+    {
+      "choice": "NO_CHANGE",
+      "decision": "Current runtime/default incumbent, no uncertainty reduction"
+    },
+    {
+      "choice": "link whole RUNTIME",
+      "decision": "Deferred: engine/store/lifetime dependencies exceed one-pointer scope"
+    },
+    {
+      "choice": "unchanged-body shared owner-or-helper region",
+      "decision": "Select for private qualification only"
+    },
+    {
+      "choice": "stub, copied engine layout, inline API replacement, production symbol rename, LTO/GC/backend change",
+      "decision": "Reject: changes identity/semantics or hides unresolved ownership"
+    }
+  ],
+  "review_constraints": [
+    "Prior layer-helper patch remains integration HOLD; do not compose or apply it",
+    "No new tests/test_*.c proposal without a complete normal Make/oracle producer; this fixture stays in private qualification directory",
+    "No changes to shared V4_TEST_LINK_OBJS/scratch dependencies in this isolated source-packaging trial",
+    "Preprocessed export equality alone is not actual owner-object qualification; include separate baseline/candidate RUNTIME object checks",
+    "Never co-link helper and owning RUNTIME in a production link; each packaging mode emits exactly one definition"
+  ],
+  "native_source_changes": 0,
+  "native_commands": 0,
+  "G5": "HOLD",
+  "wall_s": 0.06542050000280142
+}

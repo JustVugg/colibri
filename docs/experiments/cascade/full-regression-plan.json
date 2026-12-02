@@ -1,0 +1,52 @@
+{
+  "id": "CASCADE-Q36-G5-CONFIGURED-001",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "purpose": "Fresh full configured Windows CPU regression, not rerun of failed old configuration or actual-recipient GPU/HTTP proof",
+  "source": "Canonical Git archive of frozen HEAD; prior negative receipts remain immutable",
+  "configuration": {
+    "platform": "Windows x86-64 MinGW",
+    "make": "approved w64devkit mingw32-make.exe with explicit POSIX sh and utilities",
+    "compiler": "same pinned Winlibs GCC as retained-build.json",
+    "Make": "ARCH=x86-64-v3 LTO=0 EXTRA_CFLAGS=-D_FILE_OFFSET_BITS=64 -fno-fast-math -ffp-contract=off; preserve Make test-specific flags and normal exclusions",
+    "selector": "DORY_CPU_SAMPLE_RADIX=1 throughout configured C/Python suite; prior matching-header gates and78-method unset/on blocks remain separate evidence",
+    "fixtures": "Hash-verified generated Qwen128 full-layer Torch source/reference and ebits8 conversion; no regeneration",
+    "host": "Reuse pinned CPU qwen36.exe only after matching qwen36.c/tier/header bytes against its source; record host hash after Make stages too",
+    "python": "existing parent interpreter with original dependencies, UTF-8 enabled; generator dependencies remain isolated in private venv",
+    "required": "QWEN36_TINY_REQUIRED=1, QWEN36_RADIX_REQUIRED=1; explicit fixture/engine/ref/CC paths",
+    "CPU_only": true
+  },
+  "stages": [
+    "Make expanded TEST_BINS/flags inventory and full dry-run recipe validation, no C compile at preflight",
+    "Build complete configured TEST_BINS with bounded4-way compilation; preserve first build failure/timeout, no -k/retry",
+    "If build completes, execute every configured C binary serially with per-binary outcomes/log hashes and runtime skip-text ledger",
+    "Build standard test-python native prerequisites; preserve any failure",
+    "Execute all c/tests/test_*.py via standard unittest discovery, recording every status and private traceback hash"
+  ],
+  "skip_ledger": {
+    "known_capability": {
+      "id": "test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_a_changed_turn_reuses_up_to_where_it_changes",
+      "reason": "Existing RESUMES_MIDWAY=False, byte-identity verified in qwen-enabled-results.json",
+      "credit": "Not a pass or missing-fixture waiver"
+    },
+    "others": "Persist every test ID/reason hash and classify capability, missing dependency/model/backend/binary or unresolved; no skip earns passed coverage",
+    "mandatory": "All78 actually-executed IDs from qwen-enabled-results.json must appear as passes in full Python discovery; absent/skip/failure is HOLD"
+  },
+  "decision": {
+    "C_build_failure": "Full C configuration incomplete; keep hold. Python still runs if independent prerequisites allow, so useful coverage is not lost",
+    "test_failure": "Preserve outcomes and continue remaining serial tests within budget; no automatic retry or attribution to radix",
+    "G5": "HOLD until all applicable configured requirements and actual-recipient HTTP/tools/cancel/default/rollback scope are accounted; suite completion is not promotion",
+    "old_negatives": "Never overwritten or relabelled"
+  },
+  "budget": {
+    "maximum_C_build_s": 600,
+    "maximum_C_binary_s": 60,
+    "maximum_C_execution_total_s": 300,
+    "maximum_python_prerequisites_s": 180,
+    "maximum_python_s": 900,
+    "maximum_total_s": 2100,
+    "build_jobs": 4,
+    "GPU_jobs": 0,
+    "automatic_retry": false
+  },
+  "next": "Only after evaluating this receipt, freeze the distinct actual-recipient HTTP/tools/cancellation/artifact/default-selector/rollback qualification; no GPU job is launched by this plan"
+}

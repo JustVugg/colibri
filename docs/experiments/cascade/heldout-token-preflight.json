@@ -1,0 +1,25 @@
+{
+  "scope": "CPU-only native raw-prompt tokenizer preflight, registered JSON route only",
+  "gpu_jobs": 0,
+  "model_loads": 0,
+  "prompts": {
+    "heldout_mid": {
+      "native_prompt_tokens": 263,
+      "generation_budget": 32,
+      "capacity": 2048,
+      "fits": true,
+      "gpu_jobs": 0,
+      "prompt_utf8_sha256": "9dde810892ce8f099da439c5cdcfbe6f4fa846eed5175f83894a6bfbfda2b006"
+    },
+    "heldout_long": {
+      "native_prompt_tokens": 2083,
+      "generation_budget": 32,
+      "capacity": 2048,
+      "fits": false,
+      "gpu_jobs": 0,
+      "prompt_utf8_sha256": "2bb9933c1f6aaa0ead6b74641e7a96cb681b9803f43bf671c85c7c0f6de21625"
+    }
+  },
+  "fits_all": false,
+  "wall_s": 0.36367549998976756
+}

@@ -1,0 +1,125 @@
+{
+  "id": "CASCADE-V4-HEAD-CLOSURE-001",
+  "plan_sha256": "120cb4bbeed284dad15ec54f24f80fd4ab874f02abdf1288eef5481b2c0647b8",
+  "driver_sha256": "0e20e4100b71f8a35e064b6d848674bcb09f992a75e344010b26edb6605ec6ba",
+  "complete": true,
+  "steps": [
+    {
+      "command": [
+        "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+        "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O3",
+        "-march=x86-64-v3",
+        "-fopenmp",
+        "-include",
+        "pthread.h",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-misleading-indentation",
+        "-Wno-unused-function",
+        "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+        "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+        "-DCOLI_V4_GPU_TIER",
+        "-DCOLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER",
+        "-D_FILE_OFFSET_BITS=64",
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-MMD",
+        "-MP",
+        "-MF",
+        "head-cache.d",
+        "-DCOLI_V4_UNIT_HEAD_CACHE",
+        "-c",
+        "deepseek_v4.c",
+        "-o",
+        "head-cache.o"
+      ],
+      "label": "compile-head",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 1.027177500000107,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\nm.exe",
+        "-g",
+        "-P",
+        "head-cache.o"
+      ],
+      "label": "nm-head",
+      "exit_code": 0,
+      "timed_out": false,
+      "owned_job_closed": true,
+      "wall_s": 0.030049599998164922,
+      "log_sha256": "120cb9f71d1d707ed4854ce55037ac365ba27843dda08ab6abb49d8bed0113f5"
+    }
+  ],
+  "compile_commands": 1,
+  "nm_commands": 1,
+  "links": 0,
+  "native_runs": 0,
+  "preprocess_commands": 0,
+  "GPU_jobs": 0,
+  "full_regression_retries": 0,
+  "old_negatives_waived": false,
+  "integrated": false,
+  "G5": "HOLD",
+  "wall_s": 4.365237699996214,
+  "private_directory": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-v4-head-xe962qtd",
+  "native_source_commit": "e434b69acad4cd134ef80a06f5825fec24ef9e25",
+  "native_inputs_verified": 616,
+  "retained_objects_verified": 18,
+  "helper_artifacts_verified": 5,
+  "unchanged_source_sha256": "2325bba02b67334d175c87545a75379470da8a264f5a4cd52ac26c74b1942a6c",
+  "nm_stdout": "__mingw_snprintf U         \ncoli_st_find U         \ncoli_st_read_at U         \ncoli_st_read_at_engine T 220 \ncoli_st_tensor_shard U         \ncoli_v4_head_cache_bytes T 1b0 \ncoli_v4_head_cache_data T 1c0 \ncoli_v4_head_cache_load T 70 \ncoli_v4_head_cache_probe T 0 \nfree U         \nmalloc U         \nmemcpy U         \n",
+  "project_definitions": [
+    "coli_st_read_at_engine",
+    "coli_v4_head_cache_bytes",
+    "coli_v4_head_cache_data",
+    "coli_v4_head_cache_load",
+    "coli_v4_head_cache_probe"
+  ],
+  "project_undefined": [
+    "coli_st_find",
+    "coli_st_read_at",
+    "coli_st_tensor_shard"
+  ],
+  "nonproject_undefined_not_link_verified": [
+    "__mingw_snprintf",
+    "free",
+    "malloc",
+    "memcpy"
+  ],
+  "object_sha256": "33b8985ef86f60050b6f929a5a86aabe2091733af4bc83ac66a798aad23b500d",
+  "depfile_sha256": "93066cbf5474181c17744fdeaaffb914419f58e310767c7e5b07bb182ad773a4",
+  "project_undefined_sealed_providers": {
+    "coli_st_find": [
+      "COLI_V4_UNIT_ST.o"
+    ],
+    "coli_st_read_at": [
+      "COLI_V4_UNIT_ST.o"
+    ],
+    "coli_st_tensor_shard": [
+      "COLI_V4_UNIT_ST.o"
+    ]
+  },
+  "recomputed_original_unresolved_after_object_union": [
+    "coli_v4_engine_config",
+    "coli_v4_gpu_resident_first",
+    "coli_v4_hot_split_on",
+    "coli_v4_hybrid_enabled",
+    "coli_v4_indexer_compressed_values",
+    "g_v4_hyb_cpu_n",
+    "g_v4_hyb_gpu_n",
+    "g_v4_hyb_upload_n"
+  ],
+  "project_export_collisions": [],
+  "all_copied_inputs_unchanged": true,
+  "original_objects_unchanged": true,
+  "scope": "Measured object-symbol union only; no actual link, head-cache I/O/lifecycle, native regression or recipient result",
+  "decision": "UNCHANGED_HEAD_OBJECT_CLOSURE_PASS; eight original names remain in symbol union, G5 HOLD"
+}

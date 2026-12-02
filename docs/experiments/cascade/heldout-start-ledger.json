@@ -1,0 +1,42 @@
+{
+  "experiment": "CASCADE-Q36-G3-001",
+  "maximum_starts": 10,
+  "attempts": [
+    {
+      "phase": "screen",
+      "block": "heldout_mid",
+      "repeat": 0,
+      "radix": 0
+    },
+    {
+      "phase": "screen",
+      "block": "heldout_mid",
+      "repeat": 0,
+      "radix": 1
+    },
+    {
+      "phase": "screen",
+      "block": "heldout_mid",
+      "repeat": 1,
+      "radix": 1
+    },
+    {
+      "phase": "screen",
+      "block": "heldout_mid",
+      "repeat": 1,
+      "radix": 0
+    },
+    {
+      "phase": "screen",
+      "block": "heldout_long",
+      "repeat": 0,
+      "radix": 0
+    },
+    {
+      "phase": "profile",
+      "block": "heldout_mid",
+      "repeat": 0,
+      "radix": 1
+    }
+  ]
+}

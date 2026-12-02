@@ -1,0 +1,35 @@
+{
+  "id": "CASCADE-Q36-G5-GENERATE-001",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "prerequisite": "fixture-repair-results.json complete, exit0, zero failed/error/skipped events",
+  "purpose": "Provision existing mandatory generated-model oracle fixtures, not new optimisation or recipient gain",
+  "dependencies": {
+    "environment": "new isolated venv under approved private opencode temp; no system-site-packages",
+    "torch": "https://download-r2.pytorch.org/whl/cpu/torch-2.9.1%2Bcpu-cp313-cp313-win_amd64.whl#sha256=404a7ab2fffaf2ca069e662f331eb46313692b2f1630df2720094284f390ccef",
+    "torch_HEAD_bytes": 110859971,
+    "transformers": "5.24.1",
+    "safetensors": "0.8.0",
+    "numpy": "2.2.6",
+    "policy": "binary wheels only; dry-run resolution first; HEAD all resolved wheels and cap total500MiB; pin resolved URL/version/hash receipt before installation"
+  },
+  "fixture": {
+    "generator": "c/tools/make_qwen36_tiny.py",
+    "arguments": "--ref-mode full --vocab128 --seed20260817 --emit-ref ref_full.json",
+    "converter": "c/tools/convert_qwen36.py --ebits8",
+    "oracle": "Existing independent Torch full-layer greedy/teacher-forcing reference; not C-derived",
+    "CPU_only": true,
+    "network_after_install": "HF_HUB_OFFLINE=1 and TRANSFORMERS_OFFLINE=1"
+  },
+  "budget": {
+    "maximum_total_wall_s": 900,
+    "maximum_step_wall_s": 360,
+    "maximum_resolved_wheel_bytes": 524288000,
+    "maximum_private_environment_bytes": 2147483648,
+    "GPU_model_starts": 0,
+    "concurrency": 1,
+    "automatic_retry": false
+  },
+  "preservation": "Canonical immutable Git snapshot; private package cache, environment and generated tensors; installed runtime/models unchanged; original failures remain",
+  "next": "Build retained CPU host and execute mandatory seed/dump/TF/prefix/control suites in unset/on selector states; sampling fixture paths must resolve on Windows; API/tools/full-suite remain separately required",
+  "G5": "HOLD; generated fixture presence alone is not executed regression coverage"
+}

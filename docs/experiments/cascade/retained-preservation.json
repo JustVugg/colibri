@@ -1,0 +1,16 @@
+{
+  "scope": "Read-only post-trial hashes against pre-trial inventory/copied reference identities",
+  "checks": {
+    "config.json": true,
+    "gguf.json": true,
+    "tokenizer.json": true,
+    "tokenizer_config.json": true,
+    "generation_config.json": true,
+    "full_original_weights": true,
+    "original_weights_size": true,
+    "installed_reference_coli_cuda.dll": true,
+    "installed_reference_cudart64_12.dll": true
+  },
+  "passed": true,
+  "does_not_prove": "No claim about unrelated installed files or task-quality regression coverage"
+}

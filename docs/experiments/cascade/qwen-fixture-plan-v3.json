@@ -1,0 +1,25 @@
+{
+  "id": "CASCADE-Q36-G5-GENERATE-003",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "resume_prior_receipt": "qwen-fixture-build-v2.json",
+  "reason": "GENERATE-002 resolved dependencies successfully, then Windows cp1252 read of pip's UTF-8 metadata raised UnicodeDecodeError before any installation. Decode UTF-8 explicitly and resume the content-hashed successful resolution checkpoint; do not recreate venv or repeat resolution.",
+  "preservation": "Both prior failures/receipts/logs remain immutable; no expected numerical/fixture/protocol assertion changed",
+  "dependencies": {
+    "torch": "https://download-r2.pytorch.org/whl/cpu/torch-2.9.1%2Bcpu-cp314-cp314-win_amd64.whl#sha256=f60e2565f261542efac07e25208fb3fc55c6fe82314a5a9cbee971edb5f27713",
+    "transformers": "5.24.1",
+    "safetensors": "0.8.0",
+    "numpy": "2.5.5",
+    "policy": "Reuse successful binary-only resolution, HEAD/cap every wheel, pin URL/version/hash before private installation"
+  },
+  "fixture": "Same existing full-layer128-vocab generator/reference and ebits8 converter; offline CPU generation only",
+  "budget": {
+    "maximum_total_wall_s": 900,
+    "maximum_step_wall_s": 360,
+    "maximum_resolved_wheel_bytes": 524288000,
+    "maximum_private_environment_bytes": 2147483648,
+    "GPU_model_starts": 0,
+    "automatic_retry": false
+  },
+  "stop": "Any remaining setup/generation/conversion failure stops this plan with raw evidence; no repeated dependency/version/precision sweep",
+  "G5": "HOLD; provisioning alone is not regression completion"
+}

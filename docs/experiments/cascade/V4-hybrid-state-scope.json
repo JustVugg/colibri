@@ -1,0 +1,110 @@
+{
+  "id": "CASCADE-V4-HYBRID-STATE-SCOPE-001",
+  "native_source_commit": "e434b69acad4cd134ef80a06f5825fec24ef9e25",
+  "driver_sha256": "5340dadb1fc1d2e65814afcb6e24b1bba8fc6ebfae387fafc4d93af19e1a4eef",
+  "engine_summary_sha256": "89fab8aa75d638300a5f4aa8f631ada4c8b0a2732499769e0bf1cfeea6701cdf",
+  "source_sha256": "2325bba02b67334d175c87545a75379470da8a264f5a4cd52ac26c74b1942a6c",
+  "internal_header_sha256": "15b05f7f3ebea2e55960c37bd301bce53a8607042c0ffd43b941c28fb636e6dc",
+  "owner": "COLI_V4_UNIT_BLOCK_HYBRID",
+  "six_original_unresolved_names": [
+    "coli_v4_gpu_resident_first",
+    "coli_v4_hot_split_on",
+    "coli_v4_hybrid_enabled",
+    "g_v4_hyb_cpu_n",
+    "g_v4_hyb_gpu_n",
+    "g_v4_hyb_upload_n"
+  ],
+  "required_complete_helper_functions": [
+    "coli_v4_hybrid_enabled",
+    "coli_v4_hot_split_auto",
+    "coli_v4_hot_split_on",
+    "coli_v4_gpu_resident_first"
+  ],
+  "required_external_storage": [
+    "g_v4_hyb_fill_bw",
+    "g_v4_hyb_host_bw",
+    "g_v4_hyb_gpu_n",
+    "g_v4_hyb_cpu_n",
+    "g_v4_hyb_upload_n",
+    "g_v4_hyb_skip_n"
+  ],
+  "private_storage": "g_v4_hot_split_auto plus original function-local caches",
+  "function_definitions": [
+    {
+      "symbol": "coli_v4_gpu_resident_first",
+      "definition_sha256": "c43538dc7001963d69c9057831db54c699b2ece12360287cddb30a7d123ec880",
+      "definition": "int coli_v4_gpu_resident_first(void) {\n#ifdef COLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER\n    static int on = -1;\n    if (on < 0) {\n        const char *setting = getenv(\"V4_GPU_RESIDENT_FIRST\");\n        on = setting && atoi(setting) != 0;\n    }\n    return on;\n#else\n    /* only the dual-loader pipeline has VRAM-first lookups: without it every\n     * routed expert is still looked up, so its RAM pins must stay */\n    return 0;\n#endif\n}",
+      "source_line": 6363
+    },
+    {
+      "symbol": "coli_v4_hot_split_auto",
+      "definition_sha256": "59fcf2eb756b36130bf54e4cd4c79dc6e4095398ef2dd4bcc7a2f33fbd0d41f0",
+      "definition": "void coli_v4_hot_split_auto(int on) { g_v4_hot_split_auto = on; }",
+      "source_line": 6186
+    },
+    {
+      "symbol": "coli_v4_hot_split_on",
+      "definition_sha256": "2467e4060e272a24114533579bb391b92c7e3093e22f86156036f031abc2c2d5",
+      "definition": "int coli_v4_hot_split_on(void) {\n    static int setting = -2;\n    if (setting == -2) {\n        const char *text = getenv(\"V4_HOT_SPLIT\");\n        setting = text && *text ? atoi(text) != 0 : -1;\n    }\n    return setting >= 0 ? setting : g_v4_hot_split_auto;\n}",
+      "source_line": 6187
+    },
+    {
+      "symbol": "coli_v4_hybrid_enabled",
+      "definition_sha256": "a36ba220c7f1d08024db45cf13415941c7f233f4b588fd62382e973daa2f3ee2",
+      "definition": "int coli_v4_hybrid_enabled(void) {\n    static int on = -1;\n    if (on < 0) {\n        const char *setting = getenv(\"DSV4_HYBRID\");\n        on = setting && atoi(setting) != 0;\n    }\n    return on;\n}",
+      "source_line": 6165
+    }
+  ],
+  "storage_declarations": [
+    {
+      "declaration": "static int g_v4_hot_split_auto;",
+      "source_line": 6182
+    },
+    {
+      "declaration": "double g_v4_hyb_fill_bw;   /* experts/s uploaded, EMA */",
+      "source_line": 6217
+    },
+    {
+      "declaration": "double g_v4_hyb_host_bw;   /* experts/s host-computed, EMA */",
+      "source_line": 6218
+    },
+    {
+      "declaration": "unsigned long long g_v4_hyb_gpu_n, g_v4_hyb_cpu_n;",
+      "source_line": 6219
+    },
+    {
+      "declaration": "unsigned long long g_v4_hyb_upload_n, g_v4_hyb_skip_n;",
+      "source_line": 6220
+    }
+  ],
+  "ownership_contract": "One actual definition for each of six external data objects and four public functions per selected owner/helper link. Setter/getter share one private auto value. Preserve function-local cache initializers; no per-observer statics/copies or reset seam.",
+  "cache_semantics": {
+    "DSV4_HYBRID": "Once per process, missing/empty/non-numeric/0 =>0; atoi nonzero incl negative/prefix forms =>1; later env changes ignored",
+    "V4_HOT_SPLIT": "Once per process, missing/empty selects auto forever; nonempty text caches atoi!=0 incl whitespace/nonnumeric=>0. Auto setter still changes returned raw int when auto selected; explicit selection ignores auto.",
+    "V4_GPU_RESIDENT_FIRST": "With GPU_TIER+DUAL, once-per-process atoi!=0; without DUAL real original branch returns0 for every env. Without GPU_TIER these functions/storage are not emitted."
+  },
+  "exclude": [
+    "V4HotGroup",
+    "v4_hot_group_run",
+    "dsv4_cuda_expert_group",
+    "all unrelated decode counters/EMAs",
+    "opaque indexer layout/accessor"
+  ],
+  "opaque_indexer_separate": "coli_v4_indexer_compressed_values",
+  "live_donor_document_sha256": {
+    "DORY_OPTIMISATION.pdl.json": "1f4283cdcc3f32f8ea4aec1fb929336fc0e0bb712386825d0453963bdfff8acb",
+    "SEQUENTIAL_DOE.md": "417ddb4281dae677dce81d2781fe64784412bc6057d33e342af56338a6246714",
+    "CAUSAL_MODEL.md": "9b0d445a671a22e192f0b33cc9b9d9f37d1da27ac27403a2b9d6429ebbd1351d",
+    "OPTIMIZATION_LEDGER.md": "ee1842beec2453c8a4db4754bb9d71803af67ac93b80299c970c15c29b96d9e1",
+    "COORDINATION.md": "32115ce79c634be5b4d4a51d0cfd2af269423d813d11ca5239d8565a6c7fa1f1",
+    "ROADMAP.md": "e3f183926b2c8d50bb991c5b401e2e7b760a73c2598e9071a23ee8cac02f3f56",
+    "LANDSCAPE.md": "3db6d0d6664c507b6e7bf963c6fb6381786740902c3fe605ecc1042f685458b6",
+    "TRANSFER_REGISTRY.json": "35def9ab5e4d31576ae859f268e158fc7a0491ebe96e9ed103a9a755eadf51a2",
+    "CALR_ROUTE.md": "ecaa49da22abdf544c3d95e47df088956c68aab0adaa60351169a24d81a209d6",
+    "WORKLOAD_MANIFEST.json": "4c4d430e5f0a20c024bfe8113a65ae250c9e3a55133fe2f985b5d32d9575c2ab"
+  },
+  "native_commands": 0,
+  "native_source_changes": 0,
+  "G5": "HOLD",
+  "wall_s": 0.0762789000000339
+}

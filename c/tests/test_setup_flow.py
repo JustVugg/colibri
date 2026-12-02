@@ -2064,13 +2064,44 @@ class ServerControl(HomeTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.pids = []              # pids start_server returned: known before the pidfile exists
+        # Retain waitable process identities, not just pidfile snapshots. On
+        # Windows a pid can report an exit code before fixture files are released.
+        self.processes = []
+        spawn = setup_flow.spawn_detached
+
+        def owned_spawn(*args, **kwargs):
+            process = spawn(*args, **kwargs)
+            self.processes.append(process)
+            return process
+
+        patcher = mock.patch.object(setup_flow, "spawn_detached", side_effect=owned_spawn)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.addCleanup(self.cleanup_server)
 
     def cleanup_server(self):
+        # The handles belong to this fixture. Waiting also covers a launch that
+        # failed before returning its PID or writing a complete pidfile.
+        for process in self.processes:
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=10)
+            if sys.platform == "win32":
+                import ctypes
+                from ctypes import wintypes
+                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+                kernel.WaitForSingleObject.restype = wintypes.DWORD
+                self.assertEqual(kernel.WaitForSingleObject(int(process._handle), 10000), 0,
+                                 "owned server has not finished termination")
         pidfile = setup_flow.serve_pidfile(self.port)
-        pids = set(self.pids)
+        # Avoid signalling a re-used PID once its captured process has exited.
+        owned = {process.pid for process in self.processes}
+        pids = set(self.pids) - owned
         try:
-            pids.add(int(Path(pidfile).read_text().split()[0]))
+            pid = int(Path(pidfile).read_text().split()[0])
+            if pid not in owned:
+                pids.add(pid)
         except (OSError, ValueError, IndexError):   # IndexError: created, not yet written
             pass
         for pid in pids:

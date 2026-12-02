@@ -1,0 +1,451 @@
+{
+  "id": "CASCADE-V4-HYBRID-STATE-QUALIFICATION-001",
+  "status": "FROZEN_NOT_IMPLEMENTED_OR_EXECUTED",
+  "scope_sha256": "76d1a6e5ce0c7d516ccc1f612c6af82c33d991be480407121713ab1680067de8",
+  "engine_summary_sha256": "89fab8aa75d638300a5f4aa8f631ada4c8b0a2732499769e0bf1cfeea6701cdf",
+  "head_closure_sha256": "d07674d1cf05f05872695269faf2cee805e12becdb17a6b28ef20ae3b9a405d3",
+  "original_closure_sha256": "2977c37bb4d432436da7137f663afbc657e3637776fc6d48919e7279bb8be231",
+  "layer_summary_sha256": "a687ef021c708fce30e6f03bacd29ee3b6ae50e48d59e1cf0cd1b8e437cf9293",
+  "provider_plan_sha256": "4a2b35328a2772ac2187bd2314fdc4056da560b8289d8bd4a0b6b86e019f8f39",
+  "procedure": "ADAPTIVE_TRANSFER_DOE; source/storage/behavior qualification, not performance screening",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "hypothesis": "Shared unchanged selector bodies and real zero-initialized storage can be isolated without GPU computation, duplicate state, changed cache/auto semantics or production owner drift",
+  "alternatives": [
+    {
+      "choice": "NO_CHANGE",
+      "decision": "Runtime/default incumbent; no new closure evidence"
+    },
+    {
+      "choice": "real shared ownership group",
+      "decision": "Selected for private qualification only"
+    },
+    {
+      "choice": "move only six missing names",
+      "decision": "Reject: loses auto setter/private state and companion storage ownership"
+    },
+    {
+      "choice": "copy static caches, stub flags/counters, parse as exact1 or change defaults",
+      "decision": "Reject: breaks original atoi/cache/raw-auto semantics"
+    },
+    {
+      "choice": "whole BLOCK_HYBRID/full link retry",
+      "decision": "Reject: unrelated engine/kernel dependencies exceed bounded closure scope"
+    }
+  ],
+  "implementation": {
+    "phase": "New private sealed original-source copy; only deepseek_v4.c may change among original inputs. No integration or prior patch composition.",
+    "helper_unit": "COLI_V4_UNIT_HYBRID_STATE_HELPER",
+    "shared_guard": "(defined(COLI_V4_UNIT_BLOCK_HYBRID) || defined(COLI_V4_UNIT_HYBRID_STATE_HELPER)) && defined(COLI_V4_GPU_TIER)",
+    "move": "Exactly four verbatim function definitions and all five frozen declaration lines (private auto plus six external data objects); preserve local static initializers and inner DUAL guard. Remove originals once, owner continues emitting exactly once.",
+    "do_not_move": [
+      "V4HotGroup",
+      "v4_hot_group_run",
+      "dsv4_cuda_expert_group",
+      "all unrelated decode counters/EMAs",
+      "opaque indexer layout/accessor"
+    ],
+    "unchanged": [
+      "all headers/layouts",
+      "Makefiles",
+      "generated unit metadata",
+      "production target lists",
+      "public APIs",
+      "model/precision/cache/RNG"
+    ],
+    "fixtures": "Private qualification directory only, not rule-derived suite inventory. Separate observer TU references actual extern storage; original-body/declaration reference uses reference-only namespace for all public funcs/data.",
+    "reference_boundary": "Reference namespace is test-only independent oracle state, never a second production owner. No production function/data rename or storage reset hooks."
+  },
+  "toolchain": {
+    "compiler": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\gcc.exe",
+    "compiler_sha256": "7e7ed95e0333c76afa593cbb732a4f22c37a9420b091a66b0ebb27077bf3a9b4",
+    "nm": {
+      "path": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\nm.exe",
+      "sha256": "8caa517c26c786feae41f97b42f9942a25a44d8662feab2c1c5943055f47710c",
+      "version": "GNU nm (Binutils for MinGW-W64 x86_64, built by Brecht Sanders, r3) 2.47.20260726"
+    },
+    "flags": "Captured child-Make flags; four explicit GPU_TIER/DUAL cells replace those two defines only, all FP/LTO/architecture flags fixed. Production owner controls use original T1D1 flags.",
+    "environment": "Reuse allowlist policy. Explicitly set/remove three selector vars per frozen profile before process start; no inherited contamination or CPATH/LIBRARY_PATH injection."
+  },
+  "build_branch_matrix": [
+    {
+      "id": "T0D0",
+      "GPU_TIER": 0,
+      "DUAL_EXPERT_LOADER": 0,
+      "coded_row": [
+        1,
+        -1,
+        -1,
+        1
+      ],
+      "helper_project_exports": [],
+      "native_profile_runs": 0
+    },
+    {
+      "id": "T0D1",
+      "GPU_TIER": 0,
+      "DUAL_EXPERT_LOADER": 1,
+      "coded_row": [
+        1,
+        -1,
+        1,
+        -1
+      ],
+      "helper_project_exports": [],
+      "native_profile_runs": 0
+    },
+    {
+      "id": "T1D0",
+      "GPU_TIER": 1,
+      "DUAL_EXPERT_LOADER": 0,
+      "coded_row": [
+        1,
+        1,
+        -1,
+        -1
+      ],
+      "helper_project_exports": [
+        "coli_v4_gpu_resident_first",
+        "coli_v4_hot_split_auto",
+        "coli_v4_hot_split_on",
+        "coli_v4_hybrid_enabled",
+        "g_v4_hyb_cpu_n",
+        "g_v4_hyb_fill_bw",
+        "g_v4_hyb_gpu_n",
+        "g_v4_hyb_host_bw",
+        "g_v4_hyb_skip_n",
+        "g_v4_hyb_upload_n"
+      ],
+      "native_profile_runs": 12
+    },
+    {
+      "id": "T1D1",
+      "GPU_TIER": 1,
+      "DUAL_EXPERT_LOADER": 1,
+      "coded_row": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "helper_project_exports": [
+        "coli_v4_gpu_resident_first",
+        "coli_v4_hot_split_auto",
+        "coli_v4_hot_split_on",
+        "coli_v4_hybrid_enabled",
+        "g_v4_hyb_cpu_n",
+        "g_v4_hyb_fill_bw",
+        "g_v4_hyb_gpu_n",
+        "g_v4_hyb_host_bw",
+        "g_v4_hyb_skip_n",
+        "g_v4_hyb_upload_n"
+      ],
+      "native_profile_runs": 12
+    }
+  ],
+  "matrix_scope": "Full-rank 2x2 branch/visibility proof, no fitted throughput interaction or pooled replicates. Tier-off cells have no exported helper and no selector executable; no invented inactive-path measurements.",
+  "fresh_process_profiles": [
+    {
+      "id": "P00",
+      "initial_env": {
+        "DSV4_HYBRID": null,
+        "V4_HOT_SPLIT": null,
+        "V4_GPU_RESIDENT_FIRST": null
+      },
+      "auto_before_first_call": 0,
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": true,
+        "hot_explicit": null,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      }
+    },
+    {
+      "id": "P01",
+      "initial_env": {
+        "DSV4_HYBRID": "",
+        "V4_HOT_SPLIT": "",
+        "V4_GPU_RESIDENT_FIRST": ""
+      },
+      "auto_before_first_call": 7,
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": true,
+        "hot_explicit": null,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      }
+    },
+    {
+      "id": "P02",
+      "initial_env": {
+        "DSV4_HYBRID": "0",
+        "V4_HOT_SPLIT": "0",
+        "V4_GPU_RESIDENT_FIRST": "0"
+      },
+      "auto_before_first_call": -3,
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": false,
+        "hot_explicit": 0,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      }
+    },
+    {
+      "id": "P03",
+      "initial_env": {
+        "DSV4_HYBRID": "1",
+        "V4_HOT_SPLIT": "1",
+        "V4_GPU_RESIDENT_FIRST": "1"
+      },
+      "auto_before_first_call": 0,
+      "independent_expected": {
+        "hybrid": 1,
+        "hot_uses_auto": false,
+        "hot_explicit": 1,
+        "resident_dual0": 0,
+        "resident_dual1": 1
+      }
+    },
+    {
+      "id": "P04",
+      "initial_env": {
+        "DSV4_HYBRID": "-1",
+        "V4_HOT_SPLIT": "-1",
+        "V4_GPU_RESIDENT_FIRST": "-1"
+      },
+      "auto_before_first_call": 7,
+      "independent_expected": {
+        "hybrid": 1,
+        "hot_uses_auto": false,
+        "hot_explicit": 1,
+        "resident_dual0": 0,
+        "resident_dual1": 1
+      }
+    },
+    {
+      "id": "P05",
+      "initial_env": {
+        "DSV4_HYBRID": "2",
+        "V4_HOT_SPLIT": "2",
+        "V4_GPU_RESIDENT_FIRST": "2"
+      },
+      "auto_before_first_call": -3,
+      "independent_expected": {
+        "hybrid": 1,
+        "hot_uses_auto": false,
+        "hot_explicit": 1,
+        "resident_dual0": 0,
+        "resident_dual1": 1
+      }
+    },
+    {
+      "id": "P06",
+      "initial_env": {
+        "DSV4_HYBRID": "junk",
+        "V4_HOT_SPLIT": "junk",
+        "V4_GPU_RESIDENT_FIRST": "junk"
+      },
+      "auto_before_first_call": 0,
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": false,
+        "hot_explicit": 0,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      }
+    },
+    {
+      "id": "P07",
+      "initial_env": {
+        "DSV4_HYBRID": "  +1tail",
+        "V4_HOT_SPLIT": "  +1tail",
+        "V4_GPU_RESIDENT_FIRST": "  +1tail"
+      },
+      "auto_before_first_call": 7,
+      "independent_expected": {
+        "hybrid": 1,
+        "hot_uses_auto": false,
+        "hot_explicit": 1,
+        "resident_dual0": 0,
+        "resident_dual1": 1
+      }
+    },
+    {
+      "id": "P08",
+      "initial_env": {
+        "DSV4_HYBRID": "1",
+        "V4_HOT_SPLIT": "0",
+        "V4_GPU_RESIDENT_FIRST": "0"
+      },
+      "auto_before_first_call": -3,
+      "independent_expected": {
+        "hybrid": 1,
+        "hot_uses_auto": false,
+        "hot_explicit": 0,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      }
+    },
+    {
+      "id": "P09",
+      "initial_env": {
+        "DSV4_HYBRID": "0",
+        "V4_HOT_SPLIT": "1",
+        "V4_GPU_RESIDENT_FIRST": "0"
+      },
+      "auto_before_first_call": 0,
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": false,
+        "hot_explicit": 1,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      }
+    },
+    {
+      "id": "P10",
+      "initial_env": {
+        "DSV4_HYBRID": "0",
+        "V4_HOT_SPLIT": "0",
+        "V4_GPU_RESIDENT_FIRST": "1"
+      },
+      "auto_before_first_call": 7,
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": false,
+        "hot_explicit": 0,
+        "resident_dual0": 0,
+        "resident_dual1": 1
+      }
+    },
+    {
+      "id": "P11",
+      "initial_env": {
+        "DSV4_HYBRID": "0",
+        "V4_HOT_SPLIT": "   ",
+        "V4_GPU_RESIDENT_FIRST": "0"
+      },
+      "auto_before_first_call": -3,
+      "independent_expected": {
+        "hybrid": 0,
+        "hot_uses_auto": false,
+        "hot_explicit": 0,
+        "resident_dual0": 0,
+        "resident_dual1": 0
+      }
+    }
+  ],
+  "within_process_actions": [
+    "Before first calls assert all six candidate/reference external objects zero; set auto to row's signed value through real setter",
+    "Compare cold selectors to original-body reference AND explicit independent atoi/cache/branch oracle",
+    "Change each env to opposite numeric decision after first call; cached hybrid/resident-first/explicit-hot decisions must not change",
+    "Call actual auto setter with [0,1,-3,7,0]; unset/empty initial hot follows raw auto int despite later env text, explicit hot remains cached",
+    "Separate observer TU returns addresses and updates all six real objects; compare with main extern addresses, assert candidate and reference namespaces distinct",
+    "Write/read/update gpu/cpu/upload/skip values and both exact binary-fraction EMAs across TUs; prove alias coherence and non-target preservation, no lost duplicate storage",
+    "Repeat getters within the same process as semantic checks only, not independent replicates; no cache-reset seam or environment-based rerun"
+  ],
+  "storage_vectors": {
+    "unsigned_counters": [
+      "0ULL",
+      "1ULL",
+      "17ULL",
+      "ULLONG_MAX"
+    ],
+    "counter_wrap": "Defined unsigned ULLONG_MAX+1 wraps to0 across TU writes",
+    "double_EMAs": [
+      "0.0",
+      "0.5",
+      "1.25",
+      "32.0"
+    ],
+    "getter_side_effects": "Selector calls must not mutate any of the six external objects",
+    "oracle": "Use frozen per-profile expected constants plus original reference; do not derive expected decisions by calling the candidate or copying its parser"
+  },
+  "stages": [
+    {
+      "id": "S0-source",
+      "gate": "Allowed exact move, unchanged declarations/bodies/local caches/guards/headers/Make/production list; otherwise HOLD"
+    },
+    {
+      "id": "S1-preprocess",
+      "gate": "Original/candidate T1D1 owner external functions/storage and literal-preserving moved bodies equal. Helper full-rank cells emit ten project symbols with tier on, none with tier off; exclude split-line static headers by declaration prefix, not whitelist."
+    },
+    {
+      "id": "S2-owner",
+      "gate": "Actual original/candidate BLOCK_HYBRID T1D1 objects: project definition names/kinds and all undefined sets equal; each function/storage owner once. Never co-link control objects."
+    },
+    {
+      "id": "S3-helper",
+      "gate": "Compile/nm all four helper cells. Tier-on four strong function+six zero-initialized data symbols, private auto/cache not globally exported, no project/backend undefineds; tier-off no globals/undefineds. Preserve actual CRT getenv/integer-conversion dependencies, compare reference nonproject dependency sets."
+    },
+    {
+      "id": "S4-reference-fixture",
+      "gate": "Build original bodies/declarations for T1D0/T1D1 references; one common harness and separate observer TU. Two helper+reference+fixture links only, no owner/backend object. Preserve types and actual storage, no copied observer definitions."
+    },
+    {
+      "id": "S5-fresh-process",
+      "gate": "Exactly twelve frozen rows per tier-on binary, twenty-four fresh CPU processes total. All cold/cache/auto/shared-storage/reference/independent oracle checks must pass. Any failed row stops; never retry it."
+    },
+    {
+      "id": "S6-union",
+      "gate": "Reuse sealed retained/layer/head/engine-config symbols and T1D1 helper only. No collisions/new project deps; predicted original union is opaque indexer alone. Exclude owner controls/reference namespace; not actual full-link proof."
+    }
+  ],
+  "limits": {
+    "compiler_jobs": 1,
+    "preprocess_commands": 6,
+    "preprocess_total_s": 30,
+    "compile_commands": 10,
+    "compile_total_s": 180,
+    "nm_commands": 6,
+    "nm_total_s": 15,
+    "links": 2,
+    "link_total_s": 30,
+    "native_selector_processes": 24,
+    "native_total_s": 30,
+    "total_wall_s": 300,
+    "GPU_jobs": 0,
+    "full_links": 0,
+    "full_regression_retries": 0,
+    "automatic_retries": 0
+  },
+  "compile_accounting": {
+    "owner_controls": 2,
+    "helper_cells": 4,
+    "reference_variants": 2,
+    "common_harness": 1,
+    "separate_observer": 1
+  },
+  "nm_accounting": {
+    "owner_controls": 2,
+    "helper_cells": 4
+  },
+  "prediction_if_all_gates_pass": {
+    "original_unresolved_union": [
+      "coli_v4_indexer_compressed_values"
+    ],
+    "is_measured_result": false
+  },
+  "currently_measured_original_unresolved_union": [
+    "coli_v4_gpu_resident_first",
+    "coli_v4_hot_split_on",
+    "coli_v4_hybrid_enabled",
+    "coli_v4_indexer_compressed_values",
+    "g_v4_hyb_cpu_n",
+    "g_v4_hyb_gpu_n",
+    "g_v4_hyb_upload_n"
+  ],
+  "reuse": "Seal-check qualified layer/head/engine artifacts without rebuilding/rerunning them. Source snippets/gates only this freeze; no native commands released/executed.",
+  "stop": "Any identity, source, ownership, branch, state, symbol, row, process or timeout failure stops and retains the negative. No automatic continuation, reset seam, weaker oracle, extra provider or retry.",
+  "scope_limit": "No actual GPU/HIP/backend call, inference gain, model transfer, opaque indexer layout change, integration, Make fixes, original link/regression/API/G3/G5 credit",
+  "integration_blockers_retained": [
+    "layer-helper fixture/Make oracle gate",
+    "shared scratch consumer helper prerequisite",
+    "layer-resident owner-codegen qualification"
+  ],
+  "native_commands_executed_this_freeze": 0,
+  "integrated": false,
+  "G5": "HOLD"
+}

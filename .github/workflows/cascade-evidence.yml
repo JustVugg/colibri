@@ -1,0 +1,59 @@
+name: Cascade evidence
+on:
+  push:
+    branches: ['feat/colibri-optimisation-cascade']
+    paths:
+      - 'c/tools/cascade/**'
+      - 'c/qwen36_sample.h'
+      - 'c/coli_env.h'
+      - 'c/Makefile'
+      - 'c/tests/test_qwen36_sample*'
+      - 'docs/experiments/cascade/**'
+      - 'docs/ENVIRONMENT.md'
+      - 'docs/experiments/dory-native/TRANSFER_REGISTRY.json'
+      - '.github/workflows/cascade-evidence.yml'
+  pull_request:
+    paths:
+      - 'c/tools/cascade/**'
+      - 'c/qwen36_sample.h'
+      - 'c/coli_env.h'
+      - 'c/Makefile'
+      - 'c/tests/test_qwen36_sample*'
+      - 'docs/experiments/cascade/**'
+      - 'docs/ENVIRONMENT.md'
+      - 'docs/experiments/dory-native/TRANSFER_REGISTRY.json'
+      - '.github/workflows/cascade-evidence.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python c/tools/cascade/test_registry.py -v
+      - run: python c/tools/cascade/test_serving.py -v
+      - run: python c/tools/cascade/test_holdout.py -v
+      - run: python c/tools/cascade/test_retained.py -v
+      - run: python c/tools/cascade/test_regression.py -v
+      - run: python c/tools/cascade/test_discrimination.py -v
+      - run: python c/tools/cascade/test_fixture_repair.py -v
+      - run: python c/tools/cascade/test_full_regression.py -v
+      - run: python c/tools/cascade/test_targeted_discrimination.py -v
+      - run: python c/tools/cascade/test_v4_closure.py -v
+      - run: python c/tools/cascade/test_v4_helper_execution.py -v
+      - run: python c/tools/cascade/test_v4_remaining.py -v
+      - run: python c/tools/cascade/test_v4_engine_config.py -v
+      - run: python c/tools/cascade/test_v4_engine_execution.py -v
+      - run: python c/tools/cascade/test_v4_hybrid_state.py -v
+      - run: python c/tools/cascade/test_v4_hybrid_execution.py -v
+      - run: python c/tools/cascade/test_v4_indexer_scope.py -v
+      - run: python c/tools/cascade/test_v4_indexer_execution.py -v
+      - run: python c/tools/cascade/test_v4_indexer_continuation.py -v
+      - run: python c/tools/cascade/test_v4_exact_link_plan.py -v
+      - run: python c/tools/cascade/test_v4_exact_link_execution.py -v
+      - run: python c/tools/check_env_registry.py
+      - run: python c/tools/cascade/qualify_retained.py --cc gcc --cpu-only --output cascade-ci-retained.json

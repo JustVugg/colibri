@@ -1,0 +1,34 @@
+{
+  "id": "CASCADE-Q36-G5-GENERATE-002",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "supersedes_setup_only": "GENERATE-001 stopped before dependency resolution/install: cp313 wheel unsupported by actual CPython3.14.6. Preserve qwen-fixture-build.json, its private log and5.60s cost.",
+  "prerequisite": "fixture-repair-results.json complete/exit0/no skips or errors; wheel ABI must match sys.version_info before venv creation",
+  "purpose": "Explicit interpreter-ABI setup correction, not an automatic repeat, model optimisation or waived negative",
+  "dependencies": {
+    "environment": "new isolated venv; private package cache; no system-site-packages",
+    "torch": "https://download-r2.pytorch.org/whl/cpu/torch-2.9.1%2Bcpu-cp314-cp314-win_amd64.whl#sha256=f60e2565f261542efac07e25208fb3fc55c6fe82314a5a9cbee971edb5f27713",
+    "torch_HEAD_bytes": 112826644,
+    "transformers": "5.24.1",
+    "safetensors": "0.8.0",
+    "numpy": "2.5.5",
+    "numpy_cp314_win_amd64_bytes": 12710543,
+    "policy": "Binary-only resolution first, cap500MiB via HEAD; freeze every resolved package URL/version/hash before installation"
+  },
+  "fixture": {
+    "generator": "Existing c/tools/make_qwen36_tiny.py --ref-mode full --vocab128 --seed20260817 --emit-ref",
+    "converter": "Existing c/tools/convert_qwen36.py --ebits8",
+    "oracle": "Independent Torch full-layer greedy/teacher-forcing reference, never C-derived",
+    "CPU_only": true,
+    "offline_generation": true
+  },
+  "budget": {
+    "maximum_total_wall_s": 900,
+    "maximum_step_wall_s": 360,
+    "maximum_resolved_wheel_bytes": 524288000,
+    "maximum_private_environment_bytes": 2147483648,
+    "GPU_model_starts": 0,
+    "automatic_retry": false
+  },
+  "stop": "Any new dependency/generator/converter failure is preserved and stops this plan; no version sweep or hidden retry",
+  "G5": "HOLD; fixture generation alone is not executed seed/dump/TF/API/tools/cancel/full-suite coverage"
+}

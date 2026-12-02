@@ -1,0 +1,106 @@
+{
+  "scope": "Recorded native request stderr snapshots; not a physical GPU-exclusion proof",
+  "runs": [
+    {
+      "phase": "diagnostic",
+      "block": "short",
+      "repeat": 0,
+      "radix": 0,
+      "log_hash_matches": true,
+      "full_chain_activated": true,
+      "fallback_error_matches": 0,
+      "passed": true
+    },
+    {
+      "phase": "diagnostic",
+      "block": "long",
+      "repeat": 0,
+      "radix": 0,
+      "log_hash_matches": true,
+      "full_chain_activated": true,
+      "fallback_error_matches": 0,
+      "passed": true
+    },
+    {
+      "phase": "screen",
+      "block": "short",
+      "repeat": 0,
+      "radix": 0,
+      "log_hash_matches": true,
+      "full_chain_activated": true,
+      "fallback_error_matches": 0,
+      "passed": true
+    },
+    {
+      "phase": "screen",
+      "block": "short",
+      "repeat": 0,
+      "radix": 1,
+      "log_hash_matches": true,
+      "full_chain_activated": true,
+      "fallback_error_matches": 0,
+      "passed": true
+    },
+    {
+      "phase": "screen",
+      "block": "short",
+      "repeat": 1,
+      "radix": 1,
+      "log_hash_matches": true,
+      "full_chain_activated": true,
+      "fallback_error_matches": 0,
+      "passed": true
+    },
+    {
+      "phase": "screen",
+      "block": "short",
+      "repeat": 1,
+      "radix": 0,
+      "log_hash_matches": true,
+      "full_chain_activated": true,
+      "fallback_error_matches": 0,
+      "passed": true
+    },
+    {
+      "phase": "screen",
+      "block": "long",
+      "repeat": 0,
+      "radix": 0,
+      "log_hash_matches": true,
+      "full_chain_activated": true,
+      "fallback_error_matches": 0,
+      "passed": true
+    },
+    {
+      "phase": "screen",
+      "block": "long",
+      "repeat": 0,
+      "radix": 1,
+      "log_hash_matches": true,
+      "full_chain_activated": true,
+      "fallback_error_matches": 0,
+      "passed": true
+    },
+    {
+      "phase": "screen",
+      "block": "long",
+      "repeat": 1,
+      "radix": 1,
+      "log_hash_matches": true,
+      "full_chain_activated": true,
+      "fallback_error_matches": 0,
+      "passed": true
+    },
+    {
+      "phase": "screen",
+      "block": "long",
+      "repeat": 1,
+      "radix": 0,
+      "log_hash_matches": true,
+      "full_chain_activated": true,
+      "fallback_error_matches": 0,
+      "passed": true
+    }
+  ],
+  "passed": true
+}

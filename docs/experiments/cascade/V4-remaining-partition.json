@@ -1,0 +1,177 @@
+{
+  "id": "CASCADE-V4-REVIEW-PARTITION-001",
+  "source_commit": "e434b69acad4cd134ef80a06f5825fec24ef9e25",
+  "driver_sha256": "dc6b2e5f3508ff3d772a91d622c351fd78353c4861d2708e6c3857131e8960c7",
+  "helper_summary_sha256": "a687ef021c708fce30e6f03bacd29ee3b6ae50e48d59e1cf0cd1b8e437cf9293",
+  "original_closure_sha256": "2977c37bb4d432436da7137f663afbc657e3637776fc6d48919e7279bb8be231",
+  "helper_patch_sha256": "b810d3321ee8be535801364e4149162d3344798f90780deea10b97ed6d365b6e",
+  "review_disposition": "PRIVATE_HELPER_PROOF_RETAINED; INTEGRATION_HOLD",
+  "review_findings": [
+    {
+      "id": "V4-REVIEW-001",
+      "severity": "integration_blocker",
+      "finding": "New fixture calls reference-only symbols but proposal supplies neither reference producer nor explicit Make gate. Rule-derived inventory does not auto-register arbitrary .c files; do not infer a new suite failure just from its presence.",
+      "evidence": "c/Makefile:538-551 and private candidate fixture/absence of tests/test_v4_layer_gpu_helpers$(EXE):",
+      "required": "Keep fixture private or provide reviewed standalone oracle build and explicit gated rule before integration."
+    },
+    {
+      "id": "V4-REVIEW-002",
+      "severity": "integration_blocker",
+      "finding": "Shared V4_TEST_LINK_OBJS now includes helper, but dsv4-route-scratch-test's submake request does not build helper. First-use target may lack its object; source finding only, no CUDA/scratch link run.",
+      "evidence": "tests/test_v4_route_scratch_cuda.c Makefile.deepseek-v4.units Makefile.deepseek-v4\n\t$(MAKE) -f Makefile.deepseek-v4 ARCH=$(ARCH) deepseek-v4-test-objs \\\n\t\tCOLI_V4_UNIT_ST.o COLI_V4_UNIT_CONFIG.o COLI_V4_UNIT_MATH.o COLI_V4_UNIT_SPARSE_ATTENTION.o \\\n\t\tCOLI_V4_UNIT_ROUTE_BF16.o COLI_V4_UNIT_RESOURCE_PLAN.o COLI_V4_UNIT_PROMPT.o \\\n\t\tCOLI_V4_UNIT_NATIVE_QUANT.o COLI_V4_UNIT_NATIVE_QUANT_DUAL.o COLI_V4_UNIT_NATIVE_QUANT_ROWS16.o \\\n\t\tCOLI_V4_UNIT_EXPERT_ROWS16.o $(V4_HOT_TEST_OBJ) $(V4_BATCH_TEST_OBJ) \\\n\t\tbackend_loader_dsv4.o COLI_V4_UNIT_GPU_HOOK.o\n\t$(CC) $(CFLAGS) -DCOLI_V4_TEST_HOOKS $< $(filter-out COLI_V4_UNIT_GPU.o,$(V4_TEST_LINK_OBJS)) \\\n\t\tCOLI_V4_UNIT_GPU_HOOK.o -o dsv4_route_scratch_cuda_test$(EXE) -pthread $(LDFLAGS)\n\t./dsv4_route_scratch_cuda_test$(EXE) 0\n\t./dsv4_route_scratch_cuda_test$(EXE) 1",
+      "required": "Cover all consumers of changed link list with explicit helper build/prerequisites and fake-compiler first-use test; no GPU execution needed."
+    },
+    {
+      "id": "V4-REVIEW-003",
+      "severity": "qualification_boundary",
+      "finding": "Moving internal-header inclusion before resident reference aliases changes declaration ordering; resident preprocessed exports/accessor tokens match, but full resident object/engine was not compiled.",
+      "required": "Retain scope boundary; separately gate resident compile/declaration correctness before repository integration."
+    }
+  ],
+  "partition": [
+    {
+      "group": "hybrid_state",
+      "unit": "COLI_V4_UNIT_BLOCK_HYBRID",
+      "original_missing_names": [
+        "coli_v4_hybrid_enabled",
+        "coli_v4_hot_split_on",
+        "coli_v4_gpu_resident_first",
+        "g_v4_hyb_cpu_n",
+        "g_v4_hyb_gpu_n",
+        "g_v4_hyb_upload_n"
+      ],
+      "functions": [
+        {
+          "symbol": "coli_v4_gpu_resident_first",
+          "definition_sha256": "c43538dc7001963d69c9057831db54c699b2ece12360287cddb30a7d123ec880",
+          "definition": "int coli_v4_gpu_resident_first(void) {\n#ifdef COLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER\n    static int on = -1;\n    if (on < 0) {\n        const char *setting = getenv(\"V4_GPU_RESIDENT_FIRST\");\n        on = setting && atoi(setting) != 0;\n    }\n    return on;\n#else\n    /* only the dual-loader pipeline has VRAM-first lookups: without it every\n     * routed expert is still looked up, so its RAM pins must stay */\n    return 0;\n#endif\n}",
+          "source_line": 6363
+        },
+        {
+          "symbol": "coli_v4_hot_split_on",
+          "definition_sha256": "2467e4060e272a24114533579bb391b92c7e3093e22f86156036f031abc2c2d5",
+          "definition": "int coli_v4_hot_split_on(void) {\n    static int setting = -2;\n    if (setting == -2) {\n        const char *text = getenv(\"V4_HOT_SPLIT\");\n        setting = text && *text ? atoi(text) != 0 : -1;\n    }\n    return setting >= 0 ? setting : g_v4_hot_split_auto;\n}",
+          "source_line": 6187
+        },
+        {
+          "symbol": "coli_v4_hybrid_enabled",
+          "definition_sha256": "a36ba220c7f1d08024db45cf13415941c7f233f4b588fd62382e973daa2f3ee2",
+          "definition": "int coli_v4_hybrid_enabled(void) {\n    static int on = -1;\n    if (on < 0) {\n        const char *setting = getenv(\"DSV4_HYBRID\");\n        on = setting && atoi(setting) != 0;\n    }\n    return on;\n}",
+          "source_line": 6165
+        }
+      ],
+      "storage_declarations": [
+        "unsigned long long g_v4_hyb_gpu_n, g_v4_hyb_cpu_n;",
+        "unsigned long long g_v4_hyb_upload_n, g_v4_hyb_skip_n;"
+      ]
+    },
+    {
+      "group": "head_cache",
+      "unit": "COLI_V4_UNIT_HEAD_CACHE",
+      "original_missing_names": [
+        "coli_v4_head_cache_load"
+      ],
+      "functions": [
+        {
+          "symbol": "coli_v4_head_cache_load",
+          "definition_sha256": "701b7633627ff6d53ea7202d1039aa24d749db637c7c09d55436631570670dec",
+          "definition": "int coli_v4_head_cache_load(ColiV4Engine *engine,\n                            const ColiSafetensorsIndex *index,\n                            char *error, size_t error_size) {\n    if (!engine || !index) {\n        snprintf(error, error_size, \"head cache requires a V4 engine\");\n        return -1;\n    }\n    const ColiSafetensorsTensor *head;\n    if (find_head(index, &head, error, error_size)) return -1;\n    unsigned char *data = malloc((size_t)head->nbytes);\n    int shard = coli_st_tensor_shard(index, head);\n    if (!data || coli_st_read_at(index, shard, (uint64_t)head->off,\n                                 (size_t)head->nbytes, data)) {\n        free(data);\n        snprintf(error, error_size, \"cannot load resident BF16 head.weight\");\n        return -1;\n    }\n    free(engine->head_cache.data);\n    engine->head_cache.data = data;\n    engine->head_cache.bytes = head->nbytes;\n    engine->head_cache.offset = (uint64_t)head->off;\n    engine->head_cache.shard = shard;\n    return 0;\n}",
+          "source_line": 1458
+        }
+      ],
+      "storage_declarations": []
+    },
+    {
+      "group": "indexer_view",
+      "unit": "COLI_V4_UNIT_INDEXER",
+      "original_missing_names": [
+        "coli_v4_indexer_compressed_values"
+      ],
+      "functions": [
+        {
+          "symbol": "coli_v4_indexer_compressed_values",
+          "definition_sha256": "8fc1ef740f80bef5af247f810737c0ce4820aff0b183775950085b9b20320ef5",
+          "definition": "const float *coli_v4_indexer_compressed_values(\n    const ColiDeepSeekV4Indexer *state) {\n    return state ? state->compressed : NULL;\n}",
+          "source_line": 5269
+        }
+      ],
+      "storage_declarations": []
+    },
+    {
+      "group": "engine_view",
+      "unit": "COLI_V4_UNIT_RUNTIME",
+      "original_missing_names": [
+        "coli_v4_engine_config"
+      ],
+      "functions": [
+        {
+          "symbol": "coli_v4_engine_config",
+          "definition_sha256": "8741d9e910e889b12e6058a0e6113b1ab70c9e35aa440aea4480df9d197433cb",
+          "definition": "const ColiDeepSeekV4Config *coli_v4_engine_config(const ColiV4Engine *engine) {\n    return engine ? &engine->config : NULL;\n}",
+          "source_line": 12681
+        }
+      ],
+      "storage_declarations": []
+    }
+  ],
+  "group_risks": {
+    "hybrid_state": "Six names under GPU_TIER: getenv/atoi cached selectors plus shared mutable counters. hot_split also depends on g_v4_hot_split_auto/real setter; keep process caching, defaults, DUAL_EXPERT_LOADER branch and single storage ownership. Never duplicate static state or stub flags.",
+    "head_cache": "Real allocation/read/error/cache replacement behavior. Whole existing unchanged unit has no predicted retained-symbol collision; all three direct ST calls have sealed providers. Symbol closure would not test I/O/lifecycle behavior.",
+    "indexer_view": "compressed accessor uses private Indexer layout in INDEXER (with separate macro-renamed snapshot copy); do not guess or expose layout solely to force link.",
+    "engine_view": "One null-safe engine->config pointer accessor, engine layout is in internal header. Whole RUNTIME drags engine/store lifetime; extract only under a separately qualified ownership-preserving split."
+  },
+  "ranked_options": [
+    {
+      "rank": 1,
+      "choice": "Unchanged HEAD_CACHE object-only closure",
+      "rationale": "No source repair; one compile/nm can test predicted full provider coverage from retained ST, removes one original name if true. Lowest immediate dependency uncertainty/cost."
+    },
+    {
+      "rank": 2,
+      "choice": "engine-config accessor packaging",
+      "rationale": "Tiny body but new source edit/ownership/behavior proof needed; defer behind unchanged-unit discriminator."
+    },
+    {
+      "rank": 3,
+      "choice": "hybrid selector/counter shared unit",
+      "rationale": "Six names but static initialization/shared state and feature branches make a naive copied shim unsafe; separate process/branch tests needed."
+    },
+    {
+      "rank": 4,
+      "choice": "private indexer accessor layout",
+      "rationale": "Opaque type and snapshot aliases require deliberate internal ownership design; no type punning."
+    }
+  ],
+  "head_cache_prediction": {
+    "exports": [
+      "coli_st_read_at_engine",
+      "coli_v4_head_cache_bytes",
+      "coli_v4_head_cache_data",
+      "coli_v4_head_cache_load",
+      "coli_v4_head_cache_probe"
+    ],
+    "project_dependencies": [
+      "coli_st_find",
+      "coli_st_tensor_shard",
+      "coli_st_read_at"
+    ],
+    "sealed_providers": {
+      "coli_st_find": [
+        "COLI_V4_UNIT_ST.o"
+      ],
+      "coli_st_tensor_shard": [
+        "COLI_V4_UNIT_ST.o"
+      ],
+      "coli_st_read_at": [
+        "COLI_V4_UNIT_ST.o"
+      ]
+    },
+    "predicted_export_collisions": [],
+    "is_measured_object_closure": false
+  },
+  "native_commands": 0,
+  "GPU_jobs": 0,
+  "integrated": false,
+  "G5": "HOLD",
+  "wall_s": 0.02807060000486672
+}

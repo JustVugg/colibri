@@ -1,0 +1,109 @@
+{
+  "id": "CASCADE-V4-HEAD-CLOSURE-001",
+  "status": "FROZEN_NOT_EXECUTED",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "review_partition_sha256": "cc75a628be825b871e27ca777fad350293f76fcf0a2b0d346fa4ec7eb132955d",
+  "original_closure_sha256": "2977c37bb4d432436da7137f663afbc657e3637776fc6d48919e7279bb8be231",
+  "provider_plan_sha256": "4a2b35328a2772ac2187bd2314fdc4056da560b8289d8bd4a0b6b86e019f8f39",
+  "helper_summary_sha256": "a687ef021c708fce30e6f03bacd29ee3b6ae50e48d59e1cf0cd1b8e437cf9293",
+  "hypothesis": "Existing unchanged HEAD_CACHE unit's project undefineds are exactly covered by sealed ST; no duplicate project exports or new transitive project dependency",
+  "configuration": "Original Windows/LTO=0 child-Make flags, including GPU_TIER and DUAL_EXPERT_LOADER. No code/selector/context/model changes; build scope only.",
+  "private_copy": "New approved-temp copy of original sealed native inputs; no candidate integration or cache writes",
+  "compiler_sha256": "7e7ed95e0333c76afa593cbb732a4f22c37a9420b091a66b0ebb27077bf3a9b4",
+  "command": [
+    "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+    "-D_GNU_SOURCE",
+    "-D_FILE_OFFSET_BITS=64",
+    "-O3",
+    "-march=x86-64-v3",
+    "-fopenmp",
+    "-include",
+    "pthread.h",
+    "-Wall",
+    "-Wextra",
+    "-Wno-unused-parameter",
+    "-Wno-misleading-indentation",
+    "-Wno-unused-function",
+    "-DCOLI_V4_MAX_PIN_SLOTS_PER_LAYER=16",
+    "-DCOLI_V4_PIN_RAMP_REQUESTS=24",
+    "-DCOLI_V4_GPU_TIER",
+    "-DCOLI_V4_EXPERIMENTAL_DUAL_EXPERT_LOADER",
+    "-D_FILE_OFFSET_BITS=64",
+    "-fno-fast-math",
+    "-ffp-contract=off",
+    "-MMD",
+    "-MP",
+    "-MF",
+    "head-cache.d",
+    "-DCOLI_V4_UNIT_HEAD_CACHE",
+    "-c",
+    "deepseek_v4.c",
+    "-o",
+    "head-cache.o"
+  ],
+  "nm_command": [
+    "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\dory-tools\\winlibs\\mingw64\\bin\\nm.exe",
+    "-g",
+    "-P",
+    "head-cache.o"
+  ],
+  "admission": [
+    "Verify all original native input, compiler/nm, retained object and helper artifact seals",
+    "Copy unchanged source/headers privately; compare source bytes before compile",
+    "One compile then one nm inspection; preserve exits/timeouts/owned-job state; any unexpected result stops, no retries"
+  ],
+  "oracles": {
+    "strong_project_definitions_exact": [
+      "coli_st_read_at_engine",
+      "coli_v4_head_cache_bytes",
+      "coli_v4_head_cache_data",
+      "coli_v4_head_cache_load",
+      "coli_v4_head_cache_probe"
+    ],
+    "project_undefined_exact": [
+      "coli_st_find",
+      "coli_st_read_at",
+      "coli_st_tensor_shard"
+    ],
+    "project_undefined_covered_by_retained": {
+      "coli_st_find": [
+        "COLI_V4_UNIT_ST.o"
+      ],
+      "coli_st_tensor_shard": [
+        "COLI_V4_UNIT_ST.o"
+      ],
+      "coli_st_read_at": [
+        "COLI_V4_UNIT_ST.o"
+      ]
+    },
+    "no_project_export_collision_with_retained_or_private_helper": true,
+    "recomputed_original_unresolved_after_object_union_expected": [
+      "coli_v4_engine_config",
+      "coli_v4_gpu_resident_first",
+      "coli_v4_hot_split_on",
+      "coli_v4_hybrid_enabled",
+      "coli_v4_indexer_compressed_values",
+      "g_v4_hyb_cpu_n",
+      "g_v4_hyb_gpu_n",
+      "g_v4_hyb_upload_n"
+    ],
+    "do_not_claim": "No actual link performed; eight remaining names are a predicted/recomputed symbol-union boundary, not a successful full link or native regression."
+  },
+  "limits": {
+    "compiler_jobs": 1,
+    "compile_commands": 1,
+    "compile_timeout_s": 30,
+    "nm_commands": 1,
+    "nm_timeout_s": 5,
+    "total_wall_s": 45,
+    "preprocess_commands": 0,
+    "links": 0,
+    "native_runs": 0,
+    "GPU_jobs": 0,
+    "full_regression_retries": 0,
+    "automatic_retries": 0
+  },
+  "stop": "On unexpected undefined/duplicate/missing symbol or any process/identity failure, HOLD. No source repair, extra provider, link, native I/O test or whole regression follows automatically.",
+  "scope": "One unchanged unit's object-symbol closure only. Helper patch remains integration HOLD; original G3/G5/Python/recipient gaps remain.",
+  "G5": "HOLD"
+}
