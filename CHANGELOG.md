@@ -25,7 +25,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   launch: it is set up while the kernel before it ends, and its first statement waits for that kernel's
   writes. The 14 kernels of Inkling and Inkling-2 and Kimi K3's two had no such wait, so they could start
   reading their input before the kernel ahead had finished writing it (no wrong answer was seen). They wait
-  now, and `test_cuda_pdl_wait.py` covers their files. KairaCode found it for Inkling in #3177.
+  now, and `test_cuda_pdl_wait.py` covers their files. KairaCode found it for Inkling in #3177, after
+  adding the same wait to the 30 kernels of DFlash, DeepSeek V4's chain and GLM-5.3's chain (#3081).
 - **Vulkan: GLM-5.3's and DeepSeek V4's prompts keep their chunk beside the KV planned for the whole
   context.** Planned at the first request (`COLI_KV_PLAN`), GLM-5.3's float16 MLA mirror for 131072
   positions took the free memory a prompt chunk is sized from: on an RTX PRO 4000 with 62 GB, GLM-5.3 Flash
@@ -136,6 +137,56 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   download size like a weight file, so after the first run `coli start` said the installation was not
   complete, and a new `coli setup` fetched the repository's copy again over the model's own history. The
   engine's `.coli_*` files now count at any size, and a download keeps the one on disk. (#3211)
+- **The gateway runs a POST only when it comes from no other site, and the UI's page-only routes answer
+  only this machine.** A POST whose `Origin` names another site runs only when `--cors-origin` allows that
+  site; one with no `Origin` (a script, an SDK) or from a page this server serves runs as before (#3014).
+  `/agents`, `/models/`, `/web/` and
+  `/doc/extract` check the caller's address as well as its headers, so a UI that listens beyond loopback
+  answers them only to this machine; `--allow-remote-ui` (`COLI_UI_ALLOW_REMOTE=1`) opens them for
+  Docker's port mapping or a reverse proxy (#3013). Both by giri-kondisetty.
+- **A browser on this machine opens an API-key-protected gateway's chat without the key.** The UI hands a
+  loopback page an HttpOnly session cookie, so the real key never has to be pasted into the page (#3190,
+  ZacharyZcR, for #2063).
+- **Vulkan: the tier sizes itself after the driver counts the mapped-weights window again.** The start
+  asks for the window in 1 GiB blocks and frees them; a driver that reports the freed budget late left
+  the tier a budget of 0 on some starts, every expert on the CPU (Inkling-2-Mini on an RX 9060 XT). The
+  start now waits, bounded at 3 s, as the trunk-first ask did (#3150, wenmiI, for #3148).
+- **Vulkan chain fixes.** `vkc_reserve` opens the frame again when freeing the old buffer submitted it, the
+  rest of #2793 (#3187); the KDA rows and DeepSeek V4's tiled scores give the same bits as their twins on
+  an RTX 3070 (#3189), both by kreuzzelg; the staging buffer's free-memory check covers the bytes it asks
+  for (#3154, for #2975) and a give-back keeps its books when a picked block does not empty (#3036, for
+  #3035), both by ZacharyZcR.
+- **Tool calls.** The arguments of Inkling-2's, Kimi K3's and Mistral's tool calls stay valid JSON, with no
+  NaN or Infinity, as the other parsers' do (#3146, chuenchen309; #3051, KairaCode). Qwen-form arguments
+  take their type through `anyOf`, `oneOf`, `allOf` and `$ref`, the schemas pydantic and FastMCP write
+  (#3022, for #3021), and `/v1/messages` splits off the reasoning of the models that open it themselves
+  (Flint, Muse Spark, Mistral-Large-4) (#3024, for #3023), both by ZacharyZcR.
+- **The chat.** The text the model reads (the web search prompt, the tools and their results, attached
+  documents) is in English whatever the page's language (#3205), and `context_compaction: "auto"` decides
+  on the engine's count of the prompt instead of an estimate from its characters (#3195), both by
+  GrahamIrwin.
+- **The machine the setup sees.** A container's memory limit bounds the total the model is chosen for
+  (#3030, #3031); a container's CPU quota bounds the OpenMP team where the topology cannot be read (#3038,
+  #3106); a team probe catches a VM or WSL2 guest that shows more CPUs than it runs at once (146 s against
+  7.3 s in #3044, #3045); WSL2's virtual disk is of an unknown kind instead of a hard disk (#3025, #3026);
+  mountinfo options with spaces no longer stop `coli plan` (#3000); Apple Silicon's thread team comes from
+  its tiers' names (MiMo-V2.6 on an M5 Pro 0.60 -> 1.18 tok/s, #2938, #2999); the download says what it
+  is waiting for (#2970, #3001); the engines print their resident memory in one unit (#3032, #3033). All
+  by ZacharyZcR.
+- **Inkling.** A GGUF's small tensors in a block type (AtomicChat's Q8_0 ones) are dequantized at load
+  (#3040, rylos, for #3039); Inkling-2's Vulkan chain caps its plan at a long context and gives the tier
+  back what it lacks (#3091); the MTP drafts fall back to the whole vocabulary when the adaptive one is
+  empty (#3049); the drafts' int4 head is built from a GGUF's own rows (#3145, wenmiI).
+- **Windows.** MSYS2's gcc 16 finds libgomp when `-lgomp` is missing (#2617, Marouane-elfadli); the
+  converters close their shards and the test suites run (#3080), the CUDA checkpoint's same-file check
+  uses the file's identity (#3084), stdin polling sees a broken pipe (#3057).
+- **More fixes from contributors.** The loader refuses a tensor whose element count does not match before
+  it reads it (#1824, Xore); CUDA's dense matmul decodes bf16 (#1620, DebugSultan); `COLI_NO_OMP_TUNE`
+  keeps the plan from choosing GLM's thread team (#2962) and a disk prefix checkpoint with the MTP head
+  holds zeros where the head writes nothing (#2963), both by Avicennasis; a qwen38 layer cache stops
+  growing under 1 GB of free RAM (#3082, KairaCode); and 27 fixes by rudycelekli across the chat's
+  streaming, the MCP server, the API's compaction and stop reasons, the setup and the converters
+  (#2444-#2483).
 
 ### New
 
@@ -271,6 +322,58 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - **`DSV4_CUDA_REQUIRE=1` makes DeepSeek V4 exit when its GPU tier does not start** (missing
   backend DLL or CUDA runtime, init failure, unsupported device), with the cause on stderr,
   instead of running the whole model on the CPU at a fraction of the speed. Default off.
+- **Qwen3.6 on CUDA: the int4 g64 container tuned card by card** (CoTi1938, #2979-#2998, twenty steps).
+  The prompt cache grows on an L4; routing is specialised for 256 experts; the prompt's attention goes
+  through the tensor cores and is split over long prefixes; device-to-host copies overlap the compute;
+  short and tiled int8 and int4 projections, packed activations reused within a frame, SwiGLU fused with
+  the shared expert, the residual norm fused with RoPE, DeltaNet's convolution and recurrence inputs
+  prepared in parallel, and the routed experts' matmul tiled by expert. Each of A100 SXM4 40 GB, RTX
+  3090, RTX PRO 4000 Blackwell, RTX 4090, RTX 5090, RTX PRO 6000 Blackwell Server Edition and L40S gets
+  the paths measured faster on it, with the FP32 logits the same bit for bit over sixteen workloads. A
+  16,384-token prompt: 4,156 -> 6,887 tok/s on an RTX PRO 4000 (decode 133.7 -> 136.0), 5,552 -> 10,889
+  on an L40S (decode 135.4 -> 148.3).
+- **Qwen-Image-2.1 edits a picture** (Anionex). `coli run --image` and `POST /v1/images/edits` take one
+  reference image and a prompt (#3073): the reference goes through the Qwen3.8 vision tower with its
+  DeepStack features (#2945) and conditions the denoising (#2946), and the chat sends it when a model
+  says it edits (#3158). On Metal the denoiser's projections run on the GPU (`COLI_IMG_METAL=1`, #3074),
+  a GGUF's packed blocks too (#3159): Turbo at 256x256 in two steps on an M5 Pro, 42.2 s -> 14.2 s.
+- **Inkling-2-Mini: the whole CUDA forward as one graph, the MTP drafter on the Vulkan chain**
+  (KairaCode). `INK2_CC_GRAPH=1` (the default) captures a decode step's forward and replays it, with the
+  convolution rings synchronised lazily: int4 g64 on an RTX 5090, 40.0 -> 70.9 tok/s with the same tokens
+  (#3079). `INK2_MTP=1` drafts on the Vulkan dense chain instead of turning it off: 67.1 -> 86.0 tok/s on
+  the same card (#3111).
+- **Kimi K3 reads its routed experts from `COLI_MODEL_MIRROR` copies** through a shared
+  `mirror_policy.h` (mbalser, #3156, part of #812). Kimi K3.1 Pro's int8 container, the primary and two
+  copies on drives of their own: 0.256 -> 0.430 tok/s; on one drive as before.
+- **DeepSeek V4 on AMD cards and small VRAM.** `V4_HOT_SPLIT` keeps the hot experts on the card and
+  computes the rest on the CPU at the same time, on by itself on HIP below 10 GiB: an RX 7600M XT at
+  `--vram 5`, 1.66 -> 3.41 tok/s, the CPU alone 3.14 (#2917); RDNA3 builds 64-lane waves, the FP4 expert
+  group 37-39% faster (#2916); no prompt bank is asked for while the dense mirrors stay in RAM (#2871),
+  all three by kflirik. `V4_ROUTE_FORCED_ONLY` and `V4_RAM_PROMPT_COLD` (off by default) trim a hash
+  layer's routing and keep a prompt's bank reads at the cold end of the RAM cache (#2913, #2912), and the
+  two-run mirror refills on the uploader's stream (#2875), by dcutugno; the FP4 grouped GEMV is 2.65x
+  faster on an RTX 5090 with the same bits (#3113, KairaCode).
+- **DeepSeek V4.1 on a hybrid CPU** (lBroth). The OpenMP team is bound to the performance cores (2.56 ->
+  2.79 tok/s on an i7-13700KF, #2956), and a decode step reads the next layer's likely experts while it
+  computes (2.77 -> 3.10 tok/s on one NVMe, #2942); the hyper-connections' post-mix of a decode step runs
+  on the calling thread (#3093, KairaCode).
+- **Qwen3.6 on the CPU.** `Q36_PRELOAD=1` fills the expert cache in the background, a fresh server's
+  first replies at 9.1-9.9 tok/s instead of 2.8-7.2 (#2910), and CPUs with AVX but no AVX2+FMA get an
+  int8 kernel, 10.0 -> 11.6 tok/s on two Xeon E5-2670 (#2909), both by jva-widget; missed experts are read
+  concurrently with a prefill lookahead and a PILOT worker pool (#2850, veerareddyvishal144); query heads
+  that share a KV head share its loads (#3046), and F16/BF16 matmuls and the gate+up pair run fused
+  (#3047, #3055), by ZacharyZcR.
+- **GLM-5.3 serves FP8 e4m3 checkpoints**, dequantized at load (#3087, KairaCode).
+- **Gateway.** A per-request `seed` reaches the engines that seed (#3143, ZacharyZcR, step 1 of #1698);
+  KV slots go by exact prefix and least recent use (#3048, ZacharyZcR); an engine that stops answering
+  mid-request is restarted after the request's deadline (#2653, ZacharyZcR); `COLI_TOOL_TRACE` writes a
+  JSONL record for each request with tools (#3122, KairaCode).
+- **Smaller pieces.** `tools/convert_basalt_to_gguf.py` turns a Basalt `.basalt` qwen35 pack into a GGUF
+  for qwen36 (#2958); qwen38 reads a chunk's PLE rows once and coalesced (`Q38_PLE_COALESCE`, #3117); the
+  split GEMV partials can live in a kept buffer (`COLI_CUDA_SK_PART=1`, #3005); the Vulkan GEMV goes in
+  groups of four rows past four (#3099); the MTP drafts reuse their scratch (#3052), all by KairaCode;
+  Ledger gets a memory map and a decode window (#3016, ZacharyZcR); the qwen38 fixture generators accept
+  newer transformers (#3085).
 ### Changed
 
 - **GLM-5.3 on the CPU: a prompt in chunks of 1024 rows instead of 128.** Each chunk read every layer's experts
@@ -307,6 +410,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   to the device through one staging buffer (`Q36_GGUF_STAGE_KB`, 64 MiB), and is read back from
   the file only if the CPU ever needs it. New optional backend export:
   `coli_cuda_tensor_upload_rows`.
+- **One copy of each shared helper** (ZacharyZcR, no change in what runs): the gateway's compaction and
+  Inkling's audio in their own modules (#3063, #3060), one `ToolTextStream` for both streaming surfaces
+  (#3037) and one reader of a tool parameter's declared types (#3029), `json_read_int_array`,
+  `coli_falloc`, the logit dump and `vkc_dev2_wanted` each defined once (#3061, #3058, #3059, #3062), qwen36's GGUF CPU MoE through `ExpertStore` leases (#3027), glm53's
+  requests through `serve_codec.h` (#2881), unreferenced code removed (#3193, #3056), and `make check-env`
+  holds the docs to the registry too (#3034).
 
 ## [2.2.0] - 2026-11-21
 
