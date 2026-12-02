@@ -60,6 +60,8 @@ int main(int argc, char **argv) {
                g_pc_last_bytes, g_pc_last_result);
         return 0;
     }
+    if (n < 32) fprintf(stderr, "test_vk_pcache: the file has %ld bytes; the driver last gave %ld (result %d)\n", n,
+                        g_pc_last_bytes, g_pc_last_result);
     assert(n >= 32);
     header(path, h);
     assert(h[0] >= 32 && h[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && h[2] == pp.vendorID && h[3] == pp.deviceID);

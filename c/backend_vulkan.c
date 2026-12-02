@@ -167,8 +167,11 @@ static void pc_save(int i) {
     int asked = g_pc[i].pc && g_pc[i].path[0], wrote = 0;
     if (asked) r1 = vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, NULL);
     int got = asked && r1 == VK_SUCCESS;
+    size_t sized = n;   /* the size query's answer; the data call sets n to the bytes it gave */
+    /* the data call is checked for a header again: Lavapipe of Mesa 26.2 answers the size query with one and
+     * then gives fewer bytes with VK_SUCCESS, a file the next start would refuse anyway */
     if (got && n >= 32 && n <= PC_MAX_BYTES && (data = malloc(n)) &&
-        (r2 = vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, data)) == VK_SUCCESS) {
+        (r2 = vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, data)) == VK_SUCCESS && n >= 32) {
         wrote = 1;
         char tmp[1100];
 #ifdef _WIN32
@@ -192,8 +195,8 @@ static void pc_save(int i) {
         g_pc_last_bytes = got ? (long)n : -2;
         g_pc_last_result = r1 != VK_SUCCESS ? (int)r1 : (int)r2;
         if (!wrote && !told++)
-            fprintf(stderr, "[VK] pipeline cache: the driver gave no cache data to keep (size %ld, results %d and %d): "
-                    "no file\n", g_pc_last_bytes, (int)r1, (int)r2);
+            fprintf(stderr, "[VK] pipeline cache: the driver gave no cache data to keep (%zu bytes asked, %ld given, results %d "
+                    "and %d): no file\n", got ? sized : (size_t)0, g_pc_last_bytes, (int)r1, (int)r2);
     }
     free(data);
     pthread_mutex_unlock(&g_pc_mx);
