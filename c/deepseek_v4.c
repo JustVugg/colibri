@@ -77,17 +77,8 @@ void coli_st_index_close(ColiSafetensorsIndex *index) {
     free(index);
 }
 
-size_t coli_st_tensor_count(const ColiSafetensorsIndex *index) {
-    return index ? (size_t)index->n : 0;
-}
 
-size_t coli_st_shard_count(const ColiSafetensorsIndex *index) {
-    return index ? (size_t)index->nfd : 0;
-}
 
-const char *coli_st_shard_path(const ColiSafetensorsIndex *index, int shard) {
-    return index && shard >= 0 && shard < index->nfd ? index->paths[shard] : NULL;
-}
 
 const ColiSafetensorsTensor *coli_st_find(const ColiSafetensorsIndex *index,
                                          const char *name) {
@@ -209,19 +200,7 @@ int coli_st_read_tensor(const ColiSafetensorsIndex *index,
                           (size_t)tensor->nbytes, destination) : -1;
 }
 
-int coli_st_prefetch_at(const ColiSafetensorsIndex *index, int shard,
-                        uint64_t offset, size_t length) {
-    if (!index || shard < 0 || shard >= index->nfd ||
-        index->sizes[shard] < 0 || offset > (uint64_t)index->sizes[shard] ||
-        length > (uint64_t)index->sizes[shard] - offset)
-        return -1;
-    return posix_fadvise(index->fds[shard], (off_t)offset, (off_t)length,
-                         POSIX_FADV_WILLNEED);
-}
 
-const char *coli_st_dtype_name(ColiSafetensorsDType dtype) {
-    return st_dtype_name(dtype);
-}
 
 void coli_owned_tensor_free(ColiOwnedTensor *tensor) {
     if (!tensor) return;
@@ -230,45 +209,6 @@ void coli_owned_tensor_free(ColiOwnedTensor *tensor) {
     memset(tensor, 0, sizeof(*tensor));
 }
 
-int coli_tensor_load_fp8(ColiOwnedTensor *output,
-                         const ColiSafetensorsIndex *index,
-                         const char *prefix, char *error, size_t error_size) {
-    if (!output || !index || !prefix)
-        return set_error(error, error_size, "invalid FP8 tensor arguments");
-    memset(output, 0, sizeof(*output));
-    size_t length = strlen(prefix) + sizeof(".weight");
-    char *name = malloc(length);
-    if (!name) return set_error(error, error_size, "out of memory building tensor name");
-    snprintf(name, length, "%s.weight", prefix);
-    const ColiSafetensorsTensor *weight = coli_st_find(index, name);
-    snprintf(name, length, "%s.scale", prefix);
-    const ColiSafetensorsTensor *scale = coli_st_find(index, name);
-    free(name);
-    if (!weight || !scale || weight->dtype != COLI_ST_F8_E4M3 ||
-        scale->dtype != COLI_ST_F8_E8M0 || weight->rank != 2 || scale->rank != 2 ||
-        scale->shape[0] != (weight->shape[0] + 127) / 128 ||
-        scale->shape[1] != (weight->shape[1] + 127) / 128)
-        return set_error(error, error_size, "invalid native FP8 tensor: %s", prefix);
-    output->data_allocation = malloc((size_t)weight->nbytes);
-    output->scale_allocation = malloc((size_t)scale->numel * sizeof(float));
-    if (!output->data_allocation || !output->scale_allocation) {
-        coli_owned_tensor_free(output);
-        return set_error(error, error_size, "out of memory loading FP8 tensor: %s", prefix);
-    }
-    if (coli_st_read_tensor(index, weight, output->data_allocation) != 0 ||
-        st_read_scale_f32((ColiSafetensorsIndex *)index, scale->name,
-                          output->scale_allocation, scale->numel, 0) != scale->numel) {
-        coli_owned_tensor_free(output);
-        return set_error(error, error_size, "cannot read FP8 tensor: %s", prefix);
-    }
-    output->view = (ColiTensorView){
-        COLI_TENSOR_FP8_E4M3_BLOCK, COLI_SCALE_F32,
-        output->data_allocation, output->scale_allocation,
-        (size_t)weight->nbytes, (size_t)scale->numel * sizeof(float),
-        weight->shape[0], weight->shape[1], 128, 128, NULL
-    };
-    return 0;
-}
 
 void coli_float_tensor_free(ColiFloatTensor *tensor) {
     if (!tensor) return;
@@ -1480,9 +1420,6 @@ int coli_v4_head_cache_load(ColiV4Engine *engine,
     return 0;
 }
 
-uint64_t coli_v4_head_cache_bytes(const ColiV4Engine *engine) {
-    return engine ? engine->head_cache.bytes : 0;
-}
 
 const void *coli_v4_head_cache_data(const ColiV4Engine *engine,
                                     int shard, uint64_t offset, size_t length) {
@@ -1822,13 +1759,6 @@ static float sigmoidf_stable(float value) {
  * le identiche chiavi hc_mult / hc_eps / hc_sinkhorn_iters). Qui restano solo
  * gli inoltri, cosi' i punti di chiamata dell'amalgama e le dichiarazioni in
  * deepseek_v4_internal.h non cambiano. */
-int coli_v4_hc_split_sinkhorn(float *pre, float *post, float *comb,
-                              const float *mixes, const float scale[3],
-                              const float *base, int hc, int iterations,
-                              float eps) {
-    return coli_hc_split_sinkhorn(pre, post, comb, mixes, scale, base,
-                                  hc, iterations, eps);
-}
 
 int coli_v4_hc_pre(float *output, float *post, float *comb,
                    const float *input, const float *hc_fn,
@@ -2323,14 +2253,6 @@ static int v4_decode_gpu_proj_on(void) {
 double g_v4_ap_qa, g_v4_ap_comp, g_v4_ap_qb, g_v4_ap_kv, g_v4_ap_sattn, g_v4_ap_wo;
 
 /* V4_ATTN_BATCH_PROJ (opt-in, default 0): wq_a and wkv in one device round trip. */
-static int v4_attn_batch_proj_on(void) {
-    static int wanted = -1;
-    if (wanted < 0) {
-        const char *env = getenv("V4_ATTN_BATCH_PROJ");
-        wanted = env && *env == '1';
-    }
-    return wanted;
-}
 
 static int attention_token_impl(float *output,
                                 ColiDeepSeekV4WindowAttentionState *state,
@@ -13355,10 +13277,6 @@ static void *v4_gpu_upload_fp8_fmt(ColiDeepSeekV4LayerWeights *weights,
     return tensor;
 }
 
-static void *v4_gpu_upload_fp8(ColiDeepSeekV4LayerWeights *weights, int device,
-                               const char *prefix, long long *bytes) {
-    return v4_gpu_upload_fp8_fmt(weights, device, prefix, bytes, 0);
-}
 
 static int v4_gpu_dev_resident_default(void);
 static void *v4_gpu_upload_indexer(ColiDeepSeekV4LayerWeights *weights,
@@ -13824,28 +13742,6 @@ int coli_v4_gpu_wo_decode(const ColiTensorView *a, const ColiTensorView *b,
  * round trip (dsv4_cuda_proj_batch). The host stage is kept for the process lifetime
  * (a few KB to a few hundred KB).
  * shortcut: stage is never freed, its size is bounded by 6 projections, upgrade: free it on engine close. */
-int coli_v4_gpu_proj_batch(void *const *tensors, const int *rows, float **outs,
-                           int n, const float *input) {
-    static float *stage;
-    static size_t stage_floats;
-    if (n < 1 || n > 6 || !tensors || !rows || !outs || !input) return -1;
-    size_t total = 0;
-    for (int i = 0; i < n; i++) total += (size_t)rows[i];
-    if (total > stage_floats) {
-        float *grown = realloc(stage, total * sizeof(*grown));
-        if (!grown) return -1;
-        stage = grown;
-        stage_floats = total;
-    }
-    if (dsv4_cuda_proj_batch(n, (Dsv4CudaTensor *const *)tensors, rows, input, stage) != 1)
-        return -1;
-    size_t off = 0;
-    for (int i = 0; i < n; i++) {
-        memcpy(outs[i], stage + off, (size_t)rows[i] * sizeof(float));
-        off += (size_t)rows[i];
-    }
-    return 0;
-}
 
 int coli_v4_gpu_matvec_grouped(const ColiTensorView *w, float *output,
                                const float *input, int groups) {
@@ -18747,30 +18643,12 @@ static void spec_attention_free(ColiV4AttentionSnapshot **snapshots,
 #include "deepseek_v4_internal.h"
 #include "deepseek_v4_internal.h"
 
-static ColiExpertStoreStats stats_subtract(ColiExpertStoreStats end,
-                                           ColiExpertStoreStats begin) {
-    ColiExpertStoreStats delta = end;
-    delta.requests -= begin.requests; delta.hits -= begin.hits;
-    delta.misses -= begin.misses; delta.prefetched -= begin.prefetched;
-    delta.prefetch_hits -= begin.prefetch_hits;
-    delta.bytes_read -= begin.bytes_read;
-    return delta;
-}
 
 static double stats_hit_rate(ColiExpertStoreStats stats) {
     return stats.requests ? 100.0 * stats.hits / stats.requests : 0.0;
 }
 
 #ifdef COLI_V4_EXPERIMENTAL_STATE_HASH
-static uint64_t state_hash_v70(const float *values, size_t count) {
-    const unsigned char *bytes = (const unsigned char *)values;
-    uint64_t hash = UINT64_C(1469598103934665603);
-    for (size_t i = 0; i < count * sizeof(float); i++) {
-        hash ^= bytes[i];
-        hash *= UINT64_C(1099511628211);
-    }
-    return hash;
-}
 #endif
 
 typedef struct {

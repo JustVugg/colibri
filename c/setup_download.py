@@ -187,11 +187,6 @@ def _feed_prefix(hasher, path, length):
             remaining -= len(block)
 
 
-def _content_range_start(value):
-    match = re.match(r"bytes\s+(\d+)-", value or "")
-    return int(match.group(1)) if match else None
-
-
 def download_file(url, dest, spec, *, token=None, progress=None, opener=None,
                   retries=5, timeout=60, verify=True, backoff=(1, 2, 4, 8, 15), notify=None):
     """Fetch one file to `dest`, resuming `dest.part`. Returns "present" when it

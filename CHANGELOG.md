@@ -7,6 +7,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- **CUDA: Qwen3.8's hybrid decode steps no longer stall on the host's share.** With experts both on the
+  card and on the host, a decode step's hybrid layer has the device wait for the slots the CPU computes.
+  The recording thread served that share only after recording the next layer, so a CUDA call of that layer
+  that waits for the stream (a full launch queue, a free, the context's lock under WDDM) waited for a device
+  that waited for it, until `COLI_CUDA_HOST_WAIT_S` ran out and the chain was lost. The share is now handed
+  right after the layer's signal to the pool's server or to a host-share thread of its own.
+  `COLI_CUDA_CHAIN_HOST_THREAD=0` keeps the old order. On an RTX PRO 4000 the hybrid decode at `--vram 8`
+  and the full card run at the same speed as before. KairaCode's #3212.
+- **Windows: a model's load no longer freezes the network card on some boards.** A big tensor (Inkling-2-Mini's
+  embeddings at 883 MiB, Qwen3.8's at 1.2 GiB) went to the disk in one `ReadFile` of up to 2 GiB. On an AMD
+  X670E board whose NVMe shares the chipset's PCIe switch with a Realtek 2.5GbE card, one read over 256 MiB
+  froze the card's receive ring until a restart. Each read now asks for 16 MiB at most, which on that board
+  read faster (5.1 GB/s against 4.3). From KairaCode's #3139 (#3177).
+- **CUDA: Inkling's and Kimi K3's kernels wait for the kernel before them.** On a card of sm_90 or
+  later (H100, RTX 50 series, RTX PRO Blackwell) the chain starts each kernel as a programmatic dependent
+  launch: it is set up while the kernel before it ends, and its first statement waits for that kernel's
+  writes. The 14 kernels of Inkling and Inkling-2 and Kimi K3's two had no such wait, so they could start
+  reading their input before the kernel ahead had finished writing it (no wrong answer was seen). They wait
+  now, and `test_cuda_pdl_wait.py` covers their files. KairaCode found it for Inkling in #3177.
 - **Vulkan: GLM-5.3's and DeepSeek V4's prompts keep their chunk beside the KV planned for the whole
   context.** Planned at the first request (`COLI_KV_PLAN`), GLM-5.3's float16 MLA mirror for 131072
   positions took the free memory a prompt chunk is sized from: on an RTX PRO 4000 with 62 GB, GLM-5.3 Flash

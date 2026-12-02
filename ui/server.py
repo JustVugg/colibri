@@ -17,7 +17,7 @@ with neither it answers 404 and the page says the feature is not available.
 Streams (chat in SSE) are passed through chunk by chunk. A confirmed client reset
 or failed response write closes upstream. A client that only closes its request
 write side can still read its response."""
-import argparse, ipaddress, json, os, sys, time, urllib.parse
+import argparse, hmac, ipaddress, json, os, secrets, sys, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -28,6 +28,7 @@ PROXIED = ("/v1/", "/health", "/profile", "/experts", "/power")
 MODELS = "/models/"   # the Models page: what fits this machine, search, download and switch models
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-authenticate", "host", "content-length"}
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
+SESSION_COOKIE = "coli_ui_session"
 
 
 def host_name(value):
@@ -49,6 +50,53 @@ class Handler(BaseHTTPRequestHandler):
     bind_host = "127.0.0.1"  # what this server listens on (--host)
     allowed_hosts = ()       # more Host names the API paths accept (--allowed-host)
     allow_remote = False     # let a peer on another machine use the page-only routes (--allow-remote-ui)
+    api_key = ""             # gateway API key (COLI_API_KEY); never sent to the browser (#2063)
+    session_token = secrets.token_urlsafe(32)   # per-process HttpOnly cookie token for local dashboard loads
+
+    def _gateway_key(self):
+        if self.api_key:
+            return self.api_key
+        if self.models is not None and self.backend and (self.backend.hostname or "").lower() in LOOPBACK:
+            try:
+                return (self.models.gateway_proc() or {}).get("key") or ""
+            except Exception:   # noqa: BLE001
+                return ""
+        return ""
+
+    def _cookie_value(self, name):
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            k, sep, v = part.strip().partition("=")
+            if sep and k.strip() == name:
+                return v.strip()
+        return ""
+
+    def _session_auth_header(self):
+        """Loopback-only session cookie -> gateway Bearer header (#2063). Keeps the real API
+        key out of browser JS/storage while letting the bundled local dashboard talk to an
+        API-key-protected gateway on this machine. Never overrides explicit credentials and
+        never grants access to remote peers or cross-site origins."""
+        if self.headers.get("Authorization") or self.headers.get("x-api-key"):
+            return None
+        if not self._peer_local():
+            return None
+        if host_name(self.headers.get("Host")) not in LOOPBACK:
+            return None
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            try:
+                o = urllib.parse.urlparse(origin)
+            except ValueError:
+                return None
+            if (o.hostname or "").lower() not in LOOPBACK:
+                return None
+            if o.netloc.lower() != (self.headers.get("Host") or "").strip().lower():
+                return None
+        tok = self._cookie_value(SESSION_COOKIE)
+        if not tok or not self.session_token or not hmac.compare_digest(tok, self.session_token):
+            return None
+        key = self._gateway_key()
+        return ("Bearer " + key) if key else None
 
     def _json(self, code, obj):
         b = json.dumps(obj).encode()
@@ -167,14 +215,24 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if (self._peer_local() and host_name(self.headers.get("Host")) in LOOPBACK
+                and self.session_token and self._gateway_key()):
+            self.send_header("Set-Cookie",
+                             "%s=%s; HttpOnly; SameSite=Strict; Path=/" % (SESSION_COOKIE, self.session_token))
         self.end_headers()
         self.wfile.write(body)
 
     def _proxy(self, u=None):
+        is_gateway = u is None
         u = u or self.backend
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else None
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP and k.lower() != "origin"}
+        headers = {k: v for k, v in self.headers.items()
+                   if k.lower() not in HOP and k.lower() not in ("origin", "cookie")}
+        if is_gateway:
+            auth = self._session_auth_header()
+            if auth:
+                headers["Authorization"] = auth
         conn = responses_shim.gateway_connection(u)
 
         def unavailable(error):
@@ -285,7 +343,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/web/") and self.command == "GET":
             self._web(path)
         elif path == "/v1/responses" and self.command == "POST":
-            responses_shim.serve(self, self.backend)   # Codex: the Responses API over colibri's chat API
+            responses_shim.serve(self, self.backend, auth=self._session_auth_header())   # Codex: the Responses API over colibri's chat API
         elif path == "/agents" or path.startswith("/agents/"):
             self._agents(path)
         elif path.startswith(PROXIED):
@@ -425,6 +483,8 @@ def main():
     if "*" in Handler.allowed_hosts:
         print("WARNING: --allowed-host '*' accepts ANY Host header (DNS-rebinding guard disabled)", file=sys.stderr)
     Handler.allow_remote = a.allow_remote_ui
+    Handler.api_key = os.environ.get("COLI_API_KEY") or ""
+    Handler.session_token = secrets.token_urlsafe(32)
     if a.allow_remote_ui and a.host.strip("[]").lower() not in LOOPBACK:
         print("WARNING: --allow-remote-ui: any machine that can reach %s:%d can download and switch models and "
               "open agents here, with no key" % (a.host, a.port), file=sys.stderr)

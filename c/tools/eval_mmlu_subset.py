@@ -13,7 +13,7 @@ a fixed seed (HF datasets-server, cached in /tmp, nothing committed).
 
 Prints per-question lines and a final accuracy; diff two runs for the delta.
 """
-import argparse, json, os, random, re, subprocess, sys, urllib.request
+import argparse, json, os, random, re, subprocess, urllib.request
 try:
     from tools.engine_environment import engine_environment
 except ImportError:

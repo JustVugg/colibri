@@ -1242,11 +1242,14 @@ def parse_k3_tool_calls(reply, tools=None):
                         args[key] = val
                     else:
                         try:
-                            args[key] = json.loads(val)
+                            parsed = json.loads(val)
+                            if not _json_shaped(parsed):    # NaN, Infinity, 1e999
+                                raise ValueError(val)
+                            args[key] = parsed
                         except (json.JSONDecodeError, ValueError):
                             container = _literal_container(val, (typ,))
                             args[key] = val if container is None else container
-                arguments = json.dumps(args, ensure_ascii=False)
+                arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
             calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                           "function": {"name": name, "arguments": arguments}})
     if THINK_CLOSE in text:
@@ -1785,10 +1788,10 @@ def parse_inkling2_tool_calls(reply, tools=None):
         if not isinstance(obj, dict) or not isinstance(obj.get("name"), str):
             continue
         args = obj.get("args", {})
-        if not isinstance(args, dict) or (tools and obj["name"] not in names):
+        if not isinstance(args, dict) or not _json_shaped(args) or (tools and obj["name"] not in names):
             continue
         calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
-                      "function": {"name": obj["name"], "arguments": json.dumps(args, ensure_ascii=False)}})
+                      "function": {"name": obj["name"], "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False)}})
     text = "".join(content).replace(INK2_CALL_OPEN, "").replace(INK2_CALL_CLOSE, "")
     return text.strip(), calls
 
@@ -5167,7 +5170,8 @@ def parse_mistral_tool_calls(reply, tools=None):
             args, end = decoder.raw_decode(rest.lstrip())
         except ValueError:
             return reply.strip(), []
-        if not isinstance(args, dict) or rest.lstrip()[end:].strip().replace(ML4_EOS, ""):
+        if (not isinstance(args, dict) or not _json_shaped(args)   # 1e999 reads as inf
+                or rest.lstrip()[end:].strip().replace(ML4_EOS, "")):
             return reply.strip(), []
         calls.append({"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
                       "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False)}})
@@ -6291,8 +6295,7 @@ def generation_options(body, limit):
     stop_sequences = parse_stop_sequences(body)
     if body.get("frequency_penalty", 0) or body.get("presence_penalty", 0):
         raise APIError(400, "Token penalties are not supported yet.", None, "unsupported_parameter")
-    # `seed` is accepted for request-shape compatibility and silently discarded:
-    # this server puts no per-request seed on the wire, at any temperature.
+    # `seed` is read by seed_option(), against the engine that serves the request.
     # response_format -> optional per-request grammar for the engine's grammar-forced
     # draft source (#70/#148). NEVER a sampling constraint: drafts are verified, so a
     # schema the engine cannot compile degrades to "no speedup", not to an error and
@@ -6851,7 +6854,26 @@ def _completion_choice_fields(stats, *, raw_text, text, chat, engine_k, echo, di
     return text, logprobs_obj, finish_reason
 
 
-def _engine_extension_args(engine_k):
+SEED_MIN, SEED_MAX = -2 ** 63, 2 ** 63 - 1
+
+
+def seed_option(body, honoured):
+    """The `seed` to send the engine, or None.
+
+    An engine that does not seed its requests (`FamilyCapabilities.seed`) is sent
+    nothing and the field stays accepted and ignored, as before (#1720). One that
+    does gets any signed 64-bit integer; anything else is a named 400, since a
+    seed the engine cannot take would otherwise be dropped in silence."""
+    seed = body.get("seed")
+    if seed is None or not honoured:
+        return None
+    if isinstance(seed, bool) or not isinstance(seed, int) or not SEED_MIN <= seed <= SEED_MAX:
+        raise APIError(400, "`seed` must be an integer between -2^63 and 2^63-1.",
+                       "seed", "invalid_value")
+    return seed
+
+
+def _engine_extension_args(engine_k, seed=None):
     """The `Engine.generate()` keyword arguments that carry this request's SUBMIT
     extension, built once from the parsed options and spread at each call site.
 
@@ -6866,10 +6888,13 @@ def _engine_extension_args(engine_k):
     /v1/systemone's scoring sends its keys through the same rule (`_engine_gbytes_args`):
     without the field, colibri.c refused its header and the request waited for an answer
     that never came."""
-    if not engine_k:
-        return {}
-    args = {"logprobs": engine_k}
-    args.update(_engine_gbytes_args())
+    args = {}
+    if engine_k:
+        args["logprobs"] = engine_k
+    if seed is not None:
+        args["seed"] = seed
+    if args:
+        args.update(_engine_gbytes_args())
     return args
 
 
@@ -7538,6 +7563,7 @@ class Engine:
         self.supports_logprobs_echo = (family.capabilities.logprobs_echo
                                        and CHAT_FLAVOR in (None, arch))
         self.supports_tok_ids = (arch == "glm")
+        self.supports_seed = family.capabilities.seed
         child_env = dict(env or os.environ, SNAP=str(model), SERVE="1", SERVE_BATCH="1",
                          NGEN=str(max_tokens), KV_SLOTS=str(kv_slots))
         # All three are off unless set (0 = off). When one fires the engine is killed and
@@ -8154,7 +8180,7 @@ class Engine:
     def generate(self, prompt, max_tokens, temperature, top_p, on_text, cache_slot=0,
                  cancelled=None, grammar=None, stopped=None, on_accept=None, audio=None,
                  on_tool=None, image=None, logprobs=0, pin=False, on_echo=None,
-                 gbytes_before_ext=False):
+                 gbytes_before_ext=False, seed=None):
         if isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or not 0 <= cache_slot < self.kv_slots:
             raise APIError(400, "Invalid cache slot.", "cache_slot")
         # GLM's ids=1 intake consumes decimal token IDs directly, without a
@@ -8231,6 +8257,8 @@ class Engine:
             ext += " pin=1"
         if token_ids:
             ext += " ids=1"
+        if seed is not None:
+            ext += f" seed={int(seed)}"
         # `gbytes_before_ext` asks for the 7th numeric field ahead of the extension keys
         # even with no grammar or audio payload to describe. It defaults to False, so
         # every caller that does not ask keeps the wire it had.
@@ -8278,14 +8306,16 @@ class Engine:
         # the dispatcher never parses a tail for a request that did not ask for one.
         generated_logprobs = []
 
-        def _cancel():
+        refused = None     # the caller's APIError from on_accept: raised once the engine stopped
+
+        def _cancel(why=None):
             # #2290: the client left mid-turn. The admission (the slot) stays this
             # request's until the engine stops, so say so: without a line the server
             # looks healthy and idle while every later request queues behind it.
             nonlocal cancel_sent, cancel_at
             cancel_sent = True
             cancel_at = time.monotonic()
-            sys.stderr.write(f"[api] {request_id}: the client left while the engine was "
+            sys.stderr.write(f"[api] {request_id}: {why or 'the client left'} while the engine was "
                              f"{'generating' if produced else 'reading the prompt'}; "
                              "cancelling, the slot frees when the engine stops\n")
             self._write_frame(request_id, f"CANCEL {request_id}\n".encode(), "CANCEL")
@@ -8293,18 +8323,25 @@ class Engine:
         def _cancelled():
             sys.stderr.write(f"[api] {request_id}: the engine stopped "
                              f"{time.monotonic() - cancel_at:.1f} s after the cancel; the slot is free\n")
-            return ClientCancelled()
+            return refused or ClientCancelled()
 
         def _accept(info):
             # #597: commit exactly once, on the first of ACCEPT / DATA / DONE. A new engine sends
             # ACCEPT before any output, so on_accept fires before prefill and a preceding
             # CONTEXT_EXCEEDED never reaches here (it propagates as a 400 with nothing committed).
             # An older engine that never sends ACCEPT still commits on its first DATA/DONE.
-            nonlocal accepted
+            # on_accept may turn the prompt down with an APIError (context compaction, by the
+            # engine's count): the turn is cancelled and the error raised when the engine stops,
+            # by #2290's rule, as nothing was committed.
+            nonlocal accepted, refused
             if not accepted:
                 accepted = True
                 if on_accept is not None:
-                    on_accept(info)
+                    try:
+                        on_accept(info)
+                    except APIError as error:
+                        refused = error
+                        _cancel("the prompt was turned down at its accept")
 
         while True:
             try:
@@ -10066,6 +10103,7 @@ class APIHandler(BaseHTTPRequestHandler):
                                 "engine yet.", "response_format", "unsupported_parameter")
         engine_k, echo, display_k = logprobs_options(
             body, chat, getattr(self.server.engine, "supports_logprobs_echo", False))
+        seed = seed_option(body, getattr(self.server.engine, "supports_seed", False))
         stop_sequences, ignore_leading_stop = stop_policy(body, chat)
         cache_slot = body.get("cache_slot")
         if (cache_slot is not None and
@@ -10090,12 +10128,12 @@ class APIHandler(BaseHTTPRequestHandler):
             # bool("false") is True: a string, number or object would have turned the usage frame on
             raise APIError(400, "`stream_options.include_usage` must be a boolean.", "stream_options.include_usage")
         include_usage = bool(include_usage)
-        return (maximum, temperature, top_p, grammar, engine_k, echo, display_k,
+        return (maximum, temperature, top_p, grammar, engine_k, echo, display_k, seed,
                 stop_sequences, ignore_leading_stop, cache_slot, stream, include_usage)
 
     def generation(self, body, prompt, request_id, chat, tools=None, tool_choice=None,
                    enable_thinking=False, audio=None, image=None,
-                   add_generation_prompt=True, compaction=None):
+                   add_generation_prompt=True, compaction=None, fit=False):
         # COLI_DEBUG tees the engine transaction to stderr: 1 = decoded output stream only,
         # 2 = both sides (rendered prompt + output). render_chat already folds prior turns and
         # tool results into `prompt`, so level 2 is the full conversation the engine saw.
@@ -10106,12 +10144,35 @@ class APIHandler(BaseHTTPRequestHandler):
         if dbg >= 2:
             sys.stderr.write(f"\n===== PROMPT [{request_id}] =====\n{prompt}\n===== OUTPUT [{request_id}] =====\n")
             sys.stderr.flush()
-        (maximum, temperature, top_p, grammar, engine_k, echo, display_k,
+        (maximum, temperature, top_p, grammar, engine_k, echo, display_k, seed,
          stop_sequences, ignore_leading_stop, cache_slot, stream, include_usage) = (
             self._generation_request_options(body, chat))
         # tools and tool_choice come from chat_completion() already processed/filtered
         if chat and tool_choice == "none":
             tools = None          # client forbade tools: never surface tool_calls
+
+        def fits(info=None):
+            """fit (context compaction): the engine's own count of the prompt, at its ACCEPT,
+            leaves the answer the room _context_pressure promises (up to a quarter of the
+            context), or the turn is refused as context_length_exceeded and the conversation
+            compacted. The pressure check before it estimates by characters, and a prompt of
+            code has more tokens a character than the chat's prose measured: it passed, and the
+            engine cut the answer to what was left of the context."""
+            used = (info or {}).get("prompt_tokens")
+            limit = getattr(self.server, "context_limit", None)
+            if not fit or used is None or not limit:
+                return
+            room = min(maximum, limit // 4)
+            if used + room <= limit:
+                return
+            print(f"[compact] the engine counts {used} prompt tokens: {limit - used} left for the answer, "
+                  f"less than {room}; compacting first", file=sys.stderr)
+            error = APIError(400, f"This model's maximum context length is {limit} tokens, however your "
+                             f"messages resulted in {used} tokens, which leaves less than {room} for the "
+                             f"answer.", "messages", "context_length_exceeded")
+            error.context = (used, limit)
+            raise error
+
         prefer_slot = None
         cache_key = None
         if cache_slot is None and self.server.kv_slots > 1:
@@ -10155,10 +10216,11 @@ class APIHandler(BaseHTTPRequestHandler):
                     prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
                     self.client_disconnected, grammar=grammar, stopped=generation_stopped,
                     **({"on_tool": sideband.feed} if sideband.enabled else {}),
+                    **({"on_accept": fits} if fit else {}),
                     **({"audio": audio} if audio else {}),
                     **({"image": image} if image is not None else {}),
                     **({"on_echo": prompt_echoes.append} if engine_k and echo else {}),
-                    **_engine_extension_args(engine_k))
+                    **_engine_extension_args(engine_k, seed))
                 if channels:
                     channels.finish()
                 stop_filter.finish()
@@ -10322,6 +10384,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 nonlocal connected
                 if stream_started[0]:
                     return
+                fits(_accept_info)
                 stream_started[0] = True
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -10396,7 +10459,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     **({"on_tool": sideband.feed} if sideband.enabled else {}),
                     on_accept=start_stream, **({"audio": audio} if audio else {}),
                     **({"image": image} if image is not None else {}),
-                    **_engine_extension_args(engine_k))
+                    **_engine_extension_args(engine_k, seed))
                 if channels:
                     channels.finish()
                 stop_filter.finish()
@@ -10437,7 +10500,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     self.client_disconnected, grammar=grammar, stopped=stop_filter.stopped,
                     on_accept=start_stream, **({"audio": audio} if audio else {}),
                     **({"image": image} if image is not None else {}),
-                    **_engine_extension_args(engine_k))
+                    **_engine_extension_args(engine_k, seed))
                 if channels:
                     channels.finish()
                 stop_filter.finish()
@@ -10582,7 +10645,7 @@ class APIHandler(BaseHTTPRequestHandler):
                                     enable_thinking=enable_thinking,
                                     add_generation_prompt=add_generation_prompt,
                                     audio=b"".join(audio_clips) if audio_clips else None,
-                                    image=image, compaction=report)
+                                    image=image, compaction=report, fit=compact and attempt == 0)
                     return
                 except APIError as error:
                     context = getattr(error, "context", None)

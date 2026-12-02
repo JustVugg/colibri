@@ -51,7 +51,6 @@ import argparse
 import ctypes
 import gc
 import json
-import math
 import os
 import platform
 import resource

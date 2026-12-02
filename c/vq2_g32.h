@@ -36,7 +36,6 @@
 #define VQ2_BOOK 256
 typedef struct { int8_t a[VQ2_BOOK][8], b[VQ2_BOOK][8]; } Vq2Books;
 
-static inline int    vq2_layout_ok(int I)    { return I > 0 && I % 32 == 0; }
 static inline size_t vq2_code_bytes(int I)   { return (size_t)I / 4; }
 static inline size_t vq2_scale_bytes(int I)  { return (size_t)I / 64 + (I % 64 ? 1 : 0); }
 static inline int    vq2_scale(const uint8_t *q, int g) { return (q[g / 2] >> (4 * (g & 1))) & 15; }
@@ -139,7 +138,6 @@ static inline int vq2_matmul(float *y, const float *x, const Vq2Books *bk, const
  * exact as a float), then one fma with d * dx: vq2r16_ref, not vq2_dot's eight lane sums. */
 static inline size_t vq2r16_gblock(void) { return 136; }
 static inline size_t vq2r16_group_bytes(int I) { return 64 + (size_t)(I / 32) * vq2r16_gblock(); }
-static inline int vq2r16_layout_ok(int rows, int I) { return rows % 16 == 0 && I % 64 == 0; }
 static void vq2r16_pack(uint8_t *dst, const uint8_t *codes, const uint8_t *q, const float *d, int rows, int I) {
     const size_t cb = vq2_code_bytes(I), qb = vq2_scale_bytes(I), gb = vq2r16_group_bytes(I);
     for (int g = 0; g < rows / 16; g++) {

@@ -57,9 +57,6 @@ typedef struct {
 int coli_st_index_open(ColiSafetensorsIndex **out, const char *directory,
                        char *error, size_t error_size);
 void coli_st_index_close(ColiSafetensorsIndex *index);
-size_t coli_st_tensor_count(const ColiSafetensorsIndex *index);
-size_t coli_st_shard_count(const ColiSafetensorsIndex *index);
-const char *coli_st_shard_path(const ColiSafetensorsIndex *index, int shard);
 const ColiSafetensorsTensor *coli_st_find(const ColiSafetensorsIndex *index,
                                          const char *name);
 int coli_st_tensor_shard(const ColiSafetensorsIndex *index,
@@ -75,10 +72,6 @@ int coli_st_read_at_streaming(const ColiSafetensorsIndex *index, int shard,
                               void *destination);
 int coli_st_streaming_direct_available(const ColiSafetensorsIndex *index,
                                        int shard);
-int coli_st_prefetch_at(const ColiSafetensorsIndex *index, int shard,
-                        uint64_t offset, size_t length);
-const char *coli_st_dtype_name(ColiSafetensorsDType dtype);
-
 /* ==== begin dual-SSD mirror (COLI_MODEL_MIRROR / SNAP_MIRROR) ==== */
 
 /* Registers the read replicas listed in COLI_MODEL_MIRROR (or SNAP_MIRROR) on
@@ -111,9 +104,6 @@ extern uint64_t g_v4_mir_bytes[1 + ST_MAX_MIR];
 extern uint64_t g_v4_mir_nread[1 + ST_MAX_MIR];
 /* ==== end dual-SSD mirror ==== */
 
-int coli_tensor_load_fp8(ColiOwnedTensor *output,
-                         const ColiSafetensorsIndex *index,
-                         const char *prefix, char *error, size_t error_size);
 void coli_owned_tensor_free(ColiOwnedTensor *tensor);
 int coli_tensor_load_f32(ColiFloatTensor *output,
                          const ColiSafetensorsIndex *index,
@@ -132,11 +122,6 @@ double coli_v4_dspark_cache_gb(void);
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-int coli_v4_hc_split_sinkhorn(float *pre, float *post, float *comb,
-                              const float *mixes, const float scale[3],
-                              const float *base, int hc, int iterations,
-                              float eps);
 
 /* V4_LAYER_FUSED (0): a decode token's attention on the device. 1 turns on
  * the fused layer (the token's whole attention layer in one device round
@@ -1026,7 +1011,6 @@ int coli_v4_head_cache_probe(const ColiSafetensorsIndex *index, uint64_t *bytes,
 int coli_v4_head_cache_load(ColiV4Engine *engine,
                             const ColiSafetensorsIndex *index,
                             char *error, size_t error_size);
-uint64_t coli_v4_head_cache_bytes(const ColiV4Engine *engine);
 const void *coli_v4_head_cache_data(const ColiV4Engine *engine,
                                     int shard, uint64_t offset, size_t length);
 /* ==== end deepseek_v4_head_cache.h ==== */
@@ -1083,8 +1067,6 @@ int coli_v4_gpu_fp8_matvec(const ColiTensorView *w, float *output,
                            const float *input);
 /* V4_ATTN_BATCH_PROJ: n fp8 decode matvecs over one input in one round trip; outs[i]
  * gets rows[i] floats, bit-identical to coli_v4_gpu_fp8_matvec per tensor. */
-int coli_v4_gpu_proj_batch(void *const *tensors, const int *rows, float **outs,
-                           int n, const float *input);
 int coli_v4_gpu_fp8_matmul_batch(const ColiTensorView *w, float *outputs,
                                  const float *inputs, int batch);
 int coli_v4_gpu_kv_ring_append(const ColiDeepSeekV4LayerWeights *weights,
