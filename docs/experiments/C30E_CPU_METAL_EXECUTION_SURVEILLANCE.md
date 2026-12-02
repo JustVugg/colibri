@@ -1,0 +1,849 @@
+# C30e — CPU + Metal execution surveillance research specification
+
+**Status / resume anchor (2026-12-03, E1 lease handover):** E0 is **approved
+static evidence**; E1 is **active but safety-blocked**; E2 has **not begun**.
+The initial lease handover is implemented only as a focused candidate and has
+one controlled IQ2 registration race regression.  It is not independent E1
+qualification: CPU-fallback caller ownership, async-abandonment/fault coverage,
+shutdown/reinit races and the remaining required matrix are still open. This file is the
+authoritative, living entry point for Terra.  E0 remains the supporting
+capability evidence, not the decision authority; consult its linked sections
+below rather than copying its tables here.  This handoff includes limited Metal
+capability development. The user subsequently authorized backend-wide lifetime
+repair, isolated builds, deterministic regression tests and bounded E1
+qualification. It does not authorize a scheduler redesign, permanent placement
+policy, server restart, model download, or service modification. C31 is
+architectural **development only after** the C30e evidence is reviewed and
+approved.
+
+**Purpose.** Build a privacy-preserving, opt-in "CCTV" observer that reconstructs
+what the CPU and Metal GPU actually did for a request. It must answer whether an
+apparently spare worker/GPU interval is ready, blocked, resource-constrained, or
+genuinely recoverable—not merely show aggregate utilisation. It is deliberately
+separate from the current passive serving observer, while retaining C30d's
+phase-correct ledger as an input and compatibility baseline.
+
+## Start here: the bounded work package
+
+1. **Inventory before instrumenting.** Make a source/capability table for the
+   current checkout, C30d r2, Metal device/SDK APIs, and the exact operations
+   that can really dispatch native IQ2_XXS. Do not infer dispatch from an
+   environment flag.
+2. **Clear the E1 lifetime-safety gate, then develop and independently qualify
+   feasible Metal capability.** Confirm registration ownership/lifetime,
+   shape limitations and relevant multi-row support before full surveillance;
+   retain CPU fallback and the original baselines.
+3. **Define one trace schema and one correlation model.** Implement passive,
+   bounded event production first; preserve the existing 19-region C30d output.
+   Record logical work, CPU scheduling, command-buffer lifecycle, and explicit
+   unknowns without double-counting parent/child work.
+4. **Qualify with deterministic fixtures and negatives.** Prove disabled,
+   fallback, unsupported-shape, dependency, and drop/overflow behavior before
+   any real-agent run. A GPU-enabled smoke must positively prove a device
+   dispatch/completion, not just `COLI_METAL_IQ2_XXS=1`.
+5. **Only after appropriate authorization**, collect controlled CPU-only versus
+   Metal-enabled evidence and then real Brewer tool-driven sessions. Produce an
+   expert assessment that ranks next C31 candidates or says that the evidence is
+   negative/unknown.
+
+**Stop points:** review the capability matrix and development proposal; review
+independent capability qualification before intensive surveillance; review observer
+qualification before controlled or real-agent experiments; and stop before any
+permanent placement, scheduler redesign or correctness-contract change. Missing mandatory evidence is
+a failed gate, never a silent fallback or an optimistic result.
+
+## 1. Scope, non-goals, and decision questions
+
+### In scope
+
+- Request/forward/row/layer/task causality across prompt prefill, ordinary
+  decode, and speculative verification.
+- Logical OpenMP worker assignments and OS-thread scheduling evidence; work
+  amount/shape, begin/end, ready/dispatch/completion, barrier, blocking, and
+  dependency transitions.
+- Metal queue, command-buffer, encoder/dispatch, kernel and threadgroup records
+  to the degree APIs and runtime capabilities expose them; GPU execution,
+  command submission/queue delay, CPU/GPU overlap, and supported counters.
+- Memory/resource attribution where supported: unified-memory pressure,
+  page-fault/VM signals, bandwidth/contention proxies, thermal/power state, and
+  storage/expert-residency effects. Unsupported fields remain `unavailable`.
+- A conservative critical-path and recoverable-time analysis ending in an
+  evidence-based C31 recommendation.
+- Investigate and develop feasible Metal operations and multi-row support for
+  prefill and verify, then qualify them independently.
+- Observe concurrent Bionic/Gemma assistance at system level without modifying it,
+  comparing uncontended and concurrent workloads.
+
+### Explicit non-goals
+
+- No presumption that Metal is faster, that poor orchestration caused previous
+  negative Metal results, or that every independent calculation should overlap.
+- No observation of individual physical GPU threads, exact GPU-core residency,
+  or arbitrary hardware counters unless the device exposes and validates them.
+- No permanent CPU/GPU placement policy, interrupting in-flight work, violating layer,
+  recurrence, summation, KV, or speculative-state dependencies, or forcing GPU
+  synchronization merely to make a trace prettier.
+- No prompt text, completion text, tool arguments, credentials, keys, model
+  paths, or raw user content in trace data.
+
+### Questions C30e must answer per representative workload
+
+1. What is the critical path, which tasks were actually ready, and why did each
+   non-running resource wait?
+2. Which time is CPU scheduled time, elapsed work interval, queue delay,
+   dependency/barrier wait, stall, resource contention, idle, or unknown?
+3. Does a supported Metal dispatch execute for the relevant shape, and does it
+   shorten end-to-end critical-path time once encoding, queueing, synchronization,
+   memory pressure, and CPU feed costs are included?
+4. What time is safely recoverable under the current dependency/resource graph,
+   with lower/upper bounds and uncertainty? Capacity-body alone is not an answer.
+
+## 2. Provenance and current baseline (do not rewrite it)
+
+### Frozen C30d identities and evidence
+
+| item | authoritative value/location | handling |
+|---|---|---|
+| C30d checkpoint | `8ac2b3c5125ecf236208904258ba9d7f5e9dd2b7` | preserve |
+| production binary | `c/qwen36`, baseline SHA-256 `be461e0d…` | never overwrite |
+| C30d side binary | `c/qwen36.c30d`, r2 SHA-256 `f98b16a1…` | preserve |
+| qualified evidence | `researchLogs/logs/c30d-runtime-r2-20261202/` | authoritative r2 |
+| historical correction record | `researchLogs/logs/c30d-runtime-20261202/` | r1 only; retain |
+| raw baseline/r1/r2 artifacts | `researchLogs/logs/c30d-baseline-20261201T065800Z/`, `.../c30d-runtime-20261202/`, `.../c30d-runtime-r2-20261202/` | do not mutate |
+
+`docs/experiments/C30D_BASELINE_AND_QUALIFICATION.md:18-30,64-73,132-190`
+records the frozen baseline, side-binary separation, 19 regions, 42 offline
+checks, r2 57-check runtime pass, and six identical OFF/ON outputs. C30e must
+copy identity metadata into each future run manifest and reject accidental use
+of another binary/source schema.
+
+### What C30d establishes—and what it does not
+
+C30d cleanly splits prompt prefill, ordinary decode, and speculative verify;
+accounts 19 regions; treats parent envelopes and child subsets as mutually
+exclusive in top-level sums; and records aggregate worker body/team/capacity.
+It correctly avoids inventing Accelerate worker identities for
+`pre_attn_sgemm` (`C30D_BASELINE_AND_QUALIFICATION.md:100-129`). Its r2 six
+short qualification probes are correctness/telemetry evidence, **not** a
+representative long-agent performance sample.
+
+Useful context—not proof of idle/reusable time—includes a 13,756-token observed
+turn where attention recorded 66.1% worker body/capacity, verify attention
+78.4%, MoE gate/up 56.9%, down 66.1%, and DeltaNet recurrence 42.8%. Aggregate
+body is neither a worker identity nor an occupancy signal. Elapsed body intervals
+may include memory stalls and OS descheduling; separate barriers, framework pools,
+dependencies and overlapping regions can remain unattributed. Long-context attention rises roughly linearly per generated
+token in the earlier real-agent history; C30e must re-measure it rather than
+extrapolate a scheduling win.
+
+The source catalogue is the legality boundary: layer output chains; KV and
+DeltaNet recurrence/rings; routed-expert gate→up/down→ordered accumulation;
+sampling/speculative settle/rollback; and admission constraints remain serial
+where documented. See `C30D_TASK_CATALOGUE_SUMMARY.md:31-66` and the full
+70-entry `C30D_INDEPENDENT_TASK_CATALOGUE.md`. A forward can be width 1..6
+rows, not simply one token; speculative verification must remain separate
+(`C30C_TASK_DEPENDENCY_MAP.md:23-95`).
+
+### Hardware scope and topology to record, not assume
+
+The target is Apple M4 with 4 performance plus 6 efficiency CPU cores, six
+configured OpenMP workers, 10 GPU cores, and 16 GB unified memory. Record this
+as a run-time observed configuration with OS/device build, process affinity/QoS,
+thermal and memory-pressure availability. Logical OMP worker IDs and OS thread
+IDs are observable candidates; physical P/E core residency and individual GPU
+core/thread residency require profiler/counter support and otherwise remain
+inferred/unavailable. Never label logical worker 0 as a physical P/E core.
+
+## 3. Metal reality check: dispatch surface, prior lessons, and capability rules
+
+### Static source map for the current IQ2_XXS path
+
+| fact | verified source | C30e implication |
+|---|---|---|
+| Native path is opt-in and safely falls back | `c/qwen36.c:142-159` | record requested/enabled/init-failed separately |
+| IQ2_XXS Metal dispatch requires `t==GQ_IQ2_XXS`, `S==1`, initialized backend and integer-compatible width | `c/qwen36.c:2521-2529`; `ggml_quants.h:89,113` | prompt/verify `S>1` will not use this native GEMV through this call; do not claim otherwise |
+| `matmul_d` tries Metal and records CPU fallback for IQ2_XXS | `c/qwen36.c:2553-2568` | trace attempt, eligibility failure reason, success/fallback outcome |
+| Decode MoE gate/up and down can try native Metal | `c/qwen36.c:6539-6603`; `6639-6728` | candidate dispatches are serial calls today; trace dependencies and CPU consumption |
+| backend exposes synchronous IQ2 profile timing including GPU execution | `c/backend_metal.h:77-98` | preserve no-hidden-sync semantics; route detailed profiling only by tier |
+| backend states unified zero-copy, but that does not mean zero contention | `c/backend_metal.h:13-17,190-199` | measure pressure/contention only with supported evidence |
+
+The current C30d scheduler/observer has no combined GPU task trace. The prior
+Metal experiments are therefore **inconclusive for this architecture**, not a
+verdict on the proposed orchestration. Their reports concern GLM-5.2 on M5 Max
+and M1 Ultra, not this M4 IQ2_XXS workload: M5 found an active OMP-spin/thermal
+interaction and CPU feed gaps; M1 Ultra found SSD-bound serial decode. See
+`docs/METAL-M5MAX-PERF-REPORT.md:1-55` and
+`docs/METAL-M1ULTRA-FMT2-REPORT.md:1-96`. Carry these as hypotheses and
+instrumentation requirements, never as predicted C30e outcomes.
+
+### Prerequisite: capability investigation and development
+
+Before full-scale surveillance, produce an operation-by-shape matrix for attention,
+MoE and DeltaNet in prefill, ordinary decode and speculative verify. For every
+operation record weight format, dimensions, row count, device implementation,
+dispatch guards, fallback reason and evidence. Distinguish inherent dependencies
+and hardware limits from implementation restrictions and existing backend
+capabilities. Confirm multi-row restrictions through source inspection and
+appropriate qualification tests, including positive and negative dispatch cases.
+
+Develop feasible missing Metal support for relevant multi-row work, especially
+prefill and verify, with only the basic dispatch and correctness instrumentation
+needed to qualify it. Preserve quantization semantics, mathematical and state
+contracts, CPU fallback and existing CPU-only and Metal baselines. Independently
+qualify actual GPU dispatch, numerical correctness, memory requirements,
+execution cost and runtime stability. Record unsupported operations, unavailable
+work, CPU fallback, dependency waits and inefficient allocation separately; explain
+when an implementation would require disproportionate effort. If meaningful GPU
+participation remains infeasible, report the limitation and review scope before
+investing in intensive GPU surveillance. Temporary experimental CPU/GPU placement
+is permitted within capability development and qualification, subject to future
+execution authorization. Permanent placement policies and scheduler redesign
+belong to C31. No scheduler redesign, dynamic worker
+allocation, permanent placement policy or production adoption is authorized.
+
+### E0 evidence and the current E1 decision boundary
+
+Read the E0 report as the source inventory: [executive findings and static
+limits](C30E_E0_CAPABILITY_MATRIX_AND_IMPLEMENTATION_MAP.md#0-executive-summary-what-the-review-must-decide),
+[tensor-format/registration evidence](C30E_E0_CAPABILITY_MATRIX_AND_IMPLEMENTATION_MAP.md#14-routed-expert-tensor-formats),
+and [E0 findings](C30E_E0_CAPABILITY_MATRIX_AND_IMPLEMENTATION_MAP.md#91-findings-all-v-unless-marked).
+Its original evidence is static, not an E1 runtime result. In short: the frozen
+production and C30d binaries are `METAL=0`; default zero-copy expert `mmap`
+views were unregistered; only IQ2 gate/up on layers 0–38 are candidates; down
+is IQ3/IQ4/Q3 and native IQ2 was `S=1`; fallback can be silent. These facts
+bound E1 but do not prove the repaired candidate works at runtime.
+
+**Master decision, superseding E0's proposed negative-cost stop rule:** a
+negative GPU performance result starts a bounded diagnostic; it does not by
+itself end surveillance. Safety, correctness, or stability failure stops E1
+qualification. D1–D4 are the initial, narrow scope: page-aligned bounded
+zero-copy views respecting `maxBufferLength`, lifetime/coverage correctness,
+and batching only already-ready gate/up experts—no scheduler. D5 (IQ3 down) is
+conditional on a separate review: it is neither permanently excluded nor
+authorized now. Existing kernel tolerances do not authorize full-model
+divergence.
+
+### Metal API availability and graceful degradation
+
+Static host inspection found the Command Line Tools SDK at
+`/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`; its headers declare
+`MTLCommandBuffer` status and `GPUStartTime`/`GPUEndTime`, `MTLDevice.counterSets`,
+counter sample buffers, and `sampleTimestamps:gpuTimestamp:`. This proves SDK
+declarations only—not that the current device, OS permission, command boundary,
+or counter set is available at runtime.
+
+| tier | request only when available | required behavior if unavailable |
+|---|---|---|
+| command lifecycle | encode/commit host monotonic times; scheduled/completed handler; command-buffer GPU start/end after completion | emit lifecycle with `gpu_time_valid=false`; no `waitUntilCompleted` added solely for tracing |
+| timestamp correlation | `MTLDevice sampleTimestamps:gpuTimestamp:` before/after scoped capture and calibration uncertainty | keep host/GPU timelines distinct; report no cross-clock overlap claim |
+| counter samples | enumerate `counterSets`; check sampling point; create/resolve `MTLCounterSampleBuffer`; accept only validated timestamp/statistic/stage-utilization fields | record set/counter/point/error as unsupported/unavailable, not zero |
+| Instruments | Metal System Trace plus CPU Thread State/System Trace; signposts through `os_signpost`; use installed `xctrace` templates only after inventory | retain application trace; no profiler-only required field |
+
+Apple specifies that `GPUStartTime`/`GPUEndTime` remain zero until completion and
+are read in a completion handler or after waiting; use completion handlers, not
+a forced wait ([GPU start time](https://developer.apple.com/documentation/metal/mtlcommandbuffer/gpustarttime)).
+`counterSets` is device-specific ([counter sets](https://developer.apple.com/documentation/metal/mtldevice/countersets)); counter sampling must enumerate support and
+sampling points first ([sampling GPU data](https://developer.apple.com/documentation/metal/sampling-gpu-data-into-counter-sample-buffers?language=objc)). Paired
+CPU/GPU timestamps require calibration and should be sampled sparingly because
+they can affect runtime ([clock correlation](https://developer.apple.com/documentation/metal/converting-gpu-timestamps-into-cpu-time?changes=_1_1)).
+
+Do not promise hardware occupancy, bandwidth, page fault or thermal values from
+Metal counters. Counter samples can be invalid; record validity, OS/device/counter
+name and sampling boundary. Native profiler evidence may show scheduling and
+threads at a coarser granularity than the app trace; reconcile, do not merge
+uncritically.
+
+## 4. Trace contract
+
+### Identity and privacy
+
+Every event contains: `schema_version`, `run_id`, stable pseudonymous
+`request_id` (random per run, not derived from prompt/session), `forward_id`,
+`token_or_row`, `layer`, `phase` (`prefill|decode|verify|maintenance`),
+`task_id`, `parent_task_id`, `dependency_ids`, `source_symbol`, `clock_domain`,
+`t_ns`, `validity_flags`, and `drop_epoch`. Do not emit prompt/completion/tool
+data, request bodies, environment dumps, keys, or absolute model names.
+
+Task IDs are deterministic only within a trace: e.g.
+`r:4/f:17/l:12/t:moe.gu:expert:39:row:0`; external export hashes any potentially
+identifying tags. The request mapping exists only in memory for the run and is
+destroyed at finalization unless a separately authorized retention rule exists.
+
+### Event families and minimum fields
+
+| family | mandatory fields | meaning |
+|---|---|---|
+| `task` | `state`, work units/range/shape, logical worker, OS tid, begin/end | states: `created`, `ready`, `assigned`, `begin`, `end`, `completed`, `cancelled` |
+| `edge` | predecessor/successor, edge type, observed/unobserved | dependency, barrier, buffer/state, resource or policy edge |
+| `cpu` | OMP team/worker, OS tid, `scheduled_in/out` when obtainable, block reason | distinguish elapsed interval from scheduled CPU time |
+| `sync` | barrier/lock/resource, `blocked`, `unblock`, owner if known | `barrier_wait`, `scheduler_delay`, `dependency_blocked`, `resource_constrained`, `unknown` |
+| `gpu` | device/queue/command/encoder/dispatch IDs, pipeline label/hash, grid/threadgroup, host encode/commit/scheduled/completed/consume times | explicit nesting and asynchronous lifecycle |
+| `resource` | VM/pressure/page/thermal/counter name/value/unit/source/validity | source-scoped; no synthetic bandwidth or occupancy |
+| `observer` | tier, buffer writes/drops, duration, bytes, clock calibration, overhead sample | makes evidence quality auditable |
+
+For every task record both `elapsed_ns` and, when available, `scheduled_cpu_ns`.
+Classify residual interval as `running`, `runnable_not_scheduled`,
+`dependency_wait`, `barrier_wait`, `resource_wait`, `external_pool`, or `unknown`.
+Never subtract children from parents unless an explicit exclusive accounting field
+says so. Existing C30d parents/subsets remain separately linked; top-level phase
+sums use envelopes only.
+
+### Example (illustrative schema, not measured output)
+
+```json
+{"e":"task","request":"r7","forward":42,"layer":18,"phase":"decode","task":"moe.gu/e39","parent":"moe.whole","state":"ready","work":{"rows":512,"I":512,"S":1},"deps":["route/18"],"t_ns":8123000,"valid":["logical"]}
+{"e":"gpu","task":"moe.gu/e39","queue":"q0","command":"cb91","encoder":"ce91","dispatch":"d1","pipeline":"iq2_xxs_gemv","grid":[512,1,1],"threadgroup":[32,1,1],"state":"committed","t_ns":8129000}
+{"e":"gpu","command":"cb91","state":"completed","gpu_start_ns":8138000,"gpu_end_ns":8154000,"gpu_time_valid":true,"clock_error_ns":9000}
+{"e":"task","task":"moe.down/e39","state":"ready","cause":"gpu_result_available","t_ns":8159000}
+```
+
+This demonstrates causality and uncertainty; it does not identify individual
+physical GPU threads, prove core occupancy, or make a throughput claim.
+
+### Timeline and correlation model
+
+```
+host task ready → CPU assign/encode → commit ────────► completion handler → CPU consume
+                              │                           GPU queue/device interval
+                              └─ host work may overlap ──────────────────────────┘
+```
+
+Use one monotonic host clock for application events. A GPU interval is only
+placed on that line after paired-clock calibration, with recorded samples,
+conversion formula and an error bound. Encode/commit/scheduled/device-start/
+device-end/completed/host-consumed are separate ranges; do not call their union
+"kernel time." Multiple encoders/dispatches nest under a command buffer; each
+task links to its producer/consumer edge. Clock drift, absent timestamps,
+dropped events and external pools contribute explicitly to `unknown_time`.
+
+## 5. Observer architecture and overhead controls
+
+### Three opt-in tiers
+
+1. **Passive baseline:** retain current JSONL and low-rate process/host samples
+   from `c/tools/serve_observer.py:1-40,282-363`; add only run identity and
+   availability diagnostics. It remains external/passive and has no per-worker
+   or GPU causality guarantee.
+2. **Scoped detailed CPU+Metal:** enabled for a bounded request/phase/layer/
+   task filter. Thread-local fixed-size ring buffers emit lifecycle events,
+   logical OMP worker/OS tid, task ranges and Metal lifecycle callbacks.
+3. **Hardware diagnostic:** a separately bounded mode for available counter
+   sample buffers, signposts and/or Instruments capture. It is never required
+   for normal serving and emits availability/failure records.
+
+Compare equivalent observer-off, lightweight continuous, and intensive combined
+CPU+Metal runs. Intensive surveillance may slow execution if its overhead is
+measured and bounded and the evidence remains valid; document perturbation and
+do not introduce synchronization solely for visibility.
+
+Implement producer rings per CPU thread and a bounded GPU-completion queue.
+Use thread-local writes, sequence numbers, drop markers, per-run byte/event
+budgets, asynchronous draining, and a single collector/serializer. Never put
+an atomic, allocation, lock, sysctl, counter read or file write in an inner
+row/kernel loop. Sampling points must be phase/task boundaries; sample GPU/CPU
+clock calibration infrequently. Measure observer-on/off overhead, trace size,
+drops, latency perturbation, completeness, and overhead confidence intervals.
+
+Every trace declares: requested tier; active capabilities; sampling rate;
+buffer capacity; event/drop counts by producer; missing sequences; clock error;
+untraced external time; and whether a task graph is complete enough for
+critical-path analysis. A trace with missing mandatory dependency/lifecycle data
+can still be descriptive but cannot make a recoverable-time claim.
+
+## 6. Analysis method: from CCTV to defensible recommendations
+
+1. Build a DAG from observed task events plus static legality edges. Mark an
+   edge observed, inferred from source, or unknown. Preserve sequential layer,
+   recurrence, ordered sum, KV, and speculative rollback edges.
+2. For each worker/task, compare normalized work units (rows, bytes, dimensions,
+   expert pairs, kernel grid/threadgroups) with elapsed, scheduled CPU, GPU
+   execution and wait rates. Do not compare raw durations of unlike shapes.
+3. Reconstruct the critical path using completed intervals and valid causal
+   edges. Attribute off-path ready intervals separately: ready but not assigned,
+   CPU-limited, GPU queue-limited, memory/page/thermal limited, or unknown.
+4. Compute conservative recoverability. A theoretical opportunity is a
+   hypothesis until supported by sufficiently reliable evidence, and an
+   estimated opportunity is distinct from an experimentally demonstrated gain.
+   A conservative lower estimate requires a measured non-critical ready task,
+   evidence of no conflicting resource/dependency, and measured reassignment and
+   synchronization overhead; otherwise the lower bound is zero or unknown.
+   **Upper bound:** a
+   counterfactual critical-path schedule constrained by all known edges and
+   resource capacities. Report `unknown` rather than treat capacity-body or
+   queue gap as reusable. Include observer and calibration uncertainty.
+5. Rank candidates by reproducible critical-path reduction potential, evidence
+   quality, correctness risk, memory/thermal cost, and implementation cost.
+   Candidate ideas—six CPU workers on ready attention while a GPU handles a
+   supported MoE/DeltaNet projection/subpart—are hypotheses only. Placement is
+   chosen from actual readiness/shape/resource cost, not hard-coded.
+
+The production analogy is a policy test, not a scheduler mandate: if four ready
+workers serve an urgent output-critical task and two handle a ready enhancement,
+reassign only after task completion; never interrupt in-flight work. Favor
+response serving over background tasks when evidence and policy say so. A layer
+or token cannot overlap merely because a CPU core looks unused, and unassigned
+capacity is not automatically reusable.
+
+## 7. Implementation sequence and qualification gates
+
+### Phase E0 — Metal capability investigation (stop for review)
+
+- Map event insertion points to symbols and line ranges, preserving C30d's
+  19-region accounting. At minimum inspect `matmul_d`, `moe_gq_run`,
+  `moe_gq_decode`, `attention`, `deltanet`, `gq_matmul_act`,
+  `gq_matmul2_act`, and Metal queue/encoder helpers.
+- Inventory build guards, enabled fallback reasons, IQ2_XXS shapes and actual
+  Metal call sites; enumerate SDK declarations versus runtime device capability.
+- Design the trace ID/clock/overflow/privacy contract and an offline validator.
+- Deliver an implementation map and capability matrix. Do not compile or run.
+
+### Phase E1 — Metal capability development and independent qualification
+
+**Resume here: safety blocker.** Terra reports a repaired copied-weight GEMM
+offset and 77 passing row comparisons; null/identical/partial-overlap multi
+outputs are rejected, distinct registered matrices and a partially unresolved
+list regression pass. These are reports, not independently checked runtime
+qualification. The repaired candidate is not promoted. `c/qwen36` and qualified
+`c/qwen36.c30d` remain frozen; the side `c/qwen36.c30e` is older/unqualified.
+
+Before any capability-performance decision, resolve the lifetime race found by
+independent read-only review. In the current implementation, `resolve` drops
+`g_slab_mtx` before encode/commit, while unregister removes a slab then waits
+idle; a caller can still commit work that reads caller-owned `mmap` memory.
+Retaining an `MTLBuffer` does not retain the host mapping. This audit applies to
+older attention/GEMM and async MoE as well as IQ2. Queue-idle shutdown and an
+async handle being returned do not establish that the handle is finished. An
+incomplete lease candidate now exists; see the handover progress below.
+
+Implement only the reviewed D1–D4 scope and minimal dispatch/correctness
+evidence after this blocker is closed: bounded page-aligned zero-copy views,
+device `maxBufferLength`, complete mapping coverage/lifetime, and batching of
+already-ready gate/up experts. Do not add a scheduler. IQ3 down is D5 and needs
+separate approval. Independently verify eligible/ineligible shapes, fallback,
+numerical and model-state correctness, actual GPU dispatch/completion, memory,
+cost and stability. 64/65/128-row cases, partial registration cleanup, model
+mapping destruction, CPU-off/on logit divergence with zero reported GPU calls,
+KV/DeltaNet state, and speculative rollback remain open. A pass in one phase
+    does not qualify another. Isolated E1 builds, tests and qualification
+    experiments are authorized; production service changes are not.
+
+#### E1 retained evidence and provenance
+
+- Device `maxBufferLength` was reported as 9,534,832,640 bytes, below the
+  11,819,399,456-byte shard. Bounded, 16 KiB-aligned gate/up registrations
+  supersede the whole-shard language in the earlier E0 proposal. A prior run
+  reported 78 registrations covering approximately 5.03 GiB; this is not a
+  lifetime qualification.
+- The isolated test logs `c/.c30e-build/iq2_test_repair.out` and
+  `c/.c30e-build/iq2_review_test.out` record the reported copied-buffer and
+  multi-dispatch tests respectively. They predate the required lifetime repair
+  and do not establish a safety pass. The candidate and old side binary lack a
+  source-linked build manifest.
+- Prior exploratory logits in the temporary `c30e-run` directory differed even
+  between runs reporting zero expert GPU dispatches. Expert counters are
+  aggregate and do not rule out other GPU activity. The cause remains unknown;
+  do not attribute the difference to Metal without controlled evidence.
+- Preserve kernel gates `max_norm <= 1e-5` against the integer reference,
+  `<= 1e-2` against the f32 reference except for the specifically approved
+  deterministic 256x1 fixture below, and byte-identical batch-one output.
+  Keep `Q36_EXP_I8=1` off during IQ2 qualification.
+
+#### E1 safety contract: registration lifetime and dispatch
+
+This is a required design/implementation contract, not a claim about the
+current backend.
+
+- **Ownership and states.** A registration identifies its exact owner/mapping,
+  host range, generation and backing `MTLBuffer`; it is `active`, `retiring`,
+  then `drained`. Its owner/mapping remains alive through every lease. Define
+  duplicate, replacement and overlapping-range semantics from actual callers;
+  draining one registration cannot imply another alias of the same owner is
+  safe to free. Replacement/re-registration must not invalidate old users.
+- **Acquire/resolve.** While the registry lock is held, resolve must validate
+  the complete requested range against one active registration and acquire its
+  per-registration lease atomically. It returns an identity/generation-bound
+  lease, not merely an ARC-retained `MTLBuffer`. Multi-resolve either acquires
+  all leases or unwinds every acquired lease before CPU fallback.
+- **Release/completion.** A synchronous lease covers encode, commit and actual
+  GPU completion, then releases by RAII/one cleanup path. Async work transfers
+  a completion-owned lease; completion, fault, abandonment and pre-submit
+  failure release exactly once. After commit it cannot release before the
+  command reaches a completion/fault terminal. No host free/unmap may occur
+  until every referencing lease drains.
+- **Retirement/shutdown.** Unregister first linearizes `retiring` (so new
+  acquisitions fail), then waits outside the global registry lock only for that
+  registration's leases before releasing its backing buffer; successful return
+  is the owner's permission to free. Shutdown/replacement block new resolves,
+  account for relevant in-flight and pre-submit work plus shared
+  device/queue/pipeline lifetime, and prevent shutdown/reinit races.
+- **Concurrency discipline.** Derive lock order from the implemented paths,
+  documenting interactions with `g_slab_mtx`, `g_iq2_mtx` and other locks.
+  Never wait while holding the global registry lock, block a completion path,
+  or introduce unnecessary global serialization or lock inversion.
+
+Audit every resolve caller and every owner free/unmap/failure unwind, including
+old synchronous attention/GEMM and async MoE—not IQ2 alone. Record which
+requirements are implemented versus still design requirements.
+
+#### E1 deterministic gate and deliverables
+
+Use controlled barriers/hooks, never sleeps or a crash as evidence. Required
+tests include: acquire/resolve then pause before encode/commit; concurrent
+unregister must not return; resume, complete, then unregister returns and safe
+unmap follows. Also prove retiring rejects new leases; unrelated registration B
+continues; pending async handle, abandonment and completion; shutdown races;
+replacement/duplicate/overlap and mapping destruction; partial multi-resolve;
+injected failures before/after submission; exactly-once release; no deadlock;
+and bounded timeouts/negative cases. Deliver the caller/owner audit, lock-order
+evidence, deterministic test results, and a coverage map. Only then may E1
+claim the safety gate passed. No runtime claim exists until those tests run.
+
+#### E1 lease-handover progress (2026-12-03; not independent qualification)
+
+- Candidate implementation: `c/backend_metal.mm` now gives each registered
+  range an immutable generation/owner, `active -> retiring -> drained` state,
+  and a counted lease acquired while `g_slab_mtx` is held. Exact duplicate
+  registrations are idempotent; replacement and any overlap are refused. An
+  unregister removes/retire-linearizes under the registry lock, then waits for
+  that owner's leases without the registry lock before residency removal and
+  caller free permission. Shutdown applies the same retirement/drain rule.
+  The order is registry -> owner only; completion releases only the owner lock.
+- Coverage wired in this candidate: registered IQ2 GEMV/GEMM/multi, the older
+  registered attention/layer/GEMM resolve sites, and sync plus asynchronous
+  MoE submission all collect leases; a submitted command buffer owns release
+  through its completion handler. Pre-submit and partial-resolve failure unwind
+  by scope destruction. This is implementation coverage, not proof that every
+  caller's CPU fallback mapping remains externally owned.
+- Controlled test: `c/tests/test_iq2_xxs_metal.c` has a one-shot barrier after
+  A resolves/acquires and before commit. It observed unregister A retire and
+  remain blocked, rejected a new A resolve, completed unrelated B, then resumed
+  A and observed safe A retirement. It also checks exact duplicate acceptance
+  and aligned partial-overlap refusal. Correction: the isolated binary exits 1;
+  the earlier handover incorrectly reported 0 because its tool wrapper did not
+  display the process exit code. A repeat explicitly captured exit 1; see
+  `c/.c30e-build/lease-test.out`. The same run printed two pre-existing-looking
+  f32-reference tolerance mismatches for the 256x1 row (`0.01192225 > 0.01`),
+  so it is not a clean kernel/correctness qualification.
+- Provenance: source `HEAD` was
+  `7d544c113bc1c01c95ca2ed36f3f6650b44dce32`; source SHA-256 after this
+  candidate: `backend_metal.h f406b43d…`, `backend_metal.mm b72d0f80…`,
+  `qwen36.c 609446db…`, `test_iq2_xxs_metal.c 2abb454b…`. The isolated build
+  used `clang++ -x objective-c++ -std=gnu++17 -fobjc-arc -O3` and wrote only
+  `c/.c30e-build/backend_metal.lease.o` and
+  `c/.c30e-build/iq2_xxs_metal_lease_test` plus logs. Frozen `c/qwen36` and
+  `c/qwen36.c30d` remained the required `be461e0d…` and `f98b16a1…` hashes.
+- **Resume point:** independently review this candidate's lock/lifetime and
+  add deterministic async pending/abandon/fault, shutdown/reinit, partial
+  registration/unwind, exact-once completion, and CPU-fallback owner-lifetime
+  tests before claiming the E1 safety gate. Do not begin E2.
+
+- Identical-input numerical comparison: compiled the same test source with
+  `C30E_NUMERIC_ONLY`, advancing the same deterministic RNG fixture, against
+  the preserved pre-lease `backend_metal.review.o` (SHA-256
+  `7fc8706fb051865f056a5d65ae781b5b71ca274b64905648055ce29bc506f17b`)
+  and `backend_metal.lease.o` (`558ce2ba61b463a0456a834e3753f74034458d11c51f42e5160787bbbae01997`). Both
+  exited 1 and produced the identical registered and copied f32 `max_norm`
+  `0.01192225` on 256x1. Logs: `c/.c30e-build/numeric_prelease.out` and
+  `numeric_lease.out`. This mismatch predates the lease object; the 0.01 gate
+  remains unchanged. The objects are preserved prior artifacts, not reconstructed
+  from source-linked manifests.
+- Further review identified unresolved candidate races: unregister erases a
+  retiring registration before draining, allowing a concurrent registration of
+  the same range and a second unregister to return before the first drain;
+  registration publishes before residency-set addition; shutdown/reinit and
+  callers' CPU fallback are not coordinated. The candidate must not be used as
+  a safety-qualified backend. Next implement shared owner lifetime spanning CPU
+  fallback, retirement tombstones and synchronized registration/shutdown, then
+  execute the lifecycle matrix above. No such repair or tests are claimed here.
+
+#### E1 registry follow-up (2026-12-03; safety gate remains blocked)
+
+- Inspected the uncommitted candidate before changes. A partial registry repair
+  in `c/backend_metal.mm` retains a retiring tombstone while unregister drains,
+  rejects overlapping or duplicate registration during retirement, and makes a
+  concurrent unregister that finds the tombstone wait for its drain. Residency
+  addition now precedes publication, under registry -> residency lock order.
+  This adds a Metal call under the registry lock; its performance cost is unknown.
+- The existing controlled IQ2 race fixture now also attempts exact
+  re-registration while A is retiring. The isolated build
+  `c/.c30e-build/iq2_registry_test` reported `registration lifetime ok`, but
+  exited **1**: registered and copied 256x1 f32 comparisons both remain
+  `max_norm=0.01192225`, above the unchanged 0.01 gate. See
+  `c/.c30e-build/iq2_registry_test.out` and `.err`. This is not a full
+  regression or a safety qualification; the concurrent-unregister path has
+  not yet been independently exercised.
+- Build provenance: `clang++ -x objective-c++ -std=gnu++17 -fobjc-arc -O3 -c
+  backend_metal.mm` produced `backend_metal.registry.o` (SHA-256
+  `7941cefc61735c29793dcc325efdfab4bc3d699d51f4dfa037909484f4bec2aa`);
+  `clang -O3 -Xpreprocessor -fopenmp -I/opt/homebrew/opt/libomp/include -c`
+  compiled the test, linked with Metal, Foundation, Accelerate and libomp.
+  Source hashes: backend
+  `e40ad5c46a042d09ae4fbfb2078f485fb474f8951f5de30457583fdaef44ed2d`,
+  test `b9360f21f438503d31a9aa2c4a18eda96d9bf074a32abbcb390dd51deb8026ab`.
+  Binary hashes for the frozen `c/qwen36` and `c/qwen36.c30d` remain
+  `be461e0dd59d530870e62095a35e6560e9aa71b982adc9a6e05bacd024792b91`
+  and `f98b16a1c8cf10e67991c728f4cfab4e4942cf63947f53f00dabb129e8903c26`.
+- **Important remaining hazard:** shutdown still clears the registry and can
+  race the new tombstone/drainer, including a second unregister waiter; the
+  partial repair must not be used as a production or qualified backend.
+  Registration versus shutdown/reinit and CPU fallback ownership are also
+  unresolved. Owner-side coordination is still needed after unregister returns:
+  a registry tombstone cannot protect against re-registration after removal
+  while a caller independently frees the same address. Next reconcile shutdown
+  and owner lifecycle with the tombstone protocol, then add controlled tests for
+  both unregister waiters and shutdown/reinit before any safety claim. Diagnose
+  the numerical failure without relaxing the tolerance. All other required
+  lifecycle and model-state coverage above remains open; E2 has not begun.
+
+#### E1 lifecycle follow-up (2026-12-03; partial candidate)
+
+- Shutdown now closes the registry before draining and uses the normal
+  unregister/join path rather than independently clearing tombstones.
+  Init, shutdown and registration are serialized by a lifecycle mutex; registry
+  resolve checks the closed flag. The new ordering is lifecycle -> registry ->
+  owner or residency, while completion takes only the owner lock. This does
+  **not** establish backend-wide shutdown safety: dispatches using unregistered
+  buffers and dispatch code that continues accessing shared state after GPU
+  lease completion are not yet covered. Concurrent register throughput is also
+  newly serialized and unmeasured.
+- A deterministic second-unregister joiner hook confirms both unregister calls
+  remain blocked during the paused lease and return after resumption. The
+  isolated `c/.c30e-build/iq2_lifecycle_test` reports registration lifetime
+  `ok` and exits **1** on the same two f32 tolerance failures. Build output is
+  `c/.c30e-build/lifecycle-build.out`; test output is
+  `c/.c30e-build/iq2_lifecycle_test.out` and `.err`. This test does not exercise
+  shutdown/reinit or establish bounded join time.
+- Next: protect the complete public dispatch lifetime and shared state across
+  shutdown/reinit, including copied-weight and post-completion CPU consumption,
+  before executing a controlled shutdown race. Add ownership spanning CPU
+  fallback, then finish fault/async/owner tests. The previous follow-up's
+  shutdown hazard is only partly addressed, not cleared.
+
+- Numerical diagnostic (same deterministic fixture; no gate changed):
+  `c/.c30e-build/iq2_diagnostic` exits 1 and shows 256x1 CPU integer versus
+  unquantized f32 `max_norm=0.01192187`; both registered and copied GPU results
+  versus CPU integer are `3.791271e-7`, while both versus f32 are
+  `0.01192225`. See `.c30e-build/iq2_diagnostic.out` and `.err`. The integer
+  path uses quantized activations and the f32 reference does not. On this fixture
+  the specified integer and f32 limits are mutually incompatible: even an
+  integer-reference match within `1e-5` cannot close the approximately
+  `0.00192` excess over the f32 limit. This explains the failure but does not
+  waive it or establish full-model correctness. A change to the fixture, numeric
+  reference, or acceptance contract requires review/authorization; do not
+  silently remove the case or weaken the limits. Independent of that decision,
+  the backend-wide lifetime and state requirements remain open.
+
+#### Approved numerical distinction (2026-12-03)
+
+The user approved distinguishing inherent activation-quantization error from
+Metal implementation error. The original deterministic 256x1 fixture and f32
+reference remain, including its measured discrepancy above. The exception is
+fixture-specific, not a general f32 tolerance relaxation: the CPU integer
+baseline must remain in `[0.01191, 0.01193]` normalized to the same f32
+reference, and GPU-versus-f32 must not exceed that baseline by more than
+`1e-5` in that same normalization. The independent Metal-versus-integer
+`1e-5` gate and byte-identical batch-one gate remain mandatory; all other f32
+cases retain `0.01`. This decision does not waive unexplained full-model
+divergence or KV, DeltaNet, speculative rollback, memory-safety or lifecycle
+requirements. Identical-input verification and subsequent safety tests must be
+recorded below before any qualification claim.
+
+#### IQ2 numerical and shutdown progress (2026-12-03; still not E1 safety qualified)
+
+- The retained fixture computes CPU-integer-versus-f32 and GPU-versus-f32
+  against the same deterministic f32 value and denominator; all original
+  measurements are printed. `c/.c30e-build/iq2_guard_test` exits 0 under a
+  90-second subprocess timeout: 256x1 integer/f32 `0.01192187`, registered
+  and copied GPU/f32 `0.01192225`, and GPU/integer `3.791271e-7`. Other f32
+  comparisons retain `0.01`, integer comparisons `1e-5`, and batch-one checks
+  remain unchanged. Full output and errors:
+  `c/.c30e-build/iq2_guard_test.out` and `.err`. This is focused test evidence,
+  not full-model or independent E1 qualification.
+- IQ2 GEMV/profile, GEMM and multi now hold a call guard from public entry
+  through host output consumption. Registry shutdown closes admission and waits
+  for those calls before draining registrations and tearing down shared state.
+  The deterministic `IQ2 shutdown/reinit` fixture pauses a registered dispatch,
+  observes shutdown close admission and block, starts reinit, resumes the
+  dispatch, and checks shutdown/reinit plus a new dispatch. It reports `ok`.
+  It does **not** prove all scheduling interleavings, copied-weight shutdown,
+  async MoE, or other public backend operations; those remain unguarded.
+- Build: `clang++ -x objective-c++ -std=gnu++17 -fobjc-arc -O3 -c` and the
+  previously recorded clang/libomp test link. SHA-256: backend source
+  `91342f65874de71111cf70fdfb589e6c4e502a6c3f2eea6d595dfcd7f581f675`,
+  header `df4d123e898dd9c12f595dd18dc82a40f265ef3d3b01355dafaebb7a1d3732f5`,
+  test `2343cc5543776458284e2313050e539b62e5e4fb11f2e86e0724471ce00dfe6c`,
+  backend object `d990302276e0246ef04e41c5cb4a55425235e0ecdd36176288a370ecb937e394`,
+  test binary `b5695efa03fb02f36daa3e2cb27586eae2c0b7fc6adb0a9d263d1f515a585ffc`.
+  Frozen binary hashes remain the values recorded in the registry follow-up.
+- **Next:** extend lifetime/admission protection and audit to every public
+  backend operation and async handle, including post-completion host work;
+  coordinate owner lifetime across CPU fallback and mapping destruction.
+  Exercise shutdown/reinit, pending/abandoned/faulted async, copied weights,
+  partial registration/unwind, and failure injection with deterministic bounded
+  tests. The current IQ2-only guard is not a backend-wide safety solution.
+- Additional boundary fixture: `c/.c30e-build/iq2_boundary_test` exits 0
+  within a 90-second subprocess timeout. A registered 256x8 GEMM at batch 64
+  compared every row to CPU integer (row 63 `max_norm=8.681803e-8`); GEMM and
+  multi at batches 65 and 128 returned refusal without changing an output
+  sentinel. The retained 256x1 and IQ2 shutdown/reinit cases also passed.
+  Output: `c/.c30e-build/iq2_boundary_test.out` and `.err`. These small-shape
+  API tests do not prove prefill/verify model-state correctness or general
+  fallback owner lifetime.
+- Owner audit found `q36_iq2_gq_alloc` previously recorded a registration
+  length even when the void registration wrapper silently refused it. It now
+  uses checked registration and records ownership only on success; allocation
+  remains available for CPU fallback. `qwen36.c` compiled with `-DCOLI_METAL`
+  into isolated `.c30e-build/qwen36.checked-reg.o` (log
+  `.c30e-build/qwen36.checked-reg.log`). This fixes status bookkeeping only:
+  unregister still does not protect CPU fallback readers and the zero-copy
+  mapping's destruction/partial-registration unwind is not yet qualified.
+
+### Phase E2 — unified observer implementation and deterministic checks
+
+- Add trace interfaces behind a disabled-by-default build/runtime gate, bounded
+  buffers, schema validator, conversion to Perfetto/Chrome trace JSON, and a
+  human-readable worker/task ledger.
+- Fixtures cover: CPU-only, one OMP barrier, known dependency chain, independent
+  ready pair, S==1 eligible Metal call, supported and unsupported S>1 shapes
+  according to the post-development capability matrix, backend init
+  failure, explicit CPU fallback, ring overflow, missing clock pair, invalid
+  counter, and parent/child no-double-counting.
+- Validate stable IDs, no prompt leakage, event order, drop accounting, exact
+  C30d envelope relations, and no observer state mutation when disabled.
+- Stop for review before running any executable or service.
+
+### Phase E3 — future authorized observer qualification and minimal smoke
+
+- Isolated side binary/state only; preserve and verify original process/binary,
+  configs and observer before/after. Never run two large model instances on the
+  16 GB machine.
+- A CPU smoke and a Metal-requested smoke must prove: binary identity, requested
+  setting, backend initialization, eligibility decision, dispatch ID, command
+  commit/completion, valid GPU time where supported, output correctness hash or
+  explicitly approved numerical tolerance, and observed fallback reason.
+- No silent CPU fallback can count as a Metal result. Any numerical-tolerance
+  contract change needs explicit user approval first.
+- For each newly supported prefill, decode and verification path, separately
+  prove GPU dispatch/completion and numerical and model-state correctness,
+  including speculative rollback where applicable.
+
+### Phase E4 — future controlled comparative evidence
+
+- Interleave repeated CPU-only and Metal-enabled arms; hold model, workload,
+  context/reuse state, thermal preparation, memory budget and configuration
+  fixed except for the measured factor. Randomize/interleave arm order and
+  quantify variability.
+- Separate cold prefill, live reuse, ordinary decode, and speculative verify;
+  replay identically where possible, otherwise label divergence and do not make
+  paired causal claims.
+- Use routine contexts 2K/8K/16K/32K/45K within memory and correctness limits;
+  32K is the primary long-context investigation and 45K the practical upper
+  validation ceiling. Go larger only for a specific unresolved question. Use
+  selective intensive windows in growing sessions and prefix caching/state
+  restoration where appropriate; distinguish cached from cold prefill and avoid
+  unnecessary expensive repeats. Extrapolation must identify uncertainty and
+  possible nonlinear paging, pressure, contention and thermal effects.
+- Proposed abort triggers for review: memory-pressure/compression/swap evidence;
+  thermal/power state that prevents comparability; trace drops above the agreed
+  completeness threshold; correctness mismatch; GPU error; persistent queue
+  delay with no valid calibration; or service restoration uncertainty.
+
+### Phase E5 — future real-agent validation, footage analysis and assessment
+
+Run only approved Brewer tool-driven workloads that grow context and exercise
+real serving responsiveness. Preserve privacy filtering; compare representative
+session classes rather than six short synthetic probes. Compare uncontended
+Colibri/Brewer against concurrent Bionic/Gemma assistance using the finest reliable
+system-level observations, without modifying Bionic. Measure available shared CPU
+and GPU use, bandwidth contention, unified-memory capacity/residency/pressure,
+thermal/power effects, worker availability, latency and throughput; distinguish
+direct measurements from proxies and unknowns. Report cold/reuse,
+ordinary/speculative, contention, overhead, and confidence separately. End with
+a ranked expert recommendation, explicit benefit bounds, costs/risks, and the
+single smallest C31 experiment—not an automatic scheduler implementation.
+
+## 8. Required outputs
+
+1. Capability/source matrix: supported, inferred, unavailable; source symbol
+   and SDK/device evidence; every fallback reason.
+2. Combined visualizable timeline (Perfetto/Chrome trace JSON or appropriate
+   native Instruments export), plus plain event ledger; nested CPU task and GPU
+   queue/command/dispatch ranges with calibration validity.
+3. Per request/phase/task/worker distributions: work units, elapsed/scheduled
+   time, waits, rates, barriers, dependencies, drops and unknown time.
+4. CPU/GPU overlap/dependency explanation, resource/counter report, memory and
+   thermal/pressure limitations, and coverage/gap matrix.
+5. Comparative workload report with variability, observer overhead, correctness
+   result, restore evidence, negative outcomes and external validity limits.
+6. Expert assessment: bottleneck/critical path; ready tasks; conservative
+   recoverable lower/upper bounds; where GPU helps, does not help, or remains
+   unknown; prioritized C31 candidates with expected bounds and risks.
+
+## 9. Acceptance criteria for C30e research completion
+
+C30e is complete only when, for each approved representative workload:
+
+- the trace identifies its evidence/provenance, phase and task graph coverage;
+- it explains the critical path and all material ready/non-running time, or
+  labels the residual unknown with a reason and bound;
+- it provides conservative recoverable-time bounds rather than a capacity-body
+  estimate;
+- it positively identifies actual GPU execution for claimed GPU results, or
+  documents a defensible unsupported/fallback/negative finding;
+- each newly supported prefill, decode and verification path separately has
+  positive GPU execution evidence and numerical and model-state correctness,
+  including speculative rollback where applicable;
+- it reports supported counters and limitations without claiming GPU-thread or
+  core residency absent evidence;
+- it passes correctness, privacy, overhead, trace-completeness and restoration
+  gates; missing required evidence fails closed;
+- it gives prioritized, actionable C31 recommendations and decision gates—or
+  explicitly recommends no C31 placement change.
+
+The expert assessment must cover individual worker capabilities, assignment
+quantity/complexity and efficiency, CPU/GPU workload suitability, critical-path
+bottlenecks, recoverable capacity, contention and causes, and opportunities for
+demand-driven dependency-aware allocation. Rank proposed architectural changes
+with evidence, anticipated benefit bounds, risks and the smallest meaningful C31
+experiments. Capability development and observer qualification alone do not
+complete C30e: collected execution footage must be analyzed.
+
+An observer that merely starts, emits JSON, or shows CPU utilization does **not**
+meet this specification.
+
+## 10. Source reading list for Terra
+
+- `docs/experiments/C30E_E0_CAPABILITY_MATRIX_AND_IMPLEMENTATION_MAP.md` —
+  supporting static inventory; start with §0, §1.4 and §9.1. Its proposed
+  decisions do not override this master.
+- `docs/experiments/C30C_TASK_DEPENDENCY_MAP.md` — source-backed dependency
+  history and speculation corrections.
+- `docs/experiments/C30D_INDEPENDENT_TASK_CATALOGUE.md` and
+  `C30D_TASK_CATALOGUE_SUMMARY.md` — 70-task legality/resource map.
+- `docs/experiments/C30D_BASELINE_AND_QUALIFICATION.md` — C30d invariant and
+  qualified r2 ledger.
+- `docs/experiments/QWEN36_EXECUTION_ARCHITECTURE_AUDIT.md:191-252` — C30d
+  hook ownership and what remains resource-specific.
+- `docs/experiments/REAL_AGENT_SERVING_OBSERVER.md` and
+  `c/tools/serve_observer.py` — existing passive observer boundary.
+- `c/qwen36.c` (Metal setup, zero-copy registration/unregistration and caller
+  cleanup), `c/backend_metal.h`, and `c/backend_metal.mm` (slab
+  register/resolve/unregister/shutdown plus sync and async dispatch) — actual
+  lifetime/dispatch surface; audit exact current line locations before editing.
+- `c/tests/test_iq2_xxs_metal.c` — existing focused registration/GEMV test
+  surface, insufficient by itself for the E1 lifetime gate.
+- `docs/metal_implementation.md`, `docs/METAL-M5MAX-PERF-REPORT.md`, and
+  `docs/METAL-M1ULTRA-FMT2-REPORT.md` — prior backend constraints, explicitly
+  not predictions for M4 IQ2_XXS.
+- `researchLogs/logs/c30d-runtime-r2-20261202/` — qualified r2 evidence;
+  `researchLogs/logs/c30d-runtime-20261202/` — historical r1 only.
+
+## 11. Authorization boundary
+
+The user has explicitly authorized the backend-wide registration lifetime
+contract and necessary isolated builds, deterministic tests and bounded E1
+qualification experiments. Preserve the frozen binaries, production service,
+configuration, and C30d evidence. E2 requires independent E1 qualification,
+review and approval; C31 requires reviewed and approved C30e findings and
+appropriate authorization. This authorization does not extend to production
+service changes or a scheduler redesign.

@@ -84,6 +84,37 @@ static void q36_perf_iq2(int metal) {
                                   : &g_q36_iq2_fallback[g_q36_perf_phase];
     __sync_fetch_and_add(n, 1ULL);
 }
+/* C30e D4: explicit expert-path eligibility/fallback reasons. The C30d ledger's
+ * IQ2 counters only saw matmul_d; the MoE path could fall back with every
+ * counter quiet. These are always counted (a few atomics per expert, dwarfed by
+ * the matmul) and reported once at exit, so an all-CPU run cannot look like a
+ * successful GPU run. */
+enum { Q36_IQ2_FB_CALLS=0, Q36_IQ2_FB_GPU, Q36_IQ2_FB_TYPE,
+       Q36_IQ2_FB_UNREG, Q36_IQ2_FB_DISPATCH, Q36_IQ2_FB_DOWN,
+       Q36_IQ2_FB_BATCH_OFF, Q36_IQ2_FB_COUNT };
+static unsigned long long g_q36_iq2_fb_reason[Q36_IQ2_FB_COUNT];
+static int g_q36_iq2_fb_armed;
+static void q36_iq2_fb_report(void) {
+    static const char *name[Q36_IQ2_FB_COUNT] = {
+        "attempts", "gpu", "type-ineligible", "not-registered",
+        "dispatch-failed", "down-type", "batch-off" };
+    unsigned long long total = 0;
+    for (int i = 0; i < Q36_IQ2_FB_COUNT; i++) total += g_q36_iq2_fb_reason[i];
+    if (!total) return;
+    fprintf(stderr, "[qwen36] IQ2 expert path:");
+    for (int i = 0; i < Q36_IQ2_FB_COUNT; i++)
+        if (g_q36_iq2_fb_reason[i])
+            fprintf(stderr, " %s=%llu", name[i],
+                    (unsigned long long)g_q36_iq2_fb_reason[i]);
+    fprintf(stderr, "\n");
+}
+static void q36_iq2_fb(int reason) {
+    if (reason < 0 || reason >= Q36_IQ2_FB_COUNT) return;
+    __sync_fetch_and_add(&g_q36_iq2_fb_reason[reason], 1ULL);
+    if (!g_q36_iq2_fb_armed &&
+        __sync_bool_compare_and_swap(&g_q36_iq2_fb_armed, 0, 1))
+        atexit(q36_iq2_fb_report);
+}
 /* Effective ceiling: Q36_MAXT if set and sane, the conservative default
  * otherwise; never above the hard limit. */
 /* A Clef checkpoint raises the default to its own input budget, 16384 (clef_head.h):
@@ -141,6 +172,7 @@ static void q36_exec_moe_end(double started, int team);
 #include "affine_quant.h"  /* MLX affine dense triples in model.safetensors */
 #ifdef COLI_METAL
 #include "backend_metal.h" /* coli_metal_init: affine pipelines for the store */
+static int q36_iq2_expert_metal_enabled(void);   /* D1: registered zero-copy experts */
 static pthread_once_t g_iq2_metal_once = PTHREAD_ONCE_INIT;
 static int g_iq2_metal_ready;
 static void q36_iq2_metal_init_once(void) {
@@ -205,8 +237,8 @@ static uint8_t *q36_iq2_gq_alloc(size_t bytes, size_t *registered_len) {
         void *p=NULL;
         if (posix_memalign(&p,page,len?len:page)) return (uint8_t *)malloc(bytes);
         memset(p,0,len?len:page);
-        coli_metal_register(p,len?len:page);
-        if (registered_len) *registered_len=len?len:page;
+        int registered=coli_metal_register_checked(p,len?len:page);
+        if (registered_len && registered) *registered_len=len?len:page;
         return (uint8_t *)p;
     }
 #else
@@ -2548,6 +2580,65 @@ static int q36_iq2_xxs_metal_try2_act(float *y1, const uint8_t *W1, int t1,
     if (done) q36_perf_iq2(1);
     return done;
 }
+/* D2: the switch is opt-in so the S==1 decode baseline stays the exact
+ * multi-call sequence unless a run asks for the batched kernel. */
+static int q36_iq2_batch_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_METAL_IQ2_XXS_BATCH"); on = e && *e && *e != '0'; }
+    return on;
+}
+/* D3: encode all ready gate/up dispatches for one layer in one command buffer. */
+static int q36_iq2_fuse_gu_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_METAL_IQ2_FUSE_GU"); on = e && *e && *e != '0'; }
+    return on;
+}
+/* One command buffer for `count` IQ2 GEMV dispatches sharing activation `a`.
+ * `a->S` rows per dispatch; S==1 for decode. Returns 0 (CPU fallback) unless
+ * every weight resolved and the single command buffer completed. */
+static int q36_iq2_xxs_metal_multi_w(const void *const *w, float *const *y,
+                                     int count, const gq_act *a, int O) {
+    if (!a || !q36_iq2_expert_metal_enabled() || a->S < 1 || a->S > 64 ||
+        count < 1 || count > 512 || !gq_int_ok(GQ_IQ2_XXS, a->I))
+        return 0;
+    int ok = coli_metal_iq2_xxs_multi(a->q, a->d, a->S, w, y, count, a->I, O);
+    if (ok) {
+        q36_perf_iq2(count);
+        for (int i = 0; i < count; i++) q36_iq2_fb(Q36_IQ2_FB_GPU);
+    } else {
+        q36_iq2_fb(Q36_IQ2_FB_DISPATCH);
+    }
+    return ok;
+}
+/* D2/D3 for gate+up of one expert (or a chunk of its rows). S==1 defers to the
+ * legacy sequence unless fusion is on; S>1 uses the batched kernel, chunked to
+ * the 64-row per-call cap. */
+static int q36_iq2_xxs_metal_try2_batch(float *y1, const uint8_t *W1, int t1,
+                                        float *y2, const uint8_t *W2, int t2,
+                                        const gq_act *a, int O) {
+    if (t1 != GQ_IQ2_XXS || t2 != GQ_IQ2_XXS || !a || a->S < 1 ||
+        !q36_iq2_expert_metal_enabled() ||
+        !gq_int_ok(t1, a->I) || !gq_int_ok(t2, a->I))
+        return 0;
+    if (a->S == 1) {
+        if (!q36_iq2_fuse_gu_on()) return q36_iq2_xxs_metal_try2_act(y1,W1,t1,y2,W2,t2,a,O);
+        const void *w[2] = { W1, W2 };
+        float *y[2] = { y1, y2 };
+        return q36_iq2_xxs_metal_multi_w(w, y, 2, a, O);
+    }
+    if (!q36_iq2_batch_on()) { q36_iq2_fb(Q36_IQ2_FB_BATCH_OFF); return 0; }
+    for (int off = 0; off < a->S; off += 64) {
+        int b = a->S - off < 64 ? a->S - off : 64;
+        gq_act one = *a;
+        one.S = b;
+        one.q = a->q + (int64_t)off * a->I;
+        one.d = a->d + (int64_t)off * (a->I / 32);
+        const void *w[2] = { W1, W2 };
+        float *y[2] = { y1 + (int64_t)off * O, y2 + (int64_t)off * O };
+        if (!q36_iq2_xxs_metal_multi_w(w, y, 2, &one, O)) return 0;
+    }
+    return 1;
+}
 #endif
 
 static void matmul_d(float *y, const float *x, QW *w, int S, int I, int O){
@@ -4325,6 +4416,7 @@ static int g_zc_nfiles;
 static int g_zc = -1;
 static compat_ro_map g_zc_map[64];
 static const uint8_t *g_zc_base[64];
+static size_t g_zc_size[64];
 #ifdef _WIN32
 #define ZC_MADV(addr, len, advice) ((void)0)
 #else
@@ -4346,6 +4438,7 @@ static void gguf_zc_init(void) {
                 on = 0; break;
             }
             g_zc_base[i] = (const uint8_t *)data;
+            g_zc_size[i] = (size_t)sz;
             ZC_MADV(data, (size_t)sz, MADV_RANDOM);   /* C3: per-expert access is scattered; no readahead, WILLNEED does the fetching */
         }
         if (on && getenv("Q36_ZC_VERBOSE"))
@@ -4353,6 +4446,132 @@ static void gguf_zc_init(void) {
     }
     g_zc = on;
 }
+
+#ifdef COLI_METAL
+/* C30e D1: bounded, page-aligned registration of the zero-copy gate/up shard
+ * ranges. The whole shard cannot be one MTLBuffer (it is larger than this
+ * device's maxBufferLength), so each tensor is split only at a 16 KiB-aligned
+ * EXPERTS boundary: a dispatch resolves one expert's whole matrix, and a split
+ * inside one would make `resolve` refuse it. Every step is checked; any refusal
+ * disables the expert GPU path loudly instead of falling back per call. */
+static int g_iq2_zc_state = -1;   /* -1 unset, 0 not requested, 1 registered, 2 refused */
+static int g_iq2_zc_intervals, g_iq2_zc_failed;
+static size_t g_iq2_zc_bytes;
+
+/* Largest expert boundary <= stop, > cur, and 16 KiB aligned. */
+static uint64_t q36_iq2_aligned_boundary(uint64_t t_off, int64_t eb,
+                                         uint64_t cur, uint64_t stop, uint64_t page) {
+    if (eb <= 0 || stop < t_off) return 0;
+    const uint64_t e = (uint64_t)eb;
+    const uint64_t nmax = (stop - t_off) / e;
+    if (!nmax) return 0;
+    uint64_t a = e, b = page;             /* gcd(e, page) */
+    while (b) { uint64_t r = a % b; a = b; b = r; }
+    if (!a || (t_off % a)) return 0;
+    const uint64_t period = page / a;     /* experts between aligned boundaries */
+    uint64_t n0 = 0;
+    for (uint64_t n = 0; n < period; n++)
+        if (((t_off + n * e) % page) == 0) { n0 = n; break; }
+    if (n0 >= period || nmax < n0) return 0;
+    const uint64_t n = n0 + ((nmax - n0) / period) * period;
+    if (!n) return 0;
+    const uint64_t ab = t_off + n * e;
+    return (ab > cur && ab <= stop) ? ab : 0;
+}
+
+static void q36_iq2_zc_register(Model *m) {
+    if (g_iq2_zc_state >= 0) return;
+    g_iq2_zc_state = 0;
+    const char *e = getenv("COLI_METAL_IQ2_ZC_REG");
+    int want = e && *e && *e != '0';
+    if (g_zc == 0) return;                /* copied slots are registered by q36_iq2_gq_alloc */
+    if (!want) {
+        const char *m = getenv("COLI_METAL_IQ2_XXS");
+        if (m && *m && *m != '0' && g_zc > 0)
+            fprintf(stderr, "[metal] IQ2 expert path is off: set COLI_METAL_IQ2_ZC_REG=1 "
+                            "to register zero-copy gate/up ranges; using the CPU\n");
+        return;
+    }
+    if (g_zc < 0) { g_iq2_zc_state = 2; return; }
+    if (!q36_iq2_metal_enabled()) { g_iq2_zc_state = 2; return; }
+    const size_t page = 16384;
+    const size_t maxlen = coli_metal_max_buffer_length();
+    const size_t maxchunk = maxlen ? (maxlen & ~(page - 1)) : 0;
+    if (maxchunk < page) {
+        fprintf(stderr, "[metal] IQ2 expert zero-copy REFUSED: maxBufferLength unavailable\n");
+        g_iq2_zc_state = 2; return;
+    }
+    int intervals = 0, failed = 0;
+    size_t bytes = 0;
+    Cfg *c = &m->c;
+    for (int L = 0; L < c->n_layers && !failed; L++) {
+        if (q36_dense_l(c, L)) continue;
+        const GqExp *x = &m->gqx[L];
+        if (!x->g || !x->u || x->hg != GQ_IQ2_XXS || x->hu != GQ_IQ2_XXS) continue;
+        for (int k = 0; k < 2 && !failed; k++) {
+            const gguf_tensor *t = k ? x->u : x->g;
+            const int64_t eb = k ? x->eb_u : x->eb_g;
+            if (!t || eb <= 0 || t->file < 0 || t->file >= g_zc_nfiles ||
+                !g_zc_base[t->file]) { failed++; break; }
+            const uint64_t off = t->off;
+            const uint64_t file_size = g_zc_size[t->file];
+            if (t->nbytes <= 0 || c->n_experts <= 0 ||
+                (uint64_t)eb > UINT64_MAX / (uint64_t)c->n_experts ||
+                off > file_size ||
+                (uint64_t)t->nbytes > file_size - off ||
+                (uint64_t)t->nbytes != (uint64_t)eb * (uint64_t)c->n_experts ||
+                file_size > UINT64_MAX - (page - 1)) {
+                failed++; break;
+            }
+            const uint64_t len = (uint64_t)t->nbytes;
+            const uint64_t start = off & ~(uint64_t)(page - 1);
+            const uint64_t end = (off + len + page - 1) & ~(uint64_t)(page - 1);
+            const uint64_t mapped_end = (file_size + page - 1) & ~(uint64_t)(page - 1);
+            if (end > mapped_end) { failed++; break; }
+            uint64_t cur = start;
+            while (cur < end) {
+                uint64_t stop = end;
+                if (end - cur > (uint64_t)maxchunk) {
+                    stop = q36_iq2_aligned_boundary(off, eb, cur,
+                                                    cur + (uint64_t)maxchunk, page);
+                    if (!stop) { failed++; break; }
+                }
+                if (stop <= cur ||
+                    !coli_metal_register_checked((void *)(g_zc_base[t->file] + cur),
+                                                 (size_t)(stop - cur))) {
+                    failed++; break;
+                }
+                intervals++; bytes += (size_t)(stop - cur);
+                cur = stop;
+            }
+        }
+    }
+    g_iq2_zc_intervals = intervals;
+    g_iq2_zc_failed = failed;
+    g_iq2_zc_bytes = bytes;
+    if (failed || intervals == 0) {
+        g_iq2_zc_state = 2;
+        fprintf(stderr, "[metal] IQ2 expert zero-copy REFUSED: %d interval(s), %d failure(s), "
+                        "%.2f MiB; the expert path stays on the CPU\n",
+                intervals, failed, (double)bytes / 1048576.0);
+    } else {
+        g_iq2_zc_state = 1;
+        fprintf(stderr, "[metal] IQ2 expert zero-copy registered: %d interval(s), %.2f MiB "
+                        "(maxBufferLength %.2f MiB); gate/up only\n",
+                intervals, (double)bytes / 1048576.0, (double)maxlen / 1048576.0);
+    }
+}
+
+static int q36_iq2_expert_metal_enabled(void) {
+    if (!q36_iq2_metal_enabled()) return 0;
+    if (g_zc < 0) return 0;
+    if (g_zc == 0) return 1;              /* copied slots: q36_iq2_gq_alloc registered them */
+    return g_iq2_zc_state == 1;
+}
+#else
+#define q36_iq2_expert_metal_enabled() 0
+#endif
+
 /* An expert slot's k-th matrix (0 gate, 1 up, 2 down) exactly as gq_matmul
  * and the kernels read their W: zero-copy slots answer with the file's bytes
  * (they hold the file's types already: an ILV expert never goes zero-copy),
@@ -4684,7 +4903,14 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
         fprintf(stderr, "[dense-i8] %d matrices %s during load, %.1f GB f32 freed\n", qcount,
                 dense_bits() == 16 ? "kept in f16" : "quantized", qfreed/1073741824.0);
     if (g_gguf) {
-        if (c->n_experts > 0) gguf_map_experts(m);
+        if (c->n_experts > 0) {
+            gguf_map_experts(m);
+#ifdef COLI_METAL
+            /* D1 must decide before the first expert is held, so a refused
+             * registration is never mistaken for a per-call fallback. */
+            if (!g_gguf_dry) { gguf_zc_init(); q36_iq2_zc_register(m); }
+#endif
+        }
         if (load_boundaries && gguf_report_unused(c) && !g_gguf_dry && !getenv("GGUF_IGNORE_UNUSED")) {
             fprintf(stderr, "refusing: running without them would compute a different model (GGUF_IGNORE_UNUSED=1 to run anyway)\n"); exit(1);
         }
@@ -6537,12 +6763,35 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
         return -1;
     }
 #ifdef COLI_METAL
-    int metal_gu = gx->hg==GQ_IQ2_XXS && gx->hu==GQ_IQ2_XXS && q36_iq2_metal_enabled();
-    if (metal_gu) {
+    /* D4: per-matrix eligibility, not the dead per-layer gate. Down is never
+     * IQ2 and never enters this decision. Every attempt/reason is counted. */
+    const int metal_want = q36_iq2_metal_enabled();
+    int metal_gu = n > 0 && metal_want &&
+                   gx->hg==GQ_IQ2_XXS && gx->hu==GQ_IQ2_XXS &&
+                   q36_iq2_expert_metal_enabled();
+    if (metal_want) {
+        for (int k = 0; k < 2*n; k++) q36_iq2_fb(Q36_IQ2_FB_CALLS);
+        if (gx->hg!=GQ_IQ2_XXS || gx->hu!=GQ_IQ2_XXS) q36_iq2_fb(Q36_IQ2_FB_TYPE);
+        else if (!q36_iq2_expert_metal_enabled()) q36_iq2_fb(Q36_IQ2_FB_UNREG);
+    }
+    if (metal_gu && q36_iq2_fuse_gu_on()) {
+        const void *mw[128]; float *my[128];
+        for (int k = 0; k < n; k++) {
+            float *g = GU + (int64_t)k * 2 * I, *up = g + I;
+            mw[2*k] = gq_slot_W(sl[k], gx, 0); mw[2*k+1] = gq_slot_W(sl[k], gx, 1);
+            my[2*k] = g; my[2*k+1] = up;
+        }
+        if (!q36_iq2_xxs_metal_multi_w(mw, my, 2*n, pax, I))
+            for (int k = 0; k < n; k++) {
+                float *g = GU + (int64_t)k * 2 * I, *up = g + I;
+                gq_matmul2_act(g,gq_slot_W(sl[k],gx,0),gx->hg,
+                               up,gq_slot_W(sl[k],gx,1),gx->hu,pax,I);
+            }
+    } else if (metal_gu) {
         for (int k = 0; k < n; k++) {
             float *g = GU + (int64_t)k * 2 * I, *up = g + I;
             const uint8_t *kg = gq_slot_W(sl[k], gx, 0), *ku = gq_slot_W(sl[k], gx, 1);   /* C3 */
-            if (!q36_iq2_xxs_metal_try2_act(g,kg,gx->hg,up,ku,gx->hu,pax,I))
+            if (!q36_iq2_xxs_metal_try2_batch(g,kg,gx->hg,up,ku,gx->hu,pax,I))
                 gq_matmul2_act(g,kg,gx->hg,up,ku,gx->hu,pax,I);
         }
     } else
@@ -6587,6 +6836,10 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
         return -1;
     }   /* row k of ah is expert k's hidden */
 #ifdef COLI_METAL
+    /* Down is structurally ineligible in this checkpoint: IQ3_XXS/IQ4_XS/Q3_K,
+     * never IQ2. Record it instead of letting the branch disappear silently. */
+    if (q36_iq2_metal_enabled() && gx->hd != GQ_IQ2_XXS)
+        q36_iq2_fb(Q36_IQ2_FB_DOWN);
     int metal_down = gx->hd==GQ_IQ2_XXS && q36_iq2_metal_enabled();
     if (metal_down) {
         for (int k = 0; k < n; k++) {
@@ -6696,7 +6949,13 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
         }
         else if (gq_int_ok(gx->hg, D) && gq_int_ok(gx->hu, D) && !gq_act_set(&act, X, n, D)) {
 #ifdef COLI_METAL
-            if (!q36_iq2_xxs_metal_try2_act(G,gq_slot_W(sl,gx,0),gx->hg,U,gq_slot_W(sl,gx,1),gx->hu,&act,I))
+            if (q36_iq2_metal_enabled()) {
+                for (int q = 0; q < 2*n; q++) q36_iq2_fb(Q36_IQ2_FB_CALLS);
+                if (gx->hg!=GQ_IQ2_XXS || gx->hu!=GQ_IQ2_XXS) q36_iq2_fb(Q36_IQ2_FB_TYPE);
+                else if (!q36_iq2_expert_metal_enabled()) q36_iq2_fb(Q36_IQ2_FB_UNREG);
+            }
+            if (!q36_iq2_xxs_metal_try2_batch(G,gq_slot_W(sl,gx,0),gx->hg,
+                                             U,gq_slot_W(sl,gx,1),gx->hu,&act,I))
 #endif
                 gq_matmul2_act(G, gq_slot_W(sl, gx, 0), gx->hg, U, gq_slot_W(sl, gx, 1), gx->hu, &act, I);   /* x quantized once, C3 weights */
 

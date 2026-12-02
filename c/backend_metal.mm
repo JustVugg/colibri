@@ -7,6 +7,9 @@
 #include <cstring>
 #include <vector>
 #include <mutex>
+#include <condition_variable>
+#include <memory>
+#include <chrono>
 #include <unordered_map>
 
 // ---- shader: general quantized GEMV, one threadgroup per output element (o,si) ----
@@ -198,6 +201,54 @@ kernel void mm_iq2_xxs_gemv(device const uchar *w [[buffer(0)]],
   }
   acc=simd_sum(acc);
   if(lane==0) y[row]=acc;
+}
+
+// C30e D2: identical arithmetic to mm_iq2_xxs_gemv, but tg.y selects the row of
+// a batch. Each batch row has its own xq codes, dx scales and y output; the
+// weight matrix w is shared. With B==1 and b==0 the body is the same operation
+// order as the 1-row kernel, so output must be bit-identical.
+kernel void mm_iq2_xxs_gemm(device const uchar *w [[buffer(0)]],
+                            device const char *xq [[buffer(1)]],
+                            device const float *dx [[buffer(2)]],
+                            device const uchar *grid [[buffer(3)]],
+                            device const uchar *signs [[buffer(4)]],
+                            device float *y [[buffer(5)]],
+                            constant uint& I [[buffer(6)]],
+                            constant uint& O [[buffer(7)]],
+                            constant uint& B [[buffer(8)]],
+                            uint3 tg [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sgid [[simdgroup_index_in_threadgroup]]) {
+  uint row=tg.x*4u+sgid;
+  uint b=tg.y;
+  if(row>=O || b>=B) return;
+  device const char *xb=xq+ulong(b)*ulong(I);
+  device const float *db=dx+ulong(b)*ulong(I/32u);
+  uint row_bytes=(I/256u)*66u;
+  float acc=0.0f;
+  for(uint ib=lane;ib<I/32u;ib+=32u) {
+    device const uchar *block=w+ulong(row)*row_bytes+ulong(ib>>3)*66u;
+    ushort dh=ushort(block[0]) | (ushort(block[1])<<8);
+    uint a0=iq2_load_u32(block+2u+(ib&7u)*8u);
+    uint a1=iq2_load_u32(block+6u+(ib&7u)*8u);
+    float d=float(as_type<half>(dh))*(0.5f+float(a1>>28u))*0.25f;
+    int dot0=0,dot1=0;
+    for(uint l=0;l<4u;l++) {
+      uint index=(a0>>(8u*l))&0xffu;
+      uchar sign=signs[(a1>>(7u*l))&0x7fu];
+      for(uint j=0;j<8u;j++) {
+        int value=int(grid[index*8u+j]);
+        if((sign>>j)&1u) value=-value;
+        int product=value*int(xb[ib*32u+l*8u+j]);
+        if(l<2u) dot0+=product; else dot1+=product;
+      }
+    }
+    float scale=d*db[ib];
+    acc+=float(dot0)*scale;
+    acc+=float(dot1)*scale;
+  }
+  acc=simd_sum(acc);
+  if(lane==0) y[ulong(b)*ulong(O)+row]=acc;
 }
 
 // MLX affine packed GEMV, adapted from Swiftlet's gemv_affine_fast Q4/Q8
@@ -837,11 +888,15 @@ static void metal_wait_idle(void) {
   id<MTLCommandBuffer> cb=[g_queue commandBuffer];
   if (cb) { [cb commit]; [cb waitUntilCompleted]; }
 }
-static id<MTLComputePipelineState> g_gemv, g_iq2_xxs, g_moe_gemv, g_moe_silu, g_moe_silu_clamped, g_moe_fwht;
+static id<MTLComputePipelineState> g_gemv, g_iq2_xxs, g_iq2_gemm, g_moe_gemv, g_moe_silu, g_moe_silu_clamped, g_moe_fwht;
 static id<MTLBuffer> g_iq2_grid, g_iq2_signs;
 static bool g_iq2_width_ok;
 static id<MTLBuffer> g_iq2_xq, g_iq2_dx, g_iq2_y;
 static size_t g_iq2_xq_cap, g_iq2_dx_cap, g_iq2_y_cap;
+// D3: one scratch output for every dispatch in a single command buffer. Grown
+// on demand; this is the multi-dispatch path's only extra residency.
+static id<MTLBuffer> g_iq2_ymulti;
+static size_t g_iq2_ymulti_cap;
 static std::mutex g_iq2_mtx;
 static id<MTLComputePipelineState> g_affine_q4, g_affine_q8;
 static int g_affine_width_ok;
@@ -905,9 +960,122 @@ extern "C" void coli_metal_attn_lat(double *ksched, double *gsched){
   if(ksched)*ksched=g_attn_ksched; if(gsched)*gsched=g_attn_sched; }
 
 // Registry of page-aligned host slabs wrapped zero-copy for the batched MoE path.
-struct Slab { void *base; size_t len; id<MTLBuffer> buf; };
+//
+// An MTLBuffer retain is deliberately NOT the lifetime guarantee here: its bytes
+// are caller-owned mmap/slot storage.  A resolve therefore acquires a lease on
+// one exact registration while g_slab_mtx still says it is active.  Retirement
+// leaves a retiring tombstone in the registry while waiting for just its
+// leases (never while holding g_slab_mtx).  Command-buffer completion owns the
+// final release, including the async MoE path.
+enum class SlabState { Active, Retiring, Drained };
+struct SlabRegistration {
+  void *base; size_t len; id<MTLBuffer> buf; uint64_t generation;
+  SlabState state = SlabState::Active;
+  size_t leases = 0;
+  std::mutex mtx;
+  std::condition_variable drained;
+};
+struct Slab { std::shared_ptr<SlabRegistration> reg; };
 static std::vector<Slab> g_slabs;
 static std::mutex g_slab_mtx;   // expert_load registers slabs from parallel OpenMP threads
+static uint64_t g_slab_generation;
+// Serializes init, shutdown and registration, not dispatch. Shutdown closes the
+// registry before draining; dispatch lifetime outside registered slabs remains a
+// separate, unresolved backend-wide requirement.
+static std::mutex g_registry_lifecycle_mtx;
+static bool g_registry_closed = true; // guarded by g_slab_mtx
+static size_t g_iq2_calls;
+static std::condition_variable g_iq2_calls_drained;
+// IQ2 public calls must retain the backend until host output consumption,
+// not merely until the GPU completion handler releases the mapping lease.
+// Other public backend operations still need equivalent coverage.
+struct Iq2CallGuard {
+  bool active = false;
+  Iq2CallGuard() {
+    std::lock_guard<std::mutex> lk(g_slab_mtx);
+    if (!g_registry_closed) { ++g_iq2_calls; active=true; }
+  }
+  ~Iq2CallGuard() {
+    if (!active) return;
+    std::lock_guard<std::mutex> lk(g_slab_mtx);
+    if (--g_iq2_calls==0) g_iq2_calls_drained.notify_all();
+  }
+};
+
+struct SlabLease {
+  std::shared_ptr<SlabRegistration> reg;
+  id<MTLBuffer> buffer = nil;
+  uintptr_t base = 0;
+  SlabLease() = default;
+  SlabLease(const SlabLease &) = delete;
+  SlabLease &operator=(const SlabLease &) = delete;
+  SlabLease(SlabLease &&o) noexcept : reg(std::move(o.reg)), buffer(o.buffer), base(o.base) { o.buffer=nil; o.base=0; }
+  SlabLease &operator=(SlabLease &&o) noexcept {
+    if (this != &o) { release(); reg=std::move(o.reg); buffer=o.buffer; base=o.base; o.buffer=nil; o.base=0; }
+    return *this;
+  }
+  ~SlabLease() { release(); }
+  void release() {
+    if (!reg) return;
+    { std::lock_guard<std::mutex> lk(reg->mtx); if (--reg->leases == 0) reg->drained.notify_all(); }
+    buffer=nil; base=0; reg.reset();
+  }
+};
+struct SlabLeaseBag { std::vector<SlabLease> leases; };
+static thread_local SlabLeaseBag *g_resolve_leases;
+
+// resolve() is only legal under a public dispatch scope.  It keeps the legacy
+// buffer/offset call sites compact while making every such resolve contribute a
+// lease that is transferred to the submitted command buffer.
+struct SlabLeaseScope {
+  SlabLeaseBag bag;
+  SlabLeaseBag *prior;
+  SlabLeaseScope() : prior(g_resolve_leases) { g_resolve_leases=&bag; }
+  ~SlabLeaseScope() { g_resolve_leases=prior; }
+};
+static void lease_bag_submit(id<MTLCommandBuffer> cb, SlabLeaseBag *bag) {
+  if (!cb || !bag || bag->leases.empty()) return;
+  SlabLeaseBag *owned = new SlabLeaseBag();
+  owned->leases.swap(bag->leases);
+  [cb addCompletedHandler:^(id<MTLCommandBuffer>) { delete owned; }];
+}
+
+/* Deterministic race hook for the focused lifetime test.  It is deliberately
+ * one-shot so an unrelated registration can prove forward progress while A is
+ * paused.  No production path calls the enable entry point. */
+static std::mutex g_test_hook_mtx;
+static std::condition_variable g_test_hook_cv;
+static bool g_test_hook_armed, g_test_hook_paused, g_test_hook_retired, g_test_hook_resume, g_test_hook_joiner, g_test_hook_closed;
+extern "C" void coli_metal_test_pause_before_commit(int enable) {
+  std::lock_guard<std::mutex> lk(g_test_hook_mtx);
+  g_test_hook_armed=enable!=0; g_test_hook_paused=false; g_test_hook_retired=false; g_test_hook_joiner=false; g_test_hook_closed=false; g_test_hook_resume=!enable;
+  g_test_hook_cv.notify_all();
+}
+extern "C" int coli_metal_test_wait_paused(unsigned timeout_ms) {
+  std::unique_lock<std::mutex> lk(g_test_hook_mtx);
+  return g_test_hook_cv.wait_for(lk,std::chrono::milliseconds(timeout_ms),[] { return g_test_hook_paused; }) ? 1 : 0;
+}
+extern "C" int coli_metal_test_wait_retired(unsigned timeout_ms) {
+  std::unique_lock<std::mutex> lk(g_test_hook_mtx);
+  return g_test_hook_cv.wait_for(lk,std::chrono::milliseconds(timeout_ms),[] { return g_test_hook_retired; }) ? 1 : 0;
+}
+extern "C" int coli_metal_test_wait_retirement_joiner(unsigned timeout_ms) {
+  std::unique_lock<std::mutex> lk(g_test_hook_mtx);
+  return g_test_hook_cv.wait_for(lk,std::chrono::milliseconds(timeout_ms),[] { return g_test_hook_joiner; }) ? 1 : 0;
+}
+extern "C" int coli_metal_test_wait_registry_closed(unsigned timeout_ms) {
+  std::unique_lock<std::mutex> lk(g_test_hook_mtx);
+  return g_test_hook_cv.wait_for(lk,std::chrono::milliseconds(timeout_ms),[] { return g_test_hook_closed; }) ? 1 : 0;
+}
+extern "C" void coli_metal_test_resume_before_commit(void) {
+  std::lock_guard<std::mutex> lk(g_test_hook_mtx); g_test_hook_resume=true; g_test_hook_cv.notify_all();
+}
+static void test_pause_before_commit(void) {
+  std::unique_lock<std::mutex> lk(g_test_hook_mtx);
+  if (!g_test_hook_armed) return;
+  g_test_hook_armed=false; g_test_hook_paused=true; g_test_hook_cv.notify_all();
+  g_test_hook_cv.wait(lk,[] { return g_test_hook_resume; });
+}
 
 // ---- E5 experiment: COLI_METAL_RESSET=1 -- one persistent MTLResidencySet attached to
 // g_queue (macOS 15+) replaces moe_submit's per-command-buffer useResource: loop over
@@ -933,8 +1101,10 @@ static std::mutex g_slab_mtx;   // expert_load registers slabs from parallel Ope
 static id g_resset_obj;
 static bool g_resset_enabled;   // COLI_METAL_RESSET=1, macOS 15 SDK+OS, and creation succeeded
 static bool g_resset_dirty;     // addAllocation: calls pending commit; g_resset_mtx-guarded
-// Set mutations + dirty flag get their OWN mutex, never held together with g_slab_mtx: no
-// live Metal call may run under the slab lock the parallel OMP loader threads contend on
+// Set mutations + dirty flag get their OWN mutex. Registration takes the slab
+// lock before this mutex to publish only after the residency add. No residency
+// operation takes the slab lock while holding the residency mutex. Previously no
+// live Metal call ran under the slab lock the parallel OMP loader threads contend on
 // (E4's audit round 2 found exactly that shape -- mutex over a live Metal call -- as the
 // leading suspect for its +12s expert-disk regression). g_slab_mtx keeps guarding g_slabs
 // bookkeeping only, exactly as on stock.
@@ -943,7 +1113,7 @@ static double g_t_resset_flush;   // sec committing pending adds in moe_submit (
 
 // Add a just-wrapped buffer to the set; commit deferred (an OMP loader burst batches into
 // one commit at the next moe_submit instead of one per slab). Called by coli_metal_register
-// after it drops g_slab_mtx but before it returns -- and the engine cannot dispatch an
+// before publishing under g_slab_mtx -- and the engine cannot dispatch an
 // expert before the load that registers its slab returns, so any slab a given moe_submit
 // can resolve() was added (and marked dirty) under g_resset_mtx strictly before that
 // moe_submit's resset_flush() acquired the same mutex: the flush covers it. The slab-table
@@ -1060,6 +1230,7 @@ static id<MTLBuffer> wrap_persistent(const void *p, size_t n) {
 }
 
 extern "C" int coli_metal_init(void) {
+  std::lock_guard<std::mutex> lifecycle(g_registry_lifecycle_mtx);
   if (g_dev) return 1;
   if (getenv("COLI_METAL_UNTRACKED") && atoi(getenv("COLI_METAL_UNTRACKED")))
     g_res_opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
@@ -1090,6 +1261,7 @@ extern "C" int coli_metal_init(void) {
     g_moe_fwht = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"moe_fwht"] error:&err];
     auto P=[&](const char*n){ return [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@(n)] error:&err]; };
     g_iq2_xxs=P("mm_iq2_xxs_gemv");
+    g_iq2_gemm=P("mm_iq2_xxs_gemm");
     g_moe_silu_clamped=P("moe_silu_clamped");
     g_affine_q4=P("mm_affine_q4"); g_affine_q8=P("mm_affine_q8");
     g_a_rms=P("a_rmsnorm"); g_a_rope=P("a_rope"); g_a_copy=P("a_copy");
@@ -1138,8 +1310,16 @@ extern "C" int coli_metal_init(void) {
         fprintf(stderr,"[metal] native IQ2_XXS GEMV unavailable: table buffers or SIMD width unsupported\n");
         g_iq2_xxs=nil; g_iq2_grid=nil; g_iq2_signs=nil;
       }
+      if (!g_iq2_gemm)
+        fprintf(stderr,"[metal] native IQ2_XXS batched GEMV unavailable: pipeline creation failed\n");
+      else if ([g_iq2_gemm threadExecutionWidth] != 32) {
+        fprintf(stderr,"[metal] native IQ2_XXS batched GEMV unavailable: SIMD width %lu != 32\n",
+                (unsigned long)[g_iq2_gemm threadExecutionWidth]);
+        g_iq2_gemm=nil;
+      }
     } else {
       fprintf(stderr,"[metal] native IQ2_XXS GEMV unavailable: pipeline creation failed\n");
+      g_iq2_gemm=nil;
     }
     // E5 experiment: COLI_METAL_RESSET=1 -- see g_resset_obj comment above.
     if (getenv("COLI_METAL_RESSET") && atoi(getenv("COLI_METAL_RESSET"))) {
@@ -1166,68 +1346,115 @@ extern "C" int coli_metal_init(void) {
 #endif
     }
   }
+  { std::lock_guard<std::mutex> lk(g_slab_mtx); g_registry_closed=false; }
   return 1;
 }
 
-extern "C" void coli_metal_register(void *base, size_t len) {
+extern "C" size_t coli_metal_max_buffer_length(void) {
+  return g_dev ? (size_t)[g_dev maxBufferLength] : 0;
+}
+
+extern "C" int coli_metal_register_checked(void *base, size_t len) {
+  std::lock_guard<std::mutex> lifecycle(g_registry_lifecycle_mtx);
   const size_t pg=16384;
   if (!g_dev || !base || !len || ((uintptr_t)base%pg)!=0 || (len%pg)!=0 ||
-      len>UINTPTR_MAX-(uintptr_t)base) return;
+      len>UINTPTR_MAX-(uintptr_t)base) return 0;
+  // Metal refuses a buffer longer than maxBufferLength; bounded callers must
+  // split before reaching here. Checked rather than assumed so a caller can
+  // fail closed with a precise reason instead of falling back silently.
+  if (len > (size_t)[g_dev maxBufferLength]) return 0;
   id<MTLBuffer> b = [g_dev newBufferWithBytesNoCopy:base length:len
                               options:g_res_opts deallocator:nil];
-  if (!b) return;
-  id<MTLBuffer> old = nil;   // E5: replaced wrapper on re-register of a live base (defensive)
+  if (!b) return 0;
   {
     std::lock_guard<std::mutex> lk(g_slab_mtx);   // called from parallel expert_load threads
-    bool found = false;
-    for (auto &s : g_slabs) if (s.base == base) { old = s.buf; s.len = len; s.buf = b; found = true; break; }
-    if (!found) g_slabs.push_back({base, len, b});
+    if (g_registry_closed) return 0;
+    const uintptr_t lo=(uintptr_t)base, hi=lo+len;
+    for (const auto &s : g_slabs) {
+      const auto &r=s.reg; const uintptr_t rlo=(uintptr_t)r->base, rhi=rlo+r->len;
+      /* Exact duplicate is idempotent. Replacement and partial overlap are
+       * refused: either can invalidate an old caller-owned mapping. */
+      if (lo==rlo && len==r->len)
+        return r->state==SlabState::Active ? 1 : 0;
+      if (lo < rhi && rlo < hi) return 0;
+    }
+    auto r=std::make_shared<SlabRegistration>();
+    r->base=base; r->len=len; r->buf=b; r->generation=++g_slab_generation;
+    // Publish only after residency bookkeeping: a resolver or retirement must
+    // never observe a registration whose add has not yet happened.
+    resset_add(b);
+    g_slabs.push_back({std::move(r)});
   }
-  // E5, outside g_slab_mtx (no Metal call under the slab lock), before returning. Invariant
-  // defended: set membership mirrors g_slabs exactly -- a re-register of a live base must
-  // drop the replaced wrapper from the set (ARC releases our reference, but the set retains
-  // it and keeps its pages resident forever) before adding the new one. No in-tree caller
-  // re-registers a live base today; defensive.
-  if (old && old != b) { metal_wait_idle(); resset_remove(old); }
-  if (old != b) resset_add(b);
+  return 1;
+}
+extern "C" void coli_metal_register(void *base, size_t len) {
+  (void)coli_metal_register_checked(base,len);
 }
 extern "C" void coli_metal_unregister(void *base) {
-  id<MTLBuffer> b = nil;
+  std::shared_ptr<SlabRegistration> r;
+  bool retire_owner=false;
   {
     std::lock_guard<std::mutex> lk(g_slab_mtx);
-    for (size_t i=0;i<g_slabs.size();i++) if (g_slabs[i].base==base) {
-      b = g_slabs[i].buf; g_slabs[i].buf=nil; g_slabs.erase(g_slabs.begin()+i); break; }
+    for (size_t i=0;i<g_slabs.size();i++) if (g_slabs[i].reg->base==base) {
+      r=g_slabs[i].reg;
+      std::lock_guard<std::mutex> owner(r->mtx);
+      if (r->state==SlabState::Active) {
+        r->state=SlabState::Retiring; /* linearizes rejection of future leases */
+        retire_owner=true;
+        { std::lock_guard<std::mutex> test(g_test_hook_mtx); g_test_hook_retired=true; g_test_hook_cv.notify_all(); }
+      }
+      break; }
   }
-  if (b) {
-    metal_wait_idle();
-    resset_remove(b);         // E5: commit removal before the caller frees base
+  if (!r) return;
+  if (!retire_owner) {
+    { std::lock_guard<std::mutex> test(g_test_hook_mtx); g_test_hook_joiner=true; g_test_hook_cv.notify_all(); }
+    std::unique_lock<std::mutex> owner(r->mtx);
+    r->drained.wait(owner,[&]{ return r->state==SlabState::Drained; });
+    return;
+  }
+  id<MTLBuffer> b=nil;
+  { std::unique_lock<std::mutex> owner(r->mtx);
+    r->drained.wait(owner,[&]{ return r->leases==0; });
+    b=r->buf; r->buf=nil;
+  }
+  /* Completion released every GPU lease before return; owner may now free. */
+  if (b) resset_remove(b);
+  {
+    std::lock_guard<std::mutex> lk(g_slab_mtx);
+    std::lock_guard<std::mutex> owner(r->mtx);
+    r->state=SlabState::Drained;
+    for (auto it=g_slabs.begin(); it!=g_slabs.end(); ++it)
+      if (it->reg==r) { g_slabs.erase(it); break; }
+    r->drained.notify_all();
   }
 }
 // Resolve a complete host range inside a registered slab to (buffer, gpuAddress).
 // Subtraction-based bounds checks avoid overflowing either host or GPU addresses.
 static id<MTLBuffer> resolve(const void *p, size_t span, uint64_t *addr) {
-  if (!p || !span || !addr) return nil;
+  if (!p || !span || !addr || !g_resolve_leases) return nil;
   const uintptr_t u=(uintptr_t)p;
-  uintptr_t base=0;
-  id<MTLBuffer> buffer=nil;  // ARC retains it across removal from the registry.
+  SlabLease lease;
   {
     std::lock_guard<std::mutex> lk(g_slab_mtx);
+    if (g_registry_closed) return nil;
     for (auto &s : g_slabs) {
-      const uintptr_t b=(uintptr_t)s.base;
-      if (s.len<=UINTPTR_MAX-b && u>=b && u-b<=s.len && span<=s.len-(u-b)) {
-        buffer=s.buf; base=b; break;
+      const auto &r=s.reg; const uintptr_t b=(uintptr_t)r->base;
+      if (r->len<=UINTPTR_MAX-b && u>=b && u-b<=r->len && span<=r->len-(u-b)) {
+        std::lock_guard<std::mutex> owner(r->mtx);
+        if (r->state!=SlabState::Active || !r->buf) return nil;
+        ++r->leases; lease.reg=r; lease.buffer=r->buf; lease.base=b; break;
       }
     }
   }
-  if (!buffer) return nil;
-  // Driver calls must not hold up independent slab registration/unregistration.
-  const uint64_t gpu_base=(uint64_t)[buffer gpuAddress], offset=(uint64_t)(u-base);
-  const uint64_t buffer_len=(uint64_t)[buffer length];
-  if (offset>buffer_len || span>buffer_len-offset) return nil;
-  if (offset>UINT64_MAX-gpu_base) return nil;
+  if (!lease.buffer) return nil;
+  const uint64_t gpu_base=(uint64_t)[lease.buffer gpuAddress], offset=(uint64_t)(u-lease.base);
+  const uint64_t buffer_len=(uint64_t)[lease.buffer length];
+  if (offset>buffer_len || span>buffer_len-offset || offset>UINT64_MAX-gpu_base) return nil;
   const uint64_t resolved=gpu_base+offset;
   if ((uint64_t)(span-1)>UINT64_MAX-resolved) return nil;
   *addr=resolved;
+  id<MTLBuffer> buffer=lease.buffer;
+  g_resolve_leases->leases.push_back(std::move(lease));
   return buffer;
 }
 
@@ -1259,15 +1486,23 @@ extern "C" void coli_metal_spin_start(void) {
 extern "C" void coli_metal_spin_stop(void) { g_spin_run.store(false); }
 
 extern "C" void coli_metal_shutdown(void) {
+  std::lock_guard<std::mutex> lifecycle(g_registry_lifecycle_mtx);
   coli_metal_spin_stop();
-  metal_wait_idle();
-  std::vector<id<MTLBuffer>> slab_buffers;
+  std::vector<void *> retiring;
   {
     std::lock_guard<std::mutex> lk(g_slab_mtx);
-    for (const auto &s : g_slabs) if (s.buf) slab_buffers.push_back(s.buf);
-    g_slabs.clear();
+    g_registry_closed=true;
+    for (const auto &s : g_slabs) retiring.push_back(s.reg->base);
+    { std::lock_guard<std::mutex> test(g_test_hook_mtx); g_test_hook_closed=true; g_test_hook_cv.notify_all(); }
   }
-  for (id<MTLBuffer> b : slab_buffers) resset_remove(b);
+  {
+    std::unique_lock<std::mutex> lk(g_slab_mtx);
+    g_iq2_calls_drained.wait(lk,[]{ return g_iq2_calls==0; });
+  }
+  // The regular retirement path also joins an unregister already in progress.
+  // Never wait for leases under the registry lock.
+  for (void *base : retiring) coli_metal_unregister(base);
+  metal_wait_idle();
   {
     std::lock_guard<std::mutex> lk(g_wrap_cache_mu);
     g_wrap_cache.clear();
@@ -1280,7 +1515,9 @@ extern "C" void coli_metal_shutdown(void) {
   g_resset_obj=nil; g_resset_enabled=false; g_resset_dirty=false;
   g_gemv=nil; g_iq2_xxs=nil; g_iq2_grid=nil; g_iq2_signs=nil; g_iq2_width_ok=false;
   g_iq2_xq=nil; g_iq2_dx=nil; g_iq2_y=nil;
-  g_iq2_xq_cap=g_iq2_dx_cap=g_iq2_y_cap=0;
+  g_iq2_ymulti=nil;
+  g_iq2_xq_cap=g_iq2_dx_cap=g_iq2_y_cap=0; g_iq2_ymulti_cap=0;
+  g_iq2_gemm=nil;
   g_affine_q4=nil; g_affine_q8=nil; g_affine_width_ok=0;
   g_queue=nil; g_dev=nil; g_tensor_count=g_tensor_bytes=0;
 }
@@ -1698,6 +1935,7 @@ extern "C" int coli_metal_attn_decode(const float* x,
     float* Lc,float* Rc,int S,int pos_base,int st0,float eps,float theta,float ascale,float* out){
   if(!g_dev) return 0;
   if(st0!=0 || S<1) return 0;     // partial-KV -> CPU (S no longer capped)
+  SlabLeaseScope lease_scope;
   int T=pos_base+S;
   @autoreleasepool {
     attn_scratch_init();
@@ -1720,7 +1958,7 @@ extern "C" int coli_metal_attn_decode(const float* x,
     [e useResource:kvbW usage:MTLResourceUsageRead]; [e useResource:kvbS usage:MTLResourceUsageRead];
     if(!encode_attention(e,&W,Lb,loff,Rb,roff,kvbW,kvbwoff,kvbS,kvbsoff,S,T,pos_base,eps,theta,ascale)) return 0;
     double tc=mnow();
-    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    [e endEncoding]; lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
     if(cb.status==MTLCommandBufferStatusError){ fprintf(stderr,"[metal] attn cmdbuf error: %s\n", cb.error?[[cb.error localizedDescription]UTF8String]:"?"); return 0; }
     g_attn_ok++; g_attn_wall += mnow()-tc; g_attn_kernel += [cb GPUEndTime]-[cb GPUStartTime];
     g_attn_sched += [cb GPUStartTime]-[cb kernelStartTime]; g_attn_ksched += [cb kernelStartTime]-tc;
@@ -1752,6 +1990,7 @@ extern "C" int coli_metal_layer_decode(float *x,
     float *inrm_out, float *nrm_out, float *sh_out, int *idx_out, float *w_out, int *keff_out) {
   if(!g_dev) return 0;
   if(st0!=0 || S<1 || S>AMAXS || E!=256 || K!=8) return 0;
+  SlabLeaseScope lease_scope;
   int T=pos_base+S; const int SI=2048;
   @autoreleasepool {
     attn_scratch_init();
@@ -1826,7 +2065,7 @@ extern "C" int coli_metal_layer_decode(float *x,
     // 6) shared down
     bind_gemv(e,shd_w,shd_s,shd_fmt,shd_gs,SI,AH,ash1_,ashout_,S);
     double tc=mnow();
-    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    [e endEncoding]; lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
     if(cb.status==MTLCommandBufferStatusError){ fprintf(stderr,"[metal] layer cmdbuf error: %s\n", cb.error?[[cb.error localizedDescription]UTF8String]:"?"); return 0; }
     g_attn_ok++; g_attn_wall += mnow()-tc; g_attn_kernel += [cb GPUEndTime]-[cb GPUStartTime];
     g_attn_sched += [cb GPUStartTime]-[cb kernelStartTime]; g_attn_ksched += [cb kernelStartTime]-tc;
@@ -1847,6 +2086,7 @@ static id<MTLBuffer> g_gx, g_gy; static size_t g_gx_cap, g_gy_cap;
 extern "C" int coli_metal_gemm(float *y, const float *x, const void *wp, const float *sp,
                                int fmt, int S, int I, int O, int gs) {
   if (!g_dev || (fmt!=1 && fmt!=2 && fmt!=4)) return 0;
+  SlabLeaseScope lease_scope;
   @autoreleasepool {
     const size_t wbytes=fmt_bytes(fmt,I,O), sbytes=fmt_scale_bytes(fmt,I,O,gs);
     if(!wbytes||!sbytes) return 0;
@@ -1891,7 +2131,7 @@ extern "C" int coli_metal_gemm(float *y, const float *x, const void *wp, const f
       [e setBytes:&NT length:4 atIndex:8];
       [e dispatchThreadgroups:MTLSizeMake(((size_t)NT+3)/4,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     }
-    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    [e endEncoding]; lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
     if(cb.status==MTLCommandBufferStatusError){ fprintf(stderr,"[metal] gemm cmdbuf error (S=%d O=%d)\n",S,O); return 0; }
     memcpy(y,[g_gy contents],(size_t)S*O*4);
   }
@@ -2066,11 +2306,14 @@ extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
                                                const int8_t *xq, const float *dx,
                                                const void *weights, int I, int O,
                                                ColiMetalIq2Timing *timing) {
+  Iq2CallGuard call;
+  if (!call.active) return 0;
   if (timing) memset(timing,0,sizeof *timing);
   const double total_start=timing?mnow():0.0;
   if (!g_dev || !g_iq2_xxs || !g_iq2_width_ok || !y || !xq || !dx || !weights ||
       I<=0 || O<=0 || (I%256)!=0)
     return 0;
+  SlabLeaseScope lease_scope;
   const size_t row_bytes=(size_t)(I/256)*66u;
   if ((size_t)O>SIZE_MAX/row_bytes || (size_t)O>SIZE_MAX/sizeof(float)) return 0;
   const size_t wbytes=(size_t)O*row_bytes;
@@ -2082,6 +2325,7 @@ extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
   size_t woff=0;
   if (wb) {
     woff=(size_t)(wa-(uint64_t)[wb gpuAddress]);
+    test_pause_before_commit();
   } else {
     if (!tp) return 0;
     if (t && (t->affine || t->fmt!=16 || t->host_w!=weights || t->wbytes!=wbytes))
@@ -2125,7 +2369,7 @@ extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
   [e setBuffer:g_iq2_signs offset:0 atIndex:4]; [e setBuffer:g_iq2_y offset:0 atIndex:5];
   [e setBytes:&ui length:sizeof ui atIndex:6]; [e setBytes:&uo length:sizeof uo atIndex:7];
   [e dispatchThreadgroups:MTLSizeMake(((size_t)O+3)/4,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
-  [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+  [e endEncoding]; lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
   if (timing) {
     timing->encode_submit_wait_ns=(uint64_t)((mnow()-submit_start)*1e9);
     if (cb.status==MTLCommandBufferStatusCompleted)
@@ -2150,6 +2394,165 @@ extern "C" int coli_metal_iq2_xxs_gemv(ColiMetalTensor **tp, float *y,
   return coli_metal_iq2_xxs_gemv_profile(tp,y,xq,dx,weights,I,O,nullptr);
 }
 
+// D2: batched IQ2_XXS GEMV. Same weight layout, one dispatch over a 2-D grid;
+// the arithmetic per row is the 1-row kernel's body unchanged.
+extern "C" int coli_metal_iq2_xxs_gemm(ColiMetalTensor **tp, float *y,
+                                       const int8_t *xq, const float *dx,
+                                       const void *weights, int batch, int I, int O) {
+  Iq2CallGuard call;
+  if (!call.active) return 0;
+  if (!g_dev || !g_iq2_xxs || !g_iq2_gemm || !g_iq2_width_ok || !y || !xq || !dx ||
+      !weights || batch<=0 || batch>64 || I<=0 || O<=0 || (I%256)!=0)
+    return 0;
+  SlabLeaseScope lease_scope;
+  const size_t row_bytes=(size_t)(I/256)*66u;
+  if ((size_t)O>SIZE_MAX/row_bytes) return 0;
+  const size_t wbytes=(size_t)O*row_bytes;
+  if ((size_t)batch>SIZE_MAX/(size_t)I ||
+      (size_t)batch>SIZE_MAX/(size_t)O ||
+      (size_t)batch>SIZE_MAX/((size_t)(I/32)*sizeof(float)) ||
+      (size_t)batch>SIZE_MAX/((size_t)O*sizeof(float))) return 0;
+  uint64_t wa=0;
+  id<MTLBuffer> wb=resolve(weights,wbytes,&wa);
+  size_t woff=0;
+  if (wb) { woff=(size_t)(wa-(uint64_t)[wb gpuAddress]); test_pause_before_commit(); }
+  if (!wb) {
+    if (!tp) return 0;
+    ColiMetalTensor *t=tp?*tp:nullptr;
+    if (t && (t->affine || t->fmt!=16 || t->host_w!=weights || t->wbytes!=wbytes))
+      return 0;
+    if (!t) {
+      id<MTLBuffer> copy=[g_dev newBufferWithBytes:weights length:wbytes options:g_res_opts];
+      if (!copy) return 0;
+      t=new ColiMetalTensor();
+      t->w=copy; t->s=nil; t->b=nil; t->fmt=16; t->scalar_fmt=0; t->affine=0;
+      t->I=(size_t)I; t->O=(size_t)O; t->group_size=0; t->wbytes=wbytes;
+      t->resident_bytes=wbytes; t->host_w=weights; t->host_s=nullptr; t->host_b=nullptr;
+      *tp=t; g_tensor_count++; g_tensor_bytes+=wbytes;
+    }
+    wb=t->w;
+  }
+  const size_t dx_bytes=(size_t)(I/32)*sizeof(float);
+  std::lock_guard<std::mutex> lk(g_iq2_mtx);
+  const size_t xq_need=(size_t)batch*(size_t)I;
+  const size_t dx_need=(size_t)batch*dx_bytes;
+  const size_t y_need=(size_t)batch*(size_t)O*sizeof(float);
+  g_iq2_xq=ensure(g_iq2_xq,&g_iq2_xq_cap,xq_need);
+  g_iq2_dx=ensure(g_iq2_dx,&g_iq2_dx_cap,dx_need);
+  g_iq2_y=ensure(g_iq2_y,&g_iq2_y_cap,y_need);
+  if (!g_iq2_xq || !g_iq2_dx || !g_iq2_y) return 0;
+  memcpy([g_iq2_xq contents],xq,xq_need);
+  memcpy([g_iq2_dx contents],dx,dx_need);
+  uint32_t ui=(uint32_t)I, uo=(uint32_t)O, ub=(uint32_t)batch;
+  id<MTLCommandBuffer> cb=[g_queue commandBuffer];
+  id<MTLComputeCommandEncoder> e=cb?[cb computeCommandEncoder]:nil;
+  if (!e) return 0;
+  [e useResource:wb usage:MTLResourceUsageRead];
+  [e useResource:g_iq2_grid usage:MTLResourceUsageRead];
+  [e useResource:g_iq2_signs usage:MTLResourceUsageRead];
+  [e setComputePipelineState:g_iq2_gemm];
+  [e setBuffer:wb offset:woff atIndex:0]; [e setBuffer:g_iq2_xq offset:0 atIndex:1];
+  [e setBuffer:g_iq2_dx offset:0 atIndex:2]; [e setBuffer:g_iq2_grid offset:0 atIndex:3];
+  [e setBuffer:g_iq2_signs offset:0 atIndex:4]; [e setBuffer:g_iq2_y offset:0 atIndex:5];
+  [e setBytes:&ui length:sizeof ui atIndex:6]; [e setBytes:&uo length:sizeof uo atIndex:7];
+  [e setBytes:&ub length:sizeof ub atIndex:8];
+  [e dispatchThreadgroups:MTLSizeMake(((size_t)O+3)/4,(size_t)batch,1)
+      threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+  [e endEncoding]; lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
+  if (cb.status!=MTLCommandBufferStatusCompleted) {
+    fprintf(stderr,"[metal] IQ2_XXS batched GEMV failed: %s\n",
+            cb.error?[[cb.error localizedDescription] UTF8String]:"command buffer error");
+    return 0;
+  }
+  memcpy(y,[g_iq2_y contents],y_need);
+  return 1;
+}
+
+// D3: many weight matrices, one shared activation batch, ONE command buffer and
+// ONE wait. Each result is written into a private slot of a single scratch
+// buffer and scattered to out[i] after completion, so no per-dispatch host
+// buffer is needed and a partial resolve fails before anything is committed.
+extern "C" int coli_metal_iq2_xxs_multi(const int8_t *xq, const float *dx, int batch,
+                                        const void *const *weights, float *const *out,
+                                        int count, int I, int O) {
+  Iq2CallGuard call;
+  if (!call.active) return 0;
+  if (!g_dev || !g_iq2_xxs || !g_iq2_gemm || !g_iq2_width_ok || !xq || !dx ||
+      !weights || !out || count<=0 || count>512 || batch<=0 || batch>64 ||
+      I<=0 || O<=0 || (I%256)!=0)
+    return 0;
+  SlabLeaseScope lease_scope;
+  const size_t row_bytes=(size_t)(I/256)*66u;
+  if ((size_t)O>SIZE_MAX/row_bytes) return 0;
+  const size_t wbytes=(size_t)O*row_bytes;
+  if ((size_t)O > SIZE_MAX / sizeof(float) / (size_t)batch ||
+      (size_t)I > SIZE_MAX / (size_t)batch ||
+      (size_t)(I/32) > SIZE_MAX / sizeof(float) / (size_t)batch) return 0;
+  const size_t one=(size_t)batch*(size_t)O*sizeof(float);
+  if ((size_t)count>SIZE_MAX/one) return 0;
+  const size_t y_need=(size_t)count*one;
+  // Validate all destinations before resolving weights or submitting work.
+  // Integer interval checks avoid undefined pointer comparisons across objects.
+  for (int i=0;i<count;i++) {
+    uintptr_t a=(uintptr_t)out[i];
+    if (!a || one>UINTPTR_MAX-a) return 0;
+    for (int j=0;j<i;j++) {
+      uintptr_t b=(uintptr_t)out[j];
+      if (a < b+one && b < a+one) return 0;
+    }
+  }
+  // Resolve every weight BEFORE encoding: a single unresolved pointer makes the
+  // whole call a CPU fallback, never a silently partial GPU result.
+  std::vector<id<MTLBuffer>> wb((size_t)count);
+  std::vector<size_t> woff((size_t)count);
+  for (int i=0;i<count;i++) {
+    if (!weights[i]) return 0;
+    uint64_t wa=0;
+    wb[(size_t)i]=resolve(weights[i],wbytes,&wa);
+    if (!wb[(size_t)i]) return 0;
+    woff[(size_t)i]=(size_t)(wa-(uint64_t)[wb[(size_t)i] gpuAddress]);
+  }
+  test_pause_before_commit();
+  const size_t dx_bytes=(size_t)(I/32)*sizeof(float);
+  std::lock_guard<std::mutex> lk(g_iq2_mtx);
+  g_iq2_xq=ensure(g_iq2_xq,&g_iq2_xq_cap,(size_t)batch*(size_t)I);
+  g_iq2_dx=ensure(g_iq2_dx,&g_iq2_dx_cap,(size_t)batch*dx_bytes);
+  g_iq2_ymulti=ensure(g_iq2_ymulti,&g_iq2_ymulti_cap,y_need);
+  if (!g_iq2_xq || !g_iq2_dx || !g_iq2_ymulti) return 0;
+  memcpy([g_iq2_xq contents],xq,(size_t)batch*(size_t)I);
+  memcpy([g_iq2_dx contents],dx,(size_t)batch*dx_bytes);
+  uint32_t ui=(uint32_t)I, uo=(uint32_t)O, ub=(uint32_t)batch;
+  id<MTLCommandBuffer> cb=[g_queue commandBuffer];
+  id<MTLComputeCommandEncoder> e=cb?[cb computeCommandEncoder]:nil;
+  if (!e) return 0;
+  [e useResource:g_iq2_grid usage:MTLResourceUsageRead];
+  [e useResource:g_iq2_signs usage:MTLResourceUsageRead];
+  [e setComputePipelineState:g_iq2_gemm];
+  for (int i=0;i<count;i++) {
+    [e useResource:wb[(size_t)i] usage:MTLResourceUsageRead];
+    [e setBuffer:wb[(size_t)i] offset:woff[(size_t)i] atIndex:0];
+    [e setBuffer:g_iq2_xq offset:0 atIndex:1];
+    [e setBuffer:g_iq2_dx offset:0 atIndex:2];
+    [e setBuffer:g_iq2_grid offset:0 atIndex:3];
+    [e setBuffer:g_iq2_signs offset:0 atIndex:4];
+    [e setBuffer:g_iq2_ymulti offset:(NSUInteger)((size_t)i*one) atIndex:5];
+    [e setBytes:&ui length:sizeof ui atIndex:6];
+    [e setBytes:&uo length:sizeof uo atIndex:7];
+    [e setBytes:&ub length:sizeof ub atIndex:8];
+    [e dispatchThreadgroups:MTLSizeMake(((size_t)O+3)/4,(size_t)batch,1)
+        threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+  }
+  [e endEncoding]; lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
+  if (cb.status!=MTLCommandBufferStatusCompleted) {
+    fprintf(stderr,"[metal] IQ2_XXS multi GEMV failed: %s\n",
+            cb.error?[[cb.error localizedDescription] UTF8String]:"command buffer error");
+    return 0;
+  }
+  const char *src=(const char *)[g_iq2_ymulti contents];
+  for (int i=0;i<count;i++) memcpy(out[i],src+(size_t)i*one,one);
+  return 1;
+}
+
 // Batched routed-expert SwiGLU for one block in ONE command buffer. Returns 0 (CPU fallback)
 // if Metal is off or any expert pointer is not in a registered slab.
 // Encode + commit a MoE block (no wait). Writes hh[R,D] into hh_buf. Returns nil on
@@ -2161,6 +2564,7 @@ static id<MTLCommandBuffer> moe_submit_impl(int nb, int D, int Iinter, int fmt, 
                          const float *xg, const int *xoff, const int *nr, int R,
                          id<MTLBuffer> xg_buf, id<MTLBuffer> gg_buf, id<MTLBuffer> uu_buf, id<MTLBuffer> hh_buf) {
   if (!g_dev || (fmt != 1 && fmt != 2 && fmt != 4 && fmt != 5 && fmt != 6)) return nil;
+  SlabLeaseScope lease_scope;
   if (fmt == 6) {   /* e8 kernel assumes clean block tiling, and every FWHT tile of the
                      * down input (CPU tiling rule, e8_rot_rows) must fit threadgroup mem */
     if ((D & 255) || (Iinter & 31)) return nil;
@@ -2263,7 +2667,7 @@ static id<MTLCommandBuffer> moe_submit_impl(int nb, int D, int Iinter, int fmt, 
   }
   gemv(bad,bsd,gg_buf,hh_buf,D,Iinter,Iinter);                // down
   g_t_setup += mnow() - ts_start;
-  [e endEncoding];[cb commit];
+  [e endEncoding]; lease_bag_submit(cb,&lease_scope.bag); [cb commit];
   return cb;
 }
 

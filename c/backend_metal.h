@@ -97,6 +97,44 @@ int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tensor, float *y,
                                     const void *weights, int I, int O,
                                     ColiMetalIq2Timing *timing);
 
+/* C30e D2: multi-row native IQ2_XXS GEMV. `batch` independent rows share one
+ * weight matrix: xq is batch*I bytes, dx batch*(I/32) floats, y batch*O floats.
+ * The rows are dispatched in one command buffer and waited once. `batch==1`
+ * must produce byte-identical output to coli_metal_iq2_xxs_gemv. Returns 0 for
+ * safe CPU fallback. */
+int coli_metal_iq2_xxs_gemm(ColiMetalTensor **tensor, float *y,
+                            const int8_t *xq, const float *dx,
+                            const void *weights, int batch, int I, int O);
+
+/* C30e D3: encode `count` IQ2_XXS GEMV dispatches (each `batch` rows of the
+ * same shared activation) in ONE command buffer, then wait once and scatter
+ * each result to out[i] (batch*O floats). Every weight must resolve inside a
+ * registered slab; if any does not, nothing is committed and the call returns
+ * 0 so the caller can fall back to the CPU as a unit. Each output must be
+ * non-null and its batch*O-float range must not overlap any other output;
+ * invalid destinations are rejected before submission or output writes. */
+int coli_metal_iq2_xxs_multi(const int8_t *xq, const float *dx, int batch,
+                             const void *const *weights, float *const *out,
+                             int count, int I, int O);
+
+/* C30e D1: device facts and status-returning registration. `coli_metal_register`
+ * keeps its void signature for existing callers; the checked form returns 1 on
+ * success and 0 on every refusal (unavailable device, unaligned range, too
+ * large, or newBufferWithBytesNoCopy refused). max_buffer_length returns 0 when
+ * no device is initialised. */
+size_t coli_metal_max_buffer_length(void);
+int    coli_metal_register_checked(void *base, size_t len);
+
+/* Focused C30e lifetime harness hooks. They pause exactly one registered-memory
+ * dispatch after resolve/acquire and before commit; production callers never
+ * enable them. `wait_paused` uses a bounded condition wait (milliseconds). */
+void coli_metal_test_pause_before_commit(int enable);
+int  coli_metal_test_wait_paused(unsigned timeout_ms);
+int  coli_metal_test_wait_retired(unsigned timeout_ms);
+int  coli_metal_test_wait_retirement_joiner(unsigned timeout_ms);
+int  coli_metal_test_wait_registry_closed(unsigned timeout_ms);
+void coli_metal_test_resume_before_commit(void);
+
 /* Returns whether a validated MLX affine descriptor and batch fit the Metal
  * shader's uint32 indexing ABI.  This predicate is portable and does not query
  * hardware; coli_metal_affine_available() additionally requires initialized
