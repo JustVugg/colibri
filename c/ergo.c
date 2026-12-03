@@ -247,6 +247,16 @@ typedef struct {
  * expert cache share 64 GB. 32: f32, exact, the oracle's configuration. */
 static int g_dense_bits;
 
+/* ERGO_PREDICT=1, a measurement: before a MoE layer runs, its router is applied to the
+ * residual the layer RECEIVES (before its attention), and that guess is scored against the
+ * experts the layer then picks -- recall at 8, 16 and 24 candidates. High recall means the
+ * next layer's experts can be read while this layer computes. Changes no output. */
+#define PRED_MAX 24
+static int g_predict;
+static int *g_pred;                      /* [rows][PRED_MAX], best first */
+static int g_pred_rows;
+static uint64_t g_pred_hit[3], g_pred_n;  /* actual picks found in the top 8 / 16 / 24 guesses */
+
 static void matmul_bf16(float *y, const float *x, const uint16_t *W, int S, int I, int O) {
     #pragma omp parallel for schedule(static)
     for (int o = 0; o < O; o++) {
@@ -545,6 +555,7 @@ static void model_load(Model *m, const char *dir, int cap) {
         fprintf(stderr, "[ergo] ERGO_DENSE_BITS must be 0 (native BF16), 8 or 32\n"); exit(1);
     }
     m->idot = env_int("ERGO_IDOT", 0);
+    g_predict = env_int("ERGO_PREDICT", 0);
     m->direct = env_int("ERGO_DIRECT", 1);
     int H = c->hidden, E = c->n_experts, MI = c->moe_inter, hd = c->head_dim;
     st_tensor *emb = st_find(&m->S, "tok_embeddings.weight");
@@ -795,6 +806,15 @@ static void moe(Model *m, int li, const float *xn, int n, float *out) {
         rt_count(li, s, K);
         rt_route(li, t, s, w, K);
         for (int j = 0; j < K; j++) m->ehit[li][s[j]] = 1;
+        if (g_predict && g_pred) {
+            const int *g = g_pred + (size_t)t * PRED_MAX, cut[3] = { 8, 16, 24 };
+            for (int j = 0; j < K; j++) {
+                int at = PRED_MAX;
+                for (int q = 0; q < PRED_MAX && q < E; q++) if (g[q] == s[j]) { at = q; break; }
+                for (int k = 0; k < 3; k++) g_pred_hit[k] += at < cut[k];
+                g_pred_n++;
+            }
+        }
     }
     rt_trace_end();
     free(logits);
@@ -940,6 +960,23 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
     if (trace) fwrite(h, sizeof(float), (size_t)n * H, trace);
     for (int li = 0; li < c->n_layers; li++) {
         Layer *l = &m->L[li];
+        if (g_predict && c->moe[li]) {   /* the guess, from the residual this layer receives */
+            int E = c->n_experts, want = E < PRED_MAX ? E : PRED_MAX;
+            if (g_pred_rows < n) { free(g_pred); g_pred = xmalloc((size_t)n * PRED_MAX * sizeof(int), "pred"); g_pred_rows = n; }
+            float *lg = xmalloc((size_t)n * E * sizeof(float), "pred logits");
+            for (int t = 0; t < n; t++) rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_ffn, H, c->eps);
+            matmul(lg, xn, l->router, n, H, E);
+            for (int t = 0; t < n; t++) {
+                float *sc = lg + (size_t)t * E;
+                for (int e = 0; e < E; e++) sc[e] = sigmoidf(sc[e]) + l->bias[e];
+                for (int j = 0; j < want; j++) {
+                    int b = 0;
+                    for (int e = 1; e < E; e++) if (sc[e] > sc[b]) b = e;
+                    g_pred[(size_t)t * PRED_MAX + j] = b; sc[b] = -INFINITY;
+                }
+            }
+            free(lg);
+        }
         for (int t = 0; t < n; t++) rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_attn, H, c->eps);
         attention(m, li, xn, n, m->pos, tmp);
         join(h, tmp, l->ln_post_attn, l->ga_branch, l->ga_resid, n, H, c->eps);
@@ -1362,6 +1399,10 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[ergo] decode time: expert reads %.2fs, expert matmuls %.2fs, shared expert %.2fs, router %.2fs, "
                     "attention %.2fs, dense MLP %.2fs, head %.2fs, other %.2fs\n",
             dd, de, ds, dr, da, dn, dhd, decode_s - dd - de - ds - dr - da - dn - dhd);
+    if (g_predict && g_pred_n)
+        fprintf(stderr, "[ergo] predict: of %llu routed picks, %.1f%% were in the layer's top 8 guesses from the residual it "
+                        "received, %.1f%% in the top 16, %.1f%% in the top 24\n", (unsigned long long)g_pred_n,
+                100.0 * g_pred_hit[0] / g_pred_n, 100.0 * g_pred_hit[1] / g_pred_n, 100.0 * g_pred_hit[2] / g_pred_n);
 #ifdef COLI_CUDA
     if (g_cud.on) cud_report("ergo");
 #endif

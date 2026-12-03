@@ -1004,6 +1004,7 @@ Read **only** by `c/ergo.c`. See [ergo.md](ergo.md).
 | `ERGO_CTX` | `CTX`, else 8192 | Ergo: context the KV cache is sized for, capped by the checkpoint. |
 | `ERGO_BOS` | 0 | Ergo: 1 puts `<bos>` before a `--prompt` (the release's tokenizer_config.json adds none, and the chat format has none). |
 | `ERGO_PPL` | 0 | Ergo: 1 prints the prompt's teacher-forced perplexity -- a quality number beside every speed number. |
+| `ERGO_PREDICT` | 0 | Ergo, a measurement: 1 guesses each MoE layer's experts from the residual it receives (before its attention) and prints how many of the actual picks were in the top 8 / 16 / 24 guesses -- how far ahead the next layer's experts could be read. Output unchanged. |
 | `ERGO_LOGITS` | unset | Ergo, oracle: dump every prompt position's logits (f32) to this file. |
 | `ERGO_TRACE` | unset | Ergo, oracle: dump the residual after the embedding and after every layer of the first block. |
 | `ERGO_LAYERS` | unset | Ergo, checking aid: only the first N layers, then the head (tools/ergo_real_check.py). |
