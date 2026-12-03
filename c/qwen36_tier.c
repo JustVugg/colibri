@@ -528,6 +528,15 @@ static void *uploader(void *arg){
              * thread's driver lock, and the frame never ends. A cold tier's uploads are all
              * free slots': a first prompt of a few tokens hung 9 times in 10. */
             while(G.chain_hold && !G.th_stop) wait_take_locked();
+            if(G.th_stop && G.chain_hold){
+                qs(layer,eid)->queued=0; G.inflight--;
+                if(aslot>=0){
+                    if(G_exact) qt_slot_give(layer,(size_t)aslot*256u);
+                    else if(G_anfree[hdi]<G_aslots[hdi]) G_afree[hdi][G_anfree[hdi]++]=aslot;
+                }
+                pthread_cond_broadcast(&G.cv_take);
+                pthread_mutex_unlock(&G.mx); continue;
+            }
             G.uploading=1;
             pthread_mutex_unlock(&G.mx);
         }
@@ -1477,7 +1486,7 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
             }
         }
         fprintf(stderr,"[qtier] dev %d: budget %.2f GB for experts (~%zu experts)%s\n",
-                G.dev[i], G.budget[i]/1073741824.0, G.budget[i]/per,
+                G.dev[i], G.budget[i]/1073741824.0, per ? G.budget[i]/per : (size_t)0,
                 trunk ? " after trunk" : "");
     }
     if(G.wfmt==QT_GGUF && G.exp_bytes==G_aslot && !G_trunk_only && !qt_arena_up()){
