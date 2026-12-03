@@ -220,6 +220,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_F8_TC", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_F8_TC_MIN_ROWS", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_F8_WARP", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
+    {"COLI_CUDA_FA_F16ACC", CE_BOOL, CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_CUDA_FLUSH", CE_BOOL, CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_CUDA_FUSED_SWIGLU", CE_BOOL, CE_QWEN, 0, NULL}, /* Fuse shared-expert projections with SwiGLU where supported. Defaults to the active profile. */
     {"COLI_CUDA_G53_ROWS", CE_INT, CE_GLM53, 0, NULL},
@@ -914,6 +915,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"Q38_CC_KV_INIT", CE_INT, CE_QWEN38, 0, NULL},
     {"Q38_CC_KV_LAZY", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_CC_MX4_MOE", CE_BOOL, CE_QWEN38, 0, NULL},
+    {"Q38_CC_SIDE_MIXER", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_CC_SIDE_SHARED", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_CC_STEPGRAPH", CE_BOOL, CE_QWEN38, 0, NULL},
     {"Q38_DIRECT",                       CE_BOOL  , CE_QWEN38                                      , 0             , NULL},
