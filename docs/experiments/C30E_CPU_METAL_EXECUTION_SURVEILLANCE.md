@@ -813,7 +813,7 @@ Rows marked `partial` are implemented but not yet independently qualified.
 | 10 | `gemm` (older sync) | weight+scale slab leases | registered mapping through completion | guarded | sync + host consume | older GEMM shutdown fixture | done |
 | 11 | `attn_decode` | attn weight/KV-cache slab leases | registered mapping through completion | guarded | sync + host consume | admission fail-closed (L3); dispatch race fixture still open | partial |
 | 12 | `layer_decode` | many weight+cache slab leases | registered mapping through completion | guarded | sync + host consume | guarded by inspection; dispatch race fixture still open | partial |
-| 13 | `moe_block` | g/u/d+scale slab leases | registered mapping through completion | guarded | sync + host consume + scatter | admission fail-closed (L3); sync dispatch race fixture still open | partial |
+| 13 | `moe_block` | g/u/d+scale slab leases | registered mapping through completion | guarded | sync + host consume + scatter | controlled MoE sync shutdown fixture (L4) | done |
 | 14 | `moe_block_clamped` | g/u/d+scale slab leases | registered mapping through completion | guarded | sync + host consume + scatter | guarded by inspection; dispatch race fixture still open | partial |
 | 15 | `moe_block_begin` | g/u/d+scale slab leases | registered mapping through completion | guarded; admission detached into handle | async handle | async begin/abandon/fault fixture (L1,L3) | done |
 | 16 | `moe_block_end` | consumes handle's CB leases | handle CB + scratch until terminal | guarded via handle token | async completion + host scatter | async end + fault terminal fixtures (L1,L3) | done |
@@ -825,7 +825,7 @@ Rows marked `partial` are implemented but not yet independently qualified.
 | 22 | `kv_write` / `kv_clear` | none (managed copies) | host KV arrays copied before return | guarded | sync + host consume | backend-wide admission fixture (L3) | done |
 | 23 | `kda_state` / `kda_conv_silu` / `kda_l2_norm` / `kda_fused_token` | wrap cache for persistent state | persistent state buffers | guarded | sync + host consume | backend-wide admission fixture (L3) | done |
 | 24 | `train_tmul` / `train_lora_fwd` / `train_lora_bwd` | none (managed copies) | caller arrays copied before return | guarded | sync + host consume | backend-wide admission fixture (L3) | done |
-| 25 | `spin_start` / `spin_stop` | own queue/buffer | own detached thread | bounded join in shutdown | async keep-alive | implemented; no dedicated spin-armed fixture | partial |
+| 25 | `spin_start` / `spin_stop` | own queue/buffer | own detached thread | bounded join in shutdown | async keep-alive | spin stop/shutdown fixture (L4) | done |
 | 26 | test hooks (`test_pause_*`, `test_wait_*`, `test_resume`) | harness only | harness-controlled | n/a | sync | used by all fixtures | done |
 
 Owner audit (from the implementation, refined by the caller audit below):
@@ -946,6 +946,25 @@ backend object `af960d9463cf0ef8b7fcec92cde58eee8251bea657ec74bce53b10aa37b9cd80
 test binary `d373cf5baa71260ccc0a11d0cffc2868cf32fc2d3527a86c2a3143f0a015346b`.
 Frozen binaries unchanged. Not an E1 safety pass until the partial rows and
 numerical/model-state qualification close.
+
+#### Lifecycle checkpoint `L4` — synchronous MoE and spin shutdown (2026-12-03)
+
+Using the existing MoE fixtures and the one-shot pre-commit hook, a synchronous
+`moe_block` was paused after slab resolution, shutdown was observed to close
+admission and block, the dispatch resumed and produced the expected zero-weight
+result, and reinitialization succeeded. A spin-armed shutdown completed without
+hanging. `c/.c30e-build/iq2_l4_test` exits 0 under a 90 s timeout; all 13
+lifecycle fixtures report `ok`. Coverage matrix rows 13 and 25 are now `done`;
+only the attn/layer full dispatch-race fixtures remain `partial` (their
+admission gates are implemented and fail-closed-tested, but a valid full
+dispatch fixture with the compiled GLM-5.2 shader dimensions has not been
+constructed and is not claimed).
+
+Provenance: backend object `af960d9463cf0ef8b7fcec92cde58eee8251bea657ec74bce53b10aa37b9cd80`
+(unchanged from L3), test source
+`dee99dbde917bf59709ed3dcd100800ff7d2da85aee204afe46d24194ab5d1f9`,
+test binary `ccee41ea194daf6edb97e54dece37169a72dfd1459c8784790ef3fba3c8cb495`.
+Frozen binaries unchanged.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

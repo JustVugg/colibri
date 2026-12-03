@@ -405,6 +405,47 @@ if (slot) coli_metal_slot_unregister(slot);
 printf("  %-28s %s\n","slot lifecycle",ok?"ok":"MISMATCH");
 free(base); return ok?0:1;
 }
+static void *moe_block_thread(void *op) {
+moe_fixture *f=(moe_fixture *)op;
+pthread_mutex_lock(&f->lock); f->started=1; pthread_cond_broadcast(&f->cv); pthread_mutex_unlock(&f->lock);
+int ok=coli_metal_moe_block(f->nb,f->D,f->Iinter,f->fmt,f->qgs,f->g,f->u,f->d,
+f->gs,f->us,f->ds,f->xg,f->xoff,f->nr,f->rows,f->rw,f->out,1);
+pthread_mutex_lock(&f->lock); f->done=ok; pthread_cond_broadcast(&f->cv); pthread_mutex_unlock(&f->lock);
+return NULL;
+}
+static int run_moe_shutdown_regression(void) {
+const size_t page=16384;
+unsigned char *a=NULL;
+if (posix_memalign((void **)&a,page,page)) return 1;
+moe_fixture f; moe_fixture_init(&f,a);
+lifetime_call shutdown_call={0};
+pthread_mutex_init(&shutdown_call.lock,NULL); pthread_cond_init(&shutdown_call.cv,NULL);
+pthread_t mt,st; int ok=coli_metal_register_checked(a,page);
+coli_metal_test_pause_before_commit(1);
+ok &= !pthread_create(&mt,NULL,moe_block_thread,&f);
+ok &= coli_metal_test_wait_paused(5000);
+ok &= !pthread_create(&st,NULL,lifetime_shutdown_thread,&shutdown_call);
+ok &= call_started(&shutdown_call) && coli_metal_test_wait_registry_closed(5000);
+pthread_mutex_lock(&shutdown_call.lock); ok &= !shutdown_call.done; pthread_mutex_unlock(&shutdown_call.lock);
+coli_metal_test_resume_before_commit();
+pthread_join(mt,NULL); pthread_join(st,NULL);
+ok &= f.done && shutdown_call.done;
+for (int i=0;i<16;i++) ok &= f.out[i]==7.f;   // zero-weight scatter
+ok &= coli_metal_init(); coli_metal_unregister(a);
+printf("  %-28s %s\n","MoE sync shutdown",ok?"ok":"MISMATCH");
+pthread_cond_destroy(&f.cv); pthread_mutex_destroy(&f.lock);
+pthread_cond_destroy(&shutdown_call.cv); pthread_mutex_destroy(&shutdown_call.lock);
+free(a); return ok?0:1;
+}
+static int run_spin_shutdown_regression(void) {
+int ok=1;
+coli_metal_spin_start();
+coli_metal_spin_stop();
+coli_metal_shutdown();   // must not hang with the detached spinner armed
+ok &= coli_metal_init();
+printf("  %-28s %s\n","spin stop/shutdown",ok?"ok":"MISMATCH");
+return ok?0:1;
+}
 #endif
 static int run_shape(int I, int O) {
 const size_t row_bytes = (size_t)(I / 256) * 66;
@@ -765,6 +806,8 @@ failed |= run_owner_lifetime_regression();
 failed |= run_partial_registration_regression();
 failed |= run_async_fault_regression();
 failed |= run_slot_lifecycle_regression();
+failed |= run_moe_shutdown_regression();
+failed |= run_spin_shutdown_regression();
 #endif
 coli_metal_shutdown();
 return failed ? 1 : 0;
