@@ -125,6 +125,11 @@ static int vk_integrated(VkPhysicalDevice phys) {
 #define PC_MAX_BYTES ((size_t)1 << 30)
 static struct { VkDevice dev; VkPipelineCache pc; int dirty, had; char path[1024]; } g_pc[PC_MAXDEV];
 static pthread_mutex_t g_pc_mx = PTHREAD_MUTEX_INITIALIZER;
+/* what the driver's last vkGetPipelineCacheData calls gave: the size (-1 before one, -2 when the size query
+ * failed) and the first result that was not VK_SUCCESS. Lavapipe of Mesa 26.2 left no file where 26.0 wrote
+ * one; tests/test_vk_pcache.c reads these to tell the driver's refusal from ours */
+static long g_pc_last_bytes = -1;
+static int g_pc_last_result = 0;
 static int pc_mkdir(const char *p) {
 #ifdef _WIN32
     return CreateDirectoryA(p, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
@@ -158,9 +163,16 @@ static void pc_save(int i) {
     pthread_mutex_lock(&g_pc_mx);
     size_t n = 0;
     void *data = NULL;
-    if (g_pc[i].pc && g_pc[i].path[0] && vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, NULL) == VK_SUCCESS &&
-        n >= 32 && n <= PC_MAX_BYTES && (data = malloc(n)) &&
-        vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, data) == VK_SUCCESS) {
+    VkResult r1 = VK_SUCCESS, r2 = VK_SUCCESS;
+    int asked = g_pc[i].pc && g_pc[i].path[0], wrote = 0;
+    if (asked) r1 = vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, NULL);
+    int got = asked && r1 == VK_SUCCESS;
+    size_t sized = n;   /* the size query's answer; the data call sets n to the bytes it gave */
+    /* the data call is checked for a header again: Lavapipe of Mesa 26.2 answers the size query with one and
+     * then gives fewer bytes with VK_SUCCESS, a file the next start would refuse anyway */
+    if (got && n >= 32 && n <= PC_MAX_BYTES && (data = malloc(n)) &&
+        (r2 = vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, data)) == VK_SUCCESS && n >= 32) {
+        wrote = 1;
         char tmp[1100];
 #ifdef _WIN32
         snprintf(tmp, sizeof tmp, "%s.%lu.tmp", g_pc[i].path, (unsigned long)GetCurrentProcessId());
@@ -177,6 +189,14 @@ static void pc_save(int i) {
 #endif
         if (!ok) { remove(tmp); fprintf(stderr, "[VK] pipeline cache: cannot write %s\n", g_pc[i].path); }
         else g_pc[i].dirty = 0;
+    }
+    if (asked) {
+        static int told;
+        g_pc_last_bytes = got ? (long)n : -2;
+        g_pc_last_result = r1 != VK_SUCCESS ? (int)r1 : (int)r2;
+        if (!wrote && !told++)
+            fprintf(stderr, "[VK] pipeline cache: the driver gave no cache data to keep (%zu bytes asked, %ld given, results %d "
+                    "and %d): no file\n", got ? sized : (size_t)0, g_pc_last_bytes, (int)r1, (int)r2);
     }
     free(data);
     pthread_mutex_unlock(&g_pc_mx);
