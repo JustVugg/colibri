@@ -79,6 +79,17 @@ class PreflightTests(unittest.TestCase):
             with patch.object(preflight, "C_DIR", production.resolve()):
                 self.assertFalse(preflight.check_binary(link)[0])
 
+    def test_manifest_cannot_assert_readiness_without_linked_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "manifest.json"
+            manifest.write_text(json.dumps({
+                "schema": "c30e-e1-preflight-v2",
+                "effective_configuration": {"passed": True},
+            }))
+            result = preflight.preflight(None, tmp, manifest)
+            self.assertFalse(result["ready"])
+            self.assertFalse(result["checks"]["qualification_manifest"]["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

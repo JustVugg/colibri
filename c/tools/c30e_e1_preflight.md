@@ -25,3 +25,13 @@ manifests, and logs alone cannot prove these observations. Integrating those
 dependencies requires defining and reviewing their provenance and trust
 boundary; until then even an apparently valid binary and writable directory
 cannot pass. This tool does not authorize E1 execution or E2.
+
+For a runtime qualification attempt, supply `--manifest path/to/v2.json`.
+The v2 manifest must use `schema: c30e-e1-preflight-v2`, link exact source,
+binary, target model and model-config paths with SHA-256 values, and include
+independent evidence paths/hashes plus `passed: true` for effective
+configuration, registration/dispatch, memory/service safety, evidence capture,
+numerical comparison, KV/DeltaNet state and speculative rollback. The manifest
+is fail-closed; a missing field, hash mismatch or unpassed runtime section
+blocks readiness. It is not authorization to load the target or interrupt a
+service.

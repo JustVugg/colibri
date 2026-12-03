@@ -76,6 +76,10 @@ static unsigned long long g_q36_e1_iq2_gpu_rows[Q36_PERF_PHASES];
 static unsigned long long g_q36_e1_iq2_cpu_rows[Q36_PERF_PHASES];
 static unsigned long long g_q36_e1_iq2_invalid;
 static unsigned long long g_q36_e1_iq2_operations;
+static unsigned long long g_q36_e1_iq2_discarded_gpu_rows[Q36_PERF_PHASES];
+static int g_iq2_zc_state = -1;
+static int g_iq2_zc_intervals, g_iq2_zc_failed;
+static size_t g_iq2_zc_bytes;
 static void q36_perf_init(void) {
     if (g_q36_perf_initialized) return;
     const char *e = getenv("Q36_PERF_STATS");
@@ -155,6 +159,9 @@ static void q36_e1_iq2_record_matrices(uint64_t matrices, uint64_t S,
         __sync_fetch_and_add(&g_q36_e1_iq2_gpu_rows[phase], units);
     } else {
         __sync_fetch_and_add(&g_q36_e1_iq2_cpu_rows[phase], units);
+        if (a.gpu_completed_rows)
+            __sync_fetch_and_add(&g_q36_e1_iq2_discarded_gpu_rows[phase],
+                                 (unsigned long long)a.gpu_completed_rows);
     }
     __sync_fetch_and_add(&g_q36_e1_iq2_operations, 1ULL);
 }
@@ -169,11 +176,18 @@ static void q36_e1_iq2_report(void) {
     fprintf(stderr, "[qwen36 c30e-e1-iq2] operations=%llu invalid=%llu",
             (unsigned long long)__sync_fetch_and_add(&g_q36_e1_iq2_operations,0ULL),
             (unsigned long long)__sync_fetch_and_add(&g_q36_e1_iq2_invalid,0ULL));
+#ifdef COLI_METAL
+    fprintf(stderr," registration_state=%d registration_intervals=%d "
+                   "registration_failed=%d registration_bytes=%llu",
+            g_iq2_zc_state,g_iq2_zc_intervals,g_iq2_zc_failed,
+            (unsigned long long)g_iq2_zc_bytes);
+#endif
     for (int i=0;i<Q36_PERF_PHASES;i++) {
         unsigned long long gpu=__sync_fetch_and_add(&g_q36_e1_iq2_gpu_rows[i],0ULL);
         unsigned long long cpu=__sync_fetch_and_add(&g_q36_e1_iq2_cpu_rows[i],0ULL);
-        if (gpu || cpu)
-            fprintf(stderr," phase%d=GPU:%llu/CPU:%llu",i,gpu,cpu);
+        unsigned long long discarded=__sync_fetch_and_add(&g_q36_e1_iq2_discarded_gpu_rows[i],0ULL);
+        if (gpu || cpu || discarded)
+            fprintf(stderr," phase%d=GPU:%llu/CPU:%llu/DISCARDED_GPU:%llu",i,gpu,cpu,discarded);
     }
     fprintf(stderr," units=output_row_dot_products\n");
 }
@@ -2750,6 +2764,21 @@ static int q36_iq2_fuse_gu_on(void) {
 /* One command buffer for `count` IQ2 GEMV dispatches sharing activation `a`.
  * `a->S` rows per dispatch; S==1 for decode. Returns 0 (CPU fallback) unless
  * every weight resolved and the single command buffer completed. */
+static int q36_iq2_xxs_metal_multi_w_raw(const void *const *w, float *const *y,
+                                         int count, const gq_act *a, int O) {
+    if (!a || a->S < 1 || a->S > 64 || count < 1 || count > 512 ||
+        !q36_iq2_expert_metal_enabled() ||
+        !gq_int_ok(GQ_IQ2_XXS, a->I))
+        return 0;
+    int ok = coli_metal_iq2_xxs_multi(a->q, a->d, a->S, w, y, count, a->I, O);
+    if (ok) {
+        q36_perf_iq2(count);
+        for (int i = 0; i < count; i++) q36_iq2_fb(Q36_IQ2_FB_GPU);
+    } else {
+        q36_iq2_fb(Q36_IQ2_FB_DISPATCH);
+    }
+    return ok;
+}
 static int q36_iq2_xxs_metal_multi_w(const void *const *w, float *const *y,
                                      int count, const gq_act *a, int O) {
     if (!a || a->S < 1 || a->S > 64 || count < 1 || count > 512 ||
@@ -2761,11 +2790,10 @@ static int q36_iq2_xxs_metal_multi_w(const void *const *w, float *const *y,
         q36_e1_iq2_record_matrices(count,a->S,O,0,E1_REASON_DISABLED,0,E1_REASON_NONE,0);
         return 0;
     }
-    int ok = coli_metal_iq2_xxs_multi(a->q, a->d, a->S, w, y, count, a->I, O);
+    int ok = q36_iq2_xxs_metal_multi_w_raw(w, y, count, a, O);
     if (ok) {
         q36_perf_iq2(count);
         q36_e1_iq2_record_matrices(count,a->S,O,1,E1_REASON_NONE,1,E1_REASON_NONE,0);
-        for (int i = 0; i < count; i++) q36_iq2_fb(Q36_IQ2_FB_GPU);
     } else {
         q36_iq2_fb(Q36_IQ2_FB_DISPATCH);
         q36_e1_iq2_record_matrices(count,a->S,O,1,E1_REASON_NONE,0,E1_REASON_DISPATCH,0);
@@ -2778,17 +2806,30 @@ static int q36_iq2_xxs_metal_multi_w(const void *const *w, float *const *y,
 static int q36_iq2_xxs_metal_try2_batch(float *y1, const uint8_t *W1, int t1,
                                         float *y2, const uint8_t *W2, int t2,
                                         const gq_act *a, int O) {
-    if (t1 != GQ_IQ2_XXS || t2 != GQ_IQ2_XXS || !a || a->S < 1 ||
-        !q36_iq2_expert_metal_enabled() ||
-        !gq_int_ok(t1, a->I) || !gq_int_ok(t2, a->I))
+    if (t1 != GQ_IQ2_XXS || t2 != GQ_IQ2_XXS) {
+        q36_e1_iq2_record_matrices(2,a ? a->S : 0,O,0,E1_REASON_FORMAT,0,E1_REASON_NONE,0);
         return 0;
+    }
+    if (!a || a->S < 1 || !gq_int_ok(t1, a->I) || !gq_int_ok(t2, a->I)) {
+        q36_e1_iq2_record_matrices(2,a ? a->S : 0,O,0,E1_REASON_SHAPE,0,E1_REASON_NONE,0);
+        return 0;
+    }
+    if (!q36_iq2_expert_metal_enabled()) {
+        q36_e1_iq2_record_matrices(2,a->S,O,0,E1_REASON_UNREGISTERED,0,E1_REASON_NONE,0);
+        return 0;
+    }
     if (a->S == 1) {
         if (!q36_iq2_fuse_gu_on()) return q36_iq2_xxs_metal_try2_act(y1,W1,t1,y2,W2,t2,a,O);
         const void *w[2] = { W1, W2 };
         float *y[2] = { y1, y2 };
         return q36_iq2_xxs_metal_multi_w(w, y, 2, a, O);
     }
-    if (!q36_iq2_batch_on()) { q36_iq2_fb(Q36_IQ2_FB_BATCH_OFF); return 0; }
+    if (!q36_iq2_batch_on()) {
+        q36_iq2_fb(Q36_IQ2_FB_BATCH_OFF);
+        q36_e1_iq2_record_matrices(2,a->S,O,0,E1_REASON_DISABLED,0,E1_REASON_NONE,0);
+        return 0;
+    }
+    uint64_t gpu_completed_rows = 0;
     for (int off = 0; off < a->S; off += 64) {
         int b = a->S - off < 64 ? a->S - off : 64;
         gq_act one = *a;
@@ -2797,8 +2838,20 @@ static int q36_iq2_xxs_metal_try2_batch(float *y1, const uint8_t *W1, int t1,
         one.d = a->d + (int64_t)off * (a->I / 32);
         const void *w[2] = { W1, W2 };
         float *y[2] = { y1 + (int64_t)off * O, y2 + (int64_t)off * O };
-        if (!q36_iq2_xxs_metal_multi_w(w, y, 2, &one, O)) return 0;
+        if (!q36_iq2_xxs_metal_multi_w_raw(w, y, 2, &one, O)) {
+            q36_e1_iq2_record_matrices(2,a->S,O,1,E1_REASON_NONE,0,
+                                       E1_REASON_COMPLETION,gpu_completed_rows);
+            return 0;
+        }
+        if (gpu_completed_rows <= UINT64_MAX - (uint64_t)b*(uint64_t)O*2)
+            gpu_completed_rows += (uint64_t)b*(uint64_t)O*2;
+        else {
+            q36_e1_iq2_record_matrices(2,a->S,O,1,E1_REASON_NONE,0,
+                                       E1_REASON_COMPLETION,0);
+            return 0;
+        }
     }
+    q36_e1_iq2_record_matrices(2,a->S,O,1,E1_REASON_NONE,1,E1_REASON_NONE,0);
     return 1;
 }
 #endif
@@ -4633,9 +4686,6 @@ static void gguf_zc_init(void) {
  * EXPERTS boundary: a dispatch resolves one expert's whole matrix, and a split
  * inside one would make `resolve` refuse it. Every step is checked; any refusal
  * disables the expert GPU path loudly instead of falling back per call. */
-static int g_iq2_zc_state = -1;   /* -1 unset, 0 not requested, 1 registered, 2 refused */
-static int g_iq2_zc_intervals, g_iq2_zc_failed;
-static size_t g_iq2_zc_bytes;
 
 /* Largest expert boundary <= stop, > cur, and 16 KiB aligned. */
 static uint64_t q36_iq2_aligned_boundary(uint64_t t_off, int64_t eb,

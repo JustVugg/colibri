@@ -1715,6 +1715,55 @@ passed as supporting CPU/state evidence. A fresh
 GEMV/numerical outputs and all lifecycle rows printed `ok`, but the suite
 process exited 1 at the preserved incompatible 6144-D/fused-layer boundary,
 matching the documented unresolved RMS qualification. This is not an E1 pass.
+The suite exit is therefore recorded only as a general-Metal regression
+diagnostic. It is not a Qwen3.6 target blocker: checkpoint `e32dc7d4`
+explicitly confines 6144-D/GLM fused attention and layer dispatch to a
+structurally incompatible deferred class and makes target IQ2 GEMV,
+registration, target forward/state and speculative rollback qualification
+mandatory instead.
+
+#### Target runtime accounting and real-model smoke (2026-12-03)
+
+A source/current-candidate build was made outside `c/` and left frozen
+`c/qwen36*` binaries unchanged. The target GGUF and tokenizer opened
+successfully with 753 tensors and the authoritative 40-layer qwen35moe
+configuration. With `COLI_METAL_IQ2_XXS=1`,
+`COLI_METAL_IQ2_ZC_REG=1`, the real run registered 78 zero-copy ranges
+(5149.22 MiB) and the integrated E1 ledger reported no invalid records and
+positive completed GPU work:
+
+- Greedy Metal arm: decode 16,293,888 GPU rows; verify 4,088,832 GPU rows;
+  CPU fallback 2,792,448 verify and 1,540,096 other rows; no discarded GPU
+  work.
+- Greedy CPU-only arm: 8,847,360 CPU verify rows and 2,621,440 CPU other rows;
+  no registrations or GPU rows.
+
+The identical prompt and greedy setting produced different continuations:
+the Metal arm selected `Mike/mike1965`, while the CPU arm selected
+`James/james1965`. This is not numerical equality evidence and leaves
+E1 numerical, KV/DeltaNet and speculative rollback qualification blocked.
+The result does prove real target IQ2 registration and command completion;
+it does not approve E1, the 6144-D fixture, or any target state waiver.
+
+The accounting implementation was reconciled after this smoke:
+batched chunks now aggregate as one logical operation, a later chunk failure
+publishes earlier completed GPU work only as discarded work, CPU fallback
+publishes recomputation as whole-operation CPU units, and the report includes
+registration state/interval/failure/byte provenance. The standalone primitive
+and `qwen36-phase2-stats-check` pass partial-GPU and unregistered-reason cases.
+
+#### Runtime preflight qualification status
+
+The preflight is fail-closed and now has a `c30e-e1-preflight-v2` manifest
+mode. The manifest requires exact source/binary/model/config hashes and
+independent evidence-path/hash pairs for effective configuration,
+registration/dispatch, memory/service safety, evidence capture, numerical
+comparison, KV/DeltaNet state and speculative rollback. Missing or incomplete
+manifests block readiness. Passing the binary/executable and evidence-directory
+checks, or passing the isolated Python fixture suite, is not a runtime
+qualification pass. The real target dispatch evidence is preserved, but no
+manifest can currently be marked ready because CPU-vs-Metal greedy equality,
+target KV/DeltaNet snapshot/rollback and independent review remain unresolved.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

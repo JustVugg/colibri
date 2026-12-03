@@ -33,6 +33,7 @@ int main(void) {
 
     memset(g_q36_e1_iq2_gpu_rows, 0, sizeof g_q36_e1_iq2_gpu_rows);
     memset(g_q36_e1_iq2_cpu_rows, 0, sizeof g_q36_e1_iq2_cpu_rows);
+    memset(g_q36_e1_iq2_discarded_gpu_rows, 0, sizeof g_q36_e1_iq2_discarded_gpu_rows);
     g_q36_e1_iq2_invalid = 0;
     g_q36_e1_iq2_operations = 0;
     g_q36_perf_phase = Q36_PERF_VERIFY;
@@ -42,6 +43,30 @@ int main(void) {
         g_q36_e1_iq2_cpu_rows[Q36_PERF_VERIFY] != 512 ||
         g_q36_e1_iq2_operations != 2 || g_q36_e1_iq2_invalid) {
         fprintf(stderr, "FAIL: C30e E1 accounting did not publish separate final outcomes\n");
+        return 1;
+    }
+
+    memset(g_q36_e1_iq2_gpu_rows, 0, sizeof g_q36_e1_iq2_gpu_rows);
+    memset(g_q36_e1_iq2_cpu_rows, 0, sizeof g_q36_e1_iq2_cpu_rows);
+    memset(g_q36_e1_iq2_discarded_gpu_rows, 0, sizeof g_q36_e1_iq2_discarded_gpu_rows);
+    g_q36_e1_iq2_invalid = 0;
+    g_q36_e1_iq2_operations = 0;
+    g_q36_perf_phase = Q36_PERF_MTP_DRAFT;
+    q36_e1_iq2_record_matrices(2, 1, 512, 1, E1_REASON_NONE, 0,
+                               E1_REASON_COMPLETION, 512);
+    if (g_q36_e1_iq2_gpu_rows[Q36_PERF_MTP_DRAFT] != 0 ||
+        g_q36_e1_iq2_cpu_rows[Q36_PERF_MTP_DRAFT] != 1024 ||
+        g_q36_e1_iq2_discarded_gpu_rows[Q36_PERF_MTP_DRAFT] != 512 ||
+        g_q36_e1_iq2_operations != 1 || g_q36_e1_iq2_invalid) {
+        fprintf(stderr, "FAIL: C30e E1 accounting did not preserve partial-GPU/whole-CPU semantics\n");
+        return 1;
+    }
+
+    g_q36_perf_phase = Q36_PERF_VERIFY;
+    q36_e1_iq2_record(1, 512, 0, E1_REASON_UNREGISTERED, 0, E1_REASON_NONE);
+    if (g_q36_e1_iq2_cpu_rows[Q36_PERF_VERIFY] != 512 ||
+        g_q36_e1_iq2_operations != 2 || g_q36_e1_iq2_invalid) {
+        fprintf(stderr, "FAIL: C30e E1 accounting did not publish registration fallback\n");
         return 1;
     }
 

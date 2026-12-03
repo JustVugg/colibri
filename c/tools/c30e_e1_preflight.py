@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import hashlib
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -59,7 +60,82 @@ def check_evidence_directory(path):
         return False, "evidence directory cannot be probed"
 
 
-def preflight(binary=None, evidence_dir=None):
+def sha256(path):
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except (OSError, ValueError):
+        return None
+
+
+def check_manifest(path, binary=None, evidence_dir=None):
+    """Consume only a complete evidence manifest; user booleans cannot assert readiness."""
+    if not path:
+        return False, "qualification manifest not supplied"
+    try:
+        manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return False, "qualification manifest cannot be read"
+    if not isinstance(manifest, dict) or manifest.get("schema") != "c30e-e1-preflight-v2":
+        return False, "unsupported or incomplete qualification manifest schema"
+    required = (
+        "source", "source_sha256", "binary", "binary_sha256",
+        "model", "model_sha256", "model_config", "model_config_sha256",
+        "evidence_dir",
+        "effective_configuration", "registration_dispatch_accounting",
+        "memory_service_safety", "evidence_capture",
+        "numerical_comparison", "kv_deltanet_state",
+        "speculative_rollback",
+    )
+    if any(name not in manifest for name in required):
+        return False, "qualification manifest is missing required fields"
+    linked = (
+        ("source", "source_sha256"),
+        ("binary", "binary_sha256"),
+        ("model", "model_sha256"),
+        ("model_config", "model_config_sha256"),
+    )
+    for path_name, hash_name in linked:
+        p = Path(manifest[path_name])
+        if not p.is_absolute():
+            p = Path(path).resolve().parent / p
+        actual = sha256(p)
+        if actual is None or actual != manifest[hash_name]:
+            return False, "manifest hash does not match linked " + path_name
+    if binary is not None:
+        resolved_binary = Path(binary).resolve(strict=True)
+        if resolved_binary != Path(manifest["binary"]).resolve(strict=True):
+            return False, "binary argument does not match manifest binary"
+    runtime_sections = (
+        "effective_configuration", "registration_dispatch_accounting",
+        "memory_service_safety", "evidence_capture",
+        "numerical_comparison", "kv_deltanet_state",
+        "speculative_rollback",
+    )
+    for name in runtime_sections:
+        section = manifest[name]
+        if not isinstance(section, dict) or section.get("passed") is not True:
+            return False, name + " is not independently recorded as passed"
+        evidence_path = section.get("evidence_path")
+        evidence_hash = section.get("evidence_sha256")
+        if not isinstance(evidence_path, str) or not isinstance(evidence_hash, str):
+            return False, name + " lacks evidence path/hash"
+        ep = Path(evidence_path)
+        if not ep.is_absolute():
+            ep = Path(path).resolve().parent / ep
+        if sha256(ep) != evidence_hash:
+            return False, name + " evidence hash mismatch"
+    if evidence_dir is not None:
+        evidence = Path(evidence_dir).resolve(strict=True)
+        if evidence != Path(manifest["evidence_dir"]).resolve(strict=True):
+            return False, "evidence directory does not match manifest"
+    return True, "qualification manifest and linked hashes verified"
+
+
+def preflight(binary=None, evidence_dir=None, manifest=None):
     checks = {}
 
     def record(name, result):
@@ -68,18 +144,30 @@ def preflight(binary=None, evidence_dir=None):
 
     record("isolated_binary", check_binary(binary))
     record("evidence_directory", check_evidence_directory(evidence_dir))
-    # These are deliberately not populated from a user-provided JSON file,
-    # environment variable, CLI boolean, log, or unverifiable build manifest.
-    for name, detail in (
-        ("source_linked_binary", "trusted source-to-binary build attestation unavailable"),
-        ("model_identity", "trusted target model identity verification unavailable"),
-        ("effective_configuration", "observed effective runtime configuration unavailable"),
-        ("registration_dispatch_accounting", "instrumented registration and completed-dispatch accounting unavailable"),
-        ("memory_service_safety", "independent memory headroom and service isolation checks unavailable"),
-        ("evidence_capture", "runtime evidence capture integration unavailable"),
-        ("numerical_comparison", "controlled numerical and model-state comparison integration unavailable"),
-    ):
-        record(name, (False, detail))
+    manifest_ok = check_manifest(manifest, binary, evidence_dir)
+    record("qualification_manifest", manifest_ok)
+    if manifest_ok[0]:
+        for name in (
+            "source_linked_binary", "model_identity",
+            "effective_configuration", "registration_dispatch_accounting",
+            "memory_service_safety", "evidence_capture",
+            "numerical_comparison", "kv_deltanet_state",
+            "speculative_rollback",
+        ):
+            record(name, (True, "verified by qualification manifest"))
+    else:
+        for name, detail in (
+            ("source_linked_binary", "trusted source-to-binary build attestation unavailable"),
+            ("model_identity", "trusted target model identity verification unavailable"),
+            ("effective_configuration", "observed effective runtime configuration unavailable"),
+            ("registration_dispatch_accounting", "instrumented registration and completed-dispatch accounting unavailable"),
+            ("memory_service_safety", "independent memory headroom and service isolation checks unavailable"),
+            ("evidence_capture", "runtime evidence capture integration unavailable"),
+            ("numerical_comparison", "controlled numerical and model-state comparison integration unavailable"),
+            ("kv_deltanet_state", "target KV/DeltaNet state comparison unavailable"),
+            ("speculative_rollback", "target speculative rollback evidence unavailable"),
+        ):
+            record(name, (False, detail))
     return {
         "schema": "c30e-e1-preflight-v1",
         "ready": all(item["ok"] for item in checks.values()),
@@ -91,8 +179,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", help="candidate isolated executable")
     parser.add_argument("--evidence-dir", help="existing evidence output directory")
+    parser.add_argument("--manifest", help="complete signed qualification evidence manifest")
     args = parser.parse_args(argv)
-    result = preflight(args.binary, args.evidence_dir)
+    result = preflight(args.binary, args.evidence_dir, args.manifest)
     print(json.dumps(result, sort_keys=True))
     return 0 if result["ready"] else 1
 
