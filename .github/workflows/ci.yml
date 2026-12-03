@@ -2400,6 +2400,9 @@ jobs:
           make mimo.exe CUDA_DLL=1
           test -f mimo.exe || { echo "mimo CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "mimo.exe built against the DLL loader"
+          make ergo.exe CUDA_DLL=1
+          test -f ergo.exe || { echo "ergo CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
+          echo "ergo.exe built against the DLL loader"
           make inkling.exe CUDA_DLL=1
           test -f inkling.exe || { echo "inkling CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "inkling.exe built against the DLL loader"
@@ -2472,6 +2475,7 @@ jobs:
             c/qwen38.exe
             c/deepseek_v41.exe
             c/mimo.exe
+            c/ergo.exe
             c/inkling.exe
             c/olmoe.exe
             c/laya.exe
