@@ -2,7 +2,8 @@
 """Build and run bounded C30e ownership fixtures in a fresh temporary directory.
 
 These focused fixtures are not an ownership qualification or a model run.
-Requires macOS, Xcode command-line tools and Homebrew libomp.
+Requires macOS, Xcode command-line tools and libomp at /opt/homebrew/opt/libomp.
+Timeouts apply to the direct child, not necessarily its descendants.
 """
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ def run(args, *, env, timeout):
 
 def main():
     if sys.platform != "darwin" or not (OMP / "include/omp.h").is_file():
-        print("unsupported: macOS and Homebrew libomp required", file=sys.stderr)
+        print("unsupported: macOS and /opt/homebrew/opt/libomp required", file=sys.stderr)
         return 1
     # Do not inherit model, placement, or dynamic-loader overrides.
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "OMP_NUM_THREADS": "1",

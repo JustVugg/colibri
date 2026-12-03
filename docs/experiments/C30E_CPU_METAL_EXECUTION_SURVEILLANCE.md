@@ -1535,6 +1535,12 @@ finding requiring a change to the applicability classes or deferrals.
   E1 qualification. One run completed all three fixtures successfully. This
   runner is not a source-linked evidence manifest and requires independent
   review. Further applicable lifecycle and ownership gates remain open.
+- An independent reviewer reran `c/tools/c30e_owner_fixtures.py`; all three
+  fixtures built and passed, with no blocking runner defect found. The runner
+  requires `/opt/homebrew/opt/libomp`, not an arbitrary Homebrew prefix, and
+  its timeouts terminate the immediate child only, not necessarily all compiler
+  descendants. These limitations are explicit in the runner; this review is
+  not approval of the E1 ownership gate.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
