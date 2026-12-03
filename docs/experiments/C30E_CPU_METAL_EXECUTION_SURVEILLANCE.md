@@ -1434,6 +1434,19 @@ finding requiring a change to the applicability classes or deferrals.
   isolated binary `b23b96c6ec5348c7ac33162c49b4c9c7e9081d30514f5d1a9f3dce38a1b8fb4e`.
   Fresh independent review of this observation and applicable API contract is
   pending. No full target model was loaded in this continuation.
+- The fresh independent review concluded that the internal observation does
+  not establish a supported public-lifecycle defect. Segment close refuses
+  live sessions, but its session destruction/close are not synchronized with
+  concurrent calls; Edge close also has no visible concurrent-call admission.
+  Public headers do not clearly promise concurrent destruction. A per-weight
+  lock alone would not protect whole-engine/session lifetime. Review also found
+  unbounded fixture condition waits, thread creation inside `assert`, and the
+  implicit Metal-only build requirement. The fixture now uses timed waits,
+  executes thread operations outside assertions, and explicitly requires
+  `COLI_METAL` and assertions. Its isolated rerun with Metal requested off
+  exited 0 under a 20-second watchdog. These changes do not close the ownership
+  gate: actual registered/refused dispatch and expert mapping paths, public
+  lifecycle contract and independently reviewed safety evidence remain open.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

@@ -5,6 +5,15 @@
 #include "../qwen36.c"
 #undef main
 #include <assert.h>
+#include <errno.h>
+#include <time.h>
+
+#ifndef COLI_METAL
+#error "This observation fixture requires a COLI_METAL build"
+#endif
+#ifdef NDEBUG
+#error "This observation fixture requires assertions enabled"
+#endif
 
 static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
@@ -12,11 +21,26 @@ static int fallback_paused, free_boundary, fallback_done;
 static QW weight;
 static float input[512], output[2];
 
+/* Always called with mx held. A failed rendezvous must not hang the suite. */
+static void wait_for(int *flag) {
+    struct timespec deadline;
+    if (clock_gettime(CLOCK_REALTIME, &deadline)) abort();
+    deadline.tv_sec += 5;
+    while (!*flag) {
+        int rc = pthread_cond_timedwait(&cv, &mx, &deadline);
+        if (rc) {
+            fprintf(stderr, "owner observation rendezvous failed: %d%s\n",
+                    rc, rc == ETIMEDOUT ? " (timeout)" : "");
+            abort();
+        }
+    }
+}
+
 static void on_fallback(void) {
     pthread_mutex_lock(&mx);
     fallback_paused = 1;
     pthread_cond_broadcast(&cv);
-    while (!free_boundary) pthread_cond_wait(&cv, &mx);
+    wait_for(&free_boundary);
     pthread_mutex_unlock(&mx);
 }
 
@@ -25,7 +49,7 @@ static void on_free(void) {
     free_boundary = 1;
     pthread_cond_broadcast(&cv);
     /* Prevent actual free until the CPU reader finishes. */
-    while (!fallback_done) pthread_cond_wait(&cv, &mx);
+    wait_for(&fallback_done);
     pthread_mutex_unlock(&mx);
 }
 
@@ -55,13 +79,17 @@ int main(void) {
     assert(weight.gq_metal_len == 0);
     q36_test_before_cpu_fallback = on_fallback;
     q36_test_before_weight_free = on_free;
-    assert(!pthread_create(&r, NULL, reader, NULL));
+    int rc = pthread_create(&r, NULL, reader, NULL);
+    assert(!rc);
     pthread_mutex_lock(&mx);
-    while (!fallback_paused) pthread_cond_wait(&cv, &mx);
+    wait_for(&fallback_paused);
     pthread_mutex_unlock(&mx);
-    assert(!pthread_create(&d, NULL, destroyer, NULL));
-    assert(!pthread_join(r, NULL));
-    assert(!pthread_join(d, NULL));
+    rc = pthread_create(&d, NULL, destroyer, NULL);
+    assert(!rc);
+    rc = pthread_join(r, NULL);
+    assert(!rc);
+    rc = pthread_join(d, NULL);
+    assert(!rc);
     assert(free_boundary && fallback_done);
     puts("OBSERVED: unregistered QW free reaches free boundary during CPU fallback; test delayed free");
     return 0;
