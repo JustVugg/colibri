@@ -1,6 +1,6 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Resume anchor (2026-12-03; latest committed checkpoint `50512409`):** E0 is approved
+**Resume anchor (2026-12-03; base checkpoint `50512409`):** E0 is approved
 static evidence. **E1 remains unqualified**; E2 and C31 have not begun.
 The bounded fixed-token first-divergence continuation below located a
 reproducible difference at target layer-0 IQ2 gate/up projection output, with
