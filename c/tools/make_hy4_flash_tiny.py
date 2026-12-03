@@ -312,9 +312,9 @@ def np_rope_neox(x: np.ndarray, pos: int, theta: float) -> np.ndarray:
     ang = float(pos) / (theta ** (2.0 * j / d))
     c, s = np.cos(ang).astype(np.float32), np.sin(ang).astype(np.float32)
     out = x.copy()
-    a, b = x[..., :half], x[..., half:]
-    out[..., :half] = a * c - b * s
-    out[..., half:] = a * s + b * c
+    a, b = x[..., 0::2], x[..., 1::2]
+    out[..., 0::2] = a * c - b * s
+    out[..., 1::2] = a * s + b * c
     return out
 
 

@@ -109,16 +109,16 @@ static void rms_norm(float *out, const float *x, const float *w, int n, float ep
     }
 }
 
-/* NeoX half-split RoPE: rotates pairs (j, j + rope_dim/2). */
+/* Standard interleaved RoPE (LLAMA_ROPE_TYPE_NORM): rotates adjacent pairs (2*j, 2*j + 1). */
 static void rope_neox(float *x, int rope_dim, int pos, float theta) {
     int half = rope_dim / 2;
     for (int j = 0; j < half; j++) {
         float freq = 1.0f / powf(theta, (float)(2 * j) / (float)rope_dim);
         float ang = (float)pos * freq;
         float c = cosf(ang), s = sinf(ang);
-        float a = x[j], b = x[j + half];
-        x[j]        = a * c - b * s;
-        x[j + half] = a * s + b * c;
+        float a = x[2 * j], b = x[2 * j + 1];
+        x[2 * j]     = a * c - b * s;
+        x[2 * j + 1] = a * s + b * c;
     }
 }
 

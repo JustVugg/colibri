@@ -470,7 +470,9 @@ static const st_gg_name st_gg_hy4_glob[] = {
     {NULL, NULL}};
 static const st_gg_name st_gg_hy4_layer[] = {
     {"attn_norm.weight", "input_layernorm.weight"}, {"attn_post_norm.weight", "post_proj_norm.weight"},
+    {"post_attention_norm.weight", "post_proj_norm.weight"},
     {"ffn_norm.weight", "post_attention_layernorm.weight"}, {"ffn_post_norm.weight", "post_fc2_norm.weight"},
+    {"post_ffw_norm.weight", "post_fc2_norm.weight"},
     {"hc_attn_fn.weight", "hc_attn_fn"}, {"hc_attn_base.weight", "hc_attn_base"}, {"hc_attn_scale.weight", "hc_attn_scale"},
     {"hc_ffn_fn.weight", "hc_ffn_fn"}, {"hc_ffn_base.weight", "hc_ffn_base"}, {"hc_ffn_scale.weight", "hc_ffn_scale"},
     {"attn_sinks.weight", "self_attn.learnable_sink_param"},
