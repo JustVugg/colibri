@@ -102,7 +102,8 @@ def check_variants(binary, fixture, ref, topk):
         f"cache {topk}, a whole expert per reader": {"ERGO_CAP": str(topk), "ERGO_READ_CHUNK_KB": "0"},
         f"cache {topk}, reads before compute": {"ERGO_CAP": str(topk), "ERGO_OVERLAP": "0"},
         # at cap topk every slot is routed each step, so no eviction is a choice: one more slot or two
-        f"cache {topk + 2}, frequency-aware eviction": {"ERGO_CAP": str(topk + 2), "ERGO_EVICT": "lfu"},
+        f"cache {topk + 2}, least-recently-used eviction": {"ERGO_CAP": str(topk + 2), "ERGO_EVICT": "lru"},
+        f"cache {topk + 2}, frequency-aware eviction (the default)": {"ERGO_CAP": str(topk + 2)},
         f"cache {topk + 1}, frequency-aware eviction, quick decay": {"ERGO_CAP": str(topk + 1), "ERGO_EVICT": "lfu", "ERGO_EVICT_DECAY": "0.5"},
         "four threads": {"OMP_NUM_THREADS": "4"},
     }

@@ -423,7 +423,7 @@ static void *dw_reload(DW *d) {
  * its own aligned region so an O_DIRECT read can land with its page padding. */
 enum { P_UP = 0, P_UPS, P_DN, P_DNS, NPART };
 typedef struct { int eid; uint64_t used; uint8_t *base; uint8_t *p[NPART]; } Slot;
-typedef struct { Slot *s; int n, cap; int *by_expert; float *score; } LCache;   /* score: ERGO_EVICT=lfu */
+typedef struct { Slot *s; int n, cap; int *by_expert; float *score; } LCache;   /* score: ERGO_EVICT=lfu (default) */
 
 typedef struct {
     float *ln_attn, *ln_post_attn, *ln_ffn, *ln_post_ffn;
@@ -744,7 +744,7 @@ static void model_load(Model *m, const char *dir, int cap) {
     m->overlap = env_int("ERGO_OVERLAP", 1);
     const char *ev = getenv("ERGO_EVICT");
     if (ev && *ev && strcmp(ev, "lru") && strcmp(ev, "lfu")) { fprintf(stderr, "[ergo] ERGO_EVICT must be lru or lfu\n"); exit(1); }
-    m->evict_lfu = ev && !strcmp(ev, "lfu");
+    m->evict_lfu = !(ev && !strcmp(ev, "lru"));   /* lfu by default: +2..8% tok/s on node1, same bits */
     const char *dc = getenv("ERGO_EVICT_DECAY");
     m->evict_decay = dc && *dc ? (float)atof(dc) : 0.95f;
     if (!(m->evict_decay > 0.0f && m->evict_decay < 1.0f)) { fprintf(stderr, "[ergo] ERGO_EVICT_DECAY must be between 0 and 1\n"); exit(1); }
