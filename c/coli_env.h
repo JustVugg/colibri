@@ -720,6 +720,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"HEAT_FILE",                        CE_STR   , CE_QWEN | CE_QWEN38, 0             , NULL},
     {"HOME", CE_STR, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},   /* the system's: where the Vulkan pipeline cache goes (vk_pcache.h) */
     {"HOT",                              CE_INT   , CE_OLMOE | CE_QWEN                              , 0             , NULL},
+    {"HY4_CC_GRAPH",                     CE_BOOL  , CE_HY4                                          , 0             , NULL},
     {"I3_AVX512",                        CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"I3_AVX512_TEST",                   CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"I4S",                              CE_INT   , CE_COLIBRI                                      , 0             , NULL},
