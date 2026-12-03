@@ -1589,10 +1589,10 @@ __host__ __device__ inline size_t bd_gemv_f_smem(int I, int nr) { return (size_t
 template <int NR>
 __global__ static void __launch_bounds__(256) bd_gemv_f_k(float *__restrict__ y, const float *__restrict__ x, const bd_u32 *__restrict__ W,
         const bd_u32 *__restrict__ tab, int fmt, int I, int O, int rowWords, int S, int nr, float ys) {
+    COLI_PDL_WAIT();
     /* ys, the matrix's .scale (1: none), in a register from the start: read from the parameter at the
      * store, ptxas (CUDA 13.5, sm_120) spilled 4 bytes in bd_gemv_f_k<4> at its 80 registers; so none */
     const float ysc = __shfl_sync(0xffffffffu, ys, 0);
-    COLI_PDL_WAIT();
     extern __shared__ float4 bd_smf[];
     int s0 = (int)blockIdx.y * nr, nrow = min(nr, S - s0);
     int I4 = I / 4, XR = bd_x4(I4) + 1;
