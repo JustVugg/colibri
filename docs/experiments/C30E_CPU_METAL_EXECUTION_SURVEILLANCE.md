@@ -1643,6 +1643,31 @@ CLI/serve ownership gate within the stated process-lifetime contract. They
 retained the transitive-header and temporary-binary provenance limitations.
 This is neither a target-model execution result nor E1 numerical/state approval.
 
+#### E1 accounting and preflight continuation
+
+The target CLI/serve ownership gate has been approved within the process-owned
+contract; phase-aware accounting and runtime preflight are now the active work.
+`c/tools/c30e_e1_preflight.py` is a deliberately fail-closed scaffold, not a
+working qualification gate: it verifies only executable file shape/location and
+a temporary evidence-directory write/read. It always reports `ready=false`
+because source-to-binary binding, model identity, effective configuration,
+registration/dispatch accounting, memory/service safety, evidence capture and
+numerical/state-comparison readiness have no trusted integration yet. Six
+focused tests pass, including negative path and hard-link cases; they do
+not establish those missing integrations. Independent review confirmed the
+scaffold blocks but noted that executable shape/location and temporary
+write/read do not establish provenance, isolation, durability or future
+writability; the hard-link check was added after that review. It still cannot
+accept or verify an effective runtime configuration.
+Do not load the full target model or describe this scaffold as a preflight pass.
+
+An initial partial legacy IQ2 ledger change was challenged in independent review:
+it altered historical C30d counter units and output, cannot reconcile discarded
+partial GPU work with final CPU fallback, and its accumulator-only test misses
+actual call sites. Do not treat it as phase-aware execution accounting. Preserve
+the C30d contract and use separate E1 evidence with explicit units and final
+outcomes; the accounting change is under revision.
+
 ### Phase E2 — unified observer implementation and deterministic checks
 
 - Add trace interfaces behind a disabled-by-default build/runtime gate, bounded
