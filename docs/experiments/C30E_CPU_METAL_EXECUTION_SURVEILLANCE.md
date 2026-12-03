@@ -1,10 +1,11 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Resume anchor (2026-12-03; base checkpoint `e32dc7d4`):** E0 is approved
+**Resume anchor (2026-12-03; base checkpoint `8bfab1c4`):** E0 is approved
 static evidence. **E1 remains unqualified**; E2 and C31 have not begun.
 The latest target applicability and mandatory exit obligations are in the
-assessment below (§7, target applicability). The next action is to build a
-source-linked isolated qualification binary and fail-closed runtime preflight:
+assessment below (§7, target applicability). First resolve and independently
+verify actual CPU-fallback owner lifetime (see the latest continuation below).
+Then build a source-linked isolated qualification binary and fail-closed runtime preflight:
 verify target identity, effective configuration, registration coverage and actual
 per-phase dispatch/completion before any full-model comparison. Establish service
 and memory safety immediately before any model load. The static inventory tool
@@ -1403,6 +1404,36 @@ finding requiring a change to the applicability classes or deferrals.
   shutdown/reinit interleavings remain mandatory. These are safety evidence
   gaps, not a claim of a reproduced target crash. No target runtime evidence or
   post-inventory implementation has yet received independent qualification.
+
+#### CPU fallback ownership observation
+
+- A deterministic fixture `c/tests/test_qwen36_fallback_owner_observe.c`
+  calls the real `matmul_d` with an unregistered IQ2 weight and S=2, pauses at
+  CPU fallback, and calls the real `qw_free` concurrently. Harness-only hooks
+  observe that free reaches the boundary immediately before `free(p)` while
+  fallback is paused. The free hook holds the allocation until fallback
+  completes; the fixture does not dereference freed memory. It reports the
+  observed absence of exclusion, not a passing safety gate. The fixture
+  represents a refused/unavailable registration through zero registered length;
+  it does not yet inject the registration failure itself.
+- The owner acquisition is conditional on `gq_metal_len` and does not provide
+  exclusion when registration is absent. This establishes the limitation of
+  the Metal hold for that controlled interleaving, not yet that a public
+  engine API permits concurrent destruction. Dense GGUF weights are owned
+  allocations; expert zero-copy mappings have a different lifetime path and
+  still need their own actual fallback/unmap fixture. Audit engine/session
+  destruction and admission contracts before selecting a repair.
+- Isolated test build: `clang -O1 -DCOLI_METAL -ffunction-sections
+  -fdata-sections -Xpreprocessor -fopenmp` with Homebrew libomp headers;
+  `clang++ -std=gnu++17 -fobjc-arc -O1` backend; link with `-dead_strip`,
+  libomp and Metal/Foundation/Accelerate. A Python 20-second subprocess
+  watchdog reported exit 0 and the expected observation. Source SHA-256:
+  `qwen36.c a244f3d07aaa6f0c9d706e835721eb441438daf83b8c2e89f1780c539aada4a4`;
+  test `c493575d61d761e3819a53a3f9e10b2aac73d70ddf56d9ee7c924fe7c8b73acd`;
+  backend `c01ed4f670a4101b45f40edcf29f7e25313dd6cd6058b6613b717ca329d52346`;
+  isolated binary `b23b96c6ec5348c7ac33162c49b4c9c7e9081d30514f5d1a9f3dce38a1b8fb4e`.
+  Fresh independent review of this observation and applicable API contract is
+  pending. No full target model was loaded in this continuation.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

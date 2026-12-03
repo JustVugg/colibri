@@ -246,12 +246,20 @@ static uint8_t *q36_iq2_gq_alloc(size_t bytes, size_t *registered_len) {
 #endif
     return (uint8_t *)malloc(bytes);
 }
+#ifdef COLI_QWEN_OWNER_TEST
+/* Test-only observation points: never part of a production build. */
+static void (*q36_test_before_weight_free)(void);
+static void (*q36_test_before_cpu_fallback)(void);
+#endif
 static void q36_iq2_gq_free(void *p, size_t registered_len) {
     if (!p) return;
 #ifdef COLI_METAL
     if (registered_len) coli_metal_unregister(p);
 #else
     (void)registered_len;
+#endif
+#ifdef COLI_QWEN_OWNER_TEST
+    if (q36_test_before_weight_free) q36_test_before_weight_free();
 #endif
     free(p);
 }
@@ -2659,6 +2667,9 @@ static void matmul_d(float *y, const float *x, QW *w, int S, int I, int O){
         }
 #endif
         if (w->gq_type == GQ_IQ2_XXS) q36_perf_iq2(0);
+#ifdef COLI_QWEN_OWNER_TEST
+        if (q36_test_before_cpu_fallback) q36_test_before_cpu_fallback();
+#endif
         if (gq_matmul(y, x, w->gq, w->gq_type, S, I, O)) {
             fprintf(stderr, "qwen36: GGUF matrix of type %s is not supported\n", gq_type_name(w->gq_type)); exit(1);
         }
