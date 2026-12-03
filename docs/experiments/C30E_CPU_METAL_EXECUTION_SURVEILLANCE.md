@@ -1339,13 +1339,16 @@ GGUF configuration is preserved in
   source/object/binary-linked.
 - Independent review finds no unresolved applicability or safety finding.
 
-**Minimum next work before E2 approval.**
-1. Run the target GGUF in a bounded, isolated process with
-   `COLI_METAL_IQ2_XXS=1`, a short deterministic prompt, and
-   `Q36_PERF_STATS=1`/the target fallback counters.
-2. Record whether real target expert or dense IQ2 matrices dispatch, phase,
-   count and command completion; use CPU-only arm only for identical-state
-   comparison.
+**Minimum next work before E2 approval (corrected after independent review).**
+1. First establish target owner/fallback/unmap safety, a source-linked isolated
+   binary, and a tested phase-aware runtime preflight. A request for
+   `COLI_METAL_IQ2_XXS=1` and `Q36_PERF_STATS=1` alone is insufficient:
+   default zero-copy experts additionally require successful opt-in registration
+   using `COLI_METAL_IQ2_ZC_REG=1`; existing counters cannot prove the required
+   attribution. Check live service and memory state immediately before loading.
+2. Only after the preflight passes, run bounded identical-state arms and record
+   actual target expert or dense IQ2 registration, dispatch and completion
+   separately by phase, including fallback and failure outcomes.
 3. Confirm D2/D3 only if actual prefill/verify IQ2 rows are eligible and
    positive; otherwise record them as bounded potential, not a mandatory repair.
 4. Add only the target-specific counter/phase manifest if absent; do not add
@@ -1384,6 +1387,22 @@ finding requiring a change to the applicability classes or deferrals.
   which cannot establish the situation during the invocations. Frozen engine
   hashes were rechecked and remain `be461e0d…` and `f98b16a1…`. Future runs
   must verify the live memory/service state before loading and preserve services.
+- Fresh independent read-only review of checkpoint `e32dc7d4` found the
+  proposed smoke **not qualification-ready**. The non-fused two-GEMV expert
+  path does not increment the expert GPU reason counter; the separate
+  performance count lacks tensor/registration attribution. Multi-dispatch
+  passes `count` to a boolean helper, so its performance counter increments
+  once, not once per matrix. Attempt and reason counters use inconsistent
+  units, a first successful GEMV may precede a second failure and CPU
+  fallback, and prefill has no separate IQ2 performance phase. Missing
+  at-exit fields cannot be interpreted as zeros.
+- The review also confirmed that `matmul_d` can continue when its conditional
+  owner hold is unavailable, and the existing owner fixture does not establish
+  exclusion before pointer acquisition or exercise a CPU fallback reader
+  against concurrent mapping destruction. Registration-failure and
+  shutdown/reinit interleavings remain mandatory. These are safety evidence
+  gaps, not a claim of a reproduced target crash. No target runtime evidence or
+  post-inventory implementation has yet received independent qualification.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
