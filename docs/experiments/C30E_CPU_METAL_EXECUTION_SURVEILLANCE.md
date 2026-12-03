@@ -1,11 +1,15 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Resume anchor (2026-12-03; latest checkpoint `c4f968a6`):** E0 is approved
+**Resume anchor (2026-12-03; latest committed checkpoint `50512409`):** E0 is approved
 static evidence. **E1 remains unqualified**; E2 and C31 have not begun.
 The bounded fixed-token first-divergence continuation below located a
 reproducible difference at target layer-0 IQ2 gate/up projection output, with
 identical input and quantized activation. This does **not** establish a Metal
 correctness failure or explain the older free-generation text divergence.
+The subsequent continuation below reproduces the first token split at output
+position 36 and isolates a material speculative-versus-ordinary state
+difference on Metal. The operation-level tolerance does not qualify that
+model-state difference; no kernel repair has been made.
 The latest target applicability and mandatory exit obligations are in the
 assessment below (§7, target applicability). Target CLI/serve ownership is
 independently approved within the process-owned, no-concurrent-destruction
@@ -1943,6 +1947,124 @@ reference. No kernel repair or tolerance change is justified by this replay.
 The prior 64-token `Mike`/`James` split, first differing token/logit margin,
 prefill/verify phase attribution, final CPU completion accounting,
 state/rollback, preflight trust and independent E1 review remain open.
+
+#### Fixed-prefix amplification, first token split and state probes (2026-12-03; diagnostic)
+
+**Status: E1 remains blocked.** This continuation used only isolated,
+compile-time-gated diagnostic builds. It did not change production binaries,
+the preserved 64-token logs, C30d, the running service, numerical tolerances
+or any kernel. No independent review or approval is claimed. Raw binary
+intermediates, token IDs and state hashes remain in the private temporary
+directory named in the previous section, not in version control. The
+`continuation-manifest.json` there records input/build/run file hashes and
+effective diagnostic settings (SHA-256
+`00b1289830be4f5392cf9ee43693411f9e8d7461bb0d25e81bd09c522e9f0b23`).
+The last fully matched controlled series used the same isolated binary for
+CPU and Metal (`qwen36-trace-v8`, SHA-256
+`ffbe226d4c2c1a407909e97236b934560c866607d1c4559aac48c0e06f46383d`,
+source `c/qwen36.c` SHA-256
+`5b472fe1abea2d2f523e7520181039301cc1084f93a0231d9640bdd840e0a9c0`).
+`backend_metal.mm` stayed `a828429d…`. All reported runs exited zero under
+bounded subprocess timeouts. The external manifest is diagnostic provenance,
+not an authenticated preflight or independent verifier.
+
+Diagnostic-only hooks now record the top two token logits and margins, all
+layer last-row residual stages with `(position, row count)` frames, routed
+expert IDs/weights, and per-layer hashes of live DeltaNet recurrence/conv and
+the consumed attention KV rows. The latter are byte hashes, **not**
+numerical-equivalence tests; hashes distinguish state but cannot quantify a
+difference. Additional bounded reference/PPL probes force a two-row verify
+at one position and either retain both rows or restore the first row using
+the existing snapshot/rollback path. A separately marked probe disables
+native IQ2 only while one ordinary token is computed. These hooks exist
+only under `C30E_FIRST_DIVERGENCE`; they are not a serving observer or E2.
+
+The 40-token free-generation comparison used one eight-token prompt,
+same isolated binary, `OMP_NUM_THREADS=1`, cold float16 KV, MTP off and
+the engine's default lookup speculation. CPU and Metal chose the same
+tokens through output position 35. **First choice split: position 36.**
+CPU chose token ID 41, logit `14.5822535`, over ID 44 at
+`14.5087070` (margin `0.0735464`); Metal chose ID 44 at
+`14.4367828`, over ID 41 at `14.0870142` (margin `0.3497686`).
+The earlier 64-token text divergence is consistent with this split, but
+its original concurrency and full logit series were not archived; these
+40-token settings constitute a new bounded reproduction, not retroactive
+proof of the old run's first split. A repeated instrumented Metal run
+reproduced all 40 token/logit records byte-for-byte. Top-token hashes:
+`split-cpu.tokens` `a75b7f5c…`, `split-metal.tokens` `3d30991e…`.
+The competing logit displacement is far larger than the layer-0 gate/up
+roundoff and cannot be called a last-bit output tie.
+
+**Replay-control correction.** A first `.json` reference replay inherited
+the engine's float32-KV oracle default, unlike CLI text mode's float16 KV.
+It diverged at position 11 and is retained as a *mismatched-configuration
+negative control*, not a CPU/Metal finding about the 64-token smoke. Every
+subsequent paired reference replay explicitly sets `Q36_KV=f16`,
+`COLI_LOOKUP=0` and a cold prefix. The fixed input contains the identical
+eight prompt IDs and the first 29 CPU-selected continuation IDs
+(`prefix36.json`, SHA-256 `6441dd98…`). This holds the input sequence
+constant through the split regardless of each arm's preferred next token.
+Under ordinary single-row forwards the CPU and Metal arms both prefer ID 41
+at position 36: CPU `14.5822535` versus ID 44 `14.5087070`;
+Metal `14.3488970` versus ID 44 `14.3347368` (only `0.0141602`
+margin). Their logits, routed experts and state still differ. In the
+matched prefill, the earliest observed layer-stage difference remains
+layer 0 post-MoE, after byte-identical DeltaNet output and residual.
+Differences subsequently amplify through layers: at position 34 the
+ordinary CPU/Metal routed-expert IDs first differ at layer 3. On a
+last-row layer dump the maximum absolute residual-stage difference
+reaches `0.3814` during prefill and `1.4155` at position 11. These are
+model-wide observations, **not** approved tolerances or proof of a
+faulty IQ2 kernel. Ordinary-path state hashes later differ in both
+DeltaNet and attention KV layers, so state parity is not established.
+
+**Speculative interleaving and cause boundary.** In the instrumented
+free Metal run that retained the original token trace, a two-row verify at
+position 34 rejected the drafted second row; rollback reported
+`kv_len=35` and prefix length 35, then the next ordinary row advanced
+to 36. The accepted/rejected draft counts and verify schedule depend on
+runtime gating: a later heavier router-instrumented run chose a different
+schedule. Do not compare unlike speculative schedules as if paired.
+The two-row verify's first row versus the ordinary one-row Metal forward
+first differs at layer 1 post-MoE by `3.72529e-9`; by layer 5 it chooses
+different eighth routed experts. This changes downstream DeltaNet/KV
+state even when the token prefix is fixed.
+
+To remove schedule ambiguity, matched-binary (`v8`) reference probes at
+position 34 used the same float16-KV prefix on each backend. **CPU**:
+two-row acceptance versus two ordinary rows had identical hashes in
+all 30 DeltaNet recurrence/conv and all 10 KV layers; the next top-two
+logits were identical. Rejection/rollback after the first row likewise
+matched all state hashes and the ordinary top-two logits through position
+37. **Metal**: acceptance versus two ordinary rows differed in 29
+recurrence, 26 conv and 8 KV layers; rejection versus the one-row
+ordinary state had the same mismatch counts. After the rejected probe,
+position 36 changed from ordinary ID 41 over 44 (margin `0.0141602`)
+to ID 44 `14.3909664` over 41 `14.2631855` (margin `0.1277809`).
+Temporarily declining IQ2 Metal on only the ordinary position-34 forward
+also changed its later choice to ID 44 (margin `0.2003202`), supporting
+backend/path-dependent amplification rather than registration alone.
+This does **not** show that the two-row GPU kernel is wrong: default
+multi-row verify and one-row Metal decode take different CPU/GPU
+projection paths. Nor do hash mismatches alone demonstrate a broken
+rollback swap; the first-row state may already differ *before* the swap.
+The target **model-state/token equivalence gate fails as tested**;
+an approved error/acceptance contract and independent numerical oracle
+would be needed to decide whether the path dependence is tolerable.
+
+**Phase and remaining gates.** The CLI's E1 ledger positively reports
+registered/completed GPU work, but reference/PPL reports all its IQ2 work
+under legacy `phase4` (`other`): it bypasses `q36_spec_begin` and thus
+`q36_perf_init`, and the existing E1 ledger reuses that legacy phase
+variable. Even in the free run prefill sits under `phase4`; verification
+can be reported under `phase3` when performance stats are enabled.
+The new diagnostic frame's row count does not independently qualify
+phase attribution, and the ledger still records fallback intent before
+successful CPU recomputation. These accounting boundaries are **open**;
+do not relabel `phase4` as proven prefill, or silently change C30d's
+historical counters. Full target numerical/model-state qualification,
+speculative equivalence/rollback review, preflight authentication and
+independent E1 review remain required. E2 and C31 remain prohibited.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

@@ -282,6 +282,9 @@ static void q36_exec_moe_end(double started, int team);
 static int q36_iq2_expert_metal_enabled(void);   /* D1: registered zero-copy experts */
 static pthread_once_t g_iq2_metal_once = PTHREAD_ONCE_INIT;
 static int g_iq2_metal_ready;
+#ifdef C30E_FIRST_DIVERGENCE
+static int c30e_force_cpu;
+#endif
 static void q36_iq2_metal_init_once(void) {
     const char *e = getenv("COLI_METAL_IQ2_XXS");
     if (e && *e && *e != '0') g_iq2_metal_ready = coli_metal_init();
@@ -289,6 +292,9 @@ static void q36_iq2_metal_init_once(void) {
         fprintf(stderr, "[qwen36] native IQ2_XXS Metal unavailable; using CPU\n");
 }
 static int q36_iq2_metal_enabled(void) {
+#ifdef C30E_FIRST_DIVERGENCE
+    if (c30e_force_cpu) return 0;
+#endif
     const char *e = getenv("COLI_METAL_IQ2_XXS");
     if (!e || !*e || *e == '0') return 0;
     pthread_once(&g_iq2_metal_once, q36_iq2_metal_init_once);
@@ -6961,6 +6967,20 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     if (u == 16 && (I % 16 || D % 16)) return -1;
     Slot *sl[64]; int ids[64]; float w[64]; int n = 0;
     for (int k = 0; k < K; k++) if (idx[k] >= 0) { ids[n] = idx[k]; w[n] = val[k]; n++; }
+#ifdef C30E_FIRST_DIVERGENCE
+    {
+        const char *path = getenv("C30E_ROUTE_TRACE");
+        if (path && *path) {
+            FILE *f = fopen(path, "a");
+            if (f) {
+                fprintf(f, "%d %d %d", m->kv_len, layer, n);
+                for (int k = 0; k < n; k++) fprintf(f, " %d:%.9g", ids[k], w[k]);
+                fputc('\n', f);
+                fclose(f);
+            }
+        }
+    }
+#endif
     double _xh0 = g_exec.on ? tm_now() : 0.0;
     for (int k = 0; k < n; k++) sl[k] = expert_hold(m, layer, ids[k]);
     if (g_exec.on) q36_exec_add(XDEC_MOE_HOLD, tm_now() - _xh0, 1);
@@ -7471,6 +7491,21 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out,
         }
         /* HF renormalizes the top-k router weights unconditionally */
         { float sm=0; for (int kk=0;kk<K;kk++) sm+=val[kk]; if (sm>0) for (int kk=0;kk<K;kk++) val[kk]/=sm; }
+#ifdef C30E_FIRST_DIVERGENCE
+        {
+            const char *path = getenv("C30E_ROUTER_TRACE");
+            if (path && *path) {
+                FILE *f = fopen(path, "a");
+                if (f) {
+                    fprintf(f, "%d %d %d %d", m->kv_len, S, s, layer);
+                    for (int kk = 0; kk < K; kk++)
+                        fprintf(f, " %d:%.9g", idx[kk], val[kk]);
+                    fputc('\n', f);
+                    fclose(f);
+                }
+            }
+        }
+#endif
         if (!m->hot_pinned && m->freq) {
             uint32_t *freq_l = m->freq + (int64_t)layer * E;
             for (int kk = 0; kk < K; kk++) if (idx[kk] >= 0) freq_l[idx[kk]]++;
@@ -8160,6 +8195,11 @@ static int layers_forward_control(Model *m, float *x, int S, int pos_base,
     Cfg *c = &m->c;
     int D = c->hidden;
     float *nrm = falloc((int64_t)S*D), *tmp = falloc((int64_t)S*D);
+#ifdef C30E_FIRST_DIVERGENCE
+    const int dump_row = getenv("C30E_LAYER_FIRST_ROW") ? 0 : S-1;
+#else
+    const int dump_row = S-1;
+#endif
     for (int i = layer_begin; i < layer_end; i++) {
         if (control && (control->result = control->poll(control->ctx))) break;
         Layer *l = &m->L[i];
@@ -8175,11 +8215,11 @@ static int layers_forward_control(Model *m, float *x, int S, int pos_base,
             deltanet(m, l, i, nrm, S, pos_base, tmp);
             tm_add(S, 0, tm_now()-_t0);
         }
-        if (lf) fwrite(tmp + (int64_t)(S-1)*D, sizeof(float), D, lf);   /* sublayer output */
+        if (lf) fwrite(tmp + (int64_t)dump_row*D, sizeof(float), D, lf);   /* sublayer output */
         if (c->muse) for (int s = 0; s < S; s++) rmsnorm_plain(tmp + (int64_t)s*D, tmp + (int64_t)s*D, D, c->post_eps);
         if (c->lfm3) for (int s = 0; s < S; s++) rmsnorm_row(tmp + (int64_t)s*D, tmp + (int64_t)s*D, l->post_op, D, c->eps);
         q36_residual(x, tmp, l->ra_a, l->ra_b, S, D);
-        if (lf) fwrite(x + (int64_t)(S-1)*D, sizeof(float), D, lf);   /* post-deltanet residual */
+        if (lf) fwrite(x + (int64_t)dump_row*D, sizeof(float), D, lf);   /* post-deltanet residual */
         if (allow_prefetch && g_pilot >= 1 && S <= 8 && i + 1 < c->n_layers)
             pilot_prefetch(m, i + 1, x, S);
         for (int s = 0; s < S; s++) rmsnorm_row(nrm + (int64_t)s*D, x + (int64_t)s*D, l->post_ln, D, c->eps);
@@ -8189,7 +8229,7 @@ static int layers_forward_control(Model *m, float *x, int S, int pos_base,
         if (c->muse) for (int s = 0; s < S; s++) rmsnorm_scaled(tmp + (int64_t)s*D, tmp + (int64_t)s*D, l->post_fn, D, c->post_eps);
         if (c->lfm3) for (int s = 0; s < S; s++) rmsnorm_row(tmp + (int64_t)s*D, tmp + (int64_t)s*D, l->post_ffn, D, c->eps);
         q36_residual(x, tmp, l->rf_a, l->rf_b, S, D);
-        if (lf) fwrite(x + (int64_t)(S-1)*D, sizeof(float), D, lf);
+        if (lf) fwrite(x + (int64_t)dump_row*D, sizeof(float), D, lf);
         if (allow_prefetch && g_pilot >= 2 && S <= 8 && i + 2 < c->n_layers)
             pilot_prefetch(m, i + 2, x, S);
         if (allow_prefetch && g_pilot >= 3 && S <= 8 && i + 3 < c->n_layers)
@@ -8369,6 +8409,61 @@ static int q36_cuda_tier_drafts(Model *m) {
  * verify), each row's logits computed as a decode step computes them. */
 static void q36_prefill_abort(Model *m);
 
+#ifdef C30E_FIRST_DIVERGENCE
+static uint64_t c30e_hash_bytes(uint64_t h, const void *data, size_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    for (size_t i = 0; i < len; i++) { h ^= p[i]; h *= UINT64_C(1099511628211); }
+    return h;
+}
+static void c30e_state_trace(Model *m, int pos, int S, const char *event) {
+    const char *path = getenv("C30E_STATE_TRACE");
+    if (!path || !*path) return;
+    const char *from = getenv("C30E_TRACE_FROM");
+    if (from && pos < atoi(from)) return;
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    Cfg *c = &m->c;
+    const uint64_t seed = UINT64_C(14695981039346656037);
+    fprintf(f, "%s pos=%d rows=%d kv_len=%d prefix_len=%d\n",
+            event, pos, S, m->kv_len, m->kvp.len);
+    for (int i = 0; i < c->n_layers; i++) {
+        uint64_t rec = seed, conv = seed, kv = seed;
+        if (!c->is_attn[i]) {
+            rec = c30e_hash_bytes(seed, m->DN_rec[i], q36_rec_cells(c) * sizeof(float));
+            conv = c30e_hash_bytes(seed, m->DN_conv[i],
+                                    (size_t)c->dn_conv_dim * (c->dn_convk - 1) * sizeof(float));
+        } else if (m->K[i] && m->V[i]) {
+            int es = q36_kv_es(), end = m->kv_len;
+            for (int t = 0; t < end; t++)
+                for (int h = 0; h < c->kv_heads; h++) {
+                    size_t off = (size_t)q36_kv_at(m, i, h, t) * es;
+                    size_t bytes = (size_t)c->k_head_dim * es;
+                    kv = c30e_hash_bytes(kv, (const char *)m->K[i] + off, bytes);
+                    kv = c30e_hash_bytes(kv, (const char *)m->V[i] + off, bytes);
+                }
+        }
+        fprintf(f, "%d %016llx %016llx %016llx\n", i,
+                (unsigned long long)rec, (unsigned long long)conv, (unsigned long long)kv);
+    }
+    fclose(f);
+}
+static void c30e_token_trace(const float *logit, int vocab, int pos) {
+    const char *path = getenv("C30E_TOKEN_TRACE");
+    if (!path || !*path || !logit || vocab < 2) return;
+    int a = 0, b = 1;
+    if (logit[b] > logit[a]) { a = 1; b = 0; }
+    for (int i = 2; i < vocab; i++) {
+        if (logit[i] > logit[a]) { b = a; a = i; }
+        else if (logit[i] > logit[b]) b = i;
+    }
+    FILE *f = fopen(path, "a");
+    if (f) {
+        fprintf(f, "%d %d %.9g %d %.9g %.9g\n", pos, a, logit[a], b, logit[b], logit[a]-logit[b]);
+        fclose(f);
+    }
+}
+#endif
+
 static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int nlogits,
                               Q36StepControl *control) {
     Cfg *c = &m->c; int D = c->hidden;
@@ -8377,6 +8472,13 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
     /* Per-layer residual dump (last token) for torch-free cosine debugging.
      * Set DUMP_LAYERS=<path> to write n_layers * D raw float32 rows. */
     FILE *lf = NULL; const char *lfn = getenv("DUMP_LAYERS");
+#ifdef C30E_FIRST_DIVERGENCE
+    const char *c30e_layers = getenv("C30E_LAYER_TRACE");
+    if (c30e_layers && *c30e_layers) {
+        lf = fopen(c30e_layers, "ab");
+        if (lf) { fwrite(&pos_base, sizeof pos_base, 1, lf); fwrite(&S, sizeof S, 1, lf); }
+    } else
+#endif
     if (lfn) { lf = fopen(lfn, "wb"); if (!lf) fprintf(stderr, "DUMP_LAYERS: cannot open %s\n", lfn); }
     if (g_pilot && m->token_count > 0) {
         pthread_mutex_lock(&g_pilot_mx);
@@ -8495,6 +8597,9 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
     m->token_count += S; m->freq_token_count += S;
     if (!m->hot_pinned && m->hot_n > 0 && m->freq_token_count >= m->warmup_tokens) pin_hot_experts(m);
     m->kv_len = pos_base + S;
+#ifdef C30E_FIRST_DIVERGENCE
+    c30e_state_trace(m, pos_base, S, "forward");
+#endif
     /* Lettura del prefill: una passata di lm_head per posizione, pagata SOLO
      * dalle richieste che hanno chiesto il canale. La posizione p predice il
      * token p+1, quindi si copre l'intero blocco fresco tranne il suo primo
@@ -9818,6 +9923,9 @@ static void q36_spec_rollback(Model *m, int len, int keep) {
 
 static void q36_spec_settle(Model *m, Q36Spec *sp, int keep, int rejected) {
     if (keep < sp->ahead_n) q36_spec_rollback(m, sp->ahead_pos + keep, keep);
+#ifdef C30E_FIRST_DIVERGENCE
+    c30e_state_trace(m, sp->ahead_pos, keep, rejected ? "reject" : "accept");
+#endif
     if (sp->ahead_src == SPEC_SRC_MTP && sp->mtp_pstep)
         spec_gate_result_p(&sp->gate, sp->ahead_src, keep - 1 + (rejected ? 1 : 0), keep - 1, sp->ahead_p);
     else spec_gate_result(&sp->gate, sp->ahead_src, keep - 1 + (rejected ? 1 : 0), keep - 1);
@@ -10099,6 +10207,9 @@ static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
     for (int s = 0; s < n_new; s++) {
         int best = 0; float bv = logit[0];
         for (int i = 1; i < c->vocab; i++) if (logit[i] > bv) { bv = logit[i]; best = i; }
+#ifdef C30E_FIRST_DIVERGENCE
+        c30e_token_trace(logit, c->vocab, len);
+#endif
         if (s == 0 && g_ttft < 0) g_ttft = now_s() - g_gen_t0;   /* record TTFT */
         if (g_stream) { stream_token(best); fflush(stdout); }
         if (s == n_new - 1) {
@@ -10130,13 +10241,47 @@ static int tf_nll(Model *m, const int *full, int nfull, int np, double *nll_out)
     double nll = 0; int scored = 0;
     float *logit = step(m, full, np, 0);
     for (int i = np; i < nfull; i++) {
+#ifdef C30E_FIRST_DIVERGENCE
+        c30e_token_trace(logit, c->vocab, i);
+#endif
         float mx = logit[0]; for (int v = 1; v < c->vocab; v++) if (logit[v] > mx) mx = logit[v];
         double Z = 0; for (int v = 0; v < c->vocab; v++) Z += exp((double)logit[v] - mx);
         nll += -((double)logit[full[i]] - mx - log(Z));
         scored++;
         free(logit); logit = NULL;
         if (i == nfull - 1) break;
+#ifdef C30E_FIRST_DIVERGENCE
+        /* Isolated teacher-forced S=2 verify/reject probe. The prefix, first
+         * verified token and subsequent tokens are the same as ordinary PPL. */
+        const char *verify_at = getenv("C30E_VERIFY_AT");
+        if (verify_at && i == atoi(verify_at) && i + 1 < nfull) {
+            if (!q36_spec_alloc(m, 1)) { fprintf(stderr, "C30E verify: no snapshot\n"); exit(2); }
+            m->snap_rows = 1; g_q36_rowwise = 1;
+            q36_perf_phase(Q36_PERF_VERIFY);
+            logit = step_ex(m, full + i, 2, i, 2);
+            m->snap_rows = 0; g_q36_rowwise = 0;
+            const char *accept = getenv("C30E_VERIFY_ACCEPT");
+            if (accept && *accept == '1') {
+                c30e_token_trace(logit + c->vocab, c->vocab, i + 2);
+                c30e_state_trace(m, i, 2, "controlled_accept");
+                free(logit); logit = NULL;
+                break; /* this diagnostic has already fed row i+1 */
+            }
+            q36_spec_rollback(m, i + 1, 1);
+            c30e_state_trace(m, i, 1, "controlled_reject");
+            q36_perf_phase(Q36_PERF_DECODE);
+            continue;
+        }
+        q36_perf_phase(Q36_PERF_DECODE);
+#ifdef COLI_METAL
+        const char *force_cpu_at = getenv("C30E_FORCE_CPU_AT");
+        c30e_force_cpu = force_cpu_at && i == atoi(force_cpu_at);
+#endif
+#endif
         logit = step(m, &full[i], 1, i);
+#if defined(C30E_FIRST_DIVERGENCE) && defined(COLI_METAL)
+        c30e_force_cpu = 0;
+#endif
     }
     if (logit) free(logit);
     *nll_out = nll / scored;
