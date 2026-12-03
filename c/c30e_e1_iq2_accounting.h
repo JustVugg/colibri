@@ -43,7 +43,9 @@ typedef struct {
 /* Geometry conversion for same-shaped matrices; never wrap a denominator. */
 static inline int e1_iq2_work_units(uint64_t matrices, uint64_t activations,
                                      uint64_t outputs, uint64_t *units) {
-    if (!units || !matrices || !activations || !outputs ||
+    if (!units) return 0;
+    *units = 0;
+    if (!matrices || !activations || !outputs ||
         matrices > UINT64_MAX / activations) return 0;
     uint64_t n = matrices * activations;
     if (n > UINT64_MAX / outputs) return 0;
@@ -102,16 +104,27 @@ static inline int e1_iq2_gpu_completed(e1_iq2_account *a, uint64_t rows) {
     return 1;
 }
 
-/* Backend setup can fail before begin; dispatch/completion failures follow it. */
+/* Backend setup or an opaque failure can occur before begin; dispatch and
+ * completion labels require direct evidence and follow begin. */
 static inline int e1_iq2_gpu_failure(e1_iq2_account *a, e1_reason reason) {
     if (!a) return 0;
-    if (!((a->state == E1_ELIGIBLE && reason == E1_REASON_BACKEND) ||
+    if (!((a->state == E1_ELIGIBLE &&
+           (reason == E1_REASON_BACKEND || reason == E1_REASON_FAILURE_UNKNOWN)) ||
            (a->state == E1_GPU_ACTIVE &&
             (reason == E1_REASON_DISPATCH || reason == E1_REASON_COMPLETION ||
              reason == E1_REASON_FAILURE_UNKNOWN))))
         return e1_iq2_invalid(a);
     a->reason = reason;
     a->state = E1_CPU_REQUIRED;
+    return 1;
+}
+
+/* Aggregates are caller-synchronized; failure clears output to prevent stale use. */
+static inline int e1_iq2_add_units(uint64_t a, uint64_t b, uint64_t *out) {
+    if (!out) return 0;
+    *out = 0;
+    if (a > UINT64_MAX - b) return 0;
+    *out = a + b;
     return 1;
 }
 

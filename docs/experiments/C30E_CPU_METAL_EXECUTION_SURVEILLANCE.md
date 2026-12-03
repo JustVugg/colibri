@@ -1687,6 +1687,15 @@ still relies on caller-owned synchronization and truthful completion reporting,
 has no runtime call sites or transitive provenance, and cannot establish
 registration, phase attribution, CPU completion or GPU dispatch. The revision
 is awaiting independent review.
+The follow-up review accepted the unit, per-operation overflow, chunk-fallback
+and unknown-failure model but found stale output on conversion failure,
+unrepresentable opaque failure before begin, tests disabled by `NDEBUG`, and
+missing successful multi-chunk and aggregation-overflow cases. The standalone
+revision clears outputs on failed arithmetic, adds checked aggregation and
+opaque pre-begin failure, refuses `NDEBUG` tests and exercises those cases.
+The strict-warning ASan/UBSan fixture passed. These are synthetic primitives;
+exclusive record ownership, truthful completion, synchronized publication,
+mixed-format attribution and actual engine/backend integration remain required.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
