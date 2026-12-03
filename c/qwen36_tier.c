@@ -703,6 +703,9 @@ void qt_trunk_withdraw(const char *why){
 /* qt_reserve: device bytes the engine places after the tier sized itself (qwen36_tier.h) */
 static size_t G_reserve;
 void qt_reserve(size_t bytes){ G_reserve = bytes; }
+static size_t G_mirror_full, G_mirror_least, G_mirror_room = (size_t)-1;
+void qt_reserve_mirror(size_t full, size_t least){ G_mirror_full = full; G_mirror_least = least < full ? least : full; G_mirror_room = full; }
+size_t qt_mirror_room(void){ return G_mirror_room < G_mirror_full ? G_mirror_room : (size_t)-1; }   /* (size_t)-1: nothing taken */
 static size_t (*G_reserve_fn)(size_t, int);
 void qt_reserve_fn(size_t (*fn)(size_t, int)){ G_reserve_fn = fn; }
 /* qt_reserve_short: bytes kept out of a device's expert budget only when it holds fewer than
@@ -1030,7 +1033,7 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
         capdev[i] = G.dev[i];
         capacity[i] = (bg && strcmp(bg,"auto") && atof(bg)>0)
                    ? (size_t)(atof(bg)*1024.0*1024.0*1024.0)
-                   : (freeb>(1ull<<30)+G_reserve ? freeb-(1ull<<30)-G_reserve : 0);
+                   : (freeb>(1ull<<30)+G_reserve+G_mirror_full ? freeb-(1ull<<30)-G_reserve-G_mirror_full : 0);
         fprintf(stderr,"[qtier] dev %d: %.1f GB free, allowance %.1f GB\n",
                 G.dev[i], freeb/1073741824.0, capacity[i]/1073741824.0);
     }
@@ -1207,7 +1210,32 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
         /* with exact slots the experts' count at their layers' average slot */
         size_t per = G.exp_bytes;
         if(G_exact){ size_t all=0; for(int l=0;l<G.nl;l++) all+=G_lsl[l]; per = all/(size_t)G.nl; }
-        if(G_reserve_short && G.ndev == 1 && G.budget[i] && per && G.budget[i]/per < G_short_experts){
+        /* The KV mirrors' room, where it alone keeps a GGUF's every expert off the card: what the budget lacks for them
+         * comes out of it, down to its least, and the chain plans its mirror for the rest (qt_mirror_room), growing past
+         * it by taking experts back. Qwen3.6-35B UD-Q4_K_M on an RTX PRO 4000 at its 128K default context kept 2.2 GB
+         * for positions a chat never reaches, 543 of its 10240 experts off the card: a 2670-token prompt at 332 tok/s
+         * and the decode at 96-99, against 4009 and 104-108 with every expert on it (--ctx 16384). */
+        if(i == 0 && G.ndev == 1 && G_exact && G.budget[i] && G_mirror_full > G_mirror_least && !(bg && strcmp(bg,"auto") && atof(bg)>0)){
+            size_t all_m = 0;
+            for(int l=0;l<G.nl;l++) all_m += (size_t)G.ne*G_lsl[l];
+            const size_t margin = (size_t)64 << 20;
+            if(G.budget[i] < all_m && all_m + margin - G.budget[i] <= G_mirror_full - G_mirror_least){
+                const size_t take = all_m + margin - G.budget[i];
+                G.budget[i] += take;
+                G_mirror_room = G_mirror_full - take;
+                fprintf(stderr,"[qtier] dev %d: %.2f GB of the KV mirrors' room to the experts so that every one fits (%.2f GB left "
+                               "for them; they grow past it by taking experts back)\n",
+                        G.dev[i], take/1073741824.0, G_mirror_room/1073741824.0);
+            }
+        }
+        /* the room every routed expert takes, at its own layer's slot with exact slots: the average over every
+         * layer counted the dense ones' (no slot) too, so Flint UD-Q4_K_XL's 18.19 GB looked like room for all
+         * 12032 (12545 at the average) where its arena held 10143; the staging kept nothing, and a 2525-token
+         * prompt's host-pool experts went to the host's step (244 tok/s on an RTX PRO 4000) */
+        size_t all_b = 0;
+        if(G_exact){ for(int l=0;l<G.nl;l++) all_b += (size_t)G.ne*G_lsl[l]; }
+        else all_b = per * G_short_experts;
+        if(G_reserve_short && G.ndev == 1 && G.budget[i] && per && G.budget[i] < all_b){
             G.budget[i] = G.budget[i] > G_reserve_short ? G.budget[i] - G_reserve_short : 0;
             fprintf(stderr,"[qtier] dev %d: %.2f GB kept for a prompt chunk's experts from the host pool (fewer than all %zu fit)\n",
                     G.dev[i], G_reserve_short/1073741824.0, G_short_experts);

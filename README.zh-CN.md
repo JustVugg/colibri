@@ -19,7 +19,7 @@
 
 ```
 $ ./coli chat
-  colibri v2.2.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
+  colibri v2.3.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
   ✓ ready in 32s · resident 9.9 GB
   › ciao!
   ◆ Ciao! Come posso aiutarti oggi?
@@ -156,14 +156,14 @@ Starting colibri
 |---|---|---|---|---|---|
 | DeepSeek V4 Flash REAP 150B：保留 256 个专家中的 132 个 | `deepseek-v4-flash-reap` | 85 GB | 16 / 32 GB | CUDA、Vulkan | |
 | **DeepSeek V4 Flash**（284B）：工具调用 | `deepseek-v4-flash` | 167 GB | 16 / 32 GB | CUDA、Vulkan | 32 GB 时 0.93 tok/s（Ryzen 7 5800X），63 GB 时 1.24（Ryzen 9 5950X），仅用 CPU；用 CUDA 1.5-1.6（RTX 5080，32 GB，两块 NVMe） |
-| **MiMo-V2.6 Flash**（309B）：视觉和工具调用 | `mimo-v2.6-flash` | 172 GB | 32 / 52 GB | Vulkan | 2.34-3.37 tok/s（A，CPU） |
+| **MiMo-V2.6 Flash**（309B）：视觉和工具调用 | `mimo-v2.6-flash` | 172 GB | 32 / 52 GB | CUDA, Vulkan | 2.34-3.37 tok/s（A，CPU） |
 | **Qwen3.8-Flash-Next**（125B + 51B n-gram）：视觉和工具调用 | `qwen38-flash-next` | 186 GB | 24 / 32 GB | CUDA、Vulkan（含集成显卡） | 每层 32-96 个专家时 1.91-2.56 tok/s；使用可选的 int4 专家时 3.99（A，CPU） |
 | **Qwen3.8-Flash-Next** UD-IQ2_XS：2 位专家，带 MTP 头（unsloth 的 GGUF） | `qwen38-flash-next-iq2xs` | 80 GB | 16 / 54 GB | CUDA、Vulkan（含集成显卡） | 一半在显卡上：CUDA 55.8-56.6 tok/s，Vulkan 36.3-36.7；CPU 7.5-8.2（D） |
 | Qwen3.8-Flash-Next UD-IQ3_XXS：3 位专家，带 MTP 头（unsloth 的 GGUF） | `qwen38-flash-next-iq3` | 88 GB | 16 / 62 GB | CUDA、Vulkan（含集成显卡） | 一半在显卡上：CUDA 41.5-41.6 tok/s，Vulkan 33.0-33.4（D） |
 | **GLM-5.2**（744B）：参考模型，带 MTP head | `glm-5.2` | 429 GB | 16 / 24 GB | CUDA、Vulkan | 25 GB 笔记本上冷启动 0.05-0.1 tok/s；128 GB 的 Ryzen AI Max+ 395 上 1.83；6x RTX 5090 上 9.0-9.2 |
 | GLM-5.3（744B）：同一个引擎，没有 MTP head | `glm-5.3` | 419 GB | 16 / 24 GB | CUDA、Vulkan | |
 | **Inkling**（975B）：int4 专家，bf16 稠密权重 | `inkling` | 514 GB | 按下载格式为 120 / 128 GB；经过[稠密部分转换](docs/inkling.md)后为 25 GB | CUDA、Vulkan | 0.25 tok/s（Ryzen 9 7900，187 GB，RTX A6000） |
-| MiMo-V2.6 Pro（1.02T）：视觉和工具调用 | `mimo-v2.6-pro` | 564 GB | 54 / 64 GB | Vulkan | 0.66-0.79 tok/s（A，CPU） |
+| MiMo-V2.6 Pro（1.02T）：视觉和工具调用 | `mimo-v2.6-pro` | 564 GB | 54 / 64 GB | CUDA, Vulkan | 0.66-0.79 tok/s（A，CPU） |
 | **Kimi K3**（2.8T）：最大的模型 | `kimi-k3` | 1.56 TB | 32 / 64 GB | CUDA、Vulkan | 每个 token 约 9.4 秒，专家读取速度为 6.3 GB/s |
 | **Kimi K3.1 Pro**（2.8T）：超过 2048 个 token 时启用稀疏注意力的 K3 | `kimi-k3.1-pro` | 1.56 TB | 32 / 64 GB | CUDA、Vulkan | |
 
@@ -248,6 +248,7 @@ CI 在软件驱动上将每个引擎的 Vulkan 路径与 CPU 的 token 对照检
 安装了 CUDA 工具包时，安装程序会在 Linux 上为有 CUDA 路径的引擎构建 CUDA：GLM-5.2/5.3 和 Mistral-Large-4、GLM-5.3-Flash、Inkling、Kimi K3、DeepSeek V4 Flash、DeepSeek V4.1 Flash、MiMo-V2.6、Qwen3.8-Flash-Next、Qwen3.6 和它运行的模型，以及 OLMoE 和决策引擎（Laya、GLiNER2.5-Decide）。在 Windows 上，CUDA 引擎是一个单独的 DLL（[windows.md](docs/windows.md)），每个版本都附带编译好的版本：`colibri-<version>-windows-x86_64-cuda.zip` 包含 `coli_cuda.dll`（compute capability 8.0 及以上的显卡）以及加载它的 colibri、glm53、qwen36、qwen38、kimi_k3、deepseek_v41、mimo、inkling、olmoe、laya 和 gliner_decide 引擎，还有 DeepSeek V4 的 CUDA DLL。把它解压到主压缩包之上，安装程序就会选择 CUDA。
 
 - **所有层都在显卡上**（Qwen3.6、Qwen3.8 和 OLMoE）：稠密层、注意力以及显卡持有的路由专家作为一条链运行，显卡不持有的专家在 CPU 上运行。在 RTX PRO 4000 上，Qwen3.6-35B-A3B UD-Q4_K_M 的解码速度为 104.8 tok/s，读取提示词为 3,491，OLMoE 为 354.6 和 10,418（[表格](#three-backends-on-one-machine)）。
+- **DeepSeek V4 Flash、MiMo-V2.6 和 Qwen-Image 也跑在链上**，主机只计算显卡不持有的路由专家。在同一张显卡上：DeepSeek V4 Flash UD-IQ1_S 在第一次回答之后读取 1000 个 token 的提示词为 54.6-59.2 tok/s，第四次回答的解码为 11.1-11.3（不走链时为 27.4-28.0 和 7.0）；MiMo-V2.6-Flash Q2_K_S 读取 2,832 个 token 的提示词用时 86.9 秒，而不是 296.5 秒；Qwen-Image-2.1 Turbo 以 8 步画出 1024x1024 用时 23.7 秒，Vulkan 为 46.6 秒（[cuda.md](docs/cuda.md)）。
 - **每个引擎都有显卡上的路由专家层级**（`cu_tier.h`），DeepSeek V4、V4.1、Kimi K3、GLM-5.3 和 MiMo 的稠密矩阵也放在显卡上（`cu_dense.h`）。
 - **GGUF 的块在显卡上**（`cuda_bd.cuh`）：每种 32 个权重及以上的 ggml 块类型，每一行都保持文件中的样子；提示词经过张量核心（[gguf.md](docs/gguf.md)）。
 - **显存专家层级**把最热的专家放在显卡上，这些专家根据实测路由选出；未命中的专家同时在 CPU 上计算。Qwen3.6 在两张 8 GB 显卡（RTX 3070 和 Quadro RTX 4000）上、有热的路由历史时，解码速度为 11.3 tok/s（[qwen36-cuda-tier.md](docs/qwen36-cuda-tier.md)）；GLM-5.2 在六张 RTX 5090 上、全部专家常驻时为 9.0-9.2 tok/s（[benchmarks.md](docs/benchmarks.md)）；DeepSeek V4 Flash 在一张 RTX 5080 上为 1.5-1.6 tok/s，3,324 个 token 的提示词用时 90 秒（[deepseek-v4.md](docs/deepseek-v4.md)）。
@@ -289,7 +290,7 @@ curl -s http://127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -
 
 ## 浏览器中的聊天
 
-`coli web` 会启动模型并在它前面启动聊天界面，然后在浏览器中打开聊天；一步安装程序也会这样做。`coli ui` 在已经运行的 `coli serve` 旁边打开同一个聊天界面，可以在本机，也可以在另一台机器上：推理有自己的区块，带视觉塔的模型可以看图片，文档（PDF、Word、OpenDocument、PowerPoint、网页、文本）会读入消息，还有网页搜索、专家地图、实时监视器、System One、模型页面，以及已经指向 colibri 的编程智能体。支持七种语言，浅色和深色主题。参见 [ui/README.md](ui/README.md)。
+`coli web` 会启动模型并在它前面启动聊天界面，然后在浏览器中打开聊天；一步安装程序也会这样做。`coli ui` 在已经运行的 `coli serve` 旁边打开同一个聊天界面，可以在本机，也可以在另一台机器上：推理有自己的区块，模型用 LaTeX 写的公式会画成数学公式，带视觉塔的模型可以看图片（Qwen-Image 还能修改图片），文档（PDF、Word、OpenDocument、PowerPoint、网页、文本）会读入消息，还有网页搜索、专家地图、实时监视器、System One、模型页面，以及已经指向 colibri 的编程智能体。支持七种语言，浅色和深色主题。参见 [ui/README.md](ui/README.md)。
 
 <p align="center">
   <img src="docs/media/ui/ui-chat.png" width="900" alt="新的聊天界面：一个问题、折叠的推理、回答及其速度">
@@ -332,7 +333,7 @@ curl -s http://127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -
 - **工具调用**：除 Inkling 和 OLMoE 之外的每个聊天引擎都支持，各自使用其模型的原生格式（[各引擎对照表](docs/api.md#tool-calling-support)）；
 - **图像输入**：GLM-5.3-Flash、DeepSeek V4.1 Flash、MiMo-V2.6、Qwen3.8-Flash-Next、Qwen3.8-27B、LFM3-VL 和 Mistral-Large-4（来自 GGUF 时，把 `mmproj` 文件放在旁边）支持，方式可以是 `coli chat` 消息中的一个路径、`coli web` 或 `coli ui` 中的一个附件，或一个 `image_url` 部分；
 - **文档输入**：在每个聊天引擎上可用：在 `coli chat` 中使用 `/file PATH`（或 `coli chat --file PATH`），会把一个文本文件或 PDF 的文字随下一条消息一起发送。只读取以这种方式指定的文件，从不读取消息中的路径；它必须是带文本后缀或 `.pdf` 的普通文件，大小不超过 64 MiB，且不超过 200 万个字符。PDF 在单独的进程中解析，并有时间和内存限制，使用 `pdftotext`（poppler）或 `pypdf`；
-- **图像输出**：Qwen-Image-2.1 通过 `POST /v1/images/generations` 提供，`coli chat` 还能直接在终端中显示图片（[qwen-image.md](docs/qwen-image.md)）；
+- **图像输出**：Qwen-Image-2.1 通过 `POST /v1/images/generations` 提供，通过 `POST /v1/images/edits` 修改图片，`coli chat` 还能直接在终端中显示图片（[qwen-image.md](docs/qwen-image.md)）；
 - **决策**：通过 `POST /v1/systemone`（[见上文](#system-one-a-decision-with-a-probability)）。
 - **同时进行多个对话**：在每个文本引擎上，`coli serve --kv-slots N` 最多保留 16 个对话，每个都有自己的缓存，并把它们的下一个 token 一起解码（[api.md](docs/api.md#isolated-kv-contexts)）。
 
@@ -402,19 +403,21 @@ curl -s http://127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -
 | Inkling-Small UD-IQ2_XXS | 77 GB | Vulkan | 15.1-33.1 | 10.92-11.53 ([vulkan.md](docs/vulkan.md)) |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | 84 GB | CUDA | 478-492 | 41.5 † |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | 84 GB | Vulkan | 276 | 33.0-33.4 † |
+| MiMo-V2.6-Flash Q2_K_S | 106 GB | CUDA | 2,832 个 token 用时 86.9 秒 | 5.4-8.7 ([cuda.md](docs/cuda.md#mimo-v26-on-cuda-every-layer-on-the-cuda-chain-mimo_cuchainh)) |
 | MiMo-V2.6-Flash Q2_K_S | 106 GB | Vulkan | 8.2 | 7.8 ([gguf.md](docs/gguf.md)) |
 | DeepSeek V4 Flash 0731 UD-IQ2_XXS | 85 GB | Vulkan | 19.7-20.4 | 6.18-6.25 ([vulkan.md](docs/vulkan.md)) |
-| DeepSeek V4 Flash UD-IQ1_S | 83 GB | CUDA | 18.3-18.6 | 6.1 † |
-| DeepSeek V4 Flash UD-IQ1_S | 83 GB | Vulkan | 21.5-22.0 | 6.4-6.5 † |
+| DeepSeek V4 Flash UD-IQ1_S | 83 GB | CUDA | 54.6-59.2 | 9.4-11.3 ‡ |
+| DeepSeek V4 Flash UD-IQ1_S | 83 GB | Vulkan | 21.1-21.3 | 6.6-7.1 ‡ |
 | DeepSeek V4.1 Flash UD-IQ1_S |  | Vulkan | 3,403 个 token 时 31.8 | 5.01-5.29 ([deepseek-v41.md](docs/deepseek-v41.md)) |
 | GLM-5.3-Flash UD-IQ2_XXS | 95 GB | CUDA | 17.1-17.5 | 5.2 † |
-| GLM-5.3-Flash UD-IQ2_XXS | 95 GB | Vulkan | 17.5-17.7 | 5.5-5.6 † |
+| GLM-5.3-Flash UD-IQ2_XXS | 95 GB | Vulkan | 20.9-23.4 | 5.2-6.0 ‡ |
 | Muse Spark Open UD-IQ1_S | 176 GB | Vulkan | 5.0-5.3 | 1.55-1.58 ([qwen36.md](docs/qwen36.md#muse-spark-open)) |
 | Mistral-Large-4 UD-IQ1_S | 233 GB | CUDA | 240 个 token 用时 66-82 秒 | 1.34-1.36 ([mistral-large4.md](docs/mistral-large4.md)) |
 | GLM-5.2 UD-IQ1_S | 202 GB | Vulkan |  | 0.633-0.658 ([gguf.md](docs/gguf.md)) |
 | Kimi K3 UD-IQ1_S | 594 GB | Vulkan | 31 个 token 用时 46.5 秒 | 0.349 ([gguf.md](docs/gguf.md)) |
 
-† 为本版本在机器 D 上测得：1000 个 token 的提示词，然后解码 300 个 token。
+† 为 2.2.0 在机器 D 上测得：1000 个 token 的提示词，然后解码 300 个 token。
+‡ 为 2.3.0 在机器 D 上以同样方式测得，每个服务器四次回答：提示词取第一次回答之后的，解码取之后的回答。
 
 ### 长上下文和智能体
 

@@ -13,6 +13,7 @@
  *   ink2_dconv a global layer's dynamic short convolution with its state */
 
 __global__ static void ccg_sconv_k(float *x, const float *w, float *ring, CcSconv p) {
+    COLI_PDL_WAIT();
     const long c = (long)(blockIdx.x + blockIdx.y * gridDim.x) * 64 + threadIdx.x;
     if (p.mode != 0) {
         if (c >= p.n) return;
@@ -102,6 +103,7 @@ template <typename KT>
 __global__ static void ccg_relattn_k(const float *q, const KT *kc, const KT *vc, float *o, const float *kvs,
                                      const float *r, const float *relp, const float *tau, CcRelAttn p, float *part,
                                      const int *pb_ptr) {
+    COLI_PDL_WAIT();
     if (pb_ptr) p.pos_base = *pb_ptr;
     const int h = (int)blockIdx.x, s = (int)blockIdx.y, tid = (int)threadIdx.x;
     const int kvh = h / (p.H / p.KVH);
@@ -150,11 +152,13 @@ __device__ static void ccg_relattn_join_row(const float *part, const float *tau,
     if (tid < p.hd) o[p.o_off + s * p.o_row + h * p.hd + tid] = L > 0.f ? acc / L : 0.f;
 }
 __global__ static void ccg_relattn_join_k(const float *part, const float *tau, float *o, CcRelAttn p, int nc) {
+    COLI_PDL_WAIT();
     ccg_relattn_join_row(part, tau, o, p, nc, (int)blockIdx.x, (int)blockIdx.y, (int)threadIdx.x);
 }
 
 /* one block of 256 per row: every vector's sums in one pass, the warps' joined in order */
 __global__ static void ccg_ink2_mix_k(const float *x, const float *blk, const float *prm, float *y, CcInk2Mix p) {
+    COLI_PDL_WAIT();
     const int s = (int)(blockIdx.x + blockIdx.y * gridDim.x), tid = (int)threadIdx.x, wp = tid >> 5, ln = tid & 31;
     if (s >= p.S) return;
     __shared__ float pms[8 * 16], pdt[8 * 16], sc[16], rr[16];
@@ -205,6 +209,7 @@ __global__ static void ccg_ink2_mix_k(const float *x, const float *blk, const fl
 
 /* one block of 256 per segment */
 __global__ static void ccg_ink2_clip_k(float *x, const float *w, CcInk2Clip p) {
+    COLI_PDL_WAIT();
     const int g = (int)(blockIdx.x + blockIdx.y * gridDim.x), tid = (int)threadIdx.x;
     if (g >= p.nseg) return;
     __shared__ float red[256];
@@ -222,6 +227,7 @@ __global__ static void ccg_ink2_clip_k(float *x, const float *w, CcInk2Clip p) {
 
 /* one thread per channel over the step's rows */
 __global__ static void ccg_ink2_dconv_k(float *x, const float *dyn, const float *st, float *ring, CcInk2Dconv p) {
+    COLI_PDL_WAIT();
     const long c = (long)(blockIdx.x + blockIdx.y * gridDim.x) * 256 + threadIdx.x;
     if (c >= p.C) return;
     const int K = p.K, nh = K - 1, h = (int)(c / p.hd);
@@ -261,6 +267,7 @@ template <int G, int ND, typename KE>
 __global__ static void __launch_bounds__(256) ccg_relattn_tile_k(const float *__restrict__ q, const KE *__restrict__ kc,
         const KE *__restrict__ vc, float *__restrict__ o, const float *__restrict__ kvs, const float *__restrict__ r,
         const float *__restrict__ relp, const float *__restrict__ tau, CcRelAttn p, int rb, int jc) {
+    COLI_PDL_WAIT();
     constexpr int PM = 24, RBM = PM / G, NA = (RBM + 7) / 8, NB = (RBM + 1) / 2, DC = 16, KVN = 4096;
     __shared__ float kv[KVN], qsh[PM * DC], sc[PM * 128], sm[PM], sl[PM], sn[PM], scr[PM];
     const int kvh = (int)blockIdx.x, tid = (int)threadIdx.x;
@@ -464,6 +471,7 @@ template <int G, int ND, typename KE>
 __global__ static void __launch_bounds__(256) ccg_relattn_split_k(const float *__restrict__ q, const KE *__restrict__ kc,
         const KE *__restrict__ vc, const float *__restrict__ kvs, const float *__restrict__ r, const float *__restrict__ relp,
         const float *__restrict__ tau, CcRelAttn p, int rb, int jc, float *__restrict__ part, const int *pb_ptr) {
+    COLI_PDL_WAIT();
     constexpr int PM = 24, NU = PM / 2, DC = 16, KVN = 4096;
     __shared__ float kv[KVN], qsh[PM * DC], sc[PM * 128];
     if (pb_ptr) p.pos_base = *pb_ptr;
@@ -693,6 +701,7 @@ __device__ __forceinline__ void ccg_stf(__half *p, float x) { *p = __float2half_
 template <typename KT>
 __global__ static void ccg_ink2_kv_put_k(KT *kc, KT *vc, const float *kvs, const int *pb_ptr,
                                          int S, int KV, int hd, int cap, int vs_off) {
+    COLI_PDL_WAIT();
     const long idx = (long)(blockIdx.x + blockIdx.y * gridDim.x) * 256 + threadIdx.x;
     const long kvo = (long)KV * hd;
     const long total = (long)S * kvo;
@@ -744,6 +753,7 @@ static int cc_relattn_kv16_set(int on) {
  * row s's arithmetic is the one-row call's (S = 1, the offsets of row s): one dispatch over the rows instead of one a
  * row, and the tables are buffers the host fills before the launch, so a CUDA graph takes the step. */
 __global__ static void ccg_sconv_rows_k(float *x, const float *w, const unsigned long long *rtab, CcSconv p) {
+    COLI_PDL_WAIT();
     const long c = (long)blockIdx.x * 64 + threadIdx.x;
     const int s = (int)blockIdx.y;
     if (c >= p.C) return;
@@ -769,6 +779,7 @@ __global__ static void ccg_sconv_rows_k(float *x, const float *w, const unsigned
     for (int k = 0; k < 8; k++) if (k < nh) ring[p.ring_off + c * nh + k] = hist[k];
 }
 __global__ static void ccg_ink2_dconv_rows_k(float *x, const float *dyn, const float *st, const unsigned long long *rtab, CcInk2Dconv p) {
+    COLI_PDL_WAIT();
     const long c = (long)blockIdx.x * 256 + threadIdx.x;
     const int s = (int)blockIdx.y;
     if (c >= p.C) return;
@@ -797,6 +808,7 @@ template <typename KT>
 __global__ static void ccg_relattn_rows_k(const float *q, const unsigned long long *ktab, const unsigned long long *vtab, float *o,
                                           const float *kvs, const float *r, const float *relp, const float *tau, CcRelAttn p,
                                           const int *pos, float *part, int whole1) {
+    COLI_PDL_WAIT();
     const int h = (int)blockIdx.x, s = (int)blockIdx.y, tid = (int)threadIdx.x;
     const KT *kc = (const KT *)ktab[s], *vc = (const KT *)vtab[s];
     CcRelAttn a = p;
@@ -834,6 +846,7 @@ __global__ static void ccg_relattn_rows_k(const float *q, const unsigned long lo
 /* the rows' join: a row whole1 ran whole (one tile) has its output already */
 __global__ static void ccg_relattn_rows_join_k(const float *part, const float *tau, float *o, CcRelAttn p, int nc, const int *pos,
                                                int whole1) {
+    COLI_PDL_WAIT();
     const int s = (int)blockIdx.y, qpos = pos[s];
     const int t0 = p.window > 0 ? max(0, qpos - p.window + 1) : 0;
     if (whole1 && qpos - t0 + 1 <= 128) return;
@@ -842,6 +855,7 @@ __global__ static void ccg_relattn_rows_join_k(const float *part, const float *t
 template <typename KT>
 __global__ static void ccg_ink2_kv_put_rows_k(const unsigned long long *ktab, const unsigned long long *vtab, const float *kvs,
                                               const int *pos, int KV, int hd, int cap, int vs_off) {
+    COLI_PDL_WAIT();
     const long kvo = (long)KV * hd, e = (long)blockIdx.x * 256 + threadIdx.x;
     const int s = (int)blockIdx.y;
     if (e >= kvo) return;

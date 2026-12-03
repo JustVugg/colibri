@@ -22,6 +22,12 @@
  * (cut_epoch: a host step ran the tier), at the start of a frame, never while one runs. TOPP and
  * ROUTE_TRACE take the host's step, as does a backend without CC_INK2_MOE.
  *
+ * A prompt chunk's rows too, where the backend says so (CC_INK2_MOE_ROWS: a GGUF's experts through
+ * its f16 tiles with SiTU-GLU and the scales; COLI_CUDA_CHAIN_MOE_ROWS=0 keeps them to a decode
+ * step): the buffers then hold dm_rows rows (the chunk's, COLI_CUDA_CHAIN_ROWS, 1024) and a chunk is
+ * one frame. Before, a chunk waited for the device at every one of its 48 steps and the CUDA tier
+ * ran the experts from the host: a 2934-token prompt of UD-Q4_K_XL took 8.8 s on an RTX PRO 4000.
+ *
  * What differs from the Vulkan chain:
  *   - the dense bf16 matrices: the CUDA build keeps them on its own small backend
  *     (backend_cuda_ink.cu, a GEMV that rounds the activations to bf16). The chain needs the
@@ -64,6 +70,9 @@ typedef struct {
      * dm_esc_off bytes), per layer whether it runs there and cc_moe's formats; the ids [NS][8][K]
      * (down), the weights, the hidden rows and the routed sum */
     int dm_state;                              /* 0 untried, 1 on, -1 off */
+    int dm_rows;                               /* the rows the step's buffers hold: CC_MOE_FRAME_ROWS (a decode step's), a
+                                                * prompt chunk's where the backend runs a GGUF's experts on its rows
+                                                * (CC_INK2_MOE_ROWS; the chunks then that size at most) */
     int dm_read; unsigned dm_epoch;
     uint8_t *dm_on; int *dm_fmt, *dm_gs, *dm_fmtd;
     uint32_t *dm_ent; CcExpert *dm_tabh; float *dm_esch;
@@ -140,6 +149,17 @@ static int ink2cc_kvh_want(void) {
     return on;
 }
 static size_t ink2cc_kves_plan(void) { return ink2cc_kvh_want() && (!cc_ops() || cc_relattn_kv16_ready()) ? 2 : 4; }
+/* COLI_CUDA_CHAIN_MOE_ROWS (on): a prompt chunk's routed experts in the frame too, where the backend has CC_INK2_MOE_ROWS */
+static int ink2cc_dm_rows_want(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_MOE_ROWS"); on = !(e && *e == '0'); }
+    return on;
+}
+static int ink2cc_chunk_rows(void);
+/* the rows the plan counts for the routed experts' device buffers: a prompt chunk's where they may run there */
+static size_t ink2cc_dm_rows_plan(void) {
+    return ink2cc_dm_rows_want() && (!cc_ops() || (cc_ink2_caps() & CC_INK2_MOE_ROWS)) ? (size_t)ink2cc_chunk_rows() : CC_MOE_FRAME_ROWS;
+}
 static size_t ink2cc_plan_bytes(const Model *m) {
     const Cfg *c = &m->c;
     size_t D = (size_t)c->hidden, E = (size_t)c->n_experts, CK = (size_t)c->conv_k, K = (size_t)c->topk, b = 0, row = 0;
@@ -167,9 +187,10 @@ static size_t ink2cc_plan_bytes(const Model *m) {
     }
     if (c->loop_p > 1) row += ((size_t)(7 + ink2cc_maxb(c)) * D + (size_t)c->loop_r) * 4;   /* a row's loop scratch */
     /* the routed experts in the frame: the table and its scales, the ids, the weights, the hidden rows, the sum, kvl */
-    const size_t R8 = CC_MOE_FRAME_ROWS;
-    b += (size_t)c->n_layers * E * (sizeof(CcExpert) + 8) + (size_t)c->n_state * R8 * K * 4 + R8 * K * 4 +
-         cc_moe_hid_floats((int)R8, (int)K, (int)D, c->moe_inter, (int)E) * 4 + R8 * D * 4 + (size_t)c->n_state * 2 * R8 * kvm * 4;
+    const size_t R8 = ink2cc_dm_rows_plan();   /* the ids and kvl are mapped host memory: no device bytes */
+    b += (size_t)c->n_layers * E * (sizeof(CcExpert) + 8) + (size_t)c->n_state * R8 * K * 4 +
+         cc_moe_hid_floats((int)R8, (int)K, (int)D, c->moe_inter, (int)E) * 4 + R8 * D * 4;
+    (void)kvm;
     return b + row * 256 + (size_t)c->unpad_vocab * 4 + ((size_t)ink2cc_maxb(c) * D * 4) * 256;
 }
 
@@ -439,8 +460,7 @@ static int ink2cc_bufs(Ink2CuChain *ch, Model *m, int rows) {
              cc_reserve(&ch->lgv, r * D * 4, CC_DEV)));
 }
 /* Prompt rows per chunk: COLI_CUDA_CHAIN_ROWS (1 to 8192), else 1024, as OLMoE's CUDA chain. */
-static int ink2cc_chunk_rows(Ink2CuChain *ch, Model *m) {
-    (void)ch; (void)m;
+static int ink2cc_chunk_rows(void) {
     const char *e = getenv("COLI_CUDA_CHAIN_ROWS");
     int r = e && *e ? atoi(e) : 1024;
     return r < 1 ? 1 : r > 8192 ? 8192 : r;
@@ -813,29 +833,47 @@ static int ink2cc_dm_table(Ink2CuChain *ch, Model *m) {
  * backend without CC_INK2_MOE */
 static int ink2cc_dmoe(Ink2CuChain *ch, Model *m, int rows) {
     Cfg *c = &m->c; const int L = c->n_layers, E = c->n_experts, K = c->topk;
-    if (ch->dm_state < 0 || rows > CC_MOE_FRAME_ROWS || (g_topp > 0.f && g_topp < 1.f) || rt_fp || c->n_shared > 0) return 0;
+    if (ch->dm_state < 0 || (ch->dm_state > 0 && rows > ch->dm_rows) || (g_topp > 0.f && g_topp < 1.f) || rt_fp || c->n_shared > 0)
+        return 0;
     if (ch->dm_state == 0) {
         ch->dm_state = -1;
         if (!ink2cc_dm_wanted() || !(cc_ink2_caps() & CC_INK2_MOE) || !cc_moe_ready() || !cut_ready() || cut_devices() > 1 ||
             E < 1 || E > CC_ROUTE_EMAX || K < 1 || K > CC_ROUTE_KMAX) return 0;
-        const size_t nt = (size_t)L * E, R8 = CC_MOE_FRAME_ROWS;
+        /* a prompt chunk's rows where the backend takes them (and the device the buffers), else a decode step's */
+        int R8 = ink2cc_dm_rows_want() && (cc_ink2_caps() & CC_INK2_MOE_ROWS) ? ink2cc_chunk_rows() : CC_MOE_FRAME_ROWS;
+        if (R8 < CC_MOE_FRAME_ROWS) R8 = CC_MOE_FRAME_ROWS;
+        const size_t nt = (size_t)L * E;
         ch->dm_esc_off = (nt * sizeof(CcExpert) + 255) & ~(size_t)255;
         ch->dm_on = calloc((size_t)L, 1); ch->dm_fmt = calloc((size_t)L, sizeof(int));
         ch->dm_gs = calloc((size_t)L, sizeof(int)); ch->dm_fmtd = calloc((size_t)L, sizeof(int));
         ch->dm_ent = malloc((size_t)E * INK2CC_ENT * sizeof(uint32_t));
         ch->dm_tabh = calloc(nt, sizeof(CcExpert)); ch->dm_esch = malloc(nt * 2 * sizeof(float));
         if (!ch->dm_on || !ch->dm_fmt || !ch->dm_gs || !ch->dm_fmtd || !ch->dm_ent || !ch->dm_tabh || !ch->dm_esch) return 0;
-        if (!(ch->dm_tab = cc_buf(ch->dm_esc_off + nt * 2 * sizeof(float), CC_DEV)) ||
-            !(ch->dm_ids = cc_buf((size_t)ch->NS * R8 * K * sizeof(int), CC_DOWN)) ||
-            !(ch->dm_w = cc_buf((size_t)ch->NS * R8 * K * sizeof(float), CC_DEV)) ||
-            !(ch->dm_hid = cc_buf(cc_moe_hid_floats((int)R8, K, c->hidden, c->moe_inter, E) * sizeof(float), CC_DEV)) ||
-            !(ch->dm_y = cc_buf(R8 * (size_t)c->hidden * sizeof(float), CC_DEV)) ||
-            !(ch->kvl = cc_buf((size_t)ch->NS * 2 * R8 * ch->kvo_max * sizeof(float), CC_DOWN))) {
-            fprintf(stderr, "[CUDA] inkling2 chain: no device memory for the routed experts' buffers; their host's step\n");
+        if (!(ch->dm_tab = cc_buf(ch->dm_esc_off + nt * 2 * sizeof(float), CC_DEV))) {
+            fprintf(stderr, "[CUDA] inkling2 chain: no device memory for the routed experts' table; their host's step\n");
             return 0;
         }
+        for (;;) {   /* a prompt chunk's buffers, a decode step's where the device refuses them */
+            if ((ch->dm_ids = cc_buf((size_t)ch->NS * R8 * K * sizeof(int), CC_DOWN)) &&
+                (ch->dm_w = cc_buf((size_t)ch->NS * R8 * K * sizeof(float), CC_DEV)) &&
+                (ch->dm_hid = cc_buf(cc_moe_hid_floats(R8, K, c->hidden, c->moe_inter, E) * sizeof(float), CC_DEV)) &&
+                (ch->dm_y = cc_buf((size_t)R8 * c->hidden * sizeof(float), CC_DEV)) &&
+                (ch->kvl = cc_buf((size_t)ch->NS * 2 * R8 * ch->kvo_max * sizeof(float), CC_DOWN))) break;
+            cc_free(ch->dm_ids); cc_free(ch->dm_w); cc_free(ch->dm_hid); cc_free(ch->dm_y); cc_free(ch->kvl);
+            ch->dm_ids = ch->dm_w = ch->dm_hid = ch->dm_y = ch->kvl = NULL;
+            if (R8 <= CC_MOE_FRAME_ROWS) {
+                fprintf(stderr, "[CUDA] inkling2 chain: no device memory for the routed experts' buffers; their host's step\n");
+                return 0;
+            }
+            R8 = CC_MOE_FRAME_ROWS;
+        }
+        ch->dm_rows = R8;
+        if (R8 > CC_MOE_FRAME_ROWS)
+            fprintf(stderr, "[CUDA] inkling2 chain: a prompt chunk's routed experts in the frame too, %d rows a chunk "
+                            "(COLI_CUDA_CHAIN_MOE_ROWS=0: a decode step's only)\n", R8);
         ch->dm_state = 1;
     }
+    if (rows > ch->dm_rows) return 0;   /* a chunk past the buffers (they fell back to a decode step's): the host's step */
     return ink2cc_dm_table(ch, m);
 }
 /* after the frame: a step whose experts ran there (layer i, state layer v), its K/V rows into the
@@ -857,10 +895,10 @@ static void ink2cc_kv_down_mx(Ink2CuChain *ch, Model *m, int v, int n, const flo
 }
 static void ink2cc_dmoe_done(Ink2CuChain *ch, Model *m, int i, int v, int n, int pb) {
     const int K = m->c.topk;
-    const size_t reg = (size_t)2 * CC_MOE_FRAME_ROWS * ch->kvo_max;
+    const size_t reg = (size_t)2 * ch->dm_rows * ch->kvo_max;
     if (ch->mx_rows) ink2cc_kv_down_mx(ch, m, v, n, (const float *)cc_ptr(ch->kvl) + (size_t)v * reg, reg / 2);
     else ink2cc_kv_down(ch, m, v, n, pb, (const float *)cc_ptr(ch->kvl) + (size_t)v * reg, reg / 2);
-    const int *ids = (const int *)cc_ptr(ch->dm_ids) + (size_t)v * CC_MOE_FRAME_ROWS * K;
+    const int *ids = (const int *)cc_ptr(ch->dm_ids) + (size_t)v * ch->dm_rows * K;
     m->ereq += (uint64_t)n * K; m->euse += (uint64_t)n * K;
     for (int j = 0; j < n * K; j++) {
         if (ids[j] < 0) continue;
@@ -959,7 +997,7 @@ static int ink2cc_seg1_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, in
     Cfg *c = &m->c; int D = c->hidden, E = c->n_experts, K = c->topk, blkn = c->res_block > 0 ? c->res_block : 1;
     Layer *l = &m->L[i];
     const int msg = lp && pass > 0;
-    const size_t reg = (size_t)2 * CC_MOE_FRAME_ROWS * ch->kvo_max;
+    const size_t reg = (size_t)2 * (ch->dm_rows > 0 ? ch->dm_rows : CC_MOE_FRAME_ROWS) * ch->kvo_max;
     int ok = (dl ? ink2cc_attn_post(ch, m, i, n, ch->kvl, (size_t)v * reg, reg / 2)
                  : ink2cc_attn_post(ch, m, i, n, ch->kvd, 0, (size_t)ch->rows * ch->kvo_max)) &&
              ink2cc_sconv(ch, ch->a, 0, n, D, 2, i, v, c);
@@ -980,7 +1018,7 @@ static int ink2cc_seg1_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, in
          ink2cc_norm(ch->hq, ch->prm, ch->o_post[i], ch->nq, n, D, c->eps) &&
          cc_matmul(ch->t_router[i], ch->nq, 0, ch->lg, 0, n);
     if (dl) {
-        const int ko = v * CC_MOE_FRAME_ROWS * K;
+        const int ko = v * ch->dm_rows * K;
         CcRoute rp = {n, E, K, 1, 0, E, (int)ch->o_rb[i], 1, ko, K, ko, K, 1, 1, 1, 1.f, c->route_scale * l->rgs, 0.f};
         CcMoe mp = {0};
         mp.S = n; mp.K = K; mp.D = D; mp.I = c->moe_inter; mp.fmt = ch->dm_fmt[i]; mp.gs = ch->dm_gs[i]; mp.act = 1; mp.parts = 3;
@@ -1418,7 +1456,7 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
     if (!ch || ch->failed) { ink2cc_sync_cs(m); return 0; }
     Cfg *c = &m->c; int D = c->hidden, L = c->n_layers, E = c->n_experts, K = c->topk, blkn = c->res_block > 0 ? c->res_block : 1;
     int mirror_ok = mx || ink2cc_mirror(ch, m);
-    int CH = mirror_ok ? ink2cc_chunk_rows(ch, m) : 1, rows = S < CH ? S : CH;
+    int CH = mirror_ok ? ink2cc_chunk_rows() : 1, rows = S < CH ? S : CH;
     if (!mirror_ok || (!mx && pos_base + S > m->max_t) || !ink2cc_scratch(ch, m, rows) ||
         (want_x && !cc_reserve(&ch->xd, (size_t)rows * D * sizeof(float), CC_DOWN))) {
         fprintf(stderr, "[CUDA] inkling2 chain: device memory for %d rows refused; per-matrix path\n", rows);

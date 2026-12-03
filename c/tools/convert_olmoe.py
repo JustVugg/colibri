@@ -17,7 +17,7 @@ Usage:
   python tools/convert_olmoe.py --model ./OLMoE-1B-7B-0125-Instruct --out ./olmoe_i4
 """
 
-import argparse, json, math, os, struct, sys
+import argparse, sys
 from pathlib import Path
 
 sys.exit(

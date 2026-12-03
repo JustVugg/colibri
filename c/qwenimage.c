@@ -54,9 +54,9 @@
 #include "qwen38_nfc.h"
 #include "qi_gemm.h"
 #ifdef COLI_METAL
-#include "qwen36_gpu.h"  /* shared row-INT8 Metal matrix kernel */
+#include "qwen36_gpu.h"  /* shared Metal projection kernels */
 static int g_metal_ready;
-static unsigned long long g_metal_calls;
+static unsigned long long g_metal_calls, g_metal_gg_calls;
 static q36_tensor *g_metal_input, *g_metal_output;
 #endif
 #include "serve_poll.h"
@@ -72,6 +72,10 @@ static q36_tensor *g_metal_input, *g_metal_output;
  * tokens of a product in one call. One command buffer: main thread only. */
 #include "backend_vulkan.h"
 static int g_vk_ready, g_vk_tried;
+#endif
+#ifdef COLI_CUDA
+/* CUDA=1: the DiT's every block a step on the card (qwenimage_cuchain.h; COLI_CUDA=0 keeps the CPU's) */
+#include "backend_cuda.h"
 #endif
 
 static double now_s(void) { return compat_now_s(); }
@@ -160,6 +164,8 @@ typedef struct {
     int gpu;        /* may run on the GPU (COLI_VULKAN): the DiT's matrices */
     void *vk;       /* its device copy, made on first use */
     int vk_off;     /* the upload failed: this one stays on the CPU */
+    void *cu;       /* its CUDA copy (qwenimage_cuchain.h), made when the chain starts or at its first product there */
+    int cu_off;     /* the card refused it, or the backend does not take its type: the CPU's */
 #ifdef COLI_METAL
     q36_tensor *metal_weight, *metal_scale;
 #endif
@@ -300,9 +306,17 @@ static void lin_load_storage(shards *S, const char *name, int N, int K, int bits
                     name, gt, gt < GQ_TYPE_MAX ? gq_type_name(gt) : "?", N, K);
             exit(1);
         }
-        uint8_t *raw = xmalloc((size_t)t->nbytes);
-        st_read_raw_cap(S, name, raw, t->nbytes, 1);
         if (bits == 8 && g_native && qi_gg_keep(gt, K)) {
+            memset(out, 0, sizeof *out);
+            uint8_t *raw = NULL;
+#ifdef COLI_METAL
+            if (device && g_metal_ready && q36_gq_row_bytes(gt, K) == (uint64_t)rb) {
+                out->metal_weight = q36_tensor_new((size_t)t->nbytes);
+                if (out->metal_weight) raw = q36_tensor_data(out->metal_weight);
+            }
+#endif
+            if (!raw) raw = out->own = xmalloc((size_t)t->nbytes);
+            st_read_raw_cap(S, name, raw, t->nbytes, 1);
             /* the file's rows, and the int8 scale of each decoded row (qi_quantize_i8's) */
             float *sc = fmalloc(N), *row = fmalloc(K);
             for (int n = 0; n < N; n++) {
@@ -312,14 +326,15 @@ static void lin_load_storage(shards *S, const char *name, int N, int K, int bits
                 sc[n] = am > 1e-12f ? am / 127.f : 1.f;
             }
             free(row);
-            memset(out, 0, sizeof *out);
             out->m.N = N; out->m.K = K; out->m.fmt = QI_GG;
             out->gg = (QiGG){ raw, rb, gt, qi_gg_decode };
-            out->m.w = &out->gg; out->own = raw; out->m.sc = out->own_sc = sc;
+            out->m.w = &out->gg; out->m.sc = out->own_sc = sc;
             #pragma omp atomic
             g_lin_gg++;
             return;
         }
+        uint8_t *raw = xmalloc((size_t)t->nbytes);
+        st_read_raw_cap(S, name, raw, t->nbytes, 1);
         float *tmp = fmalloc((size_t)N * K);
         for (int n = 0; n < N; n++) qi_gg_decode(gt, raw + (int64_t)n * rb, tmp + (int64_t)n * K, K);
         free(raw);
@@ -365,6 +380,9 @@ static void lin_free(Lin *l){
 #endif
 #ifdef COLI_VULKAN
     if (l->vk) coli_vk_tensor_free((ColiVkTensor *)l->vk);
+#endif
+#ifdef COLI_CUDA
+    if (l->cu) coli_cuda_tensor_free((ColiCudaTensor *)l->cu);
 #endif
     free(l->own); free(l->own_sc); memset(l, 0, sizeof *l);
 }
@@ -429,14 +447,17 @@ static int qi_metal_linear(float *y, const float *x, int M, const Lin *l){
     size_t ybytes = (size_t)M * l->m.N * sizeof(float);
     if (!qi_metal_reserve(&g_metal_input, xbytes) || !qi_metal_reserve(&g_metal_output, ybytes)) return 0;
     memcpy(q36_tensor_data(g_metal_input), x, xbytes);
-    if (!q36_dot_i8(g_metal_output, g_metal_input, l->metal_weight, l->metal_scale, M, l->m.K, l->m.N) ||
-        !q36_gpu_sync()) {
+    int packed = l->m.fmt == QI_GG;
+    int ok = packed ? q36_dot_gq(g_metal_output, g_metal_input, l->metal_weight, l->gg.gt, 1.f, M, l->m.K, l->m.N)
+                    : q36_dot_i8(g_metal_output, g_metal_input, l->metal_weight, l->metal_scale, M, l->m.K, l->m.N);
+    if (!ok || !q36_gpu_sync()) {
         fprintf(stderr, "[Metal] qwenimage: projection dispatch failed; using CPU for later projections\n");
         g_metal_ready = 0;
         return 0;
     }
     memcpy(y, q36_tensor_data(g_metal_output), ybytes);
     g_metal_calls++;
+    if (packed) g_metal_gg_calls++;
     return 1;
 }
 
@@ -447,8 +468,14 @@ static void qi_metal_cleanup(void){
 }
 #endif
 
+#ifdef COLI_CUDA
+static int qcc_linear(float *y, const float *x, int M, const Lin *l);   /* qwenimage_cuchain.h: a product on the CUDA card */
+#endif
 static inline void linear(float *y, const float *x, int M, const Lin *l){
     double t0 = g_prof ? now_s() : 0;
+#ifdef COLI_CUDA
+    if (qcc_linear(y, x, M, l)) { if (g_prof) g_t_lin += now_s() - t0; return; }
+#endif
     if (!qi_vk_linear(y, x, M, l)
 #ifdef COLI_METAL
         && !qi_metal_linear(y, x, M, l)
@@ -823,6 +850,9 @@ static void dit_config(Dit *d, const char *model){
 #ifdef COLI_VULKAN
 static void qic_plan(Dit *d);   /* qwenimage_chain.h: the blocks the device keeps */
 #endif
+#ifdef COLI_CUDA
+static void qcc_plan(Dit *d);   /* qwenimage_cuchain.h: the CUDA chain, its weights up */
+#endif
 static void dit_load(Dit *d, const char *model){
     if (d->loaded) return;
     char dir[2048]; qi_part(model, "transformer", dir, sizeof dir);
@@ -871,6 +901,9 @@ static void dit_load(Dit *d, const char *model){
     fprintf(stderr, "[qwenimage] transformer: %d blocks, %.2f GB resident (%s), %.1f s\n",
             d->layers, (bytes + lin_bytes(&d->mod) + lin_bytes(&d->txt1) + lin_bytes(&d->txt2)) / 1e9,
             qi_storage(g_bits), now_s() - t0);
+#ifdef COLI_CUDA
+    qcc_plan(d);   /* the CUDA chain first: a build with Vulkan too then keeps its device for the rest */
+#endif
 #ifdef COLI_VULKAN
     /* after the DiT's weights, once: a missing device costs one line */
     if (!g_vk_tried) {
@@ -1084,6 +1117,12 @@ static void dit_step_free(DitStep *s){
     free(s->kbuf); free(s->vbuf); free(s->cs); free(s->sn); free(s->x); scratch_free(&s->w);
 }
 
+#ifdef COLI_CUDA
+#include "qwenimage_cuchain.h"   /* a CUDA build: every block of a step on the CUDA device */
+#ifdef QI_HAVE_VAE
+#include "qwenimage_vae_cu.h"    /* and the VAE decoder after it */
+#endif
+#endif
 #ifdef COLI_VULKAN
 #include "qwenimage_chain.h"   /* COLI_VK_CHAIN: every block of a step on the device */
 #ifdef QI_HAVE_VAE
@@ -1094,6 +1133,9 @@ static void dit_step_free(DitStep *s){
 /* The VAE decode: on the device when the transformer's chain runs, else (or when the
  * device's decode fails) the CPU's. */
 static int qi_vae_decode(QiVae *v, const float *z, int h, int w, uint8_t *rgba, float *out_f){
+#ifdef COLI_CUDA
+    if (g_qcc.on && !g_qcc.failed && qcv_decode(v, z, h, w, rgba, out_f) == 0) return 0;
+#endif
 #ifdef COLI_VULKAN
     if (g_qic_on > 0 && !g_qic.failed && !g_qic.streamed && qvv_decode(v, z, h, w, rgba, out_f) == 0) return 0;
 #endif
@@ -1101,6 +1143,9 @@ static int qi_vae_decode(QiVae *v, const float *z, int h, int w, uint8_t *rgba, 
 }
 #endif
 static void dit_forward(Dit *d, const Prefix *p, DitStep *s, const float *lat, float t, float *out){
+#ifdef COLI_CUDA
+    if (qcc_forward(d, p, s, lat, t, out)) return;
+#endif
 #ifdef COLI_VULKAN
     if (qic_forward(d, p, s, lat, t, out)) return;
 #endif
@@ -2057,9 +2102,15 @@ static int run_oracle(Engine *e, const char *refdir){
 /* Once, at the end: how many products the GPU actually took, so a run that
  * asked for Vulkan and quietly stayed on the CPU says so. */
 static void qi_gpu_report(void){
+#ifdef COLI_CUDA
+    qcc_report();
+#ifdef QI_HAVE_VAE
+    if (g_qcv.decodes) fprintf(stderr, "[CUDA] qwenimage vae: %llu decodes on the device\n", g_qcv.decodes);
+#endif
+#endif
 #ifdef COLI_METAL
     if (g_metal_ready || g_metal_calls)
-        fprintf(stderr, "[Metal] qwenimage: %llu DiT projections on the GPU\n", g_metal_calls);
+        fprintf(stderr, "[Metal] qwenimage: %llu DiT projections on the GPU (%llu from GGUF blocks)\n", g_metal_calls, g_metal_gg_calls);
 #endif
 #ifdef COLI_VULKAN
     if (g_vk_ready) fprintf(stderr, "[VK] qwenimage: %llu matmuls on the GPU\n", coli_vk_matmul_calls());
@@ -2080,10 +2131,11 @@ static void usage(void){
         "       COLI_IMG_NATIVE=0  a GGUF's block types (Q2_K..Q6_K, IQ*) as int8 rows too (default: the file's blocks)\n"
         "       COLI_IMG_TE=resident|stage  keep the text encoder loaded between prompts (serve default: resident)\n"
         "       COLI_IMG_LOAD_THREADS=n  layers loaded at once (default 4)\n"
-        "       COLI_IMG_METAL=1 (a METAL=1 build): DiT projections with int8 rows and f32 activations on Apple GPUs\n"
+        "       COLI_IMG_METAL=1 (a METAL=1 build): DiT projections with int8 rows or native GGUF blocks and f32 activations on Apple GPUs\n"
         "       COLI_VK_QI_RESIDENT=n  transformer blocks kept on the GPU (default: what its free memory holds)\n"
         "       COLI_VULKAN=1 (a VK=1 build): the transformer on the GPU; COLI_VK_CHAIN=0 keeps each step's blocks\n"
-        "                    off the device chain (the matrices one by one)\n");
+        "                    off the device chain (the matrices one by one)\n"
+        "       a CUDA=1 build: every block of a step on the CUDA device; COLI_CUDA=0 or COLI_CUDA_CHAIN=0 keeps the CPU's\n");
 }
 
 int main(int argc, char **argv){
@@ -2138,7 +2190,7 @@ int main(int argc, char **argv){
             atexit(qi_metal_cleanup);
             fprintf(stderr, "[Metal] qwenimage: DiT projections on %s\n", q36_gpu_device_name());
         } else {
-            fprintf(stderr, "[Metal] qwenimage: Metal projections need int8 row weights, f32 activations and a usable GPU\n");
+            fprintf(stderr, "[Metal] qwenimage: Metal projections need COLI_IMG_BITS=8, f32 activations and a usable GPU\n");
         }
 #else
         fprintf(stderr, "[qwenimage] COLI_IMG_METAL needs a METAL=1 build\n");
