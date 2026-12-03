@@ -34,6 +34,7 @@ def main():
              "-c", "backend_metal.mm", "-o", obj], env=env, timeout=120)
         for name in ("test_qwen36_fallback_owner_observe",
                      "test_qwen36_registered_fallback_owner",
+                     "test_qwen36_iq2_dispatch_fallback",
                      "test_qwen36_expert_zc_fallback"):
             exe = Path(tmp) / name
             run(["clang", "-O1", "-Wno-deprecated-declarations", "-DCOLI_METAL",

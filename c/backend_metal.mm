@@ -1075,6 +1075,16 @@ static bool g_test_hook_armed, g_test_hook_paused, g_test_hook_retired, g_test_h
 #ifdef COLI_METAL_LIFETIME_TEST
 static void *g_test_drain_base;
 static size_t g_test_drain_leases;
+static bool g_test_fail_iq2_dispatch;
+static int g_test_iq2_dispatch_failures;
+extern "C" void coli_metal_test_fail_next_iq2_dispatch(void) {
+  std::lock_guard<std::mutex> lk(g_test_hook_mtx);
+  g_test_fail_iq2_dispatch=true; g_test_iq2_dispatch_failures=0;
+}
+extern "C" int coli_metal_test_iq2_dispatch_failures(void) {
+  std::lock_guard<std::mutex> lk(g_test_hook_mtx);
+  return g_test_iq2_dispatch_failures;
+}
 extern "C" void coli_metal_test_watch_drain(void *base) {
   std::lock_guard<std::mutex> lk(g_test_hook_mtx);
   g_test_drain_base=base; g_test_drain_leases=0;
@@ -2494,6 +2504,15 @@ extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
   size_t woff=0;
   if (wb) {
     woff=(size_t)(wa-(uint64_t)[wb gpuAddress]);
+#ifdef COLI_METAL_LIFETIME_TEST
+    {
+      std::lock_guard<std::mutex> lk(g_test_hook_mtx);
+      if (g_test_fail_iq2_dispatch) {
+        g_test_fail_iq2_dispatch=false; ++g_test_iq2_dispatch_failures;
+        return 0;
+      }
+    }
+#endif
     test_pause_before_commit();
   } else {
     if (!tp) return 0;

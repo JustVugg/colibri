@@ -140,6 +140,9 @@ void coli_metal_owner_release(ColiMetalOwnerHold *hold);
  * enable them. `wait_paused` uses a bounded condition wait (milliseconds). */
 void coli_metal_test_pause_before_commit(int enable);
 #ifdef COLI_METAL_LIFETIME_TEST
+/* Fail one registered IQ2 GEMV after resolving its slab; returns consumed count. */
+void coli_metal_test_fail_next_iq2_dispatch(void);
+int coli_metal_test_iq2_dispatch_failures(void);
 void coli_metal_test_watch_drain(void *base);
 int coli_metal_test_wait_drain_leases(unsigned timeout_ms);
 #endif

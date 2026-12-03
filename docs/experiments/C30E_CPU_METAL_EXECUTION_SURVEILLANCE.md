@@ -1,6 +1,6 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Resume anchor (2026-12-03; base checkpoint `9fafc72b`):** E0 is approved
+**Resume anchor (2026-12-03; base checkpoint `4e0736f7`):** E0 is approved
 static evidence. **E1 remains unqualified**; E2 and C31 have not begun.
 The latest target applicability and mandatory exit obligations are in the
 assessment below (§7, target applicability). First resolve and independently
@@ -1541,6 +1541,67 @@ finding requiring a change to the applicability classes or deferrals.
   its timeouts terminate the immediate child only, not necessarily all compiler
   descendants. These limitations are explicit in the runner; this review is
   not approval of the E1 ownership gate.
+
+#### Target production ownership decision and acceptance matrix
+
+The user has explicitly decided that concurrent model destruction during
+active inference is **not** a required capability of target Qwen CLI/serve.
+Do not infer the same contract for unrelated public adapters. The production
+CLI/serve model is static and process-owned; the target GGUF expert shard
+views are process-global. `gguf_zc_init` unmaps only a partially staged shard
+when initialization fails, before it reports success; the production source
+has no other `g_zc_map` unmap or `coli_metal_shutdown` call. These observations
+are source-backed, not a substitute for an in-flight execution test. Normal
+serve handles requests before reading the next request or EOF; abnormal process
+termination is not a graceful backend-drain guarantee. Detached worker and mux
+paths require their own applicable analysis. No use-after-close permission is
+implied.
+
+| Target obligation | Specific acceptance evidence / criterion | Status |
+|---|---|---|
+| Production mapping lifetime and no concurrent model destruction | Verify actual CLI/serve ownership, mapping initialization/failure unwind, worker and serve/mux teardown; exercise mapped expert fallback during the process-owned lifetime, and independently review the absence of an early release path. | Open: worker/mux analysis and review |
+| Registration transaction and failure | Synthetic mapped expert: force conflicting registration; no newly published owner; prior registration remains; mapped CPU fallback equals same-kernel copied input. Separately recognize the fixture does not identify the precise staging failure. | Focused test passed and independently reviewed; limited scope |
+| Registered CPU fallback owner | Registered QW CPU fallback reaches lease drain with nonzero count; reader finishes before free. Also test an eligible, attempted registered GPU dispatch that fails and falls back correctly. | Both focused cases passed; failure fixture independently reviewed, pre-submit injection only |
+| Registered GPU work lifetime | Existing deterministic acquire/retire/complete and shutdown/reinit fixtures must pass against the source-linked candidate and receive applicable independent review. | Historical focused evidence only; current-candidate rerun/review open |
+| Async/fault/abandonment | Reuse existing backend terminal and shutdown fixtures where the target uses those APIs; record applicability and exact test outcome, without claiming non-target API paths are target GPU execution. | Applicability and current-candidate result open |
+| Shutdown and owner exclusion | Demonstrate actual production shutdown ordering and either drain or process-owned lifetime, including admitted work and mapping protection. Test backend shutdown/refusal interleavings on applicable paths. | Open |
+
+Every open row is a blocker to an ownership-gate pass. This finite matrix does
+not waive target numerical/model-state gates or authorize full-model execution.
+Target `qwen36.c` calls the synchronous IQ2 GEMV and multi APIs and has no
+`coli_metal_moe_block_begin` or abandonment call; generic asynchronous MoE
+terminal behavior is not itself target execution evidence. Backend teardown
+and shared admission still need relevant tests. `serve_mux` observes EOF,
+stops admitting new input and continues active rows until none remain before
+return; the detached PILOT worker retains the static model and process-owned
+mappings until process exit. This is source analysis, not a claim that
+forced termination gracefully drains commands or that a standalone concurrent
+backend shutdown is a supported serving lifecycle.
+
+The controlled `test_qwen36_iq2_dispatch_fallback.c` first positively
+completes a real registered Metal GEMV, then injects a one-shot backend
+failure after slab resolution and **before submission**, calls actual
+`matmul_d`, checks byte-identical CPU fallback output, and observes the
+owner lease at unregister's drain while fallback is paused. A fresh read-only
+review found no blocking fixture or hook issue; it does not establish a
+command-buffer fault or post-submission failure. The four-fixture owner runner
+passed after the edits settled. Its earlier failed build while the test hook
+was being edited was an invalid interleaved build, not a regression result.
+The mapped-expert fixture also now decodes expert 0 and evicts it for expert 1
+before its copied-weight comparison; unmap remains sequential.
+
+Separately, the source-linked `C30E_LIFECYCLE_ONLY` IQ2 fixture passed under a
+90-second watchdog, including registration lifetime, IQ2 shutdown/reinit,
+copied tensor teardown, admission stress, async abandon/fault, MoE and spinner
+shutdown. This is focused backend evidence, not full target execution. Built
+with clang `-O1 -DC30E_LIFECYCLE_ONLY -DCOLI_METAL_LIFETIME_TEST`, libomp,
+and the separately compiled Objective-C++ `-O1` test backend. SHA-256:
+backend source `35e588127202a098a3c006ba5b803471de10bac1fc73d9ced528241cac69fb94`,
+header `2e725f275a38fdda843b319d3d2e20d0267385f5a31b66c022a1912d45a1ca6e`,
+lifecycle source `2e7c88b45bc1b31037e2e36af04e34d8f9600c3ef3b894e8170b95341b05af7b`,
+backend object `ffffe03fd660901c8758f45bb47ef6d31dbbef6249eb1987ac814e43abf43390`,
+binary `31d649470cff71e6f87387801880b4034879bd0005d5b0157bb77011ce0cc887`.
+Current-candidate applicability and ownership-gate review remain pending.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

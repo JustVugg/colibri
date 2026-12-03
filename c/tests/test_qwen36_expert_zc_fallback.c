@@ -66,6 +66,11 @@ int main(void) {
 
     float x[D], got[D]={0}, g[D], u[D], ref[D];
     for (int i=0;i<D;i++) x[i]=(float)((i%17)-8)/16.f;
+    /* A cache eviction must not release the process-owned shard mapping. */
+    float first[D]={0};
+    int first_id=0; float first_weight=1.f;
+    assert(!moe_gq_decode(&m,0,x,first,&first_id,&first_weight));
+    assert(slot.eid==0 && slot.zcg==base && !slot.gqe && !slot.busy);
     int id=1; float weight=1.f;
     unsigned long long calls_before=g_q36_iq2_fb_reason[Q36_IQ2_FB_CALLS];
     unsigned long long unreg_before=g_q36_iq2_fb_reason[Q36_IQ2_FB_UNREG];
