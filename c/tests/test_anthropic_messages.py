@@ -498,6 +498,22 @@ class MessagesHTTPTest(unittest.TestCase):
             {"type": "text", "text": "answer"},
         ])
 
+    def test_default_thinking_matches_chat_completions(self):
+        # a request that leaves thinking to the server gets the prompt
+        # /v1/chat/completions renders for the same messages
+        for arch, flavor, env in (("glm53", "glm53_full", {}), ("qwen36", "muse", {}),
+                                  ("qwen36", "qwen38", {}), ("mimo", None, {}),
+                                  ("glm", None, {}), ("glm", None, {"COLI_THINK": "1"})):
+            with self.subTest(arch=arch, flavor=flavor, env=env), \
+                    patch("openai_server.ARCH", arch), patch("openai_server.CHAT_FLAVOR", flavor), \
+                    patch.dict(os.environ, env):
+                self.post(self.base_body(), path="/v1/chat/completions").close()
+                self.post(self.base_body()).close()
+                self.post(self.base_body(**self.ADAPTIVE)).close()
+                chat, messages, adaptive = self.engine.prompts[-3:]
+                self.assertEqual(messages, chat)
+                self.assertEqual(adaptive, chat)
+
     def test_unknown_thinking_type_is_refused(self):
         for thinking in ({}, {"type": "on"}, {"type": None}):
             with self.subTest(thinking=thinking):
@@ -632,8 +648,10 @@ class MessagesHTTPTest(unittest.TestCase):
                     extra = {"thinking": thinking} if thinking else {}
                     with self.post(self.base_body(**extra)) as response:
                         content = json.load(response)["content"]
+                    # Muse Spark thinks unless told not to, as on /v1/chat/completions
+                    thinks = bool(thinking) or flavor == "muse"
                     self.assertEqual(content, ([{"type": "thinking", "thinking": "plan it",
-                                                 "signature": "colibri-local"}] if thinking else [])
+                                                 "signature": "colibri-local"}] if thinks else [])
                                      + [{"type": "text", "text": "The answer."}])
 
     def test_streamed_reasoning_a_model_opens_itself_is_split_off(self):
@@ -646,10 +664,11 @@ class MessagesHTTPTest(unittest.TestCase):
                     with self.post(self.base_body(stream=True, **extra)) as response:
                         payloads = [payload for _name, payload in self.events(response.read().decode())]
                     deltas = [p["delta"] for p in payloads if p["type"] == "content_block_delta"]
+                    thinks = bool(thinking) or flavor == "muse"
                     self.assertEqual("".join(d.get("thinking", "") for d in deltas),
-                                     "plan it" if thinking else "")
+                                     "plan it" if thinks else "")
                     self.assertEqual("".join(d.get("text", "") for d in deltas), "The answer.")
-                    self.assert_blocks_in_order(payloads, ["thinking", "text"] if thinking else ["text"])
+                    self.assert_blocks_in_order(payloads, ["thinking", "text"] if thinks else ["text"])
 
     def test_streamed_thinking_block_closes_when_there_is_no_reasoning(self):
         # an answer with no reasoning, and one that continues an assistant turn
