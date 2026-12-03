@@ -22,6 +22,37 @@ static void test_standalone_kv_refusal(void) {
     assert(!memcmp(&before,&state,sizeof state));
 }
 
+#ifdef COLI_METAL_LIFETIME_TEST
+static void *read_device_memory(void *arg) {
+    size_t *total=arg;
+    assert(coli_metal_mem_info(NULL,total));
+    return NULL;
+}
+
+static void *shutdown_backend(void *unused) {
+    coli_metal_shutdown();
+    return NULL;
+}
+
+static void test_query_shutdown(void) {
+    size_t total=0, refused=73;
+    pthread_t reader, closer;
+    coli_metal_test_pause_before_commit(1);
+    assert(!pthread_create(&reader,NULL,read_device_memory,&total));
+    assert(coli_metal_test_wait_paused(5000));
+    assert(!pthread_create(&closer,NULL,shutdown_backend,NULL));
+    assert(coli_metal_test_wait_registry_closed(5000));
+    assert(!coli_metal_available() && !coli_metal_max_buffer_length());
+    assert(coli_metal_affine_capability()==COLI_METAL_AFFINE_CAP_NOT_INITIALIZED);
+    assert(!coli_metal_mem_info(NULL,&refused) && refused==73);
+    coli_metal_test_resume_before_commit();
+    assert(!pthread_join(reader,NULL) && total>0);
+    assert(!pthread_join(closer,NULL));
+    assert(coli_metal_init() && coli_metal_available() && coli_metal_max_buffer_length()>0);
+    puts("admitted memory query survives close; new queries refuse until reinit: ok");
+}
+#endif
+
 int main(void) {
     const size_t page=16384;
     FILE *file=tmpfile();
@@ -65,6 +96,9 @@ int main(void) {
     coli_metal_unregister(base+page);
     compat_unmap_readonly(&g_zc_map[0]);
     fclose(file);
+#ifdef COLI_METAL_LIFETIME_TEST
+    test_query_shutdown();
+#endif
     coli_metal_shutdown();
     test_standalone_kv_refusal();
     puts("standalone KV refusal preserves inputs and cache: ok (open and closed)");

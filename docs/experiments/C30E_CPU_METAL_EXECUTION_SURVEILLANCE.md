@@ -857,7 +857,8 @@ Rows marked `partial` are implemented but not yet independently qualified.
 | 1 | `init` / `shutdown` / `available` | registry open flag | device+queue+pipelines | lifecycle mutex; close then drain | sync | shutdown/reinit regression | partial |
 | 2 | `register_ranges` / `register_checked` / `register` | stages complete batch; publishes only after every range validates and wraps | caller owns mapping; active exact duplicate remains idempotent | lifecycle+registry mutex; refuses when closed | sync | `test_qwen36_metal_owner.c`: second shard fails during map; second interval overlaps a prior registration; verifies zero partial registrations, prior survives, retry publishes both | partial-registration cleanup tested |
 | 3 | `unregister` | retires tombstone, drains leases | caller may free only after drain | registry lock linearizes retirement | sync | two-joiner unregister fixture | done |
-| 4 | `max_buffer_length` / `stats` / `mem_info` | none | device read | none needed (read-only) | sync | n/a (pure query) | done |
+| 4 | `max_buffer_length` / `mem_info` / device and affine availability | none | device/pipeline read while admitted | guarded | sync | `query-close` paused admitted `mem_info` before device read; observed closure and new-query refusals; resumed valid memory read, joined shutdown, reopened | tested for this interleaving |
+| 4a | `stats` | none | live tensor and slot accounting | synchronization with publication/destruction required | sync snapshot | concurrent accounting test outstanding | open |
 | 5 | `tensor_free` / `tensor_bytes` | wrap cache | tensor buffer | none (wait idle) | sync | copied-weight shutdown fixture | open |
 | 6 | `slot_register` / `slot_unregister` | slot buffer registry | slot host mapping | guarded | sync | slot lifecycle fixture (L3) | done |
 | 7 | `iq2_xxs_gemv(_profile)` | one weight slab lease | registered mapping through completion | guarded | sync + host consume | registration lifetime + numeric fixture | done |
@@ -915,6 +916,10 @@ E1 diagnostic `c/.c30e-build/kv-refusal` exited 0 under a 45-second
 process timeout. For a two-row operation at row one, the test separately
 checked refusal and byte identity of both caches (including surrounding rows),
 raw inputs and normalization weights after each call, before and after shutdown.
+
+The follow-up isolated `c/.c30e-build/query-close` build defined
+`COLI_METAL_LIFETIME_TEST` in both backend and owner fixture. It exited 0
+within 45 seconds, including row 4 and the KV and partial-registration checks.
 
 #### Lifecycle checkpoint `L1` — backend-wide admission and async handle (2026-12-03)
 

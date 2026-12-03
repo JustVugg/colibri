@@ -1369,7 +1369,8 @@ extern "C" int coli_metal_init(void) {
 }
 
 extern "C" size_t coli_metal_max_buffer_length(void) {
-  return g_dev ? (size_t)[g_dev maxBufferLength] : 0;
+  BackendCallGuard call;
+  return call.active ? (size_t)[g_dev maxBufferLength] : 0;
 }
 
 static bool stage_registration(void *base, size_t len, std::vector<Slab> &pending) {
@@ -1591,21 +1592,33 @@ extern "C" void coli_metal_shutdown(void) {
   g_affine_q4=nil; g_affine_q8=nil; g_affine_width_ok=0;
   g_queue=nil; g_dev=nil; g_tensor_count=g_tensor_bytes=0;
 }
-extern "C" int  coli_metal_available(void) { return g_dev != nil; }
-extern "C" ColiMetalAffineCapability coli_metal_affine_capability(void) {
-  if (!g_dev) return COLI_METAL_AFFINE_CAP_NOT_INITIALIZED;
+extern "C" int coli_metal_available(void) {
+  BackendCallGuard call;
+  return call.active;
+}
+// Read only while admitted. Dispatch already owns admission and may finish
+// even after shutdown has closed the door to new callers.
+static ColiMetalAffineCapability admitted_affine_capability(void) {
   if (!g_affine_q4 || !g_affine_q8)
     return COLI_METAL_AFFINE_CAP_PIPELINE_UNAVAILABLE;
   if (!g_affine_width_ok)
     return COLI_METAL_AFFINE_CAP_SIMD_WIDTH_UNSUPPORTED;
   return COLI_METAL_AFFINE_CAP_READY;
 }
+extern "C" ColiMetalAffineCapability coli_metal_affine_capability(void) {
+  BackendCallGuard call;
+  return call.active ? admitted_affine_capability() : COLI_METAL_AFFINE_CAP_NOT_INITIALIZED;
+}
 extern "C" int  coli_metal_affine_available(void) {
   return coli_metal_affine_capability() == COLI_METAL_AFFINE_CAP_READY;
 }
 extern "C" void coli_metal_stats(size_t *c, size_t *b) { if(c)*c=g_tensor_count; if(b)*b=g_tensor_bytes; }
 extern "C" int  coli_metal_mem_info(size_t *used, size_t *total) {
-  if (!g_dev) return 0;
+  BackendCallGuard call;
+  if (!call.active) return 0;
+#ifdef COLI_METAL_LIFETIME_TEST
+  test_pause_before_commit(); // fixture pauses after admission, before device reads
+#endif
   if (used) *used = (size_t)[g_dev currentAllocatedSize];
   if (total) *total = (size_t)[g_dev recommendedMaxWorkingSetSize];
   return 1;
@@ -1721,7 +1734,7 @@ extern "C" int coli_metal_matmul_affine(ColiMetalTensor **tp,
                                          const ColiAffineQuantizedView *view) {
   BackendCallGuard call;
   if (!call.active) return 0;
-  if (!tp || !y || !x || !coli_metal_affine_available() ||
+  if (!tp || !y || !x || admitted_affine_capability()!=COLI_METAL_AFFINE_CAP_READY ||
       !coli_metal_affine_dispatch_supported(view,batch))
     return 0;
   @autoreleasepool {
@@ -1816,7 +1829,7 @@ extern "C" int coli_metal_matmul_affine_slot(ColiMetalSlotBuffer *slot,
                                              const ColiAffineQuantizedView *view) {
   BackendCallGuard call;
   if (!call.active) return 0;
-  if (!slot || !slot->buf || !y || !x || !coli_metal_affine_available() ||
+  if (!slot || !slot->buf || !y || !x || admitted_affine_capability()!=COLI_METAL_AFFINE_CAP_READY ||
       !coli_metal_affine_dispatch_supported(view,batch))
     return 0;
   @autoreleasepool {
