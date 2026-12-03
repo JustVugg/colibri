@@ -858,7 +858,7 @@ Rows marked `partial` are implemented but not yet independently qualified.
 | 19 | `matmul_affine_slot` | slot buffer (refill-safe) | slot mapping through dispatch | guarded | sync + host consume | admission fixture (L3); slot lifecycle (L3) | done |
 | 20 | `rmsnorm` / `add` / `silu_mul(_clamped)` | none (managed copies) | caller host arrays copied before return | guarded | sync + host consume | backend-wide admission fixture (L1,L3) | done |
 | 21 | `rtop8` | none (host arrays) | caller host arrays | guarded | sync + host consume | backend-wide admission fixture (L1,L3) | done |
-| 22 | `kv_write` / `kv_clear` | none (managed copies) | host KV arrays copied before return | guarded | sync + host consume | backend-wide admission fixture (L3) | done |
+| 22 | `kv_write` / `kv_clear` | `wrap()` may borrow or copy | destination range must cover the addressed rows; copied output must reach host | guarded | sync required | L3 only tests closed admission. Open-device dispatch has invalid buffer bindings (below). | blocked |
 | 23 | `kda_state` / `kda_conv_silu` / `kda_l2_norm` / `kda_fused_token` | wrap cache for persistent state | persistent state buffers | guarded | sync + host consume | backend-wide admission fixture (L3) | done |
 | 24 | `train_tmul` / `train_lora_fwd` / `train_lora_bwd` | none (managed copies) | caller arrays copied before return | guarded | sync + host consume | backend-wide admission fixture (L3) | done |
 | 25 | `spin_start` / `spin_stop` | own queue/buffer | own detached thread | bounded join in shutdown | async keep-alive | spin stop/shutdown fixture (L4) | done |
@@ -881,6 +881,19 @@ marked `done` only when its test passes and its evidence is recorded below.
 `partial` rows have code but no independent test. E1 cannot be claimed until
 every `open`/`partial` row is closed and the full numerical/model-state
 qualification (below) passes.
+
+**Row 22 scope decision.** The standalone public KV writers cannot currently
+be used for an in-flight lifetime fixture. In `backend_metal.mm`, `cpy` binds
+a four-byte scalar at index 3 where `a_copy` writes a destination buffer, and
+leaves indices 4 and 5 unbound. `kv_clear` binds four integers at index 2
+instead of the separate kernel arguments 2–5, and offsets the destination by
+`from` inside a wrapper sized for only `to-from` rows. The kernel itself adds
+`from` again. Neither path publishes copied output back to the host. This is
+source evidence; the unsafe launches were not run. `kimi_k3.c` explicitly
+keeps these writes/clears on CPU. Supporting the advertised operations
+requires a standalone KV kernel/encoder correctness repair outside the
+IQ2 D1–D4 capability work; refusing them on an open device instead changes
+their advertised availability. No decision or waiver is assumed here.
 
 #### Lifecycle checkpoint `L1` — backend-wide admission and async handle (2026-12-03)
 
