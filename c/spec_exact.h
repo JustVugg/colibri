@@ -135,6 +135,56 @@ static inline double spec_exact_keep_point(const float *p, int V, const SpecQ *q
     return (q->n > 0 && q->id[0] >= 0 && q->id[0] < V) ? (double)p[q->id[0]] : 0.0;
 }
 
+/* The same three on a sparse p (Q36_GPU_SAMPLE): the n nonzero entries of the dense p, id_asc[k]
+ * ascending with p[k] its value. Every step is the dense one's on the listed ids: the ids left out
+ * hold 0, which changes no double sum, so the token, *kept, the residual and the keep rates are the
+ * dense functions' to the bit. */
+static inline int spec_sparse_at(int n, const int *id_asc, int t) {
+    int lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        if (id_asc[mid] == t) return mid;
+        if (id_asc[mid] < t) lo = mid + 1; else hi = mid - 1;
+    }
+    return -1;
+}
+static inline int spec_exact_settle_sparse(int n, const int *id_asc, float *p, const SpecQ *q, int d,
+                                           double u_keep, double u_res, int *kept) {
+    int at = spec_sparse_at(n, id_asc, d);
+    double qd = specq_prob(q, d), pd = at >= 0 ? (double)p[at] : 0.0;
+    if (qd > 0.0 && (pd >= qd || u_keep * qd < pd)) { *kept = 1; return d; }
+    *kept = 0;
+    for (int j = 0; j < q->n; j++) {
+        int k = spec_sparse_at(n, id_asc, q->id[j]);
+        if (k < 0) continue;
+        float r = p[k] - q->p[j];
+        p[k] = r > 0.f ? r : 0.f;
+    }
+    double mass = 0.0;
+    for (int k = 0; k < n; k++) mass += p[k];
+    if (!(mass > 0.0)) { *kept = 1; return d; }
+    double thr = u_res * mass, cum = 0.0; int last = d;
+    for (int k = 0; k < n; k++) {
+        if (p[k] <= 0.f) continue;
+        cum += p[k]; last = id_asc[k];
+        if (thr < cum) return id_asc[k];
+    }
+    return last;
+}
+static inline double spec_exact_keep_drawn_sparse(int n, const int *id_asc, const float *p, const SpecQ *q) {
+    double s = 0.0;
+    for (int j = 0; j < q->n; j++) {
+        int k = spec_sparse_at(n, id_asc, q->id[j]);
+        double pi = k >= 0 ? (double)p[k] : 0.0;
+        s += pi < (double)q->p[j] ? pi : (double)q->p[j];
+    }
+    return s;
+}
+static inline double spec_exact_keep_point_sparse(int n, const int *id_asc, const float *p, const SpecQ *q) {
+    int k = q->n > 0 ? spec_sparse_at(n, id_asc, q->id[0]) : -1;
+    return k >= 0 ? (double)p[k] : 0.0;
+}
+
 /* The target distribution as a nucleus sampler sees it: softmax(lo / temp), the
  * tokens by descending probability (equal ones by ascending id) kept while their sum
  * is under top_p of the total, renormalised; everything else 0.  Same rule as
@@ -143,7 +193,7 @@ static inline double spec_exact_keep_point(const float *p, int V, const SpecQ *q
  * bucketed by binary exponent first, as qwen36_sample.h does. */
 typedef struct { float p; int id; } SpecExactRank;
 static int spec_exact_rank_desc(const void *a, const void *b) {
-    const SpecExactRank *x = a, *y = b;
+    const SpecExactRank *x = (const SpecExactRank *)a, *y = (const SpecExactRank *)b;
     if (x->p != y->p) return (y->p > x->p) - (x->p > y->p);
     return (x->id > y->id) - (x->id < y->id);
 }
@@ -168,12 +218,12 @@ static int spec_exact_target(float *p, const float *lo, int V, float temp, float
     for (;;) {   /* a second pass over every token when rounding left the candidates short of the cut */
         int cap = 0;
         for (int i = 0; i < V; i++) { uint32_t b; memcpy(&b, &p[i], 4); if (255 - (int)((b >> 23) & 255) <= last) cap++; }
-        rank = malloc((size_t)(cap > 0 ? cap : 1) * sizeof(*rank));
+        rank = (SpecExactRank *)malloc((size_t)(cap > 0 ? cap : 1) * sizeof(*rank));
         if (!rank) return -1;
         m = 0;
         for (int i = 0; i < V; i++) {
             uint32_t b; memcpy(&b, &p[i], 4);
-            if (255 - (int)((b >> 23) & 255) <= last) rank[m++] = (SpecExactRank){p[i], i};
+            if (255 - (int)((b >> 23) & 255) <= last) { rank[m].p = p[i]; rank[m].id = i; m++; }
         }
         qsort(rank, (size_t)m, sizeof(*rank), spec_exact_rank_desc);
         n = 0; kept = 0.0;
@@ -213,12 +263,14 @@ static inline int spec_soft_gate_drawn(const SpecSoftGate *g, float temp) {
     if (g->mode == 1) return 1;
     return g->rows >= SPEC_SOFT_WARMUP && g->keep_drawn > g->keep_point;
 }
-static inline void spec_soft_gate_observe(SpecSoftGate *g, const float *p, int V, const SpecQ *q) {
-    double a = spec_exact_keep_drawn(p, V, q), b = spec_exact_keep_point(p, V, q);
+static inline void spec_soft_gate_observe_ab(SpecSoftGate *g, double a, double b) {
     g->rows++;
     double w = g->rows < 32 ? 1.0 / (double)g->rows : 1.0 / 32.0;
     g->keep_drawn += w * (a - g->keep_drawn);
     g->keep_point += w * (b - g->keep_point);
+}
+static inline void spec_soft_gate_observe(SpecSoftGate *g, const float *p, int V, const SpecQ *q) {
+    spec_soft_gate_observe_ab(g, spec_exact_keep_drawn(p, V, q), spec_exact_keep_point(p, V, q));
 }
 
 #endif /* SPEC_EXACT_H */

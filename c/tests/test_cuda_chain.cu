@@ -28,6 +28,8 @@
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include "../spec_exact.h"
+#include "sample_cand_ref.h"   /* Q36_GPU_SAMPLE: the host's candidate rule, serve_sample, the settles */
 
 #ifdef _WIN32
 /* MSVC has no POSIX setenv/unsetenv */
@@ -1998,6 +2000,133 @@ int main(void) {
         ck(ok && ids_ref[3] == 4000, "the tie row's reference is the lower place");
         ck(ok && !T->pick_rows(lb, off, small, V, R) && !T->pick_rows(lb, off + 1, pb, V, R), "pick_rows past its buffers refused");
         T->free(lb); T->free(pb); T->free(small);
+    }
+    printf("sample_rows\n");
+    if (!(T->size >= offsetof(ColiCudaChainOps, sample_rows) + sizeof T->sample_rows && T->sample_rows)) {
+        printf("  (no sample_rows in this backend: skipped)\n");
+    } else {
+        /* Q36_GPU_SAMPLE: each row's nucleus candidates on the card against the host's serve_sample on the whole row.
+         * Rows: a long tail with peaks, quantized ties, a flat row, a one-hot row, a row with a NaN, a row with -inf
+         * tokens, then up to 8 real rows from Q36_SAMPLE_ROWS (Q36_MTP_DUMP's records: int row, int tok, V floats). */
+        const int V = 248320, off = 5;
+        std::vector<std::vector<float>> rows;
+        unsigned s = 4242;
+        for (int k = 0; k < 6; k++) {
+            std::vector<float> r((size_t)V);
+            for (int i = 0; i < V; i++) {
+                double u = (((s = s * 1664525u + 1013904223u) >> 8) + 0.5) / 16777216.0;
+                r[i] = (float)(-2.0 * log(-log(u)));
+            }
+            if (k == 0) for (int i = 0; i < 25; i++) r[(i * 9973 + 11) % V] += 14.f * (1.f - i / 30.f);
+            if (k == 1) { for (int i = 0; i < V; i++) r[i] = floorf(r[i] * 2.f) * 0.5f; for (int i = 0; i < 40; i++) r[(i * 4967 + 13) % V] = 18.f; }
+            if (k == 2) for (int i = 0; i < V; i++) r[i] *= 0.01f;
+            if (k == 3) { for (int i = 0; i < V; i++) r[i] = -30.f; r[12345] = 10.f; }
+            if (k == 4) { for (int i = 0; i < 25; i++) r[(i * 7919 + 3) % V] += 12.f; r[777] = NAN; }
+            if (k == 5) { for (int i = 0; i < V; i += 3) r[i] = -INFINITY; for (int i = 0; i < 25; i++) r[(i * 7919 + 4) % V] += 12.f; }
+            rows.push_back(r);
+        }
+        if (const char *rf = getenv("Q36_SAMPLE_ROWS")) {
+            FILE *f = fopen(rf, "rb");
+            int hdr2[2];
+            std::vector<float> r((size_t)V);
+            while (f && rows.size() < 14 && fread(hdr2, 4, 2, f) == 2 && fread(r.data(), 4, (size_t)V, f) == (size_t)V) rows.push_back(r);
+            if (f) fclose(f);
+            printf("  %d real rows from %s\n", (int)rows.size() - 6, rf);
+        }
+        const int NR = (int)rows.size(), RMAX = 8;
+        std::vector<float> all((size_t)off + (size_t)NR * V, 0.f);
+        for (int k = 0; k < NR; k++) memcpy(all.data() + off + (size_t)k * V, rows[k].data(), (size_t)V * 4);
+        CcBuf *lb = up(all), *prm = T->buf(16, CC_UP), *scr = T->buf((size_t)RMAX * CC_SAMPLE_SCR, CC_DEV);
+        CcBuf *out = T->buf((size_t)RMAX * CC_SAMPLE_ROW(CC_SAMPLE_CAP), CC_DOWN);
+        const float temps[] = {0.3f, 0.6f, 1.f, 2.f}, tops[] = {0.5f, 0.9f, 0.99f};
+        long long draws = 0, mism = 0, ties = 0, falls = 0, settles = 0, settle_mism = 0, rows_n = 0, maxc = 0;
+        int mx_ok = 1, sum_ok = 1, cover_ok = 1, nan_ok = 1, launch_ok = 1;
+        double sum_err = 0, ms = 0; int timed = 0;
+        std::vector<SampleCand> hc((size_t)V);
+        std::vector<SampleProb> rk((size_t)V), rh((size_t)V), byid((size_t)V);
+        std::vector<int> ids((size_t)V); std::vector<float> sp((size_t)V), pd((size_t)V);
+        std::vector<char> in((size_t)V);
+        for (int a = 0; a < 4; a++) for (int b = 0; b < 3; b++) {
+            for (int r0 = 0; r0 < NR; r0 += RMAX) {
+                const int R = NR - r0 < RMAX ? NR - r0 : RMAX;
+                float *pr = (float *)T->ptr(prm); pr[0] = temps[a]; pr[1] = tops[b];
+                auto t0 = std::chrono::steady_clock::now();
+                int ok = T->begin() && T->sample_rows(lb, off + (size_t)r0 * V, prm, scr, out, 0, V, R, CC_SAMPLE_CAP) && T->submit(1);
+                ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); timed++;
+                launch_ok &= ok;
+                if (!ok) continue;
+                for (int r = 0; r < R; r++) {
+                    const float *x = rows[r0 + r].data();
+                    const char *orow = (const char *)T->ptr(out) + (size_t)r * CC_SAMPLE_ROW(CC_SAMPLE_CAP);
+                    const CcSampleHdr *h = (const CcSampleHdr *)orow;
+                    const SampleCand *cd = (const SampleCand *)(orow + sizeof(CcSampleHdr));
+                    float hmx; double hsum; int hlast, hflags;
+                    int hn = sample_cand_ref(x, V, temps[a], tops[b], 1, V, hc.data(), &hmx, &hsum, &hlast, &hflags);
+                    rows_n++;
+                    if (hflags & 2) { nan_ok &= (h->flags & 2) != 0; continue; }   /* the host path takes that row */
+                    if (h->flags & 2) { nan_ok = 0; continue; }
+                    mx_ok &= h->mx == hmx;
+                    double e = fabs(h->sum - hsum) / hsum; if (e > sum_err) sum_err = e;
+                    sum_ok &= e <= 1e-6;
+                    if (h->n > maxc) maxc = h->n;
+                    if (!(h->flags & 1)) {   /* every token of the CPU's candidate list (its +1 bucket) is on the card's */
+                        memset(in.data(), 0, (size_t)V);
+                        for (int j = 0; j < h->n; j++) if (cd[j].id >= 0 && cd[j].id < V) in[cd[j].id] = 1;
+                        for (int j = 0; j < hn; j++) cover_ok &= in[hc[j].id] == 1;
+                    }
+                    double kd = 0, kh = 0;
+                    int nd = h->flags ? -1 : serve_nucleus_cand(cd, h->n, h->mx, h->sum, h->last, temps[a], tops[b], rk.data(), &kd);
+                    /* the same list with the host's sum: a differing size is a cut tie (the card's sum), not an error */
+                    int nh = nd < 0 ? -1 : serve_nucleus_cand(cd, h->n, h->mx, hsum, h->last, temps[a], tops[b], rh.data(), &kh);
+                    if (nd < 0) { falls += 64; continue; }
+                    const int tie = nh != nd;
+                    std::vector<float> pdense((size_t)V);
+                    const int tgt = spec_exact_target(pdense.data(), x, V, temps[a], tops[b]);
+                    memcpy(byid.data(), rk.data(), (size_t)nd * sizeof(SampleProb));
+                    qsort(byid.data(), (size_t)nd, sizeof(SampleProb),
+                          [](const void *p1, const void *p2) { int i1 = ((const SampleProb *)p1)->id, i2 = ((const SampleProb *)p2)->id; return (i1 > i2) - (i1 < i2); });
+                    for (int k = 0; k < nd; k++) { ids[k] = byid[k].id; sp[k] = (float)(byid[k].p / kd); }
+                    for (int sd = 0; sd < 64; sd++) {
+                        const unsigned seed = (9000u + (unsigned)(r0 + r) * 977u + (unsigned)(a * 3 + b) * 64u + (unsigned)sd) * 2654435761u;
+                        srand(seed); int want = serve_sample(x, V, temps[a], tops[b]);
+                        srand(seed); int got = serve_draw(rk.data(), nd, kd);
+                        draws++;
+                        if (want != got) { if (tie) ties++; else { mism++; if (mism <= 5) printf("  FAIL row %d T %.1f top_p %.2f seed %d: %d instead of %d\n", r0 + r, temps[a], tops[b], sd, got, want); } }
+                        if (tgt) continue;
+                        SpecQ q; specq_point(&q, sd & 1 ? ids[(unsigned)sd * 2654435761u % (unsigned)nd] : (int)((unsigned)sd * 40503u % (unsigned)V));
+                        const double uk = (double)((seed >> 3) & 0xffffff) / 16777216.0, ur = (double)((seed >> 7) & 0xffffff) / 16777216.0;
+                        int k1, k2;
+                        memcpy(pd.data(), pdense.data(), (size_t)V * 4);
+                        std::vector<float> spw(sp.begin(), sp.begin() + nd);
+                        int t1 = spec_exact_settle(pd.data(), V, &q, q.id[0], uk, ur, &k1);
+                        int t2 = spec_exact_settle_sparse(nd, ids.data(), spw.data(), &q, q.id[0], uk, ur, &k2);
+                        settles++;
+                        if ((t1 != t2 || k1 != k2) && !tie) settle_mism++;
+                    }
+                }
+            }
+        }
+        printf("  %lld rows, %lld draws: %lld differ (%lld at a cut tie of the card's sum), %lld fell back to the whole row; "
+               "%lld settles, %lld differ; lists up to %lld tokens; sum rel err %.2e; %.3f ms a launch of up to 8 rows (with its submit)\n",
+               rows_n, draws, mism + ties, ties, falls, settles, settle_mism, maxc, sum_err, timed ? ms / timed : 0.0);
+        ck(launch_ok, "sample_rows ran on 1..8 rows from an offset");
+        ck(mx_ok && sum_ok, "each row's max is the host's exactly, its sum within 1e-6 of the host's double sum");
+        ck(nan_ok, "a row with a NaN is flagged non-finite (the host samples it), and only it");
+        ck(cover_ok, "every token of the CPU sampler's candidates is on the card's list");
+        ck(mism == 0 && settle_mism == 0 && ties * 10000 <= draws, "the draws and the settles from the card's list are serve_sample's and the dense settle's (cut ties at most 1e-4)");
+        {   /* a small cap: the overflow flag and n = cap; one row at out_row0 3; out-of-bounds refused */
+            float *pr = (float *)T->ptr(prm); pr[0] = 2.f; pr[1] = 0.99f;
+            int ok = T->begin() && T->sample_rows(lb, off, prm, scr, out, 3, V, 1, 8) && T->submit(1);
+            const CcSampleHdr *h = (const CcSampleHdr *)((const char *)T->ptr(out) + 3 * CC_SAMPLE_ROW(8));
+            ck(ok && (h->flags & 1) && h->n == 8, "more candidates than cap: flagged, n = cap, at its out_row0");
+            CcBuf *small = T->buf(CC_SAMPLE_ROW(CC_SAMPLE_CAP) - 8, CC_DOWN), *sscr = T->buf(CC_SAMPLE_SCR - 8, CC_DEV);
+            ck(!T->sample_rows(lb, off, prm, scr, small, 0, V, 1, CC_SAMPLE_CAP) &&
+               !T->sample_rows(lb, off, prm, sscr, out, 0, V, 1, CC_SAMPLE_CAP) &&
+               !T->sample_rows(lb, off + 1 + (size_t)(NR - 1) * V, prm, scr, out, 0, V, 1, CC_SAMPLE_CAP) &&
+               !T->sample_rows(lb, off, prm, scr, out, RMAX, V, 1, CC_SAMPLE_CAP), "sample_rows past its buffers refused");
+            T->free(small); T->free(sscr);
+        }
+        T->free(lb); T->free(prm); T->free(scr); T->free(out);
     }
     printf("matmul_rows\n");
     {

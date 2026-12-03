@@ -7206,6 +7206,131 @@ static int cc_side_end(void) {
     c->in_side = 0;
     return 1;
 }
+/* sample_rows (Q36_GPU_SAMPLE): the nucleus candidates of each row, so a sampled step brings down a few
+ * hundred (id, logit) pairs instead of the whole row. p = expf((v - mx) / temp) as serve_sample writes it
+ * (no fast math in this build: the division is IEEE, expf within 2 ulp of the host's); the host recomputes
+ * every candidate's p, sorts and draws. Scratch a row: psum[P] double, pbkt[P][256] double, pmax[P] float,
+ * then mx, last, cnt, flags. */
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__)
+struct CcSampScr { double *psum, *pbkt; float *pmax; float *mx; int *last, *cnt, *flags; };
+__device__ static inline CcSampScr cc_samp_scr(void *scr, int row) {
+    char *b = (char *)scr + (size_t)row * CC_SAMPLE_SCR;
+    CcSampScr s;
+    s.psum = (double *)b; s.pbkt = s.psum + CC_SAMPLE_P; s.pmax = (float *)(s.pbkt + CC_SAMPLE_P * 256);
+    s.mx = s.pmax + CC_SAMPLE_P; s.last = (int *)(s.mx + 1); s.cnt = s.last + 1; s.flags = s.cnt + 1;
+    return s;
+}
+__device__ static inline int cc_samp_bucket(float p) { return 255 - (int)((__float_as_uint(p) >> 23) & 255u); }
+__global__ static void __launch_bounds__(256) cc_samp_max_k(const float *__restrict__ lg, int n, void *scr) {
+    COLI_PDL_WAIT();
+    const int b = (int)blockIdx.x, row = (int)blockIdx.y, tid = threadIdx.x;
+    const int chunk = (n + CC_SAMPLE_P - 1) / CC_SAMPLE_P, i0 = b * chunk, i1 = min(n, i0 + chunk);
+    lg += (size_t)row * n;
+    float m = -__int_as_float(0x7f800000);
+    for (int i = i0 + tid; i < i1; i += 256) { float v = lg[i]; if (v > m) m = v; }
+    __shared__ float rv[8];
+    m = cc_wmax(m);
+    if ((tid & 31) == 0) rv[tid >> 5] = m;
+    __syncthreads();
+    if (tid == 0) {
+        float t = rv[0];
+        for (int g = 1; g < 8; g++) if (rv[g] > t) t = rv[g];
+        cc_samp_scr(scr, row).pmax[b] = t;
+    }
+}
+__global__ static void __launch_bounds__(256) cc_samp_sum_k(const float *__restrict__ lg, int n, const float *prm, void *scr) {
+    COLI_PDL_WAIT();
+    const int b = (int)blockIdx.x, row = (int)blockIdx.y, tid = threadIdx.x;
+    const int chunk = (n + CC_SAMPLE_P - 1) / CC_SAMPLE_P, i0 = b * chunk, i1 = min(n, i0 + chunk);
+    CcSampScr s = cc_samp_scr(scr, row);
+    __shared__ double red[256], bk[256];
+    __shared__ float smx;
+    if (tid == 0) { float t = s.pmax[0]; for (int g = 1; g < CC_SAMPLE_P; g++) if (s.pmax[g] > t) t = s.pmax[g]; smx = t; }
+    bk[tid] = 0.0;
+    __syncthreads();
+    const float mx = smx, temp = prm[0];
+    lg += (size_t)row * n;
+    double acc = 0.0;
+    for (int i = i0 + tid; i < i1; i += 256) {
+        float p = expf((lg[i] - mx) / temp);
+        acc += p;
+        atomicAdd(&bk[cc_samp_bucket(p)], (double)p);
+    }
+    red[tid] = acc;
+    __syncthreads();
+    for (int h = 128; h > 0; h >>= 1) { if (tid < h) red[tid] += red[tid + h]; __syncthreads(); }
+    if (tid == 0) s.psum[b] = red[0];
+    s.pbkt[b * 256 + tid] = bk[tid];
+}
+__global__ static void __launch_bounds__(256) cc_samp_cut_k(const float *prm, void *scr, void *out, int out_row0, int cap) {
+    COLI_PDL_WAIT();
+    const int row = (int)blockIdx.x, tid = threadIdx.x;
+    CcSampScr s = cc_samp_scr(scr, row);
+    __shared__ double tb[256];
+    double t = 0.0;
+    for (int b = 0; b < CC_SAMPLE_P; b++) t += s.pbkt[b * 256 + tid];
+    tb[tid] = t;
+    __syncthreads();
+    if (tid != 0) return;
+    double sum = 0.0;
+    float mx = s.pmax[0];
+    for (int b = 0; b < CC_SAMPLE_P; b++) { sum += s.psum[b]; if (s.pmax[b] > mx) mx = s.pmax[b]; }
+    const double cut = (double)prm[1] * sum;
+    int last = 0; double total = 0.0;
+    while (last < 256) { total += tb[last]; if (total >= cut) break; last++; }
+    last = last + 2 > 255 ? 255 : last + 2;   /* serve_sample's one more bucket, and one for the device's expf */
+    const int bad = !isfinite(sum) || !(sum > 0.0) || !isfinite(mx);
+    *s.mx = mx; *s.last = last; *s.cnt = 0; *s.flags = bad ? 2 : 0;
+    CcSampleHdr *h = (CcSampleHdr *)((char *)out + (size_t)(out_row0 + row) * CC_SAMPLE_ROW(cap));
+    h->mx = mx; h->n = 0; h->flags = bad ? 2 : 0; h->last = last; h->sum = sum; h->pad = 0.0;
+}
+__global__ static void __launch_bounds__(256) cc_samp_pick_k(const float *__restrict__ lg, int n, const float *prm, void *scr,
+                                                              void *out, int out_row0, int cap) {
+    COLI_PDL_WAIT();
+    const int b = (int)blockIdx.x, row = (int)blockIdx.y, tid = threadIdx.x;
+    const int chunk = (n + CC_SAMPLE_P - 1) / CC_SAMPLE_P, i0 = b * chunk, i1 = min(n, i0 + chunk);
+    CcSampScr s = cc_samp_scr(scr, row);
+    if (*s.flags) return;
+    const float mx = *s.mx, temp = prm[0];
+    const int last = *s.last;
+    CcSampleCand *cd = (CcSampleCand *)((char *)out + (size_t)(out_row0 + row) * CC_SAMPLE_ROW(cap) + sizeof(CcSampleHdr));
+    lg += (size_t)row * n;
+    for (int i = i0 + tid; i < i1; i += 256) {
+        const float v = lg[i], p = expf((v - mx) / temp);
+        if (cc_samp_bucket(p) > last) continue;
+        const int slot = atomicAdd(s.cnt, 1);
+        if (slot < cap) { CcSampleCand c; c.id = i; c.lg = v; cd[slot] = c; }
+    }
+}
+__global__ static void cc_samp_fin_k(void *scr, void *out, int out_row0, int rows, int cap) {
+    COLI_PDL_WAIT();
+    const int row = (int)threadIdx.x;
+    if (row >= rows) return;
+    CcSampScr s = cc_samp_scr(scr, row);
+    CcSampleHdr *h = (CcSampleHdr *)((char *)out + (size_t)(out_row0 + row) * CC_SAMPLE_ROW(cap));
+    const int c = *s.cnt;
+    h->n = c < cap ? c : cap;
+    h->flags = *s.flags | (c > cap ? 1 : 0);
+    __threadfence_system();
+}
+static int cc_sample_rows(CcBuf *logits, size_t off, CcBuf *prm, CcBuf *scr, CcBuf *out, int out_row0, int n, int rows, int cap) {
+    CcCtx *c = live();
+    if (!c || !logits || !prm || !scr || !out || !logits->d || !prm->d || !scr->d || !out->d || n < 1 || rows < 1 || rows > 1024 ||
+        cap < 1 || out_row0 < 0 || (off + (size_t)rows * n) * 4 > logits->bytes || prm->bytes < 8 ||
+        scr->bytes < (size_t)rows * CC_SAMPLE_SCR || (size_t)(out_row0 + rows) * CC_SAMPLE_ROW(cap) > out->bytes) return 0;
+    const float *lg = fp(logits) + off, *pr = fp(prm);
+    void *sc = (void *)fpw(scr), *op = (void *)fpw(out);
+    coli_launch(cc_samp_max_k, dim3(CC_SAMPLE_P, (unsigned)rows), 256, 0, c->stream, lg, n, sc);
+    coli_launch(cc_samp_sum_k, dim3(CC_SAMPLE_P, (unsigned)rows), 256, 0, c->stream, lg, n, pr, sc);
+    coli_launch(cc_samp_cut_k, dim3((unsigned)rows), 256, 0, c->stream, pr, sc, op, out_row0, cap);
+    coli_launch(cc_samp_pick_k, dim3(CC_SAMPLE_P, (unsigned)rows), 256, 0, c->stream, lg, n, pr, sc, op, out_row0, cap);
+    coli_launch(cc_samp_fin_k, 1, 1024, 0, c->stream, sc, op, out_row0, rows, cap);
+    return launched(c, "sample rows");
+}
+#define CC_SAMPLE_OP cc_sample_rows
+#else
+#define CC_SAMPLE_OP nullptr   /* HIP: the host samples */
+#endif
 
 static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS; }
 static const ColiCudaChainOps g_cc_ops = {
@@ -7265,5 +7390,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_gr_read, cc_combine_apply,
     cc_wait_ge, cc_flag_set,
     cc_side_begin, cc_side_switch, cc_side_end,
+    CC_SAMPLE_OP,                                  /* sample_rows (Q36_GPU_SAMPLE) */
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
