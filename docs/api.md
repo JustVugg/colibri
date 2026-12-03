@@ -500,7 +500,8 @@ is enabled with `{"thinking": {"type": "enabled"}}` and translated to that
 architecture's reasoning protocol; OLMoE disables it explicitly.
 `{"type": "disabled"}` turns it off, and `{"type": "adaptive"}` (what Claude Code
 sends) leaves the choice to the model: the family's default, as with no
-`thinking` field (on for Qwen3.8, MiMo and LFM3, or for every family under
+`thinking` field and on `/v1/chat/completions` (on for Qwen3.8, Qwen4, the full
+GLM-5.3, Muse Spark, MiMo, Ergo and LFM3, or for every family under
 `COLI_THINK=1`). Any other `type` is refused. `budget_tokens` of an `enabled` request
 limits its reasoning like `thinking_budget` above; a model that does not support the
 limit runs without it.
