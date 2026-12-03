@@ -402,7 +402,8 @@ jobs:
           for f in ../c/shaders/*.spv; do
             test -f "shaders/$(basename "$f")" || { echo "FAIL: shaders/$(basename "$f") missing from archive"; exit 1; }
           done
-          ENGINES="colibri glm53 inkling nemotron kimi_k3 olmoe qwen36 qwen38 deepseek_v41 mimo qwenimage laya gliner_decide"
+          # nemotron has no Vulkan backend yet (CPU / CUDA only)
+          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 mimo qwenimage laya gliner_decide"
           if [ "${{ matrix.v4 }}" = "1" ]; then ENGINES="$ENGINES deepseek_v4"; fi
           COLI_ENGINES="$ENGINES" python3 - <<'PYCHK'
           import os, sys
