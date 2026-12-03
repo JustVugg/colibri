@@ -600,8 +600,7 @@ static void model_load(Model *m, const char *dir, int cap) {
     if (ctx > c->max_positions) ctx = c->max_positions;
     if (ctx < 16) ctx = 16;
     kv_alloc(m, ctx);
-    if (env_int("ERGO_VERBOSE", 1))
-        fprintf(stderr, "[ergo] dense trunk %.2f GB (%s), expert %.1f MB, cache %d/layer = %.2f GB at most\n",
+    fprintf(stderr, "[ergo] dense trunk %.2f GB (%s), expert %.1f MB, cache %d/layer = %.2f GB at most\n",
                 dense_bytes / 1e9, g_dense_bits == 0 ? "bf16" : g_dense_bits == 8 ? "int8" : "f32",
                 m->e_bytes / 1e6, m->cache[c->n_layers > 1 ? c->n_layers - 1 : 0].cap,
                 (double)m->e_bytes * m->cache[c->n_layers > 1 ? c->n_layers - 1 : 0].cap * (c->n_layers - 1) / 1e9);
@@ -1148,7 +1147,7 @@ int main(int argc, char **argv) {
         fclose(f);
     }
     float temperature = getenv("COLI_TEMP") ? (float)atof(getenv("COLI_TEMP")) : 0.0f;
-    float top_p = getenv("COLI_TOP_P") ? (float)atof(getenv("COLI_TOP_P")) : 1.0f;
+    float top_p = 1.0f;   /* the CLI samples the whole distribution; SERVE=1 takes top_p per request */
     int eos[8], n_eos = coli_load_stop_ids(dir, eos, 8, NULL);
     /* phase times of the decode alone: what a profile of the streaming regime wants */
     double d_disk = m->t_disk, d_exp = m->t_expert, d_sh = m->t_shared, d_rt = m->t_router,

@@ -23,6 +23,7 @@ what follows, but the sister engines read their own:
 | `qwenimage` | `c/qwenimage.c` | `COLI_IMG_*`, `QWENIMAGE_*` and `QIV_PROFILE` |
 | `deepseek_v41` | `c/deepseek_v41.c` | the `V41_*` family and the Vulkan expert tier's `COLI_VK_TIER*`: see [DeepSeek V4.1 engine](#deepseek-v41-engine-deepseek_v41) |
 | `mimo` | `c/mimo.c` | the `MIMO_*` family, and the Vulkan expert tier's `COLI_VK_TIER*`: see [MiMo-V2.6 engine](#mimo-v26-engine-mimo) |
+| `ergo` | `c/ergo.c` | the `ERGO_*` family, and `COLI_CUDA` / `COLI_CUDA_DENSE_GB` for its dense trunk: see [Ergo engine](#ergo-engine-ergo) |
 
 Setting an `INK_*` variable while running `colibri` does nothing, and vice
 versa; the startup registry warns about that mismatch. A few variables are genuinely shared because
@@ -986,6 +987,27 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `PF_CHUNK` | `8` | qwen36 with a GGUF, a prompt step's routed experts: the cache misses of the next `PF_CHUNK` experts are read from the disk at once, a queue depth of up to `PF_CHUNK` (clamped to [1, 64] and to half a layer's cache, so nothing read ahead is evicted before it is used). A decode step's misses are read at once the same way. The output does not change, only the order the reads are served in. `PAR_LOAD=0` reads them one at a time, as before. |
 | `PF_AHEAD` | on | qwen36 with a GGUF: while a prompt step computes a chunk of experts, the PILOT pool reads the next chunk's misses (`PF_CHUNK`). `0`: off. |
 | `PILOT_THREADS` | `1` | qwen36: the threads of the PILOT prefetch pool, which share its queue (clamped to [1, 16]). |
+
+## Ergo engine (`ergo`)
+
+Read **only** by `c/ergo.c`. See [ergo.md](ergo.md).
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ERGO_DENSE_BITS` | 0 | Ergo: 0 keeps the dense weights as released (BF16), exact, ~43 GB on the full model; 8 is int8 per row, half of that, not exact (what lets the trunk and an expert cache share 64 GB, and the form the CUDA path takes); 32 is f32, the oracle's configuration. |
+| `ERGO_CAP` | 64 | Ergo: expert cache slots per layer when no argument gives one; never below one routing step. A slot is ~36 MB on the full model. |
+| `ERGO_CUDA_DROP_HOST` | 0 | Ergo, `CUDA=1` build with `COLI_CUDA=1`: 1 uploads the dense matrices at start and frees each host copy the card took, so the RAM goes to the expert cache. A matrix past `COLI_CUDA_DENSE_GB` keeps its host copy. |
+| `ERGO_IDOT` | 0 | Ergo: 1 quantizes the expert matmuls' activations to int8 per 32 (faster, not exact). |
+| `ERGO_DIRECT` | 1 | Ergo: 0 reads experts through the page cache instead of `O_DIRECT`. |
+| `ERGO_READ_THREADS` | 8 | Ergo: parallel expert reads per layer. |
+| `ERGO_CHUNK` | 64 | Ergo: prompt tokens per prefill block. |
+| `ERGO_CTX` | `CTX`, else 8192 | Ergo: context the KV cache is sized for, capped by the checkpoint. |
+| `ERGO_BOS` | 1 | Ergo: 0 leaves `<bos>` off a `--prompt`. |
+| `ERGO_PPL` | 0 | Ergo: 1 prints the prompt's teacher-forced perplexity -- a quality number beside every speed number. |
+| `ERGO_LOGITS` | unset | Ergo, oracle: dump every prompt position's logits (f32) to this file. |
+| `ERGO_TRACE` | unset | Ergo, oracle: dump the residual after the embedding and after every layer of the first block. |
+| `ERGO_LAYERS` | unset | Ergo, checking aid: only the first N layers, then the head (tools/ergo_real_check.py). |
+| `ERGO_DIRS` | unset | Ergo: extra directories holding shards. |
 
 ## OLMoE engine (`olmoe`)
 
