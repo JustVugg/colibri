@@ -75,7 +75,7 @@ IGPU_RATIO = {"qwen36": {"model": "Qwen3.6", "gpu": 9.94, "cpu": 6.01},
 MTP_GAIN = {"qwen36": 14.8 / 13.8}
 # How capable a family is, for the best model each way it can run (higher first).
 FAMILY_RANK = {"olmoe": 10, "qwen36": 30, "glm53": 40, "qwen38": 50, "deepseek_v4": 50, "mimo": 60,
-               "deepseek_v41": 60, "glm": 80, "inkling": 90, "kimi": 100}   # setup_catalog's ranks
+               "deepseek_v41": 60, "glm": 80, "inkling": 90, "ergo": 90, "kimi": 100}   # setup_catalog's ranks
 # A GGUF's general.architecture -> the engine family that reads it (tools/gguf_import.py ARCHES)
 GGUF_FAMILY = {"qwen35moe": "qwen36", "qwen35": "qwen36", "qwen3moe": "qwen36", "qwen3": "qwen36",
                "flint": "qwen36", "muse-spark": "qwen36", "lfm3": "qwen36", "qwen4exp": "qwen38",

@@ -274,6 +274,19 @@ CATALOG = (
         prebuilt_since="2.0.0", doc="docs/mimo.md#pro",
         resident_gb=32.16, experts_gb=531.35, dense_read_gb=28.81, active_gb=39.88, layers=70),
     CatalogModel(
+        id="ergo", family="ergo", name="Ergo",
+        repo="Amazon-FMR/Ergo", disk_gb=626.0,
+        # docs/ergo.md: a 43 GB BF16 trunk as released (21.9 GB with ERGO_DENSE_BITS=8, which
+        # the setup does not set) plus one routing step (8 x 63 layers x 35.7 MB = 18 GB) of
+        # experts; good at 18 per layer, the measured CUDA run's cache.
+        ram_min_gb=64, ram_good_gb=96, dense_gb=43.0, rank=90, size_class="large",
+        summary="1.1T with tools, official MXFP4 checkpoint",
+        prebuilt_since="2.4.0", doc="docs/ergo.md",
+        # from the config: 63 x 256 experts of 35,651,584 bytes, 8 routed of them a token
+        resident_gb=43.0, experts_gb=574.99, dense_read_gb=43.0, active_gb=60.97, layers=64,
+        # installable by id; the automatic choice once these figures come from the files' headers
+        default_pick=False),
+    CatalogModel(
         id="inkling", family="inkling", name="Inkling",
         repo="nbeerbower/Inkling-colibri-int4", disk_gb=514.1,
         # README: ~120 GB of RAM as downloaded (bf16 dense, 49.4 GB resident);

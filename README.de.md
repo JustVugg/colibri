@@ -19,10 +19,10 @@ Milliarden Parametern nutzt für jeden Token nur einen kleinen Teil von sich:
 colibri hält diesen Teil im RAM und liest den Rest, die Experts, von der Festplatte,
 wenn das Modell sie anfordert. Reines C, eine Datei pro Modellfamilie, keine GPU nötig.
 
-Heute laufen dreizehn Engines. Zehn sind für Sprachmodelle: **GLM-5.2/5.3** (die
+Heute laufen vierzehn Engines. Elf sind für Sprachmodelle: **GLM-5.2/5.3** (die
 auch **Mistral-Large-4** ausführt), **GLM-5.3-Flash**, **Inkling**, **Kimi K3** (und
 K3.1 Pro), **DeepSeek V4 Flash**, **DeepSeek V4.1 Flash**, **MiMo-V2.6 Flash** (und
-Pro), **Qwen3.8-Flash-Next**, **Qwen3.6** (die auch Qwen3-Coder, das dichte
+Pro), **Ergo**, **Qwen3.8-Flash-Next**, **Qwen3.6** (die auch Qwen3-Coder, das dichte
 Qwen3.8-27B, **Flint**, **Muse Spark Open** und **LFM3-VL** ausführt) und **OLMoE**.
 Eine zeichnet Bilder: **Qwen-Image-2.1**. Zwei treffen Entscheidungen: **Laya** und
 **GLiNER2.5-Decide**, dazu ein drittes Entscheidungsmodell, **Clef**, auf der
@@ -242,6 +242,7 @@ bestimmt die Geschwindigkeit: eine schnelle NVMe hilft am meisten)
 | GLM-5.3 (744B): dieselbe Engine, ohne MTP-Head | `glm-5.3` | 419 GB | 16 / 24 GB | CUDA, Vulkan | |
 | **Inkling** (975B): int4-Experts, dichte bf16-Gewichte | `inkling` | 514 GB | 120 / 128 GB wie heruntergeladen; 25 GB nach einer [Konvertierung des dichten Teils](docs/inkling.md) | CUDA, Vulkan | 0.25 tok/s (Ryzen 9 7900, 187 GB, RTX A6000) |
 | MiMo-V2.6 Pro (1.02T): Vision und Tools | `mimo-v2.6-pro` | 564 GB | 54 / 64 GB | CUDA, Vulkan | 0.66-0.79 tok/s (A, CPU) |
+| **Ergo** (1.1T): Tools | `ergo` | 626 GB | 64 / 96 GB | CUDA | 0.32 tok/s (i9-12900K, CPU), 0.53 (RTX 3090, CUDA) |
 | **Kimi K3** (2.8T): das größte | `kimi-k3` | 1.56 TB | 32 / 64 GB | CUDA, Vulkan | etwa 9.4 s pro Token, Experts gelesen mit 6.3 GB/s |
 | **Kimi K3.1 Pro** (2.8T): K3 mit spärlicher Attention ab 2048 Tokens | `kimi-k3.1-pro` | 1.56 TB | 32 / 64 GB | CUDA, Vulkan | |
 

@@ -1,4 +1,4 @@
-/* tok_spm_driver -- tests/test_tok_spm.py's window into tok_spm.h: each line of
+/* tok_spm_driver -- tools/check_tok_spm.py's window into tok_spm.h: each line of
  * stdin is a JSON string; prints the ids it encodes to, then the round trip of
  * decoding them, as one JSON line. */
 #include "../tok_spm.h"

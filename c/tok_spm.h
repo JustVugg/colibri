@@ -14,7 +14,7 @@
  *
  * This is Amazon Ergo's tokenizer (and Gemma's family). tok_spm_check() names
  * what a tokenizer.json asks for that this does not do, so an engine refuses
- * rather than mis-tokenises; tests/test_tok_spm.py holds it to `tokenizers`.
+ * rather than mis-tokenises; tools/check_tok_spm.py holds it to `tokenizers`.
  *
  * API: spm_load(&T, path) -> 0 ok; spm_encode(&T, text, len, out, max) -> n;
  *      spm_decode(&T, ids, n, buf, max) -> bytes; spm_token_id(&T, "<bos>").

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """tok_spm.h against Hugging Face `tokenizers` on a real tokenizer.json.
 
-    python3 tests/test_tok_spm.py --tokenizer /path/to/Ergo/tokenizer.json
+    python3 tools/check_tok_spm.py --tokenizer /path/to/Ergo/tokenizer.json
 
 Needs the `tokenizers` package (maintainer-run, like the oracles); builds
-tests/tok_spm_driver.c with the system cc. Every string must encode to the
+tools/tok_spm_driver.c with the system cc. Every string must encode to the
 same ids, and decoding them must give the string back.
 """
 import argparse, json, os, subprocess, sys, tempfile
