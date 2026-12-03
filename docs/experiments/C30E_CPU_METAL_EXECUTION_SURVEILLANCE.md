@@ -705,6 +705,8 @@ recorded below before any qualification claim.
 
 #### Post-checkpoint backend admission progress
 
+- Local milestone `61ba98b6` records the partial guarded-call extension and
+  older-GEMM regression below. It is not an E1 safety qualification.
 - Extended the shutdown call guard to the registered attention decode, layer
   decode and older GEMM entry points, synchronous MoE entry points, and the
   submission phase of async MoE begin. Shutdown now waits for these guarded
