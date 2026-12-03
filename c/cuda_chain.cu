@@ -683,6 +683,24 @@ __device__ __forceinline__ float4 cc_kv4(const __half *p, size_t i) {
     return make_float4(a.x, a.y, b.x, b.y);
 }
 #endif
+/* INT8 KV cache with trailing per-(head,pos) FP32 scales at byte offset sc_off = KVH * cap * hd
+ * inside the same CcBuf (2x VRAM & bandwidth savings vs FP16). */
+__device__ __forceinline__ float cc_kvf_s(const float *p, size_t i, size_t, int) { return p[i]; }
+__device__ __forceinline__ float4 cc_kv4_s(const float *p, size_t i, size_t, int) { return *reinterpret_cast<const float4 *>(p + i); }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ float cc_kvf_s(const __half *p, size_t i, size_t, int) { return __half2float(p[i]); }
+__device__ __forceinline__ float4 cc_kv4_s(const __half *p, size_t i, size_t, int) { return cc_kv4(p, i); }
+#endif
+__device__ __forceinline__ float cc_kvf_s(const int8_t *p, size_t i, size_t sc_off, int hd) {
+    const float *sc = reinterpret_cast<const float *>(p + sc_off);
+    return (float)p[i] * sc[i / (size_t)hd];
+}
+__device__ __forceinline__ float4 cc_kv4_s(const int8_t *p, size_t i, size_t sc_off, int hd) {
+    char4 c = *reinterpret_cast<const char4 *>(p + i);
+    const float *sc = reinterpret_cast<const float *>(p + sc_off);
+    float s = sc[i / (size_t)hd];
+    return make_float4((float)c.x * s, (float)c.y * s, (float)c.z * s, (float)c.w * s);
+}
 template <typename KT> static const KT *kvp(CcBuf *b) { return reinterpret_cast<const KT *>(fp(b)); }
 /* one block of 128 per (head, row); K and V rows read once per tile of 128 positions;
  * hd <= 256: two dims per thread */
@@ -712,6 +730,7 @@ static __device__ __forceinline__ void cc_attn_dev(const float *__restrict__ q, 
     __syncthreads();
     float m = -3.0e38f, l = 0.f, acc0 = 0.f, acc1 = 0.f;
     int kbase = kvh * p.cap;
+    const size_t sc_off = (size_t)p.KVH * (size_t)p.cap * (size_t)p.hd;
     int first = win > 0 && !list && n > win ? n - win : 0;
     for (int t0 = first; t0 < n; t0 += 128) {
         int i = t0 + tid;
@@ -720,9 +739,9 @@ static __device__ __forceinline__ void cc_attn_dev(const float *__restrict__ q, 
             int t = list ? sel[lb + 1 + i] : i;
             if (ring) t %= ring;
             pt[tid] = t;
-            int kb = p.k_off + (kbase + t) * p.hd;
+            size_t kb = (size_t)p.k_off + (size_t)(kbase + t) * (size_t)p.hd;
             float a = 0.f;
-            for (int d = 0; d < p.hd; d++) a += qs[d] * cc_kvf(kc, kb + d);
+            for (int d = 0; d < p.hd; d++) a += qs[d] * cc_kvf_s(kc, kb + d, sc_off, p.hd);
             sv = a * p.scale;
         }
         red[tid] = sv;
@@ -747,10 +766,10 @@ static __device__ __forceinline__ void cc_attn_dev(const float *__restrict__ q, 
         int cnt = min(128, n - t0);
         int d0 = tid, d1 = tid + 128;
         for (int j = 0; j < cnt; j++) {
-            int vb = p.v_off + (kbase + pt[j]) * p.hd;
+            size_t vb = (size_t)p.v_off + (size_t)(kbase + pt[j]) * (size_t)p.hd;
             float w = pe[j];
-            if (d0 < p.hd) acc0 += w * cc_kvf(vc, vb + d0);
-            if (d1 < p.hd) acc1 += w * cc_kvf(vc, vb + d1);
+            if (d0 < p.hd) acc0 += w * cc_kvf_s(vc, vb + d0, sc_off, p.hd);
+            if (d1 < p.hd) acc1 += w * cc_kvf_s(vc, vb + d1, sc_off, p.hd);
         }
         m = mn;
         __syncthreads();
@@ -1273,8 +1292,9 @@ __global__ static void __launch_bounds__(32 * NW) cc_attn_f2(const float *__rest
                 [[maybe_unused]] float4 kv = make_float4(0.f, 0.f, 0.f, 0.f), vv = kv;
                 if (key < nt) {
                     size_t at = (size_t)(g * p.cap + (ring ? key % ring : key)) * HD + d;
-                    if constexpr (pass != CC_F2_READ_QK) kv = cc_kv4(kc, p.k_off + at);
-                    if constexpr (pass != CC_F2_WRITE_QK) vv = cc_kv4(vc, p.v_off + at);
+                    const size_t sc_off = (size_t)p.KVH * (size_t)p.cap * (size_t)HD;
+                    if constexpr (pass != CC_F2_READ_QK) kv = cc_kv4_s(kc, p.k_off + at, sc_off, HD);
+                    if constexpr (pass != CC_F2_WRITE_QK) vv = cc_kv4_s(vc, p.v_off + at, sc_off, HD);
                 }
                 if constexpr (pass != CC_F2_READ_QK) cc_f2_put(sK + kl * LD + d, kv, 1.f);
                 if constexpr (pass != CC_F2_WRITE_QK) cc_f2_put(sV + kl * LD + d, vv, 1.f);
@@ -4982,7 +5002,7 @@ static int cc_attn_s_blocks(int nmax, int hc) {
     }
     return best;
 }
-#define CC_ATTN_DEC_ROWS 8   /* a decode step's or a verify's rows (every engine's verify) */
+#define CC_ATTN_DEC_ROWS 12   /* a decode step's or a verify's rows (every engine's verify, up to 11 drafts) */
 template <typename KT>
 static __device__ __forceinline__ void cc_attn_dec_dev(const float *__restrict__ q, const KT *__restrict__ kc,
         const KT *__restrict__ vc, float *__restrict__ o, const float *__restrict__ gt, float *__restrict__ xs,
@@ -5007,12 +5027,13 @@ static __device__ __forceinline__ void cc_attn_dec_dev(const float *__restrict__
         for (int d = tid; d < hd; d += 256) qs[d] = q[qb + d];
         __syncthreads();
         int kbase = kvh * p.cap;
+        const size_t sc_off = (size_t)p.KVH * (size_t)p.cap * (size_t)hd;
         for (int j = tid; j < cnt; j += 256) { int t = list ? sel[lb + 1 + t0 + j] : t0 + j; pt[j] = ring ? t % ring : t; }
         __syncthreads();
         for (int j = wp; j < cnt; j += 8) {
-            const KT *kr = kc + p.k_off + (size_t)(kbase + pt[j]) * hd;
+            size_t kb = (size_t)p.k_off + (size_t)(kbase + pt[j]) * hd;
             float a = 0.f;
-            for (int d = lane; d < hd; d += 32) a += qs[d] * cc_kvf(kr, d);
+            for (int d = lane; d < hd; d += 32) a += qs[d] * cc_kvf_s(kc, kb + d, sc_off, hd);
             for (int m = 16; m > 0; m >>= 1) a += cc_shfl_xor(a, m);
             if (lane == 0) sc[j] = a * p.scale;
         }
@@ -5034,7 +5055,7 @@ static __device__ __forceinline__ void cc_attn_dec_dev(const float *__restrict__
         for (int g = 0; g < 8; g++) l += red[g];
         for (int d = tid; d < hd; d += 256) {
             float acc = 0.f;
-            for (int j = 0; j < cnt; j++) acc += sc[j] * cc_kvf(vc, p.v_off + (size_t)(kbase + pt[j]) * hd + d);
+            for (int j = 0; j < cnt; j++) acc += sc[j] * cc_kvf_s(vc, p.v_off + (size_t)(kbase + pt[j]) * hd + d, sc_off, hd);
             xs[xo + 4 + d] = acc;
         }
         if (tid == 0) { xs[xo] = M; xs[xo + 1] = l; }
@@ -5153,9 +5174,10 @@ static __device__ __forceinline__ void cc_attn_decg_dev(const float *__restrict_
             if (j < cnt) {
                 int pos = sl ? spos[j] : (ring ? (t0 + j) % ring : t0 + j);
                 size_t kr = p.k_off + (size_t)(kbase + pos) * hd;
+                const size_t sc_off = (size_t)p.KVH * (size_t)p.cap * (size_t)hd;
 #pragma unroll 4
                 for (int c = part; c < NV; c += TPP) {
-                    float4 kk = cc_kv4(kc, kr + 4 * c);
+                    float4 kk = cc_kv4_s(kc, kr + 4 * c, sc_off, hd);
 #pragma unroll
                     for (int g = 0; g < G; g++) {
                         float4 x = qv[g * NV + c];
@@ -5179,9 +5201,10 @@ static __device__ __forceinline__ void cc_attn_decg_dev(const float *__restrict_
         for (int j = wp; j < cnt; j += 8) {
             int pos = sl ? spos[j] : (ring ? (t0 + j) % ring : t0 + j);
             size_t kr = p.k_off + (size_t)(kbase + pos) * hd;
+            const size_t sc_off = (size_t)p.KVH * (size_t)p.cap * (size_t)hd;
             float4 kk[2];
 #pragma unroll
-            for (int i = 0; i < 2; i++) { int c = lane + 32 * i; kk[i] = c < NV ? cc_kv4(kc, kr + 4 * c) : make_float4(0.f, 0.f, 0.f, 0.f); }
+            for (int i = 0; i < 2; i++) { int c = lane + 32 * i; kk[i] = c < NV ? cc_kv4_s(kc, kr + 4 * c, sc_off, hd) : make_float4(0.f, 0.f, 0.f, 0.f); }
             float a[G];
 #pragma unroll
             for (int g = 0; g < G; g++) a[g] = 0.f;
@@ -5216,9 +5239,10 @@ static __device__ __forceinline__ void cc_attn_decg_dev(const float *__restrict_
             if (j < cnt) {
                 int pos = sl ? spos[j] : (ring ? (t0 + j) % ring : t0 + j);
                 size_t kr = p.k_off + (size_t)(kbase + pos) * hd;
+                const size_t sc_off = (size_t)p.KVH * (size_t)p.cap * (size_t)hd;
 #pragma unroll 4
                 for (int c = part; c < NV; c += tpp) {
-                    float4 kk = cc_kv4(kc, kr + 4 * c);
+                    float4 kk = cc_kv4_s(kc, kr + 4 * c, sc_off, hd);
 #pragma unroll
                     for (int g = 0; g < G; g++) {
                         float4 x = qv[g * NV + c];
@@ -5285,11 +5309,12 @@ static __device__ __forceinline__ void cc_attn_decg_dev(const float *__restrict_
 #pragma unroll
     for (int g = 0; g < G; g++) acc[g] = make_float4(0.f, 0.f, 0.f, 0.f);
     /* four positions' loads in flight, then their sums in position order (the bits of one at a time) */
+    const size_t vsc_off = (size_t)p.KVH * (size_t)p.cap * (size_t)hd;
     int j = grp;
     for (; j + 3 * NG < cnt; j += 4 * NG) {
         float4 v[4];
 #pragma unroll
-        for (int u = 0; u < 4; u++) { int jj = j + u * NG; int pos = sl ? spos[jj] : (ring ? (t0 + jj) % ring : t0 + jj); v[u] = cc_kv4(vc, p.v_off + (size_t)(kbase + pos) * hd + 4 * c); }
+        for (int u = 0; u < 4; u++) { int jj = j + u * NG; int pos = sl ? spos[jj] : (ring ? (t0 + jj) % ring : t0 + jj); v[u] = cc_kv4_s(vc, p.v_off + (size_t)(kbase + pos) * hd + 4 * c, vsc_off, hd); }
 #pragma unroll
         for (int u = 0; u < 4; u++)
 #pragma unroll
@@ -5300,7 +5325,7 @@ static __device__ __forceinline__ void cc_attn_decg_dev(const float *__restrict_
     }
     for (; j < cnt; j += NG) {
         int pos = sl ? spos[j] : (ring ? (t0 + j) % ring : t0 + j);
-        float4 v = cc_kv4(vc, p.v_off + (size_t)(kbase + pos) * hd + 4 * c);
+        float4 v = cc_kv4_s(vc, p.v_off + (size_t)(kbase + pos) * hd + 4 * c, vsc_off, hd);
 #pragma unroll
         for (int g = 0; g < G; g++) {
             float w = sc[g * 256 + j];
@@ -6781,21 +6806,62 @@ __global__ static void cc_kv_append_k(void *__restrict__ d1, const float *__rest
     reinterpret_cast<float *>(d1)[di] = s1[si];
     if (d2) reinterpret_cast<float *>(d2)[di] = s2[si];
 }
+/* INT8 KV append (1 warp per (s, h)), writes int8_t[len] + trailing float scale at KVH*cap*len. */
+__global__ static void __launch_bounds__(32) cc_kv_append_i8_k(
+        void *__restrict__ d1, const float *__restrict__ s1,
+        void *__restrict__ d2, const float *__restrict__ s2,
+        CcKvAppend p, int *__restrict__ stp) {
+    COLI_PDL_WAIT();
+    const int idx = (int)blockIdx.x, lane = (int)threadIdx.x;
+    const int h = idx % p.heads, s = idx / p.heads;
+    int t = stp ? stp[CC_STEP_POS] + s : p.dst_off + s;
+    if (stp && (t < 0 || (p.ring <= 0 && t >= p.cap))) { if (lane == 0) cc_step_err(stp, CC_STEP_ERR_KV); return; }
+    if (p.ring > 0) t %= p.ring;
+    const size_t sc_off = (size_t)p.heads * (size_t)p.cap * (size_t)p.len;
+    const size_t hp = (size_t)h * (size_t)p.cap + (size_t)t;
+    const size_t di = hp * (size_t)p.len;
+    const size_t si = (size_t)p.src_off + (size_t)s * (size_t)p.src_row + (size_t)h * (size_t)p.src_head;
+    auto quant_one = [&](void *dst, const float *src) {
+        float amax = 0.f;
+        for (int j = lane; j < p.len; j += 32) amax = fmaxf(amax, fabsf(src[si + j]));
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float sc = amax > 0.f ? amax / 127.0f : 0.f;
+        const float inv = amax > 0.f ? 127.0f / amax : 0.f;
+        int8_t *dq = reinterpret_cast<int8_t *>(dst) + di;
+        for (int j = lane; j < p.len; j += 32) {
+            int q = (int)__float2int_rn(src[si + j] * inv);
+            dq[j] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+        }
+        if (lane == 0) reinterpret_cast<float *>(reinterpret_cast<int8_t *>(dst) + sc_off)[hp] = sc;
+    };
+    quant_one(d1, s1);
+    if (d2 && s2) quant_one(d2, s2);
+    COLI_PDL_LAUNCH_DEPENDENTS();
+}
 static int cc_kv_append_s(CcBuf *dst, CcBuf *src, CcBuf *dst2, CcBuf *src2, CcBuf *step, const CcKvAppend *p) {
     CcCtx *c = live();
     if (!c || !dst || !src || !p || !dst->d || !src->d || !cc_step_rec(step, p->step_off)) return 0;
-    if (p->S < 1 || p->heads < 1 || p->len < 1 || p->cap < 1 || p->ring < 0 || (p->ring > 0 && p->ring != p->cap) || (p->half != 0 && p->half != 1) ||
+    if (p->S < 1 || p->heads < 1 || p->len < 1 || p->cap < 1 || p->ring < 0 || (p->ring > 0 && p->ring != p->cap) || (p->half < 0 || p->half > 2) ||
         p->dst_off < 0 || p->dst_head < 0 || p->dst_pos < 0 || p->src_off < 0 || p->src_row < 0 || p->src_head < 0) return 0;
     if ((dst2 == nullptr) != (src2 == nullptr) || dst == src || (dst2 && (dst2 == src2 || dst2 == dst || !dst2->d || !src2->d))) return 0;
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
-    if (p->half) return 0;
+    if (p->half) return 0;   /* no float16/int8 cache on HIP */
 #endif
+    int *stp = reinterpret_cast<int *>(step->d) + p->step_off;
+    if (p->half == 2) {
+        const size_t need = (size_t)p->heads * (size_t)p->cap * ((size_t)p->len + 4u);
+        const long long sn = (long long)p->src_off + (long long)(p->S - 1) * p->src_row + (long long)(p->heads - 1) * p->src_head + p->len;
+        if (need > dst->bytes || (size_t)sn * 4 > src->bytes || (dst2 && (need > dst2->bytes || (size_t)sn * 4 > src2->bytes))) return 0;
+        coli_launch(cc_kv_append_i8_k, (unsigned)(p->S * p->heads), 32, 0, c->stream,
+                    (void *)dst->d, fp(src), dst2 ? (void *)dst2->d : nullptr, fp(src2), *p, stp);
+        return launched(c, "kv append i8 (step)");
+    }
     const size_t es = p->half ? 2 : 4;
     const long long dn = (long long)p->dst_off + (long long)(p->heads - 1) * p->dst_head + (long long)(p->cap - 1) * p->dst_pos + p->len;
     const long long sn = (long long)p->src_off + (long long)(p->S - 1) * p->src_row + (long long)(p->heads - 1) * p->src_head + p->len;
     if ((size_t)dn * es > dst->bytes || (size_t)sn * 4 > src->bytes || (dst2 && ((size_t)dn * es > dst2->bytes || (size_t)sn * 4 > src2->bytes)))
         return 0;
-    int *stp = reinterpret_cast<int *>(step->d) + p->step_off;
     const size_t tot = (size_t)p->S * p->heads * p->len;
     if (p->half) coli_launch(cc_kv_append_k<true>, grid1(tot, 256), 256, 0, c->stream, (void *)dst->d, fp(src), dst2 ? (void *)dst2->d : nullptr, fp(src2), *p, stp);
     else coli_launch(cc_kv_append_k<false>, grid1(tot, 256), 256, 0, c->stream, (void *)dst->d, fp(src), dst2 ? (void *)dst2->d : nullptr, fp(src2), *p, stp);
@@ -6904,7 +6970,7 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_sk(const float *__res
 static int cc_attn_s_plan(CcCtx *c, const CcAttnS *ps, int *split, int *gq, int *hc, int *nb, size_t *need) {
     const CcAttn *p = &ps->a;
     if (p->S < 1 || p->S > CC_ATTN_S_ROWS || p->S > CC_ATTN_DEC_ROWS || p->H < 1 || p->KVH < 1 || p->H % p->KVH || p->hd < 1 ||
-        p->hd > 256 || ps->nmax < 1 || (ps->half != 0 && ps->half != 1)) return 0;
+        p->hd > 256 || ps->nmax < 1 || (ps->half < 0 || ps->half > 2)) return 0;
     static int fl = -1;
     if (fl < 0) { const char *e = getenv("COLI_CUDA_CHAIN_FLASH"); fl = e && *e ? atoi(e) : 16; if (fl < 0) fl = 0; }
     static int dec = -1;
@@ -6990,9 +7056,39 @@ static int cc_attn_s_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, Cc
                 fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), c->sdec, *p, 1, nb, hc, ls, stp, ps->nmax);
     return launched(c, "attn (step, positions in blocks)");
 }
+static int cc_attn_s_i8(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, CcBuf *step, const CcAttnS *ps) {
+    CcCtx *c = live();
+    if (!c || !ps || !q || !kc || !vc || !o || !cc_step_rec(step, ps->step_off)) return 0;
+    const CcAttn *p = &ps->a;
+    if ((p->has_gate && !gate) || (p->sel_row > 0 && !sel)) return 0;
+    int split, gq, hc, nb; size_t need;
+    if (!cc_attn_s_plan(c, ps, &split, &gq, &hc, &nb, &need)) return 0;
+    const int *sp = sel ? (const int *)sel->d : nullptr;
+    int *stp = reinterpret_cast<int *>(step->d) + ps->step_off;
+    if (!split) {
+        coli_launch(cc_attn_sk<int8_t>, dim3((unsigned)p->H, (unsigned)p->S), 128, 0, c->stream, fp(q), kvp<int8_t>(kc), kvp<int8_t>(vc), fpw(o), fp(gate), sp, *p, stp, 0);
+        return launched(c, "attn i8 (step)");
+    }
+    if (!cc_sdec_grow(c, need)) return 0;
+    coli_launch(cc_attn_sk<int8_t>, dim3((unsigned)p->H, (unsigned)p->S), 128, 0, c->stream, fp(q), kvp<int8_t>(kc), kvp<int8_t>(vc), fpw(o), fp(gate), sp, *p, stp, CC_ATTN_DEC_MIN);
+    if (!launched(c, "attn i8 (step)")) return 0;
+    const int *ls = p->sel_row > 0 ? sp : nullptr;
+    if (gq == 12 && p->hd == 256) {
+        int rows = p->S > 1;
+        dim3 g = rows ? dim3((unsigned)p->S, (unsigned)p->KVH, (unsigned)nb) : dim3((unsigned)p->KVH, (unsigned)nb, (unsigned)p->S);
+        size_t sm = (size_t)12 * (p->hd + 256) * sizeof(float);
+        coli_launch(cc_attn_decg_sk<12, 4, int8_t>, g, 256, sm, c->stream, fp(q), kvp<int8_t>(kc), kvp<int8_t>(vc), c->sdec, *p, nb, hc, 4, rows, ls, (const int *)stp, ps->nmax);
+    } else {
+        coli_launch(cc_attn_dec_sk<int8_t>, dim3((unsigned)p->H, (unsigned)nb, (unsigned)p->S), 256, 0, c->stream, fp(q), kvp<int8_t>(kc), kvp<int8_t>(vc), fpw(o), fp(gate), c->sdec, *p, 0, nb, p->H, ls, stp, ps->nmax);
+        hc = p->H;
+    }
+    coli_launch(cc_attn_dec_sk<int8_t>, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(q), kvp<int8_t>(kc), kvp<int8_t>(vc), fpw(o), fp(gate), c->sdec, *p, 1, nb, hc, ls, stp, ps->nmax);
+    return launched(c, "attn i8 (step, blocks)");
+}
 static int cc_attn_s(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, CcBuf *step, const CcAttnS *p) {
     if (!p) return 0;
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    if (p->half == 2) return cc_attn_s_i8(q, kc, vc, o, gate, sel, step, p);
     if (p->half) return cc_attn_s_t<__half>(q, kc, vc, o, gate, sel, step, p);
 #else
     if (p->half) return 0;
@@ -7455,6 +7551,88 @@ static int cc_sample_rows(CcBuf *logits, size_t off, CcBuf *prm, CcBuf *scr, CcB
 #define CC_SAMPLE_OP nullptr   /* HIP: the host samples */
 #endif
 
+static int cc_kv_copy_i8(CcBuf *dst, CcBuf *src, CcBuf *dst2, CcBuf *src2, int pos_base, int S, int heads, int cap, int len) {
+    CcCtx *c = live();
+    if (!c || !dst || !src || !dst->d || !src->d || S < 1 || heads < 1 || len < 1 || pos_base < 0 || pos_base + S > cap) return 0;
+    const size_t need = (size_t)heads * (size_t)cap * ((size_t)len + 4u);
+    if (need > dst->bytes || (size_t)S * heads * len * 4u > src->bytes) return 0;
+    if (dst2 && (!src2 || !dst2->d || !src2->d || need > dst2->bytes || (size_t)S * heads * len * 4u > src2->bytes)) return 0;
+    CcKvAppend ka = { S, heads, len, 2, 0, cap, pos_base, cap * len, len, 0, heads * len, len, 0 };
+    coli_launch(cc_kv_append_i8_k, (unsigned)(S * heads), 32, 0, c->stream,
+                (void *)dst->d, fp(src), dst2 ? (void *)dst2->d : nullptr, src2 ? fp(src2) : nullptr, ka, (int *)nullptr);
+    return launched(c, "kv copy i8");
+}
+static int cc_attn_i8(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, const CcAttn *p) {
+    CcCtx *c = live();
+    if (!c || !p || !q || !kc || !vc || !o || p->S < 1 || p->H < 1 || p->KVH < 1 || p->H % p->KVH) return 0;
+    if ((p->has_gate && !gate) || (p->sel_row > 0 && !sel)) return 0;
+    const int *sp = sel ? (const int *)sel->d : nullptr;
+    const int G = p->H / p->KVH;
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    if (p->S >= 16 && p->hd == 256 && c->major >= 8 &&
+        ((p->q_off | p->q_row | p->q_seg | p->k_off | p->v_off) % 4) == 0) {
+        if (64 % G == 0) {
+            dim3 fg((unsigned)((p->S + 64 / G - 1) / (64 / G)), (unsigned)p->KVH);
+            static int f2_i8_ok = 0;
+            if (cc_f2_256<32, int8_t>(c, f2_i8_ok, fg, q, kc, vc, o, gate, p, G, 0, (const float *)nullptr, 0, 0, sp))
+                return launched(c, "attn i8 flash");
+        } else if (48 % G == 0) {
+            static int w6 = -1;
+            if (w6 < 0) { const char *e = getenv("COLI_CUDA_ATTN_F2_WARPS"); w6 = !(e && atoi(e) == 3); }
+            if (w6 && 96 % G == 0) {
+                dim3 f6((unsigned)((p->S + 96 / G - 1) / (96 / G)), (unsigned)p->KVH);
+                static int f2_i8_b6 = 0;
+                if (cc_f2_256<32, int8_t, 6>(c, f2_i8_b6, f6, q, kc, vc, o, gate, p, G, 0, (const float *)nullptr, 0, 0, sp))
+                    return launched(c, "attn i8 flash (6w)");
+            }
+            dim3 f3((unsigned)((p->S + 48 / G - 1) / (48 / G)), (unsigned)p->KVH);
+            static int f2_i8_b3 = 0, f2_i8_m3 = 0;
+            if (cc_f2_256<32, int8_t, 3>(c, f2_i8_b3, f3, q, kc, vc, o, gate, p, G, 0, (const float *)nullptr, 0, 0, sp) ||
+                cc_f2_256<16, int8_t, 3>(c, f2_i8_m3, f3, q, kc, vc, o, gate, p, G, 0, (const float *)nullptr, 0, 0, sp))
+                return launched(c, "attn i8 flash (3w)");
+        }
+    }
+    const int nt = p->pos_base + p->S;
+    if (p->S <= CC_ATTN_DEC_ROWS && G == 12 && p->hd == 256 && nt >= CC_ATTN_DEC_MIN && p->k_off == 0 && p->v_off == 0) {
+        int k = CC_ATTN_DEC_MIN - (p->pos_base + 1);
+        if (k > 0) {
+            CcAttn a = *p; a.S = k;
+            coli_launch(cc_attn_k<int8_t>, dim3((unsigned)p->H, (unsigned)k), 128, 0, c->stream,
+                        fp(q), kvp<int8_t>(kc), kvp<int8_t>(vc), fpw(o), fp(gate), sp, a, 0, (const float *)nullptr, 0, 0);
+            if (!launched(c, "attn i8")) return 0;
+            CcAttn b = *p; b.S -= k; b.pos_base += k; b.q_off += k * p->q_row; b.o_off += k * p->o_row; b.g_off += k * p->g_row;
+            if (b.sel_row > 0) b.sel_off += k * p->sel_row;
+            return cc_attn_i8(q, kc, vc, o, gate, sel, &b);
+        }
+        int hc = 4 * p->KVH, nb = 1;
+        for (int r = 0; r < p->S; r++) {
+            int n = p->pos_base + r + 1, L = cc_attn_dec_len(n, hc), m = (n + L - 1) / L;
+            if (p->sel_row > 0) {
+                int nl = n < p->sel_row - 1 ? n : p->sel_row - 1;
+                int ml = cc_attn_s_blocks(nl, hc);
+                if (ml > m) m = ml;
+            }
+            if (m > nb) nb = m;
+        }
+        size_t need = (size_t)p->S * p->H * nb * (p->hd + 4) * sizeof(float);
+        if (cc_sdec_grow(c, need)) {
+            int rows = p->S > 1;
+            dim3 g = rows ? dim3((unsigned)p->S, (unsigned)p->KVH, (unsigned)nb) : dim3((unsigned)p->KVH, (unsigned)nb, (unsigned)p->S);
+            size_t sm = (size_t)12 * (p->hd + 256) * sizeof(float);
+            const int *ls = p->sel_row > 0 ? sp : nullptr;
+            coli_launch(cc_attn_decg_k<12, 4, int8_t>, g, 256, sm, c->stream,
+                        fp(q), kvp<int8_t>(kc), kvp<int8_t>(vc), c->sdec, *p, nb, 0, 0, hc, 4, rows, ls);
+            coli_launch(cc_attn_dec_k<int8_t>, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream,
+                        fp(q), kvp<int8_t>(kc), kvp<int8_t>(vc), fpw(o), fp(gate), c->sdec, *p, 1, nb, 0, (const float *)nullptr, 0, 0, hc, ls);
+            return launched(c, "attn i8 decg");
+        }
+    }
+#endif
+    coli_launch(cc_attn_k<int8_t>, dim3((unsigned)p->H, (unsigned)p->S), 128, 0, c->stream,
+                fp(q), kvp<int8_t>(kc), kvp<int8_t>(vc), fpw(o), fp(gate), sp, *p, 0, (const float *)nullptr, 0, 0);
+    return launched(c, "attn i8");
+}
+
 static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS; }
 static const ColiCudaChainOps g_cc_ops = {
     sizeof(ColiCudaChainOps),
@@ -7514,5 +7692,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_wait_ge, cc_flag_set,
     cc_side_begin, cc_side_switch, cc_side_end,
     CC_SAMPLE_OP,                                  /* sample_rows (Q36_GPU_SAMPLE) */
+    cc_kv_copy_i8, cc_attn_i8,                     /* INT8 GPU KV cache (Q38_CC_KV8) */
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

@@ -72,7 +72,8 @@ typedef struct {
 } Q38CCLane;
 typedef struct {
     int ok, failed, rows, cap, dev;
-    int kvh;                          /* the K/V mirrors in float16 (q38cc_kvh) */
+    int kvh;                          /* the K/V mirrors: 0=fp32, 1=fp16 (q38_kv16), 2=int8 (Q38_CC_KV8) */
+    int kv_d, kv_h;                   /* head_dim and kv_heads cached for INT8 mirror scale offset */
     int kv_kind, ik_kind, pk_kind;    /* buffer placement for kc/vc, ik, pk (CC_DEV or CC_DOWN host-mapped spill) */
     int nl, head;                     /* every layer, and the final mixer and lm_head */
     size_t prm_floats;
@@ -464,9 +465,13 @@ static int q38cc_head_card_on(Model *m) {
 static size_t q38cc_head_card_stride(const Cfg *c) {
     return 2 * Q38CC_PAD(gq_row_bytes(GQ_Q2_0, c->hidden) * c->inter) + Q38CC_PAD(gq_row_bytes(GQ_Q2_0, c->inter) * c->hidden);
 }
-/* the K/V mirrors in float16: the rows rounded to it (q38_kv16) and a backend that reads such a
- * cache (cc_attn_h); a mirror holds their values exactly, in half the device memory */
-static int q38cc_kvh(void) { return q38_kv16() && cc_kvh_ready(); }
+/* the K/V mirrors: 2 = INT8 (Q38_CC_KV8=1), 1 = float16 (q38_kv16 && cc_kvh_ready), 0 = float32 */
+static int q38cc_kvh(void) {
+    static int e8 = -1;
+    if (e8 < 0) { const char *e = getenv("Q38_CC_KV8"); e8 = e && *e == '1'; }
+    if (e8 && cc_kv8_ready()) return 2;
+    return q38_kv16() && cc_kvh_ready();
+}
 /* a row's floats in the chain's buffers (q38cc_bufs), positions up to cap */
 static size_t q38cc_row_floats(const Cfg *c, size_t cap) {
     size_t W = c->hc_width, H = c->hidden, QH = c->q_heads, D = c->head_dim, V = (size_t)c->dn_vheads * c->dn_vdim, E = c->experts;
@@ -521,7 +526,10 @@ static size_t q38cc_reserve_bytes(Model *m) {
     ctx = q38cc_kv_init_cap(m, ctx);
     size_t F = 4, cap = (size_t)(ctx > 0 ? ctx : 1), kvo = (size_t)c->kv_heads * c->head_dim, idx = (size_t)c->idx_dim;
     size_t nb = cap / (c->idx_ratio > 0 ? c->idx_ratio : 1) + 1, b = 0;
-    b += (size_t)n_attn * (2 * kvo * cap * (q38cc_kvh() ? 2 : F) + (idx * cap + idx * nb) * F);
+    const int kvh = q38cc_kvh();
+    size_t kv_one = kvh == 2 ? (size_t)c->kv_heads * cap * ((size_t)c->head_dim + 4u)
+                             : kvo * cap * (kvh ? 2u : F);
+    b += (size_t)n_attn * (2 * kv_one + (idx * cap + idx * nb) * F);
     b += (size_t)(L + head - n_attn) * 2 * ((size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim + (size_t)c->dn_conv_dim * (c->dn_convk - 1)) * F;
     size_t W = c->hc_width, H = c->hidden, E = c->experts;
     b += (size_t)q38cc_rows_env() * q38cc_row_floats(c, cap) * F + 2 * (size_t)c->vocab * F;
@@ -704,6 +712,9 @@ static Q38CChain *q38cc_setup(Model *m, int mux_slots) {
     if (ch->dev < 0) { fprintf(stderr, "[chain] qwen38: the tier placed no trunk matrix (Q38_TRUNK_GPU); the chain stays off\n"); return NULL; }
     if (!cc_init(ch->dev)) { fprintf(stderr, "[chain] qwen38: the chain's context on device %d did not come up\n", ch->dev); return NULL; }
     ch->kvh = q38cc_kvh();
+    if (mux_slots > 1 && ch->kvh == 2) ch->kvh = q38_kv16() && cc_kvh_ready();
+    ch->kv_d = c->head_dim; ch->kv_h = c->kv_heads;
+    if (ch->kvh == 2) fprintf(stderr, "[chain] qwen38: K/V mirrors in INT8 (Q38_CC_KV8=1, 2x VRAM capacity)\n");
     if (q38_kv16() && !ch->kvh && !cc_kv16_ready()) {
         fprintf(stderr, "[chain] qwen38: the CUDA backend neither holds a float16 cache nor rounds to one (Q38_KV=f16); the chain stays off\n");
         return NULL;
@@ -858,6 +869,31 @@ static int q38cc_bufs(Q38CChain *ch, Model *m, int rows) {
  * mirror at element at (float16 mirror when ch->kvh, else float32 mirror). */
 static int q38cc_kv_up(const Q38CChain *ch, CcBuf *dst, size_t at, const void *base, int64_t idx, size_t n) {
     const int kv16 = q38_kv16();
+    if (ch->kvh == 2) {
+        int D = ch->kv_d, KVH = ch->kv_h;
+        size_t npos = n / (size_t)D;
+        int8_t *q8 = (int8_t *)malloc(n);
+        float *sc = (float *)malloc(npos * sizeof(float));
+        float *tmp = kv16 ? (float *)malloc((size_t)D * sizeof(float)) : NULL;
+        if (!q8 || !sc || (kv16 && !tmp)) { free(q8); free(sc); free(tmp); return 0; }
+        for (size_t p = 0; p < npos; p++) {
+            const float *src;
+            if (kv16) { kv16_unpack(tmp, (const uint16_t *)base + idx + (int64_t)(p * (size_t)D), D); src = tmp; }
+            else src = (const float *)base + idx + (int64_t)(p * (size_t)D);
+            float amax = 0.f;
+            for (int d = 0; d < D; d++) { float a = fabsf(src[d]); if (a > amax) amax = a; }
+            sc[p] = amax > 0.f ? amax / 127.0f : 0.f;
+            float inv = amax > 0.f ? 127.0f / amax : 0.f;
+            for (int d = 0; d < D; d++) {
+                int q = (int)lrintf(src[d] * inv);
+                q8[p * (size_t)D + (size_t)d] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
+            }
+        }
+        size_t sc_off = (size_t)KVH * (size_t)ch->cap * (size_t)D / 4u + at / (size_t)D;
+        int ok = cc_write(dst, at / 4u, q8, n) && cc_write(dst, sc_off, sc, npos * sizeof(float));
+        free(q8); free(sc); free(tmp);
+        return ok;
+    }
     if (ch->kvh && kv16)   /* host and mirror both float16: direct copy (at even: whole floats) */
         return cc_write(dst, at / 2, (const uint16_t *)base + idx, n * sizeof(uint16_t));
     if (!ch->kvh && !kv16)
@@ -942,8 +978,8 @@ static int q38cc_mirror_ensure(Q38CChain *ch, Model *m, int need) {
         int nbmax = target / R + 1;
         int n_attn = 0;
         for (int i = 0; i < nlayers; i++) n_attn += q38cc_attn_at(c, i) != 0;
-        size_t kv_es = ch->kvh ? 2 : 4;
-        size_t one_kv = (size_t)kvo * (size_t)target * kv_es;
+        size_t one_kv = ch->kvh == 2 ? (size_t)KVH * (size_t)target * ((size_t)D + 4u)
+                                     : (size_t)kvo * (size_t)target * (ch->kvh ? 2u : 4u);
         size_t one_ik = (size_t)ID * (size_t)target * 4;
         size_t one_pk = (size_t)ID * (size_t)nbmax * 4;
         size_t tot_kv = (size_t)n_attn * 2 * one_kv;
@@ -1021,9 +1057,18 @@ static int q38cc_mirror_ensure(Q38CChain *ch, Model *m, int need) {
                         size_t soff = (size_t)h * (size_t)old_cap * (size_t)D;
                         size_t doff = (size_t)h * (size_t)target * (size_t)D;
                         size_t nfloats = (size_t)valid * (size_t)D;
-                        if (ch->kvh) { soff /= 2; doff /= 2; nfloats /= 2; }
-                        cok = cc_copy(nkc, doff, ch->kc[i], soff, nfloats) &&
-                              cc_copy(nvc, doff, ch->vc[i], soff, nfloats);
+                        if (ch->kvh == 2) {
+                            size_t sc_s = (size_t)KVH * (size_t)old_cap * (size_t)D / 4u + (size_t)h * (size_t)old_cap;
+                            size_t sc_d = (size_t)KVH * (size_t)target * (size_t)D / 4u + (size_t)h * (size_t)target;
+                            cok = cc_copy(nkc, doff / 4u, ch->kc[i], soff / 4u, nfloats / 4u) &&
+                                  cc_copy(nvc, doff / 4u, ch->vc[i], soff / 4u, nfloats / 4u) &&
+                                  cc_copy(nkc, sc_d, ch->kc[i], sc_s, (size_t)valid) &&
+                                  cc_copy(nvc, sc_d, ch->vc[i], sc_s, (size_t)valid);
+                        } else {
+                            if (ch->kvh) { soff /= 2; doff /= 2; nfloats /= 2; }
+                            cok = cc_copy(nkc, doff, ch->kc[i], soff, nfloats) &&
+                                  cc_copy(nvc, doff, ch->vc[i], soff, nfloats);
+                        }
                     }
                     cok = cok && cc_copy(nik, 0, ch->ik[i], 0, (size_t)valid * (size_t)ID);
                 }
@@ -1201,12 +1246,34 @@ static void q38cc_bank_back(Model *m) {
         for (int k = 0; k < KVH && ok; k++) {
             size_t dev_at = (size_t)k * ch->cap * D, host_at = (size_t)k * m->kv_cap * D, cnt = (size_t)n * D;
             /* offsets in floats (cc_write's): a head of halves starts at dev_at / 2 (dev_at even, as q38cc_kv_up) */
-            for (int w = 0; w < 2 && ok; w++) {
-                CcBuf *src = w ? ch->vc[i] : ch->kc[i];
-                void *dst = q38_kv_at(w ? m->V[i] : m->K[i], (int64_t)host_at);
-                if (ch->kvh == h16) ok = cc_read(src, h16 ? dev_at / 2 : dev_at, dst, cnt * q38_kv_es());
-                else if (ch->kvh) ok = cc_read(src, dev_at / 2, t, cnt * 2) && (kv16_unpack((float *)dst, (const uint16_t *)t, (int64_t)cnt), 1);
-                else ok = cc_read(src, dev_at, t, cnt * 4) && (kv16_pack((uint16_t *)dst, (const float *)t, (int64_t)cnt), 1);
+            if (ch->kvh == 2) {
+                int8_t *q8 = (int8_t *)malloc(cnt);
+                float *sc = (float *)malloc((size_t)n * sizeof(float));
+                float *tmp = (float *)malloc(cnt * sizeof(float));
+                if (!q8 || !sc || !tmp) { free(q8); free(sc); free(tmp); ok = 0; break; }
+                size_t sc_off = (size_t)KVH * (size_t)ch->cap * (size_t)D / 4u + (size_t)k * (size_t)ch->cap;
+                for (int w = 0; w < 2 && ok; w++) {
+                    CcBuf *src = w ? ch->vc[i] : ch->kc[i];
+                    void *dst = q38_kv_at(w ? m->V[i] : m->K[i], (int64_t)host_at);
+                    ok = cc_read(src, dev_at / 4u, q8, cnt) && cc_read(src, sc_off, sc, (size_t)n * sizeof(float));
+                    if (ok) {
+                        for (int pos = 0; pos < n; pos++) {
+                            float s = sc[pos];
+                            for (int d = 0; d < D; d++) tmp[(size_t)pos * D + d] = (float)q8[(size_t)pos * D + d] * s;
+                        }
+                        if (h16) kv16_pack((uint16_t *)dst, tmp, (int64_t)cnt);
+                        else memcpy(dst, tmp, cnt * sizeof(float));
+                    }
+                }
+                free(q8); free(sc); free(tmp);
+            } else {
+                for (int w = 0; w < 2 && ok; w++) {
+                    CcBuf *src = w ? ch->vc[i] : ch->kc[i];
+                    void *dst = q38_kv_at(w ? m->V[i] : m->K[i], (int64_t)host_at);
+                    if (ch->kvh == h16) ok = cc_read(src, h16 ? dev_at / 2 : dev_at, dst, cnt * q38_kv_es());
+                    else if (ch->kvh) ok = cc_read(src, dev_at / 2, t, cnt * 2) && (kv16_unpack((float *)dst, (const uint16_t *)t, (int64_t)cnt), 1);
+                    else ok = cc_read(src, dev_at, t, cnt * 4) && (kv16_pack((uint16_t *)dst, (const float *)t, (int64_t)cnt), 1);
+                }
             }
         }
         ok = ok && cc_read(ch->ik[i], 0, m->IK[i], (size_t)n * ID * 4);
@@ -1490,8 +1557,9 @@ static int q38cc_attn_mid(Q38CChain *ch, Model *m, int i, int n, int pb) {
     }
     size_t ko = (size_t)ch->attn_ord[i] * q38cc_kv_stride(ch, c);
     const int need_hbank = m->K[i] != NULL;
-    ok = (ch->kvh ? cc_copy_regions_h(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions_h(ch->vc[i], ch->v, rg, n * KVH)
-                  : cc_copy_regions(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions(ch->vc[i], ch->v, rg, n * KVH)) &&
+    ok = (ch->kvh == 2 ? cc_kv_copy_i8(ch->kc[i], ch->k, ch->vc[i], ch->v, pb, n, KVH, ch->cap, D)
+          : ch->kvh    ? cc_copy_regions_h(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions_h(ch->vc[i], ch->v, rg, n * KVH)
+                       : cc_copy_regions(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions(ch->vc[i], ch->v, rg, n * KVH)) &&
          cc_copy_regions(ch->ik[i], ch->ip, ri, n);
     if (ok && need_hbank) {
         for (int s = 0; s < n; s++) ri[s] = (CcRegion){ko + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, (size_t)s * ipw + (size_t)IQ * ID, (size_t)ID};
@@ -1517,8 +1585,9 @@ static int q38cc_attn_mid(Q38CChain *ch, Model *m, int i, int n, int pb) {
     CcAttn at = {n, QH, KVH, D, pb, ch->cap, 0, qo, 2 * D, D, qo, 2 * D, 1, 0, QH * D, 0, q38cc_selrow(c),
                  1.f / sqrtf((float)D), 0, 0};
     return ok && cc_qsa(ch->ip, NULL, ch->pk[i], NULL, ch->qsc, ch->sel, &ps) &&
-           (ch->kvh ? cc_attn_h(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->q, ch->sel, &at)
-                    : cc_attn(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->q, ch->sel, &at));
+           (ch->kvh == 2 ? cc_attn_i8(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->q, ch->sel, &at)
+            : ch->kvh    ? cc_attn_h(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->q, ch->sel, &at)
+                         : cc_attn(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->q, ch->sel, &at));
 }
 static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int pb) {
     return q38cc_attn_pre(ch, m, l, i, n) && q38cc_attn_mid(ch, m, i, n, pb) && cc_matmul(q38cc_t(ch, &l->o), ch->ctx, 0, ch->blk, 0, n);
