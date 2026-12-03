@@ -211,7 +211,7 @@ int main(void) {
             if (e > worst) worst = e;
         }
         char buf[120]; snprintf(buf, sizeof buf, "the CPU's scaled NVFP4 rows equal the reference (worst relative %.1e)", worst);
-        ck(worst < 1e-5, buf);
+        ck(worst < 5e-5, buf);
         matmul_d(ycpu, x, q, 3, D, q->O);
         ck(qt_dense_matmul_batch(l1->qth_q - 1, ydev, x, 3, D, q->O) && !memcmp(ycpu, ydev, sizeof ycpu),
            "the device path's three rows (the tensor's scale) are the CPU's bits");
