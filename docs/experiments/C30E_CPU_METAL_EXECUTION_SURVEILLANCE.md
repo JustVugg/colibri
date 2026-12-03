@@ -1,6 +1,6 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Resume anchor (2026-12-03; base checkpoint `dcd0ae22`):** E0 is approved
+**Resume anchor (2026-12-03; base checkpoint `9fafc72b`):** E0 is approved
 static evidence. **E1 remains unqualified**; E2 and C31 have not begun.
 The latest target applicability and mandatory exit obligations are in the
 assessment below (§7, target applicability). First resolve and independently
@@ -1524,6 +1524,17 @@ finding requiring a change to the applicability classes or deferrals.
   backend object `274d5dd8381a92c758905ea010accb4523062d14dd980d6aaccad7c83c4446a3`,
   binary `66fd7a818eafcb02f878cec7f90f4f46b9c0b75e7cbdc760abd2d30e3a134374`.
   Revised fixture requires independent review. Ownership gate remains open.
+- Fresh independent review accepted the revised fixture's **narrow sequential
+  claim** and found no blocker in that claim; it independently verified source
+  hashes, not the binary or execution. It emphasized that neither intentional
+  conflict as the exact refusal cause nor concurrent unmap, independent
+  numerical correctness, attempted GPU dispatch, or GPU lifetime is proved.
+  `c/tools/c30e_owner_fixtures.py` now builds all three focused owner fixtures
+  and their backend in a new temporary directory, uses a restricted child
+  environment and individual timeouts, and explicitly says the result is not
+  E1 qualification. One run completed all three fixtures successfully. This
+  runner is not a source-linked evidence manifest and requires independent
+  review. Further applicable lifecycle and ownership gates remain open.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
