@@ -175,6 +175,34 @@ DeepSeek V4 Flash UD-IQ1_S (82.5 GB) on an RTX PRO 4000 (24 GB, PCIe 4.0 x8) wit
 
 The same models on the CPU, Vulkan and CUDA, one machine and one build: [gpu-parity.md](gpu-parity.md).
 
+### DeepSeek V4 with a GGUF on CUDA: every layer on the CUDA chain (`deepseek_v4_cuchain.h`)
+
+With the dense matrices on the card the CPU still ran everything between them, a host round trip a matrix: the hyper-connections, the compressors, the indexer, the sparse attention. On DeepSeek V4 Flash UD-IQ1_S that was 49 of a decode step's 170 ms (`DSV4_DECODE_PROF`). A forward of a prompt chunk or of a decode step now runs every layer on the card, the Vulkan chain's layout (`deepseek_v4_chain.h`) op for op on `cuda_chain.cu`'s ops and their DeepSeek twins (`cuda_dsv4c.cuh`):
+
+- **A layer:** frame A1 (the FFN branch of the layer before written back, the attention site's split, collapse and norm, the attention with the compressor, the indexer's keys, queries, scores and top-k on a ratio-4 layer, the sparse attention with the sink, `wo_a` by its output groups and `wo_b`, the FFN site's split, collapse and norm, its rows down to the host), the host's routed experts (`coli_v4_moe_routed`: the router, the tier's batch and the CPU's share) while frame A2 runs the shared expert.
+- **The roundings:** V4 rounds to bf16 after nearly every step and an fp8 matrix's input to E4M3 per 128, the indexer's keys and queries through the Hadamard transform to E2M1: the chain rounds where the CPU does (`cc_ds_round`, `cc_ds_swiglu`, bit for bit against the engine's C in `tests/test_cuda_dsv4c.cu`). A 908-token prompt and 48 tokens gave the same greedy text as the CPU's path with every matrix on the card.
+- **The matrices:** `cu_dense.h`'s copies, the per-call path's own (`cud_tensor`); the loader's bf16 and f32 rows (unsloth's compressor and indexer matrices, the mHC mixes) as their ggml types. The block matrices and the head go up in one allocation before the tier sizes itself (`v4u_preload`, `cu_dense.h`'s arena): uploaded at their first use, after the tier had filled the card, they took about 1 GiB more than their bytes (898 allocations' rounding) and the head (UD-IQ1_S's Q4_K, 298 MB) found no room, the CPU reading it every token.
+- **The state:** the window ring, the compressed rows, the compressors' rings, the indexer's keys and ring go up as far as the card does not hold them and come back as the CPU would leave them; every host write lowers the card's watermarks. The compressed rows are planned at the served context up to 16384 positions (the tier leaves them and a chunk's scratch: 524 MiB at V4 Flash's), past it they grow with the conversation.
+- **Not here:** a forward past the attention's 3072 entries, a model whose matrices the card does not hold, `KV_SLOTS` above 1: the CPU runs those layers between the card's matrices, as before. `COLI_CUDA_V4_CHAIN=0`: never. `COLI_CUDA_V4_ROWS`: a prompt chunk's rows (256).
+
+The README's protocol on an RTX PRO 4000 (PCIe 4.0 x8), an i5-13500 and 62 GB of RAM, `coli serve` with `COLI_CUDA=1` (the tier's recipe `coli` sets for V4 Flash there: the engine's cache at its least, the partial promotions and the hybrid split), a 1000-token prompt and 300 tokens, four answers a serve, two serves a side alternated in each table:
+
+| | the CPU between the matrices | the CUDA chain, the head on the CPU |
+|---|---|---|
+| prompt, the first answer | 20.3-21.0 tok/s | 32.6-32.7 tok/s |
+| prompt, the later ones | 27.4-28.0 tok/s | 54.6-59.2 tok/s |
+| decode, the first answer | 5.08-5.15 tok/s | 7.16-7.23 tok/s |
+| decode, the fourth | 7.04-7.05 tok/s | 9.35-9.89 tok/s |
+
+| | the chain, the head on the CPU | the chain, the head and the matrices in one block |
+|---|---|---|
+| prompt, the first answer | 31.0-31.3 tok/s | 32.8-33.1 tok/s |
+| prompt, the later ones | 54.3-59.2 tok/s | 52.9-58.9 tok/s |
+| decode, the first answer | 7.10-7.22 tok/s | 7.53-7.60 tok/s |
+| decode, the fourth | 8.99-10.01 tok/s | 11.13-11.32 tok/s |
+
+The chain's room leaves the tier 2305 experts instead of 2392 (15.19 against 15.75 GiB), the head on the card.
+
 ### DeepSeek V4.1 with a GGUF on CUDA: a prompt on the CUDA chain (`deepseek_v41_cuchain.h`)
 
 On the CUDA tier the CPU ran a prompt's layers: the sparse attention, the hyper-connections and the router were three fifths of a 4104-token prompt of V4.1-Flash UD-IQ1_S (526 s on an RTX PRO 4000). A prompt of more than one chunk (`COLI_CUDA_V41_ROWS`, 256 rows) now runs on the card layer by layer, as the Vulkan chain's `v41c_prompt_lw`, with `cuda_chain.cu`'s ops and their DeepSeek twins (`cuda_dsv4c.cuh`):
@@ -243,6 +271,30 @@ unsloth's GLM-5.3 UD-IQ1_S (217 GB), an RTX PRO 4000 (24 GB, PCIe 4.0 x8), an i5
 | its 16 tokens of decode | 0.612 / 0.610 | 0.727 / 0.723 | 0.728 / 0.823 |
 
 The card holds the 12.5 GiB of dense matrices and the chain's 3.1 GiB, and the tier 581 experts instead of 2190 (Vulkan's chain leaves it 580). A decode profile (`PROF=1`, 64 tokens): the attention 29.2 s on the CPU, 3.3 s with the chain; the rest is the routed experts the card does not hold, from the disk and on the CPU.
+
+### MiMo-V2.6 on CUDA: every layer on the CUDA chain (`mimo_cuchain.h`)
+
+On the CUDA tier the CPU ran MiMo's attention and `cu_dense.h` multiplied each dense matrix on the card a call at a time, a prompt in blocks of 64 rows. With the routed experts on the CUDA tier, every layer now runs on the card, a prompt chunk and a decode step alike, the Vulkan chain's layout (`mimo_chain.h`) on `cuda_chain.cu`'s ops:
+
+- **A layer:** the routed sum of the layer before joins the residual, the input norm, the fused qkv, partial RoPE (the CPU's own angles), the value scale, the new K/V rows into the card's mirrors, the attention with the layer's sliding window and sink logits (`cc_attn_w`; a decode row reads a windowed layer's ring in place, `cc_attn_wr`), o_proj, the residual add and the post-attention norm; layer 0's dense MLP. Then the host's routed experts (the tier's batch and the CPU's share). The head on the last row.
+- **The mirrors:** the host's caches stay canonical and each step's rows reach them when its last frame is done, so a lost device loses nothing and the CPU runs on from where they end. The card mirrors them head-major, the values as wide as the keys (MiMo's are 128 wide, its keys 192): a value row's last 64 floats are never written and only reach the outputs the chain drops before o_proj, so the existing attention kernels take them. A full layer's mirror holds `COLI_CUDA_KV_ROWS` positions (16384), planned once: past them a step takes the per-matrix path.
+- **The matrices:** `cu_dense.h`'s copies (`DW.cu`), a GGUF's blocks, int8 rows or f32; the release's FP8 and BF16 have no CUDA form (`MIMO_DENSE_BITS=8` makes them int8). With the chain on they go up at start and their host copies are dropped, as the Vulkan chain's `COLI_VK_DENSE_HOST` does, which leaves the tier's host pool that RAM; the CPU reads one back from the checkpoint if it needs it after all (`COLI_CUDA_DENSE_HOST=1` keeps them).
+- **A prompt** runs in blocks of `COLI_CUDA_CHAIN_ROWS` (512) rather than `MIMO_CHUNK`'s 64, so its MoE steps are big enough for the tier to stream cold experts to the card.
+- **Not here:** a dense part that does not fit `cu_dense.h`'s budget whole, a matrix with no CUDA form, `KV_SLOTS` > 1, `MIMO_TRACE`: the per-matrix path. `COLI_CUDA_CHAIN=0`: never.
+
+`make CUDA=1 mimo-cuda-chain-check` holds the chain to the CPU's tokens (and the CPU's f32 tokens to Xiaomi's oracle) on the tiny fixture: an f32 and an int8 trunk, the prompt in one chunk, in chunks of 3 rows, in the engine's blocks of 3 and of 1, mirrors of 12 positions with the per-matrix path past them, and there a card whose matmuls fail (`COLI_GPU_FAIL_AFTER=0`: the matrices read back).
+
+ggml-org's MiMo-V2.6-Flash-MOPD Q2_K_S (106 GB) at the default 131072-position context, an RTX PRO 4000 (24 GB, PCIe 4.0 x8), an i5-13500 and 62 GB of RAM, `coli serve`, four 64-token answers three times over (two serves a side, alternated) and a 2832-token document:
+
+| | per-matrix path (before) | the CUDA chain (now) | Vulkan (its chain) |
+|---|---|---|---|
+| first round | 3.50-4.85 tok/s | 3.59-4.90 | 3.04-3.93 |
+| second round | 4.85-6.03 | 4.91-6.88 | 4.25-5.17 |
+| third round | 5.19-6.14 | 5.43-8.71 | |
+| the four answers, third round, summed | 22.6, 22.8 | 29.7, 26.8 | |
+| 2832-token prompt | 296.5 s (10 tok/s) | 86.9 s (33 tok/s) | 123.9 s (23 tok/s) |
+
+The same document gives the same answer on every path. A decode token is the experts' on this machine, about 95% of it: those the card holds, the host pool's computed by the CPU, and the rest from the disk. So the chain gives the decode little by itself; the decode's gain is the tier's: the dense matrices' host copies dropped give its host pool 42.0 GiB of RAM instead of 37.2, and its partial promotions, on for MiMo (`COLI_VK_TIER_PROMOTE_PARTIAL=4`; `0` keeps them off), move up to 4 experts a forward that the card read from the host pool or the CPU computed onto the card, so the third round is the fastest. Mirrors for the whole context (7 GB) had left the tier 1184 experts instead of 1937 and the decode a tenth slower: hence `COLI_CUDA_KV_ROWS`.
 
 ## OLMoE on the card (`olmoe_cuda_chain.h`)
 
@@ -406,6 +458,35 @@ The prompt column compares `COLI_CUDA_PDL=0` and `1` on one build, three alterna
 each (OLMoE: prompts of 1K and 3.4K tokens; Qwen3.6: 1K and 4.4K). Letting each kernel release
 the next one at its start (`griddepcontrol.launch_dependents`) measured slower: Qwen3.6
 103.3 / 102.7 tok/s after 1K against 104.8 / 103.9 with the wait alone.
+
+## Per-launch accounting with Ledger (`LEDGER_OUT`)
+
+[Ledger](https://github.com/sec4si/ledger) is an `LD_PRELOAD` CUPTI library that records the
+parameters of every kernel launch and every memory copy in a window and resolves their pointers
+against the program's memory map: which launch read which weight, which copy carried which
+expert, how much copy time no kernel ran alongside. The CUDA backends write that memory map, and
+open the window, when `LEDGER_OUT` is set; without it nothing is recorded and nothing changes.
+
+```sh
+LD_PRELOAD=<ledger>/capture/libledger.so LEDGER_OUT=out COLI_LEDGER_WINDOW=8:32 ./colibri ...
+python -m ledger.transfers out --steps 32        # copies by region and direction
+python -m ledger.analyze out --steps 32 --ceiling-gbps <measured>
+```
+
+- Each backend writes `$LEDGER_OUT/regions-<pid>-cuda.json` (`backend_cuda.cu`) or
+  `-dsv4.json` (`backend_cuda_dsv4.cu`) after a generated token whenever its allocations changed:
+  weights and scales, expert slots, KV and recurrent state, the pipe's buffers and the scratch the
+  copies stage through. Names carry the layer (`layers.12.experts.40.weight`,
+  `layers.3.kv_ring`) where the engine or the backend knows it; a slot whose expert changes with
+  each refill is named as the slot (`experts.dev0.slot.17.weights`); a tensor no engine named yet
+  is `tensor.<n>`, with its shape and dtype.
+- `COLI_LEDGER_WINDOW=<skip>:<take>` brackets `take` generated tokens after the first `skip`
+  with `cudaProfilerStart`/`cudaProfilerStop`, which is Ledger's window. A token is counted
+  where the engine emits it, and the map is written there too: GLM (`colibri.c`), Qwen3.6 and
+  DeepSeek V4 do it; the other CUDA engines do not call the backend's step yet, so they write
+  neither.
+- The map is off under HIP. Kernels that take their pointers from a table in device memory (the
+  routed-expert kernels of the CUDA chains) are not resolved by Ledger; their copies are.
 
 ## Notes and limitations
 

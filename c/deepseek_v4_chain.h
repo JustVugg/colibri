@@ -87,6 +87,7 @@
  * primary's layers, then the second device's from the streams it hands over. A second
  * device that is lost, or declines a forward, leaves the CPU to run its layers from
  * there (the host's state is current: nothing to rebuild); lost, both chains go off. */
+#include "coli_kv_plan.h"   /* COLI_KV_PLAN: the KV for the whole context at once */
 #include "vk_chain.h"
 #include "vk_kvsplit.h"
 
@@ -136,7 +137,6 @@ static VkcFit g_v4c_fit2;
 static int g_v4c_fit2_on;
 static V4Chain *v4c_of(int d) { return d ? g_v4c2 : g_v4c; }
 static const char *v4c_name(const V4Chain *ch) { return ch && ch->d ? "deepseek_v4 dev2" : "deepseek_v4"; }
-static int v4c_dev2_wanted(void) { const char *e = getenv("COLI_VK_CHAIN_DEV2"); return !(e && *e == '0'); }
 /* The second device's copies, by their host data (the per-matrix path's map is the
  * primary's): an open table, grown at half full. */
 typedef struct { const void *k; ColiVkTensor *t; } V4cD2;
@@ -570,7 +570,7 @@ static int v4c_fit_now(ColiV4Engine *engine) {
          * layer n0 (the head stays on the host), with that device's free memory, its
          * pipelines up now */
         int n0 = g_v4c_fit.n;
-        if (vkc_fit_partial(&g_v4c_fit) && n0 > 0 && n0 < L && v4c_dev2_wanted() && getenv("COLI_VK_DEV2") &&
+        if (vkc_fit_partial(&g_v4c_fit) && n0 > 0 && n0 < L && vkc_dev2_wanted() && getenv("COLI_VK_DEV2") &&
             coli_vk_dev2_open_env()) {
             vkc_device(1);
             int n2 = vkc_fit("deepseek_v4 dev2", L - n0, per + n0, mat + n0, fixed, 0, &g_v4c_fit2);
@@ -801,10 +801,19 @@ params:
 }
 static int v4c_setup(ColiV4Engine *engine) { return v4c_setup_dev(engine, 0); }
 
+/* the context the engine serves (runtime.context_tokens, 4096 unset), at most the model's: the planned rows' */
+static int v4c_ctx(const V4Chain *ch) {
+    const int top = ch->engine->config.max_position_embeddings, t = ch->engine->runtime.context_tokens > 0 ? ch->engine->runtime.context_tokens : 4096;
+    return t < top ? t : top;
+}
 /* room on the device for `rows` compressed rows (and keys) of layer i; growing drops them */
 static int v4c_cache(V4Chain *ch, V4cLayer *ly, int rows) {
+    /* planned (coli_kv_plan.h): the served context's compressed rows at the first, never grown (the model's
+     * own ceiling would size them for contexts no request reaches) */
+    const int host = ly->ratio > 0 ? v4c_ctx(ch) / ly->ratio + 1 : 0;
     if (ly->ratio > 0 && ly->ccap < rows && !ch->ks.on) {   /* under the split the rows keep their ks.rows */
         int cap = 64; while (cap < rows) cap *= 2;
+        if (coli_kv_plan() && host > cap) cap = host;
         vkc_free(ly->ckv);
         ly->ckv = vkc_buf((size_t)cap * ch->hd * sizeof(float), VKC_DEV);
         ly->kv_valid = 0; ly->ccap = ly->ckv ? cap : 0;
@@ -812,6 +821,7 @@ static int v4c_cache(V4Chain *ch, V4cLayer *ly, int rows) {
     }
     if (ly->idx && ly->icap < rows) {
         int cap = 64; while (cap < rows) cap *= 2;
+        if (coli_kv_plan() && host > cap) cap = host;
         vkc_free(ly->ikey);
         ly->ikey = vkc_buf((size_t)cap * ch->ID * sizeof(float), VKC_DEV);
         ly->ik_valid = 0; ly->icap = ly->ikey ? cap : 0;
@@ -824,8 +834,12 @@ static int v4c_scratch(V4Chain *ch, int rows, int E, int LR);
 /* Prompt rows per chunk (vkc_chunk_rows, decided at the first forward, after the tier
  * filled; V4_PREFILL_CHUNK or COLI_VK_CHAIN_ROWS set: v4c_rows): the chain's scratch a
  * row at the forward's context, the window rings' row and the routed experts' outputs. */
+static size_t v4c_chunk_row_bytes(V4Chain *ch, int E, int LR);
 static int v4c_chunk_rows(V4Chain *ch, int E, int LR) {
     if (!vkc_chunk_auto() || getenv("V4_PREFILL_CHUNK")) return v4c_rows();
+    return vkc_chunk_rows(v4c_name(ch), v4c_chunk_row_bytes(ch, E, LR));
+}
+static size_t v4c_chunk_row_bytes(V4Chain *ch, int E, int LR) {
     size_t wcap = ch->wcap;
     g_v4c_count = 0; v4c_scratch(ch, 1, E, LR); long long b1 = g_v4c_count;
     g_v4c_count = 0; v4c_scratch(ch, 2, E, LR); long long b2 = g_v4c_count;
@@ -834,7 +848,7 @@ static int v4c_chunk_rows(V4Chain *ch, int E, int LR) {
     size_t row = (size_t)(b2 - b1) + (size_t)(ch->L - ch->lo) * ch->hd * sizeof(float) +
                  (size_t)(2 * c->num_experts_per_tok + 1) * ch->D * sizeof(float);
     if (ch->ks.on) row += (size_t)LR * sizeof(int);
-    return vkc_chunk_rows(v4c_name(ch), row);
+    return row;
 }
 /* The window rings for chunks of `rows`: W + rows rows each; rings that grow are
  * mirrored again (every slot stale). */
@@ -855,7 +869,12 @@ static int v4c_grow_win(V4Chain *ch, int rows) {
 /* The compressed rows, whole or split: planned when the whole mirrors would grow (and at
  * the first forward); once split, the split stays. E: the positions the forward reaches.
  * 0 = the device refused the split's rows. */
-static int v4c_plan(V4Chain *ch, int E) {
+/* What the plan leaves a prompt step beside the split's rows (as qwen36's and glm53's: #3170): the free memory
+ * vkc_chunk_rows takes half of for 256 rows, the tier's staging room it takes off first, and a margin. Planned
+ * for the served context (coli_kv_plan.h: 262145 compressed positions a layer at V4 Flash's), the split took four
+ * fifths of what the device had free and the prompt's chunks came out 224 rows (v2.2.0's: 512). */
+#define V4C_KV_MARGIN ((size_t)128 << 20)
+static int v4c_plan(V4Chain *ch, int E, int LR) {
     if (!ch->nsl || ch->ks.on) return 1;
     int grow = !ch->planned, tcap = 1, hd = ch->hd;
     size_t need = 0, held = 0;
@@ -863,16 +882,21 @@ static int v4c_plan(V4Chain *ch, int E) {
         V4cLayer *ly = &ch->ly[i];
         if (ly->ratio <= 0) continue;
         int want = E / ly->ratio + 1, cap = ly->ccap, host = ch->engine->config.max_position_embeddings / ly->ratio + 1;
+        const int served = v4c_ctx(ch) / ly->ratio + 1;   /* planned: the served context's rows */
         if (host < want) host = want;
         if (host > tcap) tcap = host;
-        if (cap < want) { cap = 64; while (cap < want) cap *= 2; grow = 1; }
+        if (cap < want) { cap = 64; while (cap < want) cap *= 2; if (coli_kv_plan() && served > cap) cap = served; if (cap > host) cap = host; grow = 1; }
         need += (size_t)cap * hd * sizeof(float); held += (size_t)ly->ccap * hd * sizeof(float);
     }
     if (!grow) return 1;
     ch->planned = 1;
     /* a window over recent slots, with optional read-based pins; the forward's
      * chunks shrink to what the window takes (v4c_forward) */
-    if (vkc_kv_plan_need(&ch->ks, v4c_name(ch), ch->nsl, (size_t)hd * sizeof(float), tcap, 1, 1, held, need) != 2) return 1;
+    g_vkc_kv_keep = vkc_chunk_auto() && !getenv("V4_PREFILL_CHUNK")
+        ? 2 * (size_t)256 * v4c_chunk_row_bytes(ch, E, LR) + (ch->d ? 0 : vkt_stage_room()) + V4C_KV_MARGIN : 0;
+    const int plan = vkc_kv_plan_need(&ch->ks, v4c_name(ch), ch->nsl, (size_t)hd * sizeof(float), tcap, 1, 1, held, need);
+    g_vkc_kv_keep = 0;
+    if (plan != 2) return 1;
     for (int i = ch->lo; i < ch->L; i++) {
         V4cLayer *ly = &ch->ly[i];
         if (ly->ratio <= 0) continue;
@@ -1139,7 +1163,7 @@ static int v4c_forward_seg(V4Chain *ch, ColiV4Engine *engine, float **state_ptr,
             return 0;
         }
     }
-    if (!v4c_plan(ch, E)) {
+    if (!v4c_plan(ch, E, W + (K > 0 ? K : 1))) {
         fprintf(stderr, "[VK] %s chain: device memory for the split's compressed rows refused; the CPU runs the layers\n", nmc);
         v4c_off(ch);
         return 0;
@@ -1427,7 +1451,7 @@ host_oom:   /* the host state half written: as a failed CPU forward leaves it, a
 lost:   /* a frame failed: the device is gone (or would not take a command) */
     free(cs); free(wl); free(cos_); free(sin_);
     if (pool) coli_v4_expert_store_prefill_pool(experts, -1);
-    if (!vkc_lost()) { vkc_finish(); coli_vk_mark_lost_dev(ch->d); }
+    vkc_frame_failed("deepseek_v4", start, n);   /* the device lost only when it said so (#2793) */
     *lost = 1;
     return 0;
 }

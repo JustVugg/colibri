@@ -187,17 +187,15 @@ def _feed_prefix(hasher, path, length):
             remaining -= len(block)
 
 
-def _content_range_start(value):
-    match = re.match(r"bytes\s+(\d+)-", value or "")
-    return int(match.group(1)) if match else None
-
-
 def download_file(url, dest, spec, *, token=None, progress=None, opener=None,
-                  retries=5, timeout=60, verify=True, backoff=(1, 2, 4, 8, 15)):
+                  retries=5, timeout=60, verify=True, backoff=(1, 2, 4, 8, 15), notify=None):
     """Fetch one file to `dest`, resuming `dest.part`. Returns "present" when it
     was already complete, "downloaded" otherwise. `progress(done, total, fresh)`
     is called as bytes land: `done` is the file offset, `fresh` is how many of
-    those bytes were received in this call (the prefix already on disk is not)."""
+    those bytes were received in this call (the prefix already on disk is not).
+    `notify(text)` hears each failed attempt before the wait for the next one:
+    without it a network that does not answer kept the setup silent for minutes
+    (#2970)."""
     opener = opener or urllib.request.urlopen
     size = int(spec["size"])
     if (os.path.exists(dest) and os.path.getsize(dest) == size
@@ -259,16 +257,22 @@ def download_file(url, dest, spec, *, token=None, progress=None, opener=None,
                 raise DownloadError(f"{url}: HTTP {error.code}")
             if attempt >= retries:
                 raise DownloadError(f"{url}: HTTP {error.code} after {attempt + 1} attempts")
+            failure = f"HTTP {error.code}"
         except DownloadError:
             raise
         except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
             if attempt >= retries:
                 raise DownloadError(f"{os.path.basename(dest)}: {error} (rerun to continue "
                                     f"from {have} of {size} bytes)")
+            failure = str(getattr(error, "reason", None) or error)
         else:
             continue
         attempt += 1
-        time.sleep(backoff[min(attempt - 1, len(backoff) - 1)])
+        delay = backoff[min(attempt - 1, len(backoff) - 1)]
+        if notify:
+            notify(f"{os.path.basename(dest)}: {failure}; trying again in {delay} s "
+                   f"(attempt {attempt + 1} of {retries + 1})")
+        time.sleep(delay)
         have = os.path.getsize(part) if os.path.exists(part) else 0
         if hasher is not None:
             hasher, expected = _hasher(spec)
@@ -312,7 +316,7 @@ def windows_curl():
 def wsl_windows_path(path):
     try:
         out = subprocess.run(["wslpath", "-w", os.path.abspath(path)], capture_output=True,
-                             text=True, errors="replace", timeout=10).stdout.strip()
+                             text=True, errors="replace", timeout=10, stdin=subprocess.DEVNULL).stdout.strip()
         return out or None
     except (OSError, subprocess.SubprocessError):
         return None
@@ -352,7 +356,7 @@ def probe_throughput_windows(url, curl, *, token=None, max_bytes=4 << 20, max_se
         cmd[1:1] = ["-H", f"Authorization: Bearer {token}"]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
-                                timeout=max_seconds + 20)
+                                timeout=max_seconds + 20, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
     # Exit 28 is the expected bound when a slow ranged sample hits --max-time;
@@ -399,7 +403,7 @@ def download_file_windows(url, dest, spec, curl, *, token=None, progress=None, v
         if token:
             cmd[1:1] = ["-H", f"Authorization: Bearer {token}"]
         with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as errors, \
-                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=errors) as process:
+                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors) as process:
             while process.poll() is None:
                 time.sleep(1.0)
                 if os.path.exists(part):
@@ -445,14 +449,24 @@ def split_dirs(value):
     return [part.strip() for part in re.split(r"[;,]", value or "") if part.strip()]
 
 
+def engine_state(spec):
+    """A file the engine writes as it runs: `.coli_usage` (the experts it routed to,
+    which it adds every run to and saves back) and the other `.coli_*` files. A
+    repository may ship one as a starting point (GLM-5.2's has a `.coli_usage`), but
+    from the first run on the copy on disk is the model's own: it counts at any size,
+    and a download keeps it instead of fetching the repository's again (#3211)."""
+    return os.path.basename(spec["path"]).startswith(".coli_")
+
+
 def locate(model_dir, spec, extra_dirs=()):
     """Where the file `spec` describes is, whole: in model_dir at its path, or, for a
     model split across drives, a shard in one of extra_dirs under its own name (the
     engine indexes the .safetensors of every extra folder by file name and reads
-    everything else from model_dir only). None when it is in neither."""
+    everything else from model_dir only). None when it is in neither. The engine's
+    own state (engine_state) is there at any size."""
     size = int(spec["size"])
     path = safe_join(model_dir, spec["path"])
-    if os.path.exists(path) and os.path.getsize(path) == size:
+    if os.path.isfile(path) and (os.path.getsize(path) == size or engine_state(spec)):
         return path
     name = os.path.basename(spec["path"])
     if name.endswith(".safetensors"):
@@ -485,8 +499,67 @@ def bytes_present(model_dir, files, extra_dirs=()):
     return total
 
 
+# COLI_HF_XET=1 (#3179): each file through huggingface_hub's own download (Xet where hf_xet is installed: about
+# 96 MB/s against 17 to 38 for the built-in one on the report's host), the same size and hash checks after it.
+# Off by default: the built-in downloader needs no package and resumes a .part file. A failure, a library that
+# does not import or a version known to break downloads goes back to the built-in one, and says so.
+XET_BAD_VERSIONS = {"2.5.0"}   # an httpx decoder TypeError on the report's VM (#3179)
+
+
+def xet_wanted():
+    return os.environ.get("COLI_HF_XET", "").strip().lower() in ("1", "yes", "on", "true")
+
+
+def _say(notify, text):
+    if notify:
+        notify(text)
+
+
+def xet_hub(notify=None):
+    """huggingface_hub when COLI_HF_XET asks for it and it can be used, else None (each case said)"""
+    if not xet_wanted():
+        return None
+    try:
+        import huggingface_hub as hub
+    except Exception as error:   # noqa: BLE001 - any import failure means the built-in path
+        _say(notify, f"COLI_HF_XET: huggingface_hub does not import ({error}); the built-in downloader")
+        return None
+    version = getattr(hub, "__version__", "?")
+    if version in XET_BAD_VERSIONS:
+        _say(notify, f"COLI_HF_XET: huggingface_hub {version} breaks downloads on some hosts (#3179); "
+                     "the built-in downloader (install another version to use it)")
+        return None
+    try:
+        import hf_xet  # noqa: F401
+        xet = True
+    except Exception:   # noqa: BLE001
+        xet = False
+    _say(notify, f"downloader: huggingface_hub {version}, " + ("Xet" if xet else "no hf_xet installed: its plain HTTP"))
+    return hub
+
+
+def download_file_hub(hub, repo, revision, model_dir, spec, *, token=None, progress=None, verify=True, notify=None):
+    """spec's file into model_dir by huggingface_hub (COLI_HF_XET); the rate said for a file of 64 MiB or more"""
+    dest = safe_join(model_dir, spec["path"])
+    size = int(spec["size"])
+    started = time.time()
+    got = hub.hf_hub_download(repo_id=repo, filename=spec["path"], revision=revision,
+                              local_dir=model_dir, token=token or None)
+    if os.path.abspath(got) != os.path.abspath(dest):
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copyfile(got, dest)
+    if os.path.getsize(dest) != size or (verify and not verify_file(dest, spec)):
+        raise DownloadError(f"{spec['path']}: huggingface_hub's file does not match the listing's size or hash")
+    seconds = max(time.time() - started, 1e-6)
+    if size >= (64 << 20):
+        _say(notify, f"{spec['path']}: {size / 1e9:.2f} GB in {seconds:.0f} s, {human_rate(size / seconds)} (huggingface_hub)")
+    if progress:
+        progress(size, size, size)
+
+
 def download_repo(repo, revision, model_dir, files, *, token=None, progress=None,
-                  base=None, opener=None, curl=None, retries=5, verify=True, extra_dirs=()):
+                  base=None, opener=None, curl=None, retries=5, verify=True, extra_dirs=(),
+                  notify=None):
     """Every listed file into model_dir, small files first (so config.json and the
     tokenizer are there early), then the shards by size. `progress(event)` gets
     dicts with file, file_done, file_total, done, total, and fresh. `done` is the
@@ -502,6 +575,7 @@ def download_repo(repo, revision, model_dir, files, *, token=None, progress=None
     total = sum(int(s["size"]) for s in files)
     done_before = 0
     session_before = 0
+    hub = None if curl else xet_hub(notify)   # COLI_HF_XET (#3179); Windows' curl.exe stays the WSL transport
     for spec in files:
         dest = safe_join(model_dir, spec["path"])
         size = int(spec["size"])
@@ -525,6 +599,10 @@ def download_repo(repo, revision, model_dir, files, *, token=None, progress=None
                 progress({"file": _spec["path"], "file_done": have, "file_total": size,
                           "done": _base + have, "total": total, "fresh": _session + fresh})
 
+        if located and engine_state(spec):   # the engine's own copy, whatever its size or bytes now
+            done_before += size
+            on_bytes(size, size, 0)
+            continue
         found = located if extra_dirs else None
         if found and found != dest:
             if verify and not verify_file(found, spec):
@@ -534,11 +612,25 @@ def download_repo(repo, revision, model_dir, files, *, token=None, progress=None
             on_bytes(size, size, 0)
             continue
         url = file_url(repo, revision, spec["path"], base)
+        if hub is not None and not located:   # a whole file goes the built-in way: checked, not fetched again
+            try:
+                download_file_hub(hub, repo, revision, model_dir, spec, token=token, progress=on_bytes,
+                                  verify=verify, notify=notify)
+                session_before += size if reported["fresh"] is None else reported["fresh"]
+                done_before += size
+                on_bytes(size, size, size)
+                continue
+            except Exception as error:   # noqa: BLE001 - its errors are many; the built-in path is the answer to all
+                _say(notify, f"COLI_HF_XET: {spec['path']} failed through huggingface_hub ({error}); "
+                             "the built-in downloader from here on")
+                hub = None
+                if os.path.exists(dest) and not verify_file(dest, spec):
+                    os.remove(dest)   # what it left is not the file: the built-in path starts it again
         if curl:
             download_file_windows(url, dest, spec, curl, token=token, progress=on_bytes, verify=verify)
         else:
             download_file(url, dest, spec, token=token, progress=on_bytes, opener=opener,
-                          retries=retries, verify=verify)
+                          retries=retries, verify=verify, notify=notify)
         gained = reported["fresh"] if reported["fresh"] is not None else max(0, size - kept)
         session_before += gained
         done_before += size

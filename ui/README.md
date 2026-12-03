@@ -21,15 +21,28 @@ page on another site cannot reach the gateway through a name it re-points here. 
 reached through a reverse proxy or a tunnel name, add that name with `--allowed-host NAME`
 (repeatable, or `COLI_ALLOWED_HOSTS=a,b`). A UI bound to `0.0.0.0` or a LAN address is unchanged.
 
+The page-only routes (`/agents`, `/models/`, `/web/`, `/doc/extract`, which download and switch
+models, open agents and fetch pages) answer only a caller on this machine: their `Host`, `Origin` and
+`X-Colibri-UI` checks are headers the caller writes, so they also check the caller's address. On a UI
+bound to `0.0.0.0` or a LAN address a request from another machine gets 403. Docker's port mapping and a
+reverse proxy show a peer that is not loopback; there, and only if you want the Models page and the rest
+reachable that way, start the UI with `--allow-remote-ui` (or `COLI_UI_ALLOW_REMOTE=1`, which `coli serve`
+passes on). That gives anyone who can reach the port those routes, with no key.
+
 ## What it does
 
 - **Chat**: streaming, the reasoning in its own block (open or closed while it streams, the
   choice kept), Markdown, copy, regenerate and continue, conversations kept in the browser.
   A turn stopped while it was still reasoning continues inside its open block (Qwen3.6 and
-  Qwen3.8). HTML code blocks open as a page in the right panel.
-- **Pictures**: "attach an image" appears only when the model card lists image input, which
-  the gateway does only when the engine loaded its vision tower; pictures are resized to
-  1280 px in the browser.
+  Qwen3.8). HTML code blocks open as a page in the right panel. LaTeX math (`$...$`, `$$...$$`,
+  `\(...\)`, `\[...\]`) is drawn as MathML by the browser itself, no library needed.
+- **Pictures**: in vision chat, the browser limits the longest side of each image to
+  1280 px. To edit a picture, choose a model with `image_editing`, attach one PNG, JPEG
+  or WebP, and describe the change. Regenerate sends the same original file again.
+  A text prompt alone generates a new image.
+  The gateway accepts up to 4 MiB per request by default, including base64 encoding
+  (`COLI_MAX_BODY`). Large references can fill the browser's conversation storage.
+  If a conversation no longer fits, reloading restores only the last version that fit.
 - **Documents**: "attach a document" (or a file dropped on the chat) reads a PDF, a Word
   (`.docx`), OpenDocument (`.odt`) or PowerPoint (`.pptx`) file, a web page or any text file
   (`docs.py`, `POST /doc/extract`, this page only) and puts its text in the message, with the

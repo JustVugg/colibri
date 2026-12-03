@@ -42,7 +42,9 @@
  * tests. */
 #ifndef COLI_CUDA_CHAIN_H
 #define COLI_CUDA_CHAIN_H
+#include <limits.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -164,7 +166,8 @@ typedef struct {
                      0 = fmt's; a matrix's rows as the file has them, padded to words */
     int lay_S, lay_s0;   /* parts 2 only: hid as a parts 1 of lay_S rows left it (0: S), this call's
                             S rows its rows lay_s0.. (a prompt chunk's lanes sum their own rows) */
-    /* cc_ink2_caps' CC_INK2_MOE, a decode step's rows (S up to CC_MOE_FRAME_ROWS) only:
+    /* cc_ink2_caps' CC_INK2_MOE, a decode step's rows (S up to CC_MOE_FRAME_ROWS), with CC_INK2_MOE_ROWS a prompt
+     * chunk's of a GGUF's experts too:
      * esc_off > 0, each expert's scales outside its matrices, float pairs (gate's and up's one
      * number, then down's) at byte esc_off of the table's buffer, entry t_off + e's pair at
      * t_off + e (Inkling-2's NVFP4 layers from a GGUF: the gate's and up's outputs times the
@@ -183,10 +186,33 @@ static inline int cc_moe_block_type(int t) {
  * through the tensor cores' GEMM where the device has it (gate and up, then down); hid
  * then also holds the sort's integers, cc_moe_hid_floats in all. */
 #define CC_MOE_FRAME_ROWS 8
+/* The original device layout sorts 64 routes per tile. An engine using an earlier
+ * operation table can pass a buffer of this size to moe or moe_cols. */
 static inline size_t cc_moe_hid_floats(int S, int K, int D, int I, int E) {
     size_t A = (size_t)S * K, n = A * (size_t)(I + D);
     if (S > CC_MOE_FRAME_ROWS) n += 3 * (size_t)E + 2 + 2 * ((A + 63) / 64 + (size_t)(E < (int)A ? E : (int)A)) + 2 * A;
     return n;
+}
+static inline size_t cc_moe_sort_floats(int S, int K, int E) {
+    if (S <= CC_MOE_FRAME_ROWS) return 0;
+    size_t A = (size_t)S * K;
+    size_t n = 3 * (size_t)E + 2 + 2 * ((A + 15) / 16 + (size_t)(E < (int)A ? E : (int)A)) + 2 * A;
+    return (n + 3) & ~(size_t)3;
+}
+static inline size_t cc_moe_tiled_hid_floats(int S, int K, int D, int I, int E) {
+    size_t A = (size_t)S * K;
+    return A * (size_t)(I + D) + cc_moe_sort_floats(S, K, E);
+}
+/* Tile selection uses the full layout even when this call only sums a slice of it. */
+static inline int cc_moe_tiled_layout(int rows, const CcMoe *p, const float *x) {
+    return rows > CC_MOE_FRAME_ROWS && p->E > 0 && p->E <= 4096 &&
+           (!x || ((uintptr_t)(x + p->x_off) & 15) == 0) && p->x_row % 4 == 0;
+}
+static inline int cc_moe_tiled_hid_fits(int rows, const CcMoe *p, size_t floats) {
+    /* The sort indexes route slots as ints. Bound the geometry before multiplying the full layout. */
+    return rows > 0 && p->K > 0 && rows <= INT_MAX / p->K &&
+           p->D >= 32 && p->D <= CC_MOE_DIM_MAX && p->I >= 32 && p->I <= CC_MOE_DIM_MAX &&
+           floats >= cc_moe_tiled_hid_floats(rows, p->K, p->D, p->I, p->E);
 }
 /* one copy over n regions (a KV row per head, say); offsets and counts in floats */
 typedef struct { size_t dst, src, n; } CcRegion;
@@ -248,6 +274,14 @@ typedef struct { int S, pos_base, ratio, IH, ID, width, q_off, q_row, w_off, w_r
 typedef struct { int S, pos_base, ratio, width, block, topb, sc_row, mask_row, mask_off; } CcDsCand;   /* the mask a byte an entry */
 typedef struct { int S, width, topk, sc_row, l_off, l_row, base, order; } CcDsTopk;
 typedef struct { int S, H, D, kv_off, kv_row, x_off, x_row, qw_off, kw_off; float eps; } CcDsEngram;
+/* DeepSeek V4's roundings and SwiGLU (cuda_dsv4c.cuh; vk_chain.h's vkc_dsv4_round and vkc_dsv4_swiglu, the
+ * same fields in the same order) */
+#define CC_DS_BF16     0
+#define CC_DS_E4M3     1
+#define CC_DS_E2M1     2
+#define CC_DS_HADAMARD 3
+typedef struct { int kind, nseg, per_row, len, block, flags, x_off, x_row, x_seg, y_off, y_row, y_seg; float hscale; } CcDsRound;
+typedef struct { int n, a_off, b_off, y_off; float lim; } CcDsSwiglu;
 /* GLM-5.3's (and Kimi K3's) linear attention (cuda_glm53c.cuh), the Vulkan chain's vkc_kda_conv
  * and vkc_kda_rec_flags with the same fields in the same order (vk_chain.h has their contract):
  * the short convolution's window and the recurrence's state on the device across calls; from
@@ -292,6 +326,19 @@ typedef struct { int n, g_off, u_off, y_off; float b1, b2; } CcSitu;
  * blocks of B rows (x[r-1] 0 at a block's first row), k_t = prm[b_off + t C + c] plus (flags 2: times 1 plus)
  * kp[kp_off + r kp_row + t kp_tap + g kp_g], g = c / gs (flags 1: c % (C / gs)); y apart from x */
 typedef struct { int n, C, B, gs, x_off, x_row, kp_off, kp_row, kp_tap, kp_g, y_off, y_row, b_off, flags; } CcDfConv;
+/* vae: Qwen-Image's VAE decoder's two steps of its convolutions that are not a GEMM (vk_chain.h's VkcVae, field for
+ * field: chain_vae.comp's arithmetic): mode 0 a band's 3x3 taps [kx][ky][c] a pixel (up 1: x nearest-upsampled 2x),
+ * mode 1 the DupUp3D shortcut added; maps channel-last, offsets in floats, tab int32 [Co][4] */
+typedef struct { int mode, C, H, W, up, Ho, Wo, y0, n, x_off, o_off, Co, dupC; } CcVae;
+/* attn_full: every query row of a head over every key of T, no causal limit (vk_chain.h's VkcAttnFull, field for
+ * field): q[q_off + i*q_row + h*hd + d], k and v at k_off and v_off + t*kv_row + h*hd + d, the output at
+ * o_off + i*o_row + h*hd + d, the softmax's scale; offsets and rows in floats, multiples of 4; hd 64 or 128 */
+typedef struct { int S, T, H, hd, q_off, q_row, k_off, v_off, kv_row, o_off, o_row; float scale; } CcAttnFull;
+/* hadamard: prism.hadamard's activation rotation (cuda_hadamard.cuh). n packed rows of I floats from x_off into y from
+ * y_off: with rep > 1 the value heads go from tiled (k + nk r) to grouped (r + rep k) first, each I / (rep nk) wide;
+ * then times the signs at sg[s_off ..], and each block of B (a power of two, at most 8192) a Sylvester Walsh-Hadamard
+ * transform times k (1 / sqrt(B), the host's float). y must not be x when rep > 1. */
+typedef struct { int n, I, B, rep, nk, x_off, y_off, s_off; float k; } CcHadamard;
 /* the top K (<= 32) of R rows of V scores, best first, ties to the lower column: values at out[o_off + r o_row + j],
  * their columns as ints at out[o_off + r o_row + K + j]; splits (1 to 256) slices of a row in the first pass, its
  * candidates in sc (R splits 2K floats) (cuda_dflash.cuh) */
@@ -493,9 +540,60 @@ typedef struct ColiCudaChainOps {
     int  (*fetch_done_at)(int bank);
     /* ink2_caps: what the backend takes of Inkling-2-Mini's chain (CC_INK2_*) */
     int  (*ink2_caps)(void);
+    /* Add or combine the residual into y and normalize each row in one launch.
+     * The float path writes yn in the ordinary reduction order. A packed INT8
+     * result can use a different reduction and omit yn when the caller allows it. */
+    int  (*ew_norm)(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *c, CcBuf *e, const CcEw *pe, CcBuf *w, CcBuf *yn, const CcNorm *pn);
+    /* matmul_swiglu: gate (tg) and up (tu) on S rows of x at xo, then silu(g) * u into y at yo
+     * with the kernel selected for the weight format and activation precision. Returns 1 on
+     * success, -1 when the format needs those three operations, 0 on invalid input or failure. */
+    int  (*matmul_swiglu)(ColiCudaTensor *tg, ColiCudaTensor *tu, CcBuf *x, size_t xo, CcBuf *y, size_t yo, int S);
+    /* Select the certified Qwen3.6 path if the current model and device qualify.
+     * Chain initialization and shutdown clear the selection. Returns the active profile ID, or zero. */
+    int  (*select_qwen36_profile)(int enable);
+    void (*set_kernel_mask)(unsigned mask);
+    /* As matmul_swiglu at offset zero, with packed decoding of the native INT8 weights. */
+    int (*swiglu_pair_codes)(ColiCudaTensor *g, ColiCudaTensor *u, CcBuf *x, CcBuf *y, int S);
+    /* Report the current device's profile without enabling it. */
+    int (*probe_qwen36_profile)(void);
+    /* graphs: graph_begin starts capturing the chain's stream (relaxed mode); graph_end ends and
+     * instantiates; graph_launch replays on the stream; graph_free destroys; graph_scratch returns
+     * the GGUF block-matmul scratch address (or NULL). NULL entries on HIP. */
+    int  (*graph_begin)(void);
+    void *(*graph_end)(int *broke);
+    int  (*graph_launch)(void *g);
+    void (*graph_free)(void *g);
+    const void *(*graph_scratch)(void);
+    /* graph-safe Inkling-2 dynamic attention + KV scatter reading pos_base from a device int buffer */
+    int  (*relattn_pb)(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau,
+                       CcBuf *pb, CcBuf *part, int nc, const CcRelAttn *p);
+    int  (*ink2_kv_put)(CcBuf *kc, CcBuf *vc, CcBuf *kvs, CcBuf *pb, int S, int KV, int hd, int cap, int vs_off);
+    /* relattn, relattn_pb and ink2_kv_put over rings (kc, vc) of float16, offsets in halves, for the calls after
+     * (on 1) or of float32 (0); returns the one before, on < 0 asks */
+    int  (*relattn_kv16)(int on);
+    /* a decode step's rows each of its own conversation (inkling2_cuchain.h's places): their state at the device
+     * addresses tab holds from entry tab_off, row s at pos[s] (cuda_inkc.cuh) */
+    int  (*sconv_rows)(CcBuf *x, CcBuf *w, CcBuf *tab, int tab_off, int rows, const CcSconv *p);
+    int  (*ink2_dconv_rows)(CcBuf *x, CcBuf *dyn, CcBuf *st, CcBuf *tab, int tab_off, int rows, const CcInk2Dconv *p);
+    int  (*relattn_rows)(CcBuf *q, CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau,
+                         CcBuf *pos, CcBuf *part, int nc, int whole1, const CcRelAttn *p);
+    int  (*ink2_kv_put_rows)(CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *kvs, CcBuf *pos, int rows, int KV, int hd, int cap, int vs_off);
+    /* mla_lat16: the latent and rope caches mla_core reads in float16 (offsets in halves) for the calls after; returns
+     * the one before (on < 0: asks) */
+    int  (*mla_lat16)(int on);
+    /* prism.hadamard's activation rotation (CcHadamard) */
+    int  (*hadamard)(CcBuf *x, CcBuf *sg, CcBuf *y, const CcHadamard *p);
+    /* full attention over every key (vk_chain.h's VkcAttnFull, Qwen-Image's diffusion transformer): f16 mma */
+    int  (*attn_full)(CcBuf *qkv, CcBuf *o, const CcAttnFull *p);
+    /* Qwen-Image's VAE decoder's taps and DupUp3D shortcut (CcVae) */
+    int  (*vae)(CcBuf *x, CcBuf *o, CcBuf *tab, const CcVae *p);
+    /* DeepSeek V4's roundings and its shared expert's SwiGLU (CcDsRound, CcDsSwiglu; cc_dsv4r_ready) */
+    int  (*ds_round)(CcBuf *x, CcBuf *y, const CcDsRound *p);
+    int  (*ds_swiglu)(CcBuf *a, CcBuf *b, CcBuf *y, const CcDsSwiglu *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
+#define CC_INK2_MOE_ROWS 4   /* CC_INK2_MOE's in a prompt chunk's rows too, a GGUF's experts (the f16 tiles' SiTU-GLU and scales) */
 /* the table's size without the optional ops: a backend at least this big has the chain */
 #define CC_OPS_BASE_SIZE (offsetof(ColiCudaChainOps, route))
 
@@ -623,6 +721,12 @@ static inline int cc_ds_topk(CcBuf *sc, CcBuf *list, const CcDsTopk *p) { return
 static inline int cc_ds_engram(CcBuf *kv, CcBuf *prm, CcBuf *x, const CcDsEngram *p) {
     return cc_dsv4_ready() ? cc_ops()->ds_engram(kv, prm, x, p) : 0;
 }
+static inline int cc_dsv4r_ready(void) {   /* DeepSeek V4's roundings: a backend that has them */
+    const ColiCudaChainOps *t = cc_ops();
+    return cc_dsv4_ready() && t->size >= offsetof(ColiCudaChainOps, ds_swiglu) + sizeof t->ds_swiglu && t->ds_round && t->ds_swiglu;
+}
+static inline int cc_ds_round(CcBuf *x, CcBuf *y, const CcDsRound *p) { return cc_dsv4r_ready() ? cc_ops()->ds_round(x, y, p) : 0; }
+static inline int cc_ds_swiglu(CcBuf *a, CcBuf *b, CcBuf *y, const CcDsSwiglu *p) { return cc_dsv4r_ready() ? cc_ops()->ds_swiglu(a, b, y, p) : 0; }
 /* GLM-5.3's layer ops: the module has them */
 static inline int cc_glm53_ready(void) {
     const ColiCudaChainOps *t = cc_ops();
@@ -723,7 +827,7 @@ static inline int cc_attn_wr(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *ga
 /* a float16 KV cache's ops (kvh): 0 from an older backend or HIP */
 static inline int cc_kvh_ready(void) {
     const ColiCudaChainOps *t = cc_ops();
-    return t && t->size >= offsetof(ColiCudaChainOps, copy_regions_h) + sizeof t->copy_regions_h && t->kvh();
+    return t && t->size >= offsetof(ColiCudaChainOps, copy_regions_h) + sizeof t->copy_regions_h && t->kvh && t->kvh();
 }
 static inline int cc_attn_h(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, const CcAttn *p) {
     return cc_kvh_ready() ? cc_ops()->attn_h(q, kc, vc, o, gate, sel, p) : 0;
@@ -818,6 +922,117 @@ static inline int cc_ink2_caps(void) {
 }
 static inline int cc_fetch_wait_at(int bank) { return cc_fetch_at_ready() ? cc_ops()->fetch_wait_at(bank) : 0; }
 static inline int cc_fetch_done_at(int bank) { return cc_fetch_at_ready() ? cc_ops()->fetch_done_at(bank) : 0; }
+static inline int cc_ew_norm_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, ew_norm) + sizeof t->ew_norm && t->ew_norm;
+}
+static inline int cc_ew_norm(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *c, CcBuf *e, const CcEw *pe, CcBuf *w, CcBuf *yn, const CcNorm *pn) {
+    return cc_ew_norm_ready() ? cc_ops()->ew_norm(y, a, b, c, e, pe, w, yn, pn) : 0;
+}
+static inline int cc_matmul_swiglu_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, matmul_swiglu) + sizeof t->matmul_swiglu && t->matmul_swiglu;
+}
+static inline int cc_matmul_swiglu(ColiCudaTensor *tg, ColiCudaTensor *tu, CcBuf *x, size_t xo, CcBuf *y, size_t yo, int S) {
+    return cc_matmul_swiglu_ready() ? cc_ops()->matmul_swiglu(tg, tu, x, xo, y, yo, S) : 0;
+}
+static inline int cc_swiglu_pair_codes(ColiCudaTensor *g, ColiCudaTensor *u, CcBuf *x, CcBuf *y, int S) {
+    const ColiCudaChainOps *t = cc_ops();
+    if (t && t->size >= offsetof(ColiCudaChainOps, swiglu_pair_codes) + sizeof t->swiglu_pair_codes && t->swiglu_pair_codes)
+        return t->swiglu_pair_codes(g, u, x, y, S);
+    return cc_matmul_swiglu(g, u, x, 0, y, 0, S);
+}
+static inline int cc_select_qwen36_profile(int enable) {
+    const ColiCudaChainOps *t = cc_ops();
+    if (!t || t->size < offsetof(ColiCudaChainOps, set_kernel_mask) + sizeof t->set_kernel_mask ||
+        !t->select_qwen36_profile || !t->set_kernel_mask) return 0;
+    return t->select_qwen36_profile(enable);
+}
+static inline int cc_probe_qwen36_profile(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, probe_qwen36_profile) + sizeof t->probe_qwen36_profile
+        && t->probe_qwen36_profile ? t->probe_qwen36_profile() : 0;
+}
+static inline void cc_set_kernel_mask(unsigned mask) {
+    const ColiCudaChainOps *t = cc_ops();
+    if (t && t->size >= offsetof(ColiCudaChainOps, set_kernel_mask) + sizeof t->set_kernel_mask &&
+        t->set_kernel_mask) t->set_kernel_mask(mask);
+}
+static inline int cc_graph_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, graph_free) + sizeof t->graph_free && t->graph_begin && t->graph_end &&
+           t->graph_launch && t->graph_free;
+}
+static inline int cc_graph_begin(void) { return cc_graph_ready() ? cc_ops()->graph_begin() : 0; }
+static inline void *cc_graph_end(int *broke) { *broke = 0; return cc_graph_ready() ? cc_ops()->graph_end(broke) : NULL; }
+static inline int cc_graph_launch(void *g) { return cc_graph_ready() && g ? cc_ops()->graph_launch(g) : 0; }
+static inline void cc_graph_free(void *g) { if (g && cc_graph_ready()) cc_ops()->graph_free(g); }
+static inline int cc_graph_scratch_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, graph_scratch) + sizeof t->graph_scratch && t->graph_scratch;
+}
+static inline const void *cc_graph_scratch(void) { return cc_graph_scratch_ready() ? cc_ops()->graph_scratch() : NULL; }
+static inline int cc_ink2_pb_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, ink2_kv_put) + sizeof t->ink2_kv_put && t->relattn_pb && t->ink2_kv_put;
+}
+static inline int cc_relattn_pb(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau,
+                                CcBuf *pb, CcBuf *part, int nc, const CcRelAttn *p) {
+    return cc_ink2_pb_ready() ? cc_ops()->relattn_pb(q, kc, vc, o, kvs, r, relp, tau, pb, part, nc, p) : 0;
+}
+static inline int cc_ink2_kv_put(CcBuf *kc, CcBuf *vc, CcBuf *kvs, CcBuf *pb, int S, int KV, int hd, int cap, int vs_off) {
+    return cc_ink2_pb_ready() ? cc_ops()->ink2_kv_put(kc, vc, kvs, pb, S, KV, hd, cap, vs_off) : 0;
+}
+/* Inkling's rings in float16 (relattn_kv16): 1 when the module takes them and the float16 copies (kvh) */
+static inline int cc_relattn_kv16_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, relattn_kv16) + sizeof t->relattn_kv16 && t->relattn_kv16 && cc_kvh_ready();
+}
+static inline int cc_relattn_kv16(int on) { return cc_relattn_kv16_ready() ? cc_ops()->relattn_kv16(on) : 0; }
+/* the rows ops (sconv_rows .. ink2_kv_put_rows): 1 when the module has them and device addresses (the tables') */
+static inline int cc_ink2_rows_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, ink2_kv_put_rows) + sizeof t->ink2_kv_put_rows && t->sconv_rows &&
+           t->ink2_dconv_rows && t->relattn_rows && t->ink2_kv_put_rows && cc_dev_addr_ready();
+}
+static inline int cc_sconv_rows(CcBuf *x, CcBuf *w, CcBuf *tab, int tab_off, int rows, const CcSconv *p) {
+    return cc_ink2_rows_ready() ? cc_ops()->sconv_rows(x, w, tab, tab_off, rows, p) : 0;
+}
+static inline int cc_ink2_dconv_rows(CcBuf *x, CcBuf *dyn, CcBuf *st, CcBuf *tab, int tab_off, int rows, const CcInk2Dconv *p) {
+    return cc_ink2_rows_ready() ? cc_ops()->ink2_dconv_rows(x, dyn, st, tab, tab_off, rows, p) : 0;
+}
+static inline int cc_relattn_rows(CcBuf *q, CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp,
+                                  CcBuf *tau, CcBuf *pos, CcBuf *part, int nc, int whole1, const CcRelAttn *p) {
+    return cc_ink2_rows_ready() ? cc_ops()->relattn_rows(q, ktab, vtab, tab_off, o, kvs, r, relp, tau, pos, part, nc, whole1, p) : 0;
+}
+static inline int cc_ink2_kv_put_rows(CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *kvs, CcBuf *pos, int rows, int KV, int hd, int cap,
+                                      int vs_off) {
+    return cc_ink2_rows_ready() ? cc_ops()->ink2_kv_put_rows(ktab, vtab, tab_off, kvs, pos, rows, KV, hd, cap, vs_off) : 0;
+}
+/* GLM-5.3's latent mirror in float16 (mla_lat16): 1 when the module takes it and the float16 copies (kvh) */
+static inline int cc_mla_lat16_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, mla_lat16) + sizeof t->mla_lat16 && t->mla_lat16 && cc_kvh_ready();
+}
+static inline int cc_mla_lat16(int on) { return cc_mla_lat16_ready() ? cc_ops()->mla_lat16(on) : 0; }
+/* prism.hadamard's rotation: 1 when the module has it (a DLL before it has not: the chain then stays off for such a file) */
+static inline int cc_hadamard_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, hadamard) + sizeof t->hadamard && t->hadamard;
+}
+static inline int cc_hadamard(CcBuf *x, CcBuf *sg, CcBuf *y, const CcHadamard *p) { return cc_hadamard_ready() ? cc_ops()->hadamard(x, sg, y, p) : 0; }
+/* full attention (CcAttnFull): 1 when the module has it (a DLL before it has not: Qwen-Image's chain then the encoders') */
+static inline int cc_attn_full_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, attn_full) + sizeof t->attn_full && t->attn_full;
+}
+static inline int cc_attn_full(CcBuf *qkv, CcBuf *o, const CcAttnFull *p) { return cc_attn_full_ready() ? cc_ops()->attn_full(qkv, o, p) : 0; }
+/* the VAE decoder's op (CcVae): 1 when the module has it (an older DLL: the CPU decodes) */
+static inline int cc_vae_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, vae) + sizeof t->vae && t->vae;
+}
+static inline int cc_vae(CcBuf *x, CcBuf *o, CcBuf *tab, const CcVae *p) { return cc_vae_ready() ? cc_ops()->vae(x, o, tab, p) : 0; }
 #endif
 
 #ifdef __cplusplus

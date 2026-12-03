@@ -8,7 +8,11 @@
  *   rope     interleaved pairs, inverse and bf16;
  *   compress the rolling group over three calls, overlap and ape;
  *   index    the scores, the candidate blocks and the top-k list slot for slot (exact inputs);
- *   engram   the gate in place on the streams.
+ *   engram   the gate in place on the streams;
+ *   round    DeepSeek V4's roundings (bf16, E4M3 and E2M1 per block, the Hadamard transform) and
+ *   swiglu   its shared expert's SwiGLU, bit for bit against the engine's C (coli_bf16_round,
+ *            coli_fp8_activation_qdq_ref, coli_fp4_activation_qdq_ref, coli_hadamard_bf16_ref and
+ *            coli_v4_swiglu's scalar arithmetic, written out below).
  * make CUDA=1 cuda-dsv4c-check (the references in tests/cuda_dsv4c_ref.c) */
 #include <cstdio>
 #include <cstdlib>
@@ -153,6 +157,19 @@ static void test_attn(int S, int H, int hd, int nwin, int ncmp, int cnt, int fla
     }
     char m[200]; snprintf(m, sizeof m, "attn S %d H %d hd %d cnt %d flags %d: rel err %.2e", S, H, hd, cnt, flags, e);
     ck(ok && e < ((flags & 1) ? 8e-3 : 2e-4), m);
+    if (S < 8 && hd % 64 == 0) {   /* a decode step's kernels (16 heads by 16 rows) against the one-block kernel and the tiled ones */
+        for (const char *v : {"0", "2"}) {
+            setenv("COLI_CUDA_DSV4_PA_SMALL", v, 1);
+            ok = T->begin() && T->ds_attn(qb, wb, cb, lb, sb, o0, &p) && T->submit(1);
+            unsetenv("COLI_CUDA_DSV4_PA_SMALL");
+            auto g0 = down<float>(o0, (size_t)S * orow);
+            int same = 1;
+            for (int s = 0; s < S; s++) same &= !memcmp(&got[(size_t)s * orow + 2], &g0[(size_t)s * orow + 2], (size_t)H * hd * 4);
+            snprintf(m, sizeof m, "attn S %d H %d hd %d cnt %d flags %d: a decode step's kernels give the %s kernel's bits", S, H, hd, cnt, flags,
+                     *v == '0' ? "one-block" : "tiled");
+            ck(ok && same, m);
+        }
+    }
     if (S >= 8 && hd % 64 == 0) {   /* the prompt passes against the one-block kernel, bit for bit */
         setenv("COLI_CUDA_DSV4_PA", "0", 1);
         ok = T->begin() && T->ds_attn(qb, wb, cb, lb, sb, o0, &p) && T->submit(1);
@@ -346,6 +363,115 @@ static void test_engram(int S, int H, int D) {
     for (CcBuf *b : {kb, xb, pb}) T->free(b);
 }
 
+/* ---- DeepSeek V4's roundings: deepseek_v4.c's scalar references ------------------------------ */
+static int ceil_log2_pos(float v) { int e; float f = frexpf(v, &e); return f == 0.5f ? e - 1 : e; }
+static float e4m3_dec(unsigned c) {
+    const int sign = c >> 7, ex = (c >> 3) & 15, man = c & 7;
+    const float n = ex ? ldexpf(1.0f + man / 8.0f, ex - 7) : ldexpf((float)man, -9);
+    return sign ? -n : n;
+}
+static unsigned e4m3_enc(float v) {   /* coli_e4m3fn_encode, |v| <= 448 */
+    const unsigned neg = std::signbit(v) ? 0x80u : 0u;
+    const float m = fabsf(v);
+    if (!m) return neg;
+    if (m >= 448.0f) return neg | 0x7eu;
+    unsigned best;
+    if (m < 0.015625f) {
+        const float sc = m * 512.0f;
+        unsigned r = (unsigned)sc;
+        const float fr = sc - (float)r;
+        if (fr > 0.5f || (fr == 0.5f && (r & 1))) r++;
+        best = r;
+    } else {
+        unsigned b; memcpy(&b, &m, 4);
+        int ex = (int)((b >> 23) & 0xff) - 127;
+        const unsigned sig = 0x800000u | (b & 0x7fffffu), rem = sig & 0xfffffu;
+        unsigned r = sig >> 20;
+        if (rem > 0x80000u || (rem == 0x80000u && (r & 1u))) r++;
+        if (r == 16u) { r = 8u; ex++; }
+        best = (unsigned)((ex + 7) * 8 + (int)r - 8);
+    }
+    return best | neg;
+}
+static const float e2m1_tab[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, 0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+static void ref_qdq(float *x, int n, int block, int fp4, int to_bf16) {   /* coli_fp8/fp4_activation_qdq_ref in place */
+    for (int base = 0; base < n; base += block) {
+        const int cnt = n - base < block ? n - base : block;
+        float mx = 0.0f;
+        for (int i = 0; i < cnt; i++) mx = fmaxf(mx, fabsf(x[base + i]));
+        mx = fp4 ? fmaxf(mx, 6.0f * ldexpf(1.0f, -126)) : fmaxf(mx, 1e-4f);
+        int e = ceil_log2_pos(mx / (fp4 ? 6.0f : 448.0f));
+        e = e < -127 ? -127 : e > 127 ? 127 : e;
+        const float sc = ldexpf(1.0f, e);
+        for (int i = 0; i < cnt; i++) {
+            float r;
+            if (!fp4) r = e4m3_dec(e4m3_enc(fmaxf(-448.0f, fminf(448.0f, x[base + i] / sc)))) * sc;
+            else {
+                const float v = fmaxf(-6.0f, fminf(6.0f, x[base + i] / sc));
+                int best = 0; float d = fabsf(v - e2m1_tab[0]);
+                for (int c = 1; c < 16; c++) { const float dc = fabsf(v - e2m1_tab[c]); if (dc < d) { d = dc; best = c; } }
+                r = e2m1_tab[best] * sc;
+            }
+            x[base + i] = to_bf16 ? bf16r(r) : r;
+        }
+    }
+}
+static void ref_hadamard(float *v, int n) {   /* coli_hadamard_bf16_ref */
+    for (int w = 1; w < n; w *= 2)
+        for (int b = 0; b < n; b += 2 * w)
+            for (int i = 0; i < w; i++) { const float l = v[b + i], r = v[b + w + i]; v[b + i] = l + r; v[b + w + i] = l - r; }
+    const float sc = 1.0f / sqrtf((float)n);
+    for (int i = 0; i < n; i++) v[i] = bf16r(v[i] * sc);
+}
+/* segments of len floats (row r, index j: off + r*row + j*seg), a few blocks scaled to the subnormal codes */
+static void test_round(int kind, int rows, int per, int len, int block, int flags, int inplace) {
+    const int seg = len + 3, xrow = per * seg + 5, yrow = per * seg + 2, xo = 7, yo = 3;
+    std::vector<float> x = fvec((size_t)rows * xrow + xo + 1, 1.0f), y((size_t)rows * yrow + yo + 1, 0.0f);
+    for (size_t i = 0; i < x.size(); i++) {   /* magnitudes from 2^-12 to 2^6, so blocks take their own scales */
+        const int k = (int)((i / 37) % 7);
+        x[i] *= ldexpf(1.0f, 6 - 3 * k);
+    }
+    std::vector<float> ref = inplace ? x : y;
+    for (int r = 0; r < rows; r++)
+        for (int j = 0; j < per; j++) {
+            std::vector<float> v(len);
+            for (int i = 0; i < len; i++) v[i] = x[xo + r * xrow + j * seg + i];
+            if (kind == CC_DS_BF16) for (auto &f : v) f = bf16r(f);
+            else if (kind == CC_DS_HADAMARD) ref_hadamard(v.data(), len);
+            else ref_qdq(v.data(), len, block, kind == CC_DS_E2M1, flags & 1);
+            const int o = inplace ? xo + r * xrow + j * seg : yo + r * yrow + j * seg;
+            for (int i = 0; i < len; i++) ref[o + i] = v[i];
+        }
+    CcBuf *xb = upf(x), *yb = inplace ? xb : upf(y);
+    CcDsRound p = {kind, rows * per, per, len, block, flags, xo, xrow, seg, inplace ? xo : yo, inplace ? xrow : yrow, seg,
+                   kind == CC_DS_HADAMARD ? 1.0f / sqrtf((float)len) : 0.0f};
+    const int ok = T->begin() && T->ds_round(xb, yb, &p) && T->submit(1);
+    auto got = down<float>(yb, ref.size());
+    size_t off = 0;
+    for (size_t i = 0; i < ref.size(); i++) if (memcmp(&got[i], &ref[i], 4)) off++;
+    char m[160]; snprintf(m, sizeof m, "round kind %d, %d x %d segments of %d (block %d, flags %d%s): %zu values off the C's bits",
+                          kind, rows, per, len, block, flags, inplace ? ", in place" : "", off);
+    ck(ok && off == 0, m);
+    T->free(xb); if (!inplace) T->free(yb);
+}
+static void test_swiglu(int n, float lim) {
+    std::vector<float> a = fvec((size_t)n + 4, 12.0f), b = fvec((size_t)n + 2, 12.0f), y((size_t)n + 5, 0.0f), ref = y;
+    for (int i = 0; i < n; i++) {   /* coli_v4_swiglu: both rounded, clamped, the product rounded */
+        float g = bf16r(a[4 + i]), u = bf16r(b[2 + i]);
+        if (lim > 0.0f) { g = fminf(g, lim); u = fmaxf(-lim, fminf(u, lim)); }
+        ref[5 + i] = bf16r(g * sigm(g) * u);
+    }
+    CcBuf *ab = upf(a), *bb = upf(b), *yb = upf(y);
+    CcDsSwiglu p = {n, 4, 2, 5, lim};
+    const int ok = T->begin() && T->ds_swiglu(ab, bb, yb, &p) && T->submit(1);
+    auto got = down<float>(yb, ref.size());
+    size_t off = 0;
+    for (size_t i = 0; i < ref.size(); i++) if (memcmp(&got[i], &ref[i], 4)) off++;
+    char m[160]; snprintf(m, sizeof m, "swiglu %d values, lim %g: %zu off the C's bits", n, lim, off);
+    ck(ok && off == 0, m);
+    T->free(ab); T->free(bb); T->free(yb);
+}
+
 int main(void) {
     int dev = 0;
     if (!coli_cuda_init(&dev, 1)) { printf("no CUDA device: skipped\n"); return 0; }
@@ -365,6 +491,18 @@ int main(void) {
     test_index(1, 63, 4, 64, 128, 8, 4, 2, 0); test_index(5, 40, 4, 8, 16, 6, 3, 2, 1); test_index(3, 900, 4, 64, 128, 512, 16, 8, 0);
     test_index(2, 130, 1, 4, 8, 20, 5, 3, 1);
     printf("engram\n"); test_engram(3, 4, 64); test_engram(2, 4, 5120);
+    if (T->size >= offsetof(ColiCudaChainOps, ds_swiglu) + sizeof T->ds_swiglu && T->ds_round && T->ds_swiglu) {
+        printf("DeepSeek V4's roundings\n");
+        test_round(CC_DS_BF16, 3, 2, 37, 0, 0, 1); test_round(CC_DS_BF16, 2, 1, 4096, 0, 0, 0);
+        test_round(CC_DS_E4M3, 3, 1, 512, 128, 0, 0); test_round(CC_DS_E4M3, 2, 2, 448, 64, 1, 1);
+        test_round(CC_DS_E4M3, 1, 1, 8192, 128, 0, 1); test_round(CC_DS_E4M3, 2, 1, 100, 128, 1, 0);
+        test_round(CC_DS_E2M1, 2, 4, 128, 32, 1, 1); test_round(CC_DS_E2M1, 1, 3, 512, 32, 0, 0);
+        test_round(CC_DS_HADAMARD, 2, 4, 128, 0, 0, 1); test_round(CC_DS_HADAMARD, 1, 2, 512, 0, 0, 0);
+        test_round(CC_DS_HADAMARD, 1, 1, 4096, 0, 0, 1);
+        test_swiglu(2048, 10.0f); test_swiglu(777, 0.0f);
+    } else { printf("FAIL: the backend has no V4 roundings\n"); fails++; }
+    /* a decode step's attention at DeepSeek V4.1's shape, last: the random draws of the tests above stay theirs */
+    test_attn(1, 64, 512, 128, 300, 200, 0); test_attn(1, 64, 512, 128, 900, 1100, 1); test_attn(2, 20, 192, 16, 60, 77, 1);
     T->shutdown();
     printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);
     return fails != 0;

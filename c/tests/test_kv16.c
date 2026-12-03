@@ -68,6 +68,19 @@ int main(int argc, char **argv) {
             wf[k] = kv16_to(w[k]); y[k] = z[k] = x[k] * 0.5f;
         }
         if (bits(kv16_dot_lanes(x, w, I)) != bits(dot_f32_lanes(x, wf, I))) { ++bad; fprintf(stderr, "dot, %d elements\n", I); }
+        {   /* two and four queries against the row at once: each the bits of its own kv16_dot_lanes */
+            float x1[300], x2[300], x3[300], d2[2], d4[4];
+            for (int k = 0; k < I; k++) { x1[k] = -x[k] * 0.5f; x2[k] = x[(k + 7) % I] * 1.25f; x3[k] = x[k] * x[k] * 0.01f; }
+            const float *xs[4] = {x, x1, x2, x3};
+            kv16_dot_lanes_x2(d2, x, x1, w, I);
+            kv16_dot_lanes_x4(d4, x, x1, x2, x3, w, I);
+            for (int q = 0; q < 4; q++) {
+                const uint32_t want = bits(kv16_dot_lanes(xs[q], w, I));
+                if (bits(d4[q]) != want) { ++bad; fprintf(stderr, "dot x4, query %d, %d elements\n", q, I); }
+                if (q < 2 && bits(d2[q]) != want) { ++bad; fprintf(stderr, "dot x2, query %d, %d elements\n", q, I); }
+            }
+            n += 6;
+        }
         float a = x[0] * 0.75f;
         kv16_axpy(y, a, w, I);
         /* the float row's loop as -O2 and up compile it, fused (at -O1 gcc leaves it unfused) */

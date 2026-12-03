@@ -40,7 +40,154 @@ struct SrvCtx { uint8_t *pool; size_t st; int ne; };
 static const uint8_t *t_srv_where(void *ctx, int k) { const struct SrvCtx *c = ctx; return c->pool + (size_t)(k % c->ne) * c->st; }
 static int brake_frame(Q38CChain *b, unsigned routes, unsigned miss) { b->routes += routes; b->pool_reads += miss; return q38cc_braked(b); }
 
+/* ---- a decode step's hybrid layers' host shares and the recording thread ---------------------------
+ * The stream parked in a hybrid layer's wait (cc_wait_host) runs nothing behind it until the host's word
+ * comes. When the recording thread wrote that word only once it had recorded the next layer, a runtime
+ * call there that waits for the stream (a launch past the driver's queue, a synchronization, a driver
+ * call waiting for the context's lock) waited for a device that waited for it: at COLI_CUDA_HOST_WAIT_S
+ * the device went on without the host's rows and the chain was lost on a card that was fine. Here a
+ * device thread runs the stream's ops in order (the signal, the wait with its bound, the rest no-ops),
+ * every chain op the engine records is a launch that blocks past a queue of HW_Q ops not yet run, as
+ * the driver's do, and the engine's own q38cc_dm_step, q38cc_hs_join and q38cc_hs_lost record and
+ * serve a decode step's layers. The device must never give up, and a share that fails must still
+ * release it. With the share served once the next layer is recorded (COLI_CUDA_CHAIN_HOST_THREAD=0,
+ * the order before the host-share thread) the device does wait out its bound: the fake reproduces
+ * the stall. */
+enum { HW_Q = 4, HW_OPS = 1024 };
+static struct {
+    int op[HW_OPS]; unsigned val[HW_OPS];
+    volatile int pushed, done, quit;
+    volatile unsigned *dfl, *hfl;
+    double bound, waited_max;
+    int gave_up;
+} t_hw;
+static void *t_hw_device(void *a) {
+    (void)a;
+    for (;;) {
+        if (__atomic_load_n(&t_hw.done, __ATOMIC_ACQUIRE) == __atomic_load_n(&t_hw.pushed, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&t_hw.quit, __ATOMIC_ACQUIRE)) break;
+            continue;
+        }
+        const int k = t_hw.done % HW_OPS; const unsigned v = t_hw.val[k];
+        if (t_hw.op[k] == 1) __atomic_store_n(&t_hw.dfl[0], v, __ATOMIC_RELEASE);   /* cc_signal_k */
+        else if (t_hw.op[k] == 2) {   /* cc_wait_k: the host's word, at most bound seconds */
+            const double t0 = now_s();
+            while (__atomic_load_n(&t_hw.hfl[0], __ATOMIC_ACQUIRE) < v)
+                if (now_s() - t0 > t_hw.bound) { __atomic_store_n(&t_hw.hfl[1], v, __ATOMIC_RELEASE); t_hw.gave_up++; break; }
+            if (now_s() - t0 > t_hw.waited_max) t_hw.waited_max = now_s() - t0;
+        }
+        __atomic_store_n(&t_hw.done, t_hw.done + 1, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+/* a launch: past HW_Q ops the stream has not run, the call waits for it (the driver's queue) */
+static int t_hw_fail_after = -1;   /* the launches left before one fails (a lost frame), -1 none */
+static int t_hw_launch(int op, unsigned v) {
+    if (t_hw_fail_after == 0) return 0;
+    if (t_hw_fail_after > 0) t_hw_fail_after--;
+    const double t0 = now_s();
+    while (t_hw.pushed - __atomic_load_n(&t_hw.done, __ATOMIC_ACQUIRE) >= HW_Q && now_s() - t0 < 10.0) { }
+    const int k = t_hw.pushed % HW_OPS;
+    t_hw.op[k] = op; t_hw.val[k] = v;
+    __atomic_store_n(&t_hw.pushed, t_hw.pushed + 1, __ATOMIC_RELEASE);
+    return 1;
+}
+static void t_hw_finish(void) { const double t0 = now_s(); while (__atomic_load_n(&t_hw.done, __ATOMIC_ACQUIRE) < t_hw.pushed && now_s() - t0 < 10.0) { } }
+/* the chain ops q38cc_dm_step records, as launches */
+static int t_op_matmul(ColiCudaTensor *t, CcBuf *x, size_t xo, CcBuf *y, size_t yo, int S) { (void)t; (void)x; (void)xo; (void)y; (void)yo; (void)S; return t_hw_launch(0, 0); }
+static int t_op_ew(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *c, CcBuf *e, const CcEw *p) { (void)y; (void)a; (void)b; (void)c; (void)e; (void)p; return t_hw_launch(0, 0); }
+static int t_op_copy(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n) { (void)dst; (void)doff; (void)src; (void)soff; (void)n; return t_hw_launch(0, 0); }
+static int t_op_route(CcBuf *l, CcBuf *b, CcBuf *ids, CcBuf *w, const CcRoute *p) { (void)l; (void)b; (void)ids; (void)w; (void)p; return t_hw_launch(0, 0); }
+static int t_op_moe(CcBuf *tab, CcBuf *x, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *y, CcBuf *hy, const CcMoe *p) {
+    (void)tab; (void)x; (void)ids; (void)w; (void)hid; (void)y; (void)hy; (void)p; return t_hw_launch(0, 0);
+}
+static int t_op_signal(CcBuf *flag, size_t word, unsigned v) { (void)flag; (void)word; return t_hw_launch(1, v); }
+static int t_op_wait_host(CcBuf *flag, size_t word, unsigned v) { (void)flag; (void)word; return t_hw_launch(2, v); }
+/* L layers of a decode step, the first hyb of them hybrid, recorded and served as q38cc_forward does;
+ * fail_at: the layer whose share the host refuses (a missed expert its step will not take), -1 none;
+ * lost_at: the layer whose last launch fails (the frame lost after its wait was recorded), -1 none.
+ * 1 when the forward's books say ok; *gave_up: the device waited out its bound */
+static int t_hybrid_forward(int L, int hyb, int fail_at, int lost_at, int *gave_up) {
+    enum { H = 32, E = 8, K = 2 };
+    static Model m; static Q38CChain ch; static Layer lay[8]; static ColiCudaTensor *tsg[8];
+    static char dummy;
+    memset(&m, 0, sizeof m); memset(&ch, 0, sizeof ch); memset(lay, 0, sizeof lay);
+    m.c.hidden = H; m.c.experts = E; m.c.topk = K; m.c.layers = L; m.c.inter = 32; m.c.shared_inter = 32; m.L = lay; m.cchain = &ch;
+    for (int i = 0; i < L; i++) { lay[i].router.cc = lay[i].sh_g.cc = lay[i].sh_u.cc = lay[i].sh_d.cc = &dummy; }
+    ch.rows = 1; ch.ok = 1; ch.dm_on = 1; ch.ls_i = -1; ch.t_sg = tsg;
+    ch.dm_dfl = fcc_buf(64, CC_DOWN); ch.dm_hfl = fcc_buf(64, CC_UP); ch.dm_tab = fcc_buf(64, CC_DEV);
+    ch.dm_idsd = fcc_buf((size_t)L * K * 4, CC_DOWN); ch.dm_wd = fcc_buf((size_t)L * K * 4, CC_DOWN);
+    ch.mixd = fcc_buf(H * 4, CC_DOWN); ch.dm_hy = fcc_buf(H * 4, CC_UP);
+    ch.host_routed = (float *)calloc(H, sizeof(float)); ch.dm_res = (uint8_t *)malloc((size_t)L * E);
+    ch.dm_part = (int *)calloc((size_t)L, sizeof(int));
+    for (int i = 0; i < hyb; i++) ch.dm_part[i] = 1;   /* layers from hyb on: every slot on the card, no share */
+    memset(ch.dm_res, 1, (size_t)L * E);   /* every routed slot the card's: the host's share writes zeros and its word */
+    int *ids = (int *)cc_ptr(ch.dm_idsd);
+    for (int i = 0; i < L; i++) { ids[i * K] = 1; ids[i * K + 1] = 2; ((float *)cc_ptr(ch.dm_wd))[i * K] = 0.5f; }
+    if (fail_at >= 0) ch.dm_res[(size_t)fail_at * E + 2] = 0;   /* a miss: q38_moe_decode_grouped refuses it (no weights here) */
+    memset(&t_hw, 0, sizeof t_hw);
+    t_hw.dfl = (volatile unsigned *)cc_ptr(ch.dm_dfl); t_hw.hfl = (volatile unsigned *)cc_ptr(ch.dm_hfl);
+    t_hw.bound = 0.25;   /* COLI_CUDA_HOST_WAIT_S, small */
+    cc_host_wait_arm(ch.dm_hfl);
+    pthread_t dev; pthread_create(&dev, NULL, t_hw_device, NULL);
+    const int hs = q38cc_hs_on(&ch, 1);
+    int ok = 1, pend_i = -1, hs_used = 0; unsigned pend_v = 0;
+    for (int i = 0; i < L && ok; i++) {
+        for (int k = 0; k < 3 && ok; k++) ok = t_hw_launch(0, 0);   /* the layer's mixer: its attention or DeltaNet */
+        if (i == lost_at) t_hw_fail_after = 13;                      /* the layer's sum: its last launch */
+        ok = ok && q38cc_dm_step(&ch, &m, &lay[i], i, 1, NULL, hs, &pend_i, &pend_v, &hs_used);
+        t_hw_fail_after = -1;
+    }
+    for (int k = 0; k < 6 && ok; k++) ok = t_hw_launch(0, 0);   /* the tail: the final norm, lm_head, the pick */
+    if (ok && pend_v) ok = q38cc_dm_serve(&ch, &m, pend_i, 1, pend_v);   /* the last hybrid layer's, the tail recorded */
+    if (ok) t_hw_finish();                                           /* the frame's wait */
+    if (hs_used) ok = q38cc_hs_join(!ok) && ok;
+    if (!ok) q38cc_hs_lost(&ch);                                     /* q38cc_forward's lost path, before its cc_finish */
+    t_hw_finish();
+    __atomic_store_n(&t_hw.quit, 1, __ATOMIC_RELEASE);
+    pthread_join(dev, NULL);
+    *gave_up = t_hw.gave_up || cc_host_wait_gave_up(ch.dm_hfl, "qwen38");
+    printf("       the device waited %.3f s at most, gave up %d time(s); the forward %s\n", t_hw.waited_max, t_hw.gave_up, ok ? "ok" : "failed");
+    fcc_free(ch.dm_dfl); fcc_free(ch.dm_hfl); fcc_free(ch.dm_tab); fcc_free(ch.dm_idsd); fcc_free(ch.dm_wd); fcc_free(ch.mixd); fcc_free(ch.dm_hy);
+    free(ch.host_routed); free(ch.dm_res); free(ch.dm_part); free(ch.dm_dev);
+    return ok;
+}
+static void t_host_share(void) {
+    const ColiCudaChainOps saved = fake_chain_table;
+    fake_chain_table.size = sizeof fake_chain_table;   /* the routed experts in the frame */
+    fake_chain_table.matmul = t_op_matmul; fake_chain_table.ew = t_op_ew; fake_chain_table.copy = t_op_copy;
+    fake_chain_table.route = t_op_route; fake_chain_table.moe = t_op_moe;
+    fake_chain_table.signal = t_op_signal; fake_chain_table.wait_host = t_op_wait_host;
+    fake_chain_up = 1;
+    unsetenv("COLI_CUDA_CHAIN_HOST_THREAD");
+    printf(" a decode step's hybrid layers' host shares while the recording thread's launches wait for the stream\n");
+    int late = 0;
+    int ok = t_hybrid_forward(3, 0, -1, -1, &late);
+    tk(ok && !late && g_q38cc_hs_state == 2, "every expert on the card: no share, the thread not even started");
+    ok = t_hybrid_forward(2, 2, -1, -1, &late);
+    tk(ok && !late && g_q38cc_hs_state == 1, "two hybrid layers, the next layer's launches past the queue: the host's word comes");
+    ok = t_hybrid_forward(6, 6, -1, -1, &late);
+    tk(ok && !late, "six hybrid layers in a row");
+    ok = t_hybrid_forward(3, 1, -1, -1, &late);
+    tk(ok && !late, "the first layer hybrid, the layers after it all the card's");
+    ok = t_hybrid_forward(3, 3, 1, -1, &late);
+    tk(!ok && !late, "a share the host refuses: its word still comes, the device does not wait out its bound, the forward is lost");
+    ok = t_hybrid_forward(3, 1, 0, -1, &late);
+    tk(!ok && !late, "the first layer's share refused, the layers after it all the card's: the forward still hears of it");
+    ok = t_hybrid_forward(3, 3, -1, 1, &late);
+    tk(!ok && !late, "a frame lost after a hybrid wait: the device let go, the forward lost");
+    ok = t_hybrid_forward(2, 2, -1, -1, &late);
+    tk(ok && !late, "a forward after a lost one: the thread's books start clean");
+    g_q38cc_hs_state = -1;   /* COLI_CUDA_CHAIN_HOST_THREAD=0 (read once: set as its read would) */
+    ok = t_hybrid_forward(2, 2, -1, -1, &late);
+    tk(late, "COLI_CUDA_CHAIN_HOST_THREAD=0, the share served once the next layer is recorded: the device waits out its bound (the stall)");
+    g_q38cc_hs_state = 1;
+    fake_chain_up = 0;
+    fake_chain_table = saved;
+}
+
 int main(void) {
+    t_host_share();
     setenv("SNAP", "./qwen38_tiny_fp8", 1);
     setenv("OMP_NUM_THREADS", "2", 1);
     setenv("NOSTREAM", "1", 1);
@@ -422,12 +569,12 @@ int main(void) {
          * to miss (dm_part: a chunk takes the host's route there, which waits for no copy and starts
          * none): their pooled experts get no places and no copies, so the copies go from one framed
          * layer to the next (#2764) */
-        enum { L = 4, E = 4, H = 64, IN = 64 };
+        enum { L = 4, E = 4, H = 64, INTER = 64 };   /* not IN: windef.h defines IN as an empty macro on MinGW */
         const size_t sz0 = fake_chain_table.size;
         fake_chain_table.size = sizeof fake_chain_table;   /* the staging's device addresses */
         fcc_init(0);
         Model mm; memset(&mm, 0, sizeof mm);
-        mm.c.layers = L; mm.c.experts = E; mm.c.hidden = H; mm.c.inter = IN;
+        mm.c.layers = L; mm.c.experts = E; mm.c.hidden = H; mm.c.inter = INTER;
         int gtg[L], gtd[L];
         for (int i = 0; i < L; i++) gtg[i] = gtd[i] = GQ_Q8_0;
         const int on0 = G.on, nl0 = G.nl, wf0 = G.wfmt; int *gtg0 = G_gtg, *gtd0 = G_gtd;

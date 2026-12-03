@@ -121,6 +121,36 @@ class DownloadTest(unittest.TestCase):
         setup_download.download_repo(REPO, "main", self.dst, files, base=self.hub.base)
         self.assertEqual(len(self.hub.requests), before)
 
+    def test_engine_state_from_the_repository_counts_at_any_size(self):
+        # #3211: GLM-5.2's repository ships a .coli_usage, the experts' history the
+        # engine adds to every run; the setup said a model it had used was not complete.
+        history = os.urandom(900)
+        Path(self.src, ".coli_usage").write_bytes(history)
+        files = self.listing()
+        self.assertIn(".coli_usage", {f["path"] for f in files})
+        setup_download.download_repo(REPO, "main", self.dst, files, base=self.hub.base)
+        usage = Path(self.dst, ".coli_usage")
+        self.assertEqual(usage.read_bytes(), history)
+        self.assertTrue(setup_download.is_complete(self.dst))
+        total = sum(f["size"] for f in files)
+        for own in (history + os.urandom(300), history[:100]):   # after runs: grown, or rewritten smaller
+            with self.subTest(size=len(own)):
+                usage.write_bytes(own)
+                self.assertTrue(setup_download.is_complete(self.dst))
+                self.assertEqual(setup_download.bytes_present(self.dst, files), total)
+                before = len(self.hub.requests)
+                setup_download.download_repo(REPO, "main", self.dst, files, base=self.hub.base)
+                self.assertEqual(len(self.hub.requests), before)   # nothing fetched, the history kept
+                self.assertEqual(usage.read_bytes(), own)
+                self.assertTrue(setup_download.is_complete(self.dst))
+        usage.unlink()                                            # gone: fetched again
+        self.assertFalse(setup_download.is_complete(self.dst))
+        setup_download.download_repo(REPO, "main", self.dst, files, base=self.hub.base)
+        self.assertEqual(usage.read_bytes(), history)
+        # Every other file still needs its size.
+        Path(self.dst, "config.json").write_bytes(b"{}")
+        self.assertFalse(setup_download.is_complete(self.dst))
+
     def test_same_length_file_from_previous_revision_is_downloaded_again(self):
         name = "README.md"
         files = self.listing(include=(name,))
@@ -200,6 +230,32 @@ class DownloadTest(unittest.TestCase):
         setup_download.download_file(self.url(name), dest, self.spec(name), retries=2)
         self.assertEqual(Path(dest).read_bytes(), self.files[name])
         self.assertEqual(self.ranges(name), [None, "bytes=50000-"])
+
+    def test_each_failed_attempt_is_said_before_the_next(self):
+        # #2970: a network that does not answer kept coli setup silent for minutes
+        name = "model-00001.safetensors"
+        self.hub.cut_after[name] = 50_000
+        dest = os.path.join(self.dst, name)
+        heard = []
+        setup_download.download_file(self.url(name), dest, self.spec(name), retries=2,
+                                     backoff=(0,), notify=heard.append)
+        self.assertEqual(Path(dest).read_bytes(), self.files[name])
+        self.assertEqual(len(heard), 1, heard)
+        for part in (name, "connection closed at 50000", "trying again in 0 s", "attempt 2 of 3"):
+            self.assertIn(part, heard[0])
+
+    def test_an_unreachable_host_is_said_on_every_attempt(self):
+        name = "config.json"
+        dest = os.path.join(self.dst, name)
+        heard = []
+        opener = mock.Mock(side_effect=setup_download.urllib.error.URLError(
+            "Temporary failure in name resolution"))
+        with self.assertRaises(setup_download.DownloadError) as caught:
+            setup_download.download_file(self.url(name), dest, self.spec(name), retries=2,
+                                         backoff=(0,), opener=opener, notify=heard.append)
+        self.assertIn("rerun to continue", str(caught.exception))
+        self.assertEqual([h.split("(")[-1] for h in heard], ["attempt 2 of 3)", "attempt 3 of 3)"])
+        self.assertTrue(all("Temporary failure in name resolution" in h for h in heard), heard)
 
     def test_server_ignoring_range_restarts_instead_of_appending(self):
         name = "model-00001.safetensors"

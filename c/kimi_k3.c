@@ -42,6 +42,17 @@
  *   K3_MMAP=0|1          map prepared U8 + F32 tensors read-only instead of
  *                        copying them to private heap (default 0; CPU-only)
  *   K3_EXPERT_GB=N       routed-expert LRU cache budget (default 8)
+ *   COLI_MODEL_MIRROR=d1;d2  copies of the shards on other drives (st.h checks
+ *                        that each file is equal to the primary's). A layer's
+ *                        routed experts live in one shard, so with one drive
+ *                        only that drive reads, and K3_DIRS cannot spread a
+ *                        layer. With copies, the misses of one batch go to all
+ *                        drives (mirror_policy.h): O_DIRECT reads round-robin
+ *                        by weight, buffered reads (K3_DIRECT=0) one fixed
+ *                        drive per expert. A shard that a copy lacks stays on
+ *                        the primary.
+ *   COLI_DISK_WEIGHTS=a,b,.. one positive weight per drive, the primary first
+ *                        (unset = measured at startup)
  *   COLI_VULKAN=1        (build with `make VK=1 kimi_k3`) the routed experts
  *                        on the shared Vulkan expert tier (vk_tier.c, the
  *                        COLI_VK_TIER* variables), the shared experts where
@@ -107,6 +118,7 @@
 #include "cli_args.h"
 #define ST_GGUF   /* a gguf_import folder reads as the checkpoint (st_gguf.h) */
 #include "st.h"
+#include "mirror_policy.h"   /* COLI_MODEL_MIRROR: which drive serves an expert read (#812) */
 #include "ggml_view.h"
 #include "tok.h"
 #include "quant.h"
@@ -270,6 +282,7 @@ typedef struct {
      * file's blocks, and e_slot is the largest layer's. */
     int gx; int *gx_t; int64_t *gx_len;
     uint64_t clock, hits, miss, ebytes;
+    MirrorPolicy mir;                     /* COLI_MODEL_MIRROR copies (mirror_policy.h), zeroed = off */
     double t_attn, t_moe, t_eload, t_head;
     FILE *trace;
     /* A multiplexed decode step (k3_step_rows): row t is the token at
@@ -277,7 +290,7 @@ typedef struct {
     const K3Row *mux_rows;
 } Model;
 
-static double now_s(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec+t.tv_nsec*1e-9; }
+static double now_s(void) { return compat_now_s(); }
 
 /* How many expert slots per layer fit a budget. PURE -- no globals, no model,
  * no I/O -- so the arithmetic that #855 got wrong can be tested against the
@@ -305,16 +318,8 @@ static int k3_cap_for_ram(double budget_gb, double resident_gb, double reserve_g
  * ullAvailPhys bounded by the commit still grantable, macOS
  * free+file-backed+purgeable. #855. */
 static double k3_mem_avail(void){ return compat_mem_available_gb(); }
-static double rss_gb(void){ struct rusage r; getrusage(RUSAGE_SELF,&r);
-#if defined(__APPLE__)
-    return r.ru_maxrss/(1024.0*1024.0*1024.0);
-#else
-    return r.ru_maxrss/(1024.0*1024.0);
-#endif
-}
-static float *falloc(int64_t n){
-    if(n<0 || (uint64_t)n > SIZE_MAX/sizeof(float)){ fprintf(stderr,"alloc size overflow: %lld floats\n",(long long)n); exit(1); }
-    float *p=malloc((size_t)n*sizeof(float)); if(!p){fprintf(stderr,"OOM %lld floats\n",(long long)n);exit(1);} return p; }
+static double rss_gb(void) { return compat_rss_gb(); }
+static inline float *falloc(int64_t n){ return coli_falloc(n); }
 static float *fcalloc(int64_t n){
     if(n<0 || (uint64_t)n > SIZE_MAX/sizeof(float)){ fprintf(stderr,"alloc size overflow: %lld floats\n",(long long)n); exit(1); }
     float *p=calloc((size_t)n,sizeof(float)); if(!p){fprintf(stderr,"OOM %lld floats\n",(long long)n);exit(1);} return p; }
@@ -1137,6 +1142,8 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
         fprintf(stderr,"invalid Kimi K3 layer range [%d,%d) for %d layers\n",
                 layer_begin,layer_end,c->n_layers); exit(1); }
     st_init_multi(&m->S,snap,getenv("K3_DIRS"));   /* K3_DIRS: extra shard dirs (multi-drive split) */
+    /* before expert_table_init: its st_no_readahead then reaches the copies too */
+    mirror_setup(&m->mir,&m->S,getenv("COLI_MODEL_MIRROR"),snap,"[K3 MIRROR]");
     m->pfx[0]=0;   /* probe a layer-0 tensor: embed/head live in one of the LAST shards */
     if(!st_has(&m->S,"model.layers.0.input_layernorm.weight")&&
        st_has(&m->S,"language_model.model.layers.0.input_layernorm.weight"))
@@ -1965,7 +1972,19 @@ static void cache_promote(Model *m,int li,Slot *dst,Slot *loaded){
     dst->used=++m->clock;
     cache_index(m,li,dst);
 }
-static void expert_read(Model *m, int li, int eid, Slot *s){
+/* The drive that reads an expert: rep, when every tensor of the expert is on
+ * that copy, else the primary. An expert is one read, so a partial copy never
+ * serves half of it. */
+static int k3_expert_rep(Model *m, const ERef *er, int rep){
+    if(rep<=0) return 0;
+    const int n=m->gx?3:(er->contig?1:6);
+    for(int k=0;k<n;k++) if(er->fd[k]<0||st_fd_rep(&m->S,er->fd[k],rep)<0) return 0;
+    return rep;
+}
+/* rep: the drive to read from (0 = the primary, mirror_policy.h). st_fd_rep and
+ * st_direct_fd_rep give the primary's own descriptors for drive 0, so without a
+ * mirror this read is the same as before. */
+static void expert_read_rep(Model *m, int li, int eid, Slot *s, int rep){
     if(!s->base){
         if(posix_memalign((void**)&s->base,4096,(size_t)m->e_slot+8192)){
             fprintf(stderr,"OOM expert slot\n"); exit(1); }
@@ -1973,15 +1992,18 @@ static void expert_read(Model *m, int li, int eid, Slot *s){
     ERef *er=&m->eref[(int64_t)li*m->c.n_experts+eid];
     int64_t sizes[6]={m->e_w1p,m->e_w1s,m->e_w2p,m->e_w2s,m->e_w1p,m->e_w1s};
     if(er->fd[0]<0){ fprintf(stderr,"[K3] expert L%d E%d missing on disk\n",li,eid); exit(1); }
+    rep=k3_expert_rep(m,er,rep);
     s->li=li;
     if(m->gx){   /* a GGUF's: w1, w3 and w2 from their three tensors, one after the other */
         uint8_t *dst=s->base;
-        for(int k=0;k<3;k++){ st_pread_full(er->fd[k],dst,m->gx_len[3*li+k],er->off[k],"pread expert"); dst+=m->gx_len[3*li+k]; }
+        for(int k=0;k<3;k++){ st_pread_full(st_fd_rep(&m->S,er->fd[k],rep),dst,m->gx_len[3*li+k],er->off[k],"pread expert"); dst+=m->gx_len[3*li+k]; }
+        mirror_count(&m->mir,rep,(int64_t)(dst-s->base));
         s->buf=s->base; s->eid=eid;
         return;
     }
     if(er->contig){
-        int dfd = g_k3_direct ? st_direct_fd(&m->S,er->fd[0]) : -1;
+        int bfd = st_fd_rep(&m->S,er->fd[0],rep);
+        int dfd = g_k3_direct ? st_direct_fd_rep(&m->S,er->fd[0],rep) : -1;
         if(dfd>=0){
             /* aligned window read; sub-4K head/tail slack handled explicitly.
              * The tail past the last aligned block (or past EOF) is fetched
@@ -1993,22 +2015,48 @@ static void expert_read(Model *m, int li, int eid, Slot *s){
             if(fstat(dfd,&sb)==0 && a0+dlen>sb.st_size) dlen=(sb.st_size-a0)&~4095LL;
             if(dlen>0) st_pread_full(dfd,s->base,dlen,a0,"pread expert direct");
             if(dlen<want)
-                st_pread_full(er->fd[0],s->base+dlen,want-dlen,a0+dlen,"pread expert tail");
+                st_pread_full(bfd,s->base+dlen,want-dlen,a0+dlen,"pread expert tail");
             s->buf=s->base+pad;
         } else {
-            st_pread_full(er->fd[0],s->base,m->e_slot,er->off[0],"pread expert");
+            st_pread_full(bfd,s->base,m->e_slot,er->off[0],"pread expert");
             s->buf=s->base;
         }
     } else {
         uint8_t *dst=s->base;
         for(int k=0;k<6;k++){
             if(er->fd[k]<0){ fprintf(stderr,"[K3] expert L%d E%d tensor %d missing on disk\n",li,eid,k); exit(1); }
-            st_pread_full(er->fd[k],dst,sizes[k],er->off[k],"pread expert");
+            st_pread_full(st_fd_rep(&m->S,er->fd[k],rep),dst,sizes[k],er->off[k],"pread expert");
             dst+=sizes[k];
         }
         s->buf=s->base;
     }
+    mirror_count(&m->mir,rep,m->e_slot);
     s->eid=eid;
+}
+/* A read on its own (the history's pins, the tier's warm start): the expert's
+ * fixed drive. */
+static void expert_read(Model *m, int li, int eid, Slot *s){
+    expert_read_rep(m,li,eid,s,mirror_hash(&m->mir,li,eid));
+}
+/* The drive of read q of a batch whose first round-robin slot is `first`
+ * (mirror_take). O_DIRECT reads take turns over the drives, so every drive
+ * carries its share of the batch. Buffered reads keep the expert's fixed
+ * drive: the WILLNEED hint before them went there, and the page cache then
+ * holds one copy of the expert. */
+static int k3_batch_rep(Model *m, int li, int eid, uint64_t first, int q){
+    return g_k3_direct ? mirror_pick(&m->mir,first,q) : mirror_hash(&m->mir,li,eid);
+}
+/* WILLNEED for a buffered read, on the drive that read takes (k3_batch_rep) */
+static void k3_expert_hint(Model *m, int li, int eid){
+    ERef *er=&m->eref[(int64_t)li*m->c.n_experts+eid];
+    int64_t sizes[6]={m->e_w1p,m->e_w1s,m->e_w2p,m->e_w2s,m->e_w1p,m->e_w1s};
+    const int rep=k3_expert_rep(m,er,mirror_hash(&m->mir,li,eid));
+    const int n=m->gx?3:(er->contig?1:6);
+    for(int k=0;k<n;k++){
+        if(er->fd[k]<0) continue;
+        int64_t len=m->gx?m->gx_len[3*li+k]:(er->contig?m->e_slot:sizes[k]);
+        posix_fadvise(st_fd_rep(&m->S,er->fd[k],rep),er->off[k],len,POSIX_FADV_WILLNEED);
+    }
 }
 
 static inline float situf_(float g, float u, float b1, float b2){
@@ -2105,7 +2153,7 @@ static VktExpertSrc k3_vk_src(const Model *m, int li, const uint8_t *b){
  * One batch in flight at a time (the submitter consumes every job before the
  * next submit), so the flags need no generation counter. */
 #define LP_MAX 64
-typedef struct { int li, eid; Slot *s; } LJob;
+typedef struct { int li, eid; Slot *s; int rep; } LJob;   /* rep: the drive (k3_batch_rep) */
 static struct {
     pthread_t th[16]; int nth, started;
     pthread_mutex_t mx; pthread_cond_t cv;
@@ -2125,7 +2173,7 @@ static void *lp_main(void *arg){
         pthread_mutex_unlock(&g_lp.mx);
         if(idx>=g_lp.count) continue;
         LJob *j=&g_lp.job[idx];
-        expert_read(g_lp.m,j->li,j->eid,j->s);
+        expert_read_rep(g_lp.m,j->li,j->eid,j->s,j->rep);
         atomic_store_explicit(&g_lp.ready[idx],1,memory_order_release);
     }
     return NULL;
@@ -2198,16 +2246,21 @@ static void experts_apply_union(Model *m, int li, int nu, const int *uids,
             if(!use[j]){ m->miss++; use[j]=&m->ws[nmiss]; qof[j]=nmiss; missk[nmiss++]=j; }
         }
         if(nmiss){
+            const uint64_t first=mirror_take(&m->mir,nmiss);
             if(g_k3_pipe && !g_lp.started) lp_start();
             if(g_k3_pipe){
                 for(int q=0;q<nmiss;q++){
                     g_lp.job[q].li=li; g_lp.job[q].eid=uids[base+missk[q]]; g_lp.job[q].s=&m->ws[q];
+                    g_lp.job[q].rep=k3_batch_rep(m,li,g_lp.job[q].eid,first,q);
                 }
                 lp_submit(m,nmiss);
             } else {
                 double t0=now_s();
                 #pragma omp parallel for schedule(dynamic,1)
-                for(int q=0;q<nmiss;q++) expert_read(m,li,uids[base+missk[q]],&m->ws[q]);
+                for(int q=0;q<nmiss;q++){
+                    const int eid=uids[base+missk[q]];
+                    expert_read_rep(m,li,eid,&m->ws[q],k3_batch_rep(m,li,eid,first,q));
+                }
                 m->t_eload+=now_s()-t0;
             }
             m->ebytes+=(uint64_t)nmiss*(uint64_t)m->e_slot;
@@ -2713,9 +2766,10 @@ static int k3_vk_load_batch(void *ctx,int li,const int *e,int n,VktExpertSrc *sr
         if(!use[j]){ m->miss++; use[j]=&m->ws[nmiss]; miss[nmiss++]=j; }
     }
     if(nmiss){
+        const uint64_t first=mirror_take(&m->mir,nmiss);
         double t0=now_s();
         #pragma omp parallel for schedule(dynamic,1)
-        for(int q=0;q<nmiss;q++) expert_read(m,li,e[miss[q]],&m->ws[q]);
+        for(int q=0;q<nmiss;q++) expert_read_rep(m,li,e[miss[q]],&m->ws[q],k3_batch_rep(m,li,e[miss[q]],first,q));
         m->t_eload+=now_s()-t0;
         m->ebytes+=(uint64_t)nmiss*(uint64_t)m->e_slot;
     }
@@ -2921,11 +2975,7 @@ static float *k3_moe_experts(Model *m, Moe *o, int li, const float *x, const flo
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
                 if(vst.ndev&&!vst.left[uid[j]]) continue;   /* the device computes it: nothing to read */
 #endif
-                ERef *er=&m->eref[(int64_t)li*E+uid[j]];
-                int64_t sizes[6]={m->e_w1p,m->e_w1s,m->e_w2p,m->e_w2s,m->e_w1p,m->e_w1s};
-                if(m->gx){ for(int k2=0;k2<3;k2++) if(er->fd[k2]>=0) posix_fadvise(er->fd[k2],er->off[k2],m->gx_len[3*li+k2],POSIX_FADV_WILLNEED); }
-                else if(er->contig){ if(er->fd[0]>=0) posix_fadvise(er->fd[0],er->off[0],m->e_slot,POSIX_FADV_WILLNEED); }
-                else for(int k2=0;k2<6;k2++) if(er->fd[k2]>=0) posix_fadvise(er->fd[k2],er->off[k2],sizes[k2],POSIX_FADV_WILLNEED);
+                k3_expert_hint(m,li,uid[j]);
             }
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
         if(vst.ndev) sd=k3_vk_step(m,o,li,C,x,z,u,nu,uid,pfirst,pcnt,poslist,wlist,gate,up,hz,&vst);
@@ -3257,8 +3307,13 @@ static float *k3_step_rows(Model *m, const K3Row *rows, const int *ids, int S){
     return logits;
 }
 
+#include "coli_kv_plan.h"   /* the KV cache for the whole context at once (COLI_KV_PLAN) */
 static void kv_alloc(Model *m, int max_t){
     Cfg *c=&m->c;
+    {   /* planned (coli_kv_plan.h): the whole context (K3_MAXT) at the first, where the RAM holds it */
+        int top=getenv("K3_MAXT")?atoi(getenv("K3_MAXT")):8192;
+        if(max_t<top && coli_kv_plan_host((double)top*c->n_layers*(c->kv_lora+c->qk_rope)*4.0,compat_mem_available_gb()*1e9)) max_t=top;
+    }
     /* Serve calls this once per request, and it used to calloc Lc/Rc over the
      * old pointers without freeing them: n_layers x max_t x (kv_lora +
      * qk_rope) floats leaked every turn, hundreds of MB over a conversation on
@@ -3316,23 +3371,8 @@ static int sample_prob_desc(const void *a,const void *b){
     float d=((const SampleProb*)b)->p-((const SampleProb*)a)->p;
     return d>0?1:d<0?-1:0;
 }
-/* COLI_LOGIT_DUMP=1: each served step's top five id:logit to stderr, as sample.h's pick_tok writes them
- * (comparing two configurations on the same context: a stored prefix against a fresh read) */
-static void serve_logit_dump(const float *lo, int V){
-    static int dump=-1;
-    if(dump<0) dump=getenv("COLI_LOGIT_DUMP")?1:0;
-    if(!dump) return;
-    int id[5]={-1,-1,-1,-1,-1}; float v[5]={-3e38f,-3e38f,-3e38f,-3e38f,-3e38f};
-    for(int t=0;t<V;t++){
-        const float x=lo[t];
-        for(int k=0;k<5;k++) if(x>v[k]){ for(int j=4;j>k;j--){ v[j]=v[j-1]; id[j]=id[j-1]; } v[k]=x; id[k]=t; break; }
-    }
-    fprintf(stderr,"[LOGITS]");
-    for(int k=0;k<5;k++) fprintf(stderr," %d:%.6f",id[k],v[k]);
-    fprintf(stderr,"\n");
-}
 static int sample_tok(const float *lo, int V, float temp, float top_p){
-    serve_logit_dump(lo, V);
+    coli_logit_dump(lo, V);
     if(temp<=0.f) return argmax_first(lo, V);
     SampleProb *rank=malloc((size_t)V*sizeof(SampleProb)); float mx=lo[0];
     if(!rank){ fprintf(stderr,"OOM sampling\n"); exit(1); }
@@ -4026,12 +4066,6 @@ static int prepare_request_state(Model *m, const int *ids, int np, int max_t){
     return reuse;
 }
 
-static int serve_stdin_readable(void){
-    /* Windows non ha fd_set/select in questa forma: la build falliva del tutto.
-     * La versione portabile (con i fix #139/#195) vive in compat.h, incluso via st.h. */
-    return coli_stdin_readable();
-}
-
 static int serve_read_req(FILE *in, FILE *out, ServeReq *q, const char *active){
     ColiServeCommand command;
     ColiServeReadResult result=coli_serve_read_command(in,&kimi_wire,&command);
@@ -4073,7 +4107,7 @@ typedef struct { const char *active; int fatal; } K3ServePoll;
 static int k3_serve_poll_cancel(void *context){
     K3ServePoll *poll=context;
     int cancelled=0;
-    while(serve_stdin_readable()){
+    while(coli_stdin_readable()){
         ServeReq queued={0}; int r=serve_read_req(stdin,stdout,&queued,poll->active);
         if(r<0){ if(r==-2) poll->fatal=1; return 1; }
         if(r==1) cancelled=1;
@@ -4496,7 +4530,7 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
             else serve_data_maybe_lp(q->id,buf,nb);
         }
         if(!eos) gen++;
-        while(serve_stdin_readable()){
+        while(coli_stdin_readable()){
             ServeReq queued={0};
             int r=serve_read_req(stdin,stdout,&queued,q->id);
             if(r==-2){ poll.fatal=1; cancelled=1; break; }
@@ -4655,7 +4689,7 @@ static void serve_mux(Model *m, Tok *T){
     for(;;){
         int active=0; for(int i=0;i<n;i++) active+=rq[i].active;
         /* idle: wait for a command; decoding: take one only when one is there */
-        if(!input_eof&&(!active||serve_stdin_readable())){
+        if(!input_eof&&(!active||coli_stdin_readable())){
             ColiServeCommand command;
             ColiServeReadResult result=coli_serve_read_command(stdin,&kimi_wire,&command);
             if(result==COLI_SERVE_READ_EOF||result==COLI_SERVE_READ_BAD_FRAME) input_eof=1;
@@ -4732,6 +4766,9 @@ static void serve_loop(Model *m, Tok *T){
     if(g_k3_mux_slots>1){ serve_mux(m,T); coli_ps_report(&g_k3_ps); return; }
     for(;;){
         ServeReq q={0}; int r;
+#ifdef COLI_VULKAN
+vkc_restart_if_lost("kimi_k3");   /* a device lost for real: a fresh engine (the gateway) */
+#endif
         do r=serve_read_req(stdin,stdout,&q,NULL); while(r==0);
         if(r<0){ coli_ps_report(&g_k3_ps); return; }
         if(r==2){ int fatal=serve_one(m,T,&q); free(q.payload); if(fatal<0){ coli_ps_report(&g_k3_ps); return; } serve_emap(m); }
@@ -4976,6 +5013,7 @@ int main(int argc, char **argv){
             (unsigned long long)m.hits,(unsigned long long)(m.hits+m.miss),m.ebytes/1e9);
     fprintf(stderr,"[K3] time: attn %.1fs moe %.1fs (eload %.1fs) head %.1fs | RSS %.1f GB\n",
             m.t_attn,m.t_moe,m.t_eload,m.t_head,rss_gb());
+    mirror_report(&m.mir,"[K3 MIRROR]");
 #ifdef COLI_VULKAN
     k3_vk_report(&m,"run");
 #endif

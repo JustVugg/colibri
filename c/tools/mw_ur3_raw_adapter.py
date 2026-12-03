@@ -226,8 +226,6 @@ def load_jsonl_bytes(raw: bytes, label: str):
     return rows
 
 
-def load_jsonl(path: Path):
-    return load_jsonl_bytes(path.read_bytes(), str(path))
 
 
 def uint(text: str, label: str) -> int:

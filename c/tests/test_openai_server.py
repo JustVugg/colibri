@@ -21,7 +21,7 @@ from family_registry import family_by_id, family_ids
 from openai_server import (APIError, engine_exit_status, APIHandler, APIServer, ClientCancelled,
                            CONTINUATION_FAMILIES, _marker_cuts,
                            DEFAULT_CHAT_STOP_SEQUENCES, END, GenerationScheduler,
-                           LOGPROBS_TOP_K_CAP, logprobs_options,
+                           LOGPROBS_TOP_K_CAP, logprobs_options, seed_option,
                            READY, Engine, InklingStreamSplit, StopFilter, ThinkingStreamSplit,
                            _engine_error, _image_bytes_from_url, cap_for_arch,
                            conversation_cache_slot, model_arch,
@@ -1904,6 +1904,47 @@ class SchedulerTest(unittest.TestCase):
         stats = scheduler.snapshot()
         self.assertEqual((stats["rejected"], stats["timed_out"], stats["completed"]), (0, 0, 2))
 
+    def test_cache_key_avoids_hash_collision_eviction_and_sticks_to_slot(self):
+        # Two distinct conversations that hash to the same prefer slot should not evict
+        # each other when another slot is unused, and each subsequent turn should hit
+        # the exact slot that already holds its prefix.
+        scheduler = GenerationScheduler(max_queue=0, queue_timeout=0.01, capacity=3)
+        with scheduler.admit(prefer=1, cache_key=b"conv-A") as (_, slot_a1):
+            self.assertEqual(slot_a1, 1)
+        with scheduler.admit(prefer=1, cache_key=b"conv-B") as (_, slot_b1):
+            self.assertEqual(slot_b1, 0)  # unused slot instead of evicting conv-A in slot 1
+        with scheduler.admit(prefer=1, cache_key=b"conv-A") as (_, slot_a2):
+            self.assertEqual(slot_a2, 1)  # exact prefix hit
+        with scheduler.admit(prefer=1, cache_key=b"conv-B") as (_, slot_b2):
+            self.assertEqual(slot_b2, 0)  # follows its cached slot instead of prefer=1
+
+    def test_cache_key_evicts_lru_cold_slot_not_lowest_id(self):
+        # Fill all 3 slots, refresh slot 0 so slot 1 becomes the LRU cold slot; a new
+        # conversation must evict slot 1 rather than slot 0 (min(candidates)).
+        scheduler = GenerationScheduler(max_queue=0, queue_timeout=0.01, capacity=3)
+        with scheduler.admit(prefer=0, cache_key=b"k0") as (_, s0):
+            self.assertEqual(s0, 0)
+        with scheduler.admit(prefer=1, cache_key=b"k1") as (_, s1):
+            self.assertEqual(s1, 1)
+        with scheduler.admit(prefer=2, cache_key=b"k2") as (_, s2):
+            self.assertEqual(s2, 2)
+        # Touch k0 (slot 0) so slot 1 is now the least recently used.
+        with scheduler.admit(prefer=0, cache_key=b"k0") as (_, s0_again):
+            self.assertEqual(s0_again, 0)
+        with scheduler.admit(prefer=0, cache_key=b"k3") as (_, s3):
+            self.assertEqual(s3, 1)  # evicts LRU slot 1, preserving hot slot 0
+
+    def test_pinned_slot_clears_previous_cache_key(self):
+        scheduler = GenerationScheduler(max_queue=0, queue_timeout=0.01, capacity=2)
+        with scheduler.admit(prefer=0, cache_key=b"conv-A") as (_, s0):
+            self.assertEqual(s0, 0)
+        # An explicit pinned request overwrites slot 0 without a cache_key.
+        with scheduler.admit(slot=0) as (_, pinned):
+            self.assertEqual(pinned, 0)
+        # conv-A no longer matches slot 0; it prefers the unused slot 1 over hot slot 0.
+        with scheduler.admit(prefer=0, cache_key=b"conv-A") as (_, s_next):
+            self.assertEqual(s_next, 1)
+
     def test_preference_does_not_bypass_older_any_slot_waiter(self):
         scheduler = GenerationScheduler(max_queue=1, capacity=2)
         older = (object(), None)
@@ -2699,10 +2740,11 @@ class DispatcherTest(unittest.TestCase):
         self.assertEqual(process.writes[-1].split(), [b"STOP", request_id])
 
 
-def _capture_frames(body, path="/v1/completions"):
+def _capture_frames(body, path="/v1/completions", seeds=False):
     """Sends `body` to `path` against a FakeProcess-backed Engine/APIServer
     and returns (status, parsed_response, frames_written_to_the_engine).
     Shared by the test classes below so the harness lives in one place.
+    `seeds` stands in for an engine whose family seeds its requests.
     """
     frames = []
 
@@ -2715,6 +2757,7 @@ def _capture_frames(body, path="/v1/completions"):
     process = FakeProcess(respond)
     with patch("openai_server.subprocess.Popen", return_value=process):
         engine = Engine("glm", "model")
+    engine.supports_seed = seeds
     server = APIServer(("127.0.0.1", 0), engine, "test-model", "secret", 16)
     thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
@@ -2861,6 +2904,68 @@ class SeedWireFrameTest(unittest.TestCase):
         self.assertEqual(status_seeded, 200)
         self.assertEqual(body_seeded["choices"][0], body_plain["choices"][0])
         self.assertEqual(frames_seeded, frames_plain)
+
+
+class SeededEngineWireTest(unittest.TestCase):
+    """On an engine that seeds its requests, a request's `seed` adds exactly one
+    key to its SUBMIT header, and a request without one keeps the header it had."""
+
+    base = {"model": "test-model", "prompt": "Complete me", "temperature": 0.8, "max_tokens": 4}
+
+    def test_seed_adds_one_key_and_nothing_else(self):
+        _, _, plain = _capture_frames(self.base, seeds=True)
+        self.assertEqual(plain, [b"SUBMIT 1 0 11 4 0.8 0.9\nComplete me\n"])
+        for seed, key in ((1234, b"seed=1234"), (0, b"seed=0"), (-7, b"seed=-7"),
+                          (2 ** 63 - 1, b"seed=9223372036854775807"),
+                          (-2 ** 63, b"seed=-9223372036854775808")):
+            with self.subTest(seed=seed):
+                status, _, frames = _capture_frames({**self.base, "seed": seed}, seeds=True)
+                self.assertEqual(status, 200)
+                # glm's header carries the seventh (gbytes) field ahead of its keys
+                self.assertEqual(frames, [b"SUBMIT 1 0 11 4 0.8 0.9 0 " + key + b"\nComplete me\n"])
+
+    def test_seed_rides_with_the_other_keys(self):
+        self.assertEqual(openai_server._engine_extension_args(0), {})
+        self.assertEqual(openai_server._engine_extension_args(2, 5),
+                         {"logprobs": 2, "seed": 5, "gbytes_before_ext": True})
+        self.assertEqual(openai_server._engine_extension_args(0, 0),
+                         {"seed": 0, "gbytes_before_ext": True})
+
+    def test_chat_request_carries_its_seed(self):
+        base = {"model": "test-model", "messages": [{"role": "user", "content": "Hi"}],
+                "temperature": 0.8, "max_tokens": 4}
+        _, _, plain = _capture_frames(base, path="/v1/chat/completions", seeds=True)
+        _, _, seeded = _capture_frames({**base, "seed": 99}, path="/v1/chat/completions", seeds=True)
+        head, _, rest = plain[0].partition(b"\n")
+        self.assertEqual(seeded, [head + b" 0 seed=99\n" + rest])
+
+    def test_a_seed_the_engine_cannot_take_is_a_named_400(self):
+        with self.assertRaises(HTTPError) as caught:
+            _capture_frames({**self.base, "seed": 2 ** 63}, seeds=True)
+        self.assertEqual(caught.exception.code, 400)
+        self.assertEqual(json.load(caught.exception)["error"]["param"], "seed")
+
+
+class SeedOptionValueTest(unittest.TestCase):
+    def test_an_engine_that_seeds_takes_any_int64(self):
+        for seed in (0, 1, -1, 2 ** 63 - 1, -2 ** 63):
+            with self.subTest(seed=seed):
+                self.assertEqual(seed_option({"seed": seed}, True), seed)
+        self.assertIsNone(seed_option({}, True))
+        self.assertIsNone(seed_option({"seed": None}, True))
+
+    def test_an_engine_that_seeds_refuses_anything_else(self):
+        for seed in (2 ** 63, -2 ** 63 - 1, 1.0, 1.5, "7", True, False, [1], {"v": 1}):
+            with self.subTest(seed=seed):
+                with self.assertRaises(APIError) as caught:
+                    seed_option({"seed": seed}, True)
+                self.assertEqual((caught.exception.status, caught.exception.param,
+                                  caught.exception.code), (400, "seed", "invalid_value"))
+
+    def test_an_engine_that_does_not_seed_ignores_the_field_as_before(self):
+        for seed in (1234, 2 ** 70, "7", True):
+            with self.subTest(seed=seed):
+                self.assertIsNone(seed_option({"seed": seed}, False))
 
 
 class CompletionTokenIdsTest(unittest.TestCase):
@@ -3368,6 +3473,200 @@ class EngineRestartTest(unittest.TestCase):
         self.assertEqual(starts, [])
         self.assertIs(server.engine, dead)
         self.assertEqual(dead.closed, 0)       # serve()'s teardown closes it
+
+    def test_stalled_generation_is_reaped_before_replacement(self):
+        def first_token(process, frame):
+            # one DATA frame, then nothing: the CANCEL is never answered
+            if frame.startswith(b"SUBMIT "):
+                process.stdout.feed(b"DATA %s 1\nA\n" % frame.split()[1])
+
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                process = FakeProcess(first_token if cancel else (lambda process, frame: None))
+                env = dict(os.environ, COLI_ENGINE_STALL_TIMEOUT="0.1" if not cancel else "10",
+                           COLI_ENGINE_CANCEL_TIMEOUT="0.1")
+                with patch("openai_server.subprocess.Popen", return_value=process):
+                    engine = Engine("olmoe", "model", env=env)
+                server = self._server(engine)
+                server.pinned_prefixes[0] = ("old prefix", 3)
+                stopping = threading.Event()
+                errors = []
+                fresh = _DeadableEngine("replacement")
+
+                def generate():
+                    try:
+                        with server.scheduler.admit():
+                            engine.generate("hello", 8, 0.7, 0.9, lambda _: None,
+                                            cancelled=lambda: cancel)
+                    except Exception as error:
+                        errors.append(error)
+
+                def start():
+                    self.assertIsNotNone(process.poll())
+                    self.assertTrue(server.scheduler.paused)
+                    self.assertEqual(server.pinned_prefixes, {})
+                    return fresh
+
+                request = threading.Thread(target=generate, daemon=True)
+                watcher = threading.Thread(target=openai_server.keep_engine,
+                    args=(server, start, stopping, 0.01, (0.01, 0.02), 0.01), daemon=True)
+                request.start()
+                watcher.start()
+                try:
+                    deadline = time.monotonic() + 3
+                    while server.engine is not fresh and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertIs(server.engine, fresh)
+                    request.join(timeout=1)
+                    self.assertFalse(request.is_alive())
+                    self.assertEqual(len(errors), 1)
+                    self.assertEqual(server.scheduler.active, 0)
+                    self.assertFalse(engine.pending)
+                    self.assertIn("cancellation" if cancel else "sent nothing", engine._stall_error)
+                    with server.scheduler.admit():
+                        output = []
+                        server.engine.generate("next request", 8, 0.7, 0.9, output.append)
+                        self.assertEqual("".join(output), "Héllo")
+                        self.assertEqual(len(fresh.calls), 1)
+                finally:
+                    stopping.set()
+                    process.kill()
+                    watcher.join(timeout=2)
+                    request.join(timeout=2)
+                    engine.close()
+
+    def test_stalled_engine_reap_failure_keeps_admission_paused(self):
+        process = FakeProcess(lambda process, frame: None)
+        with patch("openai_server.subprocess.Popen", return_value=process):
+            engine = Engine("olmoe", "model")
+        engine._stall_error = "engine cancellation timed out"
+        server = self._server(engine)
+        stopping = threading.Event()
+        starts = []
+
+        def stuck_kill():
+            self.assertTrue(server.scheduler.paused)
+            stopping.set()  # the process does not exit, even after the kill request
+
+        try:
+            with patch.object(process, "kill", side_effect=stuck_kill):
+                openai_server.keep_engine(server, lambda: starts.append(1), stopping,
+                                          0.01, (0.01, 0.02), 0.01)
+            self.assertEqual(starts, [])
+            self.assertTrue(server.scheduler.paused)
+            self.assertIsNone(process.poll())
+            self.assertFalse(engine.alive)
+            self.assertTrue(engine.abort_stalled(engine._stall_error))
+            self.assertIsNotNone(process.poll())
+        finally:
+            process.kill()
+            engine.close()
+
+    def test_stall_timeout_counts_from_the_requests_last_frame(self):
+        process = FakeProcess(lambda process, frame: None)
+        env = dict(os.environ, COLI_ENGINE_STALL_TIMEOUT="60")
+        with patch("openai_server.subprocess.Popen", return_value=process):
+            engine = Engine("olmoe", "model", env=env)
+        entry = openai_server._Pending()
+        entry.progress_at -= 120   # a long silent prefill, or a long run before this frame
+        stale = entry.progress_at
+        with engine.pending_lock:
+            engine.pending["7"] = entry
+        try:
+            process.stdout.feed(b"ACCEPT 7 4\n")
+            deadline = time.monotonic() + 2
+            while entry.progress_at == stale and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIsNone(engine.stalled_reason())
+            entry.progress_at -= 120
+            self.assertIn("sent nothing for request 7", engine.stalled_reason())
+        finally:
+            engine.close()
+
+    def test_no_deadline_is_on_unless_set(self):
+        # a day on the prompt, a day between two tokens, a day after a CANCEL: a slow engine
+        # that is working is not the watchdog's to kill until the server says what slow is
+        for unset in (None, "0", ""):
+            with self.subTest(unset=unset):
+                process = FakeProcess(lambda process, frame: None)
+                names = ("COLI_ENGINE_STALL_TIMEOUT", "COLI_ENGINE_DECODE_STALL_TIMEOUT",
+                         "COLI_ENGINE_CANCEL_TIMEOUT")
+                env = {k: v for k, v in os.environ.items() if k not in names}
+                if unset is not None:
+                    env.update(dict.fromkeys(names, unset))
+                with patch("openai_server.subprocess.Popen", return_value=process):
+                    engine = Engine("olmoe", "model", env=env)
+                entry = openai_server._Pending()
+                entry.progress_at -= 86400
+                with engine.pending_lock:
+                    engine.pending["7"] = entry
+                try:
+                    self.assertIsNone(engine.stalled_reason())
+                    entry.decoding_at = entry.progress_at
+                    self.assertIsNone(engine.stalled_reason())
+                    entry.cancel_at = entry.progress_at
+                    self.assertIsNone(engine.stalled_reason())
+                finally:
+                    engine.close()
+
+    def test_decode_stall_deadline_waits_out_the_prompt_and_bounds_decoding(self):
+        for decode, expected in (("300", "while decoding"), ("0", None)):
+            with self.subTest(decode=decode):
+                process = FakeProcess(lambda process, frame: None)
+                env = {k: v for k, v in os.environ.items()
+                       if k not in ("COLI_ENGINE_STALL_TIMEOUT", "COLI_ENGINE_DECODE_STALL_TIMEOUT")}
+                env["COLI_ENGINE_DECODE_STALL_TIMEOUT"] = decode
+                with patch("openai_server.subprocess.Popen", return_value=process):
+                    engine = Engine("olmoe", "model", env=env)
+                entry = openai_server._Pending()
+                entry.progress_at -= 86400   # a day reading the prompt is not a stall
+                with engine.pending_lock:
+                    engine.pending["7"] = entry
+                try:
+                    self.assertIsNone(engine.stalled_reason())
+                    process.stdout.feed(b"DATA 7 1\nA\n")
+                    deadline = time.monotonic() + 2
+                    while entry.decoding_at is None and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertIsNotNone(entry.decoding_at)
+                    self.assertIsNone(engine.stalled_reason())
+                    entry.progress_at -= 301   # past the 300 s between tokens
+                    reason = engine.stalled_reason()
+                    if expected is None:
+                        self.assertIsNone(reason)
+                    else:
+                        self.assertIn(expected, reason)
+                finally:
+                    engine.close()
+
+    def test_cancel_deadline_starts_with_the_first_token(self):
+        process = FakeProcess(lambda process, frame: None)
+        with patch("openai_server.subprocess.Popen", return_value=process):
+            engine = Engine("olmoe", "model", env=dict(os.environ, COLI_ENGINE_CANCEL_TIMEOUT="30"))
+        entry = openai_server._Pending()
+        now = time.monotonic()
+        entry.cancel_at = now - 3600   # cancelled during a long prompt: not timed
+        with engine.pending_lock:
+            engine.pending["7"] = entry
+        try:
+            self.assertIsNone(engine.stalled_reason())
+            entry.progress_at = entry.decoding_at = now - 1   # the prompt ended a second ago
+            self.assertIsNone(engine.stalled_reason())
+            entry.decoding_at = now - engine.cancel_timeout - 1
+            self.assertIn("cancellation timed out", engine.stalled_reason())
+        finally:
+            engine.close()
+
+    def test_engine_timeout_settings_reject_unbounded_values(self):
+        for name, values in (("COLI_ENGINE_STALL_TIMEOUT", ("-1", "nan", "inf")),
+                             ("COLI_ENGINE_DECODE_STALL_TIMEOUT", ("-1", "nan", "inf")),
+                             ("COLI_ENGINE_CANCEL_TIMEOUT", ("-1", "nan", "inf"))):
+            for value in values:
+                with self.subTest(name=name, value=value), \
+                     patch("openai_server.subprocess.Popen") as popen:
+                    with self.assertRaises(ValueError):
+                        Engine("olmoe", "model", env=dict(os.environ, **{name: value}))
+                    popen.assert_not_called()
 
     def test_engine_alive_follows_the_process_and_its_reader(self):
         process = FakeProcess(lambda process, frame: None)
@@ -5732,6 +6031,45 @@ class KeepAliveFramingTest(unittest.TestCase):
                                  b"Content-Length: abc\r\n\r\n{}"))
         self.assertIn("400", raw.splitlines()[0])
         self.assertNotIn("<STILL-OPEN>", raw)
+
+    def test_body_over_the_cap_reads_its_400_with_linger(self):
+        """COLI_BODY_LINGER_S: a client still sending a body over the cap reads the 400, on a
+        kept-alive connection and with Connection: close. Off, the close over the unread body
+        is an RST, and an image upload of 4.08 MiB saw ConnectionAbortedError 10053 instead."""
+        server = self._server()
+        payload = b"x" * (16 << 20)   # far past the loopback buffers: the client is still sending
+        for connection in (b"keep-alive", b"close"):
+            with patch.object(openai_server, "MAX_BODY", 1024), \
+                    patch.object(APIHandler, "BODY_LINGER_S", 5):
+                sock = socket.create_connection(("127.0.0.1", server.server_port), timeout=10)
+                self.addCleanup(sock.close)
+                sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                             b"Content-Type: application/json\r\nConnection: " + connection +
+                             b"\r\nContent-Length: %d\r\n\r\n" % len(payload) + payload)
+                raw = b""
+                while chunk := sock.recv(65536):
+                    raw += chunk
+            self.assertIn(b" 400 ", raw.split(b"\r\n", 1)[0], connection)
+            self.assertIn(b"Request body must be between 1 and 1024 bytes.", raw, connection)
+
+    def test_idle_keep_alive_timeout_does_not_linger(self):
+        """The read deadline closing an idle kept-alive connection answered nothing: no linger, even
+        though the previous (fully read) request's headers still carry a Content-Length."""
+        server = self._server()
+        with patch.object(APIHandler, "BODY_LINGER_S", 5), patch.object(APIHandler, "READ_DEADLINE", 1), \
+                patch.object(APIHandler, "_linger_close") as linger:
+            raw = self._raw(server, self._request_bytes(self.CHAT))   # reads to the server's close
+        self.assertIn("200", raw.splitlines()[0])
+        self.assertNotIn("<STILL-OPEN>", raw)
+        linger.assert_not_called()
+
+    def test_body_under_a_raised_cap_is_read(self):
+        """A body over the 4 MiB default but under a raised MAX_BODY gets past the size check."""
+        server = self._server()
+        body = dict(self.CHAT, model="other", pad="x" * (5 << 20))
+        with patch.object(openai_server, "MAX_BODY", 8 << 20):
+            status, _ = self._post(self._conn(server), body)
+        self.assertEqual(status, 404)   # the model check, after the body was read
 
     # --- a streaming 200 is close-framed, and says so ------------------------------------
 

@@ -125,13 +125,17 @@ def detect_memory():
             mem = memory_from_meminfo(handle.read(256 * 1024))
     except OSError:
         mem = {"total": None, "available": None}
-    # A container limit is what kills the process, whatever the host has free:
-    # resource_plan already knows how to read it.
+    # A container limit is what kills the process, whatever the host has: resource_plan
+    # already knows how to read it. It bounds the total too, which is what the model
+    # choice is sized by: 16 GB of a 256 GB host is a 16 GB machine.
     try:
-        from resource_plan import memory_available
+        from resource_plan import memory_available, memory_limit
         budget = memory_available()
         if budget is not None:
             mem["available"] = budget if mem["available"] is None else min(mem["available"], budget)
+        limit = memory_limit()
+        if limit is not None:
+            mem["total"] = limit if mem["total"] is None else min(mem["total"], limit)
     except Exception:  # a malformed cgroup is reported by `coli plan`, not here
         pass
     return mem
@@ -543,7 +547,7 @@ def _cuda_probe_inprocess():
 def _probe_cuda_child(timeout=25):
     try:
         result = subprocess.run([sys.executable, os.path.join(HERE, "setup_hw.py"), "--cuda-probe"],
-                                capture_output=True, text=True, timeout=timeout)
+                                capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
     for line in reversed(result.stdout.splitlines()):
@@ -834,7 +838,7 @@ def _probe_vulkan_child(extra_env=None, timeout=25):
         env.update(extra_env)
     try:
         result = subprocess.run([sys.executable, os.path.join(HERE, "setup_hw.py"), "--vulkan-probe"],
-                                capture_output=True, text=True, timeout=timeout, env=env)
+                                capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
     for line in reversed(result.stdout.splitlines()):
@@ -913,7 +917,7 @@ def _run(cmd, timeout=10):
         # errors="replace": a GPU name in the console code page must not turn
         # into a UnicodeDecodeError that throws the whole probe away.
         return subprocess.run(cmd, capture_output=True, text=True, errors="replace",
-                              timeout=timeout).stdout
+                              timeout=timeout, stdin=subprocess.DEVNULL).stdout
     except (OSError, subprocess.SubprocessError, ValueError):
         return ""
 

@@ -22,6 +22,12 @@
  * (cut_epoch: a host step ran the tier), at the start of a frame, never while one runs. TOPP and
  * ROUTE_TRACE take the host's step, as does a backend without CC_INK2_MOE.
  *
+ * A prompt chunk's rows too, where the backend says so (CC_INK2_MOE_ROWS: a GGUF's experts through
+ * its f16 tiles with SiTU-GLU and the scales; COLI_CUDA_CHAIN_MOE_ROWS=0 keeps them to a decode
+ * step): the buffers then hold dm_rows rows (the chunk's, COLI_CUDA_CHAIN_ROWS, 1024) and a chunk is
+ * one frame. Before, a chunk waited for the device at every one of its 48 steps and the CUDA tier
+ * ran the experts from the host: a 2934-token prompt of UD-Q4_K_XL took 8.8 s on an RTX PRO 4000.
+ *
  * What differs from the Vulkan chain:
  *   - the dense bf16 matrices: the CUDA build keeps them on its own small backend
  *     (backend_cuda_ink.cu, a GEMV that rounds the activations to bf16). The chain needs the
@@ -37,6 +43,11 @@
 _Static_assert(COLI_VK_XB_ENTRY == INK2CC_ENT, "the tier's entry words");
 #endif
 #define INK2CC_BOTH 1
+#define INK2CC_DEV  2   /* the device's convolution states are newer than the host's (lazy sync) */
+#define INK2G_SEGS 2
+#define INK2G_WAYS 4
+#define INK2G_FULL_WAYS 16
+typedef struct { unsigned long long key, fp, tick; void *exec; } Ink2CcGraph;
 
 typedef struct {
     int ok, failed, tried;
@@ -59,6 +70,9 @@ typedef struct {
      * dm_esc_off bytes), per layer whether it runs there and cc_moe's formats; the ids [NS][8][K]
      * (down), the weights, the hidden rows and the routed sum */
     int dm_state;                              /* 0 untried, 1 on, -1 off */
+    int dm_rows;                               /* the rows the step's buffers hold: CC_MOE_FRAME_ROWS (a decode step's), a
+                                                * prompt chunk's where the backend runs a GGUF's experts on its rows
+                                                * (CC_INK2_MOE_ROWS; the chunks then that size at most) */
     int dm_read; unsigned dm_epoch;
     uint8_t *dm_on; int *dm_fmt, *dm_gs, *dm_fmtd;
     uint32_t *dm_ent; CcExpert *dm_tabh; float *dm_esch;
@@ -68,7 +82,29 @@ typedef struct {
     float *host_routed;
     unsigned long long forwards;
     double host_ms;
+    /* CUDA graphs (INK2_CC_GRAPH, default on): whole-forward single graph when all layers are in-frame,
+     * falling back to per-step segments 0 (pre-attn) and 1 (post-attn+moe) */
+    int g_on, g_steps;
+    Ink2CcGraph *gr, *gr_full;
+    CcBuf *pb_dev, *rel_part;
+    unsigned long long g_tick, g_capture, g_launch, g_eager, g_full_capture, g_full_launch;
+    int kvh, kvh_set;                          /* the K/V mirrors in float16 (ink2cc_kvh_want), decided at the first */
+    /* KV_SLOTS > 1 (inkling.c's serve_mux): a place a conversation, its K/V and convolution states on the card
+     * (ink2cc_conv_*); conv_cur the place the chain's arrays are now; a multiplexed step's rows and places */
+    struct Ink2ccConv *conv; int nconv, conv_cur, conv_full;
+    unsigned long long conv_clock, conv_handed, mux_steps, mux_rows, mux_host_steps;
+    const InkRow *mx_rows; struct Ink2ccConv **mx_conv;
+    /* the rows ops' tables (cc_ink2_rows_ready): each row's convolution states' address, each state layer's K and V
+     * addresses a row (INK2CC_MXR a layer), each row's position; the split's tiles (mx_nc) */
+    CcBuf *mx_rtab, *mx_ktab, *mx_vtab, *mx_pos; int mx_nc_glob, mx_nc_loc, mx_rows_ops;
+    unsigned long long mx_g_capture, mx_g_launch, mx_g_eager;   /* the multiplexed steps' whole-forward graphs */
 } Ink2CuChain;
+#define INK2CC_MXR 16   /* a multiplexed step's rows at most (KV_SLOTS <= 16): the tables' stride */
+typedef struct Ink2ccConv {
+    int slot; unsigned long long used;
+    CcBuf **kc, **vc, *rings;
+    int *cap, *dlo, *dhi, cs_where, host_zero;
+} Ink2ccConv;
 
 static void ink2cc_fatal(const char *what) {
     fprintf(stderr, "[CUDA] inkling2 chain: %s -- stopping (COLI_CUDA_CHAIN=0 keeps the state on the CPU)\n", what);
@@ -105,15 +141,35 @@ static int ink2cc_geometry_ok(const Model *m, int say) {
  * convolution states, the K/V mirrors at the served context (ink_ctx_max), the loop's gates and
  * state, the routed experts' table and buffers and the scratch of a prompt chunk of 256 rows. The
  * tier's budget leaves them (ink_vk_dense_bytes). */
+/* COLI_CUDA_KV16 (on): the K/V mirrors in float16 (relattn_kv16), where the module takes them; the host's cache stays
+ * float32: the device's attention reads each earlier position rounded to the nearest half */
+static int ink2cc_kvh_want(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_KV16"); on = !(e && *e == '0'); }
+    return on;
+}
+static size_t ink2cc_kves_plan(void) { return ink2cc_kvh_want() && (!cc_ops() || cc_relattn_kv16_ready()) ? 2 : 4; }
+/* COLI_CUDA_CHAIN_MOE_ROWS (on): a prompt chunk's routed experts in the frame too, where the backend has CC_INK2_MOE_ROWS */
+static int ink2cc_dm_rows_want(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_MOE_ROWS"); on = !(e && *e == '0'); }
+    return on;
+}
+static int ink2cc_chunk_rows(void);
+/* the rows the plan counts for the routed experts' device buffers: a prompt chunk's where they may run there */
+static size_t ink2cc_dm_rows_plan(void) {
+    return ink2cc_dm_rows_want() && (!cc_ops() || (cc_ink2_caps() & CC_INK2_MOE_ROWS)) ? (size_t)ink2cc_chunk_rows() : CC_MOE_FRAME_ROWS;
+}
 static size_t ink2cc_plan_bytes(const Model *m) {
     const Cfg *c = &m->c;
     size_t D = (size_t)c->hidden, E = (size_t)c->n_experts, CK = (size_t)c->conv_k, K = (size_t)c->topk, b = 0, row = 0;
     int t = ink_ctx_max() + 8;
+    if (coli_kv_plan()) g_ink_kv_plan_t = t;   /* the mirrors' room at the whole context: the host's cache at it too (coli_kv_plan.h) */
     size_t kvm = 0;
     for (int v = 0; v < c->n_state; v++) { size_t kvo = (size_t)L_KV(c, v) * L_HD(c, v); if (kvo > kvm) kvm = kvo; }
     for (int v = c->n_layers; v < c->n_state; v++) {                   /* the loop's later passes' state */
         size_t kvo = (size_t)L_KV(c, v) * L_HD(c, v);
-        b += (2 * kvo + 2 * D) * (CK - 1) * 4 * 2 + 2 * kvo * (size_t)kv_ring_rows(c, v, t) * 4;
+        b += (2 * kvo + 2 * D) * (CK - 1) * 4 * 2 + 2 * kvo * (size_t)kv_ring_rows(c, v, t) * ink2cc_kves_plan();
     }
     if (c->loop_p > 1) {                                               /* the gates and the queries */
         size_t nl = (size_t)(c->loop_e - c->loop_s), r = (size_t)c->loop_r;
@@ -125,15 +181,16 @@ static size_t ink2cc_plan_bytes(const Model *m) {
         if (!c->local[i]) b += 2 * KV * CK * D * 4;                   /* the dynamic taps' projections */
         b += (6 * D + H * hd + H * c->d_rel + (size_t)c->d_rel * L_EXT(c, i) + 2 * kvo * CK + 2 * D * CK + E) * 4;
         b += (2 * kvo + 2 * D) * (CK - 1) * 4 * 2;                     /* the states and their read-back */
-        b += 2 * kvo * (size_t)kv_ring_rows(c, i, t) * 4;             /* the K/V mirror */
+        b += 2 * kvo * (size_t)kv_ring_rows(c, i, t) * ink2cc_kves_plan();             /* the K/V mirror */
         size_t r1 = (14 * D + 3 * H * hd + 4 * kvo + H * c->d_rel + 2 * E + KV * CK + 2 * H) * 4;
         if (r1 > row) row = r1;
     }
     if (c->loop_p > 1) row += ((size_t)(7 + ink2cc_maxb(c)) * D + (size_t)c->loop_r) * 4;   /* a row's loop scratch */
     /* the routed experts in the frame: the table and its scales, the ids, the weights, the hidden rows, the sum, kvl */
-    const size_t R8 = CC_MOE_FRAME_ROWS;
-    b += (size_t)c->n_layers * E * (sizeof(CcExpert) + 8) + (size_t)c->n_state * R8 * K * 4 + R8 * K * 4 +
-         cc_moe_hid_floats((int)R8, (int)K, (int)D, c->moe_inter, (int)E) * 4 + R8 * D * 4 + (size_t)c->n_state * 2 * R8 * kvm * 4;
+    const size_t R8 = ink2cc_dm_rows_plan();   /* the ids and kvl are mapped host memory: no device bytes */
+    b += (size_t)c->n_layers * E * (sizeof(CcExpert) + 8) + (size_t)c->n_state * R8 * K * 4 +
+         cc_moe_hid_floats((int)R8, (int)K, (int)D, c->moe_inter, (int)E) * 4 + R8 * D * 4;
+    (void)kvm;
     return b + row * 256 + (size_t)c->unpad_vocab * 4 + ((size_t)ink2cc_maxb(c) * D * 4) * 256;
 }
 
@@ -161,9 +218,30 @@ static Ink2CuChain *ink2cc_new(Model *m) {
     return ch;
 }
 
+static void ink2cc_free_graphs(Ink2CuChain *ch) {
+    if (!ch) return;
+    if (ch->gr) {
+        for (size_t k = 0; k < (size_t)ch->g_steps * INK2G_SEGS * INK2G_WAYS; k++) {
+            cc_graph_free(ch->gr[k].exec);
+            ch->gr[k].exec = NULL;
+        }
+    }
+    if (ch->gr_full) {
+        for (size_t k = 0; k < INK2G_FULL_WAYS; k++) {
+            cc_graph_free(ch->gr_full[k].exec);
+            ch->gr_full[k].exec = NULL;
+        }
+    }
+}
 /* The chain's own device memory freed (the per-matrix path's copies of the dense matrices stay). */
 static void ink2cc_free_own(Model *m, Ink2CuChain *ch) {
     if (cc_ready()) cc_finish();
+    ink2cc_free_graphs(ch);
+    free(ch->gr); ch->gr = NULL;
+    free(ch->gr_full); ch->gr_full = NULL;
+    ch->g_on = 0;
+    cc_free(ch->pb_dev); ch->pb_dev = NULL;
+    cc_free(ch->rel_part); ch->rel_part = NULL;
     for (int i = 0; i < m->c.n_layers; i++) {
         ColiCudaTensor **own[] = {&ch->t_sink[i], &ch->t_router[i], &ch->t_wp[0][i], &ch->t_wp[1][i]};
         for (size_t k = 0; k < sizeof own / sizeof own[0]; k++) { if (*own[k]) coli_cuda_tensor_free(*own[k]); *own[k] = NULL; }
@@ -335,6 +413,17 @@ static Ink2CuChain *ink2cc_setup(Model *m) {
         for (int b = 0; b < 4; b++) { ch->o_csd[(size_t)b * ch->NS + v] = ch->csd_n; ch->csd_n += (size_t)ink_cs_cells(c, b, v); }
     if (!(ch->rings = cc_buf((ch->csd_n ? ch->csd_n : 1) * sizeof(float), CC_DEV))) { ink2cc_free_own(m, ch); return NULL; }
     ch->cs_where = INK2CC_HOST; ch->host_zero = 0;
+    {
+        const char *ge = getenv("INK2_CC_GRAPH");
+        const int g_want = !(ge && *ge == '0');
+        const int lp = c->loop_p > 1, ls = lp ? c->loop_s : L, le = lp ? c->loop_e : L;
+        ch->g_steps = L + (lp ? (c->loop_p - 1) * (le - ls) : 0);
+        if (g_want && cc_graph_ready() && cc_dev_addr_ready()) {
+            ch->gr = calloc((size_t)ch->g_steps * INK2G_SEGS * INK2G_WAYS, sizeof *ch->gr);
+            ch->gr_full = calloc(INK2G_FULL_WAYS, sizeof *ch->gr_full);
+            if (ch->gr) ch->g_on = 1;
+        }
+    }
     ch->ok = 1;
     if (c->loop_p > 1)
         fprintf(stderr, "[CUDA] inkling2 chain: %d layers on the device, layers %d-%d %d passes, %.1f MiB of parameters\n",
@@ -361,6 +450,7 @@ static int ink2cc_bufs(Ink2CuChain *ch, Model *m, int rows) {
            cc_reserve(&ch->h2d, r * D * 4, CC_DOWN) && cc_reserve(&ch->lgd, r * E * 4, CC_DOWN) &&
            cc_reserve(&ch->kvd, 2 * r * ch->kvo_max * 4, CC_DOWN) && cc_reserve(&ch->csd, (ch->csd_n ? ch->csd_n : 1) * 4, CC_DOWN) &&
            cc_reserve(&ch->outd, (size_t)c->unpad_vocab * 4, CC_DOWN) && cc_reserve(&ch->routed, r * D * 4, CC_UP) &&
+           cc_reserve(&ch->pb_dev, sizeof(int), CC_DEV) &&
            (c->loop_p <= 1 ||
             (cc_reserve(&ch->xpre, r * D * 4, CC_DEV) && cc_reserve(&ch->xprev, r * D * 4, CC_DEV) &&
              cc_reserve(&ch->pblk, r * ch->maxb * D * 4, CC_DEV) && cc_reserve(&ch->msg[0], r * D * 4, CC_DEV) &&
@@ -370,8 +460,7 @@ static int ink2cc_bufs(Ink2CuChain *ch, Model *m, int rows) {
              cc_reserve(&ch->lgv, r * D * 4, CC_DEV)));
 }
 /* Prompt rows per chunk: COLI_CUDA_CHAIN_ROWS (1 to 8192), else 1024, as OLMoE's CUDA chain. */
-static int ink2cc_chunk_rows(Ink2CuChain *ch, Model *m) {
-    (void)ch; (void)m;
+static int ink2cc_chunk_rows(void) {
     const char *e = getenv("COLI_CUDA_CHAIN_ROWS");
     int r = e && *e ? atoi(e) : 1024;
     return r < 1 ? 1 : r > 8192 ? 8192 : r;
@@ -380,13 +469,20 @@ static int ink2cc_chunk_rows(Ink2CuChain *ch, Model *m) {
 static int ink2cc_mirror(Ink2CuChain *ch, Model *m) {
     Cfg *c = &m->c;
     if (ch->max_t == m->max_t && ch->hostK == m->K) return 1;
+    if (!ch->kvh_set) {   /* float16 mirrors where the module takes them (every head dim even) */
+        int even = 1;
+        for (int i = 0; i < ch->NS; i++) even &= L_HD(c, i) % 2 == 0;
+        ch->kvh = ink2cc_kvh_want() && even && cc_relattn_kv16_ready();
+        ch->kvh_set = 1;
+    }
+    cc_relattn_kv16(ch->kvh);
     for (int i = 0; i < ch->NS; i++) {
         cc_free(ch->kc[i]); cc_free(ch->vc[i]); ch->kc[i] = ch->vc[i] = NULL;
         int cap = kv_ring_rows(c, i, m->max_t), hd = L_HD(c, i), KV = L_KV(c, i);
         ch->cap[i] = cap;
         ch->dlo[i] = 0; ch->dhi[i] = cap < m->max_t ? m->max_t : m->kv_len;   /* a ring: every row; else the positions held */
-        ch->kc[i] = cc_buf((size_t)KV * cap * hd * sizeof(float), CC_DEV);
-        ch->vc[i] = cc_buf((size_t)KV * cap * hd * sizeof(float), CC_DEV);
+        ch->kc[i] = cc_buf((size_t)KV * cap * hd * (ch->kvh ? 2 : sizeof(float)), CC_DEV);
+        ch->vc[i] = cc_buf((size_t)KV * cap * hd * (ch->kvh ? 2 : sizeof(float)), CC_DEV);
         if (!ch->kc[i] || !ch->vc[i]) { ch->max_t = 0; ch->hostK = NULL; return 0; }
     }
     ch->max_t = m->max_t; ch->hostK = m->K;
@@ -408,6 +504,18 @@ static void ink2cc_host_wrote(Model *m, int zero) {
     Ink2CuChain *ch = ink2cc_of(m);
     if (!ch || !ch->ok) return;
     ch->cs_where = INK2CC_HOST; ch->host_zero = zero;
+}
+/* Pull device convolution rings back to host m->cs only when the device is newer (lazy sync). */
+static void ink2cc_sync_cs(Model *m) {
+    Ink2CuChain *ch = ink2cc_of(m);
+    /* a failed chain's state is rebuilt from the tokens (ink2cc_recover): nothing to bring home */
+    if (!ch || !ch->ok || ch->failed || ch->cs_where != INK2CC_DEV || !ch->csd_n || cc_lost()) return;
+    if (!cc_begin() || !cc_copy(ch->csd, 0, ch->rings, 0, ch->csd_n) || !cc_submit(1)) return;
+    Cfg *c = &m->c;
+    const float *csd = (const float *)cc_ptr(ch->csd);
+    for (int i = 0; i < ch->NS; i++) for (int b = 0; b < 4; b++)
+        memcpy(m->cs[b][i], csd + ch->o_csd[(size_t)b * ch->NS + i], (size_t)ink_cs_cells(c, b, i) * sizeof(float));
+    ch->cs_where = INK2CC_BOTH; ch->host_zero = 0;
 }
 static void ink2cc_cpu_step(Model *m, int pos_base, int S) {
     Ink2CuChain *ch = ink2cc_of(m);
@@ -437,8 +545,17 @@ static int ink2cc_push_state(Ink2CuChain *ch, Model *m) {
             int row = t % cap, run = ch->dhi[i] - t < cap - row ? ch->dhi[i] - t : cap - row;
             for (int h = 0; h < KV && ok; h++) {
                 size_t off = ((size_t)h * cap + row) * hd;
-                ok = cc_write(ch->kc[i], off, m->K[i] + off, (size_t)run * hd * sizeof(float)) &&
-                     cc_write(ch->vc[i], off, m->V[i] + off, (size_t)run * hd * sizeof(float));
+                if (ch->kvh) {   /* the host's rows rounded to halves, at half the offset (off even: hd is) */
+                    uint16_t *hk = malloc((size_t)run * hd * 2 * sizeof(uint16_t)), *hv = hk ? hk + (size_t)run * hd : NULL;
+                    ok = hk != NULL;
+                    if (ok) {
+                        kv16_pack(hk, m->K[i] + off, (int64_t)run * hd); kv16_pack(hv, m->V[i] + off, (int64_t)run * hd);
+                        ok = cc_write(ch->kc[i], off / 2, hk, (size_t)run * hd * 2) && cc_write(ch->vc[i], off / 2, hv, (size_t)run * hd * 2);
+                    }
+                    free(hk);
+                } else
+                    ok = cc_write(ch->kc[i], off, m->K[i] + off, (size_t)run * hd * sizeof(float)) &&
+                         cc_write(ch->vc[i], off, m->V[i] + off, (size_t)run * hd * sizeof(float));
             }
             t += run;
         }
@@ -477,24 +594,48 @@ static int ink2cc_norm(CcBuf *x, CcBuf *w, size_t wo, CcBuf *y, int rows, int D,
 /* a static short convolution through bank `bank` and its scale: (conv + input) / sqrt(K + 1);
  * the taps of weight layer i, the state of state layer v */
 static int ink2cc_sconv(Ink2CuChain *ch, CcBuf *x, size_t xo, int n, int C, int bank, int i, int v, const Cfg *c) {
-    CcSconv p = {0, n, C, c->conv_k, (int)xo, C, (int)ch->o_cw[bank][i], (int)ch->o_csd[(size_t)bank * ch->NS + v], 0, 1.f};
     CcSconv dv = {2, 0, 0, 0, (int)xo, 0, 0, 0, n * C, (float)sqrt((double)(c->conv_k + 1))};
+    if (ch->mx_rows && ch->mx_rows_ops) {   /* a multiplexed step, one dispatch: each row's state at its table entry */
+        CcSconv p = {0, 1, C, c->conv_k, (int)xo, C, (int)ch->o_cw[bank][i], (int)ch->o_csd[(size_t)bank * ch->NS + v], 0, 1.f};
+        return cc_sconv_rows(x, ch->prm, ch->mx_rtab, 0, n, &p) && cc_sconv(x, NULL, NULL, &dv);
+    }
+    if (ch->mx_rows) {   /* a multiplexed step: each row its own conversation's state (a row a call, as a lone decode's) */
+        int ok = 1;
+        for (int s = 0; s < n && ok; s++) {
+            CcSconv p = {0, 1, C, c->conv_k, (int)(xo + (size_t)s * C), C, (int)ch->o_cw[bank][i], (int)ch->o_csd[(size_t)bank * ch->NS + v], 0, 1.f};
+            ok = cc_sconv(x, ch->prm, ch->mx_conv[s]->rings, &p);
+        }
+        return ok && cc_sconv(x, NULL, NULL, &dv);
+    }
+    CcSconv p = {0, n, C, c->conv_k, (int)xo, C, (int)ch->o_cw[bank][i], (int)ch->o_csd[(size_t)bank * ch->NS + v], 0, 1.f};
     return cc_sconv(x, ch->prm, ch->rings, &p) && cc_sconv(x, NULL, NULL, &dv);
 }
 /* a global layer's dynamic convolution of K (bank 0, from nk) or V (bank 1, from nv) in kvs */
 static int ink2cc_dconv(Ink2CuChain *ch, Model *m, int i, int v, int bank, CcBuf *xin, int n) {
     Cfg *c = &m->c; int KV = L_KV(c, i), hd = L_HD(c, i), K = c->conv_k;
+    if (ch->mx_rows && ch->mx_rows_ops) {   /* a multiplexed step, one dispatch */
+        CcInk2Dconv p = {1, KV * hd, K, hd, bank ? (int)ch->vs_off : 0, KV * hd, 0, KV * K, (int)ch->o_cw[bank][i],
+                          (int)ch->o_csd[(size_t)bank * ch->NS + v], (float)sqrt((double)(2 * K + 1))};
+        return cc_matmul(ch->t_wp[bank][i], xin, 0, ch->dyn, 0, n) && cc_ink2_dconv_rows(ch->kvs, ch->dyn, ch->prm, ch->mx_rtab, 0, n, &p);
+    }
+    if (ch->mx_rows) {   /* a multiplexed step: each row its own conversation's state */
+        int ok = cc_matmul(ch->t_wp[bank][i], xin, 0, ch->dyn, 0, n);
+        for (int s = 0; s < n && ok; s++) {
+            CcInk2Dconv p = {1, KV * hd, K, hd, (bank ? (int)ch->vs_off : 0) + s * KV * hd, KV * hd, s * KV * K, KV * K, (int)ch->o_cw[bank][i],
+                              (int)ch->o_csd[(size_t)bank * ch->NS + v], (float)sqrt((double)(2 * K + 1))};
+            ok = cc_ink2_dconv(ch->kvs, ch->dyn, ch->prm, ch->mx_conv[s]->rings, &p);
+        }
+        return ok;
+    }
     CcInk2Dconv p = {n, KV * hd, K, hd, bank ? (int)ch->vs_off : 0, KV * hd, 0, KV * K, (int)ch->o_cw[bank][i],
                       (int)ch->o_csd[(size_t)bank * ch->NS + v], (float)sqrt((double)(2 * K + 1))};
     return cc_matmul(ch->t_wp[bank][i], xin, 0, ch->dyn, 0, n) && cc_ink2_dconv(ch->kvs, ch->dyn, ch->prm, ch->rings, &p);
 }
-/* the attention from nq (and nk, nv on a global layer, or with a loop pass's messages: sep): o_proj's
- * rows into a, the step's K/V rows into state layer v's cache on the device and into kvdst (K at ko,
- * V vstride floats on) */
-static int ink2cc_attention(Ink2CuChain *ch, Model *m, int i, int v, int sep, int n, int pb, CcBuf *kvdst, size_t ko, size_t vstride) {
+/* attention pre-relattn (independent of pb): projections, conv, clip, v-norm */
+static int ink2cc_attn_pre(Ink2CuChain *ch, Model *m, int i, int v, int sep, int n) {
     Cfg *c = &m->c;
     int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i), kvo = KV * hd, dr = c->d_rel;
-    int cap = ch->cap[v], local = c->local[i], R = ch->rows;
+    int local = c->local[i], R = ch->rows;
     size_t vs = ch->vs_off;
     CcBuf *xk = sep ? ch->nk : ch->nq, *xv = sep ? ch->nv : ch->nq;
     int ok = cc_matmul(ch->t_q[i], ch->nq, 0, ch->q, 0, n) && cc_matmul(ch->t_k[i], xk, 0, ch->kvs, 0, n) &&
@@ -506,16 +647,51 @@ static int ink2cc_attention(Ink2CuChain *ch, Model *m, int i, int v, int sep, in
     CcInk2Clip rc = {n * H, dr, H, 0, H * dr, 1, (int)ch->o_rc[i], c->rel_clip};
     CcInk2Clip kc = {n * KV, hd, KV, 0, kvo, 0, 0, c->qk_clip};
     CcNorm vn = {n * KV, hd, KV, (int)vs, kvo, hd, (int)vs, kvo, hd, 0, 0, 2, c->eps, 1.f};
-    ok = ok && cc_ink2_clip(ch->q, ch->prm, &qc) && cc_ink2_clip(ch->r, ch->prm, &rc) &&
-         cc_ink2_clip(ch->kvs, NULL, &kc) && cc_norm(ch->kvs, ch->prm, ch->kvs, &vn);
+    return ok && cc_ink2_clip(ch->q, ch->prm, &qc) && cc_ink2_clip(ch->r, ch->prm, &rc) &&
+           cc_ink2_clip(ch->kvs, NULL, &kc) && cc_norm(ch->kvs, ch->prm, ch->kvs, &vn);
+}
+/* attention dynamic part (depends on pb): relattn + KV cache scatter */
+static int ink2cc_attn_dyn(Ink2CuChain *ch, Model *m, int i, int v, int n, int pb) {
+    Cfg *c = &m->c;
+    int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i), kvo = KV * hd, dr = c->d_rel;
+    int cap = ch->cap[v], local = c->local[i], R = ch->rows;
+    size_t vs = ch->vs_off;
+    if (ch->mx_rows && ch->mx_rows_ops) {   /* a multiplexed step, one dispatch: each row's K/V and position from the tables */
+        const int nc = local ? ch->mx_nc_loc : ch->mx_nc_glob;
+        CcRelAttn a = {n, H, KV, hd, 0, cap, local ? c->window : 0, L_EXT(c, i), dr,
+                        0, H * hd, 0, H * hd, 0, 0, 0, (int)vs, kvo, 0, H * dr, (int)ch->o_relp[i], local ? R : 0,
+                        (float)(1.0 / sqrt((double)hd)), 1, 2 * R};
+        /* a global layer's row in one tile runs it whole, as its conversation alone does (nc_glob 1): the same bits */
+        return cc_relattn_rows(ch->q, ch->mx_ktab, ch->mx_vtab, v * INK2CC_MXR, ch->ctx, ch->kvs, ch->r, ch->prm, ch->ts, ch->mx_pos,
+                               nc >= 2 ? ch->rel_part : NULL, nc, !local, &a) &&
+               cc_ink2_kv_put_rows(ch->mx_ktab, ch->mx_vtab, v * INK2CC_MXR, ch->kvs, ch->mx_pos, n, KV, hd, cap, (int)vs);
+    }
+    if (ch->mx_rows) {   /* a multiplexed step: each row's attention and K/V on its own conversation's place, at its position */
+        int ok = 1;
+        CcRegion rg[2 * 64];
+        if (KV > 64) return 0;
+        for (int s = 0; s < n && ok; s++) {
+            Ink2ccConv *w = ch->mx_conv[s];
+            const int pos = ch->mx_rows[s].pos, wc = w->cap[v];
+            CcRelAttn a = {1, H, KV, hd, pos, wc, local ? c->window : 0, L_EXT(c, i), dr,
+                            s * H * hd, H * hd, s * H * hd, H * hd, 0, 0, s * kvo, (int)vs + s * kvo, kvo, s * H * dr, H * dr,
+                            (int)ch->o_relp[i], (local ? R : 0) + s, (float)(1.0 / sqrt((double)hd)), 1, 2 * R + s * H};
+            ok = cc_relattn(ch->q, w->kc[v], w->vc[v], ch->ctx, ch->kvs, ch->r, ch->prm, ch->ts, &a);
+            for (int h = 0; h < KV && ok; h++) {
+                const size_t dst = ((size_t)h * wc + (size_t)pos % wc) * hd, src = (size_t)s * kvo + (size_t)h * hd;
+                rg[h] = (CcRegion){dst, src, (size_t)hd};
+                rg[64 + h] = (CcRegion){dst, vs + src, (size_t)hd};
+            }
+            ok = ok && (ch->kvh ? cc_copy_regions_h(w->kc[v], ch->kvs, rg, KV) && cc_copy_regions_h(w->vc[v], ch->kvs, rg + 64, KV)
+                                : cc_copy_regions(w->kc[v], ch->kvs, rg, KV) && cc_copy_regions(w->vc[v], ch->kvs, rg + 64, KV));
+        }
+        return ok;
+    }
     CcRelAttn a = {n, H, KV, hd, pb, cap, local ? c->window : 0, L_EXT(c, i), dr,
                     0, H * hd, 0, H * hd, 0, 0, 0, (int)vs, kvo, 0, H * dr, (int)ch->o_relp[i], local ? R : 0,
                     (float)(1.0 / sqrt((double)hd)), 1, 2 * R};
-    CcEw gate = {CC_EW_SIGMUL, n * H * hd, H * hd, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-    ok = ok && cc_relattn(ch->q, ch->kc[v], ch->vc[v], ch->ctx, ch->kvs, ch->r, ch->prm, ch->ts, &a) &&
-         cc_ew(ch->ctx, ch->ctx, ch->gt, NULL, NULL, &gate);
+    int ok = cc_relattn(ch->q, ch->kc[v], ch->vc[v], ch->ctx, ch->kvs, ch->r, ch->prm, ch->ts, &a);
     if (!ok) return 0;
-    /* the step's rows into the cache after the attention read them: the last `cap` of them */
     int s0 = n > cap ? n - cap : 0, nr = (n - s0) * KV;
     CcRegion *rk = malloc(sizeof *rk * (size_t)nr * 2), *rv = rk ? rk + nr : NULL;
     if (!rk) return 0;
@@ -524,10 +700,36 @@ static int ink2cc_attention(Ink2CuChain *ch, Model *m, int i, int v, int sep, in
         rk[(s - s0) * KV + h] = (CcRegion){dst, src, (size_t)hd};
         rv[(s - s0) * KV + h] = (CcRegion){dst, vs + src, (size_t)hd};
     }
-    ok = cc_copy_regions(ch->kc[v], ch->kvs, rk, nr) && cc_copy_regions(ch->vc[v], ch->kvs, rv, nr) &&
-         cc_copy(kvdst, ko, ch->kvs, 0, (size_t)n * kvo) && cc_copy(kvdst, ko + vstride, ch->kvs, vs, (size_t)n * kvo);
+    ok = ch->kvh ? cc_copy_regions_h(ch->kc[v], ch->kvs, rk, nr) && cc_copy_regions_h(ch->vc[v], ch->kvs, rv, nr)
+                 : cc_copy_regions(ch->kc[v], ch->kvs, rk, nr) && cc_copy_regions(ch->vc[v], ch->kvs, rv, nr);
     free(rk);
-    return ok && cc_matmul(ch->t_o[i], ch->ctx, 0, ch->a, 0, n);
+    return ok;
+}
+/* CUDA-Graph-safe attention dynamic part: reads pos_base from ch->pb_dev on device (no host pb, no malloc),
+ * with preallocated split-K scratch buffer ch->rel_part (nc_glob for global layers, window-based nc for local). */
+static int ink2cc_attn_dyn_pb(Ink2CuChain *ch, Model *m, int i, int v, int n, int nc_glob) {
+    Cfg *c = &m->c;
+    int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i), kvo = KV * hd, dr = c->d_rel;
+    int cap = ch->cap[v], local = c->local[i], R = ch->rows;
+    size_t vs = ch->vs_off;
+    int nc = local ? (c->window + 127) / 128 : nc_glob;
+    CcRelAttn a = {n, H, KV, hd, 0, cap, local ? c->window : 0, L_EXT(c, i), dr,
+                    0, H * hd, 0, H * hd, 0, 0, 0, (int)vs, kvo, 0, H * dr, (int)ch->o_relp[i], local ? R : 0,
+                    (float)(1.0 / sqrt((double)hd)), 1, 2 * R};
+    return cc_relattn_pb(ch->q, ch->kc[v], ch->vc[v], ch->ctx, ch->kvs, ch->r, ch->prm, ch->ts,
+                         ch->pb_dev, nc >= 2 ? ch->rel_part : NULL, nc, &a) &&
+           cc_ink2_kv_put(ch->kc[v], ch->vc[v], ch->kvs, ch->pb_dev, n, KV, hd, cap, (int)vs);
+}
+/* attention post-relattn (independent of pb): gate, K/V host-staging copy, o_proj */
+static int ink2cc_attn_post(Ink2CuChain *ch, Model *m, int i, int n, CcBuf *kvdst, size_t ko, size_t vstride) {
+    Cfg *c = &m->c;
+    int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i), kvo = KV * hd;
+    size_t vs = ch->vs_off;
+    CcEw gate = {CC_EW_SIGMUL, n * H * hd, H * hd, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    return cc_ew(ch->ctx, ch->ctx, ch->gt, NULL, NULL, &gate) &&
+           cc_copy(kvdst, ko, ch->kvs, 0, (size_t)n * kvo) &&
+           cc_copy(kvdst, ko + vstride, ch->kvs, vs, (size_t)n * kvo) &&
+           cc_matmul(ch->t_o[i], ch->ctx, 0, ch->a, 0, n);
 }
 /* state layer v's new K/V rows (kv: K, then V vstride floats on) into the host's cache, as
  * ink2_attention writes them */
@@ -631,38 +833,72 @@ static int ink2cc_dm_table(Ink2CuChain *ch, Model *m) {
  * backend without CC_INK2_MOE */
 static int ink2cc_dmoe(Ink2CuChain *ch, Model *m, int rows) {
     Cfg *c = &m->c; const int L = c->n_layers, E = c->n_experts, K = c->topk;
-    if (ch->dm_state < 0 || rows > CC_MOE_FRAME_ROWS || (g_topp > 0.f && g_topp < 1.f) || rt_fp || c->n_shared > 0) return 0;
+    if (ch->dm_state < 0 || (ch->dm_state > 0 && rows > ch->dm_rows) || (g_topp > 0.f && g_topp < 1.f) || rt_fp || c->n_shared > 0)
+        return 0;
     if (ch->dm_state == 0) {
         ch->dm_state = -1;
         if (!ink2cc_dm_wanted() || !(cc_ink2_caps() & CC_INK2_MOE) || !cc_moe_ready() || !cut_ready() || cut_devices() > 1 ||
             E < 1 || E > CC_ROUTE_EMAX || K < 1 || K > CC_ROUTE_KMAX) return 0;
-        const size_t nt = (size_t)L * E, R8 = CC_MOE_FRAME_ROWS;
+        /* a prompt chunk's rows where the backend takes them (and the device the buffers), else a decode step's */
+        int R8 = ink2cc_dm_rows_want() && (cc_ink2_caps() & CC_INK2_MOE_ROWS) ? ink2cc_chunk_rows() : CC_MOE_FRAME_ROWS;
+        if (R8 < CC_MOE_FRAME_ROWS) R8 = CC_MOE_FRAME_ROWS;
+        const size_t nt = (size_t)L * E;
         ch->dm_esc_off = (nt * sizeof(CcExpert) + 255) & ~(size_t)255;
         ch->dm_on = calloc((size_t)L, 1); ch->dm_fmt = calloc((size_t)L, sizeof(int));
         ch->dm_gs = calloc((size_t)L, sizeof(int)); ch->dm_fmtd = calloc((size_t)L, sizeof(int));
         ch->dm_ent = malloc((size_t)E * INK2CC_ENT * sizeof(uint32_t));
         ch->dm_tabh = calloc(nt, sizeof(CcExpert)); ch->dm_esch = malloc(nt * 2 * sizeof(float));
         if (!ch->dm_on || !ch->dm_fmt || !ch->dm_gs || !ch->dm_fmtd || !ch->dm_ent || !ch->dm_tabh || !ch->dm_esch) return 0;
-        if (!(ch->dm_tab = cc_buf(ch->dm_esc_off + nt * 2 * sizeof(float), CC_DEV)) ||
-            !(ch->dm_ids = cc_buf((size_t)ch->NS * R8 * K * sizeof(int), CC_DOWN)) ||
-            !(ch->dm_w = cc_buf((size_t)ch->NS * R8 * K * sizeof(float), CC_DEV)) ||
-            !(ch->dm_hid = cc_buf(cc_moe_hid_floats((int)R8, K, c->hidden, c->moe_inter, E) * sizeof(float), CC_DEV)) ||
-            !(ch->dm_y = cc_buf(R8 * (size_t)c->hidden * sizeof(float), CC_DEV)) ||
-            !(ch->kvl = cc_buf((size_t)ch->NS * 2 * R8 * ch->kvo_max * sizeof(float), CC_DOWN))) {
-            fprintf(stderr, "[CUDA] inkling2 chain: no device memory for the routed experts' buffers; their host's step\n");
+        if (!(ch->dm_tab = cc_buf(ch->dm_esc_off + nt * 2 * sizeof(float), CC_DEV))) {
+            fprintf(stderr, "[CUDA] inkling2 chain: no device memory for the routed experts' table; their host's step\n");
             return 0;
         }
+        for (;;) {   /* a prompt chunk's buffers, a decode step's where the device refuses them */
+            if ((ch->dm_ids = cc_buf((size_t)ch->NS * R8 * K * sizeof(int), CC_DOWN)) &&
+                (ch->dm_w = cc_buf((size_t)ch->NS * R8 * K * sizeof(float), CC_DEV)) &&
+                (ch->dm_hid = cc_buf(cc_moe_hid_floats(R8, K, c->hidden, c->moe_inter, E) * sizeof(float), CC_DEV)) &&
+                (ch->dm_y = cc_buf((size_t)R8 * c->hidden * sizeof(float), CC_DEV)) &&
+                (ch->kvl = cc_buf((size_t)ch->NS * 2 * R8 * ch->kvo_max * sizeof(float), CC_DOWN))) break;
+            cc_free(ch->dm_ids); cc_free(ch->dm_w); cc_free(ch->dm_hid); cc_free(ch->dm_y); cc_free(ch->kvl);
+            ch->dm_ids = ch->dm_w = ch->dm_hid = ch->dm_y = ch->kvl = NULL;
+            if (R8 <= CC_MOE_FRAME_ROWS) {
+                fprintf(stderr, "[CUDA] inkling2 chain: no device memory for the routed experts' buffers; their host's step\n");
+                return 0;
+            }
+            R8 = CC_MOE_FRAME_ROWS;
+        }
+        ch->dm_rows = R8;
+        if (R8 > CC_MOE_FRAME_ROWS)
+            fprintf(stderr, "[CUDA] inkling2 chain: a prompt chunk's routed experts in the frame too, %d rows a chunk "
+                            "(COLI_CUDA_CHAIN_MOE_ROWS=0: a decode step's only)\n", R8);
         ch->dm_state = 1;
     }
+    if (rows > ch->dm_rows) return 0;   /* a chunk past the buffers (they fell back to a decode step's): the host's step */
     return ink2cc_dm_table(ch, m);
 }
 /* after the frame: a step whose experts ran there (layer i, state layer v), its K/V rows into the
  * host's cache and its books, as moe_ex and ink_vk_moe keep them */
+/* a multiplexed step's K/V rows (kv: K, then V vstride floats on) into each row's conversation's host cache */
+static void ink2cc_kv_down_mx(Ink2CuChain *ch, Model *m, int v, int n, const float *kv, size_t vstride) {
+    Cfg *c = &m->c;
+    int KV = L_KV(c, v), hd = L_HD(c, v), kvo = KV * hd, cap = ch->cap[v];
+    const float *vv = kv + vstride;
+    for (int s = 0; s < n; s++) {
+        InkSeq *q = ch->mx_rows[s].seq;
+        const int pos = ch->mx_rows[s].pos;
+        for (int h = 0; h < KV; h++) {
+            size_t dst = ((size_t)h * cap + (size_t)pos % cap) * hd, src = (size_t)s * kvo + (size_t)h * hd;
+            memcpy(q->K[v] + dst, kv + src, hd * sizeof(float));
+            memcpy(q->V[v] + dst, vv + src, hd * sizeof(float));
+        }
+    }
+}
 static void ink2cc_dmoe_done(Ink2CuChain *ch, Model *m, int i, int v, int n, int pb) {
     const int K = m->c.topk;
-    const size_t reg = (size_t)2 * CC_MOE_FRAME_ROWS * ch->kvo_max;
-    ink2cc_kv_down(ch, m, v, n, pb, (const float *)cc_ptr(ch->kvl) + (size_t)v * reg, reg / 2);
-    const int *ids = (const int *)cc_ptr(ch->dm_ids) + (size_t)v * CC_MOE_FRAME_ROWS * K;
+    const size_t reg = (size_t)2 * ch->dm_rows * ch->kvo_max;
+    if (ch->mx_rows) ink2cc_kv_down_mx(ch, m, v, n, (const float *)cc_ptr(ch->kvl) + (size_t)v * reg, reg / 2);
+    else ink2cc_kv_down(ch, m, v, n, pb, (const float *)cc_ptr(ch->kvl) + (size_t)v * reg, reg / 2);
+    const int *ids = (const int *)cc_ptr(ch->dm_ids) + (size_t)v * ch->dm_rows * K;
     m->ereq += (uint64_t)n * K; m->euse += (uint64_t)n * K;
     for (int j = 0; j < n * K; j++) {
         if (ids[j] < 0) continue;
@@ -673,20 +909,555 @@ static void ink2cc_dmoe_done(Ink2CuChain *ch, Model *m, int i, int v, int n, int
     ch->dm_layers++;
 }
 
+/* ---- CUDA graphs (INK2_CC_GRAPH, default on): per-step segments 0 (pre-attn) and 1 (post-attn+moe) ---- */
+static unsigned long long ink2g_mix(unsigned long long h, const void *p) {
+    uintptr_t v = (uintptr_t)p;
+    for (size_t k = 0; k < sizeof v; k++) { h ^= (unsigned char)(v >> (8 * k)); h *= 0x100000001b3ULL; }
+    return h;
+}
+static unsigned long long ink2g_buf(unsigned long long h, const CcBuf *b) { return ink2g_mix(h, b ? cc_dev_addr(b) : NULL); }
+static unsigned long long ink2g_fp(Ink2CuChain *ch) {
+    CcBuf *all[] = {ch->prm, ch->rings, ch->x, ch->res, ch->blk, ch->hq, ch->hk, ch->hv, ch->nq, ch->nk, ch->nv,
+                    ch->q, ch->kvs, ch->r, ch->gt, ch->ctx, ch->a, ch->mo, ch->dyn, ch->ts, ch->lg, ch->fin, ch->outd, ch->pb_dev, ch->rel_part,
+                    ch->h2d, ch->lgd, ch->kvd, ch->routed, ch->xpre, ch->xprev, ch->pblk,
+                    ch->msg[0], ch->msg[1], ch->msg[2], ch->msg[3], ch->hn2, ch->lz, ch->lf, ch->lgv,
+                    ch->dm_tab, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, ch->kvl};
+    unsigned long long h = 0xcbf29ce484222325ULL;
+    h = ink2g_mix(h, (const void *)(uintptr_t)ch->rows);
+    h = ink2g_mix(h, (const void *)(uintptr_t)ch->vs_off);
+    h = ink2g_mix(h, (const void *)(uintptr_t)ch->dm_epoch);
+    h = ink2g_mix(h, (const void *)(uintptr_t)ch->dm_state);
+    h = ink2g_mix(h, (const void *)(uintptr_t)ch->max_t);
+    for (size_t k = 0; k < sizeof all / sizeof *all; k++) h = ink2g_buf(h, all[k]);
+    for (int v = 0; v < ch->NS; v++) { h = ink2g_buf(h, ch->kc[v]); h = ink2g_buf(h, ch->vc[v]); }
+    return h;
+}
+/* a multiplexed step's: its kernels read the places through the tables, not the chain's own state arrays */
+static unsigned long long ink2g_fp_mx(Ink2CuChain *ch) {
+    CcBuf *all[] = {ch->prm, ch->x, ch->res, ch->blk, ch->hq, ch->hk, ch->hv, ch->nq, ch->nk, ch->nv,
+                    ch->q, ch->kvs, ch->r, ch->gt, ch->ctx, ch->a, ch->mo, ch->dyn, ch->ts, ch->lg, ch->fin, ch->outd, ch->rel_part,
+                    ch->h2d, ch->lgd, ch->kvd, ch->routed, ch->xpre, ch->xprev, ch->pblk,
+                    ch->msg[0], ch->msg[1], ch->msg[2], ch->msg[3], ch->hn2, ch->lz, ch->lf, ch->lgv,
+                    ch->dm_tab, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, ch->kvl,
+                    ch->mx_rtab, ch->mx_ktab, ch->mx_vtab, ch->mx_pos};
+    unsigned long long h = 0x84222325cbf29ce4ULL;
+    h = ink2g_mix(h, (const void *)(uintptr_t)ch->rows);
+    h = ink2g_mix(h, (const void *)(uintptr_t)ch->vs_off);
+    h = ink2g_mix(h, (const void *)(uintptr_t)ch->dm_epoch);
+    h = ink2g_mix(h, (const void *)(uintptr_t)ch->dm_state);
+    h = ink2g_mix(h, (const void *)(uintptr_t)ch->max_t);
+    h = ink2g_mix(h, (const void *)(uintptr_t)ch->kvh);
+    for (size_t k = 0; k < sizeof all / sizeof *all; k++) h = ink2g_buf(h, all[k]);
+    return h;
+}
+static int ink2cc_seg0_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, int n,
+                           int pending, int pi, int pv, int prev_dev, int B, int preB, int nprev, int lp, int ls, int st) {
+    Cfg *c = &m->c; int D = c->hidden, local = c->local[i];
+    Ink2Layer *x2 = m->L[i].x2;
+    const int msg = lp && pass > 0;
+    int ok = 1;
+    if (pending) ok = ink2cc_join(ch, m, pi, pv, n, prev_dev ? ch->dm_y : ch->routed);
+    if (ok && lp && i == ls) {
+        if (pass == 0) {
+            ok = cc_copy(ch->xpre, 0, ch->x, 0, (size_t)n * D);
+        } else {
+            ok = cc_copy(ch->xprev, 0, ch->x, 0, (size_t)n * D) && cc_copy(ch->x, 0, ch->xpre, 0, (size_t)n * D);
+            if (ok && nprev > 0) {
+                CcRegion *rg = malloc(sizeof *rg * (size_t)n);
+                if (!rg) return 0;
+                for (int s = 0; s < n; s++)
+                    rg[s] = (CcRegion){(size_t)s * ch->maxb * D, ((size_t)s * ch->maxb + preB + 1) * D, (size_t)nprev * D};
+                ok = cc_copy_regions(ch->pblk, ch->blk, rg, n);
+                free(rg);
+            }
+        }
+    }
+    if (ok && msg)
+        for (int g = 0; g < 4 && ok; g++)
+            ok = ink2cc_mix_of(ch, ch->pblk, ch->xprev, nprev, ch->o_lq + ((size_t)(i - ls) * 4 + g) * D, ch->msg[g], n, D);
+    CcBuf *iq = ch->x, *ik = ch->x, *iv = ch->x;
+    if (ok && x2->aq) {
+        ok = ink2cc_mix(ch, ch->x, B, ch->o_aq[i], ch->hq, n, D);
+        if (ok && !local) ok = ink2cc_mix(ch, ch->x, B, ch->o_aq[i] + D, ch->hk, n, D) &&
+                               ink2cc_mix(ch, ch->x, B, ch->o_aq[i] + 2 * (size_t)D, ch->hv, n, D);
+        iq = ch->hq; ik = local ? ch->hq : ch->hk; iv = local ? ch->hq : ch->hv;
+    }
+    if (ok && msg) {
+        ok = ink2cc_loop_gate(ch, m, i, 1, ik, ch->hk, n) && ink2cc_loop_gate(ch, m, i, 2, iv, ch->hv, n) &&
+             ink2cc_loop_gate(ch, m, i, 0, iq, ch->hq, n);
+        iq = ch->hq; ik = ch->hk; iv = ch->hv;
+    }
+    const int sep = !local || msg;
+    ok = ok && ink2cc_norm(iq, ch->prm, ch->o_n1[i], ch->nq, n, D, c->eps);
+    if (sep) ok = ok && ink2cc_norm(ik, ch->prm, local ? ch->o_n1[i] : ch->o_n2[i], ch->nk, n, D, c->eps) &&
+                      ink2cc_norm(iv, ch->prm, local ? ch->o_n1[i] : ch->o_n3[i], ch->nv, n, D, c->eps);
+    return ok && ink2cc_attn_pre(ch, m, i, v, sep, n);
+}
+static int ink2cc_seg1_ops(Ink2CuChain *ch, Model *m, int i, int v, int pass, int n, int dl, int B, int lp) {
+    Cfg *c = &m->c; int D = c->hidden, E = c->n_experts, K = c->topk, blkn = c->res_block > 0 ? c->res_block : 1;
+    Layer *l = &m->L[i];
+    const int msg = lp && pass > 0;
+    const size_t reg = (size_t)2 * (ch->dm_rows > 0 ? ch->dm_rows : CC_MOE_FRAME_ROWS) * ch->kvo_max;
+    int ok = (dl ? ink2cc_attn_post(ch, m, i, n, ch->kvl, (size_t)v * reg, reg / 2)
+                 : ink2cc_attn_post(ch, m, i, n, ch->kvd, 0, (size_t)ch->rows * ch->kvo_max)) &&
+             ink2cc_sconv(ch, ch->a, 0, n, D, 2, i, v, c);
+    int b_after = B;
+    if (ok && i % blkn == 0) {
+        CcRegion *rg = malloc(sizeof *rg * (size_t)n);
+        if (!rg) return 0;
+        for (int s = 0; s < n; s++) rg[s] = (CcRegion){((size_t)s * ch->maxb + B) * D, (size_t)s * D, (size_t)D};
+        ok = cc_copy_regions(ch->blk, ch->x, rg, n) && cc_copy(ch->res, 0, ch->a, 0, (size_t)n * D);
+        free(rg);
+        b_after = B + 1;
+    } else if (ok) {
+        CcEw add = {CC_EW_ADD, n * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+        ok = cc_ew(ch->res, ch->x, ch->a, NULL, NULL, &add);
+    }
+    ok = ok && ink2cc_mix(ch, ch->res, b_after, ch->o_mq[i], ch->hq, n, D) &&
+         (!msg || ink2cc_loop_gate(ch, m, i, 3, ch->hq, ch->hq, n)) &&
+         ink2cc_norm(ch->hq, ch->prm, ch->o_post[i], ch->nq, n, D, c->eps) &&
+         cc_matmul(ch->t_router[i], ch->nq, 0, ch->lg, 0, n);
+    if (dl) {
+        const int ko = v * ch->dm_rows * K;
+        CcRoute rp = {n, E, K, 1, 0, E, (int)ch->o_rb[i], 1, ko, K, ko, K, 1, 1, 1, 1.f, c->route_scale * l->rgs, 0.f};
+        CcMoe mp = {0};
+        mp.S = n; mp.K = K; mp.D = D; mp.I = c->moe_inter; mp.fmt = ch->dm_fmt[i]; mp.gs = ch->dm_gs[i]; mp.act = 1; mp.parts = 3;
+        mp.t_off = i * E; mp.x_row = D; mp.i_off = ko; mp.i_row = K; mp.w_off = ko; mp.w_row = K; mp.y_row = D; mp.h_off = -1;
+        mp.E = E; mp.fmt_d = ch->dm_fmtd[i];
+        mp.esc_off = m->L[i].xgsc ? (int)ch->dm_esc_off : 0; mp.act_a = c->gate_cap; mp.act_b = c->up_cap;
+        return ok && cc_route(ch->lg, ch->prm, ch->dm_ids, ch->dm_w, &rp) &&
+               cc_moe(ch->dm_tab, ch->nq, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &mp);
+    }
+    return ok && cc_copy(ch->lgd, 0, ch->lg, 0, (size_t)n * E) && cc_copy(ch->h2d, 0, ch->nq, 0, (size_t)n * D);
+}
+static int ink2cc_seg(Ink2CuChain *ch, Model *m, int st, int seg, int gr_on, unsigned long long fp,
+                      int i, int v, int pass, int n, int pending, int pi, int pv, int prev_dev,
+                      int dl, int B, int preB, int nprev, int lp, int ls) {
+    if (!gr_on || !ch->g_on || st >= ch->g_steps)
+        return seg == 0 ? ink2cc_seg0_ops(ch, m, i, v, pass, n, pending, pi, pv, prev_dev, B, preB, nprev, lp, ls, st)
+                        : ink2cc_seg1_ops(ch, m, i, v, pass, n, dl, B, lp);
+    unsigned long long key = 1ULL + (unsigned long long)n + ((unsigned long long)pending << 8) +
+                             ((unsigned long long)prev_dev << 9) + ((unsigned long long)dl << 10) +
+                             ((unsigned long long)B << 12);
+    fp = ink2g_mix(fp, cc_graph_scratch());
+    Ink2CcGraph *w = ch->gr + ((size_t)st * INK2G_SEGS + seg) * INK2G_WAYS, *e = NULL, *old = w;
+    for (int k = 0; k < INK2G_WAYS && !e; k++) {
+        if (w[k].key == key && w[k].fp == fp) e = &w[k];
+        else if (w[k].tick < old->tick) old = &w[k];
+    }
+    ch->g_tick++;
+    if (!e) {
+        cc_graph_free(old->exec);
+        *old = (Ink2CcGraph){key, fp, ch->g_tick, NULL};
+        ch->g_eager++;
+        return seg == 0 ? ink2cc_seg0_ops(ch, m, i, v, pass, n, pending, pi, pv, prev_dev, B, preB, nprev, lp, ls, st)
+                        : ink2cc_seg1_ops(ch, m, i, v, pass, n, dl, B, lp);
+    }
+    e->tick = ch->g_tick;
+    if (e->exec) { ch->g_launch++; return cc_graph_launch(e->exec); }
+    void *x = NULL; int ok = 0, broke = 1;
+    if (cc_graph_begin()) {
+        ok = seg == 0 ? ink2cc_seg0_ops(ch, m, i, v, pass, n, pending, pi, pv, prev_dev, B, preB, nprev, lp, ls, st)
+                      : ink2cc_seg1_ops(ch, m, i, v, pass, n, dl, B, lp);
+        x = cc_graph_end(&broke);
+        if (x && ok) { e->exec = x; ch->g_capture++; return cc_graph_launch(x); }
+        cc_graph_free(x);
+        if (!x && !broke) return 0;
+    } else if (cc_lost()) return 0;
+    fprintf(stderr, "[CUDA] inkling2 chain: INK2_CC_GRAPH: step %d seg %d did not capture; running ops one by one\n", st, seg);
+    ch->g_on = 0;
+    ink2cc_free_graphs(ch);
+    return seg == 0 ? ink2cc_seg0_ops(ch, m, i, v, pass, n, pending, pi, pv, prev_dev, B, preB, nprev, lp, ls, st)
+                    : ink2cc_seg1_ops(ch, m, i, v, pass, n, dl, B, lp);
+}
+
+/* Whole-forward ops (all steps + final join + output mix + final norm + lm_head) for single-graph capture. */
+static int ink2cc_full_ops(Ink2CuChain *ch, Model *m, int n, int last, int nc_glob, int mx) {
+    Cfg *c = &m->c; int D = c->hidden, L = c->n_layers, blkn = c->res_block > 0 ? c->res_block : 1;
+    const int lp = c->loop_p > 1, ls = lp ? c->loop_s : L, le = lp ? c->loop_e : L;
+    const int steps = L + (lp ? (c->loop_p - 1) * (le - ls) : 0);
+    int ok = 1, pending = 0, B = 0, pi = 0, pv = 0, preB = 0, nprev = 0;
+    for (int st = 0; st < steps && ok; st++) {
+        int i, v, pass = 0;
+        if (st < le) i = v = st;
+        else if (st < le + (c->loop_p - 1) * (le - ls)) {
+            pass = 1 + (st - le) / (le - ls); i = ls + (st - le) % (le - ls); v = ink_sl(c, pass, i);
+        } else i = v = st - (lp ? (c->loop_p - 1) * (le - ls) : 0);
+        if (lp && i == ls) {
+            if (pass == 0) preB = B;
+            else { nprev = B - preB - 1; B = preB; }
+        }
+        ok = ink2cc_seg0_ops(ch, m, i, v, pass, n, pending, pi, pv, 1, B, preB, nprev, lp, ls, st) &&
+             (mx ? ink2cc_attn_dyn(ch, m, i, v, n, 0) : ink2cc_attn_dyn_pb(ch, m, i, v, n, nc_glob)) &&   /* mx: the rows ops' tables */
+             ink2cc_seg1_ops(ch, m, i, v, pass, n, 1, B, lp);
+        if (ok && i % blkn == 0) B++;
+        pending = 1; pi = i; pv = v;
+    }
+    if (ok && pending) ok = ink2cc_join(ch, m, pi, pv, n, ch->dm_y);
+    ok = ok && ink2cc_mix(ch, ch->x, B, ch->o_outq, ch->hq, n, D);
+    if (ok && last) {   /* mx: every row's logits, each the next token of its own conversation */
+        const int nl = mx ? n : 1;
+        CcSconv dv = {2, 0, 0, 0, 0, 0, 0, 0, nl * D, c->mup};
+        CcNorm fp = {nl, D, 1, mx ? 0 : (n - 1) * D, D, D, 0, D, D, (int)ch->o_final, 0, 0, c->eps, 1.f};
+        ok = cc_norm(ch->hq, ch->prm, ch->fin, &fp) && cc_sconv(ch->fin, NULL, NULL, &dv) &&
+             cc_matmul(ch->t_lm, ch->fin, 0, ch->outd, 0, nl);
+    }
+    return ok;
+}
+static int ink2cc_full_run(Ink2CuChain *ch, Model *m, int n, int last, int nc_glob, unsigned long long fp, int mx) {
+    const unsigned long long key = 1ULL + (unsigned long long)n + ((unsigned long long)(last ? 1 : 0) << 8) +
+                                   ((unsigned long long)nc_glob << 10) +
+                                   (mx ? (1ULL << 40) + ((unsigned long long)ch->mx_nc_loc << 32) : 0);   /* a multiplexed step's own */
+    fp = ink2g_mix(fp, cc_graph_scratch());
+    Ink2CcGraph *w = ch->gr_full, *e = NULL, *old = w;
+    for (int k = 0; k < INK2G_FULL_WAYS && !e; k++) {
+        if (w[k].key == key && w[k].fp == fp) e = &w[k];
+        else if (w[k].tick < old->tick) old = &w[k];
+    }
+    ch->g_tick++;
+    if (!e) {
+        cc_graph_free(old->exec);
+        *old = (Ink2CcGraph){key, fp, ch->g_tick, NULL};
+        ch->g_eager++; ch->mx_g_eager += mx != 0;
+        return ink2cc_full_ops(ch, m, n, last, nc_glob, mx);
+    }
+    e->tick = ch->g_tick;
+    if (e->exec) { ch->g_full_launch++; ch->mx_g_launch += mx != 0; return cc_graph_launch(e->exec); }
+    void *x = NULL; int ok = 0, broke = 1;
+    if (cc_graph_begin()) {
+        ok = ink2cc_full_ops(ch, m, n, last, nc_glob, mx);
+        x = cc_graph_end(&broke);
+        if (x && ok) { e->exec = x; ch->g_full_capture++; ch->mx_g_capture += mx != 0; return cc_graph_launch(x); }
+        cc_graph_free(x);
+        if (!x && !broke) return 0;
+    } else if (cc_lost()) return 0;
+    fprintf(stderr, "[CUDA] inkling2 chain: INK2_CC_GRAPH: whole-forward graph did not capture; falling back to per-step\n");
+    ch->g_on = 0;
+    ink2cc_free_graphs(ch);
+    return ink2cc_full_ops(ch, m, n, last, nc_glob, mx);
+}
+
+/* ---- several conversations at once (KV_SLOTS > 1) ------------------------------------------
+ * A place a conversation on the card: its state layers' K/V (a ring for a sliding layer, float16 with the chain's
+ * mirrors) and its four convolution banks' states, as the chain's own arrays hold one conversation's. The
+ * conversation the Model holds has its place's arrays in the chain's (ink2cc_conv_load), so its prompt runs as a
+ * lone one's; a decode step runs a row of each conversation in one forward (ink2cc_mux_step): the matrices and the
+ * experts once for all, each row's convolutions and attention on its own place, every row's logits. A request
+ * without a place waits for one (inkling.c's serve_mux); a running conversation's place is never handed over. */
+/* the chain's places hold the conversations' state (ink_seq_swap leaves it to them); not when it failed: a rebuild
+ * (ink2cc_mux_lost) swaps conversations on the host's arrays alone */
+static int ink2cc_places_on(Model *m) {
+    const Ink2CuChain *ch = ink2cc_of(m);
+    return g_cu_chain && ch && ch->ok && !ch->failed && ch->conv != NULL;
+}
+static size_t ink2cc_conv_bytes(const Ink2CuChain *ch, Model *m) {
+    Cfg *c = &m->c; size_t b = ch->csd_n * sizeof(float);
+    for (int i = 0; i < ch->NS; i++) b += 2 * (size_t)L_KV(c, i) * kv_ring_rows(c, i, m->max_t) * L_HD(c, i) * (ch->kvh ? 2 : sizeof(float));
+    return b;
+}
+static void ink2cc_conv_free(Ink2CuChain *ch, Ink2ccConv *v) {
+    for (int i = 0; i < ch->NS; i++) { if (v->kc) cc_free(v->kc[i]); if (v->vc) cc_free(v->vc[i]); }
+    cc_free(v->rings);
+    free(v->kc); free(v->vc); free(v->cap); free(v->dlo); free(v->dhi);
+    memset(v, 0, sizeof *v); v->slot = -1;
+}
+static void ink2cc_conv_save(Ink2CuChain *ch) {
+    if (!ch->conv || ch->conv_cur < 0) return;
+    Ink2ccConv *v = &ch->conv[ch->conv_cur];
+    v->kc = ch->kc; v->vc = ch->vc; v->rings = ch->rings; v->cap = ch->cap; v->dlo = ch->dlo; v->dhi = ch->dhi;
+    v->cs_where = ch->cs_where; v->host_zero = ch->host_zero;
+}
+static void ink2cc_conv_load(Ink2CuChain *ch, Model *m, int k) {
+    Ink2ccConv *v = &ch->conv[k];
+    ch->kc = v->kc; ch->vc = v->vc; ch->rings = v->rings; ch->cap = v->cap; ch->dlo = v->dlo; ch->dhi = v->dhi;
+    ch->cs_where = v->cs_where; ch->host_zero = v->host_zero;
+    ch->max_t = m->max_t; ch->hostK = m->K;   /* the mirrors are this conversation's: ink2cc_mirror keeps them */
+    ch->conv_cur = k;
+}
+static int ink2cc_pool_ok(const Ink2CuChain *ch) { return ch && ch->ok && !ch->failed && g_ink_mux_slots > 1; }
+static int ink2cc_conv_new(Ink2CuChain *ch, Model *m) {
+    Cfg *c = &m->c; const int NS = ch->NS;
+    if (ch->conv_full || ch->nconv >= g_ink_mux_slots) return -1;
+    const size_t need = ink2cc_conv_bytes(ch, m);
+    size_t fr = 0, tot = 0;
+    coli_cuda_mem_info(g_ink_cuda_dev, &fr, &tot);
+    Ink2ccConv v = {.slot = -1, .cs_where = INK2CC_HOST};
+    int ok = need + ((size_t)512 << 20) <= fr;
+    if (ok) {
+        v.kc = calloc((size_t)NS, sizeof *v.kc); v.vc = calloc((size_t)NS, sizeof *v.vc);
+        v.cap = calloc((size_t)NS, sizeof(int)); v.dlo = calloc((size_t)NS, sizeof(int)); v.dhi = calloc((size_t)NS, sizeof(int));
+        ok = v.kc && v.vc && v.cap && v.dlo && v.dhi && (v.rings = cc_buf((ch->csd_n ? ch->csd_n : 1) * sizeof(float), CC_DEV));
+    }
+    for (int i = 0; i < NS && ok; i++) {
+        const int cap = kv_ring_rows(c, i, m->max_t), hd = L_HD(c, i), KV = L_KV(c, i);
+        v.cap[i] = cap;
+        ok = (v.kc[i] = cc_buf((size_t)KV * cap * hd * (ch->kvh ? 2 : sizeof(float)), CC_DEV)) &&
+             (v.vc[i] = cc_buf((size_t)KV * cap * hd * (ch->kvh ? 2 : sizeof(float)), CC_DEV));
+    }
+    if (ok) { ch->conv[ch->nconv] = v; return ch->nconv++; }
+    ink2cc_conv_free(ch, &v);
+    ch->conv_full = 1;
+    fprintf(stderr, "[CUDA] inkling2 chain: the state of %d conversation%s stays on the card (one more takes %.2f GiB, %.2f GiB "
+                    "are free); the others wait for a place\n", ch->nconv, ch->nconv == 1 ? "" : "s", need / 1073741824.0, fr / 1073741824.0);
+    return -1;
+}
+/* a place's convolution states into its conversation's host arrays (the Model's while it holds it) */
+static int ink2cc_conv_down(Ink2CuChain *ch, Model *m, Ink2ccConv *v) {
+    if (v->slot < 0 || v->cs_where != INK2CC_DEV || !ch->csd_n) return 1;
+    Cfg *c = &m->c;
+    float ***cs = v->slot == g_ink_mux_cur ? m->cs : g_ink_mux_seq[v->slot].cs;
+    if (!cc_begin() || !cc_copy(ch->csd, 0, v->rings, 0, ch->csd_n) || !cc_submit(1)) return 0;
+    const float *csd = (const float *)cc_ptr(ch->csd);
+    for (int i = 0; i < ch->NS; i++) for (int b = 0; b < 4; b++)
+        memcpy(cs[b][i], csd + ch->o_csd[(size_t)b * ch->NS + i], (size_t)ink_cs_cells(c, b, i) * sizeof(float));
+    v->cs_where = INK2CC_BOTH;
+    return 1;
+}
+/* the rows of slot's conversation its new place must take from the host: a ring every row, else those it holds */
+static void ink2cc_conv_rows(Ink2CuChain *ch, Model *m, Ink2ccConv *v, int slot) {
+    const int held = slot == g_ink_mux_cur, len = held ? m->kv_len : g_ink_mux_seq[slot].kv_len;
+    for (int i = 0; i < ch->NS; i++) { v->dlo[i] = 0; v->dhi[i] = v->cap[i] < m->max_t ? m->max_t : len; }
+}
+static int ink2cc_conv_get(Ink2CuChain *ch, Model *m, int slot, int evict) {
+    for (int k = 0; k < ch->nconv; k++) if (ch->conv[k].slot == slot) return k;
+    int k = -1;
+    for (int j = 0; j < ch->nconv && k < 0; j++) if (ch->conv[j].slot < 0) k = j;
+    if (k < 0) k = ink2cc_conv_new(ch, m);
+    if (k < 0 && evict) {
+        for (int j = 0; j < ch->nconv; j++) {
+            const int s = ch->conv[j].slot;
+            if (g_ink_mux_busy && s >= 0 && s < g_ink_mux_slots && g_ink_mux_busy[s]) continue;
+            if (ch->conv[j].used != ch->conv_clock && (k < 0 || ch->conv[j].used < ch->conv[k].used)) k = j;
+        }
+        if (k < 0) return -1;
+        if (k == ch->conv_cur) ink2cc_conv_save(ch);
+        if (!ink2cc_conv_down(ch, m, &ch->conv[k])) return -1;
+        ch->conv_handed++;
+    }
+    if (k < 0) return -1;
+    Ink2ccConv *v = &ch->conv[k];
+    v->slot = slot; v->cs_where = INK2CC_HOST; v->host_zero = 0;
+    ink2cc_conv_rows(ch, m, v, slot);
+    return k;
+}
+static int ink2cc_mux_room(Model *m, int slot) {
+    Ink2CuChain *ch = ink2cc_of(m);
+    if (!g_cu_chain || !ch || !ch->conv || !ink2cc_pool_ok(ch)) return 1;
+    for (int k = 0; k < ch->nconv; k++) {
+        const int s = ch->conv[k].slot;
+        if (s == slot || s < 0 || s >= g_ink_mux_slots || !g_ink_mux_busy || !g_ink_mux_busy[s]) return 1;
+    }
+    return ink2cc_conv_new(ch, m) >= 0;
+}
+/* serve_mux's start: the chain (set up now) and its own arrays the held conversation's place */
+static void ink2cc_mux_init(Model *m) {
+    if (!g_cu_chain) return;
+    Ink2CuChain *ch = ink2cc_setup(m);
+    if (!ch || !ink2cc_pool_ok(ch) || ch->conv || !ink2cc_mirror(ch, m)) {
+        if (g_cu_chain) { g_cu_chain = 0; fprintf(stderr, "[CUDA] inkling2: KV_SLOTS=%d: the dense chain did not take places; it is off\n", g_ink_mux_slots); }
+        return;
+    }
+    if (!(ch->conv = calloc((size_t)g_ink_mux_slots, sizeof *ch->conv))) return;
+    for (int k = 0; k < g_ink_mux_slots; k++) ch->conv[k].slot = -1;
+    ch->nconv = 1; ch->conv_cur = 0;
+    ink2cc_conv_save(ch);
+    ch->conv[0].slot = g_ink_mux_cur;
+    ch->conv[0].used = ++ch->conv_clock;
+    fprintf(stderr, "[CUDA] inkling2 chain: KV_SLOTS=%d: each conversation's state on the card while there is room (%.2f GiB a "
+                    "conversation at %d positions), its decode rows with the others' in one step\n",
+            g_ink_mux_slots, ink2cc_conv_bytes(ch, m) / 1073741824.0, m->max_t);
+}
+static void ink2cc_mux_lost(Model *m) {
+    Ink2CuChain *ch = ink2cc_of(m);
+    if (!ch || !ch->conv) return;
+    ink2cc_conv_save(ch);
+    for (int k = 0; k < ch->nconv; k++) {
+        Ink2ccConv *v = &ch->conv[k];
+        if (v->slot < 0 || v->cs_where != INK2CC_DEV) continue;
+        const int held = v->slot == g_ink_mux_cur;
+        if (!held) ink_seq_swap(m, &g_ink_mux_seq[v->slot]);
+        ink2cc_recover(m, m->kv_len);
+        if (!held) ink_seq_swap(m, &g_ink_mux_seq[v->slot]);
+        v->cs_where = INK2CC_HOST;
+    }
+}
+static void ink2cc_mux_enter(Model *m, int slot) {
+    Ink2CuChain *ch = ink2cc_of(m);
+    if (!g_cu_chain || !ch || !ch->conv || !ink2cc_pool_ok(ch)) return;
+    ink2cc_conv_save(ch);
+    if (slot < 0) return;
+    ch->conv_clock++;
+    int k = ink2cc_conv_get(ch, m, slot, 1);
+    if (k >= 0) { ink2cc_conv_load(ch, m, k); ch->conv[k].used = ch->conv_clock; return; }
+    /* no place: the chain's arrays take this conversation from the host, the place they were loses its own */
+    if (ch->conv_cur >= 0) ch->conv[ch->conv_cur].slot = -1;
+    ch->cs_where = INK2CC_HOST; ch->host_zero = 0; ch->max_t = m->max_t; ch->hostK = m->K;
+    for (int i = 0; i < ch->NS; i++) { ch->dlo[i] = 0; ch->dhi[i] = ch->cap[i] < m->max_t ? m->max_t : m->kv_len; }
+}
+static void ink2cc_mux_host(Model *m, const InkRow *rows, int S, int after) {
+    Ink2CuChain *ch = ink2cc_of(m);
+    if (!g_cu_chain || !ch || !ch->conv || ch->failed) return;
+    ink2cc_conv_save(ch);
+    for (int s = 0; s < S; s++) {
+        const int slot = (int)(rows[s].seq - g_ink_mux_seq);
+        for (int k = 0; k < ch->nconv; k++) {
+            Ink2ccConv *v = &ch->conv[k];
+            if (v->slot != slot) continue;
+            if (!after) { if (!ink2cc_conv_down(ch, m, v)) { ink2cc_mux_lost(m); return; } }
+            else {   /* the host's step wrote row pos: up again before the place's next */
+                v->cs_where = INK2CC_HOST; v->host_zero = 0;
+                for (int i = 0; i < ch->NS; i++) {
+                    const int pos = rows[s].pos;
+                    if (v->dlo[i] >= v->dhi[i]) { v->dlo[i] = pos; v->dhi[i] = pos + 1; continue; }
+                    if (pos < v->dlo[i]) v->dlo[i] = pos;
+                    if (pos + 1 > v->dhi[i]) v->dhi[i] = pos + 1;
+                }
+            }
+        }
+    }
+    ch->mux_host_steps += after != 0;
+    if (ch->conv_cur >= 0) ink2cc_conv_load(ch, m, ch->conv_cur);
+}
+/* a multiplexed step's places before its frame: convolution states the host holds, K/V rows the host wrote */
+static int ink2cc_mux_push(Ink2CuChain *ch, Model *m, int n) {
+    Cfg *c = &m->c; int ok = 1;
+    for (int s = 0; s < n && ok; s++) {
+        Ink2ccConv *v = ch->mx_conv[s];
+        const InkSeq *q = ch->mx_rows[s].seq;
+        if (v->cs_where == INK2CC_HOST) {
+            if (v->host_zero) ok = !ch->csd_n || cc_zero(v->rings, 0, ch->csd_n);
+            else for (int i = 0; i < ch->NS && ok; i++) for (int b = 0; b < 4 && ok; b++) {
+                const size_t nc = (size_t)ink_cs_cells(c, b, i);
+                if (nc) ok = cc_write(v->rings, ch->o_csd[(size_t)b * ch->NS + i], q->cs[b][i], nc * sizeof(float));
+            }
+            v->cs_where = INK2CC_BOTH;
+        }
+        for (int i = 0; i < ch->NS && ok; i++) {
+            if (v->dlo[i] >= v->dhi[i]) continue;
+            const int cap = v->cap[i], hd = L_HD(c, i), KV = L_KV(c, i);
+            const int t0 = v->dhi[i] - cap > v->dlo[i] ? v->dhi[i] - cap : v->dlo[i];
+            for (int t = t0; t < v->dhi[i] && ok; ) {
+                const int row = t % cap, run = v->dhi[i] - t < cap - row ? v->dhi[i] - t : cap - row;
+                for (int h = 0; h < KV && ok; h++) {
+                    const size_t off = ((size_t)h * cap + row) * hd;
+                    if (ch->kvh) {
+                        uint16_t *hk = malloc((size_t)run * hd * 2 * sizeof(uint16_t)), *hv = hk ? hk + (size_t)run * hd : NULL;
+                        ok = hk != NULL;
+                        if (ok) {
+                            kv16_pack(hk, q->K[i] + off, (int64_t)run * hd); kv16_pack(hv, q->V[i] + off, (int64_t)run * hd);
+                            ok = cc_write(v->kc[i], off / 2, hk, (size_t)run * hd * 2) && cc_write(v->vc[i], off / 2, hv, (size_t)run * hd * 2);
+                        }
+                        free(hk);
+                    } else
+                        ok = cc_write(v->kc[i], off, q->K[i] + off, (size_t)run * hd * sizeof(float)) &&
+                             cc_write(v->vc[i], off, q->V[i] + off, (size_t)run * hd * sizeof(float));
+                }
+                t += run;
+            }
+            v->dlo[i] = v->dhi[i] = 0;
+        }
+    }
+    return ok;
+}
+static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, float *logit);
+/* One decode step of several conversations on the CUDA chain: row s the token ids[s] at rows[s].pos of rows[s].seq,
+ * every conversation parked (ink_mux_bind(m, -1)); S rows of logits (softcapped) into logit. 0: not taken. */
+static int ink2cc_mux_step(Model *m, const InkRow *rows, const int *ids, int S, float *logit) {
+    Ink2CuChain *ch = ink2cc_of(m);
+    Cfg *c = &m->c; const int D = c->hidden;
+    if (!g_cu_chain || !ch || !ch->conv || !ink2cc_pool_ok(ch) || S < 1 || S > CC_MOE_FRAME_ROWS) return 0;
+    if (!cc_reserve(&ch->fin, (size_t)S * D * 4, CC_DEV) || !cc_reserve(&ch->outd, (size_t)S * c->unpad_vocab * 4, CC_DOWN)) return 0;
+    Ink2ccConv **e = malloc((size_t)S * sizeof *e);
+    float *x = falloc((int64_t)S * D);
+    if (!e || !x) { free(e); free(x); return 0; }
+    ink2cc_conv_save(ch);
+    ch->conv_clock++;
+    int ok = 1;
+    for (int s = 0; s < S && ok; s++) {
+        int k = ink2cc_conv_get(ch, m, (int)(rows[s].seq - g_ink_mux_seq), 1);
+        if ((ok = k >= 0)) { ch->conv[k].used = ch->conv_clock; e[s] = &ch->conv[k]; }
+    }
+    /* the rows ops' tables, filled before the frame (the device reads them when it runs) */
+    ch->mx_rows_ops = 0;
+    if (ok && cc_ink2_rows_ready() && cc_reserve(&ch->mx_rtab, INK2CC_MXR * 8, CC_UP) &&
+        cc_reserve(&ch->mx_ktab, (size_t)ch->NS * INK2CC_MXR * 8, CC_UP) && cc_reserve(&ch->mx_vtab, (size_t)ch->NS * INK2CC_MXR * 8, CC_UP) &&
+        cc_reserve(&ch->mx_pos, INK2CC_MXR * 4, CC_UP)) {
+        unsigned long long *rt = (unsigned long long *)cc_ptr(ch->mx_rtab), *kt = (unsigned long long *)cc_ptr(ch->mx_ktab),
+                           *vt = (unsigned long long *)cc_ptr(ch->mx_vtab);
+        int *ps = (int *)cc_ptr(ch->mx_pos), top = 0, okt = 1;
+        for (int s = 0; s < S && okt; s++) {
+            rt[s] = (unsigned long long)(uintptr_t)cc_dev_addr(e[s]->rings);
+            ps[s] = rows[s].pos;
+            if (rows[s].pos > top) top = rows[s].pos;
+            for (int v = 0; v < ch->NS; v++) {
+                kt[(size_t)v * INK2CC_MXR + s] = (unsigned long long)(uintptr_t)cc_dev_addr(e[s]->kc[v]);
+                vt[(size_t)v * INK2CC_MXR + s] = (unsigned long long)(uintptr_t)cc_dev_addr(e[s]->vc[v]);
+                okt = okt && kt[(size_t)v * INK2CC_MXR + s] && vt[(size_t)v * INK2CC_MXR + s];
+            }
+            okt = okt && rt[s];
+        }
+        /* the split's tiles: a global layer's up to the farthest row (in powers of two, so a graph keeps), a sliding
+         * layer's its window's; their partials' room reserved here, not in the frame */
+        int need = (top + 1 + 127) / 128, ng = 1;
+        if (need > 1) { ng = 4; while (ng < need) ng <<= 1; }
+        const int nl = c->window > 0 ? (c->window + 127) / 128 : 1, nm = ng > nl ? ng : nl;
+        int hd_max = 0;
+        for (int li = 0; li < c->n_layers; li++) if (L_HD(c, li) > hd_max) hd_max = L_HD(c, li);
+        int split = nm >= 2 && cc_reserve(&ch->rel_part, (size_t)S * ch->hmax * nm * (hd_max + 2) * sizeof(float), CC_DEV);
+        ch->mx_nc_glob = split ? ng : 1; ch->mx_nc_loc = split ? nl : 1;   /* no room for the partials: a block a (head, row) */
+        ch->mx_rows_ops = okt;
+    }
+    for (int s = 0; s < S && ok; s++) {   /* each row's token, embedded as ink_step_rows does */
+        wt_row_f32(m->embed, (int64_t)ids[s] * D, x + (int64_t)s * D, D);
+        if (m->embed_norm) rmsnorm_row(x + (int64_t)s * D, x + (int64_t)s * D, m->embed_norm, D, c->eps);
+    }
+    int n = 0, failed_before = ch->failed;
+    if (ok) {
+        ch->mx_rows = rows; ch->mx_conv = e;
+        n = ink2cc_forward(m, x, S, 0, 0, logit);
+        ch->mx_rows = NULL; ch->mx_conv = NULL;
+    }
+    free(x); free(e);
+    if (ch->failed && !failed_before) return 0;
+    if (ch->conv_cur >= 0) ink2cc_conv_load(ch, m, ch->conv_cur);
+    if (n) {
+        ch->mux_steps++; ch->mux_rows += (unsigned long long)S;
+        for (int s = 0; s < S; s++) {
+            rows[s].seq->kv_len = rows[s].pos + 1;
+            kv_prefix_record(&rows[s].seq->kvp, ids + s, rows[s].pos, 1);
+        }
+    }
+    return n;
+}
+static void ink2cc_mux_report(Model *m) {
+    Ink2CuChain *ch = ink2cc_of(m);
+    if (!ch || !ch->conv) return;
+    fprintf(stderr, "[CUDA] inkling2 chain: KV_SLOTS=%d: %llu decode steps of several conversations on the card (%llu rows, %.2f "
+                    "a step), %llu on the CPU's path; %d conversation%s state on the card, %llu handed over\n",
+            g_ink_mux_slots, ch->mux_steps, ch->mux_rows, ch->mux_steps ? (double)ch->mux_rows / (double)ch->mux_steps : 0.0,
+            ch->mux_host_steps, ch->nconv, ch->nconv == 1 ? "'s" : "s'", ch->conv_handed);
+    if (ch->mux_steps)
+        fprintf(stderr, "[CUDA] inkling2 chain: KV_SLOTS=%d: the steps' whole forward %llu replayed from a CUDA graph, %llu captured, "
+                        "%llu eager (a graph's buffers moved)%s\n", g_ink_mux_slots, ch->mx_g_launch, ch->mx_g_capture, ch->mx_g_eager,
+                ch->mx_rows_ops ? "" : "; the rows ops missing: a row a call, no graph");
+}
+
 /* Every layer for S rows from host rows xh, the last row's logits (softcapped) into `logit`;
  * xh gets the rows the final norm reads (the output mix applied) when want_x. 0 = not taken:
  * xh is as it was and the caller runs the step on the CPU (after ink2cc_recover when the device
  * was lost). 1 = taken. */
 static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, float *logit) {
     if (!g_cu_chain) return 0;
-    if (g_cu_chain == 2 && S <= 2) return 0;   /* prompts only: decode on the CPU */
-    if (m->mux_rows) return 0;
-    Ink2CuChain *ch = ink2cc_setup(m);
-    if (!ch || ch->failed) return 0;
+    if (g_cu_chain == 2 && S <= 2) { ink2cc_sync_cs(m); return 0; }   /* prompts only: decode on the CPU */
+    Ink2CuChain *ch0 = ink2cc_of(m);
+    const InkRow *mx = ch0 && ch0->ok ? ch0->mx_rows : NULL;   /* a multiplexed step (ink2cc_mux_step): each row its place */
+    if (m->mux_rows && !mx) { ink2cc_sync_cs(m); return 0; }
+    Ink2CuChain *ch = mx ? ch0 : ink2cc_setup(m);
+    if (!ch || ch->failed) { ink2cc_sync_cs(m); return 0; }
     Cfg *c = &m->c; int D = c->hidden, L = c->n_layers, E = c->n_experts, K = c->topk, blkn = c->res_block > 0 ? c->res_block : 1;
-    int mirror_ok = ink2cc_mirror(ch, m);
-    int CH = mirror_ok ? ink2cc_chunk_rows(ch, m) : 1, rows = S < CH ? S : CH;
-    if (!mirror_ok || pos_base + S > m->max_t || !ink2cc_scratch(ch, m, rows) ||
+    int mirror_ok = mx || ink2cc_mirror(ch, m);
+    int CH = mirror_ok ? ink2cc_chunk_rows() : 1, rows = S < CH ? S : CH;
+    if (!mirror_ok || (!mx && pos_base + S > m->max_t) || !ink2cc_scratch(ch, m, rows) ||
         (want_x && !cc_reserve(&ch->xd, (size_t)rows * D * sizeof(float), CC_DOWN))) {
         fprintf(stderr, "[CUDA] inkling2 chain: device memory for %d rows refused; per-matrix path\n", rows);
         ink2cc_free_own(m, ch);
@@ -702,7 +1473,7 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
         int n = S - c0 < rows ? S - c0 : rows, pb = pos_base + c0, R = ch->rows;
         int dmoe = ink2cc_dmoe(ch, m, n);   /* the table read (and uploaded) before the frame begins */
         if (!cc_begin() || !cc_write(ch->x, 0, xh + (size_t)c0 * D, (size_t)n * D * sizeof(float)) ||
-            !ink2cc_push_state(ch, m)) goto lost;
+            !(mx ? ink2cc_mux_push(ch, m, n) : ink2cc_push_state(ch, m))) goto lost;
         ndq = 0;
         {   /* attention's tau: the global layers' log-length scale, then 1 for the sliding ones */
             float tau[2 * 512];
@@ -710,7 +1481,7 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
             if (!tp) goto lost;
             for (int s = 0; s < n; s++) {
                 float t = 1.f;
-                if (c->log_floor > 0) { double en = (double)(pb + s + 1) / c->log_floor; if (en > 1.0) t = 1.f + c->log_alpha * (float)log(en); }
+                if (c->log_floor > 0) { double en = (double)((mx ? mx[s].pos : pb + s) + 1) / c->log_floor; if (en > 1.0) t = 1.f + c->log_alpha * (float)log(en); }
                 tp[s] = t;
             }
             for (int s = 0; s < n; s++) tp[n + s] = 1.f;
@@ -722,124 +1493,103 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
         /* the steps in the CPU's order: the layers before the loop, its passes, the layers after */
         const int lp = c->loop_p > 1, ls = lp ? c->loop_s : L, le = lp ? c->loop_e : L;
         const int steps = L + (lp ? (c->loop_p - 1) * (le - ls) : 0);
-        for (int st = 0; st < steps && ok; st++) {
-            int i, v, pass = 0;
-            if (st < le) i = v = st;
-            else if (st < le + (c->loop_p - 1) * (le - ls)) {
-                pass = 1 + (st - le) / (le - ls); i = ls + (st - le) % (le - ls); v = ink_sl(c, pass, i);
-            } else i = v = st - (lp ? (c->loop_p - 1) * (le - ls) : 0);
-            Layer *l = &m->L[i]; Ink2Layer *x2 = l->x2;
-            int local = c->local[i];
-            if (pending) ok = ink2cc_join(ch, m, pi, pv, n, prev_dev ? ch->dm_y : ch->routed);
-            const int dl = dmoe && ch->dm_on[i];   /* its experts here, no wait */
-            const int msg = lp && pass > 0;   /* a later pass: this layer's four messages */
-            if (ok && lp && i == ls) {
-                if (pass == 0) {   /* the loop's input stream, which every pass starts from */
-                    ok = cc_copy(ch->xpre, 0, ch->x, 0, (size_t)n * D);
-                    preB = B;
-                } else {   /* the last pass's output and its block states but its first, for the messages */
-                    nprev = B - preB - 1;
-                    ok = cc_copy(ch->xprev, 0, ch->x, 0, (size_t)n * D) && cc_copy(ch->x, 0, ch->xpre, 0, (size_t)n * D);
-                    if (ok && nprev > 0) {
-                        CcRegion *rg = malloc(sizeof *rg * (size_t)n);
-                        if (!rg) { ok = 0; break; }
-                        for (int s = 0; s < n; s++)
-                            rg[s] = (CcRegion){(size_t)s * ch->maxb * D, ((size_t)s * ch->maxb + preB + 1) * D, (size_t)nprev * D};
-                        ok = cc_copy_regions(ch->pblk, ch->blk, rg, n);
-                        free(rg);
-                    }
-                    B = preB;
+        const int gr_on = !mx && ch->g_on && n <= CC_MOE_FRAME_ROWS;   /* a multiplexed step's buffers differ row by row: no graph */
+        const unsigned long long g_fp = gr_on ? ink2g_fp(ch) : 0;
+        int last = c0 + n == S;
+        /* a multiplexed step's whole forward in a graph too: its kernels read the places through the tables */
+        const int gr_mx = mx && ch->mx_rows_ops && ch->g_on && n <= CC_MOE_FRAME_ROWS && last;
+        int all_dl = dmoe && !want_x && (mx ? gr_mx : gr_on && cc_ink2_pb_ready()) && ch->gr_full != NULL;
+        if (all_dl) {
+            for (int li = 0; li < L && all_dl; li++) if (!ch->dm_on[li]) all_dl = 0;
+            for (int vi = 0; vi < ch->NS && all_dl; vi++) if (n > ch->cap[vi]) all_dl = 0;
+        }
+        if (all_dl) {
+            /* Compute bucketed split-K tile count nc_glob so the graph stays valid across long runs without re-capturing.
+             * Every tile of the positions: a split block takes one tile, so a count capped below them (64, 8192
+             * positions) left a global layer's later positions out of a decode step's attention. No room for the
+             * partials: nc_glob 1, a block a (head, row) over every tile. */
+            int nc_need = (pb + n + 127) / 128, nc_glob = 1;
+            if (nc_need > 1) { nc_glob = 4; while (nc_glob < nc_need) nc_glob <<= 1; }
+            int nc_loc = c->window > 0 ? (c->window + 127) / 128 : 1;   /* a sliding layer's tiles, as ink2cc_attn_dyn_pb takes them */
+            int nc_max = nc_glob > nc_loc ? nc_glob : nc_loc;
+            if (nc_max >= 2) {
+                int hd_max = 0;
+                for (int li = 0; li < L; li++) if (L_HD(c, li) > hd_max) hd_max = L_HD(c, li);
+                size_t pbytes = (size_t)CC_MOE_FRAME_ROWS * (size_t)ch->hmax * (size_t)nc_max * (size_t)(hd_max + 2) * sizeof(float);
+                if (!cc_reserve(&ch->rel_part, pbytes, CC_DEV)) nc_glob = 1;
+            }
+            if (mx) ok = ink2cc_full_run(ch, m, n, last, ch->mx_nc_glob, ink2g_fp_mx(ch), 1);
+            else {
+                const unsigned long long g_fp_full = ink2g_fp(ch);
+                ok = cc_write(ch->pb_dev, 0, &pb, sizeof(int)) && ink2cc_full_run(ch, m, n, last, nc_glob, g_fp_full, 0);
+            }
+            if (ok) {
+                for (int st = 0; st < steps; st++) {
+                    int i, v;
+                    if (st < le) i = v = st;
+                    else if (st < le + (c->loop_p - 1) * (le - ls)) {
+                        int pass = 1 + (st - le) / (le - ls); i = ls + (st - le) % (le - ls); v = ink_sl(c, pass, i);
+                    } else i = v = st - (lp ? (c->loop_p - 1) * (le - ls) : 0);
+                    dq[2 * ndq] = i; dq[2 * ndq + 1] = v; ndq++;
                 }
             }
-            if (ok && msg)   /* the messages: the mixes of the last pass's blocks and output, q k v mlp */
-                for (int g = 0; g < 4 && ok; g++)
-                    ok = ink2cc_mix_of(ch, ch->pblk, ch->xprev, nprev, ch->o_lq + ((size_t)(i - ls) * 4 + g) * D, ch->msg[g], n, D);
-            /* the attention's input: the mix of the block states so far and the stream (layer 0: the stream) */
-            CcBuf *iq = ch->x, *ik = ch->x, *iv = ch->x;
-            if (ok && x2->aq) {
-                ok = ink2cc_mix(ch, ch->x, B, ch->o_aq[i], ch->hq, n, D);
-                if (ok && !local) ok = ink2cc_mix(ch, ch->x, B, ch->o_aq[i] + D, ch->hk, n, D) &&
-                                       ink2cc_mix(ch, ch->x, B, ch->o_aq[i] + 2 * (size_t)D, ch->hv, n, D);
-                iq = ch->hq; ik = local ? ch->hq : ch->hk; iv = local ? ch->hq : ch->hv;
+        } else {
+            for (int st = 0; st < steps && ok; st++) {
+                int i, v, pass = 0;
+                if (st < le) i = v = st;
+                else if (st < le + (c->loop_p - 1) * (le - ls)) {
+                    pass = 1 + (st - le) / (le - ls); i = ls + (st - le) % (le - ls); v = ink_sl(c, pass, i);
+                } else i = v = st - (lp ? (c->loop_p - 1) * (le - ls) : 0);
+                Layer *l = &m->L[i];
+                const int dl = dmoe && ch->dm_on[i];   /* its experts here, no wait */
+                if (lp && i == ls) {
+                    if (pass == 0) preB = B;
+                    else { nprev = B - preB - 1; B = preB; }
+                }
+                ok = ink2cc_seg(ch, m, st, 0, gr_on, g_fp, i, v, pass, n, pending, pi, pv, prev_dev, dl, B, preB, nprev, lp, ls) &&
+                     ink2cc_attn_dyn(ch, m, i, v, n, pb) &&
+                     ink2cc_seg(ch, m, st, 1, gr_on, g_fp, i, v, pass, n, pending, pi, pv, prev_dev, dl, B, preB, nprev, lp, ls);
+                if (ok && i % blkn == 0) B++;
+                if (dl) {
+                    if (ok) { dq[2 * ndq] = i; dq[2 * ndq + 1] = v; ndq++; }
+                    pending = 1; pi = i; pv = v; prev_dev = 1;
+                    continue;
+                }
+                double t0 = now_s();
+                ok = ok && cc_submit(0);
+                if (ok) cut_stream_prefetch(i, n);
+                ok = ok && cc_finish();
+                m->t_attn += now_s() - t0;
+                if (!ok) break;
+                for (int k = 0; k < ndq; k++) ink2cc_dmoe_done(ch, m, dq[2 * k], dq[2 * k + 1], n, pb);
+                ndq = 0;
+                if (mx) ink2cc_kv_down_mx(ch, m, v, n, (const float *)cc_ptr(ch->kvd), (size_t)ch->rows * ch->kvo_max);
+                else ink2cc_kv_down(ch, m, v, n, pb, (const float *)cc_ptr(ch->kvd), (size_t)ch->rows * ch->kvo_max);
+                double t1 = now_s();
+                moe_ex(m, l, i, (float *)cc_ptr(ch->h2d), n, ch->host_routed, (const float *)cc_ptr(ch->lgd), NULL);
+                memcpy(cc_ptr(ch->routed), ch->host_routed, (size_t)n * D * sizeof(float));
+                ch->host_ms += (now_s() - t1) * 1e3;
+                /* the host's step ran the tier: where its residents moved, the layers after this one take
+                 * the host's step too for the rest of this frame (the table is read again before the next) */
+                if (dmoe && ch->dm_epoch != cut_epoch()) dmoe = 0;
+                ok = cc_begin();
+                pending = 1; pi = i; pv = v; prev_dev = 0;
             }
-            if (ok && msg) {   /* each input gated with its message (a sliding layer's one mix three ways), q last: in place */
-                ok = ink2cc_loop_gate(ch, m, i, 1, ik, ch->hk, n) && ink2cc_loop_gate(ch, m, i, 2, iv, ch->hv, n) &&
-                     ink2cc_loop_gate(ch, m, i, 0, iq, ch->hq, n);
-                iq = ch->hq; ik = ch->hk; iv = ch->hv;
+            if (ok && pending) ok = ink2cc_join(ch, m, pi, pv, n, prev_dev ? ch->dm_y : ch->routed);
+            /* the output's mix of the block states and the last stream: the rows the final norm reads */
+            ok = ok && ink2cc_mix(ch, ch->x, B, ch->o_outq, ch->hq, n, D);
+            if (ok && want_x) ok = cc_copy(ch->xd, 0, ch->hq, 0, (size_t)n * D);
+            if (ok && last && mx) {   /* every row's logits: each is the next token of its own conversation */
+                CcSconv dv = {2, 0, 0, 0, 0, 0, 0, 0, n * D, c->mup};
+                CcNorm fp = {n, D, 1, 0, D, D, 0, D, D, (int)ch->o_final, 0, 0, c->eps, 1.f};
+                ok = cc_norm(ch->hq, ch->prm, ch->fin, &fp) && cc_sconv(ch->fin, NULL, NULL, &dv) &&
+                     cc_matmul(ch->t_lm, ch->fin, 0, ch->outd, 0, n);
+            } else if (ok && last) {
+                CcSconv dv = {2, 0, 0, 0, 0, 0, 0, 0, D, c->mup};
+                CcNorm fp = {1, D, 1, (n - 1) * D, D, D, 0, D, D, (int)ch->o_final, 0, 0, c->eps, 1.f};
+                ok = cc_norm(ch->hq, ch->prm, ch->fin, &fp) && cc_sconv(ch->fin, NULL, NULL, &dv) &&
+                     cc_matmul(ch->t_lm, ch->fin, 0, ch->outd, 0, 1);
             }
-            const int sep = !local || msg;
-            ok = ok && ink2cc_norm(iq, ch->prm, ch->o_n1[i], ch->nq, n, D, c->eps);
-            if (sep) ok = ok && ink2cc_norm(ik, ch->prm, local ? ch->o_n1[i] : ch->o_n2[i], ch->nk, n, D, c->eps) &&
-                              ink2cc_norm(iv, ch->prm, local ? ch->o_n1[i] : ch->o_n3[i], ch->nv, n, D, c->eps);
-            {   /* the step's K/V rows: kvd for the host's step after this frame, kvl's region when the frame goes on */
-                const size_t reg = (size_t)2 * CC_MOE_FRAME_ROWS * ch->kvo_max;
-                ok = ok && (dl ? ink2cc_attention(ch, m, i, v, sep, n, pb, ch->kvl, (size_t)v * reg, reg / 2)
-                               : ink2cc_attention(ch, m, i, v, sep, n, pb, ch->kvd, 0, (size_t)R * ch->kvo_max)) &&
-                     ink2cc_sconv(ch, ch->a, 0, n, D, 2, i, v, c);
-            }
-            /* a block boundary keeps this layer's input stream as a block state and starts the
-             * stream over from the attention's output; elsewhere the output adds to it */
-            if (ok && i % blkn == 0) {
-                CcRegion *rg = malloc(sizeof *rg * (size_t)n);
-                if (!rg) { ok = 0; break; }
-                for (int s = 0; s < n; s++) rg[s] = (CcRegion){((size_t)s * ch->maxb + B) * D, (size_t)s * D, (size_t)D};
-                ok = cc_copy_regions(ch->blk, ch->x, rg, n) && cc_copy(ch->res, 0, ch->a, 0, (size_t)n * D);
-                free(rg);
-                B++;
-            } else if (ok) {
-                CcEw add = {CC_EW_ADD, n * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-                ok = cc_ew(ch->res, ch->x, ch->a, NULL, NULL, &add);
-            }
-            /* the MLP's input mix (a later pass: gated with its message), its norm, the router */
-            ok = ok && ink2cc_mix(ch, ch->res, B, ch->o_mq[i], ch->hq, n, D) &&
-                 (!msg || ink2cc_loop_gate(ch, m, i, 3, ch->hq, ch->hq, n)) &&
-                 ink2cc_norm(ch->hq, ch->prm, ch->o_post[i], ch->nq, n, D, c->eps) &&
-                 cc_matmul(ch->t_router[i], ch->nq, 0, ch->lg, 0, n);
-            if (dl) {   /* Inkling-2's routing and SiTU-GLU experts here (moe_ex's), and on */
-                const int ko = v * CC_MOE_FRAME_ROWS * K;
-                CcRoute rp = {n, E, K, 1, 0, E, (int)ch->o_rb[i], 1, ko, K, ko, K, 1, 1, 1, 1.f, c->route_scale * l->rgs, 0.f};
-                CcMoe mp = {0};
-                mp.S = n; mp.K = K; mp.D = D; mp.I = c->moe_inter; mp.fmt = ch->dm_fmt[i]; mp.gs = ch->dm_gs[i]; mp.act = 1; mp.parts = 3;
-                mp.t_off = i * E; mp.x_row = D; mp.i_off = ko; mp.i_row = K; mp.w_off = ko; mp.w_row = K; mp.y_row = D; mp.h_off = -1;
-                mp.E = E; mp.fmt_d = ch->dm_fmtd[i];
-                mp.esc_off = m->L[i].xgsc ? (int)ch->dm_esc_off : 0; mp.act_a = c->gate_cap; mp.act_b = c->up_cap;
-                ok = ok && cc_route(ch->lg, ch->prm, ch->dm_ids, ch->dm_w, &rp) &&
-                     cc_moe(ch->dm_tab, ch->nq, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &mp);
-                if (ok) { dq[2 * ndq] = i; dq[2 * ndq + 1] = v; ndq++; }
-                pending = 1; pi = i; pv = v; prev_dev = 1;
-                continue;
-            }
-            ok = ok && cc_copy(ch->lgd, 0, ch->lg, 0, (size_t)n * E) && cc_copy(ch->h2d, 0, ch->nq, 0, (size_t)n * D);
-            double t0 = now_s();
-            ok = ok && cc_submit(0);
-            if (ok) cut_stream_prefetch(i, n);
-            ok = ok && cc_finish();
-            m->t_attn += now_s() - t0;
-            if (!ok) break;
-            for (int k = 0; k < ndq; k++) ink2cc_dmoe_done(ch, m, dq[2 * k], dq[2 * k + 1], n, pb);
-            ndq = 0;
-            ink2cc_kv_down(ch, m, v, n, pb, (const float *)cc_ptr(ch->kvd), (size_t)ch->rows * ch->kvo_max);
-            double t1 = now_s();
-            moe_ex(m, l, i, (float *)cc_ptr(ch->h2d), n, ch->host_routed, (const float *)cc_ptr(ch->lgd), NULL);
-            memcpy(cc_ptr(ch->routed), ch->host_routed, (size_t)n * D * sizeof(float));
-            ch->host_ms += (now_s() - t1) * 1e3;
-            /* the host's step ran the tier: where its residents moved, the layers after this one take
-             * the host's step too for the rest of this frame (the table is read again before the next) */
-            if (dmoe && ch->dm_epoch != cut_epoch()) dmoe = 0;
-            ok = cc_begin();
-            pending = 1; pi = i; pv = v; prev_dev = 0;
-        }
-        if (ok && pending) ok = ink2cc_join(ch, m, pi, pv, n, prev_dev ? ch->dm_y : ch->routed);
-        /* the output's mix of the block states and the last stream: the rows the final norm reads */
-        ok = ok && ink2cc_mix(ch, ch->x, B, ch->o_outq, ch->hq, n, D);
-        if (ok && want_x) ok = cc_copy(ch->xd, 0, ch->hq, 0, (size_t)n * D);
-        if (ok && ch->csd_n) ok = cc_copy(ch->csd, 0, ch->rings, 0, ch->csd_n);   /* the convolution states, for the host */
-        int last = c0 + n == S;
-        if (ok && last) {
-            CcSconv dv = {2, 0, 0, 0, 0, 0, 0, 0, D, c->mup};
-            CcNorm fp = {1, D, 1, (n - 1) * D, D, D, 0, D, D, (int)ch->o_final, 0, 0, c->eps, 1.f};
-            ok = cc_norm(ch->hq, ch->prm, ch->fin, &fp) && cc_sconv(ch->fin, NULL, NULL, &dv) &&
-                 cc_matmul(ch->t_lm, ch->fin, 0, ch->outd, 0, 1);
         }
         double t0 = now_s();
         ok = ok && cc_submit(1);
@@ -847,14 +1597,14 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
         if (!ok) goto lost;
         for (int k = 0; k < ndq; k++) ink2cc_dmoe_done(ch, m, dq[2 * k], dq[2 * k + 1], n, pb);
         ndq = 0;
-        const float *csd = (const float *)cc_ptr(ch->csd);
-        for (int i = 0; i < ch->NS; i++) for (int b = 0; b < 4; b++)
-            memcpy(m->cs[b][i], csd + ch->o_csd[(size_t)b * ch->NS + i], (size_t)ink_cs_cells(c, b, i) * sizeof(float));
-        ch->cs_where = INK2CC_BOTH; ch->host_zero = 0;
+        /* Lazy sync: keep convolution rings on device until host actually reads m->cs (ink2cc_sync_cs). */
+        if (mx) for (int s = 0; s < n; s++) { ch->mx_conv[s]->cs_where = INK2CC_DEV; ch->mx_conv[s]->host_zero = 0; }
+        else { ch->cs_where = INK2CC_DEV; ch->host_zero = 0; }
         if (want_x) memcpy(xfin + (size_t)c0 * D, cc_ptr(ch->xd), (size_t)n * D * sizeof(float));
         if (last) {
-            memcpy(logit, cc_ptr(ch->outd), (size_t)c->unpad_vocab * sizeof(float));
-            ink2_head_post(c, logit, c->unpad_vocab);
+            const int nl = mx ? n : 1;
+            memcpy(logit, cc_ptr(ch->outd), (size_t)nl * c->unpad_vocab * sizeof(float));
+            ink2_head_post(c, logit, (int64_t)nl * c->unpad_vocab);
         }
     }
     if (want_x) { memcpy(xh, xfin, (size_t)S * D * sizeof(float)); free(xfin); }
@@ -864,6 +1614,13 @@ static int ink2cc_forward(Model *m, float *xh, int S, int pos_base, int want_x, 
 lost:   /* a frame failed: the device is gone (or would not take a command); the CPU takes over */
     if (!cc_lost()) cc_finish();
     free(xfin); free(dq);
+    if (mx) {   /* a multiplexed step: every place's conversation rebuilt on the CPU, the Model holding none */
+        ch->mx_rows = NULL;
+        g_cu_chain = 0; ch->failed = 1;
+        fprintf(stderr, "[CUDA] inkling2 chain: a frame of a %d-conversation step failed; the CPU runs from here on\n", S);
+        ink2cc_mux_lost(m);
+        return 0;
+    }
     ink2cc_recover(m, pos_base);
     return 0;
 }
@@ -876,6 +1633,9 @@ static void ink2cc_report(Model *m) {
                     "%.1f ms waiting for the device, %.1f ms of routed experts on the host, %llu layer steps' experts in the frame, "
                     "%.1f MiB on the device\n",
             ch->forwards, st.frames, st.ops, st.matmuls, st.wait_ms, ch->host_ms, ch->dm_layers, st.dev_bytes / 1048576.0);
+    if (ch->g_full_capture || ch->g_full_launch || ch->g_capture || ch->g_launch)
+        fprintf(stderr, "[CUDA] inkling2 chain: INK2_CC_GRAPH: full %llu captured, %llu replayed | seg %llu captured, %llu replayed, %llu eager\n",
+                ch->g_full_capture, ch->g_full_launch, ch->g_capture, ch->g_launch, ch->g_eager);
 }
 
 /* the chain asked for at the tier's start (g_ink2cc_want): COLI_CUDA_CHAIN 1 or 2; unset, Inkling-2-Mini's
@@ -891,11 +1651,7 @@ static void ink2cc_start(Model *m) {
     g_cu_chain = 0;
     if (!m->c.v2 || !g_cuda || !g_ink2cc_want) return;
     const char *e = getenv("COLI_CUDA_CHAIN");
-    if (g_ink_mux_slots > 1) {
-        fprintf(stderr, "[CUDA] inkling2: KV_SLOTS=%d: the dense chain is off (it keeps one conversation's state on the device)\n",
-                g_ink_mux_slots);
-        return;
-    }
+    /* KV_SLOTS > 1: a place a conversation on the card (ink2cc_conv_*, serve_mux's ink2cc_mux_init) */
     if (!ink2cc_geometry_ok(m, 1)) return;
     if (!cc_available() || !cc_ink_ready() || !cc_muse_ready()) {
         fprintf(stderr, "[CUDA] inkling2: the CUDA backend has no chain with Inkling's ops (an older build); the dense matrices "

@@ -27,6 +27,7 @@
 #define CG_ADD(a, b) __fadd_rn((a), (b))
 #define CG_SUB(a, b) __fsub_rn((a), (b))
 __global__ void __launch_bounds__(128) ccg_kda_conv_k(const float *in, const float *w, float *win, float *out, CcKdaConv p) {
+    COLI_PDL_WAIT();
     const int c = (int)(blockIdx.x * 128u + threadIdx.x);
     if (c >= p.C) return;
     const int part = c / p.P, j = c - part * p.P;
@@ -53,6 +54,7 @@ __global__ void __launch_bounds__(128) ccg_kda_conv_k(const float *in, const flo
 template <int KD>
 __global__ void __launch_bounds__(128) ccg_kda_rec_k(const float *m, const float *fr, const float *br, const float *gr,
                                                      const float *w, float *st, float *o, CcKdaRec p, int flags) {
+    COLI_PDL_WAIT();
     __shared__ float sq[KD], sk[KD], al[KD], ov[128], scal[2];
     const int h = blockIdx.x, v = threadIdx.x, Pw = p.P;
     const bool own = v < p.VD;
@@ -129,6 +131,7 @@ __global__ void __launch_bounds__(128) ccg_kda_rec_k(const float *m, const float
 template <int KD>
 __global__ void __launch_bounds__(128) ccg_kda_rows_k(const float *m, const float *fr, const float *br, const float *gr,
                                                       const float *w, float *st, float *o, CcKdaRec p, int flags) {
+    COLI_PDL_WAIT();
     __shared__ float bq[CC_KDA_R * KD], bk[CC_KDA_R * KD], ba[CC_KDA_R * KD], bv[CC_KDA_R * 128], bo[CC_KDA_R * 128];
     __shared__ float bqn[CC_KDA_R], bkn[CC_KDA_R], bbeta[CC_KDA_R], bon[CC_KDA_R];
     const int h = blockIdx.x, v = threadIdx.x, Pw = p.P;
@@ -240,13 +243,21 @@ static int cc_kda_rec(int KD, CcBuf *m, CcBuf *f, CcBuf *b, CcBuf *g, CcBuf *prm
     return launched(c, "kda rec");
 }
 /* ---- MLA (chain_mla.comp, chain_hgemv.comp's float rows) --------------------------------- */
+static int g_cc_mla16;   /* mla_lat16: the caches cc_mla_core reads in float16 */
 __device__ __forceinline__ float cg_warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += cc_shfl_xor(v, o);   /* cuda_chain.cu's: HIP has no __shfl_xor_sync */
     return v;
 }
-/* mode 0, the core: a block a (head, row), the softmax online over tiles of 64 positions */
-__global__ void __launch_bounds__(256) ccg_mla_core_k(const float *qa, const float *qr, const float *lc, const float *rc, const int *sel,
+/* mode 0, the core: a block a (head, row), the softmax online over tiles of 64 positions; LT the latent and rope
+ * caches' element (float16: mla_lat16, offsets in halves) */
+__device__ __forceinline__ float ccg_mla_ld(const float *p) { return *p; }
+__device__ __forceinline__ float ccg_mla_ld(const __half *p) { return __half2float(*p); }
+__device__ __forceinline__ float2 ccg_mla_ld2(const float *p) { return *reinterpret_cast<const float2 *>(p); }
+__device__ __forceinline__ float2 ccg_mla_ld2(const __half *p) { return __half22float2(*reinterpret_cast<const __half2 *>(p)); }
+template <typename LT>
+__global__ void __launch_bounds__(256) ccg_mla_core_k(const float *qa, const float *qr, const LT *lc, const LT *rc, const int *sel,
                                                       float *ob, CcMlaCore p) {
+    COLI_PDL_WAIT();
     __shared__ float qs[1024], qrs[128], sc[64], red[256];
     __shared__ int tp[64];
     const int h = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, lane = tid & 31, sg = tid >> 5, nsg = 8;
@@ -275,8 +286,8 @@ __global__ void __launch_bounds__(256) ccg_mla_core_k(const float *qa, const flo
             float a = 0.f;
             if (t >= 0) {
                 const int lo = p.lat_off + t * p.lat_row, ro = p.rope_off + t * p.rope_row;
-                for (int i = lane; i < p.K; i += 32) a += qs[i] * lc[lo + i];
-                for (int i = lane; i < p.R; i += 32) a += qrs[i] * rc[ro + i];
+                for (int i = lane; i < p.K; i += 32) a += qs[i] * ccg_mla_ld(lc + lo + i);
+                for (int i = lane; i < p.R; i += 32) a += qrs[i] * ccg_mla_ld(rc + ro + i);
             }
             const float tot = cg_warp_sum(a);
             if (lane == 0) sc[j] = t >= 0 ? tot * p.scale : -3.0e38f;
@@ -307,7 +318,7 @@ __global__ void __launch_bounds__(256) ccg_mla_core_k(const float *qa, const flo
                 float a = acc[k] * corr;
                 for (int j = 0; j < cnt; j++) {
                     const int t = tp[j];
-                    if (t >= 0) a += sc[j] * lc[p.lat_off + t * p.lat_row + i];
+                    if (t >= 0) a += sc[j] * ccg_mla_ld(lc + p.lat_off + t * p.lat_row + i);
                 }
                 acc[k] = a;
             }
@@ -323,8 +334,211 @@ __global__ void __launch_bounds__(256) ccg_mla_core_k(const float *qa, const flo
         ob[o0 + i] = acc[k] * inv;
     }
 }
+/* the core for HG heads of a row a block (COLI_CUDA_MLA_HG, on): ccg_mla_core_k's steps for each head in
+ * its order, so the same bits, with a position's latent read once for the HG heads instead of once a head
+ * (a block a (head, row) read every selected key's latent twice for each of the 64 heads: a GLM-5.3 prompt
+ * chunk of 1024 rows took ~400 ms a layer). A warp a position: its lanes' strided partials of each head's
+ * dot in order, the same butterfly; each head's tile max, exponents and the same sum tree (red's halving
+ * from 64 values: the steps past 64 add zeros); each thread's dims of every head, positions in order. */
+template <int HG, int PQ, bool V2, typename LT>
+__global__ void __launch_bounds__(256) ccg_mla_core_hg_k(const float *qa, const float *qr, const LT *lc, const LT *rc, const int *sel,
+                                                         float *ob, CcMlaCore p) {
+    COLI_PDL_WAIT();
+    extern __shared__ float hs_[];
+    __shared__ int tp[64];
+    __shared__ float mm[HG], ll[HG], cr[HG], mx[HG];
+    __shared__ int live[HG];
+    const int hg = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int K = p.K, R = p.R;
+    float *qs = hs_, *qrs = qs + HG * K, *sc = qrs + HG * R, *rd = sc + HG * 64;
+    /* V2, GLM-5.3's latent (512; the launch checks it): the values' loop on pairs of dims and fours of weights (sc aligned
+     * to 16 bytes then); PQ 4: a warp scores four positions at once, each query value read once for them */
+    constexpr int DPT = V2 ? 2 : 4;
+    for (int x = tid; x < HG * K; x += 256) {
+        const int h = x / K, i = x - h * K;
+        qs[x] = qa[p.qa_off + s * p.qa_row + (hg * HG + h) * p.qa_seg + i];
+    }
+    for (int x = tid; x < HG * R; x += 256) {
+        const int h = x / R, i = x - h * R;
+        qrs[x] = qr[p.qr_off + s * p.qr_row + (hg * HG + h) * p.qr_seg + i];
+    }
+    if (tid < HG) { mm[tid] = -3.0e38f; ll[tid] = 0.f; }
+    int n = p.pos_base + s + 1 - p.kv_start, lb = 0;
+    bool list = false;
+    if (p.sel_row > 0) {
+        lb = p.sel_off + s * p.sel_row;
+        const int c = sel[lb];
+        if (c >= 0) { n = c; list = true; }
+    }
+    __syncthreads();
+    float acc[HG][DPT];
+    #pragma unroll
+    for (int h = 0; h < HG; h++) {
+        #pragma unroll
+        for (int k = 0; k < DPT; k++) acc[h][k] = 0.f;
+    }
+    for (int t0 = 0; t0 < n; t0 += 64) {
+        const int cnt = n - t0 < 64 ? n - t0 : 64;
+        if (tid < 64) {
+            int t = -1;
+            if (tid < cnt) t = list ? sel[lb + 1 + t0 + tid] : p.kv_start + t0 + tid;
+            tp[tid] = t;
+        }
+        __syncthreads();
+        if (PQ == 1) {
+        for (int j = warp; j < cnt; j += 8) {   /* a warp a position: its latent once, every head's dot */
+            const int t = tp[j];
+            float a[HG];
+            #pragma unroll
+            for (int h = 0; h < HG; h++) a[h] = 0.f;
+            if (t >= 0) {
+                const int lo = p.lat_off + t * p.lat_row, ro = p.rope_off + t * p.rope_row;
+                for (int i = lane; i < K; i += 32) {
+                    const float v = ccg_mla_ld(lc + lo + i);
+                    #pragma unroll
+                    for (int h = 0; h < HG; h++) a[h] += qs[h * K + i] * v;
+                }
+                for (int i = lane; i < R; i += 32) {
+                    const float v = ccg_mla_ld(rc + ro + i);
+                    #pragma unroll
+                    for (int h = 0; h < HG; h++) a[h] += qrs[h * R + i] * v;
+                }
+            }
+            #pragma unroll
+            for (int h = 0; h < HG; h++) {
+                const float tot = cg_warp_sum(a[h]);
+                if (lane == 0) sc[h * 64 + j] = t >= 0 ? tot * p.scale : -3.0e38f;
+            }
+        }
+        } else {
+        for (int g0 = warp; g0 < cnt; g0 += 8 * PQ) {   /* a warp PQ positions (g0, +8, ...): each query value read once for them */
+            int tq[PQ], lo[PQ], ro[PQ];
+            #pragma unroll
+            for (int q = 0; q < PQ; q++) {
+                const int j = g0 + 8 * q;
+                tq[q] = j < cnt ? tp[j] : -1;
+                const int t = tq[q] >= 0 ? tq[q] : 0;
+                lo[q] = p.lat_off + t * p.lat_row; ro[q] = p.rope_off + t * p.rope_row;
+            }
+            float a[PQ][HG];
+            #pragma unroll
+            for (int q = 0; q < PQ; q++) {
+                #pragma unroll
+                for (int h = 0; h < HG; h++) a[q][h] = 0.f;
+            }
+            for (int i = lane; i < K; i += 32) {   /* each (position, head)'s dot: the lane's columns in order */
+                float v[PQ];
+                #pragma unroll
+                for (int q = 0; q < PQ; q++) v[q] = tq[q] >= 0 ? ccg_mla_ld(lc + lo[q] + i) : 0.f;
+                #pragma unroll
+                for (int h = 0; h < HG; h++) {
+                    const float qv = qs[h * K + i];
+                    #pragma unroll
+                    for (int q = 0; q < PQ; q++) a[q][h] += qv * v[q];
+                }
+            }
+            for (int i = lane; i < R; i += 32) {
+                float v[PQ];
+                #pragma unroll
+                for (int q = 0; q < PQ; q++) v[q] = tq[q] >= 0 ? ccg_mla_ld(rc + ro[q] + i) : 0.f;
+                #pragma unroll
+                for (int h = 0; h < HG; h++) {
+                    const float qv = qrs[h * R + i];
+                    #pragma unroll
+                    for (int q = 0; q < PQ; q++) a[q][h] += qv * v[q];
+                }
+            }
+            #pragma unroll
+            for (int q = 0; q < PQ; q++) {
+                const int j = g0 + 8 * q;
+                #pragma unroll
+                for (int h = 0; h < HG; h++) {
+                    const float tot = cg_warp_sum(a[q][h]);
+                    if (lane == 0 && j < cnt) sc[h * 64 + j] = tq[q] >= 0 ? tot * p.scale : -3.0e38f;
+                }
+            }
+        }
+        }
+        __syncthreads();
+        for (int h = warp; h < HG; h += 8) {   /* each head's tile max (exact in any order) and exponents */
+            const float v0 = lane < cnt ? sc[h * 64 + lane] : -3.0e38f, v1 = lane + 32 < cnt ? sc[h * 64 + lane + 32] : -3.0e38f;
+            float mt = fmaxf(v0, v1);
+            for (int o = 16; o > 0; o >>= 1) mt = fmaxf(mt, cc_shfl_xor(mt, o));
+            const int on = mt > -1.0e38f;
+            if (lane == 0) live[h] = on;
+            if (on) {
+                const float mo = mm[h], mn = fmaxf(mo, mt);
+                const float e0 = lane < cnt && tp[lane] >= 0 ? expf(sc[h * 64 + lane] - mn) : 0.f;
+                const float e1 = lane + 32 < cnt && tp[lane + 32] >= 0 ? expf(sc[h * 64 + lane + 32] - mn) : 0.f;
+                sc[h * 64 + lane] = e0; sc[h * 64 + lane + 32] = e1;
+                rd[h * 64 + lane] = e0; rd[h * 64 + lane + 32] = e1;
+                if (lane == 0) { cr[h] = mo > -1.0e38f ? expf(mo - mn) : 0.f; mx[h] = mn; }   /* mm[h] after the barrier */
+            }
+        }
+        __syncthreads();
+        if (tid < HG && live[tid]) mm[tid] = mx[tid];
+        for (int off = 32; off > 0; off >>= 1) {   /* each live head's sum: ccg_mla_core_k's tree */
+            for (int x = tid; x < HG * off; x += 256) {
+                const int h = x / off, i = x - h * off;
+                if (live[h]) rd[h * 64 + i] += rd[h * 64 + i + off];
+            }
+            __syncthreads();
+        }
+        if (tid < HG && live[tid]) ll[tid] = ll[tid] * cr[tid] + rd[tid * 64];
+        if (V2) {   /* a latent of 512: a thread's two adjacent dims, a position's pair in one load, four positions' weights in one */
+            #pragma unroll
+            for (int h = 0; h < HG; h++) if (live[h]) { acc[h][0] *= cr[h]; acc[h][1] *= cr[h]; }
+            for (int j0 = 0; j0 < cnt; j0 += 4) {
+                int tq[4]; float2 v[4];
+                #pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    tq[q] = j0 + q < cnt ? tp[j0 + q] : -1;
+                    v[q] = tq[q] >= 0 ? ccg_mla_ld2(lc + p.lat_off + tq[q] * p.lat_row + 2 * tid) : make_float2(0.f, 0.f);
+                }
+                #pragma unroll
+                for (int h = 0; h < HG; h++) {
+                    if (!live[h]) continue;
+                    const float4 w4 = *reinterpret_cast<const float4 *>(sc + h * 64 + j0);
+                    const float w[4] = {w4.x, w4.y, w4.z, w4.w};
+                    #pragma unroll
+                    for (int q = 0; q < 4; q++)   /* the positions in order, each dim's chain as before */
+                        if (tq[q] >= 0) { acc[h][0] += w[q] * v[q].x; acc[h][1] += w[q] * v[q].y; }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int k = 0; k < DPT; k++) {   /* each live head's dims, the positions in order */
+                const int i = tid + 256 * k;
+                if (i >= K) break;
+                #pragma unroll
+                for (int h = 0; h < HG; h++) if (live[h]) acc[h][k] *= cr[h];
+                for (int j = 0; j < cnt; j++) {
+                    const int t = tp[j];
+                    if (t < 0) continue;
+                    const float v = ccg_mla_ld(lc + p.lat_off + t * p.lat_row + i);
+                    #pragma unroll
+                    for (int h = 0; h < HG; h++) if (live[h]) acc[h][k] += sc[h * 64 + j] * v;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int h = 0; h < HG; h++) {
+        const float inv = ll[h] > 0.f ? 1.f / ll[h] : 0.f;
+        const int o0 = p.o_off + s * p.o_row + (hg * HG + h) * p.o_seg;
+        if (V2) { ob[o0 + 2 * tid] = acc[h][0] * inv; ob[o0 + 2 * tid + 1] = acc[h][DPT - 1] * inv; continue; }
+        #pragma unroll
+        for (int k = 0; k < DPT; k++) {
+            const int i = tid + 256 * k;
+            if (i >= K) break;
+            ob[o0 + i] = acc[h][k] * inv;
+        }
+    }
+}
 /* modes 1 and 2: a block a segment (g = blockIdx.x + blockIdx.y * gridDim.x) */
 __global__ void __launch_bounds__(256) ccg_mla_rope_k(const float *x, const float *cs, float *y, CcMlaRow p, int copy_rest) {
+    COLI_PDL_WAIT();
     __shared__ float red[256];
     const int g = (int)(blockIdx.x + blockIdx.y * gridDim.x);
     if (g >= p.nseg) return;
@@ -341,7 +555,42 @@ __global__ void __launch_bounds__(256) ccg_mla_rope_k(const float *x, const floa
     }
     if (copy_rest) for (int i = p.rd + tid; i < p.seg_len; i += 256) y[yb + i] = x[xb + i];
 }
+/* ccg_mla_rope_k's arithmetic with spb segments a block (spb * rd <= 512): a block of 256 threads on one segment of
+ * rd 128 left half of them idle and paid a barrier a segment, 98304 of them a Qwen-Image step's q at 1024x1024 (10.7
+ * ms a call, a third of the step on an RTX PRO 4000); the segments read whole before any is written (y may be x) */
+__global__ void __launch_bounds__(256) ccg_mla_rope_pk(const float *x, const float *cs, float *y, CcMlaRow p, int copy_rest, int spb) {
+    COLI_PDL_WAIT();
+    __shared__ float red[512];
+    const int g0 = (int)(blockIdx.x + blockIdx.y * gridDim.x) * spb, tid = threadIdx.x, half = p.rd / 2;
+    for (int e = tid; e < spb * p.rd; e += 256) {
+        const int s = e / p.rd, i = e - s * p.rd, g = g0 + s;
+        if (g >= p.nseg) continue;
+        const int row = g / p.per_row, j = g - row * p.per_row;
+        red[e] = x[p.x_off + row * p.x_row + j * p.x_seg + i];
+    }
+    __syncthreads();
+    for (int e = tid; e < spb * half; e += 256) {
+        const int s = e / half, i = e - s * half, g = g0 + s;
+        if (g >= p.nseg) continue;
+        const int row = g / p.per_row, j = g - row * p.per_row, yb = p.y_off + row * p.y_row + j * p.y_seg, cb = p.cs_off + row * p.cs_row;
+        const float *r = red + s * p.rd;
+        const float c = cs[cb + 2 * i], sn = cs[cb + 2 * i + 1];
+        const float a = p.style == 1 ? r[2 * i] : r[i], b = p.style == 1 ? r[2 * i + 1] : r[i + half];
+        y[yb + i] = CG_SUB(CG_MUL(a, c), CG_MUL(b, sn));
+        y[yb + i + half] = CG_ADD(CG_MUL(b, c), CG_MUL(a, sn));
+    }
+    if (copy_rest) {
+        const int rest = p.seg_len - p.rd;
+        for (int e = tid; e < spb * rest; e += 256) {
+            const int s = e / rest, i = p.rd + (e - s * rest), g = g0 + s;
+            if (g >= p.nseg) continue;
+            const int row = g / p.per_row, j = g - row * p.per_row;
+            y[p.y_off + row * p.y_row + j * p.y_seg + i] = x[p.x_off + row * p.x_row + j * p.x_seg + i];
+        }
+    }
+}
 __global__ void __launch_bounds__(256) ccg_mla_lnorm_k(const float *x, const float *prm, float *y, CcMlaRow p) {
+    COLI_PDL_WAIT();
     __shared__ float red[256];
     const int g = (int)(blockIdx.x + blockIdx.y * gridDim.x);
     if (g >= p.nseg) return;
@@ -375,6 +624,7 @@ __global__ void __launch_bounds__(256) ccg_mla_lnorm_k(const float *x, const flo
 /* chain_hgemv.comp on float rows: mode 0 a warp an output row (grid stride), mode 1 a block a
  * (head, row) with x's slice in shared memory and a thread a column */
 __global__ void __launch_bounds__(256) ccg_hgemv_rows_k(const float *x, const float *w, float *y, const float *g, CcHgemv p) {
+    COLI_PDL_WAIT();
     const int s = blockIdx.y, lane = threadIdx.x & 31, nsg = 8, total = p.H * p.n, stride = (int)gridDim.x * nsg;
     for (int og = (int)blockIdx.x * nsg + (int)(threadIdx.x >> 5); og < total; og += stride) {
         const int h = og / p.n, o = og - h * p.n;
@@ -390,7 +640,67 @@ __global__ void __launch_bounds__(256) ccg_hgemv_rows_k(const float *x, const fl
         }
     }
 }
+/* mode 0 for a prompt chunk's rows (COLI_CUDA_MLA_HGT, on): a block 8 rows by 32 outputs of a head, the head's
+ * rows of w and the rows of x in shared memory 256 columns at a time, a warp 4 rows by 8 outputs. Each output's
+ * lanes take ccg_hgemv_rows_k's columns in its order (lane, lane + 32, ...: 256 is a multiple of 32) into the
+ * same butterfly: the same bits, with w read once for 8 rows instead of once a row (a GLM-5.3 prompt chunk of
+ * 1024 rows read the 25 and 33 MB of k_b and v_b a thousand times a layer). */
+#define HGT_R 8
+#define HGT_O 32
+#define HGT_C 256
+__global__ void __launch_bounds__(256) ccg_hgemv_tile_k(const float *x, const float *w, float *y, const float *g, CcHgemv p) {
+    COLI_PDL_WAIT();
+    __shared__ float xs[HGT_R][HGT_C], ws[HGT_O][HGT_C];
+    const int h = blockIdx.z, s0 = (int)blockIdx.y * HGT_R, o0 = (int)blockIdx.x * HGT_O, tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    const int rg = (wp >> 2) * 4, og = (wp & 3) * 8;   /* the warp's 4 rows and 8 outputs */
+    const long xh = (long)p.x_off + (long)h * p.x_seg, wh = (long)p.w_off + ((long)h * p.hstride + p.hoff) * p.I;
+    float acc[4][8];
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        #pragma unroll
+        for (int o = 0; o < 8; o++) acc[r][o] = 0.f;
+    }
+    for (int c0 = 0; c0 < p.I; c0 += HGT_C) {
+        const int cn = p.I - c0 < HGT_C ? p.I - c0 : HGT_C;
+        for (int t = tid; t < HGT_R * HGT_C; t += 256) {
+            const int r = t / HGT_C, i = t - r * HGT_C, s = s0 + r;
+            xs[r][i] = s < p.S && i < cn ? x[xh + (long)s * p.x_row + c0 + i] : 0.f;
+        }
+        for (int t = tid; t < HGT_O * HGT_C; t += 256) {
+            const int o = t / HGT_C, i = t - o * HGT_C;
+            ws[o][i] = o0 + o < p.n && i < cn ? w[wh + (long)(o0 + o) * p.I + c0 + i] : 0.f;
+        }
+        __syncthreads();
+        for (int i = lane; i < cn; i += 32) {
+            float xv[4], wv[8];
+            #pragma unroll
+            for (int r = 0; r < 4; r++) xv[r] = xs[rg + r][i];
+            #pragma unroll
+            for (int o = 0; o < 8; o++) wv[o] = ws[og + o][i];
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                #pragma unroll
+                for (int o = 0; o < 8; o++) acc[r][o] += wv[o] * xv[r];
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        const int s = s0 + rg + r;
+        #pragma unroll
+        for (int o = 0; o < 8; o++) {
+            const int oo = o0 + og + o;
+            float tot = cg_warp_sum(acc[r][o]);
+            if (lane == 0 && s < p.S && oo < p.n) {
+                if (p.has_gate) tot *= 1.f / (1.f + expf(-g[p.g_off + s * p.g_row + h * p.n + oo]));
+                y[p.y_off + s * p.y_row + h * p.y_seg + oo] = tot;
+            }
+        }
+    }
+}
 __global__ void __launch_bounds__(256) ccg_hgemv_trans_k(const float *x, const float *w, float *y, CcHgemv p) {
+    COLI_PDL_WAIT();
     __shared__ float xs[1024];
     const int h = blockIdx.x, s = blockIdx.y, tid = threadIdx.x;
     const int xb = p.x_off + s * p.x_row + h * p.x_seg;
@@ -407,6 +717,7 @@ __global__ void __launch_bounds__(256) ccg_hgemv_trans_k(const float *x, const f
 
 /* ---- the k-pooled indexer (chain_dsa.comp modes 1, 2 and 4) ------------------------------- */
 __global__ void __launch_bounds__(256) ccg_dsa_pool_keys_k(const float *kc, const float *gt, const float *prm, float *pk, CcDsaPool p) {
+    COLI_PDL_WAIT();
     const int pp = p.p0 + (int)blockIdx.x, start = pp * p.pool;
     for (int d = threadIdx.x; d < p.ID; d += 256) {
         float mxv = -3.402823466e38f;
@@ -427,26 +738,36 @@ __global__ void __launch_bounds__(256) ccg_dsa_pool_keys_k(const float *kc, cons
 /* mode 4: a thread a (pool, head) for the head's dot, then a thread a pool joining the heads in
  * mode 2's order: the same bits as the selection's own scoring. The dots and the scores, as the
  * pooled keys, round sparse_index.h's steps in its order with nothing contracted into an FMA. */
+/* CC_DSA_PT tiles of P pools a block, the row's queries in shared memory once for them, each head's column d at d * IH
+ * + h (a warp, one pool's heads, on consecutive banks: as h * ID + d they shared one bank, 32 ways); each dot the same
+ * steps in the same order */
+#define CC_DSA_PT 8
 __global__ void __launch_bounds__(256) ccg_dsa_pool_scores_k(const float *iq, const float *hw, const float *pk, float *sc, CcDsaPick p) {
+    COLI_PDL_WAIT();
     __shared__ float qs[4096], ws[64], dh[256];
     const int s = blockIdx.y, tid = threadIdx.x;
-    const int P = 256 / p.IH > 0 ? 256 / p.IH : 1, nvis = (p.pos_base + s + 1) / p.pool, p0 = (int)blockIdx.x * P;
-    if (p0 >= nvis) return;
+    const int P = 256 / p.IH > 0 ? 256 / p.IH : 1, nvis = (p.pos_base + s + 1) / p.pool, pb0 = (int)blockIdx.x * P * CC_DSA_PT;
+    if (pb0 >= nvis) return;
     const int nq = p.IH * p.ID, qb = p.q_off + s * p.q_row;
-    for (int i = tid; i < nq; i += 256) qs[i] = iq[qb + i];
+    for (int i = tid; i < nq; i += 256) { const int hh = i / p.ID, d = i - hh * p.ID; qs[d * p.IH + hh] = iq[qb + i]; }
     for (int h = tid; h < p.IH; h += 256) ws[h] = hw[p.w_off + s * p.w_row + h] / p.wdiv;
     __syncthreads();
-    const int j = tid / p.IH, h = tid - j * p.IH, pp = p0 + j;
-    if (j < P && pp < nvis) {
-        float dot = 0.f;
-        for (int d = 0; d < p.ID; d++) dot = CG_ADD(dot, CG_MUL(qs[h * p.ID + d], pk[p.pk_off + pp * p.ID + d]));
-        dh[tid] = dot;
-    }
-    __syncthreads();
-    if (tid < P && p0 + tid < nvis) {
-        float score = 0.f;
-        for (int gg = 0; gg < p.IH; gg++) { const float dot = dh[tid * p.IH + gg]; if (dot > 0.f) score = CG_ADD(score, CG_MUL(CG_MUL(ws[gg], dot), p.scale)); }
-        sc[s * p.sc_row + p0 + tid] = score;
+    const int j = tid / p.IH, h = tid - j * p.IH;
+    for (int t = 0; t < CC_DSA_PT; t++) {
+        const int p0 = pb0 + t * P, pp = p0 + j;
+        if (p0 >= nvis) break;   /* the same for the whole block */
+        if (j < P && pp < nvis) {
+            float dot = 0.f;
+            for (int d = 0; d < p.ID; d++) dot = CG_ADD(dot, CG_MUL(qs[d * p.IH + h], pk[p.pk_off + pp * p.ID + d]));
+            dh[tid] = dot;
+        }
+        __syncthreads();
+        if (tid < P && p0 + tid < nvis) {
+            float score = 0.f;
+            for (int gg = 0; gg < p.IH; gg++) { const float dot = dh[tid * p.IH + gg]; if (dot > 0.f) score = CG_ADD(score, CG_MUL(CG_MUL(ws[gg], dot), p.scale)); }
+            sc[s * p.sc_row + p0 + tid] = score;
+        }
+        __syncthreads();
     }
 }
 __device__ float cg_pool_score(const float *qs, const float *ws, const float *pk, int pp, const CcDsaPick &p) {
@@ -462,6 +783,7 @@ __device__ float cg_pool_score(const float *qs, const float *ws, const float *pk
  * equal to it in pool order, ranked by score and then the lower pool */
 __global__ void __launch_bounds__(256) ccg_dsa_pool_select_k(const float *iq, const float *hw, const float *pk, float *sc, int *sel,
                                                              CcDsaPick p, int scored) {
+    COLI_PDL_WAIT();
     __shared__ float qs[4096], ws[64];
     __shared__ unsigned cnt[256], pkey[1024];
     __shared__ int plist[1024];
@@ -519,16 +841,63 @@ static int cc_mla_core(CcBuf *qabs, CcBuf *qr, CcBuf *lat, CcBuf *rope, CcBuf *s
         (p->R > 0 && (!rope || !qr)) || p->pos_base < 0 || p->kv_start < 0 || p->kv_start > p->pos_base || p->S > 65535) return 0;
     CcMlaCore b = *p;
     if (!sel) b.sel_row = 0;
-    coli_launch(ccg_mla_core_k, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(qabs), p->R > 0 ? fp(qr) : fp(qabs),
-                fp(lat), p->R > 0 ? fp(rope) : fp(lat), b.sel_row > 0 ? (const int *)fp(sel) : (const int *)nullptr, fpw(clat), b);
+    const char *hge = getenv("COLI_CUDA_MLA_HG");   /* each call: the test runs both kernels */
+    const int hg_on = !(hge && *hge == '0');
+    /* a prompt chunk's rows' heads in groups (ccg_mla_core_hg_k): 16 or 8 of them where H divides and their queries
+     * fit; fewer than 16 rows (a decode step, a verify) keep a block a head, which spreads them over the device */
+    const size_t s16 = (size_t)(16 * (p->K + p->R) + 2 * 16 * 64) * sizeof(float), s8 = (size_t)(8 * (p->K + p->R) + 2 * 8 * 64) * sizeof(float);
+    const int want8 = hge && atoi(hge) == 8;   /* COLI_CUDA_MLA_HG=8: groups of 8 */
+    const int HG = !hg_on || p->S < 16 ? 0 : !want8 && p->H % 16 == 0 && s16 <= 48 * 1024 ? 16 : p->H % 8 == 0 && s8 <= 48 * 1024 ? 8 : 0;
+    /* a warp scores four positions at once (COLI_CUDA_MLA_PQ, 4; 1: one): bench_glm_attn, a GLM-5.3 chunk of 1024 rows at
+     * positions 8192 on with 2048 selected, 16 heads a block 68.2 ms with one, 55.1 with four (8 heads 78.5 and 65.4) */
+    const char *pqe = getenv("COLI_CUDA_MLA_PQ");
+    const int PQ = pqe && atoi(pqe) == 1 ? 1 : pqe && atoi(pqe) == 8 ? 8 : pqe && atoi(pqe) == 2 ? 2 : 4;
+    const bool V2 = p->K == 512 && (p->R & 3) == 0 && !(p->lat_off & 1) && !(p->lat_row & 1);
+    const float *q2 = p->R > 0 ? fp(qr) : fp(qabs), *r2 = p->R > 0 ? fp(rope) : fp(lat);
+    const int *sl = b.sel_row > 0 ? (const int *)fp(sel) : (const int *)nullptr;
+    /* the caches in float16 (mla_lat16): offsets and rows in halves, two a word */
+    if (g_cc_mla16 && ((p->K | p->R | p->lat_off | p->lat_row | p->rope_off | p->rope_row) & 1)) return 0;
+    const __half *lh = (const __half *)fp(lat), *rh = p->R > 0 ? (const __half *)fp(rope) : lh;
+#define CG_MLA_HG(HG_, PQ_, V2_, SM_) do { \
+        if (g_cc_mla16) coli_launch(ccg_mla_core_hg_k<HG_, PQ_, V2_, __half>, dim3((unsigned)(p->H / HG_), (unsigned)p->S), 256, SM_, \
+                                    c->stream, fp(qabs), q2, lh, rh, sl, fpw(clat), b); \
+        else coli_launch(ccg_mla_core_hg_k<HG_, PQ_, V2_, float>, dim3((unsigned)(p->H / HG_), (unsigned)p->S), 256, SM_, \
+                         c->stream, fp(qabs), q2, fp(lat), r2, sl, fpw(clat), b); } while (0)
+    if (HG == 16 && V2) {
+        if (PQ == 4) CG_MLA_HG(16, 4, true, s16); else if (PQ == 8) CG_MLA_HG(16, 8, true, s16);
+        else if (PQ == 2) CG_MLA_HG(16, 2, true, s16); else CG_MLA_HG(16, 1, true, s16);
+    } else if (HG == 8 && V2) {
+        if (PQ == 4) CG_MLA_HG(8, 4, true, s8); else if (PQ == 8) CG_MLA_HG(8, 8, true, s8);
+        else if (PQ == 2) CG_MLA_HG(8, 2, true, s8); else CG_MLA_HG(8, 1, true, s8);
+    }
+    else if (HG == 16) CG_MLA_HG(16, 1, false, s16);
+    else if (HG == 8) CG_MLA_HG(8, 1, false, s8);
+#undef CG_MLA_HG
+    else if (g_cc_mla16) coli_launch(ccg_mla_core_k<__half>, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(qabs), q2, lh, rh, sl, fpw(clat), b);
+    else coli_launch(ccg_mla_core_k<float>, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(qabs), q2, fp(lat), r2, sl, fpw(clat), b);
     return launched(c, "mla core");
+}
+/* mla_lat16: the latent and rope caches mla_core reads in float16 for the calls after; returns the one before
+ * (on < 0: asks) */
+static int cc_mla_lat16_set(int on) {
+    const int was = g_cc_mla16;
+    if (on >= 0) g_cc_mla16 = on != 0;
+    return was;
 }
 static int cc_mla_rope(CcBuf *x, CcBuf *cs, CcBuf *y, const CcMlaRow *p) {
     CcCtx *c = live();
     if (!c || !p || !x || !cs || !y || p->nseg < 0 || p->rd < 2 || p->rd > 256 || (p->rd & 1) || p->rd > p->seg_len || p->per_row < 1) return 0;
     if (p->nseg == 0) return 1;
-    dim3 g; cg_grid(p->nseg, &g);
-    coli_launch(ccg_mla_rope_k, g, 256, 0, c->stream, (const float *)fp(x), fp(cs), fpw(y), *p, x != y);
+    /* several segments a block (ccg_mla_rope_pk), the same bits; one a block where a segment's rotation fills it */
+    const int spb = p->rd <= 128 ? 512 / p->rd < 8 ? 512 / p->rd : 8 : 1;
+    dim3 g;
+    if (spb > 1) {
+        cg_grid((p->nseg + spb - 1) / spb, &g);
+        coli_launch(ccg_mla_rope_pk, g, 256, 0, c->stream, (const float *)fp(x), fp(cs), fpw(y), *p, x != y, spb);
+    } else {
+        cg_grid(p->nseg, &g);
+        coli_launch(ccg_mla_rope_k, g, 256, 0, c->stream, (const float *)fp(x), fp(cs), fpw(y), *p, x != y);
+    }
     return launched(c, "mla rope");
 }
 static int cc_mla_lnorm(CcBuf *x, CcBuf *prm, CcBuf *y, const CcMlaRow *p) {
@@ -543,7 +912,11 @@ static int cc_mla_hgemv(CcBuf *w, CcBuf *x, CcBuf *y, CcBuf *gate, const CcHgemv
     CcCtx *c = live();
     if (!c || !p || !w || !x || !y || p->S < 1 || p->S > 65535 || p->H < 1 || p->H > 65535 || p->n < 1 || p->I < 1 ||
         (p->trans && p->n > 1024) || (p->has_gate && !gate && !p->trans)) return 0;
+    const char *te = getenv("COLI_CUDA_MLA_HGT");   /* each call: the test runs both kernels */
     if (p->trans) coli_launch(ccg_hgemv_trans_k, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(x), fp(w), fpw(y), *p);
+    else if (p->S >= HGT_R && !(te && *te == '0'))   /* a prompt chunk's rows: w read once for 8 of them */
+        coli_launch(ccg_hgemv_tile_k, dim3((unsigned)((p->n + HGT_O - 1) / HGT_O), (unsigned)((p->S + HGT_R - 1) / HGT_R), (unsigned)p->H), 256, 0,
+                    c->stream, fp(x), fp(w), fpw(y), p->has_gate ? fp(gate) : fp(x), *p);
     else {
         long rows = (long)p->H * p->n, wg = (rows + 7) / 8;
         if (wg > 4096) wg = 4096;
@@ -569,7 +942,7 @@ static int cc_dsa_pool_select(CcBuf *iq, CcBuf *hw, CcBuf *pk, CcBuf *sc, CcBuf 
     const int np = (p->pos_base + p->S) / p->pool;
     int scored = 0;
     if (np >= CC_DSA_GRID) {
-        const int P = 256 / p->IH > 0 ? 256 / p->IH : 1;
+        const int P = (256 / p->IH > 0 ? 256 / p->IH : 1) * CC_DSA_PT;
         coli_launch(ccg_dsa_pool_scores_k, dim3((unsigned)((np + P - 1) / P), (unsigned)p->S), 256, 0, c->stream, fp(iq), fp(hw), fp(pk),
                     fpw(sc), *p);
         if (!launched(c, "dsa pool scores")) return 0;
@@ -585,6 +958,7 @@ static int cc_dsa_pool_select(CcBuf *iq, CcBuf *hw, CcBuf *pk, CcBuf *sc, CcBuf 
  * the head's weight summed over the heads in order, the sum scaled by 1/sqrt(IH). A thread a
  * (position, head) for the dots, then a thread a position joining the heads. */
 __global__ void __launch_bounds__(256) ccg_dsa_scores_k(const float *iq, const float *hw, const float *kc, float *sc, CcDsaSel p) {
+    COLI_PDL_WAIT();
     __shared__ float qs[4096], ws[64], dh[256];
     const int s = blockIdx.y, tid = threadIdx.x, P = 256 / p.IH > 0 ? 256 / p.IH : 1;
     const int nk = p.pos_base + s + 1, t0 = (int)blockIdx.x * P;
@@ -610,6 +984,7 @@ __global__ void __launch_bounds__(256) ccg_dsa_scores_k(const float *iq, const f
  * equal to it, each in position order, as colibri.c's partial select and its two scans leave
  * them; a row whose context is not past topk (and no force) reads every position (-1) */
 __global__ void __launch_bounds__(256) ccg_dsa_select_k(const float *sc, int *sel, CcDsaSel p) {
+    COLI_PDL_WAIT();
     __shared__ unsigned cnt[256];
     const int s = blockIdx.x, tid = threadIdx.x, nk = p.pos_base + s + 1;
     const int lb = s * p.sel_row, sb = s * p.sc_row;
@@ -659,6 +1034,7 @@ __device__ __forceinline__ float cg_f16(unsigned h) {
     return s ? -v : v;
 }
 __global__ void __launch_bounds__(256) ccg_hgemv_q8_k(const float *x, const unsigned char *w, float *y, CcHgemv p) {
+    COLI_PDL_WAIT();
     const int s = blockIdx.y, lane = threadIdx.x & 31, nsg = 8, total = p.H * p.n, stride = (int)gridDim.x * nsg;
     const long rb = (long)(p.I / 32) * 34;
     for (int og = (int)blockIdx.x * nsg + (int)(threadIdx.x >> 5); og < total; og += stride) {

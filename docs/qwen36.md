@@ -524,6 +524,25 @@ needs `ROUTE_J<2` to show any swap at all. A/B it the way the GLM doc does:
 same prompt and seed, tok/s and hit rate against agreement and KL, and treat
 `PPL=1` on a teacher-forced reference as the quality bar.
 
+## Teacher forcing (`TF=1`)
+
+The greedy oracle (`SNAP=... ./qwen36 8 8 ref.json`) compares the tokens the
+engine generates after the prompt. `TF=1` on the same reference compares every
+position instead: the reference's `full_ids` go through the model as a prompt,
+256 rows at a time, every row's logits are read out, and the argmax at position
+`s` is checked against `tf_pred[s]`, the torch model's argmax over one forward
+of the whole sequence (`tools/make_qwen36_tiny.py --emit-ref` and
+`tools/make_qwen36_oracle.py` write it). The prompt's own positions are in the
+comparison, which the greedy run never looks at: this is the prefill path
+checked apart from the decode. A mismatch is named on stderr and exits 1,
+`ORACLE_TF_MAX_MISMATCHES=<n>` allows that many, `DEBUG_LOGITS=1` prints a
+mismatched position's top five logits and its top1-top2 gap (a near tie shows
+as the small gap it is), and `DUMP=<file>` takes one row a position. The CI
+gate on the generated fixture is `make -C c qwen36-tf-check`:
+
+    COLI_DENSE_I8=0 SNAP=qwen36_tiny_v128_c TF=1 ./qwen36 8 8 qwen36_tiny_v128/ref_full.json
+    TEACHER-FORCING: 21/21 positions match the reference | 338.0 pos/s
+
 ## Which container?
 
 The gs64 container carries one scale per 64-weight group instead of one per
@@ -664,6 +683,51 @@ head's heads a block in the decode); the same card, prompts of 1000, 4000 and
 | UD-Q4_K_XL, before | 556 / 290 / 160 tok/s | 19.2 / 12.1 tok/s |
 | UD-Q4_K_XL, now | 762 / 804 / 810 tok/s | 21.0 / 19.8 tok/s |
 
+#### The fastest defaults: the MTP head, a long context, a smaller card
+
+unsloth's UD-Q4_K_XL carries the checkpoint's MTP head as one more layer, and its other files take the
+v3.1 head beside them (`MTP/mtp-Qwen3.8-27B-Q4_0.gguf`, linked by `coli import` or `coli setup`). With
+`Q36_MTP` unset the head drafts by itself, three drafts a verify, wherever its drafts run on the device
+or the decode is the CPU's (`[mtp] the checkpoint's MTP head drafts`); `Q36_MTP=0` keeps it off. Beside
+the Vulkan chain the head runs on the device too, as on CUDA, when its matrices and the chain's KV cache
+whole fit there; else it stays off (on the CPU it would slow a Vulkan decode).
+
+The CUDA chain's reserve for its KV mirrors counted them as floats where they are float16: at the
+default 64K context it kept 8.6 GB from the trunk where 4.3 were needed, the trunk lost 21 matrices to
+the CPU on a 24 GB card, and the chain stayed off (`the shared expert's gate of layer 56 is not on a
+device`).
+
+Three short answers (a fact, a Python function, Italian prose) and a 1209-token prompt, greedy, through
+`coli serve`'s engine at the default 64K context:
+
+| UD-Q4_K_XL | before (tok/s) | now (tok/s) | prompt, now |
+|---|---|---|---|
+| RTX PRO 4000 (24 GB), CUDA | 8.6-9.5 | 39.4-57.5 (no drafts 17.6-24.7) | 835 tok/s (22 before) |
+| the same card, Vulkan | 13.6-15.9 | 18.5-26.9 | 471 tok/s |
+| Ryzen 7 PRO 8700GE, CPU | 3.3-4.0 | 5.3-7.8 | 29 tok/s |
+
+On CUDA and the CPU the texts are those without drafts. On Vulkan a verify's rows take the chain's
+batched kernels, whose sums can round a near tie the other way: here the Italian answer of the 24 GB
+run matched CUDA's with drafts and not Vulkan's own without them. More drafts help code and cost the rest (five: 70.9 tok/s for the
+function, 24.4 for the prompt's answer, against 57.5 and 48.3 with three); the gate's own depth
+(`Q36_MTP_DRAFTS=auto`) measured slower than three on every answer.
+
+On a smaller card the file decides. UD-Q4_K_XL (17.7 GB) does not fit 12 GB: the Vulkan chain keeps 48
+of 64 layers on the device and runs the rest on the CPU (3.9-4.2 tok/s; 3.3 at 8 GB), and the CUDA chain
+does not start (6 tok/s on the per-matrix path). UD-IQ2_XXS (7.2 GB) fits whole:
+
+| UD-IQ2_XXS | decode |
+|---|---|
+| CUDA, 24 GB or a 10 GB budget (`--vram 10`), its MTP head | 46.4-71.9 tok/s |
+| Vulkan, 8 or 12 GB (`COLI_VK_DEVICE_CAP_MB`), no head: at 64K it would not leave the KV cache room (`[mtp] the checkpoint's MTP head stays off`) | 15.8-18.6 tok/s |
+| Vulkan, 16 GB, its MTP head | 18.6-25.9 tok/s |
+| Ryzen 7 PRO 8700GE, CPU, its MTP head | 7.3-10.3 tok/s |
+
+`coli setup` offers both files (`qwen38-27b`, `qwen38-27b-iq2`) and picks by the machine.
+
+A DFlash2 drafter (`COLI_DFLASH`) whose rows the card refuses now gives its memory back: kept, it left
+the chain's prompt chunks so little room that a 1209-token prompt took 67 s instead of 1.5.
+
 #### Images
 
 Qwen3.8-27B reads images. Its vision tower is the ViT of the whole family
@@ -754,6 +818,37 @@ cache.
 
 ![Qwen3-Coder-30B-A3B in coli web](media/qwen3-coder-web.png)
 
+#### unsloth's GGUFs (the setup's `qwen3-coder`)
+
+`coli setup --model qwen3-coder` downloads
+[`unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF`](https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF)'s
+UD-Q4_K_XL (17.7 GB) and `qwen3-coder-q3` its UD-Q3_K_XL (13.8 GB), read in place (`arch qwen3moe`); the
+int4 container above stays installable as `qwen3-coder-30b`. Served through `coli serve` with the 64K default
+context, four answers of 256 tokens and a 2624-token document (its prompt tokens over the time to the first
+token), machine D (RTX PRO 4000, 24 GB) and A (Ryzen 7 PRO 8700GE, 16 threads, the CPU; 128-token answers):
+
+| file | backend | decode | prompt |
+|---|---|---|---|
+| UD-Q4_K_XL | CUDA | 123.9-124.8 tok/s | 2923 tok/s |
+| UD-Q4_K_XL | Vulkan | 107.5-109.0 tok/s | 2378 tok/s |
+| UD-Q4_K_XL | CPU (A) | 26.1-27.5 tok/s warm | 67 tok/s |
+| UD-Q3_K_XL | CPU (A) | 28.9-30.4 tok/s warm | 67 tok/s |
+| int4 gs64 container | CPU (A) | 23.7-24.7 tok/s warm | 75 tok/s |
+
+On Vulkan every one of the 6144 experts stays on the card: the KV mirror is planned for the positions the card
+holds beside them (58368 of the 65536), and grows past them only when a conversation gets there. Before, the
+mirror took the whole context's 5.25 GiB from the expert tier at the first request, 1986 experts went to the
+CPU, and the same server decoded at 27-48 tok/s with the document's prompt at 539 tok/s
+([vulkan.md](vulkan.md#the-kv-mirror-beside-every-expert)).
+
+With CUDA the tier does it: where every expert fits with less of the room it keeps for the chain's KV mirrors
+(the whole context's), it gives the experts what they lack (0.21 GB here) and the chain plans its mirrors for
+the positions the rest holds beside a 4096-row prompt chunk (62464), growing past them an eighth at a time by
+taking experts back (`qt_mirror_room`, `q36cc_plan_cap`). Qwen3.6-35B-A3B UD-Q4_K_M at its 128K default on the
+same card: 67584 positions planned, every one of its 10240 experts on the card, 105.3-109.2 tok/s and a
+2670-token prompt at 4041 tok/s, against 96.1-98.3 and 335 with the whole context's room kept, the same text as
+`--ctx 16384`.
+
 ### Flint
 
 [RecursiveSI/flint](https://huggingface.co/RecursiveSI/flint) (Apache-2.0) is
@@ -817,6 +912,14 @@ unset a CUDA build hands such a file to the Vulkan chain on the same card
 ([gguf.md](gguf.md)); the CUDA column is its run with `COLI_VULKAN=0`, all on
 the CPU. UD-IQ3_XXS costs as much quality as UD-Q2_K_XL for one more GB:
 UD-Q3_K_XL is the smallest file that keeps most of it.
+
+At the default 64K context the CUDA tier used to keep 1.9 GB for the full-attention layers' KV
+mirrors as floats, which the chain holds as float16 ([the dense 27B](#the-fastest-defaults-the-mtp-head-a-long-context-a-smaller-card)):
+with it counted at its size UD-Q4_K_XL's experts get 18.2 GB of the card instead of 16.4, 10143 of
+12544 experts there instead of 9137. Through `coli serve`'s engine, the expert cache the engine sizes
+(every expert in RAM on 62 GB), three short answers and an 1135-token prompt at 64K: 87.6-90.6 tok/s
+with CUDA (the prompt at 1905 tok/s), 69.4-82.3 with Vulkan, 9.9-18.8 on a Ryzen 7 PRO 8700GE's CPU.
+`coli setup` offers UD-Q4_K_XL and UD-Q3_K_XL (`flint`, `flint-q3`).
 
 ### Muse Spark Open
 

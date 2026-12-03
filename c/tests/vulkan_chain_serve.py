@@ -134,8 +134,10 @@ def session(engine, snap, extra, chain):
 def pairs(p, err, turns, nslots):
     """CHAIN_SERVE_PAIRS=1: the turns go nslots at a time, one a slot, written together, so
     the engine prefills them one after the other and decodes their rows in the same steps
-    (several conversations in one forward). The frames come in the engine's order, which
-    the CPU's session and the chain's share."""
+    (several conversations in one forward). The frames come in the engine's order; with
+    fewer places than slots on the chain a request waits for one (COLI_VK_CHAIN_MUX), so
+    the requests' frames interleave otherwise than the CPU's: main compares each request's
+    own frames, in order."""
     turns = [t for t in turns if t is not None]
     out = []
     for k in range(0, len(turns), nslots):
@@ -144,7 +146,10 @@ def pairs(p, err, turns, nslots):
         for j, (prompt, max_tok, ext) in enumerate(group):
             if j == 0 and LONG and (k == 0 or not LONG_ONCE):   # a conversation past the places' first mirrors (they grow)
                 prompt = bytes(97 + (t * 7) % 26 for t in range(LONG)) + prompt
-            hdr = f"SUBMIT r{k + j} {j} {len(prompt)} {max_tok + 8 * j} 0 1" + (f" {ext}" if ext else "") + "\n"
+            dialect = os.environ.get("CHAIN_SERVE_DIALECT", "")   # as session's: numeric ids for glm53 and colibri
+            rid = f"{k + j + 1}" if dialect in ("numeric", "colibri") else f"r{k + j}"
+            hdr = (f"SUBMIT {rid} {j} {len(prompt)} {max_tok + 8 * j} 0 1" + (" 0" if dialect == "colibri" else "") +
+                   (f" {ext}" if ext else "") + "\n")
             wire += hdr.encode() + prompt + b"\n"
         p.stdin.write(wire)
         p.stdin.flush()
@@ -214,6 +219,10 @@ def main():
     expect = os.environ.get("CHAIN_SERVE_EXPECT")
     if expect and not re.search(expect, err):
         sys.exit(f"FAIL: the chain session's stderr has no {expect!r}\n" + err[-3000:])
+    if os.environ.get("CHAIN_SERVE_PAIRS") == "1":   # each request's frames in order, the requests in id order
+        def by_id(frames):
+            return [f for rid in sorted({f.split(b" ")[1] for f in frames}) for f in frames if f.split(b" ")[1] == rid]
+        cpu, dev = by_id(cpu), by_id(dev)
     if len(cpu) != len(dev) or not all(close(a, b) for a, b in zip(cpu, dev)):
         for a, b in zip(cpu, dev):
             if not close(a, b):

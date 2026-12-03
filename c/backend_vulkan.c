@@ -125,6 +125,11 @@ static int vk_integrated(VkPhysicalDevice phys) {
 #define PC_MAX_BYTES ((size_t)1 << 30)
 static struct { VkDevice dev; VkPipelineCache pc; int dirty, had; char path[1024]; } g_pc[PC_MAXDEV];
 static pthread_mutex_t g_pc_mx = PTHREAD_MUTEX_INITIALIZER;
+/* what the driver's last vkGetPipelineCacheData calls gave: the size (-1 before one, -2 when the size query
+ * failed) and the first result that was not VK_SUCCESS. Lavapipe of Mesa 26.2 left no file where 26.0 wrote
+ * one; tests/test_vk_pcache.c reads these to tell the driver's refusal from ours */
+static long g_pc_last_bytes = -1;
+static int g_pc_last_result = 0;
 static int pc_mkdir(const char *p) {
 #ifdef _WIN32
     return CreateDirectoryA(p, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
@@ -158,9 +163,16 @@ static void pc_save(int i) {
     pthread_mutex_lock(&g_pc_mx);
     size_t n = 0;
     void *data = NULL;
-    if (g_pc[i].pc && g_pc[i].path[0] && vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, NULL) == VK_SUCCESS &&
-        n >= 32 && n <= PC_MAX_BYTES && (data = malloc(n)) &&
-        vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, data) == VK_SUCCESS) {
+    VkResult r1 = VK_SUCCESS, r2 = VK_SUCCESS;
+    int asked = g_pc[i].pc && g_pc[i].path[0], wrote = 0;
+    if (asked) r1 = vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, NULL);
+    int got = asked && r1 == VK_SUCCESS;
+    size_t sized = n;   /* the size query's answer; the data call sets n to the bytes it gave */
+    /* the data call is checked for a header again: Lavapipe of Mesa 26.2 answers the size query with one and
+     * then gives fewer bytes with VK_SUCCESS, a file the next start would refuse anyway */
+    if (got && n >= 32 && n <= PC_MAX_BYTES && (data = malloc(n)) &&
+        (r2 = vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, data)) == VK_SUCCESS && n >= 32) {
+        wrote = 1;
         char tmp[1100];
 #ifdef _WIN32
         snprintf(tmp, sizeof tmp, "%s.%lu.tmp", g_pc[i].path, (unsigned long)GetCurrentProcessId());
@@ -177,6 +189,14 @@ static void pc_save(int i) {
 #endif
         if (!ok) { remove(tmp); fprintf(stderr, "[VK] pipeline cache: cannot write %s\n", g_pc[i].path); }
         else g_pc[i].dirty = 0;
+    }
+    if (asked) {
+        static int told;
+        g_pc_last_bytes = got ? (long)n : -2;
+        g_pc_last_result = r1 != VK_SUCCESS ? (int)r1 : (int)r2;
+        if (!wrote && !told++)
+            fprintf(stderr, "[VK] pipeline cache: the driver gave no cache data to keep (%zu bytes asked, %ld given, results %d "
+                    "and %d): no file\n", got ? sized : (size_t)0, g_pc_last_bytes, (int)r1, (int)r2);
     }
     free(data);
     pthread_mutex_unlock(&g_pc_mx);
@@ -297,6 +317,8 @@ static struct {
     uint64_t cap[2], used[2], peak[2];
     uint64_t win[2];               /* the cap is the mapped window (vk_mem_window), not COLI_VK_DEVICE_CAP_MB */
     unsigned long long refused[2];
+    uint64_t short_b[2];           /* COLI_VK_DEVICE_SHORT_MB (tests, with the cap): allocations refused that many bytes before
+                                    * the cap the budget reports, as a driver whose budget shows memory it does not give (#3170) */
     VkMemRec *rec; size_t nrec, crec;
 } g_mem = {.mx = PTHREAD_MUTEX_INITIALIZER};
 static uint64_t vk_mem_key(VkDeviceMemory m) { uint64_t k = 0; memcpy(&k, &m, sizeof m); return k; }
@@ -323,7 +345,7 @@ static VkResult vk_mem_alloc(VkDevice d, const VkMemoryAllocateInfo *ai, const V
     uint64_t n = ai->allocationSize;
     if (counted) {
         pthread_mutex_lock(&g_mem.mx);
-        if (g_mem.cap[k] && g_mem.used[k] + n > g_mem.cap[k]) {
+        if (g_mem.cap[k] && g_mem.used[k] + n + g_mem.short_b[k] > g_mem.cap[k]) {
             g_mem.refused[k]++;
             pthread_mutex_unlock(&g_mem.mx);
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -385,12 +407,16 @@ static void vk_mem_device(int k, VkPhysicalDevice phys, VkDevice d, uint32_t tak
     g_mem.dev[k] = d; g_mem.device_types[k] = mask;
     memcpy(g_mem.retry_type[k], retry, sizeof retry);
     g_mem.cap[k] = mb > 0 ? (uint64_t)(mb * 1048576.0) : 0;
+    {   const char *sh = getenv("COLI_VK_DEVICE_SHORT_MB");
+        const double smb = sh && *sh && g_mem.cap[k] ? atof(sh) : 0.0;
+        g_mem.short_b[k] = smb > 0 ? (uint64_t)(smb * 1048576.0) : 0; }
     g_mem.win[k] = 0;
     g_mem.used[k] = g_mem.peak[k] = 0; g_mem.refused[k] = 0;
     pthread_mutex_unlock(&g_mem.mx);
     if (g_mem.cap[k])
-        fprintf(stderr, "[VK] COLI_VK_DEVICE_CAP_MB=%s: %s takes at most %.3f MiB of device memory\n",
-                e, k ? "the second device" : "the device", (double)g_mem.cap[k] / 1048576.0);
+        fprintf(stderr, "[VK] COLI_VK_DEVICE_CAP_MB=%s: %s takes at most %.3f MiB of device memory%s\n",
+                e, k ? "the second device" : "the device", (double)g_mem.cap[k] / 1048576.0,
+                g_mem.short_b[k] ? " (COLI_VK_DEVICE_SHORT_MB: its allocations refused that much sooner)" : "");
 }
 /* A discrete device left on the mapped path (COLI_VK_STAGED=0, or no staging buffer) whose
  * host-visible device-local heap, `memtype`'s, is under a quarter of its device memory (no
@@ -1059,13 +1085,14 @@ static void vk_window_decide(VkUp *u, VkPhysicalDevice phys, uint32_t memtype, i
         }
         for (int i = 0; i < got; i++) vkFreeMemory(u->dev, blk[i], NULL);
 #ifdef VK_EXT_memory_budget
-        /* Trunk first: the blocks are back, but a driver that reports the budget of the freed
-         * blocks only after a while would hand the tier that sizes itself next the hole they
-         * left (0 of 4.6 GiB free on a RADV 6900 XT, once). Wait, bounded, for the heap's free
+        /* The blocks are back, but a driver that reports the budget of the freed blocks only
+         * after a while would hand the tier that sizes itself next the hole they left (trunk
+         * first: 0 of 4.6 GiB free on a RADV 6900 XT, once). Wait, bounded, for the heap's free
          * to come back to what it was before the loop asked — at most 3 s, then the tier takes
-         * what the driver says. The ask that runs at the start (not trunk first) needs none of
-         * this: seconds of loading sit between it and the first reader. */
-        if (trunk_first && has_budget && got > 0)
+         * what the driver says. The ask at the start needs it too: an engine that reads a GGUF
+         * in place can size its tier within a second of it (Inkling-2-Mini UD-Q3_K_XL on a RADV
+         * RX 9060 XT: a budget of 0, every expert on the CPU, on two starts of four). */
+        if (has_budget && got > 0)
             for (int i = 0; i < 150 && vk_heap_free_now(phys, &bud0, &mp20, hi) + ((VkDeviceSize)64 << 20) < free0; i++) {
 #ifdef _WIN32
                 Sleep(20);
@@ -1258,8 +1285,10 @@ static void vk_window_up_decided(void) {
                 (unsigned long long)(hv_dl >> 20), (unsigned long long)(dl_max >> 20));
 }
 
-static int alloc_buf_mt(size_t bytes, VkBuffer *buf, VkDeviceMemory *mem, void **ptr, uint32_t memtype,
-                        VkBufferUsageFlags usage) {
+/* quiet: a refused allocation (out of memory) says nothing, for a caller with a way back that says it once. The
+ * buffer of a refused allocation is destroyed (it was left behind: one VkBuffer a failed step, 484 on a prompt). */
+static int alloc_buf_mt_q(size_t bytes, VkBuffer *buf, VkDeviceMemory *mem, void **ptr, uint32_t memtype,
+                          VkBufferUsageFlags usage, int quiet) {
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = bytes, .usage = usage,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
@@ -1275,10 +1304,20 @@ static int alloc_buf_mt(size_t bytes, VkBuffer *buf, VkDeviceMemory *mem, void *
         .priority = G.prio};
     if (G.has_prio) ai.pNext = &pri;
 #endif
-    VKCHECK(vkAllocateMemory(G.dev, &ai, NULL, mem), "vkAllocateMemory");
+    const VkResult ar = vkAllocateMemory(G.dev, &ai, NULL, mem);
+    if (ar != VK_SUCCESS) {
+        if (!quiet || (ar != VK_ERROR_OUT_OF_DEVICE_MEMORY && ar != VK_ERROR_OUT_OF_HOST_MEMORY))
+            fprintf(stderr, "[VK] vkAllocateMemory failed: %d\n", ar);
+        vkDestroyBuffer(G.dev, *buf, NULL); *buf = VK_NULL_HANDLE; *mem = VK_NULL_HANDLE;
+        return 0;
+    }
     VKCHECK(vkBindBufferMemory(G.dev, *buf, *mem, 0), "vkBindBufferMemory");
     if (ptr) VKCHECK(vkMapMemory(G.dev, *mem, 0, bytes, 0, ptr), "vkMapMemory");
     return 1;
+}
+static int alloc_buf_mt(size_t bytes, VkBuffer *buf, VkDeviceMemory *mem, void **ptr, uint32_t memtype,
+                        VkBufferUsageFlags usage) {
+    return alloc_buf_mt_q(bytes, buf, mem, ptr, memtype, usage, 0);
 }
 static int alloc_hostvis_mt(size_t bytes, VkBuffer *buf, VkDeviceMemory *mem, void **ptr, uint32_t memtype) {
     return alloc_buf_mt(bytes, buf, mem, ptr, memtype, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -1286,7 +1325,6 @@ static int alloc_hostvis_mt(size_t bytes, VkBuffer *buf, VkDeviceMemory *mem, vo
 /* Priority class of subsequent allocations (VK_EXT_memory_priority; no-op without it).
  * Scratches/KV force 1.0 internally; weight uploads take whatever is current — the
  * engine sets 0.4 around the bulk expert-tier fill, dense stays at the 0.75 default. */
-void coli_vk_alloc_priority(float p) { G.prio = p < 0 ? 0 : p > 1 ? 1 : p; }
 
 #ifdef VK_EXT_memory_budget
 /* Usage and budget of the device memory in GB (vk_device_memory_budget). */
@@ -2454,9 +2492,10 @@ static int pool_suballoc(VkWPool *P, size_t bytes, VkBuffer *buf, void **ptr, Vk
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = bytes ? bytes : 4, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
-    if (pool_staged(P)) { bi.usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT; up_sharing(&g_up[P->dev], &bi); }
-    /* the host pool's: the source of a copy to the device (coli_vk_tensor_copy), on the uploader's queue */
-    else if (P->host) { bi.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT; up_sharing(&g_up[P->dev], &bi); }
+    /* a staged pool's: filled by the uploader, and the source of a partial host pool's way down (coli_vk_tensor_copy) */
+    if (pool_staged(P)) { bi.usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT; up_sharing(&g_up[P->dev], &bi); }
+    /* the host pool's: the source of a copy to the device and the place of one from it (coli_vk_tensor_copy), on the uploader's queue */
+    else if (P->host) { bi.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT; up_sharing(&g_up[P->dev], &bi); }
     if (pool_bda(P)) bi.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 #ifdef VK_EXT_external_memory_host
     /* the host pool's buffers may land in an imported block (pool_import): declared at creation */
@@ -3913,13 +3952,6 @@ int coli_vk_expert_group_take2(float *y) {
     memcpy(y, G2.y.ptr, G2.pending_yb);
     return 1;
 }
-int coli_vk_expert_group2(ColiVkTensor *const *gates, ColiVkTensor *const *ups,
-                          ColiVkTensor *const *downs, const int *rows, int count,
-                          float *y, const float *x) {
-    if (G2.inflight) return 0;
-    if (!eg2_prepare_submit(gates, ups, downs, rows, count, x)) return 0;
-    return coli_vk_expert_group_take2(y);
-}
 
 /* ---- MLA absorb attention core -------------------------------------------------
  * The KV latent (L, [rows,K]) and rope (R, [rows,Rd]) caches live in persistent
@@ -4722,14 +4754,21 @@ typedef struct XbCtx {
      * type, down's type, staging), the hidden and output rows of each batch in flight */
     VkShaderModule sh_cbd; VkDescriptorSetLayout dsl_cbd; VkPipelineLayout pl_cbd; VkDescriptorPool cbd_pool;
     VkDescriptorSet cbd_set[3]; XbBuf cbd_ids[3], cbd_tab[3], cbd_h[3];
+    /* DeepSeek V4 on it (COLI_VK_ACT_SWIGLU_V4): each slot's row weights in the span's order and the set
+     * expert_act_v4.spv rounds its hidden rows through */
+    XbBuf cbd_w[3]; VkDescriptorSet cbd_v4set[3];
+    size_t *woff; int cwoff;   /* xb_plan's: each expert's row weights in x, past every x row (COLI_VK_ACT_SWIGLU_V4) */
     struct { int tg, td, xs; VkPipeline p; } cbd_p[64]; int cbd_np, cbd_xs;
     int cbd;
     unsigned long long cbd_batches;
     /* a big step's whole-step buffers (coli_vk_xb_step_*): its token rows once (xt), every
      * assignment's output row in place (ys, s*K + k), the routed sum (out) and its inputs */
+    int grow_quiet, grow_said;   /* a scratch growth the memory refuses says nothing (vkAllocateMemory) and its line once */
     struct {
         int on, S, K; const float *xh;
         XbBuf xt, ys, out, w, use;
+        int refused;   /* the fewest rows whose buffers the memory refused (0: none yet): a step that big takes
+                          the sub-batches' route without asking again */
         VkShaderModule sh; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe;
         VkDescriptorPool pool; VkDescriptorSet set;
         unsigned long long steps, sums; double sum_ms;
@@ -4745,14 +4784,30 @@ struct PCGRP { int I, O; float limit; int ibase; int kgat; int rpw; int act; flo
 
 static size_t xb_up(size_t v, size_t a) { return (v + a - 1) / a * a; }
 
+/* COLI_VK_XB_REFUSE_MB=n (tests): a scratch buffer of the expert batch over n MiB is refused as out of device
+ * memory, as a driver whose budget showed the room refuses it (a Windows desktop's card), so the way back runs
+ * on any device. */
+static size_t xb_refuse_bytes(void) {
+    static long long v = -1;
+    if (v < 0) {
+        const char *e = getenv("COLI_VK_XB_REFUSE_MB");
+        v = e && *e && atof(e) > 0 ? (long long)(atof(e) * 1048576.0) : 0;
+    }
+    return (size_t)v;
+}
 static int xb_buf(XbCtx *X, XbBuf *b, size_t region, uint32_t memtype, int map) {
     if (b->buf) { vkDestroyBuffer(X->dev, b->buf, NULL); vkFreeMemory(X->dev, b->mem, NULL); }
     memset(b, 0, sizeof(*b));
+    if (xb_refuse_bytes() && 2 * region > xb_refuse_bytes()) {
+        if (!X->grow_quiet) fprintf(stderr, "[VK] vkAllocateMemory failed: %d (COLI_VK_XB_REFUSE_MB)\n", VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        return 0;
+    }
     int ok;
     if (X->d) ok = alloc_hostvis_d2(2 * region, &b->buf, &b->mem, map ? &b->ptr : NULL, memtype);
     else {
         float p0 = G.prio; G.prio = 1.0f;        /* rides every batch: never evict */
-        ok = alloc_hostvis_mt(2 * region, &b->buf, &b->mem, map ? &b->ptr : NULL, memtype);
+        ok = alloc_buf_mt_q(2 * region, &b->buf, &b->mem, map ? &b->ptr : NULL, memtype,
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, X->grow_quiet);
         G.prio = p0;
     }
     if (!ok) { memset(b, 0, sizeof(*b)); return 0; }
@@ -4845,10 +4900,11 @@ static int xb_reserve(XbCtx *X, size_t xr, size_t ir, size_t yr) {
                 vkDestroyBuffer(X->dev, bs[k]->buf, NULL); vkFreeMemory(X->dev, bs[k]->mem, NULL); memset(bs[k], 0, sizeof *bs[k]);
             }
         for (int k = 0; k < 5 && back; k++) if (bs[k]->region != old[k]) back = xb_buf(X, bs[k], old[k], mt[k], mp[k]);
-        fprintf(stderr, "[VK] %sexpert batch: scratch of %.1f MiB failed, %s\n", X->d ? "dev2 " : "",
-                (double)(nx + 3 * ni + ny) * 2 / 1048576.0,
-                back ? "this step's experts on the CPU (the batch keeps its scratch)"
-                     : X->d ? "the second device stops" : "the tier stops");
+        if (!back || !X->grow_said++)   /* a refusal the batch survives is said once: the caller takes fewer rows */
+            fprintf(stderr, "[VK] %sexpert batch: scratch of %.1f MiB refused, %s\n", X->d ? "dev2 " : "",
+                    (double)(nx + 3 * ni + ny) * 2 / 1048576.0,
+                    back ? "the batch keeps its scratch"
+                         : X->d ? "the second device stops" : "the tier stops");
         if (!back) { X->ready = 0; return 0; }
         ok = 0;
     }
@@ -4974,13 +5030,18 @@ static int xb_v4_init(XbCtx *X) {
     if (!(X->sh_v4 = load_spv(X->dev, path))) return 0;
     if (!xb_layout(X, 2, 3u, sizeof(struct PCV4), &X->dsl_v4, &X->pl_v4) ||
         !xb_pipeline(X, X->sh_v4, X->pl_v4, NULL, &X->p_v4)) return 0;
-    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 2};
+    /* the batch's set and one a decode kernel's slot (xb_cbd_record) */
+    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 8};
     VkDescriptorPoolCreateInfo dp = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps};
+        .maxSets = 4, .poolSizeCount = 1, .pPoolSizes = &ps};
     VKCHECK(vkCreateDescriptorPool(X->dev, &dp, NULL, &X->v4_pool), "xb v4 pool");
+    VkDescriptorSetLayout ls[4] = {X->dsl_v4, X->dsl_v4, X->dsl_v4, X->dsl_v4};
+    VkDescriptorSet sets[4];
     VkDescriptorSetAllocateInfo da = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = X->v4_pool, .descriptorSetCount = 1, .pSetLayouts = &X->dsl_v4};
-    VKCHECK(vkAllocateDescriptorSets(X->dev, &da, &X->v4_set), "xb v4 set");
+        .descriptorPool = X->v4_pool, .descriptorSetCount = 4, .pSetLayouts = ls};
+    VKCHECK(vkAllocateDescriptorSets(X->dev, &da, sets), "xb v4 set");
+    X->v4_set = sets[0];
+    for (int k = 0; k < 3; k++) X->cbd_v4set[k] = sets[1 + k];
     if (X->h.buf && X->x.buf) xb_write_v4_set(X);
     return 1;
 }
@@ -5327,7 +5388,9 @@ static VkPipeline xb_cbd_pipe(XbCtx *X, int tg, int td) {
 /* whether every expert of the batch is the kernel's: block formats of one pair of types,
  * XB_CBD_ROWS rows or fewer, entries readable by address */
 static int xb_cbd_takes(XbCtx *X, ColiVkExpert *const *ex, const int *rows, int count, int v4) {
-    if (!X->cbd || v4 || count < 1 || (X->act != COLI_VK_ACT_SWIGLU && X->act != COLI_VK_ACT_SITU)) return 0;
+    /* DeepSeek V4's (act 2): chain_moe.comp's activation, then expert_act_v4.spv over the span's hidden rows */
+    if (!X->cbd || count < 1 || (v4 ? !X->p_v4 || !X->cbd_v4set[0] :
+                                  X->act != COLI_VK_ACT_SWIGLU && X->act != COLI_VK_ACT_SITU)) return 0;
     int tg = ex[0]->g->fmt, td = ex[0]->d->fmt;
     if (!bd_fmt(tg) || !bd_fmt(td) || tg >= 200 || td >= 200) return 0;
     uint32_t ent[COLI_VK_XB_ENTRY];
@@ -5339,7 +5402,7 @@ static int xb_cbd_takes(XbCtx *X, ColiVkExpert *const *ex, const int *rows, int 
 /* Record the batch (laid out at off[], rows at the same index past x0, i0, y0) into cmd:
  * passes 0 and 1 into the slot's hidden rows, then each expert's output rows to its own. */
 static int xb_cbd_record(XbCtx *X, VkCommandBuffer cmd, int slot, ColiVkExpert *const *ex, const int *rows,
-                         int count, const size_t *off, size_t x0, size_t y0) {
+                         int count, const size_t *off, size_t x0, size_t y0, int v4) {
     const int D = X->D, I = X->I;
     const size_t dr = (size_t)D * 4;
     if (dr % X->align) return 0;
@@ -5355,6 +5418,17 @@ static int xb_cbd_record(XbCtx *X, VkCommandBuffer cmd, int slot, ColiVkExpert *
         (nt > tb->region && !xb_buf(X, tb, xb_up(nt + nt / 2, 4096), X->mt_host, 1)) ||
         (nh > hb->region && !xb_buf(X, hb, xb_up(nh + nh / 2, 4096), X->mt_dev, 0))) return 0;   /* hid: the device's, as X->h */
     int *ids = ib->ptr; uint32_t *tab = tb->ptr;
+    XbBuf *wb = &X->cbd_w[slot];
+    if (v4) {   /* the span's row weights for expert_act_v4.spv, in row order (each expert's at X->woff[c]) */
+        if ((size_t)span * 4 > wb->region && !xb_buf(X, wb, xb_up((size_t)span * 6 + 64, 4096), X->mt_host, 1)) return 0;
+        float *w = wb->ptr;
+        for (int r = 0; r < span; r++) w[r] = 0.0f;
+        for (int c = 0; c < count; c++) {
+            const int r0 = (int)((off[3 * c] - x0) / dr);
+            const float *src = (const float *)((const uint8_t *)X->x.ptr + X->woff[c]);
+            for (int r = 0; r < rows[c]; r++) w[r0 + r] = src[r];
+        }
+    }
     for (int r = 0; r < span; r++) ids[r] = -1;
     for (int c = 0; c < count; c++) {
         if (!coli_vk_xb_expert_entry(ex[c], tab + (size_t)c * COLI_VK_XB_ENTRY)) return 0;
@@ -5383,6 +5457,24 @@ static int xb_cbd_record(XbCtx *X, VkCommandBuffer cmd, int slot, ColiVkExpert *
         vkCmdPushConstants(cmd, X->pl_cbd, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
         vkCmdDispatch(cmd, gx, gy, 1);
         xb_barrier(cmd);
+        if (v == 0 && v4) {   /* DeepSeek V4: every hidden row times its route weight, to bf16, E4M3 per 128, in one pass */
+            VkDescriptorBufferInfo vb[2] = {{hb->buf, 0, (size_t)span * I * 4}, {wb->buf, 0, (size_t)span * 4}};
+            VkWriteDescriptorSet vw[2];
+            for (int b = 0; b < 2; b++)
+                vw[b] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = X->cbd_v4set[slot],
+                    .dstBinding = (uint32_t)b, .descriptorCount = 1,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, .pBufferInfo = &vb[b]};
+            vkUpdateDescriptorSets(X->dev, 2, vw, 0, NULL);
+            const uint32_t dz[2] = {0, 0};
+            struct PCV4 pv = {span, I};
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, X->p_v4);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, X->pl_v4, 0, 1, &X->cbd_v4set[slot], 2, dz);
+            vkCmdPushConstants(cmd, X->pl_v4, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pv, &pv);
+            vkCmdDispatch(cmd, (uint32_t)((I + 127) / 128), (uint32_t)span, 1);
+            xb_barrier(cmd);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, X->pl_cbd, 0, 1, &X->cbd_set[slot], 0, NULL);
+        }
     }
     /* down's rows (hid past the span's hidden rows) to the batch's output rows, expert by expert */
     VkMemoryBarrier tb2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -5592,8 +5684,15 @@ static int xb_plan(XbCtx *X, ColiVkExpert *const *ex, const int *rows, int count
         if (!ex[c] || rows[c] < 1 || rows[c] > 65535) return 0;
         off[3 * c] = xo; off[3 * c + 1] = io; off[3 * c + 2] = yo;
         xo += xb_up((size_t)rows[c] * dr, a); io += xb_up((size_t)rows[c] * ir, a); yo += xb_up((size_t)rows[c] * dr, a);
-        if (v4) xo += xb_up((size_t)rows[c] * 4, a);
         t += rows[c];
+    }
+    if (v4) {   /* each expert's row weights in an aligned block past every x row: the rows stay contiguous (xb_cbd_record) */
+        if (count > X->cwoff) {
+            size_t *n = realloc(X->woff, (size_t)count * sizeof(*n));
+            if (!n) return 0;
+            X->woff = n; X->cwoff = count;
+        }
+        for (int c = 0; c < count; c++) { X->woff[c] = xo; xo += xb_up((size_t)rows[c] * 4, a); }
     }
     *xe = xo; *ie = io; *ye = yo; *total = t;
     return 1;
@@ -5643,7 +5742,9 @@ static int xb_grp_ok(const XbCtx *X, ColiVkExpert *const *ex, const int *rows, i
     /* mode 3: a GGUF's experts, every one in the batch's block types (one layer's); SwiGLU or
      * SiTU-GLU (Inkling-2's: the grouped GEMMs read act, a and b; a prompt of Inkling-2-Mini's
      * UD-Q4_K_XL took the experts one at a time before, 20 s for 648 rows) */
-    if (X->grp_bd && (X->act == COLI_VK_ACT_SWIGLU || X->act == COLI_VK_ACT_SITU) && dr % X->align == 0 && ir % X->align == 0 && D % 64 == 0 &&
+    /* and DeepSeek V4's (act 2: its hidden rows through expert_act_v4.spv between the two GEMMs, xb_grp_record) */
+    const int act_ok = X->act == COLI_VK_ACT_SWIGLU || X->act == COLI_VK_ACT_SITU || (X->act == COLI_VK_ACT_SWIGLU_V4 && X->p_v4);
+    if (X->grp_bd && act_ok && dr % X->align == 0 && ir % X->align == 0 && D % 64 == 0 &&
         I % 64 == 0 && count > 0 && bd_fmt(ex[0]->g->fmt) && bd_fmt(ex[0]->d->fmt) && g_bdtab[0]) {
         int tg = ex[0]->g->fmt, td = ex[0]->d->fmt, ok = 1;
         for (int c = 0; c < count && ok; c++) {
@@ -5675,11 +5776,11 @@ static int xb_grp_ok(const XbCtx *X, ColiVkExpert *const *ex, const int *rows, i
 /* amap (a big step's sub-batch, X->st.on): packed row j is assignment amap[j]; x comes from
  * the step's token rows and y goes to the step's output rows (the scratch's x and y unused). */
 static int xb_grp_record(XbCtx *X, VkCommandBuffer cmd, int slot, ColiVkExpert *const *ex, const int *rows,
-                         int count, const size_t *off, size_t x0, size_t i0, size_t y0, const int *amap) {
+                         int count, const size_t *off, size_t x0, size_t i0, size_t y0, const int *amap, int v4) {
     const int D = X->D, I = X->I;
     const size_t dr = (size_t)D * 4, ir = (size_t)I * 4;
     int total = 0, mode = xb_grp_ok(X, ex, rows, count, &total);
-    if (!mode || (mode == 2 && amap)) return 0;
+    if (!mode || (mode == 2 && amap) || (v4 && (mode != 3 || amap))) return 0;
     if (amap) {
         XbBuf *mb = &X->grp_map[slot];
         size_t nb = (size_t)total * 4;
@@ -5709,7 +5810,7 @@ static int xb_grp_record(XbCtx *X, VkCommandBuffer cmd, int slot, ColiVkExpert *
     }
     const uint64_t tab = mode == 3 ? vk_addr(g_bdtab[0]->wbuf) : 0;   /* blockdec_table.h's, read by address */
     for (int v = 0; v < 2; v++) {   /* v 1: gate+up (out I), v 0: down (out D) */
-        uint32_t et[16], *it = X->grp_it[slot][v].ptr;
+        uint32_t et[16] = {0}, *it = X->grp_it[slot][v].ptr;   /* word 13 a scale the grouped shaders read (0: none) */
         int n = 0, O = v ? I : D, bo = bov[v];
         for (int c = 0; c < count; c++) {
             const ColiVkTensor *a = v ? ex[c]->g : ex[c]->d, *b = v ? ex[c]->u : NULL;
@@ -5757,6 +5858,17 @@ static int xb_grp_record(XbCtx *X, VkCommandBuffer cmd, int slot, ColiVkExpert *
             vkCmdDispatch(cmd, (uint32_t)(nit[v] - i0n < 65535 ? nit[v] - i0n : 65535), 1, 1);
         }
         if (!step) xb_barrier(cmd);
+        if (!step && v4) {   /* DeepSeek V4: each expert's hidden rows times their route weights, bf16, E4M3 per 128 */
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, X->p_v4);
+            for (int c = 0; c < count; c++) {
+                uint32_t dyn[2] = {(uint32_t)off[3 * c + 1], (uint32_t)X->woff[c]};
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, X->pl_v4, 0, 1, &X->v4_set, 2, dyn);
+                struct PCV4 pv = {rows[c], I};
+                vkCmdPushConstants(cmd, X->pl_v4, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pv), &pv);
+                vkCmdDispatch(cmd, (uint32_t)((I + 127) / 128), (uint32_t)rows[c], 1);
+            }
+            xb_barrier(cmd);
+        }
     }
     if (mode == 1) X->grp_batches++; else X->gv_batches++;
     return 1;
@@ -5768,7 +5880,6 @@ static int xb_record_submit(XbCtx *X, VkCommandBuffer cmd, VkFence fence, VkQuer
                             const int *rows, int count, const size_t *off, int v4, int *ngemm_out,
                             int slot, size_t x0, size_t i0, size_t y0, const int *amap) {
     const int D = X->D, I = X->I;
-    const size_t a = X->align, dr = (size_t)D * 4;
     if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) return 0;
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -5793,9 +5904,9 @@ static int xb_record_submit(XbCtx *X, VkCommandBuffer cmd, VkFence fence, VkQuer
         if ((bd_fmt(ex[c]->g->fmt) && !X->p_gu_bd) || (bd_fmt(ex[c]->d->fmt) && !X->p_mv_bd)) { vkEndCommandBuffer(cmd); free(route); return 0; }
     int ngemm = 0, cooperative = 0, grouped = 0;
     /* a decode step's GGUF experts on the chain's kernel (xb_cbd_record), else the routes below */
-    if (!amap && xb_cbd_takes(X, ex, rows, count, v4) && xb_cbd_record(X, cmd, slot, ex, rows, count, off, x0, y0))
+    if (!amap && xb_cbd_takes(X, ex, rows, count, v4) && xb_cbd_record(X, cmd, slot, ex, rows, count, off, x0, y0, v4))
         goto recorded;
-    grouped = !v4 && xb_grp_record(X, cmd, slot, ex, rows, count, off, x0, i0, y0, amap);
+    grouped = xb_grp_record(X, cmd, slot, ex, rows, count, off, x0, i0, y0, amap, v4);
     if (grouped) ngemm = count;
     else {
         for (int c = 0; c < count; c++) {
@@ -5871,7 +5982,7 @@ static int xb_record_submit(XbCtx *X, VkCommandBuffer cmd, VkFence fence, VkQuer
         if (v4) {   /* DeepSeek V4: route weight, bf16 and E4M3 per 128 on the hidden rows */
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, X->p_v4);
             for (int c = 0; c < count; c++) {
-                uint32_t dyn[2] = {(uint32_t)off[3 * c + 1], (uint32_t)(off[3 * c] + xb_up((size_t)rows[c] * dr, a))};
+                uint32_t dyn[2] = {(uint32_t)off[3 * c + 1], (uint32_t)X->woff[c]};
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, X->pl_v4, 0, 1, &X->v4_set, 2, dyn);
                 struct PCV4 pc = {rows[c], I};
                 vkCmdPushConstants(cmd, X->pl_v4, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -5922,8 +6033,8 @@ static int xb_busy(XbCtx *X) { return X->inflight || X->sub[0].inflight || X->su
 static int xb_issue(XbCtx *X, ColiVkExpert *const *ex, const int *rows, int count, const float *const *xrows,
                     const float *wrows) {
     if (!X->ready || xb_busy(X) || count < 1) return 0;
-    const size_t a = X->align, dr = (size_t)X->D * 4;
-    /* COLI_VK_ACT_SWIGLU_V4: each expert's row weights follow its x rows */
+    const size_t dr = (size_t)X->D * 4;
+    /* COLI_VK_ACT_SWIGLU_V4: each expert's row weights past every x row (xb_plan's X->woff) */
     const int v4 = X->act == COLI_VK_ACT_SWIGLU_V4 && X->p_v4;
     size_t *off = malloc((size_t)count * 3 * sizeof(size_t));
     if (!off) return 0;
@@ -5946,7 +6057,7 @@ static int xb_issue(XbCtx *X, ColiVkExpert *const *ex, const int *rows, int coun
             int j = first[c] + r;
             memcpy((uint8_t *)X->x.ptr + off[3 * c] + (size_t)r * dr, xrows[j], dr);
             X->yoff[j] = off[3 * c + 2] + (size_t)r * dr;
-            if (v4) ((float *)((uint8_t *)X->x.ptr + off[3 * c] + xb_up((size_t)rows[c] * dr, a)))[r] = wrows ? wrows[j] : 1.0f;
+            if (v4) ((float *)((uint8_t *)X->x.ptr + X->woff[c]))[r] = wrows ? wrows[j] : 1.0f;
         }
     free(first);
     X->nrows = total;
@@ -6026,9 +6137,6 @@ static void xb_stats(const XbCtx *X, ColiVkXbStats *st) {
     st->chain_gemv_batches = X->cgv_batches + X->cbd_batches;
 }
 void coli_vk_xb_stats(ColiVkXbStats *st) { xb_stats(&g_xb[0], st); }
-void coli_vk_xb_stats_dev(int dev, ColiVkXbStats *st) {
-    if (dev == 0 || dev == 1) xb_stats(&g_xb[dev], st); else memset(st, 0, sizeof(*st));
-}
 
 /* ---- sub-batches: a big prefill step as several batches, two in flight ----------------
  * The single batch above holds a whole step in the scratch at once. A big prefill step
@@ -6115,7 +6223,10 @@ int coli_vk_xb_sub_reserve(int rows, int experts) {
     if (X->has_ts && (!X->sub[0].qp || !X->sub[1].qp)) return 0;
     size_t hx, hi, hy;
     xb_sub_sizes(X, rows, experts, &hx, &hi, &hy);
-    if (!xb_reserve(X, 2 * hx, 2 * hi, 2 * hy)) return 0;
+    X->grow_quiet = 1;
+    const int ok = xb_reserve(X, 2 * hx, 2 * hi, 2 * hy);
+    X->grow_quiet = 0;
+    if (!ok) return 0;
     X->sub_x = hx; X->sub_i = hi; X->sub_y = hy;
     return 1;
 }
@@ -6125,7 +6236,7 @@ int coli_vk_xb_sub_issue(int h, ColiVkExpert *const *ex, const int *rows, int co
     XbCtx *X = &g_xb[0];
     for (int c = 0; c < count; c++) if (!ex[c] || ex[c]->X != X) return 0;
     if (!X->ready || h < 0 || h > 1 || X->inflight || X->sub[h].inflight || !X->sub_x || count < 1) return 0;
-    const size_t a = X->align, dr = (size_t)X->D * 4;
+    const size_t dr = (size_t)X->D * 4;
     const int v4 = X->act == COLI_VK_ACT_SWIGLU_V4 && X->p_v4;
     size_t *off = malloc((size_t)count * 3 * sizeof(size_t));
     if (!off) return 0;
@@ -6149,7 +6260,7 @@ int coli_vk_xb_sub_issue(int h, ColiVkExpert *const *ex, const int *rows, int co
             int j = first[c] + r;
             memcpy(xp + off[3 * c] + (size_t)r * dr, xrows[j], dr);
             yoff[j] = off[3 * c + 2] + (size_t)r * dr;
-            if (v4) ((float *)(xp + off[3 * c] + xb_up((size_t)rows[c] * dr, a)))[r] = wrows ? wrows[j] : 1.0f;
+            if (v4) ((float *)(xp + X->woff[c]))[r] = wrows ? wrows[j] : 1.0f;
         }
     free(first);
     X->sub[h].nrows = total;
@@ -6205,18 +6316,46 @@ static int st_buf(XbCtx *X, XbBuf *b, size_t bytes, uint32_t memtype) {
     if (b->buf) { vkDestroyBuffer(X->dev, b->buf, NULL); vkFreeMemory(X->dev, b->mem, NULL); }
     memset(b, 0, sizeof(*b));
     size_t r = xb_up(bytes + bytes / 4, 65536);
-    if (!alloc_hostvis_mt(r, &b->buf, &b->mem, &b->ptr, memtype)) { memset(b, 0, sizeof(*b)); return 0; }
+    if (!alloc_buf_mt_q(r, &b->buf, &b->mem, &b->ptr, memtype, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1)) {
+        memset(b, 0, sizeof(*b)); return 0;
+    }
     b->region = r;
     return 1;
+}
+/* The step's buffers did not fit (rows S, the buffer refused in `memtype`): no later step of S rows or more asks
+ * again. The token rows (xt) and the weights (w, use) are memory the CPU writes, which on a discrete card is the
+ * host-visible part of its memory: a
+ * window of 256 MiB without Resizable BAR (214 MiB free on a Windows desktop), which a prompt step of ten thousand
+ * rows or so outgrows. Put in system memory instead, the same step took 1-2% longer than the sub-batches' route
+ * (Inkling-2-Mini IQ2_XXS, 22240 tokens, RTX PRO 4000: 170.7-171.7 s against 167.0-168.5), so the route stays. */
+static void st_refused(XbCtx *X, int S, uint32_t memtype) {
+    if (X->st.refused && X->st.refused <= S) return;
+    if (!X->st.refused) {
+        VkPhysicalDeviceMemoryProperties mp; vkGetPhysicalDeviceMemoryProperties(X->phys, &mp);
+        const VkMemoryType *t = &mp.memoryTypes[memtype];
+        fprintf(stderr, "[VK] expert batch: no room for a prompt step's rows of %d tokens in the %llu MiB heap of %s "
+                "memory type %u; steps of %d tokens or more take the sub-batches' route, with the same results%s\n",
+                S, (unsigned long long)(mp.memoryHeaps[t->heapIndex].size >> 20),
+                t->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? "the device's" : "the system's", memtype, S,
+                (t->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !vk_integrated(X->phys) &&
+                        (mp.memoryHeaps[t->heapIndex].size >> 20) <= 1024
+                    ? " (the host-visible window of a card without Resizable BAR: turning it on in the BIOS gives it the whole card)"
+                    : "");
+    }
+    X->st.refused = S;
 }
 float *coli_vk_xb_step_begin(int S, int K, const float *x) {
     XbCtx *X = &g_xb[0];
     if (!X->ready || !X->st.pipe || !X->grp_rows || xb_busy(X) || S < 1 || K < 1) return NULL;
     const size_t dr = (size_t)X->D * 4;
     if ((size_t)S * K * dr > X->ssbo_range) return NULL;
-    if (!st_buf(X, &X->st.xt, (size_t)S * dr, X->mt_host) || !st_buf(X, &X->st.ys, (size_t)S * K * dr, X->mt_cached) ||
-        !st_buf(X, &X->st.out, (size_t)S * dr, X->mt_cached) || !st_buf(X, &X->st.w, (size_t)S * K * 4, X->mt_host) ||
-        !st_buf(X, &X->st.use, (size_t)S * K * 4, X->mt_host)) return NULL;
+    if (X->st.refused && S >= X->st.refused) return NULL;
+    struct { XbBuf *b; size_t bytes; uint32_t mt; } need[5] = {
+        {&X->st.xt, (size_t)S * dr, X->mt_host}, {&X->st.ys, (size_t)S * K * dr, X->mt_cached},
+        {&X->st.out, (size_t)S * dr, X->mt_cached}, {&X->st.w, (size_t)S * K * 4, X->mt_host},
+        {&X->st.use, (size_t)S * K * 4, X->mt_host}};
+    for (int i = 0; i < 5; i++)
+        if (!st_buf(X, need[i].b, need[i].bytes, need[i].mt)) { st_refused(X, S, need[i].mt); return NULL; }
     uint8_t *xt = X->st.xt.ptr;
     #pragma omp parallel for schedule(static) if (S >= 256)
     for (int s = 0; s < S; s++) memcpy(xt + (size_t)s * dr, x + (size_t)s * X->D, dr);
@@ -6330,8 +6469,9 @@ static void xb_shutdown(XbCtx *X) {
     if (X->grp_pool) vkDestroyDescriptorPool(X->dev, X->grp_pool, NULL);
     XbBuf *sb[8] = {&X->st.xt, &X->st.ys, &X->st.out, &X->st.w, &X->st.use, &X->grp_map[0], &X->grp_map[1], &X->grp_map[2]};
     for (int k = 0; k < 8; k++) if (sb[k]->buf) { vkDestroyBuffer(X->dev, sb[k]->buf, NULL); vkFreeMemory(X->dev, sb[k]->mem, NULL); }
-    for (int k = 0; k < 15; k++) {
-        XbBuf *cb = k < 3 ? &X->cgv_ids[k] : k < 6 ? &X->cgv_tab[k - 3] : k < 9 ? &X->cbd_ids[k - 6] : k < 12 ? &X->cbd_tab[k - 9] : &X->cbd_h[k - 12];
+    for (int k = 0; k < 18; k++) {
+        XbBuf *cb = k < 3 ? &X->cgv_ids[k] : k < 6 ? &X->cgv_tab[k - 3] : k < 9 ? &X->cbd_ids[k - 6] : k < 12 ? &X->cbd_tab[k - 9] :
+                    k < 15 ? &X->cbd_h[k - 12] : &X->cbd_w[k - 15];
         if (cb->buf) { vkDestroyBuffer(X->dev, cb->buf, NULL); vkFreeMemory(X->dev, cb->mem, NULL); }
     }
     if (X->st.pipe) vkDestroyPipeline(X->dev, X->st.pipe, NULL);
@@ -6388,6 +6528,7 @@ static void xb_shutdown(XbCtx *X) {
     if (X->fence) vkDestroyFence(X->dev, X->fence, NULL);
     if (X->cpool) vkDestroyCommandPool(X->dev, X->cpool, NULL);
     free(X->yoff);
+    free(X->woff);
     memset(X, 0, sizeof(*X));
 }
 
@@ -6479,7 +6620,39 @@ int coli_vk_tier_tensor_like(int dev, ColiVkTensor **t, const ColiVkTensor *src,
  * the device's copy engine (staged uploads; nothing to do with mapped memory), all n
  * before this returns: the bytes go over the bus once, none through the CPU. Any thread;
  * the n tensors on one device. 0 = the copy failed (the device is lost): free them. */
+/* coli_vk_tensor_copy the other way (vk_tier's partial host pool: a promotion's victim into the host pool
+ * place its newcomer left): src device 0's staged tensors, dst host pool tensors of their layout; the copy
+ * engine moves the rows and the scales, and they are the CPU's before this returns. Mapped memory has no
+ * way down here (coli_vk_tier_copies_down). */
+static int tensor_copy_down(ColiVkTensor *const *dst, ColiVkTensor *const *src, int n) {
+    VkUp *u = &g_up[0];
+    pthread_mutex_lock(&u->mx);
+    int ok = u->on;
+    for (int k = 0; k < n && ok; k++) {
+        const ColiVkTensor *s = src[k]; const ColiVkTensor *d = dst[k];
+        if (!s || !d || d->pool != &g_hpool || s->dev || !pool_staged(s->pool) || s->fmt != d->fmt || s->I != d->I ||
+            s->O != d->O || s->gs != d->gs || s->rowWords != d->rowWords || s->wbytes != d->wbytes) { ok = 0; break; }
+        size_t sb = scale_floats(s->fmt, s->I, s->O, s->gs) * sizeof(float);
+        if (!(ok = up_open(u))) break;
+        VkBufferCopy cw = {0, 0, s->wbytes}, cs = {0, 0, sb};
+        vkCmdCopyBuffer(u->cmd[u->cur], s->wbuf, d->wbuf, 1, &cw);
+        if (sb) vkCmdCopyBuffer(u->cmd[u->cur], s->sbuf, d->sbuf, 1, &cs);
+        u->bytes += s->wbytes + sb; u->copies += 1 + (sb != 0);
+        if (k == 0 && up_fault("down")) ok = up_fail(u, VK_ERROR_OUT_OF_DEVICE_MEMORY, "down");
+    }
+    if (ok && u->open) {   /* the copies' writes made visible to the host's reads (a fence alone does not) */
+        VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(u->cmd[u->cur], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    ok = up_finish(u, 0) && ok;
+    if (!ok) up_failed(0, "the tensors did not come down");
+    pthread_mutex_unlock(&u->mx);
+    return ok;
+}
+int coli_vk_tier_copies_down(void) { return G.ready && g_up[0].on && !G2.ready; }
 int coli_vk_tensor_copy(ColiVkTensor *const *dst, ColiVkTensor *const *src, int n) {
+    if (n > 0 && dst[0] && dst[0]->pool == &g_hpool) return tensor_copy_down(dst, src, n);
     int dev = -1;
     for (int k = 0; k < n; k++) if (dst[k] && pool_staged(dst[k]->pool)) dev = dst[k]->dev;
     if (dev < 0) return 1;
@@ -8007,6 +8180,77 @@ static int run_xbatch_v4(void) {
 
 /* Every format through the batch, both routes, the two activations, a hidden size
  * past the gate_up staging array, odd widths and a down format other than gate/up's. */
+/* DeepSeek V4's experts in a GGUF's block format (Q8_0, fmt 108) on the batch's block routes: a decode step of 4 rows
+ * or fewer on chain_moe.comp's kernel (xb_cbd_record), a prompt's rows on the grouped GEMM (xb_grp_record), each with
+ * expert_act_v4.spv between gate and up and down (the route weights past the x rows, xb_plan). As run_xbatch_v4, the
+ * input only in column 0 and down the identity, so every sum is exact and the result is the CPU's arithmetic bit for bit. */
+static void v4bd_row(uint8_t *row, int n, int col, int q, uint16_t d) {   /* a Q8_0 row of n: q at col, d its block's scale */
+    memset(row, 0, (size_t)(n / 32) * 34);
+    for (int b = 0; b < n / 32; b++) { uint8_t *blk = row + (size_t)b * 34; uint16_t one = 0x3C00; memcpy(blk, &one, 2); }
+    uint8_t *blk = row + (size_t)(col / 32) * 34;
+    memcpy(blk, &d, 2);
+    blk[2 + col % 32] = (uint8_t)(int8_t)q;
+}
+static int run_xbatch_v4_bd(void) {
+    enum { D = 256, I = 256, K = 3 };
+    if (!coli_vk_xb_init(D, I, COLI_VK_ACT_SWIGLU_V4, 0.f, 0.f, 0.f)) { printf("xbatch v4 bd: no pass\n"); return 1; }
+    XbCtx *X = &g_xb[0];
+    if (!X->cbd || !X->grp_bd || !X->p_v4) {
+        printf("xbatch v4 bd: skipped (no block decode kernel or grouped GEMM on this device)\n");
+        xb_shutdown(X);
+        return 0;
+    }
+    int gq[K][I], uq[K][I], bad = 0;
+    ColiVkExpert *ex[K];
+    for (int c = 0; c < K; c++) {
+        ColiVkTensor *t[3];
+        for (int k = 0; k < 3; k++) {
+            const int cols = k < 2 ? D : I, outs = k < 2 ? I : D;
+            uint8_t *rws; size_t stride; float *sc;
+            if (!coli_vk_tier_tensor(&t[k], 108, cols, outs, 0, &rws, &stride, &sc)) { printf("xbatch v4 bd: no tensor\n"); return 1; }
+            for (int o = 0; o < outs; o++) {
+                if (k == 0) { gq[c][o] = 24 + rand() % 40; v4bd_row(rws + (size_t)o * stride, cols, 0, gq[c][o], 0x3C00); }
+                else if (k == 1) { uq[c][o] = rand() % 255 - 127; v4bd_row(rws + (size_t)o * stride, cols, 0, uq[c][o], 0x1C00); }   /* x 2^-8 */
+                else v4bd_row(rws + (size_t)o * stride, cols, o, 1, 0x3C00);   /* down: the identity */
+            }
+        }
+        if (!coli_vk_tensor_commit(t, 3)) { printf("xbatch v4 bd: commit failed\n"); return 1; }
+        if (!(ex[c] = coli_vk_xb_expert(t[0], t[1], t[2]))) { printf("xbatch v4 bd: no expert\n"); return 1; }
+    }
+    static const int dec[K] = {1, 3, 2}, pro[K] = {1, 3, 20};
+    for (int pass = 0; pass < 2 && !bad; pass++) {
+        const int *rows = pass ? pro : dec;
+        int total = 0; for (int c = 0; c < K; c++) total += rows[c];
+        float *x = calloc((size_t)total * D, sizeof(float)), *w = malloc((size_t)total * sizeof(float));
+        const float **xr = malloc((size_t)total * sizeof(*xr)), **yr = malloc((size_t)total * sizeof(*yr));
+        static const float xs[4] = {1.0f, 2.0f, 0.5f, 1.0f}, ws[5] = {1.0f, 0.75f, 1.5f, 0.3f, 1.0f};
+        for (int j = 0; j < total; j++) { x[(size_t)j * D] = xs[j % 4]; w[j] = ws[j % 5]; xr[j] = x + (size_t)j * D; }
+        const unsigned long long cbd0 = X->cbd_batches, gv0 = X->gv_batches;
+        double dms = 0;
+        int mism = 0;
+        if (!coli_vk_xb_issue_w(ex, rows, K, xr, w) || !coli_vk_xb_join(yr, &dms)) { printf("xbatch v4 bd: issue/join failed\n"); bad = 1; }
+        float h[I];
+        for (int c = 0, j = 0; !bad && c < K; c++)
+            for (int r = 0; r < rows[c]; r++, j++) {
+                for (int o = 0; o < I; o++) {
+                    float g = v4r_bf16(x[(size_t)j * D] * (float)gq[c][o]), u = v4r_bf16(x[(size_t)j * D] * ldexpf((float)uq[c][o], -8));
+                    float sg = g >= 0.0f ? 1.0f / (1.0f + expf(-g)) : expf(g) / (1.0f + expf(g));
+                    h[o] = v4r_bf16(g * sg * u * w[j]);
+                }
+                v4r_qdq(h, I);
+                for (int o = 0; o < I; o++)
+                    if (yr[j][o] != h[o]) { if (mism < 5) printf("  v4 bd mismatch: expert %d row %d [%d]: device %.9g, reference %.9g\n", c, r, o, yr[j][o], h[o]); mism++; }
+            }
+        const int took = pass ? X->gv_batches > gv0 : X->cbd_batches > cbd0;
+        printf("xbatch v4 bd D=%d I=%d Q8_0, rows %d/%d/%d on the %s (%s) | %d of %d values differ from the CPU's arithmetic | device %.3f ms\n",
+               D, I, rows[0], rows[1], rows[2], pass ? "grouped GEMM" : "decode kernel", took ? "taken" : "NOT taken", mism, total * I, dms);
+        if (mism || !took) bad = 1;
+        free(x); free(w); free(xr); free(yr);
+    }
+    for (int c = 0; c < K; c++) coli_vk_xb_expert_free(ex[c]);
+    xb_shutdown(X);
+    return bad;
+}
 static int run_xbatch_all(void) {
     int bad = 0;
     if (!coli_vk_xb_init(320, 160, COLI_VK_ACT_SWIGLU, 0.f, 4.f, 25.f)) { printf("xbatch: init failed (gate_up.spv missing?)\n"); return 1; }
@@ -8036,6 +8280,7 @@ static int run_xbatch_all(void) {
     bad |= run_xbatch(4, 4, 64, 6400, 64, COLI_VK_ACT_SWIGLU, 0.f);
     xb_shutdown(&g_xb[0]);
     bad |= run_xbatch_v4();   /* DeepSeek V4's activation, bit for bit */
+    bad |= run_xbatch_v4_bd();   /* and on the block routes: the decode kernel and the grouped GEMM */
     return bad;
 }
 

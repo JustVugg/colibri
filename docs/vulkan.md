@@ -1956,12 +1956,18 @@ tier for the plan's room whole, a margin more where it could split:
 | short prompts after it | 58-63 | 72-83 |
 
 **Several conversations at once (the other engines).** qwen38, OLMoE, Inkling,
-Kimi K3, MiMo, DeepSeek V4 and V4.1 decode `KV_SLOTS`' conversations together too, but
+Kimi K3, MiMo and DeepSeek V4 decode `KV_SLOTS`' conversations together too, but
 their dense chain keeps one conversation's state on the device, so it stays off with
 more than one slot (a `[VK] <engine>: KV_SLOTS=n: the dense chain is off` line says
 so): the dense part runs on the CPU, and the routed-expert tier serves the experts of
-every conversation's row. `tests/vulkan_engines.sh mux` checks each engine's frames
-against the same requests served alone, on the CPU and with the tier.
+every conversation's row. DeepSeek V4.1 and GLM-5.3 keep each conversation's state on
+the device in a place of its own (V4.1: its window rings, compressed rows and index
+keys; GLM-5.3: its KDA states and MLA mirrors), one device and the mirrors planned whole
+(`COLI_KV_PLAN`), and run a lone decode step of each conversation in turn on the chain
+(`[VK] deepseek_v41 chain: KV_SLOTS=n: ... conversations' state on the device`); a
+conversation past the places takes a place over from the host's copy. `tests/vulkan_engines.sh mux`
+checks each engine's frames against the same requests served alone, on the CPU, with the
+tier and, for those two, on the chain's places.
 
 **Several conversations at once (colibri).** `KV_SLOTS`' batched decode (one row from
 each active conversation, each at its own position) runs on the chain: the norms, the
@@ -2606,6 +2612,26 @@ with the steps against 13.7 without (67.5 against 64 tok/s), the GGUF 16.9 again
 the CUDA chain on the same card and clock 14.1 (its GGUF 13.3). The gate keeps whichever
 is faster; its probe is two warm forwards and four measured ones a phase
 (`COLI_VK_HYB_GATE_DEBUG=1` prints each).
+
+**Each step's CPU sum in a place its frame has not read.** The device waits at the host's
+event, but the sum it then reads can come from that same L2: a frame holds a few layers'
+steps (the chain sends a frame off every four layers), and with every step's sum in one
+place, a step could read the step before's sum instead. On the RTX PRO 4000, Flint
+UD-Q4_K_XL with the gate off, 5115 of 18547 rows with CPU pairs lost their CPU experts that
+way, all in frames the chain had sent off already (5112 of 9836 there), none of the 8277
+whose frame went off with the host's flush (the frame's first read of the place). Most answers survived it; now and then one broke
+("l'utente ch'ha mandato dì jë tu scrë"), and the same prompt gave other texts from run to
+run. Each decode step's sum now goes to the next of 16 places of 8 rows, a prompt chunk's
+to one after them, and a place the frame being recorded has read already sends that frame
+off first (`vkc_hyb_slot`). The probe at start (`ev_probe`) checks the property the places
+rely on: a frame waiting at the host's event must read the host's data in a place it had
+not read before, or the steps take the timelines. `COLI_VK_HYB_CHECK=1` checks the steps
+themselves: each decode step on events also runs its layer with the full table, and once
+the frame is done each row's sum is compared with that one, and the CPU's sum as the device
+read it with the one the host wrote (the chain's line at a turn's end gives the counts; run
+it with `COLI_VK_HYBRID_GATE=0`, the check costs time). With the places: 51418 rows
+checked, none off by more than 5% (the worst 0.0012, the CPU's int8 activations) and none
+read other than written.
 
 **The card's clocks.** Under the chain's decode an RTX 3070 ran at 780 to 960 MHz over a
 200-token answer while the CUDA chain held 1755 on the same card from its first
@@ -3517,6 +3543,38 @@ pins, prompt-cache extensions and divergent prompts, and the prefix-reuse tests;
 
 Validation on the local Lavapipe device covers numerical correctness, not hardware
 throughput. A discrete GPU has not been measured for this change.
+
+### The KV mirror beside every expert
+
+Planned (`COLI_KV_PLAN`, the default), qwen36's chain sizes the KV mirror for the whole context at its first
+forward, and the expert tier gives up the room it lacks. Where the tier holds every expert of the model
+(`vkt_holds_all`: the warm start through, nothing on the CPU), the plan instead takes the positions the card's
+free memory holds beside them (four fifths of it, less a 2048-row prompt chunk's scratch and the staging the
+tier keeps), and past those positions the mirror grows as without the plan, an eighth more at a time, taking from
+the tier only when a conversation reaches them; a mirror grown past the plan shrinks back to it for a shorter
+conversation after, and the tier has that room again. A tier that holds only some experts plans as before.
+
+Qwen3-Coder-30B UD-Q4_K_XL at the 64K default context on an RTX PRO 4000 (24 GB): the whole context's mirror took
+5.25 GiB of the tier at the first request and sent 1986 of its 6144 experts to the CPU, so a chat decoded at
+27-48 tok/s and a 2624-token prompt went at 539 tok/s; planned beside every expert (58368 positions), the tier
+keeps all 6144 and the same server decodes at 107.5-109.0 tok/s, the prompt at 2378 tok/s, with the same text as
+`--ctx 16384` (whose mirror fitted beside them already).
+
+glm53's chain plans its MLA mirror the same way: what the plan leaves beside the latent rows is the indexer's
+keys, gates and pooled keys (they go up whole after it) and a prompt step's room, the free memory a chunk of 256
+rows takes (`vkc_chunk_rows` takes half of what is free) with the tier's staging room and a margin; where the free
+memory lacks that beside the whole mirror, the tier gives it back first (`vkt_give_back`). Without it the float16
+latent at the whole context took that room: on an RTX PRO 4000 with 62 GB, GLM-5.3 Flash UD-IQ2_XXS at the default
+context had prompt chunks of 91 rows instead of v2.2.0's 256, and a 1000-token prompt went at 11.6-14.1 tok/s
+(v2.2.0: 16.1-17.5); with the room the tier gave back 1 GiB, the chunks are 256 rows again and the prompt goes at
+20.9-23.4 tok/s, the decode at 5.2-5.5 (dev 4.5-5.7, v2.2.0 5.1-5.6).
+
+deepseek_v4's and deepseek_v41's chains plan their compressed rows for the served context, which past the
+device's budget split: the split leaves a prompt step the same room (256 rows, the tier's staging room and a
+margin), and the tier gives nothing back for it (the whole mirror does not fit at a million tokens anyway). DeepSeek
+V4 Flash UD-IQ1_S on that card had 1025 MiB of split rows on the device and prompt chunks of 224 rows (v2.2.0: 512);
+with the room, 625 MiB (7808 positions a layer, a row's newest 3968) and chunks of 256 rows, a 1000-token prompt
+15.4-19.3 -> 16.2-19.7 tok/s, the decode the same (6.1-6.3).
 
 ## Adding an engine to the tier
 

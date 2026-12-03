@@ -46,7 +46,12 @@
  * recurrent state on the CPU from the prefix record and runs there from then on
  * (q36cc_recover, as q36c_recover). COLI_CUDA_CHAIN_FAULT=n fakes it at the n-th
  * frame, for the tests. */
+#include "coli_kv_plan.h"   /* COLI_KV_PLAN: the KV for the whole context at once */
 #include "cuda_chain.h"
+#include "qwen36_cuda_profile.h"
+#include "qwen36_cuda_checkpoint.h"
+
+enum { Q36CC_REQUEST_IDLE, Q36CC_REQUEST_PREFILL, Q36CC_REQUEST_DECODE };
 
 #define Q36CC_HOST 0
 #define Q36CC_DEV  1
@@ -65,11 +70,15 @@ typedef struct {
 #define Q36CC_PROMO_WIN 64     /* decode steps the brake looks back on (q36cc_promote) */
 typedef struct {
     int ok, failed;
+    unsigned prefill_permissions, decode_permissions, active_permissions;
+    int request_phase, swiglu_pair_rows;
+    int device_profile;   /* the selected Q36_GPU_* for this model and CUDA device */
     int dev;                                   /* the CUDA ordinal every matrix sits on */
     int n, head;                               /* every layer, and lm_head, on the device */
     int rows;                                  /* scratch capacity in rows */
-    int cap;                                   /* the host's kv_cap the mirrors follow */
+    int cap, host_cap;                         /* the host's kv_cap the mirrors follow */
     CcBuf *prm;                                /* every norm / conv / DeltaNet parameter */
+    size_t o_hd[8]; CcBuf *hdx;                /* prism.hadamard: each sign vector's offset in prm, a rotated input's rows */
     size_t *o_in, *o_post, *o_qn, *o_kn, *o_conv, *o_dn, o_final;
     size_t *o_snk;                             /* Flint: a layer's sink logits in prm */
     size_t *o_ra, *o_rf, *o_pre, *o_pf;        /* Muse Spark: residual gates (alpha | beta), pre_en, post_fn */
@@ -94,6 +103,7 @@ typedef struct {
     int dn_where, host_zero;
     CcBuf *x, *nrm, *tmp, *q, *k, *v, *ctx, *qkvz, *ab, *cv, *dny, *h2, *lg, *gs, *us, *hs, *ds, *sgd, *fin, *out;
     CcBuf *h2d, *lgd, *kvd, *outd, *xd, *lfd, *routed, *cs;
+    int kv_slot, pend_books, pend_n, pend_pb, pend_slot;
     CcBuf *csd;   /* cs on the device: every RoPE of a step reads it there, not over the bus */
     CcBuf *kg, *vg;   /* a long step's window over a ring: its rows before the step and the step's (q36cc_attention) */
     CcBuf *agb, *lat, *latd;   /* Muse Spark: the attention gate's rows, the experts' input rows */
@@ -105,6 +115,7 @@ typedef struct {
     int dm_on, dm_fmt, dm_gs, dm_read, dm_held;
     unsigned dm_epoch, dm_seq;
     int *dm_nres;   /* a layer's experts the table lacks (dm_part = any) */
+    int dm_partial;    /* at least one expert is off the card, including staged host experts */
     int dm_stage_dirty;   /* the staged table is behind the residents */
     /* promotions (q36cc_promote): the rate a step, a ring of page-locked staging slots the
      * newcomers' bytes go up from, the pairs whose copies are in flight */
@@ -128,6 +139,7 @@ typedef struct {
      * to: dm_frx each expert's first region in dm_fr (-1: none), dm_used and dm_rfr a layer's list */
     int dm_routed, dm_routed_said, *dm_frx; uint8_t *dm_used; CcFetch *dm_rfr; unsigned long long dm_routed_steps;
     int rows_max;   /* a prompt chunk's rows (q36cc_rows_max) */
+    int plan_said;  /* the mirrors planned short of the context (q36cc_plan_room), said once */
     CcBuf *dm_tab, *dm_ids, *dm_w, *dm_idsd, *dm_wd, *dm_hid, *dm_y, *dm_hy, *dm_dfl, *dm_hfl;
     float *dm_g, *dm_u, *dm_hh;
     unsigned long long dm_steps, dm_hyb, dm_pairs;   /* layer steps in the frame, the hybrid ones, slots the host computed */
@@ -145,6 +157,50 @@ typedef struct {
 static int g_cuda_chain = 0;     /* COLI_CUDA_CHAIN asked for it and the chain is up */
 static Q36CChain *q36cc_of(Model *m) { return (Q36CChain *)m->cchain; }
 static int q36cc_dm_able(Q36CChain *ch, Model *m);
+static void q36cc_set_permissions(Q36CChain *ch, unsigned mask) {
+    if (ch->active_permissions == mask) return;
+    ch->active_permissions = mask;
+    cc_set_kernel_mask(mask);
+}
+static int q36cc_permits(const Q36CChain *ch, unsigned feature) {
+    if (!ch || !ch->device_profile) return 0;
+    const unsigned mask = ch->request_phase ? ch->active_permissions : q36_default_features(ch->device_profile);
+    return (mask & feature) != 0;
+}
+static int q36cc_prompt_cache_enabled(const Q36CChain *ch) {
+    return q36cc_permits(ch, Q36_PROMPT_CACHE);
+}
+static void q36cc_begin_request(Q36CChain *ch, int reused, int fresh, int cache3090) {
+    if (!ch || !ch->device_profile || ch->failed) return;
+    const int cold = ch->frames == 0;
+    ch->swiglu_pair_rows = 0;
+    if (ch->device_profile == Q36_GPU_PRO6000) {
+        if (reused == 0 && (fresh == 2048 || fresh == 4096 || fresh == 8192 || fresh == 16384))
+            ch->swiglu_pair_rows = fresh == 2048 ? 2048 : 4096;
+        else if ((reused == 720 && fresh == 1234) || (reused == 1986 && fresh == 2262) ||
+                 (reused == 4335 && fresh == 1406))
+            ch->swiglu_pair_rows = fresh;
+    }
+    ch->request_phase = Q36CC_REQUEST_PREFILL;
+    ch->prefill_permissions = q36_request_features(ch->device_profile, reused, fresh, cold, 0, cache3090);
+    ch->decode_permissions = q36_request_features(ch->device_profile, reused, fresh, cold, 1, cache3090);
+    q36cc_set_permissions(ch, ch->prefill_permissions);
+}
+/* Single forwards release only the request phase they opened. */
+static Q36CChain *q36cc_begin_if_idle(Model *m, int reused, int fresh) {
+    Q36CChain *ch = g_cuda_chain ? q36cc_of(m) : NULL;
+    if (!ch || !ch->device_profile || ch->failed || ch->request_phase) return NULL;
+    q36cc_begin_request(ch, reused, fresh, 0);
+    return ch;
+}
+static void q36cc_end_request(Q36CChain *ch) {
+    if (!ch || !ch->device_profile || ch->failed) return;
+    ch->swiglu_pair_rows = 0;
+    ch->request_phase = Q36CC_REQUEST_IDLE;
+    q36cc_set_permissions(ch, q36_default_features(ch->device_profile));
+}
+
+static void q36cc_dm_flush_books(Q36CChain *ch, Model *m);
 
 /* on unless COLI_CUDA_CHAIN=0: the chain took 34 -> 59 tok/s of decode on Qwen3.6-35B int4-g64, 85 with its
  * routed experts in the frame (an RTX PRO 4000); q36cc_setup declines where it cannot run */
@@ -165,7 +221,12 @@ static void q36cc_recover(Model *m, int upto) {
     Q36CChain *ch = q36cc_of(m);
     Cfg *c = &m->c; int D = c->hidden;
     g_cuda_chain = 0;
-    if (ch) { ch->failed = 1; ch->dn_where = Q36CC_HOST; ch->host_zero = 0; ch->snap_valid = 0; }
+    if (ch) {
+        q36cc_dm_flush_books(ch, m);
+        if (ch->device_profile) cc_select_qwen36_profile(0);
+        ch->device_profile = Q36_GPU_NONE;
+        ch->failed = 1; ch->dn_where = Q36CC_HOST; ch->host_zero = 0; ch->snap_valid = 0;
+    }
     for (int i = 0; i < c->n_layers; i++) {
         if (c->is_attn[i]) continue;
         memset(m->DN_rec[i], 0, q36_rec_cells(c) * sizeof(float));
@@ -259,6 +320,19 @@ static int q36cc_kvh(void) {
     if (on < 0) { const char *e = getenv("COLI_CUDA_KV16"); on = !(e && *e == '0'); }
     return on && q36_kv16() && cc_kvh_ready();
 }
+static int q36cc_norm_enabled(const Q36CChain *ch) {
+    if (!ch->device_profile) return 0;
+    const char *mode = getenv("COLI_CUDA_NORM_PLAIN");
+    return mode ? strcmp(mode, "1") != 0 : q36cc_permits(ch, Q36_FUSED_NORM);
+}
+static int q36cc_swiglu_override(void) {
+    const char *e = getenv("COLI_CUDA_FUSED_SWIGLU");
+    return e ? *e != '0' : -1;
+}
+static int q36cc_shared_swiglu(const Q36CChain *ch) {
+    int override = q36cc_swiglu_override();
+    return (override < 0 ? q36cc_permits(ch, Q36_SHARED_SWIGLU) : override) && cc_matmul_swiglu_ready();
+}
 static size_t q36cc_kves(void) { return q36cc_kvh() ? 2 : sizeof(float); }   /* a mirror's element */
 /* a step's float32 K or V rows into a mirror */
 static int q36cc_kv_put(CcBuf *dst, CcBuf *src, const CcRegion *r, int n) {
@@ -282,18 +356,21 @@ static int q36cc_attn_wc(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, 
  * as float32: the tier's room for them. A float16 mirror takes half, and the half it leaves goes
  * to the prompt's chunk rows: with the tier's room halved, Flint UD-Q3_K_XL with 7 GiB free on
  * an RTX PRO 4000 took 2048 rows a chunk instead of 4096, its 4K-token prompt 1768 -> 1190 tok/s */
+/* the KV mirrors' bytes at ctx positions, at the mirror's own element (float16 unless COLI_CUDA_KV16=0): counted
+ * in floats, a float16 mirror's reserve was twice its size, and at 64K positions Qwen3.8-27B UD-Q4_K_XL's trunk lost
+ * 21 matrices to the CPU on a 24 GB card and the chain stayed off (9.4 tok/s against 20.7) */
 static size_t q36cc_mirror_at(Model *m, int ctx) {
     Cfg *c = &m->c;
     if (ctx < 1) return 0;
     int R = c->win_layer && cc_attn_wr_ready() ? q36_ring_for(c, ctx) : 0;
-    size_t row = (size_t)c->kv_heads * c->k_head_dim * 2 * sizeof(float), kv = 0;
+    size_t row = (size_t)c->kv_heads * c->k_head_dim * 2 * q36cc_kves(), kv = 0;
     for (int i = 0; i < c->n_layers; i++)
         if (c->is_attn[i]) kv += row * (size_t)(R && c->win_layer[i] ? R : ctx);
     return kv;
 }
 static size_t q36cc_mirror_bytes(Model *m, int ctx) {
     Cfg *c = &m->c;
-    if (ctx < 1 || !(c->win_layer || c->attn_sinks)) return 0;
+    if (ctx < 1 || !(c->win_layer || c->attn_sinks || coli_kv_plan())) return 0;   /* planned: every model's (coli_kv_plan.h) */
     size_t kv = q36cc_mirror_at(m, ctx), fr = 0, tot = 0;
     if (coli_cuda_mem_info(0, &fr, &tot) && tot && kv > tot / 2) kv = tot / 2;
     return kv;
@@ -332,7 +409,7 @@ static void q36cc_free_own(Q36CChain *ch, Model *m) {
 /* The chain on the device, at startup after the tier placed the trunk: every layer's
  * matrices found on one device, the parameter arena, the chain's own small tensors and
  * the DeltaNet state. NULL = the chain cannot run (the message says why). */
-static Q36CChain *q36cc_setup(Model *m, int mux_slots) {
+static Q36CChain *q36cc_setup(Model *m, int mux_slots, const Q36Checkpoint *checkpoint) {
     Cfg *c = &m->c; int L = c->n_layers, D = c->hidden;
     if (m->cchain) return ((Q36CChain *)m->cchain)->ok ? (Q36CChain *)m->cchain : NULL;
     if (!cc_available()) { fprintf(stderr, "[chain] qwen36: the CUDA backend has no chain (an older DLL); the per-matrix path\n"); return NULL; }
@@ -347,6 +424,12 @@ static Q36CChain *q36cc_setup(Model *m, int mux_slots) {
                         "room, and runs its prompts and every conversation's decode rows (COLI_VK_CHAIN_MUX caps the places)\n", mux_slots);
     if (c->lfm3 && !cc_lfm3_ready()) {
         fprintf(stderr, "[chain] qwen36: the CUDA backend has no LFM3 convolution and head gate (an older DLL); the per-matrix path\n");
+        return NULL;
+    }
+    if (g_hd_block && (!cc_hadamard_ready() || g_hd_block > 8192 || c->n_experts > 0 || c->muse || c->lfm3)) {
+        fprintf(stderr, "[chain] qwen36: %s; the per-matrix path\n", !cc_hadamard_ready() ?
+                "the CUDA backend has no prism.hadamard rotation (an older DLL)" :
+                "prism.hadamard's rotation on the chain covers the dense Qwen3.5 layers and blocks up to 8192 only");
         return NULL;
     }
     if (c->muse && !cc_muse_ready()) {
@@ -432,11 +515,21 @@ static Q36CChain *q36cc_setup(Model *m, int mux_slots) {
 #undef Q36CC_TAKE
     ch->head = 1;
     if (!cc_init(ch->dev)) { fprintf(stderr, "[chain] qwen36: the chain's context on device %d did not come up\n", ch->dev); return NULL; }
+    const char *draft = getenv("COLI_DFLASH"), *mtp = getenv("Q36_MTP");
+    ch->device_profile = cc_select_qwen36_profile(!g_gguf && g_expert_is_int4 && c->expert_gs == 64 && !c->muse && !c->lfm3 &&
+                              D == 2048 && L == 40 && c->n_experts == 256 && c->topk == 8 && c->inter == 512 &&
+                              c->q_heads == 16 && c->kv_heads == 2 && c->head_dim == 256 && c->k_head_dim == 256 &&
+                              mux_slots <= 1 && !(draft && *draft) && !(mtp && !strcmp(mtp, "1")) &&
+                              cc_probe_qwen36_profile() && q36_checkpoint_matches(&m->S, checkpoint));
+    q36cc_end_request(ch);
     /* the parameter arena: offsets, then one upload */
+    const char *norm_mode = ch->device_profile ? getenv("COLI_CUDA_NORM_PLAIN") : NULL;
+    const int norm_arena = ch->device_profile && (norm_mode ? strcmp(norm_mode, "1") != 0 :
+                                        (q36_device_features(ch->device_profile) & Q36_FUSED_NORM) != 0);
     size_t np = 0;
     int vh = c->dn_vheads, conv_dim = c->dn_conv_dim, convk = c->dn_convk;
     for (int i = 0; i < L; i++) {
-        ch->o_in[i] = np; np += D; ch->o_post[i] = np; np += D;
+        ch->o_in[i] = np; np += D; ch->o_post[i] = np; np += norm_arena && m->L[i].sh_gate ? 2 * (size_t)D : (size_t)D;
         if (c->lfm3) { ch->o_po[i] = np; np += D; ch->o_pff[i] = np; np += D; }
         if (c->lfm3 && !c->is_attn[i]) { ch->o_conv[i] = np; np += (size_t)conv_dim * convk; }
         else if (c->is_attn[i]) {
@@ -453,12 +546,14 @@ static Q36CChain *q36cc_setup(Model *m, int mux_slots) {
         }
     }
     ch->o_final = np; np += D;
+    for (int k = 0; k < g_hd_n; k++) { ch->o_hd[k] = np; np += (size_t)g_hd_width[k]; }   /* prism.hadamard's signs */
     float *arena = calloc(np, sizeof(float));
-    if (!arena) return NULL;
+    if (!arena) { if (ch->device_profile) cc_select_qwen36_profile(0); return NULL; }
     for (int i = 0; i < L; i++) {
         Layer *l = &m->L[i];
         memcpy(arena + ch->o_in[i], l->in_ln, D * sizeof(float));
         memcpy(arena + ch->o_post[i], l->post_ln, D * sizeof(float));
+        if (norm_arena && l->sh_gate) memcpy(arena + ch->o_post[i] + D, l->sh_gate, D * sizeof(float));
         if (c->lfm3) {
             memcpy(arena + ch->o_po[i], l->post_op, D * sizeof(float));
             memcpy(arena + ch->o_pff[i], l->post_ffn, D * sizeof(float));
@@ -482,6 +577,7 @@ static Q36CChain *q36cc_setup(Model *m, int mux_slots) {
         }
     }
     memcpy(arena + ch->o_final, m->final_norm, D * sizeof(float));
+    for (int k = 0; k < g_hd_n; k++) memcpy(arena + ch->o_hd[k], g_hd_sign[k], (size_t)g_hd_width[k] * sizeof(float));
     ch->prm = cc_buf(np * sizeof(float), CC_DEV);
     int ok = ch->prm && cc_begin() && cc_write(ch->prm, 0, arena, np * sizeof(float)) && cc_submit(1);
     free(arena);
@@ -529,6 +625,7 @@ static Q36CChain *q36cc_setup(Model *m, int mux_slots) {
     if (!ok) {
         fprintf(stderr, "[chain] qwen36: device memory for the chain's parameters refused; the per-matrix path\n");
         q36cc_free_own(ch, m);
+        if (ch->device_profile) cc_select_qwen36_profile(0);
         return NULL;
     }
     ch->n = L;
@@ -543,10 +640,27 @@ static Q36CChain *q36cc_setup(Model *m, int mux_slots) {
                     "%.1f MiB of router, b|a and gate rows, %.0f MB of DeltaNet state\n",
             L, ch->dev, ch->n_attn, np * 4 / 1048576.0, own / 1048576.0,
             (double)(L - ch->n_attn) * ((double)vh * c->dn_kdim * c->dn_vdim + (double)conv_dim * (convk - 1)) * 4 / 1e6);
+    if (norm_arena) fprintf(stderr, "[chain] qwen36: %s\n", cc_ew_norm_ready() ? "a residual sum and the norm after it in one launch (ew_norm)"
+                                                                : "a residual sum and the norm after it in two launches (an older DLL: no ew_norm)");
+    if (ch->device_profile && !q36_has_request_rules(ch->device_profile)) fprintf(stderr, "[chain] qwen36: %s\n", q36cc_shared_swiglu(ch) ? "the shared expert's gate, up and SwiGLU in one launch (matmul_swiglu)"
+                                                                  : "the shared expert's gate, up and SwiGLU in three launches");
     return ch;
 }
 
 /* the scratch buffers for `rows` rows */
+/* prism.hadamard (qwen36.c q36_hd_row): a matrix the file rotated reads its input rows rotated, into ch->hdx first;
+ * any other is cc_matmul. w: the host's matrix the tensor holds (NULL: never rotated). */
+static int q36cc_hd_in(Q36CChain *ch, const QW *w, CcBuf *x, size_t xo, int n) {
+    int k = 0;
+    while (k < g_hd_n && g_hd_width[k] != w->I) k++;
+    if (k == g_hd_n || !ch->hdx || (size_t)n * w->I * sizeof(float) > cc_bytes(ch->hdx)) return 0;
+    CcHadamard p = {n, w->I, g_hd_block, w->hd_rep, w->hd_nk, (int)xo, 0, (int)ch->o_hd[k], 1.f / sqrtf((float)g_hd_block)};
+    return cc_hadamard(x, ch->prm, ch->hdx, &p);
+}
+static int q36cc_mm(Q36CChain *ch, ColiCudaTensor *t, const QW *w, CcBuf *x, size_t xo, CcBuf *y, size_t yo, int n) {
+    if (!w || !w->hd) return cc_matmul(t, x, xo, y, yo, n);
+    return q36cc_hd_in(ch, w, x, xo, n) && cc_matmul(t, ch->hdx, 0, y, yo, n);
+}
 static int q36cc_bufs(Q36CChain *ch, Model *m, int rows) {
     Cfg *c = &m->c; int D = c->hidden, H = c->q_heads, KV = c->kv_heads, hd = c->head_dim;
     int qo = H * c->q_head_dim, kvo = KV * c->k_head_dim, vd = c->dn_vheads * c->dn_vdim;
@@ -574,6 +688,11 @@ static int q36cc_bufs(Q36CChain *ch, Model *m, int rows) {
     if (ok && c->lfm3)
         ok = cc_reserve(&ch->qkvz, r * 3 * D * F, CC_DEV) && cc_reserve(&ch->agb, r * H * F, CC_DEV) &&
              cc_reserve(&ch->cs, 2 * r * c->rotary_dim * F, CC_UP) && cc_reserve(&ch->csd, 2 * r * c->rotary_dim * F, CC_DEV);
+    if (ok && g_hd_block) {   /* prism.hadamard: a rotated input, as wide as the widest sign vector */
+        int wmax = 0;
+        for (int k = 0; k < g_hd_n; k++) if (g_hd_width[k] > wmax) wmax = g_hd_width[k];
+        ok = cc_reserve(&ch->hdx, r * (size_t)wmax * F, CC_DEV);
+    }
     if (ok && m->kv_ring && cc_attn_wr_ready())   /* the device's rings: a long step's window, linear */
         ok = cc_reserve(&ch->kg, (r + c->window) * kvo * q36cc_kves(), CC_DEV) && cc_reserve(&ch->vg, (r + c->window) * kvo * q36cc_kves(), CC_DEV);
     return ok;
@@ -595,16 +714,20 @@ static int q36cc_kv_up(CcBuf *dst, size_t at, const void *base, int64_t idx, siz
  * reads one (cc_attn_wr; an older backend: a mirror of the cache's length, filled from the
  * host's ring): position t in row t % ring on both sides. 0 for a full layer. */
 static int q36cc_ring(Model *m, int i) { return cc_attn_wr_ready() && q36_kv_rows(m, i) != m->max_t ? m->kv_ring : 0; }
-/* the KV mirrors at the host's capacity (a cache that grew is mirrored again) */
-static int q36cc_mirror(Q36CChain *ch, Model *m) {
+#define Q36CC_CONV_ROWS 2048
+static int q36cc_exact_cap(Q36CChain *ch, Model *m, int upto);
+/* Reallocate at the host capacity (or what the plan holds, q36cc_exact_cap; upto the positions the step reaches).
+ * The caller reloads valid KV rows after a resize. */
+static int q36cc_mirror_exact(Q36CChain *ch, Model *m, int upto) {
     Cfg *c = &m->c; int KV = c->kv_heads;
-    if (ch->cap != m->kv_cap) {
+    const int cap = q36cc_exact_cap(ch, m, upto);
+    if (ch->cap != cap) {
         for (int i = 0; i < c->n_layers; i++) {
             if (!c->is_attn[i]) continue;
             cc_free(ch->kc[i]); cc_free(ch->vc[i]); ch->kc[i] = ch->vc[i] = NULL;
             ch->kv_valid[i] = 0;
             int R = q36cc_ring(m, i);
-            ch->kv_rows[i] = R ? R : m->kv_cap;
+            ch->kv_rows[i] = R ? R : cap;
             size_t bytes = (size_t)KV * ch->kv_rows[i] * c->k_head_dim * q36cc_kves();
             ch->kc[i] = cc_buf(bytes, CC_DEV);
             ch->vc[i] = cc_buf(bytes, CC_DEV);
@@ -613,12 +736,146 @@ static int q36cc_mirror(Q36CChain *ch, Model *m) {
              * outside: in a ring those rows are other positions', or never written */
             if (R && (!cc_zero(ch->kc[i], 0, bytes / sizeof(float)) || !cc_zero(ch->vc[i], 0, bytes / sizeof(float)))) { ch->cap = 0; return 0; }
         }
-        ch->cap = m->kv_cap;
+        ch->cap = cap;
     }
+    return 1;
+}
+static void q36cc_room_from_tier(Q36CChain *ch, size_t need);
+static size_t q36cc_mirror_held(Q36CChain *ch, Model *m);
+static size_t q36cc_row_bytes(const Model *m);
+static int q36cc_rows_max(Q36CChain *ch, Model *m);
+/* The room planned mirrors take at first where the tier gave part of the mirrors' room to its experts so that every
+ * one fits (qt_mirror_room): that room, and at most what leaves the device a prompt chunk of the chain's rows (the
+ * scratch not yet held) and a margin beside it, `own` the bytes the mirrors being planned hold now; (size_t)-1, the
+ * whole context's. The room alone left Qwen3.6-35B-A3B Q4_K_M at the 128K default on an RTX PRO 4000 too little
+ * beside a whole context's mirror for a 2670-token prompt's 1.17 GB of chunk: the prompt on the per-matrix path at
+ * 128 tok/s. */
+static size_t q36cc_plan_room(Q36CChain *ch, Model *m, size_t own) {
+    size_t room = qt_mirror_room(), fr = 0, tot = 0;
+    if (room == (size_t)-1 || !coli_cuda_mem_info(ch->dev, &fr, &tot)) return room;
+    const size_t row = q36cc_row_bytes(m), rows = (size_t)q36cc_rows_max(ch, m);
+    const size_t chunk = rows * row, held = (size_t)ch->rows * row;
+    const size_t floor = (chunk > held ? chunk - held : 0) + ((size_t)256 << 20), av = fr + own;
+    if (av <= floor) return 0;
+    return av - floor < room ? av - floor : room;
+}
+/* The positions planned mirrors take (coli_kv_plan): `top`, or the ones q36cc_plan_room holds and at least `need`
+ * and an eighth more; past them they grow an eighth more at a time, the room taken back from the tier
+ * (q36cc_room_from_tier, q36cc_conv_room). */
+static int q36cc_plan_cap(Q36CChain *ch, Model *m, int top, int need, size_t own) {
+    const size_t room = q36cc_plan_room(ch, m, own);
+    if (room == (size_t)-1 || q36cc_mirror_at(m, top) <= room) return top;
+    int fit = 0;
+    for (int t = 1024; t <= top; t += 1024) { if (q36cc_mirror_at(m, t) > room) break; fit = t; }
+    int grow = need + (need / 8 > 1024 ? need / 8 : 1024);
+    grow = (grow + 1023) / 1024 * 1024;
+    int cap = fit > grow ? fit : grow;
+    if (cap > top) cap = top;
+    if (!ch->plan_said && cap < top) {
+        ch->plan_said = 1;
+        fprintf(stderr, "[chain] qwen36: the KV mirrors planned for %d of the %d positions (%.2f GB, beside every expert and a "
+                        "%d-row prompt chunk); past them they grow by taking experts back\n",
+                cap, top, q36cc_mirror_at(m, cap) / 1e9, q36cc_rows_max(ch, m));
+    }
+    return cap;
+}
+/* The exact mirror's positions (a chain without the prompt cache: a card without a profile): the host's capacity, or
+ * where the tier took part of the mirrors' room for its experts what the plan holds (q36cc_plan_cap) and at least the
+ * step's positions, a mirror that holds them already kept. The host's capacity alone held Qwen3.6-35B-A3B Q4_K_M's
+ * whole 128K context (2.68 GB) on an RTX PRO 4000 with 0.03 GB left: a 2670-token prompt's chunk refused, the prompt
+ * on the per-matrix path at 129 tok/s. */
+static int q36cc_exact_cap(Q36CChain *ch, Model *m, int upto) {
+    if (!coli_kv_plan() || qt_mirror_room() == (size_t)-1) return m->kv_cap;
+    int need = upto > Q36CC_CONV_ROWS ? upto : Q36CC_CONV_ROWS;
+    if (need > m->kv_cap) need = m->kv_cap;
+    if (ch->cap >= need && ch->cap <= m->kv_cap) return ch->cap;
+    return q36cc_plan_cap(ch, m, m->kv_cap, need, q36cc_mirror_held(ch, m));
+}
+/* upto: the positions the step reaches (0: none yet) */
+static int q36cc_mirror(Q36CChain *ch, Model *m, int upto) {
+    if (!q36cc_prompt_cache_enabled(ch)) return q36cc_mirror_exact(ch, m, upto);
+    /* the host's capacity, or where the tier took part of the mirrors' room for its experts (q36cc_plan_cap) the
+     * positions the step reaches: planned, the host holds the whole context from the first request */
+    int hold = m->kv_cap;
+    if (coli_kv_plan() && qt_mirror_room() != (size_t)-1) {
+        hold = upto > Q36CC_CONV_ROWS ? upto : Q36CC_CONV_ROWS;
+        if (hold > m->kv_cap) hold = m->kv_cap;
+    }
+    if (ch->cap > 0 && ch->host_cap == m->kv_cap && ch->cap >= hold) return 1;
+    Cfg *c = &m->c; int KV = c->kv_heads, hd = c->k_head_dim;
+    const int top = qwen36_max_ctx() > m->kv_cap ? qwen36_max_ctx() : m->kv_cap;
+    int need = hold > Q36CC_CONV_ROWS ? hold : Q36CC_CONV_ROWS;
+    if (need > top) need = top;
+    int cap = ch->cap;
+    /* planned: the whole context at the first, never grown (coli_kv_plan.h), unless the tier took part of the mirrors'
+     * room for every expert (q36cc_plan_cap) */
+    if (cap < need && coli_kv_plan()) cap = q36cc_plan_cap(ch, m, top, need, q36cc_mirror_held(ch, m));
+    if (cap < need) {
+        cap = need + (need / 8 > 1024 ? need / 8 : 1024);
+        cap = (cap + 1023) / 1024 * 1024;
+        if (cap > top) cap = top;
+    }
+    {   /* a mirror past the tier's room for it: what the device lacks from the tier */
+        size_t want = q36cc_mirror_at(m, cap), held = 0;
+        for (int i = 0; i < c->n_layers; i++) if (c->is_attn[i] && ch->kc[i]) held += 2 * cc_bytes(ch->kc[i]);
+        if (want > held) q36cc_room_from_tier(ch, want - held + ((size_t)256 << 20));
+    }
+    CcBuf *old[256]; int n_old = 0, in_f = 0;
+    for (int i = 0; i < c->n_layers; i++) {
+        if (!c->is_attn[i]) continue;
+        int R = q36cc_ring(m, i), rows = R ? R : cap;
+        if (ch->kc[i] && ch->vc[i] && ch->kv_rows[i] == rows) continue;
+        size_t bytes = (size_t)KV * rows * hd * q36cc_kves();
+        CcBuf *kc = cc_buf(bytes, CC_DEV), *vc = cc_buf(bytes, CC_DEV);
+        if ((!kc || !vc) && n_old > 0) {
+            cc_free(kc); cc_free(vc);
+            if (in_f) { if (!cc_submit(1)) { while (n_old > 0) cc_free(old[--n_old]); ch->cap = 0; return 0; } in_f = 0; }
+            while (n_old > 0) cc_free(old[--n_old]);
+            kc = cc_buf(bytes, CC_DEV); vc = cc_buf(bytes, CC_DEV);
+        }
+        if (!kc || !vc) {
+            cc_free(kc); cc_free(vc);
+            if (in_f) cc_submit(1);
+            while (n_old > 0) cc_free(old[--n_old]);
+            ch->cap = 0; return 0;
+        }
+        int valid = !R && ch->kc[i] && ch->vc[i] ? ch->kv_valid[i] : 0, ostride = ch->kv_rows[i];
+        if (valid > ostride) valid = ostride;
+        if (valid > rows) valid = rows;
+        int ok = 1;
+        /* the tensor cores' attention reads whole blocks of keys and masks the window's
+         * outside: in a ring those rows are other positions', or never written */
+        if (R) ok = cc_zero(kc, 0, bytes / sizeof(float)) && cc_zero(vc, 0, bytes / sizeof(float));
+        else if (valid > 0) {
+            CcRegion rk[64], rv[64];
+            for (int h = 0; h < KV; h++)
+                rk[h] = rv[h] = (CcRegion){(size_t)h * rows * hd, (size_t)h * ostride * hd, (size_t)valid * hd};
+            if (!in_f) { ok = cc_begin(); in_f = ok; }
+            ok = ok && q36cc_kv_copy(kc, ch->kc[i], rk, KV) && q36cc_kv_copy(vc, ch->vc[i], rv, KV);
+        }
+        if (ch->kc[i]) old[n_old++] = ch->kc[i];
+        if (ch->vc[i]) old[n_old++] = ch->vc[i];
+        ch->kc[i] = kc; ch->vc[i] = vc;
+        ch->kv_valid[i] = ok ? valid : 0;
+        ch->kv_rows[i] = rows;
+        if (!ok) {
+            if (in_f) cc_submit(1);
+            while (n_old > 0) cc_free(old[--n_old]);
+            ch->cap = 0; return 0;
+        }
+    }
+    if (in_f && !cc_submit(1)) {
+        while (n_old > 0) cc_free(old[--n_old]);
+        for (int i = 0; i < c->n_layers; i++) ch->kv_valid[i] = 0;
+        ch->cap = 0; return 0;
+    }
+    while (n_old > 0) cc_free(old[--n_old]);
+    ch->cap = cap; ch->host_cap = m->kv_cap;
     return 1;
 }
 static int q36cc_scratch(Q36CChain *ch, Model *m, int rows) {
     Cfg *c = &m->c; int D = q36_eh(c) > c->hidden ? q36_eh(c) : c->hidden;   /* the routed sum's width */
+    if (ch->pend_books && rows > ch->rows) q36cc_dm_flush_books(ch, m);
     if (!q36cc_bufs(ch, m, rows)) return 0;
     if (ch->rows < rows) {
         float *hr = realloc(ch->host_routed, (size_t)rows * D * sizeof(float));
@@ -630,6 +887,7 @@ static int q36cc_scratch(Q36CChain *ch, Model *m, int rows) {
 
 /* ---- state between the host and the device ----------------------------------- */
 static int q36cc_sync_one(Model *m, Q36CChain *ch) {
+    if (ch && ch->pend_books) q36cc_dm_flush_books(ch, m);
     if (!ch || !ch->ok || ch->dn_where != Q36CC_DEV) return 1;
     Cfg *c = &m->c;
     size_t nr = q36_rec_cells(c), nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
@@ -650,7 +908,9 @@ static void q36cc_sync_host(Model *m) {
 static void q36cc_host_wrote(Model *m, int zero) {
     Q36CChain *ch = q36cc_of(m);
     if (!ch || !ch->ok) return;
+    q36cc_dm_flush_books(ch, m);
     ch->dn_where = Q36CC_HOST; ch->host_zero = zero; ch->snap_valid = 0;
+    if (zero && ch->kv_valid) for (int i = 0; i < m->c.n_layers; i++) ch->kv_valid[i] = 0;
 }
 /* A CPU step from pos_base: the host state current before it, the device's stale after. */
 static void q36cc_cpu_step(Model *m, int pos_base) {
@@ -700,7 +960,6 @@ static void q36cc_conv_free(Model *m, Q36ccConv *v) {
     free(v->rec); free(v->ring); free(v->kc); free(v->vc); free(v->kv_valid); free(v->kv_rows);
     memset(v, 0, sizeof *v); v->slot = -1;
 }
-#define Q36CC_CONV_ROWS 2048
 static size_t q36cc_conv_kv_bytes(Model *m, int cap) {
     Cfg *c = &m->c; size_t b = 0;
     for (int i = 0; i < c->n_layers; i++)
@@ -730,6 +989,23 @@ static void q36cc_room_from_tier(Q36CChain *ch, size_t need) {
         if (fr >= need || !qt_chain_give_back(need - fr, q36cc_tensor_addr)) return;
     }
 }
+/* the room the planned places past the chain's own take (q36_places_plan), out of the expert budget: sized from
+ * the room the trunk leaves on the card when the tier places it (qt_reserve_fn; before the tier starts the backend
+ * has no device to ask, and the trunk's room is never theirs: the 27B's 8 places of 1.15 GiB, taken from the whole
+ * free memory, left a shared expert's gate off the card and the chain off, 1.1 tok/s). With experts on the card the
+ * places take half of that room; without (a dense model), all of it but 1 GiB for the prompts' buffers. */
+static Model *g_q36cc_plan_model;
+static size_t q36cc_places_reserve(size_t room, int experts) {
+    size_t b = 0;
+    const size_t gib = (size_t)1 << 30;
+    if (g_q36cc_plan_model && g_q36_mux_slots > 1 && coli_kv_plan())
+        q36_places_plan(g_q36cc_plan_model, q36cc_kves(), experts ? room : (room > gib ? 2 * (room - gib) : 0), &b);
+    return b;
+}
+static void q36cc_places_plan_at_tier(Model *m) {
+    g_q36cc_plan_model = m;
+    qt_reserve_fn(q36cc_places_reserve);
+}
 /* room for `bytes` more (and 512 MiB): the least recently used places' KV mirrors go first */
 static int q36cc_conv_room(Q36CChain *ch, Model *m, int keep, size_t bytes) {
     const size_t margin = (size_t)512 << 20;
@@ -740,7 +1016,7 @@ static int q36cc_conv_room(Q36CChain *ch, Model *m, int keep, size_t bytes) {
             if (j == keep || v->used == ch->conv_clock || !v->cap || j == ch->conv_cur) continue;
             if (k < 0 || v->used < ch->conv[k].used) k = j;
         }
-        if (k < 0) {   /* no other place's mirrors left to take: the expert tier's memory */
+        if (k < 0 || coli_kv_plan()) {   /* no other place's mirrors left to take (planned: none taken): the expert tier's memory */
             if (q36cc_conv_avail(ch) < bytes + margin) q36cc_room_from_tier(ch, bytes + margin);
             return q36cc_conv_avail(ch) >= bytes + margin;
         }
@@ -759,7 +1035,8 @@ static int q36cc_conv_grow(Q36CChain *ch, Model *m, int k, int need) {
     Cfg *c = &m->c; int KV = c->kv_heads, kvd = c->k_head_dim;
     int cap = v->cap ? 2 * v->cap : Q36CC_CONV_ROWS;
     if (cap < need) cap = (need + 1023) / 1024 * 1024;
-    if (cap > m->kv_cap) cap = m->kv_cap;
+    if (cap > m->kv_cap || coli_kv_plan()) cap = m->kv_cap;   /* planned: the whole context at once */
+    if (coli_kv_plan()) cap = q36cc_plan_cap(ch, m, m->kv_cap, need, q36cc_conv_kv_bytes(m, v->cap));   /* or what it plans */
     if (cap < need) return 0;
     if (!q36cc_conv_room(ch, m, k, q36cc_conv_kv_bytes(m, cap) - q36cc_conv_kv_bytes(m, v->cap))) return 0;
     for (int i = 0; i < c->n_layers; i++) {
@@ -783,11 +1060,13 @@ static int q36cc_conv_new(Q36CChain *ch, Model *m) {
     const char *e = getenv("COLI_VK_CHAIN_MUX");
     int most = e && *e ? 1 + atoi(e) : g_q36_mux_slots;
     if (most > g_q36_mux_slots) most = g_q36_mux_slots;
+    if (g_q36_places_plan > 0 && most > g_q36_places_plan) most = g_q36_places_plan;
     if (ch->conv_full || ch->nconv >= most) return -1;
     size_t nr = q36_rec_cells(c) * sizeof(float);
     size_t nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1) * sizeof(float), dn = 0;
     for (int i = 0; i < L; i++) if (!c->is_attn[i]) dn += nr + nc;
-    int cap0 = m->kv_cap < Q36CC_CONV_ROWS ? m->kv_cap : Q36CC_CONV_ROWS;
+    int cap0 = m->kv_cap < Q36CC_CONV_ROWS || coli_kv_plan() ? m->kv_cap : Q36CC_CONV_ROWS;
+    if (coli_kv_plan()) cap0 = q36cc_plan_cap(ch, m, m->kv_cap, m->kv_cap < Q36CC_CONV_ROWS ? m->kv_cap : Q36CC_CONV_ROWS, 0);
     size_t need = dn + q36cc_conv_kv_bytes(m, cap0), avail = q36cc_free_bytes(ch);
     Q36ccConv v = {.slot = -1, .dn_where = Q36CC_HOST};
     int ok = need + ((size_t)512 << 20) <= avail;
@@ -817,8 +1096,11 @@ static int q36cc_conv_get(Q36CChain *ch, Model *m, int slot, int evict) {
     for (int j = 0; j < ch->nconv && k < 0; j++) if (ch->conv[j].slot < 0) k = j;
     if (k < 0) k = q36cc_conv_new(ch, m);
     if (k < 0 && evict) {
-        for (int j = 0; j < ch->nconv; j++)
+        for (int j = 0; j < ch->nconv; j++) {
+            const int s = ch->conv[j].slot;
+            if (g_q36_mux_busy && s >= 0 && s < g_q36_mux_slots && g_q36_mux_busy[s]) continue;   /* a running conversation's */
             if (ch->conv[j].used != ch->conv_clock && (k < 0 || ch->conv[j].used < ch->conv[k].used)) k = j;
+        }
         if (k < 0) return -1;
         if (k == ch->conv_cur) q36cc_conv_save(ch);
         if (!q36cc_conv_down(ch, m, &ch->conv[k])) return -1;
@@ -832,6 +1114,7 @@ static int q36cc_conv_get(Q36CChain *ch, Model *m, int slot, int evict) {
 }
 static void q36cc_mux_init(Model *m) {
     Q36CChain *ch = q36cc_of(m);
+    q36cc_dm_flush_books(ch, m);
     if (!q36cc_pool_ok(ch) || ch->conv || !(ch->conv = calloc((size_t)g_q36_mux_slots, sizeof *ch->conv))) return;
     for (int k = 0; k < g_q36_mux_slots; k++) ch->conv[k].slot = -1;
     ch->nconv = 1; ch->conv_cur = 0;
@@ -898,6 +1181,19 @@ static void q36cc_mux_leave(Model *m) {
     if (ch && ch->conv && q36cc_pool_ok(ch)) { q36cc_conv_save(ch); return; }
     q36cc_cpu_step(m, m->kv_len);
 }
+/* KV_SLOTS: can slot's conversation start now with its state on the device? Its own place, a free one, one more
+ * (opened now), or the place of a conversation whose request is not running (g_q36_mux_busy; its state goes to the
+ * host when the place is taken). Without places (a second device, a partial chain, the split) every conversation
+ * goes through the host anyway: 1. */
+static int q36cc_mux_room(Model *m, int slot) {
+    Q36CChain *ch = q36cc_of(m);
+    if (!ch || !ch->ok || !ch->conv || !q36cc_pool_ok(ch)) return 1;
+    for (int k = 0; k < ch->nconv; k++) {
+        const int s = ch->conv[k].slot;
+        if (s == slot || s < 0 || s >= g_q36_mux_slots || !g_q36_mux_busy || !g_q36_mux_busy[s]) return 1;
+    }
+    return q36cc_conv_new(ch, m) >= 0;
+}
 static void q36cc_mux_enter(Model *m, int slot) {
     Q36CChain *ch = q36cc_of(m);
     if (!ch || !ch->ok) return;
@@ -934,6 +1230,7 @@ static void q36cc_mux_host(Model *m, const Q36Row *rows, int S, int after) {
 static void q36cc_rollback(Model *m, int slot, int len) {
     Q36CChain *ch = q36cc_of(m);
     if (!ch || !ch->ok) return;
+    q36cc_dm_flush_books(ch, m);
     for (int i = 0; i < m->c.n_layers; i++) if (ch->kv_valid[i] > len) ch->kv_valid[i] = len;
     if (slot < 0 || slot >= ch->snap_valid || ch->dn_where != Q36CC_DEV) { ch->snap_valid = 0; return; }
     for (int i = 0; i < m->c.n_layers; i++) {
@@ -1025,6 +1322,13 @@ static int q36cc_norm(CcBuf *x, size_t xo, CcBuf *w, size_t wo, CcBuf *y, size_t
     CcNorm p = {rows, D, 1, (int)xo, D, D, (int)yo, D, D, (int)wo, 0, CC_NORM_ADD1, eps, 1.f};
     return cc_norm(x, w, y, &p);
 }
+/* Add or combine into the residual x, then normalize it. Use the fused operation
+ * when the backend provides it, otherwise issue the two operations in order. */
+static int q36cc_ew_norm(Q36CChain *ch, const CcEw *pe, CcBuf *b, CcBuf *cb, CcBuf *e, size_t wo, CcBuf *y, int n, int D, float eps) {
+    CcNorm p = {n, D, 1, 0, D, D, 0, D, D, (int)wo, 0, CC_NORM_ADD1, eps, 1.f};
+    if (cc_ew_norm_ready()) return cc_ew_norm(ch->x, ch->x, b, cb, e, pe, ch->prm, y, &p);
+    return cc_ew(ch->x, ch->x, b, cb, e, pe) && cc_norm(ch->x, ch->prm, y, &p);
+}
 /* The heads' output (ctx) through o_proj into tmp; Muse Spark normalises every head's
  * output first, then gates it by sigmoid(attn_gate(x)) (agb, recorded with q/k/v). */
 static int q36cc_attn_out(Q36CChain *ch, Model *m, int i, int n) {
@@ -1038,7 +1342,7 @@ static int q36cc_attn_out(Q36CChain *ch, Model *m, int i, int n) {
         CcEw g = {CC_EW_HEADGATE, n * H * hd, hd, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
         if (!cc_ew(ch->ctx, ch->ctx, ch->agb, NULL, NULL, &g)) return 0;
     }
-    return cc_matmul(ch->t_o[i], ch->ctx, 0, ch->tmp, 0, n);
+    return q36cc_mm(ch, ch->t_o[i], &m->L[i].o, ch->ctx, 0, ch->tmp, 0, n);
 }
 /* The attention's rows before its cache (q36c_attn_qkv's twin) */
 static int q36cc_attn_qkv(Q36CChain *ch, Model *m, Layer *l, int i, int n) {
@@ -1046,21 +1350,21 @@ static int q36cc_attn_qkv(Q36CChain *ch, Model *m, Layer *l, int i, int n) {
     int H = c->q_heads, KV = c->kv_heads, hd = c->head_dim, qdim = c->q_head_dim, kvd = c->k_head_dim;
     int qo = H * qdim, kvo = KV * kvd, half = c->rotary_dim / 2;
     if (c->nope_layer && c->nope_layer[i]) half = 0;   /* Flint: a layer without RoPE */
-    int ok = cc_matmul(ch->t_q[i], ch->nrm, 0, ch->q, 0, n) &&
-             cc_matmul(ch->t_k[i], ch->nrm, 0, ch->k, 0, n) &&
-             cc_matmul(ch->t_v[i], ch->nrm, 0, ch->v, 0, n);
+    int ok = q36cc_mm(ch, ch->t_q[i], &l->q, ch->nrm, 0, ch->q, 0, n) &&
+             q36cc_mm(ch, ch->t_k[i], &l->k, ch->nrm, 0, ch->k, 0, n) &&
+             q36cc_mm(ch, ch->t_v[i], &l->v, ch->nrm, 0, ch->v, 0, n);
     if (ok && (c->muse || c->lfm3)) ok = cc_matmul(ch->t_ag[i], ch->nrm, 0, ch->agb, 0, n);
     /* LFM3: a sliding layer's angles are the second table (q36cc_forward) */
     const int cso = c->lfm3 && c->win_layer && c->win_layer[i] ? ch->rows * c->rotary_dim : 0;
-    if (ok && l->qn) { CcNorm p = {n * H, hd, H, 0, qo, qdim, 0, qo, qdim, (int)ch->o_qn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
+    if (ok && l->qn) { CcNorm p = {n * H, hd, H, 0, qo, qdim, 0, qo, qdim, (int)ch->o_qn[i], 0, CC_NORM_ADD1 | (q36cc_norm_enabled(ch) && half == 32 && hd == 256 ? 16 : 0), c->eps, 1.f};
                        ok = cc_norm(ch->q, ch->prm, ch->q, &p); }
     if (ok && half) { CcRope p = {n * H, H, 0, qo, qdim, half, cso, 2 * half}; ok = cc_rope(ch->q, ch->csd, &p); }
-    if (ok && l->kn) { CcNorm p = {n * KV, kvd, KV, 0, kvo, kvd, 0, kvo, kvd, (int)ch->o_kn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
-                       ok = cc_norm(ch->k, ch->prm, ch->k, &p); }
     /* K and V as the host's cache keeps them (float16): the CPU's numbers, before anything
      * reads them. With a rotation, in the rope's launch (two launches a layer fewer: 0.8% of a
      * Qwen3.6 GGUF's decode on an RTX PRO 4000) */
     const int f16 = q36_kv16(), fused = f16 && half && cc_rope_f16_ready();
+    if (ok && l->kn) { CcNorm p = {n * KV, kvd, KV, 0, kvo, kvd, 0, kvo, kvd, (int)ch->o_kn[i], 0, CC_NORM_ADD1 | (q36cc_norm_enabled(ch) && half == 32 && kvd == 256 && (!f16 || fused) ? 16 : 0), c->eps, 1.f};
+                       ok = cc_norm(ch->k, ch->prm, ch->k, &p); }
     if (ok && half) { CcRope p = {n * KV, KV, 0, kvo, kvd, half, cso, 2 * half};
                       ok = fused ? cc_rope_f16(ch->k, ch->v, ch->csd, &p, kvd) : cc_rope(ch->k, ch->csd, &p); }
     if (ok && f16 && !fused) {
@@ -1069,7 +1373,7 @@ static int q36cc_attn_qkv(Q36CChain *ch, Model *m, Layer *l, int i, int n) {
     }
     return ok;
 }
-static int q36cc_attention(Q36CChain *ch, Model *m, Layer *l, int i, int n, int pb) {
+static int q36cc_attention(Q36CChain *ch, Model *m, Layer *l, int i, int n, int pb, int ordered_books) {
     Cfg *c = &m->c;
     int H = c->q_heads, KV = c->kv_heads, hd = c->head_dim, qdim = c->q_head_dim, kvd = c->k_head_dim;
     int qo = H * qdim, kvo = KV * kvd, gate_dim = qdim > hd ? qdim - hd : 0, ok = 1;
@@ -1117,8 +1421,18 @@ static int q36cc_attention(Q36CChain *ch, Model *m, Layer *l, int i, int n, int 
     }
     for (int s = 0; s < n; s++) for (int h = 0; h < KV; h++)
         rg[s * KV + h] = (CcRegion){((size_t)h * rows + (R ? (pb + s) % R : pb + s)) * kvd, (size_t)s * kvo + (size_t)h * kvd, (size_t)kvd};
-    ok = q36cc_kv_put(ch->kc[i], ch->k, rg, n * KV) && q36cc_kv_put(ch->vc[i], ch->v, rg, n * KV) &&
-         cc_copy(ch->kvd, ko, ch->k, 0, (size_t)n * kvo) && cc_copy(ch->kvd, ko + (size_t)ch->rows * kvo, ch->v, 0, (size_t)n * kvo);
+    ok = q36cc_kv_put(ch->kc[i], ch->k, rg, n * KV) && q36cc_kv_put(ch->vc[i], ch->v, rg, n * KV);
+    if (ok && ordered_books && ch->device_profile && q36cc_kvh() && !ch->mx_rows && R == 0 && (kvd & 1) == 0) {
+        size_t words = (size_t)n * (size_t)(kvd / 2), slot_off = ch->kv_slot ? ((size_t)ch->rows * kvo) / 2 : 0;
+        for (int h = 0; h < KV && ok; h++) {
+            size_t src_w = ((size_t)h * rows + pb) * (size_t)(kvd / 2);
+            ok = cc_copy(ch->kvd, ko + slot_off + (size_t)h * words, ch->kc[i], src_w, words) &&
+                 cc_copy(ch->kvd, ko + slot_off + (size_t)ch->rows * kvo + (size_t)h * words, ch->vc[i], src_w, words);
+        }
+    } else {
+        ok = ok && cc_copy(ch->kvd, ko, ch->k, 0, (size_t)n * kvo) &&
+             cc_copy(ch->kvd, ko + (size_t)ch->rows * kvo, ch->v, 0, (size_t)n * kvo);
+    }
     free(rg);
     CcAttn a = {n, H, KV, hd, pb, rows, 0, qo, qdim, hd, qo, qdim, gate_dim > 0, 0, H * hd, 0, 0,
                 1.f / sqrtf((float)hd), 0, 0};
@@ -1177,14 +1491,15 @@ static int q36cc_snap_tab(Q36CChain *ch, Model *m, int i, int c0, int ns, int *r
     *rec_off = i * 2 * Q36_SPEC_SNAPS * 2; *ring_off = *rec_off + Q36_SPEC_SNAPS * 2;
     return 1;
 }
-static int q36cc_deltanet(Q36CChain *ch, Model *m, Layer *l, int i, int n, int c0, int ns) {
-    Cfg *c = &m->c; (void)l;
+static int q36cc_deltanet(Q36CChain *ch, Model *m, int i, int n, int c0, int ns) {
+    Layer *l = &m->L[i];   /* its matrices' rotation (prism.hadamard) */
+    Cfg *c = &m->c;
     int vh = c->dn_vheads, CD = c->dn_conv_dim, vd = vh * c->dn_vdim, PD = CD + vd;
     /* one in_proj: rows of qkv ++ z, PD wide; two (q36cc_dnp): n rows of qkv, then n of z */
     const int two = ch->t_dnz[i] != NULL, qr = two ? CD : PD, zr = two ? vd : PD;
     const size_t z0 = two ? (size_t)n * CD : (size_t)CD;
-    int ok = cc_matmul(ch->t_dnp[i], ch->nrm, 0, ch->qkvz, 0, n) &&
-             (!two || cc_matmul(ch->t_dnz[i], ch->nrm, 0, ch->qkvz, z0, n)) &&
+    int ok = q36cc_mm(ch, ch->t_dnp[i], &l->dn_qkv, ch->nrm, 0, ch->qkvz, 0, n) &&
+             (!two || q36cc_mm(ch, ch->t_dnz[i], &l->dn_z, ch->nrm, 0, ch->qkvz, z0, n)) &&
              cc_matmul(ch->t_ab[i], ch->nrm, 0, ch->ab, 0, n);
     int rec_off = 0, ring_off = 0;
     const int one = ns > 1 && q36cc_snap_tab(ch, m, i, c0, ns, &rec_off, &ring_off);
@@ -1193,15 +1508,16 @@ static int q36cc_deltanet(Q36CChain *ch, Model *m, Layer *l, int i, int n, int c
         int s0 = ns > 1 ? r : 0, len = ns > 1 && r < ns - 1 ? 1 : n - s0, snap_row = ns && !one ? 0 : -1;
         if (one) { s0 = 0; len = n; }
         CcBuf *rs = one ? ch->snap_tab : ns ? ch->rec_snap[c0 + r][i] : NULL, *cs = one ? ch->snap_tab : ns ? ch->ring_snap[c0 + r][i] : NULL;
-        CcDnConv cp = {len, CD, c->dn_convk, s0 * qr, qr, s0 * CD, CD, snap_row, 0, (int)ch->o_conv[i], 0, one ? ring_off : 0, one ? ns : 0};
+        CcDnConv cp = {len, CD, c->dn_convk, s0 * qr, qr, s0 * CD, CD, snap_row, 0,
+                       (int)ch->o_conv[i], 0, one ? ring_off : 0, one ? ns : 0};
         CcDnRec rp = {len, vh, c->dn_kheads, c->dn_vdim, c->dn_kheads * c->dn_kdim, s0 * CD, CD, s0 * 2 * vh, 2 * vh,
                       vh + s0 * 2 * vh, 2 * vh, (int)z0 + s0 * zr, zr, s0 * vd, vd, snap_row,
-                      (g_ssm_a_direct ? 2 : 0) | (g_dn_tiled ? 4 : 0), c->eps,   /* a GGUF's layout (qwen36.c) */
+                      (g_ssm_a_direct ? 2 : 0) | (g_dn_tiled ? 4 : 0), c->eps,
                       1.f / sqrtf((float)c->dn_kdim), 0, one ? rec_off : 0, (int)ch->o_dn[i], one ? ns : 0};
         ok = cc_dnconv(ch->qkvz, ch->prm, ch->ring[i], ch->cv, cs, &cp) &&
              cc_dnrec(c->dn_kdim, ch->cv, ch->ab, ch->qkvz, ch->rec[i], ch->prm, ch->dny, rs, &rp);
     }
-    return ok && cc_matmul(ch->t_dno[i], ch->dny, 0, ch->tmp, 0, n);
+    return ok && q36cc_mm(ch, ch->t_dno[i], &l->dn_out, ch->dny, 0, ch->tmp, 0, n);
 }
 /* A multiplexed step's rows (ch->mx_rows from c0): q36c_attention_mx's twin */
 static int q36cc_attention_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, int c0) {
@@ -1235,8 +1551,8 @@ static int q36cc_deltanet_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, in
     int vh = c->dn_vheads, CD = c->dn_conv_dim, vd = vh * c->dn_vdim, PD = CD + vd;
     const int two = ch->t_dnz[i] != NULL, qr = two ? CD : PD, zr = two ? vd : PD;   /* as q36cc_deltanet */
     const size_t z0 = two ? (size_t)n * CD : (size_t)CD;
-    int ok = cc_matmul(ch->t_dnp[i], ch->nrm, 0, ch->qkvz, 0, n) &&
-             (!two || cc_matmul(ch->t_dnz[i], ch->nrm, 0, ch->qkvz, z0, n)) &&
+    int ok = q36cc_mm(ch, ch->t_dnp[i], &l->dn_qkv, ch->nrm, 0, ch->qkvz, 0, n) &&
+             (!two || q36cc_mm(ch, ch->t_dnz[i], &l->dn_z, ch->nrm, 0, ch->qkvz, z0, n)) &&
              cc_matmul(ch->t_ab[i], ch->nrm, 0, ch->ab, 0, n);
     for (int s = 0; s < n && ok; s++) {
         Q36ccConv *v = ch->mx_conv[c0 + s];
@@ -1250,7 +1566,7 @@ static int q36cc_deltanet_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, in
         ok = cc_dnconv(ch->qkvz, ch->prm, v->ring[i], ch->cv, sl >= 0 ? ch->ring_snap[sl][i] : NULL, &cp) &&
              cc_dnrec(c->dn_kdim, ch->cv, ch->ab, ch->qkvz, v->rec[i], ch->prm, ch->dny, sl >= 0 ? ch->rec_snap[sl][i] : NULL, &rp);
     }
-    return ok && cc_matmul(ch->t_dno[i], ch->dny, 0, ch->tmp, 0, n);
+    return ok && q36cc_mm(ch, ch->t_dno[i], &l->dn_out, ch->dny, 0, ch->tmp, 0, n);
 }
 /* A multiplexed step's places before its frame (q36c_mux_push's twin, the CUDA ring rules) */
 static int q36cc_mux_push(Q36CChain *ch, Model *m, int c0, int n) {
@@ -1302,30 +1618,49 @@ static int q36cc_shared(Q36CChain *ch, Model *m, Layer *l, int i, int n) {
     int ok = 1, SI = l->sh_I; (void)m;   /* shared_inter, or a Flint dense layer's MLP width */
     if (SI > 0) {
         CcEw p = {CC_EW_SWIGLU, n * SI, SI, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-        int glu = cc_matmul_glu(ch->t_shg[i], ch->t_shu[i], ch->h2, ch->hs, n);   /* the gate's and up's sums in one pass */
-        ok = glu > 0 || (glu < 0 && cc_matmul(ch->t_shg[i], ch->h2, 0, ch->gs, 0, n) &&
-                                    cc_matmul(ch->t_shu[i], ch->h2, 0, ch->us, 0, n) &&
+        int glu = -1;
+        /* prism.hadamard: gate and up read the same rotated rows (one sign vector, the hidden width's) */
+        CcBuf *in = ch->h2;
+        if (l->sh_g.hd || l->sh_u.hd) {
+            if (l->sh_g.hd != l->sh_u.hd || !q36cc_hd_in(ch, &l->sh_g, ch->h2, 0, n)) return 0;
+            in = ch->hdx;
+        }
+        if (!ch->device_profile || (q36_has_request_rules(ch->device_profile) && !q36cc_permits(ch, Q36_SHARED_SWIGLU) && q36cc_swiglu_override() < 0))
+            glu = cc_matmul_glu(ch->t_shg[i], ch->t_shu[i], in, ch->hs, n);
+        else if (q36cc_shared_swiglu(ch) && !l->sh_g.gq && !l->sh_u.gq) {
+            if (ch->request_phase == Q36CC_REQUEST_PREFILL && ch->swiglu_pair_rows == n && !ch->mx_rows &&
+                q36cc_permits(ch, Q36_SHARED_SWIGLU) && q36cc_swiglu_override() < 0 && SI == 512 &&
+                !m->c.router_sigmoid && !q36_dense_l(&m->c, i))
+                glu = cc_swiglu_pair_codes(ch->t_shg[i], ch->t_shu[i], in, ch->hs, n);
+            else
+                glu = cc_matmul_swiglu(ch->t_shg[i], ch->t_shu[i], in, 0, ch->hs, 0, n);
+        }
+        ok = glu > 0 || (glu < 0 && cc_matmul(ch->t_shg[i], in, 0, ch->gs, 0, n) &&
+                                    cc_matmul(ch->t_shu[i], in, 0, ch->us, 0, n) &&
                                     cc_ew(ch->hs, ch->gs, ch->us, NULL, NULL, &p));
-        ok = ok && cc_matmul(ch->t_shd[i], ch->hs, 0, ch->ds, 0, n);
+        ok = ok && q36cc_mm(ch, ch->t_shd[i], &l->sh_d, ch->hs, 0, ch->ds, 0, n);
     }
     if (ok && ch->t_sg[i] && !(ch->rgf[i] && n <= Q36CC_RG_ROWS)) ok = cc_matmul(ch->t_sg[i], ch->h2, 0, ch->sgd, 0, n);
     return ok;
 }
 /* x += routed + gate * shared, as moe() leaves `out` and layers_forward_range adds it */
-static int q36cc_combine(Q36CChain *ch, Model *m, int i, int n, CcBuf *routed) {
+/* with y, then x's norm (weights at wo) into y: the next layer's input norm */
+static int q36cc_combine(Q36CChain *ch, Model *m, int i, int n, CcBuf *routed, size_t wo, CcBuf *y, float eps) {
     Cfg *c = &m->c;
     if (c->muse) {   /* Muse Spark: the routed sum back to the hidden width, normalised, through the residual gate */
         const int D = c->hidden;
         CcNorm p = {n, D, 1, 0, D, D, 0, D, D, (int)ch->o_pf[i], 0, CC_NORM_PRESCALE, c->post_eps, 1.f};
         CcEw g = {CC_EW_RESGATE, n * D, D, 1, 0, 1, 0, 0, 0, (int)ch->o_rf[i] + D, (int)ch->o_rf[i], 1.f};
         return cc_matmul(ch->t_lu[i], routed, 0, ch->tmp, 0, n) &&
-               cc_norm(ch->tmp, ch->prm, ch->tmp, &p) && cc_ew(ch->x, ch->x, ch->tmp, ch->prm, ch->prm, &g);
+               cc_norm(ch->tmp, ch->prm, ch->tmp, &p) && cc_ew(ch->x, ch->x, ch->tmp, ch->prm, ch->prm, &g) &&
+               (!y || q36cc_norm(ch->x, 0, ch->prm, wo, y, 0, n, D, eps));
     }
     const int routed_l = c->n_experts > 0 && !q36_dense_l(c, i), SI = m->L[i].sh_I;   /* a Flint dense layer routes nothing */
     int flags = (routed_l ? 1 : 0) | (SI > 0 ? 2 : 0) | (m->L[i].sh_gate && SI > 0 ? 4 : 0);
     const int rg = ch->rgf[i] && n <= Q36CC_RG_ROWS, E1 = c->n_experts + 1;   /* the gate after the router's logits in lg */
     CcEw p = {CC_EW_COMBINE, n * c->hidden, c->hidden, 1, flags, rg ? E1 : 1, 0, 0, 0, 0, rg ? c->n_experts : 0, 1.f};
-    return cc_ew(ch->x, ch->x, routed, ch->ds, rg ? ch->lg : ch->sgd, &p);
+    return y ? q36cc_ew_norm(ch, &p, routed, ch->ds, rg ? ch->lg : ch->sgd, wo, y, n, c->hidden, eps)
+             : cc_ew(ch->x, ch->x, routed, ch->ds, rg ? ch->lg : ch->sgd, &p);
 }
 /* COLI_CUDA_CHAIN_FAULT=n: the n-th frame fails (for the tests) */
 static int q36cc_frame_begin(Q36CChain *ch) {
@@ -1370,7 +1705,7 @@ static int q36cc_dm_able(Q36CChain *ch, Model *m) {
     }
     return 1;
 }
-static void q36cc_kv_down(Q36CChain *ch, Model *m, int i, int n, int pb) {
+static void q36cc_kv_down_slot(Q36CChain *ch, Model *m, int i, int n, int pb, int slot, int ordered_books) {
     Cfg *c = &m->c; int kvo = c->kv_heads * c->k_head_dim;
     if (!c->is_attn[i]) return;
     const float *kv = (const float *)cc_ptr(ch->kvd) + (size_t)ch->attn_ord[i] * 2 * ch->rows * kvo;
@@ -1388,6 +1723,23 @@ static void q36cc_kv_down(Q36CChain *ch, Model *m, int i, int n, int pb) {
         }
         return;
     }
+    if (ordered_books && ch->device_profile && q36cc_kvh() && R == 0 && (c->k_head_dim & 1) == 0) {
+        size_t words = (size_t)n * (size_t)(c->k_head_dim / 2);
+        const float *kvs = kv + (slot ? ((size_t)ch->rows * kvo) / 2 : 0);
+        #pragma omp parallel for collapse(2) schedule(static) if (n >= 64)
+        for (int h = 0; h < c->kv_heads; h++) {
+            for (int s0 = 0; s0 < n; s0 += 64) {
+                int ns = n - s0 < 64 ? n - s0 : 64;
+                size_t dst = q36_kv_at(m, i, h, pb + s0);
+                size_t off = (size_t)h * words + (size_t)s0 * (size_t)(c->k_head_dim / 2);
+                size_t bytes = (size_t)ns * (size_t)c->k_head_dim * sizeof(uint16_t);
+                memcpy(q36_kv_ptr(m->K[i], dst), kvs + off, bytes);
+                memcpy(q36_kv_ptr(m->V[i], dst), kvs + (size_t)ch->rows * kvo + off, bytes);
+            }
+        }
+        return;
+    }
+    #pragma omp parallel for schedule(static) if (ch->device_profile && ordered_books && R == 0 && n >= 64)
     for (int s = 0; s < n; s++) {
         for (int h = 0; h < c->kv_heads; h++) {
             size_t dst = q36_kv_at(m, i, h, pb + s), src = (size_t)s * kvo + (size_t)h * c->k_head_dim;
@@ -1395,6 +1747,33 @@ static void q36cc_kv_down(Q36CChain *ch, Model *m, int i, int n, int pb) {
             q36_kv_put(m->V[i], (int64_t)dst, kv + (size_t)ch->rows * kvo + src, c->k_head_dim);
         }
         if (R && m->ring_pos) m->ring_pos[(pb + s) % R] = pb + s;
+    }
+}
+static void q36cc_kv_down(Q36CChain *ch, Model *m, int i, int n, int pb, int ordered_books) {
+    q36cc_kv_down_slot(ch, m, i, n, pb, ch->kv_slot, ordered_books);
+}
+/* Fault in newly mmap'd host K/V cache pages across OpenMP threads while the GPU executes the chunk. */
+static void q36cc_kv_prefault(Model *m, int n, int pb) {
+    Cfg *c = &m->c;
+    if (!q36cc_kvh() || n < 64) return;
+    #pragma omp parallel for collapse(2) schedule(static)
+    for (int i = 0; i < c->n_layers; i++) {
+        for (int h = 0; h < c->kv_heads; h++) {
+            if (!c->is_attn[i]) continue;
+            if (q36_kv_rows(m, i) != m->max_t && m->kv_ring > 0) continue;
+            size_t dst = q36_kv_at(m, i, h, pb);
+            size_t bytes = (size_t)n * (size_t)c->k_head_dim * sizeof(uint16_t);
+            volatile uint8_t *pk = (volatile uint8_t *)q36_kv_ptr(m->K[i], dst);
+            volatile uint8_t *pv = (volatile uint8_t *)q36_kv_ptr(m->V[i], dst);
+            for (size_t off = 0; off < bytes; off += 4096) {
+                pk[off] = 0;
+                pv[off] = 0;
+            }
+            if (bytes > 0) {
+                pk[bytes - 1] = 0;
+                pv[bytes - 1] = 0;
+            }
+        }
     }
 }
 /* A prompt chunk routes nearly every expert of a layer, and the host's step costs per row
@@ -1498,17 +1877,21 @@ static void q36cc_promote(Q36CChain *ch, Model *m, int rows) {
         if (wr > 0 && (wr - wm) * 100 >= (unsigned long long)ch->promo_hits * wr) { max = 0; ch->pr_braked++; }
     }
     if (max <= 0) { qt_chain_promote(0, NULL); ch->promo_ms += tm_now() - t0; return; }   /* the step's misses dropped: the tier's list is a step's */
+    QtPromo pr[Q36CC_PROMO_SLOTS];
+    const int defer_staging = ch->device_profile && (ch->device_profile == Q36_GPU_A100 || q36cc_permits(ch, Q36_ASYNC_COPIES));
+    int n = defer_staging ? qt_chain_promote(max, pr) : 0;
+    if (defer_staging && n <= 0) { ch->promo_ms += tm_now() - t0; return; }
     if (!ch->pr_buf) {   /* the staging: three matrices and their scales an expert, 256-byte aligned */
         size_t mb = ch->dm_fmt == 2 || ch->dm_fmt == 4 ? (size_t)D * I / 2 : (size_t)D * I, sb = (size_t)(2 * I + D) * sizeof(float);
         if (ch->dm_fmt == 4) sb = (size_t)(2 * I * ((D + ch->dm_gs - 1) / ch->dm_gs) + D * ((I + ch->dm_gs - 1) / ch->dm_gs)) * sizeof(float);
         ch->pr_stride = (3 * mb + sb + 255) / 256 * 256;
         if (!cc_host_up_ready() || !cc_reserve(&ch->pr_buf, ch->pr_stride * Q36CC_PROMO_SLOTS, CC_UP)) {
+            for (int k = 0; k < n; k++) qt_chain_promote_done(pr[k].ci, pr[k].vi, 0);
             fprintf(stderr, "[chain] qwen36: no page-locked staging for promotions; the warm start's set stays\n");
             ch->promo_rate = 0; return;
         }
     }
-    QtPromo pr[Q36CC_PROMO_SLOTS];
-    int n = qt_chain_promote(max, pr);
+    if (!defer_staging) n = qt_chain_promote(max, pr);
     /* the step's copies in one call (cc_host_up_many), its pending pairs from p0 on one ticket */
     void *ud[6 * Q36CC_PROMO_SLOTS]; const void *us[6 * Q36CC_PROMO_SLOTS]; size_t ub[6 * Q36CC_PROMO_SLOTS];
     int nu = 0, p0 = ch->pr_npend;
@@ -1758,8 +2141,9 @@ static int q36cc_dm_begin(Q36CChain *ch, Model *m, int n) {
         } else ch->promo_rate = 0;
     }
     if (!cc_reserve(&ch->dm_ids, (size_t)L * r * K * 4, CC_DEV) || !cc_reserve(&ch->dm_w, (size_t)L * r * K * F, CC_DEV) ||
-        !cc_reserve(&ch->dm_idsd, (size_t)L * r * K * 4, CC_DOWN) || !cc_reserve(&ch->dm_wd, (size_t)L * r * K * F, CC_DOWN) ||
-        !cc_reserve(&ch->dm_hid, cc_moe_hid_floats((int)r, K, D, I, E) * F, CC_DEV) || !cc_reserve(&ch->dm_y, r * D * F, CC_DEV) ||
+        !cc_reserve(&ch->dm_idsd, (q36cc_permits(ch, Q36_ASYNC_COPIES) ? 2 : 1) * (size_t)L * r * K * 4, CC_DOWN) || !cc_reserve(&ch->dm_wd, (size_t)L * r * K * F, CC_DOWN) ||
+        (!ch->device_profile && !cc_reserve(&ch->dm_hid, cc_moe_hid_floats((int)r, K, D, I, E) * F, CC_DEV)) ||
+        !cc_reserve(&ch->dm_y, r * D * F, CC_DEV) ||
         !cc_reserve(&ch->dm_hy, r * D * F, CC_UP) || !cc_reserve(&ch->dm_dfl, 64, CC_DOWN) || !cc_reserve(&ch->dm_hfl, 64, CC_UP) ||
         !cc_reserve(&ch->dm_tab, ne * sizeof(CcExpert), CC_DEV)) return 0;
     if (!ch->dm_held) { qt_chain_hold(1); ch->dm_held = 1; }
@@ -1793,6 +2177,15 @@ static int q36cc_dm_begin(Q36CChain *ch, Model *m, int n) {
         }
         ch->dm_epoch = ep; ch->dm_read = 1; ch->dm_stage_dirty = 1;
         ch->patch_ms += tm_now() - tp;
+    }
+    int any_part = qt_chain_host_count() > 0;
+    for (int i = 0; !any_part && i < L; i++) if (ch->dm_part[i]) any_part = 1;
+    if (any_part && ch->pend_books) q36cc_dm_flush_books(ch, m);
+    ch->dm_partial = any_part;
+    if (ch->device_profile) {
+        size_t hid_f = q36cc_permits(ch, Q36_EXPERT_MATMUL) ? cc_moe_tiled_hid_floats((int)r, K, D, I, E)
+                                             : cc_moe_hid_floats((int)r, K, D, I, E);
+        if (!cc_reserve(&ch->dm_hid, hid_f * F, CC_DEV)) return 0;
     }
     /* the staged table (a prompt chunk's host-pool copies) follows the residents when a chunk needs it,
      * and on a large chunk the pool first (q36cc_follow) */
@@ -1893,13 +2286,16 @@ static int q36cc_dm_layer(Q36CChain *ch, Model *m, Layer *l, int i, int n, unsig
              cc_copy(ch->dm_wd, io, ch->dm_w, io, (size_t)n * K) &&
              cc_copy(ch->h2d, 0, ch->h2, 0, (size_t)n * D) && cc_signal(ch->dm_dfl, 0, *v);
     }
+    if (q36cc_permits(ch, Q36_EXPERT_MATMUL) && !*v) mp.parts = 3;
     ok = ok && q36cc_shared(ch, m, l, i, n) && (!stg || q36cc_fetch_wait(ch, i)) &&
          cc_moe(tab, ch->h2, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &mp);
-    if (ok && stg) ok = q36cc_fetch_done(ch, i) && (ch->dm_routed || q36cc_stage_from(ch, m, i + 1, q36cc_banks(ch)));   /* the sum below reads no weights;
-                                                                          * the next layer for this bank: q36cc_banks staged layers on */
-    if (ok && *v) ok = cc_wait_host(ch->dm_hfl, 0, *v);
-    CcMoe ms = mp; ms.parts = 2; ms.h_off = *v ? 0 : -1;
-    ok = ok && cc_moe(tab, NULL, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, ch->dm_hy, &ms);
+    /* The sum reads no weights, so this bank can stage its next layer. */
+    if (ok && stg) ok = q36cc_fetch_done(ch, i) && (ch->dm_routed || q36cc_stage_from(ch, m, i + 1, q36cc_banks(ch)));
+    if (mp.parts == 1) {
+        if (ok && *v) ok = cc_wait_host(ch->dm_hfl, 0, *v);
+        mp.parts = 2; mp.h_off = *v ? 0 : -1;
+        ok = ok && cc_moe(tab, NULL, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, ch->dm_hy, &mp);
+    }
     ch->dm_steps++;
     return ok;
 }
@@ -1933,19 +2329,36 @@ static int q36cc_dm_serve(Q36CChain *ch, Model *m, int i, int n, unsigned v) {
     return 1;
 }
 /* after the frame: every layer's books from its ids, and the K/V rows */
-static void q36cc_dm_books(Q36CChain *ch, Model *m, int n, int pb) {
+static void q36cc_dm_books_slot(Q36CChain *ch, Model *m, int n, int pb, int slot, int force_all, int ordered_books) {
     Cfg *c = &m->c; int L = c->n_layers, E = c->n_experts, K = c->topk;
+    size_t ids_base = slot ? (size_t)L * ch->rows * K : 0;
     for (int i = 0; i < L; i++) {
-        if (!ch->dm_ran[i]) continue;   /* a layer that took the host's step kept its own books */
-        q36cc_kv_down(ch, m, i, n, pb);
-        const int *ids = (const int *)cc_ptr(ch->dm_idsd) + (size_t)i * n * K;
-        for (int s = 0; s < n; s++) {
-            const int *idx = ids + s * K;
-            if (m->resident_collecting) for (int k = 0; k < K; k++) if (idx[k] >= 0) m->seen[(int64_t)i * E + idx[k]] = 1;
-            if (!m->hot_pinned && m->freq) for (int k = 0; k < K; k++) if (idx[k] >= 0) m->freq[(int64_t)i * E + idx[k]]++;
-            qt_chain_count(i, idx, K);
+        if (!force_all && !ch->dm_ran[i]) continue;   /* a layer that took the host's step kept its own books */
+        q36cc_kv_down_slot(ch, m, i, n, pb, slot, ordered_books);
+        const int *ids = (const int *)cc_ptr(ch->dm_idsd) + ids_base + (size_t)i * n * K;
+        const int bulk = ordered_books && ch->device_profile && (force_all || !ch->dm_partial);
+        if (!bulk || m->resident_collecting || (!m->hot_pinned && m->freq)) {
+            for (int s = 0; s < n; s++) {
+                const int *idx = ids + s * K;
+                if (!bulk) {
+                    if (ch->device_profile && ordered_books) qt_chain_count_rows(i, idx, 1, K);
+                    else qt_chain_count(i, idx, K);
+                }
+                if (m->resident_collecting) for (int k = 0; k < K; k++) if (idx[k] >= 0) m->seen[(int64_t)i * E + idx[k]] = 1;
+                if (!m->hot_pinned && m->freq) for (int k = 0; k < K; k++) if (idx[k] >= 0) m->freq[(int64_t)i * E + idx[k]]++;
+            }
         }
+        if (bulk) qt_chain_count_rows(i, ids, n, K);
     }
+}
+static void q36cc_dm_books(Q36CChain *ch, Model *m, int n, int pb, int ordered_books) {
+    q36cc_dm_books_slot(ch, m, n, pb, ch->kv_slot, 0, ordered_books);
+}
+static void q36cc_dm_flush_books(Q36CChain *ch, Model *m) {
+    if (!ch || !ch->pend_books) return;
+    ch->pend_books = 0;
+    /* The pending chunk was written in packed form before the phase could change. */
+    q36cc_dm_books_slot(ch, m, ch->pend_n, ch->pend_pb, ch->pend_slot, 1, 1);
 }
 
 /* Rows per prompt chunk: COLI_CUDA_CHAIN_ROWS, else the most (a power of two from 256 to 4096)
@@ -1980,12 +2393,49 @@ static int q36cc_rows_max(Q36CChain *ch, Model *m) {
     size_t row = q36cc_row_bytes(m), fr = 0, tot = 0, stage = q36cc_stage_est(ch, m);
     coli_cuda_mem_info(ch->dev, &fr, &tot);
     size_t room = fr > stage ? (fr - stage) / 2 : 0;
+    if (stage) {   /* the staging's check keeps the mirrors' room to the context free beside it (q36cc_stage_table): the chunk
+                    * gets what both leave, or the staging found none and a chunk's host-pool experts took the host's step
+                    * (Flint UD-Q4_K_XL, 4096 rows: a 2525-token prompt at 267 tok/s on an RTX PRO 4000) */
+        const size_t full = q36cc_mirror_bytes(m, qwen36_max_ctx()), held = q36cc_mirror_held(ch, m);
+        const size_t left = full > held ? full - held : 0, keep = stage + left + ((size_t)256 << 20);
+        const size_t r2 = fr > keep ? fr - keep : 0;
+        if (r2 < room) room = r2;
+    }
     int r = 4096;
     while (r > 256 && (size_t)r * row > room) r /= 2;
     fprintf(stderr, "[chain] qwen36: %d rows per prompt chunk (%.0f KiB a row, %.1f GB free on the device; COLI_CUDA_CHAIN_ROWS sets it)\n",
             r, row / 1024.0, fr / 1073741824.0);
     return ch->rows_max = r;
 }
+
+/* Pre-allocate the prompt chunk scratch, routed expert table, and initial KV mirrors
+ * after expert-tier initialization to avoid allocating them in the first request. */
+static void q36cc_warm_buffers(Model *m) {
+    if (!g_cuda_chain || qq_active() || g_pilot) return;
+    Q36CChain *ch = q36cc_of(m);
+    if (!ch || !ch->ok || ch->failed || !ch->device_profile) return;
+    int CH = q36cc_rows_max(ch, m);
+    if (!q36cc_mirror(ch, m, 0) || !q36cc_scratch(ch, m, CH)) return;
+    if (m->c.n_experts > 0 && ch->dm_on) {
+        const char *ef = getenv("COLI_CUDA_MOE_FUSED");
+        int fused = ef && !strcmp(ef, "1");
+        fprintf(stderr, "[chain] qwen36: moe down: %s (COLI_CUDA_MOE_FUSED=%d)\n",
+                fused ? "atomic accumulation enabled for eligible prompt kernels" : "rank-order sum", fused);
+        q36cc_dm_begin(ch, m, 1);
+        q36cc_dm_end(ch);
+    }
+}
+static void q36cc_warmstart(Model *m) {
+    Q36CChain *ch = q36cc_of(m);
+    if (!g_cuda_chain || !ch || !ch->ok || ch->failed || !ch->device_profile) return;
+    const unsigned buffers = Q36_PROMPT_CACHE | Q36_ASYNC_COPIES | Q36_ACTIVATION_CACHE |
+                             Q36_DNREC | Q36_EXPERT_MATMUL;
+    ch->request_phase = Q36CC_REQUEST_PREFILL;
+    q36cc_set_permissions(ch, q36_device_features(ch->device_profile) & buffers);
+    q36cc_warm_buffers(m);
+    q36cc_end_request(ch);
+}
+
 
 /* Room for the KV mirrors at cap positions, and beside them for a prompt chunk: its scratch where
  * not yet allocated, the host pool's staging where not yet allocated, and Q36CC_KV_MARGIN for the
@@ -2011,12 +2461,17 @@ static void q36cc_mirror_room(Q36CChain *ch, Model *m, int cap, size_t held) {
 static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int want_x, int nlogits, float *logit,
                          int *rows_only) {
     *rows_only = 0;
-    if (!g_cuda_chain || qq_active() || g_pilot || m->mux_rows) return 0;
     Q36CChain *ch = q36cc_of(m);
-    if (!ch || !ch->ok || ch->failed) return 0;
+    if (!g_cuda_chain || qq_active() || g_pilot || m->mux_rows || !ch || !ch->ok || ch->failed) {
+        q36cc_dm_flush_books(ch, m);
+        return 0;
+    }
+    const int ordered_books = !ch->device_profile || q36cc_permits(ch, Q36_ASYNC_COPIES);
     Cfg *c = &m->c; int D = c->hidden, L = c->n_layers, E = c->n_experts;
     int CH = q36cc_rows_max(ch, m), rows = S < CH ? S : CH;
     int half = c->rotary_dim / 2;
+    if (ch->pend_books && (!ordered_books || rows > ch->rows || ch->mx_rows || m->snap_rows > 0 || !q36cc_kvh() || m->kv_ring != 0 || (c->k_head_dim & 1) != 0))
+        q36cc_dm_flush_books(ch, m);
     if (m->snap_rows > 0 && !q36cc_spec_slots(ch, m, m->snap_rows)) {
         fprintf(stderr, "[chain] qwen36: device memory for a verify's %d copies refused; this verify on the CPU\n", m->snap_rows);
         return 0;
@@ -2031,11 +2486,25 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
             mirror_ok = q36cc_conv_grow(ch, m, ch->conv_cur, pos_base + S);
             q36cc_conv_load(ch, ch->conv_cur);
         }
-        if (!mirror_ok) { q36cc_pool_off(ch, m); mirror_ok = q36cc_mirror(ch, m); }
+        if (!mirror_ok) { q36cc_pool_off(ch, m); mirror_ok = q36cc_mirror(ch, m, pos_base + S); }
     } else if (!ch->mx_rows) {
-        if (ch->cap != m->kv_cap) q36cc_mirror_room(ch, m, m->kv_cap, q36cc_mirror_held(ch, m));
-        mirror_ok = q36cc_mirror(ch, m);
-        if (!mirror_ok && q36cc_stage_drop(ch)) mirror_ok = q36cc_mirror(ch, m);   /* the staging's memory to the mirrors */
+        if (!q36cc_prompt_cache_enabled(ch)) {
+            const int xc = q36cc_exact_cap(ch, m, pos_base + S);
+            if (ch->cap != xc) q36cc_mirror_room(ch, m, xc, q36cc_mirror_held(ch, m));
+        }
+        mirror_ok = q36cc_mirror(ch, m, pos_base + S);
+        if (!mirror_ok && q36cc_prompt_cache_enabled(ch) && !cc_lost()) {
+            /* Growth with slack keeps the valid rows on the card. Under memory pressure,
+             * the host's current rows allow the exact-size mirror to replace one layer at a time. */
+            q36cc_dm_flush_books(ch, m);
+            q36cc_mirror_room(ch, m, q36cc_exact_cap(ch, m, pos_base + S), q36cc_mirror_held(ch, m));
+            mirror_ok = q36cc_mirror_exact(ch, m, pos_base + S);
+            if (mirror_ok) ch->host_cap = m->kv_cap;
+        }
+        if (!mirror_ok && !cc_lost() && q36cc_stage_drop(ch)) {
+            mirror_ok = q36cc_mirror_exact(ch, m, pos_base + S);
+            if (mirror_ok) ch->host_cap = m->kv_cap;
+        }
     }
     /* the scratch for a power of two of rows (from 64, at most a chunk's): sized to the rows
      * exactly, every prompt longer than any before regrew some thirty device and page-locked
@@ -2047,27 +2516,40 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
         (nlogits > 1 && (!cc_reserve(&ch->fin, (size_t)nlogits * D * sizeof(float), CC_DEV) ||
                          !cc_reserve(&ch->out, (size_t)nlogits * c->vocab * sizeof(float), CC_DEV) ||
                          !cc_reserve(&ch->outd, (size_t)nlogits * c->vocab * sizeof(float), CC_DOWN)))) {
-        fprintf(stderr, "[chain] qwen36: device memory for %d rows refused; the per-matrix path\n", rows);
+        q36cc_dm_flush_books(ch, m);
+        size_t fr = 0, tot = 0;
+        coli_cuda_mem_info(ch->dev, &fr, &tot);
+        fprintf(stderr, "[chain] qwen36: device memory for %d rows refused (%.2f GB free, the KV mirrors %d positions, %.2f GB); "
+                        "the per-matrix path\n", rows, fr / 1e9, ch->cap, q36cc_mirror_held(ch, m) / 1e9);
         ch->failed = 1;
+        if (ch->device_profile) cc_select_qwen36_profile(0);
+        ch->device_profile = Q36_GPU_NONE;
         if (ch->conv) q36cc_mux_drop(m);   /* the conversations' states the device holds, to the host */
         return 0;
     }
     /* DFlash2's drafter (dflash_cuda.h): the rows after its target layers, each chunk's keys and values */
     DfDrafter *df = g_q36_df.on && !ch->mx_rows ? &g_q36_df : NULL;
     if (df && !df_reserve(df, rows, m->kv_cap)) {
-        fprintf(stderr, "[dflash] device memory for the drafter's rows refused: drafts off\n");
-        df->on = 0; df = NULL;
+        /* its weights off the device too: kept there, they left the chain's prompt chunks little room (Qwen3.8-27B
+         * UD-Q4_K_XL at 64K on 24 GB: a 1209-token prompt 67 s against 1.5) */
+        fprintf(stderr, "[dflash] device memory for the drafter's rows refused: drafts off, the drafter's memory back to the chain\n");
+        cc_finish(); df_free(df); df = NULL;
     }
-    int snapped = 0;
+    int snapped = 0, x_staged = 0;
     double w0 = ch->wait_ms, h0 = ch->host_ms;
     for (int c0 = 0; c0 < S; c0 += rows) {
         int n = S - c0 < rows ? S - c0 : rows, pb = pos_base + c0;
         if (c0 > 0 && q36_chunk_control()) {   /* a STOP or CANCEL between two prompt chunks */
+            q36cc_dm_flush_books(ch, m);
+            ch->kv_slot = 0;
             q36cc_dm_end(ch);
             for (int i = 0; i < L; i++) if (ch->kv_valid[i] > pos_base) ch->kv_valid[i] = pos_base;
             ch->snap_valid = 0;
             return 0;
         }
+        int can_2slot = ordered_books && ch->device_profile && !ch->dm_partial && q36cc_kvh() && !ch->mx_rows && m->kv_ring == 0 && (c->k_head_dim & 1) == 0;
+        if (ch->pend_books && !can_2slot) q36cc_dm_flush_books(ch, m);
+        ch->kv_slot = can_2slot ? (ch->pend_books ? (ch->pend_slot ^ 1) : ((c0 > 0 && n > Q36CC_ROUTED_ROWS) ? ((c0 / rows) & 1) : 0)) : 0;
         int ns = m->snap_rows - c0 < n ? m->snap_rows - c0 : n;   /* the rows of this chunk a verify copies */
         if (ns < 0) ns = 0;
         if (ns) snapped = c0 + ns;
@@ -2083,15 +2565,20 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
                 }
             }
         } else if (half) {   /* the CPU's own angles, cosines and sines (rope_head_partial / _mrope) */
-            float *cs = (float *)cc_ptr(ch->cs);
+            float *cs = (float *)cc_ptr(ch->cs), inv[256];
+            const int norm_plain = !q36cc_norm_enabled(ch);
+            if (!norm_plain)
+                for (int j = 0; j < half; j++) inv[j] = powf(c->theta, -2.0f * j / c->rotary_dim);
+            int mr = !ch->mx_rows && (m->mpos || m->rope_delta);
+            #pragma omp parallel for schedule(static) if (n >= 64 && !norm_plain)
             for (int s = 0; s < n; s++) {
-                int p3[3]; int mr = !ch->mx_rows && (m->mpos || m->rope_delta);
+                int p3[3];
                 int at = ch->mx_rows ? ch->mx_rows[c0 + s].pos : pb + s;   /* a multiplexed row: its own position */
                 if (mr) mrope_at(m, pb + s, p3);
                 for (int j = 0; j < half; j++) {
-                    float inv = powf(c->theta, -2.0f * j / c->rotary_dim);
                     int axis = !mr ? 0 : (j % 3 == 1 && j < 3 * c->mrope_section[1]) ? 1 : (j % 3 == 2 && j < 3 * c->mrope_section[2]) ? 2 : 0;
-                    float ang = (mr ? p3[axis] : at) * inv;
+                    float freq = norm_plain ? powf(c->theta, -2.0f * j / c->rotary_dim) : inv[j];
+                    float ang = (mr ? p3[axis] : at) * freq;
                     cs[(s * half + j) * 2] = cosf(ang); cs[(s * half + j) * 2 + 1] = sinf(ang);
                 }
             }
@@ -2105,9 +2592,14 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
             fprintf(stderr, "[chain] qwen36: the routed experts' buffers or table refused; the host's step from here on\n");
             q36cc_dm_end(ch); ch->dm_on = dm = 0;
         }
+        if (ch->dm_partial) { can_2slot = 0; ch->kv_slot = 0; }
         if (dm) memset(ch->dm_ran, 0, (size_t)L);
         if (dm) cc_host_wait_arm(ch->dm_hfl);
-        if (!q36cc_frame_begin(ch) || !cc_write(ch->x, 0, xh + (size_t)c0 * D, (size_t)n * D * sizeof(float)) ||
+        int use_staged = x_staged && c0 > 0;
+        x_staged = 0;
+        if (!q36cc_frame_begin(ch) ||
+            !(use_staged ? cc_copy(ch->x, 0, ch->routed, 0, (size_t)n * D)
+                         : cc_write(ch->x, 0, xh + (size_t)c0 * D, (size_t)n * D * sizeof(float))) ||
             !(ch->mx_rows ? q36cc_mux_push(ch, m, c0, n) : q36cc_push_state(ch, m, pb))) goto lost;
         /* the angles to the device once a step: a RoPE that read them where the host wrote them
          * paid the bus on every element, 11-16 us a call (Flint: 70 calls a token) */
@@ -2120,10 +2612,17 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
         int ok = 1, pending = 0, pend_i = -1, dm_ids_defer = 0;   /* pend_i: the hybrid layer the host serves after recording the next */
         unsigned pend_v = 0;
         CcBuf *routed = ch->routed;              /* where the layer before left its routed sum */
+        const int fuse_norm = q36cc_norm_enabled(ch);
         int pend_fuse = 0;   /* the layer before was dense: its MLP's output (LFM3: not normalised yet) into x
                               * and x's norm in one pass (cc_addnorm) */
         for (int i = 0; i < L && ok; i++) {
             Layer *l = &m->L[i];
+            int skip_nrm = fuse_norm && n >= 64 && c->is_attn[i] && !c->muse && !ch->mx_rows &&
+                           l->q.q && l->k.q && l->v.q && !l->q.q4 && !l->k.q4 && !l->v.q4 && !l->q.gq && !l->k.gq && !l->v.gq &&
+                           D == 2048 && c->q_heads * c->q_head_dim >= 256 && c->kv_heads * c->k_head_dim >= 256;
+            /* A negative epsilon lets the CUDA norm omit its float output if it can
+             * supply packed activations. The kernel uses the positive magnitude. */
+            float in_eps = skip_nrm ? -c->eps : c->eps;
             int normed = 0;
             if (pending && pend_fuse) {
                 CcAddNorm an = {n, D, 0, 0, 0, c->lfm3 ? (int)ch->o_pff[i - 1] : 0, (int)ch->o_in[i], c->lfm3 ? 1 : 0, c->eps};
@@ -2133,21 +2632,25 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
                 pend_fuse = 0;
             }
             if (pending) {
-                ok = ok && q36cc_combine(ch, m, i - 1, n, routed);
+                ok = ok && q36cc_combine(ch, m, i - 1, n, routed, ch->o_in[i], fuse_norm ? ch->nrm : NULL, in_eps);
+                normed = fuse_norm;
                 if (ok && lf) ok = cc_copy(ch->lfd, ((size_t)(i - 1) * 3 + 2) * D, ch->x, (size_t)(n - 1) * D, D);
             }
             if (ok && df && i > 0 && df_tap_index(df, i - 1) >= 0 && !df_tap(df, ch->x, 0, D, 1, n, df_tap_index(df, i - 1), 0)) {
                 df->on = 0; df = NULL;
             }
-            if (!normed) ok = ok && q36cc_norm(ch->x, 0, ch->prm, ch->o_in[i], ch->nrm, 0, n, D, c->eps);
+            if (!normed) ok = ok && q36cc_norm(ch->x, 0, ch->prm, ch->o_in[i], ch->nrm, 0, n, D, in_eps);
             if (ch->mx_rows) ok = ok && (c->is_attn[i] ? q36cc_attention_mx(ch, m, l, i, n, c0) :
                                          c->lfm3 ? q36cc_shortconv_mx(ch, m, i, n, c0) : q36cc_deltanet_mx(ch, m, l, i, n, c0));
-            else ok = ok && (c->is_attn[i] ? q36cc_attention(ch, m, l, i, n, pb) :
-                             c->lfm3 ? q36cc_shortconv(ch, m, i, n, c0, ns) : q36cc_deltanet(ch, m, l, i, n, c0, ns));
+            else ok = ok && (c->is_attn[i] ? q36cc_attention(ch, m, l, i, n, pb, ordered_books) :
+                             c->lfm3 ? q36cc_shortconv(ch, m, i, n, c0, ns) : q36cc_deltanet(ch, m, i, n, c0, ns));
             if (ok && lf) ok = cc_copy(ch->lfd, (size_t)i * 3 * D, ch->tmp, (size_t)(n - 1) * D, D);
             CcEw add = {CC_EW_ADD, n * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
             int fused = -1;   /* the branch into x and x's norm in one pass (cc_addnorm): -1 not taken */
-            if (c->muse) {   /* Muse Spark: the branch normalised, then the residual gate */
+            if (fuse_norm) {
+                fused = ok && q36cc_ew_norm(ch, &add, ch->tmp, NULL, NULL, ch->o_post[i], ch->h2, n, D, c->eps);
+                ok = fused;
+            } else if (c->muse) {   /* Muse Spark: the branch normalised, then the residual gate */
                 CcNorm pn = {n, D, 1, 0, D, D, 0, D, D, 0, 0, CC_NORM_NOW, c->post_eps, 1.f};
                 CcEw g = {CC_EW_RESGATE, n * D, D, 1, 0, 1, 0, 0, 0, (int)ch->o_ra[i] + D, (int)ch->o_ra[i], 1.f};
                 ok = ok && cc_norm(ch->tmp, ch->prm, ch->tmp, &pn) && cc_ew(ch->x, ch->x, ch->tmp, ch->prm, ch->prm, &g);
@@ -2161,10 +2664,8 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
                     ok = ok && cc_ew(ch->x, ch->x, ch->tmp, NULL, NULL, &add);
                 }
             }
-            if (fused < 0) {
-                if (ok && lf) ok = cc_copy(ch->lfd, ((size_t)i * 3 + 1) * D, ch->x, (size_t)(n - 1) * D, D);
-                ok = ok && q36cc_norm(ch->x, 0, ch->prm, ch->o_post[i], ch->h2, 0, n, D, c->eps);
-            }
+            if (ok && lf) ok = cc_copy(ch->lfd, ((size_t)i * 3 + 1) * D, ch->x, (size_t)(n - 1) * D, D);
+            if (fused < 0) ok = ok && q36cc_norm(ch->x, 0, ch->prm, ch->o_post[i], ch->h2, 0, n, D, c->eps);
             const int routed_l = E > 0 && !q36_dense_l(c, i);   /* a Flint dense layer: its MLP only */
             int dpart = 0;
             if (dm && routed_l) (void)q36cc_dm_tab(ch, i, n, &dpart);
@@ -2198,7 +2699,7 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
                 ok = ok && cc_submit(1);   /* A1 */
                 ch->wait_ms += tm_now() - t0;
                 if (!ok) break;
-                if (c->is_attn[i]) q36cc_kv_down(ch, m, i, n, pb);   /* the rows into the host's cache */
+                if (c->is_attn[i]) q36cc_kv_down(ch, m, i, n, pb, ordered_books);   /* the rows into the host's cache */
                 /* A2: the shared expert, while the host computes the routed experts */
                 ok = q36cc_frame_begin(ch) && q36cc_shared(ch, m, l, i, n) && cc_submit(0);
                 double t1 = tm_now();
@@ -2218,10 +2719,10 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
             }
             pending = 1;
         }
-        if (ok) ok = q36cc_combine(ch, m, L - 1, n, routed);
+        if (ok) ok = q36cc_combine(ch, m, L - 1, n, routed, 0, NULL, c->eps);
         if (ok && df && df_tap_index(df, L - 1) >= 0 && !df_tap(df, ch->x, 0, D, 1, n, df_tap_index(df, L - 1), 0)) { df->on = 0; df = NULL; }
         if (ok && df && !df_ctx(df, n, pb)) { fprintf(stderr, "[dflash] the drafter's rows failed: drafts off\n"); df->on = 0; df = NULL; }
-        if (ok && dm_ids_defer) ok = cc_copy(ch->dm_idsd, 0, ch->dm_ids, 0, (size_t)L * n * c->topk);
+        if (ok && dm_ids_defer) ok = cc_copy(ch->dm_idsd, ch->kv_slot ? (size_t)L * ch->rows * c->topk : 0, ch->dm_ids, 0, (size_t)L * n * c->topk);
         if (ok && lf) ok = cc_copy(ch->lfd, ((size_t)(L - 1) * 3 + 2) * D, ch->x, (size_t)(n - 1) * D, D);
         if (ok && want_x) ok = cc_copy(ch->xd, 0, ch->x, 0, (size_t)n * D);
         int last = c0 + n == S;
@@ -2232,24 +2733,45 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
         if (ok && lo_n > 0) {
             int dst = c0 + lo0 - (S - nlogits);
             ok = q36cc_norm(ch->x, (size_t)lo0 * D, ch->prm, ch->o_final, ch->fin, (size_t)dst * D, lo_n, D, c->eps) &&
-                 cc_matmul(ch->t_lm, ch->fin, (size_t)dst * D, ch->out, (size_t)dst * c->vocab, lo_n) &&
+                 q36cc_mm(ch, ch->t_lm, &m->lm_head, ch->fin, (size_t)dst * D, ch->out, (size_t)dst * c->vocab, lo_n) &&
                  cc_copy(ch->outd, (size_t)dst * c->vocab, ch->out, (size_t)dst * c->vocab, (size_t)lo_n * c->vocab);
         }
         double t0 = tm_now();
         ok = ok && cc_submit(0);
+        if (ok && ch->pend_books) q36cc_dm_flush_books(ch, m);
         if (ok && pend_v) ok = q36cc_dm_serve(ch, m, pend_i, n, pend_v);   /* the last hybrid layer's, the tail recorded */
+        if (ok && ordered_books && ch->device_profile && dm && !pend_v && !ch->mx_rows && n >= 64) {
+            int all_dm_ran = 1;
+            for (int i = 0; all_dm_ran && i < L; i++) if (!ch->dm_ran[i]) all_dm_ran = 0;
+            if (all_dm_ran) q36cc_kv_prefault(m, n, pb);
+            if (all_dm_ran && !last) {
+                int n_next = S - (c0 + n) < rows ? S - (c0 + n) : rows;
+                float *dst_x = (float *)cc_ptr(ch->routed);
+                const float *src_x = xh + (size_t)(c0 + n) * D;
+                #pragma omp parallel for schedule(static)
+                for (int s0 = 0; s0 < n_next; s0 += 64) {
+                    int ns = n_next - s0 < 64 ? n_next - s0 : 64;
+                    memcpy(dst_x + (size_t)s0 * D, src_x + (size_t)s0 * D, (size_t)ns * D * sizeof(float));
+                }
+                x_staged = 1;
+            }
+        }
         ok = ok && cc_finish();
         ch->wait_ms += tm_now() - t0;
         if (!ok) goto lost;
         if (dm && cc_host_wait_gave_up(ch->dm_hfl, "qwen36")) goto lost;
-        if (dm) q36cc_dm_books(ch, m, n, pb);
+        int all_dm = dm && !pend_v && can_2slot &&
+                     (!last ? n > Q36CC_DM_ROWS : (n >= 512 && !ch->conv && !m->resident_collecting && (m->hot_pinned || !m->freq)));
+        for (int i = 0; all_dm && i < L; i++) if (!ch->dm_ran[i]) all_dm = 0;
+        if (all_dm) { ch->pend_books = 1; ch->pend_n = n; ch->pend_pb = pb; ch->pend_slot = ch->kv_slot; }
+        else if (dm) q36cc_dm_books(ch, m, n, pb, ordered_books);
         if (dm && n <= Q36CC_DM_ROWS) q36cc_promote(ch, m, n);
         else if (dm) { ch->pr_steps0 = ch->dm_steps; ch->pr_pairs0 = ch->dm_pairs; }   /* a prompt chunk's misses are not the brake's */
         /* a dense model reads its K/V rows back here, and so does a Flint dense layer (no
          * expert step ends its frame; q36c_forward_seg says what went wrong without it) */
         for (int i = 0; i < L; i++) {
             if (!c->is_attn[i] || (E > 0 && !q36_dense_l(c, i))) continue;
-            q36cc_kv_down(ch, m, i, n, pb);
+            q36cc_kv_down(ch, m, i, n, pb, ordered_books);
         }
         if (want_x) memcpy(xh + (size_t)c0 * D, cc_ptr(ch->xd), (size_t)n * D * sizeof(float));
         if (ch->mx_rows)   /* each row's place: its row on the device, its DeltaNet state there only */
@@ -2264,6 +2786,7 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
         }
         if (last) memcpy(logit, cc_ptr(ch->outd), (size_t)nlogits * c->vocab * sizeof(float));
     }
+    ch->kv_slot = 0;
     q36cc_dm_end(ch);
     if (lf) fwrite(cc_ptr(ch->lfd), sizeof(float), (size_t)L * 3 * D, lf);
     ch->snap_valid = snapped;
@@ -2271,6 +2794,7 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
     if (S == 1) { ch->dec_n++; ch->dec_wait_ms += ch->wait_ms - w0; ch->dec_host_ms += ch->host_ms - h0; }
     return L;
 lost:   /* a frame failed: the device is gone (or would not take a command); the CPU takes over */
+    ch->pend_books = 0; ch->kv_slot = 0;
     fprintf(stderr, "[chain] qwen36: a frame of a %d-row step at position %d failed; the CPU runs from here on\n", S, pos_base);
     if (!cc_lost()) cc_finish();
     q36cc_dm_end(ch);
@@ -2285,6 +2809,7 @@ lost:   /* a frame failed: the device is gone (or would not take a command); the
  * (q36cc_mux_rollback), -1 none; want_x: the rows' residuals back in xh (the MTP head's) */
 static int q36cc_mux_step(Model *m, const Q36Row *rows, int S, float *xh, float *logit, const int *snap, int want_x) {
     Q36CChain *ch = q36cc_of(m);
+    q36cc_dm_flush_books(ch, m);
     g_q36_df.len = 0;   /* DFlash2's drafter keeps one conversation's rows: several in a step leave it none */
     if (!g_cuda_chain || !ch || !ch->conv || !q36cc_pool_ok(ch) || S < 1 || S > q36cc_rows_max(ch, m)) return 0;
     if (snap) {
@@ -2340,6 +2865,7 @@ static int q36cc_mux_rollback(Model *m, int slot, int snap, int len) {
 
 static void q36cc_report(Model *m) {
     Q36CChain *ch = q36cc_of(m);
+    q36cc_dm_flush_books(ch, m);
     if (!ch || !ch->ok || !ch->forwards) return;
     CcStats st; cc_stats(&st);
     fprintf(stderr, "[chain] qwen36: %llu forwards, %llu frames (%llu ops, %llu matmuls), %.1f ms waiting for the device, "

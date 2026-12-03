@@ -67,6 +67,16 @@ static const CuTierOps *cut_ops(void) {
 #define coli_vk_tensor_commit(...) (cut_ops()->tensor_commit(__VA_ARGS__))
 #define coli_vk_tensor_refill(...) (cut_ops()->tensor_refill(__VA_ARGS__))
 #define coli_vk_tensor_refill_as(...) (cut_ops()->tensor_refill_as(__VA_ARGS__))
+#define VKT_UPLOAD_ROWS 1   /* st_put: a block format's rows from page-locked RAM straight to the device (tensor_upload_rows) */
+#define coli_vk_tensor_upload_rows(...) (cut_ops()->tensor_upload_rows ? cut_ops()->tensor_upload_rows(__VA_ARGS__) : 0)
+#define VKT_SUB_READY 1   /* a half's sub-batch done without waiting (xb_sub_ready): the CPU's experts beside it */
+#define coli_vk_xb_sub_ready(...) (cut_ops()->xb_sub_ready ? cut_ops()->xb_sub_ready(__VA_ARGS__) : 1)
+#define VKT_SUB_OUT 1   /* a prompt step's device rows in sub-batch order in its page-locked output rows (xb_sub_out) */
+#define vkt_host_pin(p, n) (cut_ops()->host_pin ? cut_ops()->host_pin((p), (n)) : 0)
+#define vkt_host_unpin(p) do { if (cut_ops()->host_unpin) cut_ops()->host_unpin(p); } while (0)
+#define coli_vk_xb_sub_out(...) (cut_ops()->xb_sub_out ? cut_ops()->xb_sub_out(__VA_ARGS__) : 0)
+#define VKT_STEP_X 1   /* a big step's rows up once for its sub-batches (xb_step_x) */
+#define coli_vk_xb_step_x(...) (cut_ops()->xb_step_x ? cut_ops()->xb_step_x(__VA_ARGS__) : 0)
 #define coli_vk_tensor_copy(...) (cut_ops()->tensor_copy(__VA_ARGS__))
 #define coli_vk_tensor_free(...) (cut_ops()->tensor_free(__VA_ARGS__))
 #define coli_vk_tensor_bytes(...) (cut_ops()->tensor_bytes(__VA_ARGS__))
@@ -82,6 +92,7 @@ static const CuTierOps *cut_ops(void) {
 #define coli_vk_xb_expert_tensors(...) (cut_ops()->xb_expert_tensors(__VA_ARGS__))
 #define coli_vk_xb_expert_entry(...) (cut_ops()->xb_expert_entry(__VA_ARGS__))
 #define coli_vk_xb_issue_w(...) (cut_ops()->xb_issue_w(__VA_ARGS__))
+#define coli_vk_xb_issue_split(...) (cut_ops()->xb_issue_split ? cut_ops()->xb_issue_split(__VA_ARGS__) : 0)
 #define coli_vk_xb_issue_dev(...) (cut_ops()->xb_issue_dev(__VA_ARGS__))
 #define coli_vk_xb_join(...) (cut_ops()->xb_join(__VA_ARGS__))
 #define coli_vk_xb_join_dev(...) (cut_ops()->xb_join_dev(__VA_ARGS__))
@@ -101,6 +112,7 @@ static const CuTierOps *cut_ops(void) {
 
 /* the tier's names */
 #define vkt_begin_forward cut_begin_forward
+#define vkt_budget_unfilled cut_budget_unfilled
 #define vkt_dev_changes cut_dev_changes
 #define vkt_dev_count cut_dev_count
 #define vkt_dev_entry cut_dev_entry
@@ -114,6 +126,7 @@ static const CuTierOps *cut_ops(void) {
 #define vkt_host_pairs cut_host_pairs
 #define vkt_host_pairs_w cut_host_pairs_w
 #define vkt_host_pool_on cut_host_pool_on
+#define vkt_holds_all cut_holds_all
 #define vkt_init cut_init
 #define vkt_issue cut_issue
 #define vkt_issue_w cut_issue_w
@@ -121,12 +134,14 @@ static const CuTierOps *cut_ops(void) {
 #define vkt_join_sum cut_join_sum
 #define vkt_layers cut_layers
 #define vkt_note cut_note
+#define vkt_note_ref cut_note_ref
 #define vkt_plan cut_plan
 #define vkt_put cut_put
 #define vkt_put_done cut_put_done
 #define vkt_ram_first cut_ram_first
 #define vkt_ram_gave cut_ram_gave
 #define vkt_ready cut_ready
+#define vkt_lost cut_lost
 #define vkt_report cut_report
 #define vkt_resident cut_resident
 #define vkt_score cut_score
@@ -134,6 +149,7 @@ static const CuTierOps *cut_ops(void) {
 #define vkt_shutdown cut_shutdown
 #define vkt_stage_room cut_stage_room
 #define vkt_step_rows cut_step_rows
+#define vkt_cpu_late cut_cpu_late
 #define vkt_stream_prefetch cut_stream_prefetch
 #define vkt_take_back cut_take_back
 #define vkt_wanted cut_wanted
@@ -141,6 +157,8 @@ static const CuTierOps *cut_ops(void) {
 #define vkt_warm_report cut_warm_report
 
 #define VKT_TAG "[CUDA]"
+#define VKT_SPLIT_OK 1   /* the host pool's experts split with the CPU (COLI_VK_HYBRID_SPLIT): xb_issue_split */
+#define VKT_PPART_OK 1   /* partial-pool promotions (COLI_VK_TIER_PROMOTE_PARTIAL): cu_tensor_copy copies down too */
 #ifndef COLI_VULKAN
 #define COLI_VULKAN 1   /* vk_tier.c's body */
 #define CUT_VULKAN_DEFINED 1

@@ -57,9 +57,6 @@ typedef struct {
 int coli_st_index_open(ColiSafetensorsIndex **out, const char *directory,
                        char *error, size_t error_size);
 void coli_st_index_close(ColiSafetensorsIndex *index);
-size_t coli_st_tensor_count(const ColiSafetensorsIndex *index);
-size_t coli_st_shard_count(const ColiSafetensorsIndex *index);
-const char *coli_st_shard_path(const ColiSafetensorsIndex *index, int shard);
 const ColiSafetensorsTensor *coli_st_find(const ColiSafetensorsIndex *index,
                                          const char *name);
 int coli_st_tensor_shard(const ColiSafetensorsIndex *index,
@@ -75,10 +72,6 @@ int coli_st_read_at_streaming(const ColiSafetensorsIndex *index, int shard,
                               void *destination);
 int coli_st_streaming_direct_available(const ColiSafetensorsIndex *index,
                                        int shard);
-int coli_st_prefetch_at(const ColiSafetensorsIndex *index, int shard,
-                        uint64_t offset, size_t length);
-const char *coli_st_dtype_name(ColiSafetensorsDType dtype);
-
 /* ==== begin dual-SSD mirror (COLI_MODEL_MIRROR / SNAP_MIRROR) ==== */
 
 /* Registers the read replicas listed in COLI_MODEL_MIRROR (or SNAP_MIRROR) on
@@ -111,9 +104,6 @@ extern uint64_t g_v4_mir_bytes[1 + ST_MAX_MIR];
 extern uint64_t g_v4_mir_nread[1 + ST_MAX_MIR];
 /* ==== end dual-SSD mirror ==== */
 
-int coli_tensor_load_fp8(ColiOwnedTensor *output,
-                         const ColiSafetensorsIndex *index,
-                         const char *prefix, char *error, size_t error_size);
 void coli_owned_tensor_free(ColiOwnedTensor *tensor);
 int coli_tensor_load_f32(ColiFloatTensor *output,
                          const ColiSafetensorsIndex *index,
@@ -132,11 +122,6 @@ double coli_v4_dspark_cache_gb(void);
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-int coli_v4_hc_split_sinkhorn(float *pre, float *post, float *comb,
-                              const float *mixes, const float scale[3],
-                              const float *base, int hc, int iterations,
-                              float eps);
 
 /* V4_LAYER_FUSED (0): a decode token's attention on the device. 1 turns on
  * the fused layer (the token's whole attention layer in one device round
@@ -207,6 +192,8 @@ int coli_v4_route_bf16(float *weights, int *indices, const float *hidden,
                        const uint16_t *gate, const float *bias,
                        const int *forced_indices, int experts, int dimension,
                        int topk, float route_scale);
+/* Re-read V4_ROUTE_FORCED_ONLY (the router reads it once; tests change it). */
+int coli_v4_route_forced_only_reload(void);
 
 int coli_v4_swiglu(float *output, const float *gate, const float *up,
                    int dimension, float limit);
@@ -783,6 +770,9 @@ int coli_v4_expert_store_lease_capacity(ColiExpertStore *store, int layer);
 int coli_v4_expert_store_lookup_uncounted(ColiExpertStore *store,
                                           ColiExpertKey key,
                                           ColiExpertView *view);
+/* V4_RAM_PROMPT_COLD (opt-in): while on, the bank's reads during a prompt go
+ * to the oldest end of the RAM cache's recency list (deepseek_v4.c). */
+void coli_v4_expert_store_prompt_sweep(ColiExpertStore *store, int on);
 void coli_v4_expert_store_touch_union(ColiExpertStore *store, int layer,
                                       const int *ids, int count);
 void coli_v4_expert_store_note_union(ColiExpertStore *store, int layer,
@@ -868,8 +858,8 @@ typedef struct { float *kv, *score; int rows, projection, ratio, head_dim, rotat
 int coli_v4_compressor_view(ColiDeepSeekV4CompressorState *state, ColiV4CompressorView *view);
 typedef struct { float *keys; int count, capacity, head_dim; ColiDeepSeekV4CompressorState *compressor; } ColiV4IndexerView;
 int coli_v4_indexer_view(ColiDeepSeekV4Indexer *state, ColiV4IndexerView *view);
-#ifdef COLI_VULKAN
-/* The dense chain (deepseek_v4_chain.h, COLI_VK_CHAIN): a layer's attention state as its
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+/* The dense chains (deepseek_v4_chain.h, COLI_VK_CHAIN; deepseek_v4_cuchain.h): a layer's attention state as its
  * units keep it, so the chain can mirror it on the device and write back what a forward
  * changed, as the CPU would have left it. The views point into the live state.
  *   attention  the window ring [window][head_dim] (position % window), the compressed
@@ -1021,7 +1011,6 @@ int coli_v4_head_cache_probe(const ColiSafetensorsIndex *index, uint64_t *bytes,
 int coli_v4_head_cache_load(ColiV4Engine *engine,
                             const ColiSafetensorsIndex *index,
                             char *error, size_t error_size);
-uint64_t coli_v4_head_cache_bytes(const ColiV4Engine *engine);
 const void *coli_v4_head_cache_data(const ColiV4Engine *engine,
                                     int shard, uint64_t offset, size_t length);
 /* ==== end deepseek_v4_head_cache.h ==== */
@@ -1060,6 +1049,12 @@ extern unsigned long long g_v4_dec_calls, g_v4_dec_uploads;
 extern double g_v4_dec_total_s, g_v4_dec_fetch_s, g_v4_dec_attach_s, g_v4_dec_gpu_s;
 extern unsigned long long g_v4_gpu_first_hits, g_v4_dec_store_fetches;
 
+/* DSV4_CUDA_REQUIRE: nonzero turns every CPU fallback of the GPU tier's open into an error */
+static inline int coli_v4_gpu_required(void) {
+    const char *s = getenv("DSV4_CUDA_REQUIRE");
+    return s && atoi(s) != 0;
+}
+
 #ifdef COLI_V4_GPU_TIER
 /* Provided by the COLI_V4_UNIT_GPU translation unit. Compiled in only on the
  * Windows CUDA build; every call site elsewhere is guarded by COLI_V4_GPU_TIER
@@ -1072,8 +1067,6 @@ int coli_v4_gpu_fp8_matvec(const ColiTensorView *w, float *output,
                            const float *input);
 /* V4_ATTN_BATCH_PROJ: n fp8 decode matvecs over one input in one round trip; outs[i]
  * gets rows[i] floats, bit-identical to coli_v4_gpu_fp8_matvec per tensor. */
-int coli_v4_gpu_proj_batch(void *const *tensors, const int *rows, float **outs,
-                           int n, const float *input);
 int coli_v4_gpu_fp8_matmul_batch(const ColiTensorView *w, float *outputs,
                                  const float *inputs, int batch);
 int coli_v4_gpu_kv_ring_append(const ColiDeepSeekV4LayerWeights *weights,
@@ -1249,6 +1242,11 @@ int coli_v4_gpu_resident_first(void);
 /* DSV4_HYBRID=1 gate plus its cross-unit counters/EMAs: defined in the block
  * unit, read by the serve unit's per-turn stderr line. */
 int coli_v4_hybrid_enabled(void);
+int coli_v4_hot_split_on(void);
+void coli_v4_hot_split_auto(int on);
+void coli_v4_gpu_hot_touch(int layer, const int *ids, int count);
+int coli_v4_gpu_hot_pick(int layer, const int *ids, const int *candidates, int count);
+int coli_v4_gpu_expert_admit_hot(ColiExpertStore *store, ColiExpertView *view);
 /* async attach (enqueue only; drain closes the pipeline before compute) */
 int coli_v4_gpu_expert_attach_async(ColiExpertStore *store,
                                     ColiExpertView *view);

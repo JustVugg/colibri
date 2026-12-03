@@ -30,7 +30,6 @@ void coli_vk_set_swiglu_limit(float limit);
  * evicts cold experts, never the per-token attention working set.
  * mem_budget reports usage/budget of the device memory in GB (VK_EXT_memory_budget);
  * returns 0 if unavailable. */
-void coli_vk_alloc_priority(float p);
 int  coli_vk_mem_budget(double *used_gb, double *budget_gb);
 
 /* Device memory books (docs/vulkan.md, "A partial chain"). Every device memory allocation
@@ -136,10 +135,6 @@ int  coli_vk_expert_group_issue2(ColiVkTensor *const *gates, ColiVkTensor *const
                                  ColiVkTensor *const *downs, const int *rows, int count,
                                  const float *x);
 int  coli_vk_expert_group_take2(float *y);
-int  coli_vk_expert_group2(ColiVkTensor *const *gates, ColiVkTensor *const *ups,
-                           ColiVkTensor *const *downs, const int *rows, int count,
-                           float *y, const float *x);
-
 /* MLA absorb attention core (decode). The KV latent/rope caches live in persistent
  * per-layer device buffers: _ensure allocates a layer's cache at max_rows (once; resize
  * via _reset); _grow gives it room for `need` rows, growing in powers of two up to
@@ -238,6 +233,10 @@ int    coli_vk_tensor_commit(ColiVkTensor *const *t, int n);
  * nothing. 0 = no room, no memory, or (the copy) the device is lost: free them. */
 int    coli_vk_tier_tensor_like(int dev, ColiVkTensor **t, const ColiVkTensor *src, size_t pad_w, size_t pad_s);
 int    coli_vk_tensor_copy(ColiVkTensor *const *dst, ColiVkTensor *const *src, int n);
+/* 1 when coli_vk_tensor_copy also goes the other way, a staged device tensor of device 0 into a host
+ * pool tensor of its layout (a partial host pool's promotions, COLI_VK_TIER_PROMOTE_PARTIAL): staged
+ * uploads and no second device */
+int    coli_vk_tier_copies_down(void);
 /* coli_vk_tensor_copy into tier tensors with room for their sources (the streaming's slots,
  * coli_vk_tier_tensor_pad's): each takes its source's format and shape first, as
  * coli_vk_tensor_refill_as does; with mapped memory the CPU copies. All n before it
@@ -420,8 +419,6 @@ int  coli_vk_xb_issue_dev(int dev, ColiVkExpert *const *ex, const int *rows, int
                           const float *wrows);
 int  coli_vk_xb_join_dev(int dev, const float **yrows, double *device_ms);
 int  coli_vk_xb_busy_dev(int dev);
-void coli_vk_xb_stats_dev(int dev, ColiVkXbStats *st);
-
 /* 1 if the selected device is an integrated GPU (shares physical memory with
  * the host), 0 otherwise or when no device is selected. */
 int coli_vk_device_integrated(void);
