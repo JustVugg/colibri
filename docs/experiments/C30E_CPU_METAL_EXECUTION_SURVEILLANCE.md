@@ -1708,6 +1708,13 @@ state correctness. The standalone accounting fixture and the existing
 integration is under review; source/binary provenance, target-model identity,
 effective configuration, KV/DeltaNet/speculative state and independent
 qualification remain open.
+The continuation fixture pass additionally ran the existing speculative draft,
+speculative decode-state, DeltaNet batch and tier rollback fixtures; those
+passed as supporting CPU/state evidence. A fresh
+`make iq2-xxs-metal-test METAL=1` run rebuilt and ran the isolated suite; its
+GEMV/numerical outputs and all lifecycle rows printed `ok`, but the suite
+process exited 1 at the preserved incompatible 6144-D/fused-layer boundary,
+matching the documented unresolved RMS qualification. This is not an E1 pass.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
