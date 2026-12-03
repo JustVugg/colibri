@@ -387,6 +387,11 @@ ColiMetalMoeHandle* coli_metal_moe_block_begin(int nb, int D, int Iinter, int fm
                          const float *xg, const int *xoff, const int *nr,
                          const int *rows, const float *rw);
 int coli_metal_moe_block_end(ColiMetalMoeHandle *h, float *out);
+/* Abandon a submitted handle without consuming its output. The command buffer
+ * still runs to completion (its completion handler releases any slab leases),
+ * but the handle's shutdown admission is released immediately. Exactly-once:
+ * a handle that was ended or abandoned is rejected by both terminals. */
+void coli_metal_moe_block_abandon(ColiMetalMoeHandle *h);
 
 /*
  * KDA state recurrence for one token (decode: C=1). Replaces the serial per-head

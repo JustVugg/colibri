@@ -995,10 +995,24 @@ struct BackendCallGuard {
     std::lock_guard<std::mutex> lk(g_slab_mtx);
     if (!g_registry_closed) { ++g_guarded_calls; active=true; }
   }
+  // An async handle keeps admission past begin's return by adopting the count
+  // held by a donor guard; no new increment, so the donor must clear `active`.
+  struct Adopt {};
+  explicit BackendCallGuard(Adopt) : active(true) {}
+  BackendCallGuard(const BackendCallGuard &) = delete;
+  BackendCallGuard &operator=(const BackendCallGuard &) = delete;
   ~BackendCallGuard() {
     if (!active) return;
     std::lock_guard<std::mutex> lk(g_slab_mtx);
     if (--g_guarded_calls==0) g_guarded_calls_drained.notify_all();
+  }
+  // Transfer this guard's admission to a heap token owned by an async handle.
+  // Returns nullptr if this guard never acquired admission.
+  BackendCallGuard *detach() {
+    if (!active) return nullptr;
+    BackendCallGuard *token = new BackendCallGuard(Adopt{});
+    active = false;
+    return token;
   }
 };
 
@@ -1464,9 +1478,13 @@ static id<MTLBuffer> resolve(const void *p, size_t span, uint64_t *addr) {
 #include <thread>
 #include <atomic>
 static std::atomic<bool> g_spin_run{false};
+static std::atomic<bool> g_spin_active{false};
+static std::mutex g_spin_mtx;
+static std::condition_variable g_spin_cv;
 static std::thread g_spin_thr;
 extern "C" void coli_metal_spin_start(void) {
   if (!g_dev || g_spin_run.exchange(true)) return;
+  g_spin_active.store(true);
   g_spin_thr = std::thread([]{
     id<MTLCommandQueue> q = [g_dev newCommandQueue];       // own queue: never blocks real work
     id<MTLBuffer> b = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
@@ -1480,10 +1498,18 @@ extern "C" void coli_metal_spin_start(void) {
         [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
       }
     }
+    { std::lock_guard<std::mutex> lk(g_spin_mtx); g_spin_active.store(false); }
+    g_spin_cv.notify_all();
   });
   g_spin_thr.detach();               // never joinable at exit (joinable global -> std::terminate)
 }
-extern "C" void coli_metal_spin_stop(void) { g_spin_run.store(false); }
+extern "C" void coli_metal_spin_stop(void) {
+  if (!g_spin_run.exchange(false)) return;
+  // The detached thread reads shared pipelines; wait for its loop to exit before
+  // shutdown can clear them. Bounded so a wedged device cannot hang teardown.
+  std::unique_lock<std::mutex> lk(g_spin_mtx);
+  g_spin_cv.wait_for(lk, std::chrono::seconds(5), [] { return !g_spin_active.load(); });
+}
 
 extern "C" void coli_metal_shutdown(void) {
   std::lock_guard<std::mutex> lifecycle(g_registry_lifecycle_mtx);
@@ -1544,6 +1570,8 @@ extern "C" int  coli_metal_mem_info(size_t *used, size_t *total) {
 extern "C" int coli_metal_matmul(ColiMetalTensor **tp, float *y, const float *x,
                                  const void *weights, const float *scales,
                                  int fmt, int S, int I, int O, int gs) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   /* fmt==8 (fp8 passthrough) is an explicit allow-list entry, not folded into the 0..4
    * contiguous range check below: it is not adjacent to it. */
   if (!g_dev || fmt < 0 || (fmt > 4 && fmt != 8)) return 0;
@@ -1647,6 +1675,8 @@ static int affine_dispatch_run(id<MTLBuffer> wbuf, size_t woff,
 extern "C" int coli_metal_matmul_affine(ColiMetalTensor **tp,
                                          float *y, const float *x, int batch,
                                          const ColiAffineQuantizedView *view) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if (!tp || !y || !x || !coli_metal_affine_available() ||
       !coli_metal_affine_dispatch_supported(view,batch))
     return 0;
@@ -1710,6 +1740,8 @@ struct ColiMetalSlotBuffer {
 };
 
 extern "C" ColiMetalSlotBuffer *coli_metal_slot_register(void *base, size_t len) {
+  BackendCallGuard call;
+  if (!call.active) return NULL;
   const size_t pg = 16384;   // Apple page: newBufferWithBytesNoCopy contract
   if (!g_dev || !base || !len) return NULL;
   if (((uintptr_t)base % pg) != 0 || (len % pg) != 0) return NULL;
@@ -1724,6 +1756,7 @@ extern "C" ColiMetalSlotBuffer *coli_metal_slot_register(void *base, size_t len)
 }
 
 extern "C" void coli_metal_slot_unregister(ColiMetalSlotBuffer *slot) {
+  BackendCallGuard call;   // keep shared state alive through wait_idle
   if (!slot) return;
   metal_wait_idle();
   g_tensor_count--; g_tensor_bytes -= slot->len;
@@ -1737,6 +1770,8 @@ extern "C" int coli_metal_matmul_affine_slot(ColiMetalSlotBuffer *slot,
                                              size_t biases_offset,
                                              float *y, const float *x, int batch,
                                              const ColiAffineQuantizedView *view) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if (!slot || !slot->buf || !y || !x || !coli_metal_affine_available() ||
       !coli_metal_affine_dispatch_supported(view,batch))
     return 0;
@@ -2156,6 +2191,8 @@ extern "C" int coli_metal_gemm(float *y, const float *x, const void *wp, const f
 extern "C" int coli_metal_rtop8(int par, const float *sig, const float *bias, int S, int E, int K,
                                 int Ksel, float topp, int normk, float rscale,
                                 int *idx, float *w, int *keff) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if (!g_dev || S < 1 || E < 1 || K < 1 || Ksel < 1 || Ksel > K) return 0;
   int use_par = par && g_r_top8p && g_rtop8_width_ok && E<=256;
   @autoreleasepool {
@@ -2189,6 +2226,8 @@ extern "C" int coli_metal_rtop8(int par, const float *sig, const float *bias, in
 
 extern "C" int coli_metal_train_tmul(float *dx, const float *dy, const void *w, const float *sp,
                                      int fmt, int gs, int S, int I, int O) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if (!g_dev || !g_t_tmul || (fmt!=0 && fmt!=1 && fmt!=2 && fmt!=4)) return 0;
   if (fmt==4 && gs<1) return 0;
   @autoreleasepool {
@@ -2219,6 +2258,8 @@ extern "C" int coli_metal_train_tmul(float *dx, const float *dy, const void *w, 
 extern "C" int coli_metal_train_lora_fwd(float *y, float *z, const float *x,
                                          const float *A, const float *B, float scale,
                                          int S, int I, int O, int rank) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if (!g_dev || !g_t_xwt) return 0;
   @autoreleasepool {
     id<MTLBuffer> xb=wrap(x,(size_t)S*I*4), Ab=wrap(A,(size_t)rank*I*4), Bb=wrap(B,(size_t)O*rank*4);
@@ -2253,6 +2294,8 @@ extern "C" int coli_metal_train_lora_bwd(float *dA, float *dB, float *dx,
                                          const float *x, const float *z, const float *dy,
                                          const float *A, const float *B, float scale,
                                          int S, int I, int O, int rank) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if (!g_dev || !g_t_xw || !g_t_outer) return 0;
   @autoreleasepool {
     id<MTLBuffer> xb=wrap(x,(size_t)S*I*4), zb=wrap(z,(size_t)S*rank*4), dyb=wrap(dy,(size_t)S*O*4);
@@ -2674,7 +2717,9 @@ static id<MTLCommandBuffer> moe_submit_impl(int nb, int D, int Iinter, int fmt, 
   }
   gemv(bad,bsd,gg_buf,hh_buf,D,Iinter,Iinter);                // down
   g_t_setup += mnow() - ts_start;
-  [e endEncoding]; lease_bag_submit(cb,&lease_scope.bag); [cb commit];
+  [e endEncoding]; lease_bag_submit(cb,&lease_scope.bag);
+  test_pause_before_commit();   // one-shot harness hook; no-op unless armed
+  [cb commit];
   return cb;
 }
 
@@ -2744,12 +2789,17 @@ extern "C" int coli_metal_moe_block_clamped(int nb, int D, int Iinter, int fmt, 
 }
 
 // Async two-phase API: begin submits the block (own scratch, no wait) so the CPU can
-// overlap disk loads with GPU compute; end waits + scatters. Handle owns everything.
+// overlap disk loads with GPU compute; end waits + scatters. Handle owns everything,
+// including a detached admission token: shutdown cannot tear down shared state while
+// a handle is pending. end and abandon are exactly-once terminals for that token.
 struct ColiMetalMoeHandle {
   id<MTLCommandBuffer> cb; id<MTLBuffer> hh;
   std::vector<int> rows; std::vector<float> rwv;
   int nb, R, D;
+  BackendCallGuard *admission;   // detached from begin's guard, released at terminal
+  uint64_t magic;                // exactly-once; zeroed at the first terminal
 };
+static constexpr uint64_t COLI_MOE_HANDLE_MAGIC = 0x436f6c694d6f6531ULL; // "ColiMoe1"
 extern "C" ColiMetalMoeHandle* coli_metal_moe_block_begin(int nb, int D, int Iinter, int fmt, int qgs,
                          const void *const *g, const void *const *u, const void *const *d,
                          const float *const *gs, const float *const *us, const float *const *ds,
@@ -2769,15 +2819,30 @@ extern "C" ColiMetalMoeHandle* coli_metal_moe_block_begin(int nb, int D, int Iin
     ColiMetalMoeHandle *h = new ColiMetalMoeHandle();
     h->cb=cb; h->hh=bhh; h->rows.assign(rows,rows+R); h->rwv.assign(rw,rw+R);
     h->nb=nb; h->R=R; h->D=D;
+    // Hand the still-held admission to the handle; the local guard goes inactive
+    // so shutdown now waits for end/abandon rather than for begin's return.
+    h->admission=call.detach(); h->magic=COLI_MOE_HANDLE_MAGIC;
     return h;
   }
 }
 extern "C" int coli_metal_moe_block_end(ColiMetalMoeHandle *h, float *out) {
-  if (!h) return 0;
-  int ok;
+  if (!h || h->magic != COLI_MOE_HANDLE_MAGIC) return 0;
+  h->magic = 0;                       // linearize exactly-once terminal
+  int ok = 0;
+  // The handle's detached admission keeps shared device/queue/pipeline state
+  // alive through wait, fault check and host scatter; shutdown is blocked here.
   @autoreleasepool { ok = moe_finish(h->cb,h->hh,h->nb,h->R,h->D,h->rows.data(),h->rwv.data(),out); }
+  delete h->admission; h->admission=nullptr;
   h->cb=nil; h->hh=nil; delete h;
   return ok;
+}
+extern "C" void coli_metal_moe_block_abandon(ColiMetalMoeHandle *h) {
+  if (!h || h->magic != COLI_MOE_HANDLE_MAGIC) return;
+  h->magic = 0;
+  // The submitted command buffer still runs to completion and its completion
+  // handler releases the slab leases; only our admission and scratch refs drop.
+  delete h->admission; h->admission=nullptr;
+  h->cb=nil; h->hh=nil; delete h;
 }
 
 /* ---- Standalone elementwise / normalization ops --------------------------------
@@ -2797,6 +2862,8 @@ static id<MTLBuffer> cpubuf(id<MTLDevice> dev, const void *cpu, size_t len) {
 }
 
 extern "C" int coli_metal_rmsnorm(float *x, const float *w, int nrows, int D, float eps) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if (!g_dev) return 0;
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];
@@ -2818,7 +2885,10 @@ extern "C" int coli_metal_rmsnorm(float *x, const float *w, int nrows, int D, fl
 }
 
 extern "C" int coli_metal_add(float *y, const float *a, size_t n) {
-  if (!g_dev || n == 0) return n == 0 ? 1 : 0;
+  if (n == 0) return 1;   // no-op: touches no backend state
+  BackendCallGuard call;
+  if (!call.active) return 0;
+  if (!g_dev) return 0;
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];
     id<MTLBuffer> yb = cpubuf(g_dev, y, n*4);
@@ -2838,6 +2908,8 @@ extern "C" int coli_metal_add(float *y, const float *a, size_t n) {
 }
 
 extern "C" int coli_metal_silu_mul_clamped(float *g, const float *u, size_t n, float limit) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if (!g_dev || n == 0 || !(limit > 0.0f)) return n == 0 ? 1 : 0;
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];
@@ -2859,6 +2931,8 @@ extern "C" int coli_metal_silu_mul_clamped(float *g, const float *u, size_t n, f
 }
 
 extern "C" int coli_metal_silu_mul(float *g, const float *u, size_t n) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if (!g_dev || n == 0) return n == 0 ? 1 : 0;
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];
@@ -2894,6 +2968,8 @@ static int cpy(id<MTLCommandBuffer> cb, id<MTLBuffer> dst, ptrdiff_t doff,
 
 extern "C" int coli_metal_kv_write(float *Lc, float *Rc, const float *L_raw, const float *R_raw,
     const float *kv_a_ln, int S, int pos_base, int kv_lora, int qk_rope, float eps, float theta) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if (!g_dev || S <= 0) return S <= 0 ? 1 : 0;
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];
@@ -2950,6 +3026,8 @@ extern "C" int coli_metal_kv_write(float *Lc, float *Rc, const float *L_raw, con
 }
 
 extern "C" int coli_metal_kv_clear(float *Lc, float *Rc, int from, int to, int kv_lora, int qk_rope) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if (!g_dev) return 0;
   int nr = to - from;
   if (nr <= 0) return 1;
@@ -2982,6 +3060,8 @@ extern "C" int coli_metal_kv_clear(float *Lc, float *Rc, int from, int to, int k
 extern "C" int coli_metal_kda_state(float *S, const float *qn, const float *kn, const float *vh,
                                      const float *alpha, const float *beta, float *oh,
                                      int H, int hd) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if (!g_dev || H <= 0) return H <= 0 ? 1 : 0;
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];
@@ -3017,6 +3097,8 @@ extern "C" int coli_metal_kda_state(float *S, const float *qn, const float *kn, 
 // — KDA Conv1d + SiLU (one projection) —
 
 extern "C" int coli_metal_kda_conv_silu(float *conv_win, float *vec, const float *taps, int P, int K) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if (!g_dev || P <= 0) return P <= 0 ? 1 : 0;
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];
@@ -3046,6 +3128,8 @@ extern "C" int coli_metal_kda_conv_silu(float *conv_win, float *vec, const float
 // — KDA L2 normalization (q and k, in-place) —
 
 extern "C" int coli_metal_kda_l2_norm(float *q, float *k, int H, int hd, float qscale) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if (!g_dev || H <= 0) return H <= 0 ? 1 : 0;
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];
@@ -3085,6 +3169,8 @@ extern "C" int coli_metal_kda_fused_token(
     const float *alpha, const float *beta,
     float *oh,
     int P, int K, int H, int hd) {
+  BackendCallGuard call;
+  if (!call.active) return 0;
   if (!g_dev || P <= 0 || H <= 0) return 0;
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];

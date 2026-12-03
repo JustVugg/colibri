@@ -195,6 +195,111 @@ pthread_cond_destroy(&gpu.cv); pthread_mutex_destroy(&gpu.lock);
 pthread_cond_destroy(&shutdown_call.cv); pthread_mutex_destroy(&shutdown_call.lock);
 free(a); return ok?0:1;
 }
+/* ---- backend-wide admission and async-handle deterministic fixtures ---- */
+typedef struct {
+int nb, D, Iinter, fmt, qgs;
+const void *g[1], *u[1], *d[1];
+const float *gs[1], *us[1], *ds[1];
+float xg[16], out[16], rw[1];
+int xoff[1], nr[1], rows[1];
+ColiMetalMoeHandle *h;
+pthread_mutex_t lock; pthread_cond_t cv; int started, done;
+} moe_fixture;
+static void moe_fixture_init(moe_fixture *f, unsigned char *a) {
+f->nb=1; f->D=16; f->Iinter=16; f->fmt=1; f->qgs=0;
+memset(a,0,16384);
+f->g[0]=a; f->u[0]=a+256; f->d[0]=a+512;
+float *gs=(float *)(a+768), *us=(float *)(a+832), *ds=(float *)(a+896);
+for (int i=0;i<16;i++) { gs[i]=1.f; us[i]=1.f; ds[i]=1.f; f->xg[i]=0.f; f->out[i]=7.f; }
+f->gs[0]=gs; f->us[0]=us; f->ds[0]=ds;
+f->xoff[0]=0; f->nr[0]=1; f->rows[0]=0; f->rw[0]=1.f; f->h=NULL;
+f->started=0; f->done=0;
+pthread_mutex_init(&f->lock,NULL); pthread_cond_init(&f->cv,NULL);
+}
+static void *moe_begin_thread(void *op) {
+moe_fixture *f=(moe_fixture *)op;
+pthread_mutex_lock(&f->lock); f->started=1; pthread_cond_broadcast(&f->cv); pthread_mutex_unlock(&f->lock);
+f->h=coli_metal_moe_block_begin(f->nb,f->D,f->Iinter,f->fmt,f->qgs,f->g,f->u,f->d,
+f->gs,f->us,f->ds,f->xg,f->xoff,f->nr,f->rows,f->rw);
+pthread_mutex_lock(&f->lock); f->done=1; pthread_cond_broadcast(&f->cv); pthread_mutex_unlock(&f->lock);
+return NULL;
+}
+static int run_async_handle_regression(void) {
+const size_t page=16384;
+unsigned char *a=NULL;
+if (posix_memalign((void **)&a,page,page)) return 1;
+moe_fixture f; moe_fixture_init(&f,a);
+lifetime_call shutdown_call={0};
+pthread_mutex_init(&shutdown_call.lock,NULL); pthread_cond_init(&shutdown_call.cv,NULL);
+pthread_t bt,st; int ok=coli_metal_register_checked(a,page);
+coli_metal_test_pause_before_commit(1);
+ok &= !pthread_create(&bt,NULL,moe_begin_thread,&f);
+ok &= coli_metal_test_wait_paused(5000);
+ok &= !pthread_create(&st,NULL,lifetime_shutdown_thread,&shutdown_call);
+ok &= call_started(&shutdown_call) && coli_metal_test_wait_registry_closed(5000);
+/* A new begin after closed admission must fail closed. */
+ok &= coli_metal_moe_block_begin(f.nb,f.D,f.Iinter,f.fmt,f.qgs,f.g,f.u,f.d,
+f.gs,f.us,f.ds,f.xg,f.xoff,f.nr,f.rows,f.rw)==NULL;
+pthread_mutex_lock(&shutdown_call.lock); ok &= !shutdown_call.done; pthread_mutex_unlock(&shutdown_call.lock);
+coli_metal_test_resume_before_commit();
+pthread_join(bt,NULL);
+ok &= f.h!=NULL;
+/* The still-pending handle owns admission: shutdown must remain blocked. */
+pthread_mutex_lock(&shutdown_call.lock); ok &= !shutdown_call.done; pthread_mutex_unlock(&shutdown_call.lock);
+coli_metal_moe_block_abandon(f.h);
+pthread_join(st,NULL);
+ok &= shutdown_call.done;
+ok &= coli_metal_moe_block_end(NULL,f.out)==0; coli_metal_moe_block_abandon(NULL); /* null terminals safe */
+ok &= coli_metal_init() && coli_metal_register_checked(a,page);
+ColiMetalMoeHandle *h=coli_metal_moe_block_begin(f.nb,f.D,f.Iinter,f.fmt,f.qgs,
+f.g,f.u,f.d,f.gs,f.us,f.ds,f.xg,f.xoff,f.nr,f.rows,f.rw);
+ok &= h!=NULL;
+if (h) { ok &= coli_metal_moe_block_end(h,f.out)==1;
+for (int i=0;i<16;i++) ok &= f.out[i]==7.f; }
+coli_metal_unregister(a);
+printf("  %-28s %s\n","async handle abandon",ok?"ok":"MISMATCH");
+pthread_cond_destroy(&f.cv); pthread_mutex_destroy(&f.lock);
+pthread_cond_destroy(&shutdown_call.cv); pthread_mutex_destroy(&shutdown_call.lock);
+free(a); return ok?0:1;
+}
+static int run_backend_admission_regression(void) {
+const int I=256,O=8; const size_t page=16384;
+uint8_t *a=NULL; float x[256], out[8];
+if (posix_memalign((void **)&a,page,page)) return 1;
+fill_inputs(a,(size_t)O*66,I,O,x);
+gq_act act={0};
+if (gq_act_set(&act,x,1,I) || !coli_metal_register_checked(a,page)) { free(a); return 1; }
+lifetime_call gpu={act.q,act.d,a,out,I,O,PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER,0,0,0};
+lifetime_call shutdown_call={0};
+pthread_mutex_init(&shutdown_call.lock,NULL); pthread_cond_init(&shutdown_call.cv,NULL);
+pthread_t gt,st; int ok=1;
+coli_metal_test_pause_before_commit(1);
+ok &= !pthread_create(&gt,NULL,lifetime_gpu_thread,&gpu);
+ok &= coli_metal_test_wait_paused(5000);
+ok &= !pthread_create(&st,NULL,lifetime_shutdown_thread,&shutdown_call);
+ok &= call_started(&shutdown_call) && coli_metal_test_wait_registry_closed(5000);
+/* These used to be unguarded; with closed admission they must all fail closed. */
+float v[16]={0}, w[16], o[16], ww[8]; int idx[8], keff[1];
+for (int i=0;i<16;i++) w[i]=1.f;
+ok &= coli_metal_rmsnorm(v,w,1,16,1e-6f)==0;
+ok &= coli_metal_add(o,v,16)==0;
+ok &= coli_metal_silu_mul(o,v,16)==0;
+ok &= coli_metal_silu_mul_clamped(o,v,16,1.f)==0;
+ok &= coli_metal_matmul(NULL,o,v,w,w,1,1,16,16,0)==0;
+ok &= coli_metal_rtop8(1,v,w,1,16,8,8,1.f,1,1.f,idx,ww,keff)==0;
+ok &= coli_metal_train_tmul(v,v,w,w,1,0,1,16,16)==0;
+ok &= coli_metal_kv_write(v,v,v,v,w,1,0,16,16,1e-6f,1.f)==0;
+ok &= coli_metal_kda_state(v,v,v,v,v,w,v,1,16)==0;
+pthread_mutex_lock(&shutdown_call.lock); ok &= !shutdown_call.done; pthread_mutex_unlock(&shutdown_call.lock);
+coli_metal_test_resume_before_commit();
+pthread_join(gt,NULL); pthread_join(st,NULL);
+ok &= gpu.ok && shutdown_call.done;
+ok &= coli_metal_init();
+printf("  %-28s %s\n","backend-wide admission",ok?"ok":"MISMATCH");
+pthread_cond_destroy(&gpu.cv); pthread_mutex_destroy(&gpu.lock);
+pthread_cond_destroy(&shutdown_call.cv); pthread_mutex_destroy(&shutdown_call.lock);
+gq_act_free(&act); free(a); return ok?0:1;
+}
 #endif
 static int run_shape(int I, int O) {
 const size_t row_bytes = (size_t)(I / 256) * 66;
@@ -549,6 +654,8 @@ failed |= benchmark_shape(5120,17408,8,3);
 #ifndef C30E_NUMERIC_ONLY
 failed |= run_shutdown_regression();
 failed |= run_old_gemm_shutdown_regression();
+failed |= run_async_handle_regression();
+failed |= run_backend_admission_regression();
 #endif
 coli_metal_shutdown();
 return failed ? 1 : 0;

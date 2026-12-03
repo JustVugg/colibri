@@ -846,6 +846,46 @@ marked `done` only when its test passes and its evidence is recorded below.
 every `open`/`partial` row is closed and the full numerical/model-state
 qualification (below) passes.
 
+#### Lifecycle checkpoint `L1` — backend-wide admission and async handle (2026-12-03)
+
+Implementation closed the two largest holes in the coverage matrix:
+
+* `BackendCallGuard` now supports `detach()` into a heap token. `moe_block_begin`
+  transfers its admission to the returned handle, so a pending handle is counted
+  in `g_guarded_calls` until an exactly-once terminal. Added
+  `coli_metal_moe_block_abandon` (explicit abandonment) and a magic check so a
+  second `end`/`abandon` on a live handle is rejected; both terminals release
+  admission once. `moe_block_end` now completes/scatters under the handle's
+  admission, so shutdown cannot tear down shared state mid-completion.
+* Added `BackendCallGuard` to every previously unguarded public dispatch entry
+  point: `matmul`, `matmul_affine(_slot)`, `slot_register`/`slot_unregister`,
+  `rmsnorm`, `add`, `silu_mul(_clamped)`, `rtop8`, `train_*`, `kv_write`,
+  `kv_clear`, and all four KDA kernels (28 guarded entry points total). They now
+  fail closed when shutdown has closed admission.
+* `shutdown` joins the detached keep-alive spin thread (bounded 5 s condition
+  wait) before clearing shared pipelines, closing the spin-vs-teardown race.
+* Added the one-shot pause hook immediately before MoE command-buffer commit,
+  enabling a controlled async-submission race.
+
+Deterministic results (`c/.c30e-build/iq2_lifetime2_test`, 90 s process timeout,
+exit 0): registration lifetime `ok`, 65/128 batch refusal `ok`, IQ2
+shutdown/reinit `ok`, older GEMM shutdown `ok`, **async handle abandon `ok`**
+(begin paused before commit; second begin refused after closed admission;
+shutdown blocked while handle pending; abandon released it and shutdown
+completed; reinit and a fresh begin/end returned the zero-weight output), and
+**backend-wide admission `ok`** (nine formerly unguarded entry points all
+returned 0 while a paused IQ2 call held admission, then shutdown drained).
+
+Provenance SHA-256: backend source `c782bd5751ea2a390f26ddf855bc0a8dce5693589ff547c9b218155f48770e0f`,
+header `2be5de7564a56f7a8ab79f2584fd5aa62ae5cceaddb1b299d114d308b1f537e9`,
+test source `480d0725db9157f2c0809cd0c107bfeb09f6f0b4402d2d2d5b21415bca0b1a35`,
+backend object `fbad7e3033346d571e70794ef54db7c064c2af4a45340f17aa14f4f97571fec2`,
+test binary `6c23ac8fb93b9105f292d0d09f6c6a488a6cc7caa93e01a16da49d23986ff99a`.
+Frozen binaries unchanged. Still open: CPU-fallback owner lease and
+mapping-destruction/partial-registration fixtures, slot lifecycle fixture,
+attn/layer/MoE controlled shutdown fixtures for the newly guarded operations,
+and the full numerical/model-state qualification. Not an E1 safety pass.
+
 ### Phase E2 — unified observer implementation and deterministic checks
 
 - Add trace interfaces behind a disabled-by-default build/runtime gate, bounded
