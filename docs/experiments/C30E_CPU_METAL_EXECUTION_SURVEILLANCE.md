@@ -1,7 +1,11 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Resume anchor (2026-12-03; base checkpoint `5e166d77`):** E0 is approved
+**Resume anchor (2026-12-03; latest checkpoint `c4f968a6`):** E0 is approved
 static evidence. **E1 remains unqualified**; E2 and C31 have not begun.
+The bounded fixed-token first-divergence continuation below located a
+reproducible difference at target layer-0 IQ2 gate/up projection output, with
+identical input and quantized activation. This does **not** establish a Metal
+correctness failure or explain the older free-generation text divergence.
 The latest target applicability and mandatory exit obligations are in the
 assessment below (§7, target applicability). Target CLI/serve ownership is
 independently approved within the process-owned, no-concurrent-destruction
@@ -1848,6 +1852,97 @@ next target run must capture prefill as well as decode/verify and compare
 identical deterministic state, including KV/DeltaNet and speculative rollback.
 The GLM fixture remains preserved and out of the Qwen E1 gate unless new
 contradictory applicability evidence appears.
+
+#### Bounded CPU/Metal first-divergence continuation (2026-12-03)
+
+This is **diagnostic E1 evidence, not independent qualification**. No frozen
+binary, C30d evidence, config or service was changed. Starting checkout
+`c4f968a6` was clean apart from pre-existing untracked work; frozen
+`c/qwen36` and `c/qwen36.c30d` still hashed
+`be461e0dd59d530870e62095a35e6560e9aa71b982adc9a6e05bacd024792b91`
+and `f98b16a1c8cf10e67991c728f4cfab4e4942cf63947f53f00dabb129e8903c26`.
+The target GGUF/config and prior dispatch evidence above remain preserved.
+Immediately before loading, `ollama ps` had no loaded model, `ps` showed only
+the resident Ollama service (no qwen36 engine), and `memory_pressure -Q`
+reported 71% system-wide free. No service restart or concurrent target load
+was requested. Runs were isolated, sequential and subprocess-time-limited.
+
+First, the preserved isolated executable `/tmp/qwen36-c30e-05d23ea4`
+(SHA-256 `833b8897…`) ran the same eight-token prompt twice per backend,
+`N_NEW=2`, greedy, `OMP_NUM_THREADS=1`, lookup/MTP and disk prompt cache off,
+with the same binary and config. Each backend's two final logit files and
+last-forward layer files were byte-identical; cross-backend files differed.
+These **free-generation** dumps do not by themselves establish the same
+second-token input or a GPU fault.
+
+To remove that ambiguity, `c/qwen36.c` now has an opt-in, compile-time-only
+`C30E_FIRST_DIVERGENCE` diagnostic. In a cold reference/PPL run it dumps the
+single-token layer-0 MoE input, quantized activation codes/scales, selected
+expert IDs, gate/up output before activation, activation and CPU down output
+to a caller-specified private binary file. The normal build has no such
+instrumentation. It also reports the existing E1 ledger on this PPL early
+return **only in the diagnostic build**; legacy C30d reporting is unchanged.
+Raw dumps contain model intermediates and must remain private, outside
+version control. `DUMP_LAYERS` records three last-row stages per layer.
+
+The diagnostic binary was built entirely under
+`/private/var/folders/fg/jzz5sdhx72j1b9stwwz3jkyh0000gn/T/opencode/c30e-first-divergence/`;
+the final engine build command, source/binary hashes and per-run hashes are
+retained there in `final-summary.json` (the earlier `build.json` describes
+an intermediate build, not the final diagnostic binary). Final diagnostic
+engine source SHA-256 `c/qwen36.c` is
+`fc4ddfb81669a0c49fc88d6eccd9daf333529d655095cf4a5f9c8a8eb151413f`;
+binary SHA-256 is
+`9da233953494ce303e49368a7003689d5f5b11ff4392bf2f22493234f7e676a6`;
+backend source is `a828429d7cdc4e038bf1ab771c5aafb54d8d3286a53178cf74da431961198104`.
+All four diagnostic runs used one reference JSON
+(`replay.json`, SHA-256
+`bd41ee31941c5ad2fadc9fe6cc60c7dbfd05e610d5448d5900f5fcb2222b9a75`)
+with identical eight prompt IDs and two fixed continuation IDs, and the same
+isolated executable, `PPL=1`, `OMP_NUM_THREADS=1`,
+`COLI_PROMPT_CACHE=0`, `COLI_LOOKUP=0`, `Q36_MTP=0`,
+`Q36_E1_ACCOUNTING=1`; only `COLI_METAL_IQ2_XXS` and
+`COLI_METAL_IQ2_ZC_REG` changed together (0/0 versus 1/1). Each
+CPU run and each Metal run independently exited 0 with **byte-identical
+operation and 120-stage layer dumps within its backend**. The CPU
+operation SHA-256 is `9b7c87cb…` (twice), Metal `26e51322…` (twice).
+An additional 0/1 registration-requested/GPU-off arm also matched the CPU
+operation and layer files byte-for-byte, ruling out the registration request
+alone for this particular replay. In that arm registration had no intervals.
+
+The fixed-token layer comparison first differs at record 2: layer 0 after
+MoE/residual addition. The preceding DeltaNet output and post-DeltaNet
+residual are byte-identical. Operation comparison within that MoE call:
+eight selected expert IDs, input float32 row, quantized input bytes and all
+quantization scales are byte-identical across arms. The first differing
+operation is **gate/up projection**, before activation and down: first
+different entry is the first selected expert's gate lane 4
+(`-0.1443991363` CPU versus
+`-0.1443991661` Metal); the maximum absolute gate/up difference is
+`9.536743e-7`, or `1.882e-7` normalized by
+`max(1, max |CPU gate/up|)`.
+Activation and CPU-down outputs subsequently differ; the first differing
+layer-0 MoE residual has maximum absolute difference `1.490116e-8`.
+The Metal PPL arm reported 78 registered intervals, zero registration
+failures/invalid operations, and 1,373,184 completed GPU output-row-dot-product
+units versus zero for CPU. PPL currently attributes these units to `phase4`
+(`other`), **not** decode: S=1 forward geometry alone is not reliable
+phase-aware ledger evidence. No proof of KV/DeltaNet snapshot equivalence or
+speculative rollback follows from the identical first two layer records.
+
+This locates the **earliest observed computational difference within the
+instrumented replay** at the IQ2 gate/up output from identical quantized
+input, not at text sampling. The CPU row path
+(`qwen36.c:gq_rows_u` / `ggml_quants.h:gq_rows_f8`) and Metal kernel
+(`backend_metal.mm:mm_iq2_xxs_gemv`, per-lane accumulation plus `simd_sum`)
+use different reduction arrangements; small floating-point variation is
+plausible and this difference is well below the existing `1e-5`
+Metal-versus-integer fixture gate. That source observation is **not** a
+proof that every difference is benign or that either result is the correct
+reference. No kernel repair or tolerance change is justified by this replay.
+The prior 64-token `Mike`/`James` split, first differing token/logit margin,
+prefill/verify phase attribution, final CPU completion accounting,
+state/rollback, preflight trust and independent E1 review remain open.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

@@ -7056,12 +7056,34 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     q36_exec_end(XDEC_MOE_GU, _xp_gu, _xteam_gu);
     }
     }   /* C10b: the gq gate/up else */
+#ifdef C30E_FIRST_DIVERGENCE
+    /* Isolated E1 diagnostic only. One fixed-token decode at layer zero;
+     * binary scratch stays outside the repository and is never a trace export. */
+    FILE *c30e_op = NULL;
+    if (layer == 0 && m->token_count > 0) {
+        const char *path = getenv("C30E_OP_DUMP");
+        if (path && *path) {
+            c30e_op = fopen(path, "wb");
+            if (c30e_op) {
+                fwrite(&n, sizeof n, 1, c30e_op);
+                fwrite(ids, sizeof *ids, (size_t)n, c30e_op);
+                fwrite(x, sizeof *x, (size_t)D, c30e_op);
+                fwrite(pax->q, 1, (size_t)D, c30e_op);
+                fwrite(pax->d, sizeof *pax->d, (size_t)D / 32, c30e_op);
+                fwrite(GU, sizeof *GU, (size_t)n * 2 * I, c30e_op);
+            }
+        }
+    }
+#endif
     for (int k = 0; k < n; k++) {
         float *g = GU + (int64_t)k * 2 * I, *u = g + I; float *h = H + (int64_t)k * I;
         if (gx->sg) for (int i = 0; i < I; i++) g[i] *= gx->sg[ids[k]];
         if (gx->su) for (int i = 0; i < I; i++) u[i] *= gx->su[ids[k]];
         for (int i = 0; i < I; i++) { float gv = g[i]; h[i] = (gv / (1.f + expf(-gv))) * u[i]; }
     }
+#ifdef C30E_FIRST_DIVERGENCE
+    if (c30e_op) fwrite(H, sizeof *H, (size_t)n * I, c30e_op);
+#endif
     if (e8) {   /* C10b: the down's activations quantized once per expert, rows of H */
         float hxs[64];
         for (int k = 0; k < n; k++) hxs[k] = dense_act_i8(H + (int64_t)k * I, I, HQ8_s + (int64_t)k * I, NULL);
@@ -7114,6 +7136,12 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     q36_exec_end(XDEC_MOE_DOWN, _xp_down, _xteam_down);
     }
     }   /* C10b: the gq down else */
+#ifdef C30E_FIRST_DIVERGENCE
+    if (c30e_op) {
+        fwrite(Y, sizeof *Y, (size_t)n * D, c30e_op);
+        fclose(c30e_op);
+    }
+#endif
     /* accumulate in expert-id order, as the general path does: same sums, same bits */
     int ord[64]; for (int k = 0; k < n; k++) ord[k] = k;
     for (int a = 1; a < n; a++) { int v = ord[a], b = a; while (b > 0 && ids[ord[b - 1]] > ids[v]) { ord[b] = ord[b - 1]; b--; } ord[b] = v; }
@@ -12381,6 +12409,9 @@ int main(int argc, char **argv) {
                (unsigned long long)m.hits, (unsigned long long)m.miss);
         route_footer(stdout, &m);
         printf("Speed: %.2f tok/s (%.1fs for %d tokens) | PEAK RSS: %.2f GB\n", scored/dt, dt, scored, rss_gb());
+#ifdef C30E_FIRST_DIVERGENCE
+        q36_e1_iq2_report();
+#endif
 #ifdef COLI_CUDA
         q36cc_report(&m);
 #endif
