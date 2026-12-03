@@ -1,6 +1,20 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Status / resume anchor (2026-12-03, E1 lease handover):** E0 is **approved
+**Resume anchor (2026-12-03; base checkpoint `e32dc7d4`):** E0 is approved
+static evidence. **E1 remains unqualified**; E2 and C31 have not begun.
+The latest target applicability and mandatory exit obligations are in the
+assessment below (§7, target applicability). The next action is to build a
+source-linked isolated qualification binary and fail-closed runtime preflight:
+verify target identity, effective configuration, registration coverage and actual
+per-phase dispatch/completion before any full-model comparison. Establish service
+and memory safety immediately before any model load. The static inventory tool
+described in the continuation below is only preparation, not that preflight.
+Target CPU/Metal numerical and KV/DeltaNet/speculative rollback state evidence,
+the unexplained historical logit divergence, safety coverage, fresh independent
+review and approval all remain open. The incompatible GLM fused-layer discrepancy
+and standalone GPU KV operations retain their documented deferrals.
+
+**Historical E1 lease handover:** E0 is **approved
 static evidence**; E1 is **active but safety-blocked**; E2 has **not begun**.
 The initial lease handover is implemented only as a focused candidate and has
 one controlled IQ2 registration race regression.  It is not independent E1
@@ -1345,6 +1359,31 @@ blocked KV/DeltaNet/speculative state to substitute for qualification.
 That escape was removed: target state consistency and rollback must be
 verified or E1 remains open. The reviewer found no other substantiated
 finding requiring a change to the applicability classes or deferrals.
+
+#### Target inventory continuation (2026-12-03)
+
+- `c/tools/c30e_target_inventory.py` reads the GGUF tensor index without loading
+  the model. It checks the dimensions of all 40 routed expert gate/up/down
+  tensors and emits a JSON inventory explicitly marking model identity,
+  registration, dispatch and runtime qualification **unverified**. On the
+  local target path it reported 753 tensors, 39 IQ2_XXS gate/up candidate
+  pairs and one IQ2_S pair; down is 37 IQ3_XXS and three IQ4_XS. This is
+  static index evidence only, not coverage or execution evidence. Two unit
+  tests pass, including refusal of a mismatched dimension.
+- The default zero-copy path needs `COLI_METAL_IQ2_ZC_REG=1` as well as
+  `COLI_METAL_IQ2_XXS=1`; registration must actually succeed. The existing
+  counters do not comprehensively establish per-phase eligibility, registration,
+  fallback, submission, and completion. The separate runtime gate remains to
+  be designed, exercised with negatives and independently reviewed.
+- Continuation incident: two short launcher invocations used the target model
+  and the frozen production engine without first checking for another loaded
+  model or using the required isolated binary. They did not establish GPU
+  execution (the frozen engine is METAL=0) and are not qualification evidence.
+  No service stop/restart was attempted. The post-run process check found no
+  qwen36 process; `ollama ps` reported no loaded model at that later instant,
+  which cannot establish the situation during the invocations. Frozen engine
+  hashes were rechecked and remain `be461e0d…` and `f98b16a1…`. Future runs
+  must verify the live memory/service state before loading and preserve services.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
