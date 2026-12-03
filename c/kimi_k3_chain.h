@@ -151,8 +151,12 @@ static int k3c_scratch(K3Chain *ch, const Model *m, int rows);
 /* Prompt rows per chunk (vkc_chunk_rows): the chain's scratch a row, counted from the
  * reservations (the MLA scratch as vkc_mla_scratch sizes it), and the routed experts'
  * outputs (the tier's rows, the CPU's, the host's sum, in the latent space) for it. */
+static size_t k3c_row_bytes(K3Chain *ch, const Model *m);
 static int k3c_chunk_rows(K3Chain *ch, const Model *m) {
     if (!vkc_chunk_auto()) return vkc_chunk_rows(k3c_name(ch), 0);
+    return vkc_chunk_rows(k3c_name(ch), k3c_row_bytes(ch, m));
+}
+static size_t k3c_row_bytes(K3Chain *ch, const Model *m) {
     const Cfg *c = &m->c;
     size_t mla = 0;
     for (int i = ch->lo; i < ch->lo + ch->n; i++) if (!m->L[i].kda) {
@@ -165,8 +169,7 @@ static int k3c_chunk_rows(K3Chain *ch, const Model *m) {
     g_k3c_count = 0; k3c_scratch(ch, m, 1); long long b1 = g_k3c_count;
     g_k3c_count = 0; k3c_scratch(ch, m, 2); long long b2 = g_k3c_count;
     g_k3c_count = -1; ch->kvd_layer = ksz;
-    size_t row = (size_t)(b2 - b1) + mla * sizeof(float) + (size_t)(2 * c->topk + 1) * c->latent * sizeof(float);
-    return vkc_chunk_rows(k3c_name(ch), row);
+    return (size_t)(b2 - b1) + mla * sizeof(float) + (size_t)(2 * c->topk + 1) * c->latent * sizeof(float);
 }
 
 /* A W's device copy into *t: the per-matrix path's own where it made one (the shared
@@ -703,6 +706,7 @@ static int k3c_scratch(K3Chain *ch, const Model *m, int rows) {
     return 1;
 }
 
+#define K3C_KV_MARGIN ((size_t)128 << 20)   /* k3c_mirror: past a prompt step's room, for what the driver's budget lags */
 /* The MLA mirror at the host's capacity (m->max_t), filled again when that grows, and
  * planned again then (vkc_kv_plan): whole when it fits the device's budget, else the
  * split, for steps of `rows` rows. */
@@ -710,8 +714,32 @@ static int k3c_mirror(K3Chain *ch, const Model *m, int rows) {
     const Cfg *c = &m->c;
     if (ch->cap == m->max_t) return 1;
     size_t row = (size_t)(c->kv_lora + c->qk_rope) * sizeof(float);
-    if (ch->n_mla && !vkc_kv_plan(&ch->ks, k3c_name(ch), ch->n_mla, row, m->max_t, rows, 0, (size_t)ch->n_mla * ch->dev_rows * row))
-        return 0;
+    const size_t held = (size_t)ch->n_mla * ch->dev_rows * row;
+    /* What the plan leaves beside the latent rows, as GLM-5.3's mirror does (g53c_mirror): the DSA layers' index keys,
+     * which go up whole after it, and a prompt step's room (twice 256 rows of the chain's scratch, since vkc_chunk_rows
+     * takes half of what is free, the tier's staging room and a margin). Planned for the whole context (coli_kv_plan.h,
+     * K3_MAXT) after the tier had filled the device, the mirror took the room the prompt's chunks are sized from. Where
+     * the free memory lacks it beside the whole mirror the tier gives it back first (vkt_give_back). */
+    int ndsa = 0;
+    for (int i = ch->lo; i < ch->lo + ch->n; i++) if (!m->L[i].kda && k3c_dsa(m, i)) ndsa++;
+    const size_t ib = (size_t)c->index_hd * sizeof(float), idx_room = (size_t)ndsa * m->max_t * ib,
+                 idx_held = ch->cap ? (size_t)ndsa * ch->cap * ib : 0;
+    const size_t step_room = vkc_chunk_auto() && ch->n_mla ?
+        2 * (size_t)256 * k3c_row_bytes(ch, m) + (vkc_device_now() == 0 ? vkt_stage_room() : 0) + K3C_KV_MARGIN : 0;
+    if (ch->n_mla && step_room && vkc_device_now() == 0 && vkt_ready()) {
+        double used = 0, bud = 0;
+        const size_t want = (size_t)ch->n_mla * m->max_t * row + idx_room + step_room, av = vkc_dev_avail() + held + idx_held;
+        if (coli_vk_mem_budget_dev(0, &used, &bud) && av < want) {
+            const size_t took = vkt_give_back(want - av);
+            if (took)
+                fprintf(stderr, "[VK] %s chain: the expert tier gave back %.1f MiB for the MLA mirror at %d positions and a "
+                                "prompt step of 256 rows beside it\n", k3c_name(ch), took / 1048576.0, m->max_t);
+        }
+    }
+    g_vkc_kv_keep = idx_room + step_room;
+    const int planned = !ch->n_mla || vkc_kv_plan(&ch->ks, k3c_name(ch), ch->n_mla, row, m->max_t, rows, 0, held + idx_held);
+    g_vkc_kv_keep = 0;
+    if (!planned) return 0;
     int dr = ch->ks.on ? ch->ks.rows : m->max_t;
     for (int i = ch->lo; i < ch->lo + ch->n; i++) {
         if (m->L[i].kda) continue;

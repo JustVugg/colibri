@@ -56,6 +56,43 @@ if sys.platform == "win32":
         try: s.reconfigure(encoding="utf-8")
         except (AttributeError, OSError): pass
 
+
+def console_quickedit_off():
+    """Windows: turn the console's QuickEdit off while a server runs in it, and back on at exit.
+
+    With QuickEdit a click in the console window starts a selection, and until it ends (Esc,
+    Enter, a right click) every program that writes to the console waits in its write. The
+    gateway and the chat UI log a line a request, so their next request hangs, and the page's
+    polls take the browser's six connections to the host, so a chat request is never sent
+    (#3164: the page says it is reading the prompt, and nothing comes). The engine stops at its
+    next line too. The mode belongs to the console, so the engine and the UI it starts are
+    covered. A selection made from the window menu (Edit > Mark) still pauses the console."""
+    if sys.platform != "win32":
+        return
+    try:
+        import atexit, ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        # CONIN$ rather than stdin: the console's input even when stdin is a pipe
+        h = k32.CreateFileW("CONIN$", 0xC0000000, 3, None, 3, 0, None)   # read|write, share both, open existing
+        if not h or h == wintypes.HANDLE(-1).value:
+            return                                  # no console (a service, a hidden start)
+        mode = wintypes.DWORD()
+        QUICK_EDIT, EXTENDED = 0x0040, 0x0080
+        if not k32.GetConsoleMode(h, ctypes.byref(mode)) or not mode.value & QUICK_EDIT:
+            return
+        if k32.SetConsoleMode(h, (mode.value | EXTENDED) & ~QUICK_EDIT):
+            atexit.register(k32.SetConsoleMode, h, mode.value)
+            print("  QuickEdit is off in this console while colibri runs: a selection in it "
+                  "pauses every program writing here", flush=True)
+    except (OSError, AttributeError, ValueError):
+        pass
+
 # realpath, not abspath: on a merged-/usr system /bin and /sbin are symlinks
 # to /usr/bin, and an installed launcher invoked as /bin/coli would otherwise
 # derive /libexec/colibri instead of /usr/libexec/colibri (#1689).
@@ -612,6 +649,46 @@ def env_for_engine(a, arch, plan=None):
             if sys.platform != "win32":
                 env.setdefault("OMP_PROC_BIND", "close")
                 env.setdefault("OMP_PLACES", "cores")
+    # DeepSeek V4.1 and GLM-5.3 streaming on the CUDA tier: the CPU computes the host pool's expert
+    # pairs while the card computes its own, so on a hybrid CPU every physical core helps once the pairs
+    # are handed out as they come (COLI_VK_HYBRID_SCHED=dynamic), and a few promotions a forward move a
+    # partial host pool's hot experts onto the card (COLI_VK_TIER_PROMOTE_PARTIAL=4), with a decode
+    # row's pool pairs split with the card (COLI_VK_HYBRID_SPLIT=512). Measured on an i5-13500 (6 P + 8
+    # E cores), an RTX PRO 4000 24 GB and 64 GB, six 256-token turns (t116): V4.1 4.6-5.4 -> 12.4-13.5
+    # tok/s, GLM-5.3 Flash 5.6-6.4 -> 9.2-9.6. Qwen3.8, mostly on the card, lost 10-40% with the whole
+    # team, so the others keep theirs. Each is a default: a variable the user set wins.
+    # The partial promotions on Vulkan too: its tier copies a victim down by the copy engine where uploads
+    # are staged (a card without Resizable BAR; with it the tier keeps them off by itself). GLM-5.3 Flash
+    # on that RTX PRO 4000, four 300-token answers a serve, two serves a side alternated (t326): decode
+    # 4.47 -> 5.23 and 5.50 -> 5.95 tok/s on average, 10-12% from the second answer, the prompt the same.
+    if arch in ("deepseek_v41", "glm53") and env.get("COLI_CUDA") != "1" and env.get("COLI_VULKAN") != "0":
+        env.setdefault("COLI_VK_TIER_PROMOTE_PARTIAL", "4")
+    # DeepSeek V4 Flash on the CUDA tier, the same recipe: its engine sizes its RAM cache before the tier
+    # starts and gives none of it back, so the tier's host pool held 40-92 experts in 0.5-0.8 GiB and the
+    # promotions had nothing to move. The cache at its least (COLI_V4_EXPERT_SLOTS=22: the 16 pins and the 6
+    # routed) leaves the pool the RAM (6015 experts in 38.75 GiB). UD-IQ1_S on that RTX PRO 4000 with 62 GB,
+    # four 300-token answers a serve, two serves a side alternated (t331): prompt 16.0-22.9 -> 19.2-28.0
+    # tok/s; decode the first answer 5.90-6.08 -> 5.12-5.14, the fourth 6.38-6.69 -> 7.07-7.08 (the
+    # promotions place the hot experts as a conversation goes; on average over the four 6.26-6.59 against
+    # 6.27-6.29). On Vulkan the same lost (prompt 15.4-19.3 -> 13.8-16.1, decode 6.14-6.31 -> 5.27-5.79), so
+    # the cache keeps its size there.
+    if arch == "deepseek_v4" and env.get("COLI_CUDA") == "1":
+        env.setdefault("COLI_V4_EXPERT_SLOTS", "22")
+        env.setdefault("COLI_VK_TIER_PROMOTE_PARTIAL", "4")
+        env.setdefault("COLI_VK_HYBRID_SPLIT", "512")
+    if arch in ("deepseek_v41", "glm53") and env.get("COLI_CUDA") == "1":
+        env.setdefault("COLI_VK_TIER_PROMOTE_PARTIAL", "4")
+        env.setdefault("COLI_VK_HYBRID_SPLIT", "512")
+        if env.get("COLI_OMP_TEAM_AUTO") and not env.get("COLI_NO_OMP_TUNE"):
+            from resource_plan import (performance_core_count, physical_cpu_count, bound_team,
+                                       cgroup_cpu_quota, allowed_cpu_count)
+            perf, phys = performance_core_count(), physical_cpu_count()
+            if perf and phys and perf < phys:
+                env["OMP_NUM_THREADS"] = str(bound_team(phys, cgroup_cpu_quota(), allowed_cpu_count()))
+                env.setdefault("COLI_VK_HYBRID_SCHED", "dynamic")
+                # the team as measured: omp_tune.h's probe would see the E-cores' slower region
+                # and take them out again
+                env.pop("COLI_OMP_TEAM_AUTO", None)
     env["NGEN"] = str(ngen_for(a, family=arch))
     if a.temp is not None: env["COLI_TEMP"] = str(a.temp)
     # SNAP is how every engine but GLM learns its model directory. env_for()
@@ -3680,6 +3757,7 @@ def serve_model_id(a):
 
 def cmd_serve(a):
     need_model(a.model)
+    console_quickedit_off()
     family=resolve_model(a.model).descriptor
     arch=family.id
     if not family.has_gateway_adapter:
@@ -3991,6 +4069,7 @@ def cmd_ui(a):
     server = ui_server()
     if server is None:
         sys.exit(f"{C.yel}the chat UI is not in this tree{C.r} (ui/server.py next to coli, one level up, or in libexec)")
+    console_quickedit_off()
     shown = "127.0.0.1" if a.host in ("0.0.0.0", "") else a.host
     url = f"http://{shown}:{a.port}/"
     print(f"  {C.dim}the chat UI on {url}, the gateway at {a.backend} "
@@ -4038,8 +4117,13 @@ def cmd_web(a):
         # process by its pid) or a crash does not leave it holding its port. Its stdin is no pipe:
         # on Windows a thread waiting on one (the UI watched for it to close) held it, and a child
         # the UI started, which inherits it, could not start until that read ended (#3140)
+        # Pass --api-key to the UI child via env (not argv) so local loopback sessions can authenticate (#2063).
+        ui_key = getattr(a, "api_key", None)
+        ui_env = None
+        if ui_key and os.environ.get("COLI_API_KEY") != ui_key:
+            ui_env = dict(os.environ, COLI_API_KEY=ui_key)
         ui = subprocess.Popen([sys.executable, server, "--host", a.host, "--port", str(ui_port), "--backend", api.rstrip("/"),
-                               "--exit-with-parent", str(os.getpid())], stdin=subprocess.DEVNULL)
+                               "--exit-with-parent", str(os.getpid())], stdin=subprocess.DEVNULL, env=ui_env)
     if ui is not None and not getattr(a, "no_browser", False):
         import threading, urllib.request, webbrowser
         def opener():

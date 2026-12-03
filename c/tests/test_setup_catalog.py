@@ -57,7 +57,8 @@ class CatalogAgreesWithTheRegistry(unittest.TestCase):
 class Recommendation(unittest.TestCase):
     def test_laptop_with_27_gb_gets_the_model_that_runs_from_ram(self):
         rows = setup_catalog.recommend(27 * GB, 800 * GB)
-        self.assertEqual(recommended(rows), "qwen36-35b")
+        # Flint UD-Q3_K_XL whole in RAM: about 20 tok/s on the CPU, Qwen3.6-35B-A3B about 6
+        self.assertEqual(recommended(rows), "flint-q3")
         status = {r["entry"].id: r["status"] for r in rows}
         self.assertEqual(status["mimo-v2.6-flash"], "needs-ram")
         self.assertEqual(status["glm-5.2"], "good")
@@ -84,7 +85,8 @@ class Recommendation(unittest.TestCase):
         self.assertEqual({r["entry"].id: r["status"] for r in rows}["qwen36-35b"], "tight")
 
     def test_nothing_fits(self):
-        rows = setup_catalog.recommend(4 * GB, 1000 * GB)
+        # 2 GB: below the smallest entry's 3 (Ternary-Bonsai-2-4B, which 4 GB runs)
+        rows = setup_catalog.recommend(2 * GB, 1000 * GB)
         self.assertIsNone(recommended(rows))
         self.assertFalse(any(r["fits"] for r in rows))
 
@@ -95,8 +97,8 @@ class Recommendation(unittest.TestCase):
         status = {r["entry"].id: r["status"] for r in rows}
         self.assertEqual(status["qwen36-35b"], "needs-disk")
         self.assertEqual(status["glm-5.2"], "needs-disk")
-        # one the disk holds: the small ones, worth about the same on this CPU
-        self.assertIn(recommended(rows), ("qwen3-coder-30b", "inkling2-mini-iq2", "inkling2-mini"))
+        # one the disk holds: the small ones; Flint's 3-bit experts (18.5 GB) decode fastest on this CPU
+        self.assertIn(recommended(rows), ("flint-q3", "qwen3-coder-30b", "inkling2-mini-iq2", "inkling2-mini"))
         self.assertEqual(status[recommended(rows)], "good")
 
     def test_a_partial_download_counts_toward_the_disk(self):
@@ -112,6 +114,26 @@ class Recommendation(unittest.TestCase):
         speeds = {r["entry"].id: r["est"]["tok_s"] for r in rows if r.get("est")}
         self.assertEqual(recommended(rows), max(speeds, key=speeds.get))
         self.assertEqual(recommended(rows), "qwen38-flash-next-iq2xs")
+
+    def test_the_small_ternary_models_are_offered_never_the_default(self):
+        # listed and installable by id; where they fit and the others do not, nothing is chosen for the machine
+        rows = setup_catalog.recommend(4 * GB, 1000 * GB)
+        fit = {r["entry"].id for r in rows if r["fits"]}
+        self.assertIn("bonsai-4b", fit)
+        self.assertIsNone(recommended(rows))
+        rows = setup_catalog.recommend(64 * GB, 1000 * GB)
+        self.assertNotIn(recommended(rows), ("bonsai-9b", "bonsai-4b"))
+
+    def test_a_backend_the_entry_lacks_is_estimated_as_the_cpu(self):
+        import dataclasses
+        fit = {"ram": 32 * GB, "ram_avail": None, "ram_gbs": 60.0, "cpu_gbs": None, "integrated": None, "disk": None,
+               "disk_gbs": None, "cards": [{"name": "a card", "vram": 16 * GB, "gbs": 400.0}]}
+        cpu_only = dataclasses.replace(setup_catalog.by_id("bonsai-27b"), id="cpu-only", backends=("cuda", "cpu"))
+        rows = [{"entry": e, "status": "good", "reason": "", "fits": True, "recommended": False}
+                for e in (cpu_only, setup_catalog.by_id("bonsai-27b"))]
+        rows = {r["entry"].id: r for r in setup_catalog._recommend_measured(rows, fit, {"qwen36": "vulkan"})}
+        self.assertEqual(rows["cpu-only"]["est"]["backend"], "cpu")
+        self.assertEqual(rows["bonsai-27b"]["est"]["backend"], "vulkan")
 
     def test_the_image_model_is_offered_never_the_default(self):
         with mock.patch.object(setup_catalog, "CATALOG",

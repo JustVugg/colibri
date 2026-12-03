@@ -2915,6 +2915,21 @@ family_glm_chain() {
   CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32
   CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=4 COLI_VK_CHAIN_ROWS=3
   CHAIN_SERVE_SLOTS=2 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32 KV_SLOTS=2
+  # several conversations at once (serve_mux, KV_SLOTS > 1): a decode step of each in turn, every request's frames the
+  # ones it gets alone, on the CPU and on the chain with each session's state in a place of its own (and handed over
+  # as before with the mirrors unplanned); two at once through the chain, every frame the CPU's
+  local placed='glm53 chain: KV_SLOTS=[0-9]*: [1-9][0-9]* sessions. state on the device'
+  MUX_IDS=numeric $PY tests/serve_mux_check.py ./glm53 glm53_serve 4 GLM53_BITS=32 || fail "mux glm53 4 slots, the CPU"
+  MUX_IDS=numeric MUX_LONG=3 $PY tests/serve_mux_check.py ./glm53 glm53_serve 3 GLM53_BITS=32 || fail "mux glm53 3 slots, long prompts"
+  MUX_IDS=numeric MUX_TOL=1e-4 MUX_EXPECT="$placed" $PY tests/serve_mux_check.py ./glm53 glm53_serve 4 GLM53_BITS=32 COLI_VULKAN=1 COLI_VK_CHAIN=1 ||
+    fail "mux glm53 4 slots, the chain's places"
+  # the places with the float16 latent (the default; the family keeps float32 against the CPU): each request together
+  # as it is alone, both on the chain
+  MUX_IDS=numeric MUX_TOL=1e-4 MUX_EXPECT="$placed" $PY tests/serve_mux_check.py ./glm53 glm53_serve 4 GLM53_BITS=32 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_KV16=1 ||
+    fail "mux glm53 4 slots, the chain's places, float16 latent"
+  MUX_IDS=numeric MUX_TOL=1e-4 $PY tests/serve_mux_check.py ./glm53 glm53_serve 4 GLM53_BITS=32 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_KV_PLAN=0 ||
+    fail "mux glm53 4 slots, the chain handed over"
+  CHAIN_SERVE_SLOTS=2 CHAIN_SERVE_PAIRS=1 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32 KV_SLOTS=2
   COLI_VK_CHAIN=2 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32
   # the latent mirror in float16 (COLI_VK_KV16, the default): the device reads each position's latent rounded to
   # the nearest half (the host's stays float32, a host row uploaded rounds the same way), the tokens the CPU's and
@@ -4297,6 +4312,33 @@ kv_qwen36_fixtures() {
   $PY tools/make_qwen36_tiny.py --out qwen36_tiny --ref-mode full --emit-ref qwen36_tiny/ref_full.json
   $PY tools/convert_qwen36.py --model qwen36_tiny --out qwen36_tiny_c --ebits 8
 }
+# #3170: a device whose budget shows memory its allocations do not get (a V100 with mapped weights; here
+# COLI_VK_DEVICE_SHORT_MB under COLI_VK_DEVICE_CAP_MB). The dense fixture under a 1048 MiB cap, the shortfall
+# stepped until the device refuses a step's scratch (halved down to 16 rows) and then the KV mirror (planned
+# again with less room, then given up): each time the per-matrix path has the memory back, and the tokens
+# are the CPU's. Stepped rather than fixed, so the fixture's sizes do not decide the test.
+kv_short_qwen36() {
+  local R=qwen38_27b_kv/ref_full.json sh scratch=0 mirror=0
+  env OMP_NUM_THREADS=2 COLI_DENSE_I8=0 SNAP=qwen38_27b_kv_c ./qwen36 8 8 $R > cpu.log 2>&1 || { cat cpu.log; fail "kv qwen36 short: the CPU misses the oracle"; }
+  for sh in $(seq 1030 1047); do
+    env OMP_NUM_THREADS=2 COLI_DENSE_I8=0 SNAP=qwen38_27b_kv_c COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_DEVICE_CAP_MB=1048 \
+      COLI_VK_DEVICE_SHORT_MB=$sh ./qwen36 8 8 $R > vk.log 2>&1 || { cat vk.log; fail "kv qwen36 short $sh: the run misses the oracle"; }
+    same_tokens cpu.log vk.log "kv qwen36 short $sh"
+    if grep -qa "refused a step's scratch for .* rows, its budget showing it free; steps of" vk.log; then
+      grep -qa "rows refused; per-matrix path (the KV mirror's .* MiB given back to it)" vk.log || \
+        grep -qa "chain: [0-9]* forwards" vk.log || { cat vk.log; fail "kv qwen36 short $sh: the scratch halved, then neither the chain nor the mirror given back"; }
+      scratch=$sh
+    fi
+    if grep -qa "refused the KV cache's .* MiB on it, its budget showing them free; planned again" vk.log; then
+      grep -qa "refused the KV cache's .* MiB on it [0-9]* times" vk.log || grep -qa "chain: [0-9]* forwards" vk.log || \
+        { cat vk.log; fail "kv qwen36 short $sh: the mirror planned again, then neither the chain nor the per-matrix path"; }
+      mirror=$sh; break
+    fi
+  done
+  [ $scratch -gt 0 ] || fail "kv qwen36 short: no shortfall from 1030 to 1047 MiB refused a step's scratch"
+  [ $mirror -gt 0 ] || fail "kv qwen36 short: no shortfall from 1030 to 1047 MiB refused the KV mirror"
+  echo "OK kv qwen36 short: tokens = CPU; the scratch halved at $scratch MiB short, the mirror planned again at $mirror"
+}
 kv_split_qwen36() {
   kv_qwen36_fixtures
   local R=qwen36_kv/ref_full.json
@@ -4307,6 +4349,7 @@ kv_split_qwen36() {
   kv_gate qwen36 "kv qwen36 tier off, tiled GEMM" 1 24 4 COLI_VK_TIER=0 COLI_VK_GEMM_MIN_S=2 COLI_DENSE_I8=0 SNAP=qwen36_kv_c -- 8 8 $R
   CPUENV=COLI_DENSE_IDOT=0 kv_gate qwen36 "kv qwen36 int8 trunk" 1 16 4 SNAP=qwen36_kv_c -- 8 8 $R
   kv_gate qwen36 "kv qwen36 dense model" 1 16 4 COLI_DENSE_I8=0 SNAP=qwen38_27b_kv_c -- 8 8 qwen38_27b_kv/ref_full.json
+  kv_short_qwen36
   CHAINMODE=2 kv_gate qwen36 "kv qwen36 prompts only" 1 16 4 COLI_DENSE_I8=0 SNAP=qwen36_kv_c -- 8 8 $R
   # COLI_VK_KV_SPLIT=0: the whole mirrors, as before the split
   chain_gate qwen36 "kv qwen36 split off" 1 COLI_VK_KV_SPLIT=0 COLI_VK_KV_DEVICE_ROWS=16 COLI_VK_KV_BLOCK=4 COLI_DENSE_I8=0 SNAP=qwen36_kv_c -- 8 8 $R
@@ -5141,6 +5184,13 @@ family_mux_deepseek() {
   mux_build deepseek_v41 deepseek-v4
   $PY tools/make_dsv41_tiny.py --out dsv41_tiny --emit-ref dsv41_tiny/ref.json
   mux_engine deepseek_v41 dsv41_tiny
+  # V4.1's dense chain with several conversations: each one's window rings, compressed rows and index keys in a place
+  # of its own, a lone decode step of each in turn (the frames as alone within the device's sums); the mirrors
+  # unplanned, every conversation's rows up from the host whole as it takes the device
+  local placed='deepseek_v41 chain: KV_SLOTS=[0-9]*: [1-9][0-9]* conversations. state on the device'
+  MUX_TOL=1e-4 MUX_EXPECT="$placed" mux_gate deepseek_v41 dsv41_tiny 4 COLI_VULKAN=1 COLI_VK_CHAIN=1
+  MUX_TOL=1e-4 MUX_LONG=3 MUX_EXPECT="$placed" mux_gate deepseek_v41 dsv41_tiny 3 COLI_VULKAN=1 COLI_VK_CHAIN=1
+  MUX_TOL=1e-4 mux_gate deepseek_v41 dsv41_tiny 4 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_KV_PLAN=0
   # V4's fixture speaks <tNNN> tokens; the check's prompts are bytes
   $PY tools/make_deepseek_v4_tiny.py --output deepseek_v4_mux --force
   byte_tokenizer deepseek_v4_mux 128

@@ -47,7 +47,6 @@
 
 static const int8_t X2_LEVELS[4] = { -10, -3, 3, 10 };
 
-static inline int    x2_layout_ok(int I)  { return I > 0 && I % X2_BLOCK == 0; }
 static inline size_t x2_code_bytes(int I) { return (size_t)I / 4; }
 static inline int    x2_groups(int I)     { return I / X2_GROUP; }
 

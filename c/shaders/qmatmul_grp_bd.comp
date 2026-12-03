@@ -32,8 +32,24 @@ layout(push_constant) uniform P { int I, O; float limit; int ibase; int kgat; in
 // GATE_UP's activation: act 0 SwiGLU (limit as expert_act.comp's), 1 SiTU-GLU a*tanh(g/a)*sigmoid(g) *
 // b*tanh(u/b) (Kimi K3's, Inkling-2's: chain_moe.comp's formula); the host pushes act, a and b
 float situ_tanh(float v) { return abs(v) < 0.000244140625 ? v : tanh(v); }
+// the expert's scale outside its matrices (etab word 13: chain_moe.comp's entry words 19 and 20, Inkling-2's NVFP4
+// experts from a GGUF; 0 = none): gate's and up's products times it before the activation, down's after
+float grp_esc(uint eb) { uint v = etab[eb + 13u]; return v == 0u ? 1.0 : uintBitsToFloat(v); }
+float bf16r_glu(float v) {   // round to nearest even, as coli_bf16_round
+    uint b = floatBitsToUint(v);
+    if ((b & 0x7f800000u) != 0x7f800000u) b += 0x7fffu + ((b >> 16) & 1u);
+    return uintBitsToFloat(b & 0xffff0000u);
+}
+// act 2, DeepSeek V4's (qmatmul_gate_up_bd.comp's act_v4): gate and up to bf16, clamped, g * sigmoid(g) * u in the
+// CPU's stable form; the backend's batch then rounds the hidden rows (expert_act_v4.comp) before down
 float glu(float g, float u) {
     if (p.act == 1) return p.a * situ_tanh(g / p.a) * (1.0 / (1.0 + exp(-g))) * (p.b * situ_tanh(u / p.b));
+    if (p.act == 2) {
+        g = bf16r_glu(g); u = bf16r_glu(u);
+        if (p.limit > 0.0) { g = min(g, p.limit); u = max(-p.limit, min(u, p.limit)); }
+        float s = g >= 0.0 ? 1.0 / (1.0 + exp(-g)) : exp(g) / (1.0 + exp(g));
+        return g * s * u;
+    }
     if (p.limit > 0.0) { if (g > p.limit) g = p.limit; if (u > p.limit) u = p.limit; if (u < -p.limit) u = -p.limit; }
     return (g / (1.0 + exp(-g))) * u;
 }
@@ -132,11 +148,13 @@ void main() {
     }
     uint o = o0 + ty;
     if (o >= O) return;
+    const float es = grp_esc(eb);
 #ifdef GATE_UP
     [[unroll]] for (int j = 0; j < 4; j++) {
         uint s = s0 + tx + 8u * uint(j);
         if (s >= S) continue;
         float g = (ag[j].x + ag[j].y) + (ag[j].z + ag[j].w), u = (au[j].x + au[j].y) + (au[j].z + au[j].w);
+        if (es != 1.0) { g *= es; u *= es; }
         y[(xoff + s) * O + o] = glu(g, u);
     }
 #else
@@ -145,7 +163,8 @@ void main() {
         if (s >= S) continue;
         uint yr = xoff + s;
         if (p.kgat > 0) yr = uint(amap[yr]);
-        y[yr * O + o] = (ac[j].x + ac[j].y) + (ac[j].z + ac[j].w);
+        float v = (ac[j].x + ac[j].y) + (ac[j].z + ac[j].w);
+        y[yr * O + o] = es != 1.0 ? v * es : v;
     }
 #endif
 }

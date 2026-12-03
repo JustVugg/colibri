@@ -12,7 +12,11 @@
 // The bits are mode 10's: score[s][j] = sum_h relu( sum_i q[s,h,i] * k[j,i] ) * (w[s,h] *
 // wscale), i ascending and h ascending, the weight times wscale rounded once, so a choice
 // between the two modes never changes a selection (tests/test_vk_chain.c holds it to
-// memcmp). Dead columns (j >= lens[s], masked, or j >= width) score -inf and columns >=
+// memcmp). The dots and the heads' join are fused multiply-adds, written out (fma,
+// precise): mode 10's `d += q * k` and `tot += d * w` compile to them on NVIDIA and on
+// Lavapipe, and left to the compiler this shader's products and sums fused only some of
+// them on an RTX 3070 (driver 580.178: up to 5 % of a tile's scores in other bits).
+// Dead columns (j >= lens[s], masked, or j >= width) score -inf and columns >=
 // width are not written; the queries read where they are (mode 10 reads them from memory
 // too when IH * ID > 4096), the keys through the tile.
 //
@@ -116,9 +120,9 @@ void main() {
                     vec4 qv = qs[(hloc * DIM4 + v4) * T_WG + (tid % TG) * TR + ti];
                     [[unroll]] for (int cj = 0; cj < CR; ++cj) {
                         if (!live[ti][cj]) continue;
-                        vec4 pr = qv * kv[cj];
-                        float d = dot[ti][cj][hloc];
-                        d = d + pr.x; d = d + pr.y; d = d + pr.z; d = d + pr.w;
+                        precise float d = dot[ti][cj][hloc];
+                        d = fma(qv.x, kv[cj].x, d); d = fma(qv.y, kv[cj].y, d);
+                        d = fma(qv.z, kv[cj].z, d); d = fma(qv.w, kv[cj].w, d);
                         dot[ti][cj][hloc] = d;
                     }
                 }
@@ -132,9 +136,9 @@ void main() {
             float w1 = s < S ? b1[p.v[9] + s * p.v[10] + h1] * wscale : 0.0f;
             [[unroll]] for (int cj = 0; cj < CR; ++cj) {
                 if (!live[ti][cj]) continue;
-                score[ti][cj] = score[ti][cj] + max(dot[ti][cj][0], 0.0) * w0;
-                if (two)
-                    score[ti][cj] = score[ti][cj] + max(dot[ti][cj][1], 0.0) * w1;
+                precise float sc = fma(max(dot[ti][cj][0], 0.0), w0, score[ti][cj]);
+                if (two) sc = fma(max(dot[ti][cj][1], 0.0), w1, sc);
+                score[ti][cj] = sc;
             }
         }
     }

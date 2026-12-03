@@ -111,7 +111,8 @@ void main() {
             etab[o + 6u] = v == 1u ? tab[eb + 6u] : 0u; etab[o + 7u] = v == 1u ? tab[eb + 7u] : 0u;
             etab[o + 8u] = c; etab[o + 9u] = rbase;
             etab[o + 10u] = tab[eb + (v == 1u ? 12u : 15u)]; etab[o + 11u] = tab[eb + (v == 1u ? 13u : 16u)];
-            etab[o + 12u] = tab[eb + (v == 1u ? 14u : 17u)]; etab[o + 13u] = 0u;
+            etab[o + 12u] = tab[eb + (v == 1u ? 14u : 17u)];
+            etab[o + 13u] = tab[eb + (v == 1u ? 19u : 20u)];   // the scale outside the matrices (chain_moe.comp's words 19, 20; 0 none)
             etab[o + 14u] = p.tab_lo; etab[o + 15u] = p.tab_hi;
         }
         // its items: pass 1 at tbase * nob1 on, pass 0 at imax + tbase * nob0 on (each
