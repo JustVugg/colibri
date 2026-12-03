@@ -1152,7 +1152,6 @@ static int nemo_serve_poll(const ColiServeWireProfile *wire, const char *active_
 }
 
 int main(int argc, char **argv) {
-    coli_cpu_check();
     const char *dir = getenv("SNAP");
     if (!dir || !dir[0]) dir = getenv("MODEL_DIR");
     if (!dir || !dir[0]) dir = getenv("MODEL");

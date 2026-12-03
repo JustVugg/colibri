@@ -2027,8 +2027,8 @@ FAMILIES = (
         config_section="llm_config",
         limits=FamilyLimits(4096, 1048576, 1024, 16384, 1, 64, "CTX"),
         capabilities=FamilyCapabilities(True, False, False, True, image=True),
-        has_gateway_adapter=False,
-        has_cli_adapter=False,
+        has_gateway_adapter=True,
+        has_cli_adapter=True,
     ),
 )
 

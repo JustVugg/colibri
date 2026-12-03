@@ -2302,14 +2302,14 @@ endif
 backend_cuda_nemotron.o: backend_cuda_nemotron.cu backend_cuda_nemotron.h .build-config
 	"$(NVCC)" $(NVCCFLAGS) -c backend_cuda_nemotron.cu -o $@
 
-nemotron$(EXE): nemotron.c nemotron_vision.h nemotron_cuda_chain.h backend_cuda_nemotron.h $(NEMO_CUDA_OBJ) .build-config
+nemotron$(EXE): nemotron.c $(NEMO_CUDA_OBJ) .build-config
 	$(CC) $(CFLAGS) nemotron.c $(NEMO_CUDA_OBJ) -o nemotron$(EXE) $(LDFLAGS)
 
 .PHONY: nemotron-tiny-check
 nemotron-tiny-check: nemotron$(EXE)
-	$(PYTHON) tests/test_nemotron_oracle.py ./nemotron$(EXE)
-	$(PYTHON) tests/test_nemotron_serve.py ./nemotron$(EXE)
-	$(PYTHON) tests/test_nemotron_ctx.py ./nemotron$(EXE)
+	$(PYTHON) tests/nemotron_oracle_harness.py ./nemotron$(EXE)
+	$(PYTHON) tests/nemotron_serve_harness.py ./nemotron$(EXE)
+	$(PYTHON) tests/nemotron_ctx_harness.py ./nemotron$(EXE)
 
 # ENGINES WITHOUT A CUDA BACKEND (#783).
 # kimi_k3.c contains no COLI_CUDA code at all — its GPU path is Vulkan. But
