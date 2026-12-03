@@ -2407,7 +2407,7 @@ static int g_q38_ps_init;
 static int q38_ps_dev_on(Model *m){
 #ifdef COLI_CUDA
     Q38CChain *ch=q38cc_of(m);
-    return g_q38_kv_defer&&ch&&ch->ok&&ch->cap==m->kv_cap&&!cc_lost();
+    return g_q38_kv_defer&&ch&&ch->ok&&ch->cap>0&&!cc_lost();
 #else
     (void)m;return 0;
 #endif
@@ -2500,6 +2500,7 @@ static int q38_ps_dev_write(Model *m,Q38PsDev *d){
     const size_t D=(size_t)c->head_dim,ID=(size_t)c->idx_dim,KVH=(size_t)c->kv_heads,P=(size_t)d->P,cnt=P*D;
     const int R=c->idx_ratio>0?c->idx_ratio:1;
     int ok=d->n==0||(d->mem&&q38_ps_dev_on(m));
+    if(ok&&d->n>0&&P>0&&!q38cc_mirror_ensure(ch,m,(int)P))ok=0;
     for(int j=0;j<d->n&&ok;j++){
         const int i=d->layer[j];
         const size_t t0=ch->kv_valid[i]<0?0:(size_t)ch->kv_valid[i];

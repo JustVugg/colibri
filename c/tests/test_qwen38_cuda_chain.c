@@ -779,6 +779,63 @@ static void t_hostbank_chain(void) {
     remove("q38hb_tok.json"); remove("q38hb_in.bin"); remove("q38hb_out.bin"); remove("q38hb_err.txt");
 }
 
+/* ---- Q38_CC_KV_LAZY=1 + Q38_CC_KV_HOST_SPILL=1: lazy mirror starts at Q38_CC_KV_INIT < kv_cap,
+ * grows losslessly across turns (in VRAM when free VRAM fits, or spilling K/V/IK to CC_DOWN
+ * host-mapped pinned RAM when VRAM is tight), producing bit-identical bytes and top-5 logits. */
+static void t_lazy_kv_mirror(void) {
+    printf(" Q38_CC_KV_LAZY=1: lazy KV mirror grow (VRAM + host-mapped spill) matches eager logits\n");
+    const char *SYS = "(12+34=46; 7*8=56; 9-3=6; 5*5=25;)", *Q1 = " 1+1=2; 2+2=4; 3+3=", *Q3 = " 5-1=4; 6-1=5; 7-1=";
+    static char p1[512], p2[1024], a[64], got[3][64], lo[3][8192];
+    size_t n1 = hb_chat(p1, SYS, Q1, NULL, 0, NULL), tn, en, na;
+    hb_write_tok("q38lz_tok.json");
+    setenv("SNAP", "./qwen38_tiny_fp8", 1);
+    setenv("SERVE", "1", 1); setenv("TOK", "q38lz_tok.json", 1); setenv("Q38_MAXT", "256", 1);
+    setenv("Q38_KV_HOSTBANK", "0", 1);
+    setenv("COLI_CUDA_CHAIN", "1", 1); setenv("COLI_CUDA_CHAIN_ROWS", "8", 1); setenv("COLI_LOOKUP", "0", 1);
+    setenv("COLI_PREFIX_LOG", "1", 1); setenv("COLI_LOGIT_DUMP", "1", 1); setenv("COLI_PREFIX_STORE", "1", 1);
+    FILE *f = fopen("q38lz_in.bin", "wb"); hb_submit(f, "a1", p1, n1, 6); fclose(f);
+    setenv("Q38_CC_KV_LAZY", "0", 1);
+    int rc = hb_serve("q38lz_in.bin", "q38lz_out.bin", "q38lz_err.txt");
+    char *t = hb_slurp("q38lz_out.bin", &tn), *e;
+    na = t ? hb_data(t, tn, "a1", a, sizeof a) : 0; free(t);
+    size_t n2 = hb_chat(p2, SYS, Q1, a, na, Q3), gn[3] = {0, 0, 0};
+    const size_t free0 = fake_free_bytes;
+    for (int k = 0; k < 3; k++) {   /* 0: eager 256; 1: lazy 16->grow in VRAM; 2: lazy 16->grow with host-mapped spill */
+        setenv("Q38_CC_KV_LAZY", k == 0 ? "0" : "1", 1);
+        if (k > 0) setenv("Q38_CC_KV_INIT", "16", 1); else unsetenv("Q38_CC_KV_INIT");
+        if (k == 2) setenv("CUDA_RESERVE_GB", "0", 1); else unsetenv("CUDA_RESERVE_GB");
+        fake_free_bytes = (k == 2) ? (512ull << 20) : free0;
+        f = fopen("q38lz_in.bin", "wb");
+        hb_submit(f, "a1", p1, n1, 6);
+        hb_submit(f, "a2", p2, n2, 6);
+        fclose(f);
+        rc |= hb_serve("q38lz_in.bin", "q38lz_out.bin", "q38lz_err.txt");
+        t = hb_slurp("q38lz_out.bin", &tn); e = hb_slurp("q38lz_err.txt", &en);
+        gn[k] = t ? hb_data(t, tn, "a2", got[k], sizeof got[k]) : 0;
+        if (e) hb_logits(e, 1, lo[k], sizeof lo[k]);
+        if (k == 1) tk(e && strstr(e, "lazy KV mirror 16 / 128 positions") && strstr(e, "KV mirror grown 16 ->") && strstr(e, "lossless copy"),
+                       "lazy VRAM: started at 16/128 and grew losslessly on demand");
+        if (k == 2) tk(e && strstr(e, "lazy KV mirror 16 / 128 positions") && strstr(e, "K/V host-mapped") && strstr(e, "lossless copy"),
+                       "lazy host-spill: spilled K/V to host-mapped pinned RAM when VRAM was tight");
+        free(t); free(e);
+    }
+    fake_free_bytes = free0;
+    unsetenv("CUDA_RESERVE_GB");
+    tk(rc == 0 && na > 0 && gn[0] > 0, "lazy kv turns answered");
+    tk(gn[1] == gn[0] && !memcmp(got[1], got[0], gn[0]) && lo[0][0] && !strcmp(lo[1], lo[0]),
+       "lazy VRAM grow: bit-identical bytes and top-5 logits to eager");
+    if (gn[1] != gn[0] || memcmp(got[1], got[0], gn[0]) || strcmp(lo[1], lo[0]))
+        printf("--- eager (gn=%zu)\n%s--- lazy vram (gn=%zu)\n%s", gn[0], lo[0], gn[1], lo[1]);
+    tk(gn[2] == gn[0] && !memcmp(got[2], got[0], gn[0]) && lo[0][0] && !strcmp(lo[2], lo[0]),
+       "lazy host-mapped spill: bit-identical bytes and top-5 logits to eager");
+    if (gn[2] != gn[0] || memcmp(got[2], got[0], gn[0]) || strcmp(lo[2], lo[0]))
+        printf("--- lazy spill (gn=%zu)\n%s", gn[2], lo[2]);
+    unsetenv("Q38_CC_KV_LAZY"); unsetenv("Q38_CC_KV_INIT");
+    unsetenv("Q38_KV_HOSTBANK"); unsetenv("COLI_PREFIX_STORE"); unsetenv("SERVE"); unsetenv("TOK"); unsetenv("Q38_MAXT");
+    unsetenv("COLI_CUDA_CHAIN_ROWS"); unsetenv("COLI_LOOKUP"); unsetenv("COLI_PREFIX_LOG"); unsetenv("COLI_LOGIT_DUMP");
+    remove("q38lz_tok.json"); remove("q38lz_in.bin"); remove("q38lz_out.bin"); remove("q38lz_err.txt");
+}
+
 /* ---- Q38_CC_GRAPH on the fake card: graphs that record the ops and replay them ----
  * fg_install gives the fake's table the graph entries: between graph_begin and graph_end the
  * ops a segment may hold (copy, matmul, norm, rope, dnconv, dnrec, ew) are recorded, not run,
@@ -786,7 +843,7 @@ static void t_hostbank_chain(void) {
  * other op inside a capture breaks it (graph_end then says broke: nothing ran), as an op the
  * capture refuses would; fg_break_at = n breaks the n-th recorded op instead; fg_refuse makes
  * the stream refuse to capture. */
-typedef struct { int op; ColiCudaTensor *t; CcBuf *b[8]; size_t z[2]; int iv;
+typedef struct { int op; ColiCudaTensor *t, *t2; CcBuf *b[8]; size_t z[2]; int iv;
                  union { CcNorm n; CcRope r; CcDnConv dc; CcDnRec dr; CcEw e; CcRoute rt; CcMoe mo; } p; } FgOp;
 typedef struct { int n, cap; FgOp *ops; } FgGraph;
 static FgGraph *fg_cur;
@@ -899,6 +956,11 @@ static int fg_moe_exec(CcBuf *tab, CcBuf *x, CcBuf *ids, CcBuf *w, CcBuf *hid, C
     }
     return 1;
 }
+static int fg_matmul_swiglu(ColiCudaTensor *tg, ColiCudaTensor *tu, CcBuf *x, size_t xo, CcBuf *y, size_t yo, int S) {
+    if (!fg_cur) return fcc_matmul_swiglu(tg, tu, x, xo, y, yo, S);
+    FgOp *o = fg_push(10); if (!o) return 0;
+    o->t = tg; o->t2 = tu; o->b[0] = x; o->z[0] = xo; o->b[1] = y; o->z[1] = yo; o->iv = S; return 1;
+}
 static int fg_moe(CcBuf *tab, CcBuf *x, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *y, CcBuf *hy, const CcMoe *p) {
     if (!fg_cur) return fg_moe_exec(tab, x, ids, w, hid, y, hy, p);
     FgOp *o = fg_push(9); if (!o) return 0;
@@ -951,6 +1013,7 @@ static int fg_launch(void *gv) {
         case 6: ok = fcc_dnrec(o->iv, o->b[0], o->b[1], o->b[2], o->b[3], o->b[4], o->b[5], o->b[6], &o->p.dr); break;
         case 7: ok = fcc_ew(o->b[0], o->b[1], o->b[2], o->b[3], o->b[4], &o->p.e); break;
         case 8: ok = fcc_route(o->b[0], o->b[1], o->b[2], o->b[3], &o->p.rt); break;
+        case 10: ok = fcc_matmul_swiglu(o->t, o->t2, o->b[0], o->z[0], o->b[1], o->z[1], o->iv); break;
         default: ok = fg_moe_exec(o->b[0], o->b[1], o->b[2], o->b[3], o->b[4], o->b[5], o->b[6], &o->p.mo); break;
         }
     }
@@ -963,6 +1026,7 @@ static void fg_install(void) {
     ColiCudaChainOps *t = &fake_chain_table;
     t->size = sizeof *t;   /* the optional ops qwen38 asks for: these, tensor_dev and dev_addr (the fake's), pick_rows */
     t->copy = fg_copy; t->matmul = fg_matmul; t->norm = fg_norm; t->rope = fg_rope; t->dnconv = fg_dnconv; t->dnrec = fg_dnrec; t->ew = fg_ew;
+    t->matmul_swiglu = fg_matmul_swiglu;
     t->route = fg_route; t->moe = fg_moe; t->signal = fg_signal; t->wait_host = fg_wait_host;
     t->copy_regions = fg_copy_regions; t->zero = fg_zero; t->write = fg_write; t->attn = fg_attn; t->qsa = fg_qsa; t->ple = fg_ple;
     t->graph_begin = fg_begin; t->graph_end = fg_end; t->graph_launch = fg_launch; t->graph_free = fg_free;
@@ -1969,6 +2033,7 @@ int main(void) {
 
     plan_table();
     t_hostbank_chain();
+    t_lazy_kv_mirror();
     printf(" the trunk on the card only (Q38_TRUNK_HOST_KEEP)\n");
     {
         unsetenv("Q38_TRUNK_HOST_KEEP");
