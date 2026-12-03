@@ -478,26 +478,42 @@ static void expert_read(Model *m, int li, int eid, Slot *s) {
  * computes as soon as it lands: the disk and the matmuls run together instead of
  * one after the other. Every expert's arithmetic is unchanged and the weighted sum
  * keeps its order, so the output is bit-identical to ERGO_OVERLAP=0. */
+/* The misses are cut into chunks (ERGO_READ_CHUNK_KB, default 4096) queued expert by
+ * expert, and every thread takes the next chunk: the first miss lands after ~1/n
+ * of the layer's reads and computes while the rest arrive. Whole experts per
+ * thread (ERGO_READ_CHUNK_KB=0) would land them all together at the end. */
+typedef struct { int k, fd; int64_t off, len; uint8_t *dst; } RdJob;
 static struct {
     pthread_mutex_t mx; pthread_cond_t cv, done;
-    Model *m; int li; Slot **slot; int *ready;
-    int njobs, next, nready, threads;
-} g_rp = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, 0, NULL, NULL, 0, 0, 0, 0 };
+    RdJob *job; int *left, *ready;
+    int njobs, next, nready, threads, jcap;
+} g_rp = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL, NULL, 0, 0, 0, 0, 0 };
 
 static void *rp_main(void *arg) {
     (void)arg;
     pthread_mutex_lock(&g_rp.mx);
     for (;;) {
         while (g_rp.next >= g_rp.njobs) pthread_cond_wait(&g_rp.cv, &g_rp.mx);
-        int k = g_rp.next++;
-        Model *m = g_rp.m; int li = g_rp.li; Slot *s = g_rp.slot[k];
+        RdJob j = g_rp.job[g_rp.next++];
         pthread_mutex_unlock(&g_rp.mx);
-        expert_read(m, li, s->eid, s);
+        st_pread_full(j.fd, j.dst, j.len, j.off, "pread expert");
         pthread_mutex_lock(&g_rp.mx);
-        g_rp.ready[k] = 1; g_rp.nready++;
-        pthread_cond_broadcast(&g_rp.done);
+        if (--g_rp.left[j.k] == 0) { g_rp.ready[j.k] = 1; g_rp.nready++; pthread_cond_broadcast(&g_rp.done); }
     }
     return NULL;
+}
+
+static void rp_push(int k, int fd, int64_t off, int64_t len, uint8_t *dst, int64_t chunk) {
+    for (int64_t at = 0; at < len; at += chunk) {
+        if (g_rp.njobs == g_rp.jcap) {
+            g_rp.jcap = g_rp.jcap ? 2 * g_rp.jcap : 256;
+            g_rp.job = realloc(g_rp.job, (size_t)g_rp.jcap * sizeof(RdJob));
+            if (!g_rp.job) { fprintf(stderr, "[ergo] out of memory for read jobs\n"); exit(1); }
+        }
+        int64_t n = len - at < chunk ? len - at : chunk;
+        g_rp.job[g_rp.njobs++] = (RdJob){ k, fd, off + at, n, dst + at };
+        g_rp.left[k]++;
+    }
 }
 
 /* 1 when the pool runs (started on first use), 0 to read in the caller */
@@ -514,12 +530,46 @@ static int rp_ready(void) {
     return g_rp.threads > 0;
 }
 
-/* hand the pool slot[0..n): ready[k] turns 1 as slot k lands */
-static void rp_submit(Model *m, int li, Slot **slot, int *ready, int n) {
+/* hand the pool slot[0..n) of layer li: ready[k] turns 1 as slot k lands. The
+ * jobs are planned here (the same aligned O_DIRECT ranges expert_read takes),
+ * chunks in a multiple of the page so every direct read stays aligned. */
+static void rp_submit(Model *m, int li, Slot **slot, int *ready, int *left, int n) {
+    static int64_t chunk;
+    if (!chunk) {
+        int kb = env_int("ERGO_READ_CHUNK_KB", 4096);
+        if (kb % 4) { fprintf(stderr, "[ergo] ERGO_READ_CHUNK_KB must be a multiple of 4 (the page)\n"); exit(1); }
+        chunk = kb > 0 ? (int64_t)kb << 10 : INT64_MAX / 4;
+    }
+    Layer *l = &m->L[li];
     pthread_mutex_lock(&g_rp.mx);
-    g_rp.m = m; g_rp.li = li; g_rp.slot = slot; g_rp.ready = ready;
-    for (int k = 0; k < n; k++) ready[k] = 0;
-    g_rp.nready = 0; g_rp.next = 0; g_rp.njobs = n;
+    g_rp.njobs = 0; g_rp.next = 0; g_rp.nready = 0; g_rp.ready = ready; g_rp.left = left;
+    for (int k = 0; k < n; k++) { ready[k] = 0; left[k] = 0; }
+    for (int k = 0; k < n; k++) {
+        Slot *s = slot[k];
+        if (!s->base) {
+            size_t total = 0;
+            for (int q = 0; q < NPART; q++) total += (size_t)region_bytes(m->part[q]);
+            if (posix_memalign((void **)&s->base, 4096, total)) { fprintf(stderr, "[ergo] out of memory for an expert slot\n"); exit(1); }
+        }
+        uint8_t *region = s->base;
+        for (int q = 0; q < NPART; q++) {
+            int64_t len = m->part[q], off = l->off[q] + (int64_t)s->eid * len;
+            int dfd = m->direct ? st_direct_fd(&m->S, l->fd[q]) : -1;
+            if (dfd >= 0) {
+                int64_t a0 = off & ~4095LL, pad = off - a0, want = pad + len;
+                int64_t dlen = (want + 4095) & ~4095LL;
+                struct stat sb;
+                if (fstat(dfd, &sb) == 0 && a0 + dlen > sb.st_size) dlen = (sb.st_size - a0) & ~4095LL;
+                if (dlen > 0) rp_push(k, dfd, a0, dlen, region, chunk);
+                if (dlen < want) rp_push(k, l->fd[q], a0 + dlen, want - dlen, region + dlen, chunk);
+                s->p[q] = region + pad;
+            } else {
+                rp_push(k, l->fd[q], off, len, region, chunk);
+                s->p[q] = region;
+            }
+            region += region_bytes(len);
+        }
+    }
     pthread_cond_broadcast(&g_rp.cv);
     pthread_mutex_unlock(&g_rp.mx);
 }
@@ -959,6 +1009,7 @@ static void moe(Model *m, int li, const float *xn, int n, float *out) {
     int overlap = m->overlap && rp_ready();
     int *miss = xmalloc((size_t)cap * sizeof(int), "expert misses");
     int *landed = xmalloc((size_t)cap * sizeof(int), "expert landed");
+    int *left = xmalloc((size_t)cap * sizeof(int), "expert chunks left");
     int *flags = xmalloc((size_t)cap * sizeof(int), "expert flags");
     int *todo = xmalloc((size_t)cap * sizeof(int), "expert group");
     unsigned char *done = xmalloc((size_t)cap, "expert done");
@@ -969,7 +1020,7 @@ static void moe(Model *m, int li, const float *xn, int n, float *out) {
         if (overlap) {   /* assign, start the misses' reads, then compute around them */
             nmiss = experts_assign(m, li, uni + b, nb, slots, miss);
             for (int k = 0; k < nmiss; k++) mslots[k] = slots[miss[k]];
-            if (nmiss) rp_submit(m, li, mslots, landed, nmiss);
+            if (nmiss) rp_submit(m, li, mslots, landed, left, nmiss);
         } else experts_ensure(m, li, uni + b, nb, slots);
         int total = 0;
         for (int j = 0; j < nb; j++) {
@@ -1015,7 +1066,7 @@ static void moe(Model *m, int li, const float *xn, int n, float *out) {
         }
         m->t_expert += now_s() - t1;
     }
-    free(miss); free(landed); free(flags); free(todo); free(done); free(mslots);
+    free(miss); free(landed); free(left); free(flags); free(todo); free(done); free(mslots);
     free(slots); free(first);
     free(xg); free(u); free(y); free(row); free(rw); free(uni); free(sel); free(wt);
     /* the shared expert, every row, with its own norm */

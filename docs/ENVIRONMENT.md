@@ -1000,6 +1000,7 @@ Read **only** by `c/ergo.c`. See [ergo.md](ergo.md).
 | `ERGO_IDOT` | 0 | Ergo: 1 quantizes the expert matmuls' activations to int8 per 32 (faster, not exact). |
 | `ERGO_DIRECT` | 1 | Ergo: 0 reads experts through the page cache instead of `O_DIRECT`. |
 | `ERGO_READ_THREADS` | 8 | Ergo: parallel expert reads per layer (the reader pool's size). |
+| `ERGO_READ_CHUNK_KB` | 4096 | Ergo, with `ERGO_OVERLAP=1`: the reader pool reads misses in chunks of this many KB (a multiple of 4), expert by expert, so the first lands early and computes while the rest arrive; 0 gives each thread a whole expert. |
 | `ERGO_OVERLAP` | 1 | Ergo: 1 reads a layer's missing experts in a background pool while the resident ones compute, and computes each as it lands; 0 reads them all first. Same output either way. With 1, the "expert reads" timer counts only the wait the compute could not hide. |
 | `ERGO_CHUNK` | 64 | Ergo: prompt tokens per prefill block. |
 | `ERGO_CTX` | `CTX`, else 8192 | Ergo: context the KV cache is sized for, capped by the checkpoint. |

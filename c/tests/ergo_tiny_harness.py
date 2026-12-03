@@ -13,7 +13,8 @@ What is checked, all token-exact (argmax, no tolerances):
   - the same tokens from every exact configuration: native BF16 dense weights,
     an expert cache no larger than one routing step (every layer evicts),
     prefill in blocks of 3 and of 1 (the window ring read across blocks),
-    buffered expert reads
+    buffered expert reads, experts read in page-sized chunks or whole, reads
+    before compute (ERGO_OVERLAP=0)
   - determinism (two identical runs, identical tokens)
   - the oracle BITES: one corrupted expert scale byte must change the output,
     and so must swapping the two residual-gate tensors of a layer (guards
@@ -96,6 +97,10 @@ def check_variants(binary, fixture, ref, topk):
         f"cache {topk} (every layer evicts), prefill blocks of 3": {"ERGO_CAP": str(topk), "ERGO_CHUNK": "3"},
         "prefill one token at a time": {"ERGO_CHUNK": "1"},
         "buffered expert reads": {"ERGO_DIRECT": "0"},
+        f"cache {topk}, experts read in 4 KB chunks": {"ERGO_CAP": str(topk), "ERGO_READ_CHUNK_KB": "4"},
+        f"cache {topk}, buffered reads in 4 KB chunks": {"ERGO_CAP": str(topk), "ERGO_READ_CHUNK_KB": "4", "ERGO_DIRECT": "0"},
+        f"cache {topk}, a whole expert per reader": {"ERGO_CAP": str(topk), "ERGO_READ_CHUNK_KB": "0"},
+        f"cache {topk}, reads before compute": {"ERGO_CAP": str(topk), "ERGO_OVERLAP": "0"},
         "four threads": {"OMP_NUM_THREADS": "4"},
     }
     for label, extra in variants.items():
