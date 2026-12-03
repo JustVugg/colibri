@@ -31,8 +31,6 @@ C = Path(__file__).resolve().parent.parent
 
 def read(name):
     return (C / name).read_text(encoding="utf-8").replace("\r\n", "\n")
-
-
 def find(text, needle, start=0, where=""):
     at = text.find(needle, start)
     if at < 0:
@@ -77,6 +75,8 @@ class Qwen38HostShareSourceTest(unittest.TestCase):
         h = self.h
         self.assertIn("const int hs = dm && q38cc_hs_on(ch, n);", h)
         self.assertIn("ok = q38cc_dm_step(ch, m, l, i, n, sv, hs, &pend_i, &pend_v, &hs_used);", h)
+        # the layer after a share the thread serves stays op by op, as after one the recording thread serves
+        self.assertIn("!pend_v && !pend_hs && (!pending || routed == ch->dm_y)", h)
         f = body(h, "static int q38cc_dm_step(Q38CChain *ch, Model *m, Layer *l, int i, int n, Q38CCSrv *sv, int hs, int *pend_i, "
                     "unsigned *pend_v,")
         lay = find(f, "q38cc_dm_layer(ch, m, l, i, n, &v, sv, hs, &posted)", where="q38cc_dm_step")

@@ -576,13 +576,15 @@ TEST_EXCLUDE = test_uring test_deepseek_v4 test_v4_ownership test_v4_serve_frami
 	test_segment_adapters_registration test_segment_adapters_real test_olmoe_segment_real \
 	test_edge_adapters_registration test_edge_adapters_real \
 	test_xdna_execution test_xdna_failure \
-	test_gsgemv_sse41 test_qgemv_sse41 test_olmoe_dot_i8_16_sse41 test_st_f16_bf16_simd_sse41 test_qwen38_tier_engine test_qwen38_dn_gpu test_qwen38_cuda_chain \
 	test_e8x4g64_loader test_qwenimage_vae test_qwenimage_vision test_vk_tier \
+	test_gsgemv_sse41 test_qgemv_sse41 test_olmoe_dot_i8_16_sse41 test_st_f16_bf16_simd_sse41 test_qwen38_tier_engine test_qwen38_dn_gpu test_qwen38_cuda_chain test_qwen38_expert_mask test_qwen38_kv16 \
 	test_i4_grouped_sse41 test_i4_grouped_sse41_o1 test_i4_grouped_sse41_no_contract test_idot_ssse3 test_int_kernel_exact_ssse3 \
 	test_ggml_quants test_gguf_c test_gq_dot
 TEST_EXCLUDE += test_vk_chain test_vk_memtype test_glm53_vk_f32 test_vk_dev2_window test_vk_pcache
 # needs a CUDA device and the CUDA objects: make tests/test_cu_tier CUDA=1
 TEST_EXCLUDE += test_cu_tier
+# the same: make tests/test_qwen36_tier_mxfp4_gpu CUDA=1 (Windows: CUDA_DLL=1)
+TEST_EXCLUDE += test_qwen36_tier_mxfp4_gpu
 # takes a fixture and the CPU build's logits on its command line (ci.yml, the int4 gs64 A/B step)
 TEST_EXCLUDE += test_qwen36_tier_stream_engine
 # runs qwen36.c's main on a GGUF named on its command line: tests/test_qwen36_gguf_hostdrop.py drives it
@@ -1950,6 +1952,19 @@ qwen38-dn-gpu-check: qwen38-tiny-fp8-generate tests/test_qwen38_dn_gpu$(EXE)
 qwen38-cuda-chain-check: qwen38-tiny-fp8-generate qwen38-tiny-fp8-mtp-generate tests/test_qwen38_cuda_chain$(EXE)
 	./tests/test_qwen38_cuda_chain$(EXE)
 
+# Q38_EXPERT_MASK (routing restricted to a per-layer allow-list): tools/q38_expert_mask.py builds
+# the top-2 per layer of a known history, and the engine on the fixture (CPU, the fake tier, the
+# fake CUDA chain) must route inside it, load nothing else, and stay bit-identical unset or allowing all.
+.PHONY: qwen38-expert-mask-check
+qwen38-expert-mask-check: qwen38-tiny-fp8-generate tests/test_qwen38_expert_mask$(EXE)
+	printf -- '-1 4 4\n-2 1 0\n0 1 9\n0 3 5\n0 0 1\n1 0 7\n1 2 6\n2 2 8\n2 3 8\n2 1 1\n3 1 4\n3 0 3\n3 2 3\n' > ./qwen38_tiny_fp8/mask_usage.txt
+	$(PYTHON) tools/q38_expert_mask.py ./qwen38_tiny_fp8/mask_usage.txt --topk 2 --per-layer 2 --out ./qwen38_tiny_fp8/mask_tool.txt --heat-out ./qwen38_tiny_fp8/mask_heat.bin
+	./tests/test_qwen38_expert_mask$(EXE) ./qwen38_tiny_fp8/mask_tool.txt
+
+.PHONY: qwen38-kv16-check
+qwen38-kv16-check: qwen38-tiny-fp8-generate qwen38$(EXE) tests/test_qwen38_kv16$(EXE)
+	./tests/test_qwen38_kv16$(EXE)
+
 qwen38-tiny-fp8-mtp-generate:
 	$(PYTHON) tools/make_qwen38_tiny.py --out ./qwen38_tiny_fp8_mtp --fp8-experts --mtp
 
@@ -2048,10 +2063,15 @@ qwen38-tiny-mxfp4-generate:
 #      of the same fixture reproduce it too, so both runs give the same tokens;
 #  (c) the two runs' last logits within cosine 0.99999, the refusals (another geometry, an
 #      incomplete conversion, a record not of the layout, no sidecar, an unknown
-#      Q38_EXPERT_LOWBIT) and the CUDA tier declining MXFP4 (tests/qwen38_mxfp4_engine_check.py);
-#  (d) the sidecar read from COLI_MODEL_MIRROR copies, as the int4 one (tests/qwen38_mirror_check.py).
+#      Q38_EXPERT_LOWBIT) and ref.json under COLI_CUDA=1, the experts on the CUDA tier where the
+#      build has a card, else on the CPU (tests/qwen38_mxfp4_engine_check.py);
+#  (d) the sidecar read from COLI_MODEL_MIRROR copies, as the int4 one (tests/qwen38_mirror_check.py);
+#  (e) the CUDA tier's fmt 7 copy mode on the fake backend: every group refused, the last logits
+#      the CPU run's to the bit; the fake computing the residents, the oracle's tokens and the
+#      logits within 1e-6, the same bits run to run (tests/test_qwen38_tier_engine).
 .PHONY: qwen38-tiny-mxfp4-check
-qwen38-tiny-mxfp4-check: qwen38-tiny-mxfp4-generate qwen38$(EXE) tests/test_qwen38_mxfp4_experts$(EXE)
+qwen38-tiny-mxfp4-check: qwen38-tiny-mxfp4-generate qwen38-tiny-fp8-generate qwen38$(EXE) \
+		tests/test_qwen38_mxfp4_experts$(EXE) tests/test_qwen38_tier_engine$(EXE)
 	OMP_NUM_THREADS=2 ./tests/test_qwen38_mxfp4_experts$(EXE) ./qwen38_tiny_mxfp4
 	@d=./qwen38_tiny_mxfp4/logits; rm -rf $$d; mkdir -p $$d; n=0; \
 	for trunk in 1024 0; do for cap in 1 2 4; do for mode in single batched prefill prefill-serial mapped; do \
@@ -2077,6 +2097,7 @@ qwen38-tiny-mxfp4-check: qwen38-tiny-mxfp4-generate qwen38$(EXE) tests/test_qwen
 	$(PYTHON) tests/qwen38_mxfp4_engine_check.py --model ./qwen38_tiny_mxfp4 --engine ./qwen38$(EXE) \
 		--mxfp4 ./qwen38_tiny_mxfp4/logits/t1024-c2-batched.f32 --fp8 ./qwen38_tiny_mxfp4/logits/fp8.f32
 	$(PYTHON) tests/qwen38_mirror_check.py --model ./qwen38_tiny_mxfp4 --engine ./qwen38$(EXE) --lowbit mxfp4 --ref ref.json
+	./tests/test_qwen38_tier_engine$(EXE) ./qwen38_tiny_mxfp4
 
 # The int4 fixture's sidecar read from COLI_MODEL_MIRROR copies in temporary directories: the
 # tokens and last logits of the run without a mirror, every replica serving records, a differing
@@ -2084,6 +2105,36 @@ qwen38-tiny-mxfp4-check: qwen38-tiny-mxfp4-generate qwen38$(EXE) tests/test_qwen
 .PHONY: qwen38-tiny-mirror-check
 qwen38-tiny-mirror-check: qwen38-tiny-int4-generate qwen38$(EXE)
 	$(PYTHON) tests/qwen38_mirror_check.py --model ./qwen38_tiny_int4 --engine ./qwen38$(EXE)
+
+# The grouped MoE (q38_moe_decode_grouped) on MXFP4 experts. The tiny fixture's experts are
+# narrower than one 32-wide scale group and the grouped path declines them; this fixture has
+# the GGUF oracle's geometry (gguf-256: hidden and expert widths 256, 8 experts, top-2). Gates,
+# at caps 2, 4 and 8: ref.json reproduced; the rows grouped by expert in one parallel region
+# (its startup line); the last logits identical to the bit to the decode loop's
+# (Q38_MOE_GROUPED=0) grouped, through the prompt batch, and with Q38_ROUTE_PAR=1
+# (Q38_ROUTE_PAR_MIN=1: every block routed in a parallel region) and Q38_GROUP_KEEP=1.
+.PHONY: qwen38-tiny-mxfp4-grouped-check
+qwen38-tiny-mxfp4-grouped-check: qwen38$(EXE)
+	$(PYTHON) tools/make_qwen38_tiny.py --out ./qwen38_tiny_mxfp4_256 --mxfp4-experts --expert-gain 3 --geometry gguf-256
+	@d=./qwen38_tiny_mxfp4_256/logits; rm -rf $$d; mkdir -p $$d; n=0; \
+	for cap in 2 4 8; do for mode in loop grouped prefill par; do \
+		case $$mode in \
+			loop) e="Q38_MOE_GROUPED=0 Q38_PREFILL_BATCH=0";; \
+			grouped) e="Q38_PREFILL_BATCH=0";; \
+			prefill) e="Q38_MOE_GROUPED=0 Q38_PREFILL_BATCH=1 Q38_ROUTE_PAR=1 Q38_ROUTE_PAR_MIN=1";; \
+			par) e="Q38_ROUTE_PAR=1 Q38_ROUTE_PAR_MIN=1 Q38_GROUP_KEEP=1";; \
+		esac; \
+		env $$e Q38_EXPERT_LOWBIT=mxfp4 DUMP=$$d/c$$cap-$$mode.f32 OMP_NUM_THREADS=4 \
+			SNAP=./qwen38_tiny_mxfp4_256 ./qwen38$(EXE) $$cap 8 ./qwen38_tiny_mxfp4_256/ref.json > $$d/run.log 2>&1 \
+			|| { cat $$d/run.log; echo "FAIL mxfp4 grouped, cap=$$cap $$mode"; exit 1; }; \
+		grep -q 'routed experts: experts-mxfp4' $$d/run.log || { cat $$d/run.log; echo "FAIL the sidecar was not used"; exit 1; }; \
+		case $$mode in grouped|par) grep -q 'grouped by expert, one parallel region' $$d/run.log \
+			|| { cat $$d/run.log; echo "FAIL cap=$$cap $$mode: the MXFP4 rows were not grouped"; exit 1; };; esac; \
+		cmp -s $$d/c$$cap-$$mode.f32 $$d/c2-loop.f32 \
+			|| { echo "FAIL cap=$$cap $$mode: last logits differ from the decode loop's"; exit 1; }; \
+		n=$$((n+1)); \
+	done; done; \
+	echo "qwen38 mxfp4 grouped: ref.json reproduced in $$n configurations, last logits identical to the decode loop's"
 
 # Speculative decoding with the checkpoint's MTP head (Q38_MTP=1; qwen38_core.h,
 # "the MTP head"). The fixtures are the three above plus an MTP head (--mtp:
@@ -2553,6 +2604,10 @@ tests/test_qwen38_int4_experts$(EXE): tests/test_qwen38_int4_experts.c qwen38.c 
 tests/test_qwen38_mxfp4_experts$(EXE): tests/test_qwen38_mxfp4_experts.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
+# Q38_ROUTE_PAR's one-pass top-k against the K-pass pick on random router rows (part of test-c).
+tests/test_qwen38_route_par$(EXE): tests/test_qwen38_route_par.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
 tests/test_qwen38_igpu_defaults$(EXE): tests/test_qwen38_igpu_defaults.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
@@ -2609,6 +2664,10 @@ qwen38-vision-serve-check: qwen38$(EXE)
 	$(PYTHON) tests/test_qwen38_vision_serve.py --binary ./qwen38$(EXE) --fixture ./qwen38_mm_tiny
 
 tests/test_qwen38_prefix$(EXE): tests/test_qwen38_prefix.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# Q38_QSA_PK: the host QSA's pooled-key cache against re-pooling, bit for bit (synthetic keys, no fixture)
+tests/test_qwen38_qsa_pk$(EXE): tests/test_qwen38_qsa_pk.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
 tests/test_qwen38_metrics$(EXE): tests/test_qwen38_metrics.c qwen38.c $(VK_OBJ)
@@ -3634,6 +3693,17 @@ tests/test_qwen36_tier_init_failure$(EXE): tests/test_qwen36_tier_init_failure.c
 tests/test_qwen36_tier_fp8$(EXE): tests/test_qwen36_tier_fp8.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
 
+# Same fake backend: the MXFP4 copy mode (Qwen3.8's experts-mxfp4/ sidecar) -- fmt 7
+# uploads, half a byte a weight, the ue8m0 scale BYTES staged in order, no chain format.
+tests/test_qwen36_tier_mxfp4$(EXE): tests/test_qwen36_tier_mxfp4.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
+
+# The same mode on a real device (the grouped MXFP4 kernels behind qt_issue/qt_take, a swap
+# in place) against quant.h's matmul_mxfp4. Needs the CUDA objects, like test_cu_tier.
+tests/test_qwen36_tier_mxfp4_gpu$(EXE): tests/test_qwen36_tier_mxfp4_gpu.c qwen36_tier.c $(CUDA_OBJ)
+	@case "$(CUDA_OBJ)" in *backend_*) ;; *) echo "tests/test_qwen36_tier_mxfp4_gpu needs CUDA=1, CUDA_DLL=1 or HIP=1" >&2; exit 1 ;; esac
+	$(CC) $(CFLAGS) $< $(CUDA_OBJ) -o $@ $(LDFLAGS)
+
 # Same fake backend, qwen36 below full residency (#2090): cap < n_experts in copy
 # mode, the engine's planar int4 staged as the container's pairs, hits keeping
 # residents warm, the trunk-only cases, and cap == n_experts as before.
@@ -3760,7 +3830,14 @@ tests/test_qwen38_dn_gpu$(EXE): tests/test_qwen38_dn_gpu.c qwen38.c qwen36_tier.
 
 # Qwen3.8's layers as one chain on the card (COLI_CUDA_CHAIN=1): the tiny FP8 fixture's oracle
 # on the fake tier, the chain's ops from the fake's host-side table (qwen38_cuda_chain.h).
+tests/test_qwen38_expert_mask$(EXE): tests/test_qwen38_expert_mask.c qwen38.c qwen36_tier.c $(VK_OBJ)
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
+
 tests/test_qwen38_cuda_chain$(EXE): tests/test_qwen38_cuda_chain.c qwen38.c qwen36_tier.c $(VK_OBJ)
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
+
+# Q38_KV=f16 host half-precision K/V bank on the tiny fixtures (CPU + fake CUDA chain): run from qwen38-kv16-check.
+tests/test_qwen38_kv16$(EXE): tests/test_qwen38_kv16.c qwen38.c qwen36_tier.c $(VK_OBJ)
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
 
 tests/test_serve_poll$(EXE): tests/test_serve_poll.c

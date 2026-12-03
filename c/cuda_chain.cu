@@ -5748,7 +5748,7 @@ static int cc_moe(CcBuf *tab, CcBuf *x, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf 
     if (tiled_experts) {
         if (!coli_cuda_qwen36_moe_async(c->device, (const CcExpert *)fp(tab), fp(x), (const int *)fp(ids), fp(w), fpw(hid),
                                        fpw(y), fp(hy), p, (void *)c->stream, hid_floats)) {
-            c->lost = 1; return 0;
+            if (c->capturing) c->cap_broke = 1; else c->lost = 1; return 0;
         }
         return 1;
     }
@@ -5776,7 +5776,7 @@ static int cc_matmul_hcmix(ColiCudaTensor *t, CcBuf *x, size_t x_off, CcBuf *hn,
         (x_off + (size_t)n * I) * 4 > x->bytes || (size_t)n * O * 4 > hn->bytes || (size_t)n * H * 4 > y->bytes) return -1;
     const int r = coli_cuda_tensor_gemm_hcmix_async(t, fpw(y), fp(x) + x_off, fp(hn), n, H, C, fc, (void *)c->stream);
     if (r > 0) { g_st.ops++; g_st.matmuls++; return 1; }
-    if (r == 0) c->lost = 1;
+    if (r == 0) { if (c->capturing) c->cap_broke = 1; else c->lost = 1; }
     return r;
 }
 /* moe's parts 3 with down and the sums by slices of cols outputs (coli_cuda_moe_cols_async): -1 not
