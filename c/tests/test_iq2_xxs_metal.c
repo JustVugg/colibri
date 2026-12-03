@@ -457,6 +457,62 @@ printf("  %-28s %s\n","spin stop/shutdown",ok?"ok":"MISMATCH");
 return ok?0:1;
 }
 #endif
+/* Numerical qualification for non-IQ2 public kernels. Managed-copy ops
+ * (add/silu/rmsnorm) copy results back to host; wrap()-based KDA ops require
+ * page-aligned host buffers for in-place visibility and are tested that way. */
+static int run_elementwise_numeric_regression(void) {
+const size_t n=256; int ok=1;
+float *a=calloc(n,4), *b=calloc(n,4), *got=calloc(n,4), *ref=calloc(n,4);
+if(!a||!b||!got||!ref){ free(a); free(b); free(got); free(ref); return 1; }
+for(size_t i=0;i<n;i++){ a[i]=((float)(i%17)-8.f)*0.25f; b[i]=1.f+0.125f*(float)(i%7); }
+memcpy(got,a,n*4); memcpy(ref,b,n*4);
+ok &= coli_metal_add(got,ref,n)==1;
+float e1=0,e2=0,e3=0,e4=0;
+for(size_t i=0;i<n;i++){ float d=fabsf(got[i]-(a[i]+b[i])); if(d>e1)e1=d;
+ok &= d<=1e-5f; }
+printf("    add max_abs=%.7g\n",e1);
+memcpy(got,a,n*4);
+ok &= coli_metal_silu_mul(got,b,n)==1;
+for(size_t i=0;i<n;i++){ float e=a[i]/(1.f+expf(-a[i]))*b[i]; float d=fabsf(got[i]-e);
+if(d>e2)e2=d; ok &= d<=2e-5f*(1.f+fabsf(e)); }
+printf("    silu max_abs=%.7g\n",e2);
+float w[16]; for(int i=0;i<16;i++) w[i]=1.f+0.1f*(float)i;
+memcpy(got,a,n*4);
+for(int row=0;row<16;row++){
+float s=0; for(int j=0;j<16;j++) s+=a[row*16+j]*a[row*16+j];
+float rr=1.f/sqrtf(s/16.f+1e-6f);
+for(int j=0;j<16;j++) ref[row*16+j]=a[row*16+j]*rr*w[j]; }
+ok &= coli_metal_rmsnorm(got,w,16,16,1e-6f)==1;
+for(size_t i=0;i<n;i++){ float d=fabsf(got[i]-ref[i]); if(d>e3)e3=d;
+ok &= d<=2e-5f*(1.f+fabsf(ref[i])); }
+printf("    rmsnorm max_abs=%.7g\n",e3);
+/* Page-aligned KDA L2 norm: in-place zero-copy is the supported path. */
+float *q=NULL,*k=NULL,*rq=NULL,*rk=NULL;
+/* wrap() zero-copies only when len is a page multiple; a 128-byte range would
+ * be copied with no write-back, so qualify the supported page-multiple path. */
+if(posix_memalign((void**)&q,16384,16384)||posix_memalign((void**)&k,16384,16384)||
+posix_memalign((void**)&rq,16384,16384)||posix_memalign((void**)&rk,16384,16384)) ok=0;
+else {
+/* coli_metal_kda_l2_norm wraps H*hd floats; that byte count must itself be a
+ * page multiple for the in-place zero-copy path to be observable on the host. */
+const int KH=4, KHD=1024, KN=KH*KHD; float kqs=1.f/sqrtf((float)KHD);
+for(int i=0;i<KN;i++){ q[i]=0.5f+(float)(i%11)*0.125f; k[i]=0.25f+(float)(i%7)*0.25f; }
+memcpy(rq,q,KN*4); memcpy(rk,k,KN*4);
+ok &= coli_metal_kda_l2_norm(q,k,KH,KHD,kqs)==1;
+for(int h=0;h<KH;h++){ float sq=0,sk=0;
+for(int j=0;j<KHD;j++){ sq+=rq[h*KHD+j]*rq[h*KHD+j]; sk+=rk[h*KHD+j]*rk[h*KHD+j]; }
+float iq=1.f/sqrtf(sq+1e-6f), ik=1.f/sqrtf(sk+1e-6f);
+for(int j=0;j<KHD;j++){
+float dq=fabsf(q[h*KHD+j]-rq[h*KHD+j]*iq*kqs), dk=fabsf(k[h*KHD+j]-rk[h*KHD+j]*ik);
+if(dq>e4)e4=dq; if(dk>e4)e4=dk;
+ok &= dq<=2e-5f && dk<=2e-5f; } }
+printf("    kda_l2 max_abs=%.7g\n",e4);
+free(q); free(k); free(rq); free(rk);
+}
+free(a); free(b); free(got); free(ref);
+printf("  %-28s %s\n","elementwise/KDA numeric",ok?"ok":"MISMATCH");
+return ok?0:1;
+}
 static int run_shape(int I, int O) {
 const size_t row_bytes = (size_t)(I / 256) * 66;
 const size_t weight_bytes = (size_t)O * row_bytes;
@@ -786,6 +842,7 @@ fprintf(stderr, "Metal IQ2_XXS pipeline unavailable\n");
 return 1;
 }
 int failed = 0;
+failed |= run_elementwise_numeric_regression();
 #ifndef C30E_NUMERIC_ONLY
 failed |= run_lifetime_regression();
 #else

@@ -1041,6 +1041,25 @@ Provenance: backend object `af960d9463cf0ef8b7fcec92cde58eee8251bea657ec74bce53b
 test binary `ccee41ea194daf6edb97e54dece37169a72dfd1459c8784790ef3fba3c8cb495`.
 Frozen binaries unchanged.
 
+#### Numerical and lifecycle extension (2026-12-03; not independent qualification)
+
+- The previously uncommitted elementwise/KDA focused oracle is now validated
+  by the isolated `make iq2-xxs-metal-test METAL=1` run. It reported:
+  add `0` max absolute error, SiLU-multiply `1.192093e-07`, RMSNorm
+  `4.768372e-07`, and page-aligned KDA L2 normalization `4.656613e-09`; all
+  passed the recorded per-operation limits.
+- The same run passed all retained lifecycle fixtures: IQ2 shutdown/reinit,
+  old GEMM shutdown, async handle abandon and fault, backend-wide admission,
+  owner/mapping lifetime, partial registration, slot lifecycle, synchronous
+  MoE shutdown and spin stop/shutdown. This is broader public-operation
+  numerical evidence, not independent E1 qualification or model-state proof.
+- It also reproduced the approved 256x1 numerical exception and all existing
+  65/128-row and 64-row GEMM boundary checks. The suite exited 0.
+- Remaining E1 obligations are unchanged: close the attention/layer dispatch
+  race fixtures, independently review the implementation and test evidence,
+  complete model-state/speculative rollback coverage, and close the remaining
+  numerical/C30d/privacy deliverables. No E2 work has begun.
+
 ### Phase E2 — unified observer implementation and deterministic checks
 
 - Add trace interfaces behind a disabled-by-default build/runtime gate, bounded
