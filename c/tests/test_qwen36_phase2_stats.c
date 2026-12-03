@@ -105,6 +105,27 @@ int main(void) {
         return 1;
     }
 
-    puts("OK test_qwen36_phase2_stats: opt-in and phase-specific IQ2 counters");
+    /* Exercise the actual mux decode entry with a zero-layer synthetic model.
+     * No weights, KV tensors, Metal backend or model load are involved. */
+    Model mux = {0};
+    mux.c.hidden=8; mux.c.vocab=4; mux.c.n_layers=0; mux.c.eps=1e-5f;
+    mux.embed=calloc(4*8,sizeof(float));
+    mux.final_norm=malloc(8*sizeof(float));
+    float *head_weights=calloc(4*8,sizeof(float));
+    mux.lm_head.w=head_weights;
+    assert(mux.embed && mux.final_norm && head_weights);
+    mux.lm_head.I=8; mux.lm_head.O=4;
+    for(int i=0;i<4*8;i++) { mux.embed[i]=(float)(i+1)*0.03125f; head_weights[i]=(float)(i%5+1)*0.0625f; }
+    for(int i=0;i<8;i++) mux.final_norm[i]=1.f;
+    int token=2;
+    Q36Seq seq={0}; Q36Row row={&seq,0};
+    assert(kv_prefix_alloc(&seq.kvp,4));
+    g_q36_e1_phase=E1_PHASE_PREFILL;
+    float *mux_logits=q36_step_rows(&mux,&row,&token,1);
+    assert(g_q36_e1_phase==E1_PHASE_DECODE);
+    for(int v=0;v<4;v++) assert(isfinite(mux_logits[v]));
+    assert(seq.kv_len==1 && seq.kvp.len==1 && seq.kvp.fed[0]==token);
+    free(mux_logits); free(mux.embed); free(mux.final_norm); free(head_weights); free(seq.kvp.fed);
+    puts("OK test_qwen36_phase2_stats: accounting and mux decode phase entry");
     return 0;
 }

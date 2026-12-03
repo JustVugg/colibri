@@ -142,6 +142,9 @@ void coli_metal_test_pause_before_commit(int enable);
 #ifdef COLI_METAL_LIFETIME_TEST
 /* Fail one registered IQ2 GEMV after resolving its slab; returns consumed count. */
 void coli_metal_test_fail_next_iq2_dispatch(void);
+/* Fail the Nth subsequent registered IQ2 operation after resolve, pre-submit. */
+void coli_metal_test_fail_iq2_dispatch_after(unsigned nth);
+void coli_metal_test_fail_iq2_multi_after(unsigned nth);
 int coli_metal_test_iq2_dispatch_failures(void);
 void coli_metal_test_watch_registration_overlap(void *base, void *existing);
 int coli_metal_test_registration_overlap_seen(void);

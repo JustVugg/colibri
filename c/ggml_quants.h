@@ -602,9 +602,14 @@ static inline float gq_dot_f32(const float *a, const float *b, int64_t n) {
 static int gq_matmul_f32(float *y, const float *x, const uint8_t *W, int t, int S, int I, int O) {
     const int64_t rb = gq_row_bytes(t, I);
     if (rb < 0 || (t != GQ_F32 && t != GQ_F16 && t != GQ_BF16 && !gq_blk_decoder(t))) return -1;
+    int allocation_failed = 0;
     #pragma omp parallel
     {
         float *row = (float *)malloc((size_t)I * sizeof(float));
+        if (!row) {
+            #pragma omp critical(gq_matmul_f32_allocation_status)
+            allocation_failed = 1;
+        }
         #pragma omp for schedule(static)
         for (int o = 0; o < O; o++) {
             if (!row) continue;
@@ -613,7 +618,7 @@ static int gq_matmul_f32(float *y, const float *x, const uint8_t *W, int t, int 
         }
         free(row);
     }
-    return 0;
+    return allocation_failed ? -1 : 0;
 }
 
 
@@ -2101,7 +2106,9 @@ static inline void gq_row_all(float *y, int ystride, const gq_act *a, const uint
         return;
     }
 #endif
-    if (!gq_tbuf(I)) return;
+    /* This void row API cannot report an unwritten output to its caller. Fail
+     * visibly rather than allowing CPU fallback accounting to claim completion. */
+    if (!gq_tbuf(I)) abort();
     gq_unpack_row(t, row, I, gq_tw8, gq_tsw, gq_tmw);
     const int hm = gq_has_min(t);
     for (int s = 0; s < a->S; s++)

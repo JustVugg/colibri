@@ -1075,7 +1075,8 @@ static bool g_test_hook_armed, g_test_hook_paused, g_test_hook_retired, g_test_h
 #ifdef COLI_METAL_LIFETIME_TEST
 static void *g_test_drain_base;
 static size_t g_test_drain_leases;
-static bool g_test_fail_iq2_dispatch;
+static unsigned g_test_fail_iq2_after;
+static unsigned g_test_fail_iq2_multi_after;
 static int g_test_iq2_dispatch_failures;
 static void *g_test_overlap_base, *g_test_overlap_existing;
 static bool g_test_overlap_seen;
@@ -1088,8 +1089,15 @@ extern "C" int coli_metal_test_registration_overlap_seen(void) {
   return g_test_overlap_seen ? 1 : 0;
 }
 extern "C" void coli_metal_test_fail_next_iq2_dispatch(void) {
+  coli_metal_test_fail_iq2_dispatch_after(1);
+}
+extern "C" void coli_metal_test_fail_iq2_dispatch_after(unsigned nth) {
   std::lock_guard<std::mutex> lk(g_test_hook_mtx);
-  g_test_fail_iq2_dispatch=true; g_test_iq2_dispatch_failures=0;
+  g_test_fail_iq2_after=nth; g_test_iq2_dispatch_failures=0;
+}
+extern "C" void coli_metal_test_fail_iq2_multi_after(unsigned nth) {
+  std::lock_guard<std::mutex> lk(g_test_hook_mtx);
+  g_test_fail_iq2_multi_after=nth; g_test_iq2_dispatch_failures=0;
 }
 extern "C" int coli_metal_test_iq2_dispatch_failures(void) {
   std::lock_guard<std::mutex> lk(g_test_hook_mtx);
@@ -2525,8 +2533,8 @@ extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
 #ifdef COLI_METAL_LIFETIME_TEST
     {
       std::lock_guard<std::mutex> lk(g_test_hook_mtx);
-      if (g_test_fail_iq2_dispatch) {
-        g_test_fail_iq2_dispatch=false; ++g_test_iq2_dispatch_failures;
+      if (g_test_fail_iq2_after && --g_test_fail_iq2_after==0) {
+        ++g_test_iq2_dispatch_failures;
         return 0;
       }
     }
@@ -2720,6 +2728,15 @@ extern "C" int coli_metal_iq2_xxs_multi(const int8_t *xq, const float *dx, int b
     woff[(size_t)i]=(size_t)(wa-(uint64_t)[wb[(size_t)i] gpuAddress]);
   }
   test_pause_before_commit();
+#ifdef COLI_METAL_LIFETIME_TEST
+  {
+    std::lock_guard<std::mutex> test(g_test_hook_mtx);
+    if (g_test_fail_iq2_multi_after && --g_test_fail_iq2_multi_after==0) {
+      ++g_test_iq2_dispatch_failures;
+      return 0;
+    }
+  }
+#endif
   const size_t dx_bytes=(size_t)(I/32)*sizeof(float);
   std::lock_guard<std::mutex> lk(g_iq2_mtx);
   g_iq2_xq=ensure(g_iq2_xq,&g_iq2_xq_cap,(size_t)batch*(size_t)I);
