@@ -2121,7 +2121,7 @@ extern "C" int coli_metal_layer_decode(float *x,
   SlabLeaseScope lease_scope;
   int T=pos_base+S; const int SI=2048;
   @autoreleasepool {
-    attn_scratch_init();
+    attn_scratch_reserve(S,T);
     AttnW W={qa_w,qa_s,qa_fmt,qa_gs,qa_ln,qb_w,qb_s,qb_fmt,qb_gs,kva_w,kva_s,kva_fmt,kva_gs,kva_ln,kvb_w,kvb_s,kvb_fmt,kvb_gs,o_w,o_s,o_fmt,o_gs};
     id<MTLBuffer> Lb,Rb,kvbW,kvbS; size_t loff,roff,kvbwoff,kvbsoff;
     if(!resolve_attn(&W,Lc,Rc,&Lb,&loff,&Rb,&roff,&kvbW,&kvbwoff,&kvbS,&kvbsoff,T)) return 0;

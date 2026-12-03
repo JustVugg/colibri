@@ -1174,6 +1174,43 @@ Frozen binaries unchanged.
   The tiny CPU and requested-Metal fallback fixture is preserved as supporting
   state evidence, not positive GPU qualification.
 
+#### Positive runtime dispatch qualification (2026-12-03)
+
+- Existing `c/tests/test_backend_metal.mm` is a real 6144-D GLM/GLM-Mini
+  shape harness. It includes positive fused-attention dispatches for S=1,
+  S=3 and S=4, pos=0/12/37, per-row and grouped KV scales, CPU cache
+  write-back comparisons, and MTP-style rows. A current `make metal-test`
+  run passed all fused-attention cases, including `nerr <= 3.14e-5` cache
+  and GPU output tolerances.
+- The tiny `qwen36_tiny_c` fixture cannot reach positive attention/layer
+  Metal dispatch: it has hidden=64, expert count=8, shared/intermediate=32,
+  4 attention heads and 4/8-layer tiny dimensions, while the backend's
+  fused attention/layer paths are compiled and dispatched for the GLM
+  6144-D shape, 64 heads, 2048 q_lora, 512 kv_lora and 256-expert layer
+  guards.
+- A minimum full-layer harness was added to `test_backend_metal.mm` using
+  the exact 6144-D decode shape, S=1 and S=4, page-aligned/registered
+  zero int4 weights and CPU zero-weight oracles. The layer call returned
+  success and shared-down output remained zero, so command dispatch/completion
+  reached the layer path.
+- Runtime observation exposed a real unresolved fused-layer RMS discrepancy:
+  standalone RMSNorm passed with zero normalized error, while the layer's
+  fused input/post RMS outputs differed from their CPU references at
+  isolated elements (for S=1 4613 and S=4 4129/16893). Residual `x` and
+  shared-down output matched. This is not waived or attributed to tolerance.
+- The layer harness remains in the suite and currently fails; no full-layer
+  positive parity claim is made. The missing `attn_scratch_reserve(S,T)` in
+  the layer path was added after runtime tracing, but the RMS discrepancy
+  persisted; the harness is not marked repaired until the copy/RMS tail is
+  independently reproduced and fixed.
+- No locally accessible production-compatible Qwen3.5/3.6 6144-D GGUF or
+  container snapshot was found; only tiny safetensors and a 262 MB Nomic
+  GGUF were present. Therefore full real-master prefill, ordinary decode,
+  speculative verify, KV/DeltaNet model state and speculative rollback
+  remain genuinely unsupported/blocked pending an applicable local snapshot
+  or authorized maintenance-window workload. Standalone GPU KV remains
+  deferred by existing policy.
+
 ### Phase E2 — unified observer implementation and deterministic checks
 
 - Add trace interfaces behind a disabled-by-default build/runtime gate, bounded

@@ -655,6 +655,11 @@ static TW t_mkw(int O,int I){ TW t; int rb=(I+1)/2;
   for(size_t i=0;i<(size_t)O*rb;i++) t.w[i]=(uint8_t)(rand()&0xFF);
   for(int i=0;i<O;i++) t.s[i]=0.01f+(rand()%40)/40000.f;
   coli_metal_register(t.w,t.wb); coli_metal_register(t.s,t.sb); return t; }
+static TW t_mkw_zero(int O,int I){ TW t; int rb=(I+1)/2;
+  t.wb=((size_t)O*rb+16383)&~(size_t)16383; t.sb=((size_t)O*4+16383)&~(size_t)16383;
+  posix_memalign((void**)&t.w,16384,t.wb); posix_memalign((void**)&t.s,16384,t.sb);
+  memset(t.w,0x88,t.wb); for(int i=0;i<O;i++) t.s[i]=1.f;
+  coli_metal_register(t.w,t.wb); coli_metal_register(t.s,t.sb); return t; }
 // Grouped-int4 (fmt=4) variant of t_mkw: same packed-nibble weight layout, but the
 // scale slab holds O*ceil(I/gs) floats. Used to prove the bind_gemv/AttnW/
 // coli_metal_attn_decode plumbing (not just the standalone GEMV) threads gs correctly.
@@ -737,6 +742,74 @@ static int run_attn(int S, int pos_base, int kvb_gs, const char* name){
   auto freew=[&](TW&t){ coli_metal_unregister(t.w); coli_metal_unregister(t.s); free(t.w); free(t.s); };
   freew(qa); freew(qb); freew(kva); freew(kvb); freew(o);
   coli_metal_unregister(Lc); coli_metal_unregister(Rc); free(Lc); free(Rc);
+  return pass?0:1;
+}
+
+// Positive fused full-layer decode fixture on the backend's compiled GLM/6144-D
+// shape. Zero int4 weights make every GEMV, attention and shared-expert term
+// exactly zero, while RMSNorm weights and residual/route scratch remain live.
+static int run_layer_zero(int S, int pos_base, const char* name){
+  const float eps=1e-5f, theta=10000.f, ascale=1.f/16.f;
+  TW qa=t_mkw_zero(TQL,TH), qb=t_mkw_zero(THH*TQH,TQL);
+  TW kva=t_mkw_zero(TKVL+TROPE,TH), kvb=t_mkw_zero(THH*TROWSH,TKVL);
+  TW o=t_mkw_zero(TH,THH*TVH);
+  TW shg=t_mkw_zero(2048,TH), shu=t_mkw_zero(2048,TH), shd=t_mkw_zero(TH,2048);
+  float *in_ln=nullptr,*post_ln=nullptr;
+  posix_memalign((void**)&in_ln,16384,16384); posix_memalign((void**)&post_ln,16384,16384);
+  for(int i=0;i<TH;i++){ in_ln[i]=1.f; post_ln[i]=1.f; }
+  coli_metal_register(in_ln,16384); coli_metal_register(post_ln,16384);
+  std::vector<float> router_w((size_t)256*TH,0.f), router_b(256,0.f);
+  size_t rwb=((router_w.size()*4+16383)&~(size_t)16383);
+  size_t rbb=((router_b.size()*4+16383)&~(size_t)16383);
+  float *rwp=nullptr,*rbp=nullptr;
+  posix_memalign((void**)&rwp,16384,rwb); posix_memalign((void**)&rbp,16384,rbb);
+  memcpy(rwp,router_w.data(),router_w.size()*4); memcpy(rbp,router_b.data(),router_b.size()*4);
+  coli_metal_register(rwp,rwb); coli_metal_register(rbp,rbb);
+  int T=pos_base+S;
+  size_t lcb=((T*TKVL*4+16383)&~(size_t)16383), rcb=((T*TROPE*4+16383)&~(size_t)16383);
+  float *Lc,*Rc; posix_memalign((void**)&Lc,16384,lcb); posix_memalign((void**)&Rc,16384,rcb);
+  memset(Lc,0,lcb); memset(Rc,0,rcb); coli_metal_register(Lc,lcb); coli_metal_register(Rc,rcb);
+  std::vector<float> x((size_t)S*TH), inrm((size_t)S*TH), nrm((size_t)S*TH);
+  std::vector<float> gpu_inrm((size_t)S*TH), gpu_nrm((size_t)S*TH), gpu_shout((size_t)S*TH);
+  std::vector<float> w((size_t)S*8); std::vector<int> idx((size_t)S*8), keff(S);
+  srand(991+S);
+  for(auto&v:x) v=((rand()%2000)-1000)/1000.f;
+  std::vector<float> xref=x;
+  for(int s=0;s<S;s++){
+    t_rms(&inrm[(size_t)s*TH],&xref[(size_t)s*TH],in_ln,TH,eps);
+    t_rms(&nrm[(size_t)s*TH],&xref[(size_t)s*TH],post_ln,TH,eps);
+  }
+  std::vector<float> standalone((size_t)S*TH); memcpy(standalone.data(),xref.data(),standalone.size()*4);
+  int standalone_ok=coli_metal_rmsnorm(standalone.data(),in_ln,S,TH,eps);
+  double standalone_err=0;
+  for(size_t i=0;i<standalone.size();i++) standalone_err=fmax(standalone_err,fabs(standalone[i]-inrm[i]));
+  std::vector<float> standalone_post((size_t)S*TH); memcpy(standalone_post.data(),xref.data(),standalone_post.size()*4);
+  int standalone_post_ok=coli_metal_rmsnorm(standalone_post.data(),post_ln,S,TH,eps);
+  double standalone_post_err=0;
+  for(size_t i=0;i<standalone_post.size();i++) standalone_post_err=fmax(standalone_post_err,fabs(standalone_post[i]-nrm[i]));
+  int ok=coli_metal_layer_decode(x.data(),in_ln,post_ln,
+    qa.w,qa.s,2,0,in_ln, qb.w,qb.s,2,0,
+    kva.w,kva.s,2,0,post_ln, kvb.w,kvb.s,2,0,
+    o.w,o.s,2,0, shg.w,shg.s,2,0, shu.w,shu.s,2,0, shd.w,shd.s,2,0,
+    rwp,rbp,256,8,8,0.f,1,1.f,
+    Lc,Rc,S,pos_base,0,eps,theta,ascale,
+    gpu_inrm.data(),gpu_nrm.data(),gpu_shout.data(),idx.data(),w.data(),keff.data());
+  double xm=0,im=0,nm=0,sm=0;
+  size_t imi=0,nmi=0;
+  for(size_t i=0;i<x.size();i++){ xm=fmax(xm,fabs(x[i]-xref[i]));
+    double d=fabs(gpu_inrm[i]-inrm[i]); if(d>im){im=d;imi=i;}
+    d=fabs(gpu_nrm[i]-nrm[i]); if(d>nm){nm=d;nmi=i;}
+  }
+  for(auto v:gpu_shout) sm=fmax(sm,fabs(v));
+  int pass=standalone_ok && standalone_post_ok && ok && xm<1e-6 && im<2e-5 && nm<2e-5 && sm<1e-6 && standalone_err<2e-5 && standalone_post_err<2e-5;
+  printf("  %-24s rc=%d stand=%.2e/%.2e x=%.2e inrms=%.2e@%zu postrms=%.2e@%zu shared=%.2e gpu/cpu0=%g/%g gpu/cpuM=%g/%g srcM=%g weightM=%g  %s\n",
+         name,ok,standalone_err,standalone_post_err,xm,im,imi,nm,nmi,sm,gpu_inrm[0],inrm[0],gpu_inrm[imi],inrm[imi],
+         xref[imi],in_ln[imi],pass?"ok":"*** MISMATCH");
+  auto freew=[&](TW&t){ coli_metal_unregister(t.w); coli_metal_unregister(t.s); free(t.w); free(t.s); };
+  freew(qa);freew(qb);freew(kva);freew(kvb);freew(o);freew(shg);freew(shu);freew(shd);
+  coli_metal_unregister(rwp);coli_metal_unregister(rbp);free(rwp);free(rbp);
+  coli_metal_unregister(in_ln);coli_metal_unregister(post_ln);free(in_ln);free(post_ln);
+  coli_metal_unregister(Lc);coli_metal_unregister(Rc);free(Lc);free(Rc);
   return pass?0:1;
 }
 
@@ -1300,6 +1373,9 @@ int main(void) {
   // PR_BODY.md sec 10). Both cases also carry the raw pre-RMSNorm qraw check internally.
   fail |= run_attn_grouped(1, 37, 64, "attn grouped-qa S=1 pos=37");
   fail |= run_attn_grouped(4, 12, 64, "attn grouped-qa S=4 pos=12 (MTP)");
+  printf("Metal fused full-layer decode tests (zero-weight deterministic oracle):\n");
+  fail |= run_layer_zero(1, 0, "layer S=1 pos=0");
+  fail |= run_layer_zero(4, 12, "layer S=4 pos=12");
   printf("Metal negative control: fmt 1/2/3 unaffected by the fmt=4 shader branch --\n"
          "  see the runs above (int8/int4/int2/f32/moe/gemm/attn cases): all still ok.\n");
   printf("Metal top-8 select serial-vs-parallel tests (exact-match contract, E=256):\n");
