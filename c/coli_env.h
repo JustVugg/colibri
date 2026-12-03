@@ -693,6 +693,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"ERGO_IDOT", CE_INT, CE_ERGO, 0, NULL},
     {"ERGO_LAYERS", CE_INT, CE_ERGO, 0, NULL},
     {"ERGO_LOGITS", CE_STR, CE_ERGO, 0, NULL},
+    {"ERGO_OVERLAP", CE_INT, CE_ERGO, 0, NULL},
     {"ERGO_PPL", CE_INT, CE_ERGO, 0, NULL},
     {"ERGO_PREDICT", CE_INT, CE_ERGO, 0, NULL},
     {"ERGO_READ_THREADS", CE_INT, CE_ERGO, 0, NULL},

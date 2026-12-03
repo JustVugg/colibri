@@ -50,6 +50,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <pthread.h>   /* the expert reader pool (ERGO_OVERLAP) */
 #if defined(__linux__)
 #include <malloc.h>   /* malloc_trim: the dropped host copies back to the system */
 #endif
@@ -253,9 +254,12 @@ static int g_dense_bits;
  * next layer's experts can be read while this layer computes. Changes no output. */
 #define PRED_MAX 24
 static int g_predict;
-static int *g_pred;                      /* [rows][PRED_MAX], best first */
-static int g_pred_rows;
-static uint64_t g_pred_hit[3], g_pred_n;  /* actual picks found in the top 8 / 16 / 24 guesses */
+/* lag 0: a layer's guesses from the residual it receives (lead: its attention);
+ * lag 1: the next MoE layer's guesses from that same residual (lead: a whole layer) */
+static int *g_pred[2];                    /* [rows][PRED_MAX], best first */
+static int *g_pred_next;                  /* lag-1 guesses made for the layer after this one */
+static int g_pred_rows, g_pred_have1, g_pred_have_next;   /* lag-1 guesses exist for this / the next layer */
+static uint64_t g_pred_hit[2][3], g_pred_n[2];   /* actual picks in the top 8 / 16 / 24 guesses */
 
 static void matmul_bf16(float *y, const float *x, const uint16_t *W, int S, int I, int O) {
     #pragma omp parallel for schedule(static)
@@ -420,7 +424,7 @@ typedef struct {
     kv_prefix kvp;
     uint64_t clock, hits, miss, bytes_read, forwards;
     double t_disk, t_expert, t_shared, t_router, t_attn, t_dense, t_head;
-    int idot, direct;
+    int idot, direct, overlap;
     uint8_t **ehit;              /* [layer][expert] routed this request, for the gateway's HITS */
 } Model;
 
@@ -469,10 +473,76 @@ static void expert_read(Model *m, int li, int eid, Slot *s) {
     }
 }
 
+/* ---- the expert reader pool (ERGO_OVERLAP=1, the default). A layer's misses are
+ * read by these threads while the experts already resident compute, and each one
+ * computes as soon as it lands: the disk and the matmuls run together instead of
+ * one after the other. Every expert's arithmetic is unchanged and the weighted sum
+ * keeps its order, so the output is bit-identical to ERGO_OVERLAP=0. */
+static struct {
+    pthread_mutex_t mx; pthread_cond_t cv, done;
+    Model *m; int li; Slot **slot; int *ready;
+    int njobs, next, nready, threads;
+} g_rp = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, 0, NULL, NULL, 0, 0, 0, 0 };
+
+static void *rp_main(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_rp.mx);
+    for (;;) {
+        while (g_rp.next >= g_rp.njobs) pthread_cond_wait(&g_rp.cv, &g_rp.mx);
+        int k = g_rp.next++;
+        Model *m = g_rp.m; int li = g_rp.li; Slot *s = g_rp.slot[k];
+        pthread_mutex_unlock(&g_rp.mx);
+        expert_read(m, li, s->eid, s);
+        pthread_mutex_lock(&g_rp.mx);
+        g_rp.ready[k] = 1; g_rp.nready++;
+        pthread_cond_broadcast(&g_rp.done);
+    }
+    return NULL;
+}
+
+/* 1 when the pool runs (started on first use), 0 to read in the caller */
+static int rp_ready(void) {
+    if (g_rp.threads) return 1;
+    int want = env_int("ERGO_READ_THREADS", 8);
+    if (want < 1) want = 1;
+    for (int i = 0; i < want; i++) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, rp_main, NULL) != 0) break;
+        pthread_detach(th);
+        g_rp.threads++;
+    }
+    return g_rp.threads > 0;
+}
+
+/* hand the pool slot[0..n): ready[k] turns 1 as slot k lands */
+static void rp_submit(Model *m, int li, Slot **slot, int *ready, int n) {
+    pthread_mutex_lock(&g_rp.mx);
+    g_rp.m = m; g_rp.li = li; g_rp.slot = slot; g_rp.ready = ready;
+    for (int k = 0; k < n; k++) ready[k] = 0;
+    g_rp.nready = 0; g_rp.next = 0; g_rp.njobs = n;
+    pthread_cond_broadcast(&g_rp.cv);
+    pthread_mutex_unlock(&g_rp.mx);
+}
+
+/* block until more than `seen` reads have landed; copy the ready flags; return the count */
+static int rp_wait(int seen, int *flags, int n) {
+    pthread_mutex_lock(&g_rp.mx);
+    while (g_rp.nready <= seen && g_rp.nready < n) pthread_cond_wait(&g_rp.done, &g_rp.mx);
+    int got = g_rp.nready;
+    memcpy(flags, g_rp.ready, (size_t)n * sizeof(int));
+    pthread_mutex_unlock(&g_rp.mx);
+    return got;
+}
+
 /* Make the experts want[0..n) of layer li resident (n <= cap) and return their
  * slots in out. Hits keep their slot; misses take the least recently used slots
- * not in want, and are read in parallel. */
+ * not in want, and are read in parallel -- or, given miss_out, only assigned: the
+ * caller gets their indices in want and reads them itself (the overlap path). */
+static int experts_assign(Model *m, int li, const int *want, int n, Slot **out, int *miss_out);
 static void experts_ensure(Model *m, int li, const int *want, int n, Slot **out) {
+    experts_assign(m, li, want, n, out, NULL);
+}
+static int experts_assign(Model *m, int li, const int *want, int n, Slot **out, int *miss_out) {
     LCache *lc = &m->cache[li];
     int miss_idx[ERGO_MAX_TOPK * 64 > 4096 ? ERGO_MAX_TOPK * 64 : 4096], nmiss = 0;
     uint64_t stamp = ++m->clock;
@@ -497,7 +567,10 @@ static void experts_ensure(Model *m, int li, const int *want, int n, Slot **out)
         lc->by_expert[s->eid] = best;
         out[miss_idx[k]] = s;
     }
-    if (!nmiss) return;
+    m->miss += (uint64_t)nmiss;
+    m->bytes_read += (uint64_t)nmiss * (uint64_t)m->e_bytes;
+    if (miss_out) { memcpy(miss_out, miss_idx, (size_t)nmiss * sizeof(int)); return nmiss; }
+    if (!nmiss) return 0;
     double t0 = now_s();
     int threads = env_int("ERGO_READ_THREADS", 8);
     (void)threads;   /* a build without OpenMP reads one expert at a time */
@@ -506,9 +579,8 @@ static void experts_ensure(Model *m, int li, const int *want, int n, Slot **out)
         Slot *s = out[miss_idx[k]];
         expert_read(m, li, s->eid, s);
     }
-    m->miss += (uint64_t)nmiss;
-    m->bytes_read += (uint64_t)nmiss * (uint64_t)m->e_bytes;
     m->t_disk += now_s() - t0;
+    return nmiss;
 }
 
 static void kv_alloc(Model *m, int ctx) {
@@ -557,6 +629,7 @@ static void model_load(Model *m, const char *dir, int cap) {
     m->idot = env_int("ERGO_IDOT", 0);
     g_predict = env_int("ERGO_PREDICT", 0);
     m->direct = env_int("ERGO_DIRECT", 1);
+    m->overlap = env_int("ERGO_OVERLAP", 1);
     int H = c->hidden, E = c->n_experts, MI = c->moe_inter, hd = c->head_dim;
     st_tensor *emb = st_find(&m->S, "tok_embeddings.weight");
     if (!emb) st_die_missing(&m->S, "tok_embeddings.weight");
@@ -772,6 +845,51 @@ static void mlp2(const DW *up, const DW *down, const float *xn, int n, float *ou
     free(u);
 }
 
+/* The up then the down pass of experts js[0..nj) (local indices into slots/first),
+ * split in row blocks across the threads -- two parallel regions for the group
+ * rather than two per expert. xg holds each route's input, u and y its outputs. */
+static void experts_run(Model *m, Slot **slots, const int *js, int nj, const int *first,
+                        const float *xg, float *u, float *y) {
+    int H = m->c.hidden, MI = m->c.moe_inter;
+    void (*mm)(float *, const float *, const uint8_t *, const uint8_t *, int, int, int)
+        = m->idot ? matmul_mxfp4_i8 : matmul_mxfp4;
+    enum { BLOCK_ROWS = 256 };
+    int up_blocks = (MI + BLOCK_ROWS - 1) / BLOCK_ROWS, down_blocks = (H + BLOCK_ROWS - 1) / BLOCK_ROWS;
+    int rb_h = H / 2, gb_h = H / 32, rb_mi = MI / 2, gb_mi = MI / 32;
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int task = 0; task < nj * up_blocks; task++) {
+        int j = js[task / up_blocks], blk = task % up_blocks;
+        int r = first[j + 1] - first[j];
+        if (!r) continue;
+        int o0 = blk * BLOCK_ROWS, rows = MI - o0 < BLOCK_ROWS ? MI - o0 : BLOCK_ROWS;
+        float tmp[4 * 256];
+        float *scratch = r * rows <= (int)(sizeof(tmp) / sizeof(tmp[0])) ? tmp
+                       : xmalloc((size_t)r * rows * sizeof(float), "expert scratch");
+        mm(scratch, xg + (size_t)first[j] * H, slots[j]->p[P_UP] + (size_t)o0 * rb_h,
+           slots[j]->p[P_UPS] + (size_t)o0 * gb_h, r, H, rows);
+        float *dst = u + (size_t)first[j] * MI;
+        for (int i = 0; i < r; i++)
+            for (int o = 0; o < rows; o++) dst[(size_t)i * MI + o0 + o] = relu2(scratch[(size_t)i * rows + o]);
+        if (scratch != tmp) free(scratch);
+    }
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int task = 0; task < nj * down_blocks; task++) {
+        int j = js[task / down_blocks], blk = task % down_blocks;
+        int r = first[j + 1] - first[j];
+        if (!r) continue;
+        int o0 = blk * BLOCK_ROWS, rows = H - o0 < BLOCK_ROWS ? H - o0 : BLOCK_ROWS;
+        float tmp[4 * 256];
+        float *scratch = r * rows <= (int)(sizeof(tmp) / sizeof(tmp[0])) ? tmp
+                       : xmalloc((size_t)r * rows * sizeof(float), "expert scratch");
+        mm(scratch, u + (size_t)first[j] * MI, slots[j]->p[P_DN] + (size_t)o0 * rb_mi,
+           slots[j]->p[P_DNS] + (size_t)o0 * gb_mi, r, MI, rows);
+        float *dst = y + (size_t)first[j] * H;
+        for (int i = 0; i < r; i++)
+            memcpy(dst + (size_t)i * H + o0, scratch + (size_t)i * rows, (size_t)rows * sizeof(float));
+        if (scratch != tmp) free(scratch);
+    }
+}
+
 /* Route every row, run each chosen expert once over the rows that chose it,
  * normalise every route with its expert's scale, sum with the routing weights,
  * add the shared expert. out [n, H]. */
@@ -806,13 +924,14 @@ static void moe(Model *m, int li, const float *xn, int n, float *out) {
         rt_count(li, s, K);
         rt_route(li, t, s, w, K);
         for (int j = 0; j < K; j++) m->ehit[li][s[j]] = 1;
-        if (g_predict && g_pred) {
-            const int *g = g_pred + (size_t)t * PRED_MAX, cut[3] = { 8, 16, 24 };
+        for (int lag = 0; g_predict && lag < 2; lag++) {
+            if (!g_pred[lag] || (lag == 1 && !g_pred_have1)) continue;
+            const int *g = g_pred[lag] + (size_t)t * PRED_MAX, cut[3] = { 8, 16, 24 };
             for (int j = 0; j < K; j++) {
                 int at = PRED_MAX;
                 for (int q = 0; q < PRED_MAX && q < E; q++) if (g[q] == s[j]) { at = q; break; }
-                for (int k = 0; k < 3; k++) g_pred_hit[k] += at < cut[k];
-                g_pred_n++;
+                for (int k = 0; k < 3; k++) g_pred_hit[lag][k] += at < cut[k];
+                g_pred_n[lag]++;
             }
         }
     }
@@ -836,14 +955,22 @@ static void moe(Model *m, int li, const float *xn, int n, float *out) {
     float *xg = xmalloc((size_t)n * K * H * sizeof(float), "expert inputs");
     float *u = xmalloc((size_t)n * K * MI * sizeof(float), "expert up");
     float *y = xmalloc((size_t)n * K * H * sizeof(float), "expert out");
-    void (*mm)(float *, const float *, const uint8_t *, const uint8_t *, int, int, int)
-        = m->idot ? matmul_mxfp4_i8 : matmul_mxfp4;
-    const int BLOCK_ROWS = 256;
     Slot **slots = xmalloc((size_t)cap * sizeof(Slot *), "slots");
+    int overlap = m->overlap && rp_ready();
+    int *miss = xmalloc((size_t)cap * sizeof(int), "expert misses");
+    int *landed = xmalloc((size_t)cap * sizeof(int), "expert landed");
+    int *flags = xmalloc((size_t)cap * sizeof(int), "expert flags");
+    int *todo = xmalloc((size_t)cap * sizeof(int), "expert group");
+    unsigned char *done = xmalloc((size_t)cap, "expert done");
+    Slot **mslots = xmalloc((size_t)cap * sizeof(Slot *), "miss slots");
     for (int b = 0; b < nu; b += cap) {
         int nb = nu - b < cap ? nu - b : cap;
-        experts_ensure(m, li, uni + b, nb, slots);
-        double t1 = now_s();
+        int nmiss = 0;
+        if (overlap) {   /* assign, start the misses' reads, then compute around them */
+            nmiss = experts_assign(m, li, uni + b, nb, slots, miss);
+            for (int k = 0; k < nmiss; k++) mslots[k] = slots[miss[k]];
+            if (nmiss) rp_submit(m, li, mslots, landed, nmiss);
+        } else experts_ensure(m, li, uni + b, nb, slots);
         int total = 0;
         for (int j = 0; j < nb; j++) {
             int e = uni[b + j];
@@ -854,41 +981,29 @@ static void moe(Model *m, int li, const float *xn, int n, float *out) {
         }
         first[nb] = total;
         for (int i = 0; i < total; i++) memcpy(xg + (size_t)i * H, xn + (size_t)row[i] * H, (size_t)H * sizeof(float));
-        int up_blocks = (MI + BLOCK_ROWS - 1) / BLOCK_ROWS, down_blocks = (H + BLOCK_ROWS - 1) / BLOCK_ROWS;
-        int rb_h = H / 2, gb_h = H / 32, rb_mi = MI / 2, gb_mi = MI / 32;
-        #pragma omp parallel for schedule(dynamic, 1)
-        for (int task = 0; task < nb * up_blocks; task++) {
-            int j = task / up_blocks, blk = task % up_blocks;
-            int r = first[j + 1] - first[j];
-            if (!r) continue;
-            int o0 = blk * BLOCK_ROWS, rows = MI - o0 < BLOCK_ROWS ? MI - o0 : BLOCK_ROWS;
-            float tmp[4 * 256];
-            float *scratch = r * rows <= (int)(sizeof(tmp) / sizeof(tmp[0])) ? tmp
-                           : xmalloc((size_t)r * rows * sizeof(float), "expert scratch");
-            mm(scratch, xg + (size_t)first[j] * H, slots[j]->p[P_UP] + (size_t)o0 * rb_h,
-               slots[j]->p[P_UPS] + (size_t)o0 * gb_h, r, H, rows);
-            float *dst = u + (size_t)first[j] * MI;
-            for (int i = 0; i < r; i++)
-                for (int o = 0; o < rows; o++) dst[(size_t)i * MI + o0 + o] = relu2(scratch[(size_t)i * rows + o]);
-            if (scratch != tmp) free(scratch);
+        /* groups of resident experts: every hit first, then each miss as it lands */
+        for (int j = 0; j < nb; j++) done[j] = 0;
+        for (int k = 0; k < nmiss; k++) done[miss[k]] = 2;   /* 2 = still on its way */
+        int finished = 0, seen = 0;
+        while (finished < nb) {
+            int nt = 0;
+            for (int j = 0; j < nb; j++) if (!done[j]) todo[nt++] = j;
+            if (!nt) {
+                double tw = now_s();
+                seen = rp_wait(seen, flags, nmiss);
+                m->t_disk += now_s() - tw;
+                for (int k = 0; k < nmiss; k++) if (flags[k] && done[miss[k]] == 2) done[miss[k]] = 0;
+                continue;
+            }
+            double t1 = now_s();
+            experts_run(m, slots, todo, nt, first, xg, u, y);
+            for (int i = 0; i < nt; i++) done[todo[i]] = 1;
+            finished += nt;
+            m->t_expert += now_s() - t1;
         }
-        #pragma omp parallel for schedule(dynamic, 1)
-        for (int task = 0; task < nb * down_blocks; task++) {
-            int j = task / down_blocks, blk = task % down_blocks;
-            int r = first[j + 1] - first[j];
-            if (!r) continue;
-            int o0 = blk * BLOCK_ROWS, rows = H - o0 < BLOCK_ROWS ? H - o0 : BLOCK_ROWS;
-            float tmp[4 * 256];
-            float *scratch = r * rows <= (int)(sizeof(tmp) / sizeof(tmp[0])) ? tmp
-                           : xmalloc((size_t)r * rows * sizeof(float), "expert scratch");
-            mm(scratch, u + (size_t)first[j] * MI, slots[j]->p[P_DN] + (size_t)o0 * rb_mi,
-               slots[j]->p[P_DNS] + (size_t)o0 * gb_mi, r, MI, rows);
-            float *dst = y + (size_t)first[j] * H;
-            for (int i = 0; i < r; i++)
-                memcpy(dst + (size_t)i * H + o0, scratch + (size_t)i * rows, (size_t)rows * sizeof(float));
-            if (scratch != tmp) free(scratch);
-        }
-        /* each route normalised by its own expert's scale, then the weighted sum */
+        double t1 = now_s();
+        /* each route normalised by its own expert's scale, then the weighted sum -- in
+         * union order whatever order the experts ran in */
         for (int j = 0; j < nb; j++) {
             const float *nw = l->enorm + (size_t)uni[b + j] * H;
             for (int i = first[j]; i < first[j + 1]; i++) {
@@ -900,6 +1015,7 @@ static void moe(Model *m, int li, const float *xn, int n, float *out) {
         }
         m->t_expert += now_s() - t1;
     }
+    free(miss); free(landed); free(flags); free(todo); free(done); free(mslots);
     free(slots); free(first);
     free(xg); free(u); free(y); free(row); free(rw); free(uni); free(sel); free(wt);
     /* the shared expert, every row, with its own norm */
@@ -941,6 +1057,28 @@ static void join(float *h, float *branch, const float *post, const float *gb, co
     }
 }
 
+/* ERGO_PREDICT: layer li's router applied to the residual h (normed with li's
+ * ffn norm) -- the top PRED_MAX experts by biased score, best first, per row. */
+static void predict_guess(Model *m, int li, const float *h, int n, int *out) {
+    Cfg *c = &m->c;
+    Layer *l = &m->L[li];
+    int H = c->hidden, E = c->n_experts, want = E < PRED_MAX ? E : PRED_MAX;
+    float *xn = xmalloc((size_t)n * H * sizeof(float), "pred normed");
+    float *lg = xmalloc((size_t)n * E * sizeof(float), "pred logits");
+    for (int t = 0; t < n; t++) rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_ffn, H, c->eps);
+    matmul(lg, xn, l->router, n, H, E);
+    for (int t = 0; t < n; t++) {
+        float *sc = lg + (size_t)t * E;
+        for (int e = 0; e < E; e++) sc[e] = sigmoidf(sc[e]) + l->bias[e];
+        for (int j = 0; j < want; j++) {
+            int b = 0;
+            for (int e = 1; e < E; e++) if (sc[e] > sc[b]) b = e;
+            out[(size_t)t * PRED_MAX + j] = b; sc[b] = -INFINITY;
+        }
+    }
+    free(xn); free(lg);
+}
+
 /* One block of n tokens at m->pos. logits: NULL, or [n, V] (all rows) when
  * all_rows, else [V] for the last row. */
 static void forward(Model *m, const int *ids, int n, float *logits, int all_rows) {
@@ -960,22 +1098,20 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
     if (trace) fwrite(h, sizeof(float), (size_t)n * H, trace);
     for (int li = 0; li < c->n_layers; li++) {
         Layer *l = &m->L[li];
-        if (g_predict && c->moe[li]) {   /* the guess, from the residual this layer receives */
-            int E = c->n_experts, want = E < PRED_MAX ? E : PRED_MAX;
-            if (g_pred_rows < n) { free(g_pred); g_pred = xmalloc((size_t)n * PRED_MAX * sizeof(int), "pred"); g_pred_rows = n; }
-            float *lg = xmalloc((size_t)n * E * sizeof(float), "pred logits");
-            for (int t = 0; t < n; t++) rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_ffn, H, c->eps);
-            matmul(lg, xn, l->router, n, H, E);
-            for (int t = 0; t < n; t++) {
-                float *sc = lg + (size_t)t * E;
-                for (int e = 0; e < E; e++) sc[e] = sigmoidf(sc[e]) + l->bias[e];
-                for (int j = 0; j < want; j++) {
-                    int b = 0;
-                    for (int e = 1; e < E; e++) if (sc[e] > sc[b]) b = e;
-                    g_pred[(size_t)t * PRED_MAX + j] = b; sc[b] = -INFINITY;
-                }
+        if (g_predict && c->moe[li]) {   /* the guesses, from the residual this layer receives */
+            if (g_pred_rows < n) {
+                for (int k = 0; k < 2; k++) { free(g_pred[k]); g_pred[k] = xmalloc((size_t)n * PRED_MAX * sizeof(int), "pred"); }
+                free(g_pred_next); g_pred_next = xmalloc((size_t)n * PRED_MAX * sizeof(int), "pred");
+                g_pred_rows = n; g_pred_have1 = g_pred_have_next = 0;
             }
-            free(lg);
+            /* lag 1 for this layer was guessed one MoE layer ago */
+            int *sw = g_pred[1]; g_pred[1] = g_pred_next; g_pred_next = sw;
+            g_pred_have1 = g_pred_have_next;
+            predict_guess(m, li, h, n, g_pred[0]);
+            int nx = li + 1;
+            while (nx < c->n_layers && !c->moe[nx]) nx++;
+            g_pred_have_next = nx < c->n_layers;
+            if (g_pred_have_next) predict_guess(m, nx, h, n, g_pred_next);
         }
         for (int t = 0; t < n; t++) rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_attn, H, c->eps);
         attention(m, li, xn, n, m->pos, tmp);
@@ -1399,10 +1535,13 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[ergo] decode time: expert reads %.2fs, expert matmuls %.2fs, shared expert %.2fs, router %.2fs, "
                     "attention %.2fs, dense MLP %.2fs, head %.2fs, other %.2fs\n",
             dd, de, ds, dr, da, dn, dhd, decode_s - dd - de - ds - dr - da - dn - dhd);
-    if (g_predict && g_pred_n)
-        fprintf(stderr, "[ergo] predict: of %llu routed picks, %.1f%% were in the layer's top 8 guesses from the residual it "
-                        "received, %.1f%% in the top 16, %.1f%% in the top 24\n", (unsigned long long)g_pred_n,
-                100.0 * g_pred_hit[0] / g_pred_n, 100.0 * g_pred_hit[1] / g_pred_n, 100.0 * g_pred_hit[2] / g_pred_n);
+    for (int lag = 0; g_predict && lag < 2; lag++)
+        if (g_pred_n[lag])
+            fprintf(stderr, "[ergo] predict lag %d: of %llu routed picks, %.1f%% were in the top 8 guesses from the residual %s, "
+                            "%.1f%% in the top 16, %.1f%% in the top 24\n", lag, (unsigned long long)g_pred_n[lag],
+                    100.0 * g_pred_hit[lag][0] / g_pred_n[lag],
+                    lag ? "the previous MoE layer received" : "the layer received", 100.0 * g_pred_hit[lag][1] / g_pred_n[lag],
+                    100.0 * g_pred_hit[lag][2] / g_pred_n[lag]);
 #ifdef COLI_CUDA
     if (g_cud.on) cud_report("ergo");
 #endif
