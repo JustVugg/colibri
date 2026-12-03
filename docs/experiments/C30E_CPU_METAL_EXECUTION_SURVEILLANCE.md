@@ -1490,6 +1490,20 @@ finding requiring a change to the applicability classes or deferrals.
   assumption that a per-weight lock protects the engine. A separate optional
   safetensors fd-indexed mapping-cache reuse concern was identified in the
   Segment audit; its applicability to this target GGUF path is unestablished.
+- Synthetic expert fixture `c/tests/test_qwen36_expert_zc_fallback.c` maps two
+  IQ2 experts, deliberately conflicts with a prior registration, checks
+  transactional refusal and preservation of that prior registration, then
+  invokes engine `moe_gq_decode` for a mapped expert and compares its CPU
+  result with a copied-weight reference. A bounded rerun exited 0 and reported
+  max difference 0, reference maximum 487.549; the reason report showed two
+  attempts and one not-registered branch. Unmapping follows computation
+  sequentially. It does **not** establish concurrent unmap safety or target
+  GPU completion. Test SHA-256
+  `563e76616ca36898d33abab444098c3e1d190c9aff457586f6e883a99a8682d3`;
+  isolated binary
+  `571715f11edd7b215ceeea3c8064fc7461247326287ed3e47c8888452aef90f6`.
+  The binary's build was not source-manifested; a fresh independent review of
+  the fixture and a reproducible source-linked rebuild remain required.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
