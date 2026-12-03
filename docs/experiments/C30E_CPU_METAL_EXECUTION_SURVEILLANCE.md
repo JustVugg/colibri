@@ -886,6 +886,40 @@ mapping-destruction/partial-registration fixtures, slot lifecycle fixture,
 attn/layer/MoE controlled shutdown fixtures for the newly guarded operations,
 and the full numerical/model-state qualification. Not an E1 safety pass.
 
+#### Lifecycle checkpoint `L2` — CPU-fallback owner lease, mapping destruction, partial registration (2026-12-03)
+
+Closed the caller-side owner obligation in the coverage matrix (row 27):
+
+* Added `coli_metal_owner_hold` / `coli_metal_owner_release`: a caller-held lease
+  on one exact registration, sharing the GPU lease counter, so `unregister`
+  cannot drain or grant free permission while a caller spans a Metal attempt
+  and the CPU fallback on the same mapping. `resolve` now shares the same
+  `lease_range` acquisition path; no lease-less resolve was introduced.
+* Wired the owner hold into `qwen36.c:matmul_d` for registered GGUF weights:
+  acquired from `w->gq`/`w->gq_metal_len`, released on both the Metal-success
+  and CPU-fallback paths. Frozen `c/qwen36` was not rebuilt or overwritten.
+* Controlled results (`c/.c30e-build/iq2_owner_test`, 90 s timeout, exit 0):
+  **owner/mapping lifetime `ok`** — an owner hold blocked unregister after
+  retirement linearized while a new dispatch correctly failed closed; release
+  let unregister drain, after which the mapping was freed, reallocated and
+  re-registered with a working dispatch; **partial registration `ok`** — closed
+  admission refused both registration and owner hold, reinit restored both,
+  and re-registration after shutdown drain succeeded. All seven earlier
+  fixtures still pass (registration lifetime, 65/128 batch refusal, IQ2
+  shutdown/reinit, older GEMM shutdown, async handle abandon, backend-wide
+  admission).
+
+Provenance SHA-256: backend source `6d53849622f3cff085bb2f1f6661dac01d1d97f9720b60368645f2d07d77740c`,
+header `aadbd3f45295add8406de71f2376588a0af221a9807f773b430b0bd46e44b18c`,
+`qwen36.c` `689c6649642470d8bc27ce575fdb24749e8f1406f5612cea88968c5e194184c1`,
+test source `bc25375a939caf0d5b817684da5039a8242676c66d8800f734253244839aee45`,
+backend object `5b8681a1a2a5df325c79796d5b41be98d2e4814244666111c32ba0ce952e3402`,
+engine object `f777fb8c0bcb99d62e3cb20c4936fa860d5833ca14fca7bd2e9345754cffb605`,
+test binary `7c78be6603b542710feae882b8ac4004d94c2fc8ae814e9abc17b23e60c4cbee`.
+Frozen binaries unchanged. Still open: slot lifecycle fixture, controlled
+attn/layer/MoE shutdown fixtures for newly guarded operations, and the full
+numerical/model-state qualification. Not an E1 safety pass.
+
 ### Phase E2 — unified observer implementation and deterministic checks
 
 - Add trace interfaces behind a disabled-by-default build/runtime gate, bounded

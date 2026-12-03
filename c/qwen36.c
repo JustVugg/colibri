@@ -2647,7 +2647,13 @@ static void matmul_d(float *y, const float *x, QW *w, int S, int I, int O){
 #endif
     if (w->gq) {
 #ifdef COLI_METAL
+        /* Pin the registered mapping across both the Metal attempt and the CPU
+         * fallback: unregister must not drain or grant free permission while
+         * this owner lease is held. NULL when this weight is not registered. */
+        ColiMetalOwnerHold *hold = w->gq_metal_len
+            ? coli_metal_owner_hold(w->gq, w->gq_metal_len) : NULL;
         if (q36_iq2_xxs_metal_try(y,x,w->gq,w->gq_type,S,I,O,&w->iq2_metal)) {
+            coli_metal_owner_release(hold);
             if (w->gs != 1.f) for (int o=0;o<O;o++) y[o] *= w->gs;
             return;
         }
@@ -2656,6 +2662,9 @@ static void matmul_d(float *y, const float *x, QW *w, int S, int I, int O){
         if (gq_matmul(y, x, w->gq, w->gq_type, S, I, O)) {
             fprintf(stderr, "qwen36: GGUF matrix of type %s is not supported\n", gq_type_name(w->gq_type)); exit(1);
         }
+#ifdef COLI_METAL
+        coli_metal_owner_release(hold);   /* mapping spans Metal attempt + CPU fallback */
+#endif
         if (w->gs != 1.f) for (int64_t i = 0; i < (int64_t)S * O; i++) y[i] *= w->gs;
         return;
     }

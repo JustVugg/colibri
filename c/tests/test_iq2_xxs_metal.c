@@ -300,6 +300,59 @@ pthread_cond_destroy(&gpu.cv); pthread_mutex_destroy(&gpu.lock);
 pthread_cond_destroy(&shutdown_call.cv); pthread_mutex_destroy(&shutdown_call.lock);
 gq_act_free(&act); free(a); return ok?0:1;
 }
+static int run_owner_lifetime_regression(void) {
+const int I=256,O=8; const size_t page=16384;
+uint8_t *a=NULL; float x[256], out[8];
+if (posix_memalign((void **)&a,page,page)) return 1;
+fill_inputs(a,(size_t)O*66,I,O,x);
+gq_act act={0};
+if (gq_act_set(&act,x,1,I) || !coli_metal_register_checked(a,page)) { free(a); return 1; }
+lifetime_call unreg={0};
+pthread_mutex_init(&unreg.lock,NULL); pthread_cond_init(&unreg.cv,NULL); unreg.weights=a;
+pthread_t ut; int ok=1;
+ColiMetalOwnerHold *hold=coli_metal_owner_hold(a,page);
+ok &= hold!=NULL;
+ok &= !pthread_create(&ut,NULL,lifetime_unregister_thread,&unreg);
+ok &= call_started(&unreg) && coli_metal_test_wait_retired(5000);
+/* Retired: new leases fail, but unregister cannot drain while the owner holds. */
+ok &= !coli_metal_iq2_xxs_gemv(NULL,out,act.q,act.d,a,I,O);
+pthread_mutex_lock(&unreg.lock); ok &= !unreg.done; pthread_mutex_unlock(&unreg.lock);
+coli_metal_owner_release(hold);
+pthread_join(ut,NULL);
+ok &= unreg.done;
+/* Mapping destruction: after unregister, free + reallocate + re-register. */
+memset(a,0xAA,page); free(a);
+uint8_t *b=NULL;
+ok &= !posix_memalign((void **)&b,page,page);
+fill_inputs(b,(size_t)O*66,I,O,x);
+ok &= coli_metal_register_checked(b,page);
+ok &= coli_metal_iq2_xxs_gemv(NULL,out,act.q,act.d,b,I,O);
+coli_metal_unregister(b); free(b);
+printf("  %-28s %s\n","owner/mapping lifetime",ok?"ok":"MISMATCH");
+pthread_cond_destroy(&unreg.cv); pthread_mutex_destroy(&unreg.lock);
+gq_act_free(&act); return ok?0:1;
+}
+static int run_partial_registration_regression(void) {
+const size_t page=16384;
+uint8_t *a=NULL,*b=NULL;
+if (posix_memalign((void **)&a,page,page)||posix_memalign((void **)&b,page,page)) { free(a); free(b); return 1; }
+int ok=1;
+ok &= coli_metal_register_checked(a,page);
+coli_metal_shutdown();
+/* Closed admission refuses both a new registration and a new owner hold. */
+ok &= !coli_metal_register_checked(b,page);
+ok &= coli_metal_owner_hold(a,page)==NULL;
+ok &= coli_metal_init();
+/* The shutdown-drained mapping can be re-registered after reinit. */
+ok &= coli_metal_register_checked(a,page);
+ok &= coli_metal_register_checked(b,page);
+ColiMetalOwnerHold *hold=coli_metal_owner_hold(b,page);
+ok &= hold!=NULL;
+coli_metal_owner_release(hold);
+coli_metal_unregister(a); coli_metal_unregister(b);
+printf("  %-28s %s\n","partial registration",ok?"ok":"MISMATCH");
+free(a); free(b); return ok?0:1;
+}
 #endif
 static int run_shape(int I, int O) {
 const size_t row_bytes = (size_t)(I / 256) * 66;
@@ -656,6 +709,8 @@ failed |= run_shutdown_regression();
 failed |= run_old_gemm_shutdown_regression();
 failed |= run_async_handle_regression();
 failed |= run_backend_admission_regression();
+failed |= run_owner_lifetime_regression();
+failed |= run_partial_registration_regression();
 #endif
 coli_metal_shutdown();
 return failed ? 1 : 0;

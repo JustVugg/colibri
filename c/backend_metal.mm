@@ -1037,6 +1037,11 @@ struct SlabLease {
 };
 struct SlabLeaseBag { std::vector<SlabLease> leases; };
 static thread_local SlabLeaseBag *g_resolve_leases;
+// A caller-held owner lease pins one exact registration across a composite
+// operation (Metal attempt plus CPU fallback on the same mapping). It uses the
+// same lease counter as GPU work, so unregister cannot drain and hand free
+// permission to the owner until the caller releases it.
+struct ColiMetalOwnerHold { SlabLease lease; };
 
 // resolve() is only legal under a public dispatch scope.  It keeps the legacy
 // buffer/offset call sites compact while making every such resolve contribute a
@@ -1442,24 +1447,30 @@ extern "C" void coli_metal_unregister(void *base) {
     r->drained.notify_all();
   }
 }
+// Acquire one lease on the exact active registration containing [p,p+span).
+// Shared by GPU resolve and caller owner holds so both count against the same
+// unregister drain. Subtraction checks avoid host/GPU address overflow.
+static SlabLease lease_range(const void *p, size_t span) {
+  SlabLease lease;
+  if (!p || !span) return lease;
+  const uintptr_t u=(uintptr_t)p;
+  std::lock_guard<std::mutex> lk(g_slab_mtx);
+  if (g_registry_closed) return lease;
+  for (auto &s : g_slabs) {
+    const auto &r=s.reg; const uintptr_t b=(uintptr_t)r->base;
+    if (r->len<=UINTPTR_MAX-b && u>=b && u-b<=r->len && span<=r->len-(u-b)) {
+      std::lock_guard<std::mutex> owner(r->mtx);
+      if (r->state!=SlabState::Active || !r->buf) return lease;
+      ++r->leases; lease.reg=r; lease.buffer=r->buf; lease.base=b; break;
+    }
+  }
+  return lease;
+}
 // Resolve a complete host range inside a registered slab to (buffer, gpuAddress).
-// Subtraction-based bounds checks avoid overflowing either host or GPU addresses.
 static id<MTLBuffer> resolve(const void *p, size_t span, uint64_t *addr) {
   if (!p || !span || !addr || !g_resolve_leases) return nil;
   const uintptr_t u=(uintptr_t)p;
-  SlabLease lease;
-  {
-    std::lock_guard<std::mutex> lk(g_slab_mtx);
-    if (g_registry_closed) return nil;
-    for (auto &s : g_slabs) {
-      const auto &r=s.reg; const uintptr_t b=(uintptr_t)r->base;
-      if (r->len<=UINTPTR_MAX-b && u>=b && u-b<=r->len && span<=r->len-(u-b)) {
-        std::lock_guard<std::mutex> owner(r->mtx);
-        if (r->state!=SlabState::Active || !r->buf) return nil;
-        ++r->leases; lease.reg=r; lease.buffer=r->buf; lease.base=b; break;
-      }
-    }
-  }
+  SlabLease lease = lease_range(p, span);
   if (!lease.buffer) return nil;
   const uint64_t gpu_base=(uint64_t)[lease.buffer gpuAddress], offset=(uint64_t)(u-lease.base);
   const uint64_t buffer_len=(uint64_t)[lease.buffer length];
@@ -1471,6 +1482,17 @@ static id<MTLBuffer> resolve(const void *p, size_t span, uint64_t *addr) {
   g_resolve_leases->leases.push_back(std::move(lease));
   return buffer;
 }
+// Caller-facing owner lease. Returns NULL when the range is unresolved or
+// admission is closed; the caller must release exactly once with
+// coli_metal_owner_release. The mapping may not be freed before release.
+extern "C" ColiMetalOwnerHold *coli_metal_owner_hold(void *base, size_t len) {
+  SlabLease l = lease_range(base, len);
+  if (!l.reg) return nullptr;
+  ColiMetalOwnerHold *h = new ColiMetalOwnerHold();
+  h->lease = std::move(l);
+  return h;
+}
+extern "C" void coli_metal_owner_release(ColiMetalOwnerHold *h) { delete h; }
 
 // Keep-alive spinner (COLI_METAL_SPIN=1): keeps trivial GPU work in flight so the GPU
 // doesn't ramp its clock down between the engine's short per-layer bursts. Experiment to

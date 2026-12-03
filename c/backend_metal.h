@@ -19,6 +19,10 @@ extern "C" {
 
 /* Opaque, persistent GPU handle for one resident quantized tensor. */
 typedef struct ColiMetalTensor ColiMetalTensor;
+/* Opaque caller-held owner lease on a registered host mapping. Acquire with
+ * coli_metal_owner_hold, release exactly once with coli_metal_owner_release.
+ * While held, unregister cannot drain, so the mapping may not be freed. */
+typedef struct ColiMetalOwnerHold ColiMetalOwnerHold;
 
 /* Returns 1 if a Metal device is available and pipelines compiled, else 0. */
 int  coli_metal_init(void);
@@ -124,6 +128,8 @@ int coli_metal_iq2_xxs_multi(const int8_t *xq, const float *dx, int batch,
  * no device is initialised. */
 size_t coli_metal_max_buffer_length(void);
 int    coli_metal_register_checked(void *base, size_t len);
+ColiMetalOwnerHold *coli_metal_owner_hold(void *base, size_t len);
+void coli_metal_owner_release(ColiMetalOwnerHold *hold);
 
 /* Focused C30e lifetime harness hooks. They pause exactly one registered-memory
  * dispatch after resolve/acquire and before commit; production callers never
