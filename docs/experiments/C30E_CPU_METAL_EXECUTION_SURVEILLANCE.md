@@ -1667,6 +1667,26 @@ partial GPU work with final CPU fallback, and its accumulator-only test misses
 actual call sites. Do not treat it as phase-aware execution accounting. Preserve
 the C30d contract and use separate E1 evidence with explicit units and final
 outcomes; the accounting change is under revision.
+The challenged partial change was subsequently removed; `qwen36.c`, its
+Makefile and the phase2 fixture are restored to the checkpoint's legacy
+counter signature and behavior. The existing phase2 stats fixture rebuilt
+in isolation and passed. No complete E1 accounting exists yet.
+The separate header `c/c30e_e1_iq2_accounting.h` and its synthetic unit test
+are preliminary accounting groundwork only; they are not wired into the
+engine, cannot establish registration or dispatch, and have no target runtime
+evidence. An isolated strict-warning ASan/UBSan build and run passed. Fresh
+independent review of the state model and its unit semantics is pending before
+any integration or qualification claim.
+The first independent review required explicit output-row-dot-product units
+(`matrices × activation rows × output rows`), overflow checks, operation
+boundaries matching whole-pair fallback, mixed-format separation and explicit
+unknown failure. The groundwork now includes checked geometry conversion,
+64/65/128-row and first-GEMV-success/second-failure abstract cases and an
+unknown-failure reason. The strict-warning ASan/UBSan test passes again. It
+still relies on caller-owned synchronization and truthful completion reporting,
+has no runtime call sites or transitive provenance, and cannot establish
+registration, phase attribution, CPU completion or GPU dispatch. The revision
+is awaiting independent review.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
