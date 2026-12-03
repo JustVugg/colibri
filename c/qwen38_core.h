@@ -1514,7 +1514,7 @@ static Q38Weight q38_load_weight(Model *m,const char *name,int rows,int cols) {
         q38_weight_reserve(&weight,Q38_WEIGHT_F32,rows,cols);
         st_read_f32(&m->S,name,(float*)weight.data,1);
     }
-    m->resident_weight_bytes+=q38_weight_bytes(&weight);
+    __atomic_fetch_add(&m->resident_weight_bytes, q38_weight_bytes(&weight), __ATOMIC_RELAXED);
     weight.src=tensor->name;
 #ifdef COLI_VULKAN
     weight.vk_res=1;   /* resident for the life of the model: its rows may live on the device */
@@ -1843,6 +1843,7 @@ static void model_init_range(Model *m,const char *snap,int cap,int bits,
     m->expert_scales=(Q38ExpertScaleCache*)calloc((size_t)c->layers+1,
                                                   sizeof(*m->expert_scales));
     if(!m->L||!m->cache||!m->expert_scales){fprintf(stderr,"OOM model metadata\n");exit(1);}
+    #pragma omp parallel for schedule(dynamic, 1) if(!g_q38_gguf)
     for(int i=layer_begin;i<layer_end;i++) q38_load_layer(m,i,cap);
     if(c->ple_layer>=layer_begin&&c->ple_layer<layer_end) q38_load_ple(m,&m->L[c->ple_layer]);
     /* La torre solo quando il motore possiede la sequenza intera: uno shard che
@@ -4334,6 +4335,51 @@ static void q38_trunk_quantize(const Q38Weight *w,int8_t **qp,float **scp) {
     int O=w->rows,I=w->cols;
     int8_t *q=(int8_t*)malloc((size_t)O*I); float *sc=(float*)malloc((size_t)O*sizeof(float));
     if(!q||!sc){fprintf(stderr,"OOM trunk quantization\n");exit(1);}
+#if defined(__AVX2__)
+    if(w->kind==Q38_WEIGHT_BF16){
+        const uint16_t *bf=(const uint16_t*)w->data;
+        #pragma omp parallel for schedule(static)
+        for(int r=0;r<O;r++){
+            const uint16_t *srow=bf+(size_t)r*I;
+            int8_t *dst=q+(size_t)r*I;
+            const __m256 abs_mask=_mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+            __m256 vmx=_mm256_setzero_ps();
+            int k=0;
+            for(;k+16<=I;k+=16){
+                __m256 v0=_mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(srow+k))),16));
+                __m256 v1=_mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(srow+k+8))),16));
+                vmx=_mm256_max_ps(vmx,_mm256_max_ps(_mm256_and_ps(v0,abs_mask),_mm256_and_ps(v1,abs_mask)));
+            }
+            __m128 hi=_mm256_extractf128_ps(vmx,1), lo=_mm256_castps256_ps128(vmx);
+            __m128 m4=_mm_max_ps(lo,hi);
+            m4=_mm_max_ps(m4,_mm_movehl_ps(m4,m4));
+            m4=_mm_max_ss(m4,_mm_shuffle_ps(m4,m4,1));
+            float mx=_mm_cvtss_f32(m4);
+            for(;k<I;k++){ float a=fabsf(bf16_to_f32(srow[k])); if(a>mx)mx=a; }
+            float s=mx>0.f?mx/127.f:1.f, inv=1.f/s; sc[r]=s;
+            const __m256 vinv=_mm256_set1_ps(inv);
+            const __m256i vmin=_mm256_set1_epi32(-127), vmax=_mm256_set1_epi32(127);
+            k=0;
+            for(;k+32<=I;k+=32){
+                __m256 f0=_mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(srow+k))),16));
+                __m256 f1=_mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(srow+k+8))),16));
+                __m256 f2=_mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(srow+k+16))),16));
+                __m256 f3=_mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(srow+k+24))),16));
+                __m256i q0=_mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(f0,vinv)),vmin),vmax);
+                __m256i q1=_mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(f1,vinv)),vmin),vmax);
+                __m256i q2=_mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(f2,vinv)),vmin),vmax);
+                __m256i q3=_mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(f3,vinv)),vmin),vmax);
+                __m256i p16_lo=_mm256_permute4x64_epi64(_mm256_packs_epi32(q0,q1),0xD8);
+                __m256i p16_hi=_mm256_permute4x64_epi64(_mm256_packs_epi32(q2,q3),0xD8);
+                __m256i p8=_mm256_permute4x64_epi64(_mm256_packs_epi16(p16_lo,p16_hi),0xD8);
+                _mm256_storeu_si256((__m256i*)(dst+k),p8);
+            }
+            for(;k<I;k++){int v=(int)lrintf(bf16_to_f32(srow[k])*inv); if(v>127)v=127; if(v<-127)v=-127; dst[k]=(int8_t)v;}
+        }
+        *qp=q; *scp=sc;
+        return;
+    }
+#endif
     #pragma omp parallel for schedule(static)
     for(int r=0;r<O;r++){
         float row[8192]; float *src=row; float *heap=NULL;
