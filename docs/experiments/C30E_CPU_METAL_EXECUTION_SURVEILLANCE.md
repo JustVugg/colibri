@@ -1504,6 +1504,26 @@ finding requiring a change to the applicability classes or deferrals.
   `571715f11edd7b215ceeea3c8064fc7461247326287ed3e47c8888452aef90f6`.
   The binary's build was not source-manifested; a fresh independent review of
   the fixture and a reproducible source-linked rebuild remain required.
+- Independent review corrected the previous description: its synthetic IQ2
+  down matrix could itself attempt Metal despite gate/up refusal, and its
+  copied-weight oracle shares engine quantization and kernels. The revised
+  fixture uses target-representative IQ3_XXS down, checks that the gate range
+  can be registered before the conflicting registration attempt, checks both
+  unpublished ranges, asserts gate/up fallback counter deltas, and requires
+  byte-identical mapped-versus-copied results with nontrivial signal. This is
+  an offset/composition comparison, not an independent quantization oracle;
+  nor does it pinpoint the exact staging failure. With a clean child environment,
+  `OMP_NUM_THREADS=1`, it exited 0 under a 30-second watchdog: max difference
+  0, max reference 1074.13. It still unmaps sequentially.
+  Rebuilt with clang `-O2 -DCOLI_METAL` and a separately compiled clang++
+  `-std=c++17 -O2 -DCOLI_METAL` backend, libomp and Metal/Foundation/
+  Accelerate/MetalKit. SHA-256: test
+  `098db14a2264f8d0a21877c79d614378ec8d5bc206f45536be73f422c0b691bf`,
+  engine `a244f3d07aaa6f0c9d706e835721eb441438daf83b8c2e89f1780c539aada4a4`,
+  backend `c0612be8f5aee994af8c05bc90c0bdf1f648e8abaa0cdff38519dc9491ab5cb7`,
+  backend object `274d5dd8381a92c758905ea010accb4523062d14dd980d6aaccad7c83c4446a3`,
+  binary `66fd7a818eafcb02f878cec7f90f4f46b9c0b75e7cbdc760abd2d30e3a134374`.
+  Revised fixture requires independent review. Ownership gate remains open.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
