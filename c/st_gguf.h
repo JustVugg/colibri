@@ -458,6 +458,54 @@ static const st_gg_name st_gg_q3vl_layer[] = {
     {"ffn_down.weight", "mlp.down_proj.weight"},
     {NULL, NULL}};
 
+/* Tencent Hy4-Flash (hy_v4_flash): iHC + hybrid Gated-MLA/DSA + SWA + Engram + LatentMoE.
+ * Both sparse and sliding-window layers share the same MLA latent geometry (split k_b and v_b);
+ * optional NextN/MTP blocks past num_hidden_layers keep their tensors cleanly mapped. */
+static const st_gg_name st_gg_hy4_glob[] = {
+    {"token_embd.weight", "model.embed_tokens.weight"}, {"output_norm.weight", "model.norm.weight"},
+    {"output.weight", "lm_head.weight"},
+    {"output_hc_fn.weight", "model.hc_head_fn"}, {"output_hc_base.weight", "model.hc_head_base"},
+    {"output_hc_scale.weight", "model.hc_head_scale"},
+    {"per_layer_token_embd.weight", "engram.embed.weight"},
+    {NULL, NULL}};
+static const st_gg_name st_gg_hy4_layer[] = {
+    {"attn_norm.weight", "input_layernorm.weight"}, {"attn_post_norm.weight", "post_proj_norm.weight"},
+    {"ffn_norm.weight", "post_attention_layernorm.weight"}, {"ffn_post_norm.weight", "post_fc2_norm.weight"},
+    {"hc_attn_fn.weight", "hc_attn_fn"}, {"hc_attn_base.weight", "hc_attn_base"}, {"hc_attn_scale.weight", "hc_attn_scale"},
+    {"hc_ffn_fn.weight", "hc_ffn_fn"}, {"hc_ffn_base.weight", "hc_ffn_base"}, {"hc_ffn_scale.weight", "hc_ffn_scale"},
+    {"attn_sinks.weight", "self_attn.learnable_sink_param"},
+    {"attn_q_a.weight", "self_attn.q_a_proj.weight"}, {"attn_q_a_norm.weight", "self_attn.q_a_layernorm.weight"},
+    {"attn_q_b.weight", "self_attn.q_b_proj.weight"},
+    {"attn_kv_a_mqa.weight", "self_attn.kv_a_proj_with_mqa.weight"}, {"attn_kv_a_norm.weight", "self_attn.kv_a_layernorm.weight"},
+    {"attn_k_b.weight", "self_attn.k_b_proj.weight"}, {"attn_v_b.weight", "self_attn.v_b_proj.weight"},
+    {"attn_output.weight", "self_attn.o_proj.weight"}, {"attn_gate.weight", "self_attn.linear_gate.weight"},
+    {"indexer.attn_k.weight", "self_attn.compressed_indexer.token_key_projection.weight"},
+    {"indexer.k_norm.weight", "self_attn.compressed_indexer.token_key_norm.weight"},
+    {"indexer_compressor_kv.weight", "self_attn.compressed_indexer.key_value_projection.weight"},
+    {"indexer_compressor_value.weight", "self_attn.compressed_indexer.key_value_projection.weight"},
+    {"indexer_compressor_gate.weight", "self_attn.compressed_indexer.key_gate_projection.weight"},
+    {"indexer_compressor_ape.weight", "self_attn.compressed_indexer.intra_group_ape"},
+    {"indexer_compressor_norm.weight", "self_attn.compressed_indexer.key_norm.weight"},
+    {"indexer.attn_q_b.weight", "self_attn.compressed_indexer.query_projection.weight"},
+    {"indexer.proj.weight", "self_attn.compressed_indexer.head_weight_projection.weight"},
+    {"engram_kv.weight", "engram.kv.weight"}, {"engram_kv_b.weight", "engram.kv_b.weight"},
+    {"engram_gate.weight", "engram.gate.weight"}, {"engram_lookup_norm.weight", "engram.lookup_norm.weight"},
+    {"engram_pre_gamma.weight", "engram.pre_gamma.weight"}, {"engram_hc_scale.weight", "engram.hc_scale.weight"},
+    {"ffn_gate.weight", "mlp.gate_proj.weight"}, {"ffn_up.weight", "mlp.up_proj.weight"},
+    {"ffn_down.weight", "mlp.down_proj.weight"},
+    {"ffn_gate_inp.weight", "mlp.gate.weight"}, {"exp_probs_b.bias", "mlp.gate.e_score_correction_bias"},
+    {"ffn_routed_down.weight", "mlp.routed_expert_down_proj.weight"},
+    {"ffn_routed_up.weight", "mlp.routed_expert_up_proj.weight"},
+    {"ffn_gate_shexp.weight", "mlp.shared_experts.gate_proj.weight"},
+    {"ffn_up_shexp.weight", "mlp.shared_experts.up_proj.weight"},
+    {"ffn_down_shexp.weight", "mlp.shared_experts.down_proj.weight"},
+    {"ffn_gate_exps.weight", "mlp.experts.%d.gate_proj.weight"},
+    {"ffn_up_exps.weight", "mlp.experts.%d.up_proj.weight"},
+    {"ffn_down_exps.weight", "mlp.experts.%d.down_proj.weight"},
+    {"nextn.eh_proj.weight", "eh_proj.weight"}, {"nextn.enorm.weight", "enorm.weight"},
+    {"nextn.hnorm.weight", "hnorm.weight"}, {"nextn.shared_head_norm.weight", "shared_head.norm.weight"},
+    {NULL, NULL}};
+
 static const st_gg_map st_gguf_maps[] = {
     {"olmoe", "model.layers.%d.", st_gg_olmoe_glob, st_gg_olmoe_layer, NULL, NULL},
     {"mimo2", "model.layers.%d.", st_gg_mimo_glob, st_gg_mimo_layer, NULL, NULL},
@@ -466,6 +514,7 @@ static const st_gg_map st_gguf_maps[] = {
     {"glm5-next", "model.language_model.layers.%d.", st_gg_g5n_glob, st_gg_g5n_layer, NULL, NULL},
     {"deepseek4", "layers.%d.", st_gg_dsv4_glob, st_gg_dsv4_layer, NULL, NULL},
     {"deepseek41", "layers.%d.", st_gg_dsv41_glob, st_gg_dsv41_layer, NULL, NULL},
+    {"hy_v4_flash", "model.layers.%d.", st_gg_hy4_glob, st_gg_hy4_layer, NULL, NULL},
     {"dflash", "mtp.%d.", st_gg_dflash_glob, st_gg_dsv41_layer, NULL, NULL},
     {"kimi-k3", "model.layers.%d.", st_gg_k3_glob, st_gg_k3_layer, NULL, NULL},
     {"inkling", "model.layers.%d.", st_gg_ink_glob, st_gg_ink_layer, NULL, NULL},

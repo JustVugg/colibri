@@ -918,6 +918,35 @@ def _dsv4_geometry(config, context, _model_dir):
     return PlannerGeometry(state, fixed, workspace, experts)
 
 
+def _hy4_flash_geometry(config, context, _model_dir):
+    """Tencent Hy4-Flash: shared MLA latent KV cache (ring for SWA, full for sparse)
+    plus optional compressed DSA indexer caches. Engram tables stream from disk."""
+    section = config.get("text_config", config)
+    layers = _required_int(section, "num_hidden_layers", "hy4_flash")
+    experts = _required_int(section, "n_routed_experts", "hy4_flash")
+    hidden = _required_int(section, "hidden_size", "hy4_flash")
+    kv_lora = _required_int(section, "kv_lora_rank", "hy4_flash")
+    qk_rope = _required_int(section, "qk_rope_head_dim", "hy4_flash")
+    hc_mult = int(section.get("hc_mult", 4))
+    window = int(section.get("sliding_window", 512))
+    swa_pat = section.get("swa_pattern")
+    if isinstance(swa_pat, list) and len(swa_pat) >= layers:
+        n_swa = sum(1 for v in swa_pat[:layers] if v)
+    else:
+        lt = section.get("layer_types") or []
+        n_swa = sum(1 for v in lt[:layers] if v == "sliding_attention")
+    n_sparse = layers - n_swa
+    kv_stride = kv_lora + qk_rope
+    fixed = n_swa * min(window, context) * kv_stride * 4
+    state = n_sparse * context * kv_stride * 4
+    if section.get("use_compressed_indexer") and int(section.get("index_topk", 0)) > 0:
+        idx_dim = int(section.get("index_head_dim", 128))
+        kpool = max(1, int(section.get("compressed_indexer_compress_ratio", 4)))
+        state += n_sparse * (context * 2 * idx_dim + ((context + kpool - 1) // kpool) * idx_dim) * 4
+    workspace = (hc_mult * hidden * 2 + hidden * 4) * 4
+    return PlannerGeometry(state, fixed, workspace, experts)
+
+
 def _dsv41_geometry(config, context, _model_dir):
     """DeepSeek V4.1 Flash: window ring, compressed KV and index keys, engram rows.
 
@@ -1766,6 +1795,32 @@ FAMILIES = (
         # GLM's prompt template. The engine speaks the SERVE protocol and nothing
         # else, so a one-shot has nowhere to go but the gateway -- which is what
         # coli chat, coli serve and coli web already use.
+        has_cli_adapter=False,
+    ),
+    FamilyDescriptor(
+        id="hy4_flash",
+        model_types=("hy_v4_flash",),
+        display_name="Hy4-Flash",
+        display_scale="220B",
+        reference_experts=512,
+        engine_artifact="hy4_flash",
+        engine_aliases=(),
+        engine_group="hy4_flash",
+        internal_arch="hy4_flash",
+        build_target="hy4_flash",
+        process_names=("hy4_flash",),
+        default_model_id="hy4-flash-colibri",
+        cli_adapter="hy4_flash",
+        gateway_adapter="hy4_flash",
+        planner_id="hy4_flash",
+        planner_geometry=_hy4_flash_geometry,
+        planner_unsupported_reason="",
+        supports_accelerator=False,
+        expert_inventory=_individual_expert_inventory(_GLM_EXPERT),
+        config_section="text_config",
+        limits=FamilyLimits(4096, 1048576, 1024, 16384, 16, 8, "CTX"),
+        capabilities=FamilyCapabilities(False, False, False, True),
+        has_gateway_adapter=True,
         has_cli_adapter=False,
     ),
     FamilyDescriptor(
