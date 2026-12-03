@@ -1595,7 +1595,7 @@ cuda-inkc-check: backend_cuda.o cuda_chain.o
 # built for it (CUDA=1, or CUDA_DLL=1 with coli_cuda.dll beside it) and numpy.
 cuda-ink2-mux-check: inkling$(EXE)
 	$(PYTHON) tests/ink2_tiny_np.py tests/ink2_tiny_np
-	$(PYTHON) tests/test_ink2_cuda_mux.py ./inkling$(EXE) tests/ink2_tiny_np
+	$(PYTHON) tests/ink2_cuda_mux_harness.py ./inkling$(EXE) tests/ink2_tiny_np
 
 # DFlash2's drafter's convolution on the CUDA chain (cuda_dflash.cuh) against the CPU's arithmetic.
 cuda-dflash-check: backend_cuda.o cuda_chain.o

@@ -8808,10 +8808,12 @@ class APIServer(ThreadingHTTPServer):
         peer = client_address[0] if client_address else "?"
         with self._conn_lock:
             mine = self._conn_by_ip.get(peer, 0)
-            if self._conn_live >= self.max_connections:
-                reason = "server cap %d" % self.max_connections
-            elif mine >= self.max_connections_per_ip:
-                reason = "per-address cap %d" % self.max_connections_per_ip
+            max_conn = getattr(self, "max_connections", self.MAX_CONNECTIONS)
+            max_per_ip = getattr(self, "max_connections_per_ip", self.MAX_CONNECTIONS_PER_IP)
+            if self._conn_live >= max_conn:
+                reason = "server cap %d" % max_conn
+            elif mine >= max_per_ip:
+                reason = "per-address cap %d" % max_per_ip
             else:
                 reason = None
                 self._conn_live += 1
