@@ -10889,12 +10889,14 @@ class APIHandler(BaseHTTPRequestHandler):
         # here that is the family's default, as for a request with no `thinking`.
         model_decides = kind in (None, "adaptive")
         enable_thinking = kind == "enabled"
-        if not enable_thinking and model_decides:
-            if chat_flavor() in ("qwen38", "lfm3") or ARCH == "mimo":
-                enable_thinking = True
-            elif os.environ.get("COLI_THINK", "0") == "1":
-                enable_thinking = True
-        if ARCH == "olmoe" or chat_flavor() == "qwen3_coder":
+        default_effort = "high"
+        if model_decides:
+            # the same default as /v1/chat/completions: GLM-5.3 and Muse Spark think at
+            # their maximum unless told, as Qwen3.8 does
+            effort = default_reasoning_effort()
+            if effort is not None:
+                enable_thinking, default_effort = True, effort
+        if not template_thinks():
             enable_thinking = False   # #984: OLMoE has no thinking mode (see the OpenAI path)
         # Reuse the OpenAI path's own validation by handing it an equivalent body.
         translated = {"messages": messages, "max_tokens": body.get("max_tokens"),
@@ -10906,7 +10908,6 @@ class APIHandler(BaseHTTPRequestHandler):
             translated["tool_choice"] = tool_choice
         if tool_choice == "none":
             tools = None
-        default_effort = "xhigh" if chat_flavor() == "qwen38" and model_decides else "high"
         add_generation_prompt = resolve_generation_prompt(messages, body)
         prompt = render_chat_for_arch(messages, enable_thinking,
                                       default_effort if enable_thinking else None,
