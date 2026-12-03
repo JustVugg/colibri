@@ -1765,6 +1765,90 @@ qualification pass. The real target dispatch evidence is preserved, but no
 manifest can currently be marked ready because CPU-vs-Metal greedy equality,
 target KV/DeltaNet snapshot/rollback and independent review remain unresolved.
 
+#### Session close checkpoint (`86997a92` continuation; 2026-12-03)
+
+**Applicability correction.** The 6144-D fused RMS discrepancy remains an
+unmodified general-Metal/GLM diagnostic. The accepted Qwen3.6 applicability
+decision in `e32dc7d4` explicitly defers this structurally incompatible path;
+its failing suite status must not be reported as a Qwen target failure or used
+to block target-specific E1. Preserve the fixture and its failure unchanged.
+The general Metal test command still returned nonzero, although its IQ2 GEMV
+numerics and listed lifecycle rows reported `ok`.
+
+**Verified target smoke and provenance.** The isolated candidate was built to
+`/tmp/qwen36-c30e-05d23ea4`; its SHA-256 is
+`833b8897cd46d0831677e90283c8510502b3c8fc1abc1f1a042c40580de66c46`.
+The source `c/qwen36.c` used by that build hashes to
+`8d9a7ad5051c499fff5c7e3eefca3b6aae35c5b763d70a542893466641d05817`.
+The target GGUF hash remains
+`627e2b05f83088448e27861ec392d56efc2b178783cae5adfa4ad2d988441203`;
+its engine config hash is
+`264950fd24740fe57bf451737bf31bf423210a9d8d9949718b2289ecc3016096`.
+The 8-token prompt file hash is
+`e524a3e93d601f929dbb2024705646e9f847820d832a89418f5245da6c6568af`.
+With Metal and zero-copy registration requested, 78 target gate/up ranges
+registered (5,399,347,200 bytes); the E1 report showed `registration_state=1`,
+78 intervals, zero registration failures and zero invalid operations. The
+greedy Metal run recorded 16,293,888 decode GPU units and 4,088,832 verify GPU
+units, plus CPU outcomes in verify/other; a separate CPU-only run recorded
+CPU work and no registrations. The logs are outside the repository at
+`/tmp/c30e-e1-evidence/qwen36-metal-greedy.log` and
+`/tmp/c30e-e1-evidence/qwen36-cpu-greedy.log`, with SHA-256 values
+`445e4943ccdd8995c9847a46302a2328840e29e8b66c7a82d8b9d0c6c3e76943` and
+`cc4b0156eb7350bb404890e3efbab5a61817bb9ad2c9aff212effdad0333cf77`.
+The arms used the same target, prompt, candidate and greedy setting, but
+produced different continuations (`Mike/mike1965` versus `James/james1965`).
+Therefore these runs prove positive target dispatch/registration only; they
+fail to establish CPU/Metal numerical parity or model-state equivalence.
+
+**Accounting limitation found on source review.** C30d's legacy counters and
+output remain unchanged. The E1 ledger has checked units, phase buckets,
+registration linkage, batched-chunk aggregation and a synthetic partial-GPU
+test that separates discarded GPU work from whole-operation CPU recomputation.
+However, current runtime helpers record CPU fallback outcomes at the point the
+Metal attempt declines/returns failure, before the caller executes the CPU
+recomputation. Thus the current `CPU` totals are fallback-intent/accounting
+events, not proof that CPU completion succeeded. The real target smoke showed
+no discarded partial-GPU work; the injected two-GEMV failure and batched
+mid-chunk failure have not been driven through actual runtime call sites.
+Phase attribution is tied to the engine's phase variable, but separate
+prefill-phase positive dispatch has not been demonstrated (the current target
+run reported decode, verify and other). Do not use this ledger alone as
+complete final-outcome or per-phase qualification evidence.
+
+**Preflight trust limitation.** The v2 preflight checks hashes and required
+fields, but the manifest's `passed` fields and evidence references are supplied
+by its author. There is no signature, trusted producer, independent-verifier
+identity or runtime binding that authenticates those claims. It remains a
+fail-closed input validator/scaffold, not a genuinely qualification-ready
+preflight. The seven Python tests only establish rejection behavior for
+incomplete/unverifiable inputs.
+
+**Preservation and status.** Frozen binaries were not modified:
+`c/qwen36` SHA-256 `be461e0dd59d530870e62095a35e6560e9aa71b982adc9a6e05bacd024792b91`,
+`c/qwen36.c30d` SHA-256
+`f98b16a1c8cf10e67991c728f4cfab4e4942cf63947f53f00dabb129e8903c26`.
+The qualified C30d baseline and existing service configuration remain
+preserved. The target smoke exited and the Ollama process remained running
+with no loaded model; no service interruption was performed. E1 is **not
+qualified**. Open gates are final CPU-fallback completion accounting,
+runtime-path partial completion/discarded-work exercise, prefill attribution,
+CPU/Metal target numerical parity, target KV and DeltaNet snapshot/rollback,
+speculative rollback, authenticated/source-linked qualification evidence and
+fresh independent review. No E2 or C31 work is authorized or begun.
+
+**Precise resume point.** Start from the next committed checkpoint after
+`86997a92`. First correct and test the E1 runtime accounting boundary so a
+record is finalized only after successful CPU recomputation (or a surfaced
+CPU failure), and prove partial GPU completion/discard/recompute through the
+actual target call path without changing C30d semantics. Then resolve the
+preflight trust/provenance boundary. Do not repeat target experiments until
+those changes are reviewed and the supervised run procedure is approved; the
+next target run must capture prefill as well as decode/verify and compare
+identical deterministic state, including KV/DeltaNet and speculative rollback.
+The GLM fixture remains preserved and out of the Qwen E1 gate unless new
+contradictory applicability evidence appears.
+
 ### Phase E2 — unified observer implementation and deterministic checks
 
 - Add trace interfaces behind a disabled-by-default build/runtime gate, bounded
