@@ -16,6 +16,23 @@ policy, server restart, model download, or service modification. C31 is
 architectural **development only after** the C30e evidence is reviewed and
 approved.
 
+**Deferred capability: standalone GPU KV write and clear.** Both public calls
+must return unavailable without touching host state or submitting work. The
+former encoders had invalid shader bindings, destination-range errors and
+missing host write-back (row 22). Keep the CPU paths. This exception covers
+only the two standalone entry points; E1 still requires KV/DeltaNet state and
+rollback correctness. Zero GPU calls are expected and say nothing about Qwen
+workload relevance.
+
+**Research sequence:** E1 safety and correctness → independent review and
+approval → E2–E3 unified CCTV installation and qualification → E4 first formal
+controlled footage and KV relevance assessment → E4.5 repair, independent
+qualification and paired replay **if relevant** → E5 real-agent footage,
+analysis and C31 recommendations → E6 record continuing deferral **if relevance
+was not established**. Later phases remain subject to their authorization gates.
+E1 fixtures, development captures and E3 smoke are diagnostic footage, not
+formal comparative research evidence.
+
 **Purpose.** Build a privacy-preserving, opt-in "CCTV" observer that reconstructs
 what the CPU and Metal GPU actually did for a request. It must answer whether an
 apparently spare worker/GPU interval is ready, blocked, resource-constrained, or
@@ -858,7 +875,7 @@ Rows marked `partial` are implemented but not yet independently qualified.
 | 19 | `matmul_affine_slot` | slot buffer (refill-safe) | slot mapping through dispatch | guarded | sync + host consume | admission fixture (L3); slot lifecycle (L3) | done |
 | 20 | `rmsnorm` / `add` / `silu_mul(_clamped)` | none (managed copies) | caller host arrays copied before return | guarded | sync + host consume | backend-wide admission fixture (L1,L3) | done |
 | 21 | `rtop8` | none (host arrays) | caller host arrays | guarded | sync + host consume | backend-wide admission fixture (L1,L3) | done |
-| 22 | `kv_write` / `kv_clear` | `wrap()` may borrow or copy | destination range must cover the addressed rows; copied output must reach host | guarded | sync required | L3 only tests closed admission. Open-device dispatch has invalid buffer bindings (below). | blocked |
+| 22 | `kv_write` / `kv_clear` | none | no host memory accessed | unconditional refusal, independent of lifecycle | sync return 0; no submit | `test_standalone_kv_refusal`: check return and all source/cache bytes on an open and closed backend | disabled; GPU repair deferred |
 | 23 | `kda_state` / `kda_conv_silu` / `kda_l2_norm` / `kda_fused_token` | wrap cache for persistent state | persistent state buffers | guarded | sync + host consume | backend-wide admission fixture (L3) | done |
 | 24 | `train_tmul` / `train_lora_fwd` / `train_lora_bwd` | none (managed copies) | caller arrays copied before return | guarded | sync + host consume | backend-wide admission fixture (L3) | done |
 | 25 | `spin_start` / `spin_stop` | own queue/buffer | own detached thread | bounded join in shutdown | async keep-alive | spin stop/shutdown fixture (L4) | done |
@@ -882,18 +899,22 @@ marked `done` only when its test passes and its evidence is recorded below.
 every `open`/`partial` row is closed and the full numerical/model-state
 qualification (below) passes.
 
-**Row 22 scope decision.** The standalone public KV writers cannot currently
-be used for an in-flight lifetime fixture. In `backend_metal.mm`, `cpy` binds
+**Row 22 approved deferral.** Preserve `1de50cb5` as the source record of
+the defective encoders. In that revision `cpy` binds
 a four-byte scalar at index 3 where `a_copy` writes a destination buffer, and
 leaves indices 4 and 5 unbound. `kv_clear` binds four integers at index 2
 instead of the separate kernel arguments 2–5, and offsets the destination by
 `from` inside a wrapper sized for only `to-from` rows. The kernel itself adds
 `from` again. Neither path publishes copied output back to the host. This is
 source evidence; the unsafe launches were not run. `kimi_k3.c` explicitly
-keeps these writes/clears on CPU. Supporting the advertised operations
-requires a standalone KV kernel/encoder correctness repair outside the
-IQ2 D1–D4 capability work; refusing them on an open device instead changes
-their advertised availability. No decision or waiver is assumed here.
+keeps these writes/clears on CPU. The approved E1 behavior is refusal even
+on an open device. E4 assesses whether to pursue E4.5; successful refusal
+does not qualify a GPU KV implementation.
+
+E1 diagnostic `c/.c30e-build/kv-refusal` exited 0 under a 45-second
+process timeout. For a two-row operation at row one, the test separately
+checked refusal and byte identity of both caches (including surrounding rows),
+raw inputs and normalization weights after each call, before and after shutdown.
 
 #### Lifecycle checkpoint `L1` — backend-wide admission and async handle (2026-12-03)
 
@@ -1027,6 +1048,11 @@ Frozen binaries unchanged.
   counter, and parent/child no-double-counting.
 - Validate stable IDs, no prompt leakage, event order, drop accounting, exact
   C30d envelope relations, and no observer state mutation when disabled.
+- Include Qwen logical KV work even when no Metal call site is reached:
+  correlate operation, phase, shape/row count, layout/semantics eligibility,
+  actual API invocation, CPU execution and reason (direct CPU path, disabled
+  capability, incompatible semantics/shape, attempted fallback, or unknown).
+  Qualify this distinction with E3 diagnostics; never probe a disabled shader.
 - Stop for review before running any executable or service.
 
 ### Phase E3 — future authorized observer qualification and minimal smoke
@@ -1044,7 +1070,15 @@ Frozen binaries unchanged.
   prove GPU dispatch/completion and numerical and model-state correctness,
   including speculative rollback where applicable.
 
-### Phase E4 — future controlled comparative evidence
+### Phase E4 — first formal execution footage and Qwen KV relevance decision
+
+- Archive qualified observer and workload identities with each formal capture.
+  Use the logical KV events to distinguish actual calls from equivalent CPU
+  work with a demonstrably compatible layout, transform and dependency order.
+  Report frequency, duration, coverage and gaps across phases. CPU cache writes
+  alone do not imply semantic equivalence; absent GPU dispatch does not imply
+  irrelevance. State actual relevance, demonstrable potential, or relevance
+  not established, with evidence and uncertainty.
 
 - Interleave repeated CPU-only and Metal-enabled arms; hold model, workload,
   context/reuse state, thermal preparation, memory budget and configuration
@@ -1065,6 +1099,17 @@ Frozen binaries unchanged.
   completeness threshold; correctness mismatch; GPU error; persistent queue
   delay with no valid calibration; or service restoration uncertainty.
 
+### Phase E4.5 — conditional standalone GPU KV repair and matched replay
+
+If E4 establishes actual or demonstrable potential relevance, retain the
+pre-repair footage and repair under the qualified CCTV observer. Independently
+qualify shader bindings, row bounds and offsets, aligned and copied host
+visibility, refusal/fallback, lifetime, numerical and model-state parity and
+rollback. Development and qualification captures are diagnostic. Only after
+independent qualification and review, repeat the affected E4 workloads with
+matched inputs, state, configuration and tracing; compare formal pre/post
+footage for correctness, dispatch, CPU fallback and cost.
+
 ### Phase E5 — future real-agent validation, footage analysis and assessment
 
 Run only approved Brewer tool-driven workloads that grow context and exercise
@@ -1078,6 +1123,12 @@ direct measurements from proxies and unknowns. Report cold/reuse,
 ordinary/speculative, contention, overhead, and confidence separately. End with
 a ranked expert recommendation, explicit benefit bounds, costs/risks, and the
 single smallest C31 experiment—not an automatic scheduler implementation.
+
+### Phase E6 — continuing deferral if KV relevance was not established
+
+Retain row 22, the defect record, observed coverage and remaining unknowns.
+Do not require speculative repair for C31; the E5 evidence review and C31
+approval gates still apply. Reopen if new workload evidence establishes relevance.
 
 ## 8. Required outputs
 

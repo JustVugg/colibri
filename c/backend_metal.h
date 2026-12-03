@@ -330,16 +330,14 @@ int coli_metal_attn_decode(const float *x,
     float *Lc, float *Rc, int S, int pos_base, int st0, float eps, float theta, float ascale, float *out);
 
 /*
- * Write S KV-cache rows on GPU. out = Lc + pos_base*kv_lora gets rmsnorm(raw L, kv_a_ln, eps)
- * and Rc + pos_base*qk_rope gets rope_interleave(raw R, pos_base+s, theta). Mirrors the
- * CPU cache write: rmsnorm(Lc[pos], Lc[pos], kv_a_ln, kv_lora, eps) + rope_interleave(Rc[pos], pos, cfg).
- * L_raw/R_raw are [S, kv_lora] / [S, qk_rope]. Returns 1 on success, 0 if Metal unavailable. */
+ * Standalone GPU KV write is disabled. Always returns 0 without accessing
+ * inputs, modifying host state, or submitting work. Caller performs the CPU write. */
 int coli_metal_kv_write(float *Lc, float *Rc, const float *L_raw, const float *R_raw,
     const float *kv_a_ln, int S, int pos_base, int kv_lora, int qk_rope, float eps, float theta);
 
 /*
- * Zero cache rows Lc[from*kv_lora .. (to-1)*kv_lora] and Rc[from*qk_rope .. (to-1)*qk_rope]
- * on GPU. Covered by dedicated kernel. Returns 1 on success, 0 if Metal unavailable. */
+ * Standalone GPU KV clear is disabled. Same refusal contract as kv_write;
+ * caller clears [from,to) on the CPU. */
 int coli_metal_kv_clear(float *Lc, float *Rc, int from, int to, int kv_lora, int qk_rope);
 
 /* Diagnostics: GPU blocks executed, CPU-fallback blocks, experts run on GPU. */

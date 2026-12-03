@@ -2993,105 +2993,15 @@ extern "C" int coli_metal_silu_mul(float *g, const float *u, size_t n) {
 
 // — KV cache row write & clear —
 
-static int cpy(id<MTLCommandBuffer> cb, id<MTLBuffer> dst, ptrdiff_t doff,
-               id<MTLBuffer> src, ptrdiff_t soff, uint32_t n) {
-  id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-  [e setComputePipelineState:g_a_copy];
-  [e setBuffer:dst offset:0 atIndex:0]; [e setBuffer:src offset:0 atIndex:1];
-  [e setBytes:&doff length:4 atIndex:2]; [e setBytes:&soff length:4 atIndex:3];
-  uint32_t tg=128, nt=((uint32_t)n+tg-1)/tg;
-  [e dispatchThreads:MTLSizeMake(nt*tg,1,1) threadsPerThreadgroup:MTLSizeMake(tg,1,1)];
-  [e endEncoding];
-  return cb.status != MTLCommandBufferStatusError;
-}
-
+// Standalone KV operations are unavailable (C30e row 22). Callers own the
+// CPU update. Refuse before touching cache memory or creating a command buffer.
 extern "C" int coli_metal_kv_write(float *Lc, float *Rc, const float *L_raw, const float *R_raw,
     const float *kv_a_ln, int S, int pos_base, int kv_lora, int qk_rope, float eps, float theta) {
-  BackendCallGuard call;
-  if (!call.active) return 0;
-  if (!g_dev || S <= 0) return S <= 0 ? 1 : 0;
-  @autoreleasepool {
-    id<MTLCommandBuffer> cb = [g_queue commandBuffer];
-
-    id<MTLBuffer> bLc = wrap(Lc,  (size_t)S * kv_lora * 4);
-    id<MTLBuffer> bRc = wrap(Rc,  (size_t)S * qk_rope * 4);
-    id<MTLBuffer> bLu = wrap(L_raw, (size_t)S * kv_lora * 4);
-    id<MTLBuffer> bRu = wrap(R_raw, (size_t)S * qk_rope * 4);
-    id<MTLBuffer> bWa = wrap(kv_a_ln, kv_lora * 4);
-
-    if (!bLc || !bRc || !bLu || !bRu || !bWa) return 0;
-
-    // 1) Copy raw L → Lc rows
-    int rL = cpy(cb, bLc, 0, bLu, 0, (uint32_t)(S * kv_lora));
-    // 2) Copy raw R → Rc rows
-    int rR = cpy(cb, bRc, 0, bRu, 0, (uint32_t)(S * qk_rope));
-    if (!rL || !rR) return 0; // will still commit below — a_copy sets both buffers
-
-    auto rms = [&](id<MTLCommandBuffer> x, id<MTLBuffer> b, size_t off, id<MTLBuffer> Qw, int n) {
-      int QV = n; uint32_t tg = 128, nt = ((uint32_t)QV + tg - 1) / tg;
-      id<MTLComputeCommandEncoder> e = [x computeCommandEncoder];
-      [e setComputePipelineState:g_a_rms];
-      [e setBuffer:b  offset:off atIndex:0]; [e setBuffer:Qw offset:0 atIndex:1];
-      float ep[2] = {eps, 0}; [e setBytes:ep length:8 atIndex:2];
-      [e dispatchThreads:MTLSizeMake(nt*tg,1,1) threadsPerThreadgroup:MTLSizeMake(tg,1,1)];
-      [e endEncoding];
-    };
-
-    auto rope = [&](id<MTLCommandBuffer> x, id<MTLBuffer> b, size_t off,
-                    int base, int rs, int hs, int nh, float theta) {
-      uint32_t ttgq = 256; uint32_t threads = (uint32_t)nh * (uint32_t)(rs / 2);
-      uint32_t ntg = (threads + ttgq - 1) / ttgq;
-      id<MTLComputeCommandEncoder> e = [x computeCommandEncoder];
-      [e setComputePipelineState:g_a_rope];
-      [e setBuffer:b    offset:off atIndex:0];
-      [e setBytes:&pos_base length:4 atIndex:1];
-      int v0[4] = {base, rs, hs, 0};
-      [e setBytes:v0 length:16 atIndex:2];
-      float th[2] = {theta, 0}; [e setBytes:th length:8 atIndex:3];
-      [e dispatchThreads:MTLSizeMake(ntg*ttgq,1,1) threadsPerThreadgroup:MTLSizeMake(ttgq,1,1)];
-      [e endEncoding];
-    };
-
-    // 3) rmsnorm on L rows
-    for (int i = 0; i < S; i++)
-      rms(cb, bLc, (size_t)i * kv_lora * 4, bWa, kv_lora);
-
-    // 4) rope_interleave on R rows
-    rope(cb, bRc, 0, 0, qk_rope, 0, S, theta);
-
-    [cb commit]; [cb waitUntilCompleted];
-    return cb.status != MTLCommandBufferStatusError;
-  }
+  return 0;
 }
 
 extern "C" int coli_metal_kv_clear(float *Lc, float *Rc, int from, int to, int kv_lora, int qk_rope) {
-  BackendCallGuard call;
-  if (!call.active) return 0;
-  if (!g_dev) return 0;
-  int nr = to - from;
-  if (nr <= 0) return 1;
-  @autoreleasepool {
-    id<MTLCommandBuffer> cb = [g_queue commandBuffer];
-    id<MTLBuffer> bLc = wrap(Lc, (size_t)nr * kv_lora * 4);
-    id<MTLBuffer> bRc = wrap(Rc, (size_t)nr * qk_rope * 4);
-    if (!bLc || !bRc) return 0;
-
-    uint32_t maxD = (uint32_t)(kv_lora > qk_rope ? kv_lora : qk_rope);
-    uint32_t total = 2 * (uint32_t)nr * maxD;
-    uint32_t tg = 256, ntg = (total + tg - 1) / tg;
-
-    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-    [e setComputePipelineState:g_kv_clear];
-    [e setBuffer:bLc offset:(size_t)from * kv_lora * 4 atIndex:0];
-    [e setBuffer:bRc offset:(size_t)from * qk_rope * 4 atIndex:1];
-    int v[4] = {from, to, kv_lora, qk_rope};
-    [e setBytes:v length:16 atIndex:2];
-    [e dispatchThreads:MTLSizeMake(ntg * tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-    [e endEncoding];
-
-    [cb commit]; [cb waitUntilCompleted];
-    return cb.status != MTLCommandBufferStatusError;
-  }
+  return 0;
 }
 
 // — KDA state recurrence —
