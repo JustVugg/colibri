@@ -19,6 +19,7 @@
 #include <climits>
 #include <algorithm>
 #include <cfloat>
+#include <mutex>
 #include <vector>
 #ifndef _WIN32
 #include <unistd.h>
@@ -5159,6 +5160,7 @@ extern "C" Dsv4CudaExpertSet *dsv4_cuda_expert_bank_create(int count,int H,int I
  * DSV4_CUDA_PIN_HOST=0 disables; total pinned bytes are capped. */
 struct PinRegion{uintptr_t base;size_t size;};
 static std::vector<PinRegion> g_pin_regions,g_pin_failed;
+static std::mutex g_pin_mutex;
 static size_t g_pin_bytes;
 static int g_pin_enabled=-1;
 /* DSV4_CUDA_PIN_CAP_GB (20): total page-locked expert-slab bytes, in GiB. The
@@ -5171,30 +5173,49 @@ static size_t pin_cap_bytes(){
     const char*e=getenv("DSV4_CUDA_PIN_CAP_GB");char*end=nullptr;double gb=e&&*e?strtod(e,&end):20.0;
     if(e&&*e&&(end==e||gb!=gb))gb=20.0;if(gb<0)gb=0;if(gb>1048576.0)gb=1048576.0;
     return (size_t)(gb*(double)(1ULL<<30));}
+static bool pin_contains(const std::vector<PinRegion>&v,uintptr_t a,size_t len){
+    size_t lo=0,hi=v.size();
+    while(lo<hi){size_t mid=lo+(hi-lo)/2;if(v[mid].base<=a)lo=mid+1;else hi=mid;}
+    if(lo==0)return false;
+    const PinRegion&r=v[lo-1];
+    return a>=r.base&&a+len<=r.base+r.size;
+}
+static void pin_insert(std::vector<PinRegion>&v,PinRegion r){
+    size_t lo=0,hi=v.size();
+    while(lo<hi){size_t mid=lo+(hi-lo)/2;if(v[mid].base<r.base)lo=mid+1;else hi=mid;}
+    v.insert(v.begin()+lo,r);
+}
 /* The source starts inside a registered range and ends outside it: a first
  * upload (h2d) from a slab whose earlier record was registered at another
  * offset. host_pinned then puts one registration under all of it. */
+static bool host_pin_straddled_locked(uintptr_t a,size_t len){
+    size_t lo=0,hi=g_pin_regions.size();
+    while(lo<hi){size_t mid=lo+(hi-lo)/2;if(g_pin_regions[mid].base<=a)lo=mid+1;else hi=mid;}
+    if(lo==0)return false;
+    const PinRegion&r=g_pin_regions[lo-1];
+    return a>=r.base&&a<r.base+r.size&&a+len>r.base+r.size;}
 static bool host_pin_straddled(const void*p,size_t len){
-    uintptr_t a=(uintptr_t)p;
-    for(auto&r:g_pin_regions)if(a>=r.base&&a<r.base+r.size&&a+len>r.base+r.size)return true;
-    return false;}
+    std::lock_guard<std::mutex> lock(g_pin_mutex);
+    return host_pin_straddled_locked((uintptr_t)p,len);}
 static bool host_pinned(const void*p,size_t len){
+    if(!p||!len)return false;
+    std::lock_guard<std::mutex> lock(g_pin_mutex);
     if(g_pin_enabled<0){const char*e=getenv("DSV4_CUDA_PIN_HOST");g_pin_enabled=!(e&&*e=='0');}
-    if(!g_pin_enabled||!p||!len)return false;
+    if(!g_pin_enabled)return false;
     uintptr_t a=(uintptr_t)p;
-    for(auto&r:g_pin_regions)if(a>=r.base&&a+len<=r.base+r.size)return true;
-    if(!host_pin_straddled(p,len))for(auto&r:g_pin_failed)if(a>=r.base&&a+len<=r.base+r.size)return false;
+    if(pin_contains(g_pin_regions,a,len))return true;
+    if(!host_pin_straddled_locked(a,len)&&pin_contains(g_pin_failed,a,len))return false;
 #ifdef _WIN32
     MEMORY_BASIC_INFORMATION mbi;
     if(!VirtualQuery(p,&mbi,sizeof mbi)||mbi.State!=MEM_COMMIT)return false;
     uintptr_t base=(uintptr_t)mbi.BaseAddress;size_t size=mbi.RegionSize;
     if(a<base||a+len>base+size)return false;
     static const size_t cap=pin_cap_bytes();
-    if(g_pin_bytes+size>cap){g_pin_failed.push_back({base,size});return false;}
+    if(g_pin_bytes+size>cap){pin_insert(g_pin_failed,{base,size});return false;}
     cudaError_t err=cudaHostRegister((void*)base,size,cudaHostRegisterPortable);
-    if(err==cudaErrorHostMemoryAlreadyRegistered){cudaGetLastError();g_pin_regions.push_back({base,size});return true;}
-    if(err!=cudaSuccess){cudaGetLastError();g_pin_failed.push_back({base,size});return false;}
-    g_pin_bytes+=size;g_pin_regions.push_back({base,size});
+    if(err==cudaErrorHostMemoryAlreadyRegistered){cudaGetLastError();pin_insert(g_pin_regions,{base,size});return true;}
+    if(err!=cudaSuccess){cudaGetLastError();pin_insert(g_pin_failed,{base,size});return false;}
+    g_pin_bytes+=size;pin_insert(g_pin_regions,{base,size});
     return true;
 #else
     /* Linux/WSL: no VirtualQuery, but none is needed — cudaHostRegister pins
@@ -5219,11 +5240,11 @@ static bool host_pinned(const void*p,size_t len){
         g_pin_regions.erase(g_pin_regions.begin()+i);i=0;}
     size_t size=end-base;
     static const size_t cap=pin_cap_bytes();
-    if(g_pin_bytes+size>cap){g_pin_failed.push_back({base,size});return false;}
+    if(g_pin_bytes+size>cap){pin_insert(g_pin_failed,{base,size});return false;}
     cudaError_t err=cudaHostRegister((void*)base,size,cudaHostRegisterPortable);
-    if(err==cudaErrorHostMemoryAlreadyRegistered){cudaGetLastError();g_pin_regions.push_back({base,size});return true;}
-    if(err!=cudaSuccess){cudaGetLastError();g_pin_failed.push_back({base,size});return false;}
-    g_pin_bytes+=size;g_pin_regions.push_back({base,size});
+    if(err==cudaErrorHostMemoryAlreadyRegistered){cudaGetLastError();pin_insert(g_pin_regions,{base,size});return true;}
+    if(err!=cudaSuccess){cudaGetLastError();pin_insert(g_pin_failed,{base,size});return false;}
+    g_pin_bytes+=size;pin_insert(g_pin_regions,{base,size});
     return true;
 #endif
 }
