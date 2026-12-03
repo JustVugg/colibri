@@ -15,7 +15,7 @@ static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static int paused, resume_reader, free_boundary, reader_done;
 static QW weight;
-static float input[512], output[2];
+static float input[512], output[2], reference[2];
 
 static void wait_for(int *flag) {
     struct timespec deadline;
@@ -58,6 +58,11 @@ int main(void) {
     int rc = posix_memalign(&p, 16384, 16384);
     assert(!rc && p);
     memset(p, 0, 16384);
+    ((uint8_t *)p)[0] = 0;
+    ((uint8_t *)p)[1] = 0x3c; /* f16 1.0; remaining bytes are valid IQ2 codes */
+    for (int i = 0; i < 512; i++) input[i] = (i % 7 + 1) * 0.125f;
+    assert(!gq_matmul(reference, input, p, GQ_IQ2_XXS, 2, 256, 1));
+    assert(isfinite(reference[0]) && reference[0] != 0.f);
     weight.gq = p;
     weight.gq_type = GQ_IQ2_XXS;
     weight.gs = 1.f;
@@ -82,7 +87,7 @@ int main(void) {
     pthread_mutex_unlock(&mx);
     rc = pthread_join(r, NULL); assert(!rc);
     rc = pthread_join(d, NULL); assert(!rc);
-    assert(free_boundary && output[0] == 0.f && output[1] == 0.f);
+    assert(free_boundary && !memcmp(output, reference, sizeof output));
     coli_metal_shutdown();
     puts("registered QW CPU fallback drains before free: ok");
     return 0;

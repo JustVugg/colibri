@@ -1474,6 +1474,13 @@ finding requiring a change to the applicability classes or deferrals.
   fixture passed under the same 20-second watchdog. This strengthens only that
   controlled registered, CPU-fallback case; mutation testing and fresh
   independent review remain outstanding.
+- A fresh read-only review found no blocking lock-order or interleaving issue
+  in the revised test-only drain hook; it does not qualify other ownership
+  paths. The reviewer noted the all-zero numerical check was weak. The fixture
+  now uses valid nonzero IQ2 weights and inputs, checks a nonzero finite CPU
+  reference, and requires byte-identical fallback outputs. The isolated
+  rebuilt test passed within the same watchdog. The test is still manually
+  built; mutation coverage and integration in a qualification runner remain open.
 - Read-only production lifecycle audit: CLI/serve use a static process-owned
   model, not Segment or Edge; the zero-copy expert mappings are process-global.
   Segment rejects sequential close with live sessions but its session counts
