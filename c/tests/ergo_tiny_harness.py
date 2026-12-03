@@ -107,6 +107,50 @@ def check_variants(binary, fixture, ref, topk):
         check_greedy(binary, fixture, ref, dict(ref["engine_env"], **extra), label)
 
 
+def check_mirror(binary, fixture, ref, topk):
+    """COLI_MODEL_MIRROR: a copy of the shards on another drive serves a share of the O_DIRECT
+    expert reads. Token-exact with a full copy of the expert shards, with a copy of one of
+    them, and with a copy whose header differs (refused, every read on the primary); the
+    MIRROR line must show the copy serving reads in the first two."""
+    shards = sorted(p.name for p in Path(fixture).glob("model-*.safetensors"))
+    case = ref["cases"]["long"]
+    with tempfile.TemporaryDirectory() as tmp:
+        full, part, bad = (Path(tmp) / n for n in ("full", "part", "bad"))
+        for d, names in ((full, shards), (part, shards[-1:]), (bad, shards)):
+            d.mkdir()
+            for n in names:
+                shutil.copyfile(Path(fixture) / n, d / n)
+        for n in shards:   # one byte of each header changed: st_mirror_add must refuse the file
+            with open(bad / n, "r+b") as f:
+                f.seek(9)
+                b = f.read(1)
+                f.seek(9)
+                f.write(bytes([b[0] ^ 1]))
+        for label, mirror, served in (("a full copy", full, True), ("a copy of one shard", part, True),
+                                      ("a copy with another header", bad, False)):
+            env = dict(os.environ, **ref["engine_env"], ERGO_CAP=str(topk), ERGO_READ_CHUNK_KB="4",
+                       COLI_MODEL_MIRROR=str(mirror), COLI_DISK_WEIGHTS="1,1")
+            command = [binary, str(fixture), "--ids", " ".join(map(str, case["prompt_ids"])),
+                       "--ngen", str(case["max_new_tokens"])]
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=600)
+            if result.returncode != 0:
+                raise AssertionError(f"mirror, {label}: engine exited {result.returncode}:\n{result.stderr[-2000:]}")
+            got = []
+            for word in result.stdout.split():
+                if not word.lstrip("-").isdigit():
+                    break
+                got.append(int(word))
+            if got != case["greedy_new_ids"]:
+                raise AssertionError(f"mirror, {label}: engine {got} vs reference {case['greedy_new_ids']}")
+            line = next((l for l in result.stderr.splitlines() if l.startswith("[ergo MIRROR] reads:")), "")
+            mirror_reads = int(line.split("mirror1 ")[1].split()[0]) if "mirror1 " in line else 0
+            if served and mirror_reads == 0:
+                raise AssertionError(f"mirror, {label}: the copy served no reads:\n{result.stderr[-1500:]}")
+            if not served and mirror_reads:
+                raise AssertionError(f"mirror, {label}: a refused copy served {mirror_reads} reads")
+            print(f"ok mirror, {label}: token-exact, {mirror_reads} reads from the copy")
+
+
 def check_determinism(binary, fixture, ref):
     case = ref["cases"]["long"]
     a = run_engine(binary, fixture, case["prompt_ids"], case["max_new_tokens"], ref["engine_env"])
@@ -175,6 +219,7 @@ def main():
         check_greedy(args.binary, fixture, ref)
         check_teacher_forced(args.binary, fixture, ref, cfg["vocab_size"])
         check_variants(args.binary, fixture, ref, cfg["num_experts_per_tok"])
+        check_mirror(args.binary, fixture, ref, cfg["num_experts_per_tok"])
         check_determinism(args.binary, fixture, ref)
         check_bites(args.binary, fixture, ref)
     except AssertionError as e:

@@ -113,19 +113,25 @@ with the release's `tokenizer.json` (`tools/check_tok_spm.py`).
 
 ## Measured
 
-First numbers, one run each; a controlled interleaved comparison is running. An
-i9-12900K with 64 GB of DDR4 (62 GB visible), a Samsung 990 Pro and an RTX 3090,
-Linux:
+An i9-12900K with 64 GB of DDR4 (62 GB visible), one Samsung 990 Pro and an RTX 3090,
+Linux, a 48 GB memory cap. 48 generated tokens; every speed comes with the prompt's
+perplexity (`ERGO_PPL=1`), and the arms of each comparison ran interleaved (A B B A),
+their outputs byte-identical.
 
-| configuration | decode | expert hits | notes |
-|---|---|---|---|
-| CPU only, `ERGO_DENSE_BITS=8 ERGO_CAP=10`, 48 GB memory cap | 0.32 tok/s | 33% | 11 GB read per token at 6.27 GB/s |
-| `CUDA=1` build, `COLI_CUDA=1 COLI_CUDA_DENSE_GB=20 ERGO_CUDA_DROP_HOST=1 ERGO_CAP=18` | 0.53 tok/s | 55% | prompt perplexity 6.74 on a 55-token prose paragraph (`ERGO_PPL=1`) |
+| configuration | prose | code | math | chat |
+|---|---|---|---|---|
+| CPU only, `ERGO_DENSE_BITS=8 ERGO_CAP=10` | 0.33 tok/s | 0.28 | 0.31 | 0.33 |
+| `CUDA=1` build, `COLI_CUDA=1 COLI_CUDA_DENSE_GB=20 ERGO_CUDA_DROP_HOST=1 ERGO_DENSE_BITS=8 ERGO_CAP=18`, `ERGO_OVERLAP=0` | 0.55 | 0.42 | 0.46 | 0.50 |
+| the same with the defaults (`ERGO_OVERLAP=1`, `ERGO_READ_CHUNK_KB=4096`) | 0.68 | 0.52 | 0.58 | 0.62 |
 
-The disk sets the speed: with a tenth of the 256 experts of a layer cached, two of
-every three routes are read from the SSD. The CUDA build puts the int8 dense trunk on
-the card (`cu_dense.h`) and, with `ERGO_CUDA_DROP_HOST=1`, gives its RAM to the expert
-cache, which is where the higher hit rate comes from.
+The disk sets the speed: with 18 of a layer's 256 experts cached, 40-60% of routes are
+read from the SSD, about 7 GB a token at the drive's 6.3 GB/s. The CUDA build puts the
+int8 dense trunk on the card (`cu_dense.h`) and, with `ERGO_CUDA_DROP_HOST=1`, gives its
+RAM to the expert cache. `ERGO_OVERLAP` reads a layer's missing experts while the cached
+ones compute, in chunks queued expert by expert so each miss computes as it lands: it
+hides about half of the read time (prose: 53 s of reads per 48 tokens down to 27 s).
+What is left is the disk, and the matmuls run about 30% slower while the reads are in
+flight (memory bandwidth). A second drive (`COLI_MODEL_MIRROR`) is the next step.
 
 ## Environment
 
@@ -137,12 +143,16 @@ cache, which is where the higher hit rate comes from.
 | `ERGO_CHUNK` | 64 | Prompt tokens per prefill block. |
 | `ERGO_DIRECT` | 1 | 0: buffered expert reads instead of `O_DIRECT`. |
 | `ERGO_READ_THREADS` | 8 | Parallel expert reads per layer. |
+| `ERGO_OVERLAP` | 1 | 1: read a layer's missing experts while the cached ones compute, each computing as it lands; bit-identical to 0. 0: all reads, then all matmuls. |
+| `ERGO_READ_CHUNK_KB` | 4096 | Size of each read the reader pool queues (a multiple of 4); 0: one read per slice. |
+| `COLI_MODEL_MIRROR` | unset | Copies of the shards on other drives (st.h accepts only byte-identical ones; a copy of some shards is fine). Each O_DIRECT chunk the reader pool queues goes to the next drive of a weighted round-robin (`mirror_policy.h`; `COLI_DISK_WEIGHTS`, else a probe at start); buffered reads stay on the primary. The `[ergo MIRROR]` line counts the reads per drive. |
 | `ERGO_IDOT` | 0 | 1: int8 activations for the expert matmuls (faster, not exact). |
 | `ERGO_DIRS` | unset | Extra directories holding shards (multi-disk). |
 | `ERGO_BOS` | 0 | 1: `<bos>` before a `--prompt` (the release adds none, and the chat format has none). |
 | `ERGO_PPL` | 0 | 1: print the prompt's teacher-forced perplexity. |
+| `ERGO_PREDICT` | 0 | Measurement: how many of each layer's routed experts its router, applied to the residual the layer receives (lag 0) and the next MoE layer's router on the same residual (lag 1), puts in its top 8/16/24 guesses. Changes no output. |
 | `ERGO_LOGITS` | unset | Oracle: dump every prompt position's logits (f32) to this file. |
 | `ERGO_TRACE` | unset | Oracle: dump the residual after the embedding and after every layer of the first block. |
 | `ERGO_LAYERS` | unset | Checking aid: only the first N layers, then the head. |
 | `COLI_CUDA` | 0 | 1, in a `make ergo CUDA=1` build: the dense matrices on the card (`cu_dense.h`), as far as `COLI_CUDA_DENSE_GB` goes; only f32 and int8 matrices go up, so set `ERGO_DENSE_BITS=8`. The routed experts stay in RAM and on disk. |
-| `ERGO_CUDA_DROP_HOST` | 0 | With `COLI_CUDA=1`: free each dense matrix's host copy once the card holds it, so the RAM goes to the expert cache. |
+| `ERGO_CUDA_DROP_HOST` | 0 | With `COLI_CUDA=1`: free each dense matrix's host copy once the card holds it, so the RAM goes to the expert cache. Should the card turn a call down later, the matrix is read back from disk for the CPU (and a line says so). |

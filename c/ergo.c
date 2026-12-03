@@ -62,6 +62,7 @@
 #include "compat.h"
 #include "json.h"
 #include "st.h"
+#include "mirror_policy.h"
 #include "quant.h"
 #include "omp_tune.h"
 #include "kv_prefix.h"
@@ -241,6 +242,7 @@ typedef struct {
     float *s;          /* I8: [O] */
     void *cu; int cu_no;   /* COLI_CUDA: the device's copy (cu_dense.h), NULL before its first use;
                             * cu_no once the matrix stays the CPU's */
+    char *name; int tr;    /* the checkpoint tensor and whether it is stored (in, out): dw_reload */
 } DW;
 
 /* ERGO_DENSE_BITS. 0 (default): the checkpoint's BF16, exact, ~43 GB on the full
@@ -280,16 +282,21 @@ static void matmul_bf16(float *y, const float *x, const uint16_t *W, int S, int 
     }
 }
 
+static void *dw_reload(DW *d);
+
 static void dw_matmul(float *y, const float *x, int S, const DW *d) {
 #ifdef COLI_CUDA
     /* f32 and int8 go to the card (cu_dense.h formats 0 and 1); bf16 stays on the CPU */
     if (g_cud.on && d->fmt != DW_BF16 &&
         cud_mm(&((DW *)d)->cu, &((DW *)d)->cu_no, y, x, S, d->fmt == DW_I8 ? 1 : 0, d->w, d->s, d->O, d->I, 0)) return;
 #endif
+    /* NULL: ERGO_CUDA_DROP_HOST freed the host copy and the card has just turned this call down */
+    const void *w = __atomic_load_n(&d->w, __ATOMIC_ACQUIRE);
+    if (!w) w = dw_reload((DW *)d);
     switch (d->fmt) {
-    case DW_F32:  matmul(y, x, (const float *)d->w, S, d->I, d->O); break;
-    case DW_BF16: matmul_bf16(y, x, (const uint16_t *)d->w, S, d->I, d->O); break;
-    case DW_I8:   matmul_q(y, x, (const int8_t *)d->w, d->s, S, d->I, d->O); break;
+    case DW_F32:  matmul(y, x, (const float *)w, S, d->I, d->O); break;
+    case DW_BF16: matmul_bf16(y, x, (const uint16_t *)w, S, d->I, d->O); break;
+    case DW_I8:   matmul_q(y, x, (const int8_t *)w, d->s, S, d->I, d->O); break;
     }
 }
 
@@ -357,6 +364,7 @@ static void dw_from_f32(DW *d, float *w, int O, int I) {
 /* A BF16 [O, I] as stored (nn.Linear's (out, in)). */
 static void dw_load(DW *d, shards *S, const char *name, int O, int I) {
     st_tensor *t = need(S, name, 0, O, I, 0);
+    d->name = strdup(name); d->tr = 0;
     if (g_dense_bits == 0) {
         d->fmt = DW_BF16; d->O = O; d->I = I; d->s = NULL;
         d->w = xmalloc((size_t)t->nbytes, name);
@@ -384,6 +392,29 @@ static float *read_transposed(shards *S, const char *name, int O, int I) {
 
 static void dw_load_t(DW *d, shards *S, const char *name, int O, int I) {
     dw_from_f32(d, read_transposed(S, name, O, I), O, I);
+    d->name = strdup(name); d->tr = 1;
+}
+
+/* The CPU needs a matrix whose host copy ERGO_CUDA_DROP_HOST freed: the card turned a call
+ * down (cu_dense.h: a failed launch, a call from another thread). Read it back from the
+ * checkpoint exactly as it was loaded -- the same bytes, so the same result -- and keep it. */
+static shards *g_dw_shards;
+static pthread_mutex_t g_dw_mx = PTHREAD_MUTEX_INITIALIZER;
+static void *dw_reload(DW *d) {
+    pthread_mutex_lock(&g_dw_mx);
+    void *w = d->w;
+    if (!w) {
+        DW t; memset(&t, 0, sizeof t);
+        if (d->tr) dw_load_t(&t, g_dw_shards, d->name, d->O, d->I);
+        else dw_load(&t, g_dw_shards, d->name, d->O, d->I);
+        if (t.fmt != d->fmt) { fprintf(stderr, "[ergo] %s: read back in another format\n", d->name); exit(1); }
+        free(t.s); free(t.name);   /* the scales were never freed */
+        w = t.w;
+        __atomic_store_n(&d->w, w, __ATOMIC_RELEASE);
+        fprintf(stderr, "[ergo] %s: the card turned a call down, read back from disk for the CPU\n", d->name);
+    }
+    pthread_mutex_unlock(&g_dw_mx);
+    return w;
 }
 
 /* ------------------------------------------------------------------ model ---- */
@@ -405,6 +436,7 @@ typedef struct {
     float *router, *bias;        /* [E, H], [E] */
     float *enorm;                /* per-expert output norm [E, H] */
     int fd[NPART]; int64_t off[NPART];   /* where expert 0's slices start */
+    int64_t fsize[NPART];                /* the size of the shard each slice is in */
     /* KV: full layers [ctx][kvh][hd]; sliding layers a ring of `window` rows */
     float *K, *V;
     int *ring_pos;
@@ -425,6 +457,7 @@ typedef struct {
     uint64_t clock, hits, miss, bytes_read, forwards;
     double t_disk, t_expert, t_shared, t_router, t_attn, t_dense, t_head;
     int idot, direct, overlap;
+    MirrorPolicy mir;            /* COLI_MODEL_MIRROR: copies on other drives, zeroed = off */
     uint8_t **ehit;              /* [layer][expert] routed this request, for the gateway's HITS */
 } Model;
 
@@ -446,31 +479,60 @@ static void cache_init(Model *m, int cap) {
 /* a slice of len bytes and the page of padding either side an O_DIRECT read needs */
 static int64_t region_bytes(int64_t len) { return (len + 8192 + 4095) & ~4095LL; }
 
-static void expert_read(Model *m, int li, int eid, Slot *s) {
-    if (!s->base) {
-        size_t total = 0;
-        for (int k = 0; k < NPART; k++) total += (size_t)region_bytes(m->part[k]);
-        if (posix_memalign((void **)&s->base, 4096, total)) { fprintf(stderr, "[ergo] out of memory for an expert slot\n"); exit(1); }
-    }
+static void slot_alloc(Model *m, Slot *s) {
+    if (s->base) return;
+    size_t total = 0;
+    for (int k = 0; k < NPART; k++) total += (size_t)region_bytes(m->part[k]);
+    if (posix_memalign((void **)&s->base, 4096, total)) { fprintf(stderr, "[ergo] out of memory for an expert slot\n"); exit(1); }
+}
+
+/* The descriptor one O_DIRECT read of the shard behind primary fd pfd goes through: the
+ * next turn of COLI_MODEL_MIRROR's weighted round-robin over the drives (mirror_policy.h),
+ * or the primary when that drive holds no copy of the shard. st_mirror_add accepts only
+ * byte-identical copies, so the bytes never depend on the drive. */
+static int direct_fd_for(Model *m, int pfd, int64_t len) {
+    int rep = mirror_pick(&m->mir, mirror_take(&m->mir, 1), 0);
+    int fd = rep ? st_direct_fd_rep(&m->S, pfd, rep) : -1;
+    if (fd < 0) { rep = 0; fd = st_direct_fd(&m->S, pfd); }
+    mirror_count(&m->mir, rep, len);
+    return fd;
+}
+
+/* The reads that fill slot s with its expert (s->eid) of layer li, each handed to
+ * emit(ctx, pfd, direct, off, len, dst): per slice, an O_DIRECT window from the page below
+ * it to the page above it, clamped to the file, with any sub-page rest read buffered -- or
+ * one buffered read (ERGO_DIRECT=0). Sets s->p[]. Buffered reads stay on the primary drive. */
+typedef void (*ReadEmit)(void *ctx, int pfd, int direct, int64_t off, int64_t len, uint8_t *dst);
+static void slot_plan(Model *m, int li, Slot *s, ReadEmit emit, void *ctx) {
     Layer *l = &m->L[li];
     uint8_t *region = s->base;
-    for (int k = 0; k < NPART; k++) {
-        int64_t len = m->part[k], off = l->off[k] + (int64_t)eid * len;
-        int dfd = m->direct ? st_direct_fd(&m->S, l->fd[k]) : -1;
-        if (dfd >= 0) {
+    for (int q = 0; q < NPART; q++) {
+        int64_t len = m->part[q], off = l->off[q] + (int64_t)s->eid * len;
+        if (m->direct && st_direct_fd(&m->S, l->fd[q]) >= 0) {
             int64_t a0 = off & ~4095LL, pad = off - a0, want = pad + len;
             int64_t dlen = (want + 4095) & ~4095LL;
-            struct stat sb;
-            if (fstat(dfd, &sb) == 0 && a0 + dlen > sb.st_size) dlen = (sb.st_size - a0) & ~4095LL;
-            if (dlen > 0) st_pread_full(dfd, region, dlen, a0, "pread expert direct");
-            if (dlen < want) st_pread_full(l->fd[k], region + dlen, want - dlen, a0 + dlen, "pread expert tail");
-            s->p[k] = region + pad;
+            if (a0 + dlen > l->fsize[q]) dlen = (l->fsize[q] - a0) & ~4095LL;
+            if (dlen > 0) emit(ctx, l->fd[q], 1, a0, dlen, region);
+            if (dlen < want) emit(ctx, l->fd[q], 0, a0 + dlen, want - dlen, region + dlen);
+            s->p[q] = region + pad;
         } else {
-            st_pread_full(l->fd[k], region, len, off, "pread expert");
-            s->p[k] = region;
+            emit(ctx, l->fd[q], 0, off, len, region);
+            s->p[q] = region;
         }
         region += region_bytes(len);   /* the next region page-aligned */
     }
+}
+
+static void emit_read(void *ctx, int pfd, int direct, int64_t off, int64_t len, uint8_t *dst) {
+    Model *m = ctx;
+    if (direct) st_pread_full(direct_fd_for(m, pfd, len), dst, len, off, "pread expert direct");
+    else st_pread_full(pfd, dst, len, off, "pread expert");
+}
+
+/* read slot s's expert in the calling thread */
+static void expert_read(Model *m, int li, Slot *s) {
+    slot_alloc(m, s);
+    slot_plan(m, li, s, emit_read, m);
 }
 
 /* ---- the expert reader pool (ERGO_OVERLAP=1, the default). A layer's misses are
@@ -503,16 +565,23 @@ static void *rp_main(void *arg) {
     return NULL;
 }
 
-static void rp_push(int k, int fd, int64_t off, int64_t len, uint8_t *dst, int64_t chunk) {
-    for (int64_t at = 0; at < len; at += chunk) {
-        if (g_rp.njobs == g_rp.jcap) {
-            g_rp.jcap = g_rp.jcap ? 2 * g_rp.jcap : 256;
-            g_rp.job = realloc(g_rp.job, (size_t)g_rp.jcap * sizeof(RdJob));
-            if (!g_rp.job) { fprintf(stderr, "[ergo] out of memory for read jobs\n"); exit(1); }
-        }
-        int64_t n = len - at < chunk ? len - at : chunk;
-        g_rp.job[g_rp.njobs++] = (RdJob){ k, fd, off + at, n, dst + at };
-        g_rp.left[k]++;
+static void rp_job(int k, int fd, int64_t off, int64_t len, uint8_t *dst) {
+    if (g_rp.njobs == g_rp.jcap) {
+        g_rp.jcap = g_rp.jcap ? 2 * g_rp.jcap : 256;
+        g_rp.job = realloc(g_rp.job, (size_t)g_rp.jcap * sizeof(RdJob));
+        if (!g_rp.job) { fprintf(stderr, "[ergo] out of memory for read jobs\n"); exit(1); }
+    }
+    g_rp.job[g_rp.njobs++] = (RdJob){ k, fd, off, len, dst };
+    g_rp.left[k]++;
+}
+
+/* slot_plan's reads for the pool: cut into chunks, each O_DIRECT chunk on its own drive */
+typedef struct { Model *m; int k; int64_t chunk; } RpPlan;
+static void emit_pool(void *ctx, int pfd, int direct, int64_t off, int64_t len, uint8_t *dst) {
+    RpPlan *p = ctx;
+    for (int64_t at = 0; at < len; at += p->chunk) {
+        int64_t n = len - at < p->chunk ? len - at : p->chunk;
+        rp_job(p->k, direct ? direct_fd_for(p->m, pfd, n) : pfd, off + at, n, dst + at);
     }
 }
 
@@ -531,8 +600,8 @@ static int rp_ready(void) {
 }
 
 /* hand the pool slot[0..n) of layer li: ready[k] turns 1 as slot k lands. The
- * jobs are planned here (the same aligned O_DIRECT ranges expert_read takes),
- * chunks in a multiple of the page so every direct read stays aligned. */
+ * reads are slot_plan's, the same as expert_read's, cut into chunks of a multiple
+ * of the page so every direct read stays aligned. */
 static void rp_submit(Model *m, int li, Slot **slot, int *ready, int *left, int n) {
     static int64_t chunk;
     if (!chunk) {
@@ -540,35 +609,13 @@ static void rp_submit(Model *m, int li, Slot **slot, int *ready, int *left, int 
         if (kb % 4) { fprintf(stderr, "[ergo] ERGO_READ_CHUNK_KB must be a multiple of 4 (the page)\n"); exit(1); }
         chunk = kb > 0 ? (int64_t)kb << 10 : INT64_MAX / 4;
     }
-    Layer *l = &m->L[li];
+    for (int k = 0; k < n; k++) slot_alloc(m, slot[k]);
     pthread_mutex_lock(&g_rp.mx);
     g_rp.njobs = 0; g_rp.next = 0; g_rp.nready = 0; g_rp.ready = ready; g_rp.left = left;
     for (int k = 0; k < n; k++) { ready[k] = 0; left[k] = 0; }
     for (int k = 0; k < n; k++) {
-        Slot *s = slot[k];
-        if (!s->base) {
-            size_t total = 0;
-            for (int q = 0; q < NPART; q++) total += (size_t)region_bytes(m->part[q]);
-            if (posix_memalign((void **)&s->base, 4096, total)) { fprintf(stderr, "[ergo] out of memory for an expert slot\n"); exit(1); }
-        }
-        uint8_t *region = s->base;
-        for (int q = 0; q < NPART; q++) {
-            int64_t len = m->part[q], off = l->off[q] + (int64_t)s->eid * len;
-            int dfd = m->direct ? st_direct_fd(&m->S, l->fd[q]) : -1;
-            if (dfd >= 0) {
-                int64_t a0 = off & ~4095LL, pad = off - a0, want = pad + len;
-                int64_t dlen = (want + 4095) & ~4095LL;
-                struct stat sb;
-                if (fstat(dfd, &sb) == 0 && a0 + dlen > sb.st_size) dlen = (sb.st_size - a0) & ~4095LL;
-                if (dlen > 0) rp_push(k, dfd, a0, dlen, region, chunk);
-                if (dlen < want) rp_push(k, l->fd[q], a0 + dlen, want - dlen, region + dlen, chunk);
-                s->p[q] = region + pad;
-            } else {
-                rp_push(k, l->fd[q], off, len, region, chunk);
-                s->p[q] = region;
-            }
-            region += region_bytes(len);
-        }
+        RpPlan p = { m, k, chunk };
+        slot_plan(m, li, slot[k], emit_pool, &p);
     }
     pthread_cond_broadcast(&g_rp.cv);
     pthread_mutex_unlock(&g_rp.mx);
@@ -623,11 +670,12 @@ static int experts_assign(Model *m, int li, const int *want, int n, Slot **out, 
     if (!nmiss) return 0;
     double t0 = now_s();
     int threads = env_int("ERGO_READ_THREADS", 8);
+    if (threads < 1) threads = 1;
     (void)threads;   /* a build without OpenMP reads one expert at a time */
     #pragma omp parallel for num_threads(threads) schedule(dynamic, 1)
     for (int k = 0; k < nmiss; k++) {
         Slot *s = out[miss_idx[k]];
-        expert_read(m, li, s->eid, s);
+        expert_read(m, li, s);
     }
     m->t_disk += now_s() - t0;
     return nmiss;
@@ -672,6 +720,7 @@ static void model_load(Model *m, const char *dir, int cap) {
     Cfg *c = &m->c;
     load_cfg(c, dir);
     st_init_multi(&m->S, dir, getenv("ERGO_DIRS"));
+    g_dw_shards = &m->S;
     g_dense_bits = env_int("ERGO_DENSE_BITS", 0);
     if (g_dense_bits != 0 && g_dense_bits != 8 && g_dense_bits != 32) {
         fprintf(stderr, "[ergo] ERGO_DENSE_BITS must be 0 (native BF16), 8 or 32\n"); exit(1);
@@ -733,10 +782,12 @@ static void model_load(Model *m, const char *dir, int cap) {
             int rows = prow[k] ? H : MI, in = prow[k] ? MI : H, div = (k & 1) ? 32 : 2;
             st_tensor *t = need(&m->S, NAME("feed_forward.%s", pname[k]), 3, E, rows, in / div);
             l->fd[k] = t->fd; l->off[k] = t->off;
+            l->fsize[k] = m->S.sizes[st_fidx(&m->S, t->fd)];
             st_no_readahead(&m->S, t->fd);
         }
 #undef NAME
     }
+    mirror_setup(&m->mir, &m->S, getenv("COLI_MODEL_MIRROR"), dir, "[ergo MIRROR]");
     cache_init(m, cap);
     /* coli --ctx arrives as CTX (the family's context_env); ERGO_CTX wins over it */
     const char *ctx_text = getenv("ERGO_CTX");
@@ -965,6 +1016,10 @@ static void moe(Model *m, int li, const float *xn, int n, float *out) {
                 if (taken) continue;
                 float v = score[e] + l->bias[e];
                 if (v > bv) { bv = v; best = e; }
+            }
+            if (best < 0) {   /* every score NaN: a damaged weight or an overflow before the router */
+                fprintf(stderr, "[ergo] layer %d: the router's scores are not numbers (token %d)\n", li, t);
+                exit(1);
             }
             s[j] = best; w[j] = score[best];
         }
@@ -1593,6 +1648,7 @@ int main(int argc, char **argv) {
                     100.0 * g_pred_hit[lag][0] / g_pred_n[lag],
                     lag ? "the previous MoE layer received" : "the layer received", 100.0 * g_pred_hit[lag][1] / g_pred_n[lag],
                     100.0 * g_pred_hit[lag][2] / g_pred_n[lag]);
+    mirror_report(&m->mir, "[ergo MIRROR]");
 #ifdef COLI_CUDA
     if (g_cud.on) cud_report("ergo");
 #endif
