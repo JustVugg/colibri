@@ -1121,6 +1121,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"V4_REPLAY_TRACE", CE_PATH, CE_DSV4, 0, NULL},
     {"V4_ROUTER_AVX2",                   CE_BOOL  , CE_DSV4                                         , 0             , NULL},
     {"V4_ROUTE_FORCED_ONLY", CE_INT, CE_DSV4, 0, NULL},
+    {"V4_ROUTE_RES_BIAS", CE_STR, CE_DSV4, 0, NULL},   /* <b_vram>[,<b_file>]: decode residency route bias, NOT exact, default off */
     {"V4_SERVE_STATS_LOG", CE_BOOL, CE_DSV4, 0, NULL},
     {"V4_SLAB_SHIFT", CE_BOOL, CE_DSV4, 0, NULL},
     {"V4_STRIPE", CE_BOOL, CE_DSV4, 0, NULL},
