@@ -1072,6 +1072,19 @@ static void lease_bag_submit(id<MTLCommandBuffer> cb, SlabLeaseBag *bag) {
 static std::mutex g_test_hook_mtx;
 static std::condition_variable g_test_hook_cv;
 static bool g_test_hook_armed, g_test_hook_paused, g_test_hook_retired, g_test_hook_resume, g_test_hook_joiner, g_test_hook_closed;
+#ifdef COLI_METAL_LIFETIME_TEST
+static void *g_test_drain_base;
+static size_t g_test_drain_leases;
+extern "C" void coli_metal_test_watch_drain(void *base) {
+  std::lock_guard<std::mutex> lk(g_test_hook_mtx);
+  g_test_drain_base=base; g_test_drain_leases=0;
+}
+extern "C" int coli_metal_test_wait_drain_leases(unsigned timeout_ms) {
+  std::unique_lock<std::mutex> lk(g_test_hook_mtx);
+  return g_test_hook_cv.wait_for(lk,std::chrono::milliseconds(timeout_ms),
+                               [] { return g_test_drain_leases>0; }) ? 1 : 0;
+}
+#endif
 static bool g_test_inject_moe_fault;   // harness-only; forces the end/fault terminal path
 extern "C" void coli_metal_test_pause_before_commit(int enable) {
   std::lock_guard<std::mutex> lk(g_test_hook_mtx);
@@ -1464,6 +1477,14 @@ extern "C" void coli_metal_unregister(void *base) {
   }
   id<MTLBuffer> b=nil;
   { std::unique_lock<std::mutex> owner(r->mtx);
+#ifdef COLI_METAL_LIFETIME_TEST
+    { std::lock_guard<std::mutex> test(g_test_hook_mtx);
+      if (g_test_drain_base==base) {
+        g_test_drain_leases=r->leases;
+        g_test_hook_cv.notify_all();
+      }
+    }
+#endif
     r->drained.wait(owner,[&]{ return r->leases==0; });
     b=r->buf; r->buf=nil;
   }

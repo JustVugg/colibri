@@ -139,6 +139,10 @@ void coli_metal_owner_release(ColiMetalOwnerHold *hold);
  * dispatch after resolve/acquire and before commit; production callers never
  * enable them. `wait_paused` uses a bounded condition wait (milliseconds). */
 void coli_metal_test_pause_before_commit(int enable);
+#ifdef COLI_METAL_LIFETIME_TEST
+void coli_metal_test_watch_drain(void *base);
+int coli_metal_test_wait_drain_leases(unsigned timeout_ms);
+#endif
 int  coli_metal_test_wait_paused(unsigned timeout_ms);
 int  coli_metal_test_wait_retired(unsigned timeout_ms);
 int  coli_metal_test_wait_retirement_joiner(unsigned timeout_ms);

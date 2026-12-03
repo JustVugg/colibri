@@ -1,6 +1,6 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Resume anchor (2026-12-03; base checkpoint `8bfab1c4`):** E0 is approved
+**Resume anchor (2026-12-03; base checkpoint `dcd0ae22`):** E0 is approved
 static evidence. **E1 remains unqualified**; E2 and C31 have not begun.
 The latest target applicability and mandatory exit obligations are in the
 assessment below (§7, target applicability). First resolve and independently
@@ -1447,6 +1447,42 @@ finding requiring a change to the applicability classes or deferrals.
   exited 0 under a 20-second watchdog. These changes do not close the ownership
   gate: actual registered/refused dispatch and expert mapping paths, public
   lifecycle contract and independently reviewed safety evidence remain open.
+- A new controlled direct-call fixture
+  `c/tests/test_qwen36_registered_fallback_owner.c` exercises the real
+  `matmul_d` S=2 CPU fallback with a successfully registered IQ2 `QW`.
+  While the reader is paused before CPU computation, `qw_free` retires the
+  registration; the backend retirement hook fires and the free-boundary hook
+  has not fired. Resuming the reader produces the expected zero outputs and
+  allows destruction to finish. It exited 0 under a 20-second subprocess
+  watchdog with `OMP_NUM_THREADS=1`, `COLI_METAL_IQ2_XXS=0`; backend init and
+  registration were explicitly checked. This is a registered owner-hold
+  interleaving, **not** a failed attempted GPU dispatch, expert mapping
+  destruction, or proof public concurrent destruction is supported.
+  Built isolated with `COLI_METAL` and `COLI_METAL_LIFETIME_TEST`, clang
+  `-O1`, libomp, and the `-O1` Objective-C++ Metal backend; test SHA-256
+  `3d37388fbfc16c36897e9932f1d5c9818708dde4b135889b1f66ed9bc875f9f5`,
+  backend source `c01ed4f670a4101b45f40edcf29f7e25313dd6cd6058b6613b717ca329d52346`,
+  engine source `a244f3d07aaa6f0c9d706e835721eb441438daf83b8c2e89f1780c539aada4a4`,
+  binary `861d1be6e61fc392b8d97851ee5b32c8a9ac461f0efb22b477649dad4581f21e`.
+  Independent review is pending; ownership remains unqualified.
+- Independent review identified a false-positive window in that first run:
+  the retirement notification precedes entry into the lease-drain wait. The
+  initial run does **not** establish that unregister observed an outstanding
+  lease. A revised test-only, registration-specific hook observes a nonzero
+  lease under the registration mutex at the actual drain point; the free hook
+  also prevents an accidental use-after-free in failure cases. The rebuilt
+  fixture passed under the same 20-second watchdog. This strengthens only that
+  controlled registered, CPU-fallback case; mutation testing and fresh
+  independent review remain outstanding.
+- Read-only production lifecycle audit: CLI/serve use a static process-owned
+  model, not Segment or Edge; the zero-copy expert mappings are process-global.
+  Segment rejects sequential close with live sessions but its session counts
+  and close/use operations are not synchronized; Edge close has no in-flight
+  drain and the headers do not promise concurrent destruction. These facts
+  require a precise supported-caller contract and relevant tests, not an
+  assumption that a per-weight lock protects the engine. A separate optional
+  safetensors fd-indexed mapping-cache reuse concern was identified in the
+  Segment audit; its applicability to this target GGUF path is unestablished.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
