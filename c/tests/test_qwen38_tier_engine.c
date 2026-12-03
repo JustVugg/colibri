@@ -120,6 +120,8 @@ int main(int argc, char **argv_in) {
     /* the fixture: 4 layers x 4 experts, hidden 32, inter 8, top-2, all
      * routed experts native e4m3 with one 128x128 block scale per matrix */
     setenv("SNAP", "./qwen38_tiny_fp8", 1);
+    setenv("COLI_NO_OMP_TUNE", "1", 1);         /* never re-exec the test binary mid-run */
+    unsetenv("Q38_EXPERT_LOWBIT");
     setenv("OMP_NUM_THREADS", "2", 1);
     setenv("NOSTREAM", "1", 1);
     setenv("USAGE_SAVE", "0", 1);               /* leave the fixture directory alone */
