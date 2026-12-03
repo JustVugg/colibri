@@ -534,13 +534,119 @@ static void hb_write_tok(const char *path) {
     fputs("}}}", f);
     fclose(f);
 }
+#ifndef _WIN32
+typedef struct {
+    int in_fd, out_fd;
+    const char *out_path;
+    const char *frames[8];
+    size_t flen[8];
+    int nframes;
+} HbPipeCtx;
+static void hb_write_all(int fd, const char *p, size_t n) {
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w <= 0) break;
+        p += (size_t)w; n -= (size_t)w;
+    }
+}
+static void *hb_pipe_feeder(void *arg) {
+    HbPipeCtx *c = (HbPipeCtx *)arg;
+    FILE *fr = fdopen(c->out_fd, "rb"), *fo = fopen(c->out_path, "wb");
+    char line[4096]; int sent = 0, bol = 1;
+    while (fr && fgets(line, sizeof line, fr)) {
+        size_t L = strlen(line);
+        if (fo) fwrite(line, 1, L, fo);
+        int eol = L > 0 && line[L - 1] == '\n';
+        if (bol) {
+            if (!strncmp(line, "DATA ", 5)) {
+                int body = 0;
+                if (sscanf(line + 5, "%*s %d", &body) == 1 && body >= 0) {
+                    size_t rem = (size_t)body + 1;
+                    while (rem > 0) {
+                        size_t chunk = rem < sizeof line ? rem : sizeof line;
+                        size_t got = fread(line, 1, chunk, fr);
+                        if (!got) break;
+                        if (fo) fwrite(line, 1, got, fo);
+                        rem -= got;
+                    }
+                    eol = 1;
+                }
+            } else if ((sent == 0 && !strncmp(line, "STAT ", 5)) ||
+                       !strncmp(line, "DONE ", 5) || !strncmp(line, "ERROR ", 6)) {
+                if (sent < c->nframes) {
+                    hb_write_all(c->in_fd, c->frames[sent], c->flen[sent]);
+                    sent++;
+                } else if (c->in_fd >= 0) {
+                    close(c->in_fd); c->in_fd = -1;
+                }
+            }
+        }
+        bol = eol;
+    }
+    if (c->in_fd >= 0) { close(c->in_fd); c->in_fd = -1; }
+    if (fo) fclose(fo);
+    if (fr) fclose(fr); else close(c->out_fd);
+    return NULL;
+}
+#endif
 static int hb_serve(const char *in, const char *out, const char *err) {
     char *argv[] = { (char *)"qwen38", (char *)"4", (char *)"8" };
     coli_ps_clear(&g_q38_ps); g_q38_ps_init = 0; g_q38_kv_defer = 0; g_cuda_chain = 0;
     fflush(stdout); fflush(stderr);
+#ifdef _WIN32
     int so = dup(1), se = dup(2), rc = -1;
     if (freopen(in, "rb", stdin) && freopen(out, "wb", stdout) && freopen(err, "wb", stderr)) rc = qwen38_main_unused(3, argv);
     fflush(stdout); fflush(stderr); dup2(so, 1); dup2(se, 2); close(so); close(se);
+#else
+    /* On POSIX select() reports a regular file as always readable, so a batch file of
+     * SUBMITs would be consumed mid-turn by coli_stdin_readable() and rejected as "engine
+     * busy". Feed one turn at a time over a real pipe after STAT / DONE, as the gateway does. */
+    size_t nb = 0; char *buf = hb_slurp(in, &nb);
+    HbPipeCtx ctx; memset(&ctx, 0, sizeof ctx); ctx.out_path = out;
+    for (size_t i = 0; buf && i < nb && ctx.nframes < 8;) {
+        const char *nl = (const char *)memchr(buf + i, '\n', nb - i);
+        size_t hlen = nl ? (size_t)(nl - (buf + i)) + 1 : nb - i;
+        int plen = 0;
+        if (!strncmp(buf + i, "SUBMIT ", 7) && sscanf(buf + i + 7, "%*s %*d %d", &plen) == 1 && plen >= 0) {
+            size_t total = hlen + (size_t)plen + 1;
+            if (i + total > nb) total = nb - i;
+            ctx.frames[ctx.nframes] = buf + i; ctx.flen[ctx.nframes] = total; ctx.nframes++;
+            i += total;
+        } else {
+            ctx.frames[ctx.nframes] = buf + i; ctx.flen[ctx.nframes] = hlen; ctx.nframes++;
+            i += hlen;
+        }
+    }
+    int in_p[2] = {-1, -1}, out_p[2] = {-1, -1}, rc = -1;
+    int si = dup(0), so = dup(1), se = dup(2);
+    if (buf && pipe(in_p) == 0 && pipe(out_p) == 0) {
+        ctx.in_fd = in_p[1]; ctx.out_fd = out_p[0];
+        dup2(in_p[0], 0); dup2(out_p[1], 1);
+        close(in_p[0]); close(out_p[1]);
+        clearerr(stdin); clearerr(stdout);
+        if (freopen(err, "wb", stderr)) {
+            pthread_t th;
+            if (pthread_create(&th, NULL, hb_pipe_feeder, &ctx) == 0) {
+                rc = qwen38_main_unused(3, argv);
+                fflush(stdout); fflush(stderr);
+                dup2(si, 0); dup2(so, 1); dup2(se, 2);
+                pthread_join(th, NULL);
+            } else {
+                close(in_p[1]); close(out_p[0]);
+                dup2(si, 0); dup2(so, 1); dup2(se, 2);
+            }
+        } else {
+            close(in_p[1]); close(out_p[0]);
+            dup2(si, 0); dup2(so, 1); dup2(se, 2);
+        }
+    } else {
+        if (in_p[0] >= 0) close(in_p[0]); if (in_p[1] >= 0) close(in_p[1]);
+        if (out_p[0] >= 0) close(out_p[0]); if (out_p[1] >= 0) close(out_p[1]);
+    }
+    clearerr(stdin); clearerr(stdout); clearerr(stderr);
+    close(si); close(so); close(se);
+    free(buf);
+#endif
     qt_shutdown();
     coli_ps_clear(&g_q38_ps); g_q38_ps_init = 0; g_q38_kv_defer = 0;
     return rc;

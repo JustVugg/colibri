@@ -13,7 +13,10 @@ import unittest
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError as exc:   # the CI's Python tests run without numpy
+    raise unittest.SkipTest("numpy not installed: %s" % exc)
 
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE / "tools"))
