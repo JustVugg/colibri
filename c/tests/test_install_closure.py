@@ -102,9 +102,9 @@ class InstalledRuntime(unittest.TestCase):
                             ignore=shutil.ignore_patterns("__pycache__"))
             # This exercises the actual install recipe, not the engine build:
             # no model or compiler is needed to serve the chat's static page.
-            engines = ("colibri-tui", "colibri", "glm53", "inkling", "kimi_k3",
-                       "olmoe", "qwen36", "qwen38", "deepseek_v41", "mimo",
-                       "qwenimage", "laya", "gliner_decide")
+            engines = ("colibri-tui", "colibri", "glm53", "inkling", "nemotron",
+                       "kimi_k3", "olmoe", "qwen36", "qwen38", "deepseek_v41",
+                       "mimo", "qwenimage", "laya", "gliner_decide")
             for name in engines:
                 (source / name).write_text("unused engine fixture\n", encoding="utf-8")
             prefix = root / "installed"

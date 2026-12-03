@@ -9087,5 +9087,28 @@ class ServedModalityTest(unittest.TestCase):
             self.assertEqual(len(engine.calls), 1)
 
 
+class ReleaseEngineJobTest(unittest.TestCase):
+    def test_no_job_or_other_platform_is_a_no_op(self):
+        engine = type("E", (), {})()
+        openai_server._release_engine_job(engine)        # no _win_job attribute
+        engine._win_job = 1234
+        with patch.object(openai_server.sys, "platform", "linux"):
+            openai_server._release_engine_job(engine)
+        self.assertEqual(engine._win_job, 1234)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows job objects")
+    def test_closes_the_job_handle_once(self):
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        engine = type("E", (), {})()
+        engine._win_job = k32.CreateJobObjectW(None, None)
+        self.assertTrue(engine._win_job)
+        openai_server._release_engine_job(engine)
+        self.assertIsNone(engine._win_job)
+        openai_server._release_engine_job(engine)        # second call: nothing left to close
+
+
 if __name__ == "__main__":
     unittest.main()

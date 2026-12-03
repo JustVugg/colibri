@@ -7307,6 +7307,20 @@ def _win_kill_on_close_job(pid):
         return None   # never let process bookkeeping break starting the engine
 
 
+def _release_engine_job(engine):
+    """Close this engine's kill-on-close job handle once; every restart used to leak one."""
+    job = getattr(engine, "_win_job", None)
+    if sys.platform != "win32" or not isinstance(job, int) or job <= 0:
+        return
+    import ctypes
+    from ctypes import wintypes
+    close = ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    if close(job):
+        engine._win_job = None
+
+
 def _write_all(stream, data, frame):
     """Write every byte of `data` to `stream`, looping on short writes.
 
@@ -7645,6 +7659,7 @@ class Engine:
         try:
             read_engine_turn(self.process.stdout, READY, keep, self.caps)
         except RuntimeError as error:
+            _release_engine_job(self)
             failure = parse_load_fail(bytes(boot))
             if failure is not None:
                 raise EngineLoadError(*failure) from None
@@ -8495,6 +8510,7 @@ class Engine:
                         pass
         if self.dispatcher is not threading.current_thread():
             self.dispatcher.join(timeout=5)
+        _release_engine_job(self)
 
 
 def model_object(model_id, created):
