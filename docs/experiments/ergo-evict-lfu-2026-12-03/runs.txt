@@ -1,0 +1,9 @@
+tag	block	arm	domain	ngen	rc	wall_s	tok_s	hit_pct	ppl	GB_read	reads_s	expmm_s	shared/attn_s
+017_F3_lru_code	F3	lru	code	48	0	249	0.521	40.7	1.4355	500.66	46.21	39.92	1.81/2.66
+018_F3_dflt_code	F3	dflt	code	48	0	241	0.562	46.1	1.4355	455.38	40.32	39.06	1.81/2.65
+019_F3_dflt_code	F3	dflt	code	48	0	241	0.566	46.1	1.4355	455.38	40.36	38.49	1.79/2.63
+020_F3_lru_code	F3	lru	code	48	0	247	0.526	40.7	1.4355	500.66	46.39	38.82	1.79/2.64
+021_F3_lru_code	F3	lru	code	48	0	247	0.520	40.7	1.4355	500.66	46.49	39.80	1.80/2.65
+022_F3_dflt_code	F3	dflt	code	48	0	239	0.560	46.1	1.4355	455.38	40.58	39.06	1.81/2.62
+023_F3_dflt_code	F3	dflt	code	48	0	239	0.566	46.1	1.4355	455.38	40.60	38.30	1.78/2.63
+024_F3_lru_code	F3	lru	code	48	0	249	0.527	40.7	1.4355	500.66	46.50	38.57	1.79/2.63

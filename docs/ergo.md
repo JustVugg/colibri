@@ -122,7 +122,9 @@ their outputs byte-identical.
 |---|---|---|---|---|
 | CPU only, `ERGO_DENSE_BITS=8 ERGO_CAP=10` | 0.33 tok/s | 0.28 | 0.31 | 0.33 |
 | `CUDA=1` build, `COLI_CUDA=1 COLI_CUDA_DENSE_GB=20 ERGO_CUDA_DROP_HOST=1 ERGO_DENSE_BITS=8 ERGO_CAP=18`, `ERGO_OVERLAP=0` | 0.55 | 0.42 | 0.46 | 0.50 |
-| the same with the defaults (`ERGO_OVERLAP=1`, `ERGO_READ_CHUNK_KB=4096`) | 0.68 | 0.52 | 0.58 | 0.62 |
+| the same, overlapped reads (`ERGO_OVERLAP=1`, `ERGO_READ_CHUNK_KB=4096`), `ERGO_EVICT=lru` | 0.68 | 0.52 | 0.58 | 0.62 |
+| the same with the defaults (`ERGO_EVICT=lfu`) | 0.69 | 0.56 | 0.61 | 0.64 |
+| the defaults + `COLI_MODEL_MIRROR` (17 of the 63 expert shards on a second NVMe) | 0.74 | | | |
 
 The disk sets the speed: with 18 of a layer's 256 experts cached, 40-60% of routes are
 read from the SSD, about 7 GB a token at the drive's 6.3 GB/s. The CUDA build puts the
@@ -131,7 +133,16 @@ RAM to the expert cache. `ERGO_OVERLAP` reads a layer's missing experts while th
 ones compute, in chunks queued expert by expert so each miss computes as it lands: it
 hides about half of the read time (prose: 53 s of reads per 48 tokens down to 27 s).
 What is left is the disk, and the matmuls run about 30% slower while the reads are in
-flight (memory bandwidth). A second drive (`COLI_MODEL_MIRROR`) is the next step.
+flight (memory bandwidth); smaller chunks (1-2 MB) or fewer readers (4) do not change
+that. Frequency-aware eviction keeps more of the hot experts: the hit rate rises most
+where reuse is lowest (code 40.7% to 46.1%). A copy of some shards on a second drive
+(`COLI_MODEL_MIRROR`) takes a share of their reads: 17 of 63 layers on the boot drive
+served 19% of the bytes and gave +7% on prose.
+
+The manifests behind the overlap, eviction and mirror rows, with every run:
+[`ergo-overlap-2026-12-03`](experiments/ergo-overlap-2026-12-03/manifest.json),
+[`ergo-evict-lfu-2026-12-03`](experiments/ergo-evict-lfu-2026-12-03/manifest.json),
+[`ergo-model-mirror-2026-12-03`](experiments/ergo-model-mirror-2026-12-03/manifest.json).
 
 ## Environment
 

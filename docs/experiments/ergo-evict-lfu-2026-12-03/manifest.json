@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "hypothesis": "Routing is skewed (the hottest 10% of a layer's experts take 64% of routes). Evicting the cached expert with the lowest decayed routing count instead of the least recently used keeps hot experts resident across bursts of other picks, raising the hit rate and cutting bytes read; which expert is cached never changes the arithmetic.",
+  "commit": "28955f95bb768b97054c80efea97e64c59ff9cdf",
+  "model": "Amazon-FMR/Ergo (MXFP4 release, read as-is)",
+  "command": "env COLI_CUDA=1 COLI_CUDA_DENSE_GB=20 ERGO_CUDA_DROP_HOST=1 ERGO_DENSE_BITS=8 ERGO_CAP=18 [ERGO_EVICT=<arm>] ERGO_CTX=4096 ERGO_PPL=1 ./ergo <model> --prompt \"$PROMPT\" --ngen 48; arms interleaved ABBA ABBA (8 runs), 20 s between runs, each in systemd-run --scope -p MemoryMax=48G -p MemorySwapMax=0",
+  "prompt_hash": "5f7fbdbc606ab2fbafbefb6fe0bf25817613248e7ee49233b3828d5e99f55970",
+  "hardware": {
+    "cpu": "Intel Core i9-12900K (8P+8E, 24 threads) + NVIDIA GeForce RTX 3090 (24 GiB, sm_86), driver 610.43.02, CUDA 12.9 (nvidia/cuda:12.9.1-devel-ubuntu24.04 build image)",
+    "ram": "62 GiB DDR4; every run in a systemd scope with MemoryMax=48G and MemorySwapMax=0",
+    "storage": "Samsung 990 PRO 2TB (PCIe 4.0 x4, chipset-attached, about 7 GB/s O_DIRECT) holds the model; the mirror arm adds a Crucial P310 1TB (the boot drive, chipset-attached) holding 17 of the 63 expert shards",
+    "os": "Proxmox VE 9.2.3 (Debian 13 trixie), kernel 7.0.12-1-pve; ergo built with nvcc + gcc 13 in Ubuntu 24.04 (make CUDA=1 CUDA_ARCH=sm_86 ergo)"
+  },
+  "warmup_runs": 0,
+  "changed_variables": [
+    "ERGO_EVICT"
+  ],
+  "baseline": {
+    "config": {
+      "model": "Amazon-FMR/Ergo MXFP4",
+      "recipe": "COLI_CUDA=1 COLI_CUDA_DENSE_GB=20 ERGO_CUDA_DROP_HOST=1 ERGO_DENSE_BITS=8 ERGO_CAP=18",
+      "domain": "code",
+      "ngen": 48,
+      "ERGO_EVICT": "lru",
+      "binary": "make CUDA=1 CUDA_ARCH=sm_86 ergo at 28955f95"
+    },
+    "samples": {
+      "tok_s": [
+        0.521,
+        0.526,
+        0.52,
+        0.527
+      ],
+      "hit_pct": [
+        40.7,
+        40.7,
+        40.7,
+        40.7
+      ],
+      "exposed_read_s": [
+        46.21,
+        46.39,
+        46.49,
+        46.5
+      ],
+      "expert_matmul_s": [
+        39.92,
+        38.82,
+        39.8,
+        38.57
+      ],
+      "ppl": [
+        1.4355,
+        1.4355,
+        1.4355,
+        1.4355
+      ]
+    },
+    "median_tok_s": 0.5235000000000001,
+    "quality": {
+      "method": "Every run of both arms prints byte-identical output (cmp over the generated text) and the same teacher-forced perplexity over the prompt (ERGO_PPL=1: 1.4355); the change is exact by construction. make -C c ergo-tiny-check (token-exact against transformers 5.25.1, every eviction, read and mirror configuration) passes at this commit.",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/ergo-evict-lfu-2026-12-03/runs.txt",
+      "sha256": "a8b3bc2b926846df423c4ffa639ce03c41940615d3d41ff0d2547a639a2f8cfc"
+    }
+  },
+  "trial": {
+    "config": {
+      "model": "Amazon-FMR/Ergo MXFP4",
+      "recipe": "COLI_CUDA=1 COLI_CUDA_DENSE_GB=20 ERGO_CUDA_DROP_HOST=1 ERGO_DENSE_BITS=8 ERGO_CAP=18",
+      "domain": "code",
+      "ngen": 48,
+      "ERGO_EVICT": "lfu (default, decay 0.95)",
+      "binary": "make CUDA=1 CUDA_ARCH=sm_86 ergo at 28955f95"
+    },
+    "samples": {
+      "tok_s": [
+        0.562,
+        0.566,
+        0.56,
+        0.566
+      ],
+      "hit_pct": [
+        46.1,
+        46.1,
+        46.1,
+        46.1
+      ],
+      "exposed_read_s": [
+        40.32,
+        40.36,
+        40.58,
+        40.6
+      ],
+      "expert_matmul_s": [
+        39.06,
+        38.49,
+        39.06,
+        38.3
+      ],
+      "ppl": [
+        1.4355,
+        1.4355,
+        1.4355,
+        1.4355
+      ]
+    },
+    "median_tok_s": 0.5640000000000001,
+    "quality": {
+      "method": "Every run of both arms prints byte-identical output (cmp over the generated text) and the same teacher-forced perplexity over the prompt (ERGO_PPL=1: 1.4355); the change is exact by construction. make -C c ergo-tiny-check (token-exact against transformers 5.25.1, every eviction, read and mirror configuration) passes at this commit.",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/ergo-evict-lfu-2026-12-03/runs.txt",
+      "sha256": "a8b3bc2b926846df423c4ffa639ce03c41940615d3d41ff0d2547a639a2f8cfc"
+    }
+  },
+  "outcome": "improvement"
+}

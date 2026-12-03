@@ -1,0 +1,64 @@
+=== 001_F1_ov0_prose  output sha256 9b136c7366c933c65b7960864f62c18404755a26aec5ef857250ca94a29ff24a
+[OMP] ergo: 7 performance-core threads instead of 22 logical CPUs (15 physical cores, the efficiency cores left out: the slowest thread sets the pace of every matmul); set OMP_NUM_THREADS=<n> to override
+[ergo] dense trunk 21.87 GB (int8), expert 35.7 MB, cache 18/layer = 40.43 GB at most
+[ergo] 64 layers (48 sliding window 512, 16 global), 256 experts top-8, cache 18/layer, ctx 4096 -- loaded in 81.36s, rss 20.84 GB
+[ergo] ppl 6.4217 over 53 predicted tokens (nll 1.85968)
+[ergo] prefill 54 tokens 58.71s, decode 48 tokens 87.03s (0.552 tok/s), rss 39.29 GB
+[ergo] decode experts: 14293 hits 9395 misses (60.3% hit), 334.95 GB read at 6.45 GB/s
+[ergo] decode time: expert reads 51.91s, expert matmuls 29.00s, shared expert 1.82s, router 0.94s, attention 2.67s, dense MLP 0.10s, head 0.37s, other 0.22s
+=== 002_F1_dflt_prose  output sha256 9b136c7366c933c65b7960864f62c18404755a26aec5ef857250ca94a29ff24a
+[OMP] ergo: 7 performance-core threads instead of 22 logical CPUs (15 physical cores, the efficiency cores left out: the slowest thread sets the pace of every matmul); set OMP_NUM_THREADS=<n> to override
+[ergo] dense trunk 21.87 GB (int8), expert 35.7 MB, cache 18/layer = 40.43 GB at most
+[ergo] 64 layers (48 sliding window 512, 16 global), 256 experts top-8, cache 18/layer, ctx 4096 -- loaded in 83.52s, rss 20.84 GB
+[ergo] ppl 6.4217 over 53 predicted tokens (nll 1.85968)
+[ergo] prefill 54 tokens 41.63s, decode 48 tokens 68.80s (0.698 tok/s), rss 39.29 GB
+[ergo] decode experts: 14293 hits 9395 misses (60.3% hit), 334.95 GB read at 12.85 GB/s
+[ergo] decode time: expert reads 26.06s, expert matmuls 36.89s, shared expert 1.78s, router 0.89s, attention 2.51s, dense MLP 0.10s, head 0.37s, other 0.19s
+=== 003_F1_dflt_prose  output sha256 9b136c7366c933c65b7960864f62c18404755a26aec5ef857250ca94a29ff24a
+[OMP] ergo: 7 performance-core threads instead of 22 logical CPUs (15 physical cores, the efficiency cores left out: the slowest thread sets the pace of every matmul); set OMP_NUM_THREADS=<n> to override
+[ergo] dense trunk 21.87 GB (int8), expert 35.7 MB, cache 18/layer = 40.43 GB at most
+[ergo] 64 layers (48 sliding window 512, 16 global), 256 experts top-8, cache 18/layer, ctx 4096 -- loaded in 80.86s, rss 20.84 GB
+[ergo] ppl 6.4217 over 53 predicted tokens (nll 1.85968)
+[ergo] prefill 54 tokens 43.08s, decode 48 tokens 69.73s (0.688 tok/s), rss 39.29 GB
+[ergo] decode experts: 14293 hits 9395 misses (60.3% hit), 334.95 GB read at 12.88 GB/s
+[ergo] decode time: expert reads 26.01s, expert matmuls 37.81s, shared expert 1.80s, router 0.91s, attention 2.52s, dense MLP 0.10s, head 0.37s, other 0.20s
+=== 004_F1_ov0_prose  output sha256 9b136c7366c933c65b7960864f62c18404755a26aec5ef857250ca94a29ff24a
+[OMP] ergo: 7 performance-core threads instead of 22 logical CPUs (15 physical cores, the efficiency cores left out: the slowest thread sets the pace of every matmul); set OMP_NUM_THREADS=<n> to override
+[ergo] dense trunk 21.87 GB (int8), expert 35.7 MB, cache 18/layer = 40.43 GB at most
+[ergo] 64 layers (48 sliding window 512, 16 global), 256 experts top-8, cache 18/layer, ctx 4096 -- loaded in 80.54s, rss 20.84 GB
+[ergo] ppl 6.4217 over 53 predicted tokens (nll 1.85968)
+[ergo] prefill 54 tokens 58.48s, decode 48 tokens 87.01s (0.552 tok/s), rss 39.29 GB
+[ergo] decode experts: 14293 hits 9395 misses (60.3% hit), 334.95 GB read at 6.45 GB/s
+[ergo] decode time: expert reads 51.91s, expert matmuls 29.00s, shared expert 1.82s, router 0.94s, attention 2.66s, dense MLP 0.10s, head 0.37s, other 0.22s
+=== 005_F1_ov0_prose  output sha256 9b136c7366c933c65b7960864f62c18404755a26aec5ef857250ca94a29ff24a
+[OMP] ergo: 7 performance-core threads instead of 22 logical CPUs (15 physical cores, the efficiency cores left out: the slowest thread sets the pace of every matmul); set OMP_NUM_THREADS=<n> to override
+[ergo] dense trunk 21.87 GB (int8), expert 35.7 MB, cache 18/layer = 40.43 GB at most
+[ergo] 64 layers (48 sliding window 512, 16 global), 256 experts top-8, cache 18/layer, ctx 4096 -- loaded in 81.93s, rss 20.84 GB
+[ergo] ppl 6.4217 over 53 predicted tokens (nll 1.85968)
+[ergo] prefill 54 tokens 58.89s, decode 48 tokens 86.58s (0.554 tok/s), rss 39.29 GB
+[ergo] decode experts: 14293 hits 9395 misses (60.3% hit), 334.95 GB read at 6.44 GB/s
+[ergo] decode time: expert reads 51.99s, expert matmuls 28.47s, shared expert 1.81s, router 0.94s, attention 2.68s, dense MLP 0.10s, head 0.37s, other 0.22s
+=== 006_F1_dflt_prose  output sha256 9b136c7366c933c65b7960864f62c18404755a26aec5ef857250ca94a29ff24a
+[OMP] ergo: 7 performance-core threads instead of 22 logical CPUs (15 physical cores, the efficiency cores left out: the slowest thread sets the pace of every matmul); set OMP_NUM_THREADS=<n> to override
+[ergo] dense trunk 21.87 GB (int8), expert 35.7 MB, cache 18/layer = 40.43 GB at most
+[ergo] 64 layers (48 sliding window 512, 16 global), 256 experts top-8, cache 18/layer, ctx 4096 -- loaded in 81.92s, rss 20.84 GB
+[ergo] ppl 6.4217 over 53 predicted tokens (nll 1.85968)
+[ergo] prefill 54 tokens 41.82s, decode 48 tokens 69.89s (0.687 tok/s), rss 39.29 GB
+[ergo] decode experts: 14293 hits 9395 misses (60.3% hit), 334.95 GB read at 12.93 GB/s
+[ergo] decode time: expert reads 25.91s, expert matmuls 38.04s, shared expert 1.80s, router 0.92s, attention 2.54s, dense MLP 0.10s, head 0.37s, other 0.20s
+=== 007_F1_dflt_prose  output sha256 9b136c7366c933c65b7960864f62c18404755a26aec5ef857250ca94a29ff24a
+[OMP] ergo: 7 performance-core threads instead of 22 logical CPUs (15 physical cores, the efficiency cores left out: the slowest thread sets the pace of every matmul); set OMP_NUM_THREADS=<n> to override
+[ergo] dense trunk 21.87 GB (int8), expert 35.7 MB, cache 18/layer = 40.43 GB at most
+[ergo] 64 layers (48 sliding window 512, 16 global), 256 experts top-8, cache 18/layer, ctx 4096 -- loaded in 82.58s, rss 20.84 GB
+[ergo] ppl 6.4217 over 53 predicted tokens (nll 1.85968)
+[ergo] prefill 54 tokens 41.94s, decode 48 tokens 69.41s (0.692 tok/s), rss 39.29 GB
+[ergo] decode experts: 14293 hits 9395 misses (60.3% hit), 334.95 GB read at 12.98 GB/s
+[ergo] decode time: expert reads 25.80s, expert matmuls 37.72s, shared expert 1.80s, router 0.91s, attention 2.50s, dense MLP 0.10s, head 0.37s, other 0.20s
+=== 008_F1_ov0_prose  output sha256 9b136c7366c933c65b7960864f62c18404755a26aec5ef857250ca94a29ff24a
+[OMP] ergo: 7 performance-core threads instead of 22 logical CPUs (15 physical cores, the efficiency cores left out: the slowest thread sets the pace of every matmul); set OMP_NUM_THREADS=<n> to override
+[ergo] dense trunk 21.87 GB (int8), expert 35.7 MB, cache 18/layer = 40.43 GB at most
+[ergo] 64 layers (48 sliding window 512, 16 global), 256 experts top-8, cache 18/layer, ctx 4096 -- loaded in 82.85s, rss 20.84 GB
+[ergo] ppl 6.4217 over 53 predicted tokens (nll 1.85968)
+[ergo] prefill 54 tokens 58.51s, decode 48 tokens 86.72s (0.554 tok/s), rss 39.29 GB
+[ergo] decode experts: 14293 hits 9395 misses (60.3% hit), 334.95 GB read at 6.45 GB/s
+[ergo] decode time: expert reads 51.95s, expert matmuls 28.63s, shared expert 1.81s, router 0.95s, attention 2.68s, dense MLP 0.10s, head 0.37s, other 0.22s

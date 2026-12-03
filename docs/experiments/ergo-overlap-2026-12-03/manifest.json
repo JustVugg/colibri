@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "hypothesis": "Ergo is disk-bound (about 7 GB of experts read per token on a 7 GB/s drive). Reading a layer's missing experts while its cached experts compute, in page-aligned 4 MB chunks expert by expert, and computing each miss as it lands, hides part of the read time without changing the arithmetic order, so output is bit-identical and tokens per second rise.",
+  "commit": "28955f95bb768b97054c80efea97e64c59ff9cdf",
+  "model": "Amazon-FMR/Ergo (MXFP4 release, read as-is)",
+  "command": "env COLI_CUDA=1 COLI_CUDA_DENSE_GB=20 ERGO_CUDA_DROP_HOST=1 ERGO_DENSE_BITS=8 ERGO_CAP=18 [ERGO_OVERLAP=<arm>] ERGO_CTX=4096 ERGO_PPL=1 ./ergo <model> --prompt \"$PROMPT\" --ngen 48; arms interleaved ABBA ABBA (8 runs), 20 s between runs, each in systemd-run --scope -p MemoryMax=48G -p MemorySwapMax=0",
+  "prompt_hash": "8ec13648f0c2d43248816b8e1434f4d14a8609b230a071f6cabfbad79eb1e2f1",
+  "hardware": {
+    "cpu": "Intel Core i9-12900K (8P+8E, 24 threads) + NVIDIA GeForce RTX 3090 (24 GiB, sm_86), driver 610.43.02, CUDA 12.9 (nvidia/cuda:12.9.1-devel-ubuntu24.04 build image)",
+    "ram": "62 GiB DDR4; every run in a systemd scope with MemoryMax=48G and MemorySwapMax=0",
+    "storage": "Samsung 990 PRO 2TB (PCIe 4.0 x4, chipset-attached, about 7 GB/s O_DIRECT) holds the model; the mirror arm adds a Crucial P310 1TB (the boot drive, chipset-attached) holding 17 of the 63 expert shards",
+    "os": "Proxmox VE 9.2.3 (Debian 13 trixie), kernel 7.0.12-1-pve; ergo built with nvcc + gcc 13 in Ubuntu 24.04 (make CUDA=1 CUDA_ARCH=sm_86 ergo)"
+  },
+  "warmup_runs": 0,
+  "changed_variables": [
+    "ERGO_OVERLAP"
+  ],
+  "baseline": {
+    "config": {
+      "model": "Amazon-FMR/Ergo MXFP4",
+      "recipe": "COLI_CUDA=1 COLI_CUDA_DENSE_GB=20 ERGO_CUDA_DROP_HOST=1 ERGO_DENSE_BITS=8 ERGO_CAP=18",
+      "domain": "prose",
+      "ngen": 48,
+      "ERGO_OVERLAP": "0",
+      "binary": "make CUDA=1 CUDA_ARCH=sm_86 ergo at 28955f95"
+    },
+    "samples": {
+      "tok_s": [
+        0.552,
+        0.552,
+        0.554,
+        0.554
+      ],
+      "hit_pct": [
+        60.3,
+        60.3,
+        60.3,
+        60.3
+      ],
+      "exposed_read_s": [
+        51.91,
+        51.91,
+        51.99,
+        51.95
+      ],
+      "expert_matmul_s": [
+        29.0,
+        29.0,
+        28.47,
+        28.63
+      ],
+      "ppl": [
+        6.4217,
+        6.4217,
+        6.4217,
+        6.4217
+      ]
+    },
+    "median_tok_s": 0.553,
+    "quality": {
+      "method": "Every run of both arms prints byte-identical output (cmp over the generated text) and the same teacher-forced perplexity over the prompt (ERGO_PPL=1: 6.4217); the change is exact by construction. make -C c ergo-tiny-check (token-exact against transformers 5.25.1, every eviction, read and mirror configuration) passes at this commit.",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/ergo-overlap-2026-12-03/runs.txt",
+      "sha256": "6523600862b84bfc8f7f4c8849c6ca376e7c40181e9d28b0d937f0f795127d83"
+    }
+  },
+  "trial": {
+    "config": {
+      "model": "Amazon-FMR/Ergo MXFP4",
+      "recipe": "COLI_CUDA=1 COLI_CUDA_DENSE_GB=20 ERGO_CUDA_DROP_HOST=1 ERGO_DENSE_BITS=8 ERGO_CAP=18",
+      "domain": "prose",
+      "ngen": 48,
+      "ERGO_OVERLAP": "1 (default)",
+      "binary": "make CUDA=1 CUDA_ARCH=sm_86 ergo at 28955f95"
+    },
+    "samples": {
+      "tok_s": [
+        0.698,
+        0.688,
+        0.687,
+        0.692
+      ],
+      "hit_pct": [
+        60.3,
+        60.3,
+        60.3,
+        60.3
+      ],
+      "exposed_read_s": [
+        26.06,
+        26.01,
+        25.91,
+        25.8
+      ],
+      "expert_matmul_s": [
+        36.89,
+        37.81,
+        38.04,
+        37.72
+      ],
+      "ppl": [
+        6.4217,
+        6.4217,
+        6.4217,
+        6.4217
+      ]
+    },
+    "median_tok_s": 0.69,
+    "quality": {
+      "method": "Every run of both arms prints byte-identical output (cmp over the generated text) and the same teacher-forced perplexity over the prompt (ERGO_PPL=1: 6.4217); the change is exact by construction. make -C c ergo-tiny-check (token-exact against transformers 5.25.1, every eviction, read and mirror configuration) passes at this commit.",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/ergo-overlap-2026-12-03/runs.txt",
+      "sha256": "6523600862b84bfc8f7f4c8849c6ca376e7c40181e9d28b0d937f0f795127d83"
+    }
+  },
+  "outcome": "improvement"
+}
