@@ -14491,6 +14491,9 @@ int coli_v4_expert_forward_batch_ref(float *outputs,
 #endif /* COLI_V4_UNIT_EXPERT_ROWS16 */
 
 #ifdef COLI_V4_UNIT_ROUTE_BF16
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "v4_np_route.h"
 /* ######## deepseek_v4_route_bf16.c ######## */
 #include <math.h>
@@ -14574,24 +14577,39 @@ static int route_bf16_core(float *weights, int *indices, const float *hidden,
         for (int rank = 0; rank < topk; rank++)
             if (forced_indices[rank] >= 0 && forced_indices[rank] < experts)
                 selected[forced_indices[rank]] = 1;
-    #pragma omp parallel for schedule(static) if(cpu_logits && !forced_only && experts >= 32 && dimension >= 128)
-    for (int expert = 0; expert < experts; expert++) {
-        if (forced_only && !selected[expert]) {
-            scores[expert] = selection[expert] = 0.0f;
-            continue;
-        }
-        float sum = 0.0f;
-        const uint16_t *row = gate + (size_t)expert * dimension;
-        if (logits) sum = logits[expert];
-        else
-#ifdef COLI_VULKAN
-        if (on_device) sum = scores[expert];
-        else
+    int par_route = cpu_logits && !forced_only && experts >= 32 && dimension >= 128;
+#ifdef _OPENMP
+    if (par_route && omp_in_parallel()) par_route = 0;
 #endif
-        for (int column = 0; column < dimension; column++)
-            sum += route_bf16_decode(row[column]) * hidden[column];
-        scores[expert] = sqrtf(route_softplus(sum));
-        selection[expert] = scores[expert] + (bias ? bias[expert] : 0.0f);
+    if (par_route) {
+        #pragma omp parallel for schedule(static)
+        for (int expert = 0; expert < experts; expert++) {
+            float sum = 0.0f;
+            const uint16_t *row = gate + (size_t)expert * dimension;
+            for (int column = 0; column < dimension; column++)
+                sum += route_bf16_decode(row[column]) * hidden[column];
+            scores[expert] = sqrtf(route_softplus(sum));
+            selection[expert] = scores[expert] + (bias ? bias[expert] : 0.0f);
+        }
+    } else {
+        for (int expert = 0; expert < experts; expert++) {
+            if (forced_only && !selected[expert]) {
+                scores[expert] = selection[expert] = 0.0f;
+                continue;
+            }
+            float sum = 0.0f;
+            const uint16_t *row = gate + (size_t)expert * dimension;
+            if (logits) sum = logits[expert];
+            else
+#ifdef COLI_VULKAN
+            if (on_device) sum = scores[expert];
+            else
+#endif
+            for (int column = 0; column < dimension; column++)
+                sum += route_bf16_decode(row[column]) * hidden[column];
+            scores[expert] = sqrtf(route_softplus(sum));
+            selection[expert] = scores[expert] + (bias ? bias[expert] : 0.0f);
+        }
     }
     if (forced_indices) {
         for (int rank = 0; rank < topk; rank++) {
@@ -26700,6 +26718,9 @@ int coli_v4_config_load(ColiDeepSeekV4Config *config, const char *model_dir,
 #ifdef __AVX2__
 #include <immintrin.h>
 #endif
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #ifdef __ARM_NEON
 #include <arm_neon.h>
 #endif
@@ -26817,6 +26838,14 @@ float coli_bf16_decode(uint16_t value) {
 
 void coli_bf16_round_array(float *values, size_t count) {
     if (!values) return;
+#ifdef _OPENMP
+    if (count >= 262144 && !omp_in_parallel()) {
+        #pragma omp parallel for schedule(static)
+        for (int64_t index = 0; index < (int64_t)count; index++)
+            values[index] = coli_bf16_round(values[index]);
+        return;
+    }
+#endif
     for (size_t index = 0; index < count; index++)
         values[index] = coli_bf16_round(values[index]);
 }
@@ -26827,59 +26856,74 @@ static int ceil_log2_positive(float value) {
     return fraction == 0.5f ? exponent - 1 : exponent;
 }
 
+static inline void fp8_activation_qdq_block(float *output, uint8_t *scales,
+                                            const float *input, size_t length,
+                                            size_t block_size, size_t blk) {
+    size_t base = blk * block_size;
+    size_t count = length - base < block_size ? length - base : block_size;
+    float maximum = 0.0f;
+    for (size_t i = 0; i < count; i++)
+        maximum = fmaxf(maximum, fabsf(input[base + i]));
+    maximum = fmaxf(maximum, 1e-4f);
+    int scale_exponent = ceil_log2_positive(maximum / 448.0f);
+    if (scale_exponent < -127) scale_exponent = -127;
+    if (scale_exponent > 127) scale_exponent = 127;
+    uint8_t encoded_scale = (uint8_t)(scale_exponent + 127);
+    float scale = coli_e8m0_decode(encoded_scale);
+    scales[blk] = encoded_scale;
+    size_t i = 0;
+#ifdef __AVX2__
+    /* E4M3 round-to-nearest-even on the f32 bits: normals keep 3 mantissa
+     * bits, subnormals (below 2^-6) are multiples of 2^-9. Bit-identical
+     * to the scalar encode/decode below, NaN clamping included. */
+    __m256 scale8 = _mm256_set1_ps(scale);
+    for (; i + 8 <= count; i += 8) {
+        __m256 normalized = _mm256_max_ps(_mm256_set1_ps(-448.0f),
+            _mm256_min_ps(_mm256_div_ps(_mm256_loadu_ps(input + base + i), scale8),
+                          _mm256_set1_ps(448.0f)));
+        __m256i bits = _mm256_castps_si256(normalized);
+        __m256i sign = _mm256_and_si256(bits, _mm256_set1_epi32((int)0x80000000u));
+        __m256i magnitude = _mm256_and_si256(bits, _mm256_set1_epi32(0x7fffffff));
+        __m256i rounded = _mm256_add_epi32(magnitude, _mm256_add_epi32(
+            _mm256_set1_epi32(0x7ffff),
+            _mm256_and_si256(_mm256_srli_epi32(magnitude, 20), _mm256_set1_epi32(1))));
+        __m256 normal = _mm256_castsi256_ps(_mm256_and_si256(rounded,
+            _mm256_set1_epi32((int)0xfff00000u)));
+        __m256 absolute = _mm256_castsi256_ps(magnitude);
+        __m256 subnormal = _mm256_mul_ps(_mm256_round_ps(
+            _mm256_mul_ps(absolute, _mm256_set1_ps(512.0f)),
+            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), _mm256_set1_ps(1.0f / 512.0f));
+        __m256 quantized = _mm256_blendv_ps(normal, subnormal,
+            _mm256_cmp_ps(absolute, _mm256_set1_ps(0.015625f), _CMP_LT_OQ));
+        quantized = _mm256_castsi256_ps(_mm256_or_si256(
+            _mm256_castps_si256(quantized), sign));
+        _mm256_storeu_ps(output + base + i, _mm256_mul_ps(quantized, scale8));
+    }
+#endif
+    for (; i < count; i++) {
+        float normalized = fmaxf(-448.0f,
+                                 fminf(448.0f, input[base + i] / scale));
+        output[base + i] = coli_e4m3fn_decode(
+            coli_e4m3fn_encode(normalized)) * scale;
+    }
+}
+
 int coli_fp8_activation_qdq_ref(float *output, uint8_t *scales,
                                 const float *input, size_t length,
                                 size_t block_size) {
     if (!output || !scales || !input || !length || !block_size)
         return -1;
-    for (size_t base = 0; base < length; base += block_size) {
-        size_t count = length - base < block_size ? length - base : block_size;
-        float maximum = 0.0f;
-        for (size_t i = 0; i < count; i++)
-            maximum = fmaxf(maximum, fabsf(input[base + i]));
-        maximum = fmaxf(maximum, 1e-4f);
-        int scale_exponent = ceil_log2_positive(maximum / 448.0f);
-        if (scale_exponent < -127) scale_exponent = -127;
-        if (scale_exponent > 127) scale_exponent = 127;
-        uint8_t encoded_scale = (uint8_t)(scale_exponent + 127);
-        float scale = coli_e8m0_decode(encoded_scale);
-        scales[base / block_size] = encoded_scale;
-        size_t i = 0;
-#ifdef __AVX2__
-        /* E4M3 round-to-nearest-even on the f32 bits: normals keep 3 mantissa
-         * bits, subnormals (below 2^-6) are multiples of 2^-9. Bit-identical
-         * to the scalar encode/decode below, NaN clamping included. */
-        __m256 scale8 = _mm256_set1_ps(scale);
-        for (; i + 8 <= count; i += 8) {
-            __m256 normalized = _mm256_max_ps(_mm256_set1_ps(-448.0f),
-                _mm256_min_ps(_mm256_div_ps(_mm256_loadu_ps(input + base + i), scale8),
-                              _mm256_set1_ps(448.0f)));
-            __m256i bits = _mm256_castps_si256(normalized);
-            __m256i sign = _mm256_and_si256(bits, _mm256_set1_epi32((int)0x80000000u));
-            __m256i magnitude = _mm256_and_si256(bits, _mm256_set1_epi32(0x7fffffff));
-            __m256i rounded = _mm256_add_epi32(magnitude, _mm256_add_epi32(
-                _mm256_set1_epi32(0x7ffff),
-                _mm256_and_si256(_mm256_srli_epi32(magnitude, 20), _mm256_set1_epi32(1))));
-            __m256 normal = _mm256_castsi256_ps(_mm256_and_si256(rounded,
-                _mm256_set1_epi32((int)0xfff00000u)));
-            __m256 absolute = _mm256_castsi256_ps(magnitude);
-            __m256 subnormal = _mm256_mul_ps(_mm256_round_ps(
-                _mm256_mul_ps(absolute, _mm256_set1_ps(512.0f)),
-                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), _mm256_set1_ps(1.0f / 512.0f));
-            __m256 quantized = _mm256_blendv_ps(normal, subnormal,
-                _mm256_cmp_ps(absolute, _mm256_set1_ps(0.015625f), _CMP_LT_OQ));
-            quantized = _mm256_castsi256_ps(_mm256_or_si256(
-                _mm256_castps_si256(quantized), sign));
-            _mm256_storeu_ps(output + base + i, _mm256_mul_ps(quantized, scale8));
-        }
-#endif
-        for (; i < count; i++) {
-            float normalized = fmaxf(-448.0f,
-                                     fminf(448.0f, input[base + i] / scale));
-            output[base + i] = coli_e4m3fn_decode(
-                coli_e4m3fn_encode(normalized)) * scale;
-        }
+    size_t nblocks = (length + block_size - 1) / block_size;
+#ifdef _OPENMP
+    if (nblocks >= 4096 && !omp_in_parallel()) {
+        #pragma omp parallel for schedule(static)
+        for (int64_t blk = 0; blk < (int64_t)nblocks; blk++)
+            fp8_activation_qdq_block(output, scales, input, length, block_size, (size_t)blk);
+        return 0;
     }
+#endif
+    for (size_t blk = 0; blk < nblocks; blk++)
+        fp8_activation_qdq_block(output, scales, input, length, block_size, blk);
     return 0;
 }
 
