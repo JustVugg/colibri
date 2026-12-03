@@ -380,6 +380,10 @@ NVCCFLAGS += -Xcompiler=-include,$(CURDIR)/glibc_c23_math_compat.h
 endif
 endif
 endif
+# nvcc compiles one gencode target at a time by default; a multi-arch DLL (5-6 targets of one big .cu)
+# then keeps one core busy for its whole build. --threads 0 compiles the targets in parallel (same output).
+NVCC_THREADS ?= 0
+NVCCFLAGS += --threads $(NVCC_THREADS)
 # CUDA 13.1 host_config.h accepts only Visual Studio 2019-2022 and refuses
 # anything newer outright, so on a box with VS Build Tools 18 (MSVC 19.50)
 # EVERY nvcc target fails at the first #include with C1189 -- cuda-test,
