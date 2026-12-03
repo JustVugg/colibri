@@ -3049,11 +3049,11 @@ tests/test_topp$(EXE): tests/test_topp.c colibri.c $(VK_OBJ)
 
 # spec_exact.h: drawn drafts kept by min(1, p/q) follow the target exactly (Monte Carlo),
 # top-p ban-in-logits leak vs probability-space settle, nucleus vs full sort, rule gate.
-tests/test_spec_exact$(EXE): tests/test_spec_exact.c spec_exact.h
+tests/test_spec_exact$(EXE): tests/test_spec_exact.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 # DFlash2's host path selector: greedy bit-identical to the old one, drawn paths follow q.
-tests/test_dflash_select$(EXE): tests/test_dflash_select.c dflash_select.h spec_exact.h
+tests/test_dflash_select$(EXE): tests/test_dflash_select.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 # bench_topp is a microbenchmark (old qsort vs new heap partial-select, #335), NOT a test
@@ -3246,7 +3246,7 @@ tests/test_fp8_passthrough$(EXE): tests/test_fp8_passthrough.c
 
 # COLI_CUDA_F8_MMA's index maps, e4m3 pair widening and dispatch gate on the CPU
 # (f8_mma.h): a model of one f8m_group block against the direct dot, bit for bit.
-tests/test_f8_mma_idx$(EXE): tests/test_f8_mma_idx.c f8_mma.h quant.h
+tests/test_f8_mma_idx$(EXE): tests/test_f8_mma_idx.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 # Host-only: backend_cuda.h's format predicate is plain C, so its truth table is
