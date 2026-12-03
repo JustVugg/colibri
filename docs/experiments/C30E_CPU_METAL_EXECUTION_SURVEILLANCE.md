@@ -1,29 +1,24 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Resume anchor (2026-12-03; base checkpoint `50512409`):** E0 is approved
-static evidence. **E1 remains unqualified**; E2 and C31 have not begun.
-The bounded fixed-token first-divergence continuation below located a
-reproducible difference at target layer-0 IQ2 gate/up projection output, with
-identical input and quantized activation. This does **not** establish a Metal
-correctness failure or explain the older free-generation text divergence.
-The subsequent continuation below reproduces the first token split at output
-position 36 and isolates a material speculative-versus-ordinary state
-difference on Metal. The operation-level tolerance does not qualify that
-model-state difference; no kernel repair has been made.
-The latest target applicability and mandatory exit obligations are in the
-assessment below (§7, target applicability). Target CLI/serve ownership is
-independently approved within the process-owned, no-concurrent-destruction
-contract (see the latest continuation below). Next implement and independently
-review phase-aware IQ2 accounting, a source-linked isolated qualification
-binary and a fail-closed runtime preflight:
-verify target identity, effective configuration, registration coverage and actual
-per-phase dispatch/completion before any full-model comparison. Establish service
-and memory safety immediately before any model load. The static inventory tool
-described in the continuation below is only preparation, not that preflight.
-Target CPU/Metal numerical and KV/DeltaNet/speculative rollback state evidence,
-the unexplained historical logit divergence, safety coverage, fresh independent
-review and approval all remain open. The incompatible GLM fused-layer discrepancy
-and standalone GPU KV operations retain their documented deferrals.
+**Resume anchor (2026-12-03; checkout verified at `77f7f13d`):** branch
+`feature-IQ2_XXS`, HEAD `77f7f13dbc2df02712761e7e2507b8888017eeb2`, and the
+requested checkpoint is present. Tracked state was clean on entry; pre-existing
+untracked artifacts remain untouched. E0 is approved static evidence. **E1
+remains unqualified**; E2 and C31 have not begun. Existing fixed-token evidence
+locates the earliest observed difference at target layer-0 IQ2 gate/up output
+from identical inputs and quantized activations; that does not establish a Metal
+correctness failure or explain the earlier free-generation divergence. Matched
+fixed-prefix work reproduces a material Metal speculative-versus-ordinary
+state/token difference; the layer-0 discrepancy is an observation, not a root
+cause, and operation-level tolerance does not qualify model state. No kernel
+repair or tolerance change is justified. The target CLI/serve ownership gate is
+approved only within its process-owned, no-concurrent-destruction contract.
+Current work has corrected a phase-attribution hole in muxed decode and tightened
+focused phase/fallback tests; it has not qualified runtime mux attribution or
+closed target numerical/state gates. The preflight trust boundary, broader
+runtime-path failure accounting, independent review, KV/DeltaNet state and
+speculative qualification remain open. Preserve the Metal speculation safety
+gate, frozen artifacts and GLM/KV deferrals; do not begin E2 or C31.
 
 **Historical E1 lease handover:** E0 is **approved
 static evidence**; E1 is **active but safety-blocked**; E2 has **not begun**.
@@ -2212,6 +2207,95 @@ producer/verifier or runtime binding. An independent reviewer and
 the authority/trust root for qualification evidence must be
 designated before any E1 approval; do not self-certify this
 continuation or start E2/C31.
+
+#### Independent E1 continuation from checkpoint `77f7f13d` (2026-12-03; diagnostic, not qualification)
+
+**Checkout and preservation.** Verified branch `feature-IQ2_XXS`, HEAD
+`77f7f13dbc2df02712761e7e2507b8888017eeb2`; `77f7f13d` is HEAD and the latest
+checkpoint. Tracked files were clean before this continuation. Existing
+untracked `.meta-store/`, `c/.c30e-build/`, model/binary files, logs, C30d
+artifacts and unrelated documents were not modified or staged. Frozen
+`c/qwen36` and `c/qwen36.c30d` still hash to
+`be461e0dd59d530870e62095a35e6560e9aa71b982adc9a6e05bacd024792b91` and
+`f98b16a1c8cf10e67991c728f4cfab4e4942cf63947f53f00dabb129e8903c26`.
+No target model was loaded. At the read-only safety check, `ollama ps` showed no
+loaded model, only the Ollama service process was present, and system-wide free
+memory reported 68%; this is a point-in-time observation, not a preflight pass.
+
+**Numerical and state reassessment.** Re-read the isolated `v16` manifests, raw
+operation/layer dumps, phase logs, current CPU IQ2 decode path and Metal shader.
+The paired diagnostic evidence uses the same executable/model/prompt and fixed
+prefix, float16 KV, one OpenMP worker, cold state and no lookup/MTP; repeated
+CPU and Metal arms are internally byte-identical in the recorded operation and
+layer dumps. In layer 0, input row, selected expert IDs, quantized input codes
+and scales match; gate/up output is the first differing operation. The existing
+recorded max absolute difference there is `9.536743e-7`; this is far below the
+focused operation gate but does not bound propagated model-state error. The
+CPU and Metal paths decode the same IQ2_XXS grid/sign representation and apply
+the same quantized activation/scale factors, but accumulate/reduce in different
+floating-point arrangements. That makes reduction-order rounding a plausible
+hypothesis, not an independently established explanation or correctness
+oracle. No SIMD/kernel change or tolerance relaxation was made.
+
+The fixed-prefix verify comparison still shows a first-row layer-0 post-MoE
+difference, then amplification before some router top-k memberships diverge.
+The prior controlled snapshot probe found exact restoration of its measured
+DeltaNet/conv snapshot arrays and unchanged KV prefix length after the tested
+rejection; mismatches versus ordinary state already existed before the rollback
+swap. This supports a distinction between speculative-state propagation and a
+rollback-swap defect for that one rejection depth only. It does not establish
+accepted-prefix equivalence, acceptable numerical bounds, other reject depths,
+or general KV/DeltaNet consistency. Metal's `S=1` routed gate/up path and
+`S=2` CPU fallback use different arithmetic implementations; enabling the
+batched GPU path changes the observed divergence location but is not an oracle.
+The temporary lookup/MTP safety gate remains required. The original free-run
+first split and its historical logs remain separate from these controlled
+fixed-prefix findings.
+
+**Accounting and phase attribution.** Independent source review found that
+`serve_mux` uses `q36_step_rows` for ordinary batched decode without entering
+`q36_spec_begin`; this path did not set the independent E1 phase and could
+inherit `prefill`. Added an explicit `E1_PHASE_DECODE` assignment at that
+shared decode entry. `qwen36.c` compiles with the Metal/QPACK configuration, and
+`make -B qwen36-phase2-stats-check` passes after revising the fixture to invoke
+the real phase setter and assert pending CPU fallback is unpublished until
+completion. This source correction is compiled but not runtime-qualified under
+`serve_mux`; there is no claim that phase attribution is now complete for every
+request/lifecycle.
+
+The E1 ledger retains final CPU accounting at the caller's successful
+recomputation boundary. Strengthened `test_qwen36_iq2_dispatch_fallback.c` to
+assert that its injected **pre-submit** registered IQ2 failure and successful
+CPU fallback yield one completed CPU unit, zero completed GPU/discarded units,
+zero invalid records and no pending operation. The focused four-fixture owner
+runner passed with this assertion, including registered CPU fallback lifetime,
+pre-submit failure fallback, and mapped-expert sequential fallback. These tests
+are source-linked by the runner for source/object/binary hashes, but temporary
+binaries are removed and transitive headers are not all hashed. The standalone
+accounting state-machine test and nine preflight/inventory Python tests pass;
+they do not authenticate a manifest or qualify target runtime capture. The
+preflight's author-supplied `passed` fields remain an unresolved trust boundary.
+The injected failure is before submission, not a command-buffer fault; actual
+second-GEMV and later-batch-chunk failure paths and surfaced CPU failure remain
+open. The master’s earlier dispatch-abort probe tested the publication boundary,
+not those runtime failure paths.
+
+**Decision and next discriminating work.** No full-model replay was repeated:
+the preflight does not authenticate claims, and another target run would repeat
+known symptoms without establishing a better reference. Before such a run,
+independently review a small operation-level oracle that reconstructs the
+IQ2_XXS dot from the same packed weights and exact recorded activation codes,
+using controlled summation order/precision variants; compare that oracle to CPU
+and Metal for identical gate/up rows and verify the diagnostics are
+mutation-sensitive to a changed weight/code/scale. Keep the model-state test
+separate: after the primitive's result is characterized, compare ordinary and
+verify first-row residuals plus numeric DeltaNet/KV state at controlled
+rejection depths, with identical input/configuration and no router-instrumented
+schedule changes. Do not interpret hashes as numeric distance. Continue the
+separate runtime accounting thread with actual second-GEMV/later-chunk
+pre-submit failures and surfaced CPU failure; then obtain independent review
+and a trusted evidence authority before any target-model retry. E1 remains
+blocked; frozen artifacts and service remain unchanged.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

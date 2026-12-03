@@ -70,6 +70,15 @@ int main(void) {
     assert(coli_metal_register_checked(p, 16384));
     weight.gq_metal_len = 16384;
     assert(!setenv("COLI_METAL_IQ2_XXS", "1", 1));
+    q36_perf_init();
+    g_q36_perf_enabled = 0;
+    g_q36_e1_phase = E1_PHASE_DECODE;
+    memset(g_q36_e1_iq2_gpu_rows, 0, sizeof g_q36_e1_iq2_gpu_rows);
+    memset(g_q36_e1_iq2_cpu_rows, 0, sizeof g_q36_e1_iq2_cpu_rows);
+    memset(g_q36_e1_iq2_discarded_gpu_rows, 0, sizeof g_q36_e1_iq2_discarded_gpu_rows);
+    g_q36_e1_iq2_invalid = 0;
+    g_q36_e1_iq2_operations = 0;
+    memset(&g_q36_e1_pending_cpu, 0, sizeof g_q36_e1_pending_cpu);
     /* A successful real backend call establishes that the registered fixture
      * is dispatchable before the injected failure exercises matmul_d. */
     gq_act act = {0};
@@ -99,6 +108,11 @@ int main(void) {
     rc = pthread_join(r, NULL); assert(!rc);
     rc = pthread_join(d, NULL); assert(!rc);
     assert(free_boundary && !memcmp(output, reference, sizeof output));
+    assert(g_q36_e1_iq2_cpu_rows[E1_PHASE_DECODE] == 1 &&
+           g_q36_e1_iq2_gpu_rows[E1_PHASE_DECODE] == 0 &&
+           g_q36_e1_iq2_discarded_gpu_rows[E1_PHASE_DECODE] == 0 &&
+           g_q36_e1_iq2_operations == 1 && !g_q36_e1_iq2_invalid &&
+           !g_q36_e1_pending_cpu.valid);
     coli_metal_shutdown();
     puts("registered IQ2 backend dispatch failure -> CPU fallback drains before free: ok");
     return 0;

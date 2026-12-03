@@ -8832,6 +8832,8 @@ static int q36_seq_alloc(Model *m, Q36Seq *q) {
  * The CPU kernels give a row the same bits whatever S is, so each conversation gets
  * the logits it would alone. Decode rows are never an image's. S rows of logits. */
 static float *q36_step_rows(Model *m, const Q36Row *rows, const int *ids, int S) {
+    /* serve_mux uses this path for ordinary decode without q36_spec_begin(). */
+    g_q36_e1_phase = E1_PHASE_DECODE;
     Cfg *c = &m->c; int D = c->hidden;
     if (g_pilot && m->token_count > 0) {
         pthread_mutex_lock(&g_pilot_mx);
