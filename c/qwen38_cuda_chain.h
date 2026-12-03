@@ -1994,7 +1994,7 @@ static void q38cc_kv_down(Q38CChain *ch, Model *m, int i, int n, int pb) {
  * and LFRU tick) and the K/V rows follow from the ids after the frame. Off with
  * ROUTE_TRACE, the expert statistics dumps, a tier on more than one device, a format the
  * kernels do not take, or COLI_CUDA_CHAIN_MOE=0. */
-#define Q38CC_DM_ROWS 8
+#define Q38CC_DM_ROWS 12
 /* ---- the host pool -----------------------------------------------------------------------
  * The Vulkan tier's host pool, for this chain: the experts the card does not hold, in
  * page-locked RAM mapped into the device (cc_buf CC_DOWN: cached, the CPU reads it at its
