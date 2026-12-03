@@ -396,8 +396,9 @@ ColiMetalMoeHandle* coli_metal_moe_block_begin(int nb, int D, int Iinter, int fm
 int coli_metal_moe_block_end(ColiMetalMoeHandle *h, float *out);
 /* Abandon a submitted handle without consuming its output. The command buffer
  * still runs to completion (its completion handler releases any slab leases),
- * but the handle's shutdown admission is released immediately. Exactly-once:
- * a handle that was ended or abandoned is rejected by both terminals. */
+ * but the handle's shutdown admission is released immediately. The caller must
+ * invoke exactly one terminal, end or abandon, and must not use the handle
+ * afterwards or call either terminal concurrently. */
 void coli_metal_moe_block_abandon(ColiMetalMoeHandle *h);
 
 /*

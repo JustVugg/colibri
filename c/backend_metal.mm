@@ -1505,10 +1505,14 @@ extern "C" void coli_metal_owner_release(ColiMetalOwnerHold *h) { delete h; }
 #include <atomic>
 static std::atomic<bool> g_spin_run{false};
 static std::atomic<bool> g_spin_active{false};
+static std::mutex g_spin_control_mtx;
 static std::mutex g_spin_mtx;
 static std::condition_variable g_spin_cv;
 static std::thread g_spin_thr;
 extern "C" void coli_metal_spin_start(void) {
+  BackendCallGuard call;
+  if (!call.active) return;
+  std::lock_guard<std::mutex> control(g_spin_control_mtx);
   if (!g_dev || g_spin_run.exchange(true)) return;
   g_spin_active.store(true);
   g_spin_thr = std::thread([]{
@@ -1530,16 +1534,15 @@ extern "C" void coli_metal_spin_start(void) {
   g_spin_thr.detach();               // never joinable at exit (joinable global -> std::terminate)
 }
 extern "C" void coli_metal_spin_stop(void) {
-  if (!g_spin_run.exchange(false)) return;
-  // The detached thread reads shared pipelines; wait for its loop to exit before
-  // shutdown can clear them. Bounded so a wedged device cannot hang teardown.
+  std::lock_guard<std::mutex> control(g_spin_control_mtx);
+  g_spin_run.store(false);
+  // Never tear down shared state merely because a timeout elapsed.
   std::unique_lock<std::mutex> lk(g_spin_mtx);
-  g_spin_cv.wait_for(lk, std::chrono::seconds(5), [] { return !g_spin_active.load(); });
+  g_spin_cv.wait(lk, [] { return !g_spin_active.load(); });
 }
 
 extern "C" void coli_metal_shutdown(void) {
   std::lock_guard<std::mutex> lifecycle(g_registry_lifecycle_mtx);
-  coli_metal_spin_stop();
   std::vector<void *> retiring;
   {
     std::lock_guard<std::mutex> lk(g_slab_mtx);
@@ -1551,6 +1554,7 @@ extern "C" void coli_metal_shutdown(void) {
     std::unique_lock<std::mutex> lk(g_slab_mtx);
     g_guarded_calls_drained.wait(lk,[]{ return g_guarded_calls==0; });
   }
+  coli_metal_spin_stop();
   // The regular retirement path also joins an unregister already in progress.
   // Never wait for leases under the registry lock.
   for (void *base : retiring) coli_metal_unregister(base);

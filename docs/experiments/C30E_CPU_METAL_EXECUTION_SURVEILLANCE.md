@@ -778,6 +778,42 @@ recorded below before any qualification claim.
 
 #### E1 exhaustive public-operation coverage matrix (implementation checklist)
 
+**Correction on resume:** The matrix and L1–L4 entries below overstate coverage.
+Treat **every row as open or partial**, including rows labelled `done`, until
+the required lifetime contract and its corresponding controlled tests have
+been verified. In particular, closed-admission refusals do not prove safety of
+an already admitted call; a sequential slot register/unregister test does not
+prove concurrent slot destruction; and the owner-hold fixture does not exercise
+CPU fallback or unmapping. The async handle is freed at either terminal:
+subsequent or concurrent terminal calls are invalid, not safely rejected by
+its magic field. The five-second spinner wait can expire while the spinner is
+still running; it is not a join. Read-only device queries can also race
+shutdown, and `wrap()` can use caller-owned zero-copy memory, not just copies.
+The L1–L4 reported test outputs are retained as historical observations, not
+evidence that these rows or E1 have passed.
+
+**Immediate checklist:** establish owner-side synchronization before pointer
+acquisition and across fallback, including failed or unavailable registration;
+design async termination and shutdown without use-after-free or indefinite
+abandoned-handle waits; synchronize spinner start/stop and teardown; protect
+slot/tensor lifetime and status queries; then exercise actual in-flight paths,
+faults, partial registration unwind and mapping destruction with bounded,
+controlled tests. Numerical/model-state qualification must wait for that
+contract; the uncommitted elementwise/KDA microtest is exploratory only.
+
+**Resume spinner candidate:** `spin_start` now participates in admission, and
+start/stop are serialized. Shutdown closes admission, drains admitted calls,
+then waits for spinner exit without a timeout before device teardown. Thus a
+wedged device may block shutdown rather than allow unsafe teardown. The isolated
+`c/.c30e-build/iq2_resume` run exited 0 under a 90-second process timeout and
+reported `spin stop/shutdown ok`, but that sequential fixture does not prove a
+concurrent start/stop/shutdown race. Source SHA-256: backend
+`f280761cf57320bcf0c1249ee1c7adf98427c096c00a7888d273c01e39f1f8fd`;
+test source `51536c3af2b90e4ca6b176cb95a69544ed88f3fe192e7eae4c7b6ba6a55824d0`
+(uncommitted exploratory edits; verify exact hash before reuse); binary
+`3b201424597ec87ae27ba5f9784e4ca9781978025e95cff5f5b87b2d62fd8296`.
+This is not a lifetime safety pass.
+
 This is the authoritative implementation checklist for the E1 lifetime-safety
 contract. Every public `coli_metal_*` entry point declared in
 `c/backend_metal.h` is listed. Column meanings:
