@@ -4444,6 +4444,11 @@ static void gguf_zc_init(void) {
             int64_t sz = (int64_t)lseek(g_gg.fds[i], 0, SEEK_END);
             if (sz <= 0 || sz > (int64_t)0x7ffffffffffLL ||
                 compat_map_readonly(g_gg.fds[i], 0, (size_t)sz, &g_zc_map[i], &data)) {
+                for (int j=0; j<i; j++) {
+                    compat_unmap_readonly(&g_zc_map[j]);
+                    g_zc_base[j]=NULL; g_zc_size[j]=0;
+                }
+                g_zc_nfiles=0;
                 on = 0; break;
             }
             g_zc_base[i] = (const uint8_t *)data;
@@ -4511,6 +4516,8 @@ static void q36_iq2_zc_register(Model *m) {
         g_iq2_zc_state = 2; return;
     }
     int intervals = 0, failed = 0;
+    ColiMetalRange *ranges = NULL;
+    size_t capacity = 0;
     size_t bytes = 0;
     Cfg *c = &m->c;
     for (int L = 0; L < c->n_layers && !failed; L++) {
@@ -4545,16 +4552,25 @@ static void q36_iq2_zc_register(Model *m) {
                                                     cur + (uint64_t)maxchunk, page);
                     if (!stop) { failed++; break; }
                 }
-                if (stop <= cur ||
-                    !coli_metal_register_checked((void *)(g_zc_base[t->file] + cur),
-                                                 (size_t)(stop - cur))) {
+                if (stop <= cur || intervals == INT_MAX || stop-cur > SIZE_MAX-bytes) {
                     failed++; break;
                 }
+                if ((size_t)intervals == capacity) {
+                    if (capacity > SIZE_MAX/2/sizeof(*ranges)) { failed++; break; }
+                    capacity = capacity ? 2*capacity : 16;
+                    ColiMetalRange *p = realloc(ranges,capacity*sizeof(*ranges));
+                    if (!p) { failed++; break; }
+                    ranges = p;
+                }
+                ranges[intervals]=(ColiMetalRange){(void *)(g_zc_base[t->file]+cur),(size_t)(stop-cur)};
                 intervals++; bytes += (size_t)(stop - cur);
                 cur = stop;
             }
         }
     }
+    if (!failed && intervals && !coli_metal_register_ranges(ranges,intervals)) failed++;
+    free(ranges);
+    if (failed) { intervals=0; bytes=0; }
     g_iq2_zc_intervals = intervals;
     g_iq2_zc_failed = failed;
     g_iq2_zc_bytes = bytes;

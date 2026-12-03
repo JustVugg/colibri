@@ -838,7 +838,7 @@ Rows marked `partial` are implemented but not yet independently qualified.
 | # | Public operation | Reg / leases | Owner lifetime | Admission | Completion | Test | Status |
 |---|---|---|---|---|---|---|---|
 | 1 | `init` / `shutdown` / `available` | registry open flag | device+queue+pipelines | lifecycle mutex; close then drain | sync | shutdown/reinit regression | partial |
-| 2 | `register_checked` / `register` | publishes one registration | caller mapping; residency add before publish | lifecycle+registry mutex; refuses when closed | sync | registration lifetime (duplicate/overlap) | done |
+| 2 | `register_ranges` / `register_checked` / `register` | stages complete batch; publishes only after every range validates and wraps | caller owns mapping; active exact duplicate remains idempotent | lifecycle+registry mutex; refuses when closed | sync | `test_qwen36_metal_owner.c`: second shard fails during map; second interval overlaps a prior registration; verifies zero partial registrations, prior survives, retry publishes both | partial-registration cleanup tested |
 | 3 | `unregister` | retires tombstone, drains leases | caller may free only after drain | registry lock linearizes retirement | sync | two-joiner unregister fixture | done |
 | 4 | `max_buffer_length` / `stats` / `mem_info` | none | device read | none needed (read-only) | sync | n/a (pure query) | done |
 | 5 | `tensor_free` / `tensor_bytes` | wrap cache | tensor buffer | none (wait idle) | sync | copied-weight shutdown fixture | open |

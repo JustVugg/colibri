@@ -128,6 +128,10 @@ int coli_metal_iq2_xxs_multi(const int8_t *xq, const float *dx, int batch,
  * no device is initialised. */
 size_t coli_metal_max_buffer_length(void);
 int    coli_metal_register_checked(void *base, size_t len);
+typedef struct { void *base; size_t len; } ColiMetalRange;
+/* One mapping owner's ranges. On refusal no new interval is published.
+ * An exact active duplicate is idempotent, as for register_checked. */
+int coli_metal_register_ranges(const ColiMetalRange *ranges, size_t count);
 ColiMetalOwnerHold *coli_metal_owner_hold(void *base, size_t len);
 void coli_metal_owner_release(ColiMetalOwnerHold *hold);
 

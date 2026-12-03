@@ -1372,8 +1372,7 @@ extern "C" size_t coli_metal_max_buffer_length(void) {
   return g_dev ? (size_t)[g_dev maxBufferLength] : 0;
 }
 
-extern "C" int coli_metal_register_checked(void *base, size_t len) {
-  std::lock_guard<std::mutex> lifecycle(g_registry_lifecycle_mtx);
+static bool stage_registration(void *base, size_t len, std::vector<Slab> &pending) {
   const size_t pg=16384;
   if (!g_dev || !base || !len || ((uintptr_t)base%pg)!=0 || (len%pg)!=0 ||
       len>UINTPTR_MAX-(uintptr_t)base) return 0;
@@ -1381,14 +1380,9 @@ extern "C" int coli_metal_register_checked(void *base, size_t len) {
   // split before reaching here. Checked rather than assumed so a caller can
   // fail closed with a precise reason instead of falling back silently.
   if (len > (size_t)[g_dev maxBufferLength]) return 0;
-  id<MTLBuffer> b = [g_dev newBufferWithBytesNoCopy:base length:len
-                              options:g_res_opts deallocator:nil];
-  if (!b) return 0;
-  {
-    std::lock_guard<std::mutex> lk(g_slab_mtx);   // called from parallel expert_load threads
-    if (g_registry_closed) return 0;
-    const uintptr_t lo=(uintptr_t)base, hi=lo+len;
-    for (const auto &s : g_slabs) {
+  const uintptr_t lo=(uintptr_t)base, hi=lo+len;
+  for (const auto *table : {&g_slabs, &pending}) {
+    for (const auto &s : *table) {
       const auto &r=s.reg; const uintptr_t rlo=(uintptr_t)r->base, rhi=rlo+r->len;
       /* Exact duplicate is idempotent. Replacement and partial overlap are
        * refused: either can invalidate an old caller-owned mapping. */
@@ -1396,14 +1390,39 @@ extern "C" int coli_metal_register_checked(void *base, size_t len) {
         return r->state==SlabState::Active ? 1 : 0;
       if (lo < rhi && rlo < hi) return 0;
     }
-    auto r=std::make_shared<SlabRegistration>();
-    r->base=base; r->len=len; r->buf=b; r->generation=++g_slab_generation;
-    // Publish only after residency bookkeeping: a resolver or retirement must
-    // never observe a registration whose add has not yet happened.
-    resset_add(b);
-    g_slabs.push_back({std::move(r)});
+  }
+  id<MTLBuffer> b = [g_dev newBufferWithBytesNoCopy:base length:len
+                              options:g_res_opts deallocator:nil];
+  if (!b) return false;
+  auto r=std::make_shared<SlabRegistration>();
+  r->base=base; r->len=len; r->buf=b; r->generation=++g_slab_generation;
+  pending.push_back({std::move(r)});
+  return true;
+}
+extern "C" int coli_metal_register_ranges(const ColiMetalRange *ranges, size_t count) {
+  std::lock_guard<std::mutex> lifecycle(g_registry_lifecycle_mtx);
+  std::lock_guard<std::mutex> lk(g_slab_mtx);
+  if (g_registry_closed || !ranges || !count) return 0;
+  std::vector<Slab> pending;
+  try {
+    for (size_t i=0; i<count; ++i)
+      if (!stage_registration(ranges[i].base,ranges[i].len,pending)) return 0;
+    if (pending.size()>g_slabs.max_size()-g_slabs.size()) return 0;
+    size_t needed = g_slabs.size()+pending.size();
+    if (needed > g_slabs.capacity()) {
+      size_t growth = std::min(g_slabs.capacity(),g_slabs.max_size()-g_slabs.capacity());
+      g_slabs.reserve(std::max(needed,g_slabs.capacity()+growth));
+    }
+  } catch (const std::bad_alloc &) { return 0; }
+  for (auto &slab : pending) {
+    resset_add(slab.reg->buf);
+    g_slabs.push_back(std::move(slab));
   }
   return 1;
+}
+extern "C" int coli_metal_register_checked(void *base, size_t len) {
+  ColiMetalRange range={base,len};
+  return coli_metal_register_ranges(&range,1);
 }
 extern "C" void coli_metal_register(void *base, size_t len) {
   (void)coli_metal_register_checked(base,len);
