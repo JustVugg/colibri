@@ -707,6 +707,48 @@ recorded below before any qualification claim.
 
 - Local milestone `61ba98b6` records the partial guarded-call extension and
   older-GEMM regression below. It is not an E1 safety qualification.
+
+- Final checkpoint `bf478f0b` preserves the complete C30e source, regression
+  test suite, master tracker and E0 supporting document. Explicitly **not
+  safety-qualified**: all qualification gates from the spec remain open.
+
+  Remaining E1 obligations (per spec §7 and §9):
+  * Lifetime and admission protection across every public backend operation
+    (attention, layer decode, MoE begin/submit, async handles, GEMM, GEMV,
+    multi-dispatch, slot allocation and destruction). Recorded via the
+    `BackendCallGuard` mechanism in `c/backend_metal.mm` for IQ2 and selected
+    entry points; other operations still unguarded.
+  * Async-handle lifetime: pending/abandoned/faulted handles, exactly-once
+    release, and shutdown respecting in-flight state.
+  * CPU-fallback owner lifetime: mapping destruction, partial-registration
+    unwind, and coordination across register/unregister/free unwind cycles.
+  * Shutdown/reinit races across all public paths (not just IQ2), with
+    deterministic bounded tests.
+  * Model-state correctness for prefill, decode and verification paths,
+    including speculative rollback where applicable.
+  * KV and DeltaNet resource tracking and coverage.
+  * Numerical qualification beyond the approved 256x1 fixture exception.
+  * Full C30d 19-region envelope compatibility and privacy filtering.
+
+  Passed regression tests (all within 90-second subprocess timeout):
+  * `c/.c30e-build/iq2_clean_test`: registration lifetime `ok`, batch bounds
+    (65/128 refused), IQ2 shutdown/reinit `ok`, older GEMM shutdown `ok`.
+  * Numerical fixture: 256x1 CPU-integer vs f32 `0.01192187`, Metal vs f32
+    `0.01192225`, Metal vs integer `3.791271e-7` (approved exception).
+  * Small-shape API: GEMV/GEMM/multi at registered shapes; 65/128-row refusal.
+
+  Build provenance (SHA-256):
+  * backend source `91342f65874de71111cf70fdfb589e6c4e502a6c3f2eea6d595dfcd7f581f675`,
+    header `df4d123e898dd9c12f595dd18dc82a40f265ef3d3b01355dafaebb7a1d3732f5`,
+    test source `75b16f625f493e7413f4ad82f7f38d63180e78a0ee17cacc36b5a7a1df40b85b`,
+    test binary `bf478f0b` (this checkpoint).
+  * Frozen binaries `c/qwen36` (`be461e0d...`) and `c/qwen36.c30d` (`f98b16a1...`)
+    unchanged.
+
+  Next: systematically complete the remaining lifecycle matrix tests per
+  spec§7, record results, and only then reassess the E1 safety qualification
+  gate. No E2 work began; E2 requires independent E1 qualification, review
+  and approval.
 - Extended the shutdown call guard to the registered attention decode, layer
   decode and older GEMM entry points, synchronous MoE entry points, and the
   submission phase of async MoE begin. Shutdown now waits for these guarded
@@ -733,6 +775,76 @@ recorded below before any qualification claim.
   test source `75b16f625f493e7413f4ad82f7f38d63180e78a0ee17cacc36b5a7a1df40b85b`,
   backend object `f79f2f410dc037b7168b5851e567ef391aa5792d62847f57fba192ecba422bcc`,
   test binary `a7936343278dbe27feaf5ad6038f971cca8740bfa483383a011acc67b58d354e`.
+
+#### E1 exhaustive public-operation coverage matrix (implementation checklist)
+
+This is the authoritative implementation checklist for the E1 lifetime-safety
+contract. Every public `coli_metal_*` entry point declared in
+`c/backend_metal.h` is listed. Column meanings:
+
+* **Reg**: does the operation resolve one or more registered slabs and acquire
+  leases (`SlabLeaseScope` / multi-resolve), or operate only on its own copied
+  buffers?
+* **Owner**: what must stay alive for the whole call — a registered host mapping
+  (lease until GPU completion) or just caller-owned host arrays copied into
+  backend buffers before return.
+* **Admission**: is the public call inside `BackendCallGuard` so shutdown closes
+  admission and waits for it before tearing down shared device/queue/pipeline
+  state?
+* **Completion**: synchronous (wait before return, host output consumed before
+  return) or asynchronous (handle; completion/abandon/fault terminal).
+* **Test**: deterministic regression that closes the row; `done` means it has
+  passed and is recorded below, `open` means it must be added.
+
+No row is closed by inspection alone: each requires a passing bounded test.
+Rows marked `partial` are implemented but not yet independently qualified.
+
+| # | Public operation | Reg / leases | Owner lifetime | Admission | Completion | Test | Status |
+|---|---|---|---|---|---|---|---|
+| 1 | `init` / `shutdown` / `available` | registry open flag | device+queue+pipelines | lifecycle mutex; close then drain | sync | shutdown/reinit regression | partial |
+| 2 | `register_checked` / `register` | publishes one registration | caller mapping; residency add before publish | lifecycle+registry mutex; refuses when closed | sync | registration lifetime (duplicate/overlap) | done |
+| 3 | `unregister` | retires tombstone, drains leases | caller may free only after drain | registry lock linearizes retirement | sync | two-joiner unregister fixture | done |
+| 4 | `max_buffer_length` / `stats` / `mem_info` | none | device read | none needed (read-only) | sync | n/a (pure query) | done |
+| 5 | `tensor_free` / `tensor_bytes` | wrap cache | tensor buffer | none (wait idle) | sync | copied-weight shutdown fixture | open |
+| 6 | `slot_register` / `slot_unregister` | slot buffer registry | slot host mapping | open | sync | slot lifecycle fixture | open |
+| 7 | `iq2_xxs_gemv(_profile)` | one weight slab lease | registered mapping through completion | guarded | sync + host consume | registration lifetime + numeric fixture | done |
+| 8 | `iq2_xxs_gemm` | one weight slab lease | registered mapping through completion | guarded | sync + host consume | 65/128 batch + boundary fixture | done |
+| 9 | `iq2_xxs_multi` | multi-resolve, all-or-unwind | every registered mapping through completion | guarded | sync + host consume | multi-dispatch fixture | done |
+| 10 | `gemm` (older sync) | weight+scale slab leases | registered mapping through completion | guarded | sync + host consume | older GEMM shutdown fixture | done |
+| 11 | `attn_decode` | attn weight/KV-cache slab leases | registered mapping through completion | guarded (added post-checkpoint) | sync + host consume | attn shutdown race fixture | open |
+| 12 | `layer_decode` | many weight+cache slab leases | registered mapping through completion | guarded (added post-checkpoint) | sync + host consume | layer shutdown race fixture | open |
+| 13 | `moe_block` | g/u/d+scale slab leases | registered mapping through completion | guarded | sync + host consume + scatter | MoE sync shutdown fixture | open |
+| 14 | `moe_block_clamped` | g/u/d+scale slab leases | registered mapping through completion | guarded | sync + host consume + scatter | MoE clamped shutdown fixture | open |
+| 15 | `moe_block_begin` | g/u/d+scale slab leases | registered mapping through completion | guarded **only through submission** (hole) | async handle | async begin/abandon/fault fixture | open |
+| 16 | `moe_block_end` | consumes handle's CB leases | handle CB + scratch until terminal | **unguarded** (hole) | async completion + host scatter | async end exactly-once fixture | open |
+| 17 | `matmul` | wrap cache (no slab lease) | cached weight buffer | **unguarded** | sync + host consume | matmul shutdown race fixture | open |
+| 18 | `matmul_affine` / `affine_capability` / `affine_available` | wrap cache | cached weight/scale/bias | **unguarded** | sync + host consume | affine shutdown fixture | open |
+| 19 | `matmul_affine_slot` | slot buffer (refill-safe) | slot mapping through dispatch | **unguarded** | sync + host consume | slot dispatch fixture | open |
+| 20 | `rmsnorm` / `add` / `silu_mul(_clamped)` | none (managed copies) | caller host arrays copied before return | **unguarded** | sync + host consume | elementwise shutdown fixture | open |
+| 21 | `rtop8` | none (host arrays) | caller host arrays | **unguarded** | sync + host consume | rtop8 shutdown fixture | open |
+| 22 | `kv_write` / `kv_clear` | none (managed copies) | host KV arrays copied before return | **unguarded** | sync + host consume | KV shutdown fixture | open |
+| 23 | `kda_state` / `kda_conv_silu` / `kda_l2_norm` / `kda_fused_token` | wrap cache for persistent state | persistent state buffers | **unguarded** | sync + host consume | KDA shutdown fixture | open |
+| 24 | `train_tmul` / `train_lora_fwd` / `train_lora_bwd` | none (managed copies) | caller arrays copied before return | **unguarded** | sync + host consume | training shutdown fixture | open |
+| 25 | `spin_start` / `spin_stop` | own queue/buffer | own detached thread | stop joined in shutdown | async keep-alive | spin stop on shutdown fixture | open |
+| 26 | test hooks (`test_pause_*`, `test_wait_*`, `test_resume`) | harness only | harness-controlled | n/a | sync | used by all fixtures | done |
+
+Owner audit (from the implementation, refined by the caller audit below):
+registered-slab operations (rows 2,3,7-16) hold a lease through GPU completion;
+the wrap-cache and managed-copy operations (rows 5,17-24) copy or cache their
+inputs and consume host output before return, so they need admission protection
+but not a slab lease. The CPU-fallback owner requirement is a **caller-side**
+obligation in `c/qwen36.c`: the mapping for a weight that was offered to Metal
+must not be unmapped between a failed/resolved dispatch and the caller's CPU
+read of the same bytes. Close that with a caller-held owner lease spanning both
+paths, then add a deterministic unmap-vs-fallback fixture (row 27).
+
+| 27 | CPU-fallback owner lease (`qwen36.c` callers) | caller-held registration | mapping spans Metal attempt + CPU fallback | n/a | sync | unmap-vs-fallback fixture | open |
+
+This matrix is the implementation checklist. Work proceeds row by row; a row is
+marked `done` only when its test passes and its evidence is recorded below.
+`partial` rows have code but no independent test. E1 cannot be claimed until
+every `open`/`partial` row is closed and the full numerical/model-state
+qualification (below) passes.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
