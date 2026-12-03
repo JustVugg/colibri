@@ -75,6 +75,7 @@
 #include "coli_kv_plan.h"   /* COLI_KV_PLAN: the KV for the whole context at once */
 #include "vk_chain.h"
 #include "vk_kvsplit.h"
+#include "coli_event_log.h"   /* a KV cache that does not fit, a chain that gives up: in colibri-logs/gpu.log too */
 #include "vk_dmoe.h"
 
 #define Q36C_GGUF_ROWS 16   /* a GGUF's steps of more rows than this decline (q36c_forward) */
@@ -101,10 +102,13 @@ typedef struct {
     int cap;                                   /* positions the mirrors hold (q36c_mirror: grown with the context, at most kv_cap) */
     int host_cap;                              /* the host's kv_cap when they were planned (its sliding layers' form) */
     size_t keep;                               /* what the KV mirror leaves free before the prompt scratch exists (q36c_mirror) */
+    int beside_said;                           /* the mirror planned beside every expert, said once (q36c_mirror) */
+    int beside_cap;                            /* the positions that plan held (a mirror grown past them may shrink back) */
     int dev_rows;                              /* device KV rows a layer: cap, or the split's */
     int kvh, kvh_set;                          /* the mirrors in float16 (q36c_kvh_want), decided at the first */
     VkcKvSplit ks;                             /* the split past the device's budget (ks.on) */
     VkcBuf *prm;                               /* every norm / conv / DeltaNet parameter */
+    size_t o_hd[8]; VkcBuf *hdx;               /* prism.hadamard: each sign vector's offset in prm, a rotated input's rows */
     size_t *o_in, *o_post, *o_qn, *o_kn, *o_conv, *o_dn, o_final;
     size_t *o_snk;                             /* Flint: a layer's sink logits in prm */
     size_t *o_ra, *o_rf, *o_pre, *o_pf;        /* Muse Spark: residual gates (alpha | beta), pre_en, post_fn */
@@ -132,6 +136,9 @@ typedef struct {
     int pool_closed;   /* q36c_pool_off closed the places: a conversation that enters opens them again (q36c_pool_reopen) */
     unsigned long long conv_clock, conv_handed, mux_steps, mux_rows, mux_host_steps, pool_reopens, conv_shrinks, mirror_cuts;
     const Q36Row *mx_rows; Q36cConv **mx_conv;
+    int rows_lim;   /* a step's rows at most, once the device refused a larger step's scratch its budget showed free (#3170) */
+    size_t kv_given;   /* the KV split's room given to the steps after the device refused their scratch beside it (#3170) */
+    size_t kv_short;   /* what the device refused of the KV mirrors' plans, kept free at every plan after (#3170) */
 } Q36Chain;
 
 static int g_vk_chain = 0;     /* COLI_VK_CHAIN decided on, and the chain's pipelines are up */
@@ -310,6 +317,12 @@ static Q36Chain *q36c_setup_dev(Model *m, int d) {
                 c->head_dim, c->dn_kdim, c->dn_vdim);
         return NULL;
     }
+    if (g_hd_block && (!vkc_hadamard_ready() || g_hd_block > 4096 || c->n_experts > 0 || c->muse || c->lfm3)) {
+        fprintf(stderr, "[VK] qwen36 chain: %s; per-matrix path\n", !vkc_hadamard_ready() ?
+                "no prism.hadamard rotation (chain_hadamard.spv)" :
+                "prism.hadamard's rotation on the chain covers the dense Qwen3.5 layers and blocks up to 4096 only");
+        return NULL;
+    }
     VkcFit *fit = d ? &g_q36c_fit2 : g_q36c_fit_on ? &g_q36c_fit : NULL;
     int lo = d ? g_q36c_fit.n : 0, n = fit ? fit->n : L;
     ch->lo = lo;
@@ -347,6 +360,7 @@ static Q36Chain *q36c_setup_dev(Model *m, int d) {
         }
     }
     ch->o_final = np; np += D;
+    for (int k = 0; k < g_hd_n; k++) { ch->o_hd[k] = np; np += (size_t)g_hd_width[k]; }   /* prism.hadamard's signs */
     float *arena = calloc(np, sizeof(float));
     if (!arena) return NULL;
     for (int i = lo; i < lo + n; i++) {
@@ -376,6 +390,7 @@ static Q36Chain *q36c_setup_dev(Model *m, int d) {
         }
     }
     memcpy(arena + ch->o_final, m->final_norm, D * sizeof(float));
+    for (int k = 0; k < g_hd_n; k++) memcpy(arena + ch->o_hd[k], g_hd_sign[k], (size_t)g_hd_width[k] * sizeof(float));
     ch->prm = vkc_buf(np * sizeof(float), VKC_DEV);
     int ok = ch->prm && vkc_begin() && vkc_write(ch->prm, 0, arena, np * sizeof(float)) && vkc_submit(1);
     free(arena);
@@ -675,7 +690,26 @@ static int q36c_bufs(Q36Chain *ch, Model *m, int rows) {
              q36c_res(&ch->cs, 2 * r * c->rotary_dim, VKC_UP);
     if (ok && m->kv_ring)   /* the sliding layers' rings: a long step's window, linear (the window's rows before it and its own) */
         ok = q36c_res(&ch->kg, (r + c->window) * kvo, VKC_DEV) && q36c_res(&ch->vg, (r + c->window) * kvo, VKC_DEV);   /* floats: a float16 mirror's fit */
+    if (ok && g_hd_block) {   /* prism.hadamard: a rotated input, as wide as the widest sign vector */
+        int wmax = 0;
+        for (int k = 0; k < g_hd_n; k++) if (g_hd_width[k] > wmax) wmax = g_hd_width[k];
+        ok = q36c_res(&ch->hdx, r * (size_t)wmax, VKC_DEV);
+    }
     return ok;
+}
+/* prism.hadamard (qwen36.c q36_hd_row): a matrix the file rotated reads its input rows rotated, into ch->hdx first;
+ * any other is vkc_matmul as before (the CUDA chain's q36cc_mm) */
+static int q36c_hd_in(Q36Chain *ch, const QW *w, VkcBuf *x, size_t xo, int n) {
+    int k = 0;
+    while (k < g_hd_n && g_hd_width[k] != w->I) k++;
+    if (k == g_hd_n || !ch->hdx || (size_t)n * w->I * sizeof(float) > vkc_bytes(ch->hdx)) return 0;
+    VkcHadamard p = {(uint32_t)n, (uint32_t)w->I, (uint32_t)g_hd_block, (uint32_t)(w->hd_rep > 1 ? w->hd_rep : 1), (uint32_t)w->hd_nk,
+                     (uint32_t)xo, 0, (uint32_t)ch->o_hd[k], 1.f / sqrtf((float)g_hd_block)};
+    return vkc_hadamard(x, ch->prm, ch->hdx, &p);
+}
+static int q36c_mm(Q36Chain *ch, const QW *w, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int n) {
+    if (!w->hd) return vkc_matmul(vk_qw_tensor(w), x, xo, y, yo, n);
+    return q36c_hd_in(ch, w, x, xo, n) && vkc_matmul(vk_qw_tensor(w), ch->hdx, 0, y, yo, n);
 }
 /* The mirrors in float16 where the host's cache is (q36_kv16) and the device reads one
  * (vkc_kvh_ready): the host's numbers in half the memory and half a decode step's reads after
@@ -754,6 +788,7 @@ static size_t q36c_late_bytes(Model *m, int ctx) {
  * of context, whose tier then held 1.41 GiB of experts against 3.67 at 8K (decode 43.1
  * against 49.4 tok/s on an RTX PRO 4000 at 7.4 GB). */
 #define Q36C_KV_MARGIN ((size_t)256 << 20)
+#define Q36C_BESIDE_ROWS 2048   /* the prompt chunk a mirror planned beside every expert leaves room for */
 static int q36c_mirror(Q36Chain *ch, Model *m, int need) {
     Cfg *c = &m->c; int KV = c->kv_heads;
     if (need < 1) need = 1;
@@ -767,7 +802,9 @@ static int q36c_mirror(Q36Chain *ch, Model *m, int need) {
      * card's room a short conversation decoded at 61-71 tok/s against 75-91 before it (#2733). One
      * device, the chain's whole stack (the tier's room is the primary's). */
     size_t owed = 0;
-    if (!coli_kv_plan() && ch->cap > 0 && ch->d == 0 && !q36c_of(m, 1) && ch->cap > 2 * (need > Q36C_KV_START ? need : Q36C_KV_START)) {
+    /* planned beside every expert (below), a mirror grown past that plan goes the same way: the tier has its room back */
+    if ((!coli_kv_plan() || (ch->beside_cap > 0 && ch->cap > ch->beside_cap)) && ch->cap > 0 && ch->d == 0 && !q36c_of(m, 1) &&
+        ch->cap > 2 * (need > Q36C_KV_START ? need : Q36C_KV_START)) {
         for (int i = ch->lo; i < ch->lo + ch->n; i++) {
             if (!c->is_attn[i]) continue;
             owed += vkc_bytes(ch->kc[i]) + vkc_bytes(ch->vc[i]);
@@ -777,13 +814,14 @@ static int q36c_mirror(Q36Chain *ch, Model *m, int need) {
         ch->kvh_set = 0;   /* every mirror went: float16 again where a split had made them float32 */
         ch->cap = 0; ch->dev_rows = 0; ch->mirror_cuts++;
     }
-    int cap = ch->cap;
+    int cap = ch->cap, planned = 0;
     if (cap >= need) {
         if (ch->host_cap == m->kv_cap) return 1;
         /* the host's capacity moved: a sliding layer may have turned from its first rows into a
          * ring (q36c_ring), the rest keep theirs */
     } else if (coli_kv_plan() && top >= need) {
         cap = top;   /* planned: the whole context at the first forward, whole or split, never grown (coli_kv_plan.h) */
+        planned = 1;
     } else {
         cap = need + (need / 8 > 1024 ? need / 8 : 1024);
         if (cap < Q36C_CONV_ROWS) cap = Q36C_CONV_ROWS;
@@ -799,6 +837,39 @@ static int q36c_mirror(Q36Chain *ch, Model *m, int need) {
     int leq = nf + (nr ? (int)(((size_t)nr * m->kv_ring + cap - 1) / cap) : 0);
     size_t held = 0;
     for (int i = ch->lo; i < ch->lo + ch->n; i++) if (c->is_attn[i] && ch->kc[i]) held += vkc_bytes(ch->kc[i]) + vkc_bytes(ch->vc[i]);
+    /* Planned, where the whole context's mirror would send experts out of a tier that holds every one of the model's
+     * (vkt_holds_all): the plan takes the positions the device has room for beside them and a prompt chunk of
+     * Q36C_BESIDE_ROWS rows, and past them the mirror grows as without the plan (an eighth more a time), taking from
+     * the tier only when a conversation reaches there. Before, Qwen3-Coder-30B UD-Q4_K_XL at the 64K default context
+     * on an RTX PRO 4000 gave the tier's 5.25 GiB (1986 of its 6144 experts) to positions a chat never reached, at the
+     * first request: decode 27-48 tok/s and a 2.6K-token prompt at 539 tok/s, against 106-107 and 2492 with every
+     * expert on the card (--ctx 16384). Not for a second device's layers (their tier is the primary's). */
+    int beside = 0;   /* once planned so, a growth past it stays an eighth more (the tier then holds fewer than all) */
+    if (planned && cap > need && !ch->d && nf > 0 && (ch->beside_said || vkt_holds_all())) {
+        const size_t av = vkc_dev_avail() + held, rings = nr ? (size_t)nr * m->kv_ring * row : 0;
+        const size_t floor = (size_t)Q36C_BESIDE_ROWS * q36c_chunk_row_bytes(ch, m) + vkt_stage_room() + Q36C_KV_MARGIN;
+        size_t room = av / 10 * 8;   /* vkc_kv_plan_need's: the mirror whole in four fifths of the free memory */
+        if (av > floor && av - floor < room) room = av - floor;
+        if (av <= floor) room = 0;
+        const long fit = room > rings ? (long)((room - rings) / ((size_t)nf * row)) : 0;
+        if (fit < cap) {
+            int grow = need + (need / 8 > 1024 ? need / 8 : 1024);
+            if (grow < Q36C_CONV_ROWS) grow = Q36C_CONV_ROWS;
+            grow = (grow + 1023) / 1024 * 1024;
+            int c2 = fit > grow ? (int)(fit / 1024 * 1024) : grow;
+            if (c2 > top) c2 = top;
+            if (c2 >= need && c2 < cap) {
+                cap = c2; beside = 1;
+                if (fit >= grow) ch->beside_cap = cap;   /* the plan's own size, not a growth past it */
+                leq = nf + (nr ? (int)(((size_t)nr * m->kv_ring + cap - 1) / cap) : 0);
+                if (!ch->beside_said) {
+                    ch->beside_said = 1;
+                    fprintf(stderr, "[VK] qwen36 chain: the KV mirror for the whole context (%d positions) would send experts out "
+                                    "of the tier; %d positions planned beside every expert, the mirror grows past them\n", top, cap);
+                }
+            }
+        }
+    }
     /* the full layers' rows past Q36C_KV_START come out of the tier where the device lacks
      * them, so a long conversation's prompt chunks are the size a short one's are: once the
      * prompt scratch exists, what it lacks for a chunk of the most rows stays free (and a
@@ -848,7 +919,8 @@ static int q36c_mirror(Q36Chain *ch, Model *m, int need) {
      * Qwen3.6 on an 8 GB card's room, a 44K-token prompt took the 498 MiB the mirror lacked
      * from the tier, split, and ran past 25 minutes (#2733) */
     size_t target = more + keep;
-    {
+    if (beside) target = more + Q36C_KV_MARGIN;   /* the room it was sized to: from the tier only what the device lacks */
+    else {
         const size_t whole = (size_t)leq * cap * row / 8 * 10 + ((size_t)1 << 20);
         /* one that can split asks a margin more: asked to the plan's edge, the tier's 498 MiB left
          * the free memory the driver then reported short of it, and the mirror split anyway */
@@ -861,12 +933,40 @@ static int q36c_mirror(Q36Chain *ch, Model *m, int need) {
     if (ch->cap && cap != ch->cap)
         fprintf(stderr, "[VK] qwen36 chain: the KV mirror grows from %d to %d positions (%.1f MiB more, %.1f MiB of them from the "
                         "expert tier)\n", ch->cap, cap, more / 1048576.0, took / 1048576.0);
-    int plan = ch->n_attn ? vkc_kv_plan(&ch->ks, q36c_name(ch), leq, row, cap, 1, 0, held) : 1;
+    /* a split leaves a step its room: the scratch of 256 rows and the margin (#3170: the split took four fifths of
+     * what the weights left and a step found none, the whole prompt on the CPU) */
+    const size_t step_room = (size_t)256 * q36c_chunk_row_bytes(ch, m) + Q36C_KV_MARGIN;
+    const size_t plan_av = vkc_dev_avail() + held, row_whole = row;
+    /* A device whose budget shows memory it does not give refuses the mirror the plan sized to that budget (#3170: a
+     * V100 with its weights mapped took the split's 1496 MiB from four fifths of a budget, the first layers' mirrors
+     * held 1.4 GB, the step's one row was refused and the whole prompt went to the CPU): what this pass took goes back
+     * and the plan runs again with a quarter of what it put on the device kept free, at most three times. */
+    size_t extra = ch->kv_short;   /* what earlier plans learnt the device refuses */
+    int plan = 0;
+    for (int attempt = 0; ; attempt++) {
+    g_vkc_kv_keep = step_room + extra + ch->kv_given;
+    g_vkc_kv_quiet = ch->kvh;   /* a float16 mirror that would split is planned again as floats: that plan says it */
+    plan = ch->n_attn ? vkc_kv_plan(&ch->ks, q36c_name(ch), leq, row, cap, 1, 0, held) : 1;
+    g_vkc_kv_quiet = 0;
     if (plan && ch->ks.on && ch->kvh) {   /* the split reads float32: the mirrors go back to it, planned again */
         fprintf(stderr, "[VK] qwen36 chain: the KV mirror splits past the device's budget: float32 from here on\n");
         vkc_kv_free(&ch->ks); ch->kvh = 0; row *= 2;
         for (int i = ch->lo; i < ch->lo + ch->n; i++) ch->kv_rows[i] = -1;   /* every mirror again, as floats */
         plan = vkc_kv_plan(&ch->ks, q36c_name(ch), leq, row, cap, 1, 0, held);
+    }
+    g_vkc_kv_keep = 0;
+    if (plan && ch->ks.on && leq > 0 && row_whole > 0 && !attempt) {   /* the context the device would hold whole, said once a size */
+        const size_t room = plan_av > step_room ? plan_av - step_room : 0;
+        long whole = (long)((room / 10 * 8) / ((size_t)leq * row_whole));
+        if (whole > cap) whole = cap;
+        static int said_cap;
+        if (said_cap != cap) {
+            said_cap = cap;
+            coli_event("[VK] qwen36 chain: the KV cache for %d positions does not fit beside the weights on this device "
+                       "(%.2f GiB free for it and a step): about %ld positions would fit whole (--ctx %ld); past them a "
+                       "layer keeps %d positions on the device and reads the rest from RAM", cap, plan_av / 1073741824.0,
+                       whole, whole / 256 * 256, ch->ks.rows);
+        }
     }
     if (!plan) { ch->cap = 0; return 0; }
     if (ch->ks.on && (c->attn_sinks || c->win_layer)) {   /* the split's attention knows no window or sinks */
@@ -886,7 +986,32 @@ static int q36c_mirror(Q36Chain *ch, Model *m, int need) {
         ch->kv_rows[i] = rows;
         ch->kc[i] = vkc_buf((size_t)KV * ch->kv_rows[i] * c->k_head_dim * q36c_kves(ch), VKC_DEV);
         ch->vc[i] = vkc_buf((size_t)KV * ch->kv_rows[i] * c->k_head_dim * q36c_kves(ch), VKC_DEV);
-        if (!ch->kc[i] || !ch->vc[i]) { ch->cap = 0; return 0; }
+        if (!ch->kc[i] || !ch->vc[i]) break;
+    }
+    int refused = 0;
+    size_t on_dev = 0;   /* what this plan puts on the device */
+    for (int i = ch->lo; i < ch->lo + ch->n; i++) {
+        if (!c->is_attn[i]) continue;
+        if (!ch->kc[i] || !ch->vc[i]) refused = 1;
+        on_dev += (size_t)2 * KV * (q36c_ring(m, i) ? m->kv_ring : ch->dev_rows) * c->k_head_dim * q36c_kves(ch);
+    }
+    if (!refused) break;
+    for (int i = ch->lo; i < ch->lo + ch->n; i++) {   /* nothing of this pass stays: the next plan, or the per-matrix path, has it */
+        if (!c->is_attn[i]) continue;
+        vkc_free(ch->kc[i]); vkc_free(ch->vc[i]); ch->kc[i] = ch->vc[i] = NULL;
+        ch->kv_valid[i] = 0; ch->kv_rows[i] = -1;
+    }
+    vkc_kv_free(&ch->ks);
+    held = 0;   /* the device's free memory has the mirrors back */
+    const size_t cut = on_dev / 4 > Q36C_KV_MARGIN ? on_dev / 4 : Q36C_KV_MARGIN;
+    if (attempt >= 3 || !ch->n_attn) {
+        coli_event("[VK] qwen36 chain: the device refused the KV cache's %.0f MiB on it %d times, its budget showing them "
+                   "free; the per-matrix path", on_dev / 1048576.0, attempt + 1);
+        ch->cap = 0; return 0;
+    }
+    coli_event("[VK] qwen36 chain: the device refused the KV cache's %.0f MiB on it, its budget showing them free; "
+               "planned again with %.0f MiB more kept free", on_dev / 1048576.0, (extra + cut) / 1048576.0);
+    extra += cut; ch->kv_short = extra;
     }
     ch->cap = cap; ch->host_cap = m->kv_cap;
     if (owed) {
@@ -1426,7 +1551,7 @@ static int q36c_attn_out(Q36Chain *ch, Model *m, Layer *l, int n) {
         VkcEw g = {VKC_EW_HEADGATE, n * H * hd, hd, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
         if (!vkc_ew(ch->ctx, ch->ctx, ch->agb, NULL, NULL, &g)) return 0;
     }
-    return vkc_matmul(vk_qw_tensor(&l->o), ch->ctx, 0, ch->tmp, 0, n);
+    return q36c_mm(ch, &l->o, ch->ctx, 0, ch->tmp, 0, n);
 }
 /* The attention's rows before its cache: q, k and v, their norms and RoPE, K and V as the
  * host's cache holds them */
@@ -1435,9 +1560,9 @@ static int q36c_attn_qkv(Q36Chain *ch, Model *m, Layer *l, int i, int n) {
     int H = c->q_heads, KV = c->kv_heads, hd = c->head_dim, qdim = c->q_head_dim, kvd = c->k_head_dim;
     int qo = H * qdim, kvo = KV * kvd, half = c->rotary_dim / 2;
     if (c->nope_layer && c->nope_layer[i]) half = 0;   /* Flint: a layer without RoPE */
-    int ok = vkc_matmul(vk_qw_tensor(&l->q), ch->nrm, 0, ch->q, 0, n) &&
-             vkc_matmul(vk_qw_tensor(&l->k), ch->nrm, 0, ch->k, 0, n) &&
-             vkc_matmul(vk_qw_tensor(&l->v), ch->nrm, 0, ch->v, 0, n);
+    int ok = q36c_mm(ch, &l->q, ch->nrm, 0, ch->q, 0, n) &&
+             q36c_mm(ch, &l->k, ch->nrm, 0, ch->k, 0, n) &&
+             q36c_mm(ch, &l->v, ch->nrm, 0, ch->v, 0, n);
     if (ok && (c->muse || c->lfm3)) ok = vkc_matmul(vk_qw_tensor(&l->ag), ch->nrm, 0, ch->agb, 0, n);
     /* LFM3: a sliding layer's angles are the second table (q36c_forward_seg) */
     const int cso = c->lfm3 && c->win_layer && c->win_layer[i] ? ch->rows * c->rotary_dim : 0;
@@ -1560,8 +1685,8 @@ static int q36c_shortconv_mx(Q36Chain *ch, Model *m, Layer *l, int i, int n, int
 static int q36c_deltanet(Q36Chain *ch, Model *m, Layer *l, int i, int n, int c0, int ns) {
     Cfg *c = &m->c;
     int vh = c->dn_vheads, CD = c->dn_conv_dim, vd = vh * c->dn_vdim;
-    int ok = vkc_matmul(vk_qw_tensor(&l->dn_qkv), ch->nrm, 0, ch->qkv, 0, n) &&
-             vkc_matmul(vk_qw_tensor(&l->dn_z), ch->nrm, 0, ch->z, 0, n) &&
+    int ok = q36c_mm(ch, &l->dn_qkv, ch->nrm, 0, ch->qkv, 0, n) &&
+             q36c_mm(ch, &l->dn_z, ch->nrm, 0, ch->z, 0, n) &&
              vkc_matmul(ch->t_ab[i], ch->nrm, 0, ch->ab, 0, n);
     int segs = ns > 1 ? ns : 1;
     for (int r = 0; r < segs && ok; r++) {
@@ -1575,7 +1700,7 @@ static int q36c_deltanet(Q36Chain *ch, Model *m, Layer *l, int i, int n, int c0,
         ok = vkc_dnconv(ch->qkv, ch->prm, ch->ring[i], ch->cv, cs, &cp) &&
              vkc_dnrec(c->dn_kdim, ch->cv, ch->ab, ch->z, ch->rec[i], ch->prm, ch->dny, rs, &rp);
     }
-    return ok && vkc_matmul(vk_qw_tensor(&l->dn_out), ch->dny, 0, ch->tmp, 0, n);
+    return ok && q36c_mm(ch, &l->dn_out, ch->dny, 0, ch->tmp, 0, n);
 }
 /* A multiplexed step's rows (ch->mx_rows from c0): the projections over all of them, each
  * row's cache, attention and DeltaNet on its own conversation's place (one row each) */
@@ -1608,8 +1733,8 @@ static int q36c_attention_mx(Q36Chain *ch, Model *m, Layer *l, int i, int n, int
 static int q36c_deltanet_mx(Q36Chain *ch, Model *m, Layer *l, int i, int n, int c0) {
     Cfg *c = &m->c;
     int vh = c->dn_vheads, CD = c->dn_conv_dim, vd = vh * c->dn_vdim;
-    int ok = vkc_matmul(vk_qw_tensor(&l->dn_qkv), ch->nrm, 0, ch->qkv, 0, n) &&
-             vkc_matmul(vk_qw_tensor(&l->dn_z), ch->nrm, 0, ch->z, 0, n) &&
+    int ok = q36c_mm(ch, &l->dn_qkv, ch->nrm, 0, ch->qkv, 0, n) &&
+             q36c_mm(ch, &l->dn_z, ch->nrm, 0, ch->z, 0, n) &&
              vkc_matmul(ch->t_ab[i], ch->nrm, 0, ch->ab, 0, n);
     for (int s = 0; s < n && ok; s++) {
         Q36cConv *v = ch->mx_conv[c0 + s];
@@ -1621,7 +1746,7 @@ static int q36c_deltanet_mx(Q36Chain *ch, Model *m, Layer *l, int i, int n, int 
         ok = vkc_dnconv(ch->qkv, ch->prm, v->ring[i], ch->cv, NULL, &cp) &&
              vkc_dnrec(c->dn_kdim, ch->cv, ch->ab, ch->z, v->rec[i], ch->prm, ch->dny, NULL, &rp);
     }
-    return ok && vkc_matmul(vk_qw_tensor(&l->dn_out), ch->dny, 0, ch->tmp, 0, n);
+    return ok && q36c_mm(ch, &l->dn_out, ch->dny, 0, ch->tmp, 0, n);
 }
 /* A multiplexed step's places, before its frame: a DeltaNet state the host holds goes up,
  * and every KV row a place lacks below its row's position (the rows the host's path or a
@@ -1674,10 +1799,10 @@ static int q36c_shared(Q36Chain *ch, Model *m, Layer *l, int i, int n) {
     int ok = 1, SI = l->sh_I;   /* shared_inter, or a Flint dense layer's MLP width */
     if (SI > 0) {
         VkcEw p = {VKC_EW_SWIGLU, n * SI, SI, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-        ok = vkc_matmul(vk_qw_tensor(&l->sh_g), ch->h2, 0, ch->gs, 0, n) &&
-             vkc_matmul(vk_qw_tensor(&l->sh_u), ch->h2, 0, ch->us, 0, n) &&
+        ok = q36c_mm(ch, &l->sh_g, ch->h2, 0, ch->gs, 0, n) &&
+             q36c_mm(ch, &l->sh_u, ch->h2, 0, ch->us, 0, n) &&
              vkc_ew(ch->hs, ch->gs, ch->us, NULL, NULL, &p) &&
-             vkc_matmul(vk_qw_tensor(&l->sh_d), ch->hs, 0, ch->ds, 0, n);
+             q36c_mm(ch, &l->sh_d, ch->hs, 0, ch->ds, 0, n);
     }
     if (ok && ch->t_sg[i]) ok = vkc_matmul(ch->t_sg[i], ch->h2, 0, ch->sgd, 0, n);
     return ok;
@@ -1792,7 +1917,9 @@ static int q36c_forward_seg(Model *m, Q36Chain *ch, float *xh, int S, int pos_ba
         q36c_conv_load(ch, ch->conv_cur);
         if (!mirror_ok) { q36c_pool_off(ch, m); mirror_ok = q36c_mirror(ch, m, pos_base + S); }
     } else mirror_ok = q36c_mirror(ch, m, pos_base + S);
-    int CH = mirror_ok ? q36c_chunk_rows(ch, m) : 1, rows = S < CH ? S : CH;
+    int CH = mirror_ok ? q36c_chunk_rows(ch, m) : 1;
+    if (ch->rows_lim > 0 && CH > ch->rows_lim) CH = ch->rows_lim;
+    int rows = S < CH ? S : CH;
     if (ch->ks.on && rows > ch->ks.chunk) rows = ch->ks.chunk;   /* a step's rows fit the split's window */
     int half = c->rotary_dim / 2;
     if (m->snap_rows > 0 && !q36c_spec_slots(ch, m, m->snap_rows)) {
@@ -1811,13 +1938,57 @@ static int q36c_forward_seg(Model *m, Q36Chain *ch, float *xh, int S, int pos_ba
         if (srows > top) srows = top;
         if (srows < rows) srows = rows;
     }
-    if (!mirror_ok || !q36c_scratch(ch, m, srows) || (lf && !q36c_res(&ch->lfd, (size_t)L * 3 * D, VKC_DOWN)) ||
+    int sok = mirror_ok && q36c_scratch(ch, m, srows);
+    /* a device whose budget shows memory it does not give refuses the scratch its free memory sized (#3170: after
+     * the KV split planned again, a V100's steps of 512 rows). Past 256 rows the step is halved; at 256 the split
+     * gives the step its room (the mirror planned again with that much more kept free, at most twice: 16-row
+     * steps took a 21K-token prompt 1346 s against 971 with 256); past that halved again, down to 16 rows, the
+     * ceiling kept. */
+    for (int give = 0; mirror_ok && !sok && srows > 16; ) {
+        if (srows <= 256 && ch->ks.on && !ch->conv && give < 2) {
+            const size_t more = (size_t)srows * q36c_chunk_row_bytes(ch, m);
+            for (int i = ch->lo; i < ch->lo + ch->n; i++) {
+                if (!c->is_attn[i]) continue;
+                vkc_free(ch->kc[i]); vkc_free(ch->vc[i]); ch->kc[i] = ch->vc[i] = NULL;
+                ch->kv_rows[i] = -1; ch->kv_valid[i] = 0;
+            }
+            vkc_kv_free(&ch->ks); ch->cap = 0; ch->mirror_cuts++;
+            ch->kv_given += more; give++;
+            coli_event("[VK] qwen36 chain: the device refused a step's scratch for %d rows beside the KV cache, its budget "
+                       "showing it free; the KV cache planned again with %.0f MiB more kept free", srows, ch->kv_given / 1048576.0);
+            mirror_ok = q36c_mirror(ch, m, pos_base + S);
+            if (mirror_ok && ch->ks.on && rows > ch->ks.chunk) rows = ch->ks.chunk;
+            if (srows > rows && rows >= 16) { int r2 = 16; while (r2 < rows) r2 *= 2; if (r2 < srows) srows = r2; }
+            sok = mirror_ok && q36c_scratch(ch, m, srows);
+            continue;
+        }
+        int lim = 16;
+        while (lim * 2 < srows) lim *= 2;
+        coli_event("[VK] qwen36 chain: the device refused a step's scratch for %d rows, its budget showing it free; "
+                   "steps of %d rows from here on", srows, lim);
+        srows = lim; ch->rows_lim = lim;
+        if (rows > srows) rows = srows;
+        sok = q36c_scratch(ch, m, srows);
+    }
+    if (!sok || (lf && !q36c_res(&ch->lfd, (size_t)L * 3 * D, VKC_DOWN)) ||
         (want_x && !q36c_res(&ch->xd, (size_t)rows * D, VKC_DOWN)) ||
         (nlogits > 1 && (!q36c_res(&ch->fin, (size_t)nlogits * D, VKC_DEV) ||
                          !q36c_res(&ch->outd, (size_t)nlogits * c->vocab, VKC_DOWN)))) {
-        fprintf(stderr, "[VK] qwen36 chain: device memory for %d rows refused; per-matrix path\n", rows);
         ch->failed = 1;
         if (ch->conv) q36c_mux_drop(m);   /* the conversations' states the device holds, to the host */
+        size_t gave = 0;
+        if (!ch->conv) {   /* the KV mirror back to the per-matrix path, which runs next (#3170: it kept 1.5 GB of a full card) */
+            for (int i = ch->lo; i < ch->lo + ch->n; i++) {
+                if (!c->is_attn[i]) continue;
+                gave += vkc_bytes(ch->kc[i]) + vkc_bytes(ch->vc[i]);
+                vkc_free(ch->kc[i]); vkc_free(ch->vc[i]); ch->kc[i] = ch->vc[i] = NULL;
+                ch->kv_rows[i] = -1; ch->kv_valid[i] = 0;
+            }
+            vkc_kv_free(&ch->ks); ch->cap = 0;
+        }
+        if (gave) coli_event("[VK] qwen36 chain: device memory for %d rows refused; per-matrix path (the KV mirror's %.0f MiB "
+                             "given back to it)", rows, gave / 1048576.0);
+        else coli_event("[VK] qwen36 chain: device memory for %d rows refused; per-matrix path", rows);
         return 0;
     }
     /* a verify's rows get a decode step's bits, and so do a multiplexed step's: the GEMV that
@@ -1954,7 +2125,7 @@ static int q36c_forward_seg(Model *m, Q36Chain *ch, float *xh, int S, int pos_ba
         if (ok && lo_n > 0) {
             int dst = c0 + lo0 - (S - nlogits);
             ok = q36c_norm(ch->x, (size_t)lo0 * D, ch->prm, ch->o_final, ch->fin, (size_t)dst * D, lo_n, D, c->eps) &&
-                 vkc_matmul(vk_qw_tensor(&m->lm_head), ch->fin, (size_t)dst * D, ch->outd, (size_t)dst * c->vocab, lo_n);
+                 q36c_mm(ch, &m->lm_head, ch->fin, (size_t)dst * D, ch->outd, (size_t)dst * c->vocab, lo_n);
         }
         double t0 = tm_now();
         ok = ok && vkc_submit(1);

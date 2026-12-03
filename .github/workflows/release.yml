@@ -537,23 +537,23 @@ jobs:
           cd c
           make cuda-dll CUDA_ARCH=portable
           # the real <engine>.exe targets of c/Makefile (as ci.yml's windows-cuda-build)
-          for t in colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe; do make $t CUDA_DLL=1 VK=1 XDNA=1; done
+          for t in colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe qwenimage.exe; do make $t CUDA_DLL=1 VK=1 XDNA=1; done
           make cuda-dsv4-dll CUDA_ARCH=portable DSV4_TC=0
           make cuda-dsv4-dg-dll DSV4_TC=0
-          ls -l coli_cuda.dll coli_cuda_dsv4.dll coli_cuda_dsv4_dg.dll colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe
+          ls -l coli_cuda.dll coli_cuda_dsv4.dll coli_cuda_dsv4_dg.dll colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe qwenimage.exe
       - name: Package
         shell: bash
         run: |
           mkdir -p dist/pkg
-          cp c/coli_cuda.dll c/coli_cuda_dsv4.dll c/coli_cuda_dsv4_dg.dll c/colibri.exe c/glm53.exe c/qwen36.exe c/qwen38.exe c/kimi_k3.exe c/deepseek_v41.exe c/mimo.exe c/inkling.exe c/olmoe.exe c/laya.exe c/gliner_decide.exe dist/pkg/
+          cp c/coli_cuda.dll c/coli_cuda_dsv4.dll c/coli_cuda_dsv4_dg.dll c/colibri.exe c/glm53.exe c/qwen36.exe c/qwen38.exe c/kimi_k3.exe c/deepseek_v41.exe c/mimo.exe c/inkling.exe c/olmoe.exe c/laya.exe c/gliner_decide.exe c/qwenimage.exe dist/pkg/
           cp "$CUDA_PATH"/bin/cudart64_*.dll dist/pkg/
           printf '%s\r\n' \
             "colibri ${TAG}: the CUDA backend for Windows" \
             "" \
             "Unpack these files into the folder of colibri-${TAG}-windows-x86_64.zip, next to" \
             "coli.cmd, replacing colibri.exe, glm53.exe, qwen36.exe, qwen38.exe," \
-            "kimi_k3.exe, deepseek_v41.exe, mimo.exe, inkling.exe, olmoe.exe, laya.exe and" \
-            "gliner_decide.exe. They are the same engines with CUDA added; coli setup then" \
+            "kimi_k3.exe, deepseek_v41.exe, mimo.exe, inkling.exe, olmoe.exe, laya.exe," \
+            "gliner_decide.exe and qwenimage.exe. They are the same engines with CUDA added; coli setup then" \
             "picks CUDA for an NVIDIA card." \
             "" \
             "coli_cuda.dll runs on compute capability 8.0 and newer (RTX 30, 40, 50 series," \
@@ -572,7 +572,7 @@ jobs:
           mkdir -p verify && cd verify
           7z x ../dist/colibri-${TAG}-windows-x86_64-cuda.zip > /dev/null
           ls -l
-          for f in coli_cuda.dll coli_cuda_dsv4.dll coli_cuda_dsv4_dg.dll colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe README-CUDA.txt; do
+          for f in coli_cuda.dll coli_cuda_dsv4.dll coli_cuda_dsv4_dg.dll colibri.exe glm53.exe qwen36.exe qwen38.exe kimi_k3.exe deepseek_v41.exe mimo.exe inkling.exe olmoe.exe laya.exe gliner_decide.exe qwenimage.exe README-CUDA.txt; do
             test -f $f || { echo "FAIL: $f missing from the CUDA package"; exit 1; }
           done
           # the DLL links the runtime that is beside it, and the engines neither CUDA
@@ -588,7 +588,7 @@ jobs:
           fi
           # inkling.exe's bf16 matrices go through the DLL's ink_ops table (backend_cuda_ink.h)
           objdump -p coli_cuda.dll | grep -q coli_cuda_ink_ops || { echo "FAIL: coli_cuda.dll does not export coli_cuda_ink_ops"; exit 1; }
-          for e in colibri glm53 qwen36 qwen38 kimi_k3 deepseek_v41 mimo inkling olmoe laya gliner_decide; do
+          for e in colibri glm53 qwen36 qwen38 kimi_k3 deepseek_v41 mimo inkling olmoe laya gliner_decide qwenimage; do
             deps=$(objdump -p $e.exe | grep 'DLL Name')
             if echo "$deps" | grep -qiE 'cudart|vulkan|coli_cuda'; then echo "FAIL: $e.exe links $deps"; exit 1; fi
           done
@@ -597,7 +597,7 @@ jobs:
           sys.path.insert(0, "../c")
           from doctor import windows_backend_dll
           from setup_flow import binary_backends
-          for e in ("colibri", "glm53", "qwen36", "qwen38", "kimi_k3", "deepseek_v41", "mimo", "inkling", "olmoe", "laya", "gliner_decide"):
+          for e in ("colibri", "glm53", "qwen36", "qwen38", "kimi_k3", "deepseek_v41", "mimo", "inkling", "olmoe", "laya", "gliner_decide", "qwenimage"):
               image = open(e + ".exe", "rb").read()
               if windows_backend_dll(image) != "coli_cuda.dll" or binary_backends(e + ".exe") != {"cuda", "vulkan"}:
                   sys.exit(f"FAIL: {e}.exe is not a CUDA_DLL + Vulkan build")

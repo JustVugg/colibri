@@ -40,14 +40,18 @@ class Glm53FixtureSelectionTest(unittest.TestCase):
 class Glm53AcceptOrderTest(unittest.TestCase):
     def test_accept_is_after_validation_and_before_restore_and_prefill(self):
         source = (HERE / "glm53.c").read_text(encoding="utf-8")
-        begin = source.index("static int serve_one(")
+        # a request's turn starts in g53_turn_start (serve_one runs a turn start to finish; serve_mux,
+        # KV_SLOTS > 1, a step of each running turn in turn): its validation, ACCEPT, restore and prefill
+        begin = source.index("static int g53_turn_start(")
         body = source[begin:source.index("\nstatic ", begin + 1)]
         accepted = body.index('serve_line("ACCEPT ')
         self.assertGreater(accepted, body.index("kv_keys_build("))
         self.assertGreater(accepted, body.index("CONTEXT_EXCEEDED"))
-        self.assertLess(accepted, body.index("int pinned ="))
+        self.assertLess(accepted, body.index("pinned ="))
         self.assertLess(accepted, body.index("forward_prefill("))
-        self.assertEqual(body.count('serve_line("ACCEPT '), 1)
+        self.assertEqual(source.count('serve_line("ACCEPT '), 1)
+        one = source[source.index("static int serve_one("):]
+        self.assertIn("g53_turn_start(", one[:one.index("\n}\n")])
 
 @unittest.skipUnless(FIXTURE is not None, "requires a configured GLM-5.3 fixture")
 class Glm53AcceptWireTest(unittest.TestCase):

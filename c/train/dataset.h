@@ -89,6 +89,5 @@ static void tds_next(TDataset *d, uint32_t *tok_out, uint8_t *msk_out){
     for(int i=n;i<L;i++){ tok_out[i]=0; msk_out[i]=0; }   /* end-pad, no loss */
 }
 
-static void tds_free(TDataset *d){ free(d->tok); free(d->msk); free(d->off); free(d->order); }
 
 #endif /* TRAIN_DATASET_H */

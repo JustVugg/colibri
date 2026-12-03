@@ -1094,6 +1094,17 @@ def _q38_chain_rows(env):
 _VK_CHAIN_LAYOUT["qwen38"] = _q38_chain_layout
 
 
+def _glm53_rows_cap(env):
+    """glm53_chain.h g53c_rows_cap: the most rows a step of the chain takes, COLI_VK_CHAIN_ROWS
+    (not "auto"), else COLI_VK_CHAIN_ROWS_MAX, else 8192, within 1..65535 (atoi's reading)."""
+    rows = (env.get("COLI_VK_CHAIN_ROWS") or "").strip()
+    value = rows if rows and rows != "auto" else (env.get("COLI_VK_CHAIN_ROWS_MAX") or "").strip()
+    if not value:
+        return 8192
+    match = re.match(r"\s*([+-]?\d+)", value)
+    return min(max(int(match[1]) if match else 0, 1), 65535)
+
+
 def _glm53_chain_layout(info, env, vulkan):
     """glm53_chain.h g53c_fit_plan: each layer's device bytes (the mHC mixes in f32, its
     matrices at GLM53_BITS as quantize_loaded leaves them (32: f32, uploaded as bf16 or f16 where
@@ -1161,9 +1172,14 @@ def _glm53_chain_layout(info, env, vulkan):
                 except ValueError:
                     ctx0 = 8192
             cap0 = min(ctx0, 32768)
-            # the latent in float16 (COLI_VK_KV16, on; g53c_lat16_want), the index keys and gates float32
+            # the latent in float16 (COLI_VK_KV16, on; g53c_lat16_want), the index keys and gates float32,
+            # those for a window of two pools past a step's most rows (COLI_VK_IDX_WINDOW, on; g53c_icap),
+            # the whole context where that is no bigger
             lat = 2 if str(env.get("COLI_VK_KV16", "1"))[:1] != "0" and kvl % 2 == 0 else 4
-            size += (vk_buf_bytes(cap0 * kvl * lat) + 2 * vk_buf_bytes(ctx0 * ID * 4) +
+            icap = ctx0
+            if str(env.get("COLI_VK_IDX_WINDOW", "1"))[:1] != "0":
+                icap = min(ctx0, 2 * pool + _glm53_rows_cap(env))
+            size += (vk_buf_bytes(cap0 * kvl * lat) + 2 * vk_buf_bytes(icap * ID * 4) +
                      vk_buf_bytes((ctx0 // pool + 1) * ID * 4))
         else:
             a = p + "self_attn."

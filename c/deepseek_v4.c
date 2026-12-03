@@ -77,17 +77,8 @@ void coli_st_index_close(ColiSafetensorsIndex *index) {
     free(index);
 }
 
-size_t coli_st_tensor_count(const ColiSafetensorsIndex *index) {
-    return index ? (size_t)index->n : 0;
-}
 
-size_t coli_st_shard_count(const ColiSafetensorsIndex *index) {
-    return index ? (size_t)index->nfd : 0;
-}
 
-const char *coli_st_shard_path(const ColiSafetensorsIndex *index, int shard) {
-    return index && shard >= 0 && shard < index->nfd ? index->paths[shard] : NULL;
-}
 
 const ColiSafetensorsTensor *coli_st_find(const ColiSafetensorsIndex *index,
                                          const char *name) {
@@ -209,19 +200,7 @@ int coli_st_read_tensor(const ColiSafetensorsIndex *index,
                           (size_t)tensor->nbytes, destination) : -1;
 }
 
-int coli_st_prefetch_at(const ColiSafetensorsIndex *index, int shard,
-                        uint64_t offset, size_t length) {
-    if (!index || shard < 0 || shard >= index->nfd ||
-        index->sizes[shard] < 0 || offset > (uint64_t)index->sizes[shard] ||
-        length > (uint64_t)index->sizes[shard] - offset)
-        return -1;
-    return posix_fadvise(index->fds[shard], (off_t)offset, (off_t)length,
-                         POSIX_FADV_WILLNEED);
-}
 
-const char *coli_st_dtype_name(ColiSafetensorsDType dtype) {
-    return st_dtype_name(dtype);
-}
 
 void coli_owned_tensor_free(ColiOwnedTensor *tensor) {
     if (!tensor) return;
@@ -230,45 +209,6 @@ void coli_owned_tensor_free(ColiOwnedTensor *tensor) {
     memset(tensor, 0, sizeof(*tensor));
 }
 
-int coli_tensor_load_fp8(ColiOwnedTensor *output,
-                         const ColiSafetensorsIndex *index,
-                         const char *prefix, char *error, size_t error_size) {
-    if (!output || !index || !prefix)
-        return set_error(error, error_size, "invalid FP8 tensor arguments");
-    memset(output, 0, sizeof(*output));
-    size_t length = strlen(prefix) + sizeof(".weight");
-    char *name = malloc(length);
-    if (!name) return set_error(error, error_size, "out of memory building tensor name");
-    snprintf(name, length, "%s.weight", prefix);
-    const ColiSafetensorsTensor *weight = coli_st_find(index, name);
-    snprintf(name, length, "%s.scale", prefix);
-    const ColiSafetensorsTensor *scale = coli_st_find(index, name);
-    free(name);
-    if (!weight || !scale || weight->dtype != COLI_ST_F8_E4M3 ||
-        scale->dtype != COLI_ST_F8_E8M0 || weight->rank != 2 || scale->rank != 2 ||
-        scale->shape[0] != (weight->shape[0] + 127) / 128 ||
-        scale->shape[1] != (weight->shape[1] + 127) / 128)
-        return set_error(error, error_size, "invalid native FP8 tensor: %s", prefix);
-    output->data_allocation = malloc((size_t)weight->nbytes);
-    output->scale_allocation = malloc((size_t)scale->numel * sizeof(float));
-    if (!output->data_allocation || !output->scale_allocation) {
-        coli_owned_tensor_free(output);
-        return set_error(error, error_size, "out of memory loading FP8 tensor: %s", prefix);
-    }
-    if (coli_st_read_tensor(index, weight, output->data_allocation) != 0 ||
-        st_read_scale_f32((ColiSafetensorsIndex *)index, scale->name,
-                          output->scale_allocation, scale->numel, 0) != scale->numel) {
-        coli_owned_tensor_free(output);
-        return set_error(error, error_size, "cannot read FP8 tensor: %s", prefix);
-    }
-    output->view = (ColiTensorView){
-        COLI_TENSOR_FP8_E4M3_BLOCK, COLI_SCALE_F32,
-        output->data_allocation, output->scale_allocation,
-        (size_t)weight->nbytes, (size_t)scale->numel * sizeof(float),
-        weight->shape[0], weight->shape[1], 128, 128, NULL
-    };
-    return 0;
-}
 
 void coli_float_tensor_free(ColiFloatTensor *tensor) {
     if (!tensor) return;
@@ -1480,9 +1420,6 @@ int coli_v4_head_cache_load(ColiV4Engine *engine,
     return 0;
 }
 
-uint64_t coli_v4_head_cache_bytes(const ColiV4Engine *engine) {
-    return engine ? engine->head_cache.bytes : 0;
-}
 
 const void *coli_v4_head_cache_data(const ColiV4Engine *engine,
                                     int shard, uint64_t offset, size_t length) {
@@ -1822,13 +1759,6 @@ static float sigmoidf_stable(float value) {
  * le identiche chiavi hc_mult / hc_eps / hc_sinkhorn_iters). Qui restano solo
  * gli inoltri, cosi' i punti di chiamata dell'amalgama e le dichiarazioni in
  * deepseek_v4_internal.h non cambiano. */
-int coli_v4_hc_split_sinkhorn(float *pre, float *post, float *comb,
-                              const float *mixes, const float scale[3],
-                              const float *base, int hc, int iterations,
-                              float eps) {
-    return coli_hc_split_sinkhorn(pre, post, comb, mixes, scale, base,
-                                  hc, iterations, eps);
-}
 
 int coli_v4_hc_pre(float *output, float *post, float *comb,
                    const float *input, const float *hc_fn,
@@ -2323,14 +2253,6 @@ static int v4_decode_gpu_proj_on(void) {
 double g_v4_ap_qa, g_v4_ap_comp, g_v4_ap_qb, g_v4_ap_kv, g_v4_ap_sattn, g_v4_ap_wo;
 
 /* V4_ATTN_BATCH_PROJ (opt-in, default 0): wq_a and wkv in one device round trip. */
-static int v4_attn_batch_proj_on(void) {
-    static int wanted = -1;
-    if (wanted < 0) {
-        const char *env = getenv("V4_ATTN_BATCH_PROJ");
-        wanted = env && *env == '1';
-    }
-    return wanted;
-}
 
 static int attention_token_impl(float *output,
                                 ColiDeepSeekV4WindowAttentionState *state,
@@ -2987,7 +2909,7 @@ int coli_v4_attention_window_token_ref(
                                 error, error_size);
 }
 
-#ifdef COLI_VULKAN
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
 /* The dense chain's view of this state (deepseek_v4_internal.h). */
 int coli_v4_attention_view(ColiDeepSeekV4WindowAttentionState *state,
                            ColiV4AttentionView *view) {
@@ -5282,7 +5204,7 @@ int coli_v4_indexer_view(ColiDeepSeekV4Indexer *state, ColiV4IndexerView *view) 
                                 state->config->index_head_dim, state->compressor};
     return 0;
 }
-#ifdef COLI_VULKAN
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
 int coli_v4_indexer_reserve(ColiDeepSeekV4Indexer *state, int rows) {
     if (!state || rows < 0) return -1;
     if (rows <= state->capacity) return 0;
@@ -5398,8 +5320,8 @@ static int moe_fail(const char *format, ...) {
     va_end(arguments);
     return -1;
 }
-#ifdef COLI_VULKAN
-/* The dense chain (deepseek_v4_chain.h) runs the shared expert on the device and adds
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+/* The dense chains (deepseek_v4_chain.h, deepseek_v4_cuchain.h) run the shared expert on the device and add
  * it there: while coli_v4_moe_routed runs, the MoE below leaves the shared expert out
  * and returns the routed sum as it stands before that add (no rounding). */
 static __thread int v4_moe_routed_only;
@@ -7872,7 +7794,7 @@ static double v4_block_prof_now(void) {
     return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
-#ifdef COLI_VULKAN
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
 /* The dense chain's MoE step (deepseek_v4_internal.h): the routes of coli_v4_block_window_
  * batch_ref and of the decode block (one row), without the shared expert. */
 int coli_v4_moe_routed(float *routed, const ColiDeepSeekV4LayerWeights *weights,
@@ -13355,10 +13277,6 @@ static void *v4_gpu_upload_fp8_fmt(ColiDeepSeekV4LayerWeights *weights,
     return tensor;
 }
 
-static void *v4_gpu_upload_fp8(ColiDeepSeekV4LayerWeights *weights, int device,
-                               const char *prefix, long long *bytes) {
-    return v4_gpu_upload_fp8_fmt(weights, device, prefix, bytes, 0);
-}
 
 static int v4_gpu_dev_resident_default(void);
 static void *v4_gpu_upload_indexer(ColiDeepSeekV4LayerWeights *weights,
@@ -13824,28 +13742,6 @@ int coli_v4_gpu_wo_decode(const ColiTensorView *a, const ColiTensorView *b,
  * round trip (dsv4_cuda_proj_batch). The host stage is kept for the process lifetime
  * (a few KB to a few hundred KB).
  * shortcut: stage is never freed, its size is bounded by 6 projections, upgrade: free it on engine close. */
-int coli_v4_gpu_proj_batch(void *const *tensors, const int *rows, float **outs,
-                           int n, const float *input) {
-    static float *stage;
-    static size_t stage_floats;
-    if (n < 1 || n > 6 || !tensors || !rows || !outs || !input) return -1;
-    size_t total = 0;
-    for (int i = 0; i < n; i++) total += (size_t)rows[i];
-    if (total > stage_floats) {
-        float *grown = realloc(stage, total * sizeof(*grown));
-        if (!grown) return -1;
-        stage = grown;
-        stage_floats = total;
-    }
-    if (dsv4_cuda_proj_batch(n, (Dsv4CudaTensor *const *)tensors, rows, input, stage) != 1)
-        return -1;
-    size_t off = 0;
-    for (int i = 0; i < n; i++) {
-        memcpy(outs[i], stage + off, (size_t)rows[i] * sizeof(float));
-        off += (size_t)rows[i];
-    }
-    return 0;
-}
 
 int coli_v4_gpu_matvec_grouped(const ColiTensorView *w, float *output,
                                const float *input, int groups) {
@@ -17220,10 +17116,25 @@ static int v4_tier_dense(void) {
  * budget; on Vulkan, the dense weights the per-matrix path places (a chain placed all it places) */
 static size_t v4_tier_dense_bytes(const ColiV4Engine *engine) {
 #ifdef COLI_CUDA
-    if (xt_cuda()) return g_v4_cu_dense ? g_v4_cu_budget : 0;
+    /* the matrices placed before the tier (v4u_preload: the head, the chain's) are in the device's usage already */
+    if (xt_cuda()) return g_v4_cu_dense ? (g_v4_cu_budget > g_cud.used ? g_v4_cu_budget - g_cud.used : 0) : 0;
 #endif
     return v4_tier_dense() && !v4c_partial() && !v4c_whole()
         ? (size_t)(engine->dense_resident.total_bytes - engine->dense_resident.dropped_bytes + engine->head_cache.bytes) : 0;
+}
+#ifdef COLI_CUDA
+static void v4u_preload(ColiV4Engine *engine);                 /* deepseek_v4_cuchain.h */
+static size_t v4u_plan_bytes(ColiV4Engine *engine, int ctx);   /* deepseek_v4_cuchain.h */
+static int v4u_wanted(const ColiV4Engine *engine);
+static int v4u_plan_ctx(const ColiV4Engine *engine);
+#endif
+/* what the CUDA chain allocates on the tier's device at its first forward (its scratch and state) */
+static size_t v4_tier_chain_bytes(const ColiV4Engine *engine) {
+#ifdef COLI_CUDA
+    if (xt_cuda() && v4u_wanted(engine)) return v4u_plan_bytes((ColiV4Engine *)engine, v4u_plan_ctx(engine));
+#endif
+    (void)engine;
+    return 0;
 }
 static void v4_tier_atexit_device(void) {
 #ifdef COLI_VULKAN
@@ -17443,6 +17354,7 @@ static void v4_vk_tier_start(const ColiV4Engine *engine) {
                     /* what the device has still to take: matrices placed already
                      * (the dense weights on the device only) are in its usage */
                     .dense_bytes = v4_tier_dense_bytes(engine),
+                    .chain_bytes = v4_tier_chain_bytes(engine),
                     .in_ram = v4_vkt_in_ram, .ram_ctx = store,
                     .load = v4_vkt_load, .release = v4_vkt_unhold, .load_ctx = store};
     /* The device goes before the drivers unload, after the tier's teardown (atexit runs
@@ -17735,6 +17647,7 @@ static void v4_cu_open(const ColiV4Engine *engine) {
         g_v4_cu_dense = g_v4_cu_budget > 0;
     }
     xt_use_cuda(1);
+    if (g_v4_cu_dense) v4u_preload((ColiV4Engine *)engine);   /* the head and the chain's matrices first: the tier sizes after them */
     v4_vk_tier_start(engine);   /* its budget leaves the dense matrices their room (v4_tier_dense_bytes) */
     if (!coli_v4_vk_tier) { xt_use_cuda(0); g_v4_cu_on = g_v4_cu_dense = 0; g_cud.on = 0; return; }
     if (g_v4_cu_dense) {
@@ -17744,7 +17657,9 @@ static void v4_cu_open(const ColiV4Engine *engine) {
 #endif
     }
 }
+static void v4u_close(void);   /* deepseek_v4_cuchain.h */
 static void v4_cu_close(void) {
+    v4u_close();   /* the chain's line and frames, before its matrices (cu_dense.h's) go */
     v4_cu_dense_close();
     if (!xt_cuda() || !coli_v4_vk_tier) return;
     ColiExpertStoreStats st = {0};
@@ -18442,6 +18357,28 @@ static const float *v4_mainh_get(int64_t position) {
 #include "coli_kv_plan.h"   /* the KV cache for the whole context at once (COLI_KV_PLAN) */
 #include "deepseek_v4_chain.h"   /* the layers as a dense chain on the device (COLI_VK_CHAIN) */
 #endif
+#ifdef COLI_CUDA
+#include "deepseek_v4_cuchain.h"   /* the layers on the CUDA chain beside the CUDA tier (COLI_CUDA_V4_CHAIN) */
+#endif
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+/* the host's state written (a reset, a snapshot restored): every chain's copies follow */
+static void v4x_reset(void) {
+#ifdef COLI_VULKAN
+    v4c_reset();
+#endif
+#ifdef COLI_CUDA
+    v4u_reset();
+#endif
+}
+static void v4x_restored(int pos) {
+#ifdef COLI_VULKAN
+    v4c_restored(pos);
+#endif
+#ifdef COLI_CUDA
+    v4u_restored(pos);
+#endif
+}
+#endif
 
 static int v4_prefill_pool_enabled(void) {
     static int enabled = -1;
@@ -18505,8 +18442,17 @@ static int target_batch_impl(ColiV4Engine *engine, float **state_ptr, float **ne
      * always passes use_prefill_pool=0. */
     int pool_experts = use_prefill_pool && v4_prefill_pool_enabled();
     int first_layer = 0;
+#ifdef COLI_CUDA
+    {   /* the CUDA chain beside the CUDA tier: every layer on the card; 0: not taken */
+        int chained = v4u_forward(engine, state_ptr, next_ptr, attention, config, experts, tokens,
+                                  start, batch, pool_experts, error, error_size);
+        if (chained < 0) return -1;
+        if (!chained) v4u_cpu_step(start);
+        else { first_layer = chained; state = *state_ptr; next = *next_ptr; }
+    }
+#endif
 #ifdef COLI_VULKAN
-    {   /* the dense chain runs its layers on the device (every layer, or a partial chain's
+    if (!first_layer) {   /* the dense chain runs its layers on the device (every layer, or a partial chain's
          * first ones, the CPU the rest from their streams); 0: the CPU runs them all */
         int chained = v4c_forward(engine, state_ptr, next_ptr, attention, config, experts, tokens,
                                   start, batch, pool_experts,
@@ -18617,8 +18563,17 @@ static int target_token_impl(ColiV4Engine *engine, float **state_ptr, float **ne
     float *state = *state_ptr, *next = *next_ptr;
     if (load_embedding(state, index, config, token)) return -1;
     int first_layer = 0;
+#ifdef COLI_CUDA
+    {   /* the CUDA chain, as in target_batch */
+        int chained = v4u_forward(engine, state_ptr, next_ptr, attention, config, experts, &token,
+                                  position, 1, 0, error, error_size);
+        if (chained < 0) return -1;
+        if (!chained) v4u_cpu_step(position);
+        else { first_layer = chained; state = *state_ptr; next = *next_ptr; }
+    }
+#endif
 #ifdef COLI_VULKAN
-    {   /* the dense chain, as in target_batch */
+    if (!first_layer) {   /* the dense chain, as in target_batch */
         int chained = v4c_forward(engine, state_ptr, next_ptr, attention, config, experts, &token,
                                   position, 1, 0, 0, error, error_size);   /* a decode step: always the GEMV */
         if (chained < 0) return -1;
@@ -18688,30 +18643,12 @@ static void spec_attention_free(ColiV4AttentionSnapshot **snapshots,
 #include "deepseek_v4_internal.h"
 #include "deepseek_v4_internal.h"
 
-static ColiExpertStoreStats stats_subtract(ColiExpertStoreStats end,
-                                           ColiExpertStoreStats begin) {
-    ColiExpertStoreStats delta = end;
-    delta.requests -= begin.requests; delta.hits -= begin.hits;
-    delta.misses -= begin.misses; delta.prefetched -= begin.prefetched;
-    delta.prefetch_hits -= begin.prefetch_hits;
-    delta.bytes_read -= begin.bytes_read;
-    return delta;
-}
 
 static double stats_hit_rate(ColiExpertStoreStats stats) {
     return stats.requests ? 100.0 * stats.hits / stats.requests : 0.0;
 }
 
 #ifdef COLI_V4_EXPERIMENTAL_STATE_HASH
-static uint64_t state_hash_v70(const float *values, size_t count) {
-    const unsigned char *bytes = (const unsigned char *)values;
-    uint64_t hash = UINT64_C(1469598103934665603);
-    for (size_t i = 0; i < count * sizeof(float); i++) {
-        hash ^= bytes[i];
-        hash *= UINT64_C(1099511628211);
-    }
-    return hash;
-}
 #endif
 
 typedef struct {
@@ -19365,8 +19302,8 @@ static int v4_ckpt_restore(ColiV4Session *session, int prompt_count) {
             fprintf(stderr, "v4_ckpt restore failed layer=%d\n", layer);
             return 0;   /* partial restore is harmless: caller full-resets */
         }
-#ifdef COLI_VULKAN
-    v4c_reset();   /* a snapshot from another history: the chain's copies go */
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+    v4x_reset();   /* a snapshot from another history: the chain's copies go */
 #endif
     kv_prefix_clear(&session->fed);
     kv_prefix_record(&session->fed, v4_ckpt_slots[best].ids, 0, best_len);
@@ -19473,8 +19410,8 @@ static void v4_park(ColiV4Session *session, int prompt_count, int max_new) {
 static void v4_unpark(ColiV4Session *session) {
     if (!g_v4_park.snap || g_v4_park.session != session) return;
     if (!spec_attention_restore(session->attention, g_v4_park.snap, g_v4_park.layers)) {
-#ifdef COLI_VULKAN
-        v4c_reset();   /* the host's state is the conversation's again: the chain's copies go */
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+        v4x_reset();   /* the host's state is the conversation's again: the chain's copies go */
 #endif
         kv_prefix_clear(&session->fed);
         kv_prefix_record(&session->fed, g_v4_park.ids, 0, g_v4_park.len);
@@ -19482,8 +19419,8 @@ static void v4_unpark(ColiV4Session *session) {
     } else {
         /* a layer refused its snapshot: the state is part one, part the other's, so none of it */
         for (int layer = 0; layer < g_v4_park.layers; layer++) coli_v4_window_attention_reset(session->attention[layer]);
-#ifdef COLI_VULKAN
-        v4c_reset();
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+        v4x_reset();
 #endif
         kv_prefix_clear(&session->fed);
     }
@@ -19612,8 +19549,8 @@ static int session_generate_impl(ColiV4Session *session,
 #endif
         for (int layer = 0; layer < config->num_hidden_layers; layer++)
             coli_v4_window_attention_reset(session->attention[layer]);
-#ifdef COLI_VULKAN
-        v4c_reset();
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+        v4x_reset();
 #endif
         if (coli_v4_full_dspark_wanted) v4_ds_reset_history();
         /* Plan a capture: the longest common prefix of two successive fresh
@@ -19961,8 +19898,8 @@ static int session_generate_impl(ColiV4Session *session,
                                      batch, 0, NULL, NULL, error, error_size)) {
                         (void)spec_attention_restore(
                             attention, snapshots, config->num_hidden_layers);
-#ifdef COLI_VULKAN
-                        v4c_restored(old_last + 1);
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+                        v4x_restored(old_last + 1);
 #endif
                         spec_attention_free(snapshots,
                                             config->num_hidden_layers);
@@ -19985,8 +19922,8 @@ static int session_generate_impl(ColiV4Session *session,
                     if (!heads_ok) {
                         (void)spec_attention_restore(
                             attention, snapshots, config->num_hidden_layers);
-#ifdef COLI_VULKAN
-                        v4c_restored(old_last + 1);
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+                        v4x_restored(old_last + 1);
 #endif
                         spec_attention_free(snapshots,
                                             config->num_hidden_layers);
@@ -20041,8 +19978,8 @@ static int session_generate_impl(ColiV4Session *session,
                      * Restore the exact snapshot and replay only inputs that
                      * really correspond to emitted outputs. */
                     if (retained < batch) {
-#ifdef COLI_VULKAN
-                        v4c_restored(old_last + 1);   /* the rows past it rejected */
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+                        v4x_restored(old_last + 1);   /* the rows past it rejected */
 #endif
                         if (spec_attention_restore(
                                 attention, snapshots,
@@ -21745,8 +21682,8 @@ int main(int argc, char **argv) {
                (size_t)generated_count * sizeof(int));
         for (int layer = 0; layer < config.num_hidden_layers; layer++)
             coli_v4_window_attention_reset(attention[layer]);
-#ifdef COLI_VULKAN
-        v4c_reset();
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+        v4x_reset();
 #endif
         /* Rebuild tf_pred for the fixture (argmax at each position). */
         size_t hd_tf = (size_t)config.hc_mult * config.hidden_size;

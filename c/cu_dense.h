@@ -124,7 +124,8 @@ static size_t cud_open_whole(const char *engine, int dev, size_t dense, size_t e
  * handle (NULL before its first use), *no set once it stays the CPU's. */
 static int cud_mm(void **h, int *no, float *y, const float *x, int S, int fmt, const void *w, const float *s,
                   int O, int I, int gs) {
-    if (!g_cud.on || *no || S < 1 || !w || !pthread_equal(pthread_self(), g_cud.thread)) return 0;
+    /* w may be gone where the card holds the matrix already (an engine that dropped its host copy) */
+    if (!g_cud.on || *no || S < 1 || (!w && !*h) || !pthread_equal(pthread_self(), g_cud.thread)) return 0;
 #ifdef _OPENMP
     if (omp_in_parallel()) return 0;
 #endif
@@ -211,6 +212,19 @@ static CudEntry *cud_entry(const void *data, int fmt, int O, int I) {
     g_cud_used++;
     return &g_cud_map[at];
 }
+/* An arena an engine's chain opens before the tier sizes itself (cud_arena_open, DeepSeek V4's v4u_preload): one
+ * device allocation its block matrices go into (coli_cuda_tensor_upload_at: no cudaMalloc, so none of its rounding,
+ * which cost V4 Flash's 898 matrices about 1 GiB of the card); cud_tensor carves a slot from it while it has room,
+ * else uploads as before. */
+static struct { uint8_t *base; size_t cap, off; } g_cud_arena;
+static inline size_t cud_arena_slot(size_t bytes) { return (bytes + 255) & ~(size_t)255; }
+static inline int cud_arena_open(size_t bytes) {
+    if (!g_cud.on || g_cud_arena.base || !bytes) return 0;
+    void *p = coli_cuda_pipe_alloc(g_cud.dev, bytes);
+    if (!p) return 0;
+    g_cud_arena.base = (uint8_t *)p; g_cud_arena.cap = bytes; g_cud_arena.off = 0;
+    return 1;
+}
 /* A dense matrix's device copy for an engine's CUDA chain (found by its host address, as
  * cud_mm finds it): uploaded now if it is not there yet and the budget holds it, the rows a
  * matrix the CPU holds 16 interleaved going up as the file's. NULL: the device does not
@@ -240,7 +254,14 @@ static ColiCudaTensor *cud_tensor(const void *data, int fmt, int O, int I) {
     if (held && (O % 16 || !(rows = (uint8_t *)malloc((size_t)gq_row_bytes(f - 100, I) * O)))) { e->no = 1; g_cud.left++; return NULL; }
     if (rows) gq_r16_unpack(held - 100, rows, (const uint8_t *)data, O, I);
     ColiCudaTensor *t = NULL;
-    const int up = coli_cuda_tensor_upload(&t, rows ? (const void *)rows : data, NULL, f, I, O, g_cud.dev);
+    const void *src = rows ? (const void *)rows : data;
+    int up = 0;
+    if (g_cud_arena.base && g_cud_arena.off + cud_arena_slot(b) <= g_cud_arena.cap) {   /* a slot of the arena */
+        up = coli_cuda_tensor_upload_at(&t, g_cud_arena.base + g_cud_arena.off, b, src, f, I, O, g_cud.dev) && t;
+        if (up) g_cud_arena.off += cud_arena_slot(b);
+        else if (t) { coli_cuda_tensor_free(t); t = NULL; }
+    }
+    if (!up) up = coli_cuda_tensor_upload(&t, src, NULL, f, I, O, g_cud.dev);
     free(rows);
     if (!up || !t) { if (t) coli_cuda_tensor_free(t); e->no = 1; g_cud.left++; return NULL; }
     e->h = t; g_cud.used += b; g_cud.mats++;
@@ -249,10 +270,12 @@ static ColiCudaTensor *cud_tensor(const void *data, int fmt, int O, int I) {
 /* the map's device copies freed and the map with them */
 static void cud_map_free(void) {
     for (size_t i = 0; i < g_cud_cap; i++)
-        if (g_cud_map[i].h) coli_cuda_tensor_free((ColiCudaTensor *)g_cud_map[i].h);
+        if (g_cud_map[i].h) coli_cuda_tensor_free((ColiCudaTensor *)g_cud_map[i].h);   /* an arena slot's memory stays */
     free(g_cud_map);
     g_cud_map = NULL;
     g_cud_cap = g_cud_used = 0;
+    if (g_cud_arena.base) coli_cuda_pipe_free(g_cud.dev, g_cud_arena.base);
+    g_cud_arena.base = NULL; g_cud_arena.cap = g_cud_arena.off = 0;
 }
 
 static void cud_report(const char *engine) {

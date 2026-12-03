@@ -1248,6 +1248,122 @@ __global__ static void __launch_bounds__(32 * NW) cc_attn_f2(const float *__rest
     }
 #endif
 }
+/* Full attention (attn_full, vk_chain.h's VkcAttnFull): every query row of a head over every key of T, no
+ * causal limit, the rows as an encoder or a diffusion transformer holds them (q[q_off + i q_row + h hd + d],
+ * k and v at k_off and v_off + t kv_row + h hd + d, no grouped heads). cc_attn_f2's arithmetic: f16 operands
+ * on mma.sync m16n8k16, the softmax online in float with the scores in the warp's registers, Q scaled before
+ * its rounding and held in registers after one pass through the place K and V take. 16 NW query rows a block
+ * (the keys and values a block reads once for all of them), BC keys a tile. Qwen-Image's step at 1024 x 1024:
+ * 4096 image rows over 4096 + the prompt's keys, 24 heads of 128, 60 blocks. Grid x = ceil(S / (16 NW)), y = H. */
+template<int HD, int NW, int BC>
+static constexpr size_t cc_fa_smem_bytes() { return (size_t)2 * BC * (HD + 8) * 2; }
+template<int HD, int NW, int BC>
+__global__ static void __launch_bounds__(32 * NW) cc_attn_full_k(const float *__restrict__ qkv, float *__restrict__ o, CcAttnFull p) {
+    COLI_PDL_WAIT();
+#if CC_F2_BODY
+    constexpr int LD = HD + 8, BR = 16 * NW, NT = 32 * NW, NKT = BC / 8, NDT = HD / 8, KS = HD / 16;
+    static_assert(BR <= 2 * BC, "Q is staged where K and V go");
+    extern __shared__ __align__(16) unsigned char cc_fa_sm[];
+    __half *sK = reinterpret_cast<__half *>(cc_fa_sm), *sV = sK + BC * LD, *sQ = sK;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
+    const int h = blockIdx.y, q0 = blockIdx.x * BR, S = p.S, T = p.T;
+    for (int e = tid; e < BR * HD / 4; e += NT) {   /* the block's query rows of head h, scaled */
+        const int r = e / (HD / 4), d = (e - r * (HD / 4)) * 4, row = q0 + r;
+        const float4 v = row < S ? *reinterpret_cast<const float4 *>(qkv + p.q_off + (size_t)row * p.q_row + (size_t)h * HD + d)
+                                 : make_float4(0.f, 0.f, 0.f, 0.f);
+        cc_f2_put(sQ + r * LD + d, v, p.scale);
+    }
+    __syncthreads();
+    const int ar = (lane & 7) + ((lane >> 3) & 1) * 8, ac = (lane >> 4) * 8;   /* an A operand's ldmatrix row and column */
+    const int br = (lane & 7) + ((lane >> 4) << 3), bc = ((lane >> 3) & 1) * 8;  /* K's: two key tiles, two halves of a k-step */
+    const int vr = (lane & 7) + (((lane >> 3) & 1) << 3), vcol = (lane >> 4) << 3; /* V's (transposed) */
+    uint32_t qa[KS][4];
+    #pragma unroll
+    for (int ks = 0; ks < KS; ks++) cc_f2_ldm(qa[ks], sQ + (warp * 16 + ar) * LD + ks * 16 + ac);
+    __syncthreads();   /* sQ is where the first K tile goes */
+    float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;
+    float oa[NDT][4];
+    #pragma unroll
+    for (int dt = 0; dt < NDT; dt++) oa[dt][0] = oa[dt][1] = oa[dt][2] = oa[dt][3] = 0.f;
+    for (int k0 = 0; k0 < T; k0 += BC) {
+        for (int e = tid; e < BC * HD / 4; e += NT) {   /* K and V of keys k0 .. k0 + BC - 1, zero past T */
+            const int kl = e / (HD / 4), d = (e - kl * (HD / 4)) * 4, key = k0 + kl;
+            float4 kv = make_float4(0.f, 0.f, 0.f, 0.f), vv = kv;
+            if (key < T) {
+                const size_t at = (size_t)key * p.kv_row + (size_t)h * HD + d;
+                kv = *reinterpret_cast<const float4 *>(qkv + p.k_off + at);
+                vv = *reinterpret_cast<const float4 *>(qkv + p.v_off + at);
+            }
+            cc_f2_put(sK + kl * LD + d, kv, 1.f);
+            cc_f2_put(sV + kl * LD + d, vv, 1.f);
+        }
+        __syncthreads();
+        __align__(16) float sc[NKT][4];
+        #pragma unroll
+        for (int j = 0; j < NKT; j++) sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.f;
+        #pragma unroll
+        for (int ks = 0; ks < KS; ks++)
+            #pragma unroll
+            for (int j = 0; j < NKT; j += 2) {
+                uint32_t b[4];
+                cc_f2_ldm(b, sK + (j * 8 + br) * LD + ks * 16 + bc);
+                cc_f2_mma(sc[j], qa[ks], b[0], b[1]);
+                cc_f2_mma(sc[j + 1], qa[ks], b[2], b[3]);
+            }
+        float x0 = -1e30f, x1 = -1e30f;
+        const bool edge = k0 + BC > T;   /* the last tile: its keys past T out */
+        #pragma unroll
+        for (int j = 0; j < NKT; j++)
+            #pragma unroll
+            for (int u = 0; u < 2; u++) {
+                if (edge && k0 + j * 8 + tig * 2 + u >= T) { sc[j][u] = -1e30f; sc[j][2 + u] = -1e30f; }
+                x0 = fmaxf(x0, sc[j][u]); x1 = fmaxf(x1, sc[j][2 + u]);
+            }
+        x0 = fmaxf(x0, __shfl_xor_sync(0xffffffffu, x0, 1)); x0 = fmaxf(x0, __shfl_xor_sync(0xffffffffu, x0, 2));
+        x1 = fmaxf(x1, __shfl_xor_sync(0xffffffffu, x1, 1)); x1 = fmaxf(x1, __shfl_xor_sync(0xffffffffu, x1, 2));
+        const float n0 = fmaxf(m0, x0), n1 = fmaxf(m1, x1), c0 = __expf(m0 - n0), c1 = __expf(m1 - n1);
+        m0 = n0; m1 = n1; l0 *= c0; l1 *= c1;
+        #pragma unroll
+        for (int dt = 0; dt < NDT; dt++) { oa[dt][0] *= c0; oa[dt][1] *= c0; oa[dt][2] *= c1; oa[dt][3] *= c1; }
+        uint32_t pa[BC / 16][4];
+        #pragma unroll
+        for (int j = 0; j < NKT; j++) {
+            const float p0 = sc[j][0] > -1e29f ? __expf(sc[j][0] - m0) : 0.f, p1 = sc[j][1] > -1e29f ? __expf(sc[j][1] - m0) : 0.f;
+            const float p2 = sc[j][2] > -1e29f ? __expf(sc[j][2] - m1) : 0.f, p3 = sc[j][3] > -1e29f ? __expf(sc[j][3] - m1) : 0.f;
+            l0 += p0 + p1; l1 += p2 + p3;
+            pa[j >> 1][(j & 1) * 2] = cc_f2_pack(p0, p1);
+            pa[j >> 1][(j & 1) * 2 + 1] = cc_f2_pack(p2, p3);
+        }
+        #pragma unroll
+        for (int kk = 0; kk < BC / 16; kk++)
+            #pragma unroll
+            for (int dt = 0; dt < NDT; dt += 2) {
+                uint32_t b[4];
+                cc_f2_ldmt(b, sV + (kk * 16 + vr) * LD + dt * 8 + vcol);
+                cc_f2_mma(oa[dt], pa[kk], b[0], b[1]);
+                cc_f2_mma(oa[dt + 1], pa[kk], b[2], b[3]);
+            }
+        __syncthreads();   /* sK and sV are written again for the next tile */
+    }
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1); l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1); l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    const float i0 = l0 > 0.f ? 1.f / l0 : 0.f, i1 = l1 > 0.f ? 1.f / l1 : 0.f;
+    #pragma unroll
+    for (int half = 0; half < 2; half++) {
+        const int row = q0 + warp * 16 + gid + 8 * half;
+        if (row >= S) continue;
+        const float inv = half ? i1 : i0;
+        float *orow = o + p.o_off + (size_t)row * p.o_row + (size_t)h * HD;
+        #pragma unroll
+        for (int dt = 0; dt < NDT; dt++) {
+            const int d = dt * 8 + tig * 2;
+            *reinterpret_cast<float2 *>(orow + d) = make_float2(oa[dt][half * 2] * inv, oa[dt][half * 2 + 1] * inv);
+        }
+    }
+#else
+    (void)qkv; (void)o; (void)p;
+#endif
+}
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)   /* the opt-in limit's attribute is CUDA's */
 /* cc_attn_f2 at head dim 256 with blocks of BC keys (1: launched); ok says whether the card gives
  * its shared memory, asked once: 1 allowed, -1 refused, 0 not asked */
@@ -4619,8 +4735,9 @@ static int cc_moe(CcBuf *tab, CcBuf *x, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf 
     if ((p->parts & 2) && (!w || !y || (p->h_off >= 0 && !hy))) return 0;
     const int LS = p->lay_S > 0 ? p->lay_S : p->S;
     if (p->lay_S < 0 || p->lay_s0 < 0 || p->lay_s0 > LS - p->S || ((p->parts & 1) && (LS != p->S || p->lay_s0))) return 0;
-    /* CC_INK2_MOE's (a decode step's rows; the scales' pairs inside the table's buffer): refused here, not a lost device */
-    if (p->act < 0 || p->act > 1 || p->esc_off < 0 || ((p->act || p->esc_off) && LS > CC_MOE_FRAME_ROWS) ||
+    /* CC_INK2_MOE's (the scales' pairs inside the table's buffer; a prompt chunk's rows a GGUF's experts only,
+     * CC_INK2_MOE_ROWS): refused here, not a lost device */
+    if (p->act < 0 || p->act > 1 || p->esc_off < 0 || ((p->act || p->esc_off) && LS > CC_MOE_FRAME_ROWS && p->fmt < 100) ||
         (p->act == 1 && !(p->act_a > 0.f && p->act_b > 0.f)) ||
         (p->esc_off && (p->esc_off % 8 || p->E < 1 || (size_t)p->esc_off + (size_t)(p->t_off + p->E) * 8 > tab->bytes))) return 0;
     if (LS > CC_MOE_FRAME_ROWS && p->E < 1) return 0;
@@ -4945,6 +5062,63 @@ static int cc_attn_w2_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, C
 }
 static int cc_attn_w2(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *snk, const CcAttnW *w, int ring) {
     return cc_attn_w2_t<float>(q, kc, vc, o, gate, snk, w, ring);
+}
+/* vae (CcVae): chain_vae.comp line for line, a thread an output element */
+__global__ static void cc_vae_k(const float *__restrict__ x, float *__restrict__ o, const int *__restrict__ tab, CcVae p) {
+    COLI_PDL_WAIT();
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= p.n) return;
+    if (p.mode == 0) {
+        const int C3 = 3 * p.C, C9 = 9 * p.C;
+        const int px = (int)(i / C9), rem = (int)(i - (long long)px * C9);
+        const int kx = rem / C3, r2 = rem - kx * C3, ky = r2 / p.C, c = r2 - ky * p.C;
+        const int row = p.y0 + px / p.Wo, col = px - (px / p.Wo) * p.Wo;
+        const int sy = row + ky - 1, sx = col + kx - 1;
+        float v = 0.f;
+        if (sy >= 0 && sy < p.Ho && sx >= 0 && sx < p.Wo) v = x[p.x_off + ((size_t)(sy >> p.up) * p.W + (sx >> p.up)) * p.C + c];
+        o[p.o_off + i] = v;
+    } else {
+        const int px = (int)(i / p.Co), oc = (int)(i - (long long)px * p.Co);
+        const int row = p.y0 + px / p.Wo, col = px - (px / p.Wo) * p.Wo;
+        const int src = (row >> 1) * (p.Wo >> 1) + (col >> 1), s = (row & 1) * 2 + (col & 1);
+        o[p.o_off + i] += x[p.x_off + (size_t)src * p.dupC + tab[oc * 4 + s]];
+    }
+}
+static int cc_vae(CcBuf *x, CcBuf *o, CcBuf *tab, const CcVae *p) {
+    CcCtx *c = live();
+    if (!c || !x || !o || !p || p->n < 1 || p->C < 1 || p->Wo < 1 || (p->mode != 0 && p->mode != 1) || (p->mode == 1 && (!tab || p->Co < 1)))
+        return 0;
+    coli_launch(cc_vae_k, grid1((size_t)p->n, 256), 256, 0, c->stream, fp(x), fpw(o), tab ? (const int *)tab->d : nullptr, *p);
+    return launched(c, "vae taps");
+}
+/* attn_full: cc_attn_full_k where the device has the f16 mma (sm_75 and later, CUDA) and the rows and
+ * offsets are float4-aligned, head dims 64 and 128; 0 not taken (the caller has the encoders' attention) */
+static int cc_attn_full(CcBuf *qkv, CcBuf *o, const CcAttnFull *p) {
+    CcCtx *c = live();
+    if (!c || !qkv || !o || !p || p->S < 1 || p->T < 1 || p->H < 1 || p->H > 65535 || (p->hd != 64 && p->hd != 128)) return 0;
+    if (((p->q_off | p->q_row | p->k_off | p->v_off | p->kv_row | p->o_off | p->o_row) & 3) != 0) return 0;
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    return 0;
+#else
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, c->device) != cudaSuccess || major < 8) {
+        (void)cudaGetLastError(); return 0;
+    }
+    if ((size_t)(p->q_off + (size_t)(p->S - 1) * p->q_row + (size_t)p->H * p->hd) * 4 > qkv->bytes ||
+        (size_t)(p->k_off + (size_t)(p->T - 1) * p->kv_row + (size_t)p->H * p->hd) * 4 > qkv->bytes ||
+        (size_t)(p->v_off + (size_t)(p->T - 1) * p->kv_row + (size_t)p->H * p->hd) * 4 > qkv->bytes ||
+        (size_t)(p->o_off + (size_t)(p->S - 1) * p->o_row + (size_t)p->H * p->hd) * 4 > o->bytes) return 0;
+    constexpr int NW = 8, BC = 64;
+    const dim3 g((unsigned)((p->S + 16 * NW - 1) / (16 * NW)), (unsigned)p->H);
+    if (p->hd == 128) {
+        const size_t sm = cc_fa_smem_bytes<128, NW, BC>();
+        coli_launch(cc_attn_full_k<128, NW, BC>, g, 32 * NW, sm, c->stream, fp(qkv), fpw(o), *p);
+    } else {
+        const size_t sm = cc_fa_smem_bytes<64, NW, BC>();
+        coli_launch(cc_attn_full_k<64, NW, BC>, g, 32 * NW, sm, c->stream, fp(qkv), fpw(o), *p);
+    }
+    return launched(c, "full attention");
+#endif
 }
 static int cc_attn_w(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *snk, const CcAttnW *w) {
     return cc_attn_w2(q, kc, vc, o, gate, snk, w, 0);
@@ -5359,6 +5533,7 @@ static int cc_relattn_tile_dec(void) {   /* off: on an RTX PRO 4000 the decode r
 static int g_cc_rel16;       /* Inkling's rings in float16 (cuda_inkc.cuh, relattn_kv16) */
 #include "cuda_inkc.cuh"    /* Inkling's and Inkling-2's ops */
 #include "cuda_dflash.cuh"  /* DFlash2's drafter's convolution */
+#include "cuda_hadamard.cuh"  /* prism.hadamard's activation rotation */
 /* graphs: the ops between graph_begin and graph_end recorded on the stream, instantiated once and
  * replayed with one launch. HIP: no graphs, NULL entries. */
 #if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
@@ -5412,7 +5587,7 @@ static const void *cc_graph_scratch(void) { return nullptr; }
 #define CC_GRAPH_OPS nullptr, nullptr, nullptr, nullptr, nullptr
 #endif
 
-static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE; }
+static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS; }
 static const ColiCudaChainOps g_cc_ops = {
     sizeof(ColiCudaChainOps),
     cc_init, cc_ready, cc_lost_, cc_shutdown, cc_device, cc_device_now,
@@ -5461,5 +5636,9 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_relattn_kv16_set,
     cc_sconv_rows, cc_ink2_dconv_rows, cc_relattn_rows, cc_ink2_kv_put_rows,
     cc_mla_lat16_set,
+    cc_hadamard,
+    cc_attn_full,
+    cc_vae,
+    cc_ds_round, cc_ds_swiglu,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

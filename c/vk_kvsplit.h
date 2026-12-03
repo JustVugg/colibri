@@ -209,6 +209,10 @@ static size_t vkc_dev_avail(void) {
  * layer): the decision compares those bytes with the budget, the tables cover cap
  * positions and the split keeps the same rows in every layer. */
 static int g_vkc_kv_quiet;   /* a trial plan (an engine asking whether a smaller row avoids the split): no line */
+/* the room an engine's step needs beside a split mirror (its scratch for some rows and a margin): the split leaves
+ * it. Without it the split took four fifths of the free memory and the step the rest: Qwen3.8-27B on a V100 with
+ * 1.5 GiB left beside its weights had no room for one row, and the whole prompt ran on the CPU (#3170) */
+static size_t g_vkc_kv_keep;
 static int vkc_kv_plan_need(VkcKvSplit *ks, const char *engine, int nl, size_t row_bytes, int cap, int chunk, int selects,
                             size_t held, size_t need_bytes) {
     vkc_kv_free(ks);
@@ -226,6 +230,7 @@ static int vkc_kv_plan_need(VkcKvSplit *ks, const char *engine, int nl, size_t r
     } else {
         size_t avail = vkc_dev_avail() + held;
         size_t room = avail / 10 * 8;          /* a fifth for scratch, frames and the rest */
+        if (g_vkc_kv_keep) { const size_t left = avail > g_vkc_kv_keep ? avail - g_vkc_kv_keep : 0; if (left < room) room = left; }
         if (need <= room) return 1;
         rows = (long)(room / ((size_t)nl * row_bytes));
     }
@@ -472,20 +477,6 @@ static int vkc_kv_rows_alloc(VkcKvSplit *ks, int S, size_t need) {
 /* The host's entries of DeepSeek's lists: row s reads ks->cold[ks->lo[s] + j], j <
  * ks->cnt[s]: its entries e >= base (sel[s*sel_row + j], j < cnt) whose index e - base
  * is in a block the device does not hold, as e - base, in list order. */
-static int vkc_kv_cold_fixed(VkcKvSplit *ks, int li, int S, const int *sel, int sel_row, int cnt, int base) {
-    const VkcKvTab *t = &ks->t[li];
-    if (!vkc_kv_rows_alloc(ks, S, (size_t)S * (cnt > 0 ? cnt : 1))) return 0;
-    size_t nc = 0;
-    for (int s = 0; s < S; s++) {
-        const int *r = sel + (size_t)s * sel_row;
-        ks->lo[s] = (int)nc; ks->cnt[s] = 0; ks->causal[s] = 0;
-        for (int j = 0; j < cnt; j++) {
-            int e = r[j] - base;
-            if (r[j] >= base && (e / ks->B >= t->nblk || t->bt[e / ks->B] < 0)) { ks->cold[nc++] = e; ks->cnt[s]++; }
-        }
-    }
-    return 1;
-}
 
 /* The host's positions for each row of the step: row s reads ks->cold[ks->lo[s] + j],
  * j < ks->cnt[s]. Causal (sel NULL, or a row whose count is negative): [first, the

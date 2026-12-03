@@ -2106,6 +2106,55 @@ int main(void) {
         }
         coli_cuda_tensor_free(tq);
     }
+    printf("hadamard\n");
+    {
+        /* prism.hadamard's rotation against the CPU's (qwen36.c q36_hd_row, q36_fwht): heads from tiled to grouped
+         * when rep > 1, times the signs, each block's normalized Walsh-Hadamard transform: the same bits */
+        auto ref = [](const std::vector<float> &x, const std::vector<float> &sg, int so, int n, int I, int B, int rep, int nk) {
+            std::vector<float> y((size_t)n * I);
+            const int hdim = rep > 1 ? I / (rep * nk) : 0;
+            const float k = 1.f / sqrtf((float)B);
+            for (int r = 0; r < n; r++) {
+                const float *xr = x.data() + (size_t)r * I; float *yr = y.data() + (size_t)r * I;
+                for (int e = 0; e < I; e++) {
+                    int src = e;
+                    if (hdim) { const int h = e / hdim, d = e % hdim, kh = h / rep, q = h % rep; src = (kh + nk * q) * hdim + d; }
+                    yr[e] = xr[src] * sg[so + e];
+                }
+                for (int b = 0; b < I; b += B) {
+                    float *v = yr + b;
+                    for (int h = 1; h < B; h <<= 1)
+                        for (int i = 0; i < B; i += h << 1)
+                            for (int j = i; j < i + h; j++) { const float a = v[j], c = v[j + h]; v[j] = a + c; v[j + h] = a - c; }
+                    for (int i = 0; i < B; i++) v[i] *= k;
+                }
+            }
+            return y;
+        };
+        struct { int n, I, B, rep, nk; const char *what; } cs[] = {
+            {3, 6144, 1024, 3, 16, "the 27B's ssm_out input: 48 value heads from tiled to grouped, blocks of 1024"},
+            {2, 5120, 1024, 1, 0, "the hidden width, blocks of 1024"},
+            {1, 12288, 4096, 1, 0, "the 9B's MLP width, blocks of 4096"},
+            {4, 4096, 512, 2, 16, "the 4B's ssm_out input, blocks of 512"},
+        };
+        for (const auto &t : cs) {
+            const int so = 37;   /* the signs past other parameters, as in the chain's arena */
+            std::vector<float> x = rnd((size_t)t.n * t.I, 91 + t.I), sg((size_t)so + t.I);
+            unsigned st = 7u + (unsigned)t.I;
+            for (auto &v : sg) v = frand(&st) < 0.f ? -1.f : 1.f;
+            CcBuf *xb = up(x), *sb = up(sg), *yb = T->buf((size_t)t.n * t.I * 4, CC_DEV);
+            CcHadamard p = {t.n, t.I, t.B, t.rep, t.nk, 0, 0, so, 1.f / sqrtf((float)t.B)};
+            int ok = T->hadamard && T->begin() && T->hadamard(xb, sb, yb, &p) && T->submit(1);
+            std::vector<float> got = down(yb, (size_t)t.n * t.I), want = ref(x, sg, so, t.n, t.I, t.B, t.rep, t.nk);
+            ck(ok && !memcmp(got.data(), want.data(), want.size() * 4), t.what);
+            T->free(xb); T->free(sb); T->free(yb);
+        }
+        std::vector<float> x = rnd(6144, 5), sg(6144, 1.f);
+        CcBuf *xb = up(x), *sb = up(sg);
+        CcHadamard p = {1, 6144, 1024, 3, 16, 0, 0, 0, 1.f / 32.f};
+        ck(T->begin() && !T->hadamard(xb, sb, xb, &p) && T->submit(1), "the heads' permutation in place is refused (rows read across blocks)");
+        T->free(xb); T->free(sb);
+    }
     printf("lost\n");
     {
         CcStats st; T->stats(&st);
