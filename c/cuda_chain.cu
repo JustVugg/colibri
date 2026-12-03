@@ -5613,7 +5613,14 @@ static const void *cc_graph_scratch(void) { return nullptr; }
 #define CC_GRAPH_OPS nullptr, nullptr, nullptr, nullptr, nullptr
 #endif
 
-static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS; }
+static int cc_ink2_caps_(void) {
+    int caps = CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS | CC_INK2_SNAP;
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+    CcCtx *c = live();
+    if (c && c->major < 8) caps |= CC_INK2_NO_Q8_PF;   /* same gate as cc_relattn_q8_packed */
+#endif
+    return caps;
+}
 static const ColiCudaChainOps g_cc_ops = {
     sizeof(ColiCudaChainOps),
     cc_init, cc_ready, cc_lost_, cc_shutdown, cc_device, cc_device_now,
@@ -5668,5 +5675,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_ds_round, cc_ds_swiglu,
     cc_sconv_mux, cc_ink2_dconv_mux, cc_relattn_q8, cc_ink2_kv_put_q8, cc_ink2_softcap,
     cc_sconv_packed, cc_ink2_dconv_packed, cc_relattn_q8_packed, cc_ink2_kv_put_q8_packed,
+    cc_ink2_rnn_gate, cc_ink2_rnn_out,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

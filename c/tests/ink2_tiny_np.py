@@ -3,14 +3,14 @@
 
 tools/make_tiny_inkling2.py builds its fixture and oracle with transformers; this one has no
 oracle and only gives the engine a model it can load and step, for the tests that compare the
-engine with itself (tests/test_ink2_cuda_mux.py). Three layers in blocks of two: sliding (a
+engine with itself (tests/ink2_cuda_mux_harness.py). Three layers in blocks of two: sliding (a
 ring of 16), global, sliding, so a slot's K/V has both a part that follows the context and
 one that does not. Head width 128 and d_rel 16 are what the CUDA chain's packed prompt frame
 takes; the experts are int4 g64 inside model.safetensors (colibri_experts), eight a layer,
 two a token. The tokenizer is a letter a token (a-z), no merges, no end token: a prompt of n
 letters is n tokens and a request decodes all the tokens it asked for.
 
-usage: ink2_tiny_np.py <outdir>
+usage: ink2_tiny_np.py <outdir> [--mtp | --dflash]   (and a random drafter: add_mtp, add_dflash)
 """
 import json
 import os
@@ -28,7 +28,7 @@ def write_safetensors(path, tensors):
     header, chunks, off = {}, [], 0
     for name, arr in tensors.items():
         raw = np.ascontiguousarray(arr).tobytes()
-        header[name] = {"dtype": {"float32": "F32", "uint8": "U8"}[arr.dtype.name],
+        header[name] = {"dtype": {"float32": "F32", "uint8": "U8", "uint16": "BF16"}[arr.dtype.name],   # uint16: bf16 bits
                         "shape": list(arr.shape), "data_offsets": [off, off + len(raw)]}
         chunks.append(raw)
         off += len(raw)
@@ -135,8 +135,86 @@ def build(out):
     return t
 
 
+def add_mtp(out):
+    """A random drafter beside the snapshot (INK2_MTP): mtp/mtp.safetensors and config.json's mtp_config, the
+    shapes of tools/make_tiny_inkling2.py's --mtp. Its drafts are noise: the verify keeps the target's tokens."""
+    mc = {"hidden_size": D, "num_hidden_layers": 3, "num_attention_heads": 4, "num_key_value_heads": 2,
+          "head_dim": 16, "intermediate_size": 96, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+          "local_layer_ids": [0, 2], "sliding_window_size": 8, "block_size": 4, "markov_rank": 8,
+          "markov_head_type": "rnn_hidden", "target_layer_ids": [0, 1, 2, L]}
+    ML, MH, MKV, mhd, MI, R = 3, 4, 2, 16, 96, 8
+    rng = np.random.default_rng(5)
+    mat = lambda *shape: (0.2 * rng.standard_normal(shape)).astype(np.float32)
+    gain = lambda n: (1.0 + 0.2 * rng.standard_normal(n)).astype(np.float32)
+    t = {"fuse_weight": mat(ML + 1, 4), "mask_embed": mat(D), "norm.weight": gain(D),
+         "markov_head.markov_w1.weight": mat(V, R), "markov_head.rnn_proj.weight": mat(3 * R, 2 * R + 2 * D),
+         "markov_head.rnn_proj.bias": mat(3 * R), "markov_head.hidden_out.weight": mat(D, R),
+         "markov_head.hidden_out.bias": mat(D)}
+    for i in range(ML):
+        q = f"layers.{i}."
+        for n in ("dflare_norm", "input_layernorm", "post_attention_layernorm"):
+            t[q + n + ".weight"] = gain(D)
+        for n in ("q_norm", "k_norm", "k_norm_ctx"):
+            t[q + "self_attn." + n + ".weight"] = gain(mhd)
+        t[q + "self_attn.q_proj.weight"] = mat(MH * mhd, D)
+        for n in ("k_proj", "v_proj", "k_proj_ctx", "v_proj_ctx"):
+            t[q + "self_attn." + n + ".weight"] = mat(MKV * mhd, D)
+        t[q + "self_attn.o_proj.weight"] = mat(D, MH * mhd)
+        t[q + "mlp.gate_proj.weight"], t[q + "mlp.up_proj.weight"] = mat(MI, D), mat(MI, D)
+        t[q + "mlp.down_proj.weight"] = mat(D, MI)
+    os.makedirs(os.path.join(out, "mtp"), exist_ok=True)
+    write_safetensors(os.path.join(out, "mtp", "mtp.safetensors"), t)
+    with open(os.path.join(out, "config.json"), encoding="utf-8") as f:
+        cfg = json.load(f)
+    cfg["mtp_config"] = mc
+    with open(os.path.join(out, "config.json"), "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+
+
+def add_dflash(out):
+    """A random DFlash2 drafter (INK2_DFLASH=<out>/dflash): the checkpoint's names, bf16 as it ships, the
+    target's width and vocabulary, taps after each layer visit and the last one's. Its drafts are noise
+    (the verify keeps the target's tokens). Returns the directory."""
+    DL, DH, DKV, dhd, DI, B, G16, R, TOPK, W = 2, 4, 2, 32, 96, 4, 16, 8, 4, 8
+    taps = list(range(L + 1))
+    rng = np.random.default_rng(7)
+    mat = lambda *shape: (0.2 * rng.standard_normal(shape)).astype(np.float32)
+    gain = lambda n: (1.0 + 0.2 * rng.standard_normal(n)).astype(np.float32)
+    bf16 = lambda a: (np.ascontiguousarray(a, dtype=np.float32).view(np.uint32) >> 16).astype(np.uint16)
+    t = {"fc.weight": mat(D, len(taps) * D), "hidden_norm.weight": gain(D), "norm.weight": gain(D),
+         "candidate_selector.hidden_projection.weight": mat(R, D),
+         "candidate_selector.predecessor_codebook": mat(V, R), "candidate_selector.successor_codebook": mat(V, R)}
+    for i in range(DL):
+        q = f"layers.{i}."
+        t[q + "input_layernorm.weight"], t[q + "post_attention_layernorm.weight"] = gain(D), gain(D)
+        t[q + "self_attn.q_norm.weight"], t[q + "self_attn.k_norm.weight"] = gain(dhd), gain(dhd)
+        t[q + "self_attn.q_proj.weight"] = mat(DH * dhd, D)
+        t[q + "self_attn.k_proj.weight"], t[q + "self_attn.v_proj.weight"] = mat(DKV * dhd, D), mat(DKV * dhd, D)
+        t[q + "self_attn.o_proj.weight"] = mat(D, DH * dhd)
+        t[q + "mlp.gate_proj.weight"], t[q + "mlp.up_proj.weight"] = mat(DI, D), mat(DI, D)
+        t[q + "mlp.down_proj.weight"] = mat(D, DI)
+        for c in ("attention_conv", "mlp_conv"):
+            t[q + c + ".base_kernel"] = mat(2, 2, D)
+            t[q + c + ".kernel_projection.weight"] = mat(4 * (D // G16), D)
+    d = os.path.join(out, "dflash")
+    os.makedirs(d, exist_ok=True)
+    write_safetensors(os.path.join(d, "model.safetensors"), {k: bf16(v) for k, v in t.items()})
+    cfg = {"architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "hidden_size": D, "num_hidden_layers": DL,
+           "num_attention_heads": DH, "num_key_value_heads": DKV, "head_dim": dhd, "intermediate_size": DI,
+           "vocab_size": V, "rms_norm_eps": 1e-6, "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+           "use_sliding_window": True, "sliding_window": W, "layer_types": ["sliding_attention"] * DL, "is_causal": False,
+           "dflash_config": {"block_size": B, "conv_group_size": G16, "conv_kernel_size": 2, "final_logit_softcapping": 30.0,
+                             "mask_token_id": V - 1, "selector_rank": R, "selector_softcap_mode": "after_correction",
+                             "selector_top_k": TOPK, "target_layer_ids": taps}}
+    with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    return d
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] not in ("--mtp", "--dflash")):
         sys.exit(__doc__)
     build(sys.argv[1])
+    if len(sys.argv) == 3:
+        (add_mtp if sys.argv[2] == "--mtp" else add_dflash)(sys.argv[1])
     print(f"tiny Inkling-2 (numpy): {L} layers, hidden {D}, {E} experts a layer -> {sys.argv[1]}")

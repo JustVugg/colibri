@@ -45,6 +45,11 @@ typedef struct {
 typedef struct {
     int on, failed, dev;
     int D, L, H, KV, hd, I, bs, mask, gs, G, rank, topk, nt, tl[DF_MAX_T], V, causal, select;
+    int Vl;                                  /* the lm_head's rows, the drafts' candidates (V; fewer when the target's
+                                              * head is cut to its real vocabulary: Inkling-2, inkling2_mtp.h) */
+    int win[DF_MAX_L], ring, hi;             /* COLI_DFLASH_WINDOW: a layer's window (0 all), the cache a ring of ring
+                                              * positions (0 linear), one past the latest position written
+                                              * since a forward from position 0 (df_ready) */
     float eps, theta;
     ColiCudaTensor *fc, *hp, *lm;
     DfLayer ly[DF_MAX_L];
@@ -149,15 +154,32 @@ static int df_load(DfDrafter *d, const char *dir, int D, int V, int dev, ColiCud
         d->eps = (float)eps->num; d->theta = (float)th->num; d->nt = tl->len;
         for (int i = 0; ok && i < d->nt && i < DF_MAX_T; i++) ok = tl->kids[i]->t == J_NUM && (d->tl[i] = (int)tl->kids[i]->num) >= 0;
     }
+    /* COLI_DFLASH_WINDOW=1: the sliding layers (layer_types, sliding_window) see the context within the window
+     * of each row's position, as the checkpoint was trained; 2 (default): and the cache is a ring of window +
+     * block positions when every layer slides. 0: every layer sees the whole context */
+    const char *we = getenv("COLI_DFLASH_WINDOW");
+    const int wmode = we && *we ? ((*we == '1' || *we == '2') ? *we - '0' : 0) : 2;
+    jval *usw = cfg ? json_get(cfg, "use_sliding_window") : NULL, *swv = cfg ? json_get(cfg, "sliding_window") : NULL;
+    jval *lt = cfg ? json_get(cfg, "layer_types") : NULL;
+    int nwin = 0;   /* a window past any context (some configs say INT_MAX for none) is none: no int overflow below */
+    if (ok && wmode && usw && usw->t == J_BOOL && usw->boolean && swv && swv->t == J_NUM && swv->num >= 1 && swv->num <= 1 << 24 &&
+        lt && lt->t == J_ARR && lt->len == d->L && d->L <= DF_MAX_L)
+        for (int l = 0; l < d->L; l++)
+            if (lt->kids[l]->t == J_STR && !strcmp(lt->kids[l]->str, "sliding_attention")) { d->win[l] = (int)swv->num; nwin++; }
     json_free(cfg); free(arena); free(txt);
     if (!ok) { fprintf(stderr, "[dflash] %s: not a DFlash2 drafter's config (dflash_config and its fields)\n", path); return 0; }
+    if (nwin && !cc_attn_wr_ready()) {
+        fprintf(stderr, "[dflash] the CUDA module has no windowed attention (an older backend): window off\n");
+        memset(d->win, 0, sizeof d->win); nwin = 0;
+    }
+    if (wmode == 2 && nwin == d->L) d->ring = d->win[0] + d->bs;
     if (d->D != D || d->V != V || d->L < 1 || d->L > DF_MAX_L || d->nt < 1 || d->nt > DF_MAX_T || d->bs < 2 || d->bs > DF_MAX_B ||
         d->gs < 1 || d->D % d->gs || d->topk < 1 || d->topk > DF_MAX_K || d->rank < 1 || d->rank > DF_MAX_RANK || d->H % d->KV || d->hd % 2 || d->mask < 0 || d->mask >= V) {
         fprintf(stderr, "[dflash] %s: a drafter of width %d, vocabulary %d, block %d, %d layers does not fit this model (width %d, vocabulary %d)\n",
                 dir, d->D, d->V, d->bs, d->L, D, V);
         return 0;
     }
-    d->G = d->D / d->gs; d->dev = dev; d->lm = lm;
+    d->G = d->D / d->gs; d->dev = dev; d->lm = lm; d->Vl = V;
     const char *e = getenv("COLI_DFLASH_SELECT");
     d->select = !(e && *e == '0');
     e = getenv("COLI_DFLASH_CAUSAL");
@@ -237,6 +259,8 @@ static int df_load(DfDrafter *d, const char *dir, int D, int V, int dev, ColiCud
     for (int i = 0; i < d->nt; i++) fprintf(stderr, " %d", d->tl[i]);
     fprintf(stderr, ", blocks of %d, %s attention in the block, %s\n", d->bs, d->causal ? "causal" : "bidirectional",
             d->select ? "the path selector" : "each position's best");
+    if (wmode) fprintf(stderr, "[dflash] window %d on %d of %d layers, the cache %s\n", nwin ? d->win[0] : 0, nwin, d->L,
+                       d->ring ? "a ring of window + block positions" : "the context's length");
     return 1;
 }
 
@@ -249,6 +273,7 @@ static int df_tap_index(const DfDrafter *d, int layer) {
 /* room for a chunk of rows tapped rows, and the cache for cap positions (kept when it grows) */
 static int df_reserve(DfDrafter *d, int rows, int cap) {
     if (!d->on) return 0;
+    if (d->ring) cap = d->ring;   /* the window's positions and a block's, whatever the context */
     const size_t D = (size_t)d->D, kvo = (size_t)d->KV * d->hd;
     if (rows > d->rows) {
         if (!df_res(&d->feat, (size_t)rows * d->nt * D, CC_DEV) || !df_res(&d->cx, (size_t)rows * D, CC_DEV) ||
@@ -296,7 +321,8 @@ static int df_store(DfDrafter *d, int l, CcBuf *k, CcBuf *v, int n, int pos0) {
     CcRegion *rg = (CcRegion *)malloc(sizeof *rg * (size_t)n * KV);
     if (!rg) return 0;
     for (int s = 0; s < n; s++) for (int h = 0; h < KV; h++)
-        rg[s * KV + h] = (CcRegion){(((size_t)l * KV + h) * d->cap + pos0 + s) * hd, ((size_t)s * KV + h) * hd, (size_t)hd};
+        rg[s * KV + h] = (CcRegion){(((size_t)l * KV + h) * d->cap + (d->ring ? (pos0 + s) % d->ring : pos0 + s)) * hd,
+                                    ((size_t)s * KV + h) * hd, (size_t)hd};
     int ok = cc_copy_regions(d->kc, k, rg, n * KV) && cc_copy_regions(d->vc, v, rg, n * KV);
     free(rg);
     return ok;
@@ -312,22 +338,24 @@ static int df_rope(CcBuf *x, CcBuf *cs, int rows, int heads, int hd) {
 /* in the engine's open frame, after df_tap of every target layer: the n tapped rows' keys and values
  * in each layer's cache at positions pos0.. */
 static int df_ctx(DfDrafter *d, int n, int pos0) {
-    if (!d->on || n < 1 || n > d->rows || pos0 + n > d->cap) return 0;
+    if (!d->on || n < 1 || n > d->rows || (!d->ring && pos0 + n > d->cap)) return 0;
     double t0 = now_s();
+    const int taken = n, skip = d->ring && n > d->ring ? n - d->ring : 0;   /* a ring keeps the chunk's last ring rows */
+    n -= skip; pos0 += skip;
     /* the angles through mapped memory and a kernel's copy: a write (cudaMemcpyAsync) waits on the copy
      * engine behind the experts a chain promotes (cuda_chain.cu's cc_copy_k) */
     if (n > d->cup_rows) { if (!df_res(&d->cup, (size_t)n * d->hd, CC_UP)) return 0; d->cup_rows = n; }
     df_angles(d, pos0, n, (float *)cc_ptr(d->cup));
     int ok = cc_copy(d->ccs, 0, d->cup, 0, (size_t)n * d->hd) &&
-             cc_matmul(d->fc, d->feat, 0, d->cx, 0, n) && df_norm(d, d->cx, 0, n, d->D, 1, d->o_hn, d->cn, 0);
+             cc_matmul(d->fc, d->feat, (size_t)skip * d->nt * d->D, d->cx, 0, n) && df_norm(d, d->cx, 0, n, d->D, 1, d->o_hn, d->cn, 0);
     for (int l = 0; ok && l < d->L; l++) {
         DfLayer *y = &d->ly[l];
         ok = cc_matmul(y->k, d->cn, 0, d->ck, 0, n) && cc_matmul(y->v, d->cn, 0, d->cv, 0, n) &&
              df_norm(d, d->ck, 0, n, d->hd, d->KV, y->o_kn, d->ck, 0) && df_rope(d->ck, d->ccs, n, d->KV, d->hd) &&
              df_store(d, l, d->ck, d->cv, n, pos0);
     }
-    d->ctx_rows += (unsigned long long)n; d->ctx_ms += (now_s() - t0) * 1e3;
-    if (ok) d->fed += n;
+    d->ctx_rows += (unsigned long long)taken; d->ctx_ms += (now_s() - t0) * 1e3;
+    if (ok) d->fed += taken;
     return ok;
 }
 /* after a forward of ids[0..S) at pos_base, fed[0..fed_len) the tokens the target's state holds.
@@ -339,7 +367,7 @@ static void df_note(DfDrafter *d, const int *ids, int S, int pos_base, const int
     if (!d->on) return;
     const int ran = d->fed == S;
     d->fed = 0;
-    int ok = ran && pos_base + S <= d->cap &&
+    int ok = ran && (d->ring || pos_base + S <= d->cap) &&
              (pos_base == 0 || (pos_base <= d->len && fed && fed_len >= pos_base && !memcmp(d->ids, fed, (size_t)pos_base * sizeof(int))));
     if (ok && pos_base + S > d->ids_cap) {
         int c = d->ids_cap ? d->ids_cap : 1024;
@@ -350,9 +378,22 @@ static void df_note(DfDrafter *d, const int *ids, int S, int pos_base, const int
     if (!ok) { d->len = 0; return; }
     memcpy(d->ids + pos_base, ids, (size_t)S * sizeof(int));
     d->len = pos_base + S;
+    if (pos_base == 0 || d->len > d->hi) d->hi = d->len;
 }
-/* whether a block can follow the token about to be fed at pos */
-static int df_ready(const DfDrafter *d, int pos) { return d->on && pos >= 1 && d->len >= pos && pos + d->bs <= d->cap; }
+/* whether a block can follow the token about to be fed at pos. A ring's row t % ring still holds position t
+ * when no later position written since reached it: every t >= hi - ring. The block reads back to
+ * pos - window + 1 (its own rows overwrite only older ones), so after a restored prefix whose window rows a
+ * later position overwrote it waits until the window is past them; a ring that never wrapped never waits */
+static int df_ready(const DfDrafter *d, int pos) {
+    return d->on && pos >= 1 && d->len >= pos &&
+           (d->ring ? d->hi - d->ring <= (pos >= d->win[0] ? pos - d->win[0] + 1 : 0) : pos + d->bs <= d->cap);
+}
+/* a block's attention: the window (win > 0) only where it leaves positions out, else cc_attn as without
+ * it (the same bits below the window) */
+static int df_attn(DfDrafter *d, const CcAttn *a, int win) {
+    if (win > 0 && a->pos_base + a->S > win) { CcAttnW w = {*a, win, 0, 0}; return cc_attn_wr(d->qb, d->kc, d->vc, d->att, NULL, NULL, &w, d->ring); }
+    return cc_attn(d->qb, d->kc, d->vc, d->att, d->qb, NULL, a);
+}
 
 static inline float df_bf16(uint16_t h) { uint32_t u = (uint32_t)h << 16; float f; memcpy(&f, &u, 4); return f; }
 
@@ -362,6 +403,8 @@ static int df_draft(DfDrafter *d, const float *emb, int tok, int pos, int kmax, 
     if (!df_ready(d, pos) || kmax < 1) return 0;
     double t0 = now_s();
     const int B = d->bs, D = d->D, hd = d->hd, H = d->H, KV = d->KV, qo = H * hd, I = d->I, V = d->V, K = d->topk, G = d->G;
+    const int Vl = d->Vl > 0 && d->Vl <= V ? d->Vl : V;   /* the logits' rows: the lm_head's */
+    if (pos + B > d->hi) d->hi = pos + B;   /* the block's rows go into the cache */
     float *rows = (float *)cc_ptr(d->up), *cs = rows + (size_t)B * D;   /* mapped: a kernel copies them (see df_ctx) */
     memcpy(rows, emb, (size_t)D * sizeof(float));
     for (int r = 1; r < B; r++) memcpy(rows + (size_t)r * D, d->mask_row, (size_t)D * sizeof(float));
@@ -382,10 +425,11 @@ static int df_draft(DfDrafter *d, const float *emb, int tok, int pos, int kmax, 
              cc_matmul(y->q, d->a, 0, d->qb, 0, B) && cc_matmul(y->k, d->a, 0, d->kb, 0, B) && cc_matmul(y->v, d->a, 0, d->vb, 0, B) &&
              df_norm(d, d->qb, 0, B, hd, H, y->o_qn, d->qb, 0) && df_norm(d, d->kb, 0, B, hd, KV, y->o_kn, d->kb, 0) &&
              df_rope(d->qb, d->cs, B, H, hd) && df_rope(d->kb, d->cs, B, KV, hd) && df_store(d, l, d->kb, d->vb, B, pos);
-        if (d->causal) ok = ok && cc_attn(d->qb, d->kc, d->vc, d->att, d->qb, NULL, &at);
+        if (d->causal) ok = ok && df_attn(d, &at, d->win[l]);
         else for (int r = 0; ok && r < B; r++) {   /* every row sees the whole block: one query at the block's end */
             CcAttn a1 = at; a1.q_off = r * qo; a1.o_off = r * qo;
-            ok = cc_attn(d->qb, d->kc, d->vc, d->att, d->qb, NULL, &a1);
+            /* and the context within the window of its own position pos + r */
+            ok = df_attn(d, &a1, d->win[l] ? d->win[l] + B - 1 - r : 0);
         }
         ok = ok && cc_matmul(y->o, d->att, 0, d->t, 0, B) && cc_dfconv(d->t, d->kp, d->prm, d->a, &post) &&
              cc_ew(d->h, d->h, d->a, NULL, NULL, &add);
@@ -401,10 +445,10 @@ static int df_draft(DfDrafter *d, const float *emb, int tok, int pos, int kmax, 
     const int R = kmax < B - 1 ? kmax : B - 1;
     ok = ok && df_norm(d, d->h, (size_t)D, R, D, 1, d->o_norm, d->fin, 0) && cc_matmul(d->lm, d->fin, 0, d->lg, 0, R);
     if (d->select) {
-        CcDfTopk tk = {R, V, K, 0, V, 0, 2 * K, DF_TOPK_SPLIT};
+        CcDfTopk tk = {R, Vl, K, 0, Vl, 0, 2 * K, DF_TOPK_SPLIT};
         ok = ok && cc_dftopk(d->lg, d->tsc, d->top, &tk) && cc_copy(d->topd, 0, d->top, 0, (size_t)R * 2 * K) &&
              cc_matmul(d->hp, d->fin, 0, d->hg, 0, R) && cc_copy(d->hgd, 0, d->hg, 0, (size_t)R * d->rank);
-    } else ok = ok && cc_pick_rows(d->lg, 0, d->pick, V, R);
+    } else ok = ok && cc_pick_rows(d->lg, 0, d->pick, Vl, R);
     ok = ok && cc_submit(1);
     if (!ok) { d->on = 0; d->failed = 1; fprintf(stderr, "[dflash] a block failed on the device: drafts off\n"); return 0; }
     int k = kmax < R ? kmax : R;
