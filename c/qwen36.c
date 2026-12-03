@@ -2547,12 +2547,52 @@ static int qdw_gq_fmt(const QW *w) {
         const int be = coli_cuda_block_elems(100 + w->wf16);
         return be > 0 && w->I % be == 0 && w->I % 32 == 0 ? 100 + w->wf16 : 0;
     }
-    if (!g_gguf || !(w->gq || w->gq_gone) || w->gs != 1.f) return 0;
+    if (!g_gguf || !(w->gq || w->gq_gone)) return 0;
     const int r = gq_r16_base(w->gq_type), t = r >= 0 ? r : w->gq_type, be = coli_cuda_block_elems(100 + t);
     return be > 0 && w->I % be == 0 && w->I % 32 == 0 ? 100 + t : 0;
 #else
     (void)w; return 0;
 #endif
+}
+/* the factor on w's outputs the device applies: a block matrix's .scale, 1 for any other form
+ * (a 16-bit matrix has its scale in its values, load_t_n) */
+static float qdw_gs(const QW *w) { return w->gq || w->gq_gone ? w->gs : 1.f; }
+static size_t qdw_gq_bytes(const QW *w);
+static const void *qdw_gq_rows(const QW *w, int fmt, uint8_t **rows);
+/* A GGUF DeltaNet layer's in_proj on device dev: qkv's rows then z's as one tensor where both have
+ * one type and one scale, else (unsloth's two types, NVFP4's two scales) two tensors, each the
+ * file's blocks with its own scale. -1 not a GGUF's blocks (the caller's int8 path), 0 not placed
+ * (the CPU's), 1 one tensor, 2 two; *vram grows by what went up. */
+static int q36_dnproj_place_gguf(Model *m, int i, int dev, double *vram) {
+    const QW *qkv = &m->L[i].dn_qkv, *zw = &m->L[i].dn_z;
+    const int O_qkv = m->c.dn_conv_dim, O_z = m->c.dn_vheads * m->c.dn_vdim, Of = O_qkv + O_z, Hd = m->c.hidden;
+    const int gf = qdw_gq_fmt(qkv), gz = qdw_gq_fmt(zw);
+    const float sq = qdw_gs(qkv), sz = qdw_gs(zw);
+    if (!gf || !gz) return -1;
+    int r = 0;
+    if (gf == gz && sq == sz) {   /* a GGUF's blocks: qkv's rows, then z's */
+        const size_t rb = (size_t)gq_row_bytes(gf - 100, Hd);
+        Q36Rows s; const QtRows *rs = q36_gq_stream(&s, qkv, zw, gf);
+        uint8_t *ra = NULL, *rz = NULL, *cat = rs ? NULL : malloc(rb * Of);
+        const void *a = rs ? NULL : qdw_gq_rows(qkv, gf, &ra), *z = rs ? NULL : qdw_gq_rows(zw, gf, &rz);
+        if (rs || (cat && a && z)) {
+            if (!rs) { memcpy(cat, a, rb * O_qkv); memcpy(cat + rb * O_qkv, z, rb * O_z); }
+            if (qt_dnproj_init_fmt(i, cat, rs, NULL, gf, Hd, Of, dev, sq)) { r = 1; *vram += (double)rb * Of; }
+        }
+        free(ra); free(rz); free(cat);
+        if (r) { q36_gq_drop((QW *)qkv); q36_gq_drop((QW *)zw); }
+        return r;
+    }
+    const size_t rq = (size_t)gq_row_bytes(gf - 100, Hd), rzb = (size_t)gq_row_bytes(gz - 100, Hd);
+    Q36Rows sqs, szs;
+    const QtRows *rq_s = q36_gq_stream(&sqs, qkv, NULL, gf), *rz_s = q36_gq_stream(&szs, zw, NULL, gz);
+    uint8_t *ra = NULL, *rz = NULL;
+    const void *a = rq_s ? NULL : qdw_gq_rows(qkv, gf, &ra), *z = rz_s ? NULL : qdw_gq_rows(zw, gz, &rz);
+    if ((a || rq_s) && (z || rz_s) && qt_dnproj_init_fmt(i, a, rq_s, NULL, gf, Hd, O_qkv, dev, sq) &&
+        qt_dnproj_z_init_fmt(i, z, rz_s, gz, Hd, O_z, dev, sz)) { r = 2; *vram += (double)rq * O_qkv + (double)rzb * O_z; }
+    free(ra); free(rz);
+    if (r) { q36_gq_drop((QW *)qkv); q36_gq_drop((QW *)zw); }
+    return r;
 }
 static size_t qdw_gq_bytes(const QW *w) {
     const int fmt = qdw_gq_fmt(w);
@@ -2579,7 +2619,7 @@ static int qdw_place(const QW *w, int dev){
         const int fmt = qdw_gq_fmt(w);
         Q36Rows s; const QtRows *r = fmt ? q36_gq_stream(&s, w, NULL, fmt) : NULL;
         uint8_t *rows = NULL; const void *src = fmt && !r ? qdw_gq_rows(w, fmt, &rows) : NULL;
-        int h = src || r ? qt_dense_init_fmt(src, r, NULL, fmt, w->I, w->O, dev) : -1;
+        int h = src || r ? qt_dense_init_fmt(src, r, NULL, fmt, w->I, w->O, dev, qdw_gs(w)) : -1;
         free(rows);
         if (h >= 0) q36_gq_drop((QW *)w);   /* the device's copy is the one read from here on */
         q36_qtd_hd_note(h, w);
@@ -9770,11 +9810,11 @@ static void q36_pes_commit(Model *m) {
 
 /* the snapshot's state into the Model, its n positions the record; the devices' rows past them
  * are the abandoned turn's (the chains' watermarks come down to n) */
-static void q36_pes_put(Model *m, int n) {
-    q36_pin_state_put(m, g_q36_pes.st);
+static void q36_snap_put(Model *m, const int *ids, const Q36PinState *st, int n) {
+    q36_pin_state_put(m, st);
     m->kv_len = n;
     kv_prefix_clear(&m->kvp);
-    kv_prefix_record(&m->kvp, g_q36_pes.ids, 0, n);
+    kv_prefix_record(&m->kvp, ids, 0, n);
 #ifdef COLI_VULKAN
     q36c_rollback(m, -1, n);
 #endif
@@ -9794,7 +9834,7 @@ static int q36_pes_restore(Model *m, const int *ids, int np, const float **logit
         memcmp(g_q36_pes.ids, ids, (size_t)n * sizeof(int)) != 0) return 0;
     if (!kv_prefix_holds(&m->kvp, g_q36_pes.ids, n) ||
         !q36_ring_holds(m->ring_pos, m->kv_ring, n - m->c.window + 1, n)) { g_q36_pes.len = 0; return 0; }
-    q36_pes_put(m, n);
+    q36_snap_put(m, g_q36_pes.ids, g_q36_pes.st, n);
     if (n == np) *logit = g_q36_pes.logit;
     return n;
 }
@@ -9812,10 +9852,81 @@ static int q36_pes_after_abort(Model *m, int pos_base, int S) {
     if (m->ring_pos && m->kv_ring)
         for (int t = pos_base; t < pos_base + S && t < pos_base + m->kv_ring; t++) m->ring_pos[t % m->kv_ring] = -1;
     if (!q36_ring_holds(m->ring_pos, m->kv_ring, n - m->c.window + 1, n)) return 0;
-    q36_pes_put(m, n);
+    q36_snap_put(m, g_q36_pes.ids, g_q36_pes.st, n);
     if (getenv("COLI_PREFIX_LOG"))
         fprintf(stderr, "[PREFIX] the read stopped at %d: back to the prompt-end snapshot, %d tokens\n", pos_base, n);
     return 1;
+}
+
+/* The turn snapshot: the DeltaNet state where a user turn's reply opens (the prompt's last
+ * <|im_start|>), taken while that turn's first prompt is read. Qwen3.6's template drops a past
+ * reply's <think> block once the next user message comes, so the conversation the next user turn
+ * resends leaves the held state right after that reply's `<|im_start|>assistant\n`, before every
+ * prompt-end snapshot of the turn's tool rounds: an agent session read its whole conversation
+ * again on every user turn (20-38k tokens a turn on a 35B model). The K/V rows stay where they are,
+ * as the prompt-end snapshot's do, and kv_prefix_holds says whether they still stand. The tool
+ * rounds keep it: only a prompt whose last message is a user's own (not a <tool_response>), or
+ * one it no longer begins, takes a new one. COLI_TURN_SNAPSHOT=0 (or COLI_PROMPT_SNAPSHOT=0,
+ * COLI_KV_PREFIX=0) turns it off. */
+static struct { int *ids; int len, cap; Q36PinState *st; } g_q36_tts;
+
+static int q36_tts_on(const Model *m) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_TURN_SNAPSHOT"); on = !(e && *e == '0'); }
+    return on && q36_pes_on() && !QWEN_GRAPH(m);
+}
+
+/* Where a read of ids[from, np) keeps the turn snapshot: the last opener `turn`, or -1 */
+static int q36_tts_cut(const Model *m, const int *ids, int np, int from, int turn) {
+    if (turn < 0 || !q36_tts_on(m) || m->kvp.tainted || g_q36_park.on) return -1;
+    int t = np - 1;
+    while (t > 0 && ids[t] != turn) t--;
+    if (t <= from) return -1;
+    const int n = g_q36_tts.len;
+    if (n > 0 && n < np && !memcmp(g_q36_tts.ids, ids, (size_t)n * sizeof(int))) {
+        /* the one held begins this prompt: a new one only where a user's own message comes before */
+        int u = t - 1;
+        while (u > 0 && ids[u] != turn) u--;
+        if (ids[u] != turn) return -1;
+        unsigned char txt[512]; int k = 0;
+        for (int i = u + 1; i < t && k < 32; i++) { int bn = 0; decode_id_to_bytes(ids[i], txt + k, &bn); k += bn; }
+        static const char tool[] = "user\n<tool_response>";
+        if (k < 5 || memcmp(txt, "user\n", 5) || (k >= (int)sizeof tool - 1 && !memcmp(txt, tool, sizeof tool - 1))) return -1;
+    }
+    return t;
+}
+
+/* After a read up to t: the state there, with its ids */
+static void q36_tts_save(Model *m, const int *ids, int t) {
+    if (m->kv_len != t) return;
+    const double t0 = now_s();
+    g_q36_tts.len = 0;
+    if (g_q36_tts.cap < t) {
+        int *grown = (int *)realloc(g_q36_tts.ids, (size_t)t * sizeof(int));
+        if (!grown) return;
+        g_q36_tts.ids = grown; g_q36_tts.cap = t;
+    }
+    if (!(g_q36_tts.st = q36_pin_state_save(m, g_q36_tts.st))) return;
+    memcpy(g_q36_tts.ids, ids, (size_t)t * sizeof(int));
+    g_q36_tts.len = t;
+    if (getenv("COLI_PREFIX_LOG")) {
+        fprintf(stderr, "[PREFIX] turn snapshot at %d tokens, %.1f ms\n", t, (now_s() - t0) * 1e3);
+        fflush(stderr);
+    }
+}
+
+/* The turn snapshot back when it begins this prompt and its rows still stand: its length, or 0 */
+static int q36_tts_restore(Model *m, const int *ids, int np) {
+    const int n = g_q36_tts.len;
+    if (!q36_tts_on(m) || n < 1 || n >= np || !g_q36_tts.st ||
+        memcmp(g_q36_tts.ids, ids, (size_t)n * sizeof(int)) != 0) return 0;
+    if (!kv_prefix_holds(&m->kvp, g_q36_tts.ids, n) ||
+        !q36_ring_holds(m->ring_pos, m->kv_ring, n - m->c.window + 1, n)) {
+        if (!g_q36_park.on) g_q36_tts.len = 0;   /* a parked conversation brings its rows back */
+        return 0;
+    }
+    q36_snap_put(m, g_q36_tts.ids, g_q36_tts.st, n);
+    return n;
 }
 
 /* Allocate (once) or reuse the KV cache across requests. Grows only when a
@@ -10029,6 +10140,8 @@ typedef struct {
     int mtp, ahead_src;          /* Q36_MTP: the head drafts too; the source of the verify ahead */
     int mtp_depth;               /* Q36_MTP_DRAFTS: drafts per verify, 1..7 (1 unset); 0 ("auto") = the gate's pick up to 7 */
     int mtp_pstep;               /* Q36_MTP_PSTEP: the verify's depth from the drafts' own probabilities */
+    int keep;                    /* COLI_SPEC_GATE_KEEP: the gate goes on from the generation before's */
+    int decline, decline_n;      /* Q36_SPEC_DECLINE: a fixed depth worth less than a plain step is not drafted; its probe's clock */
     float ahead_p[Q36_SPEC_ROWS];/* those probabilities, for the gate once the verify is judged */
     uint64_t mtp_drafts, mtp_accepted;
     int force, force_row;        /* COLI_LOOKUP_FORCE (tests): the oracle's tokens as the proposal */
@@ -10087,6 +10200,8 @@ static float q36_mtp_min_p(void) {
 }
 #endif
 
+static SpecGate g_q36_gate_kept; static int g_q36_gate_kept_on;   /* COLI_SPEC_GATE_KEEP=1 */
+
 static void q36_spec_begin(Model *m, Q36Spec *sp, const int *prompt, int np) {
     memset(sp, 0, sizeof *sp);
     const char *e = getenv("COLI_LOOKUP");
@@ -10101,6 +10216,11 @@ static void q36_spec_begin(Model *m, Q36Spec *sp, const int *prompt, int np) {
     sp->force = q36_spec_force_mode(getenv("COLI_LOOKUP_FORCE"), &sp->force_row);
     e = getenv("COLI_SPEC_GATE");
     spec_gate_init(&sp->gate, e && *e == '0');
+    /* COLI_SPEC_GATE_KEEP=1: what the last generation measured (acceptance, rho, the draft costs)
+     * instead of the priors: a turn of the MTP profile ran whole on rows 2:1.50 3:2.00 for a real 1.04 */
+    e = getenv("COLI_SPEC_GATE_KEEP");
+    sp->keep = e && *e == '1' && !sp->gate.off;
+    if (sp->keep && g_q36_gate_kept_on) spec_gate_carry(&sp->gate, &g_q36_gate_kept);
     /* DFlash2: a request's first step plain, so its deep verifies are priced with T(1) measured
      * (SPEC_RHO0 makes eight rows cost 4.5 steps: the drafts were cut at about four, 56 tok/s on code
      * against 65 at seven) */
@@ -10129,6 +10249,8 @@ static void q36_spec_begin(Model *m, Q36Spec *sp, const int *prompt, int np) {
      * within a fixed depth above; Q36_MTP_PSTEP=0 keeps it whatever the drafts look like */
     e = getenv("Q36_MTP_PSTEP");
     sp->mtp_pstep = !(e && *e == '0');
+    e = getenv("Q36_SPEC_DECLINE");
+    sp->decline = e && *e == '1';
 #ifdef QWEN36_METAL_GRAPH
     /* The Metal graph drafts with its own MTP head (the other engines' head is not loaded beside it, so sp->mtp
      * is 0); prompt lookup only under COLI_LOOKUP_FORCE (tests of the verify). */
@@ -10276,6 +10398,19 @@ static int q36_mtp_depth(Q36Spec *sp, int room, double *value) {
             return 0;
         }
         int km = sp->mtp_depth < maxm ? sp->mtp_depth : maxm;
+        /* Q36_SPEC_DECLINE=1: no draft while no depth up to the fixed one is worth a plain step, by the
+         * measured acceptance, rows and the drafter's block (DFlash2 at 93k positions: a 181 ms block
+         * before a 51 ms step, 5.7 tok/s). The first such step of a generation and every SPEC_PROBE after it draft all the same (a kept gate,
+         * COLI_SPEC_GATE_KEEP, would else never probe in generations shorter than SPEC_PROBE), so the
+         * acceptance and the block's cost stay measured and drafting comes back. Needs T(1) measured. */
+        if (sp->decline && !sp->gate.off && !sp->mtp_force && sp->gate.t_w[1] > 0.0) {
+            double bv = 1.0;
+            for (int k = 1; k <= km; k++) { double v = spec_gate_value(&sp->gate, SPEC_SRC_MTP, k, NULL); if (v > bv) bv = v; }
+            if (!(bv > 1.0)) {
+                if (sp->decline_n++ % SPEC_PROBE) { sp->gate.declined[SPEC_SRC_MTP]++; if (value) *value = 1.0; return 0; }
+                sp->gate.probes[SPEC_SRC_MTP]++;
+            }
+        }
         if (value) *value = spec_gate_value(&sp->gate, SPEC_SRC_MTP, km, NULL);
         return km;
     }
@@ -10366,9 +10501,13 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
             free(emb);
             if (n < k) k = n;
             for (int j = 0; j < k; j++) sp->ahead_p[j] = pr[j];
-            if (sp->mtp_pstep && sp->mtp_depth && !sp->mtp_force && k > 1) {
+            /* Q36_SPEC_DECLINE: the block's time is the gate's cost of drafting, not the verify's rows'
+             * (lookup's verifies read the same T(rows)), and drafts the gate values under a plain step
+             * are dropped, the first too */
+            if (sp->decline && n > 0) { spec_gate_pre_cost(&sp->gate, SPEC_SRC_MTP, now_s() - t_verify); t_verify = 0; }
+            if (sp->mtp_pstep && sp->mtp_depth && !sp->mtp_force && k > (sp->decline ? 0 : 1)) {
                 int kp = spec_gate_pick_p(&sp->gate, SPEC_SRC_MTP, k, sp->ahead_p, NULL);
-                k = kp < 1 ? 1 : kp;
+                k = kp < 1 ? (sp->decline ? 0 : 1) : kp;
             }
             if (k && sp->mtp_force) {
                 Q36Spec forced = *sp; forced.force = sp->mtp_force; forced.force_row = sp->mtp_force_row;
@@ -10446,6 +10585,7 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
  * state is the one plain decoding leaves after the same tokens. */
 static void q36_spec_end(Model *m, Q36Spec *sp) {
     if (sp->ahead_n) { sp->ended_ahead = 1; q36_spec_settle(m, sp, sp->ahead_i, 0); }
+    if (sp->keep && !sp->gate.off) { g_q36_gate_kept = sp->gate; g_q36_gate_kept_on = 1; }
 #ifdef QWEN36_METAL_GRAPH
     if (m->graph) qg_gguf_lock(m, m->graph, 0, 1);   /* a request without a decode step: the dense pages go back */
 #endif
@@ -10823,14 +10963,12 @@ static int serve_eos_ids(int *ids, int cap){
     return n;
 }
 
-#ifdef QWEN36_METAL_GRAPH
 /* The token that opens a turn of the chat template, -1 without one. */
 static int serve_turn_id(void){
     for(int k=0;k<g_nspecial;k++)
         if(!strcmp(g_sp_str[k],"<|im_start|>")) return g_sp_id[k];
     return -1;
 }
-#endif
 
 /* Un CANCEL per la richiesta in corso, visto SENZA bloccare (#1332).
  *
@@ -11211,6 +11349,11 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
             fprintf(stderr, "[PREFIX] resuming from the prompt-end snapshot: %d of %d prompt tokens\n", reuse, np);
             fflush(stderr);
         }
+        /* a new user turn: the last one's reply resent without its <think> block */
+        if (!reuse && (reuse = q36_tts_restore(m, ids, np)) && getenv("COLI_PREFIX_LOG")) {
+            fprintf(stderr, "[PREFIX] resuming from the turn snapshot: %d of %d prompt tokens\n", reuse, np);
+            fflush(stderr);
+        }
     }
     /* the prompt the store holds further than the slot does: another conversation's on the same
      * system prompt, or this one's before another took the slot (q36_ps_take) */
@@ -11308,6 +11451,16 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
             free(step_ex_control(m, ids + at, marks[k] - at, at, 1, interruptible ? &control : NULL));
             prefill_control = control.result;
             if (!prefill_control) { q36_ps_save(m, ids, marks[k], 1); at = marks[k]; }
+        }
+        /* and where the reply opens, the state the next user turn starts from (q36_tts_cut);
+         * the marks never pass it */
+        const int cut = q->logprobs == 0 && !q->pin && !q36_attention_only(m) ? q36_tts_cut(m, ids, np, reuse, serve_turn_id()) : -1;
+        if (!prefill_control && cut >= at) {
+            if (cut > at) {
+                free(step_ex_control(m, ids + at, cut - at, at, 1, interruptible ? &control : NULL));
+                prefill_control = control.result;
+            }
+            if (!prefill_control) { q36_tts_save(m, ids, cut); at = cut; }
         }
         if (!prefill_control) {
             lo = step_ex_control(m, ids + at, np - at, at, 1,
@@ -13085,7 +13238,7 @@ int main(int argc, char **argv) {
             const int fmt = qdw_gq_fmt(&m.lm_head);
             Q36Rows s; const QtRows *r = q36_gq_stream(&s, &m.lm_head, NULL, fmt);
             uint8_t *rows = NULL; const void *src = r ? NULL : qdw_gq_rows(&m.lm_head, fmt, &rows);
-            const int up = (src || r) && qt_lmhead_init_fmt(src, r, NULL, fmt, m.lm_head.I, m.lm_head.O);
+            const int up = (src || r) && qt_lmhead_init_fmt(src, r, NULL, fmt, m.lm_head.I, m.lm_head.O, qdw_gs(&m.lm_head));
             free(rows);
             if (up) q36_gq_drop(&m.lm_head);
         }
@@ -13104,34 +13257,8 @@ int main(int argc, char **argv) {
                 if (dev == QT_PLACE_CPU) continue;
                 const int8_t *q1 = m.L[i].dn_qkv.q, *q2 = m.L[i].dn_z.q;
                 const float *s1 = m.L[i].dn_qkv.sc, *s2 = m.L[i].dn_z.sc;
-                const int gf = qdw_gq_fmt(&m.L[i].dn_qkv), gz = qdw_gq_fmt(&m.L[i].dn_z);
-                if (!q1 && gf && gf == gz) {   /* a GGUF's blocks: qkv's rows, then z's */
-                    const size_t rb = (size_t)gq_row_bytes(gf - 100, Hd);
-                    Q36Rows s; const QtRows *r = q36_gq_stream(&s, &m.L[i].dn_qkv, &m.L[i].dn_z, gf);
-                    uint8_t *ra = NULL, *rz = NULL, *cat = r ? NULL : malloc(rb * Of);
-                    const void *a = r ? NULL : qdw_gq_rows(&m.L[i].dn_qkv, gf, &ra), *z = r ? NULL : qdw_gq_rows(&m.L[i].dn_z, gf, &rz);
-                    int up = 0;
-                    if (r || (cat && a && z)) {
-                        if (!r) { memcpy(cat, a, rb * O_qkv); memcpy(cat + rb * O_qkv, z, rb * O_z); }
-                        if ((up = qt_dnproj_init_fmt(i, cat, r, NULL, gf, Hd, Of, dev))) { placed++; vram += (double)rb * Of; }
-                    }
-                    free(ra); free(rz); free(cat);
-                    if (up) { q36_gq_drop(&m.L[i].dn_qkv); q36_gq_drop(&m.L[i].dn_z); }
-                    continue;
-                }
-                if (!q1 && gf && gz) {   /* two types (unsloth's mixes): two tensors, each the file's blocks */
-                    const size_t rq = (size_t)gq_row_bytes(gf - 100, Hd), rzb = (size_t)gq_row_bytes(gz - 100, Hd);
-                    Q36Rows s, sz;
-                    const QtRows *r = q36_gq_stream(&s, &m.L[i].dn_qkv, NULL, gf), *rzs = q36_gq_stream(&sz, &m.L[i].dn_z, NULL, gz);
-                    uint8_t *ra = NULL, *rz = NULL;
-                    const void *a = r ? NULL : qdw_gq_rows(&m.L[i].dn_qkv, gf, &ra), *z = rzs ? NULL : qdw_gq_rows(&m.L[i].dn_z, gz, &rz);
-                    const int up = (a || r) && (z || rzs) && qt_dnproj_init_fmt(i, a, r, NULL, gf, Hd, O_qkv, dev) &&
-                                   qt_dnproj_z_init_fmt(i, z, rzs, gz, Hd, O_z, dev);
-                    if (up) { placed++; split++; vram += (double)rq * O_qkv + (double)rzb * O_z; }
-                    free(ra); free(rz);
-                    if (up) { q36_gq_drop(&m.L[i].dn_qkv); q36_gq_drop(&m.L[i].dn_z); }
-                    continue;
-                }
+                const int gg = q1 ? -1 : q36_dnproj_place_gguf(&m, i, dev, &vram);
+                if (gg >= 0) { placed += gg > 0; split += gg == 2; continue; }
                 if (!q1 || !q2) continue;      /* dense-i8 off: CPU path stands */
                 int8_t *qf = malloc((size_t)Of * Hd);
                 float  *sf = malloc((size_t)Of * sizeof(float));
@@ -13149,7 +13276,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "[dnp] %d DeltaNet-Projektionen auf GPU (%.2f GB VRAM)\n",
                         placed, vram / 1073741824.0);
             if (split)
-                fprintf(stderr, "[dnp] %d of them as two tensors, qkv and z in the file's two types\n", split);
+                fprintf(stderr, "[dnp] %d of them as two tensors, qkv and z in the file's two types or scales\n", split);
         }
         /* The rest of the trunk, wherever the placer put it: out_proj,
          * attention projections, shared expert. Handles live in the Layer. */

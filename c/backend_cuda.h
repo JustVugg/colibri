@@ -189,12 +189,26 @@ COLI_CUDA_DLLEXPORT int coli_cuda_planar_rows(int device, int D, int I);
  * when the backend does not take it (a row's width must be a multiple of it and of 32).
  * Optional in the DLL loader: 0 from a backend that predates it. */
 COLI_CUDA_DLLEXPORT int coli_cuda_block_elems(int fmt);
+/* A block-format tensor's per-tensor scale (a GGUF's <name>.scale: e.g. NVFP4 projections carry
+ * 1 / their global scale), multiplied into each output once after its sum by every product of the
+ * tensor; 1 clears it. 0 when not taken (another format, a scale not finite or 0, a backend that
+ * predates it: optional in the DLL loader), and the caller keeps the matrix on the host. */
+COLI_CUDA_DLLEXPORT int coli_cuda_tensor_set_out_scale(ColiCudaTensor *tensor, float scale);
 /* A block-format tensor (fmt >= 100) in device memory the caller owns (dev, cap bytes: an
  * arena's slot, at least O rows of the file's row padded to words), its rows uploaded from
  * weights; coli_cuda_tensor_free leaves the memory. No cudaMalloc, so none of its rounding
  * (a 576 KiB matrix took 1 MiB) and none of its synchronisation. Optional in the DLL loader. */
 COLI_CUDA_DLLEXPORT int coli_cuda_tensor_upload_at(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights,
                                                    int fmt, int I, int O, int device);
+/* coli_cuda_tensor_upload(_g) into device memory the caller owns (dev_w for the
+ * weights, dev_s for the scales, of the given capacities; e.g. a slot of a
+ * coli_cuda_pipe_alloc slab): one cudaMalloc per slab instead of two per matrix,
+ * each rounded up by the allocator. The tensor frees neither; overwrite works.
+ * gs as upload_g (fmt=4). tensor == NULL is the probe: 1 from a backend that has
+ * it. Optional in the DLL loader: 0 from an older one. */
+COLI_CUDA_DLLEXPORT int coli_cuda_tensor_upload_view(ColiCudaTensor **tensor,
+        const void *weights, const float *scales, int fmt, int I, int O, int device, int gs,
+        void *dev_w, size_t dev_w_bytes, void *dev_s, size_t dev_s_bytes);
 #ifdef COLI_ANS
 /* Experimental Linux-only GPU-resident entropy tier. The archive remains in
  * VRAM and is decoded into per-device scratch immediately before a grouped
