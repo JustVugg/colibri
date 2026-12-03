@@ -1,11 +1,13 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Resume anchor (2026-12-03; base checkpoint `4e0736f7`):** E0 is approved
+**Resume anchor (2026-12-03; base checkpoint `5e166d77`):** E0 is approved
 static evidence. **E1 remains unqualified**; E2 and C31 have not begun.
 The latest target applicability and mandatory exit obligations are in the
-assessment below (§7, target applicability). First resolve and independently
-verify actual CPU-fallback owner lifetime (see the latest continuation below).
-Then build a source-linked isolated qualification binary and fail-closed runtime preflight:
+assessment below (§7, target applicability). Target CLI/serve ownership is
+independently approved within the process-owned, no-concurrent-destruction
+contract (see the latest continuation below). Next implement and independently
+review phase-aware IQ2 accounting, a source-linked isolated qualification
+binary and a fail-closed runtime preflight:
 verify target identity, effective configuration, registration coverage and actual
 per-phase dispatch/completion before any full-model comparison. Establish service
 and memory safety immediately before any model load. The static inventory tool
@@ -1559,15 +1561,17 @@ implied.
 
 | Target obligation | Specific acceptance evidence / criterion | Status |
 |---|---|---|
-| Production mapping lifetime and no concurrent model destruction | Verify actual CLI/serve ownership, mapping initialization/failure unwind, worker and serve/mux teardown; exercise mapped expert fallback during the process-owned lifetime, and independently review the absence of an early release path. | Open: worker/mux analysis and review |
-| Registration transaction and failure | Synthetic mapped expert: force conflicting registration; no newly published owner; prior registration remains; mapped CPU fallback equals same-kernel copied input. Separately recognize the fixture does not identify the precise staging failure. | Focused test passed and independently reviewed; limited scope |
+| Production mapping lifetime and no concurrent model destruction | Verify actual CLI/serve ownership, mapping initialization/failure unwind, worker and serve/mux teardown; exercise mapped expert fallback during the process-owned lifetime, and independently review the absence of an early release path. | Approved for process-owned CLI/serve; forced termination not graceful drain |
+| Registration transaction and failure | Synthetic mapped expert: force conflicting registration; observe expected conflict after prior staging; no newly published owner; prior registration remains; mapped CPU fallback equals same-kernel copied input. | Passed and independently reviewed; synthetic same-kernel comparison |
 | Registered CPU fallback owner | Registered QW CPU fallback reaches lease drain with nonzero count; reader finishes before free. Also test an eligible, attempted registered GPU dispatch that fails and falls back correctly. | Both focused cases passed; failure fixture independently reviewed, pre-submit injection only |
-| Registered GPU work lifetime | Existing deterministic acquire/retire/complete and shutdown/reinit fixtures must pass against the source-linked candidate and receive applicable independent review. | Historical focused evidence only; current-candidate rerun/review open |
-| Async/fault/abandonment | Reuse existing backend terminal and shutdown fixtures where the target uses those APIs; record applicability and exact test outcome, without claiming non-target API paths are target GPU execution. | Applicability and current-candidate result open |
-| Shutdown and owner exclusion | Demonstrate actual production shutdown ordering and either drain or process-owned lifetime, including admitted work and mapping protection. Test backend shutdown/refusal interleavings on applicable paths. | Open |
+| Registered GPU work lifetime | Existing deterministic acquire/retire/complete and shutdown/reinit fixtures must pass against the source-linked candidate and receive applicable independent review. | Passed and reviewed as synthetic backend evidence |
+| Async/fault/abandonment | Reuse existing backend terminal and shutdown fixtures where the target uses those APIs; record applicability and exact test outcome, without claiming non-target API paths are target GPU execution. | Target uses synchronous IQ2 calls; shared-backend tests passed |
+| Shutdown and owner exclusion | Demonstrate actual production shutdown ordering and either drain or process-owned lifetime, including admitted work and mapping protection. Test backend shutdown/refusal interleavings on applicable paths. | Approved for process-owned CLI/serve; no concurrent close or forced-termination guarantee |
 
-Every open row is a blocker to an ownership-gate pass. This finite matrix does
-not waive target numerical/model-state gates or authorize full-model execution.
+The independent review approved this finite target CLI/serve ownership matrix
+after the conflict and provenance follow-up. This approval does not apply to
+other APIs, waive target numerical/model-state gates or authorize full-model
+execution.
 Target `qwen36.c` calls the synchronous IQ2 GEMV and multi APIs and has no
 `coli_metal_moe_block_begin` or abandonment call; generic asynchronous MoE
 terminal behavior is not itself target execution evidence. Backend teardown
@@ -1633,8 +1637,11 @@ binary `4f0b8955ed4124386de7db333e6eabe419b1c813e0a054ba0c9b844d982ea775`.
 The lifecycle-only suite was relinked with the same backend object and rerun
 under 90 seconds, exit 0, binary
 `a899c69b6558bb2ba85d20f582efc84f979ed0152054b695d77af719857ab61a`.
-The new hook, runner provenance and overall gate require independent review;
-the gate is not yet approved.
+The fresh independent reviewer reran the four fixtures and confirmed the
+documented source, object and binary identities. They approved the target
+CLI/serve ownership gate within the stated process-lifetime contract. They
+retained the transitive-header and temporary-binary provenance limitations.
+This is neither a target-model execution result nor E1 numerical/state approval.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
