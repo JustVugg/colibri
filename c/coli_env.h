@@ -878,6 +878,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"Q36_EOS",                          CE_STR   , CE_QWEN                                         , 0             , NULL},
     {"Q36_GGUF_ROPE_PERM", CE_INT, CE_QWEN, 0, NULL},
     {"Q36_GGUF_STAGE_KB", CE_INT, CE_QWEN, 0, NULL},
+    {"Q36_GPU_SAMPLE", CE_BOOL, CE_QWEN, 0, NULL},   /* default on: a sampled step's rows leave only their nucleus candidates on the card; 0 = the logits down as before */
     {"Q36_GREEDY_CARD", CE_BOOL, CE_QWEN, 0, NULL},
     {"Q36_ILV16", CE_STR, CE_QWEN, 0, NULL},
     {"Q36_IQ3S_CODES", CE_BOOL, CE_QWEN, 0, NULL},

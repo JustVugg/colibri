@@ -193,6 +193,53 @@ static void gate_case(void) {
     CHECK(!spec_soft_gate_drawn(&g, 1.f), "gate: flat drafter should keep the point mass");
 }
 
+/* Q36_GPU_SAMPLE: the settle and the keep rates on the nucleus alone (the sparse p of spec_exact_target's nonzeros,
+ * ascending ids) give the dense functions' token, kept flag and doubles to the bit: point-mass drafts inside and
+ * outside the nucleus and drawn drafts from a drafter's q, at three vocabulary sizes, four temperatures, three top_p */
+static void sparse_case(void) {
+    static const int Vs[] = {64, 4096, 248320};
+    static const float temps[] = {0.3f, 0.6f, 1.f, 2.f}, tops[] = {0.5f, 0.9f, 0.99f};
+    long long settles = 0, mism = 0, obs_mism = 0;
+    for (int vi = 0; vi < 3; vi++) {
+        const int VV = Vs[vi], pairs = VV == 64 ? 100000 : VV == 4096 ? 2500 : 120;
+        float *lo = malloc((size_t)VV * 4), *ld = malloc((size_t)VV * 4), *p = malloc((size_t)VV * 4), *pd = malloc((size_t)VV * 4);
+        int *ids = malloc((size_t)VV * sizeof(int)); float *sp = malloc((size_t)VV * 4), *spw = malloc((size_t)VV * 4);
+        for (int i = 0; i < VV; i++) { lo[i] = (float)(2.0 * gauss()); ld[i] = lo[i] + (float)(0.5 * gauss()); }
+        for (int k = 0; k < 12; k++) lo[(int)(U() * VV)] += (float)(4.0 + 2.0 * U());
+        for (int a = 0; a < 4; a++) for (int b = 0; b < 3; b++) {
+            if (spec_exact_target(p, lo, VV, temps[a], tops[b])) { CHECK(0, "sparse: target failed"); continue; }
+            int n = 0, inside = -1, outside = -1;
+            for (int i = 0; i < VV; i++) if (p[i] != 0.f) { ids[n] = i; sp[n++] = p[i]; }
+            for (int i = 0; i < VV && (inside < 0 || outside < 0); i++) {
+                if (p[i] != 0.f && inside < 0 && U() < 0.5) inside = i;
+                if (p[i] == 0.f && outside < 0) outside = i;
+            }
+            if (inside < 0) inside = ids[0];
+            for (int qk = 0; qk < 3; qk++) {
+                SpecQ q;
+                if (qk == 0) specq_point(&q, inside);
+                else if (qk == 1) { if (outside < 0) continue; specq_point(&q, outside); }
+                else specq_from_logits(&q, ld, VV, temps[a], tops[b], SPEC_Q_MAX);
+                if (spec_exact_keep_drawn(p, VV, &q) != spec_exact_keep_drawn_sparse(n, ids, sp, &q) ||
+                    spec_exact_keep_point(p, VV, &q) != spec_exact_keep_point_sparse(n, ids, sp, &q)) obs_mism++;
+                for (int t = 0; t < pairs; t++) {
+                    double uk = U(), ur = U();
+                    int d = qk == 2 ? specq_draw(&q, U()) : q.id[0], k1, k2;
+                    memcpy(pd, p, (size_t)VV * 4); memcpy(spw, sp, (size_t)n * 4);
+                    int t1 = spec_exact_settle(pd, VV, &q, d, uk, ur, &k1);
+                    int t2 = spec_exact_settle_sparse(n, ids, spw, &q, d, uk, ur, &k2);
+                    settles++;
+                    if (t1 != t2 || k1 != k2) { if (mism < 5) printf("  sparse V %d T %.1f top_p %.2f q%d: %d/%d against %d/%d\n", VV, temps[a], tops[b], qk, t2, k2, t1, k1); mism++; }
+                }
+            }
+        }
+        free(lo); free(ld); free(p); free(pd); free(ids); free(sp); free(spw);
+    }
+    printf("  sparse settle: %lld settles, %lld differ from the dense; keep rates differ in %lld rows\n", settles, mism, obs_mism);
+    CHECK(mism == 0, "sparse settle: %lld of %lld settles differ from the dense one", mism, settles);
+    CHECK(obs_mism == 0, "sparse keep rates: %lld rows differ from the dense ones", obs_mism);
+}
+
 int main(void) {
     one_case("drawn, T=1 noise .3", 0.3, 1.0, 1.f, 1.f, 0);
     one_case("drawn, T=.6 top-p .9", 0.3, 1.0, 0.6f, 0.9f, 0);
@@ -205,6 +252,7 @@ int main(void) {
     nucleus_case();
     top_p_ban_leak_case();
     gate_case();
+    sparse_case();
     if (g_fail) { printf("test_spec_exact: %d FAILED\n", g_fail); return 1; }
     printf("test_spec_exact: ok\n");
     return 0;

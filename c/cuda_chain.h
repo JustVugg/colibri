@@ -660,7 +660,23 @@ typedef struct ColiCudaChainOps {
     int  (*side_begin)(void);
     int  (*side_switch)(void);
     int  (*side_end)(void);
+    /* sample_rows (Q36_GPU_SAMPLE): the nucleus candidates of `rows` rows of n logits at
+     * logits[off + r n]. prm (CC_UP): {float temp, top_p}, read at every launch (a graph replays
+     * with new values). scr: CC_DEV, at least rows * CC_SAMPLE_SCR bytes. out (CC_DOWN): row
+     * out_row0 + r at byte (out_row0 + r) * CC_SAMPLE_ROW(cap): a CcSampleHdr then up to cap
+     * CcSampleCand (id, raw logit, any order): every token whose p = expf((v - max) / temp) falls
+     * in the exponent buckets down to the one where the bucket totals pass top_p of the sum,
+     * plus two more (serve_sample's rule with one more bucket of margin). */
+    int  (*sample_rows)(CcBuf *logits, size_t off, CcBuf *prm, CcBuf *scr, CcBuf *out, int out_row0, int n, int rows, int cap);
 } ColiCudaChainOps;
+/* sample_rows' output (C and C++ alike). flags: bit0 more candidates than cap (n = cap), bit1
+ * the max or the sum not finite. sum: the double sum of every p; last: the last bucket kept. */
+typedef struct { float mx; int n; int flags; int last; double sum; double pad; } CcSampleHdr;
+typedef struct { int id; float lg; } CcSampleCand;
+#define CC_SAMPLE_CAP 16384
+#define CC_SAMPLE_P 64   /* blocks a row */
+#define CC_SAMPLE_ROW(cap) (sizeof(CcSampleHdr) + (size_t)(cap) * sizeof(CcSampleCand))
+#define CC_SAMPLE_SCR ((size_t)CC_SAMPLE_P * (4 + 8 + 256 * 8) + 64)
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
 #define CC_INK2_MOE_ROWS 4   /* CC_INK2_MOE's in a prompt chunk's rows too, a GGUF's experts (the f16 tiles' SiTU-GLU and scales) */
@@ -1173,6 +1189,10 @@ static inline int cc_side_begin(void) { return cc_side_ready() ? cc_ops()->side_
 static inline int cc_side_switch_ready(void) { const ColiCudaChainOps *t = cc_ops(); return cc_side_ready() && CC_OPS_HAS(t, side_switch); }
 static inline int cc_side_switch(void) { return cc_side_switch_ready() ? cc_ops()->side_switch() : 0; }
 static inline int cc_side_end(void) { return cc_side_ready() ? cc_ops()->side_end() : 0; }
+static inline int cc_sample_rows_ready(void) { const ColiCudaChainOps *t = cc_ops(); return CC_OPS_HAS(t, sample_rows); }
+static inline int cc_sample_rows(CcBuf *logits, size_t off, CcBuf *prm, CcBuf *scr, CcBuf *out, int out_row0, int n, int rows, int cap) {
+    return cc_sample_rows_ready() ? cc_ops()->sample_rows(logits, off, prm, scr, out, out_row0, n, rows, cap) : 0;
+}
 #endif
 
 #ifdef __cplusplus

@@ -1404,6 +1404,8 @@ typedef struct {
     void *cchain;              /* the CUDA dense chain's device state (qwen36_cuda_chain.h), NULL until it runs */
 #endif
     int *greedy_out, greedy_done;   /* Q36_GREEDY_CARD: argmax per logit row on the card (no logits down) */
+    int card_want, card_done;       /* Q36_GPU_SAMPLE: the rows' nucleus candidates on the card (no logits down) */
+    float card_temp, card_topp;     /* the sampling they are taken at */
     /* A speculative verify (prompt lookup, q36_spec_step) copies the DeltaNet state
      * after each of its first snap_rows rows, row r into slot r (0 = no copy), so a
      * draft rejected after row r+1 rolls back by swapping slot r in. snap_slots: the
@@ -8921,20 +8923,21 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
         echo = prompt_echo;
 #endif
         if (g_hidden_sink || g_q36_mtp.on) echo = 1;   /* the head reads every row */
-        m->greedy_done = 0;
+        m->greedy_done = 0; m->card_done = 0;
         const int card_greedy = !prompt_echo && !g_hidden_sink && !lf && q36cc_greedy_ok(m, S, nlogits);
-        if (!card_greedy) chain_logit = falloc((int64_t)nlogits * c->vocab);
+        const int card_sample = !card_greedy && !prompt_echo && !g_hidden_sink && !lf && q36cc_sample_ok(m, S, nlogits);
+        if (!card_greedy && !card_sample) chain_logit = falloc((int64_t)nlogits * c->vocab);
         g_q36_ctl = control;
         chain_n = q36cc_forward(m, x, S, pos_base, lf, echo, nlogits, chain_logit, &rows_only);
         g_q36_ctl = NULL;
         if (!chain_n && control && control->result) {
             free(chain_logit); chain_logit = NULL; stopped = 1;
         } else if (!chain_n) {
-            free(chain_logit); chain_logit = NULL; m->greedy_done = 0;
+            free(chain_logit); chain_logit = NULL; m->greedy_done = 0; m->card_done = 0;
             q36cc_cpu_step(m, pos_base);
             for (int s = 0; s < S; s++)
                 q36_embed_row(m, ids[s], pos_base + s, x + (int64_t)s*D);
-        } else if (rows_only) { free(chain_logit); chain_logit = NULL; m->greedy_done = 0; }
+        } else if (rows_only) { free(chain_logit); chain_logit = NULL; m->greedy_done = 0; m->card_done = 0; }
         else chain_took = 1;
     }
 #endif
@@ -9000,8 +9003,8 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
 #endif
     float *logit = NULL;
     double _th = tm_now();
-    if (chain_took && m->greedy_done) {
-        logit = NULL;   /* Q36_GREEDY_CARD: argmax already in m->greedy_out */
+    if (chain_took && (m->greedy_done || m->card_done)) {
+        logit = NULL;   /* Q36_GREEDY_CARD: argmax already in m->greedy_out; Q36_GPU_SAMPLE: candidates on the card */
     } else if (chain_logit) {
         logit = chain_logit;   /* the chain ran the final norm and lm_head */
         q36_logits_out(c, logit, (int64_t)nlogits * c->vocab);
@@ -10270,6 +10273,13 @@ typedef struct {
     float temp, top_p;
     SpecQ q[Q36_SPEC_ROWS];
     int q_ok, drawn;
+    /* Q36_GPU_SAMPLE: card asks for the rows' nucleus candidates instead of their logits (serve_one_turn,
+     * a sampled request); card_valid: the last forward left them, card_row the row the next pick reads,
+     * card_seq the forward they belong to (no forward may run before the last pick of its rows) */
+    int card, card_valid, card_row;
+    float card_t, card_p;        /* the sampling the card took them at */
+    unsigned long long card_seq;
+    Model *card_m;
 } Q36Spec;
 /* the rule for sampled requests' head drafts, for the process (COLI_SPEC_SOFT, default auto) */
 static SpecSoftGate g_q36_soft; static int g_q36_soft_ready = 0;
@@ -10529,6 +10539,25 @@ static int q36_mtp_depth(Q36Spec *sp, int room, double *value) {
     return spec_gate_pick(&sp->gate, SPEC_SRC_MTP, maxm, value);
 }
 
+/* Q36_GPU_SAMPLE around a forward: ask for the candidates, then note whether the chain left them */
+static void q36_spec_card_want(Model *m, Q36Spec *sp) {
+    m->card_done = 0;
+    m->card_want = sp->card; m->card_temp = sp->temp; m->card_topp = sp->top_p;
+}
+static int q36_spec_card_took(Model *m, Q36Spec *sp) {
+    m->card_want = 0;
+    if (!m->card_done) return 0;
+    m->card_done = 0;
+#ifdef COLI_CUDA
+    sp->card_valid = 1; sp->card_row = 0; sp->card_m = m; sp->card_seq = q36cc_sample_seq(m);
+    sp->card_t = m->card_temp; sp->card_p = m->card_topp;
+    return 1;
+#else
+    (void)sp;
+    return 0;
+#endif
+}
+
 /* The logits that follow `tok`, fed at `pos`, exactly as step(m,&tok,1,pos) gives
  * them; `more` is how many tokens the caller may still want after `tok`. The
  * returned buffer is the caller's (it may hold more rows past the first vocab). */
@@ -10547,6 +10576,8 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
 #ifdef QWEN36_METAL_GRAPH
     if (sp->graph_mtp) q36_spec_past(m, sp, tok);
 #endif
+    const int card_was = sp->card_valid;
+    sp->card_valid = 0;
     if (sp->ahead_n) {
         int i = sp->ahead_i;
         if (tok == sp->ids[i] && pos == sp->ahead_pos + i &&
@@ -10554,6 +10585,8 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
             float *logit = NULL;
             if (sp->greedy && !sp->ahead_logit) {
                 sp->next_tok = sp->ahead_tok[i];
+            } else if (card_was && !sp->ahead_logit) {
+                sp->card_valid = 1; sp->card_row = i;   /* row i's candidates, still on the card */
             } else {
                 logit = falloc(V);
                 memcpy(logit, sp->ahead_logit + (int64_t)(i - 1) * V, (size_t)V * sizeof(float));
@@ -10690,8 +10723,10 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
         sp->forwards++;
         double t0 = now_s();
         if (sp->greedy) { m->greedy_out = &sp->next_tok; m->greedy_done = 0; }
+        else q36_spec_card_want(m, sp);
         float *logit = step(m, &tok, 1, pos);
         m->greedy_out = NULL;
+        if (q36_spec_card_took(m, sp)) { free(logit); logit = NULL; }
         spec_gate_forward(&sp->gate, 1, now_s() - t0);
         if (sp->greedy && logit && !m->greedy_done) {
             sp->next_tok = argmax_first(logit, V);
@@ -10704,8 +10739,10 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
     m->snap_rows = k; g_q36_rowwise = 1;
     double t0 = t_verify ? t_verify : now_s();
     if (sp->greedy) { m->greedy_out = picks; m->greedy_done = 0; }
+    else q36_spec_card_want(m, sp);
     float *logit = step_ex(m, sp->ids, S, pos, S);
     m->greedy_out = NULL;
+    const int card_took = q36_spec_card_took(m, sp);
     spec_gate_forward(&sp->gate, S, now_s() - t0);
     m->snap_rows = 0; g_q36_rowwise = 0;
     sp->forwards++; sp->verifies++;
@@ -10721,6 +10758,7 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
         sp->ahead_logit = NULL;
         return NULL;
     }
+    if (card_took) { free(logit); sp->ahead_logit = NULL; return NULL; }
     sp->ahead_logit = falloc((int64_t)k * V);
     memcpy(sp->ahead_logit, logit + V, (size_t)k * V * sizeof(float));
     return logit;
@@ -11098,12 +11136,85 @@ static void serve_data(const char *id, const char *p, int n){
 
 #include "qwen36_sample.h"
 
+static int q36_spec_pick(Q36Spec *sp, const float *lo, int V, float temp, float top_p);
+#ifdef COLI_CUDA
+static int q36_rank_id_asc(const void *a, const void *b) {
+    const SampleProb *x = (const SampleProb *)a, *y = (const SampleProb *)b;
+    return (x->id > y->id) - (x->id < y->id);
+}
+/* Q36_GPU_SAMPLE: the pick from the row's candidates on the card, q36_spec_pick's arithmetic and rand()
+ * calls on the nucleus alone (serve_nucleus_cand, spec_exact_settle_sparse); a list that cannot stand
+ * for the row (overflow, a non-finite row, a walk short of the cut) reads the whole row and picks as before */
+static int q36_spec_pick_card(Q36Spec *sp, int V, float temp, float top_p) {
+    const CcSampleHdr *h; const CcSampleCand *cd;
+    const int r = sp->card_row;
+    if (!q36cc_card_row(sp->card_m, r, sp->card_seq, &h, &cd))
+        q36cc_fatal("a sampled row's candidates were overwritten before its pick");
+    SampleProb *rank = NULL; double kept = 0.0; int n = -1;
+    if (!h->flags && h->n > 0 && temp == sp->card_t && top_p == sp->card_p) {
+        rank = (SampleProb *)malloc((size_t)h->n * sizeof *rank);
+        if (rank) n = serve_nucleus_cand((const SampleCand *)cd, h->n, h->mx, h->sum, h->last, temp, top_p, rank, &kept);
+    }
+    if (n < 0) {
+        free(rank);
+        float *row = falloc(V);
+        if (q36cc_logit_row(sp->card_m, r, sp->card_seq, row)) {
+            int tok = q36_spec_pick(sp, row, V, temp, top_p);
+            free(row);
+            return tok;
+        }
+        free(row);
+        /* the device failed after the forward: the next forward finds it and moves to the CPU; this token
+         * draws from the listed candidates. shortcut: inexact for this one token when the list overflowed,
+         * only after a device fault */
+        if (h->n < 1) q36cc_fatal("a sampled row's logits could not be read and it lists no candidates");
+        fprintf(stderr, "[chain] qwen36: a sampled row's logits could not be read; drawing from its %d listed candidates\n", h->n);
+        rank = (SampleProb *)malloc((size_t)h->n * sizeof *rank);
+        if (!rank) q36cc_fatal("out of memory drawing a sampled row");
+        for (int j = 0; j < h->n; j++) { rank[j].id = cd[j].id; rank[j].p = expf((cd[j].lg - h->mx) / temp); }
+        qsort(rank, (size_t)h->n, sizeof *rank, sample_prob_desc);
+        n = 0; kept = 0.0;
+        while (n < h->n && kept < top_p * h->sum) kept += rank[n++].p;
+        int tok = serve_draw(rank, n, kept);
+        free(rank);
+        return tok;
+    }
+    if (temp > 0.f && sp->q_ok && sp->ahead_n && sp->ahead_i < sp->ahead_n && sp->ahead_src == SPEC_SRC_MTP) {
+        const int i = sp->ahead_i;
+        SampleProb *byid = (SampleProb *)malloc((size_t)n * sizeof *byid);
+        int *ids = (int *)malloc((size_t)n * sizeof(int));
+        float *p = (float *)malloc((size_t)n * sizeof(float));
+        if (byid && ids && p) {
+            memcpy(byid, rank, (size_t)n * sizeof *byid);
+            qsort(byid, (size_t)n, sizeof *byid, q36_rank_id_asc);
+            for (int k = 0; k < n; k++) { ids[k] = byid[k].id; p[k] = (float)(byid[k].p / kept); }   /* spec_exact_target's */
+            spec_soft_gate_observe_ab(&g_q36_soft, spec_exact_keep_drawn_sparse(n, ids, p, &sp->q[i - 1]),
+                                      spec_exact_keep_point_sparse(n, ids, p, &sp->q[i - 1]));
+            if (sp->drawn) {
+                double keep = q36_rand01(), res = q36_rand01();
+                int kd, tok = spec_exact_settle_sparse(n, ids, p, &sp->q[i - 1], sp->ids[i], keep, res, &kd);
+                g_q36_soft.drawn_drafts++; if (kd) g_q36_soft.drawn_kept++;
+                free(byid); free(ids); free(p); free(rank);
+                return tok;
+            }
+        }
+        free(byid); free(ids); free(p);
+    }
+    int tok = serve_draw(rank, n, kept);
+    free(rank);
+    return tok;
+}
+#endif
 /* The caller's pick when a verify's head draft (MTP or DFlash2) waits for it (spec_exact.h,
  * as qwen38.c's q38_spec_pick): a draft drawn from the drafter's q is settled by
  * min(1, p/q), else a residual token (never the draft); an argmax draft keeps the plain
  * serve_sample, the same rand() draws as without drafts, and only tells the gate. */
 static int q36_spec_pick(Q36Spec *sp, const float *lo, int V, float temp, float top_p) {
     sp->temp = temp; sp->top_p = top_p;   /* the next verify drafts at the request's sampling */
+    if (!lo && sp->greedy) return sp->next_tok;
+#ifdef COLI_CUDA
+    if (!lo && sp->card_valid) return q36_spec_pick_card(sp, V, temp, top_p);
+#endif
     if (temp > 0.f && sp->q_ok && sp->ahead_n && sp->ahead_i < sp->ahead_n && sp->ahead_src == SPEC_SRC_MTP) {
         int i = sp->ahead_i;
         float *p = (float *)malloc((size_t)V * sizeof(float));
@@ -11708,6 +11819,7 @@ static void serve_one_turn(Model *m, ServeReq *q){
     unsigned char sbuf[16]; int sbn=0;
     Q36Spec spec; q36_spec_begin(m, &spec, ids, np);   /* COLI_LOOKUP=1: drafts, every token still sampled from the exact logits */
     spec.greedy = q->temp <= 0.f && q->logprobs == 0 && !getenv("COLI_LOGIT_DUMP") && !getenv("DUMP");
+    spec.card = q->temp > 0.f && q->top_p > 0.f && q->top_p < 1.f && q->logprobs == 0 && !getenv("COLI_LOGIT_DUMP") && !getenv("DUMP");
     for(int s=0;s<q->max_tok;s++){
         if(lo) dump_logits(lo, m->c.vocab);
         int tk = (!lo && spec.greedy) ? spec.next_tok : q36_spec_pick(&spec, lo, m->c.vocab, q->temp, q->top_p);

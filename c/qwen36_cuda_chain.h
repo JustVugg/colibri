@@ -106,8 +106,10 @@ typedef struct {
     CcBuf *x, *nrm, *tmp, *q, *k, *v, *ctx, *qkvz, *ab, *cv, *dny, *h2, *lg, *gs, *us, *hs, *ds, *sgd, *fin, *out;
     CcBuf *h2d, *lgd, *kvd, *outd, *xd, *lfd, *routed, *cs;
     CcBuf *x_up, *gpick, *step_up, *step_dev, *step_err;   /* Q36_CC_GRAPH + Q36_GREEDY_CARD */
+    CcBuf *spick, *sprm, *sscr;   /* Q36_GPU_SAMPLE: the rows' nucleus candidates (down), {temp, top_p} (up), scratch */
     int sg_on;
     unsigned long long sg_epoch, sg_tick, sg_launch, sg_capture, sg_eager, greedy_rows;
+    unsigned long long sample_rows, sample_falls, sample_seq;   /* rows sampled on the card, of them read whole; forwards */
     Q36CcGraph *sgr;
     int kv_slot, pend_books, pend_n, pend_pb, pend_slot;
     CcBuf *csd;   /* cs on the device: every RoPE of a step reads it there, not over the bus */
@@ -227,6 +229,16 @@ static int q36cc_greedy_ok(Model *m, int S, int nlogits) {
     const Q36CChain *ch = g_cuda_chain ? q36cc_of(m) : NULL;
     return on && m->greedy_out && !m->c.muse && ch && ch->ok && !ch->failed &&
            S <= Q36_SPEC_ROWS && nlogits >= 1 && nlogits <= S && cc_pick_rows_ready();
+}
+/* Q36_GPU_SAMPLE (default on; 0 = the logits down as before): a sampled step's rows leave only their
+ * nucleus candidates on the card (cc_sample_rows), the host draws from them (q36_spec_pick_card) */
+static int g_q36_gpu_sample = -1;   /* the env's answer, read once (tests set it) */
+static int q36cc_sample_ok(Model *m, int S, int nlogits) {
+    if (g_q36_gpu_sample < 0) { const char *e = getenv("Q36_GPU_SAMPLE"); g_q36_gpu_sample = !(e && *e == '0'); }
+    const Q36CChain *ch = g_cuda_chain ? q36cc_of(m) : NULL;
+    return g_q36_gpu_sample && m->card_want && !m->greedy_out && !m->c.muse && ch && ch->ok && !ch->failed &&
+           S <= Q36_SPEC_ROWS && nlogits >= 1 && nlogits <= S && m->card_temp > 0.f && m->card_topp > 0.f &&
+           m->card_topp < 1.f && cc_sample_rows_ready();
 }
 static int q36cc_rows_env(void) {
     const char *e = getenv("COLI_CUDA_CHAIN_ROWS");
@@ -431,6 +443,7 @@ static void q36cc_free_own(Q36CChain *ch, Model *m) {
         free(ch->sgr); ch->sgr = NULL;
     }
     cc_free(ch->x_up); ch->x_up = NULL; cc_free(ch->gpick); ch->gpick = NULL;
+    cc_free(ch->spick); ch->spick = NULL; cc_free(ch->sprm); ch->sprm = NULL; cc_free(ch->sscr); ch->sscr = NULL;
     cc_free(ch->step_up); ch->step_up = NULL; cc_free(ch->step_dev); ch->step_dev = NULL; cc_free(ch->step_err); ch->step_err = NULL;
     cc_free(ch->prm); ch->prm = NULL;
 }
@@ -730,6 +743,9 @@ static int q36cc_bufs(Q36CChain *ch, Model *m, int rows) {
         ok = cc_reserve(&ch->kg, (r + c->window) * kvo * q36cc_kves(), CC_DEV) && cc_reserve(&ch->vg, (r + c->window) * kvo * q36cc_kves(), CC_DEV);
     if (ok && cc_pick_rows_ready())
         ok = cc_reserve(&ch->gpick, (size_t)Q36_SPEC_ROWS * 8, CC_DOWN);
+    if (ok && cc_sample_rows_ready())
+        ok = cc_reserve(&ch->spick, (size_t)Q36_SPEC_ROWS * CC_SAMPLE_ROW(CC_SAMPLE_CAP), CC_DOWN) &&
+             cc_reserve(&ch->sprm, 16, CC_UP) && cc_reserve(&ch->sscr, (size_t)Q36_SPEC_ROWS * CC_SAMPLE_SCR, CC_DEV);
     if (ok && ch->sg_on)
         ok = cc_reserve(&ch->x_up, (size_t)Q36_SPEC_ROWS * D * F, CC_UP) &&
              cc_reserve(&ch->step_up, (size_t)CC_STEP_INTS * 4, CC_UP) &&
@@ -2599,7 +2615,8 @@ static unsigned long long q36g_fp(Q36CChain *ch, Model *m, int ns) {
     Cfg *c = &m->c; int L = c->n_layers;
     CcBuf *all[] = {ch->prm, ch->x, ch->x_up, ch->nrm, ch->tmp, ch->q, ch->k, ch->v, ch->ctx, ch->qkvz, ch->ab,
                     ch->cv, ch->dny, ch->h2, ch->gs, ch->us, ch->hs, ch->ds, ch->fin, ch->out, ch->outd, ch->gpick,
-                    ch->xd, ch->cs, ch->csd, ch->kvd, ch->routed, ch->step_up, ch->step_dev, ch->step_err, ch->snap_tab};
+                    ch->xd, ch->cs, ch->csd, ch->kvd, ch->routed, ch->step_up, ch->step_dev, ch->step_err,
+                    ch->spick, ch->sprm, ch->sscr, ch->snap_tab};
     unsigned long long h = 0xcbf29ce484222325ULL;
     h = q36g_mix(h, (const void *)(uintptr_t)ch->rows);
     h = q36g_mix(h, (const void *)(uintptr_t)ch->sg_epoch);
@@ -2618,7 +2635,7 @@ static unsigned long long q36g_fp(Q36CChain *ch, Model *m, int ns) {
     }
     return h;
 }
-static int q36cc_step_ops(Q36CChain *ch, Model *m, int n, int ns, int want_x, int nlogits, int greedy, int kv_lazy) {
+static int q36cc_step_ops(Q36CChain *ch, Model *m, int n, int ns, int want_x, int nlogits, int greedy, int sample, int kv_lazy) {
     Cfg *c = &m->c;
     int D = c->hidden, L = c->n_layers, H = c->q_heads, KV = c->kv_heads, hd = c->head_dim;
     int qdim = c->q_head_dim, kvd = c->k_head_dim, qo = H * qdim, kvo = KV * kvd;
@@ -2674,14 +2691,15 @@ static int q36cc_step_ops(Q36CChain *ch, Model *m, int n, int ns, int want_x, in
         ok = q36cc_norm(ch->x, (size_t)lo0 * D, ch->prm, ch->o_final, ch->fin, 0, nlogits, D, c->eps) &&
              cc_matmul(ch->t_lm, ch->fin, 0, ch->out, 0, nlogits) &&
              (greedy ? cc_pick_rows(ch->out, 0, ch->gpick, c->vocab, nlogits)
-                     : cc_copy(ch->outd, 0, ch->out, 0, (size_t)nlogits * c->vocab));
+              : sample ? cc_sample_rows(ch->out, 0, ch->sprm, ch->sscr, ch->spick, 0, c->vocab, nlogits, CC_SAMPLE_CAP)
+                       : cc_copy(ch->outd, 0, ch->out, 0, (size_t)nlogits * c->vocab));
     }
     if (ok) ok = cc_copy(ch->step_err, 0, ch->step_dev, CC_STEP_ERR, 1);
     return ok;
 }
 /* Run a dense decode/verify step via the whole-step CUDA graph. Returns 1 done, -1 not taken, 0 lost. */
 static int q36cc_step_run(Q36CChain *ch, Model *m, float *xh, int n, int pb, int ns, int want_x, int nlogits,
-                          float *logit, int greedy, int kv_lazy, int ordered_books) {
+                          float *logit, int greedy, int sample, int kv_lazy, int ordered_books) {
     Cfg *c = &m->c;
     int D = c->hidden, L = c->n_layers, H = c->q_heads, KV = c->kv_heads, hd = c->head_dim;
     int qdim = c->q_head_dim, qo = H * qdim, gate_dim = qdim > hd ? qdim - hd : 0, kvh = q36cc_kvh();
@@ -2715,7 +2733,7 @@ static int q36cc_step_run(Q36CChain *ch, Model *m, float *xh, int n, int pb, int
     unsigned long long key = 1ULL | ((unsigned long long)n << 1) | ((unsigned long long)ns << 8) |
                              ((unsigned long long)want_x << 16) | ((unsigned long long)nlogits << 20) |
                              ((unsigned long long)greedy << 28) | ((unsigned long long)kv_lazy << 29) |
-                             ((unsigned long long)kvh << 30);
+                             ((unsigned long long)kvh << 30) | ((unsigned long long)sample << 31);
     unsigned long long fp = q36g_fp(ch, m, ns);
     Q36CcGraph *e = NULL, *old = &ch->sgr[0];
     for (int k = 0; k < Q36G_WAYS && !e; k++) {
@@ -2729,7 +2747,7 @@ static int q36cc_step_run(Q36CChain *ch, Model *m, float *xh, int n, int pb, int
         cc_graph_free(old->exec);
         *old = (Q36CcGraph){key, fp, ch->sg_tick, NULL};
         ch->sg_eager++;
-        ok = q36cc_step_ops(ch, m, n, ns, want_x, nlogits, greedy, kv_lazy);
+        ok = q36cc_step_ops(ch, m, n, ns, want_x, nlogits, greedy, sample, kv_lazy);
     } else if (ok && e->exec) {
         e->tick = ch->sg_tick;
         ch->sg_launch++;
@@ -2738,7 +2756,7 @@ static int q36cc_step_run(Q36CChain *ch, Model *m, float *xh, int n, int pb, int
         e->tick = ch->sg_tick;
         void *x = NULL; int gok = 0, broke = 1;
         if (cc_graph_begin()) {
-            gok = q36cc_step_ops(ch, m, n, ns, want_x, nlogits, greedy, kv_lazy);
+            gok = q36cc_step_ops(ch, m, n, ns, want_x, nlogits, greedy, sample, kv_lazy);
             x = cc_graph_end(&broke);
             if (x && gok) { e->exec = x; ch->sg_capture++; ok = cc_graph_launch(x); }
             else {
@@ -2748,13 +2766,13 @@ static int q36cc_step_run(Q36CChain *ch, Model *m, float *xh, int n, int pb, int
                     fprintf(stderr, "[chain] qwen36: Q36_CC_GRAPH did not capture; falling back to eager frames\n");
                     ch->sg_on = 0;
                     for (int k = 0; k < Q36G_WAYS; k++) { cc_graph_free(ch->sgr[k].exec); ch->sgr[k].exec = NULL; }
-                    ok = q36cc_step_ops(ch, m, n, ns, want_x, nlogits, greedy, kv_lazy);
+                    ok = q36cc_step_ops(ch, m, n, ns, want_x, nlogits, greedy, sample, kv_lazy);
                 }
             }
         } else if (cc_lost()) ok = 0;
         else {
             ch->sg_on = 0;
-            ok = q36cc_step_ops(ch, m, n, ns, want_x, nlogits, greedy, kv_lazy);
+            ok = q36cc_step_ops(ch, m, n, ns, want_x, nlogits, greedy, sample, kv_lazy);
         }
     }
     ok = ok && cc_submit(1);
@@ -2780,6 +2798,9 @@ static int q36cc_step_run(Q36CChain *ch, Model *m, float *xh, int n, int pb, int
         for (int r = 0; r < nlogits; r++) m->greedy_out[r] = pk[2 * r];
         m->greedy_done = 1;
         ch->greedy_rows += (unsigned long long)nlogits;
+    } else if (sample) {
+        m->card_done = 1;
+        ch->sample_rows += (unsigned long long)nlogits;
     } else if (nlogits > 0) {
         memcpy(logit, cc_ptr(ch->outd), (size_t)nlogits * c->vocab * sizeof(float));
     }
@@ -2794,6 +2815,7 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
                          int *rows_only) {
     *rows_only = 0;
     Q36CChain *ch = q36cc_of(m);
+    if (ch) ch->sample_seq++;
     if (!g_cuda_chain || qq_active() || g_pilot || m->mux_rows || !ch || !ch->ok || ch->failed) {
         q36cc_dm_flush_books(ch, m);
         return 0;
@@ -2844,13 +2866,14 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
     int srows = rows;
     if (srows > ch->rows) { srows = 64; while (srows < rows) srows *= 2; if (srows > CH) srows = CH; if (srows < rows) srows = rows; }
     const int greedy = !logit && !lf && !ch->mx_rows && q36cc_greedy_ok(m, S, nlogits);
+    const int sample = !greedy && !logit && !lf && !ch->mx_rows && q36cc_sample_ok(m, S, nlogits);
     const int kv_lazy = q36cc_kv_lazy_env() && E == 0 && !ch->conv && !ch->mx_rows && m->kv_ring == 0 &&
                         !c->win_layer && (c->k_head_dim & 1) == 0;
     if (!mirror_ok || !q36cc_scratch(ch, m, srows) || (lf && !cc_reserve(&ch->lfd, (size_t)L * 3 * D * sizeof(float), CC_DOWN)) ||
         (want_x && !cc_reserve(&ch->xd, (size_t)rows * D * sizeof(float), CC_DOWN)) ||
         (nlogits > 1 && (!cc_reserve(&ch->fin, (size_t)nlogits * D * sizeof(float), CC_DEV) ||
                          !cc_reserve(&ch->out, (size_t)nlogits * c->vocab * sizeof(float), CC_DEV) ||
-                         (!greedy && !cc_reserve(&ch->outd, (size_t)nlogits * c->vocab * sizeof(float), CC_DOWN))))) {
+                         (!greedy && !sample && !cc_reserve(&ch->outd, (size_t)nlogits * c->vocab * sizeof(float), CC_DOWN))))) {
         q36cc_dm_flush_books(ch, m);
         size_t fr = 0, tot = 0;
         coli_cuda_mem_info(ch->dev, &fr, &tot);
@@ -2863,6 +2886,7 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
         return 0;
     }
     /* DFlash2's drafter (dflash_cuda.h): the rows after its target layers, each chunk's keys and values */
+    if (sample) { float *pr = (float *)cc_ptr(ch->sprm); pr[0] = m->card_temp; pr[1] = m->card_topp; }
     DfDrafter *df = g_q36_df.on && !ch->mx_rows ? &g_q36_df : NULL;
     if (df && !df_reserve(df, rows, m->kv_cap)) {
         /* its weights off the device too: kept there, they left the chain's prompt chunks little room (Qwen3.8-27B
@@ -2920,7 +2944,7 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
         if (E == 0 && ch->sg_on && c0 == 0 && n == S && S <= Q36_SPEC_ROWS && !ch->mx_rows && !lf && !df &&
             !c->win_layer && !c->attn_sinks && !c->lfm3 && !c->muse && m->kv_ring == 0 && ch->x_up && ch->step_up &&
             ch->step_dev && ch->step_err) {
-            int gr = q36cc_step_run(ch, m, xh, n, pb, ns, want_x, nlogits, logit, greedy, kv_lazy, ordered_books);
+            int gr = q36cc_step_run(ch, m, xh, n, pb, ns, want_x, nlogits, logit, greedy, sample, kv_lazy, ordered_books);
             if (gr == 0) goto lost;
             if (gr > 0) break;
         }
@@ -3076,7 +3100,8 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
             ok = q36cc_norm(ch->x, (size_t)lo0 * D, ch->prm, ch->o_final, ch->fin, (size_t)dst * D, lo_n, D, c->eps) &&
                  q36cc_mm(ch, ch->t_lm, &m->lm_head, ch->fin, (size_t)dst * D, ch->out, (size_t)dst * c->vocab, lo_n) &&
                  (greedy ? cc_pick_rows(ch->out, (size_t)dst * c->vocab, ch->gpick, c->vocab, lo_n)
-                         : cc_copy(ch->outd, (size_t)dst * c->vocab, ch->out, (size_t)dst * c->vocab, (size_t)lo_n * c->vocab));
+                  : sample ? cc_sample_rows(ch->out, (size_t)dst * c->vocab, ch->sprm, ch->sscr, ch->spick, dst, c->vocab, lo_n, CC_SAMPLE_CAP)
+                           : cc_copy(ch->outd, (size_t)dst * c->vocab, ch->out, (size_t)dst * c->vocab, (size_t)lo_n * c->vocab));
         }
         double t0 = tm_now();
         ok = ok && cc_submit(0);
@@ -3135,6 +3160,9 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
                 for (int r = 0; r < nlogits; r++) m->greedy_out[r] = pk[2 * r];
                 m->greedy_done = 1;
                 ch->greedy_rows += (unsigned long long)nlogits;
+            } else if (sample) {
+                m->card_done = 1;
+                ch->sample_rows += (unsigned long long)nlogits;
             } else if (nlogits > 0) memcpy(logit, cc_ptr(ch->outd), (size_t)nlogits * c->vocab * sizeof(float));
         }
     }
@@ -3215,6 +3243,23 @@ static int q36cc_mux_rollback(Model *m, int slot, int snap, int len) {
     return 1;
 }
 
+/* Q36_GPU_SAMPLE: row r of the last forward's candidates, when seq is still that forward (no forward
+ * ran since: the rows stay put until the next one); 0 otherwise */
+static int q36cc_card_row(Model *m, int r, unsigned long long seq, const CcSampleHdr **h, const CcSampleCand **cand) {
+    Q36CChain *ch = q36cc_of(m);
+    if (!ch || !ch->spick || ch->sample_seq != seq || r < 0 || r >= Q36_SPEC_ROWS) return 0;
+    const char *row = (const char *)cc_ptr(ch->spick) + (size_t)r * CC_SAMPLE_ROW(CC_SAMPLE_CAP);
+    *h = (const CcSampleHdr *)row; *cand = (const CcSampleCand *)(row + sizeof(CcSampleHdr));
+    return 1;
+}
+static unsigned long long q36cc_sample_seq(Model *m) { Q36CChain *ch = q36cc_of(m); return ch ? ch->sample_seq : 0; }
+/* the whole row r of the last forward's logits, read from the card (a candidate list that cannot stand for it) */
+static int q36cc_logit_row(Model *m, int r, unsigned long long seq, float *dst) {
+    Q36CChain *ch = q36cc_of(m);
+    if (!ch || !ch->out || ch->sample_seq != seq) return 0;
+    ch->sample_falls++;
+    return cc_read(ch->out, (size_t)r * m->c.vocab, dst, (size_t)m->c.vocab * sizeof(float));
+}
 static void q36cc_report(Model *m) {
     Q36CChain *ch = q36cc_of(m);
     q36cc_dm_flush_books(ch, m);
@@ -3253,4 +3298,7 @@ static void q36cc_report(Model *m) {
     if (ch->greedy_rows)
         fprintf(stderr, "[chain] qwen36: %llu greedy rows picked on the card, no logits down (Q36_GREEDY_CARD=0: the logits)\n",
                 ch->greedy_rows);
+    if (ch->sample_rows)
+        fprintf(stderr, "[chain] qwen36: %llu sampled rows left their nucleus candidates on the card, %llu of them read whole "
+                        "(Q36_GPU_SAMPLE=0: the logits)\n", ch->sample_rows, ch->sample_falls);
 }
