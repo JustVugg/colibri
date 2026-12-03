@@ -297,6 +297,22 @@ resident: the byte-exact properties above (block invariance, a prompt resumed fr
 photo equal to the same prompt computed cold) are the CPU's, and hold with
 `COLI_VULKAN` unset, where the engine is the bytes it was before the tier.
 
+## On a GPU (CUDA)
+
+A `make mimo CUDA=1` build run with `COLI_CUDA=1` puts the routed experts on the CUDA expert
+tier and, where the dense part fits the card whole in a form it multiplies (a GGUF's blocks,
+`MIMO_DENSE_BITS=8` or `32`), every layer on the CUDA chain (`mimo_cuchain.h`, the CUDA twin
+of the Vulkan chain: [cuda.md](cuda.md#mimo-v26-on-cuda-every-layer-on-the-cuda-chain-mimo_cuchainh)).
+The host's caches stay canonical; a full-attention layer's mirror on the card holds
+`COLI_CUDA_KV_ROWS` positions (16384), and a step past them takes the per-matrix path. With
+the chain on, the dense matrices live on the card only, and the tier's host pool gets their
+RAM. The chain gives the CPU's tokens on the tiny fixture (`make CUDA=1 mimo-cuda-chain-check`).
+
+MiMo-V2.6-Flash-MOPD Q2_K_S on an RTX PRO 4000 (24 GB) with 62 GB of RAM, at the default
+context: a 2832-token prompt in 86.9 s against 296.5 s on the per-matrix path (Vulkan 123.9),
+and the third round of four 64-token answers at 5.4-8.7 tok/s against 5.2-6.1. The numbers and
+what they come from: [cuda.md](cuda.md#mimo-v26-on-cuda-every-layer-on-the-cuda-chain-mimo_cuchainh).
+
 ## Environment
 
 | Variable | Default | Effect |
@@ -314,3 +330,7 @@ photo equal to the same prompt computed cold) are the CPU's, and hold with
 | `MIMO_DIRS` | unset | Extra directories holding shards (multi-disk). |
 | `COLI_VULKAN` | 0 | 1, in a `make mimo VK=1` build: the routed experts go to the shared Vulkan expert tier, and the dense matrices (qkv, o_proj, the dense MLP, lm_head, and the vision tower's) to the device where `COLI_VK_DENSE` puts them, uploaded at start-up in the form `MIMO_DENSE_BITS` gave them: FP8 with its 128-column block scales and BF16 by default, int8 with 8, f32 with 32. See [On a GPU](#on-a-gpu-vulkan). |
 | `MIMO_VK_EXPERTS` | unset | With `COLI_VULKAN=1`: 0 keeps every routed expert on the CPU (no tier); N sizes the expert tier's budget at N experts (`COLI_VK_TIER_GB`, which wins when set). Unset: the tier's own budget. Kept from the engine's own tier before the shared one, which filled up to N and never evicted. |
+| `COLI_CUDA` | 0 | 1, in a `make mimo CUDA=1` build: the routed experts on the CUDA expert tier, the dense matrices on the card (`cu_dense.h`), and every layer on the CUDA chain where the dense part fits whole. See [On a GPU (CUDA)](#on-a-gpu-cuda). |
+| `COLI_CUDA_CHAIN` | on | With `COLI_CUDA=1`: `0` keeps the per-matrix path (the CPU's attention, `cu_dense.h`'s matrices a call at a time). |
+| `COLI_CUDA_KV_ROWS` | 16384 | The positions a full-attention layer's mirror holds on the card; past them the per-matrix path. |
+| `COLI_CUDA_DENSE_HOST` | 0 | 1: the dense matrices keep their host copies while the chain runs. |

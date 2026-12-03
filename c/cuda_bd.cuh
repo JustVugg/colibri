@@ -974,6 +974,7 @@ __device__ __forceinline__ bool bd_dec16(int t, const bd_u32 *__restrict__ W, bd
  * block prepares x once for more rows). chain_gemv_bd.comp's arrangement. */
 #define BD_GEMV_NR 4
 #define BD_GEMV_BLOCKS 256
+
 /* lanes a row: about six 32-weight steps each (an RTX PRO 4000, Q4_K 10240 x 2560 against
  * four and eight lanes: 53 -> 46 us for one row, chain_gemv_bd's measure) */
 __host__ __device__ inline int bd_lpr(int I) { int steps = I / 32, l = 1; while (l < 32 && l * 6 < steps) l *= 2; return l; }
@@ -1937,5 +1938,80 @@ static int bd_gemv_launch(float *y, const float *x, const bd_u32 *W, const bd_u3
     }
     if (!force_float && fmt == 130 && bd_gemv_bf16_launch(y, x, W, I, O, rowWords, S, st)) return 1;
     return bd_gemv_f_launch(y, x, W, tab, fmt, I, O, rowWords, S, smem_max, st);
+}
+
+/* ---- one launch for a decode step's experts: bd_gemv_i8_k<T, 1, GQ> for each, a block's z its expert ----
+ * Up to BD_BATCH_MAX matrices of one type and shape, each against one row of x quantized once for all of
+ * them (rows r[z] of gq's Stot): each block's steps and sums are bd_gemv_i8_k<T, 1, true, false>'s, the same
+ * bits as the form without GQ, so each output the bits of its own launch. A routed expert's gate, up or down for every expert of a layer step,
+ * one launch instead of one each (and x quantized once instead of once a matrix). */
+#define BD_BATCH_MAX 16
+struct BdBatch { const bd_u32 *W[BD_BATCH_MAX]; float *y[BD_BATCH_MAX]; int r[BD_BATCH_MAX]; };
+template <int T>
+__global__ static void __launch_bounds__(256) bd_gemv_i8_bk(BdBatch P, const bd_u32 *__restrict__ tab, int I, int O, int rowWords, int lpr,
+                                                            const uint4 *__restrict__ gq, int Stot) {
+    COLI_PDL_WAIT();
+    extern __shared__ uint4 bd_sm4[];
+    BdTabs tb = bd_tables_fill<T>(reinterpret_cast<bd_u32 *>(bd_sm4), tab);
+    const int z = (int)blockIdx.z, s0 = P.r[z];
+    const bd_u32 *__restrict__ W = P.W[z];
+    float *__restrict__ y = P.y[z];
+    int nb = I / 32, qr = bd_xq_row(I);
+    const float *gdx = reinterpret_cast<const float *>(gq + (size_t)Stot * qr);
+    const int *gxs = reinterpret_cast<const int *>(gdx + (size_t)Stot * nb);
+    BdX X = {gq + (size_t)s0 * qr, gdx + (size_t)s0 * nb, gxs + (size_t)s0 * 2 * nb, qr, nb};
+    __syncthreads();   /* the tables */
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int rps = 32 / lpr, sub = lane / lpr, ln = lane % lpr;
+    int stride = (int)gridDim.x * 8 * rps;
+    int steps = I / 32;
+    for (int o0 = ((int)blockIdx.x * 8 + warp) * rps; o0 < O; o0 += stride) {
+        int o = o0 + sub;
+        bool live = o < O;
+        const size_t ro = (size_t)(live ? o : O - 1) * rowWords;
+        float acc[1] = {0.f};
+        if (live)
+            for (int q = ln; q < steps; q += lpr) bdi_step<T, 1>(W + ro, (bd_u32)q, X, 1, tb, acc);
+        float v = acc[0];
+        for (int off = lpr / 2; off > 0; off >>= 1) v += bd_shfl_xor(v, off);
+        if (ln == 0 && live) y[o] = v;
+    }
+}
+/* the n matrices' launch for rows r[] of gq (Stot rows of I, bdx_quant's form): 0 where the shared memory
+ * does not hold the tables (the caller launches each), 1 done */
+template <int T>
+static int bd_gemv_batch_t(const BdBatch &P, int n, const bd_u32 *tab, int I, int O, int rowWords, const uint4 *gq, int Stot,
+                           size_t smem_max, cudaStream_t st) {
+    const int lpr = bd_lpr(I), rows_b = 256 / lpr;
+    int bx = (O + rows_b - 1) / rows_b;
+    if (bx > BD_GEMV_BLOCKS) bx = BD_GEMV_BLOCKS;
+    /* the GQ form whether or not the single launch would take it: the same bits either way (bd_gemv_preq) */
+    const size_t sm = (size_t)bd_tab_words(T) * 4;
+    if (bd_gemv_i8_smem(T, I, 1) > smem_max || sm > smem_max) return 0;
+    static unsigned raised;
+    bd_smem_raise((const void *)bd_gemv_i8_bk<T>, sm, smem_max, &raised);
+    coli_launch(bd_gemv_i8_bk<T>, dim3((unsigned)bx, 1u, (unsigned)n), 256, sm, st, P, tab, I, O, rowWords, lpr, gq, Stot);
+    return 1;
+}
+static int bd_gemv_batch_launch(const BdBatch &P, int n, int fmt, const bd_u32 *tab, int I, int O, int rowWords, const uint4 *gq, int Stot,
+                                size_t smem_max, cudaStream_t st) {
+    if (n < 1 || n > BD_BATCH_MAX || !bd_fmt_ok(fmt) || I % 32 || I % BD_BLK[fmt - 100]) return 0;
+    switch (fmt - 100) {
+#define BD_BK_CASE(t) case t: return bd_gemv_batch_t<t>(P, n, tab, I, O, rowWords, gq, Stot, smem_max, st);
+        BD_BK_CASE(6) BD_BK_CASE(7) BD_BK_CASE(8) BD_BK_CASE(10) BD_BK_CASE(11) BD_BK_CASE(12) BD_BK_CASE(13) BD_BK_CASE(14) BD_BK_CASE(16) BD_BK_CASE(17)
+        BD_BK_CASE(18) BD_BK_CASE(19) BD_BK_CASE(20) BD_BK_CASE(21) BD_BK_CASE(22) BD_BK_CASE(23) BD_BK_CASE(29) BD_BK_CASE(42)
+#undef BD_BK_CASE
+        default: return 0;
+    }
+}
+/* S rows of I (packed) quantized into the stream's scratch as bdx_quant's form, the scratch's record
+ * set to them; NULL: no scratch */
+static const uint4 *bd_xq_quant_rows(const float *x, int S, int I, cudaStream_t st, int xr = 0) {   /* xr: row stride (0: I) */
+    BdXqHeld *h = nullptr;
+    uint4 *gq = (uint4 *)bd_xq_scratch(st, bd_x_bytes(I, S), &h);
+    if (!gq) return nullptr;
+    bdx_quant_launch(x, S, I, xr > 0 ? xr : I, gq, st);
+    *h = {xr > 0 && xr != I ? nullptr : x, S, I};   /* strided rows: no record a packed call could take for its x */
+    return gq;
 }
 #endif

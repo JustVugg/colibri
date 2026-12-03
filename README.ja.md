@@ -19,7 +19,7 @@
 
 ```
 $ ./coli chat
-  colibri v2.2.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
+  colibri v2.3.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
   ✓ ready in 32s · resident 9.9 GB
   › ciao!
   ◆ Ciao! Come posso aiutarti oggi?
@@ -156,14 +156,14 @@ Mixture-of-Experts モデルは、ディスク上では巨大でも、1 トー�
 |---|---|---|---|---|---|
 | DeepSeek V4 Flash REAP 150B：256 個中 132 個のエキスパート | `deepseek-v4-flash-reap` | 85 GB | 16 / 32 GB | CUDA、Vulkan | |
 | **DeepSeek V4 Flash**（284B）：ツール対応 | `deepseek-v4-flash` | 167 GB | 16 / 32 GB | CUDA、Vulkan | CPU のみで、32 GB（Ryzen 7 5800X）なら 0.93 tok/s、63 GB（Ryzen 9 5950X）なら 1.24。CUDA で 1.5-1.6（RTX 5080、32 GB、NVMe 2 台） |
-| **MiMo-V2.6 Flash**（309B）：ビジョンとツール | `mimo-v2.6-flash` | 172 GB | 32 / 52 GB | Vulkan | 2.34-3.37 tok/s（A、CPU） |
+| **MiMo-V2.6 Flash**（309B）：ビジョンとツール | `mimo-v2.6-flash` | 172 GB | 32 / 52 GB | CUDA, Vulkan | 2.34-3.37 tok/s（A、CPU） |
 | **Qwen3.8-Flash-Next**（125B + 51B n-gram）：ビジョンとツール | `qwen38-flash-next` | 186 GB | 24 / 32 GB | CUDA、Vulkan（内蔵 GPU も） | レイヤーあたり 32-96 エキスパートで 1.91-2.56 tok/s。オプションの int4 エキスパートで 3.99（A、CPU） |
 | **Qwen3.8-Flash-Next** UD-IQ2_XS：2 ビットのエキスパートと MTP ヘッド（unsloth の GGUF） | `qwen38-flash-next-iq2xs` | 80 GB | 16 / 54 GB | CUDA、Vulkan（内蔵 GPU も） | 半分をカードに載せて CUDA で 55.8-56.6 tok/s、Vulkan で 36.3-36.7、CPU で 7.5-8.2（D） |
 | Qwen3.8-Flash-Next UD-IQ3_XXS：3 ビットのエキスパートと MTP ヘッド（unsloth の GGUF） | `qwen38-flash-next-iq3` | 88 GB | 16 / 62 GB | CUDA、Vulkan（内蔵 GPU も） | 半分をカードに載せて CUDA で 41.5-41.6 tok/s、Vulkan で 33.0-33.4（D） |
 | **GLM-5.2**（744B）：リファレンスモデル、MTP ヘッド付き | `glm-5.2` | 429 GB | 16 / 24 GB | CUDA、Vulkan | 25 GB のラップトップでコールド時 0.05-0.1 tok/s。128 GB の Ryzen AI Max+ 395 で 1.83。6x RTX 5090 で 9.0-9.2 |
 | GLM-5.3（744B）：同じエンジン、MTP ヘッドなし | `glm-5.3` | 419 GB | 16 / 24 GB | CUDA、Vulkan | |
 | **Inkling**（975B）：int4 エキスパート、bf16 の密な重み | `inkling` | 514 GB | ダウンロードしたままなら 120 / 128 GB。[密な重みの変換](docs/inkling.md)後は 25 GB | CUDA、Vulkan | 0.25 tok/s（Ryzen 9 7900、187 GB、RTX A6000） |
-| MiMo-V2.6 Pro（1.02T）：ビジョンとツール | `mimo-v2.6-pro` | 564 GB | 54 / 64 GB | Vulkan | 0.66-0.79 tok/s（A、CPU） |
+| MiMo-V2.6 Pro（1.02T）：ビジョンとツール | `mimo-v2.6-pro` | 564 GB | 54 / 64 GB | CUDA, Vulkan | 0.66-0.79 tok/s（A、CPU） |
 | **Kimi K3**（2.8T）：最大のモデル | `kimi-k3` | 1.56 TB | 32 / 64 GB | CUDA、Vulkan | 1 トークンあたり約 9.4 秒、エキスパートの読み込みは 6.3 GB/s |
 | **Kimi K3.1 Pro**（2.8T）：K3 と、2048 トークンを超えたスパースアテンション | `kimi-k3.1-pro` | 1.56 TB | 32 / 64 GB | CUDA、Vulkan | |
 
@@ -253,6 +253,7 @@ CI は、ソフトウェアドライバ上で、すべてのエンジンの Vulk
 CUDA ツールキットがインストールされていれば、セットアップは Linux で CUDA の経路を持つエンジンを CUDA 付きでビルドします：GLM-5.2/5.3 と Mistral-Large-4、GLM-5.3-Flash、Inkling、Kimi K3、DeepSeek V4 Flash、DeepSeek V4.1 Flash、MiMo-V2.6、Qwen3.8-Flash-Next、Qwen3.6 とそれが動かすモデル、そして OLMoE と判定エンジン（Laya、GLiNER2.5-Decide）。Windows では CUDA エンジンは別の DLL です（[windows.md](docs/windows.md)）。各リリースにはビルド済みのものが含まれます：`colibri-<version>-windows-x86_64-cuda.zip` には `coli_cuda.dll`（compute capability 8.0 以上のカード）と、それを読み込む colibri、glm53、qwen36、qwen38、kimi_k3、deepseek_v41、mimo、inkling、olmoe、laya、gliner_decide の各エンジン、DeepSeek V4 用の CUDA DLL が入っています。メインのアーカイブの上に展開すると、セットアップが CUDA を選びます。
 
 - **すべてのレイヤーをカード上で**（Qwen3.6、Qwen3.8、OLMoE）：密レイヤー、アテンション、カードが持つルーティングエキスパートを 1 本のチェーンとして実行し、カードにないエキスパートは CPU で実行します。RTX PRO 4000 では Qwen3.6-35B-A3B UD-Q4_K_M のデコードが 104.8 tok/s、プロンプト読み込みが 3,491、OLMoE は 354.6 と 10,418 です（[表](#three-backends-on-one-machine)）。
+- **DeepSeek V4 Flash、MiMo-V2.6、Qwen-Image もチェーン上で**：ホストはカードにないルーティングエキスパートだけを計算します。同じカードで、DeepSeek V4 Flash UD-IQ1_S は最初の回答のあと 1000 トークンのプロンプトを 54.6-59.2 tok/s で読み、4 回目の回答を 11.1-11.3 でデコードします（チェーンなしでは 27.4-28.0 と 7.0）。MiMo-V2.6-Flash Q2_K_S は 2,832 トークンのプロンプトを 296.5 秒ではなく 86.9 秒で読み、Qwen-Image-2.1 Turbo は 1024x1024 を 8 ステップ 23.7 秒で描きます（Vulkan では 46.6 秒）（[cuda.md](docs/cuda.md)）。
 - **すべてのエンジンでカード上のエキスパートティア**（`cu_tier.h`）。DeepSeek V4、V4.1、Kimi K3、GLM-5.3、MiMo では密行列もカード上に置きます（`cu_dense.h`）。
 - **GGUF のブロックをカード上で**（`cuda_bd.cuh`）：32 重み以上のすべての ggml ブロック型を、ファイルの行のまま扱います。プロンプトはテンソルコアを通ります（[gguf.md](docs/gguf.md)）。
 - **VRAM エキスパートティア** は、計測されたルーティングから選んだ最もホットなエキスパートをカード上に置きます。ミスしたエキスパートは同時に CPU で計算されます。8 GB のカード 2 枚（RTX 3070 と Quadro RTX 4000）での Qwen3.6 は、履歴が温まった状態で 11.3 tok/s でデコードしました（[qwen36-cuda-tier.md](docs/qwen36-cuda-tier.md)）。全エキスパートを常駐させた RTX 5090 6 枚での GLM-5.2 は 9.0-9.2 tok/s（[benchmarks.md](docs/benchmarks.md)）。RTX 5080 での DeepSeek V4 Flash は 1.5-1.6 tok/s で、3,324 トークンのプロンプトを 90 秒で処理しました（[deepseek-v4.md](docs/deepseek-v4.md)）。
@@ -294,7 +295,7 @@ curl -s http://127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -
 
 ## ブラウザのチャット
 
-`coli web` はモデルとその前にチャットを起動し、ブラウザでチャットを開きます。ワンステップのセットアップでも同じです。`coli ui` は、このマシンまたは別のマシンですでに実行中の `coli serve` の横で同じチャットを開きます：推論は専用のブロックに、ビジョンタワーを持つモデルでは画像、メッセージに読み込まれるドキュメント（PDF、Word、OpenDocument、PowerPoint、Web ページ、テキスト）、Web 検索、エキスパートマップ、ライブモニター、System One、モデルページ、そして colibri に向けて設定済みのコーディングエージェント。7 言語、ライトテーマとダークテーマに対応。[ui/README.md](ui/README.md) を参照してください。
+`coli web` はモデルとその前にチャットを起動し、ブラウザでチャットを開きます。ワンステップのセットアップでも同じです。`coli ui` は、このマシンまたは別のマシンですでに実行中の `coli serve` の横で同じチャットを開きます：推論は専用のブロックに、モデルが LaTeX で書いた数式は数式として描画、ビジョンタワーを持つモデルでは画像（Qwen-Image による画像の編集も）、メッセージに読み込まれるドキュメント（PDF、Word、OpenDocument、PowerPoint、Web ページ、テキスト）、Web 検索、エキスパートマップ、ライブモニター、System One、モデルページ、そして colibri に向けて設定済みのコーディングエージェント。7 言語、ライトテーマとダークテーマに対応。[ui/README.md](ui/README.md) を参照してください。
 
 <p align="center">
   <img src="docs/media/ui/ui-chat.png" width="900" alt="新しいチャット UI：質問、折りたたまれた推論、回答とその速度">
@@ -338,7 +339,7 @@ curl -s http://127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -
 - **ツール呼び出し**：Inkling と OLMoE を除くすべてのチャットエンジンで、それぞれのモデルのネイティブ形式で行います（[エンジンごとの表](docs/api.md#tool-calling-support)）。
 - **画像入力**：GLM-5.3-Flash、DeepSeek V4.1 Flash、MiMo-V2.6、Qwen3.8-Flash-Next、Qwen3.8-27B、LFM3-VL、Mistral-Large-4（GGUF の場合は隣に `mmproj` ファイルを置く）で使えます。`coli chat` のメッセージ内のパス、`coli web` や `coli ui` での添付、または `image_url` パートで渡します。
 - **ドキュメント入力**：すべてのチャットエンジンで、`coli chat` の `/file PATH`（または `coli chat --file PATH`）は、次のメッセージと一緒にテキストファイルまたは PDF のテキストを送ります。そのように指定されたファイルだけが読まれ、メッセージの中のパスは読まれません。ファイルは通常のファイルで、テキストの拡張子か `.pdf` を持ち、64 MiB 以内かつ 200 万文字以内でなければなりません。PDF は、時間とメモリの制限付きの別プロセスで、`pdftotext`（poppler）または `pypdf` により解析されます。
-- **画像出力**：Qwen-Image-2.1 で `POST /v1/images/generations` から生成します。`coli chat` ではターミナル内に描画されます（[qwen-image.md](docs/qwen-image.md)）。
+- **画像出力**：Qwen-Image-2.1 で `POST /v1/images/generations` から生成し、`POST /v1/images/edits` で画像を編集します。`coli chat` ではターミナル内に描画されます（[qwen-image.md](docs/qwen-image.md)）。
 - **判定**：`POST /v1/systemone` で行います（[前述](#system-one-a-decision-with-a-probability)）。
 - **複数の会話を同時に**：すべてのテキストエンジンで、`coli serve --kv-slots N` が最大 16 の会話をそれぞれのキャッシュとともに保持し、次のトークンをまとめてデコードします（[api.md](docs/api.md#isolated-kv-contexts)）。
 
@@ -408,19 +409,21 @@ RAM 62 GB の i5-13500 と RTX PRO 4000 Blackwell SFF（24 GB、70 W）。各モ
 | Inkling-Small UD-IQ2_XXS | 77 GB | Vulkan | 15.1-33.1 | 10.92-11.53 ([vulkan.md](docs/vulkan.md)) |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | 84 GB | CUDA | 478-492 | 41.5 † |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | 84 GB | Vulkan | 276 | 33.0-33.4 † |
+| MiMo-V2.6-Flash Q2_K_S | 106 GB | CUDA | 2,832 トークンを 86.9 秒 | 5.4-8.7 ([cuda.md](docs/cuda.md#mimo-v26-on-cuda-every-layer-on-the-cuda-chain-mimo_cuchainh)) |
 | MiMo-V2.6-Flash Q2_K_S | 106 GB | Vulkan | 8.2 | 7.8 ([gguf.md](docs/gguf.md)) |
 | DeepSeek V4 Flash 0731 UD-IQ2_XXS | 85 GB | Vulkan | 19.7-20.4 | 6.18-6.25 ([vulkan.md](docs/vulkan.md)) |
-| DeepSeek V4 Flash UD-IQ1_S | 83 GB | CUDA | 18.3-18.6 | 6.1 † |
-| DeepSeek V4 Flash UD-IQ1_S | 83 GB | Vulkan | 21.5-22.0 | 6.4-6.5 † |
+| DeepSeek V4 Flash UD-IQ1_S | 83 GB | CUDA | 54.6-59.2 | 9.4-11.3 ‡ |
+| DeepSeek V4 Flash UD-IQ1_S | 83 GB | Vulkan | 21.1-21.3 | 6.6-7.1 ‡ |
 | DeepSeek V4.1 Flash UD-IQ1_S |  | Vulkan | 3,403 トークンで 31.8 | 5.01-5.29 ([deepseek-v41.md](docs/deepseek-v41.md)) |
 | GLM-5.3-Flash UD-IQ2_XXS | 95 GB | CUDA | 17.1-17.5 | 5.2 † |
-| GLM-5.3-Flash UD-IQ2_XXS | 95 GB | Vulkan | 17.5-17.7 | 5.5-5.6 † |
+| GLM-5.3-Flash UD-IQ2_XXS | 95 GB | Vulkan | 20.9-23.4 | 5.2-6.0 ‡ |
 | Muse Spark Open UD-IQ1_S | 176 GB | Vulkan | 5.0-5.3 | 1.55-1.58 ([qwen36.md](docs/qwen36.md#muse-spark-open)) |
 | Mistral-Large-4 UD-IQ1_S | 233 GB | CUDA | 240 トークンを 66-82 s | 1.34-1.36 ([mistral-large4.md](docs/mistral-large4.md)) |
 | GLM-5.2 UD-IQ1_S | 202 GB | Vulkan |  | 0.633-0.658 ([gguf.md](docs/gguf.md)) |
 | Kimi K3 UD-IQ1_S | 594 GB | Vulkan | 31 トークンを 46.5 s | 0.349 ([gguf.md](docs/gguf.md)) |
 
-† このリリースのためにマシン D で測定：1000 トークンのプロンプトのあと 300 トークンのデコード。
+† 2.2.0 のためにマシン D で測定：1000 トークンのプロンプトのあと 300 トークンのデコード。
+‡ 2.3.0 のためにマシン D で同じ方法で測定、1 サーバーあたり 4 回の回答：プロンプトは最初の回答のあと、デコードはそれ以降の回答。
 
 ### 長いコンテキストとエージェント
 

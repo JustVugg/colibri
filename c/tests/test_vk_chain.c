@@ -413,6 +413,27 @@ static void test_ew_gate(void) {
 /* A diffusion step's attention (vkc_attn_full, Qwen-Image's DiT): S query rows, each over
  * all T key rows, token-major in one buffer (q, then k and v at their offsets), heads of
  * hd; S and T away from the shader's tiles of 64. */
+/* #2793: a scratch buffer grown (vkc_reserve) after the open frame has used it. Freeing the old one submits that
+ * frame; the caller goes on recording, so the frame must be open again: the op after it is recorded and run. */
+static void test_reserve_in_frame(void) {
+    int n = 512;
+    float *a = fvec(n, 2.f), *b = fvec(n, 2.f), *ref = malloc(n * sizeof *ref);
+    for (int i = 0; i < n; i++) ref[i] = a[i] + 2.f * b[i];
+    VkcBuf *ab = up(a, n), *bb = up(b, n), *s = NULL;
+    VkcEw p = {VKC_EW_ADD, n, n, 1, 0, 0, 0, 0, 0, 0, 0, 1.f};
+    int ok = vkc_reserve(&s, (size_t)n * 4, VKC_DEV) && vkc_begin();
+    ok = ok && vkc_ew(s, ab, bb, NULL, NULL, &p);                 /* the frame has used s */
+    int grown = ok && vkc_reserve(&s, (size_t)4 * n * 4, VKC_DEV);   /* frees it: the frame goes off */
+    int op1 = grown && vkc_ew(ab, ab, bb, NULL, NULL, &p);        /* the caller's next ops */
+    int op2 = op1 && vkc_ew(s, ab, bb, NULL, NULL, &p);
+    vkc_submit(1);
+    float *y = down(s, 0, n);
+    double err = relerr(y, ref, n, 1e-3);
+    CHECK(ok && grown && op1 && op2 && vkc_bytes(s) >= (size_t)4 * n * 4 && err < 1e-6,
+          "reserve in an open frame: ok %d grown %d ops %d %d, err %.2e", ok, grown, op1, op2, err);
+    free(y); vkc_free(ab); vkc_free(bb); vkc_free(s); free(a); free(b); free(ref);
+}
+
 static void test_attn_full_k(int S, int T, int H, int hd, int coop);
 static void test_attn_full(int S, int T, int H, int hd) { test_attn_full_k(S, T, H, hd, 0); }
 static void test_attn_full_k(int S, int T, int H, int hd, int coop) {
@@ -1548,7 +1569,7 @@ static void test_mla(MlaCase c) {
         for (int o = 0; o < D; o++) { double t = 0; for (int i = 0; i < H * V; i++) t += (double)Wo[(size_t)o * H * V + i] * ctx[i]; ref[(size_t)s * D + o] = (float)t; }
     }
     /* the device */
-    VkcMlaCache cc = {up(lat, (size_t)cap * K), R ? up(rope, (size_t)cap * R) : NULL, cap};
+    VkcMlaCache cc = {up(lat, (size_t)cap * K), R ? up(rope, (size_t)cap * R) : NULL, cap, 0};
     VkcMlaScratch scr = {0};
     VkcBuf *xb = vkc_buf((size_t)(S * D + 16) * 4, VKC_DEV), *csb = R ? up(cs, (size_t)S * R) : NULL;
     VkcBuf *gb = up(gate, (size_t)S * H * V), *ob = vkc_buf((size_t)S * D * 4, VKC_DEV);
@@ -1572,6 +1593,35 @@ static void test_mla(MlaCase c) {
           "ok %d err %.2e latent %.2e rope %.2e", H, Q, R, V, K, c.q_lora, S, pb, c.kv_start, c.style, c.split, c.list, c.gate,
           c.fq, c.fkv, c.fo, ok, e, el, er);
     if (getenv("VKC_TEST_VERBOSE")) printf("mla case H %d K %d S %d: err %.2e latent %.2e rope %.2e\n", H, K, S, e, el, er);
+    /* the same layer over float16 caches (a VkcMlaCache with h: GLM-5.3's KV16 mirror): the earlier rows the host's
+     * rounded (kv16_pack), the step's rows rounded on the device to the same halves, the host's copy of them the
+     * float32 path's bits, the output within the halves' rounding of the reference */
+    if (!(K % 2) && !(R % 2) && vkc_mla_lat16_ready()) {
+        uint16_t *lh = malloc((size_t)cap * K * 2), *rh = malloc((size_t)cap * (R ? R : 1) * 2);
+        kv16_pack(lh, lat, (int64_t)cap * K);
+        if (R) kv16_pack(rh, rope, (int64_t)cap * R);
+        VkcMlaCache hc = {vkc_buf((size_t)cap * K * 2, VKC_DEV), R ? vkc_buf((size_t)cap * R * 2, VKC_DEV) : NULL, cap, 1};
+        VkcBuf *ob3 = vkc_buf((size_t)S * D * 4, VKC_DEV), *dn3 = vkc_buf((size_t)S * KR * 4, VKC_DOWN);
+        int ok3 = hc.lat && (!R || hc.rope) && vkc_begin() && vkc_write(hc.lat, 0, lh, (size_t)cap * K * 2) &&
+                  (!R || vkc_write(hc.rope, 0, rh, (size_t)cap * R * 2)) && vkc_write(xb, 16, x, (size_t)S * D * 4) &&
+                  vkc_mla_qkv(&m, &scr, xb, 16, S, pb, csb, &hc, dn3, 0) && vkc_submit(0) &&
+                  vkc_begin() && vkc_write(sb, 0, sel, (size_t)S * selrow * 4) &&
+                  vkc_mla_attn(&m, &scr, S, pb, c.kv_start, &hc, c.list ? sb : NULL, 0, selrow, c.gate ? gb : NULL, 0, ob3, 0) &&
+                  vkc_submit(1);
+        float *y3 = down(ob3, 0, (size_t)S * D), *nl3 = (float *)vkc_ptr(dn3);
+        double e3 = relerr(y3, ref, (size_t)S * D, 1e-3);
+        size_t dd = 0, dh = 0;
+        for (size_t i = 0; i < (size_t)S * KR; i++) dd += memcmp(&nl3[i], &nl[i], 4) != 0;
+        uint16_t *got = malloc((size_t)S * K * 2);
+        if (ok3 && vkc_read(hc.lat, (size_t)pb * K / 2, got, (size_t)S * K * 2))
+            for (size_t i = 0; i < (size_t)S * K; i++) dh += got[i] != kv16_from(nl3[i]);
+        else ok3 = 0;
+        CHECK(ok3 && e3 < 5e-3 && !dd && !dh && !bad(y3, (size_t)S * D),
+              "mla H %d K %d R %d S %d pos %d list %d, float16 caches: ok %d err %.2e, %zu host rows' floats differ from float32's, "
+              "%zu mirror halves from the host's rounding", H, K, R, S, pb, c.list, ok3, e3, dd, dh);
+        if (getenv("VKC_TEST_VERBOSE")) printf("mla float16 caches H %d K %d R %d S %d: err %.2e, host rows %zu, mirror %zu\n", H, K, R, S, e3, dd, dh);
+        vkc_free(hc.lat); vkc_free(hc.rope); vkc_free(ob3); vkc_free(dn3); free(y3); free(lh); free(rh); free(got);
+    }
     /* the same layer over the split cache (vk_kvsplit.h): a device of a few blocks of 4,
      * the positions before them in the host's rows (lat, rope as given) */
     if (vkc_kvs_ready()) {
@@ -1581,8 +1631,8 @@ static void test_mla(MlaCase c) {
         int plan = vkc_kv_plan(&ks, "test", 1, (size_t)KR * 4, cap, S, c.list, 0);
         unsetenv("COLI_VK_KV_DEVICE_ROWS"); unsetenv("COLI_VK_KV_BLOCK");
         if (plan == 2) {
-            VkcMlaCache dc = {vkc_buf((size_t)ks.rows * K * 4, VKC_DEV), R ? vkc_buf((size_t)ks.rows * R * 4, VKC_DEV) : NULL, ks.rows};
-            VkcMlaCache tc = {vkc_buf((size_t)S * K * 4, VKC_DEV), R ? vkc_buf((size_t)S * R * 4, VKC_DEV) : NULL, S};
+            VkcMlaCache dc = {vkc_buf((size_t)ks.rows * K * 4, VKC_DEV), R ? vkc_buf((size_t)ks.rows * R * 4, VKC_DEV) : NULL, ks.rows, 0};
+            VkcMlaCache tc = {vkc_buf((size_t)S * K * 4, VKC_DEV), R ? vkc_buf((size_t)S * R * 4, VKC_DEV) : NULL, S, 0};
             VkcKvPart pt[2] = {{1, K, lat, 0, dc.lat, 0, 0}, {1, R ? R : 1, rope, 0, dc.rope, 0, 0}};
             VkcBuf *ob2 = vkc_buf((size_t)S * D * 4, VKC_DEV), *dn2 = vkc_buf((size_t)S * KR * 4, VKC_DOWN);
             vkc_kv_place(&ks, 0, pb, S);
@@ -4553,6 +4603,30 @@ static void test_prewarm_moe(void) {
     printf("prewarm moe: chain_moe pipelines made: %llu, %llu, then %llu at first use\n", s1.moe_pipes - s0.moe_pipes,
            s2.moe_pipes - s1.moe_pipes, s3.moe_pipes - s2.moe_pipes);
 }
+#include "../omp_tune.h"
+#include "../vk_dmoe.h"
+/* The places of the hybrid steps' CPU sums (vk_dmoe.h, vkc_hyb_slot): a decode step's the next
+ * of VKC_HYB_SLOTS in turn, a prompt chunk's after them, and a place the frame being recorded
+ * has read already sends that frame off first. A device keeps host memory a frame has read in
+ * its caches: an RTX PRO 4000's second step of a frame to read one place read the step
+ * before's sum. */
+static void test_hyb_slots(void) {
+    VkcDmoe d; memset(&d, 0, sizeof d); d.D = 64;
+    int ok = vkc_begin(), own = 1;
+    const unsigned long long f0 = vkc_serial();
+    size_t at[VKC_HYB_SLOTS];
+    for (int k = 0; k < VKC_HYB_SLOTS && ok; k++) {
+        at[k] = vkc_hyb_slot(&d, 0);
+        own &= at[k] == (size_t)k * VKC_DMOE_ROWS * 64;
+    }
+    CHECK(ok && own && vkc_serial() == f0, "hyb slots: a frame's first %d decode steps take places of their own, the frame open", VKC_HYB_SLOTS);
+    CHECK(vkc_hyb_slot(&d, 0) == 0 && vkc_serial() == f0 + 1, "hyb slots: a place the frame read already sends it off first");
+    const size_t b0 = vkc_hyb_slot(&d, 1);
+    CHECK(b0 == (size_t)VKC_HYB_SLOTS * VKC_DMOE_ROWS * 64 && vkc_serial() == f0 + 1, "hyb slots: a prompt chunk's place after the decode's");
+    CHECK(vkc_hyb_slot(&d, 1) == b0 && vkc_serial() == f0 + 2, "hyb slots: the chunk's place again in one frame: the frame off first");
+    CHECK(vkc_hyb_slot(&d, 0) == (size_t)VKC_DMOE_ROWS * 64 && vkc_serial() == f0 + 2, "hyb slots: the next decode place, read in an earlier frame");
+    CHECK(vkc_submit(1), "hyb slots: the frames done");
+}
 int main(int argc, char **argv) {
     test_hyb_gate();   /* no device needed */
     const char *spv = argc > 1 ? argv[1] : "shaders/qmatmul.spv";
@@ -4585,6 +4659,7 @@ int main(int argc, char **argv) {
         vkc_shutdown(); coli_vk_shutdown(); return 0;
     }
     test_prewarm_moe();   /* first: no chain_moe pipeline made before it */
+    test_hyb_slots();
     int fmts[4] = {1, 4, 10, 11};
     VkcStats sv0; vkc_stats(&sv0);
     for (int k = 0; k < 4; k++) {
@@ -5081,6 +5156,7 @@ int main(int argc, char **argv) {
         printf("attn full coop done\n");
     } else printf("attn full coop: no matrix units here\n");
     test_ew_gate();
+    test_reserve_in_frame();
     test_vae_ops(5, 7, 3, 0, 0, 5); test_vae_ops(5, 7, 3, 1, 3, 4); test_vae_ops(4, 4, 16, 1, 0, 8);
     printf("vae ops done\n");
     /* few experts: one subgroup takes a row where E fits four subgroups' lanes (last: their

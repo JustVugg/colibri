@@ -209,68 +209,6 @@ def _partial_bytes(root):
     return total
 
 
-def fetch_hf(repo, filename, dest_dir, token, expected_size=0,
-             stall_seconds=900, tries=30):
-    """hf_hub_download (protocollo Xet nativo) sotto un guardiano di stallo.
-
-    Le due strade hanno difetti opposti e complementari: il bridge HTTP di Xet
-    (quello che vede curl) regge la ripresa ma serve ~40 KB/s, mentre il client
-    nativo va a MB/s e pero' si e' appeso a meta' shard restando vivo un'ora
-    senza scrivere un byte. Qui il download gira in un processo figlio e il
-    padre guarda crescere i byte su disco: se non crescono per `stall_seconds`
-    il figlio viene ucciso e si riprova, e hf_hub_download riparte dal
-    `.incomplete` che ha lasciato.
-
-    La finestra e' larga (15 minuti) di proposito: hf_xet NON riprende un
-    `.incomplete` lasciato da un processo ucciso, ne apre uno nuovo, quindi un
-    falso positivo non costa una riconnessione ma l'intero shard. Meglio
-    accorgersi con qualche minuto di ritardo di un blocco vero che buttare via
-    un'ora di download perche' la rete ha rallentato."""
-    import subprocess
-    os.makedirs(dest_dir, exist_ok=True)
-    target = os.path.join(dest_dir, filename)
-    code = (
-        "import os,sys\n"
-        "from huggingface_hub import hf_hub_download\n"
-        "hf_hub_download(sys.argv[1], sys.argv[2], local_dir=sys.argv[3],\n"
-        "                token=os.environ.get('COLI_HF_TOKEN') or False)\n"
-    )
-    environment = dict(os.environ)
-    if token:
-        environment["COLI_HF_TOKEN"] = token
-    def complete():
-        """Un file c'e' solo se e' INTERO: un troncamento (un tentativo
-        precedente interrotto) sarebbe accettato come buono e poi esploderebbe
-        in safe_open, che e' esattamente com'e' stato scoperto."""
-        if not os.path.exists(target):
-            return False
-        if expected_size and os.path.getsize(target) != expected_size:
-            os.remove(target)
-            return False
-        return True
-
-    for attempt in range(tries):
-        if complete():
-            return target
-        child = subprocess.Popen([sys.executable, "-c", code, repo, filename, dest_dir],
-                                 env=environment,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        last_bytes, last_move = _partial_bytes(dest_dir), time.time()
-        while child.poll() is None:
-            time.sleep(15)
-            now = _partial_bytes(dest_dir)
-            if now != last_bytes:
-                last_bytes, last_move = now, time.time()
-            elif time.time() - last_move > stall_seconds:
-                print(f"[stallo] {filename}: fermo da {stall_seconds}s, riparto",
-                      flush=True)
-                child.kill()
-                child.wait()
-                break
-        if complete():
-            return target
-        time.sleep(5)
-    raise RuntimeError(f"download fallito dopo {tries} tentativi: {filename}")
 
 
 def fetch_curl(repo, filename, dest_dir, expected_size, token=None,

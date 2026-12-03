@@ -899,18 +899,6 @@ void coli_xdna_test_set_convert_fail_pct(int pct){
     g_xdna_convert_fail_pct = (pct > 0 && pct < 100) ? pct : 0;
 }
 
-const char *coli_xdna_prep_result_text(ColiXdnaPrepResult r){
-    switch(r){
-        case COLI_XDNA_PREP_OK:                    return "OK";
-        case COLI_XDNA_PREP_ERR_UNSUPPORTED_FORMAT:return "UNSUPPORTED_SOURCE_FORMAT";
-        case COLI_XDNA_PREP_ERR_INVALID_SOURCE:    return "INVALID_SOURCE";
-        case COLI_XDNA_PREP_ERR_SIZE:              return "SIZE_OVERFLOW";
-        case COLI_XDNA_PREP_ERR_ALLOC:             return "ALLOCATION_FAILED";
-        case COLI_XDNA_PREP_ERR_FAILED:            return "PREPARATION_FAILED";
-        case COLI_XDNA_PREP_ERR_STATE:             return "STATE_ERROR";
-    }
-    return "UNKNOWN";
-}
 
 /* float -> bfloat16, round to nearest even. Truncation would be a different
  * function and a different image; the qualified oracle rounds. */
@@ -1198,7 +1186,6 @@ enum {
 int coli_xdna_test_dispatches(void){ return g_xdna_dispatches; }
 int coli_xdna_test_completions(void){ return g_xdna_completions; }
 int coli_xdna_test_artifact_opens(void){ return g_xdna_artifact_opens; }
-int coli_xdna_test_activation_preparations(void){ return g_xdna_act_preps; }
 int coli_xdna_test_padded_operations(void){ return g_xdna_padded_ops; }
 int coli_xdna_test_fallbacks(void){ return g_xdna_fallbacks; }
 
@@ -1219,9 +1206,6 @@ long long coli_xdna_test_bucket_padded_rows(unsigned artifact_m){
 }
 int coli_xdna_test_bucket_artifact_opens(unsigned artifact_m){
     int sl = coli_xdna_bucket_slot(artifact_m); return sl < 0 ? 0 : g_xdna_b_artifact_opens[sl];
-}
-int coli_xdna_test_bucket_hard_eligible(unsigned artifact_m){
-    int sl = coli_xdna_bucket_slot(artifact_m); return sl < 0 ? 0 : g_xdna_b_hard_eligible[sl];
 }
 int coli_xdna_test_m_above_range_declines(void){ return g_xdna_m_above_range_declines; }
 int coli_xdna_test_bucket_switches(unsigned from_m, unsigned to_m){
@@ -1704,14 +1688,6 @@ const float *coli_xdna_test_output_staging(size_t *floats){
 
 ColiXdnaLaneHealth coli_xdna_lane_health(void){ return g_xdna_lane_health; }
 
-const char *coli_xdna_lane_health_text(ColiXdnaLaneHealth h){
-    switch(h){
-        case COLI_XDNA_LANE_UNINITIALIZED: return "UNINITIALIZED";
-        case COLI_XDNA_LANE_HEALTHY:       return "HEALTHY";
-        case COLI_XDNA_LANE_UNAVAILABLE:   return "UNAVAILABLE";
-    }
-    return "UNKNOWN";
-}
 void coli_xdna_execution_shutdown(void){
     coli_xdna_lane_drop_wrapper();
     if(g_lane.open) coli_xdna_helper_shutdown_call();

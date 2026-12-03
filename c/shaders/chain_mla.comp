@@ -39,6 +39,12 @@ layout(std430, binding = 0) readonly buffer QA { float qa[]; };     // mode 0: a
 layout(std430, binding = 1) readonly buffer QR { float qrb[]; };    // mode 0: q's rotated part; 1: cos/sin; 2: w, b
 layout(std430, binding = 2) readonly buffer LC { float lc[]; };     // mode 0: latent cache
 layout(std430, binding = 3) readonly buffer RC { float rc[]; };     // mode 0: rope cache
+// LAT16: the latent and rope caches float16, two a word (vk_chain.c, a VkcMlaCache with h; offsets in halves)
+layout(constant_id = 0) const bool LAT16 = false;
+layout(std430, binding = 2) readonly buffer LCH { uint lch[]; };
+layout(std430, binding = 3) readonly buffer RCH { uint rch[]; };
+float lf(int i) { return LAT16 ? unpackHalf2x16(lch[i >> 1])[i & 1] : lc[i]; }
+float rf(int i) { return LAT16 ? unpackHalf2x16(rch[i >> 1])[i & 1] : rc[i]; }
 layout(std430, binding = 4) readonly buffer SL { int sel[]; };      // mode 0: selection lists
 layout(std430, binding = 5) buffer OB { float ob[]; };              // mode 0: clat; 1, 2: y
 
@@ -127,8 +133,8 @@ void core() {
             float a = 0.0;
             if (t >= 0) {
                 int lo = LAT_OFF + t * LAT_ROW, ro = ROPE_OFF + t * ROPE_ROW;
-                for (int i = lane; i < K_; i += sgs) a += qs[i] * lc[lo + i];
-                for (int i = lane; i < R_; i += sgs) a += qrs[i] * rc[ro + i];
+                for (int i = lane; i < K_; i += sgs) a += qs[i] * lf(lo + i);
+                for (int i = lane; i < R_; i += sgs) a += qrs[i] * rf(ro + i);
             }
             float tot = subgroupAdd(a);
             if (lane == 0) sc[j] = t >= 0 ? tot * SCALE : -3.0e38;
@@ -161,7 +167,7 @@ void core() {
                 float a = acc[k] * corr;
                 for (int j = 0; j < cnt; j++) {
                     int t = tp[j];
-                    if (t >= 0) a += sc[j] * lc[LAT_OFF + t * LAT_ROW + i];
+                    if (t >= 0) a += sc[j] * lf(LAT_OFF + t * LAT_ROW + i);
                 }
                 acc[k] = a;
             }

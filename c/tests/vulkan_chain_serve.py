@@ -146,7 +146,10 @@ def pairs(p, err, turns, nslots):
         for j, (prompt, max_tok, ext) in enumerate(group):
             if j == 0 and LONG and (k == 0 or not LONG_ONCE):   # a conversation past the places' first mirrors (they grow)
                 prompt = bytes(97 + (t * 7) % 26 for t in range(LONG)) + prompt
-            hdr = f"SUBMIT r{k + j} {j} {len(prompt)} {max_tok + 8 * j} 0 1" + (f" {ext}" if ext else "") + "\n"
+            dialect = os.environ.get("CHAIN_SERVE_DIALECT", "")   # as session's: numeric ids for glm53 and colibri
+            rid = f"{k + j + 1}" if dialect in ("numeric", "colibri") else f"r{k + j}"
+            hdr = (f"SUBMIT {rid} {j} {len(prompt)} {max_tok + 8 * j} 0 1" + (" 0" if dialect == "colibri" else "") +
+                   (f" {ext}" if ext else "") + "\n")
             wire += hdr.encode() + prompt + b"\n"
         p.stdin.write(wire)
         p.stdin.flush()
