@@ -1696,6 +1696,18 @@ opaque pre-begin failure, refuses `NDEBUG` tests and exercises those cases.
 The strict-warning ASan/UBSan fixture passed. These are synthetic primitives;
 exclusive record ownership, truthful completion, synchronized publication,
 mixed-format attribution and actual engine/backend integration remain required.
+Checkpoint `47db0490` preserves that standalone revision. The continuation
+then added a separate runtime ledger in `c/qwen36.c`, behind no change to the
+legacy C30d counters: eligible/noneligible, GPU-success, CPU-fallback and
+first-GEMV-success/second-failure pair outcomes are recorded as
+`matrices × activation rows × output rows` output-row dot products. A
+`Q36_E1_ACCOUNTING=1` opt-in report publishes phase-specific final GPU/CPU
+totals and invalid records; it does not pass the preflight or assert numerical
+state correctness. The standalone accounting fixture and the existing
+`qwen36-phase2-stats-check` phase-counter fixture pass. Runtime call-site
+integration is under review; source/binary provenance, target-model identity,
+effective configuration, KV/DeltaNet/speculative state and independent
+qualification remain open.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

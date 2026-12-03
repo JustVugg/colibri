@@ -38,6 +38,7 @@
 #else
 #define Q36_ATTN_SGEMM_AVAILABLE 0
 #endif
+#include "c30e_e1_iq2_accounting.h"
 
 /* Hard context ceiling: the model's max_position_embeddings. Every buffer that
  * scales with position (KV cache, attention score row) is allocated from max_t,
@@ -69,6 +70,12 @@ static int g_q36_perf_initialized;
 static int g_q36_perf_phase = Q36_PERF_OTHER;
 static unsigned long long g_q36_iq2_metal[Q36_PERF_PHASES];
 static unsigned long long g_q36_iq2_fallback[Q36_PERF_PHASES];
+/* C30e E1: separate, phase-aware IQ2 output-row-dot-product accounting.
+ * These totals deliberately do not change the legacy C30d counters above. */
+static unsigned long long g_q36_e1_iq2_gpu_rows[Q36_PERF_PHASES];
+static unsigned long long g_q36_e1_iq2_cpu_rows[Q36_PERF_PHASES];
+static unsigned long long g_q36_e1_iq2_invalid;
+static unsigned long long g_q36_e1_iq2_operations;
 static void q36_perf_init(void) {
     if (g_q36_perf_initialized) return;
     const char *e = getenv("Q36_PERF_STATS");
@@ -83,6 +90,92 @@ static void q36_perf_iq2(int metal) {
     unsigned long long *n = metal ? &g_q36_iq2_metal[g_q36_perf_phase]
                                   : &g_q36_iq2_fallback[g_q36_perf_phase];
     __sync_fetch_and_add(n, 1ULL);
+}
+static e1_phase q36_e1_phase(void) {
+    switch (g_q36_perf_phase) {
+        case Q36_PERF_VERIFY: return E1_PHASE_VERIFY;
+        case Q36_PERF_DECODE:
+        case Q36_PERF_MTP_DRAFT: return E1_PHASE_DECODE;
+        default: return E1_PHASE_PREFILL;
+    }
+}
+/* Publish only final, valid operation outcomes. Rejected/overflowed records
+ * remain visible as invalid accounting rather than as GPU or CPU work. */
+static void q36_e1_iq2_record_matrices(uint64_t matrices, uint64_t S,
+                                       uint64_t O, int eligible,
+                                       e1_reason reason, int gpu_success,
+                                       e1_reason gpu_reason,
+                                       uint64_t gpu_completed_rows) {
+    e1_iq2_account a;
+    uint64_t units;
+    if (!e1_iq2_work_units(matrices, S, O, &units)) {
+        __sync_fetch_and_add(&g_q36_e1_iq2_invalid, 1ULL);
+        return;
+    }
+    if (!e1_iq2_init(&a, q36_e1_phase(), units) ||
+        !e1_iq2_eligibility(&a, eligible, reason)) {
+        __sync_fetch_and_add(&g_q36_e1_iq2_invalid, 1ULL);
+        return;
+    }
+    if (eligible) {
+        if (gpu_success) {
+            if (!e1_iq2_gpu_begin(&a) ||
+                !e1_iq2_gpu_completed(&a, gpu_completed_rows ? gpu_completed_rows : units) ||
+                !e1_iq2_finish_gpu(&a)) {
+                __sync_fetch_and_add(&g_q36_e1_iq2_invalid, 1ULL);
+                return;
+            }
+        } else {
+            int ok;
+            if (gpu_reason == E1_REASON_BACKEND ||
+                gpu_reason == E1_REASON_FAILURE_UNKNOWN) {
+                ok = e1_iq2_gpu_failure(&a, gpu_reason);
+            } else {
+                ok = e1_iq2_gpu_begin(&a);
+                if (ok && gpu_completed_rows)
+                    ok = e1_iq2_gpu_completed(&a, gpu_completed_rows);
+                if (ok)
+                    ok = e1_iq2_gpu_failure(&a, gpu_reason);
+            }
+            if (!ok || !e1_iq2_finish_cpu(&a)) {
+                __sync_fetch_and_add(&g_q36_e1_iq2_invalid, 1ULL);
+                return;
+            }
+        }
+    } else if (!e1_iq2_finish_cpu(&a)) {
+        __sync_fetch_and_add(&g_q36_e1_iq2_invalid, 1ULL);
+        return;
+    }
+    if (!e1_iq2_valid_final(&a)) {
+        __sync_fetch_and_add(&g_q36_e1_iq2_invalid, 1ULL);
+        return;
+    }
+    int phase = g_q36_perf_phase;
+    if (a.state == E1_DONE_GPU) {
+        __sync_fetch_and_add(&g_q36_e1_iq2_gpu_rows[phase], units);
+    } else {
+        __sync_fetch_and_add(&g_q36_e1_iq2_cpu_rows[phase], units);
+    }
+    __sync_fetch_and_add(&g_q36_e1_iq2_operations, 1ULL);
+}
+static void q36_e1_iq2_record(uint64_t S, uint64_t O, int eligible,
+                               e1_reason reason, int gpu_success,
+                               e1_reason gpu_reason) {
+    q36_e1_iq2_record_matrices(1, S, O, eligible, reason, gpu_success, gpu_reason, 0);
+}
+static void q36_e1_iq2_report(void) {
+    const char *e = getenv("Q36_E1_ACCOUNTING");
+    if (!e || !*e || *e=='0') return;
+    fprintf(stderr, "[qwen36 c30e-e1-iq2] operations=%llu invalid=%llu",
+            (unsigned long long)__sync_fetch_and_add(&g_q36_e1_iq2_operations,0ULL),
+            (unsigned long long)__sync_fetch_and_add(&g_q36_e1_iq2_invalid,0ULL));
+    for (int i=0;i<Q36_PERF_PHASES;i++) {
+        unsigned long long gpu=__sync_fetch_and_add(&g_q36_e1_iq2_gpu_rows[i],0ULL);
+        unsigned long long cpu=__sync_fetch_and_add(&g_q36_e1_iq2_cpu_rows[i],0ULL);
+        if (gpu || cpu)
+            fprintf(stderr," phase%d=GPU:%llu/CPU:%llu",i,gpu,cpu);
+    }
+    fprintf(stderr," units=output_row_dot_products\n");
 }
 /* C30e D4: explicit expert-path eligibility/fallback reasons. The C30d ledger's
  * IQ2 counters only saw matmul_d; the MoE path could fall back with every
@@ -2560,32 +2653,85 @@ static void q36_perf_iq2_fallback(int type) {
 }
 static int q36_iq2_xxs_metal_try(float *y, const float *x, const uint8_t *W,
                                  int t, int S, int I, int O, ColiMetalTensor **tensor) {
-    if (t!=GQ_IQ2_XXS || S!=1 || !q36_iq2_metal_enabled() || !gq_int_ok(t,I)) return 0;
+    if (t!=GQ_IQ2_XXS) {
+        q36_e1_iq2_record(S,O,0,E1_REASON_FORMAT,E1_REASON_NONE,0);
+        return 0;
+    }
+    if (S!=1 || !gq_int_ok(t,I)) {
+        q36_e1_iq2_record(S,O,0,E1_REASON_SHAPE,E1_REASON_NONE,0);
+        return 0;
+    }
+    if (!q36_iq2_metal_enabled()) {
+        q36_e1_iq2_record(S,O,0,E1_REASON_DISABLED,E1_REASON_NONE,0);
+        return 0;
+    }
     gq_act a; memset(&a,0,sizeof a);
-    if (gq_act_set(&a,x,S,I)) { gq_act_free(&a); return 0; }
+    if (gq_act_set(&a,x,S,I)) {
+        gq_act_free(&a);
+        q36_e1_iq2_record(S,O,1,E1_REASON_NONE,0,E1_REASON_BACKEND);
+        return 0;
+    }
     int done=coli_metal_iq2_xxs_gemv(tensor,y,a.q,a.d,W,I,O);
     gq_act_free(&a);
-    if (done) q36_perf_iq2(1);
+    if (done) {
+        q36_perf_iq2(1);
+        q36_e1_iq2_record(S,O,1,E1_REASON_NONE,1,E1_REASON_NONE);
+    } else {
+        q36_e1_iq2_record(S,O,1,E1_REASON_NONE,0,E1_REASON_DISPATCH);
+    }
     return done;
 }
 static int q36_iq2_xxs_metal_try_act(float *y, const uint8_t *W, int t,
                                      const gq_act *a, int O) {
-    int done = t==GQ_IQ2_XXS && a && a->S==1 && q36_iq2_metal_enabled() &&
-               gq_int_ok(t,a->I) &&
-               coli_metal_iq2_xxs_gemv(NULL,y,a->q,a->d,W,a->I,O);
-    if (done) q36_perf_iq2(1);
+    if (t!=GQ_IQ2_XXS) {
+        q36_e1_iq2_record(a ? a->S : 0,O,0,E1_REASON_FORMAT,0,E1_REASON_NONE);
+        return 0;
+    }
+    if (!a || a->S!=1 || !gq_int_ok(t,a->I)) {
+        q36_e1_iq2_record(a ? a->S : 0,O,0,E1_REASON_SHAPE,0,E1_REASON_NONE);
+        return 0;
+    }
+    if (!q36_iq2_metal_enabled()) {
+        q36_e1_iq2_record(a->S,O,0,E1_REASON_DISABLED,0,E1_REASON_NONE);
+        return 0;
+    }
+    int done = coli_metal_iq2_xxs_gemv(NULL,y,a->q,a->d,W,a->I,O);
+    if (done) {
+        q36_perf_iq2(1);
+        q36_e1_iq2_record(a->S,O,1,E1_REASON_NONE,1,E1_REASON_NONE);
+    } else {
+        q36_e1_iq2_record(a->S,O,1,E1_REASON_NONE,0,E1_REASON_DISPATCH);
+    }
     return done;
 }
 static int q36_iq2_xxs_metal_try2_act(float *y1, const uint8_t *W1, int t1,
                                       float *y2, const uint8_t *W2, int t2,
                                       const gq_act *a, int O) {
-    if (t1!=GQ_IQ2_XXS || t2!=GQ_IQ2_XXS || !a || a->S!=1 ||
-        !q36_iq2_metal_enabled() || !gq_int_ok(t1,a->I) || !gq_int_ok(t2,a->I))
+    if (t1!=GQ_IQ2_XXS || t2!=GQ_IQ2_XXS) {
+        q36_e1_iq2_record_matrices(2,a ? a->S : 0,O,0,E1_REASON_FORMAT,0,E1_REASON_NONE,0);
         return 0;
-    if (!coli_metal_iq2_xxs_gemv(NULL,y1,a->q,a->d,W1,a->I,O)) return 0;
+    }
+    if (!a || a->S!=1 || !gq_int_ok(t1,a->I) || !gq_int_ok(t2,a->I)) {
+        q36_e1_iq2_record_matrices(2,a ? a->S : 0,O,0,E1_REASON_SHAPE,0,E1_REASON_NONE,0);
+        return 0;
+    }
+    if (!q36_iq2_metal_enabled()) {
+        q36_e1_iq2_record_matrices(2,a->S,O,0,E1_REASON_DISABLED,0,E1_REASON_NONE,0);
+        return 0;
+    }
+    if (!coli_metal_iq2_xxs_gemv(NULL,y1,a->q,a->d,W1,a->I,O)) {
+        q36_e1_iq2_record_matrices(2,a->S,O,1,E1_REASON_NONE,0,E1_REASON_DISPATCH,0);
+        return 0;
+    }
     q36_perf_iq2(1);
     int done = coli_metal_iq2_xxs_gemv(NULL,y2,a->q,a->d,W2,a->I,O);
-    if (done) q36_perf_iq2(1);
+    if (done) {
+        q36_perf_iq2(1);
+        q36_e1_iq2_record_matrices(2,a->S,O,1,E1_REASON_NONE,1,E1_REASON_NONE,0);
+    } else {
+        q36_e1_iq2_record_matrices(2,a->S,O,1,E1_REASON_NONE,0,E1_REASON_COMPLETION,
+                                   (uint64_t)a->S*(uint64_t)O);
+    }
     return done;
 }
 /* D2: the switch is opt-in so the S==1 decode baseline stays the exact
@@ -2606,15 +2752,23 @@ static int q36_iq2_fuse_gu_on(void) {
  * every weight resolved and the single command buffer completed. */
 static int q36_iq2_xxs_metal_multi_w(const void *const *w, float *const *y,
                                      int count, const gq_act *a, int O) {
-    if (!a || !q36_iq2_expert_metal_enabled() || a->S < 1 || a->S > 64 ||
-        count < 1 || count > 512 || !gq_int_ok(GQ_IQ2_XXS, a->I))
+    if (!a || a->S < 1 || a->S > 64 || count < 1 || count > 512 ||
+        !gq_int_ok(GQ_IQ2_XXS, a->I)) {
+        q36_e1_iq2_record_matrices(count,a ? a->S : 0,O,0,E1_REASON_SHAPE,0,E1_REASON_NONE,0);
         return 0;
+    }
+    if (!q36_iq2_expert_metal_enabled()) {
+        q36_e1_iq2_record_matrices(count,a->S,O,0,E1_REASON_DISABLED,0,E1_REASON_NONE,0);
+        return 0;
+    }
     int ok = coli_metal_iq2_xxs_multi(a->q, a->d, a->S, w, y, count, a->I, O);
     if (ok) {
         q36_perf_iq2(count);
+        q36_e1_iq2_record_matrices(count,a->S,O,1,E1_REASON_NONE,1,E1_REASON_NONE,0);
         for (int i = 0; i < count; i++) q36_iq2_fb(Q36_IQ2_FB_GPU);
     } else {
         q36_iq2_fb(Q36_IQ2_FB_DISPATCH);
+        q36_e1_iq2_record_matrices(count,a->S,O,1,E1_REASON_NONE,0,E1_REASON_DISPATCH,0);
     }
     return ok;
 }
@@ -12246,6 +12400,7 @@ int main(int argc, char **argv) {
     double tot = m.hits + m.miss;
     if (g_ttft >= 0) fprintf(stderr, "TTFT: %.3f s (time to first token)\n", g_ttft);
     q36_spec_report(&g_q36_run_spec, "run");
+    q36_e1_iq2_report();
     q36_spec_free(&g_q36_run_spec);
     tm_report();
     qt_stats();

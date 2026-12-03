@@ -31,6 +31,20 @@ int main(void) {
         return 1;
     }
 
+    memset(g_q36_e1_iq2_gpu_rows, 0, sizeof g_q36_e1_iq2_gpu_rows);
+    memset(g_q36_e1_iq2_cpu_rows, 0, sizeof g_q36_e1_iq2_cpu_rows);
+    g_q36_e1_iq2_invalid = 0;
+    g_q36_e1_iq2_operations = 0;
+    g_q36_perf_phase = Q36_PERF_VERIFY;
+    q36_e1_iq2_record(1, 512, 1, E1_REASON_NONE, 1, E1_REASON_NONE);
+    q36_e1_iq2_record(1, 512, 1, E1_REASON_NONE, 0, E1_REASON_DISPATCH);
+    if (g_q36_e1_iq2_gpu_rows[Q36_PERF_VERIFY] != 512 ||
+        g_q36_e1_iq2_cpu_rows[Q36_PERF_VERIFY] != 512 ||
+        g_q36_e1_iq2_operations != 2 || g_q36_e1_iq2_invalid) {
+        fprintf(stderr, "FAIL: C30e E1 accounting did not publish separate final outcomes\n");
+        return 1;
+    }
+
     puts("OK test_qwen36_phase2_stats: opt-in and phase-specific IQ2 counters");
     return 0;
 }
