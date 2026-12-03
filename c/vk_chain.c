@@ -161,6 +161,7 @@ typedef struct {
     VkPipeline adg[VKC_ADG_MAX]; int adg_hd[VKC_ADG_MAX], adg_gq[VKC_ADG_MAX], adg_kv[VKC_ADG_MAX], nadg;   /* its grouped mode's */
     VkPipeline attn_h, adec_h; int attn_h_tried, adec_h_tried;   /* chain_attn and chain_attn_dec over a float16 cache (KV16) */
     VkShaderModule mod_mdec; VkPipeline mdec; int mdec_tried;   /* chain_mla_dec.comp (the same scratch) */
+    VkPipeline mla16, mdec16; int mla16_tried, mdec16_tried;     /* chain_mla and chain_mla_dec over float16 caches (LAT16) */
     /* chain_gemm.comp: int8/int4 prompt GEMMs, x rounded to f16 once (COLI_VK_CHAIN_GEMM) */
     VkShaderModule mod_tg; VkPipeline tg;
     VkShaderModule mmod[PM_N]; VkPipeline mpipe[PM_N]; int mla_ok;   /* chain_mla, chain_hgemv, chain_dsa */
@@ -232,6 +233,17 @@ static const char *kc_kind_name(int kind) { return kind == VKC_UP ? "host-writte
 #define VKC_BLOCK ((uint64_t)64 << 20)
 static int pool_grow(VkcPool *P, uint64_t need) {
     uint64_t cap = vka_block_size_for(&P->p, need);
+    if (P == &KC.pool[VKC_DEV]) {   /* do not ask the driver for more than its budget (#2975) */
+        double used = 0, bud = 0;
+        if (coli_vk_mem_budget_dev(g_kd, &used, &bud)) {
+            uint64_t free_b = bud > used ? (uint64_t)((bud - used) * 1e9) : 0;
+            if (cap > free_b) {
+                uint64_t min_cap = (need + 4095) & ~(uint64_t)4095;
+                if (min_cap > free_b) return 0;
+                cap = min_cap;
+            }
+        }
+    }
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = cap, .memoryTypeIndex = P->memtype};
 #ifdef VK_EXT_memory_priority
@@ -368,8 +380,14 @@ void vkc_free(VkcBuf *b) {   /* on the device that made it, whichever is current
 int vkc_reserve(VkcBuf **b, size_t bytes, int kind) {
     if (*b && (*b)->bytes >= bytes && (*b)->kind == kind) return 1;
     size_t want = bytes;
+    /* Freeing a buffer the open frame has used submits that frame and waits for it (vkc_free_here). The caller is
+     * in the middle of recording and goes on with its next op, so the frame is opened again: without it every
+     * record after this returned 0 with the device alive and nothing refused, and the chain stopped (#2793: a
+     * prompt chunk whose expert step needs bigger scratch at a later layer than the frame's first). */
+    const int was_open = KC.cur >= 0;
     if (*b) { want = (*b)->bytes + (*b)->bytes / 2; if (want < bytes) want = bytes; vkc_free(*b); }
     *b = vkc_buf(want, kind);
+    if (was_open && KC.cur < 0 && !KC.lost && !vkc_begin()) return 0;
     return *b != NULL;
 }
 void *vkc_ptr(const VkcBuf *b) { return b ? b->ptr : NULL; }
@@ -389,6 +407,11 @@ VkcBuf *vkc_buf_addr(size_t bytes, uint64_t *addr) {
     if (vkCreateBuffer(KC.dev, &bi, NULL, &b->buf) != VK_SUCCESS) { free(b); return NULL; }
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(KC.dev, b->buf, &req);
+    double used = 0, bud = 0;
+    if (coli_vk_mem_budget_dev(g_kd, &used, &bud)) {
+        uint64_t free_b = bud > used ? (uint64_t)((bud - used) * 1e9) : 0;
+        if (req.size > free_b) { vkDestroyBuffer(KC.dev, b->buf, NULL); free(b); return NULL; }
+    }
     VkMemoryAllocateFlagsInfo fl = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &fl,
@@ -1338,6 +1361,32 @@ static VkPipeline cp2h_pipe(void) {
     static const VkBool32 on = VK_TRUE;
     VkSpecializationInfo si = {1, &me, 4, &on};
     return CP2.pipe_h = make_pipe(CP2.mod, &si);
+}
+/* ---- prism.hadamard's activation rotation (chain_hadamard.comp), made on first use ---- */
+static struct { VkShaderModule mod; VkPipeline pipe; int tried; } g_hdm[2];
+#define HDM (g_hdm[g_kd])
+static VkPipeline hdm_pipe(void) {
+    if (HDM.pipe || HDM.tried || !vkc_ready()) return HDM.pipe;
+    HDM.tried = 1;
+    if ((HDM.mod = load_module(KC.core.spv_path, "chain_hadamard.spv"))) HDM.pipe = make_pipe(HDM.mod, NULL);
+    return HDM.pipe;
+}
+static void hdm_shutdown(void) {
+    if (HDM.pipe) vkDestroyPipeline(KC.dev, HDM.pipe, NULL);
+    if (HDM.mod) vkDestroyShaderModule(KC.dev, HDM.mod, NULL);
+    memset(&HDM, 0, sizeof HDM);
+}
+int vkc_hadamard_ready(void) { return hdm_pipe() != VK_NULL_HANDLE; }
+int vkc_hadamard(VkcBuf *x, VkcBuf *sg, VkcBuf *y, const VkcHadamard *p) {
+    if (!x || !sg || !y || !p || !p->n || p->B < 2 || (p->B & (p->B - 1)) || p->B > 4096 || p->I < p->B || p->I % p->B) return 0;
+    if (p->rep > 1 && (x == y || !p->nk || p->I % (p->rep * p->nk))) return 0;
+    if (((uint64_t)p->x_off + (uint64_t)p->n * p->I) * 4 > x->bytes || ((uint64_t)p->y_off + (uint64_t)p->n * p->I) * 4 > y->bytes ||
+        ((uint64_t)p->s_off + p->I) * 4 > sg->bytes) return 0;
+    VkPipeline pp = hdm_pipe();
+    if (!pp) return 0;
+    KC.kind = PK_EW;
+    VkcBind bd[3] = {B(x, 0), B(sg, 0), B(y, 1)};
+    return record(pp, bd, 3, p, sizeof *p, p->I / p->B, p->n, 1);
 }
 static void cp2_shutdown(void) {
     if (CP2.pipe_h) vkDestroyPipeline(KC.dev, CP2.pipe_h, NULL);
@@ -2346,9 +2395,6 @@ static int attn_part_rec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, const Vkc
     }
     return ok;
 }
-int vkc_attn_part(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, const VkcAttnW *p, int blk, int anchor, int st_off) {
-    return attn_part_rec(q, kc, vc, o, p, blk, anchor, st_off, 0, 1, 0, 0);
-}
 int vkc_attn_part_chunks(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, const VkcAttnW *p, int blk, int anchor, int st_off,
                          int ch, int nz, int o_z, int st_z) {
     return ch > 0 && attn_part_rec(q, kc, vc, o, p, blk, anchor, st_off, ch, nz, o_z, st_z);
@@ -2460,6 +2506,21 @@ static int ev_nowait(void) {
     if (v < 0) { const char *e = getenv("COLI_VK_TEST_EV_NOWAIT"); v = e && *e == '1'; }
     return v;
 }
+/* the blocks of a pool that hold nothing, given back (a pool keeps one empty block otherwise) */
+static void pool_trim(int kind) {
+    VkcPool *P = &KC.pool[kind];
+    for (int k = P->p.nb - 1; k >= 0; k--) {
+        if (!P->p.b[k].present || P->p.b[k].live) continue;
+        VkcBlock *e = P->p.b[k].user;
+        if (e) { if (e->map) vkUnmapMemory(KC.dev, e->mem); vkFreeMemory(KC.dev, e->mem, NULL); free(e); }
+        vka_pool_drop_block(&P->p, k);
+    }
+}
+static int pool_blocks(int kind) {
+    int n = 0;
+    for (int k = 0; k < KC.pool[kind].p.nb; k++) n += KC.pool[kind].p.b[k].present;
+    return n;
+}
 /* Does a frame that waits for a host-set event really wait? A hybrid step's frame waits for
  * the event the host sets once its experts are done, while that frame runs. The specification
  * now asks for an event set before the frame that waits for it is submitted
@@ -2468,16 +2529,39 @@ static int ev_nowait(void) {
  * Radeon RX 9060 XT on AMD's own driver; an RTX PRO 4000 made to skip the wait answered the
  * same way). The probe, once, before any step: a frame writes 1, waits for the event, writes 2;
  * the host sees the 1, waits 20 ms, and must still find the 1 before it sets the event. A
- * frame that never starts in 2 s counts as a frame that does not wait. 0: the steps run on
- * the timelines instead (vkc_ev_ready 0, COLI_VK_HYBRID_EVENTS=0's frames). */
+ * frame that never starts in 2 s counts as a frame that does not wait. The frame also reads
+ * the host's data the way a step reads the CPU's sum (chain_ew), from two places the host
+ * writes before it sets the event: one the frame read before the wait too, one it did not.
+ * A frame must read the second as the host wrote it, which is what the steps rely on: each
+ * step's sum has a place its frame has not read (vk_dmoe.h, vkc_hyb_slot). The first may come
+ * back as it was (an RTX PRO 4000: the second step of a frame to read one place read the step
+ * before's sum about half the time), said once. 0: the steps run on the timelines instead
+ * (vkc_ev_ready 0, COLI_VK_HYBRID_EVENTS=0's frames). */
+static int ev_probe_run(void);
+/* the probe leaves the host-written pool as it found it: a block it made there, kept empty, was a
+ * block more than the chain had held (a device's budget under COLI_VK_DEVICE_CAP_MB counts it) */
 static int ev_probe(void) {
+    const int up = pool_blocks(VKC_UP);
+    const int ok = ev_probe_run();
+    if (!up) pool_trim(VKC_UP);
+    return ok;
+}
+static int ev_probe_run(void) {
     if (KC.cur >= 0 || KC.lost) return 0;
-    VkcBuf *b = vkc_buf(256, VKC_DOWN);
+    VkcBuf *b = vkc_buf(256, VKC_DOWN), *u = vkc_buf(512, VKC_UP), *o = vkc_buf(768, VKC_DOWN);
     volatile uint32_t *v = b ? (volatile uint32_t *)vkc_ptr(b) : NULL;
-    if (!v) { if (b) vkc_free(b); return 0; }
+    float *uh = u ? (float *)vkc_ptr(u) : NULL, *oh = o ? (float *)vkc_ptr(o) : NULL;
+    if (!v || !uh || !oh) { vkc_free(b); vkc_free(u); vkc_free(o); return 0; }
     v[0] = 0;
-    if (!vkc_begin()) { vkc_free(b); return 0; }
+    for (int k = 0; k < 128; k++) uh[k] = 1.f;
+    for (int k = 0; k < 192; k++) oh[k] = 0.f;
+    if (!vkc_begin()) { vkc_free(b); vkc_free(u); vkc_free(o); return 0; }
     VkcFrame *f = open_frame();
+    VkcEw rd0 = {VKC_EW_ADD, 64, 64, 1, 0, 0, 0, 0, 0, 0, 0, 1.f};          /* o[0..63] = 2 u[0..63], before the wait */
+    VkcEw rd1 = {VKC_EW_ADD, 64, 64, 1, 0, 0, 64, 0, 0, 0, 0, 1.f};         /* after it: the place read before */
+    VkcEw rd2 = {VKC_EW_ADD, 64, 64, 1, 0, 0, 128, 64, 64, 0, 0, 1.f};      /* and the one not read before */
+    if (!vkc_ew(o, u, u, NULL, NULL, &rd0)) { vkc_submit(1); vkc_free(b); vkc_free(u); vkc_free(o); return 0; }
+    barrier_now(f->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);   /* read before the host sees the 1 */
     VkMemoryBarrier toh = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
                            .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
     VkMemoryBarrier fromh = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
@@ -2485,24 +2569,39 @@ static int ev_probe(void) {
     vkCmdFillBuffer(f->cmd, b->buf, b->r.off, 4, 1);
     vkCmdPipelineBarrier(f->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &toh, 0, NULL, 0, NULL);
     if (!ev_nowait()) vkCmdWaitEvents(f->cmd, 1, &g_ev.h[0], VK_PIPELINE_STAGE_HOST_BIT, ALL_STAGES, 1, &fromh, 0, NULL, 0, NULL);
+    const int rd_ok = vkc_ew(o, u, u, NULL, NULL, &rd1) && vkc_ew(o, u, u, NULL, NULL, &rd2);
+    barrier_now(f->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     vkCmdFillBuffer(f->cmd, b->buf, b->r.off, 4, 2);
     const unsigned long long serial = KC.serial;
-    if (!vkc_submit(0)) { vkSetEvent(KC.dev, g_ev.h[0]); vkc_free(b); return 0; }
+    if (!vkc_submit(0)) { vkSetEvent(KC.dev, g_ev.h[0]); vkc_free(b); vkc_free(u); vkc_free(o); return 0; }
     double t0 = vkc_now_ms();   /* spun, once: no sleep that every platform has */
     while (v[0] == 0 && vkc_now_ms() - t0 < 2000.0) {}
     const uint32_t started = v[0];
     for (t0 = vkc_now_ms(); started == 1 && vkc_now_ms() - t0 < 20.0; ) {}
     const uint32_t held = v[0];
+    for (int k = 0; k < 128; k++) uh[k] = 3.f;   /* the host's data, before the event (the steps' order) */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_sfence();
+#endif
     vkSetEvent(KC.dev, g_ev.h[0]);
     const int done = vkc_wait_serial(serial);
     const uint32_t after = v[0];
     vkResetEvent(KC.dev, g_ev.h[0]);
-    vkc_free(b);
-    const int ok = done && started == 1 && held == 1 && after == 2;
-    if (!ok)
+    int fresh = rd_ok, kept = 0;   /* the place not read before as written; the one read before as it was */
+    for (int k = 0; k < 64; k++) { fresh &= oh[128 + k] == 6.f; kept |= oh[64 + k] != 6.f; }
+    vkc_free(b); vkc_free(u); vkc_free(o);
+    const int ok = done && started == 1 && held == 1 && after == 2 && fresh;
+    if (done && started == 1 && held == 1 && after == 2 && !fresh)
+        fprintf(stderr, "[VK] chain: a frame waiting for an event the host sets read the host's data from before it (%s); "
+                "the hybrid steps run on the timelines\n", rd_ok ? "a place it had not read" : "the read not recorded");
+    else if (!ok)
         fprintf(stderr, "[VK] chain: this driver does not hold a frame at an event the host sets while it runs "
                 "(the probe: started %u, after 20 ms %u, at the end %u); the hybrid steps run on the timelines\n",
                 started, held, after);
+    else if (kept && getenv("COLI_VK_HYB_CHECK"))
+        fprintf(stderr, "[VK] chain: a frame reads host memory it read before an event the host sets as it was (each hybrid "
+                "step's CPU sum takes a place its frame has not read)\n");
     return ok;
 }
 /* AMD's own driver (COLI_VK_TEST_AMD_OWN=1 in tests: any driver) */
@@ -2521,8 +2620,9 @@ static int ev_amd_own(VkPhysicalDeviceDriverProperties *dp) {
  * Windows, Qwen3.6 with every expert resident) answered in loops with them, and soundly with
  * COLI_VK_HYBRID_EVENTS=0, where the gate measured the timelines' steps slower than the
  * device's own reads of the host pool and kept those (#2583). The probe checks that a frame
- * waits; a driver whose frame waits and still reads the host's rows as they were before the
- * host wrote them would pass it, and only that card can tell the two apart.
+ * waits, and that it reads the host's data written before the event in a place it had not
+ * read; an RTX PRO 4000 read a place it had read already as it was, which vk_dmoe.h's places
+ * for the CPU's sums now avoid. Whether the Radeon's loops were that is not known.
  * COLI_VK_HYBRID_EVENTS=1 tries the events there, the probe still deciding. */
 static void ev_setup(void) {
     const char *e = getenv("COLI_VK_HYBRID_EVENTS");
@@ -2646,10 +2746,29 @@ static VkPipeline mdec_pipe(void) {
     if ((KC.mod_mdec = load_module(KC.core.spv_path, "chain_mla_dec.spv"))) KC.mdec = make_pipe(KC.mod_mdec, NULL);
     return KC.mdec;
 }
-static int mla_dec(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *b) {
+/* a pipeline of mod with its LAT16 constant on (the caches in float16) */
+static VkPipeline lat16_pipe(VkShaderModule mod) {
+    VkBool32 on = VK_TRUE;
+    VkSpecializationMapEntry me = {0, 0, sizeof on};
+    VkSpecializationInfo si = {1, &me, sizeof on, &on};
+    return mod ? make_pipe(mod, &si) : VK_NULL_HANDLE;
+}
+static VkPipeline mla_pipe(int h) {
+    if (!h) return KC.mpipe[PM_MLA];
+    if (!KC.mla16 && !KC.mla16_tried && KC.mpipe[PM_MLA]) { KC.mla16_tried = 1; KC.mla16 = lat16_pipe(KC.mmod[PM_MLA]); }
+    return KC.mla16;
+}
+static VkPipeline mdec_pipe_h(int h) {
+    if (!mdec_pipe() || !h) return KC.mdec;
+    if (!KC.mdec16 && !KC.mdec16_tried) { KC.mdec16_tried = 1; KC.mdec16 = lat16_pipe(KC.mod_mdec); }
+    return KC.mdec16;
+}
+int vkc_mla_lat16_ready(void) { return vkc_ready() && KC.mla_ok && mla_pipe(1) != VK_NULL_HANDLE && vkc_kvh_ready(); }
+static int mla_dec(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *b, int h) {
     int S = b->S, n = b->pos_base + S - b->kv_start;
     if (b->sel_row > 0 && b->sel_row - 1 > n) n = b->sel_row - 1;   /* a list holds at most its row's room */
-    if (S > 4 || n < VKC_MLA_DEC_MIN || !mdec_pipe()) return 0;
+    VkPipeline dp = S > 4 || n < VKC_MLA_DEC_MIN ? VK_NULL_HANDLE : mdec_pipe_h(h);
+    if (!dp) return 0;
     int L = 64, nb = (n + L - 1) / L;
     while (L < 256 && (int64_t)b->H * nb > 4096) { L *= 2; nb = (n + L - 1) / L; }
     VkcBuf *xs = adec_scratch((size_t)S * b->H * nb * (b->K + 2) * 4);
@@ -2657,21 +2776,27 @@ static int mla_dec(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *
     struct { int mode; VkcMlaCore b; int dmode, L, nb; } pc = {0, *b, 0, L, nb};
     VkcBind bd[8] = {B(qabs, 0), B(qr, 0), B(lat, 0), B(b->R > 0 ? rope : NULL, 0), B(b->sel_row > 0 ? sel : NULL, 0),
                      B(clat, 1), B(NULL, 0), B(xs, 1)};
-    int ok = record(KC.mdec, bd, 8, &pc, sizeof pc, (uint32_t)b->H, (uint32_t)nb, (uint32_t)S);
+    int ok = record(dp, bd, 8, &pc, sizeof pc, (uint32_t)b->H, (uint32_t)nb, (uint32_t)S);
     pc.dmode = 1;
     bd[7].written = 0;
-    ok = ok && record(KC.mdec, bd, 8, &pc, sizeof pc, (uint32_t)b->H, (uint32_t)S, 1);
+    ok = ok && record(dp, bd, 8, &pc, sizeof pc, (uint32_t)b->H, (uint32_t)S, 1);
     KC.st.attn_dec += ok;
     return ok;
 }
 int vkc_mla_core(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *p) {
+    return vkc_mla_core_h(qabs, qr, lat, rope, sel, clat, p, 0);
+}
+int vkc_mla_core_h(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *p, int h) {
     KC.kind = PK_MLA;
     if (!KC.mla_ok || p->S < 1 || p->H < 1 || p->K < 1 || p->K > 1024 || p->R < 0 || p->R > 128 ||
         (p->R > 0 && !rope) || p->pos_base < 0 || p->kv_start < 0 || p->kv_start > p->pos_base) return 0;
+    if (h && ((p->K | p->R | p->lat_off | p->lat_row | p->rope_off | p->rope_row) & 1)) return 0;   /* halves two a word */
+    VkPipeline cp = mla_pipe(h);
+    if (!cp) return 0;
     typedef struct { int mode; VkcMlaCore b; } CorePC;
     CorePC pc = {0, *p};
     if (!sel) pc.b.sel_row = 0;
-    if (mla_dec(qabs, qr, lat, rope, sel, clat, &pc.b)) return 1;   /* a decode's rows: in blocks of positions */
+    if (mla_dec(qabs, qr, lat, rope, sel, clat, &pc.b, h)) return 1;   /* a decode's rows: in blocks of positions */
     VkcBind bd[6] = {B(qabs, 0), B(qr, 0), B(lat, 0), B(p->R > 0 ? rope : NULL, 0), B(pc.b.sel_row > 0 ? sel : NULL, 0),
                      B(clat, 1)};
     /* a long prompt chunk in slices of rows, a submission each (attn_slice_rows) */
@@ -2682,7 +2807,7 @@ int vkc_mla_core(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *se
         x.b.qa_off += r0 * p->qa_row; x.b.qr_off += r0 * p->qr_row; x.b.o_off += r0 * p->o_row;
         if (pc.b.sel_row > 0) x.b.sel_off += r0 * pc.b.sel_row;
         if (r0 && !attn_slice_next()) return 0;
-        ok = record(KC.mpipe[PM_MLA], bd, 6, &x, sizeof x, (uint32_t)p->H, (uint32_t)x.b.S, 1);
+        ok = record(cp, bd, 6, &x, sizeof x, (uint32_t)p->H, (uint32_t)x.b.S, 1);
     }
     return ok;
 }
@@ -3261,7 +3386,7 @@ int vkc_moe(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcBuf *hid, VkcBu
 /* ---- a prompt chunk's routed experts (chain_moe_rows.comp, qmatmul_grp*_bd.comp) ------ */
 /* the ggml types bdstep.glsl decodes */
 static int bd_type(int t) { return t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 16 || t == 17 || t == 18 ||
-                                                    t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42; }
+                                                    t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 40 || t == 42; }
 /* the grouped GEMM's pipeline for pass v (1 gate+up, 0 down) and ggml type t: on the matrix
  * units (coop, qmatmul_grp*_bdc.comp, where the device has cooperative matrices at subgroups
  * of 64 or 32, unless COLI_VK_GRP_COOP=0) or in floats (qmatmul_grp*_bd.comp) */
@@ -3412,7 +3537,8 @@ void vkc_moe_rows_free(VkcMoeRows *r) {
 int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r, VkcBuf *y, const VkcMoe *p) {
     KC.kind = PK_MOE;
     int E = p->E;
-    if (p->S < 1 || p->K < 1 || p->K > VKC_ROUTE_KMAX || E < 1 || E > VKC_ROUTE_EMAX || p->act != 0 || p->D % 64 ||
+    /* act 0 SwiGLU, 1 SiTU-GLU (Inkling-2's; the experts' scales outside their blocks from the table's words 19, 20) */
+    if (p->S < 1 || p->K < 1 || p->K > VKC_ROUTE_KMAX || E < 1 || E > VKC_ROUTE_EMAX || p->act < 0 || p->act > 1 || p->D % 64 ||
         p->I % 64 || p->t_off < 0 || p->x_off || !x || !ids || !w || !table || !y || !r || !vkc_moe_rows_ready(p->gfmt, p->dfmt)) return 0;
     size_t pairs = (size_t)p->S * p->K;
     /* the wider item when the experts' rows fill it, both passes on the matrix units */
@@ -3424,9 +3550,16 @@ int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r
     /* a pass's items at most: every expert's partial tile and the pairs' whole ones */
     size_t imax = ((pairs + tm - 1) / tm + (size_t)E) * (size_t)(nob1 > nob0 ? nob1 : nob0);
     if (imax > 65535 * 16) return 0;
+    /* the items' buffer for the narrower item's count, the most either makes: grown in a frame, the one the frame had
+     * read was freed and that submitted the frame (vkc_free), so the chunk's next ops found none. Flint UD-Q4_K_XL's
+     * 2525-row chunk on an RTX PRO 4000: its first seven layers staged whole took the wider item, the eighth (its host
+     * pool's experts past the staging) the narrower, and the frame failed there (a 2525-token prompt at 66 tok/s) */
+    const size_t nn1 = (size_t)(p->I + 31) / 32, nn0 = (size_t)(p->D + 63) / 64;
+    size_t imx = ((pairs + 31) / 32 + (size_t)E) * (nn1 > nn0 ? nn1 : nn0);
+    if (imx < imax) imx = imax;
     uint64_t ta = coli_vk_block_table_addr(g_kd);
     if (!vkc_reserve(&r->cnt, (size_t)3 * E * 4, VKC_DEV) || !vkc_reserve(&r->amap, pairs * 4, VKC_DEV) ||
-        !vkc_reserve(&r->items, 2 * imax * 16, VKC_DEV) || !vkc_reserve(&r->etab, (size_t)32 * E * 4, VKC_DEV) ||
+        !vkc_reserve(&r->items, 2 * imx * 16, VKC_DEV) || !vkc_reserve(&r->etab, (size_t)32 * E * 4, VKC_DEV) ||
         !vkc_reserve(&r->aux, 32, VKC_DEV) || !vkc_reserve(&r->hid, pairs * p->I * 4, VKC_DEV) ||
         !vkc_reserve(&r->yk, pairs * p->D * 4, VKC_DEV)) return 0;
     struct { int mode, S, K, E, D, I, t_off, imax, i_off, i_row, w_off, w_row, y_off, y_row; uint32_t tab_lo, tab_hi; int tm, bo1, bo0; } pc =
@@ -3516,6 +3649,36 @@ int vkc_mla_qkv(const VkcMla *m, VkcMlaScratch *s, VkcBuf *x, size_t x_off, int 
              vkc_matmul(m->q_b, s->qa, 0, s->q, 0, S);
     } else ok = vkc_matmul(m->q_b, x, x_off, s->q, 0, S);
     ok = ok && vkc_matmul(m->kv_a, x, x_off, s->kv, 0, S);
+    if (c->h) {   /* float16 caches: the rows normalized and rotated in s->kv, then rounded into the cache */
+        if ((m->K | m->R) & 1) return 0;
+        VkcNorm ln = {S, m->K, 1, 0, KR, KR, 0, KR, KR, (int)m->kv_norm, 0, 0, m->eps, 1.f};
+        ok = ok && vkc_norm(s->kv, m->prm, s->kv, &ln);
+        if (ok && m->R > 0) {
+            VkcMlaRow rq = {S * H, H, m->R, m->R, m->rope_style, m->Q, H * QR, QR, m->Q, H * QR, QR, 0, m->R, 0, 0, 0, 0.f};
+            VkcMlaRow rk = {S, 1, m->R, m->R, m->rope_style, m->K, KR, 0, m->K, KR, 0, 0, m->R, 0, 0, 0, 0.f};
+            ok = vkc_mla_rope(s->q, cs, s->q, &rq) && vkc_mla_rope(s->kv, cs, s->kv, &rk);
+        }
+        if (ok && m->kv16) {   /* the host's float16 rows (colibri's KV16): s->kv rounded first, so down gets them */
+            VkcEw rk = {VKC_EW_F16, S * KR, KR, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
+            ok = vkc_ew(s->kv, s->kv, NULL, NULL, NULL, &rk);
+        }
+        VkcRegion *rl = ok ? malloc((size_t)S * 2 * sizeof *rl) : NULL;
+        if (ok && !rl) ok = 0;
+        for (int r = 0; ok && r < S; r++) {
+            rl[r] = (VkcRegion){(size_t)(pos_base + r) * m->K, (size_t)r * KR, (size_t)m->K};
+            rl[S + r] = (VkcRegion){(size_t)(pos_base + r) * m->R, (size_t)r * KR + m->K, (size_t)m->R};
+        }
+        ok = ok && vkc_copy_regions_h(c->lat, s->kv, rl, S) && (m->R == 0 || vkc_copy_regions_h(c->rope, s->kv, rl + S, S));
+        if (ok && down) {   /* the host's rows: the float32 ones, K then R a row as the float32 path copies them */
+            for (int r = 0; r < S; r++) {
+                rl[r] = (VkcRegion){down_off + (size_t)r * m->K, (size_t)r * KR, (size_t)m->K};
+                rl[S + r] = (VkcRegion){down_off + (size_t)S * m->K + (size_t)r * m->R, (size_t)r * KR + m->K, (size_t)m->R};
+            }
+            ok = vkc_copy_regions(down, s->kv, rl, S) && (m->R == 0 || vkc_copy_regions(down, s->kv, rl + S, S));
+        }
+        free(rl);
+        return ok;
+    }
     VkcNorm ln = {S, m->K, 1, 0, KR, KR, pos_base * m->K, m->K, m->K, (int)m->kv_norm, 0, 0, m->eps, 1.f};
     ok = ok && vkc_norm(s->kv, m->prm, c->lat, &ln);
     if (ok && m->R > 0) {
@@ -3550,7 +3713,7 @@ int vkc_mla_attn(const VkcMla *m, VkcMlaScratch *s, int S, int pos_base, int kv_
     }
     VkcMlaCore cp = {S, H, m->K, m->R, pos_base, kv_start, 0, HK, m->K, m->Q, H * QR, QR, 0, m->K, 0, m->R,
                      (int)sel_off, sel ? sel_row : 0, 0, HK, m->K, m->scale};
-    ok = ok && vkc_mla_core(s->qabs, s->q, c->lat, c->rope, sel, s->clat, &cp);
+    ok = ok && vkc_mla_core_h(s->qabs, s->q, c->lat, c->rope, sel, s->clat, &cp, c->h);
     VkcHgemv v = {0, S, H, m->V, m->kv_b ? m->Q + m->V : m->V, m->kv_b ? m->Q : 0, 0, HK, m->K, 0, HV, m->V,
                   (int)gate_off, HV, gate != NULL};
     ok = ok && vkc_mla_hgemv(m->kv_b ? m->kv_b : m->v_abs, s->clat, s->ctx, gate, &v);
@@ -3579,7 +3742,7 @@ int vkc_mla_attn_rows(const VkcMla *m, VkcMlaScratch *s, int S, const int *pos, 
     for (int r = 0; ok && r < S; r++) {
         VkcMlaCore cp = {1, H, m->K, m->R, pos[r], 0, r * HK, HK, m->K, m->Q + r * H * QR, H * QR, QR, 0, m->K, 0, m->R,
                          (int)sel_off + (sel ? r * sel_row : 0), sel ? sel_row : 0, r * HK, HK, m->K, m->scale};
-        ok = vkc_mla_core(s->qabs, s->q, c[r]->lat, c[r]->rope, sel, s->clat, &cp);
+        ok = vkc_mla_core_h(s->qabs, s->q, c[r]->lat, c[r]->rope, sel, s->clat, &cp, c[r]->h);
     }
     VkcHgemv v = {0, S, H, m->V, m->kv_b ? m->Q + m->V : m->V, m->kv_b ? m->Q : 0, 0, HK, m->K, 0, HV, m->V, 0, HV, 0};
     ok = ok && vkc_mla_hgemv(m->kv_b ? m->kv_b : m->v_abs, s->clat, s->ctx, NULL, &v);
@@ -3989,6 +4152,8 @@ int vkc_chunk_auto(void) {
     const char *e = getenv("COLI_VK_CHAIN_ROWS");
     return !(e && *e) || !strcmp(e, "auto");
 }
+static size_t g_places_room;   /* vkc_set_places_room */
+void vkc_set_places_room(size_t bytes) { g_places_room = bytes; }
 int vkc_chunk_rows(const char *engine, size_t row_bytes) {
     const char *e = getenv("COLI_VK_CHAIN_ROWS");
     if (e && *e && strcmp(e, "auto") != 0) {
@@ -4011,6 +4176,13 @@ int vkc_chunk_rows(const char *engine, size_t row_bytes) {
     /* the room the tier's budget left for a chunk's host pool experts (vk_dmoe.h), not
      * for rows: Qwen3.8's chunks took it and every prompt after the first read the pool */
     if (g_kd == 0) free_b -= (double)vkt_stage_room();
+    /* and the places the engine's plan kept out of the tier: DeepSeek V4.1's chunks took the
+     * 450 MiB left for three of them, and three of four conversations handed one place over */
+    if (g_kd == 0) free_b -= (double)g_places_room;
+    /* With places planned, also what the tier's budget has still to take: V4.1's warm start
+     * fills part of it, the rest arrives as the experts pass, and the chunks sized from the
+     * memory free before that left a third place 0.20 GiB where it wanted 0.21 */
+    if (g_kd == 0 && g_places_room) free_b -= (double)vkt_budget_unfilled();
     if (free_b < 0) free_b = 0;
     double fit = row_bytes ? free_b / 2 / (double)row_bytes : cap;
     int rows = fit >= cap ? cap : (int)fit;
@@ -4225,6 +4397,7 @@ void vkc_shutdown(void) {
     kx_shutdown();
     kab_shutdown();
     cp2_shutdown();
+    hdm_shutdown();
     ke_shutdown();
     kf_shutdown();
     kva_shutdown();
@@ -4259,6 +4432,8 @@ void vkc_shutdown(void) {
     if (KC.gemv4xn) vkDestroyPipeline(KC.dev, KC.gemv4xn, NULL);
     if (KC.adec) vkDestroyPipeline(KC.dev, KC.adec, NULL);
     if (KC.mdec) vkDestroyPipeline(KC.dev, KC.mdec, NULL);
+    if (KC.mla16) vkDestroyPipeline(KC.dev, KC.mla16, NULL);
+    if (KC.mdec16) vkDestroyPipeline(KC.dev, KC.mdec16, NULL);
     if (KC.mod_mdec) vkDestroyShaderModule(KC.dev, KC.mod_mdec, NULL);
     if (KC.mod_adec) vkDestroyShaderModule(KC.dev, KC.mod_adec, NULL);
     if (KC.mod_gemv4) vkDestroyShaderModule(KC.dev, KC.mod_gemv4, NULL);

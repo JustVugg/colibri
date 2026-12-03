@@ -1,4 +1,6 @@
 import importlib.util
+import os
+import subprocess
 import types
 import unittest
 from importlib.machinery import SourceFileLoader
@@ -66,8 +68,9 @@ class WebUrlTest(unittest.TestCase):
         self.assertEqual(opened, ["http://127.0.0.1:8913/"])
         argv, kw = started[0]
         self.assertEqual(argv[1:], ["/x/ui/server.py", "--host", "0.0.0.0", "--port", "8913",
-                                    "--backend", "http://127.0.0.1:8123", "--exit-with-stdin"])
-        self.assertIsNotNone(kw.get("stdin"))   # a pipe: the UI ends with this process
+                                    "--backend", "http://127.0.0.1:8123", "--exit-with-parent", str(os.getpid())])
+        # the UI ends with this process by its pid, and its stdin is no pipe (#3140)
+        self.assertEqual(kw.get("stdin"), subprocess.DEVNULL)
 
     def test_named_host_is_kept(self):
         polled, opened, started = self._run("192.168.1.20")
@@ -98,6 +101,33 @@ class WebUrlTest(unittest.TestCase):
         # its own address (the dashboard's, before the chat) sends a browser to the chat
         self._run("127.0.0.1", port=8000)
         self.assertEqual(self.args.chat_port, 8790)
+
+    def test_api_key_is_passed_via_env_not_argv(self):
+        coli = self.coli
+        started = []
+
+        class UI:
+            def __init__(self, argv, **kw):
+                started.append((argv, kw))
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+        args = types.SimpleNamespace(model="/m", host="127.0.0.1", port=8123, ui_port=8913,
+                                     no_browser=True, no_ui=False, api_key="cli-secret-2063")
+        with mock.patch.object(coli, "need_model"), \
+                mock.patch.object(coli, "cmd_serve"), \
+                mock.patch.object(coli, "ui_server", return_value="/x/ui/server.py"), \
+                mock.patch("setup_flow.port_free", return_value=True), \
+                mock.patch("subprocess.Popen", UI), \
+                mock.patch("builtins.print"):
+            coli.cmd_web(args)
+        argv, kw = started[0]
+        self.assertNotIn("cli-secret-2063", " ".join(argv))
+        self.assertEqual(kw["env"]["COLI_API_KEY"], "cli-secret-2063")
 
 
 if __name__ == "__main__":

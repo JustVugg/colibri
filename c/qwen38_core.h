@@ -1279,8 +1279,19 @@ static const gguf_tensor *q38_gg(const char *hf,int *norm) {
     return g?q38_gg_find(g):NULL;
 }
 static int64_t q38_gg_numel(const gguf_tensor *t) { return t->ne[0]*t->ne[1]*t->ne[2]*t->ne[3]; }
+/* Q38_DIRECT=0: an expert's read (64 KiB or more) through the page cache, as before. On, past
+ * it (gguf_read_direct): read once from the disk, a buffered copy of it only takes room the RAM
+ * cache and the host pool need, and under a RAM cap (a cgroup counts the page cache) the kernel
+ * reclaims and refaults it around the engine's threads, as G53_DIRECT measured for GLM-5.3. */
+static int q38_direct(void) {
+    static int on=-1;
+    if(on<0){const char *e=getenv("Q38_DIRECT");on=e&&*e?atoi(e)!=0:1;}
+    return on;
+}
 static void q38_gg_read(const gguf_tensor *t,void *dst,int64_t off,int64_t n) {
-    if(gguf_read(q38_gg_ctx_of(t),t,dst,off,n)){fprintf(stderr,"GGUF %s: read failed\n",t->name);exit(1);}
+    const gguf_ctx *g=q38_gg_ctx_of(t);
+    int r=n>=65536&&q38_direct()?gguf_read_direct(g,t,dst,off,n):gguf_read(g,t,dst,off,n);
+    if(r){fprintf(stderr,"GGUF %s: read failed\n",t->name);exit(1);}
 }
 static void q38_gg_read_f32(const gguf_tensor *t,float *dst) {
     if(gguf_read_f32(q38_gg_ctx_of(t),t,dst)){fprintf(stderr,"GGUF %s: read failed (type %s)\n",t->name,gq_type_name(t->type));exit(1);}
@@ -2689,26 +2700,45 @@ static void q38_gg_expert_tensors(Model *m,int layer,const gguf_tensor *t[3]) {
     }
 }
 
-/* Expert eid's rows of the three tensors into the slot: preads only, safe in parallel. */
-static void q38_gg_read_expert(Model *m,const gguf_tensor *const t[3],int eid,Slot *s) {
+/* Expert eid's rows of tensor k (0 gate, 1 up, 2 down) into the slot: a pread, safe in parallel. */
+static void q38_gg_read_expert_k(Model *m,const gguf_tensor *const t[3],int eid,Slot *s,int k) {
     const Cfg *c=&m->c; const int H=c->hidden,I=c->inter;
     Q38Weight *dst[3]={&s->gate,&s->up,&s->down}; const int os[3]={I,I,H},is[3]={H,H,I};
-    for(int k=0;k<3;k++){
-        int64_t rb=gq_row_bytes(t[k]->type,is[k]),eb=rb*os[k];
-        Q38Weight *w=dst[k]; const int st=q38_gg_held_type(t[k]->type,os[k],is[k]);
-        if(w->kind!=Q38_WEIGHT_GGML||w->gq_type!=st||w->rows!=os[k]||w->cols!=is[k]||!w->owns_data){
-            q38_weight_free(w);
-            w->data=malloc((size_t)(gq_row_bytes(st,is[k])*os[k])); if(!w->data){fprintf(stderr,"OOM GGUF expert\n");exit(1);}
-            w->kind=Q38_WEIGHT_GGML;w->gq_type=st;w->rows=os[k];w->cols=is[k];w->elements=(int64_t)os[k]*is[k];w->owns_data=1;
-        }
-        if(st!=t[k]->type){   /* read beside, interleave into the slot (each loader thread its buffer) */
-            uint8_t *raw=q38_scratch(Q38_SCRATCH_GGUF,eb);
-            q38_gg_read(t[k],raw,(int64_t)eid*eb,eb);
-            gq_r16_pack(st,(uint8_t*)w->data,raw,os[k],is[k]);
-            continue;
-        }
-        q38_gg_read(t[k],w->data,(int64_t)eid*eb,eb);
+    int64_t rb=gq_row_bytes(t[k]->type,is[k]),eb=rb*os[k];
+    Q38Weight *w=dst[k]; const int st=q38_gg_held_type(t[k]->type,os[k],is[k]);
+    if(w->kind!=Q38_WEIGHT_GGML||w->gq_type!=st||w->rows!=os[k]||w->cols!=is[k]||!w->owns_data){
+        q38_weight_free(w);
+        w->data=malloc((size_t)(gq_row_bytes(st,is[k])*os[k])); if(!w->data){fprintf(stderr,"OOM GGUF expert\n");exit(1);}
+        w->kind=Q38_WEIGHT_GGML;w->gq_type=st;w->rows=os[k];w->cols=is[k];w->elements=(int64_t)os[k]*is[k];w->owns_data=1;
     }
+    if(st!=t[k]->type){   /* read beside, interleave into the slot (each loader thread its buffer) */
+        uint8_t *raw=q38_scratch(Q38_SCRATCH_GGUF,eb);
+        q38_gg_read(t[k],raw,(int64_t)eid*eb,eb);
+        gq_r16_pack(st,(uint8_t*)w->data,raw,os[k],is[k]);
+        return;
+    }
+    q38_gg_read(t[k],w->data,(int64_t)eid*eb,eb);
+}
+/* Q38_READ_SPLIT (local, on): a GGUF expert's three tensors read as three jobs, each its own
+ * thread, instead of one after the other in one job. Under a RAM cap a decode step's few misses a
+ * layer (about two) were two jobs of three serial reads of about 0.5 MB (1.2 ms an expert on an
+ * NVMe at queue depth 1), the other threads idle: the three in flight together at the same depth
+ * the disk serves them. The bytes and where they land are the same. 0: one job an expert. */
+static int q38_read_split(void) {
+    static int on=-1;
+    if(on<0){const char *e=getenv("Q38_READ_SPLIT");on=!(e&&*e=='0');}
+    return on;
+}
+/* Expert eid's rows of the three tensors into the slot: preads only, safe in parallel. */
+static void q38_gg_read_expert(Model *m,const gguf_tensor *const t[3],int eid,Slot *s) {
+#ifdef _OPENMP
+    if(q38_read_split()&&!omp_in_parallel()){   /* the default team (#2592: no team of another size) */
+        #pragma omp parallel for schedule(static)
+        for(int k=0;k<3;k++)q38_gg_read_expert_k(m,t,eid,s,k);
+        return;
+    }
+#endif
+    for(int k=0;k<3;k++)q38_gg_read_expert_k(m,t,eid,s,k);
 }
 
 static void q38_gg_load_expert(Model *m,int layer,int eid,Slot *s) {
@@ -2948,12 +2978,17 @@ static int q38_expert_get_batch(Model *m,int layer,const int *experts,int count,
         double started=now_s();
         /* the default team, whatever the jobs: one as large as the jobs changed size from
          * batch to batch, and libgomp ended and started threads at each change (#2592) */
-        #pragma omp parallel for schedule(static) if(job_count>1)
-        for(int job=0;job<job_count;job++){
-            if(gg)q38_gg_read_expert(m,ggt,jobs[job].expert,jobs[job].slot);
-            else if(x4)q38_load_int4_record(m,layer,jobs[job].expert,jobs[job].slot);
-            else q38_load_native_fp8_ranges(m,layer,jobs[job].expert,jobs[job].slot,
-                                            jobs[job].weight);
+        if(gg&&q38_read_split()){   /* Q38_READ_SPLIT: a job a tensor */
+            #pragma omp parallel for schedule(static)
+            for(int jk=0;jk<3*job_count;jk++)q38_gg_read_expert_k(m,ggt,jobs[jk/3].expert,jobs[jk/3].slot,jk%3);
+        } else {
+            #pragma omp parallel for schedule(static) if(job_count>1)
+            for(int job=0;job<job_count;job++){
+                if(gg)q38_gg_read_expert(m,ggt,jobs[job].expert,jobs[job].slot);
+                else if(x4)q38_load_int4_record(m,layer,jobs[job].expert,jobs[job].slot);
+                else q38_load_native_fp8_ranges(m,layer,jobs[job].expert,jobs[job].slot,
+                                                jobs[job].weight);
+            }
         }
         q38_tm_add(m,Q38_TM_EXPERT_READ,started);
         m->expert_weight_reads+=(uint64_t)job_count*(gg?3:x4?1:2);
@@ -4285,12 +4320,15 @@ static int q38cc_env_on(void);
 /* the chain's own device memory (COLI_CUDA_CHAIN=1), offered as a component of its own before
  * the tier sizes the experts' budget: the chain allocates it after q38_tier_start, and the
  * experts would take that room first; 0: no chain */
+static size_t q38cc_places_reserve(size_t room,int experts);   /* qwen38_cuda_chain.h */
+static void q38cc_places_plan_at_tier(Model *m);
 static int q38_tier_offer_chain(Model *m) {
     if(!q38cc_env_on())return 0;
     size_t rb=q38cc_reserve_bytes(m);
     qt_trunk_offer("chain",0,rb);
     fprintf(stderr,"[qtier] qwen38: %.2f GiB kept for the CUDA chain (its mirrors at %d positions, its scratch and own matrices)\n",
             rb/1073741824.0,m->kv_cap>0?m->kv_cap:m->max_t>0?m->max_t:qwen38_max_ctx());
+    q38cc_places_plan_at_tier(m);   /* KV_SLOTS > 1: the places past the chain's own, out of the experts' budget */
     return 1;
 }
 #endif
@@ -4712,6 +4750,10 @@ enum { Q38_ROWS_NONE = 0, Q38_ROWS_F32 = 1, Q38_ROWS_X2 = 2, Q38_ROWS_GQ = 3 };
  * expert, a few rows each: a 32-row chunk of ISTA's Qwen3.8 spent a third of its threads'
  * time waiting at their barriers. Here a layer is two regions for all its experts. */
 #define Q38_GROUPED_ROWS 256
+/* a hybrid layer's host share of a prompt chunk on the CUDA chain (idx_in: the device routed it,
+ * dev_in: the assignments the card computes): the misses grouped by expert over the whole chunk,
+ * each read once a chunk (in waves of the RAM cache), not once a group of Q38_GROUPED_ROWS */
+#define Q38_HOSTED_ROWS 8192
 /* how a routed expert's matrix takes its input here: f32 (int4-g64), int8 per 32
  * (int2-g32, int2-g16, int3-g16), a GGUF block type's integer form (gq_act), or not
  * at all (GQ_EXACT=1's float path among them) */
@@ -4852,7 +4894,7 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
     static int on=-1;
     if(on<0){const char *e=getenv("Q38_MOE_GROUPED");on=!(e&&e[0]=='0');}
     Cfg *c=&m->c;const int H=c->hidden,E=c->experts,K=c->topk,I=c->inter,SI=c->shared_inter;
-    if(!on||S<1||S>Q38_GROUPED_ROWS||!(q38_layer_int4(m,layer)||g_q38_gguf||q38_layer_fp8_rows(m,layer))||H%32||I%32)return 0;
+    if(!on||S<1||S>(idx_in?Q38_HOSTED_ROWS:Q38_GROUPED_ROWS)||!(q38_layer_int4(m,layer)||g_q38_gguf||q38_layer_fp8_rows(m,layer))||H%32||I%32)return 0;
     /* the device tiers take experts per row; the statistics hooks keep the loop's order. The
      * CUDA tier: a decode row's residents go to the device (qt_issue) and the rest are
      * grouped here, as without it; more rows keep the loop. */
@@ -5476,6 +5518,13 @@ static void q38_moe(Model *m,Layer *l,int layer,const float *x,int S,float *out)
     q38_moe_ex(m,l,layer,x,S,out,NULL,0);
 }
 enum { Q38_MTP_WHOLE_NORM='a', Q38_MTP_STREAM_NORM='b' };   /* the MTP head's wiring (q38_mtp_input) */
+/* qwen38.c's serve_mux (KV_SLOTS > 1): its conversations, the one the Model holds, and the slots whose requests run
+ * now; the chains' places read them (q38c_conv_*, q38cc_conv_*) */
+static int g_q38_mux_slots;
+static Q38Seq *g_q38_mux_seq;
+static int g_q38_mux_cur;
+static unsigned char *g_q38_mux_busy;
+static void q38_seq_swap(Model *m,Q38Seq *q);   /* below: a lost device rebuilds a parked conversation */
 #ifdef COLI_VULKAN
 static void q38_embed_row(Model *m,int id,int abs_pos,float *out);   /* below; the chain's MTP head embeds its tokens too */
 #include "qwen38_chain.h"  /* COLI_VK_CHAIN: every layer's dense chain on the device */

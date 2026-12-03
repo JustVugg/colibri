@@ -49,6 +49,7 @@
 #include "ggml_quants.h"
 
 #define VKC_DMOE_ROWS 8
+#define VKC_HYB_SLOTS 16   /* the places of a decode step's CPU sum, in turn (a frame holds a few layers' steps) */
 
 /* Hybrid steps (COLI_VK_HYBRID, on where the device has timeline semaphores): in a step of
  * up to VKC_DMOE_ROWS rows, the experts of the tier's host pool (system RAM the device
@@ -69,7 +70,19 @@
  * beside the engine's spinning team (OMP_WAIT_POLICY=ACTIVE) it lost its cores — 789 us a
  * step with 12 threads, 328 with 2, the same pairs alone 50 (a Threadripper 3945WX, Qwen3.6
  * int4, 1.4 pairs a step) — and the handoff (a condition variable, the driver's semaphore
- * wake) came on top. A prompt chunk keeps the full table. */
+ * wake) came on top. A prompt chunk keeps the full table.
+ *
+ * The CPU's sums (cy) are written by the host after the frame that reads them went off, and
+ * a device may keep host memory a frame has read in its caches until the next submission:
+ * the frame then reads what was there before, the wait for the host's event and its barrier
+ * notwithstanding. On an RTX PRO 4000 (NVIDIA's driver), with every step's sum in one place,
+ * a step in a frame the chain had sent off already read the step before's about half the time
+ * (Flint UD-Q4_K_XL, the hybrid gate off: 5115 of 18547 rows with CPU pairs, now and then a
+ * broken answer); a frame that went off with the host's flush, its first read, never did.
+ * So each step's sum has a place no frame read before it (vkc_hyb_slot: VKC_HYB_SLOTS
+ * places of VKC_DMOE_ROWS rows in turn, a prompt chunk's after them), and a place read
+ * already in the frame being recorded sends that frame off first; COLI_VK_HYB_CHECK=1
+ * checks every decode step's sum against the full table's (vkc_dmoe_check). */
 #include "vk_hyb_gate.h"
 struct VkcDmoe_;
 typedef struct {
@@ -77,6 +90,7 @@ typedef struct {
     int act; float limit;
     int flags;                         /* the step inside its frame (flags), or frames A/B/C (timelines) */
     unsigned long long serial;         /* flags: the frame the step is in (the host submits it before it waits) */
+    size_t cy_off;                     /* where in cy its sum goes (floats; vkc_hyb_slot) */
 } VkcHybJob;
 typedef struct {
     VkcHybJob job[2]; int nq, err;     /* the steps kept, oldest first: one, or two while the next step is recorded */
@@ -154,7 +168,30 @@ typedef struct VkcDmoe_ {
      * down's), NULL none: written into each entry's words 19 and 20 as it is read (Inkling-2's
      * NVFP4 layers from a GGUF: each expert's global scale; chain_moe.comp applies them) */
     const float *escale;
+    /* the CPU's sums' places (vkc_hyb_slot): the next decode slot, the frame that read each last
+     * (the decode's VKC_HYB_SLOTS, then the prompt chunk's) */
+    int cy_next; unsigned long long cy_read[VKC_HYB_SLOTS + 1];
+    /* COLI_VK_HYB_CHECK=1: each decode step on events also runs the full table into ck_r, its sum
+     * into ck_y and the CPU's as the device read it into ck_c (the host's in ck_h); compared once
+     * the frame is done (vkc_dmoe_ids) */
+    VkcBuf *ck_r, *ck_y, *ck_c; float *ck_h; int *ck_n;
+    unsigned long long ck_rows, ck_off, ck_read; double ck_max;
 } VkcDmoe;
+static int vkc_hyb_check(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_HYB_CHECK"); on = e && *e == '1'; }
+    return on;
+}
+/* The place in cy of a hybrid step's CPU sum, in the frame being recorded (before the step's ops):
+ * a decode step's the next of the slots, a prompt chunk's (big) its own after them. A place this
+ * frame read already sends the frame off first (the comment above); (size_t)-1 when that fails. */
+static size_t vkc_hyb_slot(VkcDmoe *d, int big) {
+    const int k = big ? VKC_HYB_SLOTS : d->cy_next;
+    if (!big) d->cy_next = (d->cy_next + 1) % VKC_HYB_SLOTS;
+    if (d->cy_read[k] == vkc_serial() + 1 && !(vkc_submit(0) && vkc_begin())) return (size_t)-1;
+    d->cy_read[k] = vkc_serial() + 1;   /* the frame being recorded */
+    return (size_t)k * VKC_DMOE_ROWS * d->D;
+}
 /* entry j (layer i of the table, expert e)'s scale words from d->escale (0 = none: scale 1) */
 static void vkc_dmoe_scale_entry(const VkcDmoe *d, int i, int e, uint32_t *ent) {
     if (!d->escale || !ent[18]) return;
@@ -197,7 +234,7 @@ static void vkc_hyb_compute(VkcDmoe *d, const VkcHybJob *j) {
     /* the sum goes to the device's buffer (written by the host, read by the device: memory the
      * CPU does not cache, on a discrete card often its BAR) in one copy at the end; reading
      * it back as the sum grew cost about 70 us a step of Flint's three pairs */
-    float *y = (float *)vkc_ptr(d->cy);
+    float *y = (float *)vkc_ptr(d->cy) + j->cy_off;
     VkcHyb *w = &g_vkc_hyb;
     int ps_d[VKC_DMOE_ROWS * VKC_ROUTE_KMAX], pk_d[VKC_DMOE_ROWS * VKC_ROUTE_KMAX], np = 0, *ps = ps_d, *pk = pk_d;
     if (n * K > VKC_DMOE_ROWS * VKC_ROUTE_KMAX) {   /* a prompt chunk's */
@@ -220,7 +257,11 @@ static void vkc_hyb_compute(VkcDmoe *d, const VkcHybJob *j) {
         if (!w->ycap) { w->err = 1; return; }
     }
     memset(w->ys, 0, (size_t)n * D * sizeof(float));
-    if (!np) { memcpy(y, w->ys, (size_t)n * D * sizeof(float)); return; }
+    if (!np) {
+        memcpy(y, w->ys, (size_t)n * D * sizeof(float));
+        if (d->ck_h && n <= VKC_DMOE_ROWS) memset(d->ck_h + (size_t)j->i * VKC_DMOE_ROWS * D, 0, (size_t)n * D * sizeof(float));
+        return;
+    }
     w->pairs += (unsigned long long)np;
     if (n > VKC_DMOE_ROWS) w->big_pairs += (unsigned long long)np;
     if (w->cap < np) {
@@ -240,6 +281,7 @@ static void vkc_hyb_compute(VkcDmoe *d, const VkcHybJob *j) {
         for (int c = 0; c < D; c++) ys[c] += wv * o[c];
     }
     memcpy(y, w->ys, (size_t)n * D * sizeof(float));
+    if (d->ck_h && n <= VKC_DMOE_ROWS) memcpy(d->ck_h + (size_t)j->i * VKC_DMOE_ROWS * D, w->ys, (size_t)n * D * sizeof(float));
 }
 /* the hybrid steps inside their frame, on events (vkc_ev_signal / vkc_ev_wait: the device
  * sets one once the route and the rows are down, waits for the host's after its experts),
@@ -430,6 +472,15 @@ static int vkc_stage_sizes(uint32_t fmt, uint32_t rw, uint32_t gs, int rows, int
     return fmt >= 100 && fmt < 164;
 }
 static size_t vkc_stage_up(size_t b) { return (b + 255) & ~(size_t)255; }
+/* Whether the device has `bytes` free with 64 MiB beyond them, as its budget says (1 when it
+ * says nothing): stg is not taken from the device's last memory (the driver moves the rest
+ * out then, and FreeBSD's NVIDIA driver crashed in the allocation, #2975). *free_b: what is free. */
+static int vkc_stage_fits(size_t bytes, double *free_b) {
+    double used = 0, bud = 0;
+    if (!coli_vk_mem_budget(&used, &bud)) return 1;
+    *free_b = (bud - used) * 1e9;
+    return *free_b >= (double)bytes + 67108864.0;
+}
 static int vkc_dmoe_stage_read(VkcDmoe *d) {
     int L = d->L, E = d->E, D = d->D, I = d->I;
     const size_t ent = COLI_VK_XB_ENTRY;
@@ -462,15 +513,15 @@ static int vkc_dmoe_stage_read(VkcDmoe *d) {
     if (!need) return 0;
     if (need > d->stg_cap) {
         vkc_free(d->stg); d->stg = NULL; d->stg_cap = 0;
-        /* not into the device's last memory (the driver moves the rest out then) */
-        double used = 0, bud = 0;
-        if (coli_vk_mem_budget(&used, &bud) && (bud - used) * 1e9 < (double)need + 67108864.0) {
+        double free_b = 0;
+        if (!vkc_stage_fits(need, &free_b)) {
             if (!d->stg_said) fprintf(stderr, "[VK] chain: %.0f MiB free on the device, short of the host pool experts' staging "
-                                              "(%.0f MiB); a prompt chunk reads them over PCIe\n", (bud - used) * 1e9 / 1048576.0, need / 1048576.0);
+                                              "(%.0f MiB); a prompt chunk reads them over PCIe\n", free_b / 1048576.0, need / 1048576.0);
             d->stg_said = 1;
             return 0;
         }
-        if (room > need) need = room;   /* the whole room: between chunks it holds the hottest (vkc_dmoe_keep) */
+        /* the whole room when the device has it: between chunks it holds the hottest (vkc_dmoe_keep) */
+        if (room > need && vkc_stage_fits(room, &free_b)) need = room;
         if (!(d->stg = vkc_buf_addr(need, &d->stg_addr))) {
             fprintf(stderr, "[VK] chain: no VRAM to stage the host pool's experts in (%.0f MiB); a prompt chunk reads them over PCIe\n",
                     need / 1048576.0);
@@ -561,6 +612,8 @@ static void vkc_dmoe_keep(VkcDmoe *d) {
     if (d->stg_off || !vkc_stage_wanted() || !room || D < 1 || I < 1) return;
     if (!d->hostm && !(d->hostm = malloc((size_t)L * E))) return;
     if (!d->stg) {   /* stg before any prompt chunk: the room's size, as a chunk would make it */
+        double free_b = 0;
+        if (!vkc_stage_fits(room, &free_b)) return;   /* not now: the next read of the table asks again */
         if (!(d->stg = vkc_buf_addr(room, &d->stg_addr))) { d->stg_off = 1; return; }
         d->stg_cap = room;
         if (room > d->stg_peak) d->stg_peak = room;
@@ -650,7 +703,8 @@ static int vkc_dmoe_prepare(VkcDmoe *d, int lo, int L, int E, int K, int D, int 
     if (!d->tab && !d->hybrid && vkc_hybrid_wanted()) {
         d->hybrid = 1; vkc_hyb_gate_init(&d->gate, vkc_dmoe_hyb_gated());
         if (!vkc_hyb_start() || !(d->tabhyb = vkc_buf((size_t)L * E * COLI_VK_XB_ENTRY * sizeof(uint32_t), VKC_DEV)) ||
-            !vkc_reserve(&d->hxx, r * (size_t)D * sizeof(float), VKC_DOWN) || !vkc_reserve(&d->cy, r * (size_t)D * sizeof(float), VKC_UP))
+            !vkc_reserve(&d->hxx, r * (size_t)D * sizeof(float), VKC_DOWN) ||
+            !vkc_reserve(&d->cy, (size_t)VKC_HYB_SLOTS * r * D * sizeof(float), VKC_UP))
             d->hybrid = 0;
         else { d->read = 0; if (!vkc_dmoe_read(d)) return 0; }
         d->ev = d->hybrid && vkc_dmoe_flags();
@@ -662,6 +716,16 @@ static int vkc_dmoe_prepare(VkcDmoe *d, int lo, int L, int E, int K, int D, int 
         return 0;
     }
     d->cap = (int)rc;
+    if (d->hybrid && d->ev && vkc_hyb_check() && !d->ck_r) {
+        const size_t nf = (size_t)L * VKC_DMOE_ROWS * D;
+        d->ck_r = vkc_buf(nf * sizeof(float), VKC_DOWN); d->ck_y = vkc_buf(nf * sizeof(float), VKC_DOWN);
+        d->ck_c = vkc_buf(nf * sizeof(float), VKC_DOWN);
+        d->ck_h = calloc(nf, sizeof(float)); d->ck_n = calloc((size_t)L, sizeof(int));
+        if (!d->ck_r || !d->ck_y || !d->ck_c || !d->ck_h || !d->ck_n) {
+            vkc_free(d->ck_r); vkc_free(d->ck_y); vkc_free(d->ck_c); free(d->ck_h); free(d->ck_n);
+            d->ck_r = d->ck_y = d->ck_c = NULL; d->ck_h = NULL; d->ck_n = NULL;
+        }
+    }
     return 1;
 }
 /* A prompt chunk's hybrid steps for `rows` rows: the input rows and the CPU's sum sized for them;
@@ -671,7 +735,7 @@ static int vkc_dmoe_pc_ready(VkcDmoe *d, int rows) {
     if (d->pc_cap >= rows) return 1;
     vkc_hyb_drain();   /* the worker reads the buffers it had */
     d->pc_cap = vkc_reserve(&d->hxx, (size_t)rows * d->D * sizeof(float), VKC_DOWN) &&
-                vkc_reserve(&d->cy, (size_t)rows * d->D * sizeof(float), VKC_UP) ? rows : 0;
+                vkc_reserve(&d->cy, ((size_t)VKC_HYB_SLOTS * VKC_DMOE_ROWS + rows) * d->D * sizeof(float), VKC_UP) ? rows : 0;
     return d->pc_cap > 0;
 }
 /* The measures, once, after a prompt chunk's tables were read (the staging's regions there):
@@ -795,12 +859,14 @@ static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias
         /* a prompt chunk's hybrid step: the grouped GEMMs over the device's experts (the hybrid
          * table, every entry in VRAM: the matrix units'), the CPU the host pool's pairs, as a
          * decode step's in the frame on events */
+        const size_t off = vkc_hyb_slot(d, 1);
+        if (off == (size_t)-1) return 0;
         uint64_t g = ++g_vkc_hyb_seq;
-        VkcEw add = {VKC_EW_ADD, n * d->D, d->D, 1, 0, 0, 0, 0, 0, 0, 0, 1.f};
+        VkcEw add = {VKC_EW_ADD, n * d->D, d->D, 1, 0, 0, 0, 0, (int)off, 0, 0, 1.f};
         m.E = d->E; m.floats = 0;
         if (!vkc_route(lg, bias, d->rid, d->rwt, &r) || !vkc_copy(d->hxx, 0, x, 0, (size_t)n * d->D) || !vkc_hyb_start() ||
             !vkc_ev_signal(g)) return 0;
-        VkcHybJob j = {d, i, n, g, m.act, m.limit, 1, vkc_serial() + 1};
+        VkcHybJob j = {d, i, n, g, m.act, m.limit, 1, vkc_serial() + 1, off};
         vkc_hyb_post(&j);
         if (!vkc_moe_rows(x, d->rid, d->rwt, d->tabhyb, &d->rows, d->y, &m) || !vkc_ev_wait(g) ||
             !vkc_ew(d->y, d->y, d->cy, NULL, NULL, &add)) return 0;
@@ -830,24 +896,33 @@ static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias
     if (d->hybrid && d->gate.use && d->hx_n && d->hx_n[i] > 0 && m.act == 0) {
         /* frame A: the route and the input rows down, then the device's timeline; frame B:
          * the device's experts; frame C, after the host's: the CPU's sum added */
+        const size_t off = d->ev ? vkc_hyb_slot(d, 0) : 0;   /* frames A/B/C: frame C reads the sum alone */
+        if (off == (size_t)-1) return 0;
         uint64_t g = ++g_vkc_hyb_seq;
-        VkcEw add = {VKC_EW_ADD, n * d->D, d->D, 1, 0, 0, 0, 0, 0, 0, 0, 1.f};
+        VkcEw add = {VKC_EW_ADD, n * d->D, d->D, 1, 0, 0, 0, 0, (int)off, 0, 0, 1.f};
         if (!vkc_route(lg, bias, d->rid, d->rwt, &r) || !vkc_copy(d->hxx, 0, x, 0, (size_t)n * d->D)) return 0;
         if (!vkc_hyb_start()) return 0;
         if (d->ev) {
             /* in the frame: the device's event, its experts, the wait for the host's event, the sum */
             if (!vkc_ev_signal(g)) return 0;
-            VkcHybJob j = {d, i, n, g, m.act, m.limit, 1, vkc_serial() + 1};
+            VkcHybJob j = {d, i, n, g, m.act, m.limit, 1, vkc_serial() + 1, off};
             vkc_hyb_post(&j);
             if (!vkc_moe(x, d->rid, d->rwt, d->tabhyb, d->hid, d->y, &m) || !vkc_ev_wait(g) ||
                 !vkc_ew(d->y, d->y, d->cy, NULL, NULL, &add)) return 0;
+            if (d->ck_r) {   /* COLI_VK_HYB_CHECK: the sum, the CPU's as read, the full table's */
+                const size_t co = (size_t)i * VKC_DMOE_ROWS * d->D;
+                VkcMoe mf = m; mf.y_off = (int)co;
+                if (!vkc_copy(d->ck_c, co, d->cy, off, (size_t)n * d->D) || !vkc_copy(d->ck_y, co, d->y, 0, (size_t)n * d->D) ||
+                    !vkc_moe(x, d->rid, d->rwt, d->tab, d->hid, d->ck_r, &mf)) return 0;
+                d->ck_n[i] = n;
+            }
             d->steps++; d->hyb_steps++;
             /* the layer before's step now: the frame with both steps goes off, the device has it
              * while the host computes the earlier pairs and then records the next layer */
             while (g_vkc_hyb.nq > 1 && !g_vkc_hyb_in) vkc_hyb_flush_oldest();
             return 1;
         }
-        VkcHybJob j = {d, i, n, g, m.act, m.limit, 0, 0};
+        VkcHybJob j = {d, i, n, g, m.act, m.limit, 0, 0, 0};
         if (!vkc_hybrid_submit(g)) return 0;
         vkc_hyb_post(&j);   /* frame A is on its way: g will come */
         if (!vkc_begin() || !vkc_moe(x, d->rid, d->rwt, d->tabhyb, d->hid, d->y, &m) || !vkc_submit(0)) return 0;
@@ -860,8 +935,35 @@ static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias
     d->steps++;
     return 1;
 }
+/* COLI_VK_HYB_CHECK: layer i's checked step, its frame done: each row's sum against the full
+ * table's (the CPU's int8 activations move it by about a thousandth), the CPU's sum as the
+ * device read it against the host's */
+static void vkc_dmoe_check(VkcDmoe *d, int i) {
+    const int n = d->ck_n[i], D = d->D;
+    const size_t co = (size_t)i * VKC_DMOE_ROWS * D;
+    const float *r = (const float *)vkc_ptr(d->ck_r) + co, *y = (const float *)vkc_ptr(d->ck_y) + co,
+                *c = (const float *)vkc_ptr(d->ck_c) + co, *h = d->ck_h + co;
+    d->ck_n[i] = 0;
+    for (int s = 0; s < n; s++) {
+        double rr = 0, ee = 0, cr = 0;
+        for (int k = 0; k < D; k++) {
+            const size_t q = (size_t)s * D + k;
+            rr += (double)r[q] * r[q]; ee += (double)(y[q] - r[q]) * (y[q] - r[q]); cr += (double)(c[q] - h[q]) * (c[q] - h[q]);
+        }
+        const double rel = sqrt(ee) / (sqrt(rr) + 1e-30);
+        d->ck_rows++;
+        if (rel > d->ck_max || !isfinite(rel)) d->ck_max = isfinite(rel) ? rel : 1e30;
+        if (cr > 0) d->ck_read++;
+        if (rel > 0.05 || !isfinite(rel) || cr > 0) {
+            if (d->ck_off++ < 20)
+                fprintf(stderr, "[VK] hybrid check: layer %d row %d off by %.4f of the full table's sum, the CPU's sum read %s\n",
+                        d->lo + i, s, rel, cr > 0 ? "other than the host wrote it" : "as written");
+        }
+    }
+}
 /* Layer `layer`'s ids (n rows of K, rank order, -1 for an empty slot) once its frame is done. */
 static const int *vkc_dmoe_ids(const VkcDmoe *d, int layer) {
+    if (d->ck_n && layer >= d->lo && layer < d->lo + d->L && d->ck_n[layer - d->lo]) vkc_dmoe_check((VkcDmoe *)d, layer - d->lo);
     return (const int *)vkc_ptr(d->rid) + (size_t)(layer - d->lo) * d->cap * d->K;
 }
 static void vkc_dmoe_free(VkcDmoe *d) {
@@ -873,6 +975,7 @@ static void vkc_dmoe_free(VkcDmoe *d) {
     free(d->on); free(d->tabh); free(d->rows_off); free(d->tabhh); free(d->hx); free(d->hx_n);
     free(d->tabsh); free(d->frh); free(d->fro); free(d->frn); free(d->frmax); free(d->full); free(d->hostm);
     free(d->chg); free(d->wr);
+    vkc_free(d->ck_r); vkc_free(d->ck_y); vkc_free(d->ck_c); free(d->ck_h); free(d->ck_n);
     memset(d, 0, sizeof *d);
 }
 /* the gate on the hybrid steps (vk_hyb_gate.h; COLI_VK_HYBRID_GATE=0: always on) */
@@ -904,6 +1007,10 @@ static void vkc_dmoe_hyb_report(const char *engine, const VkcDmoe *d) {
     if (d->patches)
         fprintf(stderr, "[VK] %s chain: the experts' table read whole %llu times, patched %llu times (%llu entries the tier changed)\n",
                 engine, d->reads, d->patches, d->patched);
+    if (d->ck_rows)
+        fprintf(stderr, "[VK] %s chain: the hybrid check (COLI_VK_HYB_CHECK=1): %llu rows against the full table, %llu off by more "
+                        "than 5%% (the worst %.4f), %llu read the CPU's sum other than the host wrote it\n",
+                engine, d->ck_rows, d->ck_off, d->ck_max, d->ck_read);
     if (!d->hyb_steps && !d->gate.probes) return;
     if (d->hyb_steps) {
         fprintf(stderr, "[VK] %s chain: %llu hybrid layer steps (%s), %llu host pool pairs on the CPU in %.1f ms (%.1f us a step), "

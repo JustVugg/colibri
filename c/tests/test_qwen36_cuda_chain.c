@@ -868,15 +868,15 @@ static void mirror_growth_cases(int half) {
     size_t baseline = fake_chain_dev_bytes, es = half ? 2 : 4;
     fake_chain_table.size = sizeof fake_chain_table; fake_chain_table.kvh = mirror_halves;
     fake_chain_table.buf = mirror_marked_buf; g_q36_kv16 = half;
-    int ok = q36cc_kves() == es && q36cc_mirror(&ch, &m) && ch.cap == 3072;
+    int ok = q36cc_kves() == es && q36cc_mirror(&ch, &m, 0) && ch.cap == 3072;
     if (!ok) goto done;
     {
         CcBuf *first = keys[0], *last = values[layers - 1];
         int frames = fake_chain_frames;
         size_t held = fake_chain_dev_bytes;
-        ok = q36cc_mirror(&ch, &m);
+        ok = q36cc_mirror(&ch, &m, 0);
         m.max_t = m.kv_cap = 2000;
-        ok &= q36cc_mirror(&ch, &m) && ch.host_cap == 2000 && ch.cap == 3072 &&
+        ok &= q36cc_mirror(&ch, &m, 0) && ch.host_cap == 2000 && ch.cap == 3072 &&
               keys[0] == first && values[layers - 1] == last && fake_chain_frames == frames && fake_chain_dev_bytes == held;
         for (int i = 0; i < layers; i++) {
             valid[i] = keep;
@@ -891,7 +891,7 @@ static void mirror_growth_cases(int half) {
         size_t old_pair = 2 * heads * 3072 * width * es, new_pair = 2 * heads * ceiling * width * es;
         /* The second layer fits only after the first copy is submitted and its old pair is freed. */
         fake_chain_dev_cap = held + 2 * new_pair - old_pair;
-        ok &= q36cc_mirror(&ch, &m) && ch.cap == ceiling && fake_chain_frames == frames + 2;
+        ok &= q36cc_mirror(&ch, &m, 0) && ch.cap == ceiling && fake_chain_frames == frames + 2;
         fake_chain_dev_cap = 0;
         if (!ok) goto done;
         for (int i = 0; i < layers; i++) {
@@ -905,7 +905,7 @@ static void mirror_growth_cases(int half) {
             }
         }
         ch.device_profile = 0;
-        ok &= q36cc_mirror(&ch, &m) && ch.cap == 3500 && rows[0] == 3500 && rows[1] == 3500 &&
+        ok &= q36cc_mirror(&ch, &m, 0) && ch.cap == 3500 && rows[0] == 3500 && rows[1] == 3500 &&
               rows[2] == m.kv_ring && !valid[0] && !valid[1] && !valid[2];
     }
 done:
@@ -933,13 +933,13 @@ static void mirror_plan_case(void) {
     fake_chain_table.size = sizeof fake_chain_table; fake_chain_table.kvh = mirror_halves;
     fake_chain_table.buf = mirror_marked_buf;
     const int top = qwen36_max_ctx();
-    int ok = top > 2048 && q36cc_mirror(&ch, &m) && ch.cap == top && rows[0] == top && rows[2] == top;
+    int ok = top > 2048 && q36cc_mirror(&ch, &m, 0) && ch.cap == top && rows[0] == top && rows[2] == top;
     if (ok) {
         CcBuf *first = keys[0], *last = values[layers - 1];
         int frames = fake_chain_frames;
         size_t held = fake_chain_dev_bytes;
         m.max_t = m.kv_cap = 2000;
-        ok = q36cc_mirror(&ch, &m) && ch.cap == top && keys[0] == first && values[layers - 1] == last &&
+        ok = q36cc_mirror(&ch, &m, 0) && ch.cap == top && keys[0] == first && values[layers - 1] == last &&
              fake_chain_frames == frames && fake_chain_dev_bytes == held;
     }
     for (int i = 0; i < layers; i++) { cc_free(keys[i]); cc_free(values[i]); }
@@ -1617,7 +1617,7 @@ int main(int argc, char **argv) {
         mr.max_t = mw.max_t = 4096;
         ensure_kv(&mr); ensure_kv(&mw);
         int f0 = fake_chain_frames;
-        ck(q36cc_mirror(cw, &mw) && cw->cap >= 4096 && cw->kv_valid[1] == 4 && fake_chain_frames - f0 == 1,
+        ck(q36cc_mirror(cw, &mw, 0) && cw->cap >= 4096 && cw->kv_valid[1] == 4 && fake_chain_frames - f0 == 1,
            "q36cc_mirror grows in VRAM in a single batched frame and preserves kv_valid[1] == 4 without host re-upload");
         lr = step_ex(&mr, ids + 4, 2, 4, 1); lw = step_ex(&mw, ids + 4, 2, 4, 1);
         same_logits(lw, lr, V, "continuation after VRAM mirror growth matches CPU");

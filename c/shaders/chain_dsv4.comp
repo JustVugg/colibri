@@ -467,9 +467,12 @@ void score_grid() {
     int jj = tid / IH, h = tid - jj * IH, j = j0 + jj;
     if (jj < P && j < width && j < lens && (mr <= 0 || l3[mb + j] != 0)) {
         int kb = ko + j * kr;
-        float d = 0.0;
-        if (sh) for (int i = 0; i < ID; i++) d += sm[h * ID + i] * b2[kb + i];
-        else for (int i = 0; i < ID; i++) d += b0[qb + h * ID + i] * b2[kb + i];
+        // fused multiply-adds written out (fma, precise), as chain_dsv4_idx.comp's: left to the
+        // compiler, `d += q * k` fused on NVIDIA and on Lavapipe up to Mesa 26.0 and not on Mesa
+        // 26.2's, and mode 11's scores came out in other bits (test_vk_chain's memcmp)
+        precise float d = 0.0;
+        if (sh) for (int i = 0; i < ID; i++) d = fma(sm[h * ID + i], b2[kb + i], d);
+        else for (int i = 0; i < ID; i++) d = fma(b0[qb + h * ID + i], b2[kb + i], d);
         red[tid] = d;
     }
     barrier();
@@ -477,8 +480,8 @@ void score_grid() {
     if (tid < P && jt < width) {
         float v = NEG_INF;
         if (jt < lens && (mr <= 0 || l3[mb + jt] != 0)) {
-            float tot = 0.0;
-            for (int g = 0; g < IH; g++) { float d = red[tid * IH + g]; if (d > 0.0) tot += d * sm[wo + g]; }
+            precise float tot = 0.0;
+            for (int g = 0; g < IH; g++) { float d = red[tid * IH + g]; if (d > 0.0) tot = fma(d, sm[wo + g], tot); }
             v = tot;
         }
         y5[sb + jt] = v;

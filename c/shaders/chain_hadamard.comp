@@ -1,0 +1,44 @@
+#version 450
+// vkc_hadamard (vk_chain.c): prism.hadamard's activation rotation (qwen36.c q36_hd_row). Row r of x (n packed rows
+// of I floats from x_off) into y from y_off: with rep > 1 the value heads go from tiled (k + nk q) to grouped
+// (q + rep k) first, each I / (rep nk) wide; then times the signs at sg[s_off ..], and each block of B (a power of two,
+// at most 4096) a Sylvester Walsh-Hadamard transform times k (the host's 1 / sqrt(B)). One workgroup a block of a row,
+// in shared memory; each stage's butterflies are a + b and a - b of the CPU's q36_fwht pairs in the same order, so the
+// CPU's bits. y must not be x when rep > 1 (rows read across blocks).
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer S { float sg[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Pc {
+    uint n, I, B, rep, nk, x_off, y_off, s_off;
+    float k;
+} p;
+
+shared float sh[4096];
+
+void main() {
+    const uint r = gl_WorkGroupID.y, base = gl_WorkGroupID.x * p.B, t0 = gl_LocalInvocationID.x;
+    const uint xr = p.x_off + r * p.I, yr = p.y_off + r * p.I;
+    const uint hdim = p.rep > 1u ? p.I / (p.rep * p.nk) : 0u;
+    for (uint t = t0; t < p.B; t += 256u) {
+        const uint e = base + t;
+        uint src = e;
+        if (hdim > 0u) {   // grouped head h = q + rep k reads tiled head k + nk q
+            const uint h = e / hdim, d = e - h * hdim, kh = h / p.rep, q = h - kh * p.rep;
+            src = (kh + p.nk * q) * hdim + d;
+        }
+        sh[t] = x[xr + src] * sg[p.s_off + e];
+    }
+    memoryBarrierShared(); barrier();
+    for (uint h = 1u; h < p.B; h <<= 1u) {
+        for (uint t = t0; t < p.B / 2u; t += 256u) {
+            const uint i = (t / h) * (h << 1u) + (t % h);
+            const float a = sh[i], b = sh[i + h];
+            sh[i] = a + b; sh[i + h] = a - b;
+        }
+        memoryBarrierShared(); barrier();
+    }
+    for (uint t = t0; t < p.B; t += 256u) y[yr + base + t] = sh[t] * p.k;
+}

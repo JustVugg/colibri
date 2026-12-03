@@ -121,6 +121,36 @@ class DownloadTest(unittest.TestCase):
         setup_download.download_repo(REPO, "main", self.dst, files, base=self.hub.base)
         self.assertEqual(len(self.hub.requests), before)
 
+    def test_engine_state_from_the_repository_counts_at_any_size(self):
+        # #3211: GLM-5.2's repository ships a .coli_usage, the experts' history the
+        # engine adds to every run; the setup said a model it had used was not complete.
+        history = os.urandom(900)
+        Path(self.src, ".coli_usage").write_bytes(history)
+        files = self.listing()
+        self.assertIn(".coli_usage", {f["path"] for f in files})
+        setup_download.download_repo(REPO, "main", self.dst, files, base=self.hub.base)
+        usage = Path(self.dst, ".coli_usage")
+        self.assertEqual(usage.read_bytes(), history)
+        self.assertTrue(setup_download.is_complete(self.dst))
+        total = sum(f["size"] for f in files)
+        for own in (history + os.urandom(300), history[:100]):   # after runs: grown, or rewritten smaller
+            with self.subTest(size=len(own)):
+                usage.write_bytes(own)
+                self.assertTrue(setup_download.is_complete(self.dst))
+                self.assertEqual(setup_download.bytes_present(self.dst, files), total)
+                before = len(self.hub.requests)
+                setup_download.download_repo(REPO, "main", self.dst, files, base=self.hub.base)
+                self.assertEqual(len(self.hub.requests), before)   # nothing fetched, the history kept
+                self.assertEqual(usage.read_bytes(), own)
+                self.assertTrue(setup_download.is_complete(self.dst))
+        usage.unlink()                                            # gone: fetched again
+        self.assertFalse(setup_download.is_complete(self.dst))
+        setup_download.download_repo(REPO, "main", self.dst, files, base=self.hub.base)
+        self.assertEqual(usage.read_bytes(), history)
+        # Every other file still needs its size.
+        Path(self.dst, "config.json").write_bytes(b"{}")
+        self.assertFalse(setup_download.is_complete(self.dst))
+
     def test_same_length_file_from_previous_revision_is_downloaded_again(self):
         name = "README.md"
         files = self.listing(include=(name,))

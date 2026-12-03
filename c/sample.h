@@ -167,7 +167,6 @@ static void stops_arm_tok(const Cfg *c, int tok_eos, Tok *T){
     if (nsp) fprintf(stderr, " (%d from the tokenizer's special set)", nsp);
     fprintf(stderr, "\n");
 }
-static void stops_arm(const Cfg *c, int tok_eos){ stops_arm_tok(c, tok_eos, NULL); }
 
 /* ---- classified log-prob row reduction ----------------------------------- */
 /* These three are `static inline` rather than plain `static`: they are a
