@@ -44,7 +44,7 @@ static int g_vk_dense = 1;  /* COLI_VK_DENSE=0: the trunk stays on the CPU, the 
 /* A speculative verify's rows: the picked token and up to five drafts (three from the
  * MTP head, five from prompt lookup). A rejection after row k restores the state the
  * verify copied after that row: one copy slot per row but the last. */
-#define Q38_SPEC_ROWS 6
+#define Q38_SPEC_ROWS 12
 #define Q38_SPEC_SNAPS (Q38_SPEC_ROWS - 1)
 #define Q38_PREFILL_WORKSPACE_BYTES (64u << 20)
 
@@ -7556,7 +7556,11 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
                     if(t<0)break;
                     dl[n++]=t;
                 }
-            else n=spec_lookup(sp->hist,sp->hist_n,2,4,want,dl);
+            else {
+                static int max_ng = -1;
+                if (max_ng < 0) { const char *e = getenv("COLI_LOOKUP_MAX_NGRAM"); max_ng = e && *e ? atoi(e) : 8; if (max_ng < 2) max_ng = 2; if (max_ng > 16) max_ng = 16; }
+                n = spec_lookup_graph(sp->hist, sp->hist_n, 2, max_ng, want, dl);
+            }
             if(n>0)kl=spec_gate_pick(&sp->gate,SPEC_SRC_LOOKUP,n,&vl);
         }
         /* the head's depth: fixed, or the gate's pick */

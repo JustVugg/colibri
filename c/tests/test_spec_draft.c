@@ -211,8 +211,29 @@ static void test_gate_p(void) {
     CHECK(spec_gate_pick_p(&g, SPEC_SRC_MTP, 4, NULL, NULL) == 4, "no estimates: every draft");
 }
 
+static void test_suffix_graph(void) {
+    /* Incremental suffix-graph drafting: repeated 6-token motif followed by 100,101,102 */
+    int h[64];
+    int pat[9] = {11, 22, 33, 44, 55, 66, 100, 101, 102};
+    int len = 0;
+    for (int r = 0; r < 3; r++)
+        for (int i = 0; i < 9; i++) h[len++] = pat[i];
+    /* Append the 6-token suffix and check incremental suffix-graph draft */
+    for (int i = 0; i < 6; i++) h[len++] = pat[i];
+    int out[8] = {0};
+    int n = spec_lookup_graph(h, len, 2, 4, 4, out);
+    CHECK(n >= 3 && out[0] == 100 && out[1] == 101 && out[2] == 102,
+          "suffix graph drafts motif continuation (got n=%d: %d,%d,%d)", n, out[0], out[1], out[2]);
+    /* Incremental +1 append keeps matching without full reset */
+    h[len++] = 100;
+    n = spec_lookup_graph(h, len, 2, 4, 3, out);
+    CHECK(n >= 2 && out[0] == 101 && out[1] == 102,
+          "suffix graph incremental +1 step (got n=%d: %d,%d)", n, out[0], out[1]);
+}
+
 int main(void) {
     test_lookup();
+    test_suffix_graph();
     test_gate();
     test_gate_p();
     if (fails) { printf("test_spec_draft: %d failure(s)\n", fails); return 1; }
