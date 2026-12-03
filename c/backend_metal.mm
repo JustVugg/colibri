@@ -943,16 +943,23 @@ static double g_t_setup, g_t_gpu, g_t_scatter, g_t_kernel;       // per-block ti
 static const int TG = 128;
 static MTLResourceOptions g_res_opts = MTLResourceStorageModeShared;   // COLI_METAL_UNTRACKED=1 adds HazardTrackingModeUntracked
 #include <mach/mach_time.h>
-static double mnow(){ static mach_timebase_info_data_t tb; if(tb.denom==0) mach_timebase_info(&tb);
+static double mnow(){ static const auto tb=[] { mach_timebase_info_data_t info;
+    mach_timebase_info(&info); return info; }();
   return (double)mach_absolute_time()*tb.numer/tb.denom/1e9; }
 
+static std::mutex g_moe_stats_mtx;
 extern "C" void coli_metal_moe_counts(uint64_t *ok, uint64_t *fb, uint64_t *ex) {
+  std::lock_guard<std::mutex> lock(g_moe_stats_mtx);
   if(ok)*ok=g_moe_ok; if(fb)*fb=g_moe_fb; if(ex)*ex=g_moe_experts;
 }
 extern "C" void coli_metal_moe_times(double *setup, double *gpu, double *scatter) {
+  std::lock_guard<std::mutex> lock(g_moe_stats_mtx);
   if(setup)*setup=g_t_setup; if(gpu)*gpu=g_t_gpu; if(scatter)*scatter=g_t_scatter;
 }
-extern "C" double coli_metal_moe_kernel_time(void){ return g_t_kernel; }
+extern "C" double coli_metal_moe_kernel_time(void){
+  std::lock_guard<std::mutex> lock(g_moe_stats_mtx);
+  return g_t_kernel;
+}
 static uint64_t g_attn_ok; static double g_attn_wall, g_attn_kernel, g_attn_sched, g_attn_ksched;
 extern "C" void coli_metal_attn_counts(uint64_t *ok, double *wall, double *kernel){
   if(ok)*ok=g_attn_ok; if(wall)*wall=g_attn_wall; if(kernel)*kernel=g_attn_kernel; }
@@ -995,24 +1002,12 @@ struct BackendCallGuard {
     std::lock_guard<std::mutex> lk(g_slab_mtx);
     if (!g_registry_closed) { ++g_guarded_calls; active=true; }
   }
-  // An async handle keeps admission past begin's return by adopting the count
-  // held by a donor guard; no new increment, so the donor must clear `active`.
-  struct Adopt {};
-  explicit BackendCallGuard(Adopt) : active(true) {}
   BackendCallGuard(const BackendCallGuard &) = delete;
   BackendCallGuard &operator=(const BackendCallGuard &) = delete;
   ~BackendCallGuard() {
     if (!active) return;
     std::lock_guard<std::mutex> lk(g_slab_mtx);
     if (--g_guarded_calls==0) g_guarded_calls_drained.notify_all();
-  }
-  // Transfer this guard's admission to a heap token owned by an async handle.
-  // Returns nullptr if this guard never acquired admission.
-  BackendCallGuard *detach() {
-    if (!active) return nullptr;
-    BackendCallGuard *token = new BackendCallGuard(Adopt{});
-    active = false;
-    return token;
   }
 };
 
@@ -2643,7 +2638,8 @@ static id<MTLCommandBuffer> moe_submit_impl(int nb, int D, int Iinter, int fmt, 
                          const float *const *gs, const float *const *us, const float *const *ds,
                          const float *xg, const int *xoff, const int *nr, int R,
                          id<MTLBuffer> xg_buf, id<MTLBuffer> gg_buf, id<MTLBuffer> uu_buf, id<MTLBuffer> hh_buf) {
-  if (!g_dev || (fmt != 1 && fmt != 2 && fmt != 4 && fmt != 5 && fmt != 6)) return nil;
+  if (!g_dev || !xg_buf || !gg_buf || !uu_buf || !hh_buf ||
+      (fmt != 1 && fmt != 2 && fmt != 4 && fmt != 5 && fmt != 6)) return nil;
   SlabLeaseScope lease_scope;
   if (fmt == 6) {   /* e8 kernel assumes clean block tiling, and every FWHT tile of the
                      * down input (CPU tiling rule, e8_rot_rows) must fit threadgroup mem */
@@ -2660,8 +2656,7 @@ static id<MTLCommandBuffer> moe_submit_impl(int nb, int D, int Iinter, int fmt, 
   // the fast GPU path. Returning nil makes moe() fall back to CPU for fmt=4 experts, exactly
   // like an unresolved slab -- fmt=1/2 stay on the GPU, attention/dense are untouched.
   // (PR #587 gate-2: token-exact mode for trajectories whose gap dips under the drift tail.)
-  { static int g_moe_exact = -1;
-    if (g_moe_exact < 0) { const char *e = getenv("COLI_METAL_MOE_EXACT"); g_moe_exact = (e && e[0] && e[0] != '0'); }
+  { static const bool g_moe_exact = [] { const char *e = getenv("COLI_METAL_MOE_EXACT"); return e && e[0] && e[0]!='0'; }();
     if (g_moe_exact) return nil; }  /* exact mode is path-scoped, not fmt-scoped: the resident
                                      * tier (fmt=1 on mixed containers) carries the same
                                      * accumulation-order drift, so ALL routed experts fall to
@@ -2674,6 +2669,9 @@ static id<MTLCommandBuffer> moe_submit_impl(int nb, int D, int Iinter, int fmt, 
   std::vector<uint64_t> ag(nb),au(nb),ad(nb),sgv(nb),suv(nb),sdv(nb);
   std::vector<id<MTLBuffer>> use; use.reserve(nb*2);
   auto add_use=[&](id<MTLBuffer> b){ for(auto&x:use) if(x==b) return; use.push_back(b); };
+  auto unresolved=[]() -> id<MTLCommandBuffer> {
+    std::lock_guard<std::mutex> lock(g_moe_stats_mtx); ++g_moe_fb; return nil;
+  };
   auto expert_weight_bytes=[&](int input,int output)->size_t {
     if(fmt==5) return (size_t)output*input*sizeof(uint16_t);
     if(fmt==6) return (size_t)output*((input+255)/256)*98;
@@ -2685,21 +2683,23 @@ static id<MTLCommandBuffer> moe_submit_impl(int nb, int D, int Iinter, int fmt, 
   };
   for (int e=0;e<nb;e++) {
     id<MTLBuffer> b;
-    if(!(b=resolve(g[e],expert_weight_bytes(D,Iinter),&ag[e]))) {g_moe_fb++; return nil;} add_use(b);
-    if(!(b=resolve(u[e],expert_weight_bytes(D,Iinter),&au[e]))) {g_moe_fb++; return nil;} add_use(b);
-    if(!(b=resolve(d[e],expert_weight_bytes(Iinter,D),&ad[e]))) {g_moe_fb++; return nil;} add_use(b);
-    if(!(b=resolve(gs[e],expert_scale_bytes(D,Iinter),&sgv[e]))) {g_moe_fb++; return nil;} add_use(b);
-    if(!(b=resolve(us[e],expert_scale_bytes(D,Iinter),&suv[e]))) {g_moe_fb++; return nil;} add_use(b);
-    if(!(b=resolve(ds[e],expert_scale_bytes(Iinter,D),&sdv[e]))) {g_moe_fb++; return nil;} add_use(b);
+    if(!(b=resolve(g[e],expert_weight_bytes(D,Iinter),&ag[e]))) return unresolved(); add_use(b);
+    if(!(b=resolve(u[e],expert_weight_bytes(D,Iinter),&au[e]))) return unresolved(); add_use(b);
+    if(!(b=resolve(d[e],expert_weight_bytes(Iinter,D),&ad[e]))) return unresolved(); add_use(b);
+    if(!(b=resolve(gs[e],expert_scale_bytes(D,Iinter),&sgv[e]))) return unresolved(); add_use(b);
+    if(!(b=resolve(us[e],expert_scale_bytes(D,Iinter),&suv[e]))) return unresolved(); add_use(b);
+    if(!(b=resolve(ds[e],expert_scale_bytes(Iinter,D),&sdv[e]))) return unresolved(); add_use(b);
   }
   std::vector<int> erow(R); for(int e=0;e<nb;e++) for(int r=0;r<nr[e];r++) erow[xoff[e]+r]=e;
   auto shb=[&](const void*p,size_t n){ return [g_dev newBufferWithBytes:p length:n options:MTLResourceStorageModeShared]; };
   id<MTLBuffer> bag=shb(ag.data(),nb*8), bau=shb(au.data(),nb*8), bad=shb(ad.data(),nb*8);
   id<MTLBuffer> bsg=shb(sgv.data(),nb*8), bsu=shb(suv.data(),nb*8), bsd=shb(sdv.data(),nb*8);
   id<MTLBuffer> berow=shb(erow.data(),R*4);
+  if (!bag || !bau || !bad || !bsg || !bsu || !bsd || !berow) return nil;
   memcpy([xg_buf contents], xg, (size_t)R*D*4);
 
   id<MTLCommandBuffer> cb=[g_queue commandBuffer]; id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
+  if (!e) return nil;
   // E5 (COLI_METAL_RESSET=1): the queue-attached MTLResidencySet already guarantees these
   // buffers are resident, so skip the per-buffer declaration whose count scales with LRU
   // cache size (mechanism history v5). Residency sets don't do hazard tracking (Apple docs),
@@ -2746,7 +2746,7 @@ static id<MTLCommandBuffer> moe_submit_impl(int nb, int D, int Iinter, int fmt, 
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
   }
   gemv(bad,bsd,gg_buf,hh_buf,D,Iinter,Iinter);                // down
-  g_t_setup += mnow() - ts_start;
+  { std::lock_guard<std::mutex> lock(g_moe_stats_mtx); g_t_setup += mnow() - ts_start; }
   [e endEncoding]; lease_bag_submit(cb,&lease_scope.bag);
   test_pause_before_commit();   // one-shot harness hook; no-op unless armed
   [cb commit];
@@ -2758,18 +2758,22 @@ static int moe_finish(id<MTLCommandBuffer> cb, id<MTLBuffer> hh_buf, int nb, int
                       const int *rows, const float *rw, float *out) {
   double t0 = mnow();
   [cb waitUntilCompleted];
-  double ts_gpu = mnow(); g_t_gpu += ts_gpu - t0;
-  g_t_kernel += [cb GPUEndTime] - [cb GPUStartTime];
+  double ts_gpu = mnow();
+  { std::lock_guard<std::mutex> lock(g_moe_stats_mtx);
+    g_t_gpu += ts_gpu - t0;
+    g_t_kernel += [cb GPUEndTime] - [cb GPUStartTime];
+  }
   { std::lock_guard<std::mutex> tst(g_test_hook_mtx);
-    if (g_test_inject_moe_fault) { g_moe_fb++; return 0; } }   // fault terminal fixture
-  if (cb.status == MTLCommandBufferStatusError) {
+    if (g_test_inject_moe_fault) { std::lock_guard<std::mutex> lock(g_moe_stats_mtx); ++g_moe_fb; return 0; } }
+  if (cb.status != MTLCommandBufferStatusCompleted) {
     fprintf(stderr, "[metal] moe_block cmdbuf error (nb=%d R=%d): %s\n", nb, R,
             cb.error ? [[cb.error localizedDescription] UTF8String] : "?");
-    g_moe_fb++; return 0;
+    std::lock_guard<std::mutex> lock(g_moe_stats_mtx); ++g_moe_fb; return 0;
   }
   const float *hh=(const float*)[hh_buf contents];
   for(int gr=0;gr<R;gr++){ float *os=out+(size_t)rows[gr]*D, w=rw[gr]; const float *hr=hh+(size_t)gr*D;
     for(int dd=0;dd<D;dd++) os[dd]+=w*hr[dd]; }
+  std::lock_guard<std::mutex> lock(g_moe_stats_mtx);
   g_t_scatter += mnow() - ts_gpu;
   g_moe_ok++; g_moe_experts += nb;
   return 1;
@@ -2822,16 +2826,12 @@ extern "C" int coli_metal_moe_block_clamped(int nb, int D, int Iinter, int fmt, 
 
 // Async two-phase API: begin submits the block (own scratch, no wait) so the CPU can
 // overlap disk loads with GPU compute; end waits + scatters. Handle owns everything,
-// including a detached admission token: shutdown cannot tear down shared state while
-// a handle is pending. end and abandon are exactly-once terminals for that token.
+// including the completed result; neither terminal accesses device globals.
 struct ColiMetalMoeHandle {
   id<MTLCommandBuffer> cb; id<MTLBuffer> hh;
   std::vector<int> rows; std::vector<float> rwv;
   int nb, R, D;
-  BackendCallGuard *admission;   // detached from begin's guard, released at terminal
-  uint64_t magic;                // exactly-once; zeroed at the first terminal
 };
-static constexpr uint64_t COLI_MOE_HANDLE_MAGIC = 0x436f6c694d6f6531ULL; // "ColiMoe1"
 extern "C" ColiMetalMoeHandle* coli_metal_moe_block_begin(int nb, int D, int Iinter, int fmt, int qgs,
                          const void *const *g, const void *const *u, const void *const *d,
                          const float *const *gs, const float *const *us, const float *const *ds,
@@ -2851,30 +2851,18 @@ extern "C" ColiMetalMoeHandle* coli_metal_moe_block_begin(int nb, int D, int Iin
     ColiMetalMoeHandle *h = new ColiMetalMoeHandle();
     h->cb=cb; h->hh=bhh; h->rows.assign(rows,rows+R); h->rwv.assign(rw,rw+R);
     h->nb=nb; h->R=R; h->D=D;
-    // Hand the still-held admission to the handle; the local guard goes inactive
-    // so shutdown now waits for end/abandon rather than for begin's return.
-    h->admission=call.detach(); h->magic=COLI_MOE_HANDLE_MAGIC;
     return h;
   }
 }
 extern "C" int coli_metal_moe_block_end(ColiMetalMoeHandle *h, float *out) {
-  if (!h || h->magic != COLI_MOE_HANDLE_MAGIC) return 0;
-  h->magic = 0;                       // linearize exactly-once terminal
+  if (!h) return 0;
   int ok = 0;
-  // The handle's detached admission keeps shared device/queue/pipeline state
-  // alive through wait, fault check and host scatter; shutdown is blocked here.
   @autoreleasepool { ok = moe_finish(h->cb,h->hh,h->nb,h->R,h->D,h->rows.data(),h->rwv.data(),out); }
-  delete h->admission; h->admission=nullptr;
-  h->cb=nil; h->hh=nil; delete h;
+  delete h;
   return ok;
 }
 extern "C" void coli_metal_moe_block_abandon(ColiMetalMoeHandle *h) {
-  if (!h || h->magic != COLI_MOE_HANDLE_MAGIC) return;
-  h->magic = 0;
-  // The submitted command buffer still runs to completion and its completion
-  // handler releases the slab leases; only our admission and scratch refs drop.
-  delete h->admission; h->admission=nullptr;
-  h->cb=nil; h->hh=nil; delete h;
+  delete h;
 }
 
 /* ---- Standalone elementwise / normalization ops --------------------------------

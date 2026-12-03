@@ -232,6 +232,12 @@ moe_fixture f; moe_fixture_init(&f,a);
 lifetime_call shutdown_call={0};
 pthread_mutex_init(&shutdown_call.lock,NULL); pthread_cond_init(&shutdown_call.cv,NULL);
 pthread_t bt,st; int ok=coli_metal_register_checked(a,page);
+/* Identity matrices and x=1 give a nonzero scatter, distinguishing a retained
+ * result from an untouched output after destroying the source allocation. */
+for (int i=0;i<16;i++) {
+    a[17*i]=a[256+17*i]=a[512+17*i]=1;
+    f.xg[i]=1.f;
+}
 coli_metal_test_pause_before_commit(1);
 ok &= !pthread_create(&bt,NULL,moe_begin_thread,&f);
 ok &= coli_metal_test_wait_paused(5000);
@@ -244,18 +250,22 @@ pthread_mutex_lock(&shutdown_call.lock); ok &= !shutdown_call.done; pthread_mute
 coli_metal_test_resume_before_commit();
 pthread_join(bt,NULL);
 ok &= f.h!=NULL;
-/* The still-pending handle owns admission: shutdown must remain blocked. */
-pthread_mutex_lock(&shutdown_call.lock); ok &= !shutdown_call.done; pthread_mutex_unlock(&shutdown_call.lock);
-coli_metal_moe_block_abandon(f.h);
+/* No terminal yet: shutdown must finish even with the result outstanding. */
 pthread_join(st,NULL);
 ok &= shutdown_call.done;
+free(a); a=NULL;
 ok &= coli_metal_moe_block_end(NULL,f.out)==0; coli_metal_moe_block_abandon(NULL); /* null terminals safe */
-ok &= coli_metal_init() && coli_metal_register_checked(a,page);
+ok &= coli_metal_init();
+ok &= coli_metal_moe_block_end(f.h,f.out)==1;
+for (int i=0;i<16;i++) ok &= fabsf(f.out[i]-(7.f+1.f/(1.f+expf(-1.f))))<1e-5f;
+if (posix_memalign((void **)&a,page,page)) return 1;
+pthread_cond_destroy(&f.cv); pthread_mutex_destroy(&f.lock);
+moe_fixture_init(&f,a);
+ok &= coli_metal_register_checked(a,page);
 ColiMetalMoeHandle *h=coli_metal_moe_block_begin(f.nb,f.D,f.Iinter,f.fmt,f.qgs,
 f.g,f.u,f.d,f.gs,f.us,f.ds,f.xg,f.xoff,f.nr,f.rows,f.rw);
 ok &= h!=NULL;
-if (h) { ok &= coli_metal_moe_block_end(h,f.out)==1;
-for (int i=0;i<16;i++) ok &= f.out[i]==7.f; }
+coli_metal_moe_block_abandon(h);
 coli_metal_unregister(a);
 printf("  %-28s %s\n","async handle abandon",ok?"ok":"MISMATCH");
 pthread_cond_destroy(&f.cv); pthread_mutex_destroy(&f.lock);
