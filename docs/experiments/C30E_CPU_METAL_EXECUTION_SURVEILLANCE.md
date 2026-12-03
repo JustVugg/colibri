@@ -1081,6 +1081,29 @@ Frozen binaries unchanged.
 - No source or frozen-binary change is preserved for the failed repair. E1
   remains safety-blocked; E2 and C31 placement work remain unauthorized.
 
+#### Teardown crash repair (2026-12-03)
+
+- Repeated baseline and ASan runs of the pre-fix isolated suite completed 20
+  times each without an ASan or process crash. A crash is therefore
+  nondeterministic evidence, not a reproducible deterministic defect on every
+  rerun.
+- A smaller controlled fixture now pauses copied IQ2 GEMV immediately before
+  commit, starts `coli_metal_tensor_free` concurrently, and proves that free
+  cannot complete while the admitted GEMV scope remains active. LLDB observed
+  the free thread stop at `coli_metal_tensor_free` while the GEMV thread held
+  the new shared admission gate. Releasing the GEMV resumed teardown.
+- The repaired isolated build is 20-run baseline-stable in the repeated suite
+  and the ASan instrumented backend/test pair reported no ASan defect through
+  the copied-teardown fixture.
+- Root repair: copied-tensor and slot teardown now take a unique write-side
+  admission gate, wait for admitted dispatch/async scopes to drain, then
+  invalidate/free backing state. Public dispatches hold a read-side gate through
+  host output consumption. Async MoE end/abandon now use exactly-once terminal
+  state and release admission. The spinner is joinable and shutdown joins it.
+- This repair is a focused lifetime correction, not independent E1
+  qualification. The remaining attn/layer race fixtures, full model-state,
+  speculative rollback, and independent review/approval remain open.
+
 ### Phase E2 — unified observer implementation and deterministic checks
 
 - Add trace interfaces behind a disabled-by-default build/runtime gate, bounded

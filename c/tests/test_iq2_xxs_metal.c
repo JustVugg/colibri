@@ -92,6 +92,59 @@ pthread_mutex_lock(&c->lock);
 while(!c->started && !pthread_cond_timedwait(&c->cv,&c->lock,&deadline)) {}
 int ok=c->started; pthread_mutex_unlock(&c->lock); return ok;
 }
+typedef struct {
+ ColiMetalTensor *tensor;
+ const int8_t *q;
+ const float *d;
+ const void *weights;
+ float *out;
+ int I,O, started,done,ok;
+ pthread_mutex_t lock;
+ pthread_cond_t cv;
+} copied_teardown_call;
+static void *copied_gemv_thread(void *opaque) {
+ copied_teardown_call *c=(copied_teardown_call *)opaque;
+ pthread_mutex_lock(&c->lock); c->started=1; pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->lock);
+ c->ok=coli_metal_iq2_xxs_gemv(&c->tensor,c->out,c->q,c->d,c->weights,c->I,c->O);
+ pthread_mutex_lock(&c->lock); c->done=1; pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->lock);
+ return NULL;
+}
+static void *copied_free_thread(void *opaque) {
+ copied_teardown_call *c=(copied_teardown_call *)opaque;
+ pthread_mutex_lock(&c->lock); c->started=1; pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->lock);
+ coli_metal_tensor_free(c->tensor);
+ pthread_mutex_lock(&c->lock); c->done=1; pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->lock);
+ return NULL;
+}
+static int run_copied_tensor_teardown_regression(void) {
+ const int I=256,O=8;
+ const size_t page=16384,n=page;
+ uint8_t *weights=NULL; float *x=calloc(I,sizeof *x), *out=calloc(O,sizeof *out);
+ if(posix_memalign((void **)&weights,page,n)||!x||!out) { free(weights);free(x);free(out);return 1; }
+ fill_inputs(weights,n,I,O,x);
+ gq_act act={0}; int ok=!gq_act_set(&act,x,1,I);
+ copied_teardown_call gpu={NULL,act.q,act.d,weights,out,I,O,0,0,0,PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER};
+ copied_teardown_call free_call={NULL,NULL,NULL,NULL,NULL,I,O,0,0,0,PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER};
+ pthread_t gt,ft;
+ coli_metal_test_pause_before_commit(1);
+ ok &= !pthread_create(&gt,NULL,copied_gemv_thread,&gpu);
+ ok &= coli_metal_test_wait_paused(5000);
+ free_call.tensor=gpu.tensor;
+ ok &= !pthread_create(&ft,NULL,copied_free_thread,&free_call);
+ pthread_mutex_lock(&free_call.lock);
+ while(!free_call.started && !pthread_cond_wait(&free_call.cv,&free_call.lock)) {}
+ ok &= !free_call.done;
+ pthread_mutex_unlock(&free_call.lock);
+ coli_metal_test_resume_before_commit();
+ pthread_join(gt,NULL);
+ pthread_mutex_lock(&gpu.lock); ok &= gpu.done&&gpu.ok&&gpu.tensor!=NULL; pthread_mutex_unlock(&gpu.lock);
+ pthread_join(ft,NULL);
+ pthread_mutex_lock(&free_call.lock); ok &= free_call.done; pthread_mutex_unlock(&free_call.lock);
+ printf("  %-28s %s\n","copied tensor teardown",ok?"ok":"MISMATCH");
+  pthread_cond_destroy(&gpu.cv); pthread_mutex_destroy(&gpu.lock);
+  pthread_cond_destroy(&free_call.cv); pthread_mutex_destroy(&free_call.lock);
+  gq_act_free(&act); free(weights);free(x);free(out); return ok?0:1;
+}
 static int run_lifetime_regression(void) {
 const int I=256,O=8; const size_t page=16384, n=page;
 uint8_t *a=NULL,*b=NULL,*pair=NULL; float *x=calloc(I,sizeof *x), *oa=calloc(O,sizeof *oa), *ob=calloc(O,sizeof *ob);
@@ -844,6 +897,7 @@ return 1;
 int failed = 0;
 failed |= run_elementwise_numeric_regression();
 #ifndef C30E_NUMERIC_ONLY
+failed |= run_copied_tensor_teardown_regression();
 failed |= run_lifetime_regression();
 #else
 /* Advance the identical deterministic fixture used by the lifetime test. */

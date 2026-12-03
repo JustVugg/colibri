@@ -7,6 +7,7 @@
 #include <cstring>
 #include <vector>
 #include <mutex>
+#include <shared_mutex>
 #include <condition_variable>
 #include <memory>
 #include <chrono>
@@ -993,17 +994,21 @@ static std::mutex g_registry_lifecycle_mtx;
 static bool g_registry_closed = true; // guarded by g_slab_mtx
 static size_t g_guarded_calls;
 static std::condition_variable g_guarded_calls_drained;
+static std::shared_mutex g_teardown_admission_mtx;
 // A guarded public call retains backend state through host output consumption,
 // not merely until the GPU completion handler releases the mapping lease.
 // Not all public backend operations are guarded yet.
 struct BackendCallGuard {
   bool active = false;
+  std::shared_lock<std::shared_mutex> admission;
   BackendCallGuard() {
+    admission=std::shared_lock<std::shared_mutex>(g_teardown_admission_mtx);
     std::lock_guard<std::mutex> lk(g_slab_mtx);
     if (!g_registry_closed) { ++g_guarded_calls; active=true; }
   }
   BackendCallGuard(const BackendCallGuard &) = delete;
   BackendCallGuard &operator=(const BackendCallGuard &) = delete;
+  void detach() { active=false; }
   ~BackendCallGuard() {
     if (!active) return;
     std::lock_guard<std::mutex> lk(g_slab_mtx);
@@ -1546,7 +1551,8 @@ extern "C" void coli_metal_spin_start(void) {
     { std::lock_guard<std::mutex> lk(g_spin_mtx); g_spin_active.store(false); }
     g_spin_cv.notify_all();
   });
-  g_spin_thr.detach();               // never joinable at exit (joinable global -> std::terminate)
+  // Keep joinable and let spin_stop/shutdown join it; the thread's own flag
+  // observes stop requests and never accesses shared teardown state afterward.
 }
 extern "C" void coli_metal_spin_stop(void) {
   std::lock_guard<std::mutex> control(g_spin_control_mtx);
@@ -1554,6 +1560,7 @@ extern "C" void coli_metal_spin_stop(void) {
   // Never tear down shared state merely because a timeout elapsed.
   std::unique_lock<std::mutex> lk(g_spin_mtx);
   g_spin_cv.wait(lk, [] { return !g_spin_active.load(); });
+  if (g_spin_thr.joinable()) g_spin_thr.join();
 }
 
 extern "C" void coli_metal_shutdown(void) {
@@ -1612,7 +1619,10 @@ extern "C" ColiMetalAffineCapability coli_metal_affine_capability(void) {
 extern "C" int  coli_metal_affine_available(void) {
   return coli_metal_affine_capability() == COLI_METAL_AFFINE_CAP_READY;
 }
-extern "C" void coli_metal_stats(size_t *c, size_t *b) { if(c)*c=g_tensor_count; if(b)*b=g_tensor_bytes; }
+extern "C" void coli_metal_stats(size_t *c, size_t *b) {
+  BackendCallGuard call;
+  if(c)*c=g_tensor_count; if(b)*b=g_tensor_bytes;
+}
 extern "C" int  coli_metal_mem_info(size_t *used, size_t *total) {
   BackendCallGuard call;
   if (!call.active) return 0;
@@ -1813,8 +1823,12 @@ extern "C" ColiMetalSlotBuffer *coli_metal_slot_register(void *base, size_t len)
 }
 
 extern "C" void coli_metal_slot_unregister(ColiMetalSlotBuffer *slot) {
-  BackendCallGuard call;   // keep shared state alive through wait_idle
   if (!slot) return;
+  std::unique_lock<std::shared_mutex> admission(g_teardown_admission_mtx);
+  {
+    std::unique_lock<std::mutex> lk(g_slab_mtx);
+    g_guarded_calls_drained.wait(lk,[]{ return g_guarded_calls==0; });
+  }
   metal_wait_idle();
   g_tensor_count--; g_tensor_bytes -= slot->len;
   slot->buf = nil;
@@ -2402,6 +2416,11 @@ extern "C" int coli_metal_train_lora_bwd(float *dA, float *dB, float *dx,
 }
 
 extern "C" void coli_metal_tensor_free(ColiMetalTensor *t) {
+  std::unique_lock<std::shared_mutex> admission(g_teardown_admission_mtx);
+  if (t) {
+    std::unique_lock<std::mutex> lk(g_slab_mtx);
+    g_guarded_calls_drained.wait(lk,[]{ return g_guarded_calls==0; });
+  }
   metal_wait_idle();
   if (!t) return;
   g_tensor_count--; g_tensor_bytes -= t->resident_bytes;
@@ -2450,6 +2469,7 @@ extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
     }
     wb=t->w;
   }
+  test_pause_before_commit();
   std::lock_guard<std::mutex> lk(g_iq2_mtx);
   const size_t dx_bytes=(size_t)(I/32)*sizeof(float), y_bytes=(size_t)O*sizeof(float);
   const double allocation_start=timing?mnow():0.0;
@@ -2863,6 +2883,16 @@ struct ColiMetalMoeHandle {
   id<MTLCommandBuffer> cb; id<MTLBuffer> hh;
   std::vector<int> rows; std::vector<float> rwv;
   int nb, R, D;
+  std::mutex terminal_mtx;
+  bool terminal=false;
+  bool admission_detached=false;
+  void release_admission() {
+    if (!admission_detached) return;
+    admission_detached=false;
+    std::lock_guard<std::mutex> lk(g_slab_mtx);
+    if (g_guarded_calls>0) --g_guarded_calls;
+    if (g_guarded_calls==0) g_guarded_calls_drained.notify_all();
+  }
 };
 extern "C" ColiMetalMoeHandle* coli_metal_moe_block_begin(int nb, int D, int Iinter, int fmt, int qgs,
                          const void *const *g, const void *const *u, const void *const *d,
@@ -2883,17 +2913,33 @@ extern "C" ColiMetalMoeHandle* coli_metal_moe_block_begin(int nb, int D, int Iin
     ColiMetalMoeHandle *h = new ColiMetalMoeHandle();
     h->cb=cb; h->hh=bhh; h->rows.assign(rows,rows+R); h->rwv.assign(rw,rw+R);
     h->nb=nb; h->R=R; h->D=D;
+    call.detach();
+    { std::lock_guard<std::mutex> lk(g_slab_mtx); ++g_guarded_calls; }
+    h->admission_detached=true;
     return h;
   }
 }
 extern "C" int coli_metal_moe_block_end(ColiMetalMoeHandle *h, float *out) {
   if (!h) return 0;
+  {
+    std::lock_guard<std::mutex> lk(h->terminal_mtx);
+    if (h->terminal) return 0;
+    h->terminal=true;
+  }
   int ok = 0;
   @autoreleasepool { ok = moe_finish(h->cb,h->hh,h->nb,h->R,h->D,h->rows.data(),h->rwv.data(),out); }
+  h->release_admission();
   delete h;
   return ok;
 }
 extern "C" void coli_metal_moe_block_abandon(ColiMetalMoeHandle *h) {
+  if (!h) return;
+  {
+    std::lock_guard<std::mutex> lk(h->terminal_mtx);
+    if (h->terminal) return;
+    h->terminal=true;
+  }
+  h->release_admission();
   delete h;
 }
 
