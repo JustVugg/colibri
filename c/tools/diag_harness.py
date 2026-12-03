@@ -27,7 +27,7 @@ Design notes:
   - Subprocess calls have a hard timeout (default 600s) and are killed cleanly on expiry.
   - A single phase can be run standalone; results accumulate in the output dir.
 """
-import os, sys, re, json, time, argparse, subprocess, signal, traceback
+import os, sys, re, json, time, argparse, subprocess, traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -71,8 +71,6 @@ PROMPTS = [
 # METRIC EXTRACTION — each parser is (name, compiled_regex, group_index, cast).
 # Regexes match the EXACT printf format strings in glm.c.
 # ---------------------------------------------------------------------------
-def _f1(g): return float(g)
-def _i1(g): return int(g)
 
 # Build parsers as (regex, lambda(match)->value) for clarity
 RX = {

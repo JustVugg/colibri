@@ -287,7 +287,11 @@ static int q36_mc_row(Model *m, int tok, const float *hid, int pos, float *logit
                   cc_ew(g->x, g->x, g->rt, g->sd, g->sg, &cb1)
                 : cc_ew(g->x, g->x, g->sd, NULL, NULL, &add)) &&
              q36_mc_norm(g->x, 0, D, g->o_head, g->fin, 0, D, 1, D, c->eps) && cc_copy(g->hid, 0, g->fin, 0, D) &&
-             (use_voc ? cc_matmul_rows(g->lm, g->vids, g->fin, g->outd, V) : cc_matmul(g->lm, g->fin, 0, g->outd, 0, 1)) &&
+             /* prism.hadamard: the head (the trunk's rotated lm_head, or rows of it) reads the row rotated, into the
+              * chain's hdx; the layer's own matrices are not rotated (the 2.5-27B's MTP layer is Q4_0) */
+             (!m->lm_head.hd || q36cc_hd_in(q36cc_of(m), &m->lm_head, g->fin, 0, 1)) &&
+             (use_voc ? cc_matmul_rows(g->lm, g->vids, m->lm_head.hd ? q36cc_of(m)->hdx : g->fin, g->outd, V)
+                      : cc_matmul(g->lm, m->lm_head.hd ? q36cc_of(m)->hdx : g->fin, 0, g->outd, 0, 1)) &&
              (!g->pick_dev || cc_pick(g->outd, g->pick, V)) && cc_submit(1);
     if (!ok) return 0;
     if (g->pick_dev) {   /* the vocabulary stays in VRAM; only the draft id and its probability cross */

@@ -304,8 +304,6 @@ typedef enum {
     COLI_XDNA_PREP_ERR_STATE                /* no object, or it cannot begin */
 } ColiXdnaPrepResult;
 
-const char *coli_xdna_prep_result_text(ColiXdnaPrepResult r);
-
 /* Prepared dimensions derive from the tensor: K = I, N = O. They are not
  * caller-supplied, so they cannot silently disagree with the source.
  *
@@ -463,8 +461,6 @@ typedef enum {
 } ColiXdnaLaneHealth;
 
 ColiXdnaLaneHealth coli_xdna_lane_health(void);
-const char *coli_xdna_lane_health_text(ColiXdnaLaneHealth h);
-
 const char *coli_xdna_exec_text(ColiXdnaExec e);
 
 /* The production candidate, called from the GLM shared gate/up sites and
@@ -637,7 +633,6 @@ ColiXdnaExec coli_xdna_test_last_exec(void);
 int coli_xdna_test_dispatches(void);      /* successful helper executions */
 int coli_xdna_test_completions(void);     /* of those, cleanly completed */
 int coli_xdna_test_artifact_opens(void);
-int coli_xdna_test_activation_preparations(void);
 int coli_xdna_test_padded_operations(void);
 int coli_xdna_test_fallbacks(void);       /* candidate returned 0 */
 
@@ -660,7 +655,6 @@ int coli_xdna_test_bucket_completions(unsigned artifact_m);
 int coli_xdna_test_bucket_padded_operations(unsigned artifact_m);
 long long coli_xdna_test_bucket_padded_rows(unsigned artifact_m);
 int coli_xdna_test_bucket_artifact_opens(unsigned artifact_m);
-int coli_xdna_test_bucket_hard_eligible(unsigned artifact_m);
 /* Logical M above the largest qualified bucket: the new first-decline class. */
 int coli_xdna_test_m_above_range_declines(void);
 /* Bucket transitions actually taken by the lane, counted on artifact reopen. */

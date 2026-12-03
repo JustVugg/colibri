@@ -67,6 +67,7 @@ typedef struct {
     float *w, *b;           /* w: [cout][kx][ky][cin] */
     QiMat m;
     void *vk; int bo;       /* qwenimage_vae_vk.h: the device's copy of w, b's place in its parameters */
+    void *cu;               /* qwenimage_vae_cu.h: the CUDA device's copy of w (b's place: bo, the same layout) */
 } QivConv;
 
 typedef struct {

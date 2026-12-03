@@ -164,7 +164,7 @@ class Protocol(unittest.TestCase):
              mock.patch.object(setup_flow, "machine_fit", return_value=fit):
             self.x.send(request(1, "tools/call", {"name": "recommend_models", "arguments": {}}))
             data = self.x.reply(1)["result"]["structuredContent"]
-        self.assertEqual(data["recommended"], "qwen36-35b")
+        self.assertEqual(data["recommended"], "flint-q3")   # 27 GB, no card: Flint UD-Q3_K_XL (about 20 tok/s on the CPU)
         self.assertTrue(all(m["fits"] for m in data["models"]))
         self.assertIn("dense part", data["fits_means"])
 

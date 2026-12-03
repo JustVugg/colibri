@@ -27,7 +27,6 @@
 #define VQ1_BOOK 1024
 typedef struct { int8_t a[VQ1_BOOK][16], b[VQ1_BOOK][16]; } Vq1Books;
 
-static inline int    vq1_layout_ok(int I)    { return I > 0 && I % 128 == 0; }
 static inline size_t vq1_code_bytes(int I)   { return (size_t)I / 64 * 10; }
 static inline size_t vq1_scale_bytes(int I)  { return (size_t)I / 128; }
 static inline int    vq1_scale(const uint8_t *q, int g) { return (q[g / 2] >> (4 * (g & 1))) & 15; }

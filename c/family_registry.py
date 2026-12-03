@@ -55,6 +55,11 @@ class FamilyCapabilities:
     # after top_p), so handing them the extra field puts a bare `0` where their
     # parser wants `key=value` and the engine refuses the header ("bad submit header").
     submit_gbytes: bool = False
+    # The engine seeds a request's sampler from the SUBMIT `seed=` key, in a state of
+    # that request's own, so two requests with the same seed and the same batch shape
+    # draw the same tokens. A family without it keeps `seed` accepted and ignored
+    # (#1720), and the gateway never puts the key on its wire.
+    seed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -653,7 +658,7 @@ def _kimi_geometry(config, context, _model_dir):
 
 # Il default di GLM53_PREFILL_CHUNK in glm53.c. Se cambia li', cambia qui:
 # e' una costante con due consumatori.
-_GLM53_PREFILL_CHUNK = 128
+_GLM53_PREFILL_CHUNK = 1024
 
 
 def _glm53_dense_in_ram(on_disk_bytes):
@@ -1844,7 +1849,9 @@ FAMILIES = (
         capabilities=FamilyCapabilities(False, False, False, False),
         has_gateway_adapter=True,
         has_cli_adapter=True,
-        supports_accelerator=False,
+        # a CUDA build runs the transformer and the VAE on the card (qwenimage_cuchain.h), a Vulkan one with
+        # COLI_VULKAN=1 (qwenimage_chain.h); no tier to size
+        supports_accelerator=True,
         modality="image",
         tokenizer_file="processor/tokenizer.json",
     ),

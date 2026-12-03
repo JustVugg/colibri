@@ -73,6 +73,7 @@ static void bd_fix(int t, uint8_t *b) {
 }
 
 static bd_u32 *g_tab;
+static int g_batch_ok;   /* shapes whose batched launch was checked bit for bit */
 static size_t g_smem;
 static int g_glu;   /* types and shapes whose gate and up went through bd_glu_launch */
 /* silu(g) * u as CC_EW_SWIGLU (cuda_chain.cu's cc_ew_k) has it */
@@ -106,6 +107,23 @@ static void check(int t, int I, int O, int bench) {
     ok &= cudaDeviceSynchronize() == cudaSuccess;
     cudaMemcpy(one, yd, (size_t)SM * O * 4, cudaMemcpyDeviceToHost);
     if (!ok) { printf("FAIL %s [%d x %d]: the launch failed (%s)\n", ref_name(t), O, I, cudaGetErrorString(cudaGetLastError())); fails++; goto out; }
+    if (!bench) {   /* the batched launch (a decode step's experts, x quantized once): each row the bits of its own launch */
+        BdBatch P = {};
+        float *yb = NULL;
+        cudaMalloc(&yb, (size_t)SM * O * 4);
+        cudaMemset(yb, 0, (size_t)SM * O * 4);
+        for (int s = 0; s < SM; s++) { P.W[s] = wd; P.y[s] = yb + (size_t)s * O; P.r[s] = s; }
+        const uint4 *gq = bd_xq_quant_rows(xd, SM, I, 0);
+        if (gq && bd_gemv_batch_launch(P, SM, fmt, g_tab, I, O, rw, gq, SM, g_smem, 0)) {
+            float *b = (float *)malloc((size_t)SM * O * 4);
+            const int okb = cudaDeviceSynchronize() == cudaSuccess;
+            cudaMemcpy(b, yb, (size_t)SM * O * 4, cudaMemcpyDeviceToHost);
+            if (!okb || memcmp(b, one, (size_t)SM * O * 4)) { printf("FAIL %s [%d x %d]: the batched launch's rows differ from their own launches\n", ref_name(t), O, I); fails++; }
+            else g_batch_ok++;
+            free(b);
+        }
+        cudaFree(yb);
+    }
     {
         /* against the CPU: the integer form's sums from its own codes, or the dequantized row */
         int idot = bdi_has(t);
@@ -469,10 +487,10 @@ static void check_moe(int tg, int td, int S, int K, int E, int D, int I) {
 
 /* Inkling-2's experts in the chain's frame (cuda_chain.h's CC_INK2_MOE): SiTU-GLU (CcMoe.act 1, caps act_a
  * and act_b) and each expert's scales outside its blocks (esc_off: a GGUF's NVFP4 layers, gate's and up's one
- * number, down's), a decode step's S rows, against the CPU's integer form with those scales applied as
+ * number, down's), a decode step's S rows against the CPU's integer form with those scales applied as
  * ink_vk_moe applies them (gate and up's outputs times the first, down's times the second); NVFP4 (40) through
- * its integer step (bdi_moe_has). The same call without act 1 and with a step's rows past CC_MOE_FRAME_ROWS
- * is refused, not computed. */
+ * its integer step (bdi_moe_has). A prompt chunk's rows (S past CC_MOE_FRAME_ROWS, CC_INK2_MOE_ROWS) go
+ * through the f16 tiles with the same activation and scales (hcg_epi_glu), against the dequantized rows. */
 static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, int esc) {
     long rg = ref_row_bytes(tg, D), rd = ref_row_bytes(td, I);
     if (rg <= 0 || rd <= 0) return;
@@ -504,7 +522,7 @@ static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, in
     const float ca = 7.f, cb = 9.f;   /* the caps: in reach of these rows' gate and up */
     float *x = (float *)malloc((size_t)S * D * 4), *w = (float *)malloc((size_t)S * K * 4), *y = (float *)malloc((size_t)S * D * 4);
     int *ids = (int *)malloc((size_t)S * K * 4);
-    for (int i = 0; i < S * D; i++) x[i] = ((int)(rnd() % 20001) - 10000) * 1e-4f;
+    for (int i = 0; i < S * D; i++) x[i] = ((int)(rnd() % 20001) - 10000) * (S > 8 ? 1e-5f : 1e-4f);   /* the tiles' f16 range */
     for (int s = 0; s < S; s++)
         for (int k = 0; k < K; k++) {
             int e;
@@ -531,15 +549,27 @@ static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, in
             for (int k = 0; k < K; k++) {
                 int e = ids[s * K + k];
                 if (e < 0) continue;
-                ref_quant(x + (size_t)s * D, D, xq, dxs, xss);
-                for (int o = 0; o < I; o++) {
-                    double g = es[2 * e] * ref_dot(tg, G + e * gb + o * rg, D, xq, dxs, xss), u = es[2 * e] * ref_dot(tg, U + e * gb + o * rg, D, xq, dxs, xss);
-                    h[o] = (float)(ca * tanh(g / ca) / (1 + exp(-g)) * cb * tanh(u / cb));
-                }
-                ref_quant(h, I, xq, dxs, xss);
-                for (int o = 0; o < D; o++) {
-                    double v = es[2 * e + 1] * ref_dot(td, Dn + e * db + o * rd, I, xq, dxs, xss);
-                    ref[o] += w[s * K + k] * v; mag[o] += fabs(w[s * K + k] * v);
+                if (S <= 8) {   /* the GEMV kernels: the CPU's integer form, row and hidden row quantized */
+                    ref_quant(x + (size_t)s * D, D, xq, dxs, xss);
+                    for (int o = 0; o < I; o++) {
+                        double g = es[2 * e] * ref_dot(tg, G + e * gb + o * rg, D, xq, dxs, xss), u = es[2 * e] * ref_dot(tg, U + e * gb + o * rg, D, xq, dxs, xss);
+                        h[o] = (float)(ca * tanh(g / ca) / (1 + exp(-g)) * cb * tanh(u / cb));
+                    }
+                    ref_quant(h, I, xq, dxs, xss);
+                    for (int o = 0; o < D; o++) {
+                        double v = es[2 * e + 1] * ref_dot(td, Dn + e * db + o * rd, I, xq, dxs, xss);
+                        ref[o] += w[s * K + k] * v; mag[o] += fabs(w[s * K + k] * v);
+                    }
+                } else {        /* the f16 tiles: the dequantized rows in double, nothing quantized */
+                    for (int o = 0; o < I; o++) {
+                        double g = es[2 * e] * ref_fdot(tg, G + e * gb + o * rg, D, x + (size_t)s * D);
+                        double u = es[2 * e] * ref_fdot(tg, U + e * gb + o * rg, D, x + (size_t)s * D);
+                        h[o] = (float)(ca * tanh(g / ca) / (1 + exp(-g)) * cb * tanh(u / cb));
+                    }
+                    for (int o = 0; o < D; o++) {
+                        double v = es[2 * e + 1] * ref_fdot(td, Dn + e * db + o * rd, I, h);
+                        ref[o] += w[s * K + k] * v; mag[o] += fabs(w[s * K + k] * v);
+                    }
                 }
             }
             for (int o = 0; o < D; o++) { double e = fabs(y[(size_t)s * D + o] - ref[o]) / (mag[o] + 1e-3); if (!(e <= worst)) worst = e; }
@@ -547,14 +577,11 @@ static void check_moe_ink2(int tg, int td, int S, int K, int E, int D, int I, in
         }
         free(xq); free(dxs); free(h); free(xss);
     }
-    /* refused: act 1 or the scales past a decode step's rows (the prompt paths keep SiTU-GLU's caps out) */
-    CcMoe big = mp; big.S = CC_MOE_FRAME_ROWS + 1;
-    int refused = !coli_cuda_moe_async(0, (const CcExpert *)dtab, dx_, di, dw, dh, dy, NULL, &big, NULL);
-    if (!ok || !(worst <= 2e-3) || !refused)
-        { printf("FAIL moe SiTU %s/%s S %d%s: %s %.3g%s\n", ref_name(tg), ref_name(td), S, esc ? " with scales" : "", ok ? "off by" : "the call failed", worst,
-                 refused ? "" : ", a prompt's rows taken"); fails++; }
-    else printf("moe SiTU %-7s/%-7s S %d K %d%s: within %.2g of the CPU's integer form\n", ref_name(tg), ref_name(td), S, K,
-                esc ? ", the scales outside the blocks" : "", worst);
+    const double tol = S > 8 ? 1e-2 : 2e-3;   /* past 8 rows the f16 tiles */
+    if (!ok || !(worst <= tol))
+        { printf("FAIL moe SiTU %s/%s S %d%s: %s %.3g\n", ref_name(tg), ref_name(td), S, esc ? " with scales" : "", ok ? "off by" : "the call failed", worst); fails++; }
+    else printf("moe SiTU %-7s/%-7s S %d K %d%s: within %.2g of the %s\n", ref_name(tg), ref_name(td), S, K,
+                esc ? ", the scales outside the blocks" : "", worst, S > 8 ? "dequantized rows (f16 tiles)" : "CPU's integer form");
     cudaFree(dtab); cudaFree(dx_); cudaFree(dw); cudaFree(dy); cudaFree(dh); cudaFree(di);
     for (int i = 0; i < 3 * E; i++) if (tt[i]) coli_cuda_tensor_free(tt[i]);
     free(tt); free(htab); free(G); free(U); free(Dn); free(x); free(w); free(y); free(ids);
@@ -798,6 +825,10 @@ int main(void) {
     }
     for (size_t i = 0; i < sizeof types / sizeof *types; i++)
         for (size_t k = 0; k < sizeof shapes / sizeof *shapes; k++) check(types[i], shapes[k][0], shapes[k][1], 0);
+    {   /* a routed expert's shapes (DeepSeek V4.1's gate and down), where the batched launch takes them */
+        const int et[] = {16, 17, 18, 19, 22, 10, 8, 14};
+        for (size_t i = 0; i < sizeof et / sizeof *et; i++) { check(et[i], 5120, 2304, 0); check(et[i], 2304, 5120, 0); }
+    }
     printf("glu: %d types and shapes, gate and up of 1 to 4 rows in one pass, the bits of the two GEMVs and the SwiGLU\n", g_glu);
     /* the routed experts: the commonest pairs of the published files, one row and a verify's */
     /* {22, 6} and {12, 7}: unsloth's Dynamic V3.1 Qwen3.8 files, IQ2_S gate and up with a Q5_0 down (UD-IQ2_XS),
@@ -813,7 +844,9 @@ int main(void) {
     }
     for (int g : {22, 16, 29}) for (int S : {2, 4}) check_moe(g, 42, S, 10, 24, 2560, 640);   /* Qwen3.8-Flash-Next IQ2_XS's experts, a verify's rows */
     /* Inkling-2-Mini's experts in the frame: UD-Q4_K_XL's NVFP4 with their global scales, its UD-IQ2_XXS layers, Q8_0 */
-    for (int S : {1, 3}) { check_moe_ink2(40, 40, S, 8, 16, 2048, 768, 1); check_moe_ink2(16, 16, S, 8, 16, 2048, 768, 0); check_moe_ink2(8, 8, S, 8, 16, 1024, 512, 1); }
+    for (int S : {1, 3, 40}) { check_moe_ink2(40, 40, S, 8, 16, 2048, 768, 1); check_moe_ink2(16, 16, S, 8, 16, 2048, 768, 0); check_moe_ink2(8, 8, S, 8, 16, 1024, 512, 1); }
+    check_moe_ink2(19, 42, 40, 8, 16, 2048, 768, 0);   /* the Mini's UD-IQ2_XXS: IQ1_S gate and up, Q2_0 down (hcg's and hcm's tiles) */
+    check_moe_ink2(12, 14, 300, 8, 16, 2048, 768, 1);  /* Q4_K and Q6_K at 128-row tiles (32 rows an expert and more) */
     /* a prompt's rows of a layer in one call, down by slices (coli_cuda_moe_cols_async): Qwen3.8's shape, 40 experts,
      * the 64-row tiles (S 100) and the 128-row ones (S 2100), against one call of every output */
     for (int g : {42, 16}) for (int S : {100, 2100}) bench_moe(g, 42, S, 10, 40, 2560, 640, 0, 1);
@@ -837,6 +870,7 @@ int main(void) {
             for (size_t k = 0; k < sizeof bs / sizeof *bs; k++) check(bt[i], bs[k][0], bs[k][1], 1);
     }
     cudaFree(g_tab);
+    printf("the batched launch checked bit for bit on %d shapes\n", g_batch_ok);
     printf(fails ? "FAILED: %d\n" : "OK\n", fails);
     return fails != 0;
 }

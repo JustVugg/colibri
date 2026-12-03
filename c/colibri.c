@@ -4594,10 +4594,6 @@ static int uring_finalize_load(UringBatch *b,int li,int publish_eid){
     if(publish_eid) s->eid=l->eid;
     l->finalized=1; return 0;
 }
-static int uring_wait_all(UringBatch *b){
-    for(int i=0;i<b->nload;i++) if(uring_wait_load(b,i)<0) return -1;
-    return 0;
-}
 #endif
 
 /* ============================ PIPE: load ‖ matmul ============================
@@ -4737,12 +4733,6 @@ static void pipe_dispatch(Model *m,int layer,const int *eids,int njobs){
  * VK block computes ready experts first): callers still pipe_wait() before touching
  * the slab. Under URING completion happens inside finalize, there is no flag to
  * peek — report not-ready and let the wait do the work. */
-static inline int pipe_ready(int q){
-#ifdef __linux__
-    if(g_uring) return 0;
-#endif
-    return atomic_load_explicit(&g_pp.ready[q],memory_order_acquire)!=0;
-}
 static inline void pipe_wait(int q){
 #ifdef __linux__
     if(g_uring){

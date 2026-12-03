@@ -47,7 +47,7 @@ Usage (mixed: int4 gs64 gate/up, int8 down -- the #1370 experiment):
   python tools/convert_qwen36.py --model <hf> --out ./qwen36_i4_gs64_d8 --ebits 4 --gs 64 --down-bits 8
 """
 
-import argparse, json, math, os, re, struct, sys, tempfile
+import argparse, json, os, re, struct, sys, tempfile
 from pathlib import Path
 
 # Windows: force UTF-8 output

@@ -26,7 +26,7 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 static uint64_t rng = 88172645463325252ULL;
 static inline uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint32_t)rng; }
 static uint16_t f16_of(float v) { return (uint16_t)_cvtss_sh(v, 0); }
-static const int TYPES[] = {GQ_IQ4_XS, GQ_IQ2_XXS, GQ_IQ2_XS, GQ_IQ2_S, GQ_IQ3_XXS, GQ_IQ3_S, GQ_Q4_K, GQ_Q5_K, GQ_Q6_K, GQ_Q3_K, GQ_Q8_0, GQ_IQ4_NL, GQ_Q2_0, GQ_Q5_0, GQ_Q5_1};
+static const int TYPES[] = {GQ_IQ4_XS, GQ_IQ2_XXS, GQ_IQ2_XS, GQ_IQ2_S, GQ_IQ3_XXS, GQ_IQ3_S, GQ_IQ1_S, GQ_Q4_K, GQ_Q5_K, GQ_Q6_K, GQ_Q3_K, GQ_Q8_0, GQ_IQ4_NL, GQ_Q2_0, GQ_Q5_0, GQ_Q5_1};
 /* rows of type t with random codes and sane f16 scales */
 static void fill(int t, uint8_t *w, int rows, int I) {
     const int bb = GQ_TYPES[t].bytes, nb = I / GQ_TYPES[t].blck;

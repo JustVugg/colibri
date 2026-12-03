@@ -413,6 +413,27 @@ static void test_ew_gate(void) {
 /* A diffusion step's attention (vkc_attn_full, Qwen-Image's DiT): S query rows, each over
  * all T key rows, token-major in one buffer (q, then k and v at their offsets), heads of
  * hd; S and T away from the shader's tiles of 64. */
+/* #2793: a scratch buffer grown (vkc_reserve) after the open frame has used it. Freeing the old one submits that
+ * frame; the caller goes on recording, so the frame must be open again: the op after it is recorded and run. */
+static void test_reserve_in_frame(void) {
+    int n = 512;
+    float *a = fvec(n, 2.f), *b = fvec(n, 2.f), *ref = malloc(n * sizeof *ref);
+    for (int i = 0; i < n; i++) ref[i] = a[i] + 2.f * b[i];
+    VkcBuf *ab = up(a, n), *bb = up(b, n), *s = NULL;
+    VkcEw p = {VKC_EW_ADD, n, n, 1, 0, 0, 0, 0, 0, 0, 0, 1.f};
+    int ok = vkc_reserve(&s, (size_t)n * 4, VKC_DEV) && vkc_begin();
+    ok = ok && vkc_ew(s, ab, bb, NULL, NULL, &p);                 /* the frame has used s */
+    int grown = ok && vkc_reserve(&s, (size_t)4 * n * 4, VKC_DEV);   /* frees it: the frame goes off */
+    int op1 = grown && vkc_ew(ab, ab, bb, NULL, NULL, &p);        /* the caller's next ops */
+    int op2 = op1 && vkc_ew(s, ab, bb, NULL, NULL, &p);
+    vkc_submit(1);
+    float *y = down(s, 0, n);
+    double err = relerr(y, ref, n, 1e-3);
+    CHECK(ok && grown && op1 && op2 && vkc_bytes(s) >= (size_t)4 * n * 4 && err < 1e-6,
+          "reserve in an open frame: ok %d grown %d ops %d %d, err %.2e", ok, grown, op1, op2, err);
+    free(y); vkc_free(ab); vkc_free(bb); vkc_free(s); free(a); free(b); free(ref);
+}
+
 static void test_attn_full_k(int S, int T, int H, int hd, int coop);
 static void test_attn_full(int S, int T, int H, int hd) { test_attn_full_k(S, T, H, hd, 0); }
 static void test_attn_full_k(int S, int T, int H, int hd, int coop) {
@@ -4582,6 +4603,30 @@ static void test_prewarm_moe(void) {
     printf("prewarm moe: chain_moe pipelines made: %llu, %llu, then %llu at first use\n", s1.moe_pipes - s0.moe_pipes,
            s2.moe_pipes - s1.moe_pipes, s3.moe_pipes - s2.moe_pipes);
 }
+#include "../omp_tune.h"
+#include "../vk_dmoe.h"
+/* The places of the hybrid steps' CPU sums (vk_dmoe.h, vkc_hyb_slot): a decode step's the next
+ * of VKC_HYB_SLOTS in turn, a prompt chunk's after them, and a place the frame being recorded
+ * has read already sends that frame off first. A device keeps host memory a frame has read in
+ * its caches: an RTX PRO 4000's second step of a frame to read one place read the step
+ * before's sum. */
+static void test_hyb_slots(void) {
+    VkcDmoe d; memset(&d, 0, sizeof d); d.D = 64;
+    int ok = vkc_begin(), own = 1;
+    const unsigned long long f0 = vkc_serial();
+    size_t at[VKC_HYB_SLOTS];
+    for (int k = 0; k < VKC_HYB_SLOTS && ok; k++) {
+        at[k] = vkc_hyb_slot(&d, 0);
+        own &= at[k] == (size_t)k * VKC_DMOE_ROWS * 64;
+    }
+    CHECK(ok && own && vkc_serial() == f0, "hyb slots: a frame's first %d decode steps take places of their own, the frame open", VKC_HYB_SLOTS);
+    CHECK(vkc_hyb_slot(&d, 0) == 0 && vkc_serial() == f0 + 1, "hyb slots: a place the frame read already sends it off first");
+    const size_t b0 = vkc_hyb_slot(&d, 1);
+    CHECK(b0 == (size_t)VKC_HYB_SLOTS * VKC_DMOE_ROWS * 64 && vkc_serial() == f0 + 1, "hyb slots: a prompt chunk's place after the decode's");
+    CHECK(vkc_hyb_slot(&d, 1) == b0 && vkc_serial() == f0 + 2, "hyb slots: the chunk's place again in one frame: the frame off first");
+    CHECK(vkc_hyb_slot(&d, 0) == (size_t)VKC_DMOE_ROWS * 64 && vkc_serial() == f0 + 2, "hyb slots: the next decode place, read in an earlier frame");
+    CHECK(vkc_submit(1), "hyb slots: the frames done");
+}
 int main(int argc, char **argv) {
     test_hyb_gate();   /* no device needed */
     const char *spv = argc > 1 ? argv[1] : "shaders/qmatmul.spv";
@@ -4614,6 +4659,7 @@ int main(int argc, char **argv) {
         vkc_shutdown(); coli_vk_shutdown(); return 0;
     }
     test_prewarm_moe();   /* first: no chain_moe pipeline made before it */
+    test_hyb_slots();
     int fmts[4] = {1, 4, 10, 11};
     VkcStats sv0; vkc_stats(&sv0);
     for (int k = 0; k < 4; k++) {
@@ -5110,6 +5156,7 @@ int main(int argc, char **argv) {
         printf("attn full coop done\n");
     } else printf("attn full coop: no matrix units here\n");
     test_ew_gate();
+    test_reserve_in_frame();
     test_vae_ops(5, 7, 3, 0, 0, 5); test_vae_ops(5, 7, 3, 1, 3, 4); test_vae_ops(4, 4, 16, 1, 0, 8);
     printf("vae ops done\n");
     /* few experts: one subgroup takes a row where E fits four subgroups' lanes (last: their

@@ -19,6 +19,8 @@ COVERED_FILES = (
     "cuda_dflash.cuh",
     "cuda_dsv4c.cuh",
     "cuda_glm53c.cuh",
+    "cuda_inkc.cuh",
+    "cuda_k3c.cuh",
 )
 
 _COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
