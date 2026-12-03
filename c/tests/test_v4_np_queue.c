@@ -41,6 +41,11 @@ void coli_v4_np_test_score_conf(ColiExpertStore *store, const ColiDeepSeekV4Laye
 void coli_v4_np_test_router(int k);
 void coli_v4_np_test_work(ColiExpertStore *store, ColiExpertKey key, int rank, float conf,
                           uint32_t stamp);
+void coli_v4_np_test_rrb(const unsigned char *tier, int decode, double *prof);
+int coli_v4_np_test_rrb_route(float *route_weights, int *indices, const float *input,
+                              const uint16_t *raw_gate, const float *bias,
+                              ColiExpertStore *store, int layer, int n, int d,
+                              int topk, float route_scale, const float *logits);
 
 enum { APPEND, REPLACE, PRUNE, RESET };   /* = V4_NP_APPEND.. in the unit */
 enum { QUEUED, DROPPED, KEPT, STALE, TOKSTART, FULL, NQ };   /* = V4_NPQ_* */
@@ -718,6 +723,80 @@ static void test_depth2(void) {
     coli_v4_np_test_depth(1, 4);
 }
 
+/* V4_ROUTE_RES_BIAS: unset, empty, 0,0, refused, or non-decode rows route
+ * identically to unbiased selection; decode rows with bias on favor VRAM
+ * experts and penalize file experts while keeping mixing weights equal to the
+ * router's unbiased sqrt(softplus) scores. */
+static void test_rrb(void) {
+    enum { RE = 24, RK = 6 };
+    unsigned char tier[RE];
+    for (int e = 0; e < RE; e++) tier[e] = (unsigned char)(e % 3);   /* 0 file, 1 RAM, 2 VRAM */
+    uint32_t rng = 0x51a7f00du;
+    float bias[RE], logits[RE], s[RE], w[RK], w_exact[RK];
+    int idx[RK], idx_exact[RK];
+    const uint16_t unused_gate = 0;
+    const float unused_hidden = 0.0f;
+
+    /* Arms: unset, 0,0, bad/refused, on with decode=0, on with decode=1 */
+    const char *vals[5] = {"", "0,0", "bad", "0.5,0.5", "0.5,0.5"};
+    const int decode[5] = {1, 1, 1, 0, 1};
+    for (int a = 0; a < 5; a++) {
+        setenv("V4_ROUTE_RES_BIAS", vals[a], 1);
+        coli_v4_np_test_rrb(tier, decode[a], NULL);
+        int differ = 0, bad = 0;
+        for (int row = 0; row < 32; row++) {
+            for (int e = 0; e < RE; e++) {
+                rng = rng * 1664525u + 1013904223u;
+                bias[e] = 0.5f * ((float)((rng >> 8) & 0xffff) / 32768.0f - 1.0f);
+                rng = rng * 1664525u + 1013904223u;
+                logits[e] = 4.0f * ((float)((rng >> 8) & 0xffff) / 32768.0f - 1.0f);
+                s[e] = sqrtf(fmaxf(logits[e], 0.0f) + log1pf(expf(-fabsf(logits[e]))));
+            }
+            int rc = coli_v4_np_test_rrb_route(w, idx, &unused_hidden, &unused_gate, bias,
+                                               NULL, 0, RE, 1, RK, 1.5f, logits);
+            int rc_ex = coli_v4_route_bf16_logits(w_exact, idx_exact, &unused_hidden,
+                                                  &unused_gate, bias, NULL, RE, 1, RK, 1.5f, logits);
+            bad += rc != 0 || rc_ex != 0;
+            if (memcmp(idx, idx_exact, sizeof idx) != 0 ||
+                memcmp(w, w_exact, sizeof w) != 0)
+                differ++;
+            if (a == 4) {
+                /* Verify biased picks and unbiased mixing weights */
+                unsigned char taken[RE] = {0};
+                float total = 0.0f;
+                for (int k = 0; k < RK; k++) {
+                    int best = -1;
+                    float best_sel = -1e30f;
+                    for (int e = 0; e < RE; e++) {
+                        float eff = bias[e] + (tier[e] == 2 ? 0.5f : tier[e] == 0 ? -0.5f : 0.0f);
+                        if (!taken[e] && (best < 0 || s[e] + eff > best_sel)) {
+                            best = e;
+                            best_sel = s[e] + eff;
+                        }
+                    }
+                    taken[best] = 1;
+                    bad += idx[k] != best;
+                    total += s[best];
+                }
+                for (int k = 0; k < RK; k++)
+                    bad += fabsf(w[k] - s[idx[k]] / total * 1.5f) > 1e-5f * w[k];
+            }
+        }
+        double prof[4];
+        coli_v4_np_test_rrb(NULL, 0, prof);
+        if (a < 4)
+            CHECK(!bad && !differ && prof[0] == 0.0,
+                  "rrb arm=%d (%s decode=%d): bad=%d differ=%d picks=%.0f",
+                  a, vals[a], decode[a], bad, differ, prof[0]);
+        else
+            CHECK(!bad && differ > 0 && prof[0] == 32 * RK && prof[1] > 16 * RK && prof[3] < 8 * RK,
+                  "rrb on decode=1: bad=%d differ=%d picks=%.0f vram=%.0f ram=%.0f file=%.0f",
+                  bad, differ, prof[0], prof[1], prof[2], prof[3]);
+    }
+    unsetenv("V4_ROUTE_RES_BIAS");
+    coli_v4_np_test_rrb(NULL, 0, NULL);
+}
+
 int main(void) {
     setup_layers();
     test_default_replace();
@@ -733,6 +812,7 @@ int main(void) {
     test_online();
     test_work();
     test_no_credit();
+    test_rrb();
     if (failures) {
         printf("v4 np queue: %d FAILURES\n", failures);
         return 1;

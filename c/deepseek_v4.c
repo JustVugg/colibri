@@ -7954,6 +7954,121 @@ static void v4d2_routes_keep(const int *ids, const float *route_weights, int row
     routes->filled = 1;
 }
 
+/* ---- V4_ROUTE_RES_BIAS=<b_vram>[,<b_file>] (opt-in; default off; NOT exact) ----
+ * Cache-aware routing for decode MoE, reimplemented from the idea in
+ * musicurgy/delta-inference-engine (MIT; no code taken): the top-k picks on
+ * score + gate_bias + b_vram for an expert with a VRAM mirror now - b_file for
+ * one neither in VRAM nor in a RAM slot (its read goes to storage), while the
+ * mixing weights stay the router's own unbiased scores (route_bf16_core keeps
+ * selection and weights apart, so only the bias array it reads changes).
+ * Single-token non-hash decode rows only (v4_np_decode): prompts, hash layers
+ * and batched prefill keep exact routing. The effective bias is rebuilt from
+ * live residency on every routed layer, so it follows the cache as it changes.
+ * Unset, empty or "0,0": off, and the router reads the model's gate_bias as
+ * before. The source runs 0.10-0.28 on the same sqrt(softplus) scores and
+ * reports a quality cost.
+ * "In VRAM" = a complete resident mirror (coli_v4_gpu_mirror_bitmap). Counting
+ * loading and transient-ring entries too was measured slower (picks then wait
+ * on in-flight loads). */
+static float v4_rrb_vram, v4_rrb_file;
+static int v4_rrb_read;
+static double g_v4_rrb_prof[4];   /* decode picks under the bias: total, VRAM, RAM, file */
+#ifdef COLI_V4_NP_TEST
+static const unsigned char *v4_rrb_test_tier;   /* tests: the tier row (2/1/0) of every layer */
+#endif
+static int v4_rrb_enabled(void) {
+    if (!v4_rrb_read) {
+        const char *s = getenv("V4_ROUTE_RES_BIAS");
+        float v[2] = {0.0f, 0.0f};
+        char *end = NULL;
+        v4_rrb_read = 1;
+        v4_rrb_vram = v4_rrb_file = 0.0f;
+        if (!s || !*s) return 0;
+        v[0] = strtof(s, &end);
+        int bad = end == s;
+        if (!bad && *end == ',') {
+            const char *second = end + 1;
+            v[1] = strtof(second, &end);
+            bad = end == second;
+        }
+        if (bad || *end || !(v[0] >= 0.0f && v[0] <= 4.0f) || !(v[1] >= 0.0f && v[1] <= 4.0f)) {
+            fprintf(stderr, "v4_route_res_bias V4_ROUTE_RES_BIAS=%s refused (<b_vram>[,<b_file>], "
+                            "each 0..4; 0,0 = off): routing stays exact\n", s);
+            return 0;
+        }
+        v4_rrb_vram = v[0];
+        v4_rrb_file = v[1];
+        if (v[0] > 0.0f || v[1] > 0.0f)
+            fprintf(stderr, "v4_route_res_bias NOT EXACT, decode only: +%g on the score of "
+                            "every expert with a VRAM mirror, -%g on those neither in VRAM nor "
+                            "in RAM, for the pick only (the weights stay the router's); the "
+                            "output depends on residency\n", v[0], v[1]);
+    }
+    return v4_rrb_vram > 0.0f || v4_rrb_file > 0.0f;
+}
+
+/* eff[0..n) = bias + the residency terms of `layer`; tier[0..n) (out) 2 = VRAM,
+ * 1 = RAM or unknown, 0 = file. n <= 256. */
+static void v4_rrb_build(float *eff, unsigned char *tier, ColiExpertStore *store,
+                         int layer, const float *bias, int n) {
+    memset(tier, 1, (size_t)n);
+#ifdef COLI_V4_NP_TEST
+    if (v4_rrb_test_tier) memcpy(tier, v4_rrb_test_tier, (size_t)n);
+    else
+#endif
+    {
+#ifdef COLI_V4_GPU_TIER
+        uint8_t bits[(64 * 256 + 7) / 8];
+        if (store && store->gpu && layer >= 0 && layer < 64) {
+            memset(bits, 0, ((size_t)(layer + 1) * n + 7) / 8);
+            coli_v4_gpu_mirror_bitmap(store, bits, layer + 1, n);
+            for (int e = 0; e < n; e++) {
+                size_t cell = (size_t)layer * n + e;
+                if (bits[cell >> 3] & (1u << (cell & 7))) tier[e] = 2;
+            }
+        }
+#endif
+        /* -1 (a store this probe cannot read) stays 1: no penalty on a guess */
+        if (v4_rrb_file > 0.0f && store)
+            for (int e = 0; e < n; e++)
+                if (tier[e] != 2 &&
+                    coli_v4_expert_store_resident(store, (ColiExpertKey){layer, e}) == 0)
+                    tier[e] = 0;
+    }
+    for (int e = 0; e < n; e++)
+        eff[e] = (bias ? bias[e] : 0.0f) +
+                 (tier[e] == 2 ? v4_rrb_vram : tier[e] == 0 ? -v4_rrb_file : 0.0f);
+}
+#ifdef COLI_V4_NP_TEST
+/* tests/test_v4_np_queue.c: V4_ROUTE_RES_BIAS read again, `tier` (NULL: the
+ * store's own) as every layer's residency, decode = v4_np_decode; prof (may be
+ * NULL) takes the pick counters and clears them. */
+void coli_v4_np_test_rrb(const unsigned char *tier, int decode, double *prof) {
+    v4_rrb_read = 0;
+    v4_rrb_test_tier = tier;
+    v4_np_decode = decode;
+    if (prof) memcpy(prof, g_v4_rrb_prof, sizeof g_v4_rrb_prof);
+    memset(g_v4_rrb_prof, 0, sizeof g_v4_rrb_prof);
+}
+int coli_v4_np_test_rrb_route(float *route_weights, int *indices, const float *input,
+                              const uint16_t *raw_gate, const float *bias,
+                              ColiExpertStore *store, int layer, int n, int d,
+                              int topk, float route_scale, const float *logits) {
+    float eff[256];
+    unsigned char tier[256];
+    int rrb = v4_np_decode && n <= 256 && v4_rrb_enabled();
+    if (rrb) v4_rrb_build(eff, tier, store, layer, bias, n);
+    int rc = coli_v4_route_bf16_logits(route_weights, indices, input, raw_gate,
+                                       rrb ? eff : bias, NULL, n, d, topk,
+                                       route_scale, logits);
+    if (rrb && !rc) {
+        g_v4_rrb_prof[0] += topk;
+        for (int i = 0; i < topk; i++) g_v4_rrb_prof[3 - tier[indices[i]]] += 1.0;
+    }
+    return rc;
+}
+#endif
+
 static int moe_token_pipeline(float *output,
                               const ColiDeepSeekV4LayerWeights *weights,
                               const ColiDeepSeekV4Config *config,
@@ -8025,20 +8140,28 @@ static int moe_token_pipeline(float *output,
         for (int i = 0; i < topk; i++)
             indices[i] = (int)table[(size_t)token * topk + i];
     int gpu_route = 0;
+    float rrb_eff[256];
+    unsigned char rrb_tier[256];
+    int rrb = !result && v4_np_decode && !weights->plan.uses_hash_router &&
+              n <= 256 && v4_rrb_enabled();
+    if (rrb) v4_rrb_build(rrb_eff, rrb_tier, store, weights->plan.layer, bias, n);
+    const float *route_bias = rrb ? rrb_eff : bias;
 #ifndef COLI_V4_DISABLE_BF16_ROUTE
     if (!result) {
 #ifdef COLI_V4_GPU_TIER
         /* The CUDA router mirror (f32 gate/bias) dispatches through
          * dsv4_cuda_route when this layer uploaded one; any shape/mirror
-         * mismatch returns non-zero and the CPU bf16 route below takes over. */
-        if (coli_v4_gpu_route(route_weights, indices, input, weights, bias,
-                              weights->plan.uses_hash_router ? indices : NULL,
-                              n, d, topk, config->routed_scaling_factor) == 0)
+         * mismatch returns non-zero and the CPU bf16 route below takes over.
+         * V4_ROUTE_RES_BIAS swaps in a per-step residency bias on decode rows
+         * so it bypasses the static device bias mirror. */
+        if (!rrb && coli_v4_gpu_route(route_weights, indices, input, weights, bias,
+                                      weights->plan.uses_hash_router ? indices : NULL,
+                                      n, d, topk, config->routed_scaling_factor) == 0)
             gpu_route = 1;
         else
 #endif
             result = coli_v4_route_bf16(
-                route_weights, indices, input, raw_gate, bias,
+                route_weights, indices, input, raw_gate, route_bias,
                 weights->plan.uses_hash_router ? indices : NULL,
                 n, d, topk, config->routed_scaling_factor);
         if (result && !moe_reason()[0])
@@ -8049,10 +8172,14 @@ static int moe_token_pipeline(float *output,
     }
 #else
     if (!result) result = coli_v4_route(
-        route_weights, indices, input, gate, bias,
+        route_weights, indices, input, gate, route_bias,
         weights->plan.uses_hash_router ? indices : NULL,
         n, d, topk, config->routed_scaling_factor);
 #endif
+    if (rrb && !result) {
+        g_v4_rrb_prof[0] += topk;
+        for (int i = 0; i < topk; i++) g_v4_rrb_prof[3 - rrb_tier[indices[i]]] += 1.0;
+    }
     /* V4_NP_ONLINE: the router's own top-k */
     if (!result && v4_np_decode && !weights->plan.uses_hash_router)
         v4_np_online_observe(weights->plan.layer, indices, route_weights, topk, n);
@@ -8865,6 +8992,10 @@ static int block_token_pipeline(float *output_hc,
     if (dprof && weights->plan.layer == 0 && dp_layers) {
         fprintf(stderr, "decprof position=%d layers=%d hc=%.0f attn=%.0f moe=%.0f ms\n",
                 position - 1, dp_layers, dp_hc * 1e3, dp_attn * 1e3, dp_moe * 1e3);
+        if (g_v4_rrb_prof[0] > 0)
+            fprintf(stderr, "rbiasprof picks=%.0f vram=%.0f ram=%.0f file=%.0f\n",
+                    g_v4_rrb_prof[0], g_v4_rrb_prof[1], g_v4_rrb_prof[2], g_v4_rrb_prof[3]);
+        memset(g_v4_rrb_prof, 0, sizeof(g_v4_rrb_prof));
         dp_hc = dp_attn = dp_moe = 0; dp_layers = 0;
     }
 #define DP_MARK(acc) do { if (dprof) { clock_gettime(CLOCK_MONOTONIC, &dp1); acc += (dp1.tv_sec - dp0.tv_sec) + (dp1.tv_nsec - dp0.tv_nsec) * 1e-9; dp0 = dp1; } } while (0)
