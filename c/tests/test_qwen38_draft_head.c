@@ -96,28 +96,28 @@ int main(void){
     }
 
     printf("the draft\n");
-    ck(q38_mtp_best_token(&m,x)==whole,"without a list: the best of the whole vocabulary");
+    ck(q38_mtp_best_token(&m,x,NULL,0,0.f,1.f)==whole,"without a list: the best of the whole vocabulary");
     {
         DraftVocab *v=draft_vocab_new(V,V);
         m.draft_vocab=v;
         ck(v->list_n==V,"a list as long as the vocabulary has every token");
-        ck(q38_mtp_best_token(&m,x)==whole,"a list of every token: the best of the whole vocabulary");
+        ck(q38_mtp_best_token(&m,x,NULL,0,0.f,1.f)==whole,"a list of every token: the best of the whole vocabulary");
         draft_vocab_free(v);
 
         v=draft_vocab_new(V,40); m.draft_vocab=v;
         ck(v->list_n==40,"a list of 40 tokens");
         int best=v->list[0];
         for(int j=1;j<v->list_n;j++)if(logit[v->list[j]]>logit[best])best=v->list[j];
-        ck(q38_mtp_best_token(&m,x)==best,"a short list: the best listed token");
+        ck(q38_mtp_best_token(&m,x,NULL,0,0.f,1.f)==best,"a short list: the best listed token");
 
         int others[]={(whole+1)%V,(whole+2)%V,(whole+3)%V,(whole+4)%V};   /* the overall best is not listed */
         int best_of_others=others[0];
         for(int j=1;j<4;j++)if(logit[others[j]]>logit[best_of_others])best_of_others=others[j];
         set_list(v,others,4);
-        ck(q38_mtp_best_token(&m,x)==best_of_others,"a list without the overall best gives the best listed token");
+        ck(q38_mtp_best_token(&m,x,NULL,0,0.f,1.f)==best_of_others,"a list without the overall best gives the best listed token");
 #ifdef COLI_VULKAN
         g_vk_chain=1;
-        ck(q38_mtp_best_token(&m,x)==whole,"with the dense chain on: the best of the whole vocabulary, the list not read");
+        ck(q38_mtp_best_token(&m,x,NULL,0,0.f,1.f)==whole,"with the dense chain on: the best of the whole vocabulary, the list not read");
         g_vk_chain=0;
 #endif
 
@@ -140,7 +140,7 @@ int main(void){
             set_list(v,ties[k].ids,ties[k].n);
             char what[128];
             snprintf(what,sizeof what,"a tie goes to the lower id: %s",ties[k].what);
-            ck(q38_mtp_best_token(&m,x)==7,what);
+            ck(q38_mtp_best_token(&m,x,NULL,0,0.f,1.f)==7,what);
         }
         draft_vocab_free(v); m.draft_vocab=NULL;
     }
@@ -175,7 +175,7 @@ int main(void){
         int listed[]={(top+5)%V16,top,(top+40)%V16,(top+100)%V16};
         set_list(v,listed,4);
         r.draft_vocab=v;
-        ck(q38_mtp_best_token(&r,x)==top,"a list with the best token of the whole vocabulary drafts that token");
+        ck(q38_mtp_best_token(&r,x,NULL,0,0.f,1.f)==top,"a list with the best token of the whole vocabulary drafts that token");
         draft_vocab_free(v);
     }
 #endif
