@@ -1603,6 +1603,39 @@ backend object `ffffe03fd660901c8758f45bb47ef6d31dbbef6249eb1987ac814e43abf43390
 binary `31d649470cff71e6f87387801880b4034879bd0005d5b0157bb77011ce0cc887`.
 Current-candidate applicability and ownership-gate review remain pending.
 
+The independent matrix review accepted production process-owned mapping
+lifetime, registered CPU fallback, applicable synthetic GPU lifetime,
+async applicability and shutdown for the stated CLI/serve contract. It
+blocked on proving the registration-conflict path and on source-linked
+four-fixture provenance. The new test-only overlap hook records the expected
+up-range against the intended existing range **with a prior staged range**
+inside `stage_registration`; the fixture requires that observation, refused
+publication and preservation of the prior owner. The four-fixture runner now
+prints JSON records for source, backend object and test binary SHA-256 and
+successful exit codes; the settled candidate passed all four. It does not hash
+every transitive header and deletes temporary binaries; preserve the printed
+manifest if repeating a qualification run. Key identities: engine
+`a244f3d07aaa6f0c9d706e835721eb441438daf83b8c2e89f1780c539aada4a4`,
+backend `a828429d7cdc4e038bf1ab771c5aafb54d8d3286a53178cf74da431961198104`,
+header `737c28c4a61737c69407fcecd2f7ad628487b3ad31a5f64f1e4b1d306b304d94`,
+backend object `62b2ea9467bef6ad7a4aea67137b4110002231b5d76f9e0f101f81badcd22a0e`,
+expert test `0150c6becf8c7680bcb732aa2657180015aff55f266e4440658a85a73cc2e7c0`
+and binary `f83bcc7805f38d4fb0f2d5b33a820b555bbec25ae6566f6775c1666ccb8d1fb9`.
+Registered fallback test source
+`3a9d2230632661e4486ed40514f921f36995584e7512fdadb9f282fbf6ff6bef`,
+binary `06494629bc7996c96432d8f7186f6fdfd455f2d920ae98090049ea0969b129ad`;
+dispatch-failure test source
+`374fd7ce618040516dd71ece7b01c592f92039dfb6fef0640bc3036e9d9165e9`,
+binary `db0719157e82455dc647ff46ef708e67ae9430262757b365d9704aabf64b2a60`;
+unregistered observation source
+`f4236ec4ba32059fc204ffdf652415dd22e77a636c6a3f6c1d76304bfde17277`,
+binary `4f0b8955ed4124386de7db333e6eabe419b1c813e0a054ba0c9b844d982ea775`.
+The lifecycle-only suite was relinked with the same backend object and rerun
+under 90 seconds, exit 0, binary
+`a899c69b6558bb2ba85d20f582efc84f979ed0152054b695d77af719857ab61a`.
+The new hook, runner provenance and overall gate require independent review;
+the gate is not yet approved.
+
 ### Phase E2 — unified observer implementation and deterministic checks
 
 - Add trace interfaces behind a disabled-by-default build/runtime gate, bounded

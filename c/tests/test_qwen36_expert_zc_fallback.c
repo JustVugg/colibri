@@ -5,8 +5,8 @@
 #undef main
 #include <assert.h>
 
-#if !defined(COLI_METAL) || defined(NDEBUG)
-#error "requires Metal and enabled assertions"
+#if !defined(COLI_METAL) || !defined(COLI_METAL_LIFETIME_TEST) || defined(NDEBUG)
+#error "requires Metal lifetime test hooks and enabled assertions"
 #endif
 
 int main(void) {
@@ -55,7 +55,9 @@ int main(void) {
     assert(coli_metal_register_checked(base,3*PAGE));
     coli_metal_unregister(base);
     assert(coli_metal_register_checked(base+SPAN+2*PAGE,PAGE));
+    coli_metal_test_watch_registration_overlap(base+SPAN,base+SPAN+2*PAGE);
     q36_iq2_zc_register(&m);
+    assert(coli_metal_test_registration_overlap_seen());
     assert(g_iq2_zc_state==2 && g_iq2_zc_failed &&
            !g_iq2_zc_intervals && !g_iq2_zc_bytes);
     assert(!q36_iq2_expert_metal_enabled());

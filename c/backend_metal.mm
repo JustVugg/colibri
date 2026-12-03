@@ -1077,6 +1077,16 @@ static void *g_test_drain_base;
 static size_t g_test_drain_leases;
 static bool g_test_fail_iq2_dispatch;
 static int g_test_iq2_dispatch_failures;
+static void *g_test_overlap_base, *g_test_overlap_existing;
+static bool g_test_overlap_seen;
+extern "C" void coli_metal_test_watch_registration_overlap(void *base, void *existing) {
+  std::lock_guard<std::mutex> lk(g_test_hook_mtx);
+  g_test_overlap_base=base; g_test_overlap_existing=existing; g_test_overlap_seen=false;
+}
+extern "C" int coli_metal_test_registration_overlap_seen(void) {
+  std::lock_guard<std::mutex> lk(g_test_hook_mtx);
+  return g_test_overlap_seen ? 1 : 0;
+}
 extern "C" void coli_metal_test_fail_next_iq2_dispatch(void) {
   std::lock_guard<std::mutex> lk(g_test_hook_mtx);
   g_test_fail_iq2_dispatch=true; g_test_iq2_dispatch_failures=0;
@@ -1424,7 +1434,15 @@ static bool stage_registration(void *base, size_t len, std::vector<Slab> &pendin
        * refused: either can invalidate an old caller-owned mapping. */
       if (lo==rlo && len==r->len)
         return r->state==SlabState::Active ? 1 : 0;
-      if (lo < rhi && rlo < hi) return 0;
+      if (lo < rhi && rlo < hi) {
+#ifdef COLI_METAL_LIFETIME_TEST
+        { std::lock_guard<std::mutex> test(g_test_hook_mtx);
+          if (base==g_test_overlap_base && r->base==g_test_overlap_existing &&
+              !pending.empty()) g_test_overlap_seen=true;
+        }
+#endif
+        return 0;
+      }
     }
   }
   id<MTLBuffer> b = [g_dev newBufferWithBytesNoCopy:base length:len
