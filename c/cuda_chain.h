@@ -671,11 +671,19 @@ typedef struct ColiCudaChainOps {
     /* INT8 GPU KV cache (per-(head,pos) FP32 scale at KVH*cap*hd) */
     int  (*kv_copy_i8)(CcBuf *dst, CcBuf *src, CcBuf *dst2, CcBuf *src2, int pos_base, int S, int heads, int cap, int len);
     int  (*attn_i8)(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, const CcAttn *p);
+    /* GPU-native logit presence & repeat penalty (Q38_PRESENCE_PENALTY / Q38_REPEAT_PENALTY, stepgraph-safe) */
+    int  (*logit_penalty)(CcBuf *logits, size_t off, CcBuf *pen, int n, int rows);
 } ColiCudaChainOps;
 /* sample_rows' output (C and C++ alike). flags: bit0 more candidates than cap (n = cap), bit1
- * the max or the sum not finite. sum: the double sum of every p; last: the last bucket kept. */
-typedef struct { float mx; int n; int flags; int last; double sum; double pad; } CcSampleHdr;
+ * the max or the sum not finite. sum: the double sum of every p; last: the last bucket kept.
+ * picked: 1-based token id (token_id + 1) when the GPU also sorted the nucleus and drew the token
+ * (prm[3] == 1.f, prm[2] = u); 0 when the host should run serve_nucleus_cand + serve_draw
+ * (also ABI-safe with older DLLs that zeroed the trailing `double pad`). */
+typedef struct { float mx; int n; int flags; int last; double sum; int picked; int pad; } CcSampleHdr;
 typedef struct { int id; float lg; } CcSampleCand;
+#define CC_PENALTY_MAX 2048
+typedef struct { int count; float pres_pen; float rep_pen; int pad; } CcPenaltyHdr;
+#define CC_PENALTY_BYTES (sizeof(CcPenaltyHdr) + (size_t)CC_PENALTY_MAX * sizeof(int))
 #define CC_SAMPLE_CAP 16384
 #define CC_SAMPLE_P 64   /* blocks a row */
 #define CC_SAMPLE_ROW(cap) (sizeof(CcSampleHdr) + (size_t)(cap) * sizeof(CcSampleCand))
@@ -1205,6 +1213,13 @@ static inline int cc_kv_copy_i8(CcBuf *dst, CcBuf *src, CcBuf *dst2, CcBuf *src2
 }
 static inline int cc_attn_i8(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, const CcAttn *p) {
     return cc_kv8_ready() ? cc_ops()->attn_i8(q, kc, vc, o, gate, sel, p) : 0;
+}
+static inline int cc_logit_penalty_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return CC_OPS_HAS(t, logit_penalty);
+}
+static inline int cc_logit_penalty(CcBuf *logits, size_t off, CcBuf *pen, int n, int rows) {
+    return cc_logit_penalty_ready() ? cc_ops()->logit_penalty(logits, off, pen, n, rows) : 0;
 }
 #endif
 
