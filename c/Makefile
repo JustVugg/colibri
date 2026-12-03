@@ -824,6 +824,8 @@ VK_SPV   += shaders/chain_sconv.spv shaders/chain_relattn.spv shaders/chain_rela
 VK_SPV   += shaders/chain_attnb.spv
 # a grid of copy regions in one dispatch (made on first use; vk_chain.c, chain_copy2d.comp)
 VK_SPV   += shaders/chain_copy2d.spv
+# prism.hadamard's activation rotation (made on first use; vk_chain.c, chain_hadamard.comp)
+VK_SPV   += shaders/chain_hadamard.spv
 # the int8/int4 prompt GEMM on the matrix units (optional at run time)
 VK_SPV   += shaders/chain_gemm.spv
 # the KV cache split between the device and the host past the device's budget
@@ -864,7 +866,8 @@ all: colibri$(EXE)
 # deterministic; ref.json is committed and comes from Moonshot's own modeling
 # code (tools/make_kimi_k3_ref.py, maintainer-run, SHA-256-pinned), so CI
 # needs neither torch nor network.  kimi_k3 builds on every platform, so
-# unlike the V4 targets this needs no support gate.
+# unlike the V4 targets this needs no support gate.  tests/kimi_k3_mirror_check.py
+# reads the routed experts from COLI_MODEL_MIRROR copies and expects the same tokens.
 .PHONY: kimi-k3-tiny-generate kimi-k3-tiny-check
 kimi-k3-tiny-generate:
 	$(PYTHON) tools/make_kimi_k3_tiny.py --output ./kimi_k3_tiny --force
@@ -872,6 +875,9 @@ kimi-k3-tiny-generate:
 
 kimi-k3-tiny-check: kimi-k3-tiny-generate kimi_k3$(EXE)
 	$(PYTHON) tests/test_kimi_k3_tiny.py \
+		--binary ./kimi_k3$(EXE) \
+		--fixture ./kimi_k3_tiny
+	$(PYTHON) tests/kimi_k3_mirror_check.py \
 		--binary ./kimi_k3$(EXE) \
 		--fixture ./kimi_k3_tiny
 	$(PYTHON) tests/test_kimi_k3_ckpt.py \
@@ -1719,8 +1725,8 @@ ifneq ($(EXE),)
 .PHONY: qwenimage
 qwenimage: qwenimage$(EXE)
 endif
-qwenimage$(EXE): qwenimage.c $(QWEN36_METAL_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(CFLAGS) qwenimage.c $(QWEN36_METAL_OBJ) $(VK_OBJ) -o qwenimage$(EXE) $(LDFLAGS) $(QWEN36_GRAPH_LDFLAGS)
+qwenimage$(EXE): qwenimage.c $(QWEN36_METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(CUDA_OBJ) .build-config
+	$(CC) $(CFLAGS) qwenimage.c $(QWEN36_METAL_OBJ) $(VK_OBJ) $(CUDA_OBJ) -o qwenimage$(EXE) $(LDFLAGS) $(QWEN36_GRAPH_LDFLAGS)
 
 tests/bench_qwenimage_metal$(EXE): tests/bench_qwenimage_metal.c $(QWEN36_METAL_OBJ) $(VK_OBJ) .build-config
 	$(CC) $(CFLAGS) $< $(QWEN36_METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS) $(QWEN36_GRAPH_LDFLAGS)
@@ -1842,6 +1848,12 @@ mimo-tiny-generate:
 
 mimo-tiny-check: mimo-tiny-generate mimo$(EXE)
 	$(PYTHON) tests/mimo_tiny_harness.py --binary ./mimo$(EXE) --fixture ./mimo_tiny
+
+# MiMo-V2.6's CUDA chain (mimo_cuchain.h) against the CPU and the oracle on the tiny fixture, on a
+# machine with a card: make CUDA=1 mimo-cuda-chain-check
+.PHONY: mimo-cuda-chain-check
+mimo-cuda-chain-check: mimo-tiny-generate mimo$(EXE)
+	$(PYTHON) tests/mimo_cuda_chain_harness.py --binary ./mimo$(EXE) --fixture ./mimo_tiny
 
 # The same fixture served: KV prefix reuse, System One photos (the windowed layers'
 # rings, pictures, nested and stale photos), and /v1/systemone and chat logprobs
@@ -2627,6 +2639,9 @@ tests/test_st_mirror$(EXE): tests/test_st_mirror.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_st_mirror_gguf$(EXE): tests/test_st_mirror_gguf.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_mirror_policy$(EXE): tests/test_mirror_policy.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_st_overlay$(EXE): tests/test_st_overlay.c

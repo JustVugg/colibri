@@ -32,7 +32,7 @@ Vulkan und auf NVIDIA-Karten über CUDA. [Welches für meinen Rechner](#which-mo
 
 ```
 $ ./coli chat
-  colibri v2.2.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
+  colibri v2.3.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
   ✓ ready in 32s · resident 9.9 GB
   › ciao!
   ◆ Ciao! Come posso aiutarti oggi?
@@ -234,14 +234,14 @@ bestimmt die Geschwindigkeit: eine schnelle NVMe hilft am meisten)
 |---|---|---|---|---|---|
 | DeepSeek V4 Flash REAP 150B: 132 der 256 Experts | `deepseek-v4-flash-reap` | 85 GB | 16 / 32 GB | CUDA, Vulkan | |
 | **DeepSeek V4 Flash** (284B): Tools | `deepseek-v4-flash` | 167 GB | 16 / 32 GB | CUDA, Vulkan | 0.93 tok/s mit 32 GB (Ryzen 7 5800X), 1.24 mit 63 GB (Ryzen 9 5950X), nur CPU; 1.5-1.6 mit CUDA (RTX 5080, 32 GB, zwei NVMe) |
-| **MiMo-V2.6 Flash** (309B): Vision und Tools | `mimo-v2.6-flash` | 172 GB | 32 / 52 GB | Vulkan | 2.34-3.37 tok/s (A, CPU) |
+| **MiMo-V2.6 Flash** (309B): Vision und Tools | `mimo-v2.6-flash` | 172 GB | 32 / 52 GB | CUDA, Vulkan | 2.34-3.37 tok/s (A, CPU) |
 | **Qwen3.8-Flash-Next** (125B + 51B n-gram): Vision und Tools | `qwen38-flash-next` | 186 GB | 24 / 32 GB | CUDA, Vulkan (auch integriert) | 1.91-2.56 tok/s mit 32-96 Experts pro Layer; 3.99 mit den optionalen int4-Experts (A, CPU) |
 | **Qwen3.8-Flash-Next** UD-IQ2_XS: 2-Bit-Experten und sein MTP-Kopf (GGUF von unsloth) | `qwen38-flash-next-iq2xs` | 80 GB | 16 / 54 GB | CUDA, Vulkan (auch integriert) | 55.8-56.6 tok/s mit CUDA, 36.3-36.7 mit Vulkan, halb auf der Karte; 7.5-8.2 auf der CPU (D) |
 | Qwen3.8-Flash-Next UD-IQ3_XXS: 3-Bit-Experten und sein MTP-Kopf (GGUF von unsloth) | `qwen38-flash-next-iq3` | 88 GB | 16 / 62 GB | CUDA, Vulkan (auch integriert) | 41.5-41.6 tok/s mit CUDA, 33.0-33.4 mit Vulkan, halb auf der Karte (D) |
 | **GLM-5.2** (744B): das Referenzmodell, mit dem MTP-Head | `glm-5.2` | 429 GB | 16 / 24 GB | CUDA, Vulkan | 0.05-0.1 tok/s kalt auf einem Laptop mit 25 GB; 1.83 auf einem Ryzen AI Max+ 395 mit 128 GB; 9.0-9.2 auf 6x RTX 5090 |
 | GLM-5.3 (744B): dieselbe Engine, ohne MTP-Head | `glm-5.3` | 419 GB | 16 / 24 GB | CUDA, Vulkan | |
 | **Inkling** (975B): int4-Experts, dichte bf16-Gewichte | `inkling` | 514 GB | 120 / 128 GB wie heruntergeladen; 25 GB nach einer [Konvertierung des dichten Teils](docs/inkling.md) | CUDA, Vulkan | 0.25 tok/s (Ryzen 9 7900, 187 GB, RTX A6000) |
-| MiMo-V2.6 Pro (1.02T): Vision und Tools | `mimo-v2.6-pro` | 564 GB | 54 / 64 GB | Vulkan | 0.66-0.79 tok/s (A, CPU) |
+| MiMo-V2.6 Pro (1.02T): Vision und Tools | `mimo-v2.6-pro` | 564 GB | 54 / 64 GB | CUDA, Vulkan | 0.66-0.79 tok/s (A, CPU) |
 | **Kimi K3** (2.8T): das größte | `kimi-k3` | 1.56 TB | 32 / 64 GB | CUDA, Vulkan | etwa 9.4 s pro Token, Experts gelesen mit 6.3 GB/s |
 | **Kimi K3.1 Pro** (2.8T): K3 mit spärlicher Attention ab 2048 Tokens | `kimi-k3.1-pro` | 1.56 TB | 32 / 64 GB | CUDA, Vulkan | |
 
@@ -407,6 +407,13 @@ es über das Hauptarchiv, dann wählt die Einrichtung CUDA.
   die Experts, die sie nicht hält, laufen auf der CPU. Auf einer RTX PRO 4000 erreicht
   Qwen3.6-35B-A3B UD-Q4_K_M 104.8 tok/s im Decode und liest einen Prompt mit 3491,
   OLMoE 354.6 und 10418 ([die Tabelle](#three-backends-on-one-machine)).
+- **Auch DeepSeek V4 Flash, MiMo-V2.6 und Qwen-Image auf der Kette**, der Host rechnet
+  nur die gerouteten Experts, die die Karte nicht hält. Auf derselben Karte liest
+  DeepSeek V4 Flash UD-IQ1_S einen Prompt von 1000 Token nach der ersten Antwort mit
+  54.6-59.2 tok/s und decodiert die vierte mit 11.1-11.3 (27.4-28.0 und 7.0 ohne die
+  Kette); MiMo-V2.6-Flash Q2_K_S liest einen Prompt von 2832 Token in 86.9 s statt
+  296.5; Qwen-Image-2.1 Turbo zeichnet 1024x1024 in 8 Schritten in 23.7 s, gegenüber
+  46.6 mit Vulkan ([cuda.md](docs/cuda.md)).
 - **Eine Stufe gerouteter Experts auf der Karte für jede Engine** (`cu_tier.h`), und die
   dichten Matrizen darauf für DeepSeek V4, V4.1, Kimi K3, GLM-5.3 und MiMo
   (`cu_dense.h`).
@@ -493,11 +500,13 @@ die Bewertungsregeln und wo es nicht hilft: [docs/systemone.md](docs/systemone.m
 
 `coli web` startet das Modell und davor den Chat und öffnet den Chat im Browser; das tut auch
 die Einrichtung in einem Schritt. `coli ui` öffnet denselben Chat neben einem bereits laufenden
-`coli serve`, auf diesem oder einem anderen Rechner. Das Reasoning in einem eigenen Block, Bilder
-für Modelle mit Vision-Tower, Dokumente (PDF, Word, OpenDocument, PowerPoint, Webseiten, Text),
-die in die Nachricht gelesen werden, Websuche, die Expert-Karte, ein Live-Monitor, System One,
-die Modelle-Seite und Coding-Agenten, die bereits auf colibri ausgerichtet geöffnet werden.
-Sieben Sprachen, helles und dunkles Design. Siehe [ui/README.md](ui/README.md).
+`coli serve`, auf diesem oder einem anderen Rechner. Das Reasoning in einem eigenen Block, die
+Formeln, die ein Modell in LaTeX schreibt, als Mathematik gezeichnet, Bilder für Modelle mit
+Vision-Tower (und die Bearbeitung eines Bildes mit Qwen-Image), Dokumente (PDF, Word,
+OpenDocument, PowerPoint, Webseiten, Text), die in die Nachricht gelesen werden, Websuche, die
+Expert-Karte, ein Live-Monitor, System One, die Modelle-Seite und Coding-Agenten, die bereits
+auf colibri ausgerichtet geöffnet werden. Sieben Sprachen, helles und dunkles Design. Siehe
+[ui/README.md](ui/README.md).
 
 <p align="center">
   <img src="docs/media/ui/ui-chat.png" width="900" alt="der neue Chat: eine Frage, das eingeklappte Reasoning, die Antwort und ihre Geschwindigkeit">
@@ -559,7 +568,7 @@ APIs:
   einer Nachricht; sie muss eine reguläre Datei mit einer Textendung oder `.pdf` sein,
   höchstens 64 MiB und 2 Millionen Zeichen. Ein PDF wird in einem eigenen Prozess mit
   Zeit- und Speicherlimit verarbeitet, durch `pdftotext` (poppler) oder `pypdf`;
-- **Bilder als Ausgabe** mit Qwen-Image-2.1 auf `POST /v1/images/generations`, und im
+- **Bilder als Ausgabe** mit Qwen-Image-2.1 auf `POST /v1/images/generations`, bearbeitet auf `POST /v1/images/edits`, und im
   Terminal von `coli chat` gezeichnet ([qwen-image.md](docs/qwen-image.md));
 - **Entscheidungen** auf `POST /v1/systemone` ([oben](#system-one-a-decision-with-a-probability));
 - **mehrere Unterhaltungen gleichzeitig** auf jeder Text-Engine: `coli serve
@@ -679,19 +688,21 @@ von der Seite jedes Modells:
 | Inkling-Small UD-IQ2_XXS | 77 GB | Vulkan | 15.1-33.1 | 10.92-11.53 ([vulkan.md](docs/vulkan.md)) |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | 84 GB | CUDA | 478-492 | 41.5 † |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | 84 GB | Vulkan | 276 | 33.0-33.4 † |
+| MiMo-V2.6-Flash Q2_K_S | 106 GB | CUDA | 2832 Token in 86.9 s | 5.4-8.7 ([cuda.md](docs/cuda.md#mimo-v26-on-cuda-every-layer-on-the-cuda-chain-mimo_cuchainh)) |
 | MiMo-V2.6-Flash Q2_K_S | 106 GB | Vulkan | 8.2 | 7.8 ([gguf.md](docs/gguf.md)) |
 | DeepSeek V4 Flash 0731 UD-IQ2_XXS | 85 GB | Vulkan | 19.7-20.4 | 6.18-6.25 ([vulkan.md](docs/vulkan.md)) |
-| DeepSeek V4 Flash UD-IQ1_S | 83 GB | CUDA | 18.3-18.6 | 6.1 † |
-| DeepSeek V4 Flash UD-IQ1_S | 83 GB | Vulkan | 21.5-22.0 | 6.4-6.5 † |
+| DeepSeek V4 Flash UD-IQ1_S | 83 GB | CUDA | 54.6-59.2 | 9.4-11.3 ‡ |
+| DeepSeek V4 Flash UD-IQ1_S | 83 GB | Vulkan | 21.1-21.3 | 6.6-7.1 ‡ |
 | DeepSeek V4.1 Flash UD-IQ1_S | | Vulkan | 31.8 über 3,403 Token | 5.01-5.29 ([deepseek-v41.md](docs/deepseek-v41.md)) |
 | GLM-5.3-Flash UD-IQ2_XXS | 95 GB | CUDA | 17.1-17.5 | 5.2 † |
-| GLM-5.3-Flash UD-IQ2_XXS | 95 GB | Vulkan | 17.5-17.7 | 5.5-5.6 † |
+| GLM-5.3-Flash UD-IQ2_XXS | 95 GB | Vulkan | 20.9-23.4 | 5.2-6.0 ‡ |
 | Muse Spark Open UD-IQ1_S | 176 GB | Vulkan | 5.0-5.3 | 1.55-1.58 ([qwen36.md](docs/qwen36.md#muse-spark-open)) |
 | Mistral-Large-4 UD-IQ1_S | 233 GB | CUDA | 240 Token in 66-82 s | 1.34-1.36 ([mistral-large4.md](docs/mistral-large4.md)) |
 | GLM-5.2 UD-IQ1_S | 202 GB | Vulkan | | 0.633-0.658 ([gguf.md](docs/gguf.md)) |
 | Kimi K3 UD-IQ1_S | 594 GB | Vulkan | 31 Token in 46.5 s | 0.349 ([gguf.md](docs/gguf.md)) |
 
-† Für dieses Release auf Rechner D gemessen: ein Prompt von 1000 Token, dann 300 Token Decode.
+† Für 2.2.0 auf Rechner D gemessen: ein Prompt von 1000 Token, dann 300 Token Decode.
+‡ Für 2.3.0 auf Rechner D genauso gemessen, vier Antworten pro Server: der Prompt nach der ersten Antwort, der Decode der folgenden.
 
 ### Lange Kontexte und Agenten
 

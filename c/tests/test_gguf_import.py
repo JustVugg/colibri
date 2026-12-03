@@ -50,7 +50,20 @@ def blocks(name, shape, rng, std=0.02):
     return raw.reshape(*shape[:-1], nb * size)
 
 
-def write_model(path, rng, dense=False, same_gate_up=False, token=None, ollama=False, dn_types=None, mtp=False, mtp_file=None):
+def hadamard_rotate(rows, signs, block):
+    """prism.hadamard's A(x) = H (D x) on every row (the last axis): D the signs, H a normalized
+    Sylvester Walsh-Hadamard transform on each block of `block`"""
+    h = np.ones((1, 1), np.float64)
+    while h.shape[0] < block:
+        h = np.block([[h, h], [h, -h]])
+    h /= np.sqrt(block)
+    x = rows.astype(np.float64) * signs
+    x = x.reshape(*x.shape[:-1], -1, block) @ h.T
+    return x.reshape(rows.shape).astype(np.float32)
+
+
+def write_model(path, rng, dense=False, same_gate_up=False, token=None, ollama=False, dn_types=None, mtp=False, mtp_file=None,
+                as_f32=False, hd=None, tied=False):
     """dense: llama.cpp's qwen35 (a dense model of the family): an MLP per layer instead of the
     experts, and no output.weight (the head tied to token_embd), as the small checkpoints ship.
     same_gate_up: every layer's expert up in its gate's type (layer 0 IQ2_XXS, the others
@@ -68,7 +81,16 @@ def write_model(path, rng, dense=False, same_gate_up=False, token=None, ollama=F
     mtp_file (with mtp): that head in a file of its own instead, as unsloth's Dynamic v3.1 files ship
     it (MTP/mtp-*.gguf: the same architecture, block_count one more and nextn_predict_layers 1, the
     layer's tensors only); the model's file then has neither the layer nor the key. The same
-    weights as with the head inside."""
+    weights as with the head inside.
+    as_f32 (dense): every block tensor written as the float32 its blocks decode to, and output.weight
+    on its own (not tied to token_embd), so two files of the same seed hold the same weights exactly.
+    hd (with as_f32): {"block": B, "signs": a +-1 vector of width H}: the file as Prism ML's ternary
+    Bonsai GGUFs ship, every matrix but the embedding's rows A(row) (hadamard_rotate), the embedding's
+    the same, and prism.hadamard.* saying so. The same products as the file without it. With
+    "grouped": True, ssm_out's columns go from tiled value heads to grouped ones before the rotation
+    and gdn_v_grouped says so, as Ternary-Bonsai-2-27B ships; "no_meta": True leaves the keys out.
+    tied (with as_f32): no output.weight, the head tied to token_embd; with hd, prism.hadamard's version 2
+    (tied_output), as the small Ternary-Bonsai-2 models ship."""
     arch = "qwen35" if dense else "qwen35moe"
     w = gguf.GGUFWriter(str(path), arch)
     hw = gguf.GGUFWriter(str(mtp_file), arch) if mtp and mtp_file else None
@@ -101,9 +123,25 @@ def write_model(path, rng, dense=False, same_gate_up=False, token=None, ollama=F
     w.add_eos_token_id(VOCAB - 1); w.add_bos_token_id(VOCAB - 3)
 
     def f32(name, shape): w.add_tensor(name, (rng.standard_normal(shape) * 0.02).astype(np.float32))
-    def q(name, shape, t): w.add_tensor(name, blocks(t, shape, rng), raw_dtype=QT[t])
+    rotated = []
+
+    def q(name, shape, t):
+        raw = blocks(t, shape, rng)
+        if not as_f32:
+            w.add_tensor(name, raw, raw_dtype=QT[t])
+            return
+        a = gguf.quants.dequantize(raw, QT[t]).astype(np.float32).reshape(shape)
+        if hd is not None:
+            if hd.get("grouped") and name.endswith(".ssm_out.weight"):   # column head k + KH r -> r + (VH // KH) k
+                rep, hdim = VH // KH, a.shape[1] // VH
+                cols = a.reshape(a.shape[0], rep, KH, hdim)          # [out, r, k, d]: tiled head k + KH r
+                a = np.ascontiguousarray(cols.transpose(0, 2, 1, 3)).reshape(a.shape)   # [out, k, r, d]
+            a = hadamard_rotate(a, hd["signs"], hd["block"])
+            if name != "token_embd.weight":
+                rotated.append(name)
+        w.add_tensor(name, a)
     q("token_embd.weight", (VOCAB, H), "Q8_0")
-    if not dense:
+    if not dense or (as_f32 and not tied):
         q("output.weight", (VOCAB, H), "Q6_K")
     w.add_tensor("output_norm.weight", np.ones(H, np.float32))
     conv = 2 * KH * KD + VH * KD
@@ -153,6 +191,16 @@ def write_model(path, rng, dense=False, same_gate_up=False, token=None, ollama=F
     if ollama:   # the MTP head and the vision tower, in the model's file
         f32("mtp.fc.weight", (H, 2 * H)); f32("mtp.layers.0.attn_norm.weight", (H,)); f32("mtp.layers.0.ffn_gate_inp.weight", (E, H))
         f32("v.blk.0.attn_q.weight", (H, H)); f32("v.blk.0.attn_q.bias", (H,)); f32("v.patch_embd.weight", (H, 3, 2, 2))
+    if hd is not None and not hd.get("no_meta"):
+        w.add_uint32("prism.hadamard.version", 2 if tied else 1); w.add_uint32("prism.hadamard.block_size", hd["block"])
+        if tied:
+            w.add_bool("prism.hadamard.tied_output", True)
+        w.add_string("prism.hadamard.transform", "normalized-sylvester-walsh-hadamard")
+        w.add_string("prism.hadamard.axis", "input-last-dimension"); w.add_string("prism.hadamard.sign_mode", "explicit")
+        w.add_array("prism.hadamard.weight_names", rotated); w.add_array("prism.hadamard.sign_widths", [H])
+        w.add_array("prism.hadamard.sign_values", [int(v) for v in hd["signs"]])
+        w.add_array("prism.hadamard.inverse_weight_names", ["token_embd.weight"])
+        w.add_bool("prism.hadamard.gdn_v_grouped", bool(hd.get("grouped")))
     w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
 
 

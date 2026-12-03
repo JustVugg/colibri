@@ -52,15 +52,6 @@ def grid():
     return _GRID
 
 
-def _nearest(mag4):
-    """[N,4] magnitudes -> [N] grid indices, argmin ||m-g||^2 without cdist."""
-    g = grid()
-    g2 = (g * g).sum(1)
-    out = np.empty(len(mag4), dtype=np.uint8)
-    for i in range(0, len(mag4), 1 << 16):          # bounded working set
-        c = mag4[i:i + (1 << 16)]
-        out[i:i + len(c)] = np.argmin(g2 - 2.0 * (c @ g.T), axis=1).astype(np.uint8)
-    return out
 
 
 _LIB = False        # False = not tried yet, None = unavailable

@@ -54,15 +54,4 @@ static void dsv4_fp8_matvec(float *y, const float *x, const uint8_t *w,
     }
 }
 
-static void dsv4_fp8_matvec_bf16w(float *y,const float *x,const uint8_t *w,
-                                  const uint8_t *scale,int O,int I){
-    int SI=(I+127)/128;
-    #pragma omp parallel for schedule(static)
-    for(int o=0;o<O;o++){ float sum=0.f;
-        for(int i=0;i<I;i++){
-            float q=dsv4_q_bf16(dsv4_e4m3(w[(long)o*I+i])*dsv4_e8m0(scale[(o/128)*SI+i/128]));
-            sum+=x[i]*q;
-        } y[o]=sum;
-    }
-}
 #endif

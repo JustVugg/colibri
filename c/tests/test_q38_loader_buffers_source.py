@@ -39,11 +39,18 @@ class LoaderBuffers(unittest.TestCase):
             self.assertNotIn("num_threads", p, "a team sized by the batch ends and starts threads at each change")
 
     def test_the_read_buffers_go_with_their_thread(self):
-        for name, which in (("q38_load_int4_record", "Q38_SCRATCH_INT4"), ("q38_gg_read_expert", "Q38_SCRATCH_GGUF")):
+        # a GGUF expert's three tensors are read by q38_gg_read_expert_k, one a call (Q38_READ_SPLIT: the three
+        # at once over the default team, by q38_gg_read_expert)
+        for name, which in (("q38_load_int4_record", "Q38_SCRATCH_INT4"), ("q38_gg_read_expert_k", "Q38_SCRATCH_GGUF")):
             with self.subTest(name):
                 b = body(name)
                 self.assertNotRegex(b, r"static\s+__thread[^;]*\*", "a thread's own pointer outlives nothing but its thread")
                 self.assertIn(f"q38_scratch({which},", b)
+        b = body("q38_gg_read_expert")
+        self.assertNotRegex(b, r"static\s+__thread[^;]*\*", "a thread's own pointer outlives nothing but its thread")
+        for p in re.findall(r"#pragma omp parallel[^\n]*", b):
+            self.assertNotIn("num_threads", p, "a team sized by the read ends and starts threads at each change")
+        self.assertIn("q38_gg_read_expert_k(", b)
 
     def test_the_scratch_is_freed_by_a_thread_key(self):
         b = body("q38_scratch_key")

@@ -20,11 +20,6 @@ DEST = os.environ.get("GLM_DEST", os.path.join(os.getcwd(), "glm52_fp8"))
 class C:
     dim="\033[2m"; grn="\033[32m"; yel="\033[33m"; cyn="\033[36m"; b="\033[1m"; r="\033[0m"
 
-def fmt_bytes(n):
-    if n>=1e9: return f"{n/1e9:.2f} GB"
-    if n>=1e6: return f"{n/1e6:.1f} MB"
-    return f"{n/1e3:.0f} KB"
-
 def fmt_time(s):
     if s<60: return f"{s:.0f}s"
     if s<3600: return f"{s/60:.0f}m"

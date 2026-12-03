@@ -101,6 +101,70 @@ Both are lossless: the same blocks, the same tokens.
 - **The other engines' dense matrices stay on the CPU** on CUDA, and their CUDA tiers take no ggml block types yet.
 - **A GGUF those engines' CUDA path does not take runs on Vulkan on an NVIDIA card** (qwen38 for a file whose expert types the CUDA chain's frame lacks, colibri for GLM-5.2 and Mistral-Large-4, whose Vulkan chain takes the attention and so reads a prompt faster than its CUDA path (`COLI_VULKAN=0` runs it there, see above), deepseek_v4, whose CUDA tier mirrors native FP4 experts only, and qwen36 for a file whose expert types the CUDA chain's frame lacks). A CUDA run of such a GGUF computed every routed expert on the CPU (Qwen3.8 IQ2_S/Q2_0 on an RTX PRO 4000: 28 tok/s of prompt, 9 of decode). A build with both backends switches such a run to Vulkan on the same card when CUDA was asked for and `COLI_VULKAN` was not set (114-118 and 46-49 tok/s); `COLI_VULKAN=0` keeps CUDA. `coli setup` builds these engines' CUDA engine with Vulkan too where the Vulkan toolchain is there (on Linux; the Windows CUDA package has both).
 
+## Prism ML's ternary files (`prism.hadamard`)
+
+Prism ML's Ternary Bonsai models (Apache-2.0, built from Qwen3.8) store every weight as -1, 0 or +1 with one scale per 128. Their `Q2_0` files run on the qwen36 engine: [Ternary-Bonsai-2.5-27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) (7.67 GB, or 7.91 GB with its MTP head), [2-27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf), [2-9B](https://huggingface.co/prism-ml/Ternary-Bonsai-2-9B-gguf) and [2-4B](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-gguf):
+
+```bash
+./coli import --out ~/models/bonsai-27b ~/models/Ternary-Bonsai-2-27B-Q2_0.gguf
+./coli chat --model ~/models/bonsai-27b
+```
+
+The weights are stored in a rotated basis, and the file says so in `prism.hadamard.*`. Every matrix it names reads its input as H (D x): D is the file's sign vector for that input width, H a normalized Walsh-Hadamard transform on each block of 1024. The embedding's rows come back with D (H z). With `gdn_v_grouped`, the input of the DeltaNet output projection goes from llama.cpp's tiled value-head order to the grouped one first. The small models' version 2 ties the head to the rotated embedding, so the head reads its input rotated too. The engine applies all of this (`[gguf] prism.hadamard: 401 matrices in a rotated basis ...`). It refuses a file whose rotation it does not implement, and a file whose named matrices it did not all read through it: without the rotation the model gives noise.
+
+Measured on a Ryzen 7 PRO 8700GE (8 cores, 16 threads, DDR5), three short answers, greedy:
+
+| file | size | decode, tok/s |
+|---|---|---|
+| Ternary-Bonsai-2-27B `Q2_0` | 7.63 GB | 6.8-7.4 |
+| Ternary-Bonsai-2.5-27B `Q2_0-mtp`, no drafts | 7.91 GB | 6.8-7.5 |
+| the same, `Q36_MTP=1 Q36_MTP_DRAFTS=3` (its MTP head, 62 to 99 % of drafts taken) | 7.91 GB | 9.2-14.8 |
+| Qwen3.8-27B `UD-IQ2_XXS` (unsloth) | 7.27 GB | 5.3-5.8 |
+| Qwen3.8-27B `UD-Q4_K_XL` (unsloth) | 17.6 GB | 2.9-3.6 |
+| Ternary-Bonsai-2-9B `Q2_0` | 2.56 GB | 21.6-23.3 |
+| Ternary-Bonsai-2-4B `Q2_0` (version 2, the head tied) | 1.21 GB | 34.8-39.2 |
+
+The MTP head of the `-mtp` file is an ordinary one (Q4_0, not rotated): `Q36_MTP=1` drafts with it as with unsloth's 27B, the same text as without.
+
+The rotation costs about 1.5 ms of a token's 64 layers on the CPU.
+
+**CUDA** rotates too: the chain runs a `hadamard` op before each rotated matrix (the CPU's sums in the same order, so the same bits), and a product the tier runs outside the chain gets its rows rotated on the host. Ternary-Bonsai-2-27B on an RTX PRO 4000 (24 GB), the same three answers:
+
+| path | decode, tok/s |
+|---|---|
+| the CUDA chain | 29.8-41.2 |
+| the per-matrix tier (`COLI_CUDA_CHAIN=0`) | 5.9-6.2 |
+| Ternary-Bonsai-2.5-27B `Q2_0-mtp` on the CUDA chain, no drafts | 29.8-41.5 |
+| the same, `Q36_MTP=1` (its MTP head on the card, one draft) | 37.9-60.4 |
+| the same, `Q36_MTP=1 Q36_MTP_DRAFTS=3` | 44.3-74.7 |
+| Qwen3.8-27B `UD-Q4_K_XL` on the CUDA chain, for comparison | 19.7-20.9 |
+
+The texts are the CPU's, with drafts or without. The MTP head on the card rotates the row its head (the trunk's rotated lm_head) reads; its own layer is not rotated. A CUDA module from before the op keeps the chain off for these files (the per-matrix path, said in the log), and the separate DeltaNet step on the card stays off for them.
+
+**Vulkan** rotates the same way on its chain (`chain_hadamard.comp`, blocks up to 4096); a dense model's MTP head runs on the CPU beside the Vulkan chain, as for unsloth's 27B. On the same RTX PRO 4000 with Vulkan:
+
+| file | decode, tok/s |
+|---|---|
+| Ternary-Bonsai-2-27B | 17.8-21.4 |
+| Ternary-Bonsai-2.5-27B `Q2_0-mtp`, no drafts | 17.9-21.6 |
+| the same, `Q36_MTP=1 Q36_MTP_DRAFTS=3` (the head on the CPU) | 11.6-13.6 |
+| Qwen3.8-27B `UD-Q4_K_XL` (unsloth) | 13.6-15.6 |
+
+With its head on the CPU the MTP head slows a Vulkan decode down: leave it off there. **Metal** does not rotate yet: with `COLI_METAL=1` the engine says so and keeps the CPU.
+
+The two small ones on the same card through `coli serve`, four answers of 256 tokens and a 2670-token document (its prompt tokens over the time to the first token); a prompt's dense `Q2_0` matrices go through the CUDA backend's tensor-core tiles (they took only routed experts before, the 9B's prompt 1196 tok/s and the 4B's 2150):
+
+| file | CUDA, decode | CUDA, prompt | Vulkan, decode | Vulkan, prompt |
+|---|---|---|---|---|
+| Ternary-Bonsai-2-9B `Q2_0` | 100.9-105.2 | 2704 | 56.8-60.5 | 1665 |
+| Ternary-Bonsai-2-4B `Q2_0` | 175.7-183.0 | 4114 | 109.2-110.6 | 2502 |
+
+On the CPU of machine A the same document's prompt reads at 88 and 143 tok/s.
+
+`coli setup` offers `bonsai-27b` (the 2.5-27B with its MTP head) among its choices: on a machine where it fits the card or the RAM it is often the one chosen. `bonsai-9b` and `bonsai-4b` are listed and installed by name (`coli setup --model bonsai-4b`) but never chosen on their own: the choice weighs speed, and a 4B would come before far more capable models on an 8 GB laptop.
+
+The `PTQ1_0` and `PQ2_0` files use types of Prism ML's own runtime and are refused.
+
 ## Ollama's files
 
 The blobs Ollama pulls for Qwen3.5 / Qwen3.6 (`qwen3.6:35b`: 23.9 GB, Q4_K_M, under `/usr/share/ollama/.ollama/models/blobs/sha256-...` on Linux) come from Ollama's own converter, not llama.cpp's, and differ in three places `coli import` and the qwen36 engine know: `attention.head_count_kv` is an array per layer (0 on the DeltaNet layers), whose maximum is the config's; the DeltaNet's dt bias is `blk.N.ssm_dt` (llama.cpp's `ssm_dt.bias`, the same values); and the MTP head (`mtp.*`) and the vision tower (`v.*`, `mm.*`) sit in the model's file, which the engine leaves unread. `ssm.v_head_reordered` and `rope.mrope_interleaved` carry no change of layout. A symlink with a `.gguf` suffix on the blob serves as the import's file:

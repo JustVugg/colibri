@@ -53,6 +53,15 @@ int main(int argc, char **argv) {
     assert(!strncmp(path, sub, strlen(sub)) && strstr(path, ".bin"));
     long n = file_len(path);
     uint32_t h[4];
+    if (n < 0 && (g_pc_last_result != 0 || (g_pc_last_bytes >= 0 && g_pc_last_bytes < 32))) {
+        /* the driver handed back no cache data (Lavapipe of Mesa 26.2): no file, nothing more to check here; data
+         * that came and was not written still fails below */
+        printf("test_vk_pcache: SKIP, %s gave no pipeline cache data (size %ld, result %d)\n", pp.deviceName,
+               g_pc_last_bytes, g_pc_last_result);
+        return 0;
+    }
+    if (n < 32) fprintf(stderr, "test_vk_pcache: the file has %ld bytes; the driver last gave %ld (result %d)\n", n,
+                        g_pc_last_bytes, g_pc_last_result);
     assert(n >= 32);
     header(path, h);
     assert(h[0] >= 32 && h[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && h[2] == pp.vendorID && h[3] == pp.deviceID);

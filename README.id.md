@@ -33,7 +33,7 @@ apa pun lewat Vulkan, dan di kartu NVIDIA lewat CUDA. [Mana yang cocok untuk mes
 
 ```
 $ ./coli chat
-  colibri v2.2.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
+  colibri v2.3.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
   ✓ ready in 32s · resident 9.9 GB
   › ciao!
   ◆ Ciao! Come posso aiutarti oggi?
@@ -244,14 +244,14 @@ kecepatan: drive NVMe yang cepat paling membantu)
 |---|---|---|---|---|---|
 | DeepSeek V4 Flash REAP 150B: 132 dari 256 pakar | `deepseek-v4-flash-reap` | 85 GB | 16 / 32 GB | CUDA, Vulkan | |
 | **DeepSeek V4 Flash** (284B): tools | `deepseek-v4-flash` | 167 GB | 16 / 32 GB | CUDA, Vulkan | 0.93 tok/s dengan 32 GB (Ryzen 7 5800X), 1.24 dengan 63 GB (Ryzen 9 5950X), hanya CPU; 1.5-1.6 dengan CUDA (RTX 5080, 32 GB, dua NVMe) |
-| **MiMo-V2.6 Flash** (309B): vision dan tools | `mimo-v2.6-flash` | 172 GB | 32 / 52 GB | Vulkan | 2.34-3.37 tok/s (A, CPU) |
+| **MiMo-V2.6 Flash** (309B): vision dan tools | `mimo-v2.6-flash` | 172 GB | 32 / 52 GB | CUDA, Vulkan | 2.34-3.37 tok/s (A, CPU) |
 | **Qwen3.8-Flash-Next** (125B + 51B n-gram): vision dan tools | `qwen38-flash-next` | 186 GB | 24 / 32 GB | CUDA, Vulkan (termasuk terintegrasi) | 1.91-2.56 tok/s dengan 32-96 pakar per layer; 3.99 dengan pakar int4 opsional (A, CPU) |
 | **Qwen3.8-Flash-Next** UD-IQ2_XS: pakar 2-bit dan kepala MTP-nya (GGUF dari unsloth) | `qwen38-flash-next-iq2xs` | 80 GB | 16 / 54 GB | CUDA, Vulkan (termasuk terintegrasi) | 55.8-56.6 tok/s dengan CUDA, 36.3-36.7 dengan Vulkan, separuh di kartu; 7.5-8.2 di CPU (D) |
 | Qwen3.8-Flash-Next UD-IQ3_XXS: pakar 3-bit dan kepala MTP-nya (GGUF dari unsloth) | `qwen38-flash-next-iq3` | 88 GB | 16 / 62 GB | CUDA, Vulkan (termasuk terintegrasi) | 41.5-41.6 tok/s dengan CUDA, 33.0-33.4 dengan Vulkan, separuh di kartu (D) |
 | **GLM-5.2** (744B): model referensi, dengan MTP head | `glm-5.2` | 429 GB | 16 / 24 GB | CUDA, Vulkan | 0.05-0.1 tok/s cold pada laptop 25 GB; 1.83 pada Ryzen AI Max+ 395 dengan 128 GB; 9.0-9.2 pada 6x RTX 5090 |
 | GLM-5.3 (744B): engine yang sama, tanpa MTP head | `glm-5.3` | 419 GB | 16 / 24 GB | CUDA, Vulkan | |
 | **Inkling** (975B): pakar int4, bobot dense bf16 | `inkling` | 514 GB | 120 / 128 GB sebagaimana diunduh; 25 GB setelah [konversi dense](docs/inkling.md) | CUDA, Vulkan | 0.25 tok/s (Ryzen 9 7900, 187 GB, RTX A6000) |
-| MiMo-V2.6 Pro (1.02T): vision dan tools | `mimo-v2.6-pro` | 564 GB | 54 / 64 GB | Vulkan | 0.66-0.79 tok/s (A, CPU) |
+| MiMo-V2.6 Pro (1.02T): vision dan tools | `mimo-v2.6-pro` | 564 GB | 54 / 64 GB | CUDA, Vulkan | 0.66-0.79 tok/s (A, CPU) |
 | **Kimi K3** (2.8T): yang terbesar | `kimi-k3` | 1.56 TB | 32 / 64 GB | CUDA, Vulkan | sekitar 9.4 s per token, pakar dibaca pada 6.3 GB/s |
 | **Kimi K3.1 Pro** (2.8T): K3 dengan sparse attention setelah 2048 token | `kimi-k3.1-pro` | 1.56 TB | 32 / 64 GB | CUDA, Vulkan | |
 
@@ -418,6 +418,13 @@ arsip utama, dan setup akan memilih CUDA.
   yang tidak dipegangnya berjalan di CPU. Pada RTX PRO 4000, Qwen3.6-35B-A3B
   UD-Q4_K_M melakukan decode 104.8 tok/s dan membaca prompt pada 3491, OLMoE pada
   354.6 dan 10418 ([tabelnya](#three-backends-on-one-machine)).
+- **DeepSeek V4 Flash, MiMo-V2.6, dan Qwen-Image juga di chain**, host hanya menghitung
+  pakar yang tidak dipegang kartu. Pada kartu yang sama, DeepSeek V4 Flash UD-IQ1_S
+  membaca prompt 1000 token pada 54.6-59.2 tok/s setelah jawaban pertama dan melakukan
+  decode jawaban keempat pada 11.1-11.3 (27.4-28.0 dan 7.0 tanpa chain); MiMo-V2.6-Flash
+  Q2_K_S membaca prompt 2832 token dalam 86.9 s, bukan 296.5; Qwen-Image-2.1 Turbo
+  menggambar 1024x1024 dalam 8 langkah dalam 23.7 s, dibanding 46.6 dengan Vulkan
+  ([cuda.md](docs/cuda.md)).
 - **Tier pakar di kartu untuk setiap engine** (`cu_tier.h`), dan matriks dense di
   kartu untuk DeepSeek V4, V4.1, Kimi K3, GLM-5.3, dan MiMo (`cu_dense.h`).
 - **Blok GGUF di kartu** (`cuda_bd.cuh`): setiap tipe blok ggml dengan 32 bobot
@@ -515,11 +522,13 @@ mode ini tidak membantu dijelaskan di
 ## Chat di browser
 
 `coli web` menjalankan model dan chat di depannya, lalu membuka chat di browser; begitu juga
-proses penyiapan satu langkah. `coli ui` membuka chat yang sama di samping `coli serve` yang sudah
-berjalan, di mesin ini atau mesin lain. Penalaran di bloknya sendiri, gambar untuk model dengan
-menara visi, dokumen (PDF, Word, OpenDocument, PowerPoint, halaman web, teks) yang dibaca ke dalam
-pesan, pencarian web, peta pakar, monitor langsung, System One, halaman Model, dan agen pemrograman
-yang sudah diarahkan ke colibri. Tujuh bahasa, tema terang dan gelap. Lihat [ui/README.md](ui/README.md).
+proses penyiapan satu langkah. `coli ui` membuka chat yang sama di samping `coli serve` yang
+sudah berjalan, di mesin ini atau mesin lain. Penalaran di bloknya sendiri, rumus yang ditulis
+model dalam LaTeX digambar sebagai matematika, gambar untuk model dengan menara visi (dan
+penyuntingan gambar dengan Qwen-Image), dokumen (PDF, Word, OpenDocument, PowerPoint, halaman
+web, teks) yang dibaca ke dalam pesan, pencarian web, peta pakar, monitor langsung, System One,
+halaman Model, dan agen pemrograman yang sudah diarahkan ke colibri. Tujuh bahasa, tema terang
+dan gelap. Lihat [ui/README.md](ui/README.md).
 
 <p align="center">
   <img src="docs/media/ui/ui-chat.png" width="900" alt="UI chat baru: sebuah pertanyaan, penalaran yang dilipat, jawaban, dan kecepatannya">
@@ -578,7 +587,7 @@ dengan beberapa API:
   file `mmproj` di sebelahnya): sebuah path dalam pesan `coli chat`, attachment di
   `coli web` atau `coli ui`, atau bagian `image_url`;
 - **input dokumen** pada setiap engine chat: `/file PATH` di `coli chat` (atau `coli chat --file PATH`) mengirim teks dari file teks atau PDF bersama pesan berikutnya. Hanya file yang disebut dengan cara itu yang dibaca, tidak pernah path di dalam pesan; file harus berupa regular file dengan suffix teks atau `.pdf`, dalam 64 MiB dan 2 juta karakter. PDF di-parse dalam proses terpisah dengan batas waktu dan memori, oleh `pdftotext` (poppler) atau `pypdf`;
-- **output gambar** dengan Qwen-Image-2.1 pada `POST /v1/images/generations`,
+- **output gambar** dengan Qwen-Image-2.1 pada `POST /v1/images/generations` dan disunting pada `POST /v1/images/edits`,
   dan digambar langsung di terminal oleh `coli chat`
   ([qwen-image.md](docs/qwen-image.md));
 - **keputusan** pada `POST /v1/systemone`
@@ -708,19 +717,21 @@ halaman setiap model:
 | Inkling-Small UD-IQ2_XXS | 77 GB | Vulkan | 15.1-33.1 | 10.92-11.53 ([vulkan.md](docs/vulkan.md)) |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | 84 GB | CUDA | 478-492 | 41.5 † |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | 84 GB | Vulkan | 276 | 33.0-33.4 † |
+| MiMo-V2.6-Flash Q2_K_S | 106 GB | CUDA | 2832 token dalam 86.9 s | 5.4-8.7 ([cuda.md](docs/cuda.md#mimo-v26-on-cuda-every-layer-on-the-cuda-chain-mimo_cuchainh)) |
 | MiMo-V2.6-Flash Q2_K_S | 106 GB | Vulkan | 8.2 | 7.8 ([gguf.md](docs/gguf.md)) |
 | DeepSeek V4 Flash 0731 UD-IQ2_XXS | 85 GB | Vulkan | 19.7-20.4 | 6.18-6.25 ([vulkan.md](docs/vulkan.md)) |
-| DeepSeek V4 Flash UD-IQ1_S | 83 GB | CUDA | 18.3-18.6 | 6.1 † |
-| DeepSeek V4 Flash UD-IQ1_S | 83 GB | Vulkan | 21.5-22.0 | 6.4-6.5 † |
+| DeepSeek V4 Flash UD-IQ1_S | 83 GB | CUDA | 54.6-59.2 | 9.4-11.3 ‡ |
+| DeepSeek V4 Flash UD-IQ1_S | 83 GB | Vulkan | 21.1-21.3 | 6.6-7.1 ‡ |
 | DeepSeek V4.1 Flash UD-IQ1_S |  | Vulkan | 31.8 atas 3403 token | 5.01-5.29 ([deepseek-v41.md](docs/deepseek-v41.md)) |
 | GLM-5.3-Flash UD-IQ2_XXS | 95 GB | CUDA | 17.1-17.5 | 5.2 † |
-| GLM-5.3-Flash UD-IQ2_XXS | 95 GB | Vulkan | 17.5-17.7 | 5.5-5.6 † |
+| GLM-5.3-Flash UD-IQ2_XXS | 95 GB | Vulkan | 20.9-23.4 | 5.2-6.0 ‡ |
 | Muse Spark Open UD-IQ1_S | 176 GB | Vulkan | 5.0-5.3 | 1.55-1.58 ([qwen36.md](docs/qwen36.md#muse-spark-open)) |
 | Mistral-Large-4 UD-IQ1_S | 233 GB | CUDA | 240 token dalam 66-82 s | 1.34-1.36 ([mistral-large4.md](docs/mistral-large4.md)) |
 | GLM-5.2 UD-IQ1_S | 202 GB | Vulkan |  | 0.633-0.658 ([gguf.md](docs/gguf.md)) |
 | Kimi K3 UD-IQ1_S | 594 GB | Vulkan | 31 token dalam 46.5 s | 0.349 ([gguf.md](docs/gguf.md)) |
 
-† Diukur untuk rilis ini di mesin D: prompt 1000 token, lalu 300 token decode.
+† Diukur untuk 2.2.0 di mesin D: prompt 1000 token, lalu 300 token decode.
+‡ Diukur untuk 2.3.0 di mesin D dengan cara yang sama, empat jawaban per server: prompt setelah jawaban pertama, decode dari jawaban berikutnya.
 
 ### Konteks panjang dan agen
 

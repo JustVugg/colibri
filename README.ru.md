@@ -19,7 +19,7 @@
 
 ```
 $ ./coli chat
-  colibri v2.2.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
+  colibri v2.3.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
   ✓ ready in 32s · resident 9.9 GB
   › ciao!
   ◆ Ciao! Come posso aiutarti oggi?
@@ -157,14 +157,14 @@ Starting colibri
 |---|---|---|---|---|---|
 | DeepSeek V4 Flash REAP 150B: 132 из 256 экспертов | `deepseek-v4-flash-reap` | 85 GB | 16 / 32 GB | CUDA, Vulkan | |
 | **DeepSeek V4 Flash** (284B): инструменты | `deepseek-v4-flash` | 167 GB | 16 / 32 GB | CUDA, Vulkan | 0.93 tok/s с 32 GB (Ryzen 7 5800X), 1.24 с 63 GB (Ryzen 9 5950X), только CPU; 1.5-1.6 с CUDA (RTX 5080, 32 GB, два NVMe) |
-| **MiMo-V2.6 Flash** (309B): зрение и инструменты | `mimo-v2.6-flash` | 172 GB | 32 / 52 GB | Vulkan | 2.34-3.37 tok/s (A, CPU) |
+| **MiMo-V2.6 Flash** (309B): зрение и инструменты | `mimo-v2.6-flash` | 172 GB | 32 / 52 GB | CUDA, Vulkan | 2.34-3.37 tok/s (A, CPU) |
 | **Qwen3.8-Flash-Next** (125B + 51B n-gram): зрение и инструменты | `qwen38-flash-next` | 186 GB | 24 / 32 GB | CUDA, Vulkan (включая встроенную) | 1.91-2.56 tok/s с 32-96 экспертами на слой; 3.99 с необязательными int4-экспертами (A, CPU) |
 | **Qwen3.8-Flash-Next** UD-IQ2_XS: 2-битные эксперты и голова MTP (GGUF от unsloth) | `qwen38-flash-next-iq2xs` | 80 GB | 16 / 54 GB | CUDA, Vulkan (включая встроенную) | 55.8-56.6 tok/s с CUDA, 36.3-36.7 с Vulkan, наполовину на карте; 7.5-8.2 на CPU (D) |
 | Qwen3.8-Flash-Next UD-IQ3_XXS: 3-битные эксперты и голова MTP (GGUF от unsloth) | `qwen38-flash-next-iq3` | 88 GB | 16 / 62 GB | CUDA, Vulkan (включая встроенную) | 41.5-41.6 tok/s с CUDA, 33.0-33.4 с Vulkan, наполовину на карте (D) |
 | **GLM-5.2** (744B): эталонная модель, с головой MTP | `glm-5.2` | 429 GB | 16 / 24 GB | CUDA, Vulkan | 0.05-0.1 tok/s на холодную на ноутбуке с 25 GB; 1.83 на Ryzen AI Max+ 395 с 128 GB; 9.0-9.2 на 6x RTX 5090 |
 | GLM-5.3 (744B): тот же движок, без головы MTP | `glm-5.3` | 419 GB | 16 / 24 GB | CUDA, Vulkan | |
 | **Inkling** (975B): int4-эксперты, плотные веса bf16 | `inkling` | 514 GB | 120 / 128 GB в том виде, как загружено; 25 GB после [конвертации плотной части](docs/inkling.md) | CUDA, Vulkan | 0.25 tok/s (Ryzen 9 7900, 187 GB, RTX A6000) |
-| MiMo-V2.6 Pro (1.02T): зрение и инструменты | `mimo-v2.6-pro` | 564 GB | 54 / 64 GB | Vulkan | 0.66-0.79 tok/s (A, CPU) |
+| MiMo-V2.6 Pro (1.02T): зрение и инструменты | `mimo-v2.6-pro` | 564 GB | 54 / 64 GB | CUDA, Vulkan | 0.66-0.79 tok/s (A, CPU) |
 | **Kimi K3** (2.8T): самая большая | `kimi-k3` | 1.56 TB | 32 / 64 GB | CUDA, Vulkan | около 9.4 s на токен, эксперты читаются со скоростью 6.3 GB/s |
 | **Kimi K3.1 Pro** (2.8T): K3 с разреженным вниманием после 2048 токенов | `kimi-k3.1-pro` | 1.56 TB | 32 / 64 GB | CUDA, Vulkan | |
 
@@ -256,6 +256,7 @@ CI проверяет путь Vulkan каждого движка против �
 Установка собирает CUDA в Linux, если установлен CUDA toolkit, для движков, у которых есть путь CUDA: GLM-5.2/5.3 и Mistral-Large-4, GLM-5.3-Flash, Inkling, Kimi K3, DeepSeek V4 Flash, DeepSeek V4.1 Flash, MiMo-V2.6, Qwen3.8-Flash-Next, Qwen3.6 с моделями, которые он запускает, а также OLMoE и движки решений (Laya, GLiNER2.5-Decide). В Windows движок CUDA — это отдельная DLL ([windows.md](docs/windows.md)), и каждый релиз поставляется уже собранным: `colibri-<version>-windows-x86_64-cuda.zip` содержит `coli_cuda.dll` (карты с compute capability 8.0 и новее) и движки colibri, glm53, qwen36, qwen38, kimi_k3, deepseek_v41, mimo, inkling, olmoe, laya и gliner_decide, которые её загружают, вместе с собственными CUDA DLL для DeepSeek V4. Распакуйте его поверх основного архива, и установка выберет CUDA.
 
 - **Каждый слой на карте** для Qwen3.6, Qwen3.8 и OLMoE: плотные слои, attention и маршрутизируемые эксперты, которые есть на карте, работают как одна цепочка, а те, которых на карте нет, выполняются на CPU. На RTX PRO 4000 Qwen3.6-35B-A3B UD-Q4_K_M декодирует со скоростью 104.8 tok/s и читает промпт из 3,491 токена, OLMoE — 354.6 и 10,418 ([таблица](#three-backends-on-one-machine)).
+- **DeepSeek V4 Flash, MiMo-V2.6 и Qwen-Image тоже на цепочке**: хост считает только тех маршрутизируемых экспертов, которых нет на карте. На той же карте DeepSeek V4 Flash UD-IQ1_S читает промпт из 1000 токенов со скоростью 54.6-59.2 tok/s после первого ответа и декодирует четвёртый ответ со скоростью 11.1-11.3 (27.4-28.0 и 7.0 без цепочки); MiMo-V2.6-Flash Q2_K_S читает промпт из 2,832 токенов за 86.9 с вместо 296.5; Qwen-Image-2.1 Turbo рисует 1024x1024 за 8 шагов за 23.7 с против 46.6 с Vulkan ([cuda.md](docs/cuda.md)).
 - **Уровень маршрутизируемых экспертов на карте для каждого движка** (`cu_tier.h`), а плотные матрицы на ней — для DeepSeek V4, V4.1, Kimi K3, GLM-5.3 и MiMo (`cu_dense.h`).
 - **Блоки GGUF на карте** (`cuda_bd.cuh`): каждый тип блока ggml из 32 весов и больше, каждая строка так, как её содержит файл; промпт проходит через tensor cores ([gguf.md](docs/gguf.md)).
 - **Уровень экспертов в VRAM** хранит на карте самые горячие эксперты, выбранные по измеренной маршрутизации; промахи вычисляются на CPU одновременно. Qwen3.6 на двух картах по 8 GB (RTX 3070 и Quadro RTX 4000) декодировал 11.3 tok/s с прогретой историей ([qwen36-cuda-tier.md](docs/qwen36-cuda-tier.md)); GLM-5.2 на шести RTX 5090 со всеми резидентными экспертами — 9.0-9.2 tok/s ([benchmarks.md](docs/benchmarks.md)); DeepSeek V4 Flash на RTX 5080 — 1.5-1.6 tok/s и промпт из 3,324 токенов за 90 s ([deepseek-v4.md](docs/deepseek-v4.md)).
@@ -297,7 +298,7 @@ curl -s http://127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -
 
 ## Чат в браузере
 
-`coli web` запускает модель и перед ней чат и открывает чат в браузере; так же делает и однострочная установка. `coli ui` открывает тот же чат рядом с уже работающим `coli serve`, на этой машине или на другой. Рассуждения в собственном блоке, картинки для моделей с визуальной башней, документы (PDF, Word, OpenDocument, PowerPoint, веб-страницы, текст), прочитанные в сообщение, веб-поиск, карта экспертов, живой монитор, System One, страница моделей и агенты для программирования, сразу направленные на colibri. Семь языков, светлая и тёмная тема. См. [ui/README.md](ui/README.md).
+`coli web` запускает модель и перед ней чат и открывает чат в браузере; так же делает и однострочная установка. `coli ui` открывает тот же чат рядом с уже работающим `coli serve`, на этой машине или на другой. Рассуждения в собственном блоке, формулы, которые модель пишет в LaTeX, нарисованные как математика, картинки для моделей с визуальной башней (и правка картинки через Qwen-Image), документы (PDF, Word, OpenDocument, PowerPoint, веб-страницы, текст), прочитанные в сообщение, веб-поиск, карта экспертов, живой монитор, System One, страница моделей и агенты для программирования, сразу направленные на colibri. Семь языков, светлая и тёмная тема. См. [ui/README.md](ui/README.md).
 
 <p align="center">
   <img src="docs/media/ui/ui-chat.png" width="900" alt="новый чат: вопрос, свёрнутые рассуждения, ответ и его скорость">
@@ -340,7 +341,7 @@ curl -s http://127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -
 - **вызов инструментов** на каждом чат-движке, кроме Inkling и OLMoE, каждый в нативном формате своей модели ([таблица по движкам](docs/api.md#tool-calling-support));
 - **входные изображения** на GLM-5.3-Flash, DeepSeek V4.1 Flash, MiMo-V2.6, Qwen3.8-Flash-Next, Qwen3.8-27B, LFM3-VL и Mistral-Large-4 (из GGUF, с файлом `mmproj` рядом): путь в сообщении `coli chat`, вложение в `coli web` или `coli ui`, либо часть `image_url`;
 - **входные документы** на каждом чат-движке: `/file PATH` в `coli chat` (или `coli chat --file PATH`) отправляет текст текстового файла или PDF вместе со следующим сообщением. Читается только файл, указанный таким образом, никогда путь внутри сообщения; это должен быть обычный файл с текстовым расширением или `.pdf`, размером до 64 MiB и 2 миллионов символов. PDF разбирается в отдельном процессе с ограничением по времени и памяти, с помощью `pdftotext` (poppler) или `pypdf`;
-- **выходные изображения** с Qwen-Image-2.1 на `POST /v1/images/generations`, а также рисуются внутри терминала через `coli chat` ([qwen-image.md](docs/qwen-image.md));
+- **выходные изображения** с Qwen-Image-2.1 на `POST /v1/images/generations`, правка картинки на `POST /v1/images/edits`, а также рисуются внутри терминала через `coli chat` ([qwen-image.md](docs/qwen-image.md));
 - **решения** на `POST /v1/systemone` ([выше](#system-one-a-decision-with-a-probability));
 - **несколько разговоров сразу** на каждом текстовом движке: `coli serve --kv-slots N` держит до 16, каждый со своим кэшем, и декодирует их следующие токены вместе ([api.md](docs/api.md#isolated-kv-contexts)).
 
@@ -410,19 +411,21 @@ curl -s http://127.0.0.1:8000/v1/systemone -H 'Content-Type: application/json' -
 | Inkling-Small UD-IQ2_XXS | 77 GB | Vulkan | 15.1-33.1 | 10.92-11.53 ([vulkan.md](docs/vulkan.md)) |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | 84 GB | CUDA | 478-492 | 41.5 † |
 | Qwen3.8-Flash-Next UD-IQ3_XXS | 84 GB | Vulkan | 276 | 33.0-33.4 † |
+| MiMo-V2.6-Flash Q2_K_S | 106 GB | CUDA | 2,832 токена за 86.9 с | 5.4-8.7 ([cuda.md](docs/cuda.md#mimo-v26-on-cuda-every-layer-on-the-cuda-chain-mimo_cuchainh)) |
 | MiMo-V2.6-Flash Q2_K_S | 106 GB | Vulkan | 8.2 | 7.8 ([gguf.md](docs/gguf.md)) |
 | DeepSeek V4 Flash 0731 UD-IQ2_XXS | 85 GB | Vulkan | 19.7-20.4 | 6.18-6.25 ([vulkan.md](docs/vulkan.md)) |
-| DeepSeek V4 Flash UD-IQ1_S | 83 GB | CUDA | 18.3-18.6 | 6.1 † |
-| DeepSeek V4 Flash UD-IQ1_S | 83 GB | Vulkan | 21.5-22.0 | 6.4-6.5 † |
+| DeepSeek V4 Flash UD-IQ1_S | 83 GB | CUDA | 54.6-59.2 | 9.4-11.3 ‡ |
+| DeepSeek V4 Flash UD-IQ1_S | 83 GB | Vulkan | 21.1-21.3 | 6.6-7.1 ‡ |
 | DeepSeek V4.1 Flash UD-IQ1_S |  | Vulkan | 31.8 за 3,403 токена | 5.01-5.29 ([deepseek-v41.md](docs/deepseek-v41.md)) |
 | GLM-5.3-Flash UD-IQ2_XXS | 95 GB | CUDA | 17.1-17.5 | 5.2 † |
-| GLM-5.3-Flash UD-IQ2_XXS | 95 GB | Vulkan | 17.5-17.7 | 5.5-5.6 † |
+| GLM-5.3-Flash UD-IQ2_XXS | 95 GB | Vulkan | 20.9-23.4 | 5.2-6.0 ‡ |
 | Muse Spark Open UD-IQ1_S | 176 GB | Vulkan | 5.0-5.3 | 1.55-1.58 ([qwen36.md](docs/qwen36.md#muse-spark-open)) |
 | Mistral-Large-4 UD-IQ1_S | 233 GB | CUDA | 240 токенов за 66-82 s | 1.34-1.36 ([mistral-large4.md](docs/mistral-large4.md)) |
 | GLM-5.2 UD-IQ1_S | 202 GB | Vulkan |  | 0.633-0.658 ([gguf.md](docs/gguf.md)) |
 | Kimi K3 UD-IQ1_S | 594 GB | Vulkan | 31 токен за 46.5 s | 0.349 ([gguf.md](docs/gguf.md)) |
 
-† Измерено для этого релиза на машине D: промпт из 1000 токенов, затем 300 токенов декодирования.
+† Измерено для 2.2.0 на машине D: промпт из 1000 токенов, затем 300 токенов декодирования.
+‡ Измерено для 2.3.0 на машине D так же, четыре ответа на сервер: промпт после первого ответа, декодирование последующих.
 
 ### Длинные контексты и агенты
 

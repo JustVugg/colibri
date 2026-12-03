@@ -13,7 +13,9 @@
 // is skipped everywhere (the host's sum adds those itself). hid holds S*K rows of I floats
 // and then yk, S*K rows of D. act 0: SwiGLU silu(g) * u, with limit > 0 the gate clamped
 // from above and up to [-limit, limit] first; act 1: SiTU-GLU a*tanh(g/a)*sigmoid(g) *
-// b*tanh(u/b) (expert_act.comp's formulas).
+// b*tanh(u/b) (expert_act.comp's formulas); act 2: DeepSeek V4's, gate and up to bf16, clamped by limit, then
+// g * sigmoid(g) * u in the CPU's stable form (qmatmul_gate_up_bd.comp's act_v4; the backend's batch then rounds
+// the hidden rows, expert_act_v4.comp, before down).
 // Weight formats as qmatmul.comp lays them out: 1 int8 and 2 int4 with a scale per row,
 // 4 int4 and 7 MXFP4 per gs inputs, 5 int3-g64, 10 f32, 11 bf16, 12 FP8 E4M3 and 13 int8
 // per gs inputs; and the block formats (100 + a ggml type, a GGUF's experts as the file has
@@ -354,9 +356,20 @@ uvec2 addr(uint at) { return uvec2(tab[at], tab[at + 1u]); }
 float situ_tanh(float v) { return abs(v) < 0.000244140625 ? v : tanh(v); }
 float g_s13 = 1.0;   // the pair's gate and up scale (entry word 19), mode 0
 float esc(uint eb, uint w) { uint v = tab[eb + w]; return v == 0u ? 1.0 : uintBitsToFloat(v); }
+float bf16r_act(float v) {   // round to nearest even, as coli_bf16_round
+    uint b = floatBitsToUint(v);
+    if ((b & 0x7f800000u) != 0x7f800000u) b += 0x7fffu + ((b >> 16) & 1u);
+    return uintBitsToFloat(b & 0xffff0000u);
+}
 float act(float g, float u) {
     g *= g_s13; u *= g_s13;
     if (p.act == 1) return p.a * situ_tanh(g / p.a) * (1.0 / (1.0 + exp(-g))) * (p.b * situ_tanh(u / p.b));
+    if (p.act == 2) {
+        g = bf16r_act(g); u = bf16r_act(u);
+        if (p.limit > 0.0) { g = min(g, p.limit); u = max(-p.limit, min(u, p.limit)); }
+        float s = g >= 0.0 ? 1.0 / (1.0 + exp(-g)) : exp(g) / (1.0 + exp(g));
+        return g * s * u;
+    }
     if (p.limit > 0.0) { g = min(g, p.limit); u = clamp(u, -p.limit, p.limit); }
     return (g / (1.0 + exp(-g))) * u;
 }
