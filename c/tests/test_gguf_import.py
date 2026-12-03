@@ -794,7 +794,10 @@ class ContainerLayers(unittest.TestCase):
     def test_dense_layers_get_no_slot(self):
         import tools.gguf_import as gi
         rng = np.random.default_rng(3)
-        with tempfile.TemporaryDirectory() as d:
+        # ignore_cleanup_errors: gguf.GGUFReader keeps the file it read as an np.memmap
+        # (gguf-py has no close), and Windows refuses to unlink a mapped file, so the
+        # cleanup raised WinError 32 after the assertions had run. Linux is unchanged.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             src = Path(d) / "m.gguf"
             w = gguf.GGUFWriter(str(src), "glm5-next")
             w.add_tensor("blk.0.ffn_gate.weight", blocks("Q8_0", (64, 64), rng), raw_dtype=QT["Q8_0"])
@@ -1755,7 +1758,9 @@ class KimiK3Gguf(unittest.TestCase):
             self.assertEqual(tok["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"], k3_tokenizer.PAT)
 
     def test_a_gating_other_than_sigmoid_is_refused(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        # ignore_cleanup_errors: the reader below holds k3.gguf as an np.memmap, which
+        # Windows will not unlink (WinError 32) while the mapping is alive
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             d = Path(tmp)
             write_kimik3(d / "k3.gguf", np.random.default_rng(6))
             r = gguf.GGUFReader(str(d / "k3.gguf"))

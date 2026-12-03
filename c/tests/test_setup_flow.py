@@ -2302,7 +2302,8 @@ class ServerControl(HomeTestCase):
 
     def test_actual_protected_colibri_health_remains_ready_without_a_pidfile(self):
         from openai_server import APIServer
-        server = APIServer(("127.0.0.1", 0), None, "health-control", api_key="fixture-key")
+        # a stand-in engine: with none at all the server reports "loading" (503)
+        server = APIServer(("127.0.0.1", 0), object(), "health-control", api_key="fixture-key")
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -2742,7 +2743,10 @@ class WindowsToolchainTests(unittest.TestCase):
             return setup_flow.toolchain(here=str(C_DIR))
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        # ignore_cleanup_errors: a server this test starts in the background may still be
+        # writing home/logs/serve.log here when the cleanup runs, and Windows refuses to
+        # unlink a file another process holds open (WinError 32). Linux is unchanged.
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
         base = self.tmp.name
         self.msys2 = self.tree(os.path.join(base, "msys64"), [

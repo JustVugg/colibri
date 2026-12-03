@@ -3615,8 +3615,9 @@ static void serve_loop(Model *m){
 #endif
     fputs("\x01\x01READY\x01\x01\n",stdout);
     /* between READY and STAT: the gateway reads it in the handshake, so it knows
-     * the served modalities before the first request (docs/serve_protocol.md) */
-    printf("CAPS vision=%d\n",m->vis_ready?1:0);
+     * the served modalities before the first request (docs/serve_protocol.md); ctx is
+     * the context this engine holds, which the gateway compacts to when it is lower */
+    printf("CAPS vision=%d ctx=%d\n",m->vis_ready?1:0,max_ctx);
     printf("STAT 0 0.00 0.0 %.2f\n",rss_gb());
     fflush(stdout);
     serve_emap(m);                       /* after READY and STAT: the boot reader discards what precedes them */
