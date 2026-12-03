@@ -77,6 +77,17 @@ static unsigned long long g_q36_e1_iq2_cpu_rows[Q36_PERF_PHASES];
 static unsigned long long g_q36_e1_iq2_invalid;
 static unsigned long long g_q36_e1_iq2_operations;
 static unsigned long long g_q36_e1_iq2_discarded_gpu_rows[Q36_PERF_PHASES];
+/* E1 phase is independent of the optional C30d performance recorder. */
+static e1_phase g_q36_e1_phase = E1_PHASE_PREFILL;
+typedef struct {
+    uint64_t matrices, S, O, gpu_completed_rows;
+    int eligible;
+    e1_reason reason, gpu_reason;
+    e1_phase phase;
+    int valid;
+} Q36E1PendingCPU;
+static _Thread_local Q36E1PendingCPU g_q36_e1_pending_cpu;
+static _Thread_local int g_q36_e1_cpu_confirmed;
 static int g_iq2_zc_state = -1;
 static int g_iq2_zc_intervals, g_iq2_zc_failed;
 static size_t g_iq2_zc_bytes;
@@ -87,6 +98,9 @@ static void q36_perf_init(void) {
     g_q36_perf_initialized = 1;
 }
 static void q36_perf_phase(int phase) {
+    if (phase == Q36_PERF_VERIFY) g_q36_e1_phase = E1_PHASE_VERIFY;
+    else if (phase == Q36_PERF_DECODE || phase == Q36_PERF_MTP_DRAFT)
+        g_q36_e1_phase = E1_PHASE_DECODE;
     if (g_q36_perf_enabled) g_q36_perf_phase = phase;
 }
 static void q36_perf_iq2(int metal) {
@@ -96,12 +110,7 @@ static void q36_perf_iq2(int metal) {
     __sync_fetch_and_add(n, 1ULL);
 }
 static e1_phase q36_e1_phase(void) {
-    switch (g_q36_perf_phase) {
-        case Q36_PERF_VERIFY: return E1_PHASE_VERIFY;
-        case Q36_PERF_DECODE:
-        case Q36_PERF_MTP_DRAFT: return E1_PHASE_DECODE;
-        default: return E1_PHASE_PREFILL;
-    }
+    return g_q36_e1_phase;
 }
 /* Publish only final, valid operation outcomes. Rejected/overflowed records
  * remain visible as invalid accounting rather than as GPU or CPU work. */
@@ -110,6 +119,17 @@ static void q36_e1_iq2_record_matrices(uint64_t matrices, uint64_t S,
                                        e1_reason reason, int gpu_success,
                                        e1_reason gpu_reason,
                                        uint64_t gpu_completed_rows) {
+    if (!gpu_success && !g_q36_e1_cpu_confirmed) {
+        Q36E1PendingCPU *p = &g_q36_e1_pending_cpu;
+        if (p->valid) {
+            __sync_fetch_and_add(&g_q36_e1_iq2_invalid, 1ULL);
+            fprintf(stderr, "[qwen36] E1 CPU fallback not completed before next operation\n");
+            exit(1);
+        }
+        *p = (Q36E1PendingCPU){matrices,S,O,gpu_completed_rows,eligible,
+                               reason,gpu_reason,q36_e1_phase(),1};
+        return;
+    }
     e1_iq2_account a;
     uint64_t units;
     if (!e1_iq2_work_units(matrices, S, O, &units)) {
@@ -154,7 +174,7 @@ static void q36_e1_iq2_record_matrices(uint64_t matrices, uint64_t S,
         __sync_fetch_and_add(&g_q36_e1_iq2_invalid, 1ULL);
         return;
     }
-    int phase = g_q36_perf_phase;
+    int phase = (int)a.phase;
     if (a.state == E1_DONE_GPU) {
         __sync_fetch_and_add(&g_q36_e1_iq2_gpu_rows[phase], units);
     } else {
@@ -164,6 +184,30 @@ static void q36_e1_iq2_record_matrices(uint64_t matrices, uint64_t S,
                                  (unsigned long long)a.gpu_completed_rows);
     }
     __sync_fetch_and_add(&g_q36_e1_iq2_operations, 1ULL);
+}
+/* Only the caller can attest that its CPU recomputation returned successfully.
+ * A failed or interrupted fallback must never publish DONE_CPU at dispatch time. */
+static void q36_e1_iq2_cpu_done(void) {
+    Q36E1PendingCPU p = g_q36_e1_pending_cpu;
+    if (!p.valid) {
+        __sync_fetch_and_add(&g_q36_e1_iq2_invalid, 1ULL);
+        fprintf(stderr, "[qwen36] E1 CPU completion without attempted operation\n");
+        exit(1);
+    }
+    g_q36_e1_pending_cpu.valid = 0;
+    e1_phase saved = g_q36_e1_phase;
+    g_q36_e1_phase = p.phase;
+    g_q36_e1_cpu_confirmed = 1;
+    q36_e1_iq2_record_matrices(p.matrices,p.S,p.O,p.eligible,p.reason,0,
+                               p.gpu_reason,p.gpu_completed_rows);
+    g_q36_e1_cpu_confirmed = 0;
+    g_q36_e1_phase = saved;
+}
+/* A CPU-only branch with no attempted Metal dispatch has no pending record. */
+static void q36_e1_iq2_cpu_direct(uint64_t matrices, uint64_t S, uint64_t O) {
+    g_q36_e1_cpu_confirmed = 1;
+    q36_e1_iq2_record_matrices(matrices,S,O,0,E1_REASON_DISABLED,0,E1_REASON_NONE,0);
+    g_q36_e1_cpu_confirmed = 0;
 }
 static void q36_e1_iq2_record(uint64_t S, uint64_t O, int eligible,
                                e1_reason reason, int gpu_success,
@@ -182,12 +226,14 @@ static void q36_e1_iq2_report(void) {
             g_iq2_zc_state,g_iq2_zc_intervals,g_iq2_zc_failed,
             (unsigned long long)g_iq2_zc_bytes);
 #endif
-    for (int i=0;i<Q36_PERF_PHASES;i++) {
+    static const char *phase_name[] = {"unattributed", "prefill", "decode", "verify"};
+    for (int i=E1_PHASE_PREFILL;i<=E1_PHASE_VERIFY;i++) {
         unsigned long long gpu=__sync_fetch_and_add(&g_q36_e1_iq2_gpu_rows[i],0ULL);
         unsigned long long cpu=__sync_fetch_and_add(&g_q36_e1_iq2_cpu_rows[i],0ULL);
         unsigned long long discarded=__sync_fetch_and_add(&g_q36_e1_iq2_discarded_gpu_rows[i],0ULL);
         if (gpu || cpu || discarded)
-            fprintf(stderr," phase%d=GPU:%llu/CPU:%llu/DISCARDED_GPU:%llu",i,gpu,cpu,discarded);
+            fprintf(stderr," %s=GPU:%llu/CPU:%llu/DISCARDED_GPU:%llu",
+                    phase_name[i],gpu,cpu,discarded);
     }
     fprintf(stderr," units=output_row_dot_products\n");
 }
@@ -2674,7 +2720,6 @@ static void q36_perf_iq2_fallback(int type) {
 static int q36_iq2_xxs_metal_try(float *y, const float *x, const uint8_t *W,
                                  int t, int S, int I, int O, ColiMetalTensor **tensor) {
     if (t!=GQ_IQ2_XXS) {
-        q36_e1_iq2_record(S,O,0,E1_REASON_FORMAT,E1_REASON_NONE,0);
         return 0;
     }
     if (S!=1 || !gq_int_ok(t,I)) {
@@ -2704,7 +2749,6 @@ static int q36_iq2_xxs_metal_try(float *y, const float *x, const uint8_t *W,
 static int q36_iq2_xxs_metal_try_act(float *y, const uint8_t *W, int t,
                                      const gq_act *a, int O) {
     if (t!=GQ_IQ2_XXS) {
-        q36_e1_iq2_record(a ? a->S : 0,O,0,E1_REASON_FORMAT,0,E1_REASON_NONE);
         return 0;
     }
     if (!a || a->S!=1 || !gq_int_ok(t,a->I)) {
@@ -2728,7 +2772,6 @@ static int q36_iq2_xxs_metal_try2_act(float *y1, const uint8_t *W1, int t1,
                                       float *y2, const uint8_t *W2, int t2,
                                       const gq_act *a, int O) {
     if (t1!=GQ_IQ2_XXS || t2!=GQ_IQ2_XXS) {
-        q36_e1_iq2_record_matrices(2,a ? a->S : 0,O,0,E1_REASON_FORMAT,0,E1_REASON_NONE,0);
         return 0;
     }
     if (!a || a->S!=1 || !gq_int_ok(t1,a->I) || !gq_int_ok(t2,a->I)) {
@@ -2813,7 +2856,6 @@ static int q36_iq2_xxs_metal_try2_batch(float *y1, const uint8_t *W1, int t1,
                                         float *y2, const uint8_t *W2, int t2,
                                         const gq_act *a, int O) {
     if (t1 != GQ_IQ2_XXS || t2 != GQ_IQ2_XXS) {
-        q36_e1_iq2_record_matrices(2,a ? a->S : 0,O,0,E1_REASON_FORMAT,0,E1_REASON_NONE,0);
         return 0;
     }
     if (!a || a->S < 1 || !gq_int_ok(t1, a->I) || !gq_int_ok(t2, a->I)) {
@@ -2883,10 +2925,17 @@ static void matmul_d(float *y, const float *x, QW *w, int S, int I, int O){
 #ifdef COLI_QWEN_OWNER_TEST
         if (q36_test_before_cpu_fallback) q36_test_before_cpu_fallback();
 #endif
+#ifdef C30E_FIRST_DIVERGENCE
+        if (getenv("C30E_ABORT_CPU_FALLBACK")) {
+            q36_e1_iq2_report(); /* pending attempt must not appear as completed CPU */
+            exit(77);
+        }
+#endif
         if (gq_matmul(y, x, w->gq, w->gq_type, S, I, O)) {
             fprintf(stderr, "qwen36: GGUF matrix of type %s is not supported\n", gq_type_name(w->gq_type)); exit(1);
         }
 #ifdef COLI_METAL
+        if (w->gq_type == GQ_IQ2_XXS) q36_e1_iq2_cpu_done();
         coli_metal_owner_release(hold);   /* mapping spans Metal attempt + CPU fallback */
 #endif
         if (w->gs != 1.f) for (int64_t i = 0; i < (int64_t)S * O; i++) y[i] *= w->gs;
@@ -6836,7 +6885,8 @@ static void moe_vk_gq_cpu(Model *m, int layer, const float *x, int S, const int 
 #ifdef COLI_METAL
         if (!q36_iq2_xxs_metal_try(G,xs,wg,gx->hg,1,D,I,NULL)) {
             q36_perf_iq2_fallback(gx->hg);
-            gq_matmul(G, xs, wg, gx->hg, 1, D, I);
+            if (gq_matmul(G, xs, wg, gx->hg, 1, D, I)) exit(1);
+            if (gx->hg == GQ_IQ2_XXS) q36_e1_iq2_cpu_done();
         }
 #else
         gq_matmul(G, xs, wg, gx->hg, 1, D, I);
@@ -6844,7 +6894,8 @@ static void moe_vk_gq_cpu(Model *m, int layer, const float *x, int S, const int 
 #ifdef COLI_METAL
         if (!q36_iq2_xxs_metal_try(U,xs,wu,gx->hu,1,D,I,NULL)) {
             q36_perf_iq2_fallback(gx->hu);
-            gq_matmul(U, xs, wu, gx->hu, 1, D, I);
+            if (gq_matmul(U, xs, wu, gx->hu, 1, D, I)) exit(1);
+            if (gx->hu == GQ_IQ2_XXS) q36_e1_iq2_cpu_done();
         }
 #else
         gq_matmul(U, xs, wu, gx->hu, 1, D, I);
@@ -6854,7 +6905,8 @@ static void moe_vk_gq_cpu(Model *m, int layer, const float *x, int S, const int 
 #ifdef COLI_METAL
         if (!q36_iq2_xxs_metal_try(y,G,wd,gx->hd,1,I,D,NULL)) {
             q36_perf_iq2_fallback(gx->hd);
-            gq_matmul(y, G, wd, gx->hd, 1, I, D);
+            if (gq_matmul(y, G, wd, gx->hd, 1, I, D)) exit(1);
+            if (gx->hd == GQ_IQ2_XXS) q36_e1_iq2_cpu_done();
         }
 #else
         gq_matmul(y, G, wd, gx->hd, 1, I, D);
@@ -7041,18 +7093,22 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
             mw[2*k] = gq_slot_W(sl[k], gx, 0); mw[2*k+1] = gq_slot_W(sl[k], gx, 1);
             my[2*k] = g; my[2*k+1] = up;
         }
-        if (!q36_iq2_xxs_metal_multi_w(mw, my, 2*n, pax, I))
+        if (!q36_iq2_xxs_metal_multi_w(mw, my, 2*n, pax, I)) {
             for (int k = 0; k < n; k++) {
                 float *g = GU + (int64_t)k * 2 * I, *up = g + I;
                 gq_matmul2_act(g,gq_slot_W(sl[k],gx,0),gx->hg,
                                up,gq_slot_W(sl[k],gx,1),gx->hu,pax,I);
             }
+            q36_e1_iq2_cpu_done();
+        }
     } else if (metal_gu) {
         for (int k = 0; k < n; k++) {
             float *g = GU + (int64_t)k * 2 * I, *up = g + I;
             const uint8_t *kg = gq_slot_W(sl[k], gx, 0), *ku = gq_slot_W(sl[k], gx, 1);   /* C3 */
-            if (!q36_iq2_xxs_metal_try2_batch(g,kg,gx->hg,up,ku,gx->hu,pax,I))
+            if (!q36_iq2_xxs_metal_try2_batch(g,kg,gx->hg,up,ku,gx->hu,pax,I)) {
                 gq_matmul2_act(g,kg,gx->hg,up,ku,gx->hu,pax,I);
+                q36_e1_iq2_cpu_done();
+            }
         }
     } else
 #endif
@@ -7074,6 +7130,13 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     #pragma omp barrier
     }
     q36_exec_end(XDEC_MOE_GU, _xp_gu, _xteam_gu);
+#ifdef COLI_METAL
+    if (!metal_gu)
+#endif
+    {
+        int count = (gx->hg == GQ_IQ2_XXS) + (gx->hu == GQ_IQ2_XXS);
+        if (count) q36_e1_iq2_cpu_direct((uint64_t)n * count, 1, I);
+    }
     }
     }   /* C10b: the gq gate/up else */
 #ifdef C30E_FIRST_DIVERGENCE
@@ -7131,8 +7194,10 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
             one.l4=pah->l4?pah->l4+(int64_t)k*(I/4):NULL;
             float *yk=Y+(int64_t)k*D;
             const uint8_t *W = gq_slot_W(sl[k], gx, 2);   /* C3 */
-            if (!q36_iq2_xxs_metal_try_act(yk,W,gx->hd,&one,D))
+            if (!q36_iq2_xxs_metal_try_act(yk,W,gx->hd,&one,D)) {
                 gq_matmul_act(yk,&one,W,gx->hd,D);
+                q36_e1_iq2_cpu_done();
+            }
         }
     } else
 #endif
@@ -7154,6 +7219,7 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     #pragma omp barrier
     }
     q36_exec_end(XDEC_MOE_DOWN, _xp_down, _xteam_down);
+    if (gx->hd == GQ_IQ2_XXS) q36_e1_iq2_cpu_direct(n, 1, D);
     }
     }   /* C10b: the gq down else */
 #ifdef C30E_FIRST_DIVERGENCE
@@ -7243,9 +7309,24 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
                 else if (!q36_iq2_expert_metal_enabled()) q36_iq2_fb(Q36_IQ2_FB_UNREG);
             }
             if (!q36_iq2_xxs_metal_try2_batch(G,gq_slot_W(sl,gx,0),gx->hg,
-                                             U,gq_slot_W(sl,gx,1),gx->hu,&act,I))
+                                              U,gq_slot_W(sl,gx,1),gx->hu,&act,I)) {
+#ifdef C30E_FIRST_DIVERGENCE
+                if (getenv("C30E_ABORT_CPU_FALLBACK")) {
+                    q36_e1_iq2_report();
+                    exit(77);
+                }
 #endif
-                gq_matmul2_act(G, gq_slot_W(sl, gx, 0), gx->hg, U, gq_slot_W(sl, gx, 1), gx->hu, &act, I);   /* x quantized once, C3 weights */
+                gq_matmul2_act(G, gq_slot_W(sl, gx, 0), gx->hg, U, gq_slot_W(sl, gx, 1), gx->hu, &act, I);
+                if (gx->hg == GQ_IQ2_XXS && gx->hu == GQ_IQ2_XXS)
+                    q36_e1_iq2_cpu_done();
+                else {
+                    int count = (gx->hg == GQ_IQ2_XXS) + (gx->hu == GQ_IQ2_XXS);
+                    if (count) q36_e1_iq2_cpu_direct((uint64_t)n * count, 1, I);
+                }
+            }
+#else
+            gq_matmul2_act(G, gq_slot_W(sl, gx, 0), gx->hg, U, gq_slot_W(sl, gx, 1), gx->hu, &act, I);
+#endif
 
         }
         else {
@@ -8385,7 +8466,9 @@ static void q36_gguf_stage_reserve(Model *m) {
 
 /* The CUDA tier with every routed expert on the device, run by the CUDA chain: what a step
  * computes no longer depends on what is resident, so a verify's rows get a decode step's
- * bits and the speculative step runs as on the Vulkan chain. A tier holding part of the
+ * bits and the speculative step runs as on the Vulkan chain. Native Metal IQ2 experts
+ * are also gated off: their S>1 routed path changes the first-row state and subsequent
+ * greedy picks versus S=1 decode. A tier holding part of the
  * experts (the rest on the CPU, residency following the routed rows, rejected drafts'
  * too) keeps it off. */
 static int q36_cuda_tier_drafts(Model *m) {
@@ -8444,6 +8527,26 @@ static void c30e_state_trace(Model *m, int pos, int S, const char *event) {
         }
         fprintf(f, "%d %016llx %016llx %016llx\n", i,
                 (unsigned long long)rec, (unsigned long long)conv, (unsigned long long)kv);
+    }
+    fclose(f);
+}
+static void c30e_snapshot_trace(Model *m, int pos, const char *event) {
+    const char *path = getenv("C30E_SNAPSHOT_TRACE");
+    if (!path || !*path) return;
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    const uint64_t seed = UINT64_C(14695981039346656037);
+    Cfg *c = &m->c;
+    fprintf(f, "%s pos=%d kv_len=%d\n", event, pos, m->kv_len);
+    for (int i = 0; i < c->n_layers; i++) {
+        if (c->is_attn[i]) continue;
+        size_t nr = q36_rec_cells(c) * sizeof(float);
+        size_t nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1) * sizeof(float);
+        fprintf(f, "%d %016llx %016llx %016llx %016llx\n", i,
+                (unsigned long long)c30e_hash_bytes(seed, m->snap_rec[0][i], nr),
+                (unsigned long long)c30e_hash_bytes(seed, m->DN_rec[i], nr),
+                (unsigned long long)c30e_hash_bytes(seed, m->snap_conv[0][i], nc),
+                (unsigned long long)c30e_hash_bytes(seed, m->DN_conv[i], nc));
     }
     fclose(f);
 }
@@ -9851,13 +9954,31 @@ static void q36_spec_begin(Model *m, Q36Spec *sp, const int *prompt, int np) {
     e = getenv("COLI_SPEC_GATE");
     spec_gate_init(&sp->gate, e && *e == '0');
     int tier_off = (qt_ready() || m->dn_dev) && !q36_cuda_tier_drafts(m);
+    /* A Metal IQ2 one-row decode and a multi-row verify currently take
+     * different arithmetic paths. On the target that changed the accepted
+     * first-row state and even the greedy next token. Until the rowwise
+     * contract is qualified, do not speculate on this backend: ordinary
+     * decode remains enabled, including its native Metal IQ2 projection. */
+    int iq2_metal_spec_off = 0;
+#ifdef COLI_METAL
+    if (q36_iq2_expert_metal_enabled())
+        for (int l = 0; l < m->c.n_layers; l++)
+            if (m->gqx && m->gqx[l].hg == GQ_IQ2_XXS &&
+                m->gqx[l].hu == GQ_IQ2_XXS) {
+                iq2_metal_spec_off = 1;
+                break;
+            }
+#endif
+    tier_off |= iq2_metal_spec_off;
     if (sp->lookup && (tier_off || g_cache_route || qq_active())) {
         static int said;
         if (!said && asked) {   /* the default stays quiet: nothing was asked for */
             said = 1;
-            fprintf(stderr, "[qwen36] COLI_LOOKUP=1: no drafts under %s (its results depend on what is "
-                            "resident, so a verify would not reproduce plain decoding)\n",
-                    tier_off ? "a CUDA tier holding part of the experts" : g_cache_route ? "CACHE_ROUTE" : "a qpack container");
+            fprintf(stderr, "[qwen36] COLI_LOOKUP=1: no drafts under %s (%s)\n",
+                    iq2_metal_spec_off ? "native Metal IQ2 experts" :
+                    tier_off ? "a CUDA tier holding part of the experts" : g_cache_route ? "CACHE_ROUTE" : "a qpack container",
+                    iq2_metal_spec_off ? "multi-row verification changes ordinary decode results" :
+                    "results depend on what is resident, so a verify would not reproduce plain decoding");
         }
         sp->lookup = 0;
     }
@@ -10193,6 +10314,7 @@ static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
         m->kv_len = 0;
     }
     for (int i = 0; i < np; i++) out[i] = prompt[i];
+    g_q36_e1_phase = E1_PHASE_PREFILL;
     float *logit = (pc == np) ? pc_logit
                               : step(m, prompt + pc, np - pc, pc);
     qt_stats_mark();   /* [qtier] stats also report the hit rate from here on */
@@ -10239,6 +10361,7 @@ static int tf_nll(Model *m, const int *full, int nfull, int np, double *nll_out)
     ensure_kv(m);
     m->kv_len = 0;
     double nll = 0; int scored = 0;
+    g_q36_e1_phase = E1_PHASE_PREFILL;
     float *logit = step(m, full, np, 0);
     for (int i = np; i < nfull; i++) {
 #ifdef C30E_FIRST_DIVERGENCE
@@ -10250,6 +10373,7 @@ static int tf_nll(Model *m, const int *full, int nfull, int np, double *nll_out)
         scored++;
         free(logit); logit = NULL;
         if (i == nfull - 1) break;
+        g_q36_e1_phase = E1_PHASE_DECODE;
 #ifdef C30E_FIRST_DIVERGENCE
         /* Isolated teacher-forced S=2 verify/reject probe. The prefix, first
          * verified token and subsequent tokens are the same as ordinary PPL. */
@@ -10260,6 +10384,15 @@ static int tf_nll(Model *m, const int *full, int nfull, int np, double *nll_out)
             q36_perf_phase(Q36_PERF_VERIFY);
             logit = step_ex(m, full + i, 2, i, 2);
             m->snap_rows = 0; g_q36_rowwise = 0;
+            c30e_snapshot_trace(m, i, "before_settle");
+            /* Observe only the accepted KV prefix; do not write or discard
+             * either physical row while taking this diagnostic photograph. */
+            int c30e_kv_len = m->kv_len, c30e_prefix_len = m->kvp.len;
+            m->kv_len = i + 1;
+            m->kvp.len = i + 1;
+            c30e_state_trace(m, i, 1, "before_settle_first_row_kv");
+            m->kv_len = c30e_kv_len;
+            m->kvp.len = c30e_prefix_len;
             const char *accept = getenv("C30E_VERIFY_ACCEPT");
             if (accept && *accept == '1') {
                 c30e_token_trace(logit + c->vocab, c->vocab, i + 2);
@@ -10268,6 +10401,7 @@ static int tf_nll(Model *m, const int *full, int nfull, int np, double *nll_out)
                 break; /* this diagnostic has already fed row i+1 */
             }
             q36_spec_rollback(m, i + 1, 1);
+            c30e_snapshot_trace(m, i, "after_rollback");
             c30e_state_trace(m, i, 1, "controlled_reject");
             q36_perf_phase(Q36_PERF_DECODE);
             continue;
@@ -10801,6 +10935,7 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     long mp_experts0 = g_mp_experts, mp_pairs0 = g_mp_pairs, mp_calls0 = g_mp_calls;
     memcpy(prefill_tm_start, g_tm_pre, sizeof prefill_tm_start);
     memcpy(dn_pre_sub_start, g_dn_pre_sub, sizeof dn_pre_sub_start);
+    g_q36_e1_phase = E1_PHASE_PREFILL;
     g_q36_prefill_timing = &prefill_timing;
     if (!prefill_control && reuse < np) {
         lo = step_ex_control(m, ids + reuse, np - reuse, reuse, 1,

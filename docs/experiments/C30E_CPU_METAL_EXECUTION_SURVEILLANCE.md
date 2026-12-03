@@ -2066,6 +2066,153 @@ historical counters. Full target numerical/model-state qualification,
 speculative equivalence/rollback review, preflight authentication and
 independent E1 review remain required. E2 and C31 remain prohibited.
 
+#### E1 execution-path localization follow-up (2026-12-03; unqualified)
+
+The isolated follow-up ran ordinary and controlled two-row verification on
+the **same** Metal-capable diagnostic binary with the same `prefix36.json`,
+`Q36_KV=f16`, `OMP_NUM_THREADS=1`, disabled lookup/MTP, and a cold model.
+Both runs reported the same token/logit records before the injected
+position-34 verify. The matched per-layer residual dump (`2048` float32
+components per stage) found its first first-row difference at **layer 0
+post-MoE**: maximum absolute `3.7252903e-9`; the sublayer output and
+pre-MoE residual at that layer were identical. By layer 12's sublayer
+output the largest difference exceeded `0.00218`; by layer 39
+post-MoE it was `0.54272`. The first difference in the *selected set*
+of eight routed experts was at layer 24 (ordinary expert 142 versus
+verify expert 224 in the eighth slot); smaller weight and ordering
+differences appeared earlier. Thus recurrent/attention propagation
+can amplify earlier arithmetic differences before a changed top-k set;
+expert selection is not the sole cause.
+
+The ordinary `S=1` routed path invokes the native Metal IQ2 gate/up
+GEMV. With the default `COLI_METAL_IQ2_XXS_BATCH` disabled, the
+`S=2` routed path declines that Metal batch and computes gate/up on
+CPU. This is an **observed change of arithmetic implementation**, not
+evidence that either IQ2 kernel violates its operation-level numerical
+tolerance. An opt-in `COLI_METAL_IQ2_XXS_BATCH=1` control also differed
+from ordinary: its first first-row residual difference moved to
+layer 2's sublayer output (`2.98e-8`), and position 36 preferred ID
+44 over 41 by `0.0162992`. It does not supply an equality oracle
+or cure the path dependence.
+
+Snapshot instrumentation measured each recurrent and convolution
+array *before* rejection, then compared those same arrays to the live
+state *after* the existing pointer swap. All 30 recurrence and all 30
+convolution snapshots were restored **exactly**; the first-row
+snapshot already differed from ordinary one-row state in 29
+recurrence and 26 convolution layers. Truncating the logical KV
+length to the accepted first row solely for observation showed all
+10 attention KV-layer hashes identical immediately before and after
+rollback. Eight KV layers already differed from the ordinary one-row
+forward before rollback. The prefix lengths returned to 35, and
+the next row advanced to 36. This excludes an incorrect snapshot
+swap or missing KV-tail truncation in this particular controlled
+case; it does **not** qualify other rejection depths or independently
+establish an acceptable numerical contract for the accepted prefix.
+
+A separate E1 ledger change in `c/qwen36.c` now tracks explicitly
+selected prefill/decode/verify phases independently of optional
+`Q36_PERF_STATS`, without changing the legacy C30d phase counters.
+For this matched reference rejection with `Q36_PERF_STATS=0`, the
+diagnostic report was `prefill GPU:1081344/CPU:1540096`,
+`decode GPU:8945664/CPU:0`, `verify GPU:372736/CPU:282624`
+output-row-dot-products (`invalid=0`). This was **partial phase
+evidence** from the pre-completion-fix build. Its CPU entries were
+reported at GPU-dispatch time, before successful CPU recomputation.
+
+The target exposes a real *speculative-equivalence* failure against
+the engine's documented guarantee that a verify does not change
+ordinary greedy output: fixed-prefix rejection changes the
+position-36 preference (ordinary ID 41 over 44 by `0.0141602`;
+rejected ID 44 over 41 by `0.1277809`). A numerical difference
+between legitimate CPU/GPU operations is **not**, by itself, a
+kernel defect. The smallest fail-closed repair for the identified
+contract is to decline **both** lookup and MTP drafts when native
+Metal IQ2 experts are active. Single-row Metal decode remains on;
+CPU and other backends retain their prior speculative behavior.
+This intentionally sacrifices speculative throughput on this
+target until a separately qualified rowwise verify path exists.
+The `v12` isolated binary's 40-token Metal text replay with explicit
+lookup on and off exited zero and emitted identical token/logit traces
+(SHA-256 `1391f75332fa7bf870b339fd5218049949d4ce523661f90198a04b399e3bfa82`);
+the position-36 choice in both was ID 41 (margin `0.0141602`).
+Ordinary and manually injected rejection in that build reproduced
+the prior paired traces byte-for-byte, showing that this safety
+policy does not hide or rewrite the diagnostic path.
+
+The E1 ledger now defers every CPU fallback outcome until the caller's
+CPU recomputation returns successfully. A compile-time-only
+`C30E_ABORT_CPU_FALLBACK` probe exited `77` immediately after the
+first declined target Metal batch and before CPU recomputation;
+its report counted three completed GPU operations
+(`prefill GPU:3072`) and **zero** completed CPU units. Normal
+replays exited zero with `invalid=0` and stable phase totals:
+`prefill GPU:1081344/CPU:1540096`,
+`decode GPU:9265152/CPU:0` for ordinary PPL;
+the rejection probe moved `319488` GPU decode units into
+`verify GPU:372736/CPU:282624` with a correspondingly shorter
+decode phase. This establishes the local publication boundary, not
+independent coverage of all dispatch/failure sites or lifecycle
+safety. Do not promote this candidate until preflight trust,
+fault/async/owner tests, wider numerical/state controls, and an
+independent review are complete.
+
+The next decode-accounting control found that CPU-only routed
+single-row decoding bypassed the IQ2 attempt helpers entirely and
+was absent from the E1 ledger. The candidate now reports that
+successful direct-CPU work at the end of the routed projection, not
+as a Metal fallback. The isolated `v15` CPU 40-token run kept the
+original `split-cpu.tokens` trace byte-for-byte, actually performed
+six speculative verifies, and reported
+`prefill CPU:2621440`, `decode CPU:10223616`,
+`verify CPU:11141120`, with GPU zero and `invalid=0`.
+The paired Metal run reported `prefill GPU:1081344/CPU:1540096`,
+`decode GPU:12460032/CPU:0`, no verify, and reproduced the
+ordinary-Metal tokens exactly. These are observed output-row-dot-product
+totals, **not** an audit of every possible fallback or an approval of
+the remaining state differences.
+
+Private provenance for this follow-up is
+`/private/var/folders/fg/jzz5sdhx72j1b9stwwz3jkyh0000gn/T/opencode/c30e-first-divergence/e1-path-localization-manifest.json`
+(SHA-256 `fb2f583cb749e29a2979af707481bab382bc7622863ae47c8d886bf223a4a3d6`);
+the final isolated `qwen36-trace-v15` is
+`40b905f62c80953d217c01e0b3e6a59919b389519352978a375c5cebfbf85981`.
+The previous frozen binaries were rechecked unchanged. The
+`c/tests/test_c30e_e1_iq2_accounting.c` state-machine test and the
+target-inventory/preflight unit tests pass; neither substitutes for
+an authenticated target preflight or independent E1 review.
+
+**IQ2-only correction after the `v15` control:** format-ineligible
+non-IQ2 projections had also contributed CPU units to the E1 ledger.
+The candidate now excludes those operations and, for mixed gate/up
+types, counts only the IQ2 matrices after CPU completion. The same
+40-token `v16` runs exited zero and preserved their CPU and Metal
+token traces byte-for-byte. Corrected CPU totals were
+`prefill CPU:2555904`, `decode CPU:10223616`,
+`verify CPU:10862592` (`invalid=0`); corrected Metal totals were
+`prefill GPU:1081344/CPU:1474560`,
+`decode GPU:12460032/CPU:0` (`invalid=0`).
+`qwen36-trace-v16` SHA-256 is
+`157916f9d222201b92a4df1db09d63cb3f6207de060828ff900637deca19c95d`.
+The amended private follow-up manifest SHA-256 is
+`fb2f583cb749e29a2979af707481bab382bc7622863ae47c8d886bf223a4a3d6`.
+
+**Decision boundary, not E1 approval:** the safety policy resolves the
+demonstrated greedy/speculative split by declining Metal speculation;
+it does not establish CPU/Metal ordinary-path model-state equivalence.
+The observed CPU/Metal differences under the *same* token prefix
+still require a numerical acceptance contract grounded in an
+independent oracle, including recurrent/KV state magnitude and
+further context lengths. The completion-abort probe covers a
+pre-CPU branch, but actual second-GEMV and later-batch-chunk failures,
+discarded GPU work, unmap-vs-fallback, and all other fault/async
+coverage are not independently qualified. The preflight manifest
+still has author-supplied `passed` fields rather than a trusted
+producer/verifier or runtime binding. An independent reviewer and
+the authority/trust root for qualification evidence must be
+designated before any E1 approval; do not self-certify this
+continuation or start E2/C31.
+
 ### Phase E2 — unified observer implementation and deterministic checks
 
 - Add trace interfaces behind a disabled-by-default build/runtime gate, bounded
