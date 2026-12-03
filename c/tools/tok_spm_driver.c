@@ -1,6 +1,6 @@
 /* tok_spm_driver -- tools/check_tok_spm.py's window into tok_spm.h: each line of
- * stdin is a JSON string; prints the ids it encodes to, then the round trip of
- * decoding them, as one JSON line. */
+ * stdin is a JSON string; prints the ids it encodes to, whether decoding them
+ * gives the string back, and the decoded bytes in hex, as one JSON line. */
 #include "../tok_spm.h"
 
 static int unescape(const char *s, char *out) {   /* the JSON string escapes json.h writes back */
@@ -24,7 +24,9 @@ int main(int argc, char **argv) {
         int d = spm_decode(&T, ids, k, dec, (int)sizeof(dec) - 1);
         printf("{\"ids\":[");
         for (int i = 0; i < k; i++) printf(i ? ",%d" : "%d", ids[i]);
-        printf("],\"roundtrip\":%d}\n", d == n && !memcmp(dec, text, (size_t)n));
+        printf("],\"roundtrip\":%d,\"decoded\":\"", d == n && !memcmp(dec, text, (size_t)n));
+        for (int i = 0; i < d; i++) printf("%02x", (unsigned char)dec[i]);
+        printf("\"}\n");
     }
     return 0;
 }

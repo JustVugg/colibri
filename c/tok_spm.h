@@ -128,24 +128,32 @@ static const char *tok_spm_check(jval *root) {
     return NULL;
 }
 
+/* everything spm_load allocated, after a failure part of the way through */
+static int spm_fail(SpmTok *T) {
+    json_free(T->root); free(T->arena); free(T->text);
+    free((void *)T->piece); free(T->piece_len); free(T->is_added); free(T->str); free(T->pair); free(T->added);
+    memset(T, 0, sizeof(*T));
+    return -1;
+}
+
 static int spm_load(SpmTok *T, const char *path) {
     memset(T, 0, sizeof(*T));
     FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "[tok_spm] cannot open %s\n", path); return -1; }
+    if (!f) { fprintf(stderr, "[tok_spm] cannot open %s\n", path); return spm_fail(T); }
     fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
-    if (size <= 0 || size > (1L << 30)) { fclose(f); return -1; }
+    if (size <= 0 || size > (1L << 30)) { fclose(f); return spm_fail(T); }
     T->text = (char *)malloc((size_t)size + 1);
-    if (!T->text || fread(T->text, 1, (size_t)size, f) != (size_t)size) { fclose(f); return -1; }
+    if (!T->text || fread(T->text, 1, (size_t)size, f) != (size_t)size) { fclose(f); return spm_fail(T); }
     T->text[size] = 0; fclose(f);
     T->root = json_parse(T->text, &T->arena);
-    if (!T->root) { fprintf(stderr, "[tok_spm] %s: not JSON\n", path); return -1; }
+    if (!T->root) { fprintf(stderr, "[tok_spm] %s: not JSON\n", path); return spm_fail(T); }
     const char *why = tok_spm_check(T->root);
-    if (why) { fprintf(stderr, "[tok_spm] %s: %s -- not this tokenizer\n", path, why); return -1; }
+    if (why) { fprintf(stderr, "[tok_spm] %s: %s -- not this tokenizer\n", path, why); return spm_fail(T); }
     jval *model = json_get(T->root, "model");
     jval *vocab = json_get(model, "vocab");
     jval *merges = json_get(model, "merges");
     jval *added = json_get(T->root, "added_tokens");
-    if (!vocab || vocab->t != J_OBJ || !merges || merges->t != J_ARR) { fprintf(stderr, "[tok_spm] no vocab/merges\n"); return -1; }
+    if (!vocab || vocab->t != J_OBJ || !merges || merges->t != J_ARR) { fprintf(stderr, "[tok_spm] no vocab/merges\n"); return spm_fail(T); }
     int n_ids = 0;
     for (int i = 0; i < vocab->len; i++) { int id = (int)vocab->kids[i]->num; if (id + 1 > n_ids) n_ids = id + 1; }
     for (int i = 0; added && i < added->len; i++) { jval *v = json_get(added->kids[i], "id"); if (v && (int)v->num + 1 > n_ids) n_ids = (int)v->num + 1; }
@@ -157,7 +165,7 @@ static int spm_load(SpmTok *T, const char *path) {
     T->str = (SpmStr *)calloc(T->str_cap, sizeof(SpmStr));
     T->pair_cap = spm_pow2((uint32_t)merges->len);
     T->pair = (SpmPair *)malloc((size_t)T->pair_cap * sizeof(SpmPair));
-    if (!T->piece || !T->piece_len || !T->is_added || !T->str || !T->pair) return -1;
+    if (!T->piece || !T->piece_len || !T->is_added || !T->str || !T->pair) return spm_fail(T);
     for (uint32_t i = 0; i < T->pair_cap; i++) T->pair[i].rank = -1;
     for (int i = 0; i < vocab->len; i++) {
         int id = (int)vocab->kids[i]->num;
@@ -285,7 +293,12 @@ static void spm_bpe(const SpmTok *T, const char *s, int n, int *out, int *w, int
             if (q) spm_heap_push(heap, &hn, (SpmCand){ q->rank, c.left, id[c.left], id[nx[c.left]] });
         }
     }
-    for (int i = 0; i >= 0 && i < ns; i = nx[i]) if (*w < max && id[i] >= 0) out[(*w)++] = id[i];
+    for (int i = 0; i >= 0 && i < ns; i = nx[i]) {
+        if (id[i] < 0) {   /* a byte with no <0xXX> piece and no unk_token: say so, once */
+            static int said;
+            if (!said) { said = 1; fprintf(stderr, "[tok_spm] a byte of the text has no token and is left out\n"); }
+        } else if (*w < max) out[(*w)++] = id[i];
+    }
     free(id); free(nx); free(pv); free(heap);
 }
 

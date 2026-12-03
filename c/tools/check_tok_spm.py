@@ -5,7 +5,9 @@
 
 Needs the `tokenizers` package (maintainer-run, like the oracles); builds
 tools/tok_spm_driver.c with the system cc. Every string must encode to the
-same ids, and decoding them must give the string back.
+same ids, and decoding them must give what `tokenizers` decodes them to -- the
+string itself, except where two strings share their ids ("▁already▁marked"
+encodes as " already marked" does, so neither decoder can give it back).
 """
 import argparse, json, os, subprocess, sys, tempfile
 
@@ -37,9 +39,13 @@ def main():
     for s, line in zip(CORPUS, out):
         got = json.loads(line)
         want = hf.encode(s, add_special_tokens=False).ids
-        if got["ids"] != want or not got["roundtrip"]:
+        ours = bytes.fromhex(got["decoded"]).decode("utf-8", errors="replace")
+        theirs = hf.decode(want, skip_special_tokens=False)
+        if got["ids"] != want or ours != theirs:
             bad += 1
-            print(f"FAIL {s[:40]!r}: ours {got['ids'][:16]} roundtrip={got['roundtrip']} vs hf {want[:16]}")
+            print(f"FAIL {s[:40]!r}: ours {got['ids'][:16]} -> {ours[:40]!r} vs hf {want[:16]} -> {theirs[:40]!r}")
+        elif not got["roundtrip"]:
+            print(f"note {s[:40]!r}: decodes to {ours[:40]!r} in both, not the string itself")
     print(f"{len(CORPUS) - bad}/{len(CORPUS)} strings identical to tokenizers")
     return 1 if bad else 0
 
