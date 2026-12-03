@@ -23997,7 +23997,9 @@ static int v4_serve_abort(void *user_data) {
 }
 
 static void v4_serve_error(FILE *output, const char *id, const char *message) {
+#ifdef COLI_V4_GPU_TIER
     coli_v4_dump2_sync();
+#endif
     coli_serve_write_error(output, id,
                            message && *message ? message : "engine request failed");
 }
