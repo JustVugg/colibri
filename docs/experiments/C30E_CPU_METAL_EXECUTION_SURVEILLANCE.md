@@ -1211,6 +1211,141 @@ Frozen binaries unchanged.
   or authorized maintenance-window workload. Standalone GPU KV remains
   deferred by existing policy.
 
+#### Target applicability assessment: Qwen3.6-35B-A3B UD-IQ2_XXS (2026-12-03)
+
+**Scope decision.** E1 is not a rehabilitation exercise for every historical
+Metal backend capability. The mandatory C30e target is
+`Qwen3.6-35B-A3B-UD-IQ2_XXS`, present locally at
+`/Users/creemac/.lmstudio/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ2_XXS.gguf`
+(11,819,399,456 bytes; SHA-256
+`627e2b05f83088448e27861ec392d56efc2b178783cae5adfa4ad2d988441203`).
+The model is hidden 2048, 40 layers, 256 experts/top-8, shared/intermediate
+512, and 30 DeltaNet plus 10 full-attention layers. The engine's authoritative
+GGUF configuration is preserved in
+`/Users/creemac/.lmstudio/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ2_XXS.colibri/config.json`.
+
+**Existing applicable and reachable.**
+- `matmul_d` is the target engine's common dense/DeltaNet/shared/GEMM entry
+  point. In a GGUF build it tries `q36_iq2_xxs_metal_try` only for
+  `GQ_IQ2_XXS`, `S==1`, integer activation geometry and opt-in
+  `COLI_METAL_IQ2_XXS`; it retains a caller-owned owner lease across both Metal
+  attempt and CPU fallback (`c/qwen36.c:2644-2665`).
+- The target routed-expert gate/up/decode path is reachable through
+  `moe_gq_decode` and `moe_gq_run`. Its gate/up matrices may be
+  `GQ_IQ2_XXS`; `moe_gq_decode` may call the native IQ2 GEMV for each row
+  while down/other formats stay CPU or structurally ineligible
+  (`c/qwen36.c:6615-6639`, `6790-6878`, `6976-7004`). The target file's
+  architecture inventory records the mixed format: expert gate/up IQ2_XXS and
+  down IQ3_XXS in layer 0, with per-layer format diversity.
+- D2/D3 batched IQ2 gate/up is bounded development only: it is opt-in behind
+  `COLI_METAL_IQ2_XXS_BATCH` and `COLI_METAL_IQ2_FUSE_GU`, and currently
+  activates only `S>1`/fused-ready shapes in `q36_iq2_xxs_metal_try2_batch`.
+  It is applicable to prefill/verify only if every weight/activation and owner
+  requirement is proved.
+- The target LM head and dense projections can reach `matmul_d`; their actual
+  formats determine eligibility rather than model-name assumptions. Eligibility
+  must be printed by explicit fallback reasons and positive dispatch counters.
+
+**Applicable but bounded research-enabling work.**
+- D2/D3 batched gate/up for eligible target IQ2 experts in prefill/verify.
+- One deterministic small target-model CPU/Metal smoke that proves backend init,
+  at least one real IQ2 weight registration/resolution and command completion,
+  and distinguishes that GPU dispatch from aggregate CPU work.
+- A target-specific C30e counter manifest: requested Metal, init result,
+  eligible/ineligible type, registered/unregistered, dispatch success,
+  command completion and fallback reason.
+
+**Structurally incompatible / other architecture.**
+- `coli_metal_attn_decode` and `coli_metal_layer_decode` are hardcoded for
+  hidden 6144, 64 heads, q_lora 2048, kv_lora 512, rope 64 and nope 192
+  (`c/backend_metal.mm:1898-1903`, `2053-2120`). They do not match target
+  hidden 2048, attention head_dim 256, kv_heads 2 or 30-layer DeltaNet layout.
+- The failing 6144-D full-layer RMS fixture is therefore confined to the
+  GLM-style fused attention/layer implementation and is not evidence of a
+  defect in target Qwen3.6 attention or execution. It is retained, including
+  the standalone-RMS pass and isolated fused-RMS discrepancy.
+- Standalone GPU KV write/clear remain explicitly deferred; caller CPU writes
+  remain authoritative. This is the existing conditional deferral, not a Qwen
+  state waiver.
+- Generic GLM/Inkling/F32/FP8/other-model Metal operations are not accepted as
+  target evidence merely because their test suite passes.
+
+**Uncertain / runtime-observation only.**
+- Whether the target GGUF exposes enough eligible IQ2 gate/up matrices to
+  produce repeated positive dispatches in decode/prefill/verify.
+- Whether routed-expert down is IQ2 or mixed/ineligible for each layer.
+- Whether shared-expert matrices and dense Q/K/V/lm_head formats qualify.
+- Whether batched prefill/verify adds meaningful GPU participation or only
+  submission overhead.
+- Whether KV/DeltaNet state differs under Metal when no target Metal dispatch
+  reaches it: such state is a CPU model-state contract, but no GPU fallback
+  claim may be inferred from its output.
+
+**Genuinely necessary E1 exit obligations for the target.**
+1. Backend and registration lifetime: complete and pass the isolated
+   teardown/admission, async, owner, shutdown/reinit and fault matrices.
+   These apply because `matmul_d`, expert slab registration and mapping
+   destruction are target code paths.
+2. CPU-fallback owner lifetime: retain the exact model mapping across every
+   IQ2 attempt and dequantized CPU fallback, including partial registration,
+   reinit and free/unmap.
+3. Target runtime dispatch: prove at least one real target IQ2 weight is
+   registered and resolves to an actual command completion, while separately
+   reporting phase and fallback. Metal requested alone is insufficient.
+4. Target numerical and state: compare CPU vs Metal-enabled identical
+   prompts/tokens for decode/prefill/verify where a target positive dispatch
+   occurs; verify KV and DeltaNet snapshot/rollback consistency by actual
+   forward observations. No tolerated difference may be invented.
+5. Independent review: fresh review of source, logs, hashes and evidence.
+
+**Genuinely irrelevant or safely deferrable to E2/C31.**
+- Fused 6144-D attention/layer RMS qualification is outside target architecture
+  and may remain a preserved diagnostic, not an E1 target blocker.
+- Standalone GPU KV write/clear remain deferred under the approved safety
+  refusal contract.
+- Generic GLM training, standalone FP8/MLX affine, standalone elementwise
+  parity, and 6144-D top-8/layer capability are not target applicability gates
+  unless a target call site resolves to them.
+- MTP head internals and speculative state remain applicable, but qualification
+  is one target-forward/rollback gate, not rehabilitation of the generic Metal
+  layer implementation.
+
+**Proposed E1 exit criteria.**
+- No eligible target IQ2 attempt can outlive or race mapping teardown,
+  shutdown/reinit or async terminal handling.
+- At least one real target model tensor is positively dispatched/completed
+  on Metal; CPU fallback counters and reasons are complete for the same run.
+- CPU-only and Metal-enabled target arms use identical model, prompt, snapshot
+  and sampling state, with explicit output/logit hash or approved tolerance
+  evidence for prefill/decode/verify applicable to observed GPU participation.
+- KV and DeltaNet state consistency and speculative rollback are verified in
+  the target forward/snapshot/rollback harness. “Blocked” is a reason E1
+  remains open, never a substitute for qualification.
+- All frozen binaries/config/services remain unchanged and all evidence is
+  source/object/binary-linked.
+- Independent review finds no unresolved applicability or safety finding.
+
+**Minimum next work before E2 approval.**
+1. Run the target GGUF in a bounded, isolated process with
+   `COLI_METAL_IQ2_XXS=1`, a short deterministic prompt, and
+   `Q36_PERF_STATS=1`/the target fallback counters.
+2. Record whether real target expert or dense IQ2 matrices dispatch, phase,
+   count and command completion; use CPU-only arm only for identical-state
+   comparison.
+3. Confirm D2/D3 only if actual prefill/verify IQ2 rows are eligible and
+   positive; otherwise record them as bounded potential, not a mandatory repair.
+4. Add only the target-specific counter/phase manifest if absent; do not add
+   another capability backend or permanent placement policy.
+5. Preserve the 6144-D failing fixture and all historical evidence, then seek
+   independent E1 approval. E2 remains prohibited until approval.
+
+**Independent applicability challenge (2026-12-03).** The fresh
+read-only reviewer challenged the target exit criteria for allowing
+blocked KV/DeltaNet/speculative state to substitute for qualification.
+That escape was removed: target state consistency and rollback must be
+verified or E1 remains open. The reviewer found no other substantiated
+finding requiring a change to the applicability classes or deferrals.
+
 ### Phase E2 — unified observer implementation and deterministic checks
 
 - Add trace interfaces behind a disabled-by-default build/runtime gate, bounded
