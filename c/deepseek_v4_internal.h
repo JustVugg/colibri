@@ -825,6 +825,10 @@ extern void (*coli_v4_expert_store_vram_held)(ColiExpertStore *store, int layer,
  * an expert's persistent routing frequency for VRAM priority (V4_GPU_HOT_CACHE). */
 void coli_v4_expert_store_note_routed(ColiExpertStore *store, ColiExpertKey key);
 uint64_t coli_v4_expert_store_frequency(ColiExpertStore *store, ColiExpertKey key);
+/* V4_HEAT_DECAY (Project Maya's lfu heat, MIT): one credited routing in the live counts and
+ * the mirrors' frequency (1024 with the decay on, else 1); the per-forward tick. */
+extern uint64_t coli_v4_heat_unit;
+void coli_v4_heat_tick(ColiExpertStore *store);
 
 /* Bytes a slab holds past its record. A direct read lands a 4 KiB-aligned
  * window of the file in the slab, and the record's weights stay where that
@@ -1310,6 +1314,11 @@ int coli_v4_gpu_mirror_bitmap(ColiExpertStore *store, uint8_t *bits, int rows,
                               int cols);
 /* lookup-only twin: reports residency, never uploads (hybrid q* split) */
 int coli_v4_gpu_expert_peek(ColiExpertStore *store, ColiExpertView *view);
+/* routed peek: as peek, also credits the mirror's live frequency (+coli_v4_heat_unit) */
+int coli_v4_gpu_expert_peek_routed(ColiExpertStore *store, ColiExpertView *view);
+/* V4_HEAT_DECAY mirror side: decay mirror frequencies per layer by num/1024 */
+void coli_v4_gpu_expert_heat_decay(ColiExpertStore *store, const unsigned char *due, int layers,
+                                   uint64_t num);
 /* 1 while a peer mirror pool (DSV4_CUDA_PEER_DEVICE) is in use, 0 without
  * one or once a peer-side CUDA failure latched its device off. */
 int coli_v4_gpu_peer_pool_up(void);

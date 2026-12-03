@@ -4,6 +4,7 @@
 
 int coli_v4_test_gpu_frequency_victim(const uint64_t *, const uint64_t *, int, uint64_t);
 int coli_v4_test_gpu_ram_dedupe_ring(void);
+int coli_v4_test_gpu_heat_decay(void);
 
 int main(void) {
     uint64_t frequency[64], clock[64];
@@ -35,6 +36,8 @@ int main(void) {
 
     /* Opt-in V4_GPU_HOT_CACHE=1: RAM dedupe bitmap (ram_first) + 16 transient ring slots. */
     assert(coli_v4_test_gpu_ram_dedupe_ring() == 0);
+    /* V4_HEAT_DECAY mirror side: multi-period decay and UINT64_MAX pin guard. */
+    assert(coli_v4_test_gpu_heat_decay() == 0);
 
     char directory[] = "colibri-v4-gpu-priority-XXXXXX", path[512], error[256];
     assert(mkdtemp(directory));
@@ -56,6 +59,52 @@ int main(void) {
     store->ops->stats(store, &stats);
     assert(stats.requests == 0 && stats.misses == 0 && stats.bytes_read == 0);
     store->ops->destroy(store);
+    /* V4_HEAT_DECAY=0.5,4 (Project Maya's lfu heat): live counts in 1/1024ths; a layer's counts
+     * halve once per 4 credited routings of it, at the forward's tick, never between ticks. */
+    setenv("V4_HEAT_DECAY", "0.5,4", 1);
+    assert(!coli_deepseek_v4_expert_store_open(&options, &store, error, sizeof(error)));
+    for (int i = 0; i < 3; i++) coli_v4_expert_store_note_routed(store, key);
+    assert(coli_v4_expert_store_frequency(store, key) == 3 * 1024);
+    coli_v4_heat_tick(store);   /* 3 routings < 4: no decay */
+    assert(coli_v4_expert_store_frequency(store, key) == 3 * 1024);
+    coli_v4_expert_store_note_routed(store, key);
+    assert(coli_v4_expert_store_frequency(store, key) == 4 * 1024);
+    coli_v4_heat_tick(store);
+    assert(coli_v4_expert_store_frequency(store, key) == 2 * 1024);
+    for (int i = 0; i < 8; i++) coli_v4_expert_store_note_routed(store, (ColiExpertKey){0, 5});
+    coli_v4_heat_tick(store);   /* two periods: x0.25 */
+    assert(coli_v4_expert_store_frequency(store, key) == 512);
+    assert(coli_v4_expert_store_frequency(store, (ColiExpertKey){0, 5}) == 2 * 1024);
+    store->ops->destroy(store);
+    assert(coli_v4_heat_unit == 1);
+    /* V4_HEAT_RAM=1 with V4_HEAT_DECAY: unpinned RAM slot with lowest decayed heat (oldest of
+     * equals) is evicted ahead of an older, hotter slot (6 RAM slots, 8 experts, 0 pins). */
+    setenv("V4_HEAT_DECAY", "0.9,100", 1);
+    setenv("V4_HEAT_RAM", "1", 1);
+    ColiDeepSeekV4ExpertStoreOptions small = {directory, 1, 8, 6 * 51, 0, UINT64_MAX, 0, 0};
+    assert(!coli_deepseek_v4_expert_store_open(&small, &store, error, sizeof(error)));
+    for (int e = 0; e < 6; e++) {
+        ColiExpertView v;
+        assert(!coli_expert_lookup(store, (ColiExpertKey){0, e}, &v));
+        coli_expert_release(store, &v);
+    }
+    /* Boost heat of 0, 1, 2, 4; leave 3 (older) and 5 (newer) tied at 1*1024. */
+    for (int e = 0; e < 5; e++) {
+        if (e == 3) continue;
+        for (int r = 0; r < 4; r++) coli_v4_expert_store_note_routed(store, (ColiExpertKey){0, e});
+    }
+    /* Loading expert 6 must evict expert 3 (lowest heat, oldest of equals), keeping 0 and 5. */
+    ColiExpertView v6;
+    assert(!coli_expert_lookup(store, (ColiExpertKey){0, 6}, &v6));
+    coli_expert_release(store, &v6);
+    assert(coli_v4_expert_store_resident(store, (ColiExpertKey){0, 0}) == 1);
+    assert(coli_v4_expert_store_resident(store, (ColiExpertKey){0, 3}) == 0);
+    assert(coli_v4_expert_store_resident(store, (ColiExpertKey){0, 5}) == 1);
+    assert(coli_v4_expert_store_resident(store, (ColiExpertKey){0, 6}) == 1);
+    store->ops->destroy(store);
+    assert(coli_v4_heat_unit == 1);
+    unsetenv("V4_HEAT_RAM");
+    unsetenv("V4_HEAT_DECAY");
     assert(!scratch_remove(directory, path));
     puts("v4 GPU priority: frequency beats recency, live views protected, RAM dedupe + 16 transient ring slots, CUDA history counted without RAM reads: ok");
     return 0;

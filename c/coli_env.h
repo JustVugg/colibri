@@ -1070,6 +1070,8 @@ static const ColiEnvVar coli_env_table[] = {
     {"V4_GPU_RESIDENT_FIRST", CE_BOOL, CE_DSV4, 0, NULL},
     {"V4_GPU_ROUTE_REUSE", CE_BOOL, CE_DSV4, 0, NULL},
     {"V4_HC_TEAM", CE_INT, CE_DSV4, 0, NULL},
+    {"V4_HEAT_DECAY", CE_STR, CE_DSV4, 0, NULL},   /* <decay>[,<every>]: Project Maya lfu heat decay of live VRAM promotion counts, default off */
+    {"V4_HEAT_RAM", CE_BOOL, CE_DSV4, 0, NULL},   /* 1 with V4_HEAT_DECAY: RAM slot victim = lowest heat (Project Maya lfu), default off */
     {"V4_HOST_CLEANUP", CE_BOOL, CE_DSV4, 0, NULL},
     {"V4_HOT_SPLIT", CE_BOOL, CE_DSV4, 0, NULL},
     {"V4_IDX_BATCH",                     CE_STR   , CE_DSV4                                         , 0             , NULL},
