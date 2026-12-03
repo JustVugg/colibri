@@ -1002,7 +1002,7 @@ Read **only** by `c/ergo.c`. See [ergo.md](ergo.md).
 | `ERGO_READ_THREADS` | 8 | Ergo: parallel expert reads per layer. |
 | `ERGO_CHUNK` | 64 | Ergo: prompt tokens per prefill block. |
 | `ERGO_CTX` | `CTX`, else 8192 | Ergo: context the KV cache is sized for, capped by the checkpoint. |
-| `ERGO_BOS` | 1 | Ergo: 0 leaves `<bos>` off a `--prompt`. |
+| `ERGO_BOS` | 0 | Ergo: 1 puts `<bos>` before a `--prompt` (the release's tokenizer_config.json adds none, and the chat format has none). |
 | `ERGO_PPL` | 0 | Ergo: 1 prints the prompt's teacher-forced perplexity -- a quality number beside every speed number. |
 | `ERGO_LOGITS` | unset | Ergo, oracle: dump every prompt position's logits (f32) to this file. |
 | `ERGO_TRACE` | unset | Ergo, oracle: dump the residual after the embedding and after every layer of the first block. |

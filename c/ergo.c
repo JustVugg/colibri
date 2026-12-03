@@ -44,6 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <math.h>
 #include <errno.h>
 #include <time.h>
@@ -64,6 +65,8 @@
 #include "omp_tune.h"
 #include "kv_prefix.h"
 #include "tok_spm.h"
+#include "serve_codec.h"
+#include "serve_poll.h"
 #include "stop_ids.h"
 #include "route_trace.h"
 #if defined(__AVX2__)
@@ -408,6 +411,7 @@ typedef struct {
     uint64_t clock, hits, miss, bytes_read, forwards;
     double t_disk, t_expert, t_shared, t_router, t_attn, t_dense, t_head;
     int idot, direct;
+    uint8_t **ehit;              /* [layer][expert] routed this request, for the gateway's HITS */
 } Model;
 
 static void cache_init(Model *m, int cap) {
@@ -513,6 +517,13 @@ static void kv_alloc(Model *m, int ctx) {
     kv_prefix_alloc(&m->kvp, ctx);
 }
 
+static void model_reset(Model *m) {
+    for (int li = 0; li < m->c.n_layers; li++)
+        for (int r = 0; r < m->L[li].rows; r++) m->L[li].ring_pos[r] = -1;
+    m->pos = 0;
+    kv_prefix_clear(&m->kvp);
+}
+
 /* the residual gate of modular_ergo.py's ErgoResidualGate, per channel */
 static void gate_vectors(const float *w, int n, float **branch, float **resid) {
     *branch = xmalloc((size_t)n * sizeof(float), "gate");
@@ -600,6 +611,8 @@ static void model_load(Model *m, const char *dir, int cap) {
     if (ctx > c->max_positions) ctx = c->max_positions;
     if (ctx < 16) ctx = 16;
     kv_alloc(m, ctx);
+    m->ehit = xmalloc((size_t)c->n_layers * sizeof(uint8_t *), "hits");
+    for (int li = 0; li < c->n_layers; li++) m->ehit[li] = xcalloc((size_t)c->n_experts, 1, "hits row");
     fprintf(stderr, "[ergo] dense trunk %.2f GB (%s), expert %.1f MB, cache %d/layer = %.2f GB at most\n",
                 dense_bytes / 1e9, g_dense_bits == 0 ? "bf16" : g_dense_bits == 8 ? "int8" : "f32",
                 m->e_bytes / 1e6, m->cache[c->n_layers > 1 ? c->n_layers - 1 : 0].cap,
@@ -781,6 +794,7 @@ static void moe(Model *m, int li, const float *xn, int n, float *out) {
         for (int j = 0; j < K; j++) w[j] = w[j] / (sum + 1e-20f) * c->route_scale;
         rt_count(li, s, K);
         rt_route(li, t, s, w, K);
+        for (int j = 0; j < K; j++) m->ehit[li][s[j]] = 1;
     }
     rt_trace_end();
     free(logits);
@@ -1001,6 +1015,165 @@ static int sample(const float *logits, int vocab, float temperature, float top_p
     return pick;
 }
 
+/* ------------------------------------------------------------------ serve ---- */
+
+/* SERVE=1: the gateway's protocol (serve_codec.h), as mimo.c speaks it, text only. The
+ * payload is the prompt already rendered in Ergo's chat format by openai_server.py. */
+static const ColiServeWireProfile ergo_wire = {
+    .max_header_bytes = 511,
+    .max_payload_bytes = 1u << 26,
+    .max_tokens = 1 << 20,
+    .require_exact_lf = 1,
+    .require_finite_sampling = 1,
+};
+
+static void serve_line(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    vfprintf(stdout, format, args);
+    va_end(args);
+    fflush(stdout);
+}
+
+/* the dashboard's grid: rows are the MoE layers, columns the routed experts */
+static void serve_emap(Model *m) {
+    Cfg *c = &m->c;
+    int rows = 0;
+    for (int li = 0; li < c->n_layers; li++) rows += c->moe[li];
+    int cols = c->n_experts, w = 0;
+    char *hex = xmalloc((size_t)rows * cols * 2 + 1, "emap");
+    for (int li = 0; li < c->n_layers; li++) {
+        if (!c->moe[li]) continue;
+        for (int e = 0; e < cols; e++) {
+            int byte = (m->cache[li].by_expert[e] >= 0) << 6;
+            hex[w++] = "0123456789abcdef"[byte >> 4];
+            hex[w++] = "0123456789abcdef"[byte & 15];
+        }
+    }
+    hex[w] = 0;
+    serve_line("EMAP %d %d %s\n", rows, cols, hex);
+    free(hex);
+}
+
+static void serve_hits(Model *m) {
+    Cfg *c = &m->c;
+    int rows = 0;
+    for (int li = 0; li < c->n_layers; li++) rows += c->moe[li];
+    int cols = c->n_experts, nb = (rows * cols + 7) / 8, bit = 0;
+    uint8_t *bitmap = xcalloc((size_t)nb, 1, "hits bitmap");
+    for (int li = 0; li < c->n_layers; li++) {
+        if (!c->moe[li]) continue;
+        for (int e = 0; e < cols; e++, bit++)
+            if (m->ehit[li][e]) { bitmap[bit >> 3] |= (uint8_t)(1 << (bit & 7)); m->ehit[li][e] = 0; }
+    }
+    char *hex = xmalloc((size_t)nb * 2 + 1, "hits hex");
+    for (int b = 0; b < nb; b++) {
+        hex[2 * b] = "0123456789abcdef"[bitmap[b] >> 4];
+        hex[2 * b + 1] = "0123456789abcdef"[bitmap[b] & 15];
+    }
+    hex[2 * nb] = 0;
+    serve_line("HITS %d %d %s\n", rows, cols, hex);
+    free(hex); free(bitmap);
+}
+
+/* max_tokens is a ceiling; generation needs at least one free position */
+static int serve_budget(int prompt, int requested, int context) {
+    if (prompt < 1 || prompt > context) return -1;
+    int budget = requested > 0 ? requested : 256;
+    int room = context - prompt;
+    if (room == 0) return -1;
+    return budget < room ? budget : room;
+}
+
+static void serve_loop(Model *m, SpmTok *tokenizer, const char *dir) {
+    Cfg *c = &m->c;
+    coli_serve_stdio_init();
+    int eos[8];
+    int n_eos = coli_load_stop_ids(dir, eos, 8, NULL);
+    coli_serve_write_ready(stdout, rss_gb());
+    serve_emap(m);
+    float *logits = xmalloc((size_t)c->vocab * sizeof(float), "logits");
+    int *ids = xmalloc(((size_t)m->ctx + 1) * sizeof(int), "prompt ids");
+    for (;;) {
+        ColiServeCommand command;
+        ColiServeReadResult result = coli_serve_read_command(stdin, &ergo_wire, &command);
+        if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) break;
+        if (result == COLI_SERVE_READ_NOMEM) { coli_serve_write_error(stdout, command.id, "out of memory"); break; }
+        if (result == COLI_SERVE_READ_BAD_REQUEST) {
+            if (command.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, command.id, "bad submit header");
+            coli_serve_command_dispose(&command);
+            continue;
+        }
+        if (command.kind != COLI_SERVE_COMMAND_SUBMIT) {
+            if (command.kind == COLI_SERVE_COMMAND_IMAGE) coli_serve_write_error(stdout, command.id, "Ergo is text only");
+            else if (command.kind == COLI_SERVE_COMMAND_CANCEL) coli_serve_write_error(stdout, command.id, "NOT_FOUND");
+            coli_serve_command_dispose(&command);
+            continue;
+        }
+        if (command.has_seed) srand((unsigned)command.seed);
+        double started = now_s();
+        double disk0 = m->t_disk, expert0 = m->t_expert, attn0 = m->t_attn;
+        uint64_t hits0 = m->hits, miss0 = m->miss, fw0 = m->forwards;
+        int n_prompt = spm_encode(tokenizer, (const char *)command.payload, (int)command.payload_bytes, ids, m->ctx + 1);
+        int budget = serve_budget(n_prompt, command.max_tokens, m->ctx);
+        if (budget < 0) {
+            char message[160];
+            snprintf(message, sizeof(message), "CONTEXT_EXCEEDED prompt_tokens=%d requested=%d capacity=%d",
+                     n_prompt, command.max_tokens, m->ctx);
+            coli_serve_write_error(stdout, command.id, n_prompt < 1 ? "EMPTY_PROMPT" : message);
+            coli_serve_command_dispose(&command);
+            continue;
+        }
+        /* A chat client resends the whole transcript: if this prompt begins with the ids the
+         * state was built from, only the tail is fed. */
+        int reuse = env_int("COLI_KV_PREFIX", 1) ? kv_prefix_reuse(&m->kvp, ids, n_prompt) : 0;
+        if (getenv("COLI_PREFIX_LOG"))
+            fprintf(stderr, "[PREFIX] %s %d of %d prompt tokens\n", reuse ? "reusing" : "no reuse,", reuse, n_prompt);
+        if (!reuse) model_reset(m);
+        coli_serve_write_accept(stdout, command.id, n_prompt);
+        prefill(m, ids + reuse, n_prompt - reuse, logits, NULL);
+        int emitted = 0, limited = 1, cancelled = 0, done_early = 0;
+        char piece[1024];
+        while (emitted < budget && !cancelled && !done_early) {
+            int token = sample(logits, c->vocab, command.temperature, command.top_p);
+            int stop = 0;
+            for (int i = 0; i < n_eos; i++) if (token == eos[i]) stop = 1;
+            if (stop) { limited = 0; break; }
+            int written = spm_decode(tokenizer, &token, 1, piece, (int)sizeof(piece));
+            if (written > 0) coli_serve_write_data(stdout, command.id, piece, (size_t)written);
+            emitted++;
+            while (coli_serve_stdin_ready()) {
+                ColiServeCommand control;
+                ColiServeReadResult inner = coli_serve_read_command(stdin, &ergo_wire, &control);
+                if (inner == COLI_SERVE_READ_EOF) { done_early = 1; break; }
+                if (control.kind == COLI_SERVE_COMMAND_CANCEL && !strcmp(control.id, command.id)) cancelled = 1;
+                else if (control.kind == COLI_SERVE_COMMAND_STOP && !strcmp(control.id, command.id)) { limited = 0; done_early = 1; }
+                else if (control.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, control.id, "SLOT_BUSY");
+                coli_serve_command_dispose(&control);
+            }
+            if (cancelled || done_early || emitted >= budget) break;
+            prefill(m, &token, 1, logits, NULL);
+        }
+        if (cancelled) {
+            coli_serve_write_error(stdout, command.id, "CANCELLED");
+            coli_serve_command_dispose(&command);
+            continue;
+        }
+        double wall = now_s() - started;
+        uint64_t th = m->hits - hits0, tm = m->miss - miss0;
+        ColiServeDone done = { emitted, wall > 0 ? emitted / wall : 0.0,
+                               (th + tm) ? 100.0 * th / (double)(th + tm) : 0.0, rss_gb(), n_prompt, limited };
+        coli_serve_write_done(stdout, command.id, &done);
+        serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, n_prompt, emitted,
+                   m->t_disk - disk0, 0.0, m->t_expert - expert0, m->t_attn - attn0, 0.0,
+                   (unsigned long long)(m->forwards - fw0));
+        serve_hits(m);
+        serve_emap(m);
+        coli_serve_command_dispose(&command);
+    }
+    free(ids); free(logits);
+}
+
 /* ------------------------------------------------------------------- main ---- */
 
 static int parse_ids(const char *text, int *out, int cap) {
@@ -1025,7 +1198,8 @@ static int is_dir(const char *path) {
 
 int main(int argc, char **argv) {
     coli_omp_tune_threads("ergo");
-    /* ergo <dir> [--ids "..." | --prompt "..."] [--ngen N] [--cap N] */
+    /* Two ways in. The gateway: SNAP=<dir> SERVE=1 ergo <cap>. By hand and in the tests:
+     * ergo <dir> [--ids "..." | --prompt "..."] [--ngen N] [--cap N]. */
     const char *dir = getenv("SNAP");
     int cap = env_int("ERGO_CAP", 0);
     const char *ids_text = NULL, *prompt = NULL;
@@ -1109,11 +1283,16 @@ int main(int argc, char **argv) {
     const char *seed = getenv("SEED");
     srand(seed ? (unsigned)strtoul(seed, NULL, 10) : (unsigned)time(NULL));
 
+    if (env_int("SERVE", 0)) {
+        if (!have_tok) { fprintf(stderr, "[ergo] SERVE needs a tokenizer.json this engine reads in %s\n", dir); return 1; }
+        serve_loop(m, &tokenizer, dir);
+        return 0;
+    }
     int *ids = xmalloc(((size_t)m->ctx + 1) * sizeof(int), "ids");
     int n = 0;
     if (ids_text) n = parse_ids(ids_text, ids, m->ctx);
     else if (prompt && have_tok) {
-        int bos = env_int("ERGO_BOS", 1);
+        int bos = env_int("ERGO_BOS", 0);   /* add_bos_token is false in tokenizer_config.json */
         if (bos) ids[n++] = spm_token_id(&tokenizer, "<bos>");
         n += spm_encode(&tokenizer, prompt, (int)strlen(prompt), ids + n, m->ctx - n);
     }
