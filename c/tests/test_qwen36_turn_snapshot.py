@@ -130,6 +130,36 @@ class Qwen36TurnSnapshotTest(unittest.TestCase):
         self.assertIn(f"prompt={ntok(p3)}", log, log[-3000:])
         self.assertEqual(r3, self.fresh(p3)[0])
 
+    def test_a_read_cancelled_after_the_turn_snapshot_goes_back_to_it(self):
+        """The next user turn resumes from the turn snapshot and its client goes away mid-read: the
+        prompt-end snapshot (the tool round's) lies past where the read began, so only the turn
+        snapshot is the state again; the same turn sent once more resumes from it, not from 0."""
+        # the CANCEL held back one check: the read stops after the first layer, a DeltaNet one
+        e = self.spawn(COLI_PROMPT_BREAK_AFTER="1")
+        p1 = SYSTEM + OPEN + b"user\n" + U1 + END + OPEN + b"assistant\n<think>\n"
+        r1 = e.ask("t1", p1, max_tok=6)
+        p2 = p1 + r1 + END + TOOL + OPEN + b"assistant\n<think>\n"
+        e.ask("t1r2", p2, max_tok=6)
+        p3 = (SYSTEM + OPEN + b"user\n" + U1 + END + OPEN + b"assistant\nI will list them." + END + TOOL +
+              OPEN + b"assistant\nREADME.md and cities.csv." + END + OPEN + b"user\n" + U2 + END +
+              OPEN + b"assistant\n<think>\n")
+        frame, written = e.ask_cancelled("t2c", p3)
+        r3 = e.ask("t2", p3, max_tok=6)
+        log = e.close()
+        cut = ntok(p1) - ntok(OPEN + b"assistant\n<think>\n")
+        self.assertEqual(frame, "ERROR t2c CANCELLED", log[-3000:])
+        self.assertEqual(written, b"")
+        self.assertIn("[PREFIX] cancelled while reading the prompt", log, log[-3000:])
+        self.assertIn(f"back to the turn snapshot, {cut} tokens", log, log[-3000:])
+        self.assertIn(f"cancelled while reading the prompt: {cut} of {ntok(p3)} prompt tokens held", log,
+                      log[-3000:])
+        tail = log.split("cancelled while reading the prompt", 1)[1]
+        # the state is the snapshot's again: the record reuses it as it stands
+        self.assertIn(f"[PREFIX] reusing {cut} of {ntok(p3)} prompt tokens", tail, tail[-3000:])
+        f_out, f_lo = self.fresh(p3)
+        self.assertEqual(r3, f_out, "the turn after the cancel answered otherwise than a fresh read")
+        self.assertEqual(logits(log)[2 * 6:3 * 6], f_lo, "logits differ from a fresh read")
+
 
 if __name__ == "__main__":
     unittest.main()
