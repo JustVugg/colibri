@@ -1224,6 +1224,10 @@ static void dump_logits(const float *lo, int n) {
     if (!g_dump_init) { g_dump_init = 1; g_dump_rows = 0; const char *p = getenv("DUMP"); if (p && *p) g_dump = fopen(p, "wb"); }
     if (g_dump) { fwrite(lo, sizeof(float), (size_t)n, g_dump); fflush(g_dump); g_dump_rows++; }
 }
+static int dump_on(void) {
+    const char *p = getenv("DUMP"), *l = getenv("COLI_LOGIT_DUMP");
+    return (p && *p) || (l && *l);
+}
 
 static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
     Cfg *c = &m->c;
@@ -1266,7 +1270,10 @@ static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
         if (m->draft_vocab) draft_vocab_count_token(m->draft_vocab, best);
         /* the steps' own picks (greedy), the last token's logits kept: a verify that reaches it has them */
         /* DUMP: every row's logits, none of them picked on the card without them */
-        sp->greedy = !(getenv("DUMP") && *getenv("DUMP")) && (!g_capture_last_logit || n_new - 1 - s > Q38_SPEC_ROWS);
+        int max_v = 1;
+        if (sp->on) { int m0 = (q38_df_on() ? Q38_SPEC_ROWS - 1 : (sp->depth > 0 ? sp->depth : 3)) + 1; if (m0 > max_v) max_v = m0; }
+        if (sp->lookup) { int m1 = sp->lookup_max + 1; if (m1 > max_v) max_v = m1; }
+        sp->greedy = !(getenv("DUMP") && *getenv("DUMP")) && (!g_capture_last_logit || n_new - 1 - s > max_v);
         logit = q38_spec_step(m, sp, best, len - 1, n_new - 1 - s);
         picked = logit ? sp->next_tok : -1;
     }
@@ -3413,6 +3420,161 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     return 1;
 }
 
+#ifdef COLI_CUDA
+/* Q38_GPU_SAMPLE: draw from the GPU-extracted nucleus candidates (cc_sample_rows); falls back to reading
+ * the full logit row from ch->outdev when the candidate list cannot stand for the row. */
+static int q38_spec_pick_card(Q38Spec *sp, int V, float temp, float top_p) {
+    sp->temp = temp; sp->top_p = top_p;
+    const CcSampleHdr *h; const CcSampleCand *cd;
+    const int r = sp->card_row;
+    if (q38cc_card_row(sp->card_m, r, sp->card_seq, &h, &cd)) {
+        if (!h->flags && h->n > 0 && temp == sp->card_t && top_p == sp->card_p) {
+            const int need_mtp_settle = (temp > 0.f && sp->q_ok && sp->ahead_n && sp->ahead_i < sp->ahead_n && sp->ahead_src == SPEC_SRC_MTP);
+            if (!need_mtp_settle && h->picked > 0 && h->picked <= V) return h->picked - 1;
+            SampleProb *rank = (SampleProb *)malloc((size_t)h->n * sizeof *rank);
+            double kept = 0.0;
+            int n = rank ? serve_nucleus_cand((const SampleCand *)cd, h->n, h->mx, h->sum, h->last, temp, top_p, rank, &kept) : -1;
+            if (n > 0) {
+                if (need_mtp_settle) {
+                    const int i = sp->ahead_i;
+                    const SpecQ *q = &sp->q[i - 1];
+                    const int draft = sp->ids[i];
+                    /* Update soft gate stats directly from sparse nucleus (exact P(t) = rank[j].p / kept). */
+                    double p_top = 0.0, ov = 0.0, pd = 0.0;
+                    for (int j = 0; j < n; j++) {
+                        double pj = rank[j].p / kept;
+                        if (rank[j].id == q->id[0]) p_top = pj;
+                        if (rank[j].id == draft) pd = pj;
+                        double qj = specq_prob(q, rank[j].id);
+                        if (qj > 0.0) ov += (pj < qj ? pj : qj);
+                    }
+                    spec_soft_gate_observe_ab(&g_q38_soft, ov, p_top);
+                    if (sp->drawn) {
+                        double keep = q38_rand01();
+                        double res  = q38_rand01();
+                        double qd = specq_prob(q, draft);
+                        g_q38_soft.drawn_drafts++;
+                        if (qd > 0.0 && keep * qd <= pd) {
+                            g_q38_soft.drawn_kept++;
+                            free(rank);
+                            return draft;
+                        }
+                        double rtot = 0.0;
+                        for (int j = 0; j < n; j++) {
+                            double d = rank[j].p / kept - specq_prob(q, rank[j].id);
+                            if (d > 0.0) rtot += d;
+                        }
+                        int tok = rank[0].id;
+                        if (rtot > 0.0) {
+                            double thr = res * rtot, acc = 0.0;
+                            for (int j = 0; j < n; j++) {
+                                double d = rank[j].p / kept - specq_prob(q, rank[j].id);
+                                if (d > 0.0) { acc += d; if (acc >= thr) { tok = rank[j].id; break; } }
+                            }
+                        }
+                        free(rank);
+                        return tok;
+                    }
+                }
+                double u = q38cc_sample_u(sp->card_m);
+                int tok = u >= 0.0 ? serve_draw_u(rank, n, kept, u) : serve_draw(rank, n, kept);
+                free(rank);
+                return tok;
+            }
+            free(rank);
+        }
+        float *row = falloc(V);
+        if (q38cc_logit_row(sp->card_m, r, sp->card_seq, row)) {
+            int tok = q38_spec_pick(sp, row, V, temp, top_p);
+            free(row);
+            return tok;
+        }
+        free(row);
+    }
+    fprintf(stderr, "[chain] qwen38: GPU sample row unavailable; aborting\n");
+    exit(1);
+}
+#endif
+
+static void q38_pen_reset(Model *m) {
+    static int env_init = 0, env_win = 256;
+    static float env_pres = 0.f, env_rep = 1.f;
+    if (!env_init) {
+        env_init = 1;
+        const char *ep = getenv("Q38_PRESENCE_PENALTY");
+        const char *er = getenv("Q38_REPEAT_PENALTY");
+        const char *ew = getenv("Q38_REPEAT_LAST_N");
+        if (ep && *ep) env_pres = (float)atof(ep);
+        if (er && *er) env_rep = (float)atof(er);
+        if (ew && *ew) { int w = atoi(ew); if (w >= 0) env_win = w; }
+        if (env_pres < 0.f) env_pres = 0.f;
+        if (env_rep < 1.f) env_rep = 1.f;
+        if (env_win > 2048) env_win = 2048;
+        if (env_pres > 0.f || env_rep > 1.f)
+            fprintf(stderr, "[qwen38] logit penalty active: presence=%.2f repeat=%.2f window=%d\n",
+                    env_pres, env_rep, env_win);
+    }
+    m->pen_pres = env_pres;
+    m->pen_rep = env_rep;
+    m->pen_win = env_win;
+    m->pen_n = 0;
+    m->pen_ring_pos = 0;
+    m->pen_ring_len = 0;
+    if (env_pres <= 0.f && env_rep <= 1.f) return;
+    if (!m->pen_ids) m->pen_ids = (int *)malloc(2048 * sizeof(int));
+    if (env_win > 0 && !m->pen_ring) m->pen_ring = (int *)malloc((size_t)env_win * sizeof(int));
+    if (!m->pen_seen) {
+        m->pen_seen = (uint32_t *)calloc((size_t)m->c.vocab, sizeof(uint32_t));
+        m->pen_stamp = 0;
+    }
+    if (++m->pen_stamp == 0 && m->pen_seen) {
+        memset(m->pen_seen, 0, (size_t)m->c.vocab * sizeof(uint32_t));
+        m->pen_stamp = 1;
+    }
+}
+static void q38_pen_push(Model *m, int tk) {
+    if ((m->pen_pres <= 0.f && m->pen_rep <= 1.f) || !m->pen_ids || !m->pen_seen) return;
+    if ((unsigned)tk >= (unsigned)m->c.vocab) return;
+    if (m->pen_win <= 0) {
+        if (m->pen_seen[tk] != m->pen_stamp && m->pen_n < 2048) {
+            m->pen_seen[tk] = m->pen_stamp;
+            m->pen_ids[m->pen_n++] = tk;
+        }
+        return;
+    }
+    if (!m->pen_ring) return;
+    m->pen_ring[m->pen_ring_pos] = tk;
+    m->pen_ring_pos = (m->pen_ring_pos + 1) % m->pen_win;
+    if (m->pen_ring_len < m->pen_win) m->pen_ring_len++;
+    if (++m->pen_stamp == 0) {
+        memset(m->pen_seen, 0, (size_t)m->c.vocab * sizeof(uint32_t));
+        m->pen_stamp = 1;
+    }
+    int n = 0;
+    for (int i = 0; i < m->pen_ring_len; i++) {
+        int id = m->pen_ring[i];
+        if ((unsigned)id < (unsigned)m->c.vocab && m->pen_seen[id] != m->pen_stamp && n < 2048) {
+            m->pen_seen[id] = m->pen_stamp;
+            m->pen_ids[n++] = id;
+        }
+    }
+    m->pen_n = n;
+}
+static void q38_pen_apply_cpu(const Model *m, float *lo, int V, float temp) {
+    if (!lo || temp <= 0.f || m->pen_n <= 0 || !m->pen_ids) return;
+    const float pp = m->pen_pres, rp = m->pen_rep;
+    if (pp <= 0.f && rp <= 1.f) return;
+    for (int i = 0; i < m->pen_n; i++) {
+        int id = m->pen_ids[i];
+        if ((unsigned)id < (unsigned)V) {
+            float v = lo[id];
+            if (rp > 1.f) v = v > 0.f ? v / rp : v * rp;
+            if (pp > 0.f) v -= pp;
+            lo[id] = v;
+        }
+    }
+}
+
 static int serve_one_turn(Model *m, ServeReq *q);
 /* one request; a conversation parked for it (q38_park) waits for the next request (q38_park_decide) */
 static int serve_one(Model *m, ServeReq *q){
@@ -3429,10 +3591,15 @@ static int serve_one_turn(Model *m, ServeReq *q){
     /* Q38_MTP=1: the head drafts and a verify forward checks it; every token
      * is still sampled from the exact logits below, greedy or not. */
     Q38Spec spec=q38_spec_begin(m,ids,np);
-    spec.greedy=q->temp<=0.f&&q->logprobs<=0;   /* every pick the argmax and nothing else read: a step's pick may come without its logits */
+    spec.greedy=q->temp<=0.f&&q->logprobs<=0&&!dump_on();   /* every pick the argmax and nothing else read: a step's pick may come without its logits (DUMP reads them) */
+    spec.temp=q->temp; spec.top_p=q->top_p;
+#ifdef COLI_CUDA
+    spec.card=!spec.greedy&&q->temp>0.f&&q->top_p>0.f&&q->top_p<1.f&&q->logprobs<=0&&!dump_on();
+#endif
     int picked=-1;
     double first_token_at=0.0,last_token_at=0.0;
     unsigned char sbuf[16]; int sbn=0;
+    q38_pen_reset(m);
     for(int s=0;s<q->max_tok;s++){
         while(!input_eof&&coli_stdin_readable()){
             int control=serve_read_req(stdin,stdout,NULL,q->id);
@@ -3441,8 +3608,12 @@ static int serve_one_turn(Model *m, ServeReq *q){
             if(control==3)cancelled=1;
         }
         if(cancelled||stopped)break;
-        dump_logits(lo, m->c.vocab);
-        int tk = picked>=0 ? picked : q38_spec_pick(&spec, lo, m->c.vocab, q->temp, q->top_p);
+        if(!spec.card_valid) dump_logits(lo, m->c.vocab);
+        int tk = picked>=0 ? picked
+#ifdef COLI_CUDA
+               : spec.card_valid ? q38_spec_pick_card(&spec, m->c.vocab, q->temp, q->top_p)
+#endif
+               : (q38_pen_apply_cpu(m, lo, m->c.vocab, q->temp), q38_spec_pick(&spec, lo, m->c.vocab, q->temp, q->top_p));
         char lptail[1024]; lptail[0]=0;
         if(q->logprobs>0) coli_logprob_tail(lptail,sizeof lptail,lo,m->c.vocab,tk,q->logprobs);
         free(lo); lo=NULL;
@@ -3464,6 +3635,7 @@ static int serve_one_turn(Model *m, ServeReq *q){
         free(chunk);free(token);
         serve_hits_live(m);
         gen++;
+        q38_pen_push(m, tk);
         while(!input_eof&&coli_stdin_readable()){
             int control=serve_read_req(stdin,stdout,NULL,q->id);
             if(control<0){input_eof=1;break;}

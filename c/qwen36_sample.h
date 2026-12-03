@@ -194,10 +194,13 @@ static inline int serve_nucleus_cand(const SampleCand *cand, int m, float mx, do
     *kept_out=kept; return n;
 }
 /* serve_sample's draw over a sorted nucleus */
-static inline int serve_draw(const SampleProb *rank, int n, double kept){
-    double r=((double)rand()/RAND_MAX)*kept, acc=0; int pick=rank[0].id;
+static inline int serve_draw_u(const SampleProb *rank, int n, double kept, double u){
+    double r=u*kept, acc=0; int pick=rank[0].id;
     for(int i=0;i<n;i++){ acc+=rank[i].p; if(acc>=r){ pick=rank[i].id; break; } }
     return pick;
+}
+static inline int serve_draw(const SampleProb *rank, int n, double kept){
+    return serve_draw_u(rank, n, kept, (double)rand()/RAND_MAX);
 }
 
 #endif

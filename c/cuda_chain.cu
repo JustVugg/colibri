@@ -7501,7 +7501,7 @@ __global__ static void __launch_bounds__(256) cc_samp_cut_k(const float *prm, vo
     const int bad = !isfinite(sum) || !(sum > 0.0) || !isfinite(mx);
     *s.mx = mx; *s.last = last; *s.cnt = 0; *s.flags = bad ? 2 : 0;
     CcSampleHdr *h = (CcSampleHdr *)((char *)out + (size_t)(out_row0 + row) * CC_SAMPLE_ROW(cap));
-    h->mx = mx; h->n = 0; h->flags = bad ? 2 : 0; h->last = last; h->sum = sum; h->pad = 0.0;
+    h->mx = mx; h->n = 0; h->flags = bad ? 2 : 0; h->last = last; h->sum = sum; h->picked = 0; h->pad = 0;
 }
 __global__ static void __launch_bounds__(256) cc_samp_pick_k(const float *__restrict__ lg, int n, const float *prm, void *scr,
                                                               void *out, int out_row0, int cap) {
@@ -7512,25 +7512,89 @@ __global__ static void __launch_bounds__(256) cc_samp_pick_k(const float *__rest
     if (*s.flags) return;
     const float mx = *s.mx, temp = prm[0];
     const int last = *s.last;
+    /* Direct logit lower bound for bucket <= last: p >= 2^((255 - last) - 127), so 99.9% of vocab skips expf(). */
+    const float v_cut = (last < 254) ? (mx + temp * ((float)((255 - last) - 127) * 0.69314718f - 1e-3f)) : -__int_as_float(0x7f800000);
     CcSampleCand *cd = (CcSampleCand *)((char *)out + (size_t)(out_row0 + row) * CC_SAMPLE_ROW(cap) + sizeof(CcSampleHdr));
     lg += (size_t)row * n;
     for (int i = i0 + tid; i < i1; i += 256) {
-        const float v = lg[i], p = expf((v - mx) / temp);
+        const float v = lg[i];
+        if (v < v_cut) continue;
+        const float p = expf((v - mx) / temp);
         if (cc_samp_bucket(p) > last) continue;
         const int slot = atomicAdd(s.cnt, 1);
         if (slot < cap) { CcSampleCand c; c.id = i; c.lg = v; cd[slot] = c; }
     }
 }
-__global__ static void cc_samp_fin_k(void *scr, void *out, int out_row0, int rows, int cap) {
+__global__ static void __launch_bounds__(256) cc_samp_fin_k(const float *prm, int has_u, void *scr, void *out, int out_row0, int rows, int cap) {
     COLI_PDL_WAIT();
-    const int row = (int)threadIdx.x;
+    const int row = (int)blockIdx.x, tid = threadIdx.x;
     if (row >= rows) return;
     CcSampScr s = cc_samp_scr(scr, row);
     CcSampleHdr *h = (CcSampleHdr *)((char *)out + (size_t)(out_row0 + row) * CC_SAMPLE_ROW(cap));
     const int c = *s.cnt;
-    h->n = c < cap ? c : cap;
-    h->flags = *s.flags | (c > cap ? 1 : 0);
-    __threadfence_system();
+    const int flags = *s.flags | (c > cap ? 1 : 0);
+    const int n = c < cap ? c : cap;
+    if (tid == 0) {
+        h->n = n;
+        h->flags = flags;
+        h->picked = 0;
+    }
+    /* In-kernel GPU nucleus sort + RNG draw when single-row u is provided and candidate count fits in shared memory (<= 512). */
+    if (has_u && rows == 1 && prm[3] == 1.f && !flags && n > 0 && n <= 512) {
+        __shared__ float sp[512];
+        __shared__ int sid[512];
+        const float mx = h->mx, temp = prm[0];
+        const CcSampleCand *cd = (const CcSampleCand *)((const char *)h + sizeof(CcSampleHdr));
+        int m = 1;
+        while (m < n) m <<= 1;
+        for (int i = tid; i < m; i += 256) {
+            if (i < n) {
+                sp[i] = expf((cd[i].lg - mx) / temp);
+                sid[i] = cd[i].id;
+            } else {
+                sp[i] = -1.f;
+                sid[i] = 0x7fffffff;
+            }
+        }
+        __syncthreads();
+        /* Bitonic sort: descending by sp, ascending by sid on ties (matches serve_nucleus_cand). */
+        for (int k = 2; k <= m; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = tid; i < m; i += 256) {
+                    int ixj = i ^ j;
+                    if (ixj > i) {
+                        float pa = sp[i], pb = sp[ixj];
+                        int ia = sid[i], ib = sid[ixj];
+                        bool asc = ((i & k) == 0);
+                        bool a_better = (pa > pb) || (pa == pb && ia < ib);
+                        bool swap = asc ? !a_better : a_better;
+                        if (swap) { sp[i] = pb; sp[ixj] = pa; sid[i] = ib; sid[ixj] = ia; }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        if (tid == 0) {
+            const double cut = (double)prm[1] * h->sum;
+            double kept = 0.0;
+            int keep_n = 0;
+            for (int i = 0; i < n; i++) {
+                kept += (double)sp[i];
+                keep_n = i + 1;
+                if (kept >= cut) break;
+            }
+            const double r = (double)prm[2] * kept;
+            double acc = 0.0;
+            int pick = sid[0];
+            for (int i = 0; i < keep_n; i++) {
+                acc += (double)sp[i];
+                if (acc >= r) { pick = sid[i]; break; }
+            }
+            h->picked = pick + 1;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) __threadfence_system();
 }
 static int cc_sample_rows(CcBuf *logits, size_t off, CcBuf *prm, CcBuf *scr, CcBuf *out, int out_row0, int n, int rows, int cap) {
     CcCtx *c = live();
@@ -7538,12 +7602,13 @@ static int cc_sample_rows(CcBuf *logits, size_t off, CcBuf *prm, CcBuf *scr, CcB
         cap < 1 || out_row0 < 0 || (off + (size_t)rows * n) * 4 > logits->bytes || prm->bytes < 8 ||
         scr->bytes < (size_t)rows * CC_SAMPLE_SCR || (size_t)(out_row0 + rows) * CC_SAMPLE_ROW(cap) > out->bytes) return 0;
     const float *lg = fp(logits) + off, *pr = fp(prm);
+    const int has_u = prm->bytes >= 16 ? 1 : 0;
     void *sc = (void *)fpw(scr), *op = (void *)fpw(out);
     coli_launch(cc_samp_max_k, dim3(CC_SAMPLE_P, (unsigned)rows), 256, 0, c->stream, lg, n, sc);
     coli_launch(cc_samp_sum_k, dim3(CC_SAMPLE_P, (unsigned)rows), 256, 0, c->stream, lg, n, pr, sc);
     coli_launch(cc_samp_cut_k, dim3((unsigned)rows), 256, 0, c->stream, pr, sc, op, out_row0, cap);
     coli_launch(cc_samp_pick_k, dim3(CC_SAMPLE_P, (unsigned)rows), 256, 0, c->stream, lg, n, pr, sc, op, out_row0, cap);
-    coli_launch(cc_samp_fin_k, 1, 1024, 0, c->stream, sc, op, out_row0, rows, cap);
+    coli_launch(cc_samp_fin_k, dim3((unsigned)rows), 256, 0, c->stream, pr, has_u, sc, op, out_row0, rows, cap);
     return launched(c, "sample rows");
 }
 #define CC_SAMPLE_OP cc_sample_rows
@@ -7632,6 +7697,32 @@ static int cc_attn_i8(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcB
                 fp(q), kvp<int8_t>(kc), kvp<int8_t>(vc), fpw(o), fp(gate), sp, *p, 0, (const float *)nullptr, 0, 0);
     return launched(c, "attn i8");
 }
+__global__ static void __launch_bounds__(256) cc_logit_penalty_k(float *__restrict__ lg, int n, const void *__restrict__ pen_buf) {
+    COLI_PDL_WAIT();
+    const CcPenaltyHdr *h = (const CcPenaltyHdr *)pen_buf;
+    const int cnt = h->count < CC_PENALTY_MAX ? h->count : CC_PENALTY_MAX;
+    const float pp = h->pres_pen, rp = h->rep_pen;
+    if (cnt <= 0 || (pp <= 0.f && rp <= 1.f)) return;
+    const int *ids = (const int *)((const char *)pen_buf + sizeof(CcPenaltyHdr));
+    float *row = lg + (size_t)blockIdx.x * (size_t)n;
+    for (int i = (int)threadIdx.x; i < cnt; i += 256) {
+        const int id = ids[i];
+        if ((unsigned)id < (unsigned)n) {
+            float v = row[id];
+            if (rp > 1.f) v = v > 0.f ? v / rp : v * rp;
+            if (pp > 0.f) v -= pp;
+            row[id] = v;
+        }
+    }
+    COLI_PDL_LAUNCH_DEPENDENTS();
+}
+static int cc_logit_penalty(CcBuf *logits, size_t off, CcBuf *pen, int n, int rows) {
+    CcCtx *c = live();
+    if (!c || !logits || !pen || !logits->d || !pen->d || n < 1 || rows < 1 || rows > 1024 ||
+        (off + (size_t)rows * (size_t)n) * 4u > logits->bytes || pen->bytes < CC_PENALTY_BYTES) return 0;
+    coli_launch(cc_logit_penalty_k, dim3((unsigned)rows), 256, 0, c->stream, fpw(logits) + off, n, (const void *)pen->d);
+    return launched(c, "logit penalty");
+}
 
 static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS; }
 static const ColiCudaChainOps g_cc_ops = {
@@ -7693,5 +7784,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_side_begin, cc_side_switch, cc_side_end,
     CC_SAMPLE_OP,                                  /* sample_rows (Q36_GPU_SAMPLE) */
     cc_kv_copy_i8, cc_attn_i8,                     /* INT8 GPU KV cache (Q38_CC_KV8) */
+    cc_logit_penalty,                              /* GPU-native presence & repeat penalty */
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

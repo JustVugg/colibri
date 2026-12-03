@@ -29,6 +29,7 @@ static double q38_rand01(void) { return (double)rand() / ((double)RAND_MAX + 1.0
 #include "vq2_g32.h"     /* the vq2 routed experts: two-stage vector codes (experts-vq2g32/) */
 #include "vq1_g64.h"     /* the vq1 routed experts: 16-dim vector codes at ~1.3 bits (experts-vq1g64/) */
 #include "gguf.h"         /* SNAP = a tools/gguf_import.py directory: llama.cpp's qwen4exp GGUF, read in place */
+#include "q38_trunk_cache.h" /* Q38_TRUNK_CACHE: pre-quantized int8 trunk binary cache */
 #include <pthread.h>   /* q38_ehit_mark publishes the lazy HITS table under a lock */
 #ifdef COLI_VULKAN
 #include "backend_vulkan.h" /* COLI_VULKAN=1: the int8 trunk on a Vulkan device */
@@ -307,6 +308,12 @@ typedef struct {
     /* PLE prefetto: le righe gia' lette per il chunk in corso, o NULL. */
     float *ple_pref; int ple_pref_rows;
     int *greedy_out, greedy_done;  /* a greedy verify's or step's argmax per logit row, the CUDA chain's (q38cc_greedy_ok): no logits then */
+    int card_want, card_done;      /* Q38_GPU_SAMPLE: nucleus candidates on the card (q38cc_sample_ok): no logits down */
+    float card_temp, card_topp;
+    float pen_pres, pen_rep;       /* Q38_PRESENCE_PENALTY / Q38_REPEAT_PENALTY for current turn */
+    int pen_win, pen_n, pen_ring_pos, pen_ring_len;
+    int *pen_ring, *pen_ids;       /* recent generated tokens + deduplicated unique token IDs */
+    uint32_t *pen_seen; uint32_t pen_stamp;
     Q38Vision vis;
     int vis_ready;
     float *vis_rows;
@@ -1502,6 +1509,17 @@ static Q38Weight q38_load_weight(Model *m,const char *name,int rows,int cols) {
         fprintf(stderr,"%s: invalid matrix shape, expected [%d,%d]\n",name,rows,cols);exit(1);
     }
     if(tensor->dtype==0&&m->native_bf16){
+        if(q38_tc_try_load(name,rows,cols,&weight.q8,&weight.q8sc)){
+            weight.kind=Q38_WEIGHT_BF16; weight.rows=rows; weight.cols=cols;
+            weight.elements=(int64_t)rows*cols;
+            weight.data=NULL; weight.owns_data=0; weight.src=tensor->name;
+            __atomic_fetch_add(&m->resident_weight_bytes,(uint64_t)((size_t)rows*cols+(size_t)rows*sizeof(float)),__ATOMIC_RELAXED);
+#ifdef COLI_VULKAN
+            weight.vk_res=1; weight.vk_name=strdup(name);
+            if(!weight.vk_name){fprintf(stderr,"OOM weight name\n");exit(1);}
+#endif
+            return weight;
+        }
         q38_weight_reserve(&weight,Q38_WEIGHT_BF16,rows,cols);
         if(tensor->nbytes!=weight.elements*(int64_t)sizeof(uint16_t)){
             fprintf(stderr,"%s: invalid BF16 byte count\n",name);exit(1);
@@ -1832,6 +1850,7 @@ static void model_init_range(Model *m,const char *snap,int cap,int bits,
     if(layer_end==0) layer_end=c->layers;
     if(layer_begin<0||layer_begin>=layer_end||layer_end>c->layers){fprintf(stderr,"invalid Qwen3.8 layer range [%d,%d)\n",layer_begin,layer_end);exit(1);}
     m->range_begin=layer_begin; m->range_end=layer_end;
+    if(!g_q38_gguf) q38_tc_open(snap);
     if(load_boundaries){
         snprintf(nm,sizeof nm,"%s.embed_tokens.weight",m->prefix); m->embed=q38_load_weight(m,nm,c->vocab,c->hidden);
         m->lm_head=q38_load_weight(m,"lm_head.weight",c->vocab,c->hidden);
@@ -4256,7 +4275,7 @@ static int q38_cuda_gq_fmt(const Q38Weight *w) {
 }
 static void q38_trunk_add(Q38Weight *w,const char *name,int layer) {
     int gq=g_trunk_offer_gpu&&q38_cuda_gq_fmt(w);   /* a GGUF's matrix goes up as its blocks, nothing for the CPU to convert */
-    if(!w||!w->data||(!gq&&w->kind!=Q38_WEIGHT_BF16&&w->kind!=Q38_WEIGHT_F32))return;
+    if(!w||(!w->data&&!w->q8)||(!gq&&w->kind!=Q38_WEIGHT_BF16&&w->kind!=Q38_WEIGHT_F32))return;
     size_t bytes=gq?(size_t)w->rows*(((size_t)gq_row_bytes(q38_cuda_gq_fmt(w)-100,w->cols)+3)/4*4)
                    :(size_t)w->rows*w->cols+(size_t)w->rows*sizeof(float);
     /* Q38_TRUNK_MIN_KB (default 1024): a round trip costs more than a tiny
@@ -4555,6 +4574,27 @@ static void q38_trunk_cpu_int8(Model *m) {
                   n4,bytes4/1073741824.0,weighted);
     fprintf(stderr,"[qwen38] trunk: %d matrices int8 on the CPU (%.2f GiB, %.2f GiB of BF16 released) in %.1fs; Q38_TRUNK_CPU_INT8=0 keeps BF16\n",
             n,bytes/1073741824.0,released/1073741824.0,now_s()-t0);
+    if(g_q38_tc.hit&&g_q38_tc.hits>0)
+        fprintf(stderr,"[qwen38] trunk cache hit: %s (%llu matrices, %.2f GiB pre-quantized int8)\n",
+                g_q38_tc.path,(unsigned long long)g_q38_tc.hits,(double)g_q38_tc.hit_bytes/1073741824.0);
+    else if(g_q38_tc.active&&!g_q38_tc.hit&&g_trunk_n>0){
+        const char **tc_nm=(const char**)calloc((size_t)g_trunk_n,sizeof(const char*));
+        int *tc_r=(int*)calloc((size_t)g_trunk_n,sizeof(int));
+        int *tc_c=(int*)calloc((size_t)g_trunk_n,sizeof(int));
+        const int8_t **tc_q=(const int8_t**)calloc((size_t)g_trunk_n,sizeof(const int8_t*));
+        const float **tc_s=(const float**)calloc((size_t)g_trunk_n,sizeof(const float*));
+        if(tc_nm&&tc_r&&tc_c&&tc_q&&tc_s){
+            for(int i=0;i<g_trunk_n;i++){
+                Q38Weight *w=g_trunk[i].w;
+                if(!g_trunk[i].gq&&w&&w->src&&w->q8&&w->q8sc){
+                    tc_nm[i]=w->src; tc_r[i]=w->rows; tc_c[i]=w->cols; tc_q[i]=w->q8; tc_s[i]=w->q8sc;
+                }
+            }
+            q38_tc_save(g_trunk_n,tc_nm,tc_r,tc_c,tc_q,tc_s);
+        }
+        free(tc_nm); free(tc_r); free(tc_c); free(tc_q); free(tc_s);
+    }
+    q38_tc_close();
 }
 
 /* The trunk's int8 rows interleaved by 16 for the CPU's kernel (idot.h matmul_q_idot_r16):
@@ -6886,9 +6926,9 @@ static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits
     /* COLI_CUDA_CHAIN: the same on the CUDA device (qwen38_cuda_chain.h), every layer */
     if(g_cuda_chain&&!chain_logit){
         int echo=g_echo_k>0&&g_echo_id&&S>1;
-        m->greedy_done=0;
-        /* a greedy caller's rows picked on the card (q38cc_greedy_ok): no logits come down */
-        chain_logit=falloc(!echo&&q38cc_greedy_ok(m,S,nlogits)?1:(int64_t)nlogits*c->vocab);
+        m->greedy_done=0; m->card_done=0;
+        /* a greedy or GPU-sampled caller's rows picked on the card: no logits come down */
+        chain_logit=falloc(!echo&&(q38cc_greedy_ok(m,S,nlogits)||q38cc_sample_ok(m,S,nlogits))?1:(int64_t)nlogits*c->vocab);
         double pf_c=now_s();
         int took=q38cc_forward(m,ids,S,pos_base,nlogits,hyper,streams!=NULL,echo?mixed:NULL,chain_logit);
         if(S>8)Q38_PFP("chain forward rows %d: %.1f ms (took %d)\n",S,(now_s()-pf_c)*1e3,took);
@@ -7241,6 +7281,15 @@ static void q38_mtp_rows(Model *m,const float *streams,const int *next,int S,int
     q38c_mtp_host(m,pos_base);   /* the head's rows from here are the host's: the device's mirror behind them */
 #endif
 #ifdef COLI_CUDA
+    if(!g_q38_mtp_dump&&q38cc_mtp_gpu_active(m)){
+        if(!draft&&q38cc_mtp_gpu_rows(m,streams,next,S,pos_base,NULL,hidden,NULL,NULL,0.f,0.f,1)) return;
+        if(draft&&!q&&q38cc_mtp_gpu_rows(m,streams,next,S,pos_base,NULL,hidden,draft,NULL,0.f,0.f,1)) return;
+        if(draft&&q&&temp>0.f&&top_p>0.f&&top_p<1.f&&
+           q38cc_mtp_gpu_rows(m,streams,next,S,pos_base,NULL,hidden,NULL,q,temp,top_p,1)){
+            *draft=drawn?specq_draw(q,q38_rand01()):q->id[0];
+            return;
+        }
+    }
     {   /* the CUDA chain runs the head's layer */
         float *lc=draft?falloc(c->vocab):NULL;
         int pk=-1;float pp=0.f;
@@ -7298,6 +7347,9 @@ static void q38_mtp_feed(Model *m,const int *ids,int S,int pos_base,const float 
     if(m->mtp_len+m->mtp_pend_n>pos_base){
         m->mtp_pend_n=0;
         if(m->mtp_len>pos_base-1)m->mtp_len=pos_base>0?pos_base-1:0;
+#ifdef COLI_CUDA
+        q38cc_mtp_gpu_sync_len(m);
+#endif
     }
     if(m->mtp_pend_n&&m->mtp_len+m->mtp_pend_n==pos_base)q38_mtp_take_pending(m,ids[0],NULL,NULL,NULL,0,0.f,1.f);
     if(m->mtp_len!=pos_base){m->mtp_pend_n=0;return;}
@@ -7341,6 +7393,23 @@ static int q38_mtp_draft_more(Model *m,float *hidden,int tok,int row,SpecQ *q,in
     }
 #endif
 #ifdef COLI_CUDA
+    if(q38cc_mtp_gpu_active(m)){
+        if(!q){
+            int draft=-1;
+            if(q38cc_mtp_gpu_rows(m,hidden,&tok,1,row,NULL,hidden,&draft,NULL,0.f,0.f,0)) return draft;
+        } else if(temp>0.f&&top_p>0.f&&top_p<1.f&&q38cc_mtp_gpu_rows(m,hidden,&tok,1,row,NULL,hidden,NULL,q,temp,top_p,0)){
+            return drawn?specq_draw(q,q38_rand01()):q->id[0];
+        } else {
+            float *lo=falloc(c->vocab);
+            if(q38cc_mtp_gpu_rows(m,hidden,&tok,1,row,lo,hidden,NULL,NULL,0.f,0.f,0)){
+                int d=q38_argmax(lo,c->vocab);m->mtp_p=q38_draft_p(lo,c->vocab,d);
+                specq_from_logits(q,lo,c->vocab,temp,top_p,SPEC_Q_MAX);
+                if(drawn)d=specq_draw(q,q38_rand01());
+                free(lo);return d;
+            }
+            free(lo);
+        }
+    }
     {   /* the CUDA chain runs the head's layer: its tail row at `row`, hidden in and out */
         float *lo=falloc(c->vocab);
         int pk=-1;float pp=0.f;
@@ -7440,6 +7509,11 @@ typedef struct {
      * ahead_tok: a greedy verify's picks past its first row (its ahead_logit NULL) */
     int greedy, next_tok;
     int ahead_tok[Q38_SPEC_ROWS];
+    /* Q38_GPU_SAMPLE: sampled row's nucleus candidates kept on the card (cc_sample_rows) */
+    int card, card_valid, card_row;
+    Model *card_m;
+    unsigned long long card_seq;
+    float card_t, card_p;
     /* sampled requests (spec_exact.h): the caller's temperature and nucleus, set before
      * each step; the verify's MTP/DFlash2 drafts' q, whether they were drawn from it, and
      * whether q describes them (not under a forced mode, which replaces the drafts) */
@@ -7559,17 +7633,38 @@ static void q38_spec_hist_push(Q38Spec *sp,int tok,int pos) {
  * `tok`: a verify of k drafts is worth its rows only when k+1 more are wanted.
  * The returned buffer is the caller's (it may hold more rows past the first
  * vocab floats). */
+static void q38_spec_card_want(Model *m, Q38Spec *sp) {
+    m->card_done = 0;
+    m->card_want = sp->card; m->card_temp = sp->temp; m->card_topp = sp->top_p;
+}
+static int q38_spec_card_took(Model *m, Q38Spec *sp) {
+    m->card_want = 0;
+    if (!m->card_done) return 0;
+    m->card_done = 0;
+#ifdef COLI_CUDA
+    sp->card_valid = 1; sp->card_row = 0; sp->card_m = m; sp->card_seq = q38cc_sample_seq(m);
+    sp->card_t = m->card_temp; sp->card_p = m->card_topp;
+    return 1;
+#else
+    (void)sp;
+    return 0;
+#endif
+}
+
 static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
     Cfg *c=&m->c; int V=c->vocab;
     sp->tokens++;
     sp->next_tok=-1;
+    const int card_was=sp->card_valid;
+    sp->card_valid=0;
     q38_spec_hist_push(sp,tok,pos);
     if(sp->ahead_n){
         int i=sp->ahead_i;
         if(tok==sp->ids[i]&&pos==sp->ahead_pos+i&&sp->force!='r'){
-            /* draft i stands: its row's logits answer, with no forward (a greedy verify's: its pick) */
+            /* draft i stands: its row's logits answer, with no forward (greedy: its pick; GPU sample: card row i) */
             float *logit=falloc(sp->ahead_logit?V:1);
             if(sp->ahead_logit)memcpy(logit,sp->ahead_logit+(int64_t)(i-1)*V,(size_t)V*sizeof(float));
+            else if(card_was&&!sp->greedy){sp->card_valid=1;sp->card_row=i;}
             else sp->next_tok=sp->ahead_tok[i-1];
             if(sp->ahead_src==SPEC_SRC_MTP){sp->accepted++;sp->depth_hit[i-1]++;}
             else sp->lk_accepted++;
@@ -7690,9 +7785,11 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
         sp->forwards++;
         double t0=now_s();
         if(sp->greedy){m->greedy_out=&sp->next_tok;m->greedy_done=0;}
+        else if(sp->card)q38_spec_card_want(m,sp);
         float *logit=step(m,&tok,1,pos);
         m->greedy_out=NULL;
         if(sp->greedy&&logit&&!m->greedy_done)sp->next_tok=argmax_first(logit,V);
+        else if(sp->card)q38_spec_card_took(m,sp);
         spec_gate_forward(&sp->gate,1,now_s()-t0);
         return logit;
     }
@@ -7716,8 +7813,10 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
     m->snap_rows=k;g_q38_rowwise=1;
     int picks[Q38_SPEC_ROWS];
     if(sp->greedy){m->greedy_out=picks;m->greedy_done=0;}
+    else if(sp->card)q38_spec_card_want(m,sp);
     float *logit=q38_forward(m,sp->ids,S,pos,S,m->mtp?&streams:NULL);
     m->greedy_out=NULL;
+    int card_ok=(!sp->greedy&&sp->card)?q38_spec_card_took(m,sp):0;
     if(sp->greedy&&logit&&!m->greedy_done)for(int r=0;r<S;r++)picks[r]=argmax_first(logit+(int64_t)r*V,V);
     spec_gate_forward(&sp->gate,S,now_s()-t_verify);
     m->snap_rows=0;g_q38_rowwise=0;
@@ -7729,7 +7828,7 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
     sp->ahead_n=S;sp->ahead_i=1;sp->ahead_pos=pos;sp->ahead_src=src;
     sp->head_ok=m->mtp&&m->mtp_len==pos&&streams;
     if(sp->greedy){sp->next_tok=picks[0];memcpy(sp->ahead_tok,picks+1,(size_t)k*sizeof(int));}
-    else{
+    else if(!card_ok){
         sp->ahead_logit=falloc((int64_t)k*V);
         memcpy(sp->ahead_logit,logit+V,(size_t)k*V*sizeof(float));
     }

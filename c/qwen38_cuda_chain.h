@@ -127,7 +127,14 @@ typedef struct {
     unsigned long long sg_epoch, sg_tick, sg_launch, sg_capture, sg_eager;
     struct Q38CcGraph *sgr;
     CcBuf *outdev, *gpick;   /* a greedy caller's logits on the card and their picks down (q38cc_greedy_ok) */
+    CcBuf *spick, *sprm, *sscr, *spen; /* Q38_GPU_SAMPLE: nucleus candidates (down), {temp, top_p, u, has_u} (up), scratch, logit penalty (up) */
     unsigned long long greedy_rows;
+    unsigned long long sample_rows, sample_falls, sample_seq;
+    double sample_u;                /* Q38_GPU_SAMPLE: host-drawn u passed to cc_samp_fin_k for bit-exact SEED parity */
+    int mtp_gpu;                    /* Q38_MTP_GPU: MTP draft head running on CUDA (q38_mtp_gpu.h) */
+    CcBuf *mtp_exp, *mtp_tab, *mtp_en, *mtp_fe, *mtp_hn, *mtp_fh;
+    unsigned long long mtp_steps;
+    double mtp_ms;
     CcBuf *gseg, *nseg;               /* a deep verify's PLE rows past its first copy (q38cc_ple) */
     /* the MTP head's layer (index c.layers) on the device (q38cc_mtp_rows): its norms in prm, the
      * embedding rows in (fin), a one per stream (ones), the rows and drafts it ran */
@@ -577,7 +584,7 @@ static size_t q38cc_reserve_bytes(Model *m) {
 }
 static void q38cc_free_own(Q38CChain *ch, Model *m) {
     Cfg *c = &m->c; int L = c->layers;
-    for (int i = 0; i < L + (ch->mtp_on ? 1 : 0); i++) {
+    for (int i = 0; i < L + (ch->mtp_on || ch->mtp_gpu ? 1 : 0); i++) {
         Q38Weight *w[Q38CC_MATS]; const char *nm[Q38CC_MATS]; int n = q38cc_mats(m, i, w, nm);
         for (int k = 0; k < n; k++) if (w[k]->cc) { coli_cuda_tensor_free((ColiCudaTensor *)w[k]->cc); w[k]->cc = NULL; }
         if (ch->t_sg && ch->t_sg[i]) { coli_cuda_tensor_free(ch->t_sg[i]); ch->t_sg[i] = NULL; }
@@ -600,6 +607,11 @@ static void q38cc_free_own(Q38CChain *ch, Model *m) {
     cc_free(ch->step_up); ch->step_up = NULL; cc_free(ch->step_dev); ch->step_dev = NULL; cc_free(ch->step_err); ch->step_err = NULL;
     cc_free(ch->mask); ch->mask = NULL;
     cc_free(ch->rbias); ch->rbias = NULL; free(ch->rbias_h); ch->rbias_h = NULL;
+    cc_free(ch->spick); ch->spick = NULL; cc_free(ch->sprm); ch->sprm = NULL;
+    cc_free(ch->sscr); ch->sscr = NULL; cc_free(ch->spen); ch->spen = NULL;
+    cc_free(ch->mtp_exp); ch->mtp_exp = NULL; cc_free(ch->mtp_tab); ch->mtp_tab = NULL;
+    cc_free(ch->mtp_en); ch->mtp_en = NULL; cc_free(ch->mtp_fe); ch->mtp_fe = NULL;
+    cc_free(ch->mtp_hn); ch->mtp_hn = NULL; cc_free(ch->mtp_fh); ch->mtp_fh = NULL;
 }
 
 /* The parameters the kernels read (norm weights, the DeltaNet constants, the PLE's), in
@@ -673,6 +685,7 @@ static int q38cc_arena(Q38CChain *ch, Model *m) {
 }
 
 static ColiCudaTensor *q38cc_tb(Q38CChain *ch, Q38Weight *w);
+static int q38cc_mtp_gpu_init(Q38CChain *ch, Model *m);
 /* The chain on the device, at startup after the tier placed the trunk and the CPU
  * quantized its int8 rows: every layer's matrices on one device (the tier's or the
  * chain's own), the gate rows, the state, the parameters. NULL = the chain cannot run
@@ -817,6 +830,7 @@ static Q38CChain *q38cc_setup(Model *m, int mux_slots) {
     }
     ch->dm_on = q38cc_dm_able(ch, m);
     if (ch->dm_on) q38cc_head_card(ch, m);   /* the MTP head's experts in Q2_0 on the card */
+    if (m->mtp && mux_slots <= 1) q38cc_mtp_gpu_init(ch, m);
     if (ch->dm_on) fprintf(stderr, "[chain] qwen38: a decode step's routed experts in the frame (the tier's residents by address, "
                                    "format %d%s, group %d; COLI_CUDA_CHAIN_MOE=0: the host's step)\n", ch->dm_fmt,
                                    ch->dm_fmt >= 100 ? " (a GGUF's blocks, by layer)" : "", ch->dm_gs);
@@ -915,7 +929,7 @@ static int q38cc_kv_up(const Q38CChain *ch, CcBuf *dst, size_t at, const void *b
 }
 /* every attention layer's mirrors off the card (the host's K/V rows stay canonical) */
 static void q38cc_mirror_free(Q38CChain *ch, const Cfg *c) {
-    for (int i = 0; i < c->layers + (ch->mtp_on ? 1 : 0); i++) {
+    for (int i = 0; i < c->layers + (ch->mtp_on || ch->mtp_gpu ? 1 : 0); i++) {
         if (!q38cc_attn_at(c, i)) continue;
         cc_free(ch->kc[i]); cc_free(ch->vc[i]); cc_free(ch->ik[i]); cc_free(ch->pk[i]);
         ch->kc[i] = ch->vc[i] = ch->ik[i] = ch->pk[i] = NULL;
@@ -949,7 +963,7 @@ static int q38cc_mirror_ensure(Q38CChain *ch, Model *m, int need) {
     Cfg *c = &m->c;
     int R = c->idx_ratio > 0 ? c->idx_ratio : 1;
     int D = c->head_dim, KVH = c->kv_heads, kvo = KVH * D, ID = c->idx_dim;
-    int nlayers = c->layers + (ch->mtp_on ? 1 : 0);
+    int nlayers = c->layers + (ch->mtp_on || ch->mtp_gpu ? 1 : 0);
     int max_cap = m->kv_cap > 0 ? m->kv_cap : 1;
     if (need < 1) need = 1;
     if (need > max_cap) need = max_cap;
@@ -1556,7 +1570,7 @@ static int q38cc_attn_mid(Q38CChain *ch, Model *m, int i, int n, int pb) {
         ri[s] = (CcRegion){(size_t)(pb + s) * ID, (size_t)s * ipw + (size_t)IQ * ID, (size_t)ID};
     }
     size_t ko = (size_t)ch->attn_ord[i] * q38cc_kv_stride(ch, c);
-    const int need_hbank = m->K[i] != NULL;
+    const int need_hbank = (i < c->layers || !ch->mtp_gpu) && (m->K[i] != NULL);
     ok = (ch->kvh == 2 ? cc_kv_copy_i8(ch->kc[i], ch->k, ch->vc[i], ch->v, pb, n, KVH, ch->cap, D)
           : ch->kvh    ? cc_copy_regions_h(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions_h(ch->vc[i], ch->v, rg, n * KVH)
                        : cc_copy_regions(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions(ch->vc[i], ch->v, rg, n * KVH)) &&
@@ -4767,6 +4781,30 @@ static int q38cc_greedy_ok(Model *m, int S, int nlogits) {
     return on && m->greedy_out && ch && ch->ok && !ch->failed && S <= Q38_SPEC_ROWS && nlogits >= 1 && nlogits <= S &&
            S <= q38cc_rows_env() && cc_pick_rows_ready();
 }
+static int g_q38_gpu_sample = -1;
+static int q38cc_sample_ok(Model *m, int S, int nlogits) {
+    if (g_q38_gpu_sample < 0) { const char *e = getenv("Q38_GPU_SAMPLE"); g_q38_gpu_sample = !(e && *e == '0'); }
+    const Q38CChain *ch = g_cuda_chain ? q38cc_of(m) : NULL;
+    return g_q38_gpu_sample && m->card_want && !m->greedy_out && ch && ch->ok && !ch->failed &&
+           S <= Q38_SPEC_ROWS && nlogits >= 1 && nlogits <= S && S <= q38cc_rows_env() &&
+           m->card_temp > 0.f && m->card_topp > 0.f && m->card_topp < 1.f && cc_sample_rows_ready() &&
+           ((m->pen_pres <= 0.f && m->pen_rep <= 1.f) || cc_logit_penalty_ready());
+}
+static int q38cc_card_row(Model *m, int r, unsigned long long seq, const CcSampleHdr **h, const CcSampleCand **cand) {
+    Q38CChain *ch = q38cc_of(m);
+    if (!ch || !ch->spick || ch->sample_seq != seq || r < 0 || r >= Q38_SPEC_ROWS) return 0;
+    const char *row = (const char *)cc_ptr(ch->spick) + (size_t)r * CC_SAMPLE_ROW(CC_SAMPLE_CAP);
+    *h = (const CcSampleHdr *)row; *cand = (const CcSampleCand *)(row + sizeof(CcSampleHdr));
+    return 1;
+}
+static unsigned long long q38cc_sample_seq(Model *m) { Q38CChain *ch = q38cc_of(m); return ch ? ch->sample_seq : 0; }
+static double q38cc_sample_u(Model *m) { Q38CChain *ch = q38cc_of(m); return ch ? ch->sample_u : -1.0; }
+static int q38cc_logit_row(Model *m, int r, unsigned long long seq, float *dst) {
+    Q38CChain *ch = q38cc_of(m);
+    if (!ch || !ch->outdev || ch->sample_seq != seq) return 0;
+    ch->sample_falls++;
+    return cc_read(ch->outdev, (size_t)r * m->c.vocab, dst, (size_t)m->c.vocab * sizeof(float));
+}
 /* A server's first long prompt grew the chain's buffers to a chunk's rows on its way: page-locked
  * host memory at 0.2 ms a MB (the K/V rows down, 122 MB, the streams down, 84 MB, a prompt-end
  * snapshot, 118 MB), and a growth frees the buffer it replaces, which waits for the stream (the
@@ -5004,7 +5042,7 @@ static unsigned long long q38cc_step_fp(Q38CChain *ch, Model *m, CcBuf *tab, int
                     ch->mixd, ch->lgd, ch->routed, ch->cs, ch->csd, ch->dm_ids, ch->dm_w, ch->dm_idsd, ch->dm_wd, ch->dm_hid,
                     ch->dm_y, ch->dm_hy, tab, ch->hyper_up, ch->emb, ch->embd, ch->keys, ch->val, ch->gated, ch->normv,
                     ch->ple_ring, ch->gseg, ch->nseg, ch->qsc, ch->sel, ch->kvd, ch->pcsd,
-                    ch->outd, ch->outdev, ch->gpick, ch->hypd, ch->step_up, ch->step_dev, ch->step_err};
+                    ch->outd, ch->outdev, ch->gpick, ch->spick, ch->sprm, ch->sscr, ch->spen, ch->hypd, ch->step_up, ch->step_dev, ch->step_err};
     unsigned long long h = q38g_mix(0xcbf29ce484222325ULL, (const void *)(uintptr_t)ch->rows);
     for (size_t k = 0; k < sizeof all / sizeof *all; k++) h = q38g_buf(h, all[k]);
     h = q38g_mix(h, (const void *)(uintptr_t)ch->sg_epoch);
@@ -5023,7 +5061,7 @@ static unsigned long long q38cc_step_fp(Q38CChain *ch, Model *m, CcBuf *tab, int
     }
     return h;
 }
-static int q38cc_step_ops(Q38CChain *ch, Model *m, CcBuf *tab, int n, int ns, int nlogits, int want_streams, int greedy, int need_hbank) {
+static int q38cc_step_ops(Q38CChain *ch, Model *m, CcBuf *tab, int n, int ns, int nlogits, int want_streams, int greedy, int sample, int need_hbank) {
     Cfg *c = &m->c;
     int H = c->hidden, W = c->hc_width, L = c->layers, K = c->topk, V = c->vocab, half = c->rotary_dim / 2;
     int QH = c->q_heads, KVH = c->kv_heads, D = c->head_dim, kvo = KVH * D, qo = QH * 2 * D;
@@ -5110,14 +5148,16 @@ static int q38cc_step_ops(Q38CChain *ch, Model *m, CcBuf *tab, int n, int ns, in
     if (ok && nlogits > 0) {
         int lo0 = n - nlogits;
         ok = q38cc_gr_read(ch, m, &m->final_gr, ch->o_fn, n, NULL) &&
-             cc_matmul(q38cc_t(ch, &m->lm_head), ch->mixed, (size_t)lo0 * H, greedy ? ch->outdev : ch->outd, 0, nlogits) &&
-             (!greedy || cc_pick_rows(ch->outdev, 0, ch->gpick, V, nlogits));
+             cc_matmul(q38cc_t(ch, &m->lm_head), ch->mixed, (size_t)lo0 * H, (greedy || sample) ? ch->outdev : ch->outd, 0, nlogits) &&
+             (greedy ? cc_pick_rows(ch->outdev, 0, ch->gpick, V, nlogits)
+              : sample ? ((!ch->spen || cc_logit_penalty(ch->outdev, 0, ch->spen, V, nlogits)) &&
+                          cc_sample_rows(ch->outdev, 0, ch->sprm, ch->sscr, ch->spick, 0, V, nlogits, CC_SAMPLE_CAP)) : 1);
     }
     if (ok) ok = cc_copy(ch->step_err, 0, ch->step_dev, CC_STEP_ERR, 1);
     return ok;
 }
 static int q38cc_step_run(Q38CChain *ch, Model *m, int n, int pb, int ns, int nlogits, float *hyper_h,
-                          int want_streams, int greedy) {
+                          int want_streams, int greedy, int sample) {
     Cfg *c = &m->c;
     int W = c->hc_width, L = c->layers, QH = c->q_heads, KVH = c->kv_heads, D = c->head_dim, qo = QH * 2 * D;
     int R = c->idx_ratio > 0 ? c->idx_ratio : 1, half = c->rotary_dim / 2;
@@ -5164,7 +5204,8 @@ static int q38cc_step_run(Q38CChain *ch, Model *m, int n, int pb, int ns, int nl
                              ((unsigned long long)nlogits << 16) | ((unsigned long long)want_streams << 24) |
                              ((unsigned long long)greedy << 25) | ((unsigned long long)need_hbank << 26) |
                              ((unsigned long long)q38cc_side_shared() << 27) | ((unsigned long long)q38cc_fuse_hcnorm() << 28) |
-                             ((unsigned long long)q38cc_fuse_combine() << 29) | ((unsigned long long)q38cc_side_mixer() << 31);
+                             ((unsigned long long)q38cc_fuse_combine() << 29) | ((unsigned long long)q38cc_side_mixer() << 31) |
+                             ((unsigned long long)sample << 32);
     unsigned long long fp = q38cc_step_fp(ch, m, tab, ns);
     Q38CcGraph *e = NULL, *old = &ch->sgr[0];
     for (int k = 0; k < Q38G_WAYS && !e; k++) {
@@ -5178,7 +5219,7 @@ static int q38cc_step_run(Q38CChain *ch, Model *m, int n, int pb, int ns, int nl
         cc_graph_free(old->exec);
         *old = (Q38CcGraph){key, fp, ch->sg_tick, NULL};
         ch->sg_eager++;
-        ok = q38cc_step_ops(ch, m, tab, n, ns, nlogits, want_streams, greedy, need_hbank);
+        ok = q38cc_step_ops(ch, m, tab, n, ns, nlogits, want_streams, greedy, sample, need_hbank);
     } else if (ok && e->exec) {
         e->tick = ch->sg_tick;
         ch->sg_launch++;
@@ -5187,7 +5228,7 @@ static int q38cc_step_run(Q38CChain *ch, Model *m, int n, int pb, int ns, int nl
         e->tick = ch->sg_tick;
         void *x = NULL; int gok = 0, broke = 1;
         if (cc_graph_begin()) {
-            gok = q38cc_step_ops(ch, m, tab, n, ns, nlogits, want_streams, greedy, need_hbank);
+            gok = q38cc_step_ops(ch, m, tab, n, ns, nlogits, want_streams, greedy, sample, need_hbank);
             x = cc_graph_end(&broke);
             if (x && gok) { e->exec = x; ch->sg_capture++; ok = cc_graph_launch(x); }
             else {
@@ -5197,13 +5238,13 @@ static int q38cc_step_run(Q38CChain *ch, Model *m, int n, int pb, int ns, int nl
                     fprintf(stderr, "[chain] qwen38: Q38_CC_STEPGRAPH did not capture; falling back\n");
                     ch->sg_on = 0;
                     for (int k = 0; k < Q38G_WAYS; k++) { cc_graph_free(ch->sgr[k].exec); ch->sgr[k].exec = NULL; }
-                    ok = q38cc_step_ops(ch, m, tab, n, ns, nlogits, want_streams, greedy, need_hbank);
+                    ok = q38cc_step_ops(ch, m, tab, n, ns, nlogits, want_streams, greedy, sample, need_hbank);
                 }
             }
         } else if (cc_lost()) ok = 0;
         else {
             ch->sg_on = 0;
-            ok = q38cc_step_ops(ch, m, tab, n, ns, nlogits, want_streams, greedy, need_hbank);
+            ok = q38cc_step_ops(ch, m, tab, n, ns, nlogits, want_streams, greedy, sample, need_hbank);
         }
     }
     ok = ok && cc_submit(1);
@@ -5721,10 +5762,48 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
     Q38CCSrv *sv = NULL;   /* a decode step's pooled slots on the server's threads (q38cc_srv_of) */
     int pd = -1; double pd_t0 = 0;   /* a decode step's path for its pooled experts (q38cc_pd_begin) and its start */
     const int greedy = !mixed_h && !mx && q38cc_greedy_ok(m, S, nlogits);   /* a multiplexed step's rows sample apart */   /* the rows' argmax only (q38_forward sized logit for it) */
+    const int sample = !mixed_h && !mx && !greedy && q38cc_sample_ok(m, S, nlogits);
     if (greedy && (!cc_reserve(&ch->outdev, (size_t)nlogits * V * 4, CC_DEV) || !cc_reserve(&ch->gpick, (size_t)nlogits * 8, CC_DOWN))) {
         if (cc_lost()) goto lost;
         fprintf(stderr, "[chain] qwen38: device memory for a greedy step's logits refused; this step on the CPU\n");
         return 0;
+    }
+    if (sample) {
+        if (!cc_reserve(&ch->outdev, (size_t)Q38_SPEC_ROWS * V * 4, CC_DEV) ||
+            !cc_reserve(&ch->spick, (size_t)Q38_SPEC_ROWS * CC_SAMPLE_ROW(CC_SAMPLE_CAP), CC_DOWN) ||
+            !cc_reserve(&ch->sprm, 16, CC_UP) ||
+            !cc_reserve(&ch->sscr, (size_t)Q38_SPEC_ROWS * CC_SAMPLE_SCR, CC_DEV)) {
+            if (cc_lost()) goto lost;
+            fprintf(stderr, "[chain] qwen38: device memory for GPU sampling refused; this step on the CPU\n");
+            return 0;
+        }
+        float *sp = (float *)cc_ptr(ch->sprm);
+        sp[0] = m->card_temp; sp[1] = m->card_topp;
+        if (nlogits == 1) {
+            double u = (double)rand() / RAND_MAX;
+            sp[2] = (float)u; sp[3] = 1.f;
+            ch->sample_u = u;
+        } else {
+            sp[2] = 0.f; sp[3] = 0.f;
+            ch->sample_u = -1.0;
+        }
+        if ((m->pen_pres > 0.f || m->pen_rep > 1.f) && cc_logit_penalty_ready()) {
+            if (!cc_reserve(&ch->spen, CC_PENALTY_BYTES, CC_UP)) {
+                if (cc_lost()) goto lost;
+            } else {
+                CcPenaltyHdr *ph = (CcPenaltyHdr *)cc_ptr(ch->spen);
+                int cnt = m->pen_n < CC_PENALTY_MAX ? m->pen_n : CC_PENALTY_MAX;
+                ph->count = cnt;
+                ph->pres_pen = m->pen_pres;
+                ph->rep_pen = m->pen_rep;
+                ph->pad = 0;
+                if (cnt > 0 && m->pen_ids)
+                    memcpy((char *)ph + sizeof(CcPenaltyHdr), m->pen_ids, (size_t)cnt * sizeof(int));
+            }
+        } else if (ch->spen) {
+            CcPenaltyHdr *ph = (CcPenaltyHdr *)cc_ptr(ch->spen);
+            ph->count = 0; ph->pres_pen = 0.f; ph->rep_pen = 1.f; ph->pad = 0;
+        }
     }
     int half = c->rotary_dim / 2;
     int snapped = 0;
@@ -5778,7 +5857,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         /* Q38_CC_STEPGRAPH whole-step CUDA graph fast path for card-resident decode / verify steps */
         if (dm && !mx && ch->sg_on && c0 == 0 && n == S && S <= Q38CC_DM_ROWS && !mixed_h && !q38cc_df(m) &&
             ch->step_up && ch->step_dev && ch->step_err && ch->csd) {
-            int sr = q38cc_step_run(ch, m, n, pb, ns, nlogits, hyper_h, want_streams, greedy);
+            int sr = q38cc_step_run(ch, m, n, pb, ns, nlogits, hyper_h, want_streams, greedy, sample);
             if (sr == 0) goto lost;
             if (sr > 0) break;
         }
@@ -5901,8 +5980,10 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         if (ok && mixed_h) ok = cc_copy(ch->find, 0, ch->mixed, 0, (size_t)n * H);
         if (ok && need_final && lo_n > 0 && c0 + n > S - nlogits) {
             int dst = c0 + lo0 - (S - nlogits);
-            ok = cc_matmul(q38cc_t(ch, &m->lm_head), ch->mixed, (size_t)lo0 * H, greedy ? ch->outdev : ch->outd, (size_t)dst * V, lo_n);
+            ok = cc_matmul(q38cc_t(ch, &m->lm_head), ch->mixed, (size_t)lo0 * H, (greedy || sample) ? ch->outdev : ch->outd, (size_t)dst * V, lo_n);
             if (ok && greedy) ok = cc_pick_rows(ch->outdev, (size_t)dst * V, ch->gpick, V, lo_n);   /* one chunk: dst 0 */
+            else if (ok && sample) ok = (!ch->spen || cc_logit_penalty(ch->outdev, (size_t)dst * V, ch->spen, V, lo_n)) &&
+                                        cc_sample_rows(ch->outdev, (size_t)dst * V, ch->sprm, ch->sscr, ch->spick, dst, V, lo_n, CC_SAMPLE_CAP);
         }
         pp2 = now_s();
         double t0 = now_s();
@@ -5932,11 +6013,15 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         }
     }
     q38cc_dm_end(ch);
+    ch->sample_seq++;
     if (greedy) {
         const int *pk = (const int *)cc_ptr(ch->gpick);
         for (int r = 0; r < nlogits; r++) m->greedy_out[r] = pk[2 * r];
         m->greedy_done = 1;
         ch->greedy_rows += (unsigned long long)nlogits;
+    } else if (sample) {
+        m->card_done = 1;
+        ch->sample_rows += (unsigned long long)nlogits;
     } else memcpy(logit, cc_ptr(ch->outd), (size_t)nlogits * V * sizeof(float));
     ch->snap_valid = snapped;
     ch->forwards++;
@@ -5944,6 +6029,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
     q38cc_pd_end(ch, S, pd, now_s() - pd_t0);
     return 1;
 lost:   /* a frame failed: the device is gone (or would not take a command); the CPU takes over */
+    ch->sample_seq++;
     q38cc_pd_end(ch, S, pd, 0);
     if (sv) { q38cc_srv_close(sv, 0, ch->dm_seq); q38cc_srv_books(ch); }
     q38cc_hs_lost(ch);   /* the host-share thread's jobs given up, the device let go */
@@ -6190,4 +6276,8 @@ static void q38cc_report(Model *m) {
                 ch->promos, ch->promo_victims, ch->npend, ch->pr_braked,
                 ch->routes ? 100.0 * (double)(ch->routes - ch->pool_reads) / (double)ch->routes : 0.0);
     if (ch->greedy_rows) fprintf(stderr, "[chain] qwen38: %llu greedy rows picked on the card, no logits down (COLI_CUDA_CHAIN_GREEDY_CARD=0: the logits)\n", ch->greedy_rows);
+    if (ch->sample_rows) fprintf(stderr, "[chain] qwen38: Q38_GPU_SAMPLE: %llu sampled rows on the card, %llu fallbacks (Q38_GPU_SAMPLE=0: the logits)\n", ch->sample_rows, ch->sample_falls);
+    if (ch->mtp_steps) fprintf(stderr, "[chain] qwen38: Q38_MTP_GPU: %llu MTP forwards in %.1f ms (%.2f ms/forward)\n",
+                               ch->mtp_steps, ch->mtp_ms, ch->mtp_ms / (double)ch->mtp_steps);
 }
+#include "q38_mtp_gpu.h"
