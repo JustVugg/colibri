@@ -240,6 +240,64 @@ static void run_warm(void) {
     free(g); free(u); free(d);
 }
 
+/* exact slots in copy mode (experts not all on the card), a stream promotion (qt_note),
+ * not the re-plan. The coldest resident is a layer-0 expert (the small slot) and the
+ * newcomer a layer-2 one (the big slot): the victim must be of the newcomer's size, or the
+ * newcomer's bigger matrices land in the small slot, over the next slot's resident. */
+static int tiled_ok(size_t all) {
+    int tiled = 1;
+    for (int i = 0; i < NL * NE; i++) {
+        if (!G.slot[i].aslot) continue;
+        size_t oi = (size_t)(G.slot[i].aslot - 1) * 256, ei = oi + qt_ebytes(i / NE);
+        if (ei > all) tiled = 0;
+        for (int j = 0; j < i; j++) {
+            if (!G.slot[j].aslot) continue;
+            size_t oj = (size_t)(G.slot[j].aslot - 1) * 256, ej = oj + qt_ebytes(j / NE);
+            if (oi < ej && oj < ei) tiled = 0;
+        }
+    }
+    return tiled;
+}
+static void run_exact_stream(void) {
+    printf("exact slots, copy mode, a stream promotion:\n");
+    fake_alloc_fail = 0;
+    qt_gguf_exact_slots(1);
+    if (!qt_init_gguf(NL, NE, D, IH, NE, TOPK, tg, td, gb, db, 1)) { printf("  FAIL: the tier refused a GGUF's experts\n"); fails++; qt_gguf_exact_slots(0); return; }
+    check(G_exact && G_arena_on && G_stream, "the exact arena in copy mode");
+    size_t all = 0;
+    for (int l = 0; l < NL; l++) all += (size_t)NE * qt_ebytes(l);
+    unsigned char *g = malloc(gb[2]), *u = malloc(gb[2]), *d = malloc(db[2]);
+    memset(g, 0x31, gb[2]); memset(u, 0x32, gb[2]); memset(d, 0x33, db[2]);
+    int layers[NL * NE], eids[NL * NE];
+    int planned = qt_plan_fill(layers, eids, NL * NE), before = fake_uploads;
+    check(planned == NL * NE, "every expert fits");
+    for (int i = 0; i < planned; i++) qt_note_planned(layers[i], eids[i], g, u, d, NULL, NULL, NULL);
+    drain(before + 3 * planned);
+    qt_fill_wait();
+    /* (2,0) leaves the card; (0,1) the coldest resident, layer 2's others colder than the rest */
+    pthread_mutex_lock(&G.mx);
+    res_set(qs(2, 0), 0);
+    for (int i = 0; i < NL * NE; i++) G.slot[i].heat = 1000;
+    for (int e = 1; e < NE; e++) G.slot[2 * NE + e].heat = 10;
+    qs(0, 1)->heat = 0; qs(2, 0)->heat = 0;
+    G.cold_ok[0] = 0;
+    G.budget[0] = G.used[0];   /* the card full: the newcomer needs a victim */
+    pthread_mutex_unlock(&G.mx);
+    int s0 = (int)G.swaps;
+    qt_note_n(2, 0, 100, g, u, d, NULL, NULL, NULL);
+    qt_fill_wait();
+    check((int)G.swaps == s0 + 1 && qs(2, 0)->resident, "the hot layer-2 expert swapped in");
+    check(qs(0, 1)->resident && qs(0, 1)->aslot, "the coldest resident of another size stays");
+    int gone = 0;
+    for (int e = 1; e < NE; e++) gone += !qs(2, e)->resident;
+    check(gone == 1, "the victim is a layer-2 expert, the newcomer's size");
+    check(tiled_ok(all), "no slot overlaps another after the swap");
+    check(G.used[0] == all, "a swap moves no budget");
+    qt_shutdown();
+    qt_gguf_exact_slots(0);
+    free(g); free(u); free(d);
+}
+
 int main(void) {
     setenv("COLI_CUDA", "1", 1);
     setenv("COLI_GPUS", "0", 1);
@@ -252,6 +310,7 @@ int main(void) {
     run_own();
     run_exact();
     run_warm();
+    run_exact_stream();
     printf(fails ? "qwen36 tier gguf: %d FAIL\n" : "qwen36 tier gguf: ok\n", fails);
     return fails != 0;
 }
