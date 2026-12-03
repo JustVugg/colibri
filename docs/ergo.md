@@ -145,6 +145,7 @@ flight (memory bandwidth). A second drive (`COLI_MODEL_MIRROR`) is the next step
 | `ERGO_READ_THREADS` | 8 | Parallel expert reads per layer. |
 | `ERGO_OVERLAP` | 1 | 1: read a layer's missing experts while the cached ones compute, each computing as it lands; bit-identical to 0. 0: all reads, then all matmuls. |
 | `ERGO_READ_CHUNK_KB` | 4096 | Size of each read the reader pool queues (a multiple of 4); 0: one read per slice. |
+| `ERGO_EVICT` | lru | `lfu`: replace the cached expert with the lowest decayed routing count (`ERGO_EVICT_DECAY`, 0.95) instead of the least recently used. Same output. |
 | `COLI_MODEL_MIRROR` | unset | Copies of the shards on other drives (st.h accepts only byte-identical ones; a copy of some shards is fine). Each O_DIRECT chunk the reader pool queues goes to the next drive of a weighted round-robin (`mirror_policy.h`; `COLI_DISK_WEIGHTS`, else a probe at start); buffered reads stay on the primary. The `[ergo MIRROR]` line counts the reads per drive. |
 | `ERGO_IDOT` | 0 | 1: int8 activations for the expert matmuls (faster, not exact). |
 | `ERGO_DIRS` | unset | Extra directories holding shards (multi-disk). |

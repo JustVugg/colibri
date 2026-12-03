@@ -1011,6 +1011,8 @@ Read **only** by `c/ergo.c`. See [ergo.md](ergo.md).
 | `ERGO_TRACE` | unset | Ergo, oracle: dump the residual after the embedding and after every layer of the first block. |
 | `ERGO_LAYERS` | unset | Ergo, checking aid: only the first N layers, then the head (tools/ergo_real_check.py). |
 | `ERGO_DIRS` | unset | Ergo: extra directories holding shards. |
+| `ERGO_EVICT` | lru | Ergo: which cached expert a miss replaces. `lru` the least recently used; `lfu` the lowest score, every expert's score decaying by `ERGO_EVICT_DECAY` each routing step and gaining 1 each time it is routed (the least recently used of a tie). Same output either way. |
+| `ERGO_EVICT_DECAY` | 0.95 | Ergo, with `ERGO_EVICT=lfu`: the per-step decay of the expert scores, above 0 and below 1. |
 
 ## OLMoE engine (`olmoe`)
 

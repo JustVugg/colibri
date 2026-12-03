@@ -423,7 +423,7 @@ static void *dw_reload(DW *d) {
  * its own aligned region so an O_DIRECT read can land with its page padding. */
 enum { P_UP = 0, P_UPS, P_DN, P_DNS, NPART };
 typedef struct { int eid; uint64_t used; uint8_t *base; uint8_t *p[NPART]; } Slot;
-typedef struct { Slot *s; int n, cap; int *by_expert; } LCache;
+typedef struct { Slot *s; int n, cap; int *by_expert; float *score; } LCache;   /* score: ERGO_EVICT=lfu */
 
 typedef struct {
     float *ln_attn, *ln_post_attn, *ln_ffn, *ln_post_ffn;
@@ -457,6 +457,7 @@ typedef struct {
     uint64_t clock, hits, miss, bytes_read, forwards;
     double t_disk, t_expert, t_shared, t_router, t_attn, t_dense, t_head;
     int idot, direct, overlap;
+    int evict_lfu; float evict_decay;   /* ERGO_EVICT=lfu, ERGO_EVICT_DECAY */
     MirrorPolicy mir;            /* COLI_MODEL_MIRROR: copies on other drives, zeroed = off */
     uint8_t **ehit;              /* [layer][expert] routed this request, for the gateway's HITS */
 } Model;
@@ -471,6 +472,7 @@ static void cache_init(Model *m, int cap) {
         lc->cap = cap; lc->n = 0;
         lc->s = xcalloc((size_t)cap, sizeof(Slot), "expert slots");
         lc->by_expert = xmalloc((size_t)c->n_experts * sizeof(int), "expert index");
+        lc->score = xcalloc((size_t)c->n_experts, sizeof(float), "expert scores");
         for (int e = 0; e < c->n_experts; e++) lc->by_expert[e] = -1;
         for (int k = 0; k < cap; k++) lc->s[k].eid = -1;
     }
@@ -643,6 +645,10 @@ static int experts_assign(Model *m, int li, const int *want, int n, Slot **out, 
     LCache *lc = &m->cache[li];
     int miss_idx[ERGO_MAX_TOPK * 64 > 4096 ? ERGO_MAX_TOPK * 64 : 4096], nmiss = 0;
     uint64_t stamp = ++m->clock;
+    if (m->evict_lfu) {   /* every expert's score decays a step, and each one routed now gains 1 */
+        for (int e = 0; e < m->c.n_experts; e++) lc->score[e] *= m->evict_decay;
+        for (int j = 0; j < n; j++) lc->score[want[j]] += 1.0f;
+    }
     for (int j = 0; j < n; j++) {
         int si = lc->by_expert[want[j]];
         if (si >= 0) { out[j] = &lc->s[si]; out[j]->used = stamp; m->hits++; }
@@ -651,7 +657,14 @@ static int experts_assign(Model *m, int li, const int *want, int n, Slot **out, 
     for (int k = 0; k < nmiss; k++) {
         int best = -1;
         if (lc->n < lc->cap) best = lc->n++;
-        else {
+        else if (m->evict_lfu) {   /* the lowest score not routed now; the least recently used of a tie */
+            float low = INFINITY; uint64_t oldest = UINT64_MAX;
+            for (int s = 0; s < lc->n; s++) {
+                if (lc->s[s].used >= stamp) continue;
+                float sc = lc->score[lc->s[s].eid];
+                if (sc < low || (sc == low && lc->s[s].used < oldest)) { low = sc; oldest = lc->s[s].used; best = s; }
+            }
+        } else {
             uint64_t oldest = UINT64_MAX;
             for (int s = 0; s < lc->n; s++)
                 if (lc->s[s].used < stamp && lc->s[s].used < oldest) { oldest = lc->s[s].used; best = s; }
@@ -729,6 +742,12 @@ static void model_load(Model *m, const char *dir, int cap) {
     g_predict = env_int("ERGO_PREDICT", 0);
     m->direct = env_int("ERGO_DIRECT", 1);
     m->overlap = env_int("ERGO_OVERLAP", 1);
+    const char *ev = getenv("ERGO_EVICT");
+    if (ev && *ev && strcmp(ev, "lru") && strcmp(ev, "lfu")) { fprintf(stderr, "[ergo] ERGO_EVICT must be lru or lfu\n"); exit(1); }
+    m->evict_lfu = ev && !strcmp(ev, "lfu");
+    const char *dc = getenv("ERGO_EVICT_DECAY");
+    m->evict_decay = dc && *dc ? (float)atof(dc) : 0.95f;
+    if (!(m->evict_decay > 0.0f && m->evict_decay < 1.0f)) { fprintf(stderr, "[ergo] ERGO_EVICT_DECAY must be between 0 and 1\n"); exit(1); }
     int H = c->hidden, E = c->n_experts, MI = c->moe_inter, hd = c->head_dim;
     st_tensor *emb = st_find(&m->S, "tok_embeddings.weight");
     if (!emb) st_die_missing(&m->S, "tok_embeddings.weight");
