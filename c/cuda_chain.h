@@ -386,7 +386,7 @@ typedef struct { int n, D, C, x_off, x_row, y_off, y_row; } CcDfTap;
 typedef struct { int v[CC_STEP_INTS]; } CcStep;
 typedef struct { int S, heads, len, half, ring, cap;
                  int dst_off, dst_head, dst_pos, src_off, src_row, src_head; int step_off; int rsv[3]; } CcKvAppend;
-#define CC_ATTN_S_ROWS 8
+#define CC_ATTN_S_ROWS 12
 typedef struct { CcAttn a; int half, nmax, step_off; int rsv[3]; } CcAttnS;
 typedef struct { int n, H, W, C, R, norm_off, inject, flags; float eps, fc; int rsv[4]; } CcGrRead;
 
@@ -668,6 +668,9 @@ typedef struct ColiCudaChainOps {
      * in the exponent buckets down to the one where the bucket totals pass top_p of the sum,
      * plus two more (serve_sample's rule with one more bucket of margin). */
     int  (*sample_rows)(CcBuf *logits, size_t off, CcBuf *prm, CcBuf *scr, CcBuf *out, int out_row0, int n, int rows, int cap);
+    /* INT8 GPU KV cache (per-(head,pos) FP32 scale at KVH*cap*hd) */
+    int  (*kv_copy_i8)(CcBuf *dst, CcBuf *src, CcBuf *dst2, CcBuf *src2, int pos_base, int S, int heads, int cap, int len);
+    int  (*attn_i8)(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, const CcAttn *p);
 } ColiCudaChainOps;
 /* sample_rows' output (C and C++ alike). flags: bit0 more candidates than cap (n = cap), bit1
  * the max or the sum not finite. sum: the double sum of every p; last: the last bucket kept. */
@@ -1192,6 +1195,16 @@ static inline int cc_side_end(void) { return cc_side_ready() ? cc_ops()->side_en
 static inline int cc_sample_rows_ready(void) { const ColiCudaChainOps *t = cc_ops(); return CC_OPS_HAS(t, sample_rows); }
 static inline int cc_sample_rows(CcBuf *logits, size_t off, CcBuf *prm, CcBuf *scr, CcBuf *out, int out_row0, int n, int rows, int cap) {
     return cc_sample_rows_ready() ? cc_ops()->sample_rows(logits, off, prm, scr, out, out_row0, n, rows, cap) : 0;
+}
+static inline int cc_kv8_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return CC_OPS_HAS(t, kv_copy_i8) && CC_OPS_HAS(t, attn_i8);
+}
+static inline int cc_kv_copy_i8(CcBuf *dst, CcBuf *src, CcBuf *dst2, CcBuf *src2, int pos_base, int S, int heads, int cap, int len) {
+    return cc_kv8_ready() ? cc_ops()->kv_copy_i8(dst, src, dst2, src2, pos_base, S, heads, cap, len) : 0;
+}
+static inline int cc_attn_i8(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, const CcAttn *p) {
+    return cc_kv8_ready() ? cc_ops()->attn_i8(q, kc, vc, o, gate, sel, p) : 0;
 }
 #endif
 

@@ -2473,8 +2473,13 @@ static int q38_ps_dev_read(Model *m,Q38PsDev *d){
     const size_t D=(size_t)c->head_dim,ID=(size_t)c->idx_dim,KVH=(size_t)c->kv_heads,P=(size_t)d->P,cnt=P*D;
     const int h16=q38_kv16();   /* the buffers hold what a host bank would: halves under Q38_KV=f16 */
     void *t=NULL;   /* a head's values in the mirror's form when it is not the buffers' */
+    float *ftmp=NULL,*sctmp=NULL;
+    int8_t *q8tmp=NULL;
     int ok=d->n==0||(d->mem&&q38_ps_dev_on(m));
-    if(ok&&d->n&&ch->kvh!=h16)ok=(t=malloc(cnt*(ch->kvh?sizeof(uint16_t):sizeof(float))))!=NULL;
+    if(ok&&d->n&&ch->kvh==2){
+        ok=(q8tmp=(int8_t*)malloc(cnt))!=NULL&&(sctmp=(float*)malloc(P*sizeof(float)))!=NULL&&
+           (ftmp=(float*)malloc(cnt*sizeof(float)))!=NULL;
+    }else if(ok&&d->n&&ch->kvh!=h16)ok=(t=malloc(cnt*(ch->kvh?sizeof(uint16_t):sizeof(float))))!=NULL;
     for(int j=0;j<d->n&&ok;j++){
         const int i=d->layer[j];
         char *K=d->mem+(size_t)j*(2*KVH*cnt*q38_kv_es()+P*ID*sizeof(float)),*V=K+KVH*cnt*q38_kv_es(),*IK=V+KVH*cnt*q38_kv_es();
@@ -2483,14 +2488,25 @@ static int q38_ps_dev_read(Model *m,Q38PsDev *d){
             const size_t at=k*(size_t)ch->cap*D;   /* in floats (cc_read's); a head of halves starts at at / 2 */
             for(int w=0;w<2&&ok;w++){
                 CcBuf *src=w?ch->vc[i]:ch->kc[i];void *dst=(w?V:K)+k*cnt*q38_kv_es();
-                if(ch->kvh==h16)ok=cc_read(src,h16?at/2:at,dst,cnt*q38_kv_es());
+                if(ch->kvh==2){
+                    const size_t sc_off=(size_t)KVH*(size_t)ch->cap*D/4u+k*(size_t)ch->cap;
+                    ok=cc_read(src,at/4u,q8tmp,cnt)&&cc_read(src,sc_off,sctmp,P*sizeof(float));
+                    if(ok){
+                        for(size_t pos=0;pos<P;pos++){
+                            float s=sctmp[pos];
+                            for(size_t dd=0;dd<D;dd++)ftmp[pos*D+dd]=(float)q8tmp[pos*D+dd]*s;
+                        }
+                        if(h16)kv16_pack((uint16_t*)dst,ftmp,(int64_t)cnt);
+                        else memcpy(dst,ftmp,cnt*sizeof(float));
+                    }
+                }else if(ch->kvh==h16)ok=cc_read(src,h16?at/2:at,dst,cnt*q38_kv_es());
                 else if(ch->kvh)ok=cc_read(src,at/2,t,cnt*2)&&(kv16_unpack((float*)dst,(const uint16_t*)t,(int64_t)cnt),1);
                 else ok=cc_read(src,at,t,cnt*4)&&(kv16_pack((uint16_t*)dst,(const float*)t,(int64_t)cnt),1);
             }
         }
         ok=ok&&cc_read(ch->ik[i],0,IK,P*ID*4);
     }
-    free(t);
+    free(t);free(ftmp);free(q8tmp);free(sctmp);
     return ok;
 }
 /* d's positions [from[layer], P) up to the card's mirrors, their watermarks to P (the pooled keys made
