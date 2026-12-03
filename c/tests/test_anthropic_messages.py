@@ -532,10 +532,56 @@ class MessagesHTTPTest(unittest.TestCase):
                     patch.dict(os.environ, env):
                 self.post(self.base_body(), path="/v1/chat/completions").close()
                 self.post(self.base_body()).close()
-                self.post(self.base_body(**self.ADAPTIVE)).close()
+                self.post(self.base_body(thinking={"type": "adaptive"})).close()
                 chat, messages, adaptive = self.engine.prompts[-3:]
                 self.assertEqual(messages, chat)
                 self.assertEqual(adaptive, chat)
+
+    def test_output_config_effort_sets_the_reasoning_effort(self):
+        # the prompt is the one /v1/chat/completions renders for the matching reasoning_effort
+        for arch, flavor, effort, reasoning_effort in (
+                ("qwen36", "qwen38", "low", "low"), ("qwen36", "qwen38", "max", "xhigh"),
+                ("glm53", "glm53_full", "medium", "medium"), ("glm53", "glm53_full", "max", "xhigh"),
+                ("qwen36", "muse", "high", "high"), ("glm", "mistral_large4", "max", "high")):
+            with self.subTest(flavor=flavor, effort=effort), \
+                    patch("openai_server.ARCH", arch), patch("openai_server.CHAT_FLAVOR", flavor):
+                self.post(self.base_body(reasoning_effort=reasoning_effort),
+                          path="/v1/chat/completions").close()
+                self.post(self.base_body(thinking={"type": "adaptive"},
+                                         output_config={"effort": effort})).close()
+                self.post(self.base_body(thinking={"type": "enabled"},
+                                         output_config={"effort": effort})).close()
+                chat, adaptive, enabled = self.engine.prompts[-3:]
+                self.assertEqual(enabled, chat)
+                if flavor != "mistral_large4":   # which does not think unless asked
+                    self.assertEqual(adaptive, chat)
+
+    def test_output_config_effort_does_not_turn_thinking_on(self):
+        for arch, flavor in (("glm", None), ("qwen36", "qwen38")):
+            with self.subTest(flavor=flavor), \
+                    patch("openai_server.ARCH", arch), patch("openai_server.CHAT_FLAVOR", flavor):
+                self.post(self.base_body(thinking={"type": "disabled"})).close()
+                self.post(self.base_body(thinking={"type": "disabled"},
+                                         output_config={"effort": "max"})).close()
+                self.post(self.base_body(output_config={"effort": "max"})
+                          if flavor else self.base_body()).close()
+                disabled, disabled_with_effort, _ = self.engine.prompts[-3:]
+                self.assertEqual(disabled_with_effort, disabled)
+        # GLM does not think by default: an effort alone leaves it off
+        with patch("openai_server.ARCH", "glm"), patch("openai_server.CHAT_FLAVOR", None):
+            self.post(self.base_body()).close()
+            self.post(self.base_body(output_config={"effort": "high"})).close()
+            self.assertEqual(self.engine.prompts[-1], self.engine.prompts[-2])
+
+    def test_invalid_output_config_is_refused(self):
+        for config in ({"effort": "huge"}, {"effort": 3}, "high"):
+            with self.subTest(config=config):
+                with self.assertRaises(HTTPError) as caught:
+                    self.post(self.base_body(output_config=config))
+                with caught.exception as response:
+                    self.assertEqual(response.code, 400)
+                    self.assertIn("`output_config", json.load(response)["error"]["message"])
+        self.assertEqual(self.engine.prompts, [])
 
     def test_unknown_thinking_type_is_refused(self):
         for thinking in ({}, {"type": "on"}, {"type": None}):

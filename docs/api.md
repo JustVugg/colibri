@@ -509,7 +509,10 @@ sends) leaves the choice to the model: the family's default, as with no
 GLM-5.3, Muse Spark, MiMo, Ergo and LFM3, or for every family under
 `COLI_THINK=1`). Any other `type` is refused. `budget_tokens` of an `enabled` request
 limits its reasoning like `thinking_budget` above; a model that does not support the
-limit runs without it.
+limit runs without it. When thinking is on, `output_config.effort` (Claude Code's
+`/effort`) sets the reasoning effort: `low`, `medium`, `high` and `xhigh` as
+`reasoning_effort` takes them, and `max` as `xhigh` (`high` on Mistral-Large-4, its
+highest level).
 
 Tool use follows the per-engine matrix above. Unsupported engines reject active
 tool declarations and choices explicitly instead of feeding another
