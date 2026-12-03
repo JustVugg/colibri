@@ -3307,6 +3307,7 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
         int live=kv_prefix_reuse(&m->kvp,ids,np);
         if(live>0&&m->kv_len==live)reuse=live;
     }
+    const float *reuse_lo = NULL;
     if(!reuse)reused_from="a pin";
     if(!reuse){
         int ps=coli_pin_best(&g_q38_pins,ids,np);
@@ -3318,21 +3319,27 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
                q38_pin_state_copy(m,&st,0)){
                 m->kv_len=k->len; m->kvp.len=k->len;
                 q38_qsa_pk_drop_from(m->qsa_pk,m->c.layers,k->len,m->c.idx_ratio);
-                reuse=k->len; pin_lo=k->logit;
+                reuse=k->len; pin_lo=k->logit; reuse_lo=k->logit;
                 coli_pin_touch(&g_q38_pins,ps);
                 break;
             }
             k->len=0;
             ps=coli_pin_best(&g_q38_pins,ids,np);
         }
+    } else if(reuse==np && g_q38_prefix.valid && g_q38_prefix.len==np &&
+              g_q38_prefix.ids && memcmp(g_q38_prefix.ids,ids,(size_t)np*sizeof(int))==0){
+        reuse_lo=q38_prefix_cached_logits(m);
     }
-    if(!reuse&&!prefix_off){ reuse=q38_prefix_restore(m,ids,np); reused_from="the prompt-end snapshot"; }
+    if(!reuse&&!prefix_off){
+        reuse=q38_prefix_restore(m,ids,np);
+        if(reuse){ reused_from="the prompt-end snapshot"; reuse_lo=q38_prefix_cached_logits(m); }
+    }
     /* the prompt the store holds further than the slot does: another conversation's on the same
      * system prompt, this one's before another took the slot or on the other slot (q38_ps_take) */
     if(!q->logprobs&&!prefix_off&&!(m->vis_map&&m->vis_rows_n>0)){
         int got=q38_ps_take(m,ids,np,reuse);
-        if(got<0){reuse=0;pin_lo=NULL;}   /* a file failed part way: the slot is empty */
-        else if(got){reuse=got;pin_lo=NULL;reused_from="the store";}
+        if(got<0){reuse=0;pin_lo=NULL;reuse_lo=NULL;}   /* a file failed part way: the slot is empty */
+        else if(got){reuse=got;pin_lo=NULL;reuse_lo=NULL;reused_from="the store";}
     }
     if(getenv("COLI_PREFIX_LOG")){
         if(reuse)
@@ -3350,14 +3357,14 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
      * "prompt identico": li non c'e nessun token fresco da leggere. */
     g_echo_k=q->logprobs; g_echo_id=q->id;
     g_echo_pin_logit=(reuse>0&&reuse<np)
-                     ? (pin_lo?pin_lo:q38_prefix_cached_logits(m)) : NULL;
+                     ? (pin_lo?pin_lo:reuse_lo) : NULL;
     float *lo=NULL;
     ColiPromptBreak ctl={.poll=q38_prompt_poll,.id=q->id},*pc=lone?&ctl:NULL;
     /* the prompt-end snapshot where the answer starts (q38_serve_prefill_at): not for an echo
      * (its logits per row), a pin (its own) or a picture's rows */
     int snapped=0;const int snap_ok=!prefix_off&&!q->logprobs&&!q->pin&&!(m->vis_map&&m->vis_rows_n>0);
     if(reuse==np){
-        const float *cached=q38_prefix_cached_logits(m);
+        const float *cached=reuse_lo;
         if(!cached){
             q38_prefix_cache_invalidate();reset_recurrent(m);m->kv_len=0;
             q38_qsa_pk_drop_from(m->qsa_pk,m->c.layers,0,m->c.idx_ratio);
