@@ -89,10 +89,10 @@ pushd "%~dp0"
 
 echo Building coli_cuda.dll for %CUDA_ARCH% ...
 rem -Xcompiler=-W3 sets the MSVC host-compiler warning level.
-"%NVCC%" -O3 -std=c++17 -arch=%CUDA_ARCH% -Xcompiler=-W3 -shared ^
+"%NVCC%" -O3 -std=c++17 -arch=%CUDA_ARCH% -Xcompiler=-W3 -Xcompiler=/Zc:__cplusplus -shared ^
     %CCBIN_FLAG% %UNSUPPORTED_FLAG% ^
     -DCOLI_CUDA_BUILDING_DLL %CUDA_LIB% -lcudart ^
-    backend_cuda.cu -o coli_cuda.dll
+    backend_cuda.cu cuda_chain.cu -o coli_cuda.dll
 set "RC=%ERRORLEVEL%"
 
 popd

@@ -340,6 +340,13 @@ static int q38cc_side_shared(void) {
     if (on < 0) { const char *e = getenv("Q38_CC_SIDE_SHARED"); on = !(e && *e == '0'); }
     return on && cc_side_ready() && cc_side_switch_ready();
 }
+/* Q38_CC_SIDE_MIXER=1: overlap independent decode projections (GDN z/b/a vs qkv+conv1d;
+ * QSA idx_qk+norm+rope vs q/k/v+norm+rope) on the side stream inside CUDA graphs. */
+static int q38cc_side_mixer(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("Q38_CC_SIDE_MIXER"); on = !(e && *e == '0'); }
+    return on && cc_side_ready() && cc_side_switch_ready();
+}
 static ColiCudaTensor *q38cc_t(Q38CChain *ch, Q38Weight *w) {
     if (!w) return NULL;
     if (w->gpu) {
@@ -1437,17 +1444,30 @@ static int q38cc_attn_pre(Q38CChain *ch, Model *m, Layer *l, int i, int n) {
     Cfg *c = &m->c;
     int QH = c->q_heads, KVH = c->kv_heads, D = c->head_dim, kvo = KVH * D, qo = QH * 2 * D, half = c->rotary_dim / 2;
     int IQ = c->idx_qheads, ID = c->idx_dim, ipw = (IQ + 1) * ID;
-    int ok = cc_matmul(q38cc_t(ch, &l->q), ch->mixed, 0, ch->q, 0, n) && cc_matmul(q38cc_t(ch, &l->k), ch->mixed, 0, ch->k, 0, n) &&
-             cc_matmul(q38cc_t(ch, &l->v), ch->mixed, 0, ch->v, 0, n) && cc_matmul(q38cc_t(ch, &l->idx_qk), ch->mixed, 0, ch->ip, 0, n);
     CcNorm kn = {n * KVH, D, KVH, 0, kvo, D, 0, kvo, D, (int)ch->o_kn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
     CcNorm qn = {n * QH, D, QH, 0, qo, 2 * D, 0, qo, 2 * D, (int)ch->o_qn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
     CcNorm in = {n * IQ, ID, IQ, 0, ipw, ID, 0, ipw, ID, (int)ch->o_iqn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
-    ok = ok && cc_norm(ch->k, ch->prm, ch->k, &kn) && cc_norm(ch->q, ch->prm, ch->q, &qn) && cc_norm(ch->ip, ch->prm, ch->ip, &in);
-    if (ok && half) {
-        CcBuf *csb = ch->csd ? ch->csd : ch->cs;
-        CcRope rk = {n * KVH, KVH, 0, kvo, D, half, 0, 2 * half}, rq = {n * QH, QH, 0, qo, 2 * D, half, 0, 2 * half};
-        CcRope ri = {n * IQ, IQ, 0, ipw, ID, half, 0, 2 * half};
-        ok = cc_rope(ch->k, csb, &rk) && cc_rope(ch->q, csb, &rq) && cc_rope(ch->ip, csb, &ri);
+    CcBuf *csb = ch->csd ? ch->csd : ch->cs;
+    CcRope rk = {n * KVH, KVH, 0, kvo, D, half, 0, 2 * half}, rq = {n * QH, QH, 0, qo, 2 * D, half, 0, 2 * half};
+    CcRope ri = {n * IQ, IQ, 0, ipw, ID, half, 0, 2 * half};
+    int ok;
+    if (n <= 8 && q38cc_side_mixer()) {
+        ok = cc_side_begin() &&
+             cc_matmul(q38cc_t(ch, &l->idx_qk), ch->mixed, 0, ch->ip, 0, n) &&
+             cc_norm(ch->ip, ch->prm, ch->ip, &in) &&
+             (!half || cc_rope(ch->ip, csb, &ri)) &&
+             cc_side_switch() &&
+             cc_matmul(q38cc_t(ch, &l->q), ch->mixed, 0, ch->q, 0, n) &&
+             cc_matmul(q38cc_t(ch, &l->k), ch->mixed, 0, ch->k, 0, n) &&
+             cc_matmul(q38cc_t(ch, &l->v), ch->mixed, 0, ch->v, 0, n) &&
+             cc_norm(ch->k, ch->prm, ch->k, &kn) && cc_norm(ch->q, ch->prm, ch->q, &qn) &&
+             (!half || (cc_rope(ch->k, csb, &rk) && cc_rope(ch->q, csb, &rq))) &&
+             cc_side_end();
+    } else {
+        ok = cc_matmul(q38cc_t(ch, &l->q), ch->mixed, 0, ch->q, 0, n) && cc_matmul(q38cc_t(ch, &l->k), ch->mixed, 0, ch->k, 0, n) &&
+             cc_matmul(q38cc_t(ch, &l->v), ch->mixed, 0, ch->v, 0, n) && cc_matmul(q38cc_t(ch, &l->idx_qk), ch->mixed, 0, ch->ip, 0, n);
+        ok = ok && cc_norm(ch->k, ch->prm, ch->k, &kn) && cc_norm(ch->q, ch->prm, ch->q, &qn) && cc_norm(ch->ip, ch->prm, ch->ip, &in);
+        if (ok && half) ok = cc_rope(ch->k, csb, &rk) && cc_rope(ch->q, csb, &rq) && cc_rope(ch->ip, csb, &ri);
     }
     if (ok && q38_kv16()) {   /* K and V as every backend keeps them (float16), before anything reads them */
         CcEw r = {CC_EW_F16, n * kvo, kvo, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
@@ -1530,12 +1550,30 @@ static int q38cc_snap_tab(Q38CChain *ch, Model *m, int i, int c0, int ns, int *r
 static int q38cc_deltanet(Q38CChain *ch, Model *m, Layer *l, int i, int n, int c0, int ns) {
     Cfg *c = &m->c;
     int VH = c->dn_vheads, CD = c->dn_conv_dim, V = VH * c->dn_vdim;
-    int ok = cc_matmul(q38cc_t(ch, &l->dn_qkv), ch->mixed, 0, ch->qkv, 0, n) && cc_matmul(q38cc_t(ch, &l->dn_z), ch->mixed, 0, ch->z, 0, n) &&
-             cc_matmul(q38cc_t(ch, &l->dn_b), ch->mixed, 0, ch->ab, 0, n) &&
-             cc_matmul(q38cc_t(ch, &l->dn_a), ch->mixed, 0, ch->ab, (size_t)ch->rows * VH, n);
     int rec_off = 0, ring_off = 0;
     const int one = ns > 1 && q38cc_snap_tab(ch, m, i, c0, ns, &rec_off, &ring_off);
     int segs = ns > 1 && !one ? ns : 1;
+    if (n <= 8 && segs == 1 && q38cc_side_mixer()) {
+        int snap_row = ns && !one ? 0 : -1, slot = ns ? c0 : 0;
+        CcDnConv cp = {n, CD, c->dn_convk, 0, CD, 0, CD, snap_row, 1, (int)ch->o_conv[i], 0, one ? ring_off : 0, one ? ns : 0};
+        CcDnRec rp = {n, VH, c->dn_kheads, c->dn_vdim, c->dn_kheads * c->dn_kdim, 0, CD, 0, VH,
+                      ch->rows * VH, VH, 0, V, 0, V, snap_row,
+                      1 | (g_q38_a_direct ? 2 : 0) | (g_q38_dn_tiled ? 4 : 0), c->eps,
+                      1.f / sqrtf((float)c->dn_kdim), 0, one ? rec_off : 0, (int)ch->o_dn[i], one ? ns : 0};
+        int ok = cc_side_begin() &&
+                 cc_matmul(q38cc_t(ch, &l->dn_z), ch->mixed, 0, ch->z, 0, n) &&
+                 cc_matmul(q38cc_t(ch, &l->dn_b), ch->mixed, 0, ch->ab, 0, n) &&
+                 cc_matmul(q38cc_t(ch, &l->dn_a), ch->mixed, 0, ch->ab, (size_t)ch->rows * VH, n) &&
+                 cc_side_switch() &&
+                 cc_matmul(q38cc_t(ch, &l->dn_qkv), ch->mixed, 0, ch->qkv, 0, n) &&
+                 cc_dnconv(ch->qkv, ch->prm, ch->ring[i], ch->cv, one ? ch->snap_tab : ch->ring_snap[slot][i], &cp) &&
+                 cc_side_end() &&
+                 cc_dnrec(c->dn_kdim, ch->cv, ch->ab, ch->z, ch->rec[i], ch->prm, ch->dny, one ? ch->snap_tab : ch->rec_snap[slot][i], &rp);
+        return ok && cc_matmul(q38cc_t(ch, &l->dn_out), ch->dny, 0, ch->blk, 0, n);
+    }
+    int ok = cc_matmul(q38cc_t(ch, &l->dn_qkv), ch->mixed, 0, ch->qkv, 0, n) && cc_matmul(q38cc_t(ch, &l->dn_z), ch->mixed, 0, ch->z, 0, n) &&
+             cc_matmul(q38cc_t(ch, &l->dn_b), ch->mixed, 0, ch->ab, 0, n) &&
+             cc_matmul(q38cc_t(ch, &l->dn_a), ch->mixed, 0, ch->ab, (size_t)ch->rows * VH, n);
     for (int r = 0; r < segs && ok; r++) {
         int s0 = ns > 1 ? r : 0, len = ns > 1 && r < ns - 1 ? 1 : n - s0, snap_row = ns && !one ? 0 : -1, slot = ns ? c0 + r : 0;
         if (one) { s0 = 0; len = n; }
@@ -5057,7 +5095,7 @@ static int q38cc_step_run(Q38CChain *ch, Model *m, int n, int pb, int ns, int nl
                              ((unsigned long long)nlogits << 16) | ((unsigned long long)want_streams << 24) |
                              ((unsigned long long)greedy << 25) | ((unsigned long long)need_hbank << 26) |
                              ((unsigned long long)q38cc_side_shared() << 27) | ((unsigned long long)q38cc_fuse_hcnorm() << 28) |
-                             ((unsigned long long)q38cc_fuse_combine() << 29);
+                             ((unsigned long long)q38cc_fuse_combine() << 29) | ((unsigned long long)q38cc_side_mixer() << 31);
     unsigned long long fp = q38cc_step_fp(ch, m, tab, ns);
     Q38CcGraph *e = NULL, *old = &ch->sgr[0];
     for (int k = 0; k < Q38G_WAYS && !e; k++) {
