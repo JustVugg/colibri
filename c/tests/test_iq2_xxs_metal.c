@@ -286,10 +286,24 @@ ok &= coli_metal_add(o,v,16)==0;
 ok &= coli_metal_silu_mul(o,v,16)==0;
 ok &= coli_metal_silu_mul_clamped(o,v,16,1.f)==0;
 ok &= coli_metal_matmul(NULL,o,v,w,w,1,1,16,16,0)==0;
+ok &= coli_metal_matmul_affine(NULL,o,v,1,NULL)==0;
+ok &= coli_metal_matmul_affine_slot(NULL,0,0,0,o,v,1,NULL)==0;
 ok &= coli_metal_rtop8(1,v,w,1,16,8,8,1.f,1,1.f,idx,ww,keff)==0;
 ok &= coli_metal_train_tmul(v,v,w,w,1,0,1,16,16)==0;
+ok &= coli_metal_train_lora_fwd(NULL,NULL,v,NULL,NULL,1.f,1,16,16,4)==0;
+ok &= coli_metal_train_lora_bwd(NULL,NULL,NULL,v,NULL,NULL,NULL,NULL,1.f,1,16,16,4)==0;
 ok &= coli_metal_kv_write(v,v,v,v,w,1,0,16,16,1e-6f,1.f)==0;
+ok &= coli_metal_kv_clear(v,v,0,1,16,16)==0;
 ok &= coli_metal_kda_state(v,v,v,v,v,w,v,1,16)==0;
+ok &= coli_metal_kda_conv_silu(v,v,w,16,4)==0;
+ok &= coli_metal_kda_l2_norm(v,v,1,16,1.f)==0;
+ok &= coli_metal_kda_fused_token(v,v,v,v,v,v,w,w,w,v,v,v,v,16,4,1,16)==0;
+/* Guarded slab-dispatch entry points also fail closed at the admission gate. */
+{ const void *g[1]={w}, *u[1]={w}, *d[1]={w};
+  const float *gs[1]={w}, *us[1]={w}, *ds[1]={w};
+  int xo[1]={0}, nr[1]={1}, rwrow[1]={0}; float rwv[1]={1.f};
+  ok &= coli_metal_moe_block(1,16,16,1,0,g,u,d,gs,us,ds,v,xo,nr,rwrow,rwv,o,1)==0;
+  ok &= coli_metal_moe_block_begin(1,16,16,1,0,g,u,d,gs,us,ds,v,xo,nr,rwrow,rwv)==NULL; }
 pthread_mutex_lock(&shutdown_call.lock); ok &= !shutdown_call.done; pthread_mutex_unlock(&shutdown_call.lock);
 coli_metal_test_resume_before_commit();
 pthread_join(gt,NULL); pthread_join(st,NULL);
@@ -352,6 +366,44 @@ coli_metal_owner_release(hold);
 coli_metal_unregister(a); coli_metal_unregister(b);
 printf("  %-28s %s\n","partial registration",ok?"ok":"MISMATCH");
 free(a); free(b); return ok?0:1;
+}
+static int run_async_fault_regression(void) {
+const size_t page=16384;
+unsigned char *a=NULL;
+if (posix_memalign((void **)&a,page,page)) return 1;
+moe_fixture f; moe_fixture_init(&f,a);
+int ok=coli_metal_register_checked(a,page);
+ColiMetalMoeHandle *h=coli_metal_moe_block_begin(f.nb,f.D,f.Iinter,f.fmt,f.qgs,
+f.g,f.u,f.d,f.gs,f.us,f.ds,f.xg,f.xoff,f.nr,f.rows,f.rw);
+ok &= h!=NULL;
+if (h) {
+coli_metal_test_inject_moe_fault(1);
+ok &= coli_metal_moe_block_end(h,f.out)==0;   // fault terminal, no scatter
+coli_metal_test_inject_moe_fault(0);
+for (int i=0;i<16;i++) ok &= f.out[i]==7.f;
+}
+/* Admission released exactly once at the fault terminal: shutdown must drain. */
+coli_metal_shutdown();
+ok &= coli_metal_init();
+printf("  %-28s %s\n","async handle fault",ok?"ok":"MISMATCH");
+pthread_cond_destroy(&f.cv); pthread_mutex_destroy(&f.lock);
+free(a); return ok?0:1;
+}
+static int run_slot_lifecycle_regression(void) {
+const size_t page=16384;
+void *base=NULL;
+if (posix_memalign(&base,page,page)) return 1;
+memset(base,0,page);
+int ok=1;
+ok &= coli_metal_slot_register((char *)base+1,page)==NULL;  // unaligned refused
+ColiMetalSlotBuffer *slot=coli_metal_slot_register(base,page);
+ok &= slot!=NULL;
+if (slot) coli_metal_slot_unregister(slot);
+slot=coli_metal_slot_register(base,page);                  // re-register after unregister
+ok &= slot!=NULL;
+if (slot) coli_metal_slot_unregister(slot);
+printf("  %-28s %s\n","slot lifecycle",ok?"ok":"MISMATCH");
+free(base); return ok?0:1;
 }
 #endif
 static int run_shape(int I, int O) {
@@ -711,6 +763,8 @@ failed |= run_async_handle_regression();
 failed |= run_backend_admission_regression();
 failed |= run_owner_lifetime_regression();
 failed |= run_partial_registration_regression();
+failed |= run_async_fault_regression();
+failed |= run_slot_lifecycle_regression();
 #endif
 coli_metal_shutdown();
 return failed ? 1 : 0;

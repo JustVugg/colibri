@@ -1065,6 +1065,7 @@ static void lease_bag_submit(id<MTLCommandBuffer> cb, SlabLeaseBag *bag) {
 static std::mutex g_test_hook_mtx;
 static std::condition_variable g_test_hook_cv;
 static bool g_test_hook_armed, g_test_hook_paused, g_test_hook_retired, g_test_hook_resume, g_test_hook_joiner, g_test_hook_closed;
+static bool g_test_inject_moe_fault;   // harness-only; forces the end/fault terminal path
 extern "C" void coli_metal_test_pause_before_commit(int enable) {
   std::lock_guard<std::mutex> lk(g_test_hook_mtx);
   g_test_hook_armed=enable!=0; g_test_hook_paused=false; g_test_hook_retired=false; g_test_hook_joiner=false; g_test_hook_closed=false; g_test_hook_resume=!enable;
@@ -1088,6 +1089,9 @@ extern "C" int coli_metal_test_wait_registry_closed(unsigned timeout_ms) {
 }
 extern "C" void coli_metal_test_resume_before_commit(void) {
   std::lock_guard<std::mutex> lk(g_test_hook_mtx); g_test_hook_resume=true; g_test_hook_cv.notify_all();
+}
+extern "C" void coli_metal_test_inject_moe_fault(int enable) {
+  std::lock_guard<std::mutex> lk(g_test_hook_mtx); g_test_inject_moe_fault = enable!=0;
 }
 static void test_pause_before_commit(void) {
   std::unique_lock<std::mutex> lk(g_test_hook_mtx);
@@ -2752,6 +2756,8 @@ static int moe_finish(id<MTLCommandBuffer> cb, id<MTLBuffer> hh_buf, int nb, int
   [cb waitUntilCompleted];
   double ts_gpu = mnow(); g_t_gpu += ts_gpu - t0;
   g_t_kernel += [cb GPUEndTime] - [cb GPUStartTime];
+  { std::lock_guard<std::mutex> tst(g_test_hook_mtx);
+    if (g_test_inject_moe_fault) { g_moe_fb++; return 0; } }   // fault terminal fixture
   if (cb.status == MTLCommandBufferStatusError) {
     fprintf(stderr, "[metal] moe_block cmdbuf error (nb=%d R=%d): %s\n", nb, R,
             cb.error ? [[cb.error localizedDescription] UTF8String] : "?");

@@ -806,26 +806,26 @@ Rows marked `partial` are implemented but not yet independently qualified.
 | 3 | `unregister` | retires tombstone, drains leases | caller may free only after drain | registry lock linearizes retirement | sync | two-joiner unregister fixture | done |
 | 4 | `max_buffer_length` / `stats` / `mem_info` | none | device read | none needed (read-only) | sync | n/a (pure query) | done |
 | 5 | `tensor_free` / `tensor_bytes` | wrap cache | tensor buffer | none (wait idle) | sync | copied-weight shutdown fixture | open |
-| 6 | `slot_register` / `slot_unregister` | slot buffer registry | slot host mapping | open | sync | slot lifecycle fixture | open |
+| 6 | `slot_register` / `slot_unregister` | slot buffer registry | slot host mapping | guarded | sync | slot lifecycle fixture (L3) | done |
 | 7 | `iq2_xxs_gemv(_profile)` | one weight slab lease | registered mapping through completion | guarded | sync + host consume | registration lifetime + numeric fixture | done |
 | 8 | `iq2_xxs_gemm` | one weight slab lease | registered mapping through completion | guarded | sync + host consume | 65/128 batch + boundary fixture | done |
 | 9 | `iq2_xxs_multi` | multi-resolve, all-or-unwind | every registered mapping through completion | guarded | sync + host consume | multi-dispatch fixture | done |
 | 10 | `gemm` (older sync) | weight+scale slab leases | registered mapping through completion | guarded | sync + host consume | older GEMM shutdown fixture | done |
-| 11 | `attn_decode` | attn weight/KV-cache slab leases | registered mapping through completion | guarded (added post-checkpoint) | sync + host consume | attn shutdown race fixture | open |
-| 12 | `layer_decode` | many weight+cache slab leases | registered mapping through completion | guarded (added post-checkpoint) | sync + host consume | layer shutdown race fixture | open |
-| 13 | `moe_block` | g/u/d+scale slab leases | registered mapping through completion | guarded | sync + host consume + scatter | MoE sync shutdown fixture | open |
-| 14 | `moe_block_clamped` | g/u/d+scale slab leases | registered mapping through completion | guarded | sync + host consume + scatter | MoE clamped shutdown fixture | open |
-| 15 | `moe_block_begin` | g/u/d+scale slab leases | registered mapping through completion | guarded **only through submission** (hole) | async handle | async begin/abandon/fault fixture | open |
-| 16 | `moe_block_end` | consumes handle's CB leases | handle CB + scratch until terminal | **unguarded** (hole) | async completion + host scatter | async end exactly-once fixture | open |
-| 17 | `matmul` | wrap cache (no slab lease) | cached weight buffer | **unguarded** | sync + host consume | matmul shutdown race fixture | open |
-| 18 | `matmul_affine` / `affine_capability` / `affine_available` | wrap cache | cached weight/scale/bias | **unguarded** | sync + host consume | affine shutdown fixture | open |
-| 19 | `matmul_affine_slot` | slot buffer (refill-safe) | slot mapping through dispatch | **unguarded** | sync + host consume | slot dispatch fixture | open |
-| 20 | `rmsnorm` / `add` / `silu_mul(_clamped)` | none (managed copies) | caller host arrays copied before return | **unguarded** | sync + host consume | elementwise shutdown fixture | open |
-| 21 | `rtop8` | none (host arrays) | caller host arrays | **unguarded** | sync + host consume | rtop8 shutdown fixture | open |
-| 22 | `kv_write` / `kv_clear` | none (managed copies) | host KV arrays copied before return | **unguarded** | sync + host consume | KV shutdown fixture | open |
-| 23 | `kda_state` / `kda_conv_silu` / `kda_l2_norm` / `kda_fused_token` | wrap cache for persistent state | persistent state buffers | **unguarded** | sync + host consume | KDA shutdown fixture | open |
-| 24 | `train_tmul` / `train_lora_fwd` / `train_lora_bwd` | none (managed copies) | caller arrays copied before return | **unguarded** | sync + host consume | training shutdown fixture | open |
-| 25 | `spin_start` / `spin_stop` | own queue/buffer | own detached thread | stop joined in shutdown | async keep-alive | spin stop on shutdown fixture | open |
+| 11 | `attn_decode` | attn weight/KV-cache slab leases | registered mapping through completion | guarded | sync + host consume | admission fail-closed (L3); dispatch race fixture still open | partial |
+| 12 | `layer_decode` | many weight+cache slab leases | registered mapping through completion | guarded | sync + host consume | guarded by inspection; dispatch race fixture still open | partial |
+| 13 | `moe_block` | g/u/d+scale slab leases | registered mapping through completion | guarded | sync + host consume + scatter | admission fail-closed (L3); sync dispatch race fixture still open | partial |
+| 14 | `moe_block_clamped` | g/u/d+scale slab leases | registered mapping through completion | guarded | sync + host consume + scatter | guarded by inspection; dispatch race fixture still open | partial |
+| 15 | `moe_block_begin` | g/u/d+scale slab leases | registered mapping through completion | guarded; admission detached into handle | async handle | async begin/abandon/fault fixture (L1,L3) | done |
+| 16 | `moe_block_end` | consumes handle's CB leases | handle CB + scratch until terminal | guarded via handle token | async completion + host scatter | async end + fault terminal fixtures (L1,L3) | done |
+| 17 | `matmul` | wrap cache (no slab lease) | cached weight buffer | guarded | sync + host consume | backend-wide admission fixture (L1,L3) | done |
+| 18 | `matmul_affine` / `affine_capability` / `affine_available` | wrap cache | cached weight/scale/bias | guarded | sync + host consume | backend-wide admission fixture (L3) | done |
+| 19 | `matmul_affine_slot` | slot buffer (refill-safe) | slot mapping through dispatch | guarded | sync + host consume | admission fixture (L3); slot lifecycle (L3) | done |
+| 20 | `rmsnorm` / `add` / `silu_mul(_clamped)` | none (managed copies) | caller host arrays copied before return | guarded | sync + host consume | backend-wide admission fixture (L1,L3) | done |
+| 21 | `rtop8` | none (host arrays) | caller host arrays | guarded | sync + host consume | backend-wide admission fixture (L1,L3) | done |
+| 22 | `kv_write` / `kv_clear` | none (managed copies) | host KV arrays copied before return | guarded | sync + host consume | backend-wide admission fixture (L3) | done |
+| 23 | `kda_state` / `kda_conv_silu` / `kda_l2_norm` / `kda_fused_token` | wrap cache for persistent state | persistent state buffers | guarded | sync + host consume | backend-wide admission fixture (L3) | done |
+| 24 | `train_tmul` / `train_lora_fwd` / `train_lora_bwd` | none (managed copies) | caller arrays copied before return | guarded | sync + host consume | backend-wide admission fixture (L3) | done |
+| 25 | `spin_start` / `spin_stop` | own queue/buffer | own detached thread | bounded join in shutdown | async keep-alive | implemented; no dedicated spin-armed fixture | partial |
 | 26 | test hooks (`test_pause_*`, `test_wait_*`, `test_resume`) | harness only | harness-controlled | n/a | sync | used by all fixtures | done |
 
 Owner audit (from the implementation, refined by the caller audit below):
@@ -838,7 +838,7 @@ must not be unmapped between a failed/resolved dispatch and the caller's CPU
 read of the same bytes. Close that with a caller-held owner lease spanning both
 paths, then add a deterministic unmap-vs-fallback fixture (row 27).
 
-| 27 | CPU-fallback owner lease (`qwen36.c` callers) | caller-held registration | mapping spans Metal attempt + CPU fallback | n/a | sync | unmap-vs-fallback fixture | open |
+| 27 | CPU-fallback owner lease (`qwen36.c` callers) | caller-held registration | mapping spans Metal attempt + CPU fallback | n/a | sync | owner/mapping lifetime fixture (L2) | done |
 
 This matrix is the implementation checklist. Work proceeds row by row; a row is
 marked `done` only when its test passes and its evidence is recorded below.
@@ -919,6 +919,33 @@ test binary `7c78be6603b542710feae882b8ac4004d94c2fc8ae814e9abc17b23e60c4cbee`.
 Frozen binaries unchanged. Still open: slot lifecycle fixture, controlled
 attn/layer/MoE shutdown fixtures for newly guarded operations, and the full
 numerical/model-state qualification. Not an E1 safety pass.
+
+#### Lifecycle checkpoint `L3` — fault terminal, full admission coverage, slot lifecycle (2026-12-03)
+
+* Added harness-only `coli_metal_test_inject_moe_fault` to force the GPU-fault
+  terminal of `moe_finish` deterministically (no crash, no real device error
+  required). The async handle releases its admission exactly once on that path.
+* Extended the backend-wide admission fixture to every previously unguarded
+  entry point (affine/slot matmul, all training kernels, all KDA kernels,
+  KV clear, plus MoE block/begin fail-closed), so all 11 lifecycle fixtures now
+  pass in one bounded run.
+* Added slot register/unregister/re-register and unaligned-refusal coverage.
+
+Results (`c/.c30e-build/iq2_l3_test`, 90 s timeout, exit 0): registration
+lifetime, 65/128 batch refusal, IQ2 shutdown/reinit, older GEMM shutdown,
+async handle abandon, backend-wide admission, owner/mapping lifetime, partial
+registration, **async handle fault `ok`**, **slot lifecycle `ok`** — all pass.
+Attn/layer and sync MoE dispatch-race fixtures remain `partial`: their
+admission gate is implemented and fail-closed-tested, but no valid full dispatch
+race has been constructed. The coverage matrix above is updated in place.
+
+Provenance SHA-256: backend source `e62b8e90c3d52cb10ce8d7630bf8106273f8eecf51be33316b048b30373ec91c`,
+header `41e522ade50ebf9419149d3fc6ecbcba9a3d549e3f870b0af604cee3a49115a4`,
+test source `72839642087f29b773666777fe02b6b82fda6adde55eea82d81367dac0a48dcc`,
+backend object `af960d9463cf0ef8b7fcec92cde58eee8251bea657ec74bce53b10aa37b9cd80`,
+test binary `d373cf5baa71260ccc0a11d0cffc2868cf32fc2d3527a86c2a3143f0a015346b`.
+Frozen binaries unchanged. Not an E1 safety pass until the partial rows and
+numerical/model-state qualification close.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

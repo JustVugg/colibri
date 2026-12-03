@@ -140,6 +140,7 @@ int  coli_metal_test_wait_retired(unsigned timeout_ms);
 int  coli_metal_test_wait_retirement_joiner(unsigned timeout_ms);
 int  coli_metal_test_wait_registry_closed(unsigned timeout_ms);
 void coli_metal_test_resume_before_commit(void);
+void coli_metal_test_inject_moe_fault(int enable);  /* harness-only fault terminal */
 
 /* Returns whether a validated MLX affine descriptor and batch fit the Metal
  * shader's uint32 indexing ABI.  This predicate is portable and does not query
