@@ -145,6 +145,54 @@ static int run_copied_tensor_teardown_regression(void) {
   pthread_cond_destroy(&free_call.cv); pthread_mutex_destroy(&free_call.lock);
   gq_act_free(&act); free(weights);free(x);free(out); return ok?0:1;
 }
+typedef struct {
+  pthread_mutex_t lock;
+  pthread_cond_t cv;
+  int started,done,ok;
+  float *data;
+  size_t n;
+} stress_call;
+static void *stress_add_thread(void *opaque) {
+  stress_call *c=(stress_call *)opaque;
+  float b[256];
+  pthread_mutex_lock(&c->lock); c->started=1; pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->lock);
+  for(size_t i=0;i<c->n;i++) b[i%256]=(float)i;
+  c->ok=1;
+  for(int i=0;i<200;i++) {
+   memcpy(c->data,b,256*sizeof(float));
+   c->ok &= coli_metal_add(c->data,b,256)==1;
+  }
+  pthread_mutex_lock(&c->lock); c->done=1; pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->lock);
+  return NULL;
+}
+static int run_teardown_admission_stress(void) {
+  const size_t n=256;
+  float *a=malloc(n*sizeof(float)), *b=malloc(n*sizeof(float));
+  if(!a||!b) { free(a);free(b);return 1; }
+  for(size_t i=0;i<n;i++) { a[i]=(float)i;b[i]=1.f; }
+  stress_call c={PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER,0,0,1,a,n};
+  pthread_t add_thread;
+  if(pthread_create(&add_thread,NULL,stress_add_thread,&c)) { free(a);free(b);return 1; }
+  pthread_mutex_lock(&c.lock); while(!c.started) pthread_cond_wait(&c.cv,&c.lock); pthread_mutex_unlock(&c.lock);
+  int ok=1;
+  void *slots[4]={NULL,NULL,NULL,NULL};
+  for(int i=0;i<4;i++) {
+   void *base=NULL;
+   if(posix_memalign(&base,16384,16384)) { ok=0;continue; }
+   memset(base,0,16384);
+   slots[i]=base;
+   ColiMetalSlotBuffer *slot=coli_metal_slot_register(base,16384);
+   ok &= slot!=NULL;
+   if(slot) coli_metal_slot_unregister(slot);
+  }
+  pthread_join(add_thread,NULL);
+  pthread_mutex_lock(&c.lock); ok &= c.done&&c.ok; pthread_mutex_unlock(&c.lock);
+  for(int i=0;i<4;i++) free(slots[i]);
+  pthread_mutex_destroy(&c.lock); pthread_cond_destroy(&c.cv);
+  free(a);free(b);
+  printf("  %-28s %s\n","teardown admission stress",ok?"ok":"MISMATCH");
+  return ok?0:1;
+}
 static int run_lifetime_regression(void) {
 const int I=256,O=8; const size_t page=16384, n=page;
 uint8_t *a=NULL,*b=NULL,*pair=NULL; float *x=calloc(I,sizeof *x), *oa=calloc(O,sizeof *oa), *ob=calloc(O,sizeof *ob);
@@ -269,6 +317,60 @@ f->xoff[0]=0; f->nr[0]=1; f->rows[0]=0; f->rw[0]=1.f; f->h=NULL;
 f->started=0; f->done=0;
 pthread_mutex_init(&f->lock,NULL); pthread_cond_init(&f->cv,NULL);
 }
+typedef struct {
+  ColiMetalSlotBuffer *slot;
+  pthread_mutex_t lock;
+  pthread_cond_t cv;
+  int started,done;
+} async_teardown_call;
+static void *async_begin_for_teardown(void *opaque) {
+  moe_fixture *f=(moe_fixture *)opaque;
+  f->h=coli_metal_moe_block_begin(f->nb,f->D,f->Iinter,f->fmt,f->qgs,f->g,f->u,f->d,
+  f->gs,f->us,f->ds,f->xg,f->xoff,f->nr,f->rows,f->rw);
+  pthread_mutex_lock(&f->lock); f->done=1; pthread_cond_broadcast(&f->cv); pthread_mutex_unlock(&f->lock);
+  return NULL;
+}
+static void *async_slot_free_thread(void *opaque) {
+  async_teardown_call *c=(async_teardown_call *)opaque;
+  pthread_mutex_lock(&c->lock); c->started=1; pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->lock);
+  coli_metal_slot_unregister(c->slot);
+  pthread_mutex_lock(&c->lock); c->done=1; pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->lock);
+  return NULL;
+}
+static int run_async_teardown_transfer_regression(void) {
+  const size_t page=16384;
+  unsigned char *weights=NULL; void *slot_base=NULL;
+  if(posix_memalign((void **)&weights,page,page)||posix_memalign(&slot_base,page,page)) {
+   free(weights);free(slot_base);return 1;
+  }
+  memset(weights,0,page); memset(slot_base,0,page);
+  moe_fixture f; moe_fixture_init(&f,weights);
+  int ok=coli_metal_register_checked(weights,page);
+  ColiMetalSlotBuffer *slot=coli_metal_slot_register(slot_base,page);
+  ok &= slot!=NULL;
+  async_teardown_call sf={slot,PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER,0,0};
+  pthread_t bt,ft;
+  coli_metal_test_pause_before_commit(1);
+  ok &= !pthread_create(&bt,NULL,async_begin_for_teardown,&f);
+  ok &= coli_metal_test_wait_paused(5000);
+  ok &= !pthread_create(&ft,NULL,async_slot_free_thread,&sf);
+  pthread_mutex_lock(&sf.lock);
+  while(!sf.started) pthread_cond_wait(&sf.cv,&sf.lock);
+  ok &= !sf.done;
+  pthread_mutex_unlock(&sf.lock);
+  coli_metal_test_resume_before_commit();
+  pthread_join(bt,NULL);
+  ok &= f.h!=NULL;
+  if(f.h) coli_metal_moe_block_abandon(f.h);
+  pthread_join(ft,NULL);
+  pthread_mutex_lock(&sf.lock); ok &= sf.done; pthread_mutex_unlock(&sf.lock);
+  coli_metal_unregister(weights);
+  pthread_cond_destroy(&f.cv);pthread_mutex_destroy(&f.lock);
+  pthread_cond_destroy(&sf.cv);pthread_mutex_destroy(&sf.lock);
+  free(weights);free(slot_base);
+  printf("  %-28s %s\n","async teardown transfer",ok?"ok":"MISMATCH");
+  return ok?0:1;
+}
 static void *moe_begin_thread(void *op) {
 moe_fixture *f=(moe_fixture *)op;
 pthread_mutex_lock(&f->lock); f->started=1; pthread_cond_broadcast(&f->cv); pthread_mutex_unlock(&f->lock);
@@ -303,14 +405,15 @@ pthread_mutex_lock(&shutdown_call.lock); ok &= !shutdown_call.done; pthread_mute
 coli_metal_test_resume_before_commit();
 pthread_join(bt,NULL);
 ok &= f.h!=NULL;
-/* No terminal yet: shutdown must finish even with the result outstanding. */
+/* The transferred handle terminal is required before shutdown can drain.
+ * Abandon releases its guarded ownership; end/fault has separate coverage. */
+pthread_mutex_lock(&shutdown_call.lock); ok &= !shutdown_call.done; pthread_mutex_unlock(&shutdown_call.lock);
+if(f.h) { coli_metal_moe_block_abandon(f.h); f.h=NULL; }
+ok &= coli_metal_moe_block_end(NULL,f.out)==0; coli_metal_moe_block_abandon(NULL);
 pthread_join(st,NULL);
 ok &= shutdown_call.done;
 free(a); a=NULL;
-ok &= coli_metal_moe_block_end(NULL,f.out)==0; coli_metal_moe_block_abandon(NULL); /* null terminals safe */
 ok &= coli_metal_init();
-ok &= coli_metal_moe_block_end(f.h,f.out)==1;
-for (int i=0;i<16;i++) ok &= fabsf(f.out[i]-(7.f+1.f/(1.f+expf(-1.f))))<1e-5f;
 if (posix_memalign((void **)&a,page,page)) return 1;
 pthread_cond_destroy(&f.cv); pthread_mutex_destroy(&f.lock);
 moe_fixture_init(&f,a);
@@ -896,6 +999,22 @@ return 1;
 }
 int failed = 0;
 failed |= run_elementwise_numeric_regression();
+#ifdef C30E_LIFECYCLE_ONLY
+failed |= run_copied_tensor_teardown_regression();
+failed |= run_teardown_admission_stress();
+failed |= run_async_teardown_transfer_regression();
+failed |= run_lifetime_regression();
+failed |= run_shutdown_regression();
+failed |= run_old_gemm_shutdown_regression();
+failed |= run_async_handle_regression();
+failed |= run_backend_admission_regression();
+failed |= run_owner_lifetime_regression();
+failed |= run_partial_registration_regression();
+failed |= run_async_fault_regression();
+failed |= run_slot_lifecycle_regression();
+failed |= run_moe_shutdown_regression();
+failed |= run_spin_shutdown_regression();
+#else
 #ifndef C30E_NUMERIC_ONLY
 failed |= run_copied_tensor_teardown_regression();
 failed |= run_lifetime_regression();
@@ -929,6 +1048,7 @@ failed |= run_async_fault_regression();
 failed |= run_slot_lifecycle_regression();
 failed |= run_moe_shutdown_regression();
 failed |= run_spin_shutdown_regression();
+#endif
 #endif
 coli_metal_shutdown();
 return failed ? 1 : 0;

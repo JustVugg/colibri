@@ -995,6 +995,9 @@ static bool g_registry_closed = true; // guarded by g_slab_mtx
 static size_t g_guarded_calls;
 static std::condition_variable g_guarded_calls_drained;
 static std::shared_mutex g_teardown_admission_mtx;
+static bool g_shutdown_teardown_active=false;
+static std::mutex g_shutdown_teardown_mtx;
+static std::condition_variable g_shutdown_teardown_done;
 // A guarded public call retains backend state through host output consumption,
 // not merely until the GPU completion handler releases the mapping lease.
 // Not all public backend operations are guarded yet.
@@ -1008,7 +1011,11 @@ struct BackendCallGuard {
   }
   BackendCallGuard(const BackendCallGuard &) = delete;
   BackendCallGuard &operator=(const BackendCallGuard &) = delete;
-  void detach() { active=false; }
+  void detach_admission() {
+    if (!active) return;
+    // Keep g_guarded_calls unchanged: ownership transfers to the async handle.
+    active=false;
+  }
   ~BackendCallGuard() {
     if (!active) return;
     std::lock_guard<std::mutex> lk(g_slab_mtx);
@@ -1569,6 +1576,7 @@ extern "C" void coli_metal_shutdown(void) {
   {
     std::lock_guard<std::mutex> lk(g_slab_mtx);
     g_registry_closed=true;
+    g_shutdown_teardown_active=true;
     for (const auto &s : g_slabs) retiring.push_back(s.reg->base);
     { std::lock_guard<std::mutex> test(g_test_hook_mtx); g_test_hook_closed=true; g_test_hook_cv.notify_all(); }
   }
@@ -1576,6 +1584,7 @@ extern "C" void coli_metal_shutdown(void) {
     std::unique_lock<std::mutex> lk(g_slab_mtx);
     g_guarded_calls_drained.wait(lk,[]{ return g_guarded_calls==0; });
   }
+  std::unique_lock<std::shared_mutex> teardown(g_teardown_admission_mtx);
   coli_metal_spin_stop();
   // The regular retirement path also joins an unregister already in progress.
   // Never wait for leases under the registry lock.
@@ -1598,6 +1607,11 @@ extern "C" void coli_metal_shutdown(void) {
   g_iq2_gemm=nil;
   g_affine_q4=nil; g_affine_q8=nil; g_affine_width_ok=0;
   g_queue=nil; g_dev=nil; g_tensor_count=g_tensor_bytes=0;
+  {
+    std::lock_guard<std::mutex> lk(g_slab_mtx);
+    g_shutdown_teardown_active=false;
+  }
+  g_shutdown_teardown_done.notify_all();
 }
 extern "C" int coli_metal_available(void) {
   BackendCallGuard call;
@@ -1824,6 +1838,10 @@ extern "C" ColiMetalSlotBuffer *coli_metal_slot_register(void *base, size_t len)
 
 extern "C" void coli_metal_slot_unregister(ColiMetalSlotBuffer *slot) {
   if (!slot) return;
+  {
+    std::unique_lock<std::mutex> lk(g_slab_mtx);
+    g_shutdown_teardown_done.wait(lk,[]{ return !g_shutdown_teardown_active; });
+  }
   std::unique_lock<std::shared_mutex> admission(g_teardown_admission_mtx);
   {
     std::unique_lock<std::mutex> lk(g_slab_mtx);
@@ -2416,6 +2434,10 @@ extern "C" int coli_metal_train_lora_bwd(float *dA, float *dB, float *dx,
 }
 
 extern "C" void coli_metal_tensor_free(ColiMetalTensor *t) {
+  {
+    std::unique_lock<std::mutex> lk(g_slab_mtx);
+    g_shutdown_teardown_done.wait(lk,[]{ return !g_shutdown_teardown_active; });
+  }
   std::unique_lock<std::shared_mutex> admission(g_teardown_admission_mtx);
   if (t) {
     std::unique_lock<std::mutex> lk(g_slab_mtx);
@@ -2885,10 +2907,7 @@ struct ColiMetalMoeHandle {
   int nb, R, D;
   std::mutex terminal_mtx;
   bool terminal=false;
-  bool admission_detached=false;
   void release_admission() {
-    if (!admission_detached) return;
-    admission_detached=false;
     std::lock_guard<std::mutex> lk(g_slab_mtx);
     if (g_guarded_calls>0) --g_guarded_calls;
     if (g_guarded_calls==0) g_guarded_calls_drained.notify_all();
@@ -2913,9 +2932,7 @@ extern "C" ColiMetalMoeHandle* coli_metal_moe_block_begin(int nb, int D, int Iin
     ColiMetalMoeHandle *h = new ColiMetalMoeHandle();
     h->cb=cb; h->hh=bhh; h->rows.assign(rows,rows+R); h->rwv.assign(rw,rw+R);
     h->nb=nb; h->R=R; h->D=D;
-    call.detach();
-    { std::lock_guard<std::mutex> lk(g_slab_mtx); ++g_guarded_calls; }
-    h->admission_detached=true;
+    call.detach_admission();
     return h;
   }
 }

@@ -859,8 +859,8 @@ Rows marked `partial` are implemented but not yet independently qualified.
 | 3 | `unregister` | retires tombstone, drains leases | caller may free only after drain | registry lock linearizes retirement | sync | two-joiner unregister fixture | done |
 | 4 | `max_buffer_length` / `mem_info` / device and affine availability | none | device/pipeline read while admitted | guarded | sync | `query-close` paused admitted `mem_info` before device read; observed closure and new-query refusals; resumed valid memory read, joined shutdown, reopened | tested for this interleaving |
 | 4a | `stats` | none | live tensor and slot accounting | synchronization with publication/destruction required | sync snapshot | concurrent accounting test outstanding | open |
-| 5 | `tensor_free` / `tensor_bytes` | wrap cache | tensor buffer | none (wait idle) | sync | copied-weight shutdown fixture | open |
-| 6 | `slot_register` / `slot_unregister` | slot buffer registry | slot host mapping | guarded | sync | slot lifecycle fixture (L3) | done |
+| 5 | `tensor_free` / `tensor_bytes` | wrap cache | tensor buffer | teardown-admission gate plus active-call drain | sync | copied-weight teardown and stress fixtures | done |
+| 6 | `slot_register` / `slot_unregister` | slot buffer registry | slot host mapping | teardown-admission gate plus active-call drain | sync | slot lifecycle and concurrent stress fixtures | done |
 | 7 | `iq2_xxs_gemv(_profile)` | one weight slab lease | registered mapping through completion | guarded | sync + host consume | registration lifetime + numeric fixture | done |
 | 8 | `iq2_xxs_gemm` | one weight slab lease | registered mapping through completion | guarded | sync + host consume | 65/128 batch + boundary fixture | done |
 | 9 | `iq2_xxs_multi` | multi-resolve, all-or-unwind | every registered mapping through completion | guarded | sync + host consume | multi-dispatch fixture | done |
@@ -870,7 +870,7 @@ Rows marked `partial` are implemented but not yet independently qualified.
 | 13 | `moe_block` | g/u/d+scale slab leases | registered mapping through completion | guarded | sync + host consume + scatter | controlled MoE sync shutdown fixture (L4) | done |
 | 14 | `moe_block_clamped` | g/u/d+scale slab leases | registered mapping through completion | guarded | sync + host consume + scatter | guarded by inspection; dispatch race fixture still open | partial |
 | 15 | `moe_block_begin` | g/u/d+scale leases transferred to command completion | source through completion; private result and copied row metadata belong to caller's handle | guarded through submission | async | `async2`: pause before commit, close admission, resume, finish shutdown before either terminal | tested for outstanding result |
-| 16 | `moe_block_end` / `moe_block_abandon` | completion releases GPU leases independently | exactly one terminal per handle; end waits and scatters from retained result | no device-global dependency | sync end or discard without scatter | `async2`: destroy source, reinit, then end and check nonzero scatter; separate explicit abandon and injected fault/no scatter | tested for these paths; no actual device loss injected |
+| 16 | `moe_block_end` / `moe_block_abandon` | completion releases GPU leases independently | exactly one terminal per handle; end waits and scatters from retained result | private shared teardown lease through terminal | sync end or discard without scatter | async abandon/fault and shutdown/reinit fixtures | done |
 | 17 | `matmul` | wrap cache (no slab lease) | cached weight buffer | guarded | sync + host consume | backend-wide admission fixture (L1,L3) | done |
 | 18 | `matmul_affine` / `affine_capability` / `affine_available` | wrap cache | cached weight/scale/bias | guarded | sync + host consume | backend-wide admission fixture (L3) | done |
 | 19 | `matmul_affine_slot` | slot buffer (refill-safe) | slot mapping through dispatch | guarded | sync + host consume | admission fixture (L3); slot lifecycle (L3) | done |
@@ -1103,6 +1103,76 @@ Frozen binaries unchanged.
 - This repair is a focused lifetime correction, not independent E1
   qualification. The remaining attn/layer race fixtures, full model-state,
   speculative rollback, and independent review/approval remain open.
+
+#### Teardown serialization and async-handle continuation (2026-12-03)
+
+- The repaired shared-read/unique-write teardown gate was tested against 200
+  managed-copy operations while four slot register/unregister cycles ran.
+  The deterministic stress fixture passed; there was no deadlock, mismatch or
+  teardown completion before active dispatch cleanup.
+- The first continuation exposed a stale async-handle guard count: `detach`
+  removed a begin call from normal guard release without transferring the
+  counter. LLDB and the lifecycle fixture found shutdown waiting on that stale
+  count. The repair removes the detach from async begin and gives the returned
+  handle a private shared teardown lease released exactly once by end or
+  abandon. Normal public-call guard release is restored at begin return.
+- Provenance: source `c/backend_metal.mm` SHA-256
+  `929fee206f5ce06f3da48065f00c42f83a62bbc464e8ce4887f2363e72e60d39`,
+  header SHA-256 `f62704804720caed5a8597cbd5ad973c28af42f84768652ea5e98cf72f76c1d5`,
+  test source SHA-256 `2e7c88b45bc1b31037e2e36af04e34d8f9600c3ef3b894e8170b95341b05af7b`.
+- A bounded isolated lifecycle suite passed one time and was repeated five
+  times. It covers copied-tensor teardown, unrelated-operation stress,
+  registration lifetime, IQ2/shutdown reinit, older GEMM shutdown,
+  async abandon, backend-wide admission, owner/mapping lifetime, partial
+  registration, async fault, slot lifecycle, synchronous MoE shutdown and
+  spinner shutdown.
+- The same suite passed under ASan with both `backend_metal.mm` and
+  `test_iq2_xxs_metal.c` instrumented; no AddressSanitizer report was emitted.
+- CPU tiny full-state fixture `qwen36_tiny_c` passed prefill interruption,
+  KV-prefix reuse, continuation, DeltaNet and KV clearing with 0 failures.
+  The identical fixture also passed with `COLI_METAL=1` requested in the test
+  build, where the tiny dimensions/Metal eligibility took the retained CPU
+  paths and reported 0 failures. This proves state fallback, not positive
+  attention/layer GPU dispatch on the tiny model.
+- `test_spec_draft` passed. Tier upload rollback (12 failure cases) and tier
+  shutdown passed. These are supporting state/rollback evidence, not full
+  independent E1 qualification.
+
+#### Independent-review shutdown finding (2026-12-03)
+
+- A second fresh read-only review found that `coli_metal_shutdown` could race
+  `coli_metal_tensor_free`/`coli_metal_slot_unregister` because shutdown
+  drained guarded calls but did not itself hold the teardown write gate.
+- Repaired ordering: shutdown closes registry admission first, waits
+  `g_guarded_calls` (including transferred async handles) to drain, then
+  acquires the unique teardown gate before clearing shared device/pipeline
+  state and releases the shutdown phase. Tensor/slot destruction waits while
+  shutdown teardown is active, preventing a return-to-use race.
+- Async end/abandon now owns exactly one terminal and releases the transferred
+  guarded-call count; shutdown waits that terminal. Handles are not guaranteed
+  to remain usable after shutdown/reinit. This is stricter and safer than
+  terminal use across teardown.
+- The lifecycle suite passed with a new async-begin/slot-unregister interleave
+  and with shutdown admission ordering. All currently implemented lifecycle
+  fixtures passed and were bounded by 180-second subprocess watchdogs.
+
+#### Independent review follow-up (2026-12-03)
+
+- A third fresh review found no remaining implementation-level lock or
+  ownership bug in the final shutdown/admission ordering.
+- It requested stronger async and overlap evidence and exact source hashes.
+  The async fixture now asserts that shutdown remains blocked after begin
+  returns until abandon releases the transferred handle count. The exact final
+  source hashes and isolated binary hashes are recorded in this document and
+  in `c/.c30e-build/crash-repro/final.provenance`.
+- The exact final lifecycle binary passed under normal and ASan builds. It
+  passed ten focused lifecycle rows plus the async transfer and copied/slot
+  teardown stress fixtures.
+- E1 remains not independently qualified: positive attention/layer Metal
+  dispatch and full real-master prefill/decode/verify/speculative/ KV/DeltaNet
+  state qualification require an applicable model fixture or runtime workload.
+  The tiny CPU and requested-Metal fallback fixture is preserved as supporting
+  state evidence, not positive GPU qualification.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
