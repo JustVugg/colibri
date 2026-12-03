@@ -88,6 +88,9 @@ int coli_st_streaming_direct_available_rep(const ColiSafetensorsIndex *index,
 int coli_st_expert_route(int layer, int eid);
 int coli_st_mirror_active(void);
 int coli_st_mirror_nrep(void);
+int coli_st_mirror_share(int rep);
+size_t coli_v4_stripe_head_bytes(size_t direct_length, int share_rep,
+                                 int share_other);
 
 /* Rep-aware reads: route to the replica fd (falling back to the primary when
  * the shard is absent there or on read error) and account bytes per drive. */
@@ -192,6 +195,16 @@ int coli_v4_route_bf16(float *weights, int *indices, const float *hidden,
                        const uint16_t *gate, const float *bias,
                        const int *forced_indices, int experts, int dimension,
                        int topk, float route_scale);
+int coli_v4_route_bf16_scalar(float *weights, int *indices, const float *hidden,
+                              const uint16_t *gate, const float *bias,
+                              const int *forced_indices, int experts, int dimension,
+                              int topk, float route_scale);
+int coli_v4_route_bf16_logits(float *weights, int *indices, const float *hidden,
+                              const uint16_t *gate, const float *bias,
+                              const int *forced_indices, int experts, int dimension,
+                              int topk, float route_scale, const float *logits);
+void coli_v4_route_bf16_rows(float *logits, const uint16_t *gate, const float *hidden,
+                             const int *rows, int count, int dimension);
 /* Re-read V4_ROUTE_FORCED_ONLY (the router reads it once; tests change it). */
 int coli_v4_route_forced_only_reload(void);
 
@@ -739,6 +752,10 @@ int coli_deepseek_v4_expert_store_open(
  * with fewer slots each layer's most used ones in the history (#2109). Counts no
  * use; runs once per store. Returns the experts it could not read. */
 int coli_v4_expert_store_prewarm(ColiExpertStore *store);
+/* Opt-in (COLI_V4_TIER_PREWARM=1): fill VRAM mirrors globally by usage history
+ * before READY, dropping temporary RAM copies once mirrored, then fill RAM with
+ * the remaining ranked experts. Clean no-op when disabled or without history. */
+int coli_v4_expert_store_prewarm_tiers(ColiExpertStore *store);
 
 /* Plain SSD implementation underneath the optional hot-row/autopin wrapper.
  * Segment adapters use it so opening a layer range never warms experts from
@@ -803,6 +820,12 @@ void coli_v4_expert_store_note_vram(ColiExpertStore *store, int layer,
 extern void (*coli_v4_expert_store_vram_held)(ColiExpertStore *store, int layer,
                                               unsigned char *held, int experts);
 
+/* Count a routing the device served (pin ranking, HITS and EMAP heat, the
+ * .coli_usage history) without touching RAM cache hit/miss counters, and query
+ * an expert's persistent routing frequency for VRAM priority (V4_GPU_HOT_CACHE). */
+void coli_v4_expert_store_note_routed(ColiExpertStore *store, ColiExpertKey key);
+uint64_t coli_v4_expert_store_frequency(ColiExpertStore *store, ColiExpertKey key);
+
 /* Bytes a slab holds past its record. A direct read lands a 4 KiB-aligned
  * window of the file in the slab, and the record's weights stay where that
  * window put them (V4_SLAB_SHIFT): the scale run rounded up to a page, the
@@ -831,13 +854,10 @@ typedef struct {
 extern const ColiV4VkTier *coli_v4_vk_tier;
 
 /* The hot store's side of the tier (no-ops on another ExpertStore backend):
- * count a routing the device served (pin ranking, HITS and EMAP heat, the
- * .coli_usage history), its history as [layers][experts] counts, whether an
- * expert sits in the RAM cache now, and one expert read from disk into `buffer`
- * (record_bytes + 8192 bytes, 4096-aligned), outside the cache and its books,
- * row-major. device_tier, when set, marks an expert the device holds as tier 2
- * in EMAP. */
-void coli_v4_expert_store_note_routed(ColiExpertStore *store, ColiExpertKey key);
+ * its history as [layers][experts] counts, whether an expert sits in the RAM
+ * cache now, and one expert read from disk into `buffer` (record_bytes + 8192
+ * bytes, 4096-aligned), outside the cache and its books, row-major.
+ * device_tier, when set, marks an expert the device holds as tier 2 in EMAP. */
 uint32_t *const *coli_v4_expert_store_history(ColiExpertStore *store);
 int coli_v4_expert_store_in_ram(ColiExpertStore *store, ColiExpertKey key);
 uint64_t coli_v4_expert_store_record_bytes(ColiExpertStore *store);
@@ -852,6 +872,23 @@ int coli_v4_expert_store_read_private(ColiExpertStore *store, ColiExpertKey key,
 extern int (*coli_v4_expert_store_device_tier)(int layer, int expert);
 
 #endif /* COLI_VULKAN || COLI_CUDA */
+/* Resident dense layers table exposed by LAYER_RESIDENT so the block unit
+ * can run the next layer's router early (V4_NEXT_PREFETCH). */
+extern const ColiDeepSeekV4LayerWeights *g_v4_next_layers;
+extern const unsigned char *g_v4_next_ready;
+extern int g_v4_next_nlayers;
+/* Next-layer prefetcher hooks into the hot expert store:
+ *   lookup_set_prefetch  marks the calling thread's lookup as a prefetch
+ *                        (honoured by V4_PREFETCH_NO_CREDIT);
+ *   resident             1 if key sits in RAM cache, 0 if not, -1 on error;
+ *   record_bytes         bytes per expert record in the store (0 if unknown). */
+void coli_v4_expert_lookup_set_prefetch(int on);
+int coli_v4_expert_store_resident(ColiExpertStore *store, ColiExpertKey key);
+uint64_t coli_v4_expert_store_record_bytes(ColiExpertStore *store);
+/* V4_NEXT_PREFETCH_TOKSTART (block unit): a decode forward on `token` starts;
+ * queue the leading hash-routed layers' exact tid2eid experts early. */
+void coli_v4_np_token_start(ColiExpertStore *store, const ColiDeepSeekV4Config *config,
+                            int token);
 /* The compressor's and the indexer's views (the Vulkan dense chain, the
  * CUDA fused layer's state mirror). */
 typedef struct { float *kv, *score; int rows, projection, ratio, head_dim, rotate_fp4; } ColiV4CompressorView;
@@ -1154,6 +1191,8 @@ int coli_v4_gpu_moe_batch_union(float *outputs,
                                 ColiExpertStore *store,
                                 const float *inputs, const int *tokens,
                                 int batch);
+void coli_v4_gpu_moe_batch_routes_out(int *ids, float *weights, int *filled);
+void coli_v4_dump2_sync(void);
 /* Resident experts: 0 = done (or a budget fallback under auto), -1 = a hard
  * failure the engine must reject. */
 int coli_v4_gpu_experts_init(ColiV4Engine *engine, char *error, size_t error_size);
@@ -1214,6 +1253,39 @@ int coli_v4_gpu_mhc_post_batch(
     const ColiDeepSeekV4LayerWeights *weights, float *outputs_hc,
     const float *branch, const float *residual_hc, const float *posts,
     const float *combs, int hc, int hidden, int batch);
+/* V4_MHC_CHAIN=1 (opt-in, default off; needs V4_DECODE_GPU_MHC=1 and
+ * COLI_CUDA_ATTN_BATCH=1): inside target_token's layer loop (the scope) the
+ * decode token's four hc streams stay on the device between mHC calls. A post
+ * leaves its output in a device mirror without downloading it (the host buffer
+ * is then STALE) and the next pre reads it there instead of re-uploading;
+ * each pre downloads only x and post/comb, into pinned buffers, with one sync.
+ * Same kernels, same inputs: bit-identical to the V4_DECODE_GPU_MHC path.
+ * Host readers of a stale buffer call materialize first; any CPU fallback
+ * calls flush. V4_MHC_CHAIN_VERIFY=1 (implies the chain) also runs the old
+ * path on shadow mirrors and byte-compares streams, x, post and comb.
+ * begin opens the scope on the calling thread (1 = chained, 0 = off); end
+ * downloads what is still stale and closes it (0, or -1 when a download
+ * failed). active: the scope is open on this thread. */
+int coli_v4_gpu_mhc_chain_begin(void);
+int coli_v4_gpu_mhc_chain_end(void);
+int coli_v4_gpu_mhc_chain_active(void);
+/* host: a buffer whose bytes may live only on the device; downloads them when
+ * they do (the device copy stays valid). 0 ok/nothing to do, -1 failure. */
+int coli_v4_gpu_mhc_chain_materialize(const float *host);
+/* Downloads whatever is stale and forgets every device residency: the host
+ * buffers are authoritative again (CPU fallbacks). 0 ok, -1 failure. */
+int coli_v4_gpu_mhc_chain_flush(void);
+/* site 0 = attn (hc_attn_*, attn_norm), 1 = ffn (hc_ffn_*, ffn_norm); batch 1.
+ * Same contract as coli_v4_gpu_mhc_pre_norm_batch / _post_batch (non-zero =
+ * refused, the caller flushes and runs the CPU step), except that the post
+ * leaves outputs_hc stale. */
+int coli_v4_gpu_mhc_chain_pre(
+    const ColiDeepSeekV4LayerWeights *weights, int site, float *posts,
+    float *combs, float *normalized, const float *inputs_hc, int hc, int hidden);
+int coli_v4_gpu_mhc_chain_post(
+    const ColiDeepSeekV4LayerWeights *weights, int site, float *outputs_hc,
+    const float *branch, const float *residual_hc, const float *posts,
+    const float *combs, int hc, int hidden);
 /* MoE router offload: mirrors the bf16 route contract of coli_v4_route_bf16.
  * Uses the resident layer's uploaded f32 gate/bias mirrors through
  * dsv4_cuda_route (which hardcodes 256 experts / top-k 6); any shape or
@@ -1228,6 +1300,14 @@ int coli_v4_gpu_route(float *route_weights, int *indices, const float *input,
  * fp4 path. Only block_rows==1 views are mirrored; rows16-packed slots are
  * skipped. */
 int coli_v4_gpu_expert_attach(ColiExpertStore *store, ColiExpertView *view);
+/* Grow-only prewarm upload: mirrors `view` into VRAM without recycling existing
+ * residents; returns 0 on success or non-zero when capacity/reserve is reached. */
+int coli_v4_gpu_expert_warm(ColiExpertStore *store, ColiExpertView *view);
+/* Populates caller-zeroed bitmap `bits` (bit layer*cols + expert) for every
+ * expert currently mirrored in VRAM (primary caches and peer pool) without
+ * touching LRU stamps. `bits` may be NULL to query the count only. */
+int coli_v4_gpu_mirror_bitmap(ColiExpertStore *store, uint8_t *bits, int rows,
+                              int cols);
 /* lookup-only twin: reports residency, never uploads (hybrid q* split) */
 int coli_v4_gpu_expert_peek(ColiExpertStore *store, ColiExpertView *view);
 /* 1 while a peer mirror pool (DSV4_CUDA_PEER_DEVICE) is in use, 0 without
@@ -1444,6 +1524,10 @@ uint64_t coli_v4_test_direct_fallbacks(void);
 /* Point missing O_DIRECT twins at a dup of the buffered fd so tests can
  * exercise the direct-window path on filesystems that refuse O_DIRECT. */
 int coli_v4_test_force_streaming_direct(ColiExpertStore *store);
+int coli_v4_test_read_direct_window(ColiSafetensorsIndex *index, int shard,
+                                    int rep, unsigned char *slab,
+                                    uint64_t offset, size_t length,
+                                    size_t destination_offset, size_t *shift);
 
 ColiV4Session *coli_v4_test_session_bare_create(ColiV4Engine *engine);
 void coli_v4_test_session_bare_destroy(ColiV4Session *session);

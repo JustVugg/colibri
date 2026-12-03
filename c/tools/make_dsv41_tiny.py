@@ -17,6 +17,10 @@ token for token, and that the reference is the vendor's math transcribed with it
 lines quoted where they could drift.
 
     python3 tools/make_dsv41_tiny.py --out dsv41_tiny --emit-ref dsv41_tiny/ref.json
+
+`--emit-ref-vendor dsv41_tiny/ref_vendor.json` writes the same reference with the
+vendor's activation quantization applied (dsv41_ref, numerics="vendor") and, beside
+`--emit-ref`, prints how far the two references are apart.
 """
 from __future__ import annotations
 
@@ -197,7 +201,8 @@ def write_tokenizer(out: Path, cfg: dict) -> None:
                                         encoding="utf-8")
 
 
-def build(out: Path, cfg: dict, ref_path: Path | None, max_new: int, prompt_len: int):
+def build(out: Path, cfg: dict, ref_path: Path | None, max_new: int, prompt_len: int,
+          vendor_ref_path: Path | None = None):
     torch.manual_seed(SEED)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -227,14 +232,14 @@ def build(out: Path, cfg: dict, ref_path: Path | None, max_new: int, prompt_len:
         w = torch.randn(rows, cols) * scale
         q, s = R.fp8_quant_blocked(w, 32)
         tensors[name] = q
-        tensors[name.replace(".weight", ".scale")] = s
+        tensors[name.replace(".weight", ".scale")] = s.view(torch.float8_e8m0fnu)
         dequant[name] = R.fp8_dequant_blocked(q, s, 32)
 
     def fp4(name: str, rows: int, cols: int, scale: float = 0.05):
         w = torch.randn(rows, cols) * scale
         packed, s = R.fp4_quant_rowgroups(w, 32)
         tensors[name] = packed.view(torch.int8)
-        tensors[name.replace(".weight", ".scale")] = s
+        tensors[name.replace(".weight", ".scale")] = s.view(torch.float8_e8m0fnu)
         dequant[name] = R.fp4_dequant_rowgroups(packed, s, cols, 32)
 
     dim, hc = cfg["dim"], cfg["hc_mult"]
@@ -305,12 +310,14 @@ def build(out: Path, cfg: dict, ref_path: Path | None, max_new: int, prompt_len:
             table = torch.randn(rows, cfg["engram_head_dim"]) * 0.05
             q, sc = R.fp8_quant_rowgroups(table, 32)
             tensors[p + "engram.embed.weight"] = q
-            tensors[p + "engram.embed.scale"] = sc
+            tensors[p + "engram.embed.scale"] = sc.view(torch.float8_e8m0fnu)
             dequant[p + "engram.embed.weight"] = R.fp8_dequant_rowgroups(q, sc, 32)
             n_hash_cols = (cfg["engram_max_ngram_size"] - 1) * cfg["engram_n_heads"]
             fp8(p + "engram.wkv.weight", dim * (hc + 1), n_hash_cols * cfg["engram_head_dim"])
-            f32(p + "engram.q_weight", torch.ones(hc, dim) + torch.randn(hc, dim) * 0.05)
-            f32(p + "engram.k_weight", torch.ones(hc, dim) + torch.randn(hc, dim) * 0.05)
+            # bf16 as released (`engram.q_weight BF16 [4, 5120]`); the oracle reads the rounded values
+            for which in ("q_weight", "k_weight"):
+                tensors[p + "engram." + which] = (torch.ones(hc, dim) + torch.randn(hc, dim) * 0.05).to(torch.bfloat16)
+                dequant[p + "engram." + which] = tensors[p + "engram." + which].to(torch.float32)
 
     # --- DSpark stages (mtp.*) ------------------------------------------------
     # Same block as the backbone -- hyper-connections, window attention, a routed MoE --
@@ -466,8 +473,63 @@ def build(out: Path, cfg: dict, ref_path: Path | None, max_new: int, prompt_len:
         "token_map": token_map,
     }))
 
-    if ref_path is None:
+    refs = [(path, numerics) for path, numerics in ((ref_path, "fp32"), (vendor_ref_path, "vendor"))
+            if path is not None]
+    if not refs:
         return
+    generator = torch.Generator().manual_seed(SEED + 1)
+    prompt = torch.randint(0, cfg["vocab_size"], (prompt_len,), generator=generator).tolist()
+    # the vision tower gets its own reference: a fixed patch grid in, the aligner's
+    # rows out. The engine is held to these, so a ViT that drifts fails here rather
+    # than as an image that describes itself slightly wrong.
+    vision_generator = torch.Generator().manual_seed(SEED + 2)
+    n_h, n_w = 4, 5
+    patches = torch.randn(n_h * n_w, 3 * cfg["vision_patch_size"] ** 2,
+                          generator=vision_generator) * 0.5
+    aligned = R.RefVision(cfg, dequant).forward(patches, n_h, n_w)
+    runs = {}
+    for path, numerics in refs:
+        out_ids, spec, steps = reference(cfg, dequant, token_map, layout, prompt, max_new, numerics)
+        runs[numerics] = (out_ids, spec, steps)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "model": "dsv41_tiny", "seed": SEED,
+            "prompt_ids": prompt, "output_ids": out_ids,
+            "full_ids": prompt + out_ids,
+            "spec": spec,
+            "vision": {
+                "grid_h": n_h, "grid_w": n_w,
+                "patches": [round(float(v), 6) for v in patches.reshape(-1)],
+                "aligned_rows": aligned.shape[0],
+                "aligned": [round(float(v), 5) for v in aligned.reshape(-1)],
+            },
+        }, indent=2))
+        print(f"ref -> {path}")
+        print(f"  prompt {prompt[:8]}...  output {out_ids}")
+        print(f"  dspark drafts {spec['drafts'][0]} ...")
+    if len(runs) == 2:
+        compare(runs["fp32"], runs["vendor"])
+
+
+def compare(fp32, vendor) -> None:
+    """How far vendor numerics move the reference. Logits are compared only while both
+    runs have been fed the same tokens: the prefill and every step up to and including
+    the first one whose greedy pick differs."""
+    (ids_a, spec_a, steps_a), (ids_b, spec_b, steps_b) = fp32, vendor
+    same = next((i for i, (a, b) in enumerate(zip(ids_a, ids_b)) if a != b), len(ids_a))
+    pairs = list(zip(steps_a, steps_b))[: same + 1]
+    diff = max(float((a - b).abs().max()) for a, b in pairs)
+    scale = max(float(a.abs().max()) for a, _ in pairs)
+    where = "identical" if same == len(ids_a) else f"diverge at output {same}"
+    drafts = sum(a == b for a, b in zip(spec_a["drafts"], spec_b["drafts"]))
+    print(f"fp32 vs vendor: greedy ids {where}; max |logit diff| {diff:.4g} "
+          f"(max |logit| {scale:.4g}) over {len(pairs)} steps; dspark drafts equal "
+          f"{drafts}/{len(spec_a['drafts'])}")
+
+
+def reference(cfg, dequant, token_map, layout, prompt, max_new, numerics):
+    """Greedy decode of `prompt` through dsv41_ref, DSpark riding along. Returns the
+    output ids, the DSpark record, and the logits of every step (the prefill's first)."""
     ngram = R.NgramHash(
         token_map=torch.tensor(token_map),
         primes=torch.tensor(layout["primes"]),
@@ -477,11 +539,10 @@ def build(out: Path, cfg: dict, ref_path: Path | None, max_new: int, prompt_len:
         max_ngram_size=cfg["engram_max_ngram_size"],
         n_heads=cfg["engram_n_heads"],
     )
-    model = R.RefModel(cfg, dequant, ngram)
-    generator = torch.Generator().manual_seed(SEED + 1)
-    prompt = torch.randint(0, cfg["vocab_size"], (prompt_len,), generator=generator).tolist()
+    model = R.RefModel(cfg, dequant, ngram, numerics=numerics)
     compressed = [token_map[i] for i in prompt]
     logits = model.forward(prompt, compressed)
+    steps = [logits]
     ids, out_ids = list(prompt), []
     # DSpark rides along: the draft head reads what the main forward just produced, so
     # every step records the block it would have proposed. The engine has to reproduce
@@ -497,46 +558,26 @@ def build(out: Path, cfg: dict, ref_path: Path | None, max_new: int, prompt_len:
         ids.append(nxt)
         start_pos = len(ids) - 1
         logits = model.forward([nxt], [token_map[nxt]])
+        steps.append(logits)
         nxt = int(logits.argmax())
         draft, confidence = model.spec_forward(nxt, model.main_hidden, start_pos)
         spec["start_pos"].append(start_pos)
         spec["drafts"].append(draft)
         spec["confidence"].append([round(float(v), 5) for v in confidence])
-    # the vision tower gets its own reference: a fixed patch grid in, the aligner's
-    # rows out. The engine is held to these, so a ViT that drifts fails here rather
-    # than as an image that describes itself slightly wrong.
-    vision_generator = torch.Generator().manual_seed(SEED + 2)
-    n_h, n_w = 4, 5
-    patches = torch.randn(n_h * n_w, 3 * cfg["vision_patch_size"] ** 2,
-                          generator=vision_generator) * 0.5
-    aligned = R.RefVision(cfg, dequant).forward(patches, n_h, n_w)
-    ref_path.parent.mkdir(parents=True, exist_ok=True)
-    ref_path.write_text(json.dumps({
-        "model": "dsv41_tiny", "seed": SEED,
-        "prompt_ids": prompt, "output_ids": out_ids,
-        "full_ids": prompt + out_ids,
-        "spec": spec,
-        "vision": {
-            "grid_h": n_h, "grid_w": n_w,
-            "patches": [round(float(v), 6) for v in patches.reshape(-1)],
-            "aligned_rows": aligned.shape[0],
-            "aligned": [round(float(v), 5) for v in aligned.reshape(-1)],
-        },
-    }, indent=2))
-    print(f"ref -> {ref_path}")
-    print(f"  prompt {prompt[:8]}...  output {out_ids}")
-    print(f"  dspark drafts {spec['drafts'][0]} ...")
+    return out_ids, spec, steps
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--emit-ref", type=Path, default=None)
+    ap.add_argument("--emit-ref-vendor", type=Path, default=None,
+                    help="the same reference in vendor numerics (dsv41_ref RefModel numerics='vendor')")
     ap.add_argument("--max-new", type=int, default=8)
     ap.add_argument("--prompt-len", type=int, default=12)
     args = ap.parse_args()
     cfg = tiny_config()
-    build(args.out, cfg, args.emit_ref, args.max_new, args.prompt_len)
+    build(args.out, cfg, args.emit_ref, args.max_new, args.prompt_len, args.emit_ref_vendor)
     total = sum(p.stat().st_size for p in args.out.iterdir() if p.is_file())
     print(f"container -> {args.out}  ({total/1e6:.2f} MB)")
     return 0
