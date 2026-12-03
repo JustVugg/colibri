@@ -1869,8 +1869,9 @@ ifneq ($(EXE),)
 .PHONY: ergo
 ergo: ergo$(EXE)
 endif
-ergo$(EXE): ergo.c tok_spm.h route_trace.h st.h quant.h json.h kv_prefix.h stop_ids.h cli_args.h compat.h omp_tune.h .build-config
-	$(CC) $(CFLAGS) ergo.c -o ergo$(EXE) $(LDFLAGS)
+ergo$(EXE): ergo.c tok_spm.h route_trace.h st.h quant.h json.h kv_prefix.h stop_ids.h cli_args.h compat.h omp_tune.h \
+	cu_dense.h $(CUDA_OBJ) .build-config
+	$(CC) $(CFLAGS) ergo.c $(CUDA_OBJ) -o ergo$(EXE) $(LDFLAGS)
 
 # Tiny Ergo fixture + transformers oracle, the MiMo pattern: the generator is numpy and
 # deterministic; ref.json is committed and comes from transformers' own Ergo code

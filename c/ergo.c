@@ -49,6 +49,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <malloc.h>   /* malloc_trim: the dropped host copies back to the system */
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -65,6 +68,10 @@
 #include "route_trace.h"
 #if defined(__AVX2__)
 #include <immintrin.h>
+#endif
+#ifdef COLI_CUDA
+#include "backend_cuda.h"
+#include "cu_dense.h"      /* the dense matrices on the CUDA device, a matrix at a time */
 #endif
 
 #define ERGO_MAX_LAYERS 256
@@ -228,6 +235,8 @@ typedef struct {
     int fmt, O, I;
     void *w;           /* f32 / bf16 / int8 */
     float *s;          /* I8: [O] */
+    void *cu; int cu_no;   /* COLI_CUDA: the device's copy (cu_dense.h), NULL before its first use;
+                            * cu_no once the matrix stays the CPU's */
 } DW;
 
 /* ERGO_DENSE_BITS. 0 (default): the checkpoint's BF16, exact, ~43 GB on the full
@@ -255,6 +264,11 @@ static void matmul_bf16(float *y, const float *x, const uint16_t *W, int S, int 
 }
 
 static void dw_matmul(float *y, const float *x, int S, const DW *d) {
+#ifdef COLI_CUDA
+    /* f32 and int8 go to the card (cu_dense.h formats 0 and 1); bf16 stays on the CPU */
+    if (g_cud.on && d->fmt != DW_BF16 &&
+        cud_mm(&((DW *)d)->cu, &((DW *)d)->cu_no, y, x, S, d->fmt == DW_I8 ? 1 : 0, d->w, d->s, d->O, d->I, 0)) return;
+#endif
     switch (d->fmt) {
     case DW_F32:  matmul(y, x, (const float *)d->w, S, d->I, d->O); break;
     case DW_BF16: matmul_bf16(y, x, (const uint16_t *)d->w, S, d->I, d->O); break;
@@ -472,6 +486,7 @@ static void experts_ensure(Model *m, int li, const int *want, int n, Slot **out)
     if (!nmiss) return;
     double t0 = now_s();
     int threads = env_int("ERGO_READ_THREADS", 8);
+    (void)threads;   /* a build without OpenMP reads one expert at a time */
     #pragma omp parallel for num_threads(threads) schedule(dynamic, 1)
     for (int k = 0; k < nmiss; k++) {
         Slot *s = out[miss_idx[k]];
@@ -1034,6 +1049,52 @@ int main(int argc, char **argv) {
     model_load(m, dir, cap);
     Cfg *c = &m->c;
     rt_init("ergo", c->n_layers, c->n_experts);
+#ifdef COLI_CUDA
+    {   /* COLI_CUDA=1: the dense trunk to the card as far as cu_dense.h's budget goes, in the
+         * order of first use (the layers' order); the routed experts stay in RAM and on disk.
+         * Only f32 and int8 matrices go up: ERGO_DENSE_BITS=8 is the form that fits a 24 GB card. */
+        const char *cu = getenv("COLI_CUDA");
+        int dev = 0;
+        if (cu && atoi(cu)) {
+            if (!coli_cuda_init(&dev, 1)) fprintf(stderr, "[CUDA] ergo: no CUDA device, everything stays on the CPU\n");
+            else {
+                size_t bytes = 0;
+                const DW *all[ERGO_MAX_LAYERS * 6 + 1]; int na = 0;
+                all[na++] = &m->head;
+                for (int i = 0; i < c->n_layers; i++) {
+                    Layer *l = &m->L[i];
+                    const DW *mats[6] = { &l->qkv, &l->o, &l->up, &l->down, &l->sup, &l->sdown };
+                    for (int k = 0; k < 6; k++) if (mats[k]->w) all[na++] = mats[k];
+                }
+                for (int k = 0; k < na; k++)
+                    if (all[k]->fmt != DW_BF16) bytes += cud_bytes(all[k]->fmt == DW_I8 ? 1 : 0, all[k]->O, all[k]->I, 0);
+                if (!bytes) fprintf(stderr, "[CUDA] ergo: the dense matrices are bf16, which the card's path does not take "
+                                            "(ERGO_DENSE_BITS=8 sends them up)\n");
+                else if (cud_open("ergo", coli_cuda_device_at(0), bytes) && env_int("ERGO_CUDA_DROP_HOST", 0)) {
+                    /* ERGO_CUDA_DROP_HOST=1: every matrix up now, and the host copy of each one the
+                     * card took freed -- the RAM it held goes to the expert cache, whose slots are
+                     * allocated as they first fill. A matrix past the budget keeps its host copy. */
+                    int maxi = 1, maxo = 1;
+                    for (int k = 0; k < na; k++) { if (all[k]->I > maxi) maxi = all[k]->I; if (all[k]->O > maxo) maxo = all[k]->O; }
+                    float *x = xcalloc((size_t)maxi, sizeof(float), "upload row"), *y = xmalloc((size_t)maxo * sizeof(float), "upload out");
+                    size_t freed = 0; int dropped = 0;
+                    for (int k = 0; k < na; k++) {
+                        DW *d = (DW *)all[k];
+                        if (d->fmt == DW_BF16) continue;
+                        cud_mm(&d->cu, &d->cu_no, y, x, 1, d->fmt == DW_I8 ? 1 : 0, d->w, d->s, d->O, d->I, 0);
+                        if (d->cu && !d->cu_no) { freed += dw_bytes(d); free(d->w); d->w = NULL; dropped++; }
+                    }
+                    free(x); free(y);
+#if defined(__linux__)
+                    malloc_trim(0);
+#endif
+                    fprintf(stderr, "[CUDA] ergo: %d dense matrices held by the card alone, %.2f GB of host memory freed, rss %.2f GB\n",
+                            dropped, freed / 1e9, rss_gb());
+                }
+            }
+        }
+    }
+#endif
     int swa = 0, shown_cap = 0;
     for (int i = 0; i < c->n_layers; i++) { swa += c->swa[i]; if (c->moe[i] && !shown_cap) shown_cap = m->cache[i].cap; }
     fprintf(stderr, "[ergo] %d layers (%d sliding window %d, %d global), %d experts top-%d, cache %d/layer, "
@@ -1062,10 +1123,23 @@ int main(int argc, char **argv) {
     if (n + ngen > m->ctx) { fprintf(stderr, "[ergo] prompt + ngen exceed the context %d\n", m->ctx); return 2; }
     float *logits = xmalloc((size_t)c->vocab * sizeof(float), "logits");
     const char *dump = getenv("ERGO_LOGITS");
-    float *all = dump ? xmalloc((size_t)n * c->vocab * sizeof(float), "all logits") : NULL;
+    int want_ppl = env_int("ERGO_PPL", 0);   /* teacher-forced perplexity of the prompt: quality beside every speed number */
+    float *all = (dump || want_ppl) ? xmalloc((size_t)n * c->vocab * sizeof(float), "all logits") : NULL;
     double tp = now_s();
     prefill(m, ids, n, logits, all);
     double prefill_s = now_s() - tp;
+    if (want_ppl && n > 1) {
+        double nll = 0;
+        for (int t = 0; t + 1 < n; t++) {
+            const float *row = all + (size_t)t * c->vocab;
+            float top = row[0];
+            for (int v = 1; v < c->vocab; v++) if (row[v] > top) top = row[v];
+            double z = 0;
+            for (int v = 0; v < c->vocab; v++) z += exp((double)row[v] - top);
+            nll += log(z) + top - row[ids[t + 1]];
+        }
+        fprintf(stderr, "[ergo] ppl %.4f over %d predicted tokens (nll %.5f)\n", exp(nll / (n - 1)), n - 1, nll / (n - 1));
+    }
     if (dump) {
         FILE *f = fopen(dump, "wb");
         if (!f || fwrite(all, sizeof(float), (size_t)n * c->vocab, f) != (size_t)n * c->vocab) {
@@ -1110,6 +1184,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[ergo] decode time: expert reads %.2fs, expert matmuls %.2fs, shared expert %.2fs, router %.2fs, "
                     "attention %.2fs, dense MLP %.2fs, head %.2fs, other %.2fs\n",
             dd, de, ds, dr, da, dn, dhd, decode_s - dd - de - ds - dr - da - dn - dhd);
+#ifdef COLI_CUDA
+    if (g_cud.on) cud_report("ergo");
+#endif
     rt_destroy();
     return 0;
 }
