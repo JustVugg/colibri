@@ -3378,6 +3378,12 @@ class EngineRestartTest(unittest.TestCase):
         with caught.exception as error:
             self.assertEqual((error.code, json.load(error)["status"], error.headers["Retry-After"]),
                              (503, "loading", "1"))
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(Request(base + "/v1/models", headers={"Authorization": "Bearer secret"}),
+                    timeout=2)
+        with caught.exception as error:
+            self.assertEqual((error.code, json.load(error)["error"]["code"],
+                              error.headers["Retry-After"]), (503, "engine_loading", "1"))
         request = Request(base + "/v1/chat/completions", method="POST",
                           data=json.dumps({"model": "test-model",
                                            "messages": [{"role": "user", "content": "hi"}]}).encode(),

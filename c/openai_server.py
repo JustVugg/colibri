@@ -10243,6 +10243,11 @@ class APIHandler(BaseHTTPRequestHandler):
                 self.send_json(200, payload, request_id)
                 return
             self.require_auth()
+            if path == "/v1/models" or (path.startswith("/v1/models/")
+                                        and unquote(path[11:]) == self.server.model_id):
+                if self.server.engine is None:
+                    raise APIError(503, "The model is still loading.", None, "engine_loading",
+                                   "server_error", {"Retry-After": "1"})
             if path == "/v1/models":
                 # `data` is OpenAI's list; `models` is Jev's (name, description,
                 # release_date), which the TypeSafe SDKs' models.list() reads.
