@@ -9475,7 +9475,7 @@ static void reset_recurrent(Model *m){
 
 static int q36_pes_after_abort(Model *m, int pos_base, int S);
 static void q36_prefill_abort(Model *m, int pos_base, int S) {
-    /* back to the prompt-end snapshot when its rows lie before the stopped read; else nothing */
+    /* back to the prompt-end or turn snapshot when its rows lie before the stopped read; else nothing */
     if (!q36_pes_after_abort(m, pos_base, S)) { reset_recurrent(m); m->kv_len = 0; }
     pin_drop();   /* the prefix record no longer certifies the pins' KV rows */
     m->resident_collecting = 0;
@@ -9919,25 +9919,6 @@ static int q36_pes_restore(Model *m, const int *ids, int np, const float **logit
     return n;
 }
 
-/* A read stopped part way (a client gone mid-prompt): some layers advanced, others not, and
- * the record still says what came before the read. The rows before pos_base are untouched, so
- * a snapshot that lies before it is the state again at once (the next turn reads only what is
- * new), with the ring slots the read may have written forgotten, whatever order the layers
- * wrote them in. */
-static int q36_pes_after_abort(Model *m, int pos_base, int S) {
-    const int n = g_q36_pes.len;
-    if (QWEN_GRAPH(m)) return 0;
-    if (!q36_pes_on() || n < 1 || n > pos_base || !g_q36_pes.st ||
-        !kv_prefix_holds(&m->kvp, g_q36_pes.ids, n)) return 0;
-    if (m->ring_pos && m->kv_ring)
-        for (int t = pos_base; t < pos_base + S && t < pos_base + m->kv_ring; t++) m->ring_pos[t % m->kv_ring] = -1;
-    if (!q36_ring_holds(m->ring_pos, m->kv_ring, n - m->c.window + 1, n)) return 0;
-    q36_snap_put(m, g_q36_pes.ids, g_q36_pes.st, n);
-    if (getenv("COLI_PREFIX_LOG"))
-        fprintf(stderr, "[PREFIX] the read stopped at %d: back to the prompt-end snapshot, %d tokens\n", pos_base, n);
-    return 1;
-}
-
 /* The turn snapshot: the DeltaNet state where a user turn's reply opens (the prompt's last
  * <|im_start|>), taken while that turn's first prompt is read. Qwen3.6's template drops a past
  * reply's <think> block once the next user message comes, so the conversation the next user turn
@@ -10007,6 +9988,36 @@ static int q36_tts_restore(Model *m, const int *ids, int np) {
     }
     q36_snap_put(m, g_q36_tts.ids, g_q36_tts.st, n);
     return n;
+}
+
+/* A snapshot of n positions that lies before a stopped read at pos_base and whose rows still stand */
+static int q36_snap_before(const Model *m, const int *ids, int n, const Q36PinState *st, int pos_base) {
+    return n >= 1 && n <= pos_base && st && kv_prefix_holds(&m->kvp, ids, n) &&
+           q36_ring_holds(m->ring_pos, m->kv_ring, n - m->c.window + 1, n);
+}
+
+/* A read stopped part way (a client gone mid-prompt): some layers advanced, others not, and
+ * the record still says what came before the read. The rows before pos_base are untouched, so
+ * a snapshot that lies before it is the state again at once (the next turn reads only what is
+ * new), with the ring slots the read may have written forgotten, whatever order the layers
+ * wrote them in. Either snapshot serves, the longer first: a read that began at a restored turn
+ * snapshot (a new user turn, the past reply's <think> dropped) leaves the prompt-end snapshot's
+ * rows no longer in the record, and without the turn snapshot the next turn read it all again. */
+static int q36_pes_after_abort(Model *m, int pos_base, int S) {
+    if (QWEN_GRAPH(m) || !q36_pes_on()) return 0;
+    if (m->ring_pos && m->kv_ring)
+        for (int t = pos_base; t < pos_base + S && t < pos_base + m->kv_ring; t++) m->ring_pos[t % m->kv_ring] = -1;
+    const int np = q36_snap_before(m, g_q36_pes.ids, g_q36_pes.len, g_q36_pes.st, pos_base) ? g_q36_pes.len : 0;
+    const int nt = q36_tts_on(m) && q36_snap_before(m, g_q36_tts.ids, g_q36_tts.len, g_q36_tts.st, pos_base)
+                 ? g_q36_tts.len : 0;
+    if (!np && !nt) return 0;
+    const int turn = nt > np;
+    if (turn) q36_snap_put(m, g_q36_tts.ids, g_q36_tts.st, nt);
+    else      q36_snap_put(m, g_q36_pes.ids, g_q36_pes.st, np);
+    if (getenv("COLI_PREFIX_LOG"))
+        fprintf(stderr, "[PREFIX] the read stopped at %d: back to the %s snapshot, %d tokens\n",
+                pos_base, turn ? "turn" : "prompt-end", turn ? nt : np);
+    return 1;
 }
 
 /* Allocate (once) or reuse the KV cache across requests. Grows only when a
