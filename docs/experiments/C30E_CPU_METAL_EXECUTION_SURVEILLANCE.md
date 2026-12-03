@@ -1060,6 +1060,27 @@ Frozen binaries unchanged.
   complete model-state/speculative rollback coverage, and close the remaining
   numerical/C30d/privacy deliverables. No E2 work has begun.
 
+#### Independent E1 review block (2026-12-03)
+
+- Independent review of the implementation and test surface returned
+  **BLOCKED**, not a qualification pass.
+- Concrete lifetime blockers remain: `coli_metal_tensor_free` and
+  `coli_metal_slot_unregister` rely on `metal_wait_idle()` and do not drain
+  already-admitted dispatch scopes, so they can race tensor/slot teardown.
+- Async MoE handle terminals delete state without a runtime terminal-consume
+  guard; the API currently relies on caller convention for exactly-once use.
+- The synthetic isolated suite does not qualify real-master prefill/decode/
+  verify or speculative rollback. The attention/layer partial rows remain open.
+- A post-review rebuilt isolated suite reproduced an `EXC_BAD_ACCESS`/ASan
+  crash at copied-tensor teardown during `run_shape`; an earlier pre-review
+  run exited 0. This is nondeterministic evidence of an unresolved teardown
+  hazard, not permission to relax or waive it.
+- Review-derived teardown and terminal edits were not retained: the source
+  tree is restored to the known baseline, and no new implementation claim is
+  added by the failed repair attempt.
+- No source or frozen-binary change is preserved for the failed repair. E1
+  remains safety-blocked; E2 and C31 placement work remain unauthorized.
+
 ### Phase E2 — unified observer implementation and deterministic checks
 
 - Add trace interfaces behind a disabled-by-default build/runtime gate, bounded
