@@ -8296,7 +8296,7 @@ static int moe_token_pipeline(float *output,
         for (int i = 0; i < selected; i++) {
             views[i].key = (ColiExpertKey){weights->plan.layer, expert_ids[i]};
 #ifdef COLI_V4_GPU_TIER
-            if (first && coli_v4_gpu_expert_peek(store, &views[i]) == 0)
+            if (first && coli_v4_gpu_expert_peek_routed(store, &views[i]) == 0)
                 continue;
             views[i].gate.gpu = views[i].up.gpu = views[i].down.gpu = NULL;
 #endif
@@ -8438,7 +8438,7 @@ static int moe_token_pipeline(float *output,
                 if (coli_v4_hybrid_enabled())
                     /* peek only: uploads are decided once the token's full
                      * miss count is known, by the q* pass below */
-                    coli_v4_gpu_expert_peek(store, &views[current]);
+                    coli_v4_gpu_expert_peek_routed(store, &views[current]);
                 else {
                     double at0 = v4_wait_clock();
                     /* the counter is the uploader's while views are with it */
@@ -8922,8 +8922,10 @@ static int block_token_pipeline(float *output_hc,
                                 char *error, size_t error_size) {
     if (!output_hc || !weights || !config || !experts || !input_hc)
         return set_error(error, error_size, "invalid block arguments");
-    if (weights->plan.layer == 0)
+    if (weights->plan.layer == 0) {
         __atomic_add_fetch(&v4_np_forward, 1, __ATOMIC_RELAXED);
+        coli_v4_heat_tick(experts);
+    }
     int d = config->hidden_size, hc = config->hc_mult;
     size_t hd = (size_t)hc * d;
     /* V4_DECODE_GPU_MHC=1 (opt-in, default off): the decode token's four mHC
@@ -12318,11 +12320,22 @@ fail:
 #include "deepseek_v4_internal.h"
 #include "v4_tier_prewarm.h"
 
+/* V4_HEAT_DECAY: one credited routing in the live counts and the mirrors' frequency (1 when off) */
+uint64_t coli_v4_heat_unit = 1;
+
 typedef struct V4HotPolicy {
     ColiExpertStore *store;
     int pin_count;
     uint64_t repin_interval;
     uint64_t *usage;
+    /* V4_HEAT_DECAY: live per-expert routing counts that decay as Project Maya's
+     * ExpertStore heat (coli_v4_heat_tick), used as the VRAM promotion score. */
+    uint64_t *live;
+    uint32_t *heat_asks;
+    unsigned char *heat_due;
+    int heat_every;
+    int heat_ram;        /* V4_HEAT_RAM=1: RAM slot victim by decayed heat too (hot_oldest_victim) */
+    uint64_t heat_num;   /* decay x 1024 */
     uint64_t *layer_requests;
     int *pins;
     unsigned char *packed;
@@ -13067,6 +13080,24 @@ static V4ExpertSlot *hot_oldest_victim(V4ExpertStoreState *state,
                                        const V4HotPolicy *policy, int layer) {
     V4ExpertSlot *fallback = NULL, *oldest = NULL;
     int index = state->lru_head[layer];
+    /* V4_HEAT_RAM=1 with V4_HEAT_DECAY: of the unpinned free slots the lowest heat goes, the oldest
+     * of equals -- Project Maya ExpertStore::victim (lfu), src/ds4/ds4_store.hpp, MIT License,
+     * Copyright (c) 2026 Peasant Smith and the Project Maya contributors */
+    if (policy->heat_ram && policy->live && !coli_v4_expert_store_ram_first) {
+        V4ExpertSlot *best = NULL;
+        uint64_t best_heat = 0;
+        for (int i = index; i >= 0; i = state->slots[i].lru_next) {
+            V4ExpertSlot *slot = &state->slots[i];
+            V4_COUNT_VICTIM_PROBE();
+            if (slot->references) continue;
+            if (!fallback) fallback = slot;
+            if (hot_is_pinned(policy, slot->owner_layer, slot->expert)) continue;
+            uint64_t heat = slot->owner_layer >= 0 && slot->expert >= 0
+                ? policy->live[(size_t)slot->owner_layer * state->experts_per_layer + slot->expert] : 0;
+            if (!best || heat < best_heat) { best = slot; best_heat = heat; }
+        }
+        return best ? best : fallback;
+    }
     while (index >= 0) {
         V4ExpertSlot *slot = &state->slots[index];
         V4_COUNT_VICTIM_PROBE();
@@ -13167,6 +13198,8 @@ static void hot_count_locked(V4HotPolicy *policy, V4ExpertStoreState *state,
                              ColiExpertKey key) {
     size_t index = (size_t)key.layer * state->experts_per_layer + key.expert;
     policy->usage[index]++;
+    if (policy->live) policy->live[index] += coli_v4_heat_unit;
+    if (policy->heat_asks) policy->heat_asks[key.layer]++;
     hot_heat_locked(state, index);
     rt_count(key.layer, &key.expert, 1);   /* selection history, shared format (#700) */
     uint64_t layer_requests = ++policy->layer_requests[key.layer];
@@ -13552,14 +13585,18 @@ void (*coli_v4_expert_store_vram_held)(ColiExpertStore *store, int layer,
  * in decode. */
 void coli_v4_expert_store_note_vram(ColiExpertStore *store, int layer,
                                     const int *experts, int count) {
-    if (!store || !store->state || !experts || count < 1 || !hot_find(store)) return;
+    V4HotPolicy *policy = store && store->state ? hot_find(store) : NULL;
+    if (!policy || !experts || count < 1) return;
     V4ExpertStoreState *state = store->state;
     if (layer < 0 || layer >= state->layers) return;
     pthread_mutex_lock(&state->mutex);
     for (int i = 0; i < count; i++)
-        if (experts[i] >= 0 && experts[i] < state->experts_per_layer)
-            hot_heat_locked(state, (size_t)layer * state->experts_per_layer +
-                                   experts[i]);
+        if (experts[i] >= 0 && experts[i] < state->experts_per_layer) {
+            size_t index = (size_t)layer * state->experts_per_layer + experts[i];
+            if (policy->live) policy->live[index] += coli_v4_heat_unit;
+            if (policy->heat_asks) policy->heat_asks[layer]++;
+            hot_heat_locked(state, index);
+        }
     rt_count(layer, experts, count);   /* skips ids outside the layer */
     pthread_mutex_unlock(&state->mutex);
 }
@@ -13574,6 +13611,39 @@ void coli_v4_expert_store_note_routed(ColiExpertStore *store, ColiExpertKey key)
     pthread_mutex_unlock(&state->mutex);
 }
 
+/* V4_HEAT_DECAY's tick, once a decode forward before layer 0 (no lock held): every layer whose
+ * credited routings since the last tick reached <every> has its live counts, and its VRAM
+ * mirrors' frequency (coli_v4_gpu_expert_heat_decay), multiplied by the decay once per <every>,
+ * so promotion and victims keep comparing on one scale.
+ * Ported from Project Maya, src/ds4/ds4_store.hpp, ExpertStore::ask (the lfu heat decay):
+ *   Copyright (c) 2026 Peasant Smith and the Project Maya contributors -- MIT License
+ *   (see c/THIRD_PARTY_NOTICES.md).
+ * Maya decays at the ask; here the decay waits for the tick so the store's and the mirror
+ * cache's mutexes are never held together. */
+void coli_v4_heat_tick(ColiExpertStore *store) {
+    V4HotPolicy *policy = store && store->state ? hot_find(store) : NULL;
+    if (!policy || !policy->heat_asks || !policy->live) return;
+    V4ExpertStoreState *state = store->state;
+    size_t per = (size_t)state->experts_per_layer;
+    int any = 0;
+    pthread_mutex_lock(&state->mutex);
+    for (int l = 0; l < state->layers; l++) {
+        uint32_t n = policy->heat_asks[l] / (uint32_t)policy->heat_every;
+        policy->heat_asks[l] -= n * (uint32_t)policy->heat_every;
+        policy->heat_due[l] = (unsigned char)(n > 255 ? 255 : n);
+        for (uint32_t k = 0; k < n && k < 255; k++)
+            for (size_t e = 0; e < per; e++)
+                policy->live[l * per + e] = policy->live[l * per + e] * policy->heat_num / 1024;
+        any |= n > 0;
+    }
+    pthread_mutex_unlock(&state->mutex);
+#ifdef COLI_V4_GPU_TIER
+    if (any) coli_v4_gpu_expert_heat_decay(store, policy->heat_due, state->layers, policy->heat_num);
+#else
+    (void)any;
+#endif
+}
+
 uint64_t coli_v4_expert_store_frequency(ColiExpertStore *store, ColiExpertKey key) {
     if (!store || !store->state) return 0;
     V4ExpertStoreState *state = store->state;
@@ -13584,8 +13654,8 @@ uint64_t coli_v4_expert_store_frequency(ColiExpertStore *store, ColiExpertKey ke
      * decay, so resident GPU and incoming CPU scores stay on the same scale. */
     uint32_t *const *history = rt_counts_all();
     size_t index = (size_t)key.layer * state->experts_per_layer + key.expert;
-    uint64_t count = history && history[key.layer]
-        ? history[key.layer][key.expert]
+    uint64_t count = policy->live ? policy->live[index]
+        : history && history[key.layer] ? history[key.layer][key.expert]
         : policy->usage[index];
     pthread_mutex_unlock(&state->mutex);
     return count;
@@ -13690,7 +13760,9 @@ static void destroy_hot(ColiExpertStore *store) {
                     &v4_direct_payload_bytes, __ATOMIC_RELAXED));
         free(policy->history_path);
         free(policy->packed); free(policy->pins);
-        free(policy->layer_requests); free(policy->usage); free(policy);
+        free(policy->layer_requests); free(policy->usage); free(policy->live);
+        if (policy->heat_asks) coli_v4_heat_unit = 1;
+        free(policy->heat_asks); free(policy->heat_due); free(policy);
     }
     destroy(store);
 }
@@ -14003,6 +14075,30 @@ int COLI_V4_ROWS16_STORE_OPEN(
     policy->keep_free = options->keep_free_bytes;
     const char *no_credit = getenv("V4_PREFETCH_NO_CREDIT");
     policy->prefetch_no_credit = no_credit && atoi(no_credit) != 0;
+    /* V4_HEAT_DECAY=<decay>[,<every>] (default off on V4; 0 = off): Project Maya's
+     * lfu heat on the live counts -- a layer's counts x decay every <every> credited
+     * routings of the layer (256 if not given). */
+    const char *heat = getenv("V4_HEAT_DECAY");
+    double heat_decay = heat ? atof(heat) : 0.0;
+    if (heat_decay > 0.0 && heat_decay < 1.0) {
+        const char *comma = strchr(heat, ',');
+        int every = comma ? atoi(comma + 1) : 256;
+        policy->live = calloc(records, sizeof(*policy->live));
+        policy->heat_asks = calloc((size_t)state->layers, sizeof(*policy->heat_asks));
+        policy->heat_due = calloc((size_t)state->layers, 1);
+        if (policy->live && policy->heat_asks && policy->heat_due && every > 0) {
+            policy->heat_every = every;
+            policy->heat_num = (uint64_t)(heat_decay * 1024.0 + 0.5);
+            coli_v4_heat_unit = 1024;   /* counts in 1/1024ths: a decayed 1 is not truncated to 0 */
+            const char *heat_ram = getenv("V4_HEAT_RAM");
+            policy->heat_ram = heat_ram && atoi(heat_ram) != 0;
+            fprintf(stderr, "v4_hot_policy heat_decay=%.3f every=%d ram_victim=%s (live counts on)\n",
+                    heat_decay, every, policy->heat_ram ? "heat" : "lru");
+        } else {
+            free(policy->live); free(policy->heat_asks); free(policy->heat_due);
+            policy->live = NULL; policy->heat_asks = NULL; policy->heat_due = NULL;
+        }
+    }
     policy->history_path = hot_history_path(options->model_dir);
     policy->repin_interval = options->repin_interval
         ? options->repin_interval : (uint64_t)minimum_slots;
@@ -17107,8 +17203,11 @@ static int v4_gpu_expert_attach_cached_mode(V4GpuExpertMirrorCache *cache,
     return 0;
 }
 
-/* Touch-and-return a mirror of {layer, expert} in one cache (no upload). */
-static int v4_mirror_peek_cache(V4GpuExpertMirrorCache *cache, ColiExpertView *view) {
+/* Touch-and-return a mirror of {layer, expert} in one cache (no upload).
+ * routed != 0 credits the mirror's live frequency (+coli_v4_heat_unit);
+ * otherwise min_freq (if > 0) keeps frequency monotonic with the store. */
+static int v4_mirror_peek_cache(V4GpuExpertMirrorCache *cache, ColiExpertView *view,
+                                int routed, uint64_t min_freq) {
     if (!cache) return -1;
     pthread_mutex_lock(&cache->mutex);
     for (int i = 0; i < cache->count; i++) {
@@ -17117,6 +17216,10 @@ static int v4_mirror_peek_cache(V4GpuExpertMirrorCache *cache, ColiExpertView *v
             cache->entries[i].gate && cache->entries[i].up &&
             cache->entries[i].down) {
             cache->entries[i].clock = v4_mirror_tick();
+            if (routed && cache->entries[i].frequency != UINT64_MAX)
+                cache->entries[i].frequency += coli_v4_heat_unit;
+            else if (min_freq > cache->entries[i].frequency)
+                cache->entries[i].frequency = min_freq;
             view->gate.gpu = cache->entries[i].gate;
             view->up.gpu = cache->entries[i].up;
             view->down.gpu = cache->entries[i].down;
@@ -17181,8 +17284,8 @@ static int v4_gpu_expert_attach_tiered(V4GpuExpertMirrorCache *primary,
     V4GpuExpertMirrorCache *peer = v4_peer_pool();   /* the only read here */
     if (!peer || !primary)
         return v4_gpu_expert_attach_cached_mode(primary, view, sync, 0, frequency);
-    if (v4_mirror_peek_cache(primary, view) == 0 ||
-        v4_mirror_peek_cache(peer, view) == 0) return 0;
+    if (v4_mirror_peek_cache(primary, view, 0, frequency) == 0 ||
+        v4_mirror_peek_cache(peer, view, 0, frequency) == 0) return 0;
     int primary_r = v4_gpu_expert_attach_cached_mode(primary, view, sync, 1, frequency);
     if (primary_r == 0) return 0;
     int r = v4_gpu_expert_attach_cached_mode(peer, view, sync, 1, frequency);
@@ -17210,11 +17313,11 @@ int coli_v4_gpu_expert_warm(ColiExpertStore *store, ColiExpertView *view) {
     if (!store || !view || !store->gpu) return -1;
     V4GpuExpertMirrorCache *primary = v4_gpu_expert_cache(store, view->key.layer);
     if (!primary || primary->experts_per_layer) return -1;
-    if (v4_mirror_peek_cache(primary, view) == 0) return 0;
+    if (v4_mirror_peek_cache(primary, view, 0, 0) == 0) return 0;
     if (v4_gpu_expert_attach_cached_mode(primary, view, 1, 1, 0) == 0) return 0;
     V4GpuExpertMirrorCache *peer = v4_peer_pool();
     if (peer) {
-        if (v4_mirror_peek_cache(peer, view) == 0) return 0;
+        if (v4_mirror_peek_cache(peer, view, 0, 0) == 0) return 0;
         if (v4_gpu_expert_attach_cached_mode(peer, view, 1, 1, 0) == 0) return 0;
     }
     return -1;
@@ -17513,21 +17616,71 @@ static void v4_upload_report(void) {
             g_v4_up.fences, g_v4_up.fence_drains);
 }
 
+/* V4_HEAT_DECAY (coli_v4_heat_tick): the mirrors of layer l lose due[l] decays, num/1024 each. */
+void coli_v4_gpu_expert_heat_decay(ColiExpertStore *store, const unsigned char *due, int layers,
+                                   uint64_t num) {
+    if (!store || !store->gpu || !due) return;
+    V4GpuExpertMirrorCache *peer = v4_peer_pool();
+    for (int pass = 0; pass < 2; pass++) {
+        for (V4GpuExpertMirrorCache *cache = pass ? peer : (V4GpuExpertMirrorCache *)store->gpu;
+             cache; cache = pass ? NULL : cache->next) {
+            pthread_mutex_lock(&cache->mutex);
+            for (int i = 0; i < cache->count; i++) {
+                V4GpuExpertMirror *e = &cache->entries[i];
+                if (e->layer < 0 || e->layer >= layers || e->frequency == UINT64_MAX) continue;
+                for (int k = 0; k < due[e->layer]; k++) e->frequency = e->frequency * num / 1024;
+            }
+            pthread_mutex_unlock(&cache->mutex);
+        }
+    }
+}
+
+#ifdef COLI_V4_TEST_HOOKS
+int coli_v4_test_gpu_heat_decay(void) {
+    V4GpuExpertMirror entries[3] = {0};
+    entries[0].layer = 0; entries[0].expert = 1; entries[0].frequency = 4096;
+    entries[1].layer = 1; entries[1].expert = 2; entries[1].frequency = 4096;
+    entries[2].layer = 0; entries[2].expert = 3; entries[2].frequency = UINT64_MAX;
+    V4GpuExpertMirrorCache cache = {0};
+    pthread_mutex_init(&cache.mutex, NULL);
+    cache.entries = entries;
+    cache.count = 3;
+    cache.capacity = 3;
+    ColiExpertStore fake = {0};
+    fake.gpu = &cache;
+    const unsigned char due[2] = {1, 2};
+    coli_v4_gpu_expert_heat_decay(&fake, due, 2, 512);
+    int fail = entries[0].frequency != 2048 ||
+               entries[1].frequency != 1024 ||
+               entries[2].frequency != UINT64_MAX;
+    pthread_mutex_destroy(&cache.mutex);
+    return fail;
+}
+#endif
+
 /* Lookup-only twin of attach: report whether {layer, expert} is already
  * mirrored, touching its LRU stamp, but NEVER uploading on a miss. The
  * hybrid decode split peeks the whole token first and decides its uploads
  * afterwards with the q* policy, instead of paying a blocking PCIe copy per
  * miss the moment it is discovered. The primary cache is scanned once; the
  * peer pool only on a primary miss. */
-int coli_v4_gpu_expert_peek(ColiExpertStore *store, ColiExpertView *view) {
+static int v4_gpu_expert_peek_mode(ColiExpertStore *store, ColiExpertView *view, int routed) {
     V4GpuExpertMirrorCache *peer = v4_peer_pool();   /* the only read here */
     /* after a sticky CUDA fault no mirror is readable: every expert is a miss
      * and the token takes host copies (dsv4_cuda_lost) */
     if (!store || !view || !store->gpu || dsv4_cuda_lost()) return -1;
     if (v4_mirror_peek_cache(v4_gpu_expert_cache(store, view->key.layer),
-                             view) == 0)
+                             view, routed, 0) == 0)
         return 0;
-    return v4_mirror_peek_cache(peer, view);
+    return v4_mirror_peek_cache(peer, view, routed, 0);
+}
+
+int coli_v4_gpu_expert_peek(ColiExpertStore *store, ColiExpertView *view) {
+    return v4_gpu_expert_peek_mode(store, view, 0);
+}
+
+int coli_v4_gpu_expert_peek_routed(ColiExpertStore *store, ColiExpertView *view) {
+    return v4_gpu_expert_peek_mode(store, view, 1);
 }
 
 /* Reuse resident device weights before starting any host expert loads.
