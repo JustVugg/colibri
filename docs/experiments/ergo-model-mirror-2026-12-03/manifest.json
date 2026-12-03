@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "hypothesis": "With COLI_MODEL_MIRROR, ergo sends a weighted share of the O_DIRECT expert reads of the mirrored shards to the second drive. Two chipset-attached drives read about 9-10 GB/s together against 7 for one, so even a partial copy (17 of 63 layers, all that fits on the boot drive) shortens the exposed read time; output is unchanged.",
+  "commit": "28955f95bb768b97054c80efea97e64c59ff9cdf",
+  "model": "Amazon-FMR/Ergo (MXFP4 release, read as-is)",
+  "command": "env COLI_CUDA=1 COLI_CUDA_DENSE_GB=20 ERGO_CUDA_DROP_HOST=1 ERGO_DENSE_BITS=8 ERGO_CAP=18 [COLI_MODEL_MIRROR=<arm>] ERGO_CTX=4096 ERGO_PPL=1 ./ergo <model> --prompt \"$PROMPT\" --ngen 48; arms interleaved ABBA ABBA (8 runs), 20 s between runs, each in systemd-run --scope -p MemoryMax=48G -p MemorySwapMax=0",
+  "prompt_hash": "8ec13648f0c2d43248816b8e1434f4d14a8609b230a071f6cabfbad79eb1e2f1",
+  "hardware": {
+    "cpu": "Intel Core i9-12900K (8P+8E, 24 threads) + NVIDIA GeForce RTX 3090 (24 GiB, sm_86), driver 610.43.02, CUDA 12.9 (nvidia/cuda:12.9.1-devel-ubuntu24.04 build image)",
+    "ram": "62 GiB DDR4; every run in a systemd scope with MemoryMax=48G and MemorySwapMax=0",
+    "storage": "Samsung 990 PRO 2TB (PCIe 4.0 x4, chipset-attached, about 7 GB/s O_DIRECT) holds the model; the mirror arm adds a Crucial P310 1TB (the boot drive, chipset-attached) holding 17 of the 63 expert shards",
+    "os": "Proxmox VE 9.2.3 (Debian 13 trixie), kernel 7.0.12-1-pve; ergo built with nvcc + gcc 13 in Ubuntu 24.04 (make CUDA=1 CUDA_ARCH=sm_86 ergo)"
+  },
+  "warmup_runs": 0,
+  "changed_variables": [
+    "COLI_MODEL_MIRROR"
+  ],
+  "baseline": {
+    "config": {
+      "model": "Amazon-FMR/Ergo MXFP4",
+      "recipe": "COLI_CUDA=1 COLI_CUDA_DENSE_GB=20 ERGO_CUDA_DROP_HOST=1 ERGO_DENSE_BITS=8 ERGO_CAP=18",
+      "domain": "prose",
+      "ngen": 48,
+      "COLI_MODEL_MIRROR": "unset",
+      "binary": "make CUDA=1 CUDA_ARCH=sm_86 ergo at 28955f95"
+    },
+    "samples": {
+      "tok_s": [
+        0.683,
+        0.688,
+        0.696,
+        0.695
+      ],
+      "hit_pct": [
+        60.3,
+        60.3,
+        60.3,
+        60.3
+      ],
+      "exposed_read_s": [
+        25.93,
+        25.79,
+        25.98,
+        26.13
+      ],
+      "expert_matmul_s": [
+        38.39,
+        38.12,
+        37.14,
+        37.05
+      ],
+      "ppl": [
+        6.4217,
+        6.4217,
+        6.4217,
+        6.4217
+      ]
+    },
+    "median_tok_s": 0.6915,
+    "quality": {
+      "method": "Every run of both arms prints byte-identical output (cmp over the generated text) and the same teacher-forced perplexity over the prompt (ERGO_PPL=1: 6.4217); the change is exact by construction. make -C c ergo-tiny-check (token-exact against transformers 5.25.1, every eviction, read and mirror configuration) passes at this commit.",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/ergo-model-mirror-2026-12-03/runs.txt",
+      "sha256": "babb97b3a5fff9f3a4856a75d69bf9a738e2146dbb9b2144804e9ffbe25343cf"
+    }
+  },
+  "trial": {
+    "config": {
+      "model": "Amazon-FMR/Ergo MXFP4",
+      "recipe": "COLI_CUDA=1 COLI_CUDA_DENSE_GB=20 ERGO_CUDA_DROP_HOST=1 ERGO_DENSE_BITS=8 ERGO_CAP=18",
+      "domain": "prose",
+      "ngen": 48,
+      "COLI_MODEL_MIRROR": "/nvme2/ergo (17 of 63 expert shards, byte-identical copies, on a second NVMe)",
+      "binary": "make CUDA=1 CUDA_ARCH=sm_86 ergo at 28955f95"
+    },
+    "samples": {
+      "tok_s": [
+        0.743,
+        0.75,
+        0.74,
+        0.734
+      ],
+      "hit_pct": [
+        60.3,
+        60.3,
+        60.3,
+        60.3
+      ],
+      "exposed_read_s": [
+        22.35,
+        22.29,
+        21.82,
+        22.09
+      ],
+      "expert_matmul_s": [
+        36.44,
+        35.95,
+        37.15,
+        37.44
+      ],
+      "ppl": [
+        6.4217,
+        6.4217,
+        6.4217,
+        6.4217
+      ]
+    },
+    "median_tok_s": 0.7415,
+    "quality": {
+      "method": "Every run of both arms prints byte-identical output (cmp over the generated text) and the same teacher-forced perplexity over the prompt (ERGO_PPL=1: 6.4217); the change is exact by construction. make -C c ergo-tiny-check (token-exact against transformers 5.25.1, every eviction, read and mirror configuration) passes at this commit.",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/ergo-model-mirror-2026-12-03/runs.txt",
+      "sha256": "babb97b3a5fff9f3a4856a75d69bf9a738e2146dbb9b2144804e9ffbe25343cf"
+    }
+  },
+  "outcome": "improvement"
+}

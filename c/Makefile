@@ -1862,6 +1862,27 @@ mimo-tiny-serve-check: mimo-tiny-generate mimo$(EXE)
 	$(PYTHON) -m unittest -v tests.test_mimo_prefix_serve tests.test_mimo_prefix_store tests.test_brio_serve.MimoBrioServe \
 		tests.test_systemone_api.MimoSystemOneEndToEnd
 
+# Amazon Ergo (1.1T / ~55B active): one file reading the release as it is -- MXFP4
+# experts streamed per layer, BF16 dense resident (ERGO_DENSE_BITS=8 halves it), the
+# embedding table read a row at a time. tok_spm.h is its SentencePiece-style BPE.
+ifneq ($(EXE),)
+.PHONY: ergo
+ergo: ergo$(EXE)
+endif
+ergo$(EXE): ergo.c $(CUDA_OBJ) .build-config
+	$(CC) $(CFLAGS) ergo.c $(CUDA_OBJ) -o ergo$(EXE) $(LDFLAGS)
+
+# Tiny Ergo fixture + transformers oracle, the MiMo pattern: the generator is numpy and
+# deterministic; ref.json is committed and comes from transformers' own Ergo code
+# (tools/make_ergo_ref.py, maintainer-run, transformers pinned), so CI needs neither
+# torch nor network.
+.PHONY: ergo-tiny-generate ergo-tiny-check
+ergo-tiny-generate:
+	$(PYTHON) tools/make_ergo_tiny.py --output ./ergo_tiny --force
+
+ergo-tiny-check: ergo-tiny-generate ergo$(EXE)
+	$(PYTHON) tests/ergo_tiny_harness.py --binary ./ergo$(EXE) --fixture ./ergo_tiny
+
 # Qwen3.8-Flash-Next text-only sibling. qwen38.c owns the direct checkpoint
 # loader and SERVE=1 protocol. With CUDA=1 it links the same expert tier as
 # qwen36 (fp8 streaming mode: hot experts get VRAM copies, the RAM LRU stays);
@@ -4014,7 +4035,7 @@ check:
 	$(MAKE) portable
 	$(MAKE) test
 
-install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) mimo$(EXE) qwenimage$(EXE) laya$(EXE) gliner_decide$(EXE) \
+install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) mimo$(EXE) qwenimage$(EXE) laya$(EXE) gliner_decide$(EXE) ergo$(EXE) \
 	$(if $(filter 1,$(COLI_V4_SUPPORTED)),deepseek-v4,)
 	$(INSTALL) -d $(DESTDIR)$(BINDIR)
 	$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)
@@ -4032,6 +4053,7 @@ install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE)
 	$(INSTALL) -m 755 gliner_decide$(EXE) $(DESTDIR)$(LIBEXECDIR)/gliner_decide$(EXE)
 	$(INSTALL) -m 755 deepseek_v41$(EXE) $(DESTDIR)$(LIBEXECDIR)/deepseek_v41$(EXE)
 	$(INSTALL) -m 755 mimo$(EXE) $(DESTDIR)$(LIBEXECDIR)/mimo$(EXE)
+	$(INSTALL) -m 755 ergo$(EXE) $(DESTDIR)$(LIBEXECDIR)/ergo$(EXE)
 	$(INSTALL) -m 755 colibri-tui$(EXE) $(DESTDIR)$(LIBEXECDIR)/colibri-tui$(EXE)
 	@if [ -f deepseek_v4$(EXE) ]; then \
 	  $(INSTALL) -m 755 deepseek_v4$(EXE) $(DESTDIR)$(LIBEXECDIR)/deepseek_v4$(EXE); \

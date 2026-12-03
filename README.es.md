@@ -20,10 +20,10 @@ colibri mantiene esa parte en RAM y lee el resto, los expertos, desde el disco
 cuando el modelo los pide. C puro, un archivo por familia de modelos, sin necesidad
 de GPU.
 
-Hoy funcionan trece motores. Diez son para modelos de lenguaje: **GLM-5.2/5.3** (que
+Hoy funcionan catorce motores. Once son para modelos de lenguaje: **GLM-5.2/5.3** (que
 también ejecuta **Mistral-Large-4**), **GLM-5.3-Flash**, **Inkling**, **Kimi K3** (y
 K3.1 Pro), **DeepSeek V4 Flash**, **DeepSeek V4.1 Flash**, **MiMo-V2.6 Flash** (y
-Pro), **Qwen3.8-Flash-Next**, **Qwen3.6** (que también ejecuta Qwen3-Coder, el denso
+Pro), **Ergo**, **Qwen3.8-Flash-Next**, **Qwen3.6** (que también ejecuta Qwen3-Coder, el denso
 Qwen3.8-27B, **Flint**, **Muse Spark Open** y **LFM3-VL**) y **OLMoE**. Uno dibuja
 imágenes: **Qwen-Image-2.1**. Dos toman decisiones: **Laya** y
 **GLiNER2.5-Decide**, con un tercer modelo de decisión, **Clef**, sobre el motor de
@@ -241,6 +241,7 @@ la decide el disco: un NVMe rápido es lo que más ayuda)
 | GLM-5.3 (744B): el mismo motor, sin cabeza MTP | `glm-5.3` | 419 GB | 16 / 24 GB | CUDA, Vulkan | |
 | **Inkling** (975B): expertos int4, pesos densos bf16 | `inkling` | 514 GB | 120 / 128 GB tal como se descarga; 25 GB tras una [conversión de la parte densa](docs/inkling.md) | CUDA, Vulkan | 0.25 tok/s (Ryzen 9 7900, 187 GB, RTX A6000) |
 | MiMo-V2.6 Pro (1.02T): visión y herramientas | `mimo-v2.6-pro` | 564 GB | 54 / 64 GB | CUDA, Vulkan | 0.66-0.79 tok/s (A, CPU) |
+| **Ergo** (1.1T): herramientas | `ergo` | 626 GB | 64 / 96 GB | CUDA | 0.32 tok/s (i9-12900K, CPU), 0.53 (RTX 3090, CUDA) |
 | **Kimi K3** (2.8T): el más grande | `kimi-k3` | 1.56 TB | 32 / 64 GB | CUDA, Vulkan | unos 9.4 s por token, expertos leídos a 6.3 GB/s |
 | **Kimi K3.1 Pro** (2.8T): K3 con atención dispersa más allá de 2048 tokens | `kimi-k3.1-pro` | 1.56 TB | 32 / 64 GB | CUDA, Vulkan | |
 

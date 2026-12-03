@@ -1,0 +1,80 @@
+=== 009_F2_dflt_prose  output sha256 9b136c7366c933c65b7960864f62c18404755a26aec5ef857250ca94a29ff24a
+[OMP] ergo: 7 performance-core threads instead of 22 logical CPUs (15 physical cores, the efficiency cores left out: the slowest thread sets the pace of every matmul); set OMP_NUM_THREADS=<n> to override
+[ergo] dense trunk 21.87 GB (int8), expert 35.7 MB, cache 18/layer = 40.43 GB at most
+[ergo] 64 layers (48 sliding window 512, 16 global), 256 experts top-8, cache 18/layer, ctx 4096 -- loaded in 81.16s, rss 20.84 GB
+[ergo] ppl 6.4217 over 53 predicted tokens (nll 1.85968)
+[ergo] prefill 54 tokens 42.10s, decode 48 tokens 70.27s (0.683 tok/s), rss 39.29 GB
+[ergo] decode experts: 14293 hits 9395 misses (60.3% hit), 334.95 GB read at 12.92 GB/s
+[ergo] decode time: expert reads 25.93s, expert matmuls 38.39s, shared expert 1.80s, router 0.93s, attention 2.54s, dense MLP 0.10s, head 0.37s, other 0.21s
+=== 010_F2_mir_prose  output sha256 9b136c7366c933c65b7960864f62c18404755a26aec5ef857250ca94a29ff24a
+[OMP] ergo: 7 performance-core threads instead of 22 logical CPUs (15 physical cores, the efficiency cores left out: the slowest thread sets the pace of every matmul); set OMP_NUM_THREADS=<n> to override
+[ergo MIRROR] /nvme2/ergo: 17 of 65 shards (drive 1)
+[ergo MIRROR] probe: drive 0 5.29 GB/s | drive 1 5.81 GB/s
+[ergo MIRROR] 2 drives | read split 48% / 52% (startup probe)
+[ergo] dense trunk 21.87 GB (int8), expert 35.7 MB, cache 18/layer = 40.43 GB at most
+[ergo] 64 layers (48 sliding window 512, 16 global), 256 experts top-8, cache 18/layer, ctx 4096 -- loaded in 81.37s, rss 20.84 GB
+[ergo] ppl 6.4217 over 53 predicted tokens (nll 1.85968)
+[ergo] prefill 54 tokens 40.11s, decode 48 tokens 64.63s (0.743 tok/s), rss 39.40 GB
+[ergo] decode experts: 14293 hits 9395 misses (60.3% hit), 334.95 GB read at 14.98 GB/s
+[ergo] decode time: expert reads 22.35s, expert matmuls 36.44s, shared expert 1.79s, router 0.88s, attention 2.50s, dense MLP 0.10s, head 0.37s, other 0.19s
+[ergo MIRROR] reads: primary 146403 (434.88 GB) | mirror1 35277 (105.14 GB)
+=== 011_F2_mir_prose  output sha256 9b136c7366c933c65b7960864f62c18404755a26aec5ef857250ca94a29ff24a
+[OMP] ergo: 7 performance-core threads instead of 22 logical CPUs (15 physical cores, the efficiency cores left out: the slowest thread sets the pace of every matmul); set OMP_NUM_THREADS=<n> to override
+[ergo MIRROR] /nvme2/ergo: 17 of 65 shards (drive 1)
+[ergo MIRROR] probe: drive 0 5.07 GB/s | drive 1 5.18 GB/s
+[ergo MIRROR] 2 drives | read split 50% / 50% (startup probe)
+[ergo] dense trunk 21.87 GB (int8), expert 35.7 MB, cache 18/layer = 40.43 GB at most
+[ergo] 64 layers (48 sliding window 512, 16 global), 256 experts top-8, cache 18/layer, ctx 4096 -- loaded in 82.33s, rss 20.84 GB
+[ergo] ppl 6.4217 over 53 predicted tokens (nll 1.85968)
+[ergo] prefill 54 tokens 41.52s, decode 48 tokens 64.03s (0.750 tok/s), rss 39.38 GB
+[ergo] decode experts: 14293 hits 9395 misses (60.3% hit), 334.95 GB read at 15.02 GB/s
+[ergo] decode time: expert reads 22.29s, expert matmuls 35.95s, shared expert 1.78s, router 0.86s, attention 2.48s, dense MLP 0.09s, head 0.37s, other 0.19s
+[ergo MIRROR] reads: primary 147806 (439.85 GB) | mirror1 33874 (100.16 GB)
+=== 012_F2_dflt_prose  output sha256 9b136c7366c933c65b7960864f62c18404755a26aec5ef857250ca94a29ff24a
+[OMP] ergo: 7 performance-core threads instead of 22 logical CPUs (15 physical cores, the efficiency cores left out: the slowest thread sets the pace of every matmul); set OMP_NUM_THREADS=<n> to override
+[ergo] dense trunk 21.87 GB (int8), expert 35.7 MB, cache 18/layer = 40.43 GB at most
+[ergo] 64 layers (48 sliding window 512, 16 global), 256 experts top-8, cache 18/layer, ctx 4096 -- loaded in 79.64s, rss 20.84 GB
+[ergo] ppl 6.4217 over 53 predicted tokens (nll 1.85968)
+[ergo] prefill 54 tokens 41.36s, decode 48 tokens 69.80s (0.688 tok/s), rss 39.29 GB
+[ergo] decode experts: 14293 hits 9395 misses (60.3% hit), 334.95 GB read at 12.99 GB/s
+[ergo] decode time: expert reads 25.79s, expert matmuls 38.12s, shared expert 1.82s, router 0.91s, attention 2.49s, dense MLP 0.10s, head 0.37s, other 0.21s
+=== 013_F2_dflt_prose  output sha256 9b136c7366c933c65b7960864f62c18404755a26aec5ef857250ca94a29ff24a
+[OMP] ergo: 7 performance-core threads instead of 22 logical CPUs (15 physical cores, the efficiency cores left out: the slowest thread sets the pace of every matmul); set OMP_NUM_THREADS=<n> to override
+[ergo] dense trunk 21.87 GB (int8), expert 35.7 MB, cache 18/layer = 40.43 GB at most
+[ergo] 64 layers (48 sliding window 512, 16 global), 256 experts top-8, cache 18/layer, ctx 4096 -- loaded in 82.96s, rss 20.84 GB
+[ergo] ppl 6.4217 over 53 predicted tokens (nll 1.85968)
+[ergo] prefill 54 tokens 41.64s, decode 48 tokens 68.98s (0.696 tok/s), rss 39.29 GB
+[ergo] decode experts: 14293 hits 9395 misses (60.3% hit), 334.95 GB read at 12.89 GB/s
+[ergo] decode time: expert reads 25.98s, expert matmuls 37.14s, shared expert 1.78s, router 0.90s, attention 2.51s, dense MLP 0.09s, head 0.37s, other 0.19s
+=== 014_F2_mir_prose  output sha256 9b136c7366c933c65b7960864f62c18404755a26aec5ef857250ca94a29ff24a
+[OMP] ergo: 7 performance-core threads instead of 22 logical CPUs (15 physical cores, the efficiency cores left out: the slowest thread sets the pace of every matmul); set OMP_NUM_THREADS=<n> to override
+[ergo MIRROR] /nvme2/ergo: 17 of 65 shards (drive 1)
+[ergo MIRROR] probe: drive 0 5.14 GB/s | drive 1 5.30 GB/s
+[ergo MIRROR] 2 drives | read split 49% / 51% (startup probe)
+[ergo] dense trunk 21.87 GB (int8), expert 35.7 MB, cache 18/layer = 40.43 GB at most
+[ergo] 64 layers (48 sliding window 512, 16 global), 256 experts top-8, cache 18/layer, ctx 4096 -- loaded in 82.79s, rss 20.84 GB
+[ergo] ppl 6.4217 over 53 predicted tokens (nll 1.85968)
+[ergo] prefill 54 tokens 41.16s, decode 48 tokens 64.84s (0.740 tok/s), rss 39.37 GB
+[ergo] decode experts: 14293 hits 9395 misses (60.3% hit), 334.95 GB read at 15.35 GB/s
+[ergo] decode time: expert reads 21.82s, expert matmuls 37.15s, shared expert 1.79s, router 0.89s, attention 2.51s, dense MLP 0.10s, head 0.37s, other 0.20s
+[ergo MIRROR] reads: primary 147520 (439.53 GB) | mirror1 34160 (100.48 GB)
+=== 015_F2_mir_prose  output sha256 9b136c7366c933c65b7960864f62c18404755a26aec5ef857250ca94a29ff24a
+[OMP] ergo: 7 performance-core threads instead of 22 logical CPUs (15 physical cores, the efficiency cores left out: the slowest thread sets the pace of every matmul); set OMP_NUM_THREADS=<n> to override
+[ergo MIRROR] /nvme2/ergo: 17 of 65 shards (drive 1)
+[ergo MIRROR] probe: drive 0 4.85 GB/s | drive 1 4.83 GB/s
+[ergo MIRROR] 2 drives | read split 50% / 50% (startup probe)
+[ergo] dense trunk 21.87 GB (int8), expert 35.7 MB, cache 18/layer = 40.43 GB at most
+[ergo] 64 layers (48 sliding window 512, 16 global), 256 experts top-8, cache 18/layer, ctx 4096 -- loaded in 80.37s, rss 20.84 GB
+[ergo] ppl 6.4217 over 53 predicted tokens (nll 1.85968)
+[ergo] prefill 54 tokens 39.48s, decode 48 tokens 65.43s (0.734 tok/s), rss 39.35 GB
+[ergo] decode experts: 14293 hits 9395 misses (60.3% hit), 334.95 GB read at 15.16 GB/s
+[ergo] decode time: expert reads 22.09s, expert matmuls 37.44s, shared expert 1.81s, router 0.91s, attention 2.50s, dense MLP 0.10s, head 0.37s, other 0.21s
+[ergo MIRROR] reads: primary 148080 (434.27 GB) | mirror1 33600 (105.74 GB)
+=== 016_F2_dflt_prose  output sha256 9b136c7366c933c65b7960864f62c18404755a26aec5ef857250ca94a29ff24a
+[OMP] ergo: 7 performance-core threads instead of 22 logical CPUs (15 physical cores, the efficiency cores left out: the slowest thread sets the pace of every matmul); set OMP_NUM_THREADS=<n> to override
+[ergo] dense trunk 21.87 GB (int8), expert 35.7 MB, cache 18/layer = 40.43 GB at most
+[ergo] 64 layers (48 sliding window 512, 16 global), 256 experts top-8, cache 18/layer, ctx 4096 -- loaded in 81.47s, rss 20.84 GB
+[ergo] ppl 6.4217 over 53 predicted tokens (nll 1.85968)
+[ergo] prefill 54 tokens 42.23s, decode 48 tokens 69.04s (0.695 tok/s), rss 39.29 GB
+[ergo] decode experts: 14293 hits 9395 misses (60.3% hit), 334.95 GB read at 12.82 GB/s
+[ergo] decode time: expert reads 26.13s, expert matmuls 37.05s, shared expert 1.79s, router 0.90s, attention 2.51s, dense MLP 0.10s, head 0.37s, other 0.19s

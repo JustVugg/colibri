@@ -23,6 +23,7 @@ what follows, but the sister engines read their own:
 | `qwenimage` | `c/qwenimage.c` | `COLI_IMG_*`, `QWENIMAGE_*` and `QIV_PROFILE` |
 | `deepseek_v41` | `c/deepseek_v41.c` | the `V41_*` family and the Vulkan expert tier's `COLI_VK_TIER*`: see [DeepSeek V4.1 engine](#deepseek-v41-engine-deepseek_v41) |
 | `mimo` | `c/mimo.c` | the `MIMO_*` family, and the Vulkan expert tier's `COLI_VK_TIER*`: see [MiMo-V2.6 engine](#mimo-v26-engine-mimo) |
+| `ergo` | `c/ergo.c` | the `ERGO_*` family, and `COLI_CUDA` / `COLI_CUDA_DENSE_GB` for its dense trunk: see [Ergo engine](#ergo-engine-ergo) |
 
 Setting an `INK_*` variable while running `colibri` does nothing, and vice
 versa; the startup registry warns about that mismatch. A few variables are genuinely shared because
@@ -259,7 +260,7 @@ re-measuring. Details that matter when you meet this file in the wild:
 | Variable | Default | Effect |
 |---|---|---|
 | `COLI_MODEL_DIRS` | unset | SPLIT the model across 2+ drives: a `;`/`,`-separated list of extra directories, each holding a **distinct** subset of the `.safetensors` shards (no duplication). Shards act as a search path — every shard is read from whichever drive holds it, so concurrent expert loads parallelise across drives and combined capacity is used. Scales to N drives. Metadata (config/tokenizer/`.coli_usage`) stays in the primary `COLI_MODEL` dir. Pairs well with `PIPE=1` (concurrent loaders) + `DIRECT=1`. Distinct from — and composable with — `COLI_MODEL_MIRROR`: the mirror is matched per-shard by basename against the merged (split) index, so a mirror dir may hold a copy of any subset of the split's shards. |
-| `COLI_MODEL_MIRROR` | unset | `;`/`,`-separated list of directories, each a byte-identical (read-only) copy of the model on another drive; expert reads split across the primary and every mirror. Partial mirrors work (only the shards present are used). qwen38 mirrors its expert sidecar only (`<dir>/experts-*/`, a copy of the sidecar directory), one record from one drive by a hash of (layer, expert); see [qwen38.md](qwen38.md#the-sidecar-on-several-drives). kimi_k3 sends the O_DIRECT expert reads of each batch round-robin over the drives by weight (buffered reads: one drive per expert by the hash); see [kimi_k3.md](kimi_k3.md#streaming-design). |
+| `COLI_MODEL_MIRROR` | unset | `;`/`,`-separated list of directories, each a byte-identical (read-only) copy of the model on another drive; expert reads split across the primary and every mirror. Partial mirrors work (only the shards present are used). qwen38 mirrors its expert sidecar only (`<dir>/experts-*/`, a copy of the sidecar directory), one record from one drive by a hash of (layer, expert); see [qwen38.md](qwen38.md#the-sidecar-on-several-drives). kimi_k3 sends the O_DIRECT expert reads of each batch round-robin over the drives by weight (buffered reads: one drive per expert by the hash); see [kimi_k3.md](kimi_k3.md#streaming-design). ergo does the same with each chunk its reader pool queues (buffered reads stay on the primary); see [ergo.md](ergo.md#environment). |
 | `COLI_DISK_WEIGHTS` | unset (startup bandwidth probe) | Split ratio `<primary>,<mirror>[,<mirror2>...]` — one positive weight per drive (e.g. `1,1` for 50/50, `9,3` for a fast+slow pair, `1,1,1` for a 3-way mirror). Unset = probe every drive with the engine's own access pattern at startup. qwen38 does not probe: unset means equal shares, and a list that is not one positive weight per drive is refused. |
 | `SNAP_MIRROR` | unset | Legacy alias for `COLI_MODEL_MIRROR`, consulted only when that is unset or empty. |
 | `COLI_MIR_STRIPE` | see source | Stripe granularity for splitting a single expert read across mirror replicas. |
@@ -986,6 +987,32 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `PF_CHUNK` | `8` | qwen36 with a GGUF, a prompt step's routed experts: the cache misses of the next `PF_CHUNK` experts are read from the disk at once, a queue depth of up to `PF_CHUNK` (clamped to [1, 64] and to half a layer's cache, so nothing read ahead is evicted before it is used). A decode step's misses are read at once the same way. The output does not change, only the order the reads are served in. `PAR_LOAD=0` reads them one at a time, as before. |
 | `PF_AHEAD` | on | qwen36 with a GGUF: while a prompt step computes a chunk of experts, the PILOT pool reads the next chunk's misses (`PF_CHUNK`). `0`: off. |
 | `PILOT_THREADS` | `1` | qwen36: the threads of the PILOT prefetch pool, which share its queue (clamped to [1, 16]). |
+
+## Ergo engine (`ergo`)
+
+Read **only** by `c/ergo.c`. See [ergo.md](ergo.md).
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ERGO_DENSE_BITS` | 0 | Ergo: 0 keeps the dense weights as released (BF16), exact, ~43 GB on the full model; 8 is int8 per row, half of that, not exact (what lets the trunk and an expert cache share 64 GB, and the form the CUDA path takes); 32 is f32, the oracle's configuration. |
+| `ERGO_CAP` | 64 | Ergo: expert cache slots per layer when no argument gives one; never below one routing step. A slot is ~36 MB on the full model. |
+| `ERGO_CUDA_DROP_HOST` | 0 | Ergo, `CUDA=1` build with `COLI_CUDA=1`: 1 uploads the dense matrices at start and frees each host copy the card took, so the RAM goes to the expert cache. A matrix past `COLI_CUDA_DENSE_GB` keeps its host copy. |
+| `ERGO_IDOT` | 0 | Ergo: 1 quantizes the expert matmuls' activations to int8 per 32 (faster, not exact). |
+| `ERGO_DIRECT` | 1 | Ergo: 0 reads experts through the page cache instead of `O_DIRECT`. |
+| `ERGO_READ_THREADS` | 8 | Ergo: parallel expert reads per layer (the reader pool's size). |
+| `ERGO_READ_CHUNK_KB` | 4096 | Ergo, with `ERGO_OVERLAP=1`: the reader pool reads misses in chunks of this many KB (a multiple of 4), expert by expert, so the first lands early and computes while the rest arrive; 0 gives each thread a whole expert. |
+| `ERGO_OVERLAP` | 1 | Ergo: 1 reads a layer's missing experts in a background pool while the resident ones compute, and computes each as it lands; 0 reads them all first. Same output either way. With 1, the "expert reads" timer counts only the wait the compute could not hide. |
+| `ERGO_CHUNK` | 64 | Ergo: prompt tokens per prefill block. |
+| `ERGO_CTX` | `CTX`, else 8192 | Ergo: context the KV cache is sized for, capped by the checkpoint. |
+| `ERGO_BOS` | 0 | Ergo: 1 puts `<bos>` before a `--prompt` (the release's tokenizer_config.json adds none, and the chat format has none). |
+| `ERGO_PPL` | 0 | Ergo: 1 prints the prompt's teacher-forced perplexity -- a quality number beside every speed number. |
+| `ERGO_PREDICT` | 0 | Ergo, a measurement: 1 guesses each MoE layer's experts from the residual it receives (before its attention) and prints how many of the actual picks were in the top 8 / 16 / 24 guesses (lag 0, a lead of one attention); it also guesses the next MoE layer's experts from that same residual (lag 1, a lead of a whole layer) -- how far ahead experts could be read. Output unchanged. |
+| `ERGO_LOGITS` | unset | Ergo, oracle: dump every prompt position's logits (f32) to this file. |
+| `ERGO_TRACE` | unset | Ergo, oracle: dump the residual after the embedding and after every layer of the first block. |
+| `ERGO_LAYERS` | unset | Ergo, checking aid: only the first N layers, then the head (tools/ergo_real_check.py). |
+| `ERGO_DIRS` | unset | Ergo: extra directories holding shards. |
+| `ERGO_EVICT` | lfu | Ergo: which cached expert a miss replaces. `lfu` the lowest score, every expert's score decaying by `ERGO_EVICT_DECAY` each routing step and gaining 1 each time it is routed (the least recently used of a tie); `lru` the least recently used. Same output either way. |
+| `ERGO_EVICT_DECAY` | 0.95 | Ergo, with `ERGO_EVICT=lfu`: the per-step decay of the expert scores, above 0 and below 1. |
 
 ## OLMoE engine (`olmoe`)
 

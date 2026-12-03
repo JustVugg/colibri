@@ -133,7 +133,7 @@ class FamilyRegistryTest(unittest.TestCase):
         # ("bad submit header"). Neither is published metadata: they describe the engine
         # link, not the user surface.
         by_id, _ = _build_registry(FAMILIES)
-        for family_id, echo, gbytes in (("glm", True, True), ("mimo", True, True),
+        for family_id, echo, gbytes in (("glm", True, True), ("mimo", True, True), ("ergo", False, True),
                                         ("qwen36", True, False), ("inkling", False, False),
                                         ("kimi", False, False), ("olmoe", False, False)):
             with self.subTest(family=family_id):
@@ -1165,6 +1165,11 @@ class FamilyRegistryTest(unittest.TestCase):
             "deepseek_v41": "hello {world}",
             # MiMo-V2.6: render_chat_mimo's cue with thinking on (its template's default)
             "mimo": "<|im_start|>user\nhello {world}<|im_end|><|im_start|>assistant\n<think>",
+            # Ergo: render_chat_ergo's cue with thinking on -- the template's default system
+            # turn, the user turn, and the <ctrl1> the model opens its reasoning with
+            "ergo": "System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that "
+                    "is good at everything. Do not present yourself as a real human being; act as a "
+                    "helpful assistant.<ctrl100>\nUser<ctrl0>hello {world}<ctrl100>\nAssistant<ctrl0><ctrl1>",
             # An image model has no chat template and nothing to tune; the
             # template is the identity and `coli tune` refuses the modality.
             "qwen_image": "hello {world}",

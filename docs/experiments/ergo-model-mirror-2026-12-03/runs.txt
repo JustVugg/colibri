@@ -1,0 +1,9 @@
+tag	block	arm	domain	ngen	rc	wall_s	tok_s	hit_pct	ppl	GB_read	reads_s	expmm_s	shared/attn_s
+009_F2_dflt_prose	F2	dflt	prose	48	0	195	0.683	60.3	6.4217	334.95	25.93	38.39	1.80/2.54
+010_F2_mir_prose	F2	mir	prose	48	0	188	0.743	60.3	6.4217	334.95	22.35	36.44	1.79/2.50
+011_F2_mir_prose	F2	mir	prose	48	0	189	0.750	60.3	6.4217	334.95	22.29	35.95	1.78/2.48
+012_F2_dflt_prose	F2	dflt	prose	48	0	193	0.688	60.3	6.4217	334.95	25.79	38.12	1.82/2.49
+013_F2_dflt_prose	F2	dflt	prose	48	0	195	0.696	60.3	6.4217	334.95	25.98	37.14	1.78/2.51
+014_F2_mir_prose	F2	mir	prose	48	0	190	0.740	60.3	6.4217	334.95	21.82	37.15	1.79/2.51
+015_F2_mir_prose	F2	mir	prose	48	0	187	0.734	60.3	6.4217	334.95	22.09	37.44	1.81/2.50
+016_F2_dflt_prose	F2	dflt	prose	48	0	194	0.695	60.3	6.4217	334.95	26.13	37.05	1.79/2.51
