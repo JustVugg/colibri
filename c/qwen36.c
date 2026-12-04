@@ -8579,37 +8579,100 @@ static uint64_t c30e_hash_bytes(uint64_t h, const void *data, size_t len) {
     for (size_t i = 0; i < len; i++) { h ^= p[i]; h *= UINT64_C(1099511628211); }
     return h;
 }
+/* Bounded numeric state sample, diagnostic only. The hash trace below is kept
+ * byte-for-byte unchanged; this writes a SEPARATE file so a hash-only harness
+ * cannot be affected. Every line is capped at C30E_NUMERIC_CAP values per
+ * layer/kind, taken by direct indexing (no whole-state copy or extra dump). */
+#define C30E_NUMERIC_CAP 64
+static void c30e_numeric_values(FILE *f, const char *event, int pos, int layer,
+                                const char *kind, const void *base, int n, size_t es) {
+    fprintf(f, "%s pos=%d layer=%d kind=%s n=%d", event, pos, layer, kind, n);
+    for (int j = 0; j < n; j++) {
+        float v;
+        if (es == sizeof(uint16_t)) v = f16_to_f32(((const uint16_t *)base)[j]);
+        else memcpy(&v, (const char *)base + (size_t)j * sizeof(float), sizeof v);
+        fprintf(f, " %.9g", v);
+    }
+    fputc('\n', f);
+}
+static unsigned long long c30e_numeric_layer_mask(const Cfg *c) {
+    const char *e = getenv("C30E_STATE_LAYERS");
+    unsigned long long mask = c->n_layers >= 64 ? ~UINT64_C(0)
+                                                : ((UINT64_C(1) << c->n_layers) - 1);
+    if (!e || !*e) return mask;
+    mask = 0;
+    const char *p = e;
+    while (*p) {
+        char *end = NULL;
+        long v = strtol(p, &end, 10);
+        if (end == p) break;
+        if (v >= 0 && v < 64) mask |= UINT64_C(1) << v;
+        p = end;
+        if (*p == ',') p++;
+    }
+    return mask;
+}
 static void c30e_state_trace(Model *m, int pos, int S, const char *event) {
     const char *path = getenv("C30E_STATE_TRACE");
-    if (!path || !*path) return;
+    const char *npath = getenv("C30E_STATE_NUMERIC");
+    if ((!path || !*path) && (!npath || !*npath)) return;
     const char *from = getenv("C30E_TRACE_FROM");
     if (from && pos < atoi(from)) return;
-    FILE *f = fopen(path, "a");
-    if (!f) return;
+    FILE *f = path && *path ? fopen(path, "a") : NULL;
+    FILE *nf = npath && *npath ? fopen(npath, "a") : NULL;
+    if (!f && !nf) return;
     Cfg *c = &m->c;
     const uint64_t seed = UINT64_C(14695981039346656037);
-    fprintf(f, "%s pos=%d rows=%d kv_len=%d prefix_len=%d\n",
-            event, pos, S, m->kv_len, m->kvp.len);
+    int nn = 8;
+    const char *ne = getenv("C30E_STATE_NUMERIC_N");
+    if (ne && *ne) {
+        long v = strtol(ne, NULL, 10);
+        if (v > 0) nn = v > C30E_NUMERIC_CAP ? C30E_NUMERIC_CAP : (int)v;
+    }
+    const unsigned long long lmask = c30e_numeric_layer_mask(c);
+    if (f) fprintf(f, "%s pos=%d rows=%d kv_len=%d prefix_len=%d\n",
+                   event, pos, S, m->kv_len, m->kvp.len);
+    if (nf) fprintf(nf, "%s pos=%d rows=%d kv_len=%d prefix_len=%d ncap=%d\n",
+                    event, pos, S, m->kv_len, m->kvp.len, nn);
     for (int i = 0; i < c->n_layers; i++) {
         uint64_t rec = seed, conv = seed, kv = seed;
         if (!c->is_attn[i]) {
-            rec = c30e_hash_bytes(seed, m->DN_rec[i], q36_rec_cells(c) * sizeof(float));
-            conv = c30e_hash_bytes(seed, m->DN_conv[i],
-                                    (size_t)c->dn_conv_dim * (c->dn_convk - 1) * sizeof(float));
+            size_t nr = q36_rec_cells(c);
+            size_t nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
+            if (f) {
+                rec = c30e_hash_bytes(seed, m->DN_rec[i], nr * sizeof(float));
+                conv = c30e_hash_bytes(seed, m->DN_conv[i], nc * sizeof(float));
+            }
+            if (nf && i < 64 && (lmask >> i) & 1) {
+                int nrp = nr > (size_t)nn ? nn : (int)nr;
+                int ncp = nc > (size_t)nn ? nn : (int)nc;
+                c30e_numeric_values(nf, event, pos, i, "rec", m->DN_rec[i], nrp, sizeof(float));
+                c30e_numeric_values(nf, event, pos, i, "conv", m->DN_conv[i], ncp, sizeof(float));
+            }
         } else if (m->K[i] && m->V[i]) {
-            int es = q36_kv_es(), end = m->kv_len;
-            for (int t = 0; t < end; t++)
+            int es = (int)q36_kv_es(), end = m->kv_len;
+            if (f) for (int t = 0; t < end; t++)
                 for (int h = 0; h < c->kv_heads; h++) {
                     size_t off = (size_t)q36_kv_at(m, i, h, t) * es;
                     size_t bytes = (size_t)c->k_head_dim * es;
                     kv = c30e_hash_bytes(kv, (const char *)m->K[i] + off, bytes);
                     kv = c30e_hash_bytes(kv, (const char *)m->V[i] + off, bytes);
                 }
+            if (nf && i < 64 && end > 0 && (lmask >> i) & 1) {
+                size_t off = (size_t)q36_kv_at(m, i, 0, end - 1) * es;
+                int dp = c->k_head_dim > nn ? nn : c->k_head_dim;
+                const char *kb = (const char *)m->K[i] + off;
+                const char *vb = (const char *)m->V[i] + off;
+                c30e_numeric_values(nf, event, pos, i, "kvK", kb, dp, q36_kv_es());
+                c30e_numeric_values(nf, event, pos, i, "kvV", vb, dp, q36_kv_es());
+            }
         }
-        fprintf(f, "%d %016llx %016llx %016llx\n", i,
-                (unsigned long long)rec, (unsigned long long)conv, (unsigned long long)kv);
+        if (f) fprintf(f, "%d %016llx %016llx %016llx\n", i,
+                       (unsigned long long)rec, (unsigned long long)conv,
+                       (unsigned long long)kv);
     }
-    fclose(f);
+    if (f) fclose(f);
+    if (nf) fclose(nf);
 }
 static void c30e_snapshot_trace(Model *m, int pos, const char *event) {
     const char *path = getenv("C30E_SNAPSHOT_TRACE");

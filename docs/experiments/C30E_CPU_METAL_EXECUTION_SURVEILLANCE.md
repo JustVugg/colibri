@@ -2883,6 +2883,98 @@ backend-control, verify-control or trace hooks; those exist only in private
 artifacts and arithmetic contracts were not modified. E1 remains unqualified;
 independent review is still required; no E2 or C31 work began.
 
+#### Metal memory-pressure investigation and bounded fixtures (from `e6b082ad`, 2026-12-04)
+
+**Source separation (no model run).** Five mechanisms were separated by reading
+the current source; none was changed:
+
+1. **Initialization** — `coli_metal_init()` (`backend_metal.mm:1303-1421`) creates
+   the device, one command queue, the compute pipelines, and two small constant
+   buffers (`g_iq2_grid`, `g_iq2_signs`), plus an optional `MTLResidencySet`.
+   These are bounded fixed costs, not a multi-gigabyte allocation.
+2. **Zero-copy registration** — `q36_iq2_zc_register()`
+   (`qwen36.c:4828-4919`) builds page-aligned ranges over the already
+   file-mapped gate/up tensors and calls `coli_metal_register_ranges()`. It
+   performs **no host allocation or copy** on this path; the engine merely
+   reports the interval count and bytes (`78` intervals, `5149.22 MiB` in the
+   stopped Metal arm). The copied-slot path `q36_iq2_gq_alloc()`
+   (`qwen36.c:449-462`, used when `Q36_GQ_ZC=0`) is different: it does
+   `posix_memalign` + `memset` + register, so it *does* allocate host pages.
+3. **Backend registration** — `coli_metal_register_ranges()`
+   (`backend_metal.mm:1464-1484`) validates and publishes
+   `newBufferWithBytesNoCopy` slabs over the caller's mapping. `stage_registration()`
+   checks alignment, `maxBufferLength` and overlap; duplicate ranges are
+   idempotent. It allocates no scratch and does not itself fault pages in.
+4. **Physical page residency** — the wrapped file pages become physically
+   resident when the GPU actually reads them (the mapping uses `MADV_RANDOM`).
+   This is the plausible route by which a 5 GiB registered range raises memory
+   pressure, but it is distinct from metadata registration.
+5. **Actual dispatch scratch** — kernels allocate transient Managed/shared
+   buffers per call (`cpubuf()` at `backend_metal.mm:3046-3052`, `coli_metal_add()`
+   at `3077-3098`, matmul/MoE/attention buffers at `1743-1744`, `2345-2349`,
+   `3001-3004` and others). These are real physical pages during execution.
+
+`coli_metal_mem_info()` (`backend_metal.mm:1697-1706`) reports only
+`[g_dev currentAllocatedSize]` and `recommendedMaxWorkingSetSize`: **not** host
+RSS or swap, and it returns 0 after shutdown (so post-shutdown lines in a log
+carry the last live value, not a post-shutdown measurement).
+
+**Timing evidence against the registration hypothesis.** In the stopped
+`metal-ordinary` log, `IQ2 expert zero-copy registered: 78 interval(s),
+5149.22 MiB` and `RSS after load: 1.64 GB` both appear before `resident weights
+loaded in 3.1s`. The sampler recorded swap flat at `2429.94 MiB` at t=0,1,2,3 s
+while free% fell 50→38%; swap then jumped to `2609.38 MiB` at t=4.1 s and
+`3090.19 MiB` at t=5.1 s, i.e. **after** init and registration, during
+execution. The `cpu-ordinary` arm had `registration_state=0`, peaked at
+`4.45 GB` RSS and never swapped. Registration metadata is therefore **not
+temporally correlated** with the surge; page-in of registered ranges during GPU
+reads and per-dispatch scratch remain the live hypotheses. Causation is not
+claimed: no full-target rerun was performed.
+
+**Bounded fixture results (no model load).** `c/tests/c30e_e1_resource_phases.c`
+exercises the real backend API in one small process; `c/tools/c30e_e1_resource_runner.py`
+samples system free%/swap at every phase boundary and records provenance.
+
+- `fixture-v3` (cpu 4 MiB, map 8 MiB untouched, 262144 elems × 4 iters):
+  CPU baseline RSS 5.67→9.88 MB, GPU 0; Metal init RSS 9.88→17.84 MB, GPU used
+  0→475136 B; registration RSS +16 KB but GPU used →8,863,744 B; dispatch RSS
+  →22.79 MB, GPU →9,125,888 B; teardown RSS →22.77 MB. Swap unchanged at
+  3050.19 MiB.
+- `fixture-touch-v1` (map 32 MiB **touched**, 524288 elems × 8 iters):
+  registration RSS 17.81→51.36 MB (+33.55 MB) and GPU 475136→34,029,568 B;
+  dispatch RSS →60.49 MB; teardown RSS →26.89 MB. Swap unchanged.
+- Interpretation: no-copy registration inflates Metal's `currentAllocatedSize`
+  by roughly the mapped length even when pages are untouched, while host RSS
+  grows mainly when those pages are faulted in; the small dispatch adds a modest
+  transient increment. All are bounded and none induced swap. This does **not**
+  reproduce or explain the 5 GiB full-model surge; it only separates the
+  mechanisms and provides a reusable independent test. `fixture-v1` (build
+  failure) and `fixture-v2` (harness dropped trailing phase lines) are preserved
+  but superseded and are not used as evidence.
+
+**Numeric gap closed in source, validated on fixtures.** `c30e_state_trace()`
+now also writes a separate `C30E_STATE_NUMERIC` file with capped float samples
+(`rec`, `conv`, last-token `kvK`/`kvV`, cap 64 per layer/kind) at the existing
+checkpoints; the hash trace is byte-for-byte unchanged. The new tool
+`c/tools/c30e_e1_state_compare.py` reports per-checkpoint differences and
+missing pairs without changing any tolerance. `c/tools/c30e_e1_numeric_fixture_runner.py`
+built and ran `c/tests/c30e_e1_numeric_state_fixture.c` on a synthetic two-layer
+Model: hash trace 3 lines, numeric trace 5 lines, `n=8` capped, all values
+finite, expected kinds present, self-comparison exact (`VALID=True`). The
+private `qwen36-trace-v16` predates this instrumentation, so no historical
+numeric CPU/Metal comparison exists yet; a gated rebuild is required.
+
+**Preservation.** The probe, comparison, numeric and resource harnesses and
+reproducibility instructions are now versioned under `c/tools/` and
+`docs/experiments/C30E_E1_REPRODUCIBILITY.md`, with parameterized paths. Raw
+evidence was copied from `/private/var/folders/.../T/opencode/` to the durable,
+non-Git root `/Users/creemac/colibri/c30e-e1-evidence` (including the hash-verified
+`qwen36-trace-v16` and `prefix36.json`). No model was reloaded, no
+experimental process remains, and Ollama was untouched. Registration policy,
+paging strategy, arithmetic, acceptance tolerances and the speculation safety
+gate were not changed. E1 remains unqualified; independent reproduction and
+review are still required; no E2 or C31 work began.
+
 ### Phase E2 — unified observer implementation and deterministic checks
 
 - Add trace interfaces behind a disabled-by-default build/runtime gate, bounded
