@@ -155,15 +155,18 @@ int  qt_dn_gpu_step(int layer, const float *x, float *out, const float *egh, con
 int  qt_dense_init(const int8_t *q, const float *sc, int I, int O, int device);
 /* The same three with the tensor's format: 1 int8 rows (scales sc), 100 + ggml type a GGUF's
  * blocks as the file has them (sc NULL: the backend's block formats, coli_cuda_block_elems);
- * a block format's rows from rows instead of w where rows is not NULL. */
-int  qt_dense_init_fmt(const void *w, const QtRows *rows, const float *sc, int fmt, int I, int O, int device);
-int  qt_lmhead_init_fmt(const void *w, const QtRows *rows, const float *sc, int fmt, int I, int O);
-int  qt_dnproj_init_fmt(int layer, const void *w, const QtRows *rows, const float *sc, int fmt, int I, int O, int device);
-/* A GGUF whose qkv and z rows have different ggml types (unsloth's dynamic mixes, in about
- * half of a Qwen3.8-27B's DeltaNet layers): qt_dnproj_init_fmt takes qkv's rows alone and this
- * z's, each in its own type, on the same device; qt_dnproj_matmul_batch still answers qkv ++ z.
+ * a block format's rows from rows instead of w where rows is not NULL.
+ * gs: a GGUF matrix's per-tensor scale (its <name>.scale, 1 without one) on every output, set on
+ * the device's tensor (coli_cuda_tensor_set_out_scale); a backend that cannot take it leaves the
+ * matrix on the CPU. */
+int  qt_dense_init_fmt(const void *w, const QtRows *rows, const float *sc, int fmt, int I, int O, int device, float gs);
+int  qt_lmhead_init_fmt(const void *w, const QtRows *rows, const float *sc, int fmt, int I, int O, float gs);
+int  qt_dnproj_init_fmt(int layer, const void *w, const QtRows *rows, const float *sc, int fmt, int I, int O, int device, float gs);
+/* A GGUF whose qkv and z rows have different ggml types or scales (unsloth's dynamic mixes, or
+ * NVFP4 per-tensor scales): qt_dnproj_init_fmt takes qkv's rows alone and this
+ * z's, each in its own type and scale, on the same device; qt_dnproj_matmul_batch still answers qkv ++ z.
  * A failure takes the layer's qkv off the device too: one without the other is no projection. */
-int  qt_dnproj_z_init_fmt(int layer, const void *w, const QtRows *rows, int fmt, int I, int O, int device);
+int  qt_dnproj_z_init_fmt(int layer, const void *w, const QtRows *rows, int fmt, int I, int O, int device, float gs);
 int  qt_dense_matmul(int handle, float *y, const float *x, int I, int O);
 /* Row-major x[S,I] -> y[S,O], using the same resident int8 tensor. */
 int  qt_dense_matmul_batch(int handle, float *y, const float *x, int S, int I, int O);
@@ -185,6 +188,12 @@ struct ColiCudaTensor *qt_lmhead_tensor(int *dev);
  * callers must serialize init/shutdown with new work. */
 int  qt_init_fp8(int n_layers, int n_experts, int hidden, int inter,
                  int cap_experts_per_layer, int topk, const float *e4m3_lut);
+/* MXFP4 copy mode (Qwen3.8's experts-mxfp4/ sidecar), fp8's contract: experts go up as fmt 7
+ * (e2m1 nibbles [O,I/2], the low nibble the even column, and a ue8m0 byte per row and 32 inputs
+ * [O,ceil(I/32)]). qt_note's gs/us/ds carry those scale BYTES through the float* parameters, as
+ * coli_cuda_tensor_upload takes them. hidden and inter must be even (else 0: the CPU's). */
+int  qt_init_mxfp4(int n_layers, int n_experts, int hidden, int inter,
+                   int cap_experts_per_layer, int topk);
 int  qt_init(int n_layers, int n_experts, int hidden, int inter,
              int cap_experts_per_layer, int topk, int expert_gs,
              int expert_is_int4);
@@ -206,6 +215,8 @@ int  qt_vision_attention(float *out, const float *qkv, int n, int heads, int D, 
 int  qt_streaming(void);   /* copy mode: no pointer into the engine's slots is kept */
 int  qt_experts_on(void);  /* some device has room for experts (not trunk-only) */
 int  qt_is_resident(int layer, int eid);
+/* A layer's residency in one call: out[e] = 1 per resident expert (n_experts bytes); 0 = no tier for it. */
+int  qt_resident_row(int layer, uint8_t *out);
 void qt_shutdown(void);
 
 /* Call for each routed expert the CPU computes (pointers to the RAM slot:
@@ -215,6 +226,11 @@ void qt_shutdown(void);
  * hits') and may enqueue a background upload; in copy mode the bytes are
  * copied before this returns. */
 void qt_note(int layer, int eid,
+             const uint8_t *g4, const uint8_t *u4, const uint8_t *d4,
+             const float *gs, const float *us, const float *ds);
+/* qt_note for n computations of the same expert at once (a grouped prefill's rows):
+ * n heat, one promotion test and at most one copy. */
+void qt_note_n(int layer, int eid, uint32_t n,
              const uint8_t *g4, const uint8_t *u4, const uint8_t *d4,
              const float *gs, const float *us, const float *ds);
 
@@ -237,6 +253,10 @@ int qt_take_scaled(uint32_t mask, const float *val, int K, float *out, const flo
 int  qt_plan_fill(int *layers, int *eids, int max);
 /* A layer that routes nothing (Flint's dense layers): qt_plan_fill skips it. */
 void qt_layer_off(int layer);
+/* allow: n_layers x n_experts bytes, 1 = may be planned (qt_plan_fill, qt_fill_next keep
+ * their heat order over the allowed ones); NULL = every expert (the default). The caller
+ * keeps the table alive while the tier plans (qwen38's Q38_EXPERT_MASK). */
+void qt_plan_allow(const uint8_t *allow);
 void qt_note_planned(int layer, int eid,
              const uint8_t *g4, const uint8_t *u4, const uint8_t *d4,
              const float *gs, const float *us, const float *ds);
@@ -245,6 +265,17 @@ void qt_note_block(int layer, int eid,
              const uint8_t *g4, const uint8_t *u4, const uint8_t *d4,
              const float *gs, const float *us, const float *ds);
 void qt_fill_wait(void);   /* blocks until every enqueued upload is resident (not merely dequeued) */
+
+/* Direct-to-VRAM GGUF exact-arena wave warmstart (bypass RAM expert cache, single DMA per wave).
+ * max_slot is 0 when the warm start cannot run (one device, exact slots, every layer's rows a
+ * multiple of 4 bytes, a backend with coli_cuda_copy_async). A commit that fails (ok == 0, or the
+ * backend refuses the slot) returns the slot and leaves the expert planned with its reservation:
+ * the caller must still hand it to qt_note_planned. */
+int    qt_warm_gguf_ready(void);
+size_t qt_warm_gguf_max_slot(void);
+int    qt_warm_gguf_begin(int layer, int eid, int *dev_out, void **dev_ptr, size_t *ou_out, size_t *od_out,
+                          size_t *slot_out, int *aslot_out);
+int    qt_warm_gguf_commit(int layer, int eid, int aslot, int ok);
 
 /* Re-plan the resident set from the prompt's own routing. counts[] are this
  * prompt's routing counts per expert: for layer >= 0 one layer's ne counts
@@ -357,6 +388,7 @@ int  qt_chain_host_all(void);
 
 static inline int  qt_init(int a,int b,int c,int d,int e,int f,int g,int h){(void)h;(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;return 0;}
 static inline int  qt_init_fp8(int a,int b,int c,int d,int e,int f,const float*g){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;return 0;}
+static inline int  qt_init_mxfp4(int a,int b,int c,int d,int e,int f){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;return 0;}
 static inline int  qt_init_gguf(int a,int b,int c,int d,int e,int f,const int*g,const int*h,const size_t*i,const size_t*j,int k){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;return 0;}
 static inline int  qt_lmhead_init(const int8_t*a,const float*b,int c,int d){(void)a;(void)b;(void)c;(void)d;return 0;}
 static inline int  qt_lmhead_matmul(float*a,const float*b,int c,int d){(void)a;(void)b;(void)c;(void)d;return 0;}
@@ -385,10 +417,10 @@ static inline int  qt_dn_gpu_set_state(int a,const float*b,const float*c){(void)
 static inline int  qt_dn_gpu_get_state(int a,float*b,float*c){(void)a;(void)b;(void)c;return 0;}
 static inline int  qt_dn_gpu_step(int a,const float*b,float*c,const float*d,const float*e){(void)a;(void)b;(void)c;(void)d;(void)e;return 0;}
 static inline int  qt_dense_init(const int8_t*a,const float*b,int c,int d,int e){(void)a;(void)b;(void)c;(void)d;(void)e;return -1;}
-static inline int  qt_dense_init_fmt(const void*a,const QtRows*r,const float*b,int c,int d,int e,int f){(void)a;(void)r;(void)b;(void)c;(void)d;(void)e;(void)f;return -1;}
-static inline int  qt_lmhead_init_fmt(const void*a,const QtRows*r,const float*b,int c,int d,int e){(void)a;(void)r;(void)b;(void)c;(void)d;(void)e;return 0;}
-static inline int  qt_dnproj_init_fmt(int a,const void*b,const QtRows*r,const float*c,int d,int e,int f,int g){(void)a;(void)b;(void)r;(void)c;(void)d;(void)e;(void)f;(void)g;return 0;}
-static inline int  qt_dnproj_z_init_fmt(int a,const void*b,const QtRows*r,int c,int d,int e,int f){(void)a;(void)b;(void)r;(void)c;(void)d;(void)e;(void)f;return 0;}
+static inline int  qt_dense_init_fmt(const void*a,const QtRows*r,const float*b,int c,int d,int e,int f,float g){(void)a;(void)r;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;return -1;}
+static inline int  qt_lmhead_init_fmt(const void*a,const QtRows*r,const float*b,int c,int d,int e,float f){(void)a;(void)r;(void)b;(void)c;(void)d;(void)e;(void)f;return 0;}
+static inline int  qt_dnproj_init_fmt(int a,const void*b,const QtRows*r,const float*c,int d,int e,int f,int g,float h){(void)a;(void)b;(void)r;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;return 0;}
+static inline int  qt_dnproj_z_init_fmt(int a,const void*b,const QtRows*r,int c,int d,int e,int f,float g){(void)a;(void)b;(void)r;(void)c;(void)d;(void)e;(void)f;(void)g;return 0;}
 static inline int  qt_dense_matmul(int a,float*b,const float*c,int d,int e){(void)a;(void)b;(void)c;(void)d;(void)e;return 0;}
 static inline int  qt_dense_matmul_batch(int a,float*b,const float*c,int d,int e,int f){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;return 0;}
 static inline int  qt_dense_count(void){return 0;}
@@ -436,18 +468,25 @@ static inline int  qt_streaming(void){return 0;}
 static inline int  qt_experts_on(void){return 0;}
 static inline void qt_source_planar(int a){(void)a;}
 static inline int  qt_is_resident(int a,int b){(void)a;(void)b;return 0;}
+static inline int  qt_resident_row(int a,uint8_t *b){(void)a;(void)b;return 0;}
 static inline void qt_shutdown(void){}
 static inline void qt_note(int a,int b,const uint8_t*c,const uint8_t*d,const uint8_t*e,const float*f,const float*g,const float*h){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;}
+static inline void qt_note_n(int a,int b,uint32_t n,const uint8_t*c,const uint8_t*d,const uint8_t*e,const float*f,const float*g,const float*h){(void)a;(void)b;(void)n;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;}
 static inline uint32_t qt_issue(int a,const int*b,int c,const float*d){(void)a;(void)b;(void)c;(void)d;return 0;}
 static inline uint32_t qt_issue_mode(int a,const int*b,int c,const float*d,int e){(void)e;return qt_issue(a,b,c,d);}
 static inline int qt_take(uint32_t a,const float*b,int c,float*d){(void)b;(void)c;(void)d;return a==0;}
 static inline int qt_take_scaled(uint32_t a,const float*b,int c,float*d,const float*s,float e){(void)b;(void)c;(void)d;(void)s;(void)e;return a==0;}
 static inline int  qt_plan_fill(int*a,int*b,int c){(void)a;(void)b;(void)c;return 0;}
 static inline void qt_layer_off(int a){(void)a;}
+static inline void qt_plan_allow(const uint8_t*a){(void)a;}
 static inline void qt_note_planned(int a,int b,const uint8_t*c,const uint8_t*d,const uint8_t*e,const float*f,const float*g,const float*h){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;}
 static inline int  qt_fill_next(int*a,int*b){(void)a;(void)b;return 0;}
 static inline void qt_note_block(int a,int b,const uint8_t*c,const uint8_t*d,const uint8_t*e,const float*f,const float*g,const float*h){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;}
 static inline void qt_fill_wait(void){}
+static inline int    qt_warm_gguf_ready(void){return 0;}
+static inline size_t qt_warm_gguf_max_slot(void){return 0;}
+static inline int    qt_warm_gguf_begin(int a,int b,int*c,void**d,size_t*e,size_t*f,size_t*g,int*h){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;return 0;}
+static inline int    qt_warm_gguf_commit(int a,int b,int c,int d){(void)a;(void)b;(void)c;(void)d;return 0;}
 static inline int  qt_replan(int l,const uint32_t*a,int b){(void)l;(void)a;(void)b;return 0;}
 static inline int  qt_evicted_take(int*a,int*b,int c){(void)a;(void)b;(void)c;return 0;}
 static inline void qt_stats_mark(void){}

@@ -1112,7 +1112,7 @@ jobs:
           make qwen36
           QWEN36_TINY=qwen36_tiny_c QWEN3_CODER_TINY=qwen3_coder_tiny_c \
             python3 -m unittest -v tests.test_qwen36_prefix_serve tests.test_qwen36_text_stops tests.test_qwen36_prefix_store \
-              tests.test_qwen36_prompt_snapshot tests.test_qwen36_preload
+              tests.test_qwen36_prompt_snapshot tests.test_qwen36_turn_snapshot tests.test_qwen36_preload
           make tests/test_qwen36_prefill_control
           for dense in 0 1; do
             for cap in 1 8; do
@@ -1607,6 +1607,8 @@ jobs:
         run: make -C c qwen38-tiny-int4-check qwen38-tiny-mirror-check
       - name: Routed experts as AMD Quark's MXFP4 from the converter's sidecar
         run: make -C c qwen38-tiny-mxfp4-check
+      - name: MXFP4 experts on the grouped MoE path against the decode loop (bit identity)
+        run: make -C c qwen38-tiny-mxfp4-grouped-check
       - name: MTP speculative decoding against plain decoding (lossless gate)
         run: make -C c qwen38-tiny-mtp-check
       - name: Repeat the eviction path under ASan and UBSan
