@@ -2975,6 +2975,31 @@ paging strategy, arithmetic, acceptance tolerances and the speculation safety
 gate were not changed. E1 remains unqualified; independent reproduction and
 review are still required; no E2 or C31 work began.
 
+**Checkpoint verification from `d4ff3d66` (2026-12-04).** The four C30e E1 items
+above are already committed in `6847c627`; that commit is an ancestor of
+`d4ff3d66`, whose only change is the preservation of planning documents. The
+experimental baseline remains `e6b082ad`, and `git diff e6b082ad..6847c627` shows
+no change to `backend_metal.mm`/`.h` — registration policy, residency behaviour,
+arithmetic, tolerances and the speculation safety gate are untouched. Both
+bounded fixtures were re-run at this checkpoint, with no model loaded:
+
+- `resource-phases/resume-v1` (untouched 8 MiB map): RSS 9.88 MB after CPU
+  baseline, 17.91 MB after Metal init, 17.92 MB after registration (GPU
+  accounting 475136→8,863,744 B, i.e. the mapped length without host faults),
+  22.84 MB after dispatch; swap stayed 2,866.19 MiB and free 62%. Admission was
+  62% free / 2,866.19 MiB swap, below the full-target 2,600 MiB gate but inside
+  the bounded-fixture 3,400 MiB gate; no stop condition fired.
+- `numeric-fixtures/numeric-resume-v1` (`n=8`, layers 0,1): hash lines 3,
+  numeric lines 5, `pairs=4 exact=4 missing=0`, `VALID=True`.
+
+Frozen hashes were re-verified: `c/qwen36`
+`be461e0dd59d530870e62095a35e6560e9aa71b982adc9a6e05bacd024792b91`,
+`qwen36-trace-v16` `157916f9d222201b92a4df1db09d63cb3f6207de060828ff900637deca19c95d`,
+`prefix36.json` `6441dd9832a140f78bda0c51f377fdecf2aa405815dcb32b341f9031fa99964d`.
+No experimental process or listener remains; Ollama (PID 49444) is alive with no
+model loaded. No full-target run was attempted and no causal or qualification
+conclusion is added. E1 remains unqualified; independent review is required.
+
 ### Phase E2 — unified observer implementation and deterministic checks
 
 - Add trace interfaces behind a disabled-by-default build/runtime gate, bounded
