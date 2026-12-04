@@ -1924,7 +1924,6 @@ static int run_serve(Model *m, Tok *tok) {
 /* ------------------------------------------------------------------- main ---- */
 
 int main(int argc, char **argv) {
-    coli_cpu_check();
     coli_env_check(CE_HY4, "hy4_flash");
 
     const char *snap = getenv("SNAP");
