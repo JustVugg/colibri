@@ -40,7 +40,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send({"status": "ok", "arch": "qwen38", "context_tokens": 32768, "kv_slots": 1,
                        "tiers": {"vram": 700, "ram": 9500, "disk": 0, "vram_gb": 3.0, "ram_gb": 30.0},
                        "knobs": {"COLI_CUDA_CHAIN_ROWS": "512"},
-                       "weights": {"format": "gguf", "gb": 36.8},
+                       "model_info": {"name": "Qwen4-35B-A3B", "format": "gguf", "gb": 36.8},
                        "system": {"gpus": [{"mem_used_gb": 5.5, "temp": 70}]}})
         elif self.path == "/v1/models":
             self.send({"data": [{"id": "qwen-test"}]})
@@ -91,7 +91,7 @@ class SpeedtestTest(unittest.TestCase):
                          {"COLI_CUDA_CHAIN_ROWS": "512", "COLI_LOOKUP": "0", "CUDA_EXPERT_GB": "3",
                           "CUDA_VISIBLE_DEVICES": "0,1", "OMP_NUM_THREADS": "6", "Q38_MTP": "on"})
 
-    def test_weights_summary_counts_a_linked_gguf_without_naming_it(self):
+    def test_model_summary_counts_a_linked_gguf_without_naming_it(self):
         with tempfile.TemporaryDirectory() as root:
             source = os.path.join(root, "secret-name.gguf")
             with open(source, "wb") as handle:
@@ -100,14 +100,14 @@ class SpeedtestTest(unittest.TestCase):
             os.mkdir(model)
             with open(os.path.join(model, "config.json"), "w") as handle:
                 json.dump({"colibri_gguf": {"mode": "link", "source": source}}, handle)
-            self.assertEqual(speedtest.weights_summary(model), {"format": "gguf", "gb": 2.0})
+            self.assertEqual(speedtest.model_summary(model), {"format": "gguf", "gb": 2.0})
             os.remove(os.path.join(model, "config.json"))
             with open(os.path.join(model, "config.json"), "w") as handle:
                 json.dump({}, handle)
             with open(os.path.join(model, "model-00001.safetensors"), "wb") as handle:
                 handle.truncate(1_500_000_000)
-            self.assertEqual(speedtest.weights_summary(model), {"format": "safetensors", "gb": 1.5})
-            self.assertIsNone(speedtest.weights_summary(os.path.join(root, "missing")))
+            self.assertEqual(speedtest.model_summary(model), {"format": "safetensors", "gb": 1.5})
+            self.assertIsNone(speedtest.model_summary(os.path.join(root, "missing")))
 
     def test_windows_11_is_named_from_its_build(self):
         self.assertEqual(setup_hw.windows_name("10", 26300), "Windows 11 (build 26300)")
@@ -147,7 +147,7 @@ class SpeedtestTest(unittest.TestCase):
         report = self.run_test(full=False)
         text = speedtest.render(report)
         for needle in ("Test CPU 9000", "DDR5-5600", "Test GPU", "COLI_CUDA_CHAIN_ROWS=512",
-                       "GGUF 36.8 GB", "700 on the GPU", "Loaded in 19 s", "| short prompt | 3 |"):
+                       "Model: Qwen4-35B-A3B (qwen-test) on the qwen38 engine · GGUF 36.8 GB", "700 on the GPU", "Loaded in 19 s", "| short prompt | 3 |"):
             self.assertIn(needle, text)
         url = speedtest.issue_url(report)
         self.assertLess(len(url), 8000)

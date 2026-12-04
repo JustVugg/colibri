@@ -62,26 +62,27 @@ def public_knobs(environ):
             and _KNOB_VALUE.fullmatch(value.strip())}
 
 
-def weights_summary(model_dir):
-    """('gguf' | 'safetensors', GB on disk) of a model directory, or None. A linked GGUF
-    import keeps the file elsewhere; its size counts, its path is never returned."""
+def model_summary(model_dir):
+    """The model's name, its weights' format and their size on disk, or None. A linked GGUF
+    import keeps the file elsewhere: its size counts, its path is never returned."""
     try:
         with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as handle:
             gguf = json.load(handle).get("colibri_gguf")
-        if gguf:
-            source = gguf.get("source")
-            if source and os.path.isfile(source):
-                return {"format": "gguf", "gb": round(os.path.getsize(source) / 1e9, 1)}
-            files = [f for f in os.listdir(model_dir) if f.endswith(".gguf")]
-            return {"format": "gguf", "gb": round(sum(os.path.getsize(os.path.join(model_dir, f))
-                                                      for f in files) / 1e9, 1)}
-        files = [f for f in os.listdir(model_dir) if f.endswith(".safetensors")]
-        if files:
-            return {"format": "safetensors",
-                    "gb": round(sum(os.path.getsize(os.path.join(model_dir, f)) for f in files) / 1e9, 1)}
+        kind = "gguf" if gguf else "safetensors"
+        source = (gguf or {}).get("source")
+        files = ([source] if source and os.path.isfile(source) else
+                 [os.path.join(model_dir, f) for f in os.listdir(model_dir) if f.endswith("." + kind)])
+        if not files:
+            return None
+        info = {"format": kind, "gb": round(sum(os.path.getsize(f) for f in files) / 1e9, 1)}
     except (OSError, ValueError, AttributeError):
+        return None
+    try:
+        from family_registry import display_for, resolve_model
+        info["name"] = display_for(resolve_model(model_dir))[0]
+    except Exception:  # a model this tree cannot name is still measured
         pass
-    return None
+    return info
 
 
 def _ram_speed():
@@ -192,7 +193,7 @@ class _Watch(threading.Thread):
 
     def run(self):
         import setup_hw
-        while not self.stop.wait(1.0):
+        while True:
             try:
                 gpus = (self.server.get("/health").get("system") or {}).get("gpus") or []
                 used = sum(g.get("mem_used_gb") or 0 for g in gpus)
@@ -204,6 +205,8 @@ class _Watch(threading.Thread):
             free = setup_hw.detect_memory().get("available")
             if free:
                 self.ram_free = min(self.ram_free or free, free)
+            if self.stop.wait(1.0):
+                return
 
 
 def _median_row(name, runs):
@@ -224,7 +227,8 @@ def _time_split(turns):
             ("expert_matmul_s", "expert matmuls"), ("attention_s", "attention"),
             ("lm_head_s", "output layer"))
     wall = sum(t.get("wall_s", 0) for t in turns)
-    if wall <= 0:
+    named = sum(t.get(key, 0) for t in turns for key, _ in keys)
+    if wall <= 0 or named < 0.05 * wall:   # an engine path that does not time its phases
         return None
     split = {label: round(100 * sum(t.get(key, 0) for t in turns) / wall) for key, label in keys}
     split["other"] = max(0, 100 - sum(split.values()))
@@ -239,7 +243,7 @@ def run(base, api_key=None, full=False, load_s=None, progress=print):
     context = health.get("context_tokens") or 4096
     report = {"schema": SCHEMA, "mode": "full" if full else "quick", "colibri": colibri_version(),
               "hardware": hardware(),
-              "model": {"id": model, "arch": health.get("arch"), "weights": health.get("weights"),
+              "model": {"id": model, "arch": health.get("arch"), **(health.get("model_info") or {}),
                         "context": health.get("context_tokens"), "kv_slots": health.get("kv_slots")},
               "engine": {"hwinfo": health.get("hwinfo"), "tiers": health.get("tiers"),
                          "settings": health.get("knobs") or {}},
@@ -255,7 +259,7 @@ def run(base, api_key=None, full=False, load_s=None, progress=print):
         progress("warming up")
         _, written, _, secs = turn(0, WRITE_PROMPT, 16)
         slow = written > 1 and secs > 0 and (written - 1) / secs < 4
-        write_tokens, read_words, read_runs = (32, 750, 1) if slow else (128, 3000, 2)
+        write_tokens, read_words, read_runs = (32, 900, 1) if slow else (128, 3500, 2)
         seq = server.get("/profile").get("seq", 0)
         runs = []
         for i in range(3):
@@ -267,11 +271,12 @@ def run(base, api_key=None, full=False, load_s=None, progress=print):
                                            if prof.get("seq", 0) > seq else [])
         answer = 32 if slow else 64
 
-        def read_test(words, count):
+        def read_test(words, count, approx=None):
             text = filler(words) + "\n\n" + READ_QUESTION
             runs = []
             for i in range(count):
-                progress(f"long prompt {i + 1}/{count}" + (f" (~{runs[0][0]:,} tokens)" if runs else ""))
+                size = runs[0][0] if runs else approx
+                progress(f"long prompt {i + 1}/{count}" + (f" (~{size:,} tokens)" if size else ""))
                 runs.append(turn(100 + words + i, text, answer))
             report["tests"].append(_median_row(f"{runs[0][0]:,}-token prompt", runs))
             return runs[0][0]
@@ -282,7 +287,7 @@ def run(base, api_key=None, full=False, load_s=None, progress=print):
             for target in (16384, 32768):
                 target = min(target, context - 1024 - answer)
                 if target > 1.5 * tokens:
-                    tokens = read_test(int(0.97 * target / per_word), 1)
+                    tokens = read_test(int(0.97 * target / per_word), 1, approx=int(0.97 * target))
     finally:
         watch.stop.set()
     report["peak"] = {"vram_gb": watch.vram, "gpu_temp_c": watch.temp,
@@ -318,10 +323,10 @@ def _sections(report):
                      + (f", up to {peak['gpu_temp_c']:.0f} °C" if peak.get("gpu_temp_c") else ""))
     hardware_text = "\n".join(f"- {x}" for x in lines)
 
-    weights = model.get("weights") or {}
-    mline = f"Model: {model.get('id')} on the {model.get('arch')} engine"
-    if weights:
-        mline += f" · {weights['format'].replace('gguf', 'GGUF')} {weights['gb']} GB"
+    mline = (f"Model: {model['name']} ({model.get('id')})" if model.get("name") else f"Model: {model.get('id')}")
+    mline += f" on the {model.get('arch')} engine"
+    if model.get("format"):
+        mline += f" · {model['format'].replace('gguf', 'GGUF')} {model['gb']} GB"
     slots = model.get("kv_slots")
     mline += f" · context {_fmt(model.get('context'))}" + (f" · {slots} KV slot{'s' * (slots != 1)}" if slots else "")
     soft = [mline]
@@ -329,7 +334,7 @@ def _sections(report):
     if tiers:
         soft.append(f"Experts: {tiers['vram']:,} on the GPU · {tiers['ram']:,} in RAM · {tiers['disk']:,} on disk")
     settings = eng.get("settings") or {}
-    soft.append("Settings changed: " + (" ".join(f"{k}={v}" for k, v in settings.items()) or "none"))
+    soft.append("Settings set in the environment: " + (" ".join(f"{k}={v}" for k, v in settings.items()) or "none"))
     if report.get("load_s"):
         soft.append(f"Loaded in {report['load_s']:.0f} s")
     software_text = "\n".join(f"- {x}" for x in soft)
@@ -360,7 +365,7 @@ def issue_url(report, command="coli speedtest"):
     head, hardware_text, software_text, results = _sections(report)
     hw, short = report["hardware"], report["tests"][0] if report["tests"] else {}
     gpu = (hw.get("nvidia") or [{}])[0].get("name") or hw.get("cpu") or "?"
-    title = (f"[Performance]: {report['model'].get('id')} · {gpu}"
+    title = (f"[Performance]: {report['model'].get('name') or report['model'].get('id')} · {gpu}"
              + (f" · {short['write_tps']} tok/s" if short.get("write_tps") else ""))
     ver = report["colibri"]
     fields = {"template": "performance_report.yml", "title": title,

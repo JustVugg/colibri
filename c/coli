@@ -4327,14 +4327,19 @@ def cmd_speedtest(a):
     argv=[x for i,x in enumerate(argv) if x!="--full" and not x.startswith("--port=")
           and x!="--port" and (i==0 or argv[i-1]!="--port")]
     banner("speedtest · a server of its own", model=a.model)
+    # the server's own lines go to a log, shown only when it fails
+    log=tempfile.NamedTemporaryFile(prefix="coli-speedtest-", suffix=".log", delete=False)
     start=time.time()
-    p=subprocess.Popen([sys.executable, os.path.abspath(__file__), "serve", *argv, "--port", str(port)])
+    p=subprocess.Popen([sys.executable, os.path.abspath(__file__), "serve", *argv, "--port", str(port)],
+                       stdout=log, stderr=subprocess.STDOUT)
     try:
         sp=Spinner("loading the model…"); sp.start()
         base=f"http://127.0.0.1:{port}"
         while not server_probe(base, a.api_key, timeout=1.0):
             if p.poll() is not None:
-                sp.stop(); sys.exit("the server exited while loading")
+                sp.stop(); log.close()
+                with open(log.name, encoding="utf-8", errors="replace") as f: tail=f.read()[-4000:]
+                sys.exit(f"{tail}\n{C.yel}the server exited while loading{C.r} (its log: {log.name})")
             time.sleep(1)
         sp.stop()
         print_speedtest(base, a.api_key, a.full, load_s=time.time()-start)
@@ -4343,6 +4348,7 @@ def cmd_speedtest(a):
             _request_stop(port)
             try: p.wait(timeout=60)
             except subprocess.TimeoutExpired: p.kill()
+        log.close()
 
 def cmd_import(a):
     """A GGUF already on disk -> a colibri model directory, no re-quantization.
@@ -4700,7 +4706,7 @@ def main():
     pb.add_argument("--data",default=_bench_cache)
     pspeed=sub.add_parser("speedtest", parents=[common],
                           help="speed test of the loaded model (or --model): a report to paste into an issue")
-    pspeed.add_argument("--full",action="store_true",help="also read 16k- and 32k-token prompts (10+ min)")
+    pspeed.add_argument("--full",action="store_true",help="also read 16k- and 32k-token prompts (takes longer)")
     pspeed.add_argument("--port",type=int,default=None,help="the serve to test (default: 8000, or the one coli setup configured)")
     pspeed.add_argument("--api-key",default=os.environ.get("COLI_API_KEY"))
     pim=sub.add_parser("import", parents=[common],
