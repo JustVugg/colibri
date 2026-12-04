@@ -57,6 +57,7 @@ typedef struct {
     uint16_t *A, *B;                         /* the codebooks, bf16 [V][rank] */
     int *ids; int ids_cap, len;              /* the tokens of the positions the cache holds, [0, len) */
     int fed;                                 /* rows df_ctx took since the last df_note */
+    double inv_freq[256];                    /* precomputed theta^(-2j/hd) for df_angles */
     unsigned long long blocks, ctx_rows; double ms, ctx_ms;
 } DfDrafter;
 
@@ -149,6 +150,8 @@ static int df_load(DfDrafter *d, const char *dir, int D, int V, int dev, ColiCud
         d->eps = (float)eps->num; d->theta = (float)th->num; d->nt = tl->len;
         for (int i = 0; ok && i < d->nt && i < DF_MAX_T; i++) ok = tl->kids[i]->t == J_NUM && (d->tl[i] = (int)tl->kids[i]->num) >= 0;
     }
+    jval *isc = cfg ? json_get(cfg, "is_causal") : NULL;
+    int cfg_causal = (isc && isc->t == J_BOOL && isc->boolean) ? 1 : 0;
     json_free(cfg); free(arena); free(txt);
     if (!ok) { fprintf(stderr, "[dflash] %s: not a DFlash2 drafter's config (dflash_config and its fields)\n", path); return 0; }
     if (d->D != D || d->V != V || d->L < 1 || d->L > DF_MAX_L || d->nt < 1 || d->nt > DF_MAX_T || d->bs < 2 || d->bs > DF_MAX_B ||
@@ -161,7 +164,9 @@ static int df_load(DfDrafter *d, const char *dir, int D, int V, int dev, ColiCud
     const char *e = getenv("COLI_DFLASH_SELECT");
     d->select = !(e && *e == '0');
     e = getenv("COLI_DFLASH_CAUSAL");
-    d->causal = e && *e == '1';
+    d->causal = (e && *e) ? (*e == '1') : cfg_causal;
+    for (int j = 0; j < d->hd / 2 && j < 256; j++)
+        d->inv_freq[j] = pow((double)d->theta, -2.0 * j / d->hd);
     shards S; memset(&S, 0, sizeof S);
     st_init(&S, dir);
     const int Dm = d->D, hd = d->hd, Ln = d->L;
@@ -286,19 +291,21 @@ static void df_angles(const DfDrafter *d, int pos0, int n, float *cs) {
     const int half = d->hd / 2;
     for (int s = 0; s < n; s++)
         for (int j = 0; j < half; j++) {
-            double inv = pow((double)d->theta, -2.0 * j / d->hd), ang = (double)(pos0 + s) * inv;
+            double inv = j < 256 ? d->inv_freq[j] : pow((double)d->theta, -2.0 * j / d->hd);
+            double ang = (double)(pos0 + s) * inv;
             cs[(s * half + j) * 2] = (float)cos(ang); cs[(s * half + j) * 2 + 1] = (float)sin(ang);
         }
 }
 /* rows (n, at positions pos0..) of a layer's K and V scratch into its cache */
 static int df_store(DfDrafter *d, int l, CcBuf *k, CcBuf *v, int n, int pos0) {
-    const int KV = d->KV, hd = d->hd;
-    CcRegion *rg = (CcRegion *)malloc(sizeof *rg * (size_t)n * KV);
+    const int KV = d->KV, hd = d->hd, tot = n * KV;
+    CcRegion stk[128];
+    CcRegion *rg = tot <= 128 ? stk : (CcRegion *)malloc(sizeof *rg * (size_t)tot);
     if (!rg) return 0;
     for (int s = 0; s < n; s++) for (int h = 0; h < KV; h++)
         rg[s * KV + h] = (CcRegion){(((size_t)l * KV + h) * d->cap + pos0 + s) * hd, ((size_t)s * KV + h) * hd, (size_t)hd};
-    int ok = cc_copy_regions(d->kc, k, rg, n * KV) && cc_copy_regions(d->vc, v, rg, n * KV);
-    free(rg);
+    int ok = cc_copy_regions(d->kc, k, rg, tot) && cc_copy_regions(d->vc, v, rg, tot);
+    if (rg != stk) free(rg);
     return ok;
 }
 static int df_norm(DfDrafter *d, CcBuf *x, size_t xo, int rows, int D, int per_row, size_t w_off, CcBuf *y, size_t yo) {

@@ -1091,10 +1091,11 @@ def olmoe_config(meta, tensors, overrides=None):
 
 
 def qwen4exp_config(meta, tensors, overrides=None):
-    """Qwen3.8-Flash-Next (llama.cpp's qwen4exp) as the qwen38 engine's config.json. The
-    PLE table is one tensor here (per_layer_token_embd), so split_ngram_parts is 1; its
-    hash constants stay in the GGUF metadata, where the engine reads them."""
-    p = "qwen4exp."
+    """Qwen3.8-Flash-Next / Qwen4-35B-A3B (llama.cpp's qwen4exp / qwen4moe) as the qwen38
+    engine's config.json. The PLE table is one tensor here (per_layer_token_embd), so
+    split_ngram_parts is 1; its hash constants stay in the GGUF metadata, where the engine
+    reads them."""
+    p = "qwen4moe." if "qwen4moe.block_count" in meta else "qwen4exp."
     overrides = overrides or {}
     need = lambda k: meta[p + k] if (p + k) in meta else sys.exit(f"GGUF metadata lacks {p + k}")
     n_mtp = int(meta.get(p + "nextn_predict_layers", 0))
@@ -1125,9 +1126,14 @@ def qwen4exp_config(meta, tensors, overrides=None):
     ngram, per = int(need("ple.ngram_size")), int(need("ple.heads_per_ngram"))
     row = int(need("embedding_length_per_layer_input"))
     theta = float(meta.get(p + "rope.freq_base", 10000000.0))
+    is_qwen4_moe = (
+        p == "qwen4moe."
+        or "Qwen4 Jinja chat template" in str(meta.get("tokenizer.chat_template") or "")
+        or str(meta.get("general.basename") or "").lower() == "qwen4"
+    )
     cfg = {
-        "model_type": "qwen4_exp_text",
-        "architectures": ["Qwen4ExpForCausalLM"],
+        "model_type": "qwen4_moe_text" if is_qwen4_moe else "qwen4_exp_text",
+        "architectures": ["Qwen4MoeForCausalLM" if is_qwen4_moe else "Qwen4ExpForCausalLM"],
         "hidden_size": int(need("embedding_length")),
         "num_hidden_layers": layers,
         "vocab_size": int(emb["dims"][1]),
@@ -1171,8 +1177,8 @@ def qwen4exp_config(meta, tensors, overrides=None):
     return cfg, layers
 
 
-COPY_UNREAD = {"qwen4exp"}   # their engine does not read the colibri container (copy mode)
-ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "inkling2": inkling2_config, "inkling2_loop": inkling2_loop_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "deepseek41": deepseek41_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config}
+COPY_UNREAD = {"qwen4exp", "qwen4moe"}   # their engine does not read the colibri container (copy mode)
+ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "inkling2": inkling2_config, "inkling2_loop": inkling2_loop_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "deepseek41": deepseek41_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config, "qwen4moe": qwen4exp_config}
 
 # unsloth ships Qwen3.8-Flash-Next's MTP head apart, in an MTP/ folder of the repository:
 # shared-* borrow token_embd and output from the model (the engine always does), the
@@ -1389,12 +1395,14 @@ FLINT_SPLITS = ["\\p{N}{1,3}", "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
 TEKKEN_NUM3_SPLITS = [r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|"
                       r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|"
                       r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"]
+# Qwen4's (Qwen/Qwen4-35B-A3B tokenizer-compat/tokenizer.json): Qwen2/Qwen3.5 split + ignore_merges
+QWEN4_SPLITS = [r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"]
 PRE_SPLITS = {"glm4": CL100K_SPLITS, "lfm2": CL100K_SPLITS, "tekken-num3": TEKKEN_NUM3_SPLITS, "flint": FLINT_SPLITS, "kimi-k2": KIMI_SPLITS, "deepseek-v3": DEEPSEEK_SPLITS, "joyai-llm": DEEPSEEK_SPLITS,
               "hunyuan-dense": DEEPSEEK_SPLITS, "hy_v4": DEEPSEEK_SPLITS,
-              "inkling": O200K_SPLITS, "gpt-4o": O200K_SPLITS}
+              "inkling": O200K_SPLITS, "gpt-4o": O200K_SPLITS, "qwen4": QWEN4_SPLITS}
 # BPE options of the tokenizer.json a family ships (the GGUF does not carry them)
 PRE_MODEL = {"inkling": {"ignore_merges": True}, "gpt-4o": {"ignore_merges": True}, "glm4": {"ignore_merges": True},
-             "lfm2": {"ignore_merges": True}, "tekken-num3": {"ignore_merges": True}}
+             "lfm2": {"ignore_merges": True}, "tekken-num3": {"ignore_merges": True}, "qwen4": {"ignore_merges": True}}
 
 
 def pre_tokenizer(pre):
@@ -1903,7 +1911,7 @@ def main():
     cfg, layers = ARCHES[arch](meta, tensors, {"indexer_compress_ratio": args.indexer_compress_ratio,
                                                "readers": None if os.environ.get("GGUF_CHECK") else readers})
     mtp_file, mtp_where = None, None
-    if arch in ("qwen4exp", "qwen35", "qwen35moe") and not args.no_mtp:
+    if arch in ("qwen4exp", "qwen4moe", "qwen35", "qwen35moe") and not args.no_mtp:
         if f"blk.{layers}.nextn.eh_proj.weight" in tensors:
             mtp_where = "in the model's GGUF"
         else:
@@ -1914,7 +1922,7 @@ def main():
                 if args.mtp:
                     sys.exit(f"--mtp {cand}: {why}")
                 print(f"  {cand.name}: not this model's MTP head ({why})")
-        if mtp_where and arch == "qwen4exp":   # the head drafts; the engine reads the rest of it from the GGUF
+        if mtp_where and arch in ("qwen4exp", "qwen4moe"):   # the head drafts; the engine reads the rest of it from the GGUF
             cfg["mtp_num_hidden_layers"] = 1
             cfg["mtp"] = {"layer_types": ["full_attention"], "rope_theta": cfg["rope_parameters"]["rope_theta"]}
             cfg["mtp_use_dedicated_embeddings"] = False
@@ -1973,7 +1981,7 @@ def main():
     for r in readers:
         r.close()
     print(f"colibri model directory ready: {args.out}  ({arch}, {layers} layers, mode {args.mode})")
-    if arch in ("qwen4exp", "qwen35", "qwen35moe", "deepseek41"):
+    if arch in ("qwen4exp", "qwen4moe", "qwen35", "qwen35moe", "deepseek41"):
         head = "DSpark head" if arch == "deepseek41" else "MTP head"
         print(f"  {head}: {mtp_where or ('off (--no-mtp)' if args.no_mtp else 'none found: decoding without drafts (--mtp names one)')}")
 

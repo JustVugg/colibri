@@ -41,7 +41,7 @@ static int g_vk_dense = 1;  /* COLI_VK_DENSE=0: the trunk stays on the CPU, the 
 /* A speculative verify's rows: the picked token and up to five drafts (three from the
  * MTP head, five from prompt lookup). A rejection after row k restores the state the
  * verify copied after that row: one copy slot per row but the last. */
-#define Q38_SPEC_ROWS 6
+#define Q38_SPEC_ROWS 8
 #define Q38_SPEC_SNAPS (Q38_SPEC_ROWS - 1)
 #define Q38_PREFILL_WORKSPACE_BYTES (64u << 20)
 
@@ -1000,7 +1000,7 @@ static void q38_load_cfg(Cfg *c,const char *snap) {
     if(!root||root->t!=J_OBJ){fprintf(stderr,"invalid %s\n",path);exit(1);}
     jval *tc=q38_obj(root,"text_config"); if(!tc) tc=root;
     const char *mt=jstr(tc,"model_type");
-    if(!mt||strcmp(mt,"qwen4_exp_text")){fprintf(stderr,"unsupported text model_type: %s\n",mt?mt:"(missing)");exit(1);}
+    if(!mt||(strcmp(mt,"qwen4_exp_text")&&strcmp(mt,"qwen4_moe_text"))){fprintf(stderr,"unsupported text model_type: %s\n",mt?mt:"(missing)");exit(1);}
     q38_require_string(tc,"hidden_act","silu");
     /* Upstream's omitted/None default resolves to hidden_act (SiLU), whereas
      * this implementation deliberately uses the released sigmoid gate. */
@@ -6603,6 +6603,16 @@ static void q38_mtp_attach(Model *m,int cap) {
     st_tensor *expert=g_q38_gguf?NULL:st_find(&m->S,nm);
     double expert_bytes=expert?3.0*(double)expert->nbytes:0.0;   /* gate, up and down are the same size */
     const char *expert_kind=expert?st_dtype_name(expert->dtype):"(fused)";
+    if(!g_q38_gguf&&!expert){
+        snprintf(nm,sizeof nm,"%s.layers.0.mlp.experts.gate_up_proj",found);
+        st_tensor *gu=st_find(&m->S,nm);
+        snprintf(nm,sizeof nm,"%s.layers.0.mlp.experts.down_proj",found);
+        st_tensor *dn=st_find(&m->S,nm);
+        if(gu&&dn&&c->experts>0){
+            expert_bytes=((double)gu->nbytes+(double)dn->nbytes)/c->experts;
+            expert_kind=st_dtype_name(gu->dtype);
+        }
+    }
     if(g_q38_gguf){
         const gguf_tensor *t[3]; q38_gg_expert_tensors(m,c->layers,t);
         expert_bytes=0; for(int k=0;k<3;k++)expert_bytes+=(double)t[k]->nbytes/c->experts;
