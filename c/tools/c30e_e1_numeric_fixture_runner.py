@@ -3,8 +3,10 @@
 
 Diagnostic only. Exercises the real c30e_state_trace under C30E_FIRST_DIVERGENCE
 on a tiny synthetic Model: no GGUF, no weights, no GPU, no service. Verifies the
-hash trace format is unchanged and that numeric values are capped and finite.
-Raw traces are written outside version control under --evidence-dir.
+hash trace format is unchanged, that numeric values are capped and finite, and
+that they equal deterministic expected samples. Negative controls exercise the
+comparison tool's changed/missing/duplicate/malformed/non-finite/header and
+checkpoint detection. Raw traces are written outside version control.
 """
 import argparse
 import hashlib
@@ -25,6 +27,7 @@ FIXTURE = C / "tests" / "c30e_e1_numeric_state_fixture.c"
 ENGINE = C / "qwen36.c"
 COMPARE = C / "tools" / "c30e_e1_state_compare.py"
 DEFAULT_EVIDENCE = REPO.parent / "c30e-e1-evidence" / "numeric-fixtures"
+EVENT, POS = "fixture_checkpoint", "3"
 
 
 def digest(p):
@@ -43,6 +46,77 @@ def git_head():
         return None
 
 
+def expected_samples(n, layers):
+    exp = {}
+    if 0 in layers:
+        exp[(EVENT, POS, "0", "rec")] = tuple(float(i + 1) for i in range(min(n, 8)))
+        exp[(EVENT, POS, "0", "conv")] = tuple(float(100 + i) for i in range(min(n, 8)))
+    if 1 in layers:
+        exp[(EVENT, POS, "1", "kvK")] = tuple(float(30 + j) for j in range(min(n, 4)))
+        exp[(EVENT, POS, "1", "kvV")] = tuple(float(1030 + j) for j in range(min(n, 4)))
+    return exp
+
+
+def mutants(text):
+    lines = text.splitlines()
+    idx = next((i for i, ln in enumerate(lines) if " kind=rec " in ln), None)
+    if idx is None:
+        return {}
+    first = lines[idx].split()
+    vi = next((i for i, tok in enumerate(first) if re.fullmatch(r"-?[\d.eE+-]+", tok)
+               and i > 3), None)
+    if vi is None:
+        return {}
+    out = {}
+    changed = list(lines)
+    changed[idx] = " ".join(first[:vi] + ["9.5"] + first[vi + 1:])
+    out["changed_value"] = "\n".join(changed) + "\n"
+    out["missing_record"] = "\n".join(ln for ln in lines if " kind=kvV " not in ln) + "\n"
+    out["duplicate_record"] = text + lines[idx] + "\n"
+    for name, token in (("non_finite", "nan"), ("malformed_value", "oops")):
+        m = list(lines)
+        m[idx] = " ".join(first[:vi] + [token] + first[vi + 1:])
+        out[name] = "\n".join(m) + "\n"
+    out["header_mismatch"] = text.replace("kv_len=4", "kv_len=5", 1)
+    out["checkpoint_mismatch"] = "\n".join(
+        lines[:idx] + [lines[idx].replace(EVENT, "other_checkpoint", 1)] +
+        lines[idx + 1:]) + "\n"
+    for name, reject_kv in (("rollback_ok", 3), ("rollback_bad", 5)):
+        extra = [
+            "before_settle_first_row_kv pos=3 rows=1 kv_len=3 prefix_len=3 ncap=8",
+            "controlled_accept pos=3 rows=2 kv_len=4 prefix_len=4 ncap=8",
+            f"controlled_reject pos=3 rows=1 kv_len={reject_kv} "
+            f"prefix_len={reject_kv} ncap=8",
+        ]
+        out[name] = text + "\n".join(extra) + "\n"
+    return out
+
+
+def control_expectation(name, s):
+    kinds = s["issues"]["by_kind"]
+    if name == "changed_value":
+        return s["exact"] < s["pairs"] and any(
+            r.get("max_abs_diff", 0) > 0 for r in s["rows"])
+    if name == "missing_record":
+        return s["missing"] > 0
+    if name == "duplicate_record":
+        return kinds.get("duplicate_row", 0) > 0
+    if name == "non_finite":
+        return kinds.get("malformed_or_non_finite", 0) > 0
+    if name == "malformed_value":
+        return kinds.get("malformed_or_non_finite", 0) > 0
+    if name == "header_mismatch":
+        return s["header_mismatch"] > 0
+    if name == "checkpoint_mismatch":
+        return s["missing"] > 0
+    checks = s.get("state_checks", [])
+    if name == "rollback_ok":
+        return len(checks) == 2 and all(c["ok"] for c in checks)
+    if name == "rollback_bad":
+        return any(not c["ok"] for c in checks)
+    return False
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--evidence-dir", type=Path, default=DEFAULT_EVIDENCE)
@@ -53,6 +127,8 @@ def main():
     if sys.platform != "darwin":
         print("unsupported: validated on macOS", file=sys.stderr)
         return 1
+    nn = max(1, min(args.n, 64))
+    layers = {int(x) for x in args.layers.split(",") if x.strip()}
     outdir = args.evidence_dir / args.run_id
     outdir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
@@ -68,8 +144,8 @@ def main():
                "-framework", "Accelerate", "-lc++", "-lm", "-o", exe]
         print("+", " ".join(map(str, cmd)), flush=True)
         subprocess.run([str(x) for x in cmd], check=True, timeout=180, env=env)
-        print("+", exe, td, args.n, args.layers, flush=True)
-        stdout = subprocess.run([str(exe), str(td), str(args.n), args.layers],
+        print("+", exe, td, nn, args.layers, flush=True)
+        stdout = subprocess.run([str(exe), str(td), str(nn), args.layers],
                                 check=True, capture_output=True, text=True,
                                 timeout=30, env=env).stdout
         binary_sha = digest(exe)
@@ -77,28 +153,65 @@ def main():
             (outdir / name).write_bytes((td / name).read_bytes())
 
     hash_lines = (outdir / "hash.trace").read_text().splitlines()
-    num_lines = (outdir / "numeric.trace").read_text().splitlines()
+    num_text = (outdir / "numeric.trace").read_text()
+    num_lines = num_text.splitlines()
     hdr = re.match(r"^(\S+) pos=-?\d+ rows=\d+ kv_len=\d+ prefix_len=\d+ ncap=(\d+)$",
                    num_lines[0]) if num_lines else None
-    kinds, finite, capped = {}, True, True
+    hdr_fields = dict(tok.split("=", 1) for tok in num_lines[0].split()[1:]) if num_lines else {}
+    expected_hdr = {"pos": POS, "rows": "1", "kv_len": "4", "prefix_len": "4",
+                    "ncap": str(nn)}
+    parsed, kinds, finite, capped = {}, {}, True, True
     for ln in num_lines[1:]:
-        m = re.match(r"^(\S+) pos=-?\d+ layer=(\d+) kind=(\S+) n=(\d+)(.*)$", ln)
+        m = re.match(r"^(\S+) pos=(-?\d+) layer=(\d+) kind=(\S+) n=(\d+)(.*)$", ln)
         if not m:
             finite = False
             continue
-        n = int(m.group(4))
-        vals = [float(x) for x in m.group(5).split()]
-        kinds[m.group(3)] = kinds.get(m.group(3), 0) + 1
-        if n > args.n or len(vals) != n:
+        n = int(m.group(5))
+        vals = tuple(float(x) for x in m.group(6).split())
+        parsed[(m.group(1), m.group(2), m.group(3), m.group(4))] = vals
+        kinds[m.group(4)] = kinds.get(m.group(4), 0) + 1
+        if n > nn or len(vals) != n:
             capped = False
         finite = finite and all(math.isfinite(v) for v in vals)
-    valid = (bool(hdr) and int(hdr.group(2)) == args.n and len(hash_lines) == 3
-             and len(num_lines) == 5 and finite and capped
-             and kinds == {"rec": 1, "conv": 1, "kvK": 1, "kvV": 1})
+    expected = expected_samples(nn, layers)
+    expected_ok = (parsed == expected and hdr_fields == expected_hdr)
+    valid_structure = (bool(hdr) and len(hash_lines) == 3 and len(num_lines) == 5
+                       and finite and capped and kinds ==
+                       {"rec": 1, "conv": 1, "kvK": 1, "kvV": 1})
+
+    # Self-comparison and negative controls (diagnostic report only).
+    ctrldir = outdir / "controls"
+    ctrldir.mkdir(exist_ok=True)
+    self_check = subprocess.run([sys.executable, str(COMPARE), "--cpu",
+                                 str(outdir / "numeric.trace"),
+                                 "--other", str(outdir / "numeric.trace")],
+                                capture_output=True, text=True, timeout=30)
+    controls = {}
+    for name, text in sorted(mutants(num_text).items()):
+        mp = ctrldir / f"{name}.numeric"
+        jp = ctrldir / f"{name}.json"
+        mp.write_text(text)
+        cp = subprocess.run([sys.executable, str(COMPARE), "--cpu",
+                             str(outdir / "numeric.trace"), "--other", str(mp),
+                             "--out", str(jp)], capture_output=True, text=True, timeout=30)
+        try:
+            s = json.loads(jp.read_text())
+        except (OSError, ValueError):
+            s = {"issues": {"by_kind": {}}, "rows": []}
+        controls[name] = {
+            "detected": bool(control_expectation(name, s)),
+            "missing": s.get("missing", 0),
+            "header_mismatch": s.get("header_mismatch", 0),
+            "issue_kinds": s.get("issues", {}).get("by_kind", {}),
+            "compare_exit": cp.returncode,
+        }
+
+    valid = (valid_structure and expected_ok and self_check.returncode == 0 and
+             all(c["detected"] for c in controls.values()))
     result = {
         "purpose": "diagnostic numeric-state instrumentation validation; not E1 qualification",
         "run_id": args.run_id, "git_head": git_head(),
-        "config": {"n": args.n, "layers": args.layers},
+        "config": {"n": args.n, "effective_n": nn, "layers": args.layers},
         "platform": {"system": platform.system(), "release": platform.release(),
                      "machine": platform.machine()},
         "provenance": {
@@ -106,23 +219,27 @@ def main():
             "engine_source_sha256": digest(ENGINE),
             "compare_tool_sha256": digest(COMPARE),
             "fixture_binary_sha256": binary_sha,
+            "hash_trace_sha256": digest(outdir / "hash.trace"),
+            "numeric_trace_sha256": digest(outdir / "numeric.trace"),
         },
         "validation": {
             "hash_lines": len(hash_lines), "numeric_lines": len(num_lines),
             "kinds": kinds, "all_finite": finite, "all_capped": capped,
-            "valid": valid, "stdout": stdout.strip(),
+            "header_fields": hdr_fields, "expected_header": expected_hdr,
+            "expected_values": {"/".join(k): list(v) for k, v in sorted(expected.items())},
+            "parsed_values": {"/".join(k): list(v) for k, v in sorted(parsed.items())},
+            "expected_values_equal": expected_ok,
+            "structure_ok": valid_structure,
+            "self_compare_exit": self_check.returncode,
+            "negative_controls": controls,
+            "stdout": stdout.strip(), "valid": valid,
         },
     }
-    result["provenance"]["hash_trace_sha256"] = digest(outdir / "hash.trace")
-    result["provenance"]["numeric_trace_sha256"] = digest(outdir / "numeric.trace")
     (outdir / "result.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
-    # Self-comparison sanity check (diagnostic report only).
-    cc = subprocess.run([sys.executable, str(COMPARE), "--cpu", str(outdir / "numeric.trace"),
-                         "--other", str(outdir / "numeric.trace")],
-                        capture_output=True, text=True, timeout=30)
-    print(cc.stdout.strip().splitlines()[-2:])
+    print(f"expected_values_equal={expected_ok} "
+          f"controls={sum(c['detected'] for c in controls.values())}/{len(controls)}")
     print(f"VALID={valid} evidence={outdir}")
-    return 0 if valid and cc.returncode == 0 else 1
+    return 0 if valid else 1
 
 
 if __name__ == "__main__":
