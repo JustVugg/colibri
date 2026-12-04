@@ -106,6 +106,14 @@ def coverage_check(trace, spec, label):
     failures = []
     headers, values = trace["headers"], trace["values"]
     seen_events = {e for e, _ in headers}
+    if spec.get("exact_checkpoints"):
+        expected = {(req["event"], int(pos))
+                    for req in spec["checkpoints"] for pos in req["positions"]}
+        actual = set(headers)
+        for key in sorted(expected - actual):
+            failures.append(f"missing checkpoint {key}")
+        for key in sorted(actual - expected):
+            failures.append(f"unexpected checkpoint {key}")
     for event in spec.get("forbidden_events", []):
         if event in seen_events:
             failures.append(f"forbidden event {event} present")
@@ -125,6 +133,14 @@ def coverage_check(trace, spec, label):
                 failures.append(f"{event}: missing checkpoints {missing}")
         for pos in wanted:
             rows = [k for k in values if k[0] == event and k[1] == pos]
+            if "records" in req:
+                expected_records = {(int(r["layer"]), r["kind"]): int(r["n"])
+                                    for r in req["records"]}
+                actual_records = {(k[2], k[3]): len(values[k]) for k in rows}
+                if actual_records != expected_records:
+                    failures.append(f"{event} pos={pos}: records {actual_records} "
+                                    f"!= expected {expected_records}")
+                continue
             if len(rows) < int(req.get("min_records", 1)):
                 failures.append(f"{event} pos={pos}: {len(rows)} records "
                                 f"< {req.get('min_records', 1)}")

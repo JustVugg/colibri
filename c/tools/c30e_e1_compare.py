@@ -117,6 +117,9 @@ def backend_evidence(logtext):
         for field in fields:
             m = re.search(r"(?:^|\s)" + field + r"=(\d+)(?=\s|$)", ev[source] or "")
             ev[field] = int(m.group(1)) if m else None
+    m = re.search(r"(?:^|\s)registration_state=(\d+)(?=\s|$)",
+                  ev["accounting_line"] or "")
+    ev["accounting_registration_state"] = int(m.group(1)) if m else None
     ev["phases"] = {}
     for phase in ("prefill", "decode", "verify"):
         m = re.search(r"(?:^|\s)" + phase +
@@ -137,36 +140,61 @@ def expected_coverage(prefix_path, verify):
     """
     data = json.loads(pathlib.Path(prefix_path).read_text())
     np, nfull = len(data["prompt_ids"]), len(data["full_ids"])
-    forward = [0] + list(range(np, nfull))
+    if np < 1 or nfull <= np:
+        raise ValueError("prefix must contain a prompt and scored tokens")
+    forward = [0] + list(range(np, nfull - 1))
+    records = [{"layer": layer, "kind": kind, "n": 4}
+               for layer in (0, 1) for kind in ("rec", "conv")]
     spec = {
         "checkpoints": [{"event": "forward", "positions": forward,
-                         "min_records": 4, "min_kinds": 2}],
+                         "records": records}],
+        "exact_checkpoints": True,
         "forbidden_events": ["before_settle_first_row_kv", "controlled_reject",
                              "controlled_accept"],
     }
     if verify:
         pos = int(verify)
+        if pos < np or pos >= nfull - 1:
+            raise ValueError("verify position is not fed by teacher forcing")
         spec["checkpoints"].extend([
             {"event": "before_settle_first_row_kv", "positions": [pos],
-             "min_records": 4, "min_kinds": 2},
+             "records": records},
             {"event": "controlled_reject", "positions": [pos],
-             "min_records": 4, "min_kinds": 2},
+             "records": records},
         ])
         spec["forbidden_events"] = ["controlled_accept"]
     return spec
 
 
-def verify_backend(ev, metal, verify):
+def verify_backend(ev, metal, verify, batch="1"):
     phases = ("prefill", "decode", "verify") if verify else ("prefill", "decode")
     checks = {"accounting_valid": ev["invalid"] == 0 and (ev["operations"] or 0) > 0,
               "no_discarded_gpu": all(p["discarded_gpu"] == 0
-                                      for p in ev["phases"].values() if p)}
+                                      for p in ev["phases"].values() if p),
+              "pending_cpu_clear": ev["pending_cpu"] == 0,
+              "registration_reports_agree": (
+                  ev["registration_state"] is not None and
+                  ev["registration_state"] == ev["accounting_registration_state"]),
+              "registration": (ev["registration_state"] == 1 and
+                               (ev["registration_intervals"] or 0) > 0 and
+                               (ev["registration_bytes"] or 0) > 0 and
+                               ev["registration_failed"] == 0) if metal else
+                              (ev["requested"] == 0 and ev["registration_state"] == 0 and
+                               ev["registration_intervals"] == 0 and
+                               ev["registration_bytes"] == 0 and
+                               ev["registration_failed"] == 0)}
     if metal:
         checks["metal_initialized"] = ev["requested"] == 1 and ev["backend_initialized"] == 1
     for phase in phases:
         p = ev["phases"][phase]
-        checks[phase] = bool(p and (p["gpu"] > 0 if metal else
-                                  p["cpu"] > 0 and p["gpu"] == 0))
+        if not metal:
+            checks[phase] = bool(p and p["cpu"] > 0 and p["gpu"] == 0)
+        elif batch == "0" and phase in ("prefill", "verify"):
+            checks[phase] = bool(p and p["cpu"] + p["gpu"] > 0)
+        else:
+            checks[phase] = bool(p and p["gpu"] > 0)
+    if not verify:
+        checks["no_unexpected_verify"] = ev["phases"]["verify"] is None
     return checks
 
 
@@ -192,7 +220,16 @@ def main(argv=None):
                     help="explicit COLI_METAL_IQ2_XXS_BATCH value (default 0)")
     ap.add_argument("--no-backend-check", action="store_true",
                     help="stub/harness tests only: do not require backend log evidence")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--check-only", action="store_true", help="check admission without launching an engine")
+    mode.add_argument("--execute", action="store_true", help="explicitly authorize engine execution")
     args = ap.parse_args(argv)
+    selected = [x.strip() for x in args.arms.split(",")]
+    if (not selected or any(name not in ARMS for name in selected)
+            or len(set(selected)) != len(selected)):
+        ap.error("arms must be a non-duplicated subset of the supported arms")
+    if not 1 <= args.timeout <= 120:
+        ap.error("timeout must be between 1 and 120 seconds")
     try:
         EV = args.evidence_dir / args.run_id
         EV.mkdir(parents=True, exist_ok=False)
@@ -211,7 +248,7 @@ def main(argv=None):
     manifest = {
         "git_head": git_head(), "env_keys_controlled": list(ENV_KEYS),
         "batch": args.batch, "numeric_trace": args.numeric_trace,
-        "backend_check": not args.no_backend_check,
+        "backend_check": not args.no_backend_check, "execution_authorized": args.execute,
         "expected_arms": [x.strip() for x in args.arms.split(",")],
         "admission_gate": "free>=40%, swap<=2600MiB, no experimental process",
         "stop_conditions": ["free<20%", "swap>2900MiB", f"runtime>{args.timeout}s"],
@@ -231,21 +268,25 @@ def main(argv=None):
         write_result(result_path, RESULT)
         return 2
     f0, s0 = free_pct(), swap_mib()
-    _, plist = sh("ps", "-axo", "pid,command")
+    ps_rc, plist = sh("ps", "-axo", "pid,command")
     stale0 = experimental_processes(plist)
     admitted = (f0 is not None and f0 >= 40 and s0 is not None and s0 <= 2600
-                and not stale0)
+                and ps_rc == 0 and not stale0)
     print(f"ADMISSION free={f0}% swap={s0} MiB stale={len(stale0)}", flush=True)
     RESULT["admission"] = {"ok": admitted, "free": f0, "swap": s0,
-                           "stale_experimental_processes": stale0,
+                           "stale_experimental_processes": stale0, "ps_exit": ps_rc,
                            "gate": manifest["admission_gate"]}
     if not admitted:
         RESULT["outcome"] = "not_admitted"
         print("ADMISSION FAIL - no launch", file=sys.stderr)
         write_result(result_path, RESULT)
         return 2
+    if not args.execute:
+        RESULT["status"] = RESULT["outcome"] = "check_only"
+        write_result(result_path, RESULT)
+        print("CHECK ONLY - admission open; no engine launched", flush=True)
+        return 0
 
-    selected = [x.strip() for x in args.arms.split(",")]
     for name in selected:
         if name not in ARMS:
             print(f"unknown arm: {name}", file=sys.stderr)
@@ -320,7 +361,7 @@ def main(argv=None):
         logf.close()
         logtext = paths["log"].read_text(errors="replace") if paths["log"].exists() else ""
         bev = backend_evidence(logtext)
-        checks = verify_backend(bev, metal == "1", bool(verify))
+        checks = verify_backend(bev, metal == "1", bool(verify), args.batch)
         verified = all(checks.values())
         missing_artifacts = [k for k, p in paths.items()
                              if not p.is_file() or p.stat().st_size == 0]

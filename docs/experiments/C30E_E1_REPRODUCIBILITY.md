@@ -53,13 +53,15 @@ At the validation runs below swap was ~3050 MiB, so the full-target gate was
 python3 c/tools/c30e_e1_probe.py --evidence-dir /path/evidence/probe-20261204 \
   --port 8123 --model ... --engine c/qwen36 --expected-engine-sha be461e0d...
 
-# Matched-prefix comparison (loads the private instrumented model; only when authorized)
+# Admission/provenance only: never launches the engine
 # A fresh --run-id is required: an existing run directory is refused, never overwritten.
-python3 c/tools/c30e_e1_compare.py --evidence-dir /path/evidence/probe-20261204/comparison \
+python3 c/tools/c30e_e1_compare.py --check-only --evidence-dir /path/evidence/probe-20261204/comparison \
   --run-id <unique-id> \
   --binary /path/evidence/first-divergence/qwen36-trace-v16 \
   --prefix /path/evidence/first-divergence/prefix36.json \
-  --arms cpu-ordinary,metal-ordinary --timeout 120 --batch 0
+  --arms cpu-ordinary,metal-ordinary --timeout 120 --batch 1
+# Default is also check-only. Model execution additionally requires --execute
+# and separate authorization; use a fresh run-id and current gated rebuild.
 # add --numeric-trace only with a gated rebuild that emits C30E_STATE_NUMERIC
 # --batch is always set explicitly and recorded; 1 selects the batched IQ2 kernel.
 # Without a backend log confirmation a Metal arm is backend_unverified, not completed.
@@ -123,7 +125,7 @@ first-access/scratch cost. The 132-byte read establishes execution-path
 feasibility only, not large-scale physical residency.
 
 `--expect-coverage` adds a per-file contract: required checkpoints and positions,
-minimum records and distinct kinds per checkpoint, and forbidden events. Because
+exact record identities and lengths when specified, and forbidden events. Because
 each file is checked independently, two identically incomplete traces cannot be
 accepted as complete. `numeric-controls-v3` exercised 11 controls including both
 traces omitting the same checkpoint and the same records.

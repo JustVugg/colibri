@@ -3048,16 +3048,17 @@ No experimental process remains; Ollama is untouched. E1 remains unqualified;
 independent reproduction and review are still required. No E2, C31 or Hy4 work
 began.
 
-**Integration review corrections (prepared, not executed).** No full-model
-process was launched. All three residual gaps were closed with bounded fixtures
-and negative controls.
+**Prior integration review corrections.** The full procedure was not executed,
+but an unintended CPU-only full-target arm was launched during validation, as
+recorded in the deviation below. The former coverage and procedure descriptions
+are superseded by the focused corrections and commands below.
 
 1. *Expected numeric coverage.* `c30e_e1_state_compare.py` accepts
    `--expect-coverage <json>` and checks each trace independently for required
    checkpoints, minimum records and distinct kinds per checkpoint, and forbidden
    events. Two traces that omit the same checkpoint or the same records now both
    fail. `c30e_e1_compare.py` derives the per-arm contract from the frozen
-   prefix (31 `forward` positions for `prefix36.json`) and, for reject arms,
+   prefix (the former 31-position inventory was incorrect; see below) and, for reject arms,
    requires `before_settle_first_row_kv` and `controlled_reject` at
    `C30E_VERIFY_AT=34` while forbidding `controlled_accept`; ordinary arms forbid
    all three speculative checkpoints. `numeric-fixtures/numeric-controls-v3`
@@ -3079,64 +3080,16 @@ and negative controls.
    Genuine preserved accounting lines (for example
    `first-divergence/v10-metal-reject.log`) were also parsed directly.
 3. *Next full-target procedure* is recorded under "Next full-target diagnostic
-   (prepared, NOT authorized to execute)" below. No experiment was run.
+   (prepared, NOT authorized to execute)" below. The deviation below is preserved.
 
 The registered-weight fixture's 132-byte read establishes execution-path
 feasibility only, not large-scale physical residency. E1 remains unqualified.
 
-#### Next full-target diagnostic (prepared, NOT authorized to execute)
+#### Superseded full-target procedure
 
-Prerequisites: independent review of this record; free >= 40%, swap <= 2600 MiB,
-no experimental process or listener, Ollama alive with no model. All commands
-are run from `c/` with evidence under the non-Git
-`/Users/creemac/colibri/c30e-e1-evidence`.
-
-1. Rebuild a gated binary from current sources; do **not** reuse
-   `qwen36-trace-v16` (its SHA predates the numeric capture):
-   `clang++ -x objective-c++ -std=gnu++17 -fobjc-arc -O3 -c backend_metal.mm -o <tmp>/backend.o`;
-   `clang -O3 -Xclang -fopenmp -I/opt/homebrew/opt/libomp/include -DCOLI_METAL
-   -DQWEN36_QPACK -c qwen36_qpack.c -o <tmp>/qwen36_qpack.o`; likewise `qpack.c`;
-   `clang -O3 -Xclang -fopenmp -I/opt/homebrew/opt/libomp/include -DCOLI_METAL
-   -DQWEN36_QPACK -DC30E_FIRST_DIVERGENCE qwen36.c <tmp>/*.o -o <tmp>/qwen36-trace
-   -lm -L/opt/homebrew/opt/libomp/lib -lomp -framework Accelerate -framework Metal
-   -framework Foundation -lc++`. Preserve stdout/stderr and record SHA-256 of
-   every source, object and the new binary in a build manifest.
-2. Verify provenance: record the new binary SHA alongside the frozen prefix
-   `6441dd9832a140f78bda0c51f377fdecf2aa405815dcb32b341f9031fa99964d` and
-   frozen engine `be461e0dd59d530870e62095a35e6560e9aa71b982adc9a6e05bacd024792b91`;
-   pass the new binary SHA explicitly via `--binary-sha` (the harness default
-   is the old private binary and must not be silently accepted).
-3. Re-check admission immediately before launch (`memory_pressure -Q`,
-   `sysctl vm.swapusage`, `ps -axo pid,command`, `ollama ps`). Abort without
-   launch if any gate fails.
-4. Launch one fresh `--run-id`, with `--binary <new>` `--binary-sha <new>`
-   `--numeric-trace` and explicit `--batch 0` (or `1` only for the explicitly
-   selected batched arm), arms `cpu-ordinary,metal-ordinary,cpu-reject,metal-reject`,
-   `--timeout 120`. Effective environment is recorded per arm: `PPL=1`,
-   `OMP_NUM_THREADS=1`, `Q36_KV=f16`, `COLI_LOOKUP=0`, `Q36_MTP=0`,
-   `Q36_E1_ACCOUNTING=1`, `Q36_IQ2_VERBOSE=1`, `COLI_PROMPT_CACHE=0`,
-   `COLI_METAL_IQ2_XXS`/`COLI_METAL_IQ2_ZC_REG` per arm,
-   `C30E_STATE_LAYERS=0,1`, `C30E_STATE_NUMERIC_N=4`, and inherited
-   `C30E_VERIFY_AT`/`C30E_VERIFY_ACCEPT`/`C30E_FORCE_CPU_AT` cleared; only reject
-   arms set `C30E_VERIFY_AT=34`.
-5. Assert per arm: `invalid=0`, `pending_cpu=0`, registration state/bytes
-   consistent with `COLI_METAL_IQ2_ZC_REG`; ordinary arms have prefill and
-   decode with `GPU:0` and CPU work only; Metal reject arms have
-   `backend_initialized=1` and GPU work in prefill, decode **and** verify with
-   `DISCARDED_GPU:0` in every phase; CPU reject arms have GPU zero and
-   `controlled_reject` work on CPU. Arm names are never backend proof.
-6. Assert numeric coverage from each arm's recorded `.coverage.json`: all 31
-   `forward` checkpoints with >= 4 records and >= 2 kinds; reject arms add
-   `before_settle_first_row_kv` and `controlled_reject` at pos 34; ordinary
-   arms contain none of the speculative events and no arm contains
-   `controlled_accept`. All trace artifacts must be non-empty.
-7. Stop an arm at free < 20%, swap > 2900 MiB or runtime > 120 s, terminating
-   only its recorded PID and aborting remaining arms; no post-arm admission
-   failure (free < 40% or swap > 2600 MiB) may be ignored.
-8. Finish only when cleanup reports no stale trace process, no loaded Ollama
-   model and successful `ps`/`ollama ps`; a cleanup failure yields `incomplete`.
-   Compare numeric traces afterwards with `c30e_e1_state_compare.py` using the
-   same expected coverage, as a diagnostic report, never a qualification verdict.
+The earlier outline was inconsistent about batch and checkpoint assertions and
+is superseded by the corrected procedure below. Its original text remains in
+Git history.
 
 **Deviation during final validation (recorded, not repeated).** An invocation
 intended as an admission-only check was allowed to launch because admission was
@@ -3154,6 +3107,83 @@ preserved under `probe-20261204/comparison/final-admission-check`.
 
 The prepared full-target procedure above has otherwise **not** been executed.
 E1 remains unqualified.
+
+#### Focused corrections and next diagnostic (prepared, NOT authorized)
+
+Execution now requires `--execute`; the default and `--check-only` never launch
+an engine, even when admission is open. A bounded test mocks `Popen` to fail
+on any launch and confirms both non-execution modes under open admission.
+`--check-only` checks provenance and resource admission, not authorization or
+future readiness; repeat all checks immediately before an authorized run.
+Bounded validation passed 15 harness tests, including open-admission
+non-launch, exact-coverage and phase/registration negatives. The production
+reporting fixture `report-contract-authorization-review-v1` passed all four
+counter modes; it remains fixture evidence, not full-model evidence.
+
+For the frozen prefix (`np=8`, `nfull=38`), `tf_nll` runs the initial prefill
+at position 0 then feeds positions 8 through 36; it scores position 37 and
+breaks before feeding it. Thus exactly **30** forward checkpoints are expected.
+At each checkpoint the selected model's layers 0 and 1 are DeltaNet: exactly
+`(0,rec)`, `(0,conv)`, `(1,rec)`, `(1,conv)`, each with four values. Reject
+arms additionally require those exact records at `before_settle_first_row_kv`
+and `controlled_reject`, position 34. Unexpected checkpoints, missing or
+extra records, and incorrect lengths fail coverage independently for each trace.
+This model-specific profile must not be generalized to other architectures.
+
+The intended comparison selects `--batch 1`: Metal prefill, decode and verify
+each require consumed GPU work, although mixed CPU fallback is reported. CPU
+arms require CPU work with zero GPU in each intended phase. The harness also
+requires zero invalid operations, no discarded GPU work, `pending_cpu=0`,
+and registered Metal state, positive registration intervals and bytes, and
+zero registration failures; CPU arms require disabled registration and zero
+intervals/bytes. An ordinary arm must not report verify work. For `--batch 0`,
+prefill and verify require accounted work but not GPU work; decode still
+requires GPU work. These are IQ2 accounting assertions, not proof that every
+operation in the full model ran on the designated backend.
+The harness records `PPL=1`, `OMP_NUM_THREADS=1`, `Q36_KV=f16`,
+`COLI_LOOKUP=0`, `Q36_MTP=0`, `Q36_E1_ACCOUNTING=1`,
+`Q36_IQ2_VERBOSE=1`, `COLI_PROMPT_CACHE=0`, the per-arm Metal and registration
+switches, batch, `C30E_STATE_LAYERS=0,1` and `C30E_STATE_NUMERIC_N=4`.
+It clears inherited verify/accept/force-CPU and trace-filter controls; only
+reject arms set `C30E_VERIFY_AT=34`. Inspect the manifest and effective
+environment before interpreting results.
+
+**Commands below are preparation only; do not execute without separate
+authorization.** Run from the repository root. Use a new private build
+directory and run IDs, preserving all prior evidence. The build does not load
+weights, but the last command explicitly authorizes full-target execution.
+
+```sh
+E="$PWD/../c30e-e1-evidence"
+B="$E/first-divergence/<fresh-build-id>"
+mkdir "$B"
+git rev-parse HEAD > "$B/git-head.txt"
+git status --short > "$B/git-status.txt"
+clang --version > "$B/clang-version.txt"
+shasum -a 256 c/qwen36.c c/qwen36_qpack.c c/qpack.c c/backend_metal.mm c/backend_metal.h c/c30e_e1_iq2_accounting.h > "$B/source-sha256.txt"
+clang++ -x objective-c++ -std=gnu++17 -fobjc-arc -O3 -c c/backend_metal.mm -o "$B/backend.o"
+clang -O3 -Xclang -fopenmp -I/opt/homebrew/opt/libomp/include -DCOLI_METAL -DQWEN36_QPACK -c c/qwen36_qpack.c -o "$B/qwen36_qpack.o"
+clang -O3 -Xclang -fopenmp -I/opt/homebrew/opt/libomp/include -DCOLI_METAL -DQWEN36_QPACK -c c/qpack.c -o "$B/qpack.o"
+clang -O3 -Xclang -fopenmp -I/opt/homebrew/opt/libomp/include -DCOLI_METAL -DQWEN36_QPACK -DC30E_FIRST_DIVERGENCE c/qwen36.c "$B/qwen36_qpack.o" "$B/qpack.o" "$B/backend.o" -o "$B/qwen36-trace" -lm -L/opt/homebrew/opt/libomp/lib -lomp -framework Accelerate -framework Metal -framework Foundation -lc++
+shasum -a 256 "$B/backend.o" "$B/qwen36_qpack.o" "$B/qpack.o" "$B/qwen36-trace" "$E/first-divergence/prefix36.json" c/qwen36 > "$B/artifact-sha256.txt"
+BIN_SHA=$(shasum -a 256 "$B/qwen36-trace" | awk '{print $1}')
+PREFIX_SHA=6441dd9832a140f78bda0c51f377fdecf2aa405815dcb32b341f9031fa99964d
+
+# Safe admission/provenance check: no engine launch, even if admission is open.
+python3 c/tools/c30e_e1_compare.py --check-only --run-id <fresh-check-id> --binary "$B/qwen36-trace" --binary-sha "$BIN_SHA" --prefix "$E/first-divergence/prefix36.json" --prefix-sha "$PREFIX_SHA" --batch 1 --numeric-trace
+
+# ONLY after independent review and explicit authorization, with a new run ID:
+python3 c/tools/c30e_e1_compare.py --execute --run-id <fresh-execution-id> --binary "$B/qwen36-trace" --binary-sha "$BIN_SHA" --prefix "$E/first-divergence/prefix36.json" --prefix-sha "$PREFIX_SHA" --arms cpu-ordinary,metal-ordinary,cpu-reject,metal-reject --batch 1 --numeric-trace --timeout 120
+```
+
+Before authorization and immediately before execution independently confirm
+free >=40%, swap <=2600 MiB, no experimental process or listener, Ollama healthy
+with no loaded model, source/build provenance and service health. A check-only
+success is not a reservation. Stop at free <20%, swap >2900 MiB or >120 seconds,
+terminate only the owned PID, abort remaining arms, and reapply admission between
+arms. Require all trace files, exact per-arm coverage and successful cleanup;
+retain manifests, hashes, logs and raw traces outside Git. Never infer parity or
+qualification from a completed diagnostic. E1 remains unqualified.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

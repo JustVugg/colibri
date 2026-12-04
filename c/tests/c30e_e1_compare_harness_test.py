@@ -63,7 +63,7 @@ class ComparisonHarnessTest(unittest.TestCase):
                 "--binary", str(self.stub), "--prefix", str(PREFIX),
                 "--binary-sha", compare.sha(self.stub),
                 "--prefix-sha", compare.sha(PREFIX),
-                "--batch", "1", "--no-backend-check", "--arms", arms,
+                "--batch", "1", "--no-backend-check", "--execute", "--arms", arms,
                 "--timeout", "15"]
 
     def result(self, run_id="r1"):
@@ -78,6 +78,17 @@ class ComparisonHarnessTest(unittest.TestCase):
         self.assertEqual(self.result()["outcome"], "not_admitted")
         self.assertFalse((self.root / "evidence" / "r1" / "cpu-ordinary.log").exists())
         self.assertTrue(all(c[0] not in ("pkill", "killall") for c in self.cmds))
+
+    def test_open_admission_never_launches_without_authorization(self):
+        for run_id, flags in (("default", []), ("explicit-check", ["--check-only"])):
+            args = [a for a in self.args(run_id) if a != "--execute"] + flags
+            with mock.patch.multiple(compare, free_pct=lambda: 60, swap_mib=lambda: 2400,
+                                     sh=self.sh), \
+                 mock.patch.object(compare.subprocess, "Popen", side_effect=AssertionError("engine launch")):
+                self.assertEqual(compare.main(args), 0)
+            self.assertTrue(self.result(run_id)["admission"]["ok"])
+            self.assertEqual(self.result(run_id)["outcome"], "check_only")
+            self.assertFalse(self.env_out.exists())
 
     def test_evidence_isolation_and_status(self):
         with mock.patch.multiple(compare, free_pct=lambda: 60, swap_mib=lambda: 2400,
@@ -139,7 +150,7 @@ class ComparisonHarnessTest(unittest.TestCase):
         self.assertEqual(ev["invalid"], 0)
         self.assertEqual(ev["phases"]["verify"]["gpu"], 372736)
         self.assertEqual(ev["phases"]["verify"]["discarded_gpu"], 0)
-        ev.update(requested=1, backend_initialized=1)
+        ev.update(requested=1, backend_initialized=1, registration_state=1, pending_cpu=0)
         self.assertTrue(all(compare.verify_backend(ev, True, True).values()))
         ev["phases"]["verify"]["gpu"] = 0
         ev["phases"]["verify"]["discarded_gpu"] = 100
@@ -165,7 +176,7 @@ class ComparisonHarnessTest(unittest.TestCase):
         for req in spec["checkpoints"]:
             for pos in req["positions"]:
                 lines.append(f"{req['event']} pos={pos} rows=1 kv_len=2 prefix_len=2 ncap=4")
-                for layer, kind in ((0, "rec"), (0, "conv"), (1, "kvK"), (1, "kvV")):
+                for layer, kind in ((0, "rec"), (0, "conv"), (1, "rec"), (1, "conv")):
                     lines.append(f"{req['event']} pos={pos} layer={layer} kind={kind} "
                                  f"n=4 1 2 3 4")
         p = self.root / "complete.numeric"
@@ -183,7 +194,53 @@ class ComparisonHarnessTest(unittest.TestCase):
         self.assertEqual(rspec["forbidden_events"], ["controlled_accept"])
         d = json.loads(PREFIX.read_text())
         self.assertEqual(spec["checkpoints"][0]["positions"],
-                         [0] + list(range(len(d["prompt_ids"]), len(d["full_ids"]))))
+                         [0] + list(range(len(d["prompt_ids"]), len(d["full_ids"]) - 1)))
+        self.assertEqual(spec["checkpoints"][0]["positions"], [0] + list(range(8, 37)))
+
+    def test_exact_record_coverage_and_final_position(self):
+        state_spec = importlib.util.spec_from_file_location(
+            "state_compare", C / "tools/c30e_e1_state_compare.py")
+        state = importlib.util.module_from_spec(state_spec)
+        state_spec.loader.exec_module(state)
+        cov = compare.expected_coverage(PREFIX, None)
+        p = self.numeric_file(cov)
+        self.assertTrue(state.coverage_check(state.load(p), cov, "ok")["ok"])
+        original = p.read_text()
+        for text in (original.replace("layer=1 kind=conv", "layer=1 kind=kvV", 1),
+                     original.replace("n=4 1 2 3 4", "n=3 1 2 3", 1),
+                     original + "forward pos=37 rows=1 kv_len=38 prefix_len=38 ncap=4\n"):
+            p.write_text(text)
+            self.assertFalse(state.coverage_check(state.load(p), cov, "bad")["ok"])
+            self.assertFalse(state.compare(p, p, "a", "b", 0, cov)["clean"])
+
+    def test_process_listing_failure_blocks_admission(self):
+        def bad_ps(*a, timeout=10):
+            if a[:2] == ("ps", "-axo"):
+                return 1, ""
+            return self.sh(*a, timeout=timeout)
+        with mock.patch.multiple(compare, free_pct=lambda: 60, swap_mib=lambda: 2400,
+                                 sh=bad_ps), \
+             mock.patch.object(compare.subprocess, "Popen", side_effect=AssertionError("launch")):
+            self.assertEqual(compare.main(self.args()), 2)
+        self.assertFalse(self.result()["admission"]["ok"])
+
+    def test_backend_batch_and_required_metadata(self):
+        ev = compare.backend_evidence(
+            "[qwen36 iq2] requested=1 backend_initialized=1 registration_state=1 pending_cpu=0\n"
+            "[qwen36 c30e-e1-iq2] operations=2 invalid=0 registration_state=1 registration_intervals=1 "
+            "registration_failed=0 registration_bytes=132 "
+            "prefill=GPU:0/CPU:8/DISCARDED_GPU:0 "
+            "decode=GPU:8/CPU:0/DISCARDED_GPU:0 "
+            "verify=GPU:0/CPU:8/DISCARDED_GPU:0 units=output_row_dot_products\n")
+        self.assertTrue(all(compare.verify_backend(ev, True, True, "0").values()))
+        self.assertFalse(compare.verify_backend(ev, True, True, "1")["prefill"])
+        self.assertFalse(compare.verify_backend(ev, True, True, "1")["verify"])
+        for key, bad in (("pending_cpu", 1), ("registration_failed", 1),
+                         ("registration_bytes", 0), ("registration_intervals", 0),
+                         ("registration_state", 0), ("accounting_registration_state", 0),
+                         ("invalid", 1)):
+            changed = dict(ev, **{key: bad})
+            self.assertFalse(all(compare.verify_backend(changed, True, True, "0").values()), key)
 
     def test_incomplete_numeric_trace_is_rejected(self):
         args = self.args() + ["--numeric-trace"]
