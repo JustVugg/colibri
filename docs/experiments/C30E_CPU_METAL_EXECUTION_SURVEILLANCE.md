@@ -3000,6 +3000,54 @@ No experimental process or listener remains; Ollama (PID 49444) is alive with no
 model loaded. No full-target run was attempted and no causal or qualification
 conclusion is added. E1 remains unqualified; independent review is required.
 
+**Independent-review corrections (2026-12-04).** Three focused gaps were closed;
+no backend source, arithmetic, registration/paging policy, tolerance or
+speculation safety gate was changed.
+
+1. *Registered weight read.* `c/tests/c30e_e1_resource_phases.c` now writes a
+   bounded synthetic IQ2_XXS weight row to the backing file before `mmap`, so
+   registration metadata cannot fault it in, then reads it through the existing
+   `coli_metal_iq2_xxs_gemv` with `tp=NULL` (no weight copy). The first dispatch
+   covers first page access plus scratch; the repeat covers sustained dispatch.
+   `resource-phases/registered-v4` (8 MiB untouched mapping, free 60%, swap
+   2,858.19 MiB) reports registration RSS +16 KB and Metal accounting
+   475,136→8,863,744 B, then both dispatches `ok=1 registered=1 in_range=1
+   finite=1 nonzero=1`, CPU-reference `cpu_abs_diff=7.62939453e-06`, swap
+   unchanged, `VALIDATION valid=True`. RSS snapshots also include allocator
+   effects, so they are not attributed as a pure page-in measurement. The
+   failed `registered-v1` (wrong support predicate) is preserved; it is not
+   evidence. This confirms a real kernel read of registered mapped weights,
+   not merely a separately allocated vector add; it still does not reproduce or
+   explain the full-model surge.
+2. *Numeric state validation.* `c30e_e1_state_compare.py` now detects duplicate
+   headers/rows, malformed or non-finite values, value-count errors, missing
+   rows/headers, `rows`/`kv_len`/`prefix_len` mismatches, and speculative
+   rollback semantics (`before_settle_first_row_kv` vs `controlled_reject`
+   lengths; `controlled_accept` consumes one more row). The fixture runner
+   asserts exact expected samples (rec 1..8, conv 100..107, kvK 30..33,
+   kvV 1030..1033) and ran nine controls in
+   `numeric-fixtures/numeric-controls-v2`: all detected, `VALID=True`. The
+   earlier seven-control `numeric-controls-v1` is preserved but superseded.
+   Hash output and numerical contracts are unchanged.
+3. *Comparison harness.* `c30e_e1_compare.py` requires a fresh `--run-id`,
+   refuses an existing evidence directory, records a manifest and full
+   provenance, always sets and records `COLI_METAL_IQ2_XXS_BATCH` (and
+   `Q36_IQ2_VERBOSE`), and classifies each arm as `completed`, `failed`,
+   `resource_aborted`, `backend_unverified` or `incomplete`. A Metal arm is
+   completed only when the engine log confirms `backend_initialized=1` and
+   confirmed/general GPU work; arm names are never taken as backend proof.
+   `c/tests/c30e_e1_compare_harness_test.py` passed five bounded stub tests
+   covering admission blocking without launch, evidence isolation, explicit
+   batch/environment control and backend evidence, failed-arm classification,
+   and resource abort with termination of only the harness-owned PID. A real
+   provenance-only invocation refused launch because swap was 2,834.19 MiB
+   (>2,600 MiB). No model was loaded.
+
+All raw outputs remain under the non-Git `/Users/creemac/colibri/c30e-e1-evidence`.
+No experimental process remains; Ollama is untouched. E1 remains unqualified;
+independent reproduction and review are still required. No E2, C31 or Hy4 work
+began.
+
 ### Phase E2 — unified observer implementation and deterministic checks
 
 - Add trace interfaces behind a disabled-by-default build/runtime gate, bounded

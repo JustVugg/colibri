@@ -54,11 +54,18 @@ python3 c/tools/c30e_e1_probe.py --evidence-dir /path/evidence/probe-20261204 \
   --port 8123 --model ... --engine c/qwen36 --expected-engine-sha be461e0d...
 
 # Matched-prefix comparison (loads the private instrumented model; only when authorized)
+# A fresh --run-id is required: an existing run directory is refused, never overwritten.
 python3 c/tools/c30e_e1_compare.py --evidence-dir /path/evidence/probe-20261204/comparison \
+  --run-id <unique-id> \
   --binary /path/evidence/first-divergence/qwen36-trace-v16 \
   --prefix /path/evidence/first-divergence/prefix36.json \
-  --arms cpu-ordinary,metal-ordinary --timeout 120
+  --arms cpu-ordinary,metal-ordinary --timeout 120 --batch 0
 # add --numeric-trace only with a gated rebuild that emits C30E_STATE_NUMERIC
+# --batch is always set explicitly and recorded; 1 selects the batched IQ2 kernel.
+# Without a backend log confirmation a Metal arm is backend_unverified, not completed.
+
+# Bounded harness contract tests (no model; stub engine only)
+python3 -m unittest c.tests.c30e_e1_compare_harness_test -v
 
 # Bounded resource-phase fixture (no model)
 python3 c/tools/c30e_e1_resource_runner.py --run-id <id> \
@@ -94,5 +101,19 @@ produce the corrected result.
   `controlled_reject`, `accept`, `reject`.
 
 `c30e_e1_state_compare.py` reports exact/within-tolerance differences per
-(event, pos, layer, kind) or explicitly reports a missing pair. It changes no
-tolerance and produces no pass/fail qualification verdict.
+(event, pos, layer, kind) and explicitly reports missing records, duplicate
+records, malformed/non-finite values, value-count errors, missing/duplicate
+headers, differing `rows`/`kv_len`/`prefix_len`, and speculative rollback checks
+(`before_settle_first_row_kv` vs `controlled_reject` lengths, and the one-row
+advance of `controlled_accept`). It changes no tolerance and produces no E1
+qualification verdict; exit 0 means structurally clean, logically equivalent and
+numerically identical traces.
+
+The numeric fixture runner asserts exact deterministic samples and exercises
+nine negative/positive controls: changed value, missing record, duplicate record,
+non-finite value, malformed value, header mismatch, checkpoint mismatch, and
+both passing and failing rollback state controls. The resource fixture writes
+synthetic IQ2_XXS weights to the file *before* mapping, registers the mapping,
+and reads those bytes through the existing `coli_metal_iq2_xxs_gemv` kernel with
+a NULL tensor handle; a repeat dispatch separates sustained dispatch cost from
+first-access/scratch cost.
