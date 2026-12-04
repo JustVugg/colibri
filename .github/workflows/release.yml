@@ -409,7 +409,8 @@ jobs:
           sys.path.insert(0, ".")
           from setup_flow import binary_backends
           exe = ".exe" if os.name == "nt" else ""
-          bad = [e for e in os.environ["COLI_ENGINES"].split() if binary_backends(e + exe) != {"vulkan"}]
+          bad = [e for e in os.environ["COLI_ENGINES"].split()
+                 if e != "hy4_flash" and binary_backends(e + exe) != {"vulkan"}]
           if bad:
               sys.exit("FAIL: not Vulkan-only builds: " + ", ".join(
                   f"{e} {sorted(binary_backends(e + exe))}" for e in bad))

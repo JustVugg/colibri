@@ -496,6 +496,7 @@ CUDA_ENGINES = {
     "kimi": {"object": "backend_cuda.o"},
     "glm53": {"object": "backend_cuda.o"},
     "deepseek_v41": {"object": "backend_cuda.o"},
+    "hy4_flash": {"object": "backend_cuda.o"},
     "mimo": {"object": "backend_cuda.o"},
     "inkling": {"object": "backend_cuda_ink.o"},
     "olmoe": {"object": "backend_cuda.o"},
