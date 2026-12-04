@@ -67,6 +67,9 @@ python3 c/tools/c30e_e1_compare.py --evidence-dir /path/evidence/probe-20261204/
 # Bounded harness contract tests (no model; stub engine only)
 python3 -m unittest c.tests.c30e_e1_compare_harness_test -v
 
+# Bounded production logging-contract fixture (no model; real q36_e1_iq2_report)
+python3 c/tools/c30e_e1_report_fixture_runner.py --run-id <unique-id>
+
 # Bounded resource-phase fixture (no model)
 python3 c/tools/c30e_e1_resource_runner.py --run-id <id> \
   --evidence-dir /path/evidence/resource-phases \
@@ -76,9 +79,9 @@ python3 c/tools/c30e_e1_resource_runner.py --run-id <id> \
 python3 c/tools/c30e_e1_numeric_fixture_runner.py --run-id <id> \
   --evidence-dir /path/evidence/numeric-fixtures --n 8 --layers 0,1
 
-# Reporting-only comparison of two numeric traces
+# Reporting-only comparison of two numeric traces, with explicit coverage
 python3 c/tools/c30e_e1_state_compare.py --cpu a.numeric --other b.numeric \
-  --tolerance 0 --out report.json
+  --tolerance 0 --expect-coverage expected-coverage.json --out report.json
 ```
 
 `c/tools/c30e_e1_probe.py` preserves the original seven criteria but corrects
@@ -116,4 +119,21 @@ both passing and failing rollback state controls. The resource fixture writes
 synthetic IQ2_XXS weights to the file *before* mapping, registers the mapping,
 and reads those bytes through the existing `coli_metal_iq2_xxs_gemv` kernel with
 a NULL tensor handle; a repeat dispatch separates sustained dispatch cost from
-first-access/scratch cost.
+first-access/scratch cost. The 132-byte read establishes execution-path
+feasibility only, not large-scale physical residency.
+
+`--expect-coverage` adds a per-file contract: required checkpoints and positions,
+minimum records and distinct kinds per checkpoint, and forbidden events. Because
+each file is checked independently, two identically incomplete traces cannot be
+accepted as complete. `numeric-controls-v3` exercised 11 controls including both
+traces omitting the same checkpoint and the same records.
+
+`c/tests/c30e_e1_report_fixture.c` / `c30e_e1_report_fixture_runner.py` exercise
+the production `q36_e1_iq2_report()` under the real `COLI_METAL` /
+`C30E_FIRST_DIVERGENCE` gates with deterministic counters and feed its genuine
+output to the same parser used by the harness. This qualifies the logging
+contract under a bounded fixture; it is **not** full-model runtime evidence.
+`report-contract-v3` passed `ordinary`, `reject`, `bad` (discarded work) and
+`bad-accounting` (invalid operations) modes. The next
+full-target procedure, explicitly **not executed**, is in
+`C30E_CPU_METAL_EXECUTION_SURVEILLANCE.md` under "Next full-target diagnostic".
