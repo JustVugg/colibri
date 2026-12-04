@@ -2299,22 +2299,6 @@ blocked; frozen artifacts and service remain unchanged.
 
 #### Independent E1 continuation from `11e74a5c` (2026-12-03; diagnostics, not qualification)
 
-The repeated earlier same-input/oracle, fallback, OOM and mux-phase narrative
-was consolidated into this continuation; the full pre-consolidation text remains
-in checkpoint `8033ab74`. No experiment or original limitation is superseded.
-
-**Remote and preservation.** Verified `feature-IQ2_XXS` at `11e74a5c`; fetched
-`fork/feature-IQ2_XXS`, confirmed it was an ancestor, pushed by fast-forward,
-then fetched again and verified local and remote refs identical (`0/0` ahead /
-behind). No merge, force-push, or destructive reconciliation occurred. Frozen
-`c/qwen36` / `c/qwen36.c30d` remain SHA-256
-`be461e0dd59d530870e62095a35e6560e9aa71b982adc9a6e05bacd024792b91` /
-`f98b16a1c8cf10e67991c728f4cfab4e4942cf63947f53f00dabb129e8903c26`.
-Untracked artifacts were not staged. No target model or serving workload was
-started.
-
-#### Independent E1 continuation from `11e74a5c` (2026-12-03; diagnostics, not qualification)
-
 **Remote and preservation.** Verified `feature-IQ2_XXS` at `11e74a5c`; fetched
 `fork/feature-IQ2_XXS`, confirmed it was an ancestor, pushed by fast-forward,
 then fetched again and verified local and remote refs identical (`0/0` ahead /
@@ -2466,6 +2450,45 @@ These are synthetic tests; post-submit faults, target-state parity, real
 gate/up consumption and independent qualification remain open. Frozen
 `c/qwen36` and `c/qwen36.c30d` hashes remain `be461e0d…` and `f98b16a1…`.
 No target model was loaded, and E1 remains unqualified.
+
+#### Bounded review follow-up to `8bf6d4a6` (2026-12-04; not qualification)
+
+- `moe_vk_gq_cpu` had three unchecked `gq_matmul` returns in non-Metal builds;
+  the Metal branches already exited without context. All six branches now use
+  one checked CPU projection helper. It leaves successful arithmetic unchanged,
+  and an invalid type in the isolated fixture exits with a gate-specific fatal
+  diagnostic. The `moe_vk_gq_cpu` → `moe_vk_run` → `moe_ex` forward chain returns
+  `void`, with no supported matrix-failure unwind or request `ERROR` contract.
+  A real server-side CPU allocation failure therefore terminates the engine
+  process, not just its client request. Changing that contract requires separate
+  review; this follow-up does not claim request-local recovery.
+- `serve_loop` does not reach the CLI post-generation report while running.
+  Completed single-slot chat and DECIDE turns now report, and mux chat reports
+  at turn completion/cancellation; mux DECIDE reports after its turn. Reports
+  stay on stderr, emit only when `Q36_IQ2_VERBOSE` or `Q36_E1_ACCOUNTING`
+  requests them, and are explicitly **process-cumulative snapshots**, not
+  per-request attribution (especially with concurrent mux slots). The
+  isolated mux-cancellation terminal exercised two live-boundary snapshots
+  without loading a model; the full server request loop was not exercised.
+- The extra verbose-only eligible/ineligible/result/fallback and GQ MoE
+  gate/up read counters now avoid atomic updates when verbose is disabled.
+  The original E1 phase/output-row ledger is still unconditional and unchanged;
+  no overhead measurement or redesign of that ledger is claimed.
+  `gq_moe_iq2_gu_matrices_read` counts IQ2-typed gate/up matrices after
+  activation use in the GQ MoE path, regardless of whether CPU or Metal
+  produced their values. It is **not** a GPU-consumption count and does not
+  cover every model path. The duplicate `11e74a5c` heading/intro was removed;
+  its single retained section and the original checkpoint preserve the evidence.
+- Isolated normal and Metal engine builds linked cleanly. The revised
+  pre-submit-fault fixture passed verbose off, verbose+E1 and verbose-only
+  arms with identical stdout, including CPU/GPU output parity, four completed
+  fallback matrices, two completed GPU matrices and 128 discarded GPU row dots.
+  Off emitted no verbose summary and left all new counters zero; verbose-only
+  emitted a cumulative snapshot at the explicit fixture report and another
+  at the mux-cancellation terminal, without changing the serve wire stdout.
+  The phase fixture and CPU OOM/fail-loud fixture passed. This is synthetic
+  evidence, not live target-model or independent E1 qualification. Frozen
+  binaries, numerical arithmetic and the speculation safety gate remain intact.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

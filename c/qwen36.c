@@ -77,12 +77,22 @@ static unsigned long long g_q36_e1_iq2_cpu_rows[Q36_PERF_PHASES];
 static unsigned long long g_q36_e1_iq2_invalid;
 static unsigned long long g_q36_e1_iq2_operations;
 static unsigned long long g_q36_e1_iq2_discarded_gpu_rows[Q36_PERF_PHASES];
-/* Low-frequency matrix-operation counts for opt-in verbose diagnostics. */
+/* Opt-in matrix counts. The core E1 row ledger above remains unconditional. */
 static unsigned long long g_q36_iq2_eligible_matrices;
 static unsigned long long g_q36_iq2_ineligible_matrices;
 static unsigned long long g_q36_iq2_gpu_return_matrices;
 static unsigned long long g_q36_iq2_fallback_complete_matrices;
-static unsigned long long g_q36_iq2_gu_consumed_matrices;
+static unsigned long long g_q36_iq2_gu_matrices_read;
+/* Environment is fixed for the engine's lifetime; initialize on first use.
+ * Forward/serve callers are serialized at this boundary (workers run inside kernels). */
+static int q36_iq2_verbose_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("Q36_IQ2_VERBOSE");
+        on = e && *e && *e != '0';
+    }
+    return on;
+}
 #ifdef COLI_METAL
 static int g_iq2_metal_ready;
 #endif
@@ -128,7 +138,7 @@ static void q36_e1_iq2_record_matrices(uint64_t matrices, uint64_t S,
                                        e1_reason reason, int gpu_success,
                                        e1_reason gpu_reason,
                                        uint64_t gpu_completed_rows) {
-    if (!g_q36_e1_cpu_confirmed) {
+    if (q36_iq2_verbose_on() && !g_q36_e1_cpu_confirmed) {
         unsigned long long *counter = eligible
             ? &g_q36_iq2_eligible_matrices : &g_q36_iq2_ineligible_matrices;
         __sync_fetch_and_add(counter, (unsigned long long)matrices);
@@ -191,10 +201,11 @@ static void q36_e1_iq2_record_matrices(uint64_t matrices, uint64_t S,
     int phase = (int)a.phase;
     if (a.state == E1_DONE_GPU) {
         __sync_fetch_and_add(&g_q36_e1_iq2_gpu_rows[phase], units);
-        __sync_fetch_and_add(&g_q36_iq2_gpu_return_matrices,
-                             (unsigned long long)matrices);
+        if (q36_iq2_verbose_on())
+            __sync_fetch_and_add(&g_q36_iq2_gpu_return_matrices,
+                                 (unsigned long long)matrices);
     } else {
-        if (eligible)
+        if (eligible && q36_iq2_verbose_on())
             __sync_fetch_and_add(&g_q36_iq2_fallback_complete_matrices,
                                  (unsigned long long)matrices);
         __sync_fetch_and_add(&g_q36_e1_iq2_cpu_rows[phase], units);
@@ -244,8 +255,8 @@ static void q36_iq2_verbose_report(void) {
             "eligible_matrices=%llu ineligible_matrices=%llu "
             "confirmed_dispatched_completed_host_matrices=%llu "
             "discarded_completed_gpu_row_dots=%llu eligible_cpu_fallback_completed_matrices=%llu "
-            "gu_matrices_consumed=%llu "
-            "pending_cpu=%d failed_attempt_submission=unknown\n",
+            "gq_moe_iq2_gu_matrices_read=%llu "
+            "pending_cpu=%d failed_attempt_submission=unknown snapshot=process_cumulative\n",
             requested && *requested && *requested!='0', g_iq2_metal_ready,
             g_iq2_zc_state,
             (unsigned long long)__sync_fetch_and_add(&g_q36_iq2_eligible_matrices,0ULL),
@@ -253,7 +264,7 @@ static void q36_iq2_verbose_report(void) {
             (unsigned long long)__sync_fetch_and_add(&g_q36_iq2_gpu_return_matrices,0ULL),
             discarded,
             (unsigned long long)__sync_fetch_and_add(&g_q36_iq2_fallback_complete_matrices,0ULL),
-            (unsigned long long)__sync_fetch_and_add(&g_q36_iq2_gu_consumed_matrices,0ULL),
+            (unsigned long long)__sync_fetch_and_add(&g_q36_iq2_gu_matrices_read,0ULL),
             g_q36_e1_pending_cpu.valid);
 #else
     fprintf(stderr,"[qwen36 iq2] requested=%d backend=unavailable in this build\n",
@@ -262,9 +273,8 @@ static void q36_iq2_verbose_report(void) {
 }
 static void q36_e1_iq2_report(void) {
     const char *e = getenv("Q36_E1_ACCOUNTING");
-    const char *verbose = getenv("Q36_IQ2_VERBOSE");
     const int accounting = e && *e && *e!='0';
-    const int diagnostics = verbose && *verbose && *verbose!='0';
+    const int diagnostics = q36_iq2_verbose_on();
     if (!accounting && !diagnostics) return;
     if (diagnostics) q36_iq2_verbose_report();
     if (!accounting) return;
@@ -6924,6 +6934,13 @@ static void moe_vk_i8_cpu(Model *m, int layer, const float *x, int S, const int 
 }
 /* GGUF mode: the pairs the tier did not take, from the ggml rows as the CPU path reads
  * them; an expert the tier would take now is converted for it (vkt_wants) and noted. */
+static void q36_vk_gq_cpu_matmul(float *y, const float *x, const uint8_t *W,
+                                 int type, int S, int I, int O, const char *projection) {
+    if (gq_matmul(y, x, W, type, S, I, O)) {
+        fprintf(stderr, "qwen36: VK GGUF CPU %s failed; refusing incomplete output\n", projection);
+        exit(1); /* void forward chain has no request-error unwind contract */
+    }
+}
 static void moe_vk_gq_cpu(Model *m, int layer, const float *x, int S, const int *idx,
                           const uint8_t *want, float *ctb) {
     Cfg *c = &m->c; int D = q36_eh(c), K = c->topk, I = c->inter;
@@ -6937,31 +6954,31 @@ static void moe_vk_gq_cpu(Model *m, int layer, const float *x, int S, const int 
 #ifdef COLI_METAL
         if (!q36_iq2_xxs_metal_try(G,xs,wg,gx->hg,1,D,I,NULL)) {
             q36_perf_iq2_fallback(gx->hg);
-            if (gq_matmul(G, xs, wg, gx->hg, 1, D, I)) exit(1);
+            q36_vk_gq_cpu_matmul(G,xs,wg,gx->hg,1,D,I,"gate");
             if (gx->hg == GQ_IQ2_XXS) q36_e1_iq2_cpu_done();
         }
 #else
-        gq_matmul(G, xs, wg, gx->hg, 1, D, I);
+        q36_vk_gq_cpu_matmul(G,xs,wg,gx->hg,1,D,I,"gate");
 #endif
 #ifdef COLI_METAL
         if (!q36_iq2_xxs_metal_try(U,xs,wu,gx->hu,1,D,I,NULL)) {
             q36_perf_iq2_fallback(gx->hu);
-            if (gq_matmul(U, xs, wu, gx->hu, 1, D, I)) exit(1);
+            q36_vk_gq_cpu_matmul(U,xs,wu,gx->hu,1,D,I,"up");
             if (gx->hu == GQ_IQ2_XXS) q36_e1_iq2_cpu_done();
         }
 #else
-        gq_matmul(U, xs, wu, gx->hu, 1, D, I);
+        q36_vk_gq_cpu_matmul(U,xs,wu,gx->hu,1,D,I,"up");
 #endif
         float sg = gx->sg ? gx->sg[idx[i]] : 1.f, su = gx->su ? gx->su[idx[i]] : 1.f;
         for (int j = 0; j < I; j++) { float gv = G[j] * sg; G[j] = (gv / (1.f + expf(-gv))) * (U[j] * su); }
 #ifdef COLI_METAL
         if (!q36_iq2_xxs_metal_try(y,G,wd,gx->hd,1,I,D,NULL)) {
             q36_perf_iq2_fallback(gx->hd);
-            if (gq_matmul(y, G, wd, gx->hd, 1, I, D)) exit(1);
+            q36_vk_gq_cpu_matmul(y,G,wd,gx->hd,1,I,D,"down");
             if (gx->hd == GQ_IQ2_XXS) q36_e1_iq2_cpu_done();
         }
 #else
-        gq_matmul(y, G, wd, gx->hd, 1, I, D);
+        q36_vk_gq_cpu_matmul(y,G,wd,gx->hd,1,I,D,"down");
 #endif
         if (gx->sd) for (int d = 0; d < D; d++) y[d] *= gx->sd[idx[i]];
         if (vkt_wants(layer, idx[i])) { VktExpertSrc vs = vk_slot_src(m, layer, e); vkt_note(layer, idx[i], &vs); }
@@ -7217,7 +7234,8 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
         for (int i = 0; i < I; i++) { float gv = g[i]; h[i] = (gv / (1.f + expf(-gv))) * u[i]; }
     }
     if (!e8 && gx->hg==GQ_IQ2_XXS && gx->hu==GQ_IQ2_XXS)
-        __sync_fetch_and_add(&g_q36_iq2_gu_consumed_matrices,(unsigned long long)2*n);
+        if (q36_iq2_verbose_on())
+            __sync_fetch_and_add(&g_q36_iq2_gu_matrices_read,(unsigned long long)2*n);
 #ifdef C30E_FIRST_DIVERGENCE
     if (c30e_op) fwrite(H, sizeof *H, (size_t)n * I, c30e_op);
 #endif
@@ -7395,8 +7413,8 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
         if (mp) g_mp_mm += tm_now() - _m0;
         double _a0 = mp ? tm_now() : 0;
         for (int64_t q = 0; q < (int64_t)n * I; q++) { float gv = G[q]; G[q] = (gv / (1.f + expf(-gv))) * U[q]; }
-        if (!q36_exp_i8_on())
-            __sync_fetch_and_add(&g_q36_iq2_gu_consumed_matrices,
+        if (!q36_exp_i8_on() && q36_iq2_verbose_on())
+            __sync_fetch_and_add(&g_q36_iq2_gu_matrices_read,
                                  (unsigned long long)((gx->hg==GQ_IQ2_XXS)+(gx->hu==GQ_IQ2_XXS)));
         if (mp) g_mp_act += tm_now() - _a0;
         double _d0 = mp ? tm_now() : 0;
@@ -11218,6 +11236,8 @@ static void serve_one_turn(Model *m, ServeReq *q){
     if (clk.first_emit_after_prefill_s >= 0)
         printf(" first_emit_after_prefill_s=%.6f", clk.first_emit_after_prefill_s);
     q36_exec_emit();
+    /* stderr only; live serve_loop does not reach the CLI end-of-run report. */
+    q36_e1_iq2_report();
     putchar('\n');
     fflush(stdout);
     {char scope[96]; snprintf(scope, sizeof scope, "turn %s", q->id); q36_spec_report(&spec, scope);}
@@ -11618,6 +11638,9 @@ static int q36_mux_alloc(Model *m){
 /* A request's end, as serve_one ends one. */
 static void q36_mux_finish(Model *m, Q36MuxReq *r){
     free(r->lo); r->lo = NULL; free(r->ids); r->ids = NULL; r->active = 0;
+    /* Concurrent slots share one process ledger: this is a cumulative snapshot,
+     * not a per-request attribution. Also emit on cancellation. */
+    q36_e1_iq2_report();
     if (g_q36_mux_cur != r->q.slot) q36_mux_bind(m, r->q.slot);
     /* an image turn's rope positions go with the turn, as q36_vision_detach drops them */
     free(m->mpos); m->mpos = NULL; m->mpos_len = m->rope_delta = 0;
@@ -11727,6 +11750,7 @@ static void serve_mux(Model *m){
                     printf("ERROR %s %s\n", q.id, bad ? "invalid cache slot" : "SLOT_BUSY"); fflush(stdout);
                 } else if (r == 3) {
                     q36_mux_bind(m, q.slot); clef_serve_one(m, &q);
+                    q36_e1_iq2_report();
                 } else {
                     Q36MuxReq *t = &rq[q.slot];
                     memset(t, 0, sizeof *t); t->q = q; q.payload = NULL;
@@ -11815,7 +11839,7 @@ static void serve_loop(Model *m){
          * inkling.c, kimi_k3.c, qwen38.c, deepseek_v41.c and colibri.c
          * already do this. */
         if(r==2){ serve_one(m,&q); q36_vision_detach(m); free(q.payload); emap_emit(m); }
-        if(r==3){ clef_serve_one(m,&q); free(q.payload); }
+        if(r==3){ clef_serve_one(m,&q); q36_e1_iq2_report(); free(q.payload); }
     }
 }
 

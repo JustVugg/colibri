@@ -5,6 +5,8 @@
 #include "../qwen36.c"
 #undef main
 #include <assert.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #if !defined(COLI_METAL) || !defined(COLI_METAL_LIFETIME_TEST) || defined(NDEBUG)
 #error "requires Metal lifetime hooks and assertions"
@@ -27,6 +29,21 @@ int main(void) {
         for(int j=2;j<66;j++) w[j]=(uint8_t)(j*7+i*13);
     }
     for(int i=0;i<BATCH*I;i++) x[i]=(float)((i%17)-8)*0.125f;
+    /* The checked CPU helper is shared by gate/up/down and both build modes.
+     * Fork before backend init, so no Metal runtime threads exist in the child. */
+    float cpu_projection[O]={0}, cpu_expected[O]={0};
+    assert(!gq_matmul(cpu_expected,x,weights_a,GQ_IQ2_XXS,1,I,O));
+    q36_vk_gq_cpu_matmul(cpu_projection,x,weights_a,GQ_IQ2_XXS,1,I,O,"gate");
+    assert(!memcmp(cpu_projection,cpu_expected,sizeof cpu_projection));
+    pid_t child=fork();
+    assert(child>=0);
+    if (!child) {
+        q36_vk_gq_cpu_matmul(cpu_projection,x,weights_a,-1,1,I,O,"gate");
+        _exit(0);
+    }
+    int child_status=0;
+    assert(waitpid(child,&child_status,0)==child);
+    assert(WIFEXITED(child_status) && WEXITSTATUS(child_status)==1);
     assert(coli_metal_init());
     assert(coli_metal_register_checked(weights_a,PAGE));
     assert(coli_metal_register_checked(weights_b,PAGE));
@@ -65,9 +82,12 @@ int main(void) {
     assert(g_q36_e1_iq2_gpu_rows[E1_PHASE_DECODE]==0 &&
            g_q36_e1_iq2_cpu_rows[E1_PHASE_DECODE]==2*O &&
            g_q36_e1_iq2_discarded_gpu_rows[E1_PHASE_DECODE]==O);
-    assert(g_q36_iq2_eligible_matrices==2 &&
-           g_q36_iq2_fallback_complete_matrices==2 &&
-           g_q36_iq2_gpu_return_matrices==0);
+    if (q36_iq2_verbose_on())
+        assert(g_q36_iq2_eligible_matrices==2 &&
+               g_q36_iq2_fallback_complete_matrices==2 &&
+               g_q36_iq2_gpu_return_matrices==0);
+    else
+        assert(!g_q36_iq2_eligible_matrices && !g_q36_iq2_fallback_complete_matrices);
     printf("second GEMV refusal: CPU-completed=%llu discarded-GPU=%llu outputs-identical=yes\n",
            g_q36_e1_iq2_cpu_rows[E1_PHASE_DECODE],
            g_q36_e1_iq2_discarded_gpu_rows[E1_PHASE_DECODE]);
@@ -102,18 +122,34 @@ int main(void) {
     assert(g_q36_e1_iq2_gpu_rows[E1_PHASE_DECODE]==0 &&
            g_q36_e1_iq2_cpu_rows[E1_PHASE_DECODE]==2*BATCH*O &&
            g_q36_e1_iq2_discarded_gpu_rows[E1_PHASE_DECODE]==2*BATCH*O-2*O);
-    assert(g_q36_iq2_eligible_matrices==4 &&
-           g_q36_iq2_fallback_complete_matrices==4 &&
-           g_q36_iq2_gpu_return_matrices==0);
+    if (q36_iq2_verbose_on())
+        assert(g_q36_iq2_eligible_matrices==4 &&
+               g_q36_iq2_fallback_complete_matrices==4 &&
+               g_q36_iq2_gpu_return_matrices==0);
     assert(q36_iq2_xxs_metal_try2_act(out,weights_a,GQ_IQ2_XXS,
                                       out+O,weights_b,GQ_IQ2_XXS,&(gq_act){
                                           .S=1,.I=I,.q=batched.q,.d=batched.d},O));
     assert(!memcmp(out,reference,sizeof out));
-    assert(g_q36_iq2_eligible_matrices==6 &&
-           g_q36_iq2_gpu_return_matrices==2 &&
-           g_q36_iq2_fallback_complete_matrices==4 &&
-           g_q36_iq2_gu_consumed_matrices==0);
+    if (q36_iq2_verbose_on())
+        assert(g_q36_iq2_eligible_matrices==6 &&
+               g_q36_iq2_gpu_return_matrices==2 &&
+               g_q36_iq2_fallback_complete_matrices==4 &&
+               g_q36_iq2_gu_matrices_read==0);
+    else
+        assert(!g_q36_iq2_eligible_matrices && !g_q36_iq2_gpu_return_matrices &&
+               !g_q36_iq2_fallback_complete_matrices && !g_q36_iq2_gu_matrices_read);
     q36_e1_iq2_report();
+    /* A cancelled live mux turn also emits a bounded cumulative snapshot on
+     * stderr. No model or request payload is needed for this terminal case. */
+    Model empty_model={0};
+    Q36MuxReq cancelled={0};
+    cancelled.q.slot=0;
+    strcpy(cancelled.q.id,"fixture");
+    cancelled.cancel=1;
+    cancelled.active=1;
+    g_q36_mux_cur=0;
+    q36_mux_finish(&empty_model,&cancelled);
+    assert(!cancelled.active);
     printf("later chunk refusal: CPU-completed=%llu discarded-GPU=%llu outputs-identical=yes\n",
            g_q36_e1_iq2_cpu_rows[E1_PHASE_DECODE],
            g_q36_e1_iq2_discarded_gpu_rows[E1_PHASE_DECODE]);
