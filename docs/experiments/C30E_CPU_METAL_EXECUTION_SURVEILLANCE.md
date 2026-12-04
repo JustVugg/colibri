@@ -2607,11 +2607,67 @@ without the declaration, which broke any translation unit including it before
 stdio (including the validated oracle fixture). This is a non-arithmetic,
 self-containment fix only. After it, the oracle fixture passes with the numbers
 above; the normal engine build links; `test_qwen36_phase2_stats` and
-`test_c30e_iq2_cpu_oom` pass. Private analysis scripts stay outside version
-control (`actual_oracle.py` SHA-256 `67af8b95…`, `check_kernel.c` `52c889e1…`,
-`parse_ops.py` `f957ecce…`). E1 remains unqualified; preflight authentication,
+`test_c30e_iq2_cpu_oom` pass. E1 remains unqualified; preflight authentication,
 independent review, numeric state bounds, other rejection depths and full
 target state/token parity remain open. E2 and C31 were not started.
+
+##### Committed reproducibility instruments (research preservation, no new experiment)
+
+The actual-weight oracle and its address/control check are now committed,
+sanitized and parameterized under `c/tools/`; they are research instruments,
+not new tooling complexity. No model weights, raw dumps, intermediates or
+generated binaries are committed — all external inputs are command-line paths.
+
+- `c/tools/c30e_e1_dump_oracle.py` (SHA-256
+  `378affc2b5ce1e0a53172043a488ad2722106f4542e8ffb15b011c3b3f58fa64`):
+  parses two preserved C30E op dumps, checks matched IDs/input/codes/scales,
+  reports gate/up, activation and down differences, then (with `--gguf`)
+  parses only the GGUF header, preads one expert's gate matrix, and recomputes
+  each IQ2_XXS dot independently in double from `ggml_grids.h` tables, **signed**
+  int8 activation codes, reconstructed `d*(0.5+nibble)*0.25` sub-block scales and
+  exact activation scales. Dependencies: Python 3 standard library only.
+- `c/tools/c30e_e1_kernel_check.c` (SHA-256
+  `d9936e90fd816cb2751ca5781048e4f1d2872202f470391b8f3ee8d758321e3c`): uses
+  the engine's own `gguf_open`/`gguf_read` to locate and pread the same bytes,
+  builds `gq_act` from the recorded signed codes/scales, calls `gq_matmul_act`
+  and compares to the recorded output. Dependencies: Apple Silicon build of
+  `gguf.h`/`ggml_quants.h` with libomp.
+
+Invocation (preserved evidence, **no full model load** — only the header and one
+tensor's bytes are read):
+
+```
+python3 c/tools/c30e_e1_dump_oracle.py --cpu DUMP_CPU --metal DUMP_METAL \
+  --gguf MODEL.gguf --grids c/ggml_grids.h \
+  --tensor blk.0.ffn_gate_exps.weight --hidden 2048 --inter 512 --expert-slot 0
+
+clang -O2 -Xpreprocessor -fopenmp -I/opt/homebrew/opt/libomp/include \
+  -Wno-deprecated-declarations c/tools/c30e_e1_kernel_check.c \
+  -o /tmp/c30e_e1_kernel_check -lm -L/opt/homebrew/opt/libomp/lib -lomp
+/tmp/c30e_e1_kernel_check DUMP_CPU MODEL.gguf 2048 512 \
+  blk.0.ffn_gate_exps.weight 0
+```
+
+Omitting `--gguf` runs only the dump-vs-dump comparison. Provenance of the
+verified run: GGUF SHA-256 `627e2b05…`; grid header `ggml_grids.h` SHA-256
+`e2e05a36…`; dumps `final-cpu-1.ops` `9b7c87cb…` and `final-metal-1.ops`
+`26e51322…`. Expected results, reproduced from those committed tools: matched
+IDs/input/codes/scales; gate/up 3954/8192 lanes differ, first lane 4,
+max `9.536743e-7` (`1.88e-7` normalized); gate tensor dims `[2048,512,256]`,
+type 16, absolute offset `704059168`, `270336` bytes/expert; slot 0 expert 120
+`max|cpu-oracle|=1.09658e-6` (`2.16e-7` rel), `max|metal-oracle|=4.39904e-7`
+(`8.68e-8` rel), all eight experts `1.09658e-6`/`4.39904e-7`; engine kernel
+`max |engine−recorded| = 0` over 512 gate lanes.
+
+Known limitations: both tools target layer 0 gate of one prompt-shape dump
+(parameters allow other tensors/layers/slots but the dumps must exist); the
+oracle shares the repo's canonical grid/sign tables and does not certify their
+external provenance; the Python header parser and the engine's `gguf_open`
+independently agree on the offset but neither authenticates the model; the
+kernel check confirms addressing and representation, not GPU behaviour; and no
+numerical acceptance tolerance or model-state equivalence follows from these
+single-operation results. Raw dump intermediates remain private, outside
+version control.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
