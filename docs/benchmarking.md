@@ -4,6 +4,28 @@ The [published benchmark table](benchmarks.md) is useful only when every number
 carries enough context to reproduce its operating point. These rules exist
 because plausible measurements reported in good faith have failed each one.
 
+## The quick way: `coli speedtest`
+
+For a datapoint from your machine, `coli speedtest` (or `/benchmark` in the chat
+page or in `coli chat`) runs the same test everywhere and prints a report to
+paste, or opens it as a pre-filled performance issue. Against the rules below:
+
+- **Cache state:** warm. A short request runs first and is not counted, and each
+  request starts with a line of its own, so no prompt comes from the KV cache.
+  The expert cache is as the running server left it; `--model` starts a server
+  of its own and reports its load time.
+- **Runs:** writing after a short prompt, median of 3; reading and writing on a
+  ~4k-token prompt, median of 2. `--full` adds one ~16k- and one ~32k-token
+  prompt, as deep as the context allows. Under 4 tok/s the runs are shorter
+  (32 tokens, a ~1k-token prompt); the table shows the sizes.
+- **Method:** streamed chat requests, temperature 0, thinking off. Read = prompt
+  tokens / time to the first token; write = the tokens after the first / their
+  time. The report also gives where the writing time went (`/profile`), the peak
+  VRAM and GPU temperature, and the lowest free RAM during the test.
+- **Not controlled:** other programs, heat, and the OS's power settings (Windows
+  can move a background engine to the efficiency cores). Engine settings changed
+  from their defaults are listed in the report.
+
 ## A cautionary table
 
 One Windows 11 / Gen4 NVMe host produced four answers to "the disk's random-read

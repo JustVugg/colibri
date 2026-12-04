@@ -5,6 +5,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- **`coli speedtest`, and `/benchmark` in the chat page and in `coli chat`: one speed test, the same on
+  every machine, and a report to paste.** It measures the running model (or `--model` on a server of its
+  own, timing the load) with fixed prompts, thinking off and a warm-up first: writing speed on a short
+  prompt (median of 3), reading and writing on a ~4k-token prompt (median of 2), and with `--full` 16k and
+  32k tokens deep. The report gives CPU, RAM and its speed, GPU and driver, OS, colibri's version, the
+  model's id, format and size, the context, where the experts sit, the engine settings changed from their
+  defaults, where the writing time went (from `/profile`), and the peak VRAM, GPU temperature and lowest
+  free RAM. It holds no host or user name, path, address or serial number, and no chat text: settings are
+  reported only when their value is a number or a switch. Nothing is sent: the report is printed to copy,
+  and a link opens a pre-filled Performance report issue to read before submitting. The gateway's
+  `/health` (with the key) also says the engine's settings and the size of its weights, for the report.
+- **Windows 11 is named Windows 11** in `coli setup` and the Models page: `platform.release()` says 10 on
+  both, so the build number decides.
+
 ## [2.3.0] - 2026-12-02
 
 ### Fixed

@@ -713,8 +713,9 @@ answer, the decode of the later ones.
 Quality is measured, not assumed: the int4 container's cost and the
 quantization ablations are in
 [benchmarks.md](docs/benchmarks.md#quality-benchmark). To add your machine,
-follow [the benchmark protocol](docs/benchmarking.md) and open an issue with
-the numbers.
+run `coli speedtest` (or type `/benchmark` in the chat page) and post its report,
+which opens as a pre-filled issue; for numbers beyond it, follow
+[the benchmark protocol](docs/benchmarking.md).
 
 ## Install by hand
 
@@ -767,6 +768,7 @@ template, so the commands are the same for every model:
 ./coli plan  --model /nvme/qwen36          # where the model will live: VRAM, RAM, disk
 ./coli doctor --model /nvme/qwen36         # read-only check: is everything ready?
 ./coli tune  --model /nvme/qwen36          # measure and save this machine's fastest safe settings
+./coli speedtest                           # speed test of the running model: a report to paste into an issue
 ./coli import /nvme/Flint-UD-Q4_K_XL.gguf  # a GGUF: writes Flint-UD-Q4_K_XL.colibri next to it
 ./coli ui                                  # the chat UI alone, next to a running coli serve
 ./coli tui                                 # the full-screen chat in the terminal, with the monitor and the expert map (on a running coli serve, or --model)
