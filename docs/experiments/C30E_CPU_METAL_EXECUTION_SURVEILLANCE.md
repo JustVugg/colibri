@@ -2815,6 +2815,74 @@ hash; only pre-existing untracked artifacts remain outside version control.
 It records verified observations only; E1 remains unqualified and no E2 or
 C31 work began.
 
+#### Minimal inference probe and bounded comparison from `bd58cce2` (2026-12-04)
+
+A minimal end-to-end inference probe was defined with seven machine-verifiable
+criteria **before** execution and run under a dedicated `coli serve --port
+8123`. Criteria: frozen engine hash/config, successful initialization, explicit
+non-empty request, valid response with a generated token, captured request/
+response/exit/execution evidence, resource measurements before/during/after,
+and confirmed targeted cleanup. Results (durable evidence under
+`/private/var/folders/fg/jzz5sdhx72j1b9stwwz3jkyh0000gn/T/opencode/
+c30e-e1-probe-20261204/`):
+
+- Engine `c/qwen36` SHA-256 `be461e0dd59d530870e62095a35e6560e9aa71b982adc9a6e05bacd024792b91`;
+  effective `cache=8/layer bits=4 ctx=512`, `OMP_NUM_THREADS=1`, `Q36_KV=f16`.
+- Initialization logged `resident weights loaded in … | RSS after load:`;
+  `GET /health` returned 200. This is initialization RSS, not a peak.
+- Explicit POST with a non-empty prompt returned HTTP 200, content `pong`,
+  `completion_tokens=1`; full request/response and HTTP/exit metadata written.
+- Resource counters: 34% free before inference, sampled during (34→36→33→43%),
+  45% after; the engine child process RSS was sampled during inference and grew
+  from ~1.09 GB to ~4.29 GB. Swap rose from 1,870.25 MiB to 2,429.94 MiB across
+  the probe (~560 MiB), correcting the earlier "no swap increase" statement.
+- Cleanup via `coli stop --port 8123` (pidfile + port-matched cmdline/environ;
+  no broad process kill): exit 0, no listener, no stale process, Ollama
+  PID 49444 alive with `ollama ps` empty.
+- One criterion initially failed because the harness treated the `ollama ps`
+  header row as a loaded model. The bug was diagnosed without a re-run; C7 was
+  re-evaluated from the durable cleanup evidence and live process state. All
+  seven criteria then passed (`probe-result.json`; original preserved as
+  `probe-result-v1.json`). No inference was repeated to produce that result.
+
+**Bounded matched-prefix comparison (admitted, then resource-stopped).** A
+comparison plan with pre-defined admission and stop conditions was executed
+with the isolated instrumented `qwen36-trace-v16` (SHA-256
+`157916f9d222201b92a4df1db09d63cb3f6207de060828ff900637deca19c95d`, source
+`50145db7…`, backend `a828429d…` per the private manifest), one binary and one
+model instance at a time, sequential arms, `PPL=1`, matched `prefix36.json`
+(SHA-256 `6441dd9832a140f78bda0c51f377fdecf2aa405815dcb32b341f9031fa99964d`),
+`Q36_KV=f16`, `OMP_NUM_THREADS=1`, lookup/MTP off, `Q36_E1_ACCOUNTING=1`.
+
+- Admission passed (59% free, 2,429.94 MiB swap, no experimental process).
+- `cpu-ordinary` completed: exit 0, 13.13 s; engine self-reported
+  `RSS after load: 1.32 GB` and `PEAK RSS: 4.45 GB`; E1 accounting 2,688
+  operations / 0 invalid with CPU-only dot units; `TF-NLL 0.578731` over 30
+  tokens. Numeric token, layer-first-row, operation and router dumps plus
+  state hashes were captured; swap stayed at 2,429.94 MiB during the arm.
+- `metal-ordinary` was **stopped by a pre-defined stop condition**: free fell
+  38%→31% and swap surged 2,429.94→3,090.19 MiB in about two seconds, crossing
+  the 2,900 MiB threshold. The harness terminated only that arm's recorded PID
+  (`exit=-15`, SIGTERM) and aborted remaining arms; partial layer/router data
+  was preserved, no token/operation/state dump completed. macOS grew the swap
+  file from 3 GiB to 4 GiB in response; measured free memory later recovered
+  to 53%, no stale experimental process remained, Ollama was untouched.
+- `cpu-reject` and `metal-reject` did not run. **No paired CPU/Metal or
+  ordinary/reject comparison was completed, and no backend, state or token
+  conclusion is claimed.** The admission gate now fails (swap 3,090 MiB >
+  2,600 MiB), so no retry was made.
+
+**Instrumentation limit recorded.** Available binaries capture numeric top-two
+logits/margins, per-layer first-row residuals, operation dumps and routed
+experts, but `C30E_STATE_TRACE` emits 64-bit byte hashes of DeltaNet
+recurrence/conv and consumed KV rows, **not numeric values**. No available
+binary can produce the numeric state comparison in the original plan. This is
+a capability gap, not a negative state result. The frozen `c/qwen36` has no
+backend-control, verify-control or trace hooks; those exist only in private
+`C30E_FIRST_DIVERGENCE` builds. The production speculation safety gate, frozen
+artifacts and arithmetic contracts were not modified. E1 remains unqualified;
+independent review is still required; no E2 or C31 work began.
+
 ### Phase E2 — unified observer implementation and deterministic checks
 
 - Add trace interfaces behind a disabled-by-default build/runtime gate, bounded
