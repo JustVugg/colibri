@@ -86,6 +86,10 @@ int  qt_place_of(const char *component, int layer);
  * bytes come out of that device's expert budget. Sizes only; the tensors
  * follow through qt_lmhead_init / qt_dnproj_init as before. */
 void qt_trunk_offer(const char *component, int layer, size_t bytes);
+/* The same, for a component whose size the engine can lower: where `bytes` are more than the offers before it left of
+ * the device, the placer asks fit(room) for the bytes to take there instead (0: none fit) and says so when none do.
+ * Without it such an offer is passed over without a word, and what it was to keep free goes to the experts. */
+void qt_trunk_offer_fit(const char *component, int layer, size_t bytes, size_t (*fit)(size_t room));
 /* The automatic placement is a prediction; the engine measures it at startup
  * (one GEMV both ways, qwen36.c trunk_probe_gpu_wins) and withdraws the whole
  * trunk when the GPU loses, giving the bytes back to the expert budget. Only
@@ -363,6 +367,7 @@ static inline int  qt_lmhead_matmul(float*a,const float*b,int c,int d){(void)a;(
 #define QT_PLACE_CPU (-1)
 static inline int  qt_place_of(const char*a,int b){(void)a;(void)b;return QT_PLACE_CPU;}
 static inline void qt_trunk_offer(const char*a,int b,size_t c){(void)a;(void)b;(void)c;}
+static inline void qt_trunk_offer_fit(const char*a,int b,size_t c,size_t(*f)(size_t)){(void)a;(void)b;(void)c;(void)f;}
 static inline int  qt_place_is_auto(void){return 0;}
 static inline void qt_trunk_withdraw(const char*a){(void)a;}
 static inline void qt_experts_withdraw(const char*a){(void)a;}

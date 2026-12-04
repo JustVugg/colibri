@@ -580,7 +580,7 @@ static int home2(int layer, int eid){ return G_home_layer ? G_layer_dev[layer] :
  * which the hand-written list never did (the 0.7 GB above was the
  * discovery). COLI_PLACE=off keeps today's behaviour: nothing placed. */
 #define QT_OFFER_MAX 1024
-static struct { char name[16]; int layer; size_t bytes; int dev; } G_offer[QT_OFFER_MAX];
+static struct { char name[16]; int layer; size_t bytes; int dev; size_t (*fit)(size_t); } G_offer[QT_OFFER_MAX];
 static int G_offer_n;
 static int G_auto_on;                                  /* auto placement decided */
 static int G_auto_lmh = QT_PLACE_CPU;
@@ -617,7 +617,13 @@ void qt_trunk_offer(const char *component, int layer, size_t bytes){
     if(layer < 0 || layer >= QT_DN_MAX_LAYERS) return;
     snprintf(G_offer[G_offer_n].name, sizeof G_offer[0].name, "%s", component);
     G_offer[G_offer_n].layer = layer; G_offer[G_offer_n].bytes = bytes; G_offer[G_offer_n].dev = QT_PLACE_CPU;
+    G_offer[G_offer_n].fit = NULL;
     G_offer_n++;
+}
+void qt_trunk_offer_fit(const char *component, int layer, size_t bytes, size_t (*fit)(size_t room)){
+    const int n = G_offer_n;
+    qt_trunk_offer(component, layer, bytes);
+    if(G_offer_n > n) G_offer[n].fit = fit;
 }
 
 static int auto_mode(void){
@@ -764,6 +770,12 @@ static void auto_place(int nl, int ne, int topk, const size_t *capacity, const u
              * there (qt_dn_gpu_init), which is worth more than balancing bytes */
             if(!strcmp(G_offer[o].name, "dnout") && G_offer[o].layer < QT_DN_MAX_LAYERS && G_auto_dnp[G_offer[o].layer] != QT_PLACE_CPU)
                 for(int i = 0; i < G.ndev; i++) if(G.dev[i] == G_auto_dnp[G_offer[o].layer] && room[i] >= bytes) di = i;
+            if(room[di] < bytes && G_offer[o].fit){   /* a size the engine can lower (qt_trunk_offer_fit) */
+                const size_t nb = G_offer[o].fit(room[di]);
+                if(nb && nb <= room[di]) bytes = G_offer[o].bytes = nb;
+                else fprintf(stderr,"[place] auto: %s is not placed -- %.2f GB asked, %.2f GB left on dev %d after the trunk; "
+                                    "the experts take that room\n", G_offer[o].name, bytes/1073741824.0, room[di]/1073741824.0, G.dev[di]);
+            }
             if(room[di] < bytes){ kept++; continue; }
             int k = (int)((bytes + G.exp_bytes - 1) / G.exp_bytes);
             double pm = 0;

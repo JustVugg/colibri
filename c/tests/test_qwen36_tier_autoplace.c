@@ -56,6 +56,10 @@ static const char *write_uniform_heat(int nl, int ne) {
     return path;
 }
 
+/* qt_trunk_offer_fit's callback: what the placer asked, and the size it is given */
+static int fit_asked; static size_t fit_room, fit_gives;
+static size_t fit_cb(size_t room) { fit_asked++; fit_room = room; return fit_gives; }
+
 int main(void) {
     printf("qwen36 tier automatic placement\n");
 
@@ -83,6 +87,32 @@ int main(void) {
     check(qt_place_of("lmhead", 0) == QT_PLACE_CPU, "100 MiB lmhead cannot fit 64 MiB: CPU");
     check(qt_place_of("dnproj", 0) == 0, "the 2 MiB projection still fits and is placed");
     check(G.budget[0] == 64 * MiB - 2 * MiB, "budget shrinks only by what was placed");
+    qt_shutdown();
+
+    /* ---- 2b. an offer whose size the engine can lower is asked for one that fits ---- */
+    printf(" 2b. auto, an offer that does not fit is asked for a smaller size\n");
+    fresh("", "0", 1, "0.0625");
+    qt_trunk_offer("lmhead", 0, 10 * MiB);
+    fit_asked = 0; fit_gives = 30 * MiB;
+    qt_trunk_offer_fit("chain", 0, 100 * MiB, fit_cb);     /* 100 MiB into the 54 the lm_head leaves */
+    check(start(8, 16, 4), "tier starts");
+    check(fit_asked == 1 && fit_room == 54 * MiB, "the engine is asked once, with the room the offers before it left");
+    check(qt_place_of("chain", 0) == 0, "the smaller size is placed");
+    check(G.budget[0] == 64 * MiB - 10 * MiB - 30 * MiB, "the budget shrinks by the size the engine gave");
+    qt_shutdown();
+    fresh("", "0", 1, "0.0625");
+    qt_trunk_offer("lmhead", 0, 10 * MiB);
+    fit_asked = 0; fit_gives = 0;                           /* nothing the engine has fits */
+    qt_trunk_offer_fit("chain", 0, 100 * MiB, fit_cb);
+    check(start(8, 16, 4), "tier starts");
+    check(fit_asked == 1 && qt_place_of("chain", 0) == QT_PLACE_CPU, "no size fits: not placed");
+    check(G.budget[0] == 64 * MiB - 10 * MiB, "and the experts keep that room");
+    qt_shutdown();
+    fresh("", "0", 1, "0.0625");
+    fit_asked = 0; fit_gives = 30 * MiB;
+    qt_trunk_offer_fit("chain", 0, 40 * MiB, fit_cb);      /* fits as offered */
+    check(start(8, 16, 4), "tier starts");
+    check(fit_asked == 0 && G.budget[0] == 64 * MiB - 40 * MiB, "an offer that fits is placed at its own size, unasked");
     qt_shutdown();
 
     /* ---- 3. heat decides: hot marginal experts keep their VRAM ---- */
