@@ -145,6 +145,7 @@ def expected_coverage(prefix_path, verify):
     forward = [0] + list(range(np, nfull - 1))
     records = [{"layer": layer, "kind": kind, "n": 4}
                for layer in (0, 1) for kind in ("rec", "conv")]
+    records += [{"layer": 3, "kind": kind, "n": 4} for kind in ("kvK", "kvV")]
     spec = {
         "checkpoints": [{"event": "forward", "positions": forward,
                          "records": records}],
@@ -317,7 +318,7 @@ def main(argv=None):
         coverage_path = EV / f"{name}.coverage.json"
         if args.numeric_trace:
             env["C30E_STATE_NUMERIC"] = str(paths["numeric"])
-            env["C30E_STATE_LAYERS"] = "0,1"
+            env["C30E_STATE_LAYERS"] = "0,1,3"
             env["C30E_STATE_NUMERIC_N"] = "4"
             coverage_path.write_text(json.dumps(expected_coverage(args.prefix, verify),
                                                 indent=2, sort_keys=True) + "\n")

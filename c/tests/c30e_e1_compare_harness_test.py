@@ -176,7 +176,8 @@ class ComparisonHarnessTest(unittest.TestCase):
         for req in spec["checkpoints"]:
             for pos in req["positions"]:
                 lines.append(f"{req['event']} pos={pos} rows=1 kv_len=2 prefix_len=2 ncap=4")
-                for layer, kind in ((0, "rec"), (0, "conv"), (1, "rec"), (1, "conv")):
+                for layer, kind in ((0, "rec"), (0, "conv"), (1, "rec"), (1, "conv"),
+                                    (3, "kvK"), (3, "kvV")):
                     lines.append(f"{req['event']} pos={pos} layer={layer} kind={kind} "
                                  f"n=4 1 2 3 4")
         p = self.root / "complete.numeric"
@@ -207,6 +208,7 @@ class ComparisonHarnessTest(unittest.TestCase):
         self.assertTrue(state.coverage_check(state.load(p), cov, "ok")["ok"])
         original = p.read_text()
         for text in (original.replace("layer=1 kind=conv", "layer=1 kind=kvV", 1),
+                     original.replace("layer=3 kind=kvK", "layer=3 kind=rec", 1),
                      original.replace("n=4 1 2 3 4", "n=3 1 2 3", 1),
                      original + "forward pos=37 rows=1 kv_len=38 prefix_len=38 ncap=4\n"):
             p.write_text(text)
