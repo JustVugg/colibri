@@ -2306,10 +2306,13 @@ static void q38_park_rows(Model *m,int i,int n,int out){
     if(out)memcpy(g_q38_park.IK[i],m->IK[i],(size_t)n*ID);
     else memcpy(m->IK[i],g_q38_park.IK[i],(size_t)n*ID);
 }
+static int q38_park_spec_pad(const Model *m){
+    const int lk=q38_env_positive_int("COLI_LOOKUP_DRAFTS",5,Q38_SPEC_ROWS-1);
+    return (m->mtp||q38_df_on())?Q38_SPEC_ROWS:(1+lk);
+}
 static void q38_park(Model *m,int np,int max_tok){
     const char *e=getenv("COLI_PARK"),*mn=getenv("COLI_PARK_MIN");
-    const int lk=q38_env_positive_int("COLI_LOOKUP_DRAFTS",5,Q38_SPEC_ROWS-1);
-    const int spec_pad=(m->mtp||q38_df_on())?Q38_SPEC_ROWS:(1+lk);
+    const int spec_pad=q38_park_spec_pad(m);
     const int H=m->kvp.len,gen=max_tok<Q38_PARK_GEN?max_tok:Q38_PARK_GEN,least=mn&&atoi(mn)>0?atoi(mn):Q38_PARK_MIN;
     if((e&&*e=='0')||g_q38_park.on||!m->kvp.fed||m->kvp.tainted||H<least||m->kv_len!=H||
        g_pending_image.present||np+gen+spec_pad>=H)return;
@@ -2346,7 +2349,7 @@ static void q38_unpark(Model *m){
     if(!g_q38_park.on)return;
     q38_prefix_cache_dispose(&g_q38_prefix);   /* the request's snapshot; the conversation's comes back below */
     g_q38_prefix=g_q38_park.snap;memset(&g_q38_park.snap,0,sizeof g_q38_park.snap);
-    if(m->kv_len+Q38_SPEC_ROWS>g_q38_park.rows||m->kv_cap<g_q38_park.len){
+    if(m->kv_len+q38_park_spec_pad(m)>g_q38_park.rows||m->kv_cap<g_q38_park.len){
         if(getenv("COLI_PREFIX_LOG"))
             fprintf(stderr,"[PREFIX] the request wrote past the rows kept apart: the conversation will be read again\n");
         q38_prefix_cache_invalidate();q38_park_free_rows();return;
@@ -2376,7 +2379,7 @@ static void q38_park_decide(Model *m,const int *ids,int np,int max_tok){
     while(a<top&&g_q38_park.fed[a]==ids[a])a++;
     const int b=kv_prefix_common(&m->kvp,ids,np);
     if(a>b){q38_unpark(m);return;}
-    const int gen=max_tok<Q38_PARK_GEN?max_tok:Q38_PARK_GEN,n=np+gen+Q38_SPEC_ROWS;
+    const int gen=max_tok<Q38_PARK_GEN?max_tok:Q38_PARK_GEN,n=np+gen+q38_park_spec_pad(m);
     if(n<=g_q38_park.rows){
         if(getenv("COLI_PREFIX_LOG"))
             fprintf(stderr,"[PREFIX] the %d-token conversation stays parked: this request's %d rows fit the %d kept apart\n",
