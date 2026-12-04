@@ -771,11 +771,11 @@ RELEASE_VULKAN = ("linux-x86_64.tar.gz", "windows-x86_64.zip")
 #: The engines the release's windows-x86_64-cuda.zip (RELEASE_CUDA_WIN32) carries, built against
 #: coli_cuda.dll (release.yml, the cuda-windows job): every engine of CUDA_ENGINES but
 #: deepseek_v4, whose DLLs are their own (inkling's bf16 matrices come through the DLL's
-#: ink_ops table), and the oldest card its DLL runs on: CUDA_ARCH=portable is SASS for sm_80
+#: ink_ops table), and the oldest card its DLL runs on: CUDA_ARCH=portable is SASS for sm_75
 #: and newer plus compute_120 PTX.
 WINDOWS_CUDA_ENGINES = ("glm", "glm53", "qwen36", "qwen38", "kimi", "deepseek_v41", "mimo", "inkling",
                         "olmoe", "laya", "gliner_decide", "qwen_image")
-WINDOWS_CUDA_FLOOR = 80
+WINDOWS_CUDA_FLOOR = 75
 RELEASE_CUDA_WIN32 = "windows-x86_64-cuda.zip"
 #: The engines the package got later, each with the last release whose package lacks it:
 #: v2.1.0's has no glm53.exe (#2541), no qwen38.exe (#2846) and none of deepseek_v41.exe,
