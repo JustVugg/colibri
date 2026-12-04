@@ -5,10 +5,14 @@ Diagnostic only, NOT E1 qualification. Launches one isolated instrumented
 binary sequentially across selected arms. One model instance at a time; targeted
 termination via each arm's own Popen handle. Admission and stop conditions are
 those in docs/experiments/C30E_E1_REPRODUCIBILITY.md and were defined before the
-original run. Raw evidence goes to --evidence-dir, outside version control.
+original run. Raw evidence goes to <--evidence-dir>/<--run-id>, outside Git.
 
---numeric-trace sets C30E_STATE_NUMERIC per arm; it only has effect with a
-binary rebuilt from a source that contains the gated numeric capture.
+A run directory is never reused or overwritten. All inference-affecting
+environment variables, including COLI_METAL_IQ2_XXS_BATCH, are set explicitly
+and recorded per arm. Metal arms report backend evidence from the engine log;
+an arm without confirmed backend execution is classified backend_unverified,
+not completed. --no-backend-check is for bounded harness self-tests with a stub
+binary and is recorded in the manifest.
 """
 import argparse
 import hashlib
@@ -37,6 +41,10 @@ ARMS = {
     "metal-reject": ("1", "1", "34"),
 }
 TRACE_KEYS = ("log", "tokens", "layers", "ops", "routes", "state")
+ENV_KEYS = ("PPL", "OMP_NUM_THREADS", "Q36_KV", "COLI_LOOKUP", "Q36_MTP",
+            "Q36_E1_ACCOUNTING", "Q36_IQ2_VERBOSE", "COLI_PROMPT_CACHE",
+            "COLI_METAL_IQ2_XXS", "COLI_METAL_IQ2_ZC_REG",
+            "COLI_METAL_IQ2_XXS_BATCH", "C30E_VERIFY_AT", "C30E_STATE_NUMERIC")
 
 
 def sha(p):
@@ -64,9 +72,63 @@ def swap_mib():
     return float(m.group(1)) if m else None
 
 
-def main():
+def git_head():
+    rc, out = sh("git", "-C", str(REPO), "rev-parse", "HEAD")
+    return out.strip() if rc == 0 else None
+
+
+def ollama_has_models(text):
+    return any(ln.strip() and not ln.strip().startswith("NAME")
+               for ln in text.splitlines())
+
+
+def experimental_processes(text):
+    """Exclude this harness's own command line, which names the binary."""
+    me, parent = str(os.getpid()), str(os.getppid())
+    out = []
+    for ln in text.splitlines():
+        parts = ln.split(None, 2)
+        if len(parts) < 2 or parts[0] in (me, parent):
+            continue
+        if "c30e_e1_compare.py" in ln:
+            continue
+        if "qwen36-trace" in ln or "/qwen36 " in ln:
+            out.append(ln)
+    return out
+
+
+def backend_evidence(logtext):
+    ev = {"verbose_line": None, "accounting_line": None}
+    for ln in logtext.splitlines():
+        if "[qwen36 iq2]" in ln:
+            ev["verbose_line"] = ln.strip()
+        if "[qwen36 c30e-e1-iq2]" in ln:
+            ev["accounting_line"] = ln.strip()
+    verbose = re.search(r"requested=(\d+) backend_initialized=(\d+) "
+                        r"registration_state=(\d+) registration_intervals=(\d+)",
+                        ev["verbose_line"] or "")
+    if verbose:
+        ev.update(requested=int(verbose.group(1)),
+                  backend_initialized=int(verbose.group(2)),
+                  registration_state=int(verbose.group(3)),
+                  registration_intervals=int(verbose.group(4)))
+    confirmed = re.search(r"confirmed_dispatched_completed_host_matrices=(\d+)",
+                          ev["verbose_line"] or "")
+    ev["confirmed_host_matrices"] = int(confirmed.group(1)) if confirmed else None
+    gpu_rows = [int(x) for x in re.findall(r"(?:prefill|decode|verify)=GPU:(\d+)/",
+                                           ev["accounting_line"] or "")]
+    ev["gpu_rows"] = sum(gpu_rows) if gpu_rows else None
+    return ev
+
+
+def write_result(path, result):
+    path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--evidence-dir", type=pathlib.Path, default=DEFAULT_EVIDENCE)
+    ap.add_argument("--run-id", default=time.strftime("run-%Y%m%dT%H%M%S"))
     ap.add_argument("--binary", type=pathlib.Path, default=DEFAULT_BIN)
     ap.add_argument("--prefix", type=pathlib.Path, default=DEFAULT_PREFIX)
     ap.add_argument("--snap", default=DEFAULT_SNAP)
@@ -77,36 +139,69 @@ def main():
     ap.add_argument("--timeout", type=int, default=120)
     ap.add_argument("--numeric-trace", action="store_true",
                     help="also set C30E_STATE_NUMERIC per arm (needs gated rebuild)")
-    args = ap.parse_args()
-    EV = args.evidence_dir
-    EV.mkdir(parents=True, exist_ok=True)
+    ap.add_argument("--batch", choices=("0", "1"), default="0",
+                    help="explicit COLI_METAL_IQ2_XXS_BATCH value (default 0)")
+    ap.add_argument("--no-backend-check", action="store_true",
+                    help="stub/harness tests only: do not require backend log evidence")
+    args = ap.parse_args(argv)
+    try:
+        EV = args.evidence_dir / args.run_id
+        EV.mkdir(parents=True, exist_ok=False)
+    except OSError as exc:
+        print(f"EVIDENCE REFUSED (run id already exists): {args.run_id}: {exc}",
+              file=sys.stderr)
+        return 2
     RESULT = {
         "purpose": "diagnostic matched-prefix comparison; not E1 qualification",
+        "status": "not_run", "outcome": "not_run",
+        "run_id": args.run_id,
         "binary": str(args.binary), "prefix": str(args.prefix), "snap": args.snap,
-        "arms": {}, "stops": [], "args": {k: str(v) for k, v in vars(args).items()},
+        "arms": {}, "stops": [], "terminated_pids": [],
+        "args": {k: str(v) for k, v in vars(args).items()},
     }
-    (EV / "comparison-result.json").write_text(json.dumps(RESULT, indent=2))
+    manifest = {
+        "git_head": git_head(), "env_keys_controlled": list(ENV_KEYS),
+        "batch": args.batch, "numeric_trace": args.numeric_trace,
+        "backend_check": not args.no_backend_check,
+        "expected_arms": [x.strip() for x in args.arms.split(",")],
+        "admission_gate": "free>=40%, swap<=2600MiB, no experimental process",
+        "stop_conditions": ["free<20%", "swap>2900MiB", f"runtime>{args.timeout}s"],
+    }
+    RESULT["manifest"] = manifest
+    result_path = EV / "comparison-result.json"
+    write_result(result_path, RESULT)
+    (EV / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
     bsha, psha = sha(args.binary), sha(args.prefix)
     RESULT["provenance"] = {"binary_sha256": bsha, "prefix_sha256": psha,
                             "expected_binary_sha256": args.binary_sha,
                             "expected_prefix_sha256": args.prefix_sha}
     if bsha != args.binary_sha or psha != args.prefix_sha:
+        RESULT["outcome"] = "provenance_failed"
         print(f"PROVENANCE FAIL binary={bsha} prefix={psha}", file=sys.stderr)
+        write_result(result_path, RESULT)
         return 2
     f0, s0 = free_pct(), swap_mib()
-    print(f"ADMISSION free={f0}% swap={s0} MiB", flush=True)
-    RESULT["admission"] = {"ok": f0 is not None and f0 >= 40 and s0 is not None and s0 <= 2600,
-                           "free": f0, "swap": s0, "gate": "free>=40%, swap<=2600MiB"}
-    (EV / "comparison-result.json").write_text(json.dumps(RESULT, indent=2))
-    if not RESULT["admission"]["ok"]:
+    _, plist = sh("ps", "-axo", "pid,command")
+    stale0 = experimental_processes(plist)
+    admitted = (f0 is not None and f0 >= 40 and s0 is not None and s0 <= 2600
+                and not stale0)
+    print(f"ADMISSION free={f0}% swap={s0} MiB stale={len(stale0)}", flush=True)
+    RESULT["admission"] = {"ok": admitted, "free": f0, "swap": s0,
+                           "stale_experimental_processes": stale0,
+                           "gate": manifest["admission_gate"]}
+    if not admitted:
+        RESULT["outcome"] = "not_admitted"
         print("ADMISSION FAIL - no launch", file=sys.stderr)
+        write_result(result_path, RESULT)
         return 2
 
-    for name in args.arms.split(","):
-        name = name.strip()
+    selected = [x.strip() for x in args.arms.split(",")]
+    for name in selected:
         if name not in ARMS:
             print(f"unknown arm: {name}", file=sys.stderr)
+            RESULT["outcome"] = "invalid_arms"
+            write_result(result_path, RESULT)
             return 2
         metal, reg, verify = ARMS[name]
         keys = TRACE_KEYS + (("numeric",) if args.numeric_trace else ())
@@ -115,8 +210,10 @@ def main():
         env.update({
             "SNAP": args.snap, "PPL": "1", "OMP_NUM_THREADS": "1", "Q36_KV": "f16",
             "COLI_LOOKUP": "0", "Q36_MTP": "0", "Q36_E1_ACCOUNTING": "1",
-            "COLI_PROMPT_CACHE": "0", "COLI_METAL_IQ2_XXS": metal,
+            "Q36_IQ2_VERBOSE": "1", "COLI_PROMPT_CACHE": "0",
+            "COLI_METAL_IQ2_XXS": metal,
             "COLI_METAL_IQ2_ZC_REG": reg,
+            "COLI_METAL_IQ2_XXS_BATCH": args.batch,
             "C30E_TOKEN_TRACE": str(paths["tokens"]),
             "C30E_LAYER_TRACE": str(paths["layers"]), "C30E_LAYER_FIRST_ROW": "1",
             "C30E_OP_DUMP": str(paths["ops"]),
@@ -128,12 +225,10 @@ def main():
         if verify:
             env["C30E_VERIFY_AT"] = verify
         cmd = [str(args.binary), "16", "4", str(args.prefix)]
-        rec = {"cmd": cmd, "env": {k: env[k] for k in
-               ("PPL", "OMP_NUM_THREADS", "Q36_KV", "COLI_LOOKUP", "Q36_MTP",
-                "Q36_E1_ACCOUNTING", "COLI_PROMPT_CACHE", "COLI_METAL_IQ2_XXS",
-                "COLI_METAL_IQ2_ZC_REG", "C30E_VERIFY_AT", "C30E_STATE_NUMERIC") if k in env},
-               "pid": None, "exit": None, "samples": [], "stop": None}
-        logf = open(paths["log"], "wb")
+        rec = {"cmd": cmd, "env": {k: env[k] for k in ENV_KEYS if k in env},
+               "pid": None, "exit": None, "samples": [], "stop": None,
+               "status": "running", "backend_evidence": None, "backend_verified": None}
+        logf = open(paths["log"], "xb")
         t0 = time.time()
         proc = subprocess.Popen(cmd, env=env, stdout=logf, stderr=subprocess.STDOUT)
         rec["pid"] = proc.pid
@@ -141,7 +236,8 @@ def main():
         def sampler():
             while proc.poll() is None:
                 fr, sw = free_pct(), swap_mib()
-                rec["samples"].append({"t": round(time.time() - t0, 1), "free": fr, "swap": sw})
+                rec["samples"].append({"t": round(time.time() - t0, 1),
+                                       "free": fr, "swap": sw})
                 if fr is not None and fr < 20:
                     stop["reason"] = f"free<20% ({fr}%)"
                     proc.terminate(); break
@@ -160,38 +256,74 @@ def main():
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc.kill(); proc.wait(timeout=10)
+        if stop["reason"]:
+            RESULT["terminated_pids"].append(proc.pid)
         th.join(timeout=5)
         logf.close()
+        logtext = paths["log"].read_text(errors="replace") if paths["log"].exists() else ""
+        bev = backend_evidence(logtext)
+        verified = None
+        if metal == "1":
+            verified = bool(bev.get("backend_initialized") == 1 and
+                            ((bev.get("confirmed_host_matrices") or 0) > 0 or
+                             (bev.get("gpu_rows") or 0) > 0))
+        if stop["reason"]:
+            status = "resource_aborted"
+        elif proc.returncode != 0:
+            status = "failed"
+        elif verified is False and not args.no_backend_check:
+            status = "backend_unverified"
+        else:
+            status = "completed"
         rec.update(exit=proc.returncode, elapsed=round(time.time() - t0, 2),
-                   stop=stop["reason"],
+                   stop=stop["reason"], status=status, backend_evidence=bev,
+                   backend_verified=verified,
                    resource_before={"free": f0, "swap": s0},
                    resource_after={"free": free_pct(), "swap": swap_mib()},
                    files={k: {"bytes": p.stat().st_size if p.exists() else 0,
                               "sha256": sha(p) if p.exists() and p.stat().st_size else None}
                           for k, p in paths.items()})
-        logtext = paths["log"].read_text(errors="replace") if paths["log"].exists() else ""
-        rec["engine_reports"] = [ln for ln in logtext.splitlines() if
-                                 "RSS after load" in ln or "PEAK RSS" in ln or
-                                 "iq2]" in ln or "TF-NLL" in ln]
+        rec["engine_reports"] = [ln for ln in logtext.splitlines()
+                                 if "[qwen36 iq2]" in ln or
+                                 "[qwen36 c30e-e1-iq2]" in ln]
         RESULT["arms"][name] = rec
-        (EV / "comparison-result.json").write_text(json.dumps(RESULT, indent=2))
-        print(f"{name}: exit={rec['exit']} elapsed={rec['elapsed']}s stop={rec['stop']} "
+        if stop["reason"]:
+            RESULT["stops"].append({"arm": name, "reason": stop["reason"]})
+        write_result(result_path, RESULT)
+        print(f"{name}: status={status} exit={rec['exit']} "
+              f"backend_verified={verified} stop={rec['stop']} "
               f"free={rec['resource_after']['free']}% "
               f"swap={rec['resource_after']['swap']}MiB", flush=True)
         if stop["reason"]:
-            RESULT["stops"].append({"arm": name, "reason": stop["reason"]})
             break
         f0, s0 = rec["resource_after"]["free"], rec["resource_after"]["swap"]
         if f0 is None or f0 < 40 or s0 is None or s0 > 2600:
             RESULT["stops"].append({"arm": name, "reason": "post-arm admission fail"})
+            RESULT["arms"][name]["status"] = "resource_aborted"
+            write_result(result_path, RESULT)
             break
+
     _, procs = sh("ps", "-axo", "pid,command")
-    stale = [ln for ln in procs.splitlines() if "qwen36-trace" in ln]
+    stale = experimental_processes(procs)
     _, ollama = sh("ollama", "ps")
-    RESULT["cleanup"] = {"stale_trace_procs": stale, "ollama_ps": ollama.strip()}
-    (EV / "comparison-result.json").write_text(json.dumps(RESULT, indent=2))
-    print("COMPARISON DONE (diagnostic)", flush=True)
-    return 0
+    RESULT["cleanup"] = {"stale_trace_procs": stale, "ollama_ps": ollama.strip(),
+                         "terminated_pids": RESULT["terminated_pids"],
+                         "ok": not stale and not ollama_has_models(ollama)}
+    statuses = [r["status"] for r in RESULT["arms"].values()]
+    if "resource_aborted" in statuses:
+        RESULT["outcome"] = "resource_aborted"
+    elif "failed" in statuses:
+        RESULT["outcome"] = "failed"
+    elif "backend_unverified" in statuses:
+        RESULT["outcome"] = "backend_unverified"
+    elif len(statuses) == len(selected) and all(s == "completed" for s in statuses):
+        RESULT["outcome"] = "completed"
+    else:
+        RESULT["outcome"] = "incomplete"
+    RESULT["status"] = RESULT["outcome"]
+    write_result(result_path, RESULT)
+    print(f"COMPARISON {RESULT['outcome'].upper()} (diagnostic)", flush=True)
+    return 0 if RESULT["outcome"] == "completed" else 1
 
 
 if __name__ == "__main__":
