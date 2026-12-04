@@ -54,8 +54,10 @@ typedef struct Ink2Mtp {
     int fS;                   /* the rows of the forward being captured, 0 = none */
     int max_t;
     unsigned long long steps, drafted, kept;
+    unsigned long long vgraph, vslow;   /* steps (verify or plain) through ink2cc_verify, and the others */
     double t_draft, t_verify, t_redo;
     void *mc;                 /* the drafter on the Vulkan chain (Ink2Mc, g_ink2mc), NULL = none yet */
+    void *mcc;                /* the drafter on the CUDA chain (Ink2Mcc, g_ink2mcc), NULL = none yet */
     uint8_t *lmq; float *lms; /* the drafts' int4 lm_head until the chain takes it (ink2m_lm_q4) */
     /* how many drafts a step (ink2m_pick_k; INK2_MTP_ADAPT=0: always K): acc[j] the share of steps
      * that kept draft j of those that kept the ones before it, tk[k] a step's seconds with k drafts
@@ -63,9 +65,16 @@ typedef struct Ink2Mtp {
     double acc[INK2M_MAXB], tk[INK2M_MAXB];
     unsigned long long plain, noplain, explore, ksteps[INK2M_MAXB];
     int probe_iv, probing;
+    int lookup;               /* INK2_LOOKUP: prompt/context suffix lookup drafter (default on with INK2_MTP=1) */
+    unsigned long long lsteps, ldrafted, lkept;
+    /* INK2_DFLASH=<dir>: DFlash2's drafter (dflash_cuda.h) in this one's place on the CUDA chain: no layers of
+     * its own here (L 0), the steps, verify and rollback INK2_MTP's (ink2df_*) */
+    char *df_dir; void *df;   /* the drafter's directory; its DfDrafter once the chain is up */
+    int df_fin, df_failed;    /* the tap normed by the target's final norm (INK2_DFLASH_LAST=fin), -1 none */
 } Ink2Mtp;
 
 static int ink2m_wanted(void) { const char *e = getenv("INK2_MTP"); return e && *e == '1'; }
+static int ink2m_lookup_wanted(void) { const char *e = getenv("INK2_LOOKUP"); return !(e && *e == '0'); }
 
 static float *ink2m_vec(Model *m, const char *name, int n) {
     if (st_numel(&m->S, name) != n) { fprintf(stderr, "inkling2 mtp: %s is not %d values\n", name, n); exit(1); }
@@ -203,6 +212,7 @@ static Ink2Mtp *ink2m_load(Model *m, const char *snap) {
         if (st_numel(&m->S, (snprintf(nm, sizeof nm, "layers.%d.self_attn.q_proj.weight", i), nm)) != (int64_t)qo * D ||
             st_numel(&m->S, (snprintf(nm, sizeof nm, "layers.%d.self_attn.k_proj_ctx.weight", i), nm)) != (int64_t)kvo * D ||
             st_numel(&m->S, (snprintf(nm, sizeof nm, "layers.%d.mlp.gate_proj.weight", i), nm)) != (int64_t)mt->I * D) {
+            m->S = keep; st_destroy(&sm);
             fprintf(stderr, "inkling2 mtp: layer %d's matrices do not match mtp_config\n", i); exit(1);
         }
     }
@@ -215,18 +225,21 @@ static Ink2Mtp *ink2m_load(Model *m, const char *snap) {
     mt->hout_b = ink2m_vec(m, "markov_head.hidden_out.bias", D);
     if (st_numel(&m->S, "markov_head.rnn_proj.weight") != (int64_t)3 * mt->R * (2 * mt->R + 2 * D) ||
         st_numel(&m->S, "markov_head.markov_w1.weight") != (int64_t)c->vocab * mt->R) {
+        m->S = keep; st_destroy(&sm);
         fprintf(stderr, "inkling2 mtp: the markov head's matrices do not match mtp_config\n"); exit(1);
     }
     m->S = keep;
+    st_destroy(&sm);   /* every tensor read above: the drafter's shards closed, not left open */
     const char *ke = getenv("INK2_MTP_K");
     mt->K = ke && atoi(ke) > 0 ? atoi(ke) : 3;
     if (mt->K > mt->B - 1) mt->K = mt->B - 1;
+    mt->lookup = ink2m_lookup_wanted();
     for (int j = 0; j < INK2M_MAXB; j++) mt->acc[j] = 0.6;   /* a start that drafts; the steps correct it */
-#ifdef COLI_VULKAN
-    if (ink2mc_wanted()) ink2m_lm_q4(m, mt);
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+    if (ink2mc_wanted() || ink2mcc_wanted()) ink2m_lm_q4(m, mt);
 #endif
-    fprintf(stderr, "[inkling2] INK2_MTP: the drafter, %d layers, blocks of %d, %d drafts a step (INK2_MTP_K)\n",
-            mt->L, mt->B, mt->K);
+    fprintf(stderr, "[inkling2] INK2_MTP: the drafter, %d layers, blocks of %d, %d drafts a step (INK2_MTP_K), lookup %s (INK2_LOOKUP)\n",
+            mt->L, mt->B, mt->K, mt->lookup ? "on" : "off");
     return mt;
 }
 
@@ -261,10 +274,35 @@ static void ink2m_head_norm(float *x, int nh, int hd, const float *w, float eps)
     for (int h = 0; h < nh; h++) rmsnorm_row(x + (int64_t)h * hd, x + (int64_t)h * hd, w, hd, eps);
 }
 
+/* INK2_DFLASH=<dir>: DFlash2's drafter in INK2_MTP's place (INK2_MTP=1 wins when both are set). Here only what
+ * the steps read; the drafter loads when the CUDA chain is up (ink2df_prepare). NULL (said why) = none */
+static int ink2df_wanted(void) { const char *e = getenv("INK2_DFLASH"); return e && *e; }
+static Ink2Mtp *ink2df_load(Model *m) {
+#ifdef COLI_CUDA
+    if (!ink2mcc_wanted()) {
+        fprintf(stderr, "[inkling2] INK2_DFLASH: the drafter runs on the CUDA chain (INK2_MTP_CHAIN=0): decoding without it\n");
+        return NULL;
+    }
+    Ink2Mtp *mt = calloc(1, sizeof *mt);
+    if (!mt || !(mt->df_dir = strdup(getenv("INK2_DFLASH")))) { free(mt); return NULL; }
+    mt->D = m->c.hidden; mt->df_fin = -1;
+    const char *ke = getenv("INK2_DFLASH_K");
+    mt->K = ke && atoi(ke) > 0 ? atoi(ke) : INK2M_MAXB - 1;   /* cut to the block's drafts when it loads */
+    mt->lookup = ink2m_lookup_wanted();
+    for (int j = 0; j < INK2M_MAXB; j++) mt->acc[j] = 0.6;
+    fprintf(stderr, "[inkling2] INK2_DFLASH: the drafter %s, lookup %s (INK2_LOOKUP)\n", mt->df_dir, mt->lookup ? "on" : "off");
+    return mt;
+#else
+    (void)m;
+    fprintf(stderr, "[inkling2] INK2_DFLASH: the drafter runs on the CUDA chain: not in this build\n");
+    return NULL;
+#endif
+}
+
 /* ink2_layers_forward: the start of a forward over S rows (fused cleared) */
 static void ink2m_begin(Model *m, int S) {
     Ink2Mtp *mt = m->mtp;
-    if (!mt || m->mux_rows) { if (mt) mt->fS = 0; return; }
+    if (!mt || m->mux_rows || !mt->L) { if (mt) mt->fS = 0; return; }
     const int64_t need = (int64_t)mt->L * S * mt->D;
     if (need > mt->fused_cap) { free(mt->fused); mt->fused = falloc(need); mt->fused_cap = need; }
     memset(mt->fused, 0, (size_t)need * sizeof(float));
@@ -321,6 +359,36 @@ static void ink2m_embed(Model *m, int tok, float *x) {
  * them changed on most steps, so that the verify keeps all, some or none of a block */
 static const int *g_ink2m_known;
 static int g_ink2m_nknown;
+
+/* Prompt/context suffix lookup (INK2_LOOKUP, default on when INK2_MTP=1): match the longest
+ * 4-token or 3-token suffix ending at `tok` (position t) against earlier positions in the
+ * prompt+generated history (m->kvp.fed[0..t-1]), and propose up to max_k continuation tokens.
+ * Returns the number of drafted tokens (0..max_k); 0 falls back to the DSpark/Markov drafter. */
+static int ink2m_lookup_draft(const Model *m, int tok, int t, int max_k, int *out) {
+    if (!m || !out || max_k < 1 || t < 3) return 0;
+    if (!m->kvp.fed || m->kvp.len < t) return 0;
+    if (m->c.audio_tok >= 0 && tok == m->c.audio_tok) return 0;
+    const int *h = m->kvp.fed;
+    const int min_n = 3;
+    const int max_n = t < 4 ? t : 4;
+    const int lo = t > 65536 ? t - 65536 : 0;
+    for (int n = max_n; n >= min_n; n--) {
+        const int *suf = h + (t - n + 1);
+        for (int i = t - n; i >= lo; i--) {
+            if (h[i + n - 1] != tok) continue;
+            if (memcmp(h + i, suf, (size_t)(n - 1) * sizeof(int)) != 0) continue;
+            int g = 0;
+            for (int j = i + n; j <= t && g < max_k; j++) {
+                const int next = j < t ? h[j] : tok;
+                if (next < 0 || next >= m->c.unpad_vocab) break;
+                if (m->c.audio_tok >= 0 && next == m->c.audio_tok) break;
+                out[g++] = next;
+            }
+            if (g > 0) return g;
+        }
+    }
+    return 0;
+}
 
 /* K drafts after `tok` at position t, the context holding positions before t */
 static void ink2m_draft(Model *m, int tok, int t, int K, int *out) {
@@ -419,8 +487,61 @@ static void ink2m_draft(Model *m, int tok, int t, int K, int *out) {
     mt->t_draft += now_s() - t0;
 }
 
-#ifdef COLI_VULKAN
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
 static float *step_mm(Model *m, const int *ids, int S, int pos0, int *tf_out, const uint8_t *dmel, int naud);
+
+/* The drafts for the next step: the k that maximizes the tokens a step's second yields, from the
+ * kept shares and the measured step times (a k not timed yet: the plain step's time and a quarter
+ * of it a draft, as an RTX 5090 measured at k = 3). 0 (plain steps) while drafting does not pay,
+ * with a one-draft probe now and then so the shares follow the text; while it pays, every 8th
+ * step one draft more than the best k, so the next k gets measured too; and every 65th step a
+ * plain one, so its time follows the context's length. */
+static int ink2m_pick_k(Ink2Mtp *mt, int kmax) {
+    static int adapt = -1;
+    if (adapt < 0) { const char *e = getenv("INK2_MTP_ADAPT"); adapt = !(e && *e == '0'); }
+    if (!adapt) return kmax;
+    if (mt->tk[0] <= 0.0 || ++mt->noplain > 64) { mt->noplain = 0; return 0; }   /* a plain step's time, now and then */
+    int best = 0; double bv = 1.0 / mt->tk[0], e = 1.0, pr = 1.0;
+    for (int k = 1; k <= kmax; k++) {
+        pr *= mt->acc[k]; e += pr;
+        const double t = mt->tk[k] > 0.0 ? mt->tk[k] : mt->tk[0] * (1.0 + 0.25 * k);
+        if (e / t > bv) { bv = e / t; best = k; }
+    }
+    if (best == 0) {   /* plain steps, and a one-draft probe every probe_iv of them (4, doubling to 32 while they miss) */
+        if (mt->probe_iv < 4) mt->probe_iv = 4;
+        if (++mt->plain < (unsigned long long)mt->probe_iv) return 0;
+        mt->plain = 0; mt->probing = 1;
+        return 1;
+    }
+    mt->plain = 0;
+    if (best < kmax && ++mt->explore >= 8) { mt->explore = 0; best++; }   /* one draft more now and then: its share and time */
+    return best;
+}
+static void ink2m_ema(double *v, double x) { *v = *v > 0.0 ? 0.9 * *v + 0.1 * x : x; }
+
+/* one plain step: the target's token after `tok` at t */
+static int ink2m_plain(Model *m, int tok, int t, int *out) {
+#ifdef COLI_CUDA
+    if (g_cu_chain) {   /* KV_SLOTS: a lone decode step's bits through the verify's one-row graph */
+        float *x = falloc(m->c.hidden);
+        ink2m_embed(m, tok, x);
+        const int ok = ink2cc_verify(m, x, 1, t, out);
+        free(x);
+        if (ok) { m->kv_len = t + 1; kv_prefix_record(&m->kvp, &tok, t, 1); if (m->mtp) m->mtp->vgraph++; return 1; }
+        if (m->mtp) m->mtp->vslow++;
+    }
+#endif
+    float *lg = step_mm(m, &tok, 1, t, NULL, NULL, 0);
+    if (!lg) { out[0] = m->c.eos; return 1; }
+    int best = 0;
+    for (int v = 1; v < m->c.unpad_vocab; v++) if (lg[v] > lg[best]) best = v;
+    free(lg);
+    out[0] = best;
+    return 1;
+}
+#endif
+
+#ifdef COLI_VULKAN
 /* ---- INK2_MTP on the Vulkan chain (g_ink2mc; INK2_MTP_CHAIN=0: the CPU's drafter above) ----
  * The chain keeps the target's state on the device, so the drafter runs there too:
  *  - every chain forward copies the streams target_layer_ids name (ink2mc_capture) and, in the
@@ -636,7 +757,7 @@ static int ink2mc_save(Model *m, int pb, int n) {
     VkcRegion rg[VKC_DMOE_ROWS * 64];
     for (int v = 0; v < ch->NS && ok; v++) {
         const int cap = ch->cap[v], KV = L_KV(c, v), hd = L_HD(c, v);
-        if (cap >= m->max_t) continue;
+        if (cap <= 0 || cap >= m->max_t) continue;   /* none held, or the whole context: no ring rows to keep */
         if (n * KV > VKC_DMOE_ROWS * 64) return 0;
         int nr = 0;
         for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++, nr++) {
@@ -660,7 +781,7 @@ static int ink2mc_rollback(Model *m, int t, int n, int a) {
     VkcRegion rg[VKC_DMOE_ROWS * 64];
     for (int v = 0; v < ch->NS && ok; v++) {
         const int cap = ch->cap[v], KV = L_KV(c, v), hd = L_HD(c, v);
-        if (cap >= m->max_t) continue;
+        if (cap <= 0 || cap >= m->max_t) continue;   /* none held, or the whole context: no ring rows to keep */
         int nr = 0, k = 0;
         for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++, k++) {
             if (r <= a) continue;
@@ -777,45 +898,6 @@ static int ink2mc_draft(Model *m, int tok, int t, int K, int *out) {
     return ok;
 }
 
-/* The drafts for the next step: the k that maximizes the tokens a step's second yields, from the
- * kept shares and the measured step times (a k not timed yet: the plain step's time and a quarter
- * of it a draft, as an RTX 5090 measured at k = 3). 0 (plain steps) while drafting does not pay,
- * with a one-draft probe now and then so the shares follow the text; while it pays, every 8th
- * step one draft more than the best k, so the next k gets measured too; and every 65th step a
- * plain one, so its time follows the context's length. */
-static int ink2m_pick_k(Ink2Mtp *mt, int kmax) {
-    static int adapt = -1;
-    if (adapt < 0) { const char *e = getenv("INK2_MTP_ADAPT"); adapt = !(e && *e == '0'); }
-    if (!adapt) return kmax;
-    if (mt->tk[0] <= 0.0 || ++mt->noplain > 64) { mt->noplain = 0; return 0; }   /* a plain step's time, now and then */
-    int best = 0; double bv = 1.0 / mt->tk[0], e = 1.0, pr = 1.0;
-    for (int k = 1; k <= kmax; k++) {
-        pr *= mt->acc[k]; e += pr;
-        const double t = mt->tk[k] > 0.0 ? mt->tk[k] : mt->tk[0] * (1.0 + 0.25 * k);
-        if (e / t > bv) { bv = e / t; best = k; }
-    }
-    if (best == 0) {   /* plain steps, and a one-draft probe every probe_iv of them (4, doubling to 32 while they miss) */
-        if (mt->probe_iv < 4) mt->probe_iv = 4;
-        if (++mt->plain < (unsigned long long)mt->probe_iv) return 0;
-        mt->plain = 0; mt->probing = 1;
-        return 1;
-    }
-    mt->plain = 0;
-    if (best < kmax && ++mt->explore >= 8) { mt->explore = 0; best++; }   /* one draft more now and then: its share and time */
-    return best;
-}
-static void ink2m_ema(double *v, double x) { *v = *v > 0.0 ? 0.9 * *v + 0.1 * x : x; }
-
-/* one plain step: the target's token after `tok` at t */
-static int ink2m_plain(Model *m, int tok, int t, int *out) {
-    float *lg = step_mm(m, &tok, 1, t, NULL, NULL, 0);
-    if (!lg) { out[0] = m->c.eos; return 1; }
-    int best = 0;
-    for (int v = 1; v < m->c.unpad_vocab; v++) if (lg[v] > lg[best]) best = v;
-    free(lg);
-    out[0] = best;
-    return 1;
-}
 /* ink2m_step on the chain: the drafts, the verify of [tok, drafts] as one chain forward, the
  * states back to after the rows it keeps */
 static int ink2mc_step(Model *m, int tok, int t, int *out) {
@@ -824,20 +906,30 @@ static int ink2mc_step(Model *m, int tok, int t, int *out) {
     const int V = c->unpad_vocab, D = c->hidden;
     int K = mt->K;
     if (K > VKC_DMOE_ROWS - 1) K = VKC_DMOE_ROWS - 1;
+    if (K > INK2M_MAXB - 1) K = INK2M_MAXB - 1;
     if (t + K + 1 > m->max_t) K = m->max_t - t - 1;
     if (K < 1 || !ch || !ch->ok || ch->failed || !mt->mc) return ink2m_plain(m, tok, t, out);
     double t0 = now_s();
-    if (!g_ink2m_known) K = ink2m_pick_k(mt, K);
-    mt->ksteps[K]++;
-    if (K == 0) {   /* drafting does not pay here: a plain step, timed */
-        const int r = ink2m_plain(m, tok, t, out);
-        ink2m_ema(&mt->tk[0], now_s() - t0);
-        return r;
-    }
     int ids[INK2M_MAXB];
     ids[0] = tok;
-    if (g_ink2m_known) ink2m_draft(m, tok, t, K, ids + 1);   /* tests: the oracle's drafts */
-    else if (!ink2mc_draft(m, tok, t, K, ids + 1)) return ink2m_plain(m, tok, t, out);
+    int from_lookup = 0;
+    if (!g_ink2m_known && mt->lookup) {
+        const int nk = ink2m_lookup_draft(m, tok, t, K, ids + 1);
+        if (nk > 0) { K = nk; from_lookup = 1; }
+    }
+    if (!from_lookup) {
+        if (!g_ink2m_known) K = ink2m_pick_k(mt, K);
+        mt->ksteps[K]++;
+        if (K == 0) {   /* drafting does not pay here: a plain step, timed */
+            const int r = ink2m_plain(m, tok, t, out);
+            ink2m_ema(&mt->tk[0], now_s() - t0);
+            return r;
+        }
+        if (g_ink2m_known) ink2m_draft(m, tok, t, K, ids + 1);   /* tests: the oracle's drafts */
+        else if (!ink2mc_draft(m, tok, t, K, ids + 1)) return ink2m_plain(m, tok, t, out);
+    } else {
+        mt->ksteps[K]++;
+    }
     mt->t_draft += now_s() - t0;
     const int n = K + 1;
     float *x = falloc((int64_t)n * D), *lg = falloc(V), *vl = falloc((int64_t)n * V);
@@ -864,8 +956,12 @@ static int ink2mc_step(Model *m, int tok, int t, int *out) {
     for (int j = 0; j < a; j++) out[j] = ids[1 + j];
     out[a] = tf[a];
     mt->steps++; mt->drafted += (unsigned long long)K; mt->kept += (unsigned long long)a;
-    for (int j = 1; j <= K && j <= a + 1; j++) mt->acc[j] = 0.8 * mt->acc[j] + 0.2 * (j <= a);
-    if (mt->probing) { mt->probing = 0; mt->probe_iv = a ? 4 : mt->probe_iv < 32 ? 2 * mt->probe_iv : 32; }
+    if (from_lookup) {
+        mt->lsteps++; mt->ldrafted += (unsigned long long)K; mt->lkept += (unsigned long long)a;
+    } else {
+        for (int j = 1; j <= K && j <= a + 1; j++) mt->acc[j] = 0.8 * mt->acc[j] + 0.2 * (j <= a);
+        if (mt->probing) { mt->probing = 0; mt->probe_iv = a ? 4 : mt->probe_iv < 32 ? 2 * mt->probe_iv : 32; }
+    }
     if (a < K) {
         double t2 = now_s();
         m->kv_len = t + a + 1;
@@ -876,10 +972,728 @@ static int ink2mc_step(Model *m, int tok, int t, int *out) {
         }
         mt->t_redo += now_s() - t2;
     }
-    ink2m_ema(&mt->tk[K], now_s() - t0);
+    if (!from_lookup) ink2m_ema(&mt->tk[K], now_s() - t0);
     return a + 1;
 }
 #endif /* COLI_VULKAN */
+
+#ifdef COLI_CUDA
+/* ---- INK2_MTP on the CUDA chain (g_ink2mcc; INK2_MTP_CHAIN=0: the CPU's drafter above) ----
+ * Twin of the Vulkan-chain drafter (Ink2Mc), mapped onto cuda_chain.h's cc_* ops:
+ *  - context caches K, V are head-major [KV][rows][hd] to match cc_attn_wr;
+ *  - draft lm_head uses cc_pick when available (8-byte download instead of V floats);
+ *  - verify saves ch->rings into ring_sv and sliding KV ring rows into ksv/vsv/hsv before the
+ *    verify forward; on rejection (a < K), restores both and re-runs the a + 1 kept rows. */
+typedef struct {
+    ColiCudaTensor *q, *k, *v, *kc, *vc, *o, *g, *u, *d;
+    CcBuf *K, *V; int rows, ring;     /* head-major [KV][rows][hd] */
+    size_t o_in, o_post, o_dn, o_qn, o_kn, o_kcn;
+} Ink2MccLayer;
+typedef struct {
+    Ink2MccLayer l[INK2M_MAXL];
+    CcBuf *prm; size_t o_norm;
+    CcBuf *cap; int cap_rows;         /* [nt][cap_rows][D] */
+    int pend0, pendn;
+    CcBuf *f, *tmp, *fk, *fv, *cs;
+    CcBuf *h, *x, *q, *qp, *kb, *vb, *ao, *aop, *g, *u, *hdn, *dcs, *y, *lo, *pick_out;
+    CcBuf *ksv, *vsv, *ring_sv; float *hsv; size_t sv_n;
+    float *rnn, *hout;
+    ColiCudaTensor *lm;
+    unsigned long long rollbacks;
+    double t_layers, t_cpu, t_lm;
+    /* the rnn head on the device (ink2mcc_head_up; INK2_MTP_DEVHEAD=0: on the host, a round trip a draft) */
+    int dhead;
+    CcBuf *hws, *hhout, *hrb, *hhb, *htab, *hs[2], *hov, *hpre, *hids, *hpk[INK2M_MAXB];
+    ColiCudaTensor *hwh;
+} Ink2Mcc;
+
+static int ink2mcc_layer_rows(const Ink2Mtp *mt, int i, int max_t, int *ring) {
+    *ring = mt->l[i].local && mt->win > 0;
+    if (*ring) return mt->win + 2 * mt->B;
+    return (max_t + mt->B + 1023) / 1024 * 1024;
+}
+static float *ink2mcc_rope_table(const Ink2Mtp *mt, int p0, int n) {
+    const int hd = mt->hd, half = hd / 2;
+    float *cs = falloc((int64_t)n * hd);
+    for (int r = 0; r < n; r++)
+        for (int j = 0; j < half; j++) {
+            const double inv = pow((double)mt->theta, -2.0 * j / hd);
+            const float ang = (float)((double)(p0 + r) * inv);
+            cs[(int64_t)r * hd + 2 * j] = cosf(ang); cs[(int64_t)r * hd + 2 * j + 1] = sinf(ang);
+        }
+    return cs;
+}
+/* scatter n rows of src [n][KV][hd] (starting at row s0) into head-major dst [KV][d->rows][hd] at positions p0..p0+n-1 */
+static int ink2mcc_put_rows(CcBuf *dst, CcBuf *src, const Ink2MccLayer *d, int p0, int n, int s0, int KV, int hd) {
+    if (n <= 0) return 1;
+    const int nr = n * KV;
+    CcRegion *rg = malloc((size_t)nr * sizeof *rg);
+    if (!rg) return 0;
+    int idx = 0;
+    for (int r = 0; r < n; r++) {
+        const int p = p0 + r, slot = d->ring ? p % d->rows : p;
+        for (int h = 0; h < KV; h++, idx++)
+            rg[idx] = (CcRegion){((size_t)h * d->rows + slot) * hd, ((size_t)(s0 + r) * KV + h) * hd, (size_t)hd};
+    }
+    int ok = cc_copy_regions(dst, src, rg, nr);
+    free(rg);
+    return ok;
+}
+
+#include "dflash_cuda.h"   /* INK2_DFLASH: DFlash2's drafter on the chain's device */
+/* ---- INK2_DFLASH on the CUDA chain: DFlash2's drafter (dflash_cuda.h) through INK2_MTP's steps ----
+ * Its context is the target's streams at dflash_config.target_layer_ids counted as INK2_MTP's are (k the stream
+ * after k layer visits), the last one (48 of Inkling-2-Mini's 48) the output's mix through the final norm, as the
+ * checkpoint's SGLang patch captures it (INK2_DFLASH_LAST=mix: the mix alone, x: the last visit's stream; on an
+ * RTX 5090 the final norm's drafts were kept most: 5.3 a step on code, 1.45 on chat, against 4.3 / 1.0 for x).
+ * A forward's taps go into the drafter's rows where
+ * INK2_MTP's captures go (pend0/pendn, so at row 0 in a verify's graph); their keys and values reach its cache
+ * (df_ctx) before the next block. The blocks' logits are the target's lm_head, cut to the real vocabulary (Vl). */
+static void ink2df_embed(void *ctx, int id, float *out) { ink2m_embed((Model *)ctx, id, out); }
+static int ink2df_prepare(Model *m, Ink2CuChain *ch, int rows) {
+    Ink2Mtp *mt = m->mtp; Ink2Mcc *mc = (Ink2Mcc *)mt->mcc; DfDrafter *d = (DfDrafter *)mt->df;
+    const Cfg *c = &m->c;
+    if (!d) {
+        if (mt->df_failed) return 0;
+        mt->df_failed = 1;
+        d = calloc(1, sizeof *d); mc = calloc(1, sizeof *mc);
+        if (!d || !mc || !df_load(d, mt->df_dir, c->hidden, c->vocab, g_ink_cuda_dev, ch->t_lm, ink2df_embed, m)) {
+            free(d); free(mc);
+            fprintf(stderr, "[CUDA] INK2_DFLASH: no drafter\n");
+            return 0;
+        }
+        d->Vl = c->unpad_vocab;
+        const char *e = getenv("INK2_DFLASH_LAST");
+        const int last = e && !strcmp(e, "x") ? 0 : e && !strcmp(e, "mix") ? 1 : 2;
+        int ok = 1;
+        mt->nt = d->nt; mt->df_fin = -1;
+        for (int j = 0; j < d->nt; j++) {
+            if (d->tl[j] > c->n_state) ok = 0;
+            mt->tl[j] = d->tl[j] == c->n_state && last ? c->n_state + 1 : d->tl[j];
+            if (d->tl[j] == c->n_state && last == 2) mt->df_fin = j;
+        }
+        /* the slow verify's rollback (ink2mcc_save/_restore, KV_SLOTS=1) keeps the target's ring rows here */
+        size_t sv = 0;
+        for (int v = 0; v < c->n_state; v++) sv += (size_t)L_KV(c, v) * L_HD(c, v) * CC_MOE_FRAME_ROWS;
+        mc->sv_n = sv;
+        ok = ok && (mc->ksv = cc_buf(sv * 4, CC_DEV)) && (mc->vsv = cc_buf(sv * 4, CC_DEV)) &&
+             (mc->ring_sv = cc_buf((ch->csd_n ? ch->csd_n : 1) * 4, CC_DEV)) && (mc->hsv = malloc(2 * sv * 4));
+        if (!ok) {
+            fprintf(stderr, "[CUDA] INK2_DFLASH: a target layer past the model's, or no memory for the rollback: no drafter\n");
+            df_free(d); free(d); free(mc);
+            return 0;
+        }
+        mt->B = d->bs;
+        if (mt->K > d->bs - 1) mt->K = d->bs - 1;
+        mt->df = d; mt->mcc = mc; mt->df_failed = 0;
+        fprintf(stderr, "[CUDA] INK2_DFLASH: the drafter on the chain, taps");
+        for (int j = 0; j < mt->nt; j++) fprintf(stderr, " %d%s", mt->tl[j], j == mt->df_fin ? " (final norm)" : "");
+        fprintf(stderr, ", blocks of %d, %d drafts a step (INK2_DFLASH_K), the head's %d rows\n", d->bs, mt->K, d->Vl);
+    }
+    if (rows < 256) rows = 256;
+    if (rows > mc->cap_rows) {
+        mc->pendn = 0;
+        if (!df_reserve(d, rows, m->max_t + d->bs)) return 0;
+        mc->cap_rows = rows;
+    }
+    return 1;
+}
+static int ink2df_capture(Model *m, Ink2Mcc *mc, int k, CcBuf *x, int n) {
+    Ink2Mtp *mt = m->mtp;
+    for (int j = 0; j < mt->nt; j++)
+        if (mt->tl[j] == k && !df_tap((DfDrafter *)mt->df, x, 0, mt->D, 1, n, j, mc->pendn)) return 0;
+    return 1;
+}
+/* in an open frame: the pending rows' keys and values into the drafter's cache */
+static int ink2df_flush(Model *m, Ink2Mcc *mc) {
+    Ink2Mtp *mt = m->mtp; DfDrafter *d = (DfDrafter *)mt->df; Ink2CuChain *ch = ink2cc_of(m);
+    const int n = mc->pendn, pb = mc->pend0;
+    mc->pend0 += n; mc->pendn = 0;
+    int ok = ch != NULL;
+    if (ok && mt->df_fin >= 0) {
+        const int D = d->D, o = mt->df_fin * D, row = d->nt * D;
+        CcNorm np = {n, D, 1, o, row, D, o, row, D, (int)ch->o_final, 0, 0, m->c.eps, 1.f};
+        ok = cc_norm(d->feat, ch->prm, d->feat, &np);
+    }
+    ok = ok && df_ctx(d, n, pb);
+    if (ok) {   /* the rows a block reads (df_ready); a gap (another slot's steps) is drafted over, as INK2_MTP does */
+        d->fed = 0; d->len = pb + n;
+        if (pb == 0 || d->len > d->hi) d->hi = d->len;
+    }
+    return ok;
+}
+/* up to K drafts after tok at t into out: how many (0: none) */
+static int ink2df_draft(Model *m, int tok, int t, int K, int *out) {
+    Ink2Mtp *mt = m->mtp; Ink2Mcc *mc = (Ink2Mcc *)mt->mcc;
+    const double t0 = now_s();
+    if (mc->pendn && !(cc_begin() && ink2mcc_flush(m) && cc_submit(1))) return 0;
+    float *emb = falloc(m->c.hidden), prob[DF_MAX_B];
+    ink2m_embed(m, tok, emb);
+    const int k = df_draft((DfDrafter *)mt->df, emb, tok, t, K, out, prob);
+    free(emb);
+    mc->t_layers += now_s() - t0;
+    return k;
+}
+
+/* The drafts' rnn head on the device: its matrices, and the gates' share of every token's w1 row and
+ * embedding made once (tab [V][3R] = [W_w1 | W_e] [w1[v]; embed(v)], a GEMM of the vocabulary's rows), so a
+ * draft's K steps run in the frame of its layers, the token each picks read on the device by the next. */
+static int ink2mcc_head_up(Model *m, Ink2Mtp *mt, Ink2Mcc *mc) {
+    const char *e = getenv("INK2_MTP_DEVHEAD");
+    if ((e && *e == '0') || !cc_ink2_rnn_ready() || !cc_pick_ready() || mt->B > INK2M_MAXB) return 0;
+    const double t0 = now_s();
+    const int R = mt->R, D = mt->D, V = m->c.unpad_vocab, Z = 2 * R + 2 * D, W = R + D;
+    float *ws = falloc((int64_t)3 * R * R), *wh = falloc((int64_t)3 * R * D), *we = falloc((int64_t)3 * R * W);
+    for (int o = 0; o < 3 * R; o++) {   /* z = [s; w1[prev]; h_k; embed(prev)] */
+        const float *row = mc->rnn + (int64_t)o * Z;
+        memcpy(ws + (int64_t)o * R, row, (size_t)R * 4);
+        memcpy(we + (int64_t)o * W, row + R, (size_t)R * 4);
+        memcpy(wh + (int64_t)o * D, row + 2 * R, (size_t)D * 4);
+        memcpy(we + (int64_t)o * W + R, row + 2 * R + D, (size_t)D * 4);
+    }
+    ColiCudaTensor *twe = NULL;
+    int ok = ink2cc_f32(&mc->hwh, wh, D, 3 * R) && ink2cc_f32(&twe, we, W, 3 * R) &&
+             (mc->hws = cc_buf((size_t)3 * R * R * 4, CC_DEV)) && (mc->hhout = cc_buf((size_t)D * R * 4, CC_DEV)) &&
+             (mc->hrb = cc_buf((size_t)3 * R * 4, CC_DEV)) && (mc->hhb = cc_buf((size_t)D * 4, CC_DEV)) &&
+             (mc->htab = cc_buf((size_t)V * 3 * R * 4, CC_DEV)) && (mc->hs[0] = cc_buf((size_t)R * 4, CC_DEV)) &&
+             (mc->hs[1] = cc_buf((size_t)R * 4, CC_DEV)) && (mc->hov = cc_buf((size_t)R * 4, CC_DEV)) &&
+             (mc->hpre = cc_buf((size_t)mt->B * 3 * R * 4, CC_DEV)) &&
+             (mc->hids = cc_buf(INK2M_MAXB * 4, CC_DOWN));
+    for (int k = 0; ok && k < INK2M_MAXB; k++) ok = (mc->hpk[k] = cc_buf(8, CC_DEV)) != NULL;
+    ok = ok && cc_begin() && cc_write(mc->hws, 0, ws, (size_t)3 * R * R * 4) && cc_write(mc->hhout, 0, mc->hout, (size_t)D * R * 4) &&
+         cc_write(mc->hrb, 0, mt->rnn_b, (size_t)3 * R * 4) && cc_write(mc->hhb, 0, mt->hout_b, (size_t)D * 4) && cc_submit(1);
+    free(ws); free(wh); free(we);
+    const int C = 2048;
+    float *x = ok ? falloc((int64_t)C * W) : NULL;
+    CcBuf *xd = ok ? cc_buf((size_t)C * W * 4, CC_DEV) : NULL;
+    ok = ok && x && xd;
+    for (int v0 = 0; ok && v0 < V; v0 += C) {
+        const int n = V - v0 < C ? V - v0 : C;
+        #pragma omp parallel for schedule(static)
+        for (int r = 0; r < n; r++) {
+            wt_row_f32(mt->w1, (int64_t)(v0 + r) * R, x + (int64_t)r * W, R);
+            ink2m_embed(m, v0 + r, x + (int64_t)r * W + R);
+        }
+        ok = cc_begin() && cc_write(xd, 0, x, (size_t)n * W * 4) && cc_matmul(twe, xd, 0, mc->htab, (size_t)v0 * 3 * R, n) && cc_submit(1);
+    }
+    free(x); cc_free(xd); coli_cuda_tensor_free(twe);
+    if (!ok) {
+        fprintf(stderr, "[CUDA] INK2_MTP: the rnn head stays on the host (no device memory for its %.0f MiB)\n", (double)V * 3 * R * 4 / 1048576.0);
+        return 0;
+    }
+    fprintf(stderr, "[CUDA] INK2_MTP: the rnn head on the device (its gates' share of %d tokens, %.0f MiB, made in %.2f s)\n",
+            V, (double)V * 3 * R * 4 / 1048576.0, now_s() - t0);
+    return 1;
+}
+
+static int ink2mcc_prepare(Model *m, int rows) {
+    Ink2Mtp *mt = m->mtp; Ink2CuChain *ch = ink2cc_of(m);
+    if (!mt || !ch || !ch->ok) return 0;
+    if (mt->df_dir) return ink2df_prepare(m, ch, rows);
+    Ink2Mcc *mc = (Ink2Mcc *)mt->mcc;
+    const Cfg *c = &m->c;
+    const int D = mt->D, hd = mt->hd, KV = mt->KV, kvo = KV * hd, qo = mt->H * hd, B = mt->B, I = mt->I, R = mt->R;
+    if (!mc) {
+        if (!cc_attn_wr_ready()) {
+            fprintf(stderr, "[CUDA] INK2_MTP: backend lacks cc_attn_wr; no drafter\n");
+            return 0;
+        }
+        if (!(mc = calloc(1, sizeof *mc))) return 0;
+        size_t n = 0;
+        for (int i = 0; i < mt->L; i++) {
+            Ink2MtpLayer *l = &mt->l[i]; Ink2MccLayer *d = &mc->l[i];
+            if (!(d->q = ink2cc_mat(&l->q, D, qo)) || !(d->k = ink2cc_mat(&l->k, D, kvo)) ||
+                !(d->v = ink2cc_mat(&l->v, D, kvo)) || !(d->kc = ink2cc_mat(&l->kc, D, kvo)) ||
+                !(d->vc = ink2cc_mat(&l->vc, D, kvo)) || !(d->o = ink2cc_mat(&l->o, qo, D)) ||
+                !(d->g = ink2cc_mat(&l->g, D, I)) || !(d->u = ink2cc_mat(&l->u, D, I)) ||
+                !(d->d = ink2cc_mat(&l->d, I, D))) {
+                fprintf(stderr, "[CUDA] INK2_MTP: a drafter matrix did not reach the device; no drafter\n");
+                free(mc); return 0;
+            }
+            d->o_in = n; n += D; d->o_post = n; n += D; d->o_dn = n; n += D;
+            d->o_qn = n; n += hd; d->o_kn = n; n += hd; d->o_kcn = n; n += hd;
+        }
+        mc->o_norm = n; n += D;
+        float *a = falloc((int64_t)n);
+        for (int i = 0; i < mt->L; i++) {
+            Ink2MtpLayer *l = &mt->l[i]; Ink2MccLayer *d = &mc->l[i];
+            memcpy(a + d->o_in, l->in_ln, D * sizeof(float)); memcpy(a + d->o_post, l->post_ln, D * sizeof(float));
+            memcpy(a + d->o_dn, l->dn, D * sizeof(float)); memcpy(a + d->o_qn, l->qn, hd * sizeof(float));
+            memcpy(a + d->o_kn, l->kn, hd * sizeof(float)); memcpy(a + d->o_kcn, l->kcn, hd * sizeof(float));
+        }
+        memcpy(a + mc->o_norm, mt->norm, D * sizeof(float));
+        int ok = (mc->prm = cc_buf(n * sizeof(float), CC_DEV)) && cc_begin() && cc_write(mc->prm, 0, a, n * sizeof(float)) &&
+                 cc_submit(1);
+        free(a);
+        const int64_t Z = 2 * (int64_t)R + 2 * D;
+        mc->rnn = falloc(3 * R * Z); mc->hout = falloc((int64_t)D * R);
+        wt_row_f32(mt->rnn, 0, mc->rnn, (int)(3 * R * Z));
+        wt_row_f32(mt->hout, 0, mc->hout, D * R);
+        size_t sv = 0;
+        for (int v = 0; v < c->n_state; v++) sv += (size_t)L_KV(c, v) * L_HD(c, v) * CC_MOE_FRAME_ROWS;
+        mc->sv_n = sv;
+        ok = ok && (mc->h = cc_buf((size_t)B * D * 4, CC_DEV)) && (mc->x = cc_buf((size_t)B * D * 4, CC_DEV)) &&
+             (mc->q = cc_buf((size_t)B * qo * 4, CC_DEV)) && (mc->qp = cc_buf((size_t)B * qo * 4, CC_DEV)) &&
+             (mc->ao = cc_buf((size_t)B * qo * 4, CC_DEV)) && (mc->aop = cc_buf((size_t)B * qo * 4, CC_DEV)) &&
+             (mc->kb = cc_buf((size_t)B * kvo * 4, CC_DEV)) && (mc->vb = cc_buf((size_t)B * kvo * 4, CC_DEV)) &&
+             (mc->g = cc_buf((size_t)B * I * 4, CC_DEV)) && (mc->u = cc_buf((size_t)B * I * 4, CC_DEV)) &&
+             (mc->hdn = cc_buf((size_t)B * D * 4, CC_DOWN)) && (mc->dcs = cc_buf((size_t)B * hd * 4, CC_DEV)) &&
+             (mc->y = cc_buf((size_t)D * 4, CC_DEV)) &&
+             (mc->lo = cc_buf((size_t)c->unpad_vocab * 4, cc_pick_ready() ? CC_DEV : CC_DOWN)) &&
+             (!cc_pick_ready() || (mc->pick_out = cc_buf(8, CC_DOWN))) &&
+             (mc->ksv = cc_buf(sv * 4, CC_DEV)) && (mc->vsv = cc_buf(sv * 4, CC_DEV)) &&
+             (mc->ring_sv = cc_buf((ch->csd_n ? ch->csd_n : 1) * 4, CC_DEV)) && (mc->hsv = malloc(2 * sv * 4));
+        if (!ok) { fprintf(stderr, "[CUDA] INK2_MTP: no device memory for the drafter; no drafter\n"); return 0; }
+        if (mt->lmq && !coli_cuda_tensor_upload_g(&mc->lm, mt->lmq, mt->lms, 4, c->hidden, c->unpad_vocab, g_ink_cuda_dev, 64))
+            mc->lm = NULL;
+        free(mt->lmq); free(mt->lms); mt->lmq = NULL; mt->lms = NULL;
+        mc->dhead = ink2mcc_head_up(m, mt, mc);
+        mt->mcc = mc;
+        fprintf(stderr, "[CUDA] INK2_MTP: the drafter on the chain (%d layers, blocks of %d, %d drafts a step, its head %s)\n",
+                mt->L, B, mt->K, mc->lm ? "int4 g64" : "the target's");
+    }
+    if (rows < 256) rows = 256;
+    if (rows > mc->cap_rows) {
+        mc->pendn = 0;
+        const size_t r = (size_t)rows;
+        if (!cc_reserve(&mc->cap, (size_t)mt->nt * r * D * 4, CC_DEV) || !cc_reserve(&mc->f, r * D * 4, CC_DEV) ||
+            !cc_reserve(&mc->tmp, r * D * 4, CC_DEV) || !cc_reserve(&mc->fk, r * kvo * 4, CC_DEV) ||
+            !cc_reserve(&mc->fv, r * kvo * 4, CC_DEV) || !cc_reserve(&mc->cs, r * hd * 4, CC_DEV)) return 0;
+        mc->cap_rows = rows;
+    }
+    for (int i = 0; i < mt->L; i++) {
+        Ink2MccLayer *d = &mc->l[i];
+        int ring, want = ink2mcc_layer_rows(mt, i, m->max_t, &ring);
+        if (want <= d->rows) continue;
+        CcBuf *K = cc_buf((size_t)want * kvo * 4, CC_DEV), *V = cc_buf((size_t)want * kvo * 4, CC_DEV);
+        int ok = K && V;
+        if (ok && d->K) {
+            CcRegion *rg = malloc((size_t)KV * sizeof *rg);
+            ok = rg != NULL;
+            if (ok) {
+                for (int h = 0; h < KV; h++)
+                    rg[h] = (CcRegion){(size_t)h * want * hd, (size_t)h * d->rows * hd, (size_t)d->rows * hd};
+                ok = cc_begin() && cc_copy_regions(K, d->K, rg, KV) && cc_copy_regions(V, d->V, rg, KV) && cc_submit(1);
+                free(rg);
+            }
+        }
+        if (!ok) { cc_free(K); cc_free(V); return 0; }
+        cc_free(d->K); cc_free(d->V);
+        d->K = K; d->V = V; d->rows = want; d->ring = ring;
+    }
+    return 1;
+}
+
+static int ink2mcc_capture(Model *m, int k, CcBuf *x, int n) {
+    Ink2Mtp *mt = m->mtp; Ink2Mcc *mc = mt ? (Ink2Mcc *)mt->mcc : NULL;
+    if (!mc || mc->pendn + n > mc->cap_rows) return 1;
+    if (mt->df) return ink2df_capture(m, mc, k, x, n);
+    for (int j = 0; j < mt->nt; j++)
+        if (mt->tl[j] == k && !cc_copy(mc->cap, ((size_t)j * mc->cap_rows + mc->pendn) * mt->D, x, 0, (size_t)n * mt->D)) return 0;
+    return 1;
+}
+static int ink2mcc_flush(Model *m) {
+    Ink2Mtp *mt = m->mtp; Ink2Mcc *mc = mt ? (Ink2Mcc *)mt->mcc : NULL;
+    if (!mc || !mc->pendn) return 1;
+    if (mt->df) return ink2df_flush(m, mc);
+    const int n = mc->pendn, pb = mc->pend0;
+    mc->pend0 += n; mc->pendn = 0;
+    const int D = mt->D, hd = mt->hd, KV = mt->KV, kvo = KV * hd;
+    float *cs = ink2mcc_rope_table(mt, pb, n);
+    int ok = cc_write(mc->cs, 0, cs, (size_t)n * hd * 4);
+    free(cs);
+    for (int i = 0; i < mt->L && ok; i++) {
+        Ink2MccLayer *d = &mc->l[i];
+        for (int j = 0; j < mt->nt && ok; j++) {
+            CcEw sc = {CC_EW_SCALE, n * D, D, 1, 0, 1, 0, (int)((size_t)j * mc->cap_rows * D), 0, 0, 0, mt->fuse[i][j]};
+            CcEw add = {CC_EW_ADD, n * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+            ok = j == 0 ? cc_ew(mc->f, mc->cap, NULL, NULL, NULL, &sc)
+                        : cc_ew(mc->tmp, mc->cap, NULL, NULL, NULL, &sc) && cc_ew(mc->f, mc->f, mc->tmp, NULL, NULL, &add);
+        }
+        CcNorm fn = {n, D, 1, 0, D, D, 0, D, D, (int)d->o_dn, 0, 0, mt->eps, 1.f};
+        CcNorm kn = {n * KV, hd, KV, 0, kvo, hd, 0, kvo, hd, (int)d->o_kcn, 0, 0, mt->eps, 1.f};
+        CcRope rp = {n * KV, KV, 0, kvo, hd, hd / 2, 0, hd};
+        const int s0 = d->ring && n > d->rows ? n - d->rows : 0;
+        ok = ok && cc_norm(mc->f, mc->prm, mc->f, &fn) && cc_matmul(d->kc, mc->f, 0, mc->fk, 0, n) &&
+             cc_matmul(d->vc, mc->f, 0, mc->fv, 0, n) && cc_norm(mc->fk, mc->prm, mc->fk, &kn) && cc_rope(mc->fk, mc->cs, &rp) &&
+             ink2mcc_put_rows(d->K, mc->fk, d, pb + s0, n - s0, s0, KV, hd) &&
+             ink2mcc_put_rows(d->V, mc->fv, d, pb + s0, n - s0, s0, KV, hd);
+    }
+    return ok;
+}
+static int ink2mcc_pendn(Model *m) {
+    Ink2Mtp *mt = m->mtp; Ink2Mcc *mc = mt ? (Ink2Mcc *)mt->mcc : NULL;
+    return mc ? mc->pendn : 0;
+}
+/* what a graphed verify's captures write into (ink2cc_verify_run's fingerprint) */
+static unsigned long long ink2mcc_fp(Model *m) {
+    Ink2Mtp *mt = m->mtp; Ink2Mcc *mc = mt ? (Ink2Mcc *)mt->mcc : NULL;
+    CcBuf *cap = !mc ? NULL : mt->df ? ((DfDrafter *)mt->df)->feat : mc->cap;
+    return cap ? (unsigned long long)(uintptr_t)cc_dev_addr(cap) ^ ((unsigned long long)mc->cap_rows << 48) : 0ULL;
+}
+static int ink2mcc_commit(Model *m, int n) {
+    Ink2Mtp *mt = m->mtp; Ink2Mcc *mc = mt ? (Ink2Mcc *)mt->mcc : NULL;
+    if (mc && mc->pendn + n <= mc->cap_rows) mc->pendn += n;
+    return 1;
+}
+static int ink2mcc_begin(Model *m, int pb, int n) {
+    Ink2Mtp *mt = m->mtp; Ink2Mcc *mc = mt ? (Ink2Mcc *)mt->mcc : NULL;
+    if (!mc) return 1;
+    if (pb != mc->pend0 + mc->pendn) {
+        if (pb > mc->pend0 && pb < mc->pend0 + mc->pendn) mc->pendn = pb - mc->pend0;
+        else if (!ink2mcc_flush(m)) return 0;
+        if (!mc->pendn) mc->pend0 = pb;
+    }
+    if (mc->pendn + n > mc->cap_rows) { if (!ink2mcc_flush(m)) return 0; mc->pend0 = pb; }
+    return 1;
+}
+static int ink2mcc_save(Model *m, int pb, int n) {
+    Ink2Mtp *mt = m->mtp; Ink2Mcc *mc = mt ? (Ink2Mcc *)mt->mcc : NULL; Ink2CuChain *ch = ink2cc_of(m);
+    const Cfg *c = &m->c;
+    if (!mc || !ch || n > CC_MOE_FRAME_ROWS) return 0;
+    if (ch->q8_kv) {
+        const int cur_slot = ink2cc_cur();
+        if (cur_slot < 0 || cur_slot >= ch->nslot || !ch->slot_kv[cur_slot]) return 0;
+        const size_t rb = (size_t)cur_slot * ch->csd_n;
+        int ok = !ch->csd_n || cc_copy(mc->ring_sv, 0, ch->rings, rb, ch->csd_n);
+        size_t o = 0;
+        CcRegion rg[2 * CC_MOE_FRAME_ROWS * 64];
+        for (int v = 0; v < ch->NS && ok; v++) {
+            const int x = cur_slot * ch->NS + v;
+            const int cap = ch->scap[x], KV = L_KV(c, v), hd = L_HD(c, v);
+            if (cap <= 0 || cap >= ch->smax[cur_slot]) continue;   /* global layers need only kv_len rewind */
+            if ((hd & 3) != 0 || n * KV > CC_MOE_FRAME_ROWS * 64) return 0;
+            const size_t hd4 = (size_t)(hd >> 2);
+            const size_t kq0 = ch->sq_kq[x] >> 2, ks0 = ch->sq_ks[x] >> 2;
+            const size_t vq0 = ch->sq_vq[x] >> 2, vs0 = ch->sq_vs[x] >> 2;
+            int nr = 0;
+            for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++) {
+                const size_t row = (size_t)h * (size_t)cap + (size_t)(pb + r) % (size_t)cap;
+                const size_t s = o + (size_t)(r * KV + h) * (size_t)hd;
+                rg[nr++] = (CcRegion){s, kq0 + row * hd4, hd4};
+                rg[nr++] = (CcRegion){s + hd4, ks0 + row, 1};
+            }
+            ok = cc_copy_regions(mc->ksv, ch->slot_kv[cur_slot], rg, nr);
+            if (!ok) break;
+            nr = 0;
+            for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++) {
+                const size_t row = (size_t)h * (size_t)cap + (size_t)(pb + r) % (size_t)cap;
+                const size_t s = o + (size_t)(r * KV + h) * (size_t)hd;
+                rg[nr++] = (CcRegion){s, vq0 + row * hd4, hd4};
+                rg[nr++] = (CcRegion){s + hd4, vs0 + row, 1};
+            }
+            ok = cc_copy_regions(mc->vsv, ch->slot_kv[cur_slot], rg, nr);
+            o += (size_t)n * (size_t)KV * (size_t)hd;
+        }
+        return ok;
+    }
+    int ok = !ch->csd_n || cc_copy(mc->ring_sv, 0, ch->rings, 0, ch->csd_n);
+    size_t o = 0;
+    CcRegion rg[CC_MOE_FRAME_ROWS * 64];
+    for (int v = 0; v < ch->NS && ok; v++) {
+        const int cap = ch->cap[v], KV = L_KV(c, v), hd = L_HD(c, v);
+        if (cap <= 0 || cap >= m->max_t) continue;
+        if (n * KV > CC_MOE_FRAME_ROWS * 64) return 0;
+        int nr = 0;
+        for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++, nr++) {
+            const size_t off = ((size_t)h * cap + (size_t)(pb + r) % cap) * hd, s = o + (size_t)nr * hd;
+            rg[nr] = ch->kvh ? (CcRegion){s / 2, off / 2, (size_t)hd / 2} : (CcRegion){s, off, (size_t)hd};
+            memcpy(mc->hsv + s, m->K[v] + off, hd * sizeof(float));
+            memcpy(mc->hsv + mc->sv_n + s, m->V[v] + off, hd * sizeof(float));
+        }
+        ok = cc_copy_regions(mc->ksv, ch->kc[v], rg, nr) && cc_copy_regions(mc->vsv, ch->vc[v], rg, nr);
+        o += (size_t)nr * hd;
+    }
+    return ok;
+}
+/* Restore ch->rings and all n sliding KV ring rows to pre-verify state, then caller re-runs kept rows. */
+static int ink2mcc_restore(Model *m, int t, int n) {
+    Ink2Mtp *mt = m->mtp; Ink2Mcc *mc = (Ink2Mcc *)mt->mcc; Ink2CuChain *ch = ink2cc_of(m);
+    Cfg *c = &m->c;
+    if (!mc || !ch || n > CC_MOE_FRAME_ROWS) return 0;
+    if (ch->q8_kv) {
+        const int cur_slot = ink2cc_cur();
+        if (cur_slot < 0 || cur_slot >= ch->nslot || !ch->slot_kv[cur_slot]) return 0;
+        const size_t rb = (size_t)cur_slot * ch->csd_n;
+        size_t o = 0; int ok = cc_begin();
+        CcRegion rg[2 * CC_MOE_FRAME_ROWS * 64];
+        for (int v = 0; v < ch->NS && ok; v++) {
+            const int x = cur_slot * ch->NS + v;
+            const int cap = ch->scap[x], KV = L_KV(c, v), hd = L_HD(c, v);
+            if (cap <= 0 || cap >= ch->smax[cur_slot]) continue;
+            if ((hd & 3) != 0 || n * KV > CC_MOE_FRAME_ROWS * 64) { cc_finish(); return 0; }
+            const size_t hd4 = (size_t)(hd >> 2);
+            const size_t kq0 = ch->sq_kq[x] >> 2, ks0 = ch->sq_ks[x] >> 2;
+            const size_t vq0 = ch->sq_vq[x] >> 2, vs0 = ch->sq_vs[x] >> 2;
+            int nr = 0;
+            for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++) {
+                const size_t row = (size_t)h * (size_t)cap + (size_t)(t + r) % (size_t)cap;
+                const size_t s = o + (size_t)(r * KV + h) * (size_t)hd;
+                rg[nr++] = (CcRegion){kq0 + row * hd4, s, hd4};
+                rg[nr++] = (CcRegion){ks0 + row, s + hd4, 1};
+            }
+            ok = cc_copy_regions(ch->slot_kv[cur_slot], mc->ksv, rg, nr);
+            if (!ok) break;
+            nr = 0;
+            for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++) {
+                const size_t row = (size_t)h * (size_t)cap + (size_t)(t + r) % (size_t)cap;
+                const size_t s = o + (size_t)(r * KV + h) * (size_t)hd;
+                rg[nr++] = (CcRegion){vq0 + row * hd4, s, hd4};
+                rg[nr++] = (CcRegion){vs0 + row, s + hd4, 1};
+            }
+            ok = cc_copy_regions(ch->slot_kv[cur_slot], mc->vsv, rg, nr);
+            o += (size_t)n * (size_t)KV * (size_t)hd;
+        }
+        ch->scs_where[cur_slot] = INK2CC_DEV; ch->shost_zero[cur_slot] = 0;
+        ok = ok && (!ch->csd_n || cc_copy(ch->rings, rb, mc->ring_sv, 0, ch->csd_n)) && cc_submit(1);
+        if (!ok) return 0;
+        mc->pendn -= n < mc->pendn ? n : mc->pendn;
+        mc->rollbacks++;
+        return 1;
+    }
+    size_t o = 0; int ok = cc_begin();
+    CcRegion rg[CC_MOE_FRAME_ROWS * 64];
+    for (int v = 0; v < ch->NS && ok; v++) {
+        const int cap = ch->cap[v], KV = L_KV(c, v), hd = L_HD(c, v);
+        if (cap <= 0 || cap >= m->max_t) continue;
+        int nr = 0;
+        for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++, nr++) {
+            const size_t off = ((size_t)h * cap + (size_t)(t + r) % cap) * hd, s = o + (size_t)nr * hd;
+            rg[nr] = ch->kvh ? (CcRegion){off / 2, s / 2, (size_t)hd / 2} : (CcRegion){off, s, (size_t)hd};
+            memcpy(m->K[v] + off, mc->hsv + s, hd * sizeof(float));
+            memcpy(m->V[v] + off, mc->hsv + mc->sv_n + s, hd * sizeof(float));
+        }
+        ok = cc_copy_regions(ch->kc[v], mc->ksv, rg, nr) && cc_copy_regions(ch->vc[v], mc->vsv, rg, nr);
+        o += (size_t)nr * hd;
+    }
+    ch->cs_where = INK2CC_DEV; ch->host_zero = 0;
+    ok = ok && (!ch->csd_n || cc_copy(ch->rings, 0, mc->ring_sv, 0, ch->csd_n)) && cc_submit(1);
+    if (!ok) return 0;
+    mc->pendn -= n < mc->pendn ? n : mc->pendn;
+    mc->rollbacks++;
+    return 1;
+}
+
+static int ink2mcc_draft(Model *m, int tok, int t, int K, int *out) {
+    Ink2Mtp *mt = m->mtp; Ink2Mcc *mc = (Ink2Mcc *)mt->mcc; Ink2CuChain *ch = ink2cc_of(m);
+    const Cfg *c = &m->c;
+    const int B = mt->B, D = mt->D, H = mt->H, KV = mt->KV, hd = mt->hd, qo = H * hd, kvo = KV * hd, grp = H / KV, I = mt->I;
+    const double t0 = now_s();
+    float *h0 = falloc((int64_t)B * D), *cs = ink2mcc_rope_table(mt, t, B);
+    ink2m_embed(m, tok, h0);
+    for (int r = 1; r < B; r++) memcpy(h0 + (int64_t)r * D, mt->mask, (size_t)D * sizeof(float));
+    int ok = cc_begin() && ink2mcc_flush(m) && cc_write(mc->h, 0, h0, (size_t)B * D * 4) &&
+             cc_write(mc->dcs, 0, cs, (size_t)B * hd * 4);
+    free(h0); free(cs);
+    CcRegion qr[INK2M_MAXB * 64], orr[INK2M_MAXB * 64];
+    int nq = 0;
+    if (B * KV > INK2M_MAXB * 64) return 0;
+    for (int r = 0; r < B; r++) for (int g = 0; g < KV; g++, nq++) {
+        qr[nq] = (CcRegion){((size_t)g * B + r) * grp * hd, (size_t)r * qo + (size_t)g * grp * hd, (size_t)grp * hd};
+        orr[nq] = (CcRegion){qr[nq].src, qr[nq].dst, qr[nq].n};
+    }
+    CcEw add = {CC_EW_ADD, B * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    CcEw glu = {CC_EW_SWIGLU, B * I, I, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    for (int i = 0; i < mt->L && ok; i++) {
+        Ink2MccLayer *d = &mc->l[i];
+        CcNorm ni = {B, D, 1, 0, D, D, 0, D, D, (int)d->o_in, 0, 0, mt->eps, 1.f};
+        CcNorm np = {B, D, 1, 0, D, D, 0, D, D, (int)d->o_post, 0, 0, mt->eps, 1.f};
+        CcNorm qn = {B * H, hd, H, 0, qo, hd, 0, qo, hd, (int)d->o_qn, 0, 0, mt->eps, 1.f};
+        CcNorm kn = {B * KV, hd, KV, 0, kvo, hd, 0, kvo, hd, (int)d->o_kn, 0, 0, mt->eps, 1.f};
+        CcRope rq = {B * H, H, 0, qo, hd, hd / 2, 0, hd}, rk = {B * KV, KV, 0, kvo, hd, hd / 2, 0, hd};
+        CcAttnW w; memset(&w, 0, sizeof w);
+        w.a = (CcAttn){1, B * H, KV, hd, t + B - 1, d->rows, 0, B * qo, hd, 0, 0, 0, 0, 0, B * qo, 0, 0,
+                       (float)(1.0 / sqrt((double)hd)), 0, 0};
+        w.win = mt->l[i].local && mt->win > 0 ? mt->win + B : 0;
+        ok = cc_norm(mc->h, mc->prm, mc->x, &ni) && cc_matmul(d->q, mc->x, 0, mc->q, 0, B) &&
+             cc_matmul(d->k, mc->x, 0, mc->kb, 0, B) && cc_matmul(d->v, mc->x, 0, mc->vb, 0, B) &&
+             cc_norm(mc->q, mc->prm, mc->q, &qn) && cc_norm(mc->kb, mc->prm, mc->kb, &kn) &&
+             cc_rope(mc->q, mc->dcs, &rq) && cc_rope(mc->kb, mc->dcs, &rk) &&
+             ink2mcc_put_rows(d->K, mc->kb, d, t, B, 0, KV, hd) && ink2mcc_put_rows(d->V, mc->vb, d, t, B, 0, KV, hd) &&
+             cc_copy_regions(mc->qp, mc->q, qr, nq) && cc_attn_wr(mc->qp, d->K, d->V, mc->aop, NULL, NULL, &w, d->ring ? d->rows : 0) &&
+             cc_copy_regions(mc->ao, mc->aop, orr, nq) && cc_matmul(d->o, mc->ao, 0, mc->x, 0, B) &&
+             cc_ew(mc->h, mc->h, mc->x, NULL, NULL, &add) && cc_norm(mc->h, mc->prm, mc->x, &np) &&
+             cc_matmul(d->g, mc->x, 0, mc->g, 0, B) && cc_matmul(d->u, mc->x, 0, mc->u, 0, B) &&
+             cc_ew(mc->g, mc->g, mc->u, NULL, NULL, &glu) && cc_matmul(d->d, mc->g, 0, mc->x, 0, B) &&
+             cc_ew(mc->h, mc->h, mc->x, NULL, NULL, &add);
+    }
+    CcNorm nf = {B, D, 1, 0, D, D, 0, D, D, (int)mc->o_norm, 0, 0, mt->eps, 1.f};
+    const int R = mt->R, Z = 2 * R + 2 * D, V = c->unpad_vocab;
+    if (mc->dhead) {   /* the head in the same frame: no round trip a draft */
+        ok = ok && cc_norm(mc->h, mc->prm, mc->x, &nf) && cc_matmul(mc->hwh, mc->x, (size_t)D, mc->hpre, 0, K) &&
+             cc_zero(mc->hs[0], 0, (size_t)R) && cc_write(mc->hpk[0], 0, &tok, sizeof tok);
+        for (int k = 1; ok && k <= K; k++)
+            ok = cc_ink2_rnn_gate(mc->hws, mc->hpre, (size_t)(k - 1) * 3 * R, mc->htab, mc->hpk[k - 1], V, mc->hrb,
+                                  mc->hs[(k - 1) & 1], mc->hs[k & 1], mc->hov, R) &&
+                 cc_ink2_rnn_out(mc->hhout, mc->hov, mc->x, (size_t)k * D, mc->hhb, mc->y, D, R) &&
+                 cc_matmul(mc->lm ? mc->lm : ch->t_lm, mc->y, 0, mc->lo, 0, 1) &&
+                 cc_pick(mc->lo, mc->hpk[k], V) &&
+                 cc_copy(mc->hids, (size_t)(k - 1), mc->hpk[k], 0, 1);
+        ok = ok && cc_submit(1);
+        if (!ok) return 0;
+        memcpy(out, cc_ptr(mc->hids), (size_t)K * sizeof(int));
+        mc->t_layers += now_s() - t0;
+        return 1;
+    }
+    ok = ok && cc_norm(mc->h, mc->prm, mc->x, &nf) && cc_copy(mc->hdn, 0, mc->x, 0, (size_t)B * D) && cc_submit(1);
+    if (!ok) return 0;
+    double tc = now_s();
+    mc->t_layers += tc - t0;
+    float *h = falloc((int64_t)B * D), *z = falloc(Z), *gco = falloc(3 * R), *s = calloc((size_t)R, sizeof(float)), *ov = falloc(R);
+    float *y = falloc(D);
+    memcpy(h, cc_ptr(mc->hdn), (size_t)B * D * sizeof(float));
+    int prev = tok;
+    const int use_pick = mc->pick_out != NULL;
+    for (int k = 1; k <= K && ok; k++) {
+        memcpy(z, s, (size_t)R * sizeof(float));
+        wt_row_f32(mt->w1, (int64_t)prev * R, z + R, R);
+        memcpy(z + 2 * R, h + (int64_t)k * D, (size_t)D * sizeof(float));
+        ink2m_embed(m, prev, z + 2 * R + D);
+        #pragma omp parallel for schedule(static)
+        for (int o = 0; o < 3 * R; o++) {
+            const float *w = mc->rnn + (int64_t)o * Z; float a = 0.f;
+            for (int e = 0; e < Z; e++) a += w[e] * z[e];
+            gco[o] = a;
+        }
+        for (int e = 0; e < R; e++) {
+            const float gt = 1.f / (1.f + expf(-(gco[e] + mt->rnn_b[e])));
+            s[e] = gt * s[e] + (1.f - gt) * tanhf(gco[R + e] + mt->rnn_b[R + e]);
+            ov[e] = tanhf(gco[2 * R + e] + mt->rnn_b[2 * R + e]);
+        }
+        #pragma omp parallel for schedule(static)
+        for (int o = 0; o < D; o++) {
+            const float *w = mc->hout + (int64_t)o * R; float a = 0.f;
+            for (int e = 0; e < R; e++) a += w[e] * ov[e];
+            y[o] = h[(int64_t)k * D + o] + a + mt->hout_b[o];
+        }
+        const double tl = now_s();
+        mc->t_cpu += tl - tc;
+        ok = cc_begin() && cc_write(mc->y, 0, y, (size_t)D * 4) &&
+             cc_matmul(mc->lm ? mc->lm : ch->t_lm, mc->y, 0, mc->lo, 0, 1) &&
+             (!use_pick || cc_pick(mc->lo, mc->pick_out, V)) && cc_submit(1);
+        tc = now_s();
+        mc->t_lm += tc - tl;
+        if (!ok) break;
+        int best = 0;
+        if (use_pick) best = ((const int *)cc_ptr(mc->pick_out))[0];
+        else {
+            const float *lo = (const float *)cc_ptr(mc->lo);
+            for (int v = 1; v < V; v++) if (lo[v] > lo[best]) best = v;
+        }
+        out[k - 1] = prev = best;
+    }
+    free(h); free(z); free(gco); free(s); free(ov); free(y);
+    return ok;
+}
+
+static int ink2mcc_step(Model *m, int tok, int t, int *out) {
+#ifndef INK2CC_MTP_HOOKS
+    (void)ink2mcc_prepare; (void)ink2mcc_capture; (void)ink2mcc_commit; (void)ink2mcc_begin;
+    (void)ink2mcc_save; (void)ink2mcc_restore; (void)ink2mcc_draft;
+    return ink2m_plain(m, tok, t, out);
+#else
+    Ink2Mtp *mt = m->mtp; Ink2CuChain *ch = ink2cc_of(m);
+    const Cfg *c = &m->c;
+    const int V = c->unpad_vocab, D = c->hidden;
+    int K = mt->K;
+    if (K > CC_MOE_FRAME_ROWS - 1) K = CC_MOE_FRAME_ROWS - 1;
+    if (K > INK2M_MAXB - 1) K = INK2M_MAXB - 1;
+    if (t + K + 1 > m->max_t) K = m->max_t - t - 1;
+    if (K < 1 || !ch || !ch->ok || ch->failed || !mt->mcc) return ink2m_plain(m, tok, t, out);
+    double t0 = now_s();
+    int ids[INK2M_MAXB];
+    ids[0] = tok;
+    int from_lookup = 0;
+    if (!g_ink2m_known && mt->lookup) {
+        const int nk = ink2m_lookup_draft(m, tok, t, K, ids + 1);
+        if (nk > 0) { K = nk; from_lookup = 1; }
+    }
+    if (!from_lookup) {
+        if (!g_ink2m_known) K = ink2m_pick_k(mt, K);
+        mt->ksteps[K]++;
+        if (K == 0) {
+            const int r = ink2m_plain(m, tok, t, out);
+            ink2m_ema(&mt->tk[0], now_s() - t0);
+            return r;
+        }
+        if (g_ink2m_known) ink2m_draft(m, tok, t, K, ids + 1);
+        else if (mt->df) {   /* a block's drafts: none before its context is there */
+            const int kd = ink2df_draft(m, tok, t, K, ids + 1);
+            if (kd < 1) return ink2m_plain(m, tok, t, out);
+            K = kd;
+        } else if (!ink2mcc_draft(m, tok, t, K, ids + 1)) return ink2m_plain(m, tok, t, out);
+    } else {
+        mt->ksteps[K]++;
+    }
+    mt->t_draft += now_s() - t0;
+    const int n = K + 1;
+    float *x = falloc((int64_t)n * D), *lg = falloc(V);
+    for (int s = 0; s < n; s++) ink2m_embed(m, ids[s], x + (int64_t)s * D);
+    double t1 = now_s();
+    int tf[INK2M_MAXB] = {0};
+    /* KV_SLOTS: one graphed frame whose rows are a decode step's bits, the tokens picked on the device
+     * and the rejected rows rolled back with one copy (ink2cc_verify) */
+    const int fast = ink2cc_verify(m, x, n, t, tf);
+    if (fast) mt->vgraph++; else mt->vslow++;
+    if (!fast) {
+        if (ch->failed) { free(x); free(lg); return ink2m_plain(m, tok, t, out); }
+        float *vl = falloc((int64_t)n * V);
+        ch->vrows = n; ch->vlog = vl;
+        const int took = ink2cc_forward(m, x, n, t, 0, lg);
+        ch->vrows = 0; ch->vlog = NULL;
+        if (took != 1) { free(x); free(lg); free(vl); return ink2m_plain(m, tok, t, out); }
+        for (int r = 0; r < n; r++) {
+            const float *lr = vl + (int64_t)r * V;
+            int best = 0;
+            for (int v = 1; v < V; v++) if (lr[v] > lr[best]) best = v;
+            tf[r] = best;
+        }
+        free(vl);
+    }
+    mt->t_verify += now_s() - t1;
+    m->kv_len = t + n;
+    kv_prefix_record(&m->kvp, ids, t, n);
+    int a = 0;
+    while (a < K && ids[1 + a] == tf[a]) a++;
+    for (int j = 0; j < a; j++) out[j] = ids[1 + j];
+    out[a] = tf[a];
+    static int trace = -1;   /* INK2_MTP_TRACE=1: a line a step (position, rows, kept, the verify's path, the tokens) */
+    if (trace < 0) { const char *e = getenv("INK2_MTP_TRACE"); trace = e && *e == '1'; }
+    if (trace) {
+        fprintf(stderr, "[mtp] t %d n %d kept %d %s%s:", t, n, a, fast ? "graph" : "slow", from_lookup ? " lookup" : "");
+        for (int j = 0; j <= a; j++) fprintf(stderr, " %d", out[j]);
+        fprintf(stderr, "\n");
+    }
+    mt->steps++; mt->drafted += (unsigned long long)K; mt->kept += (unsigned long long)a;
+    if (from_lookup) {
+        mt->lsteps++; mt->ldrafted += (unsigned long long)K; mt->lkept += (unsigned long long)a;
+    } else {
+        for (int j = 1; j <= K && j <= a + 1; j++) mt->acc[j] = 0.8 * mt->acc[j] + 0.2 * (j <= a);
+        if (mt->probing) { mt->probing = 0; mt->probe_iv = a ? 4 : mt->probe_iv < 32 ? 2 * mt->probe_iv : 32; }
+    }
+    if (a < K) {
+        double t2 = now_s();
+        m->kv_len = t + a + 1;
+        if (m->kvp.len > t + a + 1) m->kvp.len = t + a + 1;
+        if (fast) {
+            Ink2Mcc *mc = (Ink2Mcc *)mt->mcc;
+            if (!ink2cc_verify_keep(m, n, a)) {
+                if (!cc_lost()) cc_finish();
+                ink2cc_fatal("the device failed during a verify's rollback");
+            }
+            if (mc) { mc->pendn -= n - (a + 1) < mc->pendn ? n - (a + 1) : mc->pendn; mc->rollbacks++; }   /* the rejected rows' captures */
+        } else if (!ink2mcc_restore(m, t, n) || ink2cc_forward(m, x, a + 1, t, 0, lg) != 1) {
+            if (!cc_lost()) cc_finish();
+            ink2cc_recover(m, t + a + 1);
+        }
+        mt->t_redo += now_s() - t2;
+    }
+    free(x); free(lg);
+    if (!from_lookup) ink2m_ema(&mt->tk[K], now_s() - t0);
+    return a + 1;
+#endif
+}
+#endif /* COLI_CUDA */
 
 /* One step at the decode position t, `tok` (the target's choice there) not fed yet: its drafts,
  * the verify over [tok, drafts], and the state as if the target had decoded what it keeps.
@@ -893,9 +1707,14 @@ static int ink2m_step(Model *m, int tok, int t, int *out) {
 #ifdef COLI_VULKAN
     if (g_vk_chain) return g_ink2mc ? ink2mc_step(m, tok, t, out) : ink2m_plain(m, tok, t, out);   /* the state on the device */
 #endif
+#ifdef COLI_CUDA
+    if (g_cu_chain) return g_ink2mcc ? ink2mcc_step(m, tok, t, out) : ink2m_plain(m, tok, t, out);
+    if (m->mtp->df_dir) return ink2m_plain(m, tok, t, out);   /* INK2_DFLASH drafts on the chain alone */
+#endif
     Ink2Mtp *mt = m->mtp;
     const Cfg *c = &m->c;
     int K = mt->K;
+    if (K > INK2M_MAXB - 1) K = INK2M_MAXB - 1;
     if (t + K + 1 > m->max_t) K = m->max_t - t - 1;
     if (K < 1) {   /* no room for a draft: one plain step */
         int *tf = malloc((size_t)(t + 1) * sizeof(int));
@@ -905,7 +1724,12 @@ static int ink2m_step(Model *m, int tok, int t, int *out) {
     }
     int ids[INK2M_MAXB];
     ids[0] = tok;
-    ink2m_draft(m, tok, t, K, ids + 1);
+    int from_lookup = 0;
+    if (!g_ink2m_known && mt->lookup) {
+        const int nk = ink2m_lookup_draft(m, tok, t, K, ids + 1);
+        if (nk > 0) { K = nk; from_lookup = 1; }
+    }
+    if (!from_lookup) ink2m_draft(m, tok, t, K, ids + 1);
     /* the snapshot a rejection needs: the banks, and the sliding layers' ring rows the verify overwrites */
     static InkPinState *snap;
     snap = ink_pin_state_save(m, snap);
@@ -936,6 +1760,9 @@ static int ink2m_step(Model *m, int tok, int t, int *out) {
     out[a] = tf[t + a];
     free(tf);
     mt->steps++; mt->drafted += (unsigned long long)K; mt->kept += (unsigned long long)a;
+    if (from_lookup) {
+        mt->lsteps++; mt->ldrafted += (unsigned long long)K; mt->lkept += (unsigned long long)a;
+    }
     if (a < K) {   /* the state back to before the verify, then the kept rows again */
         double t1 = now_s();
         ink_pin_state_restore(m, snap);
@@ -965,15 +1792,49 @@ static void ink2m_report(const Model *m) {
     const Ink2Mtp *mt = m->mtp;
     if (!mt || !mt->steps) return;
     fprintf(stderr, "[inkling2] INK2_MTP: %llu steps, %llu of %llu drafts kept (%.2f a step, %.2f tokens a step), "
-                    "drafting %.2f s, verifying %.2f s, the kept rows again %.2f s\n",
+                    "drafting %.2f s, verifying %.2f s, the kept rows again %.2f s (a step: %.2f + %.2f + %.2f ms)\n",
             mt->steps, mt->kept, mt->drafted, (double)mt->kept / mt->steps, 1.0 + (double)mt->kept / mt->steps,
-            mt->t_draft, mt->t_verify, mt->t_redo);
+            mt->t_draft, mt->t_verify, mt->t_redo,
+            1e3 * mt->t_draft / mt->steps, 1e3 * mt->t_verify / mt->steps, 1e3 * mt->t_redo / mt->steps);
+    if (mt->lsteps)
+        fprintf(stderr, "[inkling2] INK2_LOOKUP: %llu steps, %llu of %llu drafts kept (%.2f a step)\n",
+                mt->lsteps, mt->lkept, mt->ldrafted, (double)mt->lkept / mt->lsteps);
 #ifdef COLI_VULKAN
     const Ink2Mc *mc = mt->mc;
     if (mc) fprintf(stderr, "[VK] INK2_MTP: the drafts: layers %.3f s, the head on the host %.3f s, lm_head %.3f s; %llu rollbacks; "
                             "steps with 0/1/2/3/4+ drafts %llu/%llu/%llu/%llu/%llu\n",
                     mc->t_layers, mc->t_cpu, mc->t_lm, mc->rollbacks, mt->ksteps[0], mt->ksteps[1], mt->ksteps[2], mt->ksteps[3],
                     mt->ksteps[4] + mt->ksteps[5] + mt->ksteps[6] + mt->ksteps[7]);
+#endif
+#ifdef COLI_CUDA
+    const Ink2Mcc *mcc = (const Ink2Mcc *)mt->mcc;
+    if (mcc) fprintf(stderr, "[CUDA] INK2_MTP: the drafts: layers %.3f s, the head on the host %.3f s, lm_head %.3f s; %llu rollbacks; "
+                             "steps with 0/1/2/3/4+ drafts %llu/%llu/%llu/%llu/%llu\n",
+                     mcc->t_layers, mcc->t_cpu, mcc->t_lm, mcc->rollbacks, mt->ksteps[0], mt->ksteps[1], mt->ksteps[2], mt->ksteps[3],
+                     mt->ksteps[4] + mt->ksteps[5] + mt->ksteps[6] + mt->ksteps[7]);
+    if (mt->vgraph || mt->vslow)
+        fprintf(stderr, "[CUDA] INK2_MTP: %llu steps through the verify graph (a decode step's bits), %llu the other way%s\n",
+                mt->vgraph, mt->vslow, mcc && mcc->dhead ? "; the drafts' head on the device" : "");
+    if (mt->df) df_report((const DfDrafter *)mt->df);
+#endif
+}
+/* serve: each request's drafting on its own line (the counters start again) */
+static void ink2m_report_reset(Model *m) {
+    Ink2Mtp *mt = m->mtp;
+    if (!mt || !mt->steps) return;
+    ink2m_report(m);
+    mt->steps = mt->drafted = mt->kept = mt->lsteps = mt->ldrafted = mt->lkept = mt->vgraph = mt->vslow = 0;
+    mt->t_draft = mt->t_verify = mt->t_redo = 0.0;
+    memset(mt->ksteps, 0, sizeof mt->ksteps);
+#ifdef COLI_CUDA
+    Ink2Mcc *mcc = (Ink2Mcc *)mt->mcc;
+    if (mcc) { mcc->t_layers = mcc->t_cpu = mcc->t_lm = 0.0; mcc->rollbacks = 0; }
+    DfDrafter *df = (DfDrafter *)mt->df;
+    if (df) { df->blocks = df->ctx_rows = 0; df->ms = df->ctx_ms = 0.0; }
+#endif
+#ifdef COLI_VULKAN
+    Ink2Mc *mc = mt->mc;
+    if (mc) { mc->t_layers = mc->t_cpu = mc->t_lm = 0.0; mc->rollbacks = 0; }
 #endif
 }
 

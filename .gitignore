@@ -95,6 +95,7 @@ c/tests/test_cap_precedence.exe
 
 # oracoli tiny generati (make_glm_oracle.py) e dati benchmark scaricati
 c/glm_tiny/
+c/tests/ink2_tiny_np/
 c/glm_tiny_i2/
 c/glm_tiny_i4/
 c/glm_tiny_mix/

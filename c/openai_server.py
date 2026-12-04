@@ -171,6 +171,12 @@ def _engine_error(fields, message):
         else:
             limit = fields[2] if len(fields) > 2 else "the context"
             used = fields[1] if len(fields) > 1 else "?"
+        if kv.get("limit") == "device_memory" and kv.get("capacity") == "0":
+            # Inkling-2 KV_SLOTS on CUDA: the other slots' requests hold the whole card for now.
+            # Busy, not a context of 0 tokens: a 400 would send the client compacting for nothing.
+            return APIError(429, "The GPU memory for this conversation's KV cache is held by other "
+                                 "requests right now; retry when they finish.", None, "device_busy",
+                            "rate_limit_error", {"Retry-After": "5"})
         error = APIError(400,
                          f"This model's maximum context length is {limit} tokens, however your "
                          f"messages resulted in at least {used} tokens. Please shorten the "
@@ -8000,6 +8006,10 @@ class Engine:
                                                      "recent": collections.deque(maxlen=32),
                                                      "forwards0": self.hits_live_seq}
                         entry.events.put(("accept", {"prompt_tokens": int(fields[2])}))
+                elif kind == "PREFILL" and len(fields) >= 5:
+                    # Engines (e.g. inkling with KV_SLOTS mux) report prefill completion
+                    # (PREFILL <req_id> <new_tokens> <reused_tokens> <ms>) before DATA/DONE.
+                    pass
                 elif kind == "DONE" and len(fields) >= 7:
                     request_id = fields[1]
                     stats = self._stats(fields[2:])
@@ -8626,6 +8636,10 @@ class APIServer(ThreadingHTTPServer):
         self.scheduler = GenerationScheduler(max_queue, queue_timeout, kv_slots)
         self.scheduler.set_concurrency(engine_concurrency(engine, kv_slots))
         self.kv_slots = kv_slots
+        # Scale connection caps with kv_slots so multi-slot bursts from loopback (e.g. 64 concurrent
+        # subagents from 127.0.0.1) are never dropped by the single-slot per-IP cap of 8.
+        self.max_connections = max(self.MAX_CONNECTIONS, kv_slots * 2 + 16) if kv_slots > 1 else self.MAX_CONNECTIONS
+        self.max_connections_per_ip = max(self.MAX_CONNECTIONS_PER_IP, kv_slots + 16) if kv_slots > 1 else self.MAX_CONNECTIONS_PER_IP
         self.cors_origins = tuple(cors_origins)
         # Extra Host header values trusted past the DNS-rebinding guard, for a
         # reverse proxy / MagicDNS in front of the loopback bind (#597). Explicit
@@ -8798,10 +8812,12 @@ class APIServer(ThreadingHTTPServer):
         peer = client_address[0] if client_address else "?"
         with self._conn_lock:
             mine = self._conn_by_ip.get(peer, 0)
-            if self._conn_live >= self.MAX_CONNECTIONS:
-                reason = "server cap %d" % self.MAX_CONNECTIONS
-            elif mine >= self.MAX_CONNECTIONS_PER_IP:
-                reason = "per-address cap %d" % self.MAX_CONNECTIONS_PER_IP
+            max_conn = getattr(self, "max_connections", self.MAX_CONNECTIONS)
+            max_per_ip = getattr(self, "max_connections_per_ip", self.MAX_CONNECTIONS_PER_IP)
+            if self._conn_live >= max_conn:
+                reason = "server cap %d" % max_conn
+            elif mine >= max_per_ip:
+                reason = "per-address cap %d" % max_per_ip
             else:
                 reason = None
                 self._conn_live += 1
@@ -11294,8 +11310,8 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
         raise ValueError("max_queue cannot be negative")
     if queue_timeout <= 0:
         raise ValueError("queue_timeout must be positive")
-    if not 1 <= kv_slots <= 16:
-        raise ValueError("kv_slots must be between 1 and 16")
+    if not 1 <= kv_slots <= 64:
+        raise ValueError("kv_slots must be between 1 and 64")
     pending_family = family
     pending_model_id = model_id
     pending_engine = engine

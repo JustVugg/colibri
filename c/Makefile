@@ -1589,6 +1589,14 @@ cuda-inkc-check: backend_cuda.o cuda_chain.o
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_inkc.cu -o cuda_inkc_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	./cuda_inkc_test$(EXE)
 
+# KV_SLOTS on Inkling-2's CUDA chain over the SERVE protocol, on a tiny snapshot written with numpy:
+# the multiplexed Q8 steps, a step the chain declines, a slot the card cannot grow, an idle slot's
+# K/V given back to another and the gateway's 429 for a full card. Needs a CUDA device, the engine
+# built for it (CUDA=1, or CUDA_DLL=1 with coli_cuda.dll beside it) and numpy.
+cuda-ink2-mux-check: inkling$(EXE)
+	$(PYTHON) tests/ink2_tiny_np.py tests/ink2_tiny_np
+	$(PYTHON) tests/ink2_cuda_mux_harness.py ./inkling$(EXE) tests/ink2_tiny_np
+
 # DFlash2's drafter's convolution on the CUDA chain (cuda_dflash.cuh) against the CPU's arithmetic.
 cuda-dflash-check: backend_cuda.o cuda_chain.o
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_dflash.cu -o cuda_dflash_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
