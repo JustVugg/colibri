@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 int main(int argc, char **argv) {
     if (argc < 5) {
@@ -45,19 +46,32 @@ int main(int argc, char **argv) {
     int n = 0;
     if (fread(&n, 4, 1, f) != 1 || n <= 0) { fprintf(stderr, "bad dump header\n"); return 1; }
     int *ids = malloc((size_t)n * sizeof *ids);
+    float *x = malloc((size_t)D * sizeof *x);
     int8_t *q = malloc((size_t)D);
     float *d = malloc((size_t)(D / 32) * sizeof *d);
     size_t gu_n = (size_t)n * 2 * I;
     float *gu = malloc(gu_n * sizeof *gu);
-    if (!ids || !q || !d || !gu) { fprintf(stderr, "OOM dump buffers\n"); return 1; }
+    if (!ids || !x || !q || !d || !gu) { fprintf(stderr, "OOM dump buffers\n"); return 1; }
     int rc = (fread(ids, 4, (size_t)n, f) == (size_t)n &&
-              fseek(f, 4 * D, SEEK_CUR) == 0 &&          /* input row x[D] */
+              fread(x, 4, (size_t)D, f) == (size_t)D &&
               fread(q, 1, (size_t)D, f) == (size_t)D &&   /* SIGNED int8 codes */
               fread(d, 4, (size_t)(D / 32), f) == (size_t)(D / 32) &&
               fread(gu, 4, gu_n, f) == gu_n) ? 0 : 1;
     fclose(f);
     if (rc) { fprintf(stderr, "short dump\n"); return 1; }
-    if (slot >= n) { fprintf(stderr, "expert_slot %d out of range (n=%d)\n", slot, n); return 1; }
+    if (slot < 0 || slot >= n) { fprintf(stderr, "expert_slot %d out of range (n=%d)\n", slot, n); return 1; }
+    for (int i = 0; i < n; i++) {
+        if (ids[i] < 0) { fprintf(stderr, "negative expert id at slot %d\n", i); return 1; }
+    }
+    for (int i = 0; i < D / 32; i++) {
+        if (!isfinite(d[i])) { fprintf(stderr, "non-finite activation scale at %d\n", i); return 1; }
+    }
+    for (int i = 0; i < D; i++) {
+        if (!isfinite(x[i])) { fprintf(stderr, "non-finite input row value at %d\n", i); return 1; }
+    }
+    for (size_t i = 0; i < gu_n; i++) {
+        if (!isfinite(gu[i])) { fprintf(stderr, "non-finite recorded gate/up value at %zu\n", i); return 1; }
+    }
 
     gguf_ctx g;
     if (gguf_open(&g, gguf_path)) { fprintf(stderr, "GGUF: %s\n", g.err); return 1; }
@@ -67,6 +81,13 @@ int main(int argc, char **argv) {
     if (!t) { fprintf(stderr, "tensor %s not found\n", tensor_name); return 1; }
     if (t->ne[0] != D || t->ne[1] != I || t->ne[2] <= 0 || t->type != GQ_IQ2_XXS) {
         fprintf(stderr, "tensor %s shape/type mismatch\n", tensor_name); return 1;
+    }
+    for (int i = 0; i < n; i++) {
+        if (ids[i] >= t->ne[2]) {
+            fprintf(stderr, "expert id %d at slot %d out of range (experts=%lld)\n",
+                    ids[i], i, (long long)t->ne[2]);
+            return 1;
+        }
     }
     int64_t eb_g = t->nbytes / t->ne[2];
     if (eb_g != (int64_t)(D / 256) * 66 * I) {
@@ -95,6 +116,10 @@ int main(int argc, char **argv) {
     const float *recorded = gu + (size_t)slot * 2 * I;
     float maxd = 0.f; int arg = 0;
     for (int o = 0; o < I; o++) {
+        if (!isfinite(out[o]) || !isfinite(recorded[o])) {
+            fprintf(stderr, "non-finite engine/recorded result at lane %d\n", o);
+            return 1;
+        }
         float e = fabsf(out[o] - recorded[o]);
         if (e > maxd) { maxd = e; arg = o; }
     }
@@ -102,9 +127,16 @@ int main(int argc, char **argv) {
            slot, ids[slot], recorded[4], out[4]);
     printf("max |engine - recorded| over %d gate lanes = %.9g at lane %d\n",
            I, maxd, arg);
+    if (maxd != 0.f) {
+        fprintf(stderr, "exact reproduction failed\n");
+        free(w); free(s); free(l4); free(out);
+        free(ids); free(x); free(q); free(d); free(gu);
+        gguf_close(&g);
+        return 1;
+    }
 
     free(w); free(s); free(l4); free(out);
-    free(ids); free(q); free(d); free(gu);
+    free(ids); free(x); free(q); free(d); free(gu);
     gguf_close(&g);
     return 0;
 }

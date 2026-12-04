@@ -1,10 +1,10 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Resume anchor (2026-12-04; checkout verified at `666109ac`):** branch
-`feature-IQ2_XXS`, HEAD and remote `666109acde1a3a4943eb273c4f2768022f82944c`.
-Tracked state was clean on entry apart from one validated non-arithmetic header
-include fix; pre-existing untracked artifacts remain untouched. E0 is approved
-static evidence. **E1 remains unqualified**; E2 and C31 have not begun. Existing
+**Resume anchor (2026-12-04; checkout verified at `82f67777`):** branch
+`feature-IQ2_XXS`, HEAD and remote
+`82f67777041b8c3b00af461a0b436c81fd880336`. Pre-existing untracked artifacts
+remain untouched. E0 is approved static evidence. **E1 remains unqualified**;
+E2 and C31 have not begun. Existing
 fixed-token evidence locates the earliest observed difference at target layer-0
 IQ2 gate/up output from identical inputs and quantized activations; that does
 not establish a Metal correctness failure or explain the earlier free-generation
@@ -14,17 +14,18 @@ an observation, not a root cause, and operation-level tolerance does not qualify
 model state. No kernel repair or tolerance change is justified. The target
 CLI/serve ownership gate is approved only within its process-owned,
 no-concurrent-destruction contract. The preflight trust boundary is now resolved
-as a fail-closed input validator (not a qualification authority), with the
-specific user approvals required before a target retry recorded in the
-2026-12-04 numerical/state section. An independent double oracle over the
+as a fail-closed input validator (not a qualification authority). The user has
+authorized one bounded diagnostic target instance, but the 2026-12-04
+resource/preflight check stopped execution before model load; see the latest
+continuation below. An independent double oracle over the
 **actual** layer-0 gate weights and exact recorded codes/scales places both CPU
 and Metal within ~2e-7 relative of the true dot, so the first difference is
 benign reduction-order rounding; the material divergence is consistent with
 invocation/backend-selection amplification, not an arithmetic defect. The
-target CLI/serve ownership gate, runtime mux attribution, independent review,
-numeric KV/DeltaNet state bounds, other rejection depths and speculative
-qualification remain open. Preserve the Metal speculation safety gate, frozen
-artifacts and GLM/KV deferrals; do not begin E2 or C31.
+runtime mux attribution, independent review, numeric KV/DeltaNet state bounds,
+other rejection depths and speculative qualification remain open. Preserve the
+Metal speculation safety gate, frozen artifacts and GLM/KV deferrals; do not
+begin E2 or C31.
 
 **Historical E1 lease handover:** E0 is **approved
 static evidence**; E1 is **active but safety-blocked**; E2 has **not begun**.
@@ -2618,16 +2619,18 @@ sanitized and parameterized under `c/tools/`; they are research instruments,
 not new tooling complexity. No model weights, raw dumps, intermediates or
 generated binaries are committed — all external inputs are command-line paths.
 
-- `c/tools/c30e_e1_dump_oracle.py` (SHA-256
-  `378affc2b5ce1e0a53172043a488ad2722106f4542e8ffb15b011c3b3f58fa64`):
+- `c/tools/c30e_e1_dump_oracle.py` (at initial instrument commit SHA-256
+  `378affc2b5ce1e0a53172043a488ad2722106f4542e8ffb15b011c3b3f58fa64`;
+  current corrected version is recorded below):
   parses two preserved C30E op dumps, checks matched IDs/input/codes/scales,
   reports gate/up, activation and down differences, then (with `--gguf`)
   parses only the GGUF header, preads one expert's gate matrix, and recomputes
   each IQ2_XXS dot independently in double from `ggml_grids.h` tables, **signed**
   int8 activation codes, reconstructed `d*(0.5+nibble)*0.25` sub-block scales and
   exact activation scales. Dependencies: Python 3 standard library only.
-- `c/tools/c30e_e1_kernel_check.c` (SHA-256
-  `d9936e90fd816cb2751ca5781048e4f1d2872202f470391b8f3ee8d758321e3c`): uses
+- `c/tools/c30e_e1_kernel_check.c` (at initial instrument commit SHA-256
+  `d9936e90fd816cb2751ca5781048e4f1d2872202f470391b8f3ee8d758321e3c`;
+  current corrected version is recorded below): uses
   the engine's own `gguf_open`/`gguf_read` to locate and pread the same bytes,
   builds `gq_act` from the recorded signed codes/scales, calls `gq_matmul_act`
   and compares to the recorded output. Dependencies: Apple Silicon build of
@@ -2649,9 +2652,15 @@ clang -O2 -Xpreprocessor -fopenmp -I/opt/homebrew/opt/libomp/include \
 ```
 
 Omitting `--gguf` runs only the dump-vs-dump comparison. Provenance of the
-verified run: GGUF SHA-256 `627e2b05…`; grid header `ggml_grids.h` SHA-256
-`e2e05a36…`; dumps `final-cpu-1.ops` `9b7c87cb…` and `final-metal-1.ops`
-`26e51322…`. Expected results, reproduced from those committed tools: matched
+verified run: GGUF SHA-256
+`627e2b05f83088448e27861ec392d56efc2b178783cae5adfa4ad2d988441203`; grid
+header `ggml_grids.h` SHA-256
+`e2e05a3635cfa40054484e8e91e19df104c855fc46e1e407567107d4d9fa18c5`; dump
+`final-cpu-1.ops` SHA-256
+`9b7c87cbe4f2db3ff81aceeee2df800055672be7ce26735e547699b10fdc577c` and
+`final-metal-1.ops` SHA-256
+`26e51322e53f702364caffe7dce237f9b30adf9bcccd71e7c2d01da6540c7995`.
+Expected results, reproduced from those committed tools: matched
 IDs/input/codes/scales; gate/up 3954/8192 lanes differ, first lane 4,
 max `9.536743e-7` (`1.88e-7` normalized); gate tensor dims `[2048,512,256]`,
 type 16, absolute offset `704059168`, `270336` bytes/expert; slot 0 expert 120
@@ -2668,6 +2677,74 @@ kernel check confirms addressing and representation, not GPU behaviour; and no
 numerical acceptance tolerance or model-state equivalence follows from these
 single-operation results. Raw dump intermediates remain private, outside
 version control.
+
+#### Authorized E1 continuation from `82f67777` (2026-12-04; bounded diagnostic authorization, no target run)
+
+The user authorized one isolated target instance subject to resource and
+preflight checks, explicitly as diagnosis rather than E1 certification. Before
+any target launch, the two committed research instruments received only the
+requested fail-closed validation corrections:
+
+- The C kernel checker now rejects negative/out-of-range expert IDs, invalid
+  dump slot indices, non-finite input/scales/recorded values/kernel results,
+  and returns nonzero unless the expected exact CPU reproduction is bit-exact.
+- The Python dump/oracle checker rejects invalid dimensions/slots, negative or
+  GGUF-out-of-range expert IDs, non-finite dump arrays and non-finite oracle
+  outputs. It retains the same signed-int8 decoding, scale reconstruction,
+  weight addressing and double-oracle methodology.
+
+Validation used only the preserved evidence; no model load or inference:
+the Python instrument again reported 3954/8192 gate/up differences, first lane
+4, max `9.53674316e-7`; all-eight-expert oracle distances remained CPU
+`1.09658e-6` and Metal `4.39904e-7`. The corrected C check compiled and
+reproduced `max |engine - recorded| = 0` over 512 gate lanes. Mutated temporary
+copies of the preserved dump were rejected for a negative expert ID, NaN input,
+NaN output and non-exact output; a slot `999` was rejected by the Python tool.
+The original raw evidence was not modified.
+
+The existing documented preflight was run against the previously isolated
+binary `/tmp/qwen36-c30e-05d23ea4` and the evidence directory. Executable shape
+and temporary evidence write/read passed, but the preflight correctly returned
+exit 1 / `ready=false`: no trusted runtime manifest, source/build binding,
+configuration observation, memory/service attestation or state evidence exists.
+This validator is not a substitute for the current host-resource gate.
+
+**Stop: host headroom did not justify a fresh target load.** The existing
+`ollama serve` process remained running and `ollama ps` showed no loaded model;
+no engine was running. The M4 host has 16 GiB physical memory. At the check,
+`memory_pressure -Q` reported 56% system-wide free and `vm_stat` showed 8,842
+free 16-KiB pages (about 138 MiB immediately free); the target GGUF is
+11,819,399,456 bytes (SHA-256
+`627e2b05f83088448e27861ec392d56efc2b178783cae5adfa4ad2d988441203`). The
+resident model footprint plus runtime/KV and existing service cannot be safely
+bounded within that headroom. Loading would require relying on reclaim/swap and
+risk affecting the service/host, contrary to the authorization condition.
+Therefore no target process was started, no service was touched, no existing
+evidence was overwritten, and no backend-switching/state-capture claims are
+added here. This is a resource stop, not a negative numerical result; resume
+the already-authorized bounded run only after a fresh resource check establishes
+safe headroom, still with one model instance and no concurrent service
+interruption.
+
+The run protocol remains: hold prompt and prefix/configuration/state fixed;
+compare ordinary decode to controlled verify with backend selection independently
+controlled at each compatible execution shape, proving actual dispatch and CPU
+result consumption from runtime evidence. Capture first-row residuals, routed
+experts, numeric KV/DeltaNet values, rejection restoration and top-two logit
+margins. Do not infer execution from environment variables, compare unlike
+schedules, alter arithmetic/contracts, or weaken the speculation safety gate.
+Independent reproduction/review follows capture; E1 remains unqualified.
+
+Corrected instrument provenance (SHA-256):
+`c/tools/c30e_e1_dump_oracle.py`
+`569b70fb6986d1ff84c6b0f9368176e96a48d866fa05808b80a549f62ca9dd73`;
+`c/tools/c30e_e1_kernel_check.c`
+`4171cfed27aaa51a0197b66253d279bca2fed5174a9c439630f3e0afd754d313`.
+Frozen binaries remained unchanged:
+`c/qwen36` `be461e0dd59d530870e62095a35e6560e9aa71b982adc9a6e05bacd024792b91`;
+`c/qwen36.c30d`
+`f98b16a1c8cf10e67991c728f4cfab4e4942cf63947f53f00dabb129e8903c26`.
+No E2 or C31 work began.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

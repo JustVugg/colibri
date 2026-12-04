@@ -159,6 +159,11 @@ def parse_dump(path, hidden, inter):
     if off != len(b):
         raise SystemExit("%s: parsed %d of %d bytes (hidden=%d inter=%d)"
                          % (path, off, len(b), hidden, inter))
+    if n <= 0 or any(eid < 0 for eid in ids):
+        raise SystemExit("%s: invalid expert count or negative expert id" % path)
+    for name, values in (("x", x), ("d", d), ("gate/up", gu), ("activation", h), ("down", y)):
+        if not all(math.isfinite(v) for v in values):
+            raise SystemExit("%s: non-finite %s value" % (path, name))
     return dict(n=n, ids=ids, x=x, q=q, d=d, gu=gu, h=h, y=y)
 
 
@@ -242,11 +247,15 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     hidden, inter = args.hidden, args.inter
+    if hidden <= 0 or hidden % 256 or inter <= 0 or args.expert_slot < 0:
+        raise SystemExit("hidden/inter/expert-slot arguments are out of range")
     cpu = parse_dump(args.cpu, hidden, inter)
     met = parse_dump(args.metal, hidden, inter)
     n = cpu["n"]
     if n != met["n"]:
         raise SystemExit("dumps have different expert counts")
+    if args.expert_slot >= n:
+        raise SystemExit("expert slot %d out of range (n=%d)" % (args.expert_slot, n))
     for key in ("ids", "x", "q", "d"):
         if cpu[key] != met[key]:
             raise SystemExit("dumps differ in %s (not a matched-input comparison)" % key)
@@ -269,6 +278,8 @@ def main(argv=None):
     try:
         abs_off, dims, ty = gh.absolute_offset(args.tensor)
         nexp = dims[2]
+        if any(eid >= nexp for eid in cpu["ids"]):
+            raise SystemExit("dump contains expert id outside GGUF tensor expert range")
         eb_g_from_header = gh_header_nbytes(gh, args.tensor) // nexp
         eb_g = (hidden // 256) * 66 * inter
         if eb_g_from_header != eb_g:
@@ -284,6 +295,8 @@ def main(argv=None):
             oracle = oracle_row(w, cpu["q"], cpu["d"], hidden, inter, grid, signs)
             c = cpu["gu"][k * 2 * inter:k * 2 * inter + inter]
             m = met["gu"][k * 2 * inter:k * 2 * inter + inter]
+            if not all(math.isfinite(v) for v in oracle):
+                raise SystemExit("non-finite oracle result for expert slot %d" % k)
             peak = max(abs(v) for v in oracle) or 1.0
             mc = max(abs(oracle[i] - c[i]) for i in range(inter))
             mm = max(abs(oracle[i] - m[i]) for i in range(inter))
