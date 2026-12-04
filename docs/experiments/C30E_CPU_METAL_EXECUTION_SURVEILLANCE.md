@@ -1,10 +1,12 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Current E1 handoff (2026-12-04):** [routing reconciliation, bounded capture
-controls and memory surveillance](#e1-review-handoff-routing-capture-and-memory).
-Terra independently verified the 28 preserved four-arm artifact hashes and
-reproduced the principal findings. The first-prefill capture is prepared for
-review; no new target run was authorized or performed. **E1 remains unqualified.**
+**Current E1 handoff (2026-12-04):** The [authorized two-arm prefill
+diagnostic](#authorized-two-arm-first-prefill-diagnostic--completed) completed
+without a resource stop. Matched first-row gate/up inputs diverged at gate/up
+output; neither backend had outliers against the diagnostic rounding envelope.
+The Metal pressure warning occurred during prefill; registration's physical
+effect was below the time resolution of the samples. Stop for independent
+review. **E1 remains unqualified.**
 
 **Historical resume anchor (2026-12-04; checkout verified at `82f67777`):** branch
 `feature-IQ2_XXS`, HEAD and remote
@@ -3516,7 +3518,7 @@ four gathered rows, wrong position/layer/shape/phase, repeated and pre-existing
 capture rejection without overwrite, truncation, an injected gate-output
 outlier, missing baseline/runtime safety readings and owned-child cleanup.
 
-**Prepared next run — requires separate authorization.** The isolated build
+**Prepared procedure (historical; requires separate authorization to reuse).** The isolated build
 is `first-divergence/gated-first-prefill-20261204-v1/qwen36-trace`, SHA-256
 `fd11391ea0411779cef14712cf4e58041021edd58936bbb470e6ce37f4169808`.
 The build directory records source and artifact hashes. The check-only run
@@ -3551,9 +3553,176 @@ python3 c/tools/c30e_e1_dump_oracle.py --prefill \
   --gguf "$VERIFIED_GGUF" > "$NEW_PRIVATE_ORACLE_REPORT"
 ```
 
-Stop here for independent review. No new target model load or run was
-performed. Production arithmetic, routing, paging, tolerances and speculation
-safety are unchanged; **E1 remains unqualified.**
+At the preparation checkpoint `0cb0eab1`, no new target run had taken place.
+The subsequent authorization and its sole execution are recorded below.
+
+#### Authorized two-arm first-prefill diagnostic — completed
+
+Independent review accepted the source preparation for this bounded
+diagnostic. One authorization covered exactly `cpu-ordinary,metal-ordinary`,
+in that order and in a clean environment, with `--batch 1
+--first-prefill-capture --memory-interval 0.5 --fast-loading-memory --timeout 120`.
+Both exited 0, with no retry, stop, decode forward or verification forward.
+The checks verified exclusive consumed backend per arm, complete capture and
+memory phase coverage, and successful cleanup. Ollama stayed unloaded.
+
+**Provenance and admission.** The preparation manifest verifies the compiled
+sources and objects, compiler identity, the gated binary, target GGUF and
+snapshot resolution, frozen prefix and both frozen production binaries.
+The final Python sampler matches the reviewed `0cb0eab1` checkout and the
+`observer-overhead-20261204-v2` manifest; the earlier C build manifest
+predates that sampler-only finalization. The 11,819,399,456-byte GGUF
+rehashed to `627e2b05f83088448e27861ec392d56efc2b178783cae5adfa4ad2d988441203`
+with caching disabled on the verifier's read descriptor; both engine logs
+name that file. Fresh independent checks found no experimental process or
+listener. Check-only admitted at free 79%, swap 1,269.12 MiB. Immediately
+before execution, independent and harness checks both read free 78%,
+swap 1,269.12 MiB. The monitor reapplied admission before each launch.
+An independent post-run check found free 74%, unchanged swap, no
+experimental process or listener, and unchanged frozen/run artifact hashes.
+
+| Arm | Live target | Prefill marker interval | Consumed IQ2 output-row dots (GPU / CPU) | Registration |
+|---|---:|---:|---:|---|
+| CPU ordinary | 5.239 s | 1.729 s | 0 / 2,555,904 | Disabled |
+| Metal ordinary | 8.413 s | 5.443 s | 2,555,904 / 0 | 78 intervals, 5,399,347,200 bytes, zero failures |
+
+Both reports have zero invalid operations, discarded completed GPU rows and
+pending CPU operations. The fresh run directory and capture files were created
+exclusively; each capture is 266,808 bytes and has a valid completion footer.
+All 14 raw artifact hashes were rechecked in the offline analysis.
+
+**First differing boundary.** Both files identify position 0, layer 0, row
+0, outer `S=8`. Ordered expert IDs are
+`112, 238, 120, 254, 200, 56, 148, 153`, with bit-identical weights.
+The post-sublayer residual, normalized router input, logits, probabilities,
+all gathered float gate/up inputs, signed activation codes and scales match
+bit for bit. Every expert batch contains row 0; expert 148 also contains
+row 3 on both paths. The batch sizes and row order therefore match, including
+the actual two-row expert invocation. CPU consumed CPU results for all eight
+experts; Metal consumed Metal results for all eight. The earliest observed
+split is at **IQ2 gate/up output**: both matrices differ, and the capture
+does not order the two computations within that boundary.
+
+Absolute differences are maxima over the selected first row; normalized
+differences divide by the peak absolute CPU value of each stage:
+
+| Stage | Lanes changed | Max absolute | Normalized |
+|---|---:|---:|---:|
+| Gate | 1,861 / 4,096 | `1.43051e-6` | `2.95273e-7` |
+| Up | 1,932 / 4,096 | `4.76837e-7` | `1.19886e-7` |
+| Activation | 2,082 / 4,096 | `9.53674e-7` | `3.67391e-7` |
+| Down | 14,160 / 16,384 | `7.45058e-8` | `3.26990e-7` |
+| Weighted routed sum | 1,665 / 2,048 | `1.11759e-8` | `1.48511e-7` |
+| Full MoE branch | 1,587 / 2,048 | `1.11759e-8` | `1.12591e-7` |
+| Final residual | 1,326 / 2,048 | `1.49012e-8` | `3.32956e-8` |
+
+The independent integer/double-precision oracle evaluated all nine gathered
+rows per matrix per backend, 4,608 lanes per matrix. Below, normalized error
+uses the peak absolute oracle reference across those rows:
+
+| Backend / matrix | Max absolute to oracle | Normalized | Indicative FP32 rounding-envelope outliers |
+|---|---:|---:|---:|
+| CPU gate | `1.23756e-6` | `2.55445e-7` | 0 / 4,608 |
+| Metal gate | `4.60334e-7` | `9.50178e-8` | 0 / 4,608 |
+| CPU up | `3.09175e-7` | `7.77322e-8` | 0 / 4,608 |
+| Metal up | `1.96619e-7` | `4.94336e-8` | 0 / 4,608 |
+
+The pooled worst absolute errors also occur in the selected first row. The
+weighted sums differ from their own double references by at most
+`1.07127e-8` CPU and `6.81244e-9` Metal (normalized `1.42356e-7` and
+`9.05276e-8`). Each final residual exactly matches its own independently
+rounded addition. The gate/up result is consistent with implementation
+rounding/reduction order on matched data and shape; this comparison does
+not isolate every rounding operation or independently test IQ3 down.
+The oracle envelope is diagnostic. No arithmetic defect was established,
+and the split is not classified as benign: in the same row the layer-frame
+maximum reaches `0.423498`, layer 39 post-MoE reaches `0.399168`, and the
+first expert membership change remains layer 37. The one scored token has
+the same top ID (16) but different logits and NLL (`1.672729` CPU,
+`1.747465` Metal). These are observed downstream differences without
+a causal intervention or a model-level acceptance criterion.
+
+**Continuous memory timeline.** Phase assignment below uses engine
+`CLOCK_MONOTONIC` timestamps, not receipt times: registration markers
+were read up to 215 ms later. Host and process metrics are periodic
+samples; phase endpoints can fall between them. Rates use the first
+and last samples entirely within each phase. Compressor changes describe
+net system-wide occupancy, and page-in/out counters are host-wide;
+neither indicates which process or allocation caused a change.
+
+| Arm / phase | Free, first → last | Target RSS MiB, first → last | Footprint MiB, first → last | Compressor MiB, first → last | Page-ins/s / page-outs in sampled span |
+|---|---:|---:|---:|---:|---:|
+| CPU loading | 78 → 68% | 583 → 1,659 | 580 → 2,617 | 1,122 → 2,690 | 25,585 / 13 |
+| CPU prefill | 67 → 66% | 1,875 → 3,467 | 2,766 → 2,773 | 2,795 → 2,974 | 58,828 / 17 |
+| Metal loading | 72 → 70% | 721 → 2,711 | 718 → 2,704 | 2,157 → 2,293 | 2,965 / 0 |
+| Metal prefill | 68 → 38% | 2,801 → 519 | 2,810 → 2,815 | 2,421 → 6,355 | 54,537 / 100 |
+
+- **Registration:** Metal allocator accounting jumped from 475,136 to
+  5,399,822,336 bytes in 0.937 ms, exactly the registered byte count
+  added to the starting allocation. The closest physical samples straddle
+  a 255 ms window, including the end of loading and the first 203 ms of
+  prefill: RSS grew 90 MiB and footprint 106 MiB in that wider window,
+  while host free fell 70% → 68%. The no-registration CPU arm also grew
+  across its corresponding window (216 MiB RSS and 149 MiB footprint).
+  There was no sample inside the registration interval, so these values
+  do not isolate its physical effect. The allocator jump is not a
+  5.03 GiB physical-residency measurement.
+- **Prefill and paging:** Metal's largest free-memory decline and the
+  change from pressure level 1 to 2 occurred in prefill, which consumed
+  GPU expert work. The first level-2 sample was 3.494 s after prefill
+  began. Free reached a sampled low of 37%; compressor occupancy peaked
+  at about 6,398 MiB while footprint stayed near 2,815 MiB and
+  RSS fell. Metal allocation increased only another 311,296 bytes by
+  the prefill-complete boundary. CPU already saw substantial compression
+  growth while loading, and its prefill stayed at pressure level 1.
+  Page-in rates rose during prefill for both; the entire measured
+  baseline-to-recovery deltas were 197,374 page-ins / 30 page-outs on
+  CPU and 307,392 / 100 on Metal. Swap stayed at 1,269.125 MiB at
+  every tick. These are temporal associations with the phase, not
+  per-expert attribution or a controlled CPU/Metal memory comparison:
+  the arms ran sequentially from different compressor baselines and
+  file-cache warmth was not controlled.
+- **Recovery and peaks:** Sampled target RSS/footprint peaks were
+  3,467/2,773 MiB CPU and 2,801/2,815 MiB Metal. These are sampled peaks,
+  and the highest observed Metal allocation (5,400,133,632 bytes) is a
+  boundary counter. Both targets exited without owned children or
+  signals; all three recovery samples per arm have no target process.
+  By the final recovery sample free rose to 72% CPU and 63% Metal;
+  compressor occupancy fell to 2,161 and 3,474 MiB respectively, still
+  above the respective 1,005 and 2,160 MiB arm baselines. Metal returned
+  to pressure level 1. The short recovery window shows partial host
+  recovery, not a return to baseline.
+- **Observer cost:** Live-arm observer CPU was 8.325 ms / 5.239 s
+  (0.159% of one core) for CPU and 15.692 ms / 8.413 s (0.187%) for
+  Metal. Largest same-phase gaps were 255/255 ms (CPU loading/prefill)
+  and 255/261 ms (Metal); largest scheduled start-to-start gap across
+  the whole observation, including the 500 ms recovery interval, was
+  505 ms in each arm. Sample collection maxima were 0.773 and 3.844 ms,
+  with zero full-period deadline misses. Neither short registration
+  interval nor CPU teardown had an interior periodic sample.
+
+**Reproduction and evidence.** The private run is
+`probe-20261204/comparison/first-prefill-authorized-20261204-v1/`
+under the existing evidence root. Its fresh `-check/` and `-preparation/`
+siblings hold check-only, resource snapshots and source/model provenance.
+`comparison-result.json` SHA-256 is
+`30502d41d92d679b0f8b973a59ab62025f39edab0041589e41443a329b6305d8`.
+`analysis/oracle.txt` SHA-256 is
+`bd8a6dbb17e60d37789cfdecac6e59fbc99a91f46727b8d0075154fb57ae5657`.
+The structured offline report `analysis/prefill-review.json` reproduced
+byte-for-byte, SHA-256
+`7d5782fbee25ecbdd4455682e803dcc193bdc2df0320cc1c3294ad5dd66a942b`:
+
+```sh
+python3 c/tools/c30e_e1_prefill_analysis.py --run-dir "$RUN" \
+  --provenance "$RUN-preparation/provenance.json" --out "$NEW_PRIVATE_JSON"
+```
+
+This command verifies trace hashes, reads the verified GGUF through the
+bounded header window and selected experts' gate/up ranges, and never starts an engine.
+No production code or safety contract changed in this execution checkpoint.
+The authorization is spent. Stop for independent review; **E1 remains
+unqualified.**
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
