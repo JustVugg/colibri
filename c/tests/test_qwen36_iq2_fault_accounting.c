@@ -65,7 +65,10 @@ int main(void) {
     assert(g_q36_e1_iq2_gpu_rows[E1_PHASE_DECODE]==0 &&
            g_q36_e1_iq2_cpu_rows[E1_PHASE_DECODE]==2*O &&
            g_q36_e1_iq2_discarded_gpu_rows[E1_PHASE_DECODE]==O);
-    printf("second GEMV refusal: CPU-completed=%llu discarded-GPU=%llu outputs-identical=yes\\n",
+    assert(g_q36_iq2_eligible_matrices==2 &&
+           g_q36_iq2_fallback_complete_matrices==2 &&
+           g_q36_iq2_gpu_return_matrices==0);
+    printf("second GEMV refusal: CPU-completed=%llu discarded-GPU=%llu outputs-identical=yes\n",
            g_q36_e1_iq2_cpu_rows[E1_PHASE_DECODE],
            g_q36_e1_iq2_discarded_gpu_rows[E1_PHASE_DECODE]);
     gq_act_free(&act);
@@ -99,7 +102,19 @@ int main(void) {
     assert(g_q36_e1_iq2_gpu_rows[E1_PHASE_DECODE]==0 &&
            g_q36_e1_iq2_cpu_rows[E1_PHASE_DECODE]==2*BATCH*O &&
            g_q36_e1_iq2_discarded_gpu_rows[E1_PHASE_DECODE]==2*BATCH*O-2*O);
-    printf("later chunk refusal: CPU-completed=%llu discarded-GPU=%llu outputs-identical=yes\\n",
+    assert(g_q36_iq2_eligible_matrices==4 &&
+           g_q36_iq2_fallback_complete_matrices==4 &&
+           g_q36_iq2_gpu_return_matrices==0);
+    assert(q36_iq2_xxs_metal_try2_act(out,weights_a,GQ_IQ2_XXS,
+                                      out+O,weights_b,GQ_IQ2_XXS,&(gq_act){
+                                          .S=1,.I=I,.q=batched.q,.d=batched.d},O));
+    assert(!memcmp(out,reference,sizeof out));
+    assert(g_q36_iq2_eligible_matrices==6 &&
+           g_q36_iq2_gpu_return_matrices==2 &&
+           g_q36_iq2_fallback_complete_matrices==4 &&
+           g_q36_iq2_gu_consumed_matrices==0);
+    q36_e1_iq2_report();
+    printf("later chunk refusal: CPU-completed=%llu discarded-GPU=%llu outputs-identical=yes\n",
            g_q36_e1_iq2_cpu_rows[E1_PHASE_DECODE],
            g_q36_e1_iq2_discarded_gpu_rows[E1_PHASE_DECODE]);
     gq_act_free(&batched);

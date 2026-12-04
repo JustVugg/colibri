@@ -2299,6 +2299,10 @@ blocked; frozen artifacts and service remain unchanged.
 
 #### Independent E1 continuation from `11e74a5c` (2026-12-03; diagnostics, not qualification)
 
+The repeated earlier same-input/oracle, fallback, OOM and mux-phase narrative
+was consolidated into this continuation; the full pre-consolidation text remains
+in checkpoint `8033ab74`. No experiment or original limitation is superseded.
+
 **Remote and preservation.** Verified `feature-IQ2_XXS` at `11e74a5c`; fetched
 `fork/feature-IQ2_XXS`, confirmed it was an ancestor, pushed by fast-forward,
 then fetched again and verified local and remote refs identical (`0/0` ahead /
@@ -2308,105 +2312,6 @@ behind). No merge, force-push, or destructive reconciliation occurred. Frozen
 `f98b16a1c8cf10e67991c728f4cfab4e4942cf63947f53f00dabb129e8903c26`.
 Untracked artifacts were not staged. No target model or serving workload was
 started.
-
-**Independent same-input IQ2 instrument.** Added the isolated diagnostic source
-`c/tests/test_c30e_iq2_same_input_oracle.c`; it compiles against current CPU
-quantization helpers and backend source but its dot reconstruction is scalar and
-independent of CPU/Metal accumulation. Input float rows are quantized with a
-separately written scalar max/round/clamp loop; its codes and scales are asserted
-byte-identical to `gq_act_set`. The oracle unpacks each 66-byte/256-element
-IQ2_XXS block, reads four byte indices and four seven-bit sign IDs per
-32-element sub-block, applies the shared table entries and exact quantized
-activation codes, and accumulates an integer dot before applying the scale.
-A second oracle computes individual terms in long double. An earlier oracle
-revision incorrectly derived the nibble scale; its rational totals were
-rejected and corrected to `d * (0.5 + nibble) * 0.25`. The corrected grouped
-integer and elementwise long-double calculations agree in the fixture. Both
-weight-byte and activation-code mutation controls change the oracle result.
-
-The current bounded fixture uses `I=2048`, `O=512`, two activation rows,
-registered weights, and calls the same Metal GEMV and batched GEMM APIs. For
-this deterministic synthetic workload, CPU row zero is bit-identical when
-computed as `S=1` or in `S=2`, and Metal row zero is bit-identical between its
-single-row and batched kernels. Maximum observed normalized distances against
-the float-scale double oracle are approximately `2.55e-7` for CPU and
-`8.36e-8` for Metal; these are descriptive synthetic measurements, not accepted
-model tolerances, not evidence the oracle is correct for the target weights,
-and not a replacement for the established CPU reference. The oracle shares
-canonical grid/sign lookup tables, so it does not independently certify those
-tables' provenance. Source SHA-256
-`07924d4c9cfe360292fe204523f7414859d4bc8754d30a8f1e04f0e824d8a1a1`; the
-final isolated binary and object hashes were captured at run time in the local
-shell output, but their temporary build directory is removed and those hashes
-are not a durable signed evidence bundle. Independent review is pending.
-
-**Single-row/multi-row causality boundary.** The isolated fixture compares both
-CPU S=1 versus CPU S=2 and Metal S=1 versus Metal S=2 on the exact same weight
-bytes, activation rows, codes, scales, and output rows. Both pairs were bitwise
-equal in this fixture. This falsifies a broad claim that merely using the D2
-batched Metal kernel necessarily changes row arithmetic. It does not explain
-the model-level verify divergence: target decode and verify route different
-numbers/sets of experts, and the default `S>1` engine path declines D2 and uses
-CPU gate/up arithmetic, while ordinary S=1 decode can use Metal. D3 grouping
-of multiple expert matrices is a separate path. The target’s prior fixed-prefix
-state difference remains real, but its cause is not established by this
-synthetic control. No production arithmetic, model kernel, numerical contract,
-tolerance, or speculation safety gate was changed.
-
-**Fault and CPU fallback completion.** Added a one-shot test hook for the Nth
-subsequent multi-GEMV call, failing after registered-weight resolution and
-before command submission. The bounded engine-call fixture exercises two
-separate cases: (a) the second of two S=1 gate/up GEMVs refuses before submit;
-(b) with `S=65`, the first 64-row multi-dispatch completes and the next chunk
-refuses before submit. In both cases the production wrapper falls back to
-recompute the whole operation; outputs match the CPU oracle byte-for-byte.
-The E1 ledger records CPU completion only after recomputation, and records
-previously completed GPU units as discarded. For the second-GEMV case the
-fixture reported `CPU=2`, `DISCARDED_GPU=1`; for the later-chunk case it
-reported `CPU=130`, `DISCARDED_GPU=128`. These are output-row-dot-product units
-for the synthetic `O=1`, two-matrix fixture, not target-model performance data.
-The failure hook is pre-submit; actual command-buffer/device faults remain
-untested. The injected failure/accounting fixture source is
-`c/tests/test_qwen36_iq2_fault_accounting.c`; it is an isolated manual build,
-not an authenticated qualification runner.
-
-**CPU failure-path challenge.** A controlled allocator failure showed
-`gq_matmul_f32` returned success while its per-thread row scratch allocation
-failed and left sentinel output untouched. This could permit a caller to invoke
-`q36_e1_iq2_cpu_done()` after no output was produced. A status-only correction
-now returns failure if any worker cannot allocate its row scratch; successful
-arithmetic is unchanged. The generic integer row path's `gq_tbuf` failure was
-also a silent no-op through a void API, so it now aborts visibly instead of
-returning to code that could claim completion. `c/tests/test_c30e_iq2_cpu_oom.c`
-checks normal integer output, float fallback failure status/sentinel
-preservation, and fail-loud generic row failure in a child process. The
-integer-row fault is forced through the generic path on this host because the
-normal AArch64 IQ2 path uses a fused NEON kernel without `gq_tbuf`; the fault
-fixture therefore does not claim NEON allocation coverage. CPU arithmetic and
-acceptance contracts were not altered. This is a foundational safety correction,
-not independent E1 certification.
-
-**Mux phase, ownership scope, and evidence authority.** Extended
-`test_qwen36_phase2_stats.c` to call the actual `q36_step_rows` entry using a
-zero-layer synthetic model; it verifies the E1 phase changes from prefill to
-decode and checks finite logits plus row/prefix bookkeeping. The fixture passes.
-This is direct function-entry coverage, not a live `serve_mux` session or full
-runtime phase ledger. Source inspection shows `serve_mux` invokes this entry
-serially on the main request loop; model layer forwarding is serial at the
-outer layer loop, although inner kernels use OpenMP. The suspected concurrent
-pending-fallback collision is not demonstrated for this caller path; it remains
-an open question for other entry paths rather than an established defect.
-
-Authorization to run isolated diagnostics and make reviewed minimal fixes is
-not evidence certification. No independent reviewer or trusted signing
-authority authenticated this continuation. The preflight still accepts
-author-supplied `passed` claims and is not ready. Preserve the Metal speculation
-gate and frozen artifacts. E1 remains unqualified; the ordinary CPU/Metal
-model-state discrepancy and root cause remain open. Next use a trusted,
-independently reviewed oracle against exact target layer-0 weights/codes and
-numeric state captures at fixed prefixes, and qualify command-buffer fault
-surfaces only if a controllable pre-submit versus terminal-fault harness can be
-built without target-model loading. Do not begin E2 or C31.
 
 #### Independent E1 continuation from `11e74a5c` (2026-12-03; diagnostics, not qualification)
 
@@ -2515,6 +2420,52 @@ unqualified; ordinary CPU/Metal state divergence, numeric state bounds,
 post-submit fault behavior, independent review, authenticated provenance, and
 broader target applicability remain open. Preserve the safety gate and frozen
 artifacts; do not start E2 or C31.
+
+#### E1 fresh-engineer diagnostic and allocation follow-up (2026-12-04)
+
+At remote checkpoint `8033ab74`, the uncommitted diagnostic edit had unused
+decode flags, literal `\n` output, incomplete consumption accounting and a
+duplicated evidence section. Replaced its per-call logs with an opt-in
+`Q36_IQ2_VERBOSE` summary. Requested and backend-initialized are distinct;
+eligible/ineligible count attempted matrices; a successful synchronous API
+return establishes dispatch, completion and host result, but not downstream
+consumption. Failed calls cannot establish whether submission occurred.
+Previously completed rows discarded on whole-operation CPU recomputation are
+reported separately in output-row-dot-product units. CPU fallback is counted
+only after the recomputation returns; gate/up consumption is marked after
+the activation actually reads its outputs. The latter is a code-path marker,
+not yet an independently exercised target-model fixture. The grouped S>1
+path **can dispatch Metal** with registration and batch opt-in; it is not
+universally CPU-only. The legacy C30d counters and speculation safety gate
+remain untouched.
+
+The prior allocator correction remains: float-reference scratch failure returns
+nonzero after the parallel region and the void generic row API emits an
+unconditional fatal diagnostic and aborts if its thread-local scratch is
+unavailable. Neither path claims incomplete CPU output as success; successful
+arithmetic was not modified. The grouped expert path now also checks the
+status of its generic CPU gate/up and down matrices and exits rather than
+consuming incomplete output; the integer-act void path remains fail-loud.
+Normal and `COLI_METAL` engine builds linked into
+isolated `.c30e-build/qwen36.e1-normal` and `qwen36.e1-metal` before fixture
+runs; the Metal backend and qpack objects were compiled separately in that
+directory. The only backend compiler warnings were SDK deprecations.
+
+Isolated `test_c30e_iq2_cpu_oom` passed normal output, float fallback
+failure/sentinel preservation and the expected child SIGABRT for generic row
+scratch. `test_qwen36_phase2_stats` passed. The test-hook backend and
+`test_qwen36_iq2_fault_accounting` passed twice (`OMP_NUM_THREADS=1`):
+verbose off/on produced identical fixture stdout; off emitted no verbose
+summary; on reported six eligible matrices, two successfully returned GPU
+matrices, four completed CPU fallback matrices and 128 discarded GPU row dots
+(the fixture resets its phase ledger between the two fault scenarios). The
+separate E1 ledger reported `decode=GPU:2/CPU:130/DISCARDED_GPU:128`,
+`invalid=0`. The same fixture checks successful Metal paired output against
+the CPU reference byte-for-byte after both injected pre-submit failures.
+These are synthetic tests; post-submit faults, target-state parity, real
+gate/up consumption and independent qualification remain open. Frozen
+`c/qwen36` and `c/qwen36.c30d` hashes remain `be461e0d…` and `f98b16a1…`.
+No target model was loaded, and E1 remains unqualified.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

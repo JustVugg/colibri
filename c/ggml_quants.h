@@ -618,7 +618,11 @@ static int gq_matmul_f32(float *y, const float *x, const uint8_t *W, int t, int 
         }
         free(row);
     }
-    return allocation_failed ? -1 : 0;
+    if (allocation_failed) {
+        fprintf(stderr, "ggml CPU float reference: OOM allocating per-thread row scratch (%d floats); refusing incomplete matrix output\n", I);
+        return -1;
+    }
+    return 0;
 }
 
 
@@ -2108,7 +2112,11 @@ static inline void gq_row_all(float *y, int ystride, const gq_act *a, const uint
 #endif
     /* This void row API cannot report an unwritten output to its caller. Fail
      * visibly rather than allowing CPU fallback accounting to claim completion. */
-    if (!gq_tbuf(I)) abort();
+    if (!gq_tbuf(I)) {
+        fprintf(stderr, "ggml CPU integer row: OOM allocating %d-element thread-local scratch for type %s; aborting incomplete output\n",
+                I, gq_type_name(t));
+        abort();
+    }
     gq_unpack_row(t, row, I, gq_tw8, gq_tsw, gq_tmw);
     const int hm = gq_has_min(t);
     for (int s = 0; s < a->S; s++)

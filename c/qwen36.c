@@ -77,6 +77,15 @@ static unsigned long long g_q36_e1_iq2_cpu_rows[Q36_PERF_PHASES];
 static unsigned long long g_q36_e1_iq2_invalid;
 static unsigned long long g_q36_e1_iq2_operations;
 static unsigned long long g_q36_e1_iq2_discarded_gpu_rows[Q36_PERF_PHASES];
+/* Low-frequency matrix-operation counts for opt-in verbose diagnostics. */
+static unsigned long long g_q36_iq2_eligible_matrices;
+static unsigned long long g_q36_iq2_ineligible_matrices;
+static unsigned long long g_q36_iq2_gpu_return_matrices;
+static unsigned long long g_q36_iq2_fallback_complete_matrices;
+static unsigned long long g_q36_iq2_gu_consumed_matrices;
+#ifdef COLI_METAL
+static int g_iq2_metal_ready;
+#endif
 /* E1 phase is independent of the optional C30d performance recorder. */
 static e1_phase g_q36_e1_phase = E1_PHASE_PREFILL;
 typedef struct {
@@ -119,6 +128,11 @@ static void q36_e1_iq2_record_matrices(uint64_t matrices, uint64_t S,
                                        e1_reason reason, int gpu_success,
                                        e1_reason gpu_reason,
                                        uint64_t gpu_completed_rows) {
+    if (!g_q36_e1_cpu_confirmed) {
+        unsigned long long *counter = eligible
+            ? &g_q36_iq2_eligible_matrices : &g_q36_iq2_ineligible_matrices;
+        __sync_fetch_and_add(counter, (unsigned long long)matrices);
+    }
     if (!gpu_success && !g_q36_e1_cpu_confirmed) {
         Q36E1PendingCPU *p = &g_q36_e1_pending_cpu;
         if (p->valid) {
@@ -177,7 +191,12 @@ static void q36_e1_iq2_record_matrices(uint64_t matrices, uint64_t S,
     int phase = (int)a.phase;
     if (a.state == E1_DONE_GPU) {
         __sync_fetch_and_add(&g_q36_e1_iq2_gpu_rows[phase], units);
+        __sync_fetch_and_add(&g_q36_iq2_gpu_return_matrices,
+                             (unsigned long long)matrices);
     } else {
+        if (eligible)
+            __sync_fetch_and_add(&g_q36_iq2_fallback_complete_matrices,
+                                 (unsigned long long)matrices);
         __sync_fetch_and_add(&g_q36_e1_iq2_cpu_rows[phase], units);
         if (a.gpu_completed_rows)
             __sync_fetch_and_add(&g_q36_e1_iq2_discarded_gpu_rows[phase],
@@ -214,9 +233,41 @@ static void q36_e1_iq2_record(uint64_t S, uint64_t O, int eligible,
                                e1_reason gpu_reason) {
     q36_e1_iq2_record_matrices(1, S, O, eligible, reason, gpu_success, gpu_reason, 0);
 }
+static void q36_iq2_verbose_report(void) {
+    const char *requested = getenv("COLI_METAL_IQ2_XXS");
+#ifdef COLI_METAL
+    unsigned long long discarded = 0;
+    for (int i=E1_PHASE_PREFILL;i<=E1_PHASE_VERIFY;i++)
+        discarded += __sync_fetch_and_add(&g_q36_e1_iq2_discarded_gpu_rows[i],0ULL);
+    fprintf(stderr,
+            "[qwen36 iq2] requested=%d backend_initialized=%d registration_state=%d "
+            "eligible_matrices=%llu ineligible_matrices=%llu "
+            "confirmed_dispatched_completed_host_matrices=%llu "
+            "discarded_completed_gpu_row_dots=%llu eligible_cpu_fallback_completed_matrices=%llu "
+            "gu_matrices_consumed=%llu "
+            "pending_cpu=%d failed_attempt_submission=unknown\n",
+            requested && *requested && *requested!='0', g_iq2_metal_ready,
+            g_iq2_zc_state,
+            (unsigned long long)__sync_fetch_and_add(&g_q36_iq2_eligible_matrices,0ULL),
+            (unsigned long long)__sync_fetch_and_add(&g_q36_iq2_ineligible_matrices,0ULL),
+            (unsigned long long)__sync_fetch_and_add(&g_q36_iq2_gpu_return_matrices,0ULL),
+            discarded,
+            (unsigned long long)__sync_fetch_and_add(&g_q36_iq2_fallback_complete_matrices,0ULL),
+            (unsigned long long)__sync_fetch_and_add(&g_q36_iq2_gu_consumed_matrices,0ULL),
+            g_q36_e1_pending_cpu.valid);
+#else
+    fprintf(stderr,"[qwen36 iq2] requested=%d backend=unavailable in this build\n",
+            requested && *requested && *requested!='0');
+#endif
+}
 static void q36_e1_iq2_report(void) {
     const char *e = getenv("Q36_E1_ACCOUNTING");
-    if (!e || !*e || *e=='0') return;
+    const char *verbose = getenv("Q36_IQ2_VERBOSE");
+    const int accounting = e && *e && *e!='0';
+    const int diagnostics = verbose && *verbose && *verbose!='0';
+    if (!accounting && !diagnostics) return;
+    if (diagnostics) q36_iq2_verbose_report();
+    if (!accounting) return;
     fprintf(stderr, "[qwen36 c30e-e1-iq2] operations=%llu invalid=%llu",
             (unsigned long long)__sync_fetch_and_add(&g_q36_e1_iq2_operations,0ULL),
             (unsigned long long)__sync_fetch_and_add(&g_q36_e1_iq2_invalid,0ULL));
@@ -327,7 +378,6 @@ static void q36_exec_moe_end(double started, int team);
 #include "backend_metal.h" /* coli_metal_init: affine pipelines for the store */
 static int q36_iq2_expert_metal_enabled(void);   /* D1: registered zero-copy experts */
 static pthread_once_t g_iq2_metal_once = PTHREAD_ONCE_INIT;
-static int g_iq2_metal_ready;
 #ifdef C30E_FIRST_DIVERGENCE
 static int c30e_force_cpu;
 #endif
@@ -2932,7 +2982,9 @@ static void matmul_d(float *y, const float *x, QW *w, int S, int I, int O){
         }
 #endif
         if (gq_matmul(y, x, w->gq, w->gq_type, S, I, O)) {
-            fprintf(stderr, "qwen36: GGUF matrix of type %s is not supported\n", gq_type_name(w->gq_type)); exit(1);
+            fprintf(stderr, "qwen36: CPU fallback failed for GGUF type %s, S=%d I=%d O=%d; refusing result\n",
+                    gq_type_name(w->gq_type),S,I,O);
+            exit(1);
         }
 #ifdef COLI_METAL
         if (w->gq_type == GQ_IQ2_XXS) q36_e1_iq2_cpu_done();
@@ -7164,6 +7216,8 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
         if (gx->su) for (int i = 0; i < I; i++) u[i] *= gx->su[ids[k]];
         for (int i = 0; i < I; i++) { float gv = g[i]; h[i] = (gv / (1.f + expf(-gv))) * u[i]; }
     }
+    if (!e8 && gx->hg==GQ_IQ2_XXS && gx->hu==GQ_IQ2_XXS)
+        __sync_fetch_and_add(&g_q36_iq2_gu_consumed_matrices,(unsigned long long)2*n);
 #ifdef C30E_FIRST_DIVERGENCE
     if (c30e_op) fwrite(H, sizeof *H, (size_t)n * I, c30e_op);
 #endif
@@ -7330,14 +7384,20 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
 
         }
         else {
-            gq_matmul(G, X, gq_slot_W(sl, gx, 0), gx->hg, n, D, I);
-            gq_matmul(U, X, gq_slot_W(sl, gx, 1), gx->hu, n, D, I);
+            if (gq_matmul(G, X, gq_slot_W(sl, gx, 0), gx->hg, n, D, I) ||
+                gq_matmul(U, X, gq_slot_W(sl, gx, 1), gx->hu, n, D, I)) {
+                fprintf(stderr, "qwen36: expert gate/up CPU matrix failed; refusing incomplete output\n");
+                exit(1);
+            }
         }
         if (gx->sg) for (int64_t q = 0; q < (int64_t)n * I; q++) G[q] *= gx->sg[e];
         if (gx->su) for (int64_t q = 0; q < (int64_t)n * I; q++) U[q] *= gx->su[e];
         if (mp) g_mp_mm += tm_now() - _m0;
         double _a0 = mp ? tm_now() : 0;
         for (int64_t q = 0; q < (int64_t)n * I; q++) { float gv = G[q]; G[q] = (gv / (1.f + expf(-gv))) * U[q]; }
+        if (!q36_exp_i8_on())
+            __sync_fetch_and_add(&g_q36_iq2_gu_consumed_matrices,
+                                 (unsigned long long)((gx->hg==GQ_IQ2_XXS)+(gx->hu==GQ_IQ2_XXS)));
         if (mp) g_mp_act += tm_now() - _a0;
         double _d0 = mp ? tm_now() : 0;
         if (q36_exp_i8_on()) {   /* C10b: the rows of G as the down's int8 activations */
@@ -7345,7 +7405,10 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
             matmul_q_idot(Y, HQ, AS, sl->di8, sl->rdi8, n, I, D);
         }
         else
-        gq_matmul(Y, G, gq_slot_W(sl, gx, 2), gx->hd, n, I, D);
+        if (gq_matmul(Y, G, gq_slot_W(sl, gx, 2), gx->hd, n, I, D)) {
+            fprintf(stderr, "qwen36: expert down CPU matrix failed; refusing incomplete output\n");
+            exit(1);
+        }
         if (gx->sd) for (int64_t q = 0; q < (int64_t)n * D; q++) Y[q] *= gx->sd[e];
         if (m->L[layer].post_en)   /* Muse Spark: every expert's output scaled, then normalised */
             for (int r = 0; r < n; r++) rmsnorm_scaled(Y + (int64_t)r * D, Y + (int64_t)r * D, m->L[layer].post_en, D, c->post_eps);
