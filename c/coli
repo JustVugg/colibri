@@ -14,6 +14,7 @@ Run GLM-5.2 (744B) locally on CPU with roughly 15-26 GB of RAM.
   coli mirror               Plan, stage, or verify a learned partial mirror
   coli doctor               installation and execution-plan diagnostics
   coli bench [task...]      quality benchmarks (MMLU/HellaSwag/...)
+  coli speedtest [--full]   speed test of the loaded model: a report to paste into an issue
   coli convert              convert GLM-5.2-FP8 to int4, one shard at a time
   coli build                build the engine
 
@@ -2121,6 +2122,7 @@ CHAT_COMMANDS = {
     "file":   "PATH       a text file or a PDF, read here, its text sent with your next message",
     "decide": "a | b | c  System One mode: score the options instead of generating; no options returns to chat",
     "reset": "            start the conversation again",
+    "benchmark": "[full]     speed test of this model, fixed prompts: a report to paste into an issue",
     "help":  "            this list",
     "quit":  "            leave (also :q)",
 }
@@ -2320,6 +2322,10 @@ def chat_attached(a, base, model_id):
             if block is not None:
                 preload += ("\n\n" if preload else "") + block
                 print(f"  {C.dim}  it goes with your next message{C.r}\n")
+            continue
+        if name == "benchmark":
+            print_speedtest(base, getattr(a,"api_key",None), rest.strip()=="full", command="/benchmark in coli chat")
+            print(f"  {C.dim}the test used the engine's cache: your next message reads this conversation again{C.r}\n")
             continue
         if name == "reset":
             msgs=[]; brio_options=[]; compaction_seen=None; preload=""
@@ -4275,6 +4281,75 @@ def convert_output_refusal(out_dir):
                        f"      python3 tools/{family.converter} --indir {out_dir} --outdir <new dir>")
     return head + "\n  To convert into a fresh directory: coli convert --repo <hf repo> --model <new dir>"
 
+def print_speedtest(base, api_key, full, load_s=None, command="coli speedtest"):
+    """speedtest.run against the serve at `base`, then the report to copy and the issue link."""
+    import speedtest, webbrowser
+    print(f"  {C.dim}fixed prompts, thinking off{' · up to 32k tokens deep' if full else ''}; "
+          f"nothing leaves this machine unless you post it{C.r}")
+    try:
+        report=speedtest.run(base, api_key, full=full, load_s=load_s,
+                             progress=lambda m: print(f"  {C.dim}· {m}{C.r}", flush=True))
+    except (OSError, ValueError) as error:
+        print(f"  {C.yel}the speed test stopped:{C.r} {error}\n"); return
+    print(f"\n{C.dim}──── copy from here ────{C.r}\n\n{speedtest.render(report)}\n{C.dim}──── to here ────{C.r}\n")
+    url=speedtest.issue_url(report, command)
+    if TTY and sys.stdin.isatty():
+        try: answer=input("  open a pre-filled performance issue on GitHub in your browser? [y/N] ")
+        except EOFError: answer=""
+        if answer.strip().lower() in ("y","yes"): webbrowser.open(url)
+    else:
+        print(f"  a pre-filled performance issue (nothing is sent until you submit it):\n  {url}\n")
+
+def cmd_speedtest(a):
+    """The model a local coli serve has loaded, or --model on a server of its own for the
+    test: the same fixed prompts on every machine, and a report with nothing private in it."""
+    if a.port is None:
+        try:
+            from setup_flow import configured_port
+            a.port=configured_port(8000)
+        except Exception:
+            a.port=8000
+    base=f"http://127.0.0.1:{a.port}"
+    if server_probe(base, a.api_key):
+        banner(f"speedtest · the model on port {a.port}")
+        print_speedtest(base, a.api_key, a.full)
+        return
+    if not a.model:
+        sys.exit(f"{C.yel}no coli serve on port {a.port}.{C.r} Start your model first (coli start, or "
+                 f"coli web --model <dir>) and run this again, or pass --model <dir> to test it on "
+                 f"a server of its own")
+    need_model(a.model)
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1",0)); port=probe.getsockname()[1]
+    # the same `coli serve` a user runs, with this command's flags, on a free port
+    argv=sys.argv[sys.argv.index("speedtest")+1:]
+    argv=[x for i,x in enumerate(argv) if x!="--full" and not x.startswith("--port=")
+          and x!="--port" and (i==0 or argv[i-1]!="--port")]
+    banner("speedtest · a server of its own", model=a.model)
+    # the server's own lines go to a log, shown only when it fails
+    log=tempfile.NamedTemporaryFile(prefix="coli-speedtest-", suffix=".log", delete=False)
+    start=time.time()
+    p=subprocess.Popen([sys.executable, os.path.abspath(__file__), "serve", *argv, "--port", str(port)],
+                       stdout=log, stderr=subprocess.STDOUT)
+    try:
+        sp=Spinner("loading the model…"); sp.start()
+        base=f"http://127.0.0.1:{port}"
+        while not server_probe(base, a.api_key, timeout=1.0):
+            if p.poll() is not None:
+                sp.stop(); log.close()
+                with open(log.name, encoding="utf-8", errors="replace") as f: tail=f.read()[-4000:]
+                sys.exit(f"{tail}\n{C.yel}the server exited while loading{C.r} (its log: {log.name})")
+            time.sleep(1)
+        sp.stop()
+        print_speedtest(base, a.api_key, a.full, load_s=time.time()-start)
+    finally:
+        if p.poll() is None:
+            _request_stop(port)
+            try: p.wait(timeout=60)
+            except subprocess.TimeoutExpired: p.kill()
+        log.close()
+
 def cmd_import(a):
     """A GGUF already on disk -> a colibri model directory, no re-quantization.
 
@@ -4629,6 +4704,11 @@ def main():
         _cache_root = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
     _bench_cache = os.path.join(_cache_root, "colibri", "bench")
     pb.add_argument("--data",default=_bench_cache)
+    pspeed=sub.add_parser("speedtest", parents=[common],
+                          help="speed test of the loaded model (or --model): a report to paste into an issue")
+    pspeed.add_argument("--full",action="store_true",help="also read 16k- and 32k-token prompts (takes longer)")
+    pspeed.add_argument("--port",type=int,default=None,help="the serve to test (default: 8000, or the one coli setup configured)")
+    pspeed.add_argument("--api-key",default=os.environ.get("COLI_API_KEY"))
     pim=sub.add_parser("import", parents=[common],
                        help="use a GGUF you already have: make a colibri model directory from it")
     pim.add_argument("gguf", help="the .gguf file (first part of a split model)")
@@ -4664,7 +4744,7 @@ def main():
     a=ap.parse_args()
     handler={"build":cmd_build,"info":cmd_info,"plan":cmd_plan,"mirror":cmd_mirror,
              "doctor":cmd_doctor,"tune":cmd_tune,
-             "run":cmd_run,"chat":cmd_chat,"tui":cmd_tui,"serve":cmd_serve,"stop":cmd_stop,"bench":cmd_bench,
+             "run":cmd_run,"chat":cmd_chat,"tui":cmd_tui,"serve":cmd_serve,"stop":cmd_stop,"bench":cmd_bench,"speedtest":cmd_speedtest,
              "convert":cmd_convert,"import":cmd_import,"web":cmd_web,"ui":cmd_ui}.get(a.cmd)
     if a.cmd in ("setup","start","status","logs"):
         import setup_flow

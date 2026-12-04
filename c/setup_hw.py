@@ -274,13 +274,18 @@ def os_release(text=None):
     return out
 
 
+def windows_name(release, build):
+    """platform.release() says "10" on Windows 11 too: build 22000 is where 11 starts."""
+    return f"Windows {'11' if release == '10' and build >= 22000 else release} (build {build})"
+
+
 def detect_os():
     info = {"platform": sys.platform, "machine": platform.machine().lower(),
             "wsl": sys.platform.startswith("linux") and is_wsl()}
     if sys.platform.startswith("linux"):
         info.update({k.lower(): v for k, v in os_release().items()})
     elif sys.platform == "win32":
-        info["pretty_name"] = f"Windows {platform.release()}"
+        info["pretty_name"] = windows_name(platform.release(), sys.getwindowsversion().build)
     elif sys.platform == "darwin":
         info["pretty_name"] = f"macOS {platform.mac_ver()[0]}"
     return info
