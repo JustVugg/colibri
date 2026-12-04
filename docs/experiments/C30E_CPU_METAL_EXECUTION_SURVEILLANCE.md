@@ -1,6 +1,6 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Resume anchor (2026-12-04; checkout verified at `82f67777`):** branch
+**Historical resume anchor (2026-12-04; checkout verified at `82f67777`):** branch
 `feature-IQ2_XXS`, HEAD and remote
 `82f67777041b8c3b00af461a0b436c81fd880336`. Pre-existing untracked artifacts
 remain untouched. E0 is approved static evidence. **E1 remains unqualified**;
@@ -19,9 +19,11 @@ authorized one bounded diagnostic target instance, but the 2026-12-04
 resource/preflight check stopped execution before model load; see the latest
 continuation below. An independent double oracle over the
 **actual** layer-0 gate weights and exact recorded codes/scales places both CPU
-and Metal within ~2e-7 relative of the true dot, so the first difference is
-benign reduction-order rounding; the material divergence is consistent with
-invocation/backend-selection amplification, not an arithmetic defect. The
+and Metal within ~2e-7 relative of the true dot for that recorded operation;
+reduction-order rounding is a supported explanation of that small discrepancy,
+not proof that downstream divergence is benign. The material divergence is
+consistent with invocation/backend-selection amplification, not proof of an
+arithmetic defect. The
 runtime mux attribution, independent review, numeric KV/DeltaNet state bounds,
 other rejection depths and speculative qualification remain open. Preserve the
 Metal speculation safety gate, frozen artifacts and GLM/KV deferrals; do not
@@ -3257,6 +3259,133 @@ These are diagnostic observations only: numerical divergence and backend-path
 differences are established for this execution, but the causal mechanism remains
 unresolved. Exact hashes and bounded numerical samples do not establish full-state
 equivalence; E1 remains unqualified. No E2, C31 or Hy4 implementation began.
+
+#### Offline review of the authorized four-arm diagnostic
+
+This review reads only preserved trace and log files. No model was loaded,
+experiment repeated, production code changed, tolerance adjusted, or speculation
+safety gate removed. Reproduce all six arm-pair comparisons, including
+historical evidence, with the parameterized script:
+
+```sh
+python3 c/tools/c30e_e1_offline_analysis.py \
+  --run-dir /path/to/kv-profile-sequence-20261204-v1 \
+  --historical-dir /path/to/first-divergence \
+  --out /new/private/path/offline-review.json
+```
+
+The script checks every available run-file hash against the recorded manifest
+before analysis, hashes itself, parses all 30 layer frames and 1,480 logical
+router rows per arm, and retains full pairwise results outside Git. `S=8`
+prefill layer frames show **row zero**, not the final prompt row; `S=2` verify
+frames likewise show row zero. Router rows are keyed by `kv_len + row` and
+layer; verify's discarded second row is excluded and the later ordinary row is
+retained. For numeric state, controlled rejection at 34 replaces the S=2
+forward state at 34. Top-logit comparisons match token IDs, not ranks: only
+IDs appearing in both recorded top-two lists can be directly compared. Full
+vocabulary logits are not present. The final private report is
+`analysis/offline-review-v4.json` (earlier intermediate reports are preserved
+but superseded), SHA-256
+`b6d3892e5ddaa8a239834d97b3d6f486a53ac16db474a6bf3a39f2edefcbd2e2`;
+the script SHA-256 is
+`b26936622b85dde71340318177f1a8bf9c80772e8e49f4270d00f1ee351f0fa8`.
+Four bounded synthetic selection tests passed.
+
+**First observed arithmetic and propagation.** On CPU versus Metal ordinary,
+the first recorded layer-frame difference is prefill position 0, row 0,
+layer 0 **post-MoE**, max `1.4901161e-8`; layer 0 sublayer output and the
+post-sublayer residual are identical. In that same frame, post-MoE maxima
+are `2.3841858e-7` at layer 3, `0.00655079` at layer 32 and `0.399168`
+at layer 39; the maximum over all 120 stages is `0.423498`. At position 8
+the first difference is again layer 0 post-MoE (`3.72529e-9`) and the
+frame maximum is `0.220280`; at position 20 it reaches `1.037875`.
+These measurements show progression, not a causal intervention proving
+which difference drives a later one.
+
+The preserved layer-0 operation dump has **no position field and is opened
+with `wb` on every qualifying call**. It therefore records the final qualifying
+invocation, not necessarily the earliest prefill operation. In this captured
+operation, expert IDs, float input row, quantized input codes and scales are
+identical; CPU/Metal gate/up values differ in 4,040/8,192 lanes, first at
+index 6, max `9.5367432e-7`. Activation differs in 2,195/4,096 lanes,
+max `1.1920929e-7`, and down output in 14,107/16,384 lanes, max
+`9.3132257e-9`. This independently supports small implementation-dependent
+arithmetic differences for the recorded invocation, but cannot by itself
+attribute the *earliest prefill* residual discrepancy to that operation.
+The earlier separate integer oracle applies to its own preserved dump, not
+automatically to this new invocation or to model-level acceptability.
+
+**Routing and state.** Across CPU/Metal ordinary, all 1,480 logical routed
+rows pair; 1,061 differ in expert ordering, 562 in the selected *set*, and
+1,443 have at least one shared expert weight differing. At prefill row 0 the
+first order-only difference is layer 32; the first selected-set difference
+is layer 37 (CPU selects expert 145 where Metal selects 165). Thus discrete
+route changes appear after earlier continuous differences in this row; their
+presence is not proof that they are the sole amplifier. Numeric state samples
+first differ at forward position 8, layer 1 recurrence (`4.7e-10`); layer 3
+sampled KV K and V first differ at position 20, maxima `0.18945312` and
+`0.0882568354` respectively. Hash traces first differ earlier, after prefill
+at position 0 layer 1, but cannot quantify the values. No full recurrent or
+KV numerical state is captured.
+
+**Outputs and within-backend rollback.** CPU ordinary and CPU reject have
+identical all 30 token records, selected expert IDs/weights, all 30 first-row
+layer frames, and settled sampled numeric records; the same holds for the
+two Metal arms. Prior settled hash comparison found all 40 layer hash rows
+equal at all 30 logical checkpoints within each backend. This is strong
+evidence for this position-34 one-row rejection, not proof for other depths
+or full-state equality.
+
+CPU versus Metal changes the top-ranked ID at two of 30 matched scored
+positions, 16 and 36, and every recorded top-two record differs in at least
+one field. At position 16 CPU ranks 16 above 17, margin `0.154590607`;
+Metal ranks 17 above 19, margin `0.15281105`. The trace does not contain
+Metal's logit for CPU's ID 16, so its matched-ID difference is unavailable.
+At position 36 both top-two sets are {41,44}: CPU ranks 41 above 44 by
+`0.0735464096`, Metal ranks 44 above 41 by `0.0162992477`; Metal minus
+CPU logits are `-0.5045691` for 41 and `-0.4147233` for 44. CPU arms
+report teacher-forced NLL `0.578731` (PPL `1.7838`), Metal arms `0.590812`
+(PPL `1.8055`), each over the same 30 tokens. These are material observed
+output differences on this prefix; teacher forcing does not establish what
+would happen after a free-generation split.
+
+**Backend-switching hypothesis.** In this sequence batch was explicitly on:
+the Metal accounting records consumed GPU IQ2 work in prefill, ordinary decode
+and verify, with zero IQ2 CPU rows, invalid operations or discarded GPU rows.
+The historical batch-off v10 reject report instead has verify
+`GPU:372736/CPU:282624` and `batch-off=643`, while ordinary decode had
+`GPU:8945664/CPU:0`. The source's multi-row gate/up batch-off branch declines
+Metal, whereas the single-row path dispatches Metal. Historical v9 batch-off
+ordinary/reject changed position-36 choice; the historical v9 batch-on reject
+token trace is byte-identical to this run's Metal reject trace. These observations
+support backend/path switching as a **contributing mechanism** to the earlier
+within-Metal divergence. They do not isolate batching as the only variable:
+batch-on also changes prefill, historical binaries/instrumentation differ,
+and a previous batch-on reject versus batch-off ordinary comparison itself
+differed. Batching has not resolved or qualified the earlier defect.
+
+**E1 status after this review.**
+
+| Requirement | Evidence status |
+|---|---|
+| Explicit authorization, admission/stop and cleanup for this sequence | Satisfied for this diagnostic only; no qualification authority implied. |
+| Per-phase backend execution and completed IQ2 accounting | Evidenced for the four tested paths, with zero invalid/discarded work; injected failure and other execution paths remain open. |
+| Mapped registration and lifetime | Bounded registered read and restricted process-owned lifetime have evidence; broader async, fault, abandonment, concurrent destruction, shutdown/reinit and independent safety review remain open. |
+| CPU/Metal arithmetic and output parity | Not established: fixed-prefix top choices, NLL, routing, sampled state and hashes differ materially. Existing per-operation oracle is not a model-level acceptance contract. |
+| KV/DeltaNet and rollback | One settled rejection position matches sampled values, hashes, routes, first-row layers and token traces within each backend; full numerical state, other depths, acceptance paths and repeated independent verification remain open. |
+| Provenance and qualification | Source-linked diagnostic artifacts are preserved; authenticated independent qualification, the approved error/acceptance contract and review remain open. |
+
+**Smallest next experiment to resolve the earliest-operation uncertainty:**
+if separately authorized after review and resource admission, capture the
+first prefill row's layer-0 gate/up inputs, quantized activations, selected
+experts and outputs on matched CPU/Metal paths, then run the existing
+independent integer oracle on those captured inputs. Prefer a bounded isolated
+single-operation replay when those exact first-prefill inputs are available;
+the current overwritten operation dump cannot supply them. This tests whether
+the observed earliest layer-stage split corresponds to the same arithmetic
+mechanism; it will not by itself qualify model-state parity or justify relaxing
+the safety gate. No further experiment is authorized by this recommendation.
+E1 remains unqualified.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
