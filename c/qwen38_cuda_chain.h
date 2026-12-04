@@ -568,7 +568,9 @@ static int q38cc_kv_init_cap(const Model *m, int ctx) {
 static double q38cc_phys_free(void) {
 #ifdef _WIN32
     MEMORYSTATUSEX ms; ms.dwLength = sizeof ms;
-    return GlobalMemoryStatusEx(&ms) ? (double)ms.ullAvailPhys : 0.0;
+    if (!GlobalMemoryStatusEx(&ms)) return 0.0;
+    unsigned long long avail = ms.ullAvailPhys < ms.ullAvailPageFile ? ms.ullAvailPhys : ms.ullAvailPageFile;
+    return (double)avail;
 #else
     long pg = sysconf(_SC_PAGESIZE), av = sysconf(_SC_AVPHYS_PAGES);
     return pg > 0 && av > 0 ? (double)pg * (double)av : 0.0;
