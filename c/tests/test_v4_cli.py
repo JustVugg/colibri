@@ -221,6 +221,62 @@ class V4CliTest(unittest.TestCase):
         finally:
             directory.cleanup()
 
+    def backend_env(self, arch, environ=None, **flags):
+        """env_for_engine on a CUDA build, with the flags that pick the backend."""
+        values = dict(model="/models/m", ngen=8, temp=0.0, ram=0, ctx=0, gpu=None,
+                      vram=0, auto_tier=False, no_tune_profile=True,
+                      policy="quality", kv_slots=1)
+        values.update(flags)
+        args = argparse.Namespace(**values)
+        def plan_env(_plan, env, cuda_enabled):
+            # a plan with a qualified card and a VRAM budget: the CUDA tier goes in
+            result = dict(env)
+            if cuda_enabled and result.get("COLI_CUDA") != "0":
+                result.setdefault("COLI_CUDA", "1")
+            return result
+        with mock.patch.dict(os.environ, environ or {}, clear=True), \
+             mock.patch.object(self.cli, "dsv4_cuda_available", return_value=True), \
+             mock.patch.object(self.cli, "cuda_binary", return_value=True), \
+             mock.patch.object(self.cli, "vulkan_binary", return_value=False), \
+             mock.patch.object(self.cli, "engine_for", return_value="/engines/x"), \
+             mock.patch("resource_plan.environment_for_plan", side_effect=plan_env), \
+             mock.patch("resource_plan.performance_core_count", return_value=0):
+            return self.cli.env_for_engine(args, arch, plan={"sentinel": True})
+
+    def test_v4_cuda_recipe_follows_the_backend_the_flags_choose(self):
+        """#3235: the V4 CUDA recipe was installed before --gpu, --vram and
+        --auto-tier set COLI_CUDA, so those launches went without it, and
+        --gpu none under an inherited COLI_CUDA=1 kept it."""
+        for flags in ({"gpu": "auto"}, {"vram": 4}, {"auto_tier": True}):
+            with self.subTest(**flags):
+                env = self.backend_env("deepseek_v4", **flags)
+                self.assertEqual(env["COLI_CUDA"], "1")
+                self.assertEqual(env["COLI_V4_EXPERT_SLOTS"], "22")
+                self.assertEqual(env["COLI_VK_TIER_PROMOTE_PARTIAL"], "4")
+                self.assertEqual(env["COLI_VK_HYBRID_SPLIT"], "512")
+        env = self.backend_env("deepseek_v4", {"COLI_CUDA": "1"}, gpu="none")
+        self.assertEqual(env["COLI_CUDA"], "0")
+        for name in ("COLI_V4_EXPERT_SLOTS", "COLI_VK_TIER_PROMOTE_PARTIAL",
+                     "COLI_VK_HYBRID_SPLIT"):
+            self.assertNotIn(name, env)
+        env = self.backend_env("deepseek_v4", {"COLI_V4_EXPERT_SLOTS": "64"}, gpu="auto")
+        self.assertEqual(env["COLI_V4_EXPERT_SLOTS"], "64")
+        env = self.backend_env("deepseek_v4")
+        self.assertNotIn("COLI_V4_EXPERT_SLOTS", env)
+
+    def test_v41_and_glm53_cuda_recipe_follows_the_backend_the_flags_choose(self):
+        for arch in ("deepseek_v41", "glm53"):
+            for flags in ({"gpu": "auto"}, {"vram": 4}, {"auto_tier": True}):
+                with self.subTest(arch=arch, **flags):
+                    env = self.backend_env(arch, **flags)
+                    self.assertEqual(env["COLI_CUDA"], "1")
+                    self.assertEqual(env["COLI_VK_HYBRID_SPLIT"], "512")
+                    self.assertEqual(env["COLI_VK_TIER_PROMOTE_PARTIAL"], "4")
+            with self.subTest(arch=arch, gpu="none"):
+                env = self.backend_env(arch, {"COLI_CUDA": "1"}, gpu="none")
+                self.assertNotIn("COLI_VK_HYBRID_SPLIT", env)
+                self.assertNotIn("COLI_VK_TIER_PROMOTE_PARTIAL", env)
+
     def test_measured_cap_is_private_and_never_overrides_cli_cap(self):
         measured = {"winner": {"env": {"OMP_NUM_THREADS": "4"}, "cap": 12}}
         env = self.cli.apply_measured_profile({}, measured, set(), None)
