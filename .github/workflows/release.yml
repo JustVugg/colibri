@@ -647,7 +647,7 @@ jobs:
             dist/installers/colibri-*
 
   # Linux's CUDA engine packages (colibri-engine-<version>-linux-x86_64-cuda13-<engine>, one per engine): CUDA and Vulkan,
-  # CUDA_ARCH=portable (SASS for sm_80 to sm_121 and compute_120 PTX for newer cards) and the CUDA runtime linked in
+  # CUDA_ARCH=portable (SASS for sm_75 to sm_121 and compute_120 PTX for newer cards) and the CUDA runtime linked in
   # (CUDA_STATIC=1), so a machine needs only the NVIDIA driver: no toolkit, no library beside them. Ubuntu 24.04 for
   # its glibc, as the main archive.
   cuda-linux:
@@ -739,7 +739,7 @@ jobs:
             dist/components/colibri-*.json
 
   # The Windows CUDA package, an archive of its own: coli_cuda.dll (CUDA_ARCH=portable:
-  # SASS for sm_80/86/89/90/120 plus compute_120 PTX, so RTX 30, 40 and 50 cards and
+  # SASS for sm_75/80/86/89/90/120 plus compute_120 PTX, so GTX 16, RTX 20, 30, 40 and 50 cards and
   # their datacenter peers), the CUDA runtime it links, and the eleven engines that load
   # it (colibri, glm53, qwen36, qwen38, kimi_k3, deepseek_v41, mimo, inkling, olmoe, laya,
   # gliner_decide: every engine coli setup runs on CUDA; CUDA_DLL=1 and Vulkan as in the main
@@ -804,7 +804,7 @@ jobs:
             "setup then picks CUDA for an NVIDIA card. nemochonk.exe (Mistral 5 Nano) loads its own kernels," \
             "nemochonk_cuda.dll, the others coli_cuda.dll." \
             "" \
-            "coli_cuda.dll and nemochonk_cuda.dll run on compute capability 8.0 and newer (RTX 30, 40, 50 series," \
+            "coli_cuda.dll and nemochonk_cuda.dll run on compute capability 7.5 and newer (GTX 16, RTX 20, 30, 40, 50 series," \
             "A100, H100 and later) with an NVIDIA driver for CUDA 12. Older cards keep" \
             "Vulkan. cudart64_12.dll is NVIDIA's CUDA runtime, redistributed with it." \
             "" \
