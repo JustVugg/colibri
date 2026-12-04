@@ -275,14 +275,19 @@ class BackendChoice(unittest.TestCase):
             decision = self.choose(hw_report(vulkan=rtx_vk, nvidia=[card]), tc=tc, platform="win32", here=here)
             self.assertEqual(decision["backend"], "cuda")
             self.assertIn("coli_cuda.dll beside the engine", decision["reason"])
-            # a card older than the DLL's sm_80: Vulkan, saying why
+            # a 7.5 (Turing) card runs the DLL too: the portable floor is sm_75
             old = dict(RTX, name="NVIDIA GeForce RTX 2070", compute_cap="7.5")
             decision = self.choose(hw_report(vulkan=rtx_vk, nvidia=[old]), tc=tc, platform="win32", here=here)
+            self.assertEqual(decision["backend"], "cuda")
+            self.assertIn("coli_cuda.dll beside the engine", decision["reason"])
+            # a card older than the DLL's sm_75: Vulkan, saying why
+            older = dict(RTX, name="NVIDIA GeForce GTX 1080", compute_cap="6.1")
+            decision = self.choose(hw_report(vulkan=rtx_vk, nvidia=[older]), tc=tc, platform="win32", here=here)
             self.assertEqual(decision["backend"], "vulkan")
-            self.assertIn("compute 8.0 and newer, and the NVIDIA GeForce RTX 2070 is compute 7.5",
+            self.assertIn("compute 7.5 and newer, and the NVIDIA GeForce GTX 1080 is compute 6.1",
                           decision["reason"])
             # unless CUDA is asked for by name
-            decision = self.choose(hw_report(vulkan=rtx_vk, nvidia=[old]), tc=tc, platform="win32",
+            decision = self.choose(hw_report(vulkan=rtx_vk, nvidia=[older]), tc=tc, platform="win32",
                                    here=here, requested="cuda")
             self.assertEqual(decision["backend"], "cuda")
             # an engine without a CUDA path in that archive: Vulkan
@@ -317,10 +322,10 @@ class BackendChoice(unittest.TestCase):
                                        platform="win32")
             self.assertEqual(decision["backend"], backend, version)
         self.assertEqual(decision["missing"], [])
-        old = dict(RTX, name="NVIDIA GeForce RTX 2070", compute_cap="7.5")
+        old = dict(RTX, name="NVIDIA GeForce GTX 1080", compute_cap="6.1")
         decision = self.choose(hw_report(vulkan=DGPU, nvidia=[old]), family="kimi", tc=tc, platform="win32")
         self.assertEqual(decision["backend"], "vulkan")
-        self.assertIn("the release's coli_cuda.dll runs on compute 8.0", decision["reason"])
+        self.assertIn("the release's coli_cuda.dll runs on compute 7.5", decision["reason"])
         # an engine the release carries no CUDA build of, or a compiler here: as before
         with no_cuda_path("olmoe"):
             decision = self.choose(hw_report(vulkan=DGPU, nvidia=[card]), family="olmoe", tc=tc, platform="win32")
@@ -402,9 +407,9 @@ class BackendChoice(unittest.TestCase):
         self.assertEqual(decision["missing"][0][0], "cuda")
         self.assertNotIn("gpu_unused", decision)
         # a card below the CUDA floor keeps its own reason
-        old = dict(RTX, name="NVIDIA GeForce RTX 2070", compute_cap="7.5")
+        old = dict(RTX, name="NVIDIA GeForce GTX 1080", compute_cap="6.1")
         decision = self.choose(hw_report(nvidia=[old]), family="kimi", tc=tc, platform="win32")
-        self.assertIn("runs on compute 8.0", decision["reason"])
+        self.assertIn("runs on compute 7.5", decision["reason"])
         self.assertNotIn("gpu_unused", decision)
 
     def test_backend_vulkan_without_a_device_stops(self):
@@ -2553,7 +2558,7 @@ class ConfiguredCuda(Releases):
         engines = os.path.join(self.tmp.name, "colibri-2.1.0")
         self.windows_engines(engines)
         for kwargs in ({"requested": "vulkan"}, {"requested": "cpu", "backend": "cpu"},
-                       {"cards": [{"name": "NVIDIA GeForce RTX 2070", "compute_cap": "7.5"}]},
+                       {"cards": [{"name": "NVIDIA GeForce GTX 1080", "compute_cap": "6.1"}]},
                        {"cards": []}):
             with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
                 cfg = self.configured(engines, **kwargs)
