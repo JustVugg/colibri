@@ -68,6 +68,7 @@ void dsv4_cuda_ledger_label(const char *kind, const char *name) { (void)kind; (v
 void dsv4_cuda_proj_batch_release(void) {}
 void *dsv4_cuda_host_alloc(size_t bytes) { (void)bytes; return NULL; }
 void dsv4_cuda_host_free(void *p) { (void)p; }
+uint64_t coli_v4_heat_unit = 1;
 static int fp4_uploads, fp4_refills;
 int dsv4_cuda_upload_fp4(Dsv4CudaTensor **t, const uint8_t *w,
                           const uint8_t *scale, int rows, int cols, int device) {
