@@ -147,7 +147,7 @@ class SpeedtestTest(unittest.TestCase):
         report = self.run_test(full=False)
         text = speedtest.render(report)
         for needle in ("Test CPU 9000", "DDR5-5600", "Test GPU", "COLI_CUDA_CHAIN_ROWS=512",
-                       "gguf 36.8 GB", "700 on the GPU", "Loaded in 19 s", "| short prompt | 3 |"):
+                       "GGUF 36.8 GB", "700 on the GPU", "Loaded in 19 s", "| short prompt | 3 |"):
             self.assertIn(needle, text)
         url = speedtest.issue_url(report)
         self.assertLess(len(url), 8000)

@@ -110,7 +110,7 @@ def hardware():
              "driver": g.get("driver"), "cc": g.get("compute_cap")} for g in setup_hw.detect_nvidia()]
     return {"os": osi.get("pretty_name") or osi.get("platform"),
             "arch": cpu.get("arch"),
-            "cpu": cpu.get("name"), "cores": cpu.get("physical_cores"),
+            "cpu": re.sub(r"\s*\((R|TM)\)", "", cpu.get("name") or "", flags=re.I) or None, "cores": cpu.get("physical_cores"),
             "threads": cpu.get("logical_cores"), "features": cpu.get("features") or [],
             "ram_gb": round(mem["total"] / 2**30) if mem.get("total") else None,
             "ram_speed": _ram_speed(), "nvidia": gpus}
@@ -210,8 +210,13 @@ def _median_row(name, runs):
     prompt, written, ttft, write = (statistics.median(x) for x in zip(*runs))
     return {"name": name, "runs": len(runs), "prompt_tokens": int(prompt), "tokens": int(written),
             "first_token_s": round(ttft, 2),
-            "read_tps": round(prompt / ttft, 1) if ttft > 0 else None,
-            "write_tps": round((written - 1) / write, 2) if written > 1 and write > 0 else None}
+            # a short prompt's read speed is mostly overhead: only long prompts report one
+            "read_tps": round(prompt / ttft) if ttft > 0 and prompt >= 1000 else None,
+            "write_tps": _speed((written - 1) / write) if written > 1 and write > 0 else None}
+
+
+def _speed(tps):
+    return round(tps, 2 if tps < 10 else 1)
 
 
 def _time_split(turns):
@@ -316,8 +321,9 @@ def _sections(report):
     weights = model.get("weights") or {}
     mline = f"Model: {model.get('id')} on the {model.get('arch')} engine"
     if weights:
-        mline += f" · {weights['format']} {weights['gb']} GB"
-    mline += f" · context {_fmt(model.get('context'))} · {_fmt(model.get('kv_slots'))} KV slot(s)"
+        mline += f" · {weights['format'].replace('gguf', 'GGUF')} {weights['gb']} GB"
+    slots = model.get("kv_slots")
+    mline += f" · context {_fmt(model.get('context'))}" + (f" · {slots} KV slot{'s' * (slots != 1)}" if slots else "")
     soft = [mline]
     tiers = eng.get("tiers")
     if tiers:
