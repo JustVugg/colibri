@@ -134,11 +134,16 @@ typedef struct {
  * victim and read another expert into it mid-matmul (at cap 1 the only slot). */
 /* A GGUF's expert (Model.gx): g, u, d hold its ggml blocks as the file has them, of types gt[]. */
 typedef struct { int eid; int pinned; int busy; int8_t *g, *u, *d; float *gs, *us, *ds; uint64_t used;
-                 int gt[3]; } Slot;
+                 int gt[3];
+                 int lru_prev, lru_next; /* 1-based slot indices (0 = none), safe across realloc/calloc */
+                 uint8_t lru_list;       /* 0 = unlinked, 1 = unpinned LRU, 2 = pinned LRU */
+               } Slot;
 typedef struct {
     Slot *slots;
     int *slot_by_expert;                  /* expert id -> resident slot, -1 if absent */
     int n, cap;
+    int lru_head, lru_tail;               /* 1-based MRU..LRU list of unpinned resident slots */
+    int pin_head, pin_tail;               /* 1-based MRU..LRU list of pinned resident slots */
 } LCache;
 
 /* One conversation's KV for a multiplexed serve (KV_SLOTS>1, serve_mux below): its
@@ -271,8 +276,58 @@ static void cache_unindex(Model *m, int layer, Slot *s) {
         lc->slot_by_expert[eid] = -1;
 }
 
+static void lcache_lru_unlink(LCache *lc, int idx) {
+    Slot *s = &lc->slots[idx];
+    if (!s->lru_list) return;
+    int *head = s->lru_list == 1 ? &lc->lru_head : &lc->pin_head;
+    int *tail = s->lru_list == 1 ? &lc->lru_tail : &lc->pin_tail;
+    int prev = s->lru_prev, next = s->lru_next;
+    if (prev) lc->slots[prev - 1].lru_next = next;
+    else *head = next;
+    if (next) lc->slots[next - 1].lru_prev = prev;
+    else *tail = prev;
+    s->lru_prev = 0;
+    s->lru_next = 0;
+    s->lru_list = 0;
+}
+
+static void lcache_lru_push_head(LCache *lc, int idx) {
+    Slot *s = &lc->slots[idx];
+    lcache_lru_unlink(lc, idx);
+    uint8_t list = s->pinned ? 2 : 1;
+    int *head = list == 1 ? &lc->lru_head : &lc->pin_head;
+    int *tail = list == 1 ? &lc->lru_tail : &lc->pin_tail;
+    int h = *head;
+    s->lru_prev = 0;
+    s->lru_next = h;
+    s->lru_list = list;
+    if (h) lc->slots[h - 1].lru_prev = idx + 1;
+    else *tail = idx + 1;
+    *head = idx + 1;
+}
+
+static void lcache_set_pinned(LCache *lc, int idx, int pinned) {
+    Slot *s = &lc->slots[idx];
+    if (s->pinned == pinned) return;
+    s->pinned = pinned;
+    if (s->lru_list) lcache_lru_push_head(lc, idx);
+}
+
+static void lcache_lru_relocate(LCache *lc, int new_idx) {
+    Slot *s = &lc->slots[new_idx];
+    if (!s->lru_list) return;
+    int *head = s->lru_list == 1 ? &lc->lru_head : &lc->pin_head;
+    int *tail = s->lru_list == 1 ? &lc->lru_tail : &lc->pin_tail;
+    if (s->lru_prev) lc->slots[s->lru_prev - 1].lru_next = new_idx + 1;
+    else *head = new_idx + 1;
+    if (s->lru_next) lc->slots[s->lru_next - 1].lru_prev = new_idx + 1;
+    else *tail = new_idx + 1;
+}
+
 static void cache_hide(Model *m, int layer, Slot *s) {
+    LCache *lc = &m->cache[layer];
     cache_unindex(m, layer, s);
+    lcache_lru_unlink(lc, (int)(s - lc->slots));
     s->eid = -1;
 }
 
@@ -282,6 +337,7 @@ static void cache_publish(Model *m, int layer, Slot *s, int eid) {
     s->eid = eid;
     if (lc->slot_by_expert && eid >= 0 && eid < m->c.n_experts)
         lc->slot_by_expert[eid] = (int)(s - lc->slots);
+    lcache_lru_push_head(lc, (int)(s - lc->slots));
 }
 
 /* A slot being read keeps the index entry of the expert it is loading, marked
@@ -1362,15 +1418,39 @@ static void ehit_mark(Model *m, int layer, int eid) {
 
 /* The unpinned slot a full layer cache gives up (caller holds g_pilot_mx), never one
  * being loaded or read: the least recently used, or before it the least recently used
- * of those whose expert the Vulkan tier holds. -1 when there is none. */
+ * of those whose expert the Vulkan tier holds. -1 when there is none.
+ * Walks from lru_tail (oldest first) in O(1) without scanning all cap slots. */
 static int olmoe_victim(const LCache *lc, int layer) {
-    int lru = -1, dev = -1;
-    for (int i = 0; i < lc->n; i++) {
-        if (lc->slots[i].pinned || lc->slots[i].eid < 0 || lc->slots[i].busy) continue;
-        if (vkt_ram_first(layer, lc->slots[i].eid)) { if (dev < 0 || lc->slots[i].used < lc->slots[dev].used) dev = i; continue; }
-        if (lru < 0 || lc->slots[i].used < lc->slots[lru].used) lru = i;
+    int lru = -1;
+#ifdef COLI_VULKAN
+    const int check_dev = vkt_devices() > 0;
+#else
+    const int check_dev = 0;
+#endif
+    for (int cur = lc->lru_tail; cur; cur = lc->slots[cur - 1].lru_prev) {
+        int i = cur - 1;
+        const Slot *s = &lc->slots[i];
+        if (s->pinned || s->eid < 0 || s->busy) continue;
+        if (check_dev && vkt_ram_first(layer, s->eid)) return i;
+        if (lru < 0) {
+            lru = i;
+            if (!check_dev) return lru;
+        }
     }
-    return dev >= 0 ? dev : lru;
+    return lru;
+}
+/* Fallback victim when all unpinned slots are busy or empty (caller holds g_pilot_mx):
+ * oldest non-in-flight, non-busy slot (may be pinned). */
+static int olmoe_victim_any(const LCache *lc) {
+    for (int cur = lc->pin_tail; cur; cur = lc->slots[cur - 1].lru_prev) {
+        int i = cur - 1;
+        if (lc->slots[i].eid >= 0 && !lc->slots[i].busy) return i;
+    }
+    for (int cur = lc->lru_tail; cur; cur = lc->slots[cur - 1].lru_prev) {
+        int i = cur - 1;
+        if (lc->slots[i].eid >= 0 && !lc->slots[i].busy) return i;
+    }
+    return -1;
 }
 static void expert_get(Model *m, int layer, int eid, Slot **out) {
     LCache *lc = &m->cache[layer];
@@ -1386,6 +1466,7 @@ static void expert_get(Model *m, int layer, int eid, Slot **out) {
     }
     if (hit) {
         m->hits++; hit->used = ++m->clock; hit->busy++; *out = hit;
+        lcache_lru_push_head(lc, (int)(hit - lc->slots));
         if (m->last_access) m->last_access[layer * m->c.n_experts + eid] = m->clock;
         pthread_mutex_unlock(&g_pilot_mx);
         return;
@@ -1401,12 +1482,9 @@ static void expert_get(Model *m, int layer, int eid, Slot **out) {
          * Vulkan tier holds goes first (vkt_ram_first: no second copy when RAM is short) */
         int lru = olmoe_victim(lc, layer);
         if (lru < 0) {
-            /* All slots are pinned, in-flight or busy; find oldest non-in-flight slot
+            /* All unpinned slots are busy or absent; find oldest non-in-flight slot
              * (may be pinned, but never select one currently being loaded or read). */
-            for (int i = 0; i < lc->n; i++) {
-                if (lc->slots[i].eid < 0 || lc->slots[i].busy) continue; /* never evict in-flight */
-                if (lru < 0 || lc->slots[i].used < lc->slots[lru].used) lru = i;
-            }
+            lru = olmoe_victim_any(lc);
         }
         while (lru < 0) {
             /* EVERY slot is in flight: each buffer is owned by an unlocked pread
@@ -1419,10 +1497,7 @@ static void expert_get(Model *m, int layer, int eid, Slot **out) {
             pthread_mutex_unlock(&g_pilot_mx);
             sleep_ms(1);
             pthread_mutex_lock(&g_pilot_mx);
-            for (int i = 0; i < lc->n; i++) {
-                if (lc->slots[i].eid < 0 || lc->slots[i].busy) continue;
-                if (lru < 0 || lc->slots[i].used < lc->slots[lru].used) lru = i;
-            }
+            lru = olmoe_victim_any(lc);
         }
         s = &lc->slots[lru];
         s->pinned = 0;
@@ -1435,8 +1510,8 @@ static void expert_get(Model *m, int layer, int eid, Slot **out) {
     load_expert_merged(m, layer, eid, s);
 
     pthread_mutex_lock(&g_pilot_mx);
-    cache_publish(m, layer, s, eid);
     s->pinned = m->is_pinned[layer * c->n_experts + eid];
+    cache_publish(m, layer, s, eid);
     s->used = ++m->clock;
     s->busy++;
     if (m->last_access) m->last_access[layer * c->n_experts + eid] = m->clock;
@@ -1561,12 +1636,11 @@ static void kv_room_fit(Model *m, int positions) {
         lc->cap = cap; shrunk = 1;
         while (lc->n > cap) {
             int v = -1;
-            for (int i = 0; i < lc->n; i++) {
-                Slot *s = &lc->slots[i];
-                if (s->eid < 0 || s->busy) continue;
-                if (v < 0 || s->pinned < lc->slots[v].pinned ||
-                    (s->pinned == lc->slots[v].pinned && s->used < lc->slots[v].used)) v = i;
+            for (int cur = lc->lru_tail; cur; cur = lc->slots[cur - 1].lru_prev) {
+                int i = cur - 1;
+                if (!lc->slots[i].pinned && lc->slots[i].eid >= 0 && !lc->slots[i].busy) { v = i; break; }
             }
+            if (v < 0) v = olmoe_victim_any(lc);
             Slot *last = &lc->slots[lc->n - 1];
             if (v < 0 || (v != lc->n - 1 && (last->eid < 0 || last->busy))) {
                 /* the slot to free or the one to move into its place is being
@@ -1577,10 +1651,12 @@ static void kv_room_fit(Model *m, int positions) {
                 continue;
             }
             Slot *s = &lc->slots[v];
+            lcache_lru_unlink(lc, v);
             cache_unindex(m, l, s);
             free(s->g); free(s->gs);   /* the two blocks slot_ensure_allocated made */
             if (s != last) {
                 *s = *last;
+                lcache_lru_relocate(lc, v);
                 if (lc->slot_by_expert && s->eid >= 0 && s->eid < c->n_experts)
                     lc->slot_by_expert[s->eid] = v;
             }
@@ -1642,7 +1718,7 @@ static void pin_hot_experts(Model *m) {
             int found = 0;
             pthread_mutex_lock(&g_pilot_mx);
             Slot *resident = slot_indexed(m, l, eid);
-            if (resident) { resident->pinned = 1; found = 1; }
+            if (resident) { lcache_set_pinned(&m->cache[l], (int)(resident - m->cache[l].slots), 1); found = 1; }
             pthread_mutex_unlock(&g_pilot_mx);
             if (!found && g_pilot > 0) {
                 /* Only enqueue when the prefetch worker is active (PILOT>0). */
@@ -2433,8 +2509,8 @@ static void pilot_realload(Model *m, int layer, int eid) {
     load_expert_merged(m, layer, eid, s);
 
     pthread_mutex_lock(&g_pilot_mx);
-    cache_publish(m, layer, s, eid);
     s->pinned = m->is_pinned[layer * c->n_experts + eid];
+    cache_publish(m, layer, s, eid);
     s->used = ++m->clock;
     if (m->last_access) m->last_access[layer * c->n_experts + eid] = m->clock;
     m->is_queued[layer * c->n_experts + eid] = 0;

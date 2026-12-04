@@ -167,6 +167,9 @@ static inline hipError_t cudaGraphInstantiate(hipGraphExec_t *exec,
 #define cudaHostRegister         hipHostRegister      /* the qwen36 tier's host pool */
 #define cudaHostRegisterPortable hipHostRegisterPortable
 #define cudaHostUnregister       hipHostUnregister
+#define cudaPointerAttributes    hipPointerAttribute_t /* cu_xb.cu: page-locked host checks */
+#define cudaMemoryTypeHost       hipMemoryTypeHost
+#define cudaPointerGetAttributes hipPointerGetAttributes
 #define cudaMemcpyDefault        hipMemcpyDefault
 #define cudaMemcpyHostToHost     hipMemcpyHostToHost
 #define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
