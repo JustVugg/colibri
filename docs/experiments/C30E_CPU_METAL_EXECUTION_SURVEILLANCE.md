@@ -1,14 +1,13 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Current E1 handoff (2026-12-04):** The accepted
-[engineering and scope proposal](#e1-engineering-and-scope-decision-proposal)
-now has a [bounded implementation and negative-control checkpoint](#e1-bounded-implementation-checkpoint).
-Synthetic controls distinguish actual Metal completion from injected
-caller-visible failure, preserve CPU fallback and validate coherent metadata
-snapshots. They do **not** observe a device fault or qualify a target model.
-Profile exclusions and numerical/reference policy still require independent
-disposition. **E1 remains unqualified.** The full-target diagnostic
-authorization is spent.
+**Current E1 handoff (2026-12-04):** The
+[focused V2 closeout and executable checklist](#e1-focused-v2-closeout-and-executable-checklist)
+follows the accepted [bounded implementation](#e1-bounded-implementation-checkpoint).
+V2 is now explicitly opt-in; a native IQ2 down consumption omission and
+non-current record failure are corrected. Bounded synthetic evidence is
+not a device fault or target-model qualification. Profile deferrals and
+numerical/reference policy still need independent decisions.
+**E1 remains unqualified.** The full-target diagnostic authorization is spent.
 
 **Historical resume anchor (2026-12-04; checkout verified at `82f67777`):** branch
 `feature-IQ2_XXS`, HEAD and remote
@@ -4545,6 +4544,207 @@ authorize any necessary target measurements under the original target
 safety gates. C30d 19-region/privacy evidence, actual device-error
 behavior, additional speculative state and final independent
 qualification remain open. **E1 remains unqualified. No E2, C31 or Hy4.**
+
+#### E1 focused V2 closeout and executable checklist
+
+**Review base `1047d823`; scope:** source/fixture corrections only. This
+checkpoint adds no production arithmetic, model tolerance, new backend
+capability or qualification authority. Historical E1/C30d counters, public
+boolean IQ2 APIs, CPU KV and the normal Metal speculation refusal remain
+unchanged. The fixture runner explicitly sets `Q36_E1_ACCOUNTING=1` for
+the controls below; opt-out overhead uses `0`. Full target, service and
+device-loss runs were not executed.
+
+**1. Enablement, storage and measured cost.** The prior static 128-entry
+TLS array was `2,383,872` bytes per Metal Qwen thread on this arm64 ABI,
+even when unused. `sizeof(e1_iq2_op_v2)` is now `18,624` bytes and an
+entry `18,640`; the 128-entry pool is `2,385,920` bytes. A TLS pointer
+is NULL until the *first enabled operation*; `Q36_E1_ACCOUNTING` is
+cached once for the serialized forward owner's process lifetime. With
+accounting off, begin, observe, CPU settlement and acceptance only take
+the cached branch, allocate **zero** pool bytes and do not update v2
+totals; the legacy ledger still runs as before. With accounting on,
+`calloc` reserves one 2.276 MiB bounded pool per participating thread;
+reusing an entry clears only the 184-byte scalar prefix and two trailing
+flags, not the 256-command/256-slice arrays. The longest theoretical
+acceptance search is 128 entries × 256 slices (plus a bounded slice
+disposition scan); a missing consumer is reported as pending, not silently
+counted as consumed. Capacity failure marks observer-invalid and does
+not change the inference result.
+
+The bounded CPU-only observer microbenchmark (`2,000` operations ×
+`7` rounds per case, medians; synthetic success observation, **no
+engine/Metal init or model**) is in
+`/Users/creemac/colibri/c30e-e1-evidence/safety/iq2-v2-overhead-off-20261204-v3/`
+and sibling `iq2-v2-overhead-on-20261204-v3/`. Both monitored results
+were valid, exit 0, no stop/cleanup signal. Off: pool `0`, first
+begin/settle `41 ns`, direct-CPU branch `2 ns/op`, synthetic
+publish/accept branch `4 ns/op`. On: pool `2,385,920`, first
+begin/settle `21,708 ns`, direct-CPU record `72 ns/op`, synthetic
+publish/accept record `95 ns/op`; accepting the last of 128 *one-slice*
+pending records took median `375 ns`. Off's one-shot tail was below
+the timer's reported resolution and printed `0`; **not** a zero-cost
+claim. These are microbenchmark observations with short-loop,
+compiler/thermal and clock uncertainty, not latency budgets or
+model-level overhead. The pathological 128×256 search was not timed.
+
+**2. Boundary and failure audit.** Entry is captured at the individual
+`matmul_d`, gate/up pair, gathered multi or native down helper before
+the backend attempt. A backend observation is folded only after its
+actual commit/wait/copy path returns; the private result retains
+submission, observed terminal, effective injected terminal, refusal
+and publication separately. `matmul_d` accepts after scale/handoff;
+decode gate/up accepts both slices at activation, grouped/prefill accepts
+each chunk's gate/up slice before activation, and the optional native IQ2
+down now accepts its own `Y[k]` slice in the expert-ordered routed
+accumulation before scale/read. This down success boundary was missing
+at `1047d823`; target down inventory is not IQ2, so the new test is
+an isolated eligible **synthetic** path, not D5 authorization.
+Whole-operation CPU fallback discards only actually published slices
+and confirms CPU work after the CPU helper succeeds; no failed
+command's output becomes published. The no-backend CPU path now
+reports `CPU_DIRECT` separately from `CPU_RECOMPUTED` after any
+observed backend attempt. Prior helper-return counters retain their
+historical meanings.
+
+The non-current finalization and acceptance error paths now invalidate
+the **record passed to them**, not whichever later operation happens to
+be active. Repeating a consumed slice while the same operation still has
+other pending slices is observer-invalid, without disrupting the newer
+active operation. Missing consumer evidence remains a live pending record,
+with `pending_published` and `pending_consumer_unknown` dots in the v2
+report; a phase/report snapshot cannot claim that work as selected GPU.
+This is not a complete terminal outcome for a permanently abandoned
+operation: cancellation/orphan finalization is still a closeout gap,
+not an inference failure. Observer allocation/capacity/contradiction
+and cumulative overflow mark v2 `invalid` and suppress that
+operation's v2 totals without aborting production computation; a
+failed CPU inference still does not call `cpu_done` and remains an
+inference failure. The validator rejects duplicate acceptance and
+output overlap, and now reconciles **each published command's own
+slice units** to its covered units, even for incomplete evidence;
+equal aggregate dots cannot hide reassignment to the wrong command.
+Unobserved submission, terminal, publication and consumer remain
+separate unknowns, not zero-valued successful bins. Cumulative totals
+preflight every destination under the small v2 totals lock before
+publishing any; a synthetic `UINT64_MAX` counter confirms no partial
+wrap. No lock is held across inference, Metal completion or CPU copies.
+
+| Reused or changed control | Objective result |
+|---|---|
+| `/Users/creemac/colibri/c30e-e1-evidence/safety/iq2-closeout-terminal-20261204-v5/` | **PASS**, monitored, exit 0: historical four terminal lines unchanged; injected `Completed→effective Error` remains clearly simulated. Additional tests: command-specific slice reassignment and duplicate acceptance rejected (including a live partially consumed operation), unknown status/publication retained, synthetic native down not selected before routed accumulation, non-current finalization/acceptance errors preserve the newer active record, cumulative overflow fails observer-only, successful typed GEMV/GEMM/multi remain byte/boolean-compatible. A pre-consumption snapshot explicitly reports `pending=1 pending_published=2 pending_consumer_unknown=2`; after acceptance the entry finalizes. |
+| `/Users/creemac/colibri/c30e-e1-evidence/safety/iq2-closeout-pre-submit-20261204-v1/` | **PASS**, monitored: second GEMV and later chunk pre-submit refusals show no failed command submission, prior published slices discarded, CPU outputs byte-match. |
+| `/Users/creemac/colibri/c30e-e1-evidence/safety/iq2-closeout-dense-refusal-20261204-v1/` | **PASS**, monitored: registered owner remains held through CPU fallback and free; no false submitted/completed work. |
+
+All five final control runs above (three terminal/refusal and two overhead)
+met fixture admission (free `76–77%`, swap `1205.12 MiB`), minimum
+sampled free `77%`, swap peak `1205.125 MiB`, zero sampled swap
+growth, no monitor stop, signal or surviving child. These bounds
+exclude full-model causal or device-fault claims.
+
+**3. Metadata read/write/reset audit (no backend redesign).** The
+count/byte pair is accessed only through `tensor_meta_add/remove/snapshot/
+reset` under `g_tensor_meta_mtx`. Writers cover generic QT handle
+publication, affine handle publication, copied IQ2 GEMV/GEMM
+publication, whole-slot registration, tensor/slot destruction and
+shutdown reset; a generation stamp prevents old-handle subtraction
+after reinit. The paired `coli_metal_stats` reader takes that one lock
+and never queries a device on closed admission. Count/byte units remain
+QT weight-only, affine full resident charge, slot full length.
+Attention count/latency writes and both getters use the attention
+mutex; timestamps are captured before acquisition and there is no
+unsynchronized attention reset. MoE count/timing readers and writers
+retain `g_moe_stats_mtx`; residency flush read/add uses
+`g_resset_mtx`, while availability writes happen under lifecycle
+init/shutdown and the getter holds a live call admission. Registration
+holds lifecycle before adding residency; unregister joins the
+shutdown retirement before teardown resets the flag. No metadata
+lock spans encode, wait, copy, slab owner drain or another stats
+domain. The terminal fixture's 32-round paired snapshot and
+shutdown/reopen stale-generation control pass; existing lease
+retirement and independent registration prove progress in their
+demonstrated interleaving. Raw `tensor_bytes`/handle ownership and
+orphaned async terminals still have the separate contracts in B
+above. No concurrent model destruction or actual GPU loss was tested.
+
+**4. Minimum real synthetic dispatch control required for profile
+sign-off (identified, not yet demonstrated):** build one *isolated*
+Qwen CLI/serve-equivalent synthetic harness with the **same** linked
+Qwen source, compile options, backend object and optional qpack
+objects as the intended observation binary. Bind `sha256` of those
+objects, linked binary, source inputs, SDK/device and a fresh,
+non-inherited effective environment; no GGUF target or service.
+Run one fixed S=1 and one S>1 routed synthetic gate/up step on
+registered slabs (plus dense IQ2 and an ineligible-format CPU
+fallback). Observe real mapped registration/owner holds, committed
+commands, `Completed`, publication, activation consumption, CPU KV
+authoritativeness and complete D1–D4 guards; count exact entry
+calls to optional affine/qpack, fused layer GU, generic sync/async
+MoE, fused attention, GPU KV, GPU down, spinner/residency,
+untracked hazards and alternate tiers. Require zero excluded
+dispatch **and** a positive retained path. A negative control must
+reject each injected forbidden configuration *before* engine launch;
+do not call an excluded unsafe shader to prove exclusion. Reuse
+`c/tools/c30e_e1_observation_profile.py --check-only --spec ...`
+for manifest refusal, and the existing monitored real-Metal
+terminal/pre-submit fixture as a lease/outcome component. Neither a
+self-asserted manifest, a different fixture link nor an unobserved
+zero counter authenticates the desired runtime. A bound launch
+record and independently verified call graph are still needed.
+
+**5. Executable E1 closeout checklist (do not execute target arms
+without fresh authorization).**
+
+1. **Done, bounded:** verify each private `result.json` `valid=true`,
+   source/build/input hashes, declared terminal lines, no cleanup
+   signals and monitoring thresholds; replay pure
+   `python3 c/tests/c30e_e1_observation_profile_test.py`.
+   For changed code only, set `OUT` to a **new** directory outside
+   the checkout and run, for example,
+   `python3 c/tools/c30e_e1_terminal_fixture.py --fixture terminal --out "$OUT"`;
+   select `pre-submit`, `dense-refusal` or `overhead` instead of
+   `terminal` for the corresponding independent fixture.
+   Overhead's two fresh process arms require `--accounting 0` and
+   `--accounting 1` respectively. The runner enforces free≥40%,
+   swap≤3400 MiB admission, free<20% / swap growth>256 MiB / 30 s
+   stops and owned-process cleanup.
+2. **Not done:** implement/bind the single synthetic same-link
+   dispatch control just described, including the zero-count
+   exclusions and positive D1–D4 routes. Deny a changed executable,
+   snapshot/layout, environment, failed registration or missing
+   consumer; preserve all retained shared infrastructure.
+3. **Decision needed:** explicitly defer optional *layer-wide* GU
+   fusion while keeping gathered D3 multi, qpack/affine dispatch
+   while keeping linked/init and metadata obligations, generic
+   asynchronous MoE while keeping shared admission and retirement,
+   and **dynamic CPU/Metal alternation** while qualifying approved
+   pinned arms. If original D3 is interpreted to require layer-wide
+   fusion, its exclusion is a **scope revision**, not a passed D3
+   row. No optional exclusion waives a reachable shared defect.
+4. **Not done:** independent review of the original D1–D4
+   inventory/format guards, C30d 19-region/privacy and cleanup
+   compatibility, real terminal error/device-loss limitation,
+   no-orphan ownership and profile authority. Record each
+   pass/fail/incomplete bin with source, negative control and bound
+   artifact; do not convert an incomplete observation to zero.
+5. **Blocked on approval:** choose strict or justified nonzero
+   *model* policy (separate integer/f32 kernel limits, pinned
+   reproducibility, cross-backend equivalence and exact speculative
+   transaction). The existing strict cross-backend top-choice
+   discrepancy `2/30` is **negative evidence**, not a new tolerance.
+   After a fresh reviewed target authorization only, use the
+   pre-registered finite numerical procedure in D above under
+   free≥40%, swap≤2600 MiB admission, free<20% /
+   swap>2900 MiB / 120 s stop and abort remaining arms.
+   No dynamic alternation, normal Metal verify enablement or target
+   run is authorized by this checklist.
+
+**Disposition requested:** approve or revise the V2 opt-in/overhead,
+down and consumer boundaries, command/slice/cumulative invariants,
+metadata audit, concrete same-link dispatch control and each named
+deferral/scope interpretation. Obtain numerical/reference approval
+and independent qualification separately. **E1 remains unqualified;
+no E2, C31 or Hy4 implementation.**
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

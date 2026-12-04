@@ -2,6 +2,7 @@
 """Build and run a selected synthetic IQ2 fixture under the E1 monitor."""
 import argparse
 import json
+import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -22,9 +23,14 @@ EXPECTED = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new directory outside the checkout")
-    parser.add_argument("--fixture", choices=("terminal", "pre-submit", "dense-refusal"),
+    parser.add_argument("--fixture", choices=("terminal", "pre-submit", "dense-refusal",
+                                               "overhead"),
                         default="terminal")
+    parser.add_argument("--accounting", choices=("0", "1"), default="1",
+                        help="overhead fixture only; all other controls require 1")
     args = parser.parse_args()
+    if args.fixture != "overhead" and args.accounting != "1":
+        parser.error("only overhead may disable V2 accounting")
     out = args.out.resolve()
     if out.is_relative_to(REPO):
         parser.error("--out must be outside the checkout")
@@ -32,7 +38,7 @@ def main():
         parser.error("Homebrew libomp is required")
     out.mkdir(parents=True, exist_ok=False)
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "OMP_NUM_THREADS": "1",
-           "Q36_IQ2_VERBOSE": "1"}
+           "Q36_IQ2_VERBOSE": "1", "Q36_E1_ACCOUNTING": args.accounting}
 
     def capture(*cmd):
         return subprocess.check_output(cmd, cwd=REPO, env=env, text=True, timeout=10).strip()
@@ -42,7 +48,7 @@ def main():
     stale = [line for line in processes.splitlines()
              if Path(line.strip().split(maxsplit=1)[-1]).name.startswith(
                  ("qwen36", "c30e-iq2-terminal", "c30e-iq2-pre-submit",
-                  "c30e-iq2-dense-refusal"))]
+                  "c30e-iq2-dense-refusal", "c30e-iq2-overhead"))]
     admitted = free is not None and swap is not None and free >= 40 and swap <= 3400 and not stale
     manifest = {
         "base_git_head": git_head(),
@@ -72,6 +78,7 @@ def main():
         "terminal": "c/tests/test_qwen36_iq2_terminal.c",
         "pre-submit": "c/tests/test_qwen36_iq2_fault_accounting.c",
         "dense-refusal": "c/tests/test_qwen36_iq2_dispatch_fallback.c",
+        "overhead": "c/tests/test_qwen36_iq2_overhead.c",
     }[args.fixture]
     commands = [
         ["clang++", "-std=gnu++17", "-fobjc-arc", *common,
@@ -123,17 +130,31 @@ def main():
             "later chunk refusal: CPU-completed=130 discarded-GPU=128 outputs-identical=yes",
         ]
         lines = [line for line in log.read_text().splitlines() if line in expected_lines]
-    else:
+    elif args.fixture == "dense-refusal":
         expected_lines = [
             "registered IQ2 backend dispatch failure -> CPU fallback drains before free: ok"
         ]
         lines = [line for line in log.read_text().splitlines() if line in expected_lines]
+    else:
+        expected_lines = None
+        lines = [line for line in log.read_text().splitlines() if line.startswith("OVERHEAD ")]
+        if len(lines) != 1 or not re.fullmatch(
+                rf"OVERHEAD enabled={args.accounting} op_bytes=\d+ pool_bytes=\d+ "
+                r"init_ns=\d+ cpu_ns_per_op=\d+ accept_ns_per_op=\d+ "
+                r"tail_ns_per_accept=\d+ invalid=0",
+                lines[0] if lines else ""):
+            lines = []
     manifest["memory"], manifest["terminal_results"] = memory, lines
     manifest["run_sha256"] = {p.name: digest(p) for p in (log, observations)}
-    manifest["valid"] = (memory["exit"] == 0 and memory["stop"] is None and
+    pending_ok = args.fixture != "terminal" or any(
+        "[qwen36 c30e-e1-iq2-v2]" in line and "pending=1" in line and
+        "pending_published=2" in line and "pending_consumer_unknown=2" in line
+        for line in log.read_text().splitlines())
+    manifest["valid"] = (memory["exit"] == 0 and memory["stop"] is None and pending_ok and
                          memory["cleanup"].get("children_before_cleanup") == [] and
                          memory["cleanup"].get("live_children_after_signals") == [] and
-                         memory["cleanup"].get("signals") == [] and lines == expected_lines and
+                          memory["cleanup"].get("signals") == [] and
+                          (len(lines)==1 if expected_lines is None else lines == expected_lines) and
                          all(digest(Path(p)) == sha for p, sha in manifest["input_sha256"].items()) and
                          all(digest(out / p) == sha for p, sha in manifest["build_sha256"].items()))
     save()

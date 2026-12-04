@@ -39,6 +39,7 @@
 #define Q36_ATTN_SGEMM_AVAILABLE 0
 #endif
 #include "c30e_e1_iq2_accounting.h"
+#include <limits.h>
 #ifdef COLI_METAL
 #include "c30e_e1_iq2_result.h"
 #endif
@@ -146,8 +147,19 @@ typedef struct {
     const float *output;
     int live;
 } Q36E1V2Entry;
-static _Thread_local Q36E1V2Entry g_q36_e1_v2_entries[128];
+/* Zero TLS reservation on an uninstrumented thread. Allocate the bounded
+ * record pool only after explicit opt-in, once per serialized forward owner. */
+static _Thread_local Q36E1V2Entry *g_q36_e1_v2_entries;
 static _Thread_local int g_q36_e1_v2_active = -1;
+static int q36_e1_v2_on(void) {
+    static int on=-1;
+    if (on<0) {
+        const char *e=getenv("Q36_E1_ACCOUNTING");
+        on=e && *e && *e!='0';
+    }
+    return on;
+}
+static pthread_mutex_t g_q36_e1_v2_totals_lock=PTHREAD_MUTEX_INITIALIZER;
 static unsigned long long g_q36_e1_v2_consumed[Q36_PERF_PHASES];
 static unsigned long long g_q36_e1_v2_discarded[Q36_PERF_PHASES];
 static unsigned long long g_q36_e1_v2_completed_unpublished[Q36_PERF_PHASES];
@@ -156,6 +168,8 @@ static unsigned long long g_q36_e1_v2_completed[Q36_PERF_PHASES];
 static unsigned long long g_q36_e1_v2_published[Q36_PERF_PHASES];
 static unsigned long long g_q36_e1_v2_error[Q36_PERF_PHASES];
 static unsigned long long g_q36_e1_v2_cpu[Q36_PERF_PHASES];
+static unsigned long long g_q36_e1_v2_cpu_recomputed[Q36_PERF_PHASES];
+static unsigned long long g_q36_e1_v2_cpu_direct[Q36_PERF_PHASES];
 static unsigned long long g_q36_e1_v2_unknown[Q36_PERF_PHASES];
 static unsigned long long g_q36_e1_v2_publication_unknown[Q36_PERF_PHASES];
 static unsigned long long g_q36_e1_v2_submission_unknown[Q36_PERF_PHASES];
@@ -164,24 +178,46 @@ static unsigned long long g_q36_e1_v2_commands[Q36_PERF_PHASES];
 static unsigned long long g_q36_e1_v2_injected[Q36_PERF_PHASES];
 static unsigned long long g_q36_e1_v2_operations, g_q36_e1_v2_invalid;
 
-static void q36_e1_v2_fail(const char *where) {
-    __sync_fetch_and_add(&g_q36_e1_v2_invalid, 1ULL);
+static void q36_e1_v2_fail_entry(Q36E1V2Entry *p, const char *where) {
+    pthread_mutex_lock(&g_q36_e1_v2_totals_lock);
+    if (g_q36_e1_v2_invalid!=ULLONG_MAX) ++g_q36_e1_v2_invalid;
+    pthread_mutex_unlock(&g_q36_e1_v2_totals_lock);
     fprintf(stderr,"[qwen36] E1 v2 invalid %s\n",where);
     /* Accounting failure must not change production arithmetic or turn a
      * safe CPU fallback into a process abort. Expose invalid evidence and
      * discard only this observer record. The legacy path continues. */
-    if (g_q36_e1_v2_active>=0) {
-        g_q36_e1_v2_entries[g_q36_e1_v2_active].live=0;
+    if (p) { p->live=0; p->output=NULL; }
+    if (g_q36_e1_v2_active>=0 && g_q36_e1_v2_entries &&
+        p == &g_q36_e1_v2_entries[g_q36_e1_v2_active])
         g_q36_e1_v2_active=-1;
-    }
+}
+static void q36_e1_v2_fail(const char *where) {
+    Q36E1V2Entry *p=g_q36_e1_v2_active>=0 && g_q36_e1_v2_entries
+        ? &g_q36_e1_v2_entries[g_q36_e1_v2_active] : NULL;
+    q36_e1_v2_fail_entry(p,where);
 }
 static void q36_e1_v2_begin(uint64_t matrices, uint64_t S, uint64_t O,
                              const float *output) {
+    if (!q36_e1_v2_on()) return;
+    if (!g_q36_e1_v2_entries) {
+        g_q36_e1_v2_entries=calloc(128,sizeof *g_q36_e1_v2_entries);
+        if (!g_q36_e1_v2_entries) {
+            g_q36_e1_v2_active=-1;
+            q36_e1_v2_fail("pool allocation");
+            return;
+        }
+    }
     uint64_t units;
-    if (!e1_iq2_work_units(matrices,S,O,&units)) { q36_e1_v2_fail("geometry"); return; }
+    if (!e1_iq2_work_units(matrices,S,O,&units)) {
+        g_q36_e1_v2_active=-1;
+        q36_e1_v2_fail("geometry"); return;
+    }
     int i;
     for (i=0;i<128 && g_q36_e1_v2_entries[i].live;i++);
-    if (i==128) { q36_e1_v2_fail("pending capacity"); return; }
+    if (i==128) {
+        g_q36_e1_v2_active=-1;
+        q36_e1_v2_fail("pending capacity"); return;
+    }
     Q36E1V2Entry *p=&g_q36_e1_v2_entries[i];
     if (!e1_iq2_op_v2_init(&p->op,q36_e1_phase(),units))
         { q36_e1_v2_fail("begin"); return; }
@@ -189,7 +225,8 @@ static void q36_e1_v2_begin(uint64_t matrices, uint64_t S, uint64_t O,
     g_q36_e1_v2_active=i;
 }
 static void q36_e1_v2_observe(const ColiIq2Result *r, uint64_t units,
-                             float *const *outputs, int count, uint64_t slice_units) {
+                              float *const *outputs, int count, uint64_t slice_units) {
+    if (!q36_e1_v2_on()) return;
     if (g_q36_e1_v2_active<0 || !r) { q36_e1_v2_fail("observation owner"); return; }
     e1_v2_observation o={r->submission,r->observed_terminal,r->effective_terminal,
                           r->publication,r->injected,
@@ -219,32 +256,43 @@ static void q36_e1_v2_finish(Q36E1V2Entry *p) {
     int complete=!a->unknown_units && !a->publication_unknown_units &&
         !a->published_unresolved_units;
     if (!e1_iq2_op_v2_finalize(a,complete))
-        { q36_e1_v2_fail("reconciliation"); return; }
+        { q36_e1_v2_fail_entry(p,"reconciliation"); return; }
     int phase=(int)a->phase;
-    __sync_fetch_and_add(&g_q36_e1_v2_consumed[phase],a->consumed_units);
-    __sync_fetch_and_add(&g_q36_e1_v2_discarded[phase],a->discarded_units);
-    __sync_fetch_and_add(&g_q36_e1_v2_completed_unpublished[phase],
-                         a->completed_unpublished_units);
-    __sync_fetch_and_add(&g_q36_e1_v2_submitted[phase],a->submitted_units);
-    __sync_fetch_and_add(&g_q36_e1_v2_completed[phase],a->completed_units);
-    __sync_fetch_and_add(&g_q36_e1_v2_published[phase],a->published_units);
-    __sync_fetch_and_add(&g_q36_e1_v2_error[phase],a->error_units);
-    __sync_fetch_and_add(&g_q36_e1_v2_cpu[phase],a->cpu_units);
-    __sync_fetch_and_add(&g_q36_e1_v2_unknown[phase],a->unknown_units);
-    __sync_fetch_and_add(&g_q36_e1_v2_publication_unknown[phase],
-                         a->publication_unknown_units);
-    __sync_fetch_and_add(&g_q36_e1_v2_submission_unknown[phase],
-                         a->submission_unknown_units);
-    __sync_fetch_and_add(&g_q36_e1_v2_slice_unknown[phase],
-                         a->published_unresolved_units);
-    __sync_fetch_and_add(&g_q36_e1_v2_commands[phase],a->submitted_commands);
-    __sync_fetch_and_add(&g_q36_e1_v2_injected[phase],a->injected_commands);
-    __sync_fetch_and_add(&g_q36_e1_v2_operations,1ULL);
+    /* The forward owner serializes finalization. Preflight *all* totals
+     * before publishing any; an overflow cannot wrap or publish a partial
+     * successful summary. */
+    unsigned long long *dest[]={
+        &g_q36_e1_v2_consumed[phase], &g_q36_e1_v2_discarded[phase],
+        &g_q36_e1_v2_completed_unpublished[phase],&g_q36_e1_v2_submitted[phase],
+        &g_q36_e1_v2_completed[phase],&g_q36_e1_v2_published[phase],
+        &g_q36_e1_v2_error[phase],&g_q36_e1_v2_cpu[phase],
+        &g_q36_e1_v2_cpu_recomputed[phase],&g_q36_e1_v2_cpu_direct[phase],
+        &g_q36_e1_v2_unknown[phase],&g_q36_e1_v2_publication_unknown[phase],
+        &g_q36_e1_v2_submission_unknown[phase],&g_q36_e1_v2_slice_unknown[phase],
+        &g_q36_e1_v2_commands[phase],&g_q36_e1_v2_injected[phase],
+        &g_q36_e1_v2_operations
+    };
+    uint64_t value[]={
+        a->consumed_units,a->discarded_units,a->completed_unpublished_units,
+        a->submitted_units,a->completed_units,a->published_units,
+        a->error_units,a->cpu_units,a->cpu_recomputed_units,a->cpu_direct_units,
+        a->unknown_units,a->publication_unknown_units,a->submission_unknown_units,
+        a->published_unresolved_units,a->submitted_commands,a->injected_commands,1
+    };
+    int overflow=0;
+    pthread_mutex_lock(&g_q36_e1_v2_totals_lock);
+    for (size_t i=0;i<sizeof value/sizeof value[0];i++)
+        if (value[i]>ULLONG_MAX-*dest[i]) { overflow=1; break; }
+    if (!overflow)
+        for (size_t i=0;i<sizeof value/sizeof value[0];i++) *dest[i]+=value[i];
+    pthread_mutex_unlock(&g_q36_e1_v2_totals_lock);
+    if (overflow) { q36_e1_v2_fail_entry(p,"cumulative overflow"); return; }
     p->live=0; p->output=NULL;
     if (g_q36_e1_v2_active>=0 &&
         p == &g_q36_e1_v2_entries[g_q36_e1_v2_active]) g_q36_e1_v2_active=-1;
 }
 static void q36_e1_v2_cpu_done(void) {
+    if (!q36_e1_v2_on()) return;
     if (g_q36_e1_v2_active<0) { q36_e1_v2_fail("CPU owner"); return; }
     Q36E1V2Entry *p=&g_q36_e1_v2_entries[g_q36_e1_v2_active];
     e1_iq2_op_v2 *a=&p->op;
@@ -257,18 +305,26 @@ static void q36_e1_v2_cpu_done(void) {
     q36_e1_v2_finish(p);
 }
 static void q36_e1_v2_accept(const float *output, uint64_t units) {
+    if (!q36_e1_v2_on() || !g_q36_e1_v2_entries) return;
     for (int i=0;i<128;i++) {
         Q36E1V2Entry *p=&g_q36_e1_v2_entries[i];
         if (!p->live || !p->output) continue;
-        int matched=0;
+        int matched=0, duplicate=0;
         for (unsigned j=0;j<p->op.slice_count;j++)
             if (p->op.slices[j].begin==(uintptr_t)output &&
-                p->op.slices[j].units==units &&
-                p->op.slices[j].disposition==E1_V2_SLICE_UNRESOLVED)
-                { matched=1; break; }
+                p->op.slices[j].units==units) {
+                if (p->op.slices[j].disposition==E1_V2_SLICE_UNRESOLVED)
+                    { matched=1; break; }
+                if (p->op.slices[j].disposition==E1_V2_SLICE_CONSUMED)
+                    duplicate=1;
+            }
+        if (duplicate && !matched) {
+            q36_e1_v2_fail_entry(p,"duplicate consumer");
+            return;
+        }
         if (!matched) continue;
         if (!e1_iq2_op_v2_dispose_slice(&p->op,output,units,E1_V2_SLICE_CONSUMED))
-            { q36_e1_v2_fail("consumer slice"); return; }
+            { q36_e1_v2_fail_entry(p,"consumer slice"); return; }
         if (p->op.consumed_units==p->op.units) q36_e1_v2_finish(p);
         return;
     }
@@ -321,7 +377,7 @@ static void q36_e1_iq2_record_matrices(uint64_t matrices, uint64_t S,
         /* No backend attempt (shape/disabled/activation preparation): the
          * caller's eventual cpu_done remains the only completion witness. */
         uint64_t v2_units;
-        if (g_q36_e1_v2_active < 0 &&
+        if (q36_e1_v2_on() && g_q36_e1_v2_active < 0 &&
             e1_iq2_work_units(matrices,S,O,&v2_units))
             q36_e1_v2_begin(matrices,S,O,NULL);
 #endif
@@ -487,10 +543,36 @@ static void q36_e1_iq2_report(void) {
     fprintf(stderr," units=output_row_dot_products\n");
 #ifdef COLI_METAL
     int pending=0;
-    for (int i=0;i<128;i++) pending+=g_q36_e1_v2_entries[i].live!=0;
+    uint64_t pending_published=0, pending_unresolved=0;
+    if (g_q36_e1_v2_entries)
+        for (int i=0;i<128;i++) {
+            Q36E1V2Entry *p=&g_q36_e1_v2_entries[i];
+            if (!p->live) continue;
+            pending++;
+            uint64_t pub=p->op.published_units, unresolved=pub;
+            if (p->op.consumed_units>unresolved ||
+                p->op.discarded_units>unresolved-p->op.consumed_units ||
+                p->op.published_unresolved_units>
+                    unresolved-p->op.consumed_units-p->op.discarded_units) {
+                pending_published=pending_unresolved=UINT64_MAX;
+                break;
+            }
+            unresolved-=p->op.consumed_units+p->op.discarded_units+
+                        p->op.published_unresolved_units;
+            if (pub>UINT64_MAX-pending_published ||
+                unresolved>UINT64_MAX-pending_unresolved) {
+                pending_published=pending_unresolved=UINT64_MAX;
+                break; /* saturated unknown, not a fabricated zero */
+            }
+            pending_published+=pub;
+            pending_unresolved+=unresolved;
+        }
     fprintf(stderr,"[qwen36 c30e-e1-iq2-v2] operations=%llu invalid=%llu pending=%d "
+                   "pending_published=%llu pending_consumer_unknown=%llu "
                    "coverage=bound_qwen_iq2_operations units=output_row_dot_products",
-            g_q36_e1_v2_operations,g_q36_e1_v2_invalid,pending);
+            g_q36_e1_v2_operations,g_q36_e1_v2_invalid,pending,
+            (unsigned long long)pending_published,
+            (unsigned long long)pending_unresolved);
     for (int i=E1_PHASE_PREFILL;i<=E1_PHASE_VERIFY;i++) {
         if (g_q36_e1_v2_submitted[i] || g_q36_e1_v2_cpu[i] ||
             g_q36_e1_v2_consumed[i] ||
@@ -502,7 +584,8 @@ static void q36_e1_iq2_report(void) {
                            "COMPLETED_UNPUBLISHED:%llu/ERROR:%llu/UNKNOWN:%llu/"
                            "SUBMISSION_UNKNOWN:%llu/PUBLICATION_UNKNOWN:%llu/"
                            "PUBLISHED_SLICE_UNKNOWN:%llu/"
-                           "CPU_DONE:%llu/COMMANDS:%llu/INJECTED:%llu",
+                           "CPU_DONE:%llu/CPU_RECOMPUTED:%llu/CPU_DIRECT:%llu/"
+                           "COMMANDS:%llu/INJECTED:%llu",
                     phase_name[i],g_q36_e1_v2_submitted[i],
                     g_q36_e1_v2_completed[i],g_q36_e1_v2_published[i],
                     g_q36_e1_v2_consumed[i],
@@ -511,7 +594,9 @@ static void q36_e1_iq2_report(void) {
                     g_q36_e1_v2_submission_unknown[i],
                     g_q36_e1_v2_publication_unknown[i],
                     g_q36_e1_v2_slice_unknown[i],
-                    g_q36_e1_v2_cpu[i],g_q36_e1_v2_commands[i],g_q36_e1_v2_injected[i]);
+                    g_q36_e1_v2_cpu[i],g_q36_e1_v2_cpu_recomputed[i],
+                    g_q36_e1_v2_cpu_direct[i],g_q36_e1_v2_commands[i],
+                    g_q36_e1_v2_injected[i]);
     }
     fputc('\n',stderr);
 #endif
@@ -7545,6 +7630,13 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     for (int a = 1; a < n; a++) { int v = ord[a], b = a; while (b > 0 && ids[ord[b - 1]] > ids[v]) { ord[b] = ord[b - 1]; b--; } ord[b] = v; }
     for (int j = 0; j < n; j++) {
         int k = ord[j]; float *ys = Y + (int64_t)k * D;
+#ifdef COLI_METAL
+        /* The optional native IQ2 down result is first accepted by the
+         * routed accumulation here, not when try_act returns. Target down
+         * formats are not IQ2; this also covers a synthetic eligible down. */
+        if (gx->hd==GQ_IQ2_XXS && q36_iq2_metal_enabled())
+            q36_e1_v2_accept(ys,(uint64_t)D);
+#endif
         if (gx->sd) for (int d = 0; d < D; d++) ys[d] *= gx->sd[ids[k]];
         if (m->L[layer].post_en) rmsnorm_scaled(ys, ys, m->L[layer].post_en, D, c->post_eps);   /* Muse Spark */
         for (int d = 0; d < D; d++) out[d] += w[k] * ys[d];

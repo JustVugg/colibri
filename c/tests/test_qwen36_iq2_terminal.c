@@ -123,6 +123,8 @@ static void check_terminal(enum Path path, const char *name, int rows, unsigned 
         g_q36_e1_v2_published[i] = 0;
         g_q36_e1_v2_error[i] = 0;
         g_q36_e1_v2_cpu[i] = 0;
+        g_q36_e1_v2_cpu_recomputed[i] = 0;
+        g_q36_e1_v2_cpu_direct[i] = 0;
         g_q36_e1_v2_commands[i] = 0;
         g_q36_e1_v2_injected[i] = 0;
     }
@@ -186,12 +188,14 @@ static void check_v2_validator(void) {
     assert(op.completed_units==2 && op.completed_unpublished_units==2 &&
            !op.published_units && op.injected_commands==1);
     assert(e1_iq2_op_v2_cpu_done(&op,2));
+    assert(op.cpu_recomputed_units==2 && !op.cpu_direct_units);
     assert(e1_iq2_op_v2_finalize(&op,1));
     observed = (e1_v2_observation){2,2,2,2,0,1}; /* actual terminal Error */
     assert(e1_iq2_op_v2_init(&op,E1_PHASE_DECODE,1));
     assert(e1_iq2_op_v2_observe(&op,&observed,E1_REASON_COMPLETION));
     assert(!op.completed_units && op.error_units==1 && !op.injected_commands);
     assert(e1_iq2_op_v2_cpu_done(&op,1) && e1_iq2_op_v2_finalize(&op,1));
+    assert(op.cpu_recomputed_units==1 && !op.cpu_direct_units);
     observed = (e1_v2_observation){0,0,0,0,0,1}; /* missing submission witness */
     assert(e1_iq2_op_v2_init(&op,E1_PHASE_DECODE,1));
     assert(e1_iq2_op_v2_observe(&op,&observed,E1_REASON_FAILURE_UNKNOWN));
@@ -218,6 +222,25 @@ static void check_v2_validator(void) {
     assert(e1_iq2_op_v2_publish_slice(&op,&one,1,sizeof one));
     assert(e1_iq2_op_v2_dispose_slice(&op,&one,1,E1_V2_SLICE_CONSUMED));
     assert(e1_iq2_op_v2_finalize(&op,1));
+    assert(e1_iq2_op_v2_init(&op,E1_PHASE_DECODE,1));
+    assert(e1_iq2_op_v2_cpu_done(&op,1));
+    assert(op.cpu_direct_units==1 && !op.cpu_recomputed_units);
+    assert(e1_iq2_op_v2_finalize(&op,1));
+    assert(e1_iq2_op_v2_init(&op,E1_PHASE_DECODE,1));
+    assert(e1_iq2_op_v2_observe(&op,&observed,E1_REASON_NONE));
+    assert(e1_iq2_op_v2_publish_slice(&op,&one,1,sizeof one));
+    assert(e1_iq2_op_v2_dispose_slice(&op,&one,1,E1_V2_SLICE_CONSUMED));
+    assert(!e1_iq2_op_v2_dispose_slice(&op,&one,1,E1_V2_SLICE_CONSUMED) &&
+           !op.valid); /* duplicate acceptance poisons, never counts twice */
+    assert(e1_iq2_op_v2_init(&op,E1_PHASE_DECODE,2));
+    observed = (e1_v2_observation){2,1,1,1,0,1};
+    float distinct[2]={0};
+    assert(e1_iq2_op_v2_observe(&op,&observed,E1_REASON_NONE));
+    assert(e1_iq2_op_v2_publish_slice(&op,distinct,1,sizeof(float)));
+    assert(e1_iq2_op_v2_observe(&op,&observed,E1_REASON_NONE));
+    assert(e1_iq2_op_v2_publish_slice(&op,distinct+1,1,sizeof(float)));
+    op.slices[1].command=0; /* total dots match, individual command does not */
+    assert(!e1_iq2_op_v2_finalize(&op,0) && !op.valid);
     assert(e1_iq2_op_v2_init(&op,E1_PHASE_DECODE,2));
     observed = (e1_v2_observation){2,1,1,1,0,2};
     assert(e1_iq2_op_v2_observe(&op,&observed,E1_REASON_NONE));
@@ -230,6 +253,87 @@ static void check_v2_validator(void) {
     observed = (e1_v2_observation){2,1,1,1,0,1};
     assert(!e1_iq2_op_v2_observe(&op,&observed,E1_REASON_NONE) && !op.valid);
     printf("V2 terminal-classification unknown overflow complete-case PASS\n");
+}
+
+static void check_noncurrent_failure_and_overflow(void) {
+    float first=0,second=0;
+    q36_e1_v2_begin(1,1,1,&first);
+    int old=g_q36_e1_v2_active;
+    assert(old>=0);
+    q36_e1_v2_begin(1,1,1,&second);
+    int current=g_q36_e1_v2_active;
+    assert(current>=0 && current!=old);
+    unsigned long long before=g_q36_e1_v2_invalid;
+    g_q36_e1_v2_entries[old].op.valid=0;
+    q36_e1_v2_finish(&g_q36_e1_v2_entries[old]);
+    assert(g_q36_e1_v2_invalid==before+1 &&
+           g_q36_e1_v2_active==current &&
+           g_q36_e1_v2_entries[current].live);
+    q36_e1_v2_cpu_done();
+    assert(!g_q36_e1_v2_entries[current].live);
+    q36_e1_v2_begin(1,1,1,&first);
+    old=g_q36_e1_v2_active;
+    ColiIq2Result observed={COLI_IQ2_SUBMITTED,COLI_IQ2_TERMINAL_COMPLETED,
+                             COLI_IQ2_TERMINAL_COMPLETED,COLI_IQ2_PUBLISHED,
+                             COLI_IQ2_REFUSAL_UNKNOWN,0};
+    float *out[1]={&first};
+    q36_e1_v2_observe(&observed,1,out,1,1);
+    q36_e1_v2_begin(1,1,1,&second);
+    current=g_q36_e1_v2_active;
+    g_q36_e1_v2_entries[old].op.published_units=0; /* force consumer mismatch */
+    q36_e1_v2_accept(&first,1);
+    assert(g_q36_e1_v2_active==current &&
+           g_q36_e1_v2_entries[current].live &&
+           !g_q36_e1_v2_entries[old].live &&
+           g_q36_e1_v2_invalid==before+2);
+    q36_e1_v2_cpu_done();
+    float pair[2]={0};
+    q36_e1_v2_begin(2,1,1,pair);
+    old=g_q36_e1_v2_active;
+    float *first_out[1]={pair}, *second_out[1]={pair+1};
+    q36_e1_v2_observe(&observed,1,first_out,1,1);
+    q36_e1_v2_observe(&observed,1,second_out,1,1);
+    g_q36_e1_v2_active=-1;
+    q36_e1_v2_accept(pair,1);
+    q36_e1_v2_begin(1,1,1,&second);
+    current=g_q36_e1_v2_active;
+    q36_e1_v2_accept(pair,1); /* repeat a consumed slice before up is read */
+    assert(g_q36_e1_v2_active==current &&
+           !g_q36_e1_v2_entries[old].live &&
+           g_q36_e1_v2_entries[current].live &&
+           g_q36_e1_v2_invalid==before+3);
+    q36_e1_v2_cpu_done();
+    unsigned long long operations=g_q36_e1_v2_operations;
+    unsigned long long cpu=g_q36_e1_v2_cpu[E1_PHASE_DECODE];
+    g_q36_e1_v2_cpu[E1_PHASE_DECODE]=ULLONG_MAX;
+    q36_e1_v2_begin(1,1,1,NULL);
+    q36_e1_v2_cpu_done();
+    assert(g_q36_e1_v2_cpu[E1_PHASE_DECODE]==ULLONG_MAX &&
+           g_q36_e1_v2_operations==operations &&
+           g_q36_e1_v2_invalid==before+4);
+    g_q36_e1_v2_cpu[E1_PHASE_DECODE]=cpu;
+    printf("V2 noncurrent failure and cumulative overflow PASS\n");
+}
+
+static void check_synthetic_down_accept(void) {
+    assert(coli_metal_register_checked(gate_weights,PAGE));
+    gq_act a={0};
+    assert(!gq_act_set(&a,input,1,WIDTH));
+    float down=sentinel, sum=0;
+    unsigned long long before=g_q36_e1_v2_consumed[E1_PHASE_DECODE];
+    assert(q36_iq2_xxs_metal_try_act(&down,gate_weights,GQ_IQ2_XXS,&a,1));
+    int pending=0;
+    for (int i=0;i<128;i++)
+        pending+=g_q36_e1_v2_entries[i].live &&
+                 g_q36_e1_v2_entries[i].output==&down;
+    assert(pending==1 && g_q36_e1_v2_consumed[E1_PHASE_DECODE]==before);
+    /* Mirrors moe_gq_decode's post-down routed-accumulation boundary. */
+    q36_e1_v2_accept(&down,1);
+    sum+=down;
+    assert(sum==down && g_q36_e1_v2_consumed[E1_PHASE_DECODE]==before+1);
+    gq_act_free(&a);
+    coli_metal_unregister(gate_weights);
+    puts("V2 synthetic eligible down acceptance PASS (not target D5)");
 }
 
 static void check_successful_consumption(void) {
@@ -275,6 +379,20 @@ static void check_successful_consumption(void) {
     assert(coli_metal_iq2_xxs_multi(a.q,a.d,2,mw,ml,2,WIDTH,1));
     assert(!memcmp(multi_gate,multi_gate_legacy,sizeof multi_gate) &&
            !memcmp(multi_up,multi_up_legacy,sizeof multi_up));
+    gq_act_free(&a);
+    assert(!gq_act_set(&a,input,1,WIDTH));
+    float pair_gate=sentinel,pair_up=sentinel;
+    assert(q36_iq2_xxs_metal_try2_act(&pair_gate,gate_weights,GQ_IQ2_XXS,
+                                      &pair_up,up_weights,GQ_IQ2_XXS,&a,1));
+    int pending=0;
+    for (int i=0;i<128;i++)
+        pending+=g_q36_e1_v2_entries[i].live &&
+            g_q36_e1_v2_entries[i].output==&pair_gate;
+    assert(pending==1);
+    q36_e1_iq2_report(); /* output not yet read: pending consumer is unknown */
+    q36_e1_v2_accept(&pair_gate,1);
+    q36_e1_v2_accept(&pair_up,1);
+    assert(!g_q36_e1_v2_invalid);
     gq_act_free(&a);
     coli_metal_unregister(gate_weights);
     coli_metal_unregister(up_weights);
@@ -349,6 +467,8 @@ int main(void) {
     check_terminal(GEMM, "standalone-gemm", 2, 1, 1, 0, 0);
     check_v2_validator();
     check_successful_consumption();
+    check_synthetic_down_accept();
+    check_noncurrent_failure_and_overflow();
     check_metadata();
     coli_metal_shutdown();
     return 0;

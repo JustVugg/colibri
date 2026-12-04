@@ -11,6 +11,7 @@
  * outcomes as failures. These functions do not observe execution themselves.
  */
 #include <stdint.h>
+#include <stddef.h>
 #include <string.h>
 
 typedef enum {
@@ -207,7 +208,7 @@ typedef struct {
     uint64_t submission_unknown_units;
     uint64_t published_units, completed_unpublished_units, publication_unknown_units;
     uint64_t consumed_units, discarded_units, published_unresolved_units;
-    uint64_t cpu_units;
+    uint64_t cpu_units, cpu_recomputed_units, cpu_direct_units;
     uint64_t submitted_commands, completed_commands, error_commands, unknown_commands;
     uint64_t injected_commands, submission_unknown_commands;
     unsigned command_count, slice_count;
@@ -227,8 +228,12 @@ static inline int e1_v2_invalid(e1_iq2_op_v2 *op) {
 }
 static inline int e1_iq2_op_v2_init(e1_iq2_op_v2 *op, e1_phase phase, uint64_t units) {
     if (!op || !units || phase < E1_PHASE_PREFILL || phase > E1_PHASE_VERIFY) return 0;
-    memset(op, 0, sizeof(*op));
-    op->phase = phase; op->units = units; op->valid = 1;
+    /* The command/slice arrays are written before reading up to their counts.
+     * Do not clear 18 KiB on every tiny operation; reset only the scalar
+     * prefix and the trailing state flags. */
+    memset(op, 0, offsetof(e1_iq2_op_v2, commands));
+    op->finalized = 0; op->valid = 1;
+    op->phase = phase; op->units = units;
     return 1;
 }
 /* Fold one command observation. Repeated physical attempts may exceed logical
@@ -315,6 +320,11 @@ static inline int e1_iq2_op_v2_publish_slice(e1_iq2_op_v2 *op, const void *out,
 static inline int e1_iq2_op_v2_dispose(e1_iq2_op_v2 *op, uint64_t units,
                                        e1_v2_slice_disposition d) {
     if (!op || !op->valid || op->finalized || !units) return e1_v2_invalid(op);
+    if (op->consumed_units > op->published_units ||
+        op->discarded_units > op->published_units-op->consumed_units ||
+        op->published_unresolved_units >
+            op->published_units-op->consumed_units-op->discarded_units)
+        return e1_v2_invalid(op);
     uint64_t unresolved = op->published_units - op->consumed_units - op->discarded_units -
                          op->published_unresolved_units;
     if (units > unresolved) return e1_v2_invalid(op);
@@ -341,7 +351,10 @@ static inline int e1_iq2_op_v2_dispose_slice(e1_iq2_op_v2 *op, const void *out,
 static inline int e1_iq2_op_v2_cpu_done(e1_iq2_op_v2 *op, uint64_t units) {
     if (!op || !op->valid || op->finalized || !units ||
         units != op->units || op->cpu_units) return e1_v2_invalid(op);
-    return e1_v2_add(&op->cpu_units, units);
+    if (!e1_v2_add(&op->cpu_units, units)) return e1_v2_invalid(op);
+    if (op->command_count)
+        return e1_v2_add(&op->cpu_recomputed_units, units);
+    return e1_v2_add(&op->cpu_direct_units, units);
 }
 /* `complete_evidence` asserts the full partition equalities. With incomplete
  * evidence the known bins and the unresolved remainder are retained and no
@@ -359,10 +372,25 @@ static inline int e1_iq2_op_v2_finalize(e1_iq2_op_v2 *op, int complete_evidence)
         op->published_unresolved_units >
             op->published_units - op->consumed_units - op->discarded_units ||
         op->cpu_units > op->units ||
+        op->cpu_direct_units > op->cpu_units ||
+        op->cpu_recomputed_units != op->cpu_units - op->cpu_direct_units ||
         op->error_units > op->submitted_units - op->completed_units ||
         op->unknown_units - op->submission_unknown_units >
             op->submitted_units - op->completed_units - op->error_units)
         return e1_v2_invalid(op);
+    for (unsigned i=0;i<op->command_count;i++) {
+        const e1_v2_command *cmd=&op->commands[i];
+        uint64_t covered=cmd->observation.covered_units, slices=0;
+        for (unsigned j=0;j<op->slice_count;j++)
+            if (op->slices[j].command==i) {
+                if (op->slices[j].units > covered-slices)
+                    return e1_v2_invalid(op);
+                slices+=op->slices[j].units;
+            }
+        if ((cmd->observation.publication==1 && slices!=covered) ||
+            (cmd->observation.publication!=1 && slices))
+            return e1_v2_invalid(op);
+    }
     if (complete_evidence) {
         uint64_t slice_units=0;
         for (unsigned i=0;i<op->slice_count;i++) {
