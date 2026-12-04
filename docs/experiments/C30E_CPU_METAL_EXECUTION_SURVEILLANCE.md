@@ -1,12 +1,13 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Current E1 handoff (2026-12-04):** The [authorized two-arm prefill
-diagnostic](#authorized-two-arm-first-prefill-diagnostic--completed) completed
-without a resource stop. Matched first-row gate/up inputs diverged at gate/up
-output; neither backend had outliers against the diagnostic rounding envelope.
-The Metal pressure warning occurred during prefill; registration's physical
-effect was below the time resolution of the samples. Stop for independent
-review. **E1 remains unqualified.**
+**Current E1 handoff (2026-12-04):** The [qualification decision
+review](#e1-qualification-decision-review) consolidates the original gates
+against the evidence through `42c0260f`. Independent source review recognizes
+the [two-arm prefill diagnostic](#authorized-two-arm-first-prefill-diagnostic--completed):
+the earliest observed split is IQ2 gate/up output on matched inputs and
+gathered shapes, with both backends inside the diagnostic rounding envelope.
+**E1 remains unqualified.** The diagnostic authorization is spent. Stop for
+independent review of the remaining safety, numerical and evidence gates.
 
 **Historical resume anchor (2026-12-04; checkout verified at `82f67777`):** branch
 `feature-IQ2_XXS`, HEAD and remote
@@ -3383,7 +3384,7 @@ differed. Batching has not resolved or qualified the earlier defect.
 | KV/DeltaNet and rollback | One settled rejection position matches sampled values, hashes, routes, first-row layers and token traces within each backend; full numerical state, other depths, acceptance paths and repeated independent verification remain open. |
 | Provenance and qualification | Source-linked diagnostic artifacts are preserved; authenticated independent qualification, the approved error/acceptance contract and review remain open. |
 
-**Smallest next experiment to resolve the earliest-operation uncertainty:**
+**Historical next-experiment proposal (capture completed below):**
 if separately authorized after review and resource admission, capture the
 first prefill row's layer-0 gate/up inputs, quantized activations, selected
 experts and outputs on matched CPU/Metal paths, then run the existing
@@ -3723,6 +3724,225 @@ bounded header window and selected experts' gate/up ranges, and never starts an 
 No production code or safety contract changed in this execution checkpoint.
 The authorization is spent. Stop for independent review; **E1 remains
 unqualified.**
+
+#### E1 qualification decision review
+
+**Disposition at `42c0260f`: E1 remains unqualified.** Independent source
+review recognizes the first-prefill finding. It does not supersede the
+original [E1 contract](#phase-e1--metal-capability-development-and-independent-qualification),
+the [public-operation matrix and its correction](#e1-exhaustive-public-operation-coverage-matrix-implementation-checklist),
+the [target applicability decision](#target-applicability-assessment-qwen36-35b-a3b-ud-iq2_xxs-2026-12-03),
+or the [approved target ownership matrix](#target-production-ownership-decision-and-acceptance-matrix).
+The following is an evidence inventory and a decision for review, not an
+execution authorization. Satisfied means the stated criterion passed within
+its stated scope; partial means some coverage exists; outstanding means a
+required deliverable or case is missing; blocked means the gate cannot close
+on the evidence or authority available now.
+
+##### Qualification inventory
+
+| Original obligation | Status and evidence at this checkpoint |
+|---|---|
+| Operation-by-shape and capability inventory: weight formats, dimensions, phases, guards, dependency/eligibility, hardware versus implementation limits and fallback reasons | **Partial.** E0 static map plus the target applicability/inventory sections identify reachable IQ2 gate/up, incompatible fused GLM shapes, CPU state work and dense/down formats. Target observations establish the sampled phases and paths below. Finish an evidence-linked target matrix including explicit refusal/fallback reasons and unobserved cases; a device request or aggregate CPU total is insufficient. |
+| D1: bounded page-aligned zero-copy ranges under `maxBufferLength`, complete coverage for each access and no partial publication | **Satisfied for tested registration and target dispatch; lifetime tracked separately.** The whole 11.82 GB shard exceeds the reported 9,534,832,640-byte buffer limit. The target registered 78 bounded intervals (5,399,347,200 bytes); the reviewed registration-conflict fixture proves staged unwind, prior-owner survival and matched mapped/copied fallback ([ownership matrix](#target-production-ownership-decision-and-acceptance-matrix)). |
+| D2–D4: batching already-ready gate/up rows, gate/up multi-dispatch, per-matrix eligibility and CPU fallback, without a scheduler | **Partial.** [Boundary and numerical fixtures](#iq2-numerical-and-shutdown-progress-2026-12-03-still-not-e1-safety-qualified) cover 64 at the API limit and 65/128 refusal without output mutation; engine 65-row chunk fallback is a separate test. Copied/registered offsets, distinct matrices, overlaps and partial multi-resolve have focused checks. The target capture proves actual outer `S=8`, with seven one-row batches and one two-row batch among the eight captured experts; the four-arm run also proves verify participation. Carry the positive and negative cases into the final candidate's matrix, including mixed-format, disabled/unavailable, unregistered and invalid/uncovered shapes. No D5 implementation is in scope. |
+| Actual device initialization, eligible registered dispatch, completion and consumption for supported phases | **Satisfied for the positive target requirement and the recorded cases.** The [four-arm diagnostic](#authorized-four-arm-diagnostic--completed-not-qualification) attributes consumed IQ2 row dots separately to prefill, ordinary decode and controlled verify. The [two-arm diagnostic](#authorized-two-arm-first-prefill-diagnostic--completed) independently localizes prefill with 2,555,904 consumed dots on the intended backend in each arm, agreeing registration/accounting reports, zero invalid/discarded work and zero pending CPU. These runs do not qualify other paths or error outcomes. |
+| Final phase/outcome ledger: distinguish requested, eligible, attempted, completed, consumed, discarded and CPU recomputed; preserve legacy attribution | **Partial.** Matched traces and bounded validator controls cover the diagnostic CLI/reference paths, including missing/invalid evidence rejection. The `11e74a5c` continuation proves second-GEMV and later-chunk pre-submit failure accounting (`CPU=2 / discarded GPU=1`, `CPU=130 / discarded GPU=128`) and selected CPU scratch-allocation failures. `q36_step_rows` has a synthetic phase control, not a live mux attribution result. Complete applicable fallback/failure and serving-path coverage, including post-submit faults and failed CPU recomputation without false success. Keep historical counters in their own semantics. |
+| Registration and dispatch lifetime: owner/generation and full-range resolve under lock, all-or-unwind, retirement before drain, no early free, unrelated B progress and lock order | **Partial overall.** Lease-handover/registry follow-ups give A/B acquire–pause–retire–complete, duplicate/overlap and retiring-generation evidence; row 3 records a two-joiner fixture. The ownership review accepted applicable synthetic registered IQ2 lifetime. Finish the exact-candidate caller/owner/free-unmap and lock-order audit, including replacement/refusal, aliases, multiple retire waiters and failure before/after submission; prove no deadlock or release before a command terminal. |
+| Target CLI/serve mapping and CPU fallback ownership | **Satisfied within the approved process-owned contract.** Reviewed source and focused transaction, registered CPU fallback and real-dispatch-then-injected-pre-submit fallback controls are in the [ownership matrix](#target-production-ownership-decision-and-acceptance-matrix). No concurrent target model destruction is required. Existing approval does not cover forced exit as graceful drain, standalone concurrent backend shutdown in serving, post-submit failure or other adapters. Retain the actual initialization/unwind, worker/mux and mapping-owner applicability in the final audit. |
+| Backend-wide teardown, shutdown/reinit and admitted-work exclusion (matrix rows 1–14, 17–21, 23–27 where applicable) | **Partial.** IQ2 and older GEMM shutdown/reinit, admitted query vs closure, copied-tensor pre-commit teardown, slot/async interleave, sync MoE, spin and normal/ASan lifecycle suites give bounded evidence. The [matrix correction](#e1-exhaustive-public-operation-coverage-matrix-implementation-checklist) governs old `done` labels: closed-admission refusals, sequential cycles and unrelated stress do not prove admitted tensor/slot/wrap/zero-copy or persistent-state destruction. Close remaining accounting/status, resource-owner and in-flight interleavings; include spin start/stop/shutdown and affected shared operations. GLM fused attention/layer runtime parity is outside target scope; that does not waive a shared lifetime row. Keep the GLM RMS failure and unresolved in-flight attention/layer and clamped-MoE coverage visible for scope review. |
+| Async, pre-/post-submit faults, abandonment and exactly-once terminal (notably rows 15–16) | **Partial; synchronous IQ2 post-submit fault evidence outstanding.** The [teardown continuations](#teardown-serialization-and-async-handle-continuation-2026-12-03) and linked shutdown follow-ups have pending/abandon, injected finish-fault and shutdown/slot evidence on historical candidates. The finish hook is not a synchronous IQ2 command-buffer fault. Reconcile the final handle/lease and caller contract against those versions, including completion without consumption, pre-submit unwind, no scatter on fault/abandon, exactly-once release, and what happens if a handle is never consumed. Target Qwen uses synchronous IQ2, so these generic async cases are shared-backend safety evidence. |
+| Standalone GPU KV write/clear, row 22; D5 and out-of-target capabilities | **Satisfied for the approved KV refusal behavior.** Open/closed tests verify no submission/state mutation by the two refused calls (row 22); CPU KV remains authoritative. GPU KV repair is explicitly deferred to the E4/E4.5 relevance gate. IQ3 down stays CPU, with D5 requiring separate approval. The lack of an independent IQ3 down oracle limits arithmetic attribution; GPU down development and unrelated GLM numerical repair are not E1 target exit criteria. |
+| Kernel gates, quantization semantics and batch-one identity | **Satisfied for the retained fixture cases; wider arithmetic coverage partial.** Preserve `Q36_EXP_I8` off, `max_norm <= 1e-5` against integer reference, `<= 0.01` against f32, and byte-identical single-row Metal GEMM/multi versus the legacy Metal GEMV as checked by `test_iq2_xxs_metal.c`. The sole [approved 256x1 exception](#approved-numerical-distinction-2026-12-03) requires CPU-integer/f32 in `[0.01191, 0.01193]` and GPU/f32 at most that baseline plus `1e-5`, same denominator; observed `0.01192187`, `0.01192225`, and GPU/integer `3.791271e-7`. The actual-data prefill oracle is additional sampled evidence, not a new acceptance tolerance. |
+| Target numerical output and state for matched prefill, ordinary decode and verify | **Blocked.** Source-linked identical-prefix diagnostics exist for all three, but observed CPU/Metal output, routing and state differ. The four-arm ordinary pair differs at 2/30 top choices, 562/1,480 expert memberships (1,061 ordered-ID and 1,443 weight/pair differences), and 1,157 layer-state hash rows. Full-vocabulary logits are not in those traces. Numeric DeltaNet recurrence/conv and KV key/value coverage is sampled (ordinary 133/180 samples exact; layer-3 KV-key max sampled difference `0.18945312`), not complete state magnitudes. No approved acceptance contract resolves the observed discrepancies. |
+| Target speculative verification, acceptance, rollback and subsequent continuation | **Blocked.** Historical Metal acceptance and post-rejection state differed from the same-backend ordinary reference, with a changed eventual token after rejection; the surviving first row can already differ before restore. Batch-on four-arm evidence at one controlled rejection at position 34 matches settled samples, layer hashes, traces and continuation **within each backend**, not cross-backend numerical state. Other depths, acceptance and repeated/other applicable verify paths remain outstanding. Preserve the speculation safety gate. |
+| Memory requirements, execution cost, stability and resource/cleanup controls | **Partial.** The bounded resource fixtures, monitor failure/cleanup controls and both authorized sequences give scope-limited measurements; the earlier stopped Metal arm remains negative stability evidence. The two-arm sequence met its admission/stop conditions and cleanup. It does not establish an operating envelope, repeatability or comparative cost under matched baselines; see the memory decision below. |
+| Frozen baseline, isolation, provenance, C30d compatibility and privacy | **Satisfied for recorded preservation; qualification deliverables partial.** Frozen binary hashes, retained services and private artifacts, isolated builds, phase traces and manifests are documented with each diagnostic. Independent offline review verified the four-arm 28 raw hashes, and the first-prefill report reproduced byte for byte. Historical partial manifests remain limited. The E1 C30d 19-region envelope/no-double-counting and privacy-filtering deliverables are **outstanding**; private evidence storage does not validate filtering, and sampled phase accounting does not prove envelope compatibility. The full unified trace/overhead gate remains E2/E3. |
+| Independently reproducible qualification and approval | **Blocked.** Source review, hash checking, diagnostic reproduction and the scoped ownership approval are evidence, not final sign-off. `c30e_e1_preflight.py` is a fail-closed input validator; author-supplied `passed` fields plus hashes do not authenticate who produced or approved an artifact or bind it to runtime. A named independent verifier or user-controlled verification authority and the final evidence binding and sign-off are outstanding. |
+
+For the remaining shared rows, audit admission and in-flight shutdown
+separately from independent resource destruction: row 4's admitted `mem_info`
+test does not close row 4a concurrent `stats`; rows 5–6 and 17–19 need the
+actual tensor/slot/wrap users; rows 20–21 and 23–24 need the applicable copied
+or persistent-state owners. Rows 11–12 and 14 retain their in-flight dispatch
+gaps; row 25's sequential spin result does not close concurrent start/stop.
+Row 26 supplies the controlled hooks, and row 27 retains the approved target
+ownership result above. In current `c/backend_metal.mm`, end and abandon both
+delete the async handle. The terminal mutex alone cannot protect a second
+caller accessing the freed handle. Review must establish who owns and
+serializes the terminal and how shutdown makes progress; evidence for an
+explicit abandon does not prove progress for an orphaned handle.
+
+##### Numerical contracts and backend substitution
+
+1. **Mathematical correctness.** Compare both implementations against the
+   independently reconstructed IQ2 dot for the same packed weight data and
+   exact activation codes/scales, separately from activation quantization
+   error against an unquantized f32 reference. In the first-prefill capture
+   the router, IDs/weights, gathered rows, floats, codes and scales match
+   bitwise. The earliest observed split is gate/up, with zero indicative
+   rounding-envelope outliers in 4,608 lanes per matrix/backend. Metal has
+   smaller maximum normalized errors on these samples: gate `9.50e-8`
+   versus CPU `2.55e-7`, up `4.94e-8` versus `7.77e-8`. This supports
+   reduction-order rounding as an explanation. It does not rank either
+   implementation across all inputs or make CPU the mathematical truth.
+2. **Bitwise reproducibility.** Exactness is a particular assertion about
+   fixed input, build, shape, backend and execution order. The retained
+   batch-one API assertion and same-backend synthetic S=1/S=2 checks are
+   useful controls; the captured CPU and Metal outputs themselves are
+   not bit-identical. Kernel tolerances do not imply exact routing, token
+   selection, cache bytes or repeatable mixed execution.
+3. **Model-level acceptability.** Decide in advance which outputs and state
+   must be exact, and which may differ under independently justified
+   metrics, limits and coverage. Specify denominators, finite-value checks,
+   worst-case and tail reporting, full-logits and token/NLL criteria,
+   separately assessed router IDs/order/weights and near-boundary
+   decisions, and KV/DeltaNet numeric limits over layers, positions and
+   context, including subsequent continuation. Use matched model, inputs,
+   initial state, layout, precision and decode/sampling controls. An approved
+   exact requirement cannot be replaced by an empirical tolerance. The
+   same prefill row goes from residual max difference `1.49e-8` at layer 0
+   to `0.399168` at layer 39 post-MoE; neither the local oracle nor agreement
+   on one scored top ID decides whether that is acceptable.
+4. **Speculative consistency.** Starting from the same checkpoint, compare
+   verification and ordinary execution for the same accepted prefix using
+   the approved reference/semantics: token decisions, retained and discarded
+   rows, cache lengths/positions, KV and DeltaNet snapshot/restore,
+   sampling state where applicable, and subsequent ordinary continuation.
+   Cover acceptance, full and partial rejection at applicable depths, and
+   repeated transactions. Check the first surviving row *before* rollback
+   as well as the settled state; a correct restore can retain a state that
+   was already different. Backend switching has supporting evidence as a
+   contributor to the historical split, without isolating it from row shape,
+   batching, route changes and other invocation differences.
+
+Safe alternation would need an explicit state-transition contract for permitted
+CPU→Metal, Metal→CPU and fallback boundaries, compared with pinned routes on
+matching input and initial state. It must identify backend/shape provenance,
+define quiescent commit or a validated atomic handoff, preserve state layout
+and lifetime through completion, and make unsuccessful work invisible:
+drain before reuse, discard partial GPU results, and commit successful
+recompute exactly once or fail closed. Qualify mixed order and repeated
+switches, including at verify/rollback boundaries if ever supported, against
+the approved output/state criteria and exact transaction invariants. If exact
+session decisions are required, a common reproducible implementation or an
+explicitly qualified repeatable execution policy is needed; an error bound
+on a projection cannot ensure exact choices near routing or token thresholds.
+Session pinning is an engineering option for review, not an automatic cure:
+failure fallback or verify can still change the effective path. Neither policy
+is approved here.
+
+##### Value of a local counterfactual
+
+The two `C30EPF01` captures would support a narrowly bounded replay, if
+separately reviewed. First require each arm's unmodified replay to reproduce
+its captured boundary using the recorded row mapping, ordered weights,
+actual scatter order and rounding. With fixed weights and pre-MoE residual,
+swap one or all selected experts' captured *down outputs*, then recompute
+weighted reduction and residual, holding the shared contribution fixed
+only if available and validated. Otherwise end at routed sum: the capture
+stores routed and full MoE values, not a separately captured shared vector,
+and subtraction of rounded outputs cannot recover it exactly. An explicit
+double reference can quantify local sensitivity, but should not be reported
+as reproducing production accumulation without the baseline checks. The
+existing oracle already compares each arm's routed sum with its own double
+reference and reproduces its rounded residual addition.
+
+Swapping captured gate/up arrays alone can test the paired activation with
+the correct source arithmetic; isolating their effect through down would
+also require faithful, independently validated IQ3 weights, activation
+quantization and down evaluation. Reusing the other arm's down values
+cannot isolate gate from up or distinguish inherited error from down's own
+rounding. These tests could measure local contribution and validate the
+capture boundary if a concrete question remains. They cannot reconstruct
+the uncaptured prefill rows, later routing/attention/DeltaNet state or the
+layer-37 membership and token counterfactuals. No causal replay is needed
+to close the already-localized first boundary, and it would not discharge
+any model-state or speculative gate. No replay or full-model intervention
+was implemented or executed for this review.
+
+##### Memory findings and phase ownership
+
+| Measure | What the continuous two-arm record establishes |
+|---|---|
+| Metal allocator accounting | `currentAllocatedSize` grew by 5,399,347,200 bytes (5.03 GiB) across a 0.937 ms no-copy registration over existing mappings, then by 311,296 bytes by prefill complete. This is device allocation accounting, with an observed boundary maximum, not resident bytes or peak scratch. The 255 ms physical bracket spans loading and the first 203 ms of prefill; no periodic sample isolates registration. |
+| RSS and physical footprint | RSS describes resident mappings at the process sample; physical footprint is the OS's charged memory measure, with different treatment of shared/file-backed and compressed memory. Sampled RSS/footprint maxima were 3,467/2,773 MiB CPU and 2,801/2,815 MiB Metal. Metal's RSS fell during prefill while footprint stayed near 2,815 MiB. Neither metric can be added to the Metal count to infer total physical residency or a true peak. |
+| Host memory pressure and compression | CPU sampled free minimum 66%; Metal 37%, with pressure level 1→2 during prefill and compressor occupancy peaking near 6,398 MiB. Occupancy is a host-wide stock, not a compression rate, attribution or swap count. Final recovery free was 72%/63%; compressor 2,161/3,474 MiB versus 1,005/2,160 MiB arm baselines. Metal returned to level 1; recovery was partial. |
+| Page activity and swap | In-phase sampled page-ins/s rose from roughly 25,585 to 58,828 on CPU and 2,965 to 54,537 on Metal; baseline-to-recovery host totals were 197,374/30 and 307,392/100 page-ins/page-outs. These counters include activity outside the target; page-ins do not imply swap reads or identify who faulted an expert page. Swap usage stayed 1,269.125 MiB at every sample in this run. The earlier stopped Metal arm's swap increase during execution and the four-arm Metal-reject increase remain part of the stability evidence. |
+
+CPU ran first; compressor baselines differed, cache warmth was uncontrolled,
+and there is one observation per arm in the latest sequence. Engine monotonic
+markers locate the pressure warning in prefill, but host co-activity, demand
+reads, cache residency and transient scratch are not resolved by phase
+association. The 250 ms fast cadence had largest prefill gaps of 255/261 ms
+and live observer CPU cost of 0.159%/0.187% of one core; zero full-period
+misses do not imply detection of sub-period peaks. Live target times were
+5.239/8.413 s and engine prefill intervals 1.729/5.443 s (CPU/Metal).
+These are bounded observations, not controlled backend cost estimates.
+The bounded untouched versus touched mapping fixtures support separating registration accounting
+from physical page use. They do not measure the target's registration-only
+residency or reproduce its pressure.
+
+E1 needs bounded resource/cost evidence and stability for the capability
+being qualified, including reliable admission, stopping and cleanup; pressure
+does not decide numerical correctness. Preserve full-target admission at
+free ≥40% and swap ≤2,600 MiB, with stops at free <20%, swap >2,900 MiB
+or runtime >120 s. Bounded fixtures retain free ≥40%, swap ≤3,400 MiB
+and stops at free <20%, swap growth >256 MiB or configured timeout.
+Loss of safety-critical readings stops the owned process group and remaining
+arms. E2/E3 own calibrated host/device timeline coverage, valid correlations
+from command/dependency phases to
+resource samples, overhead/drop controls and explicitly unobservable
+quantities. Controlled variation of cache warmth, arm order, context/reuse
+and contention belongs to later authorized surveillance workloads (E4/E5).
+C31 owns any later placement, working-set/paging, admission/orchestration
+or contention policy and its trade-offs. This diagnostic does not select one.
+
+##### Minimum E1 closeout and decisions for approval
+
+1. **Review the scope and bind existing evidence first.** Assign a named
+   independent verifier or user-controlled evidence authority. Map retained
+   source, transitive inputs, compiler/build flags, objects/binary, target
+   snapshot, configuration, trace identities and outcomes to each applicable
+   matrix row. Reuse accepted evidence where the verifier can establish
+   applicability to the candidate; historical test labels or reconstructed
+   provenance cannot fill a missing row. Keep the approved process-owned
+   target boundary and explicit GLM/KV/D5 applicability decisions; any change
+   to a shared-backend requirement needs explicit review.
+2. **Close only the uncovered safety/accounting cases.** Complete the
+   caller/owner audit and deterministic coverage map; use controlled
+   barriers and bounded watchdogs for unresolved admitted-work, retirement,
+   concurrent destruction, async terminal, shutdown/reinit and fault races.
+   The highest-priority missing target control is a synchronous IQ2
+   post-submit failure with verified terminal-before-release, correct
+   discard/recompute or fail-closed state, and exact phase accounting. Make
+   the async terminal ownership and progress contract explicit for the
+   applicable shared APIs. Finish C30d envelope and privacy evidence for the
+   E1 diagnostics. Repair only demonstrated defects under separate approval;
+   do not use ordinary successful inference as a lifetime test.
+3. **Decide the model-level and speculation acceptance policy before further
+   measurement.** Approve exact invariants, reference, metrics and coverage
+   for prefill/decode/verify, full applicable KV/DeltaNet state, routing,
+   token decisions and speculative continuation. Decide whether any observed
+   output divergence is permitted by a justified contract, or requires a
+   reviewed engineering remedy; record an explicit failure if the required
+   contract cannot be met. Preserve the existing kernel gates and safety
+   policy. A proposal to restrict execution to a pinned policy or to change
+   E1's verify obligation requires explicit approval and cannot count as
+   evidence that the original requirement passed.
+4. **Only under new authorization, obtain the irreducible evidence gaps.**
+   After safety and policy review, use the smallest applicable fixtures or
+   separately authorized source-linked target workload that captures missing
+   output/state, acceptance/rejection and continuation cases with phase
+   dispatch and bounded memory/cost/stability evidence. A rerun of the spent
+   first-prefill sequence would not answer these questions. Apply the
+   approved resource checks and monitor fail-closed behavior, and bind new
+   results to the candidate and acceptance contract.
+5. **Stop for independent disposition.** Record pass, failure or unresolved
+   evidence per gate, and require independent approval before E1 can be
+   called qualified. This documentation review loaded no model and ran no
+   experiment. **E1 remains unqualified; no E2, C31 or Hy4 implementation
+   is authorized by this review.**
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
