@@ -2263,13 +2263,15 @@ static void q38_park_rows(Model *m,int i,int n,int out){
 }
 static void q38_park(Model *m,int np,int max_tok){
     const char *e=getenv("COLI_PARK"),*mn=getenv("COLI_PARK_MIN");
+    const int lk=q38_env_positive_int("COLI_LOOKUP_DRAFTS",5,Q38_SPEC_ROWS-1);
+    const int spec_pad=(m->mtp||q38_df_on())?Q38_SPEC_ROWS:(1+lk);
     const int H=m->kvp.len,gen=max_tok<Q38_PARK_GEN?max_tok:Q38_PARK_GEN,least=mn&&atoi(mn)>0?atoi(mn):Q38_PARK_MIN;
     if((e&&*e=='0')||g_q38_park.on||!m->kvp.fed||m->kvp.tainted||H<least||m->kv_len!=H||
-       g_pending_image.present||np+gen+Q38_SPEC_ROWS>=H)return;
+       g_pending_image.present||np+gen+spec_pad>=H)return;
 #ifdef COLI_CUDA
     if(g_q38_kv_defer)q38cc_bank_back(m);   /* Q38_KV_HOSTBANK=0: parking copies host rows, so bring the bank back first */
 #endif
-    const Cfg *c=&m->c;const int L=q38_layer_rows(m),n=np+gen+Q38_SPEC_ROWS;
+    const Cfg *c=&m->c;const int L=q38_layer_rows(m),n=np+gen+spec_pad;
     const size_t es=q38_kv_es(),D=(size_t)c->head_dim,ID=(size_t)c->idx_dim;
     g_q38_park.nl=L;
     g_q38_park.K=(void**)calloc((size_t)L,sizeof(void*));g_q38_park.V=(void**)calloc((size_t)L,sizeof(void*));
