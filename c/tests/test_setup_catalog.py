@@ -85,8 +85,8 @@ class Recommendation(unittest.TestCase):
         self.assertEqual({r["entry"].id: r["status"] for r in rows}["qwen36-35b"], "tight")
 
     def test_nothing_fits(self):
-        # 2 GB: below the smallest entry's 3 (Ternary-Bonsai-2-4B, which 4 GB runs)
-        rows = setup_catalog.recommend(2 * GB, 1000 * GB)
+        # 1 GB is below even the smallest Qwen checkpoints' 2 GB minimum.
+        rows = setup_catalog.recommend(GB, 1000 * GB)
         self.assertIsNone(recommended(rows))
         self.assertFalse(any(r["fits"] for r in rows))
 
@@ -123,6 +123,20 @@ class Recommendation(unittest.TestCase):
         self.assertIsNone(recommended(rows))
         rows = setup_catalog.recommend(64 * GB, 1000 * GB)
         self.assertNotIn(recommended(rows), ("bonsai-9b", "bonsai-4b"))
+
+    def test_the_small_qwen_models_are_offered_never_the_default(self):
+        ids = {"qwen3.5-9b", "qwen3.5-4b", "qwen3.5-2b", "qwen3.5-0.8b",
+               "qwen3-4b", "qwen3-1.7b", "qwen3-0.6b"}
+        rows = setup_catalog.recommend(4 * GB, 500 * GB)
+        qwen = {r["entry"].id: r for r in rows if r["entry"].id in ids}
+        self.assertEqual(qwen.keys(), ids)
+        self.assertTrue({"qwen3.5-0.8b", "qwen3-1.7b", "qwen3-0.6b"}
+                        <= {model for model, row in qwen.items() if row["fits"]})
+        self.assertFalse(any(row["recommended"] for row in qwen.values()))
+
+        rows = setup_catalog.recommend(64 * GB, 500 * GB)
+        self.assertEqual({r["entry"].id for r in rows if r["entry"].id in ids and r["fits"]}, ids)
+        self.assertNotIn(recommended(rows), ids)
 
     def test_a_backend_the_entry_lacks_is_estimated_as_the_cpu(self):
         import dataclasses

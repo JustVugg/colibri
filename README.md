@@ -224,6 +224,13 @@ downloads are the sizes Hugging Face lists for each repository.
 | Flint UD-Q3_K_XL: 3-bit experts, for 16 to 24 GB of RAM | `flint-q3` | 18 GB | 7 / 21 GB | CUDA, Vulkan | 115.8-119.2 tok/s with CUDA, 102.1-106.9 with Vulkan, a 2.5K-token prompt at 2995 and 2656 tok/s (D); 16.6-24.3 on the CPU (A) |
 | Ternary-Bonsai-2-9B: the same at 9B | `bonsai-9b` | 2.6 GB | 4 / 6 GB | CUDA, Vulkan | 100.9-105.2 tok/s with CUDA, 56.8-60.5 with Vulkan (D); 21.6-23.3 on the CPU (A) |
 | Ternary-Bonsai-2-4B: the same at 4B | `bonsai-4b` | 1.2 GB | 3 / 4 GB | CUDA, Vulkan | 175.7-183.0 tok/s with CUDA, 109.2-110.6 with Vulkan (D); 34.8-39.2 on the CPU (A) |
+| **Qwen3.5-9B** Q4_K_M: official Qwen checkpoint, Apache 2.0 (unsloth's GGUF, [gguf.md](docs/gguf.md#small-official-qwen-ggufs)) | `qwen3.5-9b` | 5.68 GB | 7 / 9 GB | CUDA, Vulkan | 5.64-5.84 tok/s on the CPU (E) |
+| **Qwen3.5-4B** Q4_K_M | `qwen3.5-4b` | 2.74 GB | 5 / 7 GB | CUDA, Vulkan | 10.10-10.25 tok/s on the CPU (E) |
+| **Qwen3.5-2B** Q4_K_M | `qwen3.5-2b` | 1.28 GB | 3 / 5 GB | CUDA, Vulkan | 21.52-21.84 tok/s on the CPU (E) |
+| **Qwen3.5-0.8B** Q4_K_M | `qwen3.5-0.8b` | 0.53 GB | 2 / 4 GB | CUDA, Vulkan | 43.63-45.82 tok/s on the CPU (E) |
+| **Qwen3-4B** Q4_K_M | `qwen3-4b` | 2.50 GB | 4 / 6 GB | CUDA, Vulkan | 11.32-12.02 tok/s on the CPU (E) |
+| **Qwen3-1.7B** Q4_K_M | `qwen3-1.7b` | 1.11 GB | 3 / 5 GB | CUDA, Vulkan | 23.14-25.11 tok/s on the CPU (E) |
+| **Qwen3-0.6B** Q4_K_M | `qwen3-0.6b` | 0.40 GB | 2 / 4 GB | CUDA, Vulkan | 64.85-65.56 tok/s on the CPU (E) |
 | **Qwen-Image-2.1**: text to picture, non-commercial licence; with less RAM, [its GGUFs](docs/qwen-image.md#gguf-unsloth): 10 GB on disk, a 5.9 GB peak | `qwen-image-2.1` | 33 GB | 12 / 18 GB | CUDA, Vulkan | one 768x512 picture in 2 min 40 s (8 Zen 4 cores, CPU); its int8 transformer 0.79 s a 512x512 step with CUDA (D) |
 
 **Large models, whose experts stream from the disk** (the disk sets the speed:
@@ -295,7 +302,9 @@ Radeon 780M);
 **C** an RTX 3070 8 GB in a Threadripper 3945WX box, with the dense layers and
 the DeltaNet layers on the card (per-row int4 container);
 **D** an i5-13500 with 62 GB of RAM, an RTX PRO 4000 Blackwell SFF (24 GB) and two
-NVMe drives in an md array: the machine of [the benchmark tables](#benchmarks).
+NVMe drives in an md array: the machine of [the benchmark tables](#benchmarks);
+**E** an Intel Core i5-10500H laptop (6 cores / 12 threads, up to 4.5 GHz,
+32 GB DDR4, NVMe, GTX 1650 4 GB unused for these measurements).
 Each number comes from its model's page in [docs/](docs/) or from
 [the benchmark tables](docs/benchmarks.md), with the exact settings.
 
