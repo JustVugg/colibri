@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdio.h> /* fail-loud alloc diagnostics below use fprintf/stderr */
 #include "ggml_grids.h"
 
 #if defined(__AVX2__) || defined(__F16C__)

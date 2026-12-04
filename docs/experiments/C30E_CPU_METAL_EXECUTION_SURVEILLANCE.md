@@ -1,24 +1,30 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Resume anchor (2026-12-03; checkout verified at `77f7f13d`):** branch
-`feature-IQ2_XXS`, HEAD `77f7f13dbc2df02712761e7e2507b8888017eeb2`, and the
-requested checkpoint is present. Tracked state was clean on entry; pre-existing
-untracked artifacts remain untouched. E0 is approved static evidence. **E1
-remains unqualified**; E2 and C31 have not begun. Existing fixed-token evidence
-locates the earliest observed difference at target layer-0 IQ2 gate/up output
-from identical inputs and quantized activations; that does not establish a Metal
-correctness failure or explain the earlier free-generation divergence. Matched
-fixed-prefix work reproduces a material Metal speculative-versus-ordinary
-state/token difference; the layer-0 discrepancy is an observation, not a root
-cause, and operation-level tolerance does not qualify model state. No kernel
-repair or tolerance change is justified. The target CLI/serve ownership gate is
-approved only within its process-owned, no-concurrent-destruction contract.
-Current work has corrected a phase-attribution hole in muxed decode and tightened
-focused phase/fallback tests; it has not qualified runtime mux attribution or
-closed target numerical/state gates. The preflight trust boundary, broader
-runtime-path failure accounting, independent review, KV/DeltaNet state and
-speculative qualification remain open. Preserve the Metal speculation safety
-gate, frozen artifacts and GLM/KV deferrals; do not begin E2 or C31.
+**Resume anchor (2026-12-04; checkout verified at `666109ac`):** branch
+`feature-IQ2_XXS`, HEAD and remote `666109acde1a3a4943eb273c4f2768022f82944c`.
+Tracked state was clean on entry apart from one validated non-arithmetic header
+include fix; pre-existing untracked artifacts remain untouched. E0 is approved
+static evidence. **E1 remains unqualified**; E2 and C31 have not begun. Existing
+fixed-token evidence locates the earliest observed difference at target layer-0
+IQ2 gate/up output from identical inputs and quantized activations; that does
+not establish a Metal correctness failure or explain the earlier free-generation
+divergence. Matched fixed-prefix work reproduces a material Metal
+speculative-versus-ordinary state/token difference; the layer-0 discrepancy is
+an observation, not a root cause, and operation-level tolerance does not qualify
+model state. No kernel repair or tolerance change is justified. The target
+CLI/serve ownership gate is approved only within its process-owned,
+no-concurrent-destruction contract. The preflight trust boundary is now resolved
+as a fail-closed input validator (not a qualification authority), with the
+specific user approvals required before a target retry recorded in the
+2026-12-04 numerical/state section. An independent double oracle over the
+**actual** layer-0 gate weights and exact recorded codes/scales places both CPU
+and Metal within ~2e-7 relative of the true dot, so the first difference is
+benign reduction-order rounding; the material divergence is consistent with
+invocation/backend-selection amplification, not an arithmetic defect. The
+target CLI/serve ownership gate, runtime mux attribution, independent review,
+numeric KV/DeltaNet state bounds, other rejection depths and speculative
+qualification remain open. Preserve the Metal speculation safety gate, frozen
+artifacts and GLM/KV deferrals; do not begin E2 or C31.
 
 **Historical E1 lease handover:** E0 is **approved
 static evidence**; E1 is **active but safety-blocked**; E2 has **not begun**.
@@ -2489,6 +2495,123 @@ No target model was loaded, and E1 remains unqualified.
   The phase fixture and CPU OOM/fail-loud fixture passed. This is synthetic
   evidence, not live target-model or independent E1 qualification. Frozen
   binaries, numerical arithmetic and the speculation safety gate remain intact.
+
+#### Numerical/state investigation resumed from `666109ac` (2026-12-04; diagnostic, not qualification)
+
+This continuation returned to the principal numerical/state question after the
+diagnostic implementation assignment closed. No target model was loaded or
+re-run, no service was interrupted, and no kernel, arithmetic, tolerance, C30d
+artifact or speculation safety gate was changed. On entry `feature-IQ2_XXS`
+HEAD and remote were both `666109ac`; frozen `c/qwen36` and `c/qwen36.c30d`
+still hash to `be461e0d…` and `f98b16a1…`. `ollama ps` showed no loaded model
+and only the resident `ollama serve` process; no engine was running.
+
+**Preflight trust boundary resolved.** Source review of `c/tools/c30e_e1_preflight.py`
+and `c30e_e1_preflight.md` confirms it is a fail-closed input validator, not a
+qualification gate or an authorization to load the target. It checks executable
+file shape/location and evidence-directory write/read, and the v2 manifest mode
+checks schema, linked source/binary/model/config SHA-256 values, and that each
+runtime section carries an author-supplied `passed: true` plus an evidence
+path/hash pair. `check_manifest` hashes referenced files but verifies **no
+signature, trusted producer, independent-verifier identity or runtime binding**;
+its own docstring's phrase "signed qualification evidence manifest" is not
+enforced. Therefore a passing preflight authorizes only the existing isolated
+experiments (source analysis, isolated builds, deterministic fixtures, static
+oracle work). It cannot itself mark E1 qualified. This distinction is now
+explicit in the master rather than left as an open boundary.
+
+**Specific approvals required from the user before any target retry:** (1) the
+supervised run procedure for a target experiment (the exact fixed-prefix arms,
+capture set and no-interruption conditions below) must be reviewed and approved;
+the master's earlier "precise resume point" still requires this. (2) An
+independent reviewer / trusted evidence authority must be designated; the
+master records that this continuation must not self-certify E1. (3) A numerical
+acceptance contract for model-state (recurrent/KV magnitudes, not just hashes)
+needs explicit approval; no tolerance change is made here. (4) The preflight
+trust root must be chosen — either a user-controlled signing/verification path
+or a named independent verifier. (5) Any step that loads the target or touches
+the running service needs explicit approval; none was taken here.
+
+**Layer-0 gate/up trace and actual-data oracle.** The preserved
+`C30E_FIRST_DIVERGENCE` dumps `final-cpu-1.ops` (SHA-256 `9b7c87cb…`) and
+`final-metal-1.ops` (`26e51322…`) were parsed read-only. In both, the eight
+selected expert IDs, input row, quantized activation codes and all scales are
+byte-identical. The gate/up projection is the first differing operation: 3954
+of 8192 gate/up lanes differ, first at expert 0 gate lane 4
+(`-0.1443991363` CPU vs `-0.1443991661` Metal), maximum absolute difference
+`9.536743e-7` (`1.88e-7` normalized by peak). Activation and CPU-down outputs
+then differ (`1.19e-7` and `1.12e-8` max absolute respectively).
+
+The target GGUF hash was re-verified (`627e2b05…`). Its `blk.0.ffn_gate_exps.weight`
+tensor is `[2048,512,256]` IQ2_XXS; the repo's own `gguf_open` gives absolute
+offset `704059168` and `eb_g=270336`, matching an independent header parse. An
+engine-kernel check (`check_kernel.c`, private) over those static bytes with the
+recorded codes/scales reproduced the recorded CPU gate output **bit-exactly**
+(max diff 0), confirming weight addressing and activation representation. A
+separate Python double-precision oracle (`actual_oracle.py`, private, canonical
+grid/sign tables from `ggml_grids.h`, signed `int8` codes) then compared both
+recorded arms to the true value over the **actual** weights and exact recorded
+codes/scales for all eight experts: max `|CPU−oracle| = 1.097e-6` (`2.16e-7`
+relative) and `|Metal−oracle| = 4.399e-7` (`8.68e-8` relative). The CPU–Metal
+gap is fully bracketed by those two rounding distances. This matches the
+validated synthetic oracle fixture (`test_c30e_iq2_same_input_oracle.c`: CPU
+`2.55e-7`, Metal `8.36e-8` normalized; S=1/S=2 bitwise identical per backend).
+
+**Origin assessment — the observation was questioned before any repair.**
+The layer-0 gate/up difference is real but is benign reduction-order rounding,
+not an arithmetic defect: both implementations lie within ~2e-7 relative of an
+independent double oracle on identical actual inputs, and Metal is the closer
+of the two. The structural difference is **invocation/backend selection**:
+ordinary `S=1` routed decode invokes the native Metal IQ2 gate/up GEMV, while
+default `S>1` verify declines that Metal batch (`COLI_METAL_IQ2_XXS_BATCH` off)
+and computes gate/up on CPU (`gq_matmul2_act`); the batched GPU opt-in changes
+the divergence location but is not an oracle. The controlled rejection probe
+found exact DeltaNet/conv snapshot restoration and unchanged KV prefix length
+at its tested depth, with the state mismatch versus ordinary already present
+before the swap — so an integration/rollback-swap defect is not indicated for
+that case. The material model divergence is therefore consistent with small
+benign per-operation rounding being routed through different arithmetic
+implementations and amplified by 40 nonlinear layers and top-k routing; it is
+not grounded in a wrong IQ2 kernel. No kernel repair or tolerance change is
+justified.
+
+**Downstream implications (if the path dependence is confirmed, not a finding
+here).** Routed-expert ID sets first differ only after residual differences
+amplify (earlier reports: layer 3 to layer 24 depending on run), so routing is
+a downstream amplifier, not the origin. Ordinary-path DeltaNet and attention-KV
+state hashes later differ, and the controlled rejection showed first-row state
+already different before rollback, so state parity is not established. Token
+selection flips at the fixed prefix (position 36: ordinary ID 41 vs rejected
+ID 44). The existing safety policy of declining Metal speculation when native
+IQ2 experts are active resolves the greedy/speculative split; it stays in force
+outside isolated diagnostics and was not altered. Numeric state bounds and
+other rejection depths remain open; hashes are not numeric distance.
+
+**Prepared bounded target-model experiment (NOT run).** Pending the five
+approvals above: one isolated binary, the verified target GGUF and a fixed
+prefix JSON holding identical prompt plus continuation IDs; matched `Q36_KV=f16`,
+`OMP_NUM_THREADS=1`, cold KV, lookup/MTP off, `Q36_E1_ACCOUNTING=1`, and
+C30d-equivalent config. Arms: ordinary single-row decode versus a controlled
+two-row verify with rejection at a fixed depth (e.g. 1/2/8), same input and
+initial state. Capture per-layer first-row residuals as numeric values, numeric
+DeltaNet recurrence/conv and consumed attention-KV state (not just hashes),
+top-two logits/margins, routed experts, and the phase-aware E1 ledger
+(prefill/decode/verify) including prefill. Do not compare unlike speculative
+schedules, do not instrument routing in a way that changes the schedule, do
+not load a second model instance, and do not touch the running service. Frozen
+artifacts and the safety gate stay unchanged.
+
+**Build fix and validation.** `c/ggml_quants.h` now includes `<stdio.h>`: the
+earlier fail-loud allocator diagnostics added `fprintf`/`stderr` to that header
+without the declaration, which broke any translation unit including it before
+stdio (including the validated oracle fixture). This is a non-arithmetic,
+self-containment fix only. After it, the oracle fixture passes with the numbers
+above; the normal engine build links; `test_qwen36_phase2_stats` and
+`test_c30e_iq2_cpu_oom` pass. Private analysis scripts stay outside version
+control (`actual_oracle.py` SHA-256 `67af8b95…`, `check_kernel.c` `52c889e1…`,
+`parse_ops.py` `f957ecce…`). E1 remains unqualified; preflight authentication,
+independent review, numeric state bounds, other rejection depths and full
+target state/token parity remain open. E2 and C31 were not started.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
