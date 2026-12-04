@@ -1448,7 +1448,7 @@ static int q36_ring_spare(void) {
      * reads must survive them (spare >= k - j - 1, SPEC_MAX_DRAFTS - 1 at worst) */
     static int s = -1;
     if (s < 0) { const char *e = getenv("Q36_KV_RING_SPARE"); s = e && *e ? atoi(e) : Q36_RING_SPARE; }
-    if (s < SPEC_MAX_DRAFTS + 1) s = SPEC_MAX_DRAFTS + 1;
+    if (s < Q36_SPEC_ROWS + 1) s = Q36_SPEC_ROWS + 1;
     return s;
 }
 static int q36_ring_for(const Cfg *c, int max_t) {

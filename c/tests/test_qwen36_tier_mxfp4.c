@@ -70,10 +70,10 @@ int main(void) {
     check(G.sc_gu == NGU && G.sc_d == ND, "one scale per row and 32 inputs, the short last group counted");
     check(G.exp_bytes == want, "exp_bytes = three nibble matrices + three ue8m0 BYTE tables at cudaMalloc granularity");
     check(qt_mb_gu(0) == MB && qt_mb_d(0) == MB && qt_scb(10) == 10, "staging sizes: half a byte a weight, a byte a scale");
-    int fmt = -1;
-    check(!qt_chain_format(&fmt, NULL) && fmt == -1, "the chains see no format of theirs (no fmt 7 MoE kernel)");
+    int fmt = -1, gs = -1;
+    check(qt_chain_format(&fmt, &gs) && fmt == 7 && gs == 32, "the chains see fmt 7 (MXFP4, gs=32)");
     int fg = -1, fd = -1;
-    check(!qt_chain_layer_format(0, &fg, &fd) && fg == -1 && fd == -1, "nor a layer's");
+    check(qt_chain_layer_format(0, &fg, &fd) && fg == 7 && fd == 7, "and a layer's fmt 7");
 
     printf(" 2. note -> upload\n");
     fake_own_mx4 = 1;   /* the fake keeps copies: the swap below writes into them */

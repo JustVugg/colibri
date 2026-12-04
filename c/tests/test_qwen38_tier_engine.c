@@ -352,9 +352,9 @@ int main(int argc, char **argv_in) {
         G_offer_n = 0; fake_dense_compute = 1; mx_groups = 0;
         rc = qwen38_main_unused(4, argvm);
         tk(rc == 0, "with COLI_CUDA_CHAIN=1 and the trunk on the fake card: within the oracle's limits");
-        int fmt7 = -1;
-        tk(G.on && G.wfmt == 7 && !qt_chain_format(&fmt7, NULL) && mx_groups > 0,
-           "the chain left the routed experts to the tier's groups (no chain format for fmt 7)");
+        int fmt7 = -1, gs7 = -1;
+        tk(G.on && G.wfmt == 7 && qt_chain_format(&fmt7, &gs7) && fmt7 == 7 && gs7 == 32,
+           "the chain reports fmt 7 (MXFP4, gs=32) for resident routed experts");
         qt_shutdown();
         setenv("COLI_CUDA_CHAIN", "0", 1); setenv("Q38_TRUNK_GPU", "0", 1); setenv("COLI_PLACE", "off", 1);
         fake_dense_compute = 0;
