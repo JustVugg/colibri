@@ -48,6 +48,49 @@ static void check_pending_reuse(void) {
     puts("PROFILE abandoned_reuse=invalid stale_consumed=0 distinct_pending=unresolved");
 }
 
+static void check_output_slices(void) {
+    unsigned long long invalid=g_q36_e1_v2_invalid;
+    float gate[2]={17,18}, up[2]={27,28};
+    float *pair[2]={gate,up};
+    q36_e1_v2_begin_slices(2,1,1,pair,2,1);
+    int pair_owner=g_q36_e1_v2_active;
+    e1_v2_observation o={2,1,1,1,0,2};
+    assert(e1_iq2_op_v2_observe(&g_q36_e1_v2_entries[pair_owner].op,&o,E1_REASON_NONE));
+    assert(e1_iq2_op_v2_publish_slice(&g_q36_e1_v2_entries[pair_owner].op,gate,1,sizeof(float)));
+    assert(e1_iq2_op_v2_publish_slice(&g_q36_e1_v2_entries[pair_owner].op,up,1,sizeof(float)));
+
+    float separate=0;
+    float *separate_output[1]={&separate};
+    q36_e1_v2_begin_slices(1,1,1,separate_output,1,1);
+    assert(g_q36_e1_v2_invalid==invalid);
+    q36_e1_v2_cpu_done();
+
+    q36_e1_v2_accept(gate,1);
+    q36_e1_v2_accept(up,1);
+    assert(g_q36_e1_v2_invalid==invalid);
+
+    float reused[2]={31,32};
+    float *again[2]={reused,reused+1};
+    q36_e1_v2_begin_slices(2,1,1,again,2,1);
+    pair_owner=g_q36_e1_v2_active;
+    assert(e1_iq2_op_v2_observe(&g_q36_e1_v2_entries[pair_owner].op,&o,E1_REASON_NONE));
+    assert(e1_iq2_op_v2_publish_slice(&g_q36_e1_v2_entries[pair_owner].op,reused,1,sizeof(float)));
+    assert(e1_iq2_op_v2_publish_slice(&g_q36_e1_v2_entries[pair_owner].op,reused+1,1,sizeof(float)));
+    g_q36_e1_v2_active=-1;
+    float *reused_output[1]={reused};
+    q36_e1_v2_begin_slices(1,1,1,reused_output,1,1);
+    assert(g_q36_e1_v2_invalid==invalid+1);
+    q36_e1_v2_cpu_done();
+
+    unsigned long long direct=g_q36_e1_v2_cpu_direct[E1_PHASE_DECODE];
+    float cpu_pair[2]={41,42};
+    float *cpu_outputs[2]={cpu_pair,cpu_pair+1};
+    q36_e1_iq2_cpu_direct_slices(2,1,1,cpu_outputs,2,1);
+    assert(g_q36_e1_v2_cpu_direct[E1_PHASE_DECODE]>=direct+2 &&
+           g_q36_e1_v2_invalid==invalid+1);
+    puts("PROFILE slices=disjoint+multi cpu_direct=actual_intervals abandoned_overlap=invalid");
+}
+
 int main(void) {
     const char *disabled[]={"QWEN36_QPACK","COLI_METAL_IQ2_FUSE_GU",
                             "COLI_METAL_RESSET","COLI_METAL_UNTRACKED",
@@ -135,6 +178,7 @@ int main(void) {
     puts("PROFILE ineligible=cpu no_iq2_submission=1");
     gx.hu=GQ_IQ2_XXS;
     check_pending_reuse();
+    check_output_slices();
     uint16_t kv[4]={0};
     float src[4]={0.5f,-0.25f,1.f,0.f};
     q36_kv_put(kv,0,src,4);

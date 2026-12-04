@@ -196,8 +196,9 @@ static void q36_e1_v2_fail(const char *where) {
         ? &g_q36_e1_v2_entries[g_q36_e1_v2_active] : NULL;
     q36_e1_v2_fail_entry(p,where);
 }
-static void q36_e1_v2_begin(uint64_t matrices, uint64_t S, uint64_t O,
-                             const float *output) {
+static void q36_e1_v2_begin_slices(uint64_t matrices, uint64_t S, uint64_t O,
+                                   float *const *outputs, int count,
+                                   uint64_t slice_units) {
     if (!q36_e1_v2_on()) return;
     if (!g_q36_e1_v2_entries) {
         g_q36_e1_v2_entries=calloc(128,sizeof *g_q36_e1_v2_entries);
@@ -213,31 +214,44 @@ static void q36_e1_v2_begin(uint64_t matrices, uint64_t S, uint64_t O,
         q36_e1_v2_fail("geometry"); return;
     }
     /* An abandoned result cannot claim a later operation's reused scratch.
-     * The forward owner is serialized; invalidate the old observer record
-     * before the new backend can write any overlapping output bytes. */
-    if (output) {
-        if (units > SIZE_MAX/sizeof(float)) {
-            g_q36_e1_v2_active=-1;
-            q36_e1_v2_fail("output interval overflow");
-            return;
+     * Validate actual output slices (not one contiguous estimate) before
+     * opening the forward owner and invalidate only overlapping live slices. */
+    uintptr_t prospective[256];
+    if (count < 0 || count > 256 ||
+        (count && (!outputs || !slice_units || (uint64_t)count>UINT64_MAX/slice_units ||
+                   (uint64_t)count*slice_units!=units))) {
+        g_q36_e1_v2_active=-1;
+        q36_e1_v2_fail("slice geometry"); return;
+    }
+    unsigned prospective_count=0;
+    if (count) {
+        for (int i=0;i<count;i++) {
+            if (!outputs[i]) { g_q36_e1_v2_active=-1;
+                q36_e1_v2_fail("slice geometry"); return; }
+            if (slice_units > SIZE_MAX/sizeof(float)) {
+                g_q36_e1_v2_active=-1;
+                q36_e1_v2_fail("output interval overflow"); return;
+            }
+            uintptr_t lo=(uintptr_t)outputs[i];
+            uintptr_t bytes=(uintptr_t)(slice_units*sizeof(float));
+            if (bytes>UINTPTR_MAX-lo) { g_q36_e1_v2_active=-1;
+                q36_e1_v2_fail("output interval overflow"); return; }
+            prospective[prospective_count++]=lo;
+            prospective[prospective_count++]=lo+bytes;
         }
-        uintptr_t lo=(uintptr_t)output, bytes=(uintptr_t)(units*sizeof(float));
-        if (bytes > UINTPTR_MAX-lo) {
-            g_q36_e1_v2_active=-1;
-            q36_e1_v2_fail("output interval overflow");
-            return;
-        }
-        uintptr_t hi=lo+bytes;
         for (int k=0;k<128;k++) {
             Q36E1V2Entry *old=&g_q36_e1_v2_entries[k];
             if (!old->live || !old->output) continue;
             for (unsigned j=0;j<old->op.slice_count;j++) {
                 const e1_v2_slice *s=&old->op.slices[j];
-                if (lo<s->end && s->begin<hi) {
-                    q36_e1_v2_fail_entry(old,"abandoned output reused");
-                    break;
-                }
+                for (unsigned n=0;n<prospective_count;n+=2)
+                    if (prospective[n]<s->end && s->begin<prospective[n+1]) {
+                        q36_e1_v2_fail_entry(old,"abandoned output reused");
+                        goto next_old;
+                    }
             }
+next_old:
+            (void)0;
         }
     }
     int i;
@@ -249,8 +263,22 @@ static void q36_e1_v2_begin(uint64_t matrices, uint64_t S, uint64_t O,
     Q36E1V2Entry *p=&g_q36_e1_v2_entries[i];
     if (!e1_iq2_op_v2_init(&p->op,q36_e1_phase(),units))
         { q36_e1_v2_fail("begin"); return; }
-    p->output=output; p->live=1;
+    p->output=count ? outputs[0] : NULL; p->live=1;
     g_q36_e1_v2_active=i;
+}
+static void q36_e1_v2_begin(uint64_t matrices, uint64_t S, uint64_t O,
+                             const float *output) {
+    if (output) {
+        float *const outputs[1]={ (float *)output };
+        uint64_t units;
+        if (!e1_iq2_work_units(matrices,S,O,&units)) {
+            g_q36_e1_v2_active=-1;
+            q36_e1_v2_fail("geometry"); return;
+        }
+        q36_e1_v2_begin_slices(matrices,S,O,outputs,1,units);
+    } else {
+        q36_e1_v2_begin_slices(matrices,S,O,NULL,0,0);
+    }
 }
 static void q36_e1_v2_observe(const ColiIq2Result *r, uint64_t units,
                               float *const *outputs, int count, uint64_t slice_units) {
@@ -505,6 +533,17 @@ static void q36_e1_iq2_cpu_done(void) {
 static void q36_e1_iq2_cpu_direct(uint64_t matrices, uint64_t S, uint64_t O) {
 #ifdef COLI_METAL
     q36_e1_v2_begin(matrices,S,O,NULL);
+    q36_e1_v2_cpu_done();
+#endif
+    g_q36_e1_cpu_confirmed = 1;
+    q36_e1_iq2_record_matrices(matrices,S,O,0,E1_REASON_DISABLED,0,E1_REASON_NONE,0);
+    g_q36_e1_cpu_confirmed = 0;
+}
+static void q36_e1_iq2_cpu_direct_slices(uint64_t matrices, uint64_t S, uint64_t O,
+                                         float *const *outputs, int count,
+                                         uint64_t slice_units) {
+#ifdef COLI_METAL
+    q36_e1_v2_begin_slices(matrices,S,O,outputs,count,slice_units);
     q36_e1_v2_cpu_done();
 #endif
     g_q36_e1_cpu_confirmed = 1;
@@ -3183,7 +3222,8 @@ static int q36_iq2_xxs_metal_try2_act(float *y1, const uint8_t *W1, int t1,
         q36_e1_iq2_record_matrices(2,a->S,O,0,E1_REASON_DISABLED,0,E1_REASON_NONE,0);
         return 0;
     }
-    q36_e1_v2_begin(2,a->S,O,y1);
+    float *pair_outputs[2]={y1,y2};
+    q36_e1_v2_begin_slices(2,a->S,O,pair_outputs,2,(uint64_t)a->S*O);
     ColiIq2Result first, second;
     int first_done=coli_iq2_gemv_outcome(NULL,y1,a->q,a->d,W1,a->I,O,NULL,&first);
     float *first_out[1]={y1};
@@ -3253,7 +3293,7 @@ static int q36_iq2_xxs_metal_multi_w(const void *const *w, float *const *y,
         q36_e1_iq2_record_matrices(count,a->S,O,0,E1_REASON_DISABLED,0,E1_REASON_NONE,0);
         return 0;
     }
-    q36_e1_v2_begin(count,a->S,O,y[0]);
+    q36_e1_v2_begin_slices(count,a->S,O,y,count,(uint64_t)a->S*O);
     int ok = q36_iq2_xxs_metal_multi_w_raw(w, y, count, a, O);
     if (ok) {
         q36_perf_iq2(count);
@@ -3293,7 +3333,8 @@ static int q36_iq2_xxs_metal_try2_batch(float *y1, const uint8_t *W1, int t1,
         return 0;
     }
     uint64_t gpu_completed_rows = 0;
-    q36_e1_v2_begin(2,a->S,O,y1);
+    float *pair_outputs[2]={y1,y2};
+    q36_e1_v2_begin_slices(2,a->S,O,pair_outputs,2,(uint64_t)a->S*O);
     for (int off = 0; off < a->S; off += 64) {
         int b = a->S - off < 64 ? a->S - off : 64;
         gq_act one = *a;
@@ -7581,7 +7622,11 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
 #endif
     {
         int count = (gx->hg == GQ_IQ2_XXS) + (gx->hu == GQ_IQ2_XXS);
-        if (count) q36_e1_iq2_cpu_direct((uint64_t)n * count, 1, I);
+        if (count) {
+            float *gu_outputs[1]={GU};
+            q36_e1_iq2_cpu_direct_slices((uint64_t)n*count,1,I,gu_outputs,1,
+                                         (uint64_t)n*count*I);
+        }
     }
     }
     }   /* C10b: the gq gate/up else */
@@ -7650,7 +7695,10 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     #pragma omp barrier
     }
     q36_exec_end(XDEC_MOE_DOWN, _xp_down, _xteam_down);
-    if (gx->hd == GQ_IQ2_XXS) q36_e1_iq2_cpu_direct(n, 1, D);
+    if (gx->hd == GQ_IQ2_XXS) {
+        float *down_outputs[1]={Y};
+        q36_e1_iq2_cpu_direct_slices(n,1,D,down_outputs,1,(uint64_t)n*D);
+    }
     }
     }   /* C10b: the gq down else */
     /* accumulate in expert-id order, as the general path does: same sums, same bits */
@@ -7762,7 +7810,13 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
                     q36_e1_iq2_cpu_done();
                 else {
                     int count = (gx->hg == GQ_IQ2_XXS) + (gx->hu == GQ_IQ2_XXS);
-                    if (count) q36_e1_iq2_cpu_direct((uint64_t)n * count, 1, I);
+                    if (count) {
+                        float *one_output=(gx->hg==GQ_IQ2_XXS)?G:U;
+                        float *gu_outputs[2]={G,U};
+                        q36_e1_iq2_cpu_direct_slices((uint64_t)n*count,1,I,
+                                                     count==2?gu_outputs:&one_output,
+                                                     count,(uint64_t)n*I);
+                    }
                 }
             }
 #ifdef C30E_FIRST_DIVERGENCE

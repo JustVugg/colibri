@@ -4708,9 +4708,10 @@ without fresh authorization).**
    `--accounting 1` respectively. The runner enforces free≥40%,
    swap≤3400 MiB admission, free<20% / swap growth>256 MiB / 30 s
    stops and owned-process cleanup.
-2. **Not done:** implement/bind the single synthetic same-link
+2. **Done, bounded:** implement/bind the single synthetic same-link
    dispatch control just described, including the zero-count
-   exclusions and positive D1–D4 routes. Deny a changed executable,
+   exclusions, positive D1–D4 routes and disjoint/overlapping/CPU
+   scratch intervals. Deny a changed executable,
    snapshot/layout, environment, failed registration or missing
    consumer; preserve all retained shared infrastructure.
 3. **Decision needed:** explicitly defer optional *layer-wide* GU
@@ -4721,7 +4722,7 @@ without fresh authorization).**
    pinned arms. If original D3 is interpreted to require layer-wide
    fusion, its exclusion is a **scope revision**, not a passed D3
    row. No optional exclusion waives a reachable shared defect.
-4. **Not done:** independent review of the original D1–D4
+4. **Incomplete, not blocked by missing C30d closeout:** independent review of the original D1–D4
    inventory/format guards, C30d 19-region/privacy and cleanup
    compatibility, real terminal error/device-loss limitation,
    no-orphan ownership and profile authority. Record each
@@ -4745,6 +4746,19 @@ metadata audit, concrete same-link dispatch control and each named
 deferral/scope interpretation. Obtain numerical/reference approval
 and independent qualification separately. **E1 remains unqualified;
 no E2, C31 or Hy4 implementation.**
+
+**Final scope disposition.** Optional layer-wide gate/up fusion is
+deferred: the demonstrated D3 is gathered multi-dispatch, not layer-wide
+fusion. If "original D3" was intended to require layer-wide fusion, that
+intent requires explicit scope revision. qpack/affine dispatch is deferred
+and not entered, despite linked objects; linked/init/metadata obligations
+and qpack-symbol reachability remain. Generic asynchronous MoE is deferred;
+its shared admission, retirement, owner and completion obligations remain.
+Dynamic CPU/Metal alternation is deferred; only approved pinned CPU and
+Metal-requested/actual-completion arms may be qualified. D1–D4,
+C30d 19-region compatibility, shared metadata/lease/drain and all reachable
+registrations remain applicable. No scope disposition waives a reachable
+shared defect.
 
 #### E1 same-link synthetic profile control
 
@@ -4771,6 +4785,13 @@ See the immutable private
 signal or surviving child. Prior failed **synthetic** v1–v6 attempts
 remain outside Git and have no qualification status; passing v7–v11
 preceded the final harness revision and are not the bound result.
+The v12 artifact remains the same-link baseline; it was not rebuilt by
+the post-v12 actual-slice rerun. Fresh bounded reruns of the changed
+source were `/tmp/c30e-closeout-profile-v4/` and sibling
+`/tmp/c30e-closeout-terminal-v1/`,
+`/tmp/c30e-closeout-pre-submit-v1/` and
+`/tmp/c30e-closeout-dense-v1/`. These are diagnostic closeout evidence,
+not replacement qualification artifacts.
 
 **Observed path matrix (synthetic 256→32 gate/up, Q4_0 CPU down, one
 preloaded mapped expert slot; no target tensor inventory claim):**
@@ -4798,6 +4819,16 @@ not a production cancellation hook or a claim that every orphan
 terminal is finalized. Capacity/overflow failure remains observer-only;
 inference returns remain unchanged. Concurrent owner destruction and
 actual device loss are not covered.
+
+**Actual slice closeout.** The prospective interval is no longer inferred
+only from the first pointer and total units. A small `begin_slices`
+boundary accepts actual gate/up and gathered output pointers and each
+slice's unit count; it is used for pair/gathered dispatch and for
+CPU-only owner settlement. The bounded profile now separately proves a
+disjoint two-slice operation, an overlap with reused scratch, and a
+CPU-only two-slice direct completion. These controls cover
+non-contiguous gate/up and multi-matrix buffers; they do not create a
+general ownership framework or claim concurrent owner destruction.
 
 **Configuration versus execution.** The offline profile validator's
 12 build/launch and 6 effective negative controls were already accepted:
@@ -4842,8 +4873,10 @@ accepted bounded fixtures; this run confirms the raw-slab accounting
 distinction, not a blanket concurrent shutdown proof. C30d r2's
 19-region frozen history and privacy-preserving artifact separation
 remain unchanged, but **E1-specific 19-region envelope/no-double-counting
-and privacy-filter validation are still outstanding**; private storage
-alone is not a filtering test. A real device `Error`, full logits,
+and privacy-filter validation are complete only as E1 bounded controls**
+(`C30D_E1_CLOSEOUT` source checks plus synthetic envelope/privacy controls;
+existing r2 runtime evidence remains the only C30d qualification root).
+Private storage alone is not a filtering test. A real device `Error`, full logits,
 live KV/DeltaNet state, speculative interior depths and independent
 final qualification are likewise outstanding.
 
@@ -4859,6 +4892,60 @@ and the sole approved 256×1 exception; none is a model-level
 tolerance. Existing 2/30 cross-backend top-choice discrepancies reject
 an unqualified strict equivalence claim. No heterogeneous alternation
 is authorized. **E1 remains unqualified; no E2, C31 or Hy4 work.**
+
+**Consolidated final qualification execution plan (only irreducible
+remaining target evidence).** No additional synthetic or CPU-only control
+is required to establish the following; each item requires the real target
+CLI/serve effective path and independent validation.
+
+1. **Workload and context.** Run the replayable
+   `researchLogs/logs/colibri-c12-workloads/c30d_workload.py` plan on the
+   exact frozen target snapshot: one 8-token pattern warm-up probe, three
+   192-token measured pattern requests and two 96-token measured natural
+   requests, all with fresh prompt-cache/session nonce state. Preserve the
+   target 40-layer/256-expert/top-8 IQ2/CPU-down layout and ordinary decode
+   plus speculative verification; do not substitute a synthetic model or
+   registration-only setup.
+2. **State coverage.** Each paired arm must prove cold prompt prefill,
+   live ordinary decode and speculative verify. It must also cover
+   KV read/write/clear semantics, DeltaNet 30-layer recurrence and restore,
+   and speculative interior/rollback snapshots in the target forward
+   harness. CPU KV smoke and synthetic state counts do not satisfy this item.
+3. **Acceptance.** Bind binary, source/object, snapshot/GGUF, configuration,
+   model ID, request/prompt hashes and sampling state; confirm at least one
+   real target gate/up IQ2 tensor resolves to registered Metal completion
+   and published/consumed output. Confirm CPU fallback and refusal reasons
+   for every target attempt, no silent fallback, no double-counting in D1-D4
+   and C30d 19-region phase sums, and clean owner/shutdown/restore.
+   Numerical acceptance is limited to pre-approved kernel/reference budgets:
+   integer reference `max_norm≤1e-5`, f32 `≤0.01`, exact batch-one and the
+   sole 256×1 exception. Existing 2/30 strict cross-backend top-choice
+   discrepancy remains negative evidence. No additional model-level
+   tolerance may be invented.
+4. **Resource gates.** Admission: free≥40%, swap≤2600 MiB and no stale
+   target fixture/service process. Stop: free<20%, swap growth>2900 MiB or
+   120 s. Abort and preserve partial evidence for device `Error`, queue loss,
+   trace drops above the agreed completeness threshold, correctness mismatch,
+   restore failure or process instability. Never run more than one large
+   model instance or dynamic alternation.
+5. **Artifacts.** Archive CPU/Metal paired outputs and prompt/output hashes,
+   exact CLI/serve effective environment and logs, target snapshot SHA-256,
+   binary/source/object SHA-256 and linked symbol/call graph, registration
+   intervals, Metal submit/terminal/publication/consume observations,
+   KV/DeltaNet/rollback snapshots, C30d 19-region ledger, resource and
+   memory samples, cleanup/restoration proof and an independently checked
+   source/evidence index. Synthetic same-link and CPU KV artifacts remain
+   explicitly labeled diagnostic and do not count toward this acceptance.
+6. **Independent validation.** An independent reviewer must replay the
+   evidence from frozen artifacts, verify effective-path call/dispatch
+   identity rather than manifest-only configuration, apply the privacy
+   allowlist, recompute 19-region and no-double-count relations, verify
+   every target paired output/state snapshot, confirm that no fallback or
+   excluded path was counted as completion, and record pass/fail/incomplete
+   against D1-D4 and the target numerical/state criteria. Review approval
+   plus clean restore is required before E1 may be called qualified.
+
+Until that finite target arm passes, retain `E1 remains unqualified`.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

@@ -193,6 +193,7 @@ def main():
             "PROFILE uncovered=first_completed_second_pre_submit submitted_delta=32 discarded=32 cpu_recomputed=64",
             "PROFILE ineligible=cpu no_iq2_submission=1",
             "PROFILE abandoned_reuse=invalid stale_consumed=0 distinct_pending=unresolved",
+            "PROFILE slices=disjoint+multi cpu_direct=actual_intervals abandoned_overlap=invalid",
             "PROFILE cpu_kv=roundtrip gpu_kv=refused",
             "PROFILE ownership=drained metadata=zero qpack=linked_not_entered",
         ]
