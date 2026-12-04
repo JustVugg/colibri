@@ -38,6 +38,7 @@ Flags may also be given **after** the subcommand. Most flags map onto an engine 
 | `mcp` | Model Context Protocol server on stdio for AI coding assistants. See [MCP_SERVER.md](MCP_SERVER.md). |
 | `cluster coordinator` / `cluster worker` | Run the local-cluster control plane, or an expert worker that serves experts to it. |
 | `bench [tasks]` | Run benchmark tasks (`--limit`, `--data`). |
+| `speedtest` | Speed test of the running model (or `--model` on a server of its own): a report with nothing private in it, to paste into a performance issue (`--full`, `--port`). Also `/benchmark` in the chat page and in `coli chat`. See [benchmarking.md](benchmarking.md). |
 | `import <gguf>` | Make a colibrì model directory from a GGUF you already have (`--out`, `--mode link\|copy`). See [gguf.md](gguf.md). |
 | `convert` | Convert an FP8 repo to a colibrì int4 snapshot. |
 
@@ -128,6 +129,7 @@ reporter's host. Not used with `--via-windows`.
 | `--no-mtp` | off | Skip the MTP speculative-draft head. |
 
 **`bench`**: `[tasks...]` (positional), `--limit 40`, `--data <bench dir>`.
+**`speedtest`**: `--full` (also ~16k- and ~32k-token prompts), `--port <serve>` (default: `8000` or the one `coli setup` configured), `--api-key`.
 **`plan` / `doctor`**: `--json`.
 
 **`tune`**: `--prompt <text>`, `--tokens 16`, `--repeats 2`,
