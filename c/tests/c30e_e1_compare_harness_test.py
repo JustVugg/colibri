@@ -23,8 +23,10 @@ spec.loader.exec_module(compare)
 
 STUB = '''#!/bin/sh
 env | grep -E '^(COLI_METAL_IQ2_XXS_BATCH|COLI_METAL_IQ2_XXS|COLI_METAL_IQ2_ZC_REG|Q36_E1_ACCOUNTING|Q36_IQ2_VERBOSE|PPL|OMP_NUM_THREADS|Q36_KV)=' > "$C30E_TEST_ENV_OUT"
-echo "[qwen36 iq2] requested=1 backend_initialized=1 registration_state=1 registration_intervals=2 confirmed_dispatched_completed_host_matrices=3" >&2
-echo "[qwen36 c30e-e1-iq2] operations=4 invalid=0 prefill=GPU:8/CPU:0 decode=GPU:0/CPU:0" >&2
+echo "[qwen36 iq2] requested=1 backend_initialized=1 registration_state=1 eligible_matrices=4 ineligible_matrices=0 confirmed_dispatched_completed_host_matrices=3 pending_cpu=0" >&2
+echo "[qwen36 c30e-e1-iq2] operations=4 invalid=0 registration_intervals=2 prefill=GPU:8/CPU:0/DISCARDED_GPU:0 decode=GPU:8/CPU:0/DISCARDED_GPU:0" >&2
+for p in "$C30E_TOKEN_TRACE" "$C30E_LAYER_TRACE" "$C30E_OP_DUMP" "$C30E_ROUTER_TRACE" "$C30E_STATE_TRACE"; do echo stub > "$p"; done
+if [ -n "$C30E_TEST_NUMERIC_FILE" ]; then cp "$C30E_TEST_NUMERIC_FILE" "$C30E_STATE_NUMERIC"; else printf 'forward pos=0 rows=8 kv_len=8 prefix_len=8 ncap=4\\nforward pos=0 layer=0 kind=rec n=4 1 2 3 4\\nforward pos=0 layer=0 kind=conv n=4 1 2 3 4\\nforward pos=0 layer=1 kind=kvK n=4 1 2 3 4\\nforward pos=0 layer=1 kind=kvV n=4 1 2 3 4\\n' > "$C30E_STATE_NUMERIC"; fi
 if [ "${C30E_TEST_SLEEP:-0}" = 1 ]; then sleep 10; fi
 exit "${C30E_TEST_EXIT:-0}"
 '''
@@ -41,7 +43,7 @@ class ComparisonHarnessTest(unittest.TestCase):
         self.env_out = self.root / "env.txt"
         os.environ["C30E_TEST_ENV_OUT"] = str(self.env_out)
         self.addCleanup(os.environ.pop, "C30E_TEST_ENV_OUT", None)
-        for k in ("C30E_TEST_EXIT", "C30E_TEST_SLEEP"):
+        for k in ("C30E_TEST_EXIT", "C30E_TEST_SLEEP", "C30E_TEST_NUMERIC_FILE"):
             os.environ.pop(k, None)
             self.addCleanup(os.environ.pop, k, None)
         self.cmds = []
@@ -102,8 +104,8 @@ class ComparisonHarnessTest(unittest.TestCase):
         self.assertEqual(env["COLI_METAL_IQ2_ZC_REG"], "1")
         self.assertEqual(env["Q36_IQ2_VERBOSE"], "1")
         rec = self.result()["arms"]["metal-ordinary"]
-        self.assertEqual(rec["backend_evidence"]["confirmed_host_matrices"], 3)
-        self.assertEqual(rec["backend_evidence"]["gpu_rows"], 8)
+        self.assertEqual(rec["backend_evidence"]["confirmed_dispatched_completed_host_matrices"], 3)
+        self.assertEqual(rec["backend_evidence"]["phases"]["prefill"]["gpu"], 8)
         self.assertEqual(rec["status"], "completed")
 
     def test_failed_arm_status(self):
@@ -127,6 +129,94 @@ class ComparisonHarnessTest(unittest.TestCase):
         self.assertEqual(r["arms"]["cpu-ordinary"]["status"], "resource_aborted")
         self.assertEqual(len(r["terminated_pids"]), 1)
         self.assertTrue(all(c[0] not in ("pkill", "killall") for c in self.cmds))
+
+    def test_preserved_accounting_and_phase_negatives(self):
+        log = C.parent.parent / "c30e-e1-evidence/first-divergence/v10-metal-reject.log"
+        if not log.exists():
+            self.skipTest("preserved external evidence unavailable")
+        ev = compare.backend_evidence(log.read_text())
+        self.assertEqual(ev["registration_intervals"], 78)
+        self.assertEqual(ev["invalid"], 0)
+        self.assertEqual(ev["phases"]["verify"]["gpu"], 372736)
+        self.assertEqual(ev["phases"]["verify"]["discarded_gpu"], 0)
+        ev.update(requested=1, backend_initialized=1)
+        self.assertTrue(all(compare.verify_backend(ev, True, True).values()))
+        ev["phases"]["verify"]["gpu"] = 0
+        ev["phases"]["verify"]["discarded_gpu"] = 100
+        self.assertFalse(compare.verify_backend(ev, True, True)["verify"])
+        ev["invalid"] = 1
+        self.assertFalse(compare.verify_backend(ev, True, True)["accounting_valid"])
+
+    def test_inherited_controls_are_cleared(self):
+        with mock.patch.dict(os.environ, {"C30E_VERIFY_AT": "99",
+                                         "C30E_VERIFY_ACCEPT": "1",
+                                         "C30E_FORCE_CPU_AT": "8",
+                                         "C30E_TRACE_FROM": "99"}):
+            with mock.patch.multiple(compare, free_pct=lambda: 60, swap_mib=lambda: 2400,
+                                     sh=self.sh):
+                self.assertEqual(compare.main(self.args()), 0)
+        env = self.result()["arms"]["cpu-ordinary"]["env"]
+        for key in ("C30E_VERIFY_AT", "C30E_VERIFY_ACCEPT", "C30E_FORCE_CPU_AT",
+                    "C30E_TRACE_FROM"):
+            self.assertIsNone(env[key])
+
+    def numeric_file(self, spec):
+        lines = []
+        for req in spec["checkpoints"]:
+            for pos in req["positions"]:
+                lines.append(f"{req['event']} pos={pos} rows=1 kv_len=2 prefix_len=2 ncap=4")
+                for layer, kind in ((0, "rec"), (0, "conv"), (1, "kvK"), (1, "kvV")):
+                    lines.append(f"{req['event']} pos={pos} layer={layer} kind={kind} "
+                                 f"n=4 1 2 3 4")
+        p = self.root / "complete.numeric"
+        p.write_text("\n".join(lines) + "\n")
+        return p
+
+    def test_expected_coverage_is_arm_specific(self):
+        spec = compare.expected_coverage(PREFIX, None)
+        self.assertIn("forward", [x["event"] for x in spec["checkpoints"]])
+        self.assertIn("controlled_reject", spec["forbidden_events"])
+        rspec = compare.expected_coverage(PREFIX, "34")
+        events = [x["event"] for x in rspec["checkpoints"]]
+        self.assertIn("before_settle_first_row_kv", events)
+        self.assertIn("controlled_reject", events)
+        self.assertEqual(rspec["forbidden_events"], ["controlled_accept"])
+        d = json.loads(PREFIX.read_text())
+        self.assertEqual(spec["checkpoints"][0]["positions"],
+                         [0] + list(range(len(d["prompt_ids"]), len(d["full_ids"]))))
+
+    def test_incomplete_numeric_trace_is_rejected(self):
+        args = self.args() + ["--numeric-trace"]
+        with mock.patch.multiple(compare, free_pct=lambda: 60, swap_mib=lambda: 2400,
+                                 sh=self.sh):
+            rc = compare.main(args)
+        self.assertEqual(rc, 1)
+        rec = self.result()["arms"]["cpu-ordinary"]
+        self.assertEqual(rec["status"], "incomplete")
+        self.assertFalse(rec["coverage"]["clean"])
+        self.assertTrue(rec["coverage"]["coverage"])
+
+    def test_complete_numeric_trace_with_coverage_passes(self):
+        spec = compare.expected_coverage(PREFIX, None)
+        os.environ["C30E_TEST_NUMERIC_FILE"] = str(self.numeric_file(spec))
+        args = self.args() + ["--numeric-trace"]
+        with mock.patch.multiple(compare, free_pct=lambda: 60, swap_mib=lambda: 2400,
+                                 sh=self.sh):
+            rc = compare.main(args)
+        self.assertEqual(rc, 0)
+        rec = self.result()["arms"]["cpu-ordinary"]
+        self.assertEqual(rec["status"], "completed")
+        self.assertTrue(rec["coverage"]["clean"])
+
+    def test_cleanup_failure_blocks_completion(self):
+        def failed_ollama(*a, timeout=10):
+            if a[:2] == ("ollama", "ps"):
+                return 1, "unavailable"
+            return self.sh(*a, timeout=timeout)
+        with mock.patch.multiple(compare, free_pct=lambda: 60, swap_mib=lambda: 2400,
+                                 sh=failed_ollama):
+            self.assertEqual(compare.main(self.args()), 1)
+        self.assertEqual(self.result()["outcome"], "incomplete")
 
 
 if __name__ == "__main__":

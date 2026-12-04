@@ -26,6 +26,7 @@ import threading
 import time
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
+STATE_COMPARE = pathlib.Path(__file__).with_name("c30e_e1_state_compare.py")
 EVIDENCE = REPO.parent / "c30e-e1-evidence"
 DEFAULT_EVIDENCE = EVIDENCE / "probe-20261204" / "comparison"
 DEFAULT_BIN = EVIDENCE / "first-divergence" / "qwen36-trace-v16"
@@ -44,7 +45,9 @@ TRACE_KEYS = ("log", "tokens", "layers", "ops", "routes", "state")
 ENV_KEYS = ("PPL", "OMP_NUM_THREADS", "Q36_KV", "COLI_LOOKUP", "Q36_MTP",
             "Q36_E1_ACCOUNTING", "Q36_IQ2_VERBOSE", "COLI_PROMPT_CACHE",
             "COLI_METAL_IQ2_XXS", "COLI_METAL_IQ2_ZC_REG",
-            "COLI_METAL_IQ2_XXS_BATCH", "C30E_VERIFY_AT", "C30E_STATE_NUMERIC")
+            "COLI_METAL_IQ2_XXS_BATCH", "C30E_VERIFY_AT", "C30E_VERIFY_ACCEPT",
+            "C30E_FORCE_CPU_AT", "C30E_STATE_NUMERIC", "C30E_TRACE_FROM",
+            "C30E_STATE_LAYERS", "C30E_STATE_NUMERIC_N")
 
 
 def sha(p):
@@ -104,21 +107,67 @@ def backend_evidence(logtext):
             ev["verbose_line"] = ln.strip()
         if "[qwen36 c30e-e1-iq2]" in ln:
             ev["accounting_line"] = ln.strip()
-    verbose = re.search(r"requested=(\d+) backend_initialized=(\d+) "
-                        r"registration_state=(\d+) registration_intervals=(\d+)",
-                        ev["verbose_line"] or "")
-    if verbose:
-        ev.update(requested=int(verbose.group(1)),
-                  backend_initialized=int(verbose.group(2)),
-                  registration_state=int(verbose.group(3)),
-                  registration_intervals=int(verbose.group(4)))
-    confirmed = re.search(r"confirmed_dispatched_completed_host_matrices=(\d+)",
-                          ev["verbose_line"] or "")
-    ev["confirmed_host_matrices"] = int(confirmed.group(1)) if confirmed else None
-    gpu_rows = [int(x) for x in re.findall(r"(?:prefill|decode|verify)=GPU:(\d+)/",
-                                           ev["accounting_line"] or "")]
-    ev["gpu_rows"] = sum(gpu_rows) if gpu_rows else None
+    for source, fields in (
+        ("verbose_line", ("requested", "backend_initialized", "registration_state",
+                          "eligible_matrices", "confirmed_dispatched_completed_host_matrices",
+                          "pending_cpu")),
+        ("accounting_line", ("operations", "invalid", "registration_intervals",
+                             "registration_failed", "registration_bytes")),
+    ):
+        for field in fields:
+            m = re.search(r"(?:^|\s)" + field + r"=(\d+)(?=\s|$)", ev[source] or "")
+            ev[field] = int(m.group(1)) if m else None
+    ev["phases"] = {}
+    for phase in ("prefill", "decode", "verify"):
+        m = re.search(r"(?:^|\s)" + phase +
+                      r"=GPU:(\d+)/CPU:(\d+)/DISCARDED_GPU:(\d+)(?=\s|$)",
+                      ev["accounting_line"] or "")
+        ev["phases"][phase] = (dict(zip(("gpu", "cpu", "discarded_gpu"),
+                                         map(int, m.groups()))) if m else None)
     return ev
+
+
+def expected_coverage(prefix_path, verify):
+    """Explicit numeric checkpoint/record coverage for one selected arm.
+
+    Positions are derived from the frozen prefix, so the contract is recorded
+    rather than inferred from whatever an arm happened to produce. Ordinary arms
+    must have no speculative checkpoints; reject arms must have the settle and
+    rollback photographs at the configured verify position and no accept path.
+    """
+    data = json.loads(pathlib.Path(prefix_path).read_text())
+    np, nfull = len(data["prompt_ids"]), len(data["full_ids"])
+    forward = [0] + list(range(np, nfull))
+    spec = {
+        "checkpoints": [{"event": "forward", "positions": forward,
+                         "min_records": 4, "min_kinds": 2}],
+        "forbidden_events": ["before_settle_first_row_kv", "controlled_reject",
+                             "controlled_accept"],
+    }
+    if verify:
+        pos = int(verify)
+        spec["checkpoints"].extend([
+            {"event": "before_settle_first_row_kv", "positions": [pos],
+             "min_records": 4, "min_kinds": 2},
+            {"event": "controlled_reject", "positions": [pos],
+             "min_records": 4, "min_kinds": 2},
+        ])
+        spec["forbidden_events"] = ["controlled_accept"]
+    return spec
+
+
+def verify_backend(ev, metal, verify):
+    phases = ("prefill", "decode", "verify") if verify else ("prefill", "decode")
+    checks = {"accounting_valid": ev["invalid"] == 0 and (ev["operations"] or 0) > 0,
+              "no_discarded_gpu": all(p["discarded_gpu"] == 0
+                                      for p in ev["phases"].values() if p)}
+    if metal:
+        checks["metal_initialized"] = ev["requested"] == 1 and ev["backend_initialized"] == 1
+    for phase in phases:
+        p = ev["phases"][phase]
+        checks[phase] = bool(p and (p["gpu"] > 0 if metal else
+                                  p["cpu"] > 0 and p["gpu"] == 0))
+    return checks
 
 
 def write_result(path, result):
@@ -207,6 +256,10 @@ def main(argv=None):
         keys = TRACE_KEYS + (("numeric",) if args.numeric_trace else ())
         paths = {k: EV / f"{name}.{k}" for k in keys}
         env = dict(os.environ)
+        for key in ("C30E_VERIFY_AT", "C30E_VERIFY_ACCEPT", "C30E_FORCE_CPU_AT",
+                    "C30E_STATE_NUMERIC", "C30E_TRACE_FROM", "C30E_STATE_LAYERS",
+                    "C30E_STATE_NUMERIC_N"):
+            env.pop(key, None)
         env.update({
             "SNAP": args.snap, "PPL": "1", "OMP_NUM_THREADS": "1", "Q36_KV": "f16",
             "COLI_LOOKUP": "0", "Q36_MTP": "0", "Q36_E1_ACCOUNTING": "1",
@@ -220,12 +273,17 @@ def main(argv=None):
             "C30E_ROUTER_TRACE": str(paths["routes"]),
             "C30E_STATE_TRACE": str(paths["state"]),
         })
+        coverage_path = EV / f"{name}.coverage.json"
         if args.numeric_trace:
             env["C30E_STATE_NUMERIC"] = str(paths["numeric"])
+            env["C30E_STATE_LAYERS"] = "0,1"
+            env["C30E_STATE_NUMERIC_N"] = "4"
+            coverage_path.write_text(json.dumps(expected_coverage(args.prefix, verify),
+                                                indent=2, sort_keys=True) + "\n")
         if verify:
             env["C30E_VERIFY_AT"] = verify
         cmd = [str(args.binary), "16", "4", str(args.prefix)]
-        rec = {"cmd": cmd, "env": {k: env[k] for k in ENV_KEYS if k in env},
+        rec = {"cmd": cmd, "env": {k: env.get(k) for k in ENV_KEYS},
                "pid": None, "exit": None, "samples": [], "stop": None,
                "status": "running", "backend_evidence": None, "backend_verified": None}
         logf = open(paths["log"], "xb")
@@ -262,22 +320,36 @@ def main(argv=None):
         logf.close()
         logtext = paths["log"].read_text(errors="replace") if paths["log"].exists() else ""
         bev = backend_evidence(logtext)
-        verified = None
-        if metal == "1":
-            verified = bool(bev.get("backend_initialized") == 1 and
-                            ((bev.get("confirmed_host_matrices") or 0) > 0 or
-                             (bev.get("gpu_rows") or 0) > 0))
+        checks = verify_backend(bev, metal == "1", bool(verify))
+        verified = all(checks.values())
+        missing_artifacts = [k for k, p in paths.items()
+                             if not p.is_file() or p.stat().st_size == 0]
+        coverage = None
+        if args.numeric_trace:
+            cp = subprocess.run(
+                [sys.executable, str(STATE_COMPARE), "--cpu", str(paths["numeric"]),
+                 "--other", str(paths["numeric"]), "--expect-coverage",
+                 str(coverage_path), "--out", str(EV / f"{name}.coverage-check.json")],
+                capture_output=True, text=True, timeout=30)
+            try:
+                coverage = json.loads((EV / f"{name}.coverage-check.json").read_text())
+            except (OSError, ValueError):
+                coverage = {"clean": False, "failures": ["coverage check unreadable"]}
+            coverage["self_check_exit"] = cp.returncode
         if stop["reason"]:
             status = "resource_aborted"
         elif proc.returncode != 0:
             status = "failed"
         elif verified is False and not args.no_backend_check:
             status = "backend_unverified"
+        elif missing_artifacts or (coverage is not None and not coverage.get("clean")):
+            status = "incomplete"
         else:
             status = "completed"
         rec.update(exit=proc.returncode, elapsed=round(time.time() - t0, 2),
                    stop=stop["reason"], status=status, backend_evidence=bev,
-                   backend_verified=verified,
+                   backend_verified=verified, backend_checks=checks,
+                   missing_artifacts=missing_artifacts, coverage=coverage,
                    resource_before={"free": f0, "swap": s0},
                    resource_after={"free": free_pct(), "swap": swap_mib()},
                    files={k: {"bytes": p.stat().st_size if p.exists() else 0,
@@ -303,12 +375,13 @@ def main(argv=None):
             write_result(result_path, RESULT)
             break
 
-    _, procs = sh("ps", "-axo", "pid,command")
+    ps_rc, procs = sh("ps", "-axo", "pid,command")
     stale = experimental_processes(procs)
-    _, ollama = sh("ollama", "ps")
+    ollama_rc, ollama = sh("ollama", "ps")
     RESULT["cleanup"] = {"stale_trace_procs": stale, "ollama_ps": ollama.strip(),
                          "terminated_pids": RESULT["terminated_pids"],
-                         "ok": not stale and not ollama_has_models(ollama)}
+                         "ok": ps_rc == 0 and ollama_rc == 0 and not stale
+                               and not ollama_has_models(ollama)}
     statuses = [r["status"] for r in RESULT["arms"].values()]
     if "resource_aborted" in statuses:
         RESULT["outcome"] = "resource_aborted"
@@ -316,7 +389,8 @@ def main(argv=None):
         RESULT["outcome"] = "failed"
     elif "backend_unverified" in statuses:
         RESULT["outcome"] = "backend_unverified"
-    elif len(statuses) == len(selected) and all(s == "completed" for s in statuses):
+    elif (RESULT["cleanup"]["ok"] and len(statuses) == len(selected)
+          and all(s == "completed" for s in statuses)):
         RESULT["outcome"] = "completed"
     else:
         RESULT["outcome"] = "incomplete"

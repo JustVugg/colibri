@@ -6,7 +6,8 @@ on a tiny synthetic Model: no GGUF, no weights, no GPU, no service. Verifies the
 hash trace format is unchanged, that numeric values are capped and finite, and
 that they equal deterministic expected samples. Negative controls exercise the
 comparison tool's changed/missing/duplicate/malformed/non-finite/header and
-checkpoint detection. Raw traces are written outside version control.
+checkpoint detection, plus paired controls where both traces omit the same
+checkpoint or the same records. Raw traces are written outside version control.
 """
 import argparse
 import hashlib
@@ -28,6 +29,11 @@ ENGINE = C / "qwen36.c"
 COMPARE = C / "tools" / "c30e_e1_state_compare.py"
 DEFAULT_EVIDENCE = REPO.parent / "c30e-e1-evidence" / "numeric-fixtures"
 EVENT, POS = "fixture_checkpoint", "3"
+FIXTURE_COVERAGE = {
+    "checkpoints": [{"event": EVENT, "positions": [POS],
+                     "min_records": 4, "min_kinds": 2}],
+    "forbidden_events": [],
+}
 
 
 def digest(p):
@@ -114,6 +120,9 @@ def control_expectation(name, s):
         return len(checks) == 2 and all(c["ok"] for c in checks)
     if name == "rollback_bad":
         return any(not c["ok"] for c in checks)
+    if name in ("both_missing_checkpoint", "both_missing_records"):
+        coverage = s.get("coverage", [])
+        return bool(coverage) and not all(c["ok"] for c in coverage)
     return False
 
 
@@ -182,18 +191,29 @@ def main():
     # Self-comparison and negative controls (diagnostic report only).
     ctrldir = outdir / "controls"
     ctrldir.mkdir(exist_ok=True)
+    covpath = outdir / "expected-coverage.json"
+    covpath.write_text(json.dumps(FIXTURE_COVERAGE, indent=2, sort_keys=True) + "\n")
+    covargs = ["--expect-coverage", str(covpath)]
     self_check = subprocess.run([sys.executable, str(COMPARE), "--cpu",
                                  str(outdir / "numeric.trace"),
-                                 "--other", str(outdir / "numeric.trace")],
+                                 "--other", str(outdir / "numeric.trace"), *covargs],
                                 capture_output=True, text=True, timeout=30)
+    pairs = mutants(num_text)
+    no_event = "\n".join(ln for ln in num_lines if EVENT not in ln) + "\n"
+    no_kvv = "\n".join(ln for ln in num_lines if " kind=kvV " not in ln) + "\n"
+    pairs["both_missing_checkpoint"] = (no_event, no_event)
+    pairs["both_missing_records"] = (no_kvv, no_kvv)
     controls = {}
-    for name, text in sorted(mutants(num_text).items()):
+    for name, item in sorted(pairs.items()):
+        a_text, b_text = item if isinstance(item, tuple) else (num_text, item)
+        ap = ctrldir / f"{name}.a.numeric"
         mp = ctrldir / f"{name}.numeric"
         jp = ctrldir / f"{name}.json"
-        mp.write_text(text)
-        cp = subprocess.run([sys.executable, str(COMPARE), "--cpu",
-                             str(outdir / "numeric.trace"), "--other", str(mp),
-                             "--out", str(jp)], capture_output=True, text=True, timeout=30)
+        ap.write_text(a_text)
+        mp.write_text(b_text)
+        cp = subprocess.run([sys.executable, str(COMPARE), "--cpu", str(ap),
+                             "--other", str(mp), "--out", str(jp), *covargs],
+                             capture_output=True, text=True, timeout=30)
         try:
             s = json.loads(jp.read_text())
         except (OSError, ValueError):
@@ -204,6 +224,8 @@ def main():
             "header_mismatch": s.get("header_mismatch", 0),
             "issue_kinds": s.get("issues", {}).get("by_kind", {}),
             "compare_exit": cp.returncode,
+            "coverage_failures": [f for c in s.get("coverage", [])
+                                  for f in c.get("failures", [])],
         }
 
     valid = (valid_structure and expected_ok and self_check.returncode == 0 and
@@ -212,6 +234,7 @@ def main():
         "purpose": "diagnostic numeric-state instrumentation validation; not E1 qualification",
         "run_id": args.run_id, "git_head": git_head(),
         "config": {"n": args.n, "effective_n": nn, "layers": args.layers},
+        "expected_coverage": FIXTURE_COVERAGE,
         "platform": {"system": platform.system(), "release": platform.release(),
                      "machine": platform.machine()},
         "provenance": {

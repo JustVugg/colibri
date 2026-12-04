@@ -95,7 +95,47 @@ def rollback_checks(trace, label):
     return checks
 
 
-def compare(a_path, b_path, a_label, b_label, tolerance):
+def coverage_check(trace, spec, label):
+    """Check a single trace against an explicit expected-coverage contract.
+
+    This is evaluated independently per file: two traces that omit the same
+    checkpoint or the same records both fail. `spec` is a JSON object with
+    `checkpoints` (event, positions or "*"/min_positions, min_records,
+    min_kinds) and `forbidden_events`.
+    """
+    failures = []
+    headers, values = trace["headers"], trace["values"]
+    seen_events = {e for e, _ in headers}
+    for event in spec.get("forbidden_events", []):
+        if event in seen_events:
+            failures.append(f"forbidden event {event} present")
+    for req in spec.get("checkpoints", []):
+        event = req["event"]
+        positions = req.get("positions", "*")
+        if positions == "*":
+            present = sorted({p for e, p in headers if e == event})
+            need = int(req.get("min_positions", 1))
+            if len(present) < need:
+                failures.append(f"{event}: {len(present)} positions < {need}")
+            wanted = present
+        else:
+            wanted = [int(p) for p in positions]
+            missing = [p for p in wanted if (event, p) not in headers]
+            if missing:
+                failures.append(f"{event}: missing checkpoints {missing}")
+        for pos in wanted:
+            rows = [k for k in values if k[0] == event and k[1] == pos]
+            if len(rows) < int(req.get("min_records", 1)):
+                failures.append(f"{event} pos={pos}: {len(rows)} records "
+                                f"< {req.get('min_records', 1)}")
+            kinds = {k[3] for k in rows}
+            if len(kinds) < int(req.get("min_kinds", 1)):
+                failures.append(f"{event} pos={pos}: {len(kinds)} kinds "
+                                f"< {req.get('min_kinds', 1)}")
+    return {"label": label, "ok": not failures, "failures": failures}
+
+
+def compare(a_path, b_path, a_label, b_label, tolerance, coverage_spec=None):
     a, b = load(a_path), load(b_path)
     headers = {}
     for label, trace in ((a_label, a), (b_label, b)):
@@ -147,6 +187,9 @@ def compare(a_path, b_path, a_label, b_label, tolerance):
             for k in sorted({i["kind"] for i in issues})},
             "samples": issues[:20]},
         "state_checks": state_checks,
+        "coverage": ([coverage_check(a, coverage_spec, a_label),
+                       coverage_check(b, coverage_spec, b_label)]
+                     if coverage_spec else []),
         "logical_state_equal": all(c["ok"] for c in state_checks) and
                                not any(r.get("status") == "header_mismatch" for r in rows),
         "exact": sum(r.get("exact", False) for r in rows),
@@ -160,7 +203,7 @@ def compare(a_path, b_path, a_label, b_label, tolerance):
                             summary["length_mismatch"] == 0 and
                             summary["header_mismatch"] == 0 and
                             summary["missing_header"] == 0 and
-                            summary["logical_state_equal"] and
+                            summary["logical_state_equal"] and all(c["ok"] for c in summary["coverage"]) and
                             summary["all_within_tolerance"])
     return summary
 
@@ -174,12 +217,22 @@ def main(argv=None):
     ap.add_argument("--tolerance", type=float, default=0.0,
                     help="report-only comparison tolerance (default 0 = exact)")
     ap.add_argument("--out", type=Path, help="optional JSON output path")
+    ap.add_argument("--expect-coverage", type=Path,
+                    help="expected checkpoint/record coverage JSON; checked per trace")
     args = ap.parse_args(argv)
     for p in (args.cpu, args.other):
         if not p.is_file():
             print(f"missing trace: {p}", file=sys.stderr)
             return 2
-    s = compare(args.cpu, args.other, args.cpu_label, args.other_label, args.tolerance)
+    spec = None
+    if args.expect_coverage:
+        try:
+            spec = json.loads(args.expect_coverage.read_text())
+        except (OSError, ValueError) as exc:
+            print(f"invalid coverage contract: {exc}", file=sys.stderr)
+            return 2
+    s = compare(args.cpu, args.other, args.cpu_label, args.other_label,
+                args.tolerance, spec)
     text = json.dumps(s, indent=2, sort_keys=True, allow_nan=False)
     print(text)
     if args.out:
@@ -189,7 +242,8 @@ def main(argv=None):
           f"{s['within_tolerance']} missing={s['missing']} "
           f"length_mismatch={s['length_mismatch']} "
           f"header_mismatch={s['header_mismatch']} issues={s['issues']['total']} "
-          f"state_checks={len(s['state_checks'])}")
+          f"state_checks={len(s['state_checks'])} "
+           f"coverage_ok={all(c['ok'] for c in s['coverage']) if s['coverage'] else 'unspecified'}")
     print("DIAGNOSTIC REPORT ONLY - not an E1 qualification result.")
     return 0 if s["clean"] else 1
 
