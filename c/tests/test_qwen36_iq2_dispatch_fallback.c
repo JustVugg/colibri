@@ -113,6 +113,10 @@ int main(void) {
            g_q36_e1_iq2_discarded_gpu_rows[E1_PHASE_DECODE] == 0 &&
            g_q36_e1_iq2_operations == 1 && !g_q36_e1_iq2_invalid &&
            !g_q36_e1_pending_cpu.valid);
+    assert(g_q36_e1_v2_operations==1 && !g_q36_e1_v2_invalid &&
+           !g_q36_e1_v2_submitted[E1_PHASE_DECODE] &&
+           !g_q36_e1_v2_completed_unpublished[E1_PHASE_DECODE] &&
+           !g_q36_e1_v2_discarded[E1_PHASE_DECODE]);
     coli_metal_shutdown();
     puts("registered IQ2 backend dispatch failure -> CPU fallback drains before free: ok");
     return 0;

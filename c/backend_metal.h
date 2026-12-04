@@ -28,8 +28,11 @@ typedef struct ColiMetalOwnerHold ColiMetalOwnerHold;
 int  coli_metal_init(void);
 void coli_metal_shutdown(void);
 int  coli_metal_available(void);
-/* Resident handle count and bytes. Existing QT handles retain weight-only byte
- * accounting; affine handles include their weight, scale, and bias buffers.
+/* Coherent paired snapshot of counted handles and bytes. Existing QT handles
+ * retain weight-only byte accounting; affine handles include weight, scale,
+ * and bias, and refillable slots count their full buffer. Shutdown resets
+ * the generation's metadata to zero. A still-live old handle cannot be used
+ * after shutdown; its owner must free it before releasing backing storage.
  */
 void coli_metal_stats(size_t *tensor_count, size_t *tensor_bytes);
 int  coli_metal_mem_info(size_t *used_bytes, size_t *total_bytes);
@@ -140,6 +143,8 @@ void coli_metal_owner_release(ColiMetalOwnerHold *hold);
  * enable them. `wait_paused` uses a bounded condition wait (milliseconds). */
 void coli_metal_test_pause_before_commit(int enable);
 #ifdef COLI_METAL_LIFETIME_TEST
+/* Focused metadata regression counter; never used by production callers. */
+unsigned coli_metal_test_tensor_meta_invalid(void);
 /* Fail one registered IQ2 GEMV after resolving its slab; returns consumed count. */
 void coli_metal_test_fail_next_iq2_dispatch(void);
 /* Fail the Nth subsequent registered IQ2 operation after resolve, pre-submit. */

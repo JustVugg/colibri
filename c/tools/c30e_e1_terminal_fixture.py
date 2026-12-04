@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and run only the synthetic IQ2 terminal fixture under the E1 monitor."""
+"""Build and run a selected synthetic IQ2 fixture under the E1 monitor."""
 import argparse
 import json
 import shlex
@@ -22,6 +22,8 @@ EXPECTED = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new directory outside the checkout")
+    parser.add_argument("--fixture", choices=("terminal", "pre-submit", "dense-refusal"),
+                        default="terminal")
     args = parser.parse_args()
     out = args.out.resolve()
     if out.is_relative_to(REPO):
@@ -38,7 +40,9 @@ def main():
     free, swap = free_pct(), swap_mib()
     processes = capture("ps", "-axo", "pid,comm")
     stale = [line for line in processes.splitlines()
-             if Path(line.strip().split(maxsplit=1)[-1]).name.startswith(("qwen36", "c30e-iq2-terminal"))]
+             if Path(line.strip().split(maxsplit=1)[-1]).name.startswith(
+                 ("qwen36", "c30e-iq2-terminal", "c30e-iq2-pre-submit",
+                  "c30e-iq2-dense-refusal"))]
     admitted = free is not None and swap is not None and free >= 40 and swap <= 3400 and not stale
     manifest = {
         "base_git_head": git_head(),
@@ -61,15 +65,21 @@ def main():
     save()
     if not admitted:
         raise SystemExit(f"fixture admission denied: {manifest['admission']}")
-    obj, exe = out / "backend.o", out / "c30e-iq2-terminal"
+    obj, exe = out / "backend.o", out / f"c30e-iq2-{args.fixture}"
     backend_deps, fixture_deps = out / "backend.d", out / "fixture.d"
     common = ["-O1", "-Wno-deprecated-declarations", "-DCOLI_METAL_LIFETIME_TEST"]
+    fixture_src = {
+        "terminal": "c/tests/test_qwen36_iq2_terminal.c",
+        "pre-submit": "c/tests/test_qwen36_iq2_fault_accounting.c",
+        "dense-refusal": "c/tests/test_qwen36_iq2_dispatch_fallback.c",
+    }[args.fixture]
     commands = [
         ["clang++", "-std=gnu++17", "-fobjc-arc", *common,
          "-MMD", "-MF", str(backend_deps), "-c", "c/backend_metal.mm", "-o", str(obj)],
         ["clang", *common, "-DCOLI_METAL", "-ffunction-sections", "-fdata-sections",
          "-Xpreprocessor", "-fopenmp", "-I" + str(OMP / "include"),
-         "-MMD", "-MF", str(fixture_deps), "c/tests/test_qwen36_iq2_terminal.c", str(obj),
+          "-MMD", "-MF", str(fixture_deps),
+          fixture_src, str(obj),
          "-Wl,-dead_strip", "-L" + str(OMP / "lib"), "-lomp",
          "-framework", "Metal", "-framework", "Foundation", "-framework", "Accelerate",
          "-lc++", "-o", str(exe)],
@@ -98,13 +108,26 @@ def main():
                             "max_swap_growth_mib": 256}
     save()
     memory = run_monitored(manifest["launch"], env=env, log=log, observations=observations,
-                           arm="iq2-terminal-fixture", timeout=30, swap_growth=256, admission_swap=3400)
-    expected_lines = [
-        f"TERMINAL {name} submitted_pending=1 completed=1 device_errors=0 releases={releases} "
-        f"simulated=1 cpu={cpu} gpu=0 discarded={discarded}"
-        for name, (releases, cpu, discarded) in EXPECTED.items()
-    ]
-    lines = [line for line in log.read_text().splitlines() if line.startswith("TERMINAL ")]
+                            arm=f"iq2-{args.fixture}-fixture", timeout=30,
+                            swap_growth=256, admission_swap=3400)
+    if args.fixture == "terminal":
+        expected_lines = [
+            f"TERMINAL {name} submitted_pending=1 completed=1 device_errors=0 releases={releases} "
+            f"simulated=1 cpu={cpu} gpu=0 discarded={discarded}"
+            for name, (releases, cpu, discarded) in EXPECTED.items()
+        ]
+        lines = [line for line in log.read_text().splitlines() if line.startswith("TERMINAL ")]
+    elif args.fixture == "pre-submit":
+        expected_lines = [
+            "second GEMV refusal: CPU-completed=2 discarded-GPU=1 outputs-identical=yes",
+            "later chunk refusal: CPU-completed=130 discarded-GPU=128 outputs-identical=yes",
+        ]
+        lines = [line for line in log.read_text().splitlines() if line in expected_lines]
+    else:
+        expected_lines = [
+            "registered IQ2 backend dispatch failure -> CPU fallback drains before free: ok"
+        ]
+        lines = [line for line in log.read_text().splitlines() if line in expected_lines]
     manifest["memory"], manifest["terminal_results"] = memory, lines
     manifest["run_sha256"] = {p.name: digest(p) for p in (log, observations)}
     manifest["valid"] = (memory["exit"] == 0 and memory["stop"] is None and

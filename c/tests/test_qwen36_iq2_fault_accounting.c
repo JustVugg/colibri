@@ -74,6 +74,10 @@ int main(void) {
     assert(!metal_pair && coli_metal_test_iq2_dispatch_failures()==1);
     assert(g_q36_e1_pending_cpu.valid &&
            g_q36_e1_pending_cpu.gpu_completed_rows==O);
+    assert(g_q36_e1_v2_active>=0);
+    e1_iq2_op_v2 *v=&g_q36_e1_v2_entries[g_q36_e1_v2_active].op;
+    assert(v->submitted_commands==1 && v->completed_commands==1 &&
+           v->published_units==O && !v->completed_unpublished_units);
     gq_matmul2_act(out,weights_a,GQ_IQ2_XXS,out+O,weights_b,GQ_IQ2_XXS,&act,O);
     q36_e1_iq2_cpu_done();
     assert(!memcmp(out,reference,sizeof out));
@@ -82,6 +86,9 @@ int main(void) {
     assert(g_q36_e1_iq2_gpu_rows[E1_PHASE_DECODE]==0 &&
            g_q36_e1_iq2_cpu_rows[E1_PHASE_DECODE]==2*O &&
            g_q36_e1_iq2_discarded_gpu_rows[E1_PHASE_DECODE]==O);
+    assert(g_q36_e1_v2_operations==1 && g_q36_e1_v2_discarded[E1_PHASE_DECODE]==O &&
+           !g_q36_e1_v2_completed_unpublished[E1_PHASE_DECODE] &&
+           !g_q36_e1_v2_invalid);
     if (q36_iq2_verbose_on())
         assert(g_q36_iq2_eligible_matrices==2 &&
                g_q36_iq2_fallback_complete_matrices==2 &&
@@ -113,6 +120,10 @@ int main(void) {
     assert(!metal_batch && coli_metal_test_iq2_dispatch_failures()==1);
     assert(g_q36_e1_pending_cpu.valid &&
            g_q36_e1_pending_cpu.gpu_completed_rows==2*BATCH*O-2*O);
+    assert(g_q36_e1_v2_active>=0);
+    v=&g_q36_e1_v2_entries[g_q36_e1_v2_active].op;
+    assert(v->submitted_commands==1 && v->completed_commands==1 &&
+           v->published_units==2*BATCH*O-2*O && !v->completed_unpublished_units);
     gq_matmul2_act(batch_g,weights_a,GQ_IQ2_XXS,batch_h,weights_b,
                    GQ_IQ2_XXS,&batched,O);
     q36_e1_iq2_cpu_done();
@@ -122,13 +133,25 @@ int main(void) {
     assert(g_q36_e1_iq2_gpu_rows[E1_PHASE_DECODE]==0 &&
            g_q36_e1_iq2_cpu_rows[E1_PHASE_DECODE]==2*BATCH*O &&
            g_q36_e1_iq2_discarded_gpu_rows[E1_PHASE_DECODE]==2*BATCH*O-2*O);
+    assert(g_q36_e1_v2_discarded[E1_PHASE_DECODE]==O+2*BATCH*O-2*O &&
+           !g_q36_e1_v2_completed_unpublished[E1_PHASE_DECODE] &&
+           !g_q36_e1_v2_invalid);
     if (q36_iq2_verbose_on())
         assert(g_q36_iq2_eligible_matrices==4 &&
                g_q36_iq2_fallback_complete_matrices==4 &&
                g_q36_iq2_gpu_return_matrices==0);
     assert(q36_iq2_xxs_metal_try2_act(out,weights_a,GQ_IQ2_XXS,
-                                      out+O,weights_b,GQ_IQ2_XXS,&(gq_act){
-                                          .S=1,.I=I,.q=batched.q,.d=batched.d},O));
+                                       out+O,weights_b,GQ_IQ2_XXS,&(gq_act){
+                                           .S=1,.I=I,.q=batched.q,.d=batched.d},O));
+    /* The helper has returned; only now does this fixture accept/read out. */
+    int unconsumed=0;
+    for (int i=0;i<128;i++)
+        if (g_q36_e1_v2_entries[i].live &&
+            g_q36_e1_v2_entries[i].output==out &&
+            !g_q36_e1_v2_entries[i].op.consumed_units) ++unconsumed;
+    assert(unconsumed==1);
+    q36_e1_v2_accept(out,O);
+    q36_e1_v2_accept(out+O,O);
     assert(!memcmp(out,reference,sizeof out));
     if (q36_iq2_verbose_on())
         assert(g_q36_iq2_eligible_matrices==6 &&

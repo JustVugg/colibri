@@ -3,6 +3,7 @@
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #include "backend_metal.h"
+#include "c30e_e1_iq2_result.h"
 #include "ggml_grids.h"
 #include <cstring>
 #include <vector>
@@ -874,6 +875,7 @@ struct ColiMetalTensor {
   int fmt, scalar_fmt, affine;
   size_t I, O, group_size, wbytes, resident_bytes;
   const void *host_w, *host_s, *host_b;
+  uint64_t meta_gen;   /* generation stamped by tensor_meta_add */
 };
 
 static void tensor_destroy(ColiMetalTensor *t) {
@@ -938,7 +940,48 @@ static int g_rtop8_width_ok = 1; // hardware fact, independent of the policy gat
                                   // reach r_top8_par's 32-lane reduction on an unsafe
                                   // device even by explicitly requesting par=1.
 static id<MTLComputePipelineState> g_t_tmul, g_t_xwt, g_t_xw, g_t_outer;   /* training (M6) */
+
+/* C30e E1: one small metadata domain owns the paired count/byte snapshot.
+ * Every add/remove/reset/read holds this lock for the pair only -- never across
+ * encode, wait, host copies, owner drain, admission or another stats domain.
+ * A generation is stamped on each counted handle so a free/unregister that runs
+ * after a shutdown reset cannot subtract from the new (unsigned) totals. */
+static std::mutex g_tensor_meta_mtx;
 static size_t g_tensor_count, g_tensor_bytes;
+static uint64_t g_tensor_gen = 1;
+static unsigned g_tensor_meta_invalid;   /* current-generation underflow; test-visible */
+static void tensor_meta_add(size_t bytes, uint64_t *stamp) {
+  std::lock_guard<std::mutex> lk(g_tensor_meta_mtx);
+  if (g_tensor_count == SIZE_MAX || g_tensor_bytes > SIZE_MAX - bytes) {
+    ++g_tensor_meta_invalid;
+    abort(); /* never publish a wrapped count/byte charge */
+  }
+  ++g_tensor_count; g_tensor_bytes += bytes;
+  if (stamp) *stamp = g_tensor_gen;
+}
+static int tensor_meta_remove(size_t bytes, uint64_t stamp) {
+  std::lock_guard<std::mutex> lk(g_tensor_meta_mtx);
+  if (stamp != g_tensor_gen) return 0;          /* retired generation: reset owns it */
+  if (!g_tensor_count || g_tensor_bytes < bytes) { ++g_tensor_meta_invalid; return 0; }
+  --g_tensor_count; g_tensor_bytes -= bytes;
+  return 1;
+}
+static void tensor_meta_snapshot(size_t *count, size_t *bytes) {
+  std::lock_guard<std::mutex> lk(g_tensor_meta_mtx);
+  if (count) *count = g_tensor_count;
+  if (bytes) *bytes = g_tensor_bytes;
+}
+static void tensor_meta_reset(void) {
+  std::lock_guard<std::mutex> lk(g_tensor_meta_mtx);
+  if (g_tensor_gen == UINT64_MAX) { ++g_tensor_meta_invalid; abort(); }
+  ++g_tensor_gen; g_tensor_count = 0; g_tensor_bytes = 0;
+}
+#ifdef COLI_METAL_LIFETIME_TEST
+extern "C" unsigned coli_metal_test_tensor_meta_invalid(void) {
+  std::lock_guard<std::mutex> lk(g_tensor_meta_mtx);
+  return g_tensor_meta_invalid;
+}
+#endif
 static uint64_t g_moe_ok, g_moe_fb, g_moe_experts;   // GPU blocks / CPU-fallback blocks / experts on GPU
 static double g_t_setup, g_t_gpu, g_t_scatter, g_t_kernel;       // per-block time breakdown (seconds)
 static const int TG = 128;
@@ -961,10 +1004,21 @@ extern "C" double coli_metal_moe_kernel_time(void){
   std::lock_guard<std::mutex> lock(g_moe_stats_mtx);
   return g_t_kernel;
 }
+/* C30e E1: keep attn timing/count adds and reads in one narrow domain.
+ * Each getter still reads only its own fields; separate getter calls do not
+ * represent one instant. */
+static std::mutex g_attn_stats_mtx;
 static uint64_t g_attn_ok; static double g_attn_wall, g_attn_kernel, g_attn_sched, g_attn_ksched;
+static void attn_stats_add(double wall, double kernel, double sched, double ksched) {
+  std::lock_guard<std::mutex> lk(g_attn_stats_mtx);
+  ++g_attn_ok; g_attn_wall+=wall; g_attn_kernel+=kernel;
+  g_attn_sched+=sched; g_attn_ksched+=ksched;
+}
 extern "C" void coli_metal_attn_counts(uint64_t *ok, double *wall, double *kernel){
+  std::lock_guard<std::mutex> lk(g_attn_stats_mtx);
   if(ok)*ok=g_attn_ok; if(wall)*wall=g_attn_wall; if(kernel)*kernel=g_attn_kernel; }
 extern "C" void coli_metal_attn_lat(double *ksched, double *gsched){
+  std::lock_guard<std::mutex> lk(g_attn_stats_mtx);
   if(ksched)*ksched=g_attn_ksched; if(gsched)*gsched=g_attn_sched; }
 
 // Registry of page-aligned host slabs wrapped zero-copy for the batched MoE path.
@@ -1149,14 +1203,30 @@ static MTLCommandBufferStatus iq2_terminal_test_status(id<MTLCommandBuffer> cb,
   return MTLCommandBufferStatusError;
 }
 static MTLCommandBufferStatus iq2_terminal_test_submit(id<MTLCommandBuffer> cb,
-                                                       SlabLeaseBag *bag, id<MTLSharedEvent> gate) {
+                                                       SlabLeaseBag *bag, id<MTLSharedEvent> gate,
+                                                       ColiIq2Result *result) {
   lease_bag_submit(cb, bag, gate != nil);
   [cb commit];
+  result->submission = COLI_IQ2_SUBMITTED;
   iq2_terminal_test_wait(cb, gate);
   [cb waitUntilCompleted];
   return iq2_terminal_test_status(cb, gate);
 }
 #endif
+
+static ColiIq2Terminal iq2_terminal_classify(MTLCommandBufferStatus status) {
+  if (status == MTLCommandBufferStatusCompleted) return COLI_IQ2_TERMINAL_COMPLETED;
+  if (status == MTLCommandBufferStatusError) return COLI_IQ2_TERMINAL_ERROR;
+  return COLI_IQ2_TERMINAL_OTHER;
+}
+static void iq2_result_terminal(ColiIq2Result *r, MTLCommandBufferStatus actual,
+                                 MTLCommandBufferStatus effective) {
+  r->observed_terminal = iq2_terminal_classify(actual);
+  r->effective_terminal = iq2_terminal_classify(effective);
+  r->injected = actual == MTLCommandBufferStatusCompleted &&
+                effective == MTLCommandBufferStatusError;
+  r->publication = COLI_IQ2_NOT_PUBLISHED; /* no copy has started */
+}
 
 /* Deterministic race hook for the focused lifetime test.  It is deliberately
  * one-shot so an unrelated registration can prove forward progress while A is
@@ -1326,6 +1396,9 @@ static void resset_flush() {
 // the set is active so colibri.c prints the METAL-RESSET line only when the gate is on --
 // stock output stays byte-identical.
 extern "C" int coli_metal_resset_stats(double *flush_s) {
+  BackendCallGuard call;
+  if (!call.active) { if (flush_s) *flush_s = 0; return 0; }
+  std::lock_guard<std::mutex> lk(g_resset_mtx);
   if (flush_s) *flush_s = g_t_resset_flush;
   return g_resset_enabled ? 1 : 0;
 }
@@ -1755,7 +1828,11 @@ extern "C" void coli_metal_shutdown(void) {
   g_iq2_xq_cap=g_iq2_dx_cap=g_iq2_y_cap=0; g_iq2_ymulti_cap=0;
   g_iq2_gemm=nil;
   g_affine_q4=nil; g_affine_q8=nil; g_affine_width_ok=0;
-  g_queue=nil; g_dev=nil; g_tensor_count=g_tensor_bytes=0;
+  g_queue=nil; g_dev=nil;
+  /* Retire every stamped handle before zeroing: a later free/unregister of a
+   * pre-reset handle is ignored under the metadata lock instead of wrapping
+   * the new unsigned totals. */
+  tensor_meta_reset();
   {
     std::lock_guard<std::mutex> lk(g_slab_mtx);
     g_shutdown_teardown_active=false;
@@ -1783,8 +1860,9 @@ extern "C" int  coli_metal_affine_available(void) {
   return coli_metal_affine_capability() == COLI_METAL_AFFINE_CAP_READY;
 }
 extern "C" void coli_metal_stats(size_t *c, size_t *b) {
-  BackendCallGuard call;
-  if(c)*c=g_tensor_count; if(b)*b=g_tensor_bytes;
+  /* A paired snapshot: the two values are read under one metadata lock, so a
+   * concurrent add/remove/reset cannot produce a torn count/byte pair. */
+  tensor_meta_snapshot(c,b);
 }
 extern "C" int  coli_metal_mem_info(size_t *used, size_t *total) {
   BackendCallGuard call;
@@ -1830,7 +1908,7 @@ extern "C" int coli_metal_matmul(ColiMetalTensor **tp, float *y, const float *x,
       t->w = wrap(weights, t->wbytes);
       { size_t sb=fmt_scale_bytes(fmt, I, O, gs); t->s=sb?wrap(scales,sb):0; }
       *tp = t;
-      g_tensor_count++; g_tensor_bytes += t->resident_bytes;
+      tensor_meta_add(t->resident_bytes, &t->meta_gen);
     }
     id<MTLBuffer> bx = [g_dev newBufferWithBytes:x length:(size_t)S*I*sizeof(float) options:MTLResourceStorageModeShared];
     id<MTLBuffer> by = [g_dev newBufferWithLength:(size_t)S*O*sizeof(float) options:MTLResourceStorageModeShared];
@@ -1948,8 +2026,7 @@ extern "C" int coli_metal_matmul_affine(ColiMetalTensor **tp,
     }
     if (fresh) {
       *tp=t;
-      g_tensor_count++;
-      g_tensor_bytes+=t->resident_bytes;
+      tensor_meta_add(t->resident_bytes, &t->meta_gen);
     }
   }
   return 1;
@@ -1967,6 +2044,7 @@ struct ColiMetalSlotBuffer {
   id<MTLBuffer> buf;
   void *base;
   size_t len;
+  uint64_t meta_gen;   /* generation stamped by tensor_meta_add */
 };
 
 extern "C" ColiMetalSlotBuffer *coli_metal_slot_register(void *base, size_t len) {
@@ -1981,7 +2059,7 @@ extern "C" ColiMetalSlotBuffer *coli_metal_slot_register(void *base, size_t len)
   if (!b) return NULL;
   ColiMetalSlotBuffer *s = new ColiMetalSlotBuffer();
   s->buf = b; s->base = base; s->len = len;
-  g_tensor_count++; g_tensor_bytes += len;
+  tensor_meta_add(len, &s->meta_gen);
   return s;
 }
 
@@ -1997,7 +2075,7 @@ extern "C" void coli_metal_slot_unregister(ColiMetalSlotBuffer *slot) {
     g_guarded_calls_drained.wait(lk,[]{ return g_guarded_calls==0; });
   }
   metal_wait_idle();
-  g_tensor_count--; g_tensor_bytes -= slot->len;
+  tensor_meta_remove(slot->len, slot->meta_gen);
   slot->buf = nil;
   delete slot;
 }
@@ -2235,8 +2313,11 @@ extern "C" int coli_metal_attn_decode(const float* x,
     double tc=mnow();
     [e endEncoding]; lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
     if(cb.status==MTLCommandBufferStatusError){ fprintf(stderr,"[metal] attn cmdbuf error: %s\n", cb.error?[[cb.error localizedDescription]UTF8String]:"?"); return 0; }
-    g_attn_ok++; g_attn_wall += mnow()-tc; g_attn_kernel += [cb GPUEndTime]-[cb GPUStartTime];
-    g_attn_sched += [cb GPUStartTime]-[cb kernelStartTime]; g_attn_ksched += [cb kernelStartTime]-tc;
+    /* Timestamps are captured before the narrow lock; no Metal query is made
+     * while holding it. */
+    double a_wall = mnow()-tc, a_kernel = [cb GPUEndTime]-[cb GPUStartTime];
+    double a_sched = [cb GPUStartTime]-[cb kernelStartTime], a_ksched = [cb kernelStartTime]-tc;
+    attn_stats_add(a_wall,a_kernel,a_sched,a_ksched);
     memcpy(out,[aout_ contents],(size_t)S*AH*4);
   }
   return 1;
@@ -2344,8 +2425,11 @@ extern "C" int coli_metal_layer_decode(float *x,
     double tc=mnow();
     [e endEncoding]; lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
     if(cb.status==MTLCommandBufferStatusError){ fprintf(stderr,"[metal] layer cmdbuf error: %s\n", cb.error?[[cb.error localizedDescription]UTF8String]:"?"); return 0; }
-    g_attn_ok++; g_attn_wall += mnow()-tc; g_attn_kernel += [cb GPUEndTime]-[cb GPUStartTime];
-    g_attn_sched += [cb GPUStartTime]-[cb kernelStartTime]; g_attn_ksched += [cb kernelStartTime]-tc;
+    /* Timestamps are captured before the narrow lock; no Metal query is made
+     * while holding it. */
+    double a_wall = mnow()-tc, a_kernel = [cb GPUEndTime]-[cb GPUStartTime];
+    double a_sched = [cb GPUStartTime]-[cb kernelStartTime], a_ksched = [cb kernelStartTime]-tc;
+    attn_stats_add(a_wall,a_kernel,a_sched,a_ksched);
     memcpy(x,[axr_ contents],(size_t)S*AH*4);
     memcpy(inrm_out,[ax_ contents],(size_t)S*AH*4);
     memcpy(nrm_out,[anrm_ contents],(size_t)S*AH*4);
@@ -2594,19 +2678,25 @@ extern "C" void coli_metal_tensor_free(ColiMetalTensor *t) {
   }
   metal_wait_idle();
   if (!t) return;
-  g_tensor_count--; g_tensor_bytes -= t->resident_bytes;
+  tensor_meta_remove(t->resident_bytes, t->meta_gen);
   tensor_destroy(t);
 }
 extern "C" size_t coli_metal_tensor_bytes(const ColiMetalTensor *t) { return t ? t->wbytes : 0; }
 
-extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
-                                               const int8_t *xq, const float *dx,
-                                               const void *weights, int I, int O,
-                                               ColiMetalIq2Timing *timing) {
+extern "C" int coli_iq2_gemv_outcome(ColiMetalTensor **tp, float *y,
+                                                const int8_t *xq, const float *dx,
+                                                const void *weights, int I, int O,
+                                                ColiMetalIq2Timing *timing,
+                                                ColiIq2Result *result) {
+  if (!result) return 0;
+  *result = {COLI_IQ2_NOT_SUBMITTED, COLI_IQ2_TERMINAL_UNKNOWN,
+             COLI_IQ2_TERMINAL_UNKNOWN, COLI_IQ2_PUBLICATION_UNKNOWN,
+             COLI_IQ2_REFUSAL_ADMISSION, 0};
   BackendCallGuard call;
   if (!call.active) return 0;
   if (timing) memset(timing,0,sizeof *timing);
   const double total_start=timing?mnow():0.0;
+  result->refusal = COLI_IQ2_REFUSAL_ARGUMENT;
   if (!g_dev || !g_iq2_xxs || !g_iq2_width_ok || !y || !xq || !dx || !weights ||
       I<=0 || O<=0 || (I%256)!=0)
     return 0;
@@ -2618,6 +2708,7 @@ extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
   uint64_t wa=0;
   const double resolve_start=timing?mnow():0.0;
   id<MTLBuffer> wb=resolve(weights,wbytes,&wa);
+  result->refusal = COLI_IQ2_REFUSAL_RESOLVE;
   if (timing) timing->weight_resolve_ns=(uint64_t)((mnow()-resolve_start)*1e9);
   size_t woff=0;
   if (wb) {
@@ -2625,9 +2716,10 @@ extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
 #ifdef COLI_METAL_LIFETIME_TEST
     {
       std::lock_guard<std::mutex> lk(g_test_hook_mtx);
-      if (g_test_fail_iq2_after && --g_test_fail_iq2_after==0) {
-        ++g_test_iq2_dispatch_failures;
-        return 0;
+       if (g_test_fail_iq2_after && --g_test_fail_iq2_after==0) {
+         ++g_test_iq2_dispatch_failures;
+         result->refusal = COLI_IQ2_REFUSAL_TEST_INJECTED;
+         return 0;
       }
     }
 #endif
@@ -2640,17 +2732,18 @@ extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
       const double weight_copy_start=timing?mnow():0.0;
       id<MTLBuffer> copy=[g_dev newBufferWithBytes:weights length:wbytes options:g_res_opts];
       if (timing) timing->weight_copy_ns=(uint64_t)((mnow()-weight_copy_start)*1e9);
-      if (!copy) return 0;
+       if (!copy) { result->refusal=COLI_IQ2_REFUSAL_RESOURCE; return 0; }
       t=new ColiMetalTensor();
       t->w=copy; t->s=nil; t->b=nil; t->fmt=16; t->scalar_fmt=0; t->affine=0;
       t->I=(size_t)I; t->O=(size_t)O; t->group_size=0; t->wbytes=wbytes;
       t->resident_bytes=wbytes; t->host_w=weights; t->host_s=nullptr; t->host_b=nullptr;
-      *tp=t; g_tensor_count++; g_tensor_bytes+=wbytes;
+      *tp=t; tensor_meta_add(wbytes, &t->meta_gen);
     }
     wb=t->w;
   }
   test_pause_before_commit();
   std::lock_guard<std::mutex> lk(g_iq2_mtx);
+  result->refusal = COLI_IQ2_REFUSAL_RESOURCE;
   const size_t dx_bytes=(size_t)(I/32)*sizeof(float), y_bytes=(size_t)O*sizeof(float);
   const double allocation_start=timing?mnow():0.0;
   g_iq2_xq=ensure(g_iq2_xq,&g_iq2_xq_cap,(size_t)I);
@@ -2669,6 +2762,7 @@ extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
   id<MTLSharedEvent> gate = iq2_terminal_test_gate(cb);
 #endif
   id<MTLComputeCommandEncoder> e=cb?[cb computeCommandEncoder]:nil;
+  result->refusal = COLI_IQ2_REFUSAL_ENCODE;
   if (!e) return 0;
   [e useResource:wb usage:MTLResourceUsageRead];
   [e useResource:g_iq2_grid usage:MTLResourceUsageRead];
@@ -2681,11 +2775,15 @@ extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
   [e dispatchThreadgroups:MTLSizeMake(((size_t)O+3)/4,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
   [e endEncoding];
 #ifdef COLI_METAL_LIFETIME_TEST
-  MTLCommandBufferStatus status = iq2_terminal_test_submit(cb, &lease_scope.bag, gate);
+  MTLCommandBufferStatus status = iq2_terminal_test_submit(cb, &lease_scope.bag, gate, result);
 #else
-  lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
+  lease_bag_submit(cb,&lease_scope.bag); [cb commit];
+  result->submission = COLI_IQ2_SUBMITTED;
+  [cb waitUntilCompleted];
   MTLCommandBufferStatus status = cb.status;
 #endif
+  iq2_result_terminal(result, cb.status, status);
+  result->refusal = COLI_IQ2_REFUSAL_UNKNOWN;
   if (timing) {
     timing->encode_submit_wait_ns=(uint64_t)((mnow()-submit_start)*1e9);
     if (cb.status==MTLCommandBufferStatusCompleted)
@@ -2698,11 +2796,19 @@ extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
   }
   const double output_copy_start=timing?mnow():0.0;
   memcpy(y,[g_iq2_y contents],y_bytes);
+  result->publication = COLI_IQ2_PUBLISHED;
   if (timing) {
     timing->output_copy_ns=(uint64_t)((mnow()-output_copy_start)*1e9);
     timing->total_ns=(uint64_t)((mnow()-total_start)*1e9);
   }
   return 1;
+}
+extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
+                                                const int8_t *xq, const float *dx,
+                                                const void *weights, int I, int O,
+                                                ColiMetalIq2Timing *timing) {
+  ColiIq2Result r;
+  return coli_iq2_gemv_outcome(tp,y,xq,dx,weights,I,O,timing,&r);
 }
 extern "C" int coli_metal_iq2_xxs_gemv(ColiMetalTensor **tp, float *y,
                                         const int8_t *xq, const float *dx,
@@ -2712,11 +2818,17 @@ extern "C" int coli_metal_iq2_xxs_gemv(ColiMetalTensor **tp, float *y,
 
 // D2: batched IQ2_XXS GEMV. Same weight layout, one dispatch over a 2-D grid;
 // the arithmetic per row is the 1-row kernel's body unchanged.
-extern "C" int coli_metal_iq2_xxs_gemm(ColiMetalTensor **tp, float *y,
+extern "C" int coli_iq2_gemm_outcome(ColiMetalTensor **tp, float *y,
                                        const int8_t *xq, const float *dx,
-                                       const void *weights, int batch, int I, int O) {
+                                       const void *weights, int batch, int I, int O,
+                                       ColiIq2Result *result) {
+  if (!result) return 0;
+  *result = {COLI_IQ2_NOT_SUBMITTED, COLI_IQ2_TERMINAL_UNKNOWN,
+             COLI_IQ2_TERMINAL_UNKNOWN, COLI_IQ2_PUBLICATION_UNKNOWN,
+             COLI_IQ2_REFUSAL_ADMISSION, 0};
   BackendCallGuard call;
   if (!call.active) return 0;
+  result->refusal = COLI_IQ2_REFUSAL_ARGUMENT;
   if (!g_dev || !g_iq2_xxs || !g_iq2_gemm || !g_iq2_width_ok || !y || !xq || !dx ||
       !weights || batch<=0 || batch>64 || I<=0 || O<=0 || (I%256)!=0)
     return 0;
@@ -2730,6 +2842,7 @@ extern "C" int coli_metal_iq2_xxs_gemm(ColiMetalTensor **tp, float *y,
       (size_t)batch>SIZE_MAX/((size_t)O*sizeof(float))) return 0;
   uint64_t wa=0;
   id<MTLBuffer> wb=resolve(weights,wbytes,&wa);
+  result->refusal = COLI_IQ2_REFUSAL_RESOLVE;
   size_t woff=0;
   if (wb) { woff=(size_t)(wa-(uint64_t)[wb gpuAddress]); test_pause_before_commit(); }
   if (!wb) {
@@ -2739,17 +2852,18 @@ extern "C" int coli_metal_iq2_xxs_gemm(ColiMetalTensor **tp, float *y,
       return 0;
     if (!t) {
       id<MTLBuffer> copy=[g_dev newBufferWithBytes:weights length:wbytes options:g_res_opts];
-      if (!copy) return 0;
+      if (!copy) { result->refusal=COLI_IQ2_REFUSAL_RESOURCE; return 0; }
       t=new ColiMetalTensor();
       t->w=copy; t->s=nil; t->b=nil; t->fmt=16; t->scalar_fmt=0; t->affine=0;
       t->I=(size_t)I; t->O=(size_t)O; t->group_size=0; t->wbytes=wbytes;
       t->resident_bytes=wbytes; t->host_w=weights; t->host_s=nullptr; t->host_b=nullptr;
-      *tp=t; g_tensor_count++; g_tensor_bytes+=wbytes;
+      *tp=t; tensor_meta_add(wbytes, &t->meta_gen);
     }
     wb=t->w;
   }
   const size_t dx_bytes=(size_t)(I/32)*sizeof(float);
   std::lock_guard<std::mutex> lk(g_iq2_mtx);
+  result->refusal = COLI_IQ2_REFUSAL_RESOURCE;
   const size_t xq_need=(size_t)batch*(size_t)I;
   const size_t dx_need=(size_t)batch*dx_bytes;
   const size_t y_need=(size_t)batch*(size_t)O*sizeof(float);
@@ -2765,6 +2879,7 @@ extern "C" int coli_metal_iq2_xxs_gemm(ColiMetalTensor **tp, float *y,
   id<MTLSharedEvent> gate = iq2_terminal_test_gate(cb);
 #endif
   id<MTLComputeCommandEncoder> e=cb?[cb computeCommandEncoder]:nil;
+  result->refusal = COLI_IQ2_REFUSAL_ENCODE;
   if (!e) return 0;
   [e useResource:wb usage:MTLResourceUsageRead];
   [e useResource:g_iq2_grid usage:MTLResourceUsageRead];
@@ -2779,29 +2894,45 @@ extern "C" int coli_metal_iq2_xxs_gemm(ColiMetalTensor **tp, float *y,
       threadsPerThreadgroup:MTLSizeMake(128,1,1)];
   [e endEncoding];
 #ifdef COLI_METAL_LIFETIME_TEST
-  MTLCommandBufferStatus status = iq2_terminal_test_submit(cb, &lease_scope.bag, gate);
+  MTLCommandBufferStatus status = iq2_terminal_test_submit(cb, &lease_scope.bag, gate, result);
 #else
-  lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
+  lease_bag_submit(cb,&lease_scope.bag); [cb commit];
+  result->submission = COLI_IQ2_SUBMITTED;
+  [cb waitUntilCompleted];
   MTLCommandBufferStatus status = cb.status;
 #endif
+  iq2_result_terminal(result, cb.status, status);
+  result->refusal = COLI_IQ2_REFUSAL_UNKNOWN;
   if (status!=MTLCommandBufferStatusCompleted) {
     fprintf(stderr,"[metal] IQ2_XXS batched GEMV failed: %s\n",
             cb.error?[[cb.error localizedDescription] UTF8String]:"command buffer error");
     return 0;
   }
   memcpy(y,[g_iq2_y contents],y_need);
+  result->publication = COLI_IQ2_PUBLISHED;
   return 1;
+}
+extern "C" int coli_metal_iq2_xxs_gemm(ColiMetalTensor **tp, float *y,
+                                        const int8_t *xq, const float *dx,
+                                        const void *weights, int batch, int I, int O) {
+  ColiIq2Result r;
+  return coli_iq2_gemm_outcome(tp,y,xq,dx,weights,batch,I,O,&r);
 }
 
 // D3: many weight matrices, one shared activation batch, ONE command buffer and
 // ONE wait. Each result is written into a private slot of a single scratch
 // buffer and scattered to out[i] after completion, so no per-dispatch host
 // buffer is needed and a partial resolve fails before anything is committed.
-extern "C" int coli_metal_iq2_xxs_multi(const int8_t *xq, const float *dx, int batch,
-                                        const void *const *weights, float *const *out,
-                                        int count, int I, int O) {
+extern "C" int coli_iq2_multi_outcome(const int8_t *xq, const float *dx, int batch,
+                                         const void *const *weights, float *const *out,
+                                         int count, int I, int O, ColiIq2Result *result) {
+  if (!result) return 0;
+  *result = {COLI_IQ2_NOT_SUBMITTED, COLI_IQ2_TERMINAL_UNKNOWN,
+             COLI_IQ2_TERMINAL_UNKNOWN, COLI_IQ2_PUBLICATION_UNKNOWN,
+             COLI_IQ2_REFUSAL_ADMISSION, 0};
   BackendCallGuard call;
   if (!call.active) return 0;
+  result->refusal = COLI_IQ2_REFUSAL_ARGUMENT;
   if (!g_dev || !g_iq2_xxs || !g_iq2_gemm || !g_iq2_width_ok || !xq || !dx ||
       !weights || !out || count<=0 || count>512 || batch<=0 || batch>64 ||
       I<=0 || O<=0 || (I%256)!=0)
@@ -2834,6 +2965,7 @@ extern "C" int coli_metal_iq2_xxs_multi(const int8_t *xq, const float *dx, int b
     if (!weights[i]) return 0;
     uint64_t wa=0;
     wb[(size_t)i]=resolve(weights[i],wbytes,&wa);
+    result->refusal = COLI_IQ2_REFUSAL_RESOLVE;
     if (!wb[(size_t)i]) return 0;
     woff[(size_t)i]=(size_t)(wa-(uint64_t)[wb[(size_t)i] gpuAddress]);
   }
@@ -2843,12 +2975,14 @@ extern "C" int coli_metal_iq2_xxs_multi(const int8_t *xq, const float *dx, int b
     std::lock_guard<std::mutex> test(g_test_hook_mtx);
     if (g_test_fail_iq2_multi_after && --g_test_fail_iq2_multi_after==0) {
       ++g_test_iq2_dispatch_failures;
+      result->refusal = COLI_IQ2_REFUSAL_TEST_INJECTED;
       return 0;
     }
   }
 #endif
   const size_t dx_bytes=(size_t)(I/32)*sizeof(float);
   std::lock_guard<std::mutex> lk(g_iq2_mtx);
+  result->refusal = COLI_IQ2_REFUSAL_RESOURCE;
   g_iq2_xq=ensure(g_iq2_xq,&g_iq2_xq_cap,(size_t)batch*(size_t)I);
   g_iq2_dx=ensure(g_iq2_dx,&g_iq2_dx_cap,(size_t)batch*dx_bytes);
   g_iq2_ymulti=ensure(g_iq2_ymulti,&g_iq2_ymulti_cap,y_need);
@@ -2861,6 +2995,7 @@ extern "C" int coli_metal_iq2_xxs_multi(const int8_t *xq, const float *dx, int b
   id<MTLSharedEvent> gate = iq2_terminal_test_gate(cb);
 #endif
   id<MTLComputeCommandEncoder> e=cb?[cb computeCommandEncoder]:nil;
+  result->refusal = COLI_IQ2_REFUSAL_ENCODE;
   if (!e) return 0;
   [e useResource:g_iq2_grid usage:MTLResourceUsageRead];
   [e useResource:g_iq2_signs usage:MTLResourceUsageRead];
@@ -2881,11 +3016,15 @@ extern "C" int coli_metal_iq2_xxs_multi(const int8_t *xq, const float *dx, int b
   }
   [e endEncoding];
 #ifdef COLI_METAL_LIFETIME_TEST
-  MTLCommandBufferStatus status = iq2_terminal_test_submit(cb, &lease_scope.bag, gate);
+  MTLCommandBufferStatus status = iq2_terminal_test_submit(cb, &lease_scope.bag, gate, result);
 #else
-  lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
+  lease_bag_submit(cb,&lease_scope.bag); [cb commit];
+  result->submission = COLI_IQ2_SUBMITTED;
+  [cb waitUntilCompleted];
   MTLCommandBufferStatus status = cb.status;
 #endif
+  iq2_result_terminal(result, cb.status, status);
+  result->refusal = COLI_IQ2_REFUSAL_UNKNOWN;
   if (status!=MTLCommandBufferStatusCompleted) {
     fprintf(stderr,"[metal] IQ2_XXS multi GEMV failed: %s\n",
             cb.error?[[cb.error localizedDescription] UTF8String]:"command buffer error");
@@ -2893,7 +3032,14 @@ extern "C" int coli_metal_iq2_xxs_multi(const int8_t *xq, const float *dx, int b
   }
   const char *src=(const char *)[g_iq2_ymulti contents];
   for (int i=0;i<count;i++) memcpy(out[i],src+(size_t)i*one,one);
+  result->publication = COLI_IQ2_PUBLISHED;
   return 1;
+}
+extern "C" int coli_metal_iq2_xxs_multi(const int8_t *xq, const float *dx, int batch,
+                                         const void *const *weights, float *const *out,
+                                         int count, int I, int O) {
+  ColiIq2Result r;
+  return coli_iq2_multi_outcome(xq,dx,batch,weights,out,count,I,O,&r);
 }
 
 // Batched routed-expert SwiGLU for one block in ONE command buffer. Returns 0 (CPU fallback)
@@ -2931,7 +3077,9 @@ static id<MTLCommandBuffer> moe_submit_impl(int nb, int D, int Iinter, int fmt, 
                                      * CPU under the flag (measured: 4/5 prompt flips -> 0/5,
                                      * real g64 744B container, #587) */
   if (g_resset_enabled) {   // E5: commit any pending slab adds before we may skip useResource:
-    double t0 = mnow(); resset_flush(); g_t_resset_flush += mnow() - t0;   // METAL-RESSET line
+    double t0 = mnow(); resset_flush();
+    { std::lock_guard<std::mutex> lk(g_resset_mtx); g_t_resset_flush += mnow() - t0; }
+    // METAL-RESSET line: timing read/add use the residency stats domain.
   }
   double ts_start = mnow();
   std::vector<uint64_t> ag(nb),au(nb),ad(nb),sgv(nb),suv(nb),sdv(nb);
