@@ -163,5 +163,40 @@ class SpeedtestTest(unittest.TestCase):
                 self.assertNotIn(private, blob)
 
 
+class ChatPageBenchTest(unittest.TestCase):
+    """ui/server.py's /bench, which the chat page's /benchmark calls: only the page, and a stream."""
+    def test_bench_route(self):
+        import http.client
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ui"))
+        import server as ui
+        up = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        page = ThreadingHTTPServer(("127.0.0.1", 0), ui.Handler)
+        saved = (ui.Handler.backend, ui.Handler.port)
+        ui.Handler.backend = urllib.parse.urlparse("http://127.0.0.1:%d" % up.server_port)
+        ui.Handler.port = page.server_port
+        threading.Thread(target=page.serve_forever, daemon=True).start()
+        host = "127.0.0.1:%d" % page.server_port
+        try:
+            def post(headers):
+                conn = http.client.HTTPConnection(host, timeout=60)
+                conn.request("POST", "/bench", body=b"{}", headers={"Host": host, **headers})
+                r = conn.getresponse()
+                return r.status, r.read().decode()
+            self.assertEqual(post({"Origin": "http://evil.example"})[0], 403)
+            self.assertEqual(post({})[0], 403)
+            with mock.patch.object(speedtest, "hardware", return_value=HARDWARE):
+                status, body = post({"X-Colibri-UI": "1", "Content-Type": "application/json"})
+            self.assertEqual(status, 200)
+            events = [json.loads(line[6:]) for line in body.split("\n\n") if line.startswith("data: ")]
+            self.assertTrue(any("progress" in e for e in events))
+            self.assertIn("**colibri speedtest**", events[-1]["text"])
+            self.assertTrue(events[-1]["url"].startswith(speedtest.ISSUE_NEW))
+        finally:
+            ui.Handler.backend, ui.Handler.port = saved
+            page.shutdown()
+            up.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()
