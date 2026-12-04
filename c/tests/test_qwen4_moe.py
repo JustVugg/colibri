@@ -150,6 +150,12 @@ class TestQwen4MoeSupport(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0]["function"]["name"], "get_weather")
             self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"city": "Rome"})
+            # Qwen4 occasionally omits '>' on <parameter=key\n before HTML/XML '<' values
+            missing_gt = "<tool_call>\n<function=get_weather>\n<parameter=city\nRome\n</parameter>\n</function>\n</tool_call>"
+            text2, calls2 = srv.parse_arch_tool_calls(missing_gt, [tool])
+            self.assertEqual(text2, "")
+            self.assertEqual(len(calls2), 1)
+            self.assertEqual(json.loads(calls2[0]["function"]["arguments"]), {"city": "Rome"})
 
     def test_gguf_import_qwen4_pre_tokenizer_and_config(self):
         pre = gguf_import.pre_tokenizer("qwen4")
