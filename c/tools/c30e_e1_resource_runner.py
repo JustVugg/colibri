@@ -18,12 +18,13 @@ import math
 import os
 import platform
 import re
-import select
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+from c30e_e1_memory import run_monitored
 
 C = Path(__file__).resolve().parents[1]
 REPO = C.parent
@@ -50,13 +51,13 @@ def run(cmd, *, env, timeout, cwd=C, capture=False):
 
 def free_pct():
     r = subprocess.run(["memory_pressure", "-Q"], capture_output=True, text=True, timeout=10)
-    m = re.search(r"free percentage:\s*(\d+)%", r.stdout)
+    m = re.search(r"free percentage:\s*(\d+)%", r.stdout) if r.returncode == 0 else None
     return int(m.group(1)) if m else None
 
 
 def swap_mib():
     r = subprocess.run(["sysctl", "vm.swapusage"], capture_output=True, text=True, timeout=10)
-    m = re.search(r"used\s*=\s*([\d.]+)M", r.stdout)
+    m = re.search(r"used\s*=\s*([\d.]+)M", r.stdout) if r.returncode == 0 else None
     return float(m.group(1)) if m else None
 
 
@@ -79,12 +80,13 @@ def main():
     ap.add_argument("--iters", type=int, default=4)
     ap.add_argument("--touch", type=int, default=0)
     ap.add_argument("--timeout", type=int, default=60)
+    ap.add_argument("--memory-interval", type=float, default=0.5, choices=(0.5, 1.0))
     args = ap.parse_args()
     if sys.platform != "darwin":
         print("unsupported: macOS/Metal required", file=sys.stderr)
         return 1
     outdir = args.evidence_dir / args.run_id
-    outdir.mkdir(parents=True, exist_ok=True)
+    outdir.mkdir(parents=True, exist_ok=False)
 
     f0, s0 = free_pct(), swap_mib()
     proc_check = subprocess.run(["ps", "-axo", "pid,command"], capture_output=True,
@@ -143,57 +145,20 @@ def main():
             ["clang", "--version"], capture_output=True, text=True, timeout=10).stdout.splitlines()[0]
         (outdir / "result.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
 
-        t0 = time.time()
-        log = open(outdir / "fixture.log", "w")
-        proc = subprocess.Popen([str(exe)], stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, bufsize=1, env=env)
-        stop = None
-        def handle(line):
-            line = line.rstrip("\n")
-            log.write(line + "\n")
-            log.flush()
-            result["phase_lines"].append(line)
-            print(line, flush=True)
-            if re.match(r"PHASE (\S+) end\b", line):
-                fr, sw = free_pct(), swap_mib()
-                m = re.match(r"PHASE (\S+) end", line)
-                result["phases"].append({"phase": m.group(1) if m else "?",
-                                         "free_pct": fr, "swap_mib": sw,
-                                         "t_s": round(time.time() - t0, 2),
-                                         "line": line})
-                if fr is not None and fr < 20:
-                    return f"free<20% ({fr}%)"
-                if sw is not None and s0 is not None and sw - s0 > 256:
-                    return f"swap increase>256MiB ({s0}->{sw})"
-            return None
-        try:
-            while True:
-                ready, _, _ = select.select([proc.stdout], [], [], 0.05)
-                if ready:
-                    line = proc.stdout.readline()
-                    if line:
-                        reason = handle(line)
-                        if reason:
-                            stop = reason
-                            proc.terminate()
-                            break
-                    elif proc.poll() is not None:
-                        break
-                if time.time() - t0 > args.timeout:
-                    stop = f"timeout>{args.timeout}s"
-                    proc.terminate()
-                    break
-            proc.wait(timeout=10)
-        except (subprocess.SubprocessError, OSError) as exc:
-            stop = f"harness error: {exc}"
-            if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=10)
-        log.close()
-        result["exit"] = proc.returncode
-        result["elapsed_s"] = round(time.time() - t0, 2)
-        result["stop"] = stop
-        result["resource_after"] = {"free_pct": free_pct(), "swap_mib": swap_mib()}
+        log = outdir / "fixture.log"
+        observations = outdir / "memory.jsonl"
+        memory = run_monitored([str(exe)], env=env, log=log, observations=observations,
+                               arm="resource-fixture", timeout=args.timeout,
+                               interval=args.memory_interval, swap_growth=256, admission_swap=3400)
+        result["memory"] = memory
+        result["phase_lines"] = log.read_text().splitlines()
+        result["phases"] = [event for event in map(json.loads, observations.read_text().splitlines())
+                            if event["kind"] == "phase"]
+        result["exit"] = memory["exit"]
+        result["elapsed_s"] = round(memory["elapsed_ns"] / 1e9, 2)
+        result["stop"] = stop = memory["stop"]
+        result["resource_after"] = {"free_pct": memory["after"].get("free"),
+                                    "swap_mib": memory["after"].get("swap")}
 
         def end_line(name):
             return next((ln for ln in result["phase_lines"]
@@ -220,7 +185,8 @@ def main():
             "cpu_abs_diff": diffs,
             "diffs_finite": all(math.isfinite(d) for d in diffs),
             "swap_delta_mib": (None if result["resource_after"]["swap_mib"] is None
-                               else round(result["resource_after"]["swap_mib"] - s0, 2)),
+                               else round(result["resource_after"]["swap_mib"] -
+                                          memory["baseline"]["swap"], 2)),
         }
         result["validation"]["valid"] = bool(
             result["exit"] == 0 and stop is None and result["admission"]["ok"]
@@ -228,7 +194,7 @@ def main():
             and result["validation"]["registered_read_ok"]
             and result["validation"]["diffs_finite"])
         (outdir / "result.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
-        print(f"FIXTURE EXIT={proc.returncode} stop={stop} "
+        print(f"FIXTURE EXIT={result['exit']} stop={stop} "
               f"after={result['resource_after']}", flush=True)
         print(f"VALIDATION valid={result['validation']['valid']} "
               f"registered_read={result['validation']['registered_read_ok']} "

@@ -16,8 +16,8 @@ reviewer can relocate it. Git holds only scripts, fixtures and this record.
 |---|---|
 | `first-divergence/` | private instrumented binaries `qwen36-trace-v2..v16`, logs, `prefix36.json`, build/continuation manifests |
 | `probe-20261204/` | inference probe criteria, request/response, resource samples, cleanup, corrected and original results |
-| `probe-20261204/comparison/` | matched-prefix arm logs/traces and `comparison-result.json` |
-| `resource-phases/<run-id>/` | resource-phase fixture result JSON and raw `fixture.log` |
+| `probe-20261204/comparison/` | matched-prefix arm logs/traces, `*.memory.jsonl` for monitored runs, and `comparison-result.json` |
+| `resource-phases/<run-id>/` | resource-phase fixture result JSON, raw `fixture.log` and `memory.jsonl` for monitored runs |
 | `numeric-fixtures/<run-id>/` | hash/numeric traces and validation result JSON |
 
 Key provenance (SHA-256, re-verify before any use):
@@ -38,15 +38,23 @@ master. Do not infer authorization for another run from that record.
 
 - **Full-target** comparison (unchanged): admit only if system free >= 40%, swap
   used <= 2600 MiB and no experimental process exists. Stop any arm if free <
-  20%, swap > 2900 MiB or runtime > 120 s; terminate only that arm's recorded
-  PID and abort remaining arms. No retry while the admission gate fails.
+  20%, swap > 2900 MiB or runtime > 120 s; terminate only that arm's dedicated
+  process group and abort remaining arms. No retry while the admission gate fails.
 - **Bounded fixture** (distinct, explicitly narrower): allocations are capped
   far below 150 MiB and no model is mapped; admit with free >= 40% and swap <=
   3400 MiB. Stop if free < 20%, swap rises > 256 MiB during the run, or the
   runtime exceeds the `--timeout`. No broad `pkill`/`killall`; Ollama untouched.
 
-At the validation runs below swap was ~3050 MiB, so the full-target gate was
-**closed** and no model was loaded; only the bounded fixtures ran.
+At the original resource validation runs below swap was ~3050 MiB, so the
+full-target gate was **closed** and only the bounded fixtures ran. The master
+records later check-only admission and the separately authorized historical run.
+
+The [current first-prefill procedure](C30E_CPU_METAL_EXECUTION_SURVEILLANCE.md#e1-review-handoff-routing-capture-and-memory)
+uses `--first-prefill-capture` in a new gated binary. It requires the
+eight-token frozen prompt, ordinary arms and `--batch 1`. It writes an
+exclusive `*.prefill-op` file and samples memory every 500 ms by default.
+`--fast-loading-memory` opts into 250 ms only during loading, registration
+and prefill; its overhead was bounded using a no-model fixture.
 
 ## Harnesses (all in `c/tools/`)
 

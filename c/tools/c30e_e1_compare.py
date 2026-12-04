@@ -22,8 +22,10 @@ import pathlib
 import re
 import subprocess
 import sys
-import threading
 import time
+
+from c30e_e1_dump_oracle import parse_prefill
+from c30e_e1_memory import run_monitored
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 STATE_COMPARE = pathlib.Path(__file__).with_name("c30e_e1_state_compare.py")
@@ -47,7 +49,8 @@ ENV_KEYS = ("PPL", "OMP_NUM_THREADS", "Q36_KV", "COLI_LOOKUP", "Q36_MTP",
             "COLI_METAL_IQ2_XXS", "COLI_METAL_IQ2_ZC_REG",
             "COLI_METAL_IQ2_XXS_BATCH", "C30E_VERIFY_AT", "C30E_VERIFY_ACCEPT",
             "C30E_FORCE_CPU_AT", "C30E_STATE_NUMERIC", "C30E_TRACE_FROM",
-            "C30E_STATE_LAYERS", "C30E_STATE_NUMERIC_N")
+             "C30E_STATE_LAYERS", "C30E_STATE_NUMERIC_N", "C30E_PREFILL_CAPTURE",
+             "C30E_PREFILL_SELECT", "C30E_MEMORY_PHASES")
 
 
 def sha(p):
@@ -64,15 +67,15 @@ def sh(*a, timeout=10):
 
 
 def free_pct():
-    _, t = sh("memory_pressure", "-Q")
+    rc, t = sh("memory_pressure", "-Q")
     m = re.search(r"free percentage:\s*(\d+)%", t)
-    return int(m.group(1)) if m else None
+    return int(m.group(1)) if rc == 0 and m else None
 
 
 def swap_mib():
-    _, t = sh("sysctl", "vm.swapusage")
+    rc, t = sh("sysctl", "vm.swapusage")
     m = re.search(r"used\s*=\s*([\d.]+)M", t)
-    return float(m.group(1)) if m else None
+    return float(m.group(1)) if rc == 0 and m else None
 
 
 def git_head():
@@ -167,8 +170,9 @@ def expected_coverage(prefix_path, verify):
     return spec
 
 
-def verify_backend(ev, metal, verify, batch="1"):
-    phases = ("prefill", "decode", "verify") if verify else ("prefill", "decode")
+def verify_backend(ev, metal, verify, batch="1", capture=False):
+    phases = ("prefill",) if capture else (
+        ("prefill", "decode", "verify") if verify else ("prefill", "decode"))
     checks = {"accounting_valid": ev["invalid"] == 0 and (ev["operations"] or 0) > 0,
               "no_discarded_gpu": all(p["discarded_gpu"] == 0
                                       for p in ev["phases"].values() if p),
@@ -196,6 +200,10 @@ def verify_backend(ev, metal, verify, batch="1"):
             checks[phase] = bool(p and p["gpu"] > 0)
     if not verify:
         checks["no_unexpected_verify"] = ev["phases"]["verify"] is None
+    if capture:
+        checks["no_unexpected_decode"] = ev["phases"]["decode"] is None
+        checks["prefill_exclusive"] = (
+            bool(ev["phases"]["prefill"]) and ev["phases"]["prefill"]["cpu" if metal else "gpu"] == 0)
     return checks
 
 
@@ -219,6 +227,11 @@ def main(argv=None):
                     help="also set C30E_STATE_NUMERIC per arm (needs gated rebuild)")
     ap.add_argument("--batch", choices=("0", "1"), default="0",
                     help="explicit COLI_METAL_IQ2_XXS_BATCH value (default 0)")
+    ap.add_argument("--first-prefill-capture", action="store_true",
+                    help="capture position 0, layer 0, row 0 in S=8; stop after prefill")
+    ap.add_argument("--memory-interval", type=float, default=0.5, choices=(0.5, 1.0))
+    ap.add_argument("--fast-loading-memory", action="store_true",
+                    help="use at most 250 ms in loading/registration/prefill")
     ap.add_argument("--no-backend-check", action="store_true",
                     help="stub/harness tests only: do not require backend log evidence")
     mode = ap.add_mutually_exclusive_group()
@@ -231,6 +244,9 @@ def main(argv=None):
         ap.error("arms must be a non-duplicated subset of the supported arms")
     if not 1 <= args.timeout <= 120:
         ap.error("timeout must be between 1 and 120 seconds")
+    if args.first_prefill_capture and (any(ARMS[a][2] for a in selected) or
+                                       args.batch != "1" or args.numeric_trace or args.no_backend_check):
+        ap.error("first prefill capture requires ordinary arms and --batch 1 with backend checks")
     try:
         EV = args.evidence_dir / args.run_id
         EV.mkdir(parents=True, exist_ok=False)
@@ -268,6 +284,8 @@ def main(argv=None):
         print(f"PROVENANCE FAIL binary={bsha} prefix={psha}", file=sys.stderr)
         write_result(result_path, RESULT)
         return 2
+    if args.first_prefill_capture and len(json.loads(args.prefix.read_text())["prompt_ids"]) != 8:
+        ap.error("first prefill capture requires an eight-token prompt")
     f0, s0 = free_pct(), swap_mib()
     ps_rc, plist = sh("ps", "-axo", "pid,command")
     stale0 = experimental_processes(plist)
@@ -296,11 +314,14 @@ def main(argv=None):
             return 2
         metal, reg, verify = ARMS[name]
         keys = TRACE_KEYS + (("numeric",) if args.numeric_trace else ())
+        if args.first_prefill_capture:
+            keys = tuple(k for k in keys if k != "ops") + ("prefill-op",)
         paths = {k: EV / f"{name}.{k}" for k in keys}
         env = dict(os.environ)
         for key in ("C30E_VERIFY_AT", "C30E_VERIFY_ACCEPT", "C30E_FORCE_CPU_AT",
-                    "C30E_STATE_NUMERIC", "C30E_TRACE_FROM", "C30E_STATE_LAYERS",
-                    "C30E_STATE_NUMERIC_N"):
+                     "C30E_STATE_NUMERIC", "C30E_TRACE_FROM", "C30E_STATE_LAYERS",
+                     "C30E_STATE_NUMERIC_N", "C30E_PREFILL_CAPTURE", "C30E_PREFILL_SELECT",
+                     "C30E_OP_DUMP"):
             env.pop(key, None)
         env.update({
             "SNAP": args.snap, "PPL": "1", "OMP_NUM_THREADS": "1", "Q36_KV": "f16",
@@ -311,10 +332,15 @@ def main(argv=None):
             "COLI_METAL_IQ2_XXS_BATCH": args.batch,
             "C30E_TOKEN_TRACE": str(paths["tokens"]),
             "C30E_LAYER_TRACE": str(paths["layers"]), "C30E_LAYER_FIRST_ROW": "1",
-            "C30E_OP_DUMP": str(paths["ops"]),
+            "C30E_MEMORY_PHASES": "1",
             "C30E_ROUTER_TRACE": str(paths["routes"]),
             "C30E_STATE_TRACE": str(paths["state"]),
         })
+        if args.first_prefill_capture:
+            env.update(C30E_PREFILL_CAPTURE=str(paths["prefill-op"]), C30E_PREFILL_SELECT="0,0,0,8")
+        else:
+            # Historical instrumented binaries only.
+            env["C30E_OP_DUMP"] = str(paths["ops"])
         coverage_path = EV / f"{name}.coverage.json"
         if args.numeric_trace:
             env["C30E_STATE_NUMERIC"] = str(paths["numeric"])
@@ -326,48 +352,37 @@ def main(argv=None):
             env["C30E_VERIFY_AT"] = verify
         cmd = [str(args.binary), "16", "4", str(args.prefix)]
         rec = {"cmd": cmd, "env": {k: env.get(k) for k in ENV_KEYS},
-               "pid": None, "exit": None, "samples": [], "stop": None,
+                "pid": None, "exit": None, "stop": None,
                "status": "running", "backend_evidence": None, "backend_verified": None}
-        logf = open(paths["log"], "xb")
-        t0 = time.time()
-        proc = subprocess.Popen(cmd, env=env, stdout=logf, stderr=subprocess.STDOUT)
-        rec["pid"] = proc.pid
-        stop = {"reason": None}
-        def sampler():
-            while proc.poll() is None:
-                fr, sw = free_pct(), swap_mib()
-                rec["samples"].append({"t": round(time.time() - t0, 1),
-                                       "free": fr, "swap": sw})
-                if fr is not None and fr < 20:
-                    stop["reason"] = f"free<20% ({fr}%)"
-                    proc.terminate(); break
-                if sw is not None and sw > 2900:
-                    stop["reason"] = f"swap>2900MiB ({sw})"
-                    proc.terminate(); break
-                time.sleep(1.0)
-        th = threading.Thread(target=sampler, daemon=True)
-        th.start()
-        try:
-            proc.wait(timeout=args.timeout)
-        except subprocess.TimeoutExpired:
-            stop["reason"] = f"timeout>{args.timeout}s"
-            proc.terminate()
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill(); proc.wait(timeout=10)
-        if stop["reason"]:
-            RESULT["terminated_pids"].append(proc.pid)
-        th.join(timeout=5)
-        logf.close()
+        paths["memory.jsonl"] = EV / f"{name}.memory.jsonl"
+        memory = run_monitored(cmd, env=env, log=paths["log"], observations=paths["memory.jsonl"],
+                               arm=name, timeout=args.timeout, interval=args.memory_interval,
+                               fast_loading=args.fast_loading_memory, swap_limit=2900)
+        stop = memory["stop"]
+        rec["pid"] = memory["cleanup"].get("pid")
+        if memory["cleanup"].get("signals"):
+            RESULT["terminated_pids"].append(rec["pid"])
         logtext = paths["log"].read_text(errors="replace") if paths["log"].exists() else ""
         bev = backend_evidence(logtext)
-        checks = verify_backend(bev, metal == "1", bool(verify), args.batch)
+        checks = verify_backend(bev, metal == "1", bool(verify), args.batch, args.first_prefill_capture)
+        if args.first_prefill_capture and not stop and memory["exit"] == 0:
+            try:
+                capture = parse_prefill(paths["prefill-op"])
+                checks["prefill_capture"] = (capture["selection"] == (0, 0, 0, 8) and
+                                             all(b["metal"] == (metal == "1")
+                                                 for b in capture["batches"].values()))
+                checks["memory_phase_coverage"] = memory["engine_phases"] == [
+                    "loading", "registration", "registered", "prefill",
+                    "prefill_complete", "teardown"]
+            except (OSError, ValueError) as exc:
+                checks["prefill_capture"] = False
+                rec["capture_error"] = str(exc)
         verified = all(checks.values())
         missing_artifacts = [k for k, p in paths.items()
-                             if not p.is_file() or p.stat().st_size == 0]
+                             if (k != "ops" or bsha == BIN_SHA) and
+                             (not p.is_file() or p.stat().st_size == 0)]
         coverage = None
-        if args.numeric_trace:
+        if args.numeric_trace and not stop and memory["exit"] == 0:
             cp = subprocess.run(
                 [sys.executable, str(STATE_COMPARE), "--cpu", str(paths["numeric"]),
                  "--other", str(paths["numeric"]), "--expect-coverage",
@@ -378,9 +393,9 @@ def main(argv=None):
             except (OSError, ValueError):
                 coverage = {"clean": False, "failures": ["coverage check unreadable"]}
             coverage["self_check_exit"] = cp.returncode
-        if stop["reason"]:
+        if stop:
             status = "resource_aborted"
-        elif proc.returncode != 0:
+        elif memory["exit"] != 0:
             status = "failed"
         elif verified is False and not args.no_backend_check:
             status = "backend_unverified"
@@ -388,12 +403,12 @@ def main(argv=None):
             status = "incomplete"
         else:
             status = "completed"
-        rec.update(exit=proc.returncode, elapsed=round(time.time() - t0, 2),
-                   stop=stop["reason"], status=status, backend_evidence=bev,
+        rec.update(exit=memory["exit"], elapsed=round(memory["elapsed_ns"] / 1e9, 2),
+                    stop=stop, status=status, backend_evidence=bev, memory=memory,
                    backend_verified=verified, backend_checks=checks,
                    missing_artifacts=missing_artifacts, coverage=coverage,
-                   resource_before={"free": f0, "swap": s0},
-                   resource_after={"free": free_pct(), "swap": swap_mib()},
+                    resource_before={k: memory["baseline"].get(k) for k in ("free", "swap")},
+                    resource_after={k: memory["after"].get(k) for k in ("free", "swap")},
                    files={k: {"bytes": p.stat().st_size if p.exists() else 0,
                               "sha256": sha(p) if p.exists() and p.stat().st_size else None}
                           for k, p in paths.items()})
@@ -401,14 +416,14 @@ def main(argv=None):
                                  if "[qwen36 iq2]" in ln or
                                  "[qwen36 c30e-e1-iq2]" in ln]
         RESULT["arms"][name] = rec
-        if stop["reason"]:
-            RESULT["stops"].append({"arm": name, "reason": stop["reason"]})
+        if stop:
+            RESULT["stops"].append({"arm": name, "reason": stop})
         write_result(result_path, RESULT)
         print(f"{name}: status={status} exit={rec['exit']} "
               f"backend_verified={verified} stop={rec['stop']} "
               f"free={rec['resource_after']['free']}% "
               f"swap={rec['resource_after']['swap']}MiB", flush=True)
-        if stop["reason"]:
+        if stop or (args.first_prefill_capture and status != "completed"):
             break
         f0, s0 = rec["resource_after"]["free"], rec["resource_after"]["swap"]
         if f0 is None or f0 < 40 or s0 is None or s0 > 2600:

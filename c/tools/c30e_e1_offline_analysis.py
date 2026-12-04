@@ -92,9 +92,16 @@ def routes(path):
 def compare_routes(a, b):
     diffs = []
     weight_rows, max_weight_delta = 0, 0.0
+    ordered_pair_rows = rank_weight_rows = 0
+    first_pair = None
     for key in sorted(set(a) & set(b)):
         aa, bb = a[key], b[key]
         ids_a, ids_b = [x[0] for x in aa], [x[0] for x in bb]
+        if aa != bb:
+            ordered_pair_rows += 1
+            if first_pair is None:
+                first_pair = {"pos": key[0], "layer": key[1], "a": aa, "b": bb}
+        rank_weight_rows += [w for _, w in aa] != [w for _, w in bb]
         wa, wb = dict(aa), dict(bb)
         ds = [abs(wa[i] - wb[i]) for i in set(wa) & set(wb)]
         if any(ds):
@@ -107,6 +114,9 @@ def compare_routes(a, b):
     changed_sets = [d for d in diffs if d["set_differs"]]
     return {"missing_keys": len(set(a) ^ set(b)), "matched": len(set(a) & set(b)),
             "ordered_differences": len(diffs), "set_differences": len(changed_sets),
+            "ordered_expert_weight_pair_differences": ordered_pair_rows,
+            "rank_weight_differences": rank_weight_rows,
+            "first_ordered_pair": first_pair,
             "rows_with_shared_expert_weight_differences": weight_rows,
             "max_shared_expert_weight_difference": max_weight_delta,
             "first_ordered": diffs[:1], "first_set": changed_sets[:1],

@@ -167,6 +167,124 @@ def parse_dump(path, hidden, inter):
     return dict(n=n, ids=ids, x=x, q=q, d=d, gu=gu, h=h, y=y)
 
 
+def parse_prefill(path):
+    """Read the exclusive C30EPF01 capture; reject truncation or ambiguous rows."""
+    with Path(path).open("rb") as f:
+        def take(code, n):
+            fmt = f"<{n}{code}"
+            data = f.read(struct.calcsize(fmt))
+            if len(data) != struct.calcsize(fmt):
+                raise ValueError(f"{path}: truncated capture")
+            values = struct.unpack(fmt, data)
+            if code == "f" and not all(math.isfinite(v) for v in values):
+                raise ValueError(f"{path}: non-finite capture")
+            return values
+
+        if f.read(8) != b"C30EPF01":
+            raise ValueError(f"{path}: invalid prefill capture magic")
+        pos, layer, row, rows, d, i, e, k = take("i", 8)
+        if (pos < 0 or layer < 0 or rows != 8 or not 0 <= row < rows or
+                not 0 < d <= 4096 or d % 256 or not 0 < i <= 2048 or
+                not 0 < e <= 1024 or not 0 < k <= min(e, 16)):
+            raise ValueError(f"{path}: invalid prefill coordinates/dimensions")
+        before, router_x, logits, probs = (take("f", n) for n in (d, d, e, e))
+        ids, weights = take("i", k), take("f", k)
+        if len(set(ids)) != k or any(not 0 <= expert < e for expert in ids):
+            raise ValueError(f"{path}: invalid routed expert IDs")
+        selected = dict(zip(ids, weights))
+        batches = {}
+        for expected_id in sorted(ids):
+            expert, n, local, metal = take("i", 4)
+            if expert != expected_id or not 0 < n <= rows or not 0 <= local < n or metal not in (0, 1):
+                raise ValueError(f"{path}: invalid expert batch header")
+            token_rows, batch_weights = take("i", n), take("f", n)
+            if (tuple(sorted(set(token_rows))) != token_rows or
+                    not all(0 <= t < rows for t in token_rows) or token_rows[local] != row or
+                    batch_weights[local] != selected[expert]):
+                raise ValueError(f"{path}: invalid expert row mapping")
+            batch = {"rows": token_rows, "local_row": local, "metal": bool(metal),
+                     "weights": batch_weights}
+            for name, code, width in (("x", "f", d), ("q", "b", d), ("d", "f", d // 32),
+                                       ("gate", "f", i), ("up", "f", i),
+                                       ("activation", "f", i), ("down", "f", d)):
+                batch[name] = tuple(take(code, width) for _ in range(n))
+            if batch["x"][local] != router_x:
+                raise ValueError(f"{path}: gate/up input does not match router input row")
+            batches[expert] = batch
+        routed, moe, final = (take("f", d) for _ in range(3))
+        if f.read(8) != b"COMPLETE" or f.read(1):
+            raise ValueError(f"{path}: missing completion footer or trailing bytes")
+    return dict(selection=(pos, layer, row, rows), dimensions=(d, i, e, k),
+                before=before, router_x=router_x, logits=logits, probs=probs,
+                ids=ids, weights=weights, batches=batches, routed=routed, moe=moe, final=final)
+
+
+def compare_prefill(cpu, metal, gguf, grids):
+    if any(cpu[k] != metal[k] for k in ("selection", "dimensions")):
+        raise ValueError("CPU/Metal selection or dimensions differ")
+    pos, layer, row, rows = cpu["selection"]
+    d, i, e, _ = cpu["dimensions"]
+    print(f"prefill position={pos} layer={layer} row={row} S={rows}")
+    for name in ("before", "router_x", "logits", "probs", "weights", "routed", "moe", "final"):
+        diff_report(name, cpu[name], metal[name], len(cpu[name]))
+    print(f"ordered experts: CPU={cpu['ids']} Metal={metal['ids']}")
+    for expert in sorted(cpu["batches"].keys() & metal["batches"].keys()):
+        a, b = cpu["batches"][expert], metal["batches"][expert]
+        print(f"expert {expert}: gathered rows CPU={a['rows']} Metal={b['rows']}; "
+              f"GPU consumed CPU={a['metal']} Metal={b['metal']}")
+        for name in ("x", "q", "d", "gate", "up", "activation", "down"):
+            av, bv = a[name][a["local_row"]], b[name][b["local_row"]]
+            diff_report(name, av, bv, len(av))
+        if any(a[key] != b[key] for key in ("rows", "x", "q", "d")):
+            print("  Different gathered shape or inputs; this is not a backend-only comparison.")
+    for label, capture in (("CPU", cpu), ("Metal", metal)):
+        batches = capture["batches"]
+        routed_ref = [math.fsum(b["weights"][b["local_row"]] * b["down"][b["local_row"]][j]
+                                for b in batches.values()) for j in range(d)]
+        residual_ref = [struct.unpack("<f", struct.pack("<f", a + b))[0]
+                        for a, b in zip(capture["before"], capture["moe"])]
+        diff_report(label + " routed vs double reference", routed_ref, capture["routed"], d)
+        diff_report(label + " final residual vs rounded add", residual_ref, capture["final"], d)
+    if not gguf:
+        return
+    grid, signs = load_tables(grids)
+    gh = GGUFHeader(gguf)
+    # Diagnostic scale for ordinary binary32 rounding: conservatively allow
+    # one accumulation per 8-code group, plus four scale/product roundings.
+    # This assumes finite normal intermediates and does not model FTZ.
+    nu = (d // 8 + 4) * 2.0 ** -24
+    gamma = nu / (1 - nu)
+    try:
+        for matrix in ("gate", "up"):
+            name = f"blk.{layer}.ffn_{matrix}_exps.weight"
+            offset, dims, ty = gh.absolute_offset(name)
+            if tuple(dims) != (d, i, e) or ty != 16:
+                raise ValueError(f"{name}: capture/weight dimensions or IQ2_XXS type mismatch")
+            size = (d // 256) * 66 * i
+            for expert in sorted(cpu["batches"].keys() | metal["batches"].keys()):
+                weights = gh.read(offset + expert * size, size)
+                if len(weights) != size:
+                    raise ValueError(f"{name}: short read for expert {expert}")
+                for label, capture in (("CPU", cpu), ("Metal", metal)):
+                    batch = capture["batches"].get(expert)
+                    if batch is None:
+                        continue
+                    for r, token_row in enumerate(batch["rows"]):
+                        magnitude = []
+                        ref = oracle_row(weights, batch["q"][r], batch["d"][r],
+                                         d, i, grid, signs, magnitude)
+                        if not all(math.isfinite(v) for v in ref):
+                            raise ValueError(f"{name}: non-finite reference for expert {expert}")
+                        observed = batch[matrix][r]
+                        diff_report(f"{label} {matrix} expert {expert} token row {token_row} vs oracle",
+                                    ref, observed, i)
+                        outside = sum(abs(a - b) > gamma * scale
+                                      for a, b, scale in zip(observed, ref, magnitude))
+                        print(f"  outside indicative FP32 rounding envelope: {outside}/{i}")
+    finally:
+        gh.close()
+
+
 def diff_report(name, a, b, nelem):
     pairs = [(abs(a[i] - b[i]), i, a[i], b[i]) for i in range(nelem) if a[i] != b[i]]
     if not pairs:
@@ -193,8 +311,8 @@ def half(h):
     return sign * 2.0 ** (exp - 15) * (1.0 + frac / 1024.0)
 
 
-def oracle_row(w, q, d, hidden, inter, grid, signs):
-    """Independent double-precision dot for one expert's gate matrix.
+def oracle_row(w, q, d, hidden, inter, grid, signs, magnitude=None):
+    """Independent double-precision dot for one expert matrix.
 
     w: inter rows of (hidden/256)*66 bytes. Scale reconstruction is
     d_block * (0.5 + nibble) * 0.25 times the activation scale d[..]; each
@@ -206,6 +324,7 @@ def oracle_row(w, q, d, hidden, inter, grid, signs):
     for o in range(inter):
         wr = w[o * rb:(o + 1) * rb]
         total = 0.0
+        abs_total = 0.0
         for blk in range(hidden // 256):
             b = wr[blk * 66:(blk + 1) * 66]
             dh = half(b[0] | (b[1] << 8))
@@ -215,18 +334,25 @@ def oracle_row(w, q, d, hidden, inter, grid, signs):
                 metadata = struct.unpack_from("<I", b, p + 4)[0]
                 nibble = metadata >> 28
                 block_scale = dh * (0.5 + nibble) * 0.25
+                scale = block_scale * d[blk * 8 + sb]
                 dot = 0
                 for lane in range(4):
                     idx = (indices >> (8 * lane)) & 0xff
                     sign_mask = signs[(metadata >> (7 * lane)) & 0x7f]
                     base = blk * 256 + sb * 32 + lane * 8
+                    dot8 = 0
                     for j in range(8):
                         code = grid[idx * 8 + j]
                         if sign_mask & (1 << j):
                             code = -code
-                        dot += code * q[base + j]
-                total += float(dot) * float(block_scale * d[blk * 8 + sb])
+                        dot8 += code * q[base + j]
+                    dot += dot8
+                    if magnitude is not None:
+                        abs_total += abs(dot8 * scale)
+                total += dot * scale
         out.append(total)
+        if magnitude is not None:
+            magnitude.append(abs_total)
     return out
 
 
@@ -236,6 +362,7 @@ def main(argv=None):
     ap.add_argument("--cpu", required=True, help="CPU-arm C30E op dump")
     ap.add_argument("--metal", required=True, help="Metal-arm C30E op dump")
     ap.add_argument("--gguf", help="target GGUF (header + one tensor's bytes only)")
+    ap.add_argument("--prefill", action="store_true", help="read C30EPF01 instead of legacy decode dumps")
     ap.add_argument("--grids", default=str(REPO_C / "ggml_grids.h"),
                     help="canonical grid/sign header (default: c/ggml_grids.h)")
     ap.add_argument("--tensor", default="blk.0.ffn_gate_exps.weight",
@@ -245,6 +372,12 @@ def main(argv=None):
     ap.add_argument("--expert-slot", type=int, default=0,
                     help="dump slot for the detailed lane report")
     args = ap.parse_args(argv)
+    if args.prefill:
+        try:
+            compare_prefill(parse_prefill(args.cpu), parse_prefill(args.metal), args.gguf, args.grids)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(str(exc))
+        return 0
 
     hidden, inter = args.hidden, args.inter
     if hidden <= 0 or hidden % 256 or inter <= 0 or args.expert_slot < 0:

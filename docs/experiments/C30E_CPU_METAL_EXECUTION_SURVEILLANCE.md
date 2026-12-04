@@ -1,5 +1,11 @@
 # C30e — CPU + Metal execution surveillance research specification
 
+**Current E1 handoff (2026-12-04):** [routing reconciliation, bounded capture
+controls and memory surveillance](#e1-review-handoff-routing-capture-and-memory).
+Terra independently verified the 28 preserved four-arm artifact hashes and
+reproduced the principal findings. The first-prefill capture is prepared for
+review; no new target run was authorized or performed. **E1 remains unqualified.**
+
 **Historical resume anchor (2026-12-04; checkout verified at `82f67777`):** branch
 `feature-IQ2_XXS`, HEAD and remote
 `82f67777041b8c3b00af461a0b436c81fd880336`. Pre-existing untracked artifacts
@@ -3386,6 +3392,168 @@ the observed earliest layer-stage split corresponds to the same arithmetic
 mechanism; it will not by itself qualify model-state parity or justify relaxing
 the safety gate. No further experiment is authorized by this recommendation.
 E1 remains unqualified.
+
+#### E1 review handoff: routing, capture and memory
+
+This continuation starts at `782f670f`. Terra's read-only review verified the
+28 raw artifact hashes and the main numerical, token, state and backend results.
+The reconciliation below reads the preserved artifacts without changing them.
+
+**Routing reconciliation.** The router format is `kv_len S row layer
+id:weight ...`. Compare the settled rows keyed by `(kv_len + row, layer)`,
+excluding the discarded second verify row. In each of the four CPU/Metal
+pairs, 1,480 keys match and none are missing:
+
+| Comparison of recorded values | Different rows | First in prefill row 0 |
+|---|---:|---:|
+| Ordered expert-ID sequence | 1,061 | Layer 32 |
+| Unordered expert-ID set (membership only) | 562 | Layer 37 |
+| Weight vector in selection order | 1,443 | Layer 1 |
+| Weights compared by shared expert ID | 1,443 | Layer 1 |
+| Ordered `(expert ID, weight)` sequence | 1,443 | Layer 1 |
+
+These counts compare the recorded decimal weights exactly. The equal weight
+and pair totals in this evidence do not make the predicates interchangeable.
+Here are the exact ordinary-arm records, CPU first and Metal second at each layer:
+
+```text
+0 8 0 7 221:0.472956032 112:0.174802482 191:0.13393119 200:0.082175605 142:0.0640208572 39:0.034342505 241:0.0244572759 114:0.0133141056
+0 8 0 7 221:0.472955972 112:0.174802467 191:0.13393122 200:0.0821756199 142:0.0640208721 39:0.0343425162 241:0.0244572721 114:0.0133141093
+0 8 0 37 72:0.368761331 109:0.190404698 156:0.153971449 245:0.0721139088 62:0.0704060048 219:0.0547225326 244:0.0500591472 145:0.0395609587
+0 8 0 37 72:0.376069605 109:0.183947191 156:0.159670904 62:0.0697900131 245:0.0671334118 219:0.0541951954 244:0.051387962 165:0.0378057435
+```
+
+Layer 7 changes all eight recorded weights with identical IDs and order. It
+differs as a sequence or set of **pairs**, but has no selected-ID set change.
+Layer 37 swaps the ranks of 245 and 62 and changes membership from 145 to 165.
+Hy's 1,061 and layer 37 are correct for ordered IDs and first ID-set change,
+respectively; Terra's 1,443 agrees with the ordered-pair comparison. The raw
+records do not support identifying layer 7 as the first ID-set change.
+`c/tools/c30e_e1_offline_analysis.py` now reports these predicates separately.
+The new private report is `analysis/offline-routing-reconciliation-20261204.json`
+under the preserved run, SHA-256
+`69d279cfbbe3eb9718c8fe088010b6fc46f083def4e5234e449dc1d0d9428d3e`.
+
+**First-prefill capture.** The new `C30E_FIRST_DIVERGENCE` profile uses the
+teacher-forced prefill phase and exact chunk position, layer, row and `S=8`.
+It creates one exclusive `C30EPF01` file per arm and rejects a second matching
+write or a pre-existing path. Truncation, unexpected shape and malformed
+expert mappings fail validation. The file records the pre-MoE residual,
+normalized router input, logits fed to the probability transform, probabilities,
+selected IDs and weights; for every selected expert, it records the actual
+gathered row indices, weights, float inputs, signed activation codes and
+scales, gate/up outputs, activation, down projection and whether Metal output
+was consumed. The tail contains the routed weighted sum, the full MoE branch
+and the final residual. No one-row replay stands in for prefill; an individual
+expert can still legitimately have a different batch size from the outer `S`.
+The earlier decode dumps and their reader remain available as historical evidence.
+
+The independent oracle's `--prefill` mode reads the two layer-specific IQ2_XXS
+tensors by expert offset and evaluates both gate and up against each arm's
+captured quantized input, including all rows of the selected experts' batches.
+First check the gathered IDs, row order, inputs, codes and scales. If they
+differ, a direct backend-only arithmetic comparison is confounded even though
+each arm can still be compared with its own reference. With matched inputs,
+the cancellation-aware FP32 rounding envelope helps distinguish rounding-sized
+differences from unexplained oracle outliers. It assumes ordinary finite
+binary32 intermediates and is a diagnostic, not a tolerance or proof of a
+particular reduction order. The oracle also checks the captured weighted sum
+against a double-precision sum and the residual against a rounded addition.
+Activation and down are observed downstream stages, without an independent
+IQ3 down oracle. Growth through these stages or later layer frames is evidence
+of amplification along the observed path; it does not establish causal attribution.
+
+**Continuous memory measurements.** The comparison and bounded resource
+runners share `c/tools/c30e_e1_memory.py`. It takes a baseline immediately
+before launch, then samples every 500 ms by default and retains three
+post-exit recovery points. In-process Darwin calls provide the kernel
+`memorystatus_level` free percentage (the `memory_pressure -Q` metric),
+pressure level, swap bytes, Mach compressor occupancy, cumulative page-ins
+and page-outs, and libproc RSS and physical footprint for the target and
+members of its dedicated process group. Process identity includes PID and
+kernel start time when available. Shared pages can be counted in more than
+one process's RSS; do not treat group sums as unique host residency. Detached
+processes are outside this CLI experiment ownership contract.
+
+JSONL rows retain monotonic times, arm, latest observed phase, group members,
+host and process values, and baseline/previous deltas. Engine markers carry
+their own monotonic timestamps for loading, registration begin/end, prefill
+begin/end, decode, verify transitions and teardown when those phases occur.
+The prefill-only profile ends before decode/verify. A short phase can have
+markers but no host tick. `currentAllocatedSize` is captured at engine
+boundaries when available and summarized as a boundary-sampled Metal allocator
+peak. It measures allocated bytes rather than physical residency. Neither
+allocator changes nor paging correlations establish a causal mechanism.
+
+Full-target admission stays at free >=40% and swap <=2,600 MiB, with stops
+at free <20%, swap >2,900 MiB or runtime >120 s. Bounded fixtures keep the
+3,400 MiB admission ceiling, free <20% and swap growth >256 MiB stops, and
+their configured timeout. Admission is rechecked by the native sampler before
+launch. Missing free/swap aborts rather than silently dropping protection; an
+abort terminates only the arm's dedicated process group and prevents later
+arms. JSONL and the manifest retain peaks, actual gaps, measurement errors,
+signals and cleanup/recovery evidence.
+
+The bounded overhead fixture dirtied 4 MiB, owned a sleeping child, and held
+each of loading, prefill and decode for about three seconds. Observer CPU is
+process CPU time divided by wall time during the live arm, including polling
+and JSONL writes, in percent of one core:
+
+| Mode | Observer CPU | Largest same-phase gap: loading / prefill / decode | Largest sample cost | Full-period deadline misses |
+|---|---:|---:|---:|---:|
+| 500 ms | 0.269% | 510 / 510 / 509 ms | 1.36 ms | 0 |
+| 250 ms loading/prefill, 500 ms decode | 0.351% | 260 / 260 / 509 ms | 1.64 ms | 0 |
+
+Bounded overhead supports keeping 250 ms as an opt-in for loading and prefill;
+500 ms remains the capture default. These are fixture measurements on this
+host; target-load scheduling overhead and gaps remain unmeasured. The private
+fixture, logs, JSONL and result are in `resource-phases/observer-overhead-20261204-v2/`;
+`result.json` SHA-256 is `a45a565c61ffc2372288207b3f5925dc91e7cefa7bdbf396191d4526caf023c6`.
+The bounded real Metal allocation/registration/read/teardown fixture passed
+under the shared monitor (`resource-phases/continuous-memory-20261204-v1/`).
+The 23 bounded tests passed, including real synthetic CPU `S=8` MoE with
+four gathered rows, wrong position/layer/shape/phase, repeated and pre-existing
+capture rejection without overwrite, truncation, an injected gate-output
+outlier, missing baseline/runtime safety readings and owned-child cleanup.
+
+**Prepared next run — requires separate authorization.** The isolated build
+is `first-divergence/gated-first-prefill-20261204-v1/qwen36-trace`, SHA-256
+`fd11391ea0411779cef14712cf4e58041021edd58936bbb470e6ce37f4169808`.
+The build directory records source and artifact hashes. The check-only run
+`first-prefill-20261204-v1-check` passed at free 79%, swap 1,293.12 MiB,
+and launched no engine. Reverify the build and the frozen prefix/model
+provenance and repeat `--check-only` with a new run ID before any authorized
+execution. Use only the two ordinary arms, sequentially, with batch enabled:
+
+```sh
+E="$PWD/../c30e-e1-evidence"
+B="$E/first-divergence/gated-first-prefill-20261204-v1"
+# Check-only is safe; use a fresh ID each time.
+# Only after separate authorization, use --execute in its place and a fresh ID.
+env -i PATH="$PATH" HOME="$HOME" python3 c/tools/c30e_e1_compare.py \
+  --check-only --run-id '<fresh-id>' \
+  --binary "$B/qwen36-trace" \
+  --binary-sha fd11391ea0411779cef14712cf4e58041021edd58936bbb470e6ce37f4169808 \
+  --prefix "$E/first-divergence/prefix36.json" \
+  --arms cpu-ordinary,metal-ordinary --batch 1 --first-prefill-capture \
+  --memory-interval 0.5 --timeout 120
+```
+
+Both arms must complete with matching capture coordinates, exclusive expected
+backend work, registration and phase coverage, and clean monitor teardown.
+Each arm runs the actual eight-token prefill and stops before a decode
+forward. On an authorized successful run preserve the evidence and execute the
+read-only oracle, using the same verified GGUF the engine opened:
+
+```sh
+python3 c/tools/c30e_e1_dump_oracle.py --prefill \
+  --cpu "$RUN/cpu-ordinary.prefill-op" --metal "$RUN/metal-ordinary.prefill-op" \
+  --gguf "$VERIFIED_GGUF" > "$NEW_PRIVATE_ORACLE_REPORT"
+```
+
+Stop here for independent review. No new target model load or run was
+performed. Production arithmetic, routing, paging, tolerances and speculation
+safety are unchanged; **E1 remains unqualified.**
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

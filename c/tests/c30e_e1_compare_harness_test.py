@@ -15,11 +15,10 @@ import unittest
 from unittest import mock
 
 C = pathlib.Path(__file__).resolve().parents[1]
-TOOL = C / "tools" / "c30e_e1_compare.py"
 PREFIX = (C.parent.parent / "c30e-e1-evidence" / "first-divergence" / "prefix36.json")
-spec = importlib.util.spec_from_file_location("c30e_e1_compare", TOOL)
-compare = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(compare)
+sys.path.insert(0, str(C / "tools"))
+import c30e_e1_compare as compare
+from c30e_e1_memory import DarwinMemory
 
 STUB = '''#!/bin/sh
 env | grep -E '^(COLI_METAL_IQ2_XXS_BATCH|COLI_METAL_IQ2_XXS|COLI_METAL_IQ2_ZC_REG|Q36_E1_ACCOUNTING|Q36_IQ2_VERBOSE|PPL|OMP_NUM_THREADS|Q36_KV)=' > "$C30E_TEST_ENV_OUT"
@@ -47,6 +46,10 @@ class ComparisonHarnessTest(unittest.TestCase):
             os.environ.pop(k, None)
             self.addCleanup(os.environ.pop, k, None)
         self.cmds = []
+        host = mock.patch.object(DarwinMemory, "host",
+                                 lambda _: {"free": compare.free_pct(), "swap": compare.swap_mib()})
+        host.start()
+        self.addCleanup(host.stop)
 
     def sh(self, *a, timeout=10):
         self.cmds.append(tuple(a))

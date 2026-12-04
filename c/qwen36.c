@@ -40,6 +40,30 @@
 #endif
 #include "c30e_e1_iq2_accounting.h"
 
+#ifdef C30E_FIRST_DIVERGENCE
+#include <unistd.h>
+#ifdef COLI_METAL
+#include "backend_metal.h"
+#endif
+static _Thread_local int c30e_tf_prefill;
+static void c30e_memory_phase(const char *phase) {
+    if (!getenv("C30E_MEMORY_PHASES")) return;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return;
+    unsigned long long ns = (unsigned long long)ts.tv_sec * 1000000000 + ts.tv_nsec;
+#ifdef COLI_METAL
+    size_t allocated;
+    if (coli_metal_mem_info(&allocated, NULL)) {
+        fprintf(stderr, "C30E_MEM %llu %ld %s %zu\n", ns, (long)getpid(), phase, allocated);
+        fflush(stderr);
+        return;
+    }
+#endif
+    fprintf(stderr, "C30E_MEM %llu %ld %s -\n", ns, (long)getpid(), phase);
+    fflush(stderr);
+}
+#endif
+
 /* Hard context ceiling: the model's max_position_embeddings. Every buffer that
  * scales with position (KV cache, attention score row) is allocated from max_t,
  * so this is a policy limit, not a buffer limit -- but it is ONE limit, named
@@ -5265,7 +5289,16 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
 #ifdef COLI_METAL
             /* D1 must decide before the first expert is held, so a refused
              * registration is never mistaken for a per-call fallback. */
-            if (!g_gguf_dry) { gguf_zc_init(); q36_iq2_zc_register(m); }
+            if (!g_gguf_dry) {
+                gguf_zc_init();
+#ifdef C30E_FIRST_DIVERGENCE
+                c30e_memory_phase("registration");
+#endif
+                q36_iq2_zc_register(m);
+#ifdef C30E_FIRST_DIVERGENCE
+                c30e_memory_phase("registered");
+#endif
+            }
 #endif
         }
         if (load_boundaries && gguf_report_unused(c) && !g_gguf_dry && !getenv("GGUF_IGNORE_UNUSED")) {
@@ -7079,6 +7112,10 @@ static void q36_slot_i8(Model *m, int layer, Slot *e) {
     e->i8_eid = e->eid + 1;
 }
 
+#ifdef C30E_FIRST_DIVERGENCE
+#include "c30e_prefill_capture.h"
+#endif
+
 static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const int *idx, const float *val) {
     Cfg *c = &m->c; const int D = q36_eh(c), K = c->topk, I = c->inter;    const GqExp *gx = &m->gqx[layer];
     if (m->cache[layer].cap < K || K > 64 || !gq_int_ok(gx->hg, D) || !gq_int_ok(gx->hu, D) || !gq_int_ok(gx->hd, I)) return -1;
@@ -7208,25 +7245,6 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     }
     }
     }   /* C10b: the gq gate/up else */
-#ifdef C30E_FIRST_DIVERGENCE
-    /* Isolated E1 diagnostic only. One fixed-token decode at layer zero;
-     * binary scratch stays outside the repository and is never a trace export. */
-    FILE *c30e_op = NULL;
-    if (layer == 0 && m->token_count > 0) {
-        const char *path = getenv("C30E_OP_DUMP");
-        if (path && *path) {
-            c30e_op = fopen(path, "wb");
-            if (c30e_op) {
-                fwrite(&n, sizeof n, 1, c30e_op);
-                fwrite(ids, sizeof *ids, (size_t)n, c30e_op);
-                fwrite(x, sizeof *x, (size_t)D, c30e_op);
-                fwrite(pax->q, 1, (size_t)D, c30e_op);
-                fwrite(pax->d, sizeof *pax->d, (size_t)D / 32, c30e_op);
-                fwrite(GU, sizeof *GU, (size_t)n * 2 * I, c30e_op);
-            }
-        }
-    }
-#endif
     for (int k = 0; k < n; k++) {
         float *g = GU + (int64_t)k * 2 * I, *u = g + I; float *h = H + (int64_t)k * I;
         if (gx->sg) for (int i = 0; i < I; i++) g[i] *= gx->sg[ids[k]];
@@ -7236,9 +7254,6 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     if (!e8 && gx->hg==GQ_IQ2_XXS && gx->hu==GQ_IQ2_XXS)
         if (q36_iq2_verbose_on())
             __sync_fetch_and_add(&g_q36_iq2_gu_matrices_read,(unsigned long long)2*n);
-#ifdef C30E_FIRST_DIVERGENCE
-    if (c30e_op) fwrite(H, sizeof *H, (size_t)n * I, c30e_op);
-#endif
     if (e8) {   /* C10b: the down's activations quantized once per expert, rows of H */
         float hxs[64];
         for (int k = 0; k < n; k++) hxs[k] = dense_act_i8(H + (int64_t)k * I, I, HQ8_s + (int64_t)k * I, NULL);
@@ -7294,12 +7309,6 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     if (gx->hd == GQ_IQ2_XXS) q36_e1_iq2_cpu_direct(n, 1, D);
     }
     }   /* C10b: the gq down else */
-#ifdef C30E_FIRST_DIVERGENCE
-    if (c30e_op) {
-        fwrite(Y, sizeof *Y, (size_t)n * D, c30e_op);
-        fclose(c30e_op);
-    }
-#endif
     /* accumulate in expert-id order, as the general path does: same sums, same bits */
     int ord[64]; for (int k = 0; k < n; k++) ord[k] = k;
     for (int a = 1; a < n; a++) { int v = ord[a], b = a; while (b > 0 && ids[ord[b - 1]] > ids[v]) { ord[b] = ord[b - 1]; b--; } ord[b] = v; }
@@ -7351,6 +7360,12 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
     for (int e = 0; e < E; e++) {
         int n = cnt[e + 1] - cnt[e]; if (!n) continue;
         const int *tl = tok + cnt[e]; const float *wl = wt + cnt[e];
+#ifdef C30E_FIRST_DIVERGENCE
+        int capture_row = -1, capture_iq2 = 0, capture_metal = 0;
+        if (c30e_capture.file)
+            for (int r = 0; r < n; r++)
+                if (tl[r] == c30e_capture.row) capture_row = r;
+#endif
         double _h0 = mp ? tm_now() : 0;
         double _xh0 = g_exec.on ? tm_now() : 0.0;
         Slot *sl = expert_hold(m, layer, e);
@@ -7374,6 +7389,9 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
             matmul_q_idot(U, AQ, AS, sl->ui8, sl->rui8, n, D, I);
         }
         else if (gq_int_ok(gx->hg, D) && gq_int_ok(gx->hu, D) && !gq_act_set(&act, X, n, D)) {
+#ifdef C30E_FIRST_DIVERGENCE
+            capture_iq2 = gx->hg == GQ_IQ2_XXS && gx->hu == GQ_IQ2_XXS;
+#endif
 #ifdef COLI_METAL
             if (q36_iq2_metal_enabled()) {
                 for (int q = 0; q < 2*n; q++) q36_iq2_fb(Q36_IQ2_FB_CALLS);
@@ -7396,6 +7414,9 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
                     if (count) q36_e1_iq2_cpu_direct((uint64_t)n * count, 1, I);
                 }
             }
+#ifdef C30E_FIRST_DIVERGENCE
+            else capture_metal = 1;
+#endif
 #else
             gq_matmul2_act(G, gq_slot_W(sl, gx, 0), gx->hg, U, gq_slot_W(sl, gx, 1), gx->hu, &act, I);
 #endif
@@ -7408,6 +7429,20 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
                 exit(1);
             }
         }
+#ifdef C30E_FIRST_DIVERGENCE
+        if (capture_row >= 0 && capture_iq2) {
+            int batch[] = {e, n, capture_row, capture_metal};
+            c30e_capture_write(batch, sizeof(int), 4);
+            c30e_capture_write(tl, sizeof(int), n);
+            c30e_capture_write(wl, sizeof(float), n);
+            c30e_capture_write(X, sizeof(float), (size_t)n * D);
+            c30e_capture_write(act.q, 1, (size_t)n * D);
+            c30e_capture_write(act.d, sizeof(float), (size_t)n * (D / 32));
+            c30e_capture_write(G, sizeof(float), (size_t)n * I);
+            c30e_capture_write(U, sizeof(float), (size_t)n * I);
+            c30e_capture.experts++;
+        }
+#endif
         if (gx->sg) for (int64_t q = 0; q < (int64_t)n * I; q++) G[q] *= gx->sg[e];
         if (gx->su) for (int64_t q = 0; q < (int64_t)n * I; q++) U[q] *= gx->su[e];
         if (mp) g_mp_mm += tm_now() - _m0;
@@ -7427,6 +7462,12 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
             fprintf(stderr, "qwen36: expert down CPU matrix failed; refusing incomplete output\n");
             exit(1);
         }
+#ifdef C30E_FIRST_DIVERGENCE
+        if (capture_row >= 0 && capture_iq2) {
+            c30e_capture_write(G, sizeof(float), (size_t)n * I);
+            c30e_capture_write(Y, sizeof(float), (size_t)n * D);
+        }
+#endif
         if (gx->sd) for (int64_t q = 0; q < (int64_t)n * D; q++) Y[q] *= gx->sd[e];
         if (m->L[layer].post_en)   /* Muse Spark: every expert's output scaled, then normalised */
             for (int r = 0; r < n; r++) rmsnorm_scaled(Y + (int64_t)r * D, Y + (int64_t)r * D, m->L[layer].post_en, D, c->post_eps);
@@ -7437,6 +7478,10 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
         if (mp) g_mp_mm += tm_now() - _d0;
         slot_release(sl);
     }
+#ifdef C30E_FIRST_DIVERGENCE
+    if (c30e_capture.file)
+        c30e_capture_write(out + (int64_t)c30e_capture.row * D, sizeof(float), D);
+#endif
     q36_exec_moe_enter(_prev_hook);
     q36_exec_end(_whole_reg, _xp_whole, 1);
     gq_act_free(&act);
@@ -7584,6 +7629,13 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out,
             if (is_zero) { for (int e = 0; e < E; e++) ema[e] = pr[e]; }
             else { for (int e = 0; e < E; e++) ema[e] = (1.f - m->pilot_smooth)*pr[e] + m->pilot_smooth*ema[e]; }
         }
+#ifdef C30E_FIRST_DIVERGENCE
+        int capture_route = c30e_capture.file && s == c30e_capture.row;
+        if (capture_route) {
+            c30e_capture_write(x + (int64_t)s * D, sizeof(float), D);
+            c30e_capture_write(pr, sizeof(float), E);
+        }
+#endif
         router_probs(c, pr, E);
         /* group-limited top-k selection */
         uint8_t keep[1024]; int Ec = E < 1024 ? E : 1024;
@@ -7654,6 +7706,11 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out,
         /* HF renormalizes the top-k router weights unconditionally */
         { float sm=0; for (int kk=0;kk<K;kk++) sm+=val[kk]; if (sm>0) for (int kk=0;kk<K;kk++) val[kk]/=sm; }
 #ifdef C30E_FIRST_DIVERGENCE
+        if (capture_route) {
+            c30e_capture_write(pr, sizeof(float), E);
+            c30e_capture_write(idx, sizeof(int), K);
+            c30e_capture_write(val, sizeof(float), K);
+        }
         {
             const char *path = getenv("C30E_ROUTER_TRACE");
             if (path && *path) {
@@ -8385,12 +8442,35 @@ static int layers_forward_control(Model *m, float *x, int S, int pos_base,
         if (allow_prefetch && g_pilot >= 1 && S <= 8 && i + 1 < c->n_layers)
             pilot_prefetch(m, i + 1, x, S);
         for (int s = 0; s < S; s++) rmsnorm_row(nrm + (int64_t)s*D, x + (int64_t)s*D, l->post_ln, D, c->eps);
+#ifdef C30E_FIRST_DIVERGENCE
+        int capture = c30e_capture_begin(getenv("C30E_PREFILL_CAPTURE"),
+            getenv("C30E_PREFILL_SELECT"), c30e_tf_prefill, pos_base, i, S,
+            D, c->inter, c->n_experts, c->topk);
+        if (capture) {
+            if (c->muse || c->lfm3 || !g_gguf || l->post_en || l->rf_a ||
+                m->gqx[i].sg || m->gqx[i].su || m->gqx[i].sd) {
+                fprintf(stderr, "C30E capture: unsupported MoE path\n");
+                exit(2);
+            }
+            c30e_capture_write(x + (int64_t)c30e_capture.row * D, sizeof(float), D);
+        }
+#endif
         _t0 = tm_now();
         moe(m, l, i, nrm, S, tmp);
         tm_add(S, 2, tm_now()-_t0);
         if (c->muse) for (int s = 0; s < S; s++) rmsnorm_scaled(tmp + (int64_t)s*D, tmp + (int64_t)s*D, l->post_fn, D, c->post_eps);
         if (c->lfm3) for (int s = 0; s < S; s++) rmsnorm_row(tmp + (int64_t)s*D, tmp + (int64_t)s*D, l->post_ffn, D, c->eps);
+#ifdef C30E_FIRST_DIVERGENCE
+        if (capture)
+            c30e_capture_write(tmp + (int64_t)c30e_capture.row * D, sizeof(float), D);
+#endif
         q36_residual(x, tmp, l->rf_a, l->rf_b, S, D);
+#ifdef C30E_FIRST_DIVERGENCE
+        if (capture) {
+            c30e_capture_write(x + (int64_t)c30e_capture.row * D, sizeof(float), D);
+            c30e_capture_finish(c->topk);
+        }
+#endif
         if (lf) fwrite(x + (int64_t)dump_row*D, sizeof(float), D, lf);
         if (allow_prefetch && g_pilot >= 2 && S <= 8 && i + 2 < c->n_layers)
             pilot_prefetch(m, i + 2, x, S);
@@ -10508,7 +10588,17 @@ static int tf_nll(Model *m, const int *full, int nfull, int np, double *nll_out)
     m->kv_len = 0;
     double nll = 0; int scored = 0;
     g_q36_e1_phase = E1_PHASE_PREFILL;
+#ifdef C30E_FIRST_DIVERGENCE
+    c30e_memory_phase("prefill");
+    c30e_tf_prefill = 1;
+    const int capture_only = getenv("C30E_PREFILL_CAPTURE") != NULL;
+#endif
     float *logit = step(m, full, np, 0);
+#ifdef C30E_FIRST_DIVERGENCE
+    c30e_tf_prefill = 0;
+    c30e_memory_phase("prefill_complete");
+    if (!capture_only && np + 1 < nfull) c30e_memory_phase("decode");
+#endif
     for (int i = np; i < nfull; i++) {
 #ifdef C30E_FIRST_DIVERGENCE
         c30e_token_trace(logit, c->vocab, i);
@@ -10518,6 +10608,9 @@ static int tf_nll(Model *m, const int *full, int nfull, int np, double *nll_out)
         nll += -((double)logit[full[i]] - mx - log(Z));
         scored++;
         free(logit); logit = NULL;
+#ifdef C30E_FIRST_DIVERGENCE
+        if (capture_only) break;
+#endif
         if (i == nfull - 1) break;
         g_q36_e1_phase = E1_PHASE_DECODE;
 #ifdef C30E_FIRST_DIVERGENCE
@@ -10528,6 +10621,7 @@ static int tf_nll(Model *m, const int *full, int nfull, int np, double *nll_out)
             if (!q36_spec_alloc(m, 1)) { fprintf(stderr, "C30E verify: no snapshot\n"); exit(2); }
             m->snap_rows = 1; g_q36_rowwise = 1;
             q36_perf_phase(Q36_PERF_VERIFY);
+            c30e_memory_phase("verify");
             logit = step_ex(m, full + i, 2, i, 2);
             m->snap_rows = 0; g_q36_rowwise = 0;
             c30e_snapshot_trace(m, i, "before_settle");
@@ -10550,6 +10644,7 @@ static int tf_nll(Model *m, const int *full, int nfull, int np, double *nll_out)
             c30e_snapshot_trace(m, i, "after_rollback");
             c30e_state_trace(m, i, 1, "controlled_reject");
             q36_perf_phase(Q36_PERF_DECODE);
+            c30e_memory_phase("decode");
             continue;
         }
         q36_perf_phase(Q36_PERF_DECODE);
@@ -12250,6 +12345,9 @@ static void vk_tier_start(Model *m, const char *snap, int cap, int expert_is_int
 #endif
 
 int main(int argc, char **argv) {
+#ifdef C30E_FIRST_DIVERGENCE
+    c30e_memory_phase("loading");
+#endif
     /* Physical-core team sizing, as colibri/inkling/kimi_k3/olmoe/deepseek-v41
      * do. Without it this engine takes one thread per logical CPU, which on an
      * SMT host doubles the team for no arithmetic and pays a barrier per tiny
@@ -12851,6 +12949,9 @@ int main(int argc, char **argv) {
         vk_report();
         q36c_report(&m);
         vk_tier_turn(&m, "run");
+#endif
+#ifdef C30E_FIRST_DIVERGENCE
+        c30e_memory_phase("teardown");
 #endif
         free(buf); free(arena); return 0;
     }
