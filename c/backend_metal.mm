@@ -1023,10 +1023,21 @@ struct BackendCallGuard {
   }
 };
 
+#ifdef COLI_METAL_LIFETIME_TEST
+static std::mutex g_iq2_terminal_test_mtx;
+static std::condition_variable g_iq2_terminal_test_cv;
+static ColiMetalIq2TerminalTest g_iq2_terminal_test;
+static unsigned g_iq2_terminal_test_after;
+static bool g_iq2_terminal_test_resume;
+#endif
+
 struct SlabLease {
   std::shared_ptr<SlabRegistration> reg;
   id<MTLBuffer> buffer = nil;
   uintptr_t base = 0;
+#ifdef COLI_METAL_LIFETIME_TEST
+  bool watch_terminal_release = false; // armed only after the bag is moved to the command
+#endif
   SlabLease() = default;
   SlabLease(const SlabLease &) = delete;
   SlabLease &operator=(const SlabLease &) = delete;
@@ -1039,6 +1050,12 @@ struct SlabLease {
   void release() {
     if (!reg) return;
     { std::lock_guard<std::mutex> lk(reg->mtx); if (--reg->leases == 0) reg->drained.notify_all(); }
+#ifdef COLI_METAL_LIFETIME_TEST
+    if (watch_terminal_release) {
+      std::lock_guard<std::mutex> lk(g_iq2_terminal_test_mtx);
+      ++g_iq2_terminal_test.releases;
+    }
+#endif
     buffer=nil; base=0; reg.reset();
   }
 };
@@ -1059,12 +1076,87 @@ struct SlabLeaseScope {
   SlabLeaseScope() : prior(g_resolve_leases) { g_resolve_leases=&bag; }
   ~SlabLeaseScope() { g_resolve_leases=prior; }
 };
-static void lease_bag_submit(id<MTLCommandBuffer> cb, SlabLeaseBag *bag) {
+static void lease_bag_submit(id<MTLCommandBuffer> cb, SlabLeaseBag *bag
+#ifdef COLI_METAL_LIFETIME_TEST
+                             , bool watch_terminal = false
+#endif
+                             ) {
   if (!cb || !bag || bag->leases.empty()) return;
   SlabLeaseBag *owned = new SlabLeaseBag();
   owned->leases.swap(bag->leases);
-  [cb addCompletedHandler:^(id<MTLCommandBuffer>) { delete owned; }];
+  [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+#ifdef COLI_METAL_LIFETIME_TEST
+    if (watch_terminal) {
+      std::lock_guard<std::mutex> lk(g_iq2_terminal_test_mtx);
+      g_iq2_terminal_test.completed += finished.status == MTLCommandBufferStatusCompleted;
+      g_iq2_terminal_test.device_errors += finished.status == MTLCommandBufferStatusError;
+      for (auto &lease : owned->leases) lease.watch_terminal_release = true;
+    }
+#endif
+    delete owned;
+  }];
 }
+
+#ifdef COLI_METAL_LIFETIME_TEST
+extern "C" void coli_metal_test_iq2_terminal_arm(unsigned nth) {
+  std::lock_guard<std::mutex> lk(g_iq2_terminal_test_mtx);
+  g_iq2_terminal_test = {};
+  g_iq2_terminal_test_after = nth;
+  g_iq2_terminal_test_resume = false;
+}
+extern "C" int coli_metal_test_iq2_terminal_wait_pending(unsigned timeout_ms) {
+  std::unique_lock<std::mutex> lk(g_iq2_terminal_test_mtx);
+  return g_iq2_terminal_test_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+      [] { return g_iq2_terminal_test.submitted_pending != 0; });
+}
+extern "C" void coli_metal_test_iq2_terminal_resume(void) {
+  std::lock_guard<std::mutex> lk(g_iq2_terminal_test_mtx);
+  g_iq2_terminal_test_resume = true;
+  g_iq2_terminal_test_cv.notify_all();
+}
+extern "C" ColiMetalIq2TerminalTest coli_metal_test_iq2_terminal_result(void) {
+  std::lock_guard<std::mutex> lk(g_iq2_terminal_test_mtx);
+  return g_iq2_terminal_test;
+}
+static id<MTLSharedEvent> iq2_terminal_test_gate(id<MTLCommandBuffer> cb) {
+  std::lock_guard<std::mutex> lk(g_iq2_terminal_test_mtx);
+  if (!cb || !g_iq2_terminal_test_after || --g_iq2_terminal_test_after) return nil;
+  id<MTLSharedEvent> gate = [g_dev newSharedEvent];
+  if (!gate) abort(); // fixture cannot exercise this interleaving
+  [cb encodeWaitForEvent:gate value:1];
+  return gate;
+}
+static void iq2_terminal_test_wait(id<MTLCommandBuffer> cb, id<MTLSharedEvent> gate) {
+  if (!gate) return;
+  {
+    std::unique_lock<std::mutex> lk(g_iq2_terminal_test_mtx);
+    MTLCommandBufferStatus status = cb.status;
+    g_iq2_terminal_test.submitted_pending =
+        status >= MTLCommandBufferStatusCommitted && status < MTLCommandBufferStatusCompleted;
+    g_iq2_terminal_test_cv.notify_all();
+    if (!g_iq2_terminal_test_cv.wait_for(lk, std::chrono::seconds(10),
+        [] { return g_iq2_terminal_test_resume; })) abort();
+  }
+  gate.signaledValue = 1;
+}
+static MTLCommandBufferStatus iq2_terminal_test_status(id<MTLCommandBuffer> cb,
+                                                      id<MTLSharedEvent> gate) {
+  MTLCommandBufferStatus status = cb.status;
+  if (!gate || status != MTLCommandBufferStatusCompleted) return status;
+  std::lock_guard<std::mutex> lk(g_iq2_terminal_test_mtx);
+  ++g_iq2_terminal_test.simulated;
+  fprintf(stderr, "[metal test] IQ2 real Completed; injecting caller-visible Error\n");
+  return MTLCommandBufferStatusError;
+}
+static MTLCommandBufferStatus iq2_terminal_test_submit(id<MTLCommandBuffer> cb,
+                                                       SlabLeaseBag *bag, id<MTLSharedEvent> gate) {
+  lease_bag_submit(cb, bag, gate != nil);
+  [cb commit];
+  iq2_terminal_test_wait(cb, gate);
+  [cb waitUntilCompleted];
+  return iq2_terminal_test_status(cb, gate);
+}
+#endif
 
 /* Deterministic race hook for the focused lifetime test.  It is deliberately
  * one-shot so an unrelated registration can prove forward progress while A is
@@ -2573,6 +2665,9 @@ extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
   uint32_t ui=(uint32_t)I, uo=(uint32_t)O;
   const double submit_start=timing?mnow():0.0;
   id<MTLCommandBuffer> cb=[g_queue commandBuffer];
+#ifdef COLI_METAL_LIFETIME_TEST
+  id<MTLSharedEvent> gate = iq2_terminal_test_gate(cb);
+#endif
   id<MTLComputeCommandEncoder> e=cb?[cb computeCommandEncoder]:nil;
   if (!e) return 0;
   [e useResource:wb usage:MTLResourceUsageRead];
@@ -2584,13 +2679,19 @@ extern "C" int coli_metal_iq2_xxs_gemv_profile(ColiMetalTensor **tp, float *y,
   [e setBuffer:g_iq2_signs offset:0 atIndex:4]; [e setBuffer:g_iq2_y offset:0 atIndex:5];
   [e setBytes:&ui length:sizeof ui atIndex:6]; [e setBytes:&uo length:sizeof uo atIndex:7];
   [e dispatchThreadgroups:MTLSizeMake(((size_t)O+3)/4,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
-  [e endEncoding]; lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
+  [e endEncoding];
+#ifdef COLI_METAL_LIFETIME_TEST
+  MTLCommandBufferStatus status = iq2_terminal_test_submit(cb, &lease_scope.bag, gate);
+#else
+  lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
+  MTLCommandBufferStatus status = cb.status;
+#endif
   if (timing) {
     timing->encode_submit_wait_ns=(uint64_t)((mnow()-submit_start)*1e9);
     if (cb.status==MTLCommandBufferStatusCompleted)
       timing->gpu_execution_ns=(uint64_t)(([cb GPUEndTime]-[cb GPUStartTime])*1e9);
   }
-  if (cb.status!=MTLCommandBufferStatusCompleted) {
+  if (status!=MTLCommandBufferStatusCompleted) {
     fprintf(stderr,"[metal] IQ2_XXS GEMV failed: %s\n",
             cb.error?[[cb.error localizedDescription] UTF8String]:"command buffer error");
     return 0;
@@ -2660,6 +2761,9 @@ extern "C" int coli_metal_iq2_xxs_gemm(ColiMetalTensor **tp, float *y,
   memcpy([g_iq2_dx contents],dx,dx_need);
   uint32_t ui=(uint32_t)I, uo=(uint32_t)O, ub=(uint32_t)batch;
   id<MTLCommandBuffer> cb=[g_queue commandBuffer];
+#ifdef COLI_METAL_LIFETIME_TEST
+  id<MTLSharedEvent> gate = iq2_terminal_test_gate(cb);
+#endif
   id<MTLComputeCommandEncoder> e=cb?[cb computeCommandEncoder]:nil;
   if (!e) return 0;
   [e useResource:wb usage:MTLResourceUsageRead];
@@ -2673,8 +2777,14 @@ extern "C" int coli_metal_iq2_xxs_gemm(ColiMetalTensor **tp, float *y,
   [e setBytes:&ub length:sizeof ub atIndex:8];
   [e dispatchThreadgroups:MTLSizeMake(((size_t)O+3)/4,(size_t)batch,1)
       threadsPerThreadgroup:MTLSizeMake(128,1,1)];
-  [e endEncoding]; lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
-  if (cb.status!=MTLCommandBufferStatusCompleted) {
+  [e endEncoding];
+#ifdef COLI_METAL_LIFETIME_TEST
+  MTLCommandBufferStatus status = iq2_terminal_test_submit(cb, &lease_scope.bag, gate);
+#else
+  lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
+  MTLCommandBufferStatus status = cb.status;
+#endif
+  if (status!=MTLCommandBufferStatusCompleted) {
     fprintf(stderr,"[metal] IQ2_XXS batched GEMV failed: %s\n",
             cb.error?[[cb.error localizedDescription] UTF8String]:"command buffer error");
     return 0;
@@ -2747,6 +2857,9 @@ extern "C" int coli_metal_iq2_xxs_multi(const int8_t *xq, const float *dx, int b
   memcpy([g_iq2_dx contents],dx,(size_t)batch*dx_bytes);
   uint32_t ui=(uint32_t)I, uo=(uint32_t)O, ub=(uint32_t)batch;
   id<MTLCommandBuffer> cb=[g_queue commandBuffer];
+#ifdef COLI_METAL_LIFETIME_TEST
+  id<MTLSharedEvent> gate = iq2_terminal_test_gate(cb);
+#endif
   id<MTLComputeCommandEncoder> e=cb?[cb computeCommandEncoder]:nil;
   if (!e) return 0;
   [e useResource:g_iq2_grid usage:MTLResourceUsageRead];
@@ -2766,8 +2879,14 @@ extern "C" int coli_metal_iq2_xxs_multi(const int8_t *xq, const float *dx, int b
     [e dispatchThreadgroups:MTLSizeMake(((size_t)O+3)/4,(size_t)batch,1)
         threadsPerThreadgroup:MTLSizeMake(128,1,1)];
   }
-  [e endEncoding]; lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
-  if (cb.status!=MTLCommandBufferStatusCompleted) {
+  [e endEncoding];
+#ifdef COLI_METAL_LIFETIME_TEST
+  MTLCommandBufferStatus status = iq2_terminal_test_submit(cb, &lease_scope.bag, gate);
+#else
+  lease_bag_submit(cb,&lease_scope.bag); [cb commit]; [cb waitUntilCompleted];
+  MTLCommandBufferStatus status = cb.status;
+#endif
+  if (status!=MTLCommandBufferStatusCompleted) {
     fprintf(stderr,"[metal] IQ2_XXS multi GEMV failed: %s\n",
             cb.error?[[cb.error localizedDescription] UTF8String]:"command buffer error");
     return 0;

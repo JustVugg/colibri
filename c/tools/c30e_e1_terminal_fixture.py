@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Build and run only the synthetic IQ2 terminal fixture under the E1 monitor."""
+import argparse
+import json
+import shlex
+import subprocess
+from pathlib import Path
+
+from c30e_e1_memory import run_monitored
+from c30e_e1_resource_runner import digest, free_pct, git_head, swap_mib
+
+REPO = Path(__file__).resolve().parents[2]
+OMP = Path("/opt/homebrew/opt/libomp").resolve()
+EXPECTED = {
+    "dense-gemv": (1, 1, 0),
+    "second-gemv": (1, 2, 1),
+    "later-multi-chunk": (2, 130, 128),
+    "standalone-gemm": (1, 0, 0),
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True, help="new directory outside the checkout")
+    args = parser.parse_args()
+    out = args.out.resolve()
+    if out.is_relative_to(REPO):
+        parser.error("--out must be outside the checkout")
+    if not (OMP / "include/omp.h").is_file():
+        parser.error("Homebrew libomp is required")
+    out.mkdir(parents=True, exist_ok=False)
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "OMP_NUM_THREADS": "1",
+           "Q36_IQ2_VERBOSE": "1"}
+
+    def capture(*cmd):
+        return subprocess.check_output(cmd, cwd=REPO, env=env, text=True, timeout=10).strip()
+
+    free, swap = free_pct(), swap_mib()
+    processes = capture("ps", "-axo", "pid,comm")
+    stale = [line for line in processes.splitlines()
+             if Path(line.strip().split(maxsplit=1)[-1]).name.startswith(("qwen36", "c30e-iq2-terminal"))]
+    admitted = free is not None and swap is not None and free >= 40 and swap <= 3400 and not stale
+    manifest = {
+        "base_git_head": git_head(),
+        "admission": {"ok": admitted, "free_pct": free, "swap_mib": swap, "stale": stale},
+        "environment": env,
+        "tracked_diff": "source.patch",
+        "clang": capture("clang", "--version"),
+        "clangxx": capture("clang++", "--version"),
+        "sdk": capture("xcrun", "--sdk", "macosx", "--show-sdk-version"),
+        "os": capture("sw_vers"),
+        "arch": capture("uname", "-m"),
+    }
+    (out / "source.patch").write_bytes(subprocess.check_output(
+        ["git", "diff", "--binary", "HEAD"], cwd=REPO, env=env, timeout=10))
+    result = out / "result.json"
+
+    def save():
+        result.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+    save()
+    if not admitted:
+        raise SystemExit(f"fixture admission denied: {manifest['admission']}")
+    obj, exe = out / "backend.o", out / "c30e-iq2-terminal"
+    backend_deps, fixture_deps = out / "backend.d", out / "fixture.d"
+    common = ["-O1", "-Wno-deprecated-declarations", "-DCOLI_METAL_LIFETIME_TEST"]
+    commands = [
+        ["clang++", "-std=gnu++17", "-fobjc-arc", *common,
+         "-MMD", "-MF", str(backend_deps), "-c", "c/backend_metal.mm", "-o", str(obj)],
+        ["clang", *common, "-DCOLI_METAL", "-ffunction-sections", "-fdata-sections",
+         "-Xpreprocessor", "-fopenmp", "-I" + str(OMP / "include"),
+         "-MMD", "-MF", str(fixture_deps), "c/tests/test_qwen36_iq2_terminal.c", str(obj),
+         "-Wl,-dead_strip", "-L" + str(OMP / "lib"), "-lomp",
+         "-framework", "Metal", "-framework", "Foundation", "-framework", "Accelerate",
+         "-lc++", "-o", str(exe)],
+    ]
+    manifest["commands"] = commands
+    save()
+    with (out / "build.log").open("x") as log:
+        for cmd in commands:
+            print(shlex.join(cmd), file=log, flush=True)
+            subprocess.run(cmd, cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT,
+                           check=True, timeout=120)
+    inputs = {OMP / "lib/libomp.dylib", Path(__file__).resolve(),
+              REPO / "c/tools/c30e_e1_memory.py", REPO / "c/tools/c30e_e1_resource_runner.py"}
+    for dep in (backend_deps, fixture_deps):
+        dependencies = dep.read_text().replace("\\\n", " ").split(": ", 1)[1]
+        inputs.update(REPO / name for name in shlex.split(dependencies))
+    manifest["input_sha256"] = {str(p): digest(p) for p in sorted(inputs)}
+    manifest["runtime_libraries"] = capture("otool", "-L", str(exe))
+    manifest["build_sha256"] = {p.name: digest(p) for p in
+                                (obj, exe, backend_deps, fixture_deps, out / "build.log", out / "source.patch")}
+    save()
+
+    log, observations = out / "fixture.log", out / "memory.jsonl"
+    manifest["launch"] = [str(exe)]
+    manifest["contract"] = {"timeout_s": 30, "interval_s": 0.5, "admission_swap_mib": 3400,
+                            "max_swap_growth_mib": 256}
+    save()
+    memory = run_monitored(manifest["launch"], env=env, log=log, observations=observations,
+                           arm="iq2-terminal-fixture", timeout=30, swap_growth=256, admission_swap=3400)
+    expected_lines = [
+        f"TERMINAL {name} submitted_pending=1 completed=1 device_errors=0 releases={releases} "
+        f"simulated=1 cpu={cpu} gpu=0 discarded={discarded}"
+        for name, (releases, cpu, discarded) in EXPECTED.items()
+    ]
+    lines = [line for line in log.read_text().splitlines() if line.startswith("TERMINAL ")]
+    manifest["memory"], manifest["terminal_results"] = memory, lines
+    manifest["run_sha256"] = {p.name: digest(p) for p in (log, observations)}
+    manifest["valid"] = (memory["exit"] == 0 and memory["stop"] is None and
+                         memory["cleanup"].get("children_before_cleanup") == [] and
+                         memory["cleanup"].get("live_children_after_signals") == [] and
+                         memory["cleanup"].get("signals") == [] and lines == expected_lines and
+                         all(digest(Path(p)) == sha for p, sha in manifest["input_sha256"].items()) and
+                         all(digest(out / p) == sha for p, sha in manifest["build_sha256"].items()))
+    save()
+    print("\n".join(lines))
+    print(f"VALID={manifest['valid']} evidence={out}")
+    return 0 if manifest["valid"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

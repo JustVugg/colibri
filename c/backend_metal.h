@@ -150,6 +150,15 @@ void coli_metal_test_watch_registration_overlap(void *base, void *existing);
 int coli_metal_test_registration_overlap_seen(void);
 void coli_metal_test_watch_drain(void *base);
 int coli_metal_test_wait_drain_leases(unsigned timeout_ms);
+/* Hold the Nth synchronous IQ2 command pending, then simulate a caller-visible
+ * error only after an actual completed terminal. Single fixture at a time. */
+typedef struct {
+    unsigned submitted_pending, completed, device_errors, releases, simulated;
+} ColiMetalIq2TerminalTest;
+void coli_metal_test_iq2_terminal_arm(unsigned nth);
+int coli_metal_test_iq2_terminal_wait_pending(unsigned timeout_ms);
+void coli_metal_test_iq2_terminal_resume(void);
+ColiMetalIq2TerminalTest coli_metal_test_iq2_terminal_result(void);
 #endif
 int  coli_metal_test_wait_paused(unsigned timeout_ms);
 int  coli_metal_test_wait_retired(unsigned timeout_ms);

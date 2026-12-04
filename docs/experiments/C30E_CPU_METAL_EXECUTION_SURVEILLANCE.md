@@ -1,13 +1,13 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Current E1 handoff (2026-12-04):** The [qualification decision
-review](#e1-qualification-decision-review) consolidates the original gates
-against the evidence through `42c0260f`. Independent source review recognizes
-the [two-arm prefill diagnostic](#authorized-two-arm-first-prefill-diagnostic--completed):
-the earliest observed split is IQ2 gate/up output on matched inputs and
-gathered shapes, with both backends inside the diagnostic rounding envelope.
-**E1 remains unqualified.** The diagnostic authorization is spent. Stop for
-independent review of the remaining safety, numerical and evidence gates.
+**Current E1 handoff (2026-12-04):** The [safety and evidence-binding
+closeout](#e1-safety-and-evidence-binding-closeout) builds on the independently
+accepted [qualification inventory](#e1-qualification-decision-review).
+Bounded fixtures verified synchronous IQ2 lease drain and correct fallback
+after actual Metal completion with injected caller-visible failure. No
+device fault was observed. Shared lifetime and accounting gaps, the proposed
+numerical contract and scope decisions remain for review. **E1 remains
+unqualified.** The full-target diagnostic authorization is spent.
 
 **Historical resume anchor (2026-12-04; checkout verified at `82f67777`):** branch
 `feature-IQ2_XXS`, HEAD and remote
@@ -3943,6 +3943,192 @@ or contention policy and its trade-offs. This diagnostic does not select one.
    called qualified. This documentation review loaded no model and ran no
    experiment. **E1 remains unqualified; no E2, C31 or Hy4 implementation
    is authorized by this review.**
+
+#### E1 safety and evidence-binding closeout
+
+**Disposition:** Independent review accepted `1c511eb6` as the closeout
+inventory. This continuation adds one bounded post-submit control and
+reconciles the retained evidence with that candidate. No full-target model
+was loaded. E1 still needs independent safety, numerical/state and evidence
+approval. The process-owned Qwen CLI/serve contract remains the approved
+ownership boundary, including initialization/unwind, process-lifetime GGUF
+mappings and the absence of a supported concurrent model-destruction path.
+Graceful standalone backend shutdown, forced process exit and other adapters
+have different contracts.
+
+##### Evidence carried forward
+
+| Retained evidence | Candidate binding and disposition |
+|---|---|
+| Independently reviewed four ownership fixtures and lifecycle-only relink at `5e166d77` ([hashes and limitations](#target-production-ownership-decision-and-acceptance-matrix)) | Git blobs at `5e166d77` reproduce the reviewed engine `a244f3d0…`, backend `a828429d…` and header `737c28c4…` SHA-256 values. Through `1c511eb6` the only backend/header change is `92732d05`'s gated pre-submit failure injection; `test_iq2_xxs_metal.c` is unchanged. Reuse controlled registration/overlap, retire/unrelated progress, IQ2/older GEMM shutdown/reinit, copied teardown, async terminal, sync MoE and spinner evidence for the tested interleavings. Engine accounting, failure handling and diagnostics did change; the old executable does not attest to current ledger semantics. Source review retains the Qwen mapping, owner-hold, GQ allocation/free and CPU-fallback boundary; the new dense fixture exercises that current entry. The older manifests' transitive-header and temporary-binary limitations remain. |
+| Historical normal/ASan teardown runs and `query-close`, `kv-refusal`, partial multi-resolve and 64/65/128 boundary controls | Retain the exact scope of each fixture and source revision as recorded above. Same source path or successful shutdown is not evidence for all admitted-call interleavings. Reuse open/closed KV refusal as refusal evidence and 65/128 tests as API rejection, distinct from caller chunking. |
+| `11e74a5c` continuation and later accounting fixes | Retain second-GEMV and later-chunk **pre-submit** refusal, CPU scratch-allocation and phase-entry controls as versioned evidence. The current synthetic fixture uses `matmul_d` for dense and the actual pair/chunk helpers plus their CPU recompute/completion calls. It does not run the full router, serve loop or verify transaction. |
+| Source-linked authorized four-arm and two-arm target records | Retain actual phase dispatch, registration, completed consumption, numerical differences and resource observations. The prefill build records backend `93f94746…`, matching the `1c511eb6` backend blob before these new hooks. Successful target forwards neither prove a fault path nor qualify current state and lifetime. Repeating them would not fill the new gaps. |
+
+##### Synchronous IQ2 post-submit control
+
+`c/tests/test_qwen36_iq2_terminal.c` uses two 16 KiB-aligned synthetic slabs.
+Under `COLI_METAL_LIFETIME_TEST` the selected command encodes a wait on an
+unsignalled `MTLSharedEvent` before compute. The submitting thread commits the
+real encoded command, observes a committed nonterminal status, and waits for
+the fixture to open the gate. The fixture starts unregister on each selected
+slab, observes a nonzero lease count at retirement, and verifies no return
+or release. After the signal, the existing completion handler observes real
+`Completed` and releases the submitted bag. The synchronous waiter then
+injects an effective `Error` at the caller status check; the command buffer's
+real status remains `Completed`. The case requires exactly one callback with
+that real terminal, one release per selected lease, and successful joins.
+This is a **completion-status simulation after actual submission/completion**;
+it is no evidence that Metal produced `Error`, reset a device or recovered
+from a hardware fault.
+
+| Case | Observed result after the injected status | Final engine row dots: CPU / consumed GPU / discarded GPU |
+|---|---|---:|
+| Dense registered GEMV, `matmul_d` | One GPU lease released; sentinel present at CPU fallback entry; exact CPU recompute | `1 / 0 / 0` |
+| Second of two registered GEMVs | One selected lease released; second output remains sentinel, first result discarded; both outputs exactly recomputed | `2 / 0 / 1` |
+| Later multi chunk, 65 rows split 64+1 | Two selected leases released; failed chunk does not publish either output, earlier chunk discarded; whole pair exactly recomputed | `130 / 0 / 128` |
+| Standalone registered GEMM, 2 rows | One lease released, returns refusal with untouched outputs; no engine completion claimed | `0 / 0 / 0` (backend API only) |
+
+Each engine case required zero final publication before CPU recompute, one
+completed operation afterward, cleared pending CPU and zero invalid records.
+Discarded work counts only earlier successful results returned to the caller
+and subsequently rejected for the whole operation. The simulated failed
+command's unconsumed scratch is not counted as completed output rows. Static
+weights remain in lifetime throughout; this verifies unregister/drain, not
+concurrent unmapping of a target model. No runtime policy or production
+arithmetic was changed.
+
+The fixture exited 0 in 0.669 s under the existing native monitor (30 s
+watchdog, 500 ms sampling, fixture admission free ≥40% / swap ≤3,400 MiB and
+stops at free <20% / swap growth >256 MiB or loss of safety readings). Free
+was 78% at baseline, sampled minimum and recovery; swap stayed
+1,269.125 MiB. No signal, child survivor or resource stop. One initial runner
+invocation stopped before build or launch because the output parent was absent;
+the runner now creates it and admits the fixture normally. The frozen binary
+hashes still match the master. Evidence is outside Git under
+`safety/iq2-terminal-20261204-v1/` in the existing evidence root:
+
+| Artifact | SHA-256 |
+|---|---|
+| `result.json` | `6c1b4c8860165f74ca0714a46dec9d2b4a29f0505784d705f81408dc04ace8ec` |
+| `fixture.log` | `d9ad74d49ef2cae933f9c92a0805410f29462afa28733f77ac3e07f4dddd4a1c` |
+| `memory.jsonl` | `63a95d50c341b0189251a8bfec9687ead32c5540989d155800179709fe015336` |
+| `backend.o` | `0ed69660f6a605bc496303bbab7d8572756ee07a2bf590d77645dc9dfb2b5b69` |
+| `c30e-iq2-terminal` | `6e6687ed45b569f5effddc58bd62a763f34d8a658cd2e1ead7d79ca927bb53a4` |
+
+The manifest includes exact commands, compiler, SDK/OS identity, linked
+library names, compiler-discovered non-system dependencies, libomp, tracked
+diff from `1c511eb6`, source/object/executable and runtime log hashes. All 57
+declared input hashes and eight build/run artifact hashes were rechecked
+read-only. SDK/system components are identified by platform/toolchain, not
+fully content-hashed. The new files are bound by their source digests and
+the committed checkout. A separate normal backend compile succeeded; its
+object contained no IQ2 terminal fixture hook symbols. This is reproducible
+fixture evidence, not a signed
+qualification authority. With separate authorization the reproduction entry
+is `python3 c/tools/c30e_e1_terminal_fixture.py --out NEW_PRIVATE_DIRECTORY`;
+the evidence review does not require an immediate rerun.
+
+##### Findings versus missing evidence
+
+- **Demonstrated accounting limitation:** total consumed/discarded/CPU work
+  is correct in these cases, but the current boolean IQ2 API collapses
+  refusal before commit and terminal failure. The same dense path tags
+  simulated terminal failure `DISPATCH`; pair/later-chunk wrappers tag
+  failure `COMPLETION` even for their previously tested pre-submit refusal.
+  The legacy `gpu=2 dispatch-failed=1` in the new log is per-helper progress,
+  not consumed row dots. The fixture's command record provides the missing
+  attribution for this evidence only. Review a narrowly scoped result/status
+  interface or explicit unknown-reason classification plus an independent
+  submission/terminal record before making a stronger ledger claim.
+- **Source-demonstrated shared concurrency gaps:** `coli_metal_stats` reads
+  non-atomic count/byte fields while `slot_register` and new tensor
+  publication can update under the same shared admission, which does not
+  serialize readers/writers; `stats` also reads when admission was refused.
+  This leaves a data race for concurrent calls. `tensor_bytes` dereferences
+  the caller's raw handle without pinning it. The async terminal mutex is
+  inside a handle either terminal deletes; it cannot make duplicate or
+  concurrent terminal calls safe after deletion. A never-consumed handle
+  can keep shutdown's admitted-call count nonzero. These findings require
+  caller-contract or synchronization review; no runtime crash or occurrence
+  in the approved Qwen path was demonstrated.
+- **Missing evidence:** the new control covers synchronous caller response
+  after a real successful terminal and simulated error. Actual Metal error
+  callback behavior, queue/device-loss continuation, and other owner's
+  in-flight and fault cases remain unobserved. Do not induce device loss
+  to infer this evidence. The independent reviewer should disposition which
+  driver-terminal guarantees can be verified by API contract and gated
+  injection, and which require a supported fault facility or leave the case
+  open. No kernel defect was demonstrated.
+
+##### Finite applicable lifetime checklist
+
+Reachability below is for the approved IQ2 GGUF candidate/configuration, not
+all of `COLI_METAL`. Check the exact build and effective flags in any final
+evidence pack. Reuse the retained evidence wherever the reviewer accepts the
+source and interleaving binding; an uncovered requirement needs an explicit
+result or reviewed scope decision.
+
+| Scope and original rows | Objective remaining completion criterion |
+|---|---|
+| **Target:** registry, process-owned views and copied-slot fallback (2, 3, 7, 9, 27) | Preserve accepted owner approval. Bind resolve/range and registration unwind, full/partial coverage, duplicate/overlap, retired generations and two-joiner drain to current code. For any uncovered path show no early release/read, unrelated registration progress and successful retry on a new generation. Record `matmul_d` and routed gate/up actual CPU fallback, terminal/no-write and discard evidence by shape. Cover remaining eligible failures and CPU fail-closed outcome without false success. No concurrent target close requirement is introduced. |
+| **Target/shared:** device queries, backend init/shutdown and IQ2 scratch/admission (1, 4, 7–9) | Reuse admitted `mem_info` closure and IQ2/reinit controls. Cover any remaining active query/dispatch, shutdown and simultaneous reopen interleave with refused new work, drain before invalidation, valid next-generation output and bounded completion. Direct GEMM/profile is shared API evidence; Qwen reaches profiled implementation through GEMV and uses `multi` for gathered batches. |
+| **Shared:** tensor accounting, handle/wrap and affine slot lifetime (4a–6, 17–19) | Approve owner and accounting synchronization. Interleave `stats` with publication, destruction and shutdown and require coherent pairs and no reads of dismantled state. Pause a *using* dispatch/bytes query while its actual copied tensor, cached no-copy wrap, or refillable affine slot is retired; verify no stale refill/read, use-after-free, underflow or early drain. Separately bind optional Qwen qpack/affine configuration if in scope; it is not the approved GGUF IQ2 path. |
+| **Shared:** old GEMM and generic synchronous MoE; state/copy users and spinner (10, 13–14, 20–21, 23–25) | Reuse applicable old GEMM and sync-MoE tests; close uncovered admitted clamped-MoE interleaving (or obtain an approved exclusion). For retained public copy and persistent-state APIs test the actual owner and consumption boundary under admission closure, including zero-copy/cache cases where reachable. Exercise concurrent spin start/stop/shutdown with no access after teardown and valid reinit. Closed-door refusals and sequential cycles alone do not suffice. |
+| **Shared:** async MoE submission and terminals (15–16) | Identify actual adapter callers and approve the exactly-once handle owner and shutdown progress contract. Test begin vs shutdown, pre-submit unwind, completion, abandon and finish-fault, no scatter on abandon/fault, lease retention to terminal, and controlled teardown with an outstanding result. Either prove users serialize terminals and always dispose handles under that contract, or review engineering that enforces safe competing terminals/progress. Keep the existing fixtures scoped to the terminals they actually exercise. |
+| **Other architecture / explicit refusal:** fused GLM attention/layer, standalone KV and diagnostic hooks (11–12, 22, 26) | Separate unreachable GLM numerical results from shared lifetime; positive admitted attention/layer races remain open if the backend-wide claim retains these paths. Preserve the failing RMS artifact. Maintain open/closed `kv_write`/`kv_clear` refusal, no host mutation or work submitted. Treat hooks as the method, not runtime coverage. Include uncovered legacy counter access in the shared synchronization audit if retained. |
+
+Every retained row needs exact candidate/source and objective interleaving
+evidence (bounded barriers, balanced release, no early free, no deadlock),
+or an explicitly approved scope decision. The task does not authorize the
+shared concurrency or status interface repairs listed here.
+
+##### Proposed operation-specific numerical acceptance contract
+
+This is for approval before collecting qualification data. Existing limits,
+the 256x1 exception and exact batch-one rule remain as written. Proposed
+measurements below are not thresholds chosen from the observed divergence.
+
+| Boundary | Proposed contract and evidence |
+|---|---|
+| IQ2 gate and up, per matrix and output row | Check exact packed bytes, gather indices, activation integer codes and scale bits first. Compare CPU and Metal separately to the integer/high-precision reconstruction for identical operands and separately report quantization error versus the f32 formulation. Keep the approved `1e-5` integer and `0.01` f32 gates and the sole fixture exception. Report absolute and reference-peak normalized maximum by matrix/shape and worst row; specify zero-scale handling (report absolute, no undefined normalized pass), non-finites as failures, and cancellation-sensitive error beside the existing metric. Cover S=1, real gathered S>1, fused matrices and chunk/refusal transitions. |
+| Activation, IQ3 down, weighted sum and residual | Compare activation on the same gate/up inputs, validate down against an independent CPU-side IQ3 reference where needed for attribution, and compare reductions on fixed ordered IDs/weights and inputs. Use per-row absolute/scale-normalized max and RMS with explicit rounding/accumulation semantics. Qualify exact residual addition where required. Approve component limits or explicitly retain exactness; a locally exact add cannot accept upstream error. GPU down is not proposed. |
+| Reproducibility and discrete routing | Keep the approved byte-exact Metal batch-one/API checks; define repeated-run equality per build, backend, shape, threading and row order for paths that claim reproducibility. Track ordered IDs, unordered membership, weight vectors and ordered pairs independently, with score gap at the selection boundary. If decision parity is required, exact IDs/order and selected tokens are pass conditions, including near ties. If bounded divergence is proposed, approve which discrete outcomes may change; no implication from float errors alone. |
+| Model state and outputs | On identical snapshots, prefix, context, layout and sampling state, compare full applicable KV/DeltaNet recurrence/conv and logits at matched semantic checkpoints, across prefill, ordinary decode, verify and continuation. Report per-layer/type max abs, normalized max, RMS/tails, full logit/token decisions and teacher-forced NLL, including narrow margins and reuse. Set reference, normalization floors and approved limits beforehand. Use independent component oracles and matched pinned runs as references for different questions; CPU runtime is not mathematical ground truth. Existing sparse samples/hashes locate differences but do not fill this gate. |
+| Exact transaction invariants | One committed prefix and logical state generation; exact row/position metadata, ownership and accepted-token order, no writes or reachability from rejected/uncommitted rows, and exactly-once publication or an explicit failure. Rollback restores captured bytes/metadata wherever the implementation claims exact snapshot restoration; compare the surviving forward values with the ordinary reference under the separately approved numerical policy. Validate acceptance and multiple rejection depths, repeated verify/rollback, and following continuation without changing the safety gate. |
+
+**Policy alternatives for review:**
+
+- **Deterministic arithmetic:** require a common defined reduction,
+  rounding, packing and ordering semantics where cross-backend bitwise
+  equality is required. Still test full forward/state and transaction
+  behavior; reproducible arithmetic may change cost and does not itself
+  validate model quality. Any kernel changes need review.
+- **Backend pinning:** qualify each permitted session path and shape family
+  separately. Explicitly define refused/faulted work (fail closed or restore
+  a validated checkpoint and replay under an approved path). A nominal
+  pin with silent fallback or verify switching is not a pin. Pinning alone
+  cannot waive state or verify obligations.
+- **Bounded heterogeneous execution:** approve exact handoff boundaries and
+  initial-state provenance, error/decision budgets and fallback semantics.
+  Test both directions, repeated switches, prefill/decode/verify and
+  recovery against the approved references, with exact transaction
+  invariants. Until that evidence exists, alternation is unqualified.
+
+**Scope proposal for review:** An observation mission based on CPU and
+qualified target IQ2 gate/up in prefill, decode and applicable verify can
+record truthful logical CPU work, unavailable paths and actual GPU
+participation without enabling standalone GPU KV, D5 IQ3 down, GLM fused
+attention/layer, generic async/clamped MoE, optional qpack/affine and training,
+or spinner/residency/hazard-policy variants. Keep the existing KV refusal,
+IQ3 CPU down and speculation gate. For any additional exclusion require
+independent confirmation of actual non-reachability or an enforceable
+disabled profile, a negative control proving no submission and correct
+CPU fallback/refusal, and a recorded disposition of shared safety
+obligations and other adapters. No exclusion is adopted here. In particular
+neither disabled operations nor narrower observation waive target
+KV/DeltaNet, speculative state, required D1–D4, C30d/privacy or evidence gates.
+Stop for independent review of these decisions. **E1 remains unqualified.**
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
