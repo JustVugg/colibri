@@ -28,9 +28,11 @@ Key provenance (SHA-256, re-verify before any use):
 | `first-divergence/prefix36.json` | `6441dd9832a140f78bda0c51f377fdecf2aa405815dcb32b341f9031fa99964d` |
 | frozen `c/qwen36` (probe) | `be461e0dd59d530870e62095a35e6560e9aa71b982adc9a6e05bacd024792b91` |
 
-The private binaries predate the numeric capture described below; setting
-`C30E_STATE_NUMERIC` against them is inert. A numeric comparison requires a new
-`C30E_FIRST_DIVERGENCE` build from current `c/qwen36.c`.
+The historical private `qwen36-trace-v2..v16` binaries predate the numeric
+capture described below; setting `C30E_STATE_NUMERIC` against them is inert.
+The later isolated `gated-kv-profile-20261204-v1/qwen36-trace` was built from
+the gated current source and used in the four-arm diagnostic recorded in the
+master. Do not infer authorization for another run from that record.
 
 ## Admission and stop conditions (defined before execution)
 

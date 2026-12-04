@@ -3123,8 +3123,9 @@ counter modes; it remains fixture evidence, not full-model evidence.
 For the frozen prefix (`np=8`, `nfull=38`), `tf_nll` runs the initial prefill
 at position 0 then feeds positions 8 through 36; it scores position 37 and
 breaks before feeding it. Thus exactly **30** forward checkpoints are expected.
-At each checkpoint the selected model's layers 0 and 1 are DeltaNet: exactly
-`(0,rec)`, `(0,conv)`, `(1,rec)`, `(1,conv)`, each with four values. Reject
+At each checkpoint the selected model's layers 0 and 1 are DeltaNet and layer
+3 is attention: exactly `(0,rec)`, `(0,conv)`, `(1,rec)`, `(1,conv)`,
+`(3,kvK)`, `(3,kvV)`, each with four values. Reject
 arms additionally require those exact records at `before_settle_first_row_kv`
 and `controlled_reject`, position 34. Unexpected checkpoints, missing or
 extra records, and incorrect lengths fail coverage independently for each trace.
@@ -3143,7 +3144,7 @@ operation in the full model ran on the designated backend.
 The harness records `PPL=1`, `OMP_NUM_THREADS=1`, `Q36_KV=f16`,
 `COLI_LOOKUP=0`, `Q36_MTP=0`, `Q36_E1_ACCOUNTING=1`,
 `Q36_IQ2_VERBOSE=1`, `COLI_PROMPT_CACHE=0`, the per-arm Metal and registration
-switches, batch, `C30E_STATE_LAYERS=0,1` and `C30E_STATE_NUMERIC_N=4`.
+switches, batch, `C30E_STATE_LAYERS=0,1,3` and `C30E_STATE_NUMERIC_N=4`.
 It clears inherited verify/accept/force-CPU and trace-filter controls; only
 reject arms set `C30E_VERIFY_AT=34`. Inspect the manifest and effective
 environment before interpreting results.
@@ -3184,6 +3185,78 @@ terminate only the owned PID, abort remaining arms, and reapply admission betwee
 arms. Require all trace files, exact per-arm coverage and successful cleanup;
 retain manifests, hashes, logs and raw traces outside Git. Never infer parity or
 qualification from a completed diagnostic. E1 remains unqualified.
+
+#### Authorized four-arm diagnostic — completed, not qualification
+
+The user authorized exactly one sequence following the `898c17f1` review.
+The only profile change, committed as `53ee8c21`, adds layer 3 `kvK`/`kvV`
+to the layer 0/1 DeltaNet samples. The actual target snapshot `config.json`
+identifies zero-based layer 3 as `full_attention`, with head dimension 256
+and `full_attention_interval=4`; the snapshot's config SHA-256 is
+`264950fd24740fe57bf451737bf31bf423210a9d8d9949718b2289ecc3016096`.
+All 15 bounded harness tests passed, including the added KV identity negative.
+The gated build is isolated under `first-divergence/gated-kv-profile-20261204-v1`;
+source, object, compiler, git status and build log are preserved there.
+Its binary SHA-256 is
+`5ff330593bd794dc3449f55d53b1424f06036e532ed4ad09b0591a9e6c839820`.
+The target GGUF SHA-256 was verified as
+`627e2b05f83088448e27861ec392d56efc2b178783cae5adfa4ad2d988441203`,
+the prefix as `6441dd9832a140f78bda0c51f377fdecf2aa405815dcb32b341f9031fa99964d`,
+and frozen `c/qwen36` as
+`be461e0dd59d530870e62095a35e6560e9aa71b982adc9a6e05bacd024792b91`.
+The old private binary was not used or replaced.
+
+The explicit `kv-profile-check-20261204-v1` check-only invocation admitted at
+72% free, swap 1,106.25 MiB, no stale process and launched nothing. Independent
+checks found no competing model workload or listener, Ollama healthy with no
+model, and no inherited `C30E_`, `Q36_`, `COLI_`, `PPL`, `OMP_`, `SNAP`,
+or relevant legacy controls. A single `--execute --batch 1 --numeric-trace`
+sequence `kv-profile-sequence-20261204-v1` then ran all four arms, with the
+manifest and effective per-arm environment preserved. No retries or policy,
+arithmetic, tolerance or safety-gate changes occurred.
+
+| Arm | Elapsed | IQ2 consumed prefill GPU/CPU | decode GPU/CPU | verify GPU/CPU | Min sampled free | Max sampled swap MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| CPU ordinary | 11.18 s | 0 / 2,555,904 | 0 / 9,265,152 | not intended | 61% | 1,106.25 |
+| Metal ordinary | 18.26 s | 2,555,904 / 0 | 9,265,152 / 0 | not intended | 26% | 1,106.25 |
+| CPU reject | 11.20 s | 0 / 2,555,904 | 0 / 8,945,664 | 0 / 638,976 | 48% | 1,106.25 |
+| Metal reject | 19.30 s | 2,555,904 / 0 | 8,945,664 / 0 | 638,976 / 0 | 25% | 1,341.12 |
+
+All arms exited 0 with phase-specific backend checks and exact per-arm numeric
+coverage passing. Accounting `invalid=0`, `pending_cpu=0`, discarded GPU work
+zero; Metal registration reported 78 intervals. The observed Metal minima
+were close to, but did not cross, the 20% stop boundary at the sampling
+frequency; the figures are samples, not guarantees about intermediate values.
+No arm was resource-stopped, admission passed between arms, and no remaining
+arm was skipped. Cleanup reported no stale experimental process and no loaded
+Ollama model.
+
+For logically matched ordinary versus settled reject comparisons, use the
+ordinary `forward` checkpoint at position 34 against `controlled_reject` at
+34, not against the S=2 verify `forward` state. All other ordinary forward
+positions are paired with their corresponding reject-path forward positions.
+Detailed reports, derived traces and their selection method are under the run's
+`analysis/`; raw files are unmodified.
+
+* CPU ordinary versus Metal ordinary: 133/180 sampled numeric records exact,
+  zero missing and logically matched headers. First sampled numerical difference
+  is position 8, layer 1 recurrence, max absolute difference `4.7e-10`;
+  the largest sampled difference is layer 3 KV key at position 20,
+  `0.18945312`. The first layer-3 KV value difference is also at position 20,
+  max `0.0882568354`. These are four-value samples, not norms over full state.
+* CPU reject versus Metal reject: full same-path comparison has 143/192 sampled
+  records exact, with no missing records or structural issues. The settled
+  comparison has the same 133/180 exact result as ordinary across backends.
+* Within each backend, ordinary versus settled reject has 180/180 sampled
+  records exactly equal, and the matching 30 checkpoints' 40-layer hash rows
+  have zero mismatches. Across CPU versus Metal, 1,157 layer hash rows differ
+  over those checkpoints; the first is position 0, layer 1. Hash comparison
+  detects differences but does not quantify them or establish their cause.
+
+These are diagnostic observations only: numerical divergence and backend-path
+differences are established for this execution, but the causal mechanism remains
+unresolved. Exact hashes and bounded numerical samples do not establish full-state
+equivalence; E1 remains unqualified. No E2, C31 or Hy4 implementation began.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 
