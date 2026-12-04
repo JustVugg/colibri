@@ -6753,9 +6753,11 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
 }
 
 static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
+    /* binary stdio before either serve: on Windows serve_mux's frames went out in text mode,
+     * a token's LF as CR LF (a STOPped request's frames cut at the CR) */
+    coli_serve_stdio_init();
     if (g_v41_mux_slots > 1) { serve_mux(m, tokenizer, snap); coli_ps_report(&g_v41_ps); return; }
     Cfg *c = &m->c;
-    coli_serve_stdio_init();
     int eos_ids[8];
     int n_eos = serve_eos(m, snap, eos_ids, 8);
     /* CAPS between READY and STAT: the gateway reads it in the handshake, so it
