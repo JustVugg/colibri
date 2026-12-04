@@ -1130,6 +1130,7 @@ def qwen4exp_config(meta, tensors, overrides=None):
         p == "qwen4moe."
         or "Qwen4 Jinja chat template" in str(meta.get("tokenizer.chat_template") or "")
         or str(meta.get("general.basename") or "").lower() == "qwen4"
+        or str(meta.get("general.name") or "").lower().startswith("qwen4")
     )
     cfg = {
         "model_type": "qwen4_moe_text" if is_qwen4_moe else "qwen4_exp_text",

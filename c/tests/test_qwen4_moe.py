@@ -198,6 +198,12 @@ class TestQwen4MoeSupport(unittest.TestCase):
         self.assertEqual(cfg["model_type"], "qwen4_moe_text")
         self.assertEqual(cfg["max_position_embeddings"], 1048576)
         self.assertEqual(cfg["ple_layer_ids"], [2])
+        # Unsloth GGUF sets general.name = "Qwen4-35B-A3B" without general.basename
+        meta2 = dict(meta)
+        meta2.pop("general.basename")
+        meta2["general.name"] = "Qwen4-35B-A3B"
+        cfg2, _ = gguf_import.qwen4exp_config(meta2, tensors)
+        self.assertEqual(cfg2["model_type"], "qwen4_moe_text")
 
     def test_doctor_accepts_tokenizer_compat(self):
         with tempfile.TemporaryDirectory() as d:

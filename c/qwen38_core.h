@@ -1380,6 +1380,52 @@ static Q38Weight q38_gg_weight_cols(Model *m,const gguf_tensor *t,int rows,int c
     m->resident_weight_bytes+=q38_weight_bytes(&w);
     return w;
 }
+/* Rows [row0, row0+rows) of a 2D GGUF tensor [ne1 x cols]: supports fused GGUF tensors
+ * emitted by newer llama.cpp converters for Qwen4-MoE / Qwen4-Exp (hc_attn_down_inject,
+ * hc_ffn_down_inject, attn_qkv_gate, ssm_beta_alpha). */
+static Q38Weight q38_gg_weight_rows(Model *m,const gguf_tensor *t,int row0,int rows,int cols,int held) {
+    Q38Weight w={0}; int type=t->type;
+    if(t->ne[0]!=cols||t->ne[2]*t->ne[3]!=1||row0<0||rows<=0||(int64_t)row0+rows>t->ne[1]){
+        fprintf(stderr,"GGUF %s: [%lld x %lld], cannot slice rows [%d..%d) x %d\n",t->name,
+                (long long)t->ne[1],(long long)t->ne[0],row0,row0+rows,cols);exit(1);
+    }
+    int64_t rb=gq_row_bytes(type,cols);
+    if(rb<=0){fprintf(stderr,"GGUF %s: type %s is not supported\n",t->name,gq_type_name(type));exit(1);}
+    int64_t off=(int64_t)row0*rb, nbytes=(int64_t)rows*rb;
+    if(type==GQ_F32||type==GQ_F16||(type==GQ_BF16&&!m->native_bf16)){
+        q38_weight_reserve(&w,Q38_WEIGHT_F32,rows,cols);
+        if(type==GQ_F32){
+            q38_gg_read(t,w.data,off,nbytes);
+        } else {
+            uint8_t *raw=(uint8_t*)malloc((size_t)nbytes);
+            if(!raw){fprintf(stderr,"OOM GGUF weight slice\n");exit(1);}
+            q38_gg_read(t,raw,off,nbytes);
+            for(int r=0;r<rows;r++){
+                if(gq_dequant_row(type,raw+(int64_t)r*rb,(float*)w.data+(int64_t)r*cols,cols)){
+                    fprintf(stderr,"GGUF %s: dequant failed (%s)\n",t->name,gq_type_name(type));exit(1);
+                }
+            }
+            free(raw);
+        }
+    } else if(type==GQ_BF16){
+        q38_weight_reserve(&w,Q38_WEIGHT_BF16,rows,cols);
+        q38_gg_read(t,w.data,off,nbytes);
+    } else if(gq_blk_decoder(type)){
+        w.data=malloc((size_t)nbytes); if(!w.data){fprintf(stderr,"OOM GGUF weight slice\n");exit(1);}
+        q38_gg_read(t,w.data,off,nbytes);
+        const int ht=held?q38_gg_held_type(type,rows,cols):type;
+        if(ht!=type){
+            const int64_t hb=gq_row_bytes(ht,cols); uint8_t *h=(uint8_t*)malloc((size_t)(hb*rows));
+            if(!h){fprintf(stderr,"OOM GGUF weight slice\n");exit(1);}
+            #pragma omp parallel for schedule(static)
+            for(int g=0;g<rows/16;g++)gq_r16_pack(ht,h+(int64_t)g*16*hb,(const uint8_t*)w.data+(int64_t)g*16*rb,16,cols);
+            free(w.data);w.data=h;type=ht;
+        }
+        w.kind=Q38_WEIGHT_GGML;w.gq_type=type;w.rows=rows;w.cols=cols;w.elements=(int64_t)rows*cols;w.owns_data=1;
+    } else {fprintf(stderr,"GGUF %s: type %s is not supported\n",t->name,gq_type_name(type));exit(1);}
+    m->resident_weight_bytes+=q38_weight_bytes(&w);
+    return w;
+}
 static Q38Weight q38_gg_weight(Model *m,const char *name,int rows,int cols) {
     const gguf_tensor *parts[2]; int n=1;
     int off=0,L=q38_gg_layer(name,&off);
@@ -1395,6 +1441,24 @@ static Q38Weight q38_gg_weight(Model *m,const char *name,int rows,int cols) {
         if(!parts[0]||!parts[1]){fprintf(stderr,"GGUF: missing %s or %s\n",a,b);exit(1);}
     } else {
         parts[0]=q38_gg(name,NULL);
+        if(!parts[0]&&L>=0){
+            /* Newer llama.cpp Qwen4 GGUFs fuse down+inject, qkv+gate, and beta+alpha along rows. */
+            const Cfg *c=&m->c; const char *s=name+off;
+            const char *fused=NULL; int row0=0;
+            if(!strcmp(s,"attn_hyper_connection.input_mix_weight_down.weight")){fused="hc_attn_down_inject.weight";row0=0;}
+            else if(!strcmp(s,"attn_hyper_connection.block_inject_weight.weight")){fused="hc_attn_down_inject.weight";row0=c->hc_rank;}
+            else if(!strcmp(s,"mlp_hyper_connection.input_mix_weight_down.weight")){fused="hc_ffn_down_inject.weight";row0=0;}
+            else if(!strcmp(s,"mlp_hyper_connection.block_inject_weight.weight")){fused="hc_ffn_down_inject.weight";row0=c->hc_rank;}
+            else if(!strcmp(s,"linear_attn.in_proj_qkv.weight")){fused="attn_qkv_gate.weight";row0=0;}
+            else if(!strcmp(s,"linear_attn.in_proj_z.weight")){fused="attn_qkv_gate.weight";row0=c->dn_conv_dim;}
+            else if(!strcmp(s,"linear_attn.in_proj_b.weight")){fused="ssm_beta_alpha.weight";row0=0;}
+            else if(!strcmp(s,"linear_attn.in_proj_a.weight")){fused="ssm_beta_alpha.weight";row0=c->dn_vheads;}
+            if(fused){
+                char fn[96]; snprintf(fn,sizeof fn,"blk.%d.%s",L,fused);
+                const gguf_tensor *ft=q38_gg_find(fn);
+                if(ft) return q38_gg_weight_rows(m,ft,row0,rows,cols,1);
+            }
+        }
         if(!parts[0]){fprintf(stderr,"GGUF: no tensor for %s\n",name);exit(1);}
     }
     /* the embedding is read a row at a time: its file rows */
@@ -1504,8 +1568,10 @@ static void q38_load_ple(Model *m,Layer *l) {
     int counts[]={c->ngram_size,c->ngram_heads,c->ngram_heads};
     if(g_q38_gguf){   /* the hash constants are metadata, the table one tensor */
         const char *keys[]={"qwen4exp.ple.layer_multipliers","qwen4exp.ple.head_vocab_sizes","qwen4exp.ple.head_offsets"};
+        const char *alt[] ={"qwen4moe.ple.layer_multipliers","qwen4moe.ple.head_vocab_sizes","qwen4moe.ple.head_offsets"};
         for(int b=0;b<3;b++){
             const gguf_kv *kv=gguf_get(&g_q38gg,keys[b]);
+            if(!kv) kv=gguf_get(&g_q38gg,alt[b]);
             Q38_NEED(kv&&kv->type==GGUF_T_ARRAY&&(int64_t)kv->n==counts[b]&&
                      (kv->atype==GGUF_T_I64||kv->atype==GGUF_T_U64),"GGUF: %s missing or not %d 64-bit integers",keys[b],counts[b]);
             memcpy(dsts[b],kv->arr,(size_t)counts[b]*8);
