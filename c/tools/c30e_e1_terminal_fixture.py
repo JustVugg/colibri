@@ -24,7 +24,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new directory outside the checkout")
     parser.add_argument("--fixture", choices=("terminal", "pre-submit", "dense-refusal",
-                                               "overhead"),
+                                               "overhead", "profile"),
                         default="terminal")
     parser.add_argument("--accounting", choices=("0", "1"), default="1",
                         help="overhead fixture only; all other controls require 1")
@@ -39,6 +39,13 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "OMP_NUM_THREADS": "1",
            "Q36_IQ2_VERBOSE": "1", "Q36_E1_ACCOUNTING": args.accounting}
+    if args.fixture == "profile":
+        env.update({"PPL": "1", "Q36_KV": "f16", "COLI_LOOKUP": "0", "Q36_MTP": "0",
+                    "Q36_EXP_I8": "0", "COLI_METAL_IQ2_FUSE_GU": "0",
+                    "COLI_PROMPT_CACHE": "0", "COLI_METAL_RESSET": "0",
+                    "COLI_METAL_UNTRACKED": "0", "COLI_METAL_IQ2_XXS": "1",
+                    "COLI_METAL_IQ2_ZC_REG": "1", "Q36_GQ_ZC": "1",
+                    "COLI_METAL_IQ2_XXS_BATCH": "1"})
 
     def capture(*cmd):
         return subprocess.check_output(cmd, cwd=REPO, env=env, text=True, timeout=10).strip()
@@ -48,7 +55,8 @@ def main():
     stale = [line for line in processes.splitlines()
              if Path(line.strip().split(maxsplit=1)[-1]).name.startswith(
                  ("qwen36", "c30e-iq2-terminal", "c30e-iq2-pre-submit",
-                  "c30e-iq2-dense-refusal", "c30e-iq2-overhead"))]
+                  "c30e-iq2-dense-refusal", "c30e-iq2-overhead",
+                   "c30e-iq2-profile"))]
     admitted = free is not None and swap is not None and free >= 40 and swap <= 3400 and not stale
     manifest = {
         "base_git_head": git_head(),
@@ -79,15 +87,28 @@ def main():
         "pre-submit": "c/tests/test_qwen36_iq2_fault_accounting.c",
         "dense-refusal": "c/tests/test_qwen36_iq2_dispatch_fallback.c",
         "overhead": "c/tests/test_qwen36_iq2_overhead.c",
+        "profile": "c/tests/test_qwen36_iq2_profile.c",
     }[args.fixture]
+    linked = []
+    extra_commands = []
+    if args.fixture == "profile":
+        for source in ("qwen36_qpack.c", "qpack.c"):
+            linked.append(out / (source.removesuffix(".c") + ".o"))
+            extra_commands.append(["clang", *common, "-DCOLI_METAL", "-DQWEN36_QPACK",
+                                   "-MMD", "-MF", str(out / (source + ".d")),
+                                   "-c", "c/" + source, "-o", str(linked[-1])])
     commands = [
         ["clang++", "-std=gnu++17", "-fobjc-arc", *common,
          "-MMD", "-MF", str(backend_deps), "-c", "c/backend_metal.mm", "-o", str(obj)],
-        ["clang", *common, "-DCOLI_METAL", "-ffunction-sections", "-fdata-sections",
+        *extra_commands,
+        ["clang", *common, "-DCOLI_METAL",
+         *(["-DQWEN36_QPACK"] if args.fixture == "profile" else []),
+         "-ffunction-sections", "-fdata-sections",
          "-Xpreprocessor", "-fopenmp", "-I" + str(OMP / "include"),
           "-MMD", "-MF", str(fixture_deps),
-          fixture_src, str(obj),
-         "-Wl,-dead_strip", "-L" + str(OMP / "lib"), "-lomp",
+           fixture_src, str(obj), *(str(p) for p in linked),
+          *(["-Wl,-dead_strip"] if args.fixture != "profile" else []),
+          "-L" + str(OMP / "lib"), "-lomp",
          "-framework", "Metal", "-framework", "Foundation", "-framework", "Accelerate",
          "-lc++", "-o", str(exe)],
     ]
@@ -100,13 +121,34 @@ def main():
                            check=True, timeout=120)
     inputs = {OMP / "lib/libomp.dylib", Path(__file__).resolve(),
               REPO / "c/tools/c30e_e1_memory.py", REPO / "c/tools/c30e_e1_resource_runner.py"}
-    for dep in (backend_deps, fixture_deps):
+    deps = [backend_deps, fixture_deps]
+    if args.fixture == "profile":
+        deps.extend(out / (s + ".d") for s in ("qwen36_qpack.c", "qpack.c"))
+    for dep in deps:
         dependencies = dep.read_text().replace("\\\n", " ").split(": ", 1)[1]
         inputs.update(REPO / name for name in shlex.split(dependencies))
     manifest["input_sha256"] = {str(p): digest(p) for p in sorted(inputs)}
     manifest["runtime_libraries"] = capture("otool", "-L", str(exe))
+    if args.fixture == "profile":
+        symbols = capture("nm", "-g", str(exe))
+        (out / "linked-symbols.txt").write_text(symbols + "\n")
+        required = {"_coli_qpack_open", "_coli_metal_matmul_affine",
+                    "_coli_metal_iq2_xxs_gemv", "_coli_metal_iq2_xxs_multi"}
+        manifest["required_link_symbols"] = {
+            symbol: any(line.endswith(" " + symbol) for line in symbols.splitlines())
+            for symbol in sorted(required)}
     manifest["build_sha256"] = {p.name: digest(p) for p in
-                                (obj, exe, backend_deps, fixture_deps, out / "build.log", out / "source.patch")}
+                                 (obj, exe, backend_deps, fixture_deps, *linked,
+                                  out / "build.log", out / "source.patch",
+                                  *((out / "linked-symbols.txt",) if args.fixture == "profile" else ()))}
+    if args.fixture == "profile":
+        manifest["link_contract"] = {
+            "qwen_source_with_QWEN36_QPACK": fixture_src,
+            "stock_metal_backend": str(obj),
+            "stock_metal_qpack_objects": [str(p) for p in linked],
+            "cuda_vulkan_adapter_objects": [],
+            "no_model_or_service": True,
+            "runtime_exclusions_require_source_and_observation_review": True}
     save()
 
     log, observations = out / "fixture.log", out / "memory.jsonl"
@@ -135,7 +177,7 @@ def main():
             "registered IQ2 backend dispatch failure -> CPU fallback drains before free: ok"
         ]
         lines = [line for line in log.read_text().splitlines() if line in expected_lines]
-    else:
+    elif args.fixture == "overhead":
         expected_lines = None
         lines = [line for line in log.read_text().splitlines() if line.startswith("OVERHEAD ")]
         if len(lines) != 1 or not re.fullmatch(
@@ -144,13 +186,25 @@ def main():
                 r"tail_ns_per_accept=\d+ invalid=0",
                 lines[0] if lines else ""):
             lines = []
+    else:
+        expected_lines = [
+            "PROFILE decode=gemv commands=2 published_consumed=64 down=cpu",
+            "PROFILE gathered=multi commands=1 published_consumed=128",
+            "PROFILE uncovered=first_completed_second_pre_submit submitted_delta=32 discarded=32 cpu_recomputed=64",
+            "PROFILE ineligible=cpu no_iq2_submission=1",
+            "PROFILE abandoned_reuse=invalid stale_consumed=0 distinct_pending=unresolved",
+            "PROFILE cpu_kv=roundtrip gpu_kv=refused",
+            "PROFILE ownership=drained metadata=zero qpack=linked_not_entered",
+        ]
+        lines = [line for line in log.read_text().splitlines() if line.startswith("PROFILE ")]
     manifest["memory"], manifest["terminal_results"] = memory, lines
     manifest["run_sha256"] = {p.name: digest(p) for p in (log, observations)}
     pending_ok = args.fixture != "terminal" or any(
         "[qwen36 c30e-e1-iq2-v2]" in line and "pending=1" in line and
         "pending_published=2" in line and "pending_consumer_unknown=2" in line
         for line in log.read_text().splitlines())
-    manifest["valid"] = (memory["exit"] == 0 and memory["stop"] is None and pending_ok and
+    link_ok = args.fixture != "profile" or all(manifest["required_link_symbols"].values())
+    manifest["valid"] = (memory["exit"] == 0 and memory["stop"] is None and pending_ok and link_ok and
                          memory["cleanup"].get("children_before_cleanup") == [] and
                          memory["cleanup"].get("live_children_after_signals") == [] and
                           memory["cleanup"].get("signals") == [] and

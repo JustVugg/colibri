@@ -1,12 +1,12 @@
 # C30e — CPU + Metal execution surveillance research specification
 
 **Current E1 handoff (2026-12-04):** The
-[focused V2 closeout and executable checklist](#e1-focused-v2-closeout-and-executable-checklist)
-follows the accepted [bounded implementation](#e1-bounded-implementation-checkpoint).
-V2 is now explicitly opt-in; a native IQ2 down consumption omission and
-non-current record failure are corrected. Bounded synthetic evidence is
-not a device fault or target-model qualification. Profile deferrals and
-numerical/reference policy still need independent decisions.
+[same-link synthetic dispatch control](#e1-same-link-synthetic-profile-control)
+follows the independently accepted focused V2 corrections. Real bounded Qwen
+GEMV/gathered multi execution and output consumption are now observed; this
+does not authenticate a target CLI/serve launch, device fault or numerical
+policy. Profile exclusions and capability scope still need independent
+decisions.
 **E1 remains unqualified.** The full-target diagnostic authorization is spent.
 
 **Historical resume anchor (2026-12-04; checkout verified at `82f67777`):** branch
@@ -4745,6 +4745,120 @@ metadata audit, concrete same-link dispatch control and each named
 deferral/scope interpretation. Obtain numerical/reference approval
 and independent qualification separately. **E1 remains unqualified;
 no E2, C31 or Hy4 implementation.**
+
+#### E1 same-link synthetic profile control
+
+**Scope and artifact.** The new `c/tests/test_qwen36_iq2_profile.c` includes
+the actual `qwen36.c` dispatch implementation and links the stock
+`backend_metal.mm`, `qwen36_qpack.c` and `qpack.c` objects with
+`COLI_METAL`, `QWEN36_QPACK`, OpenMP and the same framework libraries as
+the ordinary Metal Qwen build. Test-only backend lifetime hooks are enabled;
+the original Qwen `main` is renamed, so this is a **same-link isolated
+harness, not the exact CLI binary or a service process**. There is no
+model/snapshot read, generation or target authorization. The monitored
+`--fixture profile` runner starts a fresh process with a fixed, non-inherited
+effective environment; the child asserts the IQ2/batch/accounting toggles,
+qpack container absence and disabled fusion, resource-set, untracked,
+expert-int8, lookup and MTP toggles. The runner records the exact build/link
+commands, 65 source/dependency hashes, four object/binary hashes,
+runtime libraries and full `nm` linked-symbol inventory; the binary retains
+`coli_qpack_open`, affine, IQ2 GEMV and multi symbols (no dead stripping).
+See the immutable private
+`/Users/creemac/colibri/c30e-e1-evidence/safety/iq2-profile-synthetic-20261204-v12/`
+`result.json`, `fixture.log`, `memory.jsonl`, `linked-symbols.txt` and
+`source.patch`. `valid=true`, exit 0, free admission 76%, minimum sampled
+77%, swap admission 1197.12 MiB / peak 1197.125 MiB, no stop, cleanup
+signal or surviving child. Prior failed **synthetic** v1–v6 attempts
+remain outside Git and have no qualification status; passing v7–v11
+preceded the final harness revision and are not the bound result.
+
+**Observed path matrix (synthetic 256→32 gate/up, Q4_0 CPU down, one
+preloaded mapped expert slot; no target tensor inventory claim):**
+
+| Control | Actual observation and limit |
+|---|---|
+| D1 mapped owner and metadata | Three 16 KiB aligned host ranges registered; all three exact backend owner hold/release checks succeeded, overlap was rejected, and all ranges unregistered after the dispatches. Since no GGUF loader runs, the Qwen zero-copy policy gate and its interval/byte telemetry are set in the harness **only after these actual backend registrations**, not authenticated by `gguf_zc_init`. Raw registered slabs do **not** charge `coli_metal_stats` tensor count/bytes (`0/0` before and after); the prior metadata domain includes *counted tensor/slot handles*, not arbitrary slab registration. Real command lease/drain interleavings and shutdown/reinit generation are reused from the accepted terminal/ownership controls at the focused checkpoint. A mapped target GGUF and its 78 real intervals are historical evidence, not re-created here. |
+| S=1 D2/D4 | Actual `moe_gq_run→moe_gq_decode→try2_batch→try2_act→GEMV` path: two real completed/published commands, 64 output dots accepted at activation, no CPU fallback, CPU Q4_0 down, owner holds released. Optional layer-wide fusion was effectively off. |
+| S=2 D2/D3 | Actual gathered `moe_gq_run→try2_batch→multi` path: one completed/published command, both 2×32 gate/up slices accepted before activation (128 dots), no CPU fallback. This is **gathered D3**, not layer-wide fusion or target prefill/verify. |
+| D4 uncovered/format | Unregister up only: gate physically submitted/completed/published (32 dots), up **pre-submit** refused due to no matching registered interval, then CPU completed both matrices and discarded the first published slice (32 dots). V2 `CPU_RECOMPUTED=64` here describes whole-operation CPU recomputation after an attempted pair, **not** proof that the refused second command or every output dot was physically computed twice on GPU. The approved pre-submit pair/chunk and post-submit injected-error controls distinguish those other boundaries. Mixed Q4_0 up remained on CPU with **no IQ2 command**. Batch-off, 65/128 refusal, partial multi resolve, copied/registered overlap and registration unwind are reused from the earlier accepted fixture matrix; this harness does not re-execute them. |
+| CPU state and exclusions | CPU f16 KV put/dot round-trip and standalone GPU KV-write refusal were executed. No full DeltaNet or speculative transaction was run. `QWEN36_QPACK` was absent while qpack/affine **symbols were linked**; no qpack container opened by the synthetic entry path. The source-rooted Qwen path and exact environment exclude the optional layer-wide GU, alternate tiers, generic/async MoE, fused GLM, GPU down (Q4_0), spinner and untracked/residency variants in this run; **not** an independent all-entry-point dispatch counter or proof about a different executable. Stock backend init, registration, normal resource and retirement dependencies remain linked and relevant. |
+
+**Interrupted and reused scratch.** A live V2 published record
+abandoned before its consumer remains pending/unresolved. Before opening a
+new output interval, `q36_e1_v2_begin` now invalidates any live, older
+published slice overlapping that interval; the old command cannot
+misattribute a later consumer at the same or partially overlapping
+scratch address. The synthetic control abandons a two-dot slice, reuses
+its second address for a new CPU operation, checks one observer-invalid
+record, no stale consumed GPU dots, unchanged scratch values and
+successful new CPU completion. A distinct abandoned slice remains
+explicitly pending at report time and is then invalidated by a
+test-only interrupted-owner action. This is observer bookkeeping,
+not a production cancellation hook or a claim that every orphan
+terminal is finalized. Capacity/overflow failure remains observer-only;
+inference returns remain unchanged. Concurrent owner destruction and
+actual device loss are not covered.
+
+**Configuration versus execution.** The offline profile validator's
+12 build/launch and 6 effective negative controls were already accepted:
+it refuses injected forbidden configurations **without starting the
+engine**. It does not authenticate actual runtime selection. The v9
+positive evidence is separately bound to its built executable, linked
+objects, fresh environment, live registration, real command completion,
+publication and Qwen consumer accounting. Its absence-of-excluded-path
+argument is *source reachability plus fixed configuration and observed
+positive routes*, not a universal zero-dispatch proof. A target CLI/serve
+must still bind the same artifact, effective profile and all excluded
+entry points independently; a manifest alone cannot do that.
+
+**Changed-source regression and overhead.** The overlap guard changed only
+V2 observer admission, not inference. Existing monitored terminal,
+pre-submit and dense-refusal controls were repeated after the overlap
+change (before a further huge-unit fail-closed guard) at sibling private paths
+`iq2-profile-closeout-terminal-20261204-v1/`,
+`iq2-profile-closeout-pre-submit-20261204-v1/` and
+`iq2-profile-closeout-dense-refusal-20261204-v1/`: all `valid=true`,
+exit 0 and retain the same declared terminal/refusal outputs. The final
+small integer-overflow guard was compiled and exercised through v10's
+ordinary bounded inputs; its huge-unit rejection is source-checked,
+not an independent huge-unit fixture. A separate pair of monitored
+same-source overhead runs in
+`iq2-profile-overhead-off-20261204-v2/` and
+`iq2-profile-overhead-on-20261204-v2/` measured off: `0` pool bytes,
+`2` ns/direct CPU operation and `4` ns/publish-accept operation;
+on: `2,385,920` pool bytes, `64` and `199` ns/op, with `500` ns
+median last-of-128 acceptance. First-operation values were `208` ns
+off and `13,000` ns on. These noisy short-loop medians differ from
+the earlier accepted V2 baseline; the reused-scratch scan is included,
+but they are **not** model latency budgets or pathological 128×256
+slice-search measurements.
+
+**Retained obligations and independent decisions.** D1 capacity/lease
+guards, D2 chunk and D3 gathered batching, D4 per-matrix refusal and
+CPU fallback have the cited bounded and historical controls; additional
+real-file shape/format and target effective-launch coverage remain open.
+The shared metadata lock/generation and owner drain have independent
+accepted bounded fixtures; this run confirms the raw-slab accounting
+distinction, not a blanket concurrent shutdown proof. C30d r2's
+19-region frozen history and privacy-preserving artifact separation
+remain unchanged, but **E1-specific 19-region envelope/no-double-counting
+and privacy-filter validation are still outstanding**; private storage
+alone is not a filtering test. A real device `Error`, full logits,
+live KV/DeltaNet state, speculative interior depths and independent
+final qualification are likewise outstanding.
+
+Approval is still required for the separately proposed optional
+*layer-wide* GU fusion exclusion (if original D3 requires it, revise
+scope explicitly), qpack/affine dispatch exclusion despite linked
+objects, generic async MoE and dynamic backend alternation deferrals.
+Keep D1–D4 and all reachable shared infrastructure. Choose strict
+model-level compatibility or justify **pre-approved** nonzero logit,
+state and continuation budgets before any new target run. Preserve
+the integer reference `max_norm≤1e-5`, f32 `≤0.01`, batch-one exactness
+and the sole approved 256×1 exception; none is a model-level
+tolerance. Existing 2/30 cross-backend top-choice discrepancies reject
+an unqualified strict equivalence claim. No heterogeneous alternation
+is authorized. **E1 remains unqualified; no E2, C31 or Hy4 work.**
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

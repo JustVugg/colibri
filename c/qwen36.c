@@ -212,6 +212,34 @@ static void q36_e1_v2_begin(uint64_t matrices, uint64_t S, uint64_t O,
         g_q36_e1_v2_active=-1;
         q36_e1_v2_fail("geometry"); return;
     }
+    /* An abandoned result cannot claim a later operation's reused scratch.
+     * The forward owner is serialized; invalidate the old observer record
+     * before the new backend can write any overlapping output bytes. */
+    if (output) {
+        if (units > SIZE_MAX/sizeof(float)) {
+            g_q36_e1_v2_active=-1;
+            q36_e1_v2_fail("output interval overflow");
+            return;
+        }
+        uintptr_t lo=(uintptr_t)output, bytes=(uintptr_t)(units*sizeof(float));
+        if (bytes > UINTPTR_MAX-lo) {
+            g_q36_e1_v2_active=-1;
+            q36_e1_v2_fail("output interval overflow");
+            return;
+        }
+        uintptr_t hi=lo+bytes;
+        for (int k=0;k<128;k++) {
+            Q36E1V2Entry *old=&g_q36_e1_v2_entries[k];
+            if (!old->live || !old->output) continue;
+            for (unsigned j=0;j<old->op.slice_count;j++) {
+                const e1_v2_slice *s=&old->op.slices[j];
+                if (lo<s->end && s->begin<hi) {
+                    q36_e1_v2_fail_entry(old,"abandoned output reused");
+                    break;
+                }
+            }
+        }
+    }
     int i;
     for (i=0;i<128 && g_q36_e1_v2_entries[i].live;i++);
     if (i==128) {
