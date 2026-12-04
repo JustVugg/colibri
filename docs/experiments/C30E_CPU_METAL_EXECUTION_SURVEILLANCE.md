@@ -4827,8 +4827,16 @@ slice's unit count; it is used for pair/gathered dispatch and for
 CPU-only owner settlement. The bounded profile now separately proves a
 disjoint two-slice operation, an overlap with reused scratch, and a
 CPU-only two-slice direct completion. These controls cover
-non-contiguous gate/up and multi-matrix buffers; they do not create a
-general ownership framework or claim concurrent owner destruction.
+non-contiguous gate/up and multi-matrix buffers. The prospective interval
+array is sized as two endpoints per `E1_V2_MAX_SLICES` entry and validates
+against that same bound; bounded controls exercise 128, 129, 256 and rejected
+257-slice cases. CPU scratch reuse is checked before writes as well as at
+dispatch admission: this includes the actual interleaved gate/up output
+slices in mixed-format decode, contiguous gathered and down buffers, and
+early CPU fallback/refusal paths. The current operation is retained while an
+older overlapping abandoned record is invalidated. These observer controls
+do not create a general ownership framework or claim concurrent owner
+destruction.
 
 **Configuration versus execution.** The offline profile validator's
 12 build/launch and 6 effective negative controls were already accepted:
@@ -4872,13 +4880,15 @@ The shared metadata lock/generation and owner drain have independent
 accepted bounded fixtures; this run confirms the raw-slab accounting
 distinction, not a blanket concurrent shutdown proof. C30d r2's
 19-region frozen history and privacy-preserving artifact separation
-remain unchanged, but **E1-specific 19-region envelope/no-double-counting
-and privacy-filter validation are complete only as E1 bounded controls**
-(`C30D_E1_CLOSEOUT` source checks plus synthetic envelope/privacy controls;
-existing r2 runtime evidence remains the only C30d qualification root).
-Private storage alone is not a filtering test. A real device `Error`, full logits,
-live KV/DeltaNet state, speculative interior depths and independent
-final qualification are likewise outstanding.
+remain unchanged. The existing r2 runtime validator was also run against its
+retained six-request ON timing records: all 57 checks passed, including actual
+phase/call reconciliation and nested-envelope no-double-counting controls.
+The E1 test adds a bounded schema/value privacy control and exercises the
+existing C30d accounting on those retained ON/OFF records; this is not
+production privacy qualification or a substitute for independent target
+validation. Private storage alone is not a filtering test. A real device
+`Error`, full logits, live KV/DeltaNet state, speculative interior depths
+and independent final qualification are likewise outstanding.
 
 Approval is still required for the separately proposed optional
 *layer-wide* GU fusion exclusion (if original D3 requires it, revise
@@ -4893,59 +4903,110 @@ tolerance. Existing 2/30 cross-backend top-choice discrepancies reject
 an unqualified strict equivalence claim. No heterogeneous alternation
 is authorized. **E1 remains unqualified; no E2, C31 or Hy4 work.**
 
-**Consolidated final qualification execution plan (only irreducible
-remaining target evidence).** No additional synthetic or CPU-only control
-is required to establish the following; each item requires the real target
-CLI/serve effective path and independent validation.
+**Consolidated final qualification execution plan.** The C30d workload is a
+replayable workload component, not a replacement for the previously proposed
+E1 qualification matrix. All items below require fresh authorization for
+target execution and independent validation. No target execution is
+authorized by this plan.
 
-1. **Workload and context.** Run the replayable
-   `researchLogs/logs/colibri-c12-workloads/c30d_workload.py` plan on the
-   exact frozen target snapshot: one 8-token pattern warm-up probe, three
-   192-token measured pattern requests and two 96-token measured natural
-   requests, all with fresh prompt-cache/session nonce state. Preserve the
-   target 40-layer/256-expert/top-8 IQ2/CPU-down layout and ordinary decode
-   plus speculative verification; do not substitute a synthetic model or
-   registration-only setup.
-2. **State coverage.** Each paired arm must prove cold prompt prefill,
-   live ordinary decode and speculative verify. It must also cover
-   KV read/write/clear semantics, DeltaNet 30-layer recurrence and restore,
-   and speculative interior/rollback snapshots in the target forward
-   harness. CPU KV smoke and synthetic state counts do not satisfy this item.
-3. **Acceptance.** Bind binary, source/object, snapshot/GGUF, configuration,
-   model ID, request/prompt hashes and sampling state; confirm at least one
-   real target gate/up IQ2 tensor resolves to registered Metal completion
-   and published/consumed output. Confirm CPU fallback and refusal reasons
-   for every target attempt, no silent fallback, no double-counting in D1-D4
-   and C30d 19-region phase sums, and clean owner/shutdown/restore.
-   Numerical acceptance is limited to pre-approved kernel/reference budgets:
-   integer reference `max_norm≤1e-5`, f32 `≤0.01`, exact batch-one and the
-   sole 256×1 exception. Existing 2/30 strict cross-backend top-choice
-   discrepancy remains negative evidence. No additional model-level
-   tolerance may be invented.
-4. **Resource gates.** Admission: free≥40%, swap≤2600 MiB and no stale
-   target fixture/service process. Stop: free<20%, swap growth>2900 MiB or
-   120 s. Abort and preserve partial evidence for device `Error`, queue loss,
-   trace drops above the agreed completeness threshold, correctness mismatch,
-   restore failure or process instability. Never run more than one large
-   model instance or dynamic alternation.
-5. **Artifacts.** Archive CPU/Metal paired outputs and prompt/output hashes,
-   exact CLI/serve effective environment and logs, target snapshot SHA-256,
-   binary/source/object SHA-256 and linked symbol/call graph, registration
-   intervals, Metal submit/terminal/publication/consume observations,
-   KV/DeltaNet/rollback snapshots, C30d 19-region ledger, resource and
-   memory samples, cleanup/restoration proof and an independently checked
-   source/evidence index. Synthetic same-link and CPU KV artifacts remain
-   explicitly labeled diagnostic and do not count toward this acceptance.
-6. **Independent validation.** An independent reviewer must replay the
-   evidence from frozen artifacts, verify effective-path call/dispatch
-   identity rather than manifest-only configuration, apply the privacy
-   allowlist, recompute 19-region and no-double-count relations, verify
-   every target paired output/state snapshot, confirm that no fallback or
-   excluded path was counted as completion, and record pass/fail/incomplete
-   against D1-D4 and the target numerical/state criteria. Review approval
-   plus clean restore is required before E1 may be called qualified.
+1. **Pre-register workload, prefixes and context.** Bind the exact frozen
+   target snapshot and layout. Reuse
+   `researchLogs/logs/colibri-c12-workloads/c30d_workload.py` as one workload
+   slice (one 8-token warm-up probe, three 192-token pattern requests and two
+   96-token natural requests, with fresh prompt-cache/session nonce state), but
+   also pre-register two independently selected fixed prefixes: one
+   clear-margin and one near-boundary case. For each, record a cold checkpoint
+   and a matched logical-reuse checkpoint, plus the proposed upper-context
+   checkpoint and explicit prompt/context lengths. Cover those inputs across
+   the applicable prompt-prefill and ordinary-decode obligations; do not infer
+   upper-context or reuse coverage from the C30d requests alone.
+2. **Ordinary CPU and Metal execution.** Run matched ordinary arms with the
+   normal Metal speculation safety gate intact and no force/diagnostic hooks.
+   Establish actual target IQ2 gate/up registration, dispatch, completion,
+   publication and consumption, and accurately classify every CPU fallback
+   and refusal. Ordinary Metal execution must not be used to authorize
+   speculative Metal execution. Preserve the target 40-layer/256-expert/
+   top-8 IQ2 and CPU-down layout; synthetic model or registration-only results
+   do not satisfy target-path evidence.
+3. **Controlled verification is separate.** Treat speculative verification,
+   acceptance, rejection and rollback as a separate arm requiring its own
+   explicit authorization and reviewed harness/procedure. Do not remove,
+   bypass or override the normal speculation safety gate to obtain this
+   evidence. If separately authorized, cover the previously proposed
+   no-draft, all-accepted, zero-accepted and every interior retained depth,
+   repeated reject/accept and following ordinary continuation. Preserve
+   cold/reuse checkpoints, both prefix-margin classes and declared context
+   coverage where applicable. Normal-gate refusal evidence is not controlled
+   Metal-verification evidence.
+4. **State, numerical and transaction decisions remain open.** Bind binary,
+   source/object, snapshot/GGUF, configuration, model identity, request/prompt
+   hashes and sampling state. Compare full logits, routing decisions, live
+   KV and DeltaNet recurrence/conv state at matched semantic checkpoints
+   across prefill, ordinary decode, any separately authorized verify path and
+   continuation. Verify exact transaction metadata, committed prefix,
+   accepted-token ordering, no rejected-state reachability, and restoration.
+   Record C30d 19-region phase sums and no-double-count relations on actual
+   target records. The existing integer-reference `max_norm≤1e-5`, f32
+   `≤0.01`, batch-one exactness and sole 256×1 exception are operation-level
+   controls, not model-level acceptance decisions. Preserve the observed 2/30
+   strict cross-backend top-choice discrepancy as negative evidence. Full
+   numerical/state limits and pass decisions remain outstanding; do not
+   invent or change tolerances.
+5. **Resource gates and aborts.** Admission: free≥40%, swap≤2600 MiB and no
+   stale target fixture/service process. Stop on free<20%, absolute swap usage
+   >2900 MiB (not swap growth), or runtime >120 s. Abort remaining arms and
+   preserve partial evidence for device `Error`, queue loss, trace drops
+   above the agreed completeness threshold, correctness mismatch, restore
+   failure or process instability. Never run more than one large model
+   instance or dynamic alternation.
+6. **Private evidence and hashes.** Preserve final diagnostic evidence in
+   the established private evidence root outside temporary directories.
+   Archive paired outputs and prompt/output hashes, exact effective
+   environment and logs, snapshot identity, binary/source/object hashes,
+   linked symbols/call graph, registration intervals, dispatch/terminal/
+   publication/consume observations, KV/DeltaNet/rollback snapshots, C30d
+   ledger, resource samples, cleanup/restoration proof and an independently
+   checked source/evidence index. Reconcile each final candidate against
+   the retained v12 evidence by hashes and declared differences; never
+   overwrite v12 or treat a replacement as historical evidence. Keep
+   synthetic same-link and CPU KV artifacts labeled diagnostic.
+7. **Independent validation.** An independent reviewer must replay the
+   frozen evidence, verify effective-path identity rather than manifest-only
+   configuration, apply a schema-specific privacy review to retained
+   values, recompute C30d phase/envelope relations, inspect every target
+   output/state snapshot, confirm no fallback or excluded path was counted
+   as completion, and record pass/fail/incomplete against D1-D4 and the
+   still-open numerical/state/transaction criteria. Review approval and
+   clean restore are required before E1 can be called qualified.
 
 Until that finite target arm passes, retain `E1 remains unqualified`.
+
+#### Focused correction closeout (2026-12-04; bounded controls only)
+
+The corrected same-link synthetic profile is retained at
+`/Users/creemac/colibri/c30e-e1-evidence/safety/iq2-profile-corrections-20261204-v17/`.
+It passed with `valid=true`, including 128, 129, maximum 256 and rejected 257
+slice counts, interleaved gate/up scratch reuse, abandoned-result invalidation,
+and active CPU fallback preservation. It loaded no target model and started no
+service. SHA-256: `source.patch`
+`4d5726301532639d9d066214ec615120100355856241cc5470e7fade7ad3847e`,
+`c30e-iq2-profile`
+`d1bcc7393a952e392ce7fdce003de4d45cf3dfba453ee494488ab5b8781d21d4`, and
+`result.json` `efcca408dc4ed8124ab3dc1a6ea81785b87aa5884146c2be74dcd4e3dd800f84`.
+The persisted bounded C30d/privacy control log is
+`closeout/closeout.log` (SHA-256
+`81ce68410cc2e5c9be4e2c136ddf1bb7618c1dde0c27dfecc68564a527d48036`):
+six retained r2 rows passed 15 existing runtime checks and actual prompt
+envelope residual reconciliation with verify kept separate. Schema controls
+are test-local; production privacy remains unqualified.
+
+The v12 historical anchors remain unchanged: `result.json`
+`f3f65499087f87dee28db2fd0c002a054ea5ba488f662a7d7b0076fce4340a70` and
+`source.patch`
+`c333fe2c98adf4f602083b6ba487f4efe73da993acf647260ee64166c86dadc8`.
+The non-Metal source syntax check passed. No target execution, new capability,
+tolerance change or speculation-gate removal occurred. E1 remains unqualified;
+no E2, C31 or Hy4 implementation began.
 
 ### Phase E2 — unified observer implementation and deterministic checks
 

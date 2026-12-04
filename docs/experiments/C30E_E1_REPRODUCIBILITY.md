@@ -38,8 +38,9 @@ master. Do not infer authorization for another run from that record.
 
 - **Full-target** comparison (unchanged): admit only if system free >= 40%, swap
   used <= 2600 MiB and no experimental process exists. Stop any arm if free <
-  20%, swap > 2900 MiB or runtime > 120 s; terminate only that arm's dedicated
-  process group and abort remaining arms. No retry while the admission gate fails.
+  20%, absolute swap usage > 2900 MiB or runtime > 120 s; terminate only that
+  arm's dedicated process group and abort remaining arms. The swap stop is an
+  absolute usage threshold, not growth. No retry while the admission gate fails.
 - **Bounded fixture** (distinct, explicitly narrower): allocations are capped
   far below 150 MiB and no model is mapped; admit with free >= 40% and swap <=
   3400 MiB. Stop if free < 20%, swap rises > 256 MiB during the run, or the

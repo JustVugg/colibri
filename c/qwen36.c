@@ -196,6 +196,55 @@ static void q36_e1_v2_fail(const char *where) {
         ? &g_q36_e1_v2_entries[g_q36_e1_v2_active] : NULL;
     q36_e1_v2_fail_entry(p,where);
 }
+static int q36_e1_v2_invalidate_reused_slices(float *const *outputs, int count,
+                                               uint64_t slice_units,
+                                               int preserve_active) {
+    uintptr_t prospective[2*E1_V2_MAX_SLICES];
+    if (count < 0 || count > E1_V2_MAX_SLICES ||
+        (count && (!outputs || !slice_units ||
+                   slice_units > SIZE_MAX/sizeof(float) ||
+                   slice_units > UINTPTR_MAX/sizeof(float))))
+        return 0;
+    if (!g_q36_e1_v2_entries || !count) return 1;
+    size_t prospective_count=0;
+    for (int i=0;i<count;i++) {
+        if (!outputs[i]) return 0;
+        uintptr_t lo=(uintptr_t)outputs[i];
+        uintptr_t bytes=(uintptr_t)(slice_units*sizeof(float));
+        if (bytes>UINTPTR_MAX-lo) return 0;
+        prospective[prospective_count++]=lo;
+        prospective[prospective_count++]=lo+bytes;
+    }
+    for (int k=0;k<128;k++) {
+        if (preserve_active && k==g_q36_e1_v2_active) continue;
+        Q36E1V2Entry *old=&g_q36_e1_v2_entries[k];
+        if (!old->live || !old->output) continue;
+        for (unsigned j=0;j<old->op.slice_count;j++) {
+            const e1_v2_slice *s=&old->op.slices[j];
+            for (size_t n=0;n<prospective_count;n+=2)
+                if (prospective[n]<s->end && s->begin<prospective[n+1]) {
+                    q36_e1_v2_fail_entry(old,"abandoned output reused");
+                    goto next_old;
+                }
+        }
+next_old:
+        (void)0;
+    }
+    return 1;
+}
+static void q36_e1_v2_cpu_scratch_write(float *const *outputs, int count,
+                                        uint64_t slice_units) {
+    if (!q36_e1_v2_on()) return;
+    if (!q36_e1_v2_invalidate_reused_slices(outputs,count,slice_units,1)) {
+        q36_e1_v2_fail("CPU scratch interval");
+        if (g_q36_e1_v2_entries)
+            for (int i=0;i<128;i++) {
+                Q36E1V2Entry *p=&g_q36_e1_v2_entries[i];
+                if (p->live && p->output)
+                    q36_e1_v2_fail_entry(p,"CPU scratch interval unknown");
+            }
+    }
+}
 static void q36_e1_v2_begin_slices(uint64_t matrices, uint64_t S, uint64_t O,
                                    float *const *outputs, int count,
                                    uint64_t slice_units) {
@@ -216,43 +265,15 @@ static void q36_e1_v2_begin_slices(uint64_t matrices, uint64_t S, uint64_t O,
     /* An abandoned result cannot claim a later operation's reused scratch.
      * Validate actual output slices (not one contiguous estimate) before
      * opening the forward owner and invalidate only overlapping live slices. */
-    uintptr_t prospective[256];
-    if (count < 0 || count > 256 ||
+    if (count < 0 || count > E1_V2_MAX_SLICES ||
         (count && (!outputs || !slice_units || (uint64_t)count>UINT64_MAX/slice_units ||
                    (uint64_t)count*slice_units!=units))) {
         g_q36_e1_v2_active=-1;
         q36_e1_v2_fail("slice geometry"); return;
     }
-    unsigned prospective_count=0;
-    if (count) {
-        for (int i=0;i<count;i++) {
-            if (!outputs[i]) { g_q36_e1_v2_active=-1;
-                q36_e1_v2_fail("slice geometry"); return; }
-            if (slice_units > SIZE_MAX/sizeof(float)) {
-                g_q36_e1_v2_active=-1;
-                q36_e1_v2_fail("output interval overflow"); return;
-            }
-            uintptr_t lo=(uintptr_t)outputs[i];
-            uintptr_t bytes=(uintptr_t)(slice_units*sizeof(float));
-            if (bytes>UINTPTR_MAX-lo) { g_q36_e1_v2_active=-1;
-                q36_e1_v2_fail("output interval overflow"); return; }
-            prospective[prospective_count++]=lo;
-            prospective[prospective_count++]=lo+bytes;
-        }
-        for (int k=0;k<128;k++) {
-            Q36E1V2Entry *old=&g_q36_e1_v2_entries[k];
-            if (!old->live || !old->output) continue;
-            for (unsigned j=0;j<old->op.slice_count;j++) {
-                const e1_v2_slice *s=&old->op.slices[j];
-                for (unsigned n=0;n<prospective_count;n+=2)
-                    if (prospective[n]<s->end && s->begin<prospective[n+1]) {
-                        q36_e1_v2_fail_entry(old,"abandoned output reused");
-                        goto next_old;
-                    }
-            }
-next_old:
-            (void)0;
-        }
+    if (!q36_e1_v2_invalidate_reused_slices(outputs,count,slice_units,0)) {
+        g_q36_e1_v2_active=-1;
+        q36_e1_v2_fail("output interval"); return;
     }
     int i;
     for (i=0;i<128 && g_q36_e1_v2_entries[i].live;i++);
@@ -3387,6 +3408,12 @@ static void matmul_d(float *y, const float *x, QW *w, int S, int I, int O){
         if (getenv("C30E_ABORT_CPU_FALLBACK")) {
             q36_e1_iq2_report(); /* pending attempt must not appear as completed CPU */
             exit(77);
+        }
+#endif
+#ifdef COLI_METAL
+        if (S > 0 && O > 0) {
+            float *outputs[1]={y};
+            q36_e1_v2_cpu_scratch_write(outputs,1,(uint64_t)S*(uint64_t)O);
         }
 #endif
         if (gq_matmul(y, x, w->gq, w->gq_type, S, I, O)) {
@@ -7361,6 +7388,8 @@ static void moe_vk_gq_cpu(Model *m, int layer, const float *x, int S, const int 
 #ifdef COLI_METAL
         if (!q36_iq2_xxs_metal_try(G,xs,wg,gx->hg,1,D,I,NULL)) {
             q36_perf_iq2_fallback(gx->hg);
+            float *outputs[1]={G};
+            q36_e1_v2_cpu_scratch_write(outputs,1,I);
             q36_vk_gq_cpu_matmul(G,xs,wg,gx->hg,1,D,I,"gate");
             if (gx->hg == GQ_IQ2_XXS) q36_e1_iq2_cpu_done();
         }
@@ -7370,6 +7399,8 @@ static void moe_vk_gq_cpu(Model *m, int layer, const float *x, int S, const int 
 #ifdef COLI_METAL
         if (!q36_iq2_xxs_metal_try(U,xs,wu,gx->hu,1,D,I,NULL)) {
             q36_perf_iq2_fallback(gx->hu);
+            float *outputs[1]={U};
+            q36_e1_v2_cpu_scratch_write(outputs,1,I);
             q36_vk_gq_cpu_matmul(U,xs,wu,gx->hu,1,D,I,"up");
             if (gx->hu == GQ_IQ2_XXS) q36_e1_iq2_cpu_done();
         }
@@ -7385,6 +7416,8 @@ static void moe_vk_gq_cpu(Model *m, int layer, const float *x, int S, const int 
 #ifdef COLI_METAL
         if (!q36_iq2_xxs_metal_try(y,G,wd,gx->hd,1,I,D,NULL)) {
             q36_perf_iq2_fallback(gx->hd);
+            float *outputs[1]={y};
+            q36_e1_v2_cpu_scratch_write(outputs,1,D);
             q36_vk_gq_cpu_matmul(y,G,wd,gx->hd,1,I,D,"down");
             if (gx->hd == GQ_IQ2_XXS) q36_e1_iq2_cpu_done();
         }
@@ -7542,10 +7575,20 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
         if (!AQ8_s || !HQ8_s) { fprintf(stderr, "OOM expert int8 scratch\n"); exit(1); }
     }
     float *GU = GU_s, *H = H_s, *Y = Y_s;
+#ifdef COLI_METAL
+    float *gu_outputs[128];
+    for (int k=0;k<n;k++) {
+        gu_outputs[2*k]=GU+(int64_t)k*2*I;
+        gu_outputs[2*k+1]=gu_outputs[2*k]+I;
+    }
+#endif
     const int64_t rbg = gq_row_bytes(gx->hg, D), rbu = gq_row_bytes(gx->hu, D), rbd = gq_row_bytes(gx->hd, I);
     const int gI = I / u, gD = D / u;
     const int e8 = q36_exp_i8_on();
     if (e8) {   /* C10b: the i8 copies first (one expert a thread), the row's int8 activation once */
+#ifdef COLI_METAL
+        q36_e1_v2_cpu_scratch_write(gu_outputs,2*n,I);
+#endif
         #pragma omp parallel for schedule(static) if (n > 1)
         for (int k = 0; k < n; k++) q36_slot_i8(m, layer, sl[k]);
         const float sxr = dense_act_i8(x, D, AQ8_s, NULL);
@@ -7581,6 +7624,9 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
             my[2*k] = g; my[2*k+1] = up;
         }
         if (!q36_iq2_xxs_metal_multi_w(mw, my, 2*n, pax, I)) {
+#ifdef COLI_METAL
+            q36_e1_v2_cpu_scratch_write(gu_outputs,2*n,I);
+#endif
             for (int k = 0; k < n; k++) {
                 float *g = GU + (int64_t)k * 2 * I, *up = g + I;
                 gq_matmul2_act(g,gq_slot_W(sl[k],gx,0),gx->hg,
@@ -7593,6 +7639,10 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
             float *g = GU + (int64_t)k * 2 * I, *up = g + I;
             const uint8_t *kg = gq_slot_W(sl[k], gx, 0), *ku = gq_slot_W(sl[k], gx, 1);   /* C3 */
             if (!q36_iq2_xxs_metal_try2_batch(g,kg,gx->hg,up,ku,gx->hu,pax,I)) {
+#ifdef COLI_METAL
+                float *pair_outputs[2]={g,up};
+                q36_e1_v2_cpu_scratch_write(pair_outputs,2,I);
+#endif
                 gq_matmul2_act(g,kg,gx->hg,up,ku,gx->hu,pax,I);
                 q36_e1_iq2_cpu_done();
             }
@@ -7600,6 +7650,9 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     } else
 #endif
     {
+#ifdef COLI_METAL
+    q36_e1_v2_cpu_scratch_write(gu_outputs,2*n,I);
+#endif
     double _xp_gu = q36_exec_begin(); int _xteam_gu = 1;
     #pragma omp parallel
     {
@@ -7621,11 +7674,14 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     if (!metal_gu)
 #endif
     {
-        int count = (gx->hg == GQ_IQ2_XXS) + (gx->hu == GQ_IQ2_XXS);
+        float *iq2_outputs[128];
+        int count=0;
+        for (int k=0;k<n;k++) {
+            if (gx->hg==GQ_IQ2_XXS) iq2_outputs[count++]=GU+(int64_t)k*2*I;
+            if (gx->hu==GQ_IQ2_XXS) iq2_outputs[count++]=GU+(int64_t)k*2*I+I;
+        }
         if (count) {
-            float *gu_outputs[1]={GU};
-            q36_e1_iq2_cpu_direct_slices((uint64_t)n*count,1,I,gu_outputs,1,
-                                         (uint64_t)n*count*I);
+            q36_e1_iq2_cpu_direct_slices((uint64_t)count,1,I,iq2_outputs,count,I);
         }
     }
     }
@@ -7646,6 +7702,10 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     if (e8) {   /* C10b: the down's activations quantized once per expert, rows of H */
         float hxs[64];
         for (int k = 0; k < n; k++) hxs[k] = dense_act_i8(H + (int64_t)k * I, I, HQ8_s + (int64_t)k * I, NULL);
+#ifdef COLI_METAL
+        float *down_outputs[1]={Y};
+        q36_e1_v2_cpu_scratch_write(down_outputs,1,(uint64_t)n*D);
+#endif
         #pragma omp parallel for schedule(static)
         for (int j = 0; j < n * D; j++) {
             const int k = j / D, o = j % D;
@@ -7671,6 +7731,10 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
             float *yk=Y+(int64_t)k*D;
             const uint8_t *W = gq_slot_W(sl[k], gx, 2);   /* C3 */
             if (!q36_iq2_xxs_metal_try_act(yk,W,gx->hd,&one,D)) {
+#ifdef COLI_METAL
+                float *down_outputs[1]={yk};
+                q36_e1_v2_cpu_scratch_write(down_outputs,1,D);
+#endif
                 gq_matmul_act(yk,&one,W,gx->hd,D);
                 q36_e1_iq2_cpu_done();
             }
@@ -7678,6 +7742,10 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     } else
 #endif
     {
+#ifdef COLI_METAL
+    float *down_outputs[1]={Y};
+    q36_e1_v2_cpu_scratch_write(down_outputs,1,(uint64_t)n*D);
+#endif
     double _xp_down = q36_exec_begin(); int _xteam_down = 1;
     #pragma omp parallel
     {
@@ -7784,6 +7852,10 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
         if (q36_exp_i8_on()) {   /* C10b: this expert as the idot contract, the rows' activations quantized per matmul input */
             q36_slot_i8(m, layer, sl);
             for (int r = 0; r < n; r++) AS[r] = dense_act_i8(X + (int64_t)r * D, D, AQ + (int64_t)r * D, NULL);
+#ifdef COLI_METAL
+            float *gu_outputs[2]={G,U};
+            q36_e1_v2_cpu_scratch_write(gu_outputs,2,(uint64_t)n*I);
+#endif
             matmul_q_idot(G, AQ, AS, sl->gi8, sl->rgi8, n, D, I);
             matmul_q_idot(U, AQ, AS, sl->ui8, sl->rui8, n, D, I);
         }
@@ -7805,6 +7877,8 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
                     exit(77);
                 }
 #endif
+                float *gu_outputs[2]={G,U};
+                q36_e1_v2_cpu_scratch_write(gu_outputs,2,(uint64_t)n*I);
                 gq_matmul2_act(G, gq_slot_W(sl, gx, 0), gx->hg, U, gq_slot_W(sl, gx, 1), gx->hu, &act, I);
                 if (gx->hg == GQ_IQ2_XXS && gx->hu == GQ_IQ2_XXS)
                     q36_e1_iq2_cpu_done();
@@ -7828,6 +7902,10 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
 
         }
         else {
+#ifdef COLI_METAL
+            float *gu_outputs[2]={G,U};
+            q36_e1_v2_cpu_scratch_write(gu_outputs,2,(uint64_t)n*I);
+#endif
             if (gq_matmul(G, X, gq_slot_W(sl, gx, 0), gx->hg, n, D, I) ||
                 gq_matmul(U, X, gq_slot_W(sl, gx, 1), gx->hu, n, D, I)) {
                 fprintf(stderr, "qwen36: expert gate/up CPU matrix failed; refusing incomplete output\n");
@@ -7867,13 +7945,25 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
         double _d0 = mp ? tm_now() : 0;
         if (q36_exp_i8_on()) {   /* C10b: the rows of G as the down's int8 activations */
             for (int r = 0; r < n; r++) AS[r] = dense_act_i8(G + (int64_t)r * I, I, HQ + (int64_t)r * I, NULL);
+#ifdef COLI_METAL
+            float *down_outputs[1]={Y};
+            q36_e1_v2_cpu_scratch_write(down_outputs,1,(uint64_t)n*D);
+#endif
             matmul_q_idot(Y, HQ, AS, sl->di8, sl->rdi8, n, I, D);
         }
         else
+#ifdef COLI_METAL
+        {
+            float *down_outputs[1]={Y};
+            q36_e1_v2_cpu_scratch_write(down_outputs,1,(uint64_t)n*D);
+#endif
         if (gq_matmul(Y, G, gq_slot_W(sl, gx, 2), gx->hd, n, I, D)) {
             fprintf(stderr, "qwen36: expert down CPU matrix failed; refusing incomplete output\n");
             exit(1);
         }
+#ifdef COLI_METAL
+        }
+#endif
 #ifdef C30E_FIRST_DIVERGENCE
         if (capture_row >= 0 && capture_iq2) {
             c30e_capture_write(G, sizeof(float), (size_t)n * I);

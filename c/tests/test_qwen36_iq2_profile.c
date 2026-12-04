@@ -91,6 +91,67 @@ static void check_output_slices(void) {
     puts("PROFILE slices=disjoint+multi cpu_direct=actual_intervals abandoned_overlap=invalid");
 }
 
+static void check_slice_capacity(void) {
+    float storage[2*E1_V2_MAX_SLICES+1]={0};
+    float *outputs[E1_V2_MAX_SLICES+1];
+    for (int i=0;i<E1_V2_MAX_SLICES+1;i++) outputs[i]=storage+2*i;
+    const int counts[]={128,129,E1_V2_MAX_SLICES};
+    unsigned long long invalid=g_q36_e1_v2_invalid;
+    for (size_t i=0;i<sizeof counts/sizeof counts[0];i++) {
+        int n=counts[i];
+        q36_e1_v2_begin_slices((uint64_t)n,1,1,outputs,n,1);
+        assert(g_q36_e1_v2_active>=0 &&
+               g_q36_e1_v2_entries[g_q36_e1_v2_active].op.units==(uint64_t)n);
+        q36_e1_v2_cpu_done();
+        assert(g_q36_e1_v2_active==-1 && g_q36_e1_v2_invalid==invalid);
+    }
+    q36_e1_v2_begin_slices(E1_V2_MAX_SLICES+1,1,1,outputs,
+                           E1_V2_MAX_SLICES+1,1);
+    assert(g_q36_e1_v2_active==-1 && g_q36_e1_v2_invalid==invalid+1);
+    printf("PROFILE slice_capacity=128,129,%d excessive=%d_rejected\n",
+           E1_V2_MAX_SLICES,E1_V2_MAX_SLICES+1);
+}
+
+static void check_cpu_scratch_reuse(void) {
+    float interleaved[8]={0};
+    q36_e1_v2_begin(1,1,1,interleaved+7);
+    int abandoned=g_q36_e1_v2_active;
+    e1_v2_observation observation={2,1,1,1,0,1};
+    assert(abandoned>=0 &&
+           e1_iq2_op_v2_observe(&g_q36_e1_v2_entries[abandoned].op,
+                                &observation,E1_REASON_NONE) &&
+           e1_iq2_op_v2_publish_slice(&g_q36_e1_v2_entries[abandoned].op,
+                                      interleaved+7,1,sizeof(float)));
+    g_q36_e1_v2_active=-1;
+
+    /* Two mixed-format experts write four disjoint gate/up slices. */
+    float *cpu_outputs[4]={interleaved,interleaved+2,interleaved+4,interleaved+6};
+    unsigned long long invalid=g_q36_e1_v2_invalid;
+    unsigned long long consumed=g_q36_e1_v2_consumed[E1_PHASE_DECODE];
+    q36_e1_v2_cpu_scratch_write(cpu_outputs,4,2);
+    assert(!g_q36_e1_v2_entries[abandoned].live &&
+           g_q36_e1_v2_invalid==invalid+1);
+    float *current_output[1]={interleaved+6};
+    q36_e1_v2_begin_slices(1,1,1,current_output,1,1);
+    int current=g_q36_e1_v2_active;
+    assert(current>=0);
+    e1_v2_observation current_observation={2,1,1,1,0,1};
+    assert(e1_iq2_op_v2_observe(&g_q36_e1_v2_entries[current].op,
+                                &current_observation,E1_REASON_NONE) &&
+           e1_iq2_op_v2_publish_slice(&g_q36_e1_v2_entries[current].op,
+                                      current_output[0],1,sizeof(float)));
+    invalid=g_q36_e1_v2_invalid;
+    q36_e1_v2_cpu_scratch_write(current_output,1,1);
+    assert(g_q36_e1_v2_active==current &&
+           g_q36_e1_v2_entries[current].live &&
+           g_q36_e1_v2_invalid==invalid);
+    interleaved[6]=73.f;
+    q36_e1_v2_cpu_done();
+    q36_e1_v2_accept(interleaved+6,1);
+    assert(g_q36_e1_v2_consumed[E1_PHASE_DECODE]==consumed);
+    puts("PROFILE cpu_scratch=interleaved_gate_up early_refusal_stale_consumed=0");
+}
+
 int main(void) {
     const char *disabled[]={"QWEN36_QPACK","COLI_METAL_IQ2_FUSE_GU",
                             "COLI_METAL_RESSET","COLI_METAL_UNTRACKED",
@@ -179,6 +240,8 @@ int main(void) {
     gx.hu=GQ_IQ2_XXS;
     check_pending_reuse();
     check_output_slices();
+    check_slice_capacity();
+    check_cpu_scratch_reuse();
     uint16_t kv[4]={0};
     float src[4]={0.5f,-0.25f,1.f,0.f};
     q36_kv_put(kv,0,src,4);

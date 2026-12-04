@@ -187,6 +187,11 @@ def main():
                 lines[0] if lines else ""):
             lines = []
     else:
+        accounting_header = (REPO / "c/c30e_e1_iq2_accounting.h").read_text()
+        max_slices_match = re.search(r"E1_V2_MAX_SLICES\s*=\s*(\d+)", accounting_header)
+        if not max_slices_match:
+            raise RuntimeError("could not read E1_V2_MAX_SLICES from accounting header")
+        max_slices = int(max_slices_match.group(1))
         expected_lines = [
             "PROFILE decode=gemv commands=2 published_consumed=64 down=cpu",
             "PROFILE gathered=multi commands=1 published_consumed=128",
@@ -194,6 +199,8 @@ def main():
             "PROFILE ineligible=cpu no_iq2_submission=1",
             "PROFILE abandoned_reuse=invalid stale_consumed=0 distinct_pending=unresolved",
             "PROFILE slices=disjoint+multi cpu_direct=actual_intervals abandoned_overlap=invalid",
+            f"PROFILE slice_capacity=128,129,{max_slices} excessive={max_slices+1}_rejected",
+            "PROFILE cpu_scratch=interleaved_gate_up early_refusal_stale_consumed=0",
             "PROFILE cpu_kv=roundtrip gpu_kv=refused",
             "PROFILE ownership=drained metadata=zero qpack=linked_not_entered",
         ]
