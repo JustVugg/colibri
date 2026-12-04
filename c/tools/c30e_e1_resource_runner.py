@@ -14,6 +14,7 @@ Any admission or stop failure aborts without a retry.
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -193,11 +194,47 @@ def main():
         result["elapsed_s"] = round(time.time() - t0, 2)
         result["stop"] = stop
         result["resource_after"] = {"free_pct": free_pct(), "swap_mib": swap_mib()}
+
+        def end_line(name):
+            return next((ln for ln in result["phase_lines"]
+                         if ln.startswith(f"PHASE {name} end ")), None)
+
+        def fields(line):
+            return dict(re.findall(r"(\w+)=(\S+)", line or ""))
+
+        reg, first, repeat = (fields(end_line(n)) for n in
+                              ("registration", "registered_read", "registered_read_repeat"))
+        diffs = []
+        for f in (first, repeat):
+            try:
+                diffs.append(float(f.get("cpu_abs_diff", "nan")))
+            except ValueError:
+                diffs.append(float("nan"))
+        read_ok = all(f.get(k) == v for f in (first, repeat)
+                      for k, v in (("ok", "1"), ("registered", "1"),
+                                   ("in_range", "1"), ("finite", "1"), ("nonzero", "1")))
+        result["validation"] = {
+            "registration_ok": bool(reg and reg.get("registered") == "1"
+                                    and reg.get("ranges") == "2"),
+            "registered_read_ok": bool(read_ok),
+            "cpu_abs_diff": diffs,
+            "diffs_finite": all(math.isfinite(d) for d in diffs),
+            "swap_delta_mib": (None if result["resource_after"]["swap_mib"] is None
+                               else round(result["resource_after"]["swap_mib"] - s0, 2)),
+        }
+        result["validation"]["valid"] = bool(
+            result["exit"] == 0 and stop is None and result["admission"]["ok"]
+            and result["validation"]["registration_ok"]
+            and result["validation"]["registered_read_ok"]
+            and result["validation"]["diffs_finite"])
         (outdir / "result.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
         print(f"FIXTURE EXIT={proc.returncode} stop={stop} "
               f"after={result['resource_after']}", flush=True)
+        print(f"VALIDATION valid={result['validation']['valid']} "
+              f"registered_read={result['validation']['registered_read_ok']} "
+              f"cpu_abs_diff={diffs}", flush=True)
     print(f"Evidence: {outdir}", flush=True)
-    return 0 if result["exit"] == 0 and stop is None else 1
+    return 0 if result.get("validation", {}).get("valid") else 1
 
 
 if __name__ == "__main__":
