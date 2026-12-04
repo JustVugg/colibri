@@ -2746,6 +2746,75 @@ Frozen binaries remained unchanged:
 `f98b16a1c8cf10e67991c728f4cfab4e4942cf63947f53f00dabb129e8903c26`.
 No E2 or C31 work began.
 
+#### Execution reconciliation from `87fce37e` (2026-12-04; verified against process and tool evidence)
+
+This subsection corrects an inaccurate summary delivered after the prior
+continuation. It records only what the retained tool outputs and process state
+establish; no experiment was repeated to reconcile the report.
+
+**What actually ran.** After the fresh resource check, several isolated
+`qwen36` invocations were attempted. Direct raw-engine launches with
+`/tmp/qwen36-c30e-05d23ea4` and `SNAP=<model dir>` loaded the GGUF header and
+tokenizer, then exited nonzero on `ref.json: No such file or directory`; no
+inference occurred in those attempts. `.venv/bin/coli chat --model <colibri dir>`
+then loaded the model successfully (engine log: `resident weights loaded in
+1.4s | RSS after load: 1.37 GB`) and started a gateway on `127.0.0.1:8000`. A
+`.venv/bin/coli serve --model <colibri dir> --port 8000` launch also loaded
+successfully (`resident weights loaded in 1.3s | RSS after load: 1.38 GB`).
+These were sequential experimental processes, not a single persistent instance.
+The chat invocations used `</dev/null` (or a pipe closed by `head`), so the
+interactive chat UI received no user prompt and produced no generated token.
+The one `curl POST /v1/chat/completions` that could have generated was moved to
+the background and then terminated by `pkill -f "coli serve"` with exit 143
+(SIGTERM); it produced no returned body. **No inference result was captured.**
+
+**Process state confirmed (no relaunch).** At reconciliation, `lsof -nP
+-iTCP:8000 -sTCP:LISTEN` and `:8001` both returned no listener; `ps -axo ... |
+grep -E '[q]wen36|[c]oli (chat|serve|run)'` returned no rows; `ollama serve`
+(PID 49444) remained running with no model loaded (`ollama ps` empty). All
+experimental processes were terminated; no unrelated service was touched.
+
+**Resource observations (system-wide counters only).** Fresh baseline before
+any load: `memory_pressure -Q` 53% free; free 8,402 pages (~131 MiB); inactive
+263,746 pages (~4.02 GiB); compressor-occupied 324,753 pages (~4.96 GiB);
+swap 1,845.12 MiB used of 3,072 MiB with no new pageouts/swapins in a short
+sample. After the first successful `coli chat` load: 48% free, free 97,167
+pages, compressor-occupied 360,613 pages, swap unchanged. After the
+`--ngen 1 </dev/null` invocation (no prompt): 45% free, free 177,630 pages,
+compressor-occupied 385,134 pages, swap unchanged. After the final probe: 48%
+free, free 150,896 pages, compressor-occupied 363,177 pages, swap unchanged
+(1,845.12 MiB used; pageouts 2,067,214, swapins 48,807,564, swapouts 59,182,022
+— unchanged across the session). These free-page swings are dominated by
+file-backed cache reclamation, not by a measured model working set.
+
+**RSS distinctions.** Only the engine's own load-time self-report is available:
+1.37 GB and 1.38 GB "RSS after load" from the two successful load logs. This is
+initialization RSS, not peak working-set residency. No post-inference process
+RSS was measured (no `ps` sample was taken while a generated token ran), and no
+peak working-set, page-fault or pressure telemetry was captured. The lower
+initialization RSS relative to the 11.82 GB GGUF is **not attributed here
+exclusively to MoE sparsity**: the engine also logs that expert weights remain
+in native GGUF blocks on disk and that only eight cache slots/layer are
+allocated, but no instrument isolated which mechanism produced the observed
+load-time RSS.
+
+**Controlled comparison: did not occur.** No matched-prefix ordinary/speculative
+run was configured or executed. No backend selection was independently
+controlled, no first-row residuals, routed experts, numeric KV/DeltaNet values,
+rejection restoration or logit margins were captured. No ordinary/speculative
+result is claimed. Preflight still returned `ready=false` (qualification
+validator), and instrument validation against preserved dumps remains the only
+new evidence in this continuation (C exact reproduction `max |engine -
+recorded| = 0`; Python oracle distances CPU `1.09658e-6`, Metal `4.39904e-7`).
+
+**Commit state.** Instrument corrections and the prior continuation record were
+committed as `87fce37e68ccc2c4020102da3ec55e56cc2be4a9` and pushed to
+`fork/feature-IQ2_XXS`; local and remote were synchronized (`0/0`) at
+reconciliation. This reconciliation is committed separately on top of that
+hash; only pre-existing untracked artifacts remain outside version control.
+It records verified observations only; E1 remains unqualified and no E2 or
+C31 work began.
+
 ### Phase E2 — unified observer implementation and deterministic checks
 
 - Add trace interfaces behind a disabled-by-default build/runtime gate, bounded
