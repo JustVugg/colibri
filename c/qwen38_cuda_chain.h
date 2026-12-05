@@ -684,6 +684,9 @@ static Q38CChain *q38cc_setup(Model *m, int mux_slots) {
     if (ch->dm_on) fprintf(stderr, "[chain] qwen38: a decode step's routed experts in the frame (the tier's residents by address, "
                                    "format %d%s, group %d; COLI_CUDA_CHAIN_MOE=0: the host's step)\n", ch->dm_fmt,
                                    ch->dm_fmt >= 100 ? " (a GGUF's blocks, by layer)" : "", ch->dm_gs);
+    else if (!g_q38_gguf && !q38_layer_int4(m, 0))   /* q38cc_dm_able: the frame computes int4 or a GGUF's blocks */
+        fprintf(stderr, "[chain] qwen38: the FP8 routed experts run in the host's step every layer (the tier's card and the CPU), "
+                        "not in the chain's frame\n");
     fprintf(stderr, "[chain] qwen38: %d layers on CUDA device %d (%d QSA), the final mixer and lm_head too; %.2f GiB of the tier's "
                     "trunk, %.1f MiB uploaded by the chain, %.1f MiB of parameters\n",
             L, ch->dev, ch->n_attn, tier / 1073741824.0, own / 1048576.0, ch->prm_floats * 4 / 1048576.0);

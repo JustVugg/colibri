@@ -4395,7 +4395,16 @@ static int q38_tier_offer_chain(Model *m) {
 #endif
 static void q38_tier_start(Model *m,int cap) {
     const char *on=getenv("COLI_CUDA");
-    if(!on||on[0]!='1'||on[1])return;
+    if(!on||on[0]!='1'||on[1]){
+#ifdef COLI_CUDA
+        /* unset only: COLI_CUDA=0, or the Vulkan tier, is a choice */
+        const char *vk=getenv("COLI_VULKAN");
+        if(!(on&&*on)&&!(vk&&*vk=='1'))
+            fprintf(stderr,"[qtier] qwen38: COLI_CUDA is not set: the experts and the trunk stay on the CPU "
+                           "(COLI_CUDA=1, or coli --gpu auto, puts them on the card)\n");
+#endif
+        return;
+    }
     Cfg *c=&m->c;
     if(g_q38_gguf){
 #ifdef COLI_CUDA
@@ -4467,7 +4476,9 @@ static void q38_tier_start(Model *m,int cap) {
     }
     for(int layer=0;layer<c->layers;layer++)
         if(!q38_prepare_expert_scale_bank(m,layer)){
-            fprintf(stderr,"[qtier] qwen38: layer %d experts are not native FP8; staying on the CPU\n",layer);
+            fprintf(stderr,"[qtier] qwen38: layer %d's expert block scales (weight_scale_inv) are not ones the tier's bank reads "
+                           "(a tensor missing or of another shape, or two overlapping); the experts and the trunk stay on the CPU "
+                           "and the CUDA chain stays off\n",layer);
             return;
         }
     q38_trunk_offer_all(m);                        /* sizes only; the placer decides in qt_init */
