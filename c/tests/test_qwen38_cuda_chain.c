@@ -186,7 +186,154 @@ static void t_host_share(void) {
     fake_chain_table = saved;
 }
 
+/* Host execution of the public CcDfTap contract. This checks buffer/stride
+ * selection, not CUDA hardware arithmetic (cuda-test remains a separate gate). */
+static int t_df_ready(void) { return 1; }
+static int t_df_conv(CcBuf *x,CcBuf *k,CcBuf *p,CcBuf *y,const CcDfConv *a) {
+    (void)x;(void)k;(void)p;(void)y;(void)a;return 1;
+}
+static int t_df_top(CcBuf *x,CcBuf *s,CcBuf *y,const CcDfTopk *a) {
+    (void)x;(void)s;(void)y;(void)a;return 1;
+}
+static int t_capture_end;
+static int t_df_tap(CcBuf *x,CcBuf *y,const CcDfTap *p) {
+    const float *a=cc_ptr(x);float *b=cc_ptr(y);
+    for(int r=0;r<p->n;r++)for(int d=0;d<p->D;d++){
+        float v=a[p->x_off+r*p->x_row+d];
+        for(int c=1;c<p->C;c++)v+=a[p->x_off+r*p->x_row+c*p->D+d];
+        b[p->y_off+r*p->y_row+d]=v;
+    }
+    /* End the capture-only probe before df_ctx projects through draft weights. */
+    if (t_capture_end && p->y_off + (p->n - 1)*p->y_row + p->D == t_capture_end)
+        g_q38_df.on = 0;
+    return 1;
+}
+static void t_df_policy(void) {
+    DfDrafter d = {.D=2048, .V=248320, .L=5, .bs=8, .mask=248077, .rank=256, .topk=16,
+                   .nt=5, .tl={19,23,27,31,35}};
+    jval sum = {.t=J_STR, .str="stream_sum"};
+    jval mix = {.t=J_STR, .str="next_layer_mix"};
+    jval unknown = {.t=J_STR, .str="unknown"};
+    tk(df_qwen4_capture(&d, NULL, 1, 40) && d.next_layer_mix, "released RadixArk capture");
+    d.next_layer_mix = 0;
+    tk(df_qwen4_capture(&d, &sum, 1, 40) && !d.next_layer_mix, "declared sum overrides layout");
+    d.tl[0] = 18;
+    tk(df_qwen4_capture(&d, NULL, 1, 40) && !d.next_layer_mix, "other causal layout keeps sum");
+    tk(df_qwen4_capture(&d, &mix, 0, 40) && d.next_layer_mix, "declared mix independent of causal mask");
+    tk(!df_qwen4_capture(&d, &unknown, 1, 40), "unsupported reduction refused");
+    d.tl[0] = 39;
+    tk(!df_qwen4_capture(&d, &mix, 1, 40), "last-layer mix refused before loading weights");
+}
+
+static void t_df_capture(void) {
+    const ColiCudaChainOps saved=fake_chain_table;
+    fake_chain_table.size=sizeof fake_chain_table;
+    fake_chain_table.dflash=t_df_ready;fake_chain_table.dfconv=t_df_conv;
+    fake_chain_table.dftopk=t_df_top;fake_chain_table.dftap=t_df_tap;
+    Model m={0};Q38CChain ch={0};DfDrafter *d=&g_q38_df;
+    m.c.hidden=4;m.c.hc_count=4;m.c.hc_width=16;
+    ch.hyper=fcc_buf(3*16*sizeof(float),CC_DEV);
+    ch.mixed=fcc_buf(2*4*sizeof(float),CC_DEV);
+    d->on=1;d->D=4;d->nt=2;d->tl[0]=0;d->tl[1]=2;d->rows=5;
+    d->feat=fcc_buf(5*2*4*sizeof(float),CC_DEV);
+    float *h=cc_ptr(ch.hyper),*mix=cc_ptr(ch.mixed),*f=cc_ptr(d->feat);
+    for(int i=0;i<48;i++)h[i]=(float)(i+1)/8;
+    for(int i=0;i<8;i++)mix[i]=(float)(i-4)/7;
+    memset(f,0,5*2*4*sizeof(float));
+    /* Layer-major hyper offset, two source rows and destination row offset. */
+    ch.hyp=ch.hyper;ch.hoff=1;
+    q38cc_df_tap(&m,&ch,0,2,1);
+    for(int r=0;r<2;r++)for(int k=0;k<4;k++){
+        float want=0;for(int c=0;c<4;c++)want+=h[(r+1)*16+c*4+k];
+        tk(f[(r+1)*8+k]==want,"Qwen3.8 stream sum, source and feature strides");
+    }
+    d->next_layer_mix=1;
+    q38cc_df_mix(&m,&ch,3,2,2);
+    for(int r=0;r<2;r++)for(int k=0;k<4;k++)
+        tk(f[(r+2)*8+4+k]==mix[r*4+k],"Qwen4 next mix copied with C=1 and preceding layer id");
+    float before[40];memcpy(before,f,sizeof before);
+    q38cc_df_tap(&m,&ch,2,2,2);
+    q38cc_df_mix(&m,&ch,0,2,0);
+    m.mux_rows=(Q38Row *)&m;q38cc_df_mix(&m,&ch,1,2,0);m.mux_rows=NULL;
+    tk(!memcmp(before,f,sizeof before),"legacy tap, first layer and multiplexed rows do not overwrite next-mix features");
+    q38cc_df_mix(&m,&ch,1,2,4);
+    tk(!d->on,"feature capacity failure disables drafting");
+    fcc_free(ch.hyper);fcc_free(ch.mixed);fcc_free(d->feat);memset(d,0,sizeof *d);
+    fake_chain_table=saved;
+}
+
+/* Drive the real forward loops on the fake card. Use identical empty routed
+ * expert tables in all modes, keeping the fixture's attention, PLE and shared
+ * expert math. Compare both taps and every destination row across schedules. */
+static int t_forward_features(int mode, float *features) {
+    enum { N=18, H=32, TAPS=2 };
+    int ids[N];
+    Model m;
+    model_init(&m, "./qwen38_tiny_fp8", 4, 8);
+    m.max_t=64;
+    ensure_kv(&m);
+    q38_tier_start(&m,4);
+    q38_trunk_cpu_int8(&m);
+    Q38CChain *ch=q38cc_setup(&m,1);
+    if (!ch || m.c.hidden!=H) return 0;
+    g_cuda_chain=1;
+    float *hyper=falloc(N*m.c.hc_width), *logits=falloc(m.c.vocab);
+    for (int r=0;r<N;r++) {
+        ids[r]=1+r;
+        float *row=hyper+r*m.c.hc_width;
+        q38_embed_row(&m,ids[r],r,row);
+        for (int c=1;c<m.c.hc_count;c++) memcpy(row+c*H,row,H*sizeof(float));
+    }
+    ch->dm_on=1;
+    ch->dm_fmt=1;
+    ch->dm_read=1;
+    ch->dm_epoch=qt_chain_epoch();
+    int rows=mode==2 ? N/2 : N;
+    int ok=q38cc_mirror(ch,&m) && q38cc_scratch(ch,&m,rows) && q38cc_dm_begin(ch,&m,rows);
+    DfDrafter *d=&g_q38_df;
+    d->on=1; d->D=H; d->nt=TAPS; d->tl[0]=0; d->tl[1]=2; d->next_layer_mix=1;
+    d->rows=N; d->cap=m.kv_cap; d->feat=fcc_buf(N*TAPS*H*sizeof(float),CC_DEV);
+    t_capture_end=N*TAPS*H;
+    float *values=cc_ptr(d->feat);
+    for (int i=0;i<N*TAPS*H;i++) values[i]=NAN;
+    if (ok && mode==0) {
+        ok=q38cc_forward(&m,ids,N,0,1,hyper,0,NULL,logits)==1;
+    } else if (ok && mode==1) {
+        ok=q38cc_lane_ready(ch,&m,N) && q38cc_frame_begin(ch) && q38cc_push_state(ch,&m,0)
+           && q38cc_chunk_lanes(ch,&m,ids,0,N,0,N,1,hyper,0,NULL);
+    } else if (ok) {
+        ch->dm_stage=fcc_buf(4,CC_DEV);
+        ch->dm_tabb=fcc_buf((size_t)m.c.layers*m.c.experts*sizeof(CcExpert),CC_DEV);
+        ch->dm_frn=calloc(m.c.layers,sizeof(int));
+        ok=q38cc_forward_lm_run(&m,ch,ids,N,0,1,hyper,0,logits,rows)==1;
+    }
+    for (int i=0;i<N*TAPS*H;i++) {
+        if (!isfinite(values[i])) ok=0;
+        else if (!mode) features[i]=values[i];
+        else if (fabsf(values[i]-features[i])>1e-5f) ok=0;
+    }
+    t_capture_end=0;
+    df_free(d);
+    q38cc_dm_end(ch);
+    free(logits); free(hyper);
+    q38_model_free(&m); qt_shutdown();
+    return ok;
+}
+static void t_forward_captures(void) {
+    ColiCudaChainOps saved=fake_chain_table;
+    fake_chain_table.size=sizeof fake_chain_table;
+    fake_chain_table.dflash=t_df_ready; fake_chain_table.dfconv=t_df_conv;
+    fake_chain_table.dftopk=t_df_top; fake_chain_table.dftap=t_df_tap;
+    float features[18*2*32]={0};
+    tk(t_forward_features(0,features),"ordinary forward fills both mixed feature taps");
+    tk(t_forward_features(1,features),"two-lane forward matches ordinary feature rows");
+    tk(t_forward_features(2,features),"layer-major forward matches ordinary feature rows");
+    fake_chain_table=saved;
+}
+
 int main(void) {
+    t_df_policy();
+    t_df_capture();
     t_host_share();
     setenv("SNAP", "./qwen38_tiny_fp8", 1);
     setenv("OMP_NUM_THREADS", "2", 1);
@@ -218,6 +365,7 @@ int main(void) {
 
     printf(" the chain on the fake card\n");
     setenv("COLI_CUDA_CHAIN", "1", 1);
+    t_forward_captures();
     fake_chain_frames = 0; fake_chain_fail_at = 0;
     int rc = qwen38_main_unused(4, argv);
     tk(rc == 0, "engine with every layer on the chain stays within the oracle's limits");

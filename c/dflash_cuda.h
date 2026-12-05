@@ -44,6 +44,7 @@ typedef struct {
 
 typedef struct {
     int on, failed, dev;
+    int next_layer_mix;   /* capture policy belongs to the target engine */
     int D, L, H, KV, hd, I, bs, mask, gs, G, rank, topk, nt, tl[DF_MAX_T], V, causal, select;
     float eps, theta;
     ColiCudaTensor *fc, *hp, *lm;
@@ -121,9 +122,38 @@ static void df_free(DfDrafter *d) {
     memset(d, 0, sizeof *d);
 }
 
+/* A Qwen4 draft can declare its training feature. The released RadixArk
+ * checkpoint predates that field, so recognize its saved layout and taps. */
+static int df_qwen4_capture(DfDrafter *d, const jval *reduction, int causal, int layers) {
+    static const int radix_taps[] = {19, 23, 27, 31, 35};
+    if (!layers) return 1;
+    if (reduction) {
+        if (reduction->t != J_STR) return 0;
+        if (!strcmp(reduction->str, "stream_sum")) return 1;
+        if (strcmp(reduction->str, "next_layer_mix")) {
+            fprintf(stderr, "[dflash] unsupported Qwen4 target_hidden_reduction: %s\n", reduction->str);
+            return 0;
+        }
+    } else if (!(causal && layers == 40 && d->D == 2048 && d->V == 248320 &&
+                 d->L == 5 && d->bs == 8 && d->mask == 248077 &&
+                 d->rank == 256 && d->topk == 16 && d->nt == 5 &&
+                 !memcmp(d->tl, radix_taps, sizeof radix_taps))) {
+        return 1;
+    }
+    if (d->nt < 1 || d->nt > DF_MAX_T) return 0;
+    for (int i = 0; i < d->nt; ++i) {
+        if (d->tl[i] >= layers - 1) {
+            fprintf(stderr, "[dflash] next-layer mix requires a following target layer\n");
+            return 0;
+        }
+    }
+    d->next_layer_mix = 1;
+    return 1;
+}
+
 /* The drafter from dir for a target of width D and vocabulary V whose lm_head is lm on device dev;
  * mask_row(ctx, id, out) gives the target's embedding of a token. 1 up, 0 off (said why). */
-static int df_load(DfDrafter *d, const char *dir, int D, int V, int dev, ColiCudaTensor *lm,
+static int df_load(DfDrafter *d, const char *dir, int D, int V, int dev, ColiCudaTensor *lm, int qwen4_layers,
                    void (*embed)(void *ctx, int id, float *out), void *ectx) {
     memset(d, 0, sizeof *d);
     d->failed = 1;
@@ -149,6 +179,9 @@ static int df_load(DfDrafter *d, const char *dir, int D, int V, int dev, ColiCud
         d->eps = (float)eps->num; d->theta = (float)th->num; d->nt = tl->len;
         for (int i = 0; ok && i < d->nt && i < DF_MAX_T; i++) ok = tl->kids[i]->t == J_NUM && (d->tl[i] = (int)tl->kids[i]->num) >= 0;
     }
+    jval *isc = cfg ? json_get(cfg, "is_causal") : NULL;
+    int cfg_causal = (isc && isc->t == J_BOOL && isc->boolean) ? 1 : 0;
+    if (ok) ok = df_qwen4_capture(d, json_get(dc, "target_hidden_reduction"), cfg_causal, qwen4_layers);
     json_free(cfg); free(arena); free(txt);
     if (!ok) { fprintf(stderr, "[dflash] %s: not a DFlash2 drafter's config (dflash_config and its fields)\n", path); return 0; }
     if (d->D != D || d->V != V || d->L < 1 || d->L > DF_MAX_L || d->nt < 1 || d->nt > DF_MAX_T || d->bs < 2 || d->bs > DF_MAX_B ||

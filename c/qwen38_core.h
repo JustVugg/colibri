@@ -47,6 +47,7 @@ static int g_vk_dense = 1;  /* COLI_VK_DENSE=0: the trunk stays on the CPU, the 
 
 typedef struct {
     int hidden, layers, vocab, max_positions, eos_id;
+    int qwen4_moe;   /* the released family, distinct from Qwen4-Exp/Qwen3.8 */
     float eps, theta;
     int hc_count, hc_rank, hc_width;
     int q_heads, kv_heads, head_dim, rotary_dim;
@@ -1001,6 +1002,7 @@ static void q38_load_cfg(Cfg *c,const char *snap) {
     jval *tc=q38_obj(root,"text_config"); if(!tc) tc=root;
     const char *mt=jstr(tc,"model_type");
     if(!mt||strcmp(mt,"qwen4_exp_text")){fprintf(stderr,"unsupported text model_type: %s\n",mt?mt:"(missing)");exit(1);}
+    c->qwen4_moe=!strcmp(mt,"qwen4_moe_text");
     q38_require_string(tc,"hidden_act","silu");
     /* Upstream's omitted/None default resolves to hidden_act (SiLU), whereas
      * this implementation deliberately uses the released sigmoid gate. */
