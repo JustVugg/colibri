@@ -54,9 +54,13 @@ def compaction_requested(body):
     value = body.get("context_compaction")
     if value is None:
         return os.environ.get("COLI_COMPACT", "0") == "1"
-    if value not in ("auto", "off", True, False):
+    # JSON true/false are accepted too. A number is not a boolean, even though
+    # Python's 1 == True and 0 == False would let `in` match it.
+    if isinstance(value, bool):
+        return value
+    if value not in ("auto", "off"):
         raise _error(400, "`context_compaction` must be \"auto\" or \"off\".", "context_compaction")
-    return value in ("auto", True)
+    return value == "auto"
 
 
 def _message_canon(message):
