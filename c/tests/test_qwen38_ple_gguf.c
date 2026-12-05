@@ -25,6 +25,12 @@ static int load_ple(void){
     float row[2];q38_ple_row(&model,0,row);
     CHECK(row[0]==1.f&&row[1]==-2.f);
     q38_ple_row(&model,4,row);CHECK(row[0]==9.f&&row[1]==-10.f);
+    q38_ple_hot_init(&model,1024);
+    uint64_t before=model.ple_reads;
+    q38_ple_row(&model,4,row);q38_ple_row(&model,4,row);
+    CHECK(row[0]==9.f&&row[1]==-10.f&&model.ple_reads==before+1);
+    CHECK(model.ple_hot.hits==1&&model.ple_hot.bytes<=1024);
+    q38_ple_hot_free(&model);
     q38_weight_free(&layer.ple_key);q38_weight_free(&layer.ple_value);
     free(layer.ple_norm_key);free(layer.ple_norm_query);free(layer.ple_norm_conv);free(layer.ple_conv);
     return 0;
