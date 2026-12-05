@@ -3795,8 +3795,9 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
  * off the CPU, qt_take() adds their outputs back, and every expert the CPU
  * did compute is reported with qt_note() so the tier can promote it. The
  * tier copies what it needs during qt_note; the slot may be recycled by the
- * next token. Only native FP8 slots are reported: gate.data at the slab start
- * is what q38_bind_fp8_slot() produces, an expanded slot points elsewhere. */
+ * next token. Only native FP8 slots are reported, in their slab or, with
+ * COLI_MAP_EXPERTS=1, in the shard's mapping (the copy reads either); an
+ * expanded slot holds F32 rows. */
 static int g_q38_gguf_tier;   /* the tier holds a GGUF's experts as the file has them (q38_tier_start) */
 static void q38_tier_note(int layer,int eid,const Slot *ex) {
     if(g_q38_gguf_tier){
@@ -3823,7 +3824,7 @@ static void q38_tier_note(int layer,int eid,const Slot *ex) {
         qt_note(layer,eid,buf,buf+off[1],buf+off[2],NULL,NULL,NULL);
         return;
     }
-    if(!qt_ready()||!ex->fp8_slab||ex->gate.data!=ex->fp8_slab)return;
+    if(!qt_ready()||ex->gate.kind!=Q38_WEIGHT_FP8||ex->up.kind!=Q38_WEIGHT_FP8||ex->down.kind!=Q38_WEIGHT_FP8)return;
     qt_note(layer,eid,(const uint8_t*)ex->gate.data,(const uint8_t*)ex->up.data,
             (const uint8_t*)ex->down.data,ex->gate.scales,ex->up.scales,ex->down.scales);
 }
