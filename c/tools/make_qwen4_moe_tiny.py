@@ -77,11 +77,13 @@ def main():
         if layer in (0, 2):
             suffixes += ['attn_qkv_gate', 'ssm_beta_alpha']
         for suffix in suffixes:
-            assert f'blk.{layer}.{suffix}.weight' in names, suffix
+            name = f'blk.{layer}.{suffix}.weight'
+            if name not in names:
+                raise ValueError(f'converter omitted {name}')
     linked = out / 'gguf-link'
     linked.mkdir(exist_ok=True)
     (linked / 'config.json').write_bytes((out / 'config.json').read_bytes())
-    (linked / 'gguf.json').write_text(json.dumps(dict(format='colibri-gguf-v1', gguf=str(gg),
+    (linked / 'gguf.json').write_text(json.dumps(dict(format='colibri-gguf-v1', gguf='../fused.gguf',
                                                     mode='link', arch='qwen4exp', parts=1)))
     hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
               for p in (out / 'model.safetensors', out / 'config.json', gg, out / 'ref.json')}

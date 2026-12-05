@@ -38,7 +38,8 @@ def main():
             subprocess.run([str(runner), str(fixture), str(gguf), str(output)],
                            env=env, check=True, timeout=120)
             got = np.fromfile(output, dtype='float32')
-            assert got.shape == expected.shape
+            if got.shape != expected.shape:
+                raise ValueError(f"{label}: expected {expected.shape} values, got {got.shape}")
             return got
         for source in ('-', fixture / 'fused.gguf'):
             got = run(source, 'normal')
@@ -50,7 +51,13 @@ def main():
                 start = end
             np.testing.assert_allclose(got, expected, atol=1e-7, rtol=1e-6)
         # Exercise the engine's own greedy/numeric gate for both containers.
-        for snap in (fixture, fixture / 'gguf-link'):
+        # Older fixture directories contain an absolute link to their original location.
+        # Build the engine's link from the same file that the layer check opened.
+        linked = work / 'gguf-link'
+        linked.mkdir()
+        (linked / 'config.json').write_bytes((fixture / 'config.json').read_bytes())
+        (linked / 'gguf.json').write_text(json.dumps({'gguf': str(fixture / 'fused.gguf')}))
+        for snap in (fixture, linked):
             subprocess.run([str(HERE / ('qwen38' + suffix)), '4', '8', str(fixture / 'ref.json')],
                            env=dict(env, SNAP=str(snap)), check=True, timeout=120)
         # Rotate by one row inside each fused tensor. Shapes stay valid; a bounds
@@ -66,7 +73,8 @@ def main():
             data[tensor.data_offset:tensor.data_offset + len(moved)] = moved
             bad.write_bytes(data)
             got = run(bad, name)
-            assert not np.allclose(got, expected, atol=1e-7, rtol=1e-6), f'undetected row offset: {name}'
+            if np.allclose(got, expected, atol=1e-7, rtol=1e-6):
+                raise ValueError(f'undetected row offset: {name}')
             print(f'wrong-row mutation detected: {name}')
     print('Qwen4Moe: official layers/logits, greedy and four row-offset mutations passed')
 
