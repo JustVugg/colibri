@@ -27,6 +27,7 @@ Flags may also be given **after** the subcommand. Most flags map onto an engine 
 | `run "<prompt>"` | One-shot generation for the given prompt (positional, may be multi-word). |
 | `chat` | Interactive REPL chat. |
 | `serve` | Start the OpenAI-compatible HTTP server. |
+| `gateway` | Ollama's API (`/api/chat`, `/api/tags`, `/api/pull`, ...) on port `11434` in front of `coli serve`, for Open WebUI and the other Ollama clients; one engine at a time, started and swapped by model name (`--port`, `--engine-port`, `--kv-slots`, `--keep-alive`). See [openwebui.md](openwebui.md). |
 | `web` | `serve`, and the chat UI in front of it (`ui/server.py`, on the API's port + 790), opened in the browser. |
 | `ui` | The chat UI alone, against a `coli serve` that is already running (`--backend`, default `$COLIBRI_BACKEND` or `http://127.0.0.1:8000`; `--port`, default `8790`). See [ui/README.md](../ui/README.md). |
 | `tui` | The chat in the terminal (`colibri-tui`), on a running `coli serve` (`--attach URL`) or on one it starts for `--model`. See [tui.md](tui.md). |
