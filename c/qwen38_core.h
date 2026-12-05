@@ -1870,6 +1870,65 @@ static void q38_decode_scale_tensor(float *out,const unsigned char *raw,
     }
 }
 
+static int q38_scale_desc_cmp_fd(const void *left,const void *right) {
+    const Q38ScaleDesc *a=(const Q38ScaleDesc*)left;
+    const Q38ScaleDesc *b=(const Q38ScaleDesc*)right;
+    if(a->tensor->fd!=b->tensor->fd)return a->tensor->fd<b->tensor->fd?-1:1;
+    if(a->tensor->off<b->tensor->off)return -1;
+    if(a->tensor->off>b->tensor->off)return 1;
+    return 0;
+}
+/* A layer's scale sidecars where they are not the two ranges q38_scale_group_span wants: every run of them that is
+ * unbroken in its shard in one read, whatever their order. Qwen4-35B-A3B's FP8 release keeps a layer's sidecars
+ * ahead of its weights, an expert's three together (expert 0's down, gate, up, expert 1's, ...; F32): neither group is
+ * a range of its own there, but the 768 of a layer are one of 196 KiB, read once. Its layer 0 alone lies across two
+ * shards, gate/up in one and down in the other, which is two ranges: the only layer of 40 that had a bank before.
+ * A gap or another shard starts a new run (at worst a read a sidecar, once a layer). Without this such a layer had no bank, and the callers that need one gave
+ * their feature up: the CUDA tier ("layer 1 experts are not native FP8; staying on the CPU", and the chain with it),
+ * the parallel reads and the batched loads; an RTX 3070 held 472 MiB and decode ran at 9 tok/s (#3254).
+ * The bank's contents are the same as the two-range path's: q38_decode_scale_tensor of each tensor's own bytes. */
+static int q38_scale_bank_runs(Model *m,int layer,Q38ExpertScaleCache *cache,Q38ScaleDesc *gate_up,int ngu,
+                               Q38ScaleDesc *down,int ndown,int64_t scale_count) {
+    Cfg *c=&m->c; const int n=ngu+ndown;
+    if(n<1||ngu!=2*c->experts||ndown!=c->experts)return 0;
+    Q38ScaleDesc *all=(Q38ScaleDesc*)malloc((size_t)n*sizeof(*all));
+    float *values=(float*)malloc((size_t)c->experts*3*(size_t)scale_count*sizeof(float));
+    if(!all||!values){fprintf(stderr,"OOM resident expert scales\n");exit(1);}
+    memcpy(all,gate_up,(size_t)ngu*sizeof(*all)); memcpy(all+ngu,down,(size_t)ndown*sizeof(*all));
+    qsort(all,(size_t)n,sizeof(*all),q38_scale_desc_cmp_fd);
+    for(int i=0;i<n;i++){
+        st_tensor *t=all[i].tensor;
+        if(t->nbytes<=0||t->off<0||t->off>INT64_MAX-t->nbytes){free(all);free(values);return 0;}
+        if(i&&all[i-1].tensor->fd==t->fd&&all[i-1].tensor->off+all[i-1].tensor->nbytes>t->off){free(all);free(values);return 0;}   /* overlap */
+    }
+    unsigned char *raw=NULL; int64_t raw_cap=0; int runs=0;
+    double started=now_s();
+    for(int i=0;i<n;){
+        int j=i; int64_t end=all[i].tensor->off+all[i].tensor->nbytes;
+        while(j+1<n&&all[j+1].tensor->fd==all[i].tensor->fd&&all[j+1].tensor->off==end){ end+=all[j+1].tensor->nbytes; j++; }
+        const int64_t begin=all[i].tensor->off,len=end-begin;
+        if((uint64_t)len>SIZE_MAX){free(raw);free(all);free(values);return 0;}
+        if(len>raw_cap){
+            unsigned char *nr=(unsigned char*)realloc(raw,(size_t)len);
+            if(!nr){fprintf(stderr,"OOM resident expert scales\n");exit(1);}
+            raw=nr; raw_cap=len;
+        }
+        st_read_range_raw_cap(&m->S,all[i].tensor->fd,begin,len,raw,len,1,"pread Qwen3.8 expert scales");
+        for(int k=i;k<=j;k++){
+            float *dst=values+((int64_t)all[k].expert*3+all[k].projection)*scale_count;
+            q38_decode_scale_tensor(dst,raw+(all[k].tensor->off-begin),all[k].tensor);
+        }
+        runs++; i=j+1;
+    }
+    q38_tm_add(m,Q38_TM_EXPERT_READ,started); m->expert_scale_reads+=(uint64_t)runs;
+    { static int said; if(!said++) fprintf(stderr,"[qwen38] expert scales: layer %d's %d sidecars are not two ranges of a shard; read as %d unbroken run%s "
+                                                  "(the bank is the same)\n",layer,n,runs,runs==1?"":"s"); }
+    free(raw);free(all);free(gate_up);free(down);
+    cache->values=values;cache->scale_count=scale_count;cache->ready=1;
+    m->expert_scale_bytes+=(uint64_t)c->experts*3*(uint64_t)scale_count*sizeof(float);
+    return 1;
+}
+
 /* The official checkpoint stores every layer's gate/up scale sidecars as one
  * compact range and every down sidecar as another.  Normalize both ranges to
  * an expert-indexed F32 bank once, scattering by the numeric expert id rather
@@ -1916,8 +1975,10 @@ static int q38_prepare_expert_scale_bank(Model *m,int layer) {
     int gu_fd,down_fd;int64_t gu_begin,down_begin,gu_bytes,down_bytes;
     if(q38_scale_group_span(gate_up,ngu,&gu_fd,&gu_begin,&gu_bytes)||
        q38_scale_group_span(down,ndown,&down_fd,&down_begin,&down_bytes)||
-       (uint64_t)gu_bytes>SIZE_MAX||(uint64_t)down_bytes>SIZE_MAX)
+       (uint64_t)gu_bytes>SIZE_MAX||(uint64_t)down_bytes>SIZE_MAX){
+        if(q38_scale_bank_runs(m,layer,cache,gate_up,ngu,down,ndown,scale_count))return 1;
         goto incompatible;
+    }
     float *values=(float*)malloc((size_t)c->experts*3*(size_t)scale_count*sizeof(float));
     unsigned char *gu_raw=(unsigned char*)malloc((size_t)gu_bytes);
     unsigned char *down_raw=(unsigned char*)malloc((size_t)down_bytes);

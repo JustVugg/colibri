@@ -576,7 +576,7 @@ TEST_EXCLUDE = test_uring test_deepseek_v4 test_v4_ownership test_v4_serve_frami
 	test_segment_adapters_registration test_segment_adapters_real test_olmoe_segment_real \
 	test_edge_adapters_registration test_edge_adapters_real \
 	test_xdna_execution test_xdna_failure \
-	test_gsgemv_sse41 test_qgemv_sse41 test_olmoe_dot_i8_16_sse41 test_st_f16_bf16_simd_sse41 test_qwen38_tier_engine test_qwen38_dn_gpu test_qwen38_cuda_chain \
+	test_gsgemv_sse41 test_qgemv_sse41 test_olmoe_dot_i8_16_sse41 test_st_f16_bf16_simd_sse41 test_qwen38_tier_engine test_qwen38_fp8_scale_layout test_qwen38_dn_gpu test_qwen38_cuda_chain \
 	test_e8x4g64_loader test_qwenimage_vae test_qwenimage_vision test_vk_tier \
 	test_i4_grouped_sse41 test_i4_grouped_sse41_o1 test_i4_grouped_sse41_no_contract test_idot_ssse3 test_int_kernel_exact_ssse3 \
 	test_ggml_quants test_gguf_c test_gq_dot
@@ -1919,6 +1919,25 @@ qwen38-tiny-fp8-check: qwen38-tiny-fp8-generate qwen38$(EXE)
 
 qwen38-tier-engine-check: qwen38-tiny-fp8-generate tests/test_qwen38_tier_engine$(EXE)
 	./tests/test_qwen38_tier_engine$(EXE)
+
+# The same fixture with a layer's scale sidecars where Qwen4-35B-A3B's FP8 release has them (#3254), and in the
+# other places a checkpoint may keep them (gaps between them, two shards, F32, a broken header): the scale bank
+# of each against the release's layout. The oracle runs on the first too, native and expanded -- it passes with
+# or without q38_scale_bank_runs, since the CPU's per-matrix loader needs no bank: only the test binary below
+# catches a layer left without one.
+QWEN38_FP8_LAYOUT = $(PYTHON) tools/safetensors_interleave_scales.py
+.PHONY: qwen38-fp8-scale-layout-check
+qwen38-fp8-scale-layout-check: qwen38-tiny-fp8-generate qwen38$(EXE) tests/test_qwen38_fp8_scale_layout$(EXE)
+	$(QWEN38_FP8_LAYOUT) ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved
+	$(QWEN38_FP8_LAYOUT) --layout apart ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved_apart
+	$(QWEN38_FP8_LAYOUT) --shards 2 ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved_shards
+	$(QWEN38_FP8_LAYOUT) --f32 ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved_f32
+	$(QWEN38_FP8_LAYOUT) --overlap ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved_overlap
+	@for native in 1 0; do for cap in 1 2; do \
+		Q38_NATIVE_FP8=$$native OMP_NUM_THREADS=2 SNAP=./qwen38_tiny_fp8_interleaved ./qwen38$(EXE) $$cap 8 ./qwen38_tiny_fp8_interleaved/ref.json || exit $$?; \
+	done; \
+	done
+	./tests/test_qwen38_fp8_scale_layout$(EXE)
 
 qwen38-dn-gpu-check: qwen38-tiny-fp8-generate tests/test_qwen38_dn_gpu$(EXE)
 	./tests/test_qwen38_dn_gpu$(EXE)
@@ -3697,6 +3716,11 @@ tests/test_qwen36_expert_convert$(EXE): tests/test_qwen36_expert_convert.c
 # from the FP8 fixture, reduced CPU list, qt_note on recycled slots, oracle
 # tokens unchanged. Needs the fixture (qwen38-tiny-fp8-generate).
 tests/test_qwen38_tier_engine$(EXE): tests/test_qwen38_tier_engine.c qwen38.c qwen36_tier.c $(VK_OBJ)
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
+
+# The FP8 scale bank from the release's layout and from the others (fake backend): runs from
+# qwen38-fp8-scale-layout-check, which writes their fixtures.
+tests/test_qwen38_fp8_scale_layout$(EXE): tests/test_qwen38_fp8_scale_layout.c qwen38.c qwen36_tier.c $(VK_OBJ)
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
 
 # Q38_DN_GPU=1 on the tiny FP8 fixture (fake backend, oracle): runs from qwen38-dn-gpu-check.
