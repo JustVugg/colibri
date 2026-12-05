@@ -4,7 +4,9 @@ for end-to-end oracle and protocol verification:
   1. f32/            -- exact F32 safetensors (for exact math verification, max_abs_err < 1e-4)
   2. int4g64/        -- Colibri native int4g64 safetensors (via convert_hy4_flash_int4.py)
   3. gguf_std/       -- Standard GGUF (Q4_K experts, Q8_0 dense, F16 embd/engram, F32 norms/iHC)
-  4. gguf_angelslim/ -- AngelSlim GGUF (IQ2_XXS + NVFP4 + Q4_K experts, BF16 dense/embd/engram)
+  4. gguf_angelslim/ -- AngelSlim GGUF (IQ2_XXS + NVFP4 + Q4_K experts, BF16 dense/embd), split in two
+     parts like AngelSlim's files: part 2 holds only the Engram table as mainline ggml type 43
+     (F8_E4M3, one byte per value), which colibri's own type 43 (MXFP8) cannot hold
 
 Also runs a pure-Python NumPy mathematical oracle matching hy-v4-flash.cpp and writes
 oracle_ref.json with exact F32 logits for the test prompt.
@@ -34,6 +36,7 @@ GGML_Q4_K = 12
 GGML_IQ2_XXS = 16
 GGML_BF16 = 30
 GGML_NVFP4 = 40
+GGML_F8_E4M3_MAINLINE = 43   # mainline llama.cpp's id; colibri's 43 is MXFP8 (gguf.h tells them apart by size)
 
 # GGUF metadata value types
 GT_UINT32 = 4
@@ -153,6 +156,25 @@ def quant_nvfp4(w: np.ndarray) -> bytes:
             for j in range(8):
                 out[off + 4 + 8 * sb + j] = int(codes[j]) | (int(codes[8 + j]) << 4)
     return bytes(out)
+
+
+def _e4m3_table() -> np.ndarray:
+    """The 256 E4M3 values as ggml_quants.h's gq_e4m3 decodes them (NaN at 0x7F/0xFF)."""
+    v = np.empty(256, dtype=np.float32)
+    for b in range(256):
+        e, m = (b >> 3) & 15, b & 7
+        x = m / 8.0 * 2.0 ** -6 if e == 0 else (1 + m / 8.0) * 2.0 ** (e - 7)
+        v[b] = np.nan if (b & 127) == 127 else (-x if b & 128 else x)
+    return v
+
+
+def quant_f8_e4m3(w: np.ndarray) -> bytes:
+    """Round to the nearest E4M3 value, one byte per value (no block scale)."""
+    tab = _e4m3_table()
+    codes = np.flatnonzero(~np.isnan(tab))
+    flat = w.astype(np.float32).ravel()
+    best = codes[np.argmin(np.abs(flat[:, None] - tab[codes][None, :]), axis=1)]
+    return best.astype(np.uint8).tobytes()
 
 
 def _load_iq2xxs_tables():
@@ -855,6 +877,8 @@ def make_all(outdir: Path, seed: int = 2026):
                 return GGML_NVFP4, quant_nvfp4(arr)
             if gtype == GGML_IQ2_XXS:
                 return GGML_IQ2_XXS, quant_iq2_xxs(arr)
+            if gtype == GGML_F8_E4M3_MAINLINE:
+                return GGML_F8_E4M3_MAINLINE, quant_f8_e4m3(arr)
             raise ValueError(gtype)
 
         dense_t = GGML_Q8_0 if mode == "std" else GGML_BF16
@@ -871,7 +895,8 @@ def make_all(outdir: Path, seed: int = 2026):
         add("output_hc_fn.weight", weights["model.hc_head_fn"], GGML_F32)
         add("output_hc_base.weight", weights["model.hc_head_base"], GGML_F32)
         add("output_hc_scale.weight", weights["model.hc_head_scale"], GGML_F32)
-        add("per_layer_token_embd.weight", weights["engram.embed.weight"], emb_t)
+        if mode == "std":
+            add("per_layer_token_embd.weight", weights["engram.embed.weight"], emb_t)
 
         for l in range(L):
             lp = f"model.layers.{l}."
@@ -944,7 +969,16 @@ def make_all(outdir: Path, seed: int = 2026):
                     add(bp + "ffn_up_exps.weight", u_stack, gu_t)
                     add(bp + "ffn_down_exps.weight", d_stack, GGML_Q4_K)
 
-        write_gguf(gguf_path, kvs, gt)
+        if mode == "std":
+            write_gguf(gguf_path, kvs, gt)
+        else:
+            # AngelSlim's layout: part 2 is the Engram table alone, ending the file with no padding
+            # (numel is a multiple of 32), stored as mainline type 43 at one byte per value
+            t, b = enc(weights["engram.embed.weight"], GGML_F8_E4M3_MAINLINE)
+            write_gguf(gguf_path.with_name(gguf_path.stem + "-00001-of-00002.gguf"), kvs, gt)
+            write_gguf(gguf_path.with_name(gguf_path.stem + "-00002-of-00002.gguf"), [],
+                       [("per_layer_token_embd.weight", weights["engram.embed.weight"].shape, t, b)])
+            gguf_path = gguf_path.with_name(gguf_path.stem + "-00001-of-00002.gguf")
         subprocess.run(
             [sys.executable, str(TOOLS_DIR / "gguf_import.py"), str(gguf_path), str(import_dir), "--mode", "link"],
             check=True,

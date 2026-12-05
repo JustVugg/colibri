@@ -336,6 +336,8 @@ class GGUFReader:
                     "%s: tensor %r has %d dims (max 8)" % (self.path, name, n_dims))
             dims = [self._read_u64("tensor dim") for _ in range(n_dims)]
             ggml_type = self._read_u32("tensor type")
+            if ggml_type == GGML_TYPE_F8_E4M3:   # the reader's own id for mainline's 43, never a file's
+                raise GGUFError("%s: tensor %r: unsupported ggml type %d" % (self.path, name, ggml_type))
             offset = self._read_u64("tensor offset")
             if name in self._tensor_index:
                 raise GGUFError(
@@ -351,7 +353,7 @@ class GGUFReader:
             self.tensors.append(tensor)
             self._tensor_index[name] = tensor
         self._data_base = _aligned(self.f.tell(), self.alignment)
-        for tensor in self.tensors:
+        for k, tensor in enumerate(self.tensors):
             if tensor["offset"] % self.alignment != 0:
                 raise GGUFError(
                     "%s: tensor %r offset %d is not aligned to %d"
@@ -363,11 +365,19 @@ class GGUFReader:
                     "%s: tensor %r: %s" % (self.path, tensor["name"], exc)) from exc
             absolute = self._data_base + tensor["offset"]
             # type 43 is MXFP8 here but plain F8_E4M3 in mainline llama.cpp (AngelSlim's Hy4 Engram
-            # table): one that only fits at a byte a value is E4M3, as gguf.h reads it
-            if (tensor["ggml_type"] == GGML_TYPE_MXFP8 and not self.header_only
-                    and absolute + nbytes > self.file_size and absolute + numel <= self.file_size):
-                tensor["ggml_type"], tensor["type_name"] = GGML_TYPE_F8_E4M3, "F8_E4M3"
-                nbytes = numel
+            # table): one whose bytes up to the next tensor (or EOF) hold it at a byte a value plus
+            # less than one alignment of padding is E4M3, the rule gguf.h applies
+            if tensor["ggml_type"] == GGML_TYPE_MXFP8:
+                nxt = self.tensors[k + 1]["offset"] if k + 1 < len(self.tensors) else None
+                if nxt is not None and nxt > tensor["offset"]:
+                    lim = nxt - tensor["offset"]
+                elif not self.header_only:
+                    lim = self.file_size - absolute
+                else:
+                    lim = None
+                if lim is not None and nbytes > lim and numel <= lim < numel + self.alignment:
+                    tensor["ggml_type"], tensor["type_name"] = GGML_TYPE_F8_E4M3, "F8_E4M3"
+                    nbytes = numel
             if absolute + nbytes > self.file_size and not self.header_only:
                 raise GGUFError(
                     "%s: tensor %r range [%d, %d) exceeds file size %d"
