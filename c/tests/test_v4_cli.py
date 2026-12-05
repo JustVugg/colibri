@@ -221,10 +221,11 @@ class V4CliTest(unittest.TestCase):
         finally:
             directory.cleanup()
 
-    def backend_env(self, arch, environ=None, **flags):
-        """env_for_engine on a CUDA build, with the flags that pick the backend."""
+    def backend_env(self, arch, environ=None, hybrid_cpu=False, profile=None, **flags):
+        """env_for_engine on a CUDA build, with the flags that pick the backend.
+        hybrid_cpu: 6 performance cores of 14; profile: a saved measured profile."""
         values = dict(model="/models/m", ngen=8, temp=0.0, ram=0, ctx=0, gpu=None,
-                      vram=0, auto_tier=False, no_tune_profile=True,
+                      vram=0, auto_tier=False, no_tune_profile=profile is None,
                       policy="quality", kv_slots=1)
         values.update(flags)
         args = argparse.Namespace(**values)
@@ -240,7 +241,13 @@ class V4CliTest(unittest.TestCase):
              mock.patch.object(self.cli, "vulkan_binary", return_value=False), \
              mock.patch.object(self.cli, "engine_for", return_value="/engines/x"), \
              mock.patch("resource_plan.environment_for_plan", side_effect=plan_env), \
-             mock.patch("resource_plan.performance_core_count", return_value=0):
+             mock.patch("resource_plan.performance_core_count",
+                        return_value=6 if hybrid_cpu else 0), \
+             mock.patch("resource_plan.physical_cpu_count", return_value=14), \
+             mock.patch("resource_plan.cgroup_cpu_quota", return_value=None), \
+             mock.patch("resource_plan.allowed_cpu_count", return_value=14), \
+             mock.patch("resource_plan.team_cpu_count", return_value=6), \
+             mock.patch("autotune.load_profile", return_value=profile):
             return self.cli.env_for_engine(args, arch, plan={"sentinel": True})
 
     def test_v4_cuda_recipe_follows_the_backend_the_flags_choose(self):
@@ -276,6 +283,57 @@ class V4CliTest(unittest.TestCase):
                 env = self.backend_env(arch, {"COLI_CUDA": "1"}, gpu="none")
                 self.assertNotIn("COLI_VK_HYBRID_SPLIT", env)
                 self.assertNotIn("COLI_VK_TIER_PROMOTE_PARTIAL", env)
+
+    def test_cuda_recipes_respect_the_tier_opt_outs(self):
+        """The engines read COLI_VK_TIER, COLI_VK_TIER_HOST, COLI_VK_TIER_EXCLUSIVE and
+        COLI_VK_HYBRID as off when they start with 0 (#3238 review)."""
+        recipe = ("COLI_V4_EXPERT_SLOTS", "COLI_VK_TIER_PROMOTE_PARTIAL", "COLI_VK_HYBRID_SPLIT")
+        for value in ("0", "0off"):
+            env = self.backend_env("deepseek_v4", {"COLI_VK_TIER": value}, gpu="auto")
+            for name in recipe:
+                self.assertNotIn(name, env)
+            env = self.backend_env("glm53", {"COLI_VK_TIER": value})
+            self.assertNotIn("COLI_VK_TIER_PROMOTE_PARTIAL", env)
+        env = self.backend_env("deepseek_v4", {"COLI_VK_TIER": "0",
+                                               "COLI_V4_EXPERT_SLOTS": "32"}, gpu="auto")
+        self.assertEqual(env["COLI_V4_EXPERT_SLOTS"], "32")
+        for name in ("COLI_VK_TIER_HOST", "COLI_VK_TIER_EXCLUSIVE"):
+            # no host pool to leave the RAM to: V4 keeps its cache
+            env = self.backend_env("deepseek_v4", {name: "0"}, gpu="auto")
+            self.assertNotIn("COLI_V4_EXPERT_SLOTS", env)
+            self.assertEqual(env["COLI_VK_TIER_PROMOTE_PARTIAL"], "4")
+
+    def test_hybrid_team_needs_the_host_pool_and_hybrid_lane(self):
+        env = self.backend_env("deepseek_v41", gpu="auto", hybrid_cpu=True)
+        self.assertEqual(env["OMP_NUM_THREADS"], "14")
+        self.assertEqual(env["COLI_VK_HYBRID_SCHED"], "dynamic")
+        self.assertNotIn("COLI_OMP_TEAM_AUTO", env)
+        for name in ("COLI_VK_TIER_HOST", "COLI_VK_TIER_EXCLUSIVE", "COLI_VK_HYBRID"):
+            with self.subTest(opt_out=name):
+                env = self.backend_env("deepseek_v41", {name: "0"}, gpu="auto",
+                                       hybrid_cpu=True)
+                self.assertEqual(env["OMP_NUM_THREADS"], "6")
+                self.assertEqual(env["COLI_OMP_TEAM_AUTO"], "1")
+                self.assertNotIn("COLI_VK_HYBRID_SCHED", env)
+                self.assertEqual(env["COLI_VK_HYBRID_SPLIT"], "512")
+        env = self.backend_env("deepseek_v41", {"OMP_NUM_THREADS": "8"}, gpu="auto",
+                               hybrid_cpu=True)
+        self.assertEqual(env["OMP_NUM_THREADS"], "8")
+        self.assertNotIn("COLI_VK_HYBRID_SCHED", env)
+
+    def test_measured_team_keeps_the_hybrid_schedule(self):
+        """#3238 review: a measured profile that picks the team comes after the
+        recipes, so it keeps its team and the schedule stays the default."""
+        measured = {"gain": 0.1, "winner": {"env": {"OMP_NUM_THREADS": "10"}}}
+        env = self.backend_env("deepseek_v41", auto_tier=True, hybrid_cpu=True,
+                               profile=measured)
+        self.assertEqual(env["COLI_CUDA"], "1")
+        self.assertEqual(env["OMP_NUM_THREADS"], "10")
+        self.assertEqual(env["COLI_VK_HYBRID_SCHED"], "dynamic")
+        self.assertNotIn("COLI_OMP_TEAM_AUTO", env)
+        env = self.backend_env("deepseek_v41", {"OMP_NUM_THREADS": "8"}, auto_tier=True,
+                               hybrid_cpu=True, profile=measured)
+        self.assertEqual(env["OMP_NUM_THREADS"], "8")
 
     def test_measured_cap_is_private_and_never_overrides_cli_cap(self):
         measured = {"winner": {"env": {"OMP_NUM_THREADS": "4"}, "cap": 12}}
