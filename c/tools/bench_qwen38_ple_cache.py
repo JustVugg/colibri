@@ -45,10 +45,12 @@ def main():
                                text=True, capture_output=True, check=True, timeout=120)
             record = json.loads(p.stdout)
             record.update(wall_start=wall, wall_elapsed=time.time()-wall, monotonic_elapsed=time.monotonic()-mono)
-            assert abs(record['wall_elapsed'] - record['monotonic_elapsed']) < .1
+            if abs(record['wall_elapsed'] - record['monotonic_elapsed']) >= .1:
+                raise RuntimeError('wall and monotonic clocks disagree')
             (a.out / f'{arm}-{i}.log').write_text(p.stderr)
             raw[arm].append(record)
-    assert len({r['hash'] for runs in raw.values() for r in runs}) == 1, 'logit/token bits changed'
+    if len({r['hash'] for runs in raw.values() for r in runs}) != 1:
+        raise ValueError('logit/token bits changed')
     manifest = dict(version=1, hypothesis='A model-owned PLE row cache avoids repeated row reads across requests.',
         commit=commit, model='generated tiny '+json.loads((fixture/'config.json').read_text())['model_type'],
         command=shlex.join([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]),

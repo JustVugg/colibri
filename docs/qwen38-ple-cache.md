@@ -14,7 +14,8 @@ so this cache uses one tag per resident row and the existing PLE read API.
 The allocation includes row payloads and tags, stops at the table size, and
 falls back to uncached reads if allocation fails. `2048` is a 2 GiB setting to
 measure with a real model, not a default. FP32 cached rows may cost more memory
-than the source's quantized rows. Choose a budget alongside the expert cache.
+than the source's quantized rows. With a Segment memory limit, the expert cache takes its reserved slots and
+scales first. The PLE cache can use the remaining bytes.
 
 With `COLI_TIMERS=1`, the PLE I/O line includes cache hits, queries, allocation
 size, and payload bytes read through the table reader. Queries count rows after

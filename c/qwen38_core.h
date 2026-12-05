@@ -1588,18 +1588,18 @@ static void q38_ple_hot_free(Model *m) {
     free(m->ple_hot.tags);free(m->ple_hot.data);
     memset(&m->ple_hot,0,sizeof m->ple_hot);
 }
-static void q38_ple_hot_configure(Model *m) {
+static void q38_ple_hot_configure(Model *m, uint64_t available) {
     const char *e=getenv("Q38_PLE_CACHE_MB");
     if(!e||!*e)return;
     char *end;errno=0;unsigned long long mb=strtoull(e,&end,10);
     Q38_NEED(*e!='-'&&!errno&&end!=e&&!*end&&mb<=SIZE_MAX/(1024u*1024u),
              "Q38_PLE_CACHE_MB must be a nonnegative integer MiB budget");
-    q38_ple_hot_init(m,(size_t)mb*1024u*1024u);
+    size_t requested = (size_t)mb * 1024u * 1024u;
+    q38_ple_hot_init(m, requested > available ? (size_t)available : requested);
 }
 
 static void q38_alloc_state(Model *m) {
     Cfg *c=&m->c;
-    q38_ple_hot_configure(m);
     m->DN_rec=(float**)calloc((size_t)c->layers,sizeof(float*));
     m->dn_dev_fresh=(uint8_t*)calloc((size_t)c->layers,1); m->dn_host_stale=(uint8_t*)calloc((size_t)c->layers,1); m->dn_dev=0;
     m->DN_conv=(float**)calloc((size_t)c->layers,sizeof(float*));
@@ -1838,6 +1838,7 @@ static void model_init_range(Model *m,const char *snap,int cap,int bits,
 
 static void model_init(Model *m,const char *snap,int cap,int bits) {
     model_init_range(m,snap,cap,bits,0,0,1,1);
+    q38_ple_hot_configure(m, SIZE_MAX);
 }
 
 static void q38_gr_read(Model *m,const GatedResidual *g,const float *hyper,
@@ -3243,9 +3244,21 @@ static void q38_ple_hash_rows(Model *m,const int *ids,int S,int64_t *rows) {
 /* The rows of positions from..S-1 of ids asked of the OS ahead (gguf_advise): a speculative
  * step knows a verify's tokens one by one, each a draft frame before the verify reads their
  * rows at its start (q38_ple_prefetch), which then find them read. A GGUF's table only. */
+static void q38_ple_advise_row(Model *m, int64_t row, int64_t row_bytes) {
+    const gguf_tensor *table = m->ple_gg;
+    if (row < 0 || row >= table->ne[1]) return;
+    if (m->ple_hot.slots) {
+        size_t slot = (uint64_t)row % m->ple_hot.slots;
+        pthread_mutex_lock(&m->ple_hot.lock);
+        int resident = m->ple_hot.tags[slot] == row;
+        pthread_mutex_unlock(&m->ple_hot.lock);
+        if (resident) return;
+    }
+    gguf_advise(q38_gg_ctx_of(table), table, row * row_bytes, row_bytes);
+}
 static void q38_ple_advise(Model *m,const int *ids,int S,int from) {
     Cfg *c=&m->c;
-    if(!m->ple_gg||c->ple_layer<0||S<1||from>=S||c->ngram_heads<1||c->ngram_head_dim<1||m->mux_rows) return;
+    if(!GGUF_CAN_ADVISE||!m->ple_gg||c->ple_layer<0||S<1||from>=S||c->ngram_heads<1||c->ngram_head_dim<1||m->mux_rows) return;
     static int on=-1;
     if(on<0) on=q38_env_bool("Q38_PLE_ADVISE",1);
     if(!on) return;
@@ -3254,7 +3267,7 @@ static void q38_ple_advise(Model *m,const int *ids,int S,int from) {
     q38_ple_hash_rows(m,ids,S,rows);
     const gguf_tensor *t=m->ple_gg; const int64_t rb=gq_row_bytes(t->type,c->ngram_head_dim);
     for(int64_t i=(int64_t)from*c->ngram_heads;i<(int64_t)S*c->ngram_heads;i++)
-        if(rows[i]>=0&&rows[i]<t->ne[1]) gguf_advise(q38_gg_ctx_of(t),t,rows[i]*rb,rb);
+        q38_ple_advise_row(m, rows[i], rb);
 }
 static void q38_ple_prefetch(Model *m,const int *ids,int S) {
     Cfg *c=&m->c;
@@ -3276,11 +3289,11 @@ static void q38_ple_prefetch(Model *m,const int *ids,int S) {
      * table is 28.8 GB for Qwen3.8-Flash-Next; a 470-token prompt's 6,941 rows of 90 bytes took
      * 95 ms on six threads of an i5-13500 from its NVMe, asked first 6-16 ms). A decode step's or
      * a verify's rows were asked as their tokens came (q38_ple_advise). */
-    if(m->ple_gg&&S>Q38_SPEC_ROWS&&q38_env_bool("Q38_PLE_ADVISE",1)){
+    if(GGUF_CAN_ADVISE&&m->ple_gg&&S>Q38_SPEC_ROWS&&q38_env_bool("Q38_PLE_ADVISE",1)){
         const gguf_tensor *t=m->ple_gg; const int64_t rb=gq_row_bytes(t->type,c->ngram_head_dim);
         #pragma omp parallel for schedule(static)
         for(int64_t i=0;i<total;i++)
-            if(rows[i]>=0&&rows[i]<t->ne[1]) gguf_advise(q38_gg_ctx_of(t),t,rows[i]*rb,rb);
+            q38_ple_advise_row(m, rows[i], rb);
     }
     if(!q38_env_bool("Q38_PLE_COALESCE",1)||!q38_ple_coalesced(m,rows,total,buffer)){
         #pragma omp parallel for schedule(static)

@@ -4752,6 +4752,8 @@ static int qwen38_segment_engine_open(
         return coli_segment_adapter_error(error,error_size,
             "Qwen3.8 Segment checkpoint has an unsupported expert layout");
     }
+    /* Keep the expert capacity promised by the Segment budget. PLE can use
+     * the remainder after reserving those slots and their fixed scales. */
     if(q38_segment_cache_capacity(bytes_per_capacity,fixed_scale_bytes,
                                   e->model.c.experts,
                                   options->memory_limit_bytes,&cap)){
@@ -4764,6 +4766,12 @@ static int qwen38_segment_engine_open(
         return coli_segment_adapter_error(error,error_size,
             "out of memory sizing Qwen3.8 Segment expert cache");
     }
+    uint64_t ple_available = SIZE_MAX;
+    if (options->memory_limit_bytes) {
+        ple_available = options->memory_limit_bytes - fixed_scale_bytes
+                      - (uint64_t)cap * bytes_per_capacity;
+    }
+    q38_ple_hot_configure(&e->model, ple_available);
     e->model.max_t=(int)e->context_tokens; e->model.kv_cap=(int)e->context_tokens;
     memset(capabilities,0,sizeof(*capabilities)); capabilities->struct_size=sizeof(*capabilities);
     capabilities->abi_version=COLI_SEGMENT_ABI_VERSION;
