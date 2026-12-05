@@ -508,7 +508,10 @@ static size_t q38cc_reserve_bytes(Model *m) { const Q38CCPlan p = q38cc_plan_now
  * costly first, as measured on Qwen4-35B-A3B UD-Q4_K_M and an RTX 3070 (a 12728-token prompt, decode of 600 tokens):
  *   a chunk's rows, halved down to 256 (0.65 MiB of the card a row; the prompt 9.2 -> 13.2 s from 1024 to 256);
  *   then a layer-major segment, halved down to a chunk's rows (its streams: 32 KiB a row);
- *   then the MTP head off the card and its drafts with it (0.4 GiB; decode 7-12 % slower).
+ *   then the MTP head off the card (0.4 GiB). Unset, Q38_MTP then leaves the drafts off (qwen38.c: the head's experts
+ *     did not reach the card), which is decode as with Q38_MTP=0: 42.2 / 39.0 / 40.0 tok/s against 44.9 / 42.2 / 45.2
+ *     with the drafts there, 7-12 % (measured with Q38_MTP=0 at 512 rows; no card and context here came to this step).
+ *     The head off, the rows and the segment start again from `base`: the largest that fit without it, not 256 of each.
  * The prompt staging (512 MiB) is not a step: at 256 MiB the same prompt took 83.7 s against 15.6. `keep` are the
  * Q38CC_KEEP_* the user set, which no step touches. The bytes of the plan in *out, its step in *step; 0: none fits. */
 enum { Q38CC_KEEP_ROWS = 1, Q38CC_KEEP_LM = 2, Q38CC_KEEP_HEAD = 4 };
@@ -529,8 +532,9 @@ static size_t q38cc_plan_fit(Model *m, const Q38CCPlan *base, int keep, size_t r
     return 0;
 }
 /* the placer's question (qt_trunk_offer_fit) where the room the trunk leaves is short of the reserve: the plan that
- * fits it, kept for the run, and the line that says what was given up and how to fix that plan from the environment */
-static Model *g_q38cc_fit_model;
+ * fits it, kept for the run, and the line that says what was given up and how to fix that plan from the environment.
+ * room 0 is the placer taking the question back (the fitted size was not placed): what was lowered is the default again.
+ * g_q38cc_fit_model: qwen38_core.h, beside the offer. */
 static size_t q38cc_reserve_fit(size_t room) {
     Model *m = g_q38cc_fit_model;
     if (!m) return 0;
@@ -546,10 +550,15 @@ static size_t q38cc_reserve_fit(size_t room) {
     if (!(keep & Q38CC_KEEP_ROWS) && p.rows != base.rows) g_q38cc_rows_fit = p.rows;
     if (!(keep & Q38CC_KEEP_LM) && p.lm != base.lm) g_q38cc_lm_fit = p.lm;
     g_q38cc_mtp_fit_off = base.head && !p.head;
-    fprintf(stderr, "[chain] qwen38: %.2f GiB asked, %.2f GiB left by the trunk: %d rows a prompt chunk (%d), %d a layer-major segment (%d)%s, "
-                    "%.2f GiB -- the same from the environment: COLI_CUDA_CHAIN_ROWS=%d COLI_CUDA_CHAIN_LAYERWISE_ROWS=%d%s\n",
-            asked / 1073741824.0, room / 1073741824.0, p.rows, base.rows, p.lm, base.lm, base.head && !p.head ? ", the MTP head off the card" : "",
-            rb / 1073741824.0, p.rows, p.lm, base.head && !p.head ? " Q38_MTP_CHAIN=0" : "");
+    char seg[64] = "", segenv[64] = "";   /* COLI_CUDA_CHAIN_LAYERWISE=0: no segment, in the reserve or in the line */
+    if (q38cc_layer_major()) {
+        snprintf(seg, sizeof seg, ", %d a layer-major segment (%d)", p.lm, base.lm);
+        snprintf(segenv, sizeof segenv, " COLI_CUDA_CHAIN_LAYERWISE_ROWS=%d", p.lm);
+    }
+    fprintf(stderr, "[chain] qwen38: %.2f GiB asked, %.2f GiB left by the trunk: %d rows a prompt chunk (%d)%s%s, "
+                    "%.2f GiB -- the same from the environment: COLI_CUDA_CHAIN_ROWS=%d%s%s\n",
+            asked / 1073741824.0, room / 1073741824.0, p.rows, base.rows, seg, base.head && !p.head ? ", the MTP head off the card" : "",
+            rb / 1073741824.0, p.rows, segenv, base.head && !p.head ? " Q38_MTP_CHAIN=0" : "");
     return rb;
 }
 static void q38cc_free_own(Q38CChain *ch, Model *m) {

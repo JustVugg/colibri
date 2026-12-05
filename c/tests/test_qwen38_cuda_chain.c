@@ -208,11 +208,13 @@ static void plan_table(void) {
     const size_t GiB = (size_t)1 << 30;
     const Q38CCPlan dflt = {2048, 8192, 1, 1, 32768, 1, (size_t)512 << 20};
 
-    /* the formula against the card: 4.10 GiB at the defaults and 32768 positions, 0.65 MiB a row (the model's own
-     * matrices are not in this model, a few MiB there) */
+    /* the formula against the card: 4.10 GiB at the defaults and 32768 positions with 5 copies of a verify's state
+     * (Q38_SPEC_SNAPS; 62 MiB a copy more on a build with more rows a verify), 0.65 MiB a row (the model's own matrices
+     * are not in this model, a few MiB there) */
     { Q38CCPlan a = dflt, b = dflt; b.rows = 1024;
-      const double full = (double)q38cc_reserve_plan(m, &a) / GiB, row = ((double)q38cc_reserve_plan(m, &a) - (double)q38cc_reserve_plan(m, &b)) / 1024 / 1048576;
-      tk(full > 3.70 && full < 3.82, "the defaults at 32768 positions ask 3.76 GiB (4.10 on the card, with the model's own matrices)");
+      const double snap = 30.0 * ((double)c->dn_vheads * c->dn_kdim * c->dn_vdim + (double)c->dn_conv_dim * (c->dn_convk - 1)) * 4 * 17 / 16 / GiB;
+      const double full = (double)q38cc_reserve_plan(m, &a) / GiB - (Q38_SPEC_SNAPS - 5) * snap, row = ((double)q38cc_reserve_plan(m, &a) - (double)q38cc_reserve_plan(m, &b)) / 1024 / 1048576;
+      tk(full > 3.70 && full < 3.82, "the defaults at 32768 positions ask 3.76 GiB with 5 copies (4.10 on the card, with the model's own matrices)");
       tk(row > 0.60 && row < 0.70, "a prompt row is 0.65 MiB of the reserve");
       Q38CCPlan h = dflt; h.head = h.head_card = 0;
       tk(q38cc_reserve_plan(m, &h) < q38cc_reserve_plan(m, &a), "the head off the card asks for less");
@@ -255,15 +257,29 @@ static void plan_table(void) {
     tk(!bad_order, "the rows first, then the segment, the head last");
     tk(!bad_keep, "the positions, the staging and what the user set are kept");
 
-    /* the RTX 3070's two cases: 3.79 GiB left by the trunk there, less the 0.345 GiB of the model's own matrices
-     * this model does not have (the card: 4.10 / 3.43 GiB at 2048 / 1024 rows and 32768 positions, 5.19 and 3.90 at
-     * 2048 and 256 rows and 65536; here 3.76 / 3.08, 4.85 and 3.55) */
-    { const size_t room = (size_t)((3.79 - 0.345) * (double)GiB); Q38CCPlan base = dflt, p; int step;
+    /* the RTX 3070's two cases (3.79 GiB left by the trunk there: 4.10 / 3.43 GiB at 2048 / 1024 rows and 32768
+     * positions, 5.19 and 3.76 at 2048 rows and at 256 with a segment of 4096 and 65536). The rooms here are counted
+     * from the plan the card took, a little over its reserve and under the step before it, not from the card's
+     * figures: those hold the model's own matrices and the copies of the build they were measured on. */
+    { const size_t over = (size_t)16 << 20; Q38CCPlan base = dflt, want = dflt, p; int step;
+      want.rows = 1024;
+      size_t room = q38cc_reserve_plan(m, &want) + over;
+      tk(room < q38cc_reserve_plan(m, &base), "32768 positions: the room of 1024 rows is short of the defaults'");
       tk(q38cc_plan_fit(m, &base, 0, room, &p, &step) && p.rows == 1024 && p.lm == 8192 && p.head,
          "32768 positions on the 8 GB card: 1024 rows, the segment and the head kept");
-      base.ctx = 65536;
+      base.ctx = 65536; want = base; want.rows = 256; want.lm = 4096;
+      room = q38cc_reserve_plan(m, &want) + over;
+      { Q38CCPlan before = want; before.lm = 8192;
+        tk(room < q38cc_reserve_plan(m, &before), "65536 positions: the room of a 4096-row segment is short of 8192's"); }
       tk(q38cc_plan_fit(m, &base, 0, room, &p, &step) && p.rows == 256 && p.lm == 4096 && p.head,
          "65536 positions on the 8 GB card: 256 rows and 4096 a segment, the head kept");
+      /* the head goes last, and the rows and the segment start again without it: the largest that fit, not 256 of each */
+      { Q38CCPlan least = base, nh = base; least.rows = least.lm = 256; nh.head = nh.head_card = 0;
+        const size_t r2 = q38cc_reserve_plan(m, &least) - 1;                 /* a byte short of the least plan with the head */
+        Q38CCPlan q; int qs; const size_t got = q38cc_plan_fit(m, &base, 0, r2, &q, &qs);
+        Q38CCPlan e; int es; const size_t exp = q38cc_plan_fit(m, &nh, 0, r2, &e, &es);
+        tk(got && !q.head && exp == got && q.rows == e.rows && q.lm == e.lm && (q.rows > 256 || q.lm > 256),
+           "a byte short of 256 rows and a 256-row segment: the head off, and the largest rows and segment that fit without it"); }
       tk(!q38cc_plan_fit(m, &base, Q38CC_KEEP_ROWS, room, &p, &step) || p.rows == 2048,
          "COLI_CUDA_CHAIN_ROWS set: its rows or no plan");
       tk(!q38cc_plan_fit(m, &base, 0, GiB, &p, &step), "65536 positions into 1 GiB: no plan"); }
