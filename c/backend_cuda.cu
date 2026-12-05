@@ -4968,12 +4968,32 @@ __global__ static void hcm_sum_k(float *__restrict__ y, const float *__restrict_
  * least, at most 8, in whole blocks of 256 (a GGUF's super-block); the splits' partial sums
  * in scratch, then hcm_sum_k. A narrow output over long rows was a few blocks down every
  * input: Qwen3.8's hyper-connection read (10240 x 320, int8) at 235 rows, 20 blocks, 172 us
- * on an RTX PRO 4000. COLI_CUDA_HCG_SPLIT=n: n splits always (1 none). */
+ * on an RTX PRO 4000. COLI_CUDA_HCG_SPLIT=n: n splits always (1 none).
+ * The blocks are counted at gemm_split_rows() rows (otiles column tiles of bm rows), never at the
+ * chunk's own S: a row's sums are then the same in a chunk of any width, as a chunked prompt =
+ * one forward needs (a 37-row tail against a 512-row chunk; after basalt ed5110415b, #132). That
+ * width is the chain's chunk (COLI_CUDA_CHAIN_ROWS, else 512), where the split is the one the
+ * chunk's own blocks gave: a split of K past a full wave cost up to 20% at 2048 rows on an RTX
+ * 5090, none at all 3x at 9 rows (the hyper-connection read).
+ * shortcut: an engine whose chain chunk defaults to another width (env unset) gets 512's split;
+ * a setter from each chain would follow its own default. */
+static int gemm_split_rows(void) {
+    static int r = 0;
+    if (!r) { const char *e = getenv("COLI_CUDA_CHAIN_ROWS"); int v = e && *e ? atoi(e) : 0; r = v >= 1 && v <= 8192 ? v : 512; }
+    return r;
+}
+static int gemm_k_splits(long long otiles, int bm, long long slots, int I) {
+    const long long blocks = otiles * ((gemm_split_rows() + bm - 1) / bm);
+    if (blocks >= slots) return 1;
+    const long long f = slots / blocks;
+    const int ns = (int)(f < I / 512 ? f : I / 512);
+    return ns > 8 ? 8 : ns < 1 ? 1 : ns;
+}
 struct HcgPart { float *yp; void *scr; int ns, kc; cudaError_t scratch_error = cudaSuccess; };
-static HcgPart hcg_part(const DeviceContext *ctx, float *y, long long blocks, int per_sm, int S, int I, int O, int can, cudaStream_t st,
+static HcgPart hcg_part(const DeviceContext *ctx, float *y, long long otiles, int bm, int per_sm, int S, int I, int O, int can, cudaStream_t st,
                         int projections = 1) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)   /* the f16 tiles are off there (hcg_ok) */
-    (void)ctx; (void)blocks; (void)per_sm; (void)S; (void)O; (void)can; (void)st; (void)projections;
+    (void)ctx; (void)otiles; (void)bm; (void)per_sm; (void)S; (void)O; (void)can; (void)st; (void)projections;
     HcgPart h = {y, nullptr, 1, I};
     return h;
 #else
@@ -4983,7 +5003,7 @@ static HcgPart hcg_part(const DeviceContext *ctx, float *y, long long blocks, in
     const long long slots = (long long)ctx->sms * per_sm;
     int ns = 1;
     if (force > 0) ns = force;
-    else if (blocks < slots) { long long f = slots / blocks; ns = (int)(f < I / 512 ? f : I / 512); }
+    else ns = gemm_k_splits(otiles, bm, slots, I);
     if (ns > 8) ns = 8;
     if (!can || ns <= 1 || I < 512) return h;
     int kc = ((I + ns - 1) / ns + 255) / 256 * 256;
@@ -5028,6 +5048,16 @@ static void hcm_launch(dim3 g, cudaStream_t st, float *y, const __half *xh, cons
  * scratch the stream allocates and frees in its own order. COLI_CUDA_HCM_TILE and
  * COLI_CUDA_HCM_SPLIT (2 ..) force a tile and a split K. 0: not taken. COLI_CUDA_BD_HCM=0 keeps
  * the other tiles. */
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+/* hcm_gemm's K split of O outputs: gemm_k_splits at the tile gemm_split_rows() rows take, whatever the chunk's rows */
+static int hcm_k_splits(const DeviceContext *ctx, int O, int I, int ftile) {
+    const int R = gemm_split_rows();
+    int tile = ftile >= 1 && ftile <= 4 ? ftile : R <= 64 ? 4 : R > 128 ? 3 : 1;
+    if ((tile == 2 || tile == 3) && ctx->smem_optin < (size_t)(tile == 2 ? HcmTile<128, 256>::SMEM : HcmTile<256, 128>::SMEM)) tile = 1;
+    const int BM = tile == 3 ? 256 : tile == 4 ? 64 : 128, BN = tile == 2 ? 256 : 128;
+    return gemm_k_splits((O + BN - 1) / BN, BM, (long long)ctx->sms * (tile == 1 || tile == 4 ? 2 : 1), I);
+}
+#endif
 static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st,
                     ColiCudaTensor *tu = nullptr) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
@@ -5057,17 +5087,12 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     if ((tile == 2 || tile == 3) && ctx->smem_optin < (size_t)(tile == 2 ? HcmTile<128, 256>::SMEM : HcmTile<256, 128>::SMEM)) tile = 1;
     const int BMt = tile == 3 ? 256 : tile == 4 ? 64 : 128, BNt = tile == 2 ? 256 : 128;
     /* fewer blocks than the multiprocessors' slots: K split up to a wave, 512 inputs a split at
-     * least (a 2048 x 40 heads' gate was one block down 64 steps, 44 us whatever the rows) */
-    const long long blocks = (long long)((OB + BNt - 1) / BNt) * ((S + BMt - 1) / BMt), slots = (long long)ctx->sms * (tile == 1 || tile == 4 ? 2 : 1);
+     * least (a 2048 x 40 heads' gate was one block down 64 steps, 44 us whatever the rows);
+     * the blocks counted at gemm_split_rows() rows (hcm_k_splits) */
     int ns = 1;
     if (glu) ns = 1;   /* the epilogue's silu needs the whole sums */
     else if (fsplit > 0) ns = fsplit;
-    else if (blocks < slots) {
-        long long f = slots / blocks;
-        ns = (int)(f < I / 512 ? f : I / 512);
-        if (ns > 8) ns = 8;
-        if (ns < 1) ns = 1;
-    }
+    else ns = hcm_k_splits(ctx, O, I, ftile);
     int kc = ((I + ns - 1) / ns + 255) / 256 * 256;   /* a split: whole blocks of 256 */
     if (kc > I) kc = I;
     ns = (I + kc - 1) / kc;
@@ -5127,8 +5152,7 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
     /* hcm_gemm's tile (256 rows past 128) and no K split: that is when it would split K, a block's
      * sums are the whole K */
     const int big = S > 128 && ctx->smem_optin >= (size_t)HcmTile<256, 128>::SMEM, BMt = big ? 256 : 128;
-    const long long blocks = (long long)(C * H / 128) * ((S + BMt - 1) / BMt), slots = (long long)ctx->sms * (big ? 1 : 2);
-    if (blocks < slots && t->I / 512 >= 2) return -1;
+    if (hcm_k_splits(ctx, t->O, t->I, 0) > 1) return -1;
     cudaStream_t st = (cudaStream_t)stream;
     const size_t n = (size_t)S * t->I;
     void *scr = NULL;
@@ -5176,13 +5200,13 @@ static int bd_tensor_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const
     if (big < 0) { const char *e = getenv("COLI_CUDA_BD_TILE2"); big = !(e && *e == '0'); }
     if (big && S > TCG_BM) {
         dim3 g2((unsigned)((t->O + HCG2_BN - 1) / HCG2_BN), (unsigned)((S + HCG2_BM - 1) / HCG2_BM));
-        HcgPart h = hcg_part(ctx, y, (long long)g2.x * g2.y, 1, S, t->I, t->O, 1, st);   /* one block a multiprocessor */
+        HcgPart h = hcg_part(ctx, y, g2.x, HCG2_BM, 1, S, t->I, t->O, 1, st);   /* one block a multiprocessor */
         g2.z = (unsigned)h.ns;
         HCG_BT_LAUNCH(hcg2_dense_k, t->fmt, g2, st, h.yp, x, w, bt, t->fmt, S, t->I, t->O, h.kc);
         hcg_part_sum(h, y, S, t->O, st);
         return cuda_ok(cudaGetLastError(), "block gemm launch");
     }
-    HcgPart h = hcg_part(ctx, y, (long long)g.x * g.y, 2, S, t->I, t->O, 1, st);
+    HcgPart h = hcg_part(ctx, y, g.x, TCG_BM, 2, S, t->I, t->O, 1, st);
     g.z = (unsigned)h.ns;
     HCG_BT_LAUNCH(hcg_dense_k, t->fmt, g, st, h.yp, x, w, bt, t->fmt, S, t->I, t->O, h.kc);   /* a type's own tiles where one is built */
     hcg_part_sum(h, y, S, t->O, st);
@@ -5841,7 +5865,7 @@ static int tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev
         dim3 g((unsigned)((t->O + TCG_BN - 1) / TCG_BN), (unsigned)((S + TCG_BM - 1) / TCG_BM));
         const uint8_t *w = (const uint8_t *)t->weights;
         /* split K where its splits keep whole groups: int8 and int4 rows' scale per row, int4's per gs inputs */
-        HcgPart h = hcg_part(ctx, y_dev, (long long)g.x * g.y, 2, S, t->I, t->O, t->fmt != 4 || 256 % t->gs == 0, st);
+        HcgPart h = hcg_part(ctx, y_dev, g.x, TCG_BM, 2, S, t->I, t->O, t->fmt != 4 || 256 % t->gs == 0, st);
         g.z = (unsigned)h.ns;
         if (t->fmt == 1) coli_launch(hcg_dense_k<1>, g, 256, 0, st, h.yp, x_dev, w, t->scales, 0, S, t->I, t->O, h.kc);
         else if (t->fmt == 2) coli_launch(hcg_dense_k<2>, g, 256, 0, st, h.yp, x_dev, w, t->scales, 0, S, t->I, t->O, h.kc);
@@ -8333,7 +8357,7 @@ static bool hcg_dense_launch(DeviceContext *ctx, float *y, const float *x, const
     dim3 g((unsigned)((O + bn - 1) / bn), (unsigned)((S + bm - 1) / bm));
     auto launch_ordered_split_k = [&]() {
         dim3 grid((unsigned)((O + TCG_BN - 1) / TCG_BN), (unsigned)((S + TCG_BM - 1) / TCG_BM));
-        HcgPart h = hcg_part(ctx, y, (long long)grid.x * grid.y, 2, S, I, O, WF != 4 || 256 % gs == 0, st);
+        HcgPart h = hcg_part(ctx, y, grid.x, TCG_BM, 2, S, I, O, WF != 4 || 256 % gs == 0, st);
         if (h.ns == 1) return false;
         grid.z = (unsigned)h.ns;
         coli_launch(::hcg_dense_k<WF>, grid, 256, 0, st, h.yp, x, w, sc, gs, S, I, O, h.kc);
@@ -8349,7 +8373,7 @@ static bool hcg_dense_launch(DeviceContext *ctx, float *y, const float *x, const
         ctx->qx_src[slot] == x && ctx->qx_S[slot] == S && ctx->qx_I[slot] == I;
     if (dense_auto_i8 && (ctx->kernel_mask & Q36_ACTIVATION_CACHE) && !only_i8 && !use_dense_i8_schedule(ctx)) {
         dim3 grid((unsigned)((O + TCG_BN - 1) / TCG_BN), (unsigned)((S + TCG_BM - 1) / TCG_BM));
-        HcgPart h = hcg_part(ctx, y, (long long)grid.x * grid.y, 2, S, I, O, 1, st);
+        HcgPart h = hcg_part(ctx, y, grid.x, TCG_BM, 2, S, I, O, 1, st);
         grid.z = (unsigned)h.ns;
         std::unique_lock<std::mutex> lock(hcg_half_mutex(ctx), std::defer_lock);
         const void *xh = nullptr;
@@ -8529,7 +8553,7 @@ template<int WF, bool PAIR_CODES = false>
 static int hcg_swiglu_dev_launch(DeviceContext *ctx, float *y, const float *x, const uint8_t *wg, const float *scg,
                                   const uint8_t *wu, const float *scu, int gs, int S, int I, int O, cudaStream_t st) {
     dim3 grid((unsigned)((O + TCG_BN - 1) / TCG_BN), (unsigned)((S + TCG_BM - 1) / TCG_BM));
-    HcgPart h = hcg_part(ctx, y, (long long)grid.x * grid.y, 2, S, I, O, WF != 4 || 256 % gs == 0, st, 2);
+    HcgPart h = hcg_part(ctx, y, grid.x, TCG_BM, 2, S, I, O, WF != 4 || 256 % gs == 0, st, 2);
     /* Separate projections need only one scratch buffer at a time. */
     if (h.scratch_error == cudaErrorMemoryAllocation || h.scratch_error == cudaErrorNotSupported) return -1;
     if (h.scratch_error != cudaSuccess) return cuda_ok(h.scratch_error, "chain swiglu scratch");
