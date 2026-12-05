@@ -370,18 +370,31 @@ static double rss_gb(void) { return compat_rss_gb(); }
 
 static inline float *falloc(int64_t n) { return coli_falloc(n); }
 
-/* W is row-major [O,I], y=x@W^T. */
-static void q38_matmul(float *y, const float *x, const float *W, int S, int I, int O) {
-    #pragma omp parallel for schedule(static)
-    for (int o = 0; o < O; o++) {
-        const float *w = W + (int64_t)o * I;
+/* The small F32 and BF16 matrices the int8 trunk leaves (the hyper-connection inject and
+ * DeltaNet gate projections, a few thousand multiply-adds a token each): under Q38_MM_INLINE
+ * multiply-adds on the caller (a dispatch costs more than the work), larger ones on the
+ * spinning team. Every row keeps its arithmetic: the same bits. */
+#define Q38_MM_INLINE (1<<17)
+typedef struct { float *y; const float *x; const void *W; int S,I,O; } Q38FMM;
+static void q38_fmm(SpFn fn, float *y, const float *x, const void *W, int S, int I, int O) {
+    Q38FMM mm = {y, x, W, S, I, O};
+    if ((int64_t)S * I * O < Q38_MM_INLINE) fn(&mm, 0, O); else sp_for(O, fn, &mm);
+}
+static void q38_f32_rows(void *ctx, int lo, int hi) {
+    const Q38FMM *mm = (const Q38FMM*)ctx; const int S = mm->S, I = mm->I, O = mm->O;
+    for (int o = lo; o < hi; o++) {
+        const float *w = (const float*)mm->W + (int64_t)o * I;
         for (int s = 0; s < S; s++) {
-            const float *xs = x + (int64_t)s * I;
+            const float *xs = mm->x + (int64_t)s * I;
             float a = 0.f;
             for (int i = 0; i < I; i++) a += xs[i] * w[i];
-            y[(int64_t)s * O + o] = a;
+            mm->y[(int64_t)s * O + o] = a;
         }
     }
+}
+/* W is row-major [O,I], y=x@W^T. */
+static void q38_matmul(float *y, const float *x, const float *W, int S, int I, int O) {
+    q38_fmm(q38_f32_rows, y, x, W, S, I, O);
 }
 
 static void q38_weight_free(Q38Weight *weight) {
@@ -472,10 +485,10 @@ static inline __attribute__((always_inline)) void q38_bf16_rows(float *y,int ys,
     }
 }
 #endif
-static void q38_matmul_bf16(float *y,const float *x,const uint16_t *W,
-                            int S,int I,int O) {
-    #pragma omp parallel for schedule(static)
-    for(int o=0;o<O;o++){
+static void q38_bf16_mm_rows(void *ctx,int lo,int hi) {
+    const Q38FMM *mm=(const Q38FMM*)ctx; float *y=mm->y; const float *x=mm->x; const uint16_t *W=(const uint16_t*)mm->W;
+    const int S=mm->S,I=mm->I,O=mm->O;
+    for(int o=lo;o<hi;o++){
         const uint16_t *w=W+(int64_t)o*I;
 #if defined(__AVX2__)&&defined(__FMA__)
         for(int s0=0;s0<S;s0+=4){
@@ -495,6 +508,10 @@ static void q38_matmul_bf16(float *y,const float *x,const uint16_t *W,
         }
 #endif
     }
+}
+static void q38_matmul_bf16(float *y,const float *x,const uint16_t *W,
+                            int S,int I,int O) {
+    q38_fmm(q38_bf16_mm_rows,y,x,W,S,I,O);
 }
 
 /* The routed experts as the checkpoint ships them: e4m3 bytes with one f32
