@@ -1133,9 +1133,23 @@ static int q38cc_deltanet(Q38CChain *ch, Model *m, Layer *l, int i, int n, int c
     }
     return ok && cc_matmul(q38cc_t(ch, &l->dn_out), ch->dny, 0, ch->blk, 0, n);
 }
+static inline const float *q38cc_rope_den(const Cfg *c, int half) {
+    static float den[256];
+    static float theta = -1.f;
+    static int rdim = 0, nh = 0;
+    if (nh != half || theta != c->theta || rdim != c->rotary_dim) {
+        for (int j = 0; j < half && j < 256; j++)
+            den[j] = powf(c->theta, (float)(2 * j) / c->rotary_dim);
+        theta = c->theta; rdim = c->rotary_dim; nh = half;
+    }
+    return den;
+}
 /* the n-gram rows of n tokens, in order, as q38_ple fills them (history and the verify's snapshot) */
 static void q38cc_ple_rows(Model *m, const int *ids, int c0, int n, float *emb) {
-    Cfg *c = &m->c; int E = c->ngram_heads * c->ngram_head_dim;
+    Cfg *c = &m->c; int H = c->ngram_heads, D = c->ngram_head_dim, E = H * D;
+    int64_t stk[256];
+    int64_t *rids = (size_t)n * H <= 256 ? stk : (int64_t *)malloc((size_t)n * H * sizeof(int64_t));
+    int n_read = 0;
     for (int r = 0; r < n; r++) {
         int s = c0 + r; float *e = emb + (size_t)r * E;
         Q38Seq *q = m->mux_rows ? m->mux_rows[s].seq : NULL;   /* a multiplexed step: each row its own conversation's history */
@@ -1143,11 +1157,20 @@ static void q38cc_ple_rows(Model *m, const int *ids, int c0, int n, float *emb) 
         int *hlen = q ? &q->ple_history_len : &m->ple_history_len;
         int64_t p1 = *hlen >= 1 ? hist[*hlen - 1] : c->eos_id;
         int64_t p2 = *hlen >= 2 ? hist[*hlen - 2] : c->eos_id;
-        if (!q && m->ple_pref && s < m->ple_pref_rows)
-            memcpy(e, m->ple_pref + (int64_t)s * c->ngram_heads * c->ngram_head_dim, (size_t)E * sizeof(float));
-        else for (int h = 0; h < c->ngram_heads; h++) {
-            int ng = h < c->heads_per_ngram ? 2 : 3;
-            q38_ple_row(m, q38_hash_row(m, h, ng, ids[s], p1, p2), e + (int64_t)h * c->ngram_head_dim);
+        if (!q && m->ple_pref && s < m->ple_pref_rows) {
+            memcpy(e, m->ple_pref + (int64_t)s * E, (size_t)E * sizeof(float));
+            if (rids) for (int h = 0; h < H; h++) rids[(size_t)r * H + h] = -1;
+        } else if (rids) {
+            for (int h = 0; h < H; h++) {
+                int ng = h < c->heads_per_ngram ? 2 : 3;
+                rids[(size_t)r * H + h] = q38_hash_row(m, h, ng, ids[s], p1, p2);
+            }
+            n_read += H;
+        } else {
+            for (int h = 0; h < H; h++) {
+                int ng = h < c->heads_per_ngram ? 2 : 3;
+                q38_ple_row(m, q38_hash_row(m, h, ng, ids[s], p1, p2), e + (int64_t)h * D);
+            }
         }
         if (ids[s] == c->eos_id) *hlen = 0;
         else if (*hlen == 0) { hist[0] = ids[s]; *hlen = 1; }
@@ -1158,6 +1181,15 @@ static void q38cc_ple_rows(Model *m, const int *ids, int c0, int n, float *emb) 
             m->snap_ple_history_len[s] = m->ple_history_len;
         }
     }
+    if (rids && n_read > 0) {
+        int tot = n * H;
+        #pragma omp parallel for schedule(static) if (n_read >= 16)
+        for (int idx = 0; idx < tot; idx++) {
+            int64_t rid = rids[idx];
+            if (rid >= 0) q38_ple_row(m, rid, emb + (size_t)idx * D);
+        }
+    }
+    if (rids && rids != stk) free(rids);
 }
 /* The PLE's key and value projections (BF16 in a GGUF) as BF16 rows, a GGUF's type 30, where the
  * backend has its kernels: half the bytes of the f32 copy the chain uploaded before. A decode step
@@ -3297,9 +3329,22 @@ static void *q38cc_hs_main(void *arg) {
     }
     return NULL;
 }
+static int q38cc_serve_lag(void) {
+    static int lag = -1;
+    if (lag < 0) {
+        const char *e = getenv("COLI_CUDA_CHAIN_SERVE_LAG");
+#ifdef _WIN32
+        lag = e && *e ? atoi(e) != 0 : 0;
+#else
+        lag = e && *e ? atoi(e) != 0 : 1;
+#endif
+    }
+    return lag;
+}
 /* a step of n rows hands its shares to the thread (COLI_CUDA_CHAIN_HOST_THREAD read once) */
 static int q38cc_hs_on(Q38CChain *ch, int n) {
-    if (n > Q38CC_DM_ROWS || !ch->dm_on) return 0;
+    (void)n;
+    if (!ch->dm_on) return 0;
     if (g_q38cc_hs_state == 0) {
         const char *e = getenv("COLI_CUDA_CHAIN_HOST_THREAD");
         g_q38cc_hs_state = e && *e == '0' ? -1 : 2;
@@ -3313,7 +3358,7 @@ static int q38cc_hs_up(void) {
         g_q38cc_hs_state = -1;
         pthread_mutex_init(&g_q38cc_hs.mx, NULL); pthread_cond_init(&g_q38cc_hs.cv, NULL);
         if (!pthread_create(&g_q38cc_hs.th, NULL, q38cc_hs_main, &g_q38cc_hs)) { pthread_detach(g_q38cc_hs.th); g_q38cc_hs_state = 1; }
-        fprintf(stderr, "[chain] qwen38: a decode step's host shares on %s (COLI_CUDA_CHAIN_HOST_THREAD=0: the recording thread's)\n",
+        fprintf(stderr, "[chain] qwen38: a hybrid step's host shares on %s (COLI_CUDA_CHAIN_HOST_THREAD=0: the recording thread's)\n",
                 g_q38cc_hs_state == 1 ? "a thread of their own" : "the recording thread (its thread did not start)");
     }
     return g_q38cc_hs_state == 1;
@@ -3361,12 +3406,17 @@ static void q38cc_hs_lost(Q38CChain *ch) {
 /* a framed layer i of a step of n rows (q38cc_forward): q38cc_dm_layer, its share handed over at the
  * signal where sv or hs take it (*hs_used: the thread has one); else the hybrid layer before's share
  * (*pend_i, *pend_v) served now, this layer recorded, and this layer's left for the next */
+static int q38cc_frame_begin(Q38CChain *ch);
 static int q38cc_dm_step(Q38CChain *ch, Model *m, Layer *l, int i, int n, Q38CCSrv *sv, int hs, int *pend_i, unsigned *pend_v,
                          int *hs_used) {
     unsigned v = 0; int posted = 0;
     int ok = q38cc_dm_layer(ch, m, l, i, n, &v, sv, hs, &posted);
     if (posted == 2) *hs_used = 1;
     if (ok && *pend_v) ok = q38cc_dm_serve(ch, m, *pend_i, n, *pend_v);
+    if (ok && v && !hs && !q38cc_serve_lag()) {
+        ok = cc_submit(0) && q38cc_dm_serve(ch, m, i, n, v) && q38cc_frame_begin(ch);
+        v = 0;
+    }
     *pend_i = i; *pend_v = v;
     return ok;
 }
@@ -3836,9 +3886,12 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
     if (!cc_reserve(&ch->hyper_all, (size_t)seg * W * 4, CC_DEV)) return 0;
     float *cs_all = half ? malloc((size_t)S * half * 2 * sizeof(float)) : NULL;   /* every row's angles, once */
     if (half && !cs_all) return 0;
-    for (int r = 0; half && r < S; r++) for (int j = 0; j < half; j++) {
-        float ang = (float)(pos_base + r) / powf(c->theta, (float)(2 * j) / c->rotary_dim);
-        cs_all[((size_t)r * half + j) * 2] = cosf(ang); cs_all[((size_t)r * half + j) * 2 + 1] = sinf(ang);
+    if (half) {
+        const float *den = q38cc_rope_den(c, half);
+        for (int r = 0; r < S; r++) for (int j = 0; j < half; j++) {
+            float ang = (float)(pos_base + r) / (j < 256 ? den[j] : powf(c->theta, (float)(2 * j) / c->rotary_dim));
+            cs_all[((size_t)r * half + j) * 2] = cosf(ang); cs_all[((size_t)r * half + j) * 2 + 1] = sinf(ang);
+        }
     }
     for (int g0 = 0; g0 < S; g0 += SEG) {   /* a segment: its rows' streams up, the first staged layer's copy */
         int gn = S - g0 < SEG ? S - g0 : SEG;
@@ -4112,9 +4165,10 @@ static int q38cc_chunk_lanes(Q38CChain *ch, Model *m, const int *ids, int c0, in
     for (int k = 0; k < 2 && ok; k++) {   /* each lane's rows: their angles, PLE rows and streams */
         q38cc_lane_use(ch, k);
         if (half) {
+            const float *den = q38cc_rope_den(c, half);
             float *cs = (float *)cc_ptr(ch->cs);
             for (int s = 0; s < nl[k]; s++) for (int j = 0; j < half; j++) {
-                float ang = (float)(pl[k] + s) / powf(c->theta, (float)(2 * j) / c->rotary_dim);
+                float ang = (float)(pl[k] + s) / (j < 256 ? den[j] : powf(c->theta, (float)(2 * j) / c->rotary_dim));
                 cs[(s * half + j) * 2] = cosf(ang); cs[(s * half + j) * 2 + 1] = sinf(ang);
             }
         }
@@ -4586,9 +4640,12 @@ static int q38cc_attention_mx(Q38CChain *ch, Model *m, Layer *l, int i, int n, i
         if (ok && nb > b0) {
             CcBuf *pcs = ch->mx_pcs[s];
             float *pc = (float *)cc_ptr(pcs);
-            if (half) for (int b = b0; b < nb; b++) for (int j = 0; j < half; j++) {
-                float ang = (float)(b * R) / powf(c->theta, (float)(2 * j) / c->rotary_dim);
-                pc[((b - b0) * half + j) * 2] = cosf(ang); pc[((b - b0) * half + j) * 2 + 1] = sinf(ang);
+            if (half) {
+                const float *den = q38cc_rope_den(c, half);
+                for (int b = b0; b < nb; b++) for (int j = 0; j < half; j++) {
+                    float ang = (float)(b * R) / (j < 256 ? den[j] : powf(c->theta, (float)(2 * j) / c->rotary_dim));
+                    pc[((b - b0) * half + j) * 2] = cosf(ang); pc[((b - b0) * half + j) * 2 + 1] = sinf(ang);
+                }
             }
             CcQsa pp = {0, ID, R, b0, half, 0, 0, 0, 0, 0, 0, 0, 0, c->eps, 0, (int)ch->o_ikn[i], 0, nb - b0};
             ok = cc_qsa(v->ik[i], ch->prm, v->pk[i], pcs, NULL, NULL, &pp);
@@ -4786,9 +4843,10 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         if (ns < 0) ns = 0;
         if (ns) snapped = c0 + ns;
         if (half) {
+            const float *den = q38cc_rope_den(c, half);
             float *cs = (float *)cc_ptr(ch->cs);
             for (int s = 0; s < n; s++) for (int j = 0; j < half; j++) {
-                float ang = (float)(mx ? mx[c0 + s].pos : pb + s) / powf(c->theta, (float)(2 * j) / c->rotary_dim);
+                float ang = (float)(mx ? mx[c0 + s].pos : pb + s) / (j < 256 ? den[j] : powf(c->theta, (float)(2 * j) / c->rotary_dim));
                 cs[(s * half + j) * 2] = cosf(ang); cs[(s * half + j) * 2 + 1] = sinf(ang);
             }
         }
@@ -4873,6 +4931,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
             ok = ok && cc_submit(1);   /* A1 */
             m->timers.seconds[Q38_TM_DENSE_MATMUL] += now_s() - t0; ch->wait_ms += (now_s() - t0) * 1e3;
             if (!ok) break;
+            if (hs_used) { ok = q38cc_hs_join(0); hs_used = 0; if (!ok) break; }
             if (mx) q38cc_kv_down_mx(ch, m, i, n, c0); else q38cc_kv_down(ch, m, i, n, pb);
             ok = q38cc_frame_begin(ch) && q38cc_shared(ch, m, l, i, n) && cc_submit(0);   /* A2 */
             double t1 = now_s();

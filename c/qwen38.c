@@ -42,7 +42,7 @@
  * buffer, so a longer prompt overran the stack instead of being refused.
  * Context costs 54 KB/token in KV/index state (12 QSA layers, f32) -- 128k is 6.75 GiB
  * -- which is why Q38_MAXT still defaults far below this. */
-#define QWEN38_ATTN_MAX_CTX 262144
+#define QWEN38_ATTN_MAX_CTX 1048576
 #define QWEN38_DEFAULT_MAX_CTX 8192
 
 /* Effective ceiling: Q38_MAXT if set and sane, the conservative default
@@ -140,6 +140,7 @@ static short g_unmap[512];          /* mapped codepoint -> original byte (-1 = u
 static int   g_nspecial = 0;
 static char **g_sp_str = NULL; static int *g_sp_id = NULL; static int *g_sp_len = NULL;
 static int g_tok_nfc = 0;
+static int g_tok_ignore_merges = 0;
 
 static void free_tokenizer(void){
     for(int i=0;i<g_tok_n;i++) free(g_tok ? g_tok[i] : NULL);
@@ -150,7 +151,7 @@ static void free_tokenizer(void){
     free(g_merge.keys); free(g_merge.vals); free(g_merge.used); memset(&g_merge,0,sizeof g_merge);
     for(int i=0;i<g_nspecial;i++) free(g_sp_str ? g_sp_str[i] : NULL);
     free(g_sp_str); free(g_sp_id); free(g_sp_len);
-    g_sp_str=NULL; g_sp_id=NULL; g_sp_len=NULL; g_nspecial=0; g_tok_nfc=0;
+    g_sp_str=NULL; g_sp_id=NULL; g_sp_len=NULL; g_nspecial=0; g_tok_nfc=0; g_tok_ignore_merges=0;
 }
 
 static const char *jstr(jval *o,const char *k){ jval *v=json_get(o,k); return (v&&v->t==J_STR)?v->str:NULL; }
@@ -297,6 +298,20 @@ static char *bpe_join(const char *left,const char *right){
 
 static void bpe_piece(const char *piece,int len,int **ids,int *n,int *cap){
     if(len<=0)return;
+    if(g_tok_ignore_merges){
+        size_t total=0;
+        for(int b=0;b<len;b++) total+=strlen(byte_sym_utf8[(unsigned char)piece[b]]);
+        char *whole=(char*)q38_encode_malloc(total+1u);
+        size_t pos=0;
+        for(int b=0;b<len;b++){
+            const char *sym=byte_sym_utf8[(unsigned char)piece[b]];
+            size_t sl=strlen(sym); memcpy(whole+pos,sym,sl); pos+=sl;
+        }
+        whole[pos]='\0';
+        int id=smap_get(&g_rev,whole);
+        free(whole);
+        if(id>=0){ push_id(ids,n,cap,id); return; }
+    }
     int sc=0,scap=16;
     char **syms=(char**)q38_encode_malloc((size_t)scap*sizeof(char*));
     for(int b=0;b<len;b++){
@@ -466,6 +481,8 @@ static int load_tokenizer(const char *path){
         }
         g_tok_nfc=1;
     }
+    jval *ignore_merges=json_get(model,"ignore_merges");
+    if(ignore_merges&&ignore_merges->t==J_BOOL) g_tok_ignore_merges=ignore_merges->boolean?1:0;
     if(smap_init_entries(&g_rev,(size_t)vocab->len)){
         fprintf(stderr,"[tok] OOM sizing vocabulary map for %s\n",path);goto cleanup;
     }
@@ -566,6 +583,24 @@ cleanup:
     if(file)fclose(file);json_free(root);free(buffer);free(arena);
     if(result)free_tokenizer();
     return result;
+}
+
+/* Load tokenizer.json from a checkpoint directory, falling back to
+ * tokenizer-compat/tokenizer.json (used by Qwen4-35B-A3B). */
+static int load_tokenizer_from_dir(const char *dir){
+    static const char *const rels[]={"tokenizer.json","tokenizer-compat/tokenizer.json"};
+    char path[4096];
+    for(size_t i=0;i<sizeof(rels)/sizeof(rels[0]);i++){
+        int n=snprintf(path,sizeof path,"%s/%s",dir,rels[i]);
+        if(n<0||(size_t)n>=sizeof path) continue;
+        FILE *probe=fopen(path,"rb");
+        if(!probe) continue;
+        fclose(probe);
+        return load_tokenizer(path);
+    }
+    int n=snprintf(path,sizeof path,"%s/tokenizer.json",dir);
+    if(n<0||(size_t)n>=sizeof path) return -1;
+    return load_tokenizer(path);
 }
 
 /* Decode token ids to text using g_tok, writing to stdout. Handles Qwen's
@@ -1142,7 +1177,7 @@ static Q38Spec q38_spec_begin(Model *m, const int *prompt, int np) {
         else { fprintf(stderr, "Q38_MTP_DRAFTS must be 1 to %d, or 0 (auto: the gate picks)\n", dmax); exit(1); }
     }
     sp.lookup = q38_env_bool("COLI_LOOKUP", 1);   /* on by default, always gated (docs/speculative.md) */
-    sp.lookup_max = q38_env_positive_int("COLI_LOOKUP_DRAFTS", Q38_SPEC_ROWS - 1, Q38_SPEC_ROWS - 1);
+    sp.lookup_max = q38_env_positive_int("COLI_LOOKUP_DRAFTS", 5, Q38_SPEC_ROWS - 1);
     sp.lk_force = q38_spec_force_mode("COLI_LOOKUP_FORCE", getenv("COLI_LOOKUP_FORCE"), Q38_SPEC_ROWS - 1, 1,
                                       &sp.lk_force_row);
     spec_gate_init(&sp.gate, !q38_env_bool("COLI_SPEC_GATE", 1));
@@ -1258,7 +1293,9 @@ static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
         if (m->draft_vocab) draft_vocab_count_token(m->draft_vocab, best);
         /* the steps' own picks (greedy), the last token's logits kept: a verify that reaches it has them */
         /* DUMP: every row's logits, none of them picked on the card without them */
-        sp->greedy = !(getenv("DUMP") && *getenv("DUMP")) && (!g_capture_last_logit || n_new - 1 - s > Q38_SPEC_ROWS);
+        int max_spec = 1 + (sp->on ? (sp->depth ? sp->depth : (q38_df_on() ? Q38_SPEC_ROWS - 1 : 3)) : 0);
+        if (sp->lookup && 1 + sp->lookup_max > max_spec) max_spec = 1 + sp->lookup_max;
+        sp->greedy = !(getenv("DUMP") && *getenv("DUMP")) && (!g_capture_last_logit || n_new - 1 - s > max_spec);
         logit = q38_spec_step(m, sp, best, len - 1, n_new - 1 - s);
         picked = logit ? sp->next_tok : -1;
     }
@@ -3785,8 +3822,7 @@ int main(int argc, char **argv) {
         else if (argc > 4 && argv[4] && *argv[4])
             tokenizer_status=load_tokenizer(argv[4]);
         else {
-            char tpb[2048];snprintf(tpb,sizeof tpb,"%s/tokenizer.json",snap);
-            tokenizer_status=load_tokenizer(tpb);
+            tokenizer_status=load_tokenizer_from_dir(snap);
         }
     }
     if(tokenizer_status&&(serve_mode||!is_ref)){
@@ -5001,11 +5037,7 @@ static int qwen38_edge_engine_open(
                                    config->vocab,config->hidden);
     q38_load_gr(model,&model->final_gr,-1,NULL,0);
 
-    char tokenizer_path[4096];
-    int path_length=snprintf(tokenizer_path,sizeof tokenizer_path,
-                             "%s/tokenizer.json",options->model_dir);
-    if(path_length<0||(size_t)path_length>=sizeof tokenizer_path||
-       load_tokenizer(tokenizer_path)) {
+    if(load_tokenizer_from_dir(options->model_dir)) {
         qwen38_edge_engine_destroy(engine);
         return coli_edge_adapter_error(error,error_size,
                                        "cannot load Qwen3.8 tokenizer");
