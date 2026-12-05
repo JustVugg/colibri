@@ -229,8 +229,10 @@ static int q38cc_attn_at(const Cfg *c, int i) { return i < c->layers ? c->is_att
 /* the MTP head's layer beside the chain: the model has the head, Q38_MTP=0 does not turn it off and
  * Q38_MTP_CHAIN=0 does not keep it on the CPU (unset, the engine keeps its drafts where the head's
  * routed experts reached the card too: q38cc_head_on_card) */
+static int g_q38cc_mtp_fit_off;   /* q38cc_reserve_fit left the head off the card: the reserve did not fit with it */
 static int q38cc_mtp_planned(Model *m) {
     const char *e = getenv("Q38_MTP"), *k = getenv("Q38_MTP_CHAIN");
+    if (g_q38cc_mtp_fit_off && !(e && *e == '1') && !(k && *k == '1')) return 0;
     return m->mtp && !(e && *e == '0') && !(k && *k == '0');
 }
 static int q38cc_dm_able(Q38CChain *ch, Model *m);
@@ -244,8 +246,10 @@ static unsigned long long g_q38cc_mtp_rows;   /* the MTP head's rows the chain r
  * experts the card leaves run on the CPU, a round trip a matrix: Qwen3.8-Flash-Next IQ2_XS on
  * an RTX PRO 4000, prompt 19-21 and decode 11.6 tok/s, against 185-187 and 47-48 with it) */
 static int q38cc_env_on(void) { const char *e = getenv("COLI_CUDA_CHAIN"); return e && *e ? *e == '1' : g_q38_gguf; }
+static int g_q38cc_rows_fit;   /* the rows q38cc_reserve_fit lowered a chunk to (0: the default's) */
 static int q38cc_rows_env(void) {
     const char *e = getenv("COLI_CUDA_CHAIN_ROWS");
+    if (!(e && *e) && g_q38cc_rows_fit) return g_q38cc_rows_fit;
     /* a chunk reads every pooled expert over the bus once: at 512 rows a 1628-token prompt read them four times
      * (90.8 GB on an RTX 4090), at 2048 once (22.8 GB), 148.7 -> 352.4 tok/s. Each row keeps ~0.6 MiB of the
      * card for the chain (q38cc_reserve_bytes): 2048 rows hold 0.9 GiB more than 512, fewer experts there */
@@ -261,10 +265,11 @@ static int q38cc_layer_major(void) {
 /* a prompt run layer by layer goes in segments of this many rows (whole chunks, at least one):
  * a segment's streams on the device (hyper_all) stay bounded whatever the prompt's length.
  * COLI_CUDA_CHAIN_LAYERWISE_ROWS sets it (tests: two segments of a short prompt) */
+static int g_q38cc_lm_fit;   /* the segment q38cc_reserve_fit lowered it to (0: the default's) */
 static int q38cc_lm_rows(void) {
     static int r = -1;
-    if (r < 0) { const char *e = getenv("COLI_CUDA_CHAIN_LAYERWISE_ROWS"); r = e && atoi(e) > 0 ? atoi(e) : 8192; }
-    return r;
+    if (r < 0) { const char *e = getenv("COLI_CUDA_CHAIN_LAYERWISE_ROWS"); r = e && atoi(e) > 0 ? atoi(e) : 0; }
+    return r ? r : g_q38cc_lm_fit ? g_q38cc_lm_fit : 8192;
 }
 /* a prompt of up to this many rows may compute its pooled experts on the CPU (q38cc_pool_groups)
  * while the card computes its own (q38cc_pc_take decides): COLI_CUDA_CHAIN_POOL_CPU_ROWS sets
