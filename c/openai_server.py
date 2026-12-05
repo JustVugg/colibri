@@ -5925,6 +5925,15 @@ def anthropic_tools(body):
         for index, tool in enumerate(raw):
             if not isinstance(tool, dict):
                 raise APIError(400, "Each tool must be an object.", f"tools.{index}")
+            kind = tool.get("type")
+            if kind is not None and kind != "custom":
+                # A versioned type (web_search_20250305, computer_20250124, ...) asks for
+                # Anthropic's server-side execution; translating it into a plain function
+                # would hand the model a tool nobody runs. Refuse it by name instead.
+                shown = kind if isinstance(kind, str) else str(kind)
+                raise APIError(400, f"Tool type `{shown}` is not supported: Anthropic server "
+                               "tools do not run on this server. Use `custom` or omit `type`.",
+                               f"tools.{index}.type", "unsupported_value")
             name = tool.get("name")
             if not isinstance(name, str) or not name:
                 raise APIError(400, "Each tool requires a string `name`.", f"tools.{index}.name")
