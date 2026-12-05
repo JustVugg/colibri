@@ -51,6 +51,7 @@
 #include "tok.h"
 #include "serve_codec.h"
 #include "serve_poll.h"
+#include "route_trace.h"   /* the routing history (.coli_usage): the expert tier's warm start */
 #ifdef COLI_CUDA
 #include "backend_cuda.h"
 #include "cu_tier.h"   /* the routed experts on the CUDA device: the shared tier (vk_tier.c over CUDA) */
@@ -794,6 +795,25 @@ static void model_reset(Model *m) {
         m->layers[l].idx_n_pooled = 0;
 }
 
+/* The routing history: every routed choice counted (rt_route in apply_ffn), read at start
+ * from COLI_USAGE or <model>/.coli_usage and written back at exit (USAGE_SAVE=0: read only),
+ * so the CUDA tier starts with the experts this machine's use routes most. */
+static char g_hy4_usage[2100];
+static void hy4_usage_save(void) { if (g_hy4_usage[0]) rt_save(g_hy4_usage, 0); }
+static void hy4_usage_init(const Model *m, const char *snap) {
+    const Cfg *c = &m->c;
+    if (c->n_routed < 1) return;
+    rt_init("hy4_flash", c->n_layers, c->n_routed);
+    for (int l = 0; l < c->first_k_dense && l < c->n_layers; l++) rt_drop_row(l);
+    rt_drop_row(c->n_layers);   /* the inclusive extra row: no routed MTP layer here */
+    const char *up = getenv("COLI_USAGE");
+    if (up && *up) snprintf(g_hy4_usage, sizeof g_hy4_usage, "%s", up);
+    else snprintf(g_hy4_usage, sizeof g_hy4_usage, "%s/.coli_usage", snap);
+    int64_t history = rt_load(g_hy4_usage);
+    if (history > 0) fprintf(stderr, "[USAGE] expert history: %lld selections (%s)\n", (long long)history, g_hy4_usage);
+    atexit(hy4_usage_save);
+}
+
 static void model_load(Model *m, const char *snap, int ctx_override, double ram_gb) {
     memset(m, 0, sizeof(*m));
     cfg_load(&m->c, snap);
@@ -986,6 +1006,8 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
         m->sel_toks   = (int *)xmalloc((size_t)c->ctx * sizeof(int), "sel_toks");
     }
 
+    hy4_usage_init(m, snap);
+
 #ifdef COLI_CUDA
     {
         const char *cu_env = getenv("COLI_CUDA");
@@ -1081,7 +1103,35 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                                     .max_rows = m->rows_cap * k_cap,
                                     .ram_reserve = (size_t)m->ecache.cap * est_exp_bytes,
                                     .dense_bytes = dense_b + reserve_b};
-                    m->cu_tier = cut_init(&vc, NULL);
+                    m->cu_tier = cut_init(&vc, rt_counts_all());
+                }
+                /* warm start: the history's experts (and, with COLI_VK_TIER_FILL, more) read in
+                 * parallel and put before the first prompt; COLI_VK_TIER_WARM=0 lets the tier
+                 * fill as experts pass by */
+                const char *warm = getenv("COLI_VK_TIER_WARM");
+                if (m->cu_tier && !(warm && *warm == '0')) {
+                    const int all = c->n_layers * c->n_routed;
+                    int *pl = (int *)xmalloc((size_t)all * sizeof(int), "warm layers");
+                    int *pe = (int *)xmalloc((size_t)all * sizeof(int), "warm experts");
+                    const int n = cut_plan(pl, pe, all);
+                    const double t0 = now_s();
+                    #pragma omp parallel for schedule(dynamic, 1)
+                    for (int i = 0; i < n; i++) {
+                        ExpSlot tmp;
+                        memset(&tmp, 0, sizeof tmp);
+                        char nm[256];
+                        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.gate_proj.weight", pl[i], pe[i]);
+                        mat_load(&m->S, nm, &tmp.gate, 1);
+                        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.up_proj.weight", pl[i], pe[i]);
+                        mat_load(&m->S, nm, &tmp.up, 1);
+                        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.down_proj.weight", pl[i], pe[i]);
+                        mat_load(&m->S, nm, &tmp.down, 1);
+                        VktExpertSrc vs = hy4_tier_src(&tmp);
+                        cut_put(pl[i], pe[i], &vs);
+                        mat_free(&tmp.gate); mat_free(&tmp.up); mat_free(&tmp.down);
+                    }
+                    if (n > 0) { cut_put_done(); cut_warm_report("hy4_flash", n, now_s() - t0); }
+                    free(pl); free(pe);
                 }
                 free(lgu); free(ldn);   /* read during cut_init only */
 
@@ -1600,6 +1650,7 @@ static void apply_ffn(Model *m, Layer *ly, const float *cur, float *out, int lay
             for (int k = 0; k < k_act; k++) top_w[k] *= inv;
         }
         for (int k = 0; k < k_act; k++) top_w[k] *= c->routed_scale;
+        rt_route(layer_idx, s, top_id, top_w, k_act);
     }
 
     /* Optional latent down-projection */
