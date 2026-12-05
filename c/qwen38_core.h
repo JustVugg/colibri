@@ -20,6 +20,7 @@
 #include "spec_draft.h"   /* prompt-lookup drafts and the gate that decides when drafting pays */
 #include "draft_vocab.h"  /* the tokens the MTP head scores for a draft (Q38_MTP_VOCAB) */
 #include "expert_ffn.h"   /* the int4-g64 routed experts (experts-int4g64/ sidecar) run through its f32 kernel */
+#include "spin_pool.h"     /* the decode step's small matmuls on a spinning team (MinGW libgomp: ~30-120 us a region) */
 #include "fma_compat.h"   /* coli_fmaf: fmaf where the CPU fuses, else a vectorizable exact product (#2606) */
 #include "int2_g32.h"     /* the int2-g32 routed experts (experts-int2g32/ sidecar) */
 #include "lowbit_g16.h"   /* the int2-g16 and int3-g16 routed experts (experts-int2g16/, experts-int3g16/) */
@@ -511,13 +512,15 @@ static int q38_fp8_vector_on(void) {
     if(v<0){ const char *e=getenv("Q38_FP8_KERNEL"); v=!(e&&!strcmp(e,"scalar")); }
     return v;
 }
+/* a matmul's arguments for its row-range kernel on the spinning team (sp_for) */
+typedef struct { float *y; const float *x; const uint8_t *q8; const float *bscale; int S,I,O; const float **xr; } Q38MM;
 #ifdef __AVX2__
 #define Q38_FP8_ROWS 8
-static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
-                               const float *bscale,int S,int I,int O) {
+static void q38_fp8_vec_rows(void *ctx,int lo,int hi) {
+    const Q38MM *mm=(const Q38MM*)ctx; float *y=mm->y; const float *x=mm->x; const uint8_t *q8=mm->q8;
+    const float *bscale=mm->bscale; int S=mm->S,I=mm->I,O=mm->O;
     int64_t nblkI=fp8_nblk(I);
-    #pragma omp parallel for schedule(static)
-    for(int o=0;o<O;o++){
+    for(int o=lo;o<hi;o++){
         const uint8_t *w=q8+(int64_t)o*I;
         const float *scl=bscale+((int64_t)o/FP8_BLOCK)*nblkI;
         if(S==1){
@@ -529,7 +532,7 @@ static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
                 for(;i+8<=blen;i+=8)
                     acc=_mm256_fmadd_ps(e4m3_decode8(w+base+i),_mm256_loadu_ps(x+base+i),acc);
                 float part=hsum256(acc);
-                for(;i<blen;i++)part+=e4m3_decode(w[base+i])*x[base+i];
+                for(;i<blen;i++)part=fmaf(e4m3_decode(w[base+i]),x[base+i],part);   /* fmaf as below: gcc must not contract one tail and not the other */
                 a+=(double)part*scl[bi];
             }
             y[o]=(float)a; continue;
@@ -548,13 +551,17 @@ static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
                     for(;k+8<=blen;k+=8)
                         acc=_mm256_fmadd_ps(_mm256_loadu_ps(wf+k),_mm256_loadu_ps(xs+k),acc);
                     float part=hsum256(acc);
-                    for(;k<blen;k++)part+=wf[k]*xs[k];
+                    for(;k<blen;k++)part=fmaf(wf[k],xs[k],part);
                     a[r]+=(double)part*sc;
                 }
             }
             for(int r=0;r<ns;r++)y[(int64_t)(s0+r)*O+o]=(float)a[r];
         }
     }
+}
+static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
+                               const float *bscale,int S,int I,int O) {
+    Q38MM mm={y,x,q8,bscale,S,I,O,NULL}; sp_for(O,q38_fp8_vec_rows,&mm);
 }
 #endif
 static void q38_matmul_fp8(float *y,const float *x,const uint8_t *q8,const float *bscale,
@@ -572,15 +579,12 @@ static void q38_matmul_fp8(float *y,const float *x,const uint8_t *q8,const float
  * fixtures) keeps its tail in pairs and finishes with the last group's scale.
  * Each output row is computed the same way whatever S is, so decode and the
  * prefill batch give the same bits. */
-static void q38_matmul_int4g64(float *y,const float *x,const uint8_t *codes,
-                               const float *scales,int S,int I,int O) {
+static void q38_int4g64_rows(void *ctx,int lo,int hi) {
+    const Q38MM *mm=(const Q38MM*)ctx; float *y=mm->y; const uint8_t *codes=mm->q8;
+    const float *scales=mm->bscale; const float **xs_rows=mm->xr; int S=mm->S,I=mm->I,O=mm->O;
     int64_t row_bytes=q38_int4_row_bytes(I),groups=q38_int4_groups(I);
     int body=I/XF_BLOCK*XF_BLOCK;
-    const float **xs_rows=(const float**)malloc((size_t)(S>0?S:1)*sizeof(float*));
-    if(!xs_rows){fprintf(stderr,"OOM int4 rows\n");exit(1);}
-    for(int s=0;s<S;s++)xs_rows[s]=x+(int64_t)s*I;
-    #pragma omp parallel for schedule(static)
-    for(int o=0;o<O;o++){
+    for(int o=lo;o<hi;o++){
         const uint8_t *w=codes+(int64_t)o*row_bytes;
         const float *sc=scales+(int64_t)o*groups;
         /* every row at once: the nibbles widened once, each row's bits xf_dot_f32's */
@@ -594,6 +598,13 @@ static void q38_matmul_int4g64(float *y,const float *x,const uint8_t *codes,
             y[(int64_t)s*O+o]=coli_fmaf(tail,sc[groups-1],y[(int64_t)s*O+o]);
         }
     }
+}
+static void q38_matmul_int4g64(float *y,const float *x,const uint8_t *codes,
+                               const float *scales,int S,int I,int O) {
+    const float **xs_rows=(const float**)malloc((size_t)(S>0?S:1)*sizeof(float*));
+    if(!xs_rows){fprintf(stderr,"OOM int4 rows\n");exit(1);}
+    for(int s=0;s<S;s++)xs_rows[s]=x+(int64_t)s*I;
+    Q38MM mm={y,x,codes,scales,S,I,O,xs_rows}; sp_for(O,q38_int4g64_rows,&mm);
     free(xs_rows);
 }
 
@@ -704,6 +715,52 @@ static void q38_xf16_rows(float *y,int ys,const Q38Weight *w,const gq_act *ga,in
     }
 }
 #endif
+/* The trunk's int8 rows on the spinning team: matmul_q_idot's arithmetic row by row, and a
+ * decode's interleaved groups as matmul_q_idot_r16 runs them (its static split); a prompt's
+ * groups keep its dynamic schedule. Integer sums, then the same scaling: the same bits. */
+typedef struct { float *y; const int8_t *xq; const float *sx; const int32_t *xsum; const int8_t *q; const float *sc; int S,I,O; } Q38QMM;
+static void q38_idot_rows(void *ctx,int lo,int hi) {
+    const Q38QMM *m=(const Q38QMM*)ctx; int S=m->S,I=m->I,O=m->O;
+    for(int o=lo;o<hi;o++){
+        const int8_t *w=m->q+(int64_t)o*I; float sc=m->sc[o];
+        for(int s0=0;s0<S;s0+=IDOT_MAX_ROWS){   /* matmul_q_idot's body */
+            int n=S-s0<IDOT_MAX_ROWS?S-s0:IDOT_MAX_ROWS; int32_t d[IDOT_MAX_ROWS];
+            if(n==1)d[0]=dot_i8i8(w,m->xq+(int64_t)s0*I,I);
+            else dot_i8i8_rows(w,m->xq+(int64_t)s0*I,I,n,d);
+            for(int r=0;r<n;r++)m->y[(int64_t)(s0+r)*O+o]=(float)d[r]*sc*m->sx[s0+r];
+        }
+    }
+}
+static void q38_matmul_q_idot(float *y,const int8_t *xq,const float *sx,const int8_t *q,
+                              const float *scale,int S,int I,int O) {
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
+    if(S>=2){ matmul_q_idot_mm(y,xq,sx,q,scale,S,I,O); return; }
+#endif
+    Q38QMM mm={y,xq,sx,NULL,q,scale,S,I,O}; sp_for(O,q38_idot_rows,&mm);
+}
+#ifdef IDOT_R16
+static void q38_r16_groups(void *ctx,int lo,int hi) {
+    const Q38QMM *m=(const Q38QMM*)ctx; int S=m->S,I=m->I,O=m->O;
+    for(int g=lo;g<hi;g++){   /* matmul_q_idot_r16's decode loop */
+        const int8_t *grp=m->q+(size_t)g*16*I; const float *sc=m->sc+16*g;
+        for(int s0=0;s0<S;s0+=8){
+            const int n=S-s0<8?S-s0:8; float *ys=m->y+(size_t)s0*O+16*g;
+            const int8_t *xs=m->xq+(size_t)s0*I; const float *sxs=m->sx+s0; const int32_t *xss=m->xsum+s0;
+            switch(n){
+            case 1: i8r16_group(ys,O,grp,sc,xs,sxs,xss,I,1); break;
+            case 2: i8r16_group(ys,O,grp,sc,xs,sxs,xss,I,2); break;
+            case 3: i8r16_group(ys,O,grp,sc,xs,sxs,xss,I,3); break;
+            default: i8r16_group(ys,O,grp,sc,xs,sxs,xss,I,n); break;
+            }
+        }
+    }
+}
+static void q38_matmul_q_idot_r16(float *y,const int8_t *xq,const float *sx,const int32_t *xsum,
+                                  const int8_t *q,const float *scale,int S,int I,int O) {
+    if(S>=4){ matmul_q_idot_r16(y,xq,sx,xsum,q,scale,S,I,O); return; }
+    Q38QMM mm={y,xq,sx,xsum,q,scale,S,I,O}; sp_for(O/16,q38_r16_groups,&mm);
+}
+#endif
 static void q38_weight_matmul(float *y,const float *x,const Q38Weight *weight,
                               int S,int I,int O) {
     /* Every CPU kernel below computes a row the same way whatever S is, so an
@@ -767,13 +824,13 @@ static void q38_weight_matmul(float *y,const float *x,const Q38Weight *weight,
             int32_t xsum[64],*xs=S<=64?xsum:(int32_t*)malloc((size_t)S*sizeof(int32_t));
             if(!xs){fprintf(stderr,"OOM activation quantization\n");exit(1);}
             for(int s=0;s<S;s++){int32_t t=0;const int8_t *r=xq+(int64_t)s*I;for(int i=0;i<I;i++)t+=r[i];xs[s]=t;}
-            matmul_q_idot_r16(y,xq,sx,xs,weight->q8,weight->q8sc,S,I,O);
+            q38_matmul_q_idot_r16(y,xq,sx,xs,weight->q8,weight->q8sc,S,I,O);
             if(xs!=xsum)free(xs);
             free(xq);free(sx);
             return;
         }
 #endif
-        matmul_q_idot(y,xq,sx,weight->q8,weight->q8sc,S,I,O);
+        q38_matmul_q_idot(y,xq,sx,weight->q8,weight->q8sc,S,I,O);
         free(xq);free(sx);
         return;
     }

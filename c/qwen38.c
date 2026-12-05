@@ -3688,6 +3688,7 @@ int main(int argc, char **argv) {
      * the hot team (omp_tune.h), which re-runs the engine once with libgomp's settings. */
     coli_omp_hot_team(argv, "qwen38", coli_omp_env_on("COLI_CUDA") || coli_omp_env_on("COLI_METAL"));
     coli_omp_tune_threads("qwen38");
+    sp_init();   /* the spinning team's size is this thread's choice, whichever thread dispatches first */
     /* The sampler draws from libc's rand() (glibc seeds it with 1: the same sequence every run);
      * SEED seeds it as on qwen36, mimo, inkling and deepseek_v41 (coli_env.h). */
     { const char *seed = getenv("SEED");
@@ -3898,7 +3899,7 @@ int main(int argc, char **argv) {
     /* COLI_CUDA_CHAIN=1: every layer on the device as one chain (qwen38_cuda_chain.h), set up
      * now that the tier placed the trunk and the CPU holds its int8 rows (the chain's own
      * copies of the rest come from the same bytes) */
-    if (q38cc_env_on() && q38cc_setup(&m, g_q38_mux_slots)) { g_cuda_chain=1; atexit(cc_shutdown); }
+    if (q38cc_env_on() && q38cc_setup(&m, g_q38_mux_slots)) { g_cuda_chain=1; atexit(cc_shutdown); sp_quiet(); }   /* the chain's threads spin: the team sleeps between its CPU jobs */
     q38_df_attach(&m);   /* COLI_DFLASH=<dir>: DFlash2's drafter, in the MTP head's place */
     /* The MTP head stays on the CPU beside the CUDA chain, and its drafts cost more than they
      * save there (an RTX PRO 4000, Qwen3.8-Flash-Next IQ2_XS with the host pool: plain decode
