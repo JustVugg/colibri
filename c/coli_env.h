@@ -388,6 +388,8 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_SERVE_ALL_STOPS",             CE_STR   , CE_ALL | CE_COLIBRI | CE_OLMOE, 0             , NULL},
     {"COLI_SLAB_SHRINK",                 CE_BOOL  , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_SPEC_GATE", CE_INT, CE_COLIBRI | CE_QWEN | CE_QWEN38, 0, NULL},
+    {"COLI_SPIN_POOL", CE_BOOL, CE_QWEN38, 0, NULL},
+    {"COLI_SPIN_POOL_US", CE_INT, CE_QWEN38, 0, NULL},
     {"COLI_SSD_FAST_GBS",                CE_FLOAT , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_TEAM_PIN", CE_BOOL, CE_GLM53 | CE_DSV41, 0, NULL},
     {"COLI_TEMP", CE_FLOAT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_MIMO | CE_HY4, CE_LAUNCHER, NULL},
