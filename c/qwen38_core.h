@@ -1080,7 +1080,7 @@ static void q38_load_cfg(Cfg *c,const char *snap) {
         const char *s=lt->kids[i]->t==J_STR?lt->kids[i]->str:NULL;
         if(!s){fprintf(stderr,"invalid layer_types[%d]\n",i);exit(1);}
         if(!strcmp(s,"linear_attention")) c->is_attn[i]=0;
-        else if(!strcmp(s,"full_attention")||!strcmp(s,"qwen_sparse_attention")) c->is_attn[i]=1;
+        else if(!strcmp(s,"full_attention")||!strcmp(s,"qwen_sparse_attention")||!strcmp(s,"indexed_attention")) c->is_attn[i]=1;
         else {fprintf(stderr,"unsupported layer type %s\n",s);exit(1);}
     }
     /* The MTP head is described next to the text model (or at the root of a
@@ -1101,7 +1101,7 @@ static void q38_load_cfg(Cfg *c,const char *snap) {
                 for(int i=0;i<types->len;i++){
                     const char *s=types->kids[i]->t==J_STR?types->kids[i]->str:"";
                     /* the head's one layer is an attention layer; anything else is a head this engine does not have */
-                    if(strcmp(s,"full_attention")&&strcmp(s,"qwen_sparse_attention")) c->mtp_layers=-1;
+                    if(strcmp(s,"full_attention")&&strcmp(s,"qwen_sparse_attention")&&strcmp(s,"indexed_attention")) c->mtp_layers=-1;
                 }
         }
         jval *dedicated=json_get(tc,"mtp_use_dedicated_embeddings"); if(!dedicated) dedicated=json_get(root,"mtp_use_dedicated_embeddings");

@@ -14,6 +14,8 @@
 
 static const char *directory = "test_qwen38_config_tmp";
 static const char *config_hc_count = "4";
+static const char *config_qsa_kind = "qwen_sparse_attention";
+static const char *config_mtp = "";
 
 static int write_config(const char *hidden_act,const char *gate,
                         const char *attention_bias,const char *tie,
@@ -46,10 +48,10 @@ static int write_config(const char *hidden_act,const char *gate,
         "\"linear_conv_kernel_dim\":2,"
         "\"ple_embed_dim\":8,\"ple_conv_kernel_size\":2,"
         "\"ngram_size\":3,\"heads_per_ngram\":1,\"split_ngram_parts\":1,"
-        "\"ple_layer_ids\":[%s],"
-        "\"layer_types\":[\"linear_attention\",\"qwen_sparse_attention\"]}",
+        "\"ple_layer_ids\":[%s],%s"
+        "\"layer_types\":[\"linear_attention\",\"%s\"]}",
         hidden_act,gate_field,attention_bias,tie,rope_type,partial,
-        config_hc_count,norm_topk,key_dim,ple_layer);
+        config_hc_count,norm_topk,key_dim,ple_layer,config_mtp,config_qsa_kind);
     return written<0||fclose(file)!=0?-1:0;
 }
 
@@ -98,6 +100,13 @@ int main(void){
     CHECK(valid_config()==0);
     Cfg config;q38_load_cfg(&config,directory);q38_validate_cfg(&config);
     CHECK(config.rotary_dim==2);free(config.is_attn);
+    /* transformers > 5.16.1 saves the QSA layer (and the MTP head's) as indexed_attention */
+    config_qsa_kind="indexed_attention";
+    config_mtp="\"mtp_num_hidden_layers\":1,\"mtp\":{\"layer_types\":[\"indexed_attention\"]},";
+    CHECK(valid_config()==0);
+    q38_load_cfg(&config,directory);q38_validate_cfg(&config);
+    CHECK(!config.is_attn[0]&&config.is_attn[1]&&config.mtp_layers==1);free(config.is_attn);
+    config_qsa_kind="qwen_sparse_attention";config_mtp="";
     char *arena=NULL;jval *reference=json_parse(
         "{\"schema_version\":2,\"final_logits\":[0.0]}",&arena);
     CHECK(read_reference_logits(reference,1)!=NULL);
