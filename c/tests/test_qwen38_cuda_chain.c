@@ -178,9 +178,17 @@ static void t_host_share(void) {
     tk(!ok && !late, "a frame lost after a hybrid wait: the device let go, the forward lost");
     ok = t_hybrid_forward(2, 2, -1, -1, &late);
     tk(ok && !late, "a forward after a lost one: the thread's books start clean");
+    g_q38cc_hs_state = 1;
+    {
+        Q38CChain tc = {0};
+        tc.dm_on = 1;
+        tk(q38cc_hs_on(&tc, 40) == 1, "prompt chunk (n > Q38CC_DM_ROWS) uses the host-share thread");
+    }
     g_q38cc_hs_state = -1;   /* COLI_CUDA_CHAIN_HOST_THREAD=0 (read once: set as its read would) */
     ok = t_hybrid_forward(2, 2, -1, -1, &late);
-    tk(late, "COLI_CUDA_CHAIN_HOST_THREAD=0, the share served once the next layer is recorded: the device waits out its bound (the stall)");
+    tk(q38cc_serve_lag() ? late : (ok && !late),
+       q38cc_serve_lag() ? "COLI_CUDA_CHAIN_HOST_THREAD=0, the share served once the next layer is recorded: the device waits out its bound (the stall)"
+                         : "COLI_CUDA_CHAIN_HOST_THREAD=0 with serve_lag=0: served before recording behind the wait, no stall");
     g_q38cc_hs_state = 1;
     fake_chain_up = 0;
     fake_chain_table = saved;

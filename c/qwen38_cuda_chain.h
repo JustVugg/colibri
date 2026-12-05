@@ -3329,9 +3329,22 @@ static void *q38cc_hs_main(void *arg) {
     }
     return NULL;
 }
+static int q38cc_serve_lag(void) {
+    static int lag = -1;
+    if (lag < 0) {
+        const char *e = getenv("COLI_CUDA_CHAIN_SERVE_LAG");
+#ifdef _WIN32
+        lag = e && *e ? atoi(e) != 0 : 0;
+#else
+        lag = e && *e ? atoi(e) != 0 : 1;
+#endif
+    }
+    return lag;
+}
 /* a step of n rows hands its shares to the thread (COLI_CUDA_CHAIN_HOST_THREAD read once) */
 static int q38cc_hs_on(Q38CChain *ch, int n) {
-    if (n > Q38CC_DM_ROWS || !ch->dm_on) return 0;
+    (void)n;
+    if (!ch->dm_on) return 0;
     if (g_q38cc_hs_state == 0) {
         const char *e = getenv("COLI_CUDA_CHAIN_HOST_THREAD");
         g_q38cc_hs_state = e && *e == '0' ? -1 : 2;
@@ -3345,7 +3358,7 @@ static int q38cc_hs_up(void) {
         g_q38cc_hs_state = -1;
         pthread_mutex_init(&g_q38cc_hs.mx, NULL); pthread_cond_init(&g_q38cc_hs.cv, NULL);
         if (!pthread_create(&g_q38cc_hs.th, NULL, q38cc_hs_main, &g_q38cc_hs)) { pthread_detach(g_q38cc_hs.th); g_q38cc_hs_state = 1; }
-        fprintf(stderr, "[chain] qwen38: a decode step's host shares on %s (COLI_CUDA_CHAIN_HOST_THREAD=0: the recording thread's)\n",
+        fprintf(stderr, "[chain] qwen38: a hybrid step's host shares on %s (COLI_CUDA_CHAIN_HOST_THREAD=0: the recording thread's)\n",
                 g_q38cc_hs_state == 1 ? "a thread of their own" : "the recording thread (its thread did not start)");
     }
     return g_q38cc_hs_state == 1;
@@ -3393,12 +3406,17 @@ static void q38cc_hs_lost(Q38CChain *ch) {
 /* a framed layer i of a step of n rows (q38cc_forward): q38cc_dm_layer, its share handed over at the
  * signal where sv or hs take it (*hs_used: the thread has one); else the hybrid layer before's share
  * (*pend_i, *pend_v) served now, this layer recorded, and this layer's left for the next */
+static int q38cc_frame_begin(Q38CChain *ch);
 static int q38cc_dm_step(Q38CChain *ch, Model *m, Layer *l, int i, int n, Q38CCSrv *sv, int hs, int *pend_i, unsigned *pend_v,
                          int *hs_used) {
     unsigned v = 0; int posted = 0;
     int ok = q38cc_dm_layer(ch, m, l, i, n, &v, sv, hs, &posted);
     if (posted == 2) *hs_used = 1;
     if (ok && *pend_v) ok = q38cc_dm_serve(ch, m, *pend_i, n, *pend_v);
+    if (ok && v && !hs && !q38cc_serve_lag()) {
+        ok = cc_submit(0) && q38cc_dm_serve(ch, m, i, n, v) && q38cc_frame_begin(ch);
+        v = 0;
+    }
     *pend_i = i; *pend_v = v;
     return ok;
 }
@@ -4913,6 +4931,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
             ok = ok && cc_submit(1);   /* A1 */
             m->timers.seconds[Q38_TM_DENSE_MATMUL] += now_s() - t0; ch->wait_ms += (now_s() - t0) * 1e3;
             if (!ok) break;
+            if (hs_used) { ok = q38cc_hs_join(0); hs_used = 0; if (!ok) break; }
             if (mx) q38cc_kv_down_mx(ch, m, i, n, c0); else q38cc_kv_down(ch, m, i, n, pb);
             ok = q38cc_frame_begin(ch) && q38cc_shared(ch, m, l, i, n) && cc_submit(0);   /* A2 */
             double t1 = now_s();
