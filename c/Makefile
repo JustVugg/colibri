@@ -2494,6 +2494,11 @@ tests/test_dsv41_hc_post_team$(EXE): tests/test_dsv41_hc_post_team.c deepseek_v4
 tests/test_qwen38_idot$(EXE): tests/test_qwen38_idot.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
+# bench_q38_cpu: microbenchmark of qwen38's CPU matmuls (FP8 and MXFP4 routed experts, the
+# int8 trunk), NOT a test gate. Build on demand: make tests/bench_q38_cpu
+tests/bench_q38_cpu$(EXE): tests/bench_q38_cpu.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
 # The token list of qwen38's MTP head (draft_vocab.h), with no model.
 tests/test_draft_vocab$(EXE): tests/test_draft_vocab.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
@@ -3833,6 +3838,9 @@ tests/test_moe_gs_guard$(EXE): tests/test_moe_gs_guard.c colibri.c $(VK_OBJ)
 	$(CC) $(CFLAGS) $< $(VK_OBJ) -o $@ $(LDFLAGS)
 
 tests/test_omp_tune$(EXE): tests/test_omp_tune.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_spin_pool$(EXE): tests/test_spin_pool.c spin_pool.h
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_env_registry$(EXE): tests/test_env_registry.c
