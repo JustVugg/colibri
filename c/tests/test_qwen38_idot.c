@@ -151,6 +151,21 @@ int main(void){
             for(int r=0;r<S;r++){ q38_matmul_fp8_vec(y1,x+(int64_t)r*I,q,sc,1,I,O); d+=memcmp(y1,yS+(int64_t)r*O,(size_t)O*sizeof(float))!=0; }
             char what[96]; snprintf(what,sizeof what,"AVX2 FP8 kernel, I=%d: S=%d and S=1 give each row the same bytes",I,S);
             ck(d==0,what);
+#ifdef Q38_FP8_512
+            __builtin_cpu_init();   /* not q38_fp8_512_on: the scalar check above cached it off */
+            if(__builtin_cpu_supports("avx512f")&&__builtin_cpu_supports("avx512bw")&&
+               __builtin_cpu_supports("avx512vl")&&__builtin_cpu_supports("avx512dq")){
+                float *ref=malloc((size_t)S*O*sizeof(float));
+                matmul_fp8(ref,x,q,sc,S,I,O);
+                q38_matmul_fp8_512(yS,x,q,sc,S,I,O); d=0;
+                snprintf(what,sizeof what,"AVX-512 FP8 kernel, I=%d: within float summation order of the table kernel",I);
+                ck(rel_gap(yS,ref,S*O)<1e-5,what);
+                for(int r=0;r<S;r++){ q38_matmul_fp8_512(y1,x+(int64_t)r*I,q,sc,1,I,O); d+=memcmp(y1,yS+(int64_t)r*O,(size_t)O*sizeof(float))!=0; }
+                snprintf(what,sizeof what,"AVX-512 FP8 kernel, I=%d: S=%d and S=1 give each row the same bytes",I,S);
+                ck(d==0,what);
+                free(ref);
+            } else printf("  skip AVX-512 FP8 kernel: not on this CPU\n");
+#endif
             free(q); free(sc); free(x); free(yS); free(y1);
         }
     }

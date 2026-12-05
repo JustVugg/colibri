@@ -564,8 +564,102 @@ static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
     Q38MM mm={y,x,q8,bscale,S,I,O,NULL}; sp_for(O,q38_fp8_vec_rows,&mm);
 }
 #endif
+/* The same kernel 16 bytes at a time on AVX-512 (Zen 4/5, Intel server cores), picked at run
+ * time so the x86-64-v3 build keeps its baseline: the bytes decode to the same floats, a
+ * block's partial sum runs over 16 lanes in two accumulators instead of 8 in one (only the
+ * float summation order inside a block differs from the AVX2 kernel; the blocks still add in
+ * double), and decode and the batch path sum a block the same way, so a row has the same
+ * bits whatever S is. Q38_FP8_KERNEL=avx2 keeps the AVX2 kernel; COLI_ISA caps it too. */
+static int q38_isa_cap(void);
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(_MSC_VER)
+#define Q38_FP8_512 1
+#define Q38_T512 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,fma")))
+Q38_T512 static inline __m512 q38_e4m3_decode16(const uint8_t *p) {
+    __m512i b=_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)p));
+    __m512i low=_mm512_and_si512(b,_mm512_set1_epi32(0x7F));
+    __m512i bits=_mm512_or_si512(_mm512_slli_epi32(_mm512_and_si512(b,_mm512_set1_epi32(0x80)),24),
+                                 _mm512_slli_epi32(low,20));
+    __m512 v=_mm512_mul_ps(_mm512_castsi512_ps(bits),_mm512_set1_ps(0x1p120f));
+    return _mm512_mask_blend_ps(_mm512_cmpeq_epi32_mask(low,_mm512_set1_epi32(0x7F)),v,_mm512_set1_ps(NAN));
+}
+Q38_T512 static float q38_fp8_part512(const uint8_t *w,const float *x,int blen) {
+    __m512 a0=_mm512_setzero_ps(),a1=_mm512_setzero_ps();
+    int i=0;
+    for(;i+32<=blen;i+=32){
+        a0=_mm512_fmadd_ps(q38_e4m3_decode16(w+i),_mm512_loadu_ps(x+i),a0);
+        a1=_mm512_fmadd_ps(q38_e4m3_decode16(w+i+16),_mm512_loadu_ps(x+i+16),a1);
+    }
+    for(;i+16<=blen;i+=16)a0=_mm512_fmadd_ps(q38_e4m3_decode16(w+i),_mm512_loadu_ps(x+i),a0);
+    float part=_mm512_reduce_add_ps(_mm512_add_ps(a0,a1));
+    for(;i<blen;i++)part=fmaf(e4m3_decode(w[i]),x[i],part);
+    return part;
+}
+/* q38_fp8_part512 over a block already decoded (the batch path): the same accumulators and the
+ * same order, so a row gets the same bits whatever S is (an MTP verify replays decode steps) */
+Q38_T512 static float q38_fp8_partf512(const float *wf,const float *x,int blen) {
+    __m512 a0=_mm512_setzero_ps(),a1=_mm512_setzero_ps();
+    int i=0;
+    for(;i+32<=blen;i+=32){
+        a0=_mm512_fmadd_ps(_mm512_loadu_ps(wf+i),_mm512_loadu_ps(x+i),a0);
+        a1=_mm512_fmadd_ps(_mm512_loadu_ps(wf+i+16),_mm512_loadu_ps(x+i+16),a1);
+    }
+    for(;i+16<=blen;i+=16)a0=_mm512_fmadd_ps(_mm512_loadu_ps(wf+i),_mm512_loadu_ps(x+i),a0);
+    float part=_mm512_reduce_add_ps(_mm512_add_ps(a0,a1));
+    for(;i<blen;i++)part=fmaf(wf[i],x[i],part);
+    return part;
+}
+Q38_T512 static void q38_fp8_512_rows(void *ctx,int lo,int hi) {
+    const Q38MM *mm=(const Q38MM*)ctx; float *y=mm->y; const float *x=mm->x; const uint8_t *q8=mm->q8;
+    const float *bscale=mm->bscale; int S=mm->S,I=mm->I,O=mm->O;
+    int64_t nblkI=fp8_nblk(I);
+    for(int o=lo;o<hi;o++){
+        const uint8_t *w=q8+(int64_t)o*I;
+        const float *scl=bscale+((int64_t)o/FP8_BLOCK)*nblkI;
+        if(S==1){
+            double a=0;
+            for(int64_t bi=0;bi*FP8_BLOCK<I;bi++){
+                int base=(int)(bi*FP8_BLOCK),blen=I-base<FP8_BLOCK?I-base:FP8_BLOCK;
+                a+=(double)q38_fp8_part512(w+base,x+base,blen)*scl[bi];
+            }
+            y[o]=(float)a; continue;
+        }
+        for(int s0=0;s0<S;s0+=Q38_FP8_ROWS){
+            int ns=S-s0<Q38_FP8_ROWS?S-s0:Q38_FP8_ROWS; double a[Q38_FP8_ROWS]={0};
+            for(int64_t bi=0;bi*FP8_BLOCK<I;bi++){
+                int base=(int)(bi*FP8_BLOCK),blen=I-base<FP8_BLOCK?I-base:FP8_BLOCK,i=0;
+                float wf[FP8_BLOCK];
+                for(;i+16<=blen;i+=16)_mm512_storeu_ps(wf+i,q38_e4m3_decode16(w+base+i));
+                for(;i<blen;i++)wf[i]=e4m3_decode(w[base+i]);
+                float sc=scl[bi];
+                for(int r=0;r<ns;r++)a[r]+=(double)q38_fp8_partf512(wf,x+(int64_t)(s0+r)*I+base,blen)*sc;
+            }
+            for(int r=0;r<ns;r++)y[(int64_t)(s0+r)*O+o]=(float)a[r];
+        }
+    }
+}
+static void q38_matmul_fp8_512(float *y,const float *x,const uint8_t *q8,
+                               const float *bscale,int S,int I,int O) {
+    Q38MM mm={y,x,q8,bscale,S,I,O,NULL}; sp_for(O,q38_fp8_512_rows,&mm);
+}
+/* 1: AVX-512 usable (cpuid and the OS's ZMM state, which __builtin_cpu_supports checks), not
+ * turned off by Q38_FP8_KERNEL=avx2|scalar, and COLI_ISA allows it */
+static int q38_fp8_512_on(void) {
+    static int v=-1;
+    if(v<0){
+        const char *e=getenv("Q38_FP8_KERNEL");
+        __builtin_cpu_init();
+        v=!(e&&(!strcmp(e,"avx2")||!strcmp(e,"scalar")))&&__builtin_cpu_supports("avx512f")&&
+          __builtin_cpu_supports("avx512bw")&&__builtin_cpu_supports("avx512vl")&&__builtin_cpu_supports("avx512dq")&&
+          q38_isa_cap()>=3;
+    }
+    return v;
+}
+#endif
 static void q38_matmul_fp8(float *y,const float *x,const uint8_t *q8,const float *bscale,
                            int S,int I,int O) {
+#ifdef Q38_FP8_512
+    if(q38_fp8_512_on()){ q38_matmul_fp8_512(y,x,q8,bscale,S,I,O); return; }
+#endif
 #ifdef __AVX2__
     if(q38_fp8_vector_on()){ q38_matmul_fp8_vec(y,x,q8,bscale,S,I,O); return; }
 #endif
