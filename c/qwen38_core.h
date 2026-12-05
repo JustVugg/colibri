@@ -513,7 +513,7 @@ static int q38_fp8_vector_on(void) {
     return v;
 }
 /* a matmul's arguments for its row-range kernel on the spinning team (sp_for) */
-typedef struct { float *y; const float *x; const uint8_t *q8; const float *bscale; int S,I,O; const float **xr; } Q38MM;
+typedef struct { float *y; const float *x; const uint8_t *q8; const float *bscale; int S,I,O; const float **xr; const uint8_t *e8; } Q38MM;
 #ifdef __AVX2__
 #define Q38_FP8_ROWS 8
 /* Sixteen e4m3 bytes through F16C (x86-64-v3): ((b<<8)&0x8000)|((b<<7)&0x3F80) is the
@@ -599,7 +599,7 @@ static void q38_fp8_vec_rows(void *ctx,int lo,int hi) {
 }
 static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
                                const float *bscale,int S,int I,int O) {
-    Q38MM mm={y,x,q8,bscale,S,I,O,NULL}; sp_for(O,q38_fp8_vec_rows,&mm);
+    Q38MM mm={y,x,q8,bscale,S,I,O,NULL,NULL}; sp_for(O,q38_fp8_vec_rows,&mm);
 }
 #endif
 /* The same kernel 16 bytes at a time on AVX-512 (Zen 4/5, Intel server cores), picked at run
@@ -689,7 +689,7 @@ Q38_T512 static void q38_fp8_512_rows(void *ctx,int lo,int hi) {
 }
 static void q38_matmul_fp8_512(float *y,const float *x,const uint8_t *q8,
                                const float *bscale,int S,int I,int O) {
-    Q38MM mm={y,x,q8,bscale,S,I,O,NULL}; sp_for(O,q38_fp8_512_rows,&mm);
+    Q38MM mm={y,x,q8,bscale,S,I,O,NULL,NULL}; sp_for(O,q38_fp8_512_rows,&mm);
 }
 /* 1: AVX-512 usable (cpuid and the OS's ZMM state, which __builtin_cpu_supports checks), not
  * turned off by Q38_FP8_KERNEL=avx2|scalar, and COLI_ISA allows it */
@@ -748,7 +748,7 @@ static void q38_matmul_int4g64(float *y,const float *x,const uint8_t *codes,
     const float **xs_rows=(const float**)malloc((size_t)(S>0?S:1)*sizeof(float*));
     if(!xs_rows){fprintf(stderr,"OOM int4 rows\n");exit(1);}
     for(int s=0;s<S;s++)xs_rows[s]=x+(int64_t)s*I;
-    Q38MM mm={y,x,codes,scales,S,I,O,xs_rows}; sp_for(O,q38_int4g64_rows,&mm);
+    Q38MM mm={y,x,codes,scales,S,I,O,xs_rows,NULL}; sp_for(O,q38_int4g64_rows,&mm);
     free(xs_rows);
 }
 
@@ -1051,6 +1051,41 @@ static void q38_matmul_q_idot_r16(float *y,const int8_t *xq,const float *sx,cons
     sp_for(O/16,q38_r16_groups,&mm);
 }
 #endif
+#ifdef __AVX2__
+static inline float q38_mx4_dot(const uint8_t *w,const uint8_t *scl,const float *xs,int ng) {
+    /* matmul_mxfp4's AVX2 body (quant.h) for one output: keep the two in step */
+    const __m128i lut2=_mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
+    const __m128i m4=_mm_set1_epi8(0x0F);
+    __m256 acc=_mm256_setzero_ps();
+    for(int g=0;g<ng;g++){
+        __m128i by=_mm_loadu_si128((const __m128i*)(w+g*16));
+        __m128i lo=_mm_and_si128(by,m4), hi=_mm_and_si128(_mm_srli_epi16(by,4),m4);
+        __m128i n0=_mm_shuffle_epi8(lut2,_mm_unpacklo_epi8(lo,hi));
+        __m128i n1=_mm_shuffle_epi8(lut2,_mm_unpackhi_epi8(lo,hi));
+        const float *xg=xs+g*32;
+        __m256 ga=_mm256_mul_ps(_mm256_loadu_ps(xg),_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(n0)));
+        ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+8),_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(n0,8))),ga);
+        ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+16),_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(n1)),ga);
+        ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+24),_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(n1,8))),ga);
+        acc=_mm256_fmadd_ps(ga,_mm256_set1_ps(mx4_scale(scl[g])*0.5f),acc);
+    }
+    return hsum256(acc);
+}
+/* An MXFP4 matrix's rows on the spinning team (matmul_mxfp4 opens an OpenMP region per
+ * matrix: three per routed expert); each output is q38_mx4_dot, matmul_mxfp4's AVX2 body,
+ * so the bits are its own. */
+static void q38_mx4_rows(void *ctx,int lo,int hi) {
+    const Q38MM *mm=(const Q38MM*)ctx; int I=mm->I,O=mm->O;
+    for(int o=lo;o<hi;o++)for(int s=0;s<mm->S;s++)
+        mm->y[(int64_t)s*O+o]=q38_mx4_dot(mm->q8+(int64_t)o*(I/2),mm->e8+(int64_t)o*(I/32),mm->x+(int64_t)s*I,I/32);
+}
+#endif
+static void q38_matmul_mxfp4(float *y,const float *x,const uint8_t *q4,const uint8_t *e8,int S,int I,int O) {
+#ifdef __AVX2__
+    if(I%32==0){ Q38MM mm={y,x,q4,NULL,S,I,O,NULL,e8}; sp_for(O,q38_mx4_rows,&mm); return; }
+#endif
+    matmul_mxfp4(y,x,q4,e8,S,I,O);
+}
 static void q38_weight_matmul(float *y,const float *x,const Q38Weight *weight,
                               int S,int I,int O) {
     /* Every CPU kernel below computes a row the same way whatever S is, so an
@@ -1189,7 +1224,7 @@ static void q38_weight_matmul(float *y,const float *x,const Q38Weight *weight,
         }
     }
     else if(weight->kind==Q38_WEIGHT_MXFP4&&weight->x2q)   /* a row's bits do not depend on S */
-        matmul_mxfp4(y,x,(const uint8_t*)weight->data,weight->x2q,S,I,O);
+        q38_matmul_mxfp4(y,x,(const uint8_t*)weight->data,weight->x2q,S,I,O);
     else if(weight->kind==Q38_WEIGHT_GGML){
         if(gq_matmul(y,x,(const uint8_t*)weight->data,weight->gq_type,S,I,O)){
             fprintf(stderr,"qwen38: GGUF matrix of type %s is not supported\n",gq_type_name(weight->gq_type));exit(1);

@@ -192,6 +192,22 @@ int main(void){
         }
     }
 #endif
+    printf("the MXFP4 experts on the team\n");
+    {   /* q38_matmul_mxfp4 (the team, I % 32 == 0) gives matmul_mxfp4's bytes; I=48 takes matmul_mxfp4 */
+        static const int Is[]={64,48};
+        for(int t=0;t<2;t++){
+            int I=Is[t],O=33,S=3,ng=(I+31)/32,d=0;
+            uint8_t *q=malloc((size_t)O*((I+1)/2)),*e8=malloc((size_t)O*ng);
+            float *x=malloc((size_t)S*I*sizeof(float)),*ya=malloc((size_t)S*O*sizeof(float)),*yb=malloc((size_t)S*O*sizeof(float));
+            for(int k=0;k<O*((I+1)/2);k++)q[k]=(uint8_t)((rnd()+1.f)*127.99f);
+            for(int k=0;k<O*ng;k++)e8[k]=(uint8_t)(120+(int)((rnd()+1.f)*3.f));
+            for(int k=0;k<S*I;k++)x[k]=rnd();
+            for(int s=1;s<=S;s++){ matmul_mxfp4(ya,x,q,e8,s,I,O); q38_matmul_mxfp4(yb,x,q,e8,s,I,O); d+=memcmp(ya,yb,(size_t)s*O*sizeof(float))!=0; }
+            char what[96]; snprintf(what,sizeof what,"I=%d: matmul_mxfp4's bytes for 1 to 3 activation rows",I);
+            ck(d==0,what);
+            free(q); free(e8); free(x); free(ya); free(yb);
+        }
+    }
     if(fails){ printf("test_qwen38_idot: %d failure(s)\n",fails); return 1; }
     printf("OK test_qwen38_idot: int8 trunk and vector FP8 kernel\n");
     return 0;
