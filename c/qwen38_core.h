@@ -1870,6 +1870,65 @@ static void q38_decode_scale_tensor(float *out,const unsigned char *raw,
     }
 }
 
+static int q38_scale_desc_cmp_fd(const void *left,const void *right) {
+    const Q38ScaleDesc *a=(const Q38ScaleDesc*)left;
+    const Q38ScaleDesc *b=(const Q38ScaleDesc*)right;
+    if(a->tensor->fd!=b->tensor->fd)return a->tensor->fd<b->tensor->fd?-1:1;
+    if(a->tensor->off<b->tensor->off)return -1;
+    if(a->tensor->off>b->tensor->off)return 1;
+    return 0;
+}
+/* A layer's scale sidecars where they are not the two ranges q38_scale_group_span wants: every run of them that is
+ * unbroken in its shard in one read, whatever their order. Qwen4-35B-A3B's FP8 release keeps a layer's sidecars
+ * ahead of its weights, an expert's three together (expert 0's down, gate, up, expert 1's, ...; F32): neither group is
+ * a range of its own there, but the 768 of a layer are one of 196 KiB, read once. Its layer 0 alone lies across two
+ * shards, gate/up in one and down in the other, which is two ranges: the only layer of 40 that had a bank before.
+ * A gap or another shard starts a new run (at worst a read a sidecar, once a layer). Without this such a layer had no bank, and the callers that need one gave
+ * their feature up: the CUDA tier ("layer 1 experts are not native FP8; staying on the CPU", and the chain with it),
+ * the parallel reads and the batched loads; an RTX 3070 held 472 MiB and decode ran at 9 tok/s (#3254).
+ * The bank's contents are the same as the two-range path's: q38_decode_scale_tensor of each tensor's own bytes. */
+static int q38_scale_bank_runs(Model *m,int layer,Q38ExpertScaleCache *cache,Q38ScaleDesc *gate_up,int ngu,
+                               Q38ScaleDesc *down,int ndown,int64_t scale_count) {
+    Cfg *c=&m->c; const int n=ngu+ndown;
+    if(n<1||ngu!=2*c->experts||ndown!=c->experts)return 0;
+    Q38ScaleDesc *all=(Q38ScaleDesc*)malloc((size_t)n*sizeof(*all));
+    float *values=(float*)malloc((size_t)c->experts*3*(size_t)scale_count*sizeof(float));
+    if(!all||!values){fprintf(stderr,"OOM resident expert scales\n");exit(1);}
+    memcpy(all,gate_up,(size_t)ngu*sizeof(*all)); memcpy(all+ngu,down,(size_t)ndown*sizeof(*all));
+    qsort(all,(size_t)n,sizeof(*all),q38_scale_desc_cmp_fd);
+    for(int i=0;i<n;i++){
+        st_tensor *t=all[i].tensor;
+        if(t->nbytes<=0||t->off<0||t->off>INT64_MAX-t->nbytes){free(all);free(values);return 0;}
+        if(i&&all[i-1].tensor->fd==t->fd&&all[i-1].tensor->off+all[i-1].tensor->nbytes>t->off){free(all);free(values);return 0;}   /* overlap */
+    }
+    unsigned char *raw=NULL; int64_t raw_cap=0; int runs=0;
+    double started=now_s();
+    for(int i=0;i<n;){
+        int j=i; int64_t end=all[i].tensor->off+all[i].tensor->nbytes;
+        while(j+1<n&&all[j+1].tensor->fd==all[i].tensor->fd&&all[j+1].tensor->off==end){ end+=all[j+1].tensor->nbytes; j++; }
+        const int64_t begin=all[i].tensor->off,len=end-begin;
+        if((uint64_t)len>SIZE_MAX){free(raw);free(all);free(values);return 0;}
+        if(len>raw_cap){
+            unsigned char *nr=(unsigned char*)realloc(raw,(size_t)len);
+            if(!nr){fprintf(stderr,"OOM resident expert scales\n");exit(1);}
+            raw=nr; raw_cap=len;
+        }
+        st_read_range_raw_cap(&m->S,all[i].tensor->fd,begin,len,raw,len,1,"pread Qwen3.8 expert scales");
+        for(int k=i;k<=j;k++){
+            float *dst=values+((int64_t)all[k].expert*3+all[k].projection)*scale_count;
+            q38_decode_scale_tensor(dst,raw+(all[k].tensor->off-begin),all[k].tensor);
+        }
+        runs++; i=j+1;
+    }
+    q38_tm_add(m,Q38_TM_EXPERT_READ,started); m->expert_scale_reads+=(uint64_t)runs;
+    { static int said; if(!said++) fprintf(stderr,"[qwen38] expert scales: layer %d's %d sidecars are not two ranges of a shard; read as %d unbroken run%s "
+                                                  "(the bank is the same)\n",layer,n,runs,runs==1?"":"s"); }
+    free(raw);free(all);free(gate_up);free(down);
+    cache->values=values;cache->scale_count=scale_count;cache->ready=1;
+    m->expert_scale_bytes+=(uint64_t)c->experts*3*(uint64_t)scale_count*sizeof(float);
+    return 1;
+}
+
 /* The official checkpoint stores every layer's gate/up scale sidecars as one
  * compact range and every down sidecar as another.  Normalize both ranges to
  * an expert-indexed F32 bank once, scattering by the numeric expert id rather
@@ -1916,8 +1975,10 @@ static int q38_prepare_expert_scale_bank(Model *m,int layer) {
     int gu_fd,down_fd;int64_t gu_begin,down_begin,gu_bytes,down_bytes;
     if(q38_scale_group_span(gate_up,ngu,&gu_fd,&gu_begin,&gu_bytes)||
        q38_scale_group_span(down,ndown,&down_fd,&down_begin,&down_bytes)||
-       (uint64_t)gu_bytes>SIZE_MAX||(uint64_t)down_bytes>SIZE_MAX)
+       (uint64_t)gu_bytes>SIZE_MAX||(uint64_t)down_bytes>SIZE_MAX){
+        if(q38_scale_bank_runs(m,layer,cache,gate_up,ngu,down,ndown,scale_count))return 1;
         goto incompatible;
+    }
     float *values=(float*)malloc((size_t)c->experts*3*(size_t)scale_count*sizeof(float));
     unsigned char *gu_raw=(unsigned char*)malloc((size_t)gu_bytes);
     unsigned char *down_raw=(unsigned char*)malloc((size_t)down_bytes);
@@ -3734,9 +3795,11 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
  * off the CPU, qt_take() adds their outputs back, and every expert the CPU
  * did compute is reported with qt_note() so the tier can promote it. The
  * tier copies what it needs during qt_note; the slot may be recycled by the
- * next token. Only native FP8 slots are reported: gate.data at the slab start
- * is what q38_bind_fp8_slot() produces, an expanded slot points elsewhere. */
+ * next token. Only native FP8 slots are reported, in their slab or, with
+ * COLI_MAP_EXPERTS=1, in the shard's mapping (the copy reads either); an
+ * expanded slot holds F32 rows. */
 static int g_q38_gguf_tier;   /* the tier holds a GGUF's experts as the file has them (q38_tier_start) */
+static int g_q38_fp8_tier;    /* the tier holds native FP8 experts: the CUDA chain defaults on, as for a GGUF (q38cc_env_on) */
 static void q38_tier_note(int layer,int eid,const Slot *ex) {
     if(g_q38_gguf_tier){
         /* the file's rows: as the slot holds them, or back from its interleaved copy into a
@@ -3762,7 +3825,7 @@ static void q38_tier_note(int layer,int eid,const Slot *ex) {
         qt_note(layer,eid,buf,buf+off[1],buf+off[2],NULL,NULL,NULL);
         return;
     }
-    if(!qt_ready()||!ex->fp8_slab||ex->gate.data!=ex->fp8_slab)return;
+    if(!qt_ready()||ex->gate.kind!=Q38_WEIGHT_FP8||ex->up.kind!=Q38_WEIGHT_FP8||ex->down.kind!=Q38_WEIGHT_FP8)return;
     qt_note(layer,eid,(const uint8_t*)ex->gate.data,(const uint8_t*)ex->up.data,
             (const uint8_t*)ex->down.data,ex->gate.scales,ex->up.scales,ex->down.scales);
 }
@@ -4334,7 +4397,17 @@ static int q38_tier_offer_chain(Model *m) {
 #endif
 static void q38_tier_start(Model *m,int cap) {
     const char *on=getenv("COLI_CUDA");
-    if(!on||on[0]!='1'||on[1])return;
+    g_q38_fp8_tier=0;
+    if(!on||on[0]!='1'||on[1]){
+#ifdef COLI_CUDA
+        /* unset only: COLI_CUDA=0, or the Vulkan tier, is a choice */
+        const char *vk=getenv("COLI_VULKAN");
+        if(!(on&&*on)&&!(vk&&*vk=='1'))
+            fprintf(stderr,"[qtier] qwen38: COLI_CUDA is not set: the experts and the trunk stay on the CPU "
+                           "(COLI_CUDA=1, or coli --gpu auto, puts them on the card)\n");
+#endif
+        return;
+    }
     Cfg *c=&m->c;
     if(g_q38_gguf){
 #ifdef COLI_CUDA
@@ -4406,10 +4479,13 @@ static void q38_tier_start(Model *m,int cap) {
     }
     for(int layer=0;layer<c->layers;layer++)
         if(!q38_prepare_expert_scale_bank(m,layer)){
-            fprintf(stderr,"[qtier] qwen38: layer %d experts are not native FP8; staying on the CPU\n",layer);
+            fprintf(stderr,"[qtier] qwen38: layer %d's expert block scales (weight_scale_inv) are not ones the tier's bank reads "
+                           "(a tensor missing or of another shape, or two overlapping); the experts and the trunk stay on the CPU "
+                           "and the CUDA chain stays off\n",layer);
             return;
         }
     q38_trunk_offer_all(m);                        /* sizes only; the placer decides in qt_init */
+    g_q38_fp8_tier=1;
 #ifdef COLI_CUDA
     q38_tier_offer_chain(m);                       /* as on a GGUF: the promotions would fill the chain's room */
 #endif
@@ -4421,10 +4497,13 @@ static void q38_tier_start(Model *m,int cap) {
          * on one card, the conv ring, the recurrence and the gated norm go there
          * too, and a decode token runs the layer end to end on the device
          * (qwen36 measured 8 of 39 ms/token in these round trips). */
-        const char *dg=getenv("Q38_DN_GPU"),*cc=getenv("COLI_CUDA_CHAIN");
-        if(cc&&cc[0]=='1'&&dg&&dg[0]=='1')
-            fprintf(stderr,"[dn] qwen38: COLI_CUDA_CHAIN=1 runs the DeltaNet layers inside the chain; Q38_DN_GPU's per-layer step is not set up beside it\n");
-        if(dg&&dg[0]=='1'&&!dg[1]&&!(cc&&cc[0]=='1')){
+        const char *dg=getenv("Q38_DN_GPU"); int cc=0;
+#ifdef COLI_CUDA
+        cc=q38cc_env_on();
+#endif
+        if(cc&&dg&&dg[0]=='1')
+            fprintf(stderr,"[dn] qwen38: the CUDA chain runs the DeltaNet layers inside it; Q38_DN_GPU's per-layer step is not set up beside it (COLI_CUDA_CHAIN=0 for that)\n");
+        if(dg&&dg[0]=='1'&&!dg[1]&&!cc){
             int n=0; double vram=0;
             for(int i=0;i<c->layers;i++){
                 Layer *L=&m->L[i];
@@ -4439,6 +4518,7 @@ static void q38_tier_start(Model *m,int cap) {
             else fprintf(stderr,"[dn] Q38_DN_GPU=1 but no DeltaNet layer has dnqkv, dnz and dnout on one card; the CPU path stands\n");
         }
     }
+    else g_q38_fp8_tier=0;
 }
 
 /* ---- Vulkan routed-expert tier (vk_tier.c) -------------------------------------
