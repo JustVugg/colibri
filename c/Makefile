@@ -1378,6 +1378,15 @@ expert-group-rows-test: tests/test_expert_group_rows_cuda.cu backend_cuda.cu bac
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_expert_group_rows_cuda.cu -o expert_group_rows_test$(EXE) $(GPU_TEST_LIBS)
 	./expert_group_rows_test$(EXE)
+# A prompt product's row has the same bits in a chunk of any width, 9..2048 rows (the K split counted
+# at a fixed width, not the chunk's): int8 rows and Q8_0 at the Qwen4 / Qwen3.8 trunk shapes. Needs a
+# GPU (sm_80+ takes the split tiles); FULL=1 every width, BENCH=1 timings.
+gemm_width_test$(EXE): tests/test_gemm_width_cuda.cu backend_cuda.cu backend_cuda.h cuda_bd.cuh fp8_format.h backend_gpu_compat.h
+	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
+	"$(GPUCC)" $(GPUFLAGS) tests/test_gemm_width_cuda.cu -o gemm_width_test$(EXE) $(GPU_TEST_LIBS)
+.PHONY: gemm-width-test
+gemm-width-test: gemm_width_test$(EXE)
+	./gemm_width_test$(EXE)
 
 cuda-test: tests/test_mxfp4_expert_cuda.cu tests/test_mxfp4_group_cuda.cu backend_cuda.cu backend_cuda.h fp8_format.h backend_gpu_compat.h tests/test_backend_cuda.cu tests/test_ragged_attention.cu tests/test_absorb_determinism.cu tests/test_mxfp4_cuda.cu tests/mxfp4_ref.c tests/test_fp8_warp_cuda.cu tests/test_fp8_tc_cuda.cu tests/test_fp8_cuda.cu tests/test_weights_owned_cuda.cu tests/test_cuda_fmt_trap_cuda.cu tests/test_alloc_footprint_cuda.cu tests/test_cuda_init_failure.cu tests/test_expert_group_rows_cuda.cu tests/test_vision_attention_cuda.cu tests/test_vision_blocks_cuda.cu tests/test_gemv_sk_part_cuda.cu tests/test_bf16_cuda.cu
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
