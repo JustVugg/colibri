@@ -812,6 +812,7 @@ static int load_tokenizer_gguf(const gguf_ctx *g){
     g_pretok_flint = pre && !strcmp(pre, "flint");
     g_pretok_o200k = g_ignore_merges = pre && (!strcmp(pre, "gpt-4o") || !strcmp(pre, "llama4"));   /* tiktoken's split and rule */
     if (pre && !strcmp(pre, "lfm2")) g_pretok_d3 = g_ignore_merges = 1;   /* LFM3: digits by three, whole pieces first */
+    if (pre && !strcmp(pre, "qwen4")) g_ignore_merges = 1;   /* Qwen4: Qwen3.5's split, tiktoken-encoded (whole pieces first) */
     int n = (int)tk->n;
     const int32_t *types = (ty && ty->type == GGUF_T_ARRAY && (ty->atype == GGUF_T_I32 || ty->atype == GGUF_T_U32) && ty->n == tk->n)
                            ? (const int32_t *)ty->arr : NULL;

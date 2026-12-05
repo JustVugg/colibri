@@ -968,6 +968,14 @@ class DeepSeekV4Config(unittest.TestCase):
         self.assertIn("\\p{Lu}", gi.pre_tokenizer("inkling")["pretokenizers"][0]["pattern"]["Regex"])   # o200k
         self.assertEqual(gi.pre_tokenizer("qwen2"), {"type": "ByteLevel", "add_prefix_space": False, "use_regex": True})
 
+    def test_qwen4_ignores_merges(self):
+        import tools.gguf_import as gi
+        meta = {"tokenizer.ggml.pre": "qwen4", "tokenizer.ggml.tokens": ["a", "b", "ab"], "tokenizer.ggml.merges": ["a b"],
+                "tokenizer.ggml.token_type": [1, 1, 1]}
+        tok, _, _ = gi.tokenizer_files(meta)
+        self.assertTrue(tok["model"]["ignore_merges"])   # Qwen4's tokenizer.json sets it; the GGUF does not carry it
+        self.assertEqual(tok["pre_tokenizer"]["type"], "ByteLevel")   # no o200k Split: the engine runs its default (Qwen3.5) split
+
 
 class InklingConfig(unittest.TestCase):
     """llama.cpp's inkling as the inkling engine's config.json, from unsloth's Inkling-Small
