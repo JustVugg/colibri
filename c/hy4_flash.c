@@ -53,6 +53,7 @@
 #include "serve_poll.h"
 #ifdef COLI_CUDA
 #include "backend_cuda.h"
+#include "cu_tier.h"   /* the routed experts on the CUDA device: the shared tier (vk_tier.c over CUDA) */
 #endif
 
 #define HY4_MAX_LAYERS 128
@@ -502,159 +503,49 @@ static ExpSlot *ecache_get(ExpCache *ec, shards *S, int layer, int expert) {
     return sl;
 }
 
+/* The RAM slot holding (layer, expert), or NULL; loads nothing. */
+static ExpSlot *ecache_find(ExpCache *ec, int layer, int expert) {
+    for (int i = 0; i < ec->cap; i++)
+        if (ec->slots[i].layer == layer && ec->slots[i].expert == expert) return &ec->slots[i];
+    return NULL;
+}
+
 #ifdef COLI_CUDA
-/* --------------------------------------------------- CUDA VRAM expert LRU ---- */
-
-typedef struct {
-    int layer, expert;
-    int prev, next;
-    int fmt_g, I_g, O_g, gs_g;
-    int fmt_u, I_u, O_u, gs_u;
-    int fmt_d, I_d, O_d, gs_d;
-    ColiCudaTensor *cu_g, *cu_u, *cu_d;
-} CuExpSlot;
-
-typedef struct {
-    CuExpSlot *slots;
-    int *idx_map;
-    int n_layers, n_routed;
-    int cap, used;
-    int head, tail;
-    uint64_t hits, misses;
-} CuExpCache;
-
-static void cu_ecache_init(CuExpCache *cc, int cap, int n_layers, int n_routed) {
-    memset(cc, 0, sizeof(*cc));
-    cc->head = -1;
-    cc->tail = -1;
-    if (cap < 1 || n_layers < 1 || n_routed < 1) return;
-    cc->cap = cap;
-    cc->n_layers = n_layers;
-    cc->n_routed = n_routed;
-    cc->slots = (CuExpSlot *)xcalloc((size_t)cap, sizeof(CuExpSlot), "CuExpCache slots");
-    for (int i = 0; i < cap; i++) {
-        cc->slots[i].layer = -1;
-        cc->slots[i].expert = -1;
-        cc->slots[i].prev = -1;
-        cc->slots[i].next = -1;
+/* The tier's form of layer l's routed experts as the RAM cache holds them (mat_load): a GGUF
+ * block type as the file has it, colibri's int4 (v+8 pairs, f32 per row or group), else f32.
+ * 0 when the tier has no such form. */
+static int hy4_tier_form(shards *S, int l, const char *proj, VktFmt *f) {
+    char nm[256], qn[280];
+    snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.0.%s.weight", l, proj);
+    st_tensor *t = st_find(S, nm);
+    if (!t) return 0;
+    f->gs = 0;
+    if (st_is_ggml(t->dtype)) {
+        const int g = st_ggml_type(t->dtype);
+        if (g < 0 || g >= 43) return 0;
+        f->kind = (VktSrc)(VKT_SRC_GGML + g);
+        return 1;
     }
-    size_t map_n = (size_t)n_layers * (size_t)n_routed;
-    cc->idx_map = (int *)xmalloc(map_n * sizeof(int), "CuExpCache map");
-    for (size_t i = 0; i < map_n; i++) cc->idx_map[i] = -1;
-}
-
-static void cu_ecache_free(CuExpCache *cc) {
-    if (!cc) return;
-    if (cc->slots) {
-        for (int i = 0; i < cc->cap; i++) {
-            if (cc->slots[i].cu_g) coli_cuda_tensor_free(cc->slots[i].cu_g);
-            if (cc->slots[i].cu_u) coli_cuda_tensor_free(cc->slots[i].cu_u);
-            if (cc->slots[i].cu_d) coli_cuda_tensor_free(cc->slots[i].cu_d);
-        }
-        free(cc->slots);
+    snprintf(qn, sizeof(qn), "%s.qs", nm);
+    st_tensor *q = t->dtype == 3 ? st_find(S, qn) : NULL;
+    if (q) {
+        const int64_t rows = t->rank == 2 ? t->shape[0] : 1, cols = (t->rank == 2 ? t->shape[1] : t->shape[0]) * 2;
+        const int64_t ng = q->numel / (rows > 0 ? rows : 1);
+        f->gs = ng > 1 ? (int)((cols + ng - 1) / ng) : 0;
+        f->kind = f->gs ? VKT_SRC_I4U_PAIRS_GS : VKT_SRC_I4U_PAIRS_ROW;
+        return 1;
     }
-    free(cc->idx_map);
-    memset(cc, 0, sizeof(*cc));
-    cc->head = -1;
-    cc->tail = -1;
-}
-
-static void cu_lru_detach(CuExpCache *cc, int idx) {
-    int p = cc->slots[idx].prev, n = cc->slots[idx].next;
-    if (p >= 0) cc->slots[p].next = n; else cc->head = n;
-    if (n >= 0) cc->slots[n].prev = p; else cc->tail = p;
-    cc->slots[idx].prev = -1;
-    cc->slots[idx].next = -1;
-}
-
-static void cu_lru_push_front(CuExpCache *cc, int idx) {
-    cc->slots[idx].prev = -1;
-    cc->slots[idx].next = cc->head;
-    if (cc->head >= 0) cc->slots[cc->head].prev = idx; else cc->tail = idx;
-    cc->head = idx;
-}
-
-static CuExpSlot *cu_ecache_lookup(CuExpCache *cc, int layer, int expert) {
-    if (!cc->idx_map || layer < 0 || layer >= cc->n_layers || expert < 0 || expert >= cc->n_routed)
-        return NULL;
-    int idx = cc->idx_map[(size_t)layer * (size_t)cc->n_routed + (size_t)expert];
-    if (idx < 0) return NULL;
-    if (idx != cc->head) {
-        cu_lru_detach(cc, idx);
-        cu_lru_push_front(cc, idx);
-    }
-    cc->hits++;
-    return &cc->slots[idx];
-}
-
-static int cu_upload_or_overwrite(ColiCudaTensor **dst, int *d_fmt, int *d_I, int *d_O, int *d_gs,
-                                  const Mat *m, int fmt, const void *wp, const float *sp, int gs, int dev) {
-    if (*dst && *d_fmt == fmt && *d_I == m->cols && *d_O == m->rows && *d_gs == gs) {
-        if (coli_cuda_tensor_overwrite(*dst, wp, sp)) return 1;
-    }
-    if (*dst) { coli_cuda_tensor_free(*dst); *dst = NULL; }
-    if (!coli_cuda_tensor_upload_g(dst, wp, sp, fmt, m->cols, m->rows, dev, gs)) return 0;
-    *d_fmt = fmt; *d_I = m->cols; *d_O = m->rows; *d_gs = gs;
+    f->kind = VKT_SRC_F32;
     return 1;
 }
 
-static CuExpSlot *cu_ecache_promote(CuExpCache *cc, int layer, int expert, const ExpSlot *ex,
-                                    int dev, int promote_cap, int *promoted_tok) {
-    if (!cc->slots || cc->cap < 1) return NULL;
-    int fg = 0, gsg = 0, fu = 0, gsu = 0, fd = 0, gsd = 0;
-    const void *wg = NULL, *wu = NULL, *wd = NULL;
-    const float *sg = NULL, *su = NULL, *sd = NULL;
-    if (!mat_cu_params(&ex->gate, &fg, &wg, &sg, &gsg) ||
-        !mat_cu_params(&ex->up,   &fu, &wu, &su, &gsu) ||
-        !mat_cu_params(&ex->down, &fd, &wd, &sd, &gsd))
-        return NULL;
-
-    size_t key = (size_t)layer * (size_t)cc->n_routed + (size_t)expert;
-
-    if (cc->used < cc->cap) {
-        int idx = cc->used;
-        CuExpSlot *sl = &cc->slots[idx];
-        if (cu_upload_or_overwrite(&sl->cu_g, &sl->fmt_g, &sl->I_g, &sl->O_g, &sl->gs_g, &ex->gate, fg, wg, sg, gsg, dev) &&
-            cu_upload_or_overwrite(&sl->cu_u, &sl->fmt_u, &sl->I_u, &sl->O_u, &sl->gs_u, &ex->up,   fu, wu, su, gsu, dev) &&
-            cu_upload_or_overwrite(&sl->cu_d, &sl->fmt_d, &sl->I_d, &sl->O_d, &sl->gs_d, &ex->down, fd, wd, sd, gsd, dev)) {
-            sl->layer = layer;
-            sl->expert = expert;
-            cc->used++;
-            cc->idx_map[key] = idx;
-            cu_lru_push_front(cc, idx);
-            return sl;
-        }
-        if (sl->cu_g) { coli_cuda_tensor_free(sl->cu_g); sl->cu_g = NULL; }
-        if (sl->cu_u) { coli_cuda_tensor_free(sl->cu_u); sl->cu_u = NULL; }
-        if (sl->cu_d) { coli_cuda_tensor_free(sl->cu_d); sl->cu_d = NULL; }
-        /* VRAM tighter than estimated: freeze capacity at what fit and fall through to eviction */
-        cc->cap = cc->used;
-        if (cc->cap < 1) return NULL;
-    }
-
-    if (*promoted_tok >= promote_cap || cc->tail < 0) return NULL;
-    int idx = cc->tail;
-    CuExpSlot *sl = &cc->slots[idx];
-    if (sl->layer >= 0 && sl->expert >= 0)
-        cc->idx_map[(size_t)sl->layer * (size_t)cc->n_routed + (size_t)sl->expert] = -1;
-
-    if (!cu_upload_or_overwrite(&sl->cu_g, &sl->fmt_g, &sl->I_g, &sl->O_g, &sl->gs_g, &ex->gate, fg, wg, sg, gsg, dev) ||
-        !cu_upload_or_overwrite(&sl->cu_u, &sl->fmt_u, &sl->I_u, &sl->O_u, &sl->gs_u, &ex->up,   fu, wu, su, gsu, dev) ||
-        !cu_upload_or_overwrite(&sl->cu_d, &sl->fmt_d, &sl->I_d, &sl->O_d, &sl->gs_d, &ex->down, fd, wd, sd, gsd, dev)) {
-        sl->layer = -1;
-        sl->expert = -1;
-        return NULL;
-    }
-
-    sl->layer = layer;
-    sl->expert = expert;
-    cc->idx_map[key] = idx;
-    if (idx != cc->head) {
-        cu_lru_detach(cc, idx);
-        cu_lru_push_front(cc, idx);
-    }
-    (*promoted_tok)++;
-    return sl;
+/* An expert in the RAM cache as the tier reads it (the form hy4_tier_form names) */
+static const void *hy4_mat_codes(const Mat *w) { return w->kind == MAT_GGML ? w->gg.data : w->kind == MAT_I4G ? (const void *)w->q4 : (const void *)w->f32; }
+static VktExpertSrc hy4_tier_src(const ExpSlot *ex) {
+    VktExpertSrc v = {hy4_mat_codes(&ex->gate), hy4_mat_codes(&ex->up), hy4_mat_codes(&ex->down),
+                      ex->gate.kind == MAT_I4G ? ex->gate.qs : NULL, ex->up.kind == MAT_I4G ? ex->up.qs : NULL,
+                      ex->down.kind == MAT_I4G ? ex->down.qs : NULL};
+    return v;
 }
 #endif
 
@@ -861,9 +752,7 @@ typedef struct {
     int cu_dev;
     size_t cu_trunk_count;
     size_t cu_trunk_bytes;
-    int cu_promote_cap;
-    int cu_promoted_tok;
-    CuExpCache cu_ecache;
+    int cu_tier;        /* the routed experts on the CUDA tier (cu_tier.h) */
 #endif
     int *tok_history;
     int pos;
@@ -879,6 +768,7 @@ typedef struct {
     uint8_t *pair_done; int *pair_ix;   /* the (row, rank) pairs an expert takes */
     float *ex_x, *ex_y;           /* one expert's rows in and out: [rows_cap][latent] */
     float *pair_out;              /* [rows_cap * k][latent]: each pair's expert output */
+    uint8_t *taken; const float **dev_rows;   /* [rows_cap * k]: the pairs the device took, its rows */
     float *x_cur;       /* [dim] */
     float *x_sub;       /* [dim] */
     float *hc_flat;     /* [hc * dim] */
@@ -1064,6 +954,8 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
     m->ex_x          = (float *)xmalloc((size_t)P * (size_t)latent_w * sizeof(float), "ex_x");
     m->ex_y          = (float *)xmalloc((size_t)P * (size_t)latent_w * sizeof(float), "ex_y");
     m->pair_out      = (float *)xmalloc((size_t)P * (size_t)k_cap * (size_t)latent_w * sizeof(float), "pair_out");
+    m->taken         = (uint8_t *)xcalloc((size_t)P * (size_t)k_cap, 1, "taken");
+    m->dev_rows      = (const float **)xcalloc((size_t)P * (size_t)k_cap, sizeof(float *), "dev_rows");
     m->x_cur         = (float *)xmalloc((size_t)c->dim * sizeof(float), "x_cur");
     m->x_sub         = (float *)xmalloc((size_t)c->dim * sizeof(float), "x_sub");
     m->hc_flat       = (float *)xmalloc((size_t)c->hc_mult * (size_t)c->dim * sizeof(float), "hc_flat");
@@ -1105,7 +997,6 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                 m->cu_on = 1;
                 m->cu_dev = coli_cuda_device_at(0);
                 g_hy4_cu_dev = m->cu_dev;
-                m->cu_promote_cap = 128;
 
                 size_t free_b = 0, total_b = 0;
                 coli_cuda_mem_info(m->cu_dev, &free_b, &total_b);
@@ -1151,75 +1042,67 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                         trunk_mats[n_tm++] = &ly->sh_down;
                     }
                 }
-
-                /* The expert cache's floor first: one token's experts (k per MoE layer) at their
-                 * device size, each allocation as the allocator rounds it. The trunk goes up
-                 * after, leaving that floor and the scratch reserve; the cache then takes what
-                 * the trunk left. Sized the other way round (trunk to the reserve, the cache
-                 * from an estimate of the file bytes) a 48 GB card ran out of memory at load. */
-                size_t slot_bytes = 0;
-                int moe_layers = c->n_layers - c->first_k_dense;
-                if (c->n_routed > 0 && moe_layers > 0) {
-                    char enm[256];
-                    const char *proj[3] = {"gate_proj", "up_proj", "down_proj"};
-                    for (int p = 0; p < 3; p++) {
-                        snprintf(enm, sizeof(enm), "model.layers.%d.mlp.experts.0.%s.weight",
-                                 c->first_k_dense, proj[p]);
-                        st_tensor *et = st_find(&m->S, enm);
-                        if (!et) continue;
-                        if (st_is_ggml(et->dtype)) {
-                            slot_bytes += coli_cuda_alloc_footprint((size_t)et->nbytes);
-                        } else if (et->dtype == 3) {
-                            char qnm[280];
-                            snprintf(qnm, sizeof(qnm), "%s.qs", enm);
-                            st_tensor *qt = st_find(&m->S, qnm);
-                            slot_bytes += coli_cuda_alloc_footprint((size_t)et->nbytes) +
-                                          (qt ? coli_cuda_alloc_footprint((size_t)qt->numel * sizeof(float)) : 0);
-                        } else {
-                            slot_bytes += coli_cuda_alloc_footprint((size_t)et->numel * sizeof(float));
-                        }
-                    }
-                    if (slot_bytes < 4096) slot_bytes = coli_cuda_alloc_footprint(est_exp_bytes) * 3;
+                /* each trunk matrix's device footprint, its allocations rounded as the allocator rounds them */
+                size_t need[HY4_MAX_LAYERS * 24 + 4], dense_b = 0;
+                for (int i = 0; i < n_tm; i++) {
+                    const Mat *w = trunk_mats[i];
+                    const size_t q4 = (size_t)w->rows * (size_t)((w->cols + 1) / 2);
+                    need[i] = w->kind == MAT_I4G ? coli_cuda_alloc_footprint(q4) + coli_cuda_alloc_footprint(w->nbytes - q4)
+                                                 : coli_cuda_alloc_footprint(w->nbytes);
+                    dense_b += need[i];
                 }
-                int k_floor = c->n_activated > 0 ? c->n_activated : 1;
-                size_t exp_floor_b = slot_bytes * (size_t)moe_layers * (size_t)k_floor;
 
+                /* The routed experts: the shared CUDA tier (cu_tier.h) first, told how much the
+                 * trunk will take after it, so it sizes itself from what is left and never has
+                 * the trunk run the card out of memory. It holds the experts in their file
+                 * form, runs every resident expert of a layer step (all of a prompt chunk's
+                 * rows) in one batch with the clamped SwiGLU, and takes the experts the CPU
+                 * computes as they pass. Its host pool is off unless asked for
+                 * (COLI_VK_TIER_HOST): the experts it leaves come from the engine's RAM cache. */
+                VktFmt *lgu = NULL, *ldn = NULL;
+                int moe_l = -1, forms_ok = c->n_routed > 0;
+                if (forms_ok) {
+                    lgu = (VktFmt *)xcalloc((size_t)c->n_layers, sizeof(VktFmt), "tier forms");
+                    ldn = (VktFmt *)xcalloc((size_t)c->n_layers, sizeof(VktFmt), "tier forms");
+                    for (int l = c->first_k_dense; l < c->n_layers && forms_ok; l++) {
+                        forms_ok = hy4_tier_form(&m->S, l, "gate_proj", &lgu[l]) && hy4_tier_form(&m->S, l, "down_proj", &ldn[l]);
+                        if (moe_l < 0) moe_l = l;
+                    }
+                    for (int l = 0; forms_ok && l < c->first_k_dense; l++) { lgu[l] = lgu[moe_l]; ldn[l] = ldn[moe_l]; }
+                }
+                if (forms_ok && moe_l >= 0 && cut_wanted()) {
+                    if (!getenv("COLI_VK_TIER_HOST")) setenv("COLI_VK_TIER_HOST", "0", 1);
+                    const int k_cap = c->n_activated > 64 ? 64 : c->n_activated;
+                    const int lat_w = c->routed_latent > 0 ? c->routed_latent : c->dim;
+                    VktConfig vc = {.engine = "hy4_flash", .layers = c->n_layers, .experts = c->n_routed,
+                                    .hidden = lat_w, .inter = c->moe_inter, .topk = k_cap,
+                                    .gate_up = lgu[moe_l], .down = ldn[moe_l], .layer_gate_up = lgu, .layer_down = ldn,
+                                    .act = VKT_ACT_SWIGLU, .act_limit = c->swiglu_limit,
+                                    .max_rows = m->rows_cap * k_cap,
+                                    .ram_reserve = (size_t)m->ecache.cap * est_exp_bytes,
+                                    .dense_bytes = dense_b + reserve_b};
+                    m->cu_tier = cut_init(&vc, NULL);
+                }
+                free(lgu); free(ldn);   /* read during cut_init only */
+
+                size_t fb = 0, tb = 0;
                 for (int i = 0; i < n_tm; i++) {
                     Mat *w = trunk_mats[i];
                     int fmt = 0, gs = 0;
                     const void *wp = NULL;
                     const float *sp = NULL;
                     if (w->cu || !mat_cu_params(w, &fmt, &wp, &sp, &gs)) continue;
-                    size_t need = w->kind == MAT_I4G
-                        ? coli_cuda_alloc_footprint((size_t)w->rows * (size_t)((w->cols + 1) / 2)) +
-                          coli_cuda_alloc_footprint(w->nbytes - (size_t)w->rows * (size_t)((w->cols + 1) / 2))
-                        : coli_cuda_alloc_footprint(w->nbytes);
-                    size_t fb = 0, tb = 0;
-                    if (!coli_cuda_mem_info(m->cu_dev, &fb, &tb) || fb <= reserve_b + exp_floor_b + need)
+                    if (!coli_cuda_mem_info(m->cu_dev, &fb, &tb) || fb <= reserve_b + need[i])
                         continue;
                     if (coli_cuda_tensor_upload_g(&w->cu, wp, sp, fmt, w->cols, w->rows, m->cu_dev, gs)) {
                         m->cu_trunk_count++;
                         m->cu_trunk_bytes += coli_cuda_tensor_bytes(w->cu);
                     }
                 }
-
-                /* The routed expert VRAM LRU: what the trunk left, less the scratch reserve */
-                if (slot_bytes > 0) {
-                    size_t fb = 0, tb = 0;
-                    coli_cuda_mem_info(m->cu_dev, &fb, &tb);
-                    int cu_slots = 0;
-                    if (fb > reserve_b) {
-                        size_t avail = fb - reserve_b;
-                        cu_slots = (int)(avail / slot_bytes);
-                        if (cu_slots > max_total_exps) cu_slots = max_total_exps;
-                    }
-                    if (cu_slots > 0)
-                        cu_ecache_init(&m->cu_ecache, cu_slots, c->n_layers, c->n_routed);
-                    fprintf(stderr, "[hy4] CUDA: trunk %zu matrices (%.2f GB), expert cache %d slots of %.2f MB "
-                                    "(%.2f GB; %.2f GB free after the trunk, %.2f GB kept for scratch)\n",
-                            m->cu_trunk_count, m->cu_trunk_bytes / 1e9, cu_slots, slot_bytes / 1e6,
-                            (double)cu_slots * slot_bytes / 1e9, fb / 1e9, reserve_b / 1e9);
-                }
+                coli_cuda_mem_info(m->cu_dev, &fb, &tb);
+                fprintf(stderr, "[hy4] CUDA: trunk %zu of %d matrices (%.2f of %.2f GB), routed experts %s; %.2f GB free\n",
+                        m->cu_trunk_count, n_tm, m->cu_trunk_bytes / 1e9, dense_b / 1e9,
+                        m->cu_tier ? "on the CUDA tier" : "on the CPU", fb / 1e9);
             } else {
                 fprintf(stderr, "[hy4] COLI_CUDA=1 requested but CUDA init failed; falling back to CPU\n");
             }
@@ -1232,7 +1115,7 @@ static void model_free(Model *m) {
     if (!m) return;
     Cfg *c = &m->c;
 #ifdef COLI_CUDA
-    cu_ecache_free(&m->cu_ecache);
+    if (m->cu_tier) cut_shutdown();   /* before the device goes (model_free's end) */
 #endif
     if (c->tie_embeddings) {
 #ifdef COLI_CUDA
@@ -1273,7 +1156,7 @@ static void model_free(Model *m) {
     free(m->tok_history);
     free(m->hc_rows); free(m->rows_cur); free(m->rows_sub); free(m->rows_post);
     free(m->top_id); free(m->top_w); free(m->pair_done); free(m->pair_ix);
-    free(m->ex_x); free(m->ex_y); free(m->pair_out);
+    free(m->ex_x); free(m->ex_y); free(m->pair_out); free(m->taken); free((void *)m->dev_rows);
     free(m->x_cur); free(m->x_sub); free(m->hc_flat); free(m->hc_mix);
     free(m->qr); free(m->q_all); free(m->q_abs); free(m->kv_a);
     free(m->attn_out); free(m->attn_gate); free(m->scores);
@@ -1667,39 +1550,13 @@ static void swiglu_clamped(float *h, const float *g, const float *u, size_t n, f
     }
 }
 
-/* One routed expert on n rows x[n][lat] -> y[n][lat]: from the VRAM LRU when it holds the
- * expert (or takes it now), else on the CPU from the RAM LRU. */
+/* One routed expert on n rows x[n][lat] -> y[n][lat] on the CPU, from the RAM LRU. */
 static void expert_rows(Model *m, int layer, int e, const float *x, int n, float *y) {
     const Cfg *c = &m->c;
-    const size_t hn = (size_t)n * (size_t)c->moe_inter;
-#ifdef COLI_CUDA
-    if (m->cu_on && m->cu_ecache.cap > 0) {
-        CuExpSlot *cs = cu_ecache_lookup(&m->cu_ecache, layer, e);
-        if (!cs) {
-            m->cu_ecache.misses++;
-            ExpSlot *ex = ecache_get(&m->ecache, &m->S, layer, e);
-            cs = cu_ecache_promote(&m->cu_ecache, layer, e, ex, m->cu_dev, m->cu_promote_cap, &m->cu_promoted_tok);
-            if (!cs) {   /* not on the device: the CPU, from the slot just read */
-                mat_mul(m->ffn_g, &ex->gate, x, n);
-                mat_mul(m->ffn_u, &ex->up,   x, n);
-                swiglu_clamped(m->ffn_h, m->ffn_g, m->ffn_u, hn, c->swiglu_limit);
-                mat_mul(y, &ex->down, m->ffn_h, n);
-                return;
-            }
-        }
-        ColiCudaTensor *tg = cs->cu_g, *tu = cs->cu_u, *td = cs->cu_d;
-        if (coli_cuda_matmul(&tg, m->ffn_g, x, NULL, NULL, cs->fmt_g, n, cs->I_g, cs->O_g, m->cu_dev, cs->gs_g) &&
-            coli_cuda_matmul(&tu, m->ffn_u, x, NULL, NULL, cs->fmt_u, n, cs->I_u, cs->O_u, m->cu_dev, cs->gs_u)) {
-            swiglu_clamped(m->ffn_h, m->ffn_g, m->ffn_u, hn, c->swiglu_limit);
-            if (coli_cuda_matmul(&td, y, m->ffn_h, NULL, NULL, cs->fmt_d, n, cs->I_d, cs->O_d, m->cu_dev, cs->gs_d))
-                return;
-        }
-    }
-#endif
     ExpSlot *ex = ecache_get(&m->ecache, &m->S, layer, e);
     mat_mul(m->ffn_g, &ex->gate, x, n);
     mat_mul(m->ffn_u, &ex->up,   x, n);
-    swiglu_clamped(m->ffn_h, m->ffn_g, m->ffn_u, hn, c->swiglu_limit);
+    swiglu_clamped(m->ffn_h, m->ffn_g, m->ffn_u, (size_t)n * (size_t)c->moe_inter, c->swiglu_limit);
     mat_mul(y, &ex->down, m->ffn_h, n);
 }
 
@@ -1757,7 +1614,13 @@ static void apply_ffn(Model *m, Layer *ly, const float *cur, float *out, int lay
      * weights read once a chunk, not once a row), in the order the pairs first name it (a
      * single row: its routing order, as before). Each (row, rank) keeps its own output. */
     const int np = S * k_act;
-    memset(m->pair_done, 0, (size_t)np);
+    int ndev = 0;
+#ifdef COLI_CUDA
+    /* the tier's resident experts: one batch for the whole step, on the device while the
+     * CPU computes the rest (one step in flight: joined before the next layer's issue) */
+    if (m->cu_tier) ndev = cut_issue(layer_idx, rin, S, k_act, m->top_id, m->taken);
+#endif
+    for (int p = 0; p < np; p++) m->pair_done[p] = ndev ? m->taken[p] : 0;
     for (int p = 0; p < np; p++) {
         if (m->pair_done[p]) continue;
         const int e = m->top_id[p];
@@ -1773,6 +1636,28 @@ static void apply_ffn(Model *m, Layer *ly, const float *cur, float *out, int lay
         for (int j = 0; j < ne; j++)
             memcpy(m->pair_out + (size_t)m->pair_ix[j] * (size_t)lat_w, m->ex_y + (size_t)j * (size_t)lat_w, (size_t)lat_w * sizeof(float));
     }
+#ifdef COLI_CUDA
+    if (ndev && !cut_join(m->dev_rows)) {   /* the batch failed (the tier stops): those pairs on the CPU */
+        for (int p = 0; p < np; p++) m->pair_done[p] = !m->taken[p];
+        for (int p = 0; p < np; p++) {
+            if (m->pair_done[p]) continue;
+            m->pair_done[p] = 1;
+            memcpy(m->ex_x, rin + (size_t)(p / k_act) * (size_t)lat_w, (size_t)lat_w * sizeof(float));
+            expert_rows(m, layer_idx, m->top_id[p], m->ex_x, 1, m->pair_out + (size_t)p * (size_t)lat_w);
+        }
+        ndev = 0;
+    }
+    for (int p = 0; ndev && p < np; p++)
+        if (m->taken[p]) memcpy(m->pair_out + (size_t)p * (size_t)lat_w, m->dev_rows[p], (size_t)lat_w * sizeof(float));
+    /* the CPU's experts still in RAM, offered to the tier now that nothing is in flight */
+    for (int p = 0; m->cu_tier && p < np; p++) {
+        if (ndev && m->taken[p]) continue;
+        int first = 1;
+        for (int q = 0; q < p && first; q++) first = m->top_id[q] != m->top_id[p] || (ndev && m->taken[q]);
+        ExpSlot *ex = first ? ecache_find(&m->ecache, layer_idx, m->top_id[p]) : NULL;
+        if (ex) { VktExpertSrc vs = hy4_tier_src(ex); cut_note(layer_idx, m->top_id[p], &vs); }
+    }
+#endif
     /* each row's sum in its own routing order: a row's bits never depend on its chunk */
     for (int s = 0; s < S; s++) {
         float *acc = m->latent_acc + (size_t)s * (size_t)lat_w;
@@ -1813,9 +1698,6 @@ static void forward_rows(Model *m, const int *toks, int S, float *logits_out) {
         if (S <= 0) return;
         logits_out = NULL;
     }
-#ifdef COLI_CUDA
-    m->cu_promoted_tok = 0;
-#endif
     for (int s = 0; s < S; s++) {
         m->tok_history[pos0 + s] = toks[s];
         /* Embed token and replicate across hc_mult streams */
@@ -2164,14 +2046,7 @@ int main(int argc, char **argv) {
         double pf_tps = (n > 0 && tp_s > 0.0) ? ((double)n / tp_s) : 0.0;
         double dc_tps = (gen > 0 && td_s > 0.0) ? ((double)gen / td_s) : 0.0;
 #ifdef COLI_CUDA
-        if (m.cu_on) {
-            uint64_t ch = m.cu_ecache.hits, cm = m.cu_ecache.misses;
-            double hit_pct = (ch + cm) > 0 ? (100.0 * (double)ch / (double)(ch + cm)) : 100.0;
-            fprintf(stderr,
-                    "[hy4] prefill %d tok in %.2fs (%.1f tok/s) | decode %d tok in %.2fs (%.2f tok/s) | VRAM: %zu trunk, %d/%d experts (hit %.1f%%)\n",
-                    n, tp_s, pf_tps, gen, td_s, dc_tps,
-                    m.cu_trunk_count, m.cu_ecache.used, m.cu_ecache.cap, hit_pct);
-        } else
+        if (m.cu_tier) cut_report("run", m.ecache.hits, m.ecache.misses);
 #endif
         {
             fprintf(stderr,
