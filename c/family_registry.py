@@ -431,12 +431,13 @@ def _qwen38_geometry(config, context, _model_dir):
     if not isinstance(kinds, list) or len(kinds) != layers:
         raise ValueError(f"{family}: missing or invalid planning key 'layer_types'")
     # Upstream calls these ``full_attention``; early Qwen4-Exp exports and the
-    # tiny oracle call the same QSA layer ``qwen_sparse_attention``.
-    allowed_kinds = {"linear_attention", "full_attention", "qwen_sparse_attention"}
-    unknown_kinds = sorted({kind for kind in kinds if kind not in allowed_kinds})
+    # tiny oracle call the same QSA layer ``qwen_sparse_attention``; transformers
+    # after 5.16.1 saves it as ``indexed_attention``.
+    qsa_kinds = ("full_attention", "qwen_sparse_attention", "indexed_attention")
+    unknown_kinds = sorted({kind for kind in kinds if kind != "linear_attention" and kind not in qsa_kinds})
     if unknown_kinds:
         raise ValueError(f"{family}: unsupported layer types {unknown_kinds!r}")
-    full = sum(kind in ("full_attention", "qwen_sparse_attention") for kind in kinds)
+    full = sum(kind in qsa_kinds for kind in kinds)
     linear = layers - full
 
     n_kv = _required_int(config, "num_key_value_heads", family)
