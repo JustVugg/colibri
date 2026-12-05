@@ -516,6 +516,35 @@ static int q38_fp8_vector_on(void) {
 typedef struct { float *y; const float *x; const uint8_t *q8; const float *bscale; int S,I,O; const float **xr; } Q38MM;
 #ifdef __AVX2__
 #define Q38_FP8_ROWS 8
+/* Sixteen e4m3 bytes through F16C (x86-64-v3): ((b<<8)&0x8000)|((b<<7)&0x3F80) is the
+ * float16 whose value is the e4m3 value times 2^-8, subnormals included (both formats'
+ * subnormals are the same fractions of their smallest normal), and vcvtph2ps widens it
+ * in hardware; the exact multiply by 2^8 gives e4m3_decode8's floats. Half its integer
+ * work per weight, and no f32 subnormal into a multiply (e4m3_decode8's 2^120 scaling of a
+ * subnormal byte is a microcode assist on Intel cores). The NaN bytes (0x7F/0xFF) would
+ * come out finite: a block holding one takes e4m3_decode8 (q38_fp8_nan_free). */
+static inline void q38_e4m3_f16c16(const uint8_t *p,__m256 *lo,__m256 *hi) {
+#ifndef __F16C__
+    *lo=e4m3_decode8(p); *hi=e4m3_decode8(p+8);   /* an AVX2 build without -mf16c: the same floats */
+#else
+    __m256i b=_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)p));
+    __m256i h=_mm256_or_si256(_mm256_and_si256(_mm256_slli_epi16(b,8),_mm256_set1_epi16((short)0x8000)),
+                              _mm256_and_si256(_mm256_slli_epi16(b,7),_mm256_set1_epi16(0x3F80)));
+    *lo=_mm256_mul_ps(_mm256_cvtph_ps(_mm256_castsi256_si128(h)),_mm256_set1_ps(256.f));
+    *hi=_mm256_mul_ps(_mm256_cvtph_ps(_mm256_extracti128_si256(h,1)),_mm256_set1_ps(256.f));
+#endif
+}
+/* 1: none of the n bytes is an e4m3 NaN */
+static inline int q38_fp8_nan_free(const uint8_t *w,int n) {
+    __m256i any=_mm256_setzero_si256(); int i=0;
+    for(;i+32<=n;i+=32){
+        __m256i v=_mm256_and_si256(_mm256_loadu_si256((const __m256i*)(w+i)),_mm256_set1_epi8(0x7F));
+        any=_mm256_or_si256(any,_mm256_cmpeq_epi8(v,_mm256_set1_epi8(0x7F)));
+    }
+    int ok=_mm256_testz_si256(any,any);
+    for(;i<n;i++)ok&=(w[i]&0x7F)!=0x7F;
+    return ok;
+}
 static void q38_fp8_vec_rows(void *ctx,int lo,int hi) {
     const Q38MM *mm=(const Q38MM*)ctx; float *y=mm->y; const float *x=mm->x; const uint8_t *q8=mm->q8;
     const float *bscale=mm->bscale; int S=mm->S,I=mm->I,O=mm->O;
@@ -529,6 +558,11 @@ static void q38_fp8_vec_rows(void *ctx,int lo,int hi) {
             for(int64_t bi=0;bi*FP8_BLOCK<I;bi++){
                 int base=(int)(bi*FP8_BLOCK),blen=I-base<FP8_BLOCK?I-base:FP8_BLOCK,i=0;
                 __m256 acc=_mm256_setzero_ps();
+                if(q38_fp8_nan_free(w+base,blen))for(;i+16<=blen;i+=16){   /* the same products into acc in the same order */
+                    __m256 w0,w1; q38_e4m3_f16c16(w+base+i,&w0,&w1);
+                    acc=_mm256_fmadd_ps(w0,_mm256_loadu_ps(x+base+i),acc);
+                    acc=_mm256_fmadd_ps(w1,_mm256_loadu_ps(x+base+i+8),acc);
+                }
                 for(;i+8<=blen;i+=8)
                     acc=_mm256_fmadd_ps(e4m3_decode8(w+base+i),_mm256_loadu_ps(x+base+i),acc);
                 float part=hsum256(acc);
@@ -542,6 +576,10 @@ static void q38_fp8_vec_rows(void *ctx,int lo,int hi) {
             for(int64_t bi=0;bi*FP8_BLOCK<I;bi++){
                 int base=(int)(bi*FP8_BLOCK),blen=I-base<FP8_BLOCK?I-base:FP8_BLOCK,i=0;
                 float wf[FP8_BLOCK];
+                if(q38_fp8_nan_free(w+base,blen))for(;i+16<=blen;i+=16){
+                    __m256 w0,w1; q38_e4m3_f16c16(w+base+i,&w0,&w1);
+                    _mm256_storeu_ps(wf+i,w0); _mm256_storeu_ps(wf+i+8,w1);
+                }
                 for(;i+8<=blen;i+=8)_mm256_storeu_ps(wf+i,e4m3_decode8(w+base+i));
                 for(;i<blen;i++)wf[i]=e4m3_decode(w[base+i]);
                 float sc=scl[bi];
@@ -582,9 +620,20 @@ Q38_T512 static inline __m512 q38_e4m3_decode16(const uint8_t *p) {
     __m512 v=_mm512_mul_ps(_mm512_castsi512_ps(bits),_mm512_set1_ps(0x1p120f));
     return _mm512_mask_blend_ps(_mm512_cmpeq_epi32_mask(low,_mm512_set1_epi32(0x7F)),v,_mm512_set1_ps(NAN));
 }
+/* q38_e4m3_f16c16's float16 trick, sixteen lanes in one register (a NaN-free block only) */
+Q38_T512 static inline __m512 q38_e4m3_f16c512(const uint8_t *p) {
+    __m256i b=_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)p));
+    __m256i h=_mm256_or_si256(_mm256_and_si256(_mm256_slli_epi16(b,8),_mm256_set1_epi16((short)0x8000)),
+                              _mm256_and_si256(_mm256_slli_epi16(b,7),_mm256_set1_epi16(0x3F80)));
+    return _mm512_mul_ps(_mm512_cvtph_ps(h),_mm512_set1_ps(256.f));
+}
 Q38_T512 static float q38_fp8_part512(const uint8_t *w,const float *x,int blen) {
     __m512 a0=_mm512_setzero_ps(),a1=_mm512_setzero_ps();
     int i=0;
+    if(q38_fp8_nan_free(w,blen))for(;i+32<=blen;i+=32){
+        a0=_mm512_fmadd_ps(q38_e4m3_f16c512(w+i),_mm512_loadu_ps(x+i),a0);
+        a1=_mm512_fmadd_ps(q38_e4m3_f16c512(w+i+16),_mm512_loadu_ps(x+i+16),a1);
+    }
     for(;i+32<=blen;i+=32){
         a0=_mm512_fmadd_ps(q38_e4m3_decode16(w+i),_mm512_loadu_ps(x+i),a0);
         a1=_mm512_fmadd_ps(q38_e4m3_decode16(w+i+16),_mm512_loadu_ps(x+i+16),a1);
@@ -628,6 +677,7 @@ Q38_T512 static void q38_fp8_512_rows(void *ctx,int lo,int hi) {
             for(int64_t bi=0;bi*FP8_BLOCK<I;bi++){
                 int base=(int)(bi*FP8_BLOCK),blen=I-base<FP8_BLOCK?I-base:FP8_BLOCK,i=0;
                 float wf[FP8_BLOCK];
+                if(q38_fp8_nan_free(w+base,blen))for(;i+16<=blen;i+=16)_mm512_storeu_ps(wf+i,q38_e4m3_f16c512(w+base+i));
                 for(;i+16<=blen;i+=16)_mm512_storeu_ps(wf+i,q38_e4m3_decode16(w+base+i));
                 for(;i<blen;i++)wf[i]=e4m3_decode(w[base+i]);
                 float sc=scl[bi];
