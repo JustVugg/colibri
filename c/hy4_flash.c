@@ -1806,6 +1806,20 @@ static int sample_token(const float *logits, int vocab, float temp, float top_p)
 
 /* ----------------------------------------------------------- SERVE=1 loop ---- */
 
+/* A CANCEL for request id (1) or a STOP (2) waiting on stdin, else 0; never blocks. */
+static int serve_poll_cancel(ColiServeWireProfile *prof, const char *id) {
+    if (!coli_serve_stdin_ready()) return 0;
+    ColiServeCommand ctl;
+    memset(&ctl, 0, sizeof(ctl));
+    int r = 0;
+    if (coli_serve_read_command(stdin, prof, &ctl) == COLI_SERVE_READ_OK) {
+        if (ctl.kind == COLI_SERVE_COMMAND_CANCEL && strcmp(ctl.id, id) == 0) r = 1;
+        else if (ctl.kind == COLI_SERVE_COMMAND_STOP) r = 2;
+        coli_serve_command_dispose(&ctl);
+    }
+    return r;
+}
+
 static int run_serve(Model *m, Tok *tok) {
     Cfg *c = &m->c;
     coli_serve_stdio_init();
@@ -1874,25 +1888,17 @@ static int run_serve(Model *m, Tok *tok) {
 
         uint64_t hits0 = m->ecache.hits, miss0 = m->ecache.misses;
         double t0 = now_s();
-        for (int i = 0; i < n_prompt; i++)
-            forward_one(m, ids[i], (i == n_prompt - 1) ? logits : NULL);
+        int gen = 0, cancelled = 0, stopped_eos = 0;
+        /* polled before every prompt token too: a prompt read a token at a time takes minutes, and a
+         * CANCEL that waited for its end held the one slot (every other request a 429) that long */
+        for (int i = 0; i < n_prompt && !cancelled; i++) {
+            cancelled = serve_poll_cancel(&prof, cmd.id);
+            if (!cancelled) forward_one(m, ids[i], (i == n_prompt - 1) ? logits : NULL);
+        }
 
         double td0 = now_s();
-        int gen = 0, cancelled = 0, stopped_eos = 0;
-        for (int step = 0; step < budget; step++) {
-            /* Non-blocking poll for in-flight CANCEL or STOP */
-            if (coli_serve_stdin_ready()) {
-                ColiServeCommand ctl;
-                memset(&ctl, 0, sizeof(ctl));
-                if (coli_serve_read_command(stdin, &prof, &ctl) == COLI_SERVE_READ_OK) {
-                    if (ctl.kind == COLI_SERVE_COMMAND_CANCEL && strcmp(ctl.id, cmd.id) == 0)
-                        cancelled = 1;
-                    else if (ctl.kind == COLI_SERVE_COMMAND_STOP)
-                        cancelled = 2;
-                    coli_serve_command_dispose(&ctl);
-                }
-                if (cancelled) break;
-            }
+        for (int step = 0; step < budget && !cancelled; step++) {
+            if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
             int next = sample_token(logits, c->vocab, cmd.temperature, cmd.top_p);
             if (next == c->eos_id) { stopped_eos = 1; break; }
             int nbytes = tok_decode(tok, &next, 1, outbuf, (int)sizeof(outbuf));
