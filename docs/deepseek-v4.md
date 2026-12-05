@@ -1174,6 +1174,11 @@ Defaults in parentheses; all read by `c/deepseek_v4.c` unless noted `.cu`.
 | `DSV4_CUDA_INDEXER_PREP` (1) | indexer preparation on the device; `0` host path |
 | `DSV4_CUDA_WO_DECODE` (1) | output projection's decode intermediates on the device; `0` host |
 | `V4_MTP_GPU_MIRRORS` (16) | separate mirror cache for the MTP drafter |
+| `V4_MTP_GPU` (0) | `1` = with `V4_MTP=1` and the CUDA tier open, the MTP drafter's experts go through the tier's mirrors; off because the card's fp32 sums differ from the CPU's and a draft must match the target bit for bit. The launcher sets `0` |
+| `V4_MTP_MISS` (96) | the expert records a draft may read from disk before the cache holds them (a cold first block routes to at most 90); lower it to warm gradually on a slow disk or a small cache. The launcher sets `96` |
+| `V4_MTP_CONF` (0.55) | a drafted token is kept while its estimated survival (0.7 of the head's confidence, 0.3 of the observed acceptance at that position) clears this; `0` keeps the whole block. The launcher sets `0.55` |
+| `V4_MTP_NOISE` (128799) | the token that fills a draft block after its anchor (out of the vocabulary: token 0) |
+| `V4_MTP_LOG` (0) | `1` = a `[MTP] draft` line a round on stderr: its length, the five confidences, the miss budget left and each stage's time |
 | `DSV4_CUDA_PIN_HOST` (1, `.cu`) | page-lock expert-cache slabs for DMA uploads |
 | `DSV4_CUDA_MOE_GROUPED` (1, `.cu`) | expert-grouped MoE GEMM rows; `0` = legacy replicated |
 | `V4_BANK_MAKE_ROOM` (0) | `1` = the decode mirror cache keeps only the 600 MiB headroom free and uses the prompt bank's VRAM; a bank, when a prompt creates it, releases the least recently used mirrors it needs (see [VRAM budget](#vram-budget-and-per-card-settings)); an explicit `DSV4_CUDA_VRAM_RESERVE_MB` still sets the reserve |
