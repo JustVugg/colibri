@@ -207,9 +207,10 @@ For `RadixArk/Qwen4-35B-A3B-Dflash2`, the Qwen4 target captures the next
 layer's attention input mix after PLE and the attention hyper-connection read.
 The draft's target id names the preceding layer. This follows the training
 feature convention checked in [Splash #951](https://github.com/incoai/splash/pull/951).
-The engine selects this convention for a `qwen4_moe_text` target and a draft
-whose saved config declares `is_causal: true`; a runtime causal override does
-not change it. A target id without a following layer disables drafting.
+On Qwen4, `dflash_config.target_hidden_reduction` can select `next_layer_mix`
+or `stream_sum`. Without that field, the released RadixArk causal layout and
+tap IDs select the next mix. Other layouts retain the previous capture.
+The loader checks next-layer IDs before reading or uploading weights.
 Qwen3.8-Flash-Next keeps its stream-sum capture. Layer-major, two-lane and
 ordinary CUDA forwards copy the mixed row with `CcDfTap.C=1` before the next
 operation reuses the buffer.

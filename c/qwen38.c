@@ -1124,16 +1124,8 @@ static void q38_df_attach(Model *m) {
     ColiCudaTensor *lm = g_cuda_chain && ch && ch->ok && !ch->failed ? q38cc_t(ch, &m->lm_head) : NULL;
     if (!lm) { fprintf(stderr, "[dflash] COLI_DFLASH: the drafter runs on the CUDA chain's device, which is not up here: off\n"); return; }
     if (m->mtp) fprintf(stderr, "[dflash] the drafter drafts, the MTP head stays off\n");
-    df_load(&g_q38_df, dir, m->c.hidden, m->c.vocab, ch->dev, lm, q38_df_embed, m);
-    /* RadixArk's causal Qwen4 draft was trained on the following layer's
-     * attention input mix. A runtime causal override does not change training. */
-    if (g_q38_df.on && m->c.qwen4_moe && g_q38_df.trained_causal) {
-        g_q38_df.next_layer_mix = 1;
-        for (int j = 0; j < g_q38_df.nt; j++) if (g_q38_df.tl[j] >= m->c.layers - 1) {
-            fprintf(stderr, "[dflash] next-layer mix requires a following target layer: off\n");
-            g_q38_df.on = 0;
-        }
-    }
+    df_load(&g_q38_df, dir, m->c.hidden, m->c.vocab, ch->dev, lm,
+            m->c.qwen4_moe ? m->c.layers : 0, q38_df_embed, m);
 }
 #else
 static int q38_df_on(void) { return 0; }
