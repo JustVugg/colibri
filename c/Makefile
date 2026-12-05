@@ -3909,7 +3909,7 @@ tests/test_moe_gs_guard$(EXE): tests/test_moe_gs_guard.c colibri.c $(VK_OBJ)
 tests/test_omp_tune$(EXE): tests/test_omp_tune.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
-tests/test_spin_pool$(EXE): tests/test_spin_pool.c spin_pool.h
+tests/test_spin_pool$(EXE): tests/test_spin_pool.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_env_registry$(EXE): tests/test_env_registry.c
