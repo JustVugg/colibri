@@ -1116,7 +1116,7 @@ static int q38_spec_force_mode(const char *name, const char *value, int max_row,
 static int q38_df_on(void) { return g_q38_df.on; }
 static void q38_df_embed(void *ctx, int id, float *out) { q38_embed_row((Model *)ctx, id, 0, out); }
 /* COLI_DFLASH=<dir>: DFlash2's drafter (dflash_cuda.h) on the CUDA chain's device, its context the
- * mean of the four streams after the drafter's target layers; it drafts in the MTP head's place */
+ * target features selected below; it drafts in the MTP head's place */
 static void q38_df_attach(Model *m) {
     const char *dir = getenv("COLI_DFLASH");
     if (!dir || !*dir) return;
@@ -1125,6 +1125,15 @@ static void q38_df_attach(Model *m) {
     if (!lm) { fprintf(stderr, "[dflash] COLI_DFLASH: the drafter runs on the CUDA chain's device, which is not up here: off\n"); return; }
     if (m->mtp) fprintf(stderr, "[dflash] the drafter drafts, the MTP head stays off\n");
     df_load(&g_q38_df, dir, m->c.hidden, m->c.vocab, ch->dev, lm, q38_df_embed, m);
+    /* RadixArk's causal Qwen4 draft was trained on the following layer's
+     * attention input mix. A runtime causal override does not change training. */
+    if (g_q38_df.on && m->c.qwen4_moe && g_q38_df.trained_causal) {
+        g_q38_df.next_layer_mix = 1;
+        for (int j = 0; j < g_q38_df.nt; j++) if (g_q38_df.tl[j] >= m->c.layers - 1) {
+            fprintf(stderr, "[dflash] next-layer mix requires a following target layer: off\n");
+            g_q38_df.on = 0;
+        }
+    }
 }
 #else
 static int q38_df_on(void) { return 0; }

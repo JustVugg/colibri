@@ -186,7 +186,63 @@ static void t_host_share(void) {
     fake_chain_table = saved;
 }
 
+/* Host execution of the public CcDfTap contract. This checks buffer/stride
+ * selection, not CUDA hardware arithmetic (cuda-test remains a separate gate). */
+static int t_df_ready(void) { return 1; }
+static int t_df_conv(CcBuf *x,CcBuf *k,CcBuf *p,CcBuf *y,const CcDfConv *a) {
+    (void)x;(void)k;(void)p;(void)y;(void)a;return 1;
+}
+static int t_df_top(CcBuf *x,CcBuf *s,CcBuf *y,const CcDfTopk *a) {
+    (void)x;(void)s;(void)y;(void)a;return 1;
+}
+static int t_df_tap(CcBuf *x,CcBuf *y,const CcDfTap *p) {
+    const float *a=cc_ptr(x);float *b=cc_ptr(y);
+    for(int r=0;r<p->n;r++)for(int d=0;d<p->D;d++){
+        float v=a[p->x_off+r*p->x_row+d];
+        for(int c=1;c<p->C;c++)v+=a[p->x_off+r*p->x_row+c*p->D+d];
+        b[p->y_off+r*p->y_row+d]=v;
+    }
+    return 1;
+}
+static void t_df_capture(void) {
+    const ColiCudaChainOps saved=fake_chain_table;
+    fake_chain_table.size=sizeof fake_chain_table;
+    fake_chain_table.dflash=t_df_ready;fake_chain_table.dfconv=t_df_conv;
+    fake_chain_table.dftopk=t_df_top;fake_chain_table.dftap=t_df_tap;
+    Model m={0};Q38CChain ch={0};DfDrafter *d=&g_q38_df;
+    m.c.hidden=4;m.c.hc_count=4;m.c.hc_width=16;
+    ch.hyper=fcc_buf(3*16*sizeof(float),CC_DEV);
+    ch.mixed=fcc_buf(2*4*sizeof(float),CC_DEV);
+    d->on=1;d->D=4;d->nt=2;d->tl[0]=0;d->tl[1]=2;d->rows=5;
+    d->feat=fcc_buf(5*2*4*sizeof(float),CC_DEV);
+    float *h=cc_ptr(ch.hyper),*mix=cc_ptr(ch.mixed),*f=cc_ptr(d->feat);
+    for(int i=0;i<48;i++)h[i]=(float)(i+1)/8;
+    for(int i=0;i<8;i++)mix[i]=(float)(i-4)/7;
+    memset(f,0,5*2*4*sizeof(float));
+    /* Layer-major hyper offset, two source rows and destination row offset. */
+    ch.hyp=ch.hyper;ch.hoff=1;
+    q38cc_df_tap(&m,&ch,0,2,1);
+    for(int r=0;r<2;r++)for(int k=0;k<4;k++){
+        float want=0;for(int c=0;c<4;c++)want+=h[(r+1)*16+c*4+k];
+        tk(f[(r+1)*8+k]==want,"Qwen3.8 stream sum, source and feature strides");
+    }
+    d->next_layer_mix=1;
+    q38cc_df_mix(&m,&ch,3,2,2);
+    for(int r=0;r<2;r++)for(int k=0;k<4;k++)
+        tk(f[(r+2)*8+4+k]==mix[r*4+k],"Qwen4 next mix copied with C=1 and preceding layer id");
+    float before[40];memcpy(before,f,sizeof before);
+    q38cc_df_tap(&m,&ch,2,2,2);
+    q38cc_df_mix(&m,&ch,0,2,0);
+    m.mux_rows=(Q38Row *)&m;q38cc_df_mix(&m,&ch,1,2,0);m.mux_rows=NULL;
+    tk(!memcmp(before,f,sizeof before),"legacy tap, first layer and multiplexed rows do not overwrite next-mix features");
+    q38cc_df_mix(&m,&ch,1,2,4);
+    tk(!d->on,"feature capacity failure disables drafting");
+    fcc_free(ch.hyper);fcc_free(ch.mixed);fcc_free(d->feat);memset(d,0,sizeof *d);
+    fake_chain_table=saved;
+}
+
 int main(void) {
+    t_df_capture();
     t_host_share();
     setenv("SNAP", "./qwen38_tiny_fp8", 1);
     setenv("OMP_NUM_THREADS", "2", 1);

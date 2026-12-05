@@ -44,6 +44,7 @@ typedef struct {
 
 typedef struct {
     int on, failed, dev;
+    int trained_causal, next_layer_mix;   /* capture policy belongs to the target engine */
     int D, L, H, KV, hd, I, bs, mask, gs, G, rank, topk, nt, tl[DF_MAX_T], V, causal, select;
     float eps, theta;
     ColiCudaTensor *fc, *hp, *lm;
@@ -149,6 +150,9 @@ static int df_load(DfDrafter *d, const char *dir, int D, int V, int dev, ColiCud
         d->eps = (float)eps->num; d->theta = (float)th->num; d->nt = tl->len;
         for (int i = 0; ok && i < d->nt && i < DF_MAX_T; i++) ok = tl->kids[i]->t == J_NUM && (d->tl[i] = (int)tl->kids[i]->num) >= 0;
     }
+    jval *isc = cfg ? json_get(cfg, "is_causal") : NULL;
+    int cfg_causal = (isc && isc->t == J_BOOL && isc->boolean) ? 1 : 0;
+    d->trained_causal = cfg_causal;
     json_free(cfg); free(arena); free(txt);
     if (!ok) { fprintf(stderr, "[dflash] %s: not a DFlash2 drafter's config (dflash_config and its fields)\n", path); return 0; }
     if (d->D != D || d->V != V || d->L < 1 || d->L > DF_MAX_L || d->nt < 1 || d->nt > DF_MAX_T || d->bs < 2 || d->bs > DF_MAX_B ||

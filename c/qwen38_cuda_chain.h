@@ -3735,9 +3735,20 @@ static int q38cc_moe_group_take(Q38CChain *ch, Model *m, Layer *l, int i, int o,
 static DfDrafter *q38cc_df(Model *m) { return g_q38_df.on && !m->mux_rows ? &g_q38_df : NULL; }
 static void q38cc_df_tap(Model *m, Q38CChain *ch, int layer, int n, int row0) {
     DfDrafter *df = q38cc_df(m);
-    int j = df ? df_tap_index(df, layer) : -1;
+    int j = df && !df->next_layer_mix ? df_tap_index(df, layer) : -1;
     if (j >= 0 && !df_tap(df, q38cc_hb(ch), (size_t)q38cc_ho(ch, m->c.hc_width), m->c.hc_width, m->c.hc_count, n, j, row0)) {
         fprintf(stderr, "[dflash] the drafter's rows failed: drafts off\n"); df->on = 0;
+    }
+}
+/* After PLE and the attention hyper-connection read, before the mixer consumes
+ * mixed. RadixArk labels this feature with the preceding layer's index.
+ * C=1 copies it through df_tap/ccf_dftap_k without stream reduction.
+ * See incoai/splash#951 for the independently verified capture convention. */
+static void q38cc_df_mix(Model *m, Q38CChain *ch, int layer, int n, int row0) {
+    DfDrafter *df = q38cc_df(m);
+    int j = df && df->next_layer_mix ? df_tap_index(df, layer - 1) : -1;
+    if (j >= 0 && !df_tap(df, ch->mixed, 0, m->c.hidden, 1, n, j, row0)) {
+        fprintf(stderr, "[dflash] the drafter's mixed rows failed: drafts off\n"); df->on = 0;
     }
 }
 static void q38cc_df_ctx(Model *m, int n, int pos0) {
@@ -3863,6 +3874,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 int ok = 1;
                 if (ok && i == c->ple_layer) { q38cc_ple_rows(m, ids, c0, n, ch->host_emb); ok = q38cc_ple(ch, m, n, c0, 0); }
                 ok = ok && q38cc_gr_read(ch, m, &l->attn_gr, ch->o_an[i], n, ch->inj_a);
+                if (ok) q38cc_df_mix(m, ch, i, n, c0 - g0);
                 ok = ok && (c->is_attn[i] ? q38cc_attention(ch, m, l, i, n, pb) : q38cc_deltanet(ch, m, l, i, n, c0, 0));
                 ok = ok && q38cc_gr_apply(ch, m, ch->inj_a, n);
                 double t0 = now_s();
@@ -4015,6 +4027,7 @@ static int q38cc_lane_a(Q38CChain *ch, Model *m, int i, int n, int c0, int pb, i
     if (ok && pending) q38cc_df_tap(m, ch, i - 1, n, r0);   /* DFlash2's drafter: layer i - 1's rows of this lane */
     if (ok && i == c->ple_layer) ok = q38cc_ple(ch, m, n, c0, 0);
     ok = ok && q38cc_gr_read(ch, m, &l->attn_gr, ch->o_an[i], n, ch->inj_a);
+    if (ok) q38cc_df_mix(m, ch, i, n, r0);
     ok = ok && (c->is_attn[i] ? q38cc_attention(ch, m, l, i, n, pb) : q38cc_deltanet(ch, m, l, i, n, c0, 0));
     ok = ok && q38cc_gr_apply(ch, m, ch->inj_a, n);
     ok = ok && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m);
@@ -4839,6 +4852,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
             if (ok && pending) q38cc_df_tap(m, ch, i - 1, n, 0);   /* DFlash2's drafter: layer i - 1's rows */
             if (ok && i == c->ple_layer) ok = mx ? q38cc_ple_mx(ch, m, n, c0) : q38cc_ple(ch, m, n, c0, ns);
             ok = ok && q38cc_gr_read(ch, m, &l->attn_gr, ch->o_an[i], n, ch->inj_a);
+            if (ok) q38cc_df_mix(m, ch, i, n, 0);
             ok = ok && (c->is_attn[i] ? (mx ? q38cc_attention_mx(ch, m, l, i, n, c0) : q38cc_attention(ch, m, l, i, n, pb))
                                       : (mx ? q38cc_deltanet_mx(ch, m, l, i, n, c0) : q38cc_deltanet(ch, m, l, i, n, c0, ns)));
             ok = ok && q38cc_gr_apply(ch, m, ch->inj_a, n);
