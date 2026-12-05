@@ -1394,7 +1394,7 @@ PRE_SPLITS = {"glm4": CL100K_SPLITS, "lfm2": CL100K_SPLITS, "tekken-num3": TEKKE
               "inkling": O200K_SPLITS, "gpt-4o": O200K_SPLITS}
 # BPE options of the tokenizer.json a family ships (the GGUF does not carry them)
 PRE_MODEL = {"inkling": {"ignore_merges": True}, "gpt-4o": {"ignore_merges": True}, "glm4": {"ignore_merges": True},
-             "lfm2": {"ignore_merges": True}, "tekken-num3": {"ignore_merges": True}}
+             "lfm2": {"ignore_merges": True}, "tekken-num3": {"ignore_merges": True}, "qwen4": {"ignore_merges": True}}
 
 
 def pre_tokenizer(pre):
