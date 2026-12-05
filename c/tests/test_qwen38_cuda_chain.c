@@ -186,6 +186,106 @@ static void t_host_share(void) {
     fake_chain_table = saved;
 }
 
+/* ---- the chain's reserve as a plan (q38cc_reserve_plan, q38cc_plan_fit), no card ------------------------------------
+ * Qwen4-35B-A3B's geometry and no weights: the room the trunk leaves from 1 to 22 GiB against the mirrors' positions
+ * from 8192 to 1048576. On an RTX 3070 the placer passed the whole reserve over where it did not fit (2048 rows at
+ * 32768 positions: 4.10 GiB into 3.79), the experts took the card and the chain found no memory. Whatever the room:
+ * a plan fits it or there is none (never one that does not fit); more room never gives a plan further down the
+ * steps; what the user set no step touches; and the steps come in their order (rows, then the segment, then the head). */
+static void plan_table(void) {
+    printf("the chain's reserve as a plan (Qwen4-35B-A3B's geometry, no card)\n");
+    Model *m = (Model *)calloc(1, sizeof(Model)); Cfg *c = &m->c;
+    c->layers = 40; c->hidden = 2048; c->vocab = 248320; c->max_positions = 1048576;
+    c->hc_count = 4; c->hc_rank = 256; c->hc_width = 4 * 2048;
+    c->q_heads = 16; c->kv_heads = 2; c->head_dim = 256; c->rotary_dim = 64;
+    c->idx_qheads = 4; c->idx_kheads = 1; c->idx_dim = 128; c->idx_budget = 2048; c->idx_ratio = 4;
+    c->experts = 256; c->topk = 8; c->inter = 512; c->shared_inter = 512;
+    c->dn_kheads = 16; c->dn_vheads = 32; c->dn_kdim = 128; c->dn_vdim = 128; c->dn_convk = 4; c->dn_conv_dim = 8192;
+    c->ngram_heads = 16; c->ngram_head_dim = 128;
+    c->is_attn = (uint8_t *)calloc((size_t)c->layers, 1);
+    for (int i = 3; i < c->layers; i += 4) c->is_attn[i] = 1;          /* 10 of 40 */
+    m->L = (Layer *)calloc((size_t)c->layers + 1, sizeof(Layer));
+    const size_t GiB = (size_t)1 << 30;
+    const Q38CCPlan dflt = {2048, 8192, 1, 1, 32768, 1, (size_t)512 << 20};
+
+    /* the formula against the card: 4.10 GiB at the defaults and 32768 positions with 5 copies of a verify's state
+     * (Q38_SPEC_SNAPS; 62 MiB a copy more on a build with more rows a verify), 0.65 MiB a row (the model's own matrices
+     * are not in this model, a few MiB there) */
+    { Q38CCPlan a = dflt, b = dflt; b.rows = 1024;
+      const double snap = 30.0 * ((double)c->dn_vheads * c->dn_kdim * c->dn_vdim + (double)c->dn_conv_dim * (c->dn_convk - 1)) * 4 * 17 / 16 / GiB;
+      const double full = (double)q38cc_reserve_plan(m, &a) / GiB - (Q38_SPEC_SNAPS - 5) * snap, row = ((double)q38cc_reserve_plan(m, &a) - (double)q38cc_reserve_plan(m, &b)) / 1024 / 1048576;
+      tk(full > 3.70 && full < 3.82, "the defaults at 32768 positions ask 3.76 GiB with 5 copies (4.10 on the card, with the model's own matrices)");
+      tk(row > 0.60 && row < 0.70, "a prompt row is 0.65 MiB of the reserve");
+      Q38CCPlan h = dflt; h.head = h.head_card = 0;
+      tk(q38cc_reserve_plan(m, &h) < q38cc_reserve_plan(m, &a), "the head off the card asks for less");
+      Q38CCPlan l = dflt; l.lm = 2048;
+      tk(q38cc_reserve_plan(m, &l) < q38cc_reserve_plan(m, &a), "a shorter segment asks for less"); }
+
+    int bad_fit = 0, bad_mono = 0, bad_order = 0, bad_keep = 0, bad_same = 0, none = 0, plans = 0;
+    for (int ctx = 8192; ctx <= 1048576; ctx *= 2) {
+        Q38CCPlan base = dflt; base.ctx = ctx;
+        const size_t asked = q38cc_reserve_plan(m, &base);
+        int prev = -1;
+        for (size_t room = 22 * GiB; room >= GiB; room -= GiB / 4) {          /* less and less room */
+            Q38CCPlan p; int step = -1;
+            const size_t rb = q38cc_plan_fit(m, &base, 0, room, &p, &step);
+            if (!rb) { none++; prev = 1 << 30; continue; }
+            plans++;
+            if (rb > room || rb != q38cc_reserve_plan(m, &p)) bad_fit++;
+            if (step < prev) bad_mono++;                                       /* less room, an earlier step */
+            prev = step;
+            if (asked <= room && (step != 0 || p.rows != base.rows || p.lm != base.lm || !p.head)) bad_same++;
+            if (p.lm != base.lm && p.rows != 256) bad_order++;                 /* the segment only after the rows */
+            if (!p.head && (p.rows != base.rows || p.lm != base.lm)) {         /* the head only after both, at their least */
+                Q38CCPlan q = base; q.rows = 256; q.lm = 256;
+                if (q38cc_reserve_plan(m, &q) <= room) bad_order++;
+            }
+            if (p.ctx != ctx || p.stage != base.stage || p.kvh != base.kvh) bad_keep++;
+            /* what the user set */
+            Q38CCPlan k; int ks;
+            if (q38cc_plan_fit(m, &base, Q38CC_KEEP_ROWS, room, &k, &ks) && k.rows != base.rows) bad_keep++;
+            if (q38cc_plan_fit(m, &base, Q38CC_KEEP_LM, room, &k, &ks) && k.lm != base.lm) bad_keep++;
+            if (q38cc_plan_fit(m, &base, Q38CC_KEEP_HEAD, room, &k, &ks) && !k.head) bad_keep++;
+            if (q38cc_plan_fit(m, &base, Q38CC_KEEP_ROWS | Q38CC_KEEP_LM | Q38CC_KEEP_HEAD, room, &k, &ks) && asked > room) bad_keep++;
+        }
+    }
+    printf("  %d plans, %d rooms with none\n", plans, none);
+    tk(plans > 200 && none > 0, "the table has rooms that fit a plan and rooms that fit none");
+    tk(!bad_fit, "a plan's reserve is within the room, and is the reserve of that plan");
+    tk(!bad_mono, "less room never gives an earlier step");
+    tk(!bad_same, "room for what was asked leaves the plan as it is");
+    tk(!bad_order, "the rows first, then the segment, the head last");
+    tk(!bad_keep, "the positions, the staging and what the user set are kept");
+
+    /* the RTX 3070's two cases (3.79 GiB left by the trunk there: 4.10 / 3.43 GiB at 2048 / 1024 rows and 32768
+     * positions, 5.19 and 3.76 at 2048 rows and at 256 with a segment of 4096 and 65536). The rooms here are counted
+     * from the plan the card took, a little over its reserve and under the step before it, not from the card's
+     * figures: those hold the model's own matrices and the copies of the build they were measured on. */
+    { const size_t over = (size_t)16 << 20; Q38CCPlan base = dflt, want = dflt, p; int step;
+      want.rows = 1024;
+      size_t room = q38cc_reserve_plan(m, &want) + over;
+      tk(room < q38cc_reserve_plan(m, &base), "32768 positions: the room of 1024 rows is short of the defaults'");
+      tk(q38cc_plan_fit(m, &base, 0, room, &p, &step) && p.rows == 1024 && p.lm == 8192 && p.head,
+         "32768 positions on the 8 GB card: 1024 rows, the segment and the head kept");
+      base.ctx = 65536; want = base; want.rows = 256; want.lm = 4096;
+      room = q38cc_reserve_plan(m, &want) + over;
+      { Q38CCPlan before = want; before.lm = 8192;
+        tk(room < q38cc_reserve_plan(m, &before), "65536 positions: the room of a 4096-row segment is short of 8192's"); }
+      tk(q38cc_plan_fit(m, &base, 0, room, &p, &step) && p.rows == 256 && p.lm == 4096 && p.head,
+         "65536 positions on the 8 GB card: 256 rows and 4096 a segment, the head kept");
+      /* the head goes last, and the rows and the segment start again without it: the largest that fit, not 256 of each */
+      { Q38CCPlan least = base, nh = base; least.rows = least.lm = 256; nh.head = nh.head_card = 0;
+        const size_t r2 = q38cc_reserve_plan(m, &least) - 1;                 /* a byte short of the least plan with the head */
+        Q38CCPlan q; int qs; const size_t got = q38cc_plan_fit(m, &base, 0, r2, &q, &qs);
+        Q38CCPlan e; int es; const size_t exp = q38cc_plan_fit(m, &nh, 0, r2, &e, &es);
+        tk(got && !q.head && exp == got && q.rows == e.rows && q.lm == e.lm && (q.rows > 256 || q.lm > 256),
+           "a byte short of 256 rows and a 256-row segment: the head off, and the largest rows and segment that fit without it"); }
+      tk(!q38cc_plan_fit(m, &base, Q38CC_KEEP_ROWS, room, &p, &step) || p.rows == 2048,
+         "COLI_CUDA_CHAIN_ROWS set: its rows or no plan");
+      tk(!q38cc_plan_fit(m, &base, 0, GiB, &p, &step), "65536 positions into 1 GiB: no plan"); }
+    free(m->L); free(c->is_attn); free(m);
+}
+
 int main(void) {
     t_host_share();
     setenv("SNAP", "./qwen38_tiny_fp8", 1);
@@ -603,6 +703,8 @@ int main(void) {
         G.on = on0; G.nl = nl0; G.wfmt = wf0; G_gtg = gtg0; G_gtd = gtd0;
         fake_chain_table.size = sz0;
     }
+
+    plan_table();
 
     if (t_fails) { printf("test_qwen38_cuda_chain: %d failure(s)\n", t_fails); return 1; }
     printf("OK test_qwen38_cuda_chain: Qwen3.8's chain on the card gives the oracle's tokens\n");

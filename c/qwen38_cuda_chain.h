@@ -229,8 +229,10 @@ static int q38cc_attn_at(const Cfg *c, int i) { return i < c->layers ? c->is_att
 /* the MTP head's layer beside the chain: the model has the head, Q38_MTP=0 does not turn it off and
  * Q38_MTP_CHAIN=0 does not keep it on the CPU (unset, the engine keeps its drafts where the head's
  * routed experts reached the card too: q38cc_head_on_card) */
+static int g_q38cc_mtp_fit_off;   /* q38cc_reserve_fit left the head off the card: the reserve did not fit with it */
 static int q38cc_mtp_planned(Model *m) {
     const char *e = getenv("Q38_MTP"), *k = getenv("Q38_MTP_CHAIN");
+    if (g_q38cc_mtp_fit_off && !(e && *e == '1') && !(k && *k == '1')) return 0;
     return m->mtp && !(e && *e == '0') && !(k && *k == '0');
 }
 static int q38cc_dm_able(Q38CChain *ch, Model *m);
@@ -244,8 +246,14 @@ static unsigned long long g_q38cc_mtp_rows;   /* the MTP head's rows the chain r
  * experts the card leaves run on the CPU, a round trip a matrix: Qwen3.8-Flash-Next IQ2_XS on
  * an RTX PRO 4000, prompt 19-21 and decode 11.6 tok/s, against 185-187 and 47-48 with it) */
 static int q38cc_env_on(void) { const char *e = getenv("COLI_CUDA_CHAIN"); return e && *e ? *e == '1' : g_q38_gguf; }
+/* what the chain's reserve is counted from (q38cc_reserve_plan): a prompt chunk's rows, a layer-major segment's, the
+ * MTP head beside the chain and its routed experts on the card, the prompt staging's bytes, the mirrors' positions and
+ * whether K and V are float16 there */
+typedef struct { int rows, lm, head, head_card, ctx, kvh; size_t stage; } Q38CCPlan;
+static int g_q38cc_rows_fit;   /* the rows q38cc_reserve_fit lowered a chunk to (0: the default's) */
 static int q38cc_rows_env(void) {
     const char *e = getenv("COLI_CUDA_CHAIN_ROWS");
+    if (!(e && *e) && g_q38cc_rows_fit) return g_q38cc_rows_fit;
     /* a chunk reads every pooled expert over the bus once: at 512 rows a 1628-token prompt read them four times
      * (90.8 GB on an RTX 4090), at 2048 once (22.8 GB), 148.7 -> 352.4 tok/s. Each row keeps ~0.6 MiB of the
      * card for the chain (q38cc_reserve_bytes): 2048 rows hold 0.9 GiB more than 512, fewer experts there */
@@ -261,10 +269,11 @@ static int q38cc_layer_major(void) {
 /* a prompt run layer by layer goes in segments of this many rows (whole chunks, at least one):
  * a segment's streams on the device (hyper_all) stay bounded whatever the prompt's length.
  * COLI_CUDA_CHAIN_LAYERWISE_ROWS sets it (tests: two segments of a short prompt) */
+static int g_q38cc_lm_fit;   /* the segment q38cc_reserve_fit lowered it to (0: the default's) */
 static int q38cc_lm_rows(void) {
     static int r = -1;
-    if (r < 0) { const char *e = getenv("COLI_CUDA_CHAIN_LAYERWISE_ROWS"); r = e && atoi(e) > 0 ? atoi(e) : 8192; }
-    return r;
+    if (r < 0) { const char *e = getenv("COLI_CUDA_CHAIN_LAYERWISE_ROWS"); r = e && atoi(e) > 0 ? atoi(e) : 0; }
+    return r ? r : g_q38cc_lm_fit ? g_q38cc_lm_fit : 8192;
 }
 /* a prompt of up to this many rows may compute its pooled experts on the CPU (q38cc_pool_groups)
  * while the card computes its own (q38cc_pc_take decides): COLI_CUDA_CHAIN_POOL_CPU_ROWS sets
@@ -432,32 +441,31 @@ static size_t q38cc_row_floats(const Cfg *c, size_t cap) {
            2 * (size_t)c->dn_conv_dim + 2 * V + 2 * (size_t)c->dn_vheads + 2 * E + 3 * SI + 2 * Ep /* emb, embd */ +
            (size_t)(c->rotary_dim > 0 ? c->rotary_dim : 2);
 }
-static size_t q38cc_reserve_bytes(Model *m) {
-    Cfg *c = &m->c; int L = c->layers, n_attn = 0, head = q38cc_mtp_planned(m);
+static size_t q38cc_reserve_plan(Model *m, const Q38CCPlan *p) {
+    Cfg *c = &m->c; int L = c->layers, n_attn = 0, head = p->head;
     for (int i = 0; i < L; i++) n_attn += c->is_attn[i] != 0;
     n_attn += head;   /* the head's K/V mirror */
-    int ctx = m->kv_cap > 0 ? m->kv_cap : m->max_t > 0 ? m->max_t : qwen38_max_ctx();   /* the Vulkan chain plans the same context */
-    if (c->max_positions > 0 && ctx > c->max_positions) ctx = c->max_positions;
+    const int ctx = p->ctx;
     size_t F = 4, cap = (size_t)(ctx > 0 ? ctx : 1), kvo = (size_t)c->kv_heads * c->head_dim, idx = (size_t)c->idx_dim;
     size_t nb = cap / (c->idx_ratio > 0 ? c->idx_ratio : 1) + 1, b = 0;
-    b += (size_t)n_attn * (2 * kvo * cap * (q38cc_kvh() ? 2 : F) + (idx * cap + idx * nb) * F);
+    b += (size_t)n_attn * (2 * kvo * cap * (p->kvh ? 2 : F) + (idx * cap + idx * nb) * F);
     b += (size_t)(L + head - n_attn) * 2 * ((size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim + (size_t)c->dn_conv_dim * (c->dn_convk - 1)) * F;
     size_t W = c->hc_width, H = c->hidden, E = c->experts;
-    b += (size_t)q38cc_rows_env() * q38cc_row_floats(c, cap) * F + 2 * (size_t)c->vocab * F;
+    b += (size_t)p->rows * q38cc_row_floats(c, cap) * F + 2 * (size_t)c->vocab * F;
     /* a verify's copies of the DeltaNet state and rings (q38cc_spec_slots), the routed experts'
      * scratch for a prompt chunk (q38cc_dm_begin: their hidden rows, the sum, the routes), and a
      * segment's streams of a prompt run layer by layer: past the estimate, 2048-row chunks left
      * the chain short of the copies, and every verify went to the CPU (Qwen3.8-Flash-Next IQ2_XS,
      * RTX PRO 4000: 3.21 GiB kept, 3.34-3.51 used, decode 43.6 -> 20.4 tok/s) */
     {
-        size_t R = (size_t)q38cc_rows_env(), K = (size_t)c->topk;
+        size_t R = (size_t)p->rows, K = (size_t)c->topk;
         b += (size_t)Q38_SPEC_SNAPS * (L + head - n_attn) *
              ((size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim + (size_t)c->dn_conv_dim * (c->dn_convk - 1)) * F;
         if (E > 0) b += (cc_moe_hid_floats((int)R, (int)K, (int)H, c->inter, (int)E) + R * H + 2 * (size_t)L * R * K) * F;
-        if (q38cc_layer_major()) b += (size_t)(q38cc_lm_rows() > (int)R ? q38cc_lm_rows() : (int)R) * W * F;
+        if (q38cc_layer_major()) b += (size_t)(p->lm > (int)R ? p->lm : (int)R) * W * F;
         if (q38cc_layer_major() && E > 0) {   /* a group of chunks' rows (q38cc_moe_group_rows): as many as dm_hid holds with 512 of down's outputs */
             size_t hc = c->hidden < 512 ? (size_t)c->hidden : 512, G = R * ((size_t)c->inter + H) / ((size_t)c->inter + hc);
-            if (G > (size_t)q38cc_lm_rows()) G = (size_t)q38cc_lm_rows();
+            if (G > (size_t)p->lm) G = (size_t)p->lm;
             b += G * (2 * H + (size_t)c->hc_count + 2 * K) * F;
         }
     }
@@ -482,9 +490,76 @@ static size_t q38cc_reserve_bytes(Model *m) {
             if (!offered) b += (size_t)hw[k]->rows * hw[k]->cols * 4;
         }
     }
-    if (head && q38cc_head_card_on(m)) b += (size_t)c->experts * q38cc_head_card_stride(c);   /* the head's experts in Q2_0 */
+    if (head && p->head_card) b += (size_t)c->experts * q38cc_head_card_stride(c);   /* the head's experts in Q2_0 */
     /* a sixteenth more: the chain's buffers came to 3.92 GiB against 4.31 estimated (Qwen3.8 IQ2_XS, 65536 positions) */
-    return b + b / 16 + q38cc_prompt_stage_bytes(m);
+    return b + b / 16 + p->stage;
+}
+/* the plan the engine runs with: what the environment sets, else the defaults or what q38cc_reserve_fit lowered them to */
+static Q38CCPlan q38cc_plan_now(Model *m) {
+    const Cfg *c = &m->c; Q38CCPlan p;
+    p.rows = q38cc_rows_env(); p.lm = q38cc_lm_rows(); p.head = q38cc_mtp_planned(m); p.head_card = p.head && q38cc_head_card_on(m);
+    p.stage = q38cc_prompt_stage_bytes(m); p.kvh = q38cc_kvh();
+    p.ctx = m->kv_cap > 0 ? m->kv_cap : m->max_t > 0 ? m->max_t : qwen38_max_ctx();   /* the Vulkan chain plans the same context */
+    if (c->max_positions > 0 && p.ctx > c->max_positions) p.ctx = c->max_positions;
+    return p;
+}
+static size_t q38cc_reserve_bytes(Model *m) { const Q38CCPlan p = q38cc_plan_now(m); return q38cc_reserve_plan(m, &p); }
+/* The plan lowered a step at a time until its reserve fits `room`, from `base` (step 0); what is given up, the least
+ * costly first, as measured on Qwen4-35B-A3B UD-Q4_K_M and an RTX 3070 (a 12728-token prompt, decode of 600 tokens):
+ *   a chunk's rows, halved down to 256 (0.65 MiB of the card a row; the prompt 9.2 -> 13.2 s from 1024 to 256);
+ *   then a layer-major segment, halved down to a chunk's rows (its streams: 32 KiB a row);
+ *   then the MTP head off the card (0.4 GiB). Unset, Q38_MTP then leaves the drafts off (qwen38.c: the head's experts
+ *     did not reach the card), which is decode as with Q38_MTP=0: 42.2 / 39.0 / 40.0 tok/s against 44.9 / 42.2 / 45.2
+ *     with the drafts there, 7-12 % (measured with Q38_MTP=0 at 512 rows; no card and context here came to this step).
+ *     The head off, the rows and the segment start again from `base`: the largest that fit without it, not 256 of each.
+ * The prompt staging (512 MiB) is not a step: at 256 MiB the same prompt took 83.7 s against 15.6. `keep` are the
+ * Q38CC_KEEP_* the user set, which no step touches. The bytes of the plan in *out, its step in *step; 0: none fits. */
+enum { Q38CC_KEEP_ROWS = 1, Q38CC_KEEP_LM = 2, Q38CC_KEEP_HEAD = 4 };
+static size_t q38cc_plan_fit(Model *m, const Q38CCPlan *base, int keep, size_t room, Q38CCPlan *out, int *step) {
+    int k = 0;
+    for (int nohead = 0; nohead <= 1; nohead++) {
+        if (nohead && (!base->head || (keep & Q38CC_KEEP_HEAD))) break;
+        Q38CCPlan p = *base;
+        if (nohead) p.head = p.head_card = 0;
+        for (;; k++) {
+            const size_t rb = q38cc_reserve_plan(m, &p);
+            if (rb <= room) { *out = p; if (step) *step = k; return rb; }
+            if (!(keep & Q38CC_KEEP_ROWS) && p.rows > 256) p.rows = p.rows / 2 < 256 ? 256 : p.rows / 2;
+            else if (!(keep & Q38CC_KEEP_LM) && p.lm > p.rows) p.lm = p.lm / 2 > p.rows ? p.lm / 2 : p.rows;
+            else { k++; break; }
+        }
+    }
+    return 0;
+}
+/* the placer's question (qt_trunk_offer_fit) where the room the trunk leaves is short of the reserve: the plan that
+ * fits it, kept for the run, and the line that says what was given up and how to fix that plan from the environment.
+ * room 0 is the placer taking the question back (the fitted size was not placed): what was lowered is the default again.
+ * g_q38cc_fit_model: qwen38_core.h, beside the offer. */
+static size_t q38cc_reserve_fit(size_t room) {
+    Model *m = g_q38cc_fit_model;
+    if (!m) return 0;
+    const char *er = getenv("COLI_CUDA_CHAIN_ROWS"), *el = getenv("COLI_CUDA_CHAIN_LAYERWISE_ROWS");
+    const char *em = getenv("Q38_MTP"), *ek = getenv("Q38_MTP_CHAIN");
+    const int keep = (er && *er ? Q38CC_KEEP_ROWS : 0) | (el && atoi(el) > 0 ? Q38CC_KEEP_LM : 0) |
+                     ((em && *em == '1') || (ek && *ek == '1') ? Q38CC_KEEP_HEAD : 0);
+    g_q38cc_rows_fit = g_q38cc_lm_fit = g_q38cc_mtp_fit_off = 0;
+    const Q38CCPlan base = q38cc_plan_now(m);
+    Q38CCPlan p; int step = 0;
+    const size_t asked = q38cc_reserve_plan(m, &base), rb = q38cc_plan_fit(m, &base, keep, room, &p, &step);
+    if (!rb) return 0;
+    if (!(keep & Q38CC_KEEP_ROWS) && p.rows != base.rows) g_q38cc_rows_fit = p.rows;
+    if (!(keep & Q38CC_KEEP_LM) && p.lm != base.lm) g_q38cc_lm_fit = p.lm;
+    g_q38cc_mtp_fit_off = base.head && !p.head;
+    char seg[64] = "", segenv[64] = "";   /* COLI_CUDA_CHAIN_LAYERWISE=0: no segment, in the reserve or in the line */
+    if (q38cc_layer_major()) {
+        snprintf(seg, sizeof seg, ", %d a layer-major segment (%d)", p.lm, base.lm);
+        snprintf(segenv, sizeof segenv, " COLI_CUDA_CHAIN_LAYERWISE_ROWS=%d", p.lm);
+    }
+    fprintf(stderr, "[chain] qwen38: %.2f GiB asked, %.2f GiB left by the trunk: %d rows a prompt chunk (%d)%s%s, "
+                    "%.2f GiB -- the same from the environment: COLI_CUDA_CHAIN_ROWS=%d%s%s\n",
+            asked / 1073741824.0, room / 1073741824.0, p.rows, base.rows, seg, base.head && !p.head ? ", the MTP head off the card" : "",
+            rb / 1073741824.0, p.rows, segenv, base.head && !p.head ? " Q38_MTP_CHAIN=0" : "");
+    return rb;
 }
 static void q38cc_free_own(Q38CChain *ch, Model *m) {
     Cfg *c = &m->c; int L = c->layers;
