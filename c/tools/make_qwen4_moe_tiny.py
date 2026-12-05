@@ -69,7 +69,8 @@ def main():
             self.gguf_writer.add_token_merges([])
             self.gguf_writer.add_eos_token_id(2)
     gg = out / 'fused.gguf'
-    converter = TinyConverter(out, gguf.LlamaFileType.ALL_F32, gg, eager=True)
+    # llama.cpp otherwise derives general.name from the output directory.
+    converter = TinyConverter(out, gguf.LlamaFileType.ALL_F32, gg, eager=True, model_name="Qwen4")
     converter.write()
     names = {t.name for t in gguf.GGUFReader(gg).tensors}
     for layer in range(4):
