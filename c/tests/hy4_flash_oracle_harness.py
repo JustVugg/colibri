@@ -8,6 +8,7 @@ Verifies:
   4. AngelSlim GGUF format (IQ2_XXS + NVFP4 + Q4_K + BF16 + F32, argmax match + cosine > 0.99)
   5. SERVE=1 gateway protocol: READY / CAPS / STAT / SUBMIT -> ACCEPT -> DATA -> DONE,
      CTX clamp, CONTEXT_EXCEEDED error, CANCEL, and STOP clean exit.
+  6. SERVE=1 CANCEL while the prompt is read: DONE with 0 tokens, then the next request is served.
 """
 import argparse
 import json
@@ -117,6 +118,58 @@ def verify_serve(binary: Path, model_dir: Path):
             proc.kill()
 
 
+def verify_serve_cancel(binary: Path, model_dir: Path):
+    """CANCEL sent with a long prompt, before its first token is read: the engine polls before
+    every prompt token, so it answers DONE with 0 tokens and the next request is served.
+    shortcut: the tiny model reads ~1000 tok/s, so this checks the protocol, not how soon the
+    cancel lands; a slow real model is where the per-token poll matters."""
+    env = os.environ.copy()
+    env.update(SNAP=str(model_dir), SERVE="1")
+    env.pop("CTX", None)
+    proc = subprocess.Popen([str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=env)
+    try:
+        def rd_line() -> str:
+            line = proc.stdout.readline()
+            if not line:
+                raise RuntimeError("unexpected EOF from engine; stderr:\n" +
+                                   proc.stderr.read().decode("utf-8", errors="replace"))
+            return line.decode("utf-8", errors="replace").rstrip("\r\n")
+
+        def until_done(rid: str) -> tuple[int, int]:
+            frames = 0
+            while True:
+                ln = rd_line()
+                if ln.startswith(f"DATA {rid} "):
+                    proc.stdout.read(int(ln.split()[2]) + 1)
+                    frames += 1
+                elif ln.startswith(f"DONE {rid} STAT "):
+                    return frames, int(ln.split()[3])
+                else:
+                    raise RuntimeError(f"unexpected frame during {rid}: {ln!r}")
+
+        for _ in range(3):   # READY, CAPS, STAT
+            rd_line()
+        long_prompt = b"The quick brown fox jumps over the lazy dog. " * 2   # 90 tokens
+        proc.stdin.write(f"SUBMIT c1 0 {len(long_prompt)} 20 0.0 1.0\n".encode() + long_prompt + b"\nCANCEL c1\n")
+        proc.stdin.flush()
+        assert rd_line().startswith("ACCEPT c1 "), "no ACCEPT for c1"
+        frames, toks = until_done("c1")
+        assert frames == 0 and toks == 0, f"cancelled c1 still wrote {frames} frames / {toks} tokens"
+        proc.stdin.write(b"SUBMIT c2 0 5 3 0.0 1.0\nHello\n")
+        proc.stdin.flush()
+        assert rd_line().startswith("ACCEPT c2 "), "the request after a cancel was not accepted"
+        frames, toks = until_done("c2")
+        assert 1 <= toks <= 3, f"c2 generated {toks} tokens, want 1..3"
+        proc.stdin.write(b"STOP 0\n")
+        proc.stdin.close()
+        assert proc.wait(timeout=15) == 0, "STOP after a cancel did not exit cleanly"
+        print("[serve-cancel] PASS (CANCEL with a 90-token prompt -> DONE 0 tokens; next request served)")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--binary", type=Path, default=C_DIR / ("hy4_flash.exe" if os.name == "nt" else "hy4_flash"))
@@ -160,6 +213,7 @@ def main():
                 assert max_abs < max_err_tol, f"[{tag}] max_abs_err {max_abs:.6e} >= {max_err_tol}"
 
         verify_serve(args.binary, fdir / "gguf_angelslim")
+        verify_serve_cancel(args.binary, fdir / "gguf_angelslim")
         print("[hy4_flash_oracle_harness] ALL CHECKS PASSED")
 
 
