@@ -2565,6 +2565,26 @@ static void model_init(Model *m,const char *snap,int cap,int bits) {
     model_init_range(m,snap,cap,bits,0,0,1,1);
 }
 
+/* q38_gr_read's element work on the spinning team: the S x C stream norms, then the
+ * mix over S x H outputs. Each norm and each output is computed whole by one thread
+ * in the serial order: the same bits as the loops they replace. Without the team they
+ * stay serial on the caller (sp_run), as before: an OpenMP region costs more than them. */
+typedef struct { const GatedResidual *g; const float *hyper,*mix; float *norm,*mixed; int H,W,C; float eps; } Q38GrJob;
+static void q38_gr_rms_rows(void *ctx,int lo,int hi) {
+    const Q38GrJob *j=(const Q38GrJob*)ctx;
+    for(int i=lo;i<hi;i++){
+        int64_t s=i/j->C,b=i%j->C,at=s*j->W+b*j->H;
+        q38_rms0(j->norm+at,j->hyper+at,j->g->norm+b*j->H,j->H,j->eps);
+    }
+}
+static void q38_gr_mix_rows(void *ctx,int lo,int hi) {
+    const Q38GrJob *j=(const Q38GrJob*)ctx; int H=j->H,W=j->W,C=j->C;
+    for(int i=lo;i<hi;i++){
+        int64_t s=i/H,d=i%H; float v=0.f;
+        for(int b=0;b<C;b++) v+=q38_sigmoid(j->mix[s*W+(int64_t)b*H+d])*j->norm[s*W+(int64_t)b*H+d];
+        j->mixed[s*H+d]=v/C;
+    }
+}
 static void q38_gr_read(Model *m,const GatedResidual *g,const float *hyper,
                         int S,float *mixed,float *inject) {
     const Cfg *c=&m->c;
@@ -2574,16 +2594,12 @@ static void q38_gr_read(Model *m,const GatedResidual *g,const float *hyper,
     /* Makes the initialized-input invariant visible to aggressive interprocedural
      * warning analysis; every element is overwritten by q38_rms0 below. */
     memset(norm,0,(size_t)S*W*sizeof(float));
-    for(int s=0;s<S;s++) for(int b=0;b<C;b++)
-        q38_rms0(norm+(int64_t)s*W+(int64_t)b*H,hyper+(int64_t)s*W+(int64_t)b*H,g->norm+(int64_t)b*H,H,c->eps);
+    Q38GrJob job={g,hyper,mix,norm,mixed,H,W,C,c->eps};
+    sp_run(S*C,q38_gr_rms_rows,&job);
     q38_dense_matmul(m,low,norm,&g->down,S,W,R);
     for(int64_t z=0;z<(int64_t)S*R;z++) low[z]=q38_silu(low[z]/C);
     q38_dense_matmul(m,mix,low,&g->up,S,R,W);
-    for(int s=0;s<S;s++) for(int d=0;d<H;d++){
-        float v=0.f;
-        for(int b=0;b<C;b++) v+=q38_sigmoid(mix[(int64_t)s*W+(int64_t)b*H+d])*norm[(int64_t)s*W+(int64_t)b*H+d];
-        mixed[(int64_t)s*H+d]=v/C;
-    }
+    sp_run(S*H,q38_gr_mix_rows,&job);
     if(inject){
         q38_dense_matmul(m,inject,norm,&g->inject,S,W,C);
         for(int64_t z=0;z<(int64_t)S*C;z++) inject[z]=2.f*q38_sigmoid(inject[z]/C);
