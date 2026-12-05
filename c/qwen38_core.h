@@ -1879,9 +1879,11 @@ static int q38_scale_desc_cmp_fd(const void *left,const void *right) {
     return 0;
 }
 /* A layer's scale sidecars where they are not the two ranges q38_scale_group_span wants: every run of them that is
- * unbroken in its shard in one read, whatever their order. Qwen4-35B-A3B's FP8 release keeps an expert's three
- * together (gate, up, down, the next expert's gate, ...): neither group is a range of its own there, but the 768 of a
- * layer are one of 196 KiB, read once. Without this such a layer had no bank, and the callers that need one gave
+ * unbroken in its shard in one read, whatever their order. Qwen4-35B-A3B's FP8 release keeps a layer's sidecars
+ * ahead of its weights, an expert's three together (expert 0's down, gate, up, expert 1's, ...; F32): neither group is
+ * a range of its own there, but the 768 of a layer are one of 196 KiB, read once. Its layer 0 alone lies across two
+ * shards, gate/up in one and down in the other, which is two ranges: the only layer of 40 that had a bank before.
+ * A gap or another shard starts a new run (at worst a read a sidecar, once a layer). Without this such a layer had no bank, and the callers that need one gave
  * their feature up: the CUDA tier ("layer 1 experts are not native FP8; staying on the CPU", and the chain with it),
  * the parallel reads and the batched loads; an RTX 3070 held 472 MiB and decode ran at 9 tok/s (#3254).
  * The bank's contents are the same as the two-range path's: q38_decode_scale_tensor of each tensor's own bytes. */

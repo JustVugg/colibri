@@ -1920,11 +1920,19 @@ qwen38-tiny-fp8-check: qwen38-tiny-fp8-generate qwen38$(EXE)
 qwen38-tier-engine-check: qwen38-tiny-fp8-generate tests/test_qwen38_tier_engine$(EXE)
 	./tests/test_qwen38_tier_engine$(EXE)
 
-# The same fixture with every routed expert's scale sidecars together, as Qwen4-35B-A3B's FP8 release
-# stores them (#3254): the oracle on it, native and expanded, and the scale bank against the release's layout.
+# The same fixture with a layer's scale sidecars where Qwen4-35B-A3B's FP8 release has them (#3254), and in the
+# other places a checkpoint may keep them (gaps between them, two shards, F32, a broken header): the scale bank
+# of each against the release's layout. The oracle runs on the first too, native and expanded -- it passes with
+# or without q38_scale_bank_runs, since the CPU's per-matrix loader needs no bank: only the test binary below
+# catches a layer left without one.
+QWEN38_FP8_LAYOUT = $(PYTHON) tools/safetensors_interleave_scales.py
 .PHONY: qwen38-fp8-scale-layout-check
 qwen38-fp8-scale-layout-check: qwen38-tiny-fp8-generate qwen38$(EXE) tests/test_qwen38_fp8_scale_layout$(EXE)
-	$(PYTHON) tools/safetensors_interleave_scales.py ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved
+	$(QWEN38_FP8_LAYOUT) ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved
+	$(QWEN38_FP8_LAYOUT) --layout apart ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved_apart
+	$(QWEN38_FP8_LAYOUT) --shards 2 ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved_shards
+	$(QWEN38_FP8_LAYOUT) --f32 ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved_f32
+	$(QWEN38_FP8_LAYOUT) --overlap ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved_overlap
 	@for native in 1 0; do for cap in 1 2; do \
 		Q38_NATIVE_FP8=$$native OMP_NUM_THREADS=2 SNAP=./qwen38_tiny_fp8_interleaved ./qwen38$(EXE) $$cap 8 ./qwen38_tiny_fp8_interleaved/ref.json || exit $$?; \
 	done; \
@@ -3710,8 +3718,8 @@ tests/test_qwen36_expert_convert$(EXE): tests/test_qwen36_expert_convert.c
 tests/test_qwen38_tier_engine$(EXE): tests/test_qwen38_tier_engine.c qwen38.c qwen36_tier.c $(VK_OBJ)
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
 
-# The FP8 scale bank from the release's layout and from an expert's sidecars together (fake backend): runs from
-# qwen38-fp8-scale-layout-check, which writes the second fixture.
+# The FP8 scale bank from the release's layout and from the others (fake backend): runs from
+# qwen38-fp8-scale-layout-check, which writes their fixtures.
 tests/test_qwen38_fp8_scale_layout$(EXE): tests/test_qwen38_fp8_scale_layout.c qwen38.c qwen36_tier.c $(VK_OBJ)
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
 
