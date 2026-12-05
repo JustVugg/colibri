@@ -987,6 +987,32 @@ static void q38_r16_group_512(float *y,int O,const int8_t *grp,const float *sc,c
 __attribute__((target("avxvnni,avx2")))
 static void q38_r16_group_vnni256(float *y,int O,const int8_t *grp,const float *sc,const int8_t *xq,
                                   const float *sx,const int32_t *xsum,int I,int n) {
+    if(n<=2){   /* decode: one vpdpbusd chain a half is latency-bound; four chains a row, the same integer sums */
+        __m256i p[2][4];
+        for(int s=0;s<n;s++)for(int k=0;k<4;k++)p[s][k]=_mm256_setzero_si256();
+        int j=0;
+        for(;j+2<=I/4;j+=2){
+            const __m256i c0=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j)),c1=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j+32));
+            const __m256i c2=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j+64)),c3=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j+96));
+            for(int s=0;s<n;s++){
+                const __m256i x0=_mm256_set1_epi32(i8r16_ld32(xq+(size_t)s*I+4*j)),x1=_mm256_set1_epi32(i8r16_ld32(xq+(size_t)s*I+4*j+4));
+                p[s][0]=_mm256_dpbusd_avx_epi32(p[s][0],c0,x0); p[s][1]=_mm256_dpbusd_avx_epi32(p[s][1],c1,x0);
+                p[s][2]=_mm256_dpbusd_avx_epi32(p[s][2],c2,x1); p[s][3]=_mm256_dpbusd_avx_epi32(p[s][3],c3,x1);
+            }
+        }
+        for(;j<I/4;j++){
+            const __m256i c0=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j)),c1=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j+32));
+            for(int s=0;s<n;s++){
+                const __m256i x0=_mm256_set1_epi32(i8r16_ld32(xq+(size_t)s*I+4*j));
+                p[s][0]=_mm256_dpbusd_avx_epi32(p[s][0],c0,x0); p[s][1]=_mm256_dpbusd_avx_epi32(p[s][1],c1,x0);
+            }
+        }
+        for(int s=0;s<n;s++)for(int h=0;h<2;h++){
+            const __m256i d=_mm256_sub_epi32(_mm256_add_epi32(p[s][h],p[s][h+2]),_mm256_set1_epi32(128*xsum[s]));
+            _mm256_storeu_ps(y+(size_t)s*O+8*h,_mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(d),_mm256_loadu_ps(sc+8*h)),_mm256_set1_ps(sx[s])));
+        }
+        return;
+    }
     for(int h=0;h<2;h++){
         __m256i p[8];
         for(int s=0;s<n;s++)p[s]=_mm256_setzero_si256();
