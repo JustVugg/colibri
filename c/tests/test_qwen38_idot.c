@@ -168,6 +168,28 @@ int main(void){
 #endif
             free(q); free(sc); free(x); free(yS); free(y1);
         }
+        /* the F16C decode gives e4m3_decode8's float for every byte but the two NaNs,
+         * which q38_fp8_nan_free sends to e4m3_decode8 */
+        uint8_t all[256],nn[16]; int bad=0,nf=0;
+        for(int k=0;k<256;k++)all[k]=(uint8_t)k;
+        for(int k=0;k<256;k+=16){
+            __m256 lo,hi; float a[16],b[16]; q38_e4m3_f16c16(all+k,&lo,&hi);
+            _mm256_storeu_ps(a,lo); _mm256_storeu_ps(a+8,hi);
+            _mm256_storeu_ps(b,e4m3_decode8(all+k)); _mm256_storeu_ps(b+8,e4m3_decode8(all+k+8));
+            for(int j=0;j<16;j++)if(((k+j)&0x7F)!=0x7F)bad+=memcmp(a+j,b+j,4)!=0;
+            nf+=q38_fp8_nan_free(all+k,16);
+        }
+        memset(nn,0x7E,16); nn[9]=0xFF;
+        ck(bad==0&&nf==14&&!q38_fp8_nan_free(nn,16)&&q38_fp8_nan_free(nn,9),
+           "F16C e4m3 decode: the table's float for all 254 non-NaN bytes, NaN blocks found");
+        {   /* a NaN byte in a block: the kernels still give the table kernel's NaN rows */
+            enum { I=256, O=2 };
+            uint8_t q[O*I]; float sc[2]={1.f,1.f},x[I],ya[O],yb[O];
+            for(int k=0;k<O*I;k++)q[k]=0x38; for(int k=0;k<I;k++)x[k]=1.f;
+            q[5]=0x7F;   /* row 0, block 0: NaN; row 1 all finite */
+            q38_matmul_fp8_vec(ya,x,q,sc,1,I,O); matmul_fp8(yb,x,q,sc,1,I,O);
+            ck(isnan(ya[0])&&isnan(yb[0])&&ya[1]==yb[1],"a block holding an e4m3 NaN still gives NaN, the others the table's value");
+        }
     }
 #endif
     if(fails){ printf("test_qwen38_idot: %d failure(s)\n",fails); return 1; }
