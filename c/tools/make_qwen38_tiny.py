@@ -448,7 +448,7 @@ GEOMETRIES = {
 
 
 def build(out: Path, prompt_ids=None, max_new=8, seed=SEED, emit_ref=True, fp8_experts=False,
-          int4_experts=False, expert_gain=1.0, mtp=False, ple_layer=1, geometry=None, mxfp4_experts=False):
+          int4_experts=False, expert_gain=1.0, mtp=False, ple_layer=1, geometry=None, mxfp4_experts=False, model_classes=None):
     if max_new < 1:
         raise ValueError("max_new must be at least 1")
     if mxfp4_experts and int4_experts:
@@ -456,7 +456,7 @@ def build(out: Path, prompt_ids=None, max_new=8, seed=SEED, emit_ref=True, fp8_e
     fp8_experts = fp8_experts or mxfp4_experts
     random.seed(seed)
     torch.manual_seed(seed)
-    transformers, ModelCls, ConfigCls = _classes()
+    transformers, ModelCls, ConfigCls = model_classes or _classes()
 
     # Four layers exercise both token mixers; layer 0 is a PLE-enabled GDN
     # layer and layers 1/3 are QSA layers.  All dimensions are intentionally
@@ -600,7 +600,7 @@ def build(out: Path, prompt_ids=None, max_new=8, seed=SEED, emit_ref=True, fp8_e
         "fp8_experts": bool(fp8_experts),
         **({"mxfp4_experts": True} if mxfp4_experts else {}),
         **({"expert_gain": expert_gain} if expert_gain != 1.0 else {}),
-        "naming": "upstream Qwen4ExpForCausalLM (no model.language_model prefix)",
+        "naming": f"upstream {ModelCls.__name__} (no model.language_model prefix)",
         "config_summary": {
             "hidden_size": config.hidden_size,
             "num_hidden_layers": config.num_hidden_layers,
