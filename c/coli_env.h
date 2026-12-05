@@ -367,7 +367,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_PIPE_BLOCK",                  CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_PLACE", CE_STR, CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_POLICY",                      CE_STR   , CE_COLIBRI                                      , 0             , NULL},
-    {"COLI_PREFILL_CHUNK",               CE_INT   , CE_COLIBRI                                      , 0             , NULL},
+    {"COLI_PREFILL_CHUNK",               CE_INT   , CE_COLIBRI | CE_HY4                             , 0             , NULL},
     {"COLI_PREFIX_LOG", CE_BOOL, CE_DSV41 | CE_OLMOE | CE_QWEN | CE_COLIBRI | CE_KIMI | CE_INKLING | CE_DSV4 | CE_QWEN38 | CE_MIMO, 0, NULL},
     {"COLI_PREFIX_STORE", CE_STR, CE_QWEN | CE_QWEN38 | CE_DSV41 | CE_GLM53 | CE_KIMI | CE_MIMO | CE_INKLING | CE_OLMOE, 0, NULL},
     {"COLI_PREFIX_STORE_BLOCK", CE_INT, CE_QWEN | CE_QWEN38 | CE_DSV41 | CE_GLM53 | CE_KIMI | CE_MIMO | CE_INKLING | CE_OLMOE, 0, NULL},

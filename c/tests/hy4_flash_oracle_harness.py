@@ -9,6 +9,10 @@ Verifies:
   5. SERVE=1 gateway protocol: READY / CAPS / STAT / SUBMIT -> ACCEPT -> DATA -> DONE,
      CTX clamp, CONTEXT_EXCEEDED error, CANCEL, and STOP clean exit.
   6. SERVE=1 CANCEL while the prompt is read: DONE with 0 tokens, then the next request is served.
+  7. The batched prompt read (COLI_PREFILL_CHUNK) against one token at a time: on the CPU the same
+     bits for chunks of up to 8 rows (ggml_quants.h keeps a row's bits up to GQ_EXACT_ROWS rows);
+     larger chunks take its prompt kernels for GGUF types (other float steps), and CUDA's kernels
+     for several rows round differently: the same argmax and max_abs_diff < 1e-3 there.
 """
 import argparse
 import json
@@ -25,7 +29,8 @@ C_DIR = TESTS_DIR.parent
 TOOLS_DIR = C_DIR / "tools"
 
 
-def run_logits(binary: Path, model_dir: Path, prompt_ids: list[int], tmpdir: Path, tag: str) -> np.ndarray:
+def run_logits(binary: Path, model_dir: Path, prompt_ids: list[int], tmpdir: Path, tag: str,
+               env: dict | None = None) -> np.ndarray:
     dump_path = tmpdir / f"logits_{tag}.bin"
     cmd = [
         str(binary),
@@ -34,7 +39,8 @@ def run_logits(binary: Path, model_dir: Path, prompt_ids: list[int], tmpdir: Pat
         "--max-tokens", "0",
         "--dump-logits", str(dump_path),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
+                         env=None if env is None else {**os.environ, **env})
     if res.returncode != 0:
         raise RuntimeError(f"[{tag}] hy4_flash failed (rc={res.returncode}):\n{res.stderr}")
     return np.fromfile(dump_path, dtype=np.float32)
@@ -211,6 +217,19 @@ def main():
             assert cos >= min_cos, f"[{tag}] cosine {cos:.6f} < {min_cos}"
             if max_err_tol is not None:
                 assert max_abs < max_err_tol, f"[{tag}] max_abs_err {max_abs:.6e} >= {max_err_tol}"
+
+        cuda = os.environ.get("COLI_CUDA", "0") not in ("", "0")
+        for tag, mdir, _, _ in checks:
+            one = run_logits(args.binary, mdir, prompt_ids, tmp, tag + "_c1", {"COLI_PREFILL_CHUNK": "1"})
+            for chunk in ("3", "64"):
+                got = run_logits(args.binary, mdir, prompt_ids, tmp, tag + "_c" + chunk, {"COLI_PREFILL_CHUNK": chunk})
+                diff = float(np.max(np.abs(got - one)))
+                print(f"[chunk:{tag:14s}] COLI_PREFILL_CHUNK={chunk:2s} vs 1: max_abs_diff={diff:.3e}")
+                if cuda or int(chunk) > 8:
+                    assert int(np.argmax(got)) == int(np.argmax(one)), f"[{tag}] chunk {chunk} argmax differs"
+                    assert cuda or diff < 1e-3, f"[{tag}] chunk {chunk} max_abs_diff {diff:.3e} >= 1e-3"
+                else:
+                    assert np.array_equal(got, one), f"[{tag}] chunk {chunk} is not bit-identical to chunk 1"
 
         verify_serve(args.binary, fdir / "gguf_angelslim")
         verify_serve_cancel(args.binary, fdir / "gguf_angelslim")
