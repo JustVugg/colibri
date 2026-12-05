@@ -88,7 +88,9 @@ int  qt_place_of(const char *component, int layer);
 void qt_trunk_offer(const char *component, int layer, size_t bytes);
 /* The same, for a component whose size the engine can lower: where `bytes` are more than the offers before it left of
  * the device, the placer asks fit(room) for the bytes to take there instead (0: none fit) and says so when none do.
- * Without it such an offer is passed over without a word, and what it was to keep free goes to the experts. */
+ * Without it such an offer is passed over without a word, and what it was to keep free goes to the experts.
+ * fit(0) is the placer taking its question back: the size fit gave was not placed after all (the experts it would
+ * displace are worth more), so whatever the engine lowered to reach that size goes back to what it was. */
 void qt_trunk_offer_fit(const char *component, int layer, size_t bytes, size_t (*fit)(size_t room));
 /* The automatic placement is a prediction; the engine measures it at startup
  * (one GEMV both ways, qwen36.c trunk_probe_gpu_wins) and withdraws the whole

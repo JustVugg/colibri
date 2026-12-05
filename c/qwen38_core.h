@@ -4370,7 +4370,7 @@ static int q38_tier_offer_chain(Model *m) {
     size_t rb=q38cc_reserve_bytes(m);
     g_q38cc_fit_model=m;
     qt_trunk_offer_fit("chain",0,rb,q38cc_reserve_fit);
-    fprintf(stderr,"[qtier] qwen38: %.2f GiB kept for the CUDA chain (its mirrors at %d positions, its scratch and own matrices)\n",
+    fprintf(stderr,"[qtier] qwen38: %.2f GiB asked for the CUDA chain (its mirrors at %d positions, its scratch and own matrices)\n",
             rb/1073741824.0,m->kv_cap>0?m->kv_cap:m->max_t>0?m->max_t:qwen38_max_ctx());
     q38cc_places_plan_at_tier(m);   /* KV_SLOTS > 1: the places past the chain's own, out of the experts' budget */
     return 1;

@@ -150,6 +150,23 @@ int main(void) {
         check(G.budget[0] == allowance - exp_bytes, "budget shrinks by the placed item");
         qt_shutdown();
 
+        /* a size the engine lowered (2b) and the heat then refuses: the engine is told, with room 0, and the offer
+         * is what was asked again -- what it lowered for a size nobody placed would stay lowered otherwise */
+        fresh("", "0", 1, gb); setenv("HEAT_FILE", heat, 1);
+        fit_asked = 0; fit_gives = exp_bytes;
+        qt_trunk_offer_fit("chain", 0, 100 * exp_bytes, fit_cb);
+        check(start(NL, NE, 32), "tier starts");
+        check(qt_place_of("chain", 0) == QT_PLACE_CPU, "the fitted size displaces experts worth more: not placed");
+        check(fit_asked == 2 && fit_room == 0, "the engine is asked a second time, with no room: it takes the size back");
+        check(G_offer[0].bytes == 100 * exp_bytes && G.budget[0] == allowance, "the offer is what was asked, the budget untouched");
+        qt_shutdown();
+        fresh("", "0", 1, gb); setenv("HEAT_FILE", heat, 1);
+        fit_asked = 0; fit_gives = exp_bytes;
+        qt_trunk_offer_fit("chain", 0, 100 * exp_bytes, fit_cb);
+        check(start(NL, NE, 8), "tier starts");
+        check(qt_place_of("chain", 0) == 0 && fit_asked == 1, "the fitted size the heat accepts is placed, asked once");
+        qt_shutdown();
+
         /* no heat, topk 32: uniform assumption p = 32/48 as well -- same answer as with the file */
         fresh("", "0", 1, gb);
         qt_trunk_offer("dnproj", 0, exp_bytes);

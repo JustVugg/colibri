@@ -770,9 +770,10 @@ static void auto_place(int nl, int ne, int topk, const size_t *capacity, const u
              * there (qt_dn_gpu_init), which is worth more than balancing bytes */
             if(!strcmp(G_offer[o].name, "dnout") && G_offer[o].layer < QT_DN_MAX_LAYERS && G_auto_dnp[G_offer[o].layer] != QT_PLACE_CPU)
                 for(int i = 0; i < G.ndev; i++) if(G.dev[i] == G_auto_dnp[G_offer[o].layer] && room[i] >= bytes) di = i;
+            const size_t asked = bytes; int fitted = 0;
             if(room[di] < bytes && G_offer[o].fit){   /* a size the engine can lower (qt_trunk_offer_fit) */
                 const size_t nb = G_offer[o].fit(room[di]);
-                if(nb && nb <= room[di]) bytes = G_offer[o].bytes = nb;
+                if(nb && nb <= room[di]){ bytes = G_offer[o].bytes = nb; fitted = 1; }
                 else fprintf(stderr,"[place] auto: %s is not placed -- %.2f GB asked, %.2f GB left on dev %d after the trunk; "
                                     "the experts take that room\n", G_offer[o].name, bytes/1073741824.0, room[di]/1073741824.0, G.dev[di]);
             }
@@ -784,6 +785,8 @@ static void auto_place(int nl, int ne, int topk, const size_t *capacity, const u
                 fprintf(stderr,"[place] auto: %s layer %d stays on CPU -- %.1f MB would displace %d experts "
                                "worth %.1f MB/token on dev %d (p_marginal %.3f)\n",
                         G_offer[o].name, G_offer[o].layer, bytes/1048576.0, k, lose/1048576.0, G.dev[di], pm);
+                /* not placed after all: the offer is what was asked again, and the engine takes back what it lowered for it */
+                if(fitted){ G_offer[o].bytes = asked; (void)G_offer[o].fit(0); }
                 kept++; continue;
             }
             G_offer[o].dev = G.dev[di];
