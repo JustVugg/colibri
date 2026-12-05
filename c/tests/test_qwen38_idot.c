@@ -59,6 +59,20 @@ int main(void){
         free(w.data); w.data=NULL; w.owns_data=0;
         q38_weight_matmul(y2,x,&w,S,I,O);
         ck(!memcmp(y,y2,(size_t)S*O*sizeof(float)),"after the BF16 copy is released the int8 rows answer with the same bytes");
+#ifdef IDOT_R16
+        {   /* the rows interleaved by 16 (the CPU-only default): the plain rows' bytes, decode and prompt */
+            float *yp=malloc((size_t)S*O*sizeof(float)),*yr=malloc((size_t)S*O*sizeof(float));
+            int8_t *packed=malloc((size_t)O*I),*plain=w.q8; int d=0;
+            i8r16_pack(packed,plain,O,I);
+            for(int s=1;s<=S;s++){
+                w.q8=plain; w.q8r16=0; q38_weight_matmul(yp,x,&w,s,I,O);
+                w.q8=packed; w.q8r16=1; q38_weight_matmul(yr,x,&w,s,I,O);
+                d+=memcmp(yp,yr,(size_t)s*O*sizeof(float))!=0;
+            }
+            ck(d==0,"interleaved rows: the plain rows' bytes for 1 to 5 activation rows");
+            w.q8=plain; w.q8r16=0; free(packed); free(yp); free(yr);
+        }
+#endif
         free(w.q8); free(w.q8sc); free(x); free(ref); free(y); free(y2);
     }
 
@@ -88,6 +102,25 @@ int main(void){
 #endif
         free(q); free(sc); free(x); free(ref); free(y);
     }
+#ifdef __AVX2__
+    printf("a row's bits whatever S is (an MTP verify replays decode steps)\n");
+    {   /* odd widths (the scalar tails) and a 2048-wide expert row, two output blocks */
+        static const int Is[]={7,131,2048};
+        for(int t=0;t<3;t++){
+            int I=Is[t],O=129,S=9,nbo=(O+127)/128,nbi=(I+127)/128,d=0;
+            uint8_t *q=malloc((size_t)O*I); float *sc=malloc((size_t)nbo*nbi*sizeof(float));
+            float *x=malloc((size_t)S*I*sizeof(float)),*yS=malloc((size_t)S*O*sizeof(float)),*y1=malloc((size_t)O*sizeof(float));
+            for(int64_t k=0;k<(int64_t)O*I;k++){ unsigned b=(unsigned)((rnd()+1.f)*127.99f); if((b&0x7F)==0x7F)b&=0x7E; q[k]=(uint8_t)b; }
+            for(int k=0;k<nbo*nbi;k++)sc[k]=0.5f+(rnd()+1.f)*0.75f;
+            for(int64_t k=0;k<(int64_t)S*I;k++)x[k]=rnd();
+            q38_matmul_fp8_vec(yS,x,q,sc,S,I,O);
+            for(int r=0;r<S;r++){ q38_matmul_fp8_vec(y1,x+(int64_t)r*I,q,sc,1,I,O); d+=memcmp(y1,yS+(int64_t)r*O,(size_t)O*sizeof(float))!=0; }
+            char what[96]; snprintf(what,sizeof what,"AVX2 FP8 kernel, I=%d: S=%d and S=1 give each row the same bytes",I,S);
+            ck(d==0,what);
+            free(q); free(sc); free(x); free(yS); free(y1);
+        }
+    }
+#endif
     if(fails){ printf("test_qwen38_idot: %d failure(s)\n",fails); return 1; }
     printf("OK test_qwen38_idot: int8 trunk and vector FP8 kernel\n");
     return 0;
