@@ -277,6 +277,13 @@ static int gguf_parse_one(gguf_ctx *g, int part, const char *path, int want_kv) 
         const uint64_t end = gguf_header_only ? (uint64_t)INT64_MAX : r.size;
         for (int i = t0; i < g->n_tensors; i++) {
             gguf_tensor *t = &g->t[i];
+            /* ggml type 43 is MXFP8 here (33 bytes a block of 32) but plain F8_E4M3 in mainline llama.cpp
+             * (AngelSlim's Hy4 Engram table): a type-43 tensor that only fits at a byte a value is E4M3 */
+            if (t->type == GQ_MXFP8 && !gguf_header_only && t->off <= end && data <= end - t->off &&
+                (uint64_t)t->nbytes > end - data - t->off) {
+                const int64_t e = gq_row_bytes(GQ_F8_E4M3, t->ne[0]) * (t->nbytes / gq_row_bytes(GQ_MXFP8, t->ne[0]));
+                if ((uint64_t)e <= end - data - t->off) { t->type = GQ_F8_E4M3; t->nbytes = e; }
+            }
             if (t->off % alignment || t->off > end || data > end - t->off || (uint64_t)t->nbytes > end - data - t->off) {
                 r.bad = 1;
                 if (gguf_header_only)

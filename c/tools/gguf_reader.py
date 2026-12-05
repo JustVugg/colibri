@@ -62,6 +62,7 @@ GGML_TYPE_MXFP4 = 39
 GGML_TYPE_NVFP4 = 40
 GGML_TYPE_Q1_0 = 41
 GGML_TYPE_Q2_0 = 42
+GGML_TYPE_F8_E4M3 = 44  # not a file's id: mainline's type 43 as gguf.h reads it (see GGUFReader)
 GGML_TYPE_MXFP8 = 43   # blocks of 32: an E8M0 exponent, 32 E4M3 (unsloth's DeepSeek V4.1 Engram tables)
 
 GGML_TYPE_RAW = {
@@ -107,6 +108,7 @@ GGML_TYPE_BLOCK = {
     GGML_TYPE_Q1_0: ("Q1_0", 128, 18),
     GGML_TYPE_Q2_0: ("Q2_0", 64, 18),       # ISTA-DASLab's GSQ-RCO Qwen3.8 files: every routed expert
     GGML_TYPE_MXFP8: ("MXFP8", 32, 33),
+    GGML_TYPE_F8_E4M3: ("F8_E4M3", 32, 32),
 }
 
 _GGML_TYPE_NAMES = {}
@@ -360,6 +362,12 @@ class GGUFReader:
                 raise GGUFError(
                     "%s: tensor %r: %s" % (self.path, tensor["name"], exc)) from exc
             absolute = self._data_base + tensor["offset"]
+            # type 43 is MXFP8 here but plain F8_E4M3 in mainline llama.cpp (AngelSlim's Hy4 Engram
+            # table): one that only fits at a byte a value is E4M3, as gguf.h reads it
+            if (tensor["ggml_type"] == GGML_TYPE_MXFP8 and not self.header_only
+                    and absolute + nbytes > self.file_size and absolute + numel <= self.file_size):
+                tensor["ggml_type"], tensor["type_name"] = GGML_TYPE_F8_E4M3, "F8_E4M3"
+                nbytes = numel
             if absolute + nbytes > self.file_size and not self.header_only:
                 raise GGUFError(
                     "%s: tensor %r range [%d, %d) exceeds file size %d"
