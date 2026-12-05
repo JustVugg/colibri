@@ -163,4 +163,8 @@ static void sp_for(int n, SpFn fn, void *ctx) {
 #endif
     fn(ctx, 0, n);
 }
+/* fn over [0, n): the team, else on the caller (a loop too small for an OpenMP region) */
+static inline void sp_run(int n, SpFn fn, void *ctx) {
+    if (n > 0 && !sp_try(n, fn, ctx)) fn(ctx, 0, n);
+}
 #endif
