@@ -1128,14 +1128,50 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                     }
                 }
 
+                /* The expert cache's floor first: one token's experts (k per MoE layer) at their
+                 * device size, each allocation as the allocator rounds it. The trunk goes up
+                 * after, leaving that floor and the scratch reserve; the cache then takes what
+                 * the trunk left. Sized the other way round (trunk to the reserve, the cache
+                 * from an estimate of the file bytes) a 48 GB card ran out of memory at load. */
+                size_t slot_bytes = 0;
+                int moe_layers = c->n_layers - c->first_k_dense;
+                if (c->n_routed > 0 && moe_layers > 0) {
+                    char enm[256];
+                    const char *proj[3] = {"gate_proj", "up_proj", "down_proj"};
+                    for (int p = 0; p < 3; p++) {
+                        snprintf(enm, sizeof(enm), "model.layers.%d.mlp.experts.0.%s.weight",
+                                 c->first_k_dense, proj[p]);
+                        st_tensor *et = st_find(&m->S, enm);
+                        if (!et) continue;
+                        if (st_is_ggml(et->dtype)) {
+                            slot_bytes += coli_cuda_alloc_footprint((size_t)et->nbytes);
+                        } else if (et->dtype == 3) {
+                            char qnm[280];
+                            snprintf(qnm, sizeof(qnm), "%s.qs", enm);
+                            st_tensor *qt = st_find(&m->S, qnm);
+                            slot_bytes += coli_cuda_alloc_footprint((size_t)et->nbytes) +
+                                          (qt ? coli_cuda_alloc_footprint((size_t)qt->numel * sizeof(float)) : 0);
+                        } else {
+                            slot_bytes += coli_cuda_alloc_footprint((size_t)et->numel * sizeof(float));
+                        }
+                    }
+                    if (slot_bytes < 4096) slot_bytes = coli_cuda_alloc_footprint(est_exp_bytes) * 3;
+                }
+                int k_floor = c->n_activated > 0 ? c->n_activated : 1;
+                size_t exp_floor_b = slot_bytes * (size_t)moe_layers * (size_t)k_floor;
+
                 for (int i = 0; i < n_tm; i++) {
                     Mat *w = trunk_mats[i];
                     int fmt = 0, gs = 0;
                     const void *wp = NULL;
                     const float *sp = NULL;
                     if (w->cu || !mat_cu_params(w, &fmt, &wp, &sp, &gs)) continue;
+                    size_t need = w->kind == MAT_I4G
+                        ? coli_cuda_alloc_footprint((size_t)w->rows * (size_t)((w->cols + 1) / 2)) +
+                          coli_cuda_alloc_footprint(w->nbytes - (size_t)w->rows * (size_t)((w->cols + 1) / 2))
+                        : coli_cuda_alloc_footprint(w->nbytes);
                     size_t fb = 0, tb = 0;
-                    if (coli_cuda_mem_info(m->cu_dev, &fb, &tb) && fb <= reserve_b + w->nbytes)
+                    if (!coli_cuda_mem_info(m->cu_dev, &fb, &tb) || fb <= reserve_b + exp_floor_b + need)
                         continue;
                     if (coli_cuda_tensor_upload_g(&w->cu, wp, sp, fmt, w->cols, w->rows, m->cu_dev, gs)) {
                         m->cu_trunk_count++;
@@ -1143,33 +1179,10 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                     }
                 }
 
-                /* Size VRAM routed expert LRU cache from remaining free VRAM */
-                if (c->n_routed > 0 && c->n_layers > c->first_k_dense) {
+                /* The routed expert VRAM LRU: what the trunk left, less the scratch reserve */
+                if (slot_bytes > 0) {
                     size_t fb = 0, tb = 0;
                     coli_cuda_mem_info(m->cu_dev, &fb, &tb);
-                    size_t exp_bytes = 0;
-                    char enm[256];
-                    const char *proj[3] = {"gate_proj", "up_proj", "down_proj"};
-                    for (int p = 0; p < 3; p++) {
-                        snprintf(enm, sizeof(enm), "model.layers.%d.mlp.experts.0.%s.weight",
-                                 c->first_k_dense, proj[p]);
-                        st_tensor *et = st_find(&m->S, enm);
-                        if (et) {
-                            if (st_is_ggml(et->dtype)) {
-                                exp_bytes += (size_t)et->nbytes;
-                            } else if (et->dtype == 3) {
-                                char qnm[280];
-                                snprintf(qnm, sizeof(qnm), "%s.qs", enm);
-                                st_tensor *qt = st_find(&m->S, qnm);
-                                exp_bytes += (size_t)et->nbytes + (qt ? (size_t)qt->numel * sizeof(float) : 0);
-                            } else {
-                                exp_bytes += (size_t)et->numel * sizeof(float);
-                            }
-                        }
-                    }
-                    if (exp_bytes < 4096) exp_bytes = est_exp_bytes;
-                    /* Add ~15% margin for CUDA allocator rounding */
-                    size_t slot_bytes = exp_bytes + exp_bytes / 6 + 65536;
                     int cu_slots = 0;
                     if (fb > reserve_b) {
                         size_t avail = fb - reserve_b;
@@ -1178,6 +1191,10 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                     }
                     if (cu_slots > 0)
                         cu_ecache_init(&m->cu_ecache, cu_slots, c->n_layers, c->n_routed);
+                    fprintf(stderr, "[hy4] CUDA: trunk %zu matrices (%.2f GB), expert cache %d slots of %.2f MB "
+                                    "(%.2f GB; %.2f GB free after the trunk, %.2f GB kept for scratch)\n",
+                            m->cu_trunk_count, m->cu_trunk_bytes / 1e9, cu_slots, slot_bytes / 1e6,
+                            (double)cu_slots * slot_bytes / 1e9, fb / 1e9, reserve_b / 1e9);
                 }
             } else {
                 fprintf(stderr, "[hy4] COLI_CUDA=1 requested but CUDA init failed; falling back to CPU\n");
