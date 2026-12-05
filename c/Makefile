@@ -4138,3 +4138,12 @@ tests/test_inkling_read_trust$(EXE): tests/test_inkling_read_trust.c inkling.c $
 	$(CC) $(CFLAGS) $< $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
 tests/test_olmoe_read_trust$(EXE): tests/test_olmoe_read_trust.c olmoe.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# Generated official Qwen4Moe fixture; excluded from the dependency-free check.
+.PHONY: qwen4-moe-oracle-check
+qwen4-moe-oracle-check: qwen38$(EXE) tests/qwen4_moe_layers$(EXE)
+	$(PYTHON) tests/qwen4_moe_oracle.py --fixture $(QWEN4_FIXTURE)
+tests/qwen4_moe_layers$(EXE): tests/qwen4_moe_layers.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+tests/test_qwen4_fused_rows$(EXE): tests/test_qwen4_fused_rows.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
