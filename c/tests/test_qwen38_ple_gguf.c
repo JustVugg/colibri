@@ -3,7 +3,19 @@
  * range q38_hash_row cannot use is refused at load, as for safetensors. */
 #define _GNU_SOURCE
 #define QWEN38_NO_MAIN
+#include "../gguf.h"
+/* Exercise advice scheduling on hosts without posix_fadvise. */
+#undef GGUF_CAN_ADVISE
+#define GGUF_CAN_ADVISE 1
+static int advice_calls;
+static void count_advice(const gguf_ctx *g,const gguf_tensor *t,int64_t off,int64_t len){
+    #pragma omp atomic update
+    advice_calls++;
+    gguf_advise(g,t,off,len);
+}
+#define gguf_advise count_advice
 #include "../qwen38.c"
+#undef gguf_advise
 #ifndef _WIN32
 #include <sys/wait.h>
 #endif
@@ -25,6 +37,24 @@ static int load_ple(void){
     float row[2];q38_ple_row(&model,0,row);
     CHECK(row[0]==1.f&&row[1]==-2.f);
     q38_ple_row(&model,4,row);CHECK(row[0]==9.f&&row[1]==-10.f);
+    q38_ple_hot_init(&model,1024);
+    uint64_t before=model.ple_reads;
+    q38_ple_row(&model,4,row);q38_ple_row(&model,4,row);
+    CHECK(row[0]==9.f&&row[1]==-10.f&&model.ple_reads==before+1);
+    CHECK(model.ple_hot.hits==1&&model.ple_hot.bytes<=1024);
+    /* Speculative verify and long prefill share the GGUF advice path. */
+    int64_t history[2]={0};
+    model.ple_history=history;
+    int ids[Q38_SPEC_ROWS+1]={0};
+    q38_ple_advise(&model,ids,1,0);
+    CHECK(advice_calls>0);
+    q38_ple_prefetch(&model,ids,Q38_SPEC_ROWS+1);
+    advice_calls=0;
+    q38_ple_advise(&model,ids,1,0);
+    q38_ple_prefetch(&model,ids,Q38_SPEC_ROWS+1);
+    CHECK(advice_calls==0);
+    free(model.ple_pref);
+    q38_ple_hot_free(&model);
     q38_weight_free(&layer.ple_key);q38_weight_free(&layer.ple_value);
     free(layer.ple_norm_key);free(layer.ple_norm_query);free(layer.ple_norm_conv);free(layer.ple_conv);
     return 0;
