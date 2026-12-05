@@ -717,12 +717,146 @@ static void q38_xf16_rows(float *y,int ys,const Q38Weight *w,const gq_act *ga,in
 #endif
 /* The trunk's int8 rows on the spinning team: matmul_q_idot's arithmetic row by row, and a
  * decode's interleaved groups as matmul_q_idot_r16 runs them (its static split); a prompt's
- * groups keep its dynamic schedule. Integer sums, then the same scaling: the same bits. */
-typedef struct { float *y; const int8_t *xq; const float *sx; const int32_t *xsum; const int8_t *q; const float *sc; int S,I,O; } Q38QMM;
+ * groups keep its dynamic schedule. The int8 dot is picked at run time: the x86-64-v3 build
+ * compiles idot.h's AVX2 maddubs/madd path only, so an AVX-512 VNNI CPU (Zen 4/5, Ice Lake
+ * and later server cores) or an AVX-VNNI one (Alder/Raptor Lake: 256-bit VEX vpdpbusd)
+ * never reached vpdpbusd. Integer sums, then the same scaling: every level gives the AVX2
+ * kernel's bits. COLI_ISA=avx512|avxvnni|avx2 caps the level. */
+enum { Q38_ISA_AVX2=1, Q38_ISA_AVXVNNI=2, Q38_ISA_AVX512=3 };
+/* COLI_ISA's cap on the CPU kernels: 3 avx512, 2 avxvnni, 1 avx2; unset 3, anything else said once and 3 */
+static int q38_isa_cap(void) {
+    static int v=0;
+    if(!v){
+        const char *e=getenv("COLI_ISA"); int c=3;
+        if(e&&*e){
+            if(!strcmp(e,"avxvnni"))c=2; else if(!strcmp(e,"avx2"))c=1;
+            else if(strcmp(e,"avx512"))fprintf(stderr,"[qwen38] COLI_ISA=%s is not avx512, avxvnni or avx2: ignored, the CPU's best kernels\n",e);
+        }
+        v=c;
+    }
+    return v;
+}
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(_MSC_VER)
+#include <cpuid.h>
+#endif
+/* 1: the CPU (and the OS's saved register state) has the level; Zen 5 has AVX-512 VNNI but
+ * no VEX AVX-VNNI, so the levels are not a ladder */
+static int q38_isa_has(int level) {
+    if(level<=Q38_ISA_AVX2)return 1;
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(_MSC_VER)
+    __builtin_cpu_init();   /* gcc's cpuinfo checks XGETBV: a level only when the OS saves its registers */
+    if(level==Q38_ISA_AVXVNNI){   /* CPUID 7.1 EAX bit 4: clang before 19 has no "avxvnni" for __builtin_cpu_supports */
+        unsigned a,b,c,d;
+        return __builtin_cpu_supports("avx2")&&__get_cpuid_count(7,1,&a,&b,&c,&d)&&(a>>4&1);
+    }
+    return __builtin_cpu_supports("avx512f")&&__builtin_cpu_supports("avx512bw")&&__builtin_cpu_supports("avx512vl")&&
+           __builtin_cpu_supports("avx512dq")&&__builtin_cpu_supports("avx512vnni");
+#else
+    return 0;
+#endif
+}
+static int q38_isa(void) {
+    static int v=-1;
+    if(v<0){
+        int l=q38_isa_cap();
+        while(l>Q38_ISA_AVX2&&!q38_isa_has(l))l--;
+        v=l;
+    }
+    return v;
+}
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(_MSC_VER)
+#define Q38_VNNI_RT 1
+/* dot_i8i8 with vpdpbusd: |w| times x with w's sign, as idot.h's AVX2 path forms it */
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni")))
+static int32_t q38_dot_i8_512(const int8_t *w,const int8_t *x,int I) {
+    __m512i a0=_mm512_setzero_si512(),a1=_mm512_setzero_si512(); int i=0;
+    for(;i+128<=I;i+=128){
+        __m512i w0=_mm512_loadu_si512((const void*)(w+i)),x0=_mm512_loadu_si512((const void*)(x+i));
+        __m512i w1=_mm512_loadu_si512((const void*)(w+i+64)),x1=_mm512_loadu_si512((const void*)(x+i+64));
+        a0=_mm512_dpbusd_epi32(a0,_mm512_abs_epi8(w0),_mm512_mask_sub_epi8(x0,_mm512_movepi8_mask(w0),_mm512_setzero_si512(),x0));
+        a1=_mm512_dpbusd_epi32(a1,_mm512_abs_epi8(w1),_mm512_mask_sub_epi8(x1,_mm512_movepi8_mask(w1),_mm512_setzero_si512(),x1));
+    }
+    for(;i+64<=I;i+=64){
+        __m512i w0=_mm512_loadu_si512((const void*)(w+i)),x0=_mm512_loadu_si512((const void*)(x+i));
+        a0=_mm512_dpbusd_epi32(a0,_mm512_abs_epi8(w0),_mm512_mask_sub_epi8(x0,_mm512_movepi8_mask(w0),_mm512_setzero_si512(),x0));
+    }
+    int32_t s=_mm512_reduce_add_epi32(_mm512_add_epi32(a0,a1));
+    for(;i<I;i++)s+=(int32_t)w[i]*x[i];
+    return s;
+}
+__attribute__((target("avxvnni,avx2")))
+static int32_t q38_dot_i8_vnni256(const int8_t *w,const int8_t *x,int I) {
+    __m256i a0=_mm256_setzero_si256(),a1=_mm256_setzero_si256(); int i=0;
+    for(;i+64<=I;i+=64){
+        __m256i w0=_mm256_loadu_si256((const __m256i*)(w+i)),x0=_mm256_loadu_si256((const __m256i*)(x+i));
+        __m256i w1=_mm256_loadu_si256((const __m256i*)(w+i+32)),x1=_mm256_loadu_si256((const __m256i*)(x+i+32));
+        a0=_mm256_dpbusd_avx_epi32(a0,_mm256_abs_epi8(w0),_mm256_sign_epi8(x0,w0));
+        a1=_mm256_dpbusd_avx_epi32(a1,_mm256_abs_epi8(w1),_mm256_sign_epi8(x1,w1));
+    }
+    for(;i+32<=I;i+=32){
+        __m256i w0=_mm256_loadu_si256((const __m256i*)(w+i)),x0=_mm256_loadu_si256((const __m256i*)(x+i));
+        a0=_mm256_dpbusd_avx_epi32(a0,_mm256_abs_epi8(w0),_mm256_sign_epi8(x0,w0));
+    }
+    __m256i a=_mm256_add_epi32(a0,a1);
+    __m128i h=_mm_add_epi32(_mm256_castsi256_si128(a),_mm256_extracti128_si256(a,1));
+    h=_mm_add_epi32(h,_mm_shuffle_epi32(h,0x4E)); h=_mm_add_epi32(h,_mm_shuffle_epi32(h,0xB1));
+    int32_t s=_mm_cvtsi128_si32(h);
+    for(;i<I;i++)s+=(int32_t)w[i]*x[i];
+    return s;
+}
+#ifdef IDOT_R16
+/* i8r16_group's vpdpbusd paths for a build without them: the same integer sums (the
+ * unsigned weight bytes against the signed activation quad, 128 * the row's sum off) and
+ * the same scaling, so the AVX2 path's bits */
+__attribute__((target("avx512f,avx512bw,avx512vnni")))
+static void q38_r16_group_512(float *y,int O,const int8_t *grp,const float *sc,const int8_t *xq,
+                              const float *sx,const int32_t *xsum,int I,int n) {
+    __m512i p[8];
+    for(int s=0;s<n;s++)p[s]=_mm512_setzero_si512();
+    for(int j=0;j<I/4;j++){
+        const __m512i c=_mm512_loadu_si512((const void*)(grp+64*(size_t)j));
+        for(int s=0;s<n;s++)p[s]=_mm512_dpbusd_epi32(p[s],c,_mm512_set1_epi32(i8r16_ld32(xq+(size_t)s*I+4*j)));
+    }
+    const __m512 scv=_mm512_loadu_ps(sc);
+    for(int s=0;s<n;s++){
+        const __m512i d=_mm512_sub_epi32(p[s],_mm512_set1_epi32(128*xsum[s]));
+        _mm512_storeu_ps(y+(size_t)s*O,_mm512_mul_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(d),scv),_mm512_set1_ps(sx[s])));
+    }
+}
+__attribute__((target("avxvnni,avx2")))
+static void q38_r16_group_vnni256(float *y,int O,const int8_t *grp,const float *sc,const int8_t *xq,
+                                  const float *sx,const int32_t *xsum,int I,int n) {
+    for(int h=0;h<2;h++){
+        __m256i p[8];
+        for(int s=0;s<n;s++)p[s]=_mm256_setzero_si256();
+        for(int j=0;j<I/4;j++){
+            const __m256i c=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j+32*h));
+            for(int s=0;s<n;s++)p[s]=_mm256_dpbusd_avx_epi32(p[s],c,_mm256_set1_epi32(i8r16_ld32(xq+(size_t)s*I+4*j)));
+        }
+        const __m256 scv=_mm256_loadu_ps(sc+8*h);
+        for(int s=0;s<n;s++){
+            const __m256i d=_mm256_sub_epi32(p[s],_mm256_set1_epi32(128*xsum[s]));
+            _mm256_storeu_ps(y+(size_t)s*O+8*h,_mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(d),scv),_mm256_set1_ps(sx[s])));
+        }
+    }
+}
+#endif
+#endif
+typedef struct { float *y; const int8_t *xq; const float *sx; const int32_t *xsum; const int8_t *q; const float *sc; int S,I,O,isa; } Q38QMM;
 static void q38_idot_rows(void *ctx,int lo,int hi) {
     const Q38QMM *m=(const Q38QMM*)ctx; int S=m->S,I=m->I,O=m->O;
     for(int o=lo;o<hi;o++){
         const int8_t *w=m->q+(int64_t)o*I; float sc=m->sc[o];
+#ifdef Q38_VNNI_RT
+        if(m->isa>=Q38_ISA_AVXVNNI){
+            for(int s=0;s<S;s++){
+                const int8_t *xs=m->xq+(int64_t)s*I;
+                int32_t d=m->isa==Q38_ISA_AVX512?q38_dot_i8_512(w,xs,I):q38_dot_i8_vnni256(w,xs,I);
+                m->y[(int64_t)s*O+o]=(float)d*sc*m->sx[s];
+            }
+            continue;
+        }
+#endif
         for(int s0=0;s0<S;s0+=IDOT_MAX_ROWS){   /* matmul_q_idot's body */
             int n=S-s0<IDOT_MAX_ROWS?S-s0:IDOT_MAX_ROWS; int32_t d[IDOT_MAX_ROWS];
             if(n==1)d[0]=dot_i8i8(w,m->xq+(int64_t)s0*I,I);
@@ -736,7 +870,7 @@ static void q38_matmul_q_idot(float *y,const int8_t *xq,const float *sx,const in
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
     if(S>=2){ matmul_q_idot_mm(y,xq,sx,q,scale,S,I,O); return; }
 #endif
-    Q38QMM mm={y,xq,sx,NULL,q,scale,S,I,O}; sp_for(O,q38_idot_rows,&mm);
+    Q38QMM mm={y,xq,sx,NULL,q,scale,S,I,O,q38_isa()}; sp_for(O,q38_idot_rows,&mm);
 }
 #ifdef IDOT_R16
 static void q38_r16_groups(void *ctx,int lo,int hi) {
@@ -746,6 +880,10 @@ static void q38_r16_groups(void *ctx,int lo,int hi) {
         for(int s0=0;s0<S;s0+=8){
             const int n=S-s0<8?S-s0:8; float *ys=m->y+(size_t)s0*O+16*g;
             const int8_t *xs=m->xq+(size_t)s0*I; const float *sxs=m->sx+s0; const int32_t *xss=m->xsum+s0;
+#ifdef Q38_VNNI_RT
+            if(m->isa==Q38_ISA_AVX512){ q38_r16_group_512(ys,O,grp,sc,xs,sxs,xss,I,n); continue; }
+            if(m->isa==Q38_ISA_AVXVNNI){ q38_r16_group_vnni256(ys,O,grp,sc,xs,sxs,xss,I,n); continue; }
+#endif
             switch(n){
             case 1: i8r16_group(ys,O,grp,sc,xs,sxs,xss,I,1); break;
             case 2: i8r16_group(ys,O,grp,sc,xs,sxs,xss,I,2); break;
@@ -757,8 +895,16 @@ static void q38_r16_groups(void *ctx,int lo,int hi) {
 }
 static void q38_matmul_q_idot_r16(float *y,const int8_t *xq,const float *sx,const int32_t *xsum,
                                   const int8_t *q,const float *scale,int S,int I,int O) {
+    Q38QMM mm={y,xq,sx,xsum,q,scale,S,I,O,q38_isa()};
+#if defined(Q38_VNNI_RT) && !defined(__AVX512VNNI__)
+    if(S>=4&&mm.isa>=Q38_ISA_AVXVNNI){   /* a prompt's groups: matmul_q_idot_r16's dynamic schedule, vpdpbusd */
+        #pragma omp parallel for schedule(dynamic,1)
+        for(int g=0;g<O/16;g++)q38_r16_groups(&mm,g,g+1);
+        return;
+    }
+#endif
     if(S>=4){ matmul_q_idot_r16(y,xq,sx,xsum,q,scale,S,I,O); return; }
-    Q38QMM mm={y,xq,sx,xsum,q,scale,S,I,O}; sp_for(O/16,q38_r16_groups,&mm);
+    sp_for(O/16,q38_r16_groups,&mm);
 }
 #endif
 static void q38_weight_matmul(float *y,const float *x,const Q38Weight *weight,

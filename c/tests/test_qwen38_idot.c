@@ -76,6 +76,40 @@ int main(void){
         free(w.q8); free(w.q8sc); free(x); free(ref); free(y); free(y2);
     }
 
+    printf("the int8 dot at each ISA level\n");
+    {   /* integer sums: vpdpbusd (AVX-512 VNNI, AVX-VNNI) gives the AVX2 path's bytes, rows and groups */
+        enum { I=328, O=96, S=5 };     /* I % 64 != 0: the scalar tails */
+        int8_t *q=malloc((size_t)O*I),*xq=malloc((size_t)S*I),*packed=malloc((size_t)O*I);
+        float *sc=malloc(O*sizeof(float)),*sx=malloc(S*sizeof(float));
+        float *y0=malloc((size_t)S*O*sizeof(float)),*y1=malloc((size_t)S*O*sizeof(float));
+        int32_t xsum[S];
+        for(int64_t k=0;k<(int64_t)O*I;k++)q[k]=(int8_t)(rnd()*127.f);
+        for(int64_t k=0;k<(int64_t)S*I;k++)xq[k]=(int8_t)(rnd()*127.f);
+        for(int k=0;k<O;k++)sc[k]=0.01f+0.001f*k;
+        for(int s=0;s<S;s++){ sx[s]=0.02f+0.003f*s; int32_t t=0; for(int i=0;i<I;i++)t+=xq[(int64_t)s*I+i]; xsum[s]=t; }
+        static const char *const names[]={"","AVX2","AVX-VNNI","AVX-512 VNNI"};
+        for(int isa=Q38_ISA_AVX2;isa<=Q38_ISA_AVX512;isa++){
+            if(!q38_isa_has(isa)){ printf("  skip %s: not on this CPU\n",names[isa]); continue; }
+            char what[96]; int d=0;
+            for(int s=1;s<=S;s++){
+                Q38QMM a={y0,xq,sx,NULL,q,sc,s,I,O,Q38_ISA_AVX2},b=a; b.y=y1; b.isa=isa;
+                q38_idot_rows(&a,0,O); q38_idot_rows(&b,0,O);
+                d+=memcmp(y0,y1,(size_t)s*O*sizeof(float))!=0;
+            }
+            snprintf(what,sizeof what,"%s rows: the AVX2 rows' bytes for 1 to 5 activation rows",names[isa]); ck(d==0,what);
+#ifdef IDOT_R16
+            i8r16_pack(packed,q,O,I); d=0;
+            for(int s=1;s<=S;s++){
+                Q38QMM a={y0,xq,sx,NULL,q,sc,s,I,O,Q38_ISA_AVX2},b={y1,xq,sx,xsum,packed,sc,s,I,O,isa};
+                q38_idot_rows(&a,0,O); q38_r16_groups(&b,0,O/16);
+                d+=memcmp(y0,y1,(size_t)s*O*sizeof(float))!=0;
+            }
+            snprintf(what,sizeof what,"%s interleaved groups: the AVX2 rows' bytes",names[isa]); ck(d==0,what);
+#endif
+        }
+        free(q); free(xq); free(packed); free(sc); free(sx); free(y0); free(y1);
+    }
+
     printf("the vector FP8 kernel\n");
     {
         enum { I=200, O=7, S=5 };          /* a partial last block, an odd row count */
