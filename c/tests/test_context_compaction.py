@@ -116,6 +116,15 @@ class CompactionPiecesTest(unittest.TestCase):
         with self.assertRaises(gateway.APIError):
             gateway.compaction_requested({"context_compaction": "always"})
 
+    def test_the_opt_in_takes_no_numbers(self):
+        # JSON true/false keep working, but a number is not a boolean even where
+        # Python's 1 == True: 1, 0, 1.0 and 0.0 are refused like any other value.
+        self.assertTrue(gateway.compaction_requested({"context_compaction": True}))
+        self.assertFalse(gateway.compaction_requested({"context_compaction": False}))
+        for value in (1, 0, 1.0, 0.0):
+            with self.subTest(value=value), self.assertRaises(gateway.APIError):
+                gateway.compaction_requested({"context_compaction": value})
+
     def test_the_engine_error_carries_its_numbers(self):
         error = gateway._engine_error(
             ["CONTEXT_EXCEEDED", "prompt_tokens=9000", "requested=64", "capacity=8192"], "")
