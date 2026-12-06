@@ -14,6 +14,58 @@ of three Gated DeltaNet layers and one Qwen Sparse Attention layer. Every layer
 uses a four-branch gated residual and a 512-expert top-10 MoE plus one shared
 expert.
 
+## Qwen4-35B-A3B
+
+The same engine runs [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B): 35B parameters with 3B
+active, 40 layers (three Gated DeltaNet layers and one Qwen Sparse Attention layer, ten times), 256 routed
+experts of which 8 a token plus a shared one, a 20B n-gram embedding read a few rows a token, a vision tower
+and an MTP head. It reads three forms of it as they are published:
+
+- **unsloth's GGUFs** ([unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)),
+  from UD-IQ1_M to Q8_0. Every build's second file is the n-gram table (IQ4_NL up to UD-Q4_K_XL); the
+  tower is `mmproj-F16.gguf`, found next to the model by the import.
+- **ISTA-DASLab's GSQ-RCO GGUFs**
+  ([ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)):
+  IQ2_S, Q2_K_XL, IQ3_XXS and IQ3_S, a quantization type chosen for every tensor (the experts from IQ1_S
+  to IQ3_S, the dense tensors from IQ4_XS to Q8_0). The repository ships the n-gram table once for every
+  build, in `ngram/` at BF16 or Q8_0, and `coli import` links it under the build's second file name (the
+  BF16 one when both are there); the tower is `mmproj-Qwen4-35B-A3B-BF16.gguf`.
+- **The official FP8 checkpoint** ([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8))
+  from its safetensors, the tokenizer from its `tokenizer-compat/` folder.
+
+```bash
+./coli import Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --out qwen4.colibri
+./coli serve --model qwen4.colibri
+```
+
+The setup downloads two of them by name: `--model qwen4-35b` (unsloth's UD-Q4_K_XL, 37 GB with the n-gram
+table and the tower) and `--model qwen4-35b-iq3` (ISTA-DASLab's IQ3_XXS with the n-gram table at Q8_0,
+38 GB, whose 14 GB of weights a 16 GB card holds whole). Qwen4's chat template is the gateway's own, byte
+for byte the checkpoint's, with `reasoning_effort` from `off` to `xhigh`; tool calls are its XML.
+
+Measured on machine D of the README (RTX PRO 4000 Blackwell 24 GB, i5-13500, 62 GB), decode tok/s:
+
+| | UD-Q4_K_XL | GSQ-RCO IQ3_XXS | official FP8 |
+|---|---|---|---|
+| CUDA chain, the card as it comes | 78-106 | 105-132 (IQ2_S: 118-140) | 17-61 |
+| CUDA with RadixArk's DFlash2 drafter (`COLI_DFLASH`) | 72-133 | | |
+| CUDA, `--vram 8`, 131072 positions | 29-39 | | |
+| Vulkan | 61-65 | 79-80 | |
+| CPU | 9.6-13 | | 7.1-10.8 |
+
+ISTA-DASLab's builds hold their weights whole on the 24 GB card, which is why they decode faster than
+UD-Q4_K_XL there; a first request with Vulkan fills the card with the experts and runs slower. A chat of ten
+turns at 131072 positions with `--vram 8` kept the chain on the card at 30-50 tok/s. The
+DFlash2 drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2))
+accepted 1.73 tokens a forward against the MTP head's 1.59 (3.54 against 2.06 on code).
+
+**Pictures** run on the card as Qwen3.6's do: the tower's blocks on the CUDA card
+(`COLI_CUDA_VISION=0` keeps them on the CPU) and the CUDA and Vulkan chains turn a picture's rows by
+their 3D positions (interleaved M-RoPE), so the prompt and the answer stay on the card; the MTP head and
+the drafter draft none for a picture. On machine D a 448 x 448 picture's first token comes in 0.6 s,
+a 1280 x 960 one's in 1.9 s, and the answer at the text's speed. An IMAGE frame takes up to 1 GiB of patches (the
+processor's window goes to 16.7 megapixels); with Vulkan the tower runs on the CPU.
+
 ## Download and run
 
 Pin the checkpoint revision so a later upstream update cannot silently change
@@ -1101,7 +1153,8 @@ placeholder.
 N is not a constant. The resolution is dynamic, so the placeholder count comes
 from the grid the preprocessor chose, and the engine **refuses** a request where
 the prompt and the grid disagree rather than guessing which vectors go where.
-`Q38_MAX_IMAGE_TOKENS` caps it; a 1080p photo is 2040 tokens without one.
+`Q38_MAX_IMAGE_TOKENS` caps it, 2048 unless set: a 1920 x 1080 picture (2040 tokens) goes whole, a larger
+one is shrunk to fit, not cropped.
 
 ```
 make -C c qwen38-vision-serve-check
