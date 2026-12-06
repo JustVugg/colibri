@@ -8542,7 +8542,7 @@ static void q36_seq_swap(Model *m, Q36Seq *q);   /* below: a chain swaps a conve
  * its conversation grew, taking the room from the least recently used places' mirrors and then from
  * the expert tier, mid-answer. As many places as half of `avail` holds, the room past every expert the
  * card can take (q36c_places_bytes, q36cc_places_reserve: a card short of its experts plans the chain's
- * own place alone, #3247); past them a conversation takes the least recently used place, its state
+ * own place alone and room for 2048-row prompt chunks, #3247); past them a conversation takes the least recently used place, its state
  * through the host, as when the device has no room for one more. es: the mirrors' element size. */
 static int g_q36_places_plan = -1;
 /* KV_SLOTS: the slots whose requests run now (serve_mux keeps it). A place a running conversation holds is never
