@@ -785,7 +785,15 @@ GPU step turns the layer off and the CPU continues from what the card holds.
 Opt-in; `tests/test_qwen38_dn_gpu.c` (`make qwen38-dn-gpu-check`) runs the tiny
 fixture's oracle with the layers on the fake card.
 
-### The chain on the card (`COLI_CUDA_CHAIN=1`)
+### The chain on the card (`COLI_CUDA_CHAIN`)
+
+On by default for a GGUF and for native FP8 experts once the CUDA tier took them;
+`COLI_CUDA_CHAIN=0` turns it off (the measurement below is the FP8 checkpoint).
+With the chain on, the MTP head's routed experts reach the card from a GGUF only
+(`q38cc_head_card`), and where they did not the engine turns speculative decoding
+with the head off (its drafts cost more than they save there; one line says so).
+So on an FP8 checkpoint the default chain leaves MTP off: `Q38_MTP=1` drafts
+anyway, `COLI_CUDA_CHAIN=0` keeps the head drafting on the CPU path as before.
 
 The CUDA twin of the Vulkan chain (`qwen38_chain.h`), on the same ops table qwen36's
 chain uses (`cuda_chain.h`, docs/qwen36-cuda-tier.md "The dense chain on the card"), in

@@ -4130,9 +4130,11 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
  * off the CPU, qt_take() adds their outputs back, and every expert the CPU
  * did compute is reported with qt_note() so the tier can promote it. The
  * tier copies what it needs during qt_note; the slot may be recycled by the
- * next token. Only native FP8 slots are reported: gate.data at the slab start
- * is what q38_bind_fp8_slot() produces, an expanded slot points elsewhere. */
+ * next token. Only native FP8 slots are reported, in their slab or, with
+ * COLI_MAP_EXPERTS=1, in the shard's mapping (the copy reads either); an
+ * expanded slot holds F32 rows. */
 static int g_q38_gguf_tier;   /* the tier holds a GGUF's experts as the file has them (q38_tier_start) */
+static int g_q38_fp8_tier;    /* the tier holds native FP8 experts: the CUDA chain defaults on, as for a GGUF (q38cc_env_on) */
 static void q38_tier_note(int layer,int eid,const Slot *ex) {
     if(g_q38_gguf_tier){
         /* the file's rows: as the slot holds them, or back from its interleaved copy into a
@@ -4158,7 +4160,7 @@ static void q38_tier_note(int layer,int eid,const Slot *ex) {
         qt_note(layer,eid,buf,buf+off[1],buf+off[2],NULL,NULL,NULL);
         return;
     }
-    if(!qt_ready()||!ex->fp8_slab||ex->gate.data!=ex->fp8_slab)return;
+    if(!qt_ready()||ex->gate.kind!=Q38_WEIGHT_FP8||ex->up.kind!=Q38_WEIGHT_FP8||ex->down.kind!=Q38_WEIGHT_FP8)return;
     qt_note(layer,eid,(const uint8_t*)ex->gate.data,(const uint8_t*)ex->up.data,
             (const uint8_t*)ex->down.data,ex->gate.scales,ex->up.scales,ex->down.scales);
 }
@@ -4735,7 +4737,17 @@ static int q38_tier_offer_chain(Model *m) {
 #endif
 static void q38_tier_start(Model *m,int cap) {
     const char *on=getenv("COLI_CUDA");
-    if(!on||on[0]!='1'||on[1])return;
+    g_q38_fp8_tier=0;
+    if(!on||on[0]!='1'||on[1]){
+#ifdef COLI_CUDA
+        /* unset only: COLI_CUDA=0, or the Vulkan tier, is a choice */
+        const char *vk=getenv("COLI_VULKAN");
+        if(!(on&&*on)&&!(vk&&*vk=='1'))
+            fprintf(stderr,"[qtier] qwen38: COLI_CUDA is not set: the experts and the trunk stay on the CPU "
+                           "(COLI_CUDA=1, or coli --gpu auto, puts them on the card)\n");
+#endif
+        return;
+    }
     Cfg *c=&m->c;
     if(g_q38_gguf){
 #ifdef COLI_CUDA
@@ -4807,10 +4819,13 @@ static void q38_tier_start(Model *m,int cap) {
     }
     for(int layer=0;layer<c->layers;layer++)
         if(!q38_prepare_expert_scale_bank(m,layer)){
-            fprintf(stderr,"[qtier] qwen38: layer %d experts are not native FP8; staying on the CPU\n",layer);
+            fprintf(stderr,"[qtier] qwen38: layer %d's expert block scales (weight_scale_inv) are not ones the tier's bank reads "
+                           "(a tensor missing or of another shape, or two overlapping); the experts and the trunk stay on the CPU "
+                           "and the CUDA chain stays off\n",layer);
             return;
         }
     q38_trunk_offer_all(m);                        /* sizes only; the placer decides in qt_init */
+    g_q38_fp8_tier=1;
 #ifdef COLI_CUDA
     q38_tier_offer_chain(m);                       /* as on a GGUF: the promotions would fill the chain's room */
 #endif
@@ -4822,10 +4837,13 @@ static void q38_tier_start(Model *m,int cap) {
          * on one card, the conv ring, the recurrence and the gated norm go there
          * too, and a decode token runs the layer end to end on the device
          * (qwen36 measured 8 of 39 ms/token in these round trips). */
-        const char *dg=getenv("Q38_DN_GPU"),*cc=getenv("COLI_CUDA_CHAIN");
-        if(cc&&cc[0]=='1'&&dg&&dg[0]=='1')
-            fprintf(stderr,"[dn] qwen38: COLI_CUDA_CHAIN=1 runs the DeltaNet layers inside the chain; Q38_DN_GPU's per-layer step is not set up beside it\n");
-        if(dg&&dg[0]=='1'&&!dg[1]&&!(cc&&cc[0]=='1')){
+        const char *dg=getenv("Q38_DN_GPU"); int cc=0;
+#ifdef COLI_CUDA
+        cc=q38cc_env_on();
+#endif
+        if(cc&&dg&&dg[0]=='1')
+            fprintf(stderr,"[dn] qwen38: the CUDA chain runs the DeltaNet layers inside it; Q38_DN_GPU's per-layer step is not set up beside it (COLI_CUDA_CHAIN=0 for that)\n");
+        if(dg&&dg[0]=='1'&&!dg[1]&&!cc){
             int n=0; double vram=0;
             for(int i=0;i<c->layers;i++){
                 Layer *L=&m->L[i];
@@ -4840,6 +4858,7 @@ static void q38_tier_start(Model *m,int cap) {
             else fprintf(stderr,"[dn] Q38_DN_GPU=1 but no DeltaNet layer has dnqkv, dnz and dnout on one card; the CPU path stands\n");
         }
     }
+    else g_q38_fp8_tier=0;
 }
 
 /* ---- Vulkan routed-expert tier (vk_tier.c) -------------------------------------

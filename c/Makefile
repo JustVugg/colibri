@@ -1919,6 +1919,7 @@ qwen38-tiny-fp8-check: qwen38-tiny-fp8-generate qwen38$(EXE)
 
 qwen38-tier-engine-check: qwen38-tiny-fp8-generate tests/test_qwen38_tier_engine$(EXE)
 	./tests/test_qwen38_tier_engine$(EXE)
+	COLI_MAP_EXPERTS=1 ./tests/test_qwen38_tier_engine$(EXE)   # the slots view the shard's mapping: promoted all the same
 
 # The same fixture with a layer's scale sidecars where Qwen4-35B-A3B's FP8 release has them (#3254), and in the
 # other places a checkpoint may keep them (gaps between them, two shards, F32, a broken header): the scale bank
