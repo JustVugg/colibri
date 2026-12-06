@@ -1423,7 +1423,10 @@ typedef struct {
 } ServeReq;
 static const ColiServeWireProfile q38_wire = {
     .max_header_bytes = 511,
-    .max_payload_bytes = 1u << 24,
+    /* an IMAGE frame's patches: the checkpoint's window goes to 16777216 pixels (65536 patches of
+     * 2 x 3 x 16 x 16 f32, 402 MB). At 16 MiB a picture past ~836 x 836 was refused by the codec,
+     * its bytes skipped line by line, and the SUBMIT answered without it. qwen36's ceiling. */
+    .max_payload_bytes = 1ull << 30,
     .max_tokens = 1 << 20,
     .require_exact_lf = 1,
     .require_finite_sampling = 1,
