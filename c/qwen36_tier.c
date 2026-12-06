@@ -580,7 +580,7 @@ static int home2(int layer, int eid){ return G_home_layer ? G_layer_dev[layer] :
  * which the hand-written list never did (the 0.7 GB above was the
  * discovery). COLI_PLACE=off keeps today's behaviour: nothing placed. */
 #define QT_OFFER_MAX 1024
-static struct { char name[16]; int layer; size_t bytes; int dev; } G_offer[QT_OFFER_MAX];
+static struct { char name[16]; int layer; size_t bytes; int dev; size_t (*fit)(size_t); } G_offer[QT_OFFER_MAX];
 static int G_offer_n;
 static int G_auto_on;                                  /* auto placement decided */
 static int G_auto_lmh = QT_PLACE_CPU;
@@ -617,7 +617,13 @@ void qt_trunk_offer(const char *component, int layer, size_t bytes){
     if(layer < 0 || layer >= QT_DN_MAX_LAYERS) return;
     snprintf(G_offer[G_offer_n].name, sizeof G_offer[0].name, "%s", component);
     G_offer[G_offer_n].layer = layer; G_offer[G_offer_n].bytes = bytes; G_offer[G_offer_n].dev = QT_PLACE_CPU;
+    G_offer[G_offer_n].fit = NULL;
     G_offer_n++;
+}
+void qt_trunk_offer_fit(const char *component, int layer, size_t bytes, size_t (*fit)(size_t room)){
+    const int n = G_offer_n;
+    qt_trunk_offer(component, layer, bytes);
+    if(G_offer_n > n) G_offer[n].fit = fit;
 }
 
 static int auto_mode(void){
@@ -764,6 +770,13 @@ static void auto_place(int nl, int ne, int topk, const size_t *capacity, const u
              * there (qt_dn_gpu_init), which is worth more than balancing bytes */
             if(!strcmp(G_offer[o].name, "dnout") && G_offer[o].layer < QT_DN_MAX_LAYERS && G_auto_dnp[G_offer[o].layer] != QT_PLACE_CPU)
                 for(int i = 0; i < G.ndev; i++) if(G.dev[i] == G_auto_dnp[G_offer[o].layer] && room[i] >= bytes) di = i;
+            const size_t asked = bytes; int fitted = 0;
+            if(room[di] < bytes && G_offer[o].fit){   /* a size the engine can lower (qt_trunk_offer_fit) */
+                const size_t nb = G_offer[o].fit(room[di]);
+                if(nb && nb <= room[di]){ bytes = G_offer[o].bytes = nb; fitted = 1; }
+                else fprintf(stderr,"[place] auto: %s is not placed -- %.2f GB asked, %.2f GB left on dev %d after the trunk; "
+                                    "the experts take that room\n", G_offer[o].name, bytes/1073741824.0, room[di]/1073741824.0, G.dev[di]);
+            }
             if(room[di] < bytes){ kept++; continue; }
             int k = (int)((bytes + G.exp_bytes - 1) / G.exp_bytes);
             double pm = 0;
@@ -772,6 +785,8 @@ static void auto_place(int nl, int ne, int topk, const size_t *capacity, const u
                 fprintf(stderr,"[place] auto: %s layer %d stays on CPU -- %.1f MB would displace %d experts "
                                "worth %.1f MB/token on dev %d (p_marginal %.3f)\n",
                         G_offer[o].name, G_offer[o].layer, bytes/1048576.0, k, lose/1048576.0, G.dev[di], pm);
+                /* not placed after all: the offer is what was asked again, and the engine takes back what it lowered for it */
+                if(fitted){ G_offer[o].bytes = asked; (void)G_offer[o].fit(0); }
                 kept++; continue;
             }
             G_offer[o].dev = G.dev[di];
@@ -1026,7 +1041,7 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
      * else free minus 1 GB headroom and what the engine reserved (qt_reserve). The heat table is loaded here too (it
      * used to be loaded after the budgets) because the placer prices
      * experts by heat. */
-    size_t capacity[QT_MAX_DEV]; int capdev[QT_MAX_DEV]; int ncap = G.ndev;
+    size_t capacity[QT_MAX_DEV], pcap[QT_MAX_DEV]; int capdev[QT_MAX_DEV]; int ncap = G.ndev;
     const char *bg=getenv("CUDA_EXPERT_GB");
     for(int i=0;i<G.ndev;i++){
         size_t freeb=0,totb=0; coli_cuda_mem_info(G.dev[i],&freeb,&totb);
@@ -1034,6 +1049,15 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
         capacity[i] = (bg && strcmp(bg,"auto") && atof(bg)>0)
                    ? (size_t)(atof(bg)*1024.0*1024.0*1024.0)
                    : (freeb>(1ull<<30)+G_reserve+G_mirror_full ? freeb-(1ull<<30)-G_reserve-G_mirror_full : 0);
+        /* The trunk is placed against the KV mirrors at their least (a short chat's), not the whole context's: the
+         * chain needs every trunk matrix on the card, and a matrix left on the CPU turns it off. Qwen3.8-27B dense
+         * UD-IQ2_XXS at 32768 positions on an RTX 3080 10 GB (8.9 GB free): the whole context's 2 GiB of mirrors out
+         * of the allowance (5.8 GB) left 18 trunk matrices on the CPU, the chain and the MTP head off, the decode
+         * 54.6 -> 10.0 tok/s (#3249). What the trunk takes past the whole-context allowance comes out of the mirrors'
+         * room (qt_mirror_room), which the chain then plans its mirrors for. */
+        pcap[i] = capacity[i];
+        if(i == 0 && G_mirror_full > G_mirror_least && !(bg && strcmp(bg,"auto") && atof(bg)>0))
+            pcap[i] = freeb>(1ull<<30)+G_reserve+G_mirror_least ? freeb-(1ull<<30)-G_reserve-G_mirror_least : 0;
         fprintf(stderr,"[qtier] dev %d: %.1f GB free, allowance %.1f GB\n",
                 G.dev[i], freeb/1073741824.0, capacity[i]/1073741824.0);
     }
@@ -1117,7 +1141,7 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
               fprintf(stderr,"[qtier] homes: layers %d-%d (%d) with their experts and trunk on dev %d\n", lo, hi, n, G.dev[i]);
           }
       } }
-        if(G_offer_n) auto_place(nl, ne, topk, capacity, G.heat0);
+        if(G_offer_n) auto_place(nl, ne, topk, pcap, G.heat0);
         else { G_auto_on = 1; G_auto_lmh = QT_PLACE_CPU; for(int l=0;l<QT_DN_MAX_LAYERS;l++) G_auto_dnp[l]=QT_PLACE_CPU; }
     } else {
         const char *e = getenv("COLI_PLACE");
@@ -1203,8 +1227,21 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
         for(int j=0;j<ncap;j++) if(capdev[j]==G.dev[i]) cap_i = capacity[j];
         G_trunk_bytes[i] = trunk;                 /* by expert-device index, for qt_stats */
         G.budget[i] = G_trunk_only ? 0 : cap_i > trunk ? cap_i - trunk : 0;
-        if(i == 0 && G_reserve_fn){   /* the planned places: out of the room the trunk leaves, the experts' */
-            const size_t pl = G_reserve_fn(cap_i > trunk ? cap_i - trunk : 0, !G_trunk_only);
+        if(i == 0 && G.dev[0] == capdev[0] && trunk > cap_i && G_mirror_full > G_mirror_least && pcap[0] > cap_i){   /* the trunk into the mirrors' room */
+            const size_t take = trunk - cap_i < G_mirror_full - G_mirror_least ? trunk - cap_i : G_mirror_full - G_mirror_least;
+            G_mirror_room = G_mirror_full - take;
+            fprintf(stderr,"[qtier] dev %d: %.2f GB of the KV mirrors' room to the trunk so that all of it is on the card (%.2f GB "
+                           "left for the mirrors, %.2f GB for the whole context)\n",
+                    G.dev[i], take/1073741824.0, G_mirror_room/1073741824.0, G_mirror_full/1073741824.0);
+        }
+        if(i == 0 && G_reserve_fn){   /* the planned places: out of the room the trunk and every expert leave (#3247) */
+            size_t all_e = 0, left = cap_i > trunk ? cap_i - trunk : 0;
+            if(!G_trunk_only && G.ne > 0){
+                if(G_exact){ for(int l=0;l<G.nl;l++) all_e += (size_t)G.ne*G_lsl[l]; }
+                else all_e = G.exp_bytes*(size_t)G.ne*(size_t)G.nl;
+                left = left > all_e ? left - all_e : 0;
+            }
+            const size_t pl = G_reserve_fn(left, !G_trunk_only && G.ne > 0);
             if(!G_trunk_only) G.budget[i] = G.budget[i] > pl ? G.budget[i] - pl : 0;
         }
         /* with exact slots the experts' count at their layers' average slot */
@@ -1312,14 +1349,23 @@ fail_storage:
 
 int qt_ready(void){ return G.on; }
 int qt_vision_matmul(float *y, const float *x, const float *w, int rows, int in, int out){
-    if(!G.on || G.ndev < 1) return 0;
-    ColiCudaTensor *t = NULL;
-    int ok = coli_cuda_matmul(&t, y, x, w, NULL, 0, rows, in, out, G.dev[0], 0);
-    if(t) coli_cuda_tensor_free(t);
-    return ok;
+    return G.on && G.ndev > 0 && coli_cuda_vision_linear(G.dev[0], y, x, w, rows, in, out);
 }
 int qt_vision_attention(float *out, const float *qkv, int n, int heads, int D, float scale){
     return G.on && G.ndev > 0 && coli_cuda_vision_attention(G.dev[0], out, qkv, n, heads, D, scale);
+}
+int qt_vision_blocks(float *x, int n, int heads, int D, int inter, float eps, const float *cos_t, const float *sin_t,
+                     const float *const *mats, int count){
+    if(!G.on || G.ndev < 1 || count < 1 || !mats) return 0;
+    ColiCudaVisBlock *b = (ColiCudaVisBlock *)malloc((size_t)count * sizeof *b);
+    if(!b) return 0;
+    for(int l = 0; l < count; l++){
+        const float *const *m = mats + (size_t)l * QT_VIS_MATS;
+        b[l] = (ColiCudaVisBlock){m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]};
+    }
+    int ok = coli_cuda_vision_blocks(G.dev[0], x, n, heads, D, inter, eps, cos_t, sin_t, b, count);
+    free(b);
+    return ok;
 }
 int qt_streaming(void){ return G.on && G_stream; }
 int qt_experts_on(void){

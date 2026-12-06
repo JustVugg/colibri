@@ -59,6 +59,7 @@ typedef struct {
     float *count;                         /* per token id; floats, so halving is exact and never rounds a count to 0 */
     uint8_t *in_list, *in_conversation;   /* per token id */
     int *list, list_n;                    /* ascending ids from the last rebuild, then the appended ones */
+    unsigned long long list_gen;          /* bumped on every rebuild so device copies can append deltas */
     int counted;                          /* tokens counted since the last halving */
     char *path;                           /* the counts file, allocated; set by draft_vocab_load */
     DraftVocabLoad found;                 /* what draft_vocab_load found at the path */
@@ -113,6 +114,7 @@ static void draft_vocab_rebuild(DraftVocab *v) {
         else if(zero_slots>0){in=1;zero_slots--;}
         if(in||v->in_conversation[id]){v->in_list[id]=1;v->list[v->list_n++]=id;}
     }
+    v->list_gen++;
 }
 
 static void draft_vocab_free(DraftVocab *v) {
