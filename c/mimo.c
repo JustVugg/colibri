@@ -2277,7 +2277,7 @@ static int sample_desc(const void *a, const void *b) {
     return (pb > pa) - (pa > pb);
 }
 
-static int sample(const float *logits, int vocab, float temperature, float top_p) {
+static int sample_rng(const float *logits, int vocab, float temperature, float top_p, uint64_t *rng) {
     coli_logit_dump(logits, vocab);
     if (temperature <= 0.0f) return argmax(logits, vocab);
     SampleProb *rank = xmalloc((size_t)vocab * sizeof(SampleProb), "sampling");
@@ -2292,11 +2292,14 @@ static int sample(const float *logits, int vocab, float temperature, float top_p
     double cut = (top_p > 0.0f && top_p < 1.0f) ? top_p * total : total, kept = 0.0;
     int n = 0;
     while (n < vocab && kept < cut) kept += rank[n++].p;
-    double draw = ((double)rand() / RAND_MAX) * kept, acc = 0.0;
+    double draw = (rng ? coli_rng_u01(rng) : (double)rand() / RAND_MAX) * kept, acc = 0.0;
     int pick = rank[0].id;
     for (int i = 0; i < n; i++) { acc += rank[i].p; if (acc >= draw) { pick = rank[i].id; break; } }
     free(rank);
     return pick;
+}
+static int sample(const float *logits, int vocab, float temperature, float top_p) {
+    return sample_rng(logits, vocab, temperature, top_p, NULL);
 }
 
 /* ---------------------------------------------------------------- photos ---- */
@@ -2856,6 +2859,7 @@ typedef struct {
     char id[COLI_SERVE_ID_CAP];
     float temperature, top_p;
     int logprobs, active, stop, cancel, limited, emitted;
+    int has_seed; uint64_t rng;   /* SUBMIT seed=<n>: per-request sampler state (#1698) */
     float *logits;                /* the logits the next pick reads */
     MimoReq rq;
 } MimoMuxReq;
@@ -2888,7 +2892,7 @@ static void mimo_mux_finish(Model *m, MimoMuxReq *r) {
 static int mimo_mux_pick(Model *m, Tok *tokenizer, MimoMuxReq *r, const int *eos, int n_eos, int *tk_out) {
     Cfg *c = &m->c;
     if (r->cancel || r->stop || r->emitted >= r->rq.budget) { mimo_mux_finish(m, r); return 0; }
-    int token = sample(r->logits, c->vocab, r->temperature, r->top_p);
+    int token = sample_rng(r->logits, c->vocab, r->temperature, r->top_p, r->has_seed ? &r->rng : NULL);
     for (int i = 0; i < n_eos; i++) if (token == eos[i]) { r->limited = 0; mimo_mux_finish(m, r); return 0; }
     char piece[512];
     int written = tok_decode(tokenizer, &token, 1, piece, (int)sizeof(piece));
@@ -2964,6 +2968,7 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *dir) {
                 memset(t, 0, sizeof *t); t->logits = keep;
                 snprintf(t->id, sizeof t->id, "%s", command.id);
                 t->temperature = command.temperature; t->top_p = command.top_p; t->logprobs = command.logprobs;
+                t->has_seed = command.has_seed; t->rng = command.has_seed ? coli_rng_seed(command.seed) : 0;
                 mimo_mux_bind(m, command.slot);
                 if (mimo_serve_start(m, tokenizer, &command, ids, t->logits, &pending, &pending_h, &pending_w, &t->rq, 0)) {
                     t->active = 1; t->limited = 1;
@@ -3057,9 +3062,11 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
         uint64_t hits0 = rq.hits0, miss0 = rq.miss0, fw0 = rq.fw0;
         int n_prompt = rq.n_prompt, budget = rq.budget;
         int emitted = 0, limited = 1, cancelled = 0, done_early = 0;
+        int has_seed = command.has_seed;
+        uint64_t rng = has_seed ? coli_rng_seed(command.seed) : 0;
         char piece[512];
         while (emitted < budget && !cancelled && !done_early) {
-            int token = sample(logits, c->vocab, command.temperature, command.top_p);
+            int token = sample_rng(logits, c->vocab, command.temperature, command.top_p, has_seed ? &rng : NULL);
             int stop = 0;
             for (int i = 0; i < n_eos; i++) if (token == eos[i]) stop = 1;
             if (stop) { limited = 0; break; }
