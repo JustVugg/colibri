@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-06
+
 ### Added
 
 - **Qwen4-35B-A3B.** The Qwen3.8 engine runs Qwen4-35B-A3B (35B, 3B active, a 20B n-gram table, a vision
@@ -42,6 +44,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   the tower keeps to the CUDA card's room beside an expert tier, where a 2560 x 1920 picture's 768 MB were
   refused and its blocks went to the CPU (293 s). Where the room is short the tower's blocks also take a
   lighter layout before giving up.
+
+### Fixed
+
+- **A dense model's trunk before the whole context's KV mirrors (#3249).** v2.3.0's KV plan took the CUDA
+  card's KV mirrors for the whole context out of the tier's allowance before it placed the trunk:
+  Qwen3.8-27B UD-IQ2_XXS at 32768 positions on a 10 GB card left 24 of its 304 trunk matrices on the CPU,
+  the chain and the MTP head off, 54.6 -> 10.0 tok/s. The trunk is now placed against the mirrors at their
+  least and takes what it needs out of their room: all of it on the card, the chain and MTP on (44 tok/s
+  against 13 with 8.9 GB free on an RTX PRO 4000).
+- **Places for other conversations only past every expert (#3247).** With `--kv-slots` above 1 the places
+  that keep a whole context took half of the card's free memory before the experts: a 16 GB card kept 4
+  places no conversation had opened and a third of Qwen3.6's experts. A card short of its experts now plans
+  the chain's own place and room for 2048-row prompt chunks, the other conversations' state through the
+  host; on the whole card the experts come first too. Qwen3.6 Q4_K_M, `--kv-slots 8`, 65536 positions, an
+  RTX PRO 4000: with 15 GB free, CUDA decodes at 57-62 tok/s against 48-55 and reads a 13K prompt at 2809
+  against 2336, Vulkan at 58-63 against 38-49 and 1065 (898 in v2.2.0, 1776 in v2.3.0, whose unopened
+  places had left the prompt its room); with the whole card, 98-102 against 58-60 with CUDA and 79-90
+  against 54-62 with Vulkan.
+- **The Vulkan frame governor at 1500 ms (#3247).** At 400 ms, and back a level only after frames under a
+  quarter of it, a Pascal card's prompt frames took the governor to its smallest frames on the first long
+  prompt and kept it there (Qwen3.6's prompt 184 -> 130 tok/s on a Quadro P5200). `COLI_VK_FRAME_MS` now
+  defaults to 1500, three quarters of Windows' 2 s timeout, and a level comes back under half of it.
 
 ### Fixed
 
