@@ -72,7 +72,7 @@ struct CcCtx {
     unsigned kernel_mask;
     int device, up, lost, in_frame, device_profile, qx_warmed;
     int capturing, cap_broke;   /* graph_begin..graph_end: the stream records; an error then breaks the capture */
-    int major, minor;   /* the device's compute capability: cc_attn_fk's tensor cores from 7.0, cc_attn_f2's from 7.5 */
+    int major, minor, sm_count;   /* the device's compute capability & SM count */
     int f2_big;  /* cc_attn_f2's head dim 256 (66 KiB of shared memory): 1 allowed, -1 refused, 0 not asked */
     int f2_big_h;   /* the same for its float16 cache's kernel */
     int tiled_f2_big[2];
@@ -178,8 +178,15 @@ float *fpw(CcBuf *b) {
 /* ---- kernels: shaders/chain_*.comp, line for line --------------------------- */
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
 #define cc_shfl_xor(v, o) __shfl_xor((v), (o), 32)   /* 32-lane groups on a wave64 device too */
+__device__ static __forceinline__ unsigned cc_ballot32(int pred) {
+    const unsigned long long m = __ballot(pred);
+    return (unsigned)((warpSize == 64 && (threadIdx.x & 32)) ? (m >> 32) : (m & 0xffffffffull));
+}
 #else
 #define cc_shfl_xor(v, o) __shfl_xor_sync(0xffffffffu, (v), (o), 32)
+__device__ static __forceinline__ unsigned cc_ballot32(int pred) {
+    return __ballot_sync(0xffffffffu, pred);
+}
 #endif
 /* red[0..255]'s binary tree sum: three shared-memory halvings to warp 0, then five shuffles
  * in the same pair order (off = 16, 8, 4, 2, 1), bit-identical to eight shared halvings */
@@ -2805,6 +2812,134 @@ __global__ static void __launch_bounds__(128) cc_qsa_k(const float *__restrict__
     for (int t = t0 + tid; t < visible; t += 128) sel[lb + 1 + n0 + t - t0] = t;
     if (tid == 0) sel[lb] = n0 + visible - t0;
 }
+__global__ static void __launch_bounds__(128) cc_qsa_score_v4_k(const float *__restrict__ src, const float *__restrict__ pk,
+                                                                float *__restrict__ sc, CcQsa p) {
+    COLI_PDL_WAIT();
+    const int s = blockIdx.y, bk = blockIdx.x * 16 + (threadIdx.x >> 3), sub = threadIdx.x & 7;
+    const int visible = p.pos_base + s + 1, blocks = visible / p.R, take = min(blocks, p.budget / p.R);
+    if (take >= blocks || bk >= blocks) return;
+    const int n4 = p.ID >> 2, qb = p.q_off + s * p.q_row;
+    const float4 *pk4 = reinterpret_cast<const float4 *>(pk + p.pk_off + (size_t)bk * p.ID);
+    float4 kreg[8];
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        int d4 = sub + 8 * j;
+        kreg[j] = d4 < n4 ? pk4[d4] : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    float score = 0.f;
+    for (int h = 0; h < p.IQ; h++) {
+        const float4 *q4 = reinterpret_cast<const float4 *>(src + qb + h * p.ID);
+        float a = 0.f;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            int d4 = sub + 8 * j;
+            if (d4 < n4) {
+                float4 qv = q4[d4];
+                a += qv.x * kreg[j].x + qv.y * kreg[j].y + qv.z * kreg[j].z + qv.w * kreg[j].w;
+            }
+        }
+        a += cc_shfl_xor(a, 4);
+        a += cc_shfl_xor(a, 2);
+        a += cc_shfl_xor(a, 1);
+        if (a > 0.f) score += a;
+    }
+    if (sub == 0) sc[s * 2 * p.nbmax + bk] = score / sqrtf((float)p.ID);
+}
+__global__ static void __launch_bounds__(256) cc_qsa_sel_k(const float *__restrict__ sc, int *__restrict__ sel, CcQsa p) {
+    COLI_PDL_WAIT();
+    const int tid = threadIdx.x, lane = tid & 31, sg = tid >> 5, s = blockIdx.x;
+    const int visible = p.pos_base + s + 1, blocks = visible / p.R, take = min(blocks, p.budget / p.R);
+    const int lb = s * p.sel_row;
+    if (take >= blocks) {
+        if (tid == 0) sel[lb] = -1;
+        return;
+    }
+    const int sb = s * 2 * p.nbmax;
+    __shared__ unsigned hist[2048], warp_tot[8], s_pre;
+    __shared__ int s_rem, s_eq, s_out, ws_eq[8], ws_out[8];
+    unsigned pre = 0u, msk = 0u;
+    int rem = take;
+    const int shifts[3] = {21, 10, 0};
+    const int nbins_arr[3] = {2048, 2048, 1024};
+    for (int pass = 0; pass < 3; pass++) {
+        const int sh = shifts[pass], nbins = nbins_arr[pass], K = nbins >> 8;
+        const unsigned bmask = (unsigned)(nbins - 1);
+        for (int i = tid; i < nbins; i += 256) hist[i] = 0u;
+        __syncthreads();
+        for (int b = tid; b < blocks; b += 256) {
+            const unsigned k = cc_qsa_key(sc[sb + b]);
+            if ((k & msk) == pre) atomicAdd(&hist[(k >> sh) & bmask], 1u);
+        }
+        __syncthreads();
+        unsigned loc = 0u;
+        for (int k = 0; k < K; k++) loc += hist[(nbins - 1) - (tid * K + k)];
+        unsigned psum = loc;
+        #pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            unsigned v = __shfl_up_sync(0xffffffffu, psum, o);
+            if (lane >= o) psum += v;
+        }
+        if (lane == 31) warp_tot[sg] = psum;
+        __syncthreads();
+        if (sg == 0 && lane < 8) {
+            unsigned wt = warp_tot[lane];
+            #pragma unroll
+            for (int o = 1; o < 8; o <<= 1) {
+                unsigned v = __shfl_up_sync(0xffu, wt, o);
+                if (lane >= o) wt += v;
+            }
+            warp_tot[lane] = wt;
+        }
+        __syncthreads();
+        unsigned incl = psum + (sg > 0 ? warp_tot[sg - 1] : 0u), excl = incl - loc;
+        if (excl < (unsigned)rem && incl >= (unsigned)rem) {
+            int acc = (int)excl;
+            for (int k = 0; k < K; k++) {
+                int d = (nbins - 1) - (tid * K + k);
+                int h = (int)hist[d];
+                if (acc + h >= rem) {
+                    s_pre = pre | ((unsigned)d << sh);
+                    s_rem = rem - acc;
+                    break;
+                }
+                acc += h;
+            }
+        }
+        __syncthreads();
+        pre = s_pre; rem = s_rem; msk |= bmask << sh;
+        __syncthreads();
+    }
+    if (tid == 0) { s_eq = 0; s_out = 0; }
+    __syncthreads();
+    const unsigned lmask = (1u << lane) - 1u;
+    for (int base = 0; base < blocks; base += 256) {
+        const int b = base + tid;
+        const unsigned k = b < blocks ? cc_qsa_key(sc[sb + b]) : 0u;
+        const int eq = b < blocks && k == pre;
+        unsigned meq = cc_ballot32(eq);
+        int peq = __popc(meq & lmask);
+        if (lane == 31) ws_eq[sg] = __popc(meq);
+        __syncthreads();
+        int weq = 0; for (int g = 0; g < sg; g++) weq += ws_eq[g];
+        int eb = weq + peq, te = 0;
+        for (int g = 0; g < 8; g++) te += ws_eq[g];
+        const int tk = b < blocks && (k > pre || (eq && s_eq + eb < rem));
+        unsigned mout = cc_ballot32(tk);
+        int pout = __popc(mout & lmask);
+        if (lane == 31) ws_out[sg] = __popc(mout);
+        __syncthreads();
+        int wout = 0; for (int g = 0; g < sg; g++) wout += ws_out[g];
+        int ob = wout + pout, to = 0;
+        for (int g = 0; g < 8; g++) to += ws_out[g];
+        if (tk) for (int r = 0; r < p.R; r++) sel[lb + 1 + s_out + ob * p.R + r] = b * p.R + r;
+        __syncthreads();
+        if (tid == 0) { s_eq += te; s_out += to * p.R; }
+        __syncthreads();
+    }
+    const int n0 = s_out, t0 = blocks * p.R;
+    for (int t = t0 + tid; t < visible; t += 256) sel[lb + 1 + n0 + t - t0] = t;
+    if (tid == 0) sel[lb] = n0 + visible - t0;
+}
 /* chain_ple.comp: mode 0 one block of 256 per (row, stream); mode 1 one thread per channel */
 __device__ static void cc_ple_reduce2(float *r1, float *r2, int tid) {
     __syncthreads();
@@ -2950,6 +3085,13 @@ __global__ static void cc_ew_norm_k(float *y, const float *a, const float *__res
     if (row >= p.nseg) return;
     float acc = 0.f, rv[8];
     int xb = p.x_off + row * p.x_row, yb = p.y_off + row * p.y_row;
+    const int r_row = p.per_row > 1 ? row / p.per_row : row;
+    const int k_s = p.per_row > 1 ? row - r_row * p.per_row : 0;
+    if (p.per_row > 1) {
+        xb = p.x_off + r_row * p.x_row + k_s * p.x_seg;
+        yb = p.y_off + r_row * p.y_row + k_s * p.y_seg;
+    }
+    const int wb = p.w_off + (p.w_mod ? (row % p.w_mod) * D : 0);
     if (OUT_I8) {
         /* D == 2048, per_row == 1, !pre, 16B-aligned: 2 float4s per thread, 1 barrier, half-warp Q8_1 group */
         float4 rv4[2];
@@ -3021,18 +3163,27 @@ __global__ static void cc_ew_norm_k(float *y, const float *a, const float *__res
         for (int k = 0; k < 8; k++) {
             int d = tid + k * 256;
             if (d < D) {
-                long long i = (long long)row * D + d;
+                long long i = (long long)r_row * D + d;
                 float v;
                 if (pe.op == CC_EW_ADD) v = a[pe.a_off + i] + b[pe.b_off + i];
-                else {
-                    float t = (pe.flags & 1) ? b[pe.b_off + row * D + d] : 0.f;
+                else if (pe.op == CC_EW_HC_APPLY) {
+                    v = y[xb + d] + a[pe.a_off + (long long)r_row * pe.C + k_s] * b[pe.b_off + i];
+                } else if (pe.op == CC_EW_COMBINE_HC_APPLY) {
+                    float t = (pe.flags & 1) ? b[pe.b_off + i] : 0.f;
                     if (pe.flags & 2) {
-                        float g = (pe.flags & 4) ? cc_sig(e[pe.e_off + row * pe.e_row]) : 1.f;
-                        t = t + g * c[pe.c_off + row * D + d];
+                        float g = (pe.flags & 4) ? cc_sig(e[pe.e_off + r_row * pe.e_row]) : 1.f;
+                        t = t + g * c[pe.c_off + i];
+                    }
+                    v = y[xb + d] + a[pe.a_off + (long long)r_row * pe.C + k_s] * t;
+                } else {
+                    float t = (pe.flags & 1) ? b[pe.b_off + i] : 0.f;
+                    if (pe.flags & 2) {
+                        float g = (pe.flags & 4) ? cc_sig(e[pe.e_off + r_row * pe.e_row]) : 1.f;
+                        t = t + g * c[pe.c_off + i];
                     }
                     v = (pe.flags & 8) ? t : a[pe.a_off + i] + t;
                 }
-                y[pe.y_off + i] = v;
+                y[xb + d] = v;
                 rv[k] = v;
                 acc += v * v;
             }
@@ -3043,7 +3194,7 @@ __global__ static void cc_ew_norm_k(float *y, const float *a, const float *__res
         for (int k = 0; k < 8; k++) {
             int d = tid + k * 256;
             if (d < D) {
-                float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + w[p.w_off + d] : w[p.w_off + d]);
+                float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + w[wb + d] : w[wb + d]);
                 yn[yb + d] = rv[k] * wv * r * p.post;
             }
         }
@@ -3054,8 +3205,8 @@ __global__ static void cc_ew_norm_k(float *y, const float *a, const float *__res
             for (int k = 0; k < 8; k++) {
                 int d = tid + k * 256;
                 if (d < D) {
-                    float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + w[p.w_off + d] : w[p.w_off + d]);
-                    sg = fmaf(rv[k] * wv * r * p.post, w[p.w_off + D + d], sg);
+                    float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + w[wb + d] : w[wb + d]);
+                    sg = fmaf(rv[k] * wv * r * p.post, w[wb + D + d], sg);
                 }
             }
             sg = cc_norm_reduce(red, sg, tid);
@@ -3064,24 +3215,33 @@ __global__ static void cc_ew_norm_k(float *y, const float *a, const float *__res
         return;
     }
     for (int d = tid; d < D; d += 256) {
-        long long i = (long long)row * D + d;
+        long long i = (long long)r_row * D + d;
         float v;
         if (pe.op == CC_EW_ADD) v = a[pe.a_off + i] + b[pe.b_off + i];
-        else {
-            float t = (pe.flags & 1) ? b[pe.b_off + row * D + d] : 0.f;
+        else if (pe.op == CC_EW_HC_APPLY) {
+            v = y[xb + d] + a[pe.a_off + (long long)r_row * pe.C + k_s] * b[pe.b_off + i];
+        } else if (pe.op == CC_EW_COMBINE_HC_APPLY) {
+            float t = (pe.flags & 1) ? b[pe.b_off + i] : 0.f;
             if (pe.flags & 2) {
-                float g = (pe.flags & 4) ? cc_sig(e[pe.e_off + row * pe.e_row]) : 1.f;
-                t = t + g * c[pe.c_off + row * D + d];
+                float g = (pe.flags & 4) ? cc_sig(e[pe.e_off + r_row * pe.e_row]) : 1.f;
+                t = t + g * c[pe.c_off + i];
+            }
+            v = y[xb + d] + a[pe.a_off + (long long)r_row * pe.C + k_s] * t;
+        } else {
+            float t = (pe.flags & 1) ? b[pe.b_off + i] : 0.f;
+            if (pe.flags & 2) {
+                float g = (pe.flags & 4) ? cc_sig(e[pe.e_off + r_row * pe.e_row]) : 1.f;
+                t = t + g * c[pe.c_off + i];
             }
             v = (pe.flags & 8) ? t : a[pe.a_off + i] + t;
         }
-        y[pe.y_off + i] = v;
+        y[xb + d] = v;
         acc += v * v;
     }
     float sum = cc_norm_reduce(red, acc, tid);
     float r = (p.flags & 4) ? 1.f / sqrtf(sum + p.eps) : 1.f / sqrtf(sum / (float)p.D + p.eps);
     for (int d = tid; d < D; d += 256) {
-        float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + w[p.w_off + d] : w[p.w_off + d]);
+        float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + w[wb + d] : w[wb + d]);
         yn[yb + d] = y[xb + d] * wv * r * p.post;
     }
 }
@@ -3544,8 +3704,11 @@ static int cc_init(int device) {
         cudaDeviceGetAttribute(&c->minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
         c->major = c->minor = 0; (void)cudaGetLastError();
     }
+    if (cudaDeviceGetAttribute(&c->sm_count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
+        c->sm_count = 0; (void)cudaGetLastError();
+    }
 #else
-    c->major = c->minor = 0;
+    c->major = c->minor = 0; c->sm_count = 0;
 #endif
     if (c == &g_cc[g_ncc]) g_ncc++;
     g_cur = (int)(c - g_cc);
@@ -3907,6 +4070,7 @@ static int cc_copy_regions(CcBuf *dst, CcBuf *src, const CcRegion *r, int n) {
     for (int i = 0; i < n; i++)
         if ((r[i].dst + r[i].n) * 4 > dst->bytes || (r[i].src + r[i].n) * 4 > src->bytes) return 0;
     if (c->device_profile && n > 0) coli_cuda_qx_invalidate(c->device, dst->d, dst->bytes / sizeof(float));
+    if (n == 1) return cc_copy(dst, r[0].dst, src, r[0].src, r[0].n);
     int small = !cc_uses_feature(c, Q36_ASYNC_COPIES) && n > 0 && cc_copy_k_on();
     for (int i = 0; i < n && small; i++) small = r[i].n * 4 <= CC_COPY_K_MAX && r[i].dst + r[i].n < (1ull << 32) && r[i].src + r[i].n < (1ull << 32);
     if (small && !(n >= 2 && dst != src && cc_grid_run(r, n) == n)) {   /* scattered regions: a block each, by kernel */
@@ -3963,6 +4127,7 @@ static int cc_read(CcBuf *src, size_t off, void *dst, size_t bytes) {
 }
 
 /* ---- ops --------------------------------------------------------------------------- */
+static thread_local struct { const float *x; int S, I; unsigned long long seq; cudaStream_t st; } g_last_mm = {nullptr, 0, 0, 0, nullptr};
 static int cc_matmul(ColiCudaTensor *t, CcBuf *x, size_t xo, CcBuf *y, size_t yo, int S) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
     if (!c || !t || !x || !y || S < 1) return 0;
@@ -3986,15 +4151,12 @@ static int cc_matmul(ColiCudaTensor *t, CcBuf *x, size_t xo, CcBuf *y, size_t yo
         if (!ok) { c->lost = 1; return 0; }
         return 1;
     }
-    /* the input of the last matmul, with no call to the chain between (q, k and v; gate and up): its
-     * quantization stays */
-    static thread_local struct { const float *x; int S, I; unsigned long long seq; cudaStream_t st; } last = {nullptr, 0, 0, 0, nullptr};
     const float *xp = x->d + xo;
-    coli_cuda_bd_x_same(last.x == xp && last.S == S && last.I == I && last.st == c->stream && last.seq + 1 == t_cc_seq);
+    coli_cuda_bd_x_same(g_last_mm.x == xp && g_last_mm.S == S && g_last_mm.I == I && g_last_mm.st == c->stream && g_last_mm.seq + 1 == t_cc_seq);
     const int ok = coli_cuda_tensor_gemm_async(t, y->d + yo, xp, S, (void *)c->stream);
     coli_cuda_bd_x_same(0);
-    last = {xp, S, I, t_cc_seq, c->stream};
-    if (!ok) { if (c->capturing) c->cap_broke = 1; else c->lost = 1; last.x = nullptr; return 0; }
+    g_last_mm = {xp, S, I, t_cc_seq, c->stream};
+    if (!ok) { if (c->capturing) c->cap_broke = 1; else c->lost = 1; g_last_mm.x = nullptr; return 0; }
     return 1;
 }
 static int cc_addnorm(CcBuf *x, CcBuf *t, CcBuf *w, CcBuf *y, const CcAddNorm *p) {
@@ -4019,7 +4181,12 @@ static int cc_matmul_glu(ColiCudaTensor *wg, ColiCudaTensor *wu, CcBuf *x, CcBuf
         coli_cuda_tensor_device(wg) != c->device || coli_cuda_tensor_device(wu) != c->device) return 0;
     if (fu != fmt || Iu != I || Ou != O) return -1;
     if ((size_t)S * I * 4 > x->bytes || (size_t)S * O * 4 > y->bytes) return 0;
-    if (!coli_cuda_tensor_glu_async(wg, wu, y->d, x->d, S, (void *)c->stream)) return -1;   /* the two matmuls then */
+    const float *xp = x->d;
+    coli_cuda_bd_x_same(g_last_mm.x == xp && g_last_mm.S == S && g_last_mm.I == I && g_last_mm.st == c->stream && g_last_mm.seq + 1 == t_cc_seq);
+    const int ok = coli_cuda_tensor_glu_async(wg, wu, y->d, xp, S, (void *)c->stream);
+    coli_cuda_bd_x_same(0);
+    g_last_mm = {xp, S, I, t_cc_seq, c->stream};
+    if (!ok) { g_last_mm.x = nullptr; return -1; }   /* the two matmuls then */
     g_st.matmuls += 2; g_st.ops++;
     return 1;
 }
@@ -4736,10 +4903,12 @@ static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *pr
     static int split_on = -1;
     if (split_on < 0) { const char *e = getenv("COLI_CUDA_DNREC_SPLIT"); split_on = !(e && *e == '0'); }
     /* COLI_CUDA_DNREC_SPLIT=0: cc_dnrec_rows_k. COLI_CUDA_DNREC_CFG=PC (tests): P threads over C columns */
-    static int cfg = -1;
-    if (cfg < 0) { const char *e = getenv("COLI_CUDA_DNREC_CFG"); cfg = e ? atoi(e) : 84; }
+    static int cfg_env = -2;
+    if (cfg_env == -2) { const char *e = getenv("COLI_CUDA_DNREC_CFG"); cfg_env = e ? atoi(e) : -1; }
     if (rows_on && split_on && p->S >= CC_DNREC_ROWS && (KD == 64 || KD == 128) && p->VD % 4 == 0 &&
         p->cv_row % 4 == 0 && p->cv_off % 4 == 0 && p->Ktot % 4 == 0) {
+        const int cfg = cfg_env >= 0 ? cfg_env : (c->sm_count >= 120 ? 81 : (c->sm_count >= 64 ? 82 : 84));
+        const int R_use = cfg_env >= 0 ? 16 : (c->sm_count >= 64 ? 8 : 16);
         const int P = cfg / 10, C = cfg % 10, cb = 128 / (P ? P : 1) * C;   /* a block's columns */
         const size_t nq = (size_t)p->S * 2 * p->KH * KD, nbd = (size_t)p->S * p->VH * 2;
         const size_t need = (nq + nbd) * sizeof(float);
@@ -4774,12 +4943,17 @@ static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *pr
             if (prepare_recurrence) cc_dnrec_prep_k<<<grid1((size_t)p->S * 2 * p->KH, 8), 256, 0, c->stream>>>(a, b, pr, qk, *p);
             else coli_launch(cc_dnprep_k, (unsigned)(nvb + nbb), 128, 0, c->stream, a, b, pr, qk, qk + nq, KD, nvb, *p);
             dim3 g((unsigned)p->VH, (unsigned)((p->VD + cb - 1) / cb));
-            #define CC_DS(P_, C_) do { if (KD == 64) coli_launch(cc_dnrec_split_k<64, 16, P_, C_>, g, 128, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p); \
-                                        else coli_launch(cc_dnrec_split_k<128, 16, P_, C_>, g, 128, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p); } while (0)
-            switch (cfg) {
-            case 81: CC_DS(8, 1); break;   case 82: CC_DS(8, 2); break;   case 84: CC_DS(8, 4); break;
-            case 162: CC_DS(16, 2); break; case 41: CC_DS(4, 1); break;
-            case 42: CC_DS(4, 2); break;   default: CC_DS(8, 4); break;
+            #define CC_DS(R_, P_, C_) do { if (KD == 64) coli_launch(cc_dnrec_split_k<64, R_, P_, C_>, g, 128, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p); \
+                                            else coli_launch(cc_dnrec_split_k<128, R_, P_, C_>, g, 128, 0, c->stream, a, qk, qk + nq, s, yy, sn, *p); } while (0)
+            if (R_use == 8) {
+                if (cfg == 81) CC_DS(8, 8, 1);
+                else CC_DS(8, 8, 2);
+            } else {
+                switch (cfg) {
+                case 81: CC_DS(16, 8, 1); break;   case 82: CC_DS(16, 8, 2); break;   case 84: CC_DS(16, 8, 4); break;
+                case 162: CC_DS(16, 16, 2); break; case 41: CC_DS(16, 4, 1); break;
+                case 42: CC_DS(16, 4, 2); break;   default: CC_DS(16, 8, 4); break;
+                }
             }
             #undef CC_DS
             if (qk_tmp) (void)cudaFreeAsync(qk, c->stream);
@@ -4850,14 +5024,23 @@ static int cc_ew(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *
 static int cc_ew_norm(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *pe, CcBuf *w, CcBuf *yn, const CcNorm *p) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
     if (!c || !y || !a || !yn || !pe || !p || p->nseg < 1 || p->D < 1) return 0;
-    /* the norm reads y's rows as ew wrote them: a segment a row, no prescale */
-    if (p->per_row != 1 || p->x_off != pe->y_off || p->x_row != p->D || pe->D != p->D ||
-        pe->n != p->nseg * p->D || (p->flags & CC_NORM_PRESCALE)) return 0;
+    const bool hc = pe->op == CC_EW_HC_APPLY || pe->op == CC_EW_COMBINE_HC_APPLY;
+    /* the norm reads y's rows as ew wrote them: a segment a row (or C hyper-streams per row), no prescale */
+    if (hc) {
+        if (pe->C < 1 || p->per_row != pe->C || p->x_off != pe->y_off || p->x_row != pe->C * p->D ||
+            p->x_seg != p->D || pe->D != p->D || pe->n != p->nseg * p->D || (p->flags & CC_NORM_PRESCALE)) return 0;
+    } else {
+        if (p->per_row != 1 || p->x_off != pe->y_off || p->x_row != p->D || pe->D != p->D ||
+            pe->n != p->nseg * p->D || (p->flags & CC_NORM_PRESCALE)) return 0;
+    }
     if (!(p->flags & CC_NORM_NOW) && !w) return 0;
     switch (pe->op) {
     case CC_EW_ADD: if (!b || ((pe->flags & 4) && (!e || !w || p->D > 2048))) return 0; break;
     case CC_EW_COMBINE: if ((pe->flags & 1) && !b) return 0; if ((pe->flags & 2) && !cb) return 0;
                         if ((pe->flags & 4) && !e) return 0; break;
+    case CC_EW_HC_APPLY: if (!b) return 0; break;
+    case CC_EW_COMBINE_HC_APPLY: if ((pe->flags & 1) && !b) return 0; if ((pe->flags & 2) && !cb) return 0;
+                                 if ((pe->flags & 4) && !e) return 0; break;
     default: return 0;
     }
     const bool req_skip_yn = p->eps < 0.f;
@@ -4898,9 +5081,11 @@ static int cc_qsa(CcBuf *src, CcBuf *w, CcBuf *pk, CcBuf *cs, CcBuf *sc, CcBuf *
         if (st && p->S >= 32 && mb > 0 && (size_t)((mb + CC_QST - 1) / CC_QST * CC_QST) * p->ID * 4 <= pk->bytes - (size_t)p->pk_off * 4)
             coli_launch(cc_qsa_score_t, dim3((unsigned)((mb + CC_QST - 1) / CC_QST), (unsigned)((p->S + CC_QST - 1) / CC_QST)), 256, 0, c->stream,
                         fp(src), fp(pk), fpw(sc), *p);
+        else if (p->ID <= 256 && (p->ID & 3) == 0 && (p->q_off & 3) == 0 && (p->q_row & 3) == 0 && (p->pk_off & 3) == 0)
+            coli_launch(cc_qsa_score_v4_k, dim3((unsigned)(((mb > 0 ? mb : 1) + 15) / 16), (unsigned)p->S), 128, 0, c->stream, fp(src), fp(pk), fpw(sc), *p);
         else
             coli_launch(cc_qsa_score_k, dim3((unsigned)(((mb > 0 ? mb : 1) + 127) / 128), (unsigned)p->S), 128, 0, c->stream, fp(src), fp(pk), fpw(sc), *p);
-        coli_launch(cc_qsa_k, (unsigned)p->S, 128, 0, c->stream, fp(src), nullptr, fpw(pk), nullptr, fpw(sc), (int *)sel->d, *p);
+        coli_launch(cc_qsa_sel_k, (unsigned)p->S, 256, 0, c->stream, fpw(sc), (int *)sel->d, *p);
     } else return 0;
     return launched(c, "qsa");
 }
