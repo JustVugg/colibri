@@ -188,6 +188,30 @@ class PrefillTailChainTest(unittest.TestCase):
         self.assertEqual(dump, dump_all)
         self.assertEqual(text, text_all)
 
+    def test_prompt_segmentation_is_bit_exact(self):
+        for tail, dspark in (("0", "0"), (None, "0"), (None, "1")):
+            text_base, dump_base, err_base = run(tail, dspark=dspark)
+            self.assertGreater(len(dump_base), 20 * 4 * 256, err_base[-2000:])
+            for seg in ("64", "13"):
+                with self.subTest(tail=tail, dspark=dspark, seg=seg):
+                    with tempfile.TemporaryDirectory() as d:
+                        dump = os.path.join(d, "logits.bin")
+                        env = {"SNAP": str(FIXTURE), "SERVE": "1", "CTX": "256", "OMP_NUM_THREADS": "2",
+                               "V41_DSPARK": dspark, "COLI_VULKAN": "0", "DUMP": dump,
+                               "V41_DSPARK_GATE": "0", "COLI_PROMPT_SEGMENT": seg}
+                        if tail is not None:
+                            env["V41_PREFILL_TAIL"] = tail
+                        engine = ServeEngine(ENGINE, ["8"], env, reuse=False)
+                        try:
+                            text = engine.ask("t", PROMPT, 24)
+                        finally:
+                            engine.close()
+                            engine.p.stdout.close(); engine.p.stderr.close()
+                        with open(dump, "rb") as f:
+                            dump_seg = f.read()
+                    self.assertEqual(dump_seg, dump_base)
+                    self.assertEqual(text, text_base)
+
 
 if __name__ == "__main__":
     unittest.main()

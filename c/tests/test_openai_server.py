@@ -3148,9 +3148,19 @@ class CapSentinelShimTest(unittest.TestCase):
                         patch("openai_server.subprocess.Popen", return_value=process) as popen:
                     engine = Engine("deepseek_v41", model, env=settings)
                     engine.close()
-                planner.assert_called_once_with(model, ram_gb=expected_ram,
-                                                context=8192, gpu_indices=[])
+                planner.assert_called_once()
+                self.assertEqual(planner.call_args.args, (model,))
+                self.assertEqual(planner.call_args.kwargs["ram_gb"], expected_ram)
+                self.assertEqual(planner.call_args.kwargs["context"], 8192)
+                self.assertEqual(planner.call_args.kwargs["gpu_indices"], [])
+                self.assertEqual(planner.call_args.kwargs["env"]["CTX"], "8192")
                 self.assertEqual(popen.call_args[0][0], ["deepseek_v41", "96"])
+
+        env = {"Q36_KV": "f32", "CTX": "4096"}
+        with patch("resource_plan.build_plan", return_value={
+                "tiers": {"ram": {"cache_slots_per_layer": 42}}}) as planner:
+            self.assertEqual(cap_for_arch("deepseek_v41", None, env, model=model), 42)
+        self.assertIs(planner.call_args.kwargs["env"], env)
 
     def test_qwen_ram_plan_reaches_engine_argv(self):
         # Qwen3.6 and Qwen3.8 read only their argv cap. Without --cap, a tune

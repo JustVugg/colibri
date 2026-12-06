@@ -1412,7 +1412,8 @@ typedef struct {
      * seed the stages with exactly the positions that were committed */
     int last_start, last_rows;
     int last_from;                          /* where the last forward's rows began: last_start but for a prompt's tail */
-    int ptail_after, ptail_rows;            /* this forward's tail (v41_prefill_tail), for the chain: 0 rows = none */
+    int ptail_after, ptail_rows;            /* this forward's tail (v41_prefill_tail): 0 rows with after >= 0 stops at after */
+    int prefill_seg;                        /* nonzero while v41_forward_prefill feeds a prompt in segments */
     unsigned long long prefill_tail_rows;   /* prompt rows the layers after the cross-layer source did not run (v41_prefill_tail) */
     /* Whether THIS forward's rows may be rolled back, i.e. whether it is the
      * speculative verify batch. The per-layer undo buffers (ring_save,
@@ -2862,7 +2863,7 @@ static void indexer_run(Model *m, int layer, const float *x, const float *qr, in
              * inherits a published pointer from the previous turn, and honouring
              * it here would make the same position read different keys than it
              * read when prefilled cold. */
-            else if (n == 1 && m->published_index_k) ikey = m->published_index_k;
+            else if (n == 1 && !m->prefill_seg && m->published_index_k) ikey = m->published_index_k;
         }
         for (int h = 0; h < nh; h++)
             rope_apply(q + (size_t)h * ihd + ihd - c->rope_dim, rope, start_pos + t, c->rope_dim, 0);
@@ -5226,14 +5227,18 @@ static void v41_echo(const char *id, int pos, int token, const float *lo, int V,
     fputc('\n', stdout); fflush(stdout);
 }
 
+static void v41_forward_prefill(Model *m, const int *ids, int n, float *logits,
+                                const float *image_rows, int image_at, int image_h, int image_w,
+                                const uint8_t *image_mask);
+
 static void forward(Model *m, const int *ids, int n, float *logits) {
-    forward_full(m, ids, n, logits, 0, NULL, -1, 0, 0, NULL, 0);
+    v41_forward_prefill(m, ids, n, logits, NULL, -1, 0, 0, NULL);
 }
 
 static void forward_with_image(Model *m, const int *ids, int n, float *logits,
                                const float *image_rows, int image_at, int image_h, int image_w,
                                const uint8_t *image_mask) {
-    forward_full(m, ids, n, logits, 0, image_rows, image_at, image_h, image_w, image_mask, 0);
+    v41_forward_prefill(m, ids, n, logits, image_rows, image_at, image_h, image_w, image_mask);
 }
 
 /* Several positions past the prompt, with one row of logits each: what a speculative
@@ -5290,6 +5295,13 @@ static int v41_prefill_tail(const Cfg *c, int n, int spec_batch, int keep_rows, 
     return (int)tail;
 }
 
+static void v41_log_prefill_tail(int after, int tail) {
+    static int said;
+    if (!said++) fprintf(stderr, "[v41] prefill: the layers after layer %d run on a prompt's last %d rows "
+                                 "(%s; V41_PREFILL_TAIL=0 runs them all)\n", after, tail,
+                         getenv("V41_PREFILL_TAIL") && *getenv("V41_PREFILL_TAIL") ? "V41_PREFILL_TAIL" : "the same bits");
+}
+
 /* Past the source layer: the rows of the tail to the front of every per-row buffer the
  * later layers read (the streams and their mix, the DSpark input a target layer at or
  * before the source wrote, the candidate blocks, the index list the last index source
@@ -5322,20 +5334,26 @@ static void v41_take_tail(Model *m, float *h, float *pre_mix, int *n, int *start
     *n = tail; *start_pos += r0;
     if (*trace_row >= tail) *trace_row = tail - 1;
     m->prefill_tail_rows += (unsigned long long)r0;
-    static int said;
-    if (!said++) fprintf(stderr, "[v41] prefill: the layers after layer %d run on a prompt's last %d rows "
-                                 "(%s; V41_PREFILL_TAIL=0 runs them all)\n", m->ptail_after, tail,
-                         getenv("V41_PREFILL_TAIL") && *getenv("V41_PREFILL_TAIL") ? "V41_PREFILL_TAIL" : "the same bits");
+    v41_log_prefill_tail(m->ptail_after, tail);
 }
 
-static void forward_full(Model *m, const int *ids, int n, float *logits, int spec_batch,
-                         const float *image_rows, int image_at, int image_h, int image_w,
-                         const uint8_t *image_mask, int keep_rows) {
+#define V41_PROMPT_SEGMENT_DEFAULT 16384
+
+static void forward_full_step(Model *m, const int *ids, int n, float *logits, int spec_batch,
+                              const float *image_rows, int image_at, int image_h, int image_w,
+                              const uint8_t *image_mask, int keep_rows,
+                              int tail_decided, int forced_tail_after, int forced_tail_rows) {
     Cfg *c = &m->c;
     int dim = c->dim, hc = c->hc_mult;
     int start_pos = m->pos;
     const int n_all = n, start_all = start_pos;   /* the prompt's rows, whatever the tail does */
-    int tail_after = -1, tail = v41_prefill_tail(c, n, spec_batch, keep_rows, &tail_after);
+    int tail_after = -1, tail = 0;
+    if (tail_decided) {
+        tail_after = forced_tail_after;
+        tail = forced_tail_rows;
+    } else {
+        tail = v41_prefill_tail(c, n, spec_batch, keep_rows, &tail_after);
+    }
     g_ph_live = n == 1 && ph_on() > 0;
     g_php_live = n > 1 && ph_on() > 0;
     /* The index-key schedule for a batched step: which layer publishes at each of its
@@ -5455,7 +5473,8 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
     if (tail > 0 && tail < n && chained > tail_after)   /* the chain took the tail past the source: its rows from here on */
         v41_take_tail(m, h, pre_mix, &n, &start_pos, tail, targets, &trace_row);
     int stopped = 0;
-    for (int layer = chained; layer < c->n_layers; layer++) {
+    int layer_end = (tail_after >= 0 && tail == 0 && tail_after + 1 < c->n_layers) ? (tail_after + 1) : c->n_layers;
+    for (int layer = chained; layer < layer_end; layer++) {
         /* a served prompt's STOP or CANCEL (prompt_break.h, v41_serve_start): m->pos and the
          * kv_prefix record stay as they were, and the caller resets the state the layers
          * before this one wrote into (the window rings, the compressor, the index keys) */
@@ -5547,25 +5566,27 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         return;
     }
     /* the last block's FFN mix collapses the stream one final time */
-    for (int t = rows_out ? 0 : n - 1; t < n; t++) {
-        const float *mix = pre_mix + (size_t)t * hc;
-        for (int i = 0; i < dim; i++) {
-            float sum = 0.0f;
-            for (int copy = 0; copy < hc; copy++)
-                sum += mix[copy] * h[((size_t)t * hc + copy) * dim + i];
-            collapsed[i] = sum;
+    if (logits) {
+        for (int t = rows_out ? 0 : n - 1; t < n; t++) {
+            const float *mix = pre_mix + (size_t)t * hc;
+            for (int i = 0; i < dim; i++) {
+                float sum = 0.0f;
+                for (int copy = 0; copy < hc; copy++)
+                    sum += mix[copy] * h[((size_t)t * hc + copy) * dim + i];
+                collapsed[i] = sum;
+            }
+            if (t == n - 1) trace("final", -1, collapsed, dim);
+            rms_into(branch_in, collapsed, m->norm.w, dim, c->norm_eps);
+            PH_START;
+            mvb(logits + (size_t)(rows_out ? t : 0) * c->vocab, &m->head, branch_in);
+            PH_MARK(PH_HEAD);
         }
-        if (t == n - 1) trace("final", -1, collapsed, dim);
-        rms_into(branch_in, collapsed, m->norm.w, dim, c->norm_eps);
-        PH_START;
-        mvb(logits + (size_t)(rows_out ? t : 0) * c->vocab, &m->head, branch_in);
-        PH_MARK(PH_HEAD);
-    }
-    trace("logits", -1, logits + (size_t)(rows_out ? n - 1 : 0) * c->vocab, c->vocab);
-    {   /* DUMP=<path>: every logits row this forward computed, for the gates that compare bits */
-        static FILE *dump; static int dump_init;
-        if (!dump_init) { const char *d = getenv("DUMP"); dump_init = 1; if (d && *d) dump = fopen(d, "wb"); }
-        if (dump) { fwrite(logits, sizeof(float), (size_t)(rows_out ? n : 1) * c->vocab, dump); fflush(dump); }
+        trace("logits", -1, logits + (size_t)(rows_out ? n - 1 : 0) * c->vocab, c->vocab);
+        {   /* DUMP=<path>: every logits row this forward computed, for the gates that compare bits */
+            static FILE *dump; static int dump_init;
+            if (!dump_init) { const char *d = getenv("DUMP"); dump_init = 1; if (d && *d) dump = fopen(d, "wb"); }
+            if (dump) { fwrite(logits, sizeof(float), (size_t)(rows_out ? n : 1) * c->vocab, dump); fflush(dump); }
+        }
     }
 
     m->pos += n_all;
@@ -5580,10 +5601,58 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
     m->last_rows = n;
     m->last_from = start_all;
     m->forwards++;
-    ph_prompt_report(n_all);
+    if (logits) ph_prompt_report(n_all);
     g_php_live = 0;
     free(collapsed); free(comb); free(post); free(pre);
     free(residual); free(branch_out); free(branch_in); free(pre_mix); free(h);
+}
+
+static void forward_full(Model *m, const int *ids, int n, float *logits, int spec_batch,
+                         const float *image_rows, int image_at, int image_h, int image_w,
+                         const uint8_t *image_mask, int keep_rows) {
+    forward_full_step(m, ids, n, logits, spec_batch, image_rows, image_at, image_h, image_w, image_mask, keep_rows, 0, -1, 0);
+}
+
+static void v41_forward_prefill(Model *m, const int *ids, int n, float *logits,
+                                const float *image_rows, int image_at, int image_h, int image_w,
+                                const uint8_t *image_mask) {
+    const int seg = coli_prompt_segment_rows(V41_PROMPT_SEGMENT_DEFAULT);
+    if (n <= seg) {
+        forward_full(m, ids, n, logits, 0, image_rows, image_at, image_h, image_w, image_mask, 0);
+        return;
+    }
+    int tail_after = -1, tail = v41_prefill_tail(&m->c, n, 0, 0, &tail_after);
+    const int has_tail = (tail > 0 && tail < n);
+    const int tail_start = has_tail ? (n - tail) : n;
+    if (has_tail) {
+        m->prefill_tail_rows += (unsigned long long)(n - tail);
+        v41_log_prefill_tail(tail_after, tail);
+    }
+    const int start_all = m->pos;
+    const int img_span = (image_rows && image_at >= 0) ? (1 + (image_w + 1) * image_h + 1) : 0;
+    m->prefill_seg = 1;
+    for (int off = 0; off < n; ) {
+        if (coli_prompt_break()) break;
+        int cn = n - off < seg ? n - off : seg;
+        if (has_tail && off < tail_start && off + cn > tail_start)
+            cn = tail_start - off;
+        const int pre_tail = has_tail && (off + cn <= tail_start);
+        const int is_last = (off + cn == n);
+        const float *seg_img = (image_rows && image_at >= 0 && off + cn > image_at && off < image_at + img_span)
+                             ? image_rows : NULL;
+        const int seg_img_at = seg_img ? (image_at - off) : -1;
+        const uint8_t *seg_mask = image_mask ? (image_mask + off) : NULL;
+        forward_full_step(m, ids + off, cn, is_last ? logits : NULL, 0,
+                          seg_img, seg_img_at, image_h, image_w, seg_mask, 0,
+                          1, pre_tail ? tail_after : -1, 0);
+        if (coli_prompt_broken()) break;
+        if (m->spec.active && !is_last && off + cn > n - m->c.window && m->last_rows > 0)
+            spec_step(m, 0, m->last_start, m->last_rows, NULL, NULL);
+        off += cn;
+    }
+    m->prefill_seg = 0;
+    if (!coli_prompt_broken())
+        m->last_from = start_all;
 }
 
 static int argmax(const float *values, int n) {
