@@ -361,13 +361,24 @@ static void plan_table(void) {
     const size_t GiB = (size_t)1 << 30;
     const Q38CCPlan dflt = {2048, 8192, 1, 1, 32768, 1, (size_t)512 << 20};
 
-    /* the formula against the card: 4.10 GiB at the defaults and 32768 positions with 5 copies of a verify's state
-     * (Q38_SPEC_SNAPS; 62 MiB a copy more on a build with more rows a verify), 0.65 MiB a row (the model's own matrices
-     * are not in this model, a few MiB there) */
+    /* the formula against the card: 4.10 GiB at the defaults and 32768 positions on the RTX 3070, a build that kept
+     * the DeltaNet state twice and 5 copies of a verify's (3.76 here, without the model's own matrices). The state
+     * counts once now and the copies are what the drafter asks (q38cc_max_snaps): the MTP head's 3 drafts at the
+     * defaults, 3.56 GiB; all Q38_SPEC_SNAPS for a DFlash drafter, 67 MiB a copy (30 DeltaNet layers and a sixteenth) more.
+     * 0.65 MiB a row (the model's own matrices are not in this model, a few MiB there) */
     { Q38CCPlan a = dflt, b = dflt; b.rows = 1024;
-      const double snap = 30.0 * ((double)c->dn_vheads * c->dn_kdim * c->dn_vdim + (double)c->dn_conv_dim * (c->dn_convk - 1)) * 4 * 17 / 16 / GiB;
-      const double full = (double)q38cc_reserve_plan(m, &a) / GiB - (Q38_SPEC_SNAPS - 5) * snap, row = ((double)q38cc_reserve_plan(m, &a) - (double)q38cc_reserve_plan(m, &b)) / 1024 / 1048576;
-      tk(full > 3.70 && full < 3.82, "the defaults at 32768 positions ask 3.76 GiB with 5 copies (4.10 on the card, with the model's own matrices)");
+      char *df0 = getenv("COLI_DFLASH"), *dr0 = getenv("Q38_MTP_DRAFTS");
+      df0 = df0 ? strdup(df0) : NULL; dr0 = dr0 ? strdup(dr0) : NULL;
+      unsetenv("COLI_DFLASH"); unsetenv("Q38_MTP_DRAFTS");
+      const double snap = 30.0 * ((double)c->dn_vheads * c->dn_kdim * c->dn_vdim + (double)c->dn_conv_dim * (c->dn_convk - 1)) * 4 * 17 / 16 / GiB;   /* the reserve's sixteenth more */
+      const double full = (double)q38cc_reserve_plan(m, &a) / GiB, row = ((double)q38cc_reserve_plan(m, &a) - (double)q38cc_reserve_plan(m, &b)) / 1024 / 1048576;
+      tk(q38cc_max_snaps(m, 1) == 3 && full > 3.50 && full < 3.62, "the defaults at 32768 positions ask 3.56 GiB: the state once and the MTP head's 3 copies");
+      setenv("COLI_DFLASH", "dflash2", 1);
+      const double dfl = (double)q38cc_reserve_plan(m, &a) / GiB;
+      tk(fabs(dfl - full - (Q38_SPEC_SNAPS - 3) * snap) < 0.01, "a DFlash drafter asks every copy, 67 MiB each more than the head's 3");
+      unsetenv("COLI_DFLASH");
+      if (df0) { setenv("COLI_DFLASH", df0, 1); free(df0); }
+      if (dr0) { setenv("Q38_MTP_DRAFTS", dr0, 1); free(dr0); }
       tk(row > 0.60 && row < 0.70, "a prompt row is 0.65 MiB of the reserve");
       Q38CCPlan h = dflt; h.head = h.head_card = 0;
       tk(q38cc_reserve_plan(m, &h) < q38cc_reserve_plan(m, &a), "the head off the card asks for less");
