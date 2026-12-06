@@ -1069,13 +1069,15 @@ static int q38cc_push_state(Q38CChain *ch, Model *m, int pos_base) {
 /* ---- pieces ---------------------------------------------------------------------- */
 static CcBuf *q38cc_hb(const Q38CChain *ch) { return ch->hyp ? ch->hyp : ch->hyper; }
 static int q38cc_ho(const Q38CChain *ch, int W) { return ch->hyp ? ch->hoff * W : 0; }
-static int q38cc_gr_read(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj) {
-    Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, C = c->hc_count, R = c->hc_rank;
-    CcNorm np = {n * C, H, C, q38cc_ho(ch, W), W, H, 0, W, H, (int)norm_off, C, CC_NORM_ADD1, c->eps, 1.f};
+static CcNorm q38cc_gr_norm_p(const Q38CChain *ch, const Model *m, size_t norm_off, int n) {
+    const Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, C = c->hc_count;
+    return (CcNorm){n * C, H, C, q38cc_ho(ch, W), W, H, 0, W, H, (int)norm_off, C, CC_NORM_ADD1, c->eps, 1.f};
+}
+static int q38cc_gr_read_body(Q38CChain *ch, Model *m, GatedResidual *g, int n, CcBuf *inj) {
+    Cfg *c = &m->c; int H = c->hidden, C = c->hc_count, R = c->hc_rank;
     CcEw lo = {CC_EW_HC_LOW, n * R, R, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
     CcEw mx = {CC_EW_HC_MIX, n * H, H, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
-    int ok = cc_norm(q38cc_hb(ch), ch->prm, ch->hn, &np) &&
-             cc_matmul(q38cc_t(ch, &g->down), ch->hn, 0, ch->low, 0, n) && cc_ew(ch->low, ch->low, NULL, NULL, NULL, &lo);
+    int ok = cc_matmul(q38cc_t(ch, &g->down), ch->hn, 0, ch->low, 0, n) && cc_ew(ch->low, ch->low, NULL, NULL, NULL, &lo);
     /* the up projection and the mix in one pass where the backend takes them (cc_matmul_hcmix: the same
      * bits, the product's n rows of W never written), else the two ops */
     const int fused = ok ? cc_matmul_hcmix(q38cc_t(ch, &g->up), ch->low, 0, ch->hn, ch->mixed, n, H, C, (float)C) : 0;
@@ -1087,10 +1089,22 @@ static int q38cc_gr_read(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_
     }
     return ok;
 }
+static int q38cc_gr_read(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj) {
+    CcNorm np = q38cc_gr_norm_p(ch, m, norm_off, n);
+    return cc_norm(q38cc_hb(ch), ch->prm, ch->hn, &np) && q38cc_gr_read_body(ch, m, g, n, inj);
+}
 static int q38cc_gr_apply(Q38CChain *ch, Model *m, CcBuf *inj, int n) {
     Cfg *c = &m->c;
     CcEw ap = {CC_EW_HC_APPLY, n * c->hc_width, c->hidden, c->hc_count, 0, 1, q38cc_ho(ch, c->hc_width), 0, 0, 0, 0, 1.f};
     return cc_ew(q38cc_hb(ch), inj, ch->blk, NULL, NULL, &ap);
+}
+static int q38cc_gr_apply_norm(Q38CChain *ch, Model *m, CcBuf *inj, size_t norm_off, int n) {
+    Cfg *c = &m->c;
+    CcEw ap = {CC_EW_HC_APPLY, n * c->hc_width, c->hidden, c->hc_count, 0, 1, q38cc_ho(ch, c->hc_width), 0, 0, 0, 0, 1.f};
+    CcNorm np = q38cc_gr_norm_p(ch, m, norm_off, n);
+    if (cc_ew_norm(q38cc_hb(ch), inj, ch->blk, NULL, NULL, &ap, ch->prm, ch->hn, &np)) return 1;
+    if (cc_lost()) return 0;
+    return q38cc_gr_apply(ch, m, inj, n) && cc_norm(q38cc_hb(ch), ch->prm, ch->hn, &np);
 }
 static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int pb) {
     Cfg *c = &m->c;
@@ -1327,6 +1341,15 @@ static int q38cc_moe_apply(Q38CChain *ch, Model *m, int n, CcBuf *routed) {
     if (cc_lost()) return 0;
     CcEw c1 = {CC_EW_COMBINE, n * c->hidden, c->hidden, 1, 1 | 2 | 4 | 8, 1, 0, 0, 0, 0, 0, 1.f};
     return cc_ew(ch->blk, NULL, routed, ch->ds, ch->sgd, &c1) && q38cc_gr_apply(ch, m, ch->inj_m, n);
+}
+static int q38cc_moe_apply_norm(Q38CChain *ch, Model *m, int n, CcBuf *routed, size_t norm_off) {
+    Cfg *c = &m->c;
+    CcEw cb = {CC_EW_COMBINE_HC_APPLY, n * c->hc_width, c->hidden, c->hc_count, 1 | 2 | 4 | 8, 1,
+               q38cc_ho(ch, c->hc_width), 0, 0, 0, 0, 1.f};
+    CcNorm np = q38cc_gr_norm_p(ch, m, norm_off, n);
+    if (cc_ew_norm(q38cc_hb(ch), ch->inj_m, routed, ch->ds, ch->sgd, &cb, ch->prm, ch->hn, &np)) return 1;
+    if (cc_lost()) return 0;
+    return q38cc_moe_apply(ch, m, n, routed) && cc_norm(q38cc_hb(ch), ch->prm, ch->hn, &np);
 }
 /* Layer i's new K/V and index-key rows (an attention layer's) into the host's caches once
  * their frame is done */
@@ -4214,13 +4237,19 @@ static int q38cc_lane_ready(Q38CChain *ch, Model *m, int n) {
 /* lane k's layer i up to its routes and shared expert (*v: its host word, 0 none); pending: the layer before left its sum in dm_y */
 static int q38cc_lane_a(Q38CChain *ch, Model *m, int i, int n, int c0, int pb, int pending, unsigned *v, int r0) {
     Cfg *c = &m->c; Layer *l = &m->L[i];
-    int ok = !pending || q38cc_moe_apply(ch, m, n, ch->dm_y);
-    if (ok && pending) q38cc_df_tap(m, ch, i - 1, n, r0);   /* DFlash2's drafter: layer i - 1's rows of this lane */
-    if (ok && i == c->ple_layer) ok = q38cc_ple(ch, m, n, c0, 0);
-    ok = ok && q38cc_gr_read(ch, m, &l->attn_gr, ch->o_an[i], n, ch->inj_a);
+    int ok = 1;
+    if (pending && i != c->ple_layer) {
+        ok = q38cc_moe_apply_norm(ch, m, n, ch->dm_y, ch->o_an[i]);
+        if (ok) q38cc_df_tap(m, ch, i - 1, n, r0);   /* DFlash2's drafter: layer i - 1's rows of this lane */
+        ok = ok && q38cc_gr_read_body(ch, m, &l->attn_gr, n, ch->inj_a);
+    } else {
+        if (pending) ok = q38cc_moe_apply(ch, m, n, ch->dm_y);
+        if (ok && pending) q38cc_df_tap(m, ch, i - 1, n, r0);
+        if (ok && i == c->ple_layer) ok = q38cc_ple(ch, m, n, c0, 0);
+        ok = ok && q38cc_gr_read(ch, m, &l->attn_gr, ch->o_an[i], n, ch->inj_a);
+    }
     ok = ok && (c->is_attn[i] ? q38cc_attention(ch, m, l, i, n, pb) : q38cc_deltanet(ch, m, l, i, n, c0, 0));
-    ok = ok && q38cc_gr_apply(ch, m, ch->inj_a, n);
-    ok = ok && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m);
+    ok = ok && q38cc_gr_apply_norm(ch, m, ch->inj_a, ch->o_mn[i], n) && q38cc_gr_read_body(ch, m, &l->mlp_gr, n, ch->inj_m);
     ch->dm_ran[i] = 1;
     return ok && q38cc_dm_route(ch, m, l, i, n, v, NULL, 0, NULL);
 }
@@ -4342,12 +4371,18 @@ static int q38cc_chunk_lanes(Q38CChain *ch, Model *m, const int *ids, int c0, in
     for (int k = 0; k < 2 && ok; k++) {   /* each lane's last sum, its streams, mixed rows and logits */
         q38cc_lane_use(ch, k);
         const int r0 = cl[k] - c0, n1 = nl[k];
-        ok = q38cc_moe_apply(ch, m, n1, ch->dm_y);
-        if (ok) q38cc_df_tap(m, ch, L - 1, n1, r0);
-        if (ok && want_streams) ok = cc_copy(ch->hypd, (size_t)r0 * W, ch->hyper, 0, (size_t)n1 * W);
         int lo0 = S - nlogits > cl[k] ? S - nlogits - cl[k] : 0, lo_n = n1 - lo0;
         int need_final = mixed_h || (lo0 < n1 && cl[k] + n1 > S - nlogits);
-        if (ok && need_final) ok = q38cc_gr_read(ch, m, &m->final_gr, ch->o_fn, n1, NULL);
+        if (need_final) {
+            ok = q38cc_moe_apply_norm(ch, m, n1, ch->dm_y, ch->o_fn);
+            if (ok) q38cc_df_tap(m, ch, L - 1, n1, r0);
+            if (ok && want_streams) ok = cc_copy(ch->hypd, (size_t)r0 * W, ch->hyper, 0, (size_t)n1 * W);
+            if (ok) ok = q38cc_gr_read_body(ch, m, &m->final_gr, n1, NULL);
+        } else {
+            ok = q38cc_moe_apply(ch, m, n1, ch->dm_y);
+            if (ok) q38cc_df_tap(m, ch, L - 1, n1, r0);
+            if (ok && want_streams) ok = cc_copy(ch->hypd, (size_t)r0 * W, ch->hyper, 0, (size_t)n1 * W);
+        }
         if (ok && mixed_h) ok = cc_copy(ch->find, (size_t)r0 * H, ch->mixed, 0, (size_t)n1 * H);
         if (ok && need_final && lo_n > 0 && cl[k] + n1 > S - nlogits) {
             int dst = cl[k] + lo0 - (S - nlogits);
@@ -5048,14 +5083,19 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         CcBuf *routed = ch->routed;              /* where the layer before left its routed sum */
         for (int i = 0; i < L && ok; i++) {
             Layer *l = &m->L[i];
-            if (pending) ok = q38cc_moe_apply(ch, m, n, routed);
-            if (ok && pending) q38cc_df_tap(m, ch, i - 1, n, 0);   /* DFlash2's drafter: layer i - 1's rows */
-            if (ok && i == c->ple_layer) ok = mx ? q38cc_ple_mx(ch, m, n, c0) : q38cc_ple(ch, m, n, c0, ns);
-            ok = ok && q38cc_gr_read(ch, m, &l->attn_gr, ch->o_an[i], n, ch->inj_a);
+            if (pending && i != c->ple_layer) {
+                ok = q38cc_moe_apply_norm(ch, m, n, routed, ch->o_an[i]);
+                if (ok) q38cc_df_tap(m, ch, i - 1, n, 0);   /* DFlash2's drafter: layer i - 1's rows */
+                ok = ok && q38cc_gr_read_body(ch, m, &l->attn_gr, n, ch->inj_a);
+            } else {
+                if (pending) ok = q38cc_moe_apply(ch, m, n, routed);
+                if (ok && pending) q38cc_df_tap(m, ch, i - 1, n, 0);   /* DFlash2's drafter: layer i - 1's rows */
+                if (ok && i == c->ple_layer) ok = mx ? q38cc_ple_mx(ch, m, n, c0) : q38cc_ple(ch, m, n, c0, ns);
+                ok = ok && q38cc_gr_read(ch, m, &l->attn_gr, ch->o_an[i], n, ch->inj_a);
+            }
             ok = ok && (c->is_attn[i] ? (mx ? q38cc_attention_mx(ch, m, l, i, n, c0) : q38cc_attention(ch, m, l, i, n, pb))
                                       : (mx ? q38cc_deltanet_mx(ch, m, l, i, n, c0) : q38cc_deltanet(ch, m, l, i, n, c0, ns)));
-            ok = ok && q38cc_gr_apply(ch, m, ch->inj_a, n);
-            ok = ok && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m);
+            ok = ok && q38cc_gr_apply_norm(ch, m, ch->inj_a, ch->o_mn[i], n) && q38cc_gr_read_body(ch, m, &l->mlp_gr, n, ch->inj_m);
             if (ok && dm && (n <= Q38CC_DM_ROWS || !ch->dm_part[i] || q38cc_prompt_hybrid())) {   /* routed in the frame; a hybrid layer's host share once the next is recorded */
                 unsigned v = 0;
                 ch->dm_ran[i] = 1;
@@ -5097,12 +5137,18 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
             ok = ok && q38cc_frame_begin(ch);
             routed = ch->routed; pending = 1;
         }
-        if (ok) ok = q38cc_moe_apply(ch, m, n, routed);
-        if (ok) { q38cc_df_tap(m, ch, L - 1, n, 0); q38cc_df_ctx(m, n, pb); }
-        if (ok && want_streams) ok = cc_copy(ch->hypd, 0, ch->hyper, 0, (size_t)n * W);
         int lo0 = S - nlogits > c0 ? S - nlogits - c0 : 0, lo_n = n - lo0;   /* this chunk's logit rows */
         int need_final = mixed_h || (lo0 < n && c0 + n > S - nlogits);
-        if (ok && need_final) ok = q38cc_gr_read(ch, m, &m->final_gr, ch->o_fn, n, NULL);
+        if (ok && need_final) {
+            ok = q38cc_moe_apply_norm(ch, m, n, routed, ch->o_fn);
+            if (ok) { q38cc_df_tap(m, ch, L - 1, n, 0); q38cc_df_ctx(m, n, pb); }
+            if (ok && want_streams) ok = cc_copy(ch->hypd, 0, ch->hyper, 0, (size_t)n * W);
+            if (ok) ok = q38cc_gr_read_body(ch, m, &m->final_gr, n, NULL);
+        } else {
+            if (ok) ok = q38cc_moe_apply(ch, m, n, routed);
+            if (ok) { q38cc_df_tap(m, ch, L - 1, n, 0); q38cc_df_ctx(m, n, pb); }
+            if (ok && want_streams) ok = cc_copy(ch->hypd, 0, ch->hyper, 0, (size_t)n * W);
+        }
         if (ok && mixed_h) ok = cc_copy(ch->find, 0, ch->mixed, 0, (size_t)n * H);
         if (ok && need_final && lo_n > 0 && c0 + n > S - nlogits) {
             int dst = c0 + lo0 - (S - nlogits);
@@ -5257,15 +5303,16 @@ static int q38cc_mtp_rows(Model *m, const float *streams, const int *next, int S
                  cc_norm(ch->hyper, ch->prm, ch->hn, &hn) && cc_matmul(q38cc_t(ch, &m->mtp_fc_hid), ch->hn, 0, ch->hyper, 0, n * C) &&
                  cc_ew(ch->hyper, ch->ones, ch->blk, NULL, NULL, &add);
         ok = ok && q38cc_gr_read(ch, m, &l->attn_gr, ch->o_an[L], n, ch->inj_a) && q38cc_attention(ch, m, l, L, n, pb) &&
-             q38cc_gr_apply(ch, m, ch->inj_a, n) && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[L], n, ch->inj_m);
+             q38cc_gr_apply_norm(ch, m, ch->inj_a, ch->o_mn[L], n) && q38cc_gr_read_body(ch, m, &l->mlp_gr, n, ch->inj_m);
         const int card = card_ok;   /* the head's experts on the card */
         const int hyb = !card && ch->hd_base && ch->srv && ch->dm_dfl && n <= Q38CC_DM_ROWS;   /* on the pool's server */
+        CcBuf *mtp_routed = ch->routed;
         if (card) {   /* routed, computed and summed on the card, in Q2_0 (q38cc_head_card) */
             CcRoute rp = {n, E, c->topk, 0, 0, E, 0, 0, 0, c->topk, 0, c->topk, 1, 1, c->norm_topk ? 1 : 0, 1.f, 1.f, 0.f};
             CcMoe mp = {n, c->topk, H, c->inter, 100 + GQ_Q2_0, 0, 0, 3, 0, 0, H, 0, c->topk, 0, c->topk, 0, H, -1, E, 0, 100 + GQ_Q2_0, 0, 0, 0, 0.f, 0.f};
             ok = ok && cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n) && cc_route(ch->lg, NULL, ch->hd_ids, ch->hd_w, &rp) &&
-                 q38cc_shared(ch, m, l, L, n) && cc_moe(ch->hd_tab, ch->mixed, ch->hd_ids, ch->hd_w, ch->dm_hid, ch->dm_y, NULL, &mp) &&
-                 q38cc_moe_apply(ch, m, n, ch->dm_y);
+                 q38cc_shared(ch, m, l, L, n) && cc_moe(ch->hd_tab, ch->mixed, ch->hd_ids, ch->hd_w, ch->dm_hid, ch->dm_y, NULL, &mp);
+            mtp_routed = ch->dm_y;
             ch->hd_card_rows += (unsigned long long)n;
         } else if (hyb) {   /* routed on the device, the server computes them while the card runs the shared expert, one frame */
             CcRoute rp = {n, E, c->topk, 0, 0, E, 0, 0, 0, c->topk, 0, c->topk, 1, 1, c->norm_topk ? 1 : 0, 1.f, 1.f, 0.f};
@@ -5279,7 +5326,8 @@ static int q38cc_mtp_rows(Model *m, const float *streams, const int *next, int S
                  cc_copy(ch->hd_idsd, 0, ch->hd_ids, 0, nk) && cc_copy(ch->hd_wd, 0, ch->hd_w, 0, nk) &&
                  cc_copy(ch->mixd, 0, ch->mixed, 0, (size_t)n * H) && cc_signal(ch->dm_dfl, 0, v);
             if (ok) q38cc_srv_post(sv, L, n, v, ch->hd_tg, ch->hd_td, (const int *)cc_ptr(ch->hd_idsd), (const float *)cc_ptr(ch->hd_wd), ch->hd_res, 0);
-            ok = ok && q38cc_shared(ch, m, l, L, n) && cc_wait_host(ch->dm_hfl, 0, v) && q38cc_moe_apply(ch, m, n, ch->dm_hy);
+            ok = ok && q38cc_shared(ch, m, l, L, n) && cc_wait_host(ch->dm_hfl, 0, v);
+            mtp_routed = ch->dm_hy;
             ch->hd_rows += (unsigned long long)n;
         } else {
             /* the routed experts the host's step: the frame ends at the router (A1), the shared expert
@@ -5293,15 +5341,20 @@ static int q38cc_mtp_rows(Model *m, const float *streams, const int *next, int S
             q38_moe_ex(m, l, L, (const float *)cc_ptr(ch->mixd), n, ch->host_routed, (const float *)cc_ptr(ch->lgd), 1);
             memcpy(cc_ptr(ch->routed), ch->host_routed, (size_t)n * H * sizeof(float));
             ch->host_ms += (now_s() - t1) * 1e3;
-            ok = ok && q38cc_frame_begin(ch) && q38cc_moe_apply(ch, m, n, ch->routed);
+            ok = ok && q38cc_frame_begin(ch);
         }
-        if (ok && last && hidden) ok = cc_copy(ch->hypd, 0, ch->hyper, (size_t)(n - 1) * W, (size_t)W);
-        if (ok && last && logit)
-            ok = q38cc_gr_read(ch, m, &m->mtp_mixer, ch->o_mtp_mix, n, NULL) &&
+        if (ok && last && logit) {
+            ok = q38cc_moe_apply_norm(ch, m, n, mtp_routed, ch->o_mtp_mix);
+            if (ok && hidden) ok = cc_copy(ch->hypd, 0, ch->hyper, (size_t)(n - 1) * W, (size_t)W);
+            ok = ok && q38cc_gr_read_body(ch, m, &m->mtp_mixer, n, NULL) &&
                  (voc ? (n == 1 ? cc_matmul_rows(lmt, ch->dv_ids, ch->mixed, ch->dv_y, vn)
                                 : (cc_copy(ch->dv_x, 0, ch->mixed, (size_t)(n - 1) * H, (size_t)H) && cc_matmul_rows(lmt, ch->dv_ids, ch->dv_x, ch->dv_y, vn))) &&
                         cc_pick(ch->dv_y, ch->dv_pick, vn)
                       : cc_matmul(q38cc_t(ch, &m->lm_head), ch->mixed, (size_t)(n - 1) * H, ch->outd, 0, 1));
+        } else {
+            if (ok) ok = q38cc_moe_apply(ch, m, n, mtp_routed);
+            if (ok && last && hidden) ok = cc_copy(ch->hypd, 0, ch->hyper, (size_t)(n - 1) * W, (size_t)W);
+        }
         ok = ok && cc_submit(1);
         if (sv) { ok = q38cc_srv_close(sv, ok, ch->dm_seq) && ok; q38cc_srv_books(ch); sv = NULL; }
         if (!ok || (hyb && cc_host_wait_gave_up(ch->dm_hfl, "qwen38"))) goto lost;
