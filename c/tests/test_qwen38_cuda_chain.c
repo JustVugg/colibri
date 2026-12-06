@@ -327,6 +327,63 @@ static int t_forward_features(int mode, float *features) {
     q38_model_free(&m); qt_shutdown();
     return ok;
 }
+/* A picture's 3D rope positions (m->mpos) through the chain: the angles it writes for its rows
+ * (q38_rope_at) are the ones the CPU turns by (q38_rope3), so a forward over rows whose three axes
+ * differ is as near the CPU's as the chain's forward of the same rows without them is to the
+ * CPU's. mode & 1 the chain on the fake card (else the CPU), mode & 2 the rows' own positions
+ * alone (the picture's positions must change the logits well past that, or the comparison proves
+ * nothing: a chain that turned the rows by their own positions would be as far). Four text rows, a 2 x 4 grid at (4, 4 + row, 4 + col), the text after
+ * it from 8, as q38_vision_attach lays a picture out; the fixture's 4 rotary dimensions turn by the
+ * temporal and the height axes (q38_rope_axis gives the CPU's and the chains' axes alike). */
+static int t_mrope_forward(int mode, float *out, int *frames) {   /* the vocabulary's size, 0 failed */
+    enum { N=18 };
+    int ids[N];
+    Model m;
+    model_init(&m, "./qwen38_tiny_fp8", 4, 8);
+    m.max_t=64;
+    ensure_kv(&m);
+    q38_tier_start(&m,4);
+    q38_trunk_cpu_int8(&m);
+    if ((mode&1) && !q38cc_setup(&m,1)) { q38_model_free(&m); qt_shutdown(); return 0; }
+    g_cuda_chain=mode&1;
+    for (int r=0;r<N;r++) ids[r]=1+r;
+    if (!(mode&2)) {
+        m.mpos=(int *)malloc(N*3*sizeof(int)); m.mpos_len=N;
+        for (int r=0;r<N;r++) {
+            int *p=m.mpos+r*3;
+            if (r<4) p[0]=p[1]=p[2]=r;
+            else if (r<12) { p[0]=4; p[1]=4+(r-4)/4; p[2]=4+(r-4)%4; }
+            else p[0]=p[1]=p[2]=8+(r-12);
+        }
+        m.rope_delta=8+(N-1-12)+1-N;
+    }
+    const int f0=fake_chain_frames;
+    float *lg=q38_forward(&m,ids,N,0,1,NULL);
+    *frames=fake_chain_frames-f0;
+    int ok=lg!=NULL&&m.c.vocab<=4096, V=m.c.vocab;
+    for (int v=0;ok&&v<V;v++) { out[v]=lg[v]; if (!isfinite(lg[v])) ok=0; }
+    free(lg);
+    q38_vision_detach(&m);
+    q38_model_free(&m); qt_shutdown();
+    g_cuda_chain=0;
+    return ok ? V : 0;
+}
+static void t_mrope(void) {
+    printf(" a picture's 3D positions on the chain\n");
+    static float cpu[4096], chn[4096], flat[4096], chf[4096];
+    int fr0=0, fr1=0, fr2=0, fr3=0;
+    const int V=t_mrope_forward(0,cpu,&fr0), ok=V>0 && t_mrope_forward(1,chn,&fr1)==V && t_mrope_forward(2,flat,&fr2)==V &&
+                                               t_mrope_forward(3,chf,&fr3)==V;
+    double dc=0, df=0, dp=0;
+    for (int v=0;ok&&v<V;v++) {
+        dc=fmax(dc,fabs((double)chn[v]-cpu[v])); df=fmax(df,fabs((double)chf[v]-flat[v])); dp=fmax(dp,fabs((double)flat[v]-cpu[v]));
+    }
+    printf("  logits against the CPU's: the chain %.3g with the picture's positions, %.3g without; the positions move them %.3g\n",dc,df,dp);
+    tk(ok && fr1>0 && fr3>0 && fr0==0 && fr2==0, "the forwards with and without a picture's positions ran on the chain's frames");
+    /* 0.00095 against 0.00048 on the fixture; a site left on the rows' own positions gives 0.014 (the rows) or 0.018 (the indexer's blocks) */
+    tk(ok && dc<=4*df+1e-6, "with a picture's positions the chain is as near the CPU as without them");
+    tk(ok && dp>5*dc, "the picture's positions move the logits well past the chain's distance from the CPU");
+}
 static void t_forward_captures(void) {
     ColiCudaChainOps saved=fake_chain_table;
     fake_chain_table.size=sizeof fake_chain_table;
@@ -485,6 +542,7 @@ int main(void) {
     printf(" the chain on the fake card\n");
     setenv("COLI_CUDA_CHAIN", "1", 1);
     t_forward_captures();
+    t_mrope();
     fake_chain_frames = 0; fake_chain_fail_at = 0;
     int rc = qwen38_main_unused(4, argv);
     tk(rc == 0, "engine with every layer on the chain stays within the oracle's limits");

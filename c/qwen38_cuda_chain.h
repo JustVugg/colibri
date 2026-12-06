@@ -1219,7 +1219,8 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
     if (ok && nb > b0) {
         float *pc = (float *)cc_ptr(ch->pcs);
         if (half) for (int b = b0; b < nb; b++) for (int j = 0; j < half; j++) {
-            float ang = (float)(b * R) / powf(i < c->layers ? c->theta : c->mtp_theta, (float)(2 * j) / c->rotary_dim);   /* the head's own base */
+            /* the head's own base; a picture's 3D position for a layer's block (q38_rope_at, the head drafts none for it) */
+            float ang = (i < c->layers ? q38_rope_at(m, b * R, j) : (float)(b * R)) / powf(i < c->layers ? c->theta : c->mtp_theta, (float)(2 * j) / c->rotary_dim);
             pc[((b - b0) * half + j) * 2] = cosf(ang); pc[((b - b0) * half + j) * 2 + 1] = sinf(ang);
         }
         CcQsa pp = {0, ID, R, b0, half, 0, 0, 0, 0, 0, 0, 0, 0, c->eps, 0, (int)ch->o_ikn[i], 0, nb - b0};
@@ -4131,7 +4132,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
     if (half) {
         const float *den = q38cc_rope_den(c, half);
         for (int r = 0; r < S; r++) for (int j = 0; j < half; j++) {
-            float ang = (float)(pos_base + r) / (j < 256 ? den[j] : powf(c->theta, (float)(2 * j) / c->rotary_dim));
+            float ang = q38_rope_at(m, pos_base + r, j) / (j < 256 ? den[j] : powf(c->theta, (float)(2 * j) / c->rotary_dim));
             cs_all[((size_t)r * half + j) * 2] = cosf(ang); cs_all[((size_t)r * half + j) * 2 + 1] = sinf(ang);
         }
     }
@@ -4412,7 +4413,7 @@ static int q38cc_chunk_lanes(Q38CChain *ch, Model *m, const int *ids, int c0, in
             const float *den = q38cc_rope_den(c, half);
             float *cs = (float *)cc_ptr(ch->cs);
             for (int s = 0; s < nl[k]; s++) for (int j = 0; j < half; j++) {
-                float ang = (float)(pl[k] + s) / (j < 256 ? den[j] : powf(c->theta, (float)(2 * j) / c->rotary_dim));
+                float ang = q38_rope_at(m, pl[k] + s, j) / (j < 256 ? den[j] : powf(c->theta, (float)(2 * j) / c->rotary_dim));
                 cs[(s * half + j) * 2] = cosf(ang); cs[(s * half + j) * 2 + 1] = sinf(ang);
             }
         }
@@ -5095,7 +5096,8 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
             const float *den = q38cc_rope_den(c, half);
             float *cs = (float *)cc_ptr(ch->cs);
             for (int s = 0; s < n; s++) for (int j = 0; j < half; j++) {
-                float ang = (float)(mx ? mx[c0 + s].pos : pb + s) / (j < 256 ? den[j] : powf(c->theta, (float)(2 * j) / c->rotary_dim));
+                /* a picture's rows by their 3D positions (q38_rope_at); a multiplexed step's rows never hold one */
+                float ang = (mx ? (float)mx[c0 + s].pos : q38_rope_at(m, pb + s, j)) / (j < 256 ? den[j] : powf(c->theta, (float)(2 * j) / c->rotary_dim));
                 cs[(s * half + j) * 2] = cosf(ang); cs[(s * half + j) * 2 + 1] = sinf(ang);
             }
         }

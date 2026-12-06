@@ -1168,9 +1168,9 @@ static int q38_df_on(void) { return 0; }
 static Q38Spec q38_spec_begin(Model *m, const int *prompt, int np) {
     Q38Spec sp; memset(&sp, 0, sizeof sp);
     sp.on = m->mtp || q38_df_on();
-    /* a request with a picture (3D rope positions, m->mpos) runs on the CPU (q38_forward); the
-     * MTP head and DFlash2's drafter may draft on the CUDA card, which turns 1D positions:
-     * no head drafts for it. Prompt lookup's drafts are the CPU's and stay. */
+    /* a request with a picture (3D rope positions, m->mpos): the chains turn its rows by them
+     * (q38_rope_at), but the MTP head and DFlash2's drafter turn 1D positions: no head drafts
+     * for it. Prompt lookup's drafts are the CPU's and stay. */
     if (m->mpos) sp.on = 0;
     const int dmax = q38_df_on() ? Q38_SPEC_ROWS - 1 : 3;   /* DFlash2's drafter: its block, as the verify takes it */
     sp.force = q38_spec_force_mode("Q38_MTP_FORCE", getenv("Q38_MTP_FORCE"), dmax, 0, &sp.force_row);

@@ -936,8 +936,13 @@ static void q38_rope(float *x, int dim, int rotary_dim, int pos, float theta) {
     (void)dim;
 }
 
-/* q38_rope with a position per axis: interleaved M-RoPE (Cfg.mrope_section, as
- * transformers' recomposition_frequencies lays it out). The same base, angle and
+/* The axis frequency i turns by under interleaved M-RoPE (Cfg.mrope_section, as
+ * transformers' recomposition_frequencies lays it out): 0 temporal, 1 height, 2 width.
+ * q38_rope3 and the chains' angles (q38_rope_at) ask it the same way. */
+static inline int q38_rope_axis(const int sec[3], int i) {
+    return (i%3==1&&i<3*sec[1])?1:(i%3==2&&i<3*sec[2])?2:0;
+}
+/* q38_rope with a position per axis: interleaved M-RoPE. The same base, angle and
  * rotation as q38_rope, so with the three positions equal it gives its bits. */
 static void q38_rope3(float *x, int rotary_dim, const int pos3[3], const int sec[3], float theta) {
     int half=rotary_dim/2;
@@ -947,7 +952,7 @@ static void q38_rope3(float *x, int rotary_dim, const int pos3[3], const int sec
         base_theta=theta;base_rd=rotary_dim;
     }
     for(int i=0;i<half;i++) {
-        int axis=(i%3==1&&i<3*sec[1])?1:(i%3==2&&i<3*sec[2])?2:0;
+        int axis=q38_rope_axis(sec,i);
         float ang=(float)pos3[axis]/(half<=256?base[i]:powf(theta,(float)(2*i)/rotary_dim));
         float co=cosf(ang), si=sinf(ang), a=x[i], b=x[i+half];
         x[i]=a*co-b*si; x[i+half]=b*co+a*si;
@@ -959,6 +964,15 @@ static inline void q38_mrope_at(const Model *m, int p, int pos3[3]) {
     if(p>=0&&p<m->mpos_len){
         pos3[0]=m->mpos[(size_t)p*3]; pos3[1]=m->mpos[(size_t)p*3+1]; pos3[2]=m->mpos[(size_t)p*3+2];
     } else pos3[0]=pos3[1]=pos3[2]=p+m->rope_delta;
+}
+/* The position a chain turns frequency j of the row at absolute position p by, as the
+ * chains write their angles on the host (cos and sin of position / base): p, or the
+ * axis q38_rope3 takes for j while a picture's 3D positions are attached. The same
+ * float the CPU divides (q38_rope_pos), so the chains' angles are its bits. */
+static inline float q38_rope_at(const Model *m, int p, int j) {
+    if(!m->mpos) return (float)p;
+    int pos3[3]; q38_mrope_at(m,p,pos3);
+    return (float)pos3[q38_rope_axis(m->c.mrope_section,j)];
 }
 /* The attention's rotation at absolute position p: 1D (q38_rope, untouched) unless a
  * picture's 3D positions are attached. A multiplexed step's rows (m->mux_rows) never
@@ -1968,6 +1982,19 @@ static int q38_mmproj_cfg(Cfg *c,int image_pad) {
  * posizione->riga. `ids`/`n` sono i token del prompt: le righe vengono
  * assegnate ai token immagine nell'ordine in cui compaiono. */
 static void q38_vision_detach(Model *m);
+#ifdef COLI_CUDA
+/* The tower's matrices and its blocks' attention on the CUDA card (q38v_device_linear, the
+ * tier's qt_vision_matmul as qwen36's q36_vis_device): each matrix uploaded for its call and
+ * freed after it, so a picture takes the room of one matrix at a time (Qwen4's largest, the
+ * merger's, 85 MB), never the tier's; 0 where the card refuses, and the CPU computes it.
+ * COLI_CUDA_VISION=0 keeps the tower on the CPU. */
+static int q38_vis_device(float *out,const float *in,const Q38Linear *l,int rows){
+    return qt_vision_matmul(out,in,l->w,rows,l->in,l->out);
+}
+static int q38_vis_device_attention(float *att,const float *qkv,int n,int heads,int D,float scale){
+    return qt_vision_attention(att,qkv,n,heads,D,scale);
+}
+#endif
 static int q38_vision_attach(Model *m,const float *patches,int grid_h,int grid_w,
                              const int *ids,int n) {
     Cfg *c=&m->c;
@@ -1997,7 +2024,19 @@ static int q38_vision_attach(Model *m,const float *patches,int grid_h,int grid_w
     m->vis_map=(int*)malloc((size_t)n*sizeof(int));
     m->mpos=(int*)malloc((size_t)n*3*sizeof(int));
     if(!m->vis_rows||!m->vis_map||!m->mpos){q38_vision_detach(m);return -1;}
+    const char *where="the CPU";
+#ifdef COLI_CUDA
+    {
+        const char *e=getenv("COLI_CUDA_VISION");
+        q38v_device_linear=qt_ready()&&!(e&&*e=='0')?q38_vis_device:NULL;
+        q38v_device_attention=q38v_device_linear?q38_vis_device_attention:NULL;
+        if(q38v_device_linear) where="the CUDA card";
+    }
+#endif
+    double tv=now_s();
     if(q38_vision_forward(&m->vis,patches,grid_h,grid_w,m->vis_rows)!=tokens){q38_vision_detach(m);return -1;}
+    fprintf(stderr,"[qwen38] picture: %d x %d patches, %d rows, the tower %.2f s (its matrices on %s)\n",
+            grid_h,grid_w,tokens,now_s()-tv,where);
     /* The 3D rope positions, as transformers' get_rope_index (Qwen4MoeModel, Qwen4ExpModel)
      * computes them: text counts up on all three axes; the picture's token (row, col) of its
      * merged grid sits at (start, start+row, start+col); the text after it resumes at
@@ -6154,19 +6193,15 @@ static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits
     int first=0;   /* the layers a partial dense chain ran on the device (COLI_VULKAN) */
     float *chain_logit=NULL;   /* the Vulkan or the CUDA chain ran the final mixer and lm_head */
     (void)chain_logit;
-    /* A picture's 3D rope positions (m->mpos) are the CPU's alone: the chains compute their
-     * angles from one position a row. While a request holds a picture its prompt and its
-     * answer run here, the chain handing its state over as when it declines a forward
-     * (q38c_cpu_step, q38cc_cpu_step); text-only requests never reach this. */
-    const int mrope_cpu=m->mpos!=NULL;
-    (void)mrope_cpu;
+    /* A picture's 3D rope positions (m->mpos) go to the chains as their rows' angles
+     * (q38_rope_at): a request with a picture runs its prompt and its answer there, as
+     * qwen36's chains do. The MTP head and DFlash2's drafter draft none for it (q38_spec_begin). */
 #ifdef COLI_VULKAN
-    if(g_vk_chain&&mrope_cpu)q38c_cpu_step(m,pos_base);
     /* COLI_VK_CHAIN: the layers, the final mixer and lm_head on the device; the streams
      * come back for the MTP head, every row's mixed for the prefill read-out. A partial
      * chain runs its first N layers there and hands the streams back after layer N-1:
      * the CPU runs the other layers and the head from them, below. */
-    if(g_vk_chain&&!mrope_cpu){
+    if(g_vk_chain){
         int echo=g_echo_k>0&&g_echo_id&&S>1;
         chain_logit=falloc((int64_t)nlogits*c->vocab);
         int took=q38c_forward(m,ids,S,pos_base,nlogits,hyper,streams!=NULL,echo?mixed:NULL,chain_logit);
@@ -6192,8 +6227,7 @@ static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits
 #endif
 #ifdef COLI_CUDA
     /* COLI_CUDA_CHAIN: the same on the CUDA device (qwen38_cuda_chain.h), every layer */
-    if(g_cuda_chain&&mrope_cpu)q38cc_cpu_step(m,pos_base);
-    if(g_cuda_chain&&!chain_logit&&!mrope_cpu){
+    if(g_cuda_chain&&!chain_logit){
         int echo=g_echo_k>0&&g_echo_id&&S>1;
         m->greedy_done=0;
         /* a greedy caller's rows picked on the card (q38cc_greedy_ok): no logits come down */
