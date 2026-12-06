@@ -40,13 +40,17 @@ def _config(grid_merge=2):
     from transformers import Qwen4MoeConfig
     text = dict(
         vocab_size=VOCAB, hidden_size=32, num_hidden_layers=4, num_attention_heads=4,
-        num_key_value_heads=2, head_dim=16, max_position_embeddings=128, hidden_act="silu",
+        num_key_value_heads=2, head_dim=32, max_position_embeddings=128, hidden_act="silu",
         rms_norm_eps=1e-6,
         # the release's rope: interleaved M-RoPE over a part of head_dim. A rotary width of
-        # 8 gives four frequencies, so [2, 1, 1] puts at least one on every axis (the real
-        # [11, 11, 10] spreads 32 the same way)
-        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5,
-                         "mrope_interleaved": True, "mrope_section": [2, 1, 1]},
+        # 16 gives eight frequencies: [5, 1, 2] puts frequency 1 on h, 2 and 5 on w, and
+        # leaves frequency 4 (an h slot by i % 3, past 3 * 1) on t. theta 50 keeps the h and
+        # w angles big enough that swapping the two axes changes the tokens (9/16 with them
+        # swapped), not only the last digits. The section bound itself moves a row of 2 x 4
+        # by too little to change a token here; the real [11, 11, 10] never reaches it (its
+        # three sections cover all 32 frequencies)
+        rope_parameters={"rope_type": "default", "rope_theta": 50.0, "partial_rotary_factor": 0.5,
+                         "mrope_interleaved": True, "mrope_section": [5, 1, 2]},
         layer_types=["linear_attention", "indexed_attention", "linear_attention", "indexed_attention"],
         linear_conv_kernel_dim=4, linear_key_head_dim=4, linear_value_head_dim=4,
         linear_num_key_heads=2, linear_num_value_heads=4,
@@ -55,7 +59,7 @@ def _config(grid_merge=2):
         ple_embed_dim=32, ple_conv_kernel_size=4,
         # the indexer's head holds the rotary width (transformers requires it); a budget of 4
         # tokens in blocks of 2 out of the ~30 positions makes the selection matter
-        indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=8, indexer_budget=4,
+        indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=16, indexer_budget=4,
         indexer_compress_ratio=2,
         num_experts=4, num_experts_per_tok=2, moe_intermediate_size=8, shared_expert_intermediate_size=8,
         norm_topk_prob=True, output_gate_type="sigmoid", attention_bias=False, attention_dropout=0.0,

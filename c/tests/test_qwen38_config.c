@@ -221,6 +221,8 @@ int main(void){
     CHECK(expect_vl_failure("2048","[11,11,11]","true")==0);   /* 66 of 64 rotary dims */
     CHECK(expect_vl_failure("2048","[8,8,8]","true")==0);      /* 48 of 64 */
     CHECK(expect_vl_failure("2048","[11,11,10]","false")==0);  /* sectioned layout */
+    CHECK(expect_vl_failure("2048","[11,11]","true")==0);      /* malformed, with a tower to rotate */
+    CHECK(expect_vl_failure("2048","[11,11,-1]","true")==0);
     CHECK(expect_reference_failure("{}")==0);
     CHECK(expect_reference_failure("{\"schema_version\":\"2\",\"final_logits\":[0]}")==0);
     CHECK(expect_reference_failure("{\"schema_version\":1.5,\"final_logits\":[0]}")==0);

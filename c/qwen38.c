@@ -3182,6 +3182,7 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
             coli_serve_write_done(stdout,q->id,&done);
         }
         fflush(stdout);
+        q38_vision_detach(m);   /* a picture's positions and rows must not reach the next request */
         free(ids);
         return 0;
     }

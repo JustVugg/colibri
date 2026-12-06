@@ -1076,17 +1076,22 @@ static void q38_load_cfg(Cfg *c,const char *snap) {
     c->mrope_interleaved=1;
     if(rp){
         jval *ms=json_get(rp,"mrope_section");
+        c->mrope_interleaved=q38_bool(rp,"mrope_interleaved",1);
         if(ms){
-            if(ms->t!=J_ARR||ms->len!=3){fprintf(stderr,"config.json: mrope_section must be three integers\n");exit(1);}
-            for(int k=0;k<3;k++){
+            /* a text-only model never reads these: a malformed one only takes a picture away
+             * (mrope_section[0]=-2 is "unusable"; q38_validate_cfg and q38_mmproj_cfg check it) */
+            int ok=ms->t==J_ARR&&ms->len==3;
+            for(int k=0;ok&&k<3;k++){
                 jval *e=ms->kids[k];
-                if(e->t!=J_NUM||!isfinite(e->num)||floor(e->num)!=e->num||e->num<0||e->num>4096){
-                    fprintf(stderr,"config.json: mrope_section[%d] must be an integer in [0,4096]\n",k);exit(1);
-                }
-                c->mrope_section[k]=(int)e->num;
+                ok=e->t==J_NUM&&isfinite(e->num)&&floor(e->num)==e->num&&e->num>=0&&e->num<=4096;
+                if(ok)c->mrope_section[k]=(int)e->num;
+            }
+            if(!ok){
+                fprintf(stderr,"[qwen38] config.json: rope_parameters.mrope_section is not three integers "
+                               "in [0,4096]; no image input\n");
+                c->mrope_section[0]=-2; c->mrope_section[1]=11; c->mrope_section[2]=10;
             }
         }
-        c->mrope_interleaved=q38_bool(rp,"mrope_interleaved",1);
     }
     c->hc_count=q38_num_int(tc,"hc_count",4,0,0,INT_MAX);
     c->hc_rank=q38_num_int(tc,"hc_lowrank",320,0,0,INT_MAX);
@@ -1183,7 +1188,11 @@ static void q38_load_cfg(Cfg *c,const char *snap) {
     {
         jval *vc = q38_obj(root, "vision_config");
         /* -1: no placeholder named (an mmproj's tower then takes the tokenizer's <|image_pad|>) */
-        c->image_token = json_get(root,"image_token_id") ? q38_num_int(root,"image_token_id",0,1,0,INT_MAX) : -1;
+        {   /* outside a vision_config only an mmproj reads it: an odd value means "none", not a refusal */
+            jval *it=json_get(root,"image_token_id");
+            c->image_token=(it&&it->t==J_NUM&&isfinite(it->num)&&floor(it->num)==it->num&&
+                            it->num>=0&&it->num<=INT_MAX)?(int)it->num:-1;
+        }
         if (vc) {
             c->vis_depth      = q38_num_int(vc,"depth",0,1,1,1024);
             c->vis_hidden     = q38_num_int(vc,"hidden_size",0,1,1,65536);
@@ -1201,6 +1210,13 @@ static void q38_load_cfg(Cfg *c,const char *snap) {
     json_free(root); free(buf); free(arena);
 }
 
+/* mrope_section usable for a picture: unnamed (-1: the [11, 11, 10] default, t takes the
+ * rest), or named and covering every rotary frequency; -2 marks a malformed one */
+static int q38_mrope_covers(const Cfg *c) {
+    if(c->mrope_section[0]==-1) return 1;
+    return c->mrope_section[0]>=0&&
+           2*(c->mrope_section[0]+c->mrope_section[1]+c->mrope_section[2])==c->rotary_dim;
+}
 #define Q38_NEED(x,...) do{if(!(x)){fprintf(stderr,"[qwen38 config] ");fprintf(stderr,__VA_ARGS__);fprintf(stderr," -- refusing\n");exit(1);}}while(0)
 static void q38_validate_cfg(const Cfg *c) {
     Q38_NEED(c->hidden>0&&c->hidden<=65536,"hidden_size=%d",c->hidden);
@@ -1218,6 +1234,12 @@ static void q38_validate_cfg(const Cfg *c) {
                  "image_token_id=%d outside vocabulary",c->image_token);
         Q38_NEED(c->mrope_interleaved,
                  "rope_parameters.mrope_interleaved=false (sectioned M-RoPE) is not this tower's layout");
+        /* a named mrope_section splits the rotary frequencies between the three axes: all of
+         * them, or a picture's rows would rotate by positions transformers does not use.
+         * Checked only with a tower: a text-only checkpoint never reads it. */
+        Q38_NEED(q38_mrope_covers(c),
+                 "rope_parameters.mrope_section [%d, %d, %d] does not cover rotary_dim=%d",
+                 c->mrope_section[0],c->mrope_section[1],c->mrope_section[2],c->rotary_dim);
     }
     Q38_NEED(c->layers>0&&c->layers<=Q38_MAX_LAYERS,"layers=%d",c->layers);
     Q38_NEED(c->vocab>0&&c->max_positions>0&&
@@ -1228,12 +1250,6 @@ static void q38_validate_cfg(const Cfg *c) {
              c->hc_rank<=65536&&c->hc_width>0,"gated residual dimensions invalid");
     Q38_NEED(c->q_heads>0&&c->kv_heads>0&&c->q_heads%c->kv_heads==0,"attention heads invalid");
     Q38_NEED(c->head_dim>0&&c->rotary_dim>0&&!(c->rotary_dim&1)&&c->rotary_dim<=c->head_dim,"RoPE dimensions invalid");
-    /* a named mrope_section splits the rotary frequencies between the three axes: all of
-     * them, or a picture's rows would rotate by positions transformers does not use */
-    Q38_NEED(c->mrope_section[0]<0||
-             2*(c->mrope_section[0]+c->mrope_section[1]+c->mrope_section[2])==c->rotary_dim,
-             "rope_parameters.mrope_section [%d, %d, %d] does not cover rotary_dim=%d",
-             c->mrope_section[0],c->mrope_section[1],c->mrope_section[2],c->rotary_dim);
     Q38_NEED(c->head_dim<=INT_MAX/2&&c->q_heads<=INT_MAX/(2*c->head_dim)&&
              c->kv_heads<=INT_MAX/c->head_dim,"attention projection dimensions overflow");
     Q38_NEED(c->idx_qheads>0&&c->idx_kheads==1&&c->idx_dim>=c->rotary_dim,"indexer dimensions invalid");
@@ -1724,7 +1740,9 @@ static void q38_alloc_state(Model *m) {
 
 /* ---- vision ------------------------------------------------------------- */
 
-/* La torre e' in F32 residente: 27 blocchi da 1152 sono ~0.6 GB, che accanto ai
+/* (Qwen4's mmproj tower, 27 blocks of 1152 and a 2048-wide merger, is ~447M weights:
+ * ~1.8 GB resident in F32; Q38_VISION=0 or Q38_MMPROJ=0 runs text only without it.)
+ * La torre e' in F32 residente: 27 blocchi da 1152 sono ~0.6 GB, che accanto ai
  * 9.2 GiB dei pesi densi non cambia la classe di macchina. Gli esperti restano
  * su disco; la torre no, perche' si usa una volta per immagine e non per token. */
 /* the tower's checkpoint name (after model.visual.) -> the mmproj's (llama.cpp's
@@ -1911,6 +1929,12 @@ static int q38_mmproj_cfg(Cfg *c,int image_pad) {
     }
     if(!c->mrope_interleaved){
         fprintf(stderr,"[qwen38] mmproj: the config's M-RoPE is not interleaved; text only\n");return 0;
+    }
+    if(!q38_mrope_covers(c)){
+        fprintf(stderr,"[qwen38] mmproj: rope_parameters.mrope_section [%d, %d, %d] does not cover "
+                       "rotary_dim=%d; text only\n",
+                c->mrope_section[0],c->mrope_section[1],c->mrope_section[2],c->rotary_dim);
+        return 0;
     }
     if(t.vis_out_hidden!=c->hidden){
         fprintf(stderr,"[qwen38] mmproj: rows %d wide for a %d-wide model; text only\n",t.vis_out_hidden,c->hidden);return 0;
