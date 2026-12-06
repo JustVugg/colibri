@@ -2690,7 +2690,10 @@ about 5 ms) again and again on a queue of a compute-capable family other than th
 (`COLI_VK_KEEPALIVE_FAM=n` chooses; a spare queue of the chain's own family time-slices with
 it and halves the decode). The ramp is shorter and the clock stays up in the waits: on the
 3070 +5 % over 200 tokens (52 to 55 tok/s), +2 to 3 % over 600 (63 to 64.5; with the hybrid
-steps 67.7), for 10 to 15 W more. Off by default; the run's lines say what it did.
+steps 67.7), for 10 to 15 W more. Off by default; the run's lines say what it did. It
+spins only while the backend works: when nothing has been submitted for
+`COLI_VK_KEEPALIVE_IDLE_MS` (3000 by default, `0`: never) the thread rests and the card idles,
+so a server between two requests pays nothing, and the next request's first submit wakes it.
 
 A round trip of the two timelines measured 7 us on the card. The host pool is cached
 system RAM (it was write-combined, which made the CPU's reads 25 times slower; the

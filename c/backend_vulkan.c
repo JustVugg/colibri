@@ -576,9 +576,16 @@ typedef struct {
 } VkUp;
 static VkUp g_up[2] = {{.mx = PTHREAD_MUTEX_INITIALIZER, .fill = 1}, {.mx = PTHREAD_MUTEX_INITIALIZER, .fill = 1}};
 static pthread_mutex_t g_qmx[2] = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER};
+/* The keep-alive (COLI_VK_KEEPALIVE, below) spins only while the backend works: every submit
+ * leaves its time here once the keep-alive runs, and its thread rests when the last one is
+ * COLI_VK_KEEPALIVE_IDLE_MS old. */
+static int g_ka_watch;
+static unsigned long long g_ka_last_ms;
 /* Every submit of the backend and the chain: when the uploader shares the main queue
  * its thread submits there too, and vkQueueSubmit wants the queue externally synced. */
 static VkResult vk_submit(int dev, VkQueue q, const VkSubmitInfo *si, VkFence f) {
+    if (__atomic_load_n(&g_ka_watch, __ATOMIC_RELAXED))
+        __atomic_store_n(&g_ka_last_ms, (unsigned long long)vk_now(), __ATOMIC_RELAXED);
     if (!g_up[dev].shared || q != g_up[dev].q) return vkQueueSubmit(q, 1, si, f);
     pthread_mutex_lock(&g_qmx[dev]);
     VkResult r = vkQueueSubmit(q, 1, si, f);
@@ -7036,19 +7043,36 @@ static void dev2_shutdown(void) {
  * 780 to 960 MHz SM against 1755 under the CUDA chain (which never lets its stream go idle:
  * its wait for the host is a kernel). A thread submits shaders/vk_idle.spv (one invocation,
  * COLI_VK_KEEPALIVE_N rounds of an integer recurrence, about a millisecond) on a queue of its
- * own again and again, so the card is never idle while the process runs. Measured in R17's
- * E3 (vulkan.md). Costs a warp and some power; ends with the process (coli_vk_shutdown). */
+ * own again and again, so the card is never idle while the backend works. Measured in R17's
+ * E3 (vulkan.md). Costs a warp and some power, so it rests when the backend has submitted
+ * nothing for COLI_VK_KEEPALIVE_IDLE_MS (3000 by default, 0: never rests): a server between
+ * two requests lets the card idle, and the next request's first submit wakes it within 20 ms.
+ * Ends with the process (coli_vk_shutdown). */
 static struct {
     pthread_t th; int on, stop;
     VkCommandPool cp; VkCommandBuffer cb; VkFence fence;
     VkBuffer buf; VkDeviceMemory mem;
     VkShaderModule mod; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; VkDescriptorPool dp; VkDescriptorSet ds;
-    uint32_t n; unsigned long long rounds; double ms;
+    uint32_t n; unsigned long long rounds, rests, idle_ms; double ms, rest_ms;
 } g_ka;
+static void ka_nap(void) {
+#ifdef _WIN32
+    Sleep(20);
+#else
+    usleep(20000);
+#endif
+}
 static void *ka_main(void *arg) {
     (void)arg;
     double t0 = vk_now();
     while (!__atomic_load_n(&g_ka.stop, __ATOMIC_RELAXED)) {
+        if (g_ka.idle_ms && (unsigned long long)vk_now() - __atomic_load_n(&g_ka_last_ms, __ATOMIC_RELAXED) >= g_ka.idle_ms) {
+            double r0 = vk_now();   /* nothing submitted for a while: the card may idle */
+            while (!__atomic_load_n(&g_ka.stop, __ATOMIC_RELAXED)
+                   && (unsigned long long)vk_now() - __atomic_load_n(&g_ka_last_ms, __ATOMIC_RELAXED) >= g_ka.idle_ms) ka_nap();
+            g_ka.rests++; g_ka.rest_ms += vk_now() - r0;
+            continue;
+        }
         vkResetCommandBuffer(g_ka.cb, 0);
         VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         vkBeginCommandBuffer(g_ka.cb, &bi);
@@ -7091,16 +7115,24 @@ static void ka_start(const char *spv_path) {
     if (vkAllocateCommandBuffers(G.dev, &cai, &g_ka.cb) != VK_SUCCESS || vkCreateFence(G.dev, &fci, NULL, &g_ka.fence) != VK_SUCCESS) { G.ka_on = 0; return; }
     const char *e = getenv("COLI_VK_KEEPALIVE_N");
     g_ka.n = e && atoi(e) > 0 ? (uint32_t)atoi(e) : 400000u;
-    if (pthread_create(&g_ka.th, NULL, ka_main, NULL)) { G.ka_on = 0; return; }
+    e = getenv("COLI_VK_KEEPALIVE_IDLE_MS");
+    g_ka.idle_ms = e && *e && atoi(e) >= 0 ? (unsigned long long)atoi(e) : 3000ull;
+    __atomic_store_n(&g_ka_last_ms, (unsigned long long)vk_now(), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ka_watch, 1, __ATOMIC_RELAXED);
+    if (pthread_create(&g_ka.th, NULL, ka_main, NULL)) { __atomic_store_n(&g_ka_watch, 0, __ATOMIC_RELAXED); G.ka_on = 0; return; }
     g_ka.on = 1;
-    fprintf(stderr, "[VK] keep-alive: a spin of %u rounds submitted on queue %u of family %u again and again, so the card never idles (COLI_VK_KEEPALIVE)\n",
+    fprintf(stderr, "[VK] keep-alive: a spin of %u rounds submitted on queue %u of family %u again and again while the backend works, so the card does not idle between its dispatches",
             g_ka.n, G.ka_idx, G.ka_fam);
+    if (g_ka.idle_ms) fprintf(stderr, "; rests after %llu ms without a submit", g_ka.idle_ms);
+    fprintf(stderr, " (COLI_VK_KEEPALIVE)\n");
 }
 static void ka_stop(void) {
     if (!g_ka.on) return;
     __atomic_store_n(&g_ka.stop, 1, __ATOMIC_RELAXED);
     pthread_join(g_ka.th, NULL);
-    fprintf(stderr, "[VK] keep-alive: %llu spins in %.1f s (%.0f us each)\n", g_ka.rounds, g_ka.ms / 1000.0, g_ka.rounds ? g_ka.ms * 1000.0 / g_ka.rounds : 0.0);
+    __atomic_store_n(&g_ka_watch, 0, __ATOMIC_RELAXED);
+    fprintf(stderr, "[VK] keep-alive: %llu spins in %.1f s (%.0f us each), %llu rests of %.1f s together\n", g_ka.rounds, (g_ka.ms - g_ka.rest_ms) / 1000.0,
+            g_ka.rounds ? (g_ka.ms - g_ka.rest_ms) * 1000.0 / g_ka.rounds : 0.0, g_ka.rests, g_ka.rest_ms / 1000.0);
     vkDestroyFence(G.dev, g_ka.fence, NULL); vkDestroyCommandPool(G.dev, g_ka.cp, NULL);
     vkDestroyBuffer(G.dev, g_ka.buf, NULL); vkFreeMemory(G.dev, g_ka.mem, NULL);
     vkDestroyPipeline(G.dev, g_ka.pipe, NULL); vkDestroyPipelineLayout(G.dev, g_ka.pl, NULL);
