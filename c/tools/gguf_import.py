@@ -1236,8 +1236,61 @@ DSPARK_PREFERENCE = ("Q8_0", "BF16")
 # (projector inkling2): st_gguf.h reads it under the checkpoint's model.visual.* names for
 # inkling2_vision.h, and its geometry goes in config.json's vision_config.
 # Inkling-2-Mini's mmproj names its projector inkling2v (llama.cpp's later name, the same tower).
+# Qwen3.8 and Qwen4-35B-A3B's tower (projector qwen3vl_merger, unsloth's mmproj-*.gguf): qwen38
+# reads it through qwen38_vision.h under llama.cpp's names, its geometry from config.json's
+# vision_config, which write_qwen_vision_config takes from the mmproj; a tower with deepstack
+# mergers (Qwen3-VL's) is another one.
 MMPROJ_PROJECTORS = {"lfm3": "lfm3vl", "mistral-large4": "pixtral", "inkling2": ("inkling2", "inkling2v"),
-                     "inkling2_loop": ("inkling2", "inkling2v")}
+                     "inkling2_loop": ("inkling2", "inkling2v"),
+                     "qwen4exp": "qwen3vl_merger", "qwen4moe": "qwen3vl_merger"}
+
+
+def write_qwen_vision_config(out_dir, mmproj, meta):
+    """config.json's vision_config, image_token_id and M-RoPE sections for qwen38, from the mmproj's
+    numbers and the model's metadata. None when they are complete, else why the tower is left out
+    (the directory then serves text only: the caller drops the link and says so)."""
+    with GGUFReader(mmproj) as r:
+        mm = r.metadata
+        shapes = {t["name"]: [int(x) for x in t["dims"]] for t in r.tensors}   # ggml's order: columns first
+    try:
+        hidden = int(mm["clip.vision.embedding_length"])
+        vc = {"depth": int(mm["clip.vision.block_count"]),
+              "hidden_size": hidden,
+              "intermediate_size": int(mm["clip.vision.feed_forward_length"]),
+              "num_heads": int(mm["clip.vision.attention.head_count"]),
+              "patch_size": int(mm["clip.vision.patch_size"]),
+              "spatial_merge_size": int(mm.get("clip.vision.spatial_merge_size", 2)),
+              "temporal_patch_size": 2 if "v.patch_embd.weight.1" in shapes else 1,
+              "in_channels": 3,
+              "out_hidden_size": int(mm["clip.vision.projection_dim"]),
+              "num_position_embeddings": math.prod(shapes["v.position_embd.weight"]) // hidden,
+              "hidden_act": "gelu_pytorch_tanh",
+              "deepstack_visual_indexes": []}
+    except KeyError as missing:
+        return f"the mmproj lacks {missing}"
+    cfg_path = Path(out_dir) / "config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    text = cfg.get("text_config", cfg)
+    if vc["out_hidden_size"] != text["hidden_size"]:
+        return f"its rows are {vc['out_hidden_size']} wide, the model's {text['hidden_size']}"
+    tokens = meta.get("tokenizer.ggml.tokens") or []
+    image = next((i for i, t in enumerate(tokens) if t == "<|image_pad|>"), None)
+    if image is None:
+        return "the model's vocabulary has no <|image_pad|>"
+    # llama.cpp writes the sections with a fourth (unused) one; transformers' default is [11, 11, 10]
+    arch = meta.get("general.architecture")
+    sections = meta.get(f"{arch}.rope.dimension_sections")
+    rope = text.setdefault("rope_parameters", {})
+    rotary = round(text["head_dim"] * float(rope.get("partial_rotary_factor", text.get("partial_rotary_factor", 1.0))))
+    sections = [int(s) for s in list(sections)[:3]] if sections is not None else [11, 11, 10]
+    if len(sections) != 3 or 2 * sum(sections) != rotary:   # the engine refuses such a config (q38_validate_cfg)
+        return f"M-RoPE sections {sections} do not cover the {rotary} rotary dimensions"
+    rope["mrope_section"] = sections
+    rope["mrope_interleaved"] = True
+    cfg["vision_config"] = vc
+    cfg["image_token_id"] = image
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    return None
 
 
 def write_inkling2_vision_config(out_dir, mmproj):
@@ -1281,6 +1334,7 @@ def mmproj_of(path, arch):
     try:
         with GGUFReader(path) as r:
             meta = r.metadata
+            names = [t["name"] for t in r.tensors]
     except (OSError, GGUFError) as problem:
         return False, f"unreadable ({problem})"
     if meta.get("general.architecture") != "clip":
@@ -1290,6 +1344,8 @@ def mmproj_of(path, arch):
     wants = want if isinstance(want, tuple) else (want,)
     if got not in wants:
         return False, f"projector {got!r}, {arch} reads {' or '.join(repr(w) for w in wants)}"
+    if got == "qwen3vl_merger" and any(n.startswith("v.deepstack") for n in names):
+        return False, "a tower with deepstack mergers (Qwen3-VL's), not this family's"
     return True, ""
 
 
@@ -1877,9 +1933,9 @@ def main():
                          "(dspark-*.gguf, arch dflash), which drafts only when named")
     ap.add_argument("--no-mtp", action="store_true", help="qwen4exp, deepseek41: no draft head, plain decoding")
     ap.add_argument("--mmproj", type=Path, default=None,
-                    help="lfm3, mistral-large4, inkling2: the vision tower's GGUF (mmproj-*.gguf), unset one next to the model (its folder, "
+                    help="lfm3, mistral-large4, inkling2, qwen4exp, qwen4moe: the vision tower's GGUF (mmproj-*.gguf), unset one next to the model (its folder, "
                          "then the parent; BF16 and F16 first)")
-    ap.add_argument("--no-mmproj", action="store_true", help="lfm3, mistral-large4, inkling2: text only, no vision tower linked")
+    ap.add_argument("--no-mmproj", action="store_true", help="lfm3, mistral-large4, inkling2, qwen4exp, qwen4moe: text only, no vision tower linked")
     ap.add_argument("--text-encoder", type=Path, default=None,
                     help="Qwen-Image: the text encoder, a Qwen3-VL-8B-Instruct GGUF or an official Qwen-Image-2.1 folder; "
                          "unset, a Qwen3-VL-8B GGUF next to the denoiser (its folder, then the parent; UD-Q4_K_XL first)")
@@ -1978,6 +2034,10 @@ def main():
             write_pixtral_preprocessor(args.out, link["mmproj"])
         if link.get("mmproj") and arch in ("inkling2", "inkling2_loop"):
             write_inkling2_vision_config(args.out, link["mmproj"])
+        if link.get("mmproj") and arch in ("qwen4exp", "qwen4moe"):
+            why = write_qwen_vision_config(args.out, link["mmproj"], meta)
+            if why:   # the text model stands without it
+                print(f"  warning: vision tower {link.pop('mmproj')} left out ({why}): text only")
     (args.out / "gguf.json").write_text(json.dumps(link, indent=1), encoding="utf-8")
     for r in readers:
         r.close()
