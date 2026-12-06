@@ -57,6 +57,35 @@ GGML_I8 = 24
 
 
 # ------------------------------------------------------------------ reading
+def ngram_tables(first):
+    """The n-gram tables beside a split model's first part or in its ngram/ folder (*ngram*.gguf)."""
+    folder = Path(first).parent
+    found = {p.resolve() for d in (folder, folder / "ngram") if d.is_dir() for p in d.glob("*ngram*.gguf")}
+    return sorted(found)
+
+
+def link_ngram_part(part, tables):
+    """ISTA-DASLab's Qwen4 GGUFs ship the n-gram table, the last part of a build in llama.cpp's Qwen4
+    layout, once for every build (ngram/*-ngram-BF16.gguf or -Q8_0.gguf) and ask for it to be linked
+    under the build's part name. With the part missing and one table there (two: the BF16 one, the
+    precision of the checkpoint), it is linked so; the engines open the parts by their names."""
+    if not tables:
+        return None
+    pick = tables[0] if len(tables) == 1 else next((t for t in tables if "bf16" in t.name.lower()), None)
+    if pick is None:
+        return None
+    try:
+        os.link(pick, part)            # the same volume: no copy, and no privilege asked on Windows
+    except OSError:
+        try:
+            os.symlink(pick, part)
+        except OSError:
+            return None
+    print(f"[gguf] {part.name}: the n-gram table {pick.name} linked under the part's name"
+          + (f" (of {len(tables)} tables, the BF16 one)" if len(tables) > 1 else ""), file=sys.stderr)
+    return pick
+
+
 def split_parts(path):
     """[path] or every part of a NAME-00001-of-000NN.gguf split, in order."""
     m = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", str(path))
@@ -64,6 +93,9 @@ def split_parts(path):
         return [Path(path)]
     n = int(m.group(3))
     parts = [Path(f"{m.group(1)}-{i:05d}-of-{n:05d}.gguf") for i in range(1, n + 1)]
+    missing = [p for p in parts if not p.is_file()]
+    if missing == parts[-1:] and n > 1:   # only the last part: an n-gram table shipped apart
+        link_ngram_part(parts[-1], ngram_tables(parts[0]))
     missing = [str(p) for p in parts if not p.is_file()]
     if missing:
         sys.exit(f"split model is incomplete, missing: {', '.join(missing)}")
