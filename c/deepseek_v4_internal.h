@@ -1387,7 +1387,7 @@ struct ColiV4Session {
      * its decoding stands, for coli_v4_sessions_step to go on from. */
     struct {
         int current, last, count, max_new, done, logprobs;
-        float logit;
+        float logit, temperature, top_p;
         double first_at;
         ColiV4SessionTokenFn on_token;
         void *user_data;
