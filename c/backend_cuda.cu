@@ -5399,7 +5399,7 @@ __global__ static void gemv_i8_sk_sum(float *__restrict__ y, const float *__rest
 static int gemv_i8_sk_splits(const DeviceContext *ctx, int I, unsigned bx) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_GEMV_SK"); on = !(e && *e == '0'); }
-    if (!on || bx >= 2u * (unsigned)ctx->sms || I < 2048 || I % 512) return 1;
+    if (!on || bx >= (unsigned)ctx->sms || I < 2048 || I % 512) return 1;
     int ks = (int)((2u * (unsigned)ctx->sms + bx - 1) / bx);
     if (ks > I / 512) ks = I / 512;
     return ks < 2 ? 1 : ks;
@@ -9096,6 +9096,38 @@ __global__ static void quant_matmul_swiglu(float *y, const float *x, const void 
     }
     (void)S;
 }
+/* Zero-smem S=1 fused SwiGLU int8 GEMV (2 warps / 2 outputs per block): saturates wide GPUs
+ * on small-O shared experts (e.g. O=512 -> 256 blocks vs 64 in gemv_i8_swiglu_rows), 0-ULP bit-exact. */
+__global__ static void __launch_bounds__(64) gemv_i8_swiglu_s1_ldg(float *__restrict__ y, const float *__restrict__ x,
+        const int8_t *__restrict__ wg, const float *__restrict__ scg,
+        const int8_t *__restrict__ wu, const float *__restrict__ scu, int I, int O) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int o = (int)blockIdx.x * 2 + warp;
+    if (o >= O) return;
+    const int8_t *rowg = wg + (size_t)o * I, *rowu = wu + (size_t)o * I;
+    const float4 *__restrict__ x4 = reinterpret_cast<const float4 *>(x);
+    float accg = 0.f, accu = 0.f;
+    for (int i0 = lane * 16; i0 < I; i0 += 32 * 16) {
+        float wfg[16], wfu[16];
+        gemv_i8_f16<1>(wfg, *reinterpret_cast<const uint4 *>(rowg + i0));
+        gemv_i8_f16<1>(wfu, *reinterpret_cast<const uint4 *>(rowu + i0));
+        const int k4 = i0 >> 2;
+        float4 q[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) q[j] = x4[k4 + j];
+        const float *xv = reinterpret_cast<const float *>(q);
+        #pragma unroll
+        for (int k = 0; k < 16; k++) { accg += xv[k] * wfg[k]; accu += xv[k] * wfu[k]; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        accg += f8_shfl_down(accg, off);
+        accu += f8_shfl_down(accu, off);
+    }
+    if (lane == 0) {
+        float g = accg * scg[o], u = accu * scu[o];
+        y[o] = (g / (1.f + expf(-g))) * u;
+    }
+}
 extern "C" int coli_cuda_tensor_swiglu_weights_async(ColiCudaTensor *tg, ColiCudaTensor *tu,
         float *y_dev, const float *x_dev, int S, void *stream, int pair_codes) {
     if (fault_injected()) return 0;
@@ -9106,10 +9138,17 @@ extern "C" int coli_cuda_tensor_swiglu_weights_async(ColiCudaTensor *tg, ColiCud
     qx_invalidate(ctx, y_dev, (size_t)S * tg->O);
     cudaStream_t st = (cudaStream_t)stream;
     if (tg->fmt == 1 && S <= GEMV_I8_MAX_S && tg->I % 16 == 0 && tg->I <= 12288 && ((uintptr_t)x_dev & 15) == 0) {
-        unsigned bx = (unsigned)((tg->O + GEMV_I8_ROWS - 1) / GEMV_I8_ROWS);
         const int8_t *wg = (const int8_t *)tg->weights, *wu = (const int8_t *)tu->weights;
+        int fast = gemv_i2f_fast_on() >= 1;
+        if (S == 1 && fast && tg->O <= 2048 && tg->I <= 4096) {
+            unsigned bx2 = (unsigned)((tg->O + 1) / 2);
+            gemv_i8_swiglu_s1_ldg<<<dim3(bx2, 1u), 64, 0, st>>>(
+                y_dev, x_dev, wg, tg->scales, wu, tu->scales, tg->I, tg->O);
+            return cuda_ok(cudaGetLastError(), "chain swiglu s1 ldg launch");
+        }
+        unsigned bx = (unsigned)((tg->O + GEMV_I8_ROWS - 1) / GEMV_I8_ROWS);
         size_t prow = (size_t)(gx4(tg->I / 4) + 1) * 16;
-        int nr = S > 1 && bx >= 64 && gemv_i8_nr_on() ? (S < GEMV_I8_NR ? S : GEMV_I8_NR) : 1, fast = gemv_i2f_fast_on() >= 1;
+        int nr = S > 1 && bx >= 64 && gemv_i8_nr_on() ? (S < GEMV_I8_NR ? S : GEMV_I8_NR) : 1;
         while (nr > 1 && nr * prow > 48 * 1024) nr--;
         if (nr > 1) {
             if (fast) gemv_i8_swiglu_rows<GEMV_I8_NR, 1, 1><<<dim3(bx, (unsigned)((S + nr - 1) / nr)), 256, nr * prow, st>>>(

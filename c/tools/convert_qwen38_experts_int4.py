@@ -922,8 +922,8 @@ class Source:
             self.config_bytes = f.read()
         config = json.loads(self.config_bytes)
         text = config.get("text_config", config)
-        if text.get("model_type") != "qwen4_exp_text":
-            sys.exit(f"{model_dir}: text model_type {text.get('model_type')!r} is not qwen4_exp_text")
+        if text.get("model_type") not in ("qwen4_exp_text", "qwen4_moe_text"):
+            sys.exit(f"{model_dir}: text model_type {text.get('model_type')!r} is not qwen4_exp_text or qwen4_moe_text")
         self.geometry = Geometry(int(text["num_hidden_layers"]), int(text["num_experts"]),
                                  int(text["hidden_size"]), int(text["moe_intermediate_size"]))
         index_path = os.path.join(model_dir, "model.safetensors.index.json")
