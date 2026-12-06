@@ -2567,6 +2567,17 @@ qwen38-vision-serve-check: qwen38$(EXE)
 	$(PYTHON) tools/make_edge_tiny_tokenizer.py --vocab-size 64 ./qwen38_mm_tiny
 	$(PYTHON) tests/test_qwen38_vision_serve.py --binary ./qwen38$(EXE) --fixture ./qwen38_mm_tiny
 
+# Qwen4-35B-A3B with one image against transformers, token for token: interleaved
+# M-RoPE positions (a 1D engine fails ref.json, the generator checks that), the
+# tower from the checkpoint and the same tower from an mmproj (Q38_MMPROJ), with
+# expert caches of one and four per layer. Needs transformers with qwen4_moe (main).
+.PHONY: qwen4-vl-tiny-check
+qwen4-vl-tiny-check: qwen38$(EXE)
+	$(PYTHON) tools/make_qwen4_vl_tiny.py --out ./qwen4_vl_tiny --mmproj
+	SNAP=./qwen4_vl_tiny ./qwen38$(EXE) 1 8 ./qwen4_vl_tiny/ref.json
+	SNAP=./qwen4_vl_tiny ./qwen38$(EXE) 4 8 ./qwen4_vl_tiny/ref.json
+	SNAP=./qwen4_vl_tiny_nv Q38_MMPROJ=./qwen4_vl_tiny/mmproj-tiny-F32.gguf ./qwen38$(EXE) 4 8 ./qwen4_vl_tiny/ref.json
+
 tests/test_qwen38_prefix$(EXE): tests/test_qwen38_prefix.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 

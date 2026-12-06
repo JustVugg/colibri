@@ -1112,3 +1112,62 @@ make the server open a connection of the sender's choosing.
 
 One image per request for now -- the engine holds a single pending image, and a
 second arriving before its `SUBMIT` drops the first and says so.
+
+### Positions and the mmproj
+
+**An image moves the positions.** transformers gives a prompt with a picture
+three position axes (`get_rope_index`): the placeholders take their row and
+column in the merged grid, and the text after the picture resumes at
+`start + max(grid)` rather than after all of them, so every later token sits
+`rope_delta` places from its index. The rotary frequencies are split between
+the axes by `rope_parameters.mrope_section` (`[11, 11, 10]` unless the config
+names one), interleaved. The engine now does the same: `q38_vision_attach`
+computes the three positions once per image, and every rotation of a layer --
+the queries and keys, the QSA indexer's, its pooled keys at their block's first
+row -- reads them. Before, the placeholders took 1D positions; a random fixture
+answers regardless, so `qwen38-vision-serve-check` could not see it.
+
+```
+make -C c qwen4-vl-tiny-check
+```
+
+holds the engine to `Qwen4MoeForConditionalGeneration` token for token with one
+image (4 x 8 patches): 16/16, cosine 1.0 on the last logits. The generator also
+runs transformers with 1D positions and refuses the fixture unless the tokens
+differ (11/16 match), so an engine without M-RoPE fails `ref.json`: this
+engine with its positions forced to 1D gives transformers' 1D tokens, 11/16.
+
+What it costs and changes:
+
+- **Without an image nothing changes**: no positions are attached and the text
+  path is the one it was, bit for bit.
+- **With an image the forward runs on the CPU.** The Vulkan and CUDA chains
+  compute their rotation angles from one position, so a prompt with an image
+  takes each chain's CPU step (`q38c_cpu_step`, `q38cc_cpu_step`) until the image
+  is detached. Slower, the same numbers as the CPU.
+- **No drafts beside an image.** The MTP head and DFlash rotate with one
+  position; with an image attached they draft nothing, the lookup drafter
+  stays.
+- **`KV_SLOTS` > 1 refuses an image** (`BAD_IMAGE`): the positions belong to one
+  conversation.
+- **Qwen3.8 changes too**: its images now take the positions transformers gives
+  them, so its answers about a picture differ from before this change.
+
+**The tower from an mmproj.** llama.cpp ships Qwen4's tower as its own GGUF
+(`mmproj-*.gguf`, projector `qwen3vl_merger`, tensors `v.*` and `mm.0`/`mm.2`).
+`coli import` links one found next to the model (or named with `--mmproj`) for
+`qwen4exp` and `qwen4moe`, and writes `vision_config`, `image_token_id` (the
+vocabulary's `<|image_pad|>`) and the M-RoPE sections (the GGUF's
+`rope.dimension_sections`) into `config.json`. A tower with deepstack mergers
+(Qwen3-VL's) is refused; one whose rows are not the model's width, a vocabulary
+without `<|image_pad|>` or sections that do not cover the rotary dimensions leave
+the tower out with a warning, and the directory serves text. The engine opens
+the file `gguf.json` names, or the one `Q38_MMPROJ` names (`0`: none), and reads
+the tower's tensors from it in place of the checkpoint's; the patch embedding's
+two frames (`v.patch_embd.weight` and `.weight.1`) become the checkpoint's one
+kernel. The tower stays resident in F32: Qwen4-35B-A3B's (27 blocks of 1152 and
+a 2048-wide merger, ~447M weights) adds about 1.8 GB of RAM and its load time to
+every run that links it, so a text-only run sets `Q38_VISION=0` or
+`Q38_MMPROJ=0`. `qwen4-vl-tiny-check` runs the fixture both ways: the tower from the
+checkpoint, and a copy of the checkpoint without it plus the same tower written
+as an mmproj.

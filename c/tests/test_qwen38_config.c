@@ -58,6 +58,34 @@ static int valid_config(void){
                         "\"default\"","true","0.49","1","2");
 }
 
+/* Qwen4-35B-A3B with its vision tower (as coli import writes it from an mmproj): the
+ * tower's rows must be the text's width, the M-RoPE sections must cover the rotary dims. */
+static int write_vl_config(const char *out_hidden,const char *sections,const char *interleaved){
+    char path[256];snprintf(path,sizeof path,"%s/config.json",directory);
+    FILE *file=fopen(path,"wb");if(!file)return -1;
+    int written=fprintf(file,
+        "{\"model_type\":\"qwen4_moe\",\"image_token_id\":12,"
+        "\"vision_config\":{\"depth\":2,\"hidden_size\":64,\"intermediate_size\":128,\"num_heads\":4,"
+        "\"patch_size\":16,\"spatial_merge_size\":2,\"temporal_patch_size\":2,\"in_channels\":3,"
+        "\"out_hidden_size\":%s,\"num_position_embeddings\":36},"
+        "\"text_config\":{\"model_type\":\"qwen4_moe_text\","
+        "\"hidden_size\":2048,\"num_hidden_layers\":2,\"vocab_size\":16,"
+        "\"max_position_embeddings\":4096,\"eos_token_id\":2,"
+        "\"hidden_act\":\"silu\",\"output_gate_type\":\"sigmoid\","
+        "\"attention_bias\":false,\"tie_word_embeddings\":false,\"rms_norm_eps\":0.000001,"
+        "\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":10000000,\"partial_rotary_factor\":0.25,"
+        "\"mrope_section\":%s,\"mrope_interleaved\":%s},"
+        "\"hc_count\":4,\"hc_lowrank\":4,"
+        "\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":256,"
+        "\"indexer_n_heads\":1,\"indexer_kv_heads\":1,\"indexer_head_dim\":64,\"indexer_budget\":2,\"indexer_compress_ratio\":1,"
+        "\"num_experts\":2,\"num_experts_per_tok\":1,\"moe_intermediate_size\":4,\"shared_expert_intermediate_size\":4,"
+        "\"linear_num_key_heads\":1,\"linear_num_value_heads\":1,\"linear_key_head_dim\":2,\"linear_value_head_dim\":2,\"linear_conv_kernel_dim\":2,"
+        "\"ple_embed_dim\":8,\"ple_conv_kernel_size\":2,\"ngram_size\":3,\"heads_per_ngram\":1,\"split_ngram_parts\":1,\"ple_layer_ids\":[2],"
+        "\"layer_types\":[\"linear_attention\",\"full_attention\"]}}",
+        out_hidden,sections,interleaved);
+    return written<0||fclose(file)!=0?-1:0;
+}
+
 #ifndef _WIN32
 static int expect_failure(const char *hidden_act,const char *gate,
                           const char *attention_bias,const char *tie,
@@ -66,6 +94,18 @@ static int expect_failure(const char *hidden_act,const char *gate,
                           const char *key_dim){
     CHECK(write_config(hidden_act,gate,attention_bias,tie,rope_type,norm_topk,
                        partial,ple_layer,key_dim)==0);
+    pid_t child=fork();CHECK(child>=0);
+    if(!child){
+        FILE *sink=fopen("/dev/null","wb");if(sink)dup2(fileno(sink),2);
+        Cfg config;q38_load_cfg(&config,directory);q38_validate_cfg(&config);
+        free(config.is_attn);_exit(0);
+    }
+    int status=0;CHECK(waitpid(child,&status,0)==child);
+    CHECK(WIFEXITED(status)&&WEXITSTATUS(status)!=0);return 0;
+}
+
+static int expect_vl_failure(const char *out_hidden,const char *sections,const char *interleaved){
+    CHECK(write_vl_config(out_hidden,sections,interleaved)==0);
     pid_t child=fork();CHECK(child>=0);
     if(!child){
         FILE *sink=fopen("/dev/null","wb");if(sink)dup2(fileno(sink),2);
@@ -148,6 +188,13 @@ int main(void){
         rmdir(cdir);
 #endif
     }
+    {   /* the tower 2048 wide for a 2048-wide model, [11, 11, 10] over 64 rotary dims */
+        CHECK(write_vl_config("2048","[11,11,10]","true")==0);
+        Cfg vl;q38_load_cfg(&vl,directory);q38_validate_cfg(&vl);
+        CHECK(vl.vis_depth==2&&vl.vis_out_hidden==2048&&vl.image_token==12&&vl.rotary_dim==64);
+        CHECK(vl.mrope_section[0]==11&&vl.mrope_section[1]==11&&vl.mrope_section[2]==10&&vl.mrope_interleaved);
+        free(vl.is_attn);
+    }
     char *arena=NULL;jval *reference=json_parse(
         "{\"schema_version\":2,\"final_logits\":[0.0]}",&arena);
     CHECK(read_reference_logits(reference,1)!=NULL);
@@ -170,6 +217,12 @@ int main(void){
     config_hc_count="1";
     CHECK(expect_failure("\"silu\"","\"sigmoid\"","false","false","\"default\"","true","0.49","1","2")==0);
     config_hc_count="4";
+    CHECK(expect_vl_failure("2560","[11,11,10]","true")==0);   /* rows wider than the text */
+    CHECK(expect_vl_failure("2048","[11,11,11]","true")==0);   /* 66 of 64 rotary dims */
+    CHECK(expect_vl_failure("2048","[8,8,8]","true")==0);      /* 48 of 64 */
+    CHECK(expect_vl_failure("2048","[11,11,10]","false")==0);  /* sectioned layout */
+    CHECK(expect_vl_failure("2048","[11,11]","true")==0);      /* malformed, with a tower to rotate */
+    CHECK(expect_vl_failure("2048","[11,11,-1]","true")==0);
     CHECK(expect_reference_failure("{}")==0);
     CHECK(expect_reference_failure("{\"schema_version\":\"2\",\"final_logits\":[0]}")==0);
     CHECK(expect_reference_failure("{\"schema_version\":1.5,\"final_logits\":[0]}")==0);
@@ -184,6 +237,6 @@ int main(void){
 #else
     CHECK(rmdir(directory)==0);
 #endif
-    puts("test_qwen38_config: strict variants, truncating RoPE, overflow refusal: ok");
+    puts("test_qwen38_config: strict variants, truncating RoPE, vision tower and M-RoPE, overflow refusal: ok");
     return 0;
 }

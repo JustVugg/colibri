@@ -1167,6 +1167,10 @@ static int q38_df_on(void) { return 0; }
 static Q38Spec q38_spec_begin(Model *m, const int *prompt, int np) {
     Q38Spec sp; memset(&sp, 0, sizeof sp);
     sp.on = m->mtp || q38_df_on();
+    /* a request with a picture (3D rope positions, m->mpos) runs on the CPU (q38_forward); the
+     * MTP head and DFlash2's drafter may draft on the CUDA card, which turns 1D positions:
+     * no head drafts for it. Prompt lookup's drafts are the CPU's and stay. */
+    if (m->mpos) sp.on = 0;
     const int dmax = q38_df_on() ? Q38_SPEC_ROWS - 1 : 3;   /* DFlash2's drafter: its block, as the verify takes it */
     sp.force = q38_spec_force_mode("Q38_MTP_FORCE", getenv("Q38_MTP_FORCE"), dmax, 0, &sp.force_row);
     const char *depth = getenv("Q38_MTP_DRAFTS");
@@ -1385,6 +1389,8 @@ static int compare_reference_logits(const float *actual,const jval *expected){
 }
 
 #if !defined(QWEN38_NO_MAIN) || defined(QWEN38_TEST_SERVE)
+
+static char g_q38_mmproj_path[4096];   /* gguf.json's "mmproj", opened in main (g_q38mm) */
 
 /* ===================== coli serve mode (SERVE=1) ===================== *
  * Implements the colibri gateway wire protocol so `coli chat` / `coli web` /
@@ -3046,6 +3052,12 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     if(lone) q38c_retry(m);   /* a chain that stopped with the device alive comes back (vkc_chain_retry) */
 #endif
     encode_text_n(q->payload,(size_t)q->plen,&ids,&np); /* byte-counted prompt; qwen38 adds no BOS */
+    if(g_pending_image.present&&!lone){
+        /* a picture's answer turns by its 3D rope positions (q38_vision_attach) for as long as it
+         * decodes; a multiplexed step's rows carry one position each */
+        printf("ERROR %s BAD_IMAGE images need KV_SLOTS=1 (one conversation at a time)\n",q->id);
+        fflush(stdout); q38_pending_image_clear(); free(ids); return 0;
+    }
     if(g_pending_image.present){
         /* Le patch arrivano gia' float32 dal gateway: qui si controlla solo che
          * ce ne sia un numero intero e che la griglia le giustifichi, perche' un
@@ -3184,6 +3196,7 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
             coli_serve_write_done(stdout,q->id,&done);
         }
         fflush(stdout);
+        q38_vision_detach(m);   /* a picture's positions and rows must not reach the next request */
         free(ids);
         return 0;
     }
@@ -3781,6 +3794,8 @@ int main(int argc, char **argv) {
             const char *mt = jstr(r, "mtp");   /* the MTP head's own GGUF (unsloth's mtp-*.gguf), optional */
             char mp[4096] = "";
             if (mt && *mt) gguf_path_join(mp, sizeof mp, snap, mt);
+            const char *mm = jstr(r, "mmproj");   /* the vision tower's own GGUF (unsloth's mmproj-*.gguf), optional */
+            if (mm && *mm) gguf_path_join(g_q38_mmproj_path, sizeof g_q38_mmproj_path, snap, mm);
             free(arena);
             if (gguf_open(&g_q38gg, gp)) { fprintf(stderr, "GGUF: %s\n", g_q38gg.err); return 1; }
             if (mp[0]) {
@@ -3821,6 +3836,18 @@ int main(int argc, char **argv) {
                                     "Vulkan, the same card (COLI_VULKAN=0 keeps CUDA, those experts then on the CPU)\n");
 #endif
                 }
+            }
+        }
+    }
+    {   /* the vision tower's own GGUF: gguf.json's "mmproj", Q38_MMPROJ over it (0: none); for a
+         * safetensors directory Q38_MMPROJ stands in for the checkpoint's own tower */
+        const char *e = getenv("Q38_MMPROJ");
+        const char *mp = e ? (strcmp(e, "0") ? e : NULL) : (g_q38_mmproj_path[0] ? g_q38_mmproj_path : NULL);
+        if (mp && *mp) {
+            if (gguf_open(&g_q38mm, mp)) fprintf(stderr, "[qwen38] mmproj %s: %s; text only\n", mp, g_q38mm.err);
+            else {
+                g_q38mm_open = 1;
+                fprintf(stderr, "[gguf] mmproj %s: %d tensors\n", mp, g_q38mm.n_tensors);
             }
         }
     }
@@ -4084,6 +4111,26 @@ int main(int argc, char **argv) {
 
     q38_validate_ids(&m.c,prompt,np,"prompt_ids");
     if(is_ref) q38_validate_ids(&m.c,full,nfull,"full_ids");
+    jval *ref_image=is_ref?json_get(ref_root,"image"):NULL;
+    if(ref_image){   /* {"grid_h", "grid_w", "patches": [...]}: the oracle's one picture (tools/make_qwen4_vl_tiny.py) */
+        jval *gh=json_get(ref_image,"grid_h"),*gw=json_get(ref_image,"grid_w"),*pv=json_get(ref_image,"patches");
+        if(ref_image->t!=J_OBJ||!gh||!gw||!pv||gh->t!=J_NUM||gw->t!=J_NUM||pv->t!=J_ARR||
+           gh->num<1||gw->num<1||gh->num>4096||gw->num>4096){
+            fprintf(stderr,"%s: image needs grid_h, grid_w and patches\n",refpath);return 1;
+        }
+        const Cfg *vc=&m.c;
+        long long want=(long long)gh->num*(long long)gw->num*vc->vis_in_ch*vc->vis_temporal*vc->vis_patch*vc->vis_patch;
+        float *px=m.vis_ready&&pv->len==want?(float*)malloc((size_t)pv->len*sizeof(float)):NULL;
+        for(int i=0;px&&i<pv->len;i++)px[i]=pv->kids[i]->t==J_NUM?(float)pv->kids[i]->num:0.f;
+        if(!px||q38_vision_attach(&m,px,(int)gh->num,(int)gw->num,prompt,np)<0){
+            fprintf(stderr,"%s: the image does not fit this model (%d values, %lld expected, tower %s)\n",
+                    refpath,pv->len,want,m.vis_ready?"loaded":"absent");
+            free(px);return 1;
+        }
+        free(px);
+        fprintf(stderr,"[qwen38] oracle image: %dx%d patches, %d tokens, rope delta %d\n",
+                (int)gh->num,(int)gw->num,m.vis_rows_n,m.rope_delta);
+    }
     int total_tokens=q38_context_total(&m.c,np,n_new,"generation");
     out = malloc((size_t)total_tokens * sizeof(int));
     if(!out){fprintf(stderr,"OOM allocating generation token buffer\n");
@@ -4114,6 +4161,7 @@ int main(int argc, char **argv) {
     double t = now_s();
     generate(&m, prompt, np, n_new, out);
     double dt = now_s() - t;
+    q38_vision_detach(&m);
 
     /* DUMP=<path>: the rows went out as they were sampled (dump_logits); say how many */
     if (g_dump) { fclose(g_dump); g_dump = NULL;

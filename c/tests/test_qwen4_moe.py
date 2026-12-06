@@ -1,5 +1,7 @@
 """Unit tests for Qwen/Qwen4-35B-A3B (qwen4_moe) support across Colibri."""
 import json
+import math
+import struct
 import sys
 import tempfile
 import unittest
@@ -11,6 +13,8 @@ if str(C_DIR) not in sys.path:
     sys.path.insert(0, str(C_DIR))
 if str(C_DIR / "tools") not in sys.path:
     sys.path.insert(0, str(C_DIR / "tools"))
+if str(C_DIR / "tests") not in sys.path:
+    sys.path.insert(0, str(C_DIR / "tests"))
 
 import doctor
 import family_registry
@@ -221,6 +225,120 @@ class TestQwen4MoeSupport(unittest.TestCase):
             checks = {c["id"]: c for c in rep["checks"]}
             self.assertEqual(checks["model.family"]["status"], "pass")
             self.assertEqual(checks["model.tokenizer"]["status"], "pass")
+
+
+def _write_mmproj(path, projector="qwen3vl_merger", width=2048, deepstack=False, temporal=True):
+    """A Qwen4 mmproj as llama.cpp writes it (qwen3vl_merger), tensors zero: the importer reads
+    only its metadata and the tensors' names and shapes."""
+    from gguf_fixture import (METADATA_STRING, METADATA_UINT32, _align, _encode_string,
+                              _encode_value)
+    hidden, inter = 64, 128
+    kv = [(METADATA_STRING, "general.architecture", "clip"),
+          (METADATA_STRING, "clip.vision.projector_type", projector),
+          (METADATA_UINT32, "clip.vision.embedding_length", hidden),
+          (METADATA_UINT32, "clip.vision.block_count", 2),
+          (METADATA_UINT32, "clip.vision.feed_forward_length", inter),
+          (METADATA_UINT32, "clip.vision.attention.head_count", 4),
+          (METADATA_UINT32, "clip.vision.patch_size", 16),
+          (METADATA_UINT32, "clip.vision.spatial_merge_size", 2),
+          (METADATA_UINT32, "clip.vision.projection_dim", width)]
+    shapes = {"v.patch_embd.weight": [16, 16, 3, hidden], "v.patch_embd.bias": [hidden],
+              "v.position_embd.weight": [hidden, 36], "v.post_ln.weight": [hidden],
+              "mm.0.weight": [4 * hidden, 4 * hidden], "mm.2.weight": [4 * hidden, width]}
+    if temporal:
+        shapes["v.patch_embd.weight.1"] = [16, 16, 3, hidden]
+    if deepstack:
+        shapes["v.deepstack.0.fc1.weight"] = [4 * hidden, 4 * hidden]
+    out = b"GGUF" + struct.pack("<IQQ", 3, len(shapes), len(kv))
+    for vt, key, value in kv:
+        out += _encode_string(key) + struct.pack("<I", vt) + _encode_value(vt, value)
+    infos, offset = b"", 0
+    for name, dims in shapes.items():
+        infos += _encode_string(name) + struct.pack("<I", len(dims))
+        infos += b"".join(struct.pack("<Q", d) for d in dims) + struct.pack("<IQ", 0, offset)
+        offset = _align(offset + 4 * math.prod(dims), 32)
+    out += infos
+    out += b"\x00" * (_align(len(out), 32) - len(out)) + b"\x00" * offset
+    Path(path).write_bytes(out)
+
+
+class TestQwen4VisionImport(unittest.TestCase):
+    """coli import's mmproj link for qwen4exp/qwen4moe and the config.json qwen38 reads it with."""
+
+    META = {"general.architecture": "qwen4exp",
+            "tokenizer.ggml.tokens": ["a", "b", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]}
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name)
+        # the text part as the importer writes it: head_dim 256, 64 rotary dimensions
+        cfg = {"model_type": "qwen4_moe_text", "hidden_size": 2048, "head_dim": 256,
+               "partial_rotary_factor": 0.25,
+               "rope_parameters": {"rope_type": "default", "rope_theta": 1e7, "partial_rotary_factor": 0.25}}
+        (self.root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def mmproj(self, **kw):
+        path = self.root / "mmproj-F32.gguf"
+        _write_mmproj(path, **kw)
+        return path
+
+    def config(self):
+        return json.loads((self.root / "config.json").read_text(encoding="utf-8"))
+
+    def test_projector_table_names_the_merger(self):
+        for arch in ("qwen4exp", "qwen4moe"):
+            self.assertEqual(gguf_import.MMPROJ_PROJECTORS[arch], "qwen3vl_merger")
+
+    def test_mmproj_of_accepts_the_qwen4_tower(self):
+        self.assertEqual(gguf_import.mmproj_of(self.mmproj(), "qwen4exp"), (True, ""))
+        self.assertEqual(gguf_import.mmproj_of(self.mmproj(), "qwen4moe"), (True, ""))
+
+    def test_mmproj_of_refuses_deepstack_and_other_projectors(self):
+        ok, why = gguf_import.mmproj_of(self.mmproj(deepstack=True), "qwen4exp")
+        self.assertFalse(ok)
+        self.assertIn("deepstack", why)
+        ok, why = gguf_import.mmproj_of(self.mmproj(projector="lfm3vl"), "qwen4exp")
+        self.assertFalse(ok)
+        self.assertIn("'lfm3vl'", why)
+        ok, why = gguf_import.mmproj_of(self.root / "missing.gguf", "qwen4exp")
+        self.assertFalse(ok)
+
+    def test_vision_config_from_the_mmproj(self):
+        self.assertIsNone(gguf_import.write_qwen_vision_config(self.root, self.mmproj(), self.META))
+        cfg = self.config()
+        vc = cfg["vision_config"]
+        self.assertEqual((vc["depth"], vc["hidden_size"], vc["intermediate_size"], vc["num_heads"]), (2, 64, 128, 4))
+        self.assertEqual((vc["patch_size"], vc["spatial_merge_size"], vc["temporal_patch_size"]), (16, 2, 2))
+        self.assertEqual((vc["out_hidden_size"], vc["num_position_embeddings"]), (2048, 36))
+        self.assertEqual(vc["deepstack_visual_indexes"], [])
+        self.assertEqual(cfg["image_token_id"], 3)
+        self.assertEqual(cfg["rope_parameters"]["mrope_section"], [11, 11, 10])
+        self.assertTrue(cfg["rope_parameters"]["mrope_interleaved"])
+        self.assertEqual(cfg["model_type"], "qwen4_moe_text")   # the text part is untouched
+
+    def test_single_frame_patch_embedding(self):
+        self.assertIsNone(gguf_import.write_qwen_vision_config(self.root, self.mmproj(temporal=False), self.META))
+        self.assertEqual(self.config()["vision_config"]["temporal_patch_size"], 1)
+
+    def test_sections_come_from_the_model_metadata(self):
+        meta = dict(self.META, **{"qwen4exp.rope.dimension_sections": [12, 10, 10, 0]})
+        self.assertIsNone(gguf_import.write_qwen_vision_config(self.root, self.mmproj(), meta))
+        self.assertEqual(self.config()["rope_parameters"]["mrope_section"], [12, 10, 10])
+
+    def test_mismatches_leave_the_tower_out_without_raising(self):
+        cases = [({"width": 2560}, self.META, "2560 wide"),
+                 ({}, {"general.architecture": "qwen4exp", "tokenizer.ggml.tokens": ["a"]}, "<|image_pad|>"),
+                 ({}, dict(self.META, **{"qwen4exp.rope.dimension_sections": [16, 16, 16, 0]}), "rotary")]
+        before = (self.root / "config.json").read_text(encoding="utf-8")
+        for kw, meta, needle in cases:
+            with self.subTest(needle=needle):
+                why = gguf_import.write_qwen_vision_config(self.root, self.mmproj(**kw), meta)
+                self.assertIn(needle, why)
+                # nothing written: the directory stays a text model
+                self.assertEqual((self.root / "config.json").read_text(encoding="utf-8"), before)
 
 
 if __name__ == "__main__":
