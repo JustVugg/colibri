@@ -338,5 +338,41 @@ class StrictToolsTest(unittest.TestCase):
         text, calls, _log = self.parse(STRICT_CALL, tools)
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), STRICT_ARGS)
 
+    def test_qwen_xml_tolerates_closing_parameter_eq(self):
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "ws_write",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                    "required": ["path", "content"],
+                },
+            },
+        }]
+        reply = (
+            "<tool_call>\n"
+            "<function=ws_write>\n"
+            "<parameter=path>\n"
+            "_tools/roundtrip.txt\n"
+            "</parameter=\n"
+            "<parameter=content>\n"
+            "LINE1 const x = 1;\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        text, calls = parse_qwen_tool_calls(reply, tools)
+        self.assertEqual(text, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "ws_write")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {
+            "path": "_tools/roundtrip.txt",
+            "content": "LINE1 const x = 1;",
+        })
+
 if __name__ == "__main__":
     unittest.main()

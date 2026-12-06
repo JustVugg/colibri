@@ -182,6 +182,15 @@ int coli_cuda_vision_attention(int device, float *out, const float *qkv, int n, 
     (void)device; (void)out; (void)qkv; (void)n; (void)heads; (void)D; (void)scale;
     return 0;
 }
+int coli_cuda_vision_linear(int device, float *y, const float *x, const float *w, int S, int I, int O) {
+    (void)device; (void)y; (void)x; (void)w; (void)S; (void)I; (void)O;
+    return 0;
+}
+int coli_cuda_vision_blocks(int device, float *x, int n, int heads, int D, int inter, float eps,
+                            const float *cos_t, const float *sin_t, const ColiCudaVisBlock *blocks, int count) {
+    (void)device; (void)x; (void)n; (void)heads; (void)D; (void)inter; (void)eps; (void)cos_t; (void)sin_t; (void)blocks; (void)count;
+    return 0;
+}
 
 /* dense GEMV on a resident tensor (lm_head / DeltaNet projections placed on a
  * device). Counted, never computed: the placement tests check WHERE work
@@ -544,6 +553,12 @@ static int fcc_ew(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *c, CcBuf *e, const CcEw *
         else if (p->op == 7) Y[p->y_off + i] = A[p->a_off + i] * p->fc;
         else if (p->op == 8) Y[p->y_off + i] = A[p->a_off + i] + E[p->e_off + i % p->D] * B[p->b_off + i];
         else if (p->op == 12) Y[p->y_off + i] = A[p->a_off + i] * fcc_sig(B[p->b_off + i / p->D]);
+        else if (p->op == 14) {
+            int W = p->C * p->D, r = i / W, rem = i - r * W, k = rem / p->D, d = rem - k * p->D;
+            float t = (p->flags & 1) ? B[p->b_off + r * p->D + d] : 0.f;
+            if (p->flags & 2) { float g = (p->flags & 4) ? fcc_sig(E[p->e_off + r * p->e_row]) : 1.f; t = t + g * Cc[p->c_off + r * p->D + d]; }
+            Y[p->y_off + i] += A[p->a_off + r * p->C + k] * t;
+        }
         else return 0;
     }
     return 1;

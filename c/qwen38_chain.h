@@ -1107,7 +1107,8 @@ static int q38c_attention(Q38Chain *ch, Model *m, Layer *l, int i, int n, int pb
         float *pc = (float *)vkc_ptr(ch->pcs);
         float theta = i < c->layers ? c->theta : c->mtp_theta;   /* the MTP head has its own RoPE base */
         if (half) for (int b = b0; b < nb; b++) for (int j = 0; j < half; j++) {
-            float ang = (float)(b * R) / powf(theta, (float)(2 * j) / c->rotary_dim);
+            /* a picture's 3D position for a layer's block (q38_rope_at; the head drafts none for it) */
+            float ang = (i < c->layers ? q38_rope_at(m, b * R, j) : (float)(b * R)) / powf(theta, (float)(2 * j) / c->rotary_dim);
             pc[((b - b0) * half + j) * 2] = cosf(ang); pc[((b - b0) * half + j) * 2 + 1] = sinf(ang);
         }
         VkcQsa pp = {0, ID, R, b0, half, 0, 0, 0, 0, 0, 0, 0, 0, c->eps, 0, (int)ch->o_ikn[i], 0, nb - b0};
@@ -1351,7 +1352,7 @@ static int q38c_forward_lm(Model *m, Q38Chain *ch, const int *ids, int S, int po
     float *cs_all = half ? malloc((size_t)S * half * 2 * sizeof(float)) : NULL;   /* every row's angles, once */
     if (half && !cs_all) return 0;
     for (int r = 0; half && r < S; r++) for (int j = 0; j < half; j++) {
-        float ang = (float)(pos_base + r) / powf(c->theta, (float)(2 * j) / c->rotary_dim);
+        float ang = q38_rope_at(m, pos_base + r, j) / powf(c->theta, (float)(2 * j) / c->rotary_dim);
         cs_all[((size_t)r * half + j) * 2] = cosf(ang); cs_all[((size_t)r * half + j) * 2 + 1] = sinf(ang);
     }
     int r = q38c_lm_layers(m, ch, ids, S, pos_base, nlogits, hyper_h, want_streams, rows, cs_all);
@@ -1913,7 +1914,8 @@ static int q38c_forward_seg(Model *m, Q38Chain *ch, const int *ids, int S, int p
         if (half) {
             float *cs = (float *)vkc_ptr(ch->cs);
             for (int s = 0; s < n; s++) for (int j = 0; j < half; j++) {
-                float ang = (float)(mx ? mx[c0 + s].pos : pb + s) / powf(c->theta, (float)(2 * j) / c->rotary_dim);
+                /* a picture's rows by their 3D positions (q38_rope_at); a multiplexed step's rows never hold one */
+                float ang = (mx ? (float)mx[c0 + s].pos : q38_rope_at(m, pb + s, j)) / powf(c->theta, (float)(2 * j) / c->rotary_dim);
                 cs[(s * half + j) * 2] = cosf(ang); cs[(s * half + j) * 2 + 1] = sinf(ang);
             }
         }

@@ -27,6 +27,8 @@ for /f "usebackq skip=1 delims=" %%c in (`nvidia-smi -i 0 --query-gpu=compute_ca
 echo(%CC%| findstr /r "^[0-9][0-9]*\.[0-9][0-9]*$" >nul 2>&1
 if errorlevel 1 goto arch_default
 for /f "tokens=1,2 delims=." %%a in ("%CC%") do set "CUDA_ARCH=sm_%%a%%b"
+if /i "%CUDA_ARCH%"=="sm_120" set "CUDA_ARCH=sm_120a"
+if /i "%CUDA_ARCH%"=="sm_100" set "CUDA_ARCH=sm_100a"
 if not "%CUDA_ARCH%"=="" goto have_arch
 :arch_default
 echo WARNING: could not detect GPU compute capability; defaulting to sm_120.>&2

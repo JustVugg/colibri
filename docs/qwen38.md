@@ -14,6 +14,58 @@ of three Gated DeltaNet layers and one Qwen Sparse Attention layer. Every layer
 uses a four-branch gated residual and a 512-expert top-10 MoE plus one shared
 expert.
 
+## Qwen4-35B-A3B
+
+The same engine runs [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B): 35B parameters with 3B
+active, 40 layers (three Gated DeltaNet layers and one Qwen Sparse Attention layer, ten times), 256 routed
+experts of which 8 a token plus a shared one, a 20B n-gram embedding read a few rows a token, a vision tower
+and an MTP head. It reads three forms of it as they are published:
+
+- **unsloth's GGUFs** ([unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)),
+  from UD-IQ1_M to Q8_0. Every build's second file is the n-gram table (IQ4_NL up to UD-Q4_K_XL); the
+  tower is `mmproj-F16.gguf`, found next to the model by the import.
+- **ISTA-DASLab's GSQ-RCO GGUFs**
+  ([ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)):
+  IQ2_S, Q2_K_XL, IQ3_XXS and IQ3_S, a quantization type chosen for every tensor (the experts from IQ1_S
+  to IQ3_S, the dense tensors from IQ4_XS to Q8_0). The repository ships the n-gram table once for every
+  build, in `ngram/` at BF16 or Q8_0, and `coli import` links it under the build's second file name (the
+  BF16 one when both are there); the tower is `mmproj-Qwen4-35B-A3B-BF16.gguf`.
+- **The official FP8 checkpoint** ([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8))
+  from its safetensors, the tokenizer from its `tokenizer-compat/` folder.
+
+```bash
+./coli import Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --out qwen4.colibri
+./coli serve --model qwen4.colibri
+```
+
+The setup downloads two of them by name: `--model qwen4-35b` (unsloth's UD-Q4_K_XL, 37 GB with the n-gram
+table and the tower) and `--model qwen4-35b-iq3` (ISTA-DASLab's IQ3_XXS with the n-gram table at Q8_0,
+38 GB, 14 GB of it the weights a card holds, against UD-Q4_K_XL's 24). Qwen4's chat template is the gateway's own, byte
+for byte the checkpoint's, with `reasoning_effort` from `off` to `xhigh`; tool calls are its XML.
+
+Measured on machine D of the README (RTX PRO 4000 Blackwell 24 GB, i5-13500, 62 GB), decode tok/s:
+
+| | UD-Q4_K_XL | GSQ-RCO IQ3_XXS | official FP8 |
+|---|---|---|---|
+| CUDA chain, the card as it comes | 78-106 | 105-132 (IQ2_S: 118-140) | 17-61 |
+| CUDA with RadixArk's DFlash2 drafter (`COLI_DFLASH`) | 72-133 | | |
+| CUDA, `--vram 8`, 131072 positions | 29-39 | | |
+| Vulkan | 61-65 | 79-80 | |
+| CPU | 9.6-13 | | 7.1-10.8 |
+
+ISTA-DASLab's builds hold their weights whole on the 24 GB card, which is why they decode faster than
+UD-Q4_K_XL there; a first request with Vulkan fills the card with the experts and runs slower. A chat of ten
+turns at 131072 positions with `--vram 8` kept the chain on the card at 30-50 tok/s. The
+DFlash2 drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2))
+accepted 1.73 tokens a forward against the MTP head's 1.59 (3.54 against 2.06 on code).
+
+**Pictures** run on the card as Qwen3.6's do: the tower's blocks on the CUDA card
+(`COLI_CUDA_VISION=0` keeps them on the CPU) and the CUDA and Vulkan chains turn a picture's rows by
+their 3D positions (interleaved M-RoPE), so the prompt and the answer stay on the card; the MTP head and
+the drafter draft none for a picture. On machine D a 448 x 448 picture's first token comes in 0.6 s,
+a 1280 x 960 one's in 1.9 s, and the answer at the text's speed. An IMAGE frame takes up to 1 GiB of patches (the
+processor's window goes to 16.7 megapixels); with Vulkan the tower runs on the CPU.
+
 ## Download and run
 
 Pin the checkpoint revision so a later upstream update cannot silently change
@@ -785,7 +837,15 @@ GPU step turns the layer off and the CPU continues from what the card holds.
 Opt-in; `tests/test_qwen38_dn_gpu.c` (`make qwen38-dn-gpu-check`) runs the tiny
 fixture's oracle with the layers on the fake card.
 
-### The chain on the card (`COLI_CUDA_CHAIN=1`)
+### The chain on the card (`COLI_CUDA_CHAIN`)
+
+On by default for a GGUF and for native FP8 experts once the CUDA tier took them;
+`COLI_CUDA_CHAIN=0` turns it off (the measurement below is the FP8 checkpoint).
+With the chain on, the MTP head's routed experts reach the card from a GGUF only
+(`q38cc_head_card`), and where they did not the engine turns speculative decoding
+with the head off (its drafts cost more than they save there; one line says so).
+So on an FP8 checkpoint the default chain leaves MTP off: `Q38_MTP=1` drafts
+anyway, `COLI_CUDA_CHAIN=0` keeps the head drafting on the CPU path as before.
 
 The CUDA twin of the Vulkan chain (`qwen38_chain.h`), on the same ops table qwen36's
 chain uses (`cuda_chain.h`, docs/qwen36-cuda-tier.md "The dense chain on the card"), in
@@ -1093,7 +1153,8 @@ placeholder.
 N is not a constant. The resolution is dynamic, so the placeholder count comes
 from the grid the preprocessor chose, and the engine **refuses** a request where
 the prompt and the grid disagree rather than guessing which vectors go where.
-`Q38_MAX_IMAGE_TOKENS` caps it; a 1080p photo is 2040 tokens without one.
+`Q38_MAX_IMAGE_TOKENS` caps it, 2048 unless set: a 1920 x 1080 picture (2040 tokens) goes whole, a larger
+one is shrunk to fit, not cropped.
 
 ```
 make -C c qwen38-vision-serve-check
@@ -1112,3 +1173,62 @@ make the server open a connection of the sender's choosing.
 
 One image per request for now -- the engine holds a single pending image, and a
 second arriving before its `SUBMIT` drops the first and says so.
+
+### Positions and the mmproj
+
+**An image moves the positions.** transformers gives a prompt with a picture
+three position axes (`get_rope_index`): the placeholders take their row and
+column in the merged grid, and the text after the picture resumes at
+`start + max(grid)` rather than after all of them, so every later token sits
+`rope_delta` places from its index. The rotary frequencies are split between
+the axes by `rope_parameters.mrope_section` (`[11, 11, 10]` unless the config
+names one), interleaved. The engine now does the same: `q38_vision_attach`
+computes the three positions once per image, and every rotation of a layer --
+the queries and keys, the QSA indexer's, its pooled keys at their block's first
+row -- reads them. Before, the placeholders took 1D positions; a random fixture
+answers regardless, so `qwen38-vision-serve-check` could not see it.
+
+```
+make -C c qwen4-vl-tiny-check
+```
+
+holds the engine to `Qwen4MoeForConditionalGeneration` token for token with one
+image (4 x 8 patches): 16/16, cosine 1.0 on the last logits. The generator also
+runs transformers with 1D positions and refuses the fixture unless the tokens
+differ (11/16 match), so an engine without M-RoPE fails `ref.json`: this
+engine with its positions forced to 1D gives transformers' 1D tokens, 11/16.
+
+What it costs and changes:
+
+- **Without an image nothing changes**: no positions are attached and the text
+  path is the one it was, bit for bit.
+- **With an image the forward runs on the CPU.** The Vulkan and CUDA chains
+  compute their rotation angles from one position, so a prompt with an image
+  takes each chain's CPU step (`q38c_cpu_step`, `q38cc_cpu_step`) until the image
+  is detached. Slower, the same numbers as the CPU.
+- **No drafts beside an image.** The MTP head and DFlash rotate with one
+  position; with an image attached they draft nothing, the lookup drafter
+  stays.
+- **`KV_SLOTS` > 1 refuses an image** (`BAD_IMAGE`): the positions belong to one
+  conversation.
+- **Qwen3.8 changes too**: its images now take the positions transformers gives
+  them, so its answers about a picture differ from before this change.
+
+**The tower from an mmproj.** llama.cpp ships Qwen4's tower as its own GGUF
+(`mmproj-*.gguf`, projector `qwen3vl_merger`, tensors `v.*` and `mm.0`/`mm.2`).
+`coli import` links one found next to the model (or named with `--mmproj`) for
+`qwen4exp` and `qwen4moe`, and writes `vision_config`, `image_token_id` (the
+vocabulary's `<|image_pad|>`) and the M-RoPE sections (the GGUF's
+`rope.dimension_sections`) into `config.json`. A tower with deepstack mergers
+(Qwen3-VL's) is refused; one whose rows are not the model's width, a vocabulary
+without `<|image_pad|>` or sections that do not cover the rotary dimensions leave
+the tower out with a warning, and the directory serves text. The engine opens
+the file `gguf.json` names, or the one `Q38_MMPROJ` names (`0`: none), and reads
+the tower's tensors from it in place of the checkpoint's; the patch embedding's
+two frames (`v.patch_embd.weight` and `.weight.1`) become the checkpoint's one
+kernel. The tower stays resident in F32: Qwen4-35B-A3B's (27 blocks of 1152 and
+a 2048-wide merger, ~447M weights) adds about 1.8 GB of RAM and its load time to
+every run that links it, so a text-only run sets `Q38_VISION=0` or
+`Q38_MMPROJ=0`. `qwen4-vl-tiny-check` runs the fixture both ways: the tower from the
+checkpoint, and a copy of the checkpoint without it plus the same tower written
+as an mmproj.

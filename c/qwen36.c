@@ -812,6 +812,7 @@ static int load_tokenizer_gguf(const gguf_ctx *g){
     g_pretok_flint = pre && !strcmp(pre, "flint");
     g_pretok_o200k = g_ignore_merges = pre && (!strcmp(pre, "gpt-4o") || !strcmp(pre, "llama4"));   /* tiktoken's split and rule */
     if (pre && !strcmp(pre, "lfm2")) g_pretok_d3 = g_ignore_merges = 1;   /* LFM3: digits by three, whole pieces first */
+    if (pre && !strcmp(pre, "qwen4")) g_ignore_merges = 1;   /* Qwen4: Qwen3.5's split, tiktoken-encoded (whole pieces first) */
     int n = (int)tk->n;
     const int32_t *types = (ty && ty->type == GGUF_T_ARRAY && (ty->atype == GGUF_T_I32 || ty->atype == GGUF_T_U32) && ty->n == tk->n)
                            ? (const int32_t *)ty->arr : NULL;
@@ -4081,6 +4082,15 @@ static int q36_vis_device(float *out, const float *in, const Q38Linear *l, int r
 static int q36_vis_device_attention(float *att, const float *qkv, int n, int heads, int D, float scale) {
     return qt_vision_attention(att, qkv, n, heads, D, scale);
 }
+/* the blocks whole on the card (qt_vision_blocks): x crosses once each way, not every matrix */
+static int q36_vis_device_blocks(float *x, const Q38Vision *v, int l0, int l1, int n, const float *cos_t, const float *sin_t) {
+    const int count = l1 - l0;
+    const float **mats = count > 0 ? (const float **)malloc((size_t)count * Q38V_BLOCK_MATS * sizeof *mats) : NULL;
+    int ok = mats && q38v_block_mats(v, l0, l1, mats) &&
+             qt_vision_blocks(x, n, v->heads, v->head_dim, v->inter, v->eps, cos_t, sin_t, mats, count);
+    free(mats);
+    return ok;
+}
 #endif
 static int q36_vision_attach(Model *m, const float *patches, int grid_h, int grid_w,
                              const int *ids, int n) {
@@ -4123,6 +4133,7 @@ static int q36_vision_attach(Model *m, const float *patches, int grid_h, int gri
         const char *e = getenv("COLI_CUDA_VISION");
         q38v_device_linear = qt_ready() && !(e && *e == '0') ? q36_vis_device : NULL;
         q38v_device_attention = q38v_device_linear ? q36_vis_device_attention : NULL;
+        q38v_device_blocks = q38v_device_linear ? q36_vis_device_blocks : NULL;
         if (q38v_device_linear) where = "the CUDA card";
     }
 #endif
@@ -8529,10 +8540,10 @@ static void q36_seq_swap(Model *m, Q36Seq *q);   /* below: a chain swaps a conve
  * mirrors at the context's length when it opens and keeps them: no place grows, shrinks or takes
  * another's mirrors while conversations run. Before, a place started at 2048 positions and doubled as
  * its conversation grew, taking the room from the least recently used places' mirrors and then from
- * the expert tier, mid-answer. As many places as half the device's free memory holds when the tier is
- * sized (the tier keeps that room out of its experts); past them a conversation takes the least
- * recently used place, its state through the host, as when the device has no room for one more.
- * es: the mirrors' element size; avail: the device's free memory then. */
+ * the expert tier, mid-answer. As many places as half of `avail` holds, the room past every expert the
+ * card can take (q36c_places_bytes, q36cc_places_reserve: a card short of its experts plans the chain's
+ * own place alone and room for 2048-row prompt chunks, #3247); past them a conversation takes the least recently used place, its state
+ * through the host, as when the device has no room for one more. es: the mirrors' element size. */
 static int g_q36_places_plan = -1;
 /* KV_SLOTS: the slots whose requests run now (serve_mux keeps it). A place a running conversation holds is never
  * handed to another conversation (q36c_conv_get, q36cc_conv_get), and a request that finds no place waits for one
@@ -8695,7 +8706,7 @@ static void q36_df_attach(Model *m) {
     }
     if (getenv("Q36_MTP") && !strcmp(getenv("Q36_MTP"), "1"))
         fprintf(stderr, "[dflash] COLI_DFLASH and Q36_MTP=1: the drafter drafts, the MTP head stays off\n");
-    df_load(&g_q36_df, dir, m->c.hidden, m->c.vocab, ch->dev, ch->t_lm, q36_df_embed, m);
+    df_load(&g_q36_df, dir, m->c.hidden, m->c.vocab, ch->dev, ch->t_lm, q36_df_embed, m, m->c.n_layers, 0);
 }
 static int q36_df_on(void) { return g_q36_df.on; }
 static int q36_draft_ready(int pos) { return g_q36_df.on ? df_ready(&g_q36_df, pos) : q36_mtp_ready(pos); }
@@ -12526,6 +12537,7 @@ static void vk_tier_start(Model *m, const char *snap, int cap, int expert_is_int
         gu = (VktFmt){gs ? VKT_SRC_I8_GS : VKT_SRC_I8_ROW, gs}; dn = gu;
     }
     int64_t ng = (int64_t)c->inter * q36_eh(c);
+    const size_t chain_own = g_vk_chain ? q36c_late_bytes(m, coli_kv_plan() || qwen36_max_ctx() < Q36C_KV_START ? qwen36_max_ctx() : Q36C_KV_START) : 0;
     size_t slot = g_vk_slot_bytes = g_gguf ? (size_t)m->gqe_max
                 : (size_t)(xf_mode(m) ? (2 * ng + ng) / 2 : 3 * ng) +
                   (size_t)(2 * scale_count_gu(c) + scale_count_d(c)) * sizeof(float);
@@ -12537,8 +12549,7 @@ static void vk_tier_start(Model *m, const char *snap, int cap, int expert_is_int
                     .ram_floor = slot * (size_t)c->topk * (size_t)c->n_layers, .ram_given = vk_ram_given,
                     .ram_later = q36_kv_later(m) + q36_ps_plan(m),
                     .dense_bytes = vk_dense_bytes(m), .stage = g_vk_chain,
-                    .chain_bytes = g_vk_chain ? q36c_late_bytes(m, coli_kv_plan() || qwen36_max_ctx() < Q36C_KV_START ? qwen36_max_ctx() : Q36C_KV_START)
-                                                + q36c_places_bytes(m) : 0,
+                    .chain_bytes = g_vk_chain ? chain_own + q36c_places_bytes(m, chain_own + vk_dense_bytes(m) + slot * (size_t)c->n_experts * (size_t)c->n_layers) : 0,
                     .in_ram = vk_in_ram, .ram_ctx = m,
                     .load = vk_load, .release = vk_release, .load_ctx = m,
                     .layer_gate_up = lgu, .layer_down = ldn};
