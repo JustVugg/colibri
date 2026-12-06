@@ -88,11 +88,14 @@ rem lands next to colibri.exe.
 pushd "%~dp0"
 
 echo Building coli_cuda.dll for %CUDA_ARCH% ...
-rem -Xcompiler=-W3 sets the MSVC host-compiler warning level.
-"%NVCC%" -O3 -std=c++17 -arch=%CUDA_ARCH% -Xcompiler=-W3 -shared ^
+rem -Xcompiler=-W3 sets the MSVC host-compiler warning level. The sources and
+rem -ftz=false are the Makefile's `cuda-dll`: without cuda_chain.cu the DLL has
+rem no chain export, and every engine that asks for it logs "the CUDA backend
+rem has no chain (an older DLL)" and takes the per-matrix path.
+"%NVCC%" -O3 -std=c++17 -ftz=false -arch=%CUDA_ARCH% -Xcompiler=-W3 -shared ^
     %CCBIN_FLAG% %UNSUPPORTED_FLAG% ^
     -DCOLI_CUDA_BUILDING_DLL %CUDA_LIB% -lcudart ^
-    backend_cuda.cu -o coli_cuda.dll
+    backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda_ink.cu -o coli_cuda.dll
 set "RC=%ERRORLEVEL%"
 
 popd
