@@ -1165,6 +1165,9 @@ the tower out with a warning, and the directory serves text. The engine opens
 the file `gguf.json` names, or the one `Q38_MMPROJ` names (`0`: none), and reads
 the tower's tensors from it in place of the checkpoint's; the patch embedding's
 two frames (`v.patch_embd.weight` and `.weight.1`) become the checkpoint's one
-kernel. `qwen4-vl-tiny-check` runs the fixture both ways: the tower from the
+kernel. The tower stays resident in F32: Qwen4-35B-A3B's (27 blocks of 1152 and
+a 2048-wide merger, ~447M weights) adds about 1.8 GB of RAM and its load time to
+every run that links it, so a text-only run sets `Q38_VISION=0` or
+`Q38_MMPROJ=0`. `qwen4-vl-tiny-check` runs the fixture both ways: the tower from the
 checkpoint, and a copy of the checkpoint without it plus the same tower written
 as an mmproj.
