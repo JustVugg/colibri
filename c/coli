@@ -494,7 +494,9 @@ def require_model(model, file="tokenizer.json", engine=None, target="", build="c
         sys.exit(f"{C.yel}no model directory given.{C.r}\n  {NO_MODEL_HINT}")
     if not os.path.isdir(model):
         sys.exit(f"{C.yel}model not found:{C.r} {model}\n  set COLI_MODEL or use --model")
-    if file and not os.path.exists(os.path.join(model, file)):
+    if file and not os.path.exists(os.path.join(model, file)) and not (
+        file == "tokenizer.json" and os.path.exists(os.path.join(model, "tokenizer-compat", "tokenizer.json"))
+    ):
         sys.exit(f"{C.yel}{file} is missing from {model}{C.r}")
     if engine and not os.path.exists(engine):
         label = f"{target} " if target else ""

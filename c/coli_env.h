@@ -190,6 +190,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_CHAIN_QKV", CE_STR, CE_OLMOE, 0, NULL},
     {"COLI_CUDA_CHAIN_ROUTER_GATE", CE_STR, CE_QWEN, 0, NULL},
     {"COLI_CUDA_CHAIN_ROWS", CE_INT, CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_MIMO, 0, NULL},
+    {"COLI_CUDA_CHAIN_SERVE_LAG", CE_BOOL, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_SERVE_THREADS", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_STAGE_RING", CE_BOOL, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_TEST", CE_BOOL, CE_QWEN, 0, NULL}, /* Presence enables test-mode kernel settings, including when set to 0. Default unset. */

@@ -57,6 +57,7 @@ typedef struct {
     uint16_t *A, *B;                         /* the codebooks, bf16 [V][rank] */
     int *ids; int ids_cap, len;              /* the tokens of the positions the cache holds, [0, len) */
     int fed;                                 /* rows df_ctx took since the last df_note */
+    double inv_freq[256];                    /* precomputed theta^(-2j/hd) for df_angles */
     unsigned long long blocks, ctx_rows; double ms, ctx_ms;
 } DfDrafter;
 
@@ -149,6 +150,8 @@ static int df_load(DfDrafter *d, const char *dir, int D, int V, int dev, ColiCud
         d->eps = (float)eps->num; d->theta = (float)th->num; d->nt = tl->len;
         for (int i = 0; ok && i < d->nt && i < DF_MAX_T; i++) ok = tl->kids[i]->t == J_NUM && (d->tl[i] = (int)tl->kids[i]->num) >= 0;
     }
+    jval *isc = cfg ? json_get(cfg, "is_causal") : NULL;
+    int cfg_causal = (isc && isc->t == J_BOOL && isc->boolean) ? 1 : 0;
     json_free(cfg); free(arena); free(txt);
     if (!ok) { fprintf(stderr, "[dflash] %s: not a DFlash2 drafter's config (dflash_config and its fields)\n", path); return 0; }
     if (d->D != D || d->V != V || d->L < 1 || d->L > DF_MAX_L || d->nt < 1 || d->nt > DF_MAX_T || d->bs < 2 || d->bs > DF_MAX_B ||
@@ -161,7 +164,9 @@ static int df_load(DfDrafter *d, const char *dir, int D, int V, int dev, ColiCud
     const char *e = getenv("COLI_DFLASH_SELECT");
     d->select = !(e && *e == '0');
     e = getenv("COLI_DFLASH_CAUSAL");
-    d->causal = e && *e == '1';
+    d->causal = (e && *e) ? (*e == '1') : cfg_causal;
+    for (int j = 0; j < d->hd / 2 && j < 256; j++)
+        d->inv_freq[j] = pow((double)d->theta, -2.0 * j / d->hd);
     shards S; memset(&S, 0, sizeof S);
     st_init(&S, dir);
     const int Dm = d->D, hd = d->hd, Ln = d->L;
@@ -286,19 +291,21 @@ static void df_angles(const DfDrafter *d, int pos0, int n, float *cs) {
     const int half = d->hd / 2;
     for (int s = 0; s < n; s++)
         for (int j = 0; j < half; j++) {
-            double inv = pow((double)d->theta, -2.0 * j / d->hd), ang = (double)(pos0 + s) * inv;
+            double inv = j < 256 ? d->inv_freq[j] : pow((double)d->theta, -2.0 * j / d->hd);
+            double ang = (double)(pos0 + s) * inv;
             cs[(s * half + j) * 2] = (float)cos(ang); cs[(s * half + j) * 2 + 1] = (float)sin(ang);
         }
 }
 /* rows (n, at positions pos0..) of a layer's K and V scratch into its cache */
 static int df_store(DfDrafter *d, int l, CcBuf *k, CcBuf *v, int n, int pos0) {
-    const int KV = d->KV, hd = d->hd;
-    CcRegion *rg = (CcRegion *)malloc(sizeof *rg * (size_t)n * KV);
+    const int KV = d->KV, hd = d->hd, tot = n * KV;
+    CcRegion stk[128];
+    CcRegion *rg = tot <= 128 ? stk : (CcRegion *)malloc(sizeof *rg * (size_t)tot);
     if (!rg) return 0;
     for (int s = 0; s < n; s++) for (int h = 0; h < KV; h++)
         rg[s * KV + h] = (CcRegion){(((size_t)l * KV + h) * d->cap + pos0 + s) * hd, ((size_t)s * KV + h) * hd, (size_t)hd};
-    int ok = cc_copy_regions(d->kc, k, rg, n * KV) && cc_copy_regions(d->vc, v, rg, n * KV);
-    free(rg);
+    int ok = cc_copy_regions(d->kc, k, rg, tot) && cc_copy_regions(d->vc, v, rg, tot);
+    if (rg != stk) free(rg);
     return ok;
 }
 static int df_norm(DfDrafter *d, CcBuf *x, size_t xo, int rows, int D, int per_row, size_t w_off, CcBuf *y, size_t yo) {
@@ -362,43 +369,44 @@ static int df_draft(DfDrafter *d, const float *emb, int tok, int pos, int kmax, 
     if (!df_ready(d, pos) || kmax < 1) return 0;
     double t0 = now_s();
     const int B = d->bs, D = d->D, hd = d->hd, H = d->H, KV = d->KV, qo = H * hd, I = d->I, V = d->V, K = d->topk, G = d->G;
-    float *rows = (float *)cc_ptr(d->up), *cs = rows + (size_t)B * D;   /* mapped: a kernel copies them (see df_ctx) */
+    const int R = kmax < B - 1 ? kmax : B - 1;
+    const int Bf = d->causal ? (R + 1) : B;
+    float *rows = (float *)cc_ptr(d->up), *cs = rows + (size_t)Bf * D;   /* mapped: a kernel copies them (see df_ctx) */
     memcpy(rows, emb, (size_t)D * sizeof(float));
-    for (int r = 1; r < B; r++) memcpy(rows + (size_t)r * D, d->mask_row, (size_t)D * sizeof(float));
-    df_angles(d, pos, B, cs);
-    int ok = cc_begin() && cc_copy(d->h, 0, d->up, 0, (size_t)B * D) && cc_copy(d->cs, 0, d->up, (size_t)B * D, (size_t)B * hd);
-    CcEw add = {CC_EW_ADD, B * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-    CcEw sw = {CC_EW_SWIGLU, B * I, I, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    for (int r = 1; r < Bf; r++) memcpy(rows + (size_t)r * D, d->mask_row, (size_t)D * sizeof(float));
+    df_angles(d, pos, Bf, cs);
+    int ok = cc_begin() && cc_copy(d->h, 0, d->up, 0, (size_t)Bf * D) && cc_copy(d->cs, 0, d->up, (size_t)Bf * D, (size_t)Bf * hd);
+    CcEw add = {CC_EW_ADD, Bf * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    CcEw sw = {CC_EW_SWIGLU, Bf * I, I, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
     for (int l = 0; ok && l < d->L; l++) {
         DfLayer *y = &d->ly[l];
         /* the two convolutions of a sublayer: pre on its normed input, post on its output, the
          * coefficients' corrections both from the normed input's projection */
-        CcDfConv pre = {B, D, B, d->gs, 0, D, 0, 4 * G, G, 1, 0, D, (int)y->o_acb, 0};
+        CcDfConv pre = {Bf, D, Bf, d->gs, 0, D, 0, 4 * G, G, 1, 0, D, (int)y->o_acb, 0};
         CcDfConv post = pre; post.kp_off = 2 * G; post.b_off = (int)y->o_acb + 2 * D;
-        CcAttn at = {d->causal ? B : 1, H, KV, hd, d->causal ? pos : pos + B - 1, d->cap, 0, qo, hd, 0, 0, 0, 0, 0, qo, 0, 0,
+        CcAttn at = {d->causal ? Bf : 1, H, KV, hd, d->causal ? pos : pos + Bf - 1, d->cap, 0, qo, hd, 0, 0, 0, 0, 0, qo, 0, 0,
                      1.f / sqrtf((float)hd), (int)((size_t)l * KV * d->cap * hd), (int)((size_t)l * KV * d->cap * hd)};
-        ok = df_norm(d, d->h, 0, B, D, 1, y->o_ln1, d->n, 0) && cc_matmul(y->acp, d->n, 0, d->kp, 0, B) &&
+        ok = df_norm(d, d->h, 0, Bf, D, 1, y->o_ln1, d->n, 0) && cc_matmul(y->acp, d->n, 0, d->kp, 0, Bf) &&
              cc_dfconv(d->n, d->kp, d->prm, d->a, &pre) &&
-             cc_matmul(y->q, d->a, 0, d->qb, 0, B) && cc_matmul(y->k, d->a, 0, d->kb, 0, B) && cc_matmul(y->v, d->a, 0, d->vb, 0, B) &&
-             df_norm(d, d->qb, 0, B, hd, H, y->o_qn, d->qb, 0) && df_norm(d, d->kb, 0, B, hd, KV, y->o_kn, d->kb, 0) &&
-             df_rope(d->qb, d->cs, B, H, hd) && df_rope(d->kb, d->cs, B, KV, hd) && df_store(d, l, d->kb, d->vb, B, pos);
+             cc_matmul(y->q, d->a, 0, d->qb, 0, Bf) && cc_matmul(y->k, d->a, 0, d->kb, 0, Bf) && cc_matmul(y->v, d->a, 0, d->vb, 0, Bf) &&
+             df_norm(d, d->qb, 0, Bf, hd, H, y->o_qn, d->qb, 0) && df_norm(d, d->kb, 0, Bf, hd, KV, y->o_kn, d->kb, 0) &&
+             df_rope(d->qb, d->cs, Bf, H, hd) && df_rope(d->kb, d->cs, Bf, KV, hd) && df_store(d, l, d->kb, d->vb, Bf, pos);
         if (d->causal) ok = ok && cc_attn(d->qb, d->kc, d->vc, d->att, d->qb, NULL, &at);
-        else for (int r = 0; ok && r < B; r++) {   /* every row sees the whole block: one query at the block's end */
+        else for (int r = 0; ok && r < Bf; r++) {   /* every row sees the whole block: one query at the block's end */
             CcAttn a1 = at; a1.q_off = r * qo; a1.o_off = r * qo;
             ok = cc_attn(d->qb, d->kc, d->vc, d->att, d->qb, NULL, &a1);
         }
-        ok = ok && cc_matmul(y->o, d->att, 0, d->t, 0, B) && cc_dfconv(d->t, d->kp, d->prm, d->a, &post) &&
+        ok = ok && cc_matmul(y->o, d->att, 0, d->t, 0, Bf) && cc_dfconv(d->t, d->kp, d->prm, d->a, &post) &&
              cc_ew(d->h, d->h, d->a, NULL, NULL, &add);
         pre.b_off = (int)y->o_mcb; post.b_off = (int)y->o_mcb + 2 * D;
-        ok = ok && df_norm(d, d->h, 0, B, D, 1, y->o_ln2, d->n, 0) && cc_matmul(y->mcp, d->n, 0, d->kp, 0, B) &&
+        ok = ok && df_norm(d, d->h, 0, Bf, D, 1, y->o_ln2, d->n, 0) && cc_matmul(y->mcp, d->n, 0, d->kp, 0, Bf) &&
              cc_dfconv(d->n, d->kp, d->prm, d->a, &pre) &&
-             cc_matmul(y->gate, d->a, 0, d->g, 0, B) && cc_matmul(y->up, d->a, 0, d->u, 0, B) &&
-             cc_ew(d->sw, d->g, d->u, NULL, NULL, &sw) && cc_matmul(y->down, d->sw, 0, d->t, 0, B) &&
+             cc_matmul(y->gate, d->a, 0, d->g, 0, Bf) && cc_matmul(y->up, d->a, 0, d->u, 0, Bf) &&
+             cc_ew(d->sw, d->g, d->u, NULL, NULL, &sw) && cc_matmul(y->down, d->sw, 0, d->t, 0, Bf) &&
              cc_dfconv(d->t, d->kp, d->prm, d->a, &post) && cc_ew(d->h, d->h, d->a, NULL, NULL, &add);
     }
     /* the masks' rows the verify can take (the block's every row went through the layers: each sees the
      * others): the drafter's norm, the target's lm_head, the candidates */
-    const int R = kmax < B - 1 ? kmax : B - 1;
     ok = ok && df_norm(d, d->h, (size_t)D, R, D, 1, d->o_norm, d->fin, 0) && cc_matmul(d->lm, d->fin, 0, d->lg, 0, R);
     if (d->select) {
         CcDfTopk tk = {R, V, K, 0, V, 0, 2 * K, DF_TOPK_SPLIT};
