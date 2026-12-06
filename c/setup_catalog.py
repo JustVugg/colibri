@@ -242,7 +242,7 @@ CATALOG = (
         # ISTA-DASLab's mixed-precision build (99.6% of the base model's task average on their card): the experts
         # 12.1 GB, the dense part 1.9 GB; the n-gram table at Q8_0 (21.8 GB) shipped apart, which the import links
         ram_min_gb=8, ram_good_gb=18, dense_gb=1.9, rank=40, size_class="small",
-        summary="Qwen4-35B-A3B in 3.25 bits a weight (ISTA-DASLab's GSQ-RCO), for 16 GB cards; pictures and tools",
+        summary="Qwen4-35B-A3B in 3.25 bits a weight, 14 GB of weights (ISTA-DASLab's GSQ-RCO); pictures and tools",
         post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.4.0", doc="docs/qwen38.md#qwen4-35b-a3b",
         resident_gb=3.42, experts_gb=12.11, dense_read_gb=1.91, active_gb=2.29, layers=40,
         # listed, never the setup's own pick until its speed off the card is measured (CPU, hybrid)

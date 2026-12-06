@@ -40,7 +40,7 @@ and an MTP head. It reads three forms of it as they are published:
 
 The setup downloads two of them by name: `--model qwen4-35b` (unsloth's UD-Q4_K_XL, 37 GB with the n-gram
 table and the tower) and `--model qwen4-35b-iq3` (ISTA-DASLab's IQ3_XXS with the n-gram table at Q8_0,
-38 GB, whose 14 GB of weights a 16 GB card holds whole). Qwen4's chat template is the gateway's own, byte
+38 GB, 14 GB of it the weights a card holds, against UD-Q4_K_XL's 24). Qwen4's chat template is the gateway's own, byte
 for byte the checkpoint's, with `reasoning_effort` from `off` to `xhigh`; tool calls are its XML.
 
 Measured on machine D of the README (RTX PRO 4000 Blackwell 24 GB, i5-13500, 62 GB), decode tok/s:
