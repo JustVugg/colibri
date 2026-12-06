@@ -748,8 +748,8 @@ positions the tiny oracle below loses 10 of 16 tokens.
 An image reaches it the way it reaches the other vision engines: a path in
 a `coli chat` message, an attachment in `coli web`, or an `image_url` part
 on `/v1/chat/completions`. One image per request. `Q36_MAX_IMAGE_TOKENS`
-caps the tokens an image costs (the preprocessor's own ceiling is far above
-what a CPU prefill wants); the image is shrunk, not cropped.
+caps the tokens an image costs, 2048 unless set (the preprocessor's own ceiling
+is 16384); the image is shrunk, not cropped.
 
 `tools/make_qwen36_vl_tiny.py` builds a toy `Qwen3_5ForConditionalGeneration`
 and a reference from transformers with one 4 x 8-patch image; the engine

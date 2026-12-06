@@ -1324,7 +1324,7 @@ def _parse_family_tool_calls(reply, tools, tool_reply, track_spans):
             _sideband_text, calls = parse_k3_tool_calls(tool_reply, tools)
             return reply.strip(), calls, None, None
         return parse_k3_tool_calls(reply, tools) + (None, None)  # pre-#1147 engines
-    if chat_flavor() in ("qwen36", "qwen38", "qwen3_coder", "lfm3"):
+    if chat_flavor() in ("qwen36", "qwen38", "qwen4", "qwen3_coder", "lfm3"):
         return parse_qwen_tool_calls(reply, tools) + (None, None)
     if chat_flavor() == "muse":
         return parse_muse_tool_calls(reply, tools) + (None, None)
@@ -1377,7 +1377,7 @@ _TOOL_TRACE_LOCK = threading.Lock()
 def _call_openers(text):
     """How many tool calls `text` opens, counted by the family's per-call marker."""
     # shortcut: kimi's marker opens a block, not a call; count its calls if K3 is ever traced
-    marker = ("<function=" if chat_flavor() in ("qwen36", "qwen38", "qwen3_coder", "lfm3")
+    marker = ("<function=" if chat_flavor() in ("qwen36", "qwen38", "qwen4", "qwen3_coder", "lfm3")
               else _tool_stream_markers()[-1])
     return text.count(marker)
 
@@ -1424,7 +1424,7 @@ class ToolTextStream:
         self.tools = tools
         self.sideband = sideband
         self.qwen = (QwenToolStream(emit, tools) if chat_flavor() in
-                     ("qwen36", "qwen38", "qwen3_coder", "lfm3") else None)
+                     ("qwen36", "qwen38", "qwen4", "qwen3_coder", "lfm3") else None)
         self.buf = ""
         self.in_tool = False
         self.hold = _tool_hold()
@@ -1526,6 +1526,26 @@ def detect_chat_flavor(family_id, model_dir):
                     "effective_reasoning_effort = reasoning_effort if reasoning_effort is defined" in text and
                     "enable_thinking" not in text):
                 return "glm53_full"
+        return None
+    if family_id == "qwen38" and model_dir:
+        try:
+            config = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            config = {}
+        if isinstance(config, dict):
+            text_cfg = config.get("text_config")
+            types = (config.get("model_type"), text_cfg.get("model_type") if isinstance(text_cfg, dict) else None)
+            if any(t in ("qwen4_moe", "qwen4_moe_text") for t in types):
+                return "qwen4"
+        for name in ("chat_template.jinja", "tokenizer-compat/chat_template.jinja",
+                     "tokenizer_config.json", "tokenizer-compat/tokenizer_config.json"):
+            try:
+                text = (Path(model_dir) / name).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if "Qwen4 Jinja chat template" in text or (
+                    "<|im_start|>tool\\n" in text and "Reasoning effort is set to " in text):
+                return "qwen4"
         return None
     if family_id != "qwen36" or not model_dir:
         return None
@@ -3304,7 +3324,7 @@ def render_chat_qwen3_coder(messages, tools=None, tool_choice=None, add_generati
 QWEN_CALL_RE = re.compile(
     r"<tool_call>\s*<function=([^>\n]+)>\s*(.*?)</function>\s*</tool_call>", re.S)
 QWEN_FUNCTION_RE = re.compile(r"<function=([^>\n]+)>\s*(.*?)</function>", re.S)
-QWEN_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n(.*?)\n</parameter>", re.S)
+QWEN_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>?\n(.*?)\n</parameter(?:[>=]|(?=\s|$))", re.S)
 
 
 def _qwen_argument(raw, declared, root=None):
@@ -3809,6 +3829,205 @@ def render_chat_qwen38(messages, enable_thinking=True, reasoning_effort=None, to
     if add_generation_prompt:
         parts.append("<|im_start|>assistant\n")
         parts.append("<think>\n" if enable_thinking else "<think>\n\n</think>\n\n")
+    return "".join(parts)
+
+
+def _qwen4_tool_block(tools):
+    """Qwen4's `# Tools` system section, byte-identical to tokenizer-compat/chat_template.jinja."""
+    lines = [
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+    ]
+    for tool in tools:
+        if not isinstance(tool, dict):
+            raise APIError(400, "Each tool must be an object.", "tools")
+        if tool.get("type") == "function" and "function" in tool:
+            entry = tool
+        elif "function" in tool:
+            entry = {"type": "function", "function": tool["function"]}
+        else:
+            entry = {"type": "function", "function": tool}
+        lines.append(json.dumps(entry, ensure_ascii=False, separators=(", ", ": ")) + "\n")
+    lines.append(
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+        "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+        "{parameter-value}\n</parameter>\n</function>\n</tool_call>"
+    )
+    return "".join(lines)
+
+
+def _qwen4_tool_calls(tool_calls, index):
+    """Render Qwen4 assistant tool_calls, byte-identical to tokenizer-compat/chat_template.jinja."""
+    if tool_calls is not None and not isinstance(tool_calls, list):
+        raise APIError(400, "`tool_calls` must be an array.", f"messages.{index}.tool_calls")
+    out = []
+    for position, call in enumerate(tool_calls or []):
+        if not isinstance(call, dict):
+            raise APIError(400, "Each tool call must be an object.",
+                           f"messages.{index}.tool_calls.{position}")
+        fn = call.get("function") if isinstance(call.get("function"), dict) else call
+        name = fn.get("name")
+        if not isinstance(name, str) or not name:
+            raise APIError(400, "`function.name` must be a non-empty string.",
+                           f"messages.{index}.tool_calls.{position}.function.name")
+        out.append(f"<tool_call>\n<function={name}>\n")
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            if args.strip():
+                try:
+                    args = json.loads(args)
+                except (TypeError, ValueError, RecursionError):
+                    raise APIError(400, "`function.arguments` must be a JSON object.",
+                                   f"messages.{index}.tool_calls.{position}.function.arguments")
+            else:
+                args = None
+        if isinstance(args, dict):
+            for key, value in args.items():
+                kstr = key if isinstance(key, str) else json.dumps(
+                    key, ensure_ascii=False, separators=(", ", ": "))
+                vstr = value if isinstance(value, str) else json.dumps(
+                    value, ensure_ascii=False, separators=(", ", ": "))
+                out.append(f"<parameter={kstr}>\n{vstr}\n</parameter>\n")
+        elif args is not None:
+            raise APIError(400, "`function.arguments` must be a JSON object.",
+                           f"messages.{index}.tool_calls.{position}.function.arguments")
+        out.append("</function>\n</tool_call>")
+    return "".join(out)
+
+
+def _qwen4_reorder_tool_results(messages):
+    """Reorder consecutive text-only tool results by matching tool_call_id against the
+    preceding assistant's tool_calls order, mirroring tokenizer-compat/chat_template.jinja."""
+    ordered = []
+    call_ids = []
+    pending = []
+    unresolved = False
+    for message in list(messages) + [None]:
+        if message is None or not isinstance(message, dict) or message.get("role") != "tool":
+            if pending:
+                if not unresolved:
+                    pending.sort(key=lambda item: item[0])
+                ordered.extend(item[1] for item in pending)
+                pending = []
+                unresolved = False
+            if message is not None:
+                if isinstance(message, dict) and message.get("role") == "assistant":
+                    call_ids = []
+                    for call in (message.get("tool_calls") or []):
+                        if isinstance(call, dict) and call.get("id") is not None:
+                            call_ids.append(str(call["id"]))
+                ordered.append(message)
+        else:
+            content = message.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, str) and (
+                            not isinstance(part, dict) or part.get("type") != "text"):
+                        unresolved = True
+            elif content is not None and not isinstance(content, str):
+                unresolved = True
+            cid = message.get("tool_call_id")
+            pos = None
+            if cid is not None:
+                scid = str(cid)
+                for idx_c, call_id in enumerate(call_ids):
+                    if call_id == scid:
+                        pos = idx_c
+                        break
+            if pos is None:
+                unresolved = True
+            pending.append((pos, message))
+    return ordered
+
+
+def render_chat_qwen4(messages, enable_thinking=True, reasoning_effort=None, tools=None,
+                      tool_choice=None, add_generation_prompt=True, preserve_thinking=True):
+    """Qwen4-35B-A3B's chat template (tokenizer-compat/chat_template.jinja), byte for byte.
+
+    Key differences from Qwen3.8:
+    - Always opens with its own `<|im_start|>system\\nReasoning effort is set to {effort}.`
+      turn (plus `# Tools` when tools are present); the user's own system/developer messages
+      follow as separate `<|im_start|>system` turns.
+    - Supported efforts: xhigh, high (default), low, off (when thinking is disabled).
+    - `<think>{reasoning}</think>{content}{tool_calls}` with no newlines around tags.
+    - Tool results render as `<|im_start|>tool\\n{content}\\n<|im_end|>\\n`."""
+    if not isinstance(messages, list) or not messages:
+        raise APIError(400, "`messages` must be a non-empty array.", "messages")
+    if tool_choice in ("none",):
+        tools = None
+    if tools is not None and not isinstance(tools, list):
+        raise APIError(400, "`tools` must be an array.", "tools")
+    tools, forced = _forced_tools(tools, tool_choice)
+
+    if not enable_thinking:
+        effort = "off"
+    else:
+        raw_effort = reasoning_effort if reasoning_effort is not None else "high"
+        mapped = {"minimal": "low", "medium": "high", "none": "off"}.get(raw_effort, raw_effort)
+        if mapped not in ("xhigh", "high", "low", "off"):
+            raise APIError(400, "Qwen4 reasoning_effort must be xhigh, high, low, or off.",
+                           "reasoning_effort")
+        effort = mapped
+
+    sys_body = f"Reasoning effort is set to {effort}."
+    if tools:
+        block = _qwen4_tool_block(tools)
+        if forced:
+            block += forced_tool_instruction(forced)
+        elif tool_choice == "required":
+            block += TOOL_CHOICE_REQUIRED_INSTRUCTION
+        sys_body += "\n\n" + block
+    parts = [f"<|im_start|>system\n{sys_body}<|im_end|>\n"]
+
+    ordered = _qwen4_reorder_tool_results(messages)
+    last_user = -1
+    if not preserve_thinking:
+        for idx, msg in enumerate(ordered):
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                last_user = idx
+
+    for index, message in enumerate(ordered):
+        if not isinstance(message, dict):
+            raise APIError(400, "Each message must be an object.", f"messages.{index}")
+        role = message.get("role")
+        if role == "developer":
+            role = "system"
+        if role not in ("system", "user", "assistant", "tool"):
+            raise APIError(400, f"Unsupported role {role!r}.", f"messages.{index}.role")
+        raw = message.get("content")
+        text = content_text(raw, f"messages.{index}.content") if raw is not None else ""
+        if role in ("system", "user"):
+            parts.append(f"<|im_start|>{role}\n{text}<|im_end|>\n")
+        elif role == "assistant":
+            if not preserve_thinking and index < last_user:
+                reasoning = ""
+            else:
+                raw_r = message.get("reasoning_content")
+                if raw_r is None:
+                    raw_r = message.get("reasoning")
+                if raw_r is None:
+                    reasoning = ""
+                elif isinstance(raw_r, str):
+                    reasoning = raw_r.strip()
+                else:
+                    raise APIError(400, "`reasoning_content` must be a string.",
+                                   f"messages.{index}.reasoning_content")
+            if add_generation_prompt is CONTINUE_IN_THINK and index == len(ordered) - 1:
+                parts.append(f"<|im_start|>assistant\n<think>{reasoning}")
+                continue
+            body_text = text.strip()
+            calls = message.get("tool_calls")
+            rendered_calls = _qwen4_tool_calls(calls, index) if calls else ""
+            terminator = "" if (not add_generation_prompt and index == len(ordered) - 1) else "<|im_end|>\n"
+            parts.append(
+                f"<|im_start|>assistant\n<think>{reasoning}</think>{body_text}{rendered_calls}{terminator}"
+            )
+        elif role == "tool":
+            parts.append(f"<|im_start|>tool\n{text}\n<|im_end|>\n")
+
+    if add_generation_prompt:
+        parts.append("<|im_start|>assistant\n<think></think>" if effort == "off"
+                     else "<|im_start|>assistant\n<think>")
     return "".join(parts)
 
 
@@ -4368,6 +4587,11 @@ def expand_qwen38_images(messages, model_dir, max_tokens=None, pad=QWEN38_IMAGE_
 # window reaches 16M pixels, 16384 tokens, and the tower attends over all of a picture's patches
 LFM3_IMAGE_PAD = "<|image|>"
 LFM3_MAX_IMAGE_TOKENS = 1024
+# Qwen3.6's and Qwen4's (and Qwen3.8's) ceiling: the processor's window reaches 16.7M pixels, 16384 tokens,
+# and the tower attends over all of a picture's patches. 2048 tokens keep a 1920 x 1080 picture whole (2040)
+# and a 12-megapixel photo to about 2 megapixels: its tower in the CUDA card's room beside an expert tier
+# (coli_cuda_vision_blocks), where 4800 tokens went to the CPU (293 s on an RTX PRO 4000).
+QWEN_MAX_IMAGE_TOKENS = 2048
 
 
 def _preprocess_ml4_image(data, model_dir, max_tokens=None):
@@ -5498,7 +5722,7 @@ def default_reasoning_effort():
     opt-in default (none), which COLI_THINK=1 turns on for all of them."""
     if chat_flavor() in ("qwen38", "muse", "glm53_full"):
         return "xhigh"
-    if ARCH == "mimo" or chat_flavor() == "lfm3" or os.environ.get("COLI_THINK", "0") == "1":
+    if ARCH == "mimo" or chat_flavor() in ("lfm3", "qwen4") or os.environ.get("COLI_THINK", "0") == "1":
         return "high"
     return None
 
@@ -5550,6 +5774,9 @@ def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None,
     if ARCH == "glm53":
         return render_chat_glm53(messages, enable_thinking, reasoning_effort, tools,
                                  tool_choice, add_generation_prompt)
+    if chat_flavor() == "qwen4":
+        return render_chat_qwen4(messages, enable_thinking, reasoning_effort, tools,
+                                 tool_choice, add_generation_prompt, preserve_thinking)
     if chat_flavor() == "qwen38":
         return render_chat_qwen38(messages, enable_thinking, reasoning_effort, tools,
                                   tool_choice, add_generation_prompt)
@@ -10559,16 +10786,16 @@ class APIHandler(BaseHTTPRequestHandler):
             raise APIError(400, "`strict_tool_calls` does not support `logprobs` yet.",
                            "logprobs", "unsupported_parameter")
         reasoning_effort = body.get("reasoning_effort")
-        efforts = (None, "none", "minimal", "low", "medium", "high", "xhigh")
+        efforts = (None, "none", "off", "minimal", "low", "medium", "high", "xhigh")
         if reasoning_effort not in efforts:
-            raise APIError(400, "`reasoning_effort` must be none, minimal, low, medium, high, or xhigh.",
+            raise APIError(400, "`reasoning_effort` must be none, off, minimal, low, medium, high, or xhigh.",
                            "reasoning_effort")
         # COLI_THINK=1 makes thinking the default when the client sends NEITHER reasoning_effort
         # nor enable_thinking (a global switch, like the old server's --think). An explicit
         # client value always wins. Default off => exact OpenAI-standard behavior.
         if reasoning_effort is None and "enable_thinking" not in body:
             reasoning_effort = default_reasoning_effort()
-        enable_thinking = body.get("enable_thinking", reasoning_effort not in (None, "none"))
+        enable_thinking = body.get("enable_thinking", reasoning_effort not in (None, "none", "off"))
         if not isinstance(enable_thinking, bool):
             raise APIError(400, "`enable_thinking` must be a boolean.", "enable_thinking")
         if not template_thinks() and enable_thinking:
@@ -10589,8 +10816,8 @@ class APIHandler(BaseHTTPRequestHandler):
         # block then carries what the model wrote. Either way the resent history is the
         # engine's state byte for byte and prefix reuse can engage. Only the qwen36
         # renderer reads it.
-        preserve_thinking = body.get("preserve_thinking",
-                                     preserve_thinking_default(body.get("messages"), enable_thinking))
+        preserve_default = True if chat_flavor() == "qwen4" else preserve_thinking_default(body.get("messages"), enable_thinking)
+        preserve_thinking = body.get("preserve_thinking", preserve_default)
         if not isinstance(preserve_thinking, bool):
             raise APIError(400, "`preserve_thinking` must be a boolean.", "preserve_thinking")
         # The request's shape is checked before the image expanders and the renderer read it.
@@ -10835,7 +11062,7 @@ class APIHandler(BaseHTTPRequestHandler):
             ceiling = os.environ.get("Q38_MAX_IMAGE_TOKENS" if ARCH == "qwen38"
                                      else "Q36_MAX_IMAGE_TOKENS")
             messages, images = expand_qwen38_images(messages, model_dir,
-                                                    int(ceiling) if ceiling else None)
+                                                    int(ceiling) if ceiling else QWEN_MAX_IMAGE_TOKENS)
         else:
             return messages, None
         if len(images) > 1:
@@ -10890,7 +11117,7 @@ class APIHandler(BaseHTTPRequestHandler):
         model_decides = kind in (None, "adaptive")
         enable_thinking = kind == "enabled"
         if not enable_thinking and model_decides:
-            if chat_flavor() in ("qwen38", "lfm3") or ARCH == "mimo":
+            if chat_flavor() in ("qwen38", "qwen4", "lfm3") or ARCH == "mimo":
                 enable_thinking = True
             elif os.environ.get("COLI_THINK", "0") == "1":
                 enable_thinking = True
@@ -10912,7 +11139,8 @@ class APIHandler(BaseHTTPRequestHandler):
                                       default_effort if enable_thinking else None,
                                       tools, tool_choice,
                                       add_generation_prompt=add_generation_prompt,
-                                      preserve_thinking=preserve_thinking_default(messages, enable_thinking))
+                                      preserve_thinking=(True if chat_flavor() == "qwen4"
+                                                         else preserve_thinking_default(messages, enable_thinking)))
         return translated, prompt, tools, enable_thinking, add_generation_prompt, image
 
     def anthropic_generation(self, body, prompt, request_id, tools, enable_thinking,

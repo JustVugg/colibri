@@ -918,7 +918,7 @@ class LoaderStubFixtureTest(unittest.TestCase):
             cls.fixture = None
 
     def test_abi_is_derived_from_the_loader_source(self):
-        """47 mandatory + 27 optional, parsed from backend_loader.c.
+        """47 mandatory + 29 optional, parsed from backend_loader.c.
 
         The counts are a deliberate tripwire: adding a RESOLVE to the loader
         widens the ABI every Windows DLL must satisfy, and that should be a
@@ -929,8 +929,8 @@ class LoaderStubFixtureTest(unittest.TestCase):
         """
         f = self.fixture
         self.assertEqual(len(f.mandatory), 47)
-        self.assertEqual(len(f.optional), 27)  # +ink_ops (inkling's bf16 matrices, backend_cuda_ink.h); +expert_mxfp4: optional Kimi SiTU pipeline; +dn_create/free/set_state/get_state/step; +tensor_overwrite; +chain_ops (the dense chain's table); +host_register/host_unregister/planar_rows (the qwen36 tier's host pool); +block_elems/tensor_upload_at (a GGUF's block formats, the tier's arena); +tier_ops (the routed-expert tier's table, cu_tier_ops.h); +vision_attention (the Qwen vision tower's attention); +tensor_upload_rows (qwen36's GGUF matrices read straight to the device); +ledger_label/ledger_step (Ledger's memory map and decode window, #3016)
-        self.assertEqual(len(f.exports), 74)
+        self.assertEqual(len(f.optional), 29)  # +vision_linear/vision_blocks (the Qwen tower's matrices and blocks on the card); +ink_ops (inkling's bf16 matrices, backend_cuda_ink.h); +expert_mxfp4: optional Kimi SiTU pipeline; +dn_create/free/set_state/get_state/step; +tensor_overwrite; +chain_ops (the dense chain's table); +host_register/host_unregister/planar_rows (the qwen36 tier's host pool); +block_elems/tensor_upload_at (a GGUF's block formats, the tier's arena); +tier_ops (the routed-expert tier's table, cu_tier_ops.h); +vision_attention (the Qwen vision tower's attention); +tensor_upload_rows (qwen36's GGUF matrices read straight to the device); +ledger_label/ledger_step (Ledger's memory map and decode window, #3016)
+        self.assertEqual(len(f.exports), 76)
         self.assertEqual(len(f.exports), len(f.mandatory) + len(f.optional))
         self.assertIn("coli_cuda_init", f.mandatory)
         self.assertIn("coli_cuda_e8_set_grid", f.optional)
@@ -951,6 +951,10 @@ class LoaderStubFixtureTest(unittest.TestCase):
         # vision_attention: the Qwen vision tower's attention on the card (qwen38_vision.h); a DLL
         # predating it answers 0 and the tower keeps the CPU's.
         self.assertIn("coli_cuda_vision_attention", f.optional)
+        # vision_linear / vision_blocks: the tower's matrices and whole blocks on the card; a DLL
+        # predating them answers 0 and the tower takes the matrices one at a time, or the CPU's.
+        self.assertIn("coli_cuda_vision_linear", f.optional)
+        self.assertIn("coli_cuda_vision_blocks", f.optional)
         # attention_project_ragged: paged ragged KV runtime (#795).
         self.assertIn("coli_cuda_attention_project_ragged", f.mandatory)
         # fp8_set_lut: fmt=8 e4m3 dense/expert kernels (#817).

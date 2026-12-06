@@ -41,12 +41,13 @@ static int g_vk_dense = 1;  /* COLI_VK_DENSE=0: the trunk stays on the CPU, the 
 /* A speculative verify's rows: the picked token and up to five drafts (three from the
  * MTP head, five from prompt lookup). A rejection after row k restores the state the
  * verify copied after that row: one copy slot per row but the last. */
-#define Q38_SPEC_ROWS 6
+#define Q38_SPEC_ROWS 8
 #define Q38_SPEC_SNAPS (Q38_SPEC_ROWS - 1)
 #define Q38_PREFILL_WORKSPACE_BYTES (64u << 20)
 
 typedef struct {
     int hidden, layers, vocab, max_positions, eos_id;
+    int qwen4_moe;   /* the released family, distinct from Qwen4-Exp/Qwen3.8 */
     float eps, theta;
     int hc_count, hc_rank, hc_width;
     int q_heads, kv_heads, head_dim, rotary_dim;
@@ -65,6 +66,12 @@ typedef struct {
     int image_token;
     int vis_depth, vis_hidden, vis_heads, vis_inter, vis_patch;
     int vis_merge, vis_temporal, vis_in_ch, vis_out_hidden, vis_num_pos;
+    /* Interleaved M-RoPE (rope_parameters.mrope_section, transformers' default
+     * [11, 11, 10] when the config names none): frequency j rotates by the height
+     * position when j % 3 == 1 and j < 3*sec[1], by the width one when j % 3 == 2
+     * and j < 3*sec[2], else by the temporal one. Text has all three equal, so it
+     * only matters once a picture is in the sequence (q38_vision_attach). */
+    int mrope_section[3], mrope_interleaved;
 } Cfg;
 
 typedef enum {
@@ -104,6 +111,11 @@ typedef enum {
  * (enorm, hnorm, hc_head_norm) stored as 1 + w like the model's. */
 static gguf_ctx g_q38gg, g_q38gg_mtp;
 static int g_q38_gguf, g_q38_a_direct, g_q38_dn_tiled;
+/* The vision tower's own GGUF: llama.cpp's mmproj (projector qwen3vl_merger, unsloth's
+ * mmproj-*.gguf), named by gguf.json "mmproj" or Q38_MMPROJ (which also stands in for a
+ * safetensors checkpoint's own tower). q38_vis_tensor reads it under llama.cpp's names. */
+static gguf_ctx g_q38mm;
+static int g_q38mm_open;
 static int g_q38_gg_mtp_layer=-1;   /* blk.<this> is the head, once q38_mtp_attach found it */
 
 /* int4-g64 rows: ceil(cols/2) bytes of codes and one f32 scale per 64 inputs */
@@ -296,6 +308,10 @@ typedef struct {
     int vis_ready;
     float *vis_rows;
     int *vis_map, vis_map_len, vis_rows_n;
+    /* a picture's 3D rope positions (q38_vision_attach): mpos[3p..3p+2] the
+     * (temporal, height, width) of absolute position p < mpos_len; past it every
+     * axis is p + rope_delta. NULL: positions are 1D (every text-only request). */
+    int *mpos, mpos_len, rope_delta;
     Q38Timers timers;
     /* The MTP head (q38_mtp_attach, Q38_MTP=1). Its decoder layer is layer
      * index c.layers wherever an index names storage: L[], cache[],
@@ -337,6 +353,7 @@ typedef struct {
 #ifdef COLI_CUDA
     void *cchain;                  /* the CUDA dense chain's device state (qwen38_cuda_chain.h), NULL until it runs */
 #endif
+    struct Q38GroupedScratch *grp_scr;   /* reusable scratch for q38_moe_decode_grouped */
 } Model;
 
 /* Layer rows of storage: the c.layers decoder layers, plus the MTP head's at
@@ -919,6 +936,53 @@ static void q38_rope(float *x, int dim, int rotary_dim, int pos, float theta) {
     (void)dim;
 }
 
+/* The axis frequency i turns by under interleaved M-RoPE (Cfg.mrope_section, as
+ * transformers' recomposition_frequencies lays it out): 0 temporal, 1 height, 2 width.
+ * q38_rope3 and the chains' angles (q38_rope_at) ask it the same way. */
+static inline int q38_rope_axis(const int sec[3], int i) {
+    return (i%3==1&&i<3*sec[1])?1:(i%3==2&&i<3*sec[2])?2:0;
+}
+/* q38_rope with a position per axis: interleaved M-RoPE. The same base, angle and
+ * rotation as q38_rope, so with the three positions equal it gives its bits. */
+static void q38_rope3(float *x, int rotary_dim, const int pos3[3], const int sec[3], float theta) {
+    int half=rotary_dim/2;
+    static __thread float base_theta, base[256]; static __thread int base_rd;
+    if((base_theta!=theta||base_rd!=rotary_dim)&&half<=256){
+        for(int i=0;i<half;i++)base[i]=powf(theta,(float)(2*i)/rotary_dim);
+        base_theta=theta;base_rd=rotary_dim;
+    }
+    for(int i=0;i<half;i++) {
+        int axis=q38_rope_axis(sec,i);
+        float ang=(float)pos3[axis]/(half<=256?base[i]:powf(theta,(float)(2*i)/rotary_dim));
+        float co=cosf(ang), si=sinf(ang), a=x[i], b=x[i+half];
+        x[i]=a*co-b*si; x[i+half]=b*co+a*si;
+    }
+}
+/* The (temporal, height, width) position of absolute position p: a picture's table
+ * (q38_vision_attach) while the sequence holds one, else p + rope_delta on every axis. */
+static inline void q38_mrope_at(const Model *m, int p, int pos3[3]) {
+    if(p>=0&&p<m->mpos_len){
+        pos3[0]=m->mpos[(size_t)p*3]; pos3[1]=m->mpos[(size_t)p*3+1]; pos3[2]=m->mpos[(size_t)p*3+2];
+    } else pos3[0]=pos3[1]=pos3[2]=p+m->rope_delta;
+}
+/* The position a chain turns frequency j of the row at absolute position p by, as the
+ * chains write their angles on the host (cos and sin of position / base): p, or the
+ * axis q38_rope3 takes for j while a picture's 3D positions are attached. The same
+ * float the CPU divides (q38_rope_pos), so the chains' angles are its bits. */
+static inline float q38_rope_at(const Model *m, int p, int j) {
+    if(!m->mpos) return (float)p;
+    int pos3[3]; q38_mrope_at(m,p,pos3);
+    return (float)pos3[q38_rope_axis(m->c.mrope_section,j)];
+}
+/* The attention's rotation at absolute position p: 1D (q38_rope, untouched) unless a
+ * picture's 3D positions are attached. A multiplexed step's rows (m->mux_rows) never
+ * carry a picture (q38_serve_start refuses one there), so mpos is NULL for them. */
+static inline void q38_rope_pos(const Model *m, float *x, int dim, int rotary_dim, int p, float theta) {
+    if(!m->mpos){ q38_rope(x,dim,rotary_dim,p,theta); return; }
+    int pos3[3]; q38_mrope_at(m,p,pos3);
+    q38_rope3(x,rotary_dim,pos3,m->c.mrope_section,theta);
+}
+
 static jval *q38_obj(jval *o,const char *key) {
     jval *v=json_get(o,key);
     if(v&&v->t!=J_OBJ){fprintf(stderr,"config.json: %s must be an object\n",key);exit(1);}
@@ -1000,7 +1064,8 @@ static void q38_load_cfg(Cfg *c,const char *snap) {
     if(!root||root->t!=J_OBJ){fprintf(stderr,"invalid %s\n",path);exit(1);}
     jval *tc=q38_obj(root,"text_config"); if(!tc) tc=root;
     const char *mt=jstr(tc,"model_type");
-    if(!mt||strcmp(mt,"qwen4_exp_text")){fprintf(stderr,"unsupported text model_type: %s\n",mt?mt:"(missing)");exit(1);}
+    if(!mt||(strcmp(mt,"qwen4_exp_text")&&strcmp(mt,"qwen4_moe_text"))){fprintf(stderr,"unsupported text model_type: %s\n",mt?mt:"(missing)");exit(1);}
+    c->qwen4_moe=!strcmp(mt,"qwen4_moe_text");
     q38_require_string(tc,"hidden_act","silu");
     /* Upstream's omitted/None default resolves to hidden_act (SiLU), whereas
      * this implementation deliberately uses the released sigmoid gate. */
@@ -1020,6 +1085,31 @@ static void q38_load_cfg(Cfg *c,const char *snap) {
     double theta=rp?q38_num(rp,"rope_theta",10000,0):q38_num(tc,"rope_theta",10000,0);
     if(!isfinite(theta)||theta<=0.0||theta>FLT_MAX){fprintf(stderr,"invalid rope_theta\n");exit(1);}
     c->theta=(float)theta;
+    /* M-RoPE: transformers' Qwen4ExpTextRotaryEmbedding and Qwen4MoeTextRotaryEmbedding
+     * read rope_parameters.mrope_section with [11, 11, 10] as the default, interleaved
+     * (recomposition_frequencies). Read, validated in q38_validate_cfg, used only for a
+     * picture's positions. -1 in [0] marks "the config named none". */
+    c->mrope_section[0]=-1; c->mrope_section[1]=11; c->mrope_section[2]=10;
+    c->mrope_interleaved=1;
+    if(rp){
+        jval *ms=json_get(rp,"mrope_section");
+        c->mrope_interleaved=q38_bool(rp,"mrope_interleaved",1);
+        if(ms){
+            /* a text-only model never reads these: a malformed one only takes a picture away
+             * (mrope_section[0]=-2 is "unusable"; q38_validate_cfg and q38_mmproj_cfg check it) */
+            int ok=ms->t==J_ARR&&ms->len==3;
+            for(int k=0;ok&&k<3;k++){
+                jval *e=ms->kids[k];
+                ok=e->t==J_NUM&&isfinite(e->num)&&floor(e->num)==e->num&&e->num>=0&&e->num<=4096;
+                if(ok)c->mrope_section[k]=(int)e->num;
+            }
+            if(!ok){
+                fprintf(stderr,"[qwen38] config.json: rope_parameters.mrope_section is not three integers "
+                               "in [0,4096]; no image input\n");
+                c->mrope_section[0]=-2; c->mrope_section[1]=11; c->mrope_section[2]=10;
+            }
+        }
+    }
     c->hc_count=q38_num_int(tc,"hc_count",4,0,0,INT_MAX);
     c->hc_rank=q38_num_int(tc,"hc_lowrank",320,0,0,INT_MAX);
     c->hc_width=q38_derived_product("hc_width",c->hc_count,c->hidden);
@@ -1080,7 +1170,7 @@ static void q38_load_cfg(Cfg *c,const char *snap) {
         const char *s=lt->kids[i]->t==J_STR?lt->kids[i]->str:NULL;
         if(!s){fprintf(stderr,"invalid layer_types[%d]\n",i);exit(1);}
         if(!strcmp(s,"linear_attention")) c->is_attn[i]=0;
-        else if(!strcmp(s,"full_attention")||!strcmp(s,"qwen_sparse_attention")) c->is_attn[i]=1;
+        else if(!strcmp(s,"full_attention")||!strcmp(s,"qwen_sparse_attention")||!strcmp(s,"indexed_attention")) c->is_attn[i]=1;
         else {fprintf(stderr,"unsupported layer type %s\n",s);exit(1);}
     }
     /* The MTP head is described next to the text model (or at the root of a
@@ -1101,7 +1191,7 @@ static void q38_load_cfg(Cfg *c,const char *snap) {
                 for(int i=0;i<types->len;i++){
                     const char *s=types->kids[i]->t==J_STR?types->kids[i]->str:"";
                     /* the head's one layer is an attention layer; anything else is a head this engine does not have */
-                    if(strcmp(s,"full_attention")&&strcmp(s,"qwen_sparse_attention")) c->mtp_layers=-1;
+                    if(strcmp(s,"full_attention")&&strcmp(s,"qwen_sparse_attention")&&strcmp(s,"indexed_attention")) c->mtp_layers=-1;
                 }
         }
         jval *dedicated=json_get(tc,"mtp_use_dedicated_embeddings"); if(!dedicated) dedicated=json_get(root,"mtp_use_dedicated_embeddings");
@@ -1114,6 +1204,12 @@ static void q38_load_cfg(Cfg *c,const char *snap) {
      * sbagliata. */
     {
         jval *vc = q38_obj(root, "vision_config");
+        /* -1: no placeholder named (an mmproj's tower then takes the tokenizer's <|image_pad|>) */
+        {   /* outside a vision_config only an mmproj reads it: an odd value means "none", not a refusal */
+            jval *it=json_get(root,"image_token_id");
+            c->image_token=(it&&it->t==J_NUM&&isfinite(it->num)&&floor(it->num)==it->num&&
+                            it->num>=0&&it->num<=INT_MAX)?(int)it->num:-1;
+        }
         if (vc) {
             c->vis_depth      = q38_num_int(vc,"depth",0,1,1,1024);
             c->vis_hidden     = q38_num_int(vc,"hidden_size",0,1,1,65536);
@@ -1131,6 +1227,13 @@ static void q38_load_cfg(Cfg *c,const char *snap) {
     json_free(root); free(buf); free(arena);
 }
 
+/* mrope_section usable for a picture: unnamed (-1: the [11, 11, 10] default, t takes the
+ * rest), or named and covering every rotary frequency; -2 marks a malformed one */
+static int q38_mrope_covers(const Cfg *c) {
+    if(c->mrope_section[0]==-1) return 1;
+    return c->mrope_section[0]>=0&&
+           2*(c->mrope_section[0]+c->mrope_section[1]+c->mrope_section[2])==c->rotary_dim;
+}
 #define Q38_NEED(x,...) do{if(!(x)){fprintf(stderr,"[qwen38 config] ");fprintf(stderr,__VA_ARGS__);fprintf(stderr," -- refusing\n");exit(1);}}while(0)
 static void q38_validate_cfg(const Cfg *c) {
     Q38_NEED(c->hidden>0&&c->hidden<=65536,"hidden_size=%d",c->hidden);
@@ -1146,6 +1249,14 @@ static void q38_validate_cfg(const Cfg *c) {
                  c->vis_hidden,c->vis_heads);
         Q38_NEED(c->image_token>=0&&c->image_token<c->vocab,
                  "image_token_id=%d outside vocabulary",c->image_token);
+        Q38_NEED(c->mrope_interleaved,
+                 "rope_parameters.mrope_interleaved=false (sectioned M-RoPE) is not this tower's layout");
+        /* a named mrope_section splits the rotary frequencies between the three axes: all of
+         * them, or a picture's rows would rotate by positions transformers does not use.
+         * Checked only with a tower: a text-only checkpoint never reads it. */
+        Q38_NEED(q38_mrope_covers(c),
+                 "rope_parameters.mrope_section [%d, %d, %d] does not cover rotary_dim=%d",
+                 c->mrope_section[0],c->mrope_section[1],c->mrope_section[2],c->rotary_dim);
     }
     Q38_NEED(c->layers>0&&c->layers<=Q38_MAX_LAYERS,"layers=%d",c->layers);
     Q38_NEED(c->vocab>0&&c->max_positions>0&&
@@ -1380,6 +1491,52 @@ static Q38Weight q38_gg_weight_cols(Model *m,const gguf_tensor *t,int rows,int c
     m->resident_weight_bytes+=q38_weight_bytes(&w);
     return w;
 }
+/* Rows [row0, row0+rows) of a 2D GGUF tensor [ne1 x cols]: supports fused GGUF tensors
+ * emitted by newer llama.cpp converters for Qwen4-MoE / Qwen4-Exp (hc_attn_down_inject,
+ * hc_ffn_down_inject, attn_qkv_gate, ssm_beta_alpha). */
+static Q38Weight q38_gg_weight_rows(Model *m,const gguf_tensor *t,int row0,int rows,int cols,int held) {
+    Q38Weight w={0}; int type=t->type;
+    if(t->ne[0]!=cols||t->ne[2]*t->ne[3]!=1||row0<0||rows<=0||(int64_t)row0+rows>t->ne[1]){
+        fprintf(stderr,"GGUF %s: [%lld x %lld], cannot slice rows [%d..%d) x %d\n",t->name,
+                (long long)t->ne[1],(long long)t->ne[0],row0,row0+rows,cols);exit(1);
+    }
+    int64_t rb=gq_row_bytes(type,cols);
+    if(rb<=0){fprintf(stderr,"GGUF %s: type %s is not supported\n",t->name,gq_type_name(type));exit(1);}
+    int64_t off=(int64_t)row0*rb, nbytes=(int64_t)rows*rb;
+    if(type==GQ_F32||type==GQ_F16||(type==GQ_BF16&&!m->native_bf16)){
+        q38_weight_reserve(&w,Q38_WEIGHT_F32,rows,cols);
+        if(type==GQ_F32){
+            q38_gg_read(t,w.data,off,nbytes);
+        } else {
+            uint8_t *raw=(uint8_t*)malloc((size_t)nbytes);
+            if(!raw){fprintf(stderr,"OOM GGUF weight slice\n");exit(1);}
+            q38_gg_read(t,raw,off,nbytes);
+            for(int r=0;r<rows;r++){
+                if(gq_dequant_row(type,raw+(int64_t)r*rb,(float*)w.data+(int64_t)r*cols,cols)){
+                    fprintf(stderr,"GGUF %s: dequant failed (%s)\n",t->name,gq_type_name(type));exit(1);
+                }
+            }
+            free(raw);
+        }
+    } else if(type==GQ_BF16){
+        q38_weight_reserve(&w,Q38_WEIGHT_BF16,rows,cols);
+        q38_gg_read(t,w.data,off,nbytes);
+    } else if(gq_blk_decoder(type)){
+        w.data=malloc((size_t)nbytes); if(!w.data){fprintf(stderr,"OOM GGUF weight slice\n");exit(1);}
+        q38_gg_read(t,w.data,off,nbytes);
+        const int ht=held?q38_gg_held_type(type,rows,cols):type;
+        if(ht!=type){
+            const int64_t hb=gq_row_bytes(ht,cols); uint8_t *h=(uint8_t*)malloc((size_t)(hb*rows));
+            if(!h){fprintf(stderr,"OOM GGUF weight slice\n");exit(1);}
+            #pragma omp parallel for schedule(static)
+            for(int g=0;g<rows/16;g++)gq_r16_pack(ht,h+(int64_t)g*16*hb,(const uint8_t*)w.data+(int64_t)g*16*rb,16,cols);
+            free(w.data);w.data=h;type=ht;
+        }
+        w.kind=Q38_WEIGHT_GGML;w.gq_type=type;w.rows=rows;w.cols=cols;w.elements=(int64_t)rows*cols;w.owns_data=1;
+    } else {fprintf(stderr,"GGUF %s: type %s is not supported\n",t->name,gq_type_name(type));exit(1);}
+    m->resident_weight_bytes+=q38_weight_bytes(&w);
+    return w;
+}
 static Q38Weight q38_gg_weight(Model *m,const char *name,int rows,int cols) {
     const gguf_tensor *parts[2]; int n=1;
     int off=0,L=q38_gg_layer(name,&off);
@@ -1395,6 +1552,24 @@ static Q38Weight q38_gg_weight(Model *m,const char *name,int rows,int cols) {
         if(!parts[0]||!parts[1]){fprintf(stderr,"GGUF: missing %s or %s\n",a,b);exit(1);}
     } else {
         parts[0]=q38_gg(name,NULL);
+        if(!parts[0]&&L>=0){
+            /* Newer llama.cpp Qwen4 GGUFs fuse down+inject, qkv+gate, and beta+alpha along rows. */
+            const Cfg *c=&m->c; const char *s=name+off;
+            const char *fused=NULL; int row0=0;
+            if(!strcmp(s,"attn_hyper_connection.input_mix_weight_down.weight")){fused="hc_attn_down_inject.weight";row0=0;}
+            else if(!strcmp(s,"attn_hyper_connection.block_inject_weight.weight")){fused="hc_attn_down_inject.weight";row0=c->hc_rank;}
+            else if(!strcmp(s,"mlp_hyper_connection.input_mix_weight_down.weight")){fused="hc_ffn_down_inject.weight";row0=0;}
+            else if(!strcmp(s,"mlp_hyper_connection.block_inject_weight.weight")){fused="hc_ffn_down_inject.weight";row0=c->hc_rank;}
+            else if(!strcmp(s,"linear_attn.in_proj_qkv.weight")){fused="attn_qkv_gate.weight";row0=0;}
+            else if(!strcmp(s,"linear_attn.in_proj_z.weight")){fused="attn_qkv_gate.weight";row0=c->dn_conv_dim;}
+            else if(!strcmp(s,"linear_attn.in_proj_b.weight")){fused="ssm_beta_alpha.weight";row0=0;}
+            else if(!strcmp(s,"linear_attn.in_proj_a.weight")){fused="ssm_beta_alpha.weight";row0=c->dn_vheads;}
+            if(fused){
+                char fn[96]; snprintf(fn,sizeof fn,"blk.%d.%s",L,fused);
+                const gguf_tensor *ft=q38_gg_find(fn);
+                if(ft) return q38_gg_weight_rows(m,ft,row0,rows,cols,1);
+            }
+        }
         if(!parts[0]){fprintf(stderr,"GGUF: no tensor for %s\n",name);exit(1);}
     }
     /* the embedding is read a row at a time: its file rows */
@@ -1504,8 +1679,10 @@ static void q38_load_ple(Model *m,Layer *l) {
     int counts[]={c->ngram_size,c->ngram_heads,c->ngram_heads};
     if(g_q38_gguf){   /* the hash constants are metadata, the table one tensor */
         const char *keys[]={"qwen4exp.ple.layer_multipliers","qwen4exp.ple.head_vocab_sizes","qwen4exp.ple.head_offsets"};
+        const char *alt[] ={"qwen4moe.ple.layer_multipliers","qwen4moe.ple.head_vocab_sizes","qwen4moe.ple.head_offsets"};
         for(int b=0;b<3;b++){
             const gguf_kv *kv=gguf_get(&g_q38gg,keys[b]);
+            if(!kv) kv=gguf_get(&g_q38gg,alt[b]);
             Q38_NEED(kv&&kv->type==GGUF_T_ARRAY&&(int64_t)kv->n==counts[b]&&
                      (kv->atype==GGUF_T_I64||kv->atype==GGUF_T_U64),"GGUF: %s missing or not %d 64-bit integers",keys[b],counts[b]);
             memcpy(dsts[b],kv->arr,(size_t)counts[b]*8);
@@ -1580,11 +1757,56 @@ static void q38_alloc_state(Model *m) {
 
 /* ---- vision ------------------------------------------------------------- */
 
-/* La torre e' in F32 residente: 27 blocchi da 1152 sono ~0.6 GB, che accanto ai
+/* (Qwen4's mmproj tower, 27 blocks of 1152 and a 2048-wide merger, is ~447M weights:
+ * ~1.8 GB resident in F32; Q38_VISION=0 or Q38_MMPROJ=0 runs text only without it.)
+ * La torre e' in F32 residente: 27 blocchi da 1152 sono ~0.6 GB, che accanto ai
  * 9.2 GiB dei pesi densi non cambia la classe di macchina. Gli esperti restano
  * su disco; la torre no, perche' si usa una volta per immagine e non per token. */
+/* the tower's checkpoint name (after model.visual.) -> the mmproj's (llama.cpp's
+ * qwen3vl_merger; tools/qwen_vision_mmproj.py writes the same map the other way) */
+static int q38_mmproj_name(const char *suffix,char *out,size_t cap) {
+    static const char *const top[][2]={
+        {"pos_embed.weight","v.position_embd.weight"},{"patch_embed.proj.bias","v.patch_embd.bias"},
+        {"merger.norm.weight","v.post_ln.weight"},{"merger.norm.bias","v.post_ln.bias"},
+        {"merger.linear_fc1.weight","mm.0.weight"},{"merger.linear_fc1.bias","mm.0.bias"},
+        {"merger.linear_fc2.weight","mm.2.weight"},{"merger.linear_fc2.bias","mm.2.bias"}};
+    static const char *const blk[][2]={
+        {"norm1","ln1"},{"norm2","ln2"},{"attn.qkv","attn_qkv"},{"attn.proj","attn_out"},
+        {"mlp.linear_fc1","ffn_up"},{"mlp.linear_fc2","ffn_down"}};
+    for(size_t i=0;i<sizeof top/sizeof top[0];i++)
+        if(!strcmp(suffix,top[i][0])){snprintf(out,cap,"%s",top[i][1]);return 0;}
+    int b=-1,used=0;
+    if(sscanf(suffix,"blocks.%d.%n",&b,&used)==1&&used>0&&b>=0){
+        const char *rest=suffix+used,*dot=strrchr(rest,'.');
+        if(!dot)return -1;
+        for(size_t i=0;i<sizeof blk/sizeof blk[0];i++){
+            size_t n=strlen(blk[i][0]);
+            if((size_t)(dot-rest)==n&&!strncmp(rest,blk[i][0],n)){
+                snprintf(out,cap,"v.blk.%d.%s%s",b,blk[i][1],dot);return 0;
+            }
+        }
+    }
+    return -1;
+}
+static float *q38_mmproj_read(Model *m,const char *gg,int64_t expect) {
+    const gguf_tensor *t=gguf_mark(&g_q38mm,gg);
+    if(!t){fprintf(stderr,"mmproj: missing %s\n",gg);exit(1);}
+    if(expect>0&&q38_gg_numel(t)!=expect){
+        fprintf(stderr,"mmproj %s has %lld values, expected %lld -- refusing\n",
+                gg,(long long)q38_gg_numel(t),(long long)expect);exit(1);
+    }
+    float *buf=(float*)malloc((size_t)q38_gg_numel(t)*sizeof(float));
+    if(!buf){fprintf(stderr,"OOM loading %s\n",gg);exit(1);}
+    if(gguf_read_f32(&g_q38mm,t,buf)){fprintf(stderr,"mmproj %s: read failed (type %s)\n",gg,gq_type_name(t->type));exit(1);}
+    m->resident_weight_bytes+=(uint64_t)q38_gg_numel(t)*sizeof(float);
+    return buf;
+}
 static const float *q38_vis_tensor(Model *m,const char *suffix,int64_t expect) {
     char nm[512];
+    if(g_q38mm_open){
+        if(q38_mmproj_name(suffix,nm,sizeof nm)){fprintf(stderr,"mmproj: no name for vision tensor %s\n",suffix);exit(1);}
+        return q38_mmproj_read(m,nm,expect);
+    }
     snprintf(nm,sizeof nm,"%s.visual.%s",m->prefix,suffix);
     if(!st_has(&m->S,nm)){
         snprintf(nm,sizeof nm,"model.visual.%s",suffix);
@@ -1620,7 +1842,7 @@ static void q38_load_vision(Model *m) {
     if(!c->vis_depth) return;
     char probe[512];
     snprintf(probe,sizeof probe,"%s.visual.pos_embed.weight",m->prefix);
-    if(!st_has(&m->S,probe)&&!st_has(&m->S,"model.visual.pos_embed.weight")){
+    if(!g_q38mm_open&&(g_q38_gguf||(!st_has(&m->S,probe)&&!st_has(&m->S,"model.visual.pos_embed.weight")))){
         /* config multimodale ma pesi assenti: e' un export solo-testo di un
          * checkpoint multimodale. Spegnere la torre e dirlo e' meglio che
          * rifiutare un modello che per il testo funziona benissimo. */
@@ -1640,6 +1862,26 @@ static void q38_load_vision(Model *m) {
                 v->num_pos);exit(1);
     }
     int features=v->in_ch*v->temporal*v->patch*v->patch;
+    if(g_q38mm_open){
+        /* the mmproj's Conv3d is one [hidden, C, P, P] kernel a frame (v.patch_embd.weight,
+         * .weight.1): the checkpoint's [hidden][C][T][P][P] rows interleaved back */
+        const int PP=v->patch*v->patch;
+        float *pw=(float*)malloc((size_t)v->hidden*features*sizeof(float));
+        if(!pw){fprintf(stderr,"OOM vision patch embedding\n");exit(1);}
+        for(int t=0;t<v->temporal;t++){
+            char nm[64];
+            if(t)snprintf(nm,sizeof nm,"v.patch_embd.weight.%d",t); else snprintf(nm,sizeof nm,"v.patch_embd.weight");
+            float *f=q38_mmproj_read(m,nm,(int64_t)v->hidden*v->in_ch*PP);
+            for(int o=0;o<v->hidden;o++)
+                for(int ch=0;ch<v->in_ch;ch++)
+                    memcpy(pw+(size_t)o*features+((size_t)ch*v->temporal+t)*PP,f+((size_t)o*v->in_ch+ch)*PP,(size_t)PP*sizeof(float));
+            free(f);
+            m->resident_weight_bytes-=(uint64_t)v->hidden*v->in_ch*PP*sizeof(float);
+        }
+        m->resident_weight_bytes+=(uint64_t)v->hidden*features*sizeof(float);
+        v->patch_embed.w=pw; v->patch_embed.out=v->hidden; v->patch_embed.in=features;
+        v->patch_embed.b=q38_vis_tensor(m,"patch_embed.proj.bias",v->hidden);
+    } else
     q38_vis_linear(m,&v->patch_embed,"patch_embed.proj",v->hidden,features);
     v->pos_embed=q38_vis_tensor(m,"pos_embed.weight",(int64_t)v->num_pos*v->hidden);
     v->blocks=(Q38VBlock*)calloc((size_t)v->depth,sizeof(Q38VBlock));
@@ -1658,13 +1900,110 @@ static void q38_load_vision(Model *m) {
     q38_vis_linear(m,&v->merger_fc1,"merger.linear_fc1",wide,wide);
     q38_vis_linear(m,&v->merger_fc2,"merger.linear_fc2",v->out_hidden,wide);
     m->vis_ready=1;
-    fprintf(stderr,"[qwen38] vision tower: %d blocks, hidden %d, %d heads, patch %d, merge %d\n",
-            v->depth,v->hidden,v->heads,v->patch,v->merge);
+    fprintf(stderr,"[qwen38] vision tower%s: %d blocks, hidden %d, %d heads, patch %d, merge %d\n",
+            g_q38mm_open?" (mmproj)":"",v->depth,v->hidden,v->heads,v->patch,v->merge);
+}
+
+/* a special token's id by its piece (tokenizer.json's added tokens), -1 without one */
+static int q38_special_id(const char *piece) {
+    for(int i=0;i<g_nspecial;i++) if(g_sp_str&&g_sp_str[i]&&!strcmp(g_sp_str[i],piece)) return g_sp_id[i];
+    return -1;
+}
+/* An mmproj's tower against the config: its numbers (clip.vision.*) become the config's
+ * when the config names no tower (Q38_MMPROJ beside a text-only directory), and must
+ * equal them when it does. The placeholder is the config's image_token_id, else the
+ * tokenizer's <|image_pad|>. 0: not this family's tower, text only (said why). */
+static int q38_mmproj_cfg(Cfg *c,int image_pad) {
+    const gguf_ctx *g=&g_q38mm;
+    const char *proj=gguf_get_str(g,"clip.vision.projector_type");
+    if(!proj)proj=gguf_get_str(g,"clip.projector_type");
+    if(!proj||strcmp(proj,"qwen3vl_merger")){
+        fprintf(stderr,"[qwen38] mmproj: projector %s, not qwen3vl_merger; text only\n",proj?proj:"(none)");return 0;
+    }
+    for(int i=0;i<g->n_tensors;i++)
+        if(!strncmp(g->t[i].name,"v.deepstack",11)){
+            fprintf(stderr,"[qwen38] mmproj: a tower with deepstack mergers (Qwen3-VL), not this family's; text only\n");return 0;
+        }
+    const gguf_tensor *pe=gguf_find(g,"v.position_embd.weight");
+    int hid=(int)gguf_get_int(g,"clip.vision.embedding_length",0);
+    Cfg t={0};
+    t.vis_depth=(int)gguf_get_int(g,"clip.vision.block_count",0);
+    t.vis_hidden=hid;
+    t.vis_inter=(int)gguf_get_int(g,"clip.vision.feed_forward_length",0);
+    t.vis_heads=(int)gguf_get_int(g,"clip.vision.attention.head_count",0);
+    t.vis_patch=(int)gguf_get_int(g,"clip.vision.patch_size",16);
+    t.vis_merge=(int)gguf_get_int(g,"clip.vision.spatial_merge_size",2);
+    t.vis_temporal=gguf_find(g,"v.patch_embd.weight.1")?2:1;
+    t.vis_in_ch=3;
+    t.vis_out_hidden=(int)gguf_get_int(g,"clip.vision.projection_dim",0);
+    t.vis_num_pos=pe&&hid>0?(int)(q38_gg_numel(pe)/hid):0;
+    if(t.vis_depth<=0||hid<=0||t.vis_heads<=0||t.vis_inter<=0||t.vis_num_pos<=0||t.vis_merge<=0||t.vis_patch<=0){
+        fprintf(stderr,"[qwen38] mmproj: incomplete clip.vision.* geometry; text only\n");return 0;
+    }
+    if(t.vis_hidden%t.vis_heads||t.vis_merge>8||t.vis_patch>512){
+        fprintf(stderr,"[qwen38] mmproj: hidden %d over %d heads, merge %d, patch %d; text only\n",
+                t.vis_hidden,t.vis_heads,t.vis_merge,t.vis_patch);return 0;
+    }
+    if(!c->mrope_interleaved){
+        fprintf(stderr,"[qwen38] mmproj: the config's M-RoPE is not interleaved; text only\n");return 0;
+    }
+    if(!q38_mrope_covers(c)){
+        fprintf(stderr,"[qwen38] mmproj: rope_parameters.mrope_section [%d, %d, %d] does not cover "
+                       "rotary_dim=%d; text only\n",
+                c->mrope_section[0],c->mrope_section[1],c->mrope_section[2],c->rotary_dim);
+        return 0;
+    }
+    if(t.vis_out_hidden!=c->hidden){
+        fprintf(stderr,"[qwen38] mmproj: rows %d wide for a %d-wide model; text only\n",t.vis_out_hidden,c->hidden);return 0;
+    }
+    if(c->vis_depth){
+        const int same=t.vis_depth==c->vis_depth&&t.vis_hidden==c->vis_hidden&&t.vis_inter==c->vis_inter&&
+                       t.vis_heads==c->vis_heads&&t.vis_patch==c->vis_patch&&t.vis_merge==c->vis_merge&&
+                       t.vis_temporal==c->vis_temporal&&t.vis_num_pos==c->vis_num_pos;
+        if(!same){
+            fprintf(stderr,"[qwen38] mmproj: its tower (%d blocks of %d, %d heads, patch %d) is not config.json's "
+                           "vision_config (%d blocks of %d, %d heads, patch %d); text only\n",
+                    t.vis_depth,t.vis_hidden,t.vis_heads,t.vis_patch,c->vis_depth,c->vis_hidden,c->vis_heads,c->vis_patch);
+            return 0;
+        }
+        return 1;
+    }
+    if(c->image_token<0)c->image_token=image_pad;
+    if(c->image_token<0||c->image_token>=c->vocab){
+        fprintf(stderr,"[qwen38] mmproj: no image_token_id in config.json and no <|image_pad|> in the tokenizer; text only\n");return 0;
+    }
+    c->vis_depth=t.vis_depth; c->vis_hidden=t.vis_hidden; c->vis_inter=t.vis_inter; c->vis_heads=t.vis_heads;
+    c->vis_patch=t.vis_patch; c->vis_merge=t.vis_merge; c->vis_temporal=t.vis_temporal; c->vis_in_ch=t.vis_in_ch;
+    c->vis_out_hidden=t.vis_out_hidden; c->vis_num_pos=t.vis_num_pos;
+    return 1;
 }
 
 /* Esegue la torre su un'immagine gia' preprocessata e prepara la mappa
  * posizione->riga. `ids`/`n` sono i token del prompt: le righe vengono
  * assegnate ai token immagine nell'ordine in cui compaiono. */
+static void q38_vision_detach(Model *m);
+#ifdef COLI_CUDA
+/* The tower's matrices and its blocks' attention on the CUDA card (q38v_device_linear, the
+ * tier's qt_vision_matmul as qwen36's q36_vis_device): each matrix uploaded for its call and
+ * freed after it, so a picture takes the room of one matrix at a time (Qwen4's largest, the
+ * merger's, 85 MB), never the tier's; 0 where the card refuses, and the CPU computes it.
+ * COLI_CUDA_VISION=0 keeps the tower on the CPU. */
+static int q38_vis_device(float *out,const float *in,const Q38Linear *l,int rows){
+    return qt_vision_matmul(out,in,l->w,rows,l->in,l->out);
+}
+static int q38_vis_device_attention(float *att,const float *qkv,int n,int heads,int D,float scale){
+    return qt_vision_attention(att,qkv,n,heads,D,scale);
+}
+/* the blocks whole on the card (qt_vision_blocks): x crosses once each way, not every matrix */
+static int q38_vis_device_blocks(float *x,const Q38Vision *v,int l0,int l1,int n,const float *cos_t,const float *sin_t){
+    const int count=l1-l0;
+    const float **mats=count>0?(const float**)malloc((size_t)count*Q38V_BLOCK_MATS*sizeof *mats):NULL;
+    int ok=mats&&q38v_block_mats(v,l0,l1,mats)&&
+           qt_vision_blocks(x,n,v->heads,v->head_dim,v->inter,v->eps,cos_t,sin_t,mats,count);
+    free(mats);
+    return ok;
+}
+#endif
 static int q38_vision_attach(Model *m,const float *patches,int grid_h,int grid_w,
                              const int *ids,int n) {
     Cfg *c=&m->c;
@@ -1681,22 +2020,62 @@ static int q38_vision_attach(Model *m,const float *patches,int grid_h,int grid_w
                 slots,tokens);
         return -1;
     }
-    free(m->vis_rows); free(m->vis_map);
+    /* one picture, one run: transformers' get_rope_index gives each run of placeholders a
+     * grid of its own, so two runs would be two pictures, which one IMAGE frame is not */
+    int first=0; while(first<n&&ids[first]!=c->image_token) first++;
+    for(int i=first;i<first+tokens;i++)
+        if(i>=n||ids[i]!=c->image_token){
+            fprintf(stderr,"[qwen38] the image placeholders are not one contiguous run (one image per prompt)\n");
+            return -1;
+        }
+    q38_vision_detach(m);
     m->vis_rows=(float*)calloc((size_t)tokens*c->hidden,sizeof(float));
     m->vis_map=(int*)malloc((size_t)n*sizeof(int));
-    if(!m->vis_rows||!m->vis_map){free(m->vis_rows);free(m->vis_map);
-        m->vis_rows=NULL;m->vis_map=NULL;return -1;}
-    if(q38_vision_forward(&m->vis,patches,grid_h,grid_w,m->vis_rows)!=tokens){
-        free(m->vis_rows);free(m->vis_map);m->vis_rows=NULL;m->vis_map=NULL;return -1;}
-    int next=0;
-    for(int i=0;i<n;i++) m->vis_map[i]=(ids[i]==c->image_token)?next++:-1;
-    m->vis_map_len=n; m->vis_rows_n=tokens;
+    m->mpos=(int*)malloc((size_t)n*3*sizeof(int));
+    if(!m->vis_rows||!m->vis_map||!m->mpos){q38_vision_detach(m);return -1;}
+    const char *where="the CPU";
+#ifdef COLI_CUDA
+    {
+        const char *e=getenv("COLI_CUDA_VISION");
+        q38v_device_linear=qt_ready()&&!(e&&*e=='0')?q38_vis_device:NULL;
+        q38v_device_attention=q38v_device_linear?q38_vis_device_attention:NULL;
+        q38v_device_blocks=q38v_device_linear?q38_vis_device_blocks:NULL;
+        if(q38v_device_linear) where="the CUDA card";
+    }
+#endif
+    double tv=now_s();
+    if(q38_vision_forward(&m->vis,patches,grid_h,grid_w,m->vis_rows)!=tokens){q38_vision_detach(m);return -1;}
+    fprintf(stderr,"[qwen38] picture: %d x %d patches, %d rows, the tower %.2f s (its matrices on %s)\n",
+            grid_h,grid_w,tokens,now_s()-tv,where);
+    /* The 3D rope positions, as transformers' get_rope_index (Qwen4MoeModel, Qwen4ExpModel)
+     * computes them: text counts up on all three axes; the picture's token (row, col) of its
+     * merged grid sits at (start, start+row, start+col); the text after it resumes at
+     * start + max(rows, cols); past the prompt every axis is p + rope_delta, rope_delta =
+     * the highest position + 1 - n (q38_mrope_at). */
+    const int lw=grid_w/c->vis_merge,lh=grid_h/c->vis_merge;
+    int cur=0,maxpos=-1;
+    for(int i=0;i<n;i++){
+        int *pp=m->mpos+(size_t)i*3;
+        if(i>=first&&i<first+tokens){
+            const int k=i-first,start=cur;
+            m->vis_map[i]=k;
+            pp[0]=start; pp[1]=start+k/lw; pp[2]=start+k%lw;
+            if(k==tokens-1) cur=start+(lh>lw?lh:lw);
+        } else {
+            m->vis_map[i]=-1;
+            pp[0]=pp[1]=pp[2]=cur++;
+        }
+        for(int a=0;a<3;a++) if(pp[a]>maxpos) maxpos=pp[a];
+    }
+    m->vis_map_len=n; m->vis_rows_n=tokens; m->mpos_len=n;
+    m->rope_delta=maxpos+1-n;
     return tokens;
 }
 
 static void q38_vision_detach(Model *m) {
-    free(m->vis_rows); free(m->vis_map);
+    free(m->vis_rows); free(m->vis_map); free(m->mpos);
     m->vis_rows=NULL; m->vis_map=NULL; m->vis_map_len=0; m->vis_rows_n=0;
+    m->mpos=NULL; m->mpos_len=0; m->rope_delta=0;
 }
 
 /* One decoder layer's resident tensors and its expert cache. Index c.layers
@@ -1786,7 +2165,12 @@ static void model_init_range(Model *m,const char *snap,int cap,int bits,
     /* La torre solo quando il motore possiede la sequenza intera: uno shard che
      * ospita solo alcuni layer non ha da fare niente con le immagini, e
      * caricarla la' sarebbe mezzo giga per nulla. */
-    if(load_boundaries&&!g_q38_gguf&&q38_env_bool("Q38_VISION",1)) q38_load_vision(m);   /* GGUF: the tower is a separate mmproj file */
+    /* GGUF: the tower is a separate mmproj file (gguf.json "mmproj"); Q38_MMPROJ names one
+     * for either kind of directory, in place of a checkpoint's own tower */
+    if(load_boundaries&&q38_env_bool("Q38_VISION",1)){
+        if(g_q38mm_open&&!q38_mmproj_cfg(c,q38_special_id("<|image_pad|>"))) c->vis_depth=0;
+        q38_load_vision(m);
+    }
     if(allocate_state) q38_alloc_state(m);
     m->dense_load_s=now_s()-t0;
     fprintf(stderr,"[qwen38] native text weights: prefix=%s, %d layers, PLE=%d, cache=%d/layer, "
@@ -1870,6 +2254,65 @@ static void q38_decode_scale_tensor(float *out,const unsigned char *raw,
     }
 }
 
+static int q38_scale_desc_cmp_fd(const void *left,const void *right) {
+    const Q38ScaleDesc *a=(const Q38ScaleDesc*)left;
+    const Q38ScaleDesc *b=(const Q38ScaleDesc*)right;
+    if(a->tensor->fd!=b->tensor->fd)return a->tensor->fd<b->tensor->fd?-1:1;
+    if(a->tensor->off<b->tensor->off)return -1;
+    if(a->tensor->off>b->tensor->off)return 1;
+    return 0;
+}
+/* A layer's scale sidecars where they are not the two ranges q38_scale_group_span wants: every run of them that is
+ * unbroken in its shard in one read, whatever their order. Qwen4-35B-A3B's FP8 release keeps a layer's sidecars
+ * ahead of its weights, an expert's three together (expert 0's down, gate, up, expert 1's, ...; F32): neither group is
+ * a range of its own there, but the 768 of a layer are one of 196 KiB, read once. Its layer 0 alone lies across two
+ * shards, gate/up in one and down in the other, which is two ranges: the only layer of 40 that had a bank before.
+ * A gap or another shard starts a new run (at worst a read a sidecar, once a layer). Without this such a layer had no bank, and the callers that need one gave
+ * their feature up: the CUDA tier ("layer 1 experts are not native FP8; staying on the CPU", and the chain with it),
+ * the parallel reads and the batched loads; an RTX 3070 held 472 MiB and decode ran at 9 tok/s (#3254).
+ * The bank's contents are the same as the two-range path's: q38_decode_scale_tensor of each tensor's own bytes. */
+static int q38_scale_bank_runs(Model *m,int layer,Q38ExpertScaleCache *cache,Q38ScaleDesc *gate_up,int ngu,
+                               Q38ScaleDesc *down,int ndown,int64_t scale_count) {
+    Cfg *c=&m->c; const int n=ngu+ndown;
+    if(n<1||ngu!=2*c->experts||ndown!=c->experts)return 0;
+    Q38ScaleDesc *all=(Q38ScaleDesc*)malloc((size_t)n*sizeof(*all));
+    float *values=(float*)malloc((size_t)c->experts*3*(size_t)scale_count*sizeof(float));
+    if(!all||!values){fprintf(stderr,"OOM resident expert scales\n");exit(1);}
+    memcpy(all,gate_up,(size_t)ngu*sizeof(*all)); memcpy(all+ngu,down,(size_t)ndown*sizeof(*all));
+    qsort(all,(size_t)n,sizeof(*all),q38_scale_desc_cmp_fd);
+    for(int i=0;i<n;i++){
+        st_tensor *t=all[i].tensor;
+        if(t->nbytes<=0||t->off<0||t->off>INT64_MAX-t->nbytes){free(all);free(values);return 0;}
+        if(i&&all[i-1].tensor->fd==t->fd&&all[i-1].tensor->off+all[i-1].tensor->nbytes>t->off){free(all);free(values);return 0;}   /* overlap */
+    }
+    unsigned char *raw=NULL; int64_t raw_cap=0; int runs=0;
+    double started=now_s();
+    for(int i=0;i<n;){
+        int j=i; int64_t end=all[i].tensor->off+all[i].tensor->nbytes;
+        while(j+1<n&&all[j+1].tensor->fd==all[i].tensor->fd&&all[j+1].tensor->off==end){ end+=all[j+1].tensor->nbytes; j++; }
+        const int64_t begin=all[i].tensor->off,len=end-begin;
+        if((uint64_t)len>SIZE_MAX){free(raw);free(all);free(values);return 0;}
+        if(len>raw_cap){
+            unsigned char *nr=(unsigned char*)realloc(raw,(size_t)len);
+            if(!nr){fprintf(stderr,"OOM resident expert scales\n");exit(1);}
+            raw=nr; raw_cap=len;
+        }
+        st_read_range_raw_cap(&m->S,all[i].tensor->fd,begin,len,raw,len,1,"pread Qwen3.8 expert scales");
+        for(int k=i;k<=j;k++){
+            float *dst=values+((int64_t)all[k].expert*3+all[k].projection)*scale_count;
+            q38_decode_scale_tensor(dst,raw+(all[k].tensor->off-begin),all[k].tensor);
+        }
+        runs++; i=j+1;
+    }
+    q38_tm_add(m,Q38_TM_EXPERT_READ,started); m->expert_scale_reads+=(uint64_t)runs;
+    { static int said; if(!said++) fprintf(stderr,"[qwen38] expert scales: layer %d's %d sidecars are not two ranges of a shard; read as %d unbroken run%s "
+                                                  "(the bank is the same)\n",layer,n,runs,runs==1?"":"s"); }
+    free(raw);free(all);free(gate_up);free(down);
+    cache->values=values;cache->scale_count=scale_count;cache->ready=1;
+    m->expert_scale_bytes+=(uint64_t)c->experts*3*(uint64_t)scale_count*sizeof(float);
+    return 1;
+}
+
 /* The official checkpoint stores every layer's gate/up scale sidecars as one
  * compact range and every down sidecar as another.  Normalize both ranges to
  * an expert-indexed F32 bank once, scattering by the numeric expert id rather
@@ -1916,8 +2359,10 @@ static int q38_prepare_expert_scale_bank(Model *m,int layer) {
     int gu_fd,down_fd;int64_t gu_begin,down_begin,gu_bytes,down_bytes;
     if(q38_scale_group_span(gate_up,ngu,&gu_fd,&gu_begin,&gu_bytes)||
        q38_scale_group_span(down,ndown,&down_fd,&down_begin,&down_bytes)||
-       (uint64_t)gu_bytes>SIZE_MAX||(uint64_t)down_bytes>SIZE_MAX)
+       (uint64_t)gu_bytes>SIZE_MAX||(uint64_t)down_bytes>SIZE_MAX){
+        if(q38_scale_bank_runs(m,layer,cache,gate_up,ngu,down,ndown,scale_count))return 1;
         goto incompatible;
+    }
     float *values=(float*)malloc((size_t)c->experts*3*(size_t)scale_count*sizeof(float));
     unsigned char *gu_raw=(unsigned char*)malloc((size_t)gu_bytes);
     unsigned char *down_raw=(unsigned char*)malloc((size_t)down_bytes);
@@ -3600,7 +4045,7 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
         float *IKl=mr?mr[s].seq->IK[layer]:m->IK[layer];
         for(int h=0;h<KVH;h++){
             float *kh=kp+(int64_t)s*KVH*D+(int64_t)h*D,*vh=vp+(int64_t)s*KVH*D+(int64_t)h*D;
-            q38_rms0(kh,kh,l->kn,D,c->eps);q38_rope(kh,D,c->rotary_dim,pos,theta);
+            q38_rms0(kh,kh,l->kn,D,c->eps);q38_rope_pos(m,kh,D,c->rotary_dim,pos,theta);
             if(q38_kv16()){kv16_round(kh,D);kv16_round(vh,D);}
             memcpy(Kl+((int64_t)h*m->kv_cap+pos)*D,kh,(size_t)D*sizeof(float));
             memcpy(Vl+((int64_t)h*m->kv_cap+pos)*D,vh,(size_t)D*sizeof(float));
@@ -3624,7 +4069,7 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
     if(!nblk||!nsel||!selected){fprintf(stderr,"OOM QSA selection\n");exit(1);}
     for(int s=0;s<S;s++){
         int pos=mr?mr[s].pos:pos_base+s;nblk[s]=(pos+1)/R;if(nblk[s]>maxblocks)maxblocks=nblk[s];
-        for(int h=0;h<IQ;h++){float *qh=qidx+((int64_t)s*IQ+h)*ID;memcpy(qh,ip+(int64_t)s*(IQ+1)*ID+(int64_t)h*ID,(size_t)ID*sizeof(float));q38_rms0(qh,qh,l->idx_qn,ID,c->eps);q38_rope(qh,ID,c->rotary_dim,pos,theta);}
+        for(int h=0;h<IQ;h++){float *qh=qidx+((int64_t)s*IQ+h)*ID;memcpy(qh,ip+(int64_t)s*(IQ+1)*ID+(int64_t)h*ID,(size_t)ID*sizeof(float));q38_rms0(qh,qh,l->idx_qn,ID,c->eps);q38_rope_pos(m,qh,ID,c->rotary_dim,pos,theta);}
     }
     Q38Block *rank=maxblocks?(Q38Block*)malloc((size_t)S*maxblocks*sizeof(Q38Block)):NULL;
     if(maxblocks&&!rank){fprintf(stderr,"OOM QSA block ranking\n");exit(1);}
@@ -3640,7 +4085,7 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
             if(!shared_ik&&b>=nblk[s0])continue;
             const float *IKl=mr?mr[s0].seq->IK[layer]:m->IK[layer];
             memset(pool,0,(size_t)ID*sizeof(float));for(int r=0;r<R;r++){const float *raw=IKl+(int64_t)(b*R+r)*ID;for(int d=0;d<ID;d++)pool[d]+=raw[d]/R;}
-            q38_rms0(pool,pool,l->idx_kn,ID,c->eps);q38_rope(pool,ID,c->rotary_dim,b*R,theta);
+            q38_rms0(pool,pool,l->idx_kn,ID,c->eps);q38_rope_pos(m,pool,ID,c->rotary_dim,b*R,theta);   /* the block's first row's position (transformers' group-start M-RoPE) */
             for(int s=s0;s<s1;s++){
                 if(b>=nblk[s])continue;
                 const float *qs=qidx+(int64_t)s*IQ*ID;
@@ -3689,7 +4134,7 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
             if(need>score_cap){free(score);score=falloc((int64_t)need);score_cap=need;}
             for(int g=0;g<gq;g++){
                 const float *qraw=qp+(int64_t)s*QH*2*D+(int64_t)(h0+g)*2*D;float *q=qh+(int64_t)g*D;
-                memcpy(q,qraw,(size_t)D*sizeof(float));q38_rms0(q,q,l->qn,D,c->eps);q38_rope(q,D,c->rotary_dim,pos,theta);
+                memcpy(q,qraw,(size_t)D*sizeof(float));q38_rms0(q,q,l->qn,D,c->eps);q38_rope_pos(m,q,D,c->rotary_dim,pos,theta);
                 mx[g]=-INFINITY;
             }
             for(int j=0;j<ns;j++){
@@ -3734,9 +4179,11 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
  * off the CPU, qt_take() adds their outputs back, and every expert the CPU
  * did compute is reported with qt_note() so the tier can promote it. The
  * tier copies what it needs during qt_note; the slot may be recycled by the
- * next token. Only native FP8 slots are reported: gate.data at the slab start
- * is what q38_bind_fp8_slot() produces, an expanded slot points elsewhere. */
+ * next token. Only native FP8 slots are reported, in their slab or, with
+ * COLI_MAP_EXPERTS=1, in the shard's mapping (the copy reads either); an
+ * expanded slot holds F32 rows. */
 static int g_q38_gguf_tier;   /* the tier holds a GGUF's experts as the file has them (q38_tier_start) */
+static int g_q38_fp8_tier;    /* the tier holds native FP8 experts: the CUDA chain defaults on, as for a GGUF (q38cc_env_on) */
 static void q38_tier_note(int layer,int eid,const Slot *ex) {
     if(g_q38_gguf_tier){
         /* the file's rows: as the slot holds them, or back from its interleaved copy into a
@@ -3762,7 +4209,7 @@ static void q38_tier_note(int layer,int eid,const Slot *ex) {
         qt_note(layer,eid,buf,buf+off[1],buf+off[2],NULL,NULL,NULL);
         return;
     }
-    if(!qt_ready()||!ex->fp8_slab||ex->gate.data!=ex->fp8_slab)return;
+    if(!qt_ready()||ex->gate.kind!=Q38_WEIGHT_FP8||ex->up.kind!=Q38_WEIGHT_FP8||ex->down.kind!=Q38_WEIGHT_FP8)return;
     qt_note(layer,eid,(const uint8_t*)ex->gate.data,(const uint8_t*)ex->up.data,
             (const uint8_t*)ex->down.data,ex->gate.scales,ex->up.scales,ex->down.scales);
 }
@@ -4322,11 +4769,16 @@ static int q38cc_env_on(void);
  * experts would take that room first; 0: no chain */
 static size_t q38cc_places_reserve(size_t room,int experts);   /* qwen38_cuda_chain.h */
 static void q38cc_places_plan_at_tier(Model *m);
+/* where the room the trunk leaves is short of the chain's reserve the placer asks for a plan that fits it
+ * (q38cc_reserve_fit, qwen38_cuda_chain.h: a chunk's rows, a layer-major segment, the MTP head, in that order) */
+static Model *g_q38cc_fit_model;
+static size_t q38cc_reserve_fit(size_t room);
 static int q38_tier_offer_chain(Model *m) {
     if(!q38cc_env_on())return 0;
     size_t rb=q38cc_reserve_bytes(m);
-    qt_trunk_offer("chain",0,rb);
-    fprintf(stderr,"[qtier] qwen38: %.2f GiB kept for the CUDA chain (its mirrors at %d positions, its scratch and own matrices)\n",
+    g_q38cc_fit_model=m;
+    qt_trunk_offer_fit("chain",0,rb,q38cc_reserve_fit);
+    fprintf(stderr,"[qtier] qwen38: %.2f GiB asked for the CUDA chain (its mirrors at %d positions, its scratch and own matrices)\n",
             rb/1073741824.0,m->kv_cap>0?m->kv_cap:m->max_t>0?m->max_t:qwen38_max_ctx());
     q38cc_places_plan_at_tier(m);   /* KV_SLOTS > 1: the places past the chain's own, out of the experts' budget */
     return 1;
@@ -4334,7 +4786,17 @@ static int q38_tier_offer_chain(Model *m) {
 #endif
 static void q38_tier_start(Model *m,int cap) {
     const char *on=getenv("COLI_CUDA");
-    if(!on||on[0]!='1'||on[1])return;
+    g_q38_fp8_tier=0;
+    if(!on||on[0]!='1'||on[1]){
+#ifdef COLI_CUDA
+        /* unset only: COLI_CUDA=0, or the Vulkan tier, is a choice */
+        const char *vk=getenv("COLI_VULKAN");
+        if(!(on&&*on)&&!(vk&&*vk=='1'))
+            fprintf(stderr,"[qtier] qwen38: COLI_CUDA is not set: the experts and the trunk stay on the CPU "
+                           "(COLI_CUDA=1, or coli --gpu auto, puts them on the card)\n");
+#endif
+        return;
+    }
     Cfg *c=&m->c;
     if(g_q38_gguf){
 #ifdef COLI_CUDA
@@ -4406,10 +4868,13 @@ static void q38_tier_start(Model *m,int cap) {
     }
     for(int layer=0;layer<c->layers;layer++)
         if(!q38_prepare_expert_scale_bank(m,layer)){
-            fprintf(stderr,"[qtier] qwen38: layer %d experts are not native FP8; staying on the CPU\n",layer);
+            fprintf(stderr,"[qtier] qwen38: layer %d's expert block scales (weight_scale_inv) are not ones the tier's bank reads "
+                           "(a tensor missing or of another shape, or two overlapping); the experts and the trunk stay on the CPU "
+                           "and the CUDA chain stays off\n",layer);
             return;
         }
     q38_trunk_offer_all(m);                        /* sizes only; the placer decides in qt_init */
+    g_q38_fp8_tier=1;
 #ifdef COLI_CUDA
     q38_tier_offer_chain(m);                       /* as on a GGUF: the promotions would fill the chain's room */
 #endif
@@ -4421,10 +4886,13 @@ static void q38_tier_start(Model *m,int cap) {
          * on one card, the conv ring, the recurrence and the gated norm go there
          * too, and a decode token runs the layer end to end on the device
          * (qwen36 measured 8 of 39 ms/token in these round trips). */
-        const char *dg=getenv("Q38_DN_GPU"),*cc=getenv("COLI_CUDA_CHAIN");
-        if(cc&&cc[0]=='1'&&dg&&dg[0]=='1')
-            fprintf(stderr,"[dn] qwen38: COLI_CUDA_CHAIN=1 runs the DeltaNet layers inside the chain; Q38_DN_GPU's per-layer step is not set up beside it\n");
-        if(dg&&dg[0]=='1'&&!dg[1]&&!(cc&&cc[0]=='1')){
+        const char *dg=getenv("Q38_DN_GPU"); int cc=0;
+#ifdef COLI_CUDA
+        cc=q38cc_env_on();
+#endif
+        if(cc&&dg&&dg[0]=='1')
+            fprintf(stderr,"[dn] qwen38: the CUDA chain runs the DeltaNet layers inside it; Q38_DN_GPU's per-layer step is not set up beside it (COLI_CUDA_CHAIN=0 for that)\n");
+        if(dg&&dg[0]=='1'&&!dg[1]&&!cc){
             int n=0; double vram=0;
             for(int i=0;i<c->layers;i++){
                 Layer *L=&m->L[i];
@@ -4439,6 +4907,7 @@ static void q38_tier_start(Model *m,int cap) {
             else fprintf(stderr,"[dn] Q38_DN_GPU=1 but no DeltaNet layer has dnqkv, dnz and dnout on one card; the CPU path stands\n");
         }
     }
+    else g_q38_fp8_tier=0;
 }
 
 /* ---- Vulkan routed-expert tier (vk_tier.c) -------------------------------------
@@ -4888,6 +5357,80 @@ static void q38_rows(float *y,int ys,const Q38Weight *w,int I,int r0,int r1,
  * made on its device and the slots it computes there (cuda_chain's hybrid layer): out gets
  * the rest, routed_only, with no router, no history and no tier group here. NULL: the
  * routes from logits_in or the router. */
+typedef struct Q38GroupedScratch {
+    int S_cap, np_cap, E_cap, H_cap, I_cap, SI_cap;
+    float *logits, *gates, *sg, *su, *sh, *shared, *sgate;
+    float *eg, *eu, *ehf, *eo, *dxt, *dxg, *ehdx;
+    int8_t *xqt, *xg, *ehq;
+    int *idx, *pos, *uniq, *cnt, *start, *who, *pos_row;
+    const float **xr, **hr;
+    Slot **slot;
+    uint8_t *ondev;
+    gq_act gx, gin, gh;
+} Q38GroupedScratch;
+
+static void q38_grouped_scratch_free(Q38GroupedScratch *gs) {
+    if (!gs) return;
+    gq_act_free(&gs->gx); gq_act_free(&gs->gin); gq_act_free(&gs->gh);
+    free(gs->logits); free(gs->gates); free(gs->sg); free(gs->su); free(gs->sh); free(gs->shared); free(gs->sgate);
+    free(gs->eg); free(gs->eu); free(gs->ehf); free(gs->eo); free(gs->dxt); free(gs->dxg); free(gs->ehdx);
+    free(gs->xqt); free(gs->xg); free(gs->ehq);
+    free(gs->idx); free(gs->pos); free(gs->uniq); free(gs->cnt); free(gs->start); free(gs->who); free(gs->pos_row);
+    free((void *)gs->xr); free((void *)gs->hr); free(gs->slot); free(gs->ondev);
+    free(gs);
+}
+
+static Q38GroupedScratch *q38_grouped_scratch_get(Model *m, int S, int np, int E, int H, int I, int SI) {
+    Q38GroupedScratch *gs = m->grp_scr;
+    if (!gs) {
+        gs = (Q38GroupedScratch *)calloc(1, sizeof(*gs));
+        if (!gs) { fprintf(stderr, "OOM grouped MoE\n"); exit(1); }
+        m->grp_scr = gs;
+    }
+    if (S > gs->S_cap || E > gs->E_cap || H > gs->H_cap || SI > gs->SI_cap || np > gs->np_cap || I > gs->I_cap) {
+        int nS = S > gs->S_cap ? S : gs->S_cap;
+        int nnp = np > gs->np_cap ? np : gs->np_cap;
+        int nE = E > gs->E_cap ? E : gs->E_cap;
+        int nH = H > gs->H_cap ? H : gs->H_cap;
+        int nI = I > gs->I_cap ? I : gs->I_cap;
+        int nSI = SI > gs->SI_cap ? SI : gs->SI_cap;
+        #define Q38_GS_REALLOC(ptr, bytes) do { void *p_ = realloc((ptr), (size_t)(bytes) > 0 ? (size_t)(bytes) : 1); if (!p_) { fprintf(stderr, "OOM grouped MoE\n"); exit(1); } (ptr) = p_; } while (0)
+        Q38_GS_REALLOC(gs->logits, (int64_t)nS * nE * sizeof(float));
+        Q38_GS_REALLOC(gs->gates, (int64_t)nnp * sizeof(float));
+        Q38_GS_REALLOC(gs->sg, (int64_t)nS * nSI * sizeof(float));
+        Q38_GS_REALLOC(gs->su, (int64_t)nS * nSI * sizeof(float));
+        Q38_GS_REALLOC(gs->sh, (int64_t)nS * nSI * sizeof(float));
+        Q38_GS_REALLOC(gs->shared, (int64_t)nS * nH * sizeof(float));
+        Q38_GS_REALLOC(gs->sgate, (int64_t)nS * sizeof(float));
+        Q38_GS_REALLOC(gs->eg, (int64_t)nnp * nI * sizeof(float));
+        Q38_GS_REALLOC(gs->eu, (int64_t)nnp * nI * sizeof(float));
+        Q38_GS_REALLOC(gs->ehf, (int64_t)nnp * nI * sizeof(float));
+        Q38_GS_REALLOC(gs->eo, (int64_t)nnp * nH * sizeof(float));
+        Q38_GS_REALLOC(gs->dxt, (int64_t)nS * ((nH + 31) / 32) * sizeof(float));
+        Q38_GS_REALLOC(gs->dxg, (int64_t)nnp * ((nH + 31) / 32) * sizeof(float));
+        Q38_GS_REALLOC(gs->ehdx, (int64_t)nnp * ((nI + 31) / 32) * sizeof(float));
+        Q38_GS_REALLOC(gs->xqt, (size_t)nS * nH);
+        Q38_GS_REALLOC(gs->xg, (size_t)nnp * nH);
+        Q38_GS_REALLOC(gs->ehq, (size_t)nnp * nI);
+        Q38_GS_REALLOC(gs->idx, (size_t)nnp * sizeof(int));
+        Q38_GS_REALLOC(gs->pos, (size_t)nnp * sizeof(int));
+        Q38_GS_REALLOC(gs->uniq, (size_t)nnp * sizeof(int));
+        Q38_GS_REALLOC(gs->cnt, (size_t)nnp * sizeof(int));
+        Q38_GS_REALLOC(gs->start, (size_t)nnp * sizeof(int));
+        Q38_GS_REALLOC(gs->who, (size_t)nnp * sizeof(int));
+        Q38_GS_REALLOC(gs->pos_row, (size_t)nnp * sizeof(int));
+        Q38_GS_REALLOC(gs->xr, (size_t)nnp * sizeof(float *));
+        Q38_GS_REALLOC(gs->hr, (size_t)nnp * sizeof(float *));
+        Q38_GS_REALLOC(gs->slot, (size_t)nnp * sizeof(Slot *));
+        Q38_GS_REALLOC(gs->ondev, (size_t)nnp);
+        #undef Q38_GS_REALLOC
+        gs->S_cap = nS; gs->np_cap = nnp; gs->E_cap = nE; gs->H_cap = nH; gs->I_cap = nI; gs->SI_cap = nSI;
+    }
+    memset(gs->cnt, 0, (size_t)np * sizeof(int));
+    memset(gs->ondev, 0, (size_t)np);
+    return gs;
+}
+
 static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int S,float *out,
                                   const float *logits_in,int routed_only,int row0,
                                   const int *idx_in,const float *gates_in,const uint8_t *dev_in) {
@@ -4902,21 +5445,16 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
     if((vkt_ready()&&layer<vkt_layers())||(cuda&&S>1&&!idx_in))return 0;
     if(g_q38_act||g_q38_dump||g_q38_cov)return 0;
     const int np=S*K;
-    /* scratch: routes, then per assignment in grouped order its input and outputs */
-    float *logits=falloc((int64_t)S*E),*gates=falloc(np),*sg=falloc((int64_t)S*SI),*su=falloc((int64_t)S*SI);
-    float *sh=falloc((int64_t)S*SI),*shared=falloc((int64_t)S*H),*sgate=falloc(S);
-    float *eg=falloc((int64_t)np*I),*eu=falloc((int64_t)np*I),*ehf=falloc((int64_t)np*I),*eo=falloc((int64_t)np*H);
-    float *dxt=falloc((int64_t)S*(H/32)),*dxg=falloc((int64_t)np*(H/32)),*ehdx=falloc((int64_t)np*(I/32));
-    int8_t *xqt=(int8_t*)malloc((size_t)S*H),*xg=(int8_t*)malloc((size_t)np*H),*ehq=(int8_t*)malloc((size_t)np*I);
-    gq_act gin,gh;memset(&gin,0,sizeof gin);memset(&gh,0,sizeof gh);   /* the GGUF kinds' inputs, grouped order */
-    int *idx=(int*)malloc((size_t)np*sizeof(int)),*pos=(int*)malloc((size_t)np*sizeof(int));
-    int *uniq=(int*)malloc((size_t)np*sizeof(int)),*cnt=(int*)calloc((size_t)np,sizeof(int)),*start=(int*)malloc((size_t)np*sizeof(int));
-    int *who=(int*)malloc((size_t)np*sizeof(int));   /* grouped position -> assignment s*K+z */
-    int *pos_row=(int*)malloc((size_t)np*sizeof(int));   /* grouped position -> its activation row */
-    const float **xr=(const float**)malloc((size_t)np*sizeof(float*)),**hr=(const float**)malloc((size_t)np*sizeof(float*));
-    Slot **slot=(Slot**)malloc((size_t)np*sizeof(Slot*));
-    uint8_t *ondev=(uint8_t*)calloc((size_t)np,1);   /* the assignments a device computes */
-    if(!xqt||!xg||!ehq||!idx||!pos||!uniq||!cnt||!start||!who||!pos_row||!xr||!hr||!slot||!ondev){fprintf(stderr,"OOM grouped MoE\n");exit(1);}
+    Q38GroupedScratch *gs=q38_grouped_scratch_get(m,S,np,E,H,I,SI);
+    float *logits=gs->logits,*gates=gs->gates,*sg=gs->sg,*su=gs->su,*sh=gs->sh,*shared=gs->shared,*sgate=gs->sgate;
+    float *eg=gs->eg,*eu=gs->eu,*ehf=gs->ehf,*eo=gs->eo,*dxt=gs->dxt,*dxg=gs->dxg,*ehdx=gs->ehdx;
+    int8_t *xqt=gs->xqt,*xg=gs->xg,*ehq=gs->ehq;
+    gq_act *gin=&gs->gin,*gh=&gs->gh;   /* the GGUF kinds' inputs, grouped order (reused across forwards) */
+    int gin_done=0,gh_done=0;
+    int *idx=gs->idx,*pos=gs->pos,*uniq=gs->uniq,*cnt=gs->cnt,*start=gs->start,*who=gs->who,*pos_row=gs->pos_row;
+    const float **xr=gs->xr,**hr=gs->hr;
+    Slot **slot=gs->slot;
+    uint8_t *ondev=gs->ondev;
     /* route every row, in the decode loop's order and with its side effects */
     if(idx_in){memcpy(idx,idx_in,(size_t)np*sizeof(int));memcpy(gates,gates_in,(size_t)np*sizeof(float));}
     else if(logits_in)memcpy(logits,logits_in,(size_t)S*E*sizeof(float));
@@ -4995,17 +5533,23 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
     } else {
         /* the inputs: f32 row pointers, or int8 per 32 once per row, gathered per assignment */
         for(int p=pa;p<pb;p++){xr[p]=x+(int64_t)(who[p]/K)*H;hr[p]=ehf+(int64_t)p*I;}
-        if(kin==Q38_ROWS_GQ&&!gin.q){   /* at the first wave, for every assignment: gq_matmul's quantization, once per row, then each assignment its row's copy */
-            gq_act gx;memset(&gx,0,sizeof gx);
+        if(kin==Q38_ROWS_GQ&&!gin_done){   /* at the first wave, for every assignment: gq_matmul's quantization, once per row, then each assignment its row's copy */
+            gin_done=1;
             for(int p=0;p<nc;p++)pos_row[p]=who[p]/K;
-            if(gq_act_set(&gx,x,S,H)||gq_act_gather(&gin,&gx,pos_row,nc)){fprintf(stderr,"OOM grouped MoE\n");exit(1);}
-            gq_act_free(&gx);
+            if(gq_act_set(&gs->gx,x,S,H)||gq_act_gather(gin,&gs->gx,pos_row,nc)){fprintf(stderr,"OOM grouped MoE\n");exit(1);}
         }
-        if(kdn==Q38_ROWS_GQ&&!gh.q){
-            gh.q=(int8_t*)malloc((size_t)np*I);gh.d=falloc((int64_t)np*(I/32));gh.s=(int32_t*)malloc((size_t)np*(I/16)*sizeof(int32_t));
-            gh.l4=(int32_t*)malloc((size_t)np*(I/4)*sizeof(int32_t));
-            if(!gh.q||!gh.d||!gh.s||!gh.l4){fprintf(stderr,"OOM grouped MoE\n");exit(1);}
-            gh.S=nc;gh.I=I;gh.cap=np*I;
+        if(kdn==Q38_ROWS_GQ&&!gh_done){
+            gh_done=1;
+            if((int64_t)np*I>gh->cap){
+                free(gh->q);free(gh->d);free(gh->s);free(gh->l4);
+                gh->cap=(int64_t)np*I;
+                gh->q=(int8_t*)malloc((size_t)gh->cap);
+                gh->d=falloc((int64_t)gh->cap/32+1);
+                gh->s=(int32_t*)malloc((size_t)(gh->cap/16+1)*sizeof(int32_t));
+                gh->l4=(int32_t*)malloc((size_t)(gh->cap/4+1)*sizeof(int32_t));
+                if(!gh->q||!gh->d||!gh->s||!gh->l4){gh->cap=0;fprintf(stderr,"OOM grouped MoE\n");exit(1);}
+            }
+            gh->S=nc;gh->I=I;
         }
         if(kin==Q38_ROWS_X2&&!x2_done){
             x2_done=1;
@@ -5032,8 +5576,8 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
             #pragma omp for schedule(dynamic,1)
             for(int it=0;it<nw*cF;it++){
                 const int j=j0+it/cF,r0=(it%cF)*rF,r1=r0+rF<I?r0+rF:I,p0=start[j],n=cnt[j];
-                const gq_act ga={gin.q+(int64_t)p0*H,gin.d+(int64_t)p0*(H/32),gin.s+(int64_t)p0*(H/16),n,H,0,
-                                 gin.l4?gin.l4+(int64_t)p0*(H/4):NULL};
+                const gq_act ga={gin->q+(int64_t)p0*H,gin->d+(int64_t)p0*(H/32),gin->s+(int64_t)p0*(H/16),n,H,0,
+                                 gin->l4?gin->l4+(int64_t)p0*(H/4):NULL};
                 q38_rows(eg+(int64_t)p0*I,I,&slot[j]->gate,H,r0,r1,xr+p0,xg+(int64_t)p0*H,dxg+(int64_t)p0*(H/32),&ga,n);
                 q38_rows(eu+(int64_t)p0*I,I,&slot[j]->up,H,r0,r1,xr+p0,xg+(int64_t)p0*H,dxg+(int64_t)p0*(H/32),&ga,n);
             }
@@ -5043,15 +5587,15 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
                 for(int j=0;j<I;j++)h[j]=q38_silu(g[j])*u[j];
                 if(kdn==Q38_ROWS_X2)x2_quant_act(h,I,ehq+(int64_t)p*I,ehdx+(int64_t)p*(I/32));
                 if(kdn==Q38_ROWS_GQ){
-                    gq_quant_act(h,I,gh.q+(int64_t)p*I,gh.d+(int64_t)p*(I/32),gh.s+(int64_t)p*(I/16));
-                    gq_lane_sums(gh.q+(int64_t)p*I,I,gh.l4+(int64_t)p*(I/4));
+                    gq_quant_act(h,I,gh->q+(int64_t)p*I,gh->d+(int64_t)p*(I/32),gh->s+(int64_t)p*(I/16));
+                    gq_lane_sums(gh->q+(int64_t)p*I,I,gh->l4+(int64_t)p*(I/4));
                 }
             }
             #pragma omp for schedule(dynamic,1)
             for(int it=0;it<nw*cH;it++){
                 const int j=j0+it/cH,r0=(it%cH)*rH,r1=r0+rH<H?r0+rH:H,p0=start[j],n=cnt[j];
-                const gq_act ga={gh.q+(int64_t)p0*I,gh.d+(int64_t)p0*(I/32),gh.s+(int64_t)p0*(I/16),n,I,0,
-                                 gh.l4?gh.l4+(int64_t)p0*(I/4):NULL};
+                const gq_act ga={gh->q+(int64_t)p0*I,gh->d+(int64_t)p0*(I/32),gh->s+(int64_t)p0*(I/16),n,I,0,
+                                 gh->l4?gh->l4+(int64_t)p0*(I/4):NULL};
                 q38_rows(eo+(int64_t)p0*H,H,&slot[j]->down,I,r0,r1,hr+p0,ehq+(int64_t)p0*I,ehdx+(int64_t)p0*(I/32),&ga,n);
             }
         }
@@ -5083,10 +5627,6 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
         if(!routed_only)for(int d=0;d<H;d++)ys[d]+=sgate[s]*shared[(int64_t)s*H+d];
     }
     rt_trace_end();
-    free(logits);free(gates);free(sg);free(su);free(sh);free(shared);free(sgate);
-    free(eg);free(eu);free(ehf);free(eo);free(dxt);free(dxg);free(ehdx);free(xqt);free(xg);free(ehq);
-    free(idx);free(pos);free(uniq);free(cnt);free(start);free(who);free(pos_row);free(xr);free(hr);free(slot);free(ondev);
-    gq_act_free(&gin);gq_act_free(&gh);
     return 1;
 }
 
@@ -5663,6 +6203,9 @@ static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits
     int first=0;   /* the layers a partial dense chain ran on the device (COLI_VULKAN) */
     float *chain_logit=NULL;   /* the Vulkan or the CUDA chain ran the final mixer and lm_head */
     (void)chain_logit;
+    /* A picture's 3D rope positions (m->mpos) go to the chains as their rows' angles
+     * (q38_rope_at): a request with a picture runs its prompt and its answer there, as
+     * qwen36's chains do. The MTP head and DFlash2's drafter draft none for it (q38_spec_begin). */
 #ifdef COLI_VULKAN
     /* COLI_VK_CHAIN: the layers, the final mixer and lm_head on the device; the streams
      * come back for the MTP head, every row's mixed for the prefill read-out. A partial
@@ -6603,6 +7146,16 @@ static void q38_mtp_attach(Model *m,int cap) {
     st_tensor *expert=g_q38_gguf?NULL:st_find(&m->S,nm);
     double expert_bytes=expert?3.0*(double)expert->nbytes:0.0;   /* gate, up and down are the same size */
     const char *expert_kind=expert?st_dtype_name(expert->dtype):"(fused)";
+    if(!g_q38_gguf&&!expert){
+        snprintf(nm,sizeof nm,"%s.layers.0.mlp.experts.gate_up_proj",found);
+        st_tensor *gu=st_find(&m->S,nm);
+        snprintf(nm,sizeof nm,"%s.layers.0.mlp.experts.down_proj",found);
+        st_tensor *dn=st_find(&m->S,nm);
+        if(gu&&dn&&c->experts>0){
+            expert_bytes=((double)gu->nbytes+(double)dn->nbytes)/c->experts;
+            expert_kind=st_dtype_name(gu->dtype);
+        }
+    }
     if(g_q38_gguf){
         const gguf_tensor *t[3]; q38_gg_expert_tensors(m,c->layers,t);
         expert_bytes=0; for(int k=0;k<3;k++)expert_bytes+=(double)t[k]->nbytes/c->experts;
@@ -6795,6 +7348,7 @@ static void q38_model_free(Model *m) {
     free(m->draft_codes);free(m->draft_sc);m->draft_codes=NULL;m->draft_sc=NULL;
     free(m->final_gr.norm);q38_weight_free(&m->final_gr.down);q38_weight_free(&m->final_gr.up);q38_weight_free(&m->final_gr.inject);
     free(m->ple_history); free(m->PLE_conv_state); free(m->c.is_attn); st_destroy(&m->S);
+    q38_grouped_scratch_free(m->grp_scr);
     memset(m,0,sizeof(*m));
 }
 

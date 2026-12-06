@@ -812,6 +812,7 @@ static int load_tokenizer_gguf(const gguf_ctx *g){
     g_pretok_flint = pre && !strcmp(pre, "flint");
     g_pretok_o200k = g_ignore_merges = pre && (!strcmp(pre, "gpt-4o") || !strcmp(pre, "llama4"));   /* tiktoken's split and rule */
     if (pre && !strcmp(pre, "lfm2")) g_pretok_d3 = g_ignore_merges = 1;   /* LFM3: digits by three, whole pieces first */
+    if (pre && !strcmp(pre, "qwen4")) g_ignore_merges = 1;   /* Qwen4: Qwen3.5's split, tiktoken-encoded (whole pieces first) */
     int n = (int)tk->n;
     const int32_t *types = (ty && ty->type == GGUF_T_ARRAY && (ty->atype == GGUF_T_I32 || ty->atype == GGUF_T_U32) && ty->n == tk->n)
                            ? (const int32_t *)ty->arr : NULL;
@@ -4081,6 +4082,15 @@ static int q36_vis_device(float *out, const float *in, const Q38Linear *l, int r
 static int q36_vis_device_attention(float *att, const float *qkv, int n, int heads, int D, float scale) {
     return qt_vision_attention(att, qkv, n, heads, D, scale);
 }
+/* the blocks whole on the card (qt_vision_blocks): x crosses once each way, not every matrix */
+static int q36_vis_device_blocks(float *x, const Q38Vision *v, int l0, int l1, int n, const float *cos_t, const float *sin_t) {
+    const int count = l1 - l0;
+    const float **mats = count > 0 ? (const float **)malloc((size_t)count * Q38V_BLOCK_MATS * sizeof *mats) : NULL;
+    int ok = mats && q38v_block_mats(v, l0, l1, mats) &&
+             qt_vision_blocks(x, n, v->heads, v->head_dim, v->inter, v->eps, cos_t, sin_t, mats, count);
+    free(mats);
+    return ok;
+}
 #endif
 static int q36_vision_attach(Model *m, const float *patches, int grid_h, int grid_w,
                              const int *ids, int n) {
@@ -4123,6 +4133,7 @@ static int q36_vision_attach(Model *m, const float *patches, int grid_h, int gri
         const char *e = getenv("COLI_CUDA_VISION");
         q38v_device_linear = qt_ready() && !(e && *e == '0') ? q36_vis_device : NULL;
         q38v_device_attention = q38v_device_linear ? q36_vis_device_attention : NULL;
+        q38v_device_blocks = q38v_device_linear ? q36_vis_device_blocks : NULL;
         if (q38v_device_linear) where = "the CUDA card";
     }
 #endif
@@ -8695,7 +8706,7 @@ static void q36_df_attach(Model *m) {
     }
     if (getenv("Q36_MTP") && !strcmp(getenv("Q36_MTP"), "1"))
         fprintf(stderr, "[dflash] COLI_DFLASH and Q36_MTP=1: the drafter drafts, the MTP head stays off\n");
-    df_load(&g_q36_df, dir, m->c.hidden, m->c.vocab, ch->dev, ch->t_lm, q36_df_embed, m);
+    df_load(&g_q36_df, dir, m->c.hidden, m->c.vocab, ch->dev, ch->t_lm, q36_df_embed, m, m->c.n_layers, 0);
 }
 static int q36_df_on(void) { return g_q36_df.on; }
 static int q36_draft_ready(int pos) { return g_q36_df.on ? df_ready(&g_q36_df, pos) : q36_mtp_ready(pos); }

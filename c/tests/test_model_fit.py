@@ -283,6 +283,34 @@ class GgufLink(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 gguf_link.model_gguf(root)
 
+    def test_an_ngram_table_shipped_apart(self):
+        """ISTA-DASLab's Qwen4 GGUFs: the build's first part, the n-gram table once for every build in
+        ngram/; the link step finds the build, the importer links the table as its last part."""
+        sys.path.insert(0, str(C / "tools"))
+        import gguf_link
+        import gguf_import
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ngram").mkdir()
+            first = root / "Q-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+            first.write_bytes(b"build")
+            (root / "ngram" / "Q-ngram-Q8_0.gguf").write_bytes(b"table q8")
+            (root / "mmproj-Q-BF16.gguf").write_bytes(b"")
+            self.assertEqual(gguf_link.model_gguf(root), first)
+            parts = gguf_import.split_parts(first)
+            self.assertEqual([p.name for p in parts], [first.name, "Q-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"])
+            self.assertEqual(parts[1].read_bytes(), b"table q8")
+            self.assertEqual(gguf_import.split_parts(first), parts)   # linked once: the second import finds the part
+            # two tables: the BF16 one, the checkpoint's precision
+            other = root / "Q-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
+            other.write_bytes(b"build 2")
+            (root / "ngram" / "Q-ngram-BF16.gguf").write_bytes(b"table bf16")
+            self.assertEqual(gguf_import.split_parts(other)[1].read_bytes(), b"table bf16")
+            # a part missing before the last one is not a table's: still incomplete
+            (root / "R-00001-of-00003.gguf").write_bytes(b"")
+            with self.assertRaises(SystemExit):
+                gguf_import.split_parts(root / "R-00001-of-00003.gguf")
+
 
 if __name__ == "__main__":
     unittest.main()
