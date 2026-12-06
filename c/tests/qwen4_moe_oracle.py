@@ -49,7 +49,10 @@ def main():
                 error = float(np.max(np.abs(got[start:end] - expected[start:end])))
                 print(f'{source}: {name}: max_abs={error:.9g}')
                 start = end
-            np.testing.assert_allclose(got, expected, atol=1e-7, rtol=1e-6)
+            # 5e-7: the attention mixes come out of a few chained float32 steps whose rounding follows the
+            # compiler and the vector width (1.8e-7 at most on the fixture's first box, 2.4e-7 with
+            # gcc 15.2 on AVX2); the weakest row-offset mutation below moves them by 3.4e-5
+            np.testing.assert_allclose(got, expected, atol=5e-7, rtol=1e-6)
         # Exercise the engine's own greedy/numeric gate for both containers.
         # Older fixture directories contain an absolute link to their original location.
         # Build the engine's link from the same file that the layer check opened.
