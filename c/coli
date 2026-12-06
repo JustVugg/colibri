@@ -786,7 +786,9 @@ def env_for_engine(a, arch, plan=None):
             env["COLI_CUDA"] = "1"
             if gpu != "auto":
                 env["COLI_GPUS"] = gpu
-            env.setdefault("CUDA_DENSE", "1")
+            # No CUDA_DENSE here: only colibri.c reads it (env_for() sets it for GLM), and
+            # in another engine's environment coli_env_check() counts it as a variable that
+            # engine does not read, which COLI_ENV_STRICT=1 refuses (#3246).
     if vram and gpu != "none":
         vulkan_tier_hint = "a Vulkan build sizes its expert tier with COLI_VK_TIER_GB"
         if arch == "deepseek_v4":
