@@ -115,6 +115,39 @@ int main(void) {
     check(fit_asked == 0 && G.budget[0] == 64 * MiB - 40 * MiB, "an offer that fits is placed at its own size, unasked");
     qt_shutdown();
 
+    /* ---- 2c. the trunk against the KV mirrors at their least (#3249) ---- */
+    printf(" 2c. auto allowance: the trunk takes the whole-context mirrors' room past their least\n");
+    {
+        const size_t saved_free = fake_free_bytes;
+        fake_free_bytes = (1ull << 30) + 100 * MiB;           /* 100 MiB past the 1 GiB headroom */
+        fresh("", "0", 1, "");                                /* the allowance from the free memory */
+        qt_reserve_mirror(60 * MiB, 10 * MiB);                /* the whole context's mirrors, a short chat's */
+        qt_trunk_offer("lmhead", 0, 10 * MiB);
+        for (int l = 0; l < 6; l++) qt_trunk_offer("dnproj", l, 10 * MiB);   /* 70 MiB of trunk, 40 MiB of allowance */
+        check(start(8, 16, 4), "tier starts");
+        int all = qt_place_of("lmhead", 0) == 0;
+        for (int l = 0; l < 6; l++) all &= qt_place_of("dnproj", l) == 0;
+        check(all, "every trunk matrix on the card: none left for the CPU to turn the chain off");
+        check(qt_mirror_room() == 30 * MiB, "the mirrors keep the 30 MiB the trunk leaves of their 60");
+        check(G.budget[0] == 0, "and the experts nothing");
+        qt_shutdown();
+        fresh("", "0", 1, "");
+        qt_reserve_mirror(60 * MiB, 10 * MiB);
+        qt_trunk_offer("lmhead", 0, 10 * MiB);
+        qt_trunk_offer("dnproj", 0, 20 * MiB);               /* 30 MiB: fits beside the whole context's mirrors */
+        check(start(8, 16, 4), "tier starts");
+        check(qt_mirror_room() == (size_t)-1 && G.budget[0] == 10 * MiB, "a trunk that fits takes nothing from the mirrors");
+        qt_shutdown();
+        fresh("", "0", 1, "0.0625");                          /* CUDA_EXPERT_GB as a number: the user's word */
+        qt_reserve_mirror(60 * MiB, 10 * MiB);
+        qt_trunk_offer("lmhead", 0, 100 * MiB);
+        check(start(8, 16, 4), "tier starts");
+        check(qt_place_of("lmhead", 0) == QT_PLACE_CPU && qt_mirror_room() == (size_t)-1, "a numeric allowance is kept as it is");
+        qt_shutdown();
+        qt_reserve_mirror(0, 0);
+        fake_free_bytes = saved_free;
+    }
+
     /* ---- 3. heat decides: hot marginal experts keep their VRAM ---- */
     printf(" 3. heat: hot marginal experts beat the trunk, cold ones do not\n");
     {

@@ -1041,7 +1041,7 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
      * else free minus 1 GB headroom and what the engine reserved (qt_reserve). The heat table is loaded here too (it
      * used to be loaded after the budgets) because the placer prices
      * experts by heat. */
-    size_t capacity[QT_MAX_DEV]; int capdev[QT_MAX_DEV]; int ncap = G.ndev;
+    size_t capacity[QT_MAX_DEV], pcap[QT_MAX_DEV]; int capdev[QT_MAX_DEV]; int ncap = G.ndev;
     const char *bg=getenv("CUDA_EXPERT_GB");
     for(int i=0;i<G.ndev;i++){
         size_t freeb=0,totb=0; coli_cuda_mem_info(G.dev[i],&freeb,&totb);
@@ -1049,6 +1049,15 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
         capacity[i] = (bg && strcmp(bg,"auto") && atof(bg)>0)
                    ? (size_t)(atof(bg)*1024.0*1024.0*1024.0)
                    : (freeb>(1ull<<30)+G_reserve+G_mirror_full ? freeb-(1ull<<30)-G_reserve-G_mirror_full : 0);
+        /* The trunk is placed against the KV mirrors at their least (a short chat's), not the whole context's: the
+         * chain needs every trunk matrix on the card, and a matrix left on the CPU turns it off. Qwen3.8-27B dense
+         * UD-IQ2_XXS at 32768 positions on an RTX 3080 10 GB (8.9 GB free): the whole context's 2 GiB of mirrors out
+         * of the allowance (5.8 GB) left 18 trunk matrices on the CPU, the chain and the MTP head off, the decode
+         * 54.6 -> 10.0 tok/s (#3249). What the trunk takes past the whole-context allowance comes out of the mirrors'
+         * room (qt_mirror_room), which the chain then plans its mirrors for. */
+        pcap[i] = capacity[i];
+        if(i == 0 && G_mirror_full > G_mirror_least && !(bg && strcmp(bg,"auto") && atof(bg)>0))
+            pcap[i] = freeb>(1ull<<30)+G_reserve+G_mirror_least ? freeb-(1ull<<30)-G_reserve-G_mirror_least : 0;
         fprintf(stderr,"[qtier] dev %d: %.1f GB free, allowance %.1f GB\n",
                 G.dev[i], freeb/1073741824.0, capacity[i]/1073741824.0);
     }
@@ -1132,7 +1141,7 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
               fprintf(stderr,"[qtier] homes: layers %d-%d (%d) with their experts and trunk on dev %d\n", lo, hi, n, G.dev[i]);
           }
       } }
-        if(G_offer_n) auto_place(nl, ne, topk, capacity, G.heat0);
+        if(G_offer_n) auto_place(nl, ne, topk, pcap, G.heat0);
         else { G_auto_on = 1; G_auto_lmh = QT_PLACE_CPU; for(int l=0;l<QT_DN_MAX_LAYERS;l++) G_auto_dnp[l]=QT_PLACE_CPU; }
     } else {
         const char *e = getenv("COLI_PLACE");
@@ -1218,8 +1227,21 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
         for(int j=0;j<ncap;j++) if(capdev[j]==G.dev[i]) cap_i = capacity[j];
         G_trunk_bytes[i] = trunk;                 /* by expert-device index, for qt_stats */
         G.budget[i] = G_trunk_only ? 0 : cap_i > trunk ? cap_i - trunk : 0;
-        if(i == 0 && G_reserve_fn){   /* the planned places: out of the room the trunk leaves, the experts' */
-            const size_t pl = G_reserve_fn(cap_i > trunk ? cap_i - trunk : 0, !G_trunk_only);
+        if(i == 0 && G.dev[0] == capdev[0] && trunk > cap_i && G_mirror_full > G_mirror_least && pcap[0] > cap_i){   /* the trunk into the mirrors' room */
+            const size_t take = trunk - cap_i < G_mirror_full - G_mirror_least ? trunk - cap_i : G_mirror_full - G_mirror_least;
+            G_mirror_room = G_mirror_full - take;
+            fprintf(stderr,"[qtier] dev %d: %.2f GB of the KV mirrors' room to the trunk so that all of it is on the card (%.2f GB "
+                           "left for the mirrors, %.2f GB for the whole context)\n",
+                    G.dev[i], take/1073741824.0, G_mirror_room/1073741824.0, G_mirror_full/1073741824.0);
+        }
+        if(i == 0 && G_reserve_fn){   /* the planned places: out of the room the trunk and every expert leave (#3247) */
+            size_t all_e = 0, left = cap_i > trunk ? cap_i - trunk : 0;
+            if(!G_trunk_only && G.ne > 0){
+                if(G_exact){ for(int l=0;l<G.nl;l++) all_e += (size_t)G.ne*G_lsl[l]; }
+                else all_e = G.exp_bytes*(size_t)G.ne*(size_t)G.nl;
+                left = left > all_e ? left - all_e : 0;
+            }
+            const size_t pl = G_reserve_fn(left, !G_trunk_only && G.ne > 0);
             if(!G_trunk_only) G.budget[i] = G.budget[i] > pl ? G.budget[i] - pl : 0;
         }
         /* with exact slots the experts' count at their layers' average slot */
