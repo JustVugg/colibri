@@ -4,6 +4,9 @@
 #define _GNU_SOURCE
 #define QWEN38_NO_MAIN
 #include "../gguf.h"
+#ifdef hyper
+#undef hyper  /* MinGW's rpcndr.h uses this engine parameter name as a macro. */
+#endif
 /* Exercise advice scheduling on hosts without posix_fadvise. */
 #undef GGUF_CAN_ADVISE
 #define GGUF_CAN_ADVISE 1
