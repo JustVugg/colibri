@@ -259,6 +259,15 @@ typedef struct {
     uint64_t expert_weight_reads, expert_scale_reads, expert_pair_reads;
     uint64_t expert_prefetch_ranges, expert_parallel_batches;
     uint64_t ple_rows_wanted, ple_reads;   /* PLE rows asked for, and the reads that brought them (q38_ple_rows) */
+    /* Model-owned, shared by conversations; never copied with Q38Seq. */
+    struct {
+        pthread_mutex_t lock;
+        int64_t *tags;
+        float *data;
+        size_t slots, bytes;
+        uint64_t hits, queries;
+    } ple_hot;
+    uint64_t ple_read_bytes;
     uint64_t expert_scale_bytes;
     float **DN_rec, **DN_conv;
     /* Q38_DN_GPU=1 (qt_dn_gpu_*): the host arrays above stay canonical; per
@@ -1557,6 +1566,38 @@ static void q38_load_ple(Model *m,Layer *l) {
     Q38_NEED(m->ple_part_start[m->ple_part_count]>=need,"PLE table rows %lld < required %lld",(long long)m->ple_part_start[m->ple_part_count],(long long)need);
 }
 
+/* Capacity includes tags and float rows. Direct mapping avoids an index proportional
+ * to the disk table. The model lifetime is the identity: unload discards every row.
+ * Initialize before any reader starts; request/KV resets deliberately retain it. */
+static void q38_ple_hot_init(Model *m,size_t budget) {
+    size_t row=(size_t)m->c.ngram_head_dim*sizeof(float), per=row+sizeof(int64_t);
+    if(m->ple_hot.slots||!row||!m->ple_part_count)return;
+    size_t n=budget/per;
+    int64_t rows=m->ple_part_start[m->ple_part_count];
+    if(rows>0&&(uint64_t)rows<n)n=(size_t)rows;
+    if(!n)return;
+    int64_t *tags=malloc(n*sizeof *tags);float *data=malloc(n*row);
+    if(!tags||!data){free(tags);free(data);return;}
+    if(pthread_mutex_init(&m->ple_hot.lock,NULL)){free(tags);free(data);return;}
+    for(size_t i=0;i<n;i++)tags[i]=-1;
+    m->ple_hot.tags=tags;m->ple_hot.data=data;m->ple_hot.slots=n;
+    m->ple_hot.bytes=n*per;
+}
+static void q38_ple_hot_free(Model *m) {
+    if(m->ple_hot.slots)pthread_mutex_destroy(&m->ple_hot.lock);
+    free(m->ple_hot.tags);free(m->ple_hot.data);
+    memset(&m->ple_hot,0,sizeof m->ple_hot);
+}
+static void q38_ple_hot_configure(Model *m, uint64_t available) {
+    const char *e=getenv("Q38_PLE_CACHE_MB");
+    if(!e||!*e)return;
+    char *end;errno=0;unsigned long long mb=strtoull(e,&end,10);
+    Q38_NEED(*e!='-'&&!errno&&end!=e&&!*end&&mb<=SIZE_MAX/(1024u*1024u),
+             "Q38_PLE_CACHE_MB must be a nonnegative integer MiB budget");
+    size_t requested = (size_t)mb * 1024u * 1024u;
+    q38_ple_hot_init(m, requested > available ? (size_t)available : requested);
+}
+
 static void q38_alloc_state(Model *m) {
     Cfg *c=&m->c;
     m->DN_rec=(float**)calloc((size_t)c->layers,sizeof(float*));
@@ -1797,6 +1838,7 @@ static void model_init_range(Model *m,const char *snap,int cap,int bits,
 
 static void model_init(Model *m,const char *snap,int cap,int bits) {
     model_init_range(m,snap,cap,bits,0,0,1,1);
+    q38_ple_hot_configure(m, SIZE_MAX);
 }
 
 static void q38_gr_read(Model *m,const GatedResidual *g,const float *hyper,
@@ -3025,7 +3067,7 @@ static int q38_ple_locate(const Model *m,int64_t row,int64_t *local) {
  * of ngram_head_dim). Each value is decoded on its own (e4m3 times the scale, ggml block
  * dequant, or float conversion), so a row's floats are the one-row read's bits wherever it
  * sits in the run. */
-static void q38_ple_rows(Model *m,int p,int64_t local,int count,float *out) {
+static void q38_ple_rows_uncached(Model *m,int p,int64_t local,int count,float *out) {
     Cfg *c=&m->c;
     if(m->ple_gg){   /* GGUF: count adjacent rows of the table's ggml blocks in ONE read */
         const gguf_tensor *t=m->ple_gg; int64_t rb=gq_row_bytes(t->type,c->ngram_head_dim);
@@ -3035,6 +3077,7 @@ static void q38_ple_rows(Model *m,int p,int64_t local,int count,float *out) {
         uint8_t stack[1024],*raw=nb<=(int64_t)sizeof stack?stack:(uint8_t*)malloc((size_t)nb);
         if(!raw){fprintf(stderr,"OOM PLE rows\n");exit(1);}
         q38_gg_read(t,raw,local*rb,nb);
+        __atomic_fetch_add(&m->ple_read_bytes,(uint64_t)nb,__ATOMIC_RELAXED);
         for(int i=0;i<count;i++)
             if(gq_dequant_row(t->type,raw+(int64_t)i*rb,out+(int64_t)i*c->ngram_head_dim,c->ngram_head_dim)){
                 fprintf(stderr,"GGUF %s: type %s\n",t->name,gq_type_name(t->type));exit(1);
@@ -3054,6 +3097,41 @@ static void q38_ple_rows(Model *m,int p,int64_t local,int count,float *out) {
         if(raw!=stack)free(raw);
     } else st_read_slice_f32(&m->S,nm,local*c->ngram_head_dim,n,out,1);
     __atomic_fetch_add(&m->ple_reads,1,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&m->ple_read_bytes,(uint64_t)n*st_dtype_esz(t->dtype),__ATOMIC_RELAXED);
+}
+
+/* Probe the whole run before reading, retaining coalescing for adjacent misses.
+ * Copies hold the lock, disk I/O does not. Concurrent misses may read twice;
+ * publication is atomic with respect to readers, including slot collisions. */
+static void q38_ple_rows(Model *m,int p,int64_t local,int count,float *out) {
+    if(!m->ple_hot.slots){q38_ple_rows_uncached(m,p,local,count,out);return;}
+    Q38_NEED(p>=0&&p<m->ple_part_count&&count>0&&local>=0&&
+             local<=m->ple_part_start[p+1]-m->ple_part_start[p]-count,"PLE cached run out of range");
+    uint8_t stack[256],*hit=count<=(int)sizeof stack?stack:malloc((size_t)count);
+    if(!hit){q38_ple_rows_uncached(m,p,local,count,out);return;}
+    const size_t dim=(size_t)m->c.ngram_head_dim;
+    const int64_t first=m->ple_part_start[p]+local;
+    pthread_mutex_lock(&m->ple_hot.lock);
+    m->ple_hot.queries+=(uint64_t)count;
+    for(int i=0;i<count;i++){
+        size_t slot=(uint64_t)(first+i)%m->ple_hot.slots;
+        hit[i]=m->ple_hot.tags[slot]==first+i;
+        if(hit[i]){memcpy(out+(size_t)i*dim,m->ple_hot.data+slot*dim,dim*sizeof(float));m->ple_hot.hits++;}
+    }
+    pthread_mutex_unlock(&m->ple_hot.lock);
+    for(int i=0;i<count;){
+        if(hit[i]){i++;continue;}
+        int end=i+1;while(end<count&&!hit[end])end++;
+        q38_ple_rows_uncached(m,p,local+i,end-i,out+(size_t)i*dim);
+        pthread_mutex_lock(&m->ple_hot.lock);
+        for(;i<end;i++){
+            size_t slot=(uint64_t)(first+i)%m->ple_hot.slots;
+            memcpy(m->ple_hot.data+slot*dim,out+(size_t)i*dim,dim*sizeof(float));
+            m->ple_hot.tags[slot]=first+i;
+        }
+        pthread_mutex_unlock(&m->ple_hot.lock);
+    }
+    if(hit!=stack)free(hit);
 }
 
 static void q38_ple_row(Model *m,int64_t row,float *out) {
@@ -3166,9 +3244,21 @@ static void q38_ple_hash_rows(Model *m,const int *ids,int S,int64_t *rows) {
 /* The rows of positions from..S-1 of ids asked of the OS ahead (gguf_advise): a speculative
  * step knows a verify's tokens one by one, each a draft frame before the verify reads their
  * rows at its start (q38_ple_prefetch), which then find them read. A GGUF's table only. */
+static void q38_ple_advise_row(Model *m, int64_t row, int64_t row_bytes) {
+    const gguf_tensor *table = m->ple_gg;
+    if (row < 0 || row >= table->ne[1]) return;
+    if (m->ple_hot.slots) {
+        size_t slot = (uint64_t)row % m->ple_hot.slots;
+        pthread_mutex_lock(&m->ple_hot.lock);
+        int resident = m->ple_hot.tags[slot] == row;
+        pthread_mutex_unlock(&m->ple_hot.lock);
+        if (resident) return;
+    }
+    gguf_advise(q38_gg_ctx_of(table), table, row * row_bytes, row_bytes);
+}
 static void q38_ple_advise(Model *m,const int *ids,int S,int from) {
     Cfg *c=&m->c;
-    if(!m->ple_gg||c->ple_layer<0||S<1||from>=S||c->ngram_heads<1||c->ngram_head_dim<1||m->mux_rows) return;
+    if(!GGUF_CAN_ADVISE||!m->ple_gg||c->ple_layer<0||S<1||from>=S||c->ngram_heads<1||c->ngram_head_dim<1||m->mux_rows) return;
     static int on=-1;
     if(on<0) on=q38_env_bool("Q38_PLE_ADVISE",1);
     if(!on) return;
@@ -3177,7 +3267,7 @@ static void q38_ple_advise(Model *m,const int *ids,int S,int from) {
     q38_ple_hash_rows(m,ids,S,rows);
     const gguf_tensor *t=m->ple_gg; const int64_t rb=gq_row_bytes(t->type,c->ngram_head_dim);
     for(int64_t i=(int64_t)from*c->ngram_heads;i<(int64_t)S*c->ngram_heads;i++)
-        if(rows[i]>=0&&rows[i]<t->ne[1]) gguf_advise(q38_gg_ctx_of(t),t,rows[i]*rb,rb);
+        q38_ple_advise_row(m, rows[i], rb);
 }
 static void q38_ple_prefetch(Model *m,const int *ids,int S) {
     Cfg *c=&m->c;
@@ -3199,11 +3289,11 @@ static void q38_ple_prefetch(Model *m,const int *ids,int S) {
      * table is 28.8 GB for Qwen3.8-Flash-Next; a 470-token prompt's 6,941 rows of 90 bytes took
      * 95 ms on six threads of an i5-13500 from its NVMe, asked first 6-16 ms). A decode step's or
      * a verify's rows were asked as their tokens came (q38_ple_advise). */
-    if(m->ple_gg&&S>Q38_SPEC_ROWS&&q38_env_bool("Q38_PLE_ADVISE",1)){
+    if(GGUF_CAN_ADVISE&&m->ple_gg&&S>Q38_SPEC_ROWS&&q38_env_bool("Q38_PLE_ADVISE",1)){
         const gguf_tensor *t=m->ple_gg; const int64_t rb=gq_row_bytes(t->type,c->ngram_head_dim);
         #pragma omp parallel for schedule(static)
         for(int64_t i=0;i<total;i++)
-            if(rows[i]>=0&&rows[i]<t->ne[1]) gguf_advise(q38_gg_ctx_of(t),t,rows[i]*rb,rb);
+            q38_ple_advise_row(m, rows[i], rb);
     }
     if(!q38_env_bool("Q38_PLE_COALESCE",1)||!q38_ple_coalesced(m,rows,total,buffer)){
         #pragma omp parallel for schedule(static)
@@ -6739,8 +6829,10 @@ static void tm_report(const Model *m) {
                 (unsigned long long)m->expert_parallel_batches,
                 m->expert_scale_bytes/1048576.0);
     if(q38_tm_enabled()&&m->ple_rows_wanted)
-        fprintf(stderr,"[qwen38 PLE I/O] rows=%llu reads=%llu\n",
-                (unsigned long long)m->ple_rows_wanted,(unsigned long long)m->ple_reads);
+        fprintf(stderr,"[qwen38 PLE I/O] rows=%llu reads=%llu bytes=%llu cache_hits=%llu cache_queries=%llu cache_bytes=%zu\n",
+                (unsigned long long)m->ple_rows_wanted,(unsigned long long)m->ple_reads,
+                (unsigned long long)m->ple_read_bytes,(unsigned long long)m->ple_hot.hits,
+                (unsigned long long)m->ple_hot.queries,m->ple_hot.bytes);
 }
 
 static void q38_layer_free(Layer *l) {
@@ -6759,6 +6851,7 @@ static void q38_layer_free(Layer *l) {
 
 static void q38_model_free(Model *m) {
     if(!m) return;
+    q38_ple_hot_free(m);
     q38_tstats_write();g_q38_tstats_path[0]=0;   /* Q38_TRUNK_STATS: while the sums still exist */
     kv_prefix_free(&m->kvp);
     int rows=q38_layer_rows(m);
