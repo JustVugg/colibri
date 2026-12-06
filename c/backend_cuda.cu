@@ -2120,9 +2120,17 @@ extern "C" int coli_cuda_device_at(int index) {
 }
 
 extern "C" int coli_cuda_mem_info(int device, size_t *free_bytes, size_t *total_bytes) {
+    if (!free_bytes || !total_bytes) return 0;
     DeviceContext *ctx = find_ctx(device);
-    if (!free_bytes || !total_bytes || !select_ctx(ctx)) return 0;
-    return cuda_ok(cudaMemGetInfo(free_bytes, total_bytes), "memory info");
+    if (select_ctx(ctx)) return cuda_ok(cudaMemGetInfo(free_bytes, total_bytes), "memory info");
+    cudaDeviceProp prop{};
+    if (device >= 0 && cudaGetDeviceProperties(&prop, device) == cudaSuccess && prop.totalGlobalMem > 0) {
+        *free_bytes = 0;
+        *total_bytes = prop.totalGlobalMem;
+        return 1;
+    }
+    (void)cudaGetLastError();
+    return 0;
 }
 
 /* #653: 1 when the device shares physical memory with the host (Grace-Blackwell /

@@ -150,6 +150,7 @@ int coli_cuda_tensor_overwrite(ColiCudaTensor *t, const void *w, const float *sc
 }
 int coli_cuda_available_device_count(void) { return fake_ndev; }
 int coli_cuda_device_count(void) { return fake_ndev; }
+int coli_cuda_device_at(int index) { return index >= 0 && index < fake_ndev ? index : -1; }
 int coli_cuda_init(const int *d, int n) { (void)d; (void)n; return 1; }
 static int fake_lut_published;
 int coli_cuda_fp8_set_lut(const float *lut) { fake_lut_published = lut != NULL; return lut != NULL; }
