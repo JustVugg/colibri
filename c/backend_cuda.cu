@@ -25,6 +25,7 @@ static_assert(FP8_BLOCK == 128, "fmt=8 on-disk containers carry ceil(dim/128)-ed
 #define COLI_F8_HWCVT 0
 #endif
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -225,6 +226,8 @@ static bool is_qwen36_pro6000(const DeviceContext *ctx) {
 static DeviceContext g_ctx[COLI_CUDA_MAX_DEVICES];
 static std::mutex g_qx_half_mutex[COLI_CUDA_MAX_DEVICES];
 static std::mutex &hcg_half_mutex(const DeviceContext *ctx) { return g_qx_half_mutex[ctx - g_ctx]; }
+static std::atomic<int> g_qx_half_active[COLI_CUDA_MAX_DEVICES];
+static std::atomic<int> &hcg_half_active(const DeviceContext *ctx) { return g_qx_half_active[ctx - g_ctx]; }
 static int g_nctx;
 static uint64_t g_group_calls,g_group_experts,g_group_rows;
 static double g_group_h2d_ms,g_group_kernel_ms,g_group_d2h_ms;
@@ -833,6 +836,7 @@ extern "C" void coli_cuda_set_qwen36_mask(int device, unsigned mask) {
     {
         std::lock_guard<std::mutex> lock(hcg_half_mutex(ctx));
         ctx->qx_half.source = nullptr;
+        hcg_half_active(ctx).store(0, std::memory_order_release);
     }
 }
 
@@ -866,6 +870,7 @@ static bool release_qwen36_activation_cache(DeviceContext *ctx, bool selected) {
     }
     std::lock_guard<std::mutex> lock(hcg_half_mutex(ctx));
     ctx->qx_half.source = nullptr;
+    hcg_half_active(ctx).store(0, std::memory_order_release);
     if (selected && release_activation_storage(ctx->qx_half.storage, ctx->qx_half.capacity))
         ctx->qx_half = {};
     return released && !ctx->qx_half.storage;
@@ -903,6 +908,7 @@ extern "C" int coli_cuda_enable_qwen36(int device, int enabled) {
     {
         std::lock_guard<std::mutex> lock(hcg_half_mutex(ctx));
         ctx->qx_half.source = nullptr;
+        hcg_half_active(ctx).store(0, std::memory_order_release);
     }
     if (ctx->compute_major >= 8) apply_l2_fetch_limit(ctx, 1);
     return 1;
@@ -5783,13 +5789,12 @@ static void *gemv_sk_part(DeviceContext *ctx, cudaStream_t st, size_t bytes) {
     return p;
 }
 #else
-/* CUDA, COLI_CUDA_SK_PART=1: the same buffer a stream, but never regrown, so a captured graph keeps
- * its address; a call that needs more than the first allocation takes the stream-ordered allocator
- * as before (NULL). Qwen3.8's chain makes 96 cudaMallocAsync + 96 cudaFreeAsync a decode step
- * without it (nsys, UD-IQ1_M on an RTX 5090). */
+/* CUDA, COLI_CUDA_SK_PART=1 (default; 0 disables): the same buffer a stream, never regrown, so
+ * a captured graph keeps its address; a call that needs more than the first allocation takes the
+ * stream-ordered allocator as before (NULL). */
 static int gemv_sk_part_on(void) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("COLI_CUDA_SK_PART"); on = e && *e == '1'; }
+    if (on < 0) { const char *e = getenv("COLI_CUDA_SK_PART"); on = !(e && *e == '0'); }
     return on;
 }
 static void *gemv_sk_part(DeviceContext *ctx, cudaStream_t st, size_t bytes) {
@@ -6311,6 +6316,21 @@ static int hcm_moe_able(DeviceContext *ctx, const CcMoe *p, const bd_u32 *btab) 
 }
 /* cols > 0 (coli_cuda_moe_cols_async): down and the rows' sums a slice of cols outputs at a time, each
  * slice's down into hid after the gate's and up's (S*K rows of cols), then its sums into y's columns */
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+template<typename F, int BM>
+static inline void hcm_moe_attr_once(F fn) {
+    constexpr int smem = HcmTile<BM, 128>::SMEM;
+    static unsigned set = 0;
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 32 && !(set & (1u << dev))) {
+        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaGetLastError();
+        set |= 1u << dev;
+    }
+}
+#endif
 static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, float *hid, MoeSort m, const CcMoe *p, cudaStream_t st,
                    const bd_u32 *btab, int cols = 0, const float *w = nullptr, float *y = nullptr) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
@@ -6331,15 +6351,16 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
     coli_launch(hcm_half_rows_k, (unsigned)((n4 + 255) / 256), 256, 0, st, x + p->x_off, p->x_row, reinterpret_cast<uint2 *>(xh), p->S, p->D);
     dim3 gg((unsigned)((2 * p->I + 127) / 128), (unsigned)m.T);
     const int rwg = (int)(rbg / 4), rwd = (int)(rbd / 4);
+    #define HCM_MOE_C(K_, BM_, TT_, ...) case TT_: hcm_moe_attr_once<decltype(&K_<TT_, BM_>), BM_>(K_<TT_, BM_>); coli_launch(K_<TT_, BM_>, __VA_ARGS__); break
     #define HCM_MOE(K_, BM_, T_, ...) do { switch (T_) { \
-        case 8: coli_launch(K_<8, BM_>, __VA_ARGS__); break;   case 12: coli_launch(K_<12, BM_>, __VA_ARGS__); break; \
-        case 13: coli_launch(K_<13, BM_>, __VA_ARGS__); break; case 22: coli_launch(K_<22, BM_>, __VA_ARGS__); break; \
-        case 23: coli_launch(K_<23, BM_>, __VA_ARGS__); break; case 20: coli_launch(K_<20, BM_>, __VA_ARGS__); break; \
-        case 21: coli_launch(K_<21, BM_>, __VA_ARGS__); break; case 16: coli_launch(K_<16, BM_>, __VA_ARGS__); break; \
-        case 17: coli_launch(K_<17, BM_>, __VA_ARGS__); break; case 6: coli_launch(K_<6, BM_>, __VA_ARGS__); break; \
-        case 7: coli_launch(K_<7, BM_>, __VA_ARGS__); break; case 18: coli_launch(K_<18, BM_>, __VA_ARGS__); break; \
-        case 42: coli_launch(K_<42, BM_>, __VA_ARGS__); break; case 40: coli_launch(K_<40, BM_>, __VA_ARGS__); break; \
-        default: coli_launch(K_<14, BM_>, __VA_ARGS__); break; } } while (0)
+        HCM_MOE_C(K_, BM_, 8, __VA_ARGS__);  HCM_MOE_C(K_, BM_, 12, __VA_ARGS__); \
+        HCM_MOE_C(K_, BM_, 13, __VA_ARGS__); HCM_MOE_C(K_, BM_, 22, __VA_ARGS__); \
+        HCM_MOE_C(K_, BM_, 23, __VA_ARGS__); HCM_MOE_C(K_, BM_, 20, __VA_ARGS__); \
+        HCM_MOE_C(K_, BM_, 21, __VA_ARGS__); HCM_MOE_C(K_, BM_, 16, __VA_ARGS__); \
+        HCM_MOE_C(K_, BM_, 17, __VA_ARGS__); HCM_MOE_C(K_, BM_, 6, __VA_ARGS__); \
+        HCM_MOE_C(K_, BM_, 7, __VA_ARGS__);  HCM_MOE_C(K_, BM_, 18, __VA_ARGS__); \
+        HCM_MOE_C(K_, BM_, 42, __VA_ARGS__); HCM_MOE_C(K_, BM_, 40, __VA_ARGS__); \
+        default: hcm_moe_attr_once<decltype(&K_<14, BM_>), BM_>(K_<14, BM_>); coli_launch(K_<14, BM_>, __VA_ARGS__); break; } } while (0)
     long long h4 = (long long)(nh / 4);
     if (m.TR == 128) {   /* tiles of 128 rows (moe_rows_bd_launch's choice): an expert's weights decoded once for twice the rows */
         HCM_MOE(hcm_moe_gu_k, 128, tg, gg, 256, HcmTile<128, 128>::SMEM, st, tab, (const __half *)xh, hid, m, *p, rwg, btab);
@@ -6357,6 +6378,7 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
                                   (const float *)nullptr, y, m, q);
     }
     #undef HCM_MOE
+    #undef HCM_MOE_C
     cudaError_t le = cudaGetLastError();
     if (scr_tmp) (void)cudaFreeAsync(scr, st);
     return cuda_ok(le, "f16 moe block rows launch");
@@ -6575,6 +6597,7 @@ __global__ static void __launch_bounds__(256) bd_stage_k(const CcExpert *__restr
     __shared__ int eid[BD_STAGE_SLOTS], fo[BD_STAGE_SLOTS], pl[BD_STAGE_SLOTS];
     __shared__ const char *src[BD_STAGE_SLOTS];
     __shared__ size_t len[BD_STAGE_SLOTS];
+    __shared__ int any_host;
     int n = p.S * p.K, j = threadIdx.x;
     if (j < n) {   /* each slot's expert, whether the bus serves it, its span */
         int s = j / p.K, e = ids[p.i_off + s * p.i_row + (j - s * p.K)];
@@ -6593,6 +6616,14 @@ __global__ static void __launch_bounds__(256) bd_stage_k(const CcExpert *__restr
         eid[j] = h ? e : -1;
     }
     __syncthreads();
+    if (j == 0) any_host = 0;
+    __syncthreads();
+    if (j < n && eid[j] >= 0) any_host = 1;
+    __syncthreads();
+    if (!any_host) {
+        if (blockIdx.x == 0 && blockIdx.y == 0 && j < n) ((int *)stg)[j] = -1;
+        return;
+    }
     if (j < n) {   /* the slot an expert first takes */
         int f = j;
         if (eid[j] >= 0) for (int q = 0; q < j; q++) if (eid[q] == eid[j]) { f = q; break; }
@@ -6754,7 +6785,9 @@ static int moe_bd_launch(DeviceContext *ctx, const CcExpert *tab, const float *x
         size_t gub = (size_t)p->I * (((size_t)p->D / BD_BLK[tg] * BD_BYTES[tg] + 3) / 4 * 4);
         size_t dnb = (size_t)p->D * (((size_t)p->I / BD_BLK[td] * BD_BYTES[td] + 3) / 4 * 4);
         stg = ctx->moe_stage; sslot = ctx->moe_stage_slot;
-        coli_launch(bd_stage_k, dim3(48u, (unsigned)ctx->moe_stage_n), 256, 0, st, tab, ids, *p, ctx->moe_stage, sslot, ctx->moe_stage_n, gub, dnb);
+        int sn = p->S * p->K < ctx->moe_stage_n ? p->S * p->K : ctx->moe_stage_n;
+        if (sn < 1) sn = 1;
+        coli_launch(bd_stage_k, dim3(48u, (unsigned)sn), 256, 0, st, tab, ids, *p, ctx->moe_stage, sslot, ctx->moe_stage_n, gub, dnb);
     }
     switch (tg) {
 #define BD_GU_CASE(t) case t: ok = moe_bd_gu_launch<t>(tab, x, ids, hid, p, btab, ctx->smem_optin, stg, sslot, st); break;
@@ -8193,16 +8226,19 @@ static inline int qx_cache_on(const DeviceContext *ctx) {
 }
 static void qx_invalidate(DeviceContext *ctx, const float *y_dev, size_t n_floats) {
     if (!ctx) return;
-    {
+    if (!y_dev || !n_floats || hcg_half_active(ctx).load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(hcg_half_mutex(ctx));
         HcgHalfCache &half = ctx->qx_half;
         if (!y_dev || !n_floats) {
             half.epoch++;
             half.source = nullptr;
+            hcg_half_active(ctx).store(0, std::memory_order_release);
         } else if (half.source) {
             const uintptr_t dst = (uintptr_t)y_dev, src = (uintptr_t)half.source;
-            if (dst < src + half.source_floats * sizeof(float) && src < dst + n_floats * sizeof(float))
+            if (dst < src + half.source_floats * sizeof(float) && src < dst + n_floats * sizeof(float)) {
                 half.source = nullptr;
+                hcg_half_active(ctx).store(0, std::memory_order_release);
+            }
         }
     }
     if (!y_dev || !n_floats) {
@@ -8301,12 +8337,13 @@ extern "C" int coli_cuda_qx_prepare(int device, const float *y_dev, int S, int I
 }
 /* Only the chain can attest adjacent operations on the same device buffer. Keep one allocation
  * on its owning stream. The caller holds the cache mutex through enqueueing its consumer. */
-static const void *hcg_half_input(HcgHalfCache &half, const float *x, int S, int I, cudaStream_t st, uint64_t seq) {
+static const void *hcg_half_input(HcgHalfCache &half, std::atomic<int> &active, const float *x, int S, int I, cudaStream_t st, uint64_t seq) {
     if (half.owner && half.owner != st) return nullptr;
     constexpr size_t max_bytes = 32u << 20;
     const size_t n = (size_t)S * I;
     if (n > max_bytes / sizeof(__half)) {
         half.source = nullptr;
+        active.store(0, std::memory_order_relaxed);
         return nullptr;
     }
     if (half.source == x && half.rows == S && half.columns == I && half.source_epoch == half.epoch &&
@@ -8315,6 +8352,7 @@ static const void *hcg_half_input(HcgHalfCache &half, const float *x, int S, int
         return half.storage;
     }
     half.source = nullptr;
+    active.store(0, std::memory_order_relaxed);
     const size_t bytes = n * sizeof(__half);
     if (half.capacity < bytes) {
         if (half.storage && cudaFree(half.storage) != cudaSuccess) {
@@ -8340,6 +8378,7 @@ static const void *hcg_half_input(HcgHalfCache &half, const float *x, int S, int
     half.columns = I;
     half.source_epoch = half.epoch;
     half.seq = seq;
+    active.store(1, std::memory_order_release);
     return half.storage;
 }
 
@@ -8389,7 +8428,7 @@ static bool hcg_dense_launch(DeviceContext *ctx, float *y, const float *x, const
         const void *xh = nullptr;
         if (seq && st && qx_cache_on(ctx)) {
             lock.lock();
-            xh = hcg_half_input(ctx->qx_half, x, S, I, st, seq);
+            xh = hcg_half_input(ctx->qx_half, hcg_half_active(ctx), x, S, I, st, seq);
         }
         if (xh)
             coli_launch(::hcg_dense_k<1, true>, grid, 256, 0, st, h.yp, xh, w, sc, gs, S, I, O, h.kc);

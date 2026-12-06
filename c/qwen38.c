@@ -3364,7 +3364,7 @@ typedef struct {
     ServeReq q;
     int active, stop, cancel, limited;
     int waiting; unsigned long long wseq;   /* read, waiting for a place on the card (q38_mux_room), in arrival order */
-    int *ids, np, gen;
+    int *ids, np, gen, picked;
     float *lo;                      /* the logits the next pick reads */
     Q38ReqClock clk;
     double first_token_at, last_token_at;
@@ -3410,7 +3410,7 @@ static void q38_mux_free(Model *m){
 /* A request's end, as serve_one ends one: the UTF-8 tail, DONE and PROF, or the
  * ERROR of a cancel. */
 static void q38_mux_finish(Model *m,Q38MuxReq *r){
-    free(r->lo);r->lo=NULL;free(r->ids);r->ids=NULL;r->active=0;
+    free(r->lo);r->lo=NULL;free(r->ids);r->ids=NULL;r->active=0;r->picked=-1;
     if(g_q38_mux_busy&&r->q.slot>=0&&r->q.slot<g_q38_mux_slots)g_q38_mux_busy[r->q.slot]=0;   /* its place may go to a waiting one */
     if(r->cancel){coli_serve_write_error(stdout,r->q.id,"CANCELLED");return;}
     if(r->stop)r->limited=0;
@@ -3446,11 +3446,16 @@ static void q38_mux_finish(Model *m,Q38MuxReq *r){
  * with the token when the request goes on, 0 when it ended. */
 static int q38_mux_pick(Model *m,Q38MuxReq *r,const int *eos_ids,int n_eos,int *tk_out){
     if(r->cancel||r->stop||r->gen>=r->q.max_tok){q38_mux_finish(m,r);return 0;}
-    dump_logits(r->lo,m->c.vocab);
-    int tk=serve_sample(r->lo,m->c.vocab,r->q.temp,r->q.top_p);
+    int tk;
     char lptail[1024];lptail[0]=0;
-    if(r->q.logprobs>0)coli_logprob_tail(lptail,sizeof lptail,r->lo,m->c.vocab,tk,r->q.logprobs);
-    free(r->lo);r->lo=NULL;
+    if(r->picked>=0&&!r->lo){
+        tk=r->picked;r->picked=-1;
+    }else{
+        dump_logits(r->lo,m->c.vocab);
+        tk=serve_sample(r->lo,m->c.vocab,r->q.temp,r->q.top_p);
+        if(r->q.logprobs>0)coli_logprob_tail(lptail,sizeof lptail,r->lo,m->c.vocab,tk,r->q.logprobs);
+        free(r->lo);r->lo=NULL;
+    }
     for(int e=0;e<n_eos;e++)if(tk==eos_ids[e]){r->limited=0;q38_mux_finish(m,r);return 0;}
     double token_at=now_s();
     if(!r->gen)r->first_token_at=token_at;
@@ -3489,7 +3494,7 @@ static int q38_mux_room(Model *m,int slot){
 }
 /* a read request's prompt and first token, when it has a place */
 static void q38_mux_admit(Model *m,Q38MuxReq *r){
-    r->waiting=0;
+    r->waiting=0;r->picked=-1;
     q38_mux_bind(m,r->q.slot);
     int ok=q38_serve_start(m,&r->q,&r->ids,&r->np,&r->lo,&r->clk,0);
     free(r->q.payload);r->q.payload=NULL;
@@ -3597,19 +3602,34 @@ static void serve_mux(Model *m){
             /* every conversation parked: the rows read theirs from g_q38_mux_seq */
             q38_mux_bind(m,-1);
             float *lo=NULL;
+            int gdone=0;
 #ifdef COLI_CUDA
             if(g_cuda_chain){   /* on the card, each row on its conversation's place; else the CPU's path */
-                lo=falloc((int64_t)S*V);
-                if(!q38cc_mux_step(m,rows,tok,S,lo)){free(lo);lo=NULL;q38cc_mux_host(m,rows,S,0);}
+                int all_greedy=!g_capture_last_logit&&!(getenv("DUMP")&&*getenv("DUMP"))&&S<=16;
+                for(int s=0;s<S&&all_greedy;s++)if(rq[who[s]].q.temp>0.f||rq[who[s]].q.logprobs>0)all_greedy=0;
+                if(all_greedy){
+                    int gpick[16];
+                    m->greedy_out=gpick;m->greedy_done=0;
+                    int gok=q38cc_mux_step(m,rows,tok,S,NULL)&&m->greedy_done;
+                    m->greedy_out=NULL;m->greedy_done=0;
+                    if(gok){
+                        for(int s=0;s<S;s++){rq[who[s]].picked=gpick[s];rq[who[s]].lo=NULL;}
+                        gdone=1;
+                    }
+                }
+                if(!gdone){
+                    lo=falloc((int64_t)S*V);
+                    if(!q38cc_mux_step(m,rows,tok,S,lo)){free(lo);lo=NULL;q38cc_mux_host(m,rows,S,0);}
+                }
             }
 #endif
 #ifdef COLI_VULKAN
-            if(!lo&&g_vk_chain){
+            if(!gdone&&!lo&&g_vk_chain){
                 lo=falloc((int64_t)S*V);
                 if(!q38c_mux_step(m,rows,tok,S,lo)){free(lo);lo=NULL;q38c_mux_host(m,rows,S,0);}
             }
 #endif
-            if(!lo){
+            if(!gdone&&!lo){
                 lo=q38_forward_rows(m,rows,tok,S);
 #ifdef COLI_CUDA
                 q38cc_mux_host(m,rows,S,1);   /* the host's state the newer one for these conversations */
@@ -3619,11 +3639,13 @@ static void serve_mux(Model *m){
 #endif
             }
             steps++;nrows+=(unsigned long long)S;
-            for(int s=0;s<S;s++){
-                Q38MuxReq *r=&rq[who[s]];
-                r->lo=falloc(V);memcpy(r->lo,lo+(int64_t)s*V,(size_t)V*sizeof(float));
+            if(!gdone){
+                for(int s=0;s<S;s++){
+                    Q38MuxReq *r=&rq[who[s]];
+                    r->lo=falloc(V);memcpy(r->lo,lo+(int64_t)s*V,(size_t)V*sizeof(float));
+                }
+                free(lo);
             }
-            free(lo);
         }
         if(ended){
 #ifdef COLI_VULKAN
@@ -3956,13 +3978,7 @@ int main(int argc, char **argv) {
      * reads every prompt row): unset, Q38_MTP leaves it off as beside the Vulkan chain. */
     if (g_q38_df.on) m.mtp = 0;
     else if (g_cuda_chain && m.mtp && q38cc_head_on_card(&m)) {
-        const char *me = getenv("Q38_MTP"), *de = getenv("Q38_MTP_DRAFTS");
-        if (!(me && *me) && !(de && *de) && q38cc_main_res_pct(&m) < 50) {
-            m.mtp = 0;
-            fprintf(stderr, "[qwen38] speculative decoding with the MTP head: off (<50%% main experts on card; Q38_MTP=1 drafts anyway)\n");
-        } else {
-            q38_mtp_card_defaults(&m);
-        }
+        q38_mtp_card_defaults(&m);
     }
     else if (g_cuda_chain && m.mtp && !(getenv("Q38_MTP") && *getenv("Q38_MTP"))) {
         m.mtp = 0;
@@ -4002,6 +4018,14 @@ int main(int argc, char **argv) {
     if (g_q38_gguf_tier) q38_tier_warm(&m, hist > 0);   /* the CUDA tier's warm start, the history's most used experts first */
 #ifdef COLI_CUDA
     if (g_cuda_chain) q38cc_dm_recheck(&m);   /* every expert on the card: the frame takes them, whatever the RAM cache's size */
+    if (g_cuda_chain && m.mtp && q38cc_head_on_card(&m)) {
+        const char *me = getenv("Q38_MTP"), *de = getenv("Q38_MTP_DRAFTS");
+        if (!(me && *me) && !(de && *de) && q38cc_main_res_pct(&m) < 50) {
+            m.mtp = 0;
+            q38cc_head_card_free(&m);
+            fprintf(stderr, "[qwen38] speculative decoding with the MTP head: off (<50%% main experts on card; Q38_MTP=1 drafts anyway)\n");
+        }
+    }
     if (g_cuda_chain) q38cc_pool_init(&m);    /* the experts the card leaves, in RAM it reads over the bus */
 #endif
     q38_vocab_init(snap, &m);

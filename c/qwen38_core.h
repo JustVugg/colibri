@@ -4964,10 +4964,12 @@ typedef struct Q38GroupedScratch {
     const float **xr, **hr;
     Slot **slot;
     uint8_t *ondev;
+    gq_act gx, gin, gh;
 } Q38GroupedScratch;
 
 static void q38_grouped_scratch_free(Q38GroupedScratch *gs) {
     if (!gs) return;
+    gq_act_free(&gs->gx); gq_act_free(&gs->gin); gq_act_free(&gs->gh);
     free(gs->logits); free(gs->gates); free(gs->sg); free(gs->su); free(gs->sh); free(gs->shared); free(gs->sgate);
     free(gs->eg); free(gs->eu); free(gs->ehf); free(gs->eo); free(gs->dxt); free(gs->dxg); free(gs->ehdx);
     free(gs->xqt); free(gs->xg); free(gs->ehq);
@@ -5045,7 +5047,8 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
     float *logits=gs->logits,*gates=gs->gates,*sg=gs->sg,*su=gs->su,*sh=gs->sh,*shared=gs->shared,*sgate=gs->sgate;
     float *eg=gs->eg,*eu=gs->eu,*ehf=gs->ehf,*eo=gs->eo,*dxt=gs->dxt,*dxg=gs->dxg,*ehdx=gs->ehdx;
     int8_t *xqt=gs->xqt,*xg=gs->xg,*ehq=gs->ehq;
-    gq_act gin,gh;memset(&gin,0,sizeof gin);memset(&gh,0,sizeof gh);   /* the GGUF kinds' inputs, grouped order */
+    gq_act *gin=&gs->gin,*gh=&gs->gh;   /* the GGUF kinds' inputs, grouped order (reused across forwards) */
+    int gin_done=0,gh_done=0;
     int *idx=gs->idx,*pos=gs->pos,*uniq=gs->uniq,*cnt=gs->cnt,*start=gs->start,*who=gs->who,*pos_row=gs->pos_row;
     const float **xr=gs->xr,**hr=gs->hr;
     Slot **slot=gs->slot;
@@ -5128,17 +5131,23 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
     } else {
         /* the inputs: f32 row pointers, or int8 per 32 once per row, gathered per assignment */
         for(int p=pa;p<pb;p++){xr[p]=x+(int64_t)(who[p]/K)*H;hr[p]=ehf+(int64_t)p*I;}
-        if(kin==Q38_ROWS_GQ&&!gin.q){   /* at the first wave, for every assignment: gq_matmul's quantization, once per row, then each assignment its row's copy */
-            gq_act gx;memset(&gx,0,sizeof gx);
+        if(kin==Q38_ROWS_GQ&&!gin_done){   /* at the first wave, for every assignment: gq_matmul's quantization, once per row, then each assignment its row's copy */
+            gin_done=1;
             for(int p=0;p<nc;p++)pos_row[p]=who[p]/K;
-            if(gq_act_set(&gx,x,S,H)||gq_act_gather(&gin,&gx,pos_row,nc)){fprintf(stderr,"OOM grouped MoE\n");exit(1);}
-            gq_act_free(&gx);
+            if(gq_act_set(&gs->gx,x,S,H)||gq_act_gather(gin,&gs->gx,pos_row,nc)){fprintf(stderr,"OOM grouped MoE\n");exit(1);}
         }
-        if(kdn==Q38_ROWS_GQ&&!gh.q){
-            gh.q=(int8_t*)malloc((size_t)np*I);gh.d=falloc((int64_t)np*(I/32));gh.s=(int32_t*)malloc((size_t)np*(I/16)*sizeof(int32_t));
-            gh.l4=(int32_t*)malloc((size_t)np*(I/4)*sizeof(int32_t));
-            if(!gh.q||!gh.d||!gh.s||!gh.l4){fprintf(stderr,"OOM grouped MoE\n");exit(1);}
-            gh.S=nc;gh.I=I;gh.cap=np*I;
+        if(kdn==Q38_ROWS_GQ&&!gh_done){
+            gh_done=1;
+            if((int64_t)np*I>gh->cap){
+                free(gh->q);free(gh->d);free(gh->s);free(gh->l4);
+                gh->cap=(int64_t)np*I;
+                gh->q=(int8_t*)malloc((size_t)gh->cap);
+                gh->d=falloc((int64_t)gh->cap/32+1);
+                gh->s=(int32_t*)malloc((size_t)(gh->cap/16+1)*sizeof(int32_t));
+                gh->l4=(int32_t*)malloc((size_t)(gh->cap/4+1)*sizeof(int32_t));
+                if(!gh->q||!gh->d||!gh->s||!gh->l4){gh->cap=0;fprintf(stderr,"OOM grouped MoE\n");exit(1);}
+            }
+            gh->S=nc;gh->I=I;
         }
         if(kin==Q38_ROWS_X2&&!x2_done){
             x2_done=1;
@@ -5165,8 +5174,8 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
             #pragma omp for schedule(dynamic,1)
             for(int it=0;it<nw*cF;it++){
                 const int j=j0+it/cF,r0=(it%cF)*rF,r1=r0+rF<I?r0+rF:I,p0=start[j],n=cnt[j];
-                const gq_act ga={gin.q+(int64_t)p0*H,gin.d+(int64_t)p0*(H/32),gin.s+(int64_t)p0*(H/16),n,H,0,
-                                 gin.l4?gin.l4+(int64_t)p0*(H/4):NULL};
+                const gq_act ga={gin->q+(int64_t)p0*H,gin->d+(int64_t)p0*(H/32),gin->s+(int64_t)p0*(H/16),n,H,0,
+                                 gin->l4?gin->l4+(int64_t)p0*(H/4):NULL};
                 q38_rows(eg+(int64_t)p0*I,I,&slot[j]->gate,H,r0,r1,xr+p0,xg+(int64_t)p0*H,dxg+(int64_t)p0*(H/32),&ga,n);
                 q38_rows(eu+(int64_t)p0*I,I,&slot[j]->up,H,r0,r1,xr+p0,xg+(int64_t)p0*H,dxg+(int64_t)p0*(H/32),&ga,n);
             }
@@ -5176,15 +5185,15 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
                 for(int j=0;j<I;j++)h[j]=q38_silu(g[j])*u[j];
                 if(kdn==Q38_ROWS_X2)x2_quant_act(h,I,ehq+(int64_t)p*I,ehdx+(int64_t)p*(I/32));
                 if(kdn==Q38_ROWS_GQ){
-                    gq_quant_act(h,I,gh.q+(int64_t)p*I,gh.d+(int64_t)p*(I/32),gh.s+(int64_t)p*(I/16));
-                    gq_lane_sums(gh.q+(int64_t)p*I,I,gh.l4+(int64_t)p*(I/4));
+                    gq_quant_act(h,I,gh->q+(int64_t)p*I,gh->d+(int64_t)p*(I/32),gh->s+(int64_t)p*(I/16));
+                    gq_lane_sums(gh->q+(int64_t)p*I,I,gh->l4+(int64_t)p*(I/4));
                 }
             }
             #pragma omp for schedule(dynamic,1)
             for(int it=0;it<nw*cH;it++){
                 const int j=j0+it/cH,r0=(it%cH)*rH,r1=r0+rH<H?r0+rH:H,p0=start[j],n=cnt[j];
-                const gq_act ga={gh.q+(int64_t)p0*I,gh.d+(int64_t)p0*(I/32),gh.s+(int64_t)p0*(I/16),n,I,0,
-                                 gh.l4?gh.l4+(int64_t)p0*(I/4):NULL};
+                const gq_act ga={gh->q+(int64_t)p0*I,gh->d+(int64_t)p0*(I/32),gh->s+(int64_t)p0*(I/16),n,I,0,
+                                 gh->l4?gh->l4+(int64_t)p0*(I/4):NULL};
                 q38_rows(eo+(int64_t)p0*H,H,&slot[j]->down,I,r0,r1,hr+p0,ehq+(int64_t)p0*I,ehdx+(int64_t)p0*(I/32),&ga,n);
             }
         }
@@ -5216,7 +5225,6 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
         if(!routed_only)for(int d=0;d<H;d++)ys[d]+=sgate[s]*shared[(int64_t)s*H+d];
     }
     rt_trace_end();
-    gq_act_free(&gin);gq_act_free(&gh);
     return 1;
 }
 
