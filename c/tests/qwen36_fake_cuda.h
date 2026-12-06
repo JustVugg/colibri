@@ -544,6 +544,12 @@ static int fcc_ew(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *c, CcBuf *e, const CcEw *
         else if (p->op == 7) Y[p->y_off + i] = A[p->a_off + i] * p->fc;
         else if (p->op == 8) Y[p->y_off + i] = A[p->a_off + i] + E[p->e_off + i % p->D] * B[p->b_off + i];
         else if (p->op == 12) Y[p->y_off + i] = A[p->a_off + i] * fcc_sig(B[p->b_off + i / p->D]);
+        else if (p->op == 14) {
+            int W = p->C * p->D, r = i / W, rem = i - r * W, k = rem / p->D, d = rem - k * p->D;
+            float t = (p->flags & 1) ? B[p->b_off + r * p->D + d] : 0.f;
+            if (p->flags & 2) { float g = (p->flags & 4) ? fcc_sig(E[p->e_off + r * p->e_row]) : 1.f; t = t + g * Cc[p->c_off + r * p->D + d]; }
+            Y[p->y_off + i] += A[p->a_off + r * p->C + k] * t;
+        }
         else return 0;
     }
     return 1;

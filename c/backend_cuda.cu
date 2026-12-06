@@ -160,6 +160,7 @@ typedef struct {
     size_t tensor_count, tensor_bytes;
     int group_pending; size_t group_pending_bytes;   /* async expert-group in flight (Inc.4) */
     void *moe_tab; size_t moe_tab_cap; float *moe_host; size_t moe_host_cap;   /* group_moe_launch's table and row ids */
+    struct { cudaStream_t st; void *p; size_t cap; } hcm_scr[4];   /* persistent half scratch per stream for hcm_mix_k & hcm_moe (never regrown) */
     bd_u32 *bdtab;          /* blockdec_host.h's table, made with the first block-format tensor */
     size_t smem_optin;      /* shared bytes a block may ask for (the block GEMVs past 48 KiB) */
     int sms;                /* multiprocessors (f32_gemm_launch's tile) */
@@ -185,6 +186,7 @@ static bool use_plain_swiglu_schedule(const DeviceContext *ctx) {
     switch (ctx->device_profile) {
     case Q36_GPU_A100:
     case Q36_GPU_3090:
+    case Q36_GPU_AMPERE:
     case Q36_GPU_L40S:
         return true;
     default:
@@ -197,6 +199,7 @@ static bool use_dense_i8_schedule(const DeviceContext *ctx) {
     switch (ctx->device_profile) {
     case Q36_GPU_PRO4000:
     case Q36_GPU_PRO6000:
+    case Q36_GPU_HOPPER:
         return true;
     default:
         return false;
@@ -797,6 +800,7 @@ static int e8_rot_rows_dev(float *rows, int nr, int dim, cudaStream_t stream){
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
 /* The caller must have selected ctx's device. */
 static void apply_l2_fetch_limit(DeviceContext *ctx, int enabled) {
+    if (ctx->compute_major < 8) return;
     if (enabled && !ctx->l2_fetch_changed) {
         const char *val = getenv("COLI_CUDA_L2_GRAN");
         int gran = val && *val ? atoi(val) : 128;
@@ -877,12 +881,12 @@ extern "C" int coli_cuda_enable_qwen36(int device, int enabled) {
 #else
     DeviceContext *ctx = find_ctx(device);
     if (!ctx) return !enabled;
-    const bool selected = ctx->compute_major >= 8 && select_ctx(ctx, true);
+    const bool selected = ctx->compute_major >= 6 && select_ctx(ctx, true);
     if (!enabled) {
         ctx->qwen36_active = 0;
         ctx->kernel_mask = 0;
         (void)release_qwen36_activation_cache(ctx, selected);
-        if (selected) apply_l2_fetch_limit(ctx, 0);
+        if (selected && ctx->compute_major >= 8) apply_l2_fetch_limit(ctx, 0);
         return 1;
     }
     if (!selected) return 0;
@@ -891,7 +895,8 @@ extern "C" int coli_cuda_enable_qwen36(int device, int enabled) {
         (void)cudaGetLastError();
         return 0;
     }
-    if (attr.ptxVersion < 80) return 0;
+    const int min_ptx = ctx->compute_major >= 8 ? 80 : 60;
+    if (attr.ptxVersion < min_ptx) return 0;
     if (!ctx->qwen36_active && !release_qwen36_activation_cache(ctx, true)) return 0;
     ctx->qwen36_active = 1;
     ctx->qx_src[0] = ctx->qx_src[1] = nullptr;
@@ -899,7 +904,7 @@ extern "C" int coli_cuda_enable_qwen36(int device, int enabled) {
         std::lock_guard<std::mutex> lock(hcg_half_mutex(ctx));
         ctx->qx_half.source = nullptr;
     }
-    apply_l2_fetch_limit(ctx, 1);
+    if (ctx->compute_major >= 8) apply_l2_fetch_limit(ctx, 1);
     return 1;
 #endif
 }
@@ -2047,6 +2052,10 @@ extern "C" void coli_cuda_shutdown(void) {
         if (ctx->stream) cudaStreamDestroy(ctx->stream);
         if (ctx->group_desc) cudaFree(ctx->group_desc);
         if (ctx->moe_tab) cudaFree(ctx->moe_tab);
+        for (int b = 0; b < 4; b++) {
+            if (ctx->hcm_scr[b].p) cudaFree(ctx->hcm_scr[b].p);
+            ctx->hcm_scr[b].st = nullptr; ctx->hcm_scr[b].p = nullptr; ctx->hcm_scr[b].cap = 0;
+        }
         if (ctx->moe_host) cudaFreeHost(ctx->moe_host);
 #ifdef COLI_ANS
         if(ctx->ans_copy_pending)cudaStreamSynchronize(ctx->stream);
@@ -5109,6 +5118,23 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
  * by fc, cuda_chain.cu's matmul then CC_EW_HC_MIX with the same bits. The product's rows (t: 4 H
  * outputs of a block type hcm_dense_k takes) are never written: 84 MB a 2048-row chunk of Qwen3.8,
  * then read again. 1 done, -1 not taken (another type, few rows, a K the tiles would split), 0 a failure */
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+static void *hcm_scr_get(DeviceContext *ctx, cudaStream_t st, size_t need) {
+    int k = -1;
+    for (int i = 0; i < 4 && k < 0; i++) if (ctx->hcm_scr[i].p && ctx->hcm_scr[i].st == st) k = i;
+    if (k >= 0) return ctx->hcm_scr[k].cap >= need ? ctx->hcm_scr[k].p : nullptr;
+    for (int i = 0; i < 4 && k < 0; i++) if (!ctx->hcm_scr[i].p) k = i;
+    if (k < 0) return nullptr;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) { (void)cudaGetLastError(); return nullptr; }
+    size_t cap = need < ((size_t)8 << 20) ? ((size_t)8 << 20) : need;
+    void *p = nullptr;
+    if (cudaMalloc(&p, cap) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+    ctx->hcm_scr[k].st = st; ctx->hcm_scr[k].p = p; ctx->hcm_scr[k].cap = cap;
+    return p;
+}
+#endif
+
 extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed, const float *x, const float *hn, int S, int H, int C,
                                                  float fc, void *stream) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
@@ -5130,9 +5156,13 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
     const long long blocks = (long long)(C * H / 128) * ((S + BMt - 1) / BMt), slots = (long long)ctx->sms * (big ? 1 : 2);
     if (blocks < slots && t->I / 512 >= 2) return -1;
     cudaStream_t st = (cudaStream_t)stream;
-    const size_t n = (size_t)S * t->I;
-    void *scr = NULL;
-    if (cudaMallocAsync(&scr, n * 2 + 256, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    const size_t n = (size_t)S * t->I, need = n * 2 + 256;
+    void *scr = hcm_scr_get(ctx, st, need);
+    int scr_tmp = 0;
+    if (!scr) {
+        if (cudaMallocAsync(&scr, need, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+        scr_tmp = 1;
+    }
     long long n4 = (long long)(n / 4);
     hcm_half_k<<<(unsigned)((n4 + 255) / 256), 256, 0, st>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<uint2 *>(scr), n4);
     dim3 g((unsigned)(H / 32), (unsigned)((S + BMt - 1) / BMt));
@@ -5154,7 +5184,7 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
     #undef HCMIX_T
     #undef HCMIX_GO
     cudaError_t le = cudaGetLastError();
-    (void)cudaFreeAsync(scr, st);
+    if (scr_tmp) (void)cudaFreeAsync(scr, st);
     return cuda_ok(le, "f16 block gemm and mix launch") ? 1 : 0;
 #endif
 }
@@ -5220,7 +5250,7 @@ static int hcg_ok(const DeviceContext *ctx) {
 #else
     static int off = -1;
     if (off < 0) { const char *e = getenv("COLI_CUDA_TC_F16"); const char *g = getenv("COLI_CUDA_TC_GEMM"); off = (e && *e == '0') || (g && *g == '0'); }
-    return ctx && ctx->compute_major >= 7 && !off;
+    return ctx && ctx->compute_major >= 7 && ctx->device_profile != Q36_GPU_TURING_GTX && !off;
 #endif
 }
 extern "C" int coli_cuda_planar_rows(int device, int D, int I) {
@@ -6289,9 +6319,13 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
     if (!hcm_moe_able(ctx, p, btab)) return 0;
     const int fd = p->fmt_d ? p->fmt_d : p->fmt, tg = hcm_type(p->fmt, p->D), td = hcm_type(fd, p->I);
     const size_t rbg = bd_file_row_bytes(p->fmt, p->D), rbd = bd_file_row_bytes(fd, p->I);
-    const size_t A = (size_t)p->S * p->K, nx = (size_t)p->S * p->D, nh = A * p->I;
-    void *scr = NULL;
-    if (cudaMallocAsync(&scr, (nx + nh) * sizeof(__half) + 256, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    const size_t A = (size_t)p->S * p->K, nx = (size_t)p->S * p->D, nh = A * p->I, need = (nx + nh) * sizeof(__half) + 256;
+    void *scr = hcm_scr_get(ctx, st, need);
+    int scr_tmp = 0;
+    if (!scr) {
+        if (cudaMallocAsync(&scr, need, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+        scr_tmp = 1;
+    }
     __half *xh = (__half *)scr, *hh = xh + (nx + 63) / 64 * 64;
     long long n4 = (long long)(nx / 4);
     coli_launch(hcm_half_rows_k, (unsigned)((n4 + 255) / 256), 256, 0, st, x + p->x_off, p->x_row, reinterpret_cast<uint2 *>(xh), p->S, p->D);
@@ -6324,7 +6358,7 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
     }
     #undef HCM_MOE
     cudaError_t le = cudaGetLastError();
-    (void)cudaFreeAsync(scr, st);
+    if (scr_tmp) (void)cudaFreeAsync(scr, st);
     return cuda_ok(le, "f16 moe block rows launch");
 #endif
 }
@@ -6381,9 +6415,9 @@ static int moe_rows_launch(const CcExpert *tab, const float *x, const int *ids, 
  * an RTX PRO 4000. Formats 1, 2 and 4 (the CUDA tier's signed nibbles, weight 2j low), rows
  * 16-byte aligned (cudaMalloc'd tensors), the staged row within 48 KiB; else moe_launch. */
 #define MOE_GV_SMEM (49152 - 4096)   /* the staged row's dynamic shared memory: the slots' table beside it */
-__host__ __device__ static inline int moe_gv_lanes(int fmt, int n) {   /* about eight 16-byte steps a lane, 1 to 32 */
+__host__ __device__ static inline int moe_gv_lanes(int fmt, int n) {   /* about four 16-byte steps a lane, 1 to 32 */
     int steps = n / (fmt == 1 ? 16 : 32), l = 1;
-    while (l < 32 && l * 2 * 8 <= steps) l *= 2;
+    while (l < 32 && l * 2 * 4 <= steps) l *= 2;
     return l;
 }
 static inline size_t moe_gv_smem(int n) { return ((size_t)n / 4 + (size_t)n / 32 + 1) * sizeof(float4); }

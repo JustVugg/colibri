@@ -1524,11 +1524,25 @@ static int sample_prob_desc(const void *a, const void *b){
     if(x->p!=y->p) return x->p>y->p?-1:1;
     return (x->id>y->id)-(x->id<y->id);
 }
+static float *g_serve_samp_p = NULL;
+static SampleProb *g_serve_samp_head = NULL;
+static int g_serve_samp_cap = 0;
+static void serve_sample_cleanup(void){
+    free(g_serve_samp_p); g_serve_samp_p = NULL;
+    free(g_serve_samp_head); g_serve_samp_head = NULL;
+    g_serve_samp_cap = 0;
+}
 static int serve_sample(const float *lo, int V, float temp, float top_p){
     coli_logit_dump(lo, V);
     if(temp<=0.f) return argmax_first(lo, V);
-    float *p=malloc((size_t)V*sizeof(float)); SampleProb *head=malloc((size_t)V*sizeof(SampleProb)); float mx=lo[0];
-    if(!p||!head){ fprintf(stderr,"OOM sampling\n"); exit(1); }
+    if(V > g_serve_samp_cap){
+        if(!g_serve_samp_cap) atexit(serve_sample_cleanup);
+        float *np = (float*)realloc(g_serve_samp_p, (size_t)V * sizeof(float));
+        SampleProb *nh = (SampleProb*)realloc(g_serve_samp_head, (size_t)V * sizeof(SampleProb));
+        if(!np || !nh){ fprintf(stderr,"OOM sampling\n"); exit(1); }
+        g_serve_samp_p = np; g_serve_samp_head = nh; g_serve_samp_cap = V;
+    }
+    float *p=g_serve_samp_p; SampleProb *head=g_serve_samp_head; float mx=lo[0];
     for(int i=1;i<V;i++) if(lo[i]>mx) mx=lo[i];
     double sum=0;
     for(int i=0;i<V;i++){ p[i]=expf((lo[i]-mx)/temp); sum+=p[i]; }
@@ -1550,7 +1564,7 @@ static int serve_sample(const float *lo, int V, float temp, float top_p){
         double r=((double)rand()/RAND_MAX)*kept, acc=0; pick=head[0].id;
         for(int i=0;i<n;i++){ acc+=head[i].p; if(acc>=r){ pick=head[i].id; break; } }
     }
-    free(p); free(head); return pick;
+    return pick;
 }
 
 /* Chat turns end on <|im_end|>, base completions on <|endoftext|>. Resolve
@@ -3941,7 +3955,15 @@ int main(int argc, char **argv) {
      * 46-48 tok/s, the head's drafts 42.5-44.7, the prompt 180 against 150 tok/s as the head
      * reads every prompt row): unset, Q38_MTP leaves it off as beside the Vulkan chain. */
     if (g_q38_df.on) m.mtp = 0;
-    else if (g_cuda_chain && m.mtp && q38cc_head_on_card(&m)) q38_mtp_card_defaults(&m);
+    else if (g_cuda_chain && m.mtp && q38cc_head_on_card(&m)) {
+        const char *me = getenv("Q38_MTP"), *de = getenv("Q38_MTP_DRAFTS");
+        if (!(me && *me) && !(de && *de) && q38cc_main_res_pct(&m) < 50) {
+            m.mtp = 0;
+            fprintf(stderr, "[qwen38] speculative decoding with the MTP head: off (<50%% main experts on card; Q38_MTP=1 drafts anyway)\n");
+        } else {
+            q38_mtp_card_defaults(&m);
+        }
+    }
     else if (g_cuda_chain && m.mtp && !(getenv("Q38_MTP") && *getenv("Q38_MTP"))) {
         m.mtp = 0;
         fprintf(stderr, "[qwen38] speculative decoding with the MTP head: off (its routed experts did not reach the card; "

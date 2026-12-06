@@ -16,6 +16,12 @@ enum {
     Q36_GPU_A100,
     Q36_GPU_3090,
     Q36_GPU_PRO4000,
+    Q36_GPU_HOPPER,
+    Q36_GPU_AMPERE,
+    Q36_GPU_TURING,
+    Q36_GPU_TURING_GTX,
+    Q36_GPU_VOLTA,
+    Q36_GPU_PASCAL,
 };
 
 enum {
@@ -44,14 +50,142 @@ static inline int q36_cuda_device_profile(int major, int minor, const char *name
         const char *name, *alias;
         uint64_t min_memory, max_memory;
     } devices[] = {
-        {Q36_GPU_L4, 8, 9, "NVIDIA L4", "L4", 0, 0},
-        {Q36_GPU_A100, 8, 0, "NVIDIA A100-SXM4-40GB", NULL, UINT64_C(38) << 30, UINT64_C(42) << 30},
-        {Q36_GPU_3090, 8, 6, "NVIDIA GeForce RTX 3090", NULL, 0, 0},
+        /* Blackwell (sm_120 / sm_121 / sm_100 / sm_103) */
+        {Q36_GPU_5090, 12, 0, "NVIDIA GeForce RTX 5090", "NVIDIA GeForce RTX 5090 D", 0, 0},
+        {Q36_GPU_5090, 12, 0, "NVIDIA GeForce RTX 5090 D v2", NULL, 0, 0},
+        {Q36_GPU_PRO6000, 12, 0, "NVIDIA RTX PRO 6000 Blackwell Server Edition", "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 0, 0},
+        {Q36_GPU_PRO6000, 12, 0, "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition", NULL, 0, 0},
+        {Q36_GPU_PRO4000, 12, 0, "NVIDIA RTX PRO 5000 Blackwell", "NVIDIA RTX PRO 4500 Blackwell", 0, 0},
         {Q36_GPU_PRO4000, 12, 0, "NVIDIA RTX PRO 4000 Blackwell", "NVIDIA RTX PRO 4000 Blackwell SFF Edition", 0, 0},
-        {Q36_GPU_4090, 8, 9, "NVIDIA GeForce RTX 4090", NULL, 0, 0},
-        {Q36_GPU_5090, 12, 0, "NVIDIA GeForce RTX 5090", NULL, 0, 0},
-        {Q36_GPU_PRO6000, 12, 0, "NVIDIA RTX PRO 6000 Blackwell Server Edition", NULL, 0, 0},
-        {Q36_GPU_L40S, 8, 9, "NVIDIA L40S", NULL, 0, 0},
+        {Q36_GPU_PRO4000, 12, 0, "NVIDIA RTX PRO 2000 Blackwell", NULL, 0, 0},
+        {Q36_GPU_PRO4000, 12, 0, "NVIDIA GeForce RTX 5090 Laptop GPU", NULL, 0, 0},
+        {Q36_GPU_PRO4000, 12, 0, "NVIDIA GeForce RTX 5080", "NVIDIA GeForce RTX 5080 Laptop GPU", 0, 0},
+        {Q36_GPU_PRO4000, 12, 0, "NVIDIA GeForce RTX 5070 Ti", "NVIDIA GeForce RTX 5070 Ti Laptop GPU", 0, 0},
+        {Q36_GPU_PRO4000, 12, 0, "NVIDIA GeForce RTX 5070", "NVIDIA GeForce RTX 5070 Laptop GPU", 0, 0},
+        {Q36_GPU_PRO4000, 12, 0, "NVIDIA GeForce RTX 5060 Ti", NULL, 0, 0},
+        {Q36_GPU_PRO4000, 12, 0, "NVIDIA GeForce RTX 5060", "NVIDIA GeForce RTX 5060 Laptop GPU", 0, 0},
+        {Q36_GPU_PRO4000, 12, 0, "NVIDIA GeForce RTX 5050", "NVIDIA GeForce RTX 5050 Laptop GPU", 0, 0},
+        {Q36_GPU_PRO4000, 12, 1, "NVIDIA GB10", NULL, 0, 0},
+        {Q36_GPU_HOPPER, 10, 0, "NVIDIA B200", "NVIDIA B100", 0, 0},
+        {Q36_GPU_HOPPER, 10, 0, "NVIDIA GB200", NULL, 0, 0},
+        {Q36_GPU_HOPPER, 10, 3, "NVIDIA B300", NULL, 0, 0},
+
+        /* Hopper (sm_90) */
+        {Q36_GPU_HOPPER, 9, 0, "NVIDIA H100 80GB HBM3", "NVIDIA H100 SXM5 80GB", 0, 0},
+        {Q36_GPU_HOPPER, 9, 0, "NVIDIA H100 PCIe", "NVIDIA H100 NVL", 0, 0},
+        {Q36_GPU_HOPPER, 9, 0, "NVIDIA H200", "NVIDIA H200 NVL", 0, 0},
+        {Q36_GPU_HOPPER, 9, 0, "NVIDIA H20", NULL, 0, 0},
+        {Q36_GPU_HOPPER, 9, 0, "NVIDIA GH200 480GB", "NVIDIA GH200 120GB", 0, 0},
+
+        /* Ada Lovelace (sm_89) */
+        {Q36_GPU_4090, 8, 9, "NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 4090 D", 0, 0},
+        {Q36_GPU_L40S, 8, 9, "NVIDIA L40S", "NVIDIA L40", 0, 0},
+        {Q36_GPU_L40S, 8, 9, "NVIDIA RTX 6000 Ada Generation", "NVIDIA RTX 5880 Ada Generation", 0, 0},
+        {Q36_GPU_L40S, 8, 9, "NVIDIA RTX 5000 Ada Generation", NULL, 0, 0},
+        {Q36_GPU_L4, 8, 9, "NVIDIA L4", "L4", 0, 0},
+        {Q36_GPU_L4, 8, 9, "NVIDIA L20", "NVIDIA L2", 0, 0},
+        {Q36_GPU_L4, 8, 9, "NVIDIA RTX 4500 Ada Generation", "NVIDIA RTX 4000 Ada Generation", 0, 0},
+        {Q36_GPU_L4, 8, 9, "NVIDIA RTX 4000 SFF Ada Generation", "NVIDIA RTX 3500 Ada Generation Laptop GPU", 0, 0},
+        {Q36_GPU_L4, 8, 9, "NVIDIA RTX 3000 Ada Generation Laptop GPU", "NVIDIA RTX 2000 Ada Generation", 0, 0},
+        {Q36_GPU_L4, 8, 9, "NVIDIA GeForce RTX 4090 Laptop GPU", NULL, 0, 0},
+        {Q36_GPU_L4, 8, 9, "NVIDIA GeForce RTX 4080 SUPER", "NVIDIA GeForce RTX 4080", 0, 0},
+        {Q36_GPU_L4, 8, 9, "NVIDIA GeForce RTX 4080 Laptop GPU", NULL, 0, 0},
+        {Q36_GPU_L4, 8, 9, "NVIDIA GeForce RTX 4070 Ti SUPER", "NVIDIA GeForce RTX 4070 Ti", 0, 0},
+        {Q36_GPU_L4, 8, 9, "NVIDIA GeForce RTX 4070 SUPER", "NVIDIA GeForce RTX 4070", 0, 0},
+        {Q36_GPU_L4, 8, 9, "NVIDIA GeForce RTX 4070 Laptop GPU", NULL, 0, 0},
+        {Q36_GPU_L4, 8, 9, "NVIDIA GeForce RTX 4060 Ti", "NVIDIA GeForce RTX 4060", 0, 0},
+        {Q36_GPU_L4, 8, 9, "NVIDIA GeForce RTX 4060 Laptop GPU", "NVIDIA GeForce RTX 4050 Laptop GPU", 0, 0},
+
+        /* Ampere (sm_80 / sm_86 / sm_87) */
+        {Q36_GPU_A100, 8, 0, "NVIDIA A100-SXM4-40GB", "NVIDIA A100-PCIE-40GB", UINT64_C(38) << 30, UINT64_C(42) << 30},
+        {Q36_GPU_A100, 8, 0, "NVIDIA A100-SXM4-80GB", "NVIDIA A100-PCIE-80GB", UINT64_C(76) << 30, UINT64_C(84) << 30},
+        {Q36_GPU_A100, 8, 0, "NVIDIA A100 80GB PCIe", NULL, 0, 0},
+        {Q36_GPU_A100, 8, 0, "NVIDIA A800-SXM4-80GB", "NVIDIA A800 80GB PCIe", 0, 0},
+        {Q36_GPU_A100, 8, 0, "NVIDIA A30", NULL, 0, 0},
+        {Q36_GPU_3090, 8, 6, "NVIDIA GeForce RTX 3090", NULL, 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA GeForce RTX 3090 Ti", NULL, 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA GeForce RTX 3080 Ti", "NVIDIA GeForce RTX 3080 Ti Laptop GPU", 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 3080 Laptop GPU", 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA GeForce RTX 3070 Ti", "NVIDIA GeForce RTX 3070 Ti Laptop GPU", 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA GeForce RTX 3070", "NVIDIA GeForce RTX 3070 Laptop GPU", 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA GeForce RTX 3060 Ti", "NVIDIA GeForce RTX 3060", 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA GeForce RTX 3060 Laptop GPU", "NVIDIA GeForce RTX 3050 Ti Laptop GPU", 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA GeForce RTX 3050", "NVIDIA GeForce RTX 3050 6GB", 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA GeForce RTX 3050 Laptop GPU", NULL, 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA A40", "NVIDIA A10", 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA A10G", "NVIDIA A16", 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA A2", NULL, 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA RTX A6000", "NVIDIA RTX A5500", 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA RTX A5000", "NVIDIA RTX A4500", 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA RTX A4000", "NVIDIA RTX A3000 Laptop GPU", 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA RTX A2000", "NVIDIA RTX A2000 12GB", 0, 0},
+        {Q36_GPU_AMPERE, 8, 6, "NVIDIA RTX A1000", "NVIDIA RTX A500 Laptop GPU", 0, 0},
+        {Q36_GPU_AMPERE, 8, 7, "Orin", NULL, 0, 0},
+
+        /* Turing with Tensor Cores (sm_75) */
+        {Q36_GPU_TURING, 7, 5, "NVIDIA TITAN RTX", "TITAN RTX", 0, 0},
+        {Q36_GPU_TURING, 7, 5, "NVIDIA GeForce RTX 2080 Ti", "GeForce RTX 2080 Ti", 0, 0},
+        {Q36_GPU_TURING, 7, 5, "NVIDIA GeForce RTX 2080 SUPER", "GeForce RTX 2080 SUPER", 0, 0},
+        {Q36_GPU_TURING, 7, 5, "NVIDIA GeForce RTX 2080", "GeForce RTX 2080", 0, 0},
+        {Q36_GPU_TURING, 7, 5, "NVIDIA GeForce RTX 2080 with Max-Q Design", "GeForce RTX 2080 with Max-Q Design", 0, 0},
+        {Q36_GPU_TURING, 7, 5, "NVIDIA GeForce RTX 2070 SUPER", "GeForce RTX 2070 SUPER", 0, 0},
+        {Q36_GPU_TURING, 7, 5, "NVIDIA GeForce RTX 2070", "GeForce RTX 2070", 0, 0},
+        {Q36_GPU_TURING, 7, 5, "NVIDIA GeForce RTX 2070 with Max-Q Design", "GeForce RTX 2070 with Max-Q Design", 0, 0},
+        {Q36_GPU_TURING, 7, 5, "NVIDIA GeForce RTX 2060 SUPER", "GeForce RTX 2060 SUPER", 0, 0},
+        {Q36_GPU_TURING, 7, 5, "NVIDIA GeForce RTX 2060", "GeForce RTX 2060", 0, 0},
+        {Q36_GPU_TURING, 7, 5, "NVIDIA GeForce RTX 2060 with Max-Q Design", "GeForce RTX 2060 with Max-Q Design", 0, 0},
+        {Q36_GPU_TURING, 7, 5, "Tesla T4", "NVIDIA T4", 0, 0},
+        {Q36_GPU_TURING, 7, 5, "Quadro RTX 8000", "Quadro RTX 6000", 0, 0},
+        {Q36_GPU_TURING, 7, 5, "Quadro RTX 5000", "Quadro RTX 4000", 0, 0},
+        {Q36_GPU_TURING, 7, 5, "Quadro RTX 3000", NULL, 0, 0},
+
+        /* Turing without Tensor Cores (sm_75: GTX 16xx / T-series) */
+        {Q36_GPU_TURING_GTX, 7, 5, "NVIDIA GeForce GTX 1660 Ti", "GeForce GTX 1660 Ti", 0, 0},
+        {Q36_GPU_TURING_GTX, 7, 5, "NVIDIA GeForce GTX 1660 Ti with Max-Q Design", "GeForce GTX 1660 Ti with Max-Q Design", 0, 0},
+        {Q36_GPU_TURING_GTX, 7, 5, "NVIDIA GeForce GTX 1660 SUPER", "GeForce GTX 1660 SUPER", 0, 0},
+        {Q36_GPU_TURING_GTX, 7, 5, "NVIDIA GeForce GTX 1660", "GeForce GTX 1660", 0, 0},
+        {Q36_GPU_TURING_GTX, 7, 5, "NVIDIA GeForce GTX 1650 SUPER", "GeForce GTX 1650 SUPER", 0, 0},
+        {Q36_GPU_TURING_GTX, 7, 5, "NVIDIA GeForce GTX 1650 Ti", "GeForce GTX 1650 Ti", 0, 0},
+        {Q36_GPU_TURING_GTX, 7, 5, "NVIDIA GeForce GTX 1650", "GeForce GTX 1650", 0, 0},
+        {Q36_GPU_TURING_GTX, 7, 5, "NVIDIA GeForce GTX 1650 with Max-Q Design", "GeForce GTX 1650 with Max-Q Design", 0, 0},
+        {Q36_GPU_TURING_GTX, 7, 5, "Quadro T2000", "Quadro T1000", 0, 0},
+        {Q36_GPU_TURING_GTX, 7, 5, "NVIDIA T1000", "NVIDIA T1000 8GB", 0, 0},
+        {Q36_GPU_TURING_GTX, 7, 5, "NVIDIA T600", "NVIDIA T400", 0, 0},
+        {Q36_GPU_TURING_GTX, 7, 5, "NVIDIA T400 4GB", NULL, 0, 0},
+
+        /* Volta (sm_70 / sm_72) */
+        {Q36_GPU_VOLTA, 7, 0, "NVIDIA TITAN V", "TITAN V", 0, 0},
+        {Q36_GPU_VOLTA, 7, 0, "Tesla V100-SXM2-16GB", "Tesla V100-SXM2-32GB", 0, 0},
+        {Q36_GPU_VOLTA, 7, 0, "Tesla V100-PCIE-16GB", "Tesla V100-PCIE-32GB", 0, 0},
+        {Q36_GPU_VOLTA, 7, 0, "Tesla V100S-PCIE-32GB", "Quadro GV100", 0, 0},
+        {Q36_GPU_VOLTA, 7, 2, "Xavier", NULL, 0, 0},
+
+        /* Pascal / NVIDIA 1000 series (sm_60 / sm_61) */
+        {Q36_GPU_PASCAL, 6, 0, "Tesla P100-SXM2-16GB", "Tesla P100-PCIE-16GB", 0, 0},
+        {Q36_GPU_PASCAL, 6, 0, "Tesla P100-PCIE-12GB", "Quadro GP100", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA TITAN Xp", "TITAN Xp", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA TITAN X (Pascal)", "TITAN X (Pascal)", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA GeForce GTX 1080 Ti", "GeForce GTX 1080 Ti", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA GeForce GTX 1080", "GeForce GTX 1080", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA GeForce GTX 1080 with Max-Q Design", "GeForce GTX 1080 with Max-Q Design", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA GeForce GTX 1070 Ti", "GeForce GTX 1070 Ti", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA GeForce GTX 1070", "GeForce GTX 1070", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA GeForce GTX 1070 with Max-Q Design", "GeForce GTX 1070 with Max-Q Design", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA GeForce GTX 1060 6GB", "GeForce GTX 1060 6GB", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA GeForce GTX 1060 3GB", "GeForce GTX 1060 3GB", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA GeForce GTX 1060", "GeForce GTX 1060", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA GeForce GTX 1060 with Max-Q Design", "GeForce GTX 1060 with Max-Q Design", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA GeForce GTX 1050 Ti", "GeForce GTX 1050 Ti", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA GeForce GTX 1050 Ti with Max-Q Design", "GeForce GTX 1050 Ti with Max-Q Design", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA GeForce GTX 1050", "GeForce GTX 1050", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA GeForce GTX 1050 with Max-Q Design", "GeForce GTX 1050 with Max-Q Design", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "NVIDIA GeForce GT 1030", "GeForce GT 1030", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "Tesla P40", "Tesla P4", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "Quadro P6000", "Quadro P5000", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "Quadro P4000", "Quadro P2200", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "Quadro P2000", "Quadro P1000", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "Quadro P620", "Quadro P600", 0, 0},
+        {Q36_GPU_PASCAL, 6, 1, "Quadro P400", NULL, 0, 0},
     };
 
     if (!name) return Q36_GPU_NONE;
@@ -222,11 +356,24 @@ static inline unsigned q36_device_features(int profile) {
         return Q36_AVAILABLE_FEATURES;
     case Q36_GPU_A100:
     case Q36_GPU_3090:
+    case Q36_GPU_AMPERE:
         return Q36_AVAILABLE_FEATURES & ~(Q36_EXPERT_ROUTE | Q36_SHARED_SWIGLU |
                                        Q36_FUSED_NORM | Q36_LONG_ATTN);
     case Q36_GPU_PRO4000:
+    case Q36_GPU_HOPPER:
         return Q36_AVAILABLE_FEATURES & ~(Q36_ACTIVATION_CACHE | Q36_DNCONV |
                                        Q36_DNREC | Q36_LONG_ATTN);
+    case Q36_GPU_TURING:
+        return Q36_EXPERT_ROUTE | Q36_FLASH_ATTN | Q36_ASYNC_COPIES |
+               Q36_SHORT_MATMUL | Q36_TILED_MATMUL | Q36_FUSED_NORM |
+               Q36_DNCONV | Q36_DNREC;
+    case Q36_GPU_VOLTA:
+        return Q36_EXPERT_ROUTE | Q36_ASYNC_COPIES | Q36_SHORT_MATMUL |
+               Q36_TILED_MATMUL | Q36_FUSED_NORM | Q36_DNCONV | Q36_DNREC;
+    case Q36_GPU_TURING_GTX:
+    case Q36_GPU_PASCAL:
+        return Q36_EXPERT_ROUTE | Q36_ASYNC_COPIES | Q36_SHORT_MATMUL |
+               Q36_FUSED_NORM | Q36_DNCONV | Q36_DNREC;
     case Q36_GPU_4090:
     case Q36_GPU_5090:
     case Q36_GPU_PRO6000:

@@ -89,6 +89,7 @@ struct CcCtx {
     /* host_up: the copies' marks, a ring of CC_UP_MARKS events on the copy stream */
     cudaEvent_t up_ev[CC_UP_MARKS]; unsigned up_seq, up_made; cudaEvent_t up_after;
     float *adec; size_t adec_bytes;   /* cc_attn_dec_k's blocks */
+    float *dn_scr; size_t dn_scr_bytes;   /* cc_dnrec_split_k persistent qk/bd scratch */
     /* the scratch a resize retired: freed once a later frame has been waited for (a stream
      * sync here could wait on a cc_wait_host kernel whose host side comes after this frame) */
     float *adec_old[4]; int adec_n_old;
@@ -2905,6 +2906,15 @@ __global__ static void cc_ew_k(float *__restrict__ y, const float *__restrict__ 
     } else if (p.op == 13) {   /* Inkling-2-Mini's loop gate, ink2_loop_gate's last line: y may be c */
         float h = c[p.c_off + i];
         y[p.y_off + i] = (1.f - tanhf(a[p.a_off + i])) * h + tanhf(b[p.b_off + i]) * e[p.e_off + i];
+    } else if (p.op == 14) {   /* fused CC_EW_COMBINE + CC_EW_HC_APPLY */
+        int W = p.C * p.D;
+        int r = (int)(i / W), rem = (int)(i - (long long)r * W), k = rem / p.D, d = rem - k * p.D;
+        float t = (p.flags & 1) ? b[p.b_off + r * p.D + d] : 0.f;
+        if (p.flags & 2) {
+            float g = (p.flags & 4) ? cc_sig(e[p.e_off + r * p.e_row]) : 1.f;
+            t = t + g * c[p.c_off + r * p.D + d];
+        }
+        y[p.y_off + i] += a[p.a_off + r * p.C + k] * t;
     }
 }
 
@@ -3467,11 +3477,13 @@ static void cc_shutdown(void) {
             if (c->up_made) { for (int i = 0; i < CC_UP_MARKS; i++) cudaEventDestroy(c->up_ev[i]); cudaEventDestroy(c->up_after); }
             c->up_made = 0; c->up_seq = 0;
             if (c->adec) cudaFree(c->adec);
+            if (c->dn_scr) cudaFree(c->dn_scr);
             cc_adec_reap(c);
         }
         if (c->device_profile) (void)coli_cuda_enable_qwen36(c->device, 0);
         c->pend_norm = 0; c->device_profile = c->qx_warmed = 0;
         c->adec = nullptr; c->adec_bytes = 0;
+        c->dn_scr = nullptr; c->dn_scr_bytes = 0;
         (void)cudaGetLastError();
         c->ev_down = c->ev_down_done = nullptr;
         c->down_seq = c->down_joined = 0;
@@ -4564,9 +4576,32 @@ static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *pr
     if (rows_on && split_on && p->S >= CC_DNREC_ROWS && (KD == 64 || KD == 128) && p->VD % 4 == 0 &&
         p->cv_row % 4 == 0 && p->cv_off % 4 == 0 && p->Ktot % 4 == 0) {
         const int P = cfg / 10, C = cfg % 10, cb = 128 / (P ? P : 1) * C;   /* a block's columns */
-        float *qk = NULL;
         const size_t nq = (size_t)p->S * 2 * p->KH * KD, nbd = (size_t)p->S * p->VH * 2;
-        if (cudaMallocAsync((void **)&qk, (nq + nbd) * sizeof(float), c->stream) != cudaSuccess) { (void)cudaGetLastError(); goto rows; }
+        const size_t need = (nq + nbd) * sizeof(float);
+        float *qk = nullptr;
+        int qk_tmp = 0;
+        if (need <= c->dn_scr_bytes && c->dn_scr) {
+            qk = c->dn_scr;
+        } else {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            bool capturing = cudaStreamIsCapturing(c->stream, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone;
+            if (capturing) (void)cudaGetLastError();
+            if (!capturing && (!c->dn_scr || c->adec_n_old < 4)) {
+                float *np = nullptr;
+                if (cudaMalloc((void **)&np, need) == cudaSuccess) {
+                    if (c->dn_scr) c->adec_old[c->adec_n_old++] = c->dn_scr;
+                    c->dn_scr = np;
+                    c->dn_scr_bytes = need;
+                    qk = np;
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+            if (!qk) {
+                if (cudaMallocAsync((void **)&qk, need, c->stream) != cudaSuccess) { (void)cudaGetLastError(); goto rows; }
+                qk_tmp = 1;
+            }
+        }
         {
             const int nvb = (p->S * 2 * p->KH + 3) / 4, nbb = (p->S * p->VH + 127) / 128;
             /* The tiled recurrence prepares the same q/k and beta/decay arrays in a different grid.
@@ -4582,7 +4617,7 @@ static int cc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *pr
             case 42: CC_DS(4, 2); break;   default: CC_DS(8, 4); break;
             }
             #undef CC_DS
-            (void)cudaFreeAsync(qk, c->stream);
+            if (qk_tmp) (void)cudaFreeAsync(qk, c->stream);
         }
         if (!launched(c, "dnrec split")) return 0;
         if (prepare_recurrence) cc_dnrec_norm_k<1><<<grid1((size_t)p->S * p->VH, 8), 256, 0, c->stream>>>(zz, pr, yy, *p);
@@ -4636,6 +4671,12 @@ static int cc_ew(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *
     case CC_EW_RESGATE: if (!a || !b || !cb || !e || p->D < 1) return 0; break;
     case CC_EW_HEADGATE: if (!a || !b || p->D < 1) return 0; break;   /* LFM3's gate a head (cc_lfm3) */
     case CC_EW_LOOPGATE: if (!a || !b || !cb || !e) return 0; break;  /* Inkling-2-Mini's loop gate */
+    case CC_EW_COMBINE_HC_APPLY:
+        if (!a || p->D < 1 || p->C < 1) return 0;
+        if ((p->flags & 1) && !b) return 0;
+        if ((p->flags & 2) && !cb) return 0;
+        if ((p->flags & 4) && !e) return 0;
+        break;
     default: return 0;
     }
     coli_launch(cc_ew_k, grid1((size_t)p->n, 256), 256, 0, c->stream, fpw(y), fp(a), fp(b), fp(cb), fp(e), *p);

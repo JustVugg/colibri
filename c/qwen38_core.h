@@ -337,6 +337,7 @@ typedef struct {
 #ifdef COLI_CUDA
     void *cchain;                  /* the CUDA dense chain's device state (qwen38_cuda_chain.h), NULL until it runs */
 #endif
+    struct Q38GroupedScratch *grp_scr;   /* reusable scratch for q38_moe_decode_grouped */
 } Model;
 
 /* Layer rows of storage: the c.layers decoder layers, plus the MTP head's at
@@ -4954,6 +4955,78 @@ static void q38_rows(float *y,int ys,const Q38Weight *w,int I,int r0,int r1,
  * made on its device and the slots it computes there (cuda_chain's hybrid layer): out gets
  * the rest, routed_only, with no router, no history and no tier group here. NULL: the
  * routes from logits_in or the router. */
+typedef struct Q38GroupedScratch {
+    int S_cap, np_cap, E_cap, H_cap, I_cap, SI_cap;
+    float *logits, *gates, *sg, *su, *sh, *shared, *sgate;
+    float *eg, *eu, *ehf, *eo, *dxt, *dxg, *ehdx;
+    int8_t *xqt, *xg, *ehq;
+    int *idx, *pos, *uniq, *cnt, *start, *who, *pos_row;
+    const float **xr, **hr;
+    Slot **slot;
+    uint8_t *ondev;
+} Q38GroupedScratch;
+
+static void q38_grouped_scratch_free(Q38GroupedScratch *gs) {
+    if (!gs) return;
+    free(gs->logits); free(gs->gates); free(gs->sg); free(gs->su); free(gs->sh); free(gs->shared); free(gs->sgate);
+    free(gs->eg); free(gs->eu); free(gs->ehf); free(gs->eo); free(gs->dxt); free(gs->dxg); free(gs->ehdx);
+    free(gs->xqt); free(gs->xg); free(gs->ehq);
+    free(gs->idx); free(gs->pos); free(gs->uniq); free(gs->cnt); free(gs->start); free(gs->who); free(gs->pos_row);
+    free((void *)gs->xr); free((void *)gs->hr); free(gs->slot); free(gs->ondev);
+    free(gs);
+}
+
+static Q38GroupedScratch *q38_grouped_scratch_get(Model *m, int S, int np, int E, int H, int I, int SI) {
+    Q38GroupedScratch *gs = m->grp_scr;
+    if (!gs) {
+        gs = (Q38GroupedScratch *)calloc(1, sizeof(*gs));
+        if (!gs) { fprintf(stderr, "OOM grouped MoE\n"); exit(1); }
+        m->grp_scr = gs;
+    }
+    if (S > gs->S_cap || E > gs->E_cap || H > gs->H_cap || SI > gs->SI_cap || np > gs->np_cap || I > gs->I_cap) {
+        int nS = S > gs->S_cap ? S : gs->S_cap;
+        int nnp = np > gs->np_cap ? np : gs->np_cap;
+        int nE = E > gs->E_cap ? E : gs->E_cap;
+        int nH = H > gs->H_cap ? H : gs->H_cap;
+        int nI = I > gs->I_cap ? I : gs->I_cap;
+        int nSI = SI > gs->SI_cap ? SI : gs->SI_cap;
+        #define Q38_GS_REALLOC(ptr, bytes) do { void *p_ = realloc((ptr), (size_t)(bytes) > 0 ? (size_t)(bytes) : 1); if (!p_) { fprintf(stderr, "OOM grouped MoE\n"); exit(1); } (ptr) = p_; } while (0)
+        Q38_GS_REALLOC(gs->logits, (int64_t)nS * nE * sizeof(float));
+        Q38_GS_REALLOC(gs->gates, (int64_t)nnp * sizeof(float));
+        Q38_GS_REALLOC(gs->sg, (int64_t)nS * nSI * sizeof(float));
+        Q38_GS_REALLOC(gs->su, (int64_t)nS * nSI * sizeof(float));
+        Q38_GS_REALLOC(gs->sh, (int64_t)nS * nSI * sizeof(float));
+        Q38_GS_REALLOC(gs->shared, (int64_t)nS * nH * sizeof(float));
+        Q38_GS_REALLOC(gs->sgate, (int64_t)nS * sizeof(float));
+        Q38_GS_REALLOC(gs->eg, (int64_t)nnp * nI * sizeof(float));
+        Q38_GS_REALLOC(gs->eu, (int64_t)nnp * nI * sizeof(float));
+        Q38_GS_REALLOC(gs->ehf, (int64_t)nnp * nI * sizeof(float));
+        Q38_GS_REALLOC(gs->eo, (int64_t)nnp * nH * sizeof(float));
+        Q38_GS_REALLOC(gs->dxt, (int64_t)nS * ((nH + 31) / 32) * sizeof(float));
+        Q38_GS_REALLOC(gs->dxg, (int64_t)nnp * ((nH + 31) / 32) * sizeof(float));
+        Q38_GS_REALLOC(gs->ehdx, (int64_t)nnp * ((nI + 31) / 32) * sizeof(float));
+        Q38_GS_REALLOC(gs->xqt, (size_t)nS * nH);
+        Q38_GS_REALLOC(gs->xg, (size_t)nnp * nH);
+        Q38_GS_REALLOC(gs->ehq, (size_t)nnp * nI);
+        Q38_GS_REALLOC(gs->idx, (size_t)nnp * sizeof(int));
+        Q38_GS_REALLOC(gs->pos, (size_t)nnp * sizeof(int));
+        Q38_GS_REALLOC(gs->uniq, (size_t)nnp * sizeof(int));
+        Q38_GS_REALLOC(gs->cnt, (size_t)nnp * sizeof(int));
+        Q38_GS_REALLOC(gs->start, (size_t)nnp * sizeof(int));
+        Q38_GS_REALLOC(gs->who, (size_t)nnp * sizeof(int));
+        Q38_GS_REALLOC(gs->pos_row, (size_t)nnp * sizeof(int));
+        Q38_GS_REALLOC(gs->xr, (size_t)nnp * sizeof(float *));
+        Q38_GS_REALLOC(gs->hr, (size_t)nnp * sizeof(float *));
+        Q38_GS_REALLOC(gs->slot, (size_t)nnp * sizeof(Slot *));
+        Q38_GS_REALLOC(gs->ondev, (size_t)nnp);
+        #undef Q38_GS_REALLOC
+        gs->S_cap = nS; gs->np_cap = nnp; gs->E_cap = nE; gs->H_cap = nH; gs->I_cap = nI; gs->SI_cap = nSI;
+    }
+    memset(gs->cnt, 0, (size_t)np * sizeof(int));
+    memset(gs->ondev, 0, (size_t)np);
+    return gs;
+}
+
 static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int S,float *out,
                                   const float *logits_in,int routed_only,int row0,
                                   const int *idx_in,const float *gates_in,const uint8_t *dev_in) {
@@ -4968,21 +5041,15 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
     if((vkt_ready()&&layer<vkt_layers())||(cuda&&S>1&&!idx_in))return 0;
     if(g_q38_act||g_q38_dump||g_q38_cov)return 0;
     const int np=S*K;
-    /* scratch: routes, then per assignment in grouped order its input and outputs */
-    float *logits=falloc((int64_t)S*E),*gates=falloc(np),*sg=falloc((int64_t)S*SI),*su=falloc((int64_t)S*SI);
-    float *sh=falloc((int64_t)S*SI),*shared=falloc((int64_t)S*H),*sgate=falloc(S);
-    float *eg=falloc((int64_t)np*I),*eu=falloc((int64_t)np*I),*ehf=falloc((int64_t)np*I),*eo=falloc((int64_t)np*H);
-    float *dxt=falloc((int64_t)S*(H/32)),*dxg=falloc((int64_t)np*(H/32)),*ehdx=falloc((int64_t)np*(I/32));
-    int8_t *xqt=(int8_t*)malloc((size_t)S*H),*xg=(int8_t*)malloc((size_t)np*H),*ehq=(int8_t*)malloc((size_t)np*I);
+    Q38GroupedScratch *gs=q38_grouped_scratch_get(m,S,np,E,H,I,SI);
+    float *logits=gs->logits,*gates=gs->gates,*sg=gs->sg,*su=gs->su,*sh=gs->sh,*shared=gs->shared,*sgate=gs->sgate;
+    float *eg=gs->eg,*eu=gs->eu,*ehf=gs->ehf,*eo=gs->eo,*dxt=gs->dxt,*dxg=gs->dxg,*ehdx=gs->ehdx;
+    int8_t *xqt=gs->xqt,*xg=gs->xg,*ehq=gs->ehq;
     gq_act gin,gh;memset(&gin,0,sizeof gin);memset(&gh,0,sizeof gh);   /* the GGUF kinds' inputs, grouped order */
-    int *idx=(int*)malloc((size_t)np*sizeof(int)),*pos=(int*)malloc((size_t)np*sizeof(int));
-    int *uniq=(int*)malloc((size_t)np*sizeof(int)),*cnt=(int*)calloc((size_t)np,sizeof(int)),*start=(int*)malloc((size_t)np*sizeof(int));
-    int *who=(int*)malloc((size_t)np*sizeof(int));   /* grouped position -> assignment s*K+z */
-    int *pos_row=(int*)malloc((size_t)np*sizeof(int));   /* grouped position -> its activation row */
-    const float **xr=(const float**)malloc((size_t)np*sizeof(float*)),**hr=(const float**)malloc((size_t)np*sizeof(float*));
-    Slot **slot=(Slot**)malloc((size_t)np*sizeof(Slot*));
-    uint8_t *ondev=(uint8_t*)calloc((size_t)np,1);   /* the assignments a device computes */
-    if(!xqt||!xg||!ehq||!idx||!pos||!uniq||!cnt||!start||!who||!pos_row||!xr||!hr||!slot||!ondev){fprintf(stderr,"OOM grouped MoE\n");exit(1);}
+    int *idx=gs->idx,*pos=gs->pos,*uniq=gs->uniq,*cnt=gs->cnt,*start=gs->start,*who=gs->who,*pos_row=gs->pos_row;
+    const float **xr=gs->xr,**hr=gs->hr;
+    Slot **slot=gs->slot;
+    uint8_t *ondev=gs->ondev;
     /* route every row, in the decode loop's order and with its side effects */
     if(idx_in){memcpy(idx,idx_in,(size_t)np*sizeof(int));memcpy(gates,gates_in,(size_t)np*sizeof(float));}
     else if(logits_in)memcpy(logits,logits_in,(size_t)S*E*sizeof(float));
@@ -5149,9 +5216,6 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
         if(!routed_only)for(int d=0;d<H;d++)ys[d]+=sgate[s]*shared[(int64_t)s*H+d];
     }
     rt_trace_end();
-    free(logits);free(gates);free(sg);free(su);free(sh);free(shared);free(sgate);
-    free(eg);free(eu);free(ehf);free(eo);free(dxt);free(dxg);free(ehdx);free(xqt);free(xg);free(ehq);
-    free(idx);free(pos);free(uniq);free(cnt);free(start);free(who);free(pos_row);free(xr);free(hr);free(slot);free(ondev);
     gq_act_free(&gin);gq_act_free(&gh);
     return 1;
 }
@@ -6871,6 +6935,7 @@ static void q38_model_free(Model *m) {
     free(m->draft_codes);free(m->draft_sc);m->draft_codes=NULL;m->draft_sc=NULL;
     free(m->final_gr.norm);q38_weight_free(&m->final_gr.down);q38_weight_free(&m->final_gr.up);q38_weight_free(&m->final_gr.inject);
     free(m->ple_history); free(m->PLE_conv_state); free(m->c.is_attn); st_destroy(&m->S);
+    q38_grouped_scratch_free(m->grp_scr);
     memset(m,0,sizeof(*m));
 }
 
