@@ -8540,10 +8540,10 @@ static void q36_seq_swap(Model *m, Q36Seq *q);   /* below: a chain swaps a conve
  * mirrors at the context's length when it opens and keeps them: no place grows, shrinks or takes
  * another's mirrors while conversations run. Before, a place started at 2048 positions and doubled as
  * its conversation grew, taking the room from the least recently used places' mirrors and then from
- * the expert tier, mid-answer. As many places as half the device's free memory holds when the tier is
- * sized (the tier keeps that room out of its experts); past them a conversation takes the least
- * recently used place, its state through the host, as when the device has no room for one more.
- * es: the mirrors' element size; avail: the device's free memory then. */
+ * the expert tier, mid-answer. As many places as half of `avail` holds, the room past every expert the
+ * card can take (q36c_places_bytes, q36cc_places_reserve: a card short of its experts plans the chain's
+ * own place alone, #3247); past them a conversation takes the least recently used place, its state
+ * through the host, as when the device has no room for one more. es: the mirrors' element size. */
 static int g_q36_places_plan = -1;
 /* KV_SLOTS: the slots whose requests run now (serve_mux keeps it). A place a running conversation holds is never
  * handed to another conversation (q36c_conv_get, q36cc_conv_get), and a request that finds no place waits for one
@@ -12537,6 +12537,7 @@ static void vk_tier_start(Model *m, const char *snap, int cap, int expert_is_int
         gu = (VktFmt){gs ? VKT_SRC_I8_GS : VKT_SRC_I8_ROW, gs}; dn = gu;
     }
     int64_t ng = (int64_t)c->inter * q36_eh(c);
+    const size_t chain_own = g_vk_chain ? q36c_late_bytes(m, coli_kv_plan() || qwen36_max_ctx() < Q36C_KV_START ? qwen36_max_ctx() : Q36C_KV_START) : 0;
     size_t slot = g_vk_slot_bytes = g_gguf ? (size_t)m->gqe_max
                 : (size_t)(xf_mode(m) ? (2 * ng + ng) / 2 : 3 * ng) +
                   (size_t)(2 * scale_count_gu(c) + scale_count_d(c)) * sizeof(float);
@@ -12548,8 +12549,7 @@ static void vk_tier_start(Model *m, const char *snap, int cap, int expert_is_int
                     .ram_floor = slot * (size_t)c->topk * (size_t)c->n_layers, .ram_given = vk_ram_given,
                     .ram_later = q36_kv_later(m) + q36_ps_plan(m),
                     .dense_bytes = vk_dense_bytes(m), .stage = g_vk_chain,
-                    .chain_bytes = g_vk_chain ? q36c_late_bytes(m, coli_kv_plan() || qwen36_max_ctx() < Q36C_KV_START ? qwen36_max_ctx() : Q36C_KV_START)
-                                                + q36c_places_bytes(m) : 0,
+                    .chain_bytes = g_vk_chain ? chain_own + q36c_places_bytes(m, chain_own + vk_dense_bytes(m) + slot * (size_t)c->n_experts * (size_t)c->n_layers) : 0,
                     .in_ram = vk_in_ram, .ram_ctx = m,
                     .load = vk_load, .release = vk_release, .load_ctx = m,
                     .layer_gate_up = lgu, .layer_down = ldn};
