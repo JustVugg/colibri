@@ -5687,6 +5687,216 @@ static int f32_gemm_launch(DeviceContext *ctx, float *y, const float *x, const f
     else coli_launch(f32_gemm_k<16>, dim3(gx, (unsigned)((S + 15) / 16)), 256, 0, st, y, x, w, S, I, O);
     return cuda_ok(cudaGetLastError(), "chain f32 gemm launch");
 }
+
+/* ---- a vision tower on the device (see backend_cuda.h) -------------------- */
+/* The Qwen towers' matrices went through coli_cuda_matmul, a block per (output, row) pair reading
+ * the whole weight row, and every activation crossed the bus both ways each matrix: Qwen4-35B-A3B's
+ * tower took 12.4 s for a 1280 x 960 picture (4800 patches) on an RTX PRO 4000, 11.1 of them in
+ * the matrices (350 GFLOP/s). Here the matrices are f32_gemm_launch's tiles and a call's blocks run
+ * on the card one after the other, x crossing once each way. */
+
+/* a row's LayerNorm, a block of 256 threads a row: mean and variance in double, then
+ * (x - mean) * rsqrt(var + eps) * w + b, as qwen38_vision.h's q38v_layernorm */
+__global__ static void __launch_bounds__(256) vis_ln_k(float *__restrict__ y, const float *__restrict__ x,
+                                                        const float *__restrict__ w, const float *__restrict__ b,
+                                                        int width, float eps) {
+    __shared__ double red[256];
+    const float *xr = x + (size_t)blockIdx.x * width;
+    float *yr = y + (size_t)blockIdx.x * width;
+    double s = 0.0;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) s += xr[i];
+    red[threadIdx.x] = s;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) { if (threadIdx.x < o) red[threadIdx.x] += red[threadIdx.x + o]; __syncthreads(); }
+    const double mean = red[0] / width;
+    __syncthreads();
+    double v = 0.0;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) { const double d = xr[i] - mean; v += d * d; }
+    red[threadIdx.x] = v;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) { if (threadIdx.x < o) red[threadIdx.x] += red[threadIdx.x + o]; __syncthreads(); }
+    const float inv = (float)(1.0 / sqrt(red[0] / width + (double)eps));
+    for (int i = threadIdx.x; i < width; i += blockDim.x) yr[i] = (float)(xr[i] - mean) * inv * w[i] + b[i];
+}
+
+/* rotate_half on q and k of every row, head by head, by the 2D RoPE's tables ct / st [n][D];
+ * qkv is [n][3][heads][D] */
+__global__ static void vis_rope_k(float *__restrict__ qkv, const float *__restrict__ ct, const float *__restrict__ st,
+                                  int n, int heads, int D) {
+    const int half = D / 2;
+    const size_t total = (size_t)n * 2 * heads * half;
+    for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < total; t += (size_t)gridDim.x * blockDim.x) {
+        const int d = (int)(t % half);
+        size_t r = t / half;
+        const int h = (int)(r % heads); r /= heads;
+        const int part = (int)(r % 2);
+        const size_t i = r / 2;
+        float *p = qkv + (i * 3 + part) * (size_t)heads * D + (size_t)h * D;
+        const float *c = ct + i * D, *s = st + i * D;
+        const float a = p[d], bb = p[d + half];
+        p[d] = a * c[d] - bb * s[d];
+        p[d + half] = bb * c[d + half] + a * s[d + half];
+    }
+}
+
+/* y [rows][O] + b: kept (mode 0), through GELU-tanh (1, the blocks' MLP), or added to r (2, the residual) */
+__global__ static void vis_bias_k(float *__restrict__ y, const float *__restrict__ b, float *__restrict__ r,
+                                  long long total, int O, int mode) {
+    for (long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x; t < total; t += (long long)gridDim.x * blockDim.x) {
+        const float v = y[t] + b[t % O];
+        if (mode == 2) r[t] += v;
+        else if (mode == 1) y[t] = 0.5f * v * (1.f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+        else y[t] = v;
+    }
+}
+static unsigned vis_grid(long long total) {
+    long long g = (total + 255) / 256;
+    return (unsigned)(g < 65535 ? (g > 0 ? g : 1) : 65535);
+}
+static int vis_bias(float *y, const float *b, float *r, long long rows, int O, int mode, cudaStream_t st) {
+    const long long total = rows * O;
+    coli_launch(vis_bias_k, dim3(vis_grid(total)), 256, 0, st, y, b, r, total, O, mode);
+    return cuda_ok(cudaGetLastError(), "vision bias launch");
+}
+static int vis_attn_launch(const float *qkv, float *out, int n, int heads, int D, float scale, cudaStream_t st) {
+    dim3 grid((unsigned)((n + 127) / 128), (unsigned)heads);
+    switch (D) {
+    case 64: coli_launch(vis_attn_k<64>, grid, 128, 0, st, qkv, out, n, heads, scale); break;
+    case 72: coli_launch(vis_attn_k<72>, grid, 128, 0, st, qkv, out, n, heads, scale); break;
+    case 80: coli_launch(vis_attn_k<80>, grid, 128, 0, st, qkv, out, n, heads, scale); break;
+    case 96: coli_launch(vis_attn_k<96>, grid, 128, 0, st, qkv, out, n, heads, scale); break;
+    case 128: coli_launch(vis_attn_k<128>, grid, 128, 0, st, qkv, out, n, heads, scale); break;
+    default: return 0;
+    }
+    return cuda_ok(cudaGetLastError(), "vision attention launch");
+}
+
+extern "C" int coli_cuda_vision_linear(int device, float *y, const float *x, const float *w, int S, int I, int O) {
+    if (fault_injected()) return 0;
+    if (S < 1 || I < 1 || O < 1 || !y || !x || !w) return 0;
+    DeviceContext *ctx = find_ctx(device);
+    if (!select_ctx(ctx)) return 0;
+    const size_t wb = (size_t)O * I, xb = (size_t)S * I, yb = (size_t)S * O, pad = 64;
+    const size_t wo = 0, xo = (wb + pad - 1) / pad * pad, yo = xo + (xb + pad - 1) / pad * pad;
+    float *dev = nullptr;
+    if (cudaMalloc(&dev, (yo + yb) * sizeof(float)) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    cudaStream_t st = nullptr;
+    int ok = cuda_ok(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "vision stream") &&
+             cuda_ok(cudaMemcpyAsync(dev + wo, w, wb * sizeof(float), cudaMemcpyHostToDevice, st), "vision matrix upload") &&
+             cuda_ok(cudaMemcpyAsync(dev + xo, x, xb * sizeof(float), cudaMemcpyHostToDevice, st), "vision input upload") &&
+             f32_gemm_launch(ctx, dev + yo, dev + xo, dev + wo, S, I, O, st) &&
+             cuda_ok(cudaMemcpyAsync(y, dev + yo, yb * sizeof(float), cudaMemcpyDeviceToHost, st), "vision output download") &&
+             cuda_ok(cudaStreamSynchronize(st), "vision matrix");
+    if (st) (void)cudaStreamDestroy(st);
+    (void)cudaFree(dev);
+    return ok;
+}
+
+/* a block's weights in one device buffer, each array at a 64-float boundary (f32_gemm_launch's
+ * tensor-core path reads 16-byte aligned rows) */
+struct VisBlockLayout { size_t n1w, n1b, n2w, n2b, qkvw, qkvb, projw, projb, fc1w, fc1b, fc2w, fc2b, total; };
+static VisBlockLayout vis_block_layout(int H, int inter) {
+    VisBlockLayout L;
+    size_t at = 0;
+    auto put = [&](size_t n) { const size_t o = at; at += (n + 63) / 64 * 64; return o; };
+    L.n1w = put(H); L.n1b = put(H); L.n2w = put(H); L.n2b = put(H);
+    L.qkvb = put((size_t)3 * H); L.projb = put(H); L.fc1b = put(inter); L.fc2b = put(H);
+    L.qkvw = put((size_t)3 * H * H); L.projw = put((size_t)H * H); L.fc1w = put((size_t)inter * H); L.fc2w = put((size_t)H * inter);
+    L.total = at;
+    return L;
+}
+static int vis_block_upload(float *dst, const VisBlockLayout &L, const ColiCudaVisBlock *b, int H, int inter, cudaStream_t st) {
+    const struct { size_t off; const float *src; size_t n; } parts[] = {
+        {L.n1w, b->norm1_w, (size_t)H}, {L.n1b, b->norm1_b, (size_t)H}, {L.n2w, b->norm2_w, (size_t)H}, {L.n2b, b->norm2_b, (size_t)H},
+        {L.qkvb, b->qkv_b, (size_t)3 * H}, {L.projb, b->proj_b, (size_t)H}, {L.fc1b, b->fc1_b, (size_t)inter}, {L.fc2b, b->fc2_b, (size_t)H},
+        {L.qkvw, b->qkv_w, (size_t)3 * H * H}, {L.projw, b->proj_w, (size_t)H * H},
+        {L.fc1w, b->fc1_w, (size_t)inter * H}, {L.fc2w, b->fc2_w, (size_t)H * inter},
+    };
+    for (const auto &p : parts) {
+        if (!p.src) return 0;
+        if (!cuda_ok(cudaMemcpyAsync(dst + p.off, p.src, p.n * sizeof(float), cudaMemcpyHostToDevice, st), "vision block upload")) return 0;
+    }
+    return 1;
+}
+
+extern "C" int coli_cuda_vision_blocks(int device, float *x, int n, int heads, int D, int inter, float eps,
+                                       const float *cos_t, const float *sin_t, const ColiCudaVisBlock *blocks, int count) {
+    if (fault_injected()) return 0;
+    if (n < 1 || heads < 1 || inter < 1 || count < 1 || !x || !cos_t || !sin_t || !blocks) return 0;
+    if (D != 64 && D != 72 && D != 80 && D != 96 && D != 128) return 0;   /* vis_attn_k's widths: the CPU's */
+    DeviceContext *ctx = find_ctx(device);
+    if (!select_ctx(ctx)) return 0;
+    const int H = heads * D;
+    /* the MLP a slice of rows at a time: its hidden rows (inter wide) are the largest buffer */
+    const int MR = n < 8192 ? n : 8192;
+    const VisBlockLayout L = vis_block_layout(H, inter);
+    const size_t nH = (size_t)n * H, pad = 64;
+    auto up = [&](size_t v) { return (v + pad - 1) / pad * pad; };
+    const size_t ox = 0, ot = ox + up(nH), oq = ot + up(nH), oa = oq + up(3 * nH), om = oa + up(nH),
+                 oc = om + up((size_t)MR * inter), os = oc + up((size_t)n * D), ow0 = os + up((size_t)n * D),
+                 ow1 = ow0 + L.total, total = ow1 + L.total;
+    float *dev = nullptr;
+    if (cudaMalloc(&dev, total * sizeof(float)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        std::fprintf(stderr, "[CUDA] vision blocks: %.0f MB refused on device %d; the matrices one at a time\n",
+                     total * 4.0 / 1048576.0, device);
+        return 0;
+    }
+    float *dx = dev + ox, *dt = dev + ot, *dq = dev + oq, *da = dev + oa, *dm = dev + om, *dc = dev + oc, *ds = dev + os;
+    float *dw[2] = {dev + ow0, dev + ow1};
+    cudaStream_t cs = nullptr, us = nullptr;
+    cudaEvent_t ev_up[2] = {nullptr, nullptr}, ev_used[2] = {nullptr, nullptr};
+    int ok = cuda_ok(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "vision stream") &&
+             cuda_ok(cudaStreamCreateWithFlags(&us, cudaStreamNonBlocking), "vision upload stream");
+    for (int k = 0; k < 2 && ok; k++)
+        ok = cuda_ok(cudaEventCreateWithFlags(&ev_up[k], cudaEventDisableTiming), "vision event") &&
+             cuda_ok(cudaEventCreateWithFlags(&ev_used[k], cudaEventDisableTiming), "vision event");
+    ok = ok && cuda_ok(cudaMemcpyAsync(dx, x, nH * sizeof(float), cudaMemcpyHostToDevice, cs), "vision rows upload") &&
+         cuda_ok(cudaMemcpyAsync(dc, cos_t, (size_t)n * D * sizeof(float), cudaMemcpyHostToDevice, cs), "vision rope upload") &&
+         cuda_ok(cudaMemcpyAsync(ds, sin_t, (size_t)n * D * sizeof(float), cudaMemcpyHostToDevice, cs), "vision rope upload") &&
+         vis_block_upload(dw[0], L, &blocks[0], H, inter, us) && cuda_ok(cudaEventRecord(ev_up[0], us), "vision event");
+    const float scale = 1.f / sqrtf((float)D);
+    for (int l = 0; l < count && ok; l++) {
+        const int k = l & 1;
+        if (l + 1 < count) {   /* the next block's weights while this one computes, into the buffer block l - 1 used */
+            if (l >= 1) ok = cuda_ok(cudaStreamWaitEvent(us, ev_used[k ^ 1], 0), "vision wait");
+            ok = ok && vis_block_upload(dw[k ^ 1], L, &blocks[l + 1], H, inter, us) && cuda_ok(cudaEventRecord(ev_up[k ^ 1], us), "vision event");
+        }
+        const float *w = dw[k];
+        ok = ok && cuda_ok(cudaStreamWaitEvent(cs, ev_up[k], 0), "vision wait");
+        if (!ok) break;
+        coli_launch(vis_ln_k, dim3((unsigned)n), 256, 0, cs, dt, (const float *)dx, w + L.n1w, w + L.n1b, H, eps);
+        ok = cuda_ok(cudaGetLastError(), "vision layernorm launch") &&
+             f32_gemm_launch(ctx, dq, dt, w + L.qkvw, n, H, 3 * H, cs) && vis_bias(dq, w + L.qkvb, nullptr, n, 3 * H, 0, cs);
+        if (!ok) break;
+        const long long rt = (long long)n * 2 * heads * (D / 2);
+        coli_launch(vis_rope_k, dim3(vis_grid(rt)), 256, 0, cs, dq, (const float *)dc, (const float *)ds, n, heads, D);
+        ok = cuda_ok(cudaGetLastError(), "vision rope launch") && vis_attn_launch(dq, da, n, heads, D, scale, cs) &&
+             f32_gemm_launch(ctx, dt, da, w + L.projw, n, H, H, cs) && vis_bias(dt, w + L.projb, dx, n, H, 2, cs);
+        if (!ok) break;
+        coli_launch(vis_ln_k, dim3((unsigned)n), 256, 0, cs, dt, (const float *)dx, w + L.n2w, w + L.n2b, H, eps);
+        ok = cuda_ok(cudaGetLastError(), "vision layernorm launch");
+        for (int r0 = 0; r0 < n && ok; r0 += MR) {   /* fc2's rows into da (the attention's, read already) */
+            const int m = n - r0 < MR ? n - r0 : MR;
+            ok = f32_gemm_launch(ctx, dm, dt + (size_t)r0 * H, w + L.fc1w, m, H, inter, cs) && vis_bias(dm, w + L.fc1b, nullptr, m, inter, 1, cs) &&
+                 f32_gemm_launch(ctx, da + (size_t)r0 * H, dm, w + L.fc2w, m, inter, H, cs) &&
+                 vis_bias(da + (size_t)r0 * H, w + L.fc2b, dx + (size_t)r0 * H, m, H, 2, cs);
+        }
+        ok = ok && cuda_ok(cudaEventRecord(ev_used[k], cs), "vision event");
+    }
+    /* x comes down only whole: a failure leaves the caller's rows as they were */
+    float *host = ok ? (float *)std::malloc(nH * sizeof(float)) : nullptr;
+    ok = ok && host && cuda_ok(cudaMemcpyAsync(host, dx, nH * sizeof(float), cudaMemcpyDeviceToHost, cs), "vision rows download");
+    if (cs) ok = cuda_ok(cudaStreamSynchronize(cs), "vision blocks") && ok;
+    if (us) ok = cuda_ok(cudaStreamSynchronize(us), "vision uploads") && ok;
+    if (ok) std::memcpy(x, host, nH * sizeof(float));
+    std::free(host);
+    for (int k = 0; k < 2; k++) { if (ev_up[k]) (void)cudaEventDestroy(ev_up[k]); if (ev_used[k]) (void)cudaEventDestroy(ev_used[k]); }
+    if (cs) (void)cudaStreamDestroy(cs);
+    if (us) (void)cudaStreamDestroy(us);
+    (void)cudaFree(dev);
+    return ok;
+}
 /* y[S, O] = silu(x Wg^T) * (x Wu^T) for two GGUF block tensors of one type and shape, in one
  * hcm_dense_k pass (a prompt chunk's rows of a SwiGLU MLP: the gate's and the up's outputs never
  * leave the multiprocessor); a decode step's rows (BD_GEMV_MAX_S at most) in one GEMV pass

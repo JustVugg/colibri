@@ -20,6 +20,7 @@
 #ifndef QWEN36_TIER_H
 #define QWEN36_TIER_H
 #include <stdint.h>
+#define QT_VIS_MATS 12   /* qt_vision_blocks: a tower block's arrays */
 
 /* The tier's running counters (qt_counters): hits = routed experts computed on the card, miss =
  * routed experts the CPU computed instead. A request's share is the difference of two reads. */
@@ -209,6 +210,11 @@ int  qt_ready(void);
 int  qt_vision_matmul(float *y, const float *x, const float *w, int rows, int in, int out);
 /* the tower's attention on the same card (coli_cuda_vision_attention): 1 when the card did it */
 int  qt_vision_attention(float *out, const float *qkv, int n, int heads, int D, float scale);
+/* x [n][heads * D] through `count` of the tower's blocks on the same card (coli_cuda_vision_blocks);
+ * mats: QT_VIS_MATS host arrays a block, norm1 w b, norm2 w b, qkv w b, proj w b, fc1 w b, fc2 w b.
+ * 1 when the card did them all (x their output), 0 and x untouched otherwise */
+int  qt_vision_blocks(float *x, int n, int heads, int D, int inter, float eps, const float *cos_t, const float *sin_t,
+                      const float *const *mats, int count);
 int  qt_streaming(void);   /* copy mode: no pointer into the engine's slots is kept */
 int  qt_experts_on(void);  /* some device has room for experts (not trunk-only) */
 int  qt_is_resident(int layer, int eid);
@@ -406,6 +412,7 @@ static inline void *qt_lmhead_tensor(int*b){(void)b;return NULL;}
 static inline int  qt_ready(void){return 0;}
 static inline int  qt_vision_matmul(float *y,const float *x,const float *w,int r,int i,int o){(void)y;(void)x;(void)w;(void)r;(void)i;(void)o;return 0;}
 static inline int  qt_vision_attention(float *o,const float *q,int n,int h,int d,float s){(void)o;(void)q;(void)n;(void)h;(void)d;(void)s;return 0;}
+static inline int  qt_vision_blocks(float *x,int n,int h,int d,int i,float e,const float *c,const float *s,const float *const *m,int k){(void)x;(void)n;(void)h;(void)d;(void)i;(void)e;(void)c;(void)s;(void)m;(void)k;return 0;}
 static inline unsigned qt_chain_epoch(void){return 0;}
 struct ColiCudaTensor;
 static inline int  qt_chain_resident(int a,int b,int c,struct ColiCudaTensor**g,struct ColiCudaTensor**u,struct ColiCudaTensor**d){(void)a;(void)b;(void)c;(void)g;(void)u;(void)d;return 0;}

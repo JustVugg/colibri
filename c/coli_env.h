@@ -283,7 +283,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_V41_SEG", CE_INT, CE_DSV41, 0, NULL},
     {"COLI_CUDA_V4_CHAIN", CE_BOOL, CE_DSV4, 0, NULL},
     {"COLI_CUDA_V4_ROWS", CE_INT, CE_DSV4, 0, NULL},
-    {"COLI_CUDA_VISION", CE_STR, CE_QWEN, 0, NULL},   /* 0: the Qwen tower's matrices on the CPU, not the CUDA card */
+    {"COLI_CUDA_VISION", CE_STR, CE_QWEN, 0, NULL},   /* 0: the Qwen tower on the CPU (its blocks and matrices), not the CUDA card */
     {"COLI_CUDA_W4_PACKED", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_XB_BATCH", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_DENSE_BITS", CE_INT, CE_QWEN, CE_LAUNCHER, NULL},

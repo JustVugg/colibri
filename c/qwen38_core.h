@@ -1994,6 +1994,15 @@ static int q38_vis_device(float *out,const float *in,const Q38Linear *l,int rows
 static int q38_vis_device_attention(float *att,const float *qkv,int n,int heads,int D,float scale){
     return qt_vision_attention(att,qkv,n,heads,D,scale);
 }
+/* the blocks whole on the card (qt_vision_blocks): x crosses once each way, not every matrix */
+static int q38_vis_device_blocks(float *x,const Q38Vision *v,int l0,int l1,int n,const float *cos_t,const float *sin_t){
+    const int count=l1-l0;
+    const float **mats=count>0?(const float**)malloc((size_t)count*Q38V_BLOCK_MATS*sizeof *mats):NULL;
+    int ok=mats&&q38v_block_mats(v,l0,l1,mats)&&
+           qt_vision_blocks(x,n,v->heads,v->head_dim,v->inter,v->eps,cos_t,sin_t,mats,count);
+    free(mats);
+    return ok;
+}
 #endif
 static int q38_vision_attach(Model *m,const float *patches,int grid_h,int grid_w,
                              const int *ids,int n) {
@@ -2030,6 +2039,7 @@ static int q38_vision_attach(Model *m,const float *patches,int grid_h,int grid_w
         const char *e=getenv("COLI_CUDA_VISION");
         q38v_device_linear=qt_ready()&&!(e&&*e=='0')?q38_vis_device:NULL;
         q38v_device_attention=q38v_device_linear?q38_vis_device_attention:NULL;
+        q38v_device_blocks=q38v_device_linear?q38_vis_device_blocks:NULL;
         if(q38v_device_linear) where="the CUDA card";
     }
 #endif

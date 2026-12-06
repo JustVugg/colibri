@@ -182,6 +182,15 @@ int coli_cuda_vision_attention(int device, float *out, const float *qkv, int n, 
     (void)device; (void)out; (void)qkv; (void)n; (void)heads; (void)D; (void)scale;
     return 0;
 }
+int coli_cuda_vision_linear(int device, float *y, const float *x, const float *w, int S, int I, int O) {
+    (void)device; (void)y; (void)x; (void)w; (void)S; (void)I; (void)O;
+    return 0;
+}
+int coli_cuda_vision_blocks(int device, float *x, int n, int heads, int D, int inter, float eps,
+                            const float *cos_t, const float *sin_t, const ColiCudaVisBlock *blocks, int count) {
+    (void)device; (void)x; (void)n; (void)heads; (void)D; (void)inter; (void)eps; (void)cos_t; (void)sin_t; (void)blocks; (void)count;
+    return 0;
+}
 
 /* dense GEMV on a resident tensor (lm_head / DeltaNet projections placed on a
  * device). Counted, never computed: the placement tests check WHERE work

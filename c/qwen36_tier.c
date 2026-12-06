@@ -1327,14 +1327,23 @@ fail_storage:
 
 int qt_ready(void){ return G.on; }
 int qt_vision_matmul(float *y, const float *x, const float *w, int rows, int in, int out){
-    if(!G.on || G.ndev < 1) return 0;
-    ColiCudaTensor *t = NULL;
-    int ok = coli_cuda_matmul(&t, y, x, w, NULL, 0, rows, in, out, G.dev[0], 0);
-    if(t) coli_cuda_tensor_free(t);
-    return ok;
+    return G.on && G.ndev > 0 && coli_cuda_vision_linear(G.dev[0], y, x, w, rows, in, out);
 }
 int qt_vision_attention(float *out, const float *qkv, int n, int heads, int D, float scale){
     return G.on && G.ndev > 0 && coli_cuda_vision_attention(G.dev[0], out, qkv, n, heads, D, scale);
+}
+int qt_vision_blocks(float *x, int n, int heads, int D, int inter, float eps, const float *cos_t, const float *sin_t,
+                     const float *const *mats, int count){
+    if(!G.on || G.ndev < 1 || count < 1 || !mats) return 0;
+    ColiCudaVisBlock *b = (ColiCudaVisBlock *)malloc((size_t)count * sizeof *b);
+    if(!b) return 0;
+    for(int l = 0; l < count; l++){
+        const float *const *m = mats + (size_t)l * QT_VIS_MATS;
+        b[l] = (ColiCudaVisBlock){m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]};
+    }
+    int ok = coli_cuda_vision_blocks(G.dev[0], x, n, heads, D, inter, eps, cos_t, sin_t, b, count);
+    free(b);
+    return ok;
 }
 int qt_streaming(void){ return G.on && G_stream; }
 int qt_experts_on(void){
