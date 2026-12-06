@@ -5827,20 +5827,34 @@ extern "C" int coli_cuda_vision_blocks(int device, float *x, int n, int heads, i
     DeviceContext *ctx = find_ctx(device);
     if (!select_ctx(ctx)) return 0;
     const int H = heads * D;
-    /* the MLP a slice of rows at a time: its hidden rows (inter wide) are the largest buffer */
-    const int MR = n < 8192 ? n : 8192;
     const VisBlockLayout L = vis_block_layout(H, inter);
     const size_t nH = (size_t)n * H, pad = 64;
     auto up = [&](size_t v) { return (v + pad - 1) / pad * pad; };
-    const size_t ox = 0, ot = ox + up(nH), oq = ot + up(nH), oa = oq + up(3 * nH), om = oa + up(nH),
-                 oc = om + up((size_t)MR * inter), os = oc + up((size_t)n * D), ow0 = os + up((size_t)n * D),
-                 ow1 = ow0 + L.total, total = ow1 + L.total;
+    /* the MLP a slice of rows at a time: its hidden rows (inter wide) are the largest buffer. Where the card
+     * (an expert tier fills it) refuses that, a light layout: slices of 1024 rows and one block's weights,
+     * the next block's crossing after this one computes (a 1920 x 1080 picture's 8160 rows of Qwen4's tower
+     * 488 -> 305 MB) */
+    int MR = n < 8192 ? n : 8192, single = 0;
+    size_t ox = 0, ot, oq, oa, om, oc, os, ow0, ow1, total;
     float *dev = nullptr;
-    if (cudaMalloc(&dev, total * sizeof(float)) != cudaSuccess) {
+    for (;;) {
+        ot = ox + up(nH); oq = ot + up(nH); oa = oq + up(3 * nH); om = oa + up(nH);
+        oc = om + up((size_t)MR * inter); os = oc + up((size_t)n * D); ow0 = os + up((size_t)n * D);
+        ow1 = single ? ow0 : ow0 + L.total; total = ow1 + L.total;
+        if (cudaMalloc(&dev, total * sizeof(float)) == cudaSuccess) {
+            if (single) std::fprintf(stderr, "[CUDA] vision blocks: the light layout, %.0f MB on device %d (the full one refused)\n",
+                                     total * 4.0 / 1048576.0, device);
+            break;
+        }
         (void)cudaGetLastError();
-        std::fprintf(stderr, "[CUDA] vision blocks: %.0f MB refused on device %d; the matrices one at a time\n",
-                     total * 4.0 / 1048576.0, device);
-        return 0;
+        dev = nullptr;
+        if (single) {
+            std::fprintf(stderr, "[CUDA] vision blocks: %.0f MB refused on device %d; the matrices one at a time\n",
+                         total * 4.0 / 1048576.0, device);
+            return 0;
+        }
+        single = 1;
+        if (MR > 1024) MR = 1024;
     }
     float *dx = dev + ox, *dt = dev + ot, *dq = dev + oq, *da = dev + oa, *dm = dev + om, *dc = dev + oc, *ds = dev + os;
     float *dw[2] = {dev + ow0, dev + ow1};
@@ -5857,13 +5871,15 @@ extern "C" int coli_cuda_vision_blocks(int device, float *x, int n, int heads, i
          vis_block_upload(dw[0], L, &blocks[0], H, inter, us) && cuda_ok(cudaEventRecord(ev_up[0], us), "vision event");
     const float scale = 1.f / sqrtf((float)D);
     for (int l = 0; l < count && ok; l++) {
-        const int k = l & 1;
-        if (l + 1 < count) {   /* the next block's weights while this one computes, into the buffer block l - 1 used */
+        const int k = single ? 0 : l & 1;
+        if (single && l > 0)   /* one buffer: the block's weights after the one before is done with it */
+            ok = vis_block_upload(dw[0], L, &blocks[l], H, inter, cs);
+        else if (!single && l + 1 < count) {   /* the next block's weights while this one computes, into the buffer block l - 1 used */
             if (l >= 1) ok = cuda_ok(cudaStreamWaitEvent(us, ev_used[k ^ 1], 0), "vision wait");
             ok = ok && vis_block_upload(dw[k ^ 1], L, &blocks[l + 1], H, inter, us) && cuda_ok(cudaEventRecord(ev_up[k ^ 1], us), "vision event");
         }
         const float *w = dw[k];
-        ok = ok && cuda_ok(cudaStreamWaitEvent(cs, ev_up[k], 0), "vision wait");
+        ok = ok && (l > 0 && single ? 1 : cuda_ok(cudaStreamWaitEvent(cs, ev_up[k], 0), "vision wait"));
         if (!ok) break;
         coli_launch(vis_ln_k, dim3((unsigned)n), 256, 0, cs, dt, (const float *)dx, w + L.n1w, w + L.n1b, H, eps);
         ok = cuda_ok(cudaGetLastError(), "vision layernorm launch") &&
