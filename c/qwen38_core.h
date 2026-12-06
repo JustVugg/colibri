@@ -1050,8 +1050,7 @@ static void q38_load_cfg(Cfg *c,const char *snap) {
     if(!root||root->t!=J_OBJ){fprintf(stderr,"invalid %s\n",path);exit(1);}
     jval *tc=q38_obj(root,"text_config"); if(!tc) tc=root;
     const char *mt=jstr(tc,"model_type");
-    if(!mt||(strcmp(mt,"qwen4_exp_text")&&strcmp(mt,"qwen4_moe_text"))){fprintf(stderr,"unsupported text model_type: %s
-",mt?mt:"(missing)");exit(1);}
+    if(!mt||(strcmp(mt,"qwen4_exp_text")&&strcmp(mt,"qwen4_moe_text"))){fprintf(stderr,"unsupported text model_type: %s\n",mt?mt:"(missing)");exit(1);}
     c->qwen4_moe=!strcmp(mt,"qwen4_moe_text");
     q38_require_string(tc,"hidden_act","silu");
     /* Upstream's omitted/None default resolves to hidden_act (SiLU), whereas
