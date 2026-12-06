@@ -1159,7 +1159,7 @@ static void q38_df_attach(Model *m) {
     ColiCudaTensor *lm = g_cuda_chain && ch && ch->ok && !ch->failed ? q38cc_t(ch, &m->lm_head) : NULL;
     if (!lm) { fprintf(stderr, "[dflash] COLI_DFLASH: the drafter runs on the CUDA chain's device, which is not up here: off\n"); return; }
     if (m->mtp) fprintf(stderr, "[dflash] the drafter drafts, the MTP head stays off\n");
-    df_load(&g_q38_df, dir, m->c.hidden, m->c.vocab, ch->dev, lm, q38_df_embed, m);
+    df_load(&g_q38_df, dir, m->c.hidden, m->c.vocab, ch->dev, lm, q38_df_embed, m, m->c.layers);
 }
 #else
 static int q38_df_on(void) { return 0; }

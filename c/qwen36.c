@@ -8696,7 +8696,7 @@ static void q36_df_attach(Model *m) {
     }
     if (getenv("Q36_MTP") && !strcmp(getenv("Q36_MTP"), "1"))
         fprintf(stderr, "[dflash] COLI_DFLASH and Q36_MTP=1: the drafter drafts, the MTP head stays off\n");
-    df_load(&g_q36_df, dir, m->c.hidden, m->c.vocab, ch->dev, ch->t_lm, q36_df_embed, m);
+    df_load(&g_q36_df, dir, m->c.hidden, m->c.vocab, ch->dev, ch->t_lm, q36_df_embed, m, m->c.n_layers);
 }
 static int q36_df_on(void) { return g_q36_df.on; }
 static int q36_draft_ready(int pos) { return g_q36_df.on ? df_ready(&g_q36_df, pos) : q36_mtp_ready(pos); }

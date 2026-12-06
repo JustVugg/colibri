@@ -63,11 +63,12 @@ typedef struct {
 
 static int df_res(CcBuf **b, size_t floats, int kind) { return cc_reserve(b, (floats ? floats : 1) * sizeof(float), kind); }
 
-static int df_cfg_int(jval *o, const char *k, int *out) {
-    jval *v = o ? json_get(o, k) : NULL;
-    if (!v || v->t != J_NUM) return 0;
+/* a config's count or index: a whole number in [0, INT_MAX], checked before it narrows to int */
+static int df_cfg_num(jval *v, int *out) {
+    if (!v || v->t != J_NUM || !(v->num >= 0 && v->num <= INT_MAX) || v->num != floor(v->num)) return 0;
     *out = (int)v->num; return 1;
 }
+static int df_cfg_int(jval *o, const char *k, int *out) { return df_cfg_num(o ? json_get(o, k) : NULL, out); }
 
 /* a matrix [O][I] of the checkpoint on the device as a GGUF's Q8_0 rows (blocks of 32: a float16 scale,
  * 32 int8; format 100 + 8): the chain's block GEMVs take a block's 8 rows on the tensor cores at any
@@ -122,10 +123,10 @@ static void df_free(DfDrafter *d) {
     memset(d, 0, sizeof *d);
 }
 
-/* The drafter from dir for a target of width D and vocabulary V whose lm_head is lm on device dev;
- * mask_row(ctx, id, out) gives the target's embedding of a token. 1 up, 0 off (said why). */
+/* The drafter from dir for a target of width D, vocabulary V and `layers` layers whose lm_head is lm on
+ * device dev; mask_row(ctx, id, out) gives the target's embedding of a token. 1 up, 0 off (said why). */
 static int df_load(DfDrafter *d, const char *dir, int D, int V, int dev, ColiCudaTensor *lm,
-                   void (*embed)(void *ctx, int id, float *out), void *ectx) {
+                   void (*embed)(void *ctx, int id, float *out), void *ectx, int layers) {
     memset(d, 0, sizeof *d);
     d->failed = 1;
     if (!cc_dflash_ready() || !cc_pick_rows_ready()) { fprintf(stderr, "[dflash] the CUDA module has no drafter ops (an older backend): off\n"); return 0; }
@@ -148,14 +149,19 @@ static int df_load(DfDrafter *d, const char *dir, int D, int V, int dev, ColiCud
              eps && eps->t == J_NUM && th && th->t == J_NUM;
     if (ok) {
         d->eps = (float)eps->num; d->theta = (float)th->num; d->nt = tl->len;
-        for (int i = 0; ok && i < d->nt && i < DF_MAX_T; i++) ok = tl->kids[i]->t == J_NUM && (d->tl[i] = (int)tl->kids[i]->num) >= 0;
+        /* a target layer the target has, once: a missing or repeated one's rows would never be tapped */
+        for (int i = 0; ok && i < d->nt && i < DF_MAX_T; i++) {
+            ok = df_cfg_num(tl->kids[i], &d->tl[i]) && d->tl[i] < layers;
+            for (int j = 0; ok && j < i; j++) ok = d->tl[j] != d->tl[i];
+        }
     }
     jval *isc = cfg ? json_get(cfg, "is_causal") : NULL;
     int cfg_causal = (isc && isc->t == J_BOOL && isc->boolean) ? 1 : 0;
     json_free(cfg); free(arena); free(txt);
     if (!ok) { fprintf(stderr, "[dflash] %s: not a DFlash2 drafter's config (dflash_config and its fields)\n", path); return 0; }
     if (d->D != D || d->V != V || d->L < 1 || d->L > DF_MAX_L || d->nt < 1 || d->nt > DF_MAX_T || d->bs < 2 || d->bs > DF_MAX_B ||
-        d->gs < 1 || d->D % d->gs || d->topk < 1 || d->topk > DF_MAX_K || d->rank < 1 || d->rank > DF_MAX_RANK || d->H % d->KV || d->hd % 2 || d->mask < 0 || d->mask >= V) {
+        d->gs < 1 || d->D % d->gs || d->topk < 1 || d->topk > DF_MAX_K || d->rank < 1 || d->rank > DF_MAX_RANK ||
+        d->H < 1 || d->KV < 1 || d->hd < 2 || d->I < 1 || (int64_t)d->H * d->hd > INT_MAX || d->H % d->KV || d->hd % 2 || d->mask < 0 || d->mask >= V) {
         fprintf(stderr, "[dflash] %s: a drafter of width %d, vocabulary %d, block %d, %d layers does not fit this model (width %d, vocabulary %d)\n",
                 dir, d->D, d->V, d->bs, d->L, D, V);
         return 0;
