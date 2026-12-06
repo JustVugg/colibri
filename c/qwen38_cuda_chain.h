@@ -241,22 +241,6 @@ static int q38cc_dm_able(Q38CChain *ch, Model *m);
 static int q38cc_head_card(Q38CChain *ch, Model *m);
 /* the MTP head's layer and its routed experts on the card (q38cc_head_card) */
 static int q38cc_head_on_card(Model *m) { Q38CChain *ch = q38cc_of(m); return ch && ch->ok && ch->mtp_on && ch->hd_tab; }
-static int q38cc_main_res_pct(Model *m) {
-    Q38CChain *ch = q38cc_of(m);
-    if (!ch || !ch->ok || !ch->dm_on || m->c.experts <= 0 || m->c.layers <= 0) return 100;
-    size_t tot = (size_t)m->c.layers * m->c.experts, res = 0;
-    if (ch->dm_res) {
-        for (size_t k = 0; k < tot; k++) res += (ch->dm_res[k] == 1);
-        return (int)((res * 100) / tot);
-    }
-    if (!qt_ready()) return 100;
-    for (int i = 0; i < m->c.layers; i++)
-        for (int e = 0; e < m->c.experts; e++) {
-            ColiCudaTensor *g, *u, *d;
-            if (qt_chain_resident(i, e, ch->dev, &g, &u, &d)) res++;
-        }
-    return (int)((res * 100) / tot);
-}
 static int g_cuda_chain = 0;     /* COLI_CUDA_CHAIN asked for it and the chain is up */
 static unsigned long long g_q38cc_mtp_rows;   /* the MTP head's rows the chain ran, every model (tests) */
 
@@ -487,14 +471,16 @@ static size_t q38cc_reserve_bytes(Model *m) {
     b += (size_t)n_attn * (2 * kvo * cap * (q38cc_kvh() ? 2 : F) + (idx * cap + idx * nb) * F);
     b += (size_t)(L + head - n_attn) * ((size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim + (size_t)c->dn_conv_dim * (c->dn_convk - 1)) * F;
     size_t W = c->hc_width, H = c->hidden, E = c->experts;
-    b += (size_t)q38cc_rows_for_card(0) * q38cc_row_floats(c, cap) * F + 2 * (size_t)c->vocab * F;
+    const int rdev = coli_cuda_device_count() > 0 ? coli_cuda_device_at(0) : 0;
+    const int rcard = q38cc_rows_for_card(rdev);
+    b += (size_t)rcard * q38cc_row_floats(c, cap) * F + 2 * (size_t)c->vocab * F;
     /* a verify's copies of the DeltaNet state and rings (q38cc_spec_slots), the routed experts'
      * scratch for a prompt chunk (q38cc_dm_begin: their hidden rows, the sum, the routes), and a
      * segment's streams of a prompt run layer by layer: past the estimate, 2048-row chunks left
      * the chain short of the copies, and every verify went to the CPU (Qwen3.8-Flash-Next IQ2_XS,
      * RTX PRO 4000: 3.21 GiB kept, 3.34-3.51 used, decode 43.6 -> 20.4 tok/s) */
     {
-        size_t R = (size_t)q38cc_rows_for_card(0), K = (size_t)c->topk;
+        size_t R = (size_t)rcard, K = (size_t)c->topk;
         int snaps = q38cc_max_snaps(m, head);
         b += (size_t)snaps * (L + head - n_attn) *
              ((size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim + (size_t)c->dn_conv_dim * (c->dn_convk - 1)) * F;
@@ -3720,12 +3706,6 @@ static int q38cc_head_card(Q38CChain *ch, Model *m) {
     fprintf(stderr, "[chain] qwen38: the MTP head's %d routed experts on the card in Q2_0 (%.2f GiB, from %s in %.1f s; "
                     "COLI_CUDA_CHAIN_MTP_CARD=0: in RAM)\n", E, (double)E * stride / 1073741824.0, gq_type_name(t[0]->type), now_s() - t0);
     return 1;
-}
-static void q38cc_head_card_free(Model *m) {
-    Q38CChain *ch = m ? q38cc_of(m) : NULL;
-    if (!ch) return;
-    if (ch->hd_dev) { cc_free(ch->hd_dev); ch->hd_dev = NULL; }
-    if (ch->hd_tab) { cc_free(ch->hd_tab); ch->hd_tab = NULL; }
 }
 /* The MTP head's routed experts for the pool's server: every one in RAM as the pool lays them out
  * (gate, up and down at 0, Q38CC_PAD(gate), twice that), read once from the head's GGUF. A draft

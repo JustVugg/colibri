@@ -178,8 +178,15 @@ float *fpw(CcBuf *b) {
 /* ---- kernels: shaders/chain_*.comp, line for line --------------------------- */
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
 #define cc_shfl_xor(v, o) __shfl_xor((v), (o), 32)   /* 32-lane groups on a wave64 device too */
+__device__ static __forceinline__ unsigned cc_ballot32(int pred) {
+    const unsigned long long m = __ballot(pred);
+    return (unsigned)((warpSize == 64 && (threadIdx.x & 32)) ? (m >> 32) : (m & 0xffffffffull));
+}
 #else
 #define cc_shfl_xor(v, o) __shfl_xor_sync(0xffffffffu, (v), (o), 32)
+__device__ static __forceinline__ unsigned cc_ballot32(int pred) {
+    return __ballot_sync(0xffffffffu, pred);
+}
 #endif
 /* red[0..255]'s binary tree sum: three shared-memory halvings to warp 0, then five shuffles
  * in the same pair order (off = 16, 8, 4, 2, 1), bit-identical to eight shared halvings */
@@ -2909,7 +2916,7 @@ __global__ static void __launch_bounds__(256) cc_qsa_sel_k(const float *__restri
         const int b = base + tid;
         const unsigned k = b < blocks ? cc_qsa_key(sc[sb + b]) : 0u;
         const int eq = b < blocks && k == pre;
-        unsigned meq = __ballot_sync(0xffffffffu, eq);
+        unsigned meq = cc_ballot32(eq);
         int peq = __popc(meq & lmask);
         if (lane == 31) ws_eq[sg] = __popc(meq);
         __syncthreads();
@@ -2917,7 +2924,7 @@ __global__ static void __launch_bounds__(256) cc_qsa_sel_k(const float *__restri
         int eb = weq + peq, te = 0;
         for (int g = 0; g < 8; g++) te += ws_eq[g];
         const int tk = b < blocks && (k > pre || (eq && s_eq + eb < rem));
-        unsigned mout = __ballot_sync(0xffffffffu, tk);
+        unsigned mout = cc_ballot32(tk);
         int pout = __popc(mout & lmask);
         if (lane == 31) ws_out[sg] = __popc(mout);
         __syncthreads();
