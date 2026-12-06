@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-06
+
 ### Added
 
 - **Qwen4-35B-A3B.** The Qwen3.8 engine runs Qwen4-35B-A3B (35B, 3B active, a 20B n-gram table, a vision
