@@ -974,7 +974,12 @@ class DeepSeekV4Config(unittest.TestCase):
                 "tokenizer.ggml.token_type": [1, 1, 1]}
         tok, _, _ = gi.tokenizer_files(meta)
         self.assertTrue(tok["model"]["ignore_merges"])   # Qwen4's tokenizer.json sets it; the GGUF does not carry it
-        self.assertEqual(tok["pre_tokenizer"]["type"], "ByteLevel")   # no o200k Split: the engine runs its default (Qwen3.5) split
+        # the official tokenizer-compat/tokenizer.json's: Qwen3.5's split, then the bytes without GPT-2's regex
+        pre = tok["pre_tokenizer"]
+        self.assertEqual([p["type"] for p in pre["pretokenizers"]], ["Split", "ByteLevel"])
+        self.assertEqual(pre["pretokenizers"][0]["pattern"]["Regex"], gi.QWEN4_SPLITS[0])
+        self.assertIn(r"[\p{L}\p{M}]+|\p{N}|", gi.QWEN4_SPLITS[0])   # Qwen3.5's: marks with the letters, one digit a piece
+        self.assertFalse(pre["pretokenizers"][1]["use_regex"])
 
 
 class InklingConfig(unittest.TestCase):
