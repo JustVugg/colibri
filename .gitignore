@@ -186,6 +186,7 @@ c/qwen38_mm_tiny/
 c/qwen4_vl_tiny/
 c/qwen4_vl_tiny_nv/
 c/qwen38_tiny_fp8/
+c/qwen38_tiny_fp8_interleaved*/
 c/qwen38_tiny_int4/
 c/qwen38_tiny_mxfp4/
 c/qwen38_tiny_mtp/
