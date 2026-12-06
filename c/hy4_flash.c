@@ -1,0 +1,2114 @@
+/* hy4_flash.c -- Tencent Hy4-Flash (hy_v4_flash, 220B-A12B) native C99 engine.
+ *
+ * Architecture (exact forward pass matching llama.cpp's hy-v4-flash.cpp):
+ *   - iHC (Identity Hyper-Connections): hc_mult=4 parallel residual streams,
+ *     per-sublayer pre/post gating + final hc_head reduction, sandwich RMSNorms
+ *     (post_proj_norm, post_fc2_norm).
+ *   - Hybrid Gated MLA + SWA: BOTH sparse (swa_pattern==0) and sliding-window
+ *     (swa_pattern==1) layers share one MLA latent geometry (q_lora, kv_lora,
+ *     absorbed k_b/v_b, learnable_sink_param, elementwise sigmoid output gate),
+ *     differing in head count, RoPE base, and attention window.
+ *   - Compressed DSA Indexer: on sparse layers, gated key pooling over groups of
+ *     compress_ratio tokens + ReLU-weighted top-k group selection + forced tail.
+ *   - Engram: multi-head N-gram hash lookup streamed row-by-row from disk (never
+ *     loading the full 64B table into RAM), per-head RMSNorm, fused KV+bias
+ *     projection, copysign-sqrt-gated fusion into all hc_mult streams.
+ *   - LatentMoE: optional latent down/up projection around routed experts
+ *     (sigmoid router + expert bias + norm_topk_prob + routed_scaling_factor,
+ *     clamped SwiGLU on routed experts only) + full-width shared expert, with a
+ *     RAM LRU expert cache.
+ *
+ * Weight formats supported seamlessly:
+ *   1. Native Colibri int4g64 safetensors (quant.h matmul_i4_grouped + BF16/F32)
+ *   2. Standard GGUFs (Q4_K_M, Q3_K, Q6_K, Q8_0, etc.) via st_gguf.h + ggml_quants.h
+ *   3. AngelSlim GGUFs (IQ2_AH = IQ2_XXS+Q4_K+BF16, SPARK-4Bit / SPARK-4Bit-Fast =
+ *      NVFP4/MXFP4, Prune25, MTP_Q8_0) via st_gguf.h + ggml_quants.h
+ */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <math.h>
+#include <errno.h>
+#include <time.h>
+
+#if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
+#include <sys/resource.h>
+#endif
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+#include "cpu_check.h"
+#include "compat.h"
+#include "json.h"
+#define ST_GGUF
+#include "st.h"
+#include "ggml_view.h"
+#include "coli_env.h"
+#include "quant.h"
+#include "tok.h"
+#include "serve_codec.h"
+#include "serve_poll.h"
+#include "route_trace.h"   /* the routing history (.coli_usage): the expert tier's warm start */
+#ifdef COLI_CUDA
+#include "backend_cuda.h"
+#include "cu_tier.h"   /* the routed experts on the CUDA device: the shared tier (vk_tier.c over CUDA) */
+#endif
+
+#define HY4_MAX_LAYERS 128
+#define HY4_MAX_HC 16
+#define HY4_MAX_ENGRAM 16
+#define HY4_MAX_NGRAM 8
+#define HY4_MAX_EHEADS 32
+#define HY4_ENGRAM_EPS 1.1920929e-07f
+#define HY4_ENGRAM_CACHE_SLOTS 4096
+
+/* ---------------------------------------------------------------- helpers ---- */
+
+static void *xmalloc(size_t n, const char *what) {
+    void *p = malloc(n ? n : 1);
+    if (!p) { fprintf(stderr, "[hy4] out of memory (%s: %zu bytes)\n", what, n); exit(1); }
+    return p;
+}
+
+static void *xcalloc(size_t n, size_t sz, const char *what) {
+    void *p = calloc(n ? n : 1, sz);
+    if (!p) { fprintf(stderr, "[hy4] out of memory (%s: %zu x %zu)\n", what, n, sz); exit(1); }
+    return p;
+}
+
+static double now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static double rss_gb(void) {
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return 0.0;
+#ifdef __APPLE__
+    return (double)ru.ru_maxrss / (1024.0 * 1024.0 * 1024.0);
+#else
+    return (double)ru.ru_maxrss / (1024.0 * 1024.0);
+#endif
+}
+
+static inline float sigmoidf(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+static inline float siluf(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+static void rms_norm(float *out, const float *x, const float *w, int n, float eps) {
+    double ss = 0.0;
+    for (int i = 0; i < n; i++) ss += (double)x[i] * (double)x[i];
+    float inv = (float)(1.0 / sqrt(ss / (double)n + (double)eps));
+    if (w) {
+        for (int i = 0; i < n; i++) out[i] = x[i] * inv * w[i];
+    } else {
+        for (int i = 0; i < n; i++) out[i] = x[i] * inv;
+    }
+}
+
+/* Standard interleaved RoPE (LLAMA_ROPE_TYPE_NORM): rotates adjacent pairs (2*j, 2*j + 1). */
+static void rope_neox(float *x, int rope_dim, int pos, float theta) {
+    int half = rope_dim / 2;
+    for (int j = 0; j < half; j++) {
+        float freq = 1.0f / powf(theta, (float)(2 * j) / (float)rope_dim);
+        float ang = (float)pos * freq;
+        float c = cosf(ang), s = sinf(ang);
+        float a = x[2 * j], b = x[2 * j + 1];
+        x[2 * j]     = a * c - b * s;
+        x[2 * j + 1] = a * s + b * c;
+    }
+}
+
+/* ---------------------------------------------------------------- config ---- */
+
+typedef struct {
+    int vocab, dim, n_layers, first_k_dense;
+    int inter, moe_inter;
+    int n_heads, swa_n_heads;
+    int q_lora, kv_lora, qk_nope, qk_rope, v_dim, qk_dim;
+    int sliding_window;
+    int swa_pattern[HY4_MAX_LAYERS];
+    float rope_theta_sparse, rope_theta_swa;
+    float rms_norm_eps;
+    int hc_mult;
+    float hc_eps, hc_magnitude;
+    int n_routed, n_activated, n_shared;
+    int routed_latent;
+    int norm_topk_prob;
+    float routed_scale, swiglu_limit;
+    int use_indexer, idx_n_heads, idx_head_dim, idx_topk, idx_kpool, idx_select_tail;
+    int max_positions, ctx;
+    int bos_id, eos_id;
+    int tie_embeddings;
+} Cfg;
+
+static double jnum(jval *o, const char *key, double fallback) {
+    jval *v = o ? json_get(o, key) : NULL;
+    return (v && v->t == J_NUM) ? v->num : fallback;
+}
+
+static int jbool(jval *o, const char *key, int fallback) {
+    jval *v = o ? json_get(o, key) : NULL;
+    if (!v) return fallback;
+    if (v->t == J_BOOL) return v->boolean != 0;
+    if (v->t == J_NUM) return v->num != 0.0;
+    return fallback;
+}
+
+static void cfg_load(Cfg *c, const char *snap) {
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/config.json", snap);
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "[hy4] cannot open %s: %s\n", path, strerror(errno)); exit(1); }
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    char *txt = (char *)xmalloc((size_t)sz + 1, "config.json");
+    if ((long)fread(txt, 1, (size_t)sz, f) != sz) { fprintf(stderr, "[hy4] short read on %s\n", path); exit(1); }
+    txt[sz] = 0; fclose(f);
+
+    char *arena = NULL;
+    jval *root = json_parse(txt, &arena);
+    if (!root) { fprintf(stderr, "[hy4] invalid JSON in %s\n", path); exit(1); }
+    jval *t = json_get(root, "text_config");
+    if (!t) t = root;
+
+    memset(c, 0, sizeof(*c));
+    c->vocab           = (int)jnum(t, "vocab_size", 0);
+    c->dim             = (int)jnum(t, "hidden_size", 0);
+    c->n_layers        = (int)jnum(t, "num_hidden_layers", 0);
+    c->first_k_dense   = (int)jnum(t, "first_k_dense_replace", 1);
+    c->inter           = (int)jnum(t, "intermediate_size", 0);
+    c->moe_inter       = (int)jnum(t, "moe_intermediate_size", 0);
+    c->n_heads         = (int)jnum(t, "num_attention_heads", 0);
+    c->swa_n_heads     = (int)jnum(t, "swa_num_attention_heads", c->n_heads);
+    c->q_lora          = (int)jnum(t, "q_lora_rank", 0);
+    c->kv_lora         = (int)jnum(t, "kv_lora_rank", 0);
+    c->qk_nope         = (int)jnum(t, "qk_nope_head_dim", 0);
+    c->qk_rope         = (int)jnum(t, "qk_rope_head_dim", 0);
+    c->v_dim           = (int)jnum(t, "v_head_dim", 0);
+    c->qk_dim          = c->qk_nope + c->qk_rope;
+    c->sliding_window  = (int)jnum(t, "sliding_window", 512);
+    c->rms_norm_eps    = (float)jnum(t, "rms_norm_eps", 1e-5);
+    c->hc_mult         = (int)jnum(t, "hc_mult", 4);
+    c->hc_eps          = (float)jnum(t, "hc_eps", 1e-6);
+    c->hc_magnitude    = (float)jnum(t, "hc_magnitude", 2.0);
+    c->n_routed        = (int)jnum(t, "n_routed_experts", 0);
+    c->n_activated     = (int)jnum(t, "num_experts_per_tok", 0);
+    c->n_shared        = (int)jnum(t, "n_shared_experts", 1);
+    c->routed_latent   = (int)jnum(t, "routed_expert_hidden_size", 0);
+    c->norm_topk_prob  = jbool(t, "norm_topk_prob", 1);
+    c->routed_scale    = (float)jnum(t, "routed_scaling_factor", 1.0);
+    c->swiglu_limit    = (float)jnum(t, "swiglu_limit", 10.0);
+    c->max_positions   = (int)jnum(t, "max_position_embeddings", 4096);
+    c->tie_embeddings  = jbool(t, "tie_word_embeddings", 0);
+    c->bos_id          = (int)jnum(t, "bos_token_id", jnum(root, "bos_token_id", 120000));
+    c->eos_id          = (int)jnum(t, "eos_token_id", jnum(root, "eos_token_id", 120025));
+
+    c->rope_theta_sparse = 10000000.0f;
+    c->rope_theta_swa    = 10000.0f;
+    jval *rp = json_get(t, "rope_parameters");
+    if (rp && rp->t == J_OBJ) {
+        jval *sp = json_get(rp, "deepseek_sparse_attention");
+        if (!sp) sp = json_get(rp, "sparse_attention");
+        jval *sw = json_get(rp, "sliding_attention");
+        if (sp) c->rope_theta_sparse = (float)jnum(sp, "rope_theta", c->rope_theta_sparse);
+        if (sw) c->rope_theta_swa    = (float)jnum(sw, "rope_theta", c->rope_theta_swa);
+    }
+
+    jval *sp_arr = json_get(t, "swa_pattern");
+    jval *lt_arr = json_get(t, "layer_types");
+    if (sp_arr && sp_arr->t == J_ARR) {
+        for (int i = 0; i < c->n_layers && i < sp_arr->len; i++)
+            c->swa_pattern[i] = (int)sp_arr->kids[i]->num != 0;
+    } else if (lt_arr && lt_arr->t == J_ARR) {
+        for (int i = 0; i < c->n_layers && i < lt_arr->len; i++)
+            c->swa_pattern[i] = (lt_arr->kids[i]->t == J_STR && strcmp(lt_arr->kids[i]->str, "sliding_attention") == 0);
+    }
+
+    int use_dsa = jbool(t, "use_dsa", 0);
+    int use_ci  = jbool(t, "use_compressed_indexer", 0);
+    c->idx_topk        = (int)jnum(t, "index_topk", 0);
+    c->idx_n_heads     = (int)jnum(t, "index_n_heads", jnum(t, "compressed_indexer_num_attention_heads", 16));
+    c->idx_head_dim    = (int)jnum(t, "index_head_dim", jnum(t, "compressed_indexer_head_dim", 128));
+    c->idx_kpool       = (int)jnum(t, "compressed_indexer_compress_ratio", 4);
+    c->idx_select_tail = jbool(t, "compressed_indexer_select_tail", 1);
+    c->use_indexer     = (use_dsa && use_ci && c->idx_topk > 0 && c->idx_kpool >= 2);
+
+    if (c->n_layers < 1 || c->n_layers > HY4_MAX_LAYERS || c->dim < 1 || c->vocab < 1 ||
+        c->hc_mult < 1 || c->hc_mult > HY4_MAX_HC) {
+        fprintf(stderr, "[hy4] invalid model geometry (layers=%d dim=%d vocab=%d hc=%d)\n",
+                c->n_layers, c->dim, c->vocab, c->hc_mult);
+        exit(1);
+    }
+    free(arena);
+    free(txt);
+}
+
+/* ------------------------------------------------------- unified matrices ---- */
+
+typedef enum { MAT_NONE = 0, MAT_F32 = 1, MAT_I4G = 2, MAT_GGML = 3 } MatKind;
+
+typedef struct {
+    MatKind kind;
+    int rows, cols;
+    float *f32;
+    uint8_t *q4;
+    float *qs;
+    int gs;
+    ColiTensorView gg;
+    void *gg_buf;
+    size_t nbytes;
+#ifdef COLI_CUDA
+    ColiCudaTensor *cu;
+#endif
+} Mat;
+
+#ifdef COLI_CUDA
+static int g_hy4_cu_dev = 0;
+
+static int mat_cu_params(const Mat *m, int *fmt_out, const void **w_out, const float **s_out, int *gs_out) {
+    if (!m || m->rows < 1 || m->cols < 1) return 0;
+    if (m->kind == MAT_F32) {
+        *fmt_out = 0; *w_out = m->f32; *s_out = NULL; *gs_out = 0;
+        return 1;
+    }
+    if (m->kind == MAT_I4G) {
+        *fmt_out = (m->gs > 0) ? 4 : 2;
+        *w_out = m->q4; *s_out = m->qs; *gs_out = m->gs;
+        return 1;
+    }
+    if (m->kind == MAT_GGML) {
+        int gtype = coli_ggml_view_type(&m->gg);
+        int fmt = 100 + gtype;
+        int blk = coli_cuda_block_elems(fmt);
+        if (blk > 0 && m->cols >= 32 && (m->cols % 32) == 0 && (m->cols % blk) == 0) {
+            *fmt_out = fmt; *w_out = m->gg.data; *s_out = NULL; *gs_out = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
+static void mat_free(Mat *m) {
+    if (!m) return;
+#ifdef COLI_CUDA
+    if (m->cu) { coli_cuda_tensor_free(m->cu); m->cu = NULL; }
+#endif
+    free(m->f32);
+    free(m->q4);
+    free(m->qs);
+    free(m->gg_buf);
+    memset(m, 0, sizeof(*m));
+}
+
+static int mat_load(shards *S, const char *name, Mat *m, int required) {
+    memset(m, 0, sizeof(*m));
+    st_tensor *t = st_find(S, name);
+    if (!t) {
+        if (required) { fprintf(stderr, "[hy4] missing required tensor: %s\n", name); exit(1); }
+        return 0;
+    }
+    int rows = 1, cols = 1;
+    if (t->rank == 1) { rows = 1; cols = (int)t->shape[0]; }
+    else if (t->rank == 2) { rows = (int)t->shape[0]; cols = (int)t->shape[1]; }
+    else if (t->rank == 3) { rows = (int)(t->shape[0] * t->shape[1]); cols = (int)t->shape[2]; }
+    else { fprintf(stderr, "[hy4] unsupported rank %d for %s\n", t->rank, name); exit(1); }
+
+    /* Check for native Colibri int4g64 (U8 + .qs sidecar) */
+    char qs_name[512];
+    snprintf(qs_name, sizeof(qs_name), "%s.qs", name);
+    st_tensor *qs_t = (t->dtype == 3 /* U8 */) ? st_find(S, qs_name) : NULL;
+    if (qs_t) {
+        int real_cols = cols * 2;
+        m->kind = MAT_I4G;
+        m->rows = rows;
+        m->cols = real_cols;
+        m->q4 = (uint8_t *)xmalloc((size_t)t->nbytes, name);
+        st_read_raw(S, name, m->q4, 0);
+        m->qs = (float *)xmalloc((size_t)qs_t->numel * sizeof(float), qs_name);
+        st_read_f32(S, qs_name, m->qs, 0);
+        int ng = (int)(qs_t->numel / rows);
+        m->gs = (ng > 1) ? ((real_cols + ng - 1) / ng) : 0;
+        m->nbytes = (size_t)t->nbytes + (size_t)qs_t->numel * sizeof(float);
+        return 1;
+    }
+
+    /* Check for GGUF block-quantized tensor (Q4_K, Q3_K, IQ2_XXS, NVFP4, MXFP4, Q8_0, ...) */
+    if (st_is_ggml(t->dtype)) {
+        int gtype = st_ggml_type(t->dtype);
+        if (gtype < 0 || gtype >= GQ_TYPE_MAX || !GQ_TYPES[gtype].supported) {
+            fprintf(stderr, "[hy4] unsupported ggml quant type %d for %s\n", gtype, name);
+            exit(1);
+        }
+        m->kind = MAT_GGML;
+        m->rows = rows;
+        m->cols = cols;
+        m->gg_buf = xmalloc((size_t)t->nbytes, name);
+        st_read_raw(S, name, m->gg_buf, 0);
+        m->gg.data = m->gg_buf;
+        m->gg.format = COLI_TENSOR_GGML;
+        m->gg.rows = rows;
+        m->gg.columns = cols;
+        m->gg.block_columns = (uint32_t)gtype;
+        m->nbytes = (size_t)t->nbytes;
+        return 1;
+    }
+
+    /* Dense float (F32 / F16 / BF16) -> F32 */
+    m->kind = MAT_F32;
+    m->rows = rows;
+    m->cols = cols;
+    m->f32 = (float *)xmalloc((size_t)t->numel * sizeof(float), name);
+    st_read_f32(S, name, m->f32, 0);
+    m->nbytes = (size_t)t->numel * sizeof(float);
+    return 1;
+}
+
+static float *load_vec_f32(shards *S, const char *name, int64_t expected, int required) {
+    st_tensor *t = st_find(S, name);
+    if (!t) {
+        if (required) { fprintf(stderr, "[hy4] missing required tensor: %s\n", name); exit(1); }
+        return NULL;
+    }
+    if (expected > 0 && t->numel != expected) {
+        fprintf(stderr, "[hy4] tensor %s has %lld elems, expected %lld\n",
+                name, (long long)t->numel, (long long)expected);
+        exit(1);
+    }
+    float *out = (float *)xmalloc((size_t)t->numel * sizeof(float), name);
+    st_read_f32(S, name, out, 0);
+    return out;
+}
+
+/* y[S, rows] = x[S, cols] @ W^T */
+static void mat_mul(float *y, const Mat *w, const float *x, int S) {
+#ifdef COLI_CUDA
+    if (w->cu) {
+        int fmt = 0, gs = 0;
+        const void *wp = NULL;
+        const float *sp = NULL;
+        if (mat_cu_params(w, &fmt, &wp, &sp, &gs)) {
+            ColiCudaTensor *t = w->cu;
+            if (coli_cuda_matmul(&t, y, x, wp, sp, fmt, S, w->cols, w->rows, g_hy4_cu_dev, gs))
+                return;
+        }
+    }
+#endif
+    if (w->kind == MAT_F32) {
+        matmul(y, x, w->f32, S, w->cols, w->rows);
+    } else if (w->kind == MAT_I4G) {
+        if (w->gs > 0) matmul_i4_grouped(y, x, w->q4, w->qs, S, w->cols, w->rows, w->gs);
+        else           matmul_i4(y, x, w->q4, w->qs, S, w->cols, w->rows);
+    } else if (w->kind == MAT_GGML) {
+        if (coli_ggml_matmul(y, &w->gg, x, S) != 0) {
+            fprintf(stderr, "[hy4] coli_ggml_matmul failed (type=%d rows=%d cols=%d)\n",
+                    coli_ggml_view_type(&w->gg), w->rows, w->cols);
+            exit(1);
+        }
+    } else {
+        fprintf(stderr, "[hy4] mat_mul on uninitialized matrix\n");
+        exit(1);
+    }
+}
+
+/* Dequantize a single row `r` of Mat `w` into `out[cols]`. */
+static void mat_get_row(float *out, const Mat *w, int r) {
+    if (w->kind == MAT_F32) {
+        memcpy(out, w->f32 + (size_t)r * (size_t)w->cols, (size_t)w->cols * sizeof(float));
+    } else if (w->kind == MAT_I4G) {
+        int rb = (w->cols + 1) / 2;
+        const uint8_t *qrow = w->q4 + (size_t)r * (size_t)rb;
+        int ng = w->gs > 0 ? ((w->cols + w->gs - 1) / w->gs) : 1;
+        const float *srow = w->qs + (size_t)r * (size_t)ng;
+        for (int c = 0; c < w->cols; c++) {
+            uint8_t b = qrow[c >> 1];
+            int q = ((c & 1) ? (b >> 4) : (b & 0xF)) - 8;
+            float sc = w->gs > 0 ? srow[c / w->gs] : srow[0];
+            out[c] = (float)q * sc;
+        }
+    } else if (w->kind == MAT_GGML) {
+        int gtype = coli_ggml_view_type(&w->gg);
+        int64_t rb = gq_row_bytes(gtype, w->cols);
+        gq_dequant_row(gtype, (const uint8_t *)w->gg.data + (size_t)r * (size_t)rb, out, w->cols);
+    }
+}
+
+/* ----------------------------------------------------- LRU expert cache ---- */
+
+typedef struct {
+    int layer, expert;
+    uint64_t tick;
+    Mat gate, up, down;
+} ExpSlot;
+
+typedef struct {
+    ExpSlot *slots;
+    int cap;
+    uint64_t clock;
+    uint64_t hits, misses, bytes_read;
+} ExpCache;
+
+static void ecache_init(ExpCache *ec, int cap) {
+    ec->cap = cap < 1 ? 1 : cap;
+    ec->slots = (ExpSlot *)xcalloc((size_t)ec->cap, sizeof(ExpSlot), "ExpCache");
+    for (int i = 0; i < ec->cap; i++) { ec->slots[i].layer = -1; ec->slots[i].expert = -1; }
+    ec->clock = 0; ec->hits = 0; ec->misses = 0; ec->bytes_read = 0;
+}
+
+static void ecache_free(ExpCache *ec) {
+    if (!ec || !ec->slots) return;
+    for (int i = 0; i < ec->cap; i++) {
+        mat_free(&ec->slots[i].gate);
+        mat_free(&ec->slots[i].up);
+        mat_free(&ec->slots[i].down);
+    }
+    free(ec->slots);
+    memset(ec, 0, sizeof(*ec));
+}
+
+static ExpSlot *ecache_get(ExpCache *ec, shards *S, int layer, int expert) {
+    ec->clock++;
+    int victim = 0;
+    uint64_t best_tick = UINT64_MAX;
+    for (int i = 0; i < ec->cap; i++) {
+        if (ec->slots[i].layer == layer && ec->slots[i].expert == expert) {
+            ec->slots[i].tick = ec->clock;
+            ec->hits++;
+            return &ec->slots[i];
+        }
+        if (ec->slots[i].layer < 0) { victim = i; best_tick = 0; break; }
+        if (ec->slots[i].tick < best_tick) { best_tick = ec->slots[i].tick; victim = i; }
+    }
+    ec->misses++;
+    ExpSlot *sl = &ec->slots[victim];
+    mat_free(&sl->gate); mat_free(&sl->up); mat_free(&sl->down);
+    char nm[256];
+    snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.gate_proj.weight", layer, expert);
+    mat_load(S, nm, &sl->gate, 1);
+    snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.up_proj.weight", layer, expert);
+    mat_load(S, nm, &sl->up, 1);
+    snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.down_proj.weight", layer, expert);
+    mat_load(S, nm, &sl->down, 1);
+    sl->layer = layer;
+    sl->expert = expert;
+    sl->tick = ec->clock;
+    ec->bytes_read += sl->gate.nbytes + sl->up.nbytes + sl->down.nbytes;
+    return sl;
+}
+
+/* The RAM slot holding (layer, expert), or NULL; loads nothing. */
+static ExpSlot *ecache_find(ExpCache *ec, int layer, int expert) {
+    for (int i = 0; i < ec->cap; i++)
+        if (ec->slots[i].layer == layer && ec->slots[i].expert == expert) return &ec->slots[i];
+    return NULL;
+}
+
+#ifdef COLI_CUDA
+/* The tier's form of layer l's routed experts as the RAM cache holds them (mat_load): a GGUF
+ * block type as the file has it, colibri's int4 (v+8 pairs, f32 per row or group), else f32.
+ * 0 when the tier has no such form. */
+static int hy4_tier_form(shards *S, int l, const char *proj, VktFmt *f) {
+    char nm[256], qn[280];
+    snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.0.%s.weight", l, proj);
+    st_tensor *t = st_find(S, nm);
+    if (!t) return 0;
+    f->gs = 0;
+    if (st_is_ggml(t->dtype)) {
+        const int g = st_ggml_type(t->dtype);
+        if (g < 0 || g >= 43) return 0;
+        f->kind = (VktSrc)(VKT_SRC_GGML + g);
+        return 1;
+    }
+    snprintf(qn, sizeof(qn), "%s.qs", nm);
+    st_tensor *q = t->dtype == 3 ? st_find(S, qn) : NULL;
+    if (q) {
+        const int64_t rows = t->rank == 2 ? t->shape[0] : 1, cols = (t->rank == 2 ? t->shape[1] : t->shape[0]) * 2;
+        const int64_t ng = q->numel / (rows > 0 ? rows : 1);
+        f->gs = ng > 1 ? (int)((cols + ng - 1) / ng) : 0;
+        f->kind = f->gs ? VKT_SRC_I4U_PAIRS_GS : VKT_SRC_I4U_PAIRS_ROW;
+        return 1;
+    }
+    f->kind = VKT_SRC_F32;
+    return 1;
+}
+
+/* An expert in the RAM cache as the tier reads it (the form hy4_tier_form names) */
+static const void *hy4_mat_codes(const Mat *w) { return w->kind == MAT_GGML ? w->gg.data : w->kind == MAT_I4G ? (const void *)w->q4 : (const void *)w->f32; }
+static VktExpertSrc hy4_tier_src(const ExpSlot *ex) {
+    VktExpertSrc v = {hy4_mat_codes(&ex->gate), hy4_mat_codes(&ex->up), hy4_mat_codes(&ex->down),
+                      ex->gate.kind == MAT_I4G ? ex->gate.qs : NULL, ex->up.kind == MAT_I4G ? ex->up.qs : NULL,
+                      ex->down.kind == MAT_I4G ? ex->down.qs : NULL};
+    return v;
+}
+#endif
+
+/* --------------------------------------------------------- streamed Engram --- */
+
+typedef struct {
+    int64_t row_id;
+    float *vals;
+} EngramCacheEntry;
+
+typedef struct {
+    int active;
+    int n_modules;
+    int layer_ids[HY4_MAX_ENGRAM];
+    int max_ngram, n_heads, head_dim, n_cols;
+    int64_t pad_id;
+    int64_t *token_map;
+    int token_map_len;
+    uint64_t mult[HY4_MAX_ENGRAM][HY4_MAX_NGRAM];
+    uint32_t primes[HY4_MAX_ENGRAM][HY4_MAX_EHEADS];
+    uint32_t offsets[HY4_MAX_ENGRAM][HY4_MAX_EHEADS];
+    /* Streamed table handle (never loaded whole into RAM) */
+    st_tensor *table;
+    int table_gtype;
+    int64_t row_bytes;
+    uint8_t *row_raw;
+    EngramCacheEntry cache[HY4_ENGRAM_CACHE_SLOTS];
+    uint64_t cache_hits, cache_misses;
+} Engram;
+
+static int engram_module_of(const Engram *eg, int layer) {
+    if (!eg->active) return -1;
+    for (int e = 0; e < eg->n_modules; e++)
+        if (eg->layer_ids[e] == layer) return e;
+    return -1;
+}
+
+static void engram_load(Engram *eg, shards *S, const char *snap) {
+    memset(eg, 0, sizeof(*eg));
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/hy4_engram.json", snap);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    char *txt = (char *)xmalloc((size_t)sz + 1, "hy4_engram.json");
+    if ((long)fread(txt, 1, (size_t)sz, f) != sz) { fprintf(stderr, "[hy4] short read on %s\n", path); exit(1); }
+    txt[sz] = 0; fclose(f);
+
+    char *arena = NULL;
+    jval *root = json_parse(txt, &arena);
+    if (!root) { fprintf(stderr, "[hy4] invalid JSON in %s\n", path); exit(1); }
+
+    eg->max_ngram = (int)jnum(root, "max_ngram_size", 3);
+    eg->n_heads   = (int)jnum(root, "n_heads", 8);
+    eg->head_dim  = (int)jnum(root, "head_dim", 96);
+    eg->n_cols    = (eg->max_ngram - 1) * eg->n_heads;
+    eg->pad_id    = (int64_t)jnum(root, "pad_id", 0);
+
+    jval *lids = json_get(root, "layer_ids");
+    if (!lids || lids->t != J_ARR || lids->len < 1 || lids->len > HY4_MAX_ENGRAM) {
+        free(arena); free(txt); return;
+    }
+    eg->n_modules = lids->len;
+    for (int e = 0; e < eg->n_modules; e++) eg->layer_ids[e] = (int)lids->kids[e]->num;
+
+    jval *tmap = json_get(root, "token_map");
+    if (tmap && tmap->t == J_ARR) {
+        eg->token_map_len = tmap->len;
+        eg->token_map = (int64_t *)xmalloc((size_t)tmap->len * sizeof(int64_t), "engram token_map");
+        for (int i = 0; i < tmap->len; i++) eg->token_map[i] = (int64_t)tmap->kids[i]->num;
+    }
+
+    jval *pm = json_get(root, "primes");
+    jval *of = json_get(root, "offsets");
+    jval *mu = json_get(root, "multipliers");
+    for (int e = 0; e < eg->n_modules; e++) {
+        int col = 0;
+        jval *pe = pm->kids[e];
+        for (int o = 0; o < pe->len; o++) {
+            jval *pg = pe->kids[o];
+            for (int h = 0; h < pg->len; h++)
+                eg->primes[e][col++] = (uint32_t)pg->kids[h]->num;
+        }
+        jval *oe = of->kids[e];
+        for (int c = 0; c < oe->len; c++) eg->offsets[e][c] = (uint32_t)oe->kids[c]->num;
+        jval *me = mu->kids[e];
+        for (int k = 0; k < me->len; k++) {
+            if (me->kids[k]->t == J_STR)
+                eg->mult[e][k] = strtoull(me->kids[k]->str, NULL, 10);
+            else
+                eg->mult[e][k] = (uint64_t)me->kids[k]->num;
+        }
+    }
+
+    eg->table = st_find(S, "engram.embed.weight");
+    if (!eg->table) {
+        fprintf(stderr, "[hy4] hy4_engram.json present but engram.embed.weight missing\n");
+        exit(1);
+    }
+    eg->table_gtype = st_ggml_type_any(eg->table->dtype);
+    if (eg->table_gtype < 0) {
+        fprintf(stderr, "[hy4] unsupported engram.embed.weight dtype %d\n", eg->table->dtype);
+        exit(1);
+    }
+    eg->row_bytes = gq_row_bytes(eg->table_gtype, eg->head_dim);
+    if (eg->row_bytes <= 0) {
+        fprintf(stderr, "[hy4] invalid engram row_bytes for type %d head_dim %d\n",
+                eg->table_gtype, eg->head_dim);
+        exit(1);
+    }
+    eg->row_raw = (uint8_t *)xmalloc((size_t)eg->row_bytes, "engram row_raw");
+    for (int i = 0; i < HY4_ENGRAM_CACHE_SLOTS; i++) {
+        eg->cache[i].row_id = -1;
+        eg->cache[i].vals = (float *)xmalloc((size_t)eg->head_dim * sizeof(float), "engram cache");
+    }
+    eg->active = 1;
+    free(arena);
+    free(txt);
+}
+
+static void engram_free(Engram *eg) {
+    if (!eg) return;
+    free(eg->token_map);
+    free(eg->row_raw);
+    for (int i = 0; i < HY4_ENGRAM_CACHE_SLOTS; i++) free(eg->cache[i].vals);
+    memset(eg, 0, sizeof(*eg));
+}
+
+static void engram_read_row(Engram *eg, int64_t row_id, float *out) {
+    uint32_t slot = (uint32_t)((uint64_t)row_id * 2654435761ULL) & (HY4_ENGRAM_CACHE_SLOTS - 1);
+    if (eg->cache[slot].row_id == row_id) {
+        memcpy(out, eg->cache[slot].vals, (size_t)eg->head_dim * sizeof(float));
+        eg->cache_hits++;
+        return;
+    }
+    eg->cache_misses++;
+    int64_t boff = eg->table->off + row_id * eg->row_bytes;
+    st_pread_full(eg->table->fd, eg->row_raw, eg->row_bytes, boff, "engram row");
+    gq_dequant_row(eg->table_gtype, eg->row_raw, eg->cache[slot].vals, eg->head_dim);
+    eg->cache[slot].row_id = row_id;
+    memcpy(out, eg->cache[slot].vals, (size_t)eg->head_dim * sizeof(float));
+}
+
+/* ----------------------------------------------------------- layer & model --- */
+
+typedef struct {
+    int is_swa;
+    int n_head;
+    int has_indexer;
+    int engram_idx;
+    int is_dense;
+
+    /* Norms & sinks */
+    float *attn_norm, *attn_post_norm, *attn_sinks;
+    float *ffn_norm, *ffn_post_norm;
+
+    /* iHC */
+    Mat hc_attn_fn, hc_ffn_fn;
+    float *hc_attn_base, *hc_attn_scale;
+    float *hc_ffn_base, *hc_ffn_scale;
+
+    /* Gated MLA */
+    Mat wq_a, wq_b, wkv_a_mqa, wk_b, wv_b, wo, wgate;
+    float *q_a_norm, *kv_a_norm;
+
+    /* Compressed DSA Indexer (sparse layers) */
+    Mat idx_k, idx_v, idx_g, idx_q, idx_proj;
+    float *idx_k_norm, *idx_ape, *idx_pool_norm;
+
+    /* Engram (engram layers) */
+    Mat eng_kv;
+    float *eng_kv_b, *eng_gate, *eng_lookup_norm, *eng_pre_gamma, *eng_hc_scale;
+
+    /* Dense FFN or LatentMoE */
+    Mat ffn_gate, ffn_up, ffn_down;
+    Mat router, routed_down, routed_up;
+    float *router_bias;
+    Mat sh_gate, sh_up, sh_down;
+
+    /* KV cache: latent [cap, kv_lora + qk_rope] */
+    float *kv_cache;
+    int kv_cap;
+
+    /* Indexer caches (sparse layers with indexer):
+     * idx_vg: [ctx, 2 * idx_head_dim] (iv | ig per token)
+     * idx_pooled: [ctx / kpool, idx_head_dim] */
+    float *idx_vg;
+    float *idx_pooled;
+    int idx_n_pooled;
+} Layer;
+
+typedef struct {
+    Cfg c;
+    shards S;
+    Mat tok_embd, lm_head;
+    Mat hc_head_fn;
+    float *hc_head_base, *hc_head_scale;
+    float *output_norm;
+    Layer layers[HY4_MAX_LAYERS];
+    Engram engram;
+    ExpCache ecache;
+#ifdef COLI_CUDA
+    int cu_on;
+    int cu_dev;
+    size_t cu_trunk_count;
+    size_t cu_trunk_bytes;
+    int cu_tier;        /* the routed experts on the CUDA tier (cu_tier.h) */
+#endif
+    int *tok_history;
+    int pos;
+    /* Scratch buffers */
+    float *x_hc;        /* [hc, dim]: the row the hc/Engram steps work on, one of hc_rows */
+    /* A prompt chunk's rows (forward_rows): rows_cap rows of each per-token state; the
+     * attention and FFN buffers below hold rows_cap rows too */
+    int rows_cap;
+    float *hc_rows;     /* [rows_cap][hc * dim] */
+    float *rows_cur, *rows_sub;   /* [rows_cap][dim] */
+    float *rows_post;   /* [rows_cap][HY4_MAX_HC] */
+    int *top_id; float *top_w;    /* [rows_cap][k]: each row's routing */
+    uint8_t *pair_done; int *pair_ix;   /* the (row, rank) pairs an expert takes */
+    float *ex_x, *ex_y;           /* one expert's rows in and out: [rows_cap][latent] */
+    float *pair_out;              /* [rows_cap * k][latent]: each pair's expert output */
+    uint8_t *taken; const float **dev_rows;   /* [rows_cap * k]: the pairs the device took, its rows */
+    float *x_cur;       /* [dim] */
+    float *x_sub;       /* [dim] */
+    float *hc_flat;     /* [hc * dim] */
+    float *hc_mix;      /* [2 * hc] */
+    float *qr;          /* [q_lora] */
+    float *q_all;       /* [max_heads * qk_dim] */
+    float *q_abs;       /* [max_heads * kv_lora] */
+    float *kv_a;        /* [kv_lora + qk_rope] */
+    float *attn_out;    /* [max_heads * v_dim] */
+    float *attn_gate;   /* [max_heads * v_dim] */
+    float *scores;      /* [ctx] */
+    float *ffn_g, *ffn_u, *ffn_h;
+    float *router_logits;
+    float *latent_in, *latent_acc;
+    float *eng_r, *eng_kv_out;
+    float *idx_q_buf, *idx_k_buf, *idx_w_buf, *idx_scores;
+    int *sel_toks;
+} Model;
+
+static void model_reset(Model *m) {
+    m->pos = 0;
+    for (int l = 0; l < m->c.n_layers; l++)
+        m->layers[l].idx_n_pooled = 0;
+}
+
+/* The routing history: every routed choice counted (rt_route in apply_ffn), read at start
+ * from COLI_USAGE or <model>/.coli_usage and written back at exit (USAGE_SAVE=0: read only),
+ * so the CUDA tier starts with the experts this machine's use routes most. */
+static char g_hy4_usage[2100];
+static void hy4_usage_save(void) { if (g_hy4_usage[0]) rt_save(g_hy4_usage, 0); }
+static void hy4_usage_init(const Model *m, const char *snap) {
+    const Cfg *c = &m->c;
+    if (c->n_routed < 1) return;
+    rt_init("hy4_flash", c->n_layers, c->n_routed);
+    for (int l = 0; l < c->first_k_dense && l < c->n_layers; l++) rt_drop_row(l);
+    rt_drop_row(c->n_layers);   /* the inclusive extra row: no routed MTP layer here */
+    const char *up = getenv("COLI_USAGE");
+    if (up && *up) snprintf(g_hy4_usage, sizeof g_hy4_usage, "%s", up);
+    else snprintf(g_hy4_usage, sizeof g_hy4_usage, "%s/.coli_usage", snap);
+    int64_t history = rt_load(g_hy4_usage);
+    if (history > 0) fprintf(stderr, "[USAGE] expert history: %lld selections (%s)\n", (long long)history, g_hy4_usage);
+    atexit(hy4_usage_save);
+}
+
+static void model_load(Model *m, const char *snap, int ctx_override, double ram_gb) {
+    memset(m, 0, sizeof(*m));
+    cfg_load(&m->c, snap);
+    Cfg *c = &m->c;
+    c->ctx = ctx_override > 0 ? ctx_override : (c->max_positions < 4096 ? c->max_positions : 4096);
+    if (c->ctx > c->max_positions) c->ctx = c->max_positions;
+
+    st_init(&m->S, snap);
+    engram_load(&m->engram, &m->S, snap);
+
+    mat_load(&m->S, "model.embed_tokens.weight", &m->tok_embd, 1);
+    m->output_norm   = load_vec_f32(&m->S, "model.norm.weight", c->dim, 1);
+    if (c->tie_embeddings || !st_has(&m->S, "lm_head.weight")) {
+        m->lm_head = m->tok_embd; /* shared */
+        c->tie_embeddings = 1;
+    } else {
+        mat_load(&m->S, "lm_head.weight", &m->lm_head, 1);
+    }
+    mat_load(&m->S, "model.hc_head_fn", &m->hc_head_fn, 1);
+    m->hc_head_base  = load_vec_f32(&m->S, "model.hc_head_base", c->hc_mult, 1);
+    m->hc_head_scale = load_vec_f32(&m->S, "model.hc_head_scale", 1, 1);
+
+    char nm[256];
+    int max_heads = c->n_heads > c->swa_n_heads ? c->n_heads : c->swa_n_heads;
+
+    for (int l = 0; l < c->n_layers; l++) {
+        Layer *ly = &m->layers[l];
+        ly->is_swa = c->swa_pattern[l];
+        ly->n_head = ly->is_swa ? c->swa_n_heads : c->n_heads;
+        ly->is_dense = (l < c->first_k_dense);
+        ly->engram_idx = engram_module_of(&m->engram, l);
+
+        snprintf(nm, sizeof(nm), "model.layers.%d.input_layernorm.weight", l);
+        ly->attn_norm = load_vec_f32(&m->S, nm, c->dim, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.post_proj_norm.weight", l);
+        ly->attn_post_norm = load_vec_f32(&m->S, nm, c->dim, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.learnable_sink_param", l);
+        ly->attn_sinks = load_vec_f32(&m->S, nm, ly->n_head, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.post_attention_layernorm.weight", l);
+        ly->ffn_norm = load_vec_f32(&m->S, nm, c->dim, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.post_fc2_norm.weight", l);
+        ly->ffn_post_norm = load_vec_f32(&m->S, nm, c->dim, 1);
+
+        snprintf(nm, sizeof(nm), "model.layers.%d.hc_attn_fn", l); mat_load(&m->S, nm, &ly->hc_attn_fn, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.hc_attn_base", l); ly->hc_attn_base = load_vec_f32(&m->S, nm, 2 * c->hc_mult, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.hc_attn_scale", l); ly->hc_attn_scale = load_vec_f32(&m->S, nm, 2, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.hc_ffn_fn", l); mat_load(&m->S, nm, &ly->hc_ffn_fn, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.hc_ffn_base", l); ly->hc_ffn_base = load_vec_f32(&m->S, nm, 2 * c->hc_mult, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.hc_ffn_scale", l); ly->hc_ffn_scale = load_vec_f32(&m->S, nm, 2, 1);
+
+        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.q_a_proj.weight", l); mat_load(&m->S, nm, &ly->wq_a, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.q_a_layernorm.weight", l); ly->q_a_norm = load_vec_f32(&m->S, nm, c->q_lora, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.q_b_proj.weight", l); mat_load(&m->S, nm, &ly->wq_b, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.kv_a_proj_with_mqa.weight", l); mat_load(&m->S, nm, &ly->wkv_a_mqa, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.kv_a_layernorm.weight", l); ly->kv_a_norm = load_vec_f32(&m->S, nm, c->kv_lora, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.k_b_proj.weight", l); mat_load(&m->S, nm, &ly->wk_b, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.v_b_proj.weight", l); mat_load(&m->S, nm, &ly->wv_b, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.o_proj.weight", l); mat_load(&m->S, nm, &ly->wo, 1);
+        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.linear_gate.weight", l); mat_load(&m->S, nm, &ly->wgate, 1);
+
+        /* Compressed DSA Indexer on sparse layers */
+        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.compressed_indexer.token_key_projection.weight", l);
+        if (c->use_indexer && !ly->is_swa && st_has(&m->S, nm)) {
+            ly->has_indexer = 1;
+            mat_load(&m->S, nm, &ly->idx_k, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.compressed_indexer.token_key_norm.weight", l);
+            ly->idx_k_norm = load_vec_f32(&m->S, nm, c->idx_head_dim, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.compressed_indexer.key_value_projection.weight", l);
+            mat_load(&m->S, nm, &ly->idx_v, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.compressed_indexer.key_gate_projection.weight", l);
+            mat_load(&m->S, nm, &ly->idx_g, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.compressed_indexer.intra_group_ape", l);
+            ly->idx_ape = load_vec_f32(&m->S, nm, (int64_t)c->idx_kpool * c->idx_head_dim, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.compressed_indexer.key_norm.weight", l);
+            ly->idx_pool_norm = load_vec_f32(&m->S, nm, c->idx_head_dim, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.compressed_indexer.query_projection.weight", l);
+            mat_load(&m->S, nm, &ly->idx_q, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.compressed_indexer.head_weight_projection.weight", l);
+            mat_load(&m->S, nm, &ly->idx_proj, 1);
+
+            ly->idx_vg = (float *)xcalloc((size_t)c->ctx * (size_t)(2 * c->idx_head_dim), sizeof(float), "idx_vg");
+            int max_pools = (c->ctx + c->idx_kpool - 1) / c->idx_kpool + 1;
+            ly->idx_pooled = (float *)xcalloc((size_t)max_pools * (size_t)c->idx_head_dim, sizeof(float), "idx_pooled");
+        }
+
+        /* Engram layer weights */
+        if (ly->engram_idx >= 0) {
+            snprintf(nm, sizeof(nm), "model.layers.%d.engram.kv.weight", l); mat_load(&m->S, nm, &ly->eng_kv, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.engram.kv_b.weight", l);
+            ly->eng_kv_b = load_vec_f32(&m->S, nm, (int64_t)(c->hc_mult + 1) * c->dim, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.engram.gate.weight", l);
+            ly->eng_gate = load_vec_f32(&m->S, nm, (int64_t)c->hc_mult * c->dim, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.engram.lookup_norm.weight", l);
+            ly->eng_lookup_norm = load_vec_f32(&m->S, nm, (int64_t)m->engram.n_cols * m->engram.head_dim, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.engram.pre_gamma.weight", l);
+            ly->eng_pre_gamma = load_vec_f32(&m->S, nm, c->dim, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.engram.hc_scale.weight", l);
+            ly->eng_hc_scale = load_vec_f32(&m->S, nm, (int64_t)c->hc_mult * c->dim, 1);
+        }
+
+        /* Dense FFN vs LatentMoE */
+        if (ly->is_dense) {
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.gate_proj.weight", l); mat_load(&m->S, nm, &ly->ffn_gate, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.up_proj.weight", l);   mat_load(&m->S, nm, &ly->ffn_up, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.down_proj.weight", l); mat_load(&m->S, nm, &ly->ffn_down, 1);
+        } else {
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.gate.weight", l); mat_load(&m->S, nm, &ly->router, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.gate.e_score_correction_bias", l);
+            ly->router_bias = load_vec_f32(&m->S, nm, c->n_routed, 0);
+            if (c->routed_latent > 0) {
+                snprintf(nm, sizeof(nm), "model.layers.%d.mlp.routed_expert_down_proj.weight", l);
+                mat_load(&m->S, nm, &ly->routed_down, 1);
+                snprintf(nm, sizeof(nm), "model.layers.%d.mlp.routed_expert_up_proj.weight", l);
+                mat_load(&m->S, nm, &ly->routed_up, 1);
+            }
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.shared_experts.gate_proj.weight", l); mat_load(&m->S, nm, &ly->sh_gate, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.shared_experts.up_proj.weight", l);   mat_load(&m->S, nm, &ly->sh_up, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.shared_experts.down_proj.weight", l); mat_load(&m->S, nm, &ly->sh_down, 1);
+        }
+
+        /* Latent KV cache: ring buffer of sliding_window for SWA, full ctx for sparse */
+        ly->kv_cap = ly->is_swa ? (c->sliding_window < c->ctx ? c->sliding_window : c->ctx) : c->ctx;
+        if (ly->kv_cap < 1) ly->kv_cap = 1;
+        ly->kv_cache = (float *)xcalloc((size_t)ly->kv_cap * (size_t)(c->kv_lora + c->qk_rope), sizeof(float), "kv_cache");
+    }
+
+    /* Size LRU expert cache from RAM budget (default 8 GiB, min 2 * n_activated) */
+    int min_slots = c->n_activated > 0 ? c->n_activated * 2 : 16;
+    int max_total_exps = (c->n_layers - c->first_k_dense) * c->n_routed;
+    if (max_total_exps < 1) max_total_exps = 1;
+    int latent_w = c->routed_latent > 0 ? c->routed_latent : c->dim;
+    size_t est_exp_bytes = (size_t)3 * (size_t)latent_w * (size_t)c->moe_inter;
+    if (est_exp_bytes < 4096) est_exp_bytes = 4096;
+    double budget_bytes = (ram_gb > 0.0 ? ram_gb : 8.0) * 1e9;
+    int slots = (int)(budget_bytes / (double)est_exp_bytes);
+    if (slots < min_slots) slots = min_slots;
+    if (slots > max_total_exps) slots = max_total_exps;
+    ecache_init(&m->ecache, slots);
+
+    /* Allocate scratch buffers */
+    int max_ff = c->inter > c->moe_inter * (c->n_shared > 0 ? c->n_shared : 1)
+                 ? c->inter : c->moe_inter * (c->n_shared > 0 ? c->n_shared : 1);
+    if (max_ff < c->dim) max_ff = c->dim;
+    m->tok_history   = (int *)xcalloc((size_t)c->ctx, sizeof(int), "tok_history");
+    /* COLI_PREFILL_CHUNK: prompt tokens read together, layer by layer (1 = a token at a time) */
+    const char *pc = getenv("COLI_PREFILL_CHUNK");
+    const int P = m->rows_cap = pc && atoi(pc) > 0 ? (atoi(pc) < c->ctx ? atoi(pc) : c->ctx) : (c->ctx < 64 ? c->ctx : 64);
+    const int k_cap = c->n_activated > 64 ? 64 : (c->n_activated > 0 ? c->n_activated : 1);
+    m->hc_rows       = (float *)xmalloc((size_t)P * (size_t)c->hc_mult * (size_t)c->dim * sizeof(float), "hc_rows");
+    m->x_hc          = m->hc_rows;
+    m->rows_cur      = (float *)xmalloc((size_t)P * (size_t)c->dim * sizeof(float), "rows_cur");
+    m->rows_sub      = (float *)xmalloc((size_t)P * (size_t)c->dim * sizeof(float), "rows_sub");
+    m->rows_post     = (float *)xmalloc((size_t)P * HY4_MAX_HC * sizeof(float), "rows_post");
+    m->top_id        = (int *)xmalloc((size_t)P * (size_t)k_cap * sizeof(int), "top_id");
+    m->top_w         = (float *)xmalloc((size_t)P * (size_t)k_cap * sizeof(float), "top_w");
+    m->pair_done     = (uint8_t *)xmalloc((size_t)P * (size_t)k_cap, "pair_done");
+    m->pair_ix       = (int *)xmalloc((size_t)P * sizeof(int), "pair_ix");
+    m->ex_x          = (float *)xmalloc((size_t)P * (size_t)latent_w * sizeof(float), "ex_x");
+    m->ex_y          = (float *)xmalloc((size_t)P * (size_t)latent_w * sizeof(float), "ex_y");
+    m->pair_out      = (float *)xmalloc((size_t)P * (size_t)k_cap * (size_t)latent_w * sizeof(float), "pair_out");
+    m->taken         = (uint8_t *)xcalloc((size_t)P * (size_t)k_cap, 1, "taken");
+    m->dev_rows      = (const float **)xcalloc((size_t)P * (size_t)k_cap, sizeof(float *), "dev_rows");
+    m->x_cur         = (float *)xmalloc((size_t)c->dim * sizeof(float), "x_cur");
+    m->x_sub         = (float *)xmalloc((size_t)c->dim * sizeof(float), "x_sub");
+    m->hc_flat       = (float *)xmalloc((size_t)c->hc_mult * (size_t)c->dim * sizeof(float), "hc_flat");
+    m->hc_mix        = (float *)xmalloc((size_t)(2 * c->hc_mult) * sizeof(float), "hc_mix");
+    m->qr            = (float *)xmalloc((size_t)P * (size_t)c->q_lora * sizeof(float), "qr");
+    m->q_all         = (float *)xmalloc((size_t)P * (size_t)max_heads * (size_t)c->qk_dim * sizeof(float), "q_all");
+    m->q_abs         = (float *)xmalloc((size_t)max_heads * (size_t)c->kv_lora * sizeof(float), "q_abs");
+    m->kv_a          = (float *)xmalloc((size_t)P * (size_t)(c->kv_lora + c->qk_rope) * sizeof(float), "kv_a");
+    m->attn_out      = (float *)xmalloc((size_t)P * (size_t)max_heads * (size_t)c->v_dim * sizeof(float), "attn_out");
+    m->attn_gate     = (float *)xmalloc((size_t)P * (size_t)max_heads * (size_t)c->v_dim * sizeof(float), "attn_gate");
+    m->scores        = (float *)xmalloc((size_t)c->ctx * sizeof(float), "scores");
+    m->ffn_g         = (float *)xmalloc((size_t)P * (size_t)max_ff * sizeof(float), "ffn_g");
+    m->ffn_u         = (float *)xmalloc((size_t)P * (size_t)max_ff * sizeof(float), "ffn_u");
+    m->ffn_h         = (float *)xmalloc((size_t)P * (size_t)max_ff * sizeof(float), "ffn_h");
+    m->router_logits = (float *)xmalloc((size_t)P * (size_t)(c->n_routed > 0 ? c->n_routed : 1) * sizeof(float), "router_logits");
+    m->latent_in     = (float *)xmalloc((size_t)P * (size_t)latent_w * sizeof(float), "latent_in");
+    m->latent_acc    = (float *)xmalloc((size_t)P * (size_t)latent_w * sizeof(float), "latent_acc");
+    if (m->engram.active) {
+        m->eng_r      = (float *)xmalloc((size_t)m->engram.n_cols * (size_t)m->engram.head_dim * sizeof(float), "eng_r");
+        m->eng_kv_out = (float *)xmalloc((size_t)(c->hc_mult + 1) * (size_t)c->dim * sizeof(float), "eng_kv_out");
+    }
+    if (c->use_indexer) {
+        m->idx_q_buf  = (float *)xmalloc((size_t)c->idx_n_heads * (size_t)c->idx_head_dim * sizeof(float), "idx_q");
+        m->idx_k_buf  = (float *)xmalloc((size_t)c->idx_head_dim * sizeof(float), "idx_k");
+        m->idx_w_buf  = (float *)xmalloc((size_t)c->idx_n_heads * sizeof(float), "idx_w");
+        int max_pools = (c->ctx + c->idx_kpool - 1) / c->idx_kpool + 1;
+        m->idx_scores = (float *)xmalloc((size_t)max_pools * sizeof(float), "idx_scores");
+        m->sel_toks   = (int *)xmalloc((size_t)c->ctx * sizeof(int), "sel_toks");
+    }
+
+    hy4_usage_init(m, snap);
+
+#ifdef COLI_CUDA
+    {
+        const char *cu_env = getenv("COLI_CUDA");
+        if (cu_env && atoi(cu_env) != 0) {
+            int dev = 0;
+            const char *gpus = getenv("COLI_GPUS");
+            if (gpus && *gpus) dev = atoi(gpus);
+            if (coli_cuda_init(&dev, 1)) {
+                m->cu_on = 1;
+                m->cu_dev = coli_cuda_device_at(0);
+                g_hy4_cu_dev = m->cu_dev;
+
+                size_t free_b = 0, total_b = 0;
+                coli_cuda_mem_info(m->cu_dev, &free_b, &total_b);
+                size_t reserve_b = (2ULL << 30);
+                if (total_b > 0 && total_b < (4ULL << 30)) reserve_b = total_b / 4;
+
+                /* Upload resident trunk matrices while free VRAM > reserve */
+                Mat *trunk_mats[HY4_MAX_LAYERS * 24 + 4];
+                int n_tm = 0;
+                trunk_mats[n_tm++] = &m->lm_head;
+                trunk_mats[n_tm++] = &m->hc_head_fn;
+                for (int l = 0; l < c->n_layers; l++) {
+                    Layer *ly = &m->layers[l];
+                    trunk_mats[n_tm++] = &ly->wq_a;
+                    trunk_mats[n_tm++] = &ly->wq_b;
+                    trunk_mats[n_tm++] = &ly->wkv_a_mqa;
+                    trunk_mats[n_tm++] = &ly->wo;
+                    trunk_mats[n_tm++] = &ly->wgate;
+                    trunk_mats[n_tm++] = &ly->hc_attn_fn;
+                    trunk_mats[n_tm++] = &ly->hc_ffn_fn;
+                    if (ly->has_indexer) {
+                        trunk_mats[n_tm++] = &ly->idx_q;
+                        trunk_mats[n_tm++] = &ly->idx_k;
+                        trunk_mats[n_tm++] = &ly->idx_v;
+                        trunk_mats[n_tm++] = &ly->idx_g;
+                        trunk_mats[n_tm++] = &ly->idx_proj;
+                    }
+                    if (ly->engram_idx >= 0) {
+                        trunk_mats[n_tm++] = &ly->eng_kv;
+                    }
+                    if (ly->is_dense) {
+                        trunk_mats[n_tm++] = &ly->ffn_gate;
+                        trunk_mats[n_tm++] = &ly->ffn_up;
+                        trunk_mats[n_tm++] = &ly->ffn_down;
+                    } else {
+                        trunk_mats[n_tm++] = &ly->router;
+                        if (c->routed_latent > 0) {
+                            trunk_mats[n_tm++] = &ly->routed_down;
+                            trunk_mats[n_tm++] = &ly->routed_up;
+                        }
+                        trunk_mats[n_tm++] = &ly->sh_gate;
+                        trunk_mats[n_tm++] = &ly->sh_up;
+                        trunk_mats[n_tm++] = &ly->sh_down;
+                    }
+                }
+                /* each trunk matrix's device footprint, its allocations rounded as the allocator rounds them */
+                size_t need[HY4_MAX_LAYERS * 24 + 4], dense_b = 0;
+                for (int i = 0; i < n_tm; i++) {
+                    const Mat *w = trunk_mats[i];
+                    const size_t q4 = (size_t)w->rows * (size_t)((w->cols + 1) / 2);
+                    need[i] = w->kind == MAT_I4G ? coli_cuda_alloc_footprint(q4) + coli_cuda_alloc_footprint(w->nbytes - q4)
+                                                 : coli_cuda_alloc_footprint(w->nbytes);
+                    dense_b += need[i];
+                }
+
+                /* The routed experts: the shared CUDA tier (cu_tier.h) first, told how much the
+                 * trunk will take after it, so it sizes itself from what is left and never has
+                 * the trunk run the card out of memory. It holds the experts in their file
+                 * form, runs every resident expert of a layer step (all of a prompt chunk's
+                 * rows) in one batch with the clamped SwiGLU, and takes the experts the CPU
+                 * computes as they pass. Its host pool is off unless asked for
+                 * (COLI_VK_TIER_HOST): the experts it leaves come from the engine's RAM cache. */
+                VktFmt *lgu = NULL, *ldn = NULL;
+                int moe_l = -1, forms_ok = c->n_routed > 0;
+                if (forms_ok) {
+                    lgu = (VktFmt *)xcalloc((size_t)c->n_layers, sizeof(VktFmt), "tier forms");
+                    ldn = (VktFmt *)xcalloc((size_t)c->n_layers, sizeof(VktFmt), "tier forms");
+                    for (int l = c->first_k_dense; l < c->n_layers && forms_ok; l++) {
+                        forms_ok = hy4_tier_form(&m->S, l, "gate_proj", &lgu[l]) && hy4_tier_form(&m->S, l, "down_proj", &ldn[l]);
+                        if (moe_l < 0) moe_l = l;
+                    }
+                    for (int l = 0; forms_ok && l < c->first_k_dense; l++) { lgu[l] = lgu[moe_l]; ldn[l] = ldn[moe_l]; }
+                }
+                if (forms_ok && moe_l >= 0 && cut_wanted()) {
+                    if (!getenv("COLI_VK_TIER_HOST")) setenv("COLI_VK_TIER_HOST", "0", 1);
+                    const int k_cap = c->n_activated > 64 ? 64 : c->n_activated;
+                    const int lat_w = c->routed_latent > 0 ? c->routed_latent : c->dim;
+                    VktConfig vc = {.engine = "hy4_flash", .layers = c->n_layers, .experts = c->n_routed,
+                                    .hidden = lat_w, .inter = c->moe_inter, .topk = k_cap,
+                                    .gate_up = lgu[moe_l], .down = ldn[moe_l], .layer_gate_up = lgu, .layer_down = ldn,
+                                    .act = VKT_ACT_SWIGLU, .act_limit = c->swiglu_limit,
+                                    .max_rows = m->rows_cap * k_cap,
+                                    .ram_reserve = (size_t)m->ecache.cap * est_exp_bytes,
+                                    .dense_bytes = dense_b + reserve_b};
+                    m->cu_tier = cut_init(&vc, rt_counts_all());
+                }
+                /* warm start: the history's experts (and, with COLI_VK_TIER_FILL, more) read in
+                 * parallel and put before the first prompt; COLI_VK_TIER_WARM=0 lets the tier
+                 * fill as experts pass by */
+                const char *warm = getenv("COLI_VK_TIER_WARM");
+                if (m->cu_tier && !(warm && *warm == '0')) {
+                    const int all = c->n_layers * c->n_routed;
+                    int *pl = (int *)xmalloc((size_t)all * sizeof(int), "warm layers");
+                    int *pe = (int *)xmalloc((size_t)all * sizeof(int), "warm experts");
+                    const int n = cut_plan(pl, pe, all);
+                    const double t0 = now_s();
+                    #pragma omp parallel for schedule(dynamic, 1)
+                    for (int i = 0; i < n; i++) {
+                        ExpSlot tmp;
+                        memset(&tmp, 0, sizeof tmp);
+                        char nm[256];
+                        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.gate_proj.weight", pl[i], pe[i]);
+                        mat_load(&m->S, nm, &tmp.gate, 1);
+                        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.up_proj.weight", pl[i], pe[i]);
+                        mat_load(&m->S, nm, &tmp.up, 1);
+                        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.down_proj.weight", pl[i], pe[i]);
+                        mat_load(&m->S, nm, &tmp.down, 1);
+                        VktExpertSrc vs = hy4_tier_src(&tmp);
+                        cut_put(pl[i], pe[i], &vs);
+                        mat_free(&tmp.gate); mat_free(&tmp.up); mat_free(&tmp.down);
+                    }
+                    if (n > 0) { cut_put_done(); cut_warm_report("hy4_flash", n, now_s() - t0); }
+                    free(pl); free(pe);
+                }
+                free(lgu); free(ldn);   /* read during cut_init only */
+
+                size_t fb = 0, tb = 0;
+                for (int i = 0; i < n_tm; i++) {
+                    Mat *w = trunk_mats[i];
+                    int fmt = 0, gs = 0;
+                    const void *wp = NULL;
+                    const float *sp = NULL;
+                    if (w->cu || !mat_cu_params(w, &fmt, &wp, &sp, &gs)) continue;
+                    if (!coli_cuda_mem_info(m->cu_dev, &fb, &tb) || fb <= reserve_b + need[i])
+                        continue;
+                    if (coli_cuda_tensor_upload_g(&w->cu, wp, sp, fmt, w->cols, w->rows, m->cu_dev, gs)) {
+                        m->cu_trunk_count++;
+                        m->cu_trunk_bytes += coli_cuda_tensor_bytes(w->cu);
+                    }
+                }
+                coli_cuda_mem_info(m->cu_dev, &fb, &tb);
+                fprintf(stderr, "[hy4] CUDA: trunk %zu of %d matrices (%.2f of %.2f GB), routed experts %s; %.2f GB free\n",
+                        m->cu_trunk_count, n_tm, m->cu_trunk_bytes / 1e9, dense_b / 1e9,
+                        m->cu_tier ? "on the CUDA tier" : "on the CPU", fb / 1e9);
+            } else {
+                fprintf(stderr, "[hy4] COLI_CUDA=1 requested but CUDA init failed; falling back to CPU\n");
+            }
+        }
+    }
+#endif
+}
+
+static void model_free(Model *m) {
+    if (!m) return;
+    Cfg *c = &m->c;
+#ifdef COLI_CUDA
+    if (m->cu_tier) cut_shutdown();   /* before the device goes (model_free's end) */
+#endif
+    if (c->tie_embeddings) {
+#ifdef COLI_CUDA
+        if (m->lm_head.cu) { coli_cuda_tensor_free(m->lm_head.cu); m->lm_head.cu = NULL; }
+#endif
+        memset(&m->lm_head, 0, sizeof(m->lm_head));
+    } else {
+        mat_free(&m->lm_head);
+    }
+    mat_free(&m->tok_embd);
+    mat_free(&m->hc_head_fn);
+    free(m->hc_head_base);
+    free(m->hc_head_scale);
+    free(m->output_norm);
+    for (int l = 0; l < c->n_layers; l++) {
+        Layer *ly = &m->layers[l];
+        free(ly->attn_norm); free(ly->attn_post_norm); free(ly->attn_sinks);
+        free(ly->ffn_norm); free(ly->ffn_post_norm);
+        mat_free(&ly->hc_attn_fn); free(ly->hc_attn_base); free(ly->hc_attn_scale);
+        mat_free(&ly->hc_ffn_fn);  free(ly->hc_ffn_base);  free(ly->hc_ffn_scale);
+        mat_free(&ly->wq_a); free(ly->q_a_norm); mat_free(&ly->wq_b);
+        mat_free(&ly->wkv_a_mqa); free(ly->kv_a_norm);
+        mat_free(&ly->wk_b); mat_free(&ly->wv_b); mat_free(&ly->wo); mat_free(&ly->wgate);
+        mat_free(&ly->idx_k); free(ly->idx_k_norm); mat_free(&ly->idx_v); mat_free(&ly->idx_g);
+        free(ly->idx_ape); free(ly->idx_pool_norm); mat_free(&ly->idx_q); mat_free(&ly->idx_proj);
+        free(ly->idx_vg); free(ly->idx_pooled);
+        mat_free(&ly->eng_kv); free(ly->eng_kv_b); free(ly->eng_gate);
+        free(ly->eng_lookup_norm); free(ly->eng_pre_gamma); free(ly->eng_hc_scale);
+        mat_free(&ly->ffn_gate); mat_free(&ly->ffn_up); mat_free(&ly->ffn_down);
+        mat_free(&ly->router); free(ly->router_bias);
+        mat_free(&ly->routed_down); mat_free(&ly->routed_up);
+        mat_free(&ly->sh_gate); mat_free(&ly->sh_up); mat_free(&ly->sh_down);
+        free(ly->kv_cache);
+    }
+    ecache_free(&m->ecache);
+    engram_free(&m->engram);
+    st_destroy(&m->S);
+    free(m->tok_history);
+    free(m->hc_rows); free(m->rows_cur); free(m->rows_sub); free(m->rows_post);
+    free(m->top_id); free(m->top_w); free(m->pair_done); free(m->pair_ix);
+    free(m->ex_x); free(m->ex_y); free(m->pair_out); free(m->taken); free((void *)m->dev_rows);
+    free(m->x_cur); free(m->x_sub); free(m->hc_flat); free(m->hc_mix);
+    free(m->qr); free(m->q_all); free(m->q_abs); free(m->kv_a);
+    free(m->attn_out); free(m->attn_gate); free(m->scores);
+    free(m->ffn_g); free(m->ffn_u); free(m->ffn_h);
+    free(m->router_logits); free(m->latent_in); free(m->latent_acc);
+    free(m->eng_r); free(m->eng_kv_out);
+    free(m->idx_q_buf); free(m->idx_k_buf); free(m->idx_w_buf); free(m->idx_scores); free(m->sel_toks);
+#ifdef COLI_CUDA
+    if (m->cu_on) coli_cuda_shutdown();
+#endif
+}
+
+/* ----------------------------------------------------------- forward pass ---- */
+
+static void apply_hc_pre(Model *m, const Mat *fn, const float *scale, const float *base,
+                         float *cur_out, float *post_out) {
+    const Cfg *c = &m->c;
+    const int hc = c->hc_mult, D = c->dim;
+    rms_norm(m->hc_flat, m->x_hc, NULL, hc * D, c->rms_norm_eps);
+    mat_mul(m->hc_mix, fn, m->hc_flat, 1);
+    float pre[HY4_MAX_HC];
+    for (int h = 0; h < hc; h++) {
+        pre[h]      = sigmoidf(m->hc_mix[h]      * scale[0] + base[h])      + c->hc_eps;
+        post_out[h] = sigmoidf(m->hc_mix[hc + h] * scale[1] + base[hc + h]) * c->hc_magnitude + c->hc_eps;
+    }
+    memset(cur_out, 0, (size_t)D * sizeof(float));
+    for (int h = 0; h < hc; h++) {
+        const float *xh = m->x_hc + (size_t)h * (size_t)D;
+        float w = pre[h];
+        for (int d = 0; d < D; d++) cur_out[d] += xh[d] * w;
+    }
+}
+
+static void apply_hc_post(Model *m, const float *y, const float *post) {
+    const int hc = m->c.hc_mult, D = m->c.dim;
+    for (int h = 0; h < hc; h++) {
+        float *xh = m->x_hc + (size_t)h * (size_t)D;
+        float w = post[h];
+        for (int d = 0; d < D; d++) xh[d] += y[d] * w;
+    }
+}
+
+static void apply_hc_head(Model *m, float *cur_out) {
+    const Cfg *c = &m->c;
+    const int hc = c->hc_mult, D = c->dim;
+    rms_norm(m->hc_flat, m->x_hc, NULL, hc * D, c->rms_norm_eps);
+    mat_mul(m->hc_mix, &m->hc_head_fn, m->hc_flat, 1);
+    memset(cur_out, 0, (size_t)D * sizeof(float));
+    for (int h = 0; h < hc; h++) {
+        float w = sigmoidf(m->hc_mix[h] * m->hc_head_scale[0] + m->hc_head_base[h]) + c->hc_eps;
+        const float *xh = m->x_hc + (size_t)h * (size_t)D;
+        for (int d = 0; d < D; d++) cur_out[d] += xh[d] * w;
+    }
+}
+
+static void apply_engram(Model *m, Layer *ly, int pos) {
+    Engram *eg = &m->engram;
+    const Cfg *c = &m->c;
+    const int e = ly->engram_idx;
+    const int n_gram = eg->max_ngram, n_head = eg->n_heads, hdim = eg->head_dim;
+    const int hc = c->hc_mult, D = c->dim;
+
+    /* Hash token window [pos, pos-1, ..., pos-(n_gram-1)] */
+    int tok0 = m->tok_history[pos];
+    int dead = (tok0 < 0 || tok0 >= eg->token_map_len);
+    uint64_t toks[HY4_MAX_NGRAM];
+    toks[0] = (uint64_t)(dead ? eg->pad_id : eg->token_map[tok0]);
+    for (int s = 1; s < n_gram; s++) {
+        if (pos - s < 0) {
+            toks[s] = (uint64_t)eg->pad_id;
+        } else {
+            int tp = m->tok_history[pos - s];
+            toks[s] = (uint64_t)((tp < 0 || tp >= eg->token_map_len) ? eg->pad_id : eg->token_map[tp]);
+        }
+    }
+    if (dead) return; /* matches hy-v4-flash.cpp: dead token contributes 0 */
+
+    uint64_t rolling = toks[0] * eg->mult[e][0];
+    for (int o = 1; o < n_gram; o++) {
+        rolling ^= toks[o] * eg->mult[e][o];
+        for (int h = 0; h < n_head; h++) {
+            int col = (o - 1) * n_head + h;
+            int64_t rid = (int64_t)(rolling % eg->primes[e][col] + eg->offsets[e][col]);
+            float *dst = m->eng_r + (size_t)col * (size_t)hdim;
+            engram_read_row(eg, rid, dst);
+            rms_norm(dst, dst, ly->eng_lookup_norm + (size_t)col * (size_t)hdim, hdim, HY4_ENGRAM_EPS);
+        }
+    }
+
+    /* Fused key/value projection + bias */
+    mat_mul(m->eng_kv_out, &ly->eng_kv, m->eng_r, 1);
+    for (int i = 0; i < (hc + 1) * D; i++) m->eng_kv_out[i] += ly->eng_kv_b[i];
+
+    const float *val = m->eng_kv_out + (size_t)hc * (size_t)D;
+    float *signal = m->x_sub; /* reuse scratch [D] */
+    rms_norm(signal, val, ly->eng_pre_gamma, D, HY4_ENGRAM_EPS);
+
+    float inv_sqrt_d = 1.0f / sqrtf((float)D);
+    float *nx = m->x_cur; /* scratch [D] */
+    float *nk = m->ffn_h; /* scratch [D] */
+    for (int h = 0; h < hc; h++) {
+        float *xh = m->x_hc + (size_t)h * (size_t)D;
+        const float *kh = m->eng_kv_out + (size_t)h * (size_t)D;
+        const float *egw = ly->eng_gate + (size_t)h * (size_t)D;
+        const float *hsc = ly->eng_hc_scale + (size_t)h * (size_t)D;
+        rms_norm(nx, xh, NULL, D, HY4_ENGRAM_EPS);
+        rms_norm(nk, kh, NULL, D, HY4_ENGRAM_EPS);
+        double dot = 0.0;
+        for (int d = 0; d < D; d++) dot += (double)nx[d] * (double)nk[d] * (double)egw[d];
+        float fd = (float)dot * inv_sqrt_d;
+        float mag = sqrtf(fabsf(fd) > 1e-6f ? fabsf(fd) : 1e-6f);
+        float gate = sigmoidf(fd < 0.0f ? -mag : mag);
+        for (int d = 0; d < D; d++) xh[d] += signal[d] * (gate + hsc[d]);
+    }
+}
+
+/* Compressed DSA Indexer: updates pooled keys and fills sel_toks[0..n_sel-1]. */
+static int run_compressed_indexer(Model *m, Layer *ly, const float *cur, const float *qr,
+                                  int pos, float freq_base) {
+    const Cfg *c = &m->c;
+    const int n_idx = c->idx_head_dim, n_ih = c->idx_n_heads, kpool = c->idx_kpool;
+    const int n_nope = n_idx - c->qk_rope;
+
+    /* iq = qr @ idx_q^T -> [n_ih, n_idx], rotate trailing qk_rope dims */
+    mat_mul(m->idx_q_buf, &ly->idx_q, qr, 1);
+    for (int h = 0; h < n_ih; h++)
+        rope_neox(m->idx_q_buf + (size_t)h * (size_t)n_idx + n_nope, c->qk_rope, pos, freq_base);
+
+    /* ik = rms_norm(cur @ idx_k^T, idx_k_norm) */
+    mat_mul(m->idx_k_buf, &ly->idx_k, cur, 1);
+    rms_norm(m->idx_k_buf, m->idx_k_buf, ly->idx_k_norm, n_idx, c->rms_norm_eps);
+
+    /* iv, ig stored at idx_vg[pos] */
+    float *vg = ly->idx_vg + (size_t)pos * (size_t)(2 * n_idx);
+    mat_mul(vg,         &ly->idx_v, m->idx_k_buf, 1);
+    mat_mul(vg + n_idx, &ly->idx_g, m->idx_k_buf, 1);
+
+    /* Pool any newly completed group of kpool tokens */
+    int n_complete = (pos + 1) / kpool;
+    while (ly->idx_n_pooled < n_complete) {
+        int g = ly->idx_n_pooled;
+        float *dst = ly->idx_pooled + (size_t)g * (size_t)n_idx;
+        for (int d = 0; d < n_idx; d++) {
+            float lmax = -1e30f;
+            float lg[16];
+            for (int k = 0; k < kpool; k++) {
+                const float *vgt = ly->idx_vg + (size_t)(g * kpool + k) * (size_t)(2 * n_idx);
+                lg[k] = vgt[n_idx + d] + ly->idx_ape[k * n_idx + d];
+                if (lg[k] > lmax) lmax = lg[k];
+            }
+            float denom = 0.0f;
+            for (int k = 0; k < kpool; k++) { lg[k] = expf(lg[k] - lmax); denom += lg[k]; }
+            float acc = 0.0f;
+            for (int k = 0; k < kpool; k++) {
+                const float *vgt = ly->idx_vg + (size_t)(g * kpool + k) * (size_t)(2 * n_idx);
+                acc += (lg[k] / denom) * vgt[d];
+            }
+            dst[d] = acc;
+        }
+        rms_norm(dst, dst, ly->idx_pool_norm, n_idx, c->rms_norm_eps);
+        rope_neox(dst + n_nope, c->qk_rope, g * kpool, freq_base);
+        ly->idx_n_pooled++;
+    }
+
+    /* History groups strictly before current group */
+    int cur_g = pos / kpool;
+    int n_hist = cur_g;
+    int max_hist_keep = c->idx_topk / kpool - (c->idx_select_tail ? 1 : 0);
+    if (max_hist_keep < 0) max_hist_keep = 0;
+
+    if (n_hist <= max_hist_keep) {
+        /* Every causal token fits in the budget */
+        for (int t = 0; t <= pos; t++) m->sel_toks[t] = t;
+        return pos + 1;
+    }
+
+    /* Score each history group */
+    mat_mul(m->idx_w_buf, &ly->idx_proj, cur, 1);
+    float w_scale = 1.0f / sqrtf((float)(n_idx * n_ih));
+    for (int h = 0; h < n_ih; h++) m->idx_w_buf[h] *= w_scale;
+
+    for (int g = 0; g < n_hist; g++) {
+        const float *pk = ly->idx_pooled + (size_t)g * (size_t)n_idx;
+        float sc = 0.0f;
+        for (int h = 0; h < n_ih; h++) {
+            const float *qh = m->idx_q_buf + (size_t)h * (size_t)n_idx;
+            float dot = 0.0f;
+            for (int d = 0; d < n_idx; d++) dot += qh[d] * pk[d];
+            if (dot > 0.0f) sc += dot * m->idx_w_buf[h];
+        }
+        m->idx_scores[g] = sc;
+    }
+
+    /* Pick top max_hist_keep groups */
+    int n_sel = 0;
+    uint8_t *picked = (uint8_t *)xcalloc((size_t)n_hist, 1, "idx picked");
+    for (int k = 0; k < max_hist_keep; k++) {
+        int best_g = -1;
+        float best_s = -1e30f;
+        for (int g = 0; g < n_hist; g++) {
+            if (!picked[g] && m->idx_scores[g] > best_s) { best_s = m->idx_scores[g]; best_g = g; }
+        }
+        if (best_g < 0) break;
+        picked[best_g] = 1;
+    }
+    for (int g = 0; g < n_hist; g++) {
+        if (picked[g]) {
+            for (int k = 0; k < kpool; k++) m->sel_toks[n_sel++] = g * kpool + k;
+        }
+    }
+    free(picked);
+
+    /* Force current group tail */
+    if (c->idx_select_tail) {
+        for (int t = cur_g * kpool; t <= pos; t++) m->sel_toks[n_sel++] = t;
+    }
+    return n_sel;
+}
+
+/* Attention for S consecutive rows at positions pos0.. (cur, out: [S][dim]). The projections
+ * run over all S rows at once; the per-row part (RoPE, the KV write, the indexer, the
+ * attention itself) runs row by row in order, so row s sees the KV of rows < s exactly as a
+ * token-by-token pass would. Each projection row is its own dot (the CPU kernels quantize
+ * and reduce a row on its own), so S rows give the bits of S single-row calls on the CPU. */
+static void apply_attention(Model *m, Layer *ly, const float *cur, float *out, int pos0, int S) {
+    const Cfg *c = &m->c;
+    const int nh = ly->n_head;
+    const int kv_lora = c->kv_lora, qk_nope = c->qk_nope, qk_rope = c->qk_rope;
+    const int qk_dim = c->qk_dim, v_dim = c->v_dim;
+    const int kv_stride = kv_lora + qk_rope;
+    const float freq_base = ly->is_swa ? c->rope_theta_swa : c->rope_theta_sparse;
+    const float kq_scale = 1.0f / sqrtf((float)qk_dim);
+    const int attn_w = nh * v_dim;
+
+    /* 1. Q projections + norm, 2. KV latent: every row */
+    mat_mul(m->qr, &ly->wq_a, cur, S);
+    for (int s = 0; s < S; s++)
+        rms_norm(m->qr + (size_t)s * c->q_lora, m->qr + (size_t)s * c->q_lora, ly->q_a_norm, c->q_lora, c->rms_norm_eps);
+    mat_mul(m->q_all, &ly->wq_b, m->qr, S);
+    mat_mul(m->kv_a, &ly->wkv_a_mqa, cur, S);
+
+    for (int s = 0; s < S; s++) {
+    const int pos = pos0 + s;
+    const float *cur_s = cur + (size_t)s * c->dim;
+    float *qr = m->qr + (size_t)s * c->q_lora;
+    float *q_all = m->q_all + (size_t)s * (size_t)nh * (size_t)qk_dim;
+    float *kv_a = m->kv_a + (size_t)s * (size_t)kv_stride;
+    float *attn_out = m->attn_out + (size_t)s * (size_t)attn_w;
+
+    /* RoPE key */
+    float *kv_cmpr = kv_a;
+    float *k_pe    = kv_a + kv_lora;
+    rms_norm(kv_cmpr, kv_cmpr, ly->kv_a_norm, kv_lora, c->rms_norm_eps);
+    rope_neox(k_pe, qk_rope, pos, freq_base);
+
+    /* Store [kv_cmpr | k_pe] into KV cache */
+    int slot = ly->is_swa ? (pos % ly->kv_cap) : pos;
+    memcpy(ly->kv_cache + (size_t)slot * (size_t)kv_stride, kv_a, (size_t)kv_stride * sizeof(float));
+
+    /* 3. Rotate q_pe and absorb q_nope through wk_b:
+     *    wk_b has logical shape [nh, kv_lora, qk_nope] (stored as Mat rows = nh*kv_lora, cols = qk_nope). */
+    for (int h = 0; h < nh; h++) {
+        float *qh = q_all + (size_t)h * (size_t)qk_dim;
+        rope_neox(qh + qk_nope, qk_rope, pos, freq_base);
+    }
+
+    /* Dequant/multiply wk_b per head: q_abs[h, r] = dot(wk_b[h, r, :], q_nope[h, :]) */
+    #pragma omp parallel for schedule(static)
+    for (int h = 0; h < nh; h++) {
+        const float *qn = q_all + (size_t)h * (size_t)qk_dim;
+        float *qa = m->q_abs + (size_t)h * (size_t)kv_lora;
+        if (ly->wk_b.kind == MAT_F32) {
+            const float *wb = ly->wk_b.f32 + (size_t)h * (size_t)kv_lora * (size_t)qk_nope;
+            for (int r = 0; r < kv_lora; r++) {
+                const float *row = wb + (size_t)r * (size_t)qk_nope;
+                float a = 0.0f;
+                for (int d = 0; d < qk_nope; d++) a += row[d] * qn[d];
+                qa[r] = a;
+            }
+        } else {
+            float row_buf[512];
+            for (int r = 0; r < kv_lora; r++) {
+                mat_get_row(row_buf, &ly->wk_b, h * kv_lora + r);
+                float a = 0.0f;
+                for (int d = 0; d < qk_nope; d++) a += row_buf[d] * qn[d];
+                qa[r] = a;
+            }
+        }
+    }
+
+    /* 4. Determine attended positions */
+    int n_att = 0;
+    const int *att_list = NULL;
+    int t_start = 0;
+    if (ly->is_swa) {
+        t_start = pos - c->sliding_window + 1;
+        if (t_start < 0) t_start = 0;
+        n_att = pos - t_start + 1;
+    } else if (ly->has_indexer) {
+        n_att = run_compressed_indexer(m, ly, cur_s, qr, pos, freq_base);
+        att_list = m->sel_toks;
+    } else {
+        t_start = 0;
+        n_att = pos + 1;
+    }
+
+    /* 5. Multi-head absorbed MLA attention with learnable sink + v_b projection */
+    #pragma omp parallel for schedule(static)
+    for (int h = 0; h < nh; h++) {
+        const float *qa  = m->q_abs + (size_t)h * (size_t)kv_lora;
+        const float *qpe = q_all + (size_t)h * (size_t)qk_dim + qk_nope;
+        float sink = ly->attn_sinks[h];
+        float lmax = sink;
+
+        float *sc_loc = (float *)xmalloc((size_t)(n_att > 0 ? n_att : 1) * sizeof(float), "sc_loc");
+        for (int i = 0; i < n_att; i++) {
+            int t = att_list ? att_list[i] : (t_start + i);
+            int ts = ly->is_swa ? (t % ly->kv_cap) : t;
+            const float *kc = ly->kv_cache + (size_t)ts * (size_t)kv_stride;
+            const float *kp = kc + kv_lora;
+            float dot = 0.0f;
+            for (int r = 0; r < kv_lora; r++) dot += qa[r] * kc[r];
+            for (int r = 0; r < qk_rope; r++) dot += qpe[r] * kp[r];
+            float sv = dot * kq_scale;
+            sc_loc[i] = sv;
+            if (sv > lmax) lmax = sv;
+        }
+
+        double denom = exp((double)(sink - lmax));
+        for (int i = 0; i < n_att; i++) {
+            float e = expf(sc_loc[i] - lmax);
+            sc_loc[i] = e;
+            denom += (double)e;
+        }
+        float inv_d = (float)(1.0 / denom);
+
+        float o_lat[1024];
+        memset(o_lat, 0, (size_t)kv_lora * sizeof(float));
+        for (int i = 0; i < n_att; i++) {
+            float p = sc_loc[i] * inv_d;
+            int t = att_list ? att_list[i] : (t_start + i);
+            int ts = ly->is_swa ? (t % ly->kv_cap) : t;
+            const float *kc = ly->kv_cache + (size_t)ts * (size_t)kv_stride;
+            for (int r = 0; r < kv_lora; r++) o_lat[r] += p * kc[r];
+        }
+        free(sc_loc);
+
+        /* Project o_lat through wv_b[h]: [v_dim, kv_lora] */
+        float *ah = attn_out + (size_t)h * (size_t)v_dim;
+        if (ly->wv_b.kind == MAT_F32) {
+            const float *vb = ly->wv_b.f32 + (size_t)h * (size_t)v_dim * (size_t)kv_lora;
+            for (int v = 0; v < v_dim; v++) {
+                const float *row = vb + (size_t)v * (size_t)kv_lora;
+                float a = 0.0f;
+                for (int r = 0; r < kv_lora; r++) a += row[r] * o_lat[r];
+                ah[v] = a;
+            }
+        } else {
+            float row_buf[1024];
+            for (int v = 0; v < v_dim; v++) {
+                mat_get_row(row_buf, &ly->wv_b, h * v_dim + v);
+                float a = 0.0f;
+                for (int r = 0; r < kv_lora; r++) a += row_buf[r] * o_lat[r];
+                ah[v] = a;
+            }
+        }
+    }
+    }
+
+    /* 6. Elementwise sigmoid output gate */
+    mat_mul(m->attn_gate, &ly->wgate, cur, S);
+    for (size_t i = 0; i < (size_t)S * (size_t)attn_w; i++) m->attn_out[i] *= sigmoidf(m->attn_gate[i]);
+
+    /* 7. Output projection + sandwich post-norm */
+    mat_mul(out, &ly->wo, m->attn_out, S);
+    for (int s = 0; s < S; s++)
+        rms_norm(out + (size_t)s * c->dim, out + (size_t)s * c->dim, ly->attn_post_norm, c->dim, c->rms_norm_eps);
+}
+
+/* h = silu(g) * u over n values, the gate clamped from above and up to [-limit, limit] first
+ * when limit > 0 (Hy4's routed experts) */
+static void swiglu_clamped(float *h, const float *g, const float *u, size_t n, float limit) {
+    for (size_t i = 0; i < n; i++) {
+        float gv = g[i], uv = u[i];
+        if (limit > 0.0f) {
+            if (gv >  limit) gv =  limit;
+            if (uv >  limit) uv =  limit;
+            if (uv < -limit) uv = -limit;
+        }
+        h[i] = siluf(gv) * uv;
+    }
+}
+
+/* One routed expert on n rows x[n][lat] -> y[n][lat] on the CPU, from the RAM LRU. */
+static void expert_rows(Model *m, int layer, int e, const float *x, int n, float *y) {
+    const Cfg *c = &m->c;
+    ExpSlot *ex = ecache_get(&m->ecache, &m->S, layer, e);
+    mat_mul(m->ffn_g, &ex->gate, x, n);
+    mat_mul(m->ffn_u, &ex->up,   x, n);
+    swiglu_clamped(m->ffn_h, m->ffn_g, m->ffn_u, (size_t)n * (size_t)c->moe_inter, c->swiglu_limit);
+    mat_mul(y, &ex->down, m->ffn_h, n);
+}
+
+static void apply_ffn(Model *m, Layer *ly, const float *cur, float *out, int layer_idx, int S) {
+    const Cfg *c = &m->c;
+    const int D = c->dim;
+    if (ly->is_dense) {
+        mat_mul(m->ffn_g, &ly->ffn_gate, cur, S);
+        mat_mul(m->ffn_u, &ly->ffn_up,   cur, S);
+        for (size_t i = 0; i < (size_t)S * (size_t)c->inter; i++) m->ffn_h[i] = siluf(m->ffn_g[i]) * m->ffn_u[i];
+        mat_mul(out, &ly->ffn_down, m->ffn_h, S);
+        return;
+    }
+    /* Router: sigmoid scores + optional bias for top-k selection, unbiased probs for weights */
+    mat_mul(m->router_logits, &ly->router, cur, S);
+    int k_act = c->n_activated;
+    if (k_act > 64) k_act = 64;
+    for (int s = 0; s < S; s++) {
+        const float *lg = m->router_logits + (size_t)s * (size_t)c->n_routed;
+        int *top_id = m->top_id + (size_t)s * (size_t)k_act;
+        float *top_w = m->top_w + (size_t)s * (size_t)k_act;
+        uint8_t used[1024];
+        memset(used, 0, (size_t)c->n_routed);
+        for (int k = 0; k < k_act; k++) {
+            int best_e = 0;
+            float best_s = -1e30f;
+            for (int e = 0; e < c->n_routed; e++) {
+                if (used[e]) continue;
+                float p = sigmoidf(lg[e]);
+                float sc = p + (ly->router_bias ? ly->router_bias[e] : 0.0f);
+                if (sc > best_s) { best_s = sc; best_e = e; }
+            }
+            used[best_e] = 1;
+            top_id[k] = best_e;
+            top_w[k]  = sigmoidf(lg[best_e]);
+        }
+        if (c->norm_topk_prob) {
+            float sum = 0.0f;
+            for (int k = 0; k < k_act; k++) sum += top_w[k];
+            float inv = 1.0f / (sum + 1e-20f);
+            for (int k = 0; k < k_act; k++) top_w[k] *= inv;
+        }
+        for (int k = 0; k < k_act; k++) top_w[k] *= c->routed_scale;
+        rt_route(layer_idx, s, top_id, top_w, k_act);
+    }
+
+    /* Optional latent down-projection */
+    const int lat_w = c->routed_latent > 0 ? c->routed_latent : D;
+    const float *rin = cur;
+    if (c->routed_latent > 0) {
+        mat_mul(m->latent_in, &ly->routed_down, cur, S);
+        rin = m->latent_in;
+    }
+
+    /* Routed experts, grouped: each expert the S rows picked runs once on all its rows (its
+     * weights read once a chunk, not once a row), in the order the pairs first name it (a
+     * single row: its routing order, as before). Each (row, rank) keeps its own output. */
+    const int np = S * k_act;
+    int ndev = 0;
+#ifdef COLI_CUDA
+    /* the tier's resident experts: one batch for the whole step, on the device while the
+     * CPU computes the rest (one step in flight: joined before the next layer's issue) */
+    if (m->cu_tier) ndev = cut_issue(layer_idx, rin, S, k_act, m->top_id, m->taken);
+#endif
+    for (int p = 0; p < np; p++) m->pair_done[p] = ndev ? m->taken[p] : 0;
+    for (int p = 0; p < np; p++) {
+        if (m->pair_done[p]) continue;
+        const int e = m->top_id[p];
+        int ne = 0;
+        for (int q = p; q < np; q++) {
+            if (m->pair_done[q] || m->top_id[q] != e) continue;
+            m->pair_done[q] = 1;
+            m->pair_ix[ne] = q;
+            memcpy(m->ex_x + (size_t)ne * (size_t)lat_w, rin + (size_t)(q / k_act) * (size_t)lat_w, (size_t)lat_w * sizeof(float));
+            ne++;
+        }
+        expert_rows(m, layer_idx, e, m->ex_x, ne, m->ex_y);
+        for (int j = 0; j < ne; j++)
+            memcpy(m->pair_out + (size_t)m->pair_ix[j] * (size_t)lat_w, m->ex_y + (size_t)j * (size_t)lat_w, (size_t)lat_w * sizeof(float));
+    }
+#ifdef COLI_CUDA
+    if (ndev && !cut_join(m->dev_rows)) {   /* the batch failed (the tier stops): those pairs on the CPU */
+        for (int p = 0; p < np; p++) m->pair_done[p] = !m->taken[p];
+        for (int p = 0; p < np; p++) {
+            if (m->pair_done[p]) continue;
+            m->pair_done[p] = 1;
+            memcpy(m->ex_x, rin + (size_t)(p / k_act) * (size_t)lat_w, (size_t)lat_w * sizeof(float));
+            expert_rows(m, layer_idx, m->top_id[p], m->ex_x, 1, m->pair_out + (size_t)p * (size_t)lat_w);
+        }
+        ndev = 0;
+    }
+    for (int p = 0; ndev && p < np; p++)
+        if (m->taken[p]) memcpy(m->pair_out + (size_t)p * (size_t)lat_w, m->dev_rows[p], (size_t)lat_w * sizeof(float));
+    /* the CPU's experts still in RAM, offered to the tier now that nothing is in flight */
+    for (int p = 0; m->cu_tier && p < np; p++) {
+        if (ndev && m->taken[p]) continue;
+        int first = 1;
+        for (int q = 0; q < p && first; q++) first = m->top_id[q] != m->top_id[p] || (ndev && m->taken[q]);
+        ExpSlot *ex = first ? ecache_find(&m->ecache, layer_idx, m->top_id[p]) : NULL;
+        if (ex) { VktExpertSrc vs = hy4_tier_src(ex); cut_note(layer_idx, m->top_id[p], &vs); }
+    }
+#endif
+    /* each row's sum in its own routing order: a row's bits never depend on its chunk */
+    for (int s = 0; s < S; s++) {
+        float *acc = m->latent_acc + (size_t)s * (size_t)lat_w;
+        memset(acc, 0, (size_t)lat_w * sizeof(float));
+        for (int k = 0; k < k_act; k++) {
+            const float w = m->top_w[(size_t)s * k_act + k];
+            const float *y = m->pair_out + ((size_t)s * k_act + k) * (size_t)lat_w;
+            for (int d = 0; d < lat_w; d++) acc[d] += w * y[d];
+        }
+    }
+
+    /* Optional latent up-projection */
+    if (c->routed_latent > 0) {
+        mat_mul(out, &ly->routed_up, m->latent_acc, S);
+    } else {
+        memcpy(out, m->latent_acc, (size_t)S * (size_t)D * sizeof(float));
+    }
+
+    /* Shared expert (full width, unclamped SwiGLU) â€” write into m->ffn_g so out (m->x_sub) is not aliased */
+    int sh_inter = c->moe_inter * (c->n_shared > 0 ? c->n_shared : 1);
+    mat_mul(m->ffn_g, &ly->sh_gate, cur, S);
+    mat_mul(m->ffn_u, &ly->sh_up,   cur, S);
+    for (size_t i = 0; i < (size_t)S * (size_t)sh_inter; i++) m->ffn_h[i] = siluf(m->ffn_g[i]) * m->ffn_u[i];
+    mat_mul(m->ffn_g, &ly->sh_down, m->ffn_h, S);
+    for (size_t d = 0; d < (size_t)S * (size_t)D; d++) out[d] += m->ffn_g[d];
+}
+
+/* S tokens at positions m->pos.. through every layer, layer by layer (the batched prompt
+ * read: chunks of m->rows_cap). The logits of the last row when logits_out. On the CPU a
+ * chunk gives the bits of the same tokens read one at a time. */
+static void forward_rows(Model *m, const int *toks, int S, float *logits_out) {
+    const Cfg *c = &m->c;
+    const int pos0 = m->pos, D = c->dim, HC = c->hc_mult;
+    const size_t hcD = (size_t)HC * (size_t)D;
+    if (pos0 + S > c->ctx) {
+        fprintf(stderr, "[hy4] position %d reached context limit %d\n", pos0 + S, c->ctx);
+        S = c->ctx - pos0;
+        if (S <= 0) return;
+        logits_out = NULL;
+    }
+    for (int s = 0; s < S; s++) {
+        m->tok_history[pos0 + s] = toks[s];
+        /* Embed token and replicate across hc_mult streams */
+        float *xh = m->hc_rows + (size_t)s * hcD;
+        mat_get_row(xh, &m->tok_embd, toks[s]);
+        for (int h = 1; h < HC; h++) memcpy(xh + (size_t)h * (size_t)D, xh, (size_t)D * sizeof(float));
+    }
+
+    for (int l = 0; l < c->n_layers; l++) {
+        Layer *ly = &m->layers[l];
+        for (int s = 0; s < S; s++) {
+            m->x_hc = m->hc_rows + (size_t)s * hcD;
+            if (ly->engram_idx >= 0) apply_engram(m, ly, pos0 + s);
+            float *cur = m->rows_cur + (size_t)s * (size_t)D;
+            apply_hc_pre(m, &ly->hc_attn_fn, ly->hc_attn_scale, ly->hc_attn_base, cur, m->rows_post + (size_t)s * HY4_MAX_HC);
+            rms_norm(cur, cur, ly->attn_norm, D, c->rms_norm_eps);
+        }
+        apply_attention(m, ly, m->rows_cur, m->rows_sub, pos0, S);
+        for (int s = 0; s < S; s++) {
+            m->x_hc = m->hc_rows + (size_t)s * hcD;
+            apply_hc_post(m, m->rows_sub + (size_t)s * (size_t)D, m->rows_post + (size_t)s * HY4_MAX_HC);
+            float *cur = m->rows_cur + (size_t)s * (size_t)D;
+            apply_hc_pre(m, &ly->hc_ffn_fn, ly->hc_ffn_scale, ly->hc_ffn_base, cur, m->rows_post + (size_t)s * HY4_MAX_HC);
+            rms_norm(cur, cur, ly->ffn_norm, D, c->rms_norm_eps);
+        }
+        apply_ffn(m, ly, m->rows_cur, m->rows_sub, l, S);
+        for (int s = 0; s < S; s++) {
+            float *y = m->rows_sub + (size_t)s * (size_t)D;
+            rms_norm(y, y, ly->ffn_post_norm, D, c->rms_norm_eps);   /* the FFN's sandwich post-norm */
+            m->x_hc = m->hc_rows + (size_t)s * hcD;
+            apply_hc_post(m, y, m->rows_post + (size_t)s * HY4_MAX_HC);
+        }
+    }
+
+    m->pos += S;
+
+    if (logits_out) {
+        m->x_hc = m->hc_rows + (size_t)(S - 1) * hcD;
+        apply_hc_head(m, m->x_cur);
+        rms_norm(m->x_cur, m->x_cur, m->output_norm, D, c->rms_norm_eps);
+        mat_mul(logits_out, &m->lm_head, m->x_cur, 1);
+    }
+}
+
+static void forward_one(Model *m, int tok, float *logits_out) { forward_rows(m, &tok, 1, logits_out); }
+
+/* A prompt ids[0..n) in chunks of m->rows_cap rows, the logits of its last token. */
+static void prefill(Model *m, const int *ids, int n, float *logits) {
+    for (int i = 0; i < n; i += m->rows_cap) {
+        const int k = n - i < m->rows_cap ? n - i : m->rows_cap;
+        forward_rows(m, ids + i, k, i + k == n ? logits : NULL);
+    }
+}
+
+/* --------------------------------------------------------------- sampling ---- */
+
+static uint64_t g_rng = 0x9e3779b97f4a7c15ULL;
+static float rand_f32(void) {
+    uint64_t x = g_rng;
+    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+    g_rng = x;
+    return (float)((x * 2685821657736338717ULL) >> 40) * (1.0f / 16777216.0f);
+}
+
+static int sample_token(const float *logits, int vocab, float temp, float top_p) {
+    if (temp <= 1e-6f) {
+        int best = 0; float bv = logits[0];
+        for (int i = 1; i < vocab; i++) if (logits[i] > bv) { bv = logits[i]; best = i; }
+        return best;
+    }
+    float lmax = logits[0];
+    for (int i = 1; i < vocab; i++) if (logits[i] > lmax) lmax = logits[i];
+    float *probs = (float *)xmalloc((size_t)vocab * sizeof(float), "probs");
+    double sum = 0.0;
+    for (int i = 0; i < vocab; i++) {
+        float p = expf((logits[i] - lmax) / temp);
+        probs[i] = p; sum += (double)p;
+    }
+    float inv = (float)(1.0 / sum);
+    for (int i = 0; i < vocab; i++) probs[i] *= inv;
+    (void)top_p;
+    float r = rand_f32(), cdf = 0.0f;
+    int picked = vocab - 1;
+    for (int i = 0; i < vocab; i++) {
+        cdf += probs[i];
+        if (r <= cdf) { picked = i; break; }
+    }
+    free(probs);
+    return picked;
+}
+
+/* ----------------------------------------------------------- SERVE=1 loop ---- */
+
+/* A CANCEL for request id (1) or a STOP (2) waiting on stdin, else 0; never blocks. */
+static int serve_poll_cancel(ColiServeWireProfile *prof, const char *id) {
+    if (!coli_serve_stdin_ready()) return 0;
+    ColiServeCommand ctl;
+    memset(&ctl, 0, sizeof(ctl));
+    int r = 0;
+    if (coli_serve_read_command(stdin, prof, &ctl) == COLI_SERVE_READ_OK) {
+        if (ctl.kind == COLI_SERVE_COMMAND_CANCEL && strcmp(ctl.id, id) == 0) r = 1;
+        else if (ctl.kind == COLI_SERVE_COMMAND_STOP) r = 2;
+        coli_serve_command_dispose(&ctl);
+    }
+    return r;
+}
+
+static int run_serve(Model *m, Tok *tok) {
+    Cfg *c = &m->c;
+    coli_serve_stdio_init();
+    if (!coli_serve_write_ready_caps(stdout, rss_gb(), "vision=0")) return 1;
+
+    ColiServeWireProfile prof;
+    memset(&prof, 0, sizeof(prof));
+    prof.max_header_bytes = 4096;
+    prof.max_payload_bytes = 64ULL * 1024ULL * 1024ULL;
+    prof.max_extension_bytes = 0;
+    prof.max_tokens = 0;
+    prof.require_exact_lf = 1;
+    prof.require_finite_sampling = 1;
+
+    int *ids = (int *)xmalloc((size_t)(c->ctx + 16) * sizeof(int), "serve ids");
+    float *logits = (float *)xmalloc((size_t)c->vocab * sizeof(float), "serve logits");
+    char outbuf[512];
+
+    for (;;) {
+        ColiServeCommand cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        ColiServeReadResult rr = coli_serve_read_command(stdin, &prof, &cmd);
+        if (rr == COLI_SERVE_READ_EOF) break;
+        if (rr == COLI_SERVE_READ_IGNORED) continue;
+        if (rr != COLI_SERVE_READ_OK) {
+            coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "BAD_REQUEST");
+            coli_serve_command_dispose(&cmd);
+            continue;
+        }
+        if (cmd.kind == COLI_SERVE_COMMAND_STOP) {
+            coli_serve_command_dispose(&cmd);
+            break;
+        }
+        if (cmd.kind == COLI_SERVE_COMMAND_CANCEL) {
+            coli_serve_command_dispose(&cmd);
+            continue;
+        }
+        if (cmd.kind != COLI_SERVE_COMMAND_SUBMIT) {
+            coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "UNSUPPORTED_COMMAND");
+            coli_serve_command_dispose(&cmd);
+            continue;
+        }
+
+        int n_prompt = tok_encode(tok, (const char *)cmd.payload, (int)cmd.payload_bytes, ids, c->ctx + 1);
+        if (n_prompt < 1) {
+            coli_serve_write_error(stdout, cmd.id, "EMPTY_PROMPT");
+            coli_serve_command_dispose(&cmd);
+            continue;
+        }
+        if (n_prompt >= c->ctx) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "CONTEXT_EXCEEDED prompt_tokens=%d requested=%d capacity=%d",
+                     n_prompt, cmd.max_tokens, c->ctx);
+            coli_serve_write_error(stdout, cmd.id, msg);
+            coli_serve_command_dispose(&cmd);
+            continue;
+        }
+
+        int budget = cmd.max_tokens;
+        int avail = c->ctx - n_prompt;
+        if (budget > avail) budget = avail;
+        if (budget < 0) budget = 0;
+
+        model_reset(m);
+        coli_serve_write_accept(stdout, cmd.id, n_prompt);
+
+        uint64_t hits0 = m->ecache.hits, miss0 = m->ecache.misses;
+        double t0 = now_s();
+        int gen = 0, cancelled = 0, stopped_eos = 0;
+        /* polled before every prompt chunk too: a long prompt takes minutes, and a CANCEL that
+         * waited for its end held the one slot (every other request a 429) that long */
+        for (int i = 0; i < n_prompt && !cancelled; i += m->rows_cap) {
+            const int k = n_prompt - i < m->rows_cap ? n_prompt - i : m->rows_cap;
+            cancelled = serve_poll_cancel(&prof, cmd.id);
+            if (!cancelled) forward_rows(m, ids + i, k, i + k == n_prompt ? logits : NULL);
+        }
+
+        double td0 = now_s();
+        for (int step = 0; step < budget && !cancelled; step++) {
+            if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
+            int next = sample_token(logits, c->vocab, cmd.temperature, cmd.top_p);
+            if (next == c->eos_id) { stopped_eos = 1; break; }
+            int nbytes = tok_decode(tok, &next, 1, outbuf, (int)sizeof(outbuf));
+            if (nbytes > 0) coli_serve_write_data(stdout, cmd.id, outbuf, (size_t)nbytes);
+            gen++;
+            if (step + 1 < budget && m->pos < c->ctx)
+                forward_one(m, next, logits);
+        }
+        double elapsed = now_s() - td0;
+        (void)t0;
+        uint64_t dh = m->ecache.hits - hits0, dm = m->ecache.misses - miss0;
+        ColiServeDone done;
+        done.completion_tokens = gen;
+        done.tokens_per_second = (gen > 0 && elapsed > 0.0) ? ((double)gen / elapsed) : 0.0;
+        done.cache_hit_percent = (dh + dm) > 0 ? (100.0 * (double)dh / (double)(dh + dm)) : 100.0;
+        done.rss_gb = rss_gb();
+        done.prompt_tokens = n_prompt;
+        done.length_limited = (!stopped_eos && !cancelled && gen >= budget && budget > 0) ? 1 : 0;
+        coli_serve_write_done(stdout, cmd.id, &done);
+        coli_serve_command_dispose(&cmd);
+        if (cancelled == 2) break;
+    }
+
+    free(ids);
+    free(logits);
+    return 0;
+}
+
+/* ------------------------------------------------------------------- main ---- */
+
+int main(int argc, char **argv) {
+    coli_env_check(CE_HY4, "hy4_flash");
+
+    const char *snap = getenv("SNAP");
+    const char *prompt = getenv("PROMPT");
+    const char *prompt_ids_str = NULL;
+    const char *dump_logits_path = NULL;
+    int chat_mode = 0;
+    int ctx = getenv("CTX") ? atoi(getenv("CTX")) : 0;
+    int max_tokens = getenv("NGEN") ? atoi(getenv("NGEN")) : 64;
+    float temp = getenv("COLI_TEMP") ? (float)atof(getenv("COLI_TEMP")) : 0.0f;
+    float top_p = 1.0f;
+    double ram_gb = getenv("RAM_GB") ? atof(getenv("RAM_GB")) : 8.0;
+    int serve = getenv("SERVE") && atoi(getenv("SERVE")) != 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--model") && i + 1 < argc) snap = argv[++i];
+        else if (!strcmp(argv[i], "--prompt") && i + 1 < argc) prompt = argv[++i];
+        else if (!strcmp(argv[i], "--prompt-ids") && i + 1 < argc) prompt_ids_str = argv[++i];
+        else if (!strcmp(argv[i], "--dump-logits") && i + 1 < argc) dump_logits_path = argv[++i];
+        else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--max-tokens") && i + 1 < argc) max_tokens = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--temp") && i + 1 < argc) temp = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--top-p") && i + 1 < argc) top_p = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--chat")) chat_mode = 1;
+        else if (!strcmp(argv[i], "--serve")) serve = 1;
+        else if (argv[i][0] != '-' && !snap) snap = argv[i];
+    }
+
+    if (!snap || !*snap) {
+        fprintf(stderr, "Usage: SNAP=/path/to/model %s [--prompt TEXT | --prompt-ids 1,2,3 | --chat | --serve]\n", argv[0]);
+        return 1;
+    }
+
+    Model m;
+    model_load(&m, snap, ctx, ram_gb);
+
+    Tok tok;
+    memset(&tok, 0, sizeof(tok));
+    char tpath[4096];
+    snprintf(tpath, sizeof(tpath), "%s/tokenizer.json", snap);
+    FILE *tf = fopen(tpath, "rb");
+    int has_tok = 0;
+    if (tf) { fclose(tf); tok_load(&tok, tpath); has_tok = 1; }
+
+    if (serve) {
+        if (!has_tok) { fprintf(stderr, "[hy4] SERVE=1 requires %s\n", tpath); model_free(&m); return 1; }
+        int rc = run_serve(&m, &tok);
+        tok_free(&tok);
+        model_free(&m);
+        return rc;
+    }
+
+    float *logits = (float *)xmalloc((size_t)m.c.vocab * sizeof(float), "logits");
+    int *ids = (int *)xmalloc((size_t)m.c.ctx * sizeof(int), "ids");
+
+    if (chat_mode) {
+        if (!has_tok) { fprintf(stderr, "[hy4] --chat requires %s\n", tpath); return 1; }
+        char line[4096], outbuf[512];
+        fprintf(stderr, "[hy4] interactive chat ready (ctx=%d, layers=%d). Ctrl-D to exit.\n", m.c.ctx, m.c.n_layers);
+        while (fprintf(stderr, "\n> "), fflush(stderr), fgets(line, sizeof(line), stdin)) {
+            int n = tok_encode(&tok, line, (int)strlen(line), ids, m.c.ctx);
+            if (n < 1) continue;
+            model_reset(&m);
+            prefill(&m, ids, n, logits);
+            int budget = max_tokens;
+            if (budget > m.c.ctx - n) budget = m.c.ctx - n;
+            for (int step = 0; step < budget; step++) {
+                int next = sample_token(logits, m.c.vocab, temp, top_p);
+                if (next == m.c.eos_id) break;
+                int nb = tok_decode(&tok, &next, 1, outbuf, (int)sizeof(outbuf));
+                if (nb > 0) { fwrite(outbuf, 1, (size_t)nb, stdout); fflush(stdout); }
+                if (step + 1 < budget && m.pos < m.c.ctx) forward_one(&m, next, logits);
+            }
+            putchar('\n');
+        }
+    } else {
+        int n = 0;
+        if (prompt_ids_str) {
+            const char *p = prompt_ids_str;
+            while (*p && n < m.c.ctx) {
+                char *end = NULL;
+                long v = strtol(p, &end, 10);
+                if (end == p) break;
+                ids[n++] = (int)v;
+                p = end;
+                while (*p == ',' || *p == ' ') p++;
+            }
+        } else if (prompt && has_tok) {
+            n = tok_encode(&tok, prompt, (int)strlen(prompt), ids, m.c.ctx);
+        } else {
+            ids[0] = m.c.bos_id < m.c.vocab ? m.c.bos_id : 0;
+            n = 1;
+        }
+
+        model_reset(&m);
+        double tp0 = now_s();
+        prefill(&m, ids, n, logits);
+        double tp_s = now_s() - tp0;
+
+        if (dump_logits_path) {
+            FILE *df = fopen(dump_logits_path, "wb");
+            if (!df) { fprintf(stderr, "[hy4] cannot open %s for writing\n", dump_logits_path); return 1; }
+            fwrite(logits, sizeof(float), (size_t)m.c.vocab, df);
+            fclose(df);
+        }
+
+        int gen = 0;
+        double td_s = 0.0;
+        if (max_tokens > 0) {
+            char outbuf[512];
+            int budget = max_tokens;
+            if (budget > m.c.ctx - n) budget = m.c.ctx - n;
+            double td0 = now_s();
+            for (int step = 0; step < budget; step++) {
+                int next = sample_token(logits, m.c.vocab, temp, top_p);
+                if (prompt_ids_str) printf("%s%d", step ? " " : "", next);
+                else if (has_tok) {
+                    int nb = tok_decode(&tok, &next, 1, outbuf, (int)sizeof(outbuf));
+                    if (nb > 0) fwrite(outbuf, 1, (size_t)nb, stdout);
+                }
+                gen++;
+                if (next == m.c.eos_id) break;
+                if (step + 1 < budget && m.pos < m.c.ctx) forward_one(&m, next, logits);
+            }
+            td_s = now_s() - td0;
+            putchar('\n');
+        }
+        double pf_tps = (n > 0 && tp_s > 0.0) ? ((double)n / tp_s) : 0.0;
+        double dc_tps = (gen > 0 && td_s > 0.0) ? ((double)gen / td_s) : 0.0;
+#ifdef COLI_CUDA
+        if (m.cu_tier) cut_report("run", m.ecache.hits, m.ecache.misses);
+#endif
+        {
+            fprintf(stderr,
+                    "[hy4] prefill %d tok in %.2fs (%.1f tok/s) | decode %d tok in %.2fs (%.2f tok/s)\n",
+                    n, tp_s, pf_tps, gen, td_s, dc_tps);
+        }
+    }
+
+    free(logits);
+    free(ids);
+    if (has_tok) tok_free(&tok);
+    model_free(&m);
+    return 0;
+}

@@ -257,7 +257,8 @@ static int gguf_parse_one(gguf_ctx *g, int part, const char *path, int want_kv) 
         if (r.bad) { free(t->name); break; }
         /* 64.. are the engine's own interleaved forms (GQ_*_R16), built at load for whole groups
          * of 16 rows: never a file's type, or its rows are read as groups they do not fill */
-        int64_t rb = (t->type >= 0 && t->type < GQ_TYPE_MAX) ? gq_row_bytes(t->type, t->ne[0]) : -1;
+        /* GQ_F8_E4M3 (44) is the engine's id for mainline's type 43 (below), never a file's: mainline's next type is 44 */
+        int64_t rb = (t->type >= 0 && t->type < GQ_TYPE_MAX && t->type != GQ_F8_E4M3) ? gq_row_bytes(t->type, t->ne[0]) : -1;
         if (rb < 0) { r.bad = 1; snprintf(g->err, sizeof g->err, "%s: tensor %s: type %d (%s) cannot hold rows of %lld", path, t->name, t->type, gq_type_name(t->type), (long long)t->ne[0]); free(t->name); break; }
         int64_t rows = numel / t->ne[0];
         if (rb > INT64_MAX / rows) {
@@ -277,6 +278,18 @@ static int gguf_parse_one(gguf_ctx *g, int part, const char *path, int want_kv) 
         const uint64_t end = gguf_header_only ? (uint64_t)INT64_MAX : r.size;
         for (int i = t0; i < g->n_tensors; i++) {
             gguf_tensor *t = &g->t[i];
+            /* ggml type 43 is MXFP8 here (33 bytes a block of 32) but plain F8_E4M3 in mainline llama.cpp
+             * (AngelSlim's Hy4 Engram table): a type-43 tensor whose bytes, up to the next tensor or the end
+             * of the file, hold it at a byte a value plus less than one alignment of padding is E4M3. An
+             * intact MXFP8 tensor always has room for its 33/32 bytes, so it never matches.
+             * shortcut: "next tensor" assumes data in index order (llama.cpp and gguf-py write it so); a
+             * header read alone cannot tell the last tensor of a part, which then stays MXFP8 */
+            if (t->type == GQ_MXFP8 && t->off <= end && data <= end - t->off) {
+                const gguf_tensor *nx = i + 1 < g->n_tensors ? &g->t[i + 1] : NULL;
+                const uint64_t lim = nx && nx->off > t->off ? nx->off - t->off : end - data - t->off;
+                const int64_t e = gq_row_bytes(GQ_F8_E4M3, t->ne[0]) * (t->nbytes / gq_row_bytes(GQ_MXFP8, t->ne[0]));
+                if ((uint64_t)t->nbytes > lim && (uint64_t)e <= lim && lim - (uint64_t)e < alignment) { t->type = GQ_F8_E4M3; t->nbytes = e; }
+            }
             if (t->off % alignment || t->off > end || data > end - t->off || (uint64_t)t->nbytes > end - data - t->off) {
                 r.bad = 1;
                 if (gguf_header_only)
