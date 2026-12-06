@@ -422,7 +422,7 @@ def _qwen38_geometry(config, context, _model_dir):
     vocab = _required_int(config, "vocab_size", family)
     max_positions = _required_int(config, "max_position_embeddings", family)
     eos = _required_int(config, "eos_token_id", family, 0)
-    if layers > 512 or hidden > 65536 or max_positions > 262144 or eos >= vocab:
+    if layers > 512 or hidden > 65536 or max_positions > 1048576 or eos >= vocab:
         raise ValueError(f"{family}: model dimensions exceed the native engine limits")
     if context > max_positions:
         raise ValueError(f"{family}: context {context} exceeds max_position_embeddings "
@@ -431,12 +431,13 @@ def _qwen38_geometry(config, context, _model_dir):
     if not isinstance(kinds, list) or len(kinds) != layers:
         raise ValueError(f"{family}: missing or invalid planning key 'layer_types'")
     # Upstream calls these ``full_attention``; early Qwen4-Exp exports and the
-    # tiny oracle call the same QSA layer ``qwen_sparse_attention``.
-    allowed_kinds = {"linear_attention", "full_attention", "qwen_sparse_attention"}
-    unknown_kinds = sorted({kind for kind in kinds if kind not in allowed_kinds})
+    # tiny oracle call the same QSA layer ``qwen_sparse_attention``; transformers
+    # after 5.16.1 saves it as ``indexed_attention``.
+    qsa_kinds = ("full_attention", "qwen_sparse_attention", "indexed_attention")
+    unknown_kinds = sorted({kind for kind in kinds if kind != "linear_attention" and kind not in qsa_kinds})
     if unknown_kinds:
         raise ValueError(f"{family}: unsupported layer types {unknown_kinds!r}")
-    full = sum(kind in ("full_attention", "qwen_sparse_attention") for kind in kinds)
+    full = sum(kind in qsa_kinds for kind in kinds)
     linear = layers - full
 
     n_kv = _required_int(config, "num_key_value_heads", family)
@@ -1657,9 +1658,17 @@ FAMILIES = (
     ),
     FamilyDescriptor(
         id="qwen38",
-        model_types=("qwen4_exp", "qwen4_exp_text"),
+        model_types=("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"),
         display_name="Qwen3.8-Flash-Next",
         display_scale="176B",
+        display_variants=(
+            DisplayVariant((("model_type", "qwen4_moe_text"), ("num_hidden_layers", 40),
+                            ("num_experts", 256), ("hidden_size", 2048)),
+                           "Qwen4-35B-A3B", "35B", model_id="qwen4-35b-a3b-colibri"),
+            DisplayVariant((("model_type", "qwen4_exp_text"), ("num_hidden_layers", 48),
+                            ("num_experts", 512), ("hidden_size", 2560)),
+                           "Qwen3.8-Flash-Next", "176B", model_id="qwen3.8-flash-next-colibri"),
+        ),
         engine_artifact="qwen38",
         engine_aliases=(),
         engine_group="qwen38",
@@ -1676,7 +1685,7 @@ FAMILIES = (
         resident_inventory=_qwen38_resident_inventory,
         fixed_resident_inventory=_qwen38_fixed_resident_inventory,
         config_section="text_config",
-        limits=FamilyLimits(8192, 262144, 1024, 8192, 16, 1, "Q38_MAXT"),
+        limits=FamilyLimits(8192, 1048576, 1024, 8192, 16, 1, "Q38_MAXT"),
         capabilities=FamilyCapabilities(True, False, False, True, image=True),
         has_gateway_adapter=True,
         # Like Qwen3.6, direct `coli run` is intentionally not exposed until

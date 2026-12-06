@@ -20,7 +20,8 @@ def model_gguf(folder):
     found = []
     for path in sorted(folder.rglob("*.gguf")):
         name = path.name.lower()
-        if name.startswith(("mmproj", "mtp-", "dspark-")) or "imatrix" in name:
+        # an n-gram table shipped apart (ISTA-DASLab's ngram/*-ngram-*.gguf): the importer links it as the last part
+        if name.startswith(("mmproj", "mtp-", "dspark-")) or "imatrix" in name or "ngram" in name:
             continue
         part = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", name)
         if part and part.group(1) != "00001":

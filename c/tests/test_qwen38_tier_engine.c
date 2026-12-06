@@ -69,6 +69,7 @@ int main(int argc, char **argv_in) {
     setenv("NOSTREAM", "1", 1);
     setenv("USAGE_SAVE", "0", 1);               /* leave the fixture directory alone */
     setenv("COLI_CUDA", "1", 1);
+    setenv("COLI_CUDA_CHAIN", "0", 1);          /* the tier on its own; the third pass leaves it unset */
     setenv("COLI_GPUS", "0", 1);
     setenv("QT_NO_WARMSTART", "1", 1);
     /* Deterministic residency: the uploader is a thread, and on a two-vCPU
@@ -145,12 +146,12 @@ int main(int argc, char **argv_in) {
     trunk_bf16_at_placement(1);
     unsetenv("Q38_TRUNK_CPU_INT8");
 
-    /* The same with COLI_CUDA_CHAIN=1: the chain's device memory (q38cc_reserve_bytes) is
-     * offered as a component of its own before the FP8 tier sizes its expert budget, as on
-     * a GGUF, so the budget is the one above less the chain's bytes. Without the offer the
-     * promotions fill what the chain allocates after q38_tier_start. */
-    printf(" the CUDA chain's reserve beside the FP8 tier\n");
-    setenv("COLI_CUDA_CHAIN", "1", 1);
+    /* The same with COLI_CUDA_CHAIN unset, on for native FP8 experts as for a GGUF: the chain's
+     * device memory (q38cc_reserve_bytes) is offered as a component of its own before the FP8
+     * tier sizes its expert budget, so the budget is the one above less the chain's bytes.
+     * Without the offer the promotions fill what the chain allocates after q38_tier_start. */
+    printf(" the CUDA chain's reserve beside the FP8 tier (COLI_CUDA_CHAIN unset)\n");
+    unsetenv("COLI_CUDA_CHAIN");
     G_offer_n = 0;                               /* offers are per load; this process opens another model */
     rc = qwen38_main_unused(4, argv);
     tk(rc == 0, "engine with the chain on the fake tier stays within the oracle's limits");
