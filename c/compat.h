@@ -1112,5 +1112,21 @@ static inline void coli_logit_dump(const float *lo, int V){
     fprintf(stderr, "\n");
 }
 
+/* Per-request deterministic RNG (splitmix64 -> xorshift64*, #1698).
+ * Any 64-bit seed (including 0) maps to a non-zero state; returns uniform [0, 1). */
+static inline uint64_t coli_rng_seed(uint64_t seed) {
+    uint64_t z = seed + 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    return z ? z : 0x9E3779B97F4A7C15ULL;
+}
+static inline double coli_rng_u01(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    *state = x;
+    return (double)(x >> 11) * (1.0 / 9007199254740992.0);
+}
+
 
 #endif /* COMPAT_H */
