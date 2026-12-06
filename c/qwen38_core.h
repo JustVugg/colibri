@@ -4657,11 +4657,55 @@ static int q38cc_env_on(void);
  * experts would take that room first; 0: no chain */
 static size_t q38cc_places_reserve(size_t room,int experts);   /* qwen38_cuda_chain.h */
 static void q38cc_places_plan_at_tier(Model *m);
+/* The chain's reserve where the room the trunk leaves is short of it, lowered a step at a time until it fits (qwen36's
+ * chain picks its rows by the card's free memory the same way, q36cc_rows_max):
+ *   a chunk's rows, halved from the default's 2048 down to 256 (0.65 MiB of the card a row on Qwen4-35B-A3B);
+ *   then the segment of a prompt run layer by layer, halved from 8192 rows down to a chunk's (its streams: 32 KiB a row);
+ *   then the MTP head off the card (its mirror, state, matrices and experts: 0.4 GiB there), the drafts with it.
+ * A prompt pays for the first two (more chunks read the pooled experts over the bus), decode for the third only.
+ * The placer passed the whole reserve over when it did not fit, the experts took the card, and the chain found no
+ * memory for a prompt's rows. Qwen4-35B-A3B UD-Q4_K_M on an RTX 3070 (8 GB), 3.79-3.86 GB left by the trunk:
+ *   32768 positions: 4.10 GiB asked, "device memory for 51 rows refused", a 12728-token prompt in 468 s and 14-18
+ *     tok/s of decode; with 1024 rows (3.43 GiB) 9.2 s and 40-44 tok/s;
+ *   65536 positions: 5.19 GiB asked, 3.90 at 256 rows.
+ * What the user set is left as it is: COLI_CUDA_CHAIN_ROWS, COLI_CUDA_CHAIN_LAYERWISE_ROWS, Q38_MTP=1 / Q38_MTP_CHAIN=1. */
+static Model *g_q38cc_fit_model;
+static int g_q38cc_rows_fit,g_q38cc_lm_fit,g_q38cc_mtp_fit_off;   /* qwen38_cuda_chain.h */
+static int q38cc_mtp_planned(Model *m); static int q38cc_rows_env(void); static int q38cc_lm_rows(void);
+static size_t q38cc_reserve_fit(size_t room) {
+    Model *m=g_q38cc_fit_model;
+    if(!m)return 0;
+    const char *er=getenv("COLI_CUDA_CHAIN_ROWS"),*el=getenv("COLI_CUDA_CHAIN_LAYERWISE_ROWS");
+    const int rows_set=er&&*er,lm_set=el&&atoi(el)>0,had_head=q38cc_mtp_planned(m);
+    for(int nohead=0;nohead<=1;nohead++){
+        if(nohead&&!had_head)break;
+        g_q38cc_mtp_fit_off=nohead;
+        if(nohead&&q38cc_mtp_planned(m))break;          /* the user's word keeps the head */
+        g_q38cc_rows_fit=0; g_q38cc_lm_fit=0;
+        for(;;){
+            const size_t rb=q38cc_reserve_bytes(m);
+            if(rb<=room){
+                fprintf(stderr,"[chain] qwen38: the reserve lowered to the %.2f GiB the trunk leaves: %d rows a prompt chunk, "
+                               "%d a segment%s, %.2f GiB (COLI_CUDA_CHAIN_ROWS, COLI_CUDA_CHAIN_LAYERWISE_ROWS%s set them)\n",
+                        room/1073741824.0,q38cc_rows_env(),q38cc_lm_rows(),nohead?", the MTP head off the card":"",
+                        rb/1073741824.0,nohead?", Q38_MTP=1":"");
+                return rb;
+            }
+            const int r=q38cc_rows_env(),lm=q38cc_lm_rows();
+            if(!rows_set&&r>256)g_q38cc_rows_fit=r/2<256?256:r/2;
+            else if(!lm_set&&lm>r)g_q38cc_lm_fit=lm/2>r?lm/2:r;
+            else break;
+        }
+    }
+    g_q38cc_rows_fit=0; g_q38cc_lm_fit=0; g_q38cc_mtp_fit_off=0;
+    return 0;
+}
 static int q38_tier_offer_chain(Model *m) {
     if(!q38cc_env_on())return 0;
     size_t rb=q38cc_reserve_bytes(m);
-    qt_trunk_offer("chain",0,rb);
-    fprintf(stderr,"[qtier] qwen38: %.2f GiB kept for the CUDA chain (its mirrors at %d positions, its scratch and own matrices)\n",
+    g_q38cc_fit_model=m;
+    qt_trunk_offer_fit("chain",0,rb,q38cc_reserve_fit);
+    fprintf(stderr,"[qtier] qwen38: %.2f GiB asked for the CUDA chain (its mirrors at %d positions, its scratch and own matrices)\n",
             rb/1073741824.0,m->kv_cap>0?m->kv_cap:m->max_t>0?m->max_t:qwen38_max_ctx());
     q38cc_places_plan_at_tier(m);   /* KV_SLOTS > 1: the places past the chain's own, out of the experts' budget */
     return 1;
