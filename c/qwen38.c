@@ -618,7 +618,6 @@ static double g_ttft   = -1;           /* time to first token (s); -1 = unset */
 static long   g_oa_created = 0;        /* unix timestamp for OpenAI "created" */
 static char   g_oa_id[64];             /* OpenAI-style id, e.g. chatcmpl-... */
 static char   g_model[128] = "qwen3.8-flash-next-colibri";
-static char   g_q38_mmproj_path[4096];   /* gguf.json's "mmproj", opened in main (g_q38mm) */
 static double now_s(void);   /* forward decl; defined later near model code */
 static int q38_completion_nonce(double monotonic_seconds){
     if(!isfinite(monotonic_seconds)||monotonic_seconds<0.0)return 0;
@@ -1390,6 +1389,8 @@ static int compare_reference_logits(const float *actual,const jval *expected){
 }
 
 #if !defined(QWEN38_NO_MAIN) || defined(QWEN38_TEST_SERVE)
+
+static char g_q38_mmproj_path[4096];   /* gguf.json's "mmproj", opened in main (g_q38mm) */
 
 /* ===================== coli serve mode (SERVE=1) ===================== *
  * Implements the colibri gateway wire protocol so `coli chat` / `coli web` /
