@@ -692,6 +692,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"ERGO_CHUNK", CE_INT, CE_ERGO, 0, NULL},
     {"ERGO_CTX", CE_INT, CE_ERGO, 0, NULL},
     {"ERGO_DENSE_BITS", CE_INT, CE_ERGO, 0, NULL},
+    {"ERGO_DIRECT", CE_INT, CE_ERGO, 0, NULL},
     {"ERGO_DIRS", CE_PATH, CE_ERGO, 0, NULL},
     {"ERGO_LAYERS", CE_INT, CE_ERGO, 0, NULL},
     {"ERGO_LOGITS", CE_STR, CE_ERGO, 0, NULL},

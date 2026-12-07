@@ -70,6 +70,7 @@ def check_exact_variants(binary, fixture, reference):
     variants = {
         "native BF16 dense, cache 4, prefill blocks of 3": {"ERGO_DENSE_BITS": "0", "ERGO_CAP": "4", "ERGO_CHUNK": "3"},
         "prefill one token at a time": {"ERGO_CHUNK": "1"},
+        "buffered expert reads": {"ERGO_DIRECT": "0"},
     }
     for label, extra in variants.items():
         env = dict(reference["engine_env"], **extra)

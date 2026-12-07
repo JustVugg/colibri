@@ -53,8 +53,10 @@
 #include "compat.h"
 #include "coli_env.h"
 #include "json.h"
+#define ST_GGUF   /* a gguf_import folder reads as the checkpoint (st_gguf.h) */
 #include "st.h"
 #include "quant.h"
+#include "ggml_quants.h"   /* a GGUF's blocks (gq_matmul, gq_dequant_row) */
 #include "omp_tune.h"
 #include "kv_prefix.h"
 #include "park.h"          /* a short request keeps the conversation aside (COLI_PARK) */
@@ -101,6 +103,8 @@ typedef struct {
     int moe[ERGO_MAX_LAYERS];      /* 0: the dense MLP (the first num_dense_blocks layers) */
     float theta, eps, route_scale;
     float qk_scale;                /* global_attention_scale^0.5 on the global layers' q and k, 0 for none */
+    int gates_folded;              /* "residual_gates": "folded" (a GGUF): the norm after a branch already times
+                                    * sig(w), and the scale is the residual's gate itself */
     int max_positions;
 } Cfg;
 
@@ -159,6 +163,8 @@ static void load_cfg(Cfg *c, const char *dir) {
         if (sw && sw->t == J_OBJ) c->theta = (float)jnum(sw, "rope_theta", c->theta);
         else c->theta = (float)jnum(rp, "rope_theta", c->theta);
     }
+    jval *rg = json_get(root, "residual_gates");
+    c->gates_folded = rg && rg->t == J_STR && !strcmp(rg->str, "folded");
     jval *gs = json_get(root, "global_attention_scale");
     c->qk_scale = gs && gs->t == J_NUM && gs->num > 0 ? (float)sqrt(gs->num) : 0.0f;
     if (c->heads > 0) c->head_dim = c->hidden / c->heads;   /* modeling_ergo: hidden / heads */
@@ -225,9 +231,9 @@ static void load_cfg(Cfg *c, const char *dir) {
 
 /* A dense matrix [O, I]: the checkpoint's BF16 (ERGO_DENSE_BITS=0), int8 per row (8,
  * the default: Ergo's dense part is 37 GiB at BF16), or f32 (32, the oracle's). */
-enum { DW_F32 = 0, DW_BF16 = 1, DW_I8 = 3 };
+enum { DW_F32 = 0, DW_BF16 = 1, DW_I8 = 3, DW_GQ = 4 };
 typedef struct {
-    int fmt, O, I;
+    int fmt, O, I, gqt;   /* gqt: a GGUF's ggml type (DW_GQ), its blocks as the file has them */
     void *w;     /* f32 / bf16 / int8 */
     float *s;    /* I8: [O] */
 } DW;
@@ -257,6 +263,11 @@ static void dw_matmul(float *y, const float *x, int S, const DW *d) {
     case DW_F32:  matmul(y, x, (const float *)d->w, S, d->I, d->O); break;
     case DW_BF16: matmul_bf16(y, x, (const uint16_t *)d->w, S, d->I, d->O); break;
     case DW_I8:   matmul_q(y, x, (const int8_t *)d->w, d->s, S, d->I, d->O); break;
+    case DW_GQ:
+        if (gq_matmul(y, x, (const uint8_t *)d->w, d->gqt, S, d->I, d->O) < 0) {
+            fprintf(stderr, "[ergo] a %s matrix has no CPU form here\n", gq_type_name(d->gqt)); exit(1);
+        }
+        break;
     }
 }
 
@@ -300,6 +311,29 @@ static void dw_from_f32(DW *d, float *w, int O, int I) {
 /* A BF16 matrix [O, I]; `transposed`: stored (in, out), [I, O], as the release keeps the
  * router and the shared expert (transformers' conversion transposes them back) */
 static void dw_load_bf16(DW *d, shards *S, const char *name, int O, int I, int transposed) {
+    st_tensor *t0 = st_find(S, name);
+    if (t0 && st_is_ggml(t0->dtype) && !transposed) {   /* a GGUF's blocks, kept as the file has them */
+        const int gt = st_ggml_type(t0->dtype);
+        const int64_t rb = gq_row_bytes(gt, I);
+        if (rb <= 0 || t0->rank != 2 || t0->shape[0] != O || t0->shape[1] != I || t0->nbytes != rb * O) {
+            fprintf(stderr, "[ergo] %s: %s %lld bytes, expected [%d, %d] -- refusing (untrusted container)\n",
+                    name, gq_type_name(gt), (long long)t0->nbytes, O, I);
+            exit(1);
+        }
+        d->fmt = DW_GQ; d->gqt = gt; d->O = O; d->I = I; d->s = NULL;
+        d->w = xmalloc((size_t)t0->nbytes, name);
+        st_read_raw_cap(S, name, d->w, t0->nbytes, 1);
+        return;
+    }
+    if (t0 && t0->dtype == 2 && !transposed) {   /* F32 (a GGUF's float matrices): into the configured form */
+        int64_t shf[2] = {O, I};
+        need(S, name, 2, 2, shf);
+        float *w = xmalloc((size_t)O * I * sizeof(float), name);
+        st_read_f32(S, name, w, 1);
+        if (g_dense_bits == 0) { d->fmt = DW_F32; d->O = O; d->I = I; d->w = w; d->s = NULL; return; }
+        dw_from_f32(d, w, O, I);
+        return;
+    }
     int64_t sh[2] = {transposed ? I : O, transposed ? O : I};
     st_tensor *t = need(S, name, 0, 2, sh);
     uint16_t *raw = xmalloc((size_t)t->nbytes, name);
@@ -321,9 +355,10 @@ static void dw_load_bf16(DW *d, shards *S, const char *name, int O, int I, int t
 
 /* ------------------------------------------------------------------ model ---- */
 
-typedef struct { int eid; uint64_t used; uint8_t *buf; } Slot;
+typedef struct { int eid; uint64_t used; uint8_t *buf; const uint8_t *part[4]; } Slot;   /* part: each matrix's bytes in buf */
 typedef struct { Slot *s; int n, cap; int *by_expert; } LCache;
-typedef struct { int fd[4]; int64_t off[4]; } ERef;   /* up codes, up scales, down codes, down scales */
+typedef struct { int fd[4]; int64_t off[4]; } ERef;   /* up codes, up scales, down codes, down scales;
+                                                         * a GGUF's: up blocks, down blocks in [0], [1] */
 
 typedef struct {
     float *ln_in, *ln_post_attn, *ln_ffn, *ln_post_ffn;
@@ -345,7 +380,11 @@ typedef struct {
     Cfg c;
     shards S;
     Layer L[ERGO_MAX_LAYERS];
-    int embed_fd; int64_t embed_off;   /* F32 [V, H] on disk, a row read a token */
+    int embed_fd; int64_t embed_off;   /* [V, H] on disk, a row read a token: F32, or a GGUF's blocks */
+    int embed_gqt; int64_t embed_rb;   /* the blocks' ggml type and row bytes; -1 for F32 */
+    int gx;                            /* the routed experts are a GGUF's ggml blocks, any type per layer:
+                                        * gx_t / gx_len [layer][2] up, down; a slot [up | down] */
+    int *gx_t; int64_t *gx_len;
     DW head;
     float *norm;
     ERef *eref;
@@ -355,14 +394,66 @@ typedef struct {
     kv_prefix kvp;
     uint64_t clock, hits, miss, bytes_read, forwards;
     double t_disk, t_expert, t_attn;
+    int direct;                   /* ERGO_DIRECT (1): the experts read with O_DIRECT, past the page cache */
     uint8_t **ehit;               /* [layer][expert] routed this turn, for HITS */
 } Model;
 
 /* The release keeps a layer's experts as one tensor per projection: expert e's part k
  * is at e * part[k] in that tensor */
+/* A GGUF's experts (st_gguf.h splits each layer's [E][rows][cols] tensor into one per expert):
+ * every layer its own types, as published files mix them (IQ2_XXS beside IQ1_M) */
+static void gx_table_init(Model *m) {
+    Cfg *c = &m->c;
+    const int H = c->hidden, MI = c->moe_inter, L = c->n_layers, E = c->n_experts;
+    m->gx = 1;
+    m->gx_t = xcalloc((size_t)2 * L, sizeof(int), "expert types");
+    m->gx_len = xcalloc((size_t)2 * L, sizeof(int64_t), "expert sizes");
+    m->eref = xcalloc((size_t)L * E, sizeof(ERef), "expert table");
+    m->e_bytes = 0;
+    static const char *part[2] = {"up", "down"};
+    for (int li = 0; li < L; li++) {
+        if (!c->moe[li]) continue;
+        int64_t sum = 0; int dt[2];
+        for (int k = 0; k < 2; k++) {
+            char nm[256];
+            snprintf(nm, sizeof(nm), "layers.%d.feed_forward.experts.0.%s", li, part[k]);
+            st_tensor *t = st_find(&m->S, nm);
+            const int I = k ? MI : H, O = k ? H : MI, ty = t && st_is_ggml(t->dtype) ? st_ggml_type(t->dtype) : -1;
+            const int64_t rb = ty >= 0 ? gq_row_bytes(ty, I) : -1;
+            if (rb <= 0 || t->shape[0] != O || t->shape[1] != I) { fprintf(stderr, "[ergo] %s: not ggml blocks [%d, %d] -- refusing\n", nm, O, I); exit(1); }
+            m->gx_t[2 * li + k] = ty; m->gx_len[2 * li + k] = rb * O; dt[k] = t->dtype; sum += rb * O;
+        }
+        if (sum > m->e_bytes) m->e_bytes = sum;
+        for (int e = 0; e < E; e++) {
+            ERef *er = &m->eref[(int64_t)li * E + e];
+            for (int k = 0; k < 2; k++) {
+                char nm[256];
+                snprintf(nm, sizeof(nm), "layers.%d.feed_forward.experts.%d.%s", li, e, part[k]);
+                st_tensor *t = st_find(&m->S, nm);
+                if (!t || t->dtype != dt[k] || t->nbytes != m->gx_len[2 * li + k]) {
+                    fprintf(stderr, "[ergo] %s: not the layer's first expert's %s blocks -- refusing\n", nm, gq_type_name(m->gx_t[2 * li + k]));
+                    exit(1);
+                }
+                er->fd[k] = t->fd; er->off[k] = t->off;
+                if (e == 0) st_no_readahead(&m->S, t->fd);
+            }
+        }
+    }
+    int first = -1;
+    for (int li = 0; li < L && first < 0; li++) if (c->moe[li]) first = li;
+    if (first >= 0)
+        fprintf(stderr, "[ergo] GGUF experts: %s up, %s down from layer %d (each layer its own), read as the file has them\n",
+                gq_type_name(m->gx_t[2 * first]), gq_type_name(m->gx_t[2 * first + 1]), first);
+}
+
 static void expert_table_init(Model *m) {
     Cfg *c = &m->c;
     const int64_t H = c->hidden, MI = c->moe_inter, E = c->n_experts;
+    for (int li = 0; li < c->n_layers; li++) if (c->moe[li]) {
+        char nm[256]; snprintf(nm, sizeof(nm), "layers.%d.feed_forward.experts.0.up", li);
+        if (st_find(&m->S, nm)) { gx_table_init(m); return; }
+        break;
+    }
     m->part[0] = MI * (H / 2); m->part[1] = MI * (H / 32);
     m->part[2] = H * (MI / 2); m->part[3] = H * (MI / 32);
     m->e_bytes = m->part[0] + m->part[1] + m->part[2] + m->part[3];
@@ -399,16 +490,46 @@ static void cache_init(Model *m, int cap) {
     }
 }
 
-/* an expert into its slot: [up codes | up scales | down codes | down scales] */
+/* An expert into its slot, each matrix where part[] says: the release's four (up codes, up scales,
+ * down codes, down scales), a GGUF's two (up, down). With ERGO_DIRECT (on) each is read with
+ * O_DIRECT, its 4 KiB-aligned range into an aligned place of the slot and part[] past the
+ * padding: the page cache keeps no second copy of what the slot holds (a 1.1T model's experts
+ * through the page cache filled the RAM the cache was sized for twice). */
+static int ergo_nparts(const Model *m) { return m->gx ? 2 : 4; }
+static int64_t ergo_part_len(const Model *m, int li, int k) { return m->gx ? m->gx_len[2 * li + k] : m->part[k]; }
+static size_t ergo_slot_bytes(const Model *m) {
+    size_t b = 0;
+    for (int k = 0; k < 4; k++) {
+        int64_t mx = 0;
+        if (m->gx) { for (int li = 0; li < m->c.n_layers && k < 2; li++) if (m->gx_len[2 * li + k] > mx) mx = m->gx_len[2 * li + k]; }
+        else mx = m->part[k];
+        b += ((size_t)mx + 2 * 4096 + 4095) & ~(size_t)4095;
+    }
+    return b;
+}
 static void expert_read(Model *m, int li, int eid, Slot *s) {
-    if (!s->buf && posix_memalign((void **)&s->buf, 4096, (size_t)m->e_bytes + 4096)) {
+    if (!s->buf && posix_memalign((void **)&s->buf, 4096, ergo_slot_bytes(m))) {
         fprintf(stderr, "[ergo] out of memory for an expert slot\n"); exit(1);
     }
     const ERef *er = &m->eref[(int64_t)li * m->c.n_experts + eid];
     uint8_t *dst = s->buf;
-    for (int k = 0; k < 4; k++) {
-        st_pread_full(er->fd[k], dst, m->part[k], er->off[k], "pread expert");
-        dst += m->part[k];
+    for (int k = 0; k < ergo_nparts(m); k++) {
+        const int64_t n = ergo_part_len(m, li, k), off = er->off[k];
+        const int dfd = m->direct ? st_direct_fd(&m->S, er->fd[k]) : -1;
+        if (dfd >= 0) {
+            const int64_t a0 = off & ~4095LL, pad = off - a0, want = pad + n;
+            int64_t dlen = (want + 4095) & ~4095LL;
+            struct stat sb;
+            if (fstat(dfd, &sb) == 0 && a0 + dlen > sb.st_size) dlen = (sb.st_size - a0) & ~4095LL;
+            if (dlen > 0) st_pread_full(dfd, dst, dlen, a0, "pread expert direct");
+            if (dlen < want) st_pread_full(er->fd[k], dst + dlen, want - dlen, a0 + dlen, "pread expert tail");
+            s->part[k] = dst + pad;
+            dst += (want + 4095) & ~4095LL;
+        } else {
+            st_pread_full(er->fd[k], dst, n, off, "pread expert");
+            s->part[k] = dst;
+            dst += (n + 4095) & ~4095LL;
+        }
     }
 }
 
@@ -483,10 +604,15 @@ static void model_reset_rows(Model *m, int n) {
 
 /* sig(w) on the branch and sqrt(1 + sig(w)) * exp(-softplus(w) / 2) on the residual,
  * as ErgoResidualGate computes them in float32 (softplus: torch's, linear past 20) */
-static void residual_gate(shards *S, const char *name, int H, float **branch, float **resid) {
+static void residual_gate(shards *S, const char *name, int H, int folded, float **branch, float **resid) {
     float *w = load_vec(S, name, H);
     *branch = xmalloc((size_t)H * sizeof(float), name);
     *resid = xmalloc((size_t)H * sizeof(float), name);
+    if (folded) {   /* a GGUF's: sig(w) already in the norm, the residual's gate as the tensor */
+        for (int i = 0; i < H; i++) { (*branch)[i] = 1.0f; (*resid)[i] = w[i]; }
+        free(w);
+        return;
+    }
     for (int i = 0; i < H; i++) {
         float b = sigmoidf(w[i]);
         float sp = w[i] > 20.0f ? w[i] : log1pf(expf(w[i]));
@@ -501,13 +627,24 @@ static void model_load(Model *m, const char *dir, int cap) {
     load_cfg(c, dir);
     st_init_multi(&m->S, dir, getenv("ERGO_DIRS"));
     g_dense_bits = env_int("ERGO_DENSE_BITS", 8);
+    m->direct = env_int("ERGO_DIRECT", 1);
     if (g_dense_bits != 0 && g_dense_bits != 8 && g_dense_bits != 32) {
         fprintf(stderr, "[ergo] ERGO_DENSE_BITS must be 0 (native BF16), 8 or 32\n"); exit(1);
     }
     const int H = c->hidden, hd = c->head_dim, E = c->n_experts;
     {
-        int64_t sh[2] = {c->vocab, H};
-        st_tensor *t = need(&m->S, "tok_embeddings.weight", 2, 2, sh);
+        st_tensor *t = st_find(&m->S, "tok_embeddings.weight");
+        m->embed_gqt = -1;
+        if (t && st_is_ggml(t->dtype)) {   /* a GGUF's blocks: a row dequantized as it is read */
+            m->embed_gqt = st_ggml_type(t->dtype);
+            m->embed_rb = gq_row_bytes(m->embed_gqt, H);
+            if (m->embed_rb <= 0 || t->rank != 2 || t->shape[0] != c->vocab || t->shape[1] != H || t->nbytes != m->embed_rb * c->vocab) {
+                fprintf(stderr, "[ergo] tok_embeddings.weight: not [%d, %d] ggml blocks -- refusing\n", c->vocab, H); exit(1);
+            }
+        } else {
+            int64_t sh[2] = {c->vocab, H};
+            t = need(&m->S, "tok_embeddings.weight", 2, 2, sh);
+        }
         m->embed_fd = t->fd; m->embed_off = t->off;
     }
     m->norm = load_vec(&m->S, "norm.weight", H);
@@ -520,8 +657,8 @@ static void model_load(Model *m, const char *dir, int cap) {
         l->ln_post_attn = load_vec(&m->S, LNAME("post_attention_norm.weight"), H);
         l->ln_ffn = load_vec(&m->S, LNAME("ffn_norm.weight"), H);
         l->ln_post_ffn = load_vec(&m->S, LNAME("post_ffn_norm.weight"), H);
-        residual_gate(&m->S, LNAME("post_attention_residual.scale"), H, &l->ga_branch, &l->ga_resid);
-        residual_gate(&m->S, LNAME("post_ffn_residual.scale"), H, &l->gf_branch, &l->gf_resid);
+        residual_gate(&m->S, LNAME("post_attention_residual.scale"), H, c->gates_folded, &l->ga_branch, &l->ga_resid);
+        residual_gate(&m->S, LNAME("post_ffn_residual.scale"), H, c->gates_folded, &l->gf_branch, &l->gf_resid);
         l->qn = load_vec(&m->S, LNAME("attention.q_norm.weight"), hd);
         l->kn = load_vec(&m->S, LNAME("attention.k_norm.weight"), hd);
         dw_load_bf16(&l->qkv, &m->S, LNAME("attention.wqkv.weight"), (c->heads + 2 * c->kv_heads) * hd, H, 0);
@@ -531,7 +668,19 @@ static void model_load(Model *m, const char *dir, int cap) {
             dw_load_bf16(&l->down, &m->S, LNAME("feed_forward.down.weight"), H, c->dense_inter, 0);
             continue;
         }
-        {   /* the router in f32, as ErgoTopkRouter keeps it, transposed from (in, out) */
+        if (st_find(&m->S, LNAME("feed_forward.router.weight"))) {   /* a GGUF's: already [E, H] */
+            DW r = {0};
+            int saved = g_dense_bits; g_dense_bits = 32;
+            dw_load_bf16(&r, &m->S, nm, E, H, 0);
+            g_dense_bits = saved;
+            if (r.fmt == DW_F32) l->router = (float *)r.w;
+            else {   /* blocks: the rows dequantized */
+                l->router = xmalloc((size_t)E * H * sizeof(float), nm);
+                const int64_t rb = gq_row_bytes(r.gqt, H);
+                for (int e = 0; e < E; e++) gq_dequant_row(r.gqt, (const uint8_t *)r.w + e * rb, l->router + (size_t)e * H, H);
+                free(r.w);
+            }
+        } else {   /* the router in f32, as ErgoTopkRouter keeps it, transposed from (in, out) */
             int64_t sh[2] = {H, E};
             need(&m->S, LNAME("feed_forward.gate_kernel"), 0, 2, sh);
             float *kin = xmalloc((size_t)H * E * sizeof(float), nm);
@@ -548,8 +697,13 @@ static void model_load(Model *m, const char *dir, int cap) {
             l->enorm = xmalloc((size_t)E * H * sizeof(float), nm);
             st_read_f32(&m->S, nm, l->enorm, 1);
         }
-        dw_load_bf16(&l->sup, &m->S, LNAME("feed_forward.shared_up_proj"), c->shared_inter, H, 1);
-        dw_load_bf16(&l->sdown, &m->S, LNAME("feed_forward.shared_down_proj"), H, c->shared_inter, 1);
+        if (st_find(&m->S, LNAME("feed_forward.shared_up.weight"))) {   /* a GGUF's: [out, in] */
+            dw_load_bf16(&l->sup, &m->S, nm, c->shared_inter, H, 0);
+            dw_load_bf16(&l->sdown, &m->S, LNAME("feed_forward.shared_down.weight"), H, c->shared_inter, 0);
+        } else {
+            dw_load_bf16(&l->sup, &m->S, LNAME("feed_forward.shared_up_proj"), c->shared_inter, H, 1);
+            dw_load_bf16(&l->sdown, &m->S, LNAME("feed_forward.shared_down_proj"), H, c->shared_inter, 1);
+        }
         l->snorm = load_vec(&m->S, LNAME("feed_forward.shared_expert_output_norm.scale"), H);
 #undef LNAME
     }
@@ -744,6 +898,7 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
     float *u = xmalloc((size_t)n * K * MI * sizeof(float), "expert up");
     float *d = xmalloc((size_t)n * K * H * sizeof(float), "expert down");
     const int BLOCK_ROWS = 256;
+    const int gx = m->gx, *gxt = gx ? m->gx_t + 2 * li : NULL;   /* a GGUF's types: up, down */
     Slot *slots[4096];
     for (int b = 0; b < nu; b += cap) {
         const int nb = nu - b < cap ? nu - b : cap;
@@ -764,10 +919,11 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
             const int j = task / up_blocks, blk = task % up_blocks, r = first[j + 1] - first[j];
             if (!r) continue;
             const int o0 = blk * BLOCK_ROWS, rows = MI - o0 < BLOCK_ROWS ? MI - o0 : BLOCK_ROWS;
-            const uint8_t *q = slots[j]->buf, *s = q + m->part[0];
+            const uint8_t *q = slots[j]->part[0], *s = slots[j]->part[1];
             float tmp[4 * 256];
             float *scratch = r * rows <= (int)(sizeof(tmp) / sizeof(tmp[0])) ? tmp : xmalloc((size_t)r * rows * sizeof(float), "expert scratch");
-            matmul_mxfp4(scratch, xg + (size_t)first[j] * H, q + (size_t)o0 * (H / 2), s + (size_t)o0 * (H / 32), r, H, rows);
+            if (gx) gq_matmul(scratch, xg + (size_t)first[j] * H, q + (size_t)o0 * gq_row_bytes(gxt[0], H), gxt[0], r, H, rows);
+            else matmul_mxfp4(scratch, xg + (size_t)first[j] * H, q + (size_t)o0 * (H / 2), s + (size_t)o0 * (H / 32), r, H, rows);
             for (int i = 0; i < r; i++) {
                 float *dst = u + (size_t)(first[j] + i) * MI + o0;
                 for (int o = 0; o < rows; o++) dst[o] = relu2(scratch[(size_t)i * rows + o]);
@@ -779,10 +935,11 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
             const int j = task / down_blocks, blk = task % down_blocks, r = first[j + 1] - first[j];
             if (!r) continue;
             const int o0 = blk * BLOCK_ROWS, rows = H - o0 < BLOCK_ROWS ? H - o0 : BLOCK_ROWS;
-            const uint8_t *q = slots[j]->buf + m->part[0] + m->part[1], *s = q + m->part[2];
+            const uint8_t *q = gx ? slots[j]->part[1] : slots[j]->part[2], *s = gx ? NULL : slots[j]->part[3];
             float tmp[4 * 256];
             float *scratch = r * rows <= (int)(sizeof(tmp) / sizeof(tmp[0])) ? tmp : xmalloc((size_t)r * rows * sizeof(float), "expert scratch");
-            matmul_mxfp4(scratch, u + (size_t)first[j] * MI, q + (size_t)o0 * (MI / 2), s + (size_t)o0 * (MI / 32), r, MI, rows);
+            if (gx) gq_matmul(scratch, u + (size_t)first[j] * MI, q + (size_t)o0 * gq_row_bytes(gxt[1], MI), gxt[1], r, MI, rows);
+            else matmul_mxfp4(scratch, u + (size_t)first[j] * MI, q + (size_t)o0 * (MI / 2), s + (size_t)o0 * (MI / 32), r, MI, rows);
             for (int i = 0; i < r; i++)
                 memcpy(d + (size_t)(first[j] + i) * H + o0, scratch + (size_t)i * rows, (size_t)rows * sizeof(float));
             if (scratch != tmp) free(scratch);
@@ -857,7 +1014,13 @@ static void embed_rows(Model *m, const int *ids, int n, float *h) {
     for (int t = 0; t < n; t++) {
         const int id = ids[t];
         if (id < 0 || id >= m->c.vocab) { fprintf(stderr, "[ergo] token id %d out of range\n", id); exit(1); }
-        st_pread_full(m->embed_fd, h + (size_t)t * H, (int64_t)H * 4, m->embed_off + (int64_t)id * H * 4, "pread embedding");
+        if (m->embed_gqt >= 0) {
+            uint8_t *row = xmalloc((size_t)m->embed_rb, "embedding row");
+            st_pread_full(m->embed_fd, row, m->embed_rb, m->embed_off + (int64_t)id * m->embed_rb, "pread embedding");
+            gq_dequant_row(m->embed_gqt, row, h + (size_t)t * H, H);
+            free(row);
+        } else
+            st_pread_full(m->embed_fd, h + (size_t)t * H, (int64_t)H * 4, m->embed_off + (int64_t)id * H * 4, "pread embedding");
     }
 }
 

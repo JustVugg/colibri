@@ -1005,6 +1005,7 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 |---|---|---|
 | `ERGO_DENSE_BITS` | 8 | Ergo: 8 keeps the dense weights as int8 per row (Ergo's dense part is 37 GiB at BF16), not exact; 0 keeps them as released (BF16), exact; 32 is f32, the oracle's configuration. |
 | `ERGO_READ_THREADS` | 8 | Ergo: parallel expert reads per layer. |
+| `ERGO_DIRECT` | 1 | Ergo: 0 reads the experts through the page cache instead of `O_DIRECT`. |
 | `ERGO_CHUNK` | 64 | Ergo: prompt tokens per prefill block. |
 | `ERGO_CTX` | `CTX`, else 8192 | Ergo: context the KV cache is sized for, capped by the checkpoint. |
 | `ERGO_CAP` | 64 | Ergo: expert cache slots per layer when no argument gives one; never below one routing step. |

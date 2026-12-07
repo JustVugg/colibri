@@ -83,6 +83,32 @@ tokens, space runs, a 2,000-word span): 79/79 identical, every one decoded back.
 `tests/test_tok_spm.c` keeps it on a tiny tokenizer of the same shape
 (`tools/make_spm_tok_fixture.py`).
 
+## A GGUF
+
+`coli import` (tools/gguf_import.py) reads llama.cpp's `ergo` GGUFs in place (link mode): the
+names map onto the release's (st_gguf.h), the dense matrices stay in their ggml blocks (Q8_0 on
+the file below), the embedding's row is dequantized as it is read, and each layer's experts are
+read as the file has them, in whatever type the layer has (IQ2_XXS beside IQ1_M). Two things
+differ from the release and are handled:
+
+- **The residual gates come folded.** llama.cpp's converter multiplies the norm after each
+  branch by sig(w) and stores the residual's scale sqrt(1 + sig(w)) * exp(-softplus(w) / 2) as
+  the tensor; checked against the release on layer 0, within 4e-7. The importer writes
+  `"residual_gates": "folded"` and the engine then takes the branch's gate as 1 and the scale
+  as it is.
+- **The tokenizer carries no merges**, only the pieces' scores (llama.cpp's SentencePiece
+  form), and writes the release's normalized added tokens as NORMAL. The importer rebuilds the
+  merges as HF's SentencePieceExtractor does (every split of a piece into two pieces, by the
+  piece's score: the 549,662 merges of the release's tokenizer.json, in its order) and the
+  added tokens from their place (the ids before `<0x00>`): 73/73 strings identical to HF on the
+  release's tokenizer.json.
+
+Measured on gpu (RTX PRO 4000 box, 62 GB RAM, the CPU only), HumanjavaEnterprises'
+IQ2_XXS-onecard (285 GB: Q8_0 dense, IQ2_XXS and IQ1_M experts), 24 expert slots a layer,
+cold: "What is the capital of Italy? Answer in one sentence." with thinking off answered
+"The capital of Italy is Rome." and stopped on `<ctrl100>`; prompt 61 tokens in 30 s, 0.75
+tok/s, 44.7 GB of RSS.
+
 ## Variables
 
 See [ENVIRONMENT.md](ENVIRONMENT.md#ergo-engine-ergo).
