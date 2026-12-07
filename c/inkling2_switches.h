@@ -31,6 +31,13 @@ static inline int ink2_gq_exact(void) {
 
 /* ---- where the prompt runs ----------------------------------------------------------------------- */
 
+/* COLI_CUDA_INK2_PREFILL_MOE=0: a prompt's routed experts on the host, layer by layer, even where the device
+ * holds them */
+static inline int ink2_prefill_moe_on(void) {
+    static int v = -1;
+    if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_MOE"));
+    return v;
+}
 
 /* ---- the projections and the convolutions -------------------------------------------------------- */
 
@@ -101,6 +108,13 @@ static inline int ink2_prefill_coal_i8_on(void) {
 
 /* ---- the experts ---------------------------------------------------------------------------------- */
 
+/* COLI_CUDA_INK2_PREFILL_MOE_TILES=0: the prompt's experts without the 16x128 micro-tiles (Simt8 and mixed_mt16
+ * kernels), the part of L2 kept for them and the L2 discards */
+static inline int ink2_prefill_moe_tiles_on(void) {
+    static int v = -1;
+    if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_MOE_TILES"));
+    return v;
+}
 /* COLI_CUDA_INK2_PREFILL_VISIT_MAJOR=0: the prompt's experts window by window, not each expert once for several
  * windows in L2 super-waves */
 static inline int ink2_prefill_visit_major_on(void) {
@@ -113,6 +127,26 @@ static inline int ink2_prefill_visit_major_on(void) {
 static inline int ink2_prefill_super_batch_on(void) {
     static int v = -1;
     if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_SUPER_BATCH"));
+    return v;
+}
+/* COLI_CUDA_INK2_PREFILL_MOE_CPASYNC=0: the experts' tiles without the 4-stage cp.async pipeline, the token rows
+ * kept in L2 and the streamed outputs */
+static inline int ink2_prefill_moe_cpasync_on(void) {
+    static int v = -1;
+    if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_MOE_CPASYNC"));
+    return v;
+}
+/* COLI_CUDA_INK2_GLU_FUSE=0: the prompt's experts without the tiles that fuse the gate and up projections with
+ * the SwiGLU, and without their down projection's tiles */
+static inline int ink2_glu_fuse_on(void) {
+    static int v = -1;
+    if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_GLU_FUSE"));
+    return v;
+}
+/* COLI_CUDA_INK2_Q8_GRP=0: the prompt's Q8_0 experts without the grouped tiles, all the experts in one launch */
+static inline int ink2_q8_grp_on(void) {
+    static int v = -1;
+    if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_Q8_GRP"));
     return v;
 }
 

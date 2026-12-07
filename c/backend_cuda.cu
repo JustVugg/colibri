@@ -174,6 +174,14 @@ typedef struct {
     char *moe_stage; size_t moe_stage_slot; int moe_stage_n;   /* coli_cuda_moe_stage: a decode step's host experts' copies */
     struct { cudaStream_t st; void *p; size_t cap; } skp[8];   /* gemv_i8_w4's split partials, a buffer a stream (gemv_sk_part; CUDA: COLI_CUDA_SK_PART=1) */
     struct { cudaStream_t st; void *p; size_t cap; } hcgp[8];  /* persistent per-stream hcg_part scratch (NVFP4) */
+    float *ink2_pf_x, *ink2_pf_g, *ink2_pf_u;                  /* lazy Inkling-2 prefill MoE scratch (dY aliases dX) */
+    size_t ink2_pf_x_cap, ink2_pf_g_cap, ink2_pf_u_cap;
+    void *ink2_pf_dmeta, *ink2_pf_hmeta;
+    size_t ink2_pf_meta_cap;
+    void *ink2_pf_dmeta2, *ink2_pf_hmeta2;
+    size_t ink2_pf_meta_cap2;
+    cudaEvent_t ink2_pf_ev, ink2_pf_ev2;
+    int ink2_pf_ev_set, ink2_pf_ev2_set, ink2_pf_meta_slot;
     int ink2_persist_scr;                                      /* opt-in persistent hcg_part_buf for Inkling-2 dense hcm_gemm/f32t_gemm (0 for Qwen3.6) */
     void *ink2_dec_xq; size_t ink2_dec_xq_cap;                 /* dedicated 32 KiB quant scratch for Inkling-2 S=1 decode (isolated from g_bd_xq) */
     unsigned *ink2_sem; size_t ink2_sem_cap, ink2_sem_cur;     /* the self-resetting semaphores of the split-K in L2 */
@@ -2004,6 +2012,9 @@ extern "C" int coli_cuda_init(const int *devices, int count) {
         ctx->smem_optin=48*1024;
 #else
         ctx->smem_optin=prop.sharedMemPerBlockOptin>48*1024?(size_t)prop.sharedMemPerBlockOptin:48*1024;
+        ctx->ink2_l2_persist_max = prop.persistingL2CacheMaxSize > 0 ? (size_t)prop.persistingL2CacheMaxSize : 0;
+        ctx->ink2_l2_win_max = prop.accessPolicyMaxWindowSize > 0 ? (size_t)prop.accessPolicyMaxWindowSize : 0;
+        ctx->ink2_l2_total = prop.l2CacheSize > 0 ? (size_t)prop.l2CacheSize : 0;
 #endif
         if(!cuda_ok(cudaStreamCreateWithFlags(&ctx->stream,cudaStreamNonBlocking),"stream creation")){
             coli_cuda_shutdown();return 0;
@@ -2073,11 +2084,37 @@ extern "C" void coli_cuda_shutdown(void) {
                 ctx->hcgp[b] = {nullptr, nullptr, 0};
             }
         }
+        if (ctx->ink2_pf_x) cudaFree(ctx->ink2_pf_x);
+        if (ctx->ink2_pf_g) cudaFree(ctx->ink2_pf_g);
+        if (ctx->ink2_pf_u) cudaFree(ctx->ink2_pf_u);
+        if (ctx->ink2_pf_dmeta) cudaFree(ctx->ink2_pf_dmeta);
+        if (ctx->ink2_pf_hmeta) cudaFreeHost(ctx->ink2_pf_hmeta);
+        if (ctx->ink2_pf_dmeta2) cudaFree(ctx->ink2_pf_dmeta2);
+        if (ctx->ink2_pf_hmeta2) cudaFreeHost(ctx->ink2_pf_hmeta2);
+        if (ctx->ink2_pf_ev) cudaEventDestroy(ctx->ink2_pf_ev);
+        if (ctx->ink2_pf_ev2) cudaEventDestroy(ctx->ink2_pf_ev2);
+        ctx->ink2_pf_x = ctx->ink2_pf_g = ctx->ink2_pf_u = nullptr;
+        ctx->ink2_pf_x_cap = ctx->ink2_pf_g_cap = ctx->ink2_pf_u_cap = 0;
+        ctx->ink2_pf_dmeta = ctx->ink2_pf_hmeta = ctx->ink2_pf_dmeta2 = ctx->ink2_pf_hmeta2 = nullptr;
+        ctx->ink2_pf_meta_cap = ctx->ink2_pf_meta_cap2 = 0;
+        ctx->ink2_pf_ev = ctx->ink2_pf_ev2 = nullptr;
+        ctx->ink2_pf_ev_set = ctx->ink2_pf_ev2_set = ctx->ink2_pf_meta_slot = 0;
         ctx->ink2_persist_scr = 0;
         if (ctx->ink2_dec_xq) cudaFree(ctx->ink2_dec_xq);
         ctx->ink2_dec_xq = nullptr; ctx->ink2_dec_xq_cap = 0;
         if (ctx->ink2_sem) cudaFree(ctx->ink2_sem);
         ctx->ink2_sem = nullptr; ctx->ink2_sem_cap = ctx->ink2_sem_cur = 0;
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+        if (ctx->ink2_l2_win_st && ctx->ink2_l2_win_bytes > 0) {
+            cudaStreamAttrValue attr = {};
+            (void)cudaStreamSetAttribute(ctx->ink2_l2_win_st, cudaStreamAttributeAccessPolicyWindow, &attr);
+        }
+        if (ctx->ink2_l2_limit_set) (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
+        (void)cudaGetLastError();
+#endif
+        if (ctx->ink2_pf_l2_arena) cudaFree(ctx->ink2_pf_l2_arena);
+        ctx->ink2_pf_l2_arena = nullptr; ctx->ink2_pf_l2_cap = 0;
+        ctx->ink2_l2_win_ptr = nullptr; ctx->ink2_l2_win_bytes = 0; ctx->ink2_l2_win_st = nullptr; ctx->ink2_l2_win_miss = -1; ctx->ink2_l2_limit_set = 0;
         if (ctx->host_x) cudaFreeHost(ctx->host_x);
         if (ctx->host_y) cudaFreeHost(ctx->host_y);
         if (ctx->host_kv) cudaFreeHost(ctx->host_kv);
@@ -11016,8 +11053,10 @@ extern "C" int coli_cuda_qwen36_moe_async(int device, const CcExpert *tab, const
 
 /* Inkling-2, each file after the ones it uses */
 #include "backend_cuda_ink2_common.cuh"    /* switches, device helpers, memory and L2 */
+#include "backend_cuda_ink2_tiles.cuh"     /* the experts' tiles */
 #include "backend_cuda_ink2_proj.cuh"      /* dense projections */
 #include "backend_cuda_ink2_moe.cuh"       /* the experts */
+#include "backend_cuda_ink2_prewarm.cuh"   /* the warm-up at start */
 
 /* ==== resident-pipeline primitives (Inc.0, 2026-07-13) ====
  * Device-side building blocks so the residual stream can stay on the layer's

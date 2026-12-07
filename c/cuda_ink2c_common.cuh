@@ -11,6 +11,8 @@
 
 /* ---- the backend's entry points ------------------------------------------------------------------ */
 
+extern "C" int coli_cuda_ink2_prefill_moe_async(int device, const float *x, float *y,
+                                                const CcInk2PrefillMoe *p, void *stream);
 
 extern "C" int coli_cuda_ink2_qkrvag_pf_async(ColiCudaTensor *tq, ColiCudaTensor *tk, ColiCudaTensor *tv,
                                               ColiCudaTensor *tr, ColiCudaTensor *tag,
@@ -45,6 +47,7 @@ extern "C" int coli_cuda_ink2_expert_repack_async(int device, CcExpert *tabh, co
                                                   int target_planar, void *stream);
 extern "C" int coli_cuda_ink2_dense_q8_repack_async(int device, ColiCudaTensor *const *ts, int n_tensors,
                                                     int target_planar, void *stream);
+extern "C" int coli_cuda_ink2_discard_l2_async(int device, void *ptr, size_t bytes, void *stream);
 
 /* ---- switches: the prompt's, one reader each in inkling2_switches.h ------------------------------ */
 
@@ -363,6 +366,47 @@ static int cc_ink2_f32_to_f16_(CcBuf *src_f32, CcBuf *dst_f16, size_t dst_h_off,
     return launched(c, "ink2 f32 to f16");
 }
 
+static int cc_ink2_discard_l2_3_(CcBuf *b0, CcBuf *b1, CcBuf *b2, size_t bytes) {
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    CcCtx *c = live();
+    if (!c) return 0;
+    if (!ink2_prefill_moe_tiles_on() || c->major < 8 || bytes < 128u) return 1;
+    auto align_b = [bytes](CcBuf *b, char **po, size_t *no) {
+        *po = nullptr; *no = 0;
+        if (!b || b->kind != CC_DEV || !b->d || b->bytes < 128u) return;
+        const size_t nb = bytes < b->bytes ? bytes : b->bytes;
+        const uintptr_t a0 = ((uintptr_t)b->d + 127u) & ~(uintptr_t)127u;
+        const uintptr_t a1 = ((uintptr_t)b->d + nb) & ~(uintptr_t)127u;
+        if (a1 > a0) { *po = reinterpret_cast<char *>(a0); *no = (size_t)((a1 - a0) >> 7); }
+    };
+    char *p0 = nullptr, *p1 = nullptr, *p2 = nullptr;
+    size_t n0 = 0, n1 = 0, n2 = 0;
+    align_b(b0, &p0, &n0);
+    align_b(b1, &p1, &n1);
+    align_b(b2, &p2, &n2);
+    const size_t tot = n0 + n1 + n2;
+    if (tot == 0) return 1;
+    unsigned gx = (unsigned)((tot + 255u) >> 8);
+    if (gx > 1024u) gx = 1024u;
+    coli_launch(ccg_ink2_discard_l2_4_k, gx, 256, 0, c->stream, p0, n0, p1, n1, p2, n2, (char *)nullptr, (size_t)0);
+    return launched(c, "ink2 discard l2 3");
+#else
+    (void)b0; (void)b1; (void)b2; (void)bytes; return 1;
+#endif
+}
+
+static int cc_ink2_discard_l2_(CcBuf *buf, size_t byte_off, size_t bytes) {
+    CcCtx *c = live();
+    if (!c || !buf || buf->kind != CC_DEV) return 0;
+    if (byte_off >= buf->bytes || bytes == 0) return 1;
+    if (bytes > buf->bytes - byte_off) bytes = buf->bytes - byte_off;
+    g_st.ops++;
+    if (!coli_cuda_ink2_discard_l2_async(c->device, (char *)buf->d + byte_off, bytes, (void *)c->stream)) {
+        c->lost = 1;
+        return 0;
+    }
+    return 1;
+}
 static CcBuf *cc_buf_view_(CcBuf *view, CcBuf *base, size_t byte_off, size_t bytes) {
     if (!base || !base->d || byte_off > base->bytes || bytes > base->bytes - byte_off || (byte_off & 3u)) return nullptr;
     if (!view) {

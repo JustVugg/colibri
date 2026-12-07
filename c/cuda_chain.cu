@@ -5845,7 +5845,7 @@ static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2
 
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
 static int cc_ink2_l4_caps_(void) {
-    return CC_INK2_L4_PF_PROJ | CC_INK2_L4_LOOPGATE | CC_INK2_L4_PF_BF16 | CC_INK2_L4_PF_CONV_KV | CC_INK2_L4_FUSIONS;
+    return CC_INK2_L4_PF_PROJ | CC_INK2_L4_LOOPGATE | CC_INK2_L4_PF_BF16 | CC_INK2_L4_PF_CONV_KV | CC_INK2_L4_FUSIONS | CC_INK2_L4_MOE | CC_INK2_L4_PREFILL_MOE | CC_INK2_L4_PF_MOE_TILES | CC_INK2_L4_MOE_ROWS;
 }
 #endif
 #define CC_CHAIN_PREFIX(relattn_op, mix_op, caps_op) \
@@ -5910,8 +5910,8 @@ extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops;
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_CUDA_BUILDING_DLL)
 static const ColiCudaInk2ChainOps g_ink2_ops = {
     sizeof(ColiCudaInk2ChainOps), CC_CHAIN_PREFIX(cc_ink2_l4_relattn, cc_ink2_l4_mix, cc_ink2_l4_caps_),
-    nullptr /* ink2_prefill_moe */,
-    nullptr /* ink2_prewarm */,
+    cc_ink2_prefill_moe,
+    cc_ink2_prewarm,
     cc_ink2_loopgate,
     cc_ink2_sconv_fused,
     cc_ink2_dconv_pf,
@@ -5951,7 +5951,7 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     cc_ink2_relattn_pf,
     cc_ink2_kv_ring_merge,
     cc_ink2_expert_repack_,
-    nullptr /* ink2_discard_l2 */,
+    cc_ink2_discard_l2_,
     cc_buf_view_,
     nullptr /* ink2_pf_route_win */,
     nullptr /* ink2_prefill_moe_vm_prep */,
@@ -5971,7 +5971,7 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     cc_ink2_mix_norm_f16,
     cc_ink2_mix_multi_norm_f16,
     cc_ink2_norm_multi_f16,
-    nullptr /* ink2_discard_l2_3 */,
+    cc_ink2_discard_l2_3_,
     cc_ink2_norm_multi_r,
     cc_ink2_f32_gemm_norm_pf,
     nullptr /* ink2_pf_router_fused */,

@@ -2710,7 +2710,7 @@ static int cc_ink2_relattn_pf(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *kc_new, CcB
     const bool use_tc = ink2_prefill_conv_kv_on();
     const __half *kch = (const __half *)fp(kc), *vch = (const __half *)fp(vc);
     auto maybe_disc4 = [&]() {
-        const int d_on = 0;
+        const int d_on = ink2_prefill_moe_tiles_on() && ink2_prefill_visit_major_on();
         if (!d_on || !ink2_prefill_super_batch_on() || p->S < 1024 || c->major < 8) return;
         auto align_r = [](void *ptr, size_t bytes, char **po, size_t *no) {
             const uintptr_t a0 = ((uintptr_t)ptr + 127u) & ~(uintptr_t)127u;

@@ -134,6 +134,47 @@ __device__ __forceinline__ void bdx_quant(const float *__restrict__ x, int nrow,
     int nb = I / 32;
     for (int k = threadIdx.x; k < nrow * nb; k += blockDim.x) bdx_quant_block(x + (size_t)(k / nb) * I, I, k / nb, k % nb, q, dx, xs);
 }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+/* Q8_0-only block quantizer (omits xs sums that neither Q8_0 nor NVFP4 reads; exact bit-for-bit q and dx match to bdx_quant_block). */
+__host__ __device__ inline size_t bd_xq_q8_bytes(int I, int nr) {
+    return (size_t)nr * ((size_t)bd_xq_row(I) * 16 + (size_t)(I / 32) * 4);
+}
+__device__ __forceinline__ void bdx_quant_q8_block(const float *__restrict__ xr, int I, int r, int b, uint4 *q, float *dx) {
+    const int nb = I / 32, qr = bd_xq_row(I);
+    const float4 *src = reinterpret_cast<const float4 *>(xr + 32 * b);
+    float v[32], amax = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        float4 f = src[j];
+        v[4 * j] = f.x; v[4 * j + 1] = f.y; v[4 * j + 2] = f.z; v[4 * j + 3] = f.w;
+    }
+    #pragma unroll
+    for (int j = 0; j < 32; j++) amax = fmaxf(amax, fabsf(v[j]));
+    const float d = __fdiv_rn(amax, 127.f), id = amax > 0.f ? __fdiv_rn(127.f, amax) : 0.f;
+    bd_u32 w[8];
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        bd_u32 pk = 0;
+        #pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int qv = __float2int_rn(__fmul_rn(v[4 * j + c], id));
+            qv = qv > 127 ? 127 : qv < -127 ? -127 : qv;
+            pk |= ((bd_u32)qv & 255u) << (8 * c);
+        }
+        w[j] = pk;
+    }
+    q[r * qr + bd_x4(2 * b)] = make_uint4(w[0], w[1], w[2], w[3]);
+    q[r * qr + bd_x4(2 * b + 1)] = make_uint4(w[4], w[5], w[6], w[7]);
+    dx[r * nb + b] = d;
+}
+__device__ __forceinline__ void bdx_quant_q8(const float *__restrict__ x, int nrow, int I, uint4 *q, float *dx) {
+    const int nb = I / 32;
+    for (int k = (int)threadIdx.x; k < nrow * nb; k += (int)blockDim.x) {
+        const int r = k / nb, b = k - r * nb;
+        bdx_quant_q8_block(x + (size_t)r * I, I, r, b, q, dx);
+    }
+}
+#endif
 /* every row of x (S rows of I inputs) quantized once, into global memory in BdX's layout, for the
  * GEMV's blocks to read (bd_gemv_i8_k with gq): each block quantized the rows itself, which for
  * a wide row cost more than its weights (an IQ4_XS 2048 x 8192 at two rows: 44 against 28 us

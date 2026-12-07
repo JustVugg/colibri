@@ -1329,7 +1329,9 @@ static void test_conv_kv_bits(void) {
 }
 
 static void test_moe_tiles_bits(void) {
-    if (!L4->ink2_expert_repack) {
+    if (L4->size < offsetof(ColiCudaInk2ChainOps, ink2_discard_l2) + sizeof L4->ink2_discard_l2 ||
+        !L4->ink2_expert_repack || !L4->ink2_discard_l2 || !L4->ink2_prefill_moe ||
+        !(L4->ink2_caps() & CC_INK2_L4_PF_MOE_TILES)) {
         printf("  FAIL moe-tiles ops missing\n");
         fails++;
         return;
@@ -1343,6 +1345,8 @@ static void test_moe_tiles_bits(void) {
         return;
     }
 
+    /* Prewarm so ctx->ink2_decode_fast and SMEM carveouts are initialized */
+    (void)L4->ink2_prewarm(64, 8, 2304, 1152, 128, 24, 128, 1024);
 
     const int D = 2304, I = 1152, E = 8, K = 8;
     auto make_nvfp4_mat = [&](int rows, int cols) -> std::vector<uint8_t> {
@@ -1424,6 +1428,136 @@ static void test_moe_tiles_bits(void) {
         printf("  %s repack-bijective fmt=%d\n", bij_ok ? "ok  " : "FAIL", fmt);
         if (!bij_ok) fails++;
 
+        /* 2. decode S=1 (preq + moe), S=4 and S=8: planar=0 and planar=16 bit-identical */
+        {
+            const size_t esc_off = ((E * sizeof(CcExpert)) + 255u) & ~(size_t)255u;
+            CcBuf *btab = L4->buf(esc_off + E * 8u, CC_DEV);
+            auto sync_btab = [&]() -> int {
+                return L4->begin() &&
+                       L4->write(btab, 0, tabh.data(), E * sizeof(CcExpert)) &&
+                       L4->write(btab, esc_off / 4u, esc_pairs.data(), E * 8u) &&
+                       L4->submit(1);
+            };
+            (void)sync_btab();
+            for (int S_dec : {1, 4, 8}) {
+                std::vector<float> x_dec = fvec((size_t)S_dec * D, 1.2f);
+                std::vector<int> ids_dec((size_t)S_dec * K);
+                std::vector<float> w_dec((size_t)S_dec * K);
+                for (int s = 0; s < S_dec; s++) {
+                    for (int k = 0; k < K; k++) {
+                        ids_dec[(size_t)s * K + k] = (s + k) % E;
+                        w_dec[(size_t)s * K + k] = 0.1f + 0.02f * k;
+                    }
+                }
+                CcBuf *bx = upf(x_dec), *bw = upf(w_dec), *bids = L4->buf(ids_dec.size() * 4u, CC_DEV);
+                CcBuf *bhid0 = L4->buf(cc_moe_hid_floats(S_dec, K, D, I, E) * 4u, CC_DEV);
+                CcBuf *bhid1 = L4->buf(cc_moe_hid_floats(S_dec, K, D, I, E) * 4u, CC_DEV);
+                CcBuf *by0 = L4->buf((size_t)S_dec * D * 4u, CC_DEV);
+                CcBuf *by1 = L4->buf((size_t)S_dec * D * 4u, CC_DEV);
+                CcBuf *bxq8 = L4->buf(32768u, CC_DEV);
+                CcBuf *bnw = upf(fvec(D, 1.f)), *bxn = L4->buf((size_t)S_dec * D * 4u, CC_DEV);
+                L4->begin(); L4->write(bids, 0, ids_dec.data(), ids_dec.size() * 4u); L4->submit(1);
+
+                CcMoe mp = {};
+                mp.S = S_dec; mp.K = K; mp.D = D; mp.I = I; mp.E = E;
+                mp.fmt = fmt; mp.fmt_d = fmt; mp.act = 1; mp.parts = 3;
+                mp.x_row = D; mp.i_row = K; mp.w_row = K; mp.y_row = D; mp.h_off = -1;
+                mp.esc_off = xscaled ? (int)esc_off : 0; mp.act_a = 20.f; mp.act_b = 20.f;
+
+                /* Reference planar=0 */
+                int ok0 = L4->begin() && L4->moe(btab, bx, bids, bw, bhid0, by0, nullptr, &mp) && L4->submit(1);
+                CcBuf *by0_preq = L4->buf(D * 4u, CC_DEV), *by1_preq = L4->buf(D * 4u, CC_DEV);
+                int ok0p = 1;
+                if (S_dec == 1 && L4->ink2_norm_multi_q8 && L4->ink2_moe_s1_preq) {
+                    CcInk2NormMulti nm = {1, D, 1, 0, 0, 0, {0, 0, 0}, 1e-5f, 1.f};
+                    ok0p = L4->begin() && L4->ink2_norm_multi_q8(bx, nullptr, nullptr, bnw, bxn, nullptr, nullptr, bxq8, &nm) &&
+                           (L4->ink2_moe_s1_preq(btab, bxq8, bids, bw, bhid0, by0_preq, &mp) == 1) && L4->submit(1);
+                }
+
+                /* Repack to planar=16 and run decode again */
+                int ok1 = L4->begin() && L4->ink2_expert_repack(tabh.data(), &fmt, &fmt, &dm_on, 1, E, D, I, 16) && L4->submit(1) &&
+                          sync_btab() &&
+                          L4->begin() && L4->moe(btab, bx, bids, bw, bhid1, by1, nullptr, &mp) && L4->submit(1);
+                int ok1p = 1;
+                if (S_dec == 1 && L4->ink2_norm_multi_q8 && L4->ink2_moe_s1_preq) {
+                    CcInk2NormMulti nm = {1, D, 1, 0, 0, 0, {0, 0, 0}, 1e-5f, 1.f};
+                    ok1p = L4->begin() && L4->ink2_norm_multi_q8(bx, nullptr, nullptr, bnw, bxn, nullptr, nullptr, bxq8, &nm) &&
+                           (L4->ink2_moe_s1_preq(btab, bxq8, bids, bw, bhid1, by1_preq, &mp) == 1) && L4->submit(1);
+                }
+                char tag[96];
+                snprintf(tag, sizeof tag, "dec-moe fmt=%d S=%d", fmt, S_dec);
+                check_bits(down(by0, 0, (size_t)S_dec * D), down(by1, 0, (size_t)S_dec * D), ok0 && ok1, tag);
+                if (S_dec == 1 && L4->ink2_moe_s1_preq) {
+                    snprintf(tag, sizeof tag, "dec-s1-preq fmt=%d", fmt);
+                    check_bits(down(by0_preq, 0, D), down(by1_preq, 0, D), ok0p && ok1p, tag);
+                }
+                /* Restore planar=0 before next S_dec */
+                L4->begin(); L4->ink2_expert_repack(tabh.data(), &fmt, &fmt, &dm_on, 1, E, D, I, 0); L4->submit(1);
+                sync_btab();
+                CcBuf *dec_all[] = {bx, bw, bids, bhid0, bhid1, by0, by1, bxq8, bnw, bxn, by0_preq, by1_preq};
+                for (CcBuf *b : dec_all) L4->free(b);
+            }
+            L4->free(btab);
+        }
+
+        /* 3. prompt S >= 9, bit-identical across all buckets (ne = 1, 2, 7, 13, 28, 44, 60, 196; host_fma = 0 & 1) */
+        {
+            const int cnt[8] = {1, 2, 7, 13, 28, 44, 60, 196}; /* tot = 351; S = 64 -> 64 * 8 = 512 slots >= 351 */
+            const int S_pf = 64;
+            int ofs[8], tot = 0;
+            for (int e = 0; e < E; e++) { ofs[e] = tot; tot += cnt[e]; }
+            std::vector<int> tok_of_pos(tot), exp_of_pos(tot), pos_of_rk((size_t)S_pf * K, -1);
+            std::vector<float> w_eff((size_t)S_pf * K, 0.f);
+            int cur_rk = 0;
+            for (int e = 0; e < E; e++) {
+                for (int r = 0; r < cnt[e]; r++) {
+                    const int pos = ofs[e] + r;
+                    int rk = cur_rk++;
+                    /* Ensure distinct experts per token s */
+                    tok_of_pos[pos] = rk / K;
+                    exp_of_pos[pos] = e;
+                    pos_of_rk[rk] = pos;
+                    w_eff[rk] = (0.08f + 0.015f * (rk % K)) * esc_pairs[2 * e + 1];
+                }
+            }
+            std::vector<float> x_pf = fvec((size_t)S_pf * D, 1.3f);
+            CcBuf *bx_pf = upf(x_pf);
+            CcBuf *by_ref = L4->buf((size_t)S_pf * D * 4u, CC_DEV);
+            CcBuf *by_new = L4->buf((size_t)S_pf * D * 4u, CC_DEV);
+
+            for (int fma : {0, 1}) {
+                CcInk2PrefillMoe pm = {};
+                pm.S = S_pf; pm.E = E; pm.K = K; pm.D = D; pm.I = I;
+                pm.fmt = fmt; pm.fmt_d = fmt; pm.tot = tot;
+                pm.xscaled = xscaled; pm.host_fma = fma;
+                pm.act_a = 20.f; pm.act_b = 20.f;
+                pm.tabh = tabh.data();
+                pm.xgsc = xscaled ? xgsc.data() : nullptr;
+                pm.ofs = ofs; pm.cnt = cnt;
+                pm.tok_of_pos = tok_of_pos.data(); pm.exp_of_pos = exp_of_pos.data();
+                pm.pos_of_rk = pos_of_rk.data(); pm.w_eff = w_eff.data();
+                pm.dev_routed = 0;
+
+                /* run the reference (planar == 0) */
+                int ok_r = L4->begin() && L4->ink2_prefill_moe(bx_pf, by_ref, &pm) && L4->submit(1);
+                /* repack to planar == 16 and run the micro-tile path with the L2 discard */
+                int ok_m = L4->begin() &&
+                           L4->ink2_expert_repack(tabh.data(), &fmt, &fmt, &dm_on, 1, E, D, I, 16) &&
+                           L4->ink2_prefill_moe(bx_pf, by_new, &pm) &&
+                           L4->submit(1);
+                char tag[96];
+                snprintf(tag, sizeof tag, "pf-moe-allbuckets fmt=%d fma=%d", fmt, fma);
+                check_bits(down(by_ref, 0, (size_t)S_pf * D), down(by_new, 0, (size_t)S_pf * D), ok_r && ok_m, tag);
+
+                /* Verify ink2_discard_l2 runs cleanly after consumer */
+                int ok_d = L4->begin() && L4->ink2_discard_l2(by_new, 0, (size_t)S_pf * D * 4u) && L4->submit(1);
+                if (!ok_d) { printf("  FAIL discard-l2 fmt=%d\n", fmt); fails++; }
+
+                /* Restore planar == 0 for next iteration */
+                L4->begin(); L4->ink2_expert_repack(tabh.data(), &fmt, &fmt, &dm_on, 1, E, D, I, 0); L4->submit(1);
+            }
+            L4->free(bx_pf); L4->free(by_ref); L4->free(by_new);
+        }
 
         for (int e = 0; e < E; e++) { L4->free(bg[e]); L4->free(bu[e]); L4->free(bd[e]); }
     }
