@@ -410,7 +410,7 @@ jobs:
           from setup_flow import binary_backends
           exe = ".exe" if os.name == "nt" else ""
           bad = [e for e in os.environ["COLI_ENGINES"].split()
-                 if e != "hy4_flash" and binary_backends(e + exe) != {"vulkan"}]
+                 if binary_backends(e + exe) != {"vulkan"}]
           if bad:
               sys.exit("FAIL: not Vulkan-only builds: " + ", ".join(
                   f"{e} {sorted(binary_backends(e + exe))}" for e in bad))
@@ -601,8 +601,7 @@ jobs:
           from setup_flow import binary_backends
           for e in ("colibri", "glm53", "qwen36", "qwen38", "kimi_k3", "deepseek_v41", "hy4_flash", "mimo", "inkling", "olmoe", "laya", "gliner_decide", "qwenimage"):
               image = open(e + ".exe", "rb").read()
-              want = {"cuda"} if e == "hy4_flash" else {"cuda", "vulkan"}
-              if windows_backend_dll(image) != "coli_cuda.dll" or binary_backends(e + ".exe") != want:
+              if windows_backend_dll(image) != "coli_cuda.dll" or binary_backends(e + ".exe") != {"cuda", "vulkan"}:
                   sys.exit(f"FAIL: {e}.exe is not a CUDA_DLL + Vulkan build")
           print("OK: colibri, glm53, qwen36, qwen38, kimi_k3, deepseek_v41, mimo, inkling, olmoe, laya and gliner_decide load coli_cuda.dll and carry Vulkan")
           PYCHK
