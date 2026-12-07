@@ -996,6 +996,184 @@ __global__ static void __launch_bounds__(256) ink2_pf_scatter_sum_slice_k(
         }
     }
 }
+
+/* the scatter-sum for K = 8, D = 2304: dY_full read streaming (__ldcs) and discarded from L2 right after, coalesced */
+template<bool FMA>
+__global__ static void __launch_bounds__(256) ink2_vm_scatter_sum_2304_k(
+        float *__restrict__ y, float *__restrict__ dY,
+        const int *__restrict__ pos_of_rk, const float *__restrict__ w_eff, int S) {
+    COLI_PDL_WAIT();
+    const int s = (int)blockIdx.x, tid = (int)threadIdx.x;
+    if (s >= S) return;
+    __shared__ int sp[8];
+    __shared__ float sw[8];
+    if (tid < 8) {
+        sp[tid] = pos_of_rk[(size_t)s * 8u + tid];
+        sw[tid] = w_eff[(size_t)s * 8u + tid];
+    }
+    __syncthreads();
+    constexpr int D = 2304, D4 = 576, CL_ROW = 72;
+    float4 *out4 = reinterpret_cast<float4 *>(y + (size_t)s * D);
+    #pragma unroll
+    for (int step = 0; step < 3; step++) {
+        const int j = step * 256 + tid;
+        if (j < D4) {
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            #pragma unroll
+            for (int kk = 0; kk < 8; kk++) {
+                const int pos = sp[kk];
+                if (pos < 0) continue;
+                const float wk = sw[kk];
+                const float4 v = __ldcs(reinterpret_cast<const float4 *>(dY + (size_t)pos * D) + j);
+                if constexpr (FMA) {
+                    a0 = __fmaf_rn(wk, v.x, a0); a1 = __fmaf_rn(wk, v.y, a1);
+                    a2 = __fmaf_rn(wk, v.z, a2); a3 = __fmaf_rn(wk, v.w, a3);
+                } else {
+                    a0 = __fadd_rn(a0, __fmul_rn(wk, v.x)); a1 = __fadd_rn(a1, __fmul_rn(wk, v.y));
+                    a2 = __fadd_rn(a2, __fmul_rn(wk, v.z)); a3 = __fadd_rn(a3, __fmul_rn(wk, v.w));
+                }
+            }
+            out4[j] = make_float4(a0, a1, a2, a3);
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int step = 0; step < 3; step++) {
+        const int idx = step * 256 + tid;
+        if (idx < 8 * CL_ROW) {
+            const int kk = idx / CL_ROW, cl = idx - kk * CL_ROW;
+            const int pos = sp[kk];
+            if (pos >= 0) ink2_discard_128b(dY + (size_t)pos * D + (size_t)(cl << 5));
+        }
+    }
+}
+
+/* the scatter-sum for K = 8, D = 2304 fused with the CK = 4 static convolution, the residual add and the ring update,
+ * over the whole super-batch: two slices of 288 threads (4,608 B, a GDDR6 page exactly), vw_x prefetched, the L2
+ * discard batched four rows at a time; no mo_win traffic, bit-identical */
+template<bool FMA>
+__global__ static void __launch_bounds__(288, 3) ink2_vm_scatter_sconv3_2s_k(
+        float *__restrict__ vw_x, float *__restrict__ dY,
+        const int *__restrict__ pos_of_rk, const float *__restrict__ w_eff,
+        const float *__restrict__ w_cw, const float *__restrict__ ring_in, float *__restrict__ ring_out,
+        int S, int has_dy, float fc) {
+    COLI_PDL_WAIT();
+    constexpr int D = 2304, BS = 32;
+    const int bx = (int)blockIdx.x, by = (int)blockIdx.y, tid = (int)threadIdx.x;
+    const int s0 = by * BS;
+    if (bx >= 2 || s0 >= S) return;
+    const int n_rows = min(BS, S - s0);
+    const bool is_last_y = (by + 1 == (int)gridDim.y);
+    const int j = bx * 288 + tid;
+    const int c0 = j * 4;
+    const int disc_kk = tid / 36;
+    const int disc_cl = tid - disc_kk * 36;
+
+    __shared__ int sp[BS + 3][8];
+    __shared__ float sw[BS + 3][8];
+    if (tid < (n_rows + 3) * 8) {
+        const int r = tid >> 3, kk = tid & 7;
+        const int t = s0 - 3 + r;
+        if (has_dy && t >= 0 && t < S) {
+            sp[r][kk] = pos_of_rk[(size_t)t * 8u + kk];
+            sw[r][kk] = w_eff[(size_t)t * 8u + kk];
+        } else {
+            sp[r][kk] = -1;
+            sw[r][kk] = 0.f;
+        }
+    }
+    __syncthreads();
+
+    const float4 w0 = *reinterpret_cast<const float4 *>(w_cw + (size_t)(c0 + 0) * 4);
+    const float4 w1 = *reinterpret_cast<const float4 *>(w_cw + (size_t)(c0 + 1) * 4);
+    const float4 w2 = *reinterpret_cast<const float4 *>(w_cw + (size_t)(c0 + 2) * 4);
+    const float4 w3 = *reinterpret_cast<const float4 *>(w_cw + (size_t)(c0 + 3) * 4);
+    const float4 wc0 = make_float4(w0.x, w1.x, w2.x, w3.x);
+    const float4 wc1 = make_float4(w0.y, w1.y, w2.y, w3.y);
+    const float4 wc2 = make_float4(w0.z, w1.z, w2.z, w3.z);
+    const float4 wl  = make_float4(w0.w, w1.w, w2.w, w3.w);
+
+    #define INK2_SCAT4_ROW_2S(OUT4_, R_IDX_) do { \
+        float a0_ = 0.f, a1_ = 0.f, a2_ = 0.f, a3_ = 0.f; \
+        _Pragma("unroll") \
+        for (int kk_ = 0; kk_ < 8; kk_++) { \
+            const int pos_ = sp[R_IDX_][kk_]; \
+            if (pos_ < 0) continue; \
+            const float wk_ = sw[R_IDX_][kk_]; \
+            const float4 v_ = __ldcs(reinterpret_cast<const float4 *>(dY + (size_t)pos_ * D) + j); \
+            if constexpr (FMA) { \
+                a0_ = __fmaf_rn(wk_, v_.x, a0_); a1_ = __fmaf_rn(wk_, v_.y, a1_); \
+                a2_ = __fmaf_rn(wk_, v_.z, a2_); a3_ = __fmaf_rn(wk_, v_.w, a3_); \
+            } else { \
+                a0_ = __fadd_rn(a0_, __fmul_rn(wk_, v_.x)); a1_ = __fadd_rn(a1_, __fmul_rn(wk_, v_.y)); \
+                a2_ = __fadd_rn(a2_, __fmul_rn(wk_, v_.z)); a3_ = __fadd_rn(a3_, __fmul_rn(wk_, v_.w)); \
+            } \
+        } \
+        OUT4_ = make_float4(a0_, a1_, a2_, a3_); \
+    } while (0)
+
+    float4 h[3];
+    #pragma unroll
+    for (int k = 0; k < 3; k++) {
+        const int t = s0 - 3 + k;
+        if (t < 0) {
+            h[k] = make_float4(ring_in[(size_t)(c0 + 0) * 3 + (3 + t)],
+                               ring_in[(size_t)(c0 + 1) * 3 + (3 + t)],
+                               ring_in[(size_t)(c0 + 2) * 3 + (3 + t)],
+                               ring_in[(size_t)(c0 + 3) * 3 + (3 + t)]);
+        } else {
+            INK2_SCAT4_ROW_2S(h[k], k);
+        }
+    }
+
+    const int disc_end = is_last_y ? n_rows : (n_rows - 3);
+    const size_t disc_slice_off = (size_t)bx * 1152u + (size_t)(disc_cl << 5);
+    #pragma unroll 1
+    for (int m = 0; m < n_rows; m++) {
+        float4 *xp4 = reinterpret_cast<float4 *>(vw_x + (size_t)(s0 + m) * D) + j;
+        const float4 xv = *xp4;
+        float4 cur;
+        INK2_SCAT4_ROW_2S(cur, 3 + m);
+        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+        acc.x += wc0.x * h[0].x; acc.y += wc0.y * h[0].y; acc.z += wc0.z * h[0].z; acc.w += wc0.w * h[0].w;
+        acc.x += wc1.x * h[1].x; acc.y += wc1.y * h[1].y; acc.z += wc1.z * h[1].z; acc.w += wc1.w * h[1].w;
+        acc.x += wc2.x * h[2].x; acc.y += wc2.y * h[2].y; acc.z += wc2.z * h[2].z; acc.w += wc2.w * h[2].w;
+        acc.x += wl.x  * cur.x;  acc.y += wl.y  * cur.y;  acc.z += wl.z  * cur.z;  acc.w += wl.w  * cur.w;
+        const float4 val = make_float4((acc.x + cur.x) / fc, (acc.y + cur.y) / fc,
+                                       (acc.z + cur.z) / fc, (acc.w + cur.w) / fc);
+        *xp4 = make_float4(xv.x + val.x, xv.y + val.y, xv.z + val.z, xv.w + val.w);
+        h[0] = h[1]; h[1] = h[2]; h[2] = cur;
+        if (has_dy && ((m & 3) == 3) && m < disc_end) {
+            __syncthreads();
+            #pragma unroll
+            for (int u = 0; u < 4; u++) {
+                const int pos = sp[m + u][disc_kk];
+                if (pos >= 0) ink2_discard_128b(dY + (size_t)pos * D + disc_slice_off);
+            }
+        }
+    }
+    #undef INK2_SCAT4_ROW_2S
+
+    const int m_done = (disc_end >= 4) ? (disc_end & ~3) : 0;
+    if (has_dy && m_done < disc_end) {
+        __syncthreads();
+        for (int md = m_done; md < disc_end; md++) {
+            const int pos = sp[3 + md][disc_kk];
+            if (pos >= 0) ink2_discard_128b(dY + (size_t)pos * D + disc_slice_off);
+        }
+    }
+
+    if (is_last_y) {
+        #pragma unroll
+        for (int k = 0; k < 3; k++) {
+            ring_out[(size_t)(c0 + 0) * 3 + k] = h[k].x;
+            ring_out[(size_t)(c0 + 1) * 3 + k] = h[k].y;
+            ring_out[(size_t)(c0 + 2) * 3 + k] = h[k].z;
+            ring_out[(size_t)(c0 + 3) * 3 + k] = h[k].w;
+        }
+    }
+}
+
 /* ---- NVFP4 and Q8_0 with the split-K inside the CTA ---------------------------------------------- */
 
 /* the grouped NVFP4 kernel with the split-K inside the CTA and Wraw by coalesced 8-byte cp.async.ca,
@@ -1690,10 +1868,686 @@ extern "C" int coli_cuda_ink2_dense_q8_repack_async(int device, ColiCudaTensor *
     return cuda_ok(cudaGetLastError(), "ink2 dense q8 repack launch") ? 1 : 0;
 }
 
+/* ---- the super-batch over several windows (visit-major) ------------------------------------------ */
+
+struct Ink2VmHmWin {
+    int w, ne, ns_gu, kc_gu, ns_dn, kc_dn;
+};
+struct Ink2VmHmSlice {
+    int e, row_off, rows;
+    size_t dg_off;
+};
+struct Ink2VmWave {
+    size_t dg_bytes = 0;
+    std::vector<Ink2VmHmSlice> slices;
+    Ink2NoscrPlan<Ink2MoETileTask> m_gu, m_dn;
+    void reset() {
+        dg_bytes = 0;
+        slices.clear();
+        m_gu.tasks.clear(); m_gu.cum_blk.clear(); m_gu.off_tasks = 0; m_gu.off_cum = 0;
+        m_dn.tasks.clear(); m_dn.cum_blk.clear(); m_dn.off_tasks = 0; m_dn.off_cum = 0;
+    }
+};
+
+static constexpr int INK2_VM_D = 2304, INK2_VM_I = 1152;
+
+struct Ink2VmExpertPlan {
+    int tot, y_pos0, n_hm;
+    size_t dg_bytes, dg_off;
+    Ink2VmHmWin hm_wins[INK2_VM_MAX_WINS];
+};
+
+/* Largest experts first. Pack their intermediate rows into the first wave with room;
+ * a fixed reservation can split one expert into slices of at most 18 MiB. */
+static size_t ink2_vm_pack_waves(std::vector<Ink2VmWave> &waves, Ink2VmExpertPlan *ep, const int *act_exps,
+        int n_act, int keep_waves, int dg_grow, size_t dg_floor_sb) {
+    constexpr int I = INK2_VM_I;
+    constexpr size_t DG_WAVE_CAP = 18u << 20;
+    size_t total_dg = 0;
+    for (int ai = 0; ai < n_act; ai++) total_dg += ep[act_exps[ai]].dg_bytes;
+    int target_waves = (int)((total_dg + DG_WAVE_CAP - 1u) / DG_WAVE_CAP);
+    if (target_waves < 1) target_waves = 1;
+    if (waves.size() < (size_t)target_waves) waves.resize((size_t)target_waves);
+    for (size_t wi = 0; wi < waves.size(); wi++) waves[wi].reset();
+    waves.resize((size_t)target_waves);
+    size_t max_wave_dg = dg_floor_sb;
+    for (int ai = 0; ai < n_act; ai++) {
+        const int e = act_exps[ai];
+        if (keep_waves && !dg_grow && ep[e].tot > 8192) {
+            for (int ro = 0; ro < ep[e].tot; ro += 8192) {
+                const int nr = (ep[e].tot - ro < 8192) ? (ep[e].tot - ro) : 8192;
+                const size_t dge_c = (((size_t)nr * I * sizeof(__half)) + 255u) & ~(size_t)255u;
+                int placed_c = -1;
+                for (size_t wi = 0; wi < waves.size(); wi++) {
+                    if (waves[wi].dg_bytes + dge_c <= DG_WAVE_CAP) { placed_c = (int)wi; break; }
+                }
+                if (placed_c < 0) {
+                    placed_c = (int)waves.size();
+                    waves.emplace_back();
+                }
+                Ink2VmWave &wvc = waves[placed_c];
+                const size_t dgo = wvc.dg_bytes;
+                wvc.dg_bytes += dge_c;
+                if (wvc.dg_bytes > max_wave_dg) max_wave_dg = wvc.dg_bytes;
+                wvc.slices.push_back({e, ro, nr, dgo});
+            }
+            continue;
+        }
+        const size_t dge = ep[e].dg_bytes;
+        int placed = -1;
+        for (size_t wi = 0; wi < waves.size(); wi++) {
+            if (waves[wi].dg_bytes + dge <= DG_WAVE_CAP) { placed = (int)wi; break; }
+        }
+        if (placed < 0) {
+            placed = (int)waves.size();
+            waves.emplace_back();
+        }
+        Ink2VmWave &wv = waves[placed];
+        ep[e].dg_off = wv.dg_bytes;
+        wv.dg_bytes += dge;
+        if (wv.dg_bytes > max_wave_dg) max_wave_dg = wv.dg_bytes;
+        wv.slices.push_back({e, 0, ep[e].tot, ep[e].dg_off});
+    }
+    waves.erase(std::remove_if(waves.begin(), waves.end(),
+                               [](const Ink2VmWave &w) { return w.dg_bytes == 0; }),
+                waves.end());
+    return max_wave_dg;
+}
+
+/* All pointers below address the already sized arena. Build the tile lists before copying
+ * metadata so kernel order and per-expert offsets do not depend on allocation timing. */
+static void ink2_vm_tile_tasks(std::vector<Ink2VmWave> &waves, const Ink2VmExpertPlan *ep,
+        const CcInk2PrefillMoeVm *p, const __half *xh_visit, char *dG_wave_base,
+        float *dY_full, int cp_vm, int keep_waves, int nv_glu, int nv_dn) {
+    constexpr int D = INK2_VM_D, I = INK2_VM_I;
+    auto push_hm = [cp_vm](Ink2NoscrPlan<Ink2MoETileTask> &pl, const void *wg, const void *wu,
+                      const void *xin, void *yout, float xgsc_v, int32_t pos0_v,
+                      int rows_v, int gx_v, int gy_v, int kc_v, int ystr_v, int ns_v,
+                      Ink2MoEShape sh, int ex_v, uint8_t keep_v) {
+        if (pl.cum_blk.empty()) pl.cum_blk.push_back(0);
+        const uint8_t y_str = (pos0_v < 0 && cp_vm) ? 1u : 0u;
+        pl.tasks.push_back({wg, wu, xin, yout, xgsc_v, pos0_v,
+                            (uint16_t)rows_v, (uint16_t)gx_v, (uint16_t)gy_v,
+                            (uint16_t)kc_v, 0u, (uint16_t)ystr_v,
+                            (uint8_t)ns_v, sh, (uint16_t)ex_v, keep_v, {y_str, 0, 0, 0, 0, 0, 0}});
+        pl.cum_blk.push_back(pl.cum_blk.back() + gx_v * gy_v);
+    };
+
+    const int gx_gu = I / 64, gx_dn = D / 128;
+
+    for (Ink2VmWave &wv : waves) {
+        for (const Ink2VmHmSlice &sl : wv.slices) {
+            const int e = sl.e;
+            constexpr uint8_t keep_flag = 0;  /* no second pass reads the weights of this slice */
+            const CcExpert &ex = p->tabh[e];
+            const float xgsc_e = p->xscaled && p->xgsc ? p->xgsc[e] : 0.f;
+            const float xdsc_e = p->xscaled && p->xdsc ? p->xdsc[e] : 0.f;
+            const void *x_nv_in = xh_visit;
+            __half *ge_h_base = reinterpret_cast<__half *>(dG_wave_base + sl.dg_off);
+            const int hm_pos0 = ep[e].y_pos0;
+            const Ink2VmHmWin *hw = ep[e].hm_wins;
+            const size_t n_hw = (size_t)ep[e].n_hm;
+
+            if (keep_waves) {
+                const int span_ne = sl.rows;
+                __half *ge_h = ge_h_base;
+                const int o0 = hm_pos0 + sl.row_off;
+                float *ye_f = dY_full + (size_t)o0 * D;
+                if (nv_glu) {
+                    if (span_ne <= 32) {
+                        push_hm(wv.m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, span_ne, gx_gu, 1, D, I, 1, Ink2MoEShape::Rows32, e, keep_flag);
+                    } else if (span_ne <= 48) {
+                        push_hm(wv.m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, span_ne, gx_gu, 1, D, I, 1, Ink2MoEShape::Rows48, e, keep_flag);
+                    } else if (span_ne <= 64) {
+                        push_hm(wv.m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, span_ne, gx_gu, 1, D, I, 1, Ink2MoEShape::Rows64, e, keep_flag);
+                    } else {
+                        const int tail = span_ne % 128;
+                        if (span_ne > 128 && tail > 0 && tail <= 64) {
+                            const int head = span_ne - tail;
+                            push_hm(wv.m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, head, gx_gu, head / 128, D, I, 1, Ink2MoEShape::Single128, e, keep_flag);
+                            const Ink2MoEShape tsh = tail <= 32 ? Ink2MoEShape::Rows32 : tail <= 48 ? Ink2MoEShape::Rows48 : Ink2MoEShape::Rows64;
+                            push_hm(wv.m_gu, ex.g, ex.u, x_nv_in, ge_h + (size_t)head * I, xgsc_e, o0 + head, tail, gx_gu, 1, D, I, 1, tsh, e, keep_flag);
+                        } else {
+                            push_hm(wv.m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, span_ne, gx_gu, (span_ne + 127) / 128, D, I, 1, Ink2MoEShape::Single128, e, keep_flag);
+                        }
+                    }
+                } else if (span_ne > 64) {
+                    const int tail = span_ne % 128;
+                    if (span_ne > 128 && tail > 0 && tail <= 64) {
+                        const int head = span_ne - tail;
+                        push_hm(wv.m_gu, ex.g, ex.u, xh_visit, ge_h, xgsc_e, o0, head, gx_gu, head / 128, D, I, 1, Ink2MoEShape::Single128, e, keep_flag);
+                        push_hm(wv.m_gu, ex.g, ex.u, xh_visit, ge_h + (size_t)head * I, xgsc_e, o0 + head, tail, gx_gu, 1, D, I, 1, Ink2MoEShape::Rows64, e, keep_flag);
+                    } else {
+                        push_hm(wv.m_gu, ex.g, ex.u, xh_visit, ge_h, xgsc_e, o0, span_ne, gx_gu, (span_ne + 127) / 128, D, I, 1, Ink2MoEShape::Single128, e, keep_flag);
+                    }
+                } else {
+                    push_hm(wv.m_gu, ex.g, ex.u, xh_visit, ge_h, xgsc_e, o0, span_ne, gx_gu, 1, D, I, 1, Ink2MoEShape::Rows64, e, keep_flag);
+                }
+                if (nv_dn) {
+                    if (span_ne <= 32) {
+                        push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, span_ne, gx_dn, 1, I, D, 1, Ink2MoEShape::Rows32, e, keep_flag);
+                    } else if (span_ne <= 48) {
+                        push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, span_ne, gx_dn, 1, I, D, 1, Ink2MoEShape::Rows48, e, keep_flag);
+                    } else if (span_ne <= 64) {
+                        push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, span_ne, gx_dn, 1, I, D, 1, Ink2MoEShape::Rows64, e, keep_flag);
+                    } else {
+                        const int tail = span_ne % 128;
+                        if (span_ne > 128 && tail > 0 && tail <= 64) {
+                            const int head = span_ne - tail;
+                            push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, head, gx_dn, head / 128, I, D, 1, Ink2MoEShape::Single128, e, keep_flag);
+                            const Ink2MoEShape tsh = tail <= 32 ? Ink2MoEShape::Rows32 : tail <= 48 ? Ink2MoEShape::Rows48 : Ink2MoEShape::Rows64;
+                            push_hm(wv.m_dn, ex.d, nullptr, ge_h + (size_t)head * I, ye_f + (size_t)head * D, xdsc_e, -1, tail, gx_dn, 1, I, D, 1, tsh, e, keep_flag);
+                        } else {
+                            push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, span_ne, gx_dn, (span_ne + 127) / 128, I, D, 1, Ink2MoEShape::Single128, e, keep_flag);
+                        }
+                    }
+                } else if (span_ne > 64) {
+                    const int tail = span_ne % 128;
+                    if (span_ne > 128 && tail > 0 && tail <= 64) {
+                        const int head = span_ne - tail;
+                        push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, head, gx_dn, head / 128, I, D, 1, Ink2MoEShape::Single128, e, keep_flag);
+                        push_hm(wv.m_dn, ex.d, nullptr, ge_h + (size_t)head * I, ye_f + (size_t)head * D, xdsc_e, -1, tail, gx_dn, 1, I, D, 1, Ink2MoEShape::Rows64, e, keep_flag);
+                    } else {
+                        push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, span_ne, gx_dn, (span_ne + 127) / 128, I, D, 1, Ink2MoEShape::Single128, e, keep_flag);
+                    }
+                } else {
+                    push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, span_ne, gx_dn, 1, I, D, 1, Ink2MoEShape::Rows64, e, keep_flag);
+                }
+                continue;
+            }
+
+            /* Merge consecutive windows sharing identical (ns_gu, kc_gu) */
+            for (size_t idx = 0; idx < n_hw; ) {
+                const int ns_g = hw[idx].ns_gu, kc_g = hw[idx].kc_gu;
+                int span_off = 0;
+                for (size_t k = 0; k < idx; k++) span_off += hw[k].ne;
+                int span_ne = hw[idx].ne;
+                size_t nxt = idx + 1;
+                while (nxt < n_hw && hw[nxt].ns_gu == ns_g && hw[nxt].kc_gu == kc_g) {
+                    span_ne += hw[nxt].ne;
+                    nxt++;
+                }
+                __half *ge_h = ge_h_base + (size_t)span_off * I;
+                const int o0 = hm_pos0 + span_off;
+                if (nv_glu) {
+                    if (span_ne <= 32) {
+                        push_hm(wv.m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, span_ne, gx_gu, 1, kc_g, I, ns_g, Ink2MoEShape::Rows32, e, keep_flag);
+                    } else if (span_ne <= 48) {
+                        push_hm(wv.m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, span_ne, gx_gu, 1, kc_g, I, ns_g, Ink2MoEShape::Rows48, e, keep_flag);
+                    } else if (span_ne <= 64) {
+                        push_hm(wv.m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, span_ne, gx_gu, 1, kc_g, I, ns_g, Ink2MoEShape::Rows64, e, keep_flag);
+                    } else if (ns_g == 1) {
+                        const int tail = span_ne % 128;
+                        if (span_ne > 128 && tail > 0 && tail <= 64) {
+                            const int head = span_ne - tail;
+                            push_hm(wv.m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, head, gx_gu, head / 128, kc_g, I, 1, Ink2MoEShape::Single128, e, keep_flag);
+                            const Ink2MoEShape tsh = tail <= 32 ? Ink2MoEShape::Rows32 : tail <= 48 ? Ink2MoEShape::Rows48 : Ink2MoEShape::Rows64;
+                            push_hm(wv.m_gu, ex.g, ex.u, x_nv_in, ge_h + (size_t)head * I, xgsc_e, o0 + head, tail, gx_gu, 1, kc_g, I, 1, tsh, e, keep_flag);
+                        } else {
+                            push_hm(wv.m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, span_ne, gx_gu, (span_ne + 127) / 128, kc_g, I, 1, Ink2MoEShape::Single128, e, keep_flag);
+                        }
+                    } else {
+                        const int tail = span_ne % 64;
+                        if (tail > 0 && tail <= 48) {
+                            const int head = span_ne - tail;
+                            push_hm(wv.m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, head, gx_gu, head / 64, kc_g, I, ns_g, Ink2MoEShape::Rows64, e, keep_flag);
+                            const Ink2MoEShape tsh = tail <= 32 ? Ink2MoEShape::Rows32 : Ink2MoEShape::Rows48;
+                            push_hm(wv.m_gu, ex.g, ex.u, x_nv_in, ge_h + (size_t)head * I, xgsc_e, o0 + head, tail, gx_gu, 1, kc_g, I, ns_g, tsh, e, keep_flag);
+                        } else {
+                            push_hm(wv.m_gu, ex.g, ex.u, x_nv_in, ge_h, xgsc_e, o0, span_ne, gx_gu, (span_ne + 63) / 64, kc_g, I, ns_g, Ink2MoEShape::Rows64, e, keep_flag);
+                        }
+                    }
+                } else {
+                    if (span_ne > 64 && ns_g == 1) {
+                        const int tail = span_ne % 128;
+                        if (span_ne > 128 && tail > 0 && tail <= 64) {
+                            const int head = span_ne - tail;
+                            push_hm(wv.m_gu, ex.g, ex.u, xh_visit, ge_h, xgsc_e, o0, head, gx_gu, head / 128, kc_g, I, 1, Ink2MoEShape::Single128, e, keep_flag);
+                            push_hm(wv.m_gu, ex.g, ex.u, xh_visit, ge_h + (size_t)head * I, xgsc_e, o0 + head, tail, gx_gu, 1, kc_g, I, 1, Ink2MoEShape::Rows64, e, keep_flag);
+                        } else {
+                            push_hm(wv.m_gu, ex.g, ex.u, xh_visit, ge_h, xgsc_e, o0, span_ne, gx_gu, (span_ne + 127) / 128, kc_g, I, 1, Ink2MoEShape::Single128, e, keep_flag);
+                        }
+                    } else {
+                        push_hm(wv.m_gu, ex.g, ex.u, xh_visit, ge_h, xgsc_e, o0, span_ne, gx_gu, (span_ne + 63) / 64, kc_g, I, ns_g, Ink2MoEShape::Rows64, e, keep_flag);
+                    }
+                }
+                idx = nxt;
+            }
+
+            /* Merge consecutive windows sharing identical (ns_dn, kc_dn) */
+            for (size_t idx = 0; idx < n_hw; ) {
+                const int ns_d = hw[idx].ns_dn, kc_d = hw[idx].kc_dn;
+                int span_off = 0;
+                for (size_t k = 0; k < idx; k++) span_off += hw[k].ne;
+                int span_ne = hw[idx].ne;
+                size_t nxt = idx + 1;
+                while (nxt < n_hw && hw[nxt].ns_dn == ns_d && hw[nxt].kc_dn == kc_d) {
+                    span_ne += hw[nxt].ne;
+                    nxt++;
+                }
+                __half *ge_h = ge_h_base + (size_t)span_off * I;
+                float *ye_f = dY_full + (size_t)(hm_pos0 + span_off) * D;
+                if (nv_dn) {
+                    if (span_ne <= 32) {
+                        push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, span_ne, gx_dn, 1, kc_d, D, ns_d, Ink2MoEShape::Rows32, e, keep_flag);
+                    } else if (span_ne <= 48) {
+                        push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, span_ne, gx_dn, 1, kc_d, D, ns_d, Ink2MoEShape::Rows48, e, keep_flag);
+                    } else if (span_ne <= 64) {
+                        push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, span_ne, gx_dn, 1, kc_d, D, ns_d, Ink2MoEShape::Rows64, e, keep_flag);
+                    } else if (ns_d == 1) {
+                        const int tail = span_ne % 128;
+                        if (span_ne > 128 && tail > 0 && tail <= 64) {
+                            const int head = span_ne - tail;
+                            push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, head, gx_dn, head / 128, kc_d, D, 1, Ink2MoEShape::Single128, e, keep_flag);
+                            const Ink2MoEShape tsh = tail <= 32 ? Ink2MoEShape::Rows32 : tail <= 48 ? Ink2MoEShape::Rows48 : Ink2MoEShape::Rows64;
+                            push_hm(wv.m_dn, ex.d, nullptr, ge_h + (size_t)head * I, ye_f + (size_t)head * D, xdsc_e, -1, tail, gx_dn, 1, kc_d, D, 1, tsh, e, keep_flag);
+                        } else {
+                            push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, span_ne, gx_dn, (span_ne + 127) / 128, kc_d, D, 1, Ink2MoEShape::Single128, e, keep_flag);
+                        }
+                    } else {
+                        const int tail = span_ne % 64;
+                        if (tail > 0 && tail <= 48) {
+                            const int head = span_ne - tail;
+                            push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, head, gx_dn, head / 64, kc_d, D, ns_d, Ink2MoEShape::Rows64, e, keep_flag);
+                            const Ink2MoEShape tsh = tail <= 32 ? Ink2MoEShape::Rows32 : Ink2MoEShape::Rows48;
+                            push_hm(wv.m_dn, ex.d, nullptr, ge_h + (size_t)head * I, ye_f + (size_t)head * D, xdsc_e, -1, tail, gx_dn, 1, kc_d, D, ns_d, tsh, e, keep_flag);
+                        } else {
+                            push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, span_ne, gx_dn, (span_ne + 63) / 64, kc_d, D, ns_d, Ink2MoEShape::Rows64, e, keep_flag);
+                        }
+                    }
+                } else {
+                    if (span_ne > 64 && ns_d == 1) {
+                        const int tail = span_ne % 128;
+                        if (span_ne > 128 && tail > 0 && tail <= 64) {
+                            const int head = span_ne - tail;
+                            push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, head, gx_dn, head / 128, kc_d, D, 1, Ink2MoEShape::Single128, e, keep_flag);
+                            push_hm(wv.m_dn, ex.d, nullptr, ge_h + (size_t)head * I, ye_f + (size_t)head * D, xdsc_e, -1, tail, gx_dn, 1, kc_d, D, 1, Ink2MoEShape::Rows64, e, keep_flag);
+                        } else {
+                            push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, span_ne, gx_dn, (span_ne + 127) / 128, kc_d, D, 1, Ink2MoEShape::Single128, e, keep_flag);
+                        }
+                    } else {
+                        push_hm(wv.m_dn, ex.d, nullptr, ge_h, ye_f, xdsc_e, -1, span_ne, gx_dn, (span_ne + 63) / 64, kc_d, D, ns_d, Ink2MoEShape::Rows64, e, keep_flag);
+                    }
+                }
+                idx = nxt;
+            }
+        }
+    }
+}
+
+extern "C" int coli_cuda_ink2_prefill_moe_vm_prep_async(int device, const float *x_sb,
+                                                        const CcInk2PrefillMoeVm *p, void *stream) {
+    if (fault_injected()) return 0;
+    if (!p || p->E != 128 || p->K != 8 || p->D != INK2_VM_D || p->I != INK2_VM_I || (x_sb && !p->moe_rows) ||
+        !ink2_prefill_moe_tiles_on() || !ink2_prefill_visit_major_on()) return 0;
+    DeviceContext *ctx = find_ctx(device);
+    if (!ctx || ctx->compute_major < 8 || !select_ctx(ctx)) return 0;
+    cudaStream_t st = (cudaStream_t)stream;
+    const int super_batch = ink2_prefill_super_batch_on();
+
+    if (!x_sb && p->M_sb == 0) {
+        if (super_batch) {
+            (void)ink2_pf_l2_reserve(ctx, st, 0);
+            ctx->ink2_vm_max_rows = 0;
+        }
+        return 1;
+    }
+    if (p->M_sb < 1 || p->M_sb > 65535 || p->n_wins < 1 || p->n_wins > INK2_VM_MAX_WINS) return 0;
+
+    /* Probe / pre-reserve mode when x_sb == nullptr (non-fatal VRAM sizing before opening a frame). */
+    const int dg_grow = ink2_prefill_norm_fuse_on();
+    const size_t dg_max_1exp = ((((size_t)p->M_sb * 1152u * sizeof(__half)) + 255u) & ~(size_t)255u);
+    const size_t dg_floor_sb = (dg_grow && dg_max_1exp > (18u << 20)) ? ((dg_max_1exp + 65535u) & ~(size_t)65535u) : (18u << 20);
+    if (!x_sb) {
+        const size_t dr_need = ink2_pf_vm_droute_layout(nullptr, p->M_sb).bytes;
+        const size_t ar_need = dg_floor_sb + (((size_t)p->M_sb * 8u * 2304u * sizeof(float) + 255u) & ~(size_t)255u);
+        const size_t xh_need = ((size_t)p->M_sb * 2304u * sizeof(__half) + 255u) & ~(size_t)255u;
+        const size_t xh_cap  = super_batch ? (128u << 20) : (32u << 20);
+        if (!ink2_pf_reserve_droute(ctx, dr_need, st) ||
+            !(super_batch ? ink2_pf_l2_reserve(ctx, st, ar_need) : ink2_pf_l2_reserve_and_bind(ctx, st, ar_need)) ||
+            (!p->nq_is_fp16 && !hcg_part_buf(ctx, st, xh_need, xh_cap))) return 0;
+        ctx->ink2_vm_max_rows = p->M_sb;
+        return 1;
+    }
+
+    if (((uintptr_t)x_sb & 15u) || !p->tabh || !p->win_rows || !p->win_ofs || !p->win_cnt ||
+        !bd_fmt_ok(p->fmt) || !bd_fmt_ok(p->fmt_d) || !ctx->ink2_pf_droute || ctx->ink2_vm_max_rows < p->M_sb)
+        return 0;
+    if (!ctx->ink2_pf_ev) {
+        if (!cuda_ok(cudaEventCreateWithFlags(&ctx->ink2_pf_ev, cudaEventDisableTiming), "ink2 vm pf event")) return 0;
+    }
+    if (super_batch && !ctx->ink2_pf_ev2) {
+        if (!cuda_ok(cudaEventCreateWithFlags(&ctx->ink2_pf_ev2, cudaEventDisableTiming), "ink2 vm pf event2")) return 0;
+    }
+
+    static int tiles = -1, hcm_on = -1, bd_exact = -1;
+    if (tiles < 0) {
+        const char *e = std::getenv("COLI_CUDA_BD_TILES"); tiles = !(e && *e == '0');
+        e = std::getenv("COLI_CUDA_BD_HCM"); hcm_on = !(e && *e == '0');
+        const char *ef = std::getenv("COLI_CUDA_BD_FLOAT"), *eq = std::getenv("GQ_EXACT");
+        bd_exact = (ef && *ef == '1') || (eq && *eq == '1');
+    }
+    const int q8_on = ink2_q8_grp_on(), glu_on = ink2_glu_fuse_on();
+    const int nv_fast = bd_nvfp4_fast_on();
+    const int nv_glu = (p->fmt == 140) && nv_fast && tiles && hcg_ok(ctx) && hcm_on && !bd_exact && glu_on;
+    const int nv_dn  = (p->fmt_d == 140) && nv_fast && tiles && hcg_ok(ctx) && hcm_on && !bd_exact && glu_on;
+    const int q8_gu  = (p->fmt == 108) && q8_on && nv_fast && tiles && hcm_on && !bd_exact && glu_on &&
+                       bd_xq_q8_bytes(2304, 15) <= ctx->smem_optin;
+    const int q8_dn  = (p->fmt_d == 108) && q8_on && nv_fast && tiles && hcm_on && !bd_exact &&
+                       bd_xq_q8_bytes(1152, 15) <= ctx->smem_optin;
+    if (!(nv_glu || q8_gu) || !(nv_dn || q8_dn)) return 0;
+
+    const int E = 128, D = INK2_VM_D, I = INK2_VM_I, nw = p->n_wins;
+    const int keep_waves = ink2_prefill_kv16_direct_on();
+    Ink2VmExpertPlan ep[128];
+    int act_exps[128];
+    int n_act = 0;
+    int tot_sb = 0;
+    int has_big_q8_gu = 0;
+
+    for (int e = 0; e < E; e++) {
+        ep[e].tot = 0; ep[e].y_pos0 = 0; ep[e].n_hm = 0;
+        ep[e].dg_bytes = 0; ep[e].dg_off = 0;
+        int te = 0;
+        for (int w = 0; w < nw; w++) {
+            const int ne = p->win_cnt[w * E + e];
+            if (ne <= 0) continue;
+            te += ne;
+            /* Every run uses the same tile parameters, so window order is already the packing order. */
+            has_big_q8_gu = 1;
+            ep[e].hm_wins[ep[e].n_hm++] = {w, ne, 1, D, 1, I};
+        }
+        if (te <= 0) continue;
+        const CcExpert &ex = p->tabh[e];
+        if (!ex.g || !ex.u || !ex.d || ex.planar != 16 || te > 65535) return 0;
+        ep[e].tot = te;
+        ep[e].dg_bytes = ((size_t)te * I * sizeof(__half) + 255u) & ~(size_t)255u;
+        tot_sb += te;
+        act_exps[n_act++] = e;
+    }
+
+    if (tot_sb == 0) {
+        if (!ink2_pf_l2_reserve_and_bind(ctx, st, dg_floor_sb)) return 0;
+        ctx->ink2_vm_dg_res = dg_floor_sb;
+        ctx->ink2_vm_tot_sb = 0;
+        return 1;
+    }
+
+    /* sorted by tot_e, descending: the largest sink experts land at pos = 0.., inside the 15 MiB prefix of dY kept in L2 */
+    std::sort(act_exps, act_exps + n_act, [&](int a, int b) {
+        return ep[a].tot != ep[b].tot ? (ep[a].tot > ep[b].tot) : (a < b);
+    });
+
+    int super_base[INK2_VM_MAX_WINS * 128] = {};
+    int win_ofs_ext[INK2_VM_MAX_WINS + 1] = {};
+    for (int w = 0; w < nw; w++) win_ofs_ext[w] = p->win_ofs[w];
+    win_ofs_ext[nw] = p->M_sb;
+
+    int cur_y_pos = 0;
+    for (int ai = 0; ai < n_act; ai++) {
+        const int e = act_exps[ai];
+        ep[e].y_pos0 = cur_y_pos;
+        int p0 = cur_y_pos;
+        for (int hi = 0; hi < ep[e].n_hm; hi++) {
+            const auto &hw = ep[e].hm_wins[hi];
+            super_base[hw.w * 128 + e] = p0;
+            p0 += hw.ne;
+        }
+        cur_y_pos = p0;
+    }
+
+    static thread_local std::vector<Ink2VmWave> tl_waves;
+    std::vector<Ink2VmWave> local_waves;
+    std::vector<Ink2VmWave> &waves = keep_waves ? tl_waves : local_waves;
+    const size_t max_wave_dg = ink2_vm_pack_waves(waves, ep, act_exps, n_act, keep_waves, dg_grow, dg_floor_sb);
+
+    const int cp_vm = ink2_prefill_moe_cpasync_on();
+    const size_t dg_wave_res = (max_wave_dg + 65535u) & ~(size_t)65535u;
+    const size_t dy_bytes = (((size_t)tot_sb * (size_t)D * sizeof(float)) + 255u) & ~(size_t)255u;
+    if (!ink2_pf_l2_reserve_and_bind(ctx, st, dg_wave_res + dy_bytes, cp_vm != 0)) return 0;
+    ctx->ink2_vm_dg_res = dg_wave_res;
+    ctx->ink2_vm_tot_sb = (size_t)tot_sb;
+
+    char *arena = static_cast<char *>(ctx->ink2_pf_l2_arena);
+    char *dG_wave_base = arena;
+    float *dY_full = reinterpret_cast<float *>(arena + dg_wave_res);
+    __half *xh_visit = nullptr;
+    const size_t xh_bytes = has_big_q8_gu ? ((((size_t)p->M_sb * (size_t)D * sizeof(__half)) + 255u) & ~(size_t)255u) : 0u;
+    if (p->nq_is_fp16) {
+        xh_visit = const_cast<__half *>(reinterpret_cast<const __half *>(x_sb));
+    } else if (has_big_q8_gu) {
+        xh_visit = static_cast<__half *>(hcg_part_buf(ctx, st, xh_bytes, super_batch ? (128u << 20) : (32u << 20)));
+        if (!xh_visit) return 0;
+    }
+
+    ink2_vm_tile_tasks(waves, ep, p, xh_visit, dG_wave_base, dY_full, cp_vm, keep_waves, nv_glu, nv_dn);
+
+    size_t meta_sz = 0;
+    auto alloc_vm = [&](size_t bytes) -> size_t {
+        meta_sz = (meta_sz + 63u) & ~(size_t)63u;
+        size_t o = meta_sz;
+        meta_sz += bytes;
+        return o;
+    };
+    const size_t off_sbase = alloc_vm((size_t)nw * 128u * sizeof(int));
+    const size_t off_wofs  = alloc_vm((size_t)(nw + 1) * sizeof(int));
+    for (Ink2VmWave &wv : waves) {
+        if (!wv.m_gu.empty()) {
+            wv.m_gu.off_tasks = alloc_vm(wv.m_gu.tasks.size() * sizeof(Ink2MoETileTask));
+            wv.m_gu.off_cum   = alloc_vm(wv.m_gu.cum_blk.size() * sizeof(int));
+        }
+        if (!wv.m_dn.empty()) {
+            wv.m_dn.off_tasks = alloc_vm(wv.m_dn.tasks.size() * sizeof(Ink2MoETileTask));
+            wv.m_dn.off_cum   = alloc_vm(wv.m_dn.cum_blk.size() * sizeof(int));
+        }
+    }
+
+    const int use_slot1 = super_batch ? (ctx->ink2_pf_meta_slot ^= 1) : 0;
+    void **dmeta_p = use_slot1 ? &ctx->ink2_pf_dmeta2 : &ctx->ink2_pf_dmeta;
+    void **hmeta_p = use_slot1 ? &ctx->ink2_pf_hmeta2 : &ctx->ink2_pf_hmeta;
+    size_t *mcap_p = use_slot1 ? &ctx->ink2_pf_meta_cap2 : &ctx->ink2_pf_meta_cap;
+    cudaEvent_t ev_cur = use_slot1 ? ctx->ink2_pf_ev2 : ctx->ink2_pf_ev;
+    int *ev_set_p = use_slot1 ? &ctx->ink2_pf_ev2_set : &ctx->ink2_pf_ev_set;
+
+    if (!ink2_pf_reserve_meta_slot(dmeta_p, hmeta_p, mcap_p, meta_sz, st)) return 0;
+    if (*ev_set_p) {
+        cudaError_t qe = cudaEventQuery(ev_cur);
+        if (qe == cudaErrorNotReady) {
+            if (!cuda_ok(cudaEventSynchronize(ev_cur), "ink2 vm meta sync")) return 0;
+        } else if (qe != cudaSuccess) {
+            return cuda_ok(qe, "ink2 vm meta query");
+        }
+    }
+    char *hm = static_cast<char *>(*hmeta_p);
+    char *dm = static_cast<char *>(*dmeta_p);
+    std::memcpy(hm + off_sbase, super_base, (size_t)nw * 128u * sizeof(int));
+    std::memcpy(hm + off_wofs,  win_ofs_ext, (size_t)(nw + 1) * sizeof(int));
+    for (const Ink2VmWave &wv : waves) {
+        if (!wv.m_gu.empty()) {
+            std::memcpy(hm + wv.m_gu.off_tasks, wv.m_gu.tasks.data(), wv.m_gu.tasks.size() * sizeof(Ink2MoETileTask));
+            std::memcpy(hm + wv.m_gu.off_cum,   wv.m_gu.cum_blk.data(), wv.m_gu.cum_blk.size() * sizeof(int));
+        }
+        if (!wv.m_dn.empty()) {
+            std::memcpy(hm + wv.m_dn.off_tasks, wv.m_dn.tasks.data(), wv.m_dn.tasks.size() * sizeof(Ink2MoETileTask));
+            std::memcpy(hm + wv.m_dn.off_cum,   wv.m_dn.cum_blk.data(), wv.m_dn.cum_blk.size() * sizeof(int));
+        }
+    }
+    if (!cuda_ok(cudaMemcpyAsync(dm, hm, meta_sz, cudaMemcpyHostToDevice, st), "ink2 vm meta h2d") ||
+        !cuda_ok(cudaEventRecord(ev_cur, st), "ink2 vm meta ev")) return 0;
+    *ev_set_p = 1;
+
+    const Ink2PfVmDroutePtrs dr = ink2_pf_vm_droute_layout(ctx->ink2_pf_droute, p->M_sb);
+    ctx->ink2_vm_max_rows = p->M_sb;
+    const int tot_slots = p->M_sb * 8;
+    unsigned g_rem = (unsigned)((tot_slots + 255) / 256);
+    if (g_rem > 1024u) g_rem = 1024u;
+    coli_launch(ink2_pf_remap_super_k, g_rem, 256, 0, st, dr.pos, dr.tok,
+                reinterpret_cast<const int *>(dm + off_sbase),
+                reinterpret_cast<const int *>(dm + off_wofs), nw, tot_slots);
+
+    if (has_big_q8_gu) {
+        if (!p->nq_is_fp16) {
+            const long long nx4 = (long long)p->M_sb * (D >> 2);
+            coli_launch(hcm_half_k, (unsigned)((nx4 + 255) / 256), 256, 0, st,
+                        reinterpret_cast<const float4 *>(x_sb), reinterpret_cast<uint2 *>(xh_visit), nx4);
+        }
+    }
+
+    for (const Ink2VmWave &wv : waves) {
+        if (!wv.m_gu.empty()) {
+            if (nv_glu) {
+                if (cp_vm) {
+                    ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<true, false, true, 1>, SM_INK2_MIXED_MT16, &g_ink2_nv_gu_v1, device);
+                    coli_launch((ink2_nvfp4_mixed_mt16_k<true, false, true, 1>), (unsigned)wv.m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_gu.off_tasks),
+                                reinterpret_cast<const int *>(dm + wv.m_gu.off_cum), (int)wv.m_gu.tasks.size(),
+                                dr.tok, nullptr, D, I, p->act_a, p->act_b, 0, 0u);
+                } else {
+                    ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<true, false, true, 0>, SM_INK2_MIXED_MT16, &g_ink2_nv_gu_v0, device);
+                    coli_launch((ink2_nvfp4_mixed_mt16_k<true, false, true, 0>), (unsigned)wv.m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_gu.off_tasks),
+                                reinterpret_cast<const int *>(dm + wv.m_gu.off_cum), (int)wv.m_gu.tasks.size(),
+                                dr.tok, nullptr, D, I, p->act_a, p->act_b, 0, 0u);
+                }
+            } else {
+                if (cp_vm) {
+                    ink2_set_smem_carve((const void *)ink2_q8_mixed_mt16_k<true, true, true>, SM_INK2_MIXED_MT16, &g_ink2_q8_gu_rows_v1, device);
+                    coli_launch((ink2_q8_mixed_mt16_k<true, true, true>), (unsigned)wv.m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_gu.off_tasks),
+                                reinterpret_cast<const int *>(dm + wv.m_gu.off_cum), (int)wv.m_gu.tasks.size(),
+                                dr.tok, D, I, p->act_a, p->act_b, 0);
+                } else {
+                    ink2_set_smem_carve((const void *)ink2_q8_mixed_mt16_k<true, true, false>, SM_INK2_MIXED_MT16, &g_ink2_q8_gu_rows, device);
+                    coli_launch((ink2_q8_mixed_mt16_k<true, true, false>), (unsigned)wv.m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_gu.off_tasks),
+                                reinterpret_cast<const int *>(dm + wv.m_gu.off_cum), (int)wv.m_gu.tasks.size(),
+                                dr.tok, D, I, p->act_a, p->act_b, 0);
+                }
+            }
+        }
+        if (!wv.m_dn.empty()) {
+            if (nv_dn) {
+                if (cp_vm) {
+                    ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<false, false, true, 1>, SM_INK2_MIXED_MT16, &g_ink2_nv_dn_v1, device);
+                    coli_launch((ink2_nvfp4_mixed_mt16_k<false, false, true, 1>), (unsigned)wv.m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_dn.off_tasks),
+                                reinterpret_cast<const int *>(dm + wv.m_dn.off_cum), (int)wv.m_dn.tasks.size(),
+                                nullptr, nullptr, I, D, 0.f, 0.f, 0, 0u);
+                } else {
+                    ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<false, false, true, 0>, SM_INK2_MIXED_MT16, &g_ink2_nv_dn_v0, device);
+                    coli_launch((ink2_nvfp4_mixed_mt16_k<false, false, true, 0>), (unsigned)wv.m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_dn.off_tasks),
+                                reinterpret_cast<const int *>(dm + wv.m_dn.off_cum), (int)wv.m_dn.tasks.size(),
+                                nullptr, nullptr, I, D, 0.f, 0.f, 0, 0u);
+                }
+            } else {
+                if (cp_vm) {
+                    ink2_set_smem_carve((const void *)ink2_q8_mixed_mt16_k<false, true, true>, SM_INK2_MIXED_MT16, &g_ink2_q8_dn_rows_v1, device);
+                    coli_launch((ink2_q8_mixed_mt16_k<false, true, true>), (unsigned)wv.m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_dn.off_tasks),
+                                reinterpret_cast<const int *>(dm + wv.m_dn.off_cum), (int)wv.m_dn.tasks.size(),
+                                nullptr, I, D, 0.f, 0.f, 0);
+                } else {
+                    ink2_set_smem_carve((const void *)ink2_q8_mixed_mt16_k<false, true, false>, SM_INK2_MIXED_MT16, &g_ink2_q8_dn_rows, device);
+                    coli_launch((ink2_q8_mixed_mt16_k<false, true, false>), (unsigned)wv.m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_dn.off_tasks),
+                                reinterpret_cast<const int *>(dm + wv.m_dn.off_cum), (int)wv.m_dn.tasks.size(),
+                                nullptr, I, D, 0.f, 0.f, 0);
+                }
+            }
+        }
+        if (wv.dg_bytes >= 128u) {
+            const size_t nl = wv.dg_bytes >> 7;
+            unsigned gx_d = (unsigned)((nl + 255u) >> 8);
+            if (gx_d > 1024u) gx_d = 1024u;
+            coli_launch(ink2_discard_l2_lines_k, gx_d, 256, 0, st, dG_wave_base, nl);
+        }
+    }
+    if (has_big_q8_gu && xh_bytes >= 128u) {
+        const size_t nl = p->nq_is_fp16 ? (((size_t)p->M_sb * (size_t)D * sizeof(__half)) >> 7) : (xh_bytes >> 7);
+        if (nl > 0) {
+            unsigned gx_d = (unsigned)((nl + 255u) >> 8);
+            if (gx_d > 1024u) gx_d = 1024u;
+            coli_launch(ink2_discard_l2_lines_k, gx_d, 256, 0, st, xh_visit, nl);
+        }
+    }
+    return cuda_ok(cudaGetLastError(), "ink2 prefill moe vm prep launch");
+}
+
+extern "C" int coli_cuda_ink2_prefill_moe_vm_scatter_sconv_async(
+        int device, float *vw_x, const float *w_cw, const float *ring_in, float *ring_out,
+        int win_idx, int n_w, int row_ofs_w, float fc, int host_fma, void *stream) {
+    if (fault_injected()) return 0;
+    DeviceContext *ctx = find_ctx(device);
+    if (!ctx || !ctx->ink2_pf_l2_arena || !vw_x || !w_cw || !ring_in || !ring_out ||
+        ring_in == ring_out || win_idx < 0 || n_w < 1 || row_ofs_w < 0 ||
+        ((uintptr_t)vw_x & 15u) || ((uintptr_t)w_cw & 15u) || !select_ctx(ctx))
+        return 0;
+    cudaStream_t st = (cudaStream_t)stream;
+    char *arena = static_cast<char *>(ctx->ink2_pf_l2_arena);
+    float *dY_full = reinterpret_cast<float *>(arena + ctx->ink2_vm_dg_res);
+    const int has_dy = (ctx->ink2_vm_tot_sb > 0) ? 1 : 0;
+    const Ink2PfVmDroutePtrs dr = ink2_pf_vm_droute_layout(ctx->ink2_pf_droute, ctx->ink2_vm_max_rows);
+    const size_t rk_off = (size_t)row_ofs_w * 8u;
+    const dim3 grid(2u, (unsigned)((n_w + 31) / 32));
+    if (host_fma)
+        coli_launch(ink2_vm_scatter_sconv3_2s_k<true>,  grid, 288, 0, st,
+                    vw_x, dY_full, dr.pos + rk_off, dr.weff + rk_off, w_cw, ring_in, ring_out, n_w, has_dy, fc);
+    else
+        coli_launch(ink2_vm_scatter_sconv3_2s_k<false>, grid, 288, 0, st,
+                    vw_x, dY_full, dr.pos + rk_off, dr.weff + rk_off, w_cw, ring_in, ring_out, n_w, has_dy, fc);
+    return cuda_ok(cudaGetLastError(), "ink2 vm scatter sconv3 2s launch");
+}
+
+extern "C" int coli_cuda_ink2_prefill_moe_vm_scatter_async(int device, float **mo_ptr_out,
+                                                           int win_idx, int n_w, int row_ofs_w,
+                                                           int K, int D, int host_fma, int is_last_win, void *stream) {
+    if (fault_injected()) return 0;
+    DeviceContext *ctx = find_ctx(device);
+    if (!ctx || !ctx->ink2_pf_l2_arena || !select_ctx(ctx)) return 0;
+    cudaStream_t st = (cudaStream_t)stream;
+    char *arena = static_cast<char *>(ctx->ink2_pf_l2_arena);
+
+    /* after the sconv, the last discard: [mo_win | the 15 MiB prefix of dY] inside the L2 window */
+    if (win_idx < 0 && is_last_win) {
+        size_t base_off = (win_idx == -2) ? (ctx->ink2_vm_dg_res & ~(size_t)127u) : 0u;
+        size_t disc_end = ctx->ink2_vm_dg_res + ctx->ink2_vm_tot_sb * (size_t)D * sizeof(float);
+        if (ctx->ink2_l2_win_bytes > 0 && disc_end > ctx->ink2_l2_win_bytes) disc_end = ctx->ink2_l2_win_bytes;
+        if (disc_end > ctx->ink2_pf_l2_cap) disc_end = ctx->ink2_pf_l2_cap;
+        disc_end &= ~(size_t)127u;
+        if (disc_end > base_off && disc_end - base_off >= 128u) {
+            const size_t nl = (disc_end - base_off) >> 7;
+            unsigned gx_d = (unsigned)((nl + 255u) >> 8);
+            if (gx_d > 1024u) gx_d = 1024u;
+            coli_launch(ink2_discard_l2_lines_k, gx_d, 256, 0, st, arena + base_off, nl);
+        }
+        if (ink2_prefill_super_batch_on()) ink2_pf_l2_unbind(ctx, st);
+        return cuda_ok(cudaGetLastError(), "ink2 vm final discard launch");
+    }
+
+    if (!mo_ptr_out || win_idx < 0 || n_w < 1 || row_ofs_w < 0 || K != 8 || D != 2304 ||
+        (size_t)n_w * (size_t)D * sizeof(float) > ctx->ink2_vm_dg_res) return 0;
+    float *mo_win = reinterpret_cast<float *>(arena); /* 9 MiB kept in L2: nothing goes to GDDR6 */
+    *mo_ptr_out = mo_win;
+    if (ctx->ink2_vm_tot_sb == 0) {
+        return cuda_ok(cudaMemsetAsync(mo_win, 0, (size_t)n_w * (size_t)D * sizeof(float), st), "ink2 vm zero mo");
+    }
+    const Ink2PfVmDroutePtrs dr = ink2_pf_vm_droute_layout(ctx->ink2_pf_droute, ctx->ink2_vm_max_rows);
+    float *dY_full = reinterpret_cast<float *>(arena + ctx->ink2_vm_dg_res);
+    const size_t rk_off = (size_t)row_ofs_w * 8u;
+    if (host_fma)
+        coli_launch(ink2_vm_scatter_sum_2304_k<true>,  (unsigned)n_w, 256, 0, st, mo_win, dY_full, dr.pos + rk_off, dr.weff + rk_off, n_w);
+    else
+        coli_launch(ink2_vm_scatter_sum_2304_k<false>, (unsigned)n_w, 256, 0, st, mo_win, dY_full, dr.pos + rk_off, dr.weff + rk_off, n_w);
+    return cuda_ok(cudaGetLastError(), "ink2 vm scatter win launch");
+}
 #else
 extern "C" int coli_cuda_ink2_expert_repack_async(int, CcExpert *, const int *, const int *, const char *,
                                                   int, int, int, int, int, void *) { return 1; }
 
+extern "C" int coli_cuda_ink2_prefill_moe_vm_prep_async(int, const float *, const CcInk2PrefillMoeVm *, void *) { return 0; }
+extern "C" int coli_cuda_ink2_prefill_moe_vm_scatter_async(int, float **, int, int, int, int, int, int, int, void *) { return 0; }
+extern "C" int coli_cuda_ink2_prefill_moe_vm_scatter_sconv_async(int, float *, const float *, const float *, float *, int, int, int, float, int, void *) { return 0; }
 #endif
 
 /* ---- the prompt's experts ------------------------------------------------------------------------ */

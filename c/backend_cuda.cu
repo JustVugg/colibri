@@ -189,6 +189,7 @@ typedef struct {
     void *ink2_pf_l2_arena; size_t ink2_pf_l2_cap;             /* one arena [dG | dY_slice | xh] kept in L2 */
     size_t ink2_l2_persist_max, ink2_l2_win_max, ink2_l2_total, ink2_l2_limit_set;
     void *ink2_l2_win_ptr; size_t ink2_l2_win_bytes; cudaStream_t ink2_l2_win_st; int ink2_l2_win_miss;
+    size_t ink2_vm_dg_res, ink2_vm_tot_sb; int ink2_vm_max_rows, ink2_vm_win_rows; /* the visit-major super-batch */
 #ifdef COLI_ANS
     void *ans_raw; size_t ans_raw_cap;
     void *ans_host; size_t ans_host_cap;

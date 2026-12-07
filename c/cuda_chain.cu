@@ -5845,7 +5845,7 @@ static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2
 
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
 static int cc_ink2_l4_caps_(void) {
-    return CC_INK2_L4_PF_PROJ | CC_INK2_L4_LOOPGATE | CC_INK2_L4_PF_BF16 | CC_INK2_L4_PF_CONV_KV | CC_INK2_L4_FUSIONS | CC_INK2_L4_MOE | CC_INK2_L4_PREFILL_MOE | CC_INK2_L4_PF_MOE_TILES | CC_INK2_L4_MOE_ROWS | CC_INK2_L4_PF_DEV_ROUTE;
+    return CC_INK2_L4_PF_PROJ | CC_INK2_L4_LOOPGATE | CC_INK2_L4_PF_BF16 | CC_INK2_L4_PF_CONV_KV | CC_INK2_L4_FUSIONS | CC_INK2_L4_MOE | CC_INK2_L4_PREFILL_MOE | CC_INK2_L4_PF_MOE_TILES | CC_INK2_L4_MOE_ROWS | CC_INK2_L4_PF_DEV_ROUTE | CC_INK2_L4_PF_VISIT_MAJOR;
 }
 #endif
 #define CC_CHAIN_PREFIX(relattn_op, mix_op, caps_op) \
@@ -5953,15 +5953,15 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     cc_ink2_expert_repack_,
     cc_ink2_discard_l2_,
     cc_buf_view_,
-    nullptr /* ink2_pf_route_win */,
-    nullptr /* ink2_prefill_moe_vm_prep */,
-    nullptr /* ink2_prefill_moe_vm_scatter */,
+    cc_ink2_pf_route_win_,
+    cc_ink2_prefill_moe_vm_prep_,
+    cc_ink2_prefill_moe_vm_scatter_,
     cc_ink2_dense_q8_repack_,
     cc_relattn_kv16_set,
     cc_ink2_kv_sconv_prep_pf_h_,
     cc_ink2_kv_dconv_prep_pf_h_,
     cc_ink2_f32_to_f16_,
-    nullptr /* ink2_prefill_moe_vm_scatter_sconv */,
+    cc_ink2_prefill_moe_vm_scatter_sconv_,
     cc_ink2_relattn_qr_pf,
     cc_ink2_qkrvag_f16x_ok_,
     cc_ink2_qkrvag_f16x_pf_,
@@ -5974,9 +5974,9 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     cc_ink2_discard_l2_3_,
     cc_ink2_norm_multi_r,
     cc_ink2_f32_gemm_norm_pf,
-    nullptr /* ink2_pf_router_fused */,
+    cc_ink2_pf_router_fused_,
     cc_ink2_f32_gemm_norm3_pf,
-    nullptr /* ink2_vm_arena_view */,
+    cc_ink2_vm_arena_view_,
     nullptr /* ink2_relattn_batch_pf */,
     nullptr /* ink2_graph_begin */, nullptr /* ink2_graph_end */, nullptr /* ink2_graph_launch */, nullptr /* ink2_graph_free */,
     nullptr /* ink2_loopgate3 */, nullptr /* ink2_sconv_fused_kvs */, nullptr /* ink2_mix_pair */, nullptr /* ink2_conv_qkrv_sink_s1 */, nullptr /* ink2_f32_gemv_pair */,

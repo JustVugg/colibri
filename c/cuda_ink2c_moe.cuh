@@ -100,6 +100,38 @@ static int cc_ink2_pf_route_dev(CcBuf *lg, CcBuf *prm, CcBuf *cnt_out, const CcI
     return 1;
 }
 
+static int cc_ink2_pf_router_fused_(ColiCudaTensor *t_rt, CcBuf *x, size_t xo, CcBuf *w_norm, int wn_off,
+                                    CcBuf *r_norm, int rn_off, CcBuf *prm, CcBuf *cnt_out,
+                                    const CcInk2PfRouteWin *p, int disc_x) {
+    CcCtx *c = cnt_out ? live(CC_OVERLAP_DOWN) : live();
+    if (!c || !t_rt || !p || p->S <= 8 || p->E != 128 || p->K != 8) return -1;
+    int fmt = 0, I = 0, O = 0;
+    if (!coli_cuda_tensor_shape(t_rt, &fmt, &I, &O) || fmt != 0 || I < 16 || (I & 15) || O != 128 ||
+        coli_cuda_tensor_device(t_rt) != c->device) return -1;
+    const bool norm_x = (w_norm != nullptr || r_norm != nullptr);
+    if (!cnt_out) {
+        return coli_cuda_ink2_pf_router_fused_async(
+            t_rt, nullptr, norm_x ? reinterpret_cast<const float *>(16) : nullptr,
+            norm_x ? reinterpret_cast<const float *>(16) : nullptr,
+            nullptr, nullptr, p, disc_x, (void *)c->stream);
+    }
+    if (!x || !prm || cnt_out->kind != CC_DOWN ||
+        (size_t)(p->win_idx + 1) * (size_t)p->E * sizeof(int) > cnt_out->bytes ||
+        (p->rb_off + (size_t)p->E) * sizeof(float) > prm->bytes) return -1;
+    if (xo > x->bytes / 4 || (size_t)p->S * I > x->bytes / 4 - xo) return -1;
+    if (norm_x) {
+        if (!w_norm || !r_norm || wn_off < 0 || rn_off < 0 ||
+            (size_t)(wn_off + I) > w_norm->bytes / 4 ||
+            (size_t)(rn_off + p->S) > r_norm->bytes / 4) return -1;
+    }
+    const int r = coli_cuda_ink2_pf_router_fused_async(
+        t_rt, fp(x) + xo, norm_x ? (fp(w_norm) + wn_off) : nullptr, norm_x ? (fp(r_norm) + rn_off) : nullptr,
+        fp(prm) + p->rb_off, reinterpret_cast<int *>(fpw(cnt_out)), p, disc_x, (void *)c->stream);
+    if (r < 0) return -1;
+    if (!r) { c->lost = 1; return 0; }
+    g_st.matmuls += 1; g_st.ops += 2;
+    return 1;
+}
 
 static int cc_ink2_expert_repack_(CcExpert *tabh, const int *fmts, const int *fmtds, const char *dm_on,
                                   int n_layers, int E, int D, int I, int target_planar) {
@@ -124,5 +156,120 @@ static int cc_ink2_dense_q8_repack_(ColiCudaTensor *const *ts, int n_tensors, in
     return 1;
 }
 
+static CcBuf *cc_ink2_vm_arena_view_(CcBuf *view, size_t byte_off, size_t bytes) {
+    CcCtx *c = live();
+    if (!c || (byte_off & 127u) != 0) return nullptr;
+    void *ap = nullptr; size_t ab = 0;
+    if (!coli_cuda_ink2_vm_arena_ptr(c->device, &ap, &ab) || !ap || byte_off > ab || bytes > ab - byte_off) return nullptr;
+    if (!view) {
+        view = (CcBuf *)std::calloc(1, sizeof *view);
+        if (!view) return nullptr;
+        view->is_view = 1;
+    } else if (!view->is_view) {
+        return nullptr;
+    }
+    view->kind = CC_DEV;
+    view->dev = c->device;
+    view->bytes = bytes;
+    view->d = (float *)((char *)ap + byte_off);
+    view->h = nullptr;
+    view->down_seq = 0;
+    return view;
+}
+static int cc_ink2_pf_route_win_(CcBuf *lg, CcBuf *prm, CcBuf *cnt_out, const CcInk2PfRouteWin *p) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !lg || !prm || !cnt_out || cnt_out->kind != CC_DOWN || !p || p->S < 1 || p->E != 128 || p->K != 8) return 0;
+    if ((size_t)p->S * 128u * sizeof(float) > lg->bytes ||
+        (p->rb_off + 128u) * sizeof(float) > prm->bytes ||
+        (size_t)(p->win_idx + 1) * 128u * sizeof(int) > cnt_out->bytes) return 0;
+    CcInk2PfRouteWin p2 = *p;
+    p2.disc_d = (p->disc_buf && p->disc_buf->kind == CC_DEV && p->disc_buf->dev == c->device &&
+                 p->disc_buf->bytes >= (size_t)p->S * 2304u * sizeof(float))
+                    ? (void *)fpw(p->disc_buf)
+                    : nullptr;
+    g_st.ops++;
+    if (!coli_cuda_ink2_pf_route_win_async(c->device, fp(lg), fp(prm) + p->rb_off,
+                                           (int *)fpw(cnt_out), &p2, (void *)c->stream)) {
+        c->lost = 1;
+        return 0;
+    }
+    return 1;
+}
+
+static int cc_ink2_prefill_moe_vm_prep_(CcBuf *x_sb, const CcInk2PrefillMoeVm *p) {
+    CcCtx *c = live();
+    if (!c || !p) return 0;
+    if (!x_sb) {
+        /* Non-fatal VRAM probe/reservation before opening a frame: never marks c->lost on OOM. */
+        return coli_cuda_ink2_prefill_moe_vm_prep_async(c->device, nullptr, p, (void *)c->stream);
+    }
+    const size_t x_es = p->nq_is_fp16 ? sizeof(__half) : sizeof(float);
+    if ((size_t)p->M_sb * (size_t)p->D * x_es > x_sb->bytes) return 0;
+    g_st.ops++;
+    if (!coli_cuda_ink2_prefill_moe_vm_prep_async(c->device, fp(x_sb), p, (void *)c->stream)) {
+        c->lost = 1;
+        return 0;
+    }
+    return 1;
+}
+static int cc_ink2_prefill_moe_vm_scatter_sconv_(CcBuf *vw_x, CcBuf *prm, CcBuf *ring_in, CcBuf *ring_out,
+                                                 int win_idx, int n_w, int row_ofs_w, int w_off, int ring_off,
+                                                 float fc, int host_fma) {
+    CcCtx *c = live();
+    if (!c || !vw_x || !prm || !ring_in || !ring_out || ring_in == ring_out ||
+        win_idx < 0 || n_w < 1 || row_ofs_w < 0 || w_off < 0 || ring_off < 0)
+        return 0;
+    if ((size_t)n_w * 2304u * sizeof(float) > vw_x->bytes ||
+        ((size_t)w_off + 2304u * 4u) * sizeof(float) > prm->bytes ||
+        ((size_t)ring_off + 2304u * 3u) * sizeof(float) > ring_in->bytes ||
+        ((size_t)ring_off + 2304u * 3u) * sizeof(float) > ring_out->bytes)
+        return 0;
+    g_st.ops++;
+    if (!coli_cuda_ink2_prefill_moe_vm_scatter_sconv_async(
+            c->device, fpw(vw_x), fp(prm) + w_off, fp(ring_in) + ring_off, fpw(ring_out) + ring_off,
+            win_idx, n_w, row_ofs_w, fc, host_fma, (void *)c->stream)) {
+        c->lost = 1;
+        return 0;
+    }
+    if (c->device_profile) coli_cuda_qx_invalidate(c->device, fpw(vw_x), (size_t)n_w * 2304u);
+    return 1;
+}
+static int cc_ink2_prefill_moe_vm_scatter_(CcBuf **mo_view_io, int win_idx, int n_w, int row_ofs_w, int K, int D,
+                                           int host_fma, int is_last_win) {
+    CcCtx *c = live();
+    if (!c) return 0;
+    if (win_idx < 0 && is_last_win) {
+        g_st.ops++;
+        if (!coli_cuda_ink2_prefill_moe_vm_scatter_async(c->device, nullptr, win_idx, 0, 0, K, D, host_fma, is_last_win,
+                                                         (void *)c->stream)) {
+            c->lost = 1;
+            return 0;
+        }
+        return 1;
+    }
+    if (!mo_view_io || n_w < 1 || D < 32) return 0;
+    if (!*mo_view_io) {
+        *mo_view_io = (CcBuf *)std::calloc(1, sizeof(CcBuf));
+        if (!*mo_view_io) return 0;
+        (*mo_view_io)->is_view = 1;
+    } else if (!(*mo_view_io)->is_view) {
+        return 0;
+    }
+    float *mo_ptr = nullptr;
+    g_st.ops++;
+    if (!coli_cuda_ink2_prefill_moe_vm_scatter_async(c->device, &mo_ptr, win_idx, n_w, row_ofs_w, K, D, host_fma,
+                                                     is_last_win, (void *)c->stream) || !mo_ptr) {
+        c->lost = 1;
+        return 0;
+    }
+    (*mo_view_io)->kind = CC_DEV;
+    (*mo_view_io)->dev = c->device;
+    (*mo_view_io)->bytes = (size_t)n_w * (size_t)D * sizeof(float);
+    (*mo_view_io)->d = mo_ptr;
+    (*mo_view_io)->h = nullptr;
+    (*mo_view_io)->down_seq = 0;
+    if (c->device_profile) coli_cuda_qx_invalidate(c->device, mo_ptr, (size_t)n_w * (size_t)D);
+    return 1;
+}
 
 #undef ccg_shfl_src

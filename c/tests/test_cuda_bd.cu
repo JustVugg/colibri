@@ -917,7 +917,72 @@ __global__ static void test_ref_act_k(float *g, const float *u, long long n, flo
     const float gt = g[i], ut = u[i];
     g[i] = a * test_situ_tanh(gt / a) * (1.f / (1.f + expf(-gt))) * (b * test_situ_tanh(ut / b));
 }
+/* The three prompt routers must agree on each rank, not just the histogram. A zero
+ * projection gives identical logits even in the fused kernel; the bias sets the order. */
+static void check_ink2_router_order(void) {
+    DeviceContext *ctx = find_ctx(0);
+    if (!ctx || ctx->compute_major < 8) { puts("  SKIP fused router order: requires sm_80+"); return; }
+    constexpr int S = 64, E = 128, K = 8, D = 256;
+    std::vector<float> zero((size_t)E * D), bias(E);
+    std::vector<int> order(E), ranks(S * K);
+    float *x = nullptr, *db = nullptr, *dw = nullptr;
+    int *out = nullptr, *cnt = nullptr; unsigned *sem = nullptr;
+    ColiCudaTensor *t = nullptr;
+    bool ok = cudaMalloc(&x, S * D * sizeof(float)) == cudaSuccess && cudaMemset(x, 0, S * D * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&db, E * sizeof(float)) == cudaSuccess && cudaMalloc(&dw, S * K * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&out, S * K * sizeof(int)) == cudaSuccess && cudaMalloc(&cnt, E * sizeof(int)) == cudaSuccess &&
+              cudaMalloc(&sem, (1 + E) * sizeof(unsigned)) == cudaSuccess &&
+              coli_cuda_tensor_upload(&t, zero.data(), nullptr, 0, D, E, 0) && coli_cuda_ink2_f32_bf16_prep(t, zero.data());
+    for (int ties = 0; ok && ties <= 1; ties++) {
+        for (int e = 0; e < E; e++) { order[e] = e; bias[e] = (float)((37 * e) % (ties ? 8 : E)); }
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            return bias[a] != bias[b] ? bias[a] > bias[b] : a < b;
+        });
+        ok = cudaMemcpy(db, bias.data(), E * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+        for (int path = 0; ok && path < 3; path++) {
+            int *picked = out;
+            if (path == 2) {
+                CcInk2PfRouteWin p = {S, E, K, 0, 1, 0, S, 0, 1.f, 0, nullptr, nullptr};
+                ok = ink2_pf_reserve_droute(ctx, ink2_pf_vm_droute_layout(nullptr, S).bytes, nullptr);
+                if (!ok) break;
+                picked = ink2_pf_vm_droute_layout(ctx->ink2_pf_droute, S).pos;
+                ok = cudaMemset(picked, 0xff, S * K * sizeof(int)) == cudaSuccess &&
+                     coli_cuda_ink2_pf_router_fused_async(t, x, nullptr, nullptr, db, cnt, &p, 0, nullptr) == 1;
+            } else {
+                ok = cudaMemset(out, 0xff, S * K * sizeof(int)) == cudaSuccess &&
+                     cudaMemset(sem, 0, (E + 1) * sizeof(unsigned)) == cudaSuccess;
+                if (!ok) break;
+                if (path == 0) ink2_pf_route_128_k<<<S / 4, 128>>>(x, db, out, dw, S, 1.f);
+                else ink2_pf_route_place_win_k<<<S / 4, 128>>>(x, db, dw, (int *)(sem + 1), out, cnt,
+                                                               sem, nullptr, 0, S, S / 4, 1.f, 0);
+            }
+            ok = ok && cudaMemcpy(ranks.data(), picked, ranks.size() * sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess;
+            for (int j = 0; ok && j < S * K; j++) ok = (path ? ranks[j] >> 16 : ranks[j]) == order[j % K];
+            printf("  %s router rank path=%d ties=%d\n", ok ? "ok" : "FAIL", path, ties);
+        }
+    }
+    if (!ok) fails++;
+    if (t) coli_cuda_tensor_free(t);
+    cudaFree(x); cudaFree(db); cudaFree(dw); cudaFree(out); cudaFree(cnt); cudaFree(sem);
+}
+/* A sizing query returns no pointers; a bound layout still puts every field at its byte offset. */
+static void check_ink2_route_layout(void) {
+    alignas(256) unsigned char storage[11008];
+    const auto s = ink2_pf_droute_layout(nullptr, 64), b = ink2_pf_droute_layout(storage, 64);
+    const auto m = ink2_pf_vm_droute_layout(nullptr, 64), v = ink2_pf_vm_droute_layout(storage, 64);
+    auto at = [&](const void *ptr, size_t off) { return ptr == storage + off; };
+    const bool ok = !s.ids && !s.weff && !s.tok && !s.exp && !s.pos && !s.cur && !s.bige &&
+                    !m.cur_tmp && !m.weff && !m.pos && !m.tok && !m.ids_tmp &&
+                    s.bytes == sizeof storage && b.bytes == s.bytes && m.bytes == 7168 && v.bytes == m.bytes &&
+                    at(b.ids, 0) && at(b.weff, 2048) && at(b.tok, 4096) && at(b.exp, 6144) &&
+                    at(b.pos, 8192) && at(b.cur, 10240) && at(b.bige, 10752) &&
+                    at(v.cur_tmp, 0) && at(v.weff, 1024) && at(v.pos, 3072) && at(v.tok, 5120) && v.ids_tmp == v.tok;
+    printf("  %s router scratch layouts\n", ok ? "ok" : "FAIL");
+    if (!ok) fails++;
+}
 static void check_ink2_prefill_moe(int do_bench) {
+    check_ink2_route_layout();
+    check_ink2_router_order();
     /* bit-identical A/B check of coli_cuda_ink2_prefill_moe_async, the grouped prompt MoE, against dev's path
      * (g_bd_nvfp4_fast=0 per-expert bd_gemv_launch / coli_cuda_bd_gemm_raw + cu_act_k + CPU scatter-sum).
      * Tests Inkling-2-Mini real geometry [D=2304, I=1152, E=128, K=8] across S in {64, 512, 1024},

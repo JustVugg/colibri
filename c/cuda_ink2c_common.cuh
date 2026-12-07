@@ -38,6 +38,10 @@ extern "C" int coli_cuda_ink2_f32_gemm_norm_pf_async(ColiCudaTensor *t, const fl
 extern "C" int coli_cuda_ink2_f32_gemm_norm3_pf_async(ColiCudaTensor *const t[3], const float *const x[3],
                                                       const float *const w_norm[3], const float *const r_norm[3],
                                                       float *const y[3], int S, void *stream);
+extern "C" int coli_cuda_ink2_pf_router_fused_async(ColiCudaTensor *t_rt, const float *x,
+                                                    const float *w_norm, const float *r_norm,
+                                                    const float *rbias, int *cnt_out,
+                                                    const CcInk2PfRouteWin *p, int disc_x, void *stream);
 extern "C" int coli_cuda_ink2_f32_bf16_prep(ColiCudaTensor *t, const float *host_w);
 extern "C" const uint16_t *coli_cuda_ink2_exact_bf16(const ColiCudaTensor *t);
 extern "C" int coli_cuda_ink2_loopgate_prep_pf_async(ColiCudaTensor *const *t_lg, int n_gates, int n_layers, int l_idx, int gate0,
@@ -50,6 +54,17 @@ extern "C" int coli_cuda_ink2_expert_repack_async(int device, CcExpert *tabh, co
 extern "C" int coli_cuda_ink2_dense_q8_repack_async(int device, ColiCudaTensor *const *ts, int n_tensors,
                                                     int target_planar, void *stream);
 extern "C" int coli_cuda_ink2_discard_l2_async(int device, void *ptr, size_t bytes, void *stream);
+extern "C" int coli_cuda_ink2_pf_route_win_async(int device, const float *lg, const float *rbias, int *cnt_out,
+                                                 const CcInk2PfRouteWin *p, void *stream);
+extern "C" int coli_cuda_ink2_prefill_moe_vm_prep_async(int device, const float *x_sb,
+                                                        const CcInk2PrefillMoeVm *p, void *stream);
+extern "C" int coli_cuda_ink2_prefill_moe_vm_scatter_async(int device, float **mo_ptr_out,
+                                                           int win_idx, int n_w, int row_ofs_w,
+                                                           int K, int D, int host_fma, int is_last_win, void *stream);
+
+extern "C" int coli_cuda_ink2_prefill_moe_vm_scatter_sconv_async(
+        int device, float *vw_x, const float *w_cw, const float *ring_in, float *ring_out,
+        int win_idx, int n_w, int row_ofs_w, float fc, int host_fma, void *stream);
 
 /* ---- switches: the prompt's, one reader each in inkling2_switches.h ------------------------------ */
 

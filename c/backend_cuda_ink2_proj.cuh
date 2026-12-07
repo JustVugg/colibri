@@ -1007,6 +1007,259 @@ f32t_bf16_noscr_mt_3g_k(Ink2F32Norm3Args A) {
 #endif
 }
 
+struct Ink2RouterFusedArgs {
+    const float *x, *w_norm, *r_norm, *rbias;
+    const uint16_t *w_mt;
+    float *part, *weff_w;
+    unsigned *sem_k, *sem_win;
+    int *d_cur_zero, *pos_vm, *cnt_w;
+    size_t rk_off;
+    float rscale;
+    int S, I, kc, ns, gy, disc_x;
+};
+
+/* the router's GEMM, BF16 + 2xTF32 on 256 threads (64x128) with the split-K in L2, then in the same kernel the top-8
+ * of route_128 in shared memory, cur_zero by atomics, pos_vm, the L2 discard of part and x, and cnt_w written by the
+ * last tile: one launch instead of five, bit-identical */
+template<bool NORM_X>
+__global__ static void __launch_bounds__(256, 2)
+f32t_bf16_noscr_router_k(Ink2RouterFusedArgs R) {
+    COLI_PDL_WAIT();
+#if F32T_BODY
+    constexpr int BM = 64, BN = 128, XS = 3, XA = BM * 64, WB = BN * 32, WI = 2, WJ = 4;
+    __shared__ __align__(128) unsigned char sm[XS * (XA + WB)];
+    const unsigned s0 = (unsigned)__cvta_generic_to_shared(sm);
+    const int bz = (int)blockIdx.x, by = (int)blockIdx.y;
+    const int m0 = by * BM, M = R.S - m0 < BM ? R.S - m0 : BM, kb0 = bz * R.kc;
+    const int K = R.I - kb0 < R.kc ? R.I - kb0 : R.kc, nk = (K + 15) / 16, nk16_tot = R.I >> 4, k16_0 = kb0 >> 4;
+    const int t = (int)threadIdx.x, lane = t & 31, warp = t >> 5, g = lane >> 2, tig = lane & 3;
+    const int wr = warp >> 2, wc = warp & 3;
+    const int cr = t >> 2, cc = t & 3, cr2 = t >> 1, cc2 = t & 1;
+    float rs[WI][2];
+    if constexpr (NORM_X) {
+        #pragma unroll
+        for (int i = 0; i < WI; i++) {
+            const int r0 = m0 + wr * 32 + i * 16 + g;
+            rs[i][0] = (r0     < R.S) ? __ldg(R.r_norm + r0)     : 0.f;
+            rs[i][1] = (r0 + 8 < R.S) ? __ldg(R.r_norm + r0 + 8) : 0.f;
+        }
+    }
+    #define F32RT_LD(st_, kb_) do { \
+        const unsigned base_ = s0 + (unsigned)((st_) * (XA + WB)); \
+        int k_ = kb0 + (kb_) * 16 + cc * 4; bool ok_ = (m0 + cr < R.S) && (k_ < kb0 + K); \
+        hcm_cp16(base_ + hcm_swz(cr, cc), ok_ ? (const void *)(R.x + (size_t)(m0 + cr) * R.I + k_) : (const void *)R.x, ok_); \
+        int k16_ = k16_0 + (kb_); bool wok_ = ((kb_) * 16 + cc2 * 8 < K); \
+        const uint16_t *wp_ = R.w_mt + (((size_t)(cr2 >> 4) * (size_t)nk16_tot + (size_t)k16_) << 8) + ((cr2 & 15) << 4) + (cc2 << 3); \
+        hcm_cp16(base_ + XA + ink2_swz32(cr2, cc2), wok_ ? (const void *)wp_ : (const void *)R.w_mt, wok_); \
+    } while (0)
+    float tot[WI][WJ][4], cor[WI][WJ][4];
+    #pragma unroll
+    for (int i = 0; i < WI; i++) for (int j = 0; j < WJ; j++) for (int e = 0; e < 4; e++) tot[i][j][e] = cor[i][j][e] = 0.f;
+    #pragma unroll
+    for (int s = 0; s < XS - 1; s++) { if (s < nk) F32RT_LD(s, s); asm volatile("cp.async.commit_group;\n"); }
+    const int ar = lane & 15, ac = lane >> 4, bn = (lane & 7) + ((lane >> 4) << 3), bc = (lane >> 3) & 1;
+    #pragma unroll 1
+    for (int kb = 0; kb < nk; kb++) {
+        asm volatile("cp.async.wait_group %0;\n" :: "n"(XS - 2));
+        __syncthreads();
+        { int nx = kb + XS - 1; if (nx < nk) F32RT_LD(nx % XS, nx); asm volatile("cp.async.commit_group;\n"); }
+        const unsigned xb = s0 + (unsigned)((kb % XS) * (XA + WB)), wb = xb + XA;
+        bd_u32 bh0[2][WJ], bh1[2][WJ];
+        #pragma unroll
+        for (int jp = 0; jp < 2; jp++) {
+            bd_u32 rb[4];
+            hcm_ldm4(rb, wb + ink2_swz32(wc * 32 + jp * 16 + bn, bc));
+            bf16_mt_to_tf32(rb[0], bh0[0][jp * 2 + 0], bh1[0][jp * 2 + 0]);
+            bf16_mt_to_tf32(rb[2], bh0[0][jp * 2 + 1], bh1[0][jp * 2 + 1]);
+            bf16_mt_to_tf32(rb[1], bh0[1][jp * 2 + 0], bh1[1][jp * 2 + 0]);
+            bf16_mt_to_tf32(rb[3], bh0[1][jp * 2 + 1], bh1[1][jp * 2 + 1]);
+        }
+        float wn_pair[2][2];
+        if constexpr (NORM_X) {
+            #pragma unroll
+            for (int kk = 0; kk < 2; kk++) {
+                const int kc0 = kb0 + kb * 16 + kk * 8 + tig;
+                wn_pair[kk][0] = (kc0     < kb0 + K) ? __ldg(R.w_norm + kc0)     : 0.f;
+                wn_pair[kk][1] = (kc0 + 4 < kb0 + K) ? __ldg(R.w_norm + kc0 + 4) : 0.f;
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < WI; i++) {
+            float acc_i[WJ][4];
+            #pragma unroll
+            for (int j = 0; j < WJ; j++) for (int e = 0; e < 4; e++) acc_i[j][e] = 0.f;
+            #pragma unroll
+            for (int kk = 0; kk < 2; kk++) {
+                bd_u32 r_[4], ah[4], al[4];
+                hcm_ldm4(r_, xb + hcm_swz(wr * 32 + i * 16 + ar, 2 * kk + ac));
+                #pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    float f = __uint_as_float(r_[e]);
+                    if constexpr (NORM_X) f = __fmul_rn(__fmul_rn(f, wn_pair[kk][e >> 1]), rs[i][e & 1]);
+                    ah[e] = f32t_tf32(f);
+                    al[e] = f32t_tf32(f - __uint_as_float(ah[e]));
+                }
+                #pragma unroll
+                for (int j = 0; j < WJ; j++) {
+                    f32t_mma(cor[i][j], al, bh0[kk][j], bh1[kk][j]);
+                    f32t_mma(acc_i[j],  ah, bh0[kk][j], bh1[kk][j]);
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < WJ; j++) for (int e = 0; e < 4; e++) tot[i][j][e] += acc_i[j][e];
+        }
+    }
+    #undef F32RT_LD
+
+    float *tile_part = (R.ns > 1) ? (R.part + (size_t)by * (size_t)R.ns * (BM * BN)) : nullptr;
+    if (R.ns > 1) {
+        float *my_part = tile_part + (size_t)bz * (BM * BN);
+        #pragma unroll
+        for (int i = 0; i < WI; i++) for (int j = 0; j < WJ; j++) for (int e = 0; e < 4; e += 2) {
+            const int rl = wr * 32 + i * 16 + g + (e < 2 ? 0 : 8), cl = wc * 32 + j * 8 + tig * 2;
+            if (rl < M) {
+                *reinterpret_cast<float2 *>(my_part + rl * BN + cl) =
+                    make_float2(tot[i][j][e] + cor[i][j][e], tot[i][j][e + 1] + cor[i][j][e + 1]);
+            }
+        }
+        __shared__ int s_last_k;
+        __syncthreads();
+        if (t == 0) {
+            unsigned prev;
+            asm volatile("atom.global.acq_rel.gpu.inc.u32 %0, [%1], %2;\n"
+                         : "=r"(prev) : "l"(R.sem_k + by), "r"((unsigned)(R.ns - 1)) : "memory");
+            s_last_k = (prev == (unsigned)(R.ns - 1));
+        }
+        __syncthreads();
+        if (!s_last_k) return;
+    } else {
+        __syncthreads();
+    }
+
+    float (*s_lg)[128] = reinterpret_cast<float (*)[128]>(sm);
+    float rb_reg[4];
+    #pragma unroll
+    for (int k = 0; k < 4; k++) rb_reg[k] = __ldg(R.rbias + k * 32 + lane);
+
+    for (int hp = 0; hp < 2; hp++) {
+        const int r_base = hp * 32;
+        if (r_base >= M) break;
+        const int rows_hp = (M - r_base < 32) ? (M - r_base) : 32;
+        if (R.ns > 1) {
+            const int base_idx = r_base * BN;
+            for (int idx2 = t * 2; idx2 < rows_hp * BN; idx2 += 512) {
+                const int off = base_idx + idx2;
+                float2 v = *reinterpret_cast<const float2 *>(tile_part + off);
+                for (int z = 1; z < R.ns; z++) {
+                    const float2 vz = *reinterpret_cast<const float2 *>(tile_part + (size_t)z * (BM * BN) + off);
+                    v.x += vz.x; v.y += vz.y;
+                }
+                *reinterpret_cast<float2 *>(&s_lg[0][0] + idx2) = v;
+            }
+        } else if (wr == hp) {
+            #pragma unroll
+            for (int i = 0; i < WI; i++) for (int j = 0; j < WJ; j++) for (int e = 0; e < 4; e += 2) {
+                const int rl = i * 16 + g + (e < 2 ? 0 : 8), cl = wc * 32 + j * 8 + tig * 2;
+                if (rl < rows_hp) {
+                    *reinterpret_cast<float2 *>(&s_lg[rl][cl]) =
+                        make_float2(tot[i][j][e] + cor[i][j][e], tot[i][j][e + 1] + cor[i][j][e + 1]);
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int rl = warp; rl < rows_hp; rl += 8) {
+            const int s = m0 + r_base + rl;
+            const float *lgr = s_lg[rl];
+            float sig[4], sc[4];
+            bool taken[4];
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const int e = k * 32 + lane;
+                const float sg = 1.f / (1.f + expf(-lgr[e]));
+                sig[k] = sg;
+                sc[k] = __fadd_rn(sg, rb_reg[k]);
+                taken[k] = false;
+            }
+            int my_pick = 0;
+            float my_psig = 0.f, sum = 0.f;
+            #pragma unroll
+            for (int kk = 0; kk < 8; kk++) {
+                float bv = -1e30f;
+                int bi = -1;
+                #pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    const int e = k * 32 + lane;
+                    if (!taken[k] && sc[k] > bv) { bv = sc[k]; bi = e; }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                    const int   oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                    if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) { bv = ov; bi = oi; }
+                }
+                const int chosen = (bi >= 0) ? bi : kk;
+                const int owner_lane = chosen & 31, owner_k = chosen >> 5;
+                float sv = 0.f;
+                if (lane == owner_lane) {
+                    sv = (owner_k == 0) ? sig[0] : (owner_k == 1) ? sig[1] : (owner_k == 2) ? sig[2] : sig[3];
+                    if (owner_k == 0) taken[0] = true;
+                    else if (owner_k == 1) taken[1] = true;
+                    else if (owner_k == 2) taken[2] = true;
+                    else taken[3] = true;
+                }
+                const float pk_sig = __shfl_sync(0xffffffffu, sv, owner_lane);
+                sum = __fadd_rn(sum, pk_sig);
+                if (lane == kk) { my_pick = chosen; my_psig = pk_sig; }
+            }
+            if (lane < 8) {
+                const int e = my_pick;
+                float w = my_psig;
+                if (sum > 0.f) w = w / sum;
+                w = w * R.rscale;
+                const size_t j_loc = (size_t)s * 8u + (size_t)lane;
+                R.weff_w[j_loc] = w;
+                const int rel = atomicAdd(&R.d_cur_zero[e], 1);
+                R.pos_vm[R.rk_off + j_loc] = (e << 16) | (rel & 0xffff);
+            }
+        }
+        if (hp == 0 && M > 32) __syncthreads();
+    }
+
+    if (R.ns > 1 && (((uintptr_t)tile_part & 127u) == 0)) {
+        const size_t part_lines = ((size_t)R.ns * (BM * BN) * sizeof(float)) >> 7;
+        char *pb = reinterpret_cast<char *>(tile_part);
+        for (size_t cl = (size_t)t; cl < part_lines; cl += 256u) ink2_discard_128b(pb + (cl << 7));
+    }
+    if (R.disc_x && R.I == 2304 && (((uintptr_t)R.x & 127u) == 0)) {
+        const size_t x_lines = (size_t)M * 72u;
+        char *xb_g = const_cast<char *>(reinterpret_cast<const char *>(R.x + (size_t)m0 * 2304u));
+        for (size_t cl = (size_t)t; cl < x_lines; cl += 256u) ink2_discard_128b(xb_g + (cl << 7));
+    }
+
+    __shared__ int s_last_win;
+    __syncthreads();
+    __threadfence();
+    if (t == 0) {
+        if (R.gy <= 1) {
+            s_last_win = 1;
+        } else {
+            unsigned prev_w;
+            asm volatile("atom.global.acq_rel.gpu.inc.u32 %0, [%1], %2;\n"
+                         : "=r"(prev_w) : "l"(R.sem_win), "r"((unsigned)(R.gy - 1)) : "memory");
+            s_last_win = (prev_w == (unsigned)(R.gy - 1));
+        }
+    }
+    __syncthreads();
+    if (s_last_win && t < 128) {
+        R.cnt_w[t] = R.d_cur_zero[t];
+        R.d_cur_zero[t] = 0;
+    }
+#else
+    (void)R;
+#endif
+}
+
 /* the loop gate's down projection, BF16 + 2xTF32 on 16x16 permuted tiles, BK = 32, XS = 2, the split-K in L2: 18
  * barriers where the kernel above has 36, no SHFL.IDX; bit-identical */
 template<bool HALF0_ONLY = false>
@@ -1461,6 +1714,8 @@ static inline void ink2_f32t_carve_init(int device) {
         cudaFuncSetAttribute(f32t_bf16_noscr_mt_k<64, 64, 3, true,  true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(f32t_bf16_noscr_mt_3g_k<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(f32t_bf16_noscr_mt_3g_k<true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(f32t_bf16_noscr_router_k<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(f32t_bf16_noscr_router_k<true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(f32t_lg_down_prep_bf16_k,       cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(f32t_lg_down_prep_bf16_mt_k<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(f32t_lg_down_prep_bf16_mt_k<true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);

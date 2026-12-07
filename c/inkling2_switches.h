@@ -142,6 +142,17 @@ static inline int ink2_prefill_moe_cpasync_on(void) {
     if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_MOE_CPASYNC"));
     return v;
 }
+/* COLI_CUDA_INK2_PREFILL_SCATTER_SCONV=1: the super-batch's scatter and short convolution in one launch. Unset,
+ * it is on only with COLI_CUDA_INK2_PREFILL_SCONV_ROUTE and without COLI_CUDA_INK2_PREFILL_COAL_I8, whose
+ * path replaced it */
+static inline int ink2_prefill_scatter_sconv_on(void) {
+    static int v = -1;
+    if (v < 0 || ink2_sw_test()) {
+        const char *e = getenv("COLI_CUDA_INK2_PREFILL_SCATTER_SCONV");
+        v = (e && *e) ? (*e != '0') : (ink2_prefill_sconv_route_on() && !ink2_prefill_coal_i8_on());
+    }
+    return v;
+}
 /* COLI_CUDA_INK2_GLU_FUSE=0: the prompt's experts without the tiles that fuse the gate and up projections with
  * the SwiGLU, and without their down projection's tiles */
 static inline int ink2_glu_fuse_on(void) {

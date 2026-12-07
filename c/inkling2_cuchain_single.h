@@ -144,7 +144,8 @@ static int ink2cc_attention_norm_ex_(Ink2CuChain *ch, Model *m, int i, int v, in
     const int pf_proj = fus && n > 8 && (cc_ink2_l4_caps() & CC_INK2_L4_PF_PROJ);
     const int oop_kv = fus && n > 8 && (vs + (size_t)n * kvo) * 4 <= cc_bytes(ch->ctx);
     const int conv_kv_pf = fus && n > 8 && !ink2_gq_exact() && ink2_prefill_conv_kv_on() && (cc_ink2_l4_caps() & CC_INK2_L4_PF_CONV_KV);
-    const int vm_disc = 0;
+    const int vm_disc = conv_kv_pf && (!ink2_prefill_super_batch_on() || n >= 1024) &&
+                         ink2_prefill_moe_tiles_on() && ink2_prefill_visit_major_on() && (cc_ink2_l4_caps() & CC_INK2_L4_PF_VISIT_MAJOR);
     CcBuf *kv_in = oop_kv ? ch->ctx : ch->kvs;
     CcBuf *xk = sep ? ch->nk : nq_in, *xv = sep ? ch->nv : nq_in;
     int ok = 1, sink_done = 0, wp_done = 0;
@@ -709,6 +710,11 @@ static int ink2cc_forward_single(Model *m, float *xh, const int *ids, int S, int
     int *dq = ch->dq, ndq = 0;   /* this frame's in-frame steps (i, v) */
     const int lazy = (m->mtp == NULL) && ink2cc_lazy_sync_wanted();
     int c0 = 0;
+    if (lazy && S > rows) {
+        int vm_rc = ink2cc_forward_vm(ch, m, xh, ids, use_gpu_emb, S, rows, pos_base, want_x, xfin, logit, &c0);
+        if (vm_rc < 0) goto lost;
+        if (coli_prompt_break()) { free(xfin); return 0; }
+    }
     for (; c0 < S; c0 += rows) {
         if (coli_prompt_break()) { free(xfin); return 0; }
         int n = S - c0 < rows ? S - c0 : rows, pb = pos_base + c0, R = ch->rows;
@@ -996,7 +1002,7 @@ static int ink2cc_forward_single(Model *m, float *xh, const int *ids, int S, int
             /* a block boundary keeps this layer's input stream as a block state and starts the
              * stream over from the attention's output; elsewhere the output adds to it */
             const int moe_inplace = fus && n > CC_MOE_FRAME_ROWS && !ink2_gq_exact() &&
-                                0 && (cc_ink2_l4_caps() & CC_INK2_L4_PF_VISIT_MAJOR);
+                                ink2_prefill_visit_major_on() && (cc_ink2_l4_caps() & CC_INK2_L4_PF_VISIT_MAJOR);
             res_cur = moe_inplace ? ch->x : ch->res;
             ch->kvs_defer = 0;
             if (ok && fus) {

@@ -1587,6 +1587,161 @@ static void test_moe_tiles_bits(void) {
 
 
 
+static void test_moe_cpasync_bits(void) {
+    int cc_maj = 8;
+#ifdef __CUDACC__
+    (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, 0);
+#endif
+    if (cc_maj < 8 || !L4->ink2_prefill_moe_vm_prep || !L4->ink2_prefill_moe_vm_scatter) {
+        printf("  skip moe-mt16 on sm_%d0\n", cc_maj);
+        return;
+    }
+    const char *prev_moe_cpasync = getenv("COLI_CUDA_INK2_PREFILL_MOE_CPASYNC");
+    const char *prev_imma = getenv("COLI_CUDA_INK2_PREFILL_IMMA");
+    const std::string saved_moe_cpasync = prev_moe_cpasync ? prev_moe_cpasync : "";
+    const std::string saved_imma = prev_imma ? prev_imma : "";
+    setenv("COLI_CUDA_INK2_PREFILL_IMMA", "0", 1);
+    const int D = 2304, I = 1152, E = 128, K = 8;
+    const int fmts[2] = {140, 108};
+    for (int fi = 0; fi < 2; fi++) {
+        const int fmt = fmts[fi];
+        const int xscaled = (fmt == 140) ? 1 : 0;
+        const size_t rb_gu = fmt == 140 ? (size_t)(D / 64) * 36u : (size_t)(D / 32) * 34u;
+        const size_t rb_dn = fmt == 140 ? (size_t)(I / 64) * 36u : (size_t)(I / 32) * 34u;
+        const size_t bytes_gu = (size_t)I * rb_gu, bytes_dn = (size_t)D * rb_dn;
+        uint32_t rng = fmt == 140 ? 0x25f04bbcu : 0x25080bbcu;
+        auto rnd = [&]() -> uint32_t { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+        auto fill_w = [&](std::vector<uint8_t> &buf, int rows, size_t rb) {
+            buf.resize((size_t)rows * rb);
+            for (int r = 0; r < rows; r++) {
+                uint8_t *p = buf.data() + (size_t)r * rb;
+                if (fmt == 140) {
+                    const int nb = (int)(rb / 36u);
+                    for (int b = 0; b < nb; b++) {
+                        uint32_t *w = reinterpret_cast<uint32_t *>(p + (size_t)b * 36u);
+                        uint32_t sc = 0;
+                        for (int s = 0; s < 4; s++) sc |= ((0x30u + (rnd() & 0x17u)) << (8 * s));
+                        w[0] = sc;
+                        for (int k = 1; k < 9; k++) w[k] = rnd();
+                    }
+                } else {
+                    const int nb = (int)(rb / 34u);
+                    for (int b = 0; b < nb; b++) {
+                        uint8_t *blk = p + (size_t)b * 34u;
+                        uint16_t dh = (uint16_t)(0x2c00u + (rnd() & 0x07ffu));
+                        memcpy(blk, &dh, 2);
+                        for (int k = 2; k < 34; k++) blk[k] = (uint8_t)(rnd() & 0xffu);
+                    }
+                }
+            }
+        };
+        const int U = 16;
+        std::vector<CcBuf *> bg(U), bu(U), bd(U);
+        std::vector<uint8_t> hbuf;
+        for (int u = 0; u < U; u++) {
+            fill_w(hbuf, I, rb_gu); bg[u] = L4->buf(bytes_gu, CC_DEV); L4->begin(); L4->write(bg[u], 0, hbuf.data(), bytes_gu); L4->submit(1);
+            fill_w(hbuf, I, rb_gu); bu[u] = L4->buf(bytes_gu, CC_DEV); L4->begin(); L4->write(bu[u], 0, hbuf.data(), bytes_gu); L4->submit(1);
+            fill_w(hbuf, D, rb_dn); bd[u] = L4->buf(bytes_dn, CC_DEV); L4->begin(); L4->write(bd[u], 0, hbuf.data(), bytes_dn); L4->submit(1);
+        }
+        std::vector<CcExpert> tabh_uniq(U), tabh(E);
+        memset(tabh_uniq.data(), 0, U * sizeof(CcExpert));
+        for (int u = 0; u < U; u++) {
+            tabh_uniq[u].g = L4->dev_addr(bg[u]);
+            tabh_uniq[u].u = L4->dev_addr(bu[u]);
+            tabh_uniq[u].d = L4->dev_addr(bd[u]);
+            tabh_uniq[u].planar = 0;
+        }
+        char dm_on = 1;
+        L4->begin(); L4->ink2_expert_repack(tabh_uniq.data(), &fmt, &fmt, &dm_on, 1, U, D, I, 16); L4->submit(1);
+        for (int e = 0; e < E; e++) tabh[e] = tabh_uniq[e % U];
+
+        const size_t esc_off = ((size_t)E * sizeof(CcExpert) + 255u) & ~(size_t)255u;
+        std::vector<float> xgsc(E), xdsc(E), esch(2 * E), rbias(E);
+        for (int e = 0; e < E; e++) {
+            xgsc[e] = xscaled ? (0.5f + 0.015625f * (float)(e & 31)) : 1.f;
+            xdsc[e] = xscaled ? (0.75f + 0.0078125f * (float)(e & 15)) : 1.f;
+            esch[2 * e + 0] = xgsc[e];
+            esch[2 * e + 1] = xdsc[e];
+            rbias[e] = ((int)(rnd() % 201) - 100) / 500.f;
+        }
+        CcBuf *bprm = upf(rbias);
+        CcBuf *btab = L4->buf(esc_off + 2u * E * sizeof(float), CC_DEV);
+        L4->begin();
+        L4->write(btab, 0, tabh.data(), E * sizeof(CcExpert));
+        L4->write(btab, esc_off / 4u, esch.data(), 2u * E * sizeof(float));
+        L4->submit(1);
+
+        const int n_wins = 3;
+        int win_rows[3] = {192, 320, 160};
+        int win_ofs[3]  = {0, 192, 512};
+        const int M_sb = 672;
+        std::vector<float> hx((size_t)M_sb * D), hlg((size_t)M_sb * E);
+        for (float &v : hx) v = ((int)(rnd() % 2001) - 1000) / 500.f;
+        for (int s = 0; s < M_sb; s++) {
+            float *lg = hlg.data() + (size_t)s * E;
+            for (int e = 0; e < E; e++) lg[e] = -4.f + ((int)(rnd() % 401) - 200) / 200.f;
+            lg[0] = 8.0f; /* Single128 (>128 rows) */
+            if (s < 88) lg[1] = 7.5f; /* Rows64 */
+            if (s < 24) lg[2] = 7.0f; /* Rows32 */
+        }
+        CcBuf *bx_f32 = upf(hx), *bx_f16 = L4->buf((size_t)M_sb * D * 2u, CC_DEV);
+        L4->begin(); L4->ink2_f32_to_f16(bx_f32, bx_f16, 0, (size_t)M_sb * D); L4->submit(1);
+        CcBuf *blg_sb = upf(hlg);
+        CcBuf *bcnt_vm = L4->buf((size_t)n_wins * 128u * sizeof(int), CC_DOWN);
+
+        for (int fp16_nq : {0, 1}) {
+            CcInk2PrefillMoeVm probe = {};
+            probe.M_sb = M_sb; probe.n_wins = n_wins; probe.E = E; probe.K = K; probe.D = D; probe.I = I;
+            probe.win_rows = win_rows; probe.nq_is_fp16 = fp16_nq;
+            int ok_p = L4->ink2_prefill_moe_vm_prep(nullptr, &probe);
+            CcBuf *by0 = L4->buf((size_t)M_sb * D * 4u, CC_DEV);
+            CcBuf *by1 = L4->buf((size_t)M_sb * D * 4u, CC_DEV);
+            auto run_vm = [&](const char *sw, CcBuf *by_dst) -> int {
+                setenv("COLI_CUDA_INK2_PREFILL_MOE_CPASYNC", sw, 1);
+                int ok = ok_p && L4->begin();
+                for (int w = 0; w < n_wins && ok; w++) {
+                    CcBuf *vw_lg = L4->buf_view(nullptr, blg_sb, (size_t)win_ofs[w] * E * 4u, (size_t)win_rows[w] * E * 4u);
+                    CcInk2PfRouteWin rw = {win_rows[w], E, K, w, n_wins, win_ofs[w], M_sb, 0u, 1.25f, 0, NULL, NULL};
+                    ok = vw_lg && L4->ink2_pf_route_win(vw_lg, bprm, bcnt_vm, &rw);
+                    L4->free(vw_lg);
+                }
+                ok = ok && L4->submit(1);
+                if (!ok) return 0;
+                CcInk2PrefillMoeVm vm = {};
+                vm.M_sb = M_sb; vm.n_wins = n_wins; vm.E = E; vm.K = K; vm.D = D; vm.I = I;
+                vm.fmt = fmt; vm.fmt_d = fmt; vm.xscaled = xscaled; vm.host_fma = 1;
+                vm.act_a = 20.f; vm.act_b = 20.f;
+                vm.tabh = tabh.data();
+                vm.xgsc = xscaled ? xgsc.data() : nullptr;
+                vm.xdsc = xscaled ? xdsc.data() : nullptr;
+                vm.win_rows = win_rows; vm.win_ofs = win_ofs; vm.win_cnt = (const int *)L4->ptr(bcnt_vm);
+                vm.moe_rows = 1; vm.nq_is_fp16 = fp16_nq;
+                CcBuf *vw_mo = nullptr;
+                ok = L4->begin() && L4->ink2_prefill_moe_vm_prep(fp16_nq ? bx_f16 : bx_f32, &vm);
+                for (int w = 0; w < n_wins && ok; w++) {
+                    ok = L4->ink2_prefill_moe_vm_scatter(&vw_mo, w, win_rows[w], win_ofs[w], K, D, 1, 0) &&
+                         L4->copy(by_dst, (size_t)win_ofs[w] * D, vw_mo, 0, (size_t)win_rows[w] * D);
+                }
+                ok = ok && L4->ink2_prefill_moe_vm_scatter(&vw_mo, -1, 0, 0, K, D, 1, 1) && L4->submit(1);
+                L4->free(vw_mo);
+                return ok;
+            };
+            int ok0 = run_vm("0", by0), ok1 = run_vm("1", by1);
+            char tag[96];
+            snprintf(tag, sizeof tag, "vm-0bit fmt=%d fp16_nq=%d", fmt, fp16_nq);
+            check_bits(down(by0, 0, hx.size()), down(by1, 0, hx.size()), ok0 && ok1, tag);
+            L4->free(by0); L4->free(by1);
+        }
+
+        CcBuf *all[] = {bprm, btab, bx_f32, bx_f16, blg_sb, bcnt_vm};
+        for (CcBuf *b : all) L4->free(b);
+        for (int u = 0; u < U; u++) { L4->free(bg[u]); L4->free(bu[u]); L4->free(bd[u]); }
+    }
+    if (saved_moe_cpasync.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_MOE_CPASYNC");
+    else setenv("COLI_CUDA_INK2_PREFILL_MOE_CPASYNC", saved_moe_cpasync.c_str(), 1);
+    if (saved_imma.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_IMMA");
+    else setenv("COLI_CUDA_INK2_PREFILL_IMMA", saved_imma.c_str(), 1);
+}
 
 
 
@@ -1806,6 +1961,29 @@ static void test_norm_fuse_bits(void) {
             snprintf(tag, sizeof tag, "gemm-mt-router S=%d", S);
             check_bits(down(by0_r, 0, (size_t)S * E), down(by1_r, 0, (size_t)S * E), ok0 && ok1, tag);
 
+            /* the fused router (cnt_w bit-identical across 2 windows, NORM_X=false and NORM_X=true) */
+            {
+                std::vector<float> rb = fvec(E, 0.1f);
+                CcBuf *brb = upf(rb), *bcnt0 = L4->buf((size_t)2 * E * 4u, CC_DOWN), *bcnt1 = L4->buf((size_t)2 * E * 4u, CC_DOWN);
+                CcInk2PfRouteWin rw0 = {S, E, K, 0, 2, 0, 2 * S, 0u, 1.25f, 0, NULL, NULL};
+                CcInk2PfRouteWin rw1 = {S, E, K, 1, 2, S, 2 * S, 0u, 1.25f, 0, NULL, NULL};
+                setenv("COLI_CUDA_INK2_PREFILL_NORM_FUSE", "0", 1);
+                int okr0 = L4->begin() &&
+                           L4->ink2_pf_route_win(by0_r, brb, bcnt0, &rw0) &&
+                           L4->ink2_pf_route_win(by0_r, brb, bcnt0, &rw1) &&
+                           L4->submit(1);
+                setenv("COLI_CUDA_INK2_PREFILL_NORM_FUSE", "1", 1);
+                int okr1 = L4->begin() &&
+                           (L4->ink2_pf_router_fused(t_r, bxn, 0, NULL, 0, NULL, 0, brb, bcnt1, &rw0, 0) == 1) &&
+                           (L4->ink2_pf_router_fused(t_r, bx, 0, bwn, 0, brn, 0, brb, bcnt1, &rw1, 1) == 1) &&
+                           L4->submit(1);
+                const int *c0 = (const int *)L4->ptr(bcnt0), *c1 = (const int *)L4->ptr(bcnt1);
+                int cdiff = 0;
+                for (int j = 0; j < 2 * E; j++) if (c0[j] != c1[j]) cdiff++;
+                printf("  %s router-fused S=%d: %d cnt diffs\n", (okr0 && okr1 && cdiff == 0) ? "ok  " : "FAIL", S, cdiff);
+                if (!(okr0 && okr1 && cdiff == 0)) fails++;
+                L4->free(brb); L4->free(bcnt0); L4->free(bcnt1);
+            }
 
             /* Loopgate mt (BK=32 lg_down + XS=4 SINGLE_3G loopgate_32, sliding y0_alias) */
             {
@@ -1847,6 +2025,192 @@ static void test_norm_fuse_bits(void) {
     else setenv("COLI_CUDA_INK2_PREFILL_NORM_FUSE", saved_norm_fuse.c_str(), 1);
 }
 
+static void test_sconv_route_bits(void) {
+    int cc_maj = 8;
+#ifdef __CUDACC__
+    (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, 0);
+#endif
+    if (cc_maj < 8 || !L4->ink2_sconv_pf_1l || !L4->ink2_pf_route_win ||
+        !L4->ink2_prefill_moe_vm_prep || !L4->ink2_prefill_moe_vm_scatter_sconv) {
+        printf("  skip sconv-route on sm_%d0\n", cc_maj);
+        return;
+    }
+    const char *prev_sconv_route = getenv("COLI_CUDA_INK2_PREFILL_SCONV_ROUTE");
+    const std::string saved_sconv_route = prev_sconv_route ? prev_sconv_route : "";
+    const int D = 2304, I = 1152, E = 128, K = 8;
+    const float fc = sqrtf(5.f);
+    auto fvec = [&](size_t n, float sc, uint32_t seed = 9001u) -> std::vector<float> {
+        std::vector<float> v(n);
+        uint32_t r = seed;
+        for (size_t k = 0; k < n; k++) {
+            r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+            v[k] = ((int)(r % 2001) - 1000) * (sc / 1000.f);
+        }
+        return v;
+    };
+
+    /* 1. 4-row preloaded ccg_sconv_pf_1l_2304_ck4_k<1/2, 4/16> (including in-place y == res) */
+    for (int S : {64, 512, 1024}) {
+        for (int post : {1, 2}) {
+            std::vector<float> x = fvec((size_t)S * D, 1.3f, 101u + (uint32_t)S);
+            std::vector<float> res = fvec((size_t)S * D, 1.1f, 202u + (uint32_t)S);
+            std::vector<float> w = fvec((size_t)D * 4u, 0.4f, 303u);
+            std::vector<float> rin = fvec((size_t)D * 3u, 0.7f, 404u);
+            CcBuf *bx = upf(x), *bw = upf(w), *brin = upf(rin);
+            CcBuf *by0 = upf(res), *by1 = upf(res);
+            CcBuf *brout0 = L4->buf((size_t)D * 3u * 4u, CC_DEV), *brout1 = L4->buf((size_t)D * 3u * 4u, CC_DEV);
+            CcBuf *bblk0 = L4->buf((size_t)S * 2u * D * 4u, CC_DEV), *bblk1 = L4->buf((size_t)S * 2u * D * 4u, CC_DEV);
+            L4->begin(); L4->zero(bblk0, 0, (size_t)S * 2u * D); L4->zero(bblk1, 0, (size_t)S * 2u * D); L4->submit(1);
+            CcSconvFused sf = {S, D, 4, 0, D, 0, 0, 0, D, 0, D, D, 2 * D, post, fc};
+            setenv("COLI_CUDA_INK2_PREFILL_SCONV_ROUTE", "0", 1);
+            int ok0 = L4->begin() && L4->ink2_sconv_pf_1l(bx, bw, brin, brout0, by0, by0, post == 2 ? bblk0 : NULL, &sf) && L4->submit(1);
+            setenv("COLI_CUDA_INK2_PREFILL_SCONV_ROUTE", "1", 1);
+            int ok1 = L4->begin() && L4->ink2_sconv_pf_1l(bx, bw, brin, brout1, by1, by1, post == 2 ? bblk1 : NULL, &sf) && L4->submit(1);
+            char tag[96];
+            snprintf(tag, sizeof tag, "sconv-ck4-y S=%d post=%d", S, post);
+            check_bits(down(by0, 0, (size_t)S * D), down(by1, 0, (size_t)S * D), ok0 && ok1, tag);
+            snprintf(tag, sizeof tag, "sconv-ck4-ring S=%d post=%d", S, post);
+            check_bits(down(brout0, 0, (size_t)D * 3u), down(brout1, 0, (size_t)D * 3u), ok0 && ok1, tag);
+            if (post == 2) {
+                snprintf(tag, sizeof tag, "sconv-ck4-blk S=%d", S);
+                check_bits(down(bblk0, 0, (size_t)S * 2u * D), down(bblk1, 0, (size_t)S * 2u * D), ok0 && ok1, tag);
+            }
+            CcBuf *sb[] = {bx, bw, brin, by0, by1, brout0, brout1, bblk0, bblk1};
+            for (CcBuf *b : sb) L4->free(b);
+        }
+    }
+
+    /* 2. route_place_win_k with the inline discard, and the super-batch ink2_vm_scatter_sconv3_2s_k */
+    {
+        const int fmt = 140, U = 8;
+        const size_t rb_gu = (size_t)(D / 64) * 36u, rb_dn = (size_t)(I / 64) * 36u;
+        const size_t bytes_gu = (size_t)I * rb_gu, bytes_dn = (size_t)D * rb_dn;
+        uint32_t rng = 0x51a773u;
+        auto rnd = [&]() -> uint32_t { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+        auto fill_nv = [&](std::vector<uint8_t> &buf, int rows, size_t rb) {
+            buf.resize((size_t)rows * rb);
+            for (int r = 0; r < rows; r++) {
+                uint8_t *p = buf.data() + (size_t)r * rb;
+                const int nb = (int)(rb / 36u);
+                for (int b = 0; b < nb; b++) {
+                    uint32_t *w = reinterpret_cast<uint32_t *>(p + (size_t)b * 36u);
+                    uint32_t sc = 0;
+                    for (int s = 0; s < 4; s++) sc |= ((0x30u + (rnd() & 0x17u)) << (8 * s));
+                    w[0] = sc;
+                    for (int k = 1; k < 9; k++) w[k] = rnd();
+                }
+            }
+        };
+        std::vector<CcBuf *> bg(U), bu(U), bd(U);
+        std::vector<uint8_t> hbuf;
+        for (int u = 0; u < U; u++) {
+            fill_nv(hbuf, I, rb_gu); bg[u] = L4->buf(bytes_gu, CC_DEV); L4->begin(); L4->write(bg[u], 0, hbuf.data(), bytes_gu); L4->submit(1);
+            fill_nv(hbuf, I, rb_gu); bu[u] = L4->buf(bytes_gu, CC_DEV); L4->begin(); L4->write(bu[u], 0, hbuf.data(), bytes_gu); L4->submit(1);
+            fill_nv(hbuf, D, rb_dn); bd[u] = L4->buf(bytes_dn, CC_DEV); L4->begin(); L4->write(bd[u], 0, hbuf.data(), bytes_dn); L4->submit(1);
+        }
+        std::vector<CcExpert> tabh_uniq(U), tabh(E);
+        memset(tabh_uniq.data(), 0, U * sizeof(CcExpert));
+        for (int u = 0; u < U; u++) {
+            tabh_uniq[u].g = L4->dev_addr(bg[u]); tabh_uniq[u].u = L4->dev_addr(bu[u]); tabh_uniq[u].d = L4->dev_addr(bd[u]);
+        }
+        char dm_on = 1;
+        L4->begin(); L4->ink2_expert_repack(tabh_uniq.data(), &fmt, &fmt, &dm_on, 1, U, D, I, 16); L4->submit(1);
+        for (int e = 0; e < E; e++) tabh[e] = tabh_uniq[e % U];
+
+        const int n_wins = 2;
+        int win_rows[2] = {256, 256}, win_ofs[2] = {0, 256};
+        const int M_sb = 512;
+        std::vector<float> hx = fvec((size_t)M_sb * D, 1.2f, 505u);
+        std::vector<float> hvx = fvec((size_t)M_sb * D, 0.9f, 606u);
+        std::vector<float> hlg = fvec((size_t)M_sb * E, 2.0f, 707u);
+        std::vector<float> rbias = fvec((size_t)E, 0.1f, 808u);
+        std::vector<float> wcw = fvec((size_t)D * 4u, 0.3f, 909u);
+        std::vector<float> rin = fvec((size_t)D * 3u, 0.5f, 1010u);
+        CcBuf *bx_f32 = upf(hx);
+        CcBuf *bx_f16_0 = L4->buf((size_t)M_sb * D * 2u, CC_DEV), *bx_f16_1 = L4->buf((size_t)M_sb * D * 2u, CC_DEV);
+        L4->begin();
+        L4->ink2_f32_to_f16(bx_f32, bx_f16_0, 0, (size_t)M_sb * D);
+        L4->ink2_f32_to_f16(bx_f32, bx_f16_1, 0, (size_t)M_sb * D);
+        L4->submit(1);
+        CcBuf *brb = upf(rbias), *bwcw = upf(wcw), *brin = upf(rin);
+        CcBuf *btab = L4->buf(E * sizeof(CcExpert), CC_DEV);
+        L4->begin(); L4->write(btab, 0, tabh.data(), E * sizeof(CcExpert)); L4->submit(1);
+        CcBuf *bvx0 = upf(hvx), *bvx1 = upf(hvx);
+        CcBuf *brout0 = L4->buf((size_t)D * 3u * 4u, CC_DEV), *brout1 = L4->buf((size_t)D * 3u * 4u, CC_DEV);
+        CcBuf *bcnt0 = L4->buf((size_t)n_wins * E * 4u, CC_DOWN), *bcnt1 = L4->buf((size_t)n_wins * E * 4u, CC_DOWN);
+
+        CcInk2PrefillMoeVm probe = {};
+        probe.M_sb = M_sb; probe.n_wins = n_wins; probe.E = E; probe.K = K; probe.D = D; probe.I = I;
+        probe.win_rows = win_rows; probe.nq_is_fp16 = 1;
+        int ok_p = L4->ink2_prefill_moe_vm_prep(nullptr, &probe);
+
+        /* Baseline, the path before: separate route_win + per-window scatter + sconv_pf_1l */
+        setenv("COLI_CUDA_INK2_PREFILL_SCONV_ROUTE", "0", 1);
+        CcBuf *blg0 = upf(hlg);
+        int ok0 = ok_p && L4->begin();
+        for (int w = 0; w < n_wins && ok0; w++) {
+            CcBuf *vw_lg = L4->buf_view(nullptr, blg0, (size_t)win_ofs[w] * E * 4u, (size_t)win_rows[w] * E * 4u);
+            CcInk2PfRouteWin rw = {win_rows[w], E, K, w, n_wins, win_ofs[w], M_sb, 0u, 1.25f, 0, NULL, NULL};
+            ok0 = vw_lg && L4->ink2_pf_route_win(vw_lg, brb, bcnt0, &rw);
+            L4->free(vw_lg);
+        }
+        ok0 = ok0 && L4->submit(1);
+        CcInk2PrefillMoeVm vm0 = {};
+        vm0.M_sb = M_sb; vm0.n_wins = n_wins; vm0.E = E; vm0.K = K; vm0.D = D; vm0.I = I;
+        vm0.fmt = fmt; vm0.fmt_d = fmt; vm0.host_fma = 1; vm0.act_a = 20.f; vm0.act_b = 20.f;
+        vm0.tabh = tabh.data(); vm0.win_rows = win_rows; vm0.win_ofs = win_ofs;
+        vm0.win_cnt = (const int *)L4->ptr(bcnt0); vm0.moe_rows = 1; vm0.nq_is_fp16 = 1;
+        CcBuf *vw_mo = nullptr, *brtmp = L4->buf((size_t)D * 3u * 4u, CC_DEV);
+        ok0 = ok0 && L4->begin() && L4->ink2_prefill_moe_vm_prep(bx_f16_0, &vm0);
+        for (int w = 0; w < n_wins && ok0; w++) {
+            CcBuf *vw_x = L4->buf_view(nullptr, bvx0, (size_t)win_ofs[w] * D * 4u, (size_t)win_rows[w] * D * 4u);
+            CcSconvFused sf = {win_rows[w], D, 4, 0, D, 0, 0, 0, D, 0, D, 0, 0, 1, fc};
+            CcBuf *ri = (w == 0) ? brin : brtmp;
+            CcBuf *ro = (w == 0) ? brtmp : brout0;
+            ok0 = vw_x && L4->ink2_prefill_moe_vm_scatter(&vw_mo, w, win_rows[w], win_ofs[w], K, D, 1, 0) &&
+                  L4->ink2_sconv_pf_1l(vw_mo, bwcw, ri, ro, vw_x, vw_x, NULL, &sf);
+            L4->free(vw_x);
+        }
+        ok0 = ok0 && L4->ink2_prefill_moe_vm_scatter(&vw_mo, -1, 0, 0, K, D, 1, 1) && L4->submit(1);
+        L4->free(vw_mo); L4->free(brtmp); L4->free(blg0);
+
+        /* Candidate: route_place_win_k (with disc_lg + disc_buf) and the super-batch scatter_sconv3_2s_k */
+        setenv("COLI_CUDA_INK2_PREFILL_SCONV_ROUTE", "1", 1);
+        CcBuf *blg1 = upf(hlg), *bdisc = L4->buf((size_t)256 * D * 4u, CC_DEV);
+        L4->begin(); L4->zero(bdisc, 0, (size_t)256 * D); L4->submit(1);
+        int ok1 = ok_p && L4->begin();
+        for (int w = 0; w < n_wins && ok1; w++) {
+            CcBuf *vw_lg = L4->buf_view(nullptr, blg1, (size_t)win_ofs[w] * E * 4u, (size_t)win_rows[w] * E * 4u);
+            CcInk2PfRouteWin rw = {win_rows[w], E, K, w, n_wins, win_ofs[w], M_sb, 0u, 1.25f, 1, bdisc, NULL};
+            ok1 = vw_lg && L4->ink2_pf_route_win(vw_lg, brb, bcnt1, &rw);
+            L4->free(vw_lg);
+        }
+        ok1 = ok1 && L4->submit(1);
+        CcInk2PrefillMoeVm vm1 = vm0;
+        vm1.win_cnt = (const int *)L4->ptr(bcnt1);
+        CcBuf *vw_mo1 = nullptr;
+        ok1 = ok1 && L4->begin() && L4->ink2_prefill_moe_vm_prep(bx_f16_1, &vm1) &&
+              L4->ink2_prefill_moe_vm_scatter_sconv(bvx1, bwcw, brin, brout1, 0, M_sb, 0, 0, 0, fc, 1) &&
+              L4->ink2_prefill_moe_vm_scatter(&vw_mo1, -2, 0, 0, K, D, 1, 1) &&
+              L4->submit(1);
+        L4->free(vw_mo1); L4->free(blg1); L4->free(bdisc);
+
+        const int *c0 = (const int *)L4->ptr(bcnt0), *c1 = (const int *)L4->ptr(bcnt1);
+        int cdiff = 0;
+        for (int j = 0; j < n_wins * E; j++) if (c0[j] != c1[j]) cdiff++;
+        printf("  %s route-place-win: %d cnt diffs\n", (ok0 && ok1 && cdiff == 0) ? "ok  " : "FAIL", cdiff);
+        if (!(ok0 && ok1 && cdiff == 0)) fails++;
+        check_bits(down(bvx0, 0, (size_t)M_sb * D), down(bvx1, 0, (size_t)M_sb * D), ok0 && ok1, "vm-scatter-sconv3-2s-x");
+        check_bits(down(brout0, 0, (size_t)D * 3u), down(brout1, 0, (size_t)D * 3u), ok0 && ok1, "vm-scatter-sconv3-2s-ring");
+
+        CcBuf *all[] = {bx_f32, bx_f16_0, bx_f16_1, brb, bwcw, brin, btab, bvx0, bvx1, brout0, brout1, bcnt0, bcnt1};
+        for (CcBuf *b : all) L4->free(b);
+        for (int u = 0; u < U; u++) { L4->free(bg[u]); L4->free(bu[u]); L4->free(bd[u]); }
+    }
+
+    if (saved_sconv_route.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_SCONV_ROUTE");
+    else setenv("COLI_CUDA_INK2_PREFILL_SCONV_ROUTE", saved_sconv_route.c_str(), 1);
+}
 
 
 
@@ -1904,6 +2268,12 @@ int main(void) {
         printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
         return fails ? 1 : 0;
     }
+    if (getenv("INK2_MOE_CPASYNC_ONLY") && *getenv("INK2_MOE_CPASYNC_ONLY") == '1') {
+        printf("prefill moe-mt16 4-stage cp.async + 2-stage weight prefetch + L2 xh 0-bit\n");
+        test_moe_cpasync_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
     if (getenv("INK2_KV16_DIRECT_ONLY") && *getenv("INK2_KV16_DIRECT_ONLY") == '1') {
         printf("prefill 0-bit embd_q8_fast + kv_prep_w4 + tcv3_ring16 + disc_qg\n");
         test_kv16_direct_bits();
@@ -1913,6 +2283,12 @@ int main(void) {
     if (getenv("INK2_NORM_FUSE_ONLY") && *getenv("INK2_NORM_FUSE_ONLY") == '1') {
         printf("prefill 0-bit mix_evict/norm_2304/loop_prep_4w + norm_x + loopgate_mt + router_fused\n");
         test_norm_fuse_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
+    if (getenv("INK2_SCONV_ROUTE_ONLY") && *getenv("INK2_SCONV_ROUTE_ONLY") == '1') {
+        printf("prefill 0-bit sconv_ck4 + route_place_win + vm_scatter_sconv3_2s\n");
+        test_sconv_route_bits();
         printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
         return fails ? 1 : 0;
     }
@@ -2040,10 +2416,14 @@ static int test_single_fusions(void) {
     test_conv_kv_bits();
     printf("prefill/decode moe-mt16 repack-16x128/simt8/l2-slice bit-exact\n");
     test_moe_tiles_bits();
+    printf("prefill moe-mt16 4-stage cp.async + 2-stage weight prefetch + L2 xh 0-bit\n");
+    test_moe_cpasync_bits();
     printf("prefill 0-bit embd_q8_fast + kv_prep_w4 + tcv3_ring16 + disc_qg\n");
     test_kv16_direct_bits();
     printf("prefill 0-bit mix_evict/norm_2304/loop_prep_4w + norm_x + loopgate_mt + router_fused\n");
     test_norm_fuse_bits();
+    printf("prefill 0-bit sconv_ck4 + route_place_win + vm_scatter_sconv3_2s\n");
+    test_sconv_route_bits();
     printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
     return fails ? 1 : 0;
 }
