@@ -2755,31 +2755,50 @@ __global__ static void hy4_kv_scatter_kernel(float *kv, const float *rows, const
         for (int k = threadIdx.x; k < KR; k += blockDim.x) kv[(size_t)slots[i] * KR + k] = rows[(size_t)i * KR + k];
 }
 
-__global__ static void hy4_attention_kernel(float *ctx, const float *q, const int *idx, const int *offs,
-        const uint16_t *w, const float *kv, const float *sinks, int H, int Q, int R, int V, int K, float scale){
-    const int h = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5, KR = K + R;
-    const int *rows = idx + offs[s], n = offs[s + 1] - offs[s];
-    extern __shared__ float sm[];
-    float *qa = sm, *cl = qa + K, *red = cl + K, *sc = red + 32;
+/* 1. The absorbed query of head h of row s: qa[s][h][0, K) = q's nope part through the head's Q
+ * latent rows, qa[s][h][K, K+R) = q's rope part as it is: one vector to score a KV row with. */
+__global__ static void hy4_absorb_kernel(float *qa, const float *q, const uint16_t *w, int H, int Q, int R, int V, int K){
+    const int h = blockIdx.x, s = blockIdx.y, KR = K + R;
     const float *qh = q + ((size_t)s * H + h) * (Q + R);
-    const uint16_t *wk = w + (size_t)h * (Q + V) * K, *wv = wk + (size_t)Q * K;
-    for (int k = tid; k < K; k += blockDim.x) {
+    const uint16_t *wk = w + (size_t)h * (Q + V) * K;
+    float *out = qa + ((size_t)s * H + h) * KR;
+    for (int k = threadIdx.x; k < K; k += blockDim.x) {
         float a = 0.f;
         for (int d = 0; d < Q; d++) a += qh[d] * hy4_bf16(wk[(size_t)d * K + k]);
-        qa[k] = a;
+        out[k] = a;
     }
+    for (int d = threadIdx.x; d < R; d += blockDim.x) out[K + d] = qh[Q + d];
+}
+
+/* 2. Scores: block (tile, s) reads its 16 chosen KV rows into shared memory once and scores them
+ * for every head, a warp per (head, row), lanes along the row. */
+#define HY4_TILE 16
+__global__ static void hy4_score_kernel(float *sc, const float *qa, const int *idx, const int *offs,
+        const float *kv, int H, int K, int R, int nmax, float scale){
+    const int s = blockIdx.y, t0 = blockIdx.x * HY4_TILE, KR = K + R, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const int n = offs[s + 1] - offs[s], nt = n - t0 < HY4_TILE ? n - t0 : HY4_TILE;
+    if (nt <= 0) return;
+    const int *rows = idx + offs[s] + t0;
+    extern __shared__ float tile[];
+    for (int i = threadIdx.x; i < nt * KR; i += blockDim.x) tile[i] = kv[(size_t)rows[i / KR] * KR + i % KR];
     __syncthreads();
-    for (int t = warp; t < n; t += nw) {
-        const float *row = kv + (size_t)rows[t] * KR;
-        float a = 0.f;
-        for (int k = lane; k < K; k += 32) a += qa[k] * row[k];
-        for (int d = lane; d < R; d += 32) a += qh[Q + d] * row[K + d];
-        for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-        if (!lane) sc[t] = a * scale;
+    for (int p = warp; p < H * nt; p += nw) {
+        const int h = p / nt, t = p % nt;
+        const float *a = qa + ((size_t)s * H + h) * KR, *r = tile + (size_t)t * KR;
+        float v = 0.f;
+        for (int k = lane; k < KR; k += 32) v += a[k] * r[k];
+        for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (!lane) sc[((size_t)s * H + h) * nmax + t0 + t] = v * scale;
     }
-    __syncthreads();
+}
+
+/* 3. The softmax of head h of row s, its sink in the denominator: the scores become weights. */
+__global__ static void hy4_softmax_kernel(float *sc, const int *offs, const float *sinks, int H, int nmax){
+    const int h = blockIdx.x, s = blockIdx.y, n = offs[s + 1] - offs[s], lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    float *p = sc + ((size_t)s * H + h) * nmax;
+    __shared__ float red[32];
     float m = -3.402823466e+38F;
-    for (int t = tid; t < n; t += blockDim.x) m = fmaxf(m, sc[t]);
+    for (int t = threadIdx.x; t < n; t += blockDim.x) m = fmaxf(m, p[t]);
     for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
     if (!lane) red[warp] = m;
     __syncthreads();
@@ -2787,31 +2806,61 @@ __global__ static void hy4_attention_kernel(float *ctx, const float *q, const in
     for (int i = 0; i < nw; i++) m = fmaxf(m, red[i]);
     __syncthreads();
     float z = 0.f;
-    for (int t = tid; t < n; t += blockDim.x) { float e = expf(sc[t] - m); sc[t] = e; z += e; }
+    for (int t = threadIdx.x; t < n; t += blockDim.x) { const float e = expf(p[t] - m); p[t] = e; z += e; }
     for (int o = 16; o; o >>= 1) z += __shfl_xor_sync(0xffffffffu, z, o);
     if (!lane) red[warp] = z;
     __syncthreads();
     z = expf(sinks[h] - m);
     for (int i = 0; i < nw; i++) z += red[i];
     const float inv = 1.f / z;
-    /* the attended latent: four rows a step, so four loads are in flight for each k */
-    for (int k = tid; k < K; k += blockDim.x) {
-        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-        int t = 0;
-        for (; t + 4 <= n; t += 4) {
-            a0 += sc[t]     * kv[(size_t)rows[t]     * KR + k];
-            a1 += sc[t + 1] * kv[(size_t)rows[t + 1] * KR + k];
-            a2 += sc[t + 2] * kv[(size_t)rows[t + 2] * KR + k];
-            a3 += sc[t + 3] * kv[(size_t)rows[t + 3] * KR + k];
+    for (int t = threadIdx.x; t < n; t += blockDim.x) p[t] *= inv;
+}
+
+/* 4. The attended latent, in parts of 256 chosen rows: block (64 columns, s, part) runs down its
+ * part's rows once for every head, a thread per (column, 16 heads), so each KV row is read once a
+ * 64 columns, not once a head; the parts land in part[z] and 4b adds them in order. A row's parts
+ * depend on its own rows only, so its bits are the same whatever the batch. */
+#define HY4_PART 256
+__global__ static void hy4_latent_kernel(float *part, const float *sc, const int *idx, const int *offs,
+        const float *kv, int S, int H, int K, int R, int nmax){
+    const int s = blockIdx.y, z = blockIdx.z, k = blockIdx.x * 64 + (threadIdx.x & 63), hg = threadIdx.x >> 6, ng = blockDim.x >> 6, KR = K + R;
+    const int n = offs[s + 1] - offs[s], t0 = z * HY4_PART, t1 = n < t0 + HY4_PART ? n : t0 + HY4_PART;
+    if (t0 >= n || k >= K) return;
+    const int *rows = idx + offs[s];
+    float *out = part + (size_t)z * S * H * K;
+    for (int h0 = hg * 16; h0 < H; h0 += ng * 16) {
+        const int nh = H - h0 < 16 ? H - h0 : 16;
+        float acc[16];
+        for (int j = 0; j < 16; j++) acc[j] = 0.f;
+        for (int t = t0; t < t1; t++) {
+            const float v = kv[(size_t)rows[t] * KR + k];
+            const float *p = sc + ((size_t)s * H + h0) * nmax + t;
+            for (int j = 0; j < nh; j++) acc[j] += p[(size_t)j * nmax] * v;
         }
-        for (; t < n; t++) a0 += sc[t] * kv[(size_t)rows[t] * KR + k];
-        cl[k] = ((a0 + a1) + (a2 + a3)) * inv;
+        for (int j = 0; j < nh; j++) out[((size_t)s * H + h0 + j) * K + k] = acc[j];
     }
-    __syncthreads();
+}
+
+/* 4b. A row's parts added in order: cl[s][h][k] = part[0] + part[1] + ... */
+__global__ static void hy4_latent_sum_kernel(float *cl, const float *part, const int *offs, int S, int H, int K){
+    const int s = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= H * K) return;
+    const int n = offs[s + 1] - offs[s], nz = (n + HY4_PART - 1) / HY4_PART;
+    const size_t at = (size_t)s * H * K + i;
+    float a = part[at];
+    for (int z = 1; z < nz; z++) a += part[(size_t)z * S * H * K + at];
+    cl[at] = a;
+}
+
+/* 5. Head h of row s's output through its V rows, a warp per output. */
+__global__ static void hy4_out_kernel(float *ctx, const float *cl, const uint16_t *w, int H, int Q, int V, int K){
+    const int h = blockIdx.x, s = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const uint16_t *wv = w + (size_t)h * (Q + V) * K + (size_t)Q * K;
+    const float *c = cl + ((size_t)s * H + h) * K;
     for (int v = warp; v < V; v += nw) {
         const uint16_t *row = wv + (size_t)v * K;
         float a = 0.f;
-        for (int k = lane; k < K; k += 32) a += cl[k] * hy4_bf16(row[k]);
+        for (int k = lane; k < K; k += 32) a += c[k] * hy4_bf16(row[k]);
         for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
         if (!lane) ctx[((size_t)s * H + h) * V + v] = a;
     }
@@ -2834,23 +2883,32 @@ extern "C" int coli_cuda_hy4_attention(int device, float *ctx, const float *q, i
     if (!idx) return 0;
     DeviceContext *dc = find_ctx(device); if (!select_ctx(dc)) return 0;
     const int KR = K + R, total = offs[S];
+    if (KR * HY4_TILE * (int)sizeof(float) > 48 * 1024) return 0;
     const size_t qb = (size_t)S * H * (Q + R) * sizeof(float), cb = (size_t)S * H * V * sizeof(float);
     const size_t ib = ((size_t)total + S + 1 + nw) * sizeof(int), rb = (size_t)nw * KR * sizeof(float);
+    /* the scratch on the card: q (aq), its absorbed form and the scores and latents (ar, after the
+     * new KV rows), the rows and offsets (al), the output (ac) */
+    const int nz = (nmax + HY4_PART - 1) / HY4_PART;
+    const size_t nb = (size_t)nw * KR, ab = (size_t)S * H * KR, sb = (size_t)S * H * nmax, lb = (size_t)S * H * K;
     if (!reserve(&dc->aq, &dc->aq_cap, qb) || !reserve(&dc->al, &dc->al_cap, ib) || !reserve(&dc->ac, &dc->ac_cap, cb) ||
-        (nw && !reserve(&dc->ar, &dc->ar_cap, rb))) return 0;
+        !reserve(&dc->ar, &dc->ar_cap, (nb + ab + sb + lb + (size_t)nz * lb) * sizeof(float))) return 0;
+    float *d_rows = dc->ar, *d_qa = d_rows + nb, *d_sc = d_qa + ab, *d_cl = d_sc + sb, *d_part = d_cl + lb;
     int *d_idx = (int *)dc->al, *d_offs = d_idx + total, *d_slots = d_offs + S + 1;
-    if (nw && (!cuda_ok(cudaMemcpyAsync(dc->ar, new_rows, rb, cudaMemcpyHostToDevice, dc->stream), "hy4 attention kv rows") ||
+    (void)rb;
+    if (nw && (!cuda_ok(cudaMemcpyAsync(d_rows, new_rows, nb * sizeof(float), cudaMemcpyHostToDevice, dc->stream), "hy4 attention kv rows") ||
                !cuda_ok(cudaMemcpyAsync(d_slots, new_slots, (size_t)nw * sizeof(int), cudaMemcpyHostToDevice, dc->stream), "hy4 attention kv slots"))) return 0;
     if (!cuda_ok(cudaMemcpyAsync(dc->aq, q, qb, cudaMemcpyHostToDevice, dc->stream), "hy4 attention q") ||
         !cuda_ok(cudaMemcpyAsync(d_idx, idx, (size_t)total * sizeof(int), cudaMemcpyHostToDevice, dc->stream), "hy4 attention rows") ||
         !cuda_ok(cudaMemcpyAsync(d_offs, offs, (size_t)(S + 1) * sizeof(int), cudaMemcpyHostToDevice, dc->stream), "hy4 attention offsets")) return 0;
-    if (nw) {
-        hy4_kv_scatter_kernel<<<nw < 64 ? nw : 64, 256, 0, dc->stream>>>(kv_dev, dc->ar, d_slots, nw, KR);
-        if (!cuda_ok(cudaGetLastError(), "hy4 attention kv scatter")) return 0;
-    }
-    const size_t shared = (size_t)(2 * K + 32 + nmax) * sizeof(float);
-    hy4_attention_kernel<<<dim3(H, S), 256, shared, dc->stream>>>(dc->ac, dc->aq, d_idx, d_offs,
-        (const uint16_t *)w_dev, kv_dev, sinks_dev, H, Q, R, V, K, scale);
+    if (nw) hy4_kv_scatter_kernel<<<nw < 64 ? nw : 64, 256, 0, dc->stream>>>(kv_dev, d_rows, d_slots, nw, KR);
+    const uint16_t *w = (const uint16_t *)w_dev;
+    hy4_absorb_kernel<<<dim3(H, S), 256, 0, dc->stream>>>(d_qa, dc->aq, w, H, Q, R, V, K);
+    hy4_score_kernel<<<dim3((nmax + HY4_TILE - 1) / HY4_TILE, S), 256, (size_t)HY4_TILE * KR * sizeof(float), dc->stream>>>(
+        d_sc, d_qa, d_idx, d_offs, kv_dev, H, K, R, nmax, scale);
+    hy4_softmax_kernel<<<dim3(H, S), 256, 0, dc->stream>>>(d_sc, d_offs, sinks_dev, H, nmax);
+    hy4_latent_kernel<<<dim3((K + 63) / 64, S, nz), 256, 0, dc->stream>>>(d_part, d_sc, d_idx, d_offs, kv_dev, S, H, K, R, nmax);
+    hy4_latent_sum_kernel<<<dim3((H * K + 255) / 256, S), 256, 0, dc->stream>>>(d_cl, d_part, d_offs, S, H, K);
+    hy4_out_kernel<<<dim3(H, S), 256, 0, dc->stream>>>(dc->ac, d_cl, w, H, Q, V, K);
     if (!cuda_ok(cudaGetLastError(), "hy4 attention launch") ||
         !cuda_ok(cudaMemcpyAsync(ctx, dc->ac, cb, cudaMemcpyDeviceToHost, dc->stream), "hy4 attention ctx") ||
         !cuda_ok(cudaStreamSynchronize(dc->stream), "hy4 attention sync")) return 0;

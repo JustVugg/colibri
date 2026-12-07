@@ -51,6 +51,7 @@
 #include "ggml_view.h"
 #include "coli_env.h"
 #include "quant.h"
+#include "matmul_f16.h"   /* matmul_bf16w: a bf16 matrix as is, the bits of matmul on it widened */
 #include "tok.h"
 #include "serve_codec.h"
 #include "serve_poll.h"
@@ -259,12 +260,13 @@ static void cfg_load(Cfg *c, const char *snap) {
 
 /* ------------------------------------------------------- unified matrices ---- */
 
-typedef enum { MAT_NONE = 0, MAT_F32 = 1, MAT_I4G = 2, MAT_GGML = 3 } MatKind;
+typedef enum { MAT_NONE = 0, MAT_F32 = 1, MAT_I4G = 2, MAT_GGML = 3, MAT_BF16 = 4 } MatKind;
 
 typedef struct {
     MatKind kind;
     int rows, cols;
     float *f32;
+    uint16_t *bf;       /* MAT_BF16: the file's bf16 as it is (half the bytes of f32, the same values) */
     uint8_t *q4;
     float *qs;
     int gs;
@@ -283,6 +285,10 @@ static int mat_cu_params(const Mat *m, int *fmt_out, const void **w_out, const f
     if (!m || m->rows < 1 || m->cols < 1) return 0;
     if (m->kind == MAT_F32) {
         *fmt_out = 0; *w_out = m->f32; *s_out = NULL; *gs_out = 0;
+        return 1;
+    }
+    if (m->kind == MAT_BF16) {   /* the backend's bf16 (fmt 9): two bytes a weight on the card too */
+        *fmt_out = 9; *w_out = m->bf; *s_out = NULL; *gs_out = 0;
         return 1;
     }
     if (m->kind == MAT_I4G) {
@@ -309,6 +315,7 @@ static void mat_free(Mat *m) {
     if (m->cu) { coli_cuda_tensor_free(m->cu); m->cu = NULL; }
 #endif
     free(m->f32);
+    free(m->bf);
     free(m->q4);
     free(m->qs);
     free(m->gg_buf);
@@ -368,7 +375,19 @@ static int mat_load(shards *S, const char *name, Mat *m, int required) {
         return 1;
     }
 
-    /* Dense float (F32 / F16 / BF16) -> F32 */
+    /* BF16 kept as it is: matmul_bf16w gives matmul's bits on it widened, for half the bytes in
+     * RAM, on the card and read each token */
+    if (t->dtype == 0) {
+        m->kind = MAT_BF16;
+        m->rows = rows;
+        m->cols = cols;
+        m->bf = (uint16_t *)xmalloc((size_t)t->numel * sizeof(uint16_t), name);
+        st_read_raw_cap(S, name, m->bf, (int64_t)t->numel * (int64_t)sizeof(uint16_t), 0);
+        m->nbytes = (size_t)t->numel * sizeof(uint16_t);
+        return 1;
+    }
+
+    /* Dense float (F32 / F16) -> F32 */
     m->kind = MAT_F32;
     m->rows = rows;
     m->cols = cols;
@@ -410,6 +429,8 @@ static void mat_mul(float *y, const Mat *w, const float *x, int S) {
 #endif
     if (w->kind == MAT_F32) {
         matmul(y, x, w->f32, S, w->cols, w->rows);
+    } else if (w->kind == MAT_BF16) {
+        matmul_bf16w(y, x, w->bf, S, w->cols, w->rows);
     } else if (w->kind == MAT_I4G) {
         if (w->gs > 0) matmul_i4_grouped(y, x, w->q4, w->qs, S, w->cols, w->rows, w->gs);
         else           matmul_i4(y, x, w->q4, w->qs, S, w->cols, w->rows);
@@ -429,6 +450,9 @@ static void mat_mul(float *y, const Mat *w, const float *x, int S) {
 static void mat_get_row(float *out, const Mat *w, int r) {
     if (w->kind == MAT_F32) {
         memcpy(out, w->f32 + (size_t)r * (size_t)w->cols, (size_t)w->cols * sizeof(float));
+    } else if (w->kind == MAT_BF16) {
+        const uint16_t *b = w->bf + (size_t)r * (size_t)w->cols;
+        for (int c = 0; c < w->cols; c++) out[c] = bf16w_to_f32(b[c]);
     } else if (w->kind == MAT_I4G) {
         int rb = (w->cols + 1) / 2;
         const uint8_t *qrow = w->q4 + (size_t)r * (size_t)rb;
@@ -450,6 +474,7 @@ static void mat_get_row(float *out, const Mat *w, int r) {
 /* Row r of a BF16 GGUF matrix as stored, or NULL when w is not one: the absorbed attention
  * reads wk_b and wv_b in place instead of converting every row of every head each token. */
 static const uint16_t *mat_bf16_row(const Mat *w, int r) {
+    if (w->kind == MAT_BF16) return w->bf + (size_t)r * (size_t)w->cols;
     if (w->kind != MAT_GGML || coli_ggml_view_type(&w->gg) != GQ_BF16) return NULL;
     return (const uint16_t *)w->gg.data + (size_t)r * (size_t)w->cols;
 }
@@ -482,6 +507,7 @@ static inline float dot_bf16(const uint16_t *w, const float *x, int n) {
 typedef struct {
     int layer, expert;
     uint64_t tick;
+    int pin;            /* the tier is reading it (a streamed expert): not a victim until released */
     Mat gate, up, down;
 } ExpSlot;
 
@@ -540,6 +566,7 @@ static int ecache_victim(const ExpCache *ec) {
     uint64_t best = UINT64_MAX;
     for (int i = 0; i < ec->cap; i++) {
         if (ec->slots[i].layer < 0) return i;
+        if (ec->slots[i].pin) continue;
         if (ec->slots[i].tick < ec->clock && ec->slots[i].tick < best) { best = ec->slots[i].tick; victim = i; }
     }
     return victim;
@@ -636,7 +663,7 @@ static int hy4_tier_form(shards *S, int l, const char *proj, VktFmt *f) {
 }
 
 /* An expert in the RAM cache as the tier reads it (the form hy4_tier_form names) */
-static const void *hy4_mat_codes(const Mat *w) { return w->kind == MAT_GGML ? w->gg.data : w->kind == MAT_I4G ? (const void *)w->q4 : (const void *)w->f32; }
+static const void *hy4_mat_codes(const Mat *w) { return w->kind == MAT_GGML ? w->gg.data : w->kind == MAT_I4G ? (const void *)w->q4 : w->kind == MAT_BF16 ? (const void *)w->bf : (const void *)w->f32; }
 static VktExpertSrc hy4_tier_src(const ExpSlot *ex) {
     VktExpertSrc v = {hy4_mat_codes(&ex->gate), hy4_mat_codes(&ex->up), hy4_mat_codes(&ex->down),
                       ex->gate.kind == MAT_I4G ? ex->gate.qs : NULL, ex->up.kind == MAT_I4G ? ex->up.qs : NULL,
@@ -952,14 +979,47 @@ static void hy4_usage_init(const Model *m, const char *snap) {
     atexit(hy4_usage_save);
 }
 
-/* The rows of a prompt chunk: COLI_PREFILL_CHUNK, else 64, at most the context. */
+#ifdef COLI_CUDA
+/* The tier's streaming (vk_tier.h, "streaming"): the cold experts of a big prompt step read
+ * through the RAM cache as the CPU path reads them (a step's misses together), each held until
+ * the tier has put it on the card, so the tier computes them there instead of the CPU. */
+static int hy4_tier_load_batch(void *ctx, int layer, const int *eids, int n, VktExpertSrc *srcs, void **h) {
+    Model *m = (Model *)ctx;
+    if (n > 64) n = 64;
+    if (n < 1) return 0;
+    ecache_prefetch(&m->ecache, &m->S, layer, eids, n);
+    int got = 0;
+    for (int u = 0; u < n; u++) {
+        ExpSlot *sl = ecache_find(&m->ecache, layer, eids[u]);
+        if (!sl) break;                     /* no slot to read it into: the CPU's */
+        sl->pin++;
+        srcs[u] = hy4_tier_src(sl);
+        h[u] = sl;
+        got++;
+    }
+    return got;
+}
+static int hy4_tier_load(void *ctx, int layer, int eid, VktExpertSrc *src, void **h) {
+    return hy4_tier_load_batch(ctx, layer, &eid, 1, src, h) == 1;
+}
+static void hy4_tier_release(void *ctx, void *h) {
+    (void)ctx;
+    ExpSlot *sl = (ExpSlot *)h;
+    if (sl && sl->pin > 0) sl->pin--;
+}
+#endif
+
+/* The rows of a prompt chunk: COLI_PREFILL_CHUNK, else 512 (each routed expert meets enough of a
+ * chunk's rows that the card's tier takes it whole, streamed when it does not hold it), at most the
+ * context. */
 static int hy4_chunk_rows(const Cfg *c) {
     const char *pc = getenv("COLI_PREFILL_CHUNK");
-    return pc && atoi(pc) > 0 ? (atoi(pc) < c->ctx ? atoi(pc) : c->ctx) : (c->ctx < 64 ? c->ctx : 64);
+    return pc && atoi(pc) > 0 ? (atoi(pc) < c->ctx ? atoi(pc) : c->ctx) : (c->ctx < 512 ? c->ctx : 512);
 }
 
 #ifdef COLI_CUDA
 #define HY4_CU_ATTN_MAX 4096   /* rows a row may attend on the card (coli_cuda_hy4_attention) */
+#define HY4_CU_ATTN_ROWS 64    /* a chunk's rows a call takes */
 
 /* The card's bytes for one layer's decode attention: its bf16 matrices, its KV rows, its sinks. */
 static size_t hy4_cu_attn_bytes(const Cfg *c, const Layer *ly) {
@@ -1029,8 +1089,8 @@ static int hy4_cu_attn_init(Model *m) {
     }
     free(w); free(row);
     if (ok) {
-        m->cu_idx = (int *)xmalloc((size_t)m->rows_cap * HY4_CU_ATTN_MAX * sizeof(int), "attention rows");
-        m->cu_offs = (int *)xmalloc((size_t)(m->rows_cap + 1) * sizeof(int), "attention offsets");
+        m->cu_idx = (int *)xmalloc((size_t)HY4_CU_ATTN_ROWS * HY4_CU_ATTN_MAX * sizeof(int), "attention rows");
+        m->cu_offs = (int *)xmalloc((size_t)(HY4_CU_ATTN_ROWS + 1) * sizeof(int), "attention offsets");
         m->cu_attn = 1;
     } else {
         hy4_cu_attn_free(m);
@@ -1362,7 +1422,9 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                                     .act = VKT_ACT_SWIGLU, .act_limit = c->swiglu_limit,
                                     .max_rows = m->rows_cap * k_cap,
                                     .ram_reserve = (size_t)m->ecache.cap * est_exp_bytes,
-                                    .dense_bytes = dense_b + attn_b + reserve_b};
+                                    .dense_bytes = dense_b + attn_b + reserve_b,
+                                    .load = hy4_tier_load, .release = hy4_tier_release, .load_ctx = m,
+                                    .load_batch = hy4_tier_load_batch};
                     m->cu_tier = cut_init(&vc, rt_counts_all());
                 }
                 /* warm start: the history's experts (and, with COLI_VK_TIER_FILL, more) read in
@@ -1783,20 +1845,26 @@ static void apply_attention(Model *m, Layer *ly, const float *cur, float *out, i
     if (m->cu_attn) {
         int fits = 1;
         for (int s = 0; s < S && fits; s++) fits = m->att_n[s] <= HY4_CU_ATTN_MAX;
-        if (fits) {
-            int o = 0;
-            m->cu_offs[0] = 0;
-            for (int s = 0; s < S; s++) {
-                const int *lst = m->att_list[s];
-                for (int i = 0; i < m->att_n[s]; i++) {
-                    const int t = lst ? lst[i] : m->att_t0[s] + i;
-                    m->cu_idx[o++] = ly->is_swa ? (t % ly->kv_cap) : t;
+        if (fits) {   /* 64 rows a call: the card's scratch holds a group's scores, not a chunk's */
+            done = 1;
+            for (int g0 = 0; g0 < S && done; g0 += HY4_CU_ATTN_ROWS) {
+                const int gn = S - g0 < HY4_CU_ATTN_ROWS ? S - g0 : HY4_CU_ATTN_ROWS;
+                int o = 0;
+                m->cu_offs[0] = 0;
+                for (int s = 0; s < gn; s++) {
+                    const int *lst = m->att_list[g0 + s];
+                    for (int i = 0; i < m->att_n[g0 + s]; i++) {
+                        const int t = lst ? lst[i] : m->att_t0[g0 + s] + i;
+                        m->cu_idx[o++] = ly->is_swa ? (t % ly->kv_cap) : t;
+                    }
+                    m->cu_offs[s + 1] = o;
                 }
-                m->cu_offs[s + 1] = o;
+                done = coli_cuda_hy4_attention(m->cu_dev, m->attn_out + (size_t)g0 * (size_t)attn_w,
+                                               m->q_all + (size_t)g0 * (size_t)nh * (size_t)qk_dim, gn,
+                                               m->kv_a + (size_t)g0 * (size_t)kv_stride, m->att_slot + g0, gn,
+                                               m->cu_idx, m->cu_offs, ly->cu_attn_w, ly->cu_attn_kv, ly->cu_attn_sinks,
+                                               nh, qk_nope, qk_rope, v_dim, kv_lora, kq_scale);
             }
-            done = coli_cuda_hy4_attention(m->cu_dev, m->attn_out, m->q_all, S, m->kv_a, m->att_slot, S,
-                                           m->cu_idx, m->cu_offs, ly->cu_attn_w, ly->cu_attn_kv, ly->cu_attn_sinks,
-                                           nh, qk_nope, qk_rope, v_dim, kv_lora, kq_scale);
             if (!done) {
                 fprintf(stderr, "[hy4] CUDA attention failed at position %d: the CPU's from here on\n", pos0);
                 m->cu_attn = 0;
