@@ -5961,7 +5961,7 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     nullptr /* ink2_relattn_batch_pf */,
     nullptr /* ink2_graph_begin */, nullptr /* ink2_graph_end */, nullptr /* ink2_graph_launch */, nullptr /* ink2_graph_free */,
     nullptr /* ink2_loopgate3 */, nullptr /* ink2_sconv_fused_kvs */, nullptr /* ink2_mix_pair */, nullptr /* ink2_conv_qkrv_sink_s1 */, nullptr /* ink2_f32_gemv_pair */,
-    nullptr /* ink2_device_profile */,
+    cc_ink2_device_profile_,
 };
 extern "C" const ColiCudaInk2ChainOps *coli_cuda_ink2_chain_ops(uint32_t version) {
     return version == CC_INK2_CHAIN_VERSION ? &g_ink2_ops : nullptr;
