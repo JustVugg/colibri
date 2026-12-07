@@ -1,5 +1,15 @@
 # C30e — CPU + Metal execution surveillance research specification
 
+**Pre-installation specification consolidation (proposed for independent
+architectural review at `8a211db442962260ec4621aa48419c5932ec98bc`):**
+[C30e CCTV placement and installation contract](C30E_PREINSTALLATION_OBSERVER_CONTRACT.md)
+is the source-bound camera matrix, corrected clock-domain contract, finite E1
+qualification proposal, and E2/E3/E4/E5 gate checklist. Its proposed capability
+exclusions and pinned execution policy require explicit approval; they do not
+silently amend D1–D4, shared safety, numerical/reference policy, or the
+speculation gate. **E1 remains unqualified; full-target authorization is
+spent; E2 has not begun.** This master remains the decision authority.
+
 **Current E1 handoff (2026-12-04):** The
 [same-link synthetic dispatch control](#e1-same-link-synthetic-profile-control)
 follows the independently accepted focused V2 corrections. Real bounded Qwen
@@ -289,18 +299,24 @@ or counter set is available at runtime.
 
 | tier | request only when available | required behavior if unavailable |
 |---|---|---|
-| command lifecycle | encode/commit host monotonic times; scheduled/completed handler; command-buffer GPU start/end after completion | emit lifecycle with `gpu_time_valid=false`; no `waitUntilCompleted` added solely for tracing |
-| timestamp correlation | `MTLDevice sampleTimestamps:gpuTimestamp:` before/after scoped capture and calibration uncertainty | keep host/GPU timelines distinct; report no cross-clock overlap claim |
+| command lifecycle | encode/commit host monotonic times; scheduled/completed handler; command-buffer GPU start/end after completion in host-time seconds relative to system Mach time | validate host origin conversion and uncertainty before comparing to application events; emit lifecycle with `gpu_time_valid=false` if invalid; no `waitUntilCompleted` added solely for tracing |
+| raw GPU-counter timestamp correlation | `MTLDevice sampleTimestamps:gpuTimestamp:` before/after scoped capture and calibration uncertainty, **only for raw device-clock samples** | keep uncalibrated device counter times distinct; report no cross-clock overlap claim |
 | counter samples | enumerate `counterSets`; check sampling point; create/resolve `MTLCounterSampleBuffer`; accept only validated timestamp/statistic/stage-utilization fields | record set/counter/point/error as unsupported/unavailable, not zero |
 | Instruments | Metal System Trace plus CPU Thread State/System Trace; signposts through `os_signpost`; use installed `xctrace` templates only after inventory | retain application trace; no profiler-only required field |
 
-Apple specifies that `GPUStartTime`/`GPUEndTime` remain zero until completion and
-are read in a completion handler or after waiting; use completion handlers, not
-a forced wait ([GPU start time](https://developer.apple.com/documentation/metal/mtlcommandbuffer/gpustarttime)).
+Apple specifies that `GPUStartTime`/`GPUEndTime` are host-time seconds relative
+to system Mach time, remain zero until completion, and are read in a completion
+handler or after the existing wait; never add a forced wait solely for tracing
+([GPU start time](https://developer.apple.com/documentation/metal/mtlcommandbuffer/gpustarttime)).
 `counterSets` is device-specific ([counter sets](https://developer.apple.com/documentation/metal/mtldevice/countersets)); counter sampling must enumerate support and
 sampling points first ([sampling GPU data](https://developer.apple.com/documentation/metal/sampling-gpu-data-into-counter-sample-buffers?language=objc)). Paired
-CPU/GPU timestamps require calibration and should be sampled sparingly because
-they can affect runtime ([clock correlation](https://developer.apple.com/documentation/metal/converting-gpu-timestamps-into-cpu-time?changes=_1_1)).
+**Raw GPU-counter**/CPU timestamps require paired calibration and should be
+sampled sparingly because they can affect runtime
+([clock correlation](https://developer.apple.com/documentation/metal/converting-gpu-timestamps-into-cpu-time?changes=_1_1)).
+Command-buffer host-time values do **not** require raw device-clock
+calibration; converting them to the chosen application host clock still
+requires verified origin, units, precision and an error bound. See the
+[consolidated clock rule](C30E_PREINSTALLATION_OBSERVER_CONTRACT.md#3-clock-domain-correction-and-numerical-validity).
 
 Do not promise hardware occupancy, bandwidth, page fault or thermal values from
 Metal counters. Counter samples can be invalid; record validity, OS/device/counter
@@ -363,10 +379,13 @@ host task ready → CPU assign/encode → commit ────────► com
                               └─ host work may overlap ──────────────────────────┘
 ```
 
-Use one monotonic host clock for application events. A GPU interval is only
-placed on that line after paired-clock calibration, with recorded samples,
-conversion formula and an error bound. Encode/commit/scheduled/device-start/
-device-end/completed/host-consumed are separate ranges; do not call their union
+Use one monotonic host clock for application events. A command-buffer
+`GPUStartTime`/`GPUEndTime` interval is Mach-relative **host time**: place it
+on the application line only after verifying host-clock origin conversion
+and its error bound, not after calibrating raw GPU-device ticks. Raw
+GPU-counter intervals need separate paired CPU/GPU calibration.
+Encode/commit/scheduled/device-start/device-end/completed/host-consumed are
+separate ranges; do not call their union
 "kernel time." Multiple encoders/dispatches nest under a command buffer; each
 task links to its producer/consumer edge. Clock drift, absent timestamps,
 dropped events and external pools contribute explicitly to `unknown_time`.

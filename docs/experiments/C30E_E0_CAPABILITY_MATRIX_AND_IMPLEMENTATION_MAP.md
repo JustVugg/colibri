@@ -516,6 +516,17 @@ and rejects any string field not in it.
 
 ### 6.2 Clocks and correlation
 
+**Post-E0 architectural correction (proposal, not an E0 runtime result):**
+The [consolidated clock contract](C30E_PREINSTALLATION_OBSERVER_CONTRACT.md#3-clock-domain-correction-and-numerical-validity)
+distinguishes command-buffer `GPUStartTime`/`GPUEndTime` (host-time seconds
+relative to system Mach time, valid after completion) from raw device-clock
+counter samples (paired CPU/GPU calibration required). The E0 bullets below
+and validator V6–V7 describe the historical design and are **not** an
+instruction to require raw device-clock calibration for command-buffer host
+timestamps. Before aligning command timestamps with application
+`CLOCK_MONOTONIC` events, validate the host origins, conversion and uncertainty;
+if invalid, retain distinct lanes and prohibit cross-domain comparison.
+
 ```
 host monotonic (CLOCK_MONOTONIC, ns)  ─── application, CPU, OMP
 GPU host clock (CFTimeInterval → ns)  ─── GPUStartTime/GPUEndTime after completion
@@ -734,6 +745,11 @@ unsupported `S>1`, backend init failure, explicit CPU fallback, ring
 overflow, missing clock pair, invalid counter, parent/child no-double-count.
 A trace that cannot make a critical-path claim must still validate as
 *descriptive*, with `complete_for_critical_path=false`.
+**V6/V7 correction:** split host-time command-buffer timestamp validity
+(completed, finite, ordered) from origin-conversion validity for comparison
+with application timestamps; require paired calibration only for raw
+GPU-device counters. Enforce optional lifecycle ordering with stated clock
+uncertainty, never by comparing unconverted domains.
 
 ---
 
