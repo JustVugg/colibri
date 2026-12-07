@@ -251,6 +251,12 @@ __global__ static void ccg_ink2_dconv_k(float *x, const float *dyn, const float 
     for (int k = 0; k < 8; k++) if (k < nh) ring[p.ring_off + c * nh + k] = hist[k];
 }
 
+/* Inkling-2's own ops: after Inkling's kernels, which some of them launch, and before the launchers below, which
+ * call cc_relattn_impl and cc_ink2_mix_2304_go; each file after the ones it uses */
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#include "cuda_ink2c_common.cuh"    /* the backend's entry points, switches, helpers, the decode graph */
+#endif
+
 static int cc_sconv(CcBuf *x, CcBuf *w, CcBuf *ring, const CcSconv *p) {
     CcCtx *c = live();
     if (!c || !p || !x || (p->mode == 0 && (p->CK < 1 || p->CK > 9 || !w || !ring))) return 0;

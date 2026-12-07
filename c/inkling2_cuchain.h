@@ -37,6 +37,9 @@
  *     declines a step.
  *   - prompt chunks of COLI_CUDA_CHAIN_ROWS rows (1024), as OLMoE's CUDA chain. */
 
+#include "cuda_ink2_chain.h"
+#include "inkling2_cuda_profile.h"   /* the cards and checkpoints the single-conversation forward is on for */
+
 #define INK2CC_HOST 0   /* the host's convolution states are newer than the device's */
 #define INK2CC_ENT 32   /* the words of a cut_dev_table entry: backend_vulkan.h's COLI_VK_XB_ENTRY, which cu_xb.cu fills */
 #ifdef COLI_VK_XB_ENTRY
@@ -136,11 +139,35 @@ static int ink2cc_geometry_ok(const Model *m, int say) {
     return 1;
 }
 
-/* The device bytes the chain will take beside the dense matrices (placed already by the
- * per-matrix path): the f32 router, sink and dynamic-tap projections, the parameters, the
- * convolution states, the K/V mirrors at the served context (ink_ctx_max), the loop's gates and
- * state, the routed experts' table and buffers and the scratch of a prompt chunk of 256 rows. The
- * tier's budget leaves them (ink_vk_dense_bytes). */
+/* This run's profile: the card, when one conversation owns the chain and the card and the opened checkpoint
+ * are a pair of inkling2_cuda_profile.h; Q36_GPU_NONE otherwise, and the public chain runs every step.
+ * Decided once, by the first of the tier's plan (ink2cc_plan_bytes) and the chain's start: both come after
+ * the backend has the device and before the chain has a context, and the plan counts the buffers of the
+ * forward that will run. */
+static int g_ink2_profile = -1;
+static int ink2cc_profile(const Model *m) {
+    if (g_ink2_profile >= 0) return g_ink2_profile;
+    g_ink2_profile = Q36_GPU_NONE;
+    if (!cc_ink2_single_ready(g_ink_mux_slots)) return g_ink2_profile;
+    const Cfg *c = &m->c;
+    const Ink2Shape shape = {c->n_layers, c->hidden, c->moe_inter, c->n_experts, c->topk, c->unpad_vocab};
+    const int card = cc_ink2_device_profile(g_ink_cuda_dev);
+    /* the GGUF's own blocks: a dense-int4g64 folder beside it holds other weights for the dense matrices */
+    const int k = card && m->gx && !m->has_q ? ink2_cuda_checkpoint(card, &m->S, getenv("SNAP"), &shape)
+                                             : INK2_CHECKPOINT_NONE;
+    if (k) g_ink2_profile = card;
+    if (k) fprintf(stderr, "[CUDA] inkling2: the profile of this card for %s: one conversation's forward\n",
+                   ink2_checkpoints[k].file.name);
+    else fprintf(stderr, "[CUDA] inkling2: no profile for this card and checkpoint: the public chain\n");
+    return g_ink2_profile;
+}
+/* Keep one owner for a conversation's KV and convolution rings, including CPU fallbacks.
+ * The row count is not an owner: even a one-row step may belong to a multiplexed serve. */
+static int ink2cc_single_path(void) { return 0; }
+static int ink2cc_graph_wanted(void) {
+    const char *e = getenv("INK2_CC_GRAPH");
+    return !(e && *e == '0');
+}
 /* COLI_CUDA_KV16 (on): the K/V mirrors in float16 (relattn_kv16), where the module takes them; the host's cache stays
  * float32: the device's attention reads each earlier position rounded to the nearest half */
 static int ink2cc_kvh_want(void) {
@@ -162,6 +189,7 @@ static size_t ink2cc_dm_rows_plan(void) {
 }
 static size_t ink2cc_plan_bytes(const Model *m) {
     const Cfg *c = &m->c;
+    (void)ink2cc_profile(m);   /* the buffers below are the single-conversation forward's or the public chain's */
     size_t D = (size_t)c->hidden, E = (size_t)c->n_experts, CK = (size_t)c->conv_k, K = (size_t)c->topk, b = 0, row = 0;
     int t = ink_ctx_max() + 8;
     if (coli_kv_plan()) g_ink_kv_plan_t = t;   /* the mirrors' room at the whole context: the host's cache at it too (coli_kv_plan.h) */
@@ -1663,6 +1691,7 @@ static void ink2cc_start(Model *m) {
         fprintf(stderr, "[CUDA] inkling2: the chain's context did not come up; the dense matrices a call at a time\n");
         return;
     }
+    (void)ink2cc_profile(m);   /* a tier that stayed off made no plan */
     g_cu_chain = e && *e == '2' ? 2 : 1;
     atexit(cc_shutdown);
     fprintf(stderr, "[CUDA] inkling2: dense chain on%s (COLI_CUDA_CHAIN%s)\n", g_cu_chain == 2 ? " for prompts" : "",
