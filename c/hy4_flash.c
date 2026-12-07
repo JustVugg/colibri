@@ -140,6 +140,7 @@ typedef struct {
     float rms_norm_eps;
     int hc_mult;
     float hc_eps, hc_magnitude;
+    int64_t engram_pad_token;   /* the raw id that owns no n-gram (config engram_pad_id), -1 for none */
     int n_routed, n_activated, n_shared;
     int routed_latent;
     int norm_topk_prob;
@@ -199,6 +200,7 @@ static void cfg_load(Cfg *c, const char *snap) {
     c->hc_mult         = (int)jnum(t, "hc_mult", 4);
     c->hc_eps          = (float)jnum(t, "hc_eps", 1e-6);
     c->hc_magnitude    = (float)jnum(t, "hc_magnitude", 2.0);
+    c->engram_pad_token = (int64_t)jnum(t, "engram_pad_id", -1);
     c->n_routed        = (int)jnum(t, "n_routed_experts", 0);
     c->n_activated     = (int)jnum(t, "num_experts_per_tok", 0);
     c->n_shared        = (int)jnum(t, "n_shared_experts", 1);
@@ -604,6 +606,15 @@ static void engram_load(Engram *eg, shards *S, const char *snap) {
     eg->head_dim  = (int)jnum(root, "head_dim", 96);
     eg->n_cols    = (eg->max_ngram - 1) * eg->n_heads;
     eg->pad_id    = (int64_t)jnum(root, "pad_id", 0);
+    /* SEC: hy4_engram.json is written from the GGUF's metadata, so every size below
+     * bounds a fixed array or a modulo: checked before anything is read into them. */
+    if (eg->max_ngram < 2 || eg->max_ngram > HY4_MAX_NGRAM || eg->n_heads < 1 ||
+        eg->n_cols > HY4_MAX_EHEADS || eg->head_dim < 1 || eg->pad_id < 0) {
+        fprintf(stderr, "[hy4] hy4_engram.json: max_ngram_size %d, n_heads %d, head_dim %d, pad_id %lld "
+                        "are outside what this engine holds\n", eg->max_ngram, eg->n_heads, eg->head_dim,
+                (long long)eg->pad_id);
+        exit(1);
+    }
 
     jval *lids = json_get(root, "layer_ids");
     if (!lids || lids->t != J_ARR || lids->len < 1 || lids->len > HY4_MAX_ENGRAM) {
@@ -622,17 +633,36 @@ static void engram_load(Engram *eg, shards *S, const char *snap) {
     jval *pm = json_get(root, "primes");
     jval *of = json_get(root, "offsets");
     jval *mu = json_get(root, "multipliers");
+    if (!pm || !of || !mu || pm->t != J_ARR || of->t != J_ARR || mu->t != J_ARR ||
+        pm->len < eg->n_modules || of->len < eg->n_modules || mu->len < eg->n_modules) {
+        fprintf(stderr, "[hy4] hy4_engram.json: primes, offsets and multipliers must list all %d modules\n",
+                eg->n_modules);
+        exit(1);
+    }
+    for (int i = 0; i < eg->token_map_len; i++)
+        if (eg->token_map[i] < 0) { fprintf(stderr, "[hy4] hy4_engram.json: token_map[%d] is negative\n", i); exit(1); }
     for (int e = 0; e < eg->n_modules; e++) {
         int col = 0;
-        jval *pe = pm->kids[e];
-        for (int o = 0; o < pe->len; o++) {
+        jval *pe = pm->kids[e], *oe = of->kids[e], *me = mu->kids[e];
+        int ok = pe->t == J_ARR && pe->len == eg->max_ngram - 1 && oe->t == J_ARR && oe->len == eg->n_cols &&
+                 me->t == J_ARR && me->len == eg->max_ngram;
+        for (int o = 0; ok && o < pe->len; o++) {
             jval *pg = pe->kids[o];
-            for (int h = 0; h < pg->len; h++)
-                eg->primes[e][col++] = (uint32_t)pg->kids[h]->num;
+            ok = pg->t == J_ARR && pg->len == eg->n_heads;
+            for (int h = 0; ok && h < pg->len; h++) {
+                ok = pg->kids[h]->num >= 2 && pg->kids[h]->num <= 4294967295.0;
+                if (ok) eg->primes[e][col++] = (uint32_t)pg->kids[h]->num;
+            }
         }
-        jval *oe = of->kids[e];
-        for (int c = 0; c < oe->len; c++) eg->offsets[e][c] = (uint32_t)oe->kids[c]->num;
-        jval *me = mu->kids[e];
+        for (int c = 0; ok && c < oe->len; c++) {
+            ok = oe->kids[c]->num >= 0 && oe->kids[c]->num <= 4294967295.0;
+            if (ok) eg->offsets[e][c] = (uint32_t)oe->kids[c]->num;
+        }
+        if (!ok) {
+            fprintf(stderr, "[hy4] hy4_engram.json: module %d's primes, offsets or multipliers do not match "
+                            "%d orders of %d heads\n", e, eg->max_ngram - 1, eg->n_heads);
+            exit(1);
+        }
         for (int k = 0; k < me->len; k++) {
             if (me->kids[k]->t == J_STR)
                 eg->mult[e][k] = strtoull(me->kids[k]->str, NULL, 10);
@@ -1262,38 +1292,56 @@ static void apply_hc_head(Model *m, float *cur_out) {
     }
 }
 
+/* The table rows one Engram module reads for the token at `pos`, as Tencent's reference
+ * builds them (HYV4FlashEngramLayer.hash_ngrams over build_ngram_tokens). The window is
+ * the token and the max_ngram-1 tokens before it, each through the normalizing token map:
+ * a position before the first, or an id the map does not cover, reads as the pad token's
+ * normalized id. Order k (2..max_ngram) XORs the first k normalized ids, each times its odd
+ * multiplier, and every head of that order takes the result modulo its prime, offset to its
+ * slice of the one table. The multipliers are drawn so that no product leaves int64, so the
+ * mix stays non-negative and the modulo needs no sign fix. `rows` gets n_cols ids. */
+static void hy4_engram_rows(const Engram *eg, int module, const int *history, int pos, int64_t *rows) {
+    uint64_t norm[HY4_MAX_NGRAM];
+    for (int back = 0; back < eg->max_ngram; back++) {
+        const int at = pos - back;
+        const int id = at >= 0 ? history[at] : -1;
+        norm[back] = (uint64_t)(id >= 0 && id < eg->token_map_len ? eg->token_map[id] : eg->pad_id);
+    }
+    uint64_t mix = norm[0] * eg->mult[module][0];
+    int col = 0;
+    for (int order = 2; order <= eg->max_ngram; order++) {
+        mix ^= norm[order - 1] * eg->mult[module][order - 1];
+        for (int head = 0; head < eg->n_heads; head++, col++)
+            rows[col] = (int64_t)(mix % eg->primes[module][col]) + (int64_t)eg->offsets[module][col];
+    }
+}
+
 static void apply_engram(Model *m, Layer *ly, int pos) {
     Engram *eg = &m->engram;
     const Cfg *c = &m->c;
     const int e = ly->engram_idx;
-    const int n_gram = eg->max_ngram, n_head = eg->n_heads, hdim = eg->head_dim;
+    const int hdim = eg->head_dim;
     const int hc = c->hc_mult, D = c->dim;
 
-    /* Hash token window [pos, pos-1, ..., pos-(n_gram-1)] */
-    int tok0 = m->tok_history[pos];
-    int dead = (tok0 < 0 || tok0 >= eg->token_map_len);
-    uint64_t toks[HY4_MAX_NGRAM];
-    toks[0] = (uint64_t)(dead ? eg->pad_id : eg->token_map[tok0]);
-    for (int s = 1; s < n_gram; s++) {
-        if (pos - s < 0) {
-            toks[s] = (uint64_t)eg->pad_id;
-        } else {
-            int tp = m->tok_history[pos - s];
-            toks[s] = (uint64_t)((tp < 0 || tp >= eg->token_map_len) ? eg->pad_id : eg->token_map[tp]);
-        }
-    }
-    if (dead) return; /* matches hy-v4-flash.cpp: dead token contributes 0 */
+    /* The reference masks the Engram output where the token is the pad token (and a
+     * picture's position, which this engine does not feed): nothing is added there. */
+    if (c->engram_pad_token >= 0 && m->tok_history[pos] == c->engram_pad_token) return;
 
-    uint64_t rolling = toks[0] * eg->mult[e][0];
-    for (int o = 1; o < n_gram; o++) {
-        rolling ^= toks[o] * eg->mult[e][o];
-        for (int h = 0; h < n_head; h++) {
-            int col = (o - 1) * n_head + h;
-            int64_t rid = (int64_t)(rolling % eg->primes[e][col] + eg->offsets[e][col]);
-            float *dst = m->eng_r + (size_t)col * (size_t)hdim;
-            engram_read_row(eg, rid, dst);
-            rms_norm(dst, dst, ly->eng_lookup_norm + (size_t)col * (size_t)hdim, hdim, HY4_ENGRAM_EPS);
+    int64_t rows[HY4_MAX_EHEADS];
+    hy4_engram_rows(eg, e, m->tok_history, pos, rows);
+    const int64_t table_rows = eg->table->nbytes / eg->row_bytes;
+    for (int col = 0; col < eg->n_cols; col++) {
+        /* SEC: primes and offsets come from hy4_engram.json; a row past the table would
+         * read whatever the file holds there. */
+        if (rows[col] < 0 || rows[col] >= table_rows) {
+            fprintf(stderr, "[hy4] engram row %lld is outside the table (%lld rows): "
+                            "hy4_engram.json does not describe this checkpoint\n",
+                    (long long)rows[col], (long long)table_rows);
+            exit(1);
         }
+        float *dst = m->eng_r + (size_t)col * (size_t)hdim;
+        engram_read_row(eg, rows[col], dst);
+        rms_norm(dst, dst, ly->eng_lookup_norm + (size_t)col * (size_t)hdim, hdim, HY4_ENGRAM_EPS);
     }
 
     /* Fused key/value projection + bias */
