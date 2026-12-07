@@ -1320,6 +1320,22 @@ PY
 # SiTU-GLU in the latent space), against Moonshot's vendor oracle and the CPU run.
 # K3_IDOT=0 everywhere: the CPU's default int8-activation expert kernel is an
 # approximation the device does not make (the oracle's engine_env sets it too).
+# Hy4-Flash: Tencent's oracle on the tiny model (every format: f32, colibri's int4 g64, a standard GGUF, AngelSlim's)
+# on the CPU, then with the routed experts on the tier and the trunk on the device (the chain off), then every
+# layer on the dense chain (hy4_chain.h, chain_hy4.comp): each format's argmax, a cosine of 0.99999, the prompt
+# in chunks of 1, 3 and 64, the serve protocol; the chain must have run.
+family_hy4() {
+  make hy4_flash VK=1
+  $PY tools/make_hy4_flash_tiny.py --output ./hy4_tiny
+  $PY tests/hy4_flash_oracle_harness.py --binary ./hy4_flash --fixture ./hy4_tiny
+  COLI_VULKAN=1 COLI_VK_CHAIN=0 COLI_VK_TIER_SYNC=1 USAGE_SAVE=0 \
+    $PY tests/hy4_flash_oracle_harness.py --binary ./hy4_flash --fixture ./hy4_tiny
+  COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_SYNC=1 USAGE_SAVE=0 HY4_EXPECT_LOG="[VK] hy4 chain: on" \
+    $PY tests/hy4_flash_oracle_harness.py --binary ./hy4_flash --fixture ./hy4_tiny
+  COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER=0 USAGE_SAVE=0 HY4_EXPECT_LOG="[VK] hy4 chain: on" \
+    $PY tests/hy4_flash_oracle_harness.py --binary ./hy4_flash --fixture ./hy4_tiny
+}
+
 family_kimi() {
   make kimi_k3 VK=1
   $PY tools/make_kimi_k3_tiny.py --output ./kimi_k3_tiny --force
@@ -5209,6 +5225,7 @@ case "${1:-}" in
   deepseek)       family_deepseek ;;
   deepseek-sanitize) family_deepseek_sanitize ;;
   kimi)           family_kimi ;;
+  hy4)            family_hy4 ;;
   kimi-mimo-sanitize) family_kimi_mimo_sanitize ;;
   mimo-chain)     family_mimo_chain ;;
   mimo-chain-sanitize) family_mimo_chain_sanitize ;;
@@ -5269,5 +5286,5 @@ case "${1:-}" in
   partial-*)      g=${1#partial-}; fn=ptl_family_${g//-/_}
                   declare -F "$fn" >/dev/null || { echo "no partial-chain group ${g}" >&2; exit 2; }
                   "$fn" ;;
-  *) echo "usage: $0 mux|mux-sanitize|mux-deepseek|mux-deepseek-sanitize|decide|decide-sanitize|staged|<family>-staged|shader|qwen|qwen-sanitize|inkling-olmoe|inkling-olmoe-sanitize|inkling2|mimo-qwenimage|deepseek|deepseek-sanitize|kimi|kimi-mimo-sanitize|glm|glm-sanitize|qwen-chain|qwen-chain-sanitize|qwen-spec|qwen-spec-sanitize|mimo-chain|mimo-chain-sanitize|inkling-olmoe-chain|inkling-olmoe-chain-sanitize|glm-chain|glm-chain-sanitize|kimi-chain|kimi-chain-sanitize|deepseek-chain|deepseek-chain-sanitize|dense-only-<group>[-sanitize]|partial-<group>[-sanitize]|prefill-qwen|prefill-qwen-sanitize|prefill-inkling-olmoe|prefill-mimo-kimi|prefill-glm|prefill-deepseek|kv-split|kv-split-sanitize|kv-split-cold|kv-split-cold-sanitize|layers-dev2[-mla|-deepseek][-sanitize]|layers-dev2-<engine>|kv-split-deepseek|kv-split-deepseek-sanitize|dev2|dev2-deepseek-kimi-mimo|dev2-sanitize" >&2; exit 2 ;;
+  *) echo "usage: $0 mux|mux-sanitize|mux-deepseek|mux-deepseek-sanitize|decide|decide-sanitize|staged|<family>-staged|shader|qwen|qwen-sanitize|inkling-olmoe|inkling-olmoe-sanitize|inkling2|mimo-qwenimage|deepseek|deepseek-sanitize|kimi|hy4|kimi-mimo-sanitize|glm|glm-sanitize|qwen-chain|qwen-chain-sanitize|qwen-spec|qwen-spec-sanitize|mimo-chain|mimo-chain-sanitize|inkling-olmoe-chain|inkling-olmoe-chain-sanitize|glm-chain|glm-chain-sanitize|kimi-chain|kimi-chain-sanitize|deepseek-chain|deepseek-chain-sanitize|dense-only-<group>[-sanitize]|partial-<group>[-sanitize]|prefill-qwen|prefill-qwen-sanitize|prefill-inkling-olmoe|prefill-mimo-kimi|prefill-glm|prefill-deepseek|kv-split|kv-split-sanitize|kv-split-cold|kv-split-cold-sanitize|layers-dev2[-mla|-deepseek][-sanitize]|layers-dev2-<engine>|kv-split-deepseek|kv-split-deepseek-sanitize|dev2|dev2-deepseek-kimi-mimo|dev2-sanitize" >&2; exit 2 ;;
 esac

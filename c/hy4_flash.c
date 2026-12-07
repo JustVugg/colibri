@@ -62,7 +62,16 @@
 #include "route_trace.h"   /* the routing history (.coli_usage): the expert tier's warm start */
 #ifdef COLI_CUDA
 #include "backend_cuda.h"
-#include "cu_tier.h"   /* the routed experts on the CUDA device: the shared tier (vk_tier.c over CUDA) */
+#endif
+#ifdef COLI_VULKAN
+#include "backend_vulkan.h"
+#include "vk_chain.h"
+static int g_hy4_vk;    /* COLI_VULKAN=1 and the device opened: the trunk's matrices there (coli_vk_dense) */
+static int g_hy4_vkc;   /* the dense chain (hy4_chain.h, COLI_VK_CHAIN): 1 every step, 2 prompts only */
+#endif
+#if defined(COLI_CUDA) || defined(COLI_VULKAN)
+#include "xtier.h"     /* the routed experts on the device: the shared tier, Vulkan's (vk_tier.h) or CUDA's (cu_tier.h) */
+#define HY4_XT 1
 #endif
 
 #define HY4_MAX_LAYERS 128
@@ -292,6 +301,10 @@ typedef struct {
 #ifdef COLI_CUDA
     ColiCudaTensor *cu;
 #endif
+#ifdef COLI_VULKAN
+    ColiVkTensor *vk;   /* its copy on the Vulkan device, made at its first product there */
+    int vk_try;         /* a trunk matrix: its products on the Vulkan device (coli_vk_dense) */
+#endif
 } Mat;
 
 #ifdef COLI_CUDA
@@ -329,6 +342,9 @@ static void mat_free(Mat *m) {
     if (!m) return;
 #ifdef COLI_CUDA
     if (m->cu) { coli_cuda_tensor_free(m->cu); m->cu = NULL; }
+#endif
+#ifdef COLI_VULKAN
+    if (m->vk) { coli_vk_tensor_free(m->vk); m->vk = NULL; }
 #endif
     free(m->f32);
     free(m->bf);
@@ -429,8 +445,37 @@ static float *load_vec_f32(shards *S, const char *name, int64_t expected, int re
     return out;
 }
 
+#ifdef COLI_VULKAN
+/* w's form for the Vulkan device (coli_vk_matmul's fmt: 10 f32, 11 bf16, 2 and 4 colibri's int4, 100 + a GGUF
+ * block type it decodes); 0 when it has none */
+static int mat_vk_params(const Mat *m, int *fmt_out, const void **w_out, const float **s_out, int *gs_out) {
+    *s_out = NULL; *gs_out = 0;
+    switch (m->kind) {
+    case MAT_F32:  *fmt_out = 10; *w_out = m->f32; return 1;
+    case MAT_BF16: *fmt_out = 11; *w_out = m->bf; return !(m->cols & 1);
+    case MAT_I4G:  *fmt_out = m->gs > 0 ? 4 : 2; *w_out = m->q4; *s_out = m->qs; *gs_out = m->gs; return 1;
+    case MAT_GGML: {
+        const int fmt = 100 + coli_ggml_view_type(&m->gg), blk = coli_vk_block_elems(fmt);
+        *fmt_out = fmt; *w_out = m->gg.data;
+        return blk > 0 && m->cols % blk == 0;
+    }
+    default: return 0;
+    }
+}
+#endif
+
 /* y[S, rows] = x[S, cols] @ W^T */
 static void mat_mul(float *y, const Mat *w, const float *x, int S) {
+#ifdef COLI_VULKAN
+    if (w->vk_try && g_hy4_vk) {   /* a trunk matrix: the device's, uploaded at its first product */
+        int fmt = 0, gs = 0;
+        const void *wp = NULL;
+        const float *sp = NULL;
+        Mat *mw = (Mat *)w;
+        if (mat_vk_params(w, &fmt, &wp, &sp, &gs) && coli_vk_matmul(&mw->vk, y, x, wp, sp, fmt, S, w->cols, w->rows, gs)) return;
+        if (!mw->vk) mw->vk_try = 0;   /* the device refused it: the CPU's from now on */
+    }
+#endif
 #ifdef COLI_CUDA
     if (w->cu) {
         int fmt = 0, gs = 0;
@@ -649,7 +694,7 @@ static void ecache_prefetch(ExpCache *ec, shards *S, int layer, const int *exper
     }
 }
 
-#ifdef COLI_CUDA
+#ifdef HY4_XT
 /* The tier's form of layer l's routed experts as the RAM cache holds them (mat_load): a GGUF
  * block type as the file has it, colibri's int4 (v+8 pairs, f32 per row or group), else f32.
  * 0 when the tier has no such form. */
@@ -920,14 +965,14 @@ typedef struct {
     Layer layers[HY4_MAX_LAYERS];
     Engram engram;
     ExpCache ecache;
+    int xt_on;          /* the routed experts on a device tier (xtier.h: Vulkan's or CUDA's) */
+    int xt_warm;        /* experts the tier's warm start put on the device */
 #ifdef COLI_CUDA
     int cu_on;
     int cu_dev;
     size_t cu_trunk_count;
     size_t cu_trunk_bytes;
-    int cu_tier;        /* the routed experts on the CUDA tier (cu_tier.h) */
     int cu_attn;        /* the decode attention on the card; 0 for good once a row has missed it */
-    int cu_warm;        /* experts the tier's warm start put on the card */
     int *cu_idx;        /* the KV rows a row attends, as cache slots */
 #endif
     /* a chunk's rows: their KV slot, the rows each attends (a range from att_t0, or the indexer's
@@ -1061,7 +1106,7 @@ static void hy4_warm_ram(Model *m, int on_card) {
     free(slot); free(items); hy4_usage_free(&u);
 }
 
-#ifdef COLI_CUDA
+#ifdef HY4_XT
 /* The tier's streaming (vk_tier.h, "streaming"): the cold experts of a big prompt step read
  * through the RAM cache as the CPU path reads them (a step's misses together), each held until
  * the tier has put it on the card, so the tier computes them there instead of the CPU. */
@@ -1088,6 +1133,33 @@ static void hy4_tier_release(void *ctx, void *h) {
     (void)ctx;
     ExpSlot *sl = (ExpSlot *)h;
     if (sl && sl->pin > 0) sl->pin--;
+}
+#endif
+
+#ifdef HY4_XT
+static uint16_t hy4_f32_bf16(float f) {   /* round to nearest even; a bf16 source comes back exact */
+    uint32_t u; memcpy(&u, &f, sizeof u);
+    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)(u >> 16);
+    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+/* A layer's absorbed attention matrix as a device takes it: wk_b ([n_head][kv_lora] rows of qk_nope) turned to
+ * [n_head][qk_nope] rows of kv_lora, wv_b's [n_head][v_dim] rows of kv_lora after them, both in bf16 (the GGUF's
+ * own bits when it holds them so); row: max(kv_lora, qk_nope) floats of scratch. 0 when the shapes are not those. */
+static int hy4_attn_bf16(const Cfg *c, const Layer *ly, uint16_t *w, float *row) {
+    const int K = c->kv_lora, Q = c->qk_nope, V = c->v_dim, H = ly->n_head;
+    if (ly->wk_b.rows != H * K || ly->wk_b.cols != Q || ly->wv_b.rows != H * V || ly->wv_b.cols != K) return 0;
+    for (int h = 0; h < H; h++) {
+        uint16_t *wh = w + (size_t)h * (size_t)(Q + V) * (size_t)K;
+        for (int k = 0; k < K; k++) {
+            mat_get_row(row, &ly->wk_b, h * K + k);
+            for (int d = 0; d < Q; d++) wh[(size_t)d * K + k] = hy4_f32_bf16(row[d]);
+        }
+        for (int v = 0; v < V; v++) {
+            mat_get_row(row, &ly->wv_b, h * V + v);
+            for (int k = 0; k < K; k++) wh[(size_t)(Q + v) * K + k] = hy4_f32_bf16(row[k]);
+        }
+    }
+    return 1;
 }
 #endif
 
@@ -1123,11 +1195,6 @@ static void hy4_cu_attn_free(Model *m) {
     m->cu_attn = 0;
 }
 
-static uint16_t hy4_f32_bf16(float f) {   /* round to nearest even; a bf16 source comes back exact */
-    uint32_t u; memcpy(&u, &f, sizeof u);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)(u >> 16);
-    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
 
 /* Each layer's decode attention put on the card before the first row: wk_b ([n_head][kv_lora]
  * rows of qk_nope) turned to [n_head][qk_nope] rows of kv_lora, wv_b's [n_head][v_dim] rows of
@@ -1145,22 +1212,11 @@ static int hy4_cu_attn_init(Model *m) {
     for (int l = 0; ok && l < c->n_layers; l++) {
         Layer *ly = &m->layers[l];
         const int H = ly->n_head;
-        ok = ly->wk_b.rows == H * K && ly->wk_b.cols == Q && ly->wv_b.rows == H * V && ly->wv_b.cols == K &&
-             ly->attn_sinks && ly->kv_cache && ly->kv_cap > 0;
+        ok = ly->attn_sinks && ly->kv_cache && ly->kv_cap > 0;
         if (!ok) break;
         const size_t wn = (size_t)H * (size_t)(Q + V) * (size_t)K;
         if (wn > w_cap) { free(w); w = (uint16_t *)xmalloc(wn * sizeof(uint16_t), "attention bf16"); w_cap = wn; }
-        for (int h = 0; h < H; h++) {
-            uint16_t *wh = w + (size_t)h * (size_t)(Q + V) * (size_t)K;
-            for (int k = 0; k < K; k++) {
-                mat_get_row(row, &ly->wk_b, h * K + k);
-                for (int d = 0; d < Q; d++) wh[(size_t)d * K + k] = hy4_f32_bf16(row[d]);
-            }
-            for (int v = 0; v < V; v++) {
-                mat_get_row(row, &ly->wv_b, h * V + v);
-                for (int k = 0; k < K; k++) wh[(size_t)(Q + v) * K + k] = hy4_f32_bf16(row[k]);
-            }
-        }
+        if (!(ok = hy4_attn_bf16(c, ly, w, row))) break;
         const size_t kvb = (size_t)ly->kv_cap * (size_t)(K + R) * sizeof(float);
         ly->cu_attn_w = coli_cuda_pipe_alloc(m->cu_dev, wn * sizeof(uint16_t));
         ly->cu_attn_kv = (float *)coli_cuda_pipe_alloc(m->cu_dev, kvb);
@@ -1178,6 +1234,139 @@ static int hy4_cu_attn_init(Model *m) {
         hy4_cu_attn_free(m);
     }
     return ok;
+}
+#endif
+
+/* The trunk's matrices a device takes, lm_head first: every layer's attention, indexer, Engram projection and
+ * dense FFN or router, latent projections and shared expert. out holds HY4_MAX_LAYERS * 24 + 4. */
+static int hy4_trunk_mats(Model *m, Mat **trunk_mats) {
+    const Cfg *c = &m->c;
+    int n_tm = 0;
+    trunk_mats[n_tm++] = &m->lm_head;
+    trunk_mats[n_tm++] = &m->hc_head_fn;
+    for (int l = 0; l < c->n_layers; l++) {
+        Layer *ly = &m->layers[l];
+        trunk_mats[n_tm++] = &ly->wq_a;
+        trunk_mats[n_tm++] = &ly->wq_b;
+        trunk_mats[n_tm++] = &ly->wkv_a_mqa;
+        trunk_mats[n_tm++] = &ly->wo;
+        trunk_mats[n_tm++] = &ly->wgate;
+        trunk_mats[n_tm++] = &ly->hc_attn_fn;
+        trunk_mats[n_tm++] = &ly->hc_ffn_fn;
+        if (ly->has_indexer) {
+            trunk_mats[n_tm++] = &ly->idx_q;
+            trunk_mats[n_tm++] = &ly->idx_k;
+            trunk_mats[n_tm++] = &ly->idx_v;
+            trunk_mats[n_tm++] = &ly->idx_g;
+            trunk_mats[n_tm++] = &ly->idx_proj;
+        }
+        if (ly->engram_idx >= 0) trunk_mats[n_tm++] = &ly->eng_kv;
+        if (ly->is_dense) {
+            trunk_mats[n_tm++] = &ly->ffn_gate;
+            trunk_mats[n_tm++] = &ly->ffn_up;
+            trunk_mats[n_tm++] = &ly->ffn_down;
+        } else {
+            trunk_mats[n_tm++] = &ly->router;
+            if (c->routed_latent > 0) {
+                trunk_mats[n_tm++] = &ly->routed_down;
+                trunk_mats[n_tm++] = &ly->routed_up;
+            }
+            trunk_mats[n_tm++] = &ly->sh_gate;
+            trunk_mats[n_tm++] = &ly->sh_up;
+            trunk_mats[n_tm++] = &ly->sh_down;
+        }
+    }
+    return n_tm;
+}
+
+#ifdef HY4_XT
+/* The routed experts on the device's tier (xtier.h, Vulkan's or CUDA's as xt_use_cuda chose), told how much the
+ * trunk will take after it, so it sizes itself from what is left and never has the trunk run the device out of
+ * memory. It holds the experts in their file form, runs every resident expert of a layer step (all of a prompt
+ * chunk's rows) in one batch with the clamped SwiGLU, and takes the experts the CPU computes as they pass. Its
+ * host pool is off unless asked for (COLI_VK_TIER_HOST): the experts it leaves come from the engine's RAM cache.
+ * Then the warm start: the history's experts (and, with COLI_VK_TIER_FILL, more) read in parallel and put before
+ * the first prompt; COLI_VK_TIER_WARM=0 lets the tier fill as experts pass by. */
+static void hy4_xt_start(Model *m, size_t dense_bytes, size_t chain_bytes, size_t est_exp_bytes) {
+    const Cfg *c = &m->c;
+    VktFmt *lgu = NULL, *ldn = NULL;
+    int moe_l = -1, forms_ok = c->n_routed > 0;
+    if (forms_ok) {
+        lgu = (VktFmt *)xcalloc((size_t)c->n_layers, sizeof(VktFmt), "tier forms");
+        ldn = (VktFmt *)xcalloc((size_t)c->n_layers, sizeof(VktFmt), "tier forms");
+        for (int l = c->first_k_dense; l < c->n_layers && forms_ok; l++) {
+            forms_ok = hy4_tier_form(&m->S, l, "gate_proj", &lgu[l]) && hy4_tier_form(&m->S, l, "down_proj", &ldn[l]);
+            if (moe_l < 0) moe_l = l;
+        }
+        for (int l = 0; forms_ok && l < c->first_k_dense; l++) { lgu[l] = lgu[moe_l]; ldn[l] = ldn[moe_l]; }
+    }
+    if (forms_ok && moe_l >= 0 && XT(wanted)()) {
+        if (!getenv("COLI_VK_TIER_HOST")) setenv("COLI_VK_TIER_HOST", "0", 1);
+        const int k_cap = c->n_activated > 64 ? 64 : c->n_activated;
+        const int lat_w = c->routed_latent > 0 ? c->routed_latent : c->dim;
+        VktConfig vc = {.engine = "hy4_flash", .layers = c->n_layers, .experts = c->n_routed,
+                        .hidden = lat_w, .inter = c->moe_inter, .topk = k_cap,
+                        .gate_up = lgu[moe_l], .down = ldn[moe_l], .layer_gate_up = lgu, .layer_down = ldn,
+                        .act = VKT_ACT_SWIGLU, .act_limit = c->swiglu_limit,
+                        .max_rows = m->rows_cap * k_cap,
+                        .ram_reserve = (size_t)m->ecache.cap * est_exp_bytes,
+                        .dense_bytes = dense_bytes, .chain_bytes = chain_bytes,
+                        .load = hy4_tier_load, .release = hy4_tier_release, .load_ctx = m,
+                        .load_batch = hy4_tier_load_batch};
+        m->xt_on = XT(init)(&vc, rt_counts_all());
+    }
+    const char *warm = getenv("COLI_VK_TIER_WARM");
+    if (m->xt_on && !(warm && *warm == '0')) {
+        const int all = c->n_layers * c->n_routed;
+        int *pl = (int *)xmalloc((size_t)all * sizeof(int), "warm layers");
+        int *pe = (int *)xmalloc((size_t)all * sizeof(int), "warm experts");
+        const int n = XT(plan)(pl, pe, all);
+        const double t0 = now_s();
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int i = 0; i < n; i++) {
+            ExpSlot tmp;
+            memset(&tmp, 0, sizeof tmp);
+            char nm[256];
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.gate_proj.weight", pl[i], pe[i]);
+            mat_load(&m->S, nm, &tmp.gate, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.up_proj.weight", pl[i], pe[i]);
+            mat_load(&m->S, nm, &tmp.up, 1);
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.down_proj.weight", pl[i], pe[i]);
+            mat_load(&m->S, nm, &tmp.down, 1);
+            VktExpertSrc vs = hy4_tier_src(&tmp);
+            XT(put)(pl[i], pe[i], &vs);
+            mat_free(&tmp.gate); mat_free(&tmp.up); mat_free(&tmp.down);
+        }
+        if (n > 0) { XT(put_done)(); XT(warm_report)("hy4_flash", n, now_s() - t0); }
+        m->xt_warm = n;
+        free(pl); free(pe);
+    }
+    free(lgu); free(ldn);   /* read during XT(init) only */
+}
+#endif
+
+#ifdef COLI_CUDA
+/* The card's bytes the CUDA chain (hy4_cuchain.h) will take at its first step: its scratch for a prompt chunk's
+ * rows, its parameters and each sparse layer's index keys and pooled keys, counted with the trunk so the expert
+ * tier leaves them room (its pinned host buffers are not the card's). 0 when the chain will not run. */
+static size_t hy4_chain_plan_bytes(const Model *m) {
+    const Cfg *c = &m->c;
+    const char *e = getenv("COLI_CUDA_CHAIN");
+    const char *df = getenv("COLI_DFLASH");
+    if ((e && *e == '0') || m->dfly || (df && *df)) return 0;   /* the drafter keeps the chain off */
+    int maxh = 1, nsp = 0;
+    for (int l = 0; l < c->n_layers; l++) { if (m->layers[l].n_head > maxh) maxh = m->layers[l].n_head; nsp += m->layers[l].has_indexer; }
+    const size_t rows = (size_t)m->rows_cap, H = (size_t)c->hc_mult, D = (size_t)c->dim, R = (size_t)c->qk_rope, K = (size_t)c->kv_lora;
+    const size_t IH = (size_t)c->idx_n_heads, ID = (size_t)c->idx_head_dim, lcap = (size_t)m->att_cap;
+    const size_t gmax = (size_t)(c->ctx / (c->idx_kpool > 0 ? c->idx_kpool : 1) + 1);
+    const size_t sh = (size_t)c->moe_inter * (size_t)(c->n_shared > 0 ? c->n_shared : 1), ff = (size_t)c->inter > sh ? (size_t)c->inter : sh;
+    const size_t G = rows < 32 ? rows : 32, nz = (lcap + 255) / 256;
+    size_t f = rows * (H * D + 4 * D + 2 * H + (size_t)c->q_lora + (size_t)maxh * (c->qk_nope + R) + K + R + IH * ID + 3 * ID + IH + gmax +
+                       (lcap + 1) + 2 * (size_t)maxh * c->v_dim + 3 * ff + (size_t)c->n_routed + 2 * (size_t)c->n_activated +
+                       (size_t)c->routed_latent + (H + 1) * D);
+    f += G * (size_t)maxh * (K + R + lcap + K + nz * K) + (size_t)c->vocab + rows * (size_t)((H * D + 1535) / 1536) * (2 * H + 1);
+    f += (size_t)c->n_layers * (4 * H * H * D + 8 * D + 2 * (size_t)c->n_routed) + 4 * (size_t)c->ctx + (size_t)nsp * ((size_t)c->ctx * 2 * ID + gmax * ID);
+    return f * sizeof(float);
 }
 #endif
 
@@ -1340,6 +1529,17 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
     if (slots < min_slots) slots = min_slots;
     if (slots > max_total_exps) slots = max_total_exps;
     ecache_init(&m->ecache, slots, c->n_layers, c->n_routed);
+    /* an expert is three slices read apart (a GGUF's per-expert views of a layer's fused tensors): no
+     * readahead past each, which reads megabytes no expert asked for (glm53.c, mimo.c) */
+    for (int l = c->first_k_dense; l < c->n_layers; l++) {
+        static const char *proj[3] = {"gate_proj", "up_proj", "down_proj"};
+        for (int k = 0; k < 3; k++) {
+            char nm[256];
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.0.%s.weight", l, proj[k]);
+            st_tensor *t = st_find(&m->S, nm);
+            if (t) st_no_readahead(&m->S, t->fd);
+        }
+    }
     fprintf(stderr, "[hy4] RAM expert cache: %d experts of %.1f MiB (%.1f GB%s)\n", slots,
             est_exp_bytes / 1048576.0, slots * (double)est_exp_bytes / 1e9, ram_gb > 0.0 ? ", RAM_GB" : ", from the RAM available");
 
@@ -1405,6 +1605,44 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
 
     hy4_history_init(m, snap);
 
+#ifdef COLI_VULKAN
+    /* COLI_VULKAN=1: the routed experts on the Vulkan device's tier and the trunk's matrices there where
+     * coli_vk_dense puts them (a device that shares the CPU's RAM keeps them on the CPU while the tier is on;
+     * COLI_VK_DENSE decides when set), each uploaded at its first product; the attention's core on the CPU */
+    {
+        const char *ve = getenv("COLI_VULKAN");
+        if (ve && atoi(ve)) {
+            const int tier = vkt_wanted() && c->n_routed > 0;
+            g_hy4_vk = coli_vk_init_env_tier("hy4_flash", tier);
+            if (g_hy4_vk) {
+                Mat *tm[HY4_MAX_LAYERS * 24 + 4];
+                const int n = hy4_trunk_mats(m, tm);
+                size_t dense_b = 0;
+                for (int i = 0; i < n; i++) dense_b += tm[i]->nbytes;
+                /* the dense chain, decided before the tier so the tier's budget leaves its matrices and caches room */
+                g_hy4_vkc = m->dfly ? 0 : coli_vk_chain_decide("hy4_flash", tier, COLI_VK_CHAIN_UNMEASURED);
+                if (g_hy4_vkc && !vkc_init()) g_hy4_vkc = 0;
+                if (g_hy4_vkc) {   /* its caches: every layer's KV rows and attention matrix, the indexer's keys */
+                    for (int l = 0; l < c->n_layers; l++) {
+                        const Layer *ly = &m->layers[l];
+                        dense_b += (size_t)ly->kv_cap * (c->kv_lora + c->qk_rope) * sizeof(float) +
+                                   (size_t)ly->n_head * (c->qk_nope + c->v_dim) * c->kv_lora * 2;
+                        if (ly->has_indexer) dense_b += (size_t)c->ctx * 2 * c->idx_head_dim * sizeof(float);
+                    }
+                }
+                if (tier) {
+                    xt_use_cuda(0);
+                    hy4_xt_start(m, coli_vk_dense() || g_hy4_vkc ? dense_b : 0, 0, est_exp_bytes);
+                }
+                if (!m->xt_on && !coli_vk_dense()) coli_vk_dense_decide("hy4_flash", 0, 1);   /* no tier after all */
+                const int dense = coli_vk_dense();
+                for (int i = 0; dense && i < n; i++) tm[i]->vk_try = 1;
+                fprintf(stderr, "[VK] hy4_flash: routed experts %s, the trunk's %d matrices %s (%.2f GB)\n",
+                        m->xt_on ? "on the Vulkan tier" : "on the CPU", n, dense ? "on the device" : "on the CPU", dense_b / 1e9);
+            }
+        }
+    }
+#endif
 #ifdef COLI_CUDA
     {
         const char *cu_env = getenv("COLI_CUDA");
@@ -1419,48 +1657,16 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
 
                 size_t free_b = 0, total_b = 0;
                 coli_cuda_mem_info(m->cu_dev, &free_b, &total_b);
-                size_t reserve_b = (2ULL << 30);
+                /* the CUDA chain's own bytes counted (hy4_chain_plan_bytes, the tier's chain_bytes) and the tier's own reserve
+                 * (COLI_VK_TIER_RESERVE_GB) beside them: a small one here for the per-matrix calls' scratch (with 2 GiB and
+                 * the chain's 0.6 GB uncounted, 2.7 GB of an RTX PRO 4000 stayed unused, about 1,100 experts) */
+                const size_t chain_b = hy4_chain_plan_bytes(m);
+                size_t reserve_b = chain_b ? (256ULL << 20) : (2ULL << 30);
                 if (total_b > 0 && total_b < (4ULL << 30)) reserve_b = total_b / 4;
 
                 /* Upload resident trunk matrices while free VRAM > reserve */
                 Mat *trunk_mats[HY4_MAX_LAYERS * 24 + 4];
-                int n_tm = 0;
-                trunk_mats[n_tm++] = &m->lm_head;
-                trunk_mats[n_tm++] = &m->hc_head_fn;
-                for (int l = 0; l < c->n_layers; l++) {
-                    Layer *ly = &m->layers[l];
-                    trunk_mats[n_tm++] = &ly->wq_a;
-                    trunk_mats[n_tm++] = &ly->wq_b;
-                    trunk_mats[n_tm++] = &ly->wkv_a_mqa;
-                    trunk_mats[n_tm++] = &ly->wo;
-                    trunk_mats[n_tm++] = &ly->wgate;
-                    trunk_mats[n_tm++] = &ly->hc_attn_fn;
-                    trunk_mats[n_tm++] = &ly->hc_ffn_fn;
-                    if (ly->has_indexer) {
-                        trunk_mats[n_tm++] = &ly->idx_q;
-                        trunk_mats[n_tm++] = &ly->idx_k;
-                        trunk_mats[n_tm++] = &ly->idx_v;
-                        trunk_mats[n_tm++] = &ly->idx_g;
-                        trunk_mats[n_tm++] = &ly->idx_proj;
-                    }
-                    if (ly->engram_idx >= 0) {
-                        trunk_mats[n_tm++] = &ly->eng_kv;
-                    }
-                    if (ly->is_dense) {
-                        trunk_mats[n_tm++] = &ly->ffn_gate;
-                        trunk_mats[n_tm++] = &ly->ffn_up;
-                        trunk_mats[n_tm++] = &ly->ffn_down;
-                    } else {
-                        trunk_mats[n_tm++] = &ly->router;
-                        if (c->routed_latent > 0) {
-                            trunk_mats[n_tm++] = &ly->routed_down;
-                            trunk_mats[n_tm++] = &ly->routed_up;
-                        }
-                        trunk_mats[n_tm++] = &ly->sh_gate;
-                        trunk_mats[n_tm++] = &ly->sh_up;
-                        trunk_mats[n_tm++] = &ly->sh_down;
-                    }
-                }
+                const int n_tm = hy4_trunk_mats(m, trunk_mats);
                 /* each trunk matrix's device footprint, its allocations rounded as the allocator rounds them */
                 size_t need[HY4_MAX_LAYERS * 24 + 4], dense_b = 0;
                 for (int i = 0; i < n_tm; i++) {
@@ -1477,69 +1683,10 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                 size_t attn_b = 0;
                 for (int l = 0; want_attn && l < c->n_layers; l++) attn_b += hy4_cu_attn_bytes(c, &m->layers[l]);
 
-                /* The routed experts: the shared CUDA tier (cu_tier.h) first, told how much the
-                 * trunk will take after it, so it sizes itself from what is left and never has
-                 * the trunk run the card out of memory. It holds the experts in their file
-                 * form, runs every resident expert of a layer step (all of a prompt chunk's
-                 * rows) in one batch with the clamped SwiGLU, and takes the experts the CPU
-                 * computes as they pass. Its host pool is off unless asked for
-                 * (COLI_VK_TIER_HOST): the experts it leaves come from the engine's RAM cache. */
-                VktFmt *lgu = NULL, *ldn = NULL;
-                int moe_l = -1, forms_ok = c->n_routed > 0;
-                if (forms_ok) {
-                    lgu = (VktFmt *)xcalloc((size_t)c->n_layers, sizeof(VktFmt), "tier forms");
-                    ldn = (VktFmt *)xcalloc((size_t)c->n_layers, sizeof(VktFmt), "tier forms");
-                    for (int l = c->first_k_dense; l < c->n_layers && forms_ok; l++) {
-                        forms_ok = hy4_tier_form(&m->S, l, "gate_proj", &lgu[l]) && hy4_tier_form(&m->S, l, "down_proj", &ldn[l]);
-                        if (moe_l < 0) moe_l = l;
-                    }
-                    for (int l = 0; forms_ok && l < c->first_k_dense; l++) { lgu[l] = lgu[moe_l]; ldn[l] = ldn[moe_l]; }
+                if (!m->xt_on) {   /* not Vulkan's already */
+                    xt_use_cuda(1);
+                    hy4_xt_start(m, dense_b + attn_b + reserve_b, chain_b, est_exp_bytes);
                 }
-                if (forms_ok && moe_l >= 0 && cut_wanted()) {
-                    if (!getenv("COLI_VK_TIER_HOST")) setenv("COLI_VK_TIER_HOST", "0", 1);
-                    const int k_cap = c->n_activated > 64 ? 64 : c->n_activated;
-                    const int lat_w = c->routed_latent > 0 ? c->routed_latent : c->dim;
-                    VktConfig vc = {.engine = "hy4_flash", .layers = c->n_layers, .experts = c->n_routed,
-                                    .hidden = lat_w, .inter = c->moe_inter, .topk = k_cap,
-                                    .gate_up = lgu[moe_l], .down = ldn[moe_l], .layer_gate_up = lgu, .layer_down = ldn,
-                                    .act = VKT_ACT_SWIGLU, .act_limit = c->swiglu_limit,
-                                    .max_rows = m->rows_cap * k_cap,
-                                    .ram_reserve = (size_t)m->ecache.cap * est_exp_bytes,
-                                    .dense_bytes = dense_b + attn_b + reserve_b,
-                                    .load = hy4_tier_load, .release = hy4_tier_release, .load_ctx = m,
-                                    .load_batch = hy4_tier_load_batch};
-                    m->cu_tier = cut_init(&vc, rt_counts_all());
-                }
-                /* warm start: the history's experts (and, with COLI_VK_TIER_FILL, more) read in
-                 * parallel and put before the first prompt; COLI_VK_TIER_WARM=0 lets the tier
-                 * fill as experts pass by */
-                const char *warm = getenv("COLI_VK_TIER_WARM");
-                if (m->cu_tier && !(warm && *warm == '0')) {
-                    const int all = c->n_layers * c->n_routed;
-                    int *pl = (int *)xmalloc((size_t)all * sizeof(int), "warm layers");
-                    int *pe = (int *)xmalloc((size_t)all * sizeof(int), "warm experts");
-                    const int n = cut_plan(pl, pe, all);
-                    const double t0 = now_s();
-                    #pragma omp parallel for schedule(dynamic, 1)
-                    for (int i = 0; i < n; i++) {
-                        ExpSlot tmp;
-                        memset(&tmp, 0, sizeof tmp);
-                        char nm[256];
-                        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.gate_proj.weight", pl[i], pe[i]);
-                        mat_load(&m->S, nm, &tmp.gate, 1);
-                        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.up_proj.weight", pl[i], pe[i]);
-                        mat_load(&m->S, nm, &tmp.up, 1);
-                        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.down_proj.weight", pl[i], pe[i]);
-                        mat_load(&m->S, nm, &tmp.down, 1);
-                        VktExpertSrc vs = hy4_tier_src(&tmp);
-                        cut_put(pl[i], pe[i], &vs);
-                        mat_free(&tmp.gate); mat_free(&tmp.up); mat_free(&tmp.down);
-                    }
-                    if (n > 0) { cut_put_done(); cut_warm_report("hy4_flash", n, now_s() - t0); }
-                    m->cu_warm = n;
-                    free(pl); free(pe);
-                }
-                free(lgu); free(ldn);   /* read during cut_init only */
 
                 size_t fb = 0, tb = 0;
                 for (int i = 0; i < n_tm; i++) {
@@ -1565,7 +1712,7 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                 coli_cuda_mem_info(m->cu_dev, &fb, &tb);
                 fprintf(stderr, "[hy4] CUDA: trunk %zu of %d matrices (%.2f of %.2f GB), routed experts %s; %.2f GB free\n",
                         m->cu_trunk_count, n_tm, m->cu_trunk_bytes / 1e9, dense_b / 1e9,
-                        m->cu_tier ? "on the CUDA tier" : "on the CPU", fb / 1e9);
+                        m->xt_on ? "on the CUDA tier" : "on the CPU", fb / 1e9);
             } else {
                 fprintf(stderr, "[hy4] COLI_CUDA=1 requested but CUDA init failed; falling back to CPU\n");
             }
@@ -1574,17 +1721,31 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
 #endif
     /* the RAM cache: the history's hottest experts after the card's */
 #ifdef COLI_CUDA
-    hy4_warm_ram(m, m->cu_warm);
+    hy4_warm_ram(m, m->xt_warm);
 #else
     hy4_warm_ram(m, 0);
 #endif
 }
 
+#ifdef COLI_CUDA
+static void hy4u_release(Model *m);   /* hy4_cuchain.h: the chain's buffers */
+#endif
+#ifdef COLI_VULKAN
+static void hy4v_release(Model *m);   /* hy4_chain.h: the chain's buffers */
+#endif
 static void model_free(Model *m) {
     if (!m) return;
     Cfg *c = &m->c;
 #ifdef COLI_CUDA
-    if (m->cu_tier) cut_shutdown();   /* before the device goes (model_free's end) */
+    hy4u_release(m);
+#endif
+#ifdef COLI_VULKAN
+    hy4v_release(m);
+#endif
+#ifdef HY4_XT
+    if (m->xt_on) XT(shutdown)();   /* before the device goes (model_free's end) */
+#endif
+#ifdef COLI_CUDA
     if (m->cu_on) hy4_cu_attn_free(m);
 #endif
     if (c->tie_embeddings) {
@@ -1637,6 +1798,13 @@ static void model_free(Model *m) {
     free(m->att_slot); free(m->att_t0); free(m->att_n); free((void *)m->att_list); free(m->att_pos);
 #ifdef COLI_CUDA
     if (m->cu_on) coli_cuda_shutdown();
+#endif
+#ifdef COLI_VULKAN
+    if (g_hy4_vk) {   /* the device after its tensors (mat_free), its tier and its chain */
+        if (g_hy4_vkc) vkc_shutdown();
+        coli_vk_shutdown();
+        g_hy4_vk = g_hy4_vkc = 0;
+    }
 #endif
 }
 
@@ -2108,6 +2276,149 @@ static void expert_rows(Model *m, int layer, int e, const float *x, int n, float
     mat_mul(y, &ex->down, m->ffn_h, n);
 }
 
+/* A decode step's CPU experts, nu of them all reading the one row x: every gate and up row of all of them in one
+ * parallel region and every down row in a second, a row's dot through gq_row_all on the file's blocks (glm53.c's
+ * decode). Before, each expert's three products were three parallel regions of their own, about a thousand a
+ * token of 1536-row matrices with one input row each: their start and join outweighed the work. out[u] gets expert
+ * eids[u]'s latent row, the bits of expert_rows (each output row the same dot). 0 when an expert is not a GGUF's in
+ * a type the integer kernels take: nothing written, the caller's loop runs. */
+static int hy4_cpu_experts_row(Model *m, int layer_idx, const float *x, const int *eids, int nu, float *out) {
+    const Cfg *c = &m->c;
+    const int D = c->routed_latent > 0 ? c->routed_latent : c->dim, F = c->moe_inter;
+    if (nu < 2 || nu > 64 || (size_t)nu * F > (size_t)m->rows_cap * (size_t)(c->inter > F ? c->inter : F)) return 0;
+    ExpSlot *ex[64];
+    int ok = 1, n = 0;
+    for (; n < nu && ok; n++) {
+        ex[n] = ecache_get(&m->ecache, &m->S, layer_idx, eids[n]);
+        ok = ex[n] && ex[n]->gate.kind == MAT_GGML && ex[n]->up.kind == MAT_GGML && ex[n]->down.kind == MAT_GGML &&
+             ex[n]->gate.rows == F && ex[n]->gate.cols == D && ex[n]->up.rows == F && ex[n]->up.cols == D &&
+             ex[n]->down.rows == D && ex[n]->down.cols == F &&
+             gq_int_ok(coli_ggml_view_type(&ex[n]->gate.gg), D) && gq_int_ok(coli_ggml_view_type(&ex[n]->up.gg), D) &&
+             gq_int_ok(coli_ggml_view_type(&ex[n]->down.gg), F);
+        if (ex[n]) ex[n]->pin++;   /* no eviction while the others are read */
+    }
+    gq_act ax, ad[64];
+    memset(&ax, 0, sizeof ax);
+    memset(ad, 0, sizeof ad);
+    ok = ok && !gq_act_set(&ax, x, 1, D);
+    float *sg = m->ffn_g, *su = m->ffn_u, *h = m->ffn_h;
+    if (ok) {
+        #pragma omp parallel for schedule(dynamic, 16)
+        for (long r = 0; r < (long)nu * 2 * F; r++) {
+            const int u = (int)(r / (2 * F)), rr = (int)(r % (2 * F)), k = rr >= F, o = k ? rr - F : rr;
+            const Mat *w = k ? &ex[u]->up : &ex[u]->gate;
+            const int t = coli_ggml_view_type(&w->gg);
+            gq_row_all((k ? su : sg) + (size_t)u * F + o, F, &ax, (const uint8_t *)w->gg.data + (size_t)o * (size_t)gq_row_bytes(t, D), t, D);
+        }
+        for (int u = 0; u < nu; u++) swiglu_clamped(h + (size_t)u * F, sg + (size_t)u * F, su + (size_t)u * F, (size_t)F, c->swiglu_limit);
+        for (int u = 0; u < nu && ok; u++) ok = !gq_act_set(&ad[u], h + (size_t)u * F, 1, F);
+    }
+    if (ok) {
+        #pragma omp parallel for schedule(dynamic, 16)
+        for (long r = 0; r < (long)nu * D; r++) {
+            const int u = (int)(r / D), o = (int)(r % D);
+            const int t = coli_ggml_view_type(&ex[u]->down.gg);
+            gq_row_all(out + (size_t)u * D + o, D, &ad[u], (const uint8_t *)ex[u]->down.gg.data + (size_t)o * (size_t)gq_row_bytes(t, F), t, F);
+        }
+    }
+    gq_act_free(&ax);
+    for (int u = 0; u < nu; u++) gq_act_free(&ad[u]);
+    for (int u = 0; u < n; u++) if (ex[u] && ex[u]->pin > 0) ex[u]->pin--;
+    return ok;
+}
+
+/* The routed experts of S rows of rin (latent rows) as m->top_id and m->top_w route them, into
+ * m->latent_acc. */
+/* where a step's routed experts spend the host's time (the chains' report): the tier's issue, the RAM cache's misses
+ * read, the CPU's experts, the wait for the tier's batch, the experts offered to the tier after */
+static double g_hy4_rt[5];
+static void hy4_routed(Model *m, int layer_idx, const float *rin, int S, int k_act) {
+    const Cfg *c = &m->c;
+    double tr = now_s(), tn;
+    const int lat_w = c->routed_latent > 0 ? c->routed_latent : c->dim;
+    /* Routed experts, grouped: each expert the S rows picked runs once on all its rows (its
+     * weights read once a chunk, not once a row), in the order the pairs first name it (a
+     * single row: its routing order, as before). Each (row, rank) keeps its own output. */
+    const int np = S * k_act;
+    int ndev = 0;
+#ifdef HY4_XT
+    /* the tier's resident experts: one batch for the whole step, on the device while the
+     * CPU computes the rest (one step in flight: joined before the next layer's issue) */
+    if (m->xt_on) ndev = XT(issue)(layer_idx, rin, S, k_act, m->top_id, m->taken);
+#endif
+    tn = now_s(); g_hy4_rt[0] += tn - tr; tr = tn;
+    for (int p = 0; p < np; p++) m->pair_done[p] = ndev ? m->taken[p] : 0;
+    {   /* the CPU's experts of this step, their misses read together */
+        int want[64], nw = 0;
+        for (int p = 0; p < np && nw < 64; p++) if (!m->pair_done[p]) want[nw++] = m->top_id[p];
+        if (nw) ecache_prefetch(&m->ecache, &m->S, layer_idx, want, nw);
+    }
+    tn = now_s(); g_hy4_rt[1] += tn - tr; tr = tn;
+    if (S == 1) {   /* a decode step: its CPU experts at once (hy4_cpu_experts_row), when the forms allow */
+        int eids[64], nu = 0;
+        for (int p = 0; p < np && nu < 64; p++) if (!m->pair_done[p]) eids[nu++] = m->top_id[p];
+        if (nu > 1 && hy4_cpu_experts_row(m, layer_idx, rin, eids, nu, m->ex_y)) {
+            for (int p = 0; p < np; p++) {
+                if (m->pair_done[p]) continue;
+                int u = 0;
+                while (eids[u] != m->top_id[p]) u++;
+                memcpy(m->pair_out + (size_t)p * (size_t)lat_w, m->ex_y + (size_t)u * (size_t)lat_w, (size_t)lat_w * sizeof(float));
+                m->pair_done[p] = 1;
+            }
+        }
+    }
+    for (int p = 0; p < np; p++) {
+        if (m->pair_done[p]) continue;
+        const int e = m->top_id[p];
+        int ne = 0;
+        for (int q = p; q < np; q++) {
+            if (m->pair_done[q] || m->top_id[q] != e) continue;
+            m->pair_done[q] = 1;
+            m->pair_ix[ne] = q;
+            memcpy(m->ex_x + (size_t)ne * (size_t)lat_w, rin + (size_t)(q / k_act) * (size_t)lat_w, (size_t)lat_w * sizeof(float));
+            ne++;
+        }
+        expert_rows(m, layer_idx, e, m->ex_x, ne, m->ex_y);
+        for (int j = 0; j < ne; j++)
+            memcpy(m->pair_out + (size_t)m->pair_ix[j] * (size_t)lat_w, m->ex_y + (size_t)j * (size_t)lat_w, (size_t)lat_w * sizeof(float));
+    }
+    tn = now_s(); g_hy4_rt[2] += tn - tr; tr = tn;
+#ifdef HY4_XT
+    if (ndev && !XT(join)(m->dev_rows)) {   /* the batch failed (the tier stops): those pairs on the CPU */
+        for (int p = 0; p < np; p++) m->pair_done[p] = !m->taken[p];
+        for (int p = 0; p < np; p++) {
+            if (m->pair_done[p]) continue;
+            m->pair_done[p] = 1;
+            memcpy(m->ex_x, rin + (size_t)(p / k_act) * (size_t)lat_w, (size_t)lat_w * sizeof(float));
+            expert_rows(m, layer_idx, m->top_id[p], m->ex_x, 1, m->pair_out + (size_t)p * (size_t)lat_w);
+        }
+        ndev = 0;
+    }
+    tn = now_s(); g_hy4_rt[3] += tn - tr; tr = tn;
+    for (int p = 0; ndev && p < np; p++)
+        if (m->taken[p]) memcpy(m->pair_out + (size_t)p * (size_t)lat_w, m->dev_rows[p], (size_t)lat_w * sizeof(float));
+    /* the CPU's experts still in RAM, offered to the tier now that nothing is in flight */
+    for (int p = 0; m->xt_on && p < np; p++) {
+        if (ndev && m->taken[p]) continue;
+        int first = 1;
+        for (int q = 0; q < p && first; q++) first = m->top_id[q] != m->top_id[p] || (ndev && m->taken[q]);
+        ExpSlot *ex = first ? ecache_find(&m->ecache, layer_idx, m->top_id[p]) : NULL;
+        if (ex) { VktExpertSrc vs = hy4_tier_src(ex); XT(note)(layer_idx, m->top_id[p], &vs); }
+    }
+#endif
+    /* each row's sum in its own routing order: a row's bits never depend on its chunk */
+    for (int s = 0; s < S; s++) {
+        float *acc = m->latent_acc + (size_t)s * (size_t)lat_w;
+        memset(acc, 0, (size_t)lat_w * sizeof(float));
+        for (int k = 0; k < k_act; k++) {
+            const float w = m->top_w[(size_t)s * k_act + k];
+            const float *y = m->pair_out + ((size_t)s * k_act + k) * (size_t)lat_w;
+            for (int d = 0; d < lat_w; d++) acc[d] += w * y[d];
+        }
+    }
+    g_hy4_rt[4] += now_s() - tr;
+}
+
 static void apply_ffn(Model *m, Layer *ly, const float *cur, float *out, int layer_idx, int S) {
     const Cfg *c = &m->c;
     const int D = c->dim;
@@ -2152,76 +2463,13 @@ static void apply_ffn(Model *m, Layer *ly, const float *cur, float *out, int lay
     }
 
     /* Optional latent down-projection */
-    const int lat_w = c->routed_latent > 0 ? c->routed_latent : D;
     const float *rin = cur;
     if (c->routed_latent > 0) {
         mat_mul(m->latent_in, &ly->routed_down, cur, S);
         rin = m->latent_in;
     }
 
-    /* Routed experts, grouped: each expert the S rows picked runs once on all its rows (its
-     * weights read once a chunk, not once a row), in the order the pairs first name it (a
-     * single row: its routing order, as before). Each (row, rank) keeps its own output. */
-    const int np = S * k_act;
-    int ndev = 0;
-#ifdef COLI_CUDA
-    /* the tier's resident experts: one batch for the whole step, on the device while the
-     * CPU computes the rest (one step in flight: joined before the next layer's issue) */
-    if (m->cu_tier) ndev = cut_issue(layer_idx, rin, S, k_act, m->top_id, m->taken);
-#endif
-    for (int p = 0; p < np; p++) m->pair_done[p] = ndev ? m->taken[p] : 0;
-    {   /* the CPU's experts of this step, their misses read together */
-        int want[64], nw = 0;
-        for (int p = 0; p < np && nw < 64; p++) if (!m->pair_done[p]) want[nw++] = m->top_id[p];
-        if (nw) ecache_prefetch(&m->ecache, &m->S, layer_idx, want, nw);
-    }
-    for (int p = 0; p < np; p++) {
-        if (m->pair_done[p]) continue;
-        const int e = m->top_id[p];
-        int ne = 0;
-        for (int q = p; q < np; q++) {
-            if (m->pair_done[q] || m->top_id[q] != e) continue;
-            m->pair_done[q] = 1;
-            m->pair_ix[ne] = q;
-            memcpy(m->ex_x + (size_t)ne * (size_t)lat_w, rin + (size_t)(q / k_act) * (size_t)lat_w, (size_t)lat_w * sizeof(float));
-            ne++;
-        }
-        expert_rows(m, layer_idx, e, m->ex_x, ne, m->ex_y);
-        for (int j = 0; j < ne; j++)
-            memcpy(m->pair_out + (size_t)m->pair_ix[j] * (size_t)lat_w, m->ex_y + (size_t)j * (size_t)lat_w, (size_t)lat_w * sizeof(float));
-    }
-#ifdef COLI_CUDA
-    if (ndev && !cut_join(m->dev_rows)) {   /* the batch failed (the tier stops): those pairs on the CPU */
-        for (int p = 0; p < np; p++) m->pair_done[p] = !m->taken[p];
-        for (int p = 0; p < np; p++) {
-            if (m->pair_done[p]) continue;
-            m->pair_done[p] = 1;
-            memcpy(m->ex_x, rin + (size_t)(p / k_act) * (size_t)lat_w, (size_t)lat_w * sizeof(float));
-            expert_rows(m, layer_idx, m->top_id[p], m->ex_x, 1, m->pair_out + (size_t)p * (size_t)lat_w);
-        }
-        ndev = 0;
-    }
-    for (int p = 0; ndev && p < np; p++)
-        if (m->taken[p]) memcpy(m->pair_out + (size_t)p * (size_t)lat_w, m->dev_rows[p], (size_t)lat_w * sizeof(float));
-    /* the CPU's experts still in RAM, offered to the tier now that nothing is in flight */
-    for (int p = 0; m->cu_tier && p < np; p++) {
-        if (ndev && m->taken[p]) continue;
-        int first = 1;
-        for (int q = 0; q < p && first; q++) first = m->top_id[q] != m->top_id[p] || (ndev && m->taken[q]);
-        ExpSlot *ex = first ? ecache_find(&m->ecache, layer_idx, m->top_id[p]) : NULL;
-        if (ex) { VktExpertSrc vs = hy4_tier_src(ex); cut_note(layer_idx, m->top_id[p], &vs); }
-    }
-#endif
-    /* each row's sum in its own routing order: a row's bits never depend on its chunk */
-    for (int s = 0; s < S; s++) {
-        float *acc = m->latent_acc + (size_t)s * (size_t)lat_w;
-        memset(acc, 0, (size_t)lat_w * sizeof(float));
-        for (int k = 0; k < k_act; k++) {
-            const float w = m->top_w[(size_t)s * k_act + k];
-            const float *y = m->pair_out + ((size_t)s * k_act + k) * (size_t)lat_w;
-            for (int d = 0; d < lat_w; d++) acc[d] += w * y[d];
-        }
-    }
+    hy4_routed(m, layer_idx, rin, S, k_act);
 
     /* Optional latent up-projection */
     if (c->routed_latent > 0) {
@@ -2238,6 +2486,55 @@ static void apply_ffn(Model *m, Layer *ly, const float *cur, float *out, int lay
     mat_mul(m->ffn_g, &ly->sh_down, m->ffn_h, S);
     for (size_t d = 0; d < (size_t)S * (size_t)D; d++) out[d] += m->ffn_g[d];
 }
+
+#if defined(COLI_CUDA) || defined(COLI_VULKAN)
+/* The chains' Engram rows for a step: every Engram layer's table rows for the step's S rows (module e's rows
+ * at up + (e * rows + s) * n_cols * head_dim), each column through its lookup norm, as apply_engram reads them;
+ * a masked row (mask[4 s + 3], the step buffer's) zeros. The reads go in parallel past the row cache: a
+ * prompt chunk's are thousands of small preads (2.5 s a 512-row chunk one after the other), a decode step's
+ * 64 rows of n-grams the history has mostly not seen (4.5 ms one after the other through the cache). */
+static void hy4_engram_step(Model *m, int S, int rows, const int *mask, float *up) {
+    Engram *eg = &m->engram;
+    if (!eg->active) return;
+    const int hd = eg->head_dim, ecols = eg->n_cols * hd;
+    const int64_t table_rows = eg->table->nbytes / eg->row_bytes;
+    int ls[HY4_MAX_ENGRAM], nl = 0;
+    for (int l = 0; l < m->c.n_layers && nl < HY4_MAX_ENGRAM; l++) if (m->layers[l].engram_idx >= 0) ls[nl++] = l;
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int t = 0; t < nl * S; t++) {
+        const Layer *ly = &m->layers[ls[t / S]];
+        const int s = t % S;
+        float *dst = up + ((size_t)ly->engram_idx * rows + s) * ecols;
+        if (mask[4 * s + 3]) { memset(dst, 0, (size_t)ecols * sizeof(float)); continue; }
+        int64_t rr[HY4_MAX_EHEADS];
+        hy4_engram_rows(eg, ly->engram_idx, m->tok_history, m->pos + s, rr);
+        uint8_t raw[4096];
+        for (int col = 0; col < eg->n_cols; col++) {
+            if (rr[col] < 0 || rr[col] >= table_rows) {
+                fprintf(stderr, "[hy4] engram row %lld is outside the table (%lld rows): "
+                                "hy4_engram.json does not describe this checkpoint\n", (long long)rr[col], (long long)table_rows);
+                exit(1);
+            }
+            float *v = dst + (size_t)col * hd;
+            if (eg->row_bytes <= (int64_t)sizeof raw) {   /* a thread's own read, past the shared cache */
+                st_pread_full(eg->table->fd, raw, eg->row_bytes, eg->table->off + rr[col] * eg->row_bytes, "engram row");
+                gq_dequant_row(eg->table_gtype, raw, v, hd);
+            } else {
+                #pragma omp critical(hy4_engram_cache)
+                engram_read_row(eg, rr[col], v);
+            }
+            rms_norm(v, v, ly->eng_lookup_norm + (size_t)col * hd, hd, HY4_ENGRAM_EPS);
+        }
+    }
+}
+#endif
+
+#ifdef COLI_CUDA
+#include "hy4_cuchain.h"   /* every layer on the CUDA chain, a host trip a MoE layer (COLI_CUDA_CHAIN) */
+#endif
+#ifdef COLI_VULKAN
+#include "hy4_chain.h"     /* every layer on the Vulkan chain, the same frames (COLI_VK_CHAIN) */
+#endif
 
 /* S tokens at positions m->pos.. through every layer, layer by layer (the batched prompt
  * read: chunks of m->rows_cap). The logits of the last row when logits_out. On the CPU a
@@ -2268,6 +2565,12 @@ static void forward_rows(Model *m, const int *toks, int S, float *logits_out) {
             mat_get_row(xh, &m->tok_embd, toks[s]);
         for (int h = 1; h < HC; h++) memcpy(xh + (size_t)h * (size_t)D, xh, (size_t)D * sizeof(float));
     }
+#ifdef COLI_CUDA
+    if (hy4u_forward(m, S, logits_out)) { m->pos += S; return; }   /* the chain took the rows */
+#endif
+#ifdef COLI_VULKAN
+    if ((g_hy4_vkc == 1 || (g_hy4_vkc && S > 2)) && hy4v_forward(m, S, logits_out)) { m->pos += S; return; }
+#endif
 
     for (int l = 0; l < c->n_layers; l++) {
         Layer *ly = &m->layers[l];
@@ -2892,6 +3195,12 @@ static int run_serve(Model *m, Tok *tok) {
         done.length_limited = (!stopped_eos && !cancelled && gen >= budget && budget > 0) ? 1 : 0;
         coli_serve_write_done(stdout, cmd.id, &done);
         if (g_hy4_usage[0]) rt_save(g_hy4_usage, 1);   /* each turn: a server is stopped, not left to exit (USAGE_SAVE=0 skips it) */
+#ifdef COLI_CUDA
+        hy4u_report();
+#endif
+#ifdef COLI_VULKAN
+        hy4v_report();
+#endif
         if (m->dfly && m->dfly_rounds)
             fprintf(stderr, "[hy4] DFly: %ld rounds, %ld drafted, %ld kept: %.2f tokens a verify step; a round drafts in %.1f ms, "
                             "verifies in %.1f ms\n", m->dfly_rounds, m->dfly_drafted, m->dfly_accepted,
@@ -3041,7 +3350,7 @@ int main(int argc, char **argv) {
         double pf_tps = (n > 0 && tp_s > 0.0) ? ((double)n / tp_s) : 0.0;
         double dc_tps = (gen > 0 && td_s > 0.0) ? ((double)gen / td_s) : 0.0;
 #ifdef COLI_CUDA
-        if (m.cu_tier) cut_report("run", m.ecache.hits, m.ecache.misses);
+        if (m.xt_on) XT(report)("run", m.ecache.hits, m.ecache.misses);
 #endif
         {
             fprintf(stderr,

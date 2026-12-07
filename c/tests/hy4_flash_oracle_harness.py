@@ -13,6 +13,10 @@ Verifies:
      bits for chunks of up to 8 rows (ggml_quants.h keeps a row's bits up to GQ_EXACT_ROWS rows);
      larger chunks take its prompt kernels for GGUF types (other float steps), and CUDA's kernels
      for several rows round differently: the same argmax and max_abs_diff < 1e-3 there.
+  8. On a device (COLI_CUDA=1 or COLI_VULKAN=1: the trunk, the routed experts' tier and the chains of
+     hy4_cuchain.h and hy4_chain.h), whose sums round in their own order: every format's argmax and a
+     cosine of 0.99999 to the f32 oracle instead of its 1e-4. HY4_EXPECT_LOG: a line every run's log must
+     hold (the chain's "hy4 chain: on").
 """
 import argparse
 import json
@@ -43,6 +47,9 @@ def run_logits(binary: Path, model_dir: Path, prompt_ids: list[int], tmpdir: Pat
                          env=None if env is None else {**os.environ, **env})
     if res.returncode != 0:
         raise RuntimeError(f"[{tag}] hy4_flash failed (rc={res.returncode}):\n{res.stderr}")
+    want = os.environ.get("HY4_EXPECT_LOG", "")
+    if want and want not in res.stderr:
+        raise RuntimeError(f"[{tag}] the log lacks {want!r}:\n{res.stderr}")
     return np.fromfile(dump_path, dtype=np.float32)
 
 
@@ -184,6 +191,7 @@ def main():
 
     if not args.binary.is_file():
         sys.exit(f"missing binary: {args.binary}")
+    args.binary = args.binary.resolve()   # "./hy4_flash" as given: not a name for PATH to look up
 
     with tempfile.TemporaryDirectory(prefix="hy4_oracle_") as td:
         tmp = Path(td)
@@ -199,8 +207,10 @@ def main():
         ref_logits = np.array(ref["logits"], dtype=np.float32)
         ref_argmax = int(ref["argmax"])
 
+        cuda = os.environ.get("COLI_CUDA", "0") not in ("", "0")
+        device = cuda or os.environ.get("COLI_VULKAN", "0") not in ("", "0")
         checks = [
-            ("f32",            fdir / "f32",            1e-4, 0.999999),
+            ("f32",            fdir / "f32",            None if device else 1e-4, 0.99999 if device else 0.999999),
             ("int4g64",        fdir / "int4g64",        None, 0.99),
             ("gguf_std",       fdir / "gguf_std",       None, 0.99),
             ("gguf_angelslim", fdir / "gguf_angelslim", None, 0.99),
@@ -218,19 +228,18 @@ def main():
             if max_err_tol is not None:
                 assert max_abs < max_err_tol, f"[{tag}] max_abs_err {max_abs:.6e} >= {max_err_tol}"
 
-        cuda = os.environ.get("COLI_CUDA", "0") not in ("", "0")
         for tag, mdir, _, _ in checks:
             one = run_logits(args.binary, mdir, prompt_ids, tmp, tag + "_c1", {"COLI_PREFILL_CHUNK": "1"})
             for chunk in ("3", "64"):
                 got = run_logits(args.binary, mdir, prompt_ids, tmp, tag + "_c" + chunk, {"COLI_PREFILL_CHUNK": chunk})
                 diff = float(np.max(np.abs(got - one)))
                 print(f"[chunk:{tag:14s}] COLI_PREFILL_CHUNK={chunk:2s} vs 1: max_abs_diff={diff:.3e}")
-                if cuda or int(chunk) > 8:
+                if device or int(chunk) > 8:
                     # from 9 rows a GGUF's matrices take the shared batched CPU kernel, whose sums
                     # round differently from the one-row kernel: the same answer, not the same bits
                     assert int(np.argmax(got)) == int(np.argmax(one)), f"[{tag}] chunk {chunk} argmax differs"
                     near = diff < 1e-3 or (tag.startswith("gguf") and cosine(got, one) >= 0.9999)
-                    assert cuda or near, f"[{tag}] chunk {chunk} max_abs_diff {diff:.3e}, cosine {cosine(got, one):.6f}"
+                    assert device or near, f"[{tag}] chunk {chunk} max_abs_diff {diff:.3e}, cosine {cosine(got, one):.6f}"
                 else:
                     assert np.array_equal(got, one), f"[{tag}] chunk {chunk} is not bit-identical to chunk 1"
 

@@ -62,6 +62,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
     rows checked before they index anything;
   - from 9 rows a GGUF's matrices take the shared batched CPU kernel, whose sums round differently from
     one row's: the test asks those chunks for the same answer, not the same bits.
+- **Hy4-Flash on the CUDA chain and the Vulkan chain.** With `COLI_CUDA=1` every layer of a prompt and of a
+  decode step runs on the card as one frame (`hy4_cuchain.h` on the chain's ops and Hy4's own,
+  `cuda_hy4c.cuh`: the iHC mix, the Engram gate, the 3D M-RoPE, the latent KV rows, the compressed
+  indexer's pooled groups and choice, the sink attention), the host taking part once a MoE layer for the
+  routed experts; each decode frame is recorded once and replayed as a CUDA graph (`HY4_CC_GRAPH`), what
+  #3231's graph manager proposed. With `COLI_VULKAN=1` Hy4-Flash now runs on Vulkan at all: its routed
+  experts on the Vulkan tier, its trunk on the device and every layer on the Vulkan chain (`hy4_chain.h`,
+  `chain_hy4.comp`), on by default on a discrete GPU. bf16 matrices on CUDA (fmt 9, Hy4's trunk) take a warp
+  GEMV and TF32's tensor cores instead of a block a row (`COLI_CUDA_BF16_GEMV=0`: the old kernel); a decode
+  step's CPU experts run in two parallel regions instead of three an expert; the Engram's table rows of a
+  step are read in parallel; the expert files lose the kernel's readahead; the CUDA tier counts the chain's
+  bytes and keeps a smaller reserve beside its own (4,460 -> 4,775 experts). AngelSlim's IQ2_AH on an RTX PRO
+  4000 with 62 GB of RAM, three 200-token answers: 9.4-10.4 tok/s before, 12.6-13.8 on the CUDA chain
+  (10.2-11.1 with the matrices a call at a time), 13.0-14.1 on the Vulkan chain after the first answer after
+  a start (3.8-4.6 on Vulkan without it);
+  a decode step 94 -> 69 ms; a 3,536-token prompt and its answer 159 -> 80 s (122 a matrix at a time, 93 on
+  the Vulkan chain). The tiny model's oracle runs on the CPU, the Vulkan tier and the Vulkan chain in CI
+  (Lavapipe), and `make CUDA=1 cuda-hy4c-check` holds every chain op to the CPU's arithmetic.
 
 ## [2.4.0] - 2026-12-06
 

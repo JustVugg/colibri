@@ -5768,6 +5768,7 @@ static int g_cc_rel16;       /* Inkling's rings in float16 (cuda_inkc.cuh, relat
 #include "cuda_inkc.cuh"    /* Inkling's and Inkling-2's ops */
 #include "cuda_dflash.cuh"  /* DFlash2's drafter's convolution */
 #include "cuda_hadamard.cuh"  /* prism.hadamard's activation rotation */
+#include "cuda_hy4c.cuh"     /* Hy4-Flash's layer ops */
 /* graphs: the ops between graph_begin and graph_end recorded on the stream, instantiated once and
  * replayed with one launch. HIP: no graphs, NULL entries. */
 #if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
@@ -5874,5 +5875,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_attn_full,
     cc_vae,
     cc_ds_round, cc_ds_swiglu,
+    cc_hy4_hc, cc_hy4_engram, cc_hy4_rope, cc_hy4_kv, cc_hy4_put, cc_hy4_pool, cc_hy4_sel, cc_hy4_attn,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

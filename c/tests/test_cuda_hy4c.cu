@@ -1,13 +1,18 @@
-/* test_cuda_hy4c.cu -- Standalone CUDA unit tests for Hy4-Flash dense chain
- * kernels (c/cuda_hy4c.cuh) and CUDA Graph capture/replay (c/hy4_cuda_chain.h).
- *
- * Verifies every kernel against exact CPU float32 references matching c/hy4_flash.c
- * (max_abs_err < 1e-5), plus CUDA Graph capture + 10 dynamic-pos replays producing
- * bit-exact outputs compared to uncaptured execution.
- */
-#include "../cuda_hy4c.cuh"
-#include "../hy4_cuda_chain.h"
-
+/* Hy4-Flash's layer ops on the CUDA chain (cuda_hy4c.cuh) against hy4_flash.c's arithmetic, on a real device:
+ *   hc      the iHC mix (mode 0, with and without the norm after it) and the head's (mode 1), Hy4's width;
+ *   engram  the Engram's gate into the four streams, a masked row left as it was;
+ *   rope    the interleaved 3D M-RoPE at text positions (three equal) and a picture's (three apart), far ones too;
+ *   kv      a latent row's norm and RoPE into its slot, a ring's and a full cache's, and the host's copy;
+ *   put     rows into their slots;
+ *   pool    the indexer's groups a step completes, from the step buffer's P0 and NP;
+ *   sel     the groups' scores, then the choice on the device's own scores against the CPU's choice on them (the
+ *           same list, ties to the earlier group), a row whose context fits whole, the tail;
+ *   attn    the sink attention over a list, a window on a ring and every position, rows in groups;
+ *   bf16    the chain's matmul on a bf16 matrix (fmt 9, Hy4's trunk): the warp GEMV of a decode step's rows and the
+ *           TF32 tensor cores of a prompt chunk's, against the sums in double; a row's bits the same whatever S.
+ * The device sums in its own order and its expf and the matmul-free dots differ from the CPU's in the last bits:
+ * the bound is 2e-5 relative to the largest output (the RoPE's angles in double: 2e-6). The lists must be equal.
+ * make CUDA=1 cuda-hy4c-check */
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,692 +20,442 @@
 #include <cstdint>
 #include <vector>
 #include <algorithm>
+#include "../backend_cuda.h"
+#include "../cuda_chain.h"
 
-#define CUDA_CHECK(call) do {                                                \
-    cudaError_t _e = (call);                                                 \
-    if (_e != cudaSuccess) {                                                 \
-        fprintf(stderr, "CUDA error at %s:%d: %s\n",                         \
-                __FILE__, __LINE__, cudaGetErrorString(_e));                 \
-        exit(1);                                                             \
-    }                                                                        \
-} while (0)
-
-/* Deterministic PRNG (xorshift64*) */
-static uint64_t g_rng = 0x243f6a8885a308d3ULL;
-static float rand_uniform(float lo, float hi) {
-    uint64_t x = g_rng;
-    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
-    g_rng = x;
-    float u = (float)((x * 2685821657736338717ULL) >> 40) * (1.0f / 16777216.0f);
-    return lo + u * (hi - lo);
+static const ColiCudaChainOps *T;
+static int fails;
+static void ck(int ok, const char *what) { printf("  %s %s\n", ok ? "ok  " : "FAIL", what); if (!ok) fails++; }
+static unsigned g_rng = 4242;
+static unsigned rnd() { g_rng = g_rng * 1103515245u + 12345u; return (g_rng >> 8) & 0xffffff; }
+static float frnd() { return ((int)(rnd() % 2001) - 1000) / 1000.0f; }
+static std::vector<float> fvec(size_t n, float scale) { std::vector<float> v(n); for (auto &x : v) x = frnd() * scale; return v; }
+static CcBuf *upb(const void *p, size_t bytes) {
+    CcBuf *b = T->buf(bytes ? bytes : 4, CC_DEV);
+    if (!b || !T->begin() || !T->write(b, 0, p, bytes) || !T->submit(1)) { printf("  FAIL upload\n"); fails++; }
+    return b;
+}
+static CcBuf *upf(const std::vector<float> &v) { return upb(v.data(), v.size() * 4); }
+static CcBuf *upi(const std::vector<int> &v) { return upb(v.data(), v.size() * 4); }
+static std::vector<float> down(CcBuf *b, size_t n) {
+    std::vector<float> v(n);
+    if (!T->read(b, 0, v.data(), n * 4)) { printf("  FAIL read back\n"); fails++; }
+    return v;
+}
+static std::vector<int> downi(CcBuf *b, size_t n) {
+    std::vector<int> v(n);
+    if (!T->read(b, 0, v.data(), n * 4)) { printf("  FAIL read back\n"); fails++; }
+    return v;
+}
+static double rel_to_max(const float *a, const float *b, size_t n) {
+    double w = 0, m = 0;
+    for (size_t i = 0; i < n; i++) { if (!std::isfinite(a[i])) return 1e30; w = fmax(w, fabs((double)a[i] - b[i])); m = fmax(m, fabs((double)b[i])); }
+    return m > 0 ? w / m : w;
 }
 
-static void fill_rand(std::vector<float> &v, float lo = -1.0f, float hi = 1.0f) {
-    for (float &x : v) x = rand_uniform(lo, hi);
-}
-
-static float max_abs_diff(const float *a, const float *b, size_t n) {
-    float mx = 0.0f;
-    for (size_t i = 0; i < n; i++) {
-        float d = fabsf(a[i] - b[i]);
-        if (std::isnan(d) || d > mx) mx = d;
-    }
-    return mx;
-}
-
-/* ---- CPU references (exact match to c/hy4_flash.c) -------------------------- */
-
-static inline float cpu_sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
-static inline float cpu_siluf(float x)    { return x / (1.0f + expf(-x)); }
-
-static void cpu_rms_norm(float *out, const float *x, const float *w, int n, float eps) {
+/* ---- hy4_flash.c's arithmetic ---- */
+static float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
+static void rms(float *out, const float *x, const float *w, int n, float eps) {
     double ss = 0.0;
     for (int i = 0; i < n; i++) ss += (double)x[i] * (double)x[i];
     float inv = (float)(1.0 / sqrt(ss / (double)n + (double)eps));
-    for (int i = 0; i < n; i++) out[i] = w ? (x[i] * inv * w[i]) : (x[i] * inv);
+    for (int i = 0; i < n; i++) out[i] = w ? x[i] * inv * w[i] : x[i] * inv;
 }
-
-static void cpu_ihc_pre(const float *x_hc, const float *fn, const float *mix_in,
-                        const float *scale, const float *base,
-                        float *cur_out, float *post_out,
-                        int hc, int D, float rms_eps, float hc_eps, float hc_mag) {
-    int n_tot = hc * D;
-    std::vector<float> mix(2 * hc, 0.0f);
-    if (fn) {
-        std::vector<float> flat(n_tot);
-        cpu_rms_norm(flat.data(), x_hc, nullptr, n_tot, rms_eps);
-        for (int r = 0; r < 2 * hc; r++) {
-            float acc = 0.0f;
-            for (int i = 0; i < n_tot; i++) acc += flat[i] * fn[(size_t)r * n_tot + i];
-            mix[r] = acc;
-        }
-    } else {
-        for (int r = 0; r < 2 * hc; r++) mix[r] = mix_in[r];
-    }
-    float pre[HY4C_MAX_HC];
-    for (int h = 0; h < hc; h++) {
-        pre[h]      = cpu_sigmoidf(mix[h]      * scale[0] + base[h])      + hc_eps;
-        post_out[h] = cpu_sigmoidf(mix[hc + h] * scale[1] + base[hc + h]) * hc_mag + hc_eps;
-    }
-    memset(cur_out, 0, (size_t)D * sizeof(float));
-    for (int h = 0; h < hc; h++) {
-        for (int d = 0; d < D; d++) cur_out[d] += x_hc[(size_t)h * D + d] * pre[h];
-    }
-}
-
-static void cpu_ihc_post(float *x_hc, const float *y, const float *post, int hc, int D) {
-    for (int h = 0; h < hc; h++) {
-        for (int d = 0; d < D; d++) x_hc[(size_t)h * D + d] += y[d] * post[h];
-    }
-}
-
-static void cpu_ihc_head(const float *x_hc, const float *fn, const float *mix_in,
-                         const float *scale, const float *base, float *cur_out,
-                         int hc, int D, float rms_eps, float hc_eps) {
-    int n_tot = hc * D;
-    std::vector<float> mix(hc, 0.0f);
-    if (fn) {
-        std::vector<float> flat(n_tot);
-        cpu_rms_norm(flat.data(), x_hc, nullptr, n_tot, rms_eps);
-        for (int r = 0; r < hc; r++) {
-            float acc = 0.0f;
-            for (int i = 0; i < n_tot; i++) acc += flat[i] * fn[(size_t)r * n_tot + i];
-            mix[r] = acc;
-        }
-    } else {
-        for (int r = 0; r < hc; r++) mix[r] = mix_in[r];
-    }
-    memset(cur_out, 0, (size_t)D * sizeof(float));
-    for (int h = 0; h < hc; h++) {
-        float w = cpu_sigmoidf(mix[h] * scale[0] + base[h]) + hc_eps;
-        for (int d = 0; d < D; d++) cur_out[d] += x_hc[(size_t)h * D + d] * w;
-    }
-}
-
-static void cpu_rope_interleaved(float *x, int rope_dim, int pos, float theta) {
-    int half = rope_dim / 2;
-    for (int j = 0; j < half; j++) {
-        float freq = 1.0f / powf(theta, (float)(2 * j) / (float)rope_dim);
-        float ang = (float)pos * freq;
-        float c = cosf(ang), s = sinf(ang);
-        float a = x[2 * j], b = x[2 * j + 1];
-        x[2 * j]     = a * c - b * s;
+static void rope3(float *x, int rd, const int *p, float theta, const int *sec) {
+    for (int j = 0; j < rd / 2; j++) {
+        const int pos = (j % 3 == 1 && j < 3 * sec[1]) ? p[1] : (j % 3 == 2 && j < 3 * sec[2]) ? p[2] : p[0];
+        float freq = 1.0f / powf(theta, (float)(2 * j) / (float)rd), ang = (float)pos * freq;
+        float c = cosf(ang), s = sinf(ang), a = x[2 * j], b = x[2 * j + 1];
+        x[2 * j] = a * c - b * s;
         x[2 * j + 1] = a * s + b * c;
     }
 }
+static std::vector<float> freqs(float theta, int R) {
+    std::vector<float> f(R / 2);
+    for (int j = 0; j < R / 2; j++) f[j] = 1.0f / powf(theta, (float)(2 * j) / (float)R);
+    return f;
+}
+static const int SEC[3] = {12, 10, 10};
 
-static void cpu_mla_decode(const float *q_abs, const float *q_pe, const float *kv_cache,
-                           const float *sinks, const int *sel_toks, float *o_lat,
-                           int nh, int kv_lora, int qk_rope, int q_pe_stride,
-                           int is_swa, int swa_window, int kv_cap, int pos, int n_sel,
-                           float kq_scale) {
-    int kv_stride = kv_lora + qk_rope;
-    int t_start = 0, n_att = 0;
-    if (sel_toks) {
-        n_att = n_sel;
-    } else if (is_swa) {
-        t_start = pos - swa_window + 1;
-        if (t_start < 0) t_start = 0;
-        n_att = pos - t_start + 1;
-    } else {
-        t_start = 0;
-        n_att = pos + 1;
+/* ---- hc ---- */
+static void test_hc(int S, int H, int D, int mode, int norm) {
+    const int HD = H * D, nm = mode ? H : 2 * H;
+    std::vector<float> x = fvec((size_t)S * HD, 1.f), prm;
+    std::vector<float> fn = fvec((size_t)nm * HD, 0.05f), sc = {0.7f, 1.3f}, bs = fvec(2 * (size_t)H, 1.f), nw = fvec(D, 1.f);
+    const int fn_off = 5, sc_off = fn_off + nm * HD, b_off = sc_off + 2, nw_off = b_off + 2 * H;
+    prm.assign((size_t)nw_off + D, 0.f);
+    std::copy(fn.begin(), fn.end(), prm.begin() + fn_off); std::copy(sc.begin(), sc.end(), prm.begin() + sc_off);
+    std::copy(bs.begin(), bs.end(), prm.begin() + b_off); std::copy(nw.begin(), nw.end(), prm.begin() + nw_off);
+    CcBuf *bx = upf(x), *bp = upf(prm), *by = T->buf((size_t)S * D * 4, CC_DEV), *bw = T->buf((size_t)S * H * 4 + 4, CC_DEV);
+    CcBuf *bpart = T->buf(cc_hy4_hc_floats(S, H, D) * 4, CC_DEV);
+    CcHy4Hc p = {S, H, D, mode, 0, HD, fn_off, sc_off, b_off, 0, D, 0, norm ? nw_off : -1, 1e-6f, 1e-6f, 2.0f, 1e-5f};
+    int ok = by && bw && bpart && T->begin() && T->hy4_hc(bx, bp, by, bw, bpart, &p) && T->submit(1);
+    std::vector<float> y = down(by, (size_t)S * D), w = down(bw, (size_t)S * H);
+    double worst = 0, wworst = 0;
+    std::vector<float> flat(HD), mix(nm), cur(D), want(D);
+    for (int s = 0; s < S && ok; s++) {
+        const float *xs = x.data() + (size_t)s * HD;
+        rms(flat.data(), xs, nullptr, HD, 1e-6f);
+        for (int r = 0; r < nm; r++) { float a = 0; for (int i = 0; i < HD; i++) a += fn[(size_t)r * HD + i] * flat[i]; mix[r] = a; }
+        float pre[16], post[16];
+        for (int h = 0; h < H; h++) {
+            pre[h] = sigm(mix[h] * sc[0] + bs[h]) + 1e-6f;
+            if (!mode) post[h] = sigm(mix[H + h] * sc[1] + bs[H + h]) * 2.0f + 1e-6f;
+        }
+        for (int d = 0; d < D; d++) { float a = 0; for (int h = 0; h < H; h++) a += xs[(size_t)h * D + d] * pre[h]; cur[d] = a; }
+        if (norm) rms(want.data(), cur.data(), nw.data(), D, 1e-5f); else want = cur;
+        worst = fmax(worst, rel_to_max(y.data() + (size_t)s * D, want.data(), D));
+        if (!mode) wworst = fmax(wworst, rel_to_max(w.data() + (size_t)s * H, post, H));
     }
-    std::vector<float> sc(n_att > 0 ? n_att : 1);
-    for (int h = 0; h < nh; h++) {
-        const float *qa = q_abs + (size_t)h * kv_lora;
-        const float *qp = q_pe  + (size_t)h * q_pe_stride;
-        float sink = sinks ? sinks[h] : -1e30f;
-        float lmax = sinks ? sink : -1e30f;
-        for (int i = 0; i < n_att; i++) {
-            int t = sel_toks ? sel_toks[i] : (t_start + i);
-            int ts = is_swa ? (t % kv_cap) : t;
-            const float *kc = kv_cache + (size_t)ts * kv_stride;
-            const float *kp = kc + kv_lora;
-            float dot = 0.0f;
-            for (int r = 0; r < kv_lora; r++) dot += qa[r] * kc[r];
-            for (int r = 0; r < qk_rope; r++) dot += qp[r] * kp[r];
-            float s = dot * kq_scale;
-            sc[i] = s;
-            if (s > lmax) lmax = s;
-        }
-        double denom = sinks ? exp((double)(sink - lmax)) : 0.0;
-        for (int i = 0; i < n_att; i++) {
-            float e = expf(sc[i] - lmax);
-            sc[i] = e;
-            denom += (double)e;
-        }
-        float inv_d = (denom > 0.0) ? (float)(1.0 / denom) : 0.0f;
-        float *oh = o_lat + (size_t)h * kv_lora;
-        memset(oh, 0, (size_t)kv_lora * sizeof(float));
-        for (int i = 0; i < n_att; i++) {
-            float p = sc[i] * inv_d;
-            int t = sel_toks ? sel_toks[i] : (t_start + i);
-            int ts = is_swa ? (t % kv_cap) : t;
-            const float *kc = kv_cache + (size_t)ts * kv_stride;
-            for (int r = 0; r < kv_lora; r++) oh[r] += p * kc[r];
-        }
-    }
+    char what[160];
+    snprintf(what, sizeof what, "hc S=%d H=%d D=%d mode %d%s: rel %.2e, post weights %.2e", S, H, D, mode, norm ? " normed" : "", worst, wworst);
+    ck(ok && worst < 2e-5 && wworst < 2e-5, what);
+    T->free(bx); T->free(bp); T->free(by); T->free(bw); T->free(bpart);
 }
 
-static void cpu_router_topk_sigmoid(const float *logits, const float *bias,
-                                    int *top_ids, float *top_w,
-                                    int n_routed, int top_k,
-                                    int norm_topk_prob, float routed_scale) {
-    std::vector<uint8_t> used(n_routed, 0);
-    for (int k = 0; k < top_k; k++) {
-        int best_e = 0;
-        float best_s = -1e30f;
-        for (int e = 0; e < n_routed; e++) {
-            if (used[e]) continue;
-            float p = cpu_sigmoidf(logits[e]);
-            float s = p + (bias ? bias[e] : 0.0f);
-            if (s > best_s) { best_s = s; best_e = e; }
+/* ---- the step buffer ---- */
+static std::vector<int> step(int pos0, int S, int p0, int np, const int (*rp)[3], const int *mask) {
+    std::vector<int> st((size_t)CC_HY4_ST_ROW + 4 * (size_t)S, 0);
+    st[CC_HY4_ST_POS0] = pos0; st[1] = S; st[CC_HY4_ST_P0] = p0; st[CC_HY4_ST_NP] = np;
+    for (int s = 0; s < S; s++) {
+        for (int k = 0; k < 3; k++) st[CC_HY4_ST_ROW + 4 * s + k] = rp ? rp[s][k] : pos0 + s;
+        st[CC_HY4_ST_ROW + 4 * s + 3] = mask ? mask[s] : 0;
+    }
+    return st;
+}
+
+/* ---- engram ---- */
+static void test_engram(int S, int H, int D) {
+    const float eps = 1.1920929e-07f;
+    std::vector<float> kv = fvec((size_t)S * (H + 1) * D, 1.f), x = fvec((size_t)S * H * D, 1.f);
+    std::vector<float> b = fvec((size_t)(H + 1) * D, 0.2f), g = fvec((size_t)H * D, 1.f), hs = fvec((size_t)H * D, 0.3f), pg = fvec(D, 1.f);
+    std::vector<float> prm;
+    const int b_off = 0, g_off = b_off + (H + 1) * D, hs_off = g_off + H * D, pg_off = hs_off + H * D;
+    prm.insert(prm.end(), b.begin(), b.end()); prm.insert(prm.end(), g.begin(), g.end());
+    prm.insert(prm.end(), hs.begin(), hs.end()); prm.insert(prm.end(), pg.begin(), pg.end());
+    std::vector<int> mask(S, 0);
+    mask[S - 1] = 1;
+    std::vector<int> st = step(10, S, 0, 0, nullptr, mask.data());
+    CcBuf *bk = upf(kv), *bx = upf(x), *bp = upf(prm), *bs = upi(st);
+    CcHy4Engram p = {S, H, D, 0, 0, (H + 1) * D, 0, H * D, b_off, g_off, hs_off, pg_off, eps};
+    int ok = T->begin() && T->hy4_engram(bk, bp, bs, bx, &p) && T->submit(1);
+    std::vector<float> y = down(bx, (size_t)S * H * D), want = x;
+    std::vector<float> kvb((size_t)(H + 1) * D), sig(D), nx(D), nk(D);
+    for (int s = 0; s < S - 1; s++) {
+        for (int i = 0; i < (H + 1) * D; i++) kvb[i] = kv[(size_t)s * (H + 1) * D + i] + b[i];
+        rms(sig.data(), kvb.data() + (size_t)H * D, pg.data(), D, eps);
+        for (int h = 0; h < H; h++) {
+            float *xh = want.data() + ((size_t)s * H + h) * D;
+            rms(nx.data(), xh, nullptr, D, eps); rms(nk.data(), kvb.data() + (size_t)h * D, nullptr, D, eps);
+            double dot = 0;
+            for (int d = 0; d < D; d++) dot += (double)nx[d] * (double)nk[d] * (double)g[(size_t)h * D + d];
+            float fd = (float)dot * (1.0f / sqrtf((float)D)), mag = sqrtf(fabsf(fd) > 1e-6f ? fabsf(fd) : 1e-6f), gate = sigm(fd < 0 ? -mag : mag);
+            for (int d = 0; d < D; d++) xh[d] += sig[d] * (gate + hs[(size_t)h * D + d]);
         }
-        used[best_e] = 1;
-        top_ids[k] = best_e;
-        top_w[k] = cpu_sigmoidf(logits[best_e]);
     }
-    if (norm_topk_prob) {
-        float sum = 0.0f;
-        for (int k = 0; k < top_k; k++) sum += top_w[k];
-        float inv = 1.0f / (sum + 1e-20f);
-        for (int k = 0; k < top_k; k++) top_w[k] *= inv;
-    }
-    for (int k = 0; k < top_k; k++) top_w[k] *= routed_scale;
+    const double r = rel_to_max(y.data(), want.data(), y.size());
+    const int same = !memcmp(y.data() + (size_t)(S - 1) * H * D, x.data() + (size_t)(S - 1) * H * D, (size_t)H * D * 4);
+    char what[160];
+    snprintf(what, sizeof what, "engram S=%d H=%d D=%d: rel %.2e, the masked row %s", S, H, D, r, same ? "as it was" : "CHANGED");
+    ck(ok && r < 2e-5 && same, what);
+    T->free(bk); T->free(bx); T->free(bp); T->free(bs);
 }
 
-/* ---- Individual Kernel Tests ------------------------------------------------ */
-
-static int test_ihc(void) {
-    const int hc = 4, D = 1024, n_tot = hc * D;
-    const float rms_eps = 1e-5f, hc_eps = 1e-6f, hc_mag = 2.0f;
-
-    std::vector<float> h_xhc(n_tot), h_fn(2 * hc * n_tot), h_hfn(hc * n_tot);
-    std::vector<float> h_scale(2), h_base(2 * hc), h_y(D);
-    fill_rand(h_xhc, -1.5f, 1.5f);
-    fill_rand(h_fn, -0.05f, 0.05f);
-    fill_rand(h_hfn, -0.05f, 0.05f);
-    h_scale[0] = 0.8f; h_scale[1] = 1.2f;
-    fill_rand(h_base, -0.5f, 0.5f);
-    fill_rand(h_y, -1.0f, 1.0f);
-
-    std::vector<float> ref_cur(D), ref_post(hc), ref_head(D);
-    std::vector<float> ref_xhc_post = h_xhc;
-
-    cpu_ihc_pre(h_xhc.data(), h_fn.data(), nullptr, h_scale.data(), h_base.data(),
-                ref_cur.data(), ref_post.data(), hc, D, rms_eps, hc_eps, hc_mag);
-    cpu_ihc_post(ref_xhc_post.data(), h_y.data(), ref_post.data(), hc, D);
-    cpu_ihc_head(ref_xhc_post.data(), h_hfn.data(), nullptr, h_scale.data(), h_base.data(),
-                 ref_head.data(), hc, D, rms_eps, hc_eps);
-
-    float *d_xhc, *d_fn, *d_hfn, *d_scale, *d_base, *d_cur, *d_post, *d_y, *d_head;
-    CUDA_CHECK(cudaMalloc(&d_xhc, n_tot * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_fn, 2 * hc * n_tot * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_hfn, hc * n_tot * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_scale, 2 * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_base, 2 * hc * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_cur, D * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_post, hc * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_y, D * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_head, D * sizeof(float)));
-
-    CUDA_CHECK(cudaMemcpy(d_xhc, h_xhc.data(), n_tot * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_fn, h_fn.data(), 2 * hc * n_tot * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_hfn, h_hfn.data(), hc * n_tot * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_scale, h_scale.data(), 2 * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_base, h_base.data(), 2 * hc * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_y, h_y.data(), D * sizeof(float), cudaMemcpyHostToDevice));
-
-    CUDA_CHECK(hy4c_launch_ihc_pre(d_xhc, d_fn, nullptr, d_scale, d_base,
-                                   d_cur, d_post, hc, D, rms_eps, hc_eps, hc_mag, 0));
-    CUDA_CHECK(hy4c_launch_ihc_post(d_xhc, d_y, d_post, hc, D, 0));
-    CUDA_CHECK(hy4c_launch_ihc_head(d_xhc, d_hfn, nullptr, d_scale, d_base,
-                                    d_head, hc, D, rms_eps, hc_eps, 0));
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    std::vector<float> got_cur(D), got_post(hc), got_xhc(n_tot), got_head(D);
-    CUDA_CHECK(cudaMemcpy(got_cur.data(), d_cur, D * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_post.data(), d_post, hc * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_xhc.data(), d_xhc, n_tot * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_head.data(), d_head, D * sizeof(float), cudaMemcpyDeviceToHost));
-
-    float err_pre  = std::max(max_abs_diff(got_cur.data(), ref_cur.data(), D),
-                              max_abs_diff(got_post.data(), ref_post.data(), hc));
-    float err_post = max_abs_diff(got_xhc.data(), ref_xhc_post.data(), n_tot);
-    float err_head = max_abs_diff(got_head.data(), ref_head.data(), D);
-
-    printf("[%s] hy4c_ihc_pre_k  : max_abs_err = %.3e\n", (err_pre < 1e-5f) ? "PASS" : "FAIL", err_pre);
-    printf("[%s] hy4c_ihc_post_k : max_abs_err = %.3e\n", (err_post < 1e-5f) ? "PASS" : "FAIL", err_post);
-    printf("[%s] hy4c_ihc_head_k : max_abs_err = %.3e\n", (err_head < 1e-5f) ? "PASS" : "FAIL", err_head);
-
-    cudaFree(d_xhc); cudaFree(d_fn); cudaFree(d_hfn); cudaFree(d_scale);
-    cudaFree(d_base); cudaFree(d_cur); cudaFree(d_post); cudaFree(d_y); cudaFree(d_head);
-
-    return (err_pre < 1e-5f && err_post < 1e-5f && err_head < 1e-5f) ? 0 : 1;
+/* ---- rope ---- */
+static void test_rope(int S, int nseg, int seg, int r_off, int R, int pos0, int picture) {
+    std::vector<float> x = fvec((size_t)S * nseg * seg, 1.f), want = x, f = freqs(1e7f, R);
+    std::vector<int> rp((size_t)S * 3);
+    for (int s = 0; s < S; s++) for (int k = 0; k < 3; k++) rp[(size_t)s * 3 + k] = pos0 + s + (picture ? (int)(rnd() % 37) * k : 0);
+    std::vector<int> st = step(pos0, S, 0, 0, (const int (*)[3])rp.data(), nullptr);
+    CcBuf *bx = upf(x), *bp = upf(f), *bs = upi(st);
+    CcHy4Rope p = {S, nseg, 0, 0, nseg * seg, seg, r_off, R, 0, SEC[1], SEC[2]};
+    int ok = T->begin() && T->hy4_rope(bx, bp, bs, &p) && T->submit(1);
+    std::vector<float> y = down(bx, x.size());
+    for (int s = 0; s < S; s++) for (int j = 0; j < nseg; j++) rope3(want.data() + ((size_t)s * nseg + j) * seg + r_off, R, rp.data() + (size_t)s * 3, 1e7f, SEC);
+    const double r = rel_to_max(y.data(), want.data(), y.size());
+    char what[160];
+    snprintf(what, sizeof what, "rope S=%d %d segments of %d, %d turned from %d, positions from %d%s: rel %.2e", S, nseg, seg, R, r_off, pos0,
+             picture ? " (a picture's)" : "", r);
+    ck(ok && r < 2e-6, what);
+    T->free(bx); T->free(bp); T->free(bs);
 }
 
-static int test_rope(void) {
-    const int nh = 32, qk_nope = 128, qk_rope = 64, qk_dim = qk_nope + qk_rope;
-    const float thetas[2] = { 10000000.0f, 10000.0f };
-    const int positions[2] = { 137, 519 };
-    float worst = 0.0f;
-
-    for (int c = 0; c < 2; c++) {
-        std::vector<float> h_q(nh * qk_dim), h_k(qk_rope);
-        fill_rand(h_q, -2.0f, 2.0f);
-        fill_rand(h_k, -2.0f, 2.0f);
-
-        std::vector<float> ref_q = h_q, ref_k = h_k;
-        for (int h = 0; h < nh; h++)
-            cpu_rope_interleaved(ref_q.data() + (size_t)h * qk_dim + qk_nope, qk_rope, positions[c], thetas[c]);
-        cpu_rope_interleaved(ref_k.data(), qk_rope, positions[c], thetas[c]);
-
-        float *d_q, *d_k;
-        CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_k, h_k.size() * sizeof(float)));
-        CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice));
-
-        CUDA_CHECK(hy4c_launch_rope_interleaved(d_q + qk_nope, nh, qk_dim, d_k,
-                                                qk_rope, positions[c], nullptr, thetas[c], 0));
-        CUDA_CHECK(cudaDeviceSynchronize());
-
-        std::vector<float> got_q(h_q.size()), got_k(h_k.size());
-        CUDA_CHECK(cudaMemcpy(got_q.data(), d_q, h_q.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(got_k.data(), d_k, h_k.size() * sizeof(float), cudaMemcpyDeviceToHost));
-
-        float eq = max_abs_diff(got_q.data(), ref_q.data(), h_q.size());
-        float ek = max_abs_diff(got_k.data(), ref_k.data(), h_k.size());
-        worst = std::max(worst, std::max(eq, ek));
-
-        cudaFree(d_q); cudaFree(d_k);
+/* ---- kv ---- */
+static void test_kv(int S, int K, int R, int pos0, int cap, int slots) {
+    const int KR = K + R;
+    std::vector<float> x = fvec((size_t)S * KR, 1.f), nw = fvec(K, 1.f), f = freqs(1e4f, R), prm = nw;
+    prm.insert(prm.end(), f.begin(), f.end());
+    std::vector<int> st = step(pos0, S, 0, 0, nullptr, nullptr);
+    CcBuf *bx = upf(x), *bp = upf(prm), *bs = upi(st), *bkv = T->buf((size_t)slots * KR * 4, CC_DEV), *bd = T->buf((size_t)S * KR * 4, CC_DEV);
+    void *kv = (void *)T->dev_addr(bkv);
+    CcHy4Kv p = {S, K, R, 0, 0, KR, 0, K, SEC[1], SEC[2], cap, 0, KR, 1e-5f};
+    int ok = kv && T->begin() && T->zero(bkv, 0, (size_t)slots * KR) && T->hy4_kv(bx, bp, bs, kv, bd, &p) && T->submit(1);
+    std::vector<float> c = down(bkv, (size_t)slots * KR), d = down(bd, (size_t)S * KR), want(KR);
+    double worst = 0; int same = 1;
+    for (int s = 0; s < S; s++) {
+        const int pos = pos0 + s, slot = cap ? pos % cap : pos, p3[3] = {pos, pos, pos};
+        rms(want.data(), x.data() + (size_t)s * KR, nw.data(), K, 1e-5f);
+        memcpy(want.data() + K, x.data() + (size_t)s * KR + K, (size_t)R * 4);
+        rope3(want.data() + K, R, p3, 1e4f, SEC);
+        worst = fmax(worst, rel_to_max(c.data() + (size_t)slot * KR, want.data(), KR));
+        same &= !memcmp(c.data() + (size_t)slot * KR, d.data() + (size_t)s * KR, (size_t)KR * 4);
     }
-    printf("[%s] hy4c_rope_interleaved_k (sparse 1e7 & SWA 1e4): max_abs_err = %.3e\n",
-           (worst < 1e-5f) ? "PASS" : "FAIL", worst);
-    return (worst < 1e-5f) ? 0 : 1;
+    char what[160];
+    snprintf(what, sizeof what, "kv S=%d K=%d R=%d from %d%s: rel %.2e, the host's copy %s", S, K, R, pos0, cap ? " on a ring" : "", worst,
+             same ? "the same" : "DIFFERENT");
+    ck(ok && worst < 2e-5 && same, what);
+    T->free(bx); T->free(bp); T->free(bs); T->free(bkv); T->free(bd);
 }
 
-static int test_mla_decode(void) {
-    const int nh = 16, kv_lora = 512, qk_nope = 128, qk_rope = 64;
-    const int qk_dim = qk_nope + qk_rope;
-    const int kv_stride = kv_lora + qk_rope;
-    const float kq_scale = 1.0f / sqrtf((float)qk_dim);
+/* ---- put ---- */
+static void test_put(int S, int W, int pos0, int cap) {
+    const int slots = cap ? cap : pos0 + S, y_row = W + 3;
+    std::vector<float> x = fvec((size_t)S * W, 1.f);
+    std::vector<int> st = step(pos0, S, 0, 0, nullptr, nullptr);
+    CcBuf *bx = upf(x), *bs = upi(st), *by = T->buf((size_t)slots * y_row * 4 + 8, CC_DEV);
+    CcHy4Put p = {S, W, 0, 0, W, 2, y_row, cap};
+    int ok = T->begin() && T->zero(by, 0, (size_t)slots * y_row + 2) && T->hy4_put(bx, bs, by, &p) && T->submit(1);
+    std::vector<float> y = down(by, (size_t)slots * y_row + 2);
+    int same = 1;
+    for (int s = 0; s < S; s++) {
+        const int slot = cap ? (pos0 + s) % cap : pos0 + s;
+        same &= !memcmp(y.data() + 2 + (size_t)slot * y_row, x.data() + (size_t)s * W, (size_t)W * 4);
+    }
+    char what[96];
+    snprintf(what, sizeof what, "put S=%d W=%d from %d%s", S, W, pos0, cap ? " on a ring" : "");
+    ck(ok && same, what);
+    T->free(bx); T->free(bs); T->free(by);
+}
 
-    /* Case A: Full causal + learnable sink (pos=63, kv_cap=128)
-     * Case B: SWA ring wrap-around + learnable sink (swa_window=32, kv_cap=32, pos=75)
-     * Case C: DSA sparse index mask + learnable sink (n_sel=20 out of 100) */
-    float worst = 0.0f;
-
-    for (int mode = 0; mode < 3; mode++) {
-        int is_swa = (mode == 1) ? 1 : 0;
-        int swa_win = (mode == 1) ? 32 : 512;
-        int kv_cap = (mode == 1) ? 32 : 128;
-        int pos = (mode == 0) ? 63 : ((mode == 1) ? 75 : 99);
-
-        std::vector<float> h_qa(nh * kv_lora), h_qall(nh * qk_dim);
-        std::vector<float> h_kv(kv_cap * kv_stride), h_sinks(nh);
-        fill_rand(h_qa, -0.5f, 0.5f);
-        fill_rand(h_qall, -0.5f, 0.5f);
-        fill_rand(h_kv, -0.5f, 0.5f);
-        fill_rand(h_sinks, -1.0f, 2.0f);
-
-        std::vector<int> h_sel;
-        if (mode == 2) {
-            int picks[20] = { 0, 1, 2, 3, 12, 13, 14, 15, 40, 41, 42, 43, 64, 65, 66, 67, 96, 97, 98, 99 };
-            h_sel.assign(picks, picks + 20);
+/* ---- pool ---- */
+static void test_pool(int ID, int kp, int R, int p0, int np) {
+    const int rows = (p0 + np) * kp, vg_row = 2 * ID;
+    std::vector<float> vg = fvec((size_t)rows * vg_row, 1.f), ape = fvec((size_t)kp * ID, 0.5f), pn = fvec(ID, 1.f), f = freqs(1e7f, R), prm;
+    const int ape_off = 0, nw_off = kp * ID, f_off = nw_off + ID;
+    prm.insert(prm.end(), ape.begin(), ape.end()); prm.insert(prm.end(), pn.begin(), pn.end()); prm.insert(prm.end(), f.begin(), f.end());
+    std::vector<int> rp((size_t)rows * 4, 0);
+    for (int t = 0; t < rows; t++) { rp[(size_t)t * 4] = t; rp[(size_t)t * 4 + 1] = t + 3; rp[(size_t)t * 4 + 2] = t + 7; }
+    std::vector<int> st = step(0, 1, p0, np, nullptr, nullptr);
+    CcBuf *bv = upf(vg), *bp = upf(prm), *bs = upi(st), *br = upi(rp), *bk = T->buf((size_t)(p0 + np) * ID * 4, CC_DEV);
+    CcHy4Pool p = {np + 2, ID, kp, R, vg_row, ape_off, nw_off, f_off, SEC[1], SEC[2], 1e-5f};
+    int ok = T->begin() && T->zero(bk, 0, (size_t)(p0 + np) * ID) && T->hy4_pool(bv, bp, bs, br, bk, &p) && T->submit(1);
+    std::vector<float> k = down(bk, (size_t)(p0 + np) * ID), want(ID);
+    double worst = 0; int untouched = 1;
+    for (int g = 0; g < p0; g++) for (int d = 0; d < ID; d++) untouched &= k[(size_t)g * ID + d] == 0.f;
+    for (int g = p0; g < p0 + np; g++) {
+        for (int d = 0; d < ID; d++) {
+            float lg[16], lmax = -1e30f;
+            for (int j = 0; j < kp; j++) { lg[j] = vg[(size_t)(g * kp + j) * vg_row + ID + d] + ape[j * ID + d]; if (lg[j] > lmax) lmax = lg[j]; }
+            float den = 0;
+            for (int j = 0; j < kp; j++) { lg[j] = expf(lg[j] - lmax); den += lg[j]; }
+            float acc = 0;
+            for (int j = 0; j < kp; j++) acc += (lg[j] / den) * vg[(size_t)(g * kp + j) * vg_row + d];
+            want[d] = acc;
         }
-
-        std::vector<float> ref_o(nh * kv_lora);
-        cpu_mla_decode(h_qa.data(), h_qall.data() + qk_nope, h_kv.data(),
-                       h_sinks.data(), h_sel.empty() ? nullptr : h_sel.data(),
-                       ref_o.data(), nh, kv_lora, qk_rope, qk_dim,
-                       is_swa, swa_win, kv_cap, pos, (int)h_sel.size(), kq_scale);
-
-        float *d_qa, *d_qall, *d_kv, *d_sinks, *d_o;
-        int *d_sel = nullptr;
-        CUDA_CHECK(cudaMalloc(&d_qa, h_qa.size() * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_qall, h_qall.size() * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_kv, h_kv.size() * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_sinks, h_sinks.size() * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_o, ref_o.size() * sizeof(float)));
-        CUDA_CHECK(cudaMemcpy(d_qa, h_qa.data(), h_qa.size() * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_qall, h_qall.data(), h_qall.size() * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_kv, h_kv.data(), h_kv.size() * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_sinks, h_sinks.data(), h_sinks.size() * sizeof(float), cudaMemcpyHostToDevice));
-        if (!h_sel.empty()) {
-            CUDA_CHECK(cudaMalloc(&d_sel, h_sel.size() * sizeof(int)));
-            CUDA_CHECK(cudaMemcpy(d_sel, h_sel.data(), h_sel.size() * sizeof(int), cudaMemcpyHostToDevice));
-        }
-
-        CUDA_CHECK(hy4c_launch_mla_decode(
-            d_qa, d_qall + qk_nope, d_kv, d_sinks, d_sel, d_o,
-            nh, kv_lora, qk_rope, qk_dim, is_swa, swa_win, kv_cap,
-            pos, nullptr, (int)h_sel.size(), nullptr, kq_scale, 0));
-        CUDA_CHECK(cudaDeviceSynchronize());
-
-        std::vector<float> got_o(ref_o.size());
-        CUDA_CHECK(cudaMemcpy(got_o.data(), d_o, got_o.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        float err = max_abs_diff(got_o.data(), ref_o.data(), ref_o.size());
-        worst = std::max(worst, err);
-
-        const char *mname[3] = { "full+sink", "SWA-ring+sink", "DSA-sparse+sink" };
-        printf("[%s] hy4c_mla_decode_k (%s): max_abs_err = %.3e\n",
-               (err < 1e-5f) ? "PASS" : "FAIL", mname[mode], err);
-
-        cudaFree(d_qa); cudaFree(d_qall); cudaFree(d_kv); cudaFree(d_sinks); cudaFree(d_o);
-        if (d_sel) cudaFree(d_sel);
+        rms(want.data(), want.data(), pn.data(), ID, 1e-5f);
+        const int p3[3] = {g * kp, g * kp + 3, g * kp + 7};
+        rope3(want.data() + ID - R, R, p3, 1e7f, SEC);
+        worst = fmax(worst, rel_to_max(k.data() + (size_t)g * ID, want.data(), ID));
     }
-    return (worst < 1e-5f) ? 0 : 1;
+    char what[160];
+    snprintf(what, sizeof what, "pool ID=%d kpool %d groups %d..%d: rel %.2e%s", ID, kp, p0, p0 + np - 1, worst, untouched ? "" : ", an earlier group CHANGED");
+    ck(ok && worst < 2e-5 && untouched, what);
+    T->free(bv); T->free(bp); T->free(bs); T->free(br); T->free(bk);
 }
 
-static int test_sigmoid_gate_and_swiglu(void) {
-    const int n = 4096;
-    std::vector<float> h_out(n), h_gate(n), h_up(n);
-    fill_rand(h_out, -3.0f, 3.0f);
-    fill_rand(h_gate, -25.0f, 25.0f);
-    fill_rand(h_up, -25.0f, 25.0f);
-
-    /* Sigmoid gate CPU ref */
-    std::vector<float> ref_sig = h_out;
-    for (int i = 0; i < n; i++) ref_sig[i] *= cpu_sigmoidf(h_gate[i]);
-
-    /* Clamped SwiGLU CPU ref (limit=10.0f) */
-    const float lim = 10.0f;
-    std::vector<float> ref_swi(n);
-    for (int i = 0; i < n; i++) {
-        float g = h_gate[i], u = h_up[i];
-        if (g >  lim) g =  lim;
-        if (u >  lim) u =  lim;
-        if (u < -lim) u = -lim;
-        ref_swi[i] = cpu_siluf(g) * u;
-    }
-
-    float *d_out, *d_gate, *d_up, *d_swi;
-    CUDA_CHECK(cudaMalloc(&d_out, n * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_gate, n * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_up, n * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_swi, n * sizeof(float)));
-    CUDA_CHECK(cudaMemcpy(d_out, h_out.data(), n * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_gate, h_gate.data(), n * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_up, h_up.data(), n * sizeof(float), cudaMemcpyHostToDevice));
-
-    CUDA_CHECK(hy4c_launch_sigmoid_gate(d_out, d_gate, n, 0));
-    CUDA_CHECK(hy4c_launch_swiglu_clamped(d_swi, d_gate, d_up, n, lim, 0));
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    std::vector<float> got_sig(n), got_swi(n);
-    CUDA_CHECK(cudaMemcpy(got_sig.data(), d_out, n * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_swi.data(), d_swi, n * sizeof(float), cudaMemcpyDeviceToHost));
-
-    float err_sig = max_abs_diff(got_sig.data(), ref_sig.data(), n);
-    float err_swi = max_abs_diff(got_swi.data(), ref_swi.data(), n);
-    printf("[%s] hy4c_sigmoid_gate_k   : max_abs_err = %.3e\n", (err_sig < 1e-5f) ? "PASS" : "FAIL", err_sig);
-    printf("[%s] hy4c_swiglu_clamped_k : max_abs_err = %.3e\n", (err_swi < 1e-5f) ? "PASS" : "FAIL", err_swi);
-
-    cudaFree(d_out); cudaFree(d_gate); cudaFree(d_up); cudaFree(d_swi);
-    return (err_sig < 1e-5f && err_swi < 1e-5f) ? 0 : 1;
+/* ---- sel ---- */
+/* hy4_flash.c's choice on given scores: the keep best groups (the earlier on a tie) in group order, then the tail */
+static std::vector<int> ref_pick(const float *sc, int pos, int kp, int keep, int tail) {
+    std::vector<int> L;
+    const int cg = pos / kp, nh = cg;
+    if (nh <= keep) { for (int t = 0; t <= pos; t++) L.push_back(t); return L; }
+    std::vector<float> v(sc, sc + nh);
+    std::nth_element(v.begin(), v.begin() + (keep - 1), v.end(), std::greater<float>());
+    const float thr = v[keep - 1];
+    int above = 0;
+    for (int g = 0; g < nh; g++) above += sc[g] > thr;
+    int ties = keep - above;
+    for (int g = 0; g < nh; g++) if (sc[g] > thr || (sc[g] == thr && ties-- > 0)) for (int k = 0; k < kp; k++) L.push_back(g * kp + k);
+    if (tail) for (int t = cg * kp; t <= pos; t++) L.push_back(t);
+    return L;
 }
-
-static int test_router_topk(void) {
-    const int n_routed = 512, top_k = 16;
-    const float routed_scale = 2.5f;
-    std::vector<float> h_logits(n_routed), h_bias(n_routed);
-    fill_rand(h_logits, -4.0f, 4.0f);
-    fill_rand(h_bias, -0.5f, 0.5f);
-
-    std::vector<int> ref_ids(top_k);
-    std::vector<float> ref_w(top_k);
-    cpu_router_topk_sigmoid(h_logits.data(), h_bias.data(),
-                            ref_ids.data(), ref_w.data(),
-                            n_routed, top_k, 1, routed_scale);
-
-    float *d_logits, *d_bias, *d_tw;
-    int *d_ids;
-    CUDA_CHECK(cudaMalloc(&d_logits, n_routed * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_bias, n_routed * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_ids, top_k * sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&d_tw, top_k * sizeof(float)));
-    CUDA_CHECK(cudaMemcpy(d_logits, h_logits.data(), n_routed * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_bias, h_bias.data(), n_routed * sizeof(float), cudaMemcpyHostToDevice));
-
-    CUDA_CHECK(hy4c_launch_router_topk_sigmoid(
-        d_logits, d_bias, d_ids, d_tw, n_routed, top_k, 1, routed_scale, 0));
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    std::vector<int> got_ids(top_k);
-    std::vector<float> got_w(top_k);
-    CUDA_CHECK(cudaMemcpy(got_ids.data(), d_ids, top_k * sizeof(int), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_w.data(), d_tw, top_k * sizeof(float), cudaMemcpyDeviceToHost));
-
-    int id_mismatch = 0;
-    for (int k = 0; k < top_k; k++) {
-        if (got_ids[k] != ref_ids[k]) id_mismatch++;
-    }
-    float err_w = max_abs_diff(got_w.data(), ref_w.data(), top_k);
-    printf("[%s] hy4c_router_topk_sigmoid_k (K=16/512): id_mismatch=%d, max_abs_err=%.3e\n",
-           (id_mismatch == 0 && err_w < 1e-5f) ? "PASS" : "FAIL", id_mismatch, err_w);
-
-    cudaFree(d_logits); cudaFree(d_bias); cudaFree(d_ids); cudaFree(d_tw);
-    return (id_mismatch == 0 && err_w < 1e-5f) ? 0 : 1;
-}
-
-/* ---- CUDA Graph Capture + 10 Replays with Dynamic pos ----------------------- */
-
-static int test_cuda_graph_replays(void) {
-    /* Full mini decode chain exercising dynamic d_pos across 1 capture + 10 replays
-     * with SWA ring wrap-around (swa_window = 6, kv_cap = 6, pos = 0..10). */
-    const int hc = 4, D = 512, n_tot = hc * D;
-    const int nh = 8, kv_lora = 512, qk_nope = 64, qk_rope = 64, qk_dim = qk_nope + qk_rope;
-    const int kv_stride = kv_lora + qk_rope;
-    const int swa_win = 6, kv_cap = 6;
-    const int n_routed = 512, top_k = 16;
-    const float kq_scale = 1.0f / sqrtf((float)qk_dim);
-    const float rope_theta = 10000.0f;
-
-    /* Prepare constant weights and per-step inputs */
-    std::vector<float> h_xhc0(n_tot), h_fn(2 * hc * n_tot), h_scale(2), h_base(2 * hc);
-    std::vector<float> h_qabs(nh * kv_lora), h_qall_init(nh * qk_dim), h_kva_init(kv_stride);
-    std::vector<float> h_sinks(nh), h_gate(nh * kv_lora), h_up(nh * kv_lora);
-    std::vector<float> h_rlogits(n_routed), h_rbias(n_routed);
-
-    fill_rand(h_xhc0, -1.0f, 1.0f);
-    fill_rand(h_fn, -0.05f, 0.05f);
-    h_scale[0] = 0.9f; h_scale[1] = 1.1f;
-    fill_rand(h_base, -0.3f, 0.3f);
-    fill_rand(h_qabs, -0.5f, 0.5f);
-    fill_rand(h_qall_init, -0.5f, 0.5f);
-    fill_rand(h_kva_init, -0.5f, 0.5f);
-    fill_rand(h_sinks, -0.5f, 1.5f);
-    fill_rand(h_gate, -12.0f, 12.0f);
-    fill_rand(h_up, -12.0f, 12.0f);
-    fill_rand(h_rlogits, -3.0f, 3.0f);
-    fill_rand(h_rbias, -0.4f, 0.4f);
-
-    /* Allocate two identical GPU state sets: A = CUDA Graph, B = Direct (uncaptured) */
-    struct GpuState {
-        float *xhc, *fn, *scale, *base, *cur, *post;
-        float *qabs, *qall, *kva, *kv_cache, *sinks, *olat, *gate, *up, *swi;
-        float *rlogits, *rbias, *tw;
-        int *tids;
-    } A{}, B{};
-
-    auto alloc_state = [&](GpuState &s) {
-        CUDA_CHECK(cudaMalloc(&s.xhc, n_tot * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.fn, 2 * hc * n_tot * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.scale, 2 * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.base, 2 * hc * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.cur, D * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.post, hc * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.qabs, nh * kv_lora * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.qall, nh * qk_dim * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.kva, kv_stride * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.kv_cache, kv_cap * kv_stride * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.sinks, nh * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.olat, nh * kv_lora * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.gate, nh * kv_lora * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.up, nh * kv_lora * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.swi, nh * kv_lora * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.rlogits, n_routed * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.rbias, n_routed * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&s.tids, top_k * sizeof(int)));
-        CUDA_CHECK(cudaMalloc(&s.tw, top_k * sizeof(float)));
-
-        CUDA_CHECK(cudaMemcpy(s.xhc, h_xhc0.data(), n_tot * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(s.fn, h_fn.data(), 2 * hc * n_tot * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(s.scale, h_scale.data(), 2 * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(s.base, h_base.data(), 2 * hc * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(s.qabs, h_qabs.data(), nh * kv_lora * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemset(s.kv_cache, 0, kv_cap * kv_stride * sizeof(float)));
-        CUDA_CHECK(cudaMemcpy(s.sinks, h_sinks.data(), nh * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(s.gate, h_gate.data(), nh * kv_lora * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(s.up, h_up.data(), nh * kv_lora * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(s.rlogits, h_rlogits.data(), n_routed * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(s.rbias, h_rbias.data(), n_routed * sizeof(float), cudaMemcpyHostToDevice));
-    };
-    auto free_state = [&](GpuState &s) {
-        cudaFree(s.xhc); cudaFree(s.fn); cudaFree(s.scale); cudaFree(s.base);
-        cudaFree(s.cur); cudaFree(s.post); cudaFree(s.qabs); cudaFree(s.qall);
-        cudaFree(s.kva); cudaFree(s.kv_cache); cudaFree(s.sinks); cudaFree(s.olat);
-        cudaFree(s.gate); cudaFree(s.up); cudaFree(s.swi); cudaFree(s.rlogits);
-        cudaFree(s.rbias); cudaFree(s.tids); cudaFree(s.tw);
-    };
-    alloc_state(A);
-    alloc_state(B);
-
-    Hy4CcGraph graph;
-    if (hy4cc_graph_init(&graph, nullptr) != 0) {
-        fprintf(stderr, "hy4cc_graph_init failed\n");
-        return 1;
-    }
-    graph.enabled = 1; /* ensure graph capture is active for test */
-
-    cudaStream_t direct_stream;
-    CUDA_CHECK(cudaStreamCreateWithFlags(&direct_stream, cudaStreamNonBlocking));
-
-    auto enqueue_chain = [&](GpuState &s, int pos_imm, const int *d_pos, cudaStream_t st) {
-        hy4c_launch_ihc_pre(s.xhc, s.fn, nullptr, s.scale, s.base,
-                            s.cur, s.post, hc, D, 1e-5f, 1e-6f, 2.0f, st);
-        hy4c_launch_rope_interleaved(s.qall + qk_nope, nh, qk_dim, s.kva + kv_lora,
-                                     qk_rope, pos_imm, d_pos, rope_theta, st);
-        hy4c_launch_kv_cache_write(s.kv_cache, s.kva, kv_stride, 1, kv_cap, pos_imm, d_pos, st);
-        hy4c_launch_mla_decode(s.qabs, s.qall + qk_nope, s.kv_cache, s.sinks, nullptr, s.olat,
-                               nh, kv_lora, qk_rope, qk_dim, 1, swa_win, kv_cap,
-                               pos_imm, d_pos, 0, nullptr, kq_scale, st);
-        hy4c_launch_sigmoid_gate(s.olat, s.gate, nh * kv_lora, st);
-        hy4c_launch_ihc_post(s.xhc, s.olat, s.post, hc, D, st);
-        hy4c_launch_swiglu_clamped(s.swi, s.gate, s.up, nh * kv_lora, 10.0f, st);
-        hy4c_launch_router_topk_sigmoid(s.rlogits, s.rbias, s.tids, s.tw,
-                                        n_routed, top_k, 1, 2.5f, st);
-    };
-
-    int total_bit_mismatches = 0;
-    const uint64_t shape_key = 0x4859344752415048ULL;
-
-    /* 1 capture (pos=0) + 10 replays (pos=1..10) = 11 steps total */
-    for (int pos = 0; pos <= 10; pos++) {
-        /* Vary per-step inputs before each replay (outside graph) */
-        std::vector<float> step_qall = h_qall_init, step_kva = h_kva_init;
-        for (size_t i = 0; i < step_qall.size(); i++) step_qall[i] += 0.03f * (float)pos;
-        for (size_t i = 0; i < step_kva.size(); i++)  step_kva[i]  -= 0.02f * (float)pos;
-
-        CUDA_CHECK(cudaMemcpyAsync(A.qall, step_qall.data(), step_qall.size() * sizeof(float),
-                                   cudaMemcpyHostToDevice, graph.stream));
-        CUDA_CHECK(cudaMemcpyAsync(A.kva, step_kva.data(), step_kva.size() * sizeof(float),
-                                   cudaMemcpyHostToDevice, graph.stream));
-
-        Hy4CcStepParams sp{};
-        sp.pos = pos;
-        sp.kv_len = (pos + 1 < swa_win) ? (pos + 1) : swa_win;
-        sp.n_sel = 0;
-        sp.token_id = 100 + pos;
-
-        Hy4CcGraphStatus st = hy4cc_graph_begin_or_replay(&graph, shape_key, &sp);
-        if (pos == 0 && st != HY4CC_GRAPH_CAPTURE) {
-            fprintf(stderr, "Expected HY4CC_GRAPH_CAPTURE at pos=0, got %d\n", (int)st);
-            return 1;
-        }
-        if (pos > 0 && st != HY4CC_GRAPH_REPLAYED) {
-            fprintf(stderr, "Expected HY4CC_GRAPH_REPLAYED at pos=%d, got %d\n", pos, (int)st);
-            return 1;
-        }
-        if (st == HY4CC_GRAPH_CAPTURE) {
-            enqueue_chain(A, 0, hy4cc_graph_d_pos(&graph), graph.stream);
-            if (hy4cc_graph_end(&graph) != 0) {
-                fprintf(stderr, "hy4cc_graph_end failed\n");
-                return 1;
+static void test_sel(int S, int IH, int ID, int kp, int keep, int tail, int pos0, int dup) {
+    const int gmax = (pos0 + S) / kp + 1, lcap = (keep + 1) * kp + 4;
+    std::vector<float> q = fvec((size_t)S * IH * ID, 1.f), w = fvec((size_t)S * IH, 1.f), pk = fvec((size_t)gmax * ID, 1.f);
+    if (dup) for (int g = 1; g < gmax; g += 3) memcpy(pk.data() + (size_t)g * ID, pk.data(), (size_t)ID * 4);   /* equal scores: the ties */
+    std::vector<int> st = step(pos0, S, 0, 0, nullptr, nullptr);
+    CcBuf *bq = upf(q), *bw = upf(w), *bk = upf(pk), *bs = upi(st), *bsc = T->buf((size_t)S * gmax * 4, CC_DEV), *bl = T->buf((size_t)S * (lcap + 1) * 4, CC_DEV);
+    const float ws = 1.0f / sqrtf((float)(ID * IH));
+    CcHy4Sel p = {S, IH, ID, kp, keep, tail, 0, 0, IH * ID, 0, IH, gmax, gmax, lcap + 1, ws};
+    int ok = T->begin() && T->zero(bsc, 0, (size_t)S * gmax) && T->hy4_sel(bq, bw, bk, bs, bsc, bl, &p) && T->submit(1);
+    std::vector<float> sc = down(bsc, (size_t)S * gmax);
+    std::vector<int> L = downi(bl, (size_t)S * (lcap + 1));
+    double worst = 0; int same = 1, rows_whole = 0;
+    for (int s = 0; s < S && ok; s++) {
+        const int pos = pos0 + s, nh = pos / kp;
+        if (nh > keep) {
+            std::vector<float> want(nh);
+            for (int g = 0; g < nh; g++) {
+                float tot = 0;
+                for (int h = 0; h < IH; h++) {
+                    float dt = 0;
+                    for (int d = 0; d < ID; d++) dt += q[((size_t)s * IH + h) * ID + d] * pk[(size_t)g * ID + d];
+                    if (dt > 0) tot += dt * (w[(size_t)s * IH + h] * ws);
+                }
+                want[g] = tot;
             }
-        }
+            worst = fmax(worst, rel_to_max(sc.data() + (size_t)s * gmax, want.data(), nh));
+        } else rows_whole++;
+        std::vector<int> r = ref_pick(sc.data() + (size_t)s * gmax, pos, kp, keep, tail);
+        const int *got = L.data() + (size_t)s * (lcap + 1);
+        same &= got[0] == (int)r.size() && !memcmp(got + 1, r.data(), r.size() * 4);
+    }
+    char what[200];
+    snprintf(what, sizeof what, "sel S=%d IH=%d ID=%d kpool %d keep %d%s from %d%s: scores rel %.2e, lists %s (%d rows whole)", S, IH, ID, kp, keep,
+             tail ? " tail" : "", pos0, dup ? " with ties" : "", worst, same ? "the CPU's" : "DIFFERENT", rows_whole);
+    ck(ok && worst < 2e-5 && same, what);
+    T->free(bq); T->free(bw); T->free(bk); T->free(bs); T->free(bsc); T->free(bl);
+}
 
-        /* Direct uncaptured run on B with identical inputs and immediate pos */
-        CUDA_CHECK(cudaMemcpyAsync(B.qall, step_qall.data(), step_qall.size() * sizeof(float),
-                                   cudaMemcpyHostToDevice, direct_stream));
-        CUDA_CHECK(cudaMemcpyAsync(B.kva, step_kva.data(), step_kva.size() * sizeof(float),
-                                   cudaMemcpyHostToDevice, direct_stream));
-        enqueue_chain(B, pos, nullptr, direct_stream);
-
-        CUDA_CHECK(cudaStreamSynchronize(graph.stream));
-        CUDA_CHECK(cudaStreamSynchronize(direct_stream));
-
-        /* Verify bit-exact match on olat, xhc, swi, tids, tw */
-        std::vector<float> a_olat(nh * kv_lora), b_olat(nh * kv_lora);
-        std::vector<float> a_xhc(n_tot), b_xhc(n_tot);
-        std::vector<float> a_swi(nh * kv_lora), b_swi(nh * kv_lora);
-        std::vector<int>   a_ids(top_k), b_ids(top_k);
-        std::vector<float> a_tw(top_k), b_tw(top_k);
-
-        CUDA_CHECK(cudaMemcpy(a_olat.data(), A.olat, a_olat.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(b_olat.data(), B.olat, b_olat.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(a_xhc.data(),  A.xhc,  a_xhc.size() * sizeof(float),  cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(b_xhc.data(),  B.xhc,  b_xhc.size() * sizeof(float),  cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(a_swi.data(),  A.swi,  a_swi.size() * sizeof(float),  cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(b_swi.data(),  B.swi,  b_swi.size() * sizeof(float),  cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(a_ids.data(),  A.tids, a_ids.size() * sizeof(int),    cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(b_ids.data(),  B.tids, b_ids.size() * sizeof(int),    cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(a_tw.data(),   A.tw,   a_tw.size() * sizeof(float),   cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(b_tw.data(),   B.tw,   b_tw.size() * sizeof(float),   cudaMemcpyDeviceToHost));
-
-        if (memcmp(a_olat.data(), b_olat.data(), a_olat.size() * sizeof(float)) != 0 ||
-            memcmp(a_xhc.data(),  b_xhc.data(),  a_xhc.size() * sizeof(float))  != 0 ||
-            memcmp(a_swi.data(),  b_swi.data(),  a_swi.size() * sizeof(float))  != 0 ||
-            memcmp(a_ids.data(),  b_ids.data(),  a_ids.size() * sizeof(int))    != 0 ||
-            memcmp(a_tw.data(),   b_tw.data(),   a_tw.size() * sizeof(float))   != 0) {
-            fprintf(stderr, "Bit-exact mismatch at pos=%d!\n", pos);
-            total_bit_mismatches++;
+/* ---- attn ---- */
+static uint16_t bf(float f) { uint32_t u; memcpy(&u, &f, 4); return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }
+static float fb(uint16_t b) { uint32_t u = (uint32_t)b << 16; float f; memcpy(&f, &u, 4); return f; }
+static void test_attn(int S, int G, int H, int Q, int R, int V, int K, int pos0, int win, int cap, int listed, int slots) {
+    const int KR = K + R, lcap = win > 0 ? win : (listed ? 64 : pos0 + S);
+    std::vector<float> q = fvec((size_t)S * H * (Q + R), 1.f), kv = fvec((size_t)slots * KR, 1.f), sinks = fvec(H, 2.f);
+    std::vector<uint16_t> w((size_t)H * (Q + V) * K);
+    for (auto &x : w) x = bf(frnd() * 0.1f);
+    std::vector<int> st = step(pos0, S, 0, 0, nullptr, nullptr), L((size_t)S * (lcap + 1), 0);
+    std::vector<std::vector<int>> rows(S);
+    for (int s = 0; s < S; s++) {
+        const int pos = pos0 + s;
+        if (win > 0) { for (int t = std::max(0, pos - win + 1); t <= pos; t++) rows[s].push_back(t); }
+        else if (!listed) { for (int t = 0; t <= pos; t++) rows[s].push_back(t); }
+        else {   /* a sorted pick of the positions, the row's own last */
+            for (int t = 0; t < pos && (int)rows[s].size() < lcap - 1; t++) if (rnd() % 3 == 0) rows[s].push_back(t);
+            rows[s].push_back(pos);
+            L[(size_t)s * (lcap + 1)] = (int)rows[s].size();
+            for (size_t i = 0; i < rows[s].size(); i++) L[(size_t)s * (lcap + 1) + 1 + i] = rows[s][i];
         }
     }
+    CcBuf *bq = upf(q), *bkv = upf(kv), *bsk = upf(sinks), *bw = upb(w.data(), w.size() * 2), *bs = upi(st), *bl = upi(L);
+    CcHy4Attn p = {S, G, H, Q, R, V, K, win > 0 ? win : (listed ? 0 : -1), cap, lcap, lcap + 1, 0, H * (Q + R), 0, H * V, 1.0f / sqrtf((float)(Q + R))};
+    CcBuf *scr = T->buf(cc_hy4_attn_floats(&p) * 4, CC_DEV), *bo = T->buf((size_t)S * H * V * 4, CC_DEV);
+    int ok = scr && bo && T->begin() && T->hy4_attn(bq, T->dev_addr(bw), T->dev_addr(bkv), T->dev_addr(bsk), bs, bl, scr, bo, &p) && T->submit(1);
+    std::vector<float> o = down(bo, (size_t)S * H * V), want((size_t)H * V);
+    double worst = 0;
+    for (int s = 0; s < S && ok; s++) {
+        const int n = (int)rows[s].size();
+        for (int h = 0; h < H; h++) {
+            const float *qh = q.data() + ((size_t)s * H + h) * (Q + R);
+            std::vector<float> qa(K), sc(n), lat(K, 0.f);
+            for (int k = 0; k < K; k++) { float a = 0; for (int d = 0; d < Q; d++) a += fb(w[((size_t)h * (Q + V) + d) * K + k]) * qh[d]; qa[k] = a; }
+            float lmax = sinks[h];
+            for (int i = 0; i < n; i++) {
+                const int t = rows[s][i], sl = cap ? t % cap : t;
+                const float *kc = kv.data() + (size_t)sl * KR;
+                float dot = 0;
+                for (int k = 0; k < K; k++) dot += qa[k] * kc[k];
+                for (int r = 0; r < R; r++) dot += qh[Q + r] * kc[K + r];
+                sc[i] = dot * p.scale;
+                lmax = fmaxf(lmax, sc[i]);
+            }
+            double den = exp((double)(sinks[h] - lmax));
+            for (int i = 0; i < n; i++) { sc[i] = expf(sc[i] - lmax); den += sc[i]; }
+            for (int i = 0; i < n; i++) {
+                const int t = rows[s][i], sl = cap ? t % cap : t;
+                const float pr = (float)(sc[i] / den);
+                for (int k = 0; k < K; k++) lat[k] += pr * kv[(size_t)sl * KR + k];
+            }
+            for (int v = 0; v < V; v++) { float a = 0; for (int k = 0; k < K; k++) a += fb(w[((size_t)h * (Q + V) + Q + v) * K + k]) * lat[k]; want[(size_t)h * V + v] = a; }
+        }
+        worst = fmax(worst, rel_to_max(o.data() + (size_t)s * H * V, want.data(), (size_t)H * V));
+    }
+    char what[200];
+    snprintf(what, sizeof what, "attn S=%d (groups of %d) H=%d K=%d R=%d V=%d from %d, %s: rel %.2e", S, G, H, K, R, V, pos0,
+             win > 0 ? "a window on a ring" : listed ? "a list" : "every position", worst);
+    ck(ok && worst < 2e-5, what);
+    T->free(bq); T->free(bkv); T->free(bsk); T->free(bw); T->free(bs); T->free(bl); T->free(scr); T->free(bo);
+}
 
-    int ok = (total_bit_mismatches == 0 && graph.captures == 1 && graph.replays == 10);
-    printf("[%s] Hy4CcGraph capture + 10 dynamic-pos replays: captures=%llu replays=%llu bit_mismatches=%d\n",
-           ok ? "PASS" : "FAIL",
-           (unsigned long long)graph.captures,
-           (unsigned long long)graph.replays,
-           total_bit_mismatches);
 
-    hy4cc_graph_free(&graph);
-    cudaStreamDestroy(direct_stream);
-    free_state(A);
-    free_state(B);
-    return ok ? 0 : 1;
+/* ---- bf16 matrices (fmt 9) through the chain's matmul ---- */
+static void test_bf16(int S, int I, int O) {
+    std::vector<uint16_t> w((size_t)O * I);
+    for (auto &v : w) v = bf(frnd() * 0.05f);
+    std::vector<float> x = fvec((size_t)S * I, 1.f);
+    ColiCudaTensor *t = nullptr;
+    int ok = coli_cuda_tensor_upload(&t, w.data(), nullptr, 9, I, O, 0);
+    CcBuf *bx = upf(x), *by = T->buf((size_t)S * O * 4, CC_DEV), *b1 = T->buf((size_t)O * 4, CC_DEV);
+    ok = ok && by && b1 && T->begin() && T->matmul(t, bx, 0, by, 0, S) && T->matmul(t, bx, (size_t)(S - 1) * I, b1, 0, 1) && T->submit(1);
+    std::vector<float> y = down(by, (size_t)S * O), y1 = down(b1, (size_t)O), want((size_t)O);
+    double worst = 0;
+    for (int s = 0; s < S && ok; s++) {
+        for (int o = 0; o < O; o++) {
+            double a = 0;
+            for (int i = 0; i < I; i++) a += (double)fb(w[(size_t)o * I + i]) * x[(size_t)s * I + i];
+            want[o] = (float)a;
+        }
+        worst = fmax(worst, rel_to_max(y.data() + (size_t)s * O, want.data(), O));
+    }
+    /* TF32 rounds x to 10 mantissa bits for a prompt chunk's rows: 1e-3 there, the GEMV's float sums 2e-5 */
+    const double tol = S > 8 ? 1e-3 : 2e-5;
+    const int same = S > 8 || !memcmp(y.data() + (size_t)(S - 1) * O, y1.data(), (size_t)O * 4);
+    char what[160];
+    snprintf(what, sizeof what, "bf16 S=%d I=%d O=%d: rel %.2e%s", S, I, O, worst, S > 8 ? "" : same ? ", the last row's bits alone" : ", the last row's bits DIFFER alone");
+    ck(ok && worst < tol && same, what);
+    if (t) coli_cuda_tensor_free(t);
+    T->free(bx); T->free(by); T->free(b1);
 }
 
 int main(void) {
-    cudaDeviceProp prop{};
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
-    printf("Running test_cuda_hy4c on %s (sm_%d%d)\n", prop.name, prop.major, prop.minor);
-
-    int fail = 0;
-    fail |= test_ihc();
-    fail |= test_rope();
-    fail |= test_mla_decode();
-    fail |= test_sigmoid_gate_and_swiglu();
-    fail |= test_router_topk();
-    fail |= test_cuda_graph_replays();
-
-    if (fail == 0) {
-        printf("ALL HY4C CUDA KERNEL & GRAPH TESTS PASSED!\n");
-    } else {
-        printf("SOME TESTS FAILED!\n");
+    int dev = 0;
+    T = coli_cuda_chain_ops();
+    if (!coli_cuda_init(&dev, 1) || !T || !T->init(0) || !T->ready()) { printf("cuda-hy4c-check: no CUDA chain on this machine\n"); return 1; }
+    if (T->size < offsetof(ColiCudaChainOps, hy4_attn) + sizeof T->hy4_attn || !T->hy4_attn || !T->dev_addr) {
+        printf("cuda-hy4c-check: the module has no Hy4-Flash ops\n"); return 1;
     }
-    return fail;
+    printf("hc (apply_hc_pre, apply_hc_head)\n");
+    test_hc(1, 4, 3072, 0, 1);
+    test_hc(3, 4, 3072, 0, 0);
+    test_hc(2, 4, 3072, 1, 1);
+    test_hc(5, 2, 640, 0, 1);
+    printf("engram (apply_engram's gate)\n");
+    test_engram(3, 4, 3072);
+    test_engram(2, 4, 640);
+    printf("rope (rope_3d)\n");
+    test_rope(3, 32, 256, 192, 64, 7, 0);
+    test_rope(2, 16, 128, 64, 64, 100000, 0);
+    test_rope(4, 8, 256, 192, 64, 40, 1);
+    printf("kv (the latent row's norm and RoPE into its slot)\n");
+    test_kv(1, 512, 64, 0, 0, 8);
+    test_kv(5, 512, 64, 1021, 1024, 1024);
+    test_kv(3, 512, 64, 3000, 0, 3008);
+    printf("put\n");
+    test_put(3, 128, 5, 0);
+    test_put(4, 4, 30, 32);
+    printf("pool (run_compressed_indexer's groups)\n");
+    test_pool(128, 4, 64, 0, 3);
+    test_pool(128, 4, 64, 17, 1);
+    test_pool(128, 4, 64, 5, 9);
+    printf("sel (the scores and the choice)\n");
+    test_sel(1, 16, 128, 4, 511, 1, 100, 0);    /* the context fits whole */
+    test_sel(3, 16, 128, 4, 5, 1, 61, 0);
+    test_sel(4, 16, 128, 4, 7, 1, 99, 1);
+    test_sel(2, 16, 128, 4, 9, 0, 302, 1);
+    test_sel(2, 16, 128, 4, 511, 1, 8191, 0);
+    printf("attn (the absorbed MLA with the sinks)\n");
+    test_attn(1, 1, 8, 192, 64, 256, 512, 9, 0, 0, 1, 64);
+    test_attn(5, 2, 8, 192, 64, 256, 512, 40, 0, 0, 1, 64);
+    test_attn(3, 2, 8, 192, 64, 256, 512, 1030, 512, 1024, 0, 1024);
+    test_attn(4, 4, 8, 192, 64, 256, 512, 20, 0, 0, 0, 32);
+    test_attn(1, 1, 64, 192, 64, 256, 512, 300, 0, 0, 1, 512);
+    printf("bf16 (the chain's matmul on fmt 9)\n");
+    test_bf16(1, 3072, 1024);
+    test_bf16(3, 16384, 3072);
+    test_bf16(8, 1024, 520);
+    test_bf16(64, 3072, 1024);
+    test_bf16(300, 1024, 576);
+    printf(fails ? "cuda-hy4c-check: %d FAILED\n" : "cuda-hy4c-check: all passed\n", fails);
+    return fails ? 1 : 0;
 }

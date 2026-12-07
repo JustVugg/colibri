@@ -293,6 +293,9 @@ jobs:
           # ASan and UBSan (MiMo's tier runs in mimo-qwenimage)
           - family: kimi
             req: c/tools/requirements-kimi-k3-tiny.txt
+          # Hy4-Flash's oracle on the CPU, on the tier and on the dense chain
+          - family: hy4
+            req: c/tools/requirements-hy4-flash-tiny.txt
           - family: kimi-mimo-sanitize
             req: c/tools/requirements-mimo-tiny.txt
             extra: -r c/tools/requirements-qwenimage-tiny.txt   # qwenimage under ASan too
