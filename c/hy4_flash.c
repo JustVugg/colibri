@@ -52,6 +52,9 @@
 #include "coli_env.h"
 #include "quant.h"
 #include "matmul_f16.h"   /* matmul_bf16w: a bf16 matrix as is, the bits of matmul on it widened */
+#include "hy4_warmstart.h" /* the warm start's plan: the history's hottest experts, the card's and then the RAM's */
+#include "hy4_dfly.h"      /* the DFly drafter (COLI_DFLASH): a block of draft tokens from the target's state */
+#define HY4_DFLY_W 8              /* the rows of a verify step a drafter round reads: the drafts and the token before them */
 #include "tok.h"
 #include "serve_codec.h"
 #include "serve_poll.h"
@@ -911,6 +914,7 @@ typedef struct {
     size_t cu_trunk_bytes;
     int cu_tier;        /* the routed experts on the CUDA tier (cu_tier.h) */
     int cu_attn;        /* the decode attention on the card; 0 for good once a row has missed it */
+    int cu_warm;        /* experts the tier's warm start put on the card */
     int *cu_idx;        /* the KV rows a row attends, as cache slots */
 #endif
     /* a chunk's rows: their KV slot, the rows each attends (a range from att_t0, or the indexer's
@@ -920,6 +924,16 @@ typedef struct {
 #ifdef COLI_CUDA
     int *cu_offs;
 #endif
+    /* the DFly drafter: drafts a round, each row's final hidden state and logits in a verify step,
+     * the choices the drafter's target layers made for the rows from dfly_from (the verify's, or a
+     * prompt's last), gathered into contiguous rows for it */
+    Hy4DflyModel *dfly;
+    int dfly_k, dfly_from, dfly_post;
+    int dfly_layer_of[HY4_MAX_LAYERS];
+    float *dfly_hidden, *dfly_logits, *dfly_krows, *dfly_prob;
+    int *dfly_sel, *dfly_sel_n;
+    long dfly_rounds, dfly_drafted, dfly_accepted;
+    double dfly_draft_s, dfly_verify_s;
     int *tok_history;
     int pos;
     /* Scratch buffers */
@@ -964,8 +978,8 @@ static void model_reset(Model *m) {
  * from COLI_USAGE or <model>/.coli_usage and written back at exit (USAGE_SAVE=0: read only),
  * so the CUDA tier starts with the experts this machine's use routes most. */
 static char g_hy4_usage[2100];
-static void hy4_usage_save(void) { if (g_hy4_usage[0]) rt_save(g_hy4_usage, 0); }
-static void hy4_usage_init(const Model *m, const char *snap) {
+static void hy4_history_save(void) { if (g_hy4_usage[0]) rt_save(g_hy4_usage, 0); }
+static void hy4_history_init(const Model *m, const char *snap) {
     const Cfg *c = &m->c;
     if (c->n_routed < 1) return;
     rt_init("hy4_flash", c->n_layers, c->n_routed);
@@ -976,7 +990,49 @@ static void hy4_usage_init(const Model *m, const char *snap) {
     else snprintf(g_hy4_usage, sizeof g_hy4_usage, "%s/.coli_usage", snap);
     int64_t history = rt_load(g_hy4_usage);
     if (history > 0) fprintf(stderr, "[USAGE] expert history: %lld selections (%s)\n", (long long)history, g_hy4_usage);
-    atexit(hy4_usage_save);
+    atexit(hy4_history_save);
+}
+
+/* The RAM cache warmed from the history before the first prompt (hy4_warmstart.h's plan): the
+ * hottest experts after the `on_card` the card's tier took, as many as the cache holds and the
+ * history names (none without a history), each claimed one at a time and read in parallel.
+ * COLI_VK_TIER_WARM=0 skips it, as it skips the tier's. */
+static void hy4_warm_ram(Model *m, int on_card) {
+    const char *warm = getenv("COLI_VK_TIER_WARM");
+    if (warm && *warm == '0') return;
+    const Cfg *c = &m->c;
+    uint32_t **rc = rt_counts_all();
+    if (!rc || c->n_routed < 1) return;
+    Hy4UsageTable u;
+    if (hy4_usage_init(&u, c->n_layers, c->n_routed) != 0) return;
+    for (int l = 0; l < c->n_layers; l++) {
+        hy4_usage_set_layer_active(&u, l, rc[l] != NULL);
+        for (int e = 0; rc[l] && e < c->n_routed; e++) {
+            u.counts[(size_t)l * (size_t)c->n_routed + (size_t)e] = rc[l][e];
+            u.total_hits += rc[l][e];
+        }
+    }
+    if (!u.total_hits) { hy4_usage_free(&u); return; }
+    const int ram = m->ecache.cap, room = on_card + ram;
+    Hy4WarmstartItem *items = (Hy4WarmstartItem *)xmalloc((size_t)room * sizeof(Hy4WarmstartItem), "warm plan");
+    const int n = hy4_warmstart_partition(&u, on_card, ram, items, room);
+    int *slot = (int *)xmalloc((size_t)(n > 0 ? n : 1) * sizeof(int), "warm slots");
+    int nw = 0;
+    m->ecache.clock++;
+    for (int i = 0; i < n; i++) {
+        if (items[i].to_vram || !items[i].hits || ecache_find(&m->ecache, items[i].layer, items[i].expert)) continue;
+        const int v = ecache_victim(&m->ecache);
+        if (v < 0 || m->ecache.slots[v].layer >= 0) break;   /* only empty slots: the cache starts empty */
+        ecache_claim(&m->ecache, v, items[i].layer, items[i].expert);
+        items[nw] = items[i];
+        slot[nw++] = v;
+    }
+    const double t0 = now_s();
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int i = 0; i < nw; i++) ecache_fill(&m->ecache.slots[slot[i]], &m->S, items[i].layer, items[i].expert);
+    m->ecache.misses -= (uint64_t)nw;   /* reads before the first prompt are not its misses */
+    if (nw) fprintf(stderr, "[hy4] RAM warm start: %d experts from the history in %.1fs\n", nw, now_s() - t0);
+    free(slot); free(items); hy4_usage_free(&u);
 }
 
 #ifdef COLI_CUDA
@@ -1320,7 +1376,7 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
         m->sel_toks   = (int *)xmalloc((size_t)c->ctx * sizeof(int), "sel_toks");
     }
 
-    hy4_usage_init(m, snap);
+    hy4_history_init(m, snap);
 
 #ifdef COLI_CUDA
     {
@@ -1453,6 +1509,7 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                         mat_free(&tmp.gate); mat_free(&tmp.up); mat_free(&tmp.down);
                     }
                     if (n > 0) { cut_put_done(); cut_warm_report("hy4_flash", n, now_s() - t0); }
+                    m->cu_warm = n;
                     free(pl); free(pe);
                 }
                 free(lgu); free(ldn);   /* read during cut_init only */
@@ -1487,6 +1544,12 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
             }
         }
     }
+#endif
+    /* the RAM cache: the history's hottest experts after the card's */
+#ifdef COLI_CUDA
+    hy4_warm_ram(m, m->cu_warm);
+#else
+    hy4_warm_ram(m, 0);
 #endif
 }
 
@@ -1837,6 +1900,14 @@ static void apply_attention(Model *m, Layer *ly, const float *cur, float *out, i
             m->att_t0[s] = 0; m->att_n[s] = n; m->att_list[s] = dst;
         } else {
             m->att_t0[s] = 0; m->att_n[s] = pos + 1; m->att_list[s] = NULL;
+        }
+        const int di = m->dfly ? m->dfly_layer_of[ly - m->layers] : -1;
+        if (di >= 0 && m->dfly_from >= 0 && s >= m->dfly_from && s - m->dfly_from < HY4_DFLY_W) {
+            /* the drafter reads this layer's rows as this row chose them */
+            const int r = s - m->dfly_from, n = m->att_n[s] < m->att_cap ? m->att_n[s] : m->att_cap;
+            int *dst = m->dfly_sel + ((size_t)di * HY4_DFLY_W + (size_t)r) * (size_t)m->att_cap;
+            for (int i = 0; i < n; i++) dst[i] = m->att_list[s] ? m->att_list[s][m->att_n[s] - n + i] : m->att_t0[s] + m->att_n[s] - n + i;
+            m->dfly_sel_n[(size_t)di * HY4_DFLY_W + (size_t)r] = n;
         }
     }
 
@@ -2193,8 +2264,42 @@ static void forward_rows(Model *m, const int *toks, int S, float *logits_out) {
     if (logits_out) {
         m->x_hc = m->hc_rows + (size_t)(S - 1) * hcD;
         apply_hc_head(m, m->x_cur);
+        if (m->dfly && m->dfly_from >= 0)   /* the prompt's last row: the drafter's first hidden state */
+            memcpy(m->dfly_hidden, m->x_cur, (size_t)D * sizeof(float));
         rms_norm(m->x_cur, m->x_cur, m->output_norm, D, c->rms_norm_eps);
+        if (m->dfly && m->dfly_from >= 0 && m->dfly_post) memcpy(m->dfly_hidden, m->x_cur, (size_t)D * sizeof(float));
         mat_mul(logits_out, &m->lm_head, m->x_cur, 1);
+    }
+}
+
+/* A verify step: every row's final hidden state (dfly_hidden) and logits (dfly_logits), the
+ * rows' norms gathered so the LM head runs them in one call. */
+static void forward_verify(Model *m, const int *toks, int S) {
+    const Cfg *c = &m->c;
+    const int D = c->dim;
+    const size_t hcD = (size_t)c->hc_mult * (size_t)D;
+    m->dfly_from = 0;
+    forward_rows(m, toks, S, NULL);
+    for (int s = 0; s < S; s++) {
+        float *h = m->dfly_hidden + (size_t)s * (size_t)D, *nrm = m->rows_cur + (size_t)s * (size_t)D;
+        m->x_hc = m->hc_rows + (size_t)s * hcD;
+        apply_hc_head(m, h);
+        rms_norm(nrm, h, m->output_norm, D, c->rms_norm_eps);
+        if (m->dfly_post) memcpy(h, nrm, (size_t)D * sizeof(float));
+    }
+    mat_mul(m->dfly_logits, &m->lm_head, m->rows_cur, S);
+}
+
+/* Back to `pos` after a verify step's rejected drafts: the positions past it are rewritten before
+ * anything reads them (the KV rows, their copy on the card, the history), except the indexer's
+ * pooled groups, which count from the rows behind them. */
+static void hy4_rollback(Model *m, int pos) {
+    if (pos >= m->pos) return;
+    m->pos = pos;
+    for (int l = 0; l < m->c.n_layers; l++) {
+        Layer *ly = &m->layers[l];
+        if (ly->has_indexer && m->c.idx_kpool > 0 && ly->idx_n_pooled > pos / m->c.idx_kpool)
+            ly->idx_n_pooled = pos / m->c.idx_kpool;
     }
 }
 
@@ -2243,6 +2348,156 @@ static int sample_token(const float *logits, int vocab, float temp, float top_p)
     }
     free(probs);
     return picked;
+}
+
+/* ------------------------------------------------------------ the DFly drafter ---- */
+
+/* a matrix's bytes as the file has them */
+static const void *hy4_mat_raw(const Mat *w) {
+    return w->kind == MAT_GGML ? w->gg.data : w->kind == MAT_I4G ? (const void *)w->q4 :
+           w->kind == MAT_BF16 ? (const void *)w->bf : (const void *)w->f32;
+}
+
+#ifdef COLI_CUDA
+/* The drafter's matrices on the card as the trunk's run (coli_cuda_matmul, uploaded at their first
+ * use), the target's LM head as the target's own: a draft slot's argmax reads the whole vocabulary. */
+static Model *g_hy4_dfly_model;
+typedef struct { const void *data; ColiCudaTensor *cu; int bad; } Hy4DflyCu;
+static Hy4DflyCu g_hy4_dfly_cu[192];
+static int g_hy4_dfly_ncu;
+static int hy4_dfly_gpu_mm(float *y, const float *x, const Hy4DflyMat *w, int S, int I, int O) {
+    Model *m = g_hy4_dfly_model;
+    if (!m || !m->cu_on || !w || !w->data) return -1;
+    if ((const void *)w->data == hy4_mat_raw(&m->lm_head) && m->lm_head.cu) { mat_mul(y, &m->lm_head, x, S); return 0; }
+    Hy4DflyCu *e = NULL;
+    for (int i = 0; i < g_hy4_dfly_ncu && !e; i++) if (g_hy4_dfly_cu[i].data == (const void *)w->data) e = &g_hy4_dfly_cu[i];
+    if (!e) {
+        if (g_hy4_dfly_ncu == (int)(sizeof g_hy4_dfly_cu / sizeof g_hy4_dfly_cu[0])) return -1;
+        e = &g_hy4_dfly_cu[g_hy4_dfly_ncu++];
+        e->data = w->data; e->cu = NULL; e->bad = 0;
+    }
+    if (e->bad) return -1;
+    const int fmt = w->type == GQ_F32 ? 0 : w->type == GQ_BF16 ? 9 : 100 + w->type;
+    if (fmt >= 100) {
+        const int blk = coli_cuda_block_elems(fmt);
+        if (blk <= 0 || I % blk || I % 32) { e->bad = 1; return -1; }
+    }
+    if (!coli_cuda_matmul(&e->cu, y, x, w->data, NULL, fmt, S, I, O, m->cu_dev, 0)) { e->bad = 1; return -1; }
+    return 0;
+}
+#endif
+
+/* COLI_DFLASH: a hy_v4_next_dfly GGUF (AngelSlim's hy4-flash_dfly) drafting COLI_DFLY_K tokens a
+ * round (2, at most its block less one) from the target's final hidden state and the rows its target
+ * layers chose; the target verifies them in one step. Without it, or when it does not fit this
+ * target, decoding is a token at a time. */
+static void hy4_dfly_open(Model *m) {
+    const char *path = getenv("COLI_DFLASH");
+    const Cfg *c = &m->c;
+    for (int l = 0; l < HY4_MAX_LAYERS; l++) m->dfly_layer_of[l] = -1;
+    m->dfly_from = -1;
+    if (!path || !*path || !strcmp(path, "0")) return;
+    Hy4DflyModel *d = (Hy4DflyModel *)xcalloc(1, sizeof *d, "dfly");
+    if (hy4_dfly_load_gguf(d, path, 0) != 0) {
+        fprintf(stderr, "[hy4] DFly drafter %s: %s; decoding a token at a time\n", path, d->err);
+        hy4_dfly_free(d); free(d); return;
+    }
+    const Mat *te = &m->tok_embd, *lh = &m->lm_head;
+    const int tt = te->kind == MAT_BF16 ? GQ_BF16 : te->kind == MAT_GGML ? coli_ggml_view_type(&te->gg) : GQ_F32;
+    const int lt = lh->kind == MAT_BF16 ? GQ_BF16 : lh->kind == MAT_GGML ? coli_ggml_view_type(&lh->gg) : GQ_F32;
+    int ok = (te->kind == MAT_BF16 || te->kind == MAT_GGML || te->kind == MAT_F32) &&
+             (lh->kind == MAT_BF16 || lh->kind == MAT_GGML || lh->kind == MAT_F32) &&
+             d->cfg.n_embd == c->dim && d->cfg.n_lora_kv == c->kv_lora && d->cfg.n_rot == c->qk_rope &&
+             d->cfg.n_layer >= 1 && d->cfg.n_layer <= HY4_MAX_LAYERS &&
+             hy4_dfly_bind_target(d, hy4_mat_raw(te), tt, hy4_mat_raw(lh), lt, c->vocab) == 0;
+    for (int il = 0; ok && il < d->cfg.n_layer; il++) {
+        const int L = d->cfg.target_kv_layers[il];
+        ok = L >= 0 && L < c->n_layers && !m->layers[L].is_swa && m->dfly_layer_of[L] < 0;
+        if (ok) m->dfly_layer_of[L] = il;
+    }
+    if (!ok) {
+        fprintf(stderr, "[hy4] DFly drafter %s does not fit this model; decoding a token at a time\n", path);
+        for (int l = 0; l < HY4_MAX_LAYERS; l++) m->dfly_layer_of[l] = -1;
+        hy4_dfly_free(d); free(d); return;
+    }
+    const char *ke = getenv("COLI_DFLY_K");
+    int k = ke && *ke ? atoi(ke) : 2;   /* 2: a verify step of 3 rows is the cheapest that pays (t435) */
+    const int kmax = (int)d->cfg.block_size - 1 < HY4_DFLY_W - 1 ? (int)d->cfg.block_size - 1 : HY4_DFLY_W - 1;
+    if (k > kmax) k = kmax;
+    if (k < 1) { hy4_dfly_free(d); free(d); for (int l = 0; l < HY4_MAX_LAYERS; l++) m->dfly_layer_of[l] = -1; return; }
+    const int KR = c->kv_lora + c->qk_rope, nl = d->cfg.n_layer;
+    m->dfly_k = k;
+    m->dfly_hidden = (float *)xmalloc((size_t)HY4_DFLY_W * (size_t)c->dim * sizeof(float), "dfly hidden");
+    m->dfly_logits = (float *)xmalloc((size_t)HY4_DFLY_W * (size_t)c->vocab * sizeof(float), "dfly logits");
+    m->dfly_prob   = (float *)xmalloc((size_t)c->vocab * sizeof(float), "dfly probs");
+    m->dfly_sel    = (int *)xcalloc((size_t)nl * HY4_DFLY_W * (size_t)m->att_cap, sizeof(int), "dfly choices");
+    m->dfly_sel_n  = (int *)xcalloc((size_t)nl * HY4_DFLY_W, sizeof(int), "dfly choice counts");
+    m->dfly_krows  = (float *)xmalloc((size_t)nl * (size_t)m->att_cap * (size_t)KR * sizeof(float), "dfly rows");
+    m->dfly_post = 1;   /* the target's hidden state after its output norm (the same acceptance as before it, t434) */
+#ifdef COLI_CUDA
+    g_hy4_dfly_model = m;
+    if (m->cu_on) hy4_dfly_mm_hook = hy4_dfly_gpu_mm;
+#endif
+    m->dfly = d;
+    fprintf(stderr, "[hy4] DFly drafter: %s, %d layers reading target layers", path, nl);
+    for (int il = 0; il < nl; il++) fprintf(stderr, " %d", d->cfg.target_kv_layers[il]);
+#ifdef COLI_CUDA
+    fprintf(stderr, ", %d drafts a round%s\n", k, m->cu_on ? ", its matrices on the card" : "");
+#else
+    fprintf(stderr, ", %d drafts a round\n", k);
+#endif
+}
+
+/* One round: the rows each drafter layer reads (the target layer's choice for the verify row
+ * `row`, gathered), then drafts after `last` at the next position. How many, or 0. */
+static int hy4_dfly_round(Model *m, int last, int row, int k, int32_t *out) {
+    Hy4DflyModel *d = m->dfly;
+    const Cfg *c = &m->c;
+    const int KR = c->kv_lora + c->qk_rope;
+    Hy4DflyTargetKCtx tc;
+    memset(&tc, 0, sizeof tc);
+    for (int il = 0; il < d->cfg.n_layer; il++) {
+        const Layer *ly = &m->layers[d->cfg.target_kv_layers[il]];
+        const int n = m->dfly_sel_n[(size_t)il * HY4_DFLY_W + (size_t)row];
+        const int *pl = m->dfly_sel + ((size_t)il * HY4_DFLY_W + (size_t)row) * (size_t)m->att_cap;
+        float *dst = m->dfly_krows + (size_t)il * (size_t)m->att_cap * (size_t)KR;
+        for (int i = 0; i < n; i++)
+            memcpy(dst + (size_t)i * KR, ly->kv_cache + (size_t)pl[i] * (size_t)KR, (size_t)KR * sizeof(float));
+        tc.k_rows[il] = dst;
+        tc.n_ctx[il] = n;
+    }
+    float conf[HY4_DFLY_W];
+    const int nd = hy4_dfly_draft_with_ctx(d, m->dfly_hidden + (size_t)row * (size_t)c->dim, last, m->pos, k, &tc, out, conf);
+    return nd > 0 ? (nd < k ? nd : k) : 0;
+}
+
+/* p = softmax(logits / temp) */
+static void hy4_probs(const float *lg, int V, float temp, float *p) {
+    float mx = lg[0];
+    for (int i = 1; i < V; i++) if (lg[i] > mx) mx = lg[i];
+    double z = 0.0;
+    for (int i = 0; i < V; i++) { p[i] = expf((lg[i] - mx) / temp); z += p[i]; }
+    const float inv = (float)(1.0 / z);
+    for (int i = 0; i < V; i++) p[i] *= inv;
+}
+
+/* A token from p with `skip` (-1: none) left out and the rest renormalized. */
+static int hy4_sample_from(const float *p, int V, int skip) {
+    const float r = rand_f32() * (1.0f - (skip >= 0 ? p[skip] : 0.0f));
+    float cdf = 0.0f;
+    int last = -1;
+    for (int i = 0; i < V; i++) {
+        if (i == skip) continue;
+        cdf += p[i]; last = i;
+        if (r <= cdf) return i;
+    }
+    return last < 0 ? 0 : last;
+}
+
+static int hy4_argmax(const float *lg, int V) {
+    int best = 0;
+    for (int i = 1; i < V; i++) if (lg[i] > lg[best]) best = i;
+    return best;
 }
 
 /* ----------------------------------------------------------- SERVE=1 loop ---- */
@@ -2335,11 +2590,71 @@ static int run_serve(Model *m, Tok *tok) {
         for (int i = 0; i < n_prompt && !cancelled; i += m->rows_cap) {
             const int k = n_prompt - i < m->rows_cap ? n_prompt - i : m->rows_cap;
             cancelled = serve_poll_cancel(&prof, cmd.id);
+            m->dfly_from = m->dfly && i + k == n_prompt ? k - 1 : -1;   /* the drafter starts from the prompt's last row */
             if (!cancelled) forward_rows(m, ids + i, k, i + k == n_prompt ? logits : NULL);
+            m->dfly_from = -1;
         }
 
         double td0 = now_s();
-        for (int step = 0; step < budget && !cancelled; step++) {
+        if (m->dfly && budget > 0 && !cancelled) {
+            /* DFly: the token in hand, drafts after it, one verify step for all of them; each
+             * draft is kept as the target would have chosen it (greedy: its argmax; sampling: with
+             * the target's probability of it, a rejected one resampled without it), so the text
+             * is the target's own, and the step's next token comes with the verify */
+            const float temp = cmd.temperature;
+            int pending = sample_token(logits, c->vocab, temp, cmd.top_p), row = 0, done_gen = 0;
+            int32_t drafts[HY4_DFLY_W];
+            int toks[HY4_DFLY_W];
+            while (!cancelled && !done_gen) {
+                if (pending == c->eos_id) { stopped_eos = 1; break; }
+                int nbytes = tok_decode(tok, &pending, 1, outbuf, (int)sizeof(outbuf));
+                if (nbytes > 0) coli_serve_write_data(stdout, cmd.id, outbuf, (size_t)nbytes);
+                gen++;
+                if (gen >= budget || m->pos >= c->ctx) break;
+                if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
+                int k = m->dfly_k;
+                if (k > budget - gen) k = budget - gen;
+                if (k > c->ctx - m->pos - 1) k = c->ctx - m->pos - 1;
+                const double tr0 = now_s();
+                const int nd = k > 0 ? hy4_dfly_round(m, pending, row, k, drafts) : 0;
+                const double tr1 = now_s();
+                toks[0] = pending;
+                for (int i = 0; i < nd; i++) toks[i + 1] = drafts[i];
+                const int pos0 = m->pos;
+                forward_verify(m, toks, nd + 1);
+                m->dfly_draft_s += tr1 - tr0; m->dfly_verify_s += now_s() - tr1;
+                int acc = 0, next = -1;
+                for (; acc < nd; acc++) {
+                    const float *lg = m->dfly_logits + (size_t)acc * (size_t)c->vocab;
+                    if (temp <= 1e-6f) {
+                        const int a = hy4_argmax(lg, c->vocab);
+                        if (a != drafts[acc]) { next = a; break; }
+                    } else {
+                        hy4_probs(lg, c->vocab, temp, m->dfly_prob);
+                        if (!(rand_f32() < m->dfly_prob[drafts[acc]])) { next = hy4_sample_from(m->dfly_prob, c->vocab, drafts[acc]); break; }
+                    }
+                }
+                if (next < 0) {
+                    const float *lg = m->dfly_logits + (size_t)nd * (size_t)c->vocab;
+                    if (temp <= 1e-6f) next = hy4_argmax(lg, c->vocab);
+                    else { hy4_probs(lg, c->vocab, temp, m->dfly_prob); next = hy4_sample_from(m->dfly_prob, c->vocab, -1); }
+                }
+                m->dfly_rounds++; m->dfly_drafted += nd; m->dfly_accepted += acc;
+                for (int i = 0; i < acc; i++) {
+                    if (drafts[i] == c->eos_id) { stopped_eos = 1; done_gen = 1; break; }
+                    int tb = drafts[i];
+                    nbytes = tok_decode(tok, &tb, 1, outbuf, (int)sizeof(outbuf));
+                    if (nbytes > 0) coli_serve_write_data(stdout, cmd.id, outbuf, (size_t)nbytes);
+                    gen++;
+                    if (gen >= budget) { done_gen = 1; break; }
+                }
+                hy4_rollback(m, pos0 + acc + 1);
+                row = acc;
+                pending = next;
+            }
+            m->dfly_from = -1;
+        }
+        for (int step = 0; !m->dfly && step < budget && !cancelled; step++) {
             if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
             int next = sample_token(logits, c->vocab, cmd.temperature, cmd.top_p);
             if (next == c->eos_id) { stopped_eos = 1; break; }
@@ -2360,6 +2675,12 @@ static int run_serve(Model *m, Tok *tok) {
         done.prompt_tokens = n_prompt;
         done.length_limited = (!stopped_eos && !cancelled && gen >= budget && budget > 0) ? 1 : 0;
         coli_serve_write_done(stdout, cmd.id, &done);
+        if (g_hy4_usage[0]) rt_save(g_hy4_usage, 1);   /* each turn: a server is stopped, not left to exit (USAGE_SAVE=0 skips it) */
+        if (m->dfly && m->dfly_rounds)
+            fprintf(stderr, "[hy4] DFly: %ld rounds, %ld drafted, %ld kept: %.2f tokens a verify step; a round drafts in %.1f ms, "
+                            "verifies in %.1f ms\n", m->dfly_rounds, m->dfly_drafted, m->dfly_accepted,
+                    (double)(m->dfly_rounds + m->dfly_accepted) / (double)m->dfly_rounds,
+                    1e3 * m->dfly_draft_s / (double)m->dfly_rounds, 1e3 * m->dfly_verify_s / (double)m->dfly_rounds);
         coli_serve_command_dispose(&cmd);
         if (cancelled == 2) break;
     }
@@ -2407,6 +2728,7 @@ int main(int argc, char **argv) {
 
     Model m;
     model_load(&m, snap, ctx, ram_gb);
+    hy4_dfly_open(&m);
 
     Tok tok;
     memset(&tok, 0, sizeof(tok));

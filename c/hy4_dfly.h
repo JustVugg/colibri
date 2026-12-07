@@ -183,8 +183,13 @@ static inline void hy4_dfly_rope_adjacent(float *x, int rope_dim, int pos, float
     }
 }
 
+/* An engine may run the drafter's matrices somewhere else (hy4_flash.c: on its CUDA card, the target's
+ * LM head included): the hook returns 0 when it did, anything else leaves the matrix to the CPU. */
+static int (*hy4_dfly_mm_hook)(float *y, const float *x, const Hy4DflyMat *w, int S, int I, int O);
+
 static inline int hy4_dfly_mat_mul(float *y, const float *x, const Hy4DflyMat *w, int S, int I, int O) {
     if (!w || !w->data) return -1;
+    if (hy4_dfly_mm_hook && hy4_dfly_mm_hook(y, x, w, S, I, O) == 0) return 0;
     return gq_matmul(y, x, w->data, w->type, S, I, O);
 }
 

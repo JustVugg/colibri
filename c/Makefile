@@ -1821,6 +1821,14 @@ jev-sdk-check: mimo$(EXE) laya$(EXE) gliner_decide$(EXE) qwen36$(EXE) mimo-tiny-
 tests/test_qi_gemm$(EXE): tests/test_qi_gemm.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+# Hy4-Flash's headers on their own: the DFly drafter, the warm start's plan, the vision tower
+tests/test_hy4_dfly$(EXE): tests/test_hy4_dfly.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+tests/test_hy4_warmstart$(EXE): tests/test_hy4_warmstart.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+tests/test_hy4_vision$(EXE): tests/test_hy4_vision.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
 # Tencent Hy4-Flash (hy_v4_flash, 220B-A12B): iHC + hybrid Gated-MLA/DSA + SWA +
 # streamed Engram + LatentMoE. Supports Colibri int4g64, standard GGUF, and AngelSlim GGUF.
 ifneq ($(EXE),)

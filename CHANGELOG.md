@@ -28,6 +28,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   - a prompt's cold experts on the card: chunks of 512 rows (`COLI_PREFILL_CHUNK`) and the tier's
     streaming, fed from the RAM cache, so each expert enough rows meet is computed on the card instead
     of the CPU. A 3,536-token prompt and its answer 720 -> 159 s (272 with the attention alone on the card);
+  - a warm start from the history: the routing history (`.coli_usage`) is written at the end of each
+    answer, not only at an exit a server never reaches, and at the next start the tier takes the
+    hottest experts and the RAM cache the next ones (`hy4_warmstart.h`'s plan, read in parallel: 12,229
+    experts in 5 s). The second session's first answer: its first token 9.5 -> 1.9 s, 6.3 -> 10.5 tok/s;
+  - the DFly drafter (`COLI_DFLASH` naming AngelSlim's `hy4-flash_dfly` GGUF, `COLI_DFLY_K` drafts a
+    round, 2): drafts from the target's final hidden state and the KV rows its five target layers chose,
+    its matrices and the target's LM head on the card, one verify step for the token in hand and the
+    drafts; a draft is kept as the target would have chosen it (greedy: its argmax; sampling: with the
+    target's probability of it, a rejected one resampled without it). 1.7-2.1 tokens a verify step; a
+    3-row verify step takes about two tokens' time, so it helps code (6.8 -> 7.7 tok/s, the same text)
+    and not prose (9.9 -> 7.8): off unless named. #3231's drafter, warm-start and vision tests run in
+    `make test`;
   - its RAM expert cache from the RAM available (`RAM_GB` still sets it) at the experts' own size in the
     file, the misses of a layer step read together, the cache's lookups by index: 8 GB of 7 MB guesses
     held 1,130 experts, the same machine now holds 16,900, and the misses of a step go from 150 to 5;

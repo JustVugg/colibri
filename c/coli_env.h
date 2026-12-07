@@ -293,9 +293,10 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_DENSE_IDOT", CE_BOOL, CE_QWEN, 0, NULL},
     {"COLI_DENSE_INT4", CE_STR, CE_QWEN, 0, NULL},
     {"COLI_DENSE_KEEP_I8", CE_BOOL, CE_QWEN, 0, NULL},
-    {"COLI_DFLASH", CE_STR, CE_QWEN | CE_QWEN38, 0, NULL},
+    {"COLI_DFLASH", CE_STR, CE_QWEN | CE_QWEN38 | CE_HY4, 0, NULL},
     {"COLI_DFLASH_CAUSAL", CE_BOOL, CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_DFLASH_SELECT", CE_BOOL, CE_QWEN | CE_QWEN38, 0, NULL},
+    {"COLI_DFLY_K", CE_INT, CE_HY4, 0, NULL},
     {"COLI_DISKCLASS_WINDOW",            CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_DISK_WEIGHTS",                CE_STR   , CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_KIMI | CE_QWEN38, 0, NULL},
     {"COLI_DOCS", CE_STR, 0, 0, NULL},   /* colibri-tui: the chat's document reader (ui/docs.py), set by coli tui */
@@ -1013,7 +1014,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"TOPP",                             CE_FLOAT , CE_COLIBRI | CE_INKLING                         , 0             , NULL},
     {"TRUNK_RESIDENT_LAYERS", CE_INT, CE_COLIBRI, 0, NULL},
     {"URING",                            CE_INT   , CE_COLIBRI                                      , 0             , NULL},
-    {"USAGE_SAVE", CE_STR, CE_ALL | CE_COLIBRI | CE_DSV4 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN38 | CE_QWEN | CE_DSV41 | CE_MIMO, 0, NULL},
+    {"USAGE_SAVE", CE_STR, CE_ALL | CE_COLIBRI | CE_DSV4 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN38 | CE_QWEN | CE_DSV41 | CE_MIMO | CE_HY4, 0, NULL},
     {"USERPROFILE", CE_STR, 0, 0, NULL},   /* colibri-tui: the home folder on Windows, where ~/colibri-images goes */
     {"V41_CACHE_FLOOR", CE_INT, CE_DSV41, 0, NULL},
     {"V41_CPU_PAIRS", CE_BOOL, CE_DSV41, 0, NULL},
