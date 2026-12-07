@@ -4874,11 +4874,18 @@ static size_t q38cc_places_reserve(size_t room, int experts) {
     if (!m || g_q38_mux_slots < 2 || !coli_kv_plan()) return 0;
     const size_t per = q38cc_place_bytes_est(m), margin = (size_t)512 << 20, gib = (size_t)1 << 30;
     const size_t avail = experts ? room / 2 : (room > gib ? room - gib : 0);
+    /* COLI_KV_PLACES=N: N conversations' places whatever the experts leave, their room out of the experts' budget;
+     * the experts the card then leaves go to the host pool (a GGUF's, an int4-g64 sidecar's), so the conversations
+     * run together where the plan above would queue them (a model whose experts do not all fit, room 0) */
+    const char *pe = getenv("COLI_KV_PLACES");
+    const int want = pe && *pe ? atoi(pe) : 0;
     int p = 1;
-    while (p < g_q38_mux_slots && (size_t)p * per + margin <= avail) p++;
+    if (want > 1) p = want < g_q38_mux_slots ? want : g_q38_mux_slots;
+    else while (p < g_q38_mux_slots && (size_t)p * per + margin <= avail) p++;
     g_q38cc_places = p;
-    fprintf(stderr, "[qwen38] KV plan: %d of KV_SLOTS=%d conversations keep their whole context on the card, %.2f GiB each%s\n",
-            p, g_q38_mux_slots, per / 1073741824.0, p < g_q38_mux_slots ? "; the others wait for a place (a shorter --ctx holds more)" : "");
+    fprintf(stderr, "[qwen38] KV plan: %d of KV_SLOTS=%d conversations keep their whole context on the card, %.2f GiB each%s%s\n",
+            p, g_q38_mux_slots, per / 1073741824.0, want > 1 ? " (COLI_KV_PLACES: out of the experts' budget)" : "",
+            p < g_q38_mux_slots ? "; the others wait for a place (a shorter --ctx holds more, COLI_KV_PLACES takes it from the experts)" : "");
     return p > 1 ? (size_t)(p - 1) * per + margin : 0;
 }
 static void q38cc_places_plan_at_tier(Model *m) {

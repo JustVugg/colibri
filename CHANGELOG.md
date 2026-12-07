@@ -94,6 +94,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   23.7-26.5, 11.0-14.8 on the CPU against 8.2-10.8. A build with Vulkan too still hands the sidecar to the
   Vulkan tier, whose host pool serves the experts the card leaves; `COLI_VULKAN=0` gives it to the CUDA tier
   ([qwen38.md](docs/qwen38.md#the-int4-g64-sidecar-on-the-cuda-tier)).
+- **`COLI_KV_PLACES`: several conversations at once on qwen38's CUDA chain when the experts do not all fit.**
+  With `KV_SLOTS` above 1 a conversation's place on the card came only out of what the trunk and every expert
+  leave, so Qwen4's int4 experts on a 24 GB card left one place and the conversations ran one after another.
+  `COLI_KV_PLACES=N` takes N places out of the expert tier's budget, and the experts the card then leaves go to
+  the host pool. Qwen4 at 32,768 positions on an RTX PRO 4000: four chats at once at 129.1 tok/s together against
+  76.4, their first tokens within 2.1 s against 10.3, one chat at 81.7 tok/s against 83.1
+  ([qwen38.md](docs/qwen38.md#the-chain-on-the-card-coli_cuda_chain)).
 
 ## [2.4.0] - 2026-12-06
 

@@ -944,7 +944,24 @@ copies the DeltaNet state, the conv rings and the PLE ring after each of its row
 device slot; a rejected draft swaps slot r in (`q38cc_rollback`) as the CPU swaps its
 own. A lost device zeroes the state, rebuilds it on the CPU from the prefix record (the
 PLE history replayed) and runs there from then on. `Q38_DN_GPU`'s per-layer step is not
-set up beside the chain; `KV_SLOTS` > 1 keeps the chain off.
+set up beside the chain.
+
+**Several conversations** (`KV_SLOTS` > 1): each conversation's state (its K/V, index and
+pooled-key mirrors, the DeltaNet state and rings) has a place of its own on the card, and one
+decode step takes the rows of every conversation that has one. The MTP head stays unloaded (it
+drafts for one conversation). With
+`COLI_KV_PLAN` the places past the first come out of what the trunk and every expert leave, so a
+model whose experts do not all fit the card plans one place and the other conversations wait for
+it. `COLI_KV_PLACES=N` takes N places out of the expert tier's budget instead, and the experts
+the card then leaves go to the host pool. Qwen4-35B-A3B's int4-g64 experts on the RTX PRO 4000
+at `--ctx 32768` with `KV_SLOTS=4`, each chat a 1k-token prompt and a 256-token answer; with
+`COLI_KV_PLACES=4` a place takes 0.88 GiB, and 8,076 experts stay on the card and 2,164 go to
+the pool:
+
+| | places | 1 chat | 2 at once | 4 at once | 4 at once, first tokens |
+|---|---|---|---|---|---|
+| unset | 1 | 83.1 tok/s | 75.2 tok/s together | 76.4 together | 0.1, 3.6, 6.7, 10.3 s |
+| `COLI_KV_PLACES=4` | 4 | 81.7 | 99.8 together | 129.1 together (32.8-43.6 each) | 0.0, 0.1, 1.1, 2.1 s |
 
 **Measured** (RTX 3070 alone, the FP8 checkpoint, the trunk's 553 matrices as int8 in VRAM, the
 tier at 16 % hits behind it, the usual 49-token prompt, 100 new tokens, two runs each):
