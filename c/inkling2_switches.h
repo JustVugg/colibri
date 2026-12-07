@@ -38,6 +38,12 @@ static inline int ink2_prefill_moe_on(void) {
     if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_MOE"));
     return v;
 }
+/* COLI_CUDA_INK2_PREFILL_DEV_ROUTE=0: the prompt's routing on the host, from the router's logits read back */
+static inline int ink2_prefill_dev_route_on(void) {
+    static int v = -1;
+    if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_DEV_ROUTE"));
+    return v;
+}
 
 /* ---- the projections and the convolutions -------------------------------------------------------- */
 

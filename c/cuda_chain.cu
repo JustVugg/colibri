@@ -5845,7 +5845,7 @@ static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2
 
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
 static int cc_ink2_l4_caps_(void) {
-    return CC_INK2_L4_PF_PROJ | CC_INK2_L4_LOOPGATE | CC_INK2_L4_PF_BF16 | CC_INK2_L4_PF_CONV_KV | CC_INK2_L4_FUSIONS | CC_INK2_L4_MOE | CC_INK2_L4_PREFILL_MOE | CC_INK2_L4_PF_MOE_TILES | CC_INK2_L4_MOE_ROWS;
+    return CC_INK2_L4_PF_PROJ | CC_INK2_L4_LOOPGATE | CC_INK2_L4_PF_BF16 | CC_INK2_L4_PF_CONV_KV | CC_INK2_L4_FUSIONS | CC_INK2_L4_MOE | CC_INK2_L4_PREFILL_MOE | CC_INK2_L4_PF_MOE_TILES | CC_INK2_L4_MOE_ROWS | CC_INK2_L4_PF_DEV_ROUTE;
 }
 #endif
 #define CC_CHAIN_PREFIX(relattn_op, mix_op, caps_op) \
@@ -5922,7 +5922,7 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     cc_relattn_gated,
     cc_ink2_mix_norm,
     cc_ink2_mix_multi_norm,
-    nullptr /* ink2_route_128 */,
+    cc_ink2_route_128,
     nullptr /* ink2_qkrvag_s1 */,
     nullptr /* ink2_mix_norm_q8 */,
     nullptr /* ink2_mix_multi_norm_q8 */,
@@ -5931,7 +5931,7 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     nullptr /* ink2_q8_s1_preq */,
     nullptr /* ink2_qkrvag_s1_preq */,
     nullptr /* ink2_moe_s1_preq */,
-    nullptr /* ink2_pf_route_dev */,
+    cc_ink2_pf_route_dev,
     cc_ink2_qkrvag_pf,
     cc_ink2_loopgate_pf,
     cc_ink2_f32_gemm_pf,

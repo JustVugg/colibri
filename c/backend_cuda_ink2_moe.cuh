@@ -1967,9 +1967,10 @@ static int ink2_pf_window_tiles(DeviceContext *ctx, cudaStream_t st, const CcInk
         ctx->ink2_pf_ev_set = 1;
     }
 
-    const int   *d_pos  = reinterpret_cast<const int *>(dm + off_pos);
-    const float *d_weff = reinterpret_cast<const float *>(dm + off_weff);
-    const int   *d_tok  = reinterpret_cast<const int *>(dm + off_tok);
+    const Ink2PfDroutePtrs dr = dev_rt ? ink2_pf_droute_layout(ctx->ink2_pf_droute, S) : Ink2PfDroutePtrs{};
+    const int   *d_pos  = dev_rt ? dr.pos  : reinterpret_cast<const int *>(dm + off_pos);
+    const float *d_weff = dev_rt ? dr.weff : reinterpret_cast<const float *>(dm + off_weff);
+    const int   *d_tok  = dev_rt ? dr.tok  : reinterpret_cast<const int *>(dm + off_tok);
     const float *d_xgsc = !p->moe_rows && p->xscaled ? reinterpret_cast<const float *>(dm + off_xgsc) : nullptr;
 
     /* phase 1: gate, up and the exact SiTU-GLU into the compact dG kept in L2 (no ink2_pf_gather_k, no dX) */
@@ -2214,7 +2215,8 @@ extern "C" int coli_cuda_ink2_prefill_moe_async(int device, const float *x, floa
         (!p->dev_routed && (!p->pos_of_rk || !p->w_eff || (p->tot > 0 && (!p->tok_of_pos || !p->exp_of_pos)) || (p->xscaled && !p->xgsc)))) return 0;
     DeviceContext *ctx = find_ctx(device);
     if (!select_ctx(ctx)) return 0;
-    if (p->dev_routed) return 0;
+    if (p->dev_routed && (!p->moe_rows || !ctx->ink2_pf_droute ||
+                          ctx->ink2_pf_droute_cap < ink2_pf_droute_layout(nullptr, p->S).bytes)) return 0;
     const bd_u32 *tab = bd_table(ctx);
     if (!tab) return 0;
     const size_t rb_gu = bd_file_row_bytes(p->fmt, p->D), rb_dn = bd_file_row_bytes(p->fmt_d, p->I);
@@ -2812,16 +2814,17 @@ extern "C" int coli_cuda_ink2_prefill_moe_async(int device, const float *x, floa
         ctx->ink2_pf_ev_set = 1;
     }
 
-    const int *d_pos  = reinterpret_cast<const int *>(dm + off_pos);
-    const float *d_weff = reinterpret_cast<const float *>(dm + off_weff);
+    Ink2PfDroutePtrs dr = dev_rt ? ink2_pf_droute_layout(ctx->ink2_pf_droute, S) : Ink2PfDroutePtrs{};
+    const int *d_pos  = dev_rt ? dr.pos  : reinterpret_cast<const int *>(dm + off_pos);
+    const float *d_weff = dev_rt ? dr.weff : reinterpret_cast<const float *>(dm + off_weff);
 
     if (tot > 0) {
-        const int *d_tok = reinterpret_cast<const int *>(dm + off_tok);
-        const int *d_exp = reinterpret_cast<const int *>(dm + off_exp);
+        const int *d_tok = dev_rt ? dr.tok : reinterpret_cast<const int *>(dm + off_tok);
+        const int *d_exp = dev_rt ? dr.exp : reinterpret_cast<const int *>(dm + off_exp);
         const float *d_xgsc = scaled ? reinterpret_cast<const float *>(dm + off_xgsc) : nullptr;
-        const uint8_t *d_bige_gu = has_big_gu ? (reinterpret_cast<const uint8_t *>(dm + off_bige_gu)) : nullptr;
+        const uint8_t *d_bige_gu = has_big_gu ? (dev_rt ? dr.bige : reinterpret_cast<const uint8_t *>(dm + off_bige_gu)) : nullptr;
         const uint8_t *d_bige_dn = (!fused_no_act && has_big_dn && can_act_fused_dn)
-                                   ? (reinterpret_cast<const uint8_t *>(dm + off_bige_dn)) : nullptr;
+                                   ? (dev_rt ? dr.bige : reinterpret_cast<const uint8_t *>(dm + off_bige_dn)) : nullptr;
 
         /* Phase 0: gather + optional xgsc prescale into dX (FP32 for ne<16; fused FP16 at stride 2*D for ne>=16) */
         if (has_big_gu) {
@@ -3211,9 +3214,9 @@ extern "C" int coli_cuda_ink2_prefill_moe_async(int device, const float *x, floa
     /* Consume the gathered rows in rank order, with exactly one down scale per routed weight. */
     const float *down_scale = scaled && dev_rt ? reinterpret_cast<const float *>(dm + off_xdsc) : nullptr;
     if (p->host_fma)
-        coli_launch(ink2_pf_scatter_sum_k<true>, (unsigned)S, 256, 0, st, y, dY, d_pos, d_weff, nullptr, down_scale, S, K, D);
+        coli_launch(ink2_pf_scatter_sum_k<true>, (unsigned)S, 256, 0, st, y, dY, d_pos, d_weff, dr.ids, down_scale, S, K, D);
     else
-        coli_launch(ink2_pf_scatter_sum_k<false>, (unsigned)S, 256, 0, st, y, dY, d_pos, d_weff, nullptr, down_scale, S, K, D);
+        coli_launch(ink2_pf_scatter_sum_k<false>, (unsigned)S, 256, 0, st, y, dY, d_pos, d_weff, dr.ids, down_scale, S, K, D);
     return cuda_ok(cudaGetLastError(), "ink2 prefill moe launch");
 #endif
 }

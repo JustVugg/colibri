@@ -934,6 +934,7 @@ static void check_ink2_prefill_moe(int do_bench) {
         {108, 0,   64, 1, "q8_0-S64-fma1"},
         {108, 0,  512, 1, "q8_0-S512-fma1"},
         {108, 0, 1024, 1, "q8_0-S1024-fma1"},
+        {140, 1,   64, 1, "nvfp4-device-route-scales", true},
     };
     const int Smax = 1024;
     float *hX = (float *)malloc((size_t)Smax * D * 4);
@@ -1118,6 +1119,26 @@ static void check_ink2_prefill_moe(int do_bench) {
             pm.ofs = ofs.data(); pm.cnt = cnt.data();
             pm.tok_of_pos = tok_of_pos.data(); pm.exp_of_pos = exp_of_pos.data();
             pm.pos_of_rk = pos_of_rk.data(); pm.w_eff = w_eff.data();
+            if (cs.device_route) {
+                /* Eight equal logits per row, all others lower. The host oracle above uses the
+                 * same eight IDs and exact 1/8 weights, not the device router's output. */
+                std::vector<float> logits((size_t)S * E, -32.f);
+                std::vector<int> counts(E);
+                for (int j = 0; j < S * K; j++) logits[(size_t)(j / K) * E + ib[j]] = 0.f;
+                float *dl = nullptr, *db = nullptr; int *dc = nullptr;
+                CcInk2PfRouteDev route = {S, E, K, 0, 1.f};
+                int routed = cudaMalloc(&dl, logits.size() * sizeof(float)) == cudaSuccess &&
+                    cudaMalloc(&db, E * sizeof(float)) == cudaSuccess && cudaMalloc(&dc, E * sizeof(int)) == cudaSuccess &&
+                    cudaMemset(db, 0, E * sizeof(float)) == cudaSuccess &&
+                    cudaMemcpy(dl, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                    coli_cuda_ink2_pf_route_dev_async(0, dl, db, dc, &route, nullptr) &&
+                    cudaMemcpy(counts.data(), dc, E * sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess && counts == cnt;
+                if (!routed) { printf("FAIL device route counts\n"); fails++; }
+                cudaFree(dl); cudaFree(db); cudaFree(dc);
+                pm.dev_routed = pm.moe_rows = 1; pm.xdsc = xdsc;
+                pm.tok_of_pos = pm.exp_of_pos = pm.pos_of_rk = nullptr; pm.w_eff = nullptr;
+                /* planar=0 rejects the tile path even when its switch is on. */
+            }
             g_bd_nvfp4_fast = 1;
             cudaMemset(dY_cand, 0xA5, (size_t)S * D * 4); /* poison output to verify full overwrite without memset */
             int ok = coli_cuda_ink2_prefill_moe_async(0, dX_in, dY_cand, &pm, NULL) && cudaDeviceSynchronize() == cudaSuccess;

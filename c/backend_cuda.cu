@@ -180,6 +180,7 @@ typedef struct {
     size_t ink2_pf_meta_cap;
     void *ink2_pf_dmeta2, *ink2_pf_hmeta2;
     size_t ink2_pf_meta_cap2;
+    void *ink2_pf_droute; size_t ink2_pf_droute_cap;           /* the prompt's routing on the device */
     cudaEvent_t ink2_pf_ev, ink2_pf_ev2;
     int ink2_pf_ev_set, ink2_pf_ev2_set, ink2_pf_meta_slot;
     int ink2_persist_scr;                                      /* opt-in persistent hcg_part_buf for Inkling-2 dense hcm_gemm/f32t_gemm (0 for Qwen3.6) */
@@ -2091,12 +2092,14 @@ extern "C" void coli_cuda_shutdown(void) {
         if (ctx->ink2_pf_hmeta) cudaFreeHost(ctx->ink2_pf_hmeta);
         if (ctx->ink2_pf_dmeta2) cudaFree(ctx->ink2_pf_dmeta2);
         if (ctx->ink2_pf_hmeta2) cudaFreeHost(ctx->ink2_pf_hmeta2);
+        if (ctx->ink2_pf_droute) cudaFree(ctx->ink2_pf_droute);
         if (ctx->ink2_pf_ev) cudaEventDestroy(ctx->ink2_pf_ev);
         if (ctx->ink2_pf_ev2) cudaEventDestroy(ctx->ink2_pf_ev2);
         ctx->ink2_pf_x = ctx->ink2_pf_g = ctx->ink2_pf_u = nullptr;
         ctx->ink2_pf_x_cap = ctx->ink2_pf_g_cap = ctx->ink2_pf_u_cap = 0;
         ctx->ink2_pf_dmeta = ctx->ink2_pf_hmeta = ctx->ink2_pf_dmeta2 = ctx->ink2_pf_hmeta2 = nullptr;
         ctx->ink2_pf_meta_cap = ctx->ink2_pf_meta_cap2 = 0;
+        ctx->ink2_pf_droute = nullptr; ctx->ink2_pf_droute_cap = 0;
         ctx->ink2_pf_ev = ctx->ink2_pf_ev2 = nullptr;
         ctx->ink2_pf_ev_set = ctx->ink2_pf_ev2_set = ctx->ink2_pf_meta_slot = 0;
         ctx->ink2_persist_scr = 0;
@@ -2199,7 +2202,7 @@ extern "C" size_t coli_cuda_ink2_vm_reserved_bytes(int device) {
                 extra_hcgp += ctx->hcgp[b].cap - (32u << 20);
         }
     }
-    return ctx->ink2_pf_l2_cap + extra_hcgp;
+    return ctx->ink2_pf_l2_cap + ctx->ink2_pf_droute_cap + extra_hcgp;
 }
 
 extern "C" int coli_cuda_ink2_vm_arena_ptr(int device, void **out_ptr, size_t *out_bytes) {
@@ -11055,6 +11058,7 @@ extern "C" int coli_cuda_qwen36_moe_async(int device, const CcExpert *tab, const
 #include "backend_cuda_ink2_common.cuh"    /* switches, device helpers, memory and L2 */
 #include "backend_cuda_ink2_tiles.cuh"     /* the experts' tiles */
 #include "backend_cuda_ink2_proj.cuh"      /* dense projections */
+#include "backend_cuda_ink2_route.cuh"     /* the prompt's routing */
 #include "backend_cuda_ink2_moe.cuh"       /* the experts */
 #include "backend_cuda_ink2_prewarm.cuh"   /* the warm-up at start */
 

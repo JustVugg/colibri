@@ -679,7 +679,7 @@ static void test_fusions_bits(void) {
     }
 }
 
-static void test_mix_bits(void) {
+static void test_mix_route_bits(void) {
     const int D = 2304;
     const float mix_eps = 1e-6f, norm_eps = 1e-5f, scale = 1.f / sqrtf((float)D);
     /* 1. mix_2304 (S in {1, 4, 64}, nb in {1..4}, non-zero offsets, explicit -0.0f edge case) */
@@ -774,6 +774,27 @@ static void test_mix_bits(void) {
             }
         }
         L4->free(bx); L4->free(bb); L4->free(bp); L4->free(bhq); L4->free(by0); L4->free(by1);
+    }
+    /* 4. route_128 (S=4: row 0 random, row 1 exact ties across lanes/groups, row 2 partial NaNs, row 3 all-NaN) */
+    {
+        const int S = 4, E = 128, K = 8;
+        std::vector<float> lg = fvec((size_t)S * E, 3.f), bias = fvec((size_t)E, 0.5f);
+        /* row 1: force identical scores on experts 7, 39, 71, 103, 12, 44, 76, 108, 127 */
+        for (int e = 0; e < E; e++) lg[1 * E + e] = -5.f;
+        for (int e : {7, 39, 71, 103, 12, 44, 76, 108, 127}) { lg[1 * E + e] = 1.0f; bias[e] = 0.25f; }
+        /* row 2: partial NaNs (leave only 5 finite experts) */
+        for (int e = 0; e < E; e++) if (e % 25 != 0) lg[2 * E + e] = NAN;
+        /* row 3: all-NaN */
+        for (int e = 0; e < E; e++) lg[3 * E + e] = NAN;
+        CcBuf *bl = upf(lg), *bb = upf(bias);
+        CcBuf *bi0 = L4->buf((size_t)S * K * 4, CC_DEV), *bw0 = L4->buf((size_t)S * K * 4, CC_DEV);
+        CcBuf *bi1 = L4->buf((size_t)S * K * 4, CC_DEV), *bw1 = L4->buf((size_t)S * K * 4, CC_DEV);
+        CcRoute rp = {S, E, K, 1, 0, E, 0, 1, 0, K, 0, K, 1, 1, 1, 1.f, 2.5f, 0.f};
+        int ok0 = L4->begin() && L4->route(bl, bb, bi0, bw0, &rp) && L4->submit(1);
+        int ok1 = L4->begin() && L4->ink2_route_128(bl, bb, bi1, bw1, &rp) && L4->submit(1);
+        check_bits(down(bi0, 0, (size_t)S * K), down(bi1, 0, (size_t)S * K), ok0 && ok1, "route128-ids-bits");
+        check_bits(down(bw0, 0, (size_t)S * K), down(bw1, 0, (size_t)S * K), ok0 && ok1, "route128-w-bits");
+        L4->free(bl); L4->free(bb); L4->free(bi0); L4->free(bw0); L4->free(bi1); L4->free(bw1);
     }
 }
 
@@ -2009,8 +2030,8 @@ static void test_public_rows(void) {
 }
 static int test_single_fusions(void) {
     test_fusions_bits();
-    printf("mix bit-exact\n");
-    test_mix_bits();
+    printf("mix/route bit-exact\n");
+    test_mix_route_bits();
     printf("prefill projections/loopgate/mix3norm bit-exact\n");
     test_pf_proj_bits();
     printf("prefill embd/bf16-f32t/loop-prep bit-exact\n");

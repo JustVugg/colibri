@@ -1063,7 +1063,9 @@ static int ink2cc_forward_single(Model *m, float *xh, const int *ids, int S, int
                 mp.t_off = i * E; mp.x_row = D; mp.i_off = ko_id; mp.i_row = K; mp.w_off = ko_w; mp.w_row = K; mp.y_row = D; mp.h_off = -1;
                 mp.E = E; mp.fmt_d = ch->dm_fmtd[i];
                 mp.esc_off = m->L[i].xgsc ? (int)ch->dm_esc_off : 0; mp.act_a = c->gate_cap; mp.act_b = c->up_cap;
-                    ok = ok && cc_route(ch->lg, ch->prm, ch->dm_ids_dev, ch->dm_w, &rp);
+                ok = ok && ((fus && E == 128 && K <= CC_ROUTE_KMAX)
+                                ? cc_ink2_route_128(ch->lg, ch->prm, ch->dm_ids_dev, ch->dm_w, &rp)
+                                : cc_route(ch->lg, ch->prm, ch->dm_ids_dev, ch->dm_w, &rp));
                 const int join_s1 = mlp_q8_ok && n == 1 && D == 2304 && mp.I == 1152 && K == 8 &&
                                     c->conv_k >= 1 && c->conv_k <= 9 && (cc_ink2_l4_caps() & CC_INK2_L4_S1_FUSIONS);
                 int joined = 0;
@@ -1089,7 +1091,21 @@ static int ink2cc_forward_single(Model *m, float *xh, const int *ids, int S, int
             /* A mixed frame reads and updates the tier before the final submit. */
             const int pfl = pf_moe && ch->dm_on[i] && ch->dm_fmt[i] >= 100 && ch->dm_fmtd[i] >= 100;
             if (pfl) {
-                ok = ok && cc_copy(ch->lgd, 0, ch->lg, 0, (size_t)n * E);
+                const int moe_rows = ch->moe_rows && !ink2_gq_exact() && (cc_ink2_l4_caps() & CC_INK2_L4_MOE_ROWS) != 0;
+                const int dev_rt_ok = (moe_rows && !(g_topp > 0.f && g_topp < 1.f) && E == 128 && K == 8 &&
+                                       ink2_prefill_dev_route_on() && (cc_ink2_l4_caps() & CC_INK2_L4_PF_DEV_ROUTE) &&
+                                       (ch->dm_fmt[i] == 140 || ch->dm_fmt[i] == 108) &&
+                                       (ch->dm_fmtd[i] == 140 || ch->dm_fmtd[i] == 108));
+                if (dev_rt_ok) {
+                    CcInk2PfRouteDev rd;
+                    memset(&rd, 0, sizeof rd);
+                    rd.S = n; rd.E = E; rd.K = K;
+                    rd.rb_off = ch->o_rb[i];
+                    rd.rscale = c->route_scale * l->rgs;
+                    ok = ok && cc_ink2_pf_route_dev(ch->lg, ch->prm, ch->pf_cntd, &rd);
+                } else {
+                    ok = ok && cc_copy(ch->lgd, 0, ch->lg, 0, (size_t)n * E);
+                }
                 if (ok && ndq) ok = cc_copy(ch->dm_ids, 0, ch->dm_ids_dev, 0, (size_t)ch->NS * (size_t)n * (size_t)K);
                 double t0 = now_s();
                 ok = ok && cc_submit(1);
@@ -1099,7 +1115,8 @@ static int ink2cc_forward_single(Model *m, float *xh, const int *ids, int S, int
                 ndq = 0;
                 if (!lazy) ink2cc_kv_down(ch, m, v, n, pb, (const float *)cc_ptr(ch->kvd), (size_t)ch->rows * ch->kvo_max);
                 double t1 = now_s();
-                ok = cc_begin() && ink2cc_pf_moe_step(ch, m, l, i, n, (const float *)cc_ptr(ch->lgd));
+                if (dev_rt_ok) ok = cc_begin() && ink2cc_pf_moe_dev_step(ch, m, l, i, n, (const int *)cc_ptr(ch->pf_cntd));
+                else            ok = cc_begin() && ink2cc_pf_moe_step(ch, m, l, i, n, (const float *)cc_ptr(ch->lgd));
                 ch->host_ms += (now_s() - t1) * 1e3;
                 if (!ok) break;
                 pending = 1; pi = i; pv = v; prev_dev = 2;
