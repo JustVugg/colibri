@@ -17,7 +17,7 @@
 #include "backend_cuda.h"
 #include "backend_gpu_compat.h"
 #define COLI_CUDA_CHAIN_NO_WRAPPERS
-#include "cuda_chain.h"
+#include "cuda_ink2_chain.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -64,7 +64,7 @@ extern "C" void coli_cuda_set_qwen36_mask(int device, unsigned mask);
 extern "C" void coli_cuda_set_l2_fetch(int device, int enabled);
 extern "C" int coli_cuda_qwen36_gemm_seq_async(ColiCudaTensor *, float *, const float *, int, void *, uint64_t);
 
-struct CcBuf { int kind, dev; size_t bytes; float *d; void *h; unsigned long long down_seq; };
+struct CcBuf { int kind, dev, is_view; size_t bytes; float *d; void *h; unsigned long long down_seq; };
 
 namespace {
 #define CC_UP_MARKS 1024   /* host_up's marks in flight (three a promoted expert) */
@@ -121,6 +121,10 @@ double cc_now_ms(void) {
  * between them see consecutive counts (cc_matmul: its input unchanged since the last) */
 static std::atomic<unsigned long long> g_cc_seq{0};
 static thread_local unsigned long long t_cc_seq = 0;   /* this thread's last count */
+static int g_ndev = 0;
+static std::atomic<unsigned> g_cc_gen{0};
+static thread_local int t_cc_dev = -1;
+static thread_local unsigned t_cc_gen = 0;
 CcCtx *cur(void) { t_cc_seq = ++g_cc_seq; return g_cur >= 0 ? &g_cc[g_cur] : nullptr; }
 CcCtx *ctx_of(int device) { t_cc_seq = ++g_cc_seq; for (int i = 0; i < g_ncc; i++) if (g_cc[i].device == device) return &g_cc[i]; return nullptr; }
 /* every call: the context's device current (the backend's other calls switch it) */
@@ -132,7 +136,11 @@ enum CcOrdering { CC_ORDERED, CC_OVERLAP_DOWN, CC_FUSE_ROPE };
  * previous readbacks: a host that sees their completion can consume the downloaded data. */
 CcCtx *live(CcCtx *c, CcOrdering order) {
     if (!c || !c->up || c->lost) return nullptr;
-    if (cudaSetDevice(c->device) != cudaSuccess) { c->lost = 1; (void)cudaGetLastError(); return nullptr; }
+    const unsigned gen = g_cc_gen.load(std::memory_order_relaxed);
+    if (!(g_ndev == 1 && t_cc_dev == c->device && t_cc_gen == gen)) {
+        if (cudaSetDevice(c->device) != cudaSuccess) { c->lost = 1; (void)cudaGetLastError(); return nullptr; }
+        t_cc_dev = c->device; t_cc_gen = gen;
+    }
     if (order == CC_ORDERED && c->down_seq != c->down_joined && !cc_join_down(c)) return nullptr;
     if (c->pend_norm && order != CC_FUSE_ROPE && !cc_flush_norm(c)) return nullptr;
     return c;
@@ -3536,6 +3544,11 @@ static int cc_init(int device) {
         c->device = device;
     }
     if (cudaSetDevice(device) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    if (g_ndev <= 0) {
+        int nd = 0;
+        if (cudaGetDeviceCount(&nd) == cudaSuccess && nd > 0) g_ndev = nd;
+        else (void)cudaGetLastError();
+    }
     if (!cc_ok(nullptr, cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking), "stream")) return 0;
     if (!cc_ok(nullptr, cudaEventCreateWithFlags(&c->ev, cudaEventDisableTiming), "event")) { cudaStreamDestroy(c->stream); return 0; }
     c->ev_ok = 1; c->up = 1; c->lost = 0; c->in_frame = 0; c->ev_pending = 0;
@@ -3640,6 +3653,7 @@ static void cc_shutdown(void) {
         c->up = 0; c->ev_ok = 0; c->cs_ok = 0;
     }
     g_ncc = 0; g_cur = -1;
+    g_cc_gen.fetch_add(1, std::memory_order_relaxed);
 }
 static int cc_device(int d) {
     int was = g_cur >= 0 ? g_cc[g_cur].device : -1;
@@ -3652,15 +3666,18 @@ static int cc_device_now(void) { return g_cur >= 0 ? g_cc[g_cur].device : -1; }
 /* ---- buffers ---------------------------------------------------------------------- */
 static CcBuf *cc_buf(size_t bytes, int kind) {
     CcCtx *c = live();
-    if (!c || kind < 0 || kind > 2) return nullptr;
+    if (!c || kind < 0 || kind > 3) return nullptr;
     if (!bytes) bytes = 4;
     CcBuf *b = (CcBuf *)std::calloc(1, sizeof *b);
     if (!b) return nullptr;
-    b->kind = kind; b->dev = c->device; b->bytes = bytes;
-    if (kind == CC_DEV) {
+    const bool nozero = (kind == CC_DEV_NOZERO);
+    const int base_kind = nozero ? CC_DEV : kind;
+    b->kind = base_kind; b->dev = c->device; b->bytes = bytes;
+    if (base_kind == CC_DEV) {
         /* zeroed on the chain's stream: a cudaMemset runs on the legacy default stream, which
          * a non-blocking stream does not wait for, and landed after a first write now and then */
-        if (cudaMalloc((void **)&b->d, bytes) != cudaSuccess || cudaMemsetAsync(b->d, 0, bytes, c->stream) != cudaSuccess) {
+        if (cudaMalloc((void **)&b->d, bytes) != cudaSuccess ||
+            (!nozero && cudaMemsetAsync(b->d, 0, bytes, c->stream) != cudaSuccess)) {
             (void)cudaGetLastError();
             if (b->d) cudaFree(b->d);
             std::free(b);
@@ -3691,6 +3708,7 @@ static CcBuf *cc_buf(size_t bytes, int kind) {
 }
 static void cc_free(CcBuf *b) {
     if (!b) return;
+    if (b->is_view) { std::free(b); return; }
     CcCtx *c = ctx_of(b->dev);
     if (c && c->up && cudaSetDevice(c->device) == cudaSuccess) {
         if (c->device_profile) {
@@ -3711,7 +3729,8 @@ static void cc_free(CcBuf *b) {
     std::free(b);
 }
 static int cc_reserve(CcBuf **b, size_t bytes, int kind) {
-    if (*b && (*b)->bytes >= bytes && (*b)->kind == kind) return 1;
+    const int base_kind = (kind == CC_DEV_NOZERO) ? CC_DEV : kind;
+    if (*b && (*b)->bytes >= bytes && (*b)->kind == base_kind) return 1;
     CcBuf *n = cc_buf(bytes, kind);
     if (!n) return 0;
     cc_free(*b);
@@ -5823,49 +5842,57 @@ static const void *cc_graph_scratch(void) { return nullptr; }
 #endif
 
 static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS; }
+
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+static int cc_ink2_l4_caps_(void) {
+    return 0;
+}
+#endif
+#define CC_CHAIN_PREFIX(relattn_op, mix_op, caps_op) \
+    cc_init, cc_ready, cc_lost_, cc_shutdown, cc_device, cc_device_now, \
+    cc_buf, cc_free, cc_reserve, cc_ptr, cc_bytes, \
+    cc_begin, cc_submit, cc_finish, \
+    cc_copy, cc_zero, cc_copy_regions, cc_write, cc_read, \
+    cc_matmul, cc_norm, cc_rope, cc_attn, cc_dnconv, cc_dnrec, cc_ew, \
+    cc_stats, \
+    cc_qsa, cc_ple, \
+    cc_route, cc_moe, cc_signal, cc_wait_host, coli_cuda_tensor_dev, \
+    cc_fetch, cc_fetch_wait, cc_fetch_done, cc_dev_addr, \
+    cc_moe_stage_op, cc_host_up, cc_host_up_done, \
+    cc_attn_w, \
+    cc_muse, \
+    cc_attn_w2, \
+    cc_kv16, \
+    cc_rope_f16, \
+    cc_pick, \
+    cc_matmul_rows, \
+    cc_kvh, \
+    cc_attn_h, \
+    cc_attn_wh, \
+    cc_copy_regions_h, \
+    cc_enc_norm, cc_enc_bias, cc_enc_geglu, cc_enc_rope, cc_enc_addrow, cc_enc_attn, cc_enc_rel, \
+    cc_lfm3, \
+    cc_matmul_glu, \
+    cc_addnorm, \
+    cc_pick_rows, \
+    cc_host_up_n, \
+    cc_preload, \
+    cc_moe_cols, \
+    cc_matmul_hcmix, \
+    cc_mhc, cc_ds_attn, cc_ds_rope, cc_ds_compress, cc_ds_score, cc_ds_cand, cc_ds_topk, cc_ds_engram, \
+    cc_kda_conv, cc_kda_rec, \
+    cc_mla_core, cc_mla_rope, cc_mla_lnorm, cc_mla_hgemv, cc_dsa_pool_keys, cc_dsa_pool_select, cc_dsa_select, cc_mla_hgemv_q8, \
+    cc_ares_mix, cc_situ, \
+    cc_dflash, cc_dfconv, cc_dftopk, cc_dftap, \
+    cc_wait_host_if, \
+    cc_sconv, relattn_op, mix_op, cc_ink2_clip, cc_ink2_dconv, \
+    cc_fetch_at, cc_fetch_wait_at, cc_fetch_done_at, \
+    caps_op, \
+    cc_ew_norm, cc_matmul_swiglu, cc_select_qwen36_profile, cc_set_kernel_mask_, cc_swiglu_pair_codes, \
+    cc_probe_qwen36_profile_
+
 static const ColiCudaChainOps g_cc_ops = {
-    sizeof(ColiCudaChainOps),
-    cc_init, cc_ready, cc_lost_, cc_shutdown, cc_device, cc_device_now,
-    cc_buf, cc_free, cc_reserve, cc_ptr, cc_bytes,
-    cc_begin, cc_submit, cc_finish,
-    cc_copy, cc_zero, cc_copy_regions, cc_write, cc_read,
-    cc_matmul, cc_norm, cc_rope, cc_attn, cc_dnconv, cc_dnrec, cc_ew,
-    cc_stats,
-    cc_qsa, cc_ple,
-    cc_route, cc_moe, cc_signal, cc_wait_host, coli_cuda_tensor_dev,
-    cc_fetch, cc_fetch_wait, cc_fetch_done, cc_dev_addr,
-    cc_moe_stage_op, cc_host_up, cc_host_up_done,
-    cc_attn_w,
-    cc_muse,
-    cc_attn_w2,
-    cc_kv16,
-    cc_rope_f16,
-    cc_pick,
-    cc_matmul_rows,
-    cc_kvh,
-    cc_attn_h,
-    cc_attn_wh,
-    cc_copy_regions_h,
-    cc_enc_norm, cc_enc_bias, cc_enc_geglu, cc_enc_rope, cc_enc_addrow, cc_enc_attn, cc_enc_rel,
-    cc_lfm3,
-    cc_matmul_glu,
-    cc_addnorm,
-    cc_pick_rows,
-    cc_host_up_n,
-    cc_preload,
-    cc_moe_cols,
-    cc_matmul_hcmix,
-    cc_mhc, cc_ds_attn, cc_ds_rope, cc_ds_compress, cc_ds_score, cc_ds_cand, cc_ds_topk, cc_ds_engram,
-    cc_kda_conv, cc_kda_rec,
-    cc_mla_core, cc_mla_rope, cc_mla_lnorm, cc_mla_hgemv, cc_dsa_pool_keys, cc_dsa_pool_select, cc_dsa_select, cc_mla_hgemv_q8,
-    cc_ares_mix, cc_situ,
-    cc_dflash, cc_dfconv, cc_dftopk, cc_dftap,
-    cc_wait_host_if,
-    cc_sconv, cc_relattn, cc_ink2_mix, cc_ink2_clip, cc_ink2_dconv,
-    cc_fetch_at, cc_fetch_wait_at, cc_fetch_done_at,
-    cc_ink2_caps_,
-    cc_ew_norm, cc_matmul_swiglu, cc_select_qwen36_profile, cc_set_kernel_mask_, cc_swiglu_pair_codes,
-    cc_probe_qwen36_profile_,
+    sizeof(ColiCudaChainOps), CC_CHAIN_PREFIX(cc_relattn, cc_ink2_mix, cc_ink2_caps_),
     CC_GRAPH_OPS,
     cc_relattn_pb, cc_ink2_kv_put,
     cc_relattn_kv16_set,
@@ -5878,3 +5905,87 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_hy4_hc, cc_hy4_engram, cc_hy4_rope, cc_hy4_kv, cc_hy4_put, cc_hy4_pool, cc_hy4_sel, cc_hy4_attn,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
+
+/* Only a statically matched NVIDIA backend supplies this partial table. DLLs and ROCm keep the public table. */
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_CUDA_BUILDING_DLL)
+static const ColiCudaInk2ChainOps g_ink2_ops = {
+    sizeof(ColiCudaInk2ChainOps), CC_CHAIN_PREFIX(cc_relattn, cc_ink2_mix, cc_ink2_l4_caps_),
+    nullptr /* ink2_prefill_moe */,
+    nullptr /* ink2_prewarm */,
+    nullptr /* ink2_loopgate */,
+    nullptr /* ink2_sconv_fused */,
+    nullptr /* ink2_dconv_pf */,
+    nullptr /* ink2_kv_scatter */,
+    nullptr /* ink2_norm_multi */,
+    nullptr /* ink2_qkrv_prep */,
+    nullptr /* ink2_mix_multi */,
+    nullptr /* relattn_gated */,
+    nullptr /* ink2_mix_norm */,
+    nullptr /* ink2_mix_multi_norm */,
+    nullptr /* ink2_route_128 */,
+    nullptr /* ink2_qkrvag_s1 */,
+    nullptr /* ink2_mix_norm_q8 */,
+    nullptr /* ink2_mix_multi_norm_q8 */,
+    nullptr /* ink2_norm_multi_q8 */,
+    nullptr /* ink2_relattn_s1 */,
+    nullptr /* ink2_q8_s1_preq */,
+    nullptr /* ink2_qkrvag_s1_preq */,
+    nullptr /* ink2_moe_s1_preq */,
+    nullptr /* ink2_pf_route_dev */,
+    nullptr /* ink2_qkrvag_pf */,
+    nullptr /* ink2_loopgate_pf */,
+    nullptr /* ink2_f32_gemm_pf */,
+    nullptr /* ink2_moe_sum_join_s1 */,
+    nullptr /* ink2_conv_qkrv_s1 */,
+    nullptr /* ink2_norm_gate_s1 */,
+    nullptr /* ink2_f32_bf16_prep */,
+    nullptr /* ink2_embd_q8 */,
+    nullptr /* ink2_mix_rms */,
+    nullptr /* ink2_mix_multi_rms */,
+    nullptr /* ink2_loop_prep_pf */,
+    nullptr /* ink2_loopgate_prep_pf */,
+    nullptr /* ink2_sconv_pf_1l */,
+    nullptr /* ink2_kv_sconv_prep_pf */,
+    nullptr /* ink2_kv_dconv_prep_pf */,
+    nullptr /* ink2_qr_clip_pf */,
+    nullptr /* ink2_relattn_pf */,
+    nullptr /* ink2_kv_ring_merge */,
+    cc_ink2_expert_repack_,
+    nullptr /* ink2_discard_l2 */,
+    cc_buf_view_,
+    nullptr /* ink2_pf_route_win */,
+    nullptr /* ink2_prefill_moe_vm_prep */,
+    nullptr /* ink2_prefill_moe_vm_scatter */,
+    cc_ink2_dense_q8_repack_,
+    cc_relattn_kv16_set,
+    nullptr /* ink2_kv_sconv_prep_pf_h */,
+    nullptr /* ink2_kv_dconv_prep_pf_h */,
+    nullptr /* ink2_f32_to_f16 */,
+    nullptr /* ink2_prefill_moe_vm_scatter_sconv */,
+    nullptr /* ink2_relattn_qr_pf */,
+    nullptr /* ink2_qkrvag_f16x_ok */,
+    nullptr /* ink2_qkrvag_f16x_pf */,
+    nullptr /* ink2_q8_f16x_ok */,
+    nullptr /* ink2_q8_gemm_f16x_pf */,
+    nullptr /* ink2_relattn_qr_f16o_pf */,
+    nullptr /* ink2_mix_norm_f16 */,
+    nullptr /* ink2_mix_multi_norm_f16 */,
+    nullptr /* ink2_norm_multi_f16 */,
+    nullptr /* ink2_discard_l2_3 */,
+    nullptr /* ink2_norm_multi_r */,
+    nullptr /* ink2_f32_gemm_norm_pf */,
+    nullptr /* ink2_pf_router_fused */,
+    nullptr /* ink2_f32_gemm_norm3_pf */,
+    nullptr /* ink2_vm_arena_view */,
+    nullptr /* ink2_relattn_batch_pf */,
+    nullptr /* ink2_graph_begin */, nullptr /* ink2_graph_end */, nullptr /* ink2_graph_launch */, nullptr /* ink2_graph_free */,
+    nullptr /* ink2_loopgate3 */, nullptr /* ink2_sconv_fused_kvs */, nullptr /* ink2_mix_pair */, nullptr /* ink2_conv_qkrv_sink_s1 */, nullptr /* ink2_f32_gemv_pair */,
+    cc_ink2_device_profile_,
+};
+extern "C" const ColiCudaInk2ChainOps *coli_cuda_ink2_chain_ops(uint32_t version) {
+    return version == CC_INK2_CHAIN_VERSION ? &g_ink2_ops : nullptr;
+}
+#else
+extern "C" const ColiCudaInk2ChainOps *coli_cuda_ink2_chain_ops(uint32_t) { return nullptr; }
+#endif
+#undef CC_CHAIN_PREFIX

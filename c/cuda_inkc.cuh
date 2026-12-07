@@ -251,6 +251,13 @@ __global__ static void ccg_ink2_dconv_k(float *x, const float *dyn, const float 
     for (int k = 0; k < 8; k++) if (k < nh) ring[p.ring_off + c * nh + k] = hist[k];
 }
 
+/* Inkling-2's own ops: after Inkling's kernels, which some of them launch, and before the launchers below, which
+ * call cc_relattn_impl and cc_ink2_mix_2304_go; each file after the ones it uses */
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#include "cuda_ink2c_common.cuh"    /* the backend's entry points, switches, helpers, the decode graph */
+#include "cuda_ink2c_moe.cuh"       /* routing and experts */
+#endif
+
 static int cc_sconv(CcBuf *x, CcBuf *w, CcBuf *ring, const CcSconv *p) {
     CcCtx *c = live();
     if (!c || !p || !x || (p->mode == 0 && (p->CK < 1 || p->CK > 9 || !w || !ring))) return 0;
@@ -259,6 +266,13 @@ static int cc_sconv(CcBuf *x, CcBuf *w, CcBuf *ring, const CcSconv *p) {
     dim3 g; cg_grid((n + 63) / 64, &g);
     coli_launch(ccg_sconv_k, g, 64, 0, c->stream, fpw(x), p->mode == 0 ? fp(w) : fp(x), p->mode == 0 ? fpw(ring) : fpw(x), *p);
     return launched(c, "sconv");
+}
+/* relattn_kv16: the rings relattn, relattn_pb and ink2_kv_put take (kc, vc) in float16, offsets in halves, for the
+ * calls after; returns the one before (on < 0: asks) */
+static int cc_relattn_kv16_set(int on) {
+    const int was = g_cc_rel16;
+    if (on >= 0) g_cc_rel16 = on != 0;
+    return was;
 }
 /* chain_relattn_tile.comp on CUDA (its header has the contract and the layout): a block a KV head and rb consecutive
  * rows with that head's G query heads, each K and V row of a tile read once for the rb * G (row, head) pairs through
@@ -740,14 +754,6 @@ static int cc_ink2_kv_put(CcBuf *kc, CcBuf *vc, CcBuf *kvs, CcBuf *pb_buf, int S
     else coli_launch(ccg_ink2_kv_put_k<float>, g, 256, 0, c->stream, fpw(kc), fpw(vc), fp(kvs), (const int *)fp(pb_buf), S, KV, hd, cap, vs_off);
     return launched(c, "ink2 kv put");
 }
-/* relattn_kv16: the rings relattn, relattn_pb and ink2_kv_put take (kc, vc) in float16, offsets in halves, for the
- * calls after; returns the one before (on < 0: asks) */
-static int cc_relattn_kv16_set(int on) {
-    const int was = g_cc_rel16;
-    if (on >= 0) g_cc_rel16 = on != 0;
-    return was;
-}
-
 /* ---- a decode step's rows, each of its own conversation (inkling2_cuchain.h's KV_SLOTS places) --------------------
  * Row s's state lives where the table says (tab[s]: a device address, the place's buffer; pos[s] its position), and
  * row s's arithmetic is the one-row call's (S = 1, the offsets of row s): one dispatch over the rows instead of one a
