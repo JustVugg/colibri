@@ -12,7 +12,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   inputs: 16.9 GiB against 30, in 232 s on an i5-13500, for +0.023 nats a token (+1.1%) teacher-forced on
   the CPU. The CUDA tier took FP8 experts only and left a sidecar's on the CPU; it now takes a whole int4-g64
   sidecar in its int4 mode, copying each expert as it passes, with its warm start from the sidecar and the
-  CUDA chain on by default; `coli plan`, `--gpu` and `--vram` plan the card for it. On an RTX PRO 4000 Qwen4's int4 experts all but fit the card: 69.8-76.7 tok/s
+  CUDA chain on by default; `coli plan`, `--gpu` and `--vram` plan the card for it. The experts the card leaves
+  go to the CUDA chain's host pool, as a GGUF's do: a decode step's are computed on the pool's server threads,
+  each expert's rows split among them, and a prompt chunk's GEMMs read their planar blocks over the bus. With a
+  262,144-position window (5,283 experts on the card, 4,957 in the pool) Qwen4 decodes at 80.8 tok/s with 1k
+  tokens in the window and 57.0 with 129k. On an RTX PRO 4000 Qwen4's int4 experts all but fit the card: 69.8-76.7 tok/s
   with CUDA against 16.6-43.8 with the FP8 experts and 10.9-14.3 before, 68.3-77.0 with Vulkan against
   23.7-26.5, 11.0-14.8 on the CPU against 8.2-10.8. A build with Vulkan too still hands the sidecar to the
   Vulkan tier, whose host pool serves the experts the card leaves; `COLI_VULKAN=0` gives it to the CUDA tier

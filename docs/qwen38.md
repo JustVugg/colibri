@@ -70,16 +70,25 @@ prompts and the same binary for both columns:
 | | official FP8 | official FP8, int4-g64 experts |
 |---|---|---|
 | CUDA chain, the card as it comes | 16.6-43.8 | 69.8-76.7 |
-| CUDA, `--vram 8` (2.75 GB of it for the experts) | 15.0-24.2 | 15.2-19.8 |
+| CUDA, `--vram 8` (2.75 GB of it for the experts), no host pool (`COLI_CUDA_CHAIN_POOL=0`) | 15.0-24.2 | 15.2-19.8 |
 | Vulkan | 23.7-26.5 | 68.3-77.0 |
 | Vulkan, an 8 GiB expert tier (`COLI_VK_TIER_GB=8`) | 21.7-24.8 | 59.1-67.5 |
 | CPU | 8.2-10.8 | 11.0-14.8 |
 
 The int4 experts all but fit the 24 GB card (9,619 of 10,240 on the CUDA tier, every one on Vulkan's), the
 FP8 ones do not. Before, the CUDA tier took FP8 experts only and ran the int4 ones on the CPU under
-`COLI_CUDA=1` (10.9-14.3 tok/s). With little room for experts the Vulkan tier is the faster one: its host pool
-lets the card read the experts it leaves from RAM, where the CUDA tier computes them on the CPU, so a build
-with both hands the sidecar to Vulkan by default ([the sidecar on the CUDA tier](#the-int4-g64-sidecar-on-the-cuda-tier)).
+`COLI_CUDA=1` (10.9-14.3 tok/s). The experts the card leaves go to the CUDA chain's host pool
+([the sidecar on the CUDA tier](#the-int4-g64-sidecar-on-the-cuda-tier)); a build with both backends still hands
+the sidecar to Vulkan by default.
+
+A long window takes the card's room from the experts, and a full one costs the attention more. With 262,144
+positions the chain's mirrors take 10.77 GiB, the card holds 5,283 of the experts and the host pool the other
+4,957 (8.2 GiB of page-locked RAM). Decode tok/s by the tokens already in the window, one request each,
+256-token answers:
+
+| tokens in the window | 983 | 32,364 | 65,343 | 129,240 | 203,963 |
+|---|---|---|---|---|---|
+| decode tok/s | 80.8 | 69.4 | 63.9 | 57.0 | 49.2 |
 
 **Pictures** run on the card as Qwen3.6's do: the tower's blocks on the CUDA card
 (`COLI_CUDA_VISION=0` keeps them on the CPU) and the CUDA and Vulkan chains turn a picture's rows by
@@ -777,10 +786,15 @@ a decode step's routed experts in the frame. On Qwen4-35B-A3B the card holds 9,6
 10,240 experts after the trunk and the chain, and decodes at 69.8-76.7 tok/s
 ([numbers](#qwen4-35b-a3b)).
 
-The experts the card does not hold are the CPU's: the chain's host pool takes a GGUF's blocks
-only so far. With a small allowance (`--vram 8`: 2.75 GB of experts) the step waits on the
-CPU, and the Vulkan tier, whose host pool serves the experts the card leaves, is the faster
-one; a build with both keeps handing the sidecar to Vulkan by default for that reason, and for
+The experts the card does not hold go to the chain's host pool (`COLI_CUDA_CHAIN_POOL`), as a
+GGUF's do: page-locked RAM holding the sidecar's records as they are, the history's most used
+first. A decode step's pooled slots are the CPU's, on the pool's server: its threads split each
+expert's rows eight at a time while the card computes its own (`xf_dot_f32_rows` on the planar
+blocks). Through the RAM cache's path one thread read each expert, about 190 us a slot of 1.69
+MiB on an i5-13500, 53 ms of a decode step at `--vram 8`. A prompt chunk's GEMMs read a pooled
+expert's planar blocks over the bus (`CcMoe.planar`, the f16 GEMMs; a card without them keeps the
+pool off), and the chain moves no expert between the pool and the card: the card keeps the warm
+start's set. A build with both backends keeps handing the sidecar to Vulkan by default, as for
 the Qwen3.8 release, whose 64 GiB of int4 experts are mostly off the card. The low-bit sidecars
 and a partial int4 one keep the CUDA tier off.
 
