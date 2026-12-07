@@ -153,8 +153,10 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_BD_FLOAT", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_BD_HCM", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_BD_MMQ", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
+    {"COLI_CUDA_BD_PREQ", CE_INT, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_BD_TILE2", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_BD_TILES", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
+    {"COLI_CUDA_BD_XSM", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_BF16_GEMV",              CE_BOOL  , CE_HY4                                          , 0             , NULL},
     {"COLI_CUDA_CHAIN", CE_INT, CE_COLIBRI | CE_INKLING | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_LAYA | CE_GLINER | CE_KIMI | CE_DSV41 | CE_QWENIMAGE | CE_MIMO | CE_HY4, 0, NULL},
     {"COLI_CUDA_CHAIN_BENCH", CE_STR, CE_QWEN, 0, NULL}, /* Selects a CUDA chain benchmark. Its presence makes the CUDA kernels reread kernel settings. Default unset. */
@@ -207,6 +209,8 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_DNREC_ROWS", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_DNREC_SPLIT", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_DN_SNAP_ONE", CE_BOOL, CE_QWEN | CE_QWEN38, 0, NULL},
+    {"COLI_CUDA_DSV4_PA", CE_BOOL, CE_DSV41, 0, NULL},
+    {"COLI_CUDA_DSV4_PA_SMALL", CE_INT, CE_DSV41, 0, NULL},
     {"COLI_CUDA_DUAL_PROJ", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_EXACT_SLOTS", CE_STR, CE_QWEN, 0, NULL},
     {"COLI_CUDA_F2_MODE", CE_INT, CE_QWEN, 0, NULL}, /* Prompt attention kernel variant for head dimension 256. Default 0. */
@@ -234,9 +238,13 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_HOST_WAIT_FAULT", CE_INT, CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_CUDA_HOST_WAIT_S", CE_FLOAT, CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_CUDA_K3_ROWS", CE_INT, CE_KIMI, 0, NULL},
+    {"COLI_CUDA_KDA_ROWS", CE_BOOL, CE_GLM53 | CE_KIMI, 0, NULL},
     {"COLI_CUDA_KV16", CE_STR, CE_QWEN | CE_INKLING | CE_GLM53, 0, NULL},
     {"COLI_CUDA_KV_ROWS", CE_INT, CE_MIMO, 0, NULL},
     {"COLI_CUDA_L2_GRAN", CE_INT, CE_QWEN, 0, NULL}, /* L2 fetch granularity in bytes. Default 128. Zero leaves the device limit alone. */
+    {"COLI_CUDA_MLA_HG", CE_INT, CE_GLM53 | CE_KIMI | CE_COLIBRI, 0, NULL},
+    {"COLI_CUDA_MLA_HGT", CE_BOOL, CE_GLM53 | CE_KIMI | CE_COLIBRI, 0, NULL},
+    {"COLI_CUDA_MLA_PQ", CE_INT, CE_GLM53 | CE_KIMI | CE_COLIBRI, 0, NULL},
     {"COLI_CUDA_MOE_BATCH",              CE_STR   , CE_DSV4                                         , 0             , NULL},
     {"COLI_CUDA_MOE_BATCH_MIN",          CE_STR   , CE_DSV4                                         , 0             , NULL},
     {"COLI_CUDA_MOE_BM", CE_INT, CE_QWEN, 0, NULL}, /* Routed-expert tensor-core tile or kernel mode. Default 0 selects automatically. */
@@ -392,6 +400,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_TEMP", CE_FLOAT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_MIMO | CE_HY4, CE_LAUNCHER, NULL},
     {"COLI_TIER_PF_ASYNC", CE_BOOL, CE_GLM53 | CE_DSV41, 0, NULL},
     {"COLI_TIMERS",                      CE_STR   , CE_QWEN | CE_QWEN38                             , 0             , NULL},
+    {"COLI_TOK_FAST", CE_BOOL, CE_ALL | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_MIMO | CE_LAYA | CE_QWENIMAGE, 0, NULL},
     {"COLI_TRAIN_METAL_MIN", CE_INT, 0, 0, NULL},
     {"COLI_TRUNK_PROBE", CE_BOOL, CE_QWEN, 0, NULL},
     {"COLI_TUI_SIXEL", CE_STR, 0, 0, NULL},

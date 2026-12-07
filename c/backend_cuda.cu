@@ -1,7 +1,7 @@
 #include "backend_cuda.h"
 #include "qwen36_cuda_profile.h"
 #define COLI_CUDA_CHAIN_NO_WRAPPERS
-#include "cuda_chain.h"   /* CcExpert, CcMoe: the chain's routed experts (coli_cuda_moe_async) */
+#include "cuda_ink2_chain.h"   /* CcExpert, CcMoe: the chain's routed experts (coli_cuda_moe_async) */
 #include "fp8_format.h"   /* FP8_BLOCK: the shared fmt=8 scale-block edge (see that header) */
 
 #include "backend_gpu_compat.h"
@@ -167,6 +167,7 @@ typedef struct {
     int sms;                /* multiprocessors (f32_gemm_launch's tile) */
     char *moe_stage; size_t moe_stage_slot; int moe_stage_n;   /* coli_cuda_moe_stage: a decode step's host experts' copies */
     struct { cudaStream_t st; void *p; size_t cap; } skp[8];   /* gemv_i8_w4's split partials, a buffer a stream (gemv_sk_part; CUDA: COLI_CUDA_SK_PART=1) */
+    struct { cudaStream_t st; void *p; size_t cap; } hcgp[8];  /* persistent per-stream hcg_part scratch (NVFP4) */
 #ifdef COLI_ANS
     void *ans_raw; size_t ans_raw_cap;
     void *ans_host; size_t ans_host_cap;
@@ -238,6 +239,7 @@ static double g_device_group_h2d_ms[COLI_CUDA_MAX_DEVICES];
 static double g_device_group_kernel_ms[COLI_CUDA_MAX_DEVICES];
 static double g_device_group_d2h_ms[COLI_CUDA_MAX_DEVICES];
 static std::mutex g_group_stats_mu;
+static std::mutex g_hcgp_mu;
 #ifdef COLI_ANS
 static FILE *g_ans_sidecar;
 static int g_ans_sidecar_pack;
@@ -2052,6 +2054,13 @@ extern "C" void coli_cuda_shutdown(void) {
         if(ctx->aq)cudaFree(ctx->aq);if(ctx->al)cudaFree(ctx->al);if(ctx->ar)cudaFree(ctx->ar);if(ctx->ac)cudaFree(ctx->ac);
         for(int b=0;b<27;b++) if(ctx->pipe_buf[b]) cudaFree(ctx->pipe_buf[b]);
         for(int b=0;b<8;b++) if(ctx->skp[b].p) cudaFree(ctx->skp[b].p);
+        {
+            std::lock_guard<std::mutex> lk(g_hcgp_mu);
+            for (int b = 0; b < 8; b++) {
+                if (ctx->hcgp[b].p) cudaFree(ctx->hcgp[b].p);
+                ctx->hcgp[b] = {nullptr, nullptr, 0};
+            }
+        }
         if (ctx->host_x) cudaFreeHost(ctx->host_x);
         if (ctx->host_y) cudaFreeHost(ctx->host_y);
         if (ctx->host_kv) cudaFreeHost(ctx->host_kv);
@@ -2123,6 +2132,26 @@ extern "C" int coli_cuda_mem_info(int device, size_t *free_bytes, size_t *total_
     DeviceContext *ctx = find_ctx(device);
     if (!free_bytes || !total_bytes || !select_ctx(ctx)) return 0;
     return cuda_ok(cudaMemGetInfo(free_bytes, total_bytes), "memory info");
+}
+
+extern "C" size_t coli_cuda_ink2_vm_reserved_bytes(int device) {
+    DeviceContext *ctx = find_ctx(device);
+    if (!ctx) return 0;
+    size_t extra_hcgp = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_hcgp_mu);
+        for (int b = 0; b < 8; b++) {
+            if (ctx->hcgp[b].p && ctx->hcgp[b].cap > (32u << 20))
+                extra_hcgp += ctx->hcgp[b].cap - (32u << 20);
+        }
+    }
+    return extra_hcgp;
+}
+
+extern "C" int coli_cuda_ink2_vm_arena_ptr(int, void **out_ptr, size_t *out_bytes) {
+    if (out_ptr) *out_ptr = nullptr;
+    if (out_bytes) *out_bytes = 0;
+    return 0;
 }
 
 /* #653: 1 when the device shares physical memory with the host (Grace-Blackwell /
@@ -5165,17 +5194,43 @@ __global__ static void hcm_sum_k(float *__restrict__ y, const float *__restrict_
  * in scratch, then hcm_sum_k. A narrow output over long rows was a few blocks down every
  * input: Qwen3.8's hyper-connection read (10240 x 320, int8) at 235 rows, 20 blocks, 172 us
  * on an RTX PRO 4000. COLI_CUDA_HCG_SPLIT=n: n splits always (1 none). */
-struct HcgPart { float *yp; void *scr; int ns, kc; cudaError_t scratch_error = cudaSuccess; };
-static HcgPart hcg_part(const DeviceContext *ctx, float *y, long long blocks, int per_sm, int S, int I, int O, int can, cudaStream_t st,
-                        int projections = 1) {
+struct HcgPart { float *yp; void *scr; int ns, kc; cudaError_t scratch_error = cudaSuccess; int own = 0; };
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+static void *hcg_part_buf(DeviceContext *ctx, cudaStream_t st, size_t bytes, size_t max_cap = 32u << 20) {
+    constexpr size_t HCG_SCR_FLOOR = 4u << 20;
+    if (!ctx || bytes > max_cap) return nullptr;
+    std::lock_guard<std::mutex> lk(g_hcgp_mu);
+    int slot = -1;
+    for (int b = 0; b < 8; b++) {
+        if (ctx->hcgp[b].p && ctx->hcgp[b].st == st) { slot = b; break; }
+        if (slot < 0 && !ctx->hcgp[b].p) slot = b;
+    }
+    if (slot < 0) return nullptr;
+    auto &e = ctx->hcgp[slot];
+    if (e.p && e.cap >= bytes) return e.p;
+    if (e.p) {
+        if (cudaStreamSynchronize(st) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+        cudaFree(e.p);
+        e.p = nullptr; e.cap = 0;
+    }
+    size_t want = bytes < HCG_SCR_FLOOR ? HCG_SCR_FLOOR : bytes;
+    if (want > max_cap) want = max_cap;
+    void *p = nullptr;
+    if (cudaMalloc(&p, want) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+    e.st = st; e.p = p; e.cap = want;
+    return p;
+}
+#endif
+static HcgPart hcg_part(DeviceContext *ctx, float *y, long long blocks, int per_sm, int S, int I, int O, int can, cudaStream_t st,
+                        int projections = 1, int persist = 0) {
 #if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)   /* the f16 tiles are off there (hcg_ok) */
-    (void)ctx; (void)blocks; (void)per_sm; (void)S; (void)O; (void)can; (void)st; (void)projections;
-    HcgPart h = {y, nullptr, 1, I};
+    (void)ctx; (void)blocks; (void)per_sm; (void)S; (void)O; (void)can; (void)st; (void)projections; (void)persist;
+    HcgPart h = {y, nullptr, 1, I, cudaSuccess, 0};
     return h;
 #else
     static int force = -1;
     if (force < 0) { const char *e = getenv("COLI_CUDA_HCG_SPLIT"); force = e && *e ? atoi(e) : 0; if (force < 0) force = 0; }
-    HcgPart h = {y, nullptr, 1, I};
+    HcgPart h = {y, nullptr, 1, I, cudaSuccess, 0};
     const long long slots = (long long)ctx->sms * per_sm;
     int ns = 1;
     if (force > 0) ns = force;
@@ -5185,11 +5240,15 @@ static HcgPart hcg_part(const DeviceContext *ctx, float *y, long long blocks, in
     int kc = ((I + ns - 1) / ns + 255) / 256 * 256;
     if (kc >= I) return h;
     ns = (I + kc - 1) / kc;
-    h.scratch_error = cudaMallocAsync(&h.scr, (size_t)ns * S * O * projections * sizeof(float), st);
+    const size_t bytes = (size_t)ns * S * O * projections * sizeof(float);
+    if (persist) {
+        if (void *p = hcg_part_buf(ctx, st, bytes)) { h.yp = (float *)p; h.scr = p; h.ns = ns; h.kc = kc; h.own = 1; return h; }
+    }
+    h.scratch_error = cudaMallocAsync(&h.scr, bytes, st);
     if (h.scratch_error != cudaSuccess) {
         (void)cudaGetLastError(); h.scr = nullptr; return h;
     }
-    h.yp = (float *)h.scr; h.ns = ns; h.kc = kc;
+    h.yp = (float *)h.scr; h.ns = ns; h.kc = kc; h.own = 0;
     return h;
 #endif
 }
@@ -5198,7 +5257,7 @@ static void hcg_part_sum(const HcgPart &h, float *y, int S, int O, cudaStream_t 
 #if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
     const long long ny = (long long)S * O;
     hcm_sum_k<<<(unsigned)((ny + 255) / 256), 256, 0, st>>>(y, h.yp, ny, h.ns);
-    (void)cudaFreeAsync(h.scr, st);
+    if (!h.own && h.scr) (void)cudaFreeAsync(h.scr, st);
 #else
     (void)y; (void)S; (void)O; (void)st;
 #endif
