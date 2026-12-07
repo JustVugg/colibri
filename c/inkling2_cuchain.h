@@ -1867,6 +1867,15 @@ static void ink2cc_start(Model *m) {
     }
     (void)ink2cc_profile(m);   /* a tier that stayed off made no plan */
     g_cu_chain = e && *e == '2' ? 2 : 1;
+#if defined(__AVX2__)
+    /* COLI_CUDA_INK2_GREEDY: a greedy step's token by the host's vector scan of the logits; 0 = the scalar scan,
+     * check = both, exiting at the first disagreement */
+    if (g_cu_chain == 1 && ink2cc_single_path() && cc_probe_qwen36_profile() == Q36_GPU_L4) {
+        const char *greedy = getenv("COLI_CUDA_INK2_GREEDY");
+        g_ink2_greedy = greedy && !strcmp(greedy, "0") ? 0 : 1;
+        if (greedy && !strcmp(greedy, "check")) g_ink2_greedy = 2;
+    }
+#endif
     atexit(cc_shutdown);
     fprintf(stderr, "[CUDA] inkling2: dense chain on%s (COLI_CUDA_CHAIN%s)\n", g_cu_chain == 2 ? " for prompts" : "",
             e && *e ? "" : " unset: Inkling-2-Mini's default");

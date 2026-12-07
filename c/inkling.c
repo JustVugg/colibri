@@ -49,6 +49,7 @@
 #include "pin_pool.h"                          /* KV prefix reuse (shared) */                          /* shared routing telemetry (#700) */
 #include "serve_codec.h"
 #include "serve_budget.h"
+#include "argmax_first.h"
 #ifdef COLI_SEGMENT_ADAPTER
 #include "segment_runtime.h"
 #include "segment_adapters.h"
@@ -66,6 +67,10 @@ static int g_cuda = 0;
 static int g_ink_cuda_dev = 0;   /* GPU_DEV */
 static int g_cu_chain = 0;       /* Inkling-2's CUDA chain on (1), for prompts only (2) (inkling2_cuchain.h) */
 static int g_ink2cc_want = 0;    /* planned at the tier's start: the tier leaves its memory */
+#if defined(__AVX2__)
+#include "qwen36_cuda_profile.h"
+static int g_ink2_greedy = 0;     /* exact vector scan on L4, 2 also checks the scalar scan */
+#endif
 #endif
 #ifdef COLI_METAL
 /* Apple-GPU expert MoE (opt-in, COLI_METAL=1). Reuses colibri's batched
@@ -312,10 +317,18 @@ static inline void ink_glu(const Cfg *c, float *g, const float *u, int64_t n) {
     }
     for (int64_t i = 0; i < n; i++) g[i] = siluf(g[i]) * u[i];
 }
-/* the logits after lm_head: Inkling-2 softcaps them */
-static inline void ink2_head_post(const Cfg *c, float *lo, int64_t n) {
+/* the logits after lm_head: Inkling-2 softcaps them (bit-exact scalar tanhf, no libmvec vectorization) */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, optimize("no-tree-vectorize")))
+#elif defined(__clang__)
+__attribute__((noinline))
+#endif
+static void ink2_head_post(const Cfg *c, float *lo, int64_t n) {
     if (!c->v2 || c->logit_cap <= 0) return;
+    static int use_omp = -1;
+    if (use_omp < 0) { const char *e = getenv("COLI_INK2_HEAD_OMP"); use_omp = !(e && *e == '0'); }
     const float cap = c->logit_cap;
+    #pragma omp parallel for schedule(static) if (use_omp && n >= 16384)
     for (int64_t i = 0; i < n; i++) lo[i] = tanhf(lo[i] / cap) * cap;
 }
 
@@ -4425,10 +4438,31 @@ static int pi_desc(const void *a, const void *b) {
     float d = ((const PI*)b)->p - ((const PI*)a)->p;
     return d > 0 ? 1 : d < 0 ? -1 : 0;
 }
-static int sample_logits(const float *logit, int n, float temp, float top_p) {
-    coli_logit_dump(logit, n);
+static int ink_argmax_scalar(const float *logit, int n) {
     int best = 0;
     for (int i = 1; i < n; i++) if (logit[i] > logit[best]) best = i;
+    return best;
+}
+
+static int ink2_greedy(const float *logit, int n, int check) {
+    const int best = argmax_first(logit, n);
+    if (check) {
+        const int ref = ink_argmax_scalar(logit, n);
+        if (best != ref) {
+            fprintf(stderr, "[CUDA] inkling2 greedy: selected %d, scalar selected %d\n", best, ref);
+            exit(1);
+        }
+    }
+    return best;
+}
+
+static int sample_logits(const float *logit, int n, float temp, float top_p) {
+    coli_logit_dump(logit, n);
+#if defined(COLI_CUDA) && defined(__AVX2__)
+    if (temp <= 0.f && g_cu_chain == 1 && g_ink2_greedy)
+        return ink2_greedy(logit, n, g_ink2_greedy == 2);
+#endif
+    const int best = ink_argmax_scalar(logit, n);
     if (temp <= 0.f) return best;
     PI *c = malloc((size_t)n * sizeof(PI));
     double sum = 0;
