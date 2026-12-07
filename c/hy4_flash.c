@@ -54,6 +54,7 @@
 #include "matmul_f16.h"   /* matmul_bf16w: a bf16 matrix as is, the bits of matmul on it widened */
 #include "hy4_warmstart.h" /* the warm start's plan: the history's hottest experts, the card's and then the RAM's */
 #include "hy4_dfly.h"      /* the DFly drafter (COLI_DFLASH): a block of draft tokens from the target's state */
+#include "hy4_vision.h"    /* the vision tower (the mmproj): a picture's rows for its tokens */
 #define HY4_DFLY_W 8              /* the rows of a verify step a drafter round reads: the drafts and the token before them */
 #include "tok.h"
 #include "serve_codec.h"
@@ -123,9 +124,14 @@ static void rms_norm(float *out, const float *x, const float *w, int n, float ep
 }
 
 /* Interleaved RoPE: rotates adjacent pairs (2*j, 2*j + 1). */
-static void rope_neox(float *x, int rope_dim, int pos, float theta) {
+/* The interleaved 3D M-RoPE of Tencent's reference (HYV4FlashRotaryEmbedding.recomposition_frequencies):
+ * pair j turns by the height position when j % 3 == 1 and j < 3 * sec[1], by the width position when
+ * j % 3 == 2 and j < 3 * sec[2], else by the temporal one. A text token's three positions are equal,
+ * and then this is the 1D RoPE (adjacent pairs) bit for bit. */
+static void rope_3d(float *x, int rope_dim, const int *p, float theta, const int *sec) {
     int half = rope_dim / 2;
     for (int j = 0; j < half; j++) {
+        const int pos = (j % 3 == 1 && j < 3 * sec[1]) ? p[1] : (j % 3 == 2 && j < 3 * sec[2]) ? p[2] : p[0];
         float freq = 1.0f / powf(theta, (float)(2 * j) / (float)rope_dim);
         float ang = (float)pos * freq;
         float c = cosf(ang), s = sinf(ang);
@@ -148,6 +154,8 @@ typedef struct {
     float rms_norm_eps;
     int hc_mult;
     float hc_eps, hc_magnitude;
+    int image_token_id;   /* a picture's tokens (config image_token_id): the tower's rows, no Engram */
+    int mrope[3];         /* the 3D RoPE's sections (rope_parameters' mrope_section, [12, 10, 10]) */
     int64_t engram_pad_token;   /* the raw id that owns no n-gram (config engram_pad_id), -1 for none */
     int n_routed, n_activated, n_shared;
     int routed_latent;
@@ -220,6 +228,8 @@ static void cfg_load(Cfg *c, const char *snap) {
     c->tie_embeddings  = jbool(t, "tie_word_embeddings", 0);
     c->bos_id          = (int)jnum(t, "bos_token_id", jnum(root, "bos_token_id", 120000));
     c->eos_id          = (int)jnum(t, "eos_token_id", jnum(root, "eos_token_id", 120025));
+    c->image_token_id  = (int)jnum(root, "image_token_id", jnum(t, "image_token_id", 120120));
+    c->mrope[0] = 12; c->mrope[1] = 10; c->mrope[2] = 10;
 
     c->rope_theta_sparse = 10000000.0f;
     c->rope_theta_swa    = 10000.0f;
@@ -230,6 +240,9 @@ static void cfg_load(Cfg *c, const char *snap) {
         jval *sw = json_get(rp, "sliding_attention");
         if (sp) c->rope_theta_sparse = (float)jnum(sp, "rope_theta", c->rope_theta_sparse);
         if (sw) c->rope_theta_swa    = (float)jnum(sw, "rope_theta", c->rope_theta_swa);
+        jval *ms = json_get(sp ? sp : sw, "mrope_section");
+        if (ms && ms->t == J_ARR && ms->len == 3)
+            for (int i = 0; i < 3; i++) c->mrope[i] = (int)ms->kids[i]->num;
     }
 
     jval *sp_arr = json_get(t, "swa_pattern");
@@ -934,6 +947,16 @@ typedef struct {
     int *dfly_sel, *dfly_sel_n;
     long dfly_rounds, dfly_drafted, dfly_accepted;
     double dfly_draft_s, dfly_verify_s;
+    /* each slot's three RoPE positions (t, h, w; a text token's are equal) and the next text position:
+     * a picture's tokens take 3D positions and the text after it goes on from their largest + 1,
+     * so a position is not its slot past a picture */
+    int (*rpos)[3];
+    int rnext, rpos_preset;
+    /* the vision tower (gguf.json's "mmproj", HY4_MMPROJ over it) and this request's picture: its
+     * rows replace the embeddings of its tokens from slot img_slot0 */
+    Hy4VisionTower *vis;
+    float *img_emb, *img_pix;
+    int img_slot0, img_n, img_h, img_w, img_pending;
     int *tok_history;
     int pos;
     /* Scratch buffers */
@@ -970,6 +993,9 @@ typedef struct {
 
 static void model_reset(Model *m) {
     m->pos = 0;
+    m->rnext = 0;
+    m->rpos_preset = 0;
+    m->img_n = 0;
     for (int l = 0; l < m->c.n_layers; l++)
         m->layers[l].idx_n_pooled = 0;
 }
@@ -1322,6 +1348,7 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                  ? c->inter : c->moe_inter * (c->n_shared > 0 ? c->n_shared : 1);
     if (max_ff < c->dim) max_ff = c->dim;
     m->tok_history   = (int *)xcalloc((size_t)c->ctx, sizeof(int), "tok_history");
+    m->rpos          = (int (*)[3])xcalloc((size_t)c->ctx, sizeof *m->rpos, "rope positions");
     /* COLI_PREFILL_CHUNK: prompt tokens read together, layer by layer (1 = a token at a time) */
     const int P = m->rows_cap = hy4_chunk_rows(c);
     const int k_cap = c->n_activated > 64 ? 64 : (c->n_activated > 0 ? c->n_activated : 1);
@@ -1690,6 +1717,7 @@ static void apply_engram(Model *m, Layer *ly, int pos) {
     /* The reference masks the Engram output where the token is the pad token (and a
      * picture's position, which this engine does not feed): nothing is added there. */
     if (c->engram_pad_token >= 0 && m->tok_history[pos] == c->engram_pad_token) return;
+    if (m->tok_history[pos] == c->image_token_id) return;   /* a picture's token owns no n-gram either */
 
     int64_t rows[HY4_MAX_EHEADS];
     hy4_engram_rows(eg, e, m->tok_history, pos, rows);
@@ -1745,7 +1773,7 @@ static int run_compressed_indexer(Model *m, Layer *ly, const float *cur, const f
     /* iq = qr @ idx_q^T -> [n_ih, n_idx], rotate trailing qk_rope dims */
     mat_mul(m->idx_q_buf, &ly->idx_q, qr, 1);
     for (int h = 0; h < n_ih; h++)
-        rope_neox(m->idx_q_buf + (size_t)h * (size_t)n_idx + n_nope, c->qk_rope, pos, freq_base);
+        rope_3d(m->idx_q_buf + (size_t)h * (size_t)n_idx + n_nope, c->qk_rope, m->rpos[pos], freq_base, c->mrope);
 
     /* ik = rms_norm(cur @ idx_k^T, idx_k_norm) */
     mat_mul(m->idx_k_buf, &ly->idx_k, cur, 1);
@@ -1779,7 +1807,7 @@ static int run_compressed_indexer(Model *m, Layer *ly, const float *cur, const f
             dst[d] = acc;
         }
         rms_norm(dst, dst, ly->idx_pool_norm, n_idx, c->rms_norm_eps);
-        rope_neox(dst + n_nope, c->qk_rope, g * kpool, freq_base);
+        rope_3d(dst + n_nope, c->qk_rope, m->rpos[g * kpool], freq_base, c->mrope);   /* its first slot's position */
         ly->idx_n_pooled++;
     }
 
@@ -1884,11 +1912,11 @@ static void apply_attention(Model *m, Layer *ly, const float *cur, float *out, i
         float *q_all = m->q_all + (size_t)s * (size_t)nh * (size_t)qk_dim;
         float *kv_a = m->kv_a + (size_t)s * (size_t)kv_stride;
         rms_norm(kv_a, kv_a, ly->kv_a_norm, kv_lora, c->rms_norm_eps);
-        rope_neox(kv_a + kv_lora, qk_rope, pos, freq_base);
+        rope_3d(kv_a + kv_lora, qk_rope, m->rpos[pos], freq_base, c->mrope);
         const int slot = ly->is_swa ? (pos % ly->kv_cap) : pos;
         m->att_slot[s] = slot;
         memcpy(ly->kv_cache + (size_t)slot * (size_t)kv_stride, kv_a, (size_t)kv_stride * sizeof(float));
-        for (int h = 0; h < nh; h++) rope_neox(q_all + (size_t)h * (size_t)qk_dim + qk_nope, qk_rope, pos, freq_base);
+        for (int h = 0; h < nh; h++) rope_3d(q_all + (size_t)h * (size_t)qk_dim + qk_nope, qk_rope, m->rpos[pos], freq_base, c->mrope);
         if (ly->is_swa) {
             const int t0 = pos - c->sliding_window + 1 > 0 ? pos - c->sliding_window + 1 : 0;
             m->att_t0[s] = t0; m->att_n[s] = pos - t0 + 1; m->att_list[s] = NULL;
@@ -2226,10 +2254,18 @@ static void forward_rows(Model *m, const int *toks, int S, float *logits_out) {
         logits_out = NULL;
     }
     for (int s = 0; s < S; s++) {
-        m->tok_history[pos0 + s] = toks[s];
-        /* Embed token and replicate across hc_mult streams */
+        const int slot = pos0 + s;
+        m->tok_history[slot] = toks[s];
+        if (slot >= m->rpos_preset) {   /* a text token: the next position on all three axes */
+            m->rpos[slot][0] = m->rpos[slot][1] = m->rpos[slot][2] = m->rnext;
+            m->rnext++;
+        }
+        /* Embed token (a picture's token: the tower's row) and replicate across hc_mult streams */
         float *xh = m->hc_rows + (size_t)s * hcD;
-        mat_get_row(xh, &m->tok_embd, toks[s]);
+        if (m->img_n && slot >= m->img_slot0 && slot < m->img_slot0 + m->img_n)
+            memcpy(xh, m->img_emb + (size_t)(slot - m->img_slot0) * (size_t)D, (size_t)D * sizeof(float));
+        else
+            mat_get_row(xh, &m->tok_embd, toks[s]);
         for (int h = 1; h < HC; h++) memcpy(xh + (size_t)h * (size_t)D, xh, (size_t)D * sizeof(float));
     }
 
@@ -2296,6 +2332,12 @@ static void forward_verify(Model *m, const int *toks, int S) {
 static void hy4_rollback(Model *m, int pos) {
     if (pos >= m->pos) return;
     m->pos = pos;
+    if (pos > 0) {
+        const int *p = m->rpos[pos - 1];
+        m->rnext = (p[0] > p[1] ? (p[0] > p[2] ? p[0] : p[2]) : (p[1] > p[2] ? p[1] : p[2])) + 1;
+    } else {
+        m->rnext = 0;
+    }
     for (int l = 0; l < m->c.n_layers; l++) {
         Layer *ly = &m->layers[l];
         if (ly->has_indexer && m->c.idx_kpool > 0 && ly->idx_n_pooled > pos / m->c.idx_kpool)
@@ -2467,7 +2509,7 @@ static int hy4_dfly_round(Model *m, int last, int row, int k, int32_t *out) {
         tc.n_ctx[il] = n;
     }
     float conf[HY4_DFLY_W];
-    const int nd = hy4_dfly_draft_with_ctx(d, m->dfly_hidden + (size_t)row * (size_t)c->dim, last, m->pos, k, &tc, out, conf);
+    const int nd = hy4_dfly_draft_with_ctx(d, m->dfly_hidden + (size_t)row * (size_t)c->dim, last, m->rnext, k, &tc, out, conf);
     return nd > 0 ? (nd < k ? nd : k) : 0;
 }
 
@@ -2500,6 +2542,155 @@ static int hy4_argmax(const float *lg, int V) {
     return best;
 }
 
+/* ------------------------------------------------------------------ pictures ---- */
+
+#ifdef COLI_CUDA
+/* The tower's blocks on the card (coli_cuda_vision_blocks, the Qwen towers' path): q, k and v joined
+ * into one qkv once, the RoPE tables the identity (this tower has none), a block's weights crossing
+ * while the one before computes. */
+static Model *g_hy4_vis_model;
+static ColiCudaVisBlock *g_hy4_vis_blocks;
+static int hy4_vis_gpu_blocks(const Hy4VisionTower *vt, float *x, int n) {
+    Model *m = g_hy4_vis_model;
+    const Hy4VisionCfg *c = &vt->cfg;
+    const int Hd = c->hidden;
+    if (!m || !m->cu_on || !vt->blocks || c->depth < 1) return -1;
+    if (!g_hy4_vis_blocks) {
+        g_hy4_vis_blocks = (ColiCudaVisBlock *)xcalloc((size_t)c->depth, sizeof *g_hy4_vis_blocks, "vision blocks");
+        for (int b = 0; b < c->depth; b++) {
+            const Hy4VisionBlock *k = &vt->blocks[b];
+            ColiCudaVisBlock *o = &g_hy4_vis_blocks[b];
+            float *qkv_w = (float *)k->qkv_w, *qkv_b = (float *)k->qkv_b;
+            if (!qkv_w) {
+                if (!k->q_w || !k->k_w || !k->v_w) { free(g_hy4_vis_blocks); g_hy4_vis_blocks = NULL; return -1; }
+                qkv_w = (float *)xmalloc((size_t)3 * Hd * Hd * sizeof(float), "vision qkv");
+                qkv_b = (float *)xcalloc((size_t)3 * Hd, sizeof(float), "vision qkv bias");
+                memcpy(qkv_w, k->q_w, (size_t)Hd * Hd * sizeof(float));
+                memcpy(qkv_w + (size_t)Hd * Hd, k->k_w, (size_t)Hd * Hd * sizeof(float));
+                memcpy(qkv_w + (size_t)2 * Hd * Hd, k->v_w, (size_t)Hd * Hd * sizeof(float));
+                if (k->q_b) memcpy(qkv_b, k->q_b, (size_t)Hd * sizeof(float));
+                if (k->k_b) memcpy(qkv_b + Hd, k->k_b, (size_t)Hd * sizeof(float));
+                if (k->v_b) memcpy(qkv_b + 2 * Hd, k->v_b, (size_t)Hd * sizeof(float));
+            }
+            *o = (ColiCudaVisBlock){k->ln1_w, k->ln1_b, k->ln2_w, k->ln2_b, qkv_w, qkv_b, k->out_w, k->out_b,
+                                    k->fc1_w, k->fc1_b, k->fc2_w, k->fc2_b};
+        }
+    }
+    const int D = c->head_dim;
+    float *cs = (float *)xmalloc((size_t)n * (size_t)D * sizeof(float), "vision cos");
+    float *sn = (float *)xcalloc((size_t)n * (size_t)D, sizeof(float), "vision sin");
+    for (size_t i = 0; i < (size_t)n * (size_t)D; i++) cs[i] = 1.0f;
+    const int ok = coli_cuda_vision_blocks(m->cu_dev, x, n, c->heads, D, c->inter, c->eps, cs, sn,
+                                           g_hy4_vis_blocks, c->depth);
+    free(cs); free(sn);
+    return ok ? 0 : -1;
+}
+#endif
+
+/* The vision tower: HY4_MMPROJ ("0": none), else gguf.json's "mmproj" (coli import links the
+ * mmproj-*.gguf next to the model). Without it the engine serves text and says vision=0. */
+static void hy4_vision_open(Model *m, const char *snap) {
+    const char *e = getenv("HY4_MMPROJ");
+    char path[4096] = "";
+    if (e && *e) {
+        if (!strcmp(e, "0")) return;
+        snprintf(path, sizeof path, "%s", e);
+    } else {
+        char gj[4096];
+        snprintf(gj, sizeof gj, "%s/gguf.json", snap);
+        FILE *f = fopen(gj, "rb");
+        if (!f) return;
+        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+        if (n <= 0 || n > (1 << 20)) { fclose(f); return; }
+        char *txt = (char *)xmalloc((size_t)n + 1, "gguf.json");
+        if ((long)fread(txt, 1, (size_t)n, f) != n) { fclose(f); free(txt); return; }
+        txt[n] = 0; fclose(f);
+        char *arena = NULL;
+        jval *root = json_parse(txt, &arena);
+        jval *mm = root ? json_get(root, "mmproj") : NULL;
+        if (mm && mm->t == J_STR && mm->str[0]) {
+            if (mm->str[0] == '/') snprintf(path, sizeof path, "%s", mm->str);
+            else snprintf(path, sizeof path, "%s/%s", snap, mm->str);
+        }
+        free(arena); free(txt);
+    }
+    if (!path[0]) return;
+    Hy4VisionTower *vt = (Hy4VisionTower *)xcalloc(1, sizeof *vt, "vision tower");
+    const double t0 = now_s();
+    if (hy4_vision_load_gguf(vt, path) != 0) {
+        fprintf(stderr, "[hy4] vision tower %s could not be read; text only\n", path);
+        free(vt); return;
+    }
+    if (vt->cfg.out_hidden != m->c.dim) {
+        fprintf(stderr, "[hy4] vision tower %s gives rows of %d, the model takes %d; text only\n",
+                path, vt->cfg.out_hidden, m->c.dim);
+        hy4_vision_free(vt); free(vt); return;
+    }
+    m->vis = vt;
+#ifdef COLI_CUDA
+    g_hy4_vis_model = m;
+    if (m->cu_on) hy4v_blocks_hook = hy4_vis_gpu_blocks;
+#endif
+    fprintf(stderr, "[hy4] vision tower: %s (%d blocks, patches of %d, merged %dx%d%s) in %.1fs\n", path,
+            vt->cfg.depth, vt->cfg.patch_size, vt->cfg.merge_size, vt->cfg.merge_size,
+#ifdef COLI_CUDA
+            m->cu_on ? ", its blocks on the card" : "",
+#else
+            "",
+#endif
+            now_s() - t0);
+}
+
+
+/* A request's picture (the IMAGE frame before its SUBMIT: H x W x 3 f32, normalized as the
+ * processor does) through the tower, its rows placed on the prompt's run of picture tokens, and
+ * every prompt slot's 3D position as the reference's get_rope_index gives it: text on all three
+ * axes, the picture's rows h and columns w (its newline column last) from where the text left off,
+ * the text after it from their largest + 1. 0, or an error for the client. */
+static const char *hy4_place_picture(Model *m, const int *ids, int n) {
+    const Cfg *c = &m->c;
+    const int P = m->vis->cfg.patch_size, M = m->vis->cfg.merge_size;
+    const int H = m->img_h * P, W = m->img_w * P;
+    if (m->img_h % M || m->img_w % M) return "IMAGE_GRID the picture's grid is not a multiple of the merge";
+    const int want = hy4_vision_n_output_tokens(&m->vis->cfg, H, W);
+    int at = -1, run = 0;
+    for (int i = 0; i < n; i++) {
+        if (ids[i] != c->image_token_id) continue;
+        if (at < 0) at = i;
+        else if (ids[i - 1] != c->image_token_id) return "IMAGE_TOKENS the prompt has more than one picture";
+        run++;
+    }
+    if (at < 0) return "IMAGE_TOKENS the prompt has no picture tokens for its IMAGE";
+    if (run != want) return "IMAGE_TOKENS the picture's tokens do not match its grid";
+    free(m->img_emb);
+    m->img_emb = (float *)xmalloc((size_t)want * (size_t)c->dim * sizeof(float), "picture rows");
+    int got = 0;
+    const double t0 = now_s();
+    if (hy4_vision_encode_rgb(m->vis, m->img_pix, H, W, m->img_emb, &got) != 0 || got != want)
+        return "IMAGE_ENCODE the vision tower refused the picture";
+    fprintf(stderr, "[hy4] picture %dx%d: %d tokens in %.1fs\n", W, H, want, now_s() - t0);
+    const int oh = m->img_h / M, ow = m->img_w / M;
+    int p = 0;
+    for (int i = 0; i < n; i++) {
+        if (i == at) {
+            for (int r = 0; r < oh; r++)
+                for (int col = 0; col <= ow; col++) {
+                    int *q = m->rpos[at + r * (ow + 1) + col];
+                    q[0] = p; q[1] = p + r; q[2] = p + col;
+                }
+            p += (oh - 1 > ow ? oh - 1 : ow) + 1;
+            i += want - 1;
+            continue;
+        }
+        m->rpos[i][0] = m->rpos[i][1] = m->rpos[i][2] = p++;
+    }
+    m->rpos_preset = n;
+    m->rnext = p;
+    m->img_slot0 = at;
+    m->img_n = want;
+    return NULL;
+}
+
 /* ----------------------------------------------------------- SERVE=1 loop ---- */
 
 /* A CANCEL for request id (1) or a STOP (2) waiting on stdin, else 0; never blocks. */
@@ -2519,7 +2710,7 @@ static int serve_poll_cancel(ColiServeWireProfile *prof, const char *id) {
 static int run_serve(Model *m, Tok *tok) {
     Cfg *c = &m->c;
     coli_serve_stdio_init();
-    if (!coli_serve_write_ready_caps(stdout, rss_gb(), "vision=0")) return 1;
+    if (!coli_serve_write_ready_caps(stdout, rss_gb(), m->vis ? "vision=1" : "vision=0")) return 1;
 
     ColiServeWireProfile prof;
     memset(&prof, 0, sizeof(prof));
@@ -2553,6 +2744,20 @@ static int run_serve(Model *m, Tok *tok) {
             coli_serve_command_dispose(&cmd);
             continue;
         }
+        if (cmd.kind == COLI_SERVE_COMMAND_IMAGE) {   /* the picture waits for its SUBMIT */
+            const size_t want = (size_t)cmd.grid_h * (size_t)cmd.grid_w * (size_t)(m->vis ? m->vis->cfg.patch_size : 0) *
+                                (size_t)(m->vis ? m->vis->cfg.patch_size : 0) * 3u * sizeof(float);
+            if (!m->vis) coli_serve_write_error(stdout, cmd.id, "this engine has no vision tower; images are not supported");
+            else if (cmd.payload_bytes != want) coli_serve_write_error(stdout, cmd.id, "IMAGE_BYTES the picture's bytes do not match its grid");
+            else {
+                if (m->img_pending) fprintf(stderr, "[hy4] a second picture arrived before its SUBMIT; dropping the first\n");
+                free(m->img_pix);
+                m->img_pix = (float *)coli_serve_command_take_payload(&cmd);
+                m->img_h = cmd.grid_h; m->img_w = cmd.grid_w; m->img_pending = 1;
+            }
+            coli_serve_command_dispose(&cmd);
+            continue;
+        }
         if (cmd.kind != COLI_SERVE_COMMAND_SUBMIT) {
             coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "UNSUPPORTED_COMMAND");
             coli_serve_command_dispose(&cmd);
@@ -2580,6 +2785,17 @@ static int run_serve(Model *m, Tok *tok) {
         if (budget < 0) budget = 0;
 
         model_reset(m);
+        if (m->img_pending) {
+            m->img_pending = 0;
+            const char *why = hy4_place_picture(m, ids, n_prompt);
+            free(m->img_pix); m->img_pix = NULL;
+            if (why) {
+                model_reset(m);
+                coli_serve_write_error(stdout, cmd.id, why);
+                coli_serve_command_dispose(&cmd);
+                continue;
+            }
+        }
         coli_serve_write_accept(stdout, cmd.id, n_prompt);
 
         uint64_t hits0 = m->ecache.hits, miss0 = m->ecache.misses;
@@ -2729,6 +2945,7 @@ int main(int argc, char **argv) {
     Model m;
     model_load(&m, snap, ctx, ram_gb);
     hy4_dfly_open(&m);
+    hy4_vision_open(&m, snap);
 
     Tok tok;
     memset(&tok, 0, sizeof(tok));

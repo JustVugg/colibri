@@ -4587,6 +4587,73 @@ def expand_qwen38_images(messages, model_dir, max_tokens=None, pad=QWEN38_IMAGE_
     return rewritten, images
 
 
+# Hy4-Flash's pictures: its processor's window, a canvas in multiples of 32 (patches of 16, merged
+# 2 x 2) between 4096 and 4194304 pixels, each merged row closed by a newline token, so (h/32) x
+# (w/32 + 1) tokens between HY4_IMAGE_START and HY4_IMAGE_END (the renderer's, below)
+
+
+def _preprocess_hy4_image(data, max_tokens=None):
+    """Tencent's HYV4VLImageProcessor, as the engine's IMAGE frame takes it: the picture in RGB, the
+    canvas smart_resize gives with factor 32 inside [4096, 4194304] pixels (fewer when max_tokens asks),
+    LANCZOS, rescaled to [0, 1] and normalized by mean 0.5 and std 0.5: (H x W x 3 f32, H/16, W/16)."""
+    try:
+        import io
+        import sys as _sys
+        from pathlib import Path as _Path
+        import numpy
+        from PIL import Image
+        _sys.path.insert(0, str(_Path(__file__).resolve().parent / "tools"))
+        from qwen38_image import smart_resize
+    except ImportError as problem:
+        raise APIError(400, f"image support needs Pillow and numpy ({problem}); "
+                            "pip install pillow numpy", "messages")
+    try:
+        picture = Image.open(io.BytesIO(data)).convert("RGB")
+    except Exception as problem:
+        raise APIError(400, f"the picture could not be read ({problem}).", "messages")
+    width, height = picture.size
+    most = 4194304
+    while True:
+        h_bar, w_bar = smart_resize(height, width, factor=32, min_pixels=4096, max_pixels=most)
+        tokens = (h_bar // 32) * (w_bar // 32 + 1)
+        if not max_tokens or tokens <= max_tokens or most <= 4096:
+            break
+        most = max(4096, int(most * 0.9))
+    if (w_bar, h_bar) != (width, height):
+        picture = picture.resize((w_bar, h_bar), Image.LANCZOS)
+    pixels = (numpy.asarray(picture, dtype=numpy.float32) / 255.0 - 0.5) / 0.5
+    return numpy.ascontiguousarray(pixels, dtype=numpy.float32), h_bar // 16, w_bar // 16
+
+
+def expand_hy4_images(messages, max_tokens=None):
+    """Hy4-Flash: each picture becomes its start token, its (h/32) x (w/32 + 1) pad tokens and its end
+    token, as the template and the processor write it; returns (messages, [(pixels, grid_h, grid_w)])."""
+    images = []
+    rewritten = []
+    for index, message in enumerate(messages):
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            rewritten.append(message)
+            continue
+        pieces = []
+        for position, part in enumerate(content):
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            if kind == "text":
+                pieces.append(_text_part(part, index, position))
+            elif kind in ("image_url", "input_image"):
+                data = _image_bytes_from_url(_image_part_url(part, kind))
+                pixels, grid_h, grid_w = _preprocess_hy4_image(data, max_tokens)
+                tokens = (grid_h // 2) * (grid_w // 2 + 1)
+                images.append((pixels, grid_h, grid_w))
+                pieces.append(HY4_IMAGE_START + HY4_IMAGE_PAD * tokens + HY4_IMAGE_END)
+            else:
+                raise APIError(400, f"unsupported content part {kind!r}.", "messages")
+        rewritten.append({**message, "content": "".join(pieces)})
+    return rewritten, images
+
+
 # LFM3-VL's placeholder (its processor's image_token), and a ceiling on a picture's tokens: its
 # window reaches 16M pixels, 16384 tokens, and the tower attends over all of a picture's patches
 LFM3_IMAGE_PAD = "<|image|>"
@@ -11533,6 +11600,9 @@ class APIHandler(BaseHTTPRequestHandler):
                            "messages", "unsupported_content_type")
         if ARCH == "glm53":
             messages, images = expand_glm53_images(messages, model_dir)
+        elif ARCH == "hy4_flash":
+            ceiling = os.environ.get("HY4_MAX_IMAGE_TOKENS")
+            messages, images = expand_hy4_images(messages, int(ceiling) if ceiling else QWEN_MAX_IMAGE_TOKENS)
         elif ARCH == "deepseek_v41":
             ceiling = os.environ.get("V41_MAX_IMAGE_TOKENS")
             messages, images = expand_dsv41_images(messages, model_dir,

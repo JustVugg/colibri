@@ -1432,7 +1432,8 @@ DSPARK_PREFERENCE = ("Q8_0", "BF16")
 # mergers (Qwen3-VL's) is another one.
 MMPROJ_PROJECTORS = {"lfm3": "lfm3vl", "mistral-large4": "pixtral", "inkling2": ("inkling2", "inkling2v"),
                      "inkling2_loop": ("inkling2", "inkling2v"),
-                     "qwen4exp": "qwen3vl_merger", "qwen4moe": "qwen3vl_merger"}
+                     "qwen4exp": "qwen3vl_merger", "qwen4moe": "qwen3vl_merger",
+                     "hy_v4_flash": "hy_v4_flash"}   # AngelSlim's mmproj-Hy4-flash-*.gguf, the engine's hy4_vision.h
 
 
 def write_qwen_vision_config(out_dir, mmproj, meta):

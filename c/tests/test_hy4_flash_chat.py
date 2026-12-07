@@ -437,3 +437,50 @@ class TestHy4FlashToolCallsParsing(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _have_pillow():
+    try:
+        import numpy  # noqa: F401
+        from PIL import Image  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+@unittest.skipUnless(_have_pillow(), "Pillow and numpy")
+class TestHy4FlashPictures(unittest.TestCase):
+    """The gateway's side of Hy4's pictures: Tencent's processor window and the template's tokens."""
+
+    @staticmethod
+    def _png(width, height):
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (width, height), (200, 30, 40)).save(buf, "PNG")
+        return buf.getvalue()
+
+    def test_canvas_grid_and_normalization(self):
+        pixels, grid_h, grid_w = srv._preprocess_hy4_image(self._png(640, 480))
+        self.assertEqual((grid_h, grid_w), (30, 40))            # 480 x 640 already in multiples of 32
+        self.assertEqual(pixels.shape, (480, 640, 3))
+        self.assertEqual(str(pixels.dtype), "float32")
+        self.assertAlmostEqual(float(pixels[0, 0, 0]), (200 / 255 - 0.5) / 0.5, places=5)
+
+    def test_token_ceiling(self):
+        _, grid_h, grid_w = srv._preprocess_hy4_image(self._png(4000, 3000), max_tokens=2048)
+        self.assertLessEqual((grid_h // 2) * (grid_w // 2 + 1), 2048)
+        self.assertEqual(grid_h % 2, 0)
+        self.assertEqual(grid_w % 2, 0)
+
+    def test_placeholders_between_start_and_end(self):
+        import base64
+        url = "data:image/png;base64," + base64.b64encode(self._png(640, 480)).decode()
+        messages = [{"role": "user", "content": [{"type": "text", "text": "what is it?"},
+                                                 {"type": "image_url", "image_url": {"url": url}}]}]
+        rewritten, images = srv.expand_hy4_images(messages, 2048)
+        text = rewritten[0]["content"]
+        self.assertEqual(len(images), 1)
+        self.assertEqual(text.count(srv.HY4_IMAGE_PAD), 15 * 21)   # (480/32) x (640/32 + 1)
+        self.assertTrue(text.startswith("what is it?" + srv.HY4_IMAGE_START))
+        self.assertTrue(text.endswith(srv.HY4_IMAGE_END))

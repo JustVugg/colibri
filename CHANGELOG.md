@@ -40,6 +40,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
     3-row verify step takes about two tokens' time, so it helps code (6.8 -> 7.7 tok/s, the same text)
     and not prose (9.9 -> 7.8): off unless named. #3231's drafter, warm-start and vision tests run in
     `make test`;
+  - pictures: `coli import` links AngelSlim's `mmproj-Hy4-flash-*.gguf` next to the model (`HY4_MMPROJ`
+    names another, `0` none) and the engine says `vision=1`. The gateway prepares a picture as Tencent's
+    processor does (a canvas in multiples of 32 between 4096 and 4194304 pixels, at most
+    `HY4_MAX_IMAGE_TOKENS` tokens, 2048, LANCZOS, normalized by 0.5) and writes its tokens between the
+    template's `hy_image` start and end, a newline token closing each merged row; #3231's SigLIP2 tower
+    gives their rows, its 27 blocks on the CUDA card (`coli_cuda_vision_blocks`, the Qwen towers' path):
+    a 1280 x 960 picture in 1.7 s, 140 on the CPU. The picture's tokens take the reference's 3D
+    positions (its rows and columns from where the text left off, the text after it from their
+    largest + 1), so the attention, the indexer's queries and its pooled keys turn by the interleaved
+    3D M-RoPE ([12, 10, 10]); a text token's three positions are equal and its bits are those of the
+    1D RoPE. The Engram adds nothing on a picture's tokens. A red circle, a green triangle and a blue
+    square came back with their colors and places;
   - its RAM expert cache from the RAM available (`RAM_GB` still sets it) at the experts' own size in the
     file, the misses of a layer step read together, the cache's lookups by index: 8 GB of 7 MB guesses
     held 1,130 experts, the same machine now holds 16,900, and the misses of a step go from 150 to 5;

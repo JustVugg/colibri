@@ -298,6 +298,11 @@ static void hy4v_apply_rope_2d(float *vec, const float *cos_t, const float *sin_
     }
 }
 
+/* An engine may run the transformer blocks somewhere else (hy4_flash.c: on its CUDA card): the hook
+ * takes x [n][hidden] after the patch and position embeddings and returns 0 when x holds the blocks'
+ * output; anything else leaves the blocks to the CPU loop below. */
+static int (*hy4v_blocks_hook)(const Hy4VisionTower *vt, float *x, int n);
+
 /* ---- Forward Pass ------------------------------------------------------- */
 
 /* Encode an HWC float32 RGB image [H, W, in_channels] into LLM-space embeddings.
@@ -402,7 +407,8 @@ static int hy4_vision_encode_rgb(const Hy4VisionTower *vt, const float *rgb_f32,
 
     /* 4. ViT Transformer blocks */
     const float scale = 1.0f / sqrtf((float)D);
-    for (int layer = 0; layer < cfg->depth; layer++) {
+    const int blocks_done = rot_dim == 0 && hy4v_blocks_hook && hy4v_blocks_hook(vt, x, n) == 0;
+    for (int layer = 0; layer < cfg->depth && !blocks_done; layer++) {
         const Hy4VisionBlock *blk = &vt->blocks[layer];
 
         /* Pre-LayerNorm 1 */
