@@ -50,6 +50,13 @@ extern "C" int coli_cuda_ink2_dense_q8_repack_async(int device, ColiCudaTensor *
 
 #include "inkling2_switches.h"
 
+/* COLI_CUDA_INK2_MIX_FAST=0: a mix of 2304-wide rows without its one-launch kernel (cc_ink2_mix_2304_go), in
+ * cc_ink2_mix and cc_ink2_mix_pair */
+static inline int cc_ink2_mix_fast_on(void) {
+    static int v = -1;
+    if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_MIX_FAST"));
+    return v;
+}
 
 /* ---- device helpers ------------------------------------------------------------------------------ */
 
