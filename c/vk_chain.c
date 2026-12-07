@@ -2425,13 +2425,39 @@ int vkc_dnconv(VkcBuf *in, VkcBuf *w, VkcBuf *ring, VkcBuf *out, VkcBuf *snap, c
     uint32_t gx, gy; grid(((uint64_t)p->CD + 63) / 64, &gx, &gy);
     return record(KC.pipe[P_DNCONV], bd, 5, p, sizeof *p, gx, gy, 1);
 }
+/* Cap dnrec/dnrr specialization constant NSPL (local_size_x = 128 * NSPL).
+ * On AMD GFX6 (Tahiti/Pitcairn/Verde/Oland/Hainan), Bonaire, and Kabini, Mesa RADV
+ * sets has_cs_regalloc_hang_bug and rewrites compute workgroups > 256 threads via
+ * nir_lower_workgroup_size(nir, 256). In Mesa 26.2.4 that lowering miscompiles
+ * chain_dnrec.comp's per-thread col[HK] array carried across barriers in a loop,
+ * causing wrong results at NSPL=4/8 while NSPL=2 (256 threads, unlowered) passes.
+ * Capping to 2 on those chips costs nothing because the lowered shader serializes
+ * extra logical lanes in a 256-thread workgroup anyway; all other GPUs keep 8. */
+static int dnrec_nspl_max(void) {
+    const char *e = getenv("COLI_VK_DNREC_NSPL_MAX");
+    if (e && *e) {
+        int m = atoi(e);
+        if (m == 1 || m == 2 || m == 4 || m == 8) return m;
+    }
+    VkPhysicalDeviceProperties pp;
+    vkGetPhysicalDeviceProperties((VkPhysicalDevice)KC.core.phys, &pp);
+    if (pp.vendorID == 0x1002) {
+        static const char *const families[] = {
+            "TAHITI", "PITCAIRN", "VERDE", "OLAND", "HAINAN", "BONAIRE", "KABINI"
+        };
+        for (size_t i = 0; i < sizeof(families) / sizeof(families[0]); i++) {
+            if (strstr(pp.deviceName, families[i])) return 2;
+        }
+    }
+    return 8;
+}
 static VkPipeline dnrec_pipe(int KD) {
     for (int i = 0; i < KC.ndnrec; i++) if (KC.dnrec_kd[i] == KD) return KC.dnrec[i];
     if (KC.ndnrec == VKC_DNREC_MAX) return VK_NULL_HANDLE;
     /* lanes a column: each thread's part of it at most 16 values (more spilled: 73 us a
      * layer for KD 128 in one lane, 21 in eight) */
-    int nspl = 1;
-    while (nspl < 8 && KD / nspl > 16 && KD % (2 * nspl) == 0) nspl *= 2;
+    int nspl = 1, nmax = dnrec_nspl_max();
+    while (nspl < nmax && KD / nspl > 16 && KD % (2 * nspl) == 0) nspl *= 2;
     int32_t v[3] = {KD, nspl, 128 * nspl};
     VkSpecializationMapEntry me[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
     VkSpecializationInfo si = {3, me, sizeof v, v};
@@ -2453,8 +2479,8 @@ static VkPipeline dnrr_pipe(int KD) {
         KC.dnrr_tried = 1;
         if (!(KC.mod_dnrr = load_module(KC.core.spv_path, "chain_dnrec_rows.spv"))) return VK_NULL_HANDLE;
     }
-    int nspl = 1;   /* as dnrec_pipe */
-    while (nspl < 8 && KD / nspl > 16 && KD % (2 * nspl) == 0) nspl *= 2;
+    int nspl = 1, nmax = dnrec_nspl_max();   /* as dnrec_pipe */
+    while (nspl < nmax && KD / nspl > 16 && KD % (2 * nspl) == 0) nspl *= 2;
     size_t row = (size_t)2 * (KD + nspl) * 4 + 2 * 128 * 4 + 2 * 4;   /* q, k (each part padded a word), v, o, beta, decay */
     int R = 16;
     while (R > 1 && (size_t)R * row > kc_shared_limit()) R /= 2;
