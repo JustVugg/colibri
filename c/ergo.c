@@ -43,6 +43,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <stdarg.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -55,7 +56,13 @@
 #include "st.h"
 #include "quant.h"
 #include "omp_tune.h"
+#include "kv_prefix.h"
+#include "park.h"          /* a short request keeps the conversation aside (COLI_PARK) */
+#include "prompt_break.h"  /* a served prompt that a STOP or CANCEL stops between two blocks */
+#include "pin_pool.h"
 #include "tok.h"
+#include "serve_codec.h"
+#include "serve_poll.h"
 #include "stop_ids.h"
 #include "route_trace.h"   /* the routing history (.coli_usage) */
 
@@ -345,8 +352,10 @@ typedef struct {
     int64_t part[4], e_bytes;
     LCache cache[ERGO_MAX_LAYERS];
     int ctx, pos;
+    kv_prefix kvp;
     uint64_t clock, hits, miss, bytes_read, forwards;
     double t_disk, t_expert, t_attn;
+    uint8_t **ehit;               /* [layer][expert] routed this turn, for HITS */
 } Model;
 
 /* The release keeps a layer's experts as one tensor per projection: expert e's part k
@@ -457,12 +466,19 @@ static void kv_alloc(Model *m, int ctx) {
         l->ring_pos = xmalloc((size_t)l->rows * sizeof(int), "ring positions");
         for (int r = 0; r < l->rows; r++) l->ring_pos[r] = -1;
     }
+    kv_prefix_alloc(&m->kvp, ctx);
 }
 
-static void model_reset(Model *m) {
-    for (int li = 0; li < m->c.n_layers; li++)
-        for (int r = 0; r < m->L[li].rows; r++) m->L[li].ring_pos[r] = -1;
+/* The state from nothing. n >= 0: only the rows positions [0, n) reach (a short request beside a
+ * parked conversation, park.h): a query reads the rows of its own positions, a window's by the
+ * position its slot holds, so the conversation's further rows wait untouched. */
+static void model_reset_rows(Model *m, int n) {
+    for (int li = 0; li < m->c.n_layers; li++) {
+        int r0 = n >= 0 && n < m->L[li].rows ? n : m->L[li].rows;
+        for (int r = 0; r < r0; r++) m->L[li].ring_pos[r] = -1;
+    }
     m->pos = 0;
+    kv_prefix_clear(&m->kvp);
 }
 
 /* sig(w) on the branch and sqrt(1 + sig(w)) * exp(-softplus(w) / 2) on the residual,
@@ -547,6 +563,8 @@ static void model_load(Model *m, const char *dir, int cap) {
     if (ctx > c->max_positions) ctx = c->max_positions;
     if (ctx < 16) ctx = 16;
     kv_alloc(m, ctx);
+    m->ehit = xmalloc((size_t)c->n_layers * sizeof(uint8_t *), "hits");
+    for (int li = 0; li < c->n_layers; li++) m->ehit[li] = xcalloc((size_t)(c->n_experts > 0 ? c->n_experts : 1), 1, "hits row");
 }
 
 /* The routing history: every routed choice counted, read at start from COLI_USAGE or
@@ -810,6 +828,7 @@ static void moe(Model *m, int li, const float *xn, int n, float *out) {
         float sum = 0;
         for (int j = 0; j < K; j++) sum += w[j];
         for (int j = 0; j < K; j++) w[j] = w[j] / (sum + 1e-20f) * c->route_scale;
+        for (int j = 0; j < K; j++) m->ehit[li][s[j]] = 1;
         rt_route(li, t, s, w, K);
     }
     free(logits);
@@ -895,23 +914,58 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
         for (int t = from; t < n; t++) rmsnorm(xn + (size_t)(t - from) * H, h + (size_t)t * H, m->norm, H, c->eps);
         dw_matmul(logits, xn, rows, &m->head);
     }
+    kv_prefix_record(&m->kvp, ids, m->pos, n);
     m->pos += n;
     m->forwards++;
     free(h); free(xn); free(tmp);
 }
 
-/* A prompt in blocks of ERGO_CHUNK rows (default 64): the last row's logits, or every
- * row's into all_logits (the teacher-forcing dump). */
-static void prefill(Model *m, const int *ids, int n, float *logits, float *all_logits) {
+/* The read-out of a prefill, for the logprobs channel (SUBMIT logprobs=k): one ECHO frame per
+ * prompt position this prefill feeds, in position order, before any DATA. The logits at position
+ * p predict the token at p + 1, so a position's frame carries the log-probability of the token
+ * actually there. The first position fed has no predictor among the rows computed here: on a cold
+ * prompt it is position 0 (" nan 0"), resumed from a photo `first` is the photo's last logits. */
+typedef struct { const char *id; int k; Tok *tok; const float *first; } Echo;
+static void echo_frame(const Echo *e, int pos, int token, const float *lo, int vocab) {
+    char tail[1024], piece[512];
+    coli_logprob_tail(tail, sizeof(tail), lo, vocab, token, e->k);
+    int n = tok_decode(e->tok, &token, 1, piece, (int)sizeof(piece));
+    if (n < 0) n = 0;
+    printf("ECHO %s %d %d%s\n", e->id, n, pos, tail);
+    if (n > 0) fwrite(piece, 1, (size_t)n, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+}
+
+/* A prompt in blocks of ERGO_CHUNK rows (default 64): the last row's logits, or every row's into
+ * all_logits (the teacher-forcing dump). With `echo`, every row goes through the head and is read
+ * out as it comes. 0 when a served prompt's STOP or CANCEL stopped it before a block. */
+static int prefill(Model *m, const int *ids, int n, float *logits, float *all_logits, const Echo *echo) {
     int chunk = env_int("ERGO_CHUNK", 64);
     if (chunk < 1) chunk = 1;
     const int V = m->c.vocab;
+    float *rows = NULL;
+    if (echo && !all_logits) {
+        rows = xmalloc((size_t)(n < chunk ? n : chunk) * V * sizeof(float), "read-out logits");
+        echo_frame(echo, m->pos, ids[0], echo->first, V);
+    }
     for (int b = 0; b < n; b += chunk) {
+        if (coli_prompt_break()) { free(rows); return 0; }
         const int nb = n - b < chunk ? n - b : chunk;
         if (all_logits) forward(m, ids + b, nb, all_logits + (size_t)b * V, 1);
+        else if (rows) {
+            const int p0 = m->pos;
+            forward(m, ids + b, nb, rows, 1);
+            for (int t = 0; t < nb; t++) {
+                if (b + t + 1 < n) echo_frame(echo, p0 + t + 1, ids[b + t + 1], rows + (size_t)t * V, V);
+                else if (logits) memcpy(logits, rows + (size_t)t * V, (size_t)V * sizeof(float));
+            }
+        }
         else forward(m, ids + b, nb, b + nb == n ? logits : NULL, 0);
     }
+    free(rows);
     if (all_logits && logits) memcpy(logits, all_logits + (size_t)(n - 1) * V, (size_t)V * sizeof(float));
+    return 1;
 }
 
 static int argmax(const float *x, int n) {
@@ -919,14 +973,522 @@ static int argmax(const float *x, int n) {
     for (int i = 1; i < n; i++) if (x[i] > x[b]) b = i;
     return b;
 }
-static int sample(const float *logits, int vocab, float temperature) {
-    if (temperature <= 0) return argmax(logits, vocab);
-    const float mx = logits[argmax(logits, vocab)];
-    double sum = 0;
-    for (int i = 0; i < vocab; i++) sum += exp((logits[i] - mx) / temperature);
-    double r = (double)rand() / ((double)RAND_MAX + 1.0) * sum, acc = 0;
-    for (int i = 0; i < vocab; i++) { acc += exp((logits[i] - mx) / temperature); if (acc >= r) return i; }
-    return vocab - 1;
+typedef struct { float p; int id; } SampleProb;
+static int sample_desc(const void *a, const void *b) {
+    float pa = ((const SampleProb *)a)->p, pb = ((const SampleProb *)b)->p;
+    return (pb > pa) - (pa > pb);
+}
+static int sample(const float *logits, int vocab, float temperature, float top_p) {
+    coli_logit_dump(logits, vocab);
+    if (temperature <= 0.0f) return argmax(logits, vocab);
+    SampleProb *rank = xmalloc((size_t)vocab * sizeof(SampleProb), "sampling");
+    const float top = logits[argmax(logits, vocab)];
+    double total = 0.0;
+    for (int i = 0; i < vocab; i++) {
+        float p = expf((logits[i] - top) / temperature);
+        total += p; rank[i].p = p; rank[i].id = i;
+    }
+    qsort(rank, (size_t)vocab, sizeof(SampleProb), sample_desc);
+    double cut = (top_p > 0.0f && top_p < 1.0f) ? top_p * total : total, kept = 0.0;
+    int n = 0;
+    while (n < vocab && kept < cut) kept += rank[n++].p;
+    double draw = ((double)rand() / RAND_MAX) * kept, acc = 0.0;
+    int pick = rank[0].id;
+    for (int i = 0; i < n; i++) { acc += rank[i].p; if (acc >= draw) { pick = rank[i].id; break; } }
+    free(rank);
+    return pick;
+}
+
+/* ---------------------------------------------------------------- photos ---- */
+
+/* SUBMIT pin=1: a photo of the state at the end of this prompt, so that the prompts that begin
+ * with it (the options of a closed question) resume from there (pin_pool.h). A global layer keeps
+ * K/V rows by position, which nothing after the photo writes below it: the photo holds only the
+ * ids, and kv_prefix_holds() says the rows are still the photo's. A sliding layer keeps a RING,
+ * which every option overwrites: its keys, values and positions are copied in and back. */
+typedef struct {
+    int n_layers;
+    int rows[ERGO_MAX_LAYERS];               /* 0: a global layer */
+    size_t kd[ERGO_MAX_LAYERS];
+    float *K[ERGO_MAX_LAYERS], *V[ERGO_MAX_LAYERS];
+    int *ring_pos[ERGO_MAX_LAYERS];
+} PinState;
+
+static ColiPinPool g_pins;
+
+static void pin_state_free(void *v) {
+    PinState *st = (PinState *)v;
+    if (!st) return;
+    for (int li = 0; li < st->n_layers; li++) { free(st->K[li]); free(st->V[li]); free(st->ring_pos[li]); }
+    free(st);
+}
+/* the rings into `st` (allocated on first use); NULL when memory runs out: a photo is an
+ * optimisation, never the reason a request fails */
+static PinState *pin_state_save(Model *m, PinState *st) {
+    Cfg *c = &m->c;
+    if (st && st->n_layers != c->n_layers) { pin_state_free(st); st = NULL; }
+    if (!st) {
+        st = calloc(1, sizeof(*st));
+        if (!st) return NULL;
+        st->n_layers = c->n_layers;
+        for (int li = 0; li < c->n_layers; li++) {
+            if (c->global[li]) continue;
+            Layer *l = &m->L[li];
+            st->rows[li] = l->rows;
+            st->kd[li] = (size_t)l->rows * c->kv_heads * c->head_dim;
+            st->K[li] = malloc(st->kd[li] * sizeof(float));
+            st->V[li] = malloc(st->kd[li] * sizeof(float));
+            st->ring_pos[li] = malloc((size_t)l->rows * sizeof(int));
+            if (!st->K[li] || !st->V[li] || !st->ring_pos[li]) { pin_state_free(st); return NULL; }
+        }
+    }
+    for (int li = 0; li < c->n_layers; li++) {
+        if (!st->rows[li]) continue;
+        Layer *l = &m->L[li];
+        memcpy(st->K[li], l->K, st->kd[li] * sizeof(float));
+        memcpy(st->V[li], l->V, st->kd[li] * sizeof(float));
+        memcpy(st->ring_pos[li], l->ring_pos, (size_t)l->rows * sizeof(int));
+    }
+    return st;
+}
+static int pin_state_load(Model *m, const PinState *st) {
+    Cfg *c = &m->c;
+    if (!st || st->n_layers != c->n_layers) return 0;
+    for (int li = 0; li < c->n_layers; li++)
+        if (st->rows[li] != (c->global[li] ? 0 : m->L[li].rows)) return 0;
+    for (int li = 0; li < c->n_layers; li++) {
+        if (!st->rows[li]) continue;
+        Layer *l = &m->L[li];
+        memcpy(l->K, st->K[li], st->kd[li] * sizeof(float));
+        memcpy(l->V, st->V[li], st->kd[li] * sizeof(float));
+        memcpy(l->ring_pos, st->ring_pos[li], (size_t)l->rows * sizeof(int));
+    }
+    return 1;
+}
+static void pin_save(Model *m, const int *ids, int n, const float *logits) {
+    coli_pin_pool_init(&g_pins, m->c.vocab);
+    ColiPin *k = coli_pin_store(&g_pins, ids, n, logits);
+    if (!k) return;
+    PinState *st = pin_state_save(m, (PinState *)k->state);
+    if (!st) { k->state = NULL; k->len = 0; return; }   /* without its rings it would lie */
+    k->state = st;
+    fprintf(stderr, "[PIN] photo of %d tokens\n", n);
+    fflush(stderr);
+}
+/* The deepest photo that is a strict prefix of this prompt and whose rows the state still holds,
+ * put back; its length and its logits (the predictor of the first fresh token), or 0. A photo
+ * whose rows are gone is released and the next deepest tried. */
+static int pin_restore(Model *m, const int *ids, int n, const float **logit) {
+    *logit = NULL;
+    int s = coli_pin_best(&g_pins, ids, n);
+    while (s >= 0) {
+        ColiPin *k = &g_pins.slot[s];
+        if (k->logit && kv_prefix_holds(&m->kvp, k->ids, k->len) && pin_state_load(m, (const PinState *)k->state)) {
+            m->pos = k->len;
+            kv_prefix_clear(&m->kvp);
+            kv_prefix_record(&m->kvp, k->ids, 0, k->len);
+            *logit = k->logit;
+            coli_pin_touch(&g_pins, s);
+            return k->len;
+        }
+        fprintf(stderr, "[PIN] released the photo of %d tokens: the state no longer holds it\n", k->len);
+        k->len = 0;
+        pin_state_free(k->state);
+        k->state = NULL;
+        s = coli_pin_best(&g_pins, ids, n);
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ serve ---- */
+
+static const ColiServeWireProfile ergo_wire = {
+    .max_header_bytes = 511,
+    .max_payload_bytes = 1u << 26,
+    .max_extension_bytes = 0,
+    .max_tokens = 1 << 20,
+    .require_exact_lf = 1,
+    .require_finite_sampling = 1,
+    .allow_extension_bytes = 1,
+};
+
+static void serve_line(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    vfprintf(stdout, format, args);
+    va_end(args);
+    fflush(stdout);
+}
+/* the dashboard's grid: rows are the MoE layers, columns the routed experts */
+static void serve_emap(Model *m) {
+    Cfg *c = &m->c;
+    int rows = 0;
+    for (int li = 0; li < c->n_layers; li++) rows += c->moe[li];
+    const int cols = c->n_experts;
+    if (!rows || cols < 1) { serve_line("EMAP 0 0 \n"); return; }
+    char *hex = xmalloc((size_t)rows * cols * 2 + 1, "emap");
+    int w = 0;
+    for (int li = 0; li < c->n_layers; li++) {
+        if (!c->moe[li]) continue;
+        for (int e = 0; e < cols; e++) {
+            int byte = (m->cache[li].by_expert[e] >= 0) << 6;
+            hex[w++] = "0123456789abcdef"[byte >> 4];
+            hex[w++] = "0123456789abcdef"[byte & 15];
+        }
+    }
+    hex[w] = 0;
+    serve_line("EMAP %d %d %s\n", rows, cols, hex);
+    free(hex);
+}
+static void serve_hits(Model *m) {
+    Cfg *c = &m->c;
+    int rows = 0;
+    for (int li = 0; li < c->n_layers; li++) rows += c->moe[li];
+    const int cols = c->n_experts > 0 ? c->n_experts : 1, nb = (rows * cols + 7) / 8;
+    int bit = 0;
+    uint8_t *bitmap = xcalloc((size_t)nb, 1, "hits bitmap");
+    for (int li = 0; li < c->n_layers; li++) {
+        if (!c->moe[li]) continue;
+        for (int e = 0; e < cols; e++, bit++)
+            if (m->ehit[li][e]) { bitmap[bit >> 3] |= (uint8_t)(1 << (bit & 7)); m->ehit[li][e] = 0; }
+    }
+    char *hex = xmalloc((size_t)nb * 2 + 1, "hits hex");
+    for (int b = 0; b < nb; b++) {
+        hex[2 * b] = "0123456789abcdef"[bitmap[b] >> 4];
+        hex[2 * b + 1] = "0123456789abcdef"[bitmap[b] & 15];
+    }
+    hex[2 * nb] = 0;
+    serve_line("HITS %d %d %s\n", rows, cols, hex);
+    free(hex); free(bitmap);
+}
+/* max_tokens is a ceiling; generation needs at least one free position. A read-only request
+ * (max_tokens=0, legal only with logprobs) generates nothing, so its prompt may fill the context. */
+static int serve_budget(int prompt, int requested, int context, int logprobs) {
+    if (prompt < 1 || prompt > context) return -1;
+    int budget = requested > 0 ? requested : (logprobs > 0 ? 0 : 256);
+    int room = context - prompt;
+    if (budget > 0 && room == 0) return -1;
+    return budget < room ? budget : room;
+}
+typedef struct { double started, disk0, expert0, attn0; uint64_t hits0, miss0, fw0; int n_prompt, budget; } ErgoReq;
+
+/* a served prompt reads its STOP or CANCEL between two blocks: control 1 CANCEL, 2 STOP */
+static int ergo_prompt_poll(ColiPromptBreak *b) {
+    while (!b->control && !b->eof && coli_serve_stdin_ready()) {
+        ColiServeCommand control;
+        ColiServeReadResult inner = coli_serve_read_command(stdin, &ergo_wire, &control);
+        if (inner == COLI_SERVE_READ_EOF) { b->eof = 1; break; }
+        if (control.kind == COLI_SERVE_COMMAND_CANCEL && !strcmp(control.id, b->id)) b->control = 1;
+        else if (control.kind == COLI_SERVE_COMMAND_STOP && !strcmp(control.id, b->id)) b->control = 2;
+        else if (control.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, control.id, "SLOT_BUSY");
+        coli_serve_command_dispose(&control);
+    }
+    return b->control;
+}
+
+/* A short request between two turns of the conversation (park.h): every layer's first K and V
+ * rows (a sliding layer's ring rows) and their positions kept apart; the next request brings them
+ * back, keeps them parked or drops them. */
+static ColiPark g_ergo_park;
+static ColiParkPart *ergo_park_parts(Model *m, int *n_out) {
+    Cfg *c = &m->c; int n = 0;
+    const size_t row = (size_t)c->kv_heads * c->head_dim * sizeof(float);
+    ColiParkPart *p = malloc(sizeof *p * ((size_t)c->n_layers * 3));
+    if (!p) { *n_out = 0; return NULL; }
+    for (int li = 0; li < c->n_layers; li++) {
+        Layer *l = &m->L[li];
+        p[n++] = coli_park_rows(l->K, row, l->rows);
+        p[n++] = coli_park_rows(l->V, row, l->rows);
+        p[n++] = coli_park_rows(l->ring_pos, sizeof(int), l->rows);
+    }
+    *n_out = n;
+    return p;
+}
+static int ergo_park(Model *m, int np, int max_tok) {
+    int n = coli_park_rows_for(&g_ergo_park, &m->kvp, m->pos, np, max_tok, 16), k = 0;
+    if (!n) return 0;
+    ColiParkPart *p = ergo_park_parts(m, &k);
+    int ok = p && coli_park_save(&g_ergo_park, &m->kvp, m->pos, p, k, n);
+    free(p);
+    return ok ? n : 0;
+}
+static void ergo_unpark(Model *m) {
+    if (!g_ergo_park.on) return;
+    int k = 0;
+    ColiParkPart *p = ergo_park_parts(m, &k);
+    if (!(p && coli_park_restore(&g_ergo_park, &m->kvp, &m->pos, m->pos, 16, p, k))) coli_park_free(&g_ergo_park);
+    free(p);
+}
+static void ergo_park_decide(Model *m, const int *ids, int np, int max_tok) {
+    int d = coli_park_decide(&g_ergo_park, &m->kvp, ids, np, max_tok, 16);
+    if (d > 0) ergo_unpark(m);
+    else if (d < 0) coli_park_free(&g_ergo_park);
+}
+
+/* ---- every prompt read, kept by content for later requests (prefix_store.h) -----------------
+ * Three of four layers attend a sliding window kept as a ring, which cannot be wound back: the
+ * slot resumes only from the end of what it holds. The store keeps the global layers' K/V rows and
+ * positions in blocks named by their tokens, shared by every prompt that starts with them, and
+ * checkpoints of the sliding layers' rings where a turn ends (right after its <ctrl100>): an
+ * agent's new conversation on the same system prompt, or one back after another took the slot,
+ * takes the deepest checkpoint its prompt starts with. COLI_PREFIX_STORE=0 or COLI_KV_PREFIX=0 off.
+ * Not for a read-out (logprobs). */
+#include "prefix_store.h"
+static ColiPrefixStore g_ergo_ps;
+static int g_ergo_ps_init;
+static int ergo_ps_on(void) {
+    if (!g_ergo_ps_init) {
+        const char *e = getenv("COLI_KV_PREFIX");
+        g_ergo_ps_init = 1;
+        coli_ps_init_env(&g_ergo_ps, e && *e == '0', compat_mem_available_gb() * 1024.0);
+    }
+    return g_ergo_ps.on;
+}
+static int ergo_ps_parts(Model *m, ColiPsPart *parts) {
+    Cfg *c = &m->c; int n = 0;
+    const size_t row = (size_t)c->kv_heads * c->head_dim * sizeof(float);
+    for (int li = 0; li < c->n_layers; li++) {
+        Layer *l = &m->L[li];
+        if (!c->global[li]) continue;
+        parts[n++] = (ColiPsPart){l->K, row, l->rows, 1, 0, 1};
+        parts[n++] = (ColiPsPart){l->V, row, l->rows, 1, 0, 1};
+        parts[n++] = (ColiPsPart){l->ring_pos, sizeof(int), l->rows, 1, 0, 1};
+    }
+    return n;
+}
+typedef struct { float **K, **V; int **rp; int n_layers; } ErgoPsState;
+static void ergo_ps_state_free(void *v) {
+    ErgoPsState *x = (ErgoPsState *)v;
+    if (!x) return;
+    for (int i = 0; i < x->n_layers; i++) { if (x->K) free(x->K[i]); if (x->V) free(x->V[i]); if (x->rp) free(x->rp[i]); }
+    free(x->K); free(x->V); free(x->rp); free(x);
+}
+static ErgoPsState *ergo_ps_state_save(Model *m, size_t *bytes) {
+    Cfg *c = &m->c; const int L = c->n_layers;
+    ErgoPsState *x = (ErgoPsState *)calloc(1, sizeof *x);
+    if (!x) return NULL;
+    x->n_layers = L;
+    int ok = (x->K = (float **)calloc((size_t)L, sizeof(float *))) && (x->V = (float **)calloc((size_t)L, sizeof(float *))) &&
+             (x->rp = (int **)calloc((size_t)L, sizeof(int *)));
+    *bytes = sizeof *x;
+    for (int li = 0; ok && li < L; li++) {
+        Layer *l = &m->L[li];
+        if (c->global[li]) continue;
+        const size_t kb = (size_t)l->rows * c->kv_heads * c->head_dim * sizeof(float), rb = (size_t)l->rows * sizeof(int);
+        ok = (x->K[li] = (float *)malloc(kb)) && (x->V[li] = (float *)malloc(kb)) && (x->rp[li] = (int *)malloc(rb));
+        if (!ok) break;
+        memcpy(x->K[li], l->K, kb); memcpy(x->V[li], l->V, kb); memcpy(x->rp[li], l->ring_pos, rb);
+        *bytes += 2 * kb + rb;
+    }
+    if (!ok) { ergo_ps_state_free(x); return NULL; }
+    return x;
+}
+static void ergo_ps_save(Model *m, const int *ids, int P) {
+    if (!ergo_ps_on() || P < g_ergo_ps.B || m->kvp.tainted || m->pos != P) return;
+    ColiPsPart *parts = (ColiPsPart *)malloc((size_t)3 * m->c.n_layers * sizeof *parts + 1);
+    if (!parts) return;
+    const int np = ergo_ps_parts(m, parts);
+    size_t sb = 0;
+    ErgoPsState *st = ergo_ps_state_save(m, &sb);
+    if (st) coli_ps_save(&g_ergo_ps, ids, P, parts, np, st, sb, ergo_ps_state_free, compat_mem_available_gb() * 1024.0);
+    free(parts);
+}
+static int ergo_ps_take(Model *m, const int *ids, int np, int held) {
+    if (!ergo_ps_on() || np < 2) return 0;
+    Cfg *c = &m->c;
+    ColiPsPart *parts = (ColiPsPart *)malloc((size_t)3 * c->n_layers * sizeof *parts + 1);
+    if (!parts) return 0;
+    const int nparts = ergo_ps_parts(m, parts);
+    if (!coli_ps_layout(&g_ergo_ps, parts, nparts)) { free(parts); return 0; }
+    ColiPsHit h;
+    const int P = coli_ps_lookup(&g_ergo_ps, ids, np, np - 1, 1, &h);
+    const ErgoPsState *x = P > 0 && h.ck >= 0 ? (const ErgoPsState *)g_ergo_ps.ck[h.ck].state : NULL;
+    if (P <= held + coli_ps_min_gain(&g_ergo_ps) || !x || x->n_layers != c->n_layers || !coli_ps_parts_hold(parts, nparts, P)) {
+        coli_ps_hit_free(&h); free(parts); return 0;
+    }
+    coli_ps_load(&g_ergo_ps, &h, parts, nparts);
+    free(parts);
+    for (int li = 0; li < c->n_layers; li++) {
+        Layer *l = &m->L[li];
+        if (c->global[li] || !x->K[li]) continue;
+        const size_t kb = (size_t)l->rows * c->kv_heads * c->head_dim * sizeof(float);
+        memcpy(l->K, x->K[li], kb); memcpy(l->V, x->V[li], kb);
+        memcpy(l->ring_pos, x->rp[li], (size_t)l->rows * sizeof(int));
+    }
+    m->pos = P;
+    kv_prefix_clear(&m->kvp);
+    kv_prefix_record(&m->kvp, ids, 0, P);
+    if (getenv("COLI_PREFIX_LOG")) {
+        fprintf(stderr, "[PREFIX] %d of %d prompt tokens from the store (%d blocks of %d and a checkpoint; the slot held %d)\n",
+                P, np, h.depth, g_ergo_ps.B, held);
+        fflush(stderr);
+    }
+    coli_ps_hit_free(&h);
+    return P;
+}
+/* where a prompt read from `from` keeps checkpoints: right after a turn's <ctrl100> */
+static int ergo_ps_marks(Tok *T, const int *ids, int np, int from, int *marks) {
+    static int close = -2;
+    if (close == -2) close = tok_id_of(T, "<ctrl100>");
+    if (close < 0 || !ergo_ps_on()) return 0;
+    return coli_ps_marks_ex(ids, np, from, g_ergo_ps.B, &close, 1, 1, marks);
+}
+
+/* A request's prompt into the caches: its tokens, the budget, the prefix reuse and the photos,
+ * ACCEPT, the prefill and its read-out. 1 with the logits after the prompt; 0 when the request
+ * ended here, its ERROR written and its command disposed. */
+static int ergo_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int *ids, float *logits, ErgoReq *rq) {
+    double started = now_s();
+    double disk0 = m->t_disk, expert0 = m->t_expert, attn0 = m->t_attn;
+    uint64_t hits0 = m->hits, miss0 = m->miss, fw0 = m->forwards;
+    int n_prompt = tok_encode(tokenizer, (const char *)cmd->payload, (int)cmd->payload_bytes, ids, m->ctx + 1);
+    int budget = serve_budget(n_prompt, cmd->max_tokens, m->ctx, cmd->logprobs);
+    if (budget < 0) {
+        char message[160];
+        snprintf(message, sizeof(message), "CONTEXT_EXCEEDED prompt_tokens=%d requested=%d capacity=%d",
+                 n_prompt, cmd->max_tokens, m->ctx);
+        coli_serve_write_error(stdout, cmd->id, n_prompt < 1 ? "EMPTY_PROMPT" : message);
+        coli_serve_command_dispose(cmd);
+        return 0;
+    }
+    /* Where this prompt starts. A chat client resends the whole transcript: when it begins with
+     * the ids the state was built from, only the tail is fed (COLI_KV_PREFIX=0 off). A photo
+     * (pin=1 earlier) resumes a prompt that begins with it. With the read-out on (logprobs=k)
+     * only a photo will do: a live prefix comes with no predictor for its positions. */
+    ergo_park_decide(m, ids, n_prompt, cmd->max_tokens);
+    const int prefix_on = env_int("COLI_KV_PREFIX", 1) != 0;
+    int reuse = 0;
+    const float *pin_logit = NULL;
+    if (cmd->logprobs > 0) reuse = pin_restore(m, ids, n_prompt, &pin_logit);
+    else {
+        reuse = prefix_on ? kv_prefix_reuse(&m->kvp, ids, n_prompt) : 0;
+        if (!reuse) reuse = pin_restore(m, ids, n_prompt, &pin_logit);
+        int got = ergo_ps_take(m, ids, n_prompt, reuse);
+        if (got) { reuse = got; pin_logit = NULL; }
+    }
+    if (getenv("COLI_PREFIX_LOG"))
+        fprintf(stderr, "[PREFIX] %s %d of %d prompt tokens%s\n", reuse ? "reusing" : "no reuse,", reuse, n_prompt,
+                pin_logit ? " (photo)" : "");
+    if (!reuse) {
+        int parked = ergo_park(m, n_prompt, cmd->max_tokens);
+        model_reset_rows(m, parked ? parked : g_ergo_park.on ? g_ergo_park.n : -1);
+    }
+    coli_serve_write_accept(stdout, cmd->id, n_prompt);
+    Echo echo = { cmd->id, cmd->logprobs, tokenizer, pin_logit };
+    ColiPromptBreak brk = { .poll = ergo_prompt_poll, .id = cmd->id };
+    if (cmd->logprobs == 0) g_coli_prompt_break = &brk;
+    int read = 1, at = reuse;
+    if (cmd->logprobs == 0) {   /* in pieces where its turns end, each kept (ergo_ps_save) */
+        int marks[2], nm = ergo_ps_marks(tokenizer, ids, n_prompt, reuse, marks);
+        for (int k = 0; k < nm && read; k++) {
+            read = prefill(m, ids + at, marks[k] - at, logits, NULL, NULL);
+            if (read) { at = marks[k]; ergo_ps_save(m, ids, at); }
+        }
+    }
+    if (read) read = prefill(m, ids + at, n_prompt - at, logits, NULL, cmd->logprobs > 0 ? &echo : NULL);
+    g_coli_prompt_break = NULL;
+    if (!read) {
+        /* what was read stays the conversation's state: a request that sends it again reuses it */
+        coli_prompt_break_log(brk.control == 1, m->kvp.len, n_prompt);
+        if (brk.control == 1) coli_serve_write_error(stdout, cmd->id, "CANCELLED");
+        else {
+            ColiServeDone done = { 0, 0.0, 0.0, rss_gb(), n_prompt, 0 };
+            coli_serve_write_done(stdout, cmd->id, &done);
+        }
+        fflush(stdout);
+        coli_serve_command_dispose(cmd);
+        return 0;
+    }
+    if (cmd->pin) pin_save(m, ids, n_prompt, logits);
+    rq->started = started; rq->disk0 = disk0; rq->expert0 = expert0; rq->attn0 = attn0;
+    rq->hits0 = hits0; rq->miss0 = miss0; rq->fw0 = fw0; rq->n_prompt = n_prompt; rq->budget = budget;
+    return 1;
+}
+
+static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
+    Cfg *c = &m->c;
+    coli_serve_stdio_init();
+    int eos[8];
+    int n_eos = coli_load_stop_ids(dir, eos, 8, NULL);
+    coli_serve_write_ready_caps(stdout, rss_gb(), "vision=0");
+    serve_emap(m);
+    float *logits = xmalloc((size_t)c->vocab * sizeof(float), "logits");
+    int *ids = xmalloc(((size_t)m->ctx + 1) * sizeof(int), "prompt ids");
+    for (;;) {
+        ColiServeCommand command;
+        ColiServeReadResult result = coli_serve_read_command(stdin, &ergo_wire, &command);
+        if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) break;
+        if (result == COLI_SERVE_READ_NOMEM) { coli_serve_write_error(stdout, command.id, "out of memory"); break; }
+        if (result == COLI_SERVE_READ_BAD_REQUEST) {
+            if (command.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, command.id, "bad submit header");
+            coli_serve_command_dispose(&command);
+            continue;
+        }
+        if (command.kind == COLI_SERVE_COMMAND_IMAGE) {
+            coli_serve_write_error(stdout, command.id, "Ergo reads text only");
+            coli_serve_command_dispose(&command);
+            continue;
+        }
+        if (command.kind != COLI_SERVE_COMMAND_SUBMIT) {
+            if (command.kind == COLI_SERVE_COMMAND_CANCEL) coli_serve_write_error(stdout, command.id, "NOT_FOUND");
+            coli_serve_command_dispose(&command);
+            continue;
+        }
+        ErgoReq rq;
+        if (!ergo_serve_start(m, tokenizer, &command, ids, logits, &rq)) continue;
+        int emitted = 0, limited = 1, cancelled = 0, done_early = 0;
+        char piece[512];
+        while (emitted < rq.budget && !cancelled && !done_early) {
+            int token = sample(logits, c->vocab, command.temperature, command.top_p);
+            int stop = 0;
+            for (int i = 0; i < n_eos; i++) if (token == eos[i]) stop = 1;
+            if (stop) { limited = 0; break; }
+            int written = tok_decode(tokenizer, &token, 1, piece, (int)sizeof(piece));
+            if (written > 0) {
+                if (command.logprobs > 0) {
+                    char tail[1024];
+                    coli_logprob_tail(tail, sizeof(tail), logits, c->vocab, token, command.logprobs);
+                    coli_serve_write_data_lp(stdout, command.id, piece, (size_t)written, tail);
+                } else coli_serve_write_data(stdout, command.id, piece, (size_t)written);
+            }
+            emitted++;
+            while (coli_serve_stdin_ready()) {
+                ColiServeCommand control;
+                ColiServeReadResult inner = coli_serve_read_command(stdin, &ergo_wire, &control);
+                if (inner == COLI_SERVE_READ_EOF) { done_early = 1; break; }
+                if (control.kind == COLI_SERVE_COMMAND_CANCEL && !strcmp(control.id, command.id)) cancelled = 1;
+                else if (control.kind == COLI_SERVE_COMMAND_STOP && !strcmp(control.id, command.id)) { limited = 0; done_early = 1; }
+                else if (control.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, control.id, "SLOT_BUSY");
+                coli_serve_command_dispose(&control);
+            }
+            if (cancelled || done_early || emitted >= rq.budget) break;
+            prefill(m, &token, 1, logits, NULL, NULL);
+        }
+        if (cancelled) {
+            coli_serve_write_error(stdout, command.id, "CANCELLED");
+            coli_serve_command_dispose(&command);
+            continue;
+        }
+        double wall = now_s() - rq.started;
+        uint64_t th = m->hits - rq.hits0, tm = m->miss - rq.miss0;
+        ColiServeDone done = { emitted, wall > 0 ? emitted / wall : 0.0,
+                               (th + tm) ? 100.0 * th / (double)(th + tm) : 0.0, rss_gb(), rq.n_prompt, limited };
+        coli_serve_write_done(stdout, command.id, &done);
+        serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, rq.n_prompt, emitted,
+                   m->t_disk - rq.disk0, 0.0, m->t_expert - rq.expert0, m->t_attn - rq.attn0, 0.0,
+                   (unsigned long long)(m->forwards - rq.fw0));
+        /* the conversation as the turn left it, for its next turn after another took the slot */
+        if (command.logprobs == 0) {
+            const char *mn = getenv("COLI_PARK_MIN");
+            const int least = mn && atoi(mn) > 0 ? atoi(mn) : 1024;
+            if (m->pos >= least && m->kvp.len == m->pos) ergo_ps_save(m, m->kvp.fed, m->pos);
+        }
+        serve_hits(m);
+        serve_emap(m);
+        coli_serve_command_dispose(&command);
+    }
+    coli_ps_report(&g_ergo_ps);
+    free(ids); free(logits);
 }
 
 static int parse_ids(const char *text, int *out, int cap) {
@@ -991,6 +1553,14 @@ int main(int argc, char **argv) {
     const char *seed = getenv("SEED");
     srand(seed ? (unsigned)strtoul(seed, NULL, 10) : (unsigned)time(NULL));
 
+    if (env_int("SERVE", 0)) {
+        if (!have_tok) { fprintf(stderr, "[ergo] SERVE needs %s\n", tok_path); return 1; }
+        const char *ks = getenv("KV_SLOTS");
+        if (ks && *ks && atoi(ks) > 1)
+            fprintf(stderr, "[ergo] KV_SLOTS=%s: this engine serves one conversation at a time; the others wait\n", ks);
+        serve_loop(m, &tokenizer, dir);
+        return 0;
+    }
     int *ids = xmalloc(((size_t)m->ctx + 1) * sizeof(int), "ids");
     int n = 0;
     if (ids_text) n = parse_ids(ids_text, ids, m->ctx);
@@ -1002,7 +1572,7 @@ int main(int argc, char **argv) {
     const char *dump = getenv("ERGO_LOGITS");
     float *all = dump ? xmalloc((size_t)n * c->vocab * sizeof(float), "all logits") : NULL;
     double tp = now_s();
-    prefill(m, ids, n, logits, all);
+    prefill(m, ids, n, logits, all, NULL);
     double prefill_s = now_s() - tp;
     if (dump) {
         FILE *f = fopen(dump, "wb");
@@ -1017,7 +1587,7 @@ int main(int argc, char **argv) {
     int produced = 0;
     char piece[512];
     for (int g = 0; g < ngen; g++) {
-        int token = sample(logits, c->vocab, temperature);
+        int token = sample(logits, c->vocab, temperature, 1.0f);
         int stop = 0;
         for (int i = 0; i < n_eos; i++) stop |= token == eos[i];
         if (have_tok && !ids_text) {
@@ -1027,7 +1597,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
         produced++;
         if (stop && have_tok && !ids_text) break;
-        if (g + 1 < ngen) prefill(m, &token, 1, logits, NULL);
+        if (g + 1 < ngen) prefill(m, &token, 1, logits, NULL, NULL);
     }
     printf("\n");
     fflush(stdout);
@@ -1041,6 +1611,5 @@ int main(int argc, char **argv) {
             (unsigned long long)m->hits, (unsigned long long)m->miss, m->bytes_read / 1e6, rss_gb(),
             m->t_disk, m->t_disk > 0 ? m->bytes_read / 1e9 / m->t_disk : 0.0, m->t_expert, m->t_attn,
             total - m->t_disk - m->t_expert - m->t_attn);
-    (void)model_reset;
     return 0;
 }
