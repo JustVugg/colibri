@@ -116,6 +116,7 @@ typedef int            (*fn_e8_set_grid)(const void *grid);
 typedef int            (*fn_tensor_upload_rows)(ColiCudaTensor **tensor, const void *weights, int fmt, int I, int O, int device, int row0, int n);
 typedef int            (*fn_fp8_set_lut)(const float *lut);
 typedef int            (*fn_vision_attention)(int device, float *out, const float *qkv, int n, int heads, int D, float scale);
+typedef int            (*fn_hy4_attention)(int device, float *ctx, const float *q, int S, const float *new_rows, const int *new_slots, int nw, const int *idx, const int *offs, const void *w_dev, float *kv_dev, const float *sinks_dev, int H, int Q, int R, int V, int K, float scale);
 typedef int            (*fn_vision_linear)(int device, float *y, const float *x, const float *w, int S, int I, int O);
 typedef int            (*fn_vision_blocks)(int device, float *x, int n, int heads, int D, int inter, float eps,
                                            const float *cos_t, const float *sin_t, const ColiCudaVisBlock *blocks, int count);
@@ -218,6 +219,7 @@ static struct {
     fn_matmul          matmul;
     fn_matmul_mxfp4    matmul_mxfp4;
     fn_vision_attention vision_attention;
+    fn_hy4_attention hy4_attention;   /* optional: Hy4-Flash's decode attention on the card */
     fn_vision_linear vision_linear;
     fn_vision_blocks vision_blocks;
     fn_expert_mxfp4    expert_mxfp4;
@@ -1493,6 +1495,7 @@ static int coli_cuda_load(void){
     RESOLVE_OPT(matmul_mxfp4,   fn_matmul_mxfp4)
     RESOLVE_OPT(tensor_upload_rows, fn_tensor_upload_rows)
     RESOLVE_OPT(vision_attention, fn_vision_attention)
+    RESOLVE_OPT(hy4_attention, fn_hy4_attention)
     RESOLVE_OPT(vision_linear, fn_vision_linear)
     RESOLVE_OPT(vision_blocks, fn_vision_blocks)
     RESOLVE_OPT(expert_mxfp4,   fn_expert_mxfp4)
@@ -1789,6 +1792,13 @@ int coli_cuda_matmul(ColiCudaTensor **tensor, float *y, const float *x,
 int coli_cuda_vision_attention(int device, float *out, const float *qkv, int n, int heads, int D, float scale){
     if(!g_cuda.available || !g_cuda.vision_attention) return 0;   /* an older backend: the CPU's */
     return g_cuda.vision_attention(device, out, qkv, n, heads, D, scale);
+}
+
+int coli_cuda_hy4_attention(int device, float *ctx, const float *q, int S, const float *new_rows,
+                            const int *new_slots, int nw, const int *idx, const int *offs, const void *w_dev,
+                            float *kv_dev, const float *sinks_dev, int H, int Q, int R, int V, int K, float scale){
+    if(!g_cuda.available || !g_cuda.hy4_attention) return 0;   /* an older backend: the CPU's */
+    return g_cuda.hy4_attention(device, ctx, q, S, new_rows, new_slots, nw, idx, offs, w_dev, kv_dev, sinks_dev, H, Q, R, V, K, scale);
 }
 
 int coli_cuda_vision_linear(int device, float *y, const float *x, const float *w, int S, int I, int O){

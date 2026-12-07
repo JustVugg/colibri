@@ -293,6 +293,9 @@ jobs:
           # ASan and UBSan (MiMo's tier runs in mimo-qwenimage)
           - family: kimi
             req: c/tools/requirements-kimi-k3-tiny.txt
+          # Hy4-Flash's oracle on the CPU, on the tier and on the dense chain
+          - family: hy4
+            req: c/tools/requirements-hy4-flash-tiny.txt
           - family: kimi-mimo-sanitize
             req: c/tools/requirements-mimo-tiny.txt
             extra: -r c/tools/requirements-qwenimage-tiny.txt   # qwenimage under ASan too
@@ -630,7 +633,7 @@ jobs:
         run: |
           cd c
           rc=0
-          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 mimo qwenimage laya gliner_decide"
+          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash mimo qwenimage laya gliner_decide"
           if [ "${{ matrix.v4 }}" = "1" ]; then ENGINES="$ENGINES deepseek-v4"; fi
           # -j: deepseek-v4 is a dozen units, and the macOS and Windows runners have the cores
           # (one engine a call, so a failure still names its engine)
@@ -2397,6 +2400,9 @@ jobs:
           make deepseek_v41.exe CUDA_DLL=1
           test -f deepseek_v41.exe || { echo "deepseek_v41 CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "deepseek_v41.exe built against the DLL loader"
+          make hy4_flash.exe CUDA_DLL=1
+          test -f hy4_flash.exe || { echo "hy4_flash CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
+          echo "hy4_flash.exe built against the DLL loader"
           make mimo.exe CUDA_DLL=1
           test -f mimo.exe || { echo "mimo CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "mimo.exe built against the DLL loader"
@@ -2471,6 +2477,7 @@ jobs:
             c/glm53.exe
             c/qwen38.exe
             c/deepseek_v41.exe
+            c/hy4_flash.exe
             c/mimo.exe
             c/inkling.exe
             c/olmoe.exe

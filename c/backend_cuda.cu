@@ -2671,6 +2671,8 @@ static void quant_matmul_launch(float *y, const float *x, const void *w,
         coli_launch(quant_matmul, grid, 256, 0, 0, y, x, w, sc, fmt, S, I, O, rb, gs, ng);
 }
 
+/* fmt 9's fast products (below, beside the chain's matmul) */
+static int bf16_gemm_launch(DeviceContext *ctx, ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, cudaStream_t st);
 extern "C" int coli_cuda_matmul(ColiCudaTensor **tensor,
                                  float *y, const float *x,
                                  const void *weights, const float *scales,
@@ -2692,7 +2694,8 @@ extern "C" int coli_cuda_matmul(ColiCudaTensor **tensor,
     if (!reserve(&ctx->dx, &ctx->dx_cap, xb) || !reserve(&ctx->dy, &ctx->dy_cap, yb)) return 0;
     if (!cuda_ok(cudaMemcpy(ctx->dx, x, xb, cudaMemcpyHostToDevice), "input upload")) return 0;
     if (fmt >= 100) { if (!bd_tensor_gemv(ctx, t, ctx->dy, ctx->dx, S, 0)) return 0; }
-    else quant_matmul_launch(ctx->dy, ctx->dx, t->weights, t->scales, fmt, S, I, O, rb, t->gs, t->ng);
+    else if (!(fmt == 9 && t->fmt == 9 && bf16_gemm_launch(ctx, t, ctx->dy, ctx->dx, S, 0)))
+        quant_matmul_launch(ctx->dy, ctx->dx, t->weights, t->scales, fmt, S, I, O, rb, t->gs, t->ng);
     if (!cuda_ok(cudaGetLastError(), "matmul launch") ||
         !cuda_ok(cudaMemcpy(y, ctx->dy, yb, cudaMemcpyDeviceToHost), "output download")) return 0;
     return 1;
@@ -2741,6 +2744,178 @@ __global__ static void vis_attn_k(const float *__restrict__ qkv, float *__restri
         const float inv = 1.f / l;
         for (int d = 0; d < D; d++) out[(size_t)i * H + (size_t)h * D + d] = acc[d] * inv;
     }
+}
+
+/* Hy4-Flash's attention (coli_cuda_hy4_attention): block (h, s) is head h of row s, eight warps.
+ * The absorbed query (q's nope part through the head's Q latent rows), each chosen KV row's score
+ * (latent and rope parts), the softmax with the head's sink in its denominator, the attended
+ * latent, and the head's output through its V rows. Weights are bf16 as the GGUF has them; every
+ * sum is f32 and in a fixed order (the same bits for the same rows, whatever the batch). */
+__device__ static inline float hy4_bf16(uint16_t b){ return __uint_as_float((uint32_t)b << 16); }
+
+__global__ static void hy4_kv_scatter_kernel(float *kv, const float *rows, const int *slots, int nw, int KR){
+    for (int i = blockIdx.x; i < nw; i += gridDim.x)
+        for (int k = threadIdx.x; k < KR; k += blockDim.x) kv[(size_t)slots[i] * KR + k] = rows[(size_t)i * KR + k];
+}
+
+/* 1. The absorbed query of head h of row s: qa[s][h][0, K) = q's nope part through the head's Q
+ * latent rows, qa[s][h][K, K+R) = q's rope part as it is: one vector to score a KV row with. */
+__global__ static void hy4_absorb_kernel(float *qa, const float *q, const uint16_t *w, int H, int Q, int R, int V, int K){
+    const int h = blockIdx.x, s = blockIdx.y, KR = K + R;
+    const float *qh = q + ((size_t)s * H + h) * (Q + R);
+    const uint16_t *wk = w + (size_t)h * (Q + V) * K;
+    float *out = qa + ((size_t)s * H + h) * KR;
+    for (int k = threadIdx.x; k < K; k += blockDim.x) {
+        float a = 0.f;
+        for (int d = 0; d < Q; d++) a += qh[d] * hy4_bf16(wk[(size_t)d * K + k]);
+        out[k] = a;
+    }
+    for (int d = threadIdx.x; d < R; d += blockDim.x) out[K + d] = qh[Q + d];
+}
+
+/* 2. Scores: block (tile, s) reads its 16 chosen KV rows into shared memory once and scores them
+ * for every head, a warp per (head, row), lanes along the row. */
+#define HY4_TILE 16
+__global__ static void hy4_score_kernel(float *sc, const float *qa, const int *idx, const int *offs,
+        const float *kv, int H, int K, int R, int nmax, float scale){
+    const int s = blockIdx.y, t0 = blockIdx.x * HY4_TILE, KR = K + R, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const int n = offs[s + 1] - offs[s], nt = n - t0 < HY4_TILE ? n - t0 : HY4_TILE;
+    if (nt <= 0) return;
+    const int *rows = idx + offs[s] + t0;
+    extern __shared__ float tile[];
+    for (int i = threadIdx.x; i < nt * KR; i += blockDim.x) tile[i] = kv[(size_t)rows[i / KR] * KR + i % KR];
+    __syncthreads();
+    for (int p = warp; p < H * nt; p += nw) {
+        const int h = p / nt, t = p % nt;
+        const float *a = qa + ((size_t)s * H + h) * KR, *r = tile + (size_t)t * KR;
+        float v = 0.f;
+        for (int k = lane; k < KR; k += 32) v += a[k] * r[k];
+        for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (!lane) sc[((size_t)s * H + h) * nmax + t0 + t] = v * scale;
+    }
+}
+
+/* 3. The softmax of head h of row s, its sink in the denominator: the scores become weights. */
+__global__ static void hy4_softmax_kernel(float *sc, const int *offs, const float *sinks, int H, int nmax){
+    const int h = blockIdx.x, s = blockIdx.y, n = offs[s + 1] - offs[s], lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    float *p = sc + ((size_t)s * H + h) * nmax;
+    __shared__ float red[32];
+    float m = -3.402823466e+38F;
+    for (int t = threadIdx.x; t < n; t += blockDim.x) m = fmaxf(m, p[t]);
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (!lane) red[warp] = m;
+    __syncthreads();
+    m = sinks[h];
+    for (int i = 0; i < nw; i++) m = fmaxf(m, red[i]);
+    __syncthreads();
+    float z = 0.f;
+    for (int t = threadIdx.x; t < n; t += blockDim.x) { const float e = expf(p[t] - m); p[t] = e; z += e; }
+    for (int o = 16; o; o >>= 1) z += __shfl_xor_sync(0xffffffffu, z, o);
+    if (!lane) red[warp] = z;
+    __syncthreads();
+    z = expf(sinks[h] - m);
+    for (int i = 0; i < nw; i++) z += red[i];
+    const float inv = 1.f / z;
+    for (int t = threadIdx.x; t < n; t += blockDim.x) p[t] *= inv;
+}
+
+/* 4. The attended latent, in parts of 256 chosen rows: block (64 columns, s, part) runs down its
+ * part's rows once for every head, a thread per (column, 16 heads), so each KV row is read once a
+ * 64 columns, not once a head; the parts land in part[z] and 4b adds them in order. A row's parts
+ * depend on its own rows only, so its bits are the same whatever the batch. */
+#define HY4_PART 256
+__global__ static void hy4_latent_kernel(float *part, const float *sc, const int *idx, const int *offs,
+        const float *kv, int S, int H, int K, int R, int nmax){
+    const int s = blockIdx.y, z = blockIdx.z, k = blockIdx.x * 64 + (threadIdx.x & 63), hg = threadIdx.x >> 6, ng = blockDim.x >> 6, KR = K + R;
+    const int n = offs[s + 1] - offs[s], t0 = z * HY4_PART, t1 = n < t0 + HY4_PART ? n : t0 + HY4_PART;
+    if (t0 >= n || k >= K) return;
+    const int *rows = idx + offs[s];
+    float *out = part + (size_t)z * S * H * K;
+    for (int h0 = hg * 16; h0 < H; h0 += ng * 16) {
+        const int nh = H - h0 < 16 ? H - h0 : 16;
+        float acc[16];
+        for (int j = 0; j < 16; j++) acc[j] = 0.f;
+        for (int t = t0; t < t1; t++) {
+            const float v = kv[(size_t)rows[t] * KR + k];
+            const float *p = sc + ((size_t)s * H + h0) * nmax + t;
+            for (int j = 0; j < nh; j++) acc[j] += p[(size_t)j * nmax] * v;
+        }
+        for (int j = 0; j < nh; j++) out[((size_t)s * H + h0 + j) * K + k] = acc[j];
+    }
+}
+
+/* 4b. A row's parts added in order: cl[s][h][k] = part[0] + part[1] + ... */
+__global__ static void hy4_latent_sum_kernel(float *cl, const float *part, const int *offs, int S, int H, int K){
+    const int s = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= H * K) return;
+    const int n = offs[s + 1] - offs[s], nz = (n + HY4_PART - 1) / HY4_PART;
+    const size_t at = (size_t)s * H * K + i;
+    float a = part[at];
+    for (int z = 1; z < nz; z++) a += part[(size_t)z * S * H * K + at];
+    cl[at] = a;
+}
+
+/* 5. Head h of row s's output through its V rows, a warp per output. */
+__global__ static void hy4_out_kernel(float *ctx, const float *cl, const uint16_t *w, int H, int Q, int V, int K){
+    const int h = blockIdx.x, s = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const uint16_t *wv = w + (size_t)h * (Q + V) * K + (size_t)Q * K;
+    const float *c = cl + ((size_t)s * H + h) * K;
+    for (int v = warp; v < V; v += nw) {
+        const uint16_t *row = wv + (size_t)v * K;
+        float a = 0.f;
+        for (int k = lane; k < K; k += 32) a += c[k] * hy4_bf16(row[k]);
+        for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        if (!lane) ctx[((size_t)s * H + h) * V + v] = a;
+    }
+}
+
+extern "C" int coli_cuda_hy4_attention(int device, float *ctx, const float *q, int S,
+                                       const float *new_rows, const int *new_slots, int nw,
+                                       const int *idx, const int *offs, const void *w_dev,
+                                       float *kv_dev, const float *sinks_dev, int H, int Q, int R,
+                                       int V, int K, float scale){
+    if (fault_injected()) return 0;
+    if (!ctx || !q || !offs || !w_dev || !kv_dev || !sinks_dev || S < 1 || H < 1 || Q < 1 || R < 0 ||
+        V < 1 || K < 1 || K > 1024 || nw < 0 || (nw && (!new_rows || !new_slots))) return 0;
+    int nmax = 0;
+    for (int s = 0; s < S; s++) {
+        const int n = offs[s + 1] - offs[s];
+        if (n < 1 || n > 4096 || offs[s] < 0) return 0;
+        if (n > nmax) nmax = n;
+    }
+    if (!idx) return 0;
+    DeviceContext *dc = find_ctx(device); if (!select_ctx(dc)) return 0;
+    const int KR = K + R, total = offs[S];
+    if (KR * HY4_TILE * (int)sizeof(float) > 48 * 1024) return 0;
+    const size_t qb = (size_t)S * H * (Q + R) * sizeof(float), cb = (size_t)S * H * V * sizeof(float);
+    const size_t ib = ((size_t)total + S + 1 + nw) * sizeof(int), rb = (size_t)nw * KR * sizeof(float);
+    /* the scratch on the card: q (aq), its absorbed form and the scores and latents (ar, after the
+     * new KV rows), the rows and offsets (al), the output (ac) */
+    const int nz = (nmax + HY4_PART - 1) / HY4_PART;
+    const size_t nb = (size_t)nw * KR, ab = (size_t)S * H * KR, sb = (size_t)S * H * nmax, lb = (size_t)S * H * K;
+    if (!reserve(&dc->aq, &dc->aq_cap, qb) || !reserve(&dc->al, &dc->al_cap, ib) || !reserve(&dc->ac, &dc->ac_cap, cb) ||
+        !reserve(&dc->ar, &dc->ar_cap, (nb + ab + sb + lb + (size_t)nz * lb) * sizeof(float))) return 0;
+    float *d_rows = dc->ar, *d_qa = d_rows + nb, *d_sc = d_qa + ab, *d_cl = d_sc + sb, *d_part = d_cl + lb;
+    int *d_idx = (int *)dc->al, *d_offs = d_idx + total, *d_slots = d_offs + S + 1;
+    (void)rb;
+    if (nw && (!cuda_ok(cudaMemcpyAsync(d_rows, new_rows, nb * sizeof(float), cudaMemcpyHostToDevice, dc->stream), "hy4 attention kv rows") ||
+               !cuda_ok(cudaMemcpyAsync(d_slots, new_slots, (size_t)nw * sizeof(int), cudaMemcpyHostToDevice, dc->stream), "hy4 attention kv slots"))) return 0;
+    if (!cuda_ok(cudaMemcpyAsync(dc->aq, q, qb, cudaMemcpyHostToDevice, dc->stream), "hy4 attention q") ||
+        !cuda_ok(cudaMemcpyAsync(d_idx, idx, (size_t)total * sizeof(int), cudaMemcpyHostToDevice, dc->stream), "hy4 attention rows") ||
+        !cuda_ok(cudaMemcpyAsync(d_offs, offs, (size_t)(S + 1) * sizeof(int), cudaMemcpyHostToDevice, dc->stream), "hy4 attention offsets")) return 0;
+    if (nw) hy4_kv_scatter_kernel<<<nw < 64 ? nw : 64, 256, 0, dc->stream>>>(kv_dev, d_rows, d_slots, nw, KR);
+    const uint16_t *w = (const uint16_t *)w_dev;
+    hy4_absorb_kernel<<<dim3(H, S), 256, 0, dc->stream>>>(d_qa, dc->aq, w, H, Q, R, V, K);
+    hy4_score_kernel<<<dim3((nmax + HY4_TILE - 1) / HY4_TILE, S), 256, (size_t)HY4_TILE * KR * sizeof(float), dc->stream>>>(
+        d_sc, d_qa, d_idx, d_offs, kv_dev, H, K, R, nmax, scale);
+    hy4_softmax_kernel<<<dim3(H, S), 256, 0, dc->stream>>>(d_sc, d_offs, sinks_dev, H, nmax);
+    hy4_latent_kernel<<<dim3((K + 63) / 64, S, nz), 256, 0, dc->stream>>>(d_part, d_sc, d_idx, d_offs, kv_dev, S, H, K, R, nmax);
+    hy4_latent_sum_kernel<<<dim3((H * K + 255) / 256, S), 256, 0, dc->stream>>>(d_cl, d_part, d_offs, S, H, K);
+    hy4_out_kernel<<<dim3(H, S), 256, 0, dc->stream>>>(dc->ac, d_cl, w, H, Q, V, K);
+    if (!cuda_ok(cudaGetLastError(), "hy4 attention launch") ||
+        !cuda_ok(cudaMemcpyAsync(ctx, dc->ac, cb, cudaMemcpyDeviceToHost, dc->stream), "hy4 attention ctx") ||
+        !cuda_ok(cudaStreamSynchronize(dc->stream), "hy4 attention sync")) return 0;
+    return 1;
 }
 
 extern "C" int coli_cuda_vision_attention(int device, float *out, const float *qkv, int n, int heads, int D, float scale) {
@@ -3941,6 +4116,12 @@ __device__ __forceinline__ void tcg_stage_w(float (*Ws)[TCG_LD], const uint8_t *
             const int8_t *b = reinterpret_cast<const int8_t *>(&q);
             #pragma unroll
             for (int j = 0; j < 16; j++) v[j] = (float)b[j];   /* exact in TF32: the row's scale after the sum */
+        } else if (WF == 9) {   /* bf16: exact in TF32 (its 7 mantissa bits within TF32's 10), no scale */
+            const uint4 *p = reinterpret_cast<const uint4 *>(W + ((size_t)n * K + k0 + kh) * 2);
+            const uint4 q0 = p[0], q1 = p[1];
+            const unsigned u[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+            #pragma unroll
+            for (int j = 0; j < 8; j++) { v[2 * j] = __uint_as_float(u[j] << 16); v[2 * j + 1] = __uint_as_float(u[j] & 0xffff0000u); }
         } else {
             uint2 q = *reinterpret_cast<const uint2 *>(W + ((size_t)n * K + k0 + kh) / 2);
             float sv = WF == 4 ? sc[(size_t)n * ng + (k0 + kh) / gs] : 1.f;   /* fmt 2: exact codes, the row's scale after the sum */
@@ -4037,10 +4218,10 @@ __device__ __forceinline__ void tcg_tile(float *__restrict__ Y, int yld, const i
         int r = e / TCG_BN, c = e - r * TCG_BN, n = n0 + c;
         if (r >= M || n >= N) continue;
         float g = Cs[r * CL + c];
-        if (WF != 4) g *= sc[0][n];   /* int8 and int4 rows: the codes went in exact, the row's scale here */
+        if (WF != 4 && WF != 9) g *= sc[0][n];   /* int8 and int4 rows: the codes went in exact, the row's scale here */
         if (NW == 2) {
             float u = Cs[TCG_BM * CL + r * CL + c];
-            if (WF != 4) u *= sc[NW - 1][n];
+            if (WF != 4 && WF != 9) u *= sc[NW - 1][n];
             g = (g / (1.f + expf(-g))) * u;
         }
         Y[(size_t)yr[r] * yld + n] = g;
@@ -6041,6 +6222,98 @@ static void *gemv_sk_part(DeviceContext *ctx, cudaStream_t st, size_t bytes) {
 }
 #endif
 
+/* bf16 rows (fmt 9) for up to GEMV_I8_MAX_S activation rows: the block's activation rows staged in shared memory
+ * (up to GEMV_BF_XS floats; longer rows read through the cache), each warp RPW output rows, a lane 8 weights (16
+ * bytes) of each a step, the steps two at a time so four loads are in flight a lane; each row's sum in the lanes'
+ * order and then the warp's, so its bits do not depend on S. quant_matmul read bf16 two bytes a thread, a block a
+ * row and the matrix once per activation row: 104 GB/s on an RTX PRO 4000 (Hy4-Flash's bf16 trunk). Needs
+ * I % 8 == 0 and x 16-byte aligned. */
+#define GEMV_BF_RPW 2
+#define GEMV_BF_ROWS (8 * GEMV_BF_RPW)
+#define GEMV_BF_XS 8192
+template <int NR, int XS>
+__global__ static void __launch_bounds__(256) gemv_bf16_k(float *__restrict__ y, const float *__restrict__ x,
+        const uint16_t *__restrict__ w, int I, int O, int S) {
+    COLI_PDL_WAIT();
+    extern __shared__ float4 xs4[];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, s0 = blockIdx.y * NR;
+    const int nr = S - s0 < NR ? S - s0 : NR, I4 = I / 4;
+    if (XS) {
+        const float4 *x4 = reinterpret_cast<const float4 *>(x + (size_t)s0 * I);
+        for (int k = threadIdx.x; k < nr * I4; k += 256) xs4[k] = x4[k];
+        __syncthreads();
+    }
+    const float *xb = XS ? reinterpret_cast<const float *>(xs4) : x + (size_t)s0 * I;
+    const int o0 = blockIdx.x * GEMV_BF_ROWS + warp * GEMV_BF_RPW;
+    float acc[GEMV_BF_RPW][NR];
+    #pragma unroll
+    for (int j = 0; j < GEMV_BF_RPW; j++)
+        #pragma unroll
+        for (int r = 0; r < NR; r++) acc[j][r] = 0.f;
+    for (int i0 = lane * 8; i0 < I; i0 += 512) {
+        const int i1 = i0 + 256;
+        uint4 v[GEMV_BF_RPW][2];
+        #pragma unroll
+        for (int j = 0; j < GEMV_BF_RPW; j++) {
+            const int o = o0 + j < O ? o0 + j : O - 1;
+            const uint16_t *row = w + (size_t)o * I;
+            v[j][0] = __ldg(reinterpret_cast<const uint4 *>(row + i0));
+            v[j][1] = i1 < I ? __ldg(reinterpret_cast<const uint4 *>(row + i1)) : make_uint4(0u, 0u, 0u, 0u);
+        }
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const int ii = h ? i1 : i0;
+            if (ii >= I) break;
+            #pragma unroll
+            for (int r = 0; r < NR; r++) if (r < nr) {
+                const float4 *x4 = reinterpret_cast<const float4 *>(xb + (size_t)r * I + ii);
+                const float4 a = x4[0], b = x4[1];
+                #pragma unroll
+                for (int j = 0; j < GEMV_BF_RPW; j++) {
+                    const uint4 q = v[j][h];
+                    acc[j][r] += a.x * __uint_as_float(q.x << 16) + a.y * __uint_as_float(q.x & 0xffff0000u) +
+                                 a.z * __uint_as_float(q.y << 16) + a.w * __uint_as_float(q.y & 0xffff0000u) +
+                                 b.x * __uint_as_float(q.z << 16) + b.y * __uint_as_float(q.z & 0xffff0000u) +
+                                 b.z * __uint_as_float(q.w << 16) + b.w * __uint_as_float(q.w & 0xffff0000u);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < GEMV_BF_RPW; j++)
+        #pragma unroll
+        for (int r = 0; r < NR; r++) if (r < nr) {
+            float a = acc[j][r];
+            for (int off = 16; off > 0; off >>= 1) a += f8_shfl_down(a, off);
+            if (lane == 0 && o0 + j < O) y[(size_t)(s0 + r) * O + o0 + j] = a;
+        }
+}
+/* fmt 9's products: the warp GEMV for a decode step's rows, TF32's tensor cores for a prompt chunk's (sm_80 on),
+ * quant_matmul otherwise; 0 when the shapes do not take the first two (the caller's quant_matmul then) */
+static int bf16_gemm_launch(DeviceContext *ctx, ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, cudaStream_t st) {
+    const char *e = getenv("COLI_CUDA_BF16_GEMV");
+    if ((e && *e == '0') || t->I % 8 || ((uintptr_t)x_dev & 15) || ((uintptr_t)t->weights & 15)) return 0;
+    if (S <= GEMV_I8_MAX_S) {
+        const int nr = S == 1 ? 1 : GEMV_I8_NR;
+        const dim3 g((unsigned)((t->O + GEMV_BF_ROWS - 1) / GEMV_BF_ROWS), (unsigned)((S + nr - 1) / nr));
+        const size_t xs = (size_t)nr * t->I * sizeof(float);
+        const uint16_t *w = (const uint16_t *)t->weights;
+        if (xs <= GEMV_BF_XS * sizeof(float)) {
+            if (nr == 1) coli_launch(gemv_bf16_k<1, 1>, g, 256, xs, st, y_dev, x_dev, w, t->I, t->O, S);
+            else coli_launch(gemv_bf16_k<GEMV_I8_NR, 1>, g, 256, xs, st, y_dev, x_dev, w, t->I, t->O, S);
+        } else {
+            if (nr == 1) coli_launch(gemv_bf16_k<1, 0>, g, 256, 0, st, y_dev, x_dev, w, t->I, t->O, S);
+            else coli_launch(gemv_bf16_k<GEMV_I8_NR, 0>, g, 256, 0, st, y_dev, x_dev, w, t->I, t->O, S);
+        }
+        return cuda_ok(cudaGetLastError(), "bf16 gemv launch");
+    }
+    if (t->I % TCG_BK == 0 && tcg_ok(ctx)) {
+        const dim3 g((unsigned)((t->O + TCG_BN - 1) / TCG_BN), (unsigned)((S + TCG_BM - 1) / TCG_BM));
+        coli_launch(tcg_dense_k<9>, g, 128, 0, st, y_dev, x_dev, (const uint8_t *)t->weights, (const float *)nullptr, 0, S, t->I, t->O);
+        return cuda_ok(cudaGetLastError(), "bf16 tensor-core gemm launch");
+    }
+    return 0;
+}
 static int tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, void *stream) {
     if (!t || !y_dev || !x_dev || S < 1) return 0;
     if (t->fmt == 4 && t->gs <= 0) return 0;
@@ -6049,6 +6322,7 @@ static int tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev
     cudaStream_t st = (cudaStream_t)stream;
     if (!g_bd_x_same) bd_xq_forget(st);   /* x may have changed since the stream's quantization */
     if (t->fmt >= 100) return bd_tensor_gemv(ctx, t, y_dev, x_dev, S, st);   /* a GGUF's blocks: cuda_bd.cuh */
+    if (t->fmt == 9 && bf16_gemm_launch(ctx, t, y_dev, x_dev, S, st)) return 1;
     if (t->fmt == 1 && S <= GEMV_I8_MAX_S && t->I % 16 == 0 && t->I <= 12288 && ((uintptr_t)x_dev & 15) == 0) {   /* x in float4 loads */
         unsigned bx = (unsigned)((t->O + GEMV_I8_ROWS - 1) / GEMV_I8_ROWS);
         const int8_t *w = (const int8_t *)t->weights;

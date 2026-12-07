@@ -128,6 +128,13 @@ static const ColiSegmentConformanceFixture g_fixtures[] = {
         6, 8, 4, 64, UINT32_C(0x44533431),
     },
     {
+        "hy4_flash", "Hy4-Flash", "fixture/hy4-flash-mla-cla-v1",
+        "MLA + CLA shared KV + MoE routing",
+        "tools/make_hy4_flash_tiny.py",
+        COLI_SEGMENT_FIXTURE_KV,
+        3, 8, 6, 64, UINT32_C(0x48593446),
+    },
+    {
         "mimo", "MiMo-V2.6", "fixture/mimo-kv-ring-sink-v1",
         "full-attention KV + sliding-window KV ring with sink logits + vision",
         "tools/make_mimo_tiny.py",
@@ -387,7 +394,8 @@ DECLARE_OPEN_WRAPPER(qwen36, 5)
 DECLARE_OPEN_WRAPPER(qwen38, 6)
 DECLARE_OPEN_WRAPPER(deepseek_v4, 7)
 DECLARE_OPEN_WRAPPER(deepseek_v41, 8)
-DECLARE_OPEN_WRAPPER(mimo, 9)
+DECLARE_OPEN_WRAPPER(hy4_flash, 9)
+DECLARE_OPEN_WRAPPER(mimo, 10)
 
 #define FIXTURE_ADAPTER(name)                                                  \
     {                                                                          \
@@ -414,6 +422,7 @@ static const ColiSegmentAdapter g_adapters[] = {
     FIXTURE_ADAPTER(qwen38),
     FIXTURE_ADAPTER(deepseek_v4),
     FIXTURE_ADAPTER(deepseek_v41),
+    FIXTURE_ADAPTER(hy4_flash),
     FIXTURE_ADAPTER(mimo),
 };
 
