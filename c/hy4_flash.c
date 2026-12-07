@@ -25,6 +25,9 @@
  *      NVFP4/MXFP4, Prune25, MTP_Q8_0) via st_gguf.h + ggml_quants.h
  */
 #define _GNU_SOURCE
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,6 +87,7 @@ static double now_s(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
+
 
 static double rss_gb(void) {
     struct rusage ru;
@@ -443,6 +447,36 @@ static void mat_get_row(float *out, const Mat *w, int r) {
     }
 }
 
+/* Row r of a BF16 GGUF matrix as stored, or NULL when w is not one: the absorbed attention
+ * reads wk_b and wv_b in place instead of converting every row of every head each token. */
+static const uint16_t *mat_bf16_row(const Mat *w, int r) {
+    if (w->kind != MAT_GGML || coli_ggml_view_type(&w->gg) != GQ_BF16) return NULL;
+    return (const uint16_t *)w->gg.data + (size_t)r * (size_t)w->cols;
+}
+
+/* sum w[i] * x[i] over n BF16 weights: the bits shifted into an f32, eight at a time. */
+static inline float dot_bf16(const uint16_t *w, const float *x, int n) {
+    int i = 0;
+    float a = 0.0f;
+#ifdef __AVX2__
+    __m256 acc = _mm256_setzero_ps();
+    for (; i + 8 <= n; i += 8) {
+        __m256i b = _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(w + i))), 16);
+        acc = _mm256_fmadd_ps(_mm256_castsi256_ps(b), _mm256_loadu_ps(x + i), acc);
+    }
+    __m128 h = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+    h = _mm_add_ss(h, _mm_shuffle_ps(h, h, 1));
+    a = _mm_cvtss_f32(h);
+#endif
+    for (; i < n; i++) {
+        uint32_t u = (uint32_t)w[i] << 16;
+        float f; memcpy(&f, &u, sizeof f);
+        a += f * x[i];
+    }
+    return a;
+}
+
 /* ----------------------------------------------------- LRU expert cache ---- */
 
 typedef struct {
@@ -456,13 +490,23 @@ typedef struct {
     int cap;
     uint64_t clock;
     uint64_t hits, misses, bytes_read;
+    int *where;          /* the slot of (layer, expert) at layer * n_routed + expert, -1 when none */
+    int n_layers, n_routed;
 } ExpCache;
 
-static void ecache_init(ExpCache *ec, int cap) {
+static void ecache_init(ExpCache *ec, int cap, int n_layers, int n_routed) {
     ec->cap = cap < 1 ? 1 : cap;
     ec->slots = (ExpSlot *)xcalloc((size_t)ec->cap, sizeof(ExpSlot), "ExpCache");
     for (int i = 0; i < ec->cap; i++) { ec->slots[i].layer = -1; ec->slots[i].expert = -1; }
     ec->clock = 0; ec->hits = 0; ec->misses = 0; ec->bytes_read = 0;
+    ec->n_layers = n_layers > 0 ? n_layers : 1; ec->n_routed = n_routed > 0 ? n_routed : 1;
+    ec->where = (int *)xmalloc((size_t)ec->n_layers * (size_t)ec->n_routed * sizeof(int), "ExpCache index");
+    for (size_t i = 0; i < (size_t)ec->n_layers * (size_t)ec->n_routed; i++) ec->where[i] = -1;
+}
+
+static int *ecache_key(ExpCache *ec, int layer, int expert) {
+    if (layer < 0 || layer >= ec->n_layers || expert < 0 || expert >= ec->n_routed) return NULL;
+    return &ec->where[(size_t)layer * (size_t)ec->n_routed + (size_t)expert];
 }
 
 static void ecache_free(ExpCache *ec) {
@@ -473,44 +517,93 @@ static void ecache_free(ExpCache *ec) {
         mat_free(&ec->slots[i].down);
     }
     free(ec->slots);
+    free(ec->where);
     memset(ec, 0, sizeof(*ec));
 }
 
-static ExpSlot *ecache_get(ExpCache *ec, shards *S, int layer, int expert) {
-    ec->clock++;
-    int victim = 0;
-    uint64_t best_tick = UINT64_MAX;
-    for (int i = 0; i < ec->cap; i++) {
-        if (ec->slots[i].layer == layer && ec->slots[i].expert == expert) {
-            ec->slots[i].tick = ec->clock;
-            ec->hits++;
-            return &ec->slots[i];
-        }
-        if (ec->slots[i].layer < 0) { victim = i; best_tick = 0; break; }
-        if (ec->slots[i].tick < best_tick) { best_tick = ec->slots[i].tick; victim = i; }
-    }
-    ec->misses++;
-    ExpSlot *sl = &ec->slots[victim];
-    mat_free(&sl->gate); mat_free(&sl->up); mat_free(&sl->down);
+/* A slot's three matrices from the file: the slot is the caller's alone (a parallel fill). */
+static void ecache_fill(ExpSlot *sl, shards *S, int layer, int expert) {
     char nm[256];
+    mat_free(&sl->gate); mat_free(&sl->up); mat_free(&sl->down);
     snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.gate_proj.weight", layer, expert);
     mat_load(S, nm, &sl->gate, 1);
     snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.up_proj.weight", layer, expert);
     mat_load(S, nm, &sl->up, 1);
     snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.%d.down_proj.weight", layer, expert);
     mat_load(S, nm, &sl->down, 1);
-    sl->layer = layer;
-    sl->expert = expert;
-    sl->tick = ec->clock;
+}
+
+/* The least recently used slot no lookup of this step has touched (tick < clock), -1 when
+ * every slot was. */
+static int ecache_victim(const ExpCache *ec) {
+    int victim = -1;
+    uint64_t best = UINT64_MAX;
+    for (int i = 0; i < ec->cap; i++) {
+        if (ec->slots[i].layer < 0) return i;
+        if (ec->slots[i].tick < ec->clock && ec->slots[i].tick < best) { best = ec->slots[i].tick; victim = i; }
+    }
+    return victim;
+}
+
+/* Bookkeeping for one slot taking (layer, expert): the index moves, the read is the caller's. */
+static ExpSlot *ecache_claim(ExpCache *ec, int slot, int layer, int expert) {
+    ExpSlot *sl = &ec->slots[slot];
+    int *old = ecache_key(ec, sl->layer, sl->expert);
+    if (old && *old == slot) *old = -1;
+    int *key = ecache_key(ec, layer, expert);
+    if (key) *key = slot;
+    sl->layer = layer; sl->expert = expert; sl->tick = ec->clock;
+    ec->misses++;
+    return sl;
+}
+
+static ExpSlot *ecache_get(ExpCache *ec, shards *S, int layer, int expert) {
+    ec->clock++;
+    int *key = ecache_key(ec, layer, expert);
+    if (key && *key >= 0) {
+        ExpSlot *sl = &ec->slots[*key];
+        sl->tick = ec->clock;
+        ec->hits++;
+        return sl;
+    }
+    int victim = ecache_victim(ec);
+    if (victim < 0) victim = 0;
+    ExpSlot *sl = ecache_claim(ec, victim, layer, expert);
+    ecache_fill(sl, S, layer, expert);
     ec->bytes_read += sl->gate.nbytes + sl->up.nbytes + sl->down.nbytes;
     return sl;
 }
 
 /* The RAM slot holding (layer, expert), or NULL; loads nothing. */
 static ExpSlot *ecache_find(ExpCache *ec, int layer, int expert) {
-    for (int i = 0; i < ec->cap; i++)
-        if (ec->slots[i].layer == layer && ec->slots[i].expert == expert) return &ec->slots[i];
-    return NULL;
+    int *key = ecache_key(ec, layer, expert);
+    return key && *key >= 0 ? &ec->slots[*key] : NULL;
+}
+
+/* The experts a layer step computes on the CPU, read before it computes: the bookkeeping
+ * one at a time (hits marked as this step's, a victim for each miss that no expert of this
+ * step holds), then the misses' reads in parallel, each into its own slot. A miss read
+ * alone waited for the drive once per expert; together they overlap. */
+static void ecache_prefetch(ExpCache *ec, shards *S, int layer, const int *experts, int n) {
+    ec->clock++;
+    int miss_slot[64], miss_exp[64], nm = 0;
+    for (int i = 0; i < n; i++) {
+        int *key = ecache_key(ec, layer, experts[i]);
+        if (key && *key >= 0) { ec->slots[*key].tick = ec->clock; continue; }
+        int dup = 0;
+        for (int j = 0; j < nm; j++) dup |= miss_exp[j] == experts[i];
+        if (dup || nm == 64) continue;
+        int victim = ecache_victim(ec);
+        if (victim < 0) break;                      /* every slot is this step's: ecache_get reads it */
+        ecache_claim(ec, victim, layer, experts[i]);
+        miss_slot[nm] = victim; miss_exp[nm] = experts[i]; nm++;
+    }
+    #pragma omp parallel for schedule(dynamic, 1) if (nm > 1)
+    for (int j = 0; j < nm; j++) ecache_fill(&ec->slots[miss_slot[j]], S, layer, miss_exp[j]);
+    for (int j = 0; j < nm; j++) {
+        const ExpSlot *sl = &ec->slots[miss_slot[j]];
+        ec->bytes_read += sl->gate.nbytes + sl->up.nbytes + sl->down.nbytes;
+    }
 }
 
 #ifdef COLI_CUDA
@@ -766,6 +859,12 @@ typedef struct {
     float *idx_vg;
     float *idx_pooled;
     int idx_n_pooled;
+#ifdef COLI_CUDA
+    /* the decode attention on the card (coli_cuda_hy4_attention): wk_b and wv_b as one bf16
+     * [n_head][qk_nope + v_dim][kv_lora], a copy of kv_cache's rows, the sinks */
+    void *cu_attn_w;
+    float *cu_attn_kv, *cu_attn_sinks;
+#endif
 } Layer;
 
 typedef struct {
@@ -784,6 +883,15 @@ typedef struct {
     size_t cu_trunk_count;
     size_t cu_trunk_bytes;
     int cu_tier;        /* the routed experts on the CUDA tier (cu_tier.h) */
+    int cu_attn;        /* the decode attention on the card; 0 for good once a row has missed it */
+    int *cu_idx;        /* the KV rows a row attends, as cache slots */
+#endif
+    /* a chunk's rows: their KV slot, the rows each attends (a range from att_t0, or the indexer's
+     * list in att_pos), att_cap list entries a row */
+    int *att_slot, *att_t0, *att_n, *att_pos, att_cap;
+    const int **att_list;
+#ifdef COLI_CUDA
+    int *cu_offs;
 #endif
     int *tok_history;
     int pos;
@@ -815,7 +923,7 @@ typedef struct {
     float *router_logits;
     float *latent_in, *latent_acc;
     float *eng_r, *eng_kv_out;
-    float *idx_q_buf, *idx_k_buf, *idx_w_buf, *idx_scores;
+    float *idx_q_buf, *idx_k_buf, *idx_w_buf, *idx_scores, *idx_tmp;
     int *sel_toks;
 } Model;
 
@@ -843,6 +951,93 @@ static void hy4_usage_init(const Model *m, const char *snap) {
     if (history > 0) fprintf(stderr, "[USAGE] expert history: %lld selections (%s)\n", (long long)history, g_hy4_usage);
     atexit(hy4_usage_save);
 }
+
+/* The rows of a prompt chunk: COLI_PREFILL_CHUNK, else 64, at most the context. */
+static int hy4_chunk_rows(const Cfg *c) {
+    const char *pc = getenv("COLI_PREFILL_CHUNK");
+    return pc && atoi(pc) > 0 ? (atoi(pc) < c->ctx ? atoi(pc) : c->ctx) : (c->ctx < 64 ? c->ctx : 64);
+}
+
+#ifdef COLI_CUDA
+#define HY4_CU_ATTN_MAX 4096   /* rows a row may attend on the card (coli_cuda_hy4_attention) */
+
+/* The card's bytes for one layer's decode attention: its bf16 matrices, its KV rows, its sinks. */
+static size_t hy4_cu_attn_bytes(const Cfg *c, const Layer *ly) {
+    return coli_cuda_alloc_footprint((size_t)ly->n_head * (size_t)(c->qk_nope + c->v_dim) * (size_t)c->kv_lora * 2)
+         + coli_cuda_alloc_footprint((size_t)ly->kv_cap * (size_t)(c->kv_lora + c->qk_rope) * sizeof(float))
+         + coli_cuda_alloc_footprint((size_t)ly->n_head * sizeof(float));
+}
+
+static void hy4_cu_attn_free(Model *m) {
+    for (int l = 0; l < m->c.n_layers; l++) {
+        Layer *ly = &m->layers[l];
+        if (ly->cu_attn_w) coli_cuda_pipe_free(m->cu_dev, ly->cu_attn_w);
+        if (ly->cu_attn_kv) coli_cuda_pipe_free(m->cu_dev, ly->cu_attn_kv);
+        if (ly->cu_attn_sinks) coli_cuda_pipe_free(m->cu_dev, ly->cu_attn_sinks);
+        ly->cu_attn_w = NULL; ly->cu_attn_kv = NULL; ly->cu_attn_sinks = NULL;
+    }
+    free(m->cu_idx); m->cu_idx = NULL;
+    free(m->cu_offs); m->cu_offs = NULL;
+    m->cu_attn = 0;
+}
+
+static uint16_t hy4_f32_bf16(float f) {   /* round to nearest even; a bf16 source comes back exact */
+    uint32_t u; memcpy(&u, &f, sizeof u);
+    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t)(u >> 16);
+    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+/* Each layer's decode attention put on the card before the first row: wk_b ([n_head][kv_lora]
+ * rows of qk_nope) turned to [n_head][qk_nope] rows of kv_lora, wv_b's [n_head][v_dim] rows of
+ * kv_lora after them, both in bf16 (the GGUF's own bits when it holds them so); the KV rows
+ * start empty and fill as rows are read, every row through the card. 1 when every layer has its
+ * buffers; otherwise nothing is left on the card and the attention stays on the CPU. */
+static int hy4_cu_attn_init(Model *m) {
+    const Cfg *c = &m->c;
+    const int K = c->kv_lora, Q = c->qk_nope, V = c->v_dim, R = c->qk_rope;
+    if (K < 1 || K > 1024 || Q < 1 || V < 1 || R < 0) return 0;
+    float *row = (float *)xmalloc((size_t)(K > Q ? K : Q) * sizeof(float), "attention row");
+    uint16_t *w = NULL;
+    size_t w_cap = 0;
+    int ok = 1;
+    for (int l = 0; ok && l < c->n_layers; l++) {
+        Layer *ly = &m->layers[l];
+        const int H = ly->n_head;
+        ok = ly->wk_b.rows == H * K && ly->wk_b.cols == Q && ly->wv_b.rows == H * V && ly->wv_b.cols == K &&
+             ly->attn_sinks && ly->kv_cache && ly->kv_cap > 0;
+        if (!ok) break;
+        const size_t wn = (size_t)H * (size_t)(Q + V) * (size_t)K;
+        if (wn > w_cap) { free(w); w = (uint16_t *)xmalloc(wn * sizeof(uint16_t), "attention bf16"); w_cap = wn; }
+        for (int h = 0; h < H; h++) {
+            uint16_t *wh = w + (size_t)h * (size_t)(Q + V) * (size_t)K;
+            for (int k = 0; k < K; k++) {
+                mat_get_row(row, &ly->wk_b, h * K + k);
+                for (int d = 0; d < Q; d++) wh[(size_t)d * K + k] = hy4_f32_bf16(row[d]);
+            }
+            for (int v = 0; v < V; v++) {
+                mat_get_row(row, &ly->wv_b, h * V + v);
+                for (int k = 0; k < K; k++) wh[(size_t)(Q + v) * K + k] = hy4_f32_bf16(row[k]);
+            }
+        }
+        const size_t kvb = (size_t)ly->kv_cap * (size_t)(K + R) * sizeof(float);
+        ly->cu_attn_w = coli_cuda_pipe_alloc(m->cu_dev, wn * sizeof(uint16_t));
+        ly->cu_attn_kv = (float *)coli_cuda_pipe_alloc(m->cu_dev, kvb);
+        ly->cu_attn_sinks = (float *)coli_cuda_pipe_alloc(m->cu_dev, (size_t)H * sizeof(float));
+        ok = ly->cu_attn_w && ly->cu_attn_kv && ly->cu_attn_sinks &&
+             coli_cuda_pipe_upload(m->cu_dev, ly->cu_attn_w, w, wn * sizeof(uint16_t)) &&
+             coli_cuda_pipe_upload(m->cu_dev, ly->cu_attn_sinks, ly->attn_sinks, (size_t)H * sizeof(float));
+    }
+    free(w); free(row);
+    if (ok) {
+        m->cu_idx = (int *)xmalloc((size_t)m->rows_cap * HY4_CU_ATTN_MAX * sizeof(int), "attention rows");
+        m->cu_offs = (int *)xmalloc((size_t)(m->rows_cap + 1) * sizeof(int), "attention offsets");
+        m->cu_attn = 1;
+    } else {
+        hy4_cu_attn_free(m);
+    }
+    return ok;
+}
+#endif
 
 static void model_load(Model *m, const char *snap, int ctx_override, double ram_gb) {
     memset(m, 0, sizeof(*m));
@@ -965,7 +1160,10 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
         }
 
         /* Latent KV cache: ring buffer of sliding_window for SWA, full ctx for sparse */
-        ly->kv_cap = ly->is_swa ? (c->sliding_window < c->ctx ? c->sliding_window : c->ctx) : c->ctx;
+        /* a window layer's ring holds its window and one prompt chunk more: a chunk writes all its
+         * KV rows before its attention reads them, and its last row must not overwrite a row its
+         * first row still attends */
+        ly->kv_cap = ly->is_swa ? (c->sliding_window + hy4_chunk_rows(c) < c->ctx ? c->sliding_window + hy4_chunk_rows(c) : c->ctx) : c->ctx;
         if (ly->kv_cap < 1) ly->kv_cap = 1;
         ly->kv_cache = (float *)xcalloc((size_t)ly->kv_cap * (size_t)(c->kv_lora + c->qk_rope), sizeof(float), "kv_cache");
     }
@@ -976,12 +1174,32 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
     if (max_total_exps < 1) max_total_exps = 1;
     int latent_w = c->routed_latent > 0 ? c->routed_latent : c->dim;
     size_t est_exp_bytes = (size_t)3 * (size_t)latent_w * (size_t)c->moe_inter;
+    {   /* an expert as the file holds it (a GGUF's 2-bit expert is a third of a byte a weight) */
+        char nm[256]; size_t fb = 0; int ok = 1;
+        const char *proj[3] = {"gate_proj", "up_proj", "down_proj"};
+        for (int k = 0; k < 3 && ok; k++) {
+            snprintf(nm, sizeof(nm), "model.layers.%d.mlp.experts.0.%s.weight", c->first_k_dense, proj[k]);
+            st_tensor *t = st_find(&m->S, nm);
+            ok = t != NULL;
+            if (ok) fb += (size_t)t->nbytes;
+        }
+        if (ok && fb > 0) est_exp_bytes = fb;
+    }
     if (est_exp_bytes < 4096) est_exp_bytes = 4096;
-    double budget_bytes = (ram_gb > 0.0 ? ram_gb : 8.0) * 1e9;
+    /* RAM_GB, or by default most of the RAM still available once the trunk is read: the
+     * experts the card does not hold are read from the drive for every miss. */
+    double budget_bytes = ram_gb > 0.0 ? ram_gb * 1e9 : 0.0;
+    if (budget_bytes <= 0.0) {
+        double avail = compat_mem_available_gb() * 1e9;
+        budget_bytes = avail > 0.0 ? avail * 0.85 - 3e9 : 8e9;
+        if (budget_bytes < 2e9) budget_bytes = 2e9;
+    }
     int slots = (int)(budget_bytes / (double)est_exp_bytes);
     if (slots < min_slots) slots = min_slots;
     if (slots > max_total_exps) slots = max_total_exps;
-    ecache_init(&m->ecache, slots);
+    ecache_init(&m->ecache, slots, c->n_layers, c->n_routed);
+    fprintf(stderr, "[hy4] RAM expert cache: %d experts of %.1f MiB (%.1f GB%s)\n", slots,
+            est_exp_bytes / 1048576.0, slots * (double)est_exp_bytes / 1e9, ram_gb > 0.0 ? ", RAM_GB" : ", from the RAM available");
 
     /* Allocate scratch buffers */
     int max_ff = c->inter > c->moe_inter * (c->n_shared > 0 ? c->n_shared : 1)
@@ -989,8 +1207,7 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
     if (max_ff < c->dim) max_ff = c->dim;
     m->tok_history   = (int *)xcalloc((size_t)c->ctx, sizeof(int), "tok_history");
     /* COLI_PREFILL_CHUNK: prompt tokens read together, layer by layer (1 = a token at a time) */
-    const char *pc = getenv("COLI_PREFILL_CHUNK");
-    const int P = m->rows_cap = pc && atoi(pc) > 0 ? (atoi(pc) < c->ctx ? atoi(pc) : c->ctx) : (c->ctx < 64 ? c->ctx : 64);
+    const int P = m->rows_cap = hy4_chunk_rows(c);
     const int k_cap = c->n_activated > 64 ? 64 : (c->n_activated > 0 ? c->n_activated : 1);
     m->hc_rows       = (float *)xmalloc((size_t)P * (size_t)c->hc_mult * (size_t)c->dim * sizeof(float), "hc_rows");
     m->x_hc          = m->hc_rows;
@@ -1015,6 +1232,12 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
     m->q_abs         = (float *)xmalloc((size_t)max_heads * (size_t)c->kv_lora * sizeof(float), "q_abs");
     m->kv_a          = (float *)xmalloc((size_t)P * (size_t)(c->kv_lora + c->qk_rope) * sizeof(float), "kv_a");
     m->attn_out      = (float *)xmalloc((size_t)P * (size_t)max_heads * (size_t)c->v_dim * sizeof(float), "attn_out");
+    m->att_cap       = c->idx_topk + c->idx_kpool > 0 ? c->idx_topk + c->idx_kpool : 1;
+    m->att_slot      = (int *)xmalloc((size_t)P * sizeof(int), "att_slot");
+    m->att_t0        = (int *)xmalloc((size_t)P * sizeof(int), "att_t0");
+    m->att_n         = (int *)xmalloc((size_t)P * sizeof(int), "att_n");
+    m->att_list      = (const int **)xmalloc((size_t)P * sizeof(int *), "att_list");
+    m->att_pos       = (int *)xmalloc((size_t)P * (size_t)m->att_cap * sizeof(int), "att_pos");
     m->attn_gate     = (float *)xmalloc((size_t)P * (size_t)max_heads * (size_t)c->v_dim * sizeof(float), "attn_gate");
     m->scores        = (float *)xmalloc((size_t)c->ctx * sizeof(float), "scores");
     m->ffn_g         = (float *)xmalloc((size_t)P * (size_t)max_ff * sizeof(float), "ffn_g");
@@ -1033,6 +1256,7 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
         m->idx_w_buf  = (float *)xmalloc((size_t)c->idx_n_heads * sizeof(float), "idx_w");
         int max_pools = (c->ctx + c->idx_kpool - 1) / c->idx_kpool + 1;
         m->idx_scores = (float *)xmalloc((size_t)max_pools * sizeof(float), "idx_scores");
+        m->idx_tmp    = (float *)xmalloc((size_t)max_pools * sizeof(float), "idx_tmp");
         m->sel_toks   = (int *)xmalloc((size_t)c->ctx * sizeof(int), "sel_toks");
     }
 
@@ -1103,6 +1327,12 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                                                  : coli_cuda_alloc_footprint(w->nbytes);
                     dense_b += need[i];
                 }
+                /* the decode attention on the card (COLI_HY4_CU_ATTN=0 keeps it on the CPU), counted
+                 * with the trunk so the tier leaves it room */
+                const char *ca = getenv("COLI_HY4_CU_ATTN");
+                const int want_attn = !(ca && *ca == '0');
+                size_t attn_b = 0;
+                for (int l = 0; want_attn && l < c->n_layers; l++) attn_b += hy4_cu_attn_bytes(c, &m->layers[l]);
 
                 /* The routed experts: the shared CUDA tier (cu_tier.h) first, told how much the
                  * trunk will take after it, so it sizes itself from what is left and never has
@@ -1132,7 +1362,7 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                                     .act = VKT_ACT_SWIGLU, .act_limit = c->swiglu_limit,
                                     .max_rows = m->rows_cap * k_cap,
                                     .ram_reserve = (size_t)m->ecache.cap * est_exp_bytes,
-                                    .dense_bytes = dense_b + reserve_b};
+                                    .dense_bytes = dense_b + attn_b + reserve_b};
                     m->cu_tier = cut_init(&vc, rt_counts_all());
                 }
                 /* warm start: the history's experts (and, with COLI_VK_TIER_FILL, more) read in
@@ -1179,6 +1409,13 @@ static void model_load(Model *m, const char *snap, int ctx_override, double ram_
                         m->cu_trunk_bytes += coli_cuda_tensor_bytes(w->cu);
                     }
                 }
+                if (want_attn) {
+                    const double ta = now_s();
+                    if (hy4_cu_attn_init(m))
+                        fprintf(stderr, "[hy4] CUDA: the attention on the card, %.2f GB (%.1fs)\n", attn_b / 1e9, now_s() - ta);
+                    else
+                        fprintf(stderr, "[hy4] CUDA: the attention stays on the CPU (its buffers did not fit)\n");
+                }
                 coli_cuda_mem_info(m->cu_dev, &fb, &tb);
                 fprintf(stderr, "[hy4] CUDA: trunk %zu of %d matrices (%.2f of %.2f GB), routed experts %s; %.2f GB free\n",
                         m->cu_trunk_count, n_tm, m->cu_trunk_bytes / 1e9, dense_b / 1e9,
@@ -1196,6 +1433,7 @@ static void model_free(Model *m) {
     Cfg *c = &m->c;
 #ifdef COLI_CUDA
     if (m->cu_tier) cut_shutdown();   /* before the device goes (model_free's end) */
+    if (m->cu_on) hy4_cu_attn_free(m);
 #endif
     if (c->tie_embeddings) {
 #ifdef COLI_CUDA
@@ -1243,7 +1481,8 @@ static void model_free(Model *m) {
     free(m->ffn_g); free(m->ffn_u); free(m->ffn_h);
     free(m->router_logits); free(m->latent_in); free(m->latent_acc);
     free(m->eng_r); free(m->eng_kv_out);
-    free(m->idx_q_buf); free(m->idx_k_buf); free(m->idx_w_buf); free(m->idx_scores); free(m->sel_toks);
+    free(m->idx_q_buf); free(m->idx_k_buf); free(m->idx_w_buf); free(m->idx_scores); free(m->idx_tmp); free(m->sel_toks);
+    free(m->att_slot); free(m->att_t0); free(m->att_n); free((void *)m->att_list); free(m->att_pos);
 #ifdef COLI_CUDA
     if (m->cu_on) coli_cuda_shutdown();
 #endif
@@ -1436,6 +1675,7 @@ static int run_compressed_indexer(Model *m, Layer *ly, const float *cur, const f
     float w_scale = 1.0f / sqrtf((float)(n_idx * n_ih));
     for (int h = 0; h < n_ih; h++) m->idx_w_buf[h] *= w_scale;
 
+    #pragma omp parallel for schedule(static) if (n_hist > 256)
     for (int g = 0; g < n_hist; g++) {
         const float *pk = ly->idx_pooled + (size_t)g * (size_t)n_idx;
         float sc = 0.0f;
@@ -1448,24 +1688,37 @@ static int run_compressed_indexer(Model *m, Layer *ly, const float *cur, const f
         m->idx_scores[g] = sc;
     }
 
-    /* Pick top max_hist_keep groups */
+    /* The max_hist_keep best groups, a higher score first and the earlier group on a tie (what
+     * picking the best one at a time gives): the k-th best score by selection, then every group
+     * above it and the earliest of those equal to it. Linear in the groups, not k times them. */
     int n_sel = 0;
-    uint8_t *picked = (uint8_t *)xcalloc((size_t)n_hist, 1, "idx picked");
-    for (int k = 0; k < max_hist_keep; k++) {
-        int best_g = -1;
-        float best_s = -1e30f;
-        for (int g = 0; g < n_hist; g++) {
-            if (!picked[g] && m->idx_scores[g] > best_s) { best_s = m->idx_scores[g]; best_g = g; }
+    const int keep = max_hist_keep < n_hist ? max_hist_keep : n_hist;
+    float thr = -INFINITY;
+    if (keep > 0) {
+        float *v = m->idx_tmp;
+        memcpy(v, m->idx_scores, (size_t)n_hist * sizeof(float));
+        int lo = 0, hi = n_hist - 1;
+        const int want = keep - 1;            /* the index of the k-th largest, descending */
+        while (lo < hi) {
+            const float pv = v[lo + (hi - lo) / 2];
+            int i = lo, j = hi;
+            while (i <= j) {
+                while (v[i] > pv) i++;
+                while (v[j] < pv) j--;
+                if (i <= j) { float t = v[i]; v[i] = v[j]; v[j] = t; i++; j--; }
+            }
+            if (want <= j) hi = j; else if (want >= i) lo = i; else break;
         }
-        if (best_g < 0) break;
-        picked[best_g] = 1;
+        thr = v[want];
     }
-    for (int g = 0; g < n_hist; g++) {
-        if (picked[g]) {
+    int above = 0;
+    for (int g = 0; g < n_hist; g++) above += m->idx_scores[g] > thr;
+    int ties = keep - above;
+    for (int g = 0; g < n_hist && keep > 0; g++) {
+        const float sc = m->idx_scores[g];
+        if (sc > thr || (sc == thr && ties-- > 0))
             for (int k = 0; k < kpool; k++) m->sel_toks[n_sel++] = g * kpool + k;
-        }
     }
-    free(picked);
 
     /* Force current group tail */
     if (c->idx_select_tail) {
@@ -1475,10 +1728,11 @@ static int run_compressed_indexer(Model *m, Layer *ly, const float *cur, const f
 }
 
 /* Attention for S consecutive rows at positions pos0.. (cur, out: [S][dim]). The projections
- * run over all S rows at once; the per-row part (RoPE, the KV write, the indexer, the
- * attention itself) runs row by row in order, so row s sees the KV of rows < s exactly as a
- * token-by-token pass would. Each projection row is its own dot (the CPU kernels quantize
- * and reduce a row on its own), so S rows give the bits of S single-row calls on the CPU. */
+ * run over all S rows at once; then row by row, in order, the RoPE, the KV write and the rows
+ * each attends (the indexer), so row s sees the KV of rows < s exactly as a token-by-token pass
+ * would; then the attention itself, all S rows in one call on the card (COLI_CUDA, the same bits
+ * whatever S) or row by row on the CPU. Each projection row is its own dot (the CPU kernels
+ * quantize and reduce a row on its own), so S rows give the bits of S single-row calls on the CPU. */
 static void apply_attention(Model *m, Layer *ly, const float *cur, float *out, int pos0, int S) {
     const Cfg *c = &m->c;
     const int nh = ly->n_head;
@@ -1496,31 +1750,73 @@ static void apply_attention(Model *m, Layer *ly, const float *cur, float *out, i
     mat_mul(m->q_all, &ly->wq_b, m->qr, S);
     mat_mul(m->kv_a, &ly->wkv_a_mqa, cur, S);
 
+    /* Per row, in order: its KV row written, q's RoPE and the rows it attends (the indexer pools
+     * and scores the rows before it, so row s sees the cache as a token-by-token pass would). */
     for (int s = 0; s < S; s++) {
-    const int pos = pos0 + s;
-    const float *cur_s = cur + (size_t)s * c->dim;
-    float *qr = m->qr + (size_t)s * c->q_lora;
-    float *q_all = m->q_all + (size_t)s * (size_t)nh * (size_t)qk_dim;
-    float *kv_a = m->kv_a + (size_t)s * (size_t)kv_stride;
-    float *attn_out = m->attn_out + (size_t)s * (size_t)attn_w;
-
-    /* RoPE key */
-    float *kv_cmpr = kv_a;
-    float *k_pe    = kv_a + kv_lora;
-    rms_norm(kv_cmpr, kv_cmpr, ly->kv_a_norm, kv_lora, c->rms_norm_eps);
-    rope_neox(k_pe, qk_rope, pos, freq_base);
-
-    /* Store [kv_cmpr | k_pe] into KV cache */
-    int slot = ly->is_swa ? (pos % ly->kv_cap) : pos;
-    memcpy(ly->kv_cache + (size_t)slot * (size_t)kv_stride, kv_a, (size_t)kv_stride * sizeof(float));
-
-    /* 3. Rotate q_pe and absorb q_nope through wk_b:
-     *    wk_b has logical shape [nh, kv_lora, qk_nope] (stored as Mat rows = nh*kv_lora, cols = qk_nope). */
-    for (int h = 0; h < nh; h++) {
-        float *qh = q_all + (size_t)h * (size_t)qk_dim;
-        rope_neox(qh + qk_nope, qk_rope, pos, freq_base);
+        const int pos = pos0 + s;
+        const float *cur_s = cur + (size_t)s * c->dim;
+        float *qr = m->qr + (size_t)s * c->q_lora;
+        float *q_all = m->q_all + (size_t)s * (size_t)nh * (size_t)qk_dim;
+        float *kv_a = m->kv_a + (size_t)s * (size_t)kv_stride;
+        rms_norm(kv_a, kv_a, ly->kv_a_norm, kv_lora, c->rms_norm_eps);
+        rope_neox(kv_a + kv_lora, qk_rope, pos, freq_base);
+        const int slot = ly->is_swa ? (pos % ly->kv_cap) : pos;
+        m->att_slot[s] = slot;
+        memcpy(ly->kv_cache + (size_t)slot * (size_t)kv_stride, kv_a, (size_t)kv_stride * sizeof(float));
+        for (int h = 0; h < nh; h++) rope_neox(q_all + (size_t)h * (size_t)qk_dim + qk_nope, qk_rope, pos, freq_base);
+        if (ly->is_swa) {
+            const int t0 = pos - c->sliding_window + 1 > 0 ? pos - c->sliding_window + 1 : 0;
+            m->att_t0[s] = t0; m->att_n[s] = pos - t0 + 1; m->att_list[s] = NULL;
+        } else if (ly->has_indexer) {
+            const int n = run_compressed_indexer(m, ly, cur_s, qr, pos, freq_base);
+            int *dst = m->att_pos + (size_t)s * (size_t)m->att_cap;
+            if (n > m->att_cap) { fprintf(stderr, "[hy4] the indexer chose %d rows, past %d\n", n, m->att_cap); exit(1); }
+            memcpy(dst, m->sel_toks, (size_t)n * sizeof(int));
+            m->att_t0[s] = 0; m->att_n[s] = n; m->att_list[s] = dst;
+        } else {
+            m->att_t0[s] = 0; m->att_n[s] = pos + 1; m->att_list[s] = NULL;
+        }
     }
 
+    int done = 0;   /* the card computed every row's attention */
+#ifdef COLI_CUDA
+    if (m->cu_attn) {
+        int fits = 1;
+        for (int s = 0; s < S && fits; s++) fits = m->att_n[s] <= HY4_CU_ATTN_MAX;
+        if (fits) {
+            int o = 0;
+            m->cu_offs[0] = 0;
+            for (int s = 0; s < S; s++) {
+                const int *lst = m->att_list[s];
+                for (int i = 0; i < m->att_n[s]; i++) {
+                    const int t = lst ? lst[i] : m->att_t0[s] + i;
+                    m->cu_idx[o++] = ly->is_swa ? (t % ly->kv_cap) : t;
+                }
+                m->cu_offs[s + 1] = o;
+            }
+            done = coli_cuda_hy4_attention(m->cu_dev, m->attn_out, m->q_all, S, m->kv_a, m->att_slot, S,
+                                           m->cu_idx, m->cu_offs, ly->cu_attn_w, ly->cu_attn_kv, ly->cu_attn_sinks,
+                                           nh, qk_nope, qk_rope, v_dim, kv_lora, kq_scale);
+            if (!done) {
+                fprintf(stderr, "[hy4] CUDA attention failed at position %d: the CPU's from here on\n", pos0);
+                m->cu_attn = 0;
+            }
+        } else {   /* a row attends more than the card takes: the CPU's, the card's KV rows kept whole */
+            for (int s = 0; s < S && m->cu_attn; s++)
+                if (!coli_cuda_pipe_upload(m->cu_dev, ly->cu_attn_kv + (size_t)m->att_slot[s] * (size_t)kv_stride,
+                                           m->kv_a + (size_t)s * (size_t)kv_stride, (size_t)kv_stride * sizeof(float))) {
+                    fprintf(stderr, "[hy4] CUDA attention: a KV row did not reach the card: the CPU's from here on\n");
+                    m->cu_attn = 0;
+                }
+        }
+    }
+#endif
+
+    for (int s = 0; !done && s < S; s++) {
+    const float *q_all = m->q_all + (size_t)s * (size_t)nh * (size_t)qk_dim;
+    float *attn_out = m->attn_out + (size_t)s * (size_t)attn_w;
+    const int n_att = m->att_n[s], t_start = m->att_t0[s];
+    const int *att_list = m->att_list[s];
     /* Dequant/multiply wk_b per head: q_abs[h, r] = dot(wk_b[h, r, :], q_nope[h, :]) */
     #pragma omp parallel for schedule(static)
     for (int h = 0; h < nh; h++) {
@@ -1534,6 +1830,8 @@ static void apply_attention(Model *m, Layer *ly, const float *cur, float *out, i
                 for (int d = 0; d < qk_nope; d++) a += row[d] * qn[d];
                 qa[r] = a;
             }
+        } else if (mat_bf16_row(&ly->wk_b, 0)) {
+            for (int r = 0; r < kv_lora; r++) qa[r] = dot_bf16(mat_bf16_row(&ly->wk_b, h * kv_lora + r), qn, qk_nope);
         } else {
             float row_buf[512];
             for (int r = 0; r < kv_lora; r++) {
@@ -1543,22 +1841,6 @@ static void apply_attention(Model *m, Layer *ly, const float *cur, float *out, i
                 qa[r] = a;
             }
         }
-    }
-
-    /* 4. Determine attended positions */
-    int n_att = 0;
-    const int *att_list = NULL;
-    int t_start = 0;
-    if (ly->is_swa) {
-        t_start = pos - c->sliding_window + 1;
-        if (t_start < 0) t_start = 0;
-        n_att = pos - t_start + 1;
-    } else if (ly->has_indexer) {
-        n_att = run_compressed_indexer(m, ly, cur_s, qr, pos, freq_base);
-        att_list = m->sel_toks;
-    } else {
-        t_start = 0;
-        n_att = pos + 1;
     }
 
     /* 5. Multi-head absorbed MLA attention with learnable sink + v_b projection */
@@ -1612,6 +1894,8 @@ static void apply_attention(Model *m, Layer *ly, const float *cur, float *out, i
                 for (int r = 0; r < kv_lora; r++) a += row[r] * o_lat[r];
                 ah[v] = a;
             }
+        } else if (mat_bf16_row(&ly->wv_b, 0)) {
+            for (int v = 0; v < v_dim; v++) ah[v] = dot_bf16(mat_bf16_row(&ly->wv_b, h * v_dim + v), o_lat, kv_lora);
         } else {
             float row_buf[1024];
             for (int v = 0; v < v_dim; v++) {
@@ -1623,7 +1907,6 @@ static void apply_attention(Model *m, Layer *ly, const float *cur, float *out, i
         }
     }
     }
-
     /* 6. Elementwise sigmoid output gate */
     mat_mul(m->attn_gate, &ly->wgate, cur, S);
     for (size_t i = 0; i < (size_t)S * (size_t)attn_w; i++) m->attn_out[i] *= sigmoidf(m->attn_gate[i]);
@@ -1720,6 +2003,11 @@ static void apply_ffn(Model *m, Layer *ly, const float *cur, float *out, int lay
     if (m->cu_tier) ndev = cut_issue(layer_idx, rin, S, k_act, m->top_id, m->taken);
 #endif
     for (int p = 0; p < np; p++) m->pair_done[p] = ndev ? m->taken[p] : 0;
+    {   /* the CPU's experts of this step, their misses read together */
+        int want[64], nw = 0;
+        for (int p = 0; p < np && nw < 64; p++) if (!m->pair_done[p]) want[nw++] = m->top_id[p];
+        if (nw) ecache_prefetch(&m->ecache, &m->S, layer_idx, want, nw);
+    }
     for (int p = 0; p < np; p++) {
         if (m->pair_done[p]) continue;
         const int e = m->top_id[p];
@@ -2027,7 +2315,7 @@ int main(int argc, char **argv) {
     int max_tokens = getenv("NGEN") ? atoi(getenv("NGEN")) : 64;
     float temp = getenv("COLI_TEMP") ? (float)atof(getenv("COLI_TEMP")) : 0.0f;
     float top_p = 1.0f;
-    double ram_gb = getenv("RAM_GB") ? atof(getenv("RAM_GB")) : 8.0;
+    double ram_gb = getenv("RAM_GB") ? atof(getenv("RAM_GB")) : 0.0;   /* 0: from the RAM available */
     int serve = getenv("SERVE") && atoi(getenv("SERVE")) != 0;
 
     for (int i = 1; i < argc; i++) {

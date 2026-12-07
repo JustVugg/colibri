@@ -2743,6 +2743,120 @@ __global__ static void vis_attn_k(const float *__restrict__ qkv, float *__restri
     }
 }
 
+/* Hy4-Flash's attention (coli_cuda_hy4_attention): block (h, s) is head h of row s, eight warps.
+ * The absorbed query (q's nope part through the head's Q latent rows), each chosen KV row's score
+ * (latent and rope parts), the softmax with the head's sink in its denominator, the attended
+ * latent, and the head's output through its V rows. Weights are bf16 as the GGUF has them; every
+ * sum is f32 and in a fixed order (the same bits for the same rows, whatever the batch). */
+__device__ static inline float hy4_bf16(uint16_t b){ return __uint_as_float((uint32_t)b << 16); }
+
+__global__ static void hy4_kv_scatter_kernel(float *kv, const float *rows, const int *slots, int nw, int KR){
+    for (int i = blockIdx.x; i < nw; i += gridDim.x)
+        for (int k = threadIdx.x; k < KR; k += blockDim.x) kv[(size_t)slots[i] * KR + k] = rows[(size_t)i * KR + k];
+}
+
+__global__ static void hy4_attention_kernel(float *ctx, const float *q, const int *idx, const int *offs,
+        const uint16_t *w, const float *kv, const float *sinks, int H, int Q, int R, int V, int K, float scale){
+    const int h = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5, KR = K + R;
+    const int *rows = idx + offs[s], n = offs[s + 1] - offs[s];
+    extern __shared__ float sm[];
+    float *qa = sm, *cl = qa + K, *red = cl + K, *sc = red + 32;
+    const float *qh = q + ((size_t)s * H + h) * (Q + R);
+    const uint16_t *wk = w + (size_t)h * (Q + V) * K, *wv = wk + (size_t)Q * K;
+    for (int k = tid; k < K; k += blockDim.x) {
+        float a = 0.f;
+        for (int d = 0; d < Q; d++) a += qh[d] * hy4_bf16(wk[(size_t)d * K + k]);
+        qa[k] = a;
+    }
+    __syncthreads();
+    for (int t = warp; t < n; t += nw) {
+        const float *row = kv + (size_t)rows[t] * KR;
+        float a = 0.f;
+        for (int k = lane; k < K; k += 32) a += qa[k] * row[k];
+        for (int d = lane; d < R; d += 32) a += qh[Q + d] * row[K + d];
+        for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        if (!lane) sc[t] = a * scale;
+    }
+    __syncthreads();
+    float m = -3.402823466e+38F;
+    for (int t = tid; t < n; t += blockDim.x) m = fmaxf(m, sc[t]);
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (!lane) red[warp] = m;
+    __syncthreads();
+    m = sinks[h];
+    for (int i = 0; i < nw; i++) m = fmaxf(m, red[i]);
+    __syncthreads();
+    float z = 0.f;
+    for (int t = tid; t < n; t += blockDim.x) { float e = expf(sc[t] - m); sc[t] = e; z += e; }
+    for (int o = 16; o; o >>= 1) z += __shfl_xor_sync(0xffffffffu, z, o);
+    if (!lane) red[warp] = z;
+    __syncthreads();
+    z = expf(sinks[h] - m);
+    for (int i = 0; i < nw; i++) z += red[i];
+    const float inv = 1.f / z;
+    /* the attended latent: four rows a step, so four loads are in flight for each k */
+    for (int k = tid; k < K; k += blockDim.x) {
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        int t = 0;
+        for (; t + 4 <= n; t += 4) {
+            a0 += sc[t]     * kv[(size_t)rows[t]     * KR + k];
+            a1 += sc[t + 1] * kv[(size_t)rows[t + 1] * KR + k];
+            a2 += sc[t + 2] * kv[(size_t)rows[t + 2] * KR + k];
+            a3 += sc[t + 3] * kv[(size_t)rows[t + 3] * KR + k];
+        }
+        for (; t < n; t++) a0 += sc[t] * kv[(size_t)rows[t] * KR + k];
+        cl[k] = ((a0 + a1) + (a2 + a3)) * inv;
+    }
+    __syncthreads();
+    for (int v = warp; v < V; v += nw) {
+        const uint16_t *row = wv + (size_t)v * K;
+        float a = 0.f;
+        for (int k = lane; k < K; k += 32) a += cl[k] * hy4_bf16(row[k]);
+        for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        if (!lane) ctx[((size_t)s * H + h) * V + v] = a;
+    }
+}
+
+extern "C" int coli_cuda_hy4_attention(int device, float *ctx, const float *q, int S,
+                                       const float *new_rows, const int *new_slots, int nw,
+                                       const int *idx, const int *offs, const void *w_dev,
+                                       float *kv_dev, const float *sinks_dev, int H, int Q, int R,
+                                       int V, int K, float scale){
+    if (fault_injected()) return 0;
+    if (!ctx || !q || !offs || !w_dev || !kv_dev || !sinks_dev || S < 1 || H < 1 || Q < 1 || R < 0 ||
+        V < 1 || K < 1 || K > 1024 || nw < 0 || (nw && (!new_rows || !new_slots))) return 0;
+    int nmax = 0;
+    for (int s = 0; s < S; s++) {
+        const int n = offs[s + 1] - offs[s];
+        if (n < 1 || n > 4096 || offs[s] < 0) return 0;
+        if (n > nmax) nmax = n;
+    }
+    if (!idx) return 0;
+    DeviceContext *dc = find_ctx(device); if (!select_ctx(dc)) return 0;
+    const int KR = K + R, total = offs[S];
+    const size_t qb = (size_t)S * H * (Q + R) * sizeof(float), cb = (size_t)S * H * V * sizeof(float);
+    const size_t ib = ((size_t)total + S + 1 + nw) * sizeof(int), rb = (size_t)nw * KR * sizeof(float);
+    if (!reserve(&dc->aq, &dc->aq_cap, qb) || !reserve(&dc->al, &dc->al_cap, ib) || !reserve(&dc->ac, &dc->ac_cap, cb) ||
+        (nw && !reserve(&dc->ar, &dc->ar_cap, rb))) return 0;
+    int *d_idx = (int *)dc->al, *d_offs = d_idx + total, *d_slots = d_offs + S + 1;
+    if (nw && (!cuda_ok(cudaMemcpyAsync(dc->ar, new_rows, rb, cudaMemcpyHostToDevice, dc->stream), "hy4 attention kv rows") ||
+               !cuda_ok(cudaMemcpyAsync(d_slots, new_slots, (size_t)nw * sizeof(int), cudaMemcpyHostToDevice, dc->stream), "hy4 attention kv slots"))) return 0;
+    if (!cuda_ok(cudaMemcpyAsync(dc->aq, q, qb, cudaMemcpyHostToDevice, dc->stream), "hy4 attention q") ||
+        !cuda_ok(cudaMemcpyAsync(d_idx, idx, (size_t)total * sizeof(int), cudaMemcpyHostToDevice, dc->stream), "hy4 attention rows") ||
+        !cuda_ok(cudaMemcpyAsync(d_offs, offs, (size_t)(S + 1) * sizeof(int), cudaMemcpyHostToDevice, dc->stream), "hy4 attention offsets")) return 0;
+    if (nw) {
+        hy4_kv_scatter_kernel<<<nw < 64 ? nw : 64, 256, 0, dc->stream>>>(kv_dev, dc->ar, d_slots, nw, KR);
+        if (!cuda_ok(cudaGetLastError(), "hy4 attention kv scatter")) return 0;
+    }
+    const size_t shared = (size_t)(2 * K + 32 + nmax) * sizeof(float);
+    hy4_attention_kernel<<<dim3(H, S), 256, shared, dc->stream>>>(dc->ac, dc->aq, d_idx, d_offs,
+        (const uint16_t *)w_dev, kv_dev, sinks_dev, H, Q, R, V, K, scale);
+    if (!cuda_ok(cudaGetLastError(), "hy4 attention launch") ||
+        !cuda_ok(cudaMemcpyAsync(ctx, dc->ac, cb, cudaMemcpyDeviceToHost, dc->stream), "hy4 attention ctx") ||
+        !cuda_ok(cudaStreamSynchronize(dc->stream), "hy4 attention sync")) return 0;
+    return 1;
+}
+
 extern "C" int coli_cuda_vision_attention(int device, float *out, const float *qkv, int n, int heads, int D, float scale) {
     if (fault_injected()) return 0;
     if (n < 1 || heads < 1 || !out || !qkv) return 0;

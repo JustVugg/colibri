@@ -5,6 +5,31 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- **Hy4-Flash.** Tencent's Hy4-Flash (220B, 12B active: hyper-connections, gated MLA over sparse and
+  window layers, a compressed indexer, Engram tables streamed from disk, LatentMoE) runs in its own
+  engine from AngelSlim's GGUFs and the standard GGUFs (`coli import`) and from an int4-g64 conversion
+  of the official checkpoint, on the CPU and with CUDA. KairaCode's #3231. On an RTX PRO 4000 with 62 GB
+  of RAM, AngelSlim's IQ2_AH (135 GB) answers at 7.8-8.1 tok/s once its experts are warm (4.2 for the
+  first answer), 1.6-2.0 on the CPU alone; at 3,500 tokens of context a token takes 141 ms. On top of #3231:
+  - its attention on the card: `coli_cuda_hy4_attention` (an optional export of the CUDA backend) runs
+    the absorbed MLA with its sinks over the rows the window or the indexer choose, a prompt chunk's rows
+    in one call, the absorbed matrices in bf16 and a copy of the KV rows on the card (1.35 GB at 8192
+    positions, counted before the expert tier; `COLI_HY4_CU_ATTN=0` keeps it on the CPU). A short
+    answer 5.4 -> 8.1 tok/s, a token at 3,500 tokens of context 261 -> 141 ms, a 3,536-token prompt and
+    its answer 720 -> 274 s;
+  - its RAM expert cache from the RAM available (`RAM_GB` still sets it) at the experts' own size in the
+    file, the misses of a layer step read together, the cache's lookups by index: 8 GB of 7 MB guesses
+    held 1,130 experts, the same machine now holds 14,700, and the misses of a step go from 150 to 5;
+  - the indexer's best groups chosen in linear time (the same groups, ties to the earlier one) with its
+    scores in parallel: 12.5 -> 3.2 ms a token at 3,500 tokens of context;
+  - the Engram rows as Tencent's reference (transformers' `modeling_hy_v4_flash.py`) builds them, its
+    pad token adding nothing, and `hy4_engram.json`'s orders, heads, primes, offsets, multipliers and
+    rows checked before they index anything;
+  - from 9 rows a GGUF's matrices take the shared batched CPU kernel, whose sums round differently from
+    one row's: the test asks those chunks for the same answer, not the same bits.
+
 ## [2.4.0] - 2026-12-06
 
 ### Added

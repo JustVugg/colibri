@@ -938,7 +938,7 @@ def _hy4_flash_geometry(config, context, _model_dir):
         n_swa = sum(1 for v in lt[:layers] if v == "sliding_attention")
     n_sparse = layers - n_swa
     kv_stride = kv_lora + qk_rope
-    fixed = n_swa * min(window, context) * kv_stride * 4
+    fixed = n_swa * min(window + 64, context) * kv_stride * 4   # the window and one 64-row prompt chunk
     state = n_sparse * context * kv_stride * 4
     if section.get("use_compressed_indexer") and int(section.get("index_topk", 0)) > 0:
         idx_dim = int(section.get("index_head_dim", 128))
