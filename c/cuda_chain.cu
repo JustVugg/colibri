@@ -5845,7 +5845,7 @@ static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2
 
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
 static int cc_ink2_l4_caps_(void) {
-    return CC_INK2_L4_PF_PROJ | CC_INK2_L4_LOOPGATE | CC_INK2_L4_PF_BF16 | CC_INK2_L4_PF_CONV_KV;
+    return CC_INK2_L4_PF_PROJ | CC_INK2_L4_LOOPGATE | CC_INK2_L4_PF_BF16 | CC_INK2_L4_PF_CONV_KV | CC_INK2_L4_FUSIONS;
 }
 #endif
 #define CC_CHAIN_PREFIX(relattn_op, mix_op, caps_op) \
@@ -5909,7 +5909,7 @@ extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops;
 /* Only a statically matched NVIDIA backend supplies this partial table. DLLs and ROCm keep the public table. */
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_CUDA_BUILDING_DLL)
 static const ColiCudaInk2ChainOps g_ink2_ops = {
-    sizeof(ColiCudaInk2ChainOps), CC_CHAIN_PREFIX(cc_relattn, cc_ink2_l4_mix, cc_ink2_l4_caps_),
+    sizeof(ColiCudaInk2ChainOps), CC_CHAIN_PREFIX(cc_ink2_l4_relattn, cc_ink2_l4_mix, cc_ink2_l4_caps_),
     nullptr /* ink2_prefill_moe */,
     nullptr /* ink2_prewarm */,
     cc_ink2_loopgate,
@@ -5919,7 +5919,7 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     cc_ink2_norm_multi,
     cc_ink2_qkrv_prep,
     cc_ink2_mix_multi,
-    nullptr /* relattn_gated */,
+    cc_relattn_gated,
     cc_ink2_mix_norm,
     cc_ink2_mix_multi_norm,
     nullptr /* ink2_route_128 */,
@@ -5948,7 +5948,7 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     cc_ink2_kv_sconv_prep_pf,
     cc_ink2_kv_dconv_prep_pf,
     cc_ink2_qr_clip_pf,
-    nullptr /* ink2_relattn_pf */,
+    cc_ink2_relattn_pf,
     cc_ink2_kv_ring_merge,
     cc_ink2_expert_repack_,
     nullptr /* ink2_discard_l2 */,
@@ -5962,12 +5962,12 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     cc_ink2_kv_dconv_prep_pf_h_,
     cc_ink2_f32_to_f16_,
     nullptr /* ink2_prefill_moe_vm_scatter_sconv */,
-    nullptr /* ink2_relattn_qr_pf */,
+    cc_ink2_relattn_qr_pf,
     cc_ink2_qkrvag_f16x_ok_,
     cc_ink2_qkrvag_f16x_pf_,
     cc_ink2_q8_f16x_ok_,
     cc_ink2_q8_gemm_f16x_pf_,
-    nullptr /* ink2_relattn_qr_f16o_pf */,
+    cc_ink2_relattn_qr_f16o_pf,
     cc_ink2_mix_norm_f16,
     cc_ink2_mix_multi_norm_f16,
     cc_ink2_norm_multi_f16,

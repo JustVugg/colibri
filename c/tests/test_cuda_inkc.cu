@@ -127,6 +127,22 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
     check(ok ? rel_to_max(y.data(), ref.data(), ref.size()) : 1e30, 2e-5, what);
     char wt[180]; snprintf(wt, sizeof wt, "%s, tiles", what);
     check(ok ? rel_to_max(yt.data(), ref.data(), ref.size()) : 1e30, 2e-5, wt);
+    /* The public graph reads its position from the device, the private launcher takes it by value
+     * and applies a gate. Check both against the host oracle, not against another GPU dispatch. */
+    if (L4 && S == 1 && pos_base > 0) {
+        CcRelAttn graph = p;
+        graph.pos_base = 0;
+        CcBuf *pos = T->buf(sizeof pos_base, CC_UP), *gate = upf(std::vector<float>(ref.size(), 0.f));
+        bool pok = pos && gate && T->begin() && T->write(pos, 0, &pos_base, sizeof pos_base) &&
+                   T->relattn_pb(bq, bk, bv, bo, bs, brr, bp, bt, pos, NULL, 1, &graph) && T->submit(1);
+        std::vector<float> py = down(bo, 0, ref.size());
+        check(pok ? rel_to_max(py.data(), ref.data(), ref.size()) : 1e30, 2e-5, "public attention reads the device position");
+        bool gok = gate && L4->begin() && L4->relattn_gated(bq, bk, bv, bo, bs, brr, bp, bt, gate, &p) && L4->submit(1);
+        std::vector<float> gy = down(bo, 0, ref.size()), gated(ref);
+        for (float &v : gated) v *= 0.5f;   /* sigmoid(0) */
+        check(gok ? rel_to_max(gy.data(), gated.data(), ref.size()) : 1e30, 2e-5, "single attention uses the host position and gate");
+        T->free(pos); T->free(gate);
+    }
     const int nmax = window > 0 ? window : pos_base + S, nc = (nmax + 127) / 128;
     if (H / KVH <= 4 && !(S <= 8 && nc >= 2)) {
         size_t diff = 0;
@@ -180,6 +196,69 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
     for (CcBuf *b : all) T->free(b);
 }
 
+/* Inkling-2-Mini geometry (H=24, KVH=8, G=3, hd=128, d_rel=16) bit-for-bit FP32 equality:
+ * compares fast path (COLI_CUDA_RELATTN_FAST=1) against exact baseline (COLI_CUDA_RELATTN_FAST=0) */
+static void test_relattn_mini_bits(int S, int pos_base, int window, int cap, int ext, int sink, bool half_cache = false) {
+    const int H = 24, KVH = 8, hd = 128, dr = 16, kvd = KVH * hd, Tn = pos_base + S;
+    const int koff = 0, roff = 0, poff = 0, toff = 0, soff = S + 8;
+    std::vector<float> q = fvec((size_t)S * H * hd, 1.f), kt = fvec((size_t)Tn * kvd, 1.f), vt = fvec((size_t)Tn * kvd, 1.f);
+    std::vector<float> r = fvec((size_t)S * H * dr, 0.5f), relp = fvec((size_t)dr * ext, 0.5f), snk = fvec((size_t)S * H, 3.f), tau(S);
+    for (int s = 0; s < S; s++) tau[s] = 1.f + (rnd() % 1000) / 2000.f;
+    float scale = 1.f / sqrtf((float)hd);
+    size_t nr = (size_t)KVH * cap * hd;
+    std::vector<float> kr(nr), vr(nr);
+    for (int t = 0; t < pos_base; t++) for (int h = 0; h < KVH; h++) {
+        memcpy(&kr[((size_t)h * cap + t % cap) * hd], &kt[(size_t)t * kvd + h * hd], hd * 4);
+        memcpy(&vr[((size_t)h * cap + t % cap) * hd], &vt[(size_t)t * kvd + h * hd], hd * 4);
+    }
+    size_t vs = (size_t)S * kvd, nsc = 2 * vs;
+    std::vector<float> scr(nsc), tb((size_t)soff + (size_t)S * H);
+    memcpy(&scr[0], &kt[(size_t)pos_base * kvd], vs * 4);
+    memcpy(&scr[vs], &vt[(size_t)pos_base * kvd], vs * 4);
+    memcpy(&tb[toff], tau.data(), S * 4);
+    memcpy(&tb[soff], snk.data(), snk.size() * 4);
+    CcBuf *bq = upf(q), *bk = upf(kr), *bv = upf(vr), *bs = upf(scr), *brr = upf(r), *bp = upf(relp), *bt = upf(tb);
+    CcBuf *bo0 = L4->buf((size_t)S * H * hd * 4, CC_DEV), *bo1 = L4->buf((size_t)S * H * hd * 4, CC_DEV);
+    CcRelAttn p = {S, H, KVH, hd, pos_base, cap, window, ext, dr, 0, H * hd, 0, H * hd, koff, koff, 0, (int)vs, kvd,
+                   roff, H * dr, poff, toff, scale, sink, sink ? soff : 0};
+    CcBuf *kh = nullptr, *vh = nullptr;
+    int ready = 1, prev_kv16 = 0;
+    if (half_cache) {
+        kh = L4->buf(nr * sizeof(uint16_t), CC_DEV);
+        vh = L4->buf(nr * sizeof(uint16_t), CC_DEV);
+        ready = kh && vh && L4->begin() && L4->ink2_f32_to_f16(bk, kh, 0, nr) &&
+                L4->ink2_f32_to_f16(bv, vh, 0, nr) && L4->submit(1);
+        prev_kv16 = L4->relattn_kv16(1);
+    }
+#ifdef _WIN32
+    _putenv_s("COLI_CUDA_RELATTN_FAST", "0");
+#else
+    setenv("COLI_CUDA_RELATTN_FAST", "0", 1);
+#endif
+    int ok0 = ready && L4->begin() && L4->relattn(bq, half_cache ? kh : bk, half_cache ? vh : bv, bo0, bs, brr, bp, bt, &p) && L4->submit(1);
+#ifdef _WIN32
+    _putenv_s("COLI_CUDA_RELATTN_FAST", "1");
+#else
+    setenv("COLI_CUDA_RELATTN_FAST", "1", 1);
+#endif
+    int ok1 = ready && L4->begin() && L4->relattn(bq, half_cache ? kh : bk, half_cache ? vh : bv, bo1, bs, brr, bp, bt, &p) && L4->submit(1);
+    std::vector<float> y0 = down(bo0, 0, (size_t)S * H * hd), y1 = down(bo1, 0, (size_t)S * H * hd);
+    size_t diffs = 0, first = 0;
+    uint32_t b0 = 0, b1 = 0;
+    for (size_t i = 0; i < y0.size(); i++) {
+        uint32_t u0, u1; memcpy(&u0, &y0[i], 4); memcpy(&u1, &y1[i], 4);
+        if (u0 != u1) { if (!diffs) { first = i; b0 = u0; b1 = u1; } diffs++; }
+    }
+    int ok = ok0 && ok1 && diffs == 0;
+    printf("  %s relattn-bits S %d pos %d win %d cap %d ext %d sink %d: %zu diffs",
+           ok ? "ok  " : "FAIL", S, pos_base, window, cap, ext, sink, diffs);
+    if (diffs) printf(" (first idx=%zu ref=%08x cand=%08x)", first, b0, b1);
+    printf("\n");
+    if (!ok) fails++;
+    if (half_cache) { L4->relattn_kv16(prev_kv16); L4->free(kh); L4->free(vh); }
+    CcBuf *all[] = {bq, bk, bv, bs, brr, bp, bt, bo0, bo1};
+    for (CcBuf *b : all) L4->free(b);
+}
 
 static void test_relattn(int S, int pos_base, int window, int cap, int hd, int dr, int ext, int sink) {
     test_relattn_h(S, pos_base, window, cap, hd, dr, ext, sink, 4, 2);
@@ -408,6 +487,197 @@ static void check_bits(const std::vector<float> &a, const std::vector<float> &b,
 }
 
 
+static void test_fusions_bits(void) {
+    if (!(L4->ink2_caps() & CC_INK2_L4_FUSIONS)) { printf("  FAIL CC_INK2_L4_FUSIONS not set\n"); fails++; return; }
+    /* 1. loopgate_f32 (S=1, S=4, in-place & out-of-place, D=2304, I=64) */
+    for (int tc = 0; tc < 3; tc++) {
+        int S = tc == 2 ? 4 : 1, D = 2304, I = 64, inpl = tc == 1;
+        std::vector<float> z = fvec((size_t)S * I, 2.f), wf = fvec((size_t)D * I, 0.5f), wg = fvec((size_t)D * I, 0.5f);
+        std::vector<float> h = fvec((size_t)S * D, 1.5f), msg = fvec((size_t)S * D, 1.5f);
+        ColiCudaTensor *tf = NULL, *tg = NULL;
+        int up_ok = coli_cuda_tensor_upload(&tf, wf.data(), NULL, 0, I, D, 0) &&
+                    coli_cuda_tensor_upload(&tg, wg.data(), NULL, 0, I, D, 0);
+        CcBuf *bz = upf(z), *bh0 = upf(h), *bh1 = upf(h), *bm = upf(msg);
+        CcBuf *blf = L4->buf((size_t)S * D * 4, CC_DEV), *blg = L4->buf((size_t)S * D * 4, CC_DEV);
+        CcBuf *by0 = inpl ? bh0 : L4->buf((size_t)S * D * 4, CC_DEV);
+        CcBuf *by1 = inpl ? bh1 : L4->buf((size_t)S * D * 4, CC_DEV);
+        CcEw ew = {CC_EW_LOOPGATE, S * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+        int ok0 = up_ok && L4->begin() && L4->matmul(tf, bz, 0, blf, 0, S) && L4->matmul(tg, bz, 0, blg, 0, S) &&
+                  L4->ew(by0, blf, blg, bh0, bm, &ew) && L4->submit(1);
+        int ok1 = up_ok && L4->begin() && L4->ink2_loopgate(tf, tg, bz, bh1, bm, by1, S) && L4->submit(1);
+        char what[96]; snprintf(what, sizeof what, "loopgate-bits S=%d inplace=%d", S, inpl);
+        check_bits(down(by0, 0, (size_t)S * D), down(by1, 0, (size_t)S * D), ok0 && ok1, what);
+        coli_cuda_tensor_free(tf); coli_cuda_tensor_free(tg);
+        L4->free(bz); L4->free(bh0); L4->free(bh1); L4->free(bm); L4->free(blf); L4->free(blg);
+        if (!inpl) { L4->free(by0); L4->free(by1); }
+    }
+    /* 2. sconv_fused / sconv_pf (S=1, 64, 512; post=0, 1, 2; check the output and the ring) */
+    for (int tc = 0; tc < 4; tc++) {
+        int S = tc == 0 ? 1 : tc == 1 ? 64 : 512, C = tc == 1 ? 1024 : 2304, CK = 4, post = tc == 0 ? 1 : tc == 1 ? 0 : tc == 2 ? 1 : 2;
+        int maxb = 8, B = 3; float fc = sqrtf((float)(CK + 1));
+        std::vector<float> x = fvec((size_t)S * C, 1.f), w = fvec((size_t)C * CK, 0.5f);
+        std::vector<float> ring = fvec((size_t)C * (CK - 1), 1.f), res = fvec((size_t)S * C, 1.f);
+        CcBuf *bx0 = upf(x), *bx1 = upf(x), *bw = upf(w), *br0 = upf(ring), *br1 = upf(ring), *bres = upf(res);
+        CcBuf *by0 = L4->buf((size_t)S * C * 4, CC_DEV), *by1 = L4->buf((size_t)S * C * 4, CC_DEV);
+        CcBuf *bblk0 = L4->buf((size_t)S * maxb * C * 4, CC_DEV), *bblk1 = L4->buf((size_t)S * maxb * C * 4, CC_DEV);
+        CcSconv sc = {0, S, C, CK, 0, C, 0, 0, 0, 1.f}, dv = {2, 0, 0, 0, 0, 0, 0, 0, S * C, fc};
+        CcEw add = {CC_EW_ADD, S * C, C, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+        std::vector<CcRegion> rg(S);
+        for (int s = 0; s < S; s++) rg[s] = {(size_t)(s * maxb + B) * C, (size_t)s * C, (size_t)C};
+        int ok0 = L4->begin() && L4->sconv(bx0, bw, br0, &sc) && L4->sconv(bx0, NULL, NULL, &dv) &&
+                  (post == 0 ? L4->copy(by0, 0, bx0, 0, (size_t)S * C)
+                             : post == 1 ? L4->ew(by0, bres, bx0, NULL, NULL, &add)
+                                         : (L4->copy_regions(bblk0, bres, rg.data(), S) && L4->copy(by0, 0, bx0, 0, (size_t)S * C))) &&
+                  L4->submit(1);
+        CcSconvFused sf = {S, C, CK, 0, C, 0, 0, 0, C, 0, C, B * C, maxb * C, post, fc};
+        int ok1 = L4->begin() && L4->ink2_sconv_fused(bx1, bw, br1, by1, post ? bres : NULL, post == 2 ? bblk1 : NULL, &sf) && L4->submit(1);
+        char what[96]; snprintf(what, sizeof what, "sconv-bits S=%d C=%d post=%d", S, C, post);
+        check_bits(down(by0, 0, (size_t)S * C), down(by1, 0, (size_t)S * C), ok0 && ok1, what);
+        snprintf(what, sizeof what, "sconv-ring-bits S=%d post=%d", S, post);
+        check_bits(down(br0, 0, ring.size()), down(br1, 0, ring.size()), ok0 && ok1, what);
+        if (post == 2) check_bits(down(bblk0, 0, (size_t)S * maxb * C), down(bblk1, 0, (size_t)S * maxb * C), ok0 && ok1, "sconv-blk-bits");
+        L4->free(bx0); L4->free(bx1); L4->free(bw); L4->free(br0); L4->free(br1); L4->free(bres);
+        L4->free(by0); L4->free(by1); L4->free(bblk0); L4->free(bblk1);
+    }
+    /* 3. dconv_pf (S=512, KV=8, hd=128, K=4; check the output and the ring) */
+    {
+        int S = 512, KV = 8, hd = 128, C = KV * hd, K = 4; float fc = sqrtf((float)(2 * K + 1));
+        std::vector<float> x = fvec((size_t)S * C, 1.f), dyn = fvec((size_t)S * KV * K, 0.5f);
+        std::vector<float> st = fvec((size_t)K * C, 0.5f), ring = fvec((size_t)C * (K - 1), 1.f);
+        CcBuf *bx0 = upf(x), *bx1 = upf(x), *bd = upf(dyn), *bst = upf(st), *br0 = upf(ring), *br1 = upf(ring);
+        CcBuf *by1 = L4->buf((size_t)S * C * 4, CC_DEV);
+        CcInk2Dconv p = {S, C, K, hd, 0, C, 0, KV * K, 0, 0, fc};
+        int ok0 = L4->begin() && L4->ink2_dconv(bx0, bd, bst, br0, &p) && L4->submit(1);
+        int ok1 = L4->begin() && L4->ink2_dconv_pf(bx1, bd, bst, br1, by1, &p) && L4->submit(1);
+        check_bits(down(bx0, 0, (size_t)S * C), down(by1, 0, (size_t)S * C), ok0 && ok1, "dconv-pf-bits S=512");
+        check_bits(down(br0, 0, ring.size()), down(br1, 0, ring.size()), ok0 && ok1, "dconv-pf-ring-bits S=512");
+        L4->free(bx0); L4->free(bx1); L4->free(bd); L4->free(bst); L4->free(br0); L4->free(br1); L4->free(by1);
+    }
+    /* 4. kv_scatter (S=513 crossing cap=1024 wrapped ring) */
+    {
+        int S = 513, KV = 8, hd = 128, kvo = KV * hd, cap = 1024, pb = 800, vs = S * kvo;
+        std::vector<float> kvs = fvec((size_t)2 * vs, 1.f);
+        CcBuf *bkvs = upf(kvs);
+        CcBuf *bk0 = L4->buf((size_t)KV * cap * hd * 4, CC_DEV), *bv0 = L4->buf((size_t)KV * cap * hd * 4, CC_DEV);
+        CcBuf *bk1 = L4->buf((size_t)KV * cap * hd * 4, CC_DEV), *bv1 = L4->buf((size_t)KV * cap * hd * 4, CC_DEV);
+        std::vector<CcRegion> rk((size_t)S * KV), rv((size_t)S * KV);
+        for (int s = 0; s < S; s++) for (int h = 0; h < KV; h++) {
+            size_t dst = ((size_t)h * cap + (size_t)(pb + s) % cap) * hd, src = (size_t)s * kvo + (size_t)h * hd;
+            rk[(size_t)s * KV + h] = {dst, src, (size_t)hd};
+            rv[(size_t)s * KV + h] = {dst, (size_t)vs + src, (size_t)hd};
+        }
+        int ok0 = L4->begin() && L4->copy_regions(bk0, bkvs, rk.data(), S * KV) && L4->copy_regions(bv0, bkvs, rv.data(), S * KV) && L4->submit(1);
+        CcInk2KvScatter ks = {S, KV, hd, pb, cap, 0, vs, kvo};
+        int ok1 = L4->begin() && L4->ink2_kv_scatter(bk1, bv1, bkvs, &ks) && L4->submit(1);
+        check_bits(down(bk0, 0, (size_t)KV * cap * hd), down(bk1, 0, (size_t)KV * cap * hd), ok0 && ok1, "kv-scatter-K-bits");
+        check_bits(down(bv0, 0, (size_t)KV * cap * hd), down(bv1, 0, (size_t)KV * cap * hd), ok0 && ok1, "kv-scatter-V-bits");
+        L4->free(bkvs); L4->free(bk0); L4->free(bv0); L4->free(bk1); L4->free(bv1);
+    }
+    /* 5. norm_multi (count=3 weighted, count=2 NOW contiguous y_stride=2*D, count=1 final+div_fc) */
+    {
+        int S = 4, D = 2304; float eps = 1e-6f;
+        std::vector<float> x0 = fvec((size_t)S * D, 2.f), x1 = fvec((size_t)S * D, 2.f), x2 = fvec((size_t)S * D, 2.f);
+        std::vector<float> w = fvec((size_t)3 * D, 1.f);
+        CcBuf *bx0 = upf(x0), *bx1 = upf(x1), *bx2 = upf(x2), *bw = upf(w);
+        CcBuf *ya0 = L4->buf((size_t)S * D * 4, CC_DEV), *ya1 = L4->buf((size_t)S * D * 4, CC_DEV), *ya2 = L4->buf((size_t)S * D * 4, CC_DEV);
+        CcBuf *yb0 = L4->buf((size_t)S * D * 4, CC_DEV), *yb1 = L4->buf((size_t)S * D * 4, CC_DEV), *yb2 = L4->buf((size_t)S * D * 4, CC_DEV);
+        CcNorm n0 = {S, D, 1, 0, D, D, 0, D, D, 0, 0, 0, eps, 1.f};
+        CcNorm n1 = {S, D, 1, 0, D, D, 0, D, D, D, 0, 0, eps, 1.f};
+        CcNorm n2 = {S, D, 1, 0, D, D, 0, D, D, 2 * D, 0, 0, eps, 1.f};
+        int ok0 = L4->begin() && L4->norm(bx0, bw, ya0, &n0) && L4->norm(bx1, bw, ya1, &n1) && L4->norm(bx2, bw, ya2, &n2) && L4->submit(1);
+        CcInk2NormMulti nm3 = {S, D, 3, 0, 0, 0, {0, D, 2 * D}, eps, 1.f};
+        int ok1 = L4->begin() && L4->ink2_norm_multi(bx0, bx1, bx2, bw, yb0, yb1, yb2, &nm3) && L4->submit(1);
+        check_bits(down(ya0, 0, (size_t)S * D), down(yb0, 0, (size_t)S * D), ok0 && ok1, "norm3-y0-bits");
+        check_bits(down(ya1, 0, (size_t)S * D), down(yb1, 0, (size_t)S * D), ok0 && ok1, "norm3-y1-bits");
+        check_bits(down(ya2, 0, (size_t)S * D), down(yb2, 0, (size_t)S * D), ok0 && ok1, "norm3-y2-bits");
+        /* count=2 NOW contiguous */
+        CcBuf *hc0 = L4->buf((size_t)S * 2 * D * 4, CC_DEV), *hc1 = L4->buf((size_t)S * 2 * D * 4, CC_DEV);
+        CcNorm nh = {S, D, 1, 0, D, D, 0, 2 * D, D, 0, 0, CC_NORM_NOW, eps, 1.f};
+        CcNorm nm = {S, D, 1, 0, D, D, D, 2 * D, D, 0, 0, CC_NORM_NOW, eps, 1.f};
+        int ok2 = L4->begin() && L4->norm(bx0, bw, hc0, &nh) && L4->norm(bx1, bw, hc0, &nm) && L4->submit(1);
+        CcInk2NormMulti nm2 = {S, D, 2, CC_NORM_NOW, 0, 2 * D, {0, 0, 0}, eps, 1.f};
+        int ok3 = L4->begin() && L4->ink2_norm_multi(bx0, bx1, NULL, bw, hc1, NULL, NULL, &nm2) && L4->submit(1);
+        check_bits(down(hc0, 0, (size_t)S * 2 * D), down(hc1, 0, (size_t)S * 2 * D), ok2 && ok3, "norm2-now-bits");
+        /* count=1 final + div_fc */
+        CcNorm nf = {1, D, 1, (S - 1) * D, D, D, 0, D, D, 0, 0, 0, eps, 1.f};
+        CcSconv dv = {2, 0, 0, 0, 0, 0, 0, 0, D, 18.f};
+        int ok4 = L4->begin() && L4->norm(bx0, bw, ya0, &nf) && L4->sconv(ya0, NULL, NULL, &dv) && L4->submit(1);
+        CcInk2NormMulti nm1 = {1, D, 1, 0, (S - 1) * D, 0, {0, 0, 0}, eps, 18.f};
+        int ok5 = L4->begin() && L4->ink2_norm_multi(bx0, NULL, NULL, bw, yb0, NULL, NULL, &nm1) && L4->submit(1);
+        check_bits(down(ya0, 0, D), down(yb0, 0, D), ok4 && ok5, "norm1-div-bits");
+        L4->free(bx0); L4->free(bx1); L4->free(bx2); L4->free(bw);
+        L4->free(ya0); L4->free(ya1); L4->free(ya2); L4->free(yb0); L4->free(yb1); L4->free(yb2); L4->free(hc0); L4->free(hc1);
+    }
+    /* 6. qkrv_prep (S=1, and S=17 odd: a partial half-warp R block) */
+    for (int S : {1, 17}) {
+        int H = 24, KV = 8, hd = 128, dr = 16, kvo = KV * hd, vs = S * kvo;
+        std::vector<float> q = fvec((size_t)S * H * hd, 3.f), r = fvec((size_t)S * H * dr, 3.f);
+        std::vector<float> kvs = fvec((size_t)2 * vs, 3.f), prm = fvec((size_t)H * (hd + dr), 1.5f);
+        CcBuf *bq0 = upf(q), *bq1 = upf(q), *br0 = upf(r), *br1 = upf(r), *bk0 = upf(kvs), *bk1 = upf(kvs), *bp = upf(prm);
+        CcInk2Clip qc = {S * H, hd, H, 0, H * hd, 1, 0, 11.3f};
+        CcInk2Clip rc = {S * H, dr, H, 0, H * dr, 1, H * hd, 4.0f};
+        CcInk2Clip kc = {S * KV, hd, KV, 0, kvo, 0, 0, 11.3f};
+        CcNorm vn = {S * KV, hd, KV, vs, kvo, hd, vs, kvo, hd, 0, 0, 2, 1e-6f, 1.f};
+        int ok0 = L4->begin() && L4->ink2_clip(bq0, bp, &qc) && L4->ink2_clip(br0, bp, &rc) &&
+                  L4->ink2_clip(bk0, NULL, &kc) && L4->norm(bk0, bp, bk0, &vn) && L4->submit(1);
+        CcInk2QkrvPrep qp = {S, H, KV, hd, dr, 0, H * hd, 0, H * dr, 0, vs, kvo, 0, H * hd, 11.3f, 4.0f, 1e-6f};
+        int ok1 = L4->begin() && L4->ink2_qkrv_prep(bq1, br1, bk1, bp, &qp) && L4->submit(1);
+        char what[96];
+        snprintf(what, sizeof what, "qkrv-Q-bits S=%d", S); check_bits(down(bq0, 0, q.size()), down(bq1, 0, q.size()), ok0 && ok1, what);
+        snprintf(what, sizeof what, "qkrv-R-bits S=%d", S); check_bits(down(br0, 0, r.size()), down(br1, 0, r.size()), ok0 && ok1, what);
+        snprintf(what, sizeof what, "qkrv-KV-bits S=%d", S); check_bits(down(bk0, 0, kvs.size()), down(bk1, 0, kvs.size()), ok0 && ok1, what);
+        L4->free(bq0); L4->free(bq1); L4->free(br0); L4->free(br1); L4->free(bk0); L4->free(bk1); L4->free(bp);
+    }
+    /* 7. mix_multi (NQ=3 nb=8, NQ=4 nb=4) */
+    for (int tc = 0; tc < 2; tc++) {
+        int S = 3, D = 2304, nq = tc == 0 ? 3 : 4, nb = tc == 0 ? 8 : 4, maxb = 10;
+        float eps = 1e-6f, scale = 1.f / sqrtf((float)D);
+        std::vector<float> x = fvec((size_t)S * D, 2.f), blk = fvec((size_t)S * maxb * D, 2.f), prm = fvec((size_t)nq * D, 1.f);
+        CcBuf *bx = upf(x), *bb = upf(blk), *bp = upf(prm);
+        CcBuf *ya[4] = {}, *yb[4] = {};
+        for (int q = 0; q < nq; q++) { ya[q] = L4->buf((size_t)S * D * 4, CC_DEV); yb[q] = L4->buf((size_t)S * D * 4, CC_DEV); }
+        int ok0 = L4->begin();
+        for (int q = 0; q < nq && ok0; q++) {
+            CcInk2Mix mp = {S, D, nb, 0, D, 0, maxb * D, q * D, 0, D, eps, scale};
+            ok0 = L4->ink2_mix(bx, bb, bp, ya[q], &mp);
+        }
+        ok0 = ok0 && L4->submit(1);
+        CcInk2MixMulti mm = {S, D, nb, nq, 0, D, 0, maxb * D, 0, D, eps, scale};
+        int ok1 = L4->begin() && L4->ink2_mix_multi(bx, bb, bp, yb[0], yb[1], yb[2], yb[3], &mm) && L4->submit(1);
+        for (int q = 0; q < nq; q++) {
+            char what[96]; snprintf(what, sizeof what, "mix%d-nb%d-q%d-bits", nq, nb, q);
+            check_bits(down(ya[q], 0, (size_t)S * D), down(yb[q], 0, (size_t)S * D), ok0 && ok1, what);
+            L4->free(ya[q]); L4->free(yb[q]);
+        }
+        L4->free(bx); L4->free(bb); L4->free(bp);
+    }
+    /* 8. relattn_gated (S=1 split, S=64 MT=4, S=513 MT=16) */
+    for (int tc = 0; tc < 3; tc++) {
+        int S = tc == 0 ? 1 : tc == 1 ? 64 : 513, pb = tc == 0 ? 1500 : tc == 1 ? 0 : 1024;
+        int win = tc == 2 ? 1024 : 0, cap = win ? 1024 : pb + S + 8, H = 24, KV = 8, hd = 128, dr = 16, kvd = KV * hd, ext = 1024;
+        std::vector<float> q = fvec((size_t)S * H * hd, 1.f), kt = fvec((size_t)(pb + S) * kvd, 1.f), vt = fvec((size_t)(pb + S) * kvd, 1.f);
+        std::vector<float> r = fvec((size_t)S * H * dr, 0.5f), relp = fvec((size_t)dr * ext, 0.5f);
+        std::vector<float> gt = fvec((size_t)S * H * hd, 2.f), tb((size_t)S + 8 + (size_t)S * H, 1.2f);
+        std::vector<float> kr((size_t)KV * cap * hd), vr((size_t)KV * cap * hd), scr((size_t)2 * S * kvd);
+        for (int t = 0; t < pb; t++) for (int h = 0; h < KV; h++) {
+            memcpy(&kr[((size_t)h * cap + t % cap) * hd], &kt[(size_t)t * kvd + h * hd], hd * 4);
+            memcpy(&vr[((size_t)h * cap + t % cap) * hd], &vt[(size_t)t * kvd + h * hd], hd * 4);
+        }
+        memcpy(&scr[0], &kt[(size_t)pb * kvd], (size_t)S * kvd * 4);
+        memcpy(&scr[(size_t)S * kvd], &vt[(size_t)pb * kvd], (size_t)S * kvd * 4);
+        CcBuf *bq = upf(q), *bk = upf(kr), *bv = upf(vr), *bs = upf(scr), *brr = upf(r), *bp = upf(relp), *bt = upf(tb), *bgt = upf(gt);
+        CcBuf *bo0 = L4->buf((size_t)S * H * hd * 4, CC_DEV), *bo1 = L4->buf((size_t)S * H * hd * 4, CC_DEV);
+        CcRelAttn a = {S, H, KV, hd, pb, cap, win, ext, dr, 0, H * hd, 0, H * hd, 0, 0, 0, S * kvd, kvd, 0, H * dr, 0, 0,
+                       1.f / sqrtf((float)hd), 1, S + 8};
+        CcEw sig = {CC_EW_SIGMUL, S * H * hd, H * hd, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+        int ok0 = L4->begin() && L4->relattn(bq, bk, bv, bo0, bs, brr, bp, bt, &a) && L4->ew(bo0, bo0, bgt, NULL, NULL, &sig) && L4->submit(1);
+        int ok1 = L4->begin() && L4->relattn_gated(bq, bk, bv, bo1, bs, brr, bp, bt, bgt, &a) && L4->submit(1);
+        char what[96]; snprintf(what, sizeof what, "relattn-gated-bits S=%d win=%d", S, win);
+        check_bits(down(bo0, 0, (size_t)S * H * hd), down(bo1, 0, (size_t)S * H * hd), ok0 && ok1, what);
+        CcBuf *all[] = {bq, bk, bv, bs, brr, bp, bt, bgt, bo0, bo1};
+        for (CcBuf *b : all) L4->free(b);
+    }
+}
 
 static void test_mix_bits(void) {
     const int D = 2304;
@@ -947,6 +1217,115 @@ static void test_conv_kv_bits(void) {
         for (CcBuf *b : all) L4->free(b);
     }
 
+    /* 2. End-to-end attention pipeline: fused kv_sconv_prep_pf / kv_dconv_prep_pf + qr_clip_pf + ink2_relattn_pf
+     * vs reference sconv/dconv + qkrv_prep + relattn_gated + kv_scatter (both sliding & global, wrapped & direct). */
+    const char *prev_flash_attn = getenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN");
+    const std::string saved_flash_attn = prev_flash_attn ? prev_flash_attn : "";
+#ifdef _WIN32
+    _putenv_s("COLI_CUDA_INK2_PREFILL_FLASH_ATTN", "0");
+#else
+    setenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN", "0", 1);
+#endif
+    struct Case { int local, S, pb, win, cap, ext; };
+    const Case cases[] = {
+        {1,  512,    0, 1024, 1024, 1024}, /* sliding pb=0 direct_kv + no_slide */
+        {1,  131, 1018, 1024, 1024, 1024}, /* sliding crossing qpos=1022->1023 delta_m + tail merge */
+        {1, 1024, 1536, 1024, 1024, 1024}, /* sliding S==cap wrapped ring pointer-swap */
+        {1,  513, 1500, 1024, 1000, 1024}, /* sliding non-pow2 cap + tail merge */
+        {0,   63, 2048,    0, 3072, 1024}, /* global short tail S<=64 pf_ring<4> */
+        {0,  512,    0,    0, 2048, 1024}, /* global pb=0 LPT */
+        {0, 1024, 2048,    0, 4096, 1024}, /* global pb=2048 L2-share (d_min<ext & d_min>=ext) */
+    };
+    const int H = 24, KV = 8, hd = 128, dr = 16, CK = 4, nh = CK - 1, kvo = KV * hd;
+    for (const Case &cs : cases) {
+        const int S = cs.S, pb = cs.pb, cap = cs.cap, vs = ((S * kvo + 63) & ~63);
+        const size_t o_qc = 0, o_rc = o_qc + H * hd, o_cw0 = o_rc + H * dr, o_cw1 = o_cw0 + kvo * CK,
+                     o_relp = o_cw1 + kvo * CK, prm_n = o_relp + dr * cs.ext;
+        std::vector<float> prm = fvec(prm_n, 0.7f);
+        std::vector<float> q0 = fvec((size_t)S * H * hd, 2.5f), r0 = fvec((size_t)S * H * dr, 2.2f);
+        std::vector<float> xkv = fvec((size_t)(vs + S * kvo), 2.0f), gt = fvec((size_t)S * H * hd, 1.5f);
+        std::vector<float> dk = fvec((size_t)S * KV * CK, 0.3f), dv = fvec((size_t)S * KV * CK, 0.3f);
+        std::vector<float> tau((size_t)2 * S + (size_t)S * H, 1.f);
+        for (int s = 0; s < S; s++) tau[s] = cs.local ? 1.f : (1.f + 0.08f * logf((float)(pb + s + 2)));
+        for (size_t k = 0; k < (size_t)S * H; k++) tau[2 * S + k] = -1.5f + 0.01f * (float)(k % 37);
+        std::vector<float> kc_init = fvec((size_t)KV * cap * hd, 1.1f), vc_init = fvec((size_t)KV * cap * hd, 1.1f);
+        std::vector<float> ring_init = fvec((size_t)2 * kvo * nh, 0.8f);
+
+        CcBuf *bprm = upf(prm), *bxkv = upf(xkv), *bgt = upf(gt), *btau = upf(tau), *bdk = upf(dk), *bdv = upf(dv);
+        CcBuf *bq_ref = upf(q0), *br_ref = upf(r0), *bq_new = upf(q0), *br_new = upf(r0);
+        CcBuf *bkvs_ref = L4->buf((size_t)(vs + S * kvo) * 4, CC_DEV);
+        CcBuf *bkc_ref = upf(kc_init), *bvc_ref = upf(vc_init);
+        CcBuf *bkc_new = upf(kc_init), *bvc_new = upf(vc_init);
+        CcBuf *bkc_sp  = L4->buf((size_t)KV * cap * hd * 4, CC_DEV), *bvc_sp = L4->buf((size_t)KV * cap * hd * 4, CC_DEV);
+        CcBuf *bring_ref = upf(ring_init), *bring_in = upf(ring_init), *bring_out = L4->buf(ring_init.size() * 4, CC_DEV);
+        CcBuf *bo_ref = L4->buf((size_t)S * H * hd * 4, CC_DEV), *bo_new = L4->buf((size_t)S * H * hd * 4, CC_DEV);
+
+        const float fc = sqrtf((float)((cs.local ? CK : 2 * CK) + 1));
+        const float qk_thr = 6.0f, rel_thr = 3.0f, eps = 1e-6f;
+        CcRelAttn ra = {S, H, KV, hd, pb, cap, cs.win, cs.ext, dr,
+                        0, H * hd, 0, H * hd, 0, 0, 0, vs, kvo, 0, H * dr, (int)o_relp, 0,
+                        1.f / sqrtf((float)hd), 1, 2 * S};
+        CcInk2QkrvPrep qp = {S, H, KV, hd, dr, 0, H * hd, 0, H * dr, 0, vs, kvo, (int)o_qc, (int)o_rc, qk_thr, rel_thr, eps};
+        CcInk2KvScatter ks = {S, KV, hd, pb, cap, 0, vs, kvo};
+
+        int ok_ref = L4->begin();
+        if (cs.local) {
+            CcSconvFused sfk = {S, kvo, CK, 0,  kvo, (int)o_cw0, 0,        0,  kvo, 0, 0, 0, 0, 0, fc};
+            CcSconvFused sfv = {S, kvo, CK, vs, kvo, (int)o_cw1, kvo * nh, vs, kvo, 0, 0, 0, 0, 0, fc};
+            ok_ref = ok_ref && L4->ink2_sconv_fused(bxkv, bprm, bring_ref, bkvs_ref, NULL, NULL, &sfk) &&
+                     L4->ink2_sconv_fused(bxkv, bprm, bring_ref, bkvs_ref, NULL, NULL, &sfv);
+        } else {
+            CcInk2Dconv dck = {S, kvo, CK, hd, 0,  kvo, 0, KV * CK, (int)o_cw0, 0,        fc};
+            CcInk2Dconv dcv = {S, kvo, CK, hd, vs, kvo, 0, KV * CK, (int)o_cw1, kvo * nh, fc};
+            ok_ref = ok_ref && L4->ink2_dconv_pf(bxkv, bdk, bprm, bring_ref, bkvs_ref, &dck) &&
+                     L4->ink2_dconv_pf(bxkv, bdv, bprm, bring_ref, bkvs_ref, &dcv);
+        }
+        ok_ref = ok_ref && L4->ink2_qkrv_prep(bq_ref, br_ref, bkvs_ref, bprm, &qp) &&
+                 L4->relattn_gated(bq_ref, bkc_ref, bvc_ref, bo_ref, bkvs_ref, br_ref, bprm, btau, bgt, &ra) &&
+                 L4->ink2_kv_scatter(bkc_ref, bvc_ref, bkvs_ref, &ks) && L4->submit(1);
+
+        const bool direct_kv = (pb + S <= cap);
+        CcBuf *kc_dst = direct_kv ? bkc_new : bkc_sp;
+        CcBuf *vc_dst = direct_kv ? bvc_new : bvc_sp;
+        int ok_new = L4->begin();
+        if (cs.local) {
+            ok_new = ok_new && L4->ink2_kv_sconv_prep_pf(bxkv, bprm, bring_in, bring_out, bring_in, bring_out,
+                                                        kc_dst, vc_dst, S, KV, CK, vs, (int)o_cw0, (int)o_cw1,
+                                                        0, kvo * nh, pb, cap, fc, qk_thr, eps);
+        } else {
+            ok_new = ok_new && L4->ink2_kv_dconv_prep_pf(bxkv, bdk, bdv, bprm, bring_in, bring_out, bring_in, bring_out,
+                                                        kc_dst, vc_dst, S, KV, CK, vs, (int)o_cw0, (int)o_cw1,
+                                                        0, kvo * nh, pb, cap, fc, qk_thr, eps);
+        }
+        ok_new = ok_new && L4->ink2_qr_clip_pf(bq_new, br_new, bprm, S, H, (int)o_qc, (int)o_rc, qk_thr, rel_thr) &&
+                 L4->ink2_relattn_pf(bq_new, bkc_new, bvc_new, kc_dst, vc_dst, bo_new, br_new, bprm, btau, bgt, &ra);
+        if (!direct_kv && S < cap) {
+            ok_new = ok_new && L4->ink2_kv_ring_merge(bkc_new, bvc_new, kc_dst, vc_dst, S, KV, pb, cap);
+        }
+        ok_new = ok_new && L4->submit(1);
+        CcBuf *bkc_fin = (!direct_kv && S == cap) ? kc_dst : bkc_new;
+        CcBuf *bvc_fin = (!direct_kv && S == cap) ? vc_dst : bvc_new;
+
+        char tag[112];
+        snprintf(tag, sizeof tag, "attn-out loc=%d S=%d pb=%d cap=%d", cs.local, S, pb, cap);
+        check_bits(down(bo_ref, 0, (size_t)S * H * hd), down(bo_new, 0, (size_t)S * H * hd), ok_ref && ok_new, tag);
+        snprintf(tag, sizeof tag, "attn-kc  loc=%d S=%d pb=%d cap=%d", cs.local, S, pb, cap);
+        check_bits(down(bkc_ref, 0, (size_t)KV * cap * hd), down(bkc_fin, 0, (size_t)KV * cap * hd), ok_ref && ok_new, tag);
+        snprintf(tag, sizeof tag, "attn-vc  loc=%d S=%d pb=%d cap=%d", cs.local, S, pb, cap);
+        check_bits(down(bvc_ref, 0, (size_t)KV * cap * hd), down(bvc_fin, 0, (size_t)KV * cap * hd), ok_ref && ok_new, tag);
+        snprintf(tag, sizeof tag, "attn-ring loc=%d S=%d pb=%d", cs.local, S, pb);
+        check_bits(down(bring_ref, 0, ring_init.size()), down(bring_out, 0, ring_init.size()), ok_ref && ok_new, tag);
+
+        CcBuf *all[] = {bprm, bxkv, bgt, btau, bdk, bdv, bq_ref, br_ref, bq_new, br_new, bkvs_ref,
+                        bkc_ref, bvc_ref, bkc_new, bvc_new, bkc_sp, bvc_sp, bring_ref, bring_in, bring_out, bo_ref, bo_new};
+        for (CcBuf *b : all) L4->free(b);
+    }
+#ifdef _WIN32
+    _putenv_s("COLI_CUDA_INK2_PREFILL_FLASH_ATTN", saved_flash_attn.c_str());
+#else
+    if (saved_flash_attn.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN");
+    else setenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN", saved_flash_attn.c_str(), 1);
+#endif
 }
 
 static void test_moe_tiles_bits(void) {
@@ -1317,6 +1696,7 @@ static void test_norm_fuse_bits(void) {
 
 
 static void test_public_attention(void);
+static void test_single_attention(void);
 static void test_public_rows(void);
 static int test_single_fusions(void);
 
@@ -1342,7 +1722,7 @@ int main(void) {
     printf(fails ? "hip-inkc-check: %d FAILED\n" : "hip-inkc-check: public ops passed\n", fails);
     return fails ? 1 : 0;
 #endif
-    if (!L4 || L4->size < sizeof *L4) {
+    if (!L4 || L4->size < sizeof *L4 || T->relattn == L4->relattn) {
         printf("cuda-inkc-check: missing separate public and private Inkling-2 attention launchers\n"); return 1;
     }
     if (getenv("INK2_PF_PROJ_ONLY") && *getenv("INK2_PF_PROJ_ONLY") == '1') {
@@ -1381,7 +1761,42 @@ int main(void) {
         printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
         return fails ? 1 : 0;
     }
+    if (getenv("INK2_PF_ATTN_RACE") && *getenv("INK2_PF_ATTN_RACE") == '1') {
+        printf("prefill relattn racecheck (glob long, glob LPT/L2, slid mt16/mt8 — all branches)\n");
+        test_relattn_mini_bits(65,   140, 128,  128, 64, 1); /* slid mt8: wrap + relp + non-relp + partial + full16 */
+        test_relattn_mini_bits(208,  140, 128,  128, 64, 1); /* slid mt16: wrap + relp + non-relp + partial + full16 */
+        test_relattn_mini_bits(65,     0,   0,  256, 64, 1); /* glob LPT */
+        test_relattn_mini_bits(65,   140,   0,  256, 64, 1); /* glob L2-share: relp + non-relp + both_full + partial */
+        test_relattn_mini_bits(513, 2048,   0, 2600, 64, 1); /* glob long: fast_lin + relp + non-relp + V0 overlap + partial */
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
+    if (getenv("INK2_PF_ATTN_ONLY") && *getenv("INK2_PF_ATTN_ONLY") == '1') {
+        printf("prefill relattn (glob long, glob LPT/L2, slid mt16/mt8) bit-exact\n");
+        test_relattn_mini_bits(65,   1024, 1024, 1024, 1024, 1); /* slid mt8 min S > 64 */
+        test_relattn_mini_bits(130,  1016, 1024, 1024, 1024, 1); /* slid mt8 crossing window + wrapped */
+        test_relattn_mini_bits(131,  2048, 1024, 1024, 1024, 1); /* slid mt8 Chat 8 tail sink=1 */
+        test_relattn_mini_bits(131,  2048, 1024, 1024, 1024, 0); /* slid mt8 Chat 8 tail sink=0 */
+        test_relattn_mini_bits(131,  1500, 1024, 1000, 1024, 1); /* slid mt8 non-pow2 cap (cap_mask==-1) */
+        test_relattn_mini_bits(293,  2048, 1024, 1024, 1024, 1); /* slid mt16 Chat 2 tail */
+        test_relattn_mini_bits(513,  1500, 1024, 1000, 1024, 1); /* slid mt16 non-pow2 cap */
+        test_relattn_mini_bits(1024,  300, 1024, 1024, 1024, 1); /* slid mt16 mixed cache+step */
+        test_relattn_mini_bits(1024, 1536, 1024, 1024, 1024, 1); /* slid mt16 wrapped ring */
+        test_relattn_mini_bits(131,     0,    0,  512, 1024, 1); /* glob LPT partial tile */
+        test_relattn_mini_bits(512,     0,    0,  648, 1024, 1); /* glob LPT 512 global */
+        test_relattn_mini_bits(512,     0, 1024, 1024, 1024, 1); /* glob LPT 512 sliding no_slide */
+        test_relattn_mini_bits(1024,    0,    0, 2048, 1024, 1); /* glob LPT 1024 pb=0 */
+        test_relattn_mini_bits(1024, 1024,    0, 3072, 1024, 1); /* glob L2-share 1024 pb=1024 (faster than glob long here) */
+        test_relattn_mini_bits(293,  2048,    0, 3072, 1024, 1); /* glob L2-share Chat 2 global tail */
+        test_relattn_mini_bits(131,  2048,    0, 3072, 1024, 0); /* glob L2-share Chat 8 global tail sink=0 */
+        test_relattn_mini_bits(513,  2048,    0, 2700, 1024, 1); /* glob long partial tile + dist<ext & dist>=ext */
+        test_relattn_mini_bits(1024, 2048,    0, 4096, 1024, 1); /* glob long 4.000-wave sink=1 */
+        test_relattn_mini_bits(1024, 2048,    0, 4096, 1024, 0); /* glob long 4.000-wave sink=0 */
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
     test_public_attention();
+    test_single_attention();
     test_public_rows();
     return test_single_fusions();
 }
@@ -1399,6 +1814,28 @@ static void test_public_attention(void) {
     test_relattn(2, 9, 0, 64, 256, 64, 8, 1);
     test_relattn(1, 1500, 0, 1501, 128, 16, 512, 1);   /* a decode step at 1500 positions: twelve tiles split and joined */
     test_relattn(8, 700, 0, 708, 64, 8, 64, 0);
+}
+static void test_single_attention(void) {
+    test_relattn_mini_bits(1, 64, 1024, 1024, 1024, 1);      /* sliding decode pos < 128 (do_split + nc_live=1) */
+    test_relattn_mini_bits(1, 127, 0, 256, 1024, 1);         /* global decode pos=127 (non-split) */
+    test_relattn_mini_bits(1, 128, 0, 256, 1024, 1);         /* global decode pos=128 (split nc=2) */
+    test_relattn_mini_bits(1, 1500, 1024, 1024, 1024, 1);    /* sliding decode wrapped ring */
+    test_relattn_mini_bits(1, 1500, 0, 1600, 1024, 1);       /* global decode dist >= ext */
+    test_relattn_mini_bits(64, 0, 1024, 1024, 1024, 1);      /* MT=4 short prompt */
+    test_relattn_mini_bits(130, 1016, 1024, 1024, 1024, 1);  /* slid mt8 crossing window=1024 boundary + wrapped ring */
+    test_relattn_mini_bits(131, 2048, 1024, 1024, 1024, 1);  /* slid mt8 Chat 8 tail */
+    test_relattn_mini_bits(131, 1500, 1024, 1000, 1024, 1);  /* slid mt8 non-pow2 cap */
+    test_relattn_mini_bits(293, 2048, 1024, 1024, 1024, 1);  /* slid mt16 Chat 2 tail */
+    test_relattn_mini_bits(293, 2048, 0, 3072, 1024, 1);     /* glob L2-share Chat 2 global tail */
+    test_relattn_mini_bits(512, 0, 0, 648, 1024, 1);         /* glob LPT r03 global prompt */
+    test_relattn_mini_bits(512, 0, 1024, 1024, 1024, 1);     /* glob r03 sliding prompt (pos+S <= window) */
+    test_relattn_mini_bits(513, 2048, 0, 2700, 1024, 1);     /* glob long partial last tile + dist >= ext + dist < ext */
+    test_relattn_mini_bits(1024, 0, 0, 2048, 1024, 1);       /* glob LPT S=1024 pb=0 */
+    test_relattn_mini_bits(1024, 1024, 0, 3072, 1024, 1);    /* glob L2-share S=1024 pb=1024 */
+    test_relattn_mini_bits(1024, 2048, 0, 4096, 1024, 1);    /* glob long S=1024 4.000-wave global (fast_lin + dist>=ext + sink=1) */
+    test_relattn_mini_bits(1024, 2048, 0, 4096, 1024, 0);    /* glob long S=1024 sink=0 */
+    test_relattn_mini_bits(513, 1500, 1024, 1024, 1024, 1);  /* slid sliding wrapped ring */
+    test_relattn_mini_bits(1024, 1500, 1024, 1024, 1024, 1); /* slid S=1024 sliding wrapped ring */
 }
 static void test_public_rows(void) {
     /* the tiles' blocks: Inkling-2-Mini's heads (24 over 8), one, two and four heads a KV head, a window sliding
@@ -1437,6 +1874,7 @@ static void test_public_rows(void) {
     test_dconv(2, 16, 4, 3, 1); test_dconv(8, 128, 4, 1, 1); test_dconv(1, 8, 9, 5, 4); test_dconv(3, 4, 1, 2, 2);
 }
 static int test_single_fusions(void) {
+    test_fusions_bits();
     printf("mix bit-exact\n");
     test_mix_bits();
     printf("prefill projections/loopgate/mix3norm bit-exact\n");
