@@ -56,6 +56,33 @@ The reference's margins are checked when it is made: logits at least 1.15 apart 
 every emitted position, the router's top-k boundary at least 2.8e-4 apart at every
 token and layer.
 
+## The real checkpoint
+
+`tools/ergo_real_check.py` holds the engine to transformers' Ergo on the release's own
+first shards (the embedding, the head and layers 0 to 3: the dense layer, two sliding MoE
+layers and the first global one), maintainer-run: transformers builds the truncated model on
+the meta device and loads each non-expert weight under the name its own conversion rules for
+`ergo` give it; the experts are dequantized when routed (256 of a layer are 68 GB at f32).
+13 prompt tokens:
+
+| `ERGO_DENSE_BITS` | argmax | max logit difference | of the logit range | max KL |
+|---|---|---|---|---|
+| 0 (BF16 as released) | 13/13 | 2.7e-05 | 7.1e-07 | 2.3e-11 |
+| 8 (int8 per row, the default) | 13/13 | 0.71 | 1.9e-02 | 6.6e-03 |
+
+## The tokenizer
+
+Ergo's `tokenizer.json` is a SentencePiece-style BPE: a Replace normalizer turns spaces
+into U+2581, there is no pre-tokenizer (the text between two added tokens is one word),
+the merges run over characters, and a character the vocabulary lacks becomes its bytes'
+`<0xXX>` tokens. Control tokens (`<ctrl0>` ... `<ctrl100>`, `<bos>`, `<eos>`) are matched on
+the raw text, the runs of U+2581, newlines and tabs and the HTML tags after the normalizer.
+`tok.h` reads that shape (`spm`): the merges by a heap, so a long paragraph is O(n log n).
+On Ergo's own `tokenizer.json` against HF on 79 strings (multilingual, emoji, code, control
+tokens, space runs, a 2,000-word span): 79/79 identical, every one decoded back.
+`tests/test_tok_spm.c` keeps it on a tiny tokenizer of the same shape
+(`tools/make_spm_tok_fixture.py`).
+
 ## Variables
 
 See [ENVIRONMENT.md](ENVIRONMENT.md#ergo-engine-ergo).
