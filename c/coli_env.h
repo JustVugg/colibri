@@ -76,6 +76,7 @@ typedef enum { CE_BOOL, CE_INT, CE_FLOAT, CE_STR, CE_PATH } ColiEnvType;
 #define CE_LAYA     0x800
 #define CE_GLINER   0x1000
 #define CE_HY4      0x2000
+#define CE_ERGO     0x4000
 /* CE_ALL is retained for declarations shared by the original four engines.
  * New rows use explicit engine masks derived from their actual call sites. */
 #define CE_ALL      (CE_COLIBRI | CE_KIMI | CE_INKLING | CE_OLMOE)
@@ -390,13 +391,13 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_SPEC_GATE", CE_INT, CE_COLIBRI | CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_SSD_FAST_GBS",                CE_FLOAT , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_TEAM_PIN", CE_BOOL, CE_GLM53 | CE_DSV41, 0, NULL},
-    {"COLI_TEMP", CE_FLOAT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_MIMO | CE_HY4, CE_LAUNCHER, NULL},
+    {"COLI_TEMP", CE_FLOAT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_MIMO | CE_HY4 | CE_ERGO, CE_LAUNCHER, NULL},
     {"COLI_TIER_PF_ASYNC", CE_BOOL, CE_GLM53 | CE_DSV41, 0, NULL},
     {"COLI_TIMERS",                      CE_STR   , CE_QWEN | CE_QWEN38                             , 0             , NULL},
     {"COLI_TRAIN_METAL_MIN", CE_INT, 0, 0, NULL},
     {"COLI_TRUNK_PROBE", CE_BOOL, CE_QWEN, 0, NULL},
     {"COLI_TUI_SIXEL", CE_STR, 0, 0, NULL},
-    {"COLI_USAGE", CE_STR, CE_GLM53 | CE_KIMI | CE_OLMOE | CE_QWEN38 | CE_QWEN | CE_DSV41 | CE_MIMO | CE_HY4, 0, NULL},
+    {"COLI_USAGE", CE_STR, CE_GLM53 | CE_KIMI | CE_OLMOE | CE_QWEN38 | CE_QWEN | CE_DSV41 | CE_MIMO | CE_HY4 | CE_ERGO, 0, NULL},
     {"COLI_USAGE_DECAY", CE_FLOAT, CE_COLIBRI | CE_DSV4 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN38 | CE_QWEN | CE_DSV41 | CE_MIMO, 0, NULL},
     {"COLI_USAGE_START", CE_STR, CE_COLIBRI | CE_DSV4 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN38 | CE_QWEN | CE_DSV41 | CE_MIMO, 0, NULL},
     {"COLI_V4_AUTOPIN",                  CE_BOOL  , CE_DSV4                                         , 0             , NULL},
@@ -585,7 +586,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COUPLE",                           CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"COUPLE_D",                         CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COUPLE_K",                         CE_INT   , CE_COLIBRI                                      , 0             , NULL},
-    {"CTX", CE_INT, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_OLMOE | CE_MIMO | CE_HY4, 0, NULL},
+    {"CTX", CE_INT, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_OLMOE | CE_MIMO | CE_HY4 | CE_ERGO, 0, NULL},
     {"CTX_MAX",                          CE_STR   , CE_INKLING                                      , 0             , NULL},
     {"CUDA_DENSE",                       CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"CUDA_EXPERT_GB",                   CE_FLOAT , CE_COLIBRI | CE_QWEN | CE_QWEN38 | CE_DSV4, CE_LAUNCHER      , NULL},
@@ -687,6 +688,15 @@ static const ColiEnvVar coli_env_table[] = {
     {"DUMP", CE_STR, CE_QWEN | CE_QWEN38 | CE_COLIBRI | CE_INKLING | CE_OLMOE | CE_DSV4 | CE_GLM53 | CE_DSV41, 0, NULL},
     {"DUMP_LAYERS",                      CE_STR   , CE_QWEN                                         , 0             , NULL},
     {"ENC_DEBUG",                        CE_STR   , CE_QWEN | CE_QWEN38                             , 0             , NULL},
+    {"ERGO_CAP", CE_INT, CE_ERGO, 0, NULL},
+    {"ERGO_CHUNK", CE_INT, CE_ERGO, 0, NULL},
+    {"ERGO_CTX", CE_INT, CE_ERGO, 0, NULL},
+    {"ERGO_DENSE_BITS", CE_INT, CE_ERGO, 0, NULL},
+    {"ERGO_DIRS", CE_PATH, CE_ERGO, 0, NULL},
+    {"ERGO_LAYERS", CE_INT, CE_ERGO, 0, NULL},
+    {"ERGO_LOGITS", CE_STR, CE_ERGO, 0, NULL},
+    {"ERGO_READ_THREADS", CE_INT, CE_ERGO, 0, NULL},
+    {"ERGO_TRACE", CE_STR, CE_ERGO, 0, NULL},
     {"EXPERT_BUDGET",                    CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"EXPERT_BUDGET_EXPERIMENTAL",       CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"EXPERT_DROP",                      CE_INT   , CE_OLMOE                                        , 0             , NULL},
@@ -998,11 +1008,11 @@ static const ColiEnvVar coli_env_table[] = {
     {"SCHEMA",                           CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"SCORE",                            CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"SCORE_PREFIX",                     CE_INT   , CE_COLIBRI                                      , 0             , NULL},
-    {"SEED", CE_INT, CE_COLIBRI | CE_DSV41 | CE_INKLING | CE_MIMO | CE_QWEN | CE_QWEN38, 0, NULL},
+    {"SEED", CE_INT, CE_COLIBRI | CE_DSV41 | CE_INKLING | CE_MIMO | CE_QWEN | CE_QWEN38 | CE_ERGO, 0, NULL},
     {"SERVE", CE_INT, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_QWENIMAGE | CE_MIMO | CE_LAYA | CE_GLINER | CE_HY4, CE_LAUNCHER, NULL},
     {"SERVE_BATCH",                      CE_INT   , CE_COLIBRI | CE_GLM53 | CE_OLMOE, CE_LAUNCHER             , NULL},
     {"SMOOTH",                           CE_FLOAT , CE_OLMOE | CE_QWEN                              , 0             , NULL},
-    {"SNAP", CE_STR, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_MIMO | CE_LAYA | CE_GLINER | CE_HY4, CE_LAUNCHER, NULL},
+    {"SNAP", CE_STR, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_MIMO | CE_LAYA | CE_GLINER | CE_HY4 | CE_ERGO, CE_LAUNCHER, NULL},
     {"SNAP_MIRROR",                      CE_STR   , CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53, 0             , NULL},
     {"SPEC",                             CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"SPEC_PIN",                         CE_INT   , CE_COLIBRI                                      , 0             , NULL},
@@ -1171,7 +1181,7 @@ static int coli_env_launcher_only(const char *n) {
 static int coli_env_is_ours(const char *n) {
     static const char *const prefixes[] = {
         "COLI_", "COLIBRI_", "K3_", "KIMI_", "INK_", "GLM53_",
-        "Q38_", "Q36_", "QWEN_", "QWEN36_", "QWENIMAGE_", "QIV_", "DSV4_", "V4_", "V41_", "MIMO_"
+        "Q38_", "Q36_", "QWEN_", "QWEN36_", "QWENIMAGE_", "QIV_", "DSV4_", "V4_", "V41_", "MIMO_", "ERGO_"
     };
     for (unsigned i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i)
         if (!strncmp(n, prefixes[i], strlen(prefixes[i]))) return 1;

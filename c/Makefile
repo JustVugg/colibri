@@ -1856,6 +1856,25 @@ endif
 deepseek_v41$(EXE): deepseek_v41.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
 	$(CC) $(CFLAGS) deepseek_v41.c $(CUDA_OBJ) $(VK_OBJ) -o deepseek_v41$(EXE) $(LDFLAGS)
 
+# Amazon Ergo (1.1T, 55B active): one file reading the MXFP4 release as it is -- the
+# routed experts streamed per layer (four reads an expert), the dense part resident.
+ifneq ($(EXE),)
+.PHONY: ergo
+ergo: ergo$(EXE)
+endif
+ergo$(EXE): ergo.c .build-config
+	$(CC) $(CFLAGS) ergo.c -o ergo$(EXE) $(LDFLAGS)
+
+# Tiny Ergo fixture + transformers oracle, the MiMo pattern: the generator is numpy and
+# deterministic; ref.json is committed and comes from transformers' own Ergo code
+# (tools/make_ergo_ref.py, maintainer-run, SHA-256-pinned), so CI needs neither torch
+# nor network.
+.PHONY: ergo-tiny-generate ergo-tiny-check
+ergo-tiny-generate:
+	$(PYTHON) tools/make_ergo_tiny.py --output ./ergo_tiny --force
+ergo-tiny-check: ergo-tiny-generate ergo$(EXE)
+	$(PYTHON) tests/ergo_tiny_harness.py --binary ./ergo$(EXE) --fixture ./ergo_tiny
+
 # Xiaomi MiMo-V2.6 (Flash 309B, Pro 1.02T): one file plus its ViT header, reading the
 # release as it is -- MXFP4 experts streamed per layer, FP8/BF16 dense resident.
 ifneq ($(EXE),)

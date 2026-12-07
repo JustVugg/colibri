@@ -1,0 +1,61 @@
+# Amazon Ergo
+
+Amazon's Ergo (`Amazon-FMR/Ergo`, 1.1T parameters, 55B active a token) runs on
+`ergo`, an engine of its own that reads the released MXFP4 checkpoint (626 GB) as
+it is: no conversion step.
+
+## The model
+
+64 layers, hidden size 8192, a vocabulary of 262,144.
+
+- **Attention.** GQA, 64 query heads over 8 KV heads of 128, one fused `[Q | K | V]`
+  projection, an RMSNorm per head on q and k. Every fourth layer (3, 7, ..., 63)
+  attends to the whole context with no position embedding at all; the others see the
+  last 512 positions, themselves included, with RoPE (theta 1e6) on interleaved pairs
+  `(x[2i], x[2i+1])`, the angles in double.
+- **Sandwich norms and residual gates.** Each branch has an RMSNorm before and after
+  it, and joins the residual stream through a gate per channel:
+  `sig(w) * branch + sqrt(1 + sig(w)) * exp(-softplus(w) / 2) * residual`.
+- **MLPs.** `relu(x)^2`, not gated. Layer 0 is dense (32,768). Layers 1 to 63 route
+  each token to 8 of 256 experts (4,096) and through a shared expert (8,192); every
+  expert's output and the shared one go through an RMSNorm of their own before the sum.
+- **Router.** Sigmoid scores; a bias picks the top 8 but does not weigh them; the 8
+  scores are renormalised and scaled by sqrt(8).
+- **Norms.** `rms_norm_eps` is 1e-12.
+
+## The checkpoint as it is
+
+| tensors | dtype | layout |
+|---|---|---|
+| `tok_embeddings` | F32 | `[262144, 8192]`, 8 GiB: the engine reads a row a token from disk |
+| `output` (the head), `wqkv`, `wo`, the layer-0 MLP | BF16 | `[out, in]` |
+| `gate_kernel` (router), `shared_up_proj`, `shared_down_proj` | BF16 | stored `(in, out)`, transposed at load |
+| norms, `*_residual.scale`, `router_bias`, the expert output norms | F32 | |
+| `up_proj` + `up_proj_scale`, `down_proj` + `down_proj_scale` | U8 | MXFP4: one tensor a projection for a layer's 256 experts |
+
+The experts' MXFP4 layout was checked on the release, layer 1, expert 0, against the
+same expert in `Ergo-bf16`: rows are outputs, the low nibble is the even input, one
+e8m0 byte per 32 inputs (`2^(s - 127)`). Decoded that way, both projections are within
+the MXFP4 grid of the BF16 weights (relative L2 0.11 and 0.12, correlation 0.993); with
+the nibbles swapped they are not (1.31 and 1.41). An expert is four reads (codes and
+scales of each projection), 34 MiB.
+
+## Verified
+
+`make ergo-tiny-check` (`tests/ergo_tiny_harness.py`): a tiny Ergo in the release's
+layout (`tools/make_ergo_tiny.py`: 4 layers, the last one global, a window of 8,
+16 experts top 4), against the tokens of transformers' own Ergo code
+(`tools/make_ergo_ref.py`, `models/ergo/modeling_ergo.py` pinned by SHA-256; it loads
+the fixture through the library's own conversion for `ergo`, the renames and the
+transposes). Greedy and teacher-forced tokens, the same tokens from the native BF16
+dense path, an expert cache that evicts at every layer and prefill blocks of 3 and 1,
+bit-identical logits across block sizes, and a corrupted expert scale that must change
+the output.
+
+The reference's margins are checked when it is made: logits at least 1.15 apart at
+every emitted position, the router's top-k boundary at least 2.8e-4 apart at every
+token and layer.
+
+## Variables
+
+See [ENVIRONMENT.md](ENVIRONMENT.md#ergo-engine-ergo).

@@ -997,6 +997,22 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `PF_AHEAD` | on | qwen36 with a GGUF: while a prompt step computes a chunk of experts, the PILOT pool reads the next chunk's misses (`PF_CHUNK`). `0`: off. |
 | `PILOT_THREADS` | `1` | qwen36: the threads of the PILOT prefetch pool, which share its queue (clamped to [1, 16]). |
 
+## Ergo engine (`ergo`)
+
+[Amazon Ergo](ergo.md), read from its MXFP4 release as it is.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ERGO_DENSE_BITS` | 8 | Ergo: 8 keeps the dense weights as int8 per row (Ergo's dense part is 37 GiB at BF16), not exact; 0 keeps them as released (BF16), exact; 32 is f32, the oracle's configuration. |
+| `ERGO_READ_THREADS` | 8 | Ergo: parallel expert reads per layer. |
+| `ERGO_CHUNK` | 64 | Ergo: prompt tokens per prefill block. |
+| `ERGO_CTX` | `CTX`, else 8192 | Ergo: context the KV cache is sized for, capped by the checkpoint. |
+| `ERGO_CAP` | 64 | Ergo: expert cache slots per layer when no argument gives one; never below one routing step. |
+| `ERGO_LAYERS` | unset | Ergo, checking: only the first N layers, then the final norm and the head (a truncated model compared with transformers on the real weights), never an answer. |
+| `ERGO_LOGITS` | unset | Ergo, oracle: dump every prompt position's logits (f32) to this file. |
+| `ERGO_TRACE` | unset | Ergo, oracle: dump the residual after every sublayer of the first block. |
+| `ERGO_DIRS` | unset | Ergo: extra directories holding shards. |
+
 ## OLMoE engine (`olmoe`)
 
 Read **only** by `c/olmoe.c`. This is the sister engine used for streaming-cache research, so most of these are experiment knobs.
