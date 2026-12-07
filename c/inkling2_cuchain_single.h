@@ -708,6 +708,7 @@ static int ink2cc_forward_single(Model *m, float *xh, const int *ids, int S, int
     Ink2CuChain *ch = ink2cc_setup(m);
     if (!ch || ch->failed) return 0;
     ch->kvs_pend = 0; ch->kvs_defer = 0;   /* nothing pending from a lost frame */
+    if (ch->graph_frame && (S != 1 || want_x)) ink2cc_drop_graph(ch);
     const int use_gpu_emb = (ids != NULL && ch->emb_q8 != NULL && ch->emb_rows > 0 && ink2_prefill_bf16_on());
     if (!use_gpu_emb && !xh) return 0;
     Cfg *c = &m->c; int D = c->hidden, L = c->n_layers, E = c->n_experts, K = c->topk, blkn = c->res_block > 0 ? c->res_block : 1;
@@ -775,7 +776,35 @@ static int ink2cc_forward_single(Model *m, float *xh, const int *ids, int S, int
         const int lp = c->loop_p > 1, ls = lp ? c->loop_s : L, le = lp ? c->loop_e : L, nl_loop = le - ls;
         const int steps = L + (lp ? (c->loop_p - 1) * nl_loop : 0);
         const int last = c0 + n == S;
-        int ok = 1;
+        const int graph_ok = ch->graph_ops && ch->ids_up && S == 1 && lazy && !want_x && dmoe && D == 2304 &&
+                             ink2cc_fusions_wanted() && !ink2_gq_exact() && !memchr(ch->dm_on, 0, (size_t)L);
+        int recording = 0, ok = 1;
+        if (graph_ok) {
+            CcStats st;
+            cc_stats(&st);
+            /* The first eager pass warms the current attention grid and its scratch. Other
+             * chain frames or expert table changes can replace storage used by a capture. */
+            if (!ch->graph_frame || st.frames != ch->graph_frame + 1 || pb != ch->graph_next ||
+                pb % 128 == 0 || ch->graph_epoch != ch->dm_epoch) {
+                ink2cc_drop_graph(ch);
+            } else {
+                /* The input embedding already consumed ids_up on this stream. */
+                if (!cc_write(ch->ids_up, 0, &pb, sizeof(pb))) goto lost;
+                if (ch->graph) {
+                    if (!ch->graph_ops->ink2_graph_launch(ch->graph)) goto lost;
+                    ch->graph_replays++;
+                    ndq = steps;  /* the same device-resident visits, in the same dq order */
+                } else {
+                    recording = ch->graph_ops->ink2_graph_begin(ch->ids_up);
+                    if (!recording) { ch->graph_declines++; ch->graph_ops = NULL; }
+                }
+            }
+            ch->graph_frame = st.frames;
+            ch->graph_epoch = ch->dm_epoch;
+            ch->graph_next = pb + 1;
+            if (ch->graph) goto decode_queued;
+        } else if (ch->graph_frame) ink2cc_drop_graph(ch);
+record_layers:
         ndq = 0;
         int pending = 0, B = 0, pi = 0, pv = 0, preB = 0, nprev = 0, prev_dev = 0, loop_prep_ok = 0;
         CcBuf *res_cur = ch->res;
@@ -1219,6 +1248,22 @@ static int ink2cc_forward_single(Model *m, float *xh, const int *ids, int S, int
                      cc_matmul(ch->t_lm, ch->fin, 0, ch->outd, 0, 1);
             }
         }
+        if (recording) {
+            ch->graph = ch->graph_ops->ink2_graph_end(ok && ndq == steps);
+            recording = 0;
+            if (!ch->graph) {
+                if (cc_lost()) goto lost;
+                /* None of the captured commands executed. Record this token once, eagerly. */
+                ch->graph_declines++;
+                ch->graph_ops = NULL;
+                ch->kvs_pend = ch->kvs_defer = 0;   /* discard any scatter recorded but never run */
+                ok = 1;
+                goto record_layers;
+            }
+            ch->graph_captures++;
+            ok = ch->graph_ops->ink2_graph_launch(ch->graph);
+        }
+decode_queued:
         /* This frame's kernels are already queued. Count the previous frame before its
          * mapped host IDs can be overwritten, while the GPU executes this one. */
         if (ch->dm_pending) ink2cc_flush_books(m);

@@ -452,3 +452,47 @@ static CcBuf *cc_buf_view_(CcBuf *view, CcBuf *base, size_t byte_off, size_t byt
     view->down_seq = 0;
     return view;
 }
+
+/* ---- the decode's CUDA graph --------------------------------------------------------------------- */
+
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+static int cc_ink2_graph_begin_(CcBuf *position) {
+    CcCtx *c = live();
+    if (!c || !c->in_frame || c->capturing || c->ink2_graph_pos || !position || position->dev != c->device ||
+        position->kind != CC_DEV || position->bytes < sizeof(int)) return 0;
+    if (cudaStreamBeginCapture(c->stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    c->cap_broke = 0;
+    c->ink2_graph_pos = (const int *)fp(position);
+    return 1;
+}
+static void *cc_ink2_graph_end_(int keep) {
+    CcCtx *c = cur();
+    if (!c || !c->ink2_graph_pos) return nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cudaError_t e = cudaStreamEndCapture(c->stream, &graph);
+    c->ink2_graph_pos = nullptr;
+    if (graph) {
+        if (e == cudaSuccess && keep && !c->cap_broke) {
+#if CUDART_VERSION >= 12000
+            e = cudaGraphInstantiate(&exec, graph, 0);
+#else
+            e = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+#endif
+        }
+        cudaGraphDestroy(graph);
+    }
+    if (e != cudaSuccess) (void)cudaGetLastError();
+    return exec;
+}
+static int cc_ink2_graph_launch_(void *graph) {
+    CcCtx *c = live();
+    return c && !c->capturing && !c->ink2_graph_pos && graph && cc_ok(c, cudaGraphLaunch((cudaGraphExec_t)graph, c->stream), "ink2 decode graph");
+}
+static void cc_ink2_graph_free_(void *graph) {
+    cudaGraphExecDestroy((cudaGraphExec_t)graph);
+}
+#endif

@@ -3671,6 +3671,7 @@ static inline void cc_relattn_carve_init(CcCtx *c) {
 
 static int cc_relattn_adec_ensure(CcCtx *c, size_t need) {
     if (need <= c->adec_bytes) return 1;
+    if (c->ink2_graph_pos) return 0;
     if (c->adec) {
         if (c->adec_n_old == 4) { if (!cc_ok(c, cudaStreamSynchronize(c->stream), "relattn scratch")) return 0; cc_adec_reap(c); }
         c->adec_old[c->adec_n_old++] = c->adec;
@@ -3688,7 +3689,7 @@ static int cc_relattn_impl(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *q8_o
     if (!c || !p || p->hd > 256 || p->hd < 1 || p->d_rel > 64 || p->d_rel < 0 || p->KVH < 1 || p->H % p->KVH || p->cap < 1) return 0;
     if (p->S <= 0) return 1;
     const float *gp = gate ? fp(gate) : nullptr;
-    const int *pdp = pos_dev ? (const int *)fp(pos_dev) : nullptr;
+    const int *pdp = pos_dev ? (const int *)fp(pos_dev) : c->ink2_graph_pos;
     const __half *kch = (const __half *)fp(kc), *vch = (const __half *)fp(vc);
     uint4 *q8p = nullptr;
     float *gdxp = nullptr;
@@ -3722,6 +3723,9 @@ static int cc_relattn_impl(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *q8_o
     if (fast_gqa3) cc_relattn_carve_init(c);
 #endif
     if (q8_out && (!fast_gqa3 || !q8p)) return -1;
+    /* Other kernels bake the host position into the launch arguments. */
+    if (c->ink2_graph_pos && (!q8p || !fast_gqa3 || !tiled || !split || p->S != 1 ||
+                              (!do_split && p->pos_base >= 128))) return 0;
     if (do_split) {
         const int nact = p->window > 0 && p->window < p->pos_base + p->S ? p->window : p->pos_base + p->S;
         const int nc = nc_grid > 0 ? nc_grid : (fast_on ? (nact > 0 ? (nact + 127) / 128 : 1) : nc_dev);

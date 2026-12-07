@@ -488,10 +488,43 @@ static void check_bits(const std::vector<float> &a, const std::vector<float> &b,
 
 static void test_l4_s1_fusions(void) {
     if (!(L4->ink2_caps() & CC_INK2_L4_S1_FUSIONS)) return;
+    if (L4->size < offsetof(ColiCudaInk2ChainOps, ink2_graph_free) + sizeof L4->ink2_graph_free || !L4->ink2_graph_begin) {
+        printf("  FAIL decode graph ops missing\n");
+        fails++;
+        return;
+    }
     test_relattn_mini_bits(1, 126, 0, 256, 96, 1, true);
     test_relattn_mini_bits(1, 170, 65, 65, 32, 0, true);
     test_relattn_mini_bits(1, 512, 0, 640, 256, 1, true);
     test_relattn_mini_bits(1, 1500, 1024, 1024, 1024, 1, true);
+    /* Capture once, change both the device position and KV input, and wrap the ring. */
+    {
+        const int cap = 5, hd = 128;
+        std::vector<float> ek(cap * hd), ev(cap * hd);
+        CcBuf *k = upf(ek), *v = upf(ev), *kv = L4->buf(2 * hd * sizeof(float), CC_DEV);
+        CcBuf *position = L4->buf(sizeof(int), CC_DEV);
+        CcInk2KvScatter scatter = {1, 1, hd, 0, cap, 0, hd, hd};
+        const int prev = L4->relattn_kv16(0);
+        int ok = L4->begin() && L4->ink2_graph_begin(position);
+        void *graph = nullptr;
+        if (ok) {
+            ok = L4->ink2_kv_scatter(k, v, kv, &scatter);
+            graph = L4->ink2_graph_end(ok);
+        }
+        for (int pb = 3; ok && graph && pb < 9; ++pb) {
+            auto input = fvec(2 * hd, 1.f);
+            memcpy(ek.data() + (pb % cap) * hd, input.data(), hd * sizeof(float));
+            memcpy(ev.data() + (pb % cap) * hd, input.data() + hd, hd * sizeof(float));
+            ok = L4->write(kv, 0, input.data(), input.size() * sizeof(float)) &&
+                 L4->write(position, 0, &pb, sizeof(pb)) && L4->ink2_graph_launch(graph) && L4->submit(1);
+            if (pb < 8 && ok) ok = L4->begin();
+        }
+        check_bits(ek, down(k, 0, ek.size()), ok && graph, "decode graph K ring");
+        check_bits(ev, down(v, 0, ev.size()), ok && graph, "decode graph V ring");
+        if (graph) L4->ink2_graph_free(graph);
+        L4->relattn_kv16(prev);
+        L4->free(position); L4->free(kv); L4->free(k); L4->free(v);
+    }
     {
         const int D = 2304, R = 64;
         auto weights = fvec(2 * D * R, .25f);
@@ -2502,6 +2535,28 @@ static void test_sconv_route_bits(void) {
 
 
 
+/* A refused nested capture must leave the outer owner intact. Commands recorded in a
+ * discarded graph must not run; afterwards the public graph must still work on the same stream. */
+static void test_graph_owners(void) {
+    if (!(L4->ink2_caps() & CC_INK2_L4_S1_FUSIONS)) return;
+    CcBuf *pos = upf({0.f}), *word = upf({3.f});
+    int ok = T->begin() && L4->ink2_graph_begin(pos);
+    if (ok) {
+        ok = !T->graph_begin() && T->zero(word, 0, 1);
+        void *discarded = L4->ink2_graph_end(0);
+        if (discarded) { L4->ink2_graph_free(discarded); ok = 0; }
+    }
+    ok = T->submit(1) && ok && !T->lost() && down(word, 0, 1)[0] == 3.f;
+    if (ok && T->begin() && T->graph_begin()) {
+        ok = !L4->ink2_graph_begin(pos) && T->zero(word, 0, 1);
+        int broke = 0;
+        void *g = T->graph_end(&broke);
+        ok = ok && g && !broke && T->graph_launch(g) && T->submit(1) && down(word, 0, 1)[0] == 0.f;
+        if (g) T->graph_free(g);
+    } else ok = 0;
+    check(ok ? 0 : 1, 0.5, "capture has one owner; a declined capture does not lose the device");
+    T->free(pos); T->free(word);
+}
 static void test_public_attention(void);
 static void test_single_attention(void);
 static void test_public_rows(void);
@@ -2625,6 +2680,7 @@ int main(void) {
         printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
         return fails ? 1 : 0;
     }
+    test_graph_owners();
     test_public_attention();
     test_single_attention();
     test_public_rows();

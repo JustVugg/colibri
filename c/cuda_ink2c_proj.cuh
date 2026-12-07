@@ -78,7 +78,7 @@ static int cc_ink2_qkrvag_s1(ColiCudaTensor *tq, ColiCudaTensor *tk, ColiCudaTen
     const int r = coli_cuda_ink2_qkrvag_s1_async(tq, tk, tv, tr, tag, fp(xq), fp(xk), fp(xv),
                                                  fpw(yq), fpw(ykv), fpw(ykv) + vs_off, fpw(yr), fpw(ygt), (void *)c->stream);
     if (r < 0) return -1;
-    if (!r) { c->lost = 1; return 0; }
+    if (!r) return cc_backend_failed(c);
     g_st.matmuls += 5; g_st.ops++;
     return 1;
 }
@@ -92,7 +92,7 @@ static int cc_ink2_q8_s1_preq(ColiCudaTensor *t, CcBuf *xq8, CcBuf *y) {
     if (xq8->bytes < need_q8 || (size_t)O * 4 > y->bytes) return -1;
     const int r = coli_cuda_ink2_q8_s1_preq_async(t, (const void *)fp(xq8), fpw(y), (void *)c->stream);
     if (r < 0) return -1;
-    if (!r) { c->lost = 1; return 0; }
+    if (!r) return cc_backend_failed(c);
     g_st.matmuls += 1; g_st.ops++;
     return 1;
 }
@@ -116,7 +116,7 @@ static int cc_ink2_qkrvag_s1_preq(ColiCudaTensor *tq, ColiCudaTensor *tk, ColiCu
     const int r = coli_cuda_ink2_qkrvag_s1_preq_async(tq, tk, tv, tr, tag, (const void *)fp(xq8), nmat,
                                                       fpw(yq), fpw(ykv), fpw(ykv) + vs_off, fpw(yr), fpw(ygt), (void *)c->stream);
     if (r < 0) return -1;
-    if (!r) { c->lost = 1; return 0; }
+    if (!r) return cc_backend_failed(c);
     g_st.matmuls += 5; g_st.ops++;
     return 1;
 }

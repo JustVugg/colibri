@@ -145,6 +145,7 @@ static void ink2cc_park_dev_restore(Model *m) {
     ok = ok && cc_submit(0);
     ink2cc_park_dev_drop(m);   /* cc_free waits for the copies */
     if (!ok) { ink2cc_recover(m, m->kv_len); return; }
+    ink2cc_drop_graph(ch);
     if (ch->ring_sel) memset(ch->ring_sel, 0, (size_t)4 * ch->NS);
     for (int v = 0; v < ch->NS; v++) {
         ch->dlo[v] = ch->dhi[v] = 0;
