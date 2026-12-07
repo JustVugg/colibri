@@ -216,11 +216,23 @@ __global__ static void coli_pdl_probe_k(void) {}
  * and this unit's code for it was compiled from sm_90 or later (code JIT-compiled from older
  * PTX has no wait in its kernels) */
 static inline int coli_pdl_on(void) {
-    static int env = -1;
+    static const int has_sm90 = []() -> int {
+        const char *e = std::getenv("COLI_CUDA_PDL");
+        if (e && *e == '0') return 0;
+        int nd = 0;
+        if (cudaGetDeviceCount(&nd) != cudaSuccess || nd <= 0) { (void)cudaGetLastError(); return 0; }
+        if (nd > 16) nd = 16;
+        for (int i = 0; i < nd; i++) {
+            int maj = 0;
+            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, i) == cudaSuccess && maj >= 9)
+                return 1;
+        }
+        (void)cudaGetLastError();
+        return 0;
+    }();
+    if (!has_sm90) return 0;
     static signed char on[16];
     static unsigned char known[16];
-    if (env < 0) { const char *e = std::getenv("COLI_CUDA_PDL"); env = !(e && *e == '0'); }
-    if (!env) return 0;
     int d = 0;
     if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 16) { (void)cudaGetLastError(); return 0; }
     if (!known[d]) {
