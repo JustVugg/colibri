@@ -287,7 +287,44 @@ __device__ __forceinline__ float4 ccg_h2_to_f4(unsigned u0, unsigned u1) {
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ uint32_t ccg_bf16x2(float a, float b) {
+    uint32_t u;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;\n" : "=r"(u) : "f"(a), "f"(b));
+    return u;
+}
+__device__ __forceinline__ uint32_t ccg_f16x2_to_bf16x2(uint32_t h2) {
+    const float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&h2));
+    return ccg_bf16x2(f.x, f.y);
+}
+__device__ __forceinline__ uint4 ccg_ld8_bf16(const float *p) {
+    const float4 v0 = *reinterpret_cast<const float4 *>(p);
+    const float4 v1 = *reinterpret_cast<const float4 *>(p + 4);
+    return make_uint4(ccg_bf16x2(v0.x, v0.y), ccg_bf16x2(v0.z, v0.w),
+                      ccg_bf16x2(v1.x, v1.y), ccg_bf16x2(v1.z, v1.w));
+}
+__device__ __forceinline__ uint4 ccg_ld8_bf16(const __half *p) {
+    const uint2 u0 = *reinterpret_cast<const uint2 *>(p);
+    const uint2 u1 = *reinterpret_cast<const uint2 *>(p + 4);
+    return make_uint4(ccg_f16x2_to_bf16x2(u0.x), ccg_f16x2_to_bf16x2(u0.y),
+                      ccg_f16x2_to_bf16x2(u1.x), ccg_f16x2_to_bf16x2(u1.y));
+}
+__device__ __forceinline__ void ccg_tc_ldm(uint32_t *r, const uint16_t *p) {
+    const unsigned s = (unsigned)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+__device__ __forceinline__ void ccg_tc_ldmt(uint32_t *r, const uint16_t *p) {
+    const unsigned s = (unsigned)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+__device__ __forceinline__ void ccg_bf16_mma(float *c, const uint32_t *a, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
 #endif
+__device__ __forceinline__ int ccg_tc_swz128(int r, int c) { return (r << 7) + (c ^ ((r & 7) << 3)); }
 #else
 /* the warp shuffles of the fused ops, for HIP and for CUDA */
 #define ccg_shfl_down(v, o) __shfl_down((v), (o), 32)

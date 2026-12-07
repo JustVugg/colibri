@@ -91,6 +91,12 @@ static inline int ink2_prefill_fp16_stage_on(void) {
     if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_FP16_STAGE"));
     return v;
 }
+/* COLI_CUDA_INK2_PREFILL_FLASH_ATTN=0: the prompt's attention in two passes, not one on the BF16 tensor cores */
+static inline int ink2_prefill_flash_attn_on(void) {
+    static int v = -1;
+    if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN"));
+    return v;
+}
 /* COLI_CUDA_INK2_PREFILL_F16_OPROJ=0: the output projection reads the attention in f32, not FP16 */
 static inline int ink2_prefill_f16_oproj_on(void) {
     static int v = -1;

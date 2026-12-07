@@ -1905,7 +1905,143 @@ static void test_moe_tiles_bits(void) {
     }
 }
 
+static float round_bf16_host(float x) {
+    uint32_t u;
+    memcpy(&u, &x, 4);
+    if ((u & 0x7fffffffu) <= 0x7f800000u) {
+        u += 0x00007fffu + ((u >> 16) & 1u);
+        u &= 0xffff0000u;
+    }
+    float y;
+    memcpy(&y, &u, 4);
+    return y;
+}
 
+static void test_flash_attn(void) {
+    int cc_maj = 8;
+#ifdef __CUDACC__
+    (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, 0);
+#endif
+    if (cc_maj < 8 || !L4->ink2_relattn_pf) {
+        printf("  skip tc-bf16 on sm_%d0\n", cc_maj);
+        return;
+    }
+    const char *prev_flash_attn = getenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN");
+    const std::string saved_flash_attn = prev_flash_attn ? prev_flash_attn : "";
+
+    struct TcCase { int S, pb, win, cap, ext, sink, gate, bf16_in; const char *label; };
+    const TcCase cases[] = {
+        { 512,    0,    0,  648, 1024, 1, 0, 1, "pb0-glob-512-bf16in"},
+        { 512,    0, 1024, 1024, 1024, 1, 1, 0, "pb0-slid-512-f32in"},
+        { 131, 2048, 1024, 1024, 1024, 0, 1, 0, "nw3-slid-131-sink0"},
+        {  76, 8192,    0, 8512, 1024, 1, 1, 0, "nw3-glob-76-8k"},
+        { 293, 2048, 1024, 1024, 1024, 1, 1, 0, "nw6-slid-293-chat2"},
+        {1024, 1536, 1024, 1024, 1024, 1, 1, 1, "nw6-slid-1024-wrap-bf16in"},
+        {2043, 6144,    0, 8384, 1024, 1, 1, 1, "nw6-glob-2043-after-6144-bf16in"},
+        {2043, 6144,    0, 8384, 1024, 1, 1, 0, "nw6-glob-2043-after-6144-f32in"},
+    };
+    const int H = 24, KV = 8, hd = 128, dr = 16, kvo = KV * hd;
+    const int has_kv16 = L4->size >= offsetof(ColiCudaInk2ChainOps, relattn_kv16) + sizeof L4->relattn_kv16 &&
+                         L4->relattn_kv16 != nullptr;
+
+    for (int kv_mode : {0, 1}) {
+        if (kv_mode == 1 && !has_kv16) continue;
+        if (has_kv16) L4->relattn_kv16(kv_mode);
+        for (const TcCase &cs : cases) {
+            const int S = cs.S, pb = cs.pb, cap = cs.cap, Tn = pb + S;
+            std::vector<float> q = fvec((size_t)S * H * hd, 0.9f);
+            std::vector<float> kt = fvec((size_t)Tn * kvo, 0.9f);
+            std::vector<float> vt = fvec((size_t)Tn * kvo, 0.9f);
+            std::vector<float> r = fvec((size_t)S * H * dr, 0.5f);
+            std::vector<float> relp = fvec((size_t)dr * cs.ext, 0.5f);
+            std::vector<float> gt = fvec((size_t)S * H * hd, 1.2f);
+            std::vector<float> tau((size_t)S + 8u + (size_t)S * H, 1.f);
+            for (int s = 0; s < S; s++) tau[s] = 1.f + (rnd() % 600) / 2000.f;
+            for (size_t i = 0; i < (size_t)S * H; i++) tau[S + 8 + i] = frnd() * 2.5f;
+            if (cs.bf16_in) {
+                for (float &v : q)  v = round_bf16_host(v);
+                for (float &v : kt) v = round_bf16_host(v);
+                for (float &v : vt) v = round_bf16_host(v);
+            } else if (kv_mode == 1) {
+                kv16_round(kt.data(), (int64_t)pb * kvo);
+                kv16_round(vt.data(), (int64_t)pb * kvo);
+            }
+
+            const size_t nr = (size_t)KV * cap * hd;
+            std::vector<float> kr_f(nr, 0.f), vr_f(nr, 0.f);
+            for (int t = 0; t < Tn; t++) {
+                if (kv_mode == 1 && t >= pb) break;
+                for (int h = 0; h < KV; h++) {
+                    memcpy(&kr_f[((size_t)h * cap + (t % cap)) * hd], &kt[(size_t)t * kvo + h * hd], hd * 4u);
+                    memcpy(&vr_f[((size_t)h * cap + (t % cap)) * hd], &vt[(size_t)t * kvo + h * hd], hd * 4u);
+                }
+            }
+            CcBuf *bk = nullptr, *bv = nullptr, *bkvs = nullptr;
+            size_t vs_off = (size_t)S * kvo;
+            if (kv_mode == 1) {
+                std::vector<uint16_t> kh(nr), vh(nr);
+                kv16_pack(kh.data(), kr_f.data(), (int64_t)nr);
+                kv16_pack(vh.data(), vr_f.data(), (int64_t)nr);
+                bk = L4->buf(nr * 2u, CC_DEV); bv = L4->buf(nr * 2u, CC_DEV);
+                L4->begin(); L4->write(bk, 0, kh.data(), nr * 2u); L4->write(bv, 0, vh.data(), nr * 2u); L4->submit(1);
+                std::vector<float> scr(2u * vs_off);
+                memcpy(&scr[0], &kt[(size_t)pb * kvo], vs_off * 4u);
+                memcpy(&scr[vs_off], &vt[(size_t)pb * kvo], vs_off * 4u);
+                bkvs = upf(scr);
+            } else {
+                bk = upf(kr_f); bv = upf(vr_f);
+                bkvs = bk;
+            }
+            CcBuf *bq = upf(q), *br = upf(r), *bp = upf(relp), *bt = upf(tau), *bg = cs.gate ? upf(gt) : nullptr;
+            CcBuf *bo_ref = L4->buf((size_t)S * H * hd * 4u, CC_DEV);
+            CcBuf *bo_tc1 = L4->buf((size_t)S * H * hd * 4u, CC_DEV);
+            CcBuf *bo_tc2 = L4->buf((size_t)S * H * hd * 4u, CC_DEV);
+            CcBuf *bo_off = L4->buf((size_t)S * H * hd * 4u, CC_DEV);
+            CcRelAttn pa = {S, H, KV, hd, pb, cap, cs.win, cs.ext, dr, 0, H * hd, 0, H * hd, 0, 0,
+                            0, (int)vs_off, kvo, 0, H * dr, 0, 0, 1.f / sqrtf((float)hd), cs.sink, cs.sink ? (S + 8) : 0};
+
+            setenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN", "0", 1);
+            int ok_r = L4->begin() && L4->ink2_relattn_pf(bq, bk, bv, kv_mode ? bkvs : bk, kv_mode ? bkvs : bv,
+                                                        bo_ref, br, bp, bt, bg, &pa) && L4->submit(1);
+            setenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN", "1", 1);
+            int ok_1 = L4->begin() && L4->ink2_relattn_pf(bq, bk, bv, kv_mode ? bkvs : bk, kv_mode ? bkvs : bv,
+                                                        bo_tc1, br, bp, bt, bg, &pa) && L4->submit(1);
+            int ok_2 = L4->begin() && L4->ink2_relattn_pf(bq, bk, bv, kv_mode ? bkvs : bk, kv_mode ? bkvs : bv,
+                                                        bo_tc2, br, bp, bt, bg, &pa) && L4->submit(1);
+            setenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN", "0", 1);
+            int ok_0 = L4->begin() && L4->ink2_relattn_pf(bq, bk, bv, kv_mode ? bkvs : bk, kv_mode ? bkvs : bv,
+                                                        bo_off, br, bp, bt, bg, &pa) && L4->submit(1);
+
+            std::vector<float> y_ref = down(bo_ref, 0, (size_t)S * H * hd);
+            std::vector<float> y_tc1 = down(bo_tc1, 0, (size_t)S * H * hd);
+            std::vector<float> y_tc2 = down(bo_tc2, 0, (size_t)S * H * hd);
+            std::vector<float> y_off = down(bo_off, 0, (size_t)S * H * hd);
+
+            double max_abs = 0.0;
+            for (size_t i = 0; i < y_ref.size(); i++) {
+                if (!std::isfinite(y_tc1[i])) { max_abs = 1e30; break; }
+                max_abs = fmax(max_abs, fabs((double)y_tc1[i] - (double)y_ref[i]));
+            }
+            const double rel_err = rel_to_max(y_tc1.data(), y_ref.data(), y_ref.size());
+            const double bound_abs = cs.bf16_in ? 4e-3 : 8e-3;
+            char tag[128];
+            snprintf(tag, sizeof tag, "tc-%s kv16=%d max|diff| (rel=%.2e)", cs.label, kv_mode, rel_err);
+            check(ok_r && ok_1 ? max_abs : 1e30, bound_abs, tag);
+            snprintf(tag, sizeof tag, "det-%s kv16=%d", cs.label, kv_mode);
+            check_bits(y_tc1, y_tc2, ok_1 && ok_2, tag);
+            snprintf(tag, sizeof tag, "off-%s kv16=%d", cs.label, kv_mode);
+            check_bits(y_ref, y_off, ok_r && ok_0, tag);
+
+            if (kv_mode == 1) L4->free(bkvs);
+            if (bg) L4->free(bg);
+            CcBuf *all[] = {bk, bv, bq, br, bp, bt, bo_ref, bo_tc1, bo_tc2, bo_off};
+            for (CcBuf *b : all) L4->free(b);
+        }
+    }
+    if (has_kv16) L4->relattn_kv16(0);
+    if (saved_flash_attn.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN");
+    else setenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN", saved_flash_attn.c_str(), 1);
+}
 
 
 static void test_moe_cpasync_bits(void) {
@@ -2622,6 +2758,12 @@ int main(void) {
         printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
         return fails ? 1 : 0;
     }
+    if (getenv("INK2_FLASH_ATTN_ONLY") && *getenv("INK2_FLASH_ATTN_ONLY") == '1') {
+        printf("prefill flash-relattn bf16 tensor-core qualification\n");
+        test_flash_attn();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
     if (getenv("INK2_MOE_CPASYNC_ONLY") && *getenv("INK2_MOE_CPASYNC_ONLY") == '1') {
         printf("prefill moe-mt16 4-stage cp.async + 2-stage weight prefetch + L2 xh 0-bit\n");
         test_moe_cpasync_bits();
@@ -2775,6 +2917,8 @@ static int test_single_fusions(void) {
     test_conv_kv_bits();
     printf("prefill/decode moe-mt16 repack-16x128/simt8/l2-slice bit-exact\n");
     test_moe_tiles_bits();
+    printf("prefill flash-relattn bf16 tensor-core qualification\n");
+    test_flash_attn();
     printf("prefill moe-mt16 4-stage cp.async + 2-stage weight prefetch + L2 xh 0-bit\n");
     test_moe_cpasync_bits();
     printf("prefill 0-bit embd_q8_fast + kv_prep_w4 + tcv3_ring16 + disc_qg\n");
