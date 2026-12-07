@@ -115,6 +115,7 @@ static const CuTierOps *cut_ops(void) {
 #define vkt_budget_unfilled cut_budget_unfilled
 #define vkt_dev_changes cut_dev_changes
 #define vkt_dev_count cut_dev_count
+#define vkt_dev_count_hist cut_dev_count_hist
 #define vkt_dev_entry cut_dev_entry
 #define vkt_dev_host cut_dev_host
 #define vkt_dev_table cut_dev_table

@@ -49,6 +49,7 @@
 #include "pin_pool.h"                          /* KV prefix reuse (shared) */                          /* shared routing telemetry (#700) */
 #include "serve_codec.h"
 #include "serve_budget.h"
+#include "argmax_first.h"
 #ifdef COLI_SEGMENT_ADAPTER
 #include "segment_runtime.h"
 #include "segment_adapters.h"
@@ -66,6 +67,10 @@ static int g_cuda = 0;
 static int g_ink_cuda_dev = 0;   /* GPU_DEV */
 static int g_cu_chain = 0;       /* Inkling-2's CUDA chain on (1), for prompts only (2) (inkling2_cuchain.h) */
 static int g_ink2cc_want = 0;    /* planned at the tier's start: the tier leaves its memory */
+#if defined(__AVX2__)
+#include "qwen36_cuda_profile.h"
+static int g_ink2_greedy = 0;     /* exact vector scan on L4, 2 also checks the scalar scan */
+#endif
 #endif
 #ifdef COLI_METAL
 /* Apple-GPU expert MoE (opt-in, COLI_METAL=1). Reuses colibri's batched
@@ -312,10 +317,18 @@ static inline void ink_glu(const Cfg *c, float *g, const float *u, int64_t n) {
     }
     for (int64_t i = 0; i < n; i++) g[i] = siluf(g[i]) * u[i];
 }
-/* the logits after lm_head: Inkling-2 softcaps them */
-static inline void ink2_head_post(const Cfg *c, float *lo, int64_t n) {
+/* the logits after lm_head: Inkling-2 softcaps them (bit-exact scalar tanhf, no libmvec vectorization) */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, optimize("no-tree-vectorize")))
+#elif defined(__clang__)
+__attribute__((noinline))
+#endif
+static void ink2_head_post(const Cfg *c, float *lo, int64_t n) {
     if (!c->v2 || c->logit_cap <= 0) return;
+    static int use_omp = -1;
+    if (use_omp < 0) { const char *e = getenv("COLI_INK2_HEAD_OMP"); use_omp = !(e && *e == '0'); }
     const float cap = c->logit_cap;
+    #pragma omp parallel for schedule(static) if (use_omp && n >= 16384)
     for (int64_t i = 0; i < n; i++) lo[i] = tanhf(lo[i] / cap) * cap;
 }
 
@@ -3156,6 +3169,8 @@ static void ink_vk_tier_start(Model *m) {
 static size_t ink2cc_plan_bytes(const Model *m);   /* inkling2_cuchain.h */
 static int ink2cc_wanted(const Cfg *c);             /* inkling2_cuchain.h */
 static ColiCudaTensor *ink2cc_mat(Wt *w, int I, int O);   /* inkling2_cuchain.h */
+static void ink2cc_sync_host(Model *m);             /* inkling2_cuchain.h */
+static void ink2cc_prewarm(Model *m);               /* inkling2_cuchain.h */
 /* Inkling-2 from a GGUF on the CUDA build: the attention's block-format matrices and the head on
  * the device as the file has them (cuda_bd.cuh; matmul_w reads W.cut), before the tier measures
  * what memory is left. The backend's bf16 path (load_w) takes none of them. */
@@ -3885,7 +3900,7 @@ static void ink_seq_swap(Model *m, InkSeq *q);
 #endif
 #ifdef COLI_CUDA
 #include "cuda_chain.h"
-#include "kv16.h"            /* kv16_pack: the float16 mirrors (COLI_CUDA_KV16) */
+#include "kv16.h"            /* kv16_pack / kv16_to: the float16 mirrors (COLI_CUDA_KV16) */
 #include "inkling2_cuchain.h"   /* COLI_CUDA_CHAIN: Inkling-2's on a CUDA device */
 #endif
 
@@ -3944,6 +3959,9 @@ static void ink_pin_state_free(void *v){
 }
 
 static InkPinState *ink_pin_state_save(Model *m, InkPinState *reuse){
+#ifdef COLI_CUDA
+    ink2cc_sync_host(m);
+#endif
     Cfg *c = &m->c;
     InkPinState *st = reuse;
     if (st && st->n_layers != c->n_state) { ink_pin_state_free(st); st = NULL; }
@@ -3960,9 +3978,6 @@ static InkPinState *ink_pin_state_save(Model *m, InkPinState *reuse){
             }
         }
     }
-#ifdef COLI_CUDA
-    ink2cc_sync_cs(m);
-#endif
     for (int j = 0; j < 4; j++)
         for (int i = 0; i < c->n_state; i++)
             memcpy(st->cs[j][i], m->cs[j][i],
@@ -3988,24 +4003,44 @@ static void ink_pin_state_restore(Model *m, const InkPinState *st){
 static float *step_mm(Model *m, const int *ids, int S, int pos0, int *tf_out,
                       const uint8_t *dmel, int naud) {
     Cfg *c = &m->c; int D = c->hidden;
-    float *x = falloc((int64_t)S*D);
+    const int want_x = (g_echo_k > 0 && g_echo_id && S > 1) || tf_out != NULL;
     float *arow = (dmel && naud > 0) ? falloc(D) : NULL;
     int aidx = 0, used_img = 0;
-    for (int s = 0; s < S; s++) {
-        if (arow && m->audio_norm && ids[s] == c->audio_tok && aidx < naud) {
-            audio_embed_row(m, dmel + (int64_t)aidx*c->mel_bins, x + (int64_t)s*D, arow);
-            aidx++;
-            continue;
+#ifdef COLI_CUDA
+    const int gpu_emb = (!arow && !m->img
+#ifdef COLI_VULKAN
+                         && !g_vk_chain
+#endif
+                         && ink2cc_can_gpu_embed(m, ids, S));
+#else
+    const int gpu_emb = 0;
+#endif
+    float *x = (!gpu_emb || want_x) ? falloc((int64_t)S*D) : NULL;
+    if (!gpu_emb) {
+        if (!arow && !m->img && S >= 64) {
+            #pragma omp parallel for schedule(static)
+            for (int s = 0; s < S; s++) {
+                wt_row_f32(m->embed, (int64_t)ids[s]*D, x + (int64_t)s*D, D);
+                if (m->embed_norm) rmsnorm_row(x + (int64_t)s*D, x + (int64_t)s*D, m->embed_norm, D, c->eps);
+            }
+        } else {
+            for (int s = 0; s < S; s++) {
+                if (arow && m->audio_norm && ids[s] == c->audio_tok && aidx < naud) {
+                    audio_embed_row(m, dmel + (int64_t)aidx*c->mel_bins, x + (int64_t)s*D, arow);
+                    aidx++;
+                    continue;
+                }
+                /* Inkling-2: an image placeholder takes the vision tower's next row, in place of the
+                 * (normed) embedding, as transformers' masked_scatter puts it */
+                if (m->img && ids[s] == m->vis->image_tok && m->img_next < m->img_n) {
+                    memcpy(x + (int64_t)s*D, m->img + (int64_t)(m->img_next++)*D, (size_t)D*sizeof(float));
+                    used_img = 1;
+                    continue;
+                }
+                wt_row_f32(m->embed, (int64_t)ids[s]*D, x + (int64_t)s*D, D);
+                if (m->embed_norm) rmsnorm_row(x + (int64_t)s*D, x + (int64_t)s*D, m->embed_norm, D, c->eps);
+            }
         }
-        /* Inkling-2: an image placeholder takes the vision tower's next row, in place of the
-         * (normed) embedding, as transformers' masked_scatter puts it */
-        if (m->img && ids[s] == m->vis->image_tok && m->img_next < m->img_n) {
-            memcpy(x + (int64_t)s*D, m->img + (int64_t)(m->img_next++)*D, (size_t)D*sizeof(float));
-            used_img = 1;
-            continue;
-        }
-        wt_row_f32(m->embed, (int64_t)ids[s]*D, x + (int64_t)s*D, D);
-        if (m->embed_norm) rmsnorm_row(x + (int64_t)s*D, x + (int64_t)s*D, m->embed_norm, D, c->eps);
     }
     free(arow);
 #ifdef COLI_VULKAN
@@ -4015,7 +4050,7 @@ static float *step_mm(Model *m, const int *ids, int S, int pos0, int *tf_out,
     int layer0 = 0;   /* the first layer the CPU runs */
     if (g_vk_chain) {
         chain_logit = falloc(c->unpad_vocab);
-        int took = inkc_forward(m, x, S, pos0, (g_echo_k > 0 && g_echo_id && S > 1) || tf_out != NULL, chain_logit);
+        int took = inkc_forward(m, x, S, pos0, want_x, chain_logit);
         if (took != 1) { free(chain_logit); chain_logit = NULL; }
         if (!took && !coli_prompt_broken()) inkc_cpu_step(m, pos0, S);   /* stopped: no CPU redo */
         else if (took == 2) layer0 = inkc_ran();   /* a partial chain: x is the residual after the last layer it ran */
@@ -4023,22 +4058,41 @@ static float *step_mm(Model *m, const int *ids, int S, int pos0, int *tf_out,
 #ifdef COLI_CUDA
     if (!chain_logit && g_cu_chain) {   /* Inkling-2's CUDA chain (inkling2_cuchain.h) */
         chain_logit = falloc(c->unpad_vocab);
-        int took = ink2cc_forward(m, x, S, pos0, (g_echo_k > 0 && g_echo_id && S > 1) || tf_out != NULL, chain_logit);
+        int took = ink2cc_forward(m, x, gpu_emb ? ids : NULL, S, pos0, want_x, chain_logit);
         if (took != 1) { free(chain_logit); chain_logit = NULL; }
-        if (!took && !coli_prompt_broken()) ink2cc_cpu_step(m, pos0, S);
+        if (!took && !coli_prompt_broken()) { ink2cc_sync_host(m); ink2cc_cpu_step(m, pos0, S); }
     }
 #endif
-    if (!chain_logit)
+    if (!chain_logit && !coli_prompt_broken()) {
+        if (gpu_emb) {
+            if (!x) x = falloc((int64_t)S*D);
+            #pragma omp parallel for schedule(static)
+            for (int s = 0; s < S; s++) {
+                wt_row_f32(m->embed, (int64_t)ids[s]*D, x + (int64_t)s*D, D);
+                if (m->embed_norm) rmsnorm_row(x + (int64_t)s*D, x + (int64_t)s*D, m->embed_norm, D, c->eps);
+            }
+        }
         inkling_layers_forward_range(m, x, S, pos0, layer0, c->n_layers);
+    }
 #elif defined(COLI_CUDA)
     float *chain_logit = NULL;
     if (g_cu_chain) {   /* Inkling-2's CUDA chain (inkling2_cuchain.h) */
         chain_logit = falloc(c->unpad_vocab);
-        int took = ink2cc_forward(m, x, S, pos0, (g_echo_k > 0 && g_echo_id && S > 1) || tf_out != NULL, chain_logit);
+        int took = ink2cc_forward(m, x, gpu_emb ? ids : NULL, S, pos0, want_x, chain_logit);
         if (took != 1) { free(chain_logit); chain_logit = NULL; }
-        if (!took && !coli_prompt_broken()) ink2cc_cpu_step(m, pos0, S);
+        if (!took && !coli_prompt_broken()) { ink2cc_sync_host(m); ink2cc_cpu_step(m, pos0, S); }
     }
-    if (!chain_logit) inkling_layers_forward_range(m, x, S, pos0, 0, c->n_layers);
+    if (!chain_logit && !coli_prompt_broken()) {
+        if (gpu_emb) {
+            if (!x) x = falloc((int64_t)S*D);
+            #pragma omp parallel for schedule(static)
+            for (int s = 0; s < S; s++) {
+                wt_row_f32(m->embed, (int64_t)ids[s]*D, x + (int64_t)s*D, D);
+                if (m->embed_norm) rmsnorm_row(x + (int64_t)s*D, x + (int64_t)s*D, m->embed_norm, D, c->eps);
+            }
+        }
+        inkling_layers_forward_range(m, x, S, pos0, 0, c->n_layers);
+    }
 #else
     inkling_layers_forward_range(m, x, S, pos0, 0, c->n_layers);
 #endif
@@ -4052,8 +4106,6 @@ static float *step_mm(Model *m, const int *ids, int S, int pos0, int *tf_out,
      * mel payload differs, so ids alone cannot tell two clips apart. */
     kv_prefix_record(&m->kvp, ids, pos0, S);
     if ((dmel && naud > 0) || used_img) kv_prefix_taint(&m->kvp);   /* an image's placeholders, too */
-    float *last = falloc(D);
-    float *logit = falloc(c->unpad_vocab);
     /* Lettura del prefill: un passaggio di lm_head per posizione, pagato solo
      * da chi ha chiesto il canale. La posizione p predice il token p+1; il
      * primo token fresco e predetto dalla fotografia. */
@@ -4104,8 +4156,10 @@ static float *step_mm(Model *m, const int *ids, int S, int pos0, int *tf_out,
         free(normed); free(logits);
     }
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
-    if (chain_logit) { free(x); free(last); return chain_logit; }   /* the chain's last frame ran the head */
+    if (chain_logit) { free(x); return chain_logit; }   /* the chain's last frame ran the head */
 #endif
+    float *last = falloc(D);
+    float *logit = falloc(c->unpad_vocab);
     rmsnorm_row(last, x + (int64_t)(S-1)*D, m->final_norm, D, c->eps);
     for (int d = 0; d < D; d++) last[d] /= c->mup;
     matmul_w(logit, last, m->lm_head, 1, D, c->unpad_vocab);
@@ -4127,7 +4181,7 @@ static void ink_seq_swap(Model *m, InkSeq *q) {
      * after. With places (ink2cc_conv_*) each conversation keeps its own on the card, ink2cc_mux_enter loads it: neither
      * (the Model may hold no conversation's arrays here, every one parked) */
     const int places = ink2cc_places_on(m);
-    if (!places) ink2cc_sync_cs(m);
+    if (!places) ink2cc_sync_host(m);
 #endif
     float **K = m->K, **V = m->V; int len = m->kv_len; kv_prefix p = m->kvp;
     m->K = q->K; m->V = q->V; m->kv_len = q->kv_len; m->kvp = q->kvp;
@@ -4206,6 +4260,9 @@ static void state_reset(Model *m) {
 static void kv_alloc(Model *m, int max_t) {
     Cfg *c = &m->c;
     if (m->K && max_t <= m->max_t) return;   /* reuse across prompts when big enough */
+#ifdef COLI_CUDA
+    if (m->K) ink2cc_sync_host(m);
+#endif
 
     /* GROW, DO NOT RESTART.
      *
@@ -4421,10 +4478,31 @@ static int pi_desc(const void *a, const void *b) {
     float d = ((const PI*)b)->p - ((const PI*)a)->p;
     return d > 0 ? 1 : d < 0 ? -1 : 0;
 }
-static int sample_logits(const float *logit, int n, float temp, float top_p) {
-    coli_logit_dump(logit, n);
+static int ink_argmax_scalar(const float *logit, int n) {
     int best = 0;
     for (int i = 1; i < n; i++) if (logit[i] > logit[best]) best = i;
+    return best;
+}
+
+static int ink2_greedy(const float *logit, int n, int check) {
+    const int best = argmax_first(logit, n);
+    if (check) {
+        const int ref = ink_argmax_scalar(logit, n);
+        if (best != ref) {
+            fprintf(stderr, "[CUDA] inkling2 greedy: selected %d, scalar selected %d\n", best, ref);
+            exit(1);
+        }
+    }
+    return best;
+}
+
+static int sample_logits(const float *logit, int n, float temp, float top_p) {
+    coli_logit_dump(logit, n);
+#if defined(COLI_CUDA) && defined(__AVX2__)
+    if (temp <= 0.f && g_cu_chain == 1 && g_ink2_greedy)
+        return ink2_greedy(logit, n, g_ink2_greedy == 2);
+#endif
+    const int best = ink_argmax_scalar(logit, n);
     if (temp <= 0.f) return best;
     PI *c = malloc((size_t)n * sizeof(PI));
     double sum = 0;
@@ -4644,11 +4722,28 @@ static ColiParkPart *ink_park_parts(Model *m, int *n_out) {
     *n_out = n;
     return p;
 }
+/* the conversation parked on the device (ink2cc_park_dev_save): g_ink_park holds its tokens and lengths and one
+ * empty part, the chain its rows and states */
+static int g_ink_park_dev;
+static void ink_park_free(Model *m) {
+#ifdef COLI_CUDA
+    ink2cc_park_dev_drop(m);
+#endif
+    (void)m;
+    g_ink_park_dev = 0;
+    coli_park_free(&g_ink_park);
+}
 static void ink_park(Model *m, int np, int max_tok) {
     int n = m->K && g_ink_mux_slots == 1 ? coli_park_rows_for(&g_ink_park, &m->kvp, m->kv_len, np, max_tok, 16) : 0, k = 0;
     if (!n) return;
 #ifdef COLI_CUDA
-    ink2cc_sync_cs(m);
+    if (ink2cc_park_dev_save(m, n)) {
+        ColiParkPart none = coli_park_whole(NULL, 0);
+        if (coli_park_save(&g_ink_park, &m->kvp, m->kv_len, &none, 1, n)) g_ink_park_dev = 1;
+        else ink2cc_park_dev_drop(m);
+        return;
+    }
+    ink2cc_sync_host(m);
 #endif
     ColiParkPart *p = ink_park_parts(m, &k);
     if (p) coli_park_save(&g_ink_park, &m->kvp, m->kv_len, p, k, n);
@@ -4656,6 +4751,19 @@ static void ink_park(Model *m, int np, int max_tok) {
 }
 static void ink_unpark(Model *m) {
     if (!g_ink_park.on) return;
+    if (g_ink_park_dev) {   /* never the host's path: the host holds none of its rows */
+#ifdef COLI_CUDA
+        ColiParkPart none = coli_park_whole(NULL, 0);
+        if (ink2cc_park_dev_ready(m, m->kv_len) &&
+            coli_park_restore(&g_ink_park, &m->kvp, &m->kv_len, m->kv_len, 16, &none, 1)) {
+            g_ink_park_dev = 0;
+            ink2cc_park_dev_restore(m);
+            return;
+        }
+#endif
+        ink_park_free(m);
+        return;
+    }
     int k = 0;
     const int n = g_ink_park.n;   /* the rows that come back: the chain uploads them */
     (void)n;
@@ -4668,7 +4776,7 @@ static void ink_unpark(Model *m) {
 #ifdef COLI_CUDA
         ink2cc_host_wrote(m, 0); ink2cc_cpu_step(m, 0, n);
 #endif
-    } else coli_park_free(&g_ink_park);
+    } else ink_park_free(m);
     free(p);
 }
 /* the next request decides a conversation the last one parked (park.h, #2703): back, kept or
@@ -4676,7 +4784,7 @@ static void ink_unpark(Model *m) {
 static void ink_park_decide(Model *m, const int *ids, int np, int max_tok, int audio) {
     int d = audio ? (g_ink_park.on ? -1 : 0) : coli_park_decide(&g_ink_park, &m->kvp, ids, np, max_tok, 16);
     if (d > 0) ink_unpark(m);
-    else if (d < 0) coli_park_free(&g_ink_park);
+    else if (d < 0) ink_park_free(m);
 }
 
 /* ---- every prompt read, kept by content for later requests (prefix_store.h) -----------------
@@ -4751,6 +4859,9 @@ static InkPsState *ink_ps_state_save(Model *m, size_t *bytes) {
  * host too) */
 static void ink_ps_save(Model *m, const int *ids, int P) {
     if (!ink_ps_on() || P < g_ink_ps.B || m->kvp.tainted || m->kv_len != P || !m->K) return;
+#ifdef COLI_CUDA
+    ink2cc_sync_host(m);
+#endif
     ColiPsPart *parts = (ColiPsPart *)malloc((size_t)2 * m->c.n_state * sizeof *parts + 1);
     if (!parts) return;
     const int np = ink_ps_parts(m, parts);
@@ -4875,7 +4986,7 @@ static int ink_serve_start(Model *m, Tok *T, SReq *q, int **ids_out, int *np_out
     const int media = naud > 0 || nimg > 0;
     /* a conversation the last request parked: back, kept or dropped, before kv_alloc grows the cache */
     if (lone) ink_park_decide(m, ids, np, q->max_tok, media);
-    else coli_park_free(&g_ink_park);
+    else ink_park_free(m);
     /* KV PREFIX REUSE (#639 for GLM; this engine re-prefilled every turn).
      * A chat client resends the whole transcript each turn, so turn N used to
      * re-process turns 1..N-1 from scratch — the cost of a message grew with
@@ -5625,6 +5736,12 @@ int main(int argc, char **argv) {
             for (int i = 1; i < g_ink_mux_slots; i++) ink_seq_alloc(&m, &g_ink_mux_seq[i]);
             g_ink_mux_cur = 0;
         }
+#ifdef COLI_CUDA
+        else if (g_cu_chain) {
+            if (ink_ctx_max() > 0) kv_alloc(&m, ink_ctx_max() + 8);
+            ink2cc_prewarm(&m);
+        }
+#endif
         coli_rt_term_arm();   /* SIGTERM must reach the save below (#1629) */
         serve_loop(&m, &T);
         usage_save(&m, snap);
