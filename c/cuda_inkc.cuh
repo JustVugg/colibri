@@ -47,10 +47,9 @@ __global__ static void ccg_sconv_k(float *x, const float *w, float *ring, CcScon
 
 /* tile b0 (128 positions from b0) of a (head, row)'s attention into its running max m, sum l and
  * weighted V (acc0: dims tid, acc1: tid + 128): chain_relattn.comp's online softmax step */
-/* the ring's K and V as floats: float32, or float16 (relattn_kv16) */
 __device__ __forceinline__ float ccg_ldf(float x) { return x; }
 __device__ __forceinline__ float ccg_ldf(__half x) { return __half2float(x); }
-template <typename KT>
+template <typename KT = float>
 __device__ __forceinline__ void ccg_relattn_tile(const KT *__restrict__ kc, const KT *__restrict__ vc, const float *__restrict__ kvs,
         const float *__restrict__ relp, const CcRelAttn &p, const float *qs, const float *rs, float *pe, float *red, int *pt,
         int kvh, int qpos, int t0, int n, float ts, int b0, int tid, float &m, float &l, float &acc0, float &acc1) {
@@ -100,11 +99,9 @@ __device__ __forceinline__ void ccg_relattn_tile(const KT *__restrict__ kc, cons
  * part (the split, a decode step's rows): block z takes tile z alone, its max, sum and weighted V into
  * part (hd + 2 floats a (row, head, tile)), and ccg_relattn_join_k joins the tiles */
 template <typename KT>
-__global__ static void ccg_relattn_k(const float *q, const KT *kc, const KT *vc, float *o, const float *kvs,
-                                     const float *r, const float *relp, const float *tau, CcRelAttn p, float *part,
-                                     const int *pb_ptr) {
-    COLI_PDL_WAIT();
-    if (pb_ptr) p.pos_base = *pb_ptr;
+__device__ __forceinline__ void ccg_relattn_head(const float *q, const KT *kc, const KT *vc, float *o, const float *kvs,
+                                                const float *r, const float *relp, const float *tau, const float *gate,
+                                                CcRelAttn p, float *part) {
     const int h = (int)blockIdx.x, s = (int)blockIdx.y, tid = (int)threadIdx.x;
     const int kvh = h / (p.H / p.KVH);
     __shared__ float qs[256], rs[64], pe[128], red[128];
@@ -132,9 +129,81 @@ __global__ static void ccg_relattn_k(const float *q, const KT *kc, const KT *vc,
         ccg_relattn_tile(kc, vc, kvs, relp, p, qs, rs, pe, red, pt, kvh, qpos, t0, n, ts, b0, tid, m, l, acc0, acc1);
     const float inv = l > 0.f ? 1.f / l : 0.f;
     const int ob = p.o_off + s * p.o_row + h * p.hd;
-    if (tid < p.hd) o[ob + tid] = acc0 * inv;
-    if (tid + 128 < p.hd) o[ob + tid + 128] = acc1 * inv;
+    if (tid < p.hd) {
+        float v = acc0 * inv;
+        if (gate) v = v * cc_sig(gate[ob + tid]);
+        o[ob + tid] = v;
+    }
+    if (tid + 128 < p.hd) {
+        float v = acc1 * inv;
+        if (gate) v = v * cc_sig(gate[ob + tid + 128]);
+        o[ob + tid + 128] = v;
+    }
 }
+/* Single-conversation attention optionally gates the result. A public graph instead reads
+ * its position on device. Keep their arguments distinct and share only the arithmetic. */
+template <typename KT = float>
+__global__ static void ccg_relattn_k(const float *q, const KT *kc, const KT *vc, float *o, const float *kvs,
+                                     const float *r, const float *relp, const float *tau, const float *gate, CcRelAttn p, float *part) {
+    COLI_PDL_WAIT();
+    ccg_relattn_head(q, kc, vc, o, kvs, r, relp, tau, gate, p, part);
+}
+template <typename KT>
+__global__ static void ccg_relattn_pb_k(const float *q, const KT *kc, const KT *vc, float *o, const float *kvs,
+                                        const float *r, const float *relp, const float *tau, CcRelAttn p, float *part, const int *pb) {
+    COLI_PDL_WAIT();
+    if (pb) p.pos_base = *pb;
+    ccg_relattn_head(q, kc, vc, o, kvs, r, relp, tau, nullptr, p, part);
+}
+/* the split's join: a (head, row)'s nc tiles (and its sink) in tile order into its output.
+ * Batches expf(m_z - M) in shared memory (128 tiles/chunk) while preserving the exact
+ * sequential z = 0..nc-1 FP32 accumulation order for L and acc and exact acc / L division. */
+__global__ static void ccg_relattn_join_k(const float *__restrict__ part, const float *__restrict__ tau,
+                                          float *__restrict__ o, const float *__restrict__ gate, CcRelAttn p, int nc) {
+    COLI_PDL_WAIT();
+    const int h = (int)blockIdx.x, s = (int)blockIdx.y, tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const int stride = p.hd + 2;
+    const float *pp = part + ((long)s * p.H + h) * nc * stride;
+    __shared__ float sl[128], sw[128], red[256];
+    float m_loc = (tid == 0 && p.has_sink) ? tau[p.sink_off + s * p.H + h] : -3.0e38f;
+    for (int z = tid; z < nc; z += nt) {
+        const float *pz = pp + (long)z * stride;
+        if (pz[1] > 0.f) m_loc = fmaxf(m_loc, pz[0]);
+    }
+    red[tid] = m_loc;
+    __syncthreads();
+    for (int off = nt >> 1; off > 0; off >>= 1) {
+        if (tid < off) red[tid] = fmaxf(red[tid], red[tid + off]);
+        __syncthreads();
+    }
+    const float M = red[0];
+    float L = p.has_sink ? expf(tau[p.sink_off + s * p.H + h] - M) : 0.f, acc = 0.f;
+    for (int z0 = 0; z0 < nc; z0 += 128) {
+        const int chunk = min(128, nc - z0);
+        if (tid < chunk) {
+            const float *pz = pp + (long)(z0 + tid) * stride;
+            const float lv = pz[1];
+            sl[tid] = lv;
+            sw[tid] = lv > 0.f ? expf(pz[0] - M) : 0.f;
+        }
+        __syncthreads();
+        for (int k = 0; k < chunk; k++) {
+            const float lv = sl[k];
+            if (!(lv > 0.f)) continue;
+            const float w = sw[k];
+            L += lv * w;
+            if (tid < p.hd) acc += pp[(long)(z0 + k) * stride + 2 + tid] * w;
+        }
+        __syncthreads();
+    }
+    if (tid < p.hd) {
+        const long idx = p.o_off + (long)s * p.o_row + (long)h * p.hd + tid;
+        float v = L > 0.f ? acc / L : 0.f;
+        if (gate) v = v * cc_sig(gate[idx]);
+        o[idx] = v;
+    }
+}
+
 /* the split's join: a (head, row)'s nc tiles (and its sink) in tile order into its output */
 __device__ static void ccg_relattn_join_row(const float *part, const float *tau, float *o, const CcRelAttn &p, int nc, int h, int s,
                                              int tid) {
@@ -151,7 +220,7 @@ __device__ static void ccg_relattn_join_row(const float *part, const float *tau,
     }
     if (tid < p.hd) o[p.o_off + s * p.o_row + h * p.hd + tid] = L > 0.f ? acc / L : 0.f;
 }
-__global__ static void ccg_relattn_join_k(const float *part, const float *tau, float *o, CcRelAttn p, int nc) {
+__global__ static void ccg_relattn_public_join_k(const float *part, const float *tau, float *o, CcRelAttn p, int nc) {
     COLI_PDL_WAIT();
     ccg_relattn_join_row(part, tau, o, p, nc, (int)blockIdx.x, (int)blockIdx.y, (int)threadIdx.x);
 }
@@ -251,6 +320,18 @@ __global__ static void ccg_ink2_dconv_k(float *x, const float *dyn, const float 
     for (int k = 0; k < 8; k++) if (k < nh) ring[p.ring_off + c * nh + k] = hist[k];
 }
 
+/* Inkling-2's own ops: after Inkling's kernels, which some of them launch, and before the launchers below, which
+ * call cc_relattn_impl and cc_ink2_mix_2304_go; each file after the ones it uses */
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+#include "cuda_ink2c_common.cuh"    /* the backend's entry points, switches, helpers, the decode graph */
+#include "cuda_ink2c_embed.cuh"     /* the embedding of Q8_0 rows */
+#include "cuda_ink2c_conv.cuh"      /* convolutions and the K/V preparation */
+#include "cuda_ink2c_proj.cuh"      /* projections and the loop gate */
+#include "cuda_ink2c_attn.cuh"      /* attention */
+#include "cuda_ink2c_norm.cuh"      /* mixes and norms */
+#include "cuda_ink2c_moe.cuh"       /* routing and experts */
+#endif
+
 static int cc_sconv(CcBuf *x, CcBuf *w, CcBuf *ring, const CcSconv *p) {
     CcCtx *c = live();
     if (!c || !p || !x || (p->mode == 0 && (p->CK < 1 || p->CK > 9 || !w || !ring))) return 0;
@@ -259,6 +340,13 @@ static int cc_sconv(CcBuf *x, CcBuf *w, CcBuf *ring, const CcSconv *p) {
     dim3 g; cg_grid((n + 63) / 64, &g);
     coli_launch(ccg_sconv_k, g, 64, 0, c->stream, fpw(x), p->mode == 0 ? fp(w) : fp(x), p->mode == 0 ? fpw(ring) : fpw(x), *p);
     return launched(c, "sconv");
+}
+/* relattn_kv16: the rings relattn, relattn_pb and ink2_kv_put take (kc, vc) in float16, offsets in halves, for the
+ * calls after; returns the one before (on < 0: asks) */
+static int cc_relattn_kv16_set(int on) {
+    const int was = g_cc_rel16;
+    if (on >= 0) g_cc_rel16 = on != 0;
+    return was;
 }
 /* chain_relattn_tile.comp on CUDA (its header has the contract and the layout): a block a KV head and rb consecutive
  * rows with that head's G query heads, each K and V row of a tile read once for the rb * G (row, head) pairs through
@@ -645,10 +733,10 @@ static void cc_relattn_tile_launch(int nd, dim3 g, cudaStream_t st, CcBuf *q, Cc
     } else if (nd == 1) coli_launch(ccg_relattn_tile_k<G, 1, float>, g, 256, 0, st, fp(q), CC_KF(kc), CC_KF(vc), fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), *p, rb, jc);
     else coli_launch(ccg_relattn_tile_k<G, 2, float>, g, 256, 0, st, fp(q), CC_KF(kc), CC_KF(vc), fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), *p, rb, jc);
 }
-/* ccg_relattn_k over the rings' type (g_cc_rel16): its grid and the arguments after the rings */
+/* ccg_relattn_pb_k over the rings' type (g_cc_rel16): its grid and the arguments after the rings */
 #define CC_RELATTN_K(grid, ...) do { \
-        if (g_cc_rel16) coli_launch(ccg_relattn_k<__half>, grid, 128, 0, c->stream, fp(q), CC_KH(kc), CC_KH(vc), __VA_ARGS__); \
-        else coli_launch(ccg_relattn_k<float>, grid, 128, 0, c->stream, fp(q), CC_KF(kc), CC_KF(vc), __VA_ARGS__); } while (0)
+        if (g_cc_rel16) coli_launch(ccg_relattn_pb_k<__half>, grid, 128, 0, c->stream, fp(q), CC_KH(kc), CC_KH(vc), __VA_ARGS__); \
+        else coli_launch(ccg_relattn_pb_k<float>, grid, 128, 0, c->stream, fp(q), CC_KF(kc), CC_KF(vc), __VA_ARGS__); } while (0)
 /* a prompt chunk's rows on the tiles: 0 when they do not apply (more than 4 heads a KV head) */
 static int cc_relattn_tile(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau,
                            const CcRelAttn *p) {
@@ -685,7 +773,7 @@ static int cc_relattn(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *kvs, CcBu
             if (!cc_relattn_split_tiles(c, q, kc, vc, kvs, r, relp, tau, p, nc, part, nullptr))
                 CC_RELATTN_K(dim3((unsigned)p->H, (unsigned)p->S, (unsigned)nc), fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), *p, part,
                              (const int *)nullptr);
-            coli_launch(ccg_relattn_join_k, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, (const float *)part, fp(tau), fpw(o), *p, nc);
+            coli_launch(ccg_relattn_public_join_k, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, (const float *)part, fp(tau), fpw(o), *p, nc);
             (void)cudaFreeAsync(part, c->stream);
             return launched(c, "relattn split");
         }
@@ -724,7 +812,7 @@ static int cc_relattn_pb(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *kvs, C
         if (!cc_relattn_split_tiles(c, q, kc, vc, kvs, r, relp, tau, p, nc, fpw(part_buf), (const int *)fp(pb_buf)))
             CC_RELATTN_K(dim3((unsigned)p->H, (unsigned)p->S, (unsigned)nc), fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), *p, fpw(part_buf),
                          (const int *)fp(pb_buf));
-        coli_launch(ccg_relattn_join_k, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(part_buf), fp(tau), fpw(o), *p, nc);
+        coli_launch(ccg_relattn_public_join_k, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream, fp(part_buf), fp(tau), fpw(o), *p, nc);
         return launched(c, "relattn pb split");
     }
     CC_RELATTN_K(dim3((unsigned)p->H, (unsigned)p->S), fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), *p, (float *)nullptr, (const int *)fp(pb_buf));
@@ -740,14 +828,6 @@ static int cc_ink2_kv_put(CcBuf *kc, CcBuf *vc, CcBuf *kvs, CcBuf *pb_buf, int S
     else coli_launch(ccg_ink2_kv_put_k<float>, g, 256, 0, c->stream, fpw(kc), fpw(vc), fp(kvs), (const int *)fp(pb_buf), S, KV, hd, cap, vs_off);
     return launched(c, "ink2 kv put");
 }
-/* relattn_kv16: the rings relattn, relattn_pb and ink2_kv_put take (kc, vc) in float16, offsets in halves, for the
- * calls after; returns the one before (on < 0: asks) */
-static int cc_relattn_kv16_set(int on) {
-    const int was = g_cc_rel16;
-    if (on >= 0) g_cc_rel16 = on != 0;
-    return was;
-}
-
 /* ---- a decode step's rows, each of its own conversation (inkling2_cuchain.h's KV_SLOTS places) --------------------
  * Row s's state lives where the table says (tab[s]: a device address, the place's buffer; pos[s] its position), and
  * row s's arithmetic is the one-row call's (S = 1, the offsets of row s): one dispatch over the rows instead of one a
@@ -802,7 +882,7 @@ __global__ static void ccg_ink2_dconv_rows_k(float *x, const float *dyn, const f
 #pragma unroll
     for (int k = 0; k < 8; k++) if (k < nh) ring[p.ring_off + c * nh + k] = hist[k];
 }
-/* a block per (head, row) (and tile z with part: the split, joined by ccg_relattn_join_k): row s's K/V at ktab[s] and
+/* a block per (head, row) (and tile z with part: the split, joined by ccg_relattn_public_join_k): row s's K/V at ktab[s] and
  * vtab[s], its position pos[s], its own step row at row s of kvs */
 template <typename KT>
 __global__ static void ccg_relattn_rows_k(const float *q, const unsigned long long *ktab, const unsigned long long *vtab, float *o,
@@ -919,6 +999,25 @@ static int cc_ink2_mix(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *y, const CcInk2M
     coli_launch(ccg_ink2_mix_k, g, 256, 0, c->stream, fp(x), p->nb > 0 ? fp(blk) : nullptr, fp(prm), fpw(y), *p);
     return launched(c, "ink2 mix");
 }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+static int cc_ink2_l4_relattn(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau, const CcRelAttn *p) {
+    return cc_relattn_impl(q, kc, vc, o, nullptr, kvs, r, relp, tau, nullptr, nullptr, p, -1, 0);
+}
+static int cc_ink2_l4_mix(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *y, const CcInk2Mix *p) {
+    CcCtx *c = live();
+    if (!c || !p || !x || !prm || !y || p->S < 0 || p->D < 1 || p->nb < 0 || p->nb > 15 || (p->nb > 0 && !blk) || y == x || y == blk) return 0;
+    if (p->S == 0) return 1;
+    if (cc_ink2_mix_fast_on() && p->D == 2304 && p->nb >= 1 && p->nb <= 4 && p->S <= 65535) {
+        cc_ink2_mix_2304_go<false, false>(c, p->S, 1, p->nb, fp(x), fp(blk), fp(prm), fpw(y), nullptr, nullptr, nullptr, nullptr,
+                                          p->x_off, p->x_row, p->b_off, p->b_row, p->w_off, p->y_off, p->y_row,
+                                          p->eps, p->scale, 0, 0, 0, 0.f, 1.f);
+        return launched(c, "ink2 mix 2304");
+    }
+    dim3 g; cg_grid(p->S, &g);
+    coli_launch(ccg_ink2_mix_k, g, 256, 0, c->stream, fp(x), p->nb > 0 ? fp(blk) : nullptr, fp(prm), fpw(y), *p);
+    return launched(c, "ink2 mix");
+}
+#endif
 static int cc_ink2_clip(CcBuf *x, CcBuf *prm, const CcInk2Clip *p) {
     CcCtx *c = live();
     if (!c || !p || !x || p->nseg < 0 || p->n < 1 || p->per_row < 1 || (p->has_w && !prm)) return 0;

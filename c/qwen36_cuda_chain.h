@@ -2438,6 +2438,8 @@ static void q36cc_warm_buffers(Model *m) {
 static void q36cc_warmstart(Model *m) {
     Q36CChain *ch = q36cc_of(m);
     if (!g_cuda_chain || !ch || !ch->ok || ch->failed || !ch->device_profile) return;
+    /* Load both CUDA modules before the first L4 prompt. Older backends load them on demand. */
+    if (ch->device_profile == Q36_GPU_L4) (void)cc_preload();
     const unsigned buffers = Q36_PROMPT_CACHE | Q36_ASYNC_COPIES | Q36_ACTIVATION_CACHE |
                              Q36_DNREC | Q36_EXPERT_MATMUL;
     ch->request_phase = Q36CC_REQUEST_PREFILL;
