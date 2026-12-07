@@ -323,7 +323,23 @@ __device__ __forceinline__ void ccg_bf16_mma(float *c, const uint32_t *a, uint32
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+__device__ __forceinline__ uint32_t ccg_f16x2(float a, float b) {
+    const __half2 h2 = __float22half2_rn(make_float2(a, b));
+    return *reinterpret_cast<const uint32_t *>(&h2);
+}
+__device__ __forceinline__ uint4 ccg_ld8_f16(const float *p) {
+    const float4 v0 = *reinterpret_cast<const float4 *>(p);
+    const float4 v1 = *reinterpret_cast<const float4 *>(p + 4);
+    return make_uint4(ccg_f16x2(v0.x, v0.y), ccg_f16x2(v0.z, v0.w),
+                      ccg_f16x2(v1.x, v1.y), ccg_f16x2(v1.z, v1.w));
+}
+__device__ __forceinline__ void ccg_f16_mma(float *c, const uint32_t *a, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
 #endif
+
 __device__ __forceinline__ int ccg_tc_swz128(int r, int c) { return (r << 7) + (c ^ ((r & 7) << 3)); }
 #else
 /* the warp shuffles of the fused ops, for HIP and for CUDA */

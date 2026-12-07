@@ -298,6 +298,42 @@ static int ink2cc_vm_reserve(Ink2CuChain *ch, Model *m, int n_vm_wins, int rows,
     return 0;
 }
 
+/* the views of the batched attention and O_proj, bound inside ink2_pf_l2_arena (unused in phase A): no extra VRAM */
+static int ink2cc_vm_attn_groups_bind(Ink2CuChain *ch, int G, int rows, int H, int KV, int hd, int dr, int D, int cap, int local) {
+    if (G < 2 || G > 4) return 0;
+    const size_t q_cb   = (size_t)rows * (size_t)(H * hd) * sizeof(float);
+    const size_t r_cb   = (size_t)rows * (size_t)(H * dr) * sizeof(float);
+    const size_t ctx_cb = (size_t)rows * (size_t)(H * hd) * sizeof(uint16_t);
+    const size_t a_cb   = (size_t)rows * (size_t)D * sizeof(float);
+    const size_t kv_cb  = (size_t)KV * (size_t)cap * 128u * sizeof(uint16_t);
+    const size_t off_q   = 0u;
+    const size_t off_gt  = off_q   + (size_t)G * q_cb;
+    const size_t off_r   = off_gt  + (size_t)G * q_cb;
+    const size_t off_ctx = off_r   + (size_t)G * r_cb;
+    const size_t off_kv  = off_ctx + (size_t)G * ctx_cb;
+    if ((size_t)G * a_cb > (size_t)G * q_cb) return 0;
+    ch->grp_q   = cc_ink2_vm_arena_view(ch->grp_q,   off_q,   (size_t)G * q_cb);
+    ch->grp_a   = cc_ink2_vm_arena_view(ch->grp_a,   off_q,   (size_t)G * a_cb); /* aliases dead q_g after RelAttn */
+    ch->grp_gt  = cc_ink2_vm_arena_view(ch->grp_gt,  off_gt,  (size_t)G * q_cb);
+    ch->grp_r   = cc_ink2_vm_arena_view(ch->grp_r,   off_r,   (size_t)G * r_cb);
+    ch->grp_ctx = cc_ink2_vm_arena_view(ch->grp_ctx, off_ctx, (size_t)G * ctx_cb);
+    if (!ch->grp_q || !ch->grp_a || !ch->grp_gt || !ch->grp_r || !ch->grp_ctx) return 0;
+    for (int k = 0; k < G; k++) {
+        ch->grp_qw[k]  = cc_ink2_vm_arena_view(ch->grp_qw[k],  off_q  + (size_t)k * q_cb, q_cb);
+        ch->grp_gtw[k] = cc_ink2_vm_arena_view(ch->grp_gtw[k], off_gt + (size_t)k * q_cb, q_cb);
+        ch->grp_rw[k]  = cc_ink2_vm_arena_view(ch->grp_rw[k],  off_r  + (size_t)k * r_cb, r_cb);
+        ch->grp_aw[k]  = cc_ink2_vm_arena_view(ch->grp_aw[k],  off_q  + (size_t)k * a_cb, a_cb);
+        if (!ch->grp_qw[k] || !ch->grp_gtw[k] || !ch->grp_rw[k] || !ch->grp_aw[k]) return 0;
+    }
+    if (local) {
+        for (int k = 0; k < G - 1; k++) {
+            ch->grp_rk[k] = cc_ink2_vm_arena_view(ch->grp_rk[k], off_kv + (size_t)(2 * k)     * kv_cb, kv_cb);
+            ch->grp_rv[k] = cc_ink2_vm_arena_view(ch->grp_rv[k], off_kv + (size_t)(2 * k + 1) * kv_cb, kv_cb);
+            if (!ch->grp_rk[k] || !ch->grp_rv[k]) return 0;
+        }
+    }
+    return 1;
+}
 
 static int ink2cc_vm_post_attn_win(Ink2CuChain *ch, Model *m, int i, int v, int w, int nw, int off_w, int C_sb, int M_sb,
                                    int rows, int D, int E, int K, int blkn, int B_in, int B_after_attn,
@@ -690,6 +726,282 @@ static int ink2cc_forward_vm(Ink2CuChain *ch, Model *m, const float *xh, const i
 
             /* Phase A: advance all C_sb windows through pre-MoE trunk & on-device routing */
             for (int w = 0; w < C_sb && ok; ) {
+                /* G = 2..4 consecutive full windows share one attention launch and one O_proj launch (no extra VRAM):
+                 * four in a global layer, two in a local one, where each window after the first takes its own copy
+                 * of the KV ring (ink2cc_vm_attn_groups_bind) */
+                {
+                    int g_try = ink2_prefill_attn_groups_on() ? (local ? 2 : 4) : 1;
+                    if (g_try == 4 && (w + 4 > C_sb || win_rows[w + 3] != rows)) g_try = 2;
+                    const int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i), kvo = KV * hd, dr = c->d_rel, cap = ch->cap[v];
+                    const int pb_w0 = pb_sb + win_ofs[w];
+                    int grp_ok = (g_try >= 2 && w + g_try <= C_sb && super_batch && f16_oproj && rows == 1024 && (pb_w0 & 31) == 0 &&
+                                  ch->kvh && ch->dense_p16 == 16 && !ink2_gq_exact() &&
+                                  D == 2304 && H == KV * 3 && hd == 128 && dr == 16 && c->conv_k >= 2 && c->conv_k <= 9 &&
+                                  ch->rings_alt && ch->ring_sel &&
+                                  ink2cc_fusions_wanted() && ink2_prefill_conv_kv_on() && ink2_prefill_flash_attn_on() &&
+                                  ink2_prefill_qr_clip_on() && ink2_prefill_imma_on() && ink2_prefill_kv16_direct_on() &&
+                                  (cc_ink2_l4_caps() & (CC_INK2_L4_PF_CONV_KV | CC_INK2_L4_PF_PROJ)) == (CC_INK2_L4_PF_CONV_KV | CC_INK2_L4_PF_PROJ) &&
+                                  (ch->vs_off + (size_t)rows * (size_t)kvo) * 4 <= cc_bytes(ch->ctx) &&
+                                  cc_bytes(ch->a) >= (size_t)rows * (size_t)D * 4 &&
+                                  (!sep || cc_bytes(ch->kvs) >= (size_t)rows * (size_t)D * 2) &&
+                                  (local ? (rows == cap && cap == c->window && ch->kv_ring_k && ch->kv_ring_v &&
+                                            cc_bytes(ch->kv_ring_k) == cc_bytes(ch->kc[v]))
+                                         : (pb_w0 + g_try * rows <= cap)) &&
+                                  cc_ink2_qkrvag_f16x_ok(ch->t_q[i], ch->t_k[i], ch->t_v[i], ch->t_r[i], ch->t_ag[i], rows) &&
+                                  cc_ink2_q8_f16x_ok(ch->t_o[i], g_try * rows));
+                    for (int k = 0; grp_ok && k < g_try; k++) {
+                        if (win_rows[w + k] != rows) grp_ok = 0;
+                    }
+                    if (grp_ok && !ink2cc_vm_attn_groups_bind(ch, g_try, rows, H, KV, hd, dr, D, cap, local)) grp_ok = 0;
+                    if (grp_ok) {
+                        const int vm_disc = ink2_prefill_moe_tiles_on() && ink2_prefill_visit_major_on() && (cc_ink2_l4_caps() & CC_INK2_L4_PF_VISIT_MAJOR);
+                        CcInk2RelAttnBatch rb;
+                        memset(&rb, 0, sizeof rb);
+                        rb.G = g_try;
+                        /* Step 1: per-window pre-attn norm/mix + sink/wp + 5mat + KV conv prep */
+                        for (int k = 0; k < g_try && ok; k++) {
+                            const int wk = w + k, off_k = win_ofs[wk], pb_k = pb_sb + off_k;
+                            const int sink_off_k = ts_sink + k * rows * H;
+                            ink2cc_vm_select_window(ch, wk, vm_fp16_nq);
+                            if (lp && i == ls) {
+                                if (pass == 0) {
+                                    ok = cc_copy(ch->vw_xpre, 0, ch->vw_x, 0, (size_t)rows * D);
+                                } else {
+                                    ok = cc_ink2_loop_prep_pf(ch->vw_x, ch->vw_xpre, ch->vw_blk, ch->prm, ch->vw_pblk, ch->vw_lmeta,
+                                                              rows, ch->maxb, (preB + 1) | (swap_xpre_now ? 512 : 0), nl_loop, (int)ch->o_lq,
+                                                              1e-6f, (float)(1.0 / sqrt((double)D)), c->eps);
+                                }
+                            }
+                            CcBuf *iq = ch->vw_x, *ik = ch->vw_x, *iv = ch->vw_x;
+                            int attn_normed = 0, pre_f16_done = 0, attn_norm_skip_y = 0;
+                            CcBuf *r_attn_buf = NULL;
+                            int r_attn_off = 0;
+                            if (ok && msg && loop_prep_ok && x2->aq && B_in >= 1 && B_in <= 4) {
+                                const int r_h_off = 12 * nl_loop * rows;
+                                if (local) {
+                                    CcInk2Mix mp = {rows, D, B_in, 0, D, 0, ch->maxb * D, (int)ch->o_aq[i], 0, D,
+                                                    1e-6f, (float)(1.0 / sqrt((double)D))};
+                                    ok = cc_ink2_mix_rms(ch->vw_x, ch->vw_blk, ch->prm, ch->hq, ch->vw_lmeta, r_h_off, &mp, c->eps) &&
+                                         (cc_ink2_loopgate_prep_pf(&ch->t_lg[(size_t)i * 12], 3, nl_loop, i - ls, 0,
+                                                                   ch->hq, NULL, NULL, ch->vw_pblk, ch->vw_lmeta, r_h_off,
+                                                                   ch->lf, ch->hq, ch->hk, ch->hv, rows) == 1);
+                                } else {
+                                    CcInk2MixMulti mm = {rows, D, B_in, 3, 0, D, 0, ch->maxb * D,
+                                                         (int)ch->o_aq[i], D, 1e-6f, (float)(1.0 / sqrt((double)D))};
+                                    ok = cc_ink2_mix_multi_rms(ch->vw_x, ch->vw_blk, ch->prm, ch->hq, ch->hk, ch->hv, ch->vw_lmeta, r_h_off, &mm, c->eps) &&
+                                         (cc_ink2_loopgate_prep_pf(&ch->t_lg[(size_t)i * 12], 3, nl_loop, i - ls, 0,
+                                                                   ch->hq, ch->hk, ch->hv, ch->vw_pblk, ch->vw_lmeta, r_h_off,
+                                                                   ch->lf, ch->hq, ch->hk, ch->hv, rows) == 1);
+                                }
+                                iq = ch->hq; ik = ch->hk; iv = ch->hv;
+                            } else if (ok && x2->aq) {
+                                if (!msg && !local && B_in >= 1 && B_in <= 4) {
+                                    CcInk2MixMulti mm = {rows, D, B_in, 3, 0, D, 0, ch->maxb * D,
+                                                         (int)ch->o_aq[i], D, 1e-6f, (float)(1.0 / sqrt((double)D))};
+                                    ok = cc_ink2_mix_multi_norm_f16(ch->vw_x, ch->vw_blk, ch->prm, ch->vw_nq, ch->nk, ch->nv,
+                                                                    ch->a, 0, ch->a, (size_t)rows * D, ch->kvs, 0, 2, &mm,
+                                                                    (int)ch->o_n1[i], (int)ch->o_n2[i], (int)ch->o_n3[i], c->eps);
+                                    pre_f16_done = ok ? 2 : 0;
+                                    attn_normed = 1;
+                                } else if (!msg && local && B_in >= 1 && B_in <= 4) {
+                                    CcInk2Mix mp = {rows, D, B_in, 0, D, 0, ch->maxb * D, (int)ch->o_aq[i], 0, D,
+                                                    1e-6f, (float)(1.0 / sqrt((double)D))};
+                                    ok = cc_ink2_mix_norm_f16(ch->vw_x, ch->vw_blk, ch->prm, ch->vw_nq, ch->a, 0, 2,
+                                                              &mp, (int)ch->o_n1[i], c->eps, 1.f);
+                                    pre_f16_done = ok ? 2 : 0;
+                                    attn_normed = 1;
+                                } else {
+                                    ok = ink2cc_mix_of(ch, ch->vw_blk, ch->vw_x, B_in, ch->o_aq[i], ch->hq, rows, D);
+                                    if (ok && !local)
+                                        ok = ink2cc_mix_of(ch, ch->vw_blk, ch->vw_x, B_in, ch->o_aq[i] + D, ch->hk, rows, D) &&
+                                             ink2cc_mix_of(ch, ch->vw_blk, ch->vw_x, B_in, ch->o_aq[i] + 2 * (size_t)D, ch->hv, rows, D);
+                                    iq = ch->hq; ik = local ? ch->hq : ch->hk; iv = local ? ch->hq : ch->hv;
+                                }
+                            }
+                            if (ok && !attn_normed) {
+                                CcBuf *rb_cand = lp ? ch->vw_lmeta : ch->res;
+                                const int ro_cand = lp ? (12 * nl_loop * rows) : 0;
+                                const int n_rn = sep ? 3 : 1;
+                                const int can_skip_y = ink2_prefill_norm_fuse_on() && rb_cand &&
+                                                       (size_t)(ro_cand + n_rn * rows) * sizeof(float) <= cc_bytes(rb_cand) &&
+                                                       (cc_ink2_f32_gemm_norm_pf(ch->t_sink[i], NULL, 0, NULL, 0, NULL, 0, NULL, 0, rows) == 1) &&
+                                                       (local || (cc_bytes(ch->lg) >= (size_t)rows * KV * c->conv_k * sizeof(float) &&
+                                                                  cc_ink2_f32_gemm_norm_pf(ch->t_wp[0][i], NULL, 0, NULL, 0, NULL, 0, NULL, 0, rows) == 1 &&
+                                                                  cc_ink2_f32_gemm_norm_pf(ch->t_wp[1][i], NULL, 0, NULL, 0, NULL, 0, NULL, 0, rows) == 1));
+                                if (sep) {
+                                    CcInk2NormMulti nm = {rows, D, 3, 0, 0, 0,
+                                                          {(int)ch->o_n1[i], (int)(local ? ch->o_n1[i] : ch->o_n2[i]),
+                                                           (int)(local ? ch->o_n1[i] : ch->o_n3[i])}, c->eps, 1.f};
+                                    if (can_skip_y) {
+                                        ok = cc_ink2_norm_multi_r(iq, ik, iv, ch->prm, NULL, NULL, NULL,
+                                                                  ch->a, 0, ch->a, (size_t)rows * D, ch->kvs, 0, 2,
+                                                                  rb_cand, ro_cand, &nm);
+                                        pre_f16_done = ok ? 2 : 0;
+                                        attn_norm_skip_y = ok;
+                                        r_attn_buf = rb_cand;
+                                        r_attn_off = ro_cand;
+                                    } else {
+                                        if (iq == ch->hq && ik == ch->hk && iv == ch->hv && ink2_prefill_norm_fuse_on())
+                                            nm.flags |= CC_NORM_DISC_X;
+                                        ok = cc_ink2_norm_multi_f16(iq, ik, iv, ch->prm,
+                                                                    ch->vw_nq, !local ? ch->nk : NULL, !local ? ch->nv : NULL,
+                                                                    ch->a, 0, ch->a, (size_t)rows * D, ch->kvs, 0, 2, &nm);
+                                        pre_f16_done = ok ? 2 : 0;
+                                    }
+                                } else if (can_skip_y) {
+                                    CcInk2NormMulti nm1 = {rows, D, 1, 0, 0, 0, {(int)ch->o_n1[i], 0, 0}, c->eps, 1.f};
+                                    ok = cc_ink2_norm_multi_r(iq, NULL, NULL, ch->prm, NULL, NULL, NULL,
+                                                              ch->a, 0, NULL, 0, NULL, 0, 2,
+                                                              rb_cand, ro_cand, &nm1);
+                                    pre_f16_done = ok ? 2 : 0;
+                                    attn_norm_skip_y = ok;
+                                    r_attn_buf = rb_cand;
+                                    r_attn_off = ro_cand;
+                                } else {
+                                    ok = ink2cc_norm_f16(iq, ch->prm, ch->o_n1[i], ch->vw_nq, ch->a, 0, 2, rows, D, c->eps);
+                                    pre_f16_done = ok ? 2 : 0;
+                                }
+                            }
+                            if (ok && pre_f16_done != 2) ok = 0;
+                            /* Sink + dynamic conv weights (while nq/nk/nv or hq/hk/hv are L2-hot) */
+                            int sink_done = 0, wp_done = 0;
+                            if (ok && attn_norm_skip_y) {
+                                if (!local && ik && iv && cc_bytes(ch->lg) >= (size_t)rows * KV * c->conv_k * sizeof(float)) {
+                                    ColiCudaTensor *t3[3] = {ch->t_sink[i], ch->t_wp[0][i], ch->t_wp[1][i]};
+                                    CcBuf *x3[3] = {iq, ik, iv};
+                                    int wn3[3] = {(int)ch->o_n1[i], (int)ch->o_n2[i], (int)ch->o_n3[i]};
+                                    int rn3[3] = {r_attn_off, r_attn_off + rows, r_attn_off + (sep ? 2 * rows : 0)};
+                                    CcBuf *y3[3] = {ch->ts, ch->dyn, ch->lg};
+                                    size_t yo3[3] = {(size_t)sink_off_k, 0u, 0u};
+                                    const int r3 = cc_ink2_f32_gemm_norm3_pf(t3, x3, ch->prm, wn3, r_attn_buf, rn3, y3, yo3, rows);
+                                    if (r3 == 0) ok = 0;
+                                    else if (r3 == 1) { sink_done = 1; wp_done = 1; }
+                                }
+                                if (ok && !sink_done) {
+                                    if (cc_ink2_f32_gemm_norm_pf(ch->t_sink[i], iq, 0, ch->prm, (int)ch->o_n1[i],
+                                                                 r_attn_buf, r_attn_off, ch->ts, (size_t)sink_off_k, rows) != 1)
+                                        ok = 0;
+                                    else sink_done = 1;
+                                    if (ok && !local) {
+                                        if (cc_ink2_f32_gemm_norm_pf(ch->t_wp[0][i], ik, 0, ch->prm, (int)ch->o_n2[i],
+                                                                     r_attn_buf, r_attn_off + rows, ch->dyn, 0, rows) != 1 ||
+                                            cc_ink2_f32_gemm_norm_pf(ch->t_wp[1][i], iv, 0, ch->prm, (int)ch->o_n3[i],
+                                                                     r_attn_buf, r_attn_off + (sep ? 2 * rows : 0), ch->lg, 0, rows) != 1)
+                                            ok = 0;
+                                        else wp_done = 1;
+                                    }
+                                }
+                            } else if (ok) {
+                                int rs = cc_ink2_f32_gemm_pf(ch->t_sink[i], ch->vw_nq, 0, ch->ts, (size_t)sink_off_k, rows);
+                                if (rs == 0) ok = 0;
+                                else if (rs == 1) sink_done = 1;
+                                if (ok && !local && cc_bytes(ch->lg) >= (size_t)rows * KV * c->conv_k * sizeof(float)) {
+                                    int rw0 = cc_ink2_f32_gemm_pf(ch->t_wp[0][i], ch->nk, 0, ch->dyn, 0, rows);
+                                    int rw1 = (rw0 == 1) ? cc_ink2_f32_gemm_pf(ch->t_wp[1][i], ch->nv, 0, ch->lg, 0, rows) : -1;
+                                    if (rw0 == 0 || rw1 == 0) ok = 0;
+                                    else if (rw0 == 1 && rw1 == 1) wp_done = 1;
+                                }
+                            }
+                            if (ok && vm_disc && sink_done && (local || wp_done)) {
+                                if (attn_norm_skip_y) {
+                                    if (iq == ch->hq)
+                                        (void)cc_ink2_discard_l2_3(iq, (ik && ik != iq) ? ik : NULL,
+                                                                   (iv && iv != iq && iv != ik) ? iv : NULL,
+                                                                   (size_t)rows * (size_t)D * sizeof(float));
+                                } else {
+                                    (void)cc_ink2_discard_l2_3(ch->vw_nq, !local ? ch->nk : NULL, !local ? ch->nv : NULL,
+                                                               (size_t)rows * (size_t)D * sizeof(float));
+                                }
+                            }
+                            /* 5mat writing directly into contiguous grp_qw[k], ch->ctx (KV), grp_rw[k], grp_gtw[k] */
+                            if (ok) {
+                                if (cc_ink2_qkrvag_f16x_pf(ch->t_q[i], ch->t_k[i], ch->t_v[i], ch->t_r[i], ch->t_ag[i],
+                                                           ch->a, 0,
+                                                           sep ? ch->a : NULL, sep ? (size_t)rows * (size_t)D : 0,
+                                                           sep ? ch->kvs : NULL, 0,
+                                                           ch->grp_qw[k], ch->ctx, ch->vs_off, ch->grp_rw[k], ch->grp_gtw[k], -rows) != 1)
+                                    ok = 0;
+                            }
+                            if (ok && !sink_done) {
+                                if (!cc_matmul(ch->t_sink[i], ch->vw_nq, 0, ch->ts, (size_t)sink_off_k, rows)) ok = 0;
+                            }
+                            /* KV conv prep + ring scatter */
+                            if (ok) {
+                                CcBuf *kc_prev = local ? (k == 0 ? ch->kc[v] : ch->grp_rk[k - 1]) : ch->kc[v];
+                                CcBuf *vc_prev = local ? (k == 0 ? ch->vc[v] : ch->grp_rv[k - 1]) : ch->vc[v];
+                                CcBuf *kc_dst  = local ? (k == g_try - 1 ? ch->kv_ring_k : ch->grp_rk[k]) : ch->kc[v];
+                                CcBuf *vc_dst  = local ? (k == g_try - 1 ? ch->kv_ring_v : ch->grp_rv[k]) : ch->vc[v];
+                                CcBuf *rk_in = NULL, *rk_out = NULL, *rv_in = NULL, *rv_out = NULL;
+                                ink2cc_ring_pair(ch, 0, v, &rk_in, &rk_out);
+                                ink2cc_ring_pair(ch, 1, v, &rv_in, &rv_out);
+                                if (local) {
+                                    ok = cc_ink2_kv_sconv_prep_pf_h(ch->ctx, ch->prm, rk_in, rk_out, rv_in, rv_out, kc_dst, vc_dst, NULL,
+                                                                    rows, KV, c->conv_k, (int)ch->vs_off, (int)ch->o_cw[0][i], (int)ch->o_cw[1][i],
+                                                                    (int)ch->o_csd[v], (int)ch->o_csd[ch->NS + v],
+                                                                    pb_k, cap, (float)sqrt((double)(c->conv_k + 1)), c->qk_clip, c->eps);
+                                } else {
+                                    if (!wp_done) {
+                                        if (cc_bytes(ch->lg) < (size_t)rows * KV * c->conv_k * sizeof(float)) ok = 0;
+                                        else ok = cc_matmul(ch->t_wp[0][i], ch->nk, 0, ch->dyn, 0, rows) &&
+                                                  cc_matmul(ch->t_wp[1][i], ch->nv, 0, ch->lg, 0, rows);
+                                    }
+                                    ok = ok && cc_ink2_kv_dconv_prep_pf_h(ch->ctx, ch->dyn, ch->lg, ch->prm, rk_in, rk_out, rv_in, rv_out,
+                                                                          kc_dst, vc_dst, NULL, rows, KV, c->conv_k, (int)ch->vs_off,
+                                                                          (int)ch->o_cw[0][i], (int)ch->o_cw[1][i],
+                                                                          (int)ch->o_csd[v], (int)ch->o_csd[ch->NS + v],
+                                                                          pb_k, cap, (float)sqrt((double)(2 * c->conv_k + 1)), c->qk_clip, c->eps);
+                                }
+                                if (ok && vm_disc) {
+                                    (void)cc_ink2_discard_l2_3(ch->ctx, ch->a, sep ? ch->kvs : NULL,
+                                                               (size_t)rows * (size_t)D * sizeof(float));
+                                }
+                                rb.pb[k]       = pb_k;
+                                rb.tau_off[k]  = local ? ts_sl : off_k;
+                                rb.sink_off[k] = sink_off_k;
+                                rb.kc[k] = kc_prev; rb.vc[k] = vc_prev;
+                                rb.kn[k] = kc_dst;  rb.vn[k] = vc_dst;
+                            }
+                        }
+                        /* Step 2: one batched FP16 tensor-core attention launch across all G windows */
+                        if (ok) {
+                            CcRelAttn a_g = {rows, H, KV, hd, pb_w0, cap, local ? c->window : 0, L_EXT(c, i), dr,
+                                             0, H * hd, 0, H * hd, 0, 0, 0, (int)ch->vs_off, kvo, 0, H * dr, (int)ch->o_relp[i],
+                                             local ? ts_sl : win_ofs[w], (float)(1.0 / sqrt((double)hd)), 1, ts_sink};
+                            if (cc_ink2_relattn_batch_pf(ch->grp_q, ch->grp_ctx, ch->grp_r, ch->prm, ch->ts, ch->grp_gt,
+                                                         &a_g, &rb, (int)ch->o_qc[i], (int)ch->o_rc[i],
+                                                         c->qk_clip, c->rel_clip, 2 | 4) != 3)
+                                ok = 0;
+                        }
+                        if (ok && local) {
+                            CcBuf *tk = ch->kc[v]; ch->kc[v] = ch->kv_ring_k; ch->kv_ring_k = tk;
+                            CcBuf *tv = ch->vc[v]; ch->vc[v] = ch->kv_ring_v; ch->kv_ring_v = tv;
+                            if (vm_disc) {
+                                const size_t kv_cb = (size_t)KV * (size_t)cap * 128u * sizeof(uint16_t);
+                                for (int k = 0; k < g_try - 1; k++)
+                                    (void)cc_ink2_discard_l2_3(ch->grp_rk[k], ch->grp_rv[k], NULL, kv_cb);
+                            }
+                        }
+                        /* step 3: one O_proj launch for all G*1024 rows (grp_a aliases grp_q, dead by now) */
+                        if (ok) {
+                            if (cc_ink2_q8_gemm_f16x_pf(ch->t_o[i], ch->grp_ctx, 0, ch->grp_a, 0, -(g_try * rows)) != 1)
+                                ok = 0;
+                            if (ok && vm_disc) {
+                                (void)cc_ink2_discard_l2_3(ch->grp_ctx, ch->grp_r, NULL,
+                                                           (size_t)g_try * (size_t)rows * (size_t)(H * hd) * sizeof(uint16_t));
+                            }
+                        }
+                        /* Step 4: per-window sconv(bank=2) + discard grp_aw[k] + post-attn mix/norm/router */
+                        for (int k = 0; k < g_try && ok; k++) {
+                            const int wk = w + k, off_k = win_ofs[wk];
+                            ink2cc_vm_select_window(ch, wk, vm_fp16_nq);
+                            ok = ink2cc_vm_post_attn_win(ch, m, i, v, wk, rows, off_k, C_sb, M_sb, rows, D, E, K, blkn,
+                                                         B_in, B_after_attn, lp, ls, nl_loop, msg, loop_prep_ok, super_batch, f16_oproj,
+                                                         vm_fp16_nq, ch->grp_aw[k], 0);
+                        }
+                        w += g_try;
+                        continue;
+                    }
+                }
                 const int nw = win_rows[w], off_w = win_ofs[w], pb_w = pb_sb + off_w;
                 if (!super_batch && !ink2cc_vm_bind_window(ch, 0, off_w, nw, D, 1, lmeta_row)) { ok = 0; break; }
                 ink2cc_vm_select_window(ch, super_batch ? w : 0, vm_fp16_nq);
@@ -706,7 +1018,7 @@ static int ink2cc_forward_vm(Ink2CuChain *ch, Model *m, const float *xh, const i
 
                 CcBuf *iq = ch->vw_x, *ik = ch->vw_x, *iv = ch->vw_x;
                 int attn_normed = 0;
-                const int pre_mode = 1;   /* FP16 rows */
+                const int pre_mode = (nw > 96 && ink2_prefill_imma_on() && ch->dense_p16 == 16 && !ink2_gq_exact()) ? 2 : 1;
                 const int can_pre_f16 = f16_oproj &&
                                         nw > 8 && D == 2304 && !ink2_gq_exact() &&
                                         ink2_prefill_conv_kv_on() && (cc_ink2_l4_caps() & CC_INK2_L4_PF_CONV_KV) &&

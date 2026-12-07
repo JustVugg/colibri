@@ -1757,8 +1757,8 @@ const ColiCudaChainOps *coli_cuda_chain_ops(void){
     return g_cuda.chain_ops();
 }
 const ColiCudaInk2ChainOps *coli_cuda_ink2_chain_ops(uint32_t version){
-    (void)version;
-    return NULL;   /* A separately installed DLL must implement the complete private contract. */
+    if (!coli_cuda_load() || !g_cuda.available || !g_cuda.ink2_chain_ops) return NULL;
+    return g_cuda.ink2_chain_ops(version);
 }
 size_t coli_cuda_ink2_vm_reserved_bytes(int device){
     return g_cuda.available && g_cuda.ink2_vm_reserved_bytes ? g_cuda.ink2_vm_reserved_bytes(device) : 0;

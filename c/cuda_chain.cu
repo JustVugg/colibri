@@ -5920,8 +5920,8 @@ static const ColiCudaChainOps g_cc_ops = {
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
 
-/* Only a statically matched NVIDIA backend supplies this partial table. DLLs and ROCm keep the public table. */
-#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && !defined(COLI_CUDA_BUILDING_DLL)
+/* ROCm serves Inkling through the public table; it has no private NVIDIA kernels. */
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
 static const ColiCudaInk2ChainOps g_ink2_ops = {
     sizeof(ColiCudaInk2ChainOps), CC_CHAIN_PREFIX(cc_ink2_l4_relattn, cc_ink2_l4_mix, cc_ink2_l4_caps_),
     cc_ink2_prefill_moe,
@@ -5991,7 +5991,7 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     cc_ink2_pf_router_fused_,
     cc_ink2_f32_gemm_norm3_pf,
     cc_ink2_vm_arena_view_,
-    nullptr /* ink2_relattn_batch_pf */,
+    cc_ink2_relattn_batch_pf_,
     cc_ink2_graph_begin_, cc_ink2_graph_end_, cc_ink2_graph_launch_, cc_ink2_graph_free_,
     cc_ink2_loopgate3, cc_ink2_sconv_fused_kvs, cc_ink2_mix_pair, cc_ink2_conv_qkrv_sink_s1, cc_ink2_f32_gemv_pair,
     cc_ink2_device_profile_,

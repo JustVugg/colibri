@@ -95,6 +95,12 @@ static int cc_ink2_prewarm(int warm_rows, int K, int D, int I, int E, int H, int
         (const void *)ccg_ink2_kv_ring_merge_k<float>, (const void *)ccg_ink2_kv_ring_merge_k<__half>,
         (const void *)ccg_relattn_pf_ring_k<8, true,  float>,  (const void *)ccg_relattn_pf_ring_k<4, true,  float>,
         (const void *)ccg_relattn_pf_ring_k<8, false, __half>, (const void *)ccg_relattn_pf_ring_k<4, false, __half>,
+        (const void *)ccg_relattn_pf_tc_f16_k<false, true, false, true, 2, true>,
+        (const void *)ccg_relattn_pf_tc_f16_k<false, true, true,  true, 2, true>,
+        (const void *)ccg_relattn_pf_tc_f16_k<true,  true, false, true, 2, true>,
+        (const void *)ccg_relattn_pf_tc_f16_k<true,  true, true,  true, 2, true>,
+        (const void *)ccg_relattn_pf_tc_f16_batch_k<false>,
+        (const void *)ccg_relattn_pf_tc_f16_batch_k<true>,
         (const void *)ccg_ink2_route_128_k,
     };
     for (size_t k = 0; k < sizeof fns / sizeof fns[0]; k++) (void)cudaFuncGetAttributes(&fa, fns[k]);

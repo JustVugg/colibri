@@ -2891,8 +2891,18 @@ extern "C" int coli_cuda_ink2_prefill_moe_vm_prep_async(int device, const float 
                 reinterpret_cast<const int *>(dm + off_sbase),
                 reinterpret_cast<const int *>(dm + off_wofs), nw, tot_slots);
 
+    const int imma_vm = cp_vm && ink2_prefill_imma_on() && !bd_exact;
+    const int coal_vm = imma_vm && ink2_prefill_coal_i8_on();
+    const uint32_t tile_flags_vm = coal_vm ? ink2_moe_tile_flags() : 0u;
     if (has_big_q8_gu) {
-        if (!p->nq_is_fp16) {
+        if (imma_vm && !nv_glu) {
+            const unsigned gx_q = (unsigned)(p->M_sb < 65535 ? p->M_sb : 65535);
+            const size_t x_row_b = (size_t)D * 2u; /* 4,608 B/row (in-place when p->nq_is_fp16, else into xh_visit) */
+            if (p->nq_is_fp16)
+                coli_launch(ink2_quant_x_i8_row_k<true>,  gx_q, 256, 0, st, xh_visit, x_row_b, xh_visit, p->M_sb, D);
+            else
+                coli_launch(ink2_quant_x_i8_row_k<false>, gx_q, 256, 0, st, xh_visit, x_row_b, x_sb, p->M_sb, D);
+        } else if (!p->nq_is_fp16) {
             const long long nx4 = (long long)p->M_sb * (D >> 2);
             coli_launch(hcm_half_k, (unsigned)((nx4 + 255) / 256), 256, 0, st,
                         reinterpret_cast<const float4 *>(x_sb), reinterpret_cast<uint2 *>(xh_visit), nx4);
@@ -2902,7 +2912,19 @@ extern "C" int coli_cuda_ink2_prefill_moe_vm_prep_async(int device, const float 
     for (const Ink2VmWave &wv : waves) {
         if (!wv.m_gu.empty()) {
             if (nv_glu) {
-                if (cp_vm) {
+                if (coal_vm) {
+                    ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<true, false, true, 4>, SM_INK2_MIXED_MT16, &g_ink2_nv_gu_v4, device);
+                    coli_launch((ink2_nvfp4_mixed_mt16_k<true, false, true, 4>), (unsigned)wv.m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_gu.off_tasks),
+                                reinterpret_cast<const int *>(dm + wv.m_gu.off_cum), (int)wv.m_gu.tasks.size(),
+                                dr.tok, nullptr, D, I, p->act_a, p->act_b, 0, tile_flags_vm);
+                } else if (imma_vm) {
+                    ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<true, false, true, 3>, SM_INK2_MIXED_MT16, &g_ink2_nv_gu_v3, device);
+                    coli_launch((ink2_nvfp4_mixed_mt16_k<true, false, true, 3>), (unsigned)wv.m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_gu.off_tasks),
+                                reinterpret_cast<const int *>(dm + wv.m_gu.off_cum), (int)wv.m_gu.tasks.size(),
+                                dr.tok, nullptr, D, I, p->act_a, p->act_b, 0, 0u);
+                } else if (cp_vm) {
                     ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<true, false, true, 1>, SM_INK2_MIXED_MT16, &g_ink2_nv_gu_v1, device);
                     coli_launch((ink2_nvfp4_mixed_mt16_k<true, false, true, 1>), (unsigned)wv.m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
                                 reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_gu.off_tasks),
@@ -2916,7 +2938,19 @@ extern "C" int coli_cuda_ink2_prefill_moe_vm_prep_async(int device, const float 
                                 dr.tok, nullptr, D, I, p->act_a, p->act_b, 0, 0u);
                 }
             } else {
-                if (cp_vm) {
+                if (coal_vm) {
+                    ink2_set_smem_carve((const void *)ink2_q8_imma_k<true, true, 2>, SM_INK2_MIXED_MT16, &g_ink2_imma_gu_v2, device);
+                    coli_launch((ink2_q8_imma_k<true, true, 2>), (unsigned)wv.m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_gu.off_tasks),
+                                reinterpret_cast<const int *>(dm + wv.m_gu.off_cum), (int)wv.m_gu.tasks.size(),
+                                dr.tok, D, I, p->act_a, p->act_b, 0);
+                } else if (imma_vm) {
+                    ink2_set_smem_carve((const void *)ink2_q8_imma_k<true, true, 1>, SM_INK2_MIXED_MT16, &g_ink2_imma_gu_v1, device);
+                    coli_launch((ink2_q8_imma_k<true, true, 1>), (unsigned)wv.m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_gu.off_tasks),
+                                reinterpret_cast<const int *>(dm + wv.m_gu.off_cum), (int)wv.m_gu.tasks.size(),
+                                dr.tok, D, I, p->act_a, p->act_b, 0);
+                } else if (cp_vm) {
                     ink2_set_smem_carve((const void *)ink2_q8_mixed_mt16_k<true, true, true>, SM_INK2_MIXED_MT16, &g_ink2_q8_gu_rows_v1, device);
                     coli_launch((ink2_q8_mixed_mt16_k<true, true, true>), (unsigned)wv.m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
                                 reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_gu.off_tasks),
@@ -2933,7 +2967,19 @@ extern "C" int coli_cuda_ink2_prefill_moe_vm_prep_async(int device, const float 
         }
         if (!wv.m_dn.empty()) {
             if (nv_dn) {
-                if (cp_vm) {
+                if (coal_vm) {
+                    ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<false, false, true, 4>, SM_INK2_MIXED_MT16, &g_ink2_nv_dn_v4, device);
+                    coli_launch((ink2_nvfp4_mixed_mt16_k<false, false, true, 4>), (unsigned)wv.m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_dn.off_tasks),
+                                reinterpret_cast<const int *>(dm + wv.m_dn.off_cum), (int)wv.m_dn.tasks.size(),
+                                nullptr, nullptr, I, D, 0.f, 0.f, 0, tile_flags_vm);
+                } else if (imma_vm) {
+                    ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<false, false, true, 3>, SM_INK2_MIXED_MT16, &g_ink2_nv_dn_v3, device);
+                    coli_launch((ink2_nvfp4_mixed_mt16_k<false, false, true, 3>), (unsigned)wv.m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_dn.off_tasks),
+                                reinterpret_cast<const int *>(dm + wv.m_dn.off_cum), (int)wv.m_dn.tasks.size(),
+                                nullptr, nullptr, I, D, 0.f, 0.f, 0, 0u);
+                } else if (cp_vm) {
                     ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<false, false, true, 1>, SM_INK2_MIXED_MT16, &g_ink2_nv_dn_v1, device);
                     coli_launch((ink2_nvfp4_mixed_mt16_k<false, false, true, 1>), (unsigned)wv.m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
                                 reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_dn.off_tasks),
@@ -2947,7 +2993,19 @@ extern "C" int coli_cuda_ink2_prefill_moe_vm_prep_async(int device, const float 
                                 nullptr, nullptr, I, D, 0.f, 0.f, 0, 0u);
                 }
             } else {
-                if (cp_vm) {
+                if (coal_vm) {
+                    ink2_set_smem_carve((const void *)ink2_q8_imma_k<false, true, 2>, SM_INK2_MIXED_MT16, &g_ink2_imma_dn_v2, device);
+                    coli_launch((ink2_q8_imma_k<false, true, 2>), (unsigned)wv.m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_dn.off_tasks),
+                                reinterpret_cast<const int *>(dm + wv.m_dn.off_cum), (int)wv.m_dn.tasks.size(),
+                                nullptr, I, D, 0.f, 0.f, 0);
+                } else if (imma_vm) {
+                    ink2_set_smem_carve((const void *)ink2_q8_imma_k<false, true, 1>, SM_INK2_MIXED_MT16, &g_ink2_imma_dn_v1, device);
+                    coli_launch((ink2_q8_imma_k<false, true, 1>), (unsigned)wv.m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_dn.off_tasks),
+                                reinterpret_cast<const int *>(dm + wv.m_dn.off_cum), (int)wv.m_dn.tasks.size(),
+                                nullptr, I, D, 0.f, 0.f, 0);
+                } else if (cp_vm) {
                     ink2_set_smem_carve((const void *)ink2_q8_mixed_mt16_k<false, true, true>, SM_INK2_MIXED_MT16, &g_ink2_q8_dn_rows_v1, device);
                     coli_launch((ink2_q8_mixed_mt16_k<false, true, true>), (unsigned)wv.m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
                                 reinterpret_cast<const Ink2MoETileTask *>(dm + wv.m_dn.off_tasks),
@@ -3335,10 +3393,16 @@ static int ink2_pf_window_tiles(DeviceContext *ctx, cudaStream_t st, const CcInk
 
     /* phase 1: gate, up and the exact SiTU-GLU into the compact dG kept in L2 (no ink2_pf_gather_k, no dX) */
     const int cp_sw = ink2_prefill_moe_cpasync_on() && p->moe_rows != 0;
+    const int imma_sw = cp_sw && ink2_prefill_imma_on() && !opt.exact;
     if (has_big_q8_gu) {
+        if (imma_sw && !opt.nv_gu && p->moe_rows) {
+            const unsigned gx_q = (unsigned)(S < 65535 ? S : 65535);
+            coli_launch(ink2_quant_x_i8_row_k<false>, gx_q, 256, 0, st, xh_visit, (size_t)D * 2u, x, S, D);
+        } else {
             const long long nx4 = (long long)S * (D >> 2);
             coli_launch(hcm_half_k, (unsigned)((nx4 + 255) / 256), 256, 0, st,
                         reinterpret_cast<const float4 *>(x), reinterpret_cast<uint2 *>(xh_visit), nx4);
+        }
     }
     if (!s8_gu.empty()) {
         if (opt.nv_gu) {
@@ -3356,7 +3420,19 @@ static int ink2_pf_window_tiles(DeviceContext *ctx, cudaStream_t st, const CcInk
     if (!m_gu.empty()) {
         if (opt.nv_gu) {
             if (p->moe_rows) {
-                if (cp_sw) {
+                if (imma_sw && ink2_prefill_coal_i8_on()) {
+                    ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<true, false, true, 4>, SM_INK2_MIXED_MT16, &g_ink2_nv_gu_v4, device);
+                    coli_launch((ink2_nvfp4_mixed_mt16_k<true, false, true, 4>), (unsigned)m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + m_gu.off_tasks),
+                                reinterpret_cast<const int *>(dm + m_gu.off_cum), (int)m_gu.tasks.size(),
+                                d_tok, nullptr, D, I, p->act_a, p->act_b, 0, ink2_moe_tile_flags());
+                } else if (imma_sw) {
+                    ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<true, false, true, 3>, SM_INK2_MIXED_MT16, &g_ink2_nv_gu_v3, device);
+                    coli_launch((ink2_nvfp4_mixed_mt16_k<true, false, true, 3>), (unsigned)m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + m_gu.off_tasks),
+                                reinterpret_cast<const int *>(dm + m_gu.off_cum), (int)m_gu.tasks.size(),
+                                d_tok, nullptr, D, I, p->act_a, p->act_b, 0, 0u);
+                } else if (cp_sw) {
                     ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<true, false, true, 1>, SM_INK2_MIXED_MT16, &g_ink2_nv_gu_v1, device);
                     coli_launch((ink2_nvfp4_mixed_mt16_k<true, false, true, 1>), (unsigned)m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
                                 reinterpret_cast<const Ink2MoETileTask *>(dm + m_gu.off_tasks),
@@ -3384,7 +3460,19 @@ static int ink2_pf_window_tiles(DeviceContext *ctx, cudaStream_t st, const CcInk
             }
         } else {
             if (p->moe_rows) {
-                if (cp_sw) {
+                if (imma_sw && ink2_prefill_coal_i8_on()) {
+                    ink2_set_smem_carve((const void *)ink2_q8_imma_k<true, true, 2>, SM_INK2_MIXED_MT16, &g_ink2_imma_gu_v2, device);
+                    coli_launch((ink2_q8_imma_k<true, true, 2>), (unsigned)m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + m_gu.off_tasks),
+                                reinterpret_cast<const int *>(dm + m_gu.off_cum), (int)m_gu.tasks.size(),
+                                d_tok, D, I, p->act_a, p->act_b, 0);
+                } else if (imma_sw) {
+                    ink2_set_smem_carve((const void *)ink2_q8_imma_k<true, true, 1>, SM_INK2_MIXED_MT16, &g_ink2_imma_gu_v1, device);
+                    coli_launch((ink2_q8_imma_k<true, true, 1>), (unsigned)m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                reinterpret_cast<const Ink2MoETileTask *>(dm + m_gu.off_tasks),
+                                reinterpret_cast<const int *>(dm + m_gu.off_cum), (int)m_gu.tasks.size(),
+                                d_tok, D, I, p->act_a, p->act_b, 0);
+                } else if (cp_sw) {
                     ink2_set_smem_carve((const void *)ink2_q8_mixed_mt16_k<true, true, true>, SM_INK2_MIXED_MT16, &g_ink2_q8_gu_rows_v1, device);
                     coli_launch((ink2_q8_mixed_mt16_k<true, true, true>), (unsigned)m_gu.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
                                 reinterpret_cast<const Ink2MoETileTask *>(dm + m_gu.off_tasks),
@@ -3439,7 +3527,19 @@ static int ink2_pf_window_tiles(DeviceContext *ctx, cudaStream_t st, const CcInk
         if (!m_dn.empty()) {
             if (opt.nv_dn) {
                 if (p->moe_rows) {
-                    if (cp_sw) {
+                    if (imma_sw && ink2_prefill_coal_i8_on()) {
+                        ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<false, false, true, 4>, SM_INK2_MIXED_MT16, &g_ink2_nv_dn_v4, device);
+                        coli_launch((ink2_nvfp4_mixed_mt16_k<false, false, true, 4>), (unsigned)m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                    reinterpret_cast<const Ink2MoETileTask *>(dm + m_dn.off_tasks),
+                                    reinterpret_cast<const int *>(dm + m_dn.off_cum), (int)m_dn.tasks.size(),
+                                    nullptr, nullptr, I, D, 0.f, 0.f, col0, ink2_moe_tile_flags());
+                    } else if (imma_sw) {
+                        ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<false, false, true, 3>, SM_INK2_MIXED_MT16, &g_ink2_nv_dn_v3, device);
+                        coli_launch((ink2_nvfp4_mixed_mt16_k<false, false, true, 3>), (unsigned)m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                    reinterpret_cast<const Ink2MoETileTask *>(dm + m_dn.off_tasks),
+                                    reinterpret_cast<const int *>(dm + m_dn.off_cum), (int)m_dn.tasks.size(),
+                                    nullptr, nullptr, I, D, 0.f, 0.f, col0, 0u);
+                    } else if (cp_sw) {
                         ink2_set_smem_carve((const void *)ink2_nvfp4_mixed_mt16_k<false, false, true, 1>, SM_INK2_MIXED_MT16, &g_ink2_nv_dn_v1, device);
                         coli_launch((ink2_nvfp4_mixed_mt16_k<false, false, true, 1>), (unsigned)m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
                                     reinterpret_cast<const Ink2MoETileTask *>(dm + m_dn.off_tasks),
@@ -3461,7 +3561,19 @@ static int ink2_pf_window_tiles(DeviceContext *ctx, cudaStream_t st, const CcInk
                 }
             } else {
                 if (p->moe_rows) {
-                    if (cp_sw) {
+                    if (imma_sw && ink2_prefill_coal_i8_on()) {
+                        ink2_set_smem_carve((const void *)ink2_q8_imma_k<false, true, 2>, SM_INK2_MIXED_MT16, &g_ink2_imma_dn_v2, device);
+                        coli_launch((ink2_q8_imma_k<false, true, 2>), (unsigned)m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                    reinterpret_cast<const Ink2MoETileTask *>(dm + m_dn.off_tasks),
+                                    reinterpret_cast<const int *>(dm + m_dn.off_cum), (int)m_dn.tasks.size(),
+                                    nullptr, I, D, 0.f, 0.f, col0);
+                    } else if (imma_sw) {
+                        ink2_set_smem_carve((const void *)ink2_q8_imma_k<false, true, 1>, SM_INK2_MIXED_MT16, &g_ink2_imma_dn_v1, device);
+                        coli_launch((ink2_q8_imma_k<false, true, 1>), (unsigned)m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
+                                    reinterpret_cast<const Ink2MoETileTask *>(dm + m_dn.off_tasks),
+                                    reinterpret_cast<const int *>(dm + m_dn.off_cum), (int)m_dn.tasks.size(),
+                                    nullptr, I, D, 0.f, 0.f, col0);
+                    } else if (cp_sw) {
                         ink2_set_smem_carve((const void *)ink2_q8_mixed_mt16_k<false, true, true>, SM_INK2_MIXED_MT16, &g_ink2_q8_dn_rows_v1, device);
                         coli_launch((ink2_q8_mixed_mt16_k<false, true, true>), (unsigned)m_dn.cum_blk.back(), 256, SM_INK2_MIXED_MT16, st,
                                     reinterpret_cast<const Ink2MoETileTask *>(dm + m_dn.off_tasks),

@@ -442,6 +442,210 @@ hcm_dense_q8_5mat_k(Ink2Dense5Mat P) {
 #endif
 }
 
+/* a coalesced uint4 epilogue, and the IMMA.16832 kernels on the INT8 tensor cores for the five matrices and for O_proj
+ * and the dense Q8_0 matrices */
+struct Ink2Imma5Mat {
+    struct Mat {
+        float *y, *part;
+        unsigned *sem;
+        const char *xi8;
+        const Ink2Q8MicroTile16x128 *w;
+        int O, ns, kc, gx, gy, blk0;
+    } m[5];
+    size_t x_row_bytes;
+    int n_mats, S, I;
+};
+
+#if HCM_BODY
+template<int BM>
+__device__ __forceinline__ void ink2_imma_epi_store(
+        float *ydst, int ldy, bool sk, int m0, int M, int n0, int O,
+        const float (&acc)[4][128 / (8 / (BM / 64)) / 8][4], unsigned char *smem) {
+    constexpr int WR = BM / 64, WC = 8 / WR, WN = 128 / WC, NJ = WN / 8;
+    constexpr int EPI_STR = 136, PHASES = BM / 32; /* 32 * 136 * 4 = 17,408 B <= 22,528 B */
+    float *epi = reinterpret_cast<float *>(smem);
+    const int t = (int)threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int g = lane >> 2, tig = lane & 3, wr = warp / WC, wc = warp % WC;
+    const int live_groups = M > wr * 64 ? (M - wr * 64 + 15) / 16 : 0;
+    const int ni_live = live_groups < 4 ? live_groups : 4;
+    __syncthreads();
+    #pragma unroll
+    for (int ph = 0; ph < PHASES; ph++) {
+        const int r_base = ph * 32;
+        const int m_ph = M > r_base ? (M - r_base < 32 ? M - r_base : 32) : 0;
+        if (m_ph <= 0) break;
+        const int tgt_wr = ph >> 1, i_lo = (ph & 1) * 2;
+        if (wr == tgt_wr) {
+            #pragma unroll
+            for (int ii = 0; ii < 2; ii++) {
+                const int i = i_lo + ii;
+                if (i < ni_live) {
+                    #pragma unroll
+                    for (int j = 0; j < NJ; j++) {
+                        #pragma unroll
+                        for (int e = 0; e < 4; e += 2) {
+                            const int r = ii * 16 + g + (e < 2 ? 0 : 8);
+                            const int c = wc * WN + j * 8 + tig * 2;
+                            *reinterpret_cast<float2 *>(epi + r * EPI_STR + c) = make_float2(acc[i][j][e], acc[i][j][e + 1]);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        for (int idx = t; idx < m_ph * 32; idx += 256) {
+            const int r = idx >> 5, c4 = idx & 31;
+            const int col = c4 * 4;
+            if (sk || n0 + col + 3 < O) {
+                const size_t r_dst = sk ? (size_t)(r_base + r) : (size_t)(m0 + r_base + r);
+                const size_t c_dst = sk ? (size_t)col          : (size_t)(n0 + col);
+                *reinterpret_cast<uint4 *>(ydst + r_dst * (size_t)ldy + c_dst) =
+                    *reinterpret_cast<const uint4 *>(epi + r * EPI_STR + col);
+            }
+        }
+        if (ph + 1 < PHASES) __syncthreads();
+    }
+}
+#endif
+
+template<int BM>
+__global__ static void __launch_bounds__(256, (Ink2ImmaQ8Trait<BM>::MINB))
+hcm_imma_q8_5mat_k(Ink2Imma5Mat P) {
+    COLI_PDL_WAIT();
+#if HCM_BODY
+    extern __shared__ __align__(128) unsigned char hcm_sm[];
+    float acc[4][128 / (8 / (BM / 64)) / 8][4];
+    {
+        const int b0 = (int)blockIdx.x;
+        int k0 = P.n_mats - 1;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) if (i + 1 < P.n_mats && b0 < P.m[i + 1].blk0) { k0 = i; break; }
+        const auto &M0 = P.m[k0];
+        const int rem0 = b0 - M0.blk0, gxy0 = M0.gx * M0.gy;
+        const int bz0 = rem0 / gxy0, r2_0 = rem0 - bz0 * gxy0, by0 = r2_0 / M0.gx, bx0 = r2_0 - by0 * M0.gx;
+        const int m0_ = by0 * BM, rows_ = P.S - m0_ < BM ? P.S - m0_ : BM, n0_ = bx0 * 128, kb0_ = bz0 * M0.kc;
+        const int nk_ = (P.I - kb0_ < M0.kc ? P.I - kb0_ : M0.kc) / 32;
+        ink2_imma_q8_mma_loop<BM, false>(acc, hcm_sm, M0.xi8, P.x_row_bytes, nullptr, -1, m0_, rows_,
+                                         M0.w, nullptr, n0_, M0.O, kb0_, nk_, P.I);
+    }
+    asm volatile("" ::: "memory");
+    int b = (int)blockIdx.x;
+    asm("" : "+r"(b));
+    int k = P.n_mats - 1;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) if (i + 1 < P.n_mats && b < P.m[i + 1].blk0) { k = i; break; }
+    const auto &M = P.m[k];
+    const int rem = b - M.blk0, gxy = M.gx * M.gy;
+    const int bz = rem / gxy, r2 = rem - bz * gxy, by = r2 / M.gx, bx = r2 - by * M.gx;
+    const int m0 = by * BM, rows = P.S - m0 < BM ? P.S - m0 : BM, n0 = bx * 128;
+    const bool sk = (M.ns > 1 && M.sem != nullptr);
+    const size_t tile_id = (size_t)r2;
+    float *tile_part = sk ? (M.part + tile_id * (size_t)M.ns * (BM * 128)) : nullptr;
+    float *ydst = sk ? (tile_part + (size_t)bz * (BM * 128)) : (M.ns > 1 ? (M.part + (size_t)bz * P.S * M.O) : M.y);
+    ink2_imma_epi_store<BM>(ydst, sk ? 128 : M.O, sk, m0, rows, n0, M.O, acc, hcm_sm);
+    if (sk) ink2_last_cta_sum_l2<256, BM, 128>(M.y, M.O, m0, rows, n0, M.O, tile_part, M.ns, M.sem + tile_id);
+#else
+    (void)P;
+#endif
+}
+
+template<int BM>
+__global__ static void __launch_bounds__(256, (Ink2ImmaQ8Trait<BM>::MINB))
+hcm_imma_q8_l2sk_k(float *__restrict__ y, float *__restrict__ part, unsigned *__restrict__ sem,
+                   const char *__restrict__ xi8, size_t x_row_bytes,
+                   const Ink2Q8MicroTile16x128 *__restrict__ w,
+                   int S, int I, int O, int kc, int ns) {
+    COLI_PDL_WAIT();
+#if HCM_BODY
+    extern __shared__ __align__(128) unsigned char hcm_sm[];
+    const int bx = (int)blockIdx.x, by = (int)blockIdx.y, bz = (int)blockIdx.z;
+    const int m0 = by * BM, rows = S - m0 < BM ? S - m0 : BM, n0 = bx * 128, kb0 = bz * kc;
+    const int nk = (I - kb0 < kc ? I - kb0 : kc) / 32;
+    const bool sk = (ns > 1 && sem != nullptr);
+    const size_t tile_id = (size_t)by * gridDim.x + (size_t)bx;
+    float *tile_part = sk ? (part + tile_id * (size_t)ns * (BM * 128)) : nullptr;
+    float *ydst = sk ? (tile_part + (size_t)bz * (BM * 128)) : (ns > 1 ? (part + (size_t)bz * S * O) : y);
+    float acc[4][128 / (8 / (BM / 64)) / 8][4];
+    ink2_imma_q8_mma_loop<BM, false>(acc, hcm_sm, xi8, x_row_bytes, nullptr, -1, m0, rows,
+                                     w, nullptr, n0, O, kb0, nk, I);
+    ink2_imma_epi_store<BM>(ydst, sk ? 128 : O, sk, m0, rows, n0, O, acc, hcm_sm);
+    if (sk) ink2_last_cta_sum_l2<256, BM, 128>(y, O, m0, rows, n0, O, tile_part, ns, sem + tile_id);
+#else
+    (void)y; (void)part; (void)sem; (void)xi8; (void)x_row_bytes; (void)w; (void)S; (void)I; (void)O; (void)kc; (void)ns;
+#endif
+}
+
+/* IMMA.16832 for O_proj when S, O, I and kc are multiples of 128 */
+__global__ static void __launch_bounds__(256, 2)
+hcm_imma_q8_l2sk_128_k(float *__restrict__ y, float *__restrict__ part, unsigned *__restrict__ sem,
+                      const char *__restrict__ xi8, size_t x_row_bytes,
+                      const Ink2Q8MicroTile16x128 *__restrict__ w,
+                      int S, int I, int O, int kc, int ns) {
+    COLI_PDL_WAIT();
+#if HCM_BODY
+    extern __shared__ __align__(128) unsigned char hcm_sm[];
+    float acc[4][4][4];
+    {
+        const int bx0 = (int)blockIdx.x, by0 = (int)blockIdx.y, bz0 = (int)blockIdx.z;
+        const int m0_ = by0 * 128, n0_ = bx0 * 128, kb0_ = bz0 * kc;
+        const int nk_ = (I - kb0_ < kc ? I - kb0_ : kc) >> 5;
+        ink2_imma_q8_mma_loop_128(acc, hcm_sm, xi8, x_row_bytes, m0_, w, n0_, kb0_, nk_, I);
+    }
+    asm volatile("" ::: "memory");
+    const int bx = (int)blockIdx.x, by = (int)blockIdx.y, bz = (int)blockIdx.z;
+    const int m0 = by * 128, n0 = bx * 128;
+    const bool sk = (ns > 1 && sem != nullptr);
+    const size_t tile_id = (size_t)by * gridDim.x + (size_t)bx;
+    float *tile_part = sk ? (part + tile_id * (size_t)ns * (128 * 128)) : nullptr;
+    float *ydst = sk ? (tile_part + (size_t)bz * (128 * 128)) : (ns > 1 ? (part + (size_t)bz * S * O) : y);
+    ink2_imma_epi_store<128>(ydst, sk ? 128 : O, sk, m0, 128, n0, O, acc, hcm_sm);
+    if (sk) ink2_last_cta_sum_l2_pre<256, 128, 128>(y, O, m0, 128, n0, O, tile_part, ns, sem + tile_id);
+#else
+    (void)y; (void)part; (void)sem; (void)xi8; (void)x_row_bytes; (void)w; (void)S; (void)I; (void)O; (void)kc; (void)ns;
+#endif
+}
+
+/* IMMA.16832 for the five matrices when S, I, the five O and kc are multiples of 128: the main loop with the scales
+ * multiplied before the IMMA, without spills, and the split-K from L2 with its slices loaded ahead */
+__global__ static void __launch_bounds__(256, 2)
+hcm_imma_q8_5mat_128_k(Ink2Imma5Mat P) {
+    COLI_PDL_WAIT();
+#if HCM_BODY
+    extern __shared__ __align__(128) unsigned char hcm_sm[];
+    float acc[4][4][4];
+    {
+        const int b0 = (int)blockIdx.x;
+        int k0 = P.n_mats - 1;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) if (i + 1 < P.n_mats && b0 < P.m[i + 1].blk0) { k0 = i; break; }
+        const auto &M0 = P.m[k0];
+        const int rem0 = b0 - M0.blk0, gxy0 = M0.gx * M0.gy;
+        const int bz0 = rem0 / gxy0, r2_0 = rem0 - bz0 * gxy0, by0 = r2_0 / M0.gx, bx0 = r2_0 - by0 * M0.gx;
+        const int m0_ = by0 * 128, n0_ = bx0 * 128, kb0_ = bz0 * M0.kc;
+        const int nk_ = (P.I - kb0_ < M0.kc ? P.I - kb0_ : M0.kc) >> 5;
+        ink2_imma_q8_mma_loop_128(acc, hcm_sm, M0.xi8, P.x_row_bytes, m0_, M0.w, n0_, kb0_, nk_, P.I);
+    }
+    asm volatile("" ::: "memory");
+    int b = (int)blockIdx.x;
+    asm("" : "+r"(b));
+    int k = P.n_mats - 1;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) if (i + 1 < P.n_mats && b < P.m[i + 1].blk0) { k = i; break; }
+    const auto &M = P.m[k];
+    const int rem = b - M.blk0, gxy = M.gx * M.gy;
+    const int bz = rem / gxy, r2 = rem - bz * gxy, by = r2 / M.gx, bx = r2 - by * M.gx;
+    const int m0 = by * 128, n0 = bx * 128;
+    const bool sk = (M.ns > 1 && M.sem != nullptr);
+    const size_t tile_id = (size_t)r2;
+    float *tile_part = sk ? (M.part + tile_id * (size_t)M.ns * (128 * 128)) : nullptr;
+    float *ydst = sk ? (tile_part + (size_t)bz * (128 * 128)) : (M.ns > 1 ? (M.part + (size_t)bz * P.S * M.O) : M.y);
+    ink2_imma_epi_store<128>(ydst, sk ? 128 : M.O, sk, m0, 128, n0, M.O, acc, hcm_sm);
+    if (sk) ink2_last_cta_sum_l2_pre<256, 128, 128>(M.y, M.O, m0, 128, n0, M.O, tile_part, M.ns, M.sem + tile_id);
+#else
+    (void)P;
+#endif
+}
+
 /* ---- the prompt's f32 projections, the loop gate and the router ---------------------------------- */
 
 /* the loop gate's inverse RMS scales of h and msg into r_hm[2][S] (8 KB at S = 1024), in place of the normed copy
@@ -2127,6 +2331,93 @@ extern "C" int coli_cuda_ink2_qkrvag_pf_async(ColiCudaTensor *tq, ColiCudaTensor
         if (ts[j]->device != tq->device || ts[j]->planar != tq->planar || hcm_type(ts[j]->fmt, ts[j]->I) != 8 || ts[j]->I != I || ts[j]->O < 1 || (ts[j]->O & 127)) return -1;
     }
     const int n_xh = 1 + (k_idx > v_idx ? k_idx : v_idx);
+    if (S > 96 && tq->planar == 16 && ink2_prefill_imma_on() && !ink2_gq_exact_on() && (I & 127) == 0) {
+        const int bm_i8 = 128;
+        const int minb_i8 = 2;
+        const long long slots_i8 = (long long)ctx->sms * minb_i8;
+        const int gy_i8 = (S + bm_i8 - 1) / bm_i8;
+        const size_t x_row_b = (size_t)I + (size_t)(I >> 3);
+        const size_t xi8_each = (((size_t)S * x_row_b) + 255u) & ~(size_t)255u;
+        const size_t xi8_tot_b = (size_t)n_xh * xi8_each;
+        size_t need_i8 = xi8_tot_b;
+        int ns_i8[5], kc_i8[5];
+        size_t poff_i8[5], sem_t_i8 = 0;
+        for (int j = 0; j < 5; j++) {
+            const int O = ts[j]->O, gx = O / 128;
+            const long long blks = (long long)gx * gy_i8;
+            int s_ = 1;
+            if (blks < slots_i8) {
+                long long f = slots_i8 / blks;
+                s_ = (int)(f < I / 512 ? f : I / 512);
+                if (s_ > 8) s_ = 8;
+                if (s_ < 1) s_ = 1;
+            }
+            int k_ = ((I + s_ - 1) / s_ + 255) / 256 * 256;
+            if (k_ > I) k_ = I;
+            s_ = (I + k_ - 1) / k_;
+            ns_i8[j] = s_; kc_i8[j] = k_;
+            poff_i8[j] = need_i8;
+            if (s_ > 1) {
+                const size_t pb = (size_t)gx * (size_t)gy_i8 * (size_t)s_ * (size_t)(bm_i8 * 128) * sizeof(float);
+                need_i8 += (pb + 255u) & ~(size_t)255u;
+                sem_t_i8 += ((size_t)gx * (size_t)gy_i8 + 31u) & ~(size_t)31u;
+            }
+        }
+        cudaStream_t st = (cudaStream_t)stream;
+        void *scr_i8 = hcg_part_buf(ctx, st, need_i8, 48u << 20);
+        if (scr_i8) {
+            unsigned *sem_b = sem_t_i8 ? ink2_sem_alloc(ctx, sem_t_i8) : nullptr;
+            char *xi8_p[3] = {
+                static_cast<char *>(scr_i8),
+                static_cast<char *>(scr_i8) + xi8_each,
+                static_cast<char *>(scr_i8) + 2u * xi8_each
+            };
+            const unsigned gx_q = (unsigned)(S < 65535 ? S : 65535);
+            if (n_xh == 1) {
+                coli_launch(ink2_quant_x_i8_row_k<false>, gx_q, 256, 0, st, xi8_p[0], x_row_b, xq, S, I);
+            } else {
+                const float *x1p = (xidx[2] == 1) ? xk : xv;
+                const float *x2p = (n_xh == 3) ? xv : nullptr;
+                coli_launch(ink2_quant_x_i8_3_row_k<false>, dim3(gx_q, (unsigned)n_xh), 256, 0, st,
+                            xi8_p[0], xi8_p[1], n_xh == 3 ? xi8_p[2] : nullptr, x_row_b, xq, x1p, x2p, S, I);
+            }
+            Ink2Imma5Mat P8 = {};
+            P8.x_row_bytes = x_row_b; P8.n_mats = 5; P8.S = S; P8.I = I;
+            int tot_blk8 = 0;
+            size_t sem_o8 = 0;
+            for (int j = 0; j < 5; j++) {
+                const int O = ts[j]->O, gx = O / 128;
+                P8.m[j].y = ys[j];
+                P8.m[j].part = ns_i8[j] > 1 ? reinterpret_cast<float *>(static_cast<char *>(scr_i8) + poff_i8[j]) : nullptr;
+                P8.m[j].sem = (ns_i8[j] > 1 && sem_b) ? (sem_b + sem_o8) : nullptr;
+                if (ns_i8[j] > 1) sem_o8 += ((size_t)gx * (size_t)gy_i8 + 31u) & ~(size_t)31u;
+                P8.m[j].xi8 = xi8_p[xidx[j]];
+                P8.m[j].w = static_cast<const Ink2Q8MicroTile16x128 *>(ts[j]->weights);
+                P8.m[j].O = O; P8.m[j].ns = ns_i8[j]; P8.m[j].kc = kc_i8[j];
+                P8.m[j].gx = gx; P8.m[j].gy = gy_i8; P8.m[j].blk0 = tot_blk8;
+                tot_blk8 += gx * gy_i8 * ns_i8[j];
+            }
+            constexpr int sm8 = Ink2ImmaQ8Trait<128>::SMEM;
+            bool m128_ok = ink2_prefill_imma_5mat_on() && (S & 127) == 0 && (I & 127) == 0;
+            for (int j = 0; j < 5 && m128_ok; j++)
+                if ((P8.m[j].O & 127) != 0 || (P8.m[j].kc & 127) != 0 || P8.m[j].kc < 128) m128_ok = false;
+            if (m128_ok) {
+                ink2_set_smem_carve((const void *)hcm_imma_q8_5mat_128_k, sm8, &g_ink2_imma_5m_128, tq->device);
+                coli_launch(hcm_imma_q8_5mat_128_k, (unsigned)tot_blk8, 256, sm8, st, P8);
+            } else {
+                ink2_set_smem_carve((const void *)hcm_imma_q8_5mat_k<128>, sm8, &g_ink2_imma_5m128, tq->device);
+                coli_launch(hcm_imma_q8_5mat_k<128>, (unsigned)tot_blk8, 256, sm8, st, P8);
+            }
+            for (int j = 0; j < 5; j++) {
+                if (ns_i8[j] > 1 && !P8.m[j].sem) {
+                    const long long ny = (long long)S * ts[j]->O;
+                    coli_launch(hcm_sum_k, (unsigned)((ny + 255) / 256), 256, 0, st, ys[j], (const float *)P8.m[j].part, ny, ns_i8[j]);
+                }
+            }
+            (void)coli_cuda_ink2_discard_l2_async(tq->device, scr_i8, xi8_tot_b, st);
+            return cuda_ok(cudaGetLastError(), "ink2 qkrvag imma pf launch") ? 1 : 0;
+        }
+    }
     /* Exact dev (ns, kc) per matrix (matching hcm_gemm:4952-4969) */
     int tile_dev = S <= 64 ? 4 : S > 128 ? 3 : 1;
     if (tile_dev == 3 && ctx->smem_optin < (size_t)HcmTile<256, 128>::SMEM) tile_dev = 1;
@@ -2262,6 +2553,8 @@ extern "C" int coli_cuda_ink2_qkrvag_f16x_pf_async(ColiCudaTensor *tq, ColiCudaT
                                                    const void *xhq, const void *xhk, const void *xhv,
                                                    float *yq, float *yk, float *yv, float *yr, float *ygt, int S, void *stream) {
     if (fault_injected()) return 0;
+    const bool x_pre_i8 = (S < 0);
+    if (x_pre_i8) S = -S;
     if (!xhq || !yq || !yk || !yv || !yr || !ygt || !coli_cuda_ink2_qkrvag_f16x_ok(tq, tk, tv, tr, tag, S)) return -1;
     const void *hk = xhk ? xhk : xhq;
     const void *hv = xhv ? xhv : xhq;
@@ -2278,6 +2571,103 @@ extern "C" int coli_cuda_ink2_qkrvag_f16x_pf_async(ColiCudaTensor *tq, ColiCudaT
         reinterpret_cast<const __half *>(hv),
         reinterpret_cast<const __half *>(xhq)
     };
+    if (x_pre_i8 && (S <= 96 || tq->planar != 16 || !ink2_prefill_imma_on() || ink2_gq_exact_on() || (I & 127) != 0)) return -1;
+    if (S > 96 && tq->planar == 16 && ink2_prefill_imma_on() && !ink2_gq_exact_on() && (I & 127) == 0) {
+        const int xidx[5] = {0, 0, (hk == xhq) ? 0 : 1, (hv == xhq) ? 0 : (hv == hk ? ((hk == xhq) ? 0 : 1) : 2), 0};
+        const int n_xh = (xidx[2] == 0 && xidx[3] == 0) ? 1 : (xidx[3] == 2 ? 3 : 2);
+        const int bm_i8 = 128;
+        const int minb_i8 = 2;
+        const long long slots_i8 = (long long)ctx->sms * minb_i8;
+        const int gy_i8 = (S + bm_i8 - 1) / bm_i8;
+        const size_t x_row_b = x_pre_i8 ? ((size_t)I * 2u) : ((size_t)I + (size_t)(I >> 3));
+        const size_t xi8_each = x_pre_i8 ? 0u : ((((size_t)S * x_row_b) + 255u) & ~(size_t)255u);
+        const size_t xi8_tot_b = (size_t)n_xh * xi8_each;
+        size_t need_i8 = xi8_tot_b;
+        int ns_i8[5], kc_i8[5];
+        size_t poff_i8[5], sem_t_i8 = 0;
+        for (int j = 0; j < 5; j++) {
+            const int O = ts[j]->O, gx = O / 128;
+            const long long blks = (long long)gx * gy_i8;
+            int s_ = 1;
+            if (blks < slots_i8) {
+                long long f = slots_i8 / blks;
+                s_ = (int)(f < I / 512 ? f : I / 512);
+                if (s_ > 8) s_ = 8;
+                if (s_ < 1) s_ = 1;
+            }
+            int k_ = ((I + s_ - 1) / s_ + 255) / 256 * 256;
+            if (k_ > I) k_ = I;
+            s_ = (I + k_ - 1) / k_;
+            ns_i8[j] = s_; kc_i8[j] = k_;
+            poff_i8[j] = need_i8;
+            if (s_ > 1) {
+                const size_t pb = (size_t)gx * (size_t)gy_i8 * (size_t)s_ * (size_t)(bm_i8 * 128) * sizeof(float);
+                need_i8 += (pb + 255u) & ~(size_t)255u;
+                sem_t_i8 += ((size_t)gx * (size_t)gy_i8 + 31u) & ~(size_t)31u;
+            }
+        }
+        cudaStream_t st = (cudaStream_t)stream;
+        void *scr_i8 = (need_i8 > 0) ? hcg_part_buf(ctx, st, need_i8, 48u << 20) : nullptr;
+        if (need_i8 == 0 || scr_i8) {
+            unsigned *sem_b = sem_t_i8 ? ink2_sem_alloc(ctx, sem_t_i8) : nullptr;
+            const char *xi8_p[3];
+            if (x_pre_i8) {
+                xi8_p[0] = static_cast<const char *>(xhq);
+                xi8_p[1] = static_cast<const char *>((xidx[2] == 1) ? hk : hv);
+                xi8_p[2] = static_cast<const char *>(hv);
+            } else {
+                char *w0 = static_cast<char *>(scr_i8);
+                char *w1 = w0 + xi8_each;
+                char *w2 = w0 + 2u * xi8_each;
+                xi8_p[0] = w0; xi8_p[1] = w1; xi8_p[2] = w2;
+                const unsigned gx_q = (unsigned)(S < 65535 ? S : 65535);
+                if (n_xh == 1) {
+                    coli_launch(ink2_quant_x_i8_row_k<true>, gx_q, 256, 0, st, w0, x_row_b, xhq, S, I);
+                } else {
+                    const void *x1p = (xidx[2] == 1) ? hk : hv;
+                    const void *x2p = (n_xh == 3) ? hv : nullptr;
+                    coli_launch(ink2_quant_x_i8_3_row_k<true>, dim3(gx_q, (unsigned)n_xh), 256, 0, st,
+                                w0, w1, n_xh == 3 ? w2 : nullptr, x_row_b, xhq, x1p, x2p, S, I);
+                }
+            }
+            Ink2Imma5Mat P8 = {};
+            P8.x_row_bytes = x_row_b; P8.n_mats = 5; P8.S = S; P8.I = I;
+            int tot_blk8 = 0;
+            size_t sem_o8 = 0;
+            for (int j = 0; j < 5; j++) {
+                const int O = ts[j]->O, gx = O / 128;
+                P8.m[j].y = ys[j];
+                P8.m[j].part = ns_i8[j] > 1 ? reinterpret_cast<float *>(static_cast<char *>(scr_i8) + poff_i8[j]) : nullptr;
+                P8.m[j].sem = (ns_i8[j] > 1 && sem_b) ? (sem_b + sem_o8) : nullptr;
+                if (ns_i8[j] > 1) sem_o8 += ((size_t)gx * (size_t)gy_i8 + 31u) & ~(size_t)31u;
+                P8.m[j].xi8 = xi8_p[xidx[j]];
+                P8.m[j].w = static_cast<const Ink2Q8MicroTile16x128 *>(ts[j]->weights);
+                P8.m[j].O = O; P8.m[j].ns = ns_i8[j]; P8.m[j].kc = kc_i8[j];
+                P8.m[j].gx = gx; P8.m[j].gy = gy_i8; P8.m[j].blk0 = tot_blk8;
+                tot_blk8 += gx * gy_i8 * ns_i8[j];
+            }
+            constexpr int sm8 = Ink2ImmaQ8Trait<128>::SMEM;
+            bool m128_ok = ink2_prefill_imma_5mat_on() && (S & 127) == 0 && (I & 127) == 0;
+            for (int j = 0; j < 5 && m128_ok; j++)
+                if ((P8.m[j].O & 127) != 0 || (P8.m[j].kc & 127) != 0 || P8.m[j].kc < 128) m128_ok = false;
+            if (m128_ok) {
+                ink2_set_smem_carve((const void *)hcm_imma_q8_5mat_128_k, sm8, &g_ink2_imma_5m_128, tq->device);
+                coli_launch(hcm_imma_q8_5mat_128_k, (unsigned)tot_blk8, 256, sm8, st, P8);
+            } else {
+                ink2_set_smem_carve((const void *)hcm_imma_q8_5mat_k<128>, sm8, &g_ink2_imma_5m128, tq->device);
+                coli_launch(hcm_imma_q8_5mat_k<128>, (unsigned)tot_blk8, 256, sm8, st, P8);
+            }
+            for (int j = 0; j < 5; j++) {
+                if (ns_i8[j] > 1 && !P8.m[j].sem) {
+                    const long long ny = (long long)S * ts[j]->O;
+                    coli_launch(hcm_sum_k, (unsigned)((ny + 255) / 256), 256, 0, st, ys[j], (const float *)P8.m[j].part, ny, ns_i8[j]);
+                }
+            }
+            if (!x_pre_i8 && xi8_tot_b > 0) (void)coli_cuda_ink2_discard_l2_async(tq->device, scr_i8, xi8_tot_b, st);
+            return cuda_ok(cudaGetLastError(), "ink2 qkrvag f16x imma pf launch") ? 1 : 0;
+        }
+        if (x_pre_i8) return 0;
+    }
     int tile_dev = S <= 64 ? 4 : S > 128 ? 3 : 1;
     if (tile_dev == 3 && ctx->smem_optin < (size_t)HcmTile<256, 128>::SMEM) tile_dev = 1;
     const int BMt = tile_dev == 3 ? 256 : tile_dev == 4 ? 64 : 128;
@@ -2385,9 +2775,69 @@ extern "C" int coli_cuda_ink2_q8_f16x_ok(ColiCudaTensor *t, int S) {
     return 1;
 }
 
+static int ink2_imma_q8_gemm_try(DeviceContext *ctx, ColiCudaTensor *t, const void *x_in, int x_mode,
+                                 float *y, int S, cudaStream_t st) {
+    if (!ctx || !t || !x_in || !y || S <= 96 || t->planar != 16 ||
+        !ink2_prefill_imma_on() || ink2_gq_exact_on()) return 0;
+    const int I = t->I, O = t->O;
+    if ((I & 127) != 0 || (O & 127) != 0 || ((uintptr_t)x_in & 15u) != 0 || ((uintptr_t)y & 15u) != 0) return 0;
+    const int gx = O / 128;
+    const int BM = 128;
+    const int MINB = 2;
+    const int gy = (S + BM - 1) / BM;
+    const long long blocks = (long long)gx * gy, slots = (long long)ctx->sms * MINB;
+    int ns = 1;
+    if (blocks < slots) {
+        long long f = slots / blocks;
+        ns = (int)(f < I / 512 ? f : I / 512);
+        if (ns > 8) ns = 8;
+        if (ns < 1) ns = 1;
+    }
+    int kc = ((I + ns - 1) / ns + 255) / 256 * 256;
+    if (kc > I) kc = I;
+    ns = (I + kc - 1) / kc;
+    const bool pre_i8 = (x_mode == 2);
+    const size_t x_row_b = pre_i8 ? ((size_t)I * 2u) : ((size_t)I + (size_t)(I >> 3));
+    const size_t xi8_b = pre_i8 ? 0u : ((((size_t)S * x_row_b) + 255u) & ~(size_t)255u);
+    const size_t n_tiles = (size_t)gx * (size_t)gy;
+    unsigned *sem = (ns > 1) ? ink2_sem_alloc(ctx, n_tiles) : nullptr;
+    const size_t part_b = (ns > 1)
+        ? ((sem != nullptr) ? n_tiles * (size_t)ns * (size_t)(BM * 128) * sizeof(float)
+                            : (size_t)ns * (size_t)S * (size_t)O * sizeof(float))
+        : 0u;
+    const size_t need_scr = xi8_b + part_b;
+    void *scr = (need_scr > 0) ? hcg_part_buf(ctx, st, need_scr + 256u, 48u << 20) : nullptr;
+    if (need_scr > 0 && !scr) return 0;
+    const char *xi8 = pre_i8 ? static_cast<const char *>(x_in) : static_cast<const char *>(scr);
+    float *yp = (ns > 1) ? reinterpret_cast<float *>(static_cast<char *>(scr) + xi8_b) : y;
+    if (!pre_i8) {
+        const unsigned gx_q = (unsigned)(S < 65535 ? S : 65535);
+        char *xi8_w = static_cast<char *>(scr);
+        if (x_mode == 1) coli_launch(ink2_quant_x_i8_row_k<true>,  gx_q, 256, 0, st, xi8_w, x_row_b, x_in, S, I);
+        else             coli_launch(ink2_quant_x_i8_row_k<false>, gx_q, 256, 0, st, xi8_w, x_row_b, x_in, S, I);
+    }
+    const dim3 gq((unsigned)gx, (unsigned)gy, (unsigned)ns);
+    const Ink2Q8MicroTile16x128 *wm = static_cast<const Ink2Q8MicroTile16x128 *>(t->weights);
+    constexpr int sm8 = Ink2ImmaQ8Trait<128>::SMEM;
+    if (ink2_prefill_gemm_tiles_on() && (S & 127) == 0 && (kc & 127) == 0 && (I & 127) == 0 && (O & 127) == 0) {
+        ink2_set_smem_carve((const void *)hcm_imma_q8_l2sk_128_k, sm8, &g_ink2_imma_sk_128, t->device);
+        coli_launch(hcm_imma_q8_l2sk_128_k, gq, 256, sm8, st, y, yp, sem, xi8, x_row_b, wm, S, I, O, kc, ns);
+    } else {
+        ink2_set_smem_carve((const void *)hcm_imma_q8_l2sk_k<128>, sm8, &g_ink2_imma_sk128, t->device);
+        coli_launch(hcm_imma_q8_l2sk_k<128>, gq, 256, sm8, st, y, yp, sem, xi8, x_row_b, wm, S, I, O, kc, ns);
+    }
+    if (ns > 1 && sem == nullptr) {
+        const long long ny = (long long)S * O;
+        coli_launch(hcm_sum_k, (unsigned)((ny + 255) / 256), 256, 0, st, y, (const float *)yp, ny, ns);
+    }
+    if (!pre_i8 && xi8_b > 0) (void)coli_cuda_ink2_discard_l2_async(t->device, scr, xi8_b, st);
+    return cuda_ok(cudaGetLastError(), "ink2 imma q8 l2sk launch") ? 1 : -1;
+}
 
 extern "C" int coli_cuda_ink2_q8_gemm_f16x_pf_async(ColiCudaTensor *t, const void *xh_in, float *y, int S, void *stream) {
     if (fault_injected()) return 0;
+    const bool x_pre_i8 = (S < 0);
+    if (x_pre_i8) S = -S;
     if (!xh_in || !y || ((uintptr_t)xh_in & 15) || !coli_cuda_ink2_q8_f16x_ok(t, S)) return -1;
     DeviceContext *ctx = find_ctx(t->device);
     if (!ctx || !select_ctx(ctx)) return -1;
@@ -2395,6 +2845,13 @@ extern "C" int coli_cuda_ink2_q8_gemm_f16x_pf_async(ColiCudaTensor *t, const voi
     const char *es = std::getenv("COLI_CUDA_HCM_SPLIT");
     const int ftile = et ? std::atoi(et) : 0;
     const int fsplit = es ? std::atoi(es) : 0;
+    if (t->planar == 16 && !ftile && !fsplit) {
+        const int r_i8 = ink2_imma_q8_gemm_try(ctx, t, xh_in, x_pre_i8 ? 2 : 1, y, S, (cudaStream_t)stream);
+        if (r_i8 > 0) return 1;
+        if (r_i8 < 0 || x_pre_i8) return 0;
+    } else if (x_pre_i8) {
+        return -1;
+    }
     const int I = t->I, O = t->O;
     int tile = (ftile >= 1 && ftile <= 4) ? ftile : (S <= 64 ? 4 : (S > 128 ? 3 : 1));
     if (tile == 3 && ctx->smem_optin < (size_t)HcmTile<256, 128>::SMEM) tile = 1;

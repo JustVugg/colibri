@@ -2043,6 +2043,121 @@ static void test_flash_attn(void) {
     else setenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN", saved_flash_attn.c_str(), 1);
 }
 
+static void test_qr_clip_bits(void) {
+    int cc_maj = 8;
+#ifdef __CUDACC__
+    (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, 0);
+#endif
+    if (cc_maj < 8 || !L4->ink2_relattn_pf || !L4->ink2_qr_clip_pf ||
+        L4->size < offsetof(ColiCudaInk2ChainOps, ink2_relattn_qr_pf) + sizeof L4->ink2_relattn_qr_pf ||
+        !L4->ink2_relattn_qr_pf) {
+        printf("  skip tc-v2 on sm_%d0\n", cc_maj);
+        return;
+    }
+    const char *prev_flash_attn = getenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN");
+    const char *prev_qr_clip = getenv("COLI_CUDA_INK2_PREFILL_QR_CLIP");
+    const char *prev_imma = getenv("COLI_CUDA_INK2_PREFILL_IMMA");
+    const std::string saved_flash_attn = prev_flash_attn ? prev_flash_attn : "";
+    const std::string saved_qr_clip = prev_qr_clip ? prev_qr_clip : "";
+    const std::string saved_imma = prev_imma ? prev_imma : "";
+    setenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN", "1", 1);
+    setenv("COLI_CUDA_INK2_PREFILL_IMMA", "0", 1);
+
+    struct QrClipCase { int S, pb, win, cap, ext, sink, gate; float qk_thr, rel_thr; const char *label; };
+    const QrClipCase cases[] = {
+        { 512,    0,    0,  648, 1024, 1, 0,  2.2f, 0.8f, "pb0-glob-512-bind"},
+        { 512,    0, 1024, 1024, 1024, 1, 1, 50.0f, 9.0f, "pb0-slid-512-nobind"},
+        { 131, 2048, 1024, 1024, 1024, 0, 1,  2.5f, 0.9f, "nw3-slid-131-sink0"},
+        {  76, 8192,    0, 8512, 1024, 1, 1,  2.0f, 0.7f, "nw3-glob-76-8k"},
+        { 293, 2048, 1024, 1024, 1024, 1, 1,  2.4f, 0.8f, "nw6-slid-293-chat2"},
+        {1024, 1536, 1024, 1024, 1024, 1, 1,  2.3f, 0.9f, "nw6-slid-1024-wrap"},
+        {2043, 6144,    0, 8384, 1024, 1, 1,  2.1f, 0.7f, "nw6-glob-2043-6k"},
+    };
+    const int H = 24, KV = 8, hd = 128, dr = 16, kvo = KV * hd;
+    const int has_kv16 = L4->size >= offsetof(ColiCudaInk2ChainOps, relattn_kv16) + sizeof L4->relattn_kv16 &&
+                         L4->relattn_kv16 != nullptr;
+
+    for (int kv_mode : {0, 1}) {
+        if (kv_mode == 1 && !has_kv16) continue;
+        if (has_kv16) L4->relattn_kv16(kv_mode);
+        for (const QrClipCase &cs : cases) {
+            const int S = cs.S, pb = cs.pb, cap = cs.cap, Tn = pb + S;
+            const int o_qc = 3, o_rc = o_qc + H * hd + 5, o_relp = o_rc + H * dr + 8;
+            std::vector<float> prm((size_t)o_relp + (size_t)dr * cs.ext, 0.6f);
+            for (float &v : prm) v = frnd() * 0.8f;
+            std::vector<float> q = fvec((size_t)S * H * hd, 1.4f);
+            std::vector<float> r = fvec((size_t)S * H * dr, 1.3f);
+            std::vector<float> kt = fvec((size_t)Tn * kvo, 0.9f);
+            std::vector<float> vt = fvec((size_t)Tn * kvo, 0.9f);
+            std::vector<float> gt = fvec((size_t)S * H * hd, 1.2f);
+            std::vector<float> tau((size_t)S + 8u + (size_t)S * H, 1.f);
+            for (int s = 0; s < S; s++) tau[s] = 1.f + (rnd() % 600) / 2000.f;
+            for (size_t i = 0; i < (size_t)S * H; i++) tau[S + 8 + i] = frnd() * 2.5f;
+            if (kv_mode == 1) {
+                kv16_round(kt.data(), (int64_t)pb * kvo);
+                kv16_round(vt.data(), (int64_t)pb * kvo);
+            }
+            const size_t nr = (size_t)KV * cap * hd, vs_off = (size_t)S * kvo;
+            std::vector<float> kr_f(nr, 0.f), vr_f(nr, 0.f);
+            for (int t = 0; t < Tn; t++) {
+                if (kv_mode == 1 && t >= pb) break;
+                for (int h = 0; h < KV; h++) {
+                    memcpy(&kr_f[((size_t)h * cap + (t % cap)) * hd], &kt[(size_t)t * kvo + h * hd], hd * 4u);
+                    memcpy(&vr_f[((size_t)h * cap + (t % cap)) * hd], &vt[(size_t)t * kvo + h * hd], hd * 4u);
+                }
+            }
+            CcBuf *bk = nullptr, *bv = nullptr, *bkvs = nullptr;
+            if (kv_mode == 1) {
+                std::vector<uint16_t> kh(nr), vh(nr);
+                kv16_pack(kh.data(), kr_f.data(), (int64_t)nr);
+                kv16_pack(vh.data(), vr_f.data(), (int64_t)nr);
+                bk = L4->buf(nr * 2u, CC_DEV); bv = L4->buf(nr * 2u, CC_DEV);
+                L4->begin(); L4->write(bk, 0, kh.data(), nr * 2u); L4->write(bv, 0, vh.data(), nr * 2u); L4->submit(1);
+                std::vector<float> scr(2u * vs_off);
+                memcpy(&scr[0], &kt[(size_t)pb * kvo], vs_off * 4u);
+                memcpy(&scr[vs_off], &vt[(size_t)pb * kvo], vs_off * 4u);
+                bkvs = upf(scr);
+            } else {
+                bk = upf(kr_f); bv = upf(vr_f); bkvs = bk;
+            }
+            CcBuf *bq_ref = upf(q), *br_ref = upf(r);
+            CcBuf *bq_new = upf(q), *br_new = upf(r);
+            CcBuf *bprm = upf(prm), *bt = upf(tau), *bg = cs.gate ? upf(gt) : nullptr;
+            CcBuf *bo_ref = L4->buf((size_t)S * H * hd * 4u, CC_DEV);
+            CcBuf *bo_new = L4->buf((size_t)S * H * hd * 4u, CC_DEV);
+            CcRelAttn pa = {S, H, KV, hd, pb, cap, cs.win, cs.ext, dr, 0, H * hd, 0, H * hd, 0, 0,
+                            0, (int)vs_off, kvo, 0, H * dr, o_relp, 0, 1.f / sqrtf((float)hd), cs.sink, cs.sink ? (S + 8) : 0};
+
+            setenv("COLI_CUDA_INK2_PREFILL_QR_CLIP", "0", 1);
+            int ok_r = L4->begin() &&
+                       L4->ink2_qr_clip_pf(bq_ref, br_ref, bprm, S, H, o_qc, o_rc, cs.qk_thr, cs.rel_thr) &&
+                       L4->ink2_relattn_pf(bq_ref, bk, bv, kv_mode ? bkvs : bk, kv_mode ? bkvs : bv,
+                                          bo_ref, br_ref, bprm, bt, bg, &pa) &&
+                       L4->submit(1);
+            setenv("COLI_CUDA_INK2_PREFILL_QR_CLIP", "1", 1);
+            int ok_m = L4->begin() &&
+                       L4->ink2_relattn_qr_pf(bq_new, bk, bv, kv_mode ? bkvs : bk, kv_mode ? bkvs : bv,
+                                             bo_new, br_new, bprm, bt, bg, &pa,
+                                             o_qc, o_rc, cs.qk_thr, cs.rel_thr) &&
+                       L4->submit(1);
+            char tag[128];
+            snprintf(tag, sizeof tag, "0bit-%s kv16=%d", cs.label, kv_mode);
+            check_bits(down(bo_ref, 0, (size_t)S * H * hd), down(bo_new, 0, (size_t)S * H * hd), ok_r && ok_m, tag);
+
+            if (kv_mode == 1) L4->free(bkvs);
+            if (bg) L4->free(bg);
+            CcBuf *all[] = {bk, bv, bq_ref, br_ref, bq_new, br_new, bprm, bt, bo_ref, bo_new};
+            for (CcBuf *b : all) L4->free(b);
+        }
+    }
+    if (has_kv16) L4->relattn_kv16(0);
+    if (saved_flash_attn.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN");
+    else setenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN", saved_flash_attn.c_str(), 1);
+    if (saved_qr_clip.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_QR_CLIP");
+    else setenv("COLI_CUDA_INK2_PREFILL_QR_CLIP", saved_qr_clip.c_str(), 1);
+    if (saved_imma.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_IMMA");
+    else setenv("COLI_CUDA_INK2_PREFILL_IMMA", saved_imma.c_str(), 1);
+}
 
 static void test_moe_cpasync_bits(void) {
     int cc_maj = 8;
@@ -2200,7 +2315,537 @@ static void test_moe_cpasync_bits(void) {
     else setenv("COLI_CUDA_INK2_PREFILL_IMMA", saved_imma.c_str(), 1);
 }
 
+static void test_f16_oproj_bits(void) {
+    int cc_maj = 8;
+#ifdef __CUDACC__
+    (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, 0);
+#endif
+    if (cc_maj < 8 || !L4->ink2_qkrvag_f16x_pf || !L4->ink2_q8_gemm_f16x_pf ||
+        !L4->ink2_relattn_qr_f16o_pf || !L4->ink2_norm_multi_f16 || !L4->ink2_mix_norm_f16 ||
+        !L4->ink2_mix_multi_norm_f16 || !L4->ink2_discard_l2_3) {
+        printf("  skip fusions on sm_%d0\n", cc_maj);
+        return;
+    }
+    if (L4->ink2_prewarm) L4->ink2_prewarm(1024, 8, 2304, 1152, 128, 24, 128, 4096);
+    const char *prev_f16_oproj = getenv("COLI_CUDA_INK2_PREFILL_F16_OPROJ");
+    const char *prev_imma = getenv("COLI_CUDA_INK2_PREFILL_IMMA");
+    const std::string saved_f16_oproj = prev_f16_oproj ? prev_f16_oproj : "";
+    const std::string saved_imma = prev_imma ? prev_imma : "";
+    setenv("COLI_CUDA_INK2_PREFILL_F16_OPROJ", "1", 1);
+    setenv("COLI_CUDA_INK2_PREFILL_IMMA", "0", 1);
 
+    const int D = 2304, H = 24, KV = 8, hd = 128, dr = 16, kvo = KV * hd;
+    const float mix_eps = 1e-6f, norm_eps = 1e-5f, scale = 1.f / sqrtf((float)D);
+    auto make_q8 = [&](int I, int O) -> ColiCudaTensor * {
+        const size_t rb = (size_t)(I / 32) * 34;
+        std::vector<uint8_t> w((size_t)O * rb);
+        for (size_t k = 0; k < w.size(); k++) w[k] = (uint8_t)(rnd() & 255);
+        for (int o = 0; o < O; o++) for (size_t b = 0; b + 34 <= rb; b += 34) {
+            w[(size_t)o * rb + b] = 0x00;
+            w[(size_t)o * rb + b + 1] = (uint8_t)(0x24 + (rnd() % 3));
+        }
+        ColiCudaTensor *t = nullptr;
+        if (!coli_cuda_tensor_upload(&t, w.data(), nullptr, 108, I, O, 0)) { printf("  FAIL q8 upload\n"); fails++; }
+        return t;
+    };
+
+    /* 1. norms and mixes that write FP32 and FP16 at once, qkrvag_f16x_pf and f32_to_f16: bit-identical */
+    const int O5[5] = {3072, 1024, 1024, 384, 3072};
+    ColiCudaTensor *t5[5];
+    for (int j = 0; j < 5; j++) t5[j] = make_q8(D, O5[j]);
+    if (L4->ink2_dense_q8_repack) {
+        L4->begin(); L4->ink2_dense_q8_repack(t5, 5, 16); L4->submit(1);
+    }
+    const int maxS = 1024, nb = 3;
+    std::vector<float> hx = fvec((size_t)maxS * D, 2.0f);
+    std::vector<float> hblk = fvec((size_t)maxS * nb * D, 1.8f);
+    std::vector<float> hx1 = fvec((size_t)maxS * D, 1.7f), hx2 = fvec((size_t)maxS * D, 1.7f);
+    std::vector<float> hprm = fvec(6u * D, 1.1f);
+    CcBuf *bx = upf(hx), *bblk = upf(hblk), *bx1 = upf(hx1), *bx2 = upf(hx2), *bprm = upf(hprm);
+    CcBuf *bnq0 = L4->buf((size_t)maxS * D * 4u, CC_DEV), *bnk0 = L4->buf((size_t)maxS * D * 4u, CC_DEV), *bnv0 = L4->buf((size_t)maxS * D * 4u, CC_DEV);
+    CcBuf *bnq1 = L4->buf((size_t)maxS * D * 4u, CC_DEV), *bnk1 = L4->buf((size_t)maxS * D * 4u, CC_DEV), *bnv1 = L4->buf((size_t)maxS * D * 4u, CC_DEV);
+    CcBuf *ba = L4->buf((size_t)maxS * D * 4u, CC_DEV), *bkvs = L4->buf((size_t)maxS * D * 2u, CC_DEV);
+    CcBuf *byq0 = L4->buf((size_t)maxS * O5[0] * 4u, CC_DEV), *bykv0 = L4->buf((size_t)maxS * (O5[1] + O5[2]) * 4u, CC_DEV);
+    CcBuf *byr0 = L4->buf((size_t)maxS * O5[3] * 4u, CC_DEV), *bygt0 = L4->buf((size_t)maxS * O5[4] * 4u, CC_DEV);
+    CcBuf *byq1 = L4->buf((size_t)maxS * O5[0] * 4u, CC_DEV), *bykv1 = L4->buf((size_t)maxS * (O5[1] + O5[2]) * 4u, CC_DEV);
+    CcBuf *byr1 = L4->buf((size_t)maxS * O5[3] * 4u, CC_DEV), *bygt1 = L4->buf((size_t)maxS * O5[4] * 4u, CC_DEV);
+    CcBuf *bvm0 = L4->buf((size_t)maxS * D * 2u, CC_DEV), *bvm1 = L4->buf((size_t)maxS * D * 2u, CC_DEV);
+
+    for (int S : {64, 512, 1024}) {
+        const size_t vs = (size_t)S * O5[1];
+        /* (a) mix_multi_norm_f16 -> qkrvag_f16x_pf vs mix_multi_norm -> qkrvag_pf */
+        CcInk2MixMulti mm = {S, D, nb, 3, 0, D, 0, nb * D, 0, D, mix_eps, scale};
+        int ok0 = L4->begin() &&
+                  L4->ink2_mix_multi_norm(bx, bblk, bprm, bnq0, bnk0, bnv0, &mm, 3 * D, 4 * D, 5 * D, norm_eps) &&
+                  L4->ink2_qkrvag_pf(t5[0], t5[1], t5[2], t5[3], t5[4], bnq0, bnk0, bnv0, byq0, bykv0, vs, byr0, bygt0, S) &&
+                  L4->submit(1);
+        int ok1 = L4->ink2_qkrvag_f16x_ok(t5[0], t5[1], t5[2], t5[3], t5[4], S) && L4->begin() &&
+                  L4->ink2_mix_multi_norm_f16(bx, bblk, bprm, bnq1, bnk1, bnv1, ba, 0, ba, (size_t)S * D, bkvs, 0, 1,
+                                             &mm, 3 * D, 4 * D, 5 * D, norm_eps) &&
+                  L4->ink2_discard_l2_3(bnq1, bnk1, bnv1, (size_t)S * D * 4u) &&
+                  (L4->ink2_qkrvag_f16x_pf(t5[0], t5[1], t5[2], t5[3], t5[4], ba, 0, ba, (size_t)S * D, bkvs, 0,
+                                          byq1, bykv1, vs, byr1, bygt1, S) == 1) &&
+                  L4->submit(1);
+        char tag[96];
+        snprintf(tag, sizeof tag, "mm3-5mat S=%d", S);
+        check_bits(down(byq0, 0, (size_t)S * O5[0]), down(byq1, 0, (size_t)S * O5[0]), ok0 && ok1, tag);
+        check_bits(down(bykv0, 0, (size_t)S * (O5[1] + O5[2])), down(bykv1, 0, (size_t)S * (O5[1] + O5[2])), ok0 && ok1, tag);
+        check_bits(down(byr0, 0, (size_t)S * O5[3]), down(byr1, 0, (size_t)S * O5[3]), ok0 && ok1, tag);
+        check_bits(down(bygt0, 0, (size_t)S * O5[4]), down(bygt1, 0, (size_t)S * O5[4]), ok0 && ok1, tag);
+
+        /* (b) norm_multi_f16 omitting y1/y2 (local && msg) -> qkrvag_f16x_pf */
+        CcInk2NormMulti nm = {S, D, 3, 0, 0, 0, {3 * D, 3 * D, 3 * D}, norm_eps, 1.f};
+        ok0 = L4->begin() &&
+              L4->ink2_norm_multi(bx, bx1, bx2, bprm, bnq0, bnk0, bnv0, &nm) &&
+              L4->ink2_qkrvag_pf(t5[0], t5[1], t5[2], t5[3], t5[4], bnq0, bnk0, bnv0, byq0, bykv0, vs, byr0, bygt0, S) &&
+              L4->submit(1);
+        ok1 = L4->begin() &&
+              L4->ink2_norm_multi_f16(bx, bx1, bx2, bprm, bnq1, nullptr, nullptr, ba, 0, ba, (size_t)S * D, bkvs, 0, 1, &nm) &&
+              (L4->ink2_qkrvag_f16x_pf(t5[0], t5[1], t5[2], t5[3], t5[4], ba, 0, ba, (size_t)S * D, bkvs, 0,
+                                      byq1, bykv1, vs, byr1, bygt1, S) == 1) &&
+              L4->submit(1);
+        snprintf(tag, sizeof tag, "nm3-noy12-5mat S=%d", S);
+        check_bits(down(bnq0, 0, (size_t)S * D), down(bnq1, 0, (size_t)S * D), ok0 && ok1, tag);
+        check_bits(down(bykv0, 0, (size_t)S * (O5[1] + O5[2])), down(bykv1, 0, (size_t)S * (O5[1] + O5[2])), ok0 && ok1, tag);
+
+        /* (c) mix_norm_f16 (h_clamp=0) vs mix_norm + ink2_f32_to_f16 */
+        CcInk2Mix mp = {S, D, nb, 0, D, 0, nb * D, 0, 0, D, mix_eps, scale};
+        ok0 = L4->begin() &&
+              L4->ink2_mix_norm(bx, bblk, bprm, bnq0, &mp, 3 * D, norm_eps, 1.f) &&
+              L4->ink2_f32_to_f16(bnq0, bvm0, 0, (size_t)S * D) &&
+              L4->submit(1);
+        ok1 = L4->begin() &&
+              L4->ink2_mix_norm_f16(bx, bblk, bprm, bnq1, bvm1, 0, 0, &mp, 3 * D, norm_eps, 1.f) &&
+              L4->submit(1);
+        snprintf(tag, sizeof tag, "post-vmf16 S=%d", S);
+        check_bits(down(bvm0, 0, ((size_t)S * D) >> 1), down(bvm1, 0, ((size_t)S * D) >> 1), ok0 && ok1, tag);
+    }
+
+    /* 2. Strike 1: relattn_qr_f16o_pf -> q8_gemm_f16x_pf vs relattn_qr_pf -> matmul */
+    ColiCudaTensor *t_o = make_q8(H * hd, D);
+    if (L4->ink2_dense_q8_repack) {
+        L4->begin(); L4->ink2_dense_q8_repack(&t_o, 1, 16); L4->submit(1);
+    }
+    if (L4->relattn_kv16) L4->relattn_kv16(1);
+    for (int S : {131, 512}) {
+        const int pb = 256, cap = 1024, Tn = pb + S;
+        const int o_qc = 0, o_rc = H * hd, o_relp = o_rc + H * dr;
+        std::vector<float> aprm((size_t)o_relp + (size_t)H * 64u * dr, 1.f);
+        for (size_t k = 0; k < aprm.size(); k++) aprm[k] = 0.25f + (rnd() % 1000) / 1000.f;
+        std::vector<float> q = fvec((size_t)S * H * hd, 1.4f), r = fvec((size_t)S * H * dr, 1.3f);
+        std::vector<float> kt = fvec((size_t)Tn * kvo, 0.9f), vt = fvec((size_t)Tn * kvo, 0.9f);
+        std::vector<float> gt = fvec((size_t)S * H * hd, 1.2f);
+        std::vector<float> tau((size_t)S + 8u + (size_t)S * H, 1.1f);
+        kv16_round(kt.data(), (int64_t)pb * kvo);
+        kv16_round(vt.data(), (int64_t)pb * kvo);
+        const size_t nr = (size_t)KV * cap * hd, vs_off = (size_t)S * kvo;
+        std::vector<float> kr_f(nr, 0.f), vr_f(nr, 0.f);
+        for (int t = 0; t < pb; t++) for (int h = 0; h < KV; h++) {
+            memcpy(&kr_f[((size_t)h * cap + t) * hd], &kt[(size_t)t * kvo + h * hd], hd * 4u);
+            memcpy(&vr_f[((size_t)h * cap + t) * hd], &vt[(size_t)t * kvo + h * hd], hd * 4u);
+        }
+        std::vector<uint16_t> kh(nr), vh(nr);
+        kv16_pack(kh.data(), kr_f.data(), (int64_t)nr);
+        kv16_pack(vh.data(), vr_f.data(), (int64_t)nr);
+        CcBuf *bk = L4->buf(nr * 2u, CC_DEV), *bv = L4->buf(nr * 2u, CC_DEV);
+        L4->begin(); L4->write(bk, 0, kh.data(), nr * 2u); L4->write(bv, 0, vh.data(), nr * 2u); L4->submit(1);
+        std::vector<float> scr(2u * vs_off);
+        memcpy(&scr[0], &kt[(size_t)pb * kvo], vs_off * 4u);
+        memcpy(&scr[vs_off], &vt[(size_t)pb * kvo], vs_off * 4u);
+        CcBuf *bkvs_a = upf(scr), *bq0 = upf(q), *br0 = upf(r), *bq1 = upf(q), *br1 = upf(r);
+        CcBuf *baprm = upf(aprm), *bt = upf(tau), *bg = upf(gt);
+        CcBuf *bctx0 = L4->buf((size_t)S * H * hd * 4u, CC_DEV), *bctx1 = L4->buf((size_t)S * H * hd * 2u, CC_DEV);
+        CcBuf *bout0 = L4->buf((size_t)S * D * 4u, CC_DEV), *bout1 = L4->buf((size_t)S * D * 4u, CC_DEV);
+        CcRelAttn pa = {S, H, KV, hd, pb, cap, 512, 64, dr, 0, H * hd, 0, H * hd, 0, 0,
+                        0, (int)vs_off, kvo, 0, H * dr, o_relp, 0, 1.f / sqrtf((float)hd), 1, S + 8};
+        int ok_r = L4->begin() &&
+                   L4->ink2_relattn_qr_pf(bq0, bk, bv, bkvs_a, bkvs_a, bctx0, br0, baprm, bt, bg, &pa, o_qc, o_rc, 8.f, 4.f) &&
+                   L4->matmul(t_o, bctx0, 0, bout0, 0, S) &&
+                   L4->submit(1);
+        int ok_f = L4->ink2_q8_f16x_ok(t_o, S) && L4->begin() &&
+                   (L4->ink2_relattn_qr_f16o_pf(bq1, bk, bv, bkvs_a, bkvs_a, bctx1, br1, baprm, bt, bg, &pa, o_qc, o_rc, 8.f, 4.f, 1) == 2) &&
+                   (L4->ink2_q8_gemm_f16x_pf(t_o, bctx1, 0, bout1, 0, S) == 1) &&
+                   L4->submit(1);
+        char tag[96];
+        snprintf(tag, sizeof tag, "f16o-oproj S=%d", S);
+        check_bits(down(bout0, 0, (size_t)S * D), down(bout1, 0, (size_t)S * D), ok_r && ok_f, tag);
+        CcBuf *a_free[] = {bk, bv, bkvs_a, bq0, br0, bq1, br1, baprm, bt, bg, bctx0, bctx1, bout0, bout1};
+        for (CcBuf *b : a_free) L4->free(b);
+    }
+    if (L4->relattn_kv16) L4->relattn_kv16(0);
+
+    if (L4->ink2_dense_q8_repack) {
+        L4->begin();
+        L4->ink2_dense_q8_repack(t5, 5, 0);
+        L4->ink2_dense_q8_repack(&t_o, 1, 0);
+        L4->submit(1);
+    }
+    for (int j = 0; j < 5; j++) coli_cuda_tensor_free(t5[j]);
+    coli_cuda_tensor_free(t_o);
+    CcBuf *all[] = {bx, bblk, bx1, bx2, bprm, bnq0, bnk0, bnv0, bnq1, bnk1, bnv1, ba, bkvs,
+                    byq0, bykv0, byr0, bygt0, byq1, bykv1, byr1, bygt1, bvm0, bvm1};
+    for (CcBuf *b : all) L4->free(b);
+
+    if (saved_f16_oproj.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_F16_OPROJ");
+    else setenv("COLI_CUDA_INK2_PREFILL_F16_OPROJ", saved_f16_oproj.c_str(), 1);
+    if (saved_imma.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_IMMA");
+    else setenv("COLI_CUDA_INK2_PREFILL_IMMA", saved_imma.c_str(), 1);
+}
+
+static void test_imma_qual(void) {
+    int cc_maj = 8;
+#ifdef __CUDACC__
+    (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, 0);
+#endif
+    if (cc_maj < 8 || !L4->ink2_prefill_moe_vm_prep || !L4->ink2_qkrvag_pf ||
+        !L4->ink2_q8_gemm_f16x_pf || !L4->ink2_relattn_qr_f16o_pf) {
+        printf("  skip imma-qual on sm_%d0\n", cc_maj);
+        return;
+    }
+    if (L4->ink2_prewarm) L4->ink2_prewarm(1024, 8, 2304, 1152, 128, 24, 128, 4096);
+    const char *prev_moe_cpasync = getenv("COLI_CUDA_INK2_PREFILL_MOE_CPASYNC");
+    const char *prev_f16_oproj = getenv("COLI_CUDA_INK2_PREFILL_F16_OPROJ");
+    const char *prev_imma = getenv("COLI_CUDA_INK2_PREFILL_IMMA");
+    const std::string saved_moe_cpasync = prev_moe_cpasync ? prev_moe_cpasync : "";
+    const std::string saved_f16_oproj = prev_f16_oproj ? prev_f16_oproj : "";
+    const std::string saved_imma = prev_imma ? prev_imma : "";
+    setenv("COLI_CUDA_INK2_PREFILL_MOE_CPASYNC", "1", 1);
+    setenv("COLI_CUDA_INK2_PREFILL_F16_OPROJ", "1", 1);
+
+    auto check_rmse = [&](const std::vector<float> &ref, const std::vector<float> &got,
+                          int ok, double max_rel, const char *label) {
+        if (!ok || ref.size() != got.size() || ref.empty()) {
+            printf("  FAIL %s: launch/size error\n", label);
+            fails++;
+            return;
+        }
+        double num = 0.0, den = 0.0, mx = 0.0;
+        int bad_fin = 0;
+        for (size_t i = 0; i < ref.size(); i++) {
+            if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) { bad_fin = 1; break; }
+            const double d = (double)got[i] - (double)ref[i];
+            num += d * d;
+            den += (double)ref[i] * (double)ref[i];
+            if (std::fabs(d) > mx) mx = std::fabs(d);
+        }
+        const double rrmse = std::sqrt(num / (den > 1e-30 ? den : 1e-30));
+        const bool pass = !bad_fin && (rrmse <= max_rel);
+        printf("  %s %s (rel_rmse=%.6f <= %.4f, max|d|=%.5f)\n",
+               pass ? "ok  " : "FAIL", label, rrmse, max_rel, mx);
+        if (!pass) fails++;
+    };
+
+    const int D = 2304, I = 1152, E = 128, K = 8, H = 24, KV = 8, hd = 128, dr = 16, kvo = KV * hd;
+
+    /* 1. NVFP4 bit-identical (Rows48, Single128 without spills, dec_nvfp4 between the HMMAs) and the Q8_0 IMMA MoE */
+    for (int fmt : {140, 108}) {
+        const int xscaled = (fmt == 140) ? 1 : 0;
+        const size_t rb_gu = fmt == 140 ? (size_t)(D / 64) * 36u : (size_t)(D / 32) * 34u;
+        const size_t rb_dn = fmt == 140 ? (size_t)(I / 64) * 36u : (size_t)(I / 32) * 34u;
+        const size_t bytes_gu = (size_t)I * rb_gu, bytes_dn = (size_t)D * rb_dn;
+        uint32_t rng = fmt == 140 ? 0x27f04aaau : 0x27080aaau;
+        auto lrnd = [&]() -> uint32_t { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+        auto fill_w = [&](std::vector<uint8_t> &buf, int rows, size_t rb) {
+            buf.resize((size_t)rows * rb);
+            for (int r = 0; r < rows; r++) {
+                uint8_t *row = buf.data() + (size_t)r * rb;
+                for (size_t b = 0; b < rb; b++) row[b] = (uint8_t)(lrnd() & 255);
+                if (fmt == 140) {
+                    for (size_t b = 0; b < rb; b += 36) {
+                        row[b + 0] = (uint8_t)(0x28 + (lrnd() % 16));
+                        row[b + 1] = (uint8_t)(0x28 + (lrnd() % 16));
+                        row[b + 2] = (uint8_t)(0x28 + (lrnd() % 16));
+                        row[b + 3] = (uint8_t)(0x28 + (lrnd() % 16));
+                    }
+                } else {
+                    for (size_t b = 0; b < rb; b += 34) {
+                        row[b + 0] = 0x00;
+                        row[b + 1] = (uint8_t)(0x24 + (lrnd() % 3));
+                    }
+                }
+            }
+        };
+        const int U = 6;
+        CcBuf *bg[U], *bu[U], *bd[U];
+        std::vector<CcExpert> tabh_u(U), tabh(E);
+        std::vector<uint8_t> tmp;
+        for (int u = 0; u < U; u++) {
+            fill_w(tmp, I, rb_gu); bg[u] = L4->buf(bytes_gu, CC_DEV); L4->begin(); L4->write(bg[u], 0, tmp.data(), bytes_gu); L4->submit(1);
+            fill_w(tmp, I, rb_gu); bu[u] = L4->buf(bytes_gu, CC_DEV); L4->begin(); L4->write(bu[u], 0, tmp.data(), bytes_gu); L4->submit(1);
+            fill_w(tmp, D, rb_dn); bd[u] = L4->buf(bytes_dn, CC_DEV); L4->begin(); L4->write(bd[u], 0, tmp.data(), bytes_dn); L4->submit(1);
+            memset(&tabh_u[u], 0, sizeof(CcExpert));
+            tabh_u[u].g = L4->dev_addr(bg[u]); tabh_u[u].u = L4->dev_addr(bu[u]); tabh_u[u].d = L4->dev_addr(bd[u]);
+        }
+        char dm_on = 1;
+        L4->begin(); L4->ink2_expert_repack(tabh_u.data(), &fmt, &fmt, &dm_on, 1, U, D, I, 16); L4->submit(1);
+        for (int e = 0; e < E; e++) tabh[e] = tabh_u[e % U];
+
+        const size_t esc_off = ((size_t)E * sizeof(CcExpert) + 255u) & ~(size_t)255u;
+        std::vector<float> xgsc(E), xdsc(E), esch(2 * E), rbias(E);
+        for (int e = 0; e < E; e++) {
+            xgsc[e] = xscaled ? (0.5f + 0.015625f * (float)(e & 31)) : 1.f;
+            xdsc[e] = xscaled ? (0.75f + 0.0078125f * (float)(e & 15)) : 1.f;
+            esch[2 * e + 0] = xgsc[e]; esch[2 * e + 1] = xdsc[e];
+            rbias[e] = ((int)(lrnd() % 201) - 100) / 500.f;
+        }
+        CcBuf *bprm = upf(rbias);
+        CcBuf *btab = L4->buf(esc_off + 2u * E * sizeof(float), CC_DEV);
+        L4->begin(); L4->write(btab, 0, tabh.data(), E * sizeof(CcExpert)); L4->write(btab, esc_off / 4u, esch.data(), 2u * E * sizeof(float)); L4->submit(1);
+
+        const int n_wins = 3, M_sb = 640;
+        int win_rows[3] = {192, 256, 192}, win_ofs[3] = {0, 192, 448};
+        std::vector<float> hx((size_t)M_sb * D), hlg((size_t)M_sb * E);
+        for (float &v : hx) v = ((int)(lrnd() % 2001) - 1000) / 500.f;
+        for (int s = 0; s < M_sb; s++) {
+            float *lg = hlg.data() + (size_t)s * E;
+            for (int e = 0; e < E; e++) lg[e] = -4.f + ((int)(lrnd() % 401) - 200) / 200.f;
+            lg[0] = 8.5f;             /* Single128 (full 128 + partial tail) */
+            if (s < 192) lg[1] = 8.1f;/* Single128 with M=64 second tile (ni_live=0 on wr=1) */
+            if (s < 42)  lg[2] = 7.7f;/* Rows48 (33..48 rows) */
+            if (s < 88)  lg[3] = 7.3f;/* Rows64 */
+            if (s < 24)  lg[4] = 6.9f;/* Rows32 */
+        }
+        CcBuf *blg_sb = upf(hlg);
+        CcBuf *bcnt_vm = L4->buf((size_t)n_wins * 128u * sizeof(int), CC_DOWN);
+
+        for (int fp16_nq : {0, 1}) {
+            CcInk2PrefillMoeVm probe = {};
+            probe.M_sb = M_sb; probe.n_wins = n_wins; probe.E = E; probe.K = K; probe.D = D; probe.I = I;
+            probe.win_rows = win_rows; probe.nq_is_fp16 = fp16_nq;
+            int ok_p = L4->ink2_prefill_moe_vm_prep(nullptr, &probe);
+            CcBuf *by_ref = L4->buf((size_t)M_sb * D * 4u, CC_DEV);
+            CcBuf *by_new_a = L4->buf((size_t)M_sb * D * 4u, CC_DEV);
+            CcBuf *by_new_b = L4->buf((size_t)M_sb * D * 4u, CC_DEV);
+            auto run_vm = [&](const char *sw, CcBuf *by_dst) -> int {
+                setenv("COLI_CUDA_INK2_PREFILL_IMMA", sw, 1);
+                CcBuf *bx_f32 = upf(hx), *bx_f16 = L4->buf((size_t)M_sb * D * 2u, CC_DEV);
+                L4->begin(); L4->ink2_f32_to_f16(bx_f32, bx_f16, 0, (size_t)M_sb * D); L4->submit(1);
+                int ok = ok_p && L4->begin();
+                for (int w = 0; w < n_wins && ok; w++) {
+                    CcBuf *vw_lg = L4->buf_view(nullptr, blg_sb, (size_t)win_ofs[w] * E * 4u, (size_t)win_rows[w] * E * 4u);
+                    CcInk2PfRouteWin rw = {win_rows[w], E, K, w, n_wins, win_ofs[w], M_sb, 0u, 1.25f, 0, NULL, NULL};
+                    ok = vw_lg && L4->ink2_pf_route_win(vw_lg, bprm, bcnt_vm, &rw);
+                    L4->free(vw_lg);
+                }
+                ok = ok && L4->submit(1);
+                if (ok) {
+                    CcInk2PrefillMoeVm vm = {};
+                    vm.M_sb = M_sb; vm.n_wins = n_wins; vm.E = E; vm.K = K; vm.D = D; vm.I = I;
+                    vm.fmt = fmt; vm.fmt_d = fmt; vm.xscaled = xscaled; vm.host_fma = 1;
+                    vm.act_a = 20.f; vm.act_b = 20.f; vm.tabh = tabh.data();
+                    vm.xgsc = xscaled ? xgsc.data() : nullptr; vm.xdsc = xscaled ? xdsc.data() : nullptr;
+                    vm.win_rows = win_rows; vm.win_ofs = win_ofs; vm.win_cnt = (const int *)L4->ptr(bcnt_vm);
+                    vm.moe_rows = 1; vm.nq_is_fp16 = fp16_nq;
+                    CcBuf *vw_mo = nullptr;
+                    ok = L4->begin() && L4->ink2_prefill_moe_vm_prep(fp16_nq ? bx_f16 : bx_f32, &vm);
+                    for (int w = 0; w < n_wins && ok; w++) {
+                        ok = L4->ink2_prefill_moe_vm_scatter(&vw_mo, w, win_rows[w], win_ofs[w], K, D, 1, 0) &&
+                             L4->copy(by_dst, (size_t)win_ofs[w] * D, vw_mo, 0, (size_t)win_rows[w] * D);
+                    }
+                    ok = ok && L4->ink2_prefill_moe_vm_scatter(&vw_mo, -1, 0, 0, K, D, 1, 1) && L4->submit(1);
+                    L4->free(vw_mo);
+                }
+                L4->free(bx_f32); L4->free(bx_f16);
+                return ok;
+            };
+            int ok0 = run_vm("0", by_ref), ok1 = run_vm("1", by_new_a), ok2 = run_vm("1", by_new_b);
+            std::vector<float> v0 = down(by_ref, 0, hx.size()), v1 = down(by_new_a, 0, hx.size()), v2 = down(by_new_b, 0, hx.size());
+            char tag[128];
+            if (fmt == 140) {
+                snprintf(tag, sizeof tag, "nvfp4-0bit fp16_nq=%d", fp16_nq);
+                check_bits(v0, v1, ok0 && ok1, tag);
+            } else {
+                snprintf(tag, sizeof tag, "q8-imma-moe fp16_nq=%d", fp16_nq);
+                check_rmse(v0, v1, ok0 && ok1, 0.0110, tag);
+                snprintf(tag, sizeof tag, "q8-imma-moe-det fp16_nq=%d", fp16_nq);
+                check_bits(v1, v2, ok1 && ok2, tag);
+            }
+            L4->free(by_ref); L4->free(by_new_a); L4->free(by_new_b);
+        }
+        CcBuf *all[] = {bprm, btab, blg_sb, bcnt_vm};
+        for (CcBuf *b : all) L4->free(b);
+        for (int u = 0; u < U; u++) { L4->free(bg[u]); L4->free(bu[u]); L4->free(bd[u]); }
+    }
+
+    /* 2. Point 2a + 2b: IMMA.16832 5mat & O_proj (S=64 BM=64 3CTA/SM & S=512 BM=128 2CTA/SM + split-K) */
+    auto make_q8 = [&](int I_in, int O_out) -> ColiCudaTensor * {
+        const size_t rb = (size_t)(I_in / 32) * 34;
+        std::vector<uint8_t> w((size_t)O_out * rb);
+        for (size_t k = 0; k < w.size(); k++) w[k] = (uint8_t)(rnd() & 255);
+        for (int o = 0; o < O_out; o++) for (size_t b = 0; b + 34 <= rb; b += 34) {
+            w[(size_t)o * rb + b] = 0x00;
+            w[(size_t)o * rb + b + 1] = (uint8_t)(0x24 + (rnd() % 3));
+        }
+        ColiCudaTensor *t = nullptr;
+        if (!coli_cuda_tensor_upload(&t, w.data(), nullptr, 108, I_in, O_out, 0)) { printf("  FAIL q8 upload\n"); fails++; }
+        return t;
+    };
+    const int O5[5] = {3072, 1024, 1024, 384, 3072};
+    ColiCudaTensor *t5[5];
+    for (int j = 0; j < 5; j++) t5[j] = make_q8(D, O5[j]);
+    ColiCudaTensor *t_o = make_q8(H * hd, D);
+    L4->begin(); L4->ink2_dense_q8_repack(t5, 5, 16); L4->ink2_dense_q8_repack(&t_o, 1, 16); L4->submit(1);
+
+    for (int S : {128, 512}) {
+        std::vector<float> hxq = fvec((size_t)S * D, 1.9f), hxk = fvec((size_t)S * D, 1.7f), hxv = fvec((size_t)S * D, 1.5f);
+        std::vector<float> hctx = fvec((size_t)S * H * hd, 1.6f);
+        CcBuf *bxq = upf(hxq), *bxk = upf(hxk), *bxv = upf(hxv), *bctx = upf(hctx);
+        CcBuf *bctx_h = L4->buf((size_t)S * H * hd * 2u, CC_DEV);
+        L4->begin(); L4->ink2_f32_to_f16(bctx, bctx_h, 0, (size_t)S * H * hd); L4->submit(1);
+
+        const size_t vs = (size_t)S * O5[1];
+        CcBuf *byq0 = L4->buf((size_t)S * O5[0] * 4u, CC_DEV), *bykv0 = L4->buf((size_t)S * (O5[1] + O5[2]) * 4u, CC_DEV);
+        CcBuf *byr0 = L4->buf((size_t)S * O5[3] * 4u, CC_DEV), *bygt0 = L4->buf((size_t)S * O5[4] * 4u, CC_DEV);
+        CcBuf *byq1 = L4->buf((size_t)S * O5[0] * 4u, CC_DEV), *bykv1 = L4->buf((size_t)S * (O5[1] + O5[2]) * 4u, CC_DEV);
+        CcBuf *byr1 = L4->buf((size_t)S * O5[3] * 4u, CC_DEV), *bygt1 = L4->buf((size_t)S * O5[4] * 4u, CC_DEV);
+        CcBuf *byq2 = L4->buf((size_t)S * O5[0] * 4u, CC_DEV), *bykv2 = L4->buf((size_t)S * (O5[1] + O5[2]) * 4u, CC_DEV);
+        CcBuf *byr2 = L4->buf((size_t)S * O5[3] * 4u, CC_DEV), *bygt2 = L4->buf((size_t)S * O5[4] * 4u, CC_DEV);
+        CcBuf *bo0 = L4->buf((size_t)S * D * 4u, CC_DEV), *bo1 = L4->buf((size_t)S * D * 4u, CC_DEV), *bo2 = L4->buf((size_t)S * D * 4u, CC_DEV);
+
+        setenv("COLI_CUDA_INK2_PREFILL_IMMA", "0", 1);
+        int ok0 = L4->begin() &&
+                  L4->ink2_qkrvag_pf(t5[0], t5[1], t5[2], t5[3], t5[4], bxq, bxk, bxv, byq0, bykv0, vs, byr0, bygt0, S) &&
+                  (L4->ink2_q8_gemm_f16x_pf(t_o, bctx_h, 0, bo0, 0, S) == 1) &&
+                  L4->submit(1);
+        setenv("COLI_CUDA_INK2_PREFILL_IMMA", "1", 1);
+        int ok1 = L4->begin() &&
+                  L4->ink2_qkrvag_pf(t5[0], t5[1], t5[2], t5[3], t5[4], bxq, bxk, bxv, byq1, bykv1, vs, byr1, bygt1, S) &&
+                  (L4->ink2_q8_gemm_f16x_pf(t_o, bctx_h, 0, bo1, 0, S) == 1) &&
+                  L4->submit(1);
+        int ok2 = L4->begin() &&
+                  L4->ink2_qkrvag_pf(t5[0], t5[1], t5[2], t5[3], t5[4], bxq, bxk, bxv, byq2, bykv2, vs, byr2, bygt2, S) &&
+                  (L4->ink2_q8_gemm_f16x_pf(t_o, bctx_h, 0, bo2, 0, S) == 1) &&
+                  L4->submit(1);
+        char tag[128];
+        snprintf(tag, sizeof tag, "imma-5mat-q S=%d", S);
+        check_rmse(down(byq0, 0, (size_t)S * O5[0]), down(byq1, 0, (size_t)S * O5[0]), ok0 && ok1, 0.0045, tag);
+        snprintf(tag, sizeof tag, "imma-5mat-kv S=%d", S);
+        check_rmse(down(bykv0, 0, (size_t)S * (O5[1] + O5[2])), down(bykv1, 0, (size_t)S * (O5[1] + O5[2])), ok0 && ok1, 0.0045, tag);
+        snprintf(tag, sizeof tag, "imma-5mat-r-sk S=%d", S);
+        check_rmse(down(byr0, 0, (size_t)S * O5[3]), down(byr1, 0, (size_t)S * O5[3]), ok0 && ok1, 0.0045, tag);
+        check_bits(down(byr1, 0, (size_t)S * O5[3]), down(byr2, 0, (size_t)S * O5[3]), ok1 && ok2, "imma-5mat-det");
+        snprintf(tag, sizeof tag, "imma-oproj S=%d", S);
+        check_rmse(down(bo0, 0, (size_t)S * D), down(bo1, 0, (size_t)S * D), ok0 && ok1, 0.0045, tag);
+        check_bits(down(bo1, 0, (size_t)S * D), down(bo2, 0, (size_t)S * D), ok1 && ok2, "imma-oproj-det");
+
+        /* the h_clamp=2 norm fused before INT8 into qkrvag_f16x_pf(-S): bit-identical to FP32 -> ink2_quant_x_i8 -> 5mat */
+        CcBuf *bprm_n = upf(fvec((size_t)3 * D, 1.1f));
+        CcBuf *by0_n = L4->buf((size_t)S * D * 4u, CC_DEV), *by1_n = L4->buf((size_t)S * D * 4u, CC_DEV), *by2_n = L4->buf((size_t)S * D * 4u, CC_DEV);
+        CcBuf *bh01 = L4->buf((size_t)2 * S * D * 2u, CC_DEV), *bh2 = L4->buf((size_t)S * D * 2u, CC_DEV);
+        CcBuf *byq_f = L4->buf((size_t)S * O5[0] * 4u, CC_DEV), *bykv_f = L4->buf((size_t)S * (O5[1] + O5[2]) * 4u, CC_DEV);
+        CcBuf *byr_f = L4->buf((size_t)S * O5[3] * 4u, CC_DEV), *bygt_f = L4->buf((size_t)S * O5[4] * 4u, CC_DEV);
+        CcBuf *byq_r = L4->buf((size_t)S * O5[0] * 4u, CC_DEV), *bykv_r = L4->buf((size_t)S * (O5[1] + O5[2]) * 4u, CC_DEV);
+        CcBuf *byr_r = L4->buf((size_t)S * O5[3] * 4u, CC_DEV), *bygt_r = L4->buf((size_t)S * O5[4] * 4u, CC_DEV);
+        CcInk2NormMulti nm3 = {S, D, 3, 0, 0, 0, {0, D, 2 * D}, 1e-5f, 1.f};
+        int ok_fn = L4->begin() &&
+                    L4->ink2_norm_multi_f16(bxq, bxk, bxv, bprm_n, by0_n, by1_n, by2_n, bh01, 0, bh01, (size_t)S * D, bh2, 0, 2, &nm3) &&
+                    (L4->ink2_qkrvag_f16x_pf(t5[0], t5[1], t5[2], t5[3], t5[4], bh01, 0, bh01, (size_t)S * D, bh2, 0,
+                                            byq_f, bykv_f, vs, byr_f, bygt_f, -S) == 1) &&
+                    L4->ink2_qkrvag_pf(t5[0], t5[1], t5[2], t5[3], t5[4], by0_n, by1_n, by2_n, byq_r, bykv_r, vs, byr_r, bygt_r, S) &&
+                    L4->submit(1);
+        snprintf(tag, sizeof tag, "fused-pre-i8-q-0bit S=%d", S);
+        check_bits(down(byq_r, 0, (size_t)S * O5[0]), down(byq_f, 0, (size_t)S * O5[0]), ok_fn, tag);
+        snprintf(tag, sizeof tag, "fused-pre-i8-kv-0bit S=%d", S);
+        check_bits(down(bykv_r, 0, (size_t)S * (O5[1] + O5[2])), down(bykv_f, 0, (size_t)S * (O5[1] + O5[2])), ok_fn, tag);
+        CcBuf *fn_b[] = {bprm_n, by0_n, by1_n, by2_n, bh01, bh2, byq_f, bykv_f, byr_f, bygt_f, byq_r, bykv_r, byr_r, bygt_r};
+        for (CcBuf *b : fn_b) L4->free(b);
+
+        CcBuf *all[] = {bxq, bxk, bxv, bctx, bctx_h, byq0, bykv0, byr0, bygt0,
+                        byq1, bykv1, byr1, bygt1, byq2, bykv2, byr2, bygt2, bo0, bo1, bo2};
+        for (CcBuf *b : all) L4->free(b);
+    }
+    L4->begin(); L4->ink2_dense_q8_repack(t5, 5, 0); L4->submit(1);
+    for (int j = 0; j < 5; j++) coli_cuda_tensor_free(t5[j]);
+
+    /* 3. Point 3: ccg_relattn_pf_tc_f16_k (BC=64 FP16 ping-pong on global & sliding, pb=0 & pb=384, n_rel<=95) */
+    if (L4->relattn_kv16) L4->relattn_kv16(1);
+    struct V3Case { int S, pb, win, cap, ext; const char *name; };
+    const V3Case v3s[] = {
+        { 512,   0,   0, 1024, 1024, "glob-pb0-512"},
+        { 512, 384,   0, 1024,   80, "glob-pb384-ext80"},
+        { 512, 384, 512,  512, 1024, "slid-pb384-wrap"},
+        { 293, 640, 512,  512,   90, "slid-pb640-tail293"},
+    };
+    const char *prev_flash_attn = getenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN");
+    const std::string saved_flash_attn = prev_flash_attn ? prev_flash_attn : "";
+    for (const V3Case &vc : v3s) {
+        const int S = vc.S, pb = vc.pb, cap = vc.cap, Tn = pb + S;
+        const int o_qc = 0, o_rc = H * hd, o_relp = o_rc + H * dr;
+        std::vector<float> aprm((size_t)o_relp + (size_t)dr * vc.ext, 1.f);
+        for (size_t k = 0; k < aprm.size(); k++) aprm[k] = 0.2f + (rnd() % 900) / 1000.f;
+        std::vector<float> q = fvec((size_t)S * H * hd, 1.4f), r = fvec((size_t)S * H * dr, 1.3f);
+        std::vector<float> kt = fvec((size_t)Tn * kvo, 0.9f), vt = fvec((size_t)Tn * kvo, 0.9f);
+        std::vector<float> gt = fvec((size_t)S * H * hd, 1.2f);
+        std::vector<float> tau((size_t)S + 8u + (size_t)S * H, 1.1f);
+        kv16_round(kt.data(), (int64_t)pb * kvo);
+        kv16_round(vt.data(), (int64_t)pb * kvo);
+        const size_t nr = (size_t)KV * cap * hd, vs_off = (size_t)S * kvo;
+        std::vector<float> kr_f(nr, 0.f), vr_f(nr, 0.f);
+        for (int t = 0; t < pb; t++) for (int h = 0; h < KV; h++) {
+            memcpy(&kr_f[((size_t)h * cap + (t % cap)) * hd], &kt[(size_t)t * kvo + h * hd], hd * 4u);
+            memcpy(&vr_f[((size_t)h * cap + (t % cap)) * hd], &vt[(size_t)t * kvo + h * hd], hd * 4u);
+        }
+        std::vector<uint16_t> kh(nr), vh(nr);
+        kv16_pack(kh.data(), kr_f.data(), (int64_t)nr);
+        kv16_pack(vh.data(), vr_f.data(), (int64_t)nr);
+        CcBuf *bk = L4->buf(nr * 2u, CC_DEV), *bv = L4->buf(nr * 2u, CC_DEV);
+        L4->begin(); L4->write(bk, 0, kh.data(), nr * 2u); L4->write(bv, 0, vh.data(), nr * 2u); L4->submit(1);
+        std::vector<float> scr(2u * vs_off);
+        memcpy(&scr[0], &kt[(size_t)pb * kvo], vs_off * 4u);
+        memcpy(&scr[vs_off], &vt[(size_t)pb * kvo], vs_off * 4u);
+        CcBuf *bkvs = upf(scr), *bq0 = upf(q), *br0 = upf(r), *bq1 = upf(q), *br1 = upf(r), *bq2 = upf(q), *br2 = upf(r);
+        CcBuf *baprm = upf(aprm), *bt = upf(tau), *bg = upf(gt);
+        CcBuf *bo_f32 = L4->buf((size_t)S * H * hd * 4u, CC_DEV);
+        CcBuf *bo_v3a = L4->buf((size_t)S * H * hd * 4u, CC_DEV);
+        CcBuf *bo_v3b = L4->buf((size_t)S * H * hd * 4u, CC_DEV);
+        CcRelAttn pa = {S, H, KV, hd, pb, cap, vc.win, vc.ext, dr, 0, H * hd, 0, H * hd, 0, 0,
+                        0, (int)vs_off, kvo, 0, H * dr, o_relp, 0, 1.f / sqrtf((float)hd), 1, S + 8};
+
+        setenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN", "0", 1);
+        setenv("COLI_CUDA_INK2_PREFILL_IMMA", "0", 1);
+        int ok0 = L4->begin() &&
+                  L4->ink2_relattn_qr_pf(bq0, bk, bv, bkvs, bkvs, bo_f32, br0, baprm, bt, bg, &pa, o_qc, o_rc, 8.f, 4.f) &&
+                  L4->submit(1);
+        setenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN", "1", 1);
+        setenv("COLI_CUDA_INK2_PREFILL_IMMA", "1", 1);
+        int ok1 = L4->begin() &&
+                  (L4->ink2_relattn_qr_f16o_pf(bq1, bk, bv, bkvs, bkvs, bo_v3a, br1, baprm, bt, bg, &pa, o_qc, o_rc, 8.f, 4.f, 0) == 1) &&
+                  L4->submit(1);
+        int ok2 = L4->begin() &&
+                  (L4->ink2_relattn_qr_f16o_pf(bq2, bk, bv, bkvs, bkvs, bo_v3b, br2, baprm, bt, bg, &pa, o_qc, o_rc, 8.f, 4.f, 0) == 1) &&
+                  L4->submit(1);
+        char tag[128];
+        snprintf(tag, sizeof tag, "tcv3-%s", vc.name);
+        check_rmse(down(bo_f32, 0, (size_t)S * H * hd), down(bo_v3a, 0, (size_t)S * H * hd), ok0 && ok1, 0.0020, tag);
+        snprintf(tag, sizeof tag, "tcv3-det-%s", vc.name);
+        check_bits(down(bo_v3a, 0, (size_t)S * H * hd), down(bo_v3b, 0, (size_t)S * H * hd), ok1 && ok2, tag);
+        if (S == 512 && pb == 384 && vc.win == 512) {
+            CcBuf *bq3 = upf(q), *br3 = upf(r), *bo_i8 = L4->buf((size_t)S * H * hd * 2u, CC_DEV);
+            CcBuf *by_ref_o = L4->buf((size_t)S * D * 4u, CC_DEV), *by_fus_o = L4->buf((size_t)S * D * 4u, CC_DEV);
+            int ok_fo = L4->begin() &&
+                        (L4->ink2_relattn_qr_f16o_pf(bq3, bk, bv, bkvs, bkvs, bo_i8, br3, baprm, bt, bg, &pa, o_qc, o_rc, 8.f, 4.f, 2) == 3) &&
+                        (L4->ink2_q8_gemm_f16x_pf(t_o, bo_i8, 0, by_fus_o, 0, -S) == 1) &&
+                        L4->matmul(t_o, bo_v3a, 0, by_ref_o, 0, S) &&
+                        L4->submit(1);
+            check_bits(down(by_ref_o, 0, (size_t)S * D), down(by_fus_o, 0, (size_t)S * D), ok_fo, "fused-ctx-i8-oproj-0bit");
+            CcBuf *fo_b[] = {bq3, br3, bo_i8, by_ref_o, by_fus_o};
+            for (CcBuf *b : fo_b) L4->free(b);
+        }
+        CcBuf *af[] = {bk, bv, bkvs, bq0, br0, bq1, br1, bq2, br2, baprm, bt, bg, bo_f32, bo_v3a, bo_v3b};
+        for (CcBuf *b : af) L4->free(b);
+    }
+    L4->begin(); L4->ink2_dense_q8_repack(&t_o, 1, 0); L4->submit(1);
+    coli_cuda_tensor_free(t_o);
+    if (L4->relattn_kv16) L4->relattn_kv16(0);
+    if (saved_flash_attn.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN");
+    else setenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN", saved_flash_attn.c_str(), 1);
+    if (saved_moe_cpasync.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_MOE_CPASYNC");
+    else setenv("COLI_CUDA_INK2_PREFILL_MOE_CPASYNC", saved_moe_cpasync.c_str(), 1);
+    if (saved_f16_oproj.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_F16_OPROJ");
+    else setenv("COLI_CUDA_INK2_PREFILL_F16_OPROJ", saved_f16_oproj.c_str(), 1);
+    if (saved_imma.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_IMMA");
+    else setenv("COLI_CUDA_INK2_PREFILL_IMMA", saved_imma.c_str(), 1);
+}
 
 /* Only NVIDIA has an SM version; HIP runs the public chain tests. */
 static int ink2_sm_major(void) {
@@ -2257,6 +2902,106 @@ static void test_kv16_direct_bits(void) {
         }
         CcBuf *eb[] = {bemb, bids, bprm, by0, by1};
         for (CcBuf *b : eb) L4->free(b);
+    }
+
+    /* 2. kv_sconv_prep_w4_k + kv_dconv_prep_w4_k + tc_f16_k NEW_RING16 and disc_qg, bit-identical to the path without it */
+    if (L4->relattn_kv16) {
+        L4->relattn_kv16(1);
+        setenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN", "1", 1);
+        setenv("COLI_CUDA_INK2_PREFILL_QR_CLIP", "1", 1);
+        setenv("COLI_CUDA_INK2_PREFILL_F16_OPROJ", "1", 1);
+        setenv("COLI_CUDA_INK2_PREFILL_IMMA", "1", 1);
+        struct KvCase { int local, S, pb, win, cap, ext, omode; const char *name; };
+        const KvCase kcases[] = {
+            {1,   64,    0,  512, 1024,  512, 0, "slid-s64-bs8"},
+            {1,  293,   37,  512, 1024,  512, 2, "slid-s293-straddle-pb37-i8"},
+            {1, 1024, 1536, 1024, 1024, 1024, 6, "slid-s1024-wrap-disc-i8"},
+            {0,  293,   37,    0, 2048,  512, 1, "glob-s293-straddle-pb37-f16"},
+            {0, 1024,    0,    0, 2048, 1024, 6, "glob-s1024-lpt-disc-i8"},
+            {0, 1024, 1024,    0, 3072, 1024, 6, "glob-s1024-pb1024-disc-i8"},
+        };
+        for (const KvCase &kc : kcases) {
+            const int S = kc.S, pb = kc.pb, cap = kc.cap, vs = ((S * kvo + 63) & ~63);
+            const size_t o_qc = 0, o_rc = o_qc + H * hd, o_cw0 = o_rc + H * dr, o_cw1 = o_cw0 + kvo * CK,
+                         o_relp = o_cw1 + kvo * CK, prm_n = o_relp + dr * kc.ext;
+            std::vector<float> prm = fvec(prm_n, 0.7f);
+            std::vector<float> q0 = fvec((size_t)S * H * hd, 2.3f), r0 = fvec((size_t)S * H * dr, 2.0f);
+            std::vector<float> xkv = fvec((size_t)(vs + S * kvo), 1.9f), gt = fvec((size_t)S * H * hd, 1.4f);
+            std::vector<float> dk = fvec((size_t)S * KV * CK, 0.3f), dv = fvec((size_t)S * KV * CK, 0.3f);
+            std::vector<float> tau((size_t)2 * S + (size_t)S * H, 1.f);
+            for (int s = 0; s < S; s++) tau[s] = kc.local ? 1.f : (1.f + 0.07f * logf((float)(pb + s + 2)));
+            for (size_t k = 0; k < (size_t)S * H; k++) tau[2 * S + k] = -1.4f + 0.01f * (float)(k % 37);
+            std::vector<uint16_t> kh_init((size_t)KV * cap * hd), vh_init((size_t)KV * cap * hd);
+            for (size_t k = 0; k < kh_init.size(); k++) {
+                kh_init[k] = kv16_from(0.4f * sinf((float)(k % 97)));
+                vh_init[k] = kv16_from(0.4f * cosf((float)(k % 89)));
+            }
+            std::vector<float> ring_init = fvec((size_t)2 * kvo * nh, 0.6f);
+            const float fc = sqrtf((float)((kc.local ? CK : 2 * CK) + 1));
+            const float qk_thr = 6.0f, rel_thr = 3.0f, eps = 1e-6f;
+            const bool direct_kv = (pb == 0 || pb + S <= cap);
+
+            auto run_one = [&](int sw_on, std::vector<float> &out_o, std::vector<float> &out_rk, std::vector<float> &out_kc) -> int {
+                setenv("COLI_CUDA_INK2_PREFILL_KV16_DIRECT", sw_on ? "1" : "0", 1);
+                CcBuf *bprm = upf(prm), *bxkv = upf(xkv), *bgt = upf(gt), *btau = upf(tau), *bdk = upf(dk), *bdv = upf(dv);
+                CcBuf *bq = upf(q0), *br = upf(r0);
+                CcBuf *bkc = L4->buf(kh_init.size() * 2u, CC_DEV), *bvc = L4->buf(vh_init.size() * 2u, CC_DEV);
+                CcBuf *bksp = L4->buf(kh_init.size() * 2u, CC_DEV), *bvsp = L4->buf(vh_init.size() * 2u, CC_DEV);
+                CcBuf *bkvs = sw_on ? NULL : L4->buf((size_t)(vs + S * kvo) * 4u, CC_DEV);
+                CcBuf *brin = upf(ring_init), *brout = L4->buf(ring_init.size() * 4u, CC_DEV);
+                const size_t obytes = ((kc.omode & 3) == 0) ? ((size_t)S * H * hd * 4u) : ((size_t)S * H * hd * 2u);
+                std::vector<uint8_t> z_bo(obytes, 0u);
+                std::vector<float> z_ring(ring_init.size(), 0.f);
+                CcBuf *bo = L4->buf(obytes, CC_DEV);
+                L4->begin();
+                L4->write(bkc, 0, kh_init.data(), kh_init.size() * 2u);
+                L4->write(bvc, 0, vh_init.data(), vh_init.size() * 2u);
+                L4->write(bksp, 0, kh_init.data(), kh_init.size() * 2u);
+                L4->write(bvsp, 0, vh_init.data(), vh_init.size() * 2u);
+                L4->write(brout, 0, z_ring.data(), z_ring.size() * 4u);
+                L4->write(bo, 0, z_bo.data(), obytes);
+                L4->submit(1);
+                CcBuf *kd = direct_kv ? bkc : bksp, *vd = direct_kv ? bvc : bvsp;
+                int ok = L4->begin();
+                if (kc.local)
+                    ok = ok && L4->ink2_kv_sconv_prep_pf_h(bxkv, bprm, brin, brout, brin, brout, kd, vd, bkvs,
+                                                          S, KV, CK, vs, (int)o_cw0, (int)o_cw1, 0, kvo * nh, pb, cap, fc, qk_thr, eps);
+                else
+                    ok = ok && L4->ink2_kv_dconv_prep_pf_h(bxkv, bdk, bdv, bprm, brin, brout, brin, brout, kd, vd, bkvs,
+                                                          S, KV, CK, vs, (int)o_cw0, (int)o_cw1, 0, kvo * nh, pb, cap, fc, qk_thr, eps);
+                CcRelAttn ra = {S, H, KV, hd, pb, cap, kc.win, kc.ext, dr,
+                                0, H * hd, 0, H * hd, 0, 0, 0, vs, kvo, 0, H * dr, (int)o_relp, 0,
+                                1.f / sqrtf((float)hd), 1, 2 * S};
+                if (S > 64) {
+                    const int req = sw_on ? kc.omode : (kc.omode & 3);
+                    const int exp_rr = ((kc.omode & 3) == 2) ? 3 : (((kc.omode & 3) == 1) ? 2 : 1);
+                    ok = ok && (L4->ink2_relattn_qr_f16o_pf(bq, bkc, bvc, bkvs ? bkvs : kd, bkvs ? bkvs : vd,
+                                                           bo, br, bprm, btau, bgt, &ra, (int)o_qc, (int)o_rc,
+                                                           qk_thr, rel_thr, req) == exp_rr);
+                }
+                ok = ok && L4->submit(1);
+                out_o  = down(bo, 0, obytes / 4u);
+                out_rk = down(brout, 0, ring_init.size());
+                out_kc = down(kd, 0, kh_init.size() / 2u);
+                CcBuf *all[] = {bprm, bxkv, bgt, btau, bdk, bdv, bq, br, bkc, bvc, bksp, bvsp, bkvs, brin, brout, bo};
+                for (CcBuf *b : all) if (b) L4->free(b);
+                return ok;
+            };
+
+            std::vector<float> o0, rk0, kc0, o1, rk1, kc1;
+            int ok0 = run_one(0, o0, rk0, kc0);
+            int ok1 = run_one(1, o1, rk1, kc1);
+            char tag[128];
+            snprintf(tag, sizeof tag, "kv-%s", kc.name);
+            check_bits(kc0, kc1, ok0 && ok1, tag);
+            snprintf(tag, sizeof tag, "ring-%s", kc.name);
+            check_bits(rk0, rk1, ok0 && ok1, tag);
+            if (S > 64) {
+                snprintf(tag, sizeof tag, "tcv3-%s", kc.name);
+                check_bits(o0, o1, ok0 && ok1, tag);
+            }
+        }
+        L4->relattn_kv16(0);
     }
 
     if (saved_kv16_direct.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_KV16_DIRECT");
@@ -2669,7 +3414,400 @@ static void test_sconv_route_bits(void) {
     else setenv("COLI_CUDA_INK2_PREFILL_SCONV_ROUTE", saved_sconv_route.c_str(), 1);
 }
 
+static void test_coal_i8_bits(void) {
+    int cc_maj = 8;
+#ifdef __CUDACC__
+    (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, 0);
+#endif
+    if (cc_maj < 8 || !L4->ink2_relattn_qr_f16o_pf || !L4->ink2_prefill_moe_vm_prep || !L4->ink2_loopgate_prep_pf) {
+        printf("  skip coal-i8 on sm_%d0\n", cc_maj);
+        return;
+    }
+    if (L4->ink2_prewarm) L4->ink2_prewarm(1024, 8, 2304, 1152, 128, 24, 128, 4096);
+    const char *prev_coal_i8 = getenv("COLI_CUDA_INK2_PREFILL_COAL_I8");
+    const std::string saved_coal_i8 = prev_coal_i8 ? prev_coal_i8 : "";
+    const int D = 2304, I = 1152, E = 128, K = 8;
 
+    auto fvec = [&](size_t n, float sc, uint32_t seed = 31001u) -> std::vector<float> {
+        std::vector<float> v(n);
+        uint32_t r = seed;
+        for (size_t k = 0; k < n; k++) {
+            r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+            v[k] = ((int)(r % 2001) - 1000) * (sc / 1000.f);
+        }
+        return v;
+    };
+    auto kv16_from = [](float x) -> uint16_t {
+        uint32_t u; memcpy(&u, &x, 4);
+        const uint32_t sign = (u >> 16) & 0x8000u;
+        const int exp = (int)((u >> 23) & 0xffu) - 127 + 15;
+        uint32_t mant = u & 0x7fffffu;
+        if (exp <= 0) return (uint16_t)sign;
+        if (exp >= 31) return (uint16_t)(sign | 0x7bffu);
+        uint32_t r = (mant >> 13) + ((mant >> 12) & 1u);
+        return (uint16_t)(sign | ((uint32_t)exp << 10) + r);
+    };
+
+    /* 1. ccg_relattn_pf_tc_f16_k, yv0/yv1 without spills and the coalesced STG.E.128 INT8 epilogue (coal_i8) */
+    if (L4->relattn_kv16 && L4->relattn_kv16(1)) {
+        const int H = 24, KV = 8, hd = 128, dr = 16, CK = 4, nh = CK - 1, kvo = KV * hd;
+        struct KvCase { int local, S, pb, win, cap, ext, omode; const char *name; };
+        const KvCase kcases[] = {
+            {1,  293,   37,  512, 1024,  512, 2, "slid-s293-pb37-i8-coal"},
+            {1, 1024, 1536, 1024, 1024, 1024, 6, "slid-s1024-wrap-disc-i8-coal"},
+            {0, 1024,    0,    0, 2048, 1024, 6, "glob-s1024-lpt-disc-i8-coal"},
+            {0, 1024, 1024,    0, 3072, 1024, 6, "glob-s1024-pb1024-disc-i8-coal"},
+        };
+        for (const KvCase &kc : kcases) {
+            const int S = kc.S, pb = kc.pb, cap = kc.cap, vs = ((S * kvo + 63) & ~63);
+            const size_t o_qc = 0, o_rc = o_qc + H * hd, o_cw0 = o_rc + H * dr, o_cw1 = o_cw0 + kvo * CK,
+                         o_relp = o_cw1 + kvo * CK, prm_n = o_relp + dr * kc.ext;
+            std::vector<float> prm = fvec(prm_n, 0.7f, 111u), q0 = fvec((size_t)S * H * hd, 2.3f, 222u), r0 = fvec((size_t)S * H * dr, 2.0f, 333u);
+            std::vector<float> xkv = fvec((size_t)(vs + S * kvo), 1.9f, 444u), gt = fvec((size_t)S * H * hd, 1.4f, 555u);
+            std::vector<float> dk = fvec((size_t)S * KV * CK, 0.3f, 666u), dv = fvec((size_t)S * KV * CK, 0.3f, 777u);
+            std::vector<float> tau((size_t)2 * S + (size_t)S * H, 1.f);
+            for (int s = 0; s < S; s++) tau[s] = kc.local ? 1.f : (1.f + 0.07f * logf((float)(pb + s + 2)));
+            for (size_t k = 0; k < (size_t)S * H; k++) tau[2 * S + k] = -1.4f + 0.01f * (float)(k % 37);
+            std::vector<uint16_t> kh_init((size_t)KV * cap * hd), vh_init((size_t)KV * cap * hd);
+            for (size_t k = 0; k < kh_init.size(); k++) {
+                kh_init[k] = kv16_from(0.4f * sinf((float)(k % 97)));
+                vh_init[k] = kv16_from(0.4f * cosf((float)(k % 89)));
+            }
+            std::vector<float> ring_init = fvec((size_t)2 * kvo * nh, 0.6f, 888u);
+            const float fc = sqrtf((float)((kc.local ? CK : 2 * CK) + 1));
+            const float qk_thr = 6.0f, rel_thr = 3.0f, eps = 1e-6f;
+            const bool direct_kv = (pb == 0 || pb + S <= cap);
+
+            auto run_attn = [&](int sw_on, std::vector<float> &out_o) -> int {
+                setenv("COLI_CUDA_INK2_PREFILL_COAL_I8", sw_on ? "1" : "0", 1);
+                CcBuf *bprm = upf(prm), *bxkv = upf(xkv), *bgt = upf(gt), *btau = upf(tau), *bdk = upf(dk), *bdv = upf(dv);
+                CcBuf *bq = upf(q0), *br = upf(r0);
+                CcBuf *bkc = L4->buf(kh_init.size() * 2u, CC_DEV), *bvc = L4->buf(vh_init.size() * 2u, CC_DEV);
+                CcBuf *bksp = L4->buf(kh_init.size() * 2u, CC_DEV), *bvsp = L4->buf(vh_init.size() * 2u, CC_DEV);
+                CcBuf *brin = upf(ring_init), *brout = L4->buf(ring_init.size() * 4u, CC_DEV);
+                const size_t obytes = (size_t)S * H * hd * 2u;
+                std::vector<uint8_t> z_bo(obytes, 0u);
+                CcBuf *bo = L4->buf(obytes, CC_DEV);
+                L4->begin();
+                L4->write(bkc, 0, kh_init.data(), kh_init.size() * 2u);
+                L4->write(bvc, 0, vh_init.data(), vh_init.size() * 2u);
+                L4->write(bksp, 0, kh_init.data(), kh_init.size() * 2u);
+                L4->write(bvsp, 0, vh_init.data(), vh_init.size() * 2u);
+                L4->write(bo, 0, z_bo.data(), obytes);
+                L4->submit(1);
+                CcBuf *kd = direct_kv ? bkc : bksp, *vd = direct_kv ? bvc : bvsp;
+                int ok = L4->begin();
+                if (kc.local)
+                    ok = ok && L4->ink2_kv_sconv_prep_pf_h(bxkv, bprm, brin, brout, brin, brout, kd, vd, NULL,
+                                                          S, KV, CK, vs, (int)o_cw0, (int)o_cw1, 0, kvo * nh, pb, cap, fc, qk_thr, eps);
+                else
+                    ok = ok && L4->ink2_kv_dconv_prep_pf_h(bxkv, bdk, bdv, bprm, brin, brout, brin, brout, kd, vd, NULL,
+                                                          S, KV, CK, vs, (int)o_cw0, (int)o_cw1, 0, kvo * nh, pb, cap, fc, qk_thr, eps);
+                CcRelAttn ra = {S, H, KV, hd, pb, cap, kc.win, kc.ext, dr,
+                                0, H * hd, 0, H * hd, 0, 0, 0, vs, kvo, 0, H * dr, (int)o_relp, 0,
+                                1.f / sqrtf((float)hd), 1, 2 * S};
+                ok = ok && (L4->ink2_relattn_qr_f16o_pf(bq, bkc, bvc, kd, vd, bo, br, bprm, btau, bgt,
+                                                       &ra, (int)o_qc, (int)o_rc, qk_thr, rel_thr, kc.omode) == 3);
+                ok = ok && L4->submit(1);
+                out_o = down(bo, 0, obytes / 4u);
+                CcBuf *all[] = {bprm, bxkv, bgt, btau, bdk, bdv, bq, br, bkc, bvc, bksp, bvsp, brin, brout, bo};
+                for (CcBuf *b : all) L4->free(b);
+                return ok;
+            };
+            std::vector<float> o0, o1;
+            int ok0 = run_attn(0, o0), ok1 = run_attn(1, o1);
+            char tag[128];
+            snprintf(tag, sizeof tag, "tcv3-%s", kc.name);
+            check_bits(o0, o1, ok0 && ok1, tag);
+        }
+        L4->relattn_kv16(0);
+    }
+
+    /* 2. Rows64 and Single128 without spills in ink2_nvfp4_mixed_mt16_k<..., 4> and ink2_q8_imma_k<..., 2> */
+    for (int fmt : {140, 108}) {
+        const int xscaled = (fmt == 140) ? 1 : 0;
+        const size_t rb_gu = fmt == 140 ? (size_t)(D / 64) * 36u : (size_t)(D / 32) * 34u;
+        const size_t rb_dn = fmt == 140 ? (size_t)(I / 64) * 36u : (size_t)(I / 32) * 34u;
+        const size_t bytes_gu = (size_t)I * rb_gu, bytes_dn = (size_t)D * rb_dn;
+        uint32_t rng = fmt == 140 ? 0x31f04aaau : 0x31080aaau;
+        auto lrnd = [&]() -> uint32_t { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+        auto fill_w = [&](std::vector<uint8_t> &buf, int rows, size_t rb) {
+            buf.resize((size_t)rows * rb);
+            for (int r = 0; r < rows; r++) {
+                uint8_t *row = buf.data() + (size_t)r * rb;
+                for (size_t b = 0; b < rb; b++) row[b] = (uint8_t)(lrnd() & 255);
+                if (fmt == 140) {
+                    for (size_t b = 0; b < rb; b += 36) {
+                        row[b + 0] = (uint8_t)(0x28 + (lrnd() % 16));
+                        row[b + 1] = (uint8_t)(0x28 + (lrnd() % 16));
+                        row[b + 2] = (uint8_t)(0x28 + (lrnd() % 16));
+                        row[b + 3] = (uint8_t)(0x28 + (lrnd() % 16));
+                    }
+                } else {
+                    for (size_t b = 0; b < rb; b += 34) {
+                        row[b + 0] = 0x00;
+                        row[b + 1] = (uint8_t)(0x24 + (lrnd() % 3));
+                    }
+                }
+            }
+        };
+        const int U = 6;
+        CcBuf *bg[U], *bu[U], *bd[U];
+        std::vector<CcExpert> tabh_u(U), tabh(E);
+        std::vector<uint8_t> tmp;
+        for (int u = 0; u < U; u++) {
+            fill_w(tmp, I, rb_gu); bg[u] = L4->buf(bytes_gu, CC_DEV); L4->begin(); L4->write(bg[u], 0, tmp.data(), bytes_gu); L4->submit(1);
+            fill_w(tmp, I, rb_gu); bu[u] = L4->buf(bytes_gu, CC_DEV); L4->begin(); L4->write(bu[u], 0, tmp.data(), bytes_gu); L4->submit(1);
+            fill_w(tmp, D, rb_dn); bd[u] = L4->buf(bytes_dn, CC_DEV); L4->begin(); L4->write(bd[u], 0, tmp.data(), bytes_dn); L4->submit(1);
+            memset(&tabh_u[u], 0, sizeof(CcExpert));
+            tabh_u[u].g = L4->dev_addr(bg[u]); tabh_u[u].u = L4->dev_addr(bu[u]); tabh_u[u].d = L4->dev_addr(bd[u]);
+        }
+        char dm_on = 1;
+        L4->begin(); L4->ink2_expert_repack(tabh_u.data(), &fmt, &fmt, &dm_on, 1, U, D, I, 16); L4->submit(1);
+        for (int e = 0; e < E; e++) tabh[e] = tabh_u[e % U];
+
+        const size_t esc_off = ((size_t)E * sizeof(CcExpert) + 255u) & ~(size_t)255u;
+        std::vector<float> xgsc(E), xdsc(E), esch(2 * E), rbias(E);
+        for (int e = 0; e < E; e++) {
+            xgsc[e] = xscaled ? (0.5f + 0.015625f * (float)(e & 31)) : 1.f;
+            xdsc[e] = xscaled ? (0.75f + 0.0078125f * (float)(e & 15)) : 1.f;
+            esch[2 * e + 0] = xgsc[e]; esch[2 * e + 1] = xdsc[e];
+            rbias[e] = ((int)(lrnd() % 201) - 100) / 500.f;
+        }
+        CcBuf *bprm = upf(rbias);
+        CcBuf *btab = L4->buf(esc_off + 2u * E * sizeof(float), CC_DEV);
+        L4->begin(); L4->write(btab, 0, tabh.data(), E * sizeof(CcExpert)); L4->write(btab, esc_off / 4u, esch.data(), 2u * E * sizeof(float)); L4->submit(1);
+
+        const int n_wins = 3, M_sb = 640;
+        int win_rows[3] = {192, 256, 192}, win_ofs[3] = {0, 192, 448};
+        std::vector<float> hx((size_t)M_sb * D), hlg((size_t)M_sb * E);
+        for (float &v : hx) v = ((int)(lrnd() % 2001) - 1000) / 500.f;
+        for (int s = 0; s < M_sb; s++) {
+            float *lg = hlg.data() + (size_t)s * E;
+            for (int e = 0; e < E; e++) lg[e] = -4.f + ((int)(lrnd() % 401) - 200) / 200.f;
+            lg[0] = 8.5f;             /* Single128 (640 rows) */
+            if (s < 184) lg[1] = 8.1f;/* Single128 (128) + Rows64 tail (56 rows) */
+            if (s < 42)  lg[2] = 7.7f;/* Rows48 (42 rows) */
+            if (s < 56)  lg[3] = 7.3f;/* Rows64 standalone (56 rows) */
+            if (s < 24)  lg[4] = 6.9f;/* Rows32 (24 rows) */
+        }
+        CcBuf *blg_sb = upf(hlg);
+        CcBuf *bcnt_vm = L4->buf((size_t)n_wins * 128u * sizeof(int), CC_DOWN);
+        CcInk2PrefillMoeVm probe = {};
+        probe.M_sb = M_sb; probe.n_wins = n_wins; probe.E = E; probe.K = K; probe.D = D; probe.I = I;
+        probe.win_rows = win_rows; probe.nq_is_fp16 = 1;
+        int ok_p = L4->ink2_prefill_moe_vm_prep(nullptr, &probe);
+        CcBuf *by0 = L4->buf((size_t)M_sb * D * 4u, CC_DEV), *by1 = L4->buf((size_t)M_sb * D * 4u, CC_DEV);
+        auto run_vm = [&](const char *sw, CcBuf *by_dst) -> int {
+            setenv("COLI_CUDA_INK2_PREFILL_COAL_I8", sw, 1);
+            CcBuf *bx_f32 = upf(hx), *bx_f16 = L4->buf((size_t)M_sb * D * 2u, CC_DEV);
+            L4->begin(); L4->ink2_f32_to_f16(bx_f32, bx_f16, 0, (size_t)M_sb * D); L4->submit(1);
+            int ok = ok_p && L4->begin();
+            for (int w = 0; w < n_wins && ok; w++) {
+                CcBuf *vw_lg = L4->buf_view(nullptr, blg_sb, (size_t)win_ofs[w] * E * 4u, (size_t)win_rows[w] * E * 4u);
+                CcInk2PfRouteWin rw = {win_rows[w], E, K, w, n_wins, win_ofs[w], M_sb, 0u, 1.25f, 0, NULL, NULL};
+                ok = vw_lg && L4->ink2_pf_route_win(vw_lg, bprm, bcnt_vm, &rw);
+                L4->free(vw_lg);
+            }
+            ok = ok && L4->submit(1);
+            if (ok) {
+                CcInk2PrefillMoeVm vm = {};
+                vm.M_sb = M_sb; vm.n_wins = n_wins; vm.E = E; vm.K = K; vm.D = D; vm.I = I;
+                vm.fmt = fmt; vm.fmt_d = fmt; vm.xscaled = xscaled; vm.host_fma = 1;
+                vm.act_a = 20.f; vm.act_b = 20.f; vm.tabh = tabh.data();
+                vm.xgsc = xscaled ? xgsc.data() : nullptr; vm.xdsc = xscaled ? xdsc.data() : nullptr;
+                vm.win_rows = win_rows; vm.win_ofs = win_ofs; vm.win_cnt = (const int *)L4->ptr(bcnt_vm);
+                vm.moe_rows = 1; vm.nq_is_fp16 = 1;
+                CcBuf *vw_mo = nullptr;
+                ok = L4->begin() && L4->ink2_prefill_moe_vm_prep(bx_f16, &vm);
+                for (int w = 0; w < n_wins && ok; w++) {
+                    ok = L4->ink2_prefill_moe_vm_scatter(&vw_mo, w, win_rows[w], win_ofs[w], K, D, 1, 0) &&
+                         L4->copy(by_dst, (size_t)win_ofs[w] * D, vw_mo, 0, (size_t)win_rows[w] * D);
+                }
+                ok = ok && L4->ink2_prefill_moe_vm_scatter(&vw_mo, -1, 0, 0, K, D, 1, 1) && L4->submit(1);
+                L4->free(vw_mo);
+            }
+            L4->free(bx_f32); L4->free(bx_f16);
+            return ok;
+        };
+        int ok0 = run_vm("0", by0), ok1 = run_vm("1", by1);
+        char tag[96];
+        snprintf(tag, sizeof tag, "%s-rows64-single128", fmt == 140 ? "nvfp4" : "q8imma");
+        check_bits(down(by0, 0, hx.size()), down(by1, 0, hx.size()), ok0 && ok1, tag);
+        CcBuf *mb[] = {bprm, btab, blg_sb, bcnt_vm, by0, by1};
+        for (CcBuf *b : mb) L4->free(b);
+        for (int u = 0; u < U; u++) { L4->free(bg[u]); L4->free(bu[u]); L4->free(bd[u]); }
+    }
+
+    /* 3. f32t_lg_down_3g_k<false/true> and loopgate_prep_32 with SINGLE_3G s_gp and no spills (!sep_h and sep_h) */
+    {
+        auto make_bf16_f32 = [&](int In, int Out, float mag, uint32_t sd) -> ColiCudaTensor * {
+            std::vector<float> w = fvec((size_t)Out * In, mag, sd);
+            for (float &v : w) {
+                uint32_t u; memcpy(&u, &v, 4);
+                u &= 0xffff0000u;
+                memcpy(&v, &u, 4);
+            }
+            ColiCudaTensor *t = NULL;
+            if (!coli_cuda_tensor_upload(&t, w.data(), NULL, 0, In, Out, 0) || !L4->ink2_f32_bf16_prep(t, w.data())) {
+                printf("  FAIL bf16 prep\n");
+                fails++;
+            }
+            return t;
+        };
+        ColiCudaTensor *t_lg[9];
+        for (int g = 0; g < 3; g++) {
+            t_lg[g * 3 + 0] = make_bf16_f32(2 * D, 64, 0.2f, 500u + (uint32_t)(g * 3 + 0));
+            t_lg[g * 3 + 1] = make_bf16_f32(64, D,     0.3f, 500u + (uint32_t)(g * 3 + 1));
+            t_lg[g * 3 + 2] = make_bf16_f32(64, D,     0.3f, 500u + (uint32_t)(g * 3 + 2));
+        }
+        for (int S : {293, 1024}) {
+            for (int sep_h : {0, 1}) {
+                const int nl = 12, r_h_off = 12 * nl * S;
+                std::vector<float> hq_i = fvec((size_t)S * D, 1.3f, 701u + (uint32_t)S);
+                std::vector<float> hk_i = fvec((size_t)S * D, 1.2f, 702u + (uint32_t)S);
+                std::vector<float> hv_i = fvec((size_t)S * D, 1.1f, 703u + (uint32_t)S);
+                std::vector<float> vr_i = fvec((size_t)2 * S * D, 1.0f, 704u + (uint32_t)S);
+                std::vector<float> meta_i = fvec((size_t)(12 * nl + 3) * S, 0.6f, 705u + (uint32_t)S);
+                for (int r = 0; r < 3 * S; r++) meta_i[r_h_off + r] = 0.5f + 0.4f * fabsf(meta_i[r_h_off + r]);
+                CcBuf *bhq0 = upf(hq_i), *bhk0 = upf(hk_i), *bhv0 = upf(hv_i);
+                CcBuf *bhq1 = upf(hq_i), *bhk1 = upf(hk_i), *bhv1 = upf(hv_i);
+                CcBuf *bvr = upf(vr_i), *bmeta = upf(meta_i);
+                CcBuf *blz0 = L4->buf((size_t)3 * S * 64u * 4u, CC_DEV), *blz1 = L4->buf((size_t)3 * S * 64u * 4u, CC_DEV);
+                setenv("COLI_CUDA_INK2_PREFILL_COAL_I8", "0", 1);
+                int okl0 = L4->begin() &&
+                           (L4->ink2_loopgate_prep_pf(t_lg, 3, nl, 2, 0, bhq0, sep_h ? bhk0 : NULL, sep_h ? bhv0 : NULL,
+                                                     bvr, bmeta, r_h_off, blz0, bhq0, bhk0, bhv0, S) == 1) &&
+                           L4->submit(1);
+                setenv("COLI_CUDA_INK2_PREFILL_COAL_I8", "1", 1);
+                int okl1 = L4->begin() &&
+                           (L4->ink2_loopgate_prep_pf(t_lg, 3, nl, 2, 0, bhq1, sep_h ? bhk1 : NULL, sep_h ? bhv1 : NULL,
+                                                     bvr, bmeta, r_h_off, blz1, bhq1, bhk1, bhv1, S) == 1) &&
+                           L4->submit(1);
+                char tag[96];
+                snprintf(tag, sizeof tag, "lg-lz S=%d sep=%d", S, sep_h);
+                check_bits(down(blz0, 0, (size_t)3 * S * 64u), down(blz1, 0, (size_t)3 * S * 64u), okl0 && okl1, tag);
+                snprintf(tag, sizeof tag, "lg-yq S=%d sep=%d", S, sep_h);
+                check_bits(down(bhq0, 0, (size_t)S * D), down(bhq1, 0, (size_t)S * D), okl0 && okl1, tag);
+                snprintf(tag, sizeof tag, "lg-yk S=%d sep=%d", S, sep_h);
+                check_bits(down(bhk0, 0, (size_t)S * D), down(bhk1, 0, (size_t)S * D), okl0 && okl1, tag);
+                snprintf(tag, sizeof tag, "lg-yv S=%d sep=%d", S, sep_h);
+                check_bits(down(bhv0, 0, (size_t)S * D), down(bhv1, 0, (size_t)S * D), okl0 && okl1, tag);
+                CcBuf *lgb[] = {bhq0, bhk0, bhv0, bhq1, bhk1, bhv1, bvr, bmeta, blz0, blz1};
+                for (CcBuf *b : lgb) L4->free(b);
+            }
+        }
+        for (int g = 0; g < 9; g++) coli_cuda_tensor_free(t_lg[g]);
+    }
+
+    if (saved_coal_i8.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_COAL_I8");
+    else setenv("COLI_CUDA_INK2_PREFILL_COAL_I8", saved_coal_i8.c_str(), 1);
+}
+
+static void test_imma_5mat_bits(void) {
+    if (ink2_sm_major() < 8 ||
+        !L4->ink2_qkrvag_pf || !L4->ink2_qkrvag_f16x_pf || !L4->ink2_dense_q8_repack) return;
+    if (L4->ink2_prewarm) L4->ink2_prewarm(1024, 8, 2304, 1152, 128, 24, 128, 4096);
+
+    const char *p_g5 = getenv("COLI_CUDA_INK2_PREFILL_IMMA_5MAT");
+    const std::string saved_g5 = p_g5 ? p_g5 : "";
+    const char *p_nc = getenv("COLI_CUDA_INK2_DECODE_ATTN_TILES");
+    const std::string saved_nc = p_nc ? p_nc : "";
+
+    auto poison = [&](CcBuf *b, size_t nf) {
+        std::vector<float> p(nf, -777.5f);
+        L4->begin(); L4->write(b, 0, p.data(), nf * sizeof(float)); L4->submit(1);
+    };
+
+    /* 1. hcm_imma_q8_5mat_128_k vs hcm_imma_q8_5mat_k<128> (S=512 split-K & S=1024, FP32 & pre-INT8) */
+    {
+        const int D = 2304;
+        const int O5[5] = {3072, 1024, 1024, 384, 3072};
+        ColiCudaTensor *t5[5] = {};
+        uint32_t rng = 0x32a510a0u;
+        auto lrnd = [&]() -> uint32_t { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+        for (int j = 0; j < 5; j++) {
+            const size_t rb = (size_t)(D / 32) * 34u;
+            std::vector<uint8_t> w((size_t)O5[j] * rb);
+            for (int r = 0; r < O5[j]; r++) {
+                uint8_t *row = w.data() + (size_t)r * rb;
+                for (size_t b = 0; b < rb; b++) row[b] = (uint8_t)(lrnd() & 255);
+                for (size_t b = 0; b < rb; b += 34) { row[b] = 0x00; row[b + 1] = (uint8_t)(0x24 + (lrnd() % 3)); }
+            }
+            if (!coli_cuda_tensor_upload(&t5[j], w.data(), NULL, 108, D, O5[j], 0)) {
+                printf("  FAIL upload %d\n", j); fails++; return;
+            }
+        }
+        L4->begin(); L4->ink2_dense_q8_repack(t5, 5, 16); L4->submit(1);
+        for (int S : {512, 1024}) {
+            std::vector<float> hxq = fvec((size_t)S * D, 1.3f);
+            std::vector<float> hxk = fvec((size_t)S * D, 1.2f);
+            std::vector<float> hxv = fvec((size_t)S * D, 1.1f);
+            CcBuf *bxq = upf(hxq), *bxk = upf(hxk), *bxv = upf(hxv);
+            const size_t vs = (size_t)S * O5[1];
+            CcBuf *byq0 = L4->buf((size_t)S * O5[0] * 4u, CC_DEV), *bykv0 = L4->buf((size_t)S * (O5[1] + O5[2]) * 4u, CC_DEV);
+            CcBuf *byr0 = L4->buf((size_t)S * O5[3] * 4u, CC_DEV), *bygt0 = L4->buf((size_t)S * O5[4] * 4u, CC_DEV);
+            CcBuf *byq1 = L4->buf((size_t)S * O5[0] * 4u, CC_DEV), *bykv1 = L4->buf((size_t)S * (O5[1] + O5[2]) * 4u, CC_DEV);
+            CcBuf *byr1 = L4->buf((size_t)S * O5[3] * 4u, CC_DEV), *bygt1 = L4->buf((size_t)S * O5[4] * 4u, CC_DEV);
+            poison(byq0, (size_t)S * O5[0]); poison(bykv0, (size_t)S * (O5[1] + O5[2]));
+            poison(byr0, (size_t)S * O5[3]); poison(bygt0, (size_t)S * O5[4]);
+            poison(byq1, (size_t)S * O5[0]); poison(bykv1, (size_t)S * (O5[1] + O5[2]));
+            poison(byr1, (size_t)S * O5[3]); poison(bygt1, (size_t)S * O5[4]);
+
+            setenv("COLI_CUDA_INK2_PREFILL_IMMA_5MAT", "0", 1);
+            int ok0 = L4->begin() && L4->ink2_qkrvag_pf(t5[0], t5[1], t5[2], t5[3], t5[4], bxq, bxk, bxv, byq0, bykv0, vs, byr0, bygt0, S) && L4->submit(1);
+            setenv("COLI_CUDA_INK2_PREFILL_IMMA_5MAT", "1", 1);
+            int ok1 = L4->begin() && L4->ink2_qkrvag_pf(t5[0], t5[1], t5[2], t5[3], t5[4], bxq, bxk, bxv, byq1, bykv1, vs, byr1, bygt1, S) && L4->submit(1);
+            char tag[96];
+            snprintf(tag, sizeof tag, "5mat-v2-q S=%d", S);
+            check_bits(down(byq0, 0, (size_t)S * O5[0]), down(byq1, 0, (size_t)S * O5[0]), ok0 && ok1, tag);
+            snprintf(tag, sizeof tag, "5mat-v2-kv S=%d", S);
+            check_bits(down(bykv0, 0, (size_t)S * (O5[1] + O5[2])), down(bykv1, 0, (size_t)S * (O5[1] + O5[2])), ok0 && ok1, tag);
+            snprintf(tag, sizeof tag, "5mat-v2-r-sk S=%d", S);
+            check_bits(down(byr0, 0, (size_t)S * O5[3]), down(byr1, 0, (size_t)S * O5[3]), ok0 && ok1, tag);
+            snprintf(tag, sizeof tag, "5mat-v2-ag S=%d", S);
+            check_bits(down(bygt0, 0, (size_t)S * O5[4]), down(bygt1, 0, (size_t)S * O5[4]), ok0 && ok1, tag);
+
+            /* Pre-INT8 path (-S) */
+            CcBuf *bprm = upf(fvec((size_t)3 * D, 1.1f));
+            CcBuf *bn0 = L4->buf((size_t)S * D * 4u, CC_DEV), *bn1 = L4->buf((size_t)S * D * 4u, CC_DEV), *bn2 = L4->buf((size_t)S * D * 4u, CC_DEV);
+            CcBuf *bh01 = L4->buf((size_t)2 * S * D * 2u, CC_DEV), *bh2 = L4->buf((size_t)S * D * 2u, CC_DEV);
+            CcInk2NormMulti nm3 = {S, D, 3, 0, 0, 0, {0, D, 2 * D}, 1e-5f, 1.f};
+            poison(byq0, (size_t)S * O5[0]); poison(byr0, (size_t)S * O5[3]);
+            poison(byq1, (size_t)S * O5[0]); poison(byr1, (size_t)S * O5[3]);
+            setenv("COLI_CUDA_INK2_PREFILL_IMMA_5MAT", "0", 1);
+            int okp0 = L4->begin() &&
+                       L4->ink2_norm_multi_f16(bxq, bxk, bxv, bprm, bn0, bn1, bn2, bh01, 0, bh01, (size_t)S * D, bh2, 0, 2, &nm3) &&
+                       (L4->ink2_qkrvag_f16x_pf(t5[0], t5[1], t5[2], t5[3], t5[4], bh01, 0, bh01, (size_t)S * D, bh2, 0,
+                                               byq0, bykv0, vs, byr0, bygt0, -S) == 1) && L4->submit(1);
+            setenv("COLI_CUDA_INK2_PREFILL_IMMA_5MAT", "1", 1);
+            int okp1 = L4->begin() &&
+                       (L4->ink2_qkrvag_f16x_pf(t5[0], t5[1], t5[2], t5[3], t5[4], bh01, 0, bh01, (size_t)S * D, bh2, 0,
+                                               byq1, bykv1, vs, byr1, bygt1, -S) == 1) && L4->submit(1);
+            snprintf(tag, sizeof tag, "5mat-v2-prei8-q S=%d", S);
+            check_bits(down(byq0, 0, (size_t)S * O5[0]), down(byq1, 0, (size_t)S * O5[0]), okp0 && okp1, tag);
+            snprintf(tag, sizeof tag, "5mat-v2-prei8-r S=%d", S);
+            check_bits(down(byr0, 0, (size_t)S * O5[3]), down(byr1, 0, (size_t)S * O5[3]), okp0 && okp1, tag);
+
+            CcBuf *bs[] = {bxq, bxk, bxv, byq0, bykv0, byr0, bygt0, byq1, bykv1, byr1, bygt1, bprm, bn0, bn1, bn2, bh01, bh2};
+            for (CcBuf *b : bs) L4->free(b);
+        }
+        L4->begin(); L4->ink2_dense_q8_repack(t5, 5, 0); L4->submit(1);
+        for (int j = 0; j < 5; j++) coli_cuda_tensor_free(t5[j]);
+    }
+
+    /* 2. COLI_CUDA_INK2_DECODE_ATTN_TILES at 12 and 5 bit-identical on sliding window=1024 wrapped ring (nc=8) & global pos=1500 (nc=12) */
+    if (L4->ink2_caps() & CC_INK2_L4_S1_FUSIONS) {
+        setenv("COLI_CUDA_INK2_DECODE_ATTN_TILES", "12", 1);
+        test_relattn_mini_bits(1, 1500, 1024, 1024, 1024, 1, true);
+        test_relattn_mini_bits(1, 1500, 0, 1600, 1024, 1, true);
+        setenv("COLI_CUDA_INK2_DECODE_ATTN_TILES", "5", 1);
+        test_relattn_mini_bits(1, 1500, 1024, 1024, 1024, 1, true);
+    }
+
+    if (saved_g5.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_IMMA_5MAT"); else setenv("COLI_CUDA_INK2_PREFILL_IMMA_5MAT", saved_g5.c_str(), 1);
+    if (saved_nc.empty()) unsetenv("COLI_CUDA_INK2_DECODE_ATTN_TILES"); else setenv("COLI_CUDA_INK2_DECODE_ATTN_TILES", saved_nc.c_str(), 1);
+}
 
 /* A refused nested capture must leave the outer owner intact. Commands recorded in a
  * discarded graph must not run; afterwards the public graph must still work on the same stream. */
@@ -2764,9 +3902,27 @@ int main(void) {
         printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
         return fails ? 1 : 0;
     }
+    if (getenv("INK2_QR_CLIP_ONLY") && *getenv("INK2_QR_CLIP_ONLY") == '1') {
+        printf("prefill flash-relattn bf16_qr cp.async + fused qr_clip 0-bit\n");
+        test_qr_clip_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
     if (getenv("INK2_MOE_CPASYNC_ONLY") && *getenv("INK2_MOE_CPASYNC_ONLY") == '1') {
         printf("prefill moe-mt16 4-stage cp.async + 2-stage weight prefetch + L2 xh 0-bit\n");
         test_moe_cpasync_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
+    if (getenv("INK2_F16_OPROJ_ONLY") && *getenv("INK2_F16_OPROJ_ONLY") == '1') {
+        printf("prefill direct-f16-oproj + dual-write norms/mixes + 0-spill moe 0-bit\n");
+        test_f16_oproj_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
+    if (getenv("INK2_IMMA_ONLY") && *getenv("INK2_IMMA_ONLY") == '1') {
+        printf("prefill 0-bit nvfp4 + imma-q8 + flash-relattn-v3 qualification\n");
+        test_imma_qual();
         printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
         return fails ? 1 : 0;
     }
@@ -2785,6 +3941,18 @@ int main(void) {
     if (getenv("INK2_SCONV_ROUTE_ONLY") && *getenv("INK2_SCONV_ROUTE_ONLY") == '1') {
         printf("prefill 0-bit sconv_ck4 + route_place_win + vm_scatter_sconv3_2s\n");
         test_sconv_route_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
+    if (getenv("INK2_COAL_I8_ONLY") && *getenv("INK2_COAL_I8_ONLY") == '1') {
+        printf("prefill 0-bit tc_f16_coal_i8 + nvfp4_rows64_0spill + lg_down_3g\n");
+        test_coal_i8_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
+    if (getenv("INK2_IMMA_5MAT_ONLY") && *getenv("INK2_IMMA_5MAT_ONLY") == '1') {
+        printf("prefill 0-bit 5mat_128 + head_s1_nc12\n");
+        test_imma_5mat_bits();
         printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
         return fails ? 1 : 0;
     }
@@ -2919,14 +4087,24 @@ static int test_single_fusions(void) {
     test_moe_tiles_bits();
     printf("prefill flash-relattn bf16 tensor-core qualification\n");
     test_flash_attn();
+    printf("prefill flash-relattn bf16_qr cp.async + fused qr_clip 0-bit\n");
+    test_qr_clip_bits();
     printf("prefill moe-mt16 4-stage cp.async + 2-stage weight prefetch + L2 xh 0-bit\n");
     test_moe_cpasync_bits();
+    printf("prefill direct-f16-oproj + dual-write norms/mixes + 0-spill moe 0-bit\n");
+    test_f16_oproj_bits();
+    printf("prefill 0-bit nvfp4 + imma-q8 + flash-relattn-v3 qualification\n");
+    test_imma_qual();
     printf("prefill 0-bit embd_q8_fast + kv_prep_w4 + tcv3_ring16 + disc_qg\n");
     test_kv16_direct_bits();
     printf("prefill 0-bit mix_evict/norm_2304/loop_prep_4w + norm_x + loopgate_mt + router_fused\n");
     test_norm_fuse_bits();
     printf("prefill 0-bit sconv_ck4 + route_place_win + vm_scatter_sconv3_2s\n");
     test_sconv_route_bits();
+    printf("prefill 0-bit tc_f16_coal_i8 + nvfp4_rows64_0spill + lg_down_3g\n");
+    test_coal_i8_bits();
+    printf("prefill 0-bit 5mat_128 + head_s1_nc12\n");
+    test_imma_5mat_bits();
     printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
     return fails ? 1 : 0;
 }

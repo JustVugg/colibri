@@ -19,6 +19,10 @@ static unsigned g_ink2_mixed_gu, g_ink2_mixed_dn;
 static unsigned g_ink2_nv_gu_xs, g_ink2_nv_gu_nx, g_ink2_nv_dn, g_ink2_q8_gu, g_ink2_q8_dn;
 static unsigned g_ink2_nv_gu_v0, g_ink2_nv_dn_v0, g_ink2_q8_gu_rows, g_ink2_q8_dn_rows;
 static unsigned g_ink2_nv_gu_v1, g_ink2_nv_dn_v1, g_ink2_q8_gu_rows_v1, g_ink2_q8_dn_rows_v1;
+static unsigned g_ink2_nv_gu_v3, g_ink2_nv_dn_v3, g_ink2_imma_gu_v1, g_ink2_imma_dn_v1;
+static unsigned g_ink2_nv_gu_v4, g_ink2_nv_dn_v4, g_ink2_imma_gu_v2, g_ink2_imma_dn_v2;
+static unsigned g_ink2_imma_5m128, g_ink2_imma_sk128;
+static unsigned g_ink2_imma_sk_128, g_ink2_imma_5m_128;
 static inline int ink2_gq_exact_on(void) {
     const char *ef = std::getenv("COLI_CUDA_BD_FLOAT"), *eq = std::getenv("GQ_EXACT");
     return (ef && *ef == '1') || (eq && *eq == '1');

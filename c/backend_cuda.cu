@@ -5659,6 +5659,9 @@ static void hcm_launch(dim3 g, cudaStream_t st, float *y, const __half *xh, cons
     }
     hcm_dense_k<T, BM, BN, GLU><<<g, 256, smem, st>>>(y, xh, w, wu, rw, S, I, O, kc, tab);
 }
+static int ink2_imma_q8_gemm_try(DeviceContext *ctx, ColiCudaTensor *t, const void *x_in, int x_mode,
+                                 float *y, int S, cudaStream_t st);
+extern "C" int coli_cuda_ink2_discard_l2_async(int device, void *ptr, size_t bytes, void *stream);
 #endif
 /* hcm_dense_k for a block tensor's S rows: the inputs in f16 (and a split K's partial sums) in
  * scratch the stream allocates and frees in its own order. COLI_CUDA_HCM_TILE and
@@ -5683,6 +5686,10 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     if (!on || !tt || ctx->compute_major < 8 || S <= BD_GEMV_MAX_S) return 0;
     const int I = t->I, O = t->O, glu = tu != nullptr, OB = glu ? 2 * O : O;   /* OB: the blocks' weight rows */
     if (glu && (tu->fmt != t->fmt || tu->I != I || tu->O != O || tu->row_words != t->row_words || tu->device != t->device)) return 0;
+    if (!glu && tt == 8 && t->planar == 16 && !ftile && !fsplit && (I & 127) == 0 && (O & 127) == 0) {
+        const int r_i8 = ink2_imma_q8_gemm_try(ctx, t, x, 0, y, S, st);
+        if (r_i8 > 0) return 1;
+    }
     /* the tile: COLI_CUDA_HCM_TILE 1 (128 x 128), 2 (128 x 256), 3 (256 x 128), 4 (64 x 128, up to 64
      * rows: hcg_dense_k's 64 x 64 without a split took 1.5-1.7 times as long). Past 128 rows 256 x
      * 128: on an RTX PRO 4000 (70 W, its clock down to 1.4 GHz under these products) a 2048 x 7680

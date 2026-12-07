@@ -61,12 +61,26 @@ static inline int ink2_prefill_conv_kv_on(void) {
     if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_CONV_KV"));
     return v;
 }
+/* COLI_CUDA_INK2_PREFILL_IMMA=0 disables INT8 tensor cores for the prompt's Q8_0 projections and experts.
+ * It also disables FP16 tensor-core attention for eligible Flash prefill calls with more than 256 rows. */
+static inline int ink2_prefill_imma_on(void) {
+    static int v = -1;
+    if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_IMMA"));
+    return v;
+}
 /* COLI_CUDA_INK2_PREFILL_GEMM_TILES=0: the f32 GEMMs without their 32-row tiles and split partials, the INT8
  * GEMMs without their 128-row tiles, the partials and the attention's inputs kept in L2 after use */
 static inline int ink2_prefill_gemm_tiles_on(void) {
     static int v = -1;
     if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_GEMM_TILES"));
     return v;
+}
+/* COLI_CUDA_INK2_PREFILL_IMMA_5MAT=0: the five projections with the first INT8 kernel; the second needs
+ * COLI_CUDA_INK2_PREFILL_GEMM_TILES */
+static inline int ink2_prefill_imma_5mat_on(void) {
+    static int v = -1;
+    if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_IMMA_5MAT"));
+    return v && ink2_prefill_gemm_tiles_on();
 }
 /* COLI_CUDA_INK2_PREFILL_NORM_FUSE=0: the prompt's norms and mixes apart from the GEMMs and the router that read
  * them, and the f32 GEMMs without BF16 micro-tiles */
@@ -97,6 +111,13 @@ static inline int ink2_prefill_flash_attn_on(void) {
     if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_FLASH_ATTN"));
     return v;
 }
+/* COLI_CUDA_INK2_PREFILL_QR_CLIP=0: the Q/R clip in a launch of its own, the FP16 K/V written after the
+ * attention */
+static inline int ink2_prefill_qr_clip_on(void) {
+    static int v = -1;
+    if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_QR_CLIP"));
+    return v;
+}
 /* COLI_CUDA_INK2_PREFILL_F16_OPROJ=0: the output projection reads the attention in f32, not FP16 */
 static inline int ink2_prefill_f16_oproj_on(void) {
     static int v = -1;
@@ -115,6 +136,13 @@ static inline int ink2_prefill_kv16_direct_on(void) {
 static inline int ink2_prefill_coal_i8_on(void) {
     static int v = -1;
     if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_COAL_I8"));
+    return v;
+}
+/* COLI_CUDA_INK2_PREFILL_ATTN_GROUPS=0: the prompt's attention one window at a time, not in groups of four
+ * windows (global layers) or two (local ones) */
+static inline int ink2_prefill_attn_groups_on(void) {
+    static int v = -1;
+    if (v < 0 || ink2_sw_test()) v = ink2_sw_on(getenv("COLI_CUDA_INK2_PREFILL_ATTN_GROUPS"));
     return v;
 }
 

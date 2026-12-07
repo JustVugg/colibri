@@ -208,7 +208,7 @@ static int ink2cc_attention_norm_ex_(Ink2CuChain *ch, Model *m, int i, int v, in
                                     ch->a, 0,
                                     sep ? ch->a : NULL, sep ? (size_t)n * (size_t)c->hidden : 0,
                                     sep ? ch->kvs : NULL, 0,
-                                    ch->q, kv_in, vs, ch->r, ch->gt, n);
+                                    ch->q, kv_in, vs, ch->r, ch->gt, pre_f16 == 2 ? -n : n);
         if (q5 != 1) return 0;
         if (vm_disc && sep && n >= 1024 && !ch->kvh)
             (void)cc_ink2_discard_l2(ch->kvs, 0, (size_t)n * (size_t)c->hidden * sizeof(uint16_t));
@@ -220,6 +220,9 @@ static int ink2cc_attention_norm_ex_(Ink2CuChain *ch, Model *m, int i, int v, in
     } else if (pf_proj) {
         q5 = cc_ink2_qkrvag_pf(ch->t_q[i], ch->t_k[i], ch->t_v[i], ch->t_r[i], ch->t_ag[i],
                                nq_in, xk, xv, ch->q, kv_in, vs, ch->r, ch->gt, n);
+        if (q5 == 1 && vm_disc && ink2_prefill_imma_on() && n >= 1024 && sink_done && (local || wp_done) && !kvdst)
+            (void)cc_ink2_discard_l2_3(nq_in, sep ? ch->nk : NULL, sep ? ch->nv : NULL,
+                                       (size_t)n * (size_t)c->hidden * sizeof(float));
     }
     if (q5 == 0) ok = 0;
     else if (q5 < 0)
@@ -244,7 +247,9 @@ static int ink2cc_attention_norm_ex_(Ink2CuChain *ch, Model *m, int i, int v, in
         (direct_kv || (ch->kv_ring_k && ch->kv_ring_v && cc_bytes(ch->kv_ring_k) == cc_bytes(ch->kc[v])))) {
         CcBuf *kc_dst = direct_kv ? ch->kc[v] : ch->kv_ring_k;
         CcBuf *vc_dst = direct_kv ? ch->vc[v] : ch->kv_ring_v;
-        CcBuf *kvs_pf = ch->kvh ? ch->kvs : NULL;
+        const int kv16_direct = ch->kvh && n > 256 && ink2_prefill_kv16_direct_on() &&
+                                ink2_prefill_flash_attn_on() && ink2_prefill_qr_clip_on() && ink2_prefill_imma_on() && !ink2_gq_exact();
+        CcBuf *kvs_pf = (ch->kvh && !kv16_direct) ? ch->kvs : NULL;
         CcBuf *rk_in = NULL, *rk_out = NULL, *rv_in = NULL, *rv_out = NULL;
         ink2cc_ring_pair(ch, 0, v, &rk_in, &rk_out);
         ink2cc_ring_pair(ch, 1, v, &rv_in, &rv_out);
@@ -265,14 +270,34 @@ static int ink2cc_attention_norm_ex_(Ink2CuChain *ch, Model *m, int i, int v, in
                                                   (int)ch->o_csd[v], (int)ch->o_csd[ch->NS + v],
                                                   pb, cap, (float)sqrt((double)(2 * c->conv_k + 1)), c->qk_clip, c->eps);
         }
+        if (ok && kv16_direct && vm_disc && n >= 1024) {
+            (void)cc_ink2_discard_l2_3(ch->ctx, pre_f16 ? ch->a : NULL, (pre_f16 && sep) ? ch->kvs : NULL,
+                                       (size_t)n * (size_t)c->hidden * sizeof(float));
+        }
         CcRelAttn a = {n, H, KV, hd, pb, cap, local ? c->window : 0, L_EXT(c, i), dr,
                         0, H * hd, 0, H * hd, 0, 0, 0, (int)vs, kvo, 0, H * dr, (int)ch->o_relp[i],
                         local ? tau_sl_off : tau_gl_off,
                         (float)(1.0 / sqrt((double)hd)), 1, sink_off};
-        ok = ok && cc_ink2_qr_clip_pf(ch->q, ch->r, ch->prm, n, H, (int)ch->o_qc[i], (int)ch->o_rc[i], c->qk_clip, c->rel_clip) &&
-             cc_ink2_relattn_pf(ch->q, ch->kc[v], ch->vc[v],
-                                kvs_pf ? kvs_pf : kc_dst, kvs_pf ? kvs_pf : vc_dst,
-                                ch->ctx, ch->r, ch->prm, ch->ts, ch->gt, &a);
+        int ctx_f16 = 0;
+        if (ink2_prefill_qr_clip_on() && ink2_prefill_flash_attn_on()) {
+            const int want_f16o = (ink2_prefill_f16_oproj_on() && n > 64 && cc_ink2_q8_f16x_ok(ch->t_o[i], n))
+                                ? ((ink2_prefill_imma_on() && ch->dense_p16 == 16 && !ink2_gq_exact()) ? 2 : 1)
+                                : 0;
+            int rr = ok ? cc_ink2_relattn_qr_f16o_pf(ch->q, ch->kc[v], ch->vc[v],
+                                                     kvs_pf ? kvs_pf : kc_dst, kvs_pf ? kvs_pf : vc_dst,
+                                                     ch->ctx, ch->r, ch->prm, ch->ts, ch->gt, &a,
+                                                     (int)ch->o_qc[i], (int)ch->o_rc[i], c->qk_clip, c->rel_clip,
+                                                     want_f16o | (kv16_direct ? 4 : 0))
+                        : 0;
+            if (!rr) ok = 0;
+            else if (rr == 3) ctx_f16 = 2;
+            else if (rr == 2) ctx_f16 = 1;
+        } else {
+            ok = ok && cc_ink2_qr_clip_pf(ch->q, ch->r, ch->prm, n, H, (int)ch->o_qc[i], (int)ch->o_rc[i], c->qk_clip, c->rel_clip) &&
+                 cc_ink2_relattn_pf(ch->q, ch->kc[v], ch->vc[v],
+                                    kvs_pf ? kvs_pf : kc_dst, kvs_pf ? kvs_pf : vc_dst,
+                                    ch->ctx, ch->r, ch->prm, ch->ts, ch->gt, &a);
+        }
         if (!ok) return 0;
         /* discard the dead dirty lines (q, gt, r, and under KV16 the FP32 kvs still in L2) before O_proj;
          * cc_ink2_relattn_pf does all four in one launch when n >= 1024 */
@@ -290,10 +315,17 @@ static int ink2cc_attention_norm_ex_(Ink2CuChain *ch, Model *m, int i, int v, in
                 if (!cc_ink2_kv_ring_merge(ch->kc[v], ch->vc[v], kc_dst, vc_dst, n, KV, pb, cap)) return 0;
             }
         }
-        if (!cc_matmul(ch->t_o[i], ch->ctx, 0, ch->a, 0, n)) return 0;
-        if (vm_disc && !defer_ctx_disc)
-            (void)cc_ink2_discard_l2_3(ch->ctx, NULL, NULL,
-                                       (size_t)n * (size_t)(H * hd) * sizeof(float));
+        if (ctx_f16) {
+            if (cc_ink2_q8_gemm_f16x_pf(ch->t_o[i], ch->ctx, 0, ch->a, 0, ctx_f16 == 2 ? -n : n) != 1) return 0;
+            if (vm_disc && !defer_ctx_disc)
+                (void)cc_ink2_discard_l2_3(ch->ctx, kv16_direct ? ch->r : NULL, NULL,
+                                           (size_t)n * (size_t)(H * hd) * sizeof(uint16_t));
+        } else {
+            if (!cc_matmul(ch->t_o[i], ch->ctx, 0, ch->a, 0, n)) return 0;
+            if (vm_disc && !defer_ctx_disc)
+                (void)cc_ink2_discard_l2_3(ch->ctx, kv16_direct ? ch->r : NULL, NULL,
+                                           (size_t)n * (size_t)(H * hd) * sizeof(float));
+        }
         return 1;
     }
     const int conv_qkrv = dec_row && n == 1 && H == 24 && KV == 8 && hd == 128 && dr == 16 &&
@@ -870,7 +902,7 @@ record_layers:
             CcBuf *iq = ch->x, *ik = ch->x, *iv = ch->x;
             int attn_normed = 0, attn_q8_ok = 0, sw_pre_f16 = 0;
             const int sep = !local || msg;
-            const int sw_pre_mode = 1;   /* FP16 rows */
+            const int sw_pre_mode = (n > 96 && ink2_prefill_imma_on() && ch->dense_p16 == 16 && !ink2_gq_exact()) ? 2 : 1;
             const int can_sw_f16 = lazy && !dec_row && fus && n > 8 && D == 2304 && !ink2_gq_exact() &&
                                    ink2_prefill_f16_oproj_on() && ink2_prefill_conv_kv_on() &&
                                    (cc_ink2_l4_caps() & CC_INK2_L4_PF_CONV_KV) && (cc_ink2_l4_caps() & CC_INK2_L4_PF_PROJ) &&

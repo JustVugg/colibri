@@ -106,6 +106,9 @@ typedef struct {
     Ink2VmViews vm_views[32];                  /* owners: one set per window, or just set 0 rebound in turn */
     CcBuf *vw_x, *vw_blk, *vw_nq, *vw_xpre, *vw_pblk, *vw_lmeta;  /* borrowed for the current window */
     CcBuf *vw_mo;                              /* the scatter's own view of the expert arena */
+    /* views for the batched attention and O_proj of several windows, aliased on the VM arena: no extra VRAM */
+    CcBuf *grp_q, *grp_gt, *grp_r, *grp_ctx, *grp_a;
+    CcBuf *grp_qw[4], *grp_gtw[4], *grp_rw[4], *grp_aw[4], *grp_rk[3], *grp_rv[3];
     float *vm_ts_h; size_t vm_ts_cap;
     /* the routed experts in the frame: the table ([L][E] CcExpert, then the scales' pairs at
      * dm_esc_off bytes), per layer whether it runs there and cc_moe's formats; the ids [NS][8][K]
@@ -319,6 +322,20 @@ static void ink2cc_flush_books(Model *m);
 static int ink2cc_sync_expert_layout(Ink2CuChain *ch, Model *m, int want_p16);
 static int ink2cc_sync_dense_q8_layout(Ink2CuChain *ch, Model *m, int want_p16);
 
+static void ink2cc_attn_groups_free(Ink2CuChain *ch) {
+    CcBuf **gs[] = {&ch->grp_q, &ch->grp_gt, &ch->grp_r, &ch->grp_ctx, &ch->grp_a};
+    for (size_t k = 0; k < sizeof gs / sizeof gs[0]; k++) { cc_free(*gs[k]); *gs[k] = NULL; }
+    for (int k = 0; k < 4; k++) {
+        cc_free(ch->grp_qw[k]);  ch->grp_qw[k] = NULL;
+        cc_free(ch->grp_gtw[k]); ch->grp_gtw[k] = NULL;
+        cc_free(ch->grp_rw[k]);  ch->grp_rw[k] = NULL;
+        cc_free(ch->grp_aw[k]);  ch->grp_aw[k] = NULL;
+    }
+    for (int k = 0; k < 3; k++) {
+        cc_free(ch->grp_rk[k]); ch->grp_rk[k] = NULL;
+        cc_free(ch->grp_rv[k]); ch->grp_rv[k] = NULL;
+    }
+}
 
 static void ink2cc_vm_buffers_free(Ink2CuChain *ch) {
     /* The current window borrows its descriptors; with FP16 rows its nq is the chain's scratch. */
@@ -329,6 +346,7 @@ static void ink2cc_vm_buffers_free(Ink2CuChain *ch) {
         *v = (Ink2VmViews){0};
     }
     cc_free(ch->vw_mo); ch->vw_mo = NULL;
+    ink2cc_attn_groups_free(ch);
     free(ch->vm_ts_h); ch->vm_ts_h = NULL; ch->vm_ts_cap = 0;
     CcBuf **vms[] = {&ch->vm_x, &ch->vm_blk, &ch->vm_nq, &ch->vm_xpre, &ch->vm_pblk, &ch->vm_lmeta, &ch->vm_cntd};
     for (size_t k = 0; k < sizeof vms / sizeof vms[0]; k++) { cc_free(*vms[k]); *vms[k] = NULL; }
