@@ -58,6 +58,16 @@ extern "C" int coli_cuda_ink2_pf_prewarm(int device, int warm_rows, int K, int D
         (const void *)bd_mmg_k<8, 1, 16, 4>,
         (const void *)bdx_quant_k,
         (const void *)f32_gemv_k, (const void *)f32_few_k, (const void *)quant_matmul, (const void *)f32t_gemm_k,
+        (const void *)f32_gemv_ink2_k<2304, float>, (const void *)f32_gemv_ink2_k<2304, uint16_t>,
+        (const void *)f32_gemv_ink2_k<4608, float>, (const void *)f32_gemv_ink2_k<0, float>,
+        (const void *)bd_gemv_q8_quant_s1_k, (const void *)moe_bd_quant_s1_k,
+        (const void *)bd_gemv_q8_tile16_s1_k, (const void *)bd_gemv_q8_5mat_tile16_s1_k,
+        (const void *)bd_gemv_q8_s1_k<16, false>, (const void *)bd_gemv_q8_s1_k<16, true>,
+        (const void *)bd_gemv_q8_5mat_s1_k<16, false>, (const void *)bd_gemv_q8_5mat_s1_k<16, true>,
+        (const void *)moe_bd_gu_s1_cp_k<40, false>, (const void *)moe_bd_gu_s1_cp_k<8, false>,
+        (const void *)moe_bd_dn_s1_cp_k<40, 3>, (const void *)moe_bd_dn_s1_cp_k<8, 2>,
+        (const void *)moe_bd_gu_s1_k<40, 16>, (const void *)moe_bd_dn_s1_k<40, 8>,
+        (const void *)moe_bd_gu_s1_k<8, 16>,  (const void *)moe_bd_dn_s1_k<8, 8>,
         (const void *)moe_bd_gu_k<40>, (const void *)moe_bd_dn_k<40>,
         (const void *)moe_bd_gu_k<8>, (const void *)moe_bd_dn_k<8>, (const void *)moe_sum_k,
         (const void *)ink2_pf_gather_k<false, false>, (const void *)ink2_pf_gather_k<true, false>,
@@ -109,6 +119,7 @@ extern "C" int coli_cuda_ink2_pf_prewarm(int device, int warm_rows, int K, int D
         (const void *)ink2_pf_scatter_sum_slice_k<true, 128>,  (const void *)ink2_pf_scatter_sum_slice_k<false, 128>,
     };
     for (size_t k = 0; k < sizeof fns / sizeof fns[0]; k++) (void)cudaFuncGetAttributes(&fa, fns[k]);
+    ink2_moe_cp_carve_init(device, ctx->device_profile == Q36_GPU_L4);
     ink2_f32t_carve_init(device);
     ink2_set_smem_carve((const void *)hcm_dense_q8_5mat_k<64, false>,  HcmTile<64, 128>::SMEM,  &g_ink2_q8_5mat_64,  device);
     ink2_set_smem_carve((const void *)hcm_dense_q8_5mat_k<128, false>, HcmTile<128, 128>::SMEM, &g_ink2_q8_5mat_128, device);
@@ -183,6 +194,10 @@ extern "C" int coli_cuda_ink2_pf_prewarm(int device, int warm_rows, int K, int D
     if (hcg_part_buf(ctx, st, 32u << 20)) {
         const char *ep = std::getenv("COLI_CUDA_INK2_PERSIST_SCR");
         ctx->ink2_persist_scr = !(ep && *ep == '0');
+    }
+    if (ink2_dec_xq_buf(ctx, 32768u, st)) {
+        const char *ed = std::getenv("COLI_CUDA_INK2_DECODE");
+        ctx->ink2_decode_fast = !(ed && *ed == '0');
     }
     (void)bd_xq_scratch(st, 1u << 20);
     (void)E;

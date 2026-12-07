@@ -212,6 +212,11 @@ static int ink2cc_attention_norm_ex_(Ink2CuChain *ch, Model *m, int i, int v, in
         if (q5 != 1) return 0;
         if (vm_disc && sep && n >= 1024 && !ch->kvh)
             (void)cc_ink2_discard_l2(ch->kvs, 0, (size_t)n * (size_t)c->hidden * sizeof(uint16_t));
+    } else if (n == 1 && fus && !oop_kv) {
+        if (nq_q8) q5 = cc_ink2_qkrvag_s1_preq(ch->t_q[i], ch->t_k[i], ch->t_v[i], ch->t_r[i], ch->t_ag[i],
+                                               nq_q8, sep ? 3 : 1, ch->q, kv_in, vs, ch->r, ch->gt);
+        if (q5 < 0) q5 = cc_ink2_qkrvag_s1(ch->t_q[i], ch->t_k[i], ch->t_v[i], ch->t_r[i], ch->t_ag[i],
+                                           nq_in, xk, xv, ch->q, kv_in, vs, ch->r, ch->gt);
     } else if (pf_proj) {
         q5 = cc_ink2_qkrvag_pf(ch->t_q[i], ch->t_k[i], ch->t_v[i], ch->t_r[i], ch->t_ag[i],
                                nq_in, xk, xv, ch->q, kv_in, vs, ch->r, ch->gt, n);
@@ -648,6 +653,17 @@ static void ink2cc_single_dmoe_done(Ink2CuChain *ch, Model *m, int i, int v, int
     ch->dm_layers++;
 }
 
+/* The previous S=1 copy is complete. The next frame's readback must wait until these IDs
+ * have been counted. Lazy KV already recorded its dirty range when that frame returned. */
+static void ink2cc_flush_books(Model *m) {
+    Ink2CuChain *ch = ink2cc_of(m);
+    if (!ch || !ch->dm_pending) return;
+    const int *dq = ch->dq + (size_t)2 * ch->NS;
+    const int ndq = ch->dm_pending;
+    ch->dm_pending = 0;
+    for (int k = 0; k < ndq; k++)
+        ink2cc_single_dmoe_done(ch, m, dq[2 * k], dq[2 * k + 1], 1, 0, 1);
+}
 
 /* Pre-warm the CUDA chain before READY: the one-time setup, the mirror, the scratch, dm_ensure, the kernels'
  * attributes and modules and the first memsets move to startup. A scratch OOM is not fatal, so that smaller cards
@@ -710,6 +726,9 @@ static int ink2cc_forward_single(Model *m, float *xh, const int *ids, int S, int
     if (want_x && !xfin) return 0;
     int *dq = ch->dq, ndq = 0;   /* this frame's in-frame steps (i, v) */
     const int lazy = (m->mtp == NULL) && ink2cc_lazy_sync_wanted();
+    const int defer = ch->dm_defer && m->ink2_serve_decode && S == 1 && lazy && !want_x;
+    if (ch->dm_pending && (!defer || ch->dm_epoch != cut_epoch()))
+        ink2cc_flush_books(m);
     int c0 = 0;
     if (lazy && S > rows) {
         int vm_rc = ink2cc_forward_vm(ch, m, xh, ids, use_gpu_emb, S, rows, pos_base, want_x, xfin, logit, &c0);
@@ -1096,6 +1115,7 @@ static int ink2cc_forward_single(Model *m, float *xh, const int *ids, int S, int
                 continue;
             }
             /* A mixed frame reads and updates the tier before the final submit. */
+            if (ch->dm_pending) ink2cc_flush_books(m);
             const int pfl = pf_moe && ch->dm_on[i] && ch->dm_fmt[i] >= 100 && ch->dm_fmtd[i] >= 100;
             if (pfl) {
                 const int moe_rows = ch->moe_rows && !ink2_gq_exact() && (cc_ink2_l4_caps() & CC_INK2_L4_MOE_ROWS) != 0;
@@ -1201,12 +1221,18 @@ static int ink2cc_forward_single(Model *m, float *xh, const int *ids, int S, int
         }
         /* This frame's kernels are already queued. Count the previous frame before its
          * mapped host IDs can be overwritten, while the GPU executes this one. */
+        if (ch->dm_pending) ink2cc_flush_books(m);
         if (ok && ndq) ok = cc_copy(ch->dm_ids, 0, ch->dm_ids_dev, 0, (size_t)ch->NS * (size_t)n * (size_t)K);
         double t0 = now_s();
         ok = ok && cc_submit(1);
         m->t_attn += now_s() - t0;
         if (!ok) goto lost;
+        if (defer && ndq == steps) {
+            memcpy(dq + (size_t)2 * ch->NS, dq, (size_t)2 * ndq * sizeof(*dq));
+            ch->dm_pending = ndq;
+        } else {
             for (int k = 0; k < ndq; k++) ink2cc_single_dmoe_done(ch, m, dq[2 * k], dq[2 * k + 1], n, pb, lazy);
+        }
         ndq = 0;
         if (lazy) {
             ch->cs_where = INK2CC_DEV; ch->host_zero = 0;

@@ -139,6 +139,33 @@ __device__ __forceinline__ void bdx_quant(const float *__restrict__ x, int nrow,
 __host__ __device__ inline size_t bd_xq_q8_bytes(int I, int nr) {
     return (size_t)nr * ((size_t)bd_xq_row(I) * 16 + (size_t)(I / 32) * 4);
 }
+/* Warp-level Q8_0 block quantizer: 32 lanes of a warp hold contiguous values [32*b .. 32*b+31] of row r.
+ * 0 SMEM, 0 block barriers, bit-identical to bdx_quant_q8_block (exact IEEE __fdiv_rn, [-127, 127] clamp). */
+__device__ __forceinline__ void bdx_quant_q8_warp(float v, int r, int b, int nb, int qr,
+                                                  uint4 *__restrict__ q, float *__restrict__ dx) {
+    const int ln = (int)threadIdx.x & 31;
+    float a = fmaxf(0.f, fabsf(v));
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, off));
+    const float d = __fdiv_rn(a, 127.f);
+    const float id = a > 0.f ? __fdiv_rn(127.f, a) : 0.f;
+    int qv = __float2int_rn(__fmul_rn(v, id));
+    qv = qv > 127 ? 127 : qv < -127 ? -127 : qv;
+    const bd_u32 b0 = (bd_u32)qv & 255u;
+    const bd_u32 b1 = __shfl_down_sync(0xffffffffu, b0, 1);
+    const bd_u32 b2 = __shfl_down_sync(0xffffffffu, b0, 2);
+    const bd_u32 b3 = __shfl_down_sync(0xffffffffu, b0, 3);
+    const bd_u32 w  = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    const bd_u32 w1 = __shfl_down_sync(0xffffffffu, w, 4);
+    const bd_u32 w2 = __shfl_down_sync(0xffffffffu, w, 8);
+    const bd_u32 w3 = __shfl_down_sync(0xffffffffu, w, 12);
+    if (ln == 0) {
+        q[(size_t)r * qr + bd_x4(2 * b)] = make_uint4(w, w1, w2, w3);
+        dx[(size_t)r * nb + b] = d;
+    } else if (ln == 16) {
+        q[(size_t)r * qr + bd_x4(2 * b + 1)] = make_uint4(w, w1, w2, w3);
+    }
+}
 __device__ __forceinline__ void bdx_quant_q8_block(const float *__restrict__ xr, int I, int r, int b, uint4 *q, float *dx) {
     const int nb = I / 32, qr = bd_xq_row(I);
     const float4 *src = reinterpret_cast<const float4 *>(xr + 32 * b);
@@ -172,6 +199,27 @@ __device__ __forceinline__ void bdx_quant_q8(const float *__restrict__ x, int nr
     for (int k = (int)threadIdx.x; k < nrow * nb; k += (int)blockDim.x) {
         const int r = k / nb, b = k - r * nb;
         bdx_quant_q8_block(x + (size_t)r * I, I, r, b, q, dx);
+    }
+}
+/* Pre-quantizers for Inkling-2 S=1 decode (separate names so blocchi.json attributes dense -> proiezioni, MoE -> esperti). */
+__global__ static void __launch_bounds__(256) bd_gemv_q8_quant_s1_k(
+        const float *__restrict__ x0, const float *__restrict__ x1, const float *__restrict__ x2,
+        int nmat, int I, uint4 *__restrict__ q, float *__restrict__ dx) {
+    COLI_PDL_WAIT();
+    const int nb = I >> 5, k = (int)(blockIdx.x * 256u + threadIdx.x);
+    if (k < nmat * nb) {
+        const int r = k / nb, b = k - r * nb;
+        const float *xr = r == 0 ? x0 : (r == 1 ? x1 : x2);
+        bdx_quant_q8_block(xr, I, r, b, q, dx);
+    }
+}
+__global__ static void __launch_bounds__(256) moe_bd_quant_s1_k(
+        const float *__restrict__ x, int S, int I, int xr_stride, uint4 *__restrict__ q, float *__restrict__ dx) {
+    COLI_PDL_WAIT();
+    const int nb = I >> 5, k = (int)(blockIdx.x * 256u + threadIdx.x);
+    if (k < S * nb) {
+        const int r = k / nb, b = k - r * nb;
+        bdx_quant_q8_block(x + (size_t)r * xr_stride, I, r, b, q, dx);
     }
 }
 #endif

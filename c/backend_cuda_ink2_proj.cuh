@@ -21,6 +21,156 @@ static uint4 *ink2_dec_xq_buf(DeviceContext *ctx, size_t need, cudaStream_t st) 
     ctx->ink2_dec_xq = p; ctx->ink2_dec_xq_cap = cap;
     return (uint4 *)p;
 }
+
+template <int I_CONST, class W = float>
+__global__ static void __launch_bounds__(256)
+f32_gemv_ink2_k(float *__restrict__ y, const float *__restrict__ x, const W *__restrict__ w, int I, int O) {
+    COLI_PDL_WAIT();
+    __shared__ float partial[256];
+    const int o = (int)blockIdx.x, s = (int)blockIdx.y, t = (int)threadIdx.x;
+    const W *wr = w + (size_t)o * I;
+    const float *xr = x + (size_t)s * I;
+    float sum = 0.f;
+    if constexpr (I_CONST == 2304) {
+        float a[9], b[9];
+        #pragma unroll
+        for (int k = 0; k < 9; k++) { a[k] = xr[t + k * 256]; b[k] = ink2_f32_weight(wr[t + k * 256]); }
+        #pragma unroll
+        for (int k = 0; k < 9; k++) sum = fmaf(a[k], b[k], sum);
+    } else if constexpr (I_CONST == 4608) {
+        float a0[9], b0[9], a1[9], b1[9];
+        #pragma unroll
+        for (int k = 0; k < 9; k++) { a0[k] = xr[t + k * 256]; b0[k] = ink2_f32_weight(wr[t + k * 256]); }
+        #pragma unroll
+        for (int k = 0; k < 9; k++) { a1[k] = xr[t + (k + 9) * 256]; b1[k] = ink2_f32_weight(wr[t + (k + 9) * 256]); }
+        #pragma unroll
+        for (int k = 0; k < 9; k++) sum = fmaf(a0[k], b0[k], sum);
+        #pragma unroll
+        for (int k = 0; k < 9; k++) sum = fmaf(a1[k], b1[k], sum);
+    } else {
+        int i = t;
+        for (; i + 7 * 256 < I; i += 8 * 256) {
+            float a[8], b[8];
+            #pragma unroll
+            for (int k = 0; k < 8; k++) { a[k] = xr[i + k * 256]; b[k] = ink2_f32_weight(wr[i + k * 256]); }
+            #pragma unroll
+            for (int k = 0; k < 8; k++) sum = fmaf(a[k], b[k], sum);
+        }
+        for (; i < I; i += 256) sum = fmaf(xr[i], ink2_f32_weight(wr[i]), sum);
+    }
+    if (t >= 32) partial[t] = sum;
+    __syncthreads();
+    if (t < 32) {
+        const float s0 = (sum + partial[t + 128]) + (partial[t + 64] + partial[t + 192]);
+        const float s1 = (partial[t + 32] + partial[t + 160]) + (partial[t + 96] + partial[t + 224]);
+        sum = s0 + s1;
+        #pragma unroll
+        for (int n = 16; n; n >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, n);
+        if (!t) y[(size_t)s * O + o] = sum;
+    }
+}
+static int ink2_f32_gemv_launch(float *y, const float *x, const ColiCudaTensor *t, int S, bool l4, cudaStream_t st) {
+    const int I = t->I, O = t->O;
+    const float *w = (const float *)t->weights;
+    dim3 g((unsigned)O, (unsigned)S);
+    if (I == 2304 && S == 1 && l4 && t->w_bf16)
+        coli_launch((f32_gemv_ink2_k<2304, uint16_t>), g, 256, 0, st, y, x, t->w_bf16, I, O);
+    else if (I == 2304) coli_launch((f32_gemv_ink2_k<2304, float>), g, 256, 0, st, y, x, w, I, O);
+    else if (I == 4608) coli_launch((f32_gemv_ink2_k<4608, float>), g, 256, 0, st, y, x, w, I, O);
+    else                coli_launch((f32_gemv_ink2_k<0, float>),    g, 256, 0, st, y, x, w, I, O);
+    return cuda_ok(cudaGetLastError(), "ink2 f32 gemv launch");
+}
+
+/* the one-row Q8_0 GEMV (O_proj, lm_head), nine words a thread and the blocks aligned to the waves, and the one-row
+ * GEMV of the five matrices Q, K, V, R and AG together: 128 threads (four warps a block, ten blocks an SM), no shared
+ * memory, no barriers; bit-identical to bd_gemv_i8_k<8, 1> */
+template <int LPR, bool P16 = false>
+__global__ static void __launch_bounds__(128, (P16 ? 6 : 10))
+bd_gemv_q8_s1_k(float *__restrict__ y, const bd_u32 *__restrict__ W, const uint4 *__restrict__ gq,
+                const float *__restrict__ gdx, int I, int O, int rowWords) {
+    COLI_PDL_WAIT();
+    constexpr int RPS = 32 / LPR;
+    const int tid = (int)threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int sub = lane / LPR, ln = lane & (LPR - 1);
+    const int nb = I >> 5, qr = bd_xq_row(I);
+    const BdX X = {gq, gdx, nullptr, qr, nb};
+    const int o = ((int)blockIdx.x * 4 + warp) * RPS + sub;
+    const bool live = o < O;
+    float acc = 0.f;
+    if (live) {
+        if constexpr (P16) {
+            const int nk128 = I >> 7;
+            for (int q = ln; q < nb; q += LPR)
+                bdi_q8_step_mt16((const Ink2Q8MicroTile16x128 *)W, nk128, o, (bd_u32)q, X, &acc);
+        } else {
+            const bd_u32 *Wr = W + (size_t)o * rowWords;
+            for (int q = ln; q < nb; q += LPR) bdi_q8_step_9w<1>(Wr, (bd_u32)q, X, 1, &acc);
+        }
+    }
+    #pragma unroll
+    for (int off = LPR / 2; off > 0; off >>= 1) acc += bd_shfl_xor(acc, off);
+    if (ln == 0 && live) y[o] = acc;
+}
+/* A half warp reads adjacent rows of the physical 16x128 tile. Transpose the
+ * partial sums before applying the same 16-lane reduction as the row GEMV. */
+template<int I>
+__device__ __forceinline__ void ink2_q8_tile16_s1(float *y, const bd_u32 *W, int first_row,
+                                                 const uint4 *gq, const float *gdx) {
+    __shared__ float partial[16][17];
+    const int tid = threadIdx.x, row = tid & 15, lane = tid >> 4;
+    constexpr int nb = I / 32;
+    const BdX x = {gq, gdx, nullptr, bd_xq_row(I), nb};
+    float sum = 0.f;
+    #pragma unroll
+    for (int q = lane; q < nb; q += 16)
+        bdi_q8_step_mt16((const Ink2Q8MicroTile16x128 *)W, I / 128, first_row + row, q, x, &sum);
+    partial[row][lane] = sum;
+    __syncthreads();
+    sum = partial[lane][row];
+    #pragma unroll
+    for (int offset = 8; offset; offset >>= 1) sum += bd_shfl_xor(sum, offset);
+    if (row == 0) y[first_row + lane] = sum;
+}
+__global__ static void __launch_bounds__(256)
+bd_gemv_q8_tile16_s1_k(float *y, const bd_u32 *W, const uint4 *gq, const float *gdx) {
+    COLI_PDL_WAIT();
+    ink2_q8_tile16_s1<3072>(y, W, (int)blockIdx.x * 16, gq, gdx);
+}
+static int ink2_q8_s1_preq_go(const DeviceContext *ctx, float *y, const bd_u32 *W, const uint4 *gq, const float *gdx,
+                              int I, int O, int rowWords, bool p16, cudaStream_t st) {
+    if (I < 32 || (I & 31) || O < 1 || !gq || !gdx) return 0;
+    if (p16 && ((I & 127) || (O & 15))) return 0;
+    const int lpr = bd_lpr(I);
+    if (lpr != 8 && lpr != 16 && lpr != 32) return 0;
+    const int rows_b = 4 * (32 / lpr);
+    const int bx = 1 + (O - 1) / rows_b;
+    if (p16 && I == 3072 && ctx->device_profile == Q36_GPU_L4) {
+        coli_launch(bd_gemv_q8_tile16_s1_k, (unsigned)(O / 16), 256, 0, st, y, W, gq, gdx);
+        return 1;
+    }
+    #define INK2_Q8_S1(L_) do { \
+        if (p16) coli_launch(bd_gemv_q8_s1_k<L_, true>,  (unsigned)bx, 128, 0, st, y, W, gq, gdx, I, O, rowWords); \
+        else     coli_launch(bd_gemv_q8_s1_k<L_, false>, (unsigned)bx, 128, 0, st, y, W, gq, gdx, I, O, rowWords); \
+    } while (0)
+    if (lpr == 16) INK2_Q8_S1(16);
+    else if (lpr == 8) INK2_Q8_S1(8);
+    else INK2_Q8_S1(32);
+    #undef INK2_Q8_S1
+    return 1;
+}
+static int ink2_q8_s1_launch(DeviceContext *ctx, float *y, const float *x, const bd_u32 *W,
+                             int I, int O, int rowWords, bool p16, cudaStream_t st) {
+    if (I < 32 || (I & 31) || O < 1) return 0;
+    if (p16 && ((I & 127) || (O & 15))) return 0;
+    const int lpr = bd_lpr(I);
+    if (lpr != 8 && lpr != 16 && lpr != 32) return 0;
+    uint4 *gq = ink2_dec_xq_buf(ctx, bd_xq_q8_bytes(I, 1), st);
+    if (!gq) return 0;
+    const int nb = I >> 5, qr = bd_xq_row(I);
+    float *gdx = reinterpret_cast<float *>(gq + (size_t)qr);
+    coli_launch(bd_gemv_q8_quant_s1_k, (unsigned)((nb + 255) / 256), 256, 0, st, x, x, x, 1, I, gq, gdx);
+    return ink2_q8_s1_preq_go(ctx, y, W, gq, gdx, I, O, rowWords, p16, st);
+}
 template <int LPR>
 __global__ static void __launch_bounds__(128, 6)
 bd_gemv_q8_mt16_sn_k(float *__restrict__ y, const Ink2Q8MicroTile16x128 *__restrict__ W,
@@ -71,6 +221,168 @@ static int ink2_q8_mt16_sn_launch(DeviceContext *ctx, float *y, const float *x, 
     else if (lpr == 8) coli_launch(bd_gemv_q8_mt16_sn_k<8>, (unsigned)bx, 128, 0, st, y, Wm, gq, gdx, I, O, S);
     else coli_launch(bd_gemv_q8_mt16_sn_k<32>, (unsigned)bx, 128, 0, st, y, Wm, gq, gdx, I, O, S);
     return 1;
+}
+extern "C" int coli_cuda_ink2_q8_s1_preq_async(ColiCudaTensor *t, const void *xq8, float *y, void *stream) {
+    if (fault_injected()) return 0;
+    if (!t || !xq8 || !y || t->fmt != 108 || t->I < 32 || (t->I & 31) || t->O < 1) return -1;
+    static int exact = -1;
+    if (exact < 0) {
+        const char *e = std::getenv("COLI_CUDA_BD_FLOAT"), *q = std::getenv("GQ_EXACT");
+        exact = (e && *e == '1') || (q && *q == '1');
+    }
+    if (exact) return -1;
+    DeviceContext *ctx = find_ctx(t->device);
+    if (!ctx || !ctx->ink2_decode_fast || !select_ctx(ctx)) return -1;
+    const uint4 *gq = (const uint4 *)xq8;
+    const float *gdx = reinterpret_cast<const float *>(gq + (size_t)bd_xq_row(t->I));
+    if (!ink2_q8_s1_preq_go(ctx, y, (const bd_u32 *)t->weights, gq, gdx, t->I, t->O, t->row_words, t->planar == 16, (cudaStream_t)stream)) return -1;
+    return cuda_ok(cudaGetLastError(), "ink2 q8 s1 preq launch") ? 1 : 0;
+}
+
+struct Ink2Q8Mat5 {
+    const bd_u32 *W[5];
+    float *y[5];
+    int off[6];
+    int x_idx[5];
+    int rw, I;
+};
+__global__ static void __launch_bounds__(256)
+bd_gemv_q8_5mat_tile16_s1_k(Ink2Q8Mat5 m, const uint4 *gq, const float *gdx) {
+    COLI_PDL_WAIT();
+    const int first = (int)blockIdx.x * 16;
+    const int j = (first >= m.off[1]) + (first >= m.off[2]) + (first >= m.off[3]) + (first >= m.off[4]);
+    const int x = m.x_idx[j];
+    ink2_q8_tile16_s1<2304>(m.y[j], m.W[j], first - m.off[j],
+                           gq + x * bd_xq_row(2304), gdx + x * (2304 / 32));
+}
+template <int LPR, bool P16 = false>
+__global__ static void __launch_bounds__(128, (P16 ? 8 : 10))
+bd_gemv_q8_5mat_s1_k(Ink2Q8Mat5 m, const uint4 *__restrict__ gq, const float *__restrict__ gdx) {
+    COLI_PDL_WAIT();
+    constexpr int RPS = 32 / LPR;
+    const int tid = (int)threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int sub = lane / LPR, ln = lane & (LPR - 1);
+    const int nb = m.I >> 5, qr = bd_xq_row(m.I), Otot = m.off[5];
+    const int stride = (int)gridDim.x * 4 * RPS;
+    for (int u0 = ((int)blockIdx.x * 4 + warp) * RPS; u0 < Otot; u0 += stride) {
+        const int u = u0 + sub;
+        const bool live = u < Otot;
+        int mi = 0;
+        if (u >= m.off[1]) mi = 1;
+        if (u >= m.off[2]) mi = 2;
+        if (u >= m.off[3]) mi = 3;
+        if (u >= m.off[4]) mi = 4;
+        const int o = u - m.off[mi];
+        float acc = 0.f;
+        if (live) {
+            const int xi = m.x_idx[mi];
+            const BdX X = {gq + (size_t)xi * qr, gdx + (size_t)xi * nb, nullptr, qr, nb};
+            if constexpr (P16) {
+                const int nk128 = m.I >> 7;
+                for (int q = ln; q < nb; q += LPR)
+                    bdi_q8_step_mt16((const Ink2Q8MicroTile16x128 *)m.W[mi], nk128, o, (bd_u32)q, X, &acc);
+            } else {
+                const bd_u32 *Wr = m.W[mi] + (size_t)o * m.rw;
+                for (int q = ln; q < nb; q += LPR) bdi_q8_step_9w<1>(Wr, (bd_u32)q, X, 1, &acc);
+            }
+        }
+        #pragma unroll
+        for (int off = LPR / 2; off > 0; off >>= 1) acc += bd_shfl_xor(acc, off);
+        if (ln == 0 && live) m.y[mi][o] = acc;
+    }
+}
+static int ink2_qkrvag_s1_go(const DeviceContext *ctx, ColiCudaTensor *tq, ColiCudaTensor *tk, ColiCudaTensor *tv,
+                             ColiCudaTensor *tr, ColiCudaTensor *tag,
+                             const uint4 *gq, const float *gdx, int nmat,
+                             float *yq, float *yk, float *yv, float *yr, float *ygt, cudaStream_t st) {
+    ColiCudaTensor *ts[5] = {tq, tk, tv, tr, tag};
+    const int I = tq->I, rw = tq->row_words, p16 = (tq->planar == 16);
+    if (p16 && (I & 127)) return -1;
+    for (int j = 0; j < 5; j++) {
+        if (ts[j]->planar != tq->planar || (p16 && (ts[j]->O & 15))) return -1;
+    }
+    const int lpr = bd_lpr(I);
+    if (lpr != 8 && lpr != 16 && lpr != 32) return -1;
+    const int sep = (nmat == 3) ? 1 : 0;
+    Ink2Q8Mat5 m{};
+    float *ys[5] = {yq, yk, yv, yr, ygt};
+    int cur = 0;
+    for (int j = 0; j < 5; j++) {
+        m.W[j] = (const bd_u32 *)ts[j]->weights;
+        m.y[j] = ys[j];
+        m.off[j] = cur;
+        cur += ts[j]->O;
+        m.x_idx[j] = (sep && j == 1) ? 1 : (sep && j == 2) ? 2 : 0;
+    }
+    m.off[5] = cur; m.rw = rw; m.I = I;
+    if (p16 && I == 2304 && ctx->device_profile == Q36_GPU_L4) {
+        coli_launch(bd_gemv_q8_5mat_tile16_s1_k, (unsigned)(cur / 16), 256, 0, st, m, gq, gdx);
+        return cuda_ok(cudaGetLastError(), "ink2 q8 planar 5mat launch");
+    }
+    const int rows_b = 4 * (32 / lpr);
+    int bx = (cur + rows_b - 1) / rows_b;
+    if (bx > 65535) bx = 65535;
+    #define INK2_5M(L_) do { \
+        if (p16) coli_launch(bd_gemv_q8_5mat_s1_k<L_, true>,  (unsigned)bx, 128, 0, st, m, gq, gdx); \
+        else     coli_launch(bd_gemv_q8_5mat_s1_k<L_, false>, (unsigned)bx, 128, 0, st, m, gq, gdx); \
+    } while (0)
+    if (lpr == 16) INK2_5M(16);
+    else if (lpr == 8) INK2_5M(8);
+    else INK2_5M(32);
+    #undef INK2_5M
+    return cuda_ok(cudaGetLastError(), "ink2 q8 5mat s1 launch") ? 1 : 0;
+}
+extern "C" int coli_cuda_ink2_qkrvag_s1_async(ColiCudaTensor *tq, ColiCudaTensor *tk, ColiCudaTensor *tv,
+                                              ColiCudaTensor *tr, ColiCudaTensor *tag,
+                                              const float *xq, const float *xk, const float *xv,
+                                              float *yq, float *yk, float *yv, float *yr, float *ygt, void *stream) {
+    if (fault_injected()) return 0;
+    if (!tq || !tk || !tv || !tr || !tag || !xq || !xk || !xv || !yq || !yk || !yv || !yr || !ygt) return -1;
+    static int exact = -1;
+    if (exact < 0) {
+        const char *e = std::getenv("COLI_CUDA_BD_FLOAT"), *q = std::getenv("GQ_EXACT");
+        exact = (e && *e == '1') || (q && *q == '1');
+    }
+    if (exact) return -1;
+    DeviceContext *ctx = find_ctx(tq->device);
+    if (!ctx || !ctx->ink2_decode_fast || !select_ctx(ctx)) return -1;
+    ColiCudaTensor *ts[5] = {tq, tk, tv, tr, tag};
+    const int I = tq->I, rw = tq->row_words;
+    if (I < 32 || (I & 31) || (((uintptr_t)xq | (uintptr_t)xk | (uintptr_t)xv) & 15)) return -1;
+    for (int j = 0; j < 5; j++)
+        if (ts[j]->device != tq->device || ts[j]->fmt != 108 || ts[j]->I != I || ts[j]->row_words != rw || ts[j]->O < 1) return -1;
+    cudaStream_t st = (cudaStream_t)stream;
+    const int sep = (xk != xq || xv != xq) ? 1 : 0;
+    const int nmat = sep ? 3 : 1;
+    uint4 *gq = ink2_dec_xq_buf(ctx, bd_xq_q8_bytes(I, nmat), st);
+    if (!gq) return -1;
+    const int nb = I >> 5, qr = bd_xq_row(I);
+    float *gdx = reinterpret_cast<float *>(gq + (size_t)nmat * qr);
+    coli_launch(bd_gemv_q8_quant_s1_k, (unsigned)((nmat * nb + 255) / 256), 256, 0, st, xq, xk, xv, nmat, I, gq, gdx);
+    return ink2_qkrvag_s1_go(ctx, tq, tk, tv, tr, tag, gq, gdx, nmat, yq, yk, yv, yr, ygt, st);
+}
+extern "C" int coli_cuda_ink2_qkrvag_s1_preq_async(ColiCudaTensor *tq, ColiCudaTensor *tk, ColiCudaTensor *tv,
+                                                   ColiCudaTensor *tr, ColiCudaTensor *tag,
+                                                   const void *xq8, int nmat,
+                                                   float *yq, float *yk, float *yv, float *yr, float *ygt, void *stream) {
+    if (fault_injected()) return 0;
+    if (!tq || !tk || !tv || !tr || !tag || !xq8 || (nmat != 1 && nmat != 3) || !yq || !yk || !yv || !yr || !ygt) return -1;
+    static int exact = -1;
+    if (exact < 0) {
+        const char *e = std::getenv("COLI_CUDA_BD_FLOAT"), *q = std::getenv("GQ_EXACT");
+        exact = (e && *e == '1') || (q && *q == '1');
+    }
+    if (exact) return -1;
+    DeviceContext *ctx = find_ctx(tq->device);
+    if (!ctx || !ctx->ink2_decode_fast || !select_ctx(ctx)) return -1;
+    ColiCudaTensor *ts[5] = {tq, tk, tv, tr, tag};
+    const int I = tq->I, rw = tq->row_words;
+    if (I < 32 || (I & 31)) return -1;
+    for (int j = 0; j < 5; j++)
+        if (ts[j]->device != tq->device || ts[j]->fmt != 108 || ts[j]->I != I || ts[j]->row_words != rw || ts[j]->O < 1) return -1;
+    const uint4 *gq = (const uint4 *)xq8;
+    const float *gdx = reinterpret_cast<const float *>(gq + (size_t)nmat * bd_xq_row(I));
+    return ink2_qkrvag_s1_go(ctx, tq, tk, tv, tr, tag, gq, gdx, nmat, yq, yk, yv, yr, ygt, (cudaStream_t)stream);
 }
 
 /* ---- the prompt's Q8_0 projections (HMMA, IMMA) -------------------------------------------------- */

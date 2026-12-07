@@ -88,6 +88,7 @@ typedef struct {
     CcRegion *rg; size_t rg_cap;              /* persistent host scratch for cc_copy_regions */
     uint16_t *sync_stage; size_t sync_stage_n; /* ink2cc_sync_host's halves on their way to the host's floats */
     int *dq;                                  /* [2*NS] decode steps, another [2*NS] for deferred books on L4 */
+    int dm_defer, dm_pending;                 /* prior successful S=1 frame in dm_ids, with queue at dq + 2*NS */
     CcBuf *x, *res, *blk, *hq, *hk, *hv, *nq, *nk, *nv, *q, *kvs, *r, *gt, *ctx, *a, *mo, *dyn, *ts, *lg, *fin;
     int kvs_defer, kvs_pend, kvs_pend_v;        /* the attention's K/V scatter, launched with the next sconv */
     CcInk2KvScatter kvs_pend_ks;
@@ -292,12 +293,16 @@ static Ink2CuChain *ink2cc_new(Model *m) {
         !INK2CC_ARS(pk_vc, void *) || !INK2CC_ARS(pk_lo, int) || !INK2CC_ARS(pk_hi, int)) return NULL;
 #undef INK2CC_ARR
 #undef INK2CC_ARS
+    /* An L4 decode step may defer its expert accounting until the next consumer. */
+    const char *defer = getenv("COLI_CUDA_INK2_DEFER_BOOKS");
+    ch->dm_defer = ch->single && cc_probe_qwen36_profile() == Q36_GPU_L4 && !(defer && !strcmp(defer, "0"));
     if (!(ch->o_csd = calloc((size_t)4 * NS, sizeof(size_t))) || !(ch->ring_sel = calloc((size_t)4 * NS, 1)) ||
         !(ch->t_lg = calloc((size_t)L * 12, sizeof(void *))) ||
-        !(ch->dq = calloc((size_t)2 * NS, sizeof(int)))) return NULL;
+        !(ch->dq = calloc((size_t)(ch->dm_defer ? 4 : 2) * NS, sizeof(int)))) return NULL;
     return ch;
 }
 
+static void ink2cc_flush_books(Model *m);
 static int ink2cc_sync_expert_layout(Ink2CuChain *ch, Model *m, int want_p16);
 static int ink2cc_sync_dense_q8_layout(Ink2CuChain *ch, Model *m, int want_p16);
 
@@ -335,6 +340,7 @@ static void ink2cc_free_graphs(Ink2CuChain *ch) {
     }
 }
 static void ink2cc_free_own(Model *m, Ink2CuChain *ch) {
+    ink2cc_flush_books(m);
     if (cc_ready()) cc_finish();
     ink2cc_free_graphs(ch);
     free(ch->gr); ch->gr = NULL;
@@ -705,6 +711,7 @@ static void ink2cc_sync_cs(Model *m) {
     ch->cs_where = INK2CC_BOTH; ch->host_zero = 0;
 }
 static void ink2cc_host_wrote(Model *m, int zero) {
+    ink2cc_flush_books(m);
     Ink2CuChain *ch = ink2cc_of(m);
     if (!ch || !ch->ok) return;
     ch->cs_where = INK2CC_HOST; ch->host_zero = zero;
@@ -765,6 +772,7 @@ static int ink2cc_sync_kv16(Ink2CuChain *ch, CcBuf *src, float *dst, int cap, in
 /* Download device-authoritative convolution states and dirty KV ranges back to host m->cs/K/V
  * on demand (before kv_alloc grow, park, prefix-store save, pin save, or CPU fallback). */
 static void ink2cc_sync_host(Model *m) {
+    ink2cc_flush_books(m);
     Ink2CuChain *ch = ink2cc_of(m);
     if (!ch || !ch->ok || ch->failed) return;
     if (!ch->single) { ink2cc_sync_cs(m); return; }
@@ -879,6 +887,7 @@ static int ink2cc_push_state(Ink2CuChain *ch, Model *m) {
 /* The device was lost with the newest state on it: rebuild the K/V cache and the convolution
  * states on the CPU from the `upto` positions the prefix record names, and leave the chain off. */
 static void ink2cc_recover(Model *m, int upto) {
+    ink2cc_flush_books(m);
     Ink2CuChain *ch = ink2cc_of(m);
     Cfg *c = &m->c; int D = c->hidden;
     g_cu_chain = 0;

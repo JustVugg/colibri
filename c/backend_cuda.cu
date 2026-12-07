@@ -184,6 +184,7 @@ typedef struct {
     cudaEvent_t ink2_pf_ev, ink2_pf_ev2;
     int ink2_pf_ev_set, ink2_pf_ev2_set, ink2_pf_meta_slot;
     int ink2_persist_scr;                                      /* opt-in persistent hcg_part_buf for Inkling-2 dense hcm_gemm/f32t_gemm (0 for Qwen3.6) */
+    int ink2_decode_fast;                                      /* opt-in Inkling-2 one-row decode fast paths (0 for Qwen3.6) */
     void *ink2_dec_xq; size_t ink2_dec_xq_cap;                 /* dedicated 32 KiB quant scratch for Inkling-2 S=1 decode (isolated from g_bd_xq) */
     unsigned *ink2_sem; size_t ink2_sem_cap, ink2_sem_cur;     /* the self-resetting semaphores of the split-K in L2 */
     void *ink2_pf_l2_arena; size_t ink2_pf_l2_cap;             /* one arena [dG | dY_slice | xh] kept in L2 */
@@ -2106,6 +2107,7 @@ extern "C" void coli_cuda_shutdown(void) {
         ctx->ink2_persist_scr = 0;
         if (ctx->ink2_dec_xq) cudaFree(ctx->ink2_dec_xq);
         ctx->ink2_dec_xq = nullptr; ctx->ink2_dec_xq_cap = 0;
+        ctx->ink2_decode_fast = 0;
         if (ctx->ink2_sem) cudaFree(ctx->ink2_sem);
         ctx->ink2_sem = nullptr; ctx->ink2_sem_cap = ctx->ink2_sem_cur = 0;
 #if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
@@ -2389,7 +2391,10 @@ static inline int bd_mmq_takes(const DeviceContext *ctx, const ColiCudaTensor *t
 /* cuda_chain.cu's: x unchanged since this thread's last matmul on the stream (bd_xq_quant keeps its quantization) */
 extern "C" void coli_cuda_bd_x_same(int on) { g_bd_x_same = on; }
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+static int ink2_q8_s1_launch(DeviceContext *ctx, float *y, const float *x, const bd_u32 *W, int I, int O, int rowWords, bool p16, cudaStream_t st);
 static int ink2_q8_mt16_sn_launch(DeviceContext *ctx, float *y, const float *x, const void *W, int I, int O, int S, cudaStream_t st);
+static int ink2_f32_gemv_launch(float *y, const float *x, const ColiCudaTensor *t, int S, bool l4, cudaStream_t st);
+static int ink2_moe_bd_s1_launch(DeviceContext *ctx, const CcExpert *tab, const float *x, const uint4 *xq8_in, const int *ids, float *hid, const CcMoe *p, int tg, int td, cudaStream_t st);
 #endif
 static int bd_tensor_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st);
 static int bd_tensor_gemv(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st) {
@@ -2403,6 +2408,9 @@ static int bd_tensor_gemv(DeviceContext *ctx, ColiCudaTensor *t, float *y, const
         exact = (e && *e == '1') || (q && *q == '1');
     }
 #if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+    if (!exact && S == 1 && ctx->ink2_decode_fast && t->fmt == 108 &&
+        ink2_q8_s1_launch(ctx, y, x, (const bd_u32 *)t->weights, t->I, t->O, t->row_words, t->planar == 16, st))
+        return cuda_ok(cudaGetLastError(), "ink2 q8 s1 gemv launch");
     if (!exact && t->planar == 16 && t->fmt == 108 && S >= 1 && S <= BD_GEMV_MAX_S &&
         ink2_q8_mt16_sn_launch(ctx, y, x, t->weights, t->I, t->O, S, st))
         return cuda_ok(cudaGetLastError(), "ink2 q8 mt16 sn gemv launch");
@@ -6876,6 +6884,10 @@ static int tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev
     if (t->fmt == 0 && S > GEMV_I8_MAX_S && t->O >= 16)   /* a decode step's rows keep quant_matmul's bits, as a single gate row does */
         return f32_gemm_launch(ctx, y_dev, x_dev, (const float *)t->weights, S, t->I, t->O, st);
     if (t->fmt == 0 && S <= GEMV_I8_MAX_S && t->O <= 512 && t->I >= 1024) {   /* few outputs, long rows: quant_matmul's bits */
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+        if (ctx->ink2_decode_fast)
+            return ink2_f32_gemv_launch(y_dev, x_dev, t, S, ctx->device_profile == Q36_GPU_L4, st);
+#endif
         coli_launch(f32_gemv_k, dim3((unsigned)t->O, (unsigned)S), 256, 0, st, y_dev, x_dev, (const float *)t->weights, t->I, t->O);
         return cuda_ok(cudaGetLastError(), "chain f32 gemv launch");
     }
@@ -7887,6 +7899,11 @@ static int moe_bd_launch(DeviceContext *ctx, const CcExpert *tab, const float *x
         if (sn < 1) sn = 1;
         coli_launch(bd_stage_k, dim3(48u, (unsigned)sn), 256, 0, st, tab, ids, *p, ctx->moe_stage, sslot, ctx->moe_stage_n, gub, dnb);
     }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    if (ctx->ink2_decode_fast && p->S == 1 && !stg && (tg == 40 || tg == 8) && (td == 40 || td == 8) &&
+        ink2_moe_bd_s1_launch(ctx, tab, x, nullptr, ids, hid, p, tg, td, st))
+        return cuda_ok(cudaGetLastError(), "ink2 moe s1 launch");
+#endif
     switch (tg) {
 #define BD_GU_CASE(t) case t: ok = moe_bd_gu_launch<t>(tab, x, ids, hid, p, btab, ctx->smem_optin, stg, sslot, st); break;
         BD_MOE_TYPES(BD_GU_CASE)

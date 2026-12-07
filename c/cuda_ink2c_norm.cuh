@@ -1030,6 +1030,10 @@ static int cc_ink2_norm_multi_r(CcBuf *x0, CcBuf *x1, CcBuf *x2, CcBuf *w, CcBuf
                                 CcBuf *r_out, int r_off, const CcInk2NormMulti *p) {
     return cc_ink2_norm_multi_impl(x0, x1, x2, w, y0, y1, y2, h0, h0_off, h1, h1_off, h2, h2_off, h_clamp, nullptr, r_out, r_off, p);
 }
+static int cc_ink2_norm_multi_q8(CcBuf *x0, CcBuf *x1, CcBuf *x2, CcBuf *w, CcBuf *y0, CcBuf *y1, CcBuf *y2,
+                                 CcBuf *q8_out, const CcInk2NormMulti *p) {
+    return cc_ink2_norm_multi_impl(x0, x1, x2, w, y0, y1, y2, nullptr, 0, nullptr, 0, nullptr, 0, 0, q8_out, nullptr, 0, p);
+}
 
 static int cc_ink2_mix_multi(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *y0, CcBuf *y1, CcBuf *y2, CcBuf *y3, const CcInk2MixMulti *p) {
     CcCtx *c = live();
@@ -1088,6 +1092,10 @@ static int cc_ink2_mix_norm(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *y, const Cc
 static int cc_ink2_mix_norm_f16(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *y, CcBuf *h_out, size_t h_off, int h_clamp,
                                 const CcInk2Mix *pm, int nw_off, float norm_eps, float div_fc) {
     return cc_ink2_mix_norm_impl(x, blk, prm, y, h_out, h_off, h_clamp, nullptr, pm, nw_off, norm_eps, div_fc);
+}
+static int cc_ink2_mix_norm_q8(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *y, CcBuf *q8_out,
+                               const CcInk2Mix *pm, int nw_off, float norm_eps, float div_fc) {
+    return cc_ink2_mix_norm_impl(x, blk, prm, y, nullptr, 0, 0, q8_out, pm, nw_off, norm_eps, div_fc);
 }
 static int cc_ink2_mix_multi_norm_impl(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *y0, CcBuf *y1, CcBuf *y2,
                                        CcBuf *h0, size_t h0_off, CcBuf *h1, size_t h1_off, CcBuf *h2, size_t h2_off, int h_clamp,
@@ -1157,6 +1165,10 @@ static int cc_ink2_mix_multi_norm_f16(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *y
                                       CcBuf *h0, size_t h0_off, CcBuf *h1, size_t h1_off, CcBuf *h2, size_t h2_off, int h_clamp,
                                       const CcInk2MixMulti *pm, int nw0, int nw1, int nw2, float norm_eps) {
     return cc_ink2_mix_multi_norm_impl(x, blk, prm, y0, y1, y2, h0, h0_off, h1, h1_off, h2, h2_off, h_clamp, nullptr, pm, nw0, nw1, nw2, norm_eps);
+}
+static int cc_ink2_mix_multi_norm_q8(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *y0, CcBuf *y1, CcBuf *y2, CcBuf *q8_out,
+                                     const CcInk2MixMulti *pm, int nw0, int nw1, int nw2, float norm_eps) {
+    return cc_ink2_mix_multi_norm_impl(x, blk, prm, y0, y1, y2, nullptr, 0, nullptr, 0, nullptr, 0, 0, q8_out, pm, nw0, nw1, nw2, norm_eps);
 }
 
 /* ---- the loop pass's preparation ----------------------------------------------------------------- */

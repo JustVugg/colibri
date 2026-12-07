@@ -292,6 +292,7 @@ typedef struct {
 #endif
 #ifdef COLI_CUDA
     void *ink2cuchain;                    /* its CUDA twin (inkling2_cuchain.h) */
+    int ink2_serve_decode;
 #endif
     /* A multiplexed decode step (ink_step_rows): row s is the token at
      * mux_rows[s].pos of mux_rows[s].seq; NULL in every other forward. */
@@ -5191,12 +5192,27 @@ static int serve_one(Model *m, Tok *T, SReq *q) {
         gen++; len++;
         while (coli_stdin_readable()) {
             int r = serve_read_cmd(stdin, stdout, q->id);
-            if (r < 0) { free(ids); return -1; }
+            if (r < 0) {
+#ifdef COLI_CUDA
+                ink2cc_flush_books(m);
+#endif
+                free(ids);
+                return -1;
+            }
             if (r > 0) { cancelled = 1; limited = 0; }
         }
         if (cancelled || s == q->max_tok - 1) break;
+#ifdef COLI_CUDA
+        m->ink2_serve_decode = 1;
+#endif
         logit = step(m, &tk, 1, len - 1, NULL); forwards++;
+#ifdef COLI_CUDA
+        m->ink2_serve_decode = 0;
+#endif
     }
+#ifdef COLI_CUDA
+    ink2cc_flush_books(m);
+#endif
     free(logit);
     double dt = now_s() - t0;
     double tot = (double)(m->hits - h0 + m->miss - m0);

@@ -48,6 +48,7 @@ static size_t ink2cc_park_floats(Ink2CuChain *ch, const Cfg *c, int n, size_t *c
 static int ink2cc_park_dev_save(Model *m, int n) {
     Ink2CuChain *ch = ink2cc_of(m);
     if (!ch || !ch->single || !ink2cc_park_dev_wanted()) return 0;
+    ink2cc_flush_books(m);
     Cfg *c = &m->c;
     if (!ch->ok || ch->failed || cc_lost() || ch->pk_on || n <= 0 || !ch->rings || ch->cs_where == INK2CC_HOST ||
         ch->max_t != m->max_t || ch->hostK != m->K)
@@ -123,6 +124,7 @@ static void ink2cc_park_dev_restore(Model *m) {
     Ink2CuChain *ch = ink2cc_of(m);
     Cfg *c = &m->c;
     if (!ch || !ch->pk_on) return;
+    ink2cc_flush_books(m);
     const int n = ch->pk_n;
     int ok = cc_begin();
     size_t off = 0;

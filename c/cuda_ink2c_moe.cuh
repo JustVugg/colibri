@@ -73,6 +73,21 @@ static int cc_ink2_route_128(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, const 
     return launched(c, "ink2 route 128");
 }
 
+static int cc_ink2_moe_s1_preq(CcBuf *tab, CcBuf *xq8, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *y, const CcMoe *p) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !tab || !xq8 || !ids || !hid || !p || p->S != 1 || p->K < 1 || p->D < 32 || p->I < 32 || p->D % 32 || p->I % 32) return -1;
+    const size_t need_q8 = (size_t)ccg_bd_xq_row(p->D) * 16 + (size_t)(p->D >> 5) * 4;
+    if (xq8->bytes < need_q8) return -1;
+    const int r = coli_cuda_ink2_moe_s1_preq_async(c->device, (const CcExpert *)fp(tab), (const void *)fp(xq8),
+                                                   (const int *)fp(ids), w ? fp(w) : nullptr, fpw(hid),
+                                                   y ? fpw(y) : nullptr, p, (void *)c->stream);
+    if (r < 0) return -1;
+    if (!r) { c->lost = 1; return 0; }
+    g_st.matmuls += 3; g_st.ops++;
+    return 1;
+}
+
+
 /* ---- the prompt's routing and experts (on the backend) ------------------------------------------- */
 
 static int cc_ink2_prefill_moe(CcBuf *x, CcBuf *y, const CcInk2PrefillMoe *p) {
