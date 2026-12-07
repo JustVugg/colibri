@@ -30,6 +30,14 @@
 #if defined(__AVX2__) || defined(__F16C__)
 #include <immintrin.h>
 #endif
+#if defined(_MSC_VER) && defined(__AVX2__)
+#ifndef __FMA__
+#define __FMA__ 1
+#endif
+#ifndef __F16C__
+#define __F16C__ 1
+#endif
+#endif
 /* AVX-512 with VNNI (vpdpbusd: four u8 x s8 products into an int32 lane) and VBMI
  * (vpmultishiftqb: bytes from arbitrary bit offsets), as on Zen 4 and Ice Lake on.
  * The kernels under it give the AVX2 kernels' bits: the same int32 lanes, the same

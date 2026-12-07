@@ -882,15 +882,18 @@ static long chain_spin_us(void) {
  * from there on. The chain's work a submission had fixed sizes: the attention's slices
  * (COLI_VK_ATTN_SLICE), a frame every few layers (COLI_VK_CHAIN_SPLIT), set on fast GPUs. Each
  * frame's time on the device is now read from two timestamps when it comes back: past
- * COLI_VK_FRAME_MS (400; 0 = off) the next frames are made smaller, a level a time (the
+ * COLI_VK_FRAME_MS (1500; 0 = off) the next frames are made smaller, a level a time (the
  * attention's budget halved, a frame every 2 layers, then every one), and after 64 frames under
- * a quarter of it one level back. The same ops in the same order cut at other places: the
+ * half of it one level back. 1500 ms is three quarters of Windows' TDR: at 400 and back only
+ * under a quarter (100 ms), a Quadro P5200's prompt frames (0.9-2.1 s at any level) took the
+ * governor to its smallest frames on the first 14K-token prompt and kept it there, Qwen3.6's
+ * prompt 184 -> 130 tok/s against v2.2.0 (#3247), with no timeout at 1500. The same ops in the same order cut at other places: the
  * bytes do not move. A frame past the limit says so on stderr and in the event log, with what it
  * held, so that a run that comes close to a driver's timeout leaves a line saying which. */
 #define FRAME_GOV_LEVELS 6
 static double frame_gov_ms(void) {
     const char *e = getenv("COLI_VK_FRAME_MS");
-    double v = e && *e ? atof(e) : 400.0;
+    double v = e && *e ? atof(e) : 1500.0;
     return v < 0 ? 0 : v;
 }
 static void frame_gov(const VkcFrame *f, double ms) {
@@ -917,7 +920,7 @@ static void frame_gov(const VkcFrame *f, double ms) {
                            "smallest frames; a driver's timeout is near (COLI_VK_CHAIN_ROWS lowers the prompt's chunk)",
                            ms, f->nops, f->nattn, f->ncopy, f->copy_mb);
         }
-    } else if (ms < KC.gov_ms / 4 && KC.gov_shrink > 0 && ++KC.gov_fast >= 64) {
+    } else if (ms < KC.gov_ms / 2 && KC.gov_shrink > 0 && ++KC.gov_fast >= 64) {
         KC.gov_shrink--; KC.gov_fast = 0;
     }
 }

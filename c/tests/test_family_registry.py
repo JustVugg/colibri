@@ -110,6 +110,27 @@ MINIMAX_M3_FIXTURE = FamilyDescriptor(
 )
 
 
+def _qwen4_exp_text():
+    return {
+        "model_type": "qwen4_exp_text",
+        "num_hidden_layers": 48, "hidden_size": 2560, "vocab_size": 248320,
+        "max_position_embeddings": 262144, "eos_token_id": 248044,
+        "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256,
+        "rope_parameters": {"partial_rotary_factor": 1.001},
+        "layer_types": ["linear_attention"] * 36 + ["full_attention"] * 12,
+        "indexer_kv_heads": 1, "indexer_head_dim": 256,
+        "indexer_n_heads": 4, "indexer_budget": 2048, "indexer_compress_ratio": 4,
+        "linear_num_value_heads": 48, "linear_num_key_heads": 16,
+        "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4, "hc_count": 4, "hc_lowrank": 320,
+        "ple_layer_ids": [2], "ple_embed_dim": 2560,
+        "ple_conv_kernel_size": 4, "ngram_size": 3,
+        "heads_per_ngram": 8, "split_ngram_parts": 128,
+        "num_experts": 512, "moe_intermediate_size": 640,
+        "num_experts_per_tok": 10, "shared_expert_intermediate_size": 640,
+    }
+
+
 class FamilyRegistryTest(unittest.TestCase):
     def test_qwen36_public_metadata_advertises_gateway_tool_support(self):
         family = next(family for family in FAMILIES if family.id == "qwen36")
@@ -342,24 +363,7 @@ class FamilyRegistryTest(unittest.TestCase):
         # int(256 * 1.001) is 256, so the derived-dimension check never sees
         # that the factor is larger than the head. The indexer dim is the
         # head dim too, or the sparse-indexer check would reject it first.
-        text = {
-            "model_type": "qwen4_exp_text",
-            "num_hidden_layers": 48, "hidden_size": 2560, "vocab_size": 248320,
-            "max_position_embeddings": 262144, "eos_token_id": 248044,
-            "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256,
-            "rope_parameters": {"partial_rotary_factor": 1.001},
-            "layer_types": ["linear_attention"] * 36 + ["full_attention"] * 12,
-            "indexer_kv_heads": 1, "indexer_head_dim": 256,
-            "indexer_n_heads": 4, "indexer_budget": 2048, "indexer_compress_ratio": 4,
-            "linear_num_value_heads": 48, "linear_num_key_heads": 16,
-            "linear_key_head_dim": 128, "linear_value_head_dim": 128,
-            "linear_conv_kernel_dim": 4, "hc_count": 4, "hc_lowrank": 320,
-            "ple_layer_ids": [2], "ple_embed_dim": 2560,
-            "ple_conv_kernel_size": 4, "ngram_size": 3,
-            "heads_per_ngram": 8, "split_ngram_parts": 128,
-            "num_experts": 512, "moe_intermediate_size": 640,
-            "num_experts_per_tok": 10, "shared_expert_intermediate_size": 640,
-        }
+        text = _qwen4_exp_text()
         family = _build_registry(FAMILIES)[1]["qwen4_exp_text"]
         over = type("R", (), {"descriptor": family, "family_config": text, "model_dir": "."})()
         with self.assertRaisesRegex(ValueError, "partial_rotary_factor"):
@@ -368,6 +372,19 @@ class FamilyRegistryTest(unittest.TestCase):
         exact["rope_parameters"]["partial_rotary_factor"] = 1.0
         ok = type("R", (), {"descriptor": family, "family_config": exact, "model_dir": "."})()
         self.assertEqual(planner_geometry(ok, 32).configured_experts, 512)
+
+    def test_qwen4_indexed_attention_counts_as_qsa_layer(self):
+        # transformers > 5.16.1 saves the QSA layers as indexed_attention.
+        family = _build_registry(FAMILIES)[1]["qwen4_exp_text"]
+        geometry = {}
+        for kind in ("full_attention", "qwen_sparse_attention", "indexed_attention"):
+            text = _qwen4_exp_text()
+            text["rope_parameters"]["partial_rotary_factor"] = 0.25
+            text["layer_types"] = ["linear_attention"] * 36 + [kind] * 12
+            resolved = type("R", (), {"descriptor": family, "family_config": text, "model_dir": "."})()
+            geometry[kind] = planner_geometry(resolved, 32)
+        self.assertEqual(geometry["indexed_attention"], geometry["full_attention"])
+        self.assertEqual(geometry["qwen_sparse_attention"], geometry["full_attention"])
 
     def test_qwen38_gguf_directory_is_sized_as_the_file_holds_it(self):
         # tools/gguf_import.py: resource_plan names each expert's slice of the
