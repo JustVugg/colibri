@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.cli_memory_fixture import cli_with_memory, memory_inputs
 from resource_plan import (
     GB,
     MANY_COMPUTE_UNITS,
@@ -149,7 +150,10 @@ class ResourcePlanTest(unittest.TestCase):
         # Regression: on native Windows CPython, /proc/meminfo does not exist,
         # so the Linux-only path returned 0 and the expert cache was sized to
         # 0 slots/layer. The value must be a sane positive number of bytes.
-        self.assertGreater(memory_available(), 0)
+        if sys.platform.startswith("linux"):
+            self.assertEqual(memory_available(**memory_inputs(self.model)), 8 << 30)
+        else:
+            self.assertGreater(memory_available(), 0)
 
     def test_apple_silicon_reports_unified_host_memory_without_fake_vram(self):
         # Host memory topology is a hardware fact, independent of whether the
@@ -1162,9 +1166,10 @@ memInfo.free:                     23.50 GB (97%)
         # (no integer truncation, no over-allocation, no experts lost between
         # tiers). Checked at 256/512/800 GB to bracket the reporter's box.
         for ram_gb in (256, 512, 800):
-            plan = build_plan(self.model, ram_gb=ram_gb, available_disk=1,
-                              gpus=[], physical_cpus=64)
+            plan = build_plan(self.model, ram_gb=ram_gb, available_memory=ram_gb * GB,
+                              available_disk=1, gpus=[], physical_cpus=64)
             ram = plan["tiers"]["ram"]
+            self.assertEqual(ram["available_bytes"], ram_gb * GB)
             # RAM budget never over-allocated: dense + runtime + cache <= budget.
             allocated = (ram["dense_bytes"] + ram["runtime_bytes"]
                          + ram["expert_cache_bytes"])
@@ -1770,11 +1775,8 @@ memInfo.free:                     23.50 GB (97%)
         self.assertNotIn("RAM budget cannot hold one expert slot per sparse layer", plan["warnings"])
 
     def test_cli_emits_versioned_json(self):
-        cli = Path(__file__).parents[1] / "coli"
-        run = subprocess.run([
-            sys.executable, str(cli), "plan", "--model", str(self.model),
-            "--gpu", "none", "--json",
-        ], text=True, capture_output=True, check=True)
+        run = subprocess.run(cli_with_memory("plan", "--model", str(self.model), "--gpu", "none", "--json"),
+                             text=True, capture_output=True, check=True)
         plan = json.loads(run.stdout)
         self.assertEqual(plan["version"], 2)
         self.assertEqual(plan["model"]["expert_count"], 2)

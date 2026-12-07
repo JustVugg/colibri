@@ -607,6 +607,7 @@ class CgroupMemoryAdmissionTest(unittest.TestCase):
             b"",
             b"not:a:valid:line\n",
             b"0::relative\n",
+            b"0::/../../worker\n",
             b"0::/a/../b\n",
             b"0::/a/./b\n",
             b"0::/a//b\n",
