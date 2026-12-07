@@ -77,6 +77,12 @@ typedef struct {
     CcBuf *rings_alt, *kv_ring_k, *kv_ring_v; /* the conv rings' ping-pong twin; a spare K/V ring pair for the sliding layers */
     uint8_t *ring_sel;                        /* [4 * NS] active bank selector (0 = rings, 1 = rings_alt) */
     int *cap, *dlo, *dhi, *dev_lo, *dev_hi;   /* dlo..dhi: host->dev dirty; dev_lo..dev_hi: dev->host dirty (mutually exclusive) */
+    /* a conversation parked on the device (ink2cc_park_dev_save): its first pk_n rows of every state layer's K/V and
+     * its convolution states in pk_buf (on the device, else mapped host memory), the dev->host ranges and caches it had */
+    CcBuf *pk_buf, **pk_kc, **pk_vc;
+    int pk_on, pk_n, *pk_lo, *pk_hi;
+    size_t pk_csd_off;
+    unsigned pk_gen, mirror_gen;              /* mirror_gen: the K/V mirrors' allocation (a park outlives none) */
     size_t vs_off, *o_csd, csd_n;
     int cs_where, host_zero;
     CcRegion *rg; size_t rg_cap;              /* persistent host scratch for cc_copy_regions */
@@ -282,7 +288,8 @@ static Ink2CuChain *ink2cc_new(Model *m) {
         !INK2CC_ARR(t_v, void *) || !INK2CC_ARR(t_r, void *) || !INK2CC_ARR(t_o, void *) || !INK2CC_ARR(t_ag, void *) ||
         !INK2CC_ARR(t_sink, void *) || !INK2CC_ARR(t_router, void *) || !INK2CC_ARR(t_wp[0], void *) || !INK2CC_ARR(t_wp[1], void *) ||
         !INK2CC_ARS(kc, void *) || !INK2CC_ARS(vc, void *) || !INK2CC_ARS(cap, int) || !INK2CC_ARS(dlo, int) ||
-        !INK2CC_ARS(dhi, int) || !INK2CC_ARS(dev_lo, int) || !INK2CC_ARS(dev_hi, int)) return NULL;
+        !INK2CC_ARS(dhi, int) || !INK2CC_ARS(dev_lo, int) || !INK2CC_ARS(dev_hi, int) || !INK2CC_ARS(pk_kc, void *) ||
+        !INK2CC_ARS(pk_vc, void *) || !INK2CC_ARS(pk_lo, int) || !INK2CC_ARS(pk_hi, int)) return NULL;
 #undef INK2CC_ARR
 #undef INK2CC_ARS
     if (!(ch->o_csd = calloc((size_t)4 * NS, sizeof(size_t))) || !(ch->ring_sel = calloc((size_t)4 * NS, 1)) ||
@@ -352,6 +359,7 @@ static void ink2cc_free_own(Model *m, Ink2CuChain *ch) {
     }
     cc_free(ch->kv_ring_k); ch->kv_ring_k = NULL;
     cc_free(ch->kv_ring_v); ch->kv_ring_v = NULL;
+    cc_free(ch->pk_buf); ch->pk_buf = NULL; ch->pk_on = 0; ch->mirror_gen++;
     cc_free(ch->emb_q8); ch->emb_q8 = NULL; ch->emb_rows = 0; ch->lg_bf16_ok = 0;
     cc_free(ch->ids_up); ch->ids_up = NULL;
     ch->t_lm = NULL;
@@ -626,6 +634,7 @@ static int ink2cc_mirror(Ink2CuChain *ch, Model *m) {
     Cfg *c = &m->c;
     if (ch->max_t == m->max_t && ch->hostK == m->K) return 1;
     ink2cc_free_graphs(ch);
+    ch->mirror_gen++;
     if (!ch->kvh_set) {
         int even = 1;
         for (int i = 0; i < ch->NS; i++) even &= (L_HD(c, i) % 2 == 0);
@@ -875,6 +884,7 @@ static void ink2cc_recover(Model *m, int upto) {
     g_cu_chain = 0;
     if (ch) {
         ch->failed = 1;
+        ch->mirror_gen++;
         ch->cs_where = INK2CC_HOST; ch->host_zero = 0;
         if (ch->ring_sel) memset(ch->ring_sel, 0, (size_t)4 * ch->NS);
         for (int i = 0; i < ch->NS; i++) ch->dlo[i] = ch->dhi[i] = ch->dev_lo[i] = ch->dev_hi[i] = 0;

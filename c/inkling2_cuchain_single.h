@@ -83,6 +83,7 @@ static int ink2cc_rings_normalize(Ink2CuChain *ch, Cfg *c) {
     memset(ch->ring_sel, 0, (size_t)4 * ch->NS);
     return cc_copy_regions(ch->rings, ch->rings_alt, rg, k);
 }
+#include "inkling2_cuchain_park.h"   /* a conversation parked on the device */
 
 static int ink2cc_sconv_oop(Ink2CuChain *ch, CcBuf *x, size_t xo, CcBuf *y, size_t yo, CcBuf *res, CcBuf *blk,
                             size_t blk_off, int blk_row, int post, int n, int C, int bank, int i, int v, const Cfg *c) {

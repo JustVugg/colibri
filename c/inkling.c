@@ -4722,10 +4722,27 @@ static ColiParkPart *ink_park_parts(Model *m, int *n_out) {
     *n_out = n;
     return p;
 }
+/* the conversation parked on the device (ink2cc_park_dev_save): g_ink_park holds its tokens and lengths and one
+ * empty part, the chain its rows and states */
+static int g_ink_park_dev;
+static void ink_park_free(Model *m) {
+#ifdef COLI_CUDA
+    ink2cc_park_dev_drop(m);
+#endif
+    (void)m;
+    g_ink_park_dev = 0;
+    coli_park_free(&g_ink_park);
+}
 static void ink_park(Model *m, int np, int max_tok) {
     int n = m->K && g_ink_mux_slots == 1 ? coli_park_rows_for(&g_ink_park, &m->kvp, m->kv_len, np, max_tok, 16) : 0, k = 0;
     if (!n) return;
 #ifdef COLI_CUDA
+    if (ink2cc_park_dev_save(m, n)) {
+        ColiParkPart none = coli_park_whole(NULL, 0);
+        if (coli_park_save(&g_ink_park, &m->kvp, m->kv_len, &none, 1, n)) g_ink_park_dev = 1;
+        else ink2cc_park_dev_drop(m);
+        return;
+    }
     ink2cc_sync_host(m);
 #endif
     ColiParkPart *p = ink_park_parts(m, &k);
@@ -4734,6 +4751,19 @@ static void ink_park(Model *m, int np, int max_tok) {
 }
 static void ink_unpark(Model *m) {
     if (!g_ink_park.on) return;
+    if (g_ink_park_dev) {   /* never the host's path: the host holds none of its rows */
+#ifdef COLI_CUDA
+        ColiParkPart none = coli_park_whole(NULL, 0);
+        if (ink2cc_park_dev_ready(m, m->kv_len) &&
+            coli_park_restore(&g_ink_park, &m->kvp, &m->kv_len, m->kv_len, 16, &none, 1)) {
+            g_ink_park_dev = 0;
+            ink2cc_park_dev_restore(m);
+            return;
+        }
+#endif
+        ink_park_free(m);
+        return;
+    }
     int k = 0;
     const int n = g_ink_park.n;   /* the rows that come back: the chain uploads them */
     (void)n;
@@ -4746,7 +4776,7 @@ static void ink_unpark(Model *m) {
 #ifdef COLI_CUDA
         ink2cc_host_wrote(m, 0); ink2cc_cpu_step(m, 0, n);
 #endif
-    } else coli_park_free(&g_ink_park);
+    } else ink_park_free(m);
     free(p);
 }
 /* the next request decides a conversation the last one parked (park.h, #2703): back, kept or
@@ -4754,7 +4784,7 @@ static void ink_unpark(Model *m) {
 static void ink_park_decide(Model *m, const int *ids, int np, int max_tok, int audio) {
     int d = audio ? (g_ink_park.on ? -1 : 0) : coli_park_decide(&g_ink_park, &m->kvp, ids, np, max_tok, 16);
     if (d > 0) ink_unpark(m);
-    else if (d < 0) coli_park_free(&g_ink_park);
+    else if (d < 0) ink_park_free(m);
 }
 
 /* ---- every prompt read, kept by content for later requests (prefix_store.h) -----------------
@@ -4956,7 +4986,7 @@ static int ink_serve_start(Model *m, Tok *T, SReq *q, int **ids_out, int *np_out
     const int media = naud > 0 || nimg > 0;
     /* a conversation the last request parked: back, kept or dropped, before kv_alloc grows the cache */
     if (lone) ink_park_decide(m, ids, np, q->max_tok, media);
-    else coli_park_free(&g_ink_park);
+    else ink_park_free(m);
     /* KV PREFIX REUSE (#639 for GLM; this engine re-prefilled every turn).
      * A chat client resends the whole transcript each turn, so turn N used to
      * re-process turns 1..N-1 from scratch — the cost of a message grew with
