@@ -20,6 +20,7 @@
  * blocks keep it); a field at any even byte comes from one word or two (bd_ldu). */
 #ifndef CUDA_BD_CUH
 #define CUDA_BD_CUH
+#include <atomic>  /* lock-free bd_xq_forget */
 #include <mutex>   /* bd_xq_scratch's lock, under hipcc as well */
 #if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
 #include <cuda_fp16.h>   /* HIP: hip_fp16.h, through backend_gpu_compat.h */
@@ -133,6 +134,47 @@ __device__ __forceinline__ void bdx_quant(const float *__restrict__ x, int nrow,
     int nb = I / 32;
     for (int k = threadIdx.x; k < nrow * nb; k += blockDim.x) bdx_quant_block(x + (size_t)(k / nb) * I, I, k / nb, k % nb, q, dx, xs);
 }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+/* Q8_0-only block quantizer (omits xs sums that neither Q8_0 nor NVFP4 reads; exact bit-for-bit q and dx match to bdx_quant_block). */
+__host__ __device__ inline size_t bd_xq_q8_bytes(int I, int nr) {
+    return (size_t)nr * ((size_t)bd_xq_row(I) * 16 + (size_t)(I / 32) * 4);
+}
+__device__ __forceinline__ void bdx_quant_q8_block(const float *__restrict__ xr, int I, int r, int b, uint4 *q, float *dx) {
+    const int nb = I / 32, qr = bd_xq_row(I);
+    const float4 *src = reinterpret_cast<const float4 *>(xr + 32 * b);
+    float v[32], amax = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        float4 f = src[j];
+        v[4 * j] = f.x; v[4 * j + 1] = f.y; v[4 * j + 2] = f.z; v[4 * j + 3] = f.w;
+    }
+    #pragma unroll
+    for (int j = 0; j < 32; j++) amax = fmaxf(amax, fabsf(v[j]));
+    const float d = __fdiv_rn(amax, 127.f), id = amax > 0.f ? __fdiv_rn(127.f, amax) : 0.f;
+    bd_u32 w[8];
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        bd_u32 pk = 0;
+        #pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int qv = __float2int_rn(__fmul_rn(v[4 * j + c], id));
+            qv = qv > 127 ? 127 : qv < -127 ? -127 : qv;
+            pk |= ((bd_u32)qv & 255u) << (8 * c);
+        }
+        w[j] = pk;
+    }
+    q[r * qr + bd_x4(2 * b)] = make_uint4(w[0], w[1], w[2], w[3]);
+    q[r * qr + bd_x4(2 * b + 1)] = make_uint4(w[4], w[5], w[6], w[7]);
+    dx[r * nb + b] = d;
+}
+__device__ __forceinline__ void bdx_quant_q8(const float *__restrict__ x, int nrow, int I, uint4 *q, float *dx) {
+    const int nb = I / 32;
+    for (int k = (int)threadIdx.x; k < nrow * nb; k += (int)blockDim.x) {
+        const int r = k / nb, b = k - r * nb;
+        bdx_quant_q8_block(x + (size_t)r * I, I, r, b, q, dx);
+    }
+}
+#endif
 /* every row of x (S rows of I inputs) quantized once, into global memory in BdX's layout, for the
  * GEMV's blocks to read (bd_gemv_i8_k with gq): each block quantized the rows itself, which for
  * a wide row cost more than its weights (an IQ4_XS 2048 x 8192 at two rows: 44 against 28 us
@@ -213,6 +255,105 @@ __device__ __forceinline__ float bdi_upd_2(float acc, float dx, float c0, float 
     return __fmaf_rn(dx, __fmaf_rn(c0, (float)s0, __fmul_rn(c1, (float)s1)), acc);
 }
 __device__ __forceinline__ float bdi_upd_1(float acc, float dx, float dq, int s) { return __fmaf_rn(__fmul_rn(dx, dq), (float)s, acc); }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+/* OOB-safe 9-word Q8_0 step (base = 34*q, a = base >> 2 -> a+8 <= row_words-1 for all q < nb).
+ * Replaces 17-LDG even-q loads with 9 LDGs; bit-identical to bdi_step<8, NR>. */
+template <int NR>
+__device__ __forceinline__ void bdi_q8_step_9w(const bd_u32 *__restrict__ W, bd_u32 q, const BdX &X, int nrow, float *acc) {
+    const bd_u32 a = (q * 34u) >> 2;
+    bd_u32 v[9];
+    #pragma unroll
+    for (int k = 0; k < 9; k++) v[k] = __ldg(W + (a + (bd_u32)k));
+    float dq;
+    int w[8];
+    if ((q & 1u) == 0u) {
+        dq = bd_h2f(v[0]);
+        #pragma unroll
+        for (int k = 0; k < 8; k++) w[k] = (int)__funnelshift_r(v[k], v[k + 1], 16u);
+    } else {
+        dq = bd_h2f(v[0] >> 16);
+        #pragma unroll
+        for (int k = 0; k < 8; k++) w[k] = (int)v[k + 1];
+    }
+    #pragma unroll
+    for (int r = 0; r < NR; r++) if (r < nrow) {
+        int xw[8]; bdx_step8(X, r, q, xw);
+        int s = 0;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) s = bd_dp4a(w[k], xw[k], s);
+        acc[r] = bdi_upd_1(acc[r], X.dx[r * X.nb + q], dq, s);
+    }
+}
+template <int SH>
+__device__ __forceinline__ int bdi_km4_fast(bd_u32 w) {
+    const bd_u32 x   = (w >> SH) & 0x07070707u;
+    const bd_u32 sel = __byte_perm(x | (x >> 4), 0u, 0x0020u);
+    const bd_u32 lo  = __byte_perm(BD_KM4_0, BD_KM4_1, sel);
+    const bd_u32 hi  = __byte_perm(BD_KM4_2, BD_KM4_3, sel);
+    bd_u32 m;
+    asm("prmt.b32 %0, %1, 0, 0xBA98;" : "=r"(m) : "r"(SH == 4 ? w : (w << 4)));
+    return (int)((lo & ~m) | (hi & m));
+}
+/* Branchless SWAR UE4M3 pair decode: bit-identical to {bdi_ue4m3h(b0), bdi_ue4m3h(b1)} on all 65,536 pairs
+ * (0x7F -> +0.0f, 0x80 -> +0.0f, 0xFF -> 240.0f, exact subnormals under -ftz=false). */
+__device__ __forceinline__ float2 bdi_ue4m3h_pair(bd_u32 sc, bd_u32 h) {
+    const bd_u32 u   = __byte_perm(sc, 0u, h ? 0x4342u : 0x4140u);
+    const bd_u32 nz  = ((u ^ 0x007F007Fu) + 0x00FF00FFu) & 0x01000100u;
+    const bd_u32 raw = (u << 7) & ((nz >> 8) * 0x3F80u);
+    return __half22float2(__hmul2(*reinterpret_cast<const __half2 *>(&raw),
+                                  __halves2half2(__ushort_as_half(0x5800u), __ushort_as_half(0x5800u))));
+}
+/* the S = 1 NVFP4 step, bit-identical to bdi_step<40, 1> */
+__device__ __forceinline__ void bdi_nvfp4_step_s1(const bd_u32 *__restrict__ W, bd_u32 q, const BdX &X, float *acc) {
+    const bd_u32 b = q >> 1, h = q & 1u, base = b * 36u, qw = (base + 4u + 16u * h) >> 2;
+    const bd_u32 sc = __ldg(W + (base >> 2));
+    const bd_u32 w0 = __ldg(W + qw), w1 = __ldg(W + (qw + 1u)), w2 = __ldg(W + (qw + 2u)), w3 = __ldg(W + (qw + 3u));
+    const int wv[8] = {bdi_km4_fast<0>(w0), bdi_km4_fast<0>(w1), bdi_km4_fast<4>(w0), bdi_km4_fast<4>(w1),
+                       bdi_km4_fast<0>(w2), bdi_km4_fast<0>(w3), bdi_km4_fast<4>(w2), bdi_km4_fast<4>(w3)};
+    const float2 cc = bdi_ue4m3h_pair(sc, h);
+    int xw[8]; bdx_step8(X, 0, q, xw);
+    int s0 = 0, s1 = 0;
+    #pragma unroll
+    for (int k = 0; k < 4; k++) { s0 = bd_dp4a(wv[k], xw[k], s0); s1 = bd_dp4a(wv[k + 4], xw[k + 4], s1); }
+    *acc = bdi_upd_2(*acc, X.dx[q], cc.x, cc.y, s0, s1);
+}
+/* SMEM-staged S=1 steps (Wsm points to start of current iteration's local block chunk in SMEM; ql is local step 0..LPR-1). */
+__device__ __forceinline__ void bdi_nvfp4_step_smem(const bd_u32 *Wsm, bd_u32 ql, bd_u32 q, const BdX &X, float *acc) {
+    const bd_u32 b = ql >> 1, h = ql & 1u, bw = b * 9u, qw = bw + 1u + 4u * h;
+    const bd_u32 sc = Wsm[bw];
+    const bd_u32 w0 = Wsm[qw], w1 = Wsm[qw + 1u], w2 = Wsm[qw + 2u], w3 = Wsm[qw + 3u];
+    const int wv[8] = {bdi_km4_fast<0>(w0), bdi_km4_fast<0>(w1), bdi_km4_fast<4>(w0), bdi_km4_fast<4>(w1),
+                       bdi_km4_fast<0>(w2), bdi_km4_fast<0>(w3), bdi_km4_fast<4>(w2), bdi_km4_fast<4>(w3)};
+    const float2 cc = bdi_ue4m3h_pair(sc, h);
+    int xw[8]; bdx_step8(X, 0, q, xw);
+    int s0 = 0, s1 = 0;
+    #pragma unroll
+    for (int k = 0; k < 4; k++) { s0 = bd_dp4a(wv[k], xw[k], s0); s1 = bd_dp4a(wv[k + 4], xw[k + 4], s1); }
+    *acc = bdi_upd_2(*acc, X.dx[q], cc.x, cc.y, s0, s1);
+}
+__device__ __forceinline__ void bdi_q8_step_smem(const bd_u32 *Wsm, bd_u32 ql, bd_u32 q, const BdX &X, float *acc) {
+    const bd_u32 a = (ql * 34u) >> 2;
+    bd_u32 v[9];
+    #pragma unroll
+    for (int k = 0; k < 9; k++) v[k] = Wsm[a + (bd_u32)k];
+    float dq;
+    int w[8];
+    if ((ql & 1u) == 0u) {
+        dq = bd_h2f(v[0]);
+        #pragma unroll
+        for (int k = 0; k < 8; k++) w[k] = (int)__funnelshift_r(v[k], v[k + 1], 16u);
+    } else {
+        dq = bd_h2f(v[0] >> 16);
+        #pragma unroll
+        for (int k = 0; k < 8; k++) w[k] = (int)v[k + 1];
+    }
+    int xw[8]; bdx_step8(X, 0, q, xw);
+    int s = 0;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) s = bd_dp4a(w[k], xw[k], s);
+    *acc = bdi_upd_1(*acc, X.dx[q], dq, s);
+}
+#endif
 
 /* Step q (weights 32q .. 32q + 31 of the row W, ggml type T) for the rows r < nrow of X,
  * each adding its sum to acc[r]: bdstep_i8.glsl's bsi_step */
@@ -755,6 +896,35 @@ __device__ __forceinline__ void bd_codes_h(bd_u32 c4, __half2 off, __half2 s, __
 __device__ __forceinline__ float bd_hold(float f) { return f != f ? f : fminf(fmaxf(f, -65504.f), 65504.f); }
 __device__ __forceinline__ bd_u32 bd_bf2h2(bd_u32 v) {
     return bd_h2u(__floats2half2_rn(bd_hold(__uint_as_float(v << 16)), bd_hold(__uint_as_float(v & 0xffff0000u))));
+}
+/* NVFP4 (t=40): unsigned E4M3 scale byte -> half2, bit-exact to bdf_decode/bdi_ue4m3h across all
+ * 256 byte values (0x00, 0x7F, 0x80 -> +0.0h; 0xFF -> 240.0h; subnormals exact via * 128.0h). */
+__device__ __forceinline__ __half2 bd_ue4m3h_h2(bd_u32 x8) {
+    const bd_u32 raw = (x8 == 0x7Fu) ? 0u : ((x8 & 0x7Fu) << 7);
+    return __hmul2(bd_u2h(__byte_perm(raw, 0u, 0x1010u)), bd_u2h(0x58005800u));
+}
+/* Two E2M1 nibbles packed in bits 15..12 and 31..28 of u -> half2:
+ * raw places sign at bit 15 and e2m1 at bits 9..11 (= kvalue * 2^-15 in FP16 for all 16 nibbles);
+ * __hfma2(..., 32768.0h, +0.0h) scales to kvalue AND canonicalizes nib==8 (-0.0h -> +0.0h);
+ * final __hmul2(..., s2) preserves -0.0h on (s==+0.0, kvalue<0), matching hcg_fetch_w<100> bit-for-bit. */
+__device__ __forceinline__ bd_u32 bd_nvfp4_h2(bd_u32 u, __half2 s2) {
+    const bd_u32 raw = (u & 0x80008000u) | ((u >> 3) & 0x0E000E00u);
+    const __half2 v = __hfma2(bd_u2h(raw), bd_u2h(0x78007800u), bd_u2h(0u));
+    return bd_h2u(__hmul2(v, s2));
+}
+__device__ __forceinline__ void bd_nvfp4_dec16h(bd_u32 x8, bd_u32 w0, bd_u32 w1, bd_u32 *out) {
+    const __half2 s2 = bd_ue4m3h_h2(x8);
+    const bd_u32 q01 = __byte_perm(w0, 0u, 0x1404u), q23 = __byte_perm(w0, 0u, 0x3424u);
+    const bd_u32 q45 = __byte_perm(w1, 0u, 0x1404u), q67 = __byte_perm(w1, 0u, 0x3424u);
+    out[0] = bd_nvfp4_h2(q01 << 4, s2); out[1] = bd_nvfp4_h2(q23 << 4, s2);
+    out[2] = bd_nvfp4_h2(q45 << 4, s2); out[3] = bd_nvfp4_h2(q67 << 4, s2);
+    out[4] = bd_nvfp4_h2(q01,      s2); out[5] = bd_nvfp4_h2(q23,      s2);
+    out[6] = bd_nvfp4_h2(q45,      s2); out[7] = bd_nvfp4_h2(q67,      s2);
+}
+static int g_bd_nvfp4_fast = -1;
+static inline int bd_nvfp4_fast_on(void) {
+    if (g_bd_nvfp4_fast < 0) { const char *e = getenv("COLI_CUDA_NVFP4_FAST"); g_bd_nvfp4_fast = !(e && *e == '0'); }
+    return g_bd_nvfp4_fast;
 }
 __device__ __forceinline__ bool bd_dec16h(int t, const bd_u32 *__restrict__ W, bd_u32 e0, bd_u32 *out) {
     if (t == 1 || t == 30) {   /* F16, BF16: the 16 values are bytes 2 e0 .. 2 e0 + 31 (16-byte aligned) */
@@ -1698,6 +1868,166 @@ static int bd_gemv_bf16_launch(float *y, const float *x, const bd_u32 *W, int I,
     else coli_launch(bd_gemv_bf16_k<1>, g, 256, 0, st, y, x, W, I, O, rowWords, S, 1);
     return 1;
 }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+/* Decode one 16-weight NVFP4 sub-block (w0, w1) into exact __half2 kvalues wh[0..7] (8 registers instead
+ * of 16; __half22float2(wh[k]) is bit-identical to bd_nvfp4_dec16f). */
+__device__ __forceinline__ void bd_nvfp4_dec16_kvh2(bd_u32 w0, bd_u32 w1, __half2 *wh) {
+    const __half2 k32k = bd_u2h(0x78007800u), z0 = bd_u2h(0u);
+    auto d2 = [&](bd_u32 u) -> __half2 {
+        const bd_u32 raw = (u & 0x80008000u) | ((u >> 3) & 0x0E000E00u);
+        return __hfma2(bd_u2h(raw), k32k, z0);
+    };
+    const bd_u32 q01 = __byte_perm(w0, 0u, 0x1404u), q23 = __byte_perm(w0, 0u, 0x3424u);
+    const bd_u32 q45 = __byte_perm(w1, 0u, 0x1404u), q67 = __byte_perm(w1, 0u, 0x3424u);
+    wh[0] = d2(q01 << 4); wh[1] = d2(q23 << 4); wh[2] = d2(q45 << 4); wh[3] = d2(q67 << 4);
+    wh[4] = d2(q01);      wh[5] = d2(q23);      wh[6] = d2(q45);      wh[7] = d2(q67);
+}
+/* Decode one 16-weight NVFP4 sub-block (w0, w1) into exact float kvalues wf[0..15] (matching
+ * (float)GGML_KVALUES_MXFP4[nib], including +0.0f for nib==8) using FP16 bit-placement + HFMA2. */
+__device__ __forceinline__ void bd_nvfp4_dec16f(bd_u32 w0, bd_u32 w1, float *wf) {
+    const __half2 k32k = bd_u2h(0x78007800u), z0 = bd_u2h(0u);
+    auto d2 = [&](bd_u32 u, int idx) {
+        const bd_u32 raw = (u & 0x80008000u) | ((u >> 3) & 0x0E000E00u);
+        const float2 f = __half22float2(__hfma2(bd_u2h(raw), k32k, z0));
+        wf[idx] = f.x; wf[idx + 1] = f.y;
+    };
+    const bd_u32 q01 = __byte_perm(w0, 0u, 0x1404u), q23 = __byte_perm(w0, 0u, 0x3424u);
+    const bd_u32 q45 = __byte_perm(w1, 0u, 0x1404u), q67 = __byte_perm(w1, 0u, 0x3424u);
+    d2(q01 << 4, 0); d2(q23 << 4, 2); d2(q45 << 4, 4); d2(q67 << 4, 6);
+    d2(q01,      8); d2(q23,     10); d2(q45,     12); d2(q67,     14);
+}
+/* NVFP4 (fmt 140) bit-exact float GEMV matching bd_gemv_f_k:
+ *   - S == 1 (bd_gemv_f_nvfp4_s1_k): 4 warps a block (128 threads: the blocks spread evenly over the L4's 58 SMs),
+ *     0 B SMEM (__ldg on single x row), two 16-weight passes reusing wf[16].
+ *   - S >= 2 (bd_gemv_f_nvfp4_sm_k<NR>): 8 warps/block (256 threads), bank-conflict-free padded SMEM
+ *     (bd_x4 avoids 32-way strided L1 cache-line replays across lanes), NR in {4, 8} so S=5..15
+ *     cuts weight reads & decode in half vs BD_GEMV_NR=4.
+ * Preserves exact u = lane + 32*k order, 4-term inner dot expression,
+ * __fadd_rn(acc, __fmaf_rn(sB, b, __fmul_rn(sA, a))), and xor butterfly. */
+__global__ static void __launch_bounds__(128) bd_gemv_f_nvfp4_s1_k(float *__restrict__ y, const float *__restrict__ x,
+        const bd_u32 *__restrict__ W, int I, int O, int rowWords) {
+    COLI_PDL_WAIT();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, units = I >> 5;
+    const float4 *x4 = reinterpret_cast<const float4 *>(x);
+    for (int o = (int)blockIdx.x * 4 + warp; o < O; o += (int)gridDim.x * 4) {
+        const bd_u32 *Wr = W + (size_t)o * rowWords;
+        float acc = 0.f;
+        for (int u = lane; u < units; u += 32) {
+            const bd_u32 b = (bd_u32)u >> 1, hh = (bd_u32)u & 1u, bw = b * 9u;
+            const bd_u32 sc = bd_w(Wr, bw), qw = bw + 1u + 4u * hh;
+            const float sA = bdi_ue4m3h((sc >> (16u * hh)) & 255u);
+            const float sB = bdi_ue4m3h((sc >> (16u * hh + 8u)) & 255u);
+            float wf[16];
+            bd_nvfp4_dec16f(bd_w(Wr, qw), bd_w(Wr, qw + 1u), wf);
+            const float4 *xr = x4 + 8 * u;
+            float a = 0.f;
+            #pragma unroll
+            for (int j4 = 0; j4 < 4; j4++) {
+                const float4 p = __ldg(xr + j4);
+                a += wf[4 * j4] * p.x + wf[4 * j4 + 1] * p.y + wf[4 * j4 + 2] * p.z + wf[4 * j4 + 3] * p.w;
+            }
+            const float aA = __fmul_rn(sA, a);
+            bd_nvfp4_dec16f(bd_w(Wr, qw + 2u), bd_w(Wr, qw + 3u), wf);
+            float bt = 0.f;
+            #pragma unroll
+            for (int j4 = 0; j4 < 4; j4++) {
+                const float4 q = __ldg(xr + 4 + j4);
+                bt += wf[4 * j4] * q.x + wf[4 * j4 + 1] * q.y + wf[4 * j4 + 2] * q.z + wf[4 * j4 + 3] * q.w;
+            }
+            acc = __fadd_rn(acc, __fmaf_rn(sB, bt, aA));
+        }
+        for (int off = 16; off > 0; off >>= 1) acc += bd_shfl_xor(acc, off);
+        if (lane == 0) y[o] = acc;
+    }
+}
+template<int NR>
+__global__ static void __launch_bounds__(256) bd_gemv_f_nvfp4_sm_k(float *__restrict__ y, const float *__restrict__ x,
+        const bd_u32 *__restrict__ W, int I, int O, int rowWords, int S, int nr) {
+    COLI_PDL_WAIT();
+    extern __shared__ float4 bd_smf[];
+    const int s0 = (int)blockIdx.y * nr, nrow = min(nr, S - s0);
+    const int I4 = I >> 2, XR = bd_x4(I4) + 1;
+    const float4 *x4 = reinterpret_cast<const float4 *>(x + (size_t)s0 * I);
+    for (int k = threadIdx.x; k < nrow * I4; k += 256) {
+        const int r = k / I4, kk = k - r * I4;
+        bd_smf[r * XR + bd_x4(kk)] = x4[(size_t)r * I4 + kk];
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, units = I >> 5;
+    for (int o = (int)blockIdx.x * 8 + warp; o < O; o += (int)gridDim.x * 8) {
+        const bd_u32 *Wr = W + (size_t)o * rowWords;
+        float acc[NR];
+        #pragma unroll
+        for (int r = 0; r < NR; r++) acc[r] = 0.f;
+        for (int u = lane; u < units; u += 32) {
+            const bd_u32 b = (bd_u32)u >> 1, hh = (bd_u32)u & 1u, bw = b * 9u;
+            const bd_u32 sc = bd_w(Wr, bw), qw = bw + 1u + 4u * hh;
+            const float sA = bdi_ue4m3h((sc >> (16u * hh)) & 255u);
+            const float sB = bdi_ue4m3h((sc >> (16u * hh + 8u)) & 255u);
+            float wf[16], aA[NR];
+            bd_nvfp4_dec16f(bd_w(Wr, qw), bd_w(Wr, qw + 1u), wf);
+            #pragma unroll
+            for (int r = 0; r < NR; r++) if (r < nrow) {
+                const float4 *xr = bd_smf + r * XR;
+                float a = 0.f;
+                #pragma unroll
+                for (int j4 = 0; j4 < 4; j4++) {
+                    const float4 p = xr[bd_x4(8 * u + j4)];
+                    a += wf[4 * j4] * p.x + wf[4 * j4 + 1] * p.y + wf[4 * j4 + 2] * p.z + wf[4 * j4 + 3] * p.w;
+                }
+                aA[r] = __fmul_rn(sA, a);
+            }
+            bd_nvfp4_dec16f(bd_w(Wr, qw + 2u), bd_w(Wr, qw + 3u), wf);
+            #pragma unroll
+            for (int r = 0; r < NR; r++) if (r < nrow) {
+                const float4 *xr = bd_smf + r * XR;
+                float bt = 0.f;
+                #pragma unroll
+                for (int j4 = 0; j4 < 4; j4++) {
+                    const float4 q = xr[bd_x4(8 * u + 4 + j4)];
+                    bt += wf[4 * j4] * q.x + wf[4 * j4 + 1] * q.y + wf[4 * j4 + 2] * q.z + wf[4 * j4 + 3] * q.w;
+                }
+                acc[r] = __fadd_rn(acc[r], __fmaf_rn(sB, bt, aA[r]));
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < NR; r++) if (r < nrow) {
+            float v = acc[r];
+            for (int off = 16; off > 0; off >>= 1) v += bd_shfl_xor(v, off);
+            if (lane == 0) y[(size_t)(s0 + r) * O + o] = v;
+        }
+    }
+}
+static inline void bd_smem_raise(const void *k, size_t sm, size_t smem_max, unsigned *raised);
+static int bd_gemv_nvfp4_launch(float *y, const float *x, const bd_u32 *W, int I, int O, int rowWords, int S, size_t smem_max, cudaStream_t st) {
+    if ((I & 63) || ((uintptr_t)x & 15)) return 0;
+    if (S == 1) {
+        int bx = (O + 3) / 4;
+        if (bx > 8 * BD_GEMV_BLOCKS) bx = 8 * BD_GEMV_BLOCKS;
+        coli_launch(bd_gemv_f_nvfp4_s1_k, dim3((unsigned)bx, 1u), 128, 0, st, y, x, W, I, O, rowWords);
+        return 1;
+    }
+    const int ny = (S + 7) / 8;
+    int nr = (S + ny - 1) / ny;
+    if (nr > 8) nr = 8;
+    while (nr > 1 && bd_gemv_f_smem(I, nr) > smem_max) nr--;
+    const size_t sm = bd_gemv_f_smem(I, nr);
+    if (sm > smem_max) return 0;
+    int bx = (O + 7) / 8;
+    if (bx > 4 * BD_GEMV_BLOCKS) bx = 4 * BD_GEMV_BLOCKS;
+    dim3 g((unsigned)bx, (unsigned)((S + nr - 1) / nr));
+    if (nr > 4) {
+        static unsigned raised8;
+        bd_smem_raise((const void *)bd_gemv_f_nvfp4_sm_k<8>, sm, smem_max, &raised8);
+        coli_launch(bd_gemv_f_nvfp4_sm_k<8>, g, 256, sm, st, y, x, W, I, O, rowWords, S, nr);
+    } else {
+        static unsigned raised4;
+        bd_smem_raise((const void *)bd_gemv_f_nvfp4_sm_k<4>, sm, smem_max, &raised4);
+        coli_launch(bd_gemv_f_nvfp4_sm_k<4>, g, 256, sm, st, y, x, W, I, O, rowWords, S, nr);
+    }
+    return 1;
+}
+#endif
 /* The launch for a block-format matrix (fmt 100 + t, rows of rowWords words at W, I a
  * multiple of 32 and of the type's block) on S rows of x: the integer form where the type
  * has one (each verify's rows a block, up to BD_GEMV_NR), else the float form. smem_max:
@@ -1714,24 +2044,30 @@ static inline void bd_smem_raise(const void *k, size_t sm, size_t smem_max, unsi
  * stream's kernels run in order and the next quantization waits for the GEMV before it (its PDL
  * wait), so one buffer serves every GEMV of the stream. NULL: none (the blocks quantize x). */
 /* what the scratch holds: x (S rows of I) at quantization, NULL when unknown */
-struct BdXqHeld { const float *x; int S, I; };
+struct BdXqHeld { std::atomic<const float *> x; int S, I; };
 static std::mutex g_bd_xq_mu;
 static struct { cudaStream_t st; int dev; void *p; size_t cap; BdXqHeld h; } g_bd_xq[16];
-static int g_bd_xq_n;
+static std::atomic<int> g_bd_xq_n{0};
 static void *bd_xq_scratch(cudaStream_t st, size_t bytes, BdXqHeld **held = nullptr) {
     auto &c = g_bd_xq;
-    int &n = g_bd_xq_n;
     int dev = -1;
     if (!bytes) return nullptr;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
     std::lock_guard<std::mutex> lk(g_bd_xq_mu);
+    int n = g_bd_xq_n.load(std::memory_order_relaxed);
     int i = 0;
     while (i < n && !(c[i].st == st && c[i].dev == dev)) i++;
-    if (i == n) { if (n == 16) return nullptr; c[n++] = {st, dev, nullptr, 0, {nullptr, 0, 0}}; }
+    if (i == n) {
+        if (n == 16) return nullptr;
+        c[n].st = st; c[n].dev = dev; c[n].p = nullptr; c[n].cap = 0;
+        c[n].h.x.store(nullptr, std::memory_order_relaxed); c[n].h.S = 0; c[n].h.I = 0;
+        g_bd_xq_n.store(n + 1, std::memory_order_release);
+    }
     if (c[i].cap < bytes) {
         size_t cap = bytes < ((size_t)1 << 20) ? ((size_t)1 << 20) : bytes;   /* grown seldom: freeing waits for the device */
         if (c[i].p && cudaStreamSynchronize(st) == cudaSuccess) cudaFree(c[i].p);
-        c[i].p = nullptr; c[i].cap = 0; c[i].h = {nullptr, 0, 0};
+        c[i].p = nullptr; c[i].cap = 0;
+        c[i].h.x.store(nullptr, std::memory_order_relaxed); c[i].h.S = 0; c[i].h.I = 0;
         if (cudaMalloc(&c[i].p, cap) != cudaSuccess) { (void)cudaGetLastError(); c[i].p = nullptr; return nullptr; }
         c[i].cap = cap;
     }
@@ -1744,11 +2080,12 @@ static void *bd_xq_scratch(cudaStream_t st, size_t bytes, BdXqHeld **held = null
  * matmuls each vouched for since it, whether or not they quantized */
 static thread_local int g_bd_x_same = 0;
 /* the stream's records forgotten on whatever device: a stream is one device's, and a record forgotten
- * costs no more than its x quantized again. So a matmul does not ask for the device (cudaGetDevice
- * every matmul: an R9700's runtime went from 2898 calls to 37989 in a 64-token request, #2757) */
+ * costs no more than its x quantized again. Lock-free read avoids mutex contention on every F32 matmul. */
 static inline void bd_xq_forget(cudaStream_t st) {
-    std::lock_guard<std::mutex> lk(g_bd_xq_mu);
-    for (int i = 0; i < g_bd_xq_n; i++) if (g_bd_xq[i].st == st) g_bd_xq[i].h = {nullptr, 0, 0};
+    const int n = g_bd_xq_n.load(std::memory_order_acquire);
+    for (int i = 0; i < n; i++)
+        if (g_bd_xq[i].st == st && g_bd_xq[i].h.x.load(std::memory_order_relaxed) != nullptr)
+            g_bd_xq[i].h.x.store(nullptr, std::memory_order_relaxed);
 }
 /* x (S rows of I, packed) in the stream's scratch quantized: once, and again only when the scratch
  * held another x, or the caller did not vouch that x is unchanged since (g_bd_x_same). NULL: none */
@@ -1756,9 +2093,11 @@ static const uint4 *bd_xq_quant(const float *x, int S, int I, cudaStream_t st) {
     BdXqHeld *h = nullptr;
     uint4 *gq = (uint4 *)bd_xq_scratch(st, bd_x_bytes(I, S), &h);
     if (!gq) return nullptr;
-    if (!(g_bd_x_same && h->x == x && h->S == S && h->I == I)) {
+    if (!(g_bd_x_same && h->x.load(std::memory_order_acquire) == x && h->S == S && h->I == I)) {
+        h->x.store(nullptr, std::memory_order_relaxed);
         bdx_quant_launch(x, S, I, I, gq, st);
-        *h = {x, S, I};
+        h->S = S; h->I = I;
+        h->x.store(x, std::memory_order_release);
     }
     return gq;
 }
@@ -1937,6 +2276,9 @@ static int bd_gemv_launch(float *y, const float *x, const bd_u32 *W, const bd_u3
         default: break;
     }
     if (!force_float && fmt == 130 && bd_gemv_bf16_launch(y, x, W, I, O, rowWords, S, st)) return 1;
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    if (!force_float && fmt == 140 && bd_nvfp4_fast_on() && bd_gemv_nvfp4_launch(y, x, W, I, O, rowWords, S, smem_max, st)) return 1;
+#endif
     return bd_gemv_f_launch(y, x, W, tab, fmt, I, O, rowWords, S, smem_max, st);
 }
 
@@ -2010,8 +2352,11 @@ static const uint4 *bd_xq_quant_rows(const float *x, int S, int I, cudaStream_t 
     BdXqHeld *h = nullptr;
     uint4 *gq = (uint4 *)bd_xq_scratch(st, bd_x_bytes(I, S), &h);
     if (!gq) return nullptr;
+    h->x.store(nullptr, std::memory_order_relaxed);
     bdx_quant_launch(x, S, I, xr > 0 ? xr : I, gq, st);
-    *h = {xr > 0 && xr != I ? nullptr : x, S, I};   /* strided rows: no record a packed call could take for its x */
+    h->S = S; h->I = I;
+    /* Publish the shape with the pointer, as in bd_xq_quant. A packed call cannot reuse strided rows. */
+    h->x.store(xr > 0 && xr != I ? nullptr : x, std::memory_order_release);
     return gq;
 }
 #endif
