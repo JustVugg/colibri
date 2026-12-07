@@ -422,6 +422,8 @@ COLI_CUDA_DLLEXPORT int coli_cuda_attention_project_batch_dev_out(ColiCudaTensor
         float *out_dev,const float *q_dev,const float *latent_dev,const float *rope_dev,
         int S,int H,int Q,int R,int V,int K,int T,float scale);
 COLI_CUDA_DLLEXPORT int coli_cuda_pipe_sync(int device);
+COLI_CUDA_DLLEXPORT size_t coli_cuda_ink2_vm_reserved_bytes(int device);
+COLI_CUDA_DLLEXPORT int coli_cuda_ink2_vm_arena_ptr(int device, void **out_ptr, size_t *out_bytes);
 
 #ifdef __cplusplus
 }
