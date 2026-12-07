@@ -1,7 +1,7 @@
 /* hy4_dfly.h -- Tencent Hy4-Flash DFly2 Speculative Drafter (hy_v4_next_dfly, schema v1).
  *
- * Self-contained C99 header implementing the exact official DFly2 drafter architecture
- * matching llama.cpp's hy-v4-next-dfly.cpp / hy-v4-next-dfly.h / llama-dfly.h:
+ * Self-contained C99 header implementing the official DFly2 drafter architecture
+ * (Tencent's hy4-flash_dfly checkpoint and its config):
  *   - GGUF loader (hy4-flash_dfly_Q8_0.gguf, 92 tensors: 16/layer x 5 + 12 global) via
  *     gguf.h + ggml_quants.h (supports F32, F16, BF16, Q8_0, and all ggml quant types).
  *   - Borrows token_embd and output (LM head) from the bound hy_v4_flash target model.
@@ -170,7 +170,7 @@ static inline void hy4_dfly_rms_norm(float *out, const float *x, const float *w,
     }
 }
 
-/* Standard interleaved RoPE (norm_adjacent / LLAMA_ROPE_TYPE_NORM): pairs (2j, 2j+1). */
+/* Interleaved RoPE (norm_adjacent): pairs (2j, 2j+1). */
 static inline void hy4_dfly_rope_adjacent(float *x, int rope_dim, int pos, float theta) {
     int half = rope_dim / 2;
     for (int j = 0; j < half; j++) {

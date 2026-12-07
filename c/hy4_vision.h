@@ -1,14 +1,14 @@
 /* hy4_vision.h -- Hy4-Flash Vision Tower (SigLIP2-shaped ViT + rmsnorm_mlp_adapter 2x2 merger).
  *
- * Ground-truth specification from tencent/Hy4-Flash config.json, llama.cpp
- * tools/mtmd/models/hy-v4-flash.cpp, and conversion/hy_v4_flash_vision.py:
+ * Ground-truth specification from tencent/Hy4-Flash config.json and Tencent's reference
+ * vision tower (transformers' hy_v4_flash):
  *
  *   Encoder (SigLIP2-shaped ViT, 27 blocks, hidden=1152, heads=16, inter=4304, patch=16):
  *     1. Patch embedding: Conv2d(3 -> 1152, k=16, s=16) + bias.
  *     2. Learned 2D position embeddings: 128x128 grid (max_image_size / patch_size),
  *        bilinearly resampled to (ph, pw) using HunyuanVL scale factor
  *        sf = (target + 0.1) / grid_size (align_corners=false).
- *     3. Optional 2D RoPE (disabled by default per hy-v4-flash.cpp / hy_v4_flash_vision.py;
+ *     3. Optional 2D RoPE (disabled by default in the reference;
  *        supported when cfg.use_rope_2d != 0 with rope_2d_theta=10000, rope_2d_percent=1.0).
  *     4. Pre-norm Transformer blocks:
  *          LayerNorm(eps=1e-5) -> Biased Multi-Head Bidirectional Self-Attention -> Residual

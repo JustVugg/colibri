@@ -5,10 +5,11 @@ for end-to-end oracle and protocol verification:
   2. int4g64/        -- Colibri native int4g64 safetensors (via convert_hy4_flash_int4.py)
   3. gguf_std/       -- Standard GGUF (Q4_K experts, Q8_0 dense, F16 embd/engram, F32 norms/iHC)
   4. gguf_angelslim/ -- AngelSlim GGUF (IQ2_XXS + NVFP4 + Q4_K experts, BF16 dense/embd), split in two
-     parts like AngelSlim's files: part 2 holds only the Engram table as mainline ggml type 43
+     parts like AngelSlim's files: part 2 holds only the Engram table as the GGUF table's plain type 43
      (F8_E4M3, one byte per value), which colibri's own type 43 (MXFP8) cannot hold
 
-Also runs a pure-Python NumPy mathematical oracle matching hy-v4-flash.cpp and writes
+Also runs a pure-Python NumPy mathematical oracle following Tencent's reference
+(transformers' modeling_hy_v4_flash.py) and writes
 oracle_ref.json with exact F32 logits for the test prompt.
 """
 import argparse
@@ -36,7 +37,7 @@ GGML_Q4_K = 12
 GGML_IQ2_XXS = 16
 GGML_BF16 = 30
 GGML_NVFP4 = 40
-GGML_F8_E4M3_MAINLINE = 43   # mainline llama.cpp's id; colibri's 43 is MXFP8 (gguf.h tells them apart by size)
+GGML_F8_E4M3_PLAIN = 43   # the GGUF type table's plain E4M3; colibri's 43 is MXFP8 (gguf.h tells them apart by size)
 
 # GGUF metadata value types
 GT_UINT32 = 4
@@ -310,7 +311,7 @@ def write_gguf(path: Path, kvs: list[tuple], tensors: list[tuple[str, tuple, int
                 f.write(b"\x00" * tpad)
 
 
-# ---------- Pure-Python NumPy Oracle (exact match to hy-v4-flash.cpp) ----------
+# ---------- Pure-Python NumPy Oracle (Tencent's reference, modeling_hy_v4_flash.py) ----------
 
 def np_rms_norm(x: np.ndarray, w: np.ndarray | None, eps: float) -> np.ndarray:
     x64 = x.astype(np.float64)
@@ -383,8 +384,8 @@ def run_oracle_f32(cfg: dict, sidecar: dict, weights: dict[str, np.ndarray], pro
 
         for l in range(L):
             lp = f"model.layers.{l}."
-            # Engram
-            if l in eng_layers:
+            # Engram (the reference adds nothing where the token is the pad token)
+            if l in eng_layers and prompt_ids[pos] != tcfg["engram_pad_id"]:
                 e = eng_layers[l]
                 n_gram = sidecar["max_ngram_size"]
                 n_eh = sidecar["n_heads"]
@@ -877,8 +878,8 @@ def make_all(outdir: Path, seed: int = 2026):
                 return GGML_NVFP4, quant_nvfp4(arr)
             if gtype == GGML_IQ2_XXS:
                 return GGML_IQ2_XXS, quant_iq2_xxs(arr)
-            if gtype == GGML_F8_E4M3_MAINLINE:
-                return GGML_F8_E4M3_MAINLINE, quant_f8_e4m3(arr)
+            if gtype == GGML_F8_E4M3_PLAIN:
+                return GGML_F8_E4M3_PLAIN, quant_f8_e4m3(arr)
             raise ValueError(gtype)
 
         dense_t = GGML_Q8_0 if mode == "std" else GGML_BF16
@@ -973,8 +974,8 @@ def make_all(outdir: Path, seed: int = 2026):
             write_gguf(gguf_path, kvs, gt)
         else:
             # AngelSlim's layout: part 2 is the Engram table alone, ending the file with no padding
-            # (numel is a multiple of 32), stored as mainline type 43 at one byte per value
-            t, b = enc(weights["engram.embed.weight"], GGML_F8_E4M3_MAINLINE)
+            # (numel is a multiple of 32), stored as the GGUF table's plain type 43 at one byte per value
+            t, b = enc(weights["engram.embed.weight"], GGML_F8_E4M3_PLAIN)
             write_gguf(gguf_path.with_name(gguf_path.stem + "-00001-of-00002.gguf"), kvs, gt)
             write_gguf(gguf_path.with_name(gguf_path.stem + "-00002-of-00002.gguf"), [],
                        [("per_layer_token_embd.weight", weights["engram.embed.weight"].shape, t, b)])

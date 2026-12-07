@@ -5,9 +5,9 @@ groups of 16 rows. A file that declares one is read as if it already were interl
 whose rows are not a multiple of 16 is then read past its bytes (gq_r16_dequant_row reads a
 whole group). gguf.h must refuse those ids like any other type it cannot hold.
 
-GQ_F8_E4M3 (44) is the engine's own id for mainline llama.cpp's type 43 (plain F8_E4M3, a byte a
+GQ_F8_E4M3 (44) is the engine's own id for the GGUF table's plain type 43 (plain F8_E4M3, a byte a
 value), told apart from colibri's 43 (MXFP8, 33 bytes per 32) by the room the tensor has up to the
-next tensor or the end of the file. A file may not declare 44: mainline's next type will be 44.
+next tensor or the end of the file. A file may not declare 44: the table's next type will be 44.
 """
 import os
 from pathlib import Path

@@ -183,7 +183,7 @@ class GGMLTypeTableTest(unittest.TestCase):
             gguf_reader.GGML_TYPE_Q1_0: (128, 18),
             gguf_reader.GGML_TYPE_Q2_0: (64, 18),
             gguf_reader.GGML_TYPE_MXFP8: (32, 33),
-            # not a file's id (refused when a file declares it): mainline's 43 at a byte a value
+            # not a file's id (refused when a file declares it): the table's plain 43 at a byte a value
             gguf_reader.GGML_TYPE_F8_E4M3: (32, 32),
         }
 
@@ -266,7 +266,7 @@ class GGUFRefusalTest(unittest.TestCase):
             return [(t["type_name"], t["nbytes"]) for t in r.tensors]
 
     def test_type_43_at_a_byte_a_value_is_f8_e4m3(self):
-        # mainline llama.cpp's type 43 (AngelSlim's Hy4 Engram table) next to colibri's MXFP8
+        # the GGUF table's plain type 43 (AngelSlim's Hy4 Engram table) next to colibri's MXFP8
         n, mx = 96 * 64, 96 * 64 * 33 // 32
         self.assertEqual(self._type43([(b"e", (96, 64), 43, 0)], n), [("F8_E4M3", n)])
         self.assertEqual(self._type43([(b"e", (96, 64), 43, 0)], mx), [("MXFP8", mx)])

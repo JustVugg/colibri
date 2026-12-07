@@ -141,7 +141,7 @@ static const gq_type_info GQ_TYPES[GQ_TYPE_MAX] = {
     [GQ_Q1_0]    = { "Q1_0",    128, 18, 1 },
     [GQ_Q2_0]    = { "Q2_0",    64,  18, 1 },
     [GQ_MXFP8]   = { "MXFP8",   32,  33, 1 },   /* unsloth's DeepSeek V4.1 Engram tables (UD-IQ3_S, UD-Q3_K_XL and up) */
-    [GQ_F8_E4M3] = { "F8_E4M3", 32,  32, 1 },   /* mainline llama.cpp's type 43, read as such by gguf.h (AngelSlim's Hy4 Engram table) */
+    [GQ_F8_E4M3] = { "F8_E4M3", 32,  32, 1 },   /* the GGUF type table's 43, read as such by gguf.h (AngelSlim's Hy4 Engram table) */
 };
 
 /* Not GGUF types: a block type's rows interleaved in groups of 16 (gq_r16_*, below), made by
@@ -547,7 +547,7 @@ GQ_EXACT_FN static void gq_blk_mxfp8(const uint8_t *b, float *y) {
     const float d = gq_e8m0(b[0]);
     for (int j = 0; j < 32; j++) y[j] = gq_e4m3(b[1 + j]) * d;
 }
-/* plain E4M3, no block scale: mainline llama.cpp's type 43 (gguf.h tells it from MXFP8 by its size) */
+/* plain E4M3, no block scale: the GGUF type table's 43 (gguf.h tells it from MXFP8 by its size) */
 GQ_EXACT_FN static void gq_blk_f8_e4m3(const uint8_t *b, float *y) {
     GQ_EXACT_BEGIN
     for (int j = 0; j < 32; j++) y[j] = gq_e4m3(b[j]);

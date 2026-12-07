@@ -1,6 +1,6 @@
 /* hy4_flash.c -- Tencent Hy4-Flash (hy_v4_flash, 220B-A12B) native C99 engine.
  *
- * Architecture (exact forward pass matching llama.cpp's hy-v4-flash.cpp):
+ * Architecture (the forward pass of Tencent's reference, transformers' modeling_hy_v4_flash.py):
  *   - iHC (Identity Hyper-Connections): hc_mult=4 parallel residual streams,
  *     per-sublayer pre/post gating + final hc_head reduction, sandwich RMSNorms
  *     (post_proj_norm, post_fc2_norm).
@@ -114,7 +114,7 @@ static void rms_norm(float *out, const float *x, const float *w, int n, float ep
     }
 }
 
-/* Standard interleaved RoPE (LLAMA_ROPE_TYPE_NORM): rotates adjacent pairs (2*j, 2*j + 1). */
+/* Interleaved RoPE: rotates adjacent pairs (2*j, 2*j + 1). */
 static void rope_neox(float *x, int rope_dim, int pos, float theta) {
     int half = rope_dim / 2;
     for (int j = 0; j < half; j++) {
@@ -1786,7 +1786,8 @@ static void apply_ffn(Model *m, Layer *ly, const float *cur, float *out, int lay
 
 /* S tokens at positions m->pos.. through every layer, layer by layer (the batched prompt
  * read: chunks of m->rows_cap). The logits of the last row when logits_out. On the CPU a
- * chunk gives the bits of the same tokens read one at a time. */
+ * chunk of up to 8 rows gives the bits of the same tokens read one at a time; from 9 rows a
+ * GGUF's matrices take the shared batched kernel, whose sums round differently. */
 static void forward_rows(Model *m, const int *toks, int S, float *logits_out) {
     const Cfg *c = &m->c;
     const int pos0 = m->pos, D = c->dim, HC = c->hc_mult;

@@ -9,7 +9,7 @@
  *   - hy4c_ihc_pre_k            : 4-stream iHC pre-mix (RMSNorm + optional fn + sigmoid gate + stream mix)
  *   - hy4c_ihc_post_k           : 4-stream iHC post residual add
  *   - hy4c_ihc_head_k           : 4-stream iHC final head reduction
- *   - hy4c_rope_interleaved_k   : Standard interleaved RoPE (LLAMA_ROPE_TYPE_NORM) for q_pe & k_pe
+ *   - hy4c_rope_interleaved_k   : Interleaved RoPE (adjacent pairs) for q_pe & k_pe
  *   - hy4c_kv_cache_write_k     : Write latent [kv_cmpr | k_pe] into linear or SWA ring KV cache
  *   - hy4c_mla_decode_k         : Absorbed Gated-MLA / SWA / DSA decode attention with learnable sink
  *                                 and fused single-pass online softmax
@@ -262,7 +262,7 @@ __global__ void hy4c_ihc_head_k(const float *__restrict__ x_hc,
     }
 }
 
-/* ---- 2. Standard Interleaved RoPE (LLAMA_ROPE_TYPE_NORM) -------------------- */
+/* ---- 2. Interleaved RoPE (adjacent pairs) ------------------------------------ */
 
 /* hy4c_rope_interleaved_k:
  *   Rotates adjacent pairs (2*j, 2*j + 1) for both q_pe ([nh, rope_dim] with

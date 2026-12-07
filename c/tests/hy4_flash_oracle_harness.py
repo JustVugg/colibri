@@ -226,8 +226,11 @@ def main():
                 diff = float(np.max(np.abs(got - one)))
                 print(f"[chunk:{tag:14s}] COLI_PREFILL_CHUNK={chunk:2s} vs 1: max_abs_diff={diff:.3e}")
                 if cuda or int(chunk) > 8:
+                    # from 9 rows a GGUF's matrices take the shared batched CPU kernel, whose sums
+                    # round differently from the one-row kernel: the same answer, not the same bits
                     assert int(np.argmax(got)) == int(np.argmax(one)), f"[{tag}] chunk {chunk} argmax differs"
-                    assert cuda or diff < 1e-3, f"[{tag}] chunk {chunk} max_abs_diff {diff:.3e} >= 1e-3"
+                    near = diff < 1e-3 or (tag.startswith("gguf") and cosine(got, one) >= 0.9999)
+                    assert cuda or near, f"[{tag}] chunk {chunk} max_abs_diff {diff:.3e}, cosine {cosine(got, one):.6f}"
                 else:
                     assert np.array_equal(got, one), f"[{tag}] chunk {chunk} is not bit-identical to chunk 1"
 

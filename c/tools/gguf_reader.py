@@ -62,7 +62,7 @@ GGML_TYPE_MXFP4 = 39
 GGML_TYPE_NVFP4 = 40
 GGML_TYPE_Q1_0 = 41
 GGML_TYPE_Q2_0 = 42
-GGML_TYPE_F8_E4M3 = 44  # not a file's id: mainline's type 43 as gguf.h reads it (see GGUFReader)
+GGML_TYPE_F8_E4M3 = 44  # not a file's id: the GGUF table's plain type 43 as gguf.h reads it (see GGUFReader)
 GGML_TYPE_MXFP8 = 43   # blocks of 32: an E8M0 exponent, 32 E4M3 (unsloth's DeepSeek V4.1 Engram tables)
 
 GGML_TYPE_RAW = {
@@ -336,7 +336,7 @@ class GGUFReader:
                     "%s: tensor %r has %d dims (max 8)" % (self.path, name, n_dims))
             dims = [self._read_u64("tensor dim") for _ in range(n_dims)]
             ggml_type = self._read_u32("tensor type")
-            if ggml_type == GGML_TYPE_F8_E4M3:   # the reader's own id for mainline's 43, never a file's
+            if ggml_type == GGML_TYPE_F8_E4M3:   # the reader's own id for the plain type 43, never a file's
                 raise GGUFError("%s: tensor %r: unsupported ggml type %d" % (self.path, name, ggml_type))
             offset = self._read_u64("tensor offset")
             if name in self._tensor_index:
@@ -364,7 +364,7 @@ class GGUFReader:
                 raise GGUFError(
                     "%s: tensor %r: %s" % (self.path, tensor["name"], exc)) from exc
             absolute = self._data_base + tensor["offset"]
-            # type 43 is MXFP8 here but plain F8_E4M3 in mainline llama.cpp (AngelSlim's Hy4 Engram
+            # type 43 is MXFP8 here but plain F8_E4M3 in the GGUF type table (AngelSlim's Hy4 Engram
             # table): one whose bytes up to the next tensor (or EOF) hold it at a byte a value plus
             # less than one alignment of padding is E4M3, the rule gguf.h applies
             if tensor["ggml_type"] == GGML_TYPE_MXFP8:
