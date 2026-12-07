@@ -5957,7 +5957,7 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     nullptr /* ink2_prefill_moe_vm_prep */,
     nullptr /* ink2_prefill_moe_vm_scatter */,
     nullptr /* ink2_dense_q8_repack */,
-    nullptr /* relattn_kv16_set */,
+    cc_relattn_kv16_set,
     nullptr /* ink2_kv_sconv_prep_pf_h */,
     nullptr /* ink2_kv_dconv_prep_pf_h */,
     nullptr /* ink2_f32_to_f16 */,
