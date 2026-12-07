@@ -1683,12 +1683,14 @@ memInfo.free:                     23.50 GB (97%)
             self.assertTrue(model["qwen38_int4_experts"])
             self.assertEqual((model["per_cap_bytes"], model["expert_bytes"],
                               model["expert_fixed_bytes"]), (112, 224, 0))
-            # the engine's tier declines int4 experts, so nothing is planned on the GPU
-            self.assertEqual(plan["tiers"]["vram"]["devices"], [])
-            self.assertNotIn("COLI_CUDA", environment_for_plan(plan))
-            with self.assertRaisesRegex(ValueError, "run on the CPU"):
-                build_plan(self.model, context=64, gpu_indices=[0], available_memory=16 * GB,
-                           available_disk=16 * GB, gpus=[gpu])
+            self.assertEqual(model["qwen38_sidecar"], "int4g64")
+            # the engine's CUDA tier takes a whole int4-g64 sidecar (its int4 mode): the card
+            # is planned as for the FP8 experts, and the environment names it
+            self.assertEqual([device["index"] for device in plan["tiers"]["vram"]["devices"]], [0])
+            self.assertEqual(environment_for_plan(plan)["COLI_CUDA"], "1")
+            selected = build_plan(self.model, context=64, gpu_indices=[0], available_memory=16 * GB,
+                                  available_disk=16 * GB, gpus=[gpu])
+            self.assertEqual([device["index"] for device in selected["tiers"]["vram"]["devices"]], [0])
             # what the engine would not use is not priced: FP8 forced, or a
             # conversion still running
             os.environ["Q38_EXPERT_INT4"] = "0"
@@ -1721,6 +1723,15 @@ memInfo.free:                     23.50 GB (97%)
             plan = build_plan(self.model, context=64, available_memory=16 * GB, available_disk=16 * GB, gpus=[])
             self.assertTrue(plan["model"]["qwen38_int4_experts"])
             self.assertEqual((plan["model"]["per_cap_bytes"], plan["model"]["expert_bytes"]), (60, 120))
+            # the CUDA tier stays off with a low-bit sidecar: no card is planned, and asking for one is refused
+            gpu = {"index": 0, "name": "unrelated", "total_bytes": 16 * GB,
+                   "free_bytes": 14 * GB, "unified_memory": True}
+            plan = build_plan(self.model, context=64, available_memory=16 * GB, available_disk=16 * GB, gpus=[gpu])
+            self.assertEqual(plan["tiers"]["vram"]["devices"], [])
+            self.assertNotIn("COLI_CUDA", environment_for_plan(plan))
+            with self.assertRaisesRegex(ValueError, "int2g32 experts .* run on the CPU"):
+                build_plan(self.model, context=64, gpu_indices=[0], available_memory=16 * GB,
+                           available_disk=16 * GB, gpus=[gpu])
             os.environ.pop("Q38_EXPERT_INT2")
             (self.model / "experts-int3g16").mkdir()
             (self.model / "experts-int3g16" / "index.json").write_text(

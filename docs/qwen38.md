@@ -59,6 +59,28 @@ turns at 131072 positions with `--vram 8` kept the chain on the card at 30-50 to
 DFlash2 drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2))
 accepted 1.73 tokens a forward against the MTP head's 1.59 (3.54 against 2.06 on code).
 
+**The official FP8 with our int4-g64 experts.** `tools/convert_qwen38_experts_int4.py` converts Qwen4's FP8
+checkpoint as it does Qwen3.8's ([below](#routed-experts-as-int4-g64)): on machine D it wrote the 10,240
+experts in 232 s, 16.9 GiB (1.69 MiB an expert against 3.00 MiB in FP8), with a relative L2 error of 11-13%
+per matrix and 17.4% for the worst one. Teacher-forced over four 512-token chunks of the repository's docs
+(8 prompt tokens, 504 scored) the int4 experts cost +0.023 nats a token on the CPU, 2.0869 against 2.0636
+(one chunk lower, three higher); on the CUDA tier the int4 run scores 2.0700. Decode tok/s, the same four
+prompts and the same binary for both columns:
+
+| | official FP8 | official FP8, int4-g64 experts |
+|---|---|---|
+| CUDA chain, the card as it comes | 16.6-43.8 | 69.8-76.7 |
+| CUDA, `--vram 8` (2.75 GB of it for the experts) | 15.0-24.2 | 15.2-19.8 |
+| Vulkan | 23.7-26.5 | 68.3-77.0 |
+| Vulkan, an 8 GiB expert tier (`COLI_VK_TIER_GB=8`) | 21.7-24.8 | 59.1-67.5 |
+| CPU | 8.2-10.8 | 11.0-14.8 |
+
+The int4 experts all but fit the 24 GB card (9,619 of 10,240 on the CUDA tier, every one on Vulkan's), the
+FP8 ones do not. Before, the CUDA tier took FP8 experts only and ran the int4 ones on the CPU under
+`COLI_CUDA=1` (10.9-14.3 tok/s). With little room for experts the Vulkan tier is the faster one: its host pool
+lets the card read the experts it leaves from RAM, where the CUDA tier computes them on the CPU, so a build
+with both hands the sidecar to Vulkan by default ([the sidecar on the CUDA tier](#the-int4-g64-sidecar-on-the-cuda-tier)).
+
 **Pictures** run on the card as Qwen3.6's do: the tower's blocks on the CUDA card
 (`COLI_CUDA_VISION=0` keeps them on the CPU) and the CUDA and Vulkan chains turn a picture's rows by
 their 3D positions (interleaved M-RoPE), so the prompt and the answer stay on the card; the MTP head and
@@ -303,7 +325,8 @@ Optional. Decode waits on routed experts: a miss is a disk read, and how many
 experts fit in the cache decides how often that happens.
 `tools/convert_qwen38_experts_int4.py` rewrites them as int4 with one f32 scale
 per 64 inputs into `<model>/experts-int4g64/`, next to the FP8 shards, which it
-only reads; qwen38 picks the directory up by itself.
+only reads; qwen38 picks the directory up by itself. It converts Qwen4-35B-A3B's
+FP8 checkpoint the same way ([its numbers](#qwen4-35b-a3b)).
 
 ```sh
 python3 c/tools/convert_qwen38_experts_int4.py --model ~/Models/Qwen3.8-Flash-Next-FP8 --plan
@@ -389,12 +412,16 @@ prefill batch and `COLI_MAP_EXPERTS=1`. The startup line names the expert
 representation, the bytes of one expert, what the cache costs full at the
 given cap, and how many experts per layer the RAM available at that moment
 would hold. `coli plan` and `--auto-tier` size the cache cap with the
-sidecar's records and plan no VRAM for them: the CUDA expert tier streams FP8
-experts only, and with int4 experts it stays off, trunk included. A build with
+sidecar's records, and the card with them for a whole int4-g64 sidecar (no VRAM
+for a low-bit one, where `--gpu` and `--vram` are refused). The CUDA expert tier takes a whole
+int4-g64 sidecar ([below](#the-int4-g64-sidecar-on-the-cuda-tier)); with a low-bit
+sidecar or a partial int4 one it stays off, trunk included. A build with
 Vulkan too (`VK=1 CUDA=1`, what `coli setup` builds on an NVIDIA card) hands the
 sidecar's experts (int4-g64 and the low-bit ones) to the Vulkan tier and its dense
-chain, on the same card, when `COLI_CUDA=1` and `COLI_VULKAN` is unset;
-`COLI_VULKAN=0` keeps them on the CPU. On an RTX PRO 4000 (24 GB) with 62 GB of
+chain, on the same card, when `COLI_CUDA=1` and `COLI_VULKAN` is unset: its host pool
+serves the experts the card leaves, which the CUDA tier computes on the CPU.
+`COLI_VULKAN=0` gives a whole int4-g64 sidecar to the CUDA tier and keeps the
+low-bit ones on the CPU. On an RTX PRO 4000 (24 GB) with 62 GB of
 RAM, the release with the int4-g64 sidecar (64 GiB of experts), a 215-token prompt
 and 128 tokens, runs 2 to 4: 100-102 / 23.7-24.9 tok/s (prefill / decode) with the
 handoff, as with `COLI_VULKAN=1`; 9-18 / 6.3-6.8 with the experts on the CPU; and
@@ -408,8 +435,9 @@ scaled by 3, so that they move the logits beyond the oracle's tolerance) and
 gates on the int4 matmul against a dequantized f32 reference, the converter's
 round trip against the FP8 source, the engine reproducing the float32
 reference of the dequantized sidecar through every expert path with the last
-logits identical to the bit across them, and the CUDA tier declining the int4
-experts on the fake backend.
+logits identical to the bit across them, and the CUDA tier taking the int4
+experts on the fake backend (its int4 mode, planar sources, each expert copied
+inside the call) with the reference still reproduced.
 
 ### The sidecar on several drives
 
@@ -735,6 +763,26 @@ the wall time does not move. The parity holds, the plumbing is exercised on a
 real checkpoint, and the honest summary is: on a machine of this class the
 expert tier is not where Qwen3.8's decode time is. The dense trunk (a third of
 the token) and the expert reads (another third, a RAM-cap question) are.
+
+### The int4-g64 sidecar on the CUDA tier
+
+With a whole int4-g64 sidecar ([above](#routed-experts-as-int4-g64)) and `COLI_CUDA=1`, in a
+build without Vulkan or with `COLI_VULKAN=0`, the tier runs in its int4 mode, Qwen3.6's: a
+scale per 64 inputs, fed the planar blocks a RAM slot holds (`qt_source_planar`). It copies
+each expert inside `qt_note` (`qt_note_copies`), as it does FP8 ones: the RAM cache recycles
+its slots, and a slot the CPU keeps interleaved by 16 comes back through a buffer of the
+thread's. The warm start reads the sidecar's records, the history's most used first
+(`.coli_usage`; `COLI_CUDA_TIER_WARM=0` turns it off), and the CUDA chain is on by default with
+a decode step's routed experts in the frame. On Qwen4-35B-A3B the card holds 9,619 of the
+10,240 experts after the trunk and the chain, and decodes at 69.8-76.7 tok/s
+([numbers](#qwen4-35b-a3b)).
+
+The experts the card does not hold are the CPU's: the chain's host pool takes a GGUF's blocks
+only so far. With a small allowance (`--vram 8`: 2.75 GB of experts) the step waits on the
+CPU, and the Vulkan tier, whose host pool serves the experts the card leaves, is the faster
+one; a build with both keeps handing the sidecar to Vulkan by default for that reason, and for
+the Qwen3.8 release, whose 64 GiB of int4 experts are mostly off the card. The low-bit sidecars
+and a partial int4 one keep the CUDA tier off.
 
 ### The dense trunk in VRAM (stage 1)
 

@@ -5,6 +5,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- **Our int4-g64 experts on Qwen3.8's CUDA tier, and for Qwen4-35B-A3B.**
+  `tools/convert_qwen38_experts_int4.py` writes Qwen4's official FP8 experts as int4 with a scale per 64
+  inputs: 16.9 GiB against 30, in 232 s on an i5-13500, for +0.023 nats a token (+1.1%) teacher-forced on
+  the CPU. The CUDA tier took FP8 experts only and left a sidecar's on the CPU; it now takes a whole int4-g64
+  sidecar in its int4 mode, copying each expert as it passes, with its warm start from the sidecar and the
+  CUDA chain on by default; `coli plan`, `--gpu` and `--vram` plan the card for it. On an RTX PRO 4000 Qwen4's int4 experts all but fit the card: 69.8-76.7 tok/s
+  with CUDA against 16.6-43.8 with the FP8 experts and 10.9-14.3 before, 68.3-77.0 with Vulkan against
+  23.7-26.5, 11.0-14.8 on the CPU against 8.2-10.8. A build with Vulkan too still hands the sidecar to the
+  Vulkan tier, whose host pool serves the experts the card leaves; `COLI_VULKAN=0` gives it to the CUDA tier
+  ([qwen38.md](docs/qwen38.md#the-int4-g64-sidecar-on-the-cuda-tier)).
+
 ## [2.4.0] - 2026-12-06
 
 ### Added
