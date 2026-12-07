@@ -4426,20 +4426,61 @@ static int sample_logits(const float *logit, int n, float temp, float top_p) {
     int best = 0;
     for (int i = 1; i < n; i++) if (logit[i] > logit[best]) best = i;
     if (temp <= 0.f) return best;
-    PI *c = malloc((size_t)n * sizeof(PI));
-    double sum = 0;
-    for (int i = 0; i < n; i++) {
-        c[i].p = expf((logit[i] - logit[best]) / temp);
-        c[i].i = i; sum += c[i].p;
+    const float max_l = logit[best];
+    if (top_p <= 0.f || top_p >= 1.f) {
+        double sum = 0.0;
+        for (int i = 0; i < n; i++) sum += expf((logit[i] - max_l) / temp);
+        double r = rng_next() * sum, run = 0.0;
+        int pick = best;
+        for (int i = 0; i < n; i++) {
+            run += expf((logit[i] - max_l) / temp);
+            if (run >= r) { pick = i; break; }
+        }
+        return pick;
     }
-    qsort(c, n, sizeof(PI), pi_desc);
-    double cut = (top_p > 0.f && top_p < 1.f) ? top_p * sum : sum;
-    double acc = 0; int k = 0;
-    while (k < n && acc < cut) acc += c[k++].p;
-    double r = rng_next() * acc, run = 0;
+    /* Nucleus sampling (0 < top_p < 1): filter to p >= 1e-6 * best_p (best_p == 1.f)
+     * so qsort only runs on the plausible tail instead of the full vocabulary. */
+    PI stack_buf[1024];
+    PI *c = stack_buf;
+    int cap = (int)(sizeof(stack_buf) / sizeof(stack_buf[0]));
+    int m = 0;
+    double sum = 0.0, cand_sum = 0.0;
+    const float thresh = 1e-6f;
+    for (int i = 0; i < n; i++) {
+        float p = expf((logit[i] - max_l) / temp);
+        sum += p;
+        if (p >= thresh) {
+            if (m == cap) {
+                int ncap = cap * 2;
+                if (ncap > n) ncap = n;
+                PI *nc = (c == stack_buf) ? malloc((size_t)ncap * sizeof(PI))
+                                          : realloc(c, (size_t)ncap * sizeof(PI));
+                if (!nc) { if (c != stack_buf) free(c); return best; }
+                if (c == stack_buf) memcpy(nc, stack_buf, (size_t)m * sizeof(PI));
+                c = nc; cap = ncap;
+            }
+            c[m].p = p; c[m].i = i; m++;
+            cand_sum += p;
+        }
+    }
+    double cut = (double)top_p * sum;
+    if (cand_sum < cut) {
+        if (c != stack_buf) free(c);
+        c = malloc((size_t)n * sizeof(PI));
+        if (!c) return best;
+        for (int i = 0; i < n; i++) {
+            c[i].p = expf((logit[i] - max_l) / temp);
+            c[i].i = i;
+        }
+        m = n;
+    }
+    if (m > 1) qsort(c, (size_t)m, sizeof(PI), pi_desc);
+    double acc = 0.0; int k = 0;
+    while (k < m && acc < cut) acc += c[k++].p;
+    double r = rng_next() * acc, run = 0.0;
     int pick = c[0].i;
     for (int i = 0; i < k; i++) { run += c[i].p; if (run >= r) { pick = c[i].i; break; } }
-    free(c);
+    if (c != stack_buf) free(c);
     return pick;
 }
 
