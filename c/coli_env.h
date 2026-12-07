@@ -400,6 +400,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_TEMP", CE_FLOAT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_MIMO | CE_HY4, CE_LAUNCHER, NULL},
     {"COLI_TIER_PF_ASYNC", CE_BOOL, CE_GLM53 | CE_DSV41, 0, NULL},
     {"COLI_TIMERS",                      CE_STR   , CE_QWEN | CE_QWEN38                             , 0             , NULL},
+    {"COLI_TOK_FAST", CE_BOOL, CE_ALL | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_MIMO | CE_LAYA | CE_QWENIMAGE, 0, NULL},
     {"COLI_TRAIN_METAL_MIN", CE_INT, 0, 0, NULL},
     {"COLI_TRUNK_PROBE", CE_BOOL, CE_QWEN, 0, NULL},
     {"COLI_TUI_SIXEL", CE_STR, 0, 0, NULL},

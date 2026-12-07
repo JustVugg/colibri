@@ -574,6 +574,7 @@ These backend settings are for kernel testing and tuning. A profile default foll
 | `COLI_CUDA_ASYNC_DOWN` | on when eligible | Allow large device-to-host copies on the copy stream. Zero disables this path. |
 | `COLI_CUDA_ATTN_LONG_PLAIN` | unset | Setting this variable, even to zero, bypasses the one-pass specialization for short continuations at long prefixes. |
 | `COLI_CUDA_CHAIN_BENCH` | unset | Select a CUDA chain benchmark. Its presence also makes several kernel settings refresh between calls. |
+| `COLI_TOK_FAST` | on | Every engine's tokenizer (`tok.h`): a cache of the pieces BPE has merged and a fast scan for the added tokens; the same ids. `0` turns both off. |
 | `COLI_CUDA_CHAIN_TEST` | unset | Its presence, including a value of zero, enables test-mode kernel selection. |
 | `COLI_CUDA_DENSE_BM` | automatic | Override the tile size or kernel mode of eligible dense Tensor Core projections. |
 | `COLI_CUDA_DENSE_I8` | profile | Allow INT8 dense Tensor Core projection. A chain test without a benchmark defaults to off. |
