@@ -3156,6 +3156,7 @@ static void ink_vk_tier_start(Model *m) {
 static size_t ink2cc_plan_bytes(const Model *m);   /* inkling2_cuchain.h */
 static int ink2cc_wanted(const Cfg *c);             /* inkling2_cuchain.h */
 static ColiCudaTensor *ink2cc_mat(Wt *w, int I, int O);   /* inkling2_cuchain.h */
+static void ink2cc_sync_host(Model *m);             /* inkling2_cuchain.h */
 /* Inkling-2 from a GGUF on the CUDA build: the attention's block-format matrices and the head on
  * the device as the file has them (cuda_bd.cuh; matmul_w reads W.cut), before the tier measures
  * what memory is left. The backend's bf16 path (load_w) takes none of them. */
@@ -3885,7 +3886,7 @@ static void ink_seq_swap(Model *m, InkSeq *q);
 #endif
 #ifdef COLI_CUDA
 #include "cuda_chain.h"
-#include "kv16.h"            /* kv16_pack: the float16 mirrors (COLI_CUDA_KV16) */
+#include "kv16.h"            /* kv16_pack / kv16_to: the float16 mirrors (COLI_CUDA_KV16) */
 #include "inkling2_cuchain.h"   /* COLI_CUDA_CHAIN: Inkling-2's on a CUDA device */
 #endif
 
@@ -3944,6 +3945,9 @@ static void ink_pin_state_free(void *v){
 }
 
 static InkPinState *ink_pin_state_save(Model *m, InkPinState *reuse){
+#ifdef COLI_CUDA
+    ink2cc_sync_host(m);
+#endif
     Cfg *c = &m->c;
     InkPinState *st = reuse;
     if (st && st->n_layers != c->n_state) { ink_pin_state_free(st); st = NULL; }
@@ -3960,9 +3964,6 @@ static InkPinState *ink_pin_state_save(Model *m, InkPinState *reuse){
             }
         }
     }
-#ifdef COLI_CUDA
-    ink2cc_sync_cs(m);
-#endif
     for (int j = 0; j < 4; j++)
         for (int i = 0; i < c->n_state; i++)
             memcpy(st->cs[j][i], m->cs[j][i],
@@ -4127,7 +4128,7 @@ static void ink_seq_swap(Model *m, InkSeq *q) {
      * after. With places (ink2cc_conv_*) each conversation keeps its own on the card, ink2cc_mux_enter loads it: neither
      * (the Model may hold no conversation's arrays here, every one parked) */
     const int places = ink2cc_places_on(m);
-    if (!places) ink2cc_sync_cs(m);
+    if (!places) ink2cc_sync_host(m);
 #endif
     float **K = m->K, **V = m->V; int len = m->kv_len; kv_prefix p = m->kvp;
     m->K = q->K; m->V = q->V; m->kv_len = q->kv_len; m->kvp = q->kvp;
@@ -4206,6 +4207,9 @@ static void state_reset(Model *m) {
 static void kv_alloc(Model *m, int max_t) {
     Cfg *c = &m->c;
     if (m->K && max_t <= m->max_t) return;   /* reuse across prompts when big enough */
+#ifdef COLI_CUDA
+    if (m->K) ink2cc_sync_host(m);
+#endif
 
     /* GROW, DO NOT RESTART.
      *
@@ -4751,6 +4755,9 @@ static InkPsState *ink_ps_state_save(Model *m, size_t *bytes) {
  * host too) */
 static void ink_ps_save(Model *m, const int *ids, int P) {
     if (!ink_ps_on() || P < g_ink_ps.B || m->kvp.tainted || m->kv_len != P || !m->K) return;
+#ifdef COLI_CUDA
+    ink2cc_sync_host(m);
+#endif
     ColiPsPart *parts = (ColiPsPart *)malloc((size_t)2 * m->c.n_state * sizeof *parts + 1);
     if (!parts) return;
     const int np = ink_ps_parts(m, parts);

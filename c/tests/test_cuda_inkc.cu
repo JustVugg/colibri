@@ -9,16 +9,21 @@
  *   relattn a decode step's split over its positions (a block a tile of 128, then joined), up to 1500
  *   loopgate Inkling-2-Mini's loop gate (CC_EW_LOOPGATE), in place too, and the backend's CC_INK2_* bits
  * make CUDA=1 cuda-inkc-check */
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <ctime>
+#include <string>
 #include <vector>
 #include "../backend_cuda.h"
-#include "../cuda_chain.h"
+#include "../cuda_ink2_chain.h"
 #include "../kv16.h"
 
+
 static const ColiCudaChainOps *T;
+static const ColiCudaInk2ChainOps *L4;
 static int fails;
 static unsigned g_rng = 777;
 static unsigned rnd() { g_rng = g_rng * 1103515245u + 12345u; return (g_rng >> 8) & 0xffffff; }
@@ -174,6 +179,7 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
     CcBuf *all[] = {bq, bk, bv, bs, brr, bp, bt, bo};
     for (CcBuf *b : all) T->free(b);
 }
+
 
 static void test_relattn(int S, int pos_base, int window, int cap, int hd, int dr, int ext, int sink) {
     test_relattn_h(S, pos_base, window, cap, hd, dr, ext, sink, 4, 2);
@@ -386,12 +392,62 @@ static void test_loopgate(int rows, int D, int inplace) {
     T->free(ba); T->free(bb); T->free(bc); T->free(be); if (!inplace) T->free(by);
 }
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+static void test_public_attention(void);
+static void test_public_rows(void);
+static int test_single_fusions(void);
+
 int main(void) {
+#ifdef _WIN32
+    _putenv_s("COLI_CUDA_CHAIN_TEST", "1");
+#else
+    setenv("COLI_CUDA_CHAIN_TEST", "1", 1);
+#endif
+    int dev = 0;
+    if (!coli_cuda_init(&dev, 1)) { printf("cuda-inkc-check: no CUDA device\n"); return 1; }
     T = coli_cuda_chain_ops();
     if (!T || !T->init(0) || !T->ready()) { printf("cuda-inkc-check: no CUDA chain on this machine\n"); return 1; }
     if (T->size < offsetof(ColiCudaChainOps, ink2_dconv) + sizeof T->ink2_dconv || !T->sconv || !T->relattn) {
         printf("cuda-inkc-check: the module has no Inkling ops\n"); return 1;
     }
+    if (coli_cuda_ink2_chain_ops(1u)) { puts("FAIL accepted the incompatible private v1 table"); return 1; }
+    L4 = coli_cuda_ink2_chain_ops(CC_INK2_CHAIN_VERSION);
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    if (L4) { printf("hip-inkc-check: unexpected NVIDIA extension\n"); return 1; }
+    test_public_attention();
+    test_public_rows();
+    printf(fails ? "hip-inkc-check: %d FAILED\n" : "hip-inkc-check: public ops passed\n", fails);
+    return fails ? 1 : 0;
+#endif
+    if (!L4 || L4->size < sizeof *L4) {
+        printf("cuda-inkc-check: missing separate public and private Inkling-2 attention launchers\n"); return 1;
+    }
+    test_public_attention();
+    test_public_rows();
+    return test_single_fusions();
+}
+
+static void test_public_attention(void) {
     printf("sconv\n");
     test_sconv(37, 4, 3, 1); test_sconv(6144, 4, 1, 1); test_sconv(9, 1, 2, 2); test_sconv(5, 9, 6, 3);
     printf("relattn\n");
@@ -404,6 +460,8 @@ int main(void) {
     test_relattn(2, 9, 0, 64, 256, 64, 8, 1);
     test_relattn(1, 1500, 0, 1501, 128, 16, 512, 1);   /* a decode step at 1500 positions: twelve tiles split and joined */
     test_relattn(8, 700, 0, 708, 64, 8, 64, 0);
+}
+static void test_public_rows(void) {
     /* the tiles' blocks: Inkling-2-Mini's heads (24 over 8), one, two and four heads a KV head, a window sliding
      * inside a block over a wrapped ring, the largest head */
     test_relattn_h(37, 0, 0, 64, 128, 16, 64, 1, 24, 8);
@@ -438,6 +496,8 @@ int main(void) {
     test_mix(1, 64, 0); test_mix(3, 4608, 8); test_mix(2, 300, 15);
     test_clip(3, 4, 128, 1, 2.f); test_clip(2, 2, 16, 0, 0.5f); test_clip(1, 48, 300, 1, 22.6f);
     test_dconv(2, 16, 4, 3, 1); test_dconv(8, 128, 4, 1, 1); test_dconv(1, 8, 9, 5, 4); test_dconv(3, 4, 1, 2, 2);
+}
+static int test_single_fusions(void) {
     printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
     return fails ? 1 : 0;
 }
