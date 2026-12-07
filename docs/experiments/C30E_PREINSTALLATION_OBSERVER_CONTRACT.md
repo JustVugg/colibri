@@ -191,6 +191,15 @@ per-dispatch device-time or positive recoverability claim.
 
 ## 5. Proposed finite E1 qualification contract — **requires approval**
 
+**Evidence-ledger clarification after acceptance of the CCTV design:** the
+[final E1 qualification preparation](C30E_E1_FINAL_QUALIFICATION_PREPARATION.md)
+reconciles later retained post-submit and V2 fixture results and supersedes
+any implication in this section that a *simulated* synchronous post-submit
+error still needs a routine rerun. The fixture committed a real command and
+observed real `Completed` plus an **injected effective** failure at the
+caller; no actual device `Error` was observed. This clarification does not
+change the frozen camera placement, clock or E2/E3 design.
+
 ### 5.1 Narrow effective capability and execution policy
 
 Propose one hash-bound, native Qwen3.6 text-GGUF CLI/serve **observation
@@ -256,7 +265,7 @@ and cleanup; hashes and author-supplied `passed` fields alone do not do so.
 
 | Gate | Minimum remaining target/control evidence; acceptance and explicit failure |
 |---|---|
-| Machinery and outcome | Finish exact-candidate D1–D4/source-call-graph/owner/free-unmap, applicable shared rows, coherent stats, closure, terminal and no-orphan owner/progress map. Reuse accepted registration, retired lease, synthetic profile, pre-submit and V2 controls where applicable. Highest-priority gap: synchronous IQ2 **post-submit** failure with terminal-before-release, no false publication/consumption, correct CPU completion or fail-closed logical outcome and exact phase/command/slice accounting. Typed/simulated terminal-error classification is not proof of physical device loss; label real loss untested and define fail-closed disposition. Do not provoke actual device loss. All applicable safety rows must be passed, independently ruled inapplicable under an approved scope, or remain blocked. |
+| Machinery and outcome | Finish exact-candidate D1–D4/source-call-graph/owner/free-unmap, applicable shared rows, coherent stats, closure, terminal and no-orphan owner/progress map. Reuse accepted registration, retired lease, synthetic profile, **executed** synchronous post-submit simulated effective failure, pre-submit and V2 controls where applicable, subject to final candidate/evidence binding. Those fixtures show terminal-before-release, no false publication/consumption, CPU completion and phase/command/slice accounting in their tested cases; **do not automatically repeat them**. Typed/simulated terminal-error classification is not proof of physical device loss; label real loss untested and define fail-closed disposition. Do not provoke actual device loss. All applicable safety rows must be passed, independently ruled inapplicable under an approved scope, or remain blocked. |
 | Mathematical references | Preserve existing IQ2 `max_norm = max|actual−ref|/(max|ref|+1e-12)` **per-case** integer reference `≤1e-5`, f32 `≤0.01`, batch-one byte identity and sole approved 256×1 exception (master §4356–4369). Reuse actual captured packed inputs, independent integer reconstruction and high-precision scales; report quantization separately. For claims about SwiGLU, CPU IQ3 down, ordered sum/residual, require independently justified component references; do not transfer IQ2 limits. Invalid or missing independent oracle fails that specific arithmetic claim. |
 | Pre-registered ordinary target workload | Reuse `c30d_workload.py` as **one** slice (8-token warm-up, three 192-token pattern and two 96-token natural requests, independent empty cache/session nonce), not the whole qualification. Add **two independently selected fixed prefixes** (clear and near router/token margin), each cold and matched logical-reuse checkpoint, and a pre-declared upper-context checkpoint and prompt lengths. Cover applicable prefill/decode and first continuation. Do not claim upper-context or reuse from short C30d requests. No more target arms than needed to cover this finite matrix; an incomplete cell remains incomplete. |
 | Pinned CPU and Metal-requested ordinary arms | Fixed binary/input/seed/state/layout/threads and effective path; normal speculation gate, lookup/MTP off, no force. Target positive metal requires bounded mapping and registration, eligible actual IQ2 commands through commit, `Completed`, complete publication, **first consumer**, plus explicit per-operation fallback/refusal and CPU recompute. CPU arm separately proves its selected path. A `METAL=0` binary, flag-only arm, silent fallback, missing terminal/consumer or excluded entry does not pass. Record 19 C30d regions and phase/envelope/no-double-counting on the target records. |

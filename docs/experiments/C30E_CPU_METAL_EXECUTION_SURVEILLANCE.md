@@ -10,6 +10,18 @@ silently amend D1–D4, shared safety, numerical/reference policy, or the
 speculation gate. **E1 remains unqualified; full-target authorization is
 spent; E2 has not begun.** This master remains the decision authority.
 
+**Final E1 qualification preparation at `88a77b45`:**
+[bounded evidence reconciliation, proposed pinned capability scope and finite
+conditional execution matrix](C30E_E1_FINAL_QUALIFICATION_PREPARATION.md).
+Independent architectural review has accepted the CCTV **placement design**;
+the separate E1 capability exclusions, model/reference policy, controlled
+verify disposition and qualification procedure still need approval. Later
+post-submit simulated-error, ownership and V2 controls are reusable within
+their proven scope; a real Metal `Error` was not observed. The old E1
+qualification inventories below are historical snapshots, not instructions
+to rerun controls that later passed. **E1 remains unqualified; the previous
+full-target authorization is spent.**
+
 **Current E1 handoff (2026-12-04):** The
 [same-link synthetic dispatch control](#e1-same-link-synthetic-profile-control)
 follows the independently accepted focused V2 corrections. Real bounded Qwen
