@@ -785,6 +785,132 @@ static void check_xq_forget(void) {
     free(w); free(x); free(x2); free(want); free(got);
 }
 
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+/* Exhaustive NVFP4 (fmt 140) bit-exactness verification: compares fast path (g_bd_nvfp4_fast=1:
+ * bd_dec16h(40) + deferred HcgW<240> + 0-SMEM 2-pass bd_gemv_f_nvfp4_k + persistent ctx->hcgp[8])
+ * against exact dev baseline (g_bd_nvfp4_fast=0) across all 256 UE4M3 scales x 16 nibbles,
+ * Inkling-2-Mini shapes (2304->1152 and 1152->2304), S = 1..200, and 2 concurrent streams. */
+static void check_nvfp4_bits(int do_bench) {
+    const int shapes[][2] = {{2304, 1152}, {1152, 2304}};
+    const int S_gemv[] = {1, 2, 3, 4, 5, 7, 8, 9, 10, 15};
+    const int S_gemm[] = {16, 40, 64, 65, 128, 200};
+    const int Smax = 200;
+    for (int sh = 0; sh < 2; sh++) {
+        const int I = shapes[sh][0], O = shapes[sh][1], rw = (I / 64) * 9;
+        const size_t wbytes = (size_t)O * rw * 4;
+        uint8_t *w = (uint8_t *)malloc(wbytes);
+        for (size_t i = 0; i < wbytes; i++) w[i] = (uint8_t)rnd();
+        /* Inject EVERY scale byte 0x00..0xFF and EVERY nibble pair 0x00..0xFF into the first 64 blocks */
+        for (int blk = 0; blk < 64; blk++) {
+            uint8_t *bp = w + (size_t)blk * 36;
+            for (int sb = 0; sb < 4; sb++) {
+                bp[sb] = (uint8_t)(blk * 4 + sb);
+                for (int j = 0; j < 8; j++) bp[4 + 8 * sb + j] = (uint8_t)((j << 4) | ((j + 8) & 15));
+            }
+        }
+        float *x = (float *)malloc((size_t)Smax * I * 4);
+        for (size_t i = 0; i < (size_t)Smax * I; i++) x[i] = ((int)(rnd() % 20001) - 10000) * 1e-4f;
+        bd_u32 *wd = NULL; float *xd = NULL, *y0d = NULL, *y1d = NULL;
+        cudaMalloc(&wd, wbytes); cudaMalloc(&xd, (size_t)Smax * I * 4);
+        cudaMalloc(&y0d, (size_t)Smax * O * 4); cudaMalloc(&y1d, (size_t)Smax * O * 4);
+        cudaMemcpy(wd, w, wbytes, cudaMemcpyHostToDevice);
+        cudaMemcpy(xd, x, (size_t)Smax * I * 4, cudaMemcpyHostToDevice);
+        float *y0 = (float *)malloc((size_t)Smax * O * 4), *y1 = (float *)malloc((size_t)Smax * O * 4);
+
+        auto cmp_bits = [&](const char *kind, int S, double t0_us, double t1_us) {
+            cudaMemcpy(y0, y0d, (size_t)S * O * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(y1, y1d, (size_t)S * O * 4, cudaMemcpyDeviceToHost);
+            size_t diffs = 0, first = 0; uint32_t b0 = 0, b1 = 0;
+            for (size_t i = 0; i < (size_t)S * O; i++) {
+                uint32_t u0, u1; memcpy(&u0, &y0[i], 4); memcpy(&u1, &y1[i], 4);
+                if (u0 != u1) { if (!diffs) { first = i; b0 = u0; b1 = u1; } diffs++; }
+            }
+            if (diffs) {
+                printf("FAIL nvfp4-%s [%d x %d] S=%d: %zu diffs (first=%zu ref=%08x cand=%08x)\n", kind, O, I, S, diffs, first, b0, b1);
+                fails++;
+            } else if (do_bench) {
+                printf("  ok nvfp4-%-4s [%4d x %4d] S=%3d: dev=%7.1f us | fast=%7.1f us | %5.2fx | 0 diffs\n",
+                       kind, O, I, S, t0_us, t1_us, t0_us / t1_us);
+            }
+        };
+        for (int S : S_gemv) {
+            cudaMemset(y0d, 0, (size_t)S * O * 4); cudaMemset(y1d, 0, (size_t)S * O * 4);
+            g_bd_nvfp4_fast = 0;
+            int ok0 = bd_gemv_launch(y0d, xd, wd, g_tab, 140, I, O, rw, S, g_smem, 0, 0) && cudaDeviceSynchronize() == cudaSuccess;
+            double t0 = 0, t1 = 0;
+            if (do_bench) {
+                double a = now();
+                for (int r = 0; r < 20; r++) bd_gemv_launch(y0d, xd, wd, g_tab, 140, I, O, rw, S, g_smem, 0, 0);
+                cudaDeviceSynchronize(); t0 = (now() - a) * 1e6 / 20.0;
+            }
+            g_bd_nvfp4_fast = 1;
+            int ok1 = bd_gemv_launch(y1d, xd, wd, g_tab, 140, I, O, rw, S, g_smem, 0, 0) && cudaDeviceSynchronize() == cudaSuccess;
+            if (do_bench) {
+                double a = now();
+                for (int r = 0; r < 20; r++) bd_gemv_launch(y1d, xd, wd, g_tab, 140, I, O, rw, S, g_smem, 0, 0);
+                cudaDeviceSynchronize(); t1 = (now() - a) * 1e6 / 20.0;
+            }
+            if (!ok0 || !ok1) { printf("FAIL nvfp4-gemv [%d x %d] S=%d: launch failed\n", O, I, S); fails++; }
+            else cmp_bits("gemv", S, t0, t1);
+        }
+        for (int S : S_gemm) {
+            cudaMemset(y0d, 0, (size_t)S * O * 4); cudaMemset(y1d, 0, (size_t)S * O * 4);
+            g_bd_nvfp4_fast = 0;
+            int ok0 = coli_cuda_bd_gemm_raw(0, wd, 140, I, O, rw, xd, y0d, S, NULL) && cudaDeviceSynchronize() == cudaSuccess;
+            double t0 = 0, t1 = 0;
+            if (do_bench) {
+                double a = now();
+                for (int r = 0; r < 20; r++) coli_cuda_bd_gemm_raw(0, wd, 140, I, O, rw, xd, y0d, S, NULL);
+                cudaDeviceSynchronize(); t0 = (now() - a) * 1e6 / 20.0;
+            }
+            g_bd_nvfp4_fast = 1;
+            int ok1 = coli_cuda_bd_gemm_raw(0, wd, 140, I, O, rw, xd, y1d, S, NULL) && cudaDeviceSynchronize() == cudaSuccess;
+            if (do_bench) {
+                double a = now();
+                for (int r = 0; r < 20; r++) coli_cuda_bd_gemm_raw(0, wd, 140, I, O, rw, xd, y1d, S, NULL);
+                cudaDeviceSynchronize(); t1 = (now() - a) * 1e6 / 20.0;
+            }
+            if (!ok0 || !ok1) { printf("FAIL nvfp4-gemm [%d x %d] S=%d: launch failed\n", O, I, S); fails++; }
+            else cmp_bits("gemm", S, t0, t1);
+        }
+        /* Concurrent 2-stream check on persistent ctx->hcgp[8] (mirrors cu_xb g_sub[0..1]) */
+        if (sh == 0) {
+            cudaStream_t s0, s1; cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking); cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking);
+            float *r0d = NULL, *r1d = NULL, *c0d = NULL, *c1d = NULL;
+            const int Sa = 40, Sb = 96;
+            cudaMalloc(&r0d, (size_t)Sa * O * 4); cudaMalloc(&r1d, (size_t)Sb * O * 4);
+            cudaMalloc(&c0d, (size_t)Sa * O * 4); cudaMalloc(&c1d, (size_t)Sb * O * 4);
+            g_bd_nvfp4_fast = 0;
+            coli_cuda_bd_gemm_raw(0, wd, 140, I, O, rw, xd, r0d, Sa, NULL);
+            coli_cuda_bd_gemm_raw(0, wd, 140, I, O, rw, xd + (size_t)Sa * I, r1d, Sb, NULL);
+            cudaDeviceSynchronize();
+            g_bd_nvfp4_fast = 1;
+            for (int rep = 0; rep < 6; rep++) {
+                coli_cuda_bd_gemm_raw(0, wd, 140, I, O, rw, xd, c0d, Sa, s0);
+                coli_cuda_bd_gemm_raw(0, wd, 140, I, O, rw, xd + (size_t)Sa * I, c1d, Sb, s1);
+            }
+            cudaStreamSynchronize(s0); cudaStreamSynchronize(s1);
+            cudaMemcpy(y0, r0d, (size_t)Sa * O * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(y1, c0d, (size_t)Sa * O * 4, cudaMemcpyDeviceToHost);
+            int bad0 = memcmp(y0, y1, (size_t)Sa * O * 4) != 0;
+            cudaMemcpy(y0, r1d, (size_t)Sb * O * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(y1, c1d, (size_t)Sb * O * 4, cudaMemcpyDeviceToHost);
+            int bad1 = memcmp(y0, y1, (size_t)Sb * O * 4) != 0;
+            if (bad0 || bad1) { printf("FAIL nvfp4-2stream: bad0=%d bad1=%d\n", bad0, bad1); fails++; }
+            else printf("  ok nvfp4-2stream persistent hcgp[8]: 0 diffs\n");
+            cudaFree(r0d); cudaFree(r1d); cudaFree(c0d); cudaFree(c1d);
+            cudaStreamDestroy(s0); cudaStreamDestroy(s1);
+        }
+        cudaFree(wd); cudaFree(xd); cudaFree(y0d); cudaFree(y1d);
+        free(w); free(x); free(y0); free(y1);
+    }
+    g_bd_nvfp4_fast = -1;
+    printf("nvfp4-bits: %s\n", fails ? "FAILED" : "all 0 diffs");
+}
+
+
+#endif
+
 int main(void) {
     int devs[1] = {0};
     if (!coli_cuda_init(devs, 1)) { printf("SKIP: no CUDA device\n"); return 0; }
@@ -812,6 +938,14 @@ int main(void) {
         return fails != 0;
     }
     /* BENCH_ONLY="t:I:O,...": time those (and check them) only, e.g. LFM3's decode matrices */
+    if (getenv("NVFP4_ONLY")) {
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+        check_nvfp4_bits(getenv("NVFP4_BENCH") && *getenv("NVFP4_BENCH") == '1');
+#endif
+        cudaFree(g_tab);
+        printf(fails ? "FAILED: %d\n" : "OK\n", fails);
+        return fails != 0;
+    }
     if (getenv("BENCH_ONLY")) {
         char *spec = strdup(getenv("BENCH_ONLY")), *save = NULL;
         printf("BENCH (rows of x: 1 to BENCH_ROWS)\n");
@@ -869,6 +1003,9 @@ int main(void) {
         for (size_t i = 0; i < sizeof bt / sizeof *bt; i++)
             for (size_t k = 0; k < sizeof bs / sizeof *bs; k++) check(bt[i], bs[k][0], bs[k][1], 1);
     }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    check_nvfp4_bits(0);
+#endif
     cudaFree(g_tab);
     printf("the batched launch checked bit for bit on %d shapes\n", g_batch_ok);
     printf(fails ? "FAILED: %d\n" : "OK\n", fails);

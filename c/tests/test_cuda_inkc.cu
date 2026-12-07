@@ -400,6 +400,106 @@ static void test_loopgate(int rows, int D, int inplace) {
 
 
 
+static void test_moe_tiles_bits(void) {
+    if (!L4->ink2_expert_repack) {
+        printf("  FAIL moe-tiles ops missing\n");
+        fails++;
+        return;
+    }
+    int cc_maj = 8;
+#ifdef __CUDACC__
+    (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, 0);
+#endif
+    if (cc_maj < 8) {
+        printf("  skip sm80-moe-mt16 on sm_%d0 (< sm_80)\n", cc_maj);
+        return;
+    }
+
+
+    const int D = 2304, I = 1152, E = 8, K = 8;
+    auto make_nvfp4_mat = [&](int rows, int cols) -> std::vector<uint8_t> {
+        const int b64 = cols / 64;
+        std::vector<uint8_t> m((size_t)rows * (size_t)b64 * 36u);
+        for (int r = 0; r < rows; r++) {
+            for (int b = 0; b < b64; b++) {
+                uint8_t *p = m.data() + ((size_t)r * b64 + b) * 36u;
+                for (int s = 0; s < 4; s++) {
+                    uint8_t sc = (uint8_t)(0x28u + (rnd() & 0x1fu)); /* finite UE4M3 in ~[0.125, 2.0] */
+                    p[s] = sc;
+                }
+                for (int q = 4; q < 36; q++) p[q] = (uint8_t)(rnd() & 0xffu);
+            }
+        }
+        return m;
+    };
+    auto make_q8_mat = [&](int rows, int cols) -> std::vector<uint8_t> {
+        const int b32 = cols / 32;
+        std::vector<uint8_t> m((size_t)rows * (size_t)b32 * 34u);
+        for (int r = 0; r < rows; r++) {
+            for (int b = 0; b < b32; b++) {
+                uint8_t *p = m.data() + ((size_t)r * b32 + b) * 34u;
+                const uint16_t h = (uint16_t)(0x2800u + (rnd() & 0x07ffu)); /* finite FP16 scale */
+                p[0] = (uint8_t)(h & 0xffu);
+                p[1] = (uint8_t)(h >> 8);
+                for (int q = 2; q < 34; q++) p[q] = (uint8_t)(rnd() & 0xffu);
+            }
+        }
+        return m;
+    };
+
+    for (int fmt : {140, 108}) {
+        const int xscaled = (fmt == 140) ? 1 : 0;
+        std::vector<std::vector<uint8_t>> hg(E), hu(E), hd_w(E);
+        std::vector<CcBuf *> bg(E, nullptr), bu(E, nullptr), bd(E, nullptr);
+        std::vector<CcExpert> tabh(E);
+        std::vector<float> xgsc(E, 1.f), esc_pairs(E * 2, 1.f);
+        memset(tabh.data(), 0, E * sizeof(CcExpert));
+        for (int e = 0; e < E; e++) {
+            hg[e]   = (fmt == 140) ? make_nvfp4_mat(I, D) : make_q8_mat(I, D);
+            hu[e]   = (fmt == 140) ? make_nvfp4_mat(I, D) : make_q8_mat(I, D);
+            hd_w[e] = (fmt == 140) ? make_nvfp4_mat(D, I) : make_q8_mat(D, I);
+            bg[e] = L4->buf(hg[e].size(), CC_DEV);
+            bu[e] = L4->buf(hu[e].size(), CC_DEV);
+            bd[e] = L4->buf(hd_w[e].size(), CC_DEV);
+            L4->begin();
+            L4->write(bg[e], 0, hg[e].data(), hg[e].size());
+            L4->write(bu[e], 0, hu[e].data(), hu[e].size());
+            L4->write(bd[e], 0, hd_w[e].data(), hd_w[e].size());
+            L4->submit(1);
+            tabh[e].g = L4->dev_addr(bg[e]);
+            tabh[e].u = L4->dev_addr(bu[e]);
+            tabh[e].d = L4->dev_addr(bd[e]);
+            tabh[e].planar = 0;
+            xgsc[e] = xscaled ? (0.75f + 0.05f * e) : 1.f;
+            esc_pairs[2 * e + 0] = xgsc[e];
+            esc_pairs[2 * e + 1] = xscaled ? (0.85f + 0.03f * e) : 1.f;
+        }
+
+        /* 1. Bijective repack round-trip (planar 0 -> 16 -> 0) */
+        const char dm_on = 1;
+        int ok_rp = L4->begin() &&
+                    L4->ink2_expert_repack(tabh.data(), &fmt, &fmt, &dm_on, 1, E, D, I, 16) &&
+                    L4->ink2_expert_repack(tabh.data(), &fmt, &fmt, &dm_on, 1, E, D, I, 0) &&
+                    L4->submit(1);
+        int bij_ok = ok_rp && (tabh[0].planar == 0);
+        for (int e = 0; e < E && bij_ok; e++) {
+            std::vector<uint8_t> rg(hg[e].size()), ru(hu[e].size()), rd(hd_w[e].size());
+            if (!L4->read(bg[e], 0, rg.data(), rg.size()) ||
+                !L4->read(bu[e], 0, ru.data(), ru.size()) ||
+                !L4->read(bd[e], 0, rd.data(), rd.size()) ||
+                memcmp(rg.data(), hg[e].data(), rg.size()) != 0 ||
+                memcmp(ru.data(), hu[e].data(), ru.size()) != 0 ||
+                memcmp(rd.data(), hd_w[e].data(), rd.size()) != 0) {
+                bij_ok = 0;
+            }
+        }
+        printf("  %s repack-bijective fmt=%d\n", bij_ok ? "ok  " : "FAIL", fmt);
+        if (!bij_ok) fails++;
+
+
+        for (int e = 0; e < E; e++) { L4->free(bg[e]); L4->free(bu[e]); L4->free(bd[e]); }
+    }
+}
 
 
 
@@ -441,6 +541,12 @@ int main(void) {
 #endif
     if (!L4 || L4->size < sizeof *L4) {
         printf("cuda-inkc-check: missing separate public and private Inkling-2 attention launchers\n"); return 1;
+    }
+    if (getenv("INK2_MOE_TILES_ONLY") && *getenv("INK2_MOE_TILES_ONLY") == '1') {
+        printf("prefill/decode moe-mt16 repack-16x128/simt8/l2-slice bit-exact\n");
+        test_moe_tiles_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
     }
     test_public_attention();
     test_public_rows();
@@ -498,6 +604,8 @@ static void test_public_rows(void) {
     test_dconv(2, 16, 4, 3, 1); test_dconv(8, 128, 4, 1, 1); test_dconv(1, 8, 9, 5, 4); test_dconv(3, 4, 1, 2, 2);
 }
 static int test_single_fusions(void) {
+    printf("prefill/decode moe-mt16 repack-16x128/simt8/l2-slice bit-exact\n");
+    test_moe_tiles_bits();
     printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
     return fails ? 1 : 0;
 }

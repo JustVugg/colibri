@@ -1092,8 +1092,8 @@ shaders/chain_gemm.spv: shaders/chain_gemm.comp
 
 # Both static backends and the two DLLs compile the same included CUDA sources.
 CUDA_CHAIN_ABI = cuda_chain.h cuda_chain_prefix.inc cuda_ink2_chain.h
-INK2_BACKEND_HEADERS = $(wildcard backend_cuda_ink2_*.cuh)
-INK2_CHAIN_HEADERS = cuda_inkc.cuh $(wildcard cuda_ink2c_*.cuh)
+INK2_BACKEND_HEADERS = inkling2_switches.h cuda_ink2_device.cuh $(wildcard backend_cuda_ink2_*.cuh)
+INK2_CHAIN_HEADERS = inkling2_switches.h cuda_ink2_device.cuh cuda_inkc.cuh $(wildcard cuda_ink2c_*.cuh)
 
 # Windows runtime loader object: resolves coli_cuda_* from coli_cuda.dll.
 backend_loader.o: backend_loader.c .build-config
