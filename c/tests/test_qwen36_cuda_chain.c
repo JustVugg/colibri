@@ -1039,6 +1039,9 @@ static void test_request_kernel_mask(void) {
     fake_chain_table.size = saved_size;
 }
 
+static int preload_calls;
+static int count_preload(void) { preload_calls++; return 1; }
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     if (argc == 3 && !strcmp(argv[1], "--probe")) return probe(atoi(argv[2]), 0);
@@ -1609,6 +1612,18 @@ int main(int argc, char **argv) {
         cw->device_profile = fcc_select_qwen36_profile(1);   /* exercise the cache growth policy on the tiny model */
         q36cc_warmstart(&mw);
         ck(cw->cap >= Q36CC_CONV_ROWS && cw->rows > 0, "q36cc_warmstart pre-allocates KV mirrors and prompt scratch");
+        fake_chain_table.preload = count_preload;
+        q36cc_warmstart(&mw);
+        ck(preload_calls == 0, "short backend table: no preload slot");
+        fake_chain_table.size = offsetof(ColiCudaChainOps, preload) + sizeof fake_chain_table.preload;
+        cw->device_profile = Q36_GPU_L40S;
+        q36cc_warmstart(&mw);
+        ck(preload_calls == 0, "another profile leaves module loading on demand");
+        cw->device_profile = Q36_GPU_L4;
+        q36cc_warmstart(&mw);
+        ck(preload_calls == 1, "L4 warmstart preloads both modules through the backend");
+        fake_chain_table.size = CC_OPS_BASE_SIZE;
+        fake_chain_table.preload = NULL;
         float *lr = step_ex(&mr, ids, 4, 0, 1), *lw = step_ex(&mw, ids, 4, 0, 1);
         mr.kv_len = mw.kv_len = 4; mw.kvp.len = mr.kvp.len = 4;
         same_logits(lw, lr, V, "warmstarted chain prompt logits match CPU");
