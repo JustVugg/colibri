@@ -4182,6 +4182,42 @@ void vkt_dev_count(int layer, int S, int K, const int *idx) {
         if (v->host) promote(layer, e);   /* the frame is done: a victim's device copy is read by nothing now */
     }
 }
+/* vkt_dev_count's per-expert histogram, for the prompt's routing on the device;
+ * vkt_dev_count itself is unchanged. */
+void vkt_dev_count_hist(int layer, int S, int E, const int *cnt) {
+    if (!T.on || layer < 0 || layer >= T.c.layers || S < 1 || E < 1 || !cnt) return;
+    if (layer < T.last_layer || T.begin) { T.begin = 0; T.first_layer = layer; new_forward(); }
+    const int nE = E < T.c.experts ? E : T.c.experts;
+    if (T.routed_at) {
+        uint32_t q = ++T.seq;
+        for (int e = 0; e < nE; e++)
+            if (cnt[e] > 0) __atomic_store_n(&T.routed_at[(size_t)layer * T.c.experts + e], q, __ATOMIC_RELAXED);
+        __atomic_store_n(&T.layer_seq[layer], q, __ATOMIC_RELEASE);
+    }
+    if (layer == T.first_layer) {
+        T.tick += (uint32_t)S;
+        long cap = (long)T.promo_cap + (long)T.rate * S;
+        T.promo_cap = cap > (1 << 30) ? 1 << 30 : (int)cap;
+    }
+    T.last_layer = layer;
+    for (int e = 0; e < nE; e++) {
+        const int c = cnt[e];
+        if (c <= 0) continue;
+        T.routed += (uint64_t)c;
+        if (layer >= T.main_layers) T.extra_routed += (uint64_t)c;
+        VSlot *v = slot(layer, e);
+        uint64_t h = (uint64_t)v->heat + (uint32_t)c;
+        v->heat = h > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)h;
+        v->last = T.tick;
+        if (v->state != VS_RESIDENT || v->dev != 0) continue;
+        T.served += (uint64_t)c; T.chain_served += (uint64_t)c;
+        if (layer >= T.main_layers) T.extra_served += (uint64_t)c;
+        if (!v->host) T.vram_routed += (uint64_t)c;
+        if (S > VKT_UP_ROWS) continue;
+        T.dec_routed += (uint64_t)c; T.dec_vram += !v->host ? (uint64_t)c : 0;
+        if (v->host) promote(layer, e);
+    }
+}
 /* T.full: the promotions that landed into the slot table, at a frame's start (vk_dmoe.h)
  * where nothing reads the experts: the table read next has them. */
 void vkt_settle(void) { if (T.on && T.full) quiesce(); }
