@@ -13,6 +13,19 @@ spent; E2 has not begun.** This master remains the decision authority.
 **Final E1 qualification preparation at `88a77b45`:**
 [bounded evidence reconciliation, proposed pinned capability scope and finite
 conditional execution matrix](C30E_E1_FINAL_QUALIFICATION_PREPARATION.md).
+**Architectural scope decision after `92734fa5`:** initial E1 observation
+qualifies **ordinary pinned CPU and Metal-requested execution independently**.
+Retain D1–D4, gathered multi-dispatch, applicable shared safety, independent
+IQ2 mathematical limits, model correctness and complete live-state integrity.
+Controlled Metal speculative qualification and dynamic backend alternation
+are **deferred, not qualified**; preserve the normal speculation safety gate.
+Fusion, GPU down/KV, alternate adapters and execution orchestration are not
+implicitly qualified. Capability enhancement and orchestration belong to
+evidence-driven C31, not this E1 readiness work. The
+[ordinary E1 readiness and candidate binding](C30E_E1_ORDINARY_READINESS.md)
+supersedes the older proposed verify gate and matrix in the preparation note
+for the **initial observation scope**. CCTV placement remains frozen. E1 is
+unqualified until independent approval; no E2/C31/Hy4 work is authorized.
 Independent architectural review has accepted the CCTV **placement design**;
 the separate E1 capability exclusions, model/reference policy, controlled
 verify disposition and qualification procedure still need approval. Later

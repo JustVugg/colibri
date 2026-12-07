@@ -46,6 +46,7 @@
 
 #ifdef C30E_FIRST_DIVERGENCE
 #include <unistd.h>
+#include "c30e_e1_qual_capture.h"
 #ifdef COLI_METAL
 #include "backend_metal.h"
 #endif
@@ -8114,6 +8115,14 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out,
                 }
                 idx[kk] = kk;
             }
+#ifdef C30E_FIRST_DIVERGENCE
+            if (c30e_qual_pos() == m->kv_len + S) {
+                c30e_qual_write(C30E_QUAL_ROUTE_IDS, m->kv_len + S, layer, s,
+                                idx, (size_t)K * sizeof(int));
+                c30e_qual_write(C30E_QUAL_ROUTE_WEIGHTS, m->kv_len + S, layer, s,
+                                xval + (int64_t)s*K, (size_t)K * sizeof(float));
+            }
+#endif
             if (m->resident_collecting)
                 for (int kk = 0; kk < K; kk++) m->seen[(int64_t)layer * E + idx[kk]] = 1;
             if (!m->hot_pinned && m->freq) {
@@ -8208,6 +8217,12 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out,
         /* HF renormalizes the top-k router weights unconditionally */
         { float sm=0; for (int kk=0;kk<K;kk++) sm+=val[kk]; if (sm>0) for (int kk=0;kk<K;kk++) val[kk]/=sm; }
 #ifdef C30E_FIRST_DIVERGENCE
+        if (c30e_qual_pos() == m->kv_len + S) {
+            c30e_qual_write(C30E_QUAL_ROUTE_IDS, m->kv_len + S, layer, s,
+                            idx, (size_t)K * sizeof(int));
+            c30e_qual_write(C30E_QUAL_ROUTE_WEIGHTS, m->kv_len + S, layer, s,
+                            val, (size_t)K * sizeof(float));
+        }
         if (capture_route) {
             c30e_capture_write(pr, sizeof(float), E);
             c30e_capture_write(idx, sizeof(int), K);
@@ -9256,6 +9271,36 @@ static void c30e_state_trace(Model *m, int pos, int S, const char *event) {
     if (f) fclose(f);
     if (nf) fclose(nf);
 }
+/* Logical live state, not allocated capacity or a sparse hash. At the
+ * forward boundary only; no restore/verification hook and no state mutation. */
+static void c30e_qual_state(Model *m, const int *ids, int pos, int S) {
+    Cfg *c = &m->c;
+    if (c30e_qual_pos() != m->kv_len) return;
+    int meta[] = { S, m->kv_len, m->kvp.len, c->n_layers,
+                   c->vocab, c->topk, c->kv_heads, c->k_head_dim };
+    c30e_qual_write(C30E_QUAL_META, m->kv_len, -1, -1, meta, sizeof meta);
+    c30e_qual_write(C30E_QUAL_IDS, m->kv_len, -1, -1, ids, (size_t)S * sizeof(int));
+    for (int l = 0; l < c->n_layers; l++) {
+        if (!c->is_attn[l]) {
+            c30e_qual_write(C30E_QUAL_REC, m->kv_len, l, -1, m->DN_rec[l],
+                            q36_rec_cells(c) * sizeof(float));
+            c30e_qual_write(C30E_QUAL_CONV, m->kv_len, l, -1, m->DN_conv[l],
+                            (size_t)c->dn_conv_dim * (c->dn_convk - 1) * sizeof(float));
+        } else {
+            size_t es = q36_kv_es(), n = (size_t)c->k_head_dim * es;
+            if (!m->K[l] || !m->V[l]) abort(); /* incomplete selected state */
+            for (int t = 0; t < m->kv_len; t++)
+                for (int h = 0; h < c->kv_heads; h++) {
+                    size_t off = (size_t)q36_kv_at(m, l, h, t) * es;
+                    int row = t * c->kv_heads + h;
+                    c30e_qual_write(C30E_QUAL_K, m->kv_len, l, row,
+                                    (const char *)m->K[l] + off, n);
+                    c30e_qual_write(C30E_QUAL_V, m->kv_len, l, row,
+                                    (const char *)m->V[l] + off, n);
+                }
+        }
+    }
+}
 static void c30e_snapshot_trace(Model *m, int pos, const char *event) {
     const char *path = getenv("C30E_SNAPSHOT_TRACE");
     if (!path || !*path) return;
@@ -9428,6 +9473,7 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
     m->kv_len = pos_base + S;
 #ifdef C30E_FIRST_DIVERGENCE
     c30e_state_trace(m, pos_base, S, "forward");
+    c30e_qual_state(m, ids, pos_base, S);
 #endif
     /* Lettura del prefill: una passata di lm_head per posizione, pagata SOLO
      * dalle richieste che hanno chiesto il canale. La posizione p predice il
@@ -9476,6 +9522,15 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
             matmul_d(lr, last, &m->lm_head, 1, D, c->vocab);
     }
     q36_logits_out(c, logit, (int64_t)nlogits * c->vocab);   /* the chain's too */
+#ifdef C30E_FIRST_DIVERGENCE
+    if (c30e_qual_pos() == pos_base + S) {
+        for (int r = 0; r < nlogits; r++)
+            c30e_qual_write(C30E_QUAL_LOGITS, pos_base + S, -1,
+                            S - nlogits + r, logit + (int64_t)r * c->vocab,
+                            (size_t)c->vocab * sizeof(float));
+        c30e_qual_finish(pos_base + S);
+    }
+#endif
     if (tm_on()) { tm_add(S, 5, tm_now()-_th); if (S==1) g_tm_dec_tokens++; else g_tm_pre_tokens += S; }
     free(x); free(last);
     if (lf) fclose(lf);
