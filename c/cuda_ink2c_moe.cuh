@@ -87,6 +87,79 @@ static int cc_ink2_moe_s1_preq(CcBuf *tab, CcBuf *xq8, CcBuf *ids, CcBuf *w, CcB
     return 1;
 }
 
+/* Inkling-2 L4, one token: ranked expert sum, depthwise convolution and residual. */
+__global__ static void __launch_bounds__(64)
+ccg_ink2_moe_sum_join_s1_k(const CcExpert *__restrict__ tab, const float2 *__restrict__ esc,
+                           const int *__restrict__ ids, const float *__restrict__ w,
+                           const float *__restrict__ hid, const float *__restrict__ prm,
+                           float *__restrict__ ring, const float *__restrict__ res, float *__restrict__ x_out,
+                           int K, int D, int I, int t_off, int i_off, int w_off, int has_esc,
+                           int CK, int cw_off, int ring_off, float fc, int fi) {
+    COLI_PDL_WAIT();
+    const int c = (int)blockIdx.x * 64 + (int)threadIdx.x;
+    if (c >= D) return;
+    const size_t dn = (size_t)K * I;
+    float v = 0.f;
+    for (int k0 = 0; k0 < K; k0 += 8) {
+        int e[8]; bool on[8]; float wk[8], hk[8];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) e[j] = k0 + j < K ? ids[i_off + k0 + j] : -1;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) on[j] = e[j] >= 0 && tab[t_off + e[j]].g;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            wk[j] = on[j] ? w[w_off + k0 + j] : 0.f;
+            if (has_esc && on[j]) wk[j] *= esc[t_off + e[j]].y;
+            hk[j] = on[j] ? hid[dn + (size_t)(k0 + j) * D + c] : 0.f;
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; j++) if (on[j]) v += wk[j] * hk[j];
+    }
+    const int nh = CK - 1;
+    float hist[8];
+    #pragma unroll
+    for (int k = 0; k < 8; k++) hist[k] = k < nh ? ring[ring_off + (long)c * nh + k] : 0.f;
+    const float *wc = prm + cw_off + (long)c * CK;
+    const float wl = wc[CK - 1];
+    float acc = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) if (k < nh) acc += wc[k] * hist[k];
+    acc += wl * v;
+    float val = (acc + v) / fc;
+    float joined = res[c] + val;
+#ifdef COLI_INK2_TEST_B2_FAULT
+    if (c == 19 && fi) joined = __uint_as_float(__float_as_uint(joined) ^ 1u);
+#endif
+    x_out[c] = joined;
+    #pragma unroll
+    for (int k = 0; k < 7; k++) if (k + 1 < nh) hist[k] = hist[k + 1];
+    #pragma unroll
+    for (int k = 0; k < 8; k++) if (k == nh - 1) hist[k] = v;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) if (k < nh) ring[ring_off + (long)c * nh + k] = hist[k];
+}
+
+static int cc_ink2_moe_sum_join_s1(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *prm,
+                                   CcBuf *ring, CcBuf *res, CcBuf *out, const CcMoe *p, const CcSconvFused *sf) {
+    CcCtx *c = live();
+    if (!c || !cc_ink2_l4_s1() || !p || !sf || !tab || !ids || !w || !hid || !prm ||
+        !ring || !res || !out || p->S != 1 || p->K != 8 || p->D != 2304 || p->I != 1152 ||
+        p->h_off >= 0 || p->lay_S || p->lay_s0 || sf->S != 1 || sf->C != p->D || sf->CK < 1 || sf->CK > 9 ||
+        sf->post != 1 || sf->y_off || sf->res_off || p->E < 1 || p->t_off < 0 || p->esc_off < 0 ||
+        (p->esc_off % 8) || p->i_off < 0 || p->w_off < 0 || sf->w_off < 0 || sf->ring_off < 0) return 0;
+    const size_t entries = (size_t)p->t_off + p->E;
+    if (entries > tab->bytes / sizeof(CcExpert) || (p->esc_off && (size_t)p->esc_off + entries * 8 > tab->bytes) ||
+        (size_t)p->i_off + p->K > ids->bytes / 4 || (size_t)p->w_off + p->K > w->bytes / 4 ||
+        (size_t)p->K * (p->D + p->I) > hid->bytes / 4 || (size_t)p->D > res->bytes / 4 ||
+        (size_t)p->D > out->bytes / 4 || (size_t)sf->w_off + (size_t)p->D * sf->CK > prm->bytes / 4 ||
+        (size_t)sf->ring_off + (size_t)p->D * (sf->CK - 1) > ring->bytes / 4) return 0;
+    const float2 *esc = (const float2 *)((const char *)fp(tab) + p->esc_off);
+    coli_launch(ccg_ink2_moe_sum_join_s1_k, (unsigned)((p->D + 63) / 64), 64, 0, c->stream,
+                (const CcExpert *)fp(tab), esc, (const int *)fp(ids), fp(w), fp(hid), fp(prm),
+                fpw(ring), fp(res), fpw(out), p->K, p->D, p->I, p->t_off, p->i_off, p->w_off,
+                p->esc_off != 0, sf->CK, sf->w_off, sf->ring_off, sf->fc, 1);
+    return launched(c, "ink2 moe sum join s1");
+}
 
 /* ---- the prompt's routing and experts (on the backend) ------------------------------------------- */
 

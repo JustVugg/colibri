@@ -139,6 +139,160 @@ ccg_ink2_mix_2304_evict_k(const float *__restrict__ x, const float *__restrict__
     }
 }
 
+/* ccg_ink2_mix_2304_evict_k's text as a device body (s, qidx given), for the pair below */
+template <int NB, bool DO_NORM, bool RMS_OUT>
+__device__ __forceinline__ void ccg_ink2_mix_2304_evict_body(const int s, const int qidx, const float *__restrict__ x, const float *__restrict__ blk, const float *__restrict__ prm,
+                       float *__restrict__ y0, float *__restrict__ y1, float *__restrict__ y2, float *__restrict__ y3,
+                       __half *__restrict__ h0, __half *__restrict__ h1, __half *__restrict__ h2, int h_clamp,
+                       float *__restrict__ r_out, int S_rows, int evict_blk,
+                       int x_off, int x_row, int b_off, int b_row, int q_off, int y_off, int y_row,
+                       float mix_eps, float scale, int nw0, int nw1, int nw2, float norm_eps, float div_fc) {
+    const int tid = (int)threadIdx.x, wp = tid >> 5, ln = tid & 31;
+    __shared__ float pms[8][NB + 1], pdt[8][NB + 1], s_rr[NB + 1], s_sc[NB + 1], red[256], s_xs[72];
+    const float *xb = x + x_off + (long)s * x_row;
+    const float *bb = blk + b_off + (long)s * b_row;
+    const float *qp = prm + q_off + (long)qidx * 2304;
+    float vv[NB + 1][9];
+#pragma unroll
+    for (int e = 0; e < NB; e++) {
+        const float *be = bb + (long)e * 2304;
+        if (evict_blk) {
+#pragma unroll
+            for (int j = 0; j < 9; j++) vv[e][j] = __ldcs(&be[tid + j * 256]);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 9; j++) vv[e][j] = be[tid + j * 256];
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 9; j++) vv[NB][j] = xb[tid + j * 256];
+    float ms[NB + 1], dt[NB + 1];
+#pragma unroll
+    for (int e = 0; e <= NB; e++) { ms[e] = 0.f; dt[e] = 0.f; }
+#pragma unroll
+    for (int j = 0; j < 9; j++) {
+        const float qv = __ldg(qp + tid + j * 256);
+#pragma unroll
+        for (int e = 0; e <= NB; e++) {
+            const float v = vv[e][j];
+            ms[e] += v * v;
+            dt[e] += v * qv;
+        }
+    }
+#pragma unroll
+    for (int e = 0; e <= NB; e++) {
+        float a = ms[e], b = dt[e];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a += cc_shfl_xor(a, off);
+            b += cc_shfl_xor(b, off);
+        }
+        if (ln == 0) { pms[wp][e] = a; pdt[wp][e] = b; }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float sc_l[NB + 1];
+#pragma unroll
+        for (int e = 0; e <= NB; e++) {
+            float a = 0.f, b = 0.f;
+#pragma unroll
+            for (int g = 0; g < 8; g++) { a += pms[g][e]; b += pdt[g][e]; }
+            const float r = 1.f / sqrtf(a / 2304.f + mix_eps);
+            s_rr[e] = r;
+            sc_l[e] = (b * r) * scale;
+        }
+        float mx = sc_l[0];
+#pragma unroll
+        for (int e = 1; e <= NB; e++) if (sc_l[e] > mx) mx = sc_l[e];
+        float sm = 0.f;
+#pragma unroll
+        for (int e = 0; e <= NB; e++) { sc_l[e] = expf(sc_l[e] - mx); sm += sc_l[e]; }
+#pragma unroll
+        for (int e = 0; e <= NB; e++) s_sc[e] = sc_l[e] / sm;
+    }
+    __syncthreads();
+    float rr[NB + 1], sc[NB + 1];
+#pragma unroll
+    for (int e = 0; e <= NB; e++) { rr[e] = s_rr[e]; sc[e] = s_sc[e]; }
+    float *yb_base = (qidx == 0 ? y0 : qidx == 1 ? y1 : qidx == 2 ? y2 : y3);
+    float *yb = yb_base ? (yb_base + y_off + (long)s * y_row) : nullptr;
+    if constexpr (!DO_NORM && !RMS_OUT) {
+        (void)h0; (void)h1; (void)h2; (void)h_clamp;
+#pragma unroll
+        for (int j = 0; j < 9; j++) {
+            float a = 0.f;
+#pragma unroll
+            for (int e = 0; e < NB; e++) a = __fmaf_rn(sc[e], __fmul_rn(vv[e][j], rr[e]), a);
+            yb[tid + j * 256] = __fmaf_rn(sc[NB], __fmul_rn(vv[NB][j], rr[NB]), a);
+        }
+    } else if constexpr (!DO_NORM && RMS_OUT) {
+        (void)h0; (void)h1; (void)h2; (void)h_clamp;
+        float nacc = 0.f;
+#pragma unroll
+        for (int j = 0; j < 9; j++) {
+            float a = 0.f;
+#pragma unroll
+            for (int e = 0; e < NB; e++) a = __fmaf_rn(sc[e], __fmul_rn(vv[e][j], rr[e]), a);
+            const float m = __fmaf_rn(sc[NB], __fmul_rn(vv[NB][j], rr[NB]), a);
+            yb[tid + j * 256] = m;
+            nacc += m * m;
+        }
+        const float nsum = cc_norm_reduce_w0(red, nacc, tid);
+        if (tid == 0) r_out[(size_t)qidx * S_rows + s] = 1.f / sqrtf(nsum / 2304.f + norm_eps);
+    } else {
+        __half *hb_base = (qidx == 0 ? h0 : qidx == 1 ? h1 : qidx == 2 ? h2 : nullptr);
+        __half *hb = hb_base ? (hb_base + (long)s * y_row) : nullptr;
+        const float *nwp = prm + (qidx == 0 ? nw0 : qidx == 1 ? nw1 : nw2);
+        float mv[9], nacc = 0.f;
+#pragma unroll
+        for (int j = 0; j < 9; j++) {
+            float a = 0.f;
+#pragma unroll
+            for (int e = 0; e < NB; e++) a = __fmaf_rn(sc[e], __fmul_rn(vv[e][j], rr[e]), a);
+            const float m = __fmaf_rn(sc[NB], __fmul_rn(vv[NB][j], rr[NB]), a);
+            mv[j] = m;
+            nacc += m * m;
+        }
+        const float nsum = cc_norm_reduce_2b(red, nacc, tid);
+        const float nr = 1.f / sqrtf(nsum / 2304.f + norm_eps);
+#pragma unroll
+        for (int j = 0; j < 9; j++) {
+            const int idx = tid + j * 256;
+            float out = mv[j] * __ldg(nwp + idx) * nr;
+            if (div_fc != 1.f) out = out / div_fc;
+            if (yb) yb[idx] = out;
+            if (hb) {
+                if (h_clamp == 2) ccg_quant_warp32_i8(out, j * 8 + wp, ln, hb, s_xs);
+                else hb[idx] = h_clamp ? ccg_hcg_h(out) : __float2half_rn(out);
+            }
+        }
+        if (hb && h_clamp == 2) {
+            __syncthreads();
+            if (tid < 72) reinterpret_cast<float *>(reinterpret_cast<char *>(hb) + 2304)[tid] = s_xs[tid];
+        }
+    }
+}
+
+/* a msg layer's two independent mixes (the messages, nq1 queries over NB1 blocks; the attention's input,
+ * the next queries over NB2) in one launch of nq1 + nq2 CTAs: blockIdx.y picks the set, each CTA
+ * ccg_ink2_mix_2304_evict_k's text (one row, no norm). */
+typedef struct {
+    const float *x, *blk, *prm; float *y0, *y1, *y2, *y3;
+    int x_off, x_row, b_off, b_row, q_off, y_off, y_row; float mix_eps, scale;
+} CcInk2MixPair;
+template <int NB1, int NB2>
+__global__ static void __launch_bounds__(256) ccg_ink2_mix_2304_evict_pair_k(CcInk2MixPair a, int nq1, CcInk2MixPair b) {
+    COLI_PDL_WAIT();
+    const int y = (int)blockIdx.y;
+    if (y < nq1)
+        ccg_ink2_mix_2304_evict_body<NB1, false, false>(0, y, a.x, a.blk, a.prm, a.y0, a.y1, a.y2, a.y3, nullptr, nullptr, nullptr, 0,
+                                                     nullptr, 1, 0, a.x_off, a.x_row, a.b_off, a.b_row, a.q_off, a.y_off, a.y_row,
+                                                     a.mix_eps, a.scale, 0, 0, 0, 0.f, 1.f);
+    else
+        ccg_ink2_mix_2304_evict_body<NB2, false, false>(0, y - nq1, b.x, b.blk, b.prm, b.y0, b.y1, b.y2, b.y3, nullptr, nullptr, nullptr, 0,
+                                                     nullptr, 1, 0, b.x_off, b.x_row, b.b_off, b.b_row, b.q_off, b.y_off, b.y_row,
+                                                     b.mix_eps, b.scale, 0, 0, 0, 0.f, 1.f);
+}
 
 template <int NB, bool ONLY_RMS = false>
 __global__ static void __launch_bounds__(256)
@@ -1035,6 +1189,47 @@ static int cc_ink2_norm_multi_q8(CcBuf *x0, CcBuf *x1, CcBuf *x2, CcBuf *w, CcBu
     return cc_ink2_norm_multi_impl(x0, x1, x2, w, y0, y1, y2, nullptr, 0, nullptr, 0, nullptr, 0, 0, q8_out, nullptr, 0, p);
 }
 
+/* a msg layer's messages mix (a: cc_ink2_mix_multi's, 3 or 4 queries) and the attention's input mix
+ * (b: cc_ink2_mix's, 1 query, or cc_ink2_mix_multi's, 3) in one launch when both would be one
+ * ccg_ink2_mix_2304_evict_k<nb, false, false> over one row; -1 when not (nothing launched) */
+static int cc_ink2_mix_pair(CcBuf *xa, CcBuf *ba, CcBuf *const *ya, const CcInk2MixMulti *pa,
+                            CcBuf *xb, CcBuf *bb, CcBuf *const *yb, const CcInk2MixMulti *pb, CcBuf *prm) {
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    CcCtx *c = live();
+    if (!c || !pa || !pb || !xa || !xb || !ba || !bb || !prm || !ya || !yb || !(ink2_prefill_norm_fuse_on() && !ink2_gq_exact())) return -1;
+    const CcInk2MixMulti *ps[2] = {pa, pb};
+    CcBuf *const *ys[2] = {ya, yb};
+    CcBuf *xs[2] = {xa, xb}, *bs[2] = {ba, bb};
+    for (int k = 0; k < 2; k++) {
+        const CcInk2MixMulti *p = ps[k];
+        if (p->S != 1 || p->D != 2304 || p->nb < 1 || p->nb > 4 || !(p->nq == 1 || p->nq == 3 || p->nq == 4)) return -1;
+        for (int q = 0; q < p->nq; q++)
+            if (!ys[k][q] || ys[k][q] == xs[k] || ys[k][q] == bs[k]) return -1;
+    }
+    if (pa->nq == 1) return -1;
+    if (pb->nq == 1 && !cc_ink2_mix_fast_on()) return -1;   /* cc_ink2_mix's fast path */
+    CcInk2MixPair m[2];
+    for (int k = 0; k < 2; k++) {
+        const CcInk2MixMulti *p = ps[k];
+        m[k] = {fp(xs[k]), fp(bs[k]), fp(prm), fpw(ys[k][0]), p->nq >= 3 ? fpw(ys[k][1]) : nullptr,
+                p->nq >= 3 ? fpw(ys[k][2]) : nullptr, p->nq == 4 ? fpw(ys[k][3]) : nullptr,
+                p->x_off, p->x_row, p->b_off, p->b_row, p->w_off, 0, p->y_row, p->eps, p->scale};
+    }
+    const dim3 g(1u, (unsigned)(pa->nq + pb->nq));
+    #define CC_MP(A_, B_) coli_launch((ccg_ink2_mix_2304_evict_pair_k<A_, B_>), g, 256, 0, c->stream, m[0], pa->nq, m[1])
+    #define CC_MP_B(A_) do { if (pb->nb == 1) CC_MP(A_, 1); else if (pb->nb == 2) CC_MP(A_, 2); \
+                             else if (pb->nb == 3) CC_MP(A_, 3); else CC_MP(A_, 4); } while (0)
+    if (pa->nb == 1) CC_MP_B(1);
+    else if (pa->nb == 2) CC_MP_B(2);
+    else if (pa->nb == 3) CC_MP_B(3);
+    else CC_MP_B(4);
+    #undef CC_MP_B
+    #undef CC_MP
+    return launched(c, "ink2 mix pair 2304");
+#else
+    (void)xa; (void)ba; (void)ya; (void)pa; (void)xb; (void)bb; (void)yb; (void)pb; (void)prm; return -1;
+#endif
+}
 static int cc_ink2_mix_multi(CcBuf *x, CcBuf *blk, CcBuf *prm, CcBuf *y0, CcBuf *y1, CcBuf *y2, CcBuf *y3, const CcInk2MixMulti *p) {
     CcCtx *c = live();
     if (!c || !p || !x || !prm || !y0 || !y1 || p->S < 0 || p->D < 1 || p->nb < 0 || p->nb >= 10 || (p->nb > 0 && !blk)) return 0;

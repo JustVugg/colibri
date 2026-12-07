@@ -121,6 +121,8 @@ static int cc_ink2_qkrvag_s1_preq(ColiCudaTensor *tq, ColiCudaTensor *tk, ColiCu
     return 1;
 }
 
+/* ---- three loop gates in two launches ------------------------------------------------------------ */
+
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
 // state and message keep their own reductions. Every output block computes
 // the same two norms before its row of the 4608 -> 64 gate matrix.
@@ -174,6 +176,102 @@ ink2_norm_gate_down_s1_k(const float *h, const float *msg, const W *w, float *z,
     }
 }
 
+/* a msg layer's three loop gates (k, v, q) in two launches instead of six. CcInk2G3: gate b's input h,
+ * message and output. down3: grid (64, 3), blockIdx.y = the gate, each CTA ink2_norm_gate_down_s1_k's body (its weight
+ * row read after the norms) -> z + 64 b. up3: 288 CTAs of 24 warps = 8 outputs x 3 gates, each warp
+ * ccg_ink2_loopgate_f32_k's body for one gate and output. A sliding layer's three gates read hq and q writes it: every
+ * reader of h[o] is in o's CTA and reads it before the barrier, its one writer after it. */
+typedef struct { const float *h[3]; const float *msg[3]; float *y[3]; } CcInk2G3;
+template<bool FAULT, class W>
+__global__ static void __launch_bounds__(256)
+ink2_norm_gate_down3_s1_k(CcInk2G3 g3, const W *w0, const W *w1, const W *w2, float *z, float eps) {
+    COLI_PDL_WAIT();
+    const int gi = (int)blockIdx.y;
+    const float *h = gi == 0 ? g3.h[0] : gi == 1 ? g3.h[1] : g3.h[2];
+    const float *msg = gi == 0 ? g3.msg[0] : gi == 1 ? g3.msg[1] : g3.msg[2];
+    const W *w = gi == 0 ? w0 : gi == 1 ? w1 : w2;
+    __shared__ float2 norms[256];
+    __shared__ float partial[256];
+    const int t = threadIdx.x, o = blockIdx.x;
+    float x[9], m[9], sh = 0.f, sm = 0.f;
+    const W *wr = w + (size_t)o * 4608;
+    W wv[18];
+    #pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        x[j] = h[t + 256 * j];
+        m[j] = msg[t + 256 * j];
+        sh += x[j] * x[j];
+        sm += m[j] * m[j];
+    }
+    norms[t] = make_float2(sh, sm);
+    __syncthreads();
+    if (t < 32) {
+        const float2 a = norms[t + 128], b = norms[t + 64], c = norms[t + 192];
+        const float2 d = norms[t + 32], e = norms[t + 160], f = norms[t + 96], g = norms[t + 224];
+        sh = ((sh + a.x) + (b.x + c.x)) + ((d.x + e.x) + (f.x + g.x));
+        sm = ((sm + a.y) + (b.y + c.y)) + ((d.y + e.y) + (f.y + g.y));
+        #pragma unroll
+        for (int off = 16; off; off >>= 1) {
+            sh += ccg_shfl_down(sh, off);
+            sm += ccg_shfl_down(sm, off);
+        }
+        if (!t) norms[0] = make_float2(1.f / sqrtf(sh / 2304.f + eps),
+                                        1.f / sqrtf((FAULT ? sh : sm) / 2304.f + eps));
+    }
+    __syncthreads();
+    const float rh = norms[0].x, rm = norms[0].y;
+    #pragma unroll
+    for (int j = 0; j < 18; ++j) wv[j] = wr[t + j * 256];
+    float sum = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 9; ++j) sum = fmaf(__fmul_rn(x[j], rh), ink2_gate_weight(wv[j]), sum);
+    #pragma unroll
+    for (int j = 0; j < 9; ++j) sum = fmaf(__fmul_rn(m[j], rm), ink2_gate_weight(wv[j + 9]), sum);
+    if (t >= 32) partial[t] = sum;
+    __syncthreads();
+    if (t < 32) {
+        const float s0 = (sum + partial[t + 128]) + (partial[t + 64] + partial[t + 192]);
+        const float s1 = (partial[t + 32] + partial[t + 160]) + (partial[t + 96] + partial[t + 224]);
+        sum = s0 + s1;
+        #pragma unroll
+        for (int off = 16; off; off >>= 1) sum += ccg_shfl_down(sum, off);
+        if (!t) z[gi * 64 + o] = sum;
+    }
+}
+template<class W>
+__global__ static void __launch_bounds__(768)
+ccg_ink2_loopgate3_f32_k(const float *__restrict__ z, const W *__restrict__ wf0, const W *__restrict__ wg0,
+                         const W *__restrict__ wf1, const W *__restrict__ wg1, const W *__restrict__ wf2,
+                         const W *__restrict__ wg2, CcInk2G3 g3, int O) {
+    COLI_PDL_WAIT();
+    __shared__ float zs[192];
+    const int tid = (int)threadIdx.x;
+    const int wp = tid >> 5, ln = tid & 31, gi = wp >> 3;
+    const int o = (int)blockIdx.x * 8 + (wp & 7);
+    const float *h = gi == 0 ? g3.h[0] : gi == 1 ? g3.h[1] : g3.h[2];
+    const float *msg = gi == 0 ? g3.msg[0] : gi == 1 ? g3.msg[1] : g3.msg[2];
+    float *y = gi == 0 ? g3.y[0] : gi == 1 ? g3.y[1] : g3.y[2];
+    const W *wf = gi == 0 ? wf0 : gi == 1 ? wf1 : wf2;
+    const W *wg = gi == 0 ? wg0 : gi == 1 ? wg1 : wg2;
+    float hv = 0.f, mv = 0.f;
+    const W *wfr = wf + (size_t)o * 64;
+    const W *wgr = wg + (size_t)o * 64;
+    if (o < O && ln == 0) { hv = h[o]; mv = msg[o]; }   /* every reader of h[o] before the barrier */
+    if (tid < 192) zs[tid] = z[tid];
+    __syncthreads();
+    if (o >= O) return;
+    const W f0 = wfr[ln], f1 = wfr[ln + 32], g0 = wgr[ln], g1 = wgr[ln + 32];
+    const float *zg = zs + gi * 64;
+    const float z0 = zg[ln], z1 = zg[ln + 32];
+    float fa = __fadd_rn(__fmaf_rn(z0, ink2_gate_weight(f0), 0.f), __fmaf_rn(z1, ink2_gate_weight(f1), 0.f));
+    float ga = __fadd_rn(__fmaf_rn(z0, ink2_gate_weight(g0), 0.f), __fmaf_rn(z1, ink2_gate_weight(g1), 0.f));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        fa = __fadd_rn(fa, ccg_shfl_down(fa, off));
+        ga = __fadd_rn(ga, ccg_shfl_down(ga, off));
+    }
+    if (ln == 0) y[o] = (1.f - tanhf(fa)) * hv + tanhf(ga) * mv;
+}
 #endif
 
 static int cc_ink2_norm_gate_s1(ColiCudaTensor *weights, CcBuf *h, CcBuf *msg, CcBuf *z, float eps) {
@@ -202,6 +300,118 @@ static int cc_ink2_norm_gate_s1(ColiCudaTensor *weights, CcBuf *h, CcBuf *msg, C
     (void)weights; (void)h; (void)msg; (void)z; (void)eps;
     return -1;
 #endif
+}
+
+/* a msg layer's k, v, q loop gates (cc_ink2_norm_gate_s1 + cc_ink2_loopgate each, S = 1) in one down and
+ * one up launch; -1 when any of the six launches would not have been those kernels with one weight type (nothing
+ * launched). td/tf/tg/h/msg/y: gate b = 0 k, 1 v, 2 q; z: 3 x 64 floats. */
+static int cc_ink2_loopgate3(ColiCudaTensor *const *td, ColiCudaTensor *const *tf, ColiCudaTensor *const *tg,
+                             CcBuf *const *h, CcBuf *const *msg, CcBuf *const *y, CcBuf *z, float eps) {
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    CcCtx *c = live();
+    if (!c || !cc_ink2_l4_s1() || !td || !tf || !tg || !h || !msg || !y || !z || z->bytes < 192 * sizeof(float)) return -1;
+    const uint16_t *bd[3], *bf[3], *bg[3];
+    const void *wd[3], *wf[3], *wg[3];
+    int nbd = 0, nbu = 0;
+    for (int b = 0; b < 3; b++) {
+        int fmt = 0, I = 0, O = 0, ff = 0, If = 0, Of = 0, fg = 0, Ig = 0, Og = 0;
+        wd[b] = wf[b] = wg[b] = nullptr;
+        if (!td[b] || !tf[b] || !tg[b] || !h[b] || !msg[b] || !y[b]) return -1;
+        if (!coli_cuda_tensor_shape(td[b], &fmt, &I, &O) || fmt != 0 || I != 4608 || O != 64 ||
+            coli_cuda_tensor_device(td[b]) != c->device || h[b]->bytes < 2304 * sizeof(float) ||
+            msg[b]->bytes < 2304 * sizeof(float) || !coli_cuda_tensor_dev(td[b], &wd[b], nullptr, nullptr) || !wd[b]) return -1;
+        if (!coli_cuda_tensor_shape(tf[b], &ff, &If, &Of) || !coli_cuda_tensor_shape(tg[b], &fg, &Ig, &Og) ||
+            ff != 0 || fg != 0 || If != 64 || Ig != 64 || Of != Og || Of != 2304 ||
+            coli_cuda_tensor_device(tf[b]) != c->device || coli_cuda_tensor_device(tg[b]) != c->device ||
+            !coli_cuda_tensor_dev(tf[b], &wf[b], nullptr, nullptr) || !coli_cuda_tensor_dev(tg[b], &wg[b], nullptr, nullptr) ||
+            !wf[b] || !wg[b] || (size_t)Of * 4 > y[b]->bytes) return -1;
+        bd[b] = coli_cuda_ink2_exact_bf16(td[b]);
+        bf[b] = coli_cuda_ink2_exact_bf16(tf[b]);
+        bg[b] = coli_cuda_ink2_exact_bf16(tg[b]);
+        nbd += bd[b] != nullptr;
+        nbu += (bf[b] && bg[b]);
+    }
+    if ((nbd != 0 && nbd != 3) || (nbu != 0 && nbu != 3)) return -1;
+#ifdef COLI_INK2_TEST_NORM_GATE_FAULT
+    constexpr bool fault = true;
+#else
+    constexpr bool fault = false;
+#endif
+    const CcInk2G3 g3 = {{fp(h[0]), fp(h[1]), fp(h[2])}, {fp(msg[0]), fp(msg[1]), fp(msg[2])}, {fpw(y[0]), fpw(y[1]), fpw(y[2])}};
+    if (nbd)
+        coli_launch((ink2_norm_gate_down3_s1_k<fault, uint16_t>), dim3(64, 3), 256, 0, c->stream, g3, bd[0], bd[1], bd[2], fpw(z), eps);
+    else
+        coli_launch((ink2_norm_gate_down3_s1_k<fault, float>), dim3(64, 3), 256, 0, c->stream, g3,
+                    (const float *)wd[0], (const float *)wd[1], (const float *)wd[2], fpw(z), eps);
+    g_st.matmuls += 3;
+    if (!launched(c, "ink2 norm gate down3")) return 0;
+    if (nbu)
+        coli_launch(ccg_ink2_loopgate3_f32_k<uint16_t>, 288, 768, 0, c->stream, fp(z), bf[0], bg[0], bf[1], bg[1], bf[2], bg[2], g3, 2304);
+    else
+        coli_launch(ccg_ink2_loopgate3_f32_k<float>, 288, 768, 0, c->stream, fp(z), (const float *)wf[0], (const float *)wg[0],
+                    (const float *)wf[1], (const float *)wg[1], (const float *)wf[2], (const float *)wg[2], g3, 2304);
+    g_st.matmuls += 6;
+    return launched(c, "ink2 loopgate3");
+#else
+    (void)td; (void)tf; (void)tg; (void)h; (void)msg; (void)y; (void)z; (void)eps; return -1;
+#endif
+}
+
+/* ---- two GEMVs in one launch --------------------------------------------------------------------- */
+
+/* a global layer's two dynamic-tap projections (wp0 from nk, wp1 from nv, O0 rows each) in one launch:
+ * CTA o < O0 is f32_gemv_ink2_k<2304, W>'s row o of wp0, the rest wp1's; each CTA that kernel's text */
+template <class W>
+__global__ static void __launch_bounds__(256)
+ccg_ink2_f32_gemv_pair_k(float *__restrict__ y0, const float *__restrict__ x0, const W *__restrict__ w0, int O0,
+                         float *__restrict__ y1, const float *__restrict__ x1, const W *__restrict__ w1) {
+    COLI_PDL_WAIT();
+    __shared__ float partial[256];
+    const bool second = (int)blockIdx.x >= O0;
+    const int o = second ? (int)blockIdx.x - O0 : (int)blockIdx.x, t = (int)threadIdx.x;
+    const W *wr = (second ? w1 : w0) + (size_t)o * 2304;
+    const float *xr = second ? x1 : x0;
+    float sum = 0.f;
+    float a[9], b[9];
+    #pragma unroll
+    for (int k = 0; k < 9; k++) { a[k] = xr[t + k * 256]; b[k] = ink2_gate_weight(wr[t + k * 256]); }
+    #pragma unroll
+    for (int k = 0; k < 9; k++) sum = fmaf(a[k], b[k], sum);
+    if (t >= 32) partial[t] = sum;
+    __syncthreads();
+    if (t < 32) {
+        const float s0 = (sum + partial[t + 128]) + (partial[t + 64] + partial[t + 192]);
+        const float s1 = (partial[t + 32] + partial[t + 160]) + (partial[t + 96] + partial[t + 224]);
+        sum = s0 + s1;
+        #pragma unroll
+        for (int n = 16; n; n >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, n);
+        if (!t) (second ? y1 : y0)[o] = sum;
+    }
+}
+
+/* two one-row f32 GEMVs of the same shape (a global layer's wp0 from nk, wp1 from nv) in one launch,
+ * each CTA f32_gemv_ink2_k<2304>'s text; -1 when not (nothing launched) */
+static int cc_ink2_f32_gemv_pair(ColiCudaTensor *t0, CcBuf *x0, CcBuf *y0, size_t y0_off,
+                                 ColiCudaTensor *t1, CcBuf *x1, CcBuf *y1, size_t y1_off) {
+    CcCtx *c = live();
+    if (!c || !cc_ink2_l4_s1() || !t0 || !t1 || !x0 || !x1 || !y0 || !y1) return -1;
+    int f0 = 0, I0 = 0, O0 = 0, f1 = 0, I1 = 0, O1 = 0;
+    const void *w0 = nullptr, *w1 = nullptr;
+    if (!coli_cuda_tensor_shape(t0, &f0, &I0, &O0) || !coli_cuda_tensor_shape(t1, &f1, &I1, &O1) ||
+        f0 != 0 || f1 != 0 || I0 != 2304 || I1 != 2304 || O0 != O1 || O0 < 1 || O0 > 512 ||
+        coli_cuda_tensor_device(t0) != c->device || coli_cuda_tensor_device(t1) != c->device ||
+        !coli_cuda_tensor_dev(t0, &w0, nullptr, nullptr) || !coli_cuda_tensor_dev(t1, &w1, nullptr, nullptr) || !w0 || !w1 ||
+        x0->bytes < 2304 * sizeof(float) || x1->bytes < 2304 * sizeof(float) ||
+        y0_off + (size_t)O0 > y0->bytes / sizeof(float) || y1_off + (size_t)O1 > y1->bytes / sizeof(float)) return -1;
+    const uint16_t *b0 = coli_cuda_ink2_exact_bf16(t0), *b1 = coli_cuda_ink2_exact_bf16(t1);
+    if (b0 && b1)
+        coli_launch(ccg_ink2_f32_gemv_pair_k<uint16_t>, (unsigned)(2 * O0), 256, 0, c->stream,
+                    fpw(y0) + y0_off, fp(x0), b0, O0, fpw(y1) + y1_off, fp(x1), b1);
+    else
+        coli_launch(ccg_ink2_f32_gemv_pair_k<float>, (unsigned)(2 * O0), 256, 0, c->stream,
+                    fpw(y0) + y0_off, fp(x0), (const float *)w0, O0, fpw(y1) + y1_off, fp(x1), (const float *)w1);
+    g_st.matmuls += 2;
+    return launched(c, "ink2 f32 gemv pair");
 }
 
 /* ---- the prompt's projections (on the backend) --------------------------------------------------- */

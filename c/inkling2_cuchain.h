@@ -452,6 +452,27 @@ static int ink2cc_f32(Ink2CuChain *ch, ColiCudaTensor **t, const float *w, int I
     return 1;
 }
 
+/* the decode's merged launches, each on unless its variable is 0 */
+static int ink2cc_gate3_wanted(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_INK2_GATE3"); on = !(e && *e == '0'); }
+    return on;
+}
+static int ink2cc_sconv_kvs_wanted(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_INK2_SCONV_KVS"); on = !(e && *e == '0'); }
+    return on;
+}
+static int ink2cc_mix_pair_wanted(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_INK2_MIX_PAIR"); on = !(e && *e == '0'); }
+    return on;
+}
+static int ink2cc_sink_fuse_wanted(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_INK2_SINK_FUSE"); on = !(e && *e == '0'); }
+    return on;
+}
 
 /* The model's parameters on the device, its tensors resolved; NULL = the chain cannot run. */
 static Ink2CuChain *ink2cc_setup(Model *m) {

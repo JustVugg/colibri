@@ -5845,7 +5845,9 @@ static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2
 
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
 static int cc_ink2_l4_caps_(void) {
-    return CC_INK2_L4_PF_PROJ | CC_INK2_L4_LOOPGATE | CC_INK2_L4_PF_BF16 | CC_INK2_L4_PF_CONV_KV | CC_INK2_L4_FUSIONS | CC_INK2_L4_MOE | CC_INK2_L4_PREFILL_MOE | CC_INK2_L4_PF_MOE_TILES | CC_INK2_L4_MOE_ROWS | CC_INK2_L4_PF_DEV_ROUTE | CC_INK2_L4_PF_VISIT_MAJOR;
+    return CC_INK2_L4_MOE | CC_INK2_L4_LOOPGATE | CC_INK2_L4_PREFILL_MOE | CC_INK2_L4_FUSIONS | CC_INK2_L4_DEC_ROW |
+           CC_INK2_L4_PF_DEV_ROUTE | CC_INK2_L4_PF_PROJ | CC_INK2_L4_PF_BF16 | CC_INK2_L4_PF_CONV_KV | CC_INK2_L4_PF_MOE_TILES | CC_INK2_L4_PF_VISIT_MAJOR |
+           CC_INK2_L4_MOE_ROWS | (cc_ink2_l4_s1() ? CC_INK2_L4_S1_FUSIONS : 0);
 }
 #endif
 #define CC_CHAIN_PREFIX(relattn_op, mix_op, caps_op) \
@@ -5927,7 +5929,7 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     cc_ink2_mix_norm_q8,
     cc_ink2_mix_multi_norm_q8,
     cc_ink2_norm_multi_q8,
-    nullptr /* ink2_relattn_s1 */,
+    cc_ink2_relattn_s1,
     cc_ink2_q8_s1_preq,
     cc_ink2_qkrvag_s1_preq,
     cc_ink2_moe_s1_preq,
@@ -5935,8 +5937,8 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     cc_ink2_qkrvag_pf,
     cc_ink2_loopgate_pf,
     cc_ink2_f32_gemm_pf,
-    nullptr /* ink2_moe_sum_join_s1 */,
-    nullptr /* ink2_conv_qkrv_s1 */,
+    cc_ink2_moe_sum_join_s1,
+    cc_ink2_conv_qkrv_s1,
     cc_ink2_norm_gate_s1,
     cc_ink2_f32_bf16_prep,
     cc_ink2_embd_q8,
@@ -5979,7 +5981,7 @@ static const ColiCudaInk2ChainOps g_ink2_ops = {
     cc_ink2_vm_arena_view_,
     nullptr /* ink2_relattn_batch_pf */,
     nullptr /* ink2_graph_begin */, nullptr /* ink2_graph_end */, nullptr /* ink2_graph_launch */, nullptr /* ink2_graph_free */,
-    nullptr /* ink2_loopgate3 */, nullptr /* ink2_sconv_fused_kvs */, nullptr /* ink2_mix_pair */, nullptr /* ink2_conv_qkrv_sink_s1 */, nullptr /* ink2_f32_gemv_pair */,
+    cc_ink2_loopgate3, cc_ink2_sconv_fused_kvs, cc_ink2_mix_pair, cc_ink2_conv_qkrv_sink_s1, cc_ink2_f32_gemv_pair,
     cc_ink2_device_profile_,
 };
 extern "C" const ColiCudaInk2ChainOps *coli_cuda_ink2_chain_ops(uint32_t version) {

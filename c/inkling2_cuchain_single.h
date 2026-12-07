@@ -230,7 +230,7 @@ static int ink2cc_attention_norm_ex_(Ink2CuChain *ch, Model *m, int i, int v, in
     const int sink_conv = !sink_done && !pf_proj && dec_row && n == 1 && H == 24 && KV == 8 && hd == 128 && dr == 16 &&
                           c->conv_k >= 1 && c->conv_k <= 9 && (cc_ink2_l4_caps() & CC_INK2_L4_S1_FUSIONS) &&
                           (local || cc_bytes(ch->lg) / sizeof(float) >= (size_t)2 * KV * c->conv_k) &&
-                          cc_ink2_l6_ready();
+                          ink2cc_sink_fuse_wanted() && cc_ink2_l6_ready();
     if (ok && !sink_done && !sink_conv) {
         int rs = pf_proj ? cc_ink2_f32_gemm_pf(ch->t_sink[i], nq_in, 0, ch->ts, (size_t)sink_off, n) : -1;
         if (rs == 0) ok = 0;
@@ -306,7 +306,7 @@ static int ink2cc_attention_norm_ex_(Ink2CuChain *ch, Model *m, int i, int v, in
                                 0, KV * K, (float)sqrt((double)((local ? K : 2 * K) + 1)), c->qk_clip, c->rel_clip, c->eps};
         /* Router logits are first written after attention. Store both dynamic tap vectors there together. */
         if (!local) {
-            const int rw = ok && cc_ink2_l6_ready()   /* both taps in one launch */
+            const int rw = ok && ink2cc_sink_fuse_wanted() && cc_ink2_l6_ready()   /* both taps in one launch */
                                ? cc_ink2_ops()->ink2_f32_gemv_pair(ch->t_wp[0][i], ch->nk, ch->lg, 0, ch->t_wp[1][i], ch->nv, ch->lg, (size_t)KV * K)
                                : -1;
             if (rw >= 0) ok = ok && rw;
@@ -447,7 +447,7 @@ static int ink2cc_join_ex(Ink2CuChain *ch, Model *m, int i, int v, int n, CcBuf 
  * ink2cc_loop_gate would launch cc_ink2_norm_gate_s1 then cc_ink2_loopgate for each; -1 = not here (nothing launched) */
 static int ink2cc_loop_gate3(Ink2CuChain *ch, Model *m, int i, CcBuf *ik, CcBuf *iv, CcBuf *iq, int n, int dec_row) {
     Cfg *c = &m->c;
-    if (n != 1 || !dec_row || c->hidden != 2304 || c->loop_r != 64 || !ink2cc_fusions_wanted() ||
+    if (n != 1 || !dec_row || c->hidden != 2304 || c->loop_r != 64 || !ink2cc_gate3_wanted() || !ink2cc_fusions_wanted() ||
         !(cc_ink2_l4_caps() & CC_INK2_L4_S1_FUSIONS) || !cc_ink2_l6_ready()) return -1;
     static const int gs[3] = {1, 2, 0};
     ColiCudaTensor *td[3], *tf[3], *tg[3];
@@ -828,7 +828,7 @@ static int ink2cc_forward_single(Model *m, float *xh, const int *ids, int S, int
                 if (fus && nprev <= 9) {
                     CcInk2MixMulti mm = {n, D, nprev, 4, 0, D, 0, ch->maxb * D,
                                          (int)(ch->o_lq + (size_t)(i - ls) * 4 * D), D, 1e-6f, (float)(1.0 / sqrt((double)D))};
-                    if (n == 1 && D == 2304 && nprev >= 1 && nprev <= 4 && cc_ink2_l6_ready()) {
+                    if (n == 1 && D == 2304 && nprev >= 1 && nprev <= 4 && ink2cc_mix_pair_wanted() && cc_ink2_l6_ready()) {
                         mm_msg = mm; mixp = 1;
                     } else
                     ok = cc_ink2_mix_multi(ch->xprev, ch->pblk, ch->prm, ch->msg[0], ch->msg[1], ch->msg[2], ch->msg[3], &mm);
@@ -1003,7 +1003,7 @@ static int ink2cc_forward_single(Model *m, float *xh, const int *ids, int S, int
                 }
             }
             if (ch->kvs_pend) ok = ok && ink2cc_kvs_flush(ch);   /* none from before this layer */
-            ch->kvs_defer = ok && fus && n == 1 && cc_ink2_l6_ready();
+            ch->kvs_defer = ok && fus && n == 1 && ink2cc_sconv_kvs_wanted() && cc_ink2_l6_ready();
             {   /* the step's K/V rows: skipped when lazy (device kc/vc authoritative; synced on demand) */
                 const size_t reg = (size_t)2 * CC_MOE_FRAME_ROWS * ch->kvo_max;
                 CcBuf *aq8 = attn_q8_ok ? ch->nq_q8 : NULL;

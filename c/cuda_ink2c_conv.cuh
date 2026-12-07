@@ -167,6 +167,61 @@ ccg_ink2_kv_scatter_k(KT *__restrict__ kc, KT *__restrict__ vc, const float *__r
     }
 }
 
+/* a decode step's ccg_ink2_kv_scatter_k<__half> in the launch of the ccg_sconv_fused_k that follows the
+ * attention (one row): CTAs [0, nsc) the sconv body, CTA nsc + h head h's scatter (lanes 0-31 as the scatter's warp).
+ * The scatter still runs after the attention and the O projection, the next launch on the stream. */
+__global__ static void __launch_bounds__(64)
+ccg_sconv_fused_kvs_k(const float *x, const float *__restrict__ w, float *__restrict__ ring,
+                      float *y, const float *res, float *__restrict__ blk, CcSconvFused p,
+                      __half *__restrict__ kc, __half *__restrict__ vc, const float *__restrict__ kvs,
+                      CcInk2KvScatter q, const int *pos_dev, int nsc) {
+    COLI_PDL_WAIT();
+    if ((int)blockIdx.x >= nsc) {
+        const int h = (int)blockIdx.x - nsc, ln = (int)threadIdx.x;
+        if (ln >= 32) return;
+        const int pb = pos_dev ? *pos_dev : q.pb;
+        const size_t dst = ((size_t)h * q.cap + (size_t)pb % q.cap) * 128;
+        const size_t src = (size_t)h * 128;
+        const float4 fk = reinterpret_cast<const float4 *>(kvs + q.ks_off + src)[ln];
+        const __half2 hk0 = __float22half2_rn(make_float2(fk.x, fk.y)), hk1 = __float22half2_rn(make_float2(fk.z, fk.w));
+        reinterpret_cast<uint2 *>(kc + dst)[ln] = make_uint2(*reinterpret_cast<const unsigned *>(&hk0),
+                                                             *reinterpret_cast<const unsigned *>(&hk1));
+        const float4 fv = reinterpret_cast<const float4 *>(kvs + q.vs_off + src)[ln];
+        const __half2 hv0 = __float22half2_rn(make_float2(fv.x, fv.y)), hv1 = __float22half2_rn(make_float2(fv.z, fv.w));
+        reinterpret_cast<uint2 *>(vc + dst)[ln] = make_uint2(*reinterpret_cast<const unsigned *>(&hv0),
+                                                             *reinterpret_cast<const unsigned *>(&hv1));
+        return;
+    }
+    const long c = (long)blockIdx.x * 64 + threadIdx.x;
+    if (c >= p.C) return;
+    const int nh = p.CK - 1;
+    float hist[8];
+#pragma unroll
+    for (int k = 0; k < 8; k++) hist[k] = k < nh ? ring[p.ring_off + c * nh + k] : 0.f;
+    const float *wc = w + p.w_off + c * p.CK;
+    const float wl = wc[p.CK - 1];
+    for (int s = 0; s < p.S; s++) {
+        const float cur = x[p.x_off + (long)s * p.x_row + c];
+        float acc = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; k++) if (k < nh) acc += wc[k] * hist[k];
+        acc += wl * cur;
+        const float val = (acc + cur) / p.fc;
+        const long yi = p.y_off + (long)s * p.y_row + c;
+        if (p.post == 1) y[yi] = res[p.res_off + (long)s * p.res_row + c] + val;
+        else if (p.post == 2) {
+            const float rv = res[p.res_off + (long)s * p.res_row + c];
+            y[yi] = val;
+            blk[p.blk_off + (long)s * p.blk_row + c] = rv;
+        } else y[yi] = val;
+#pragma unroll
+        for (int k = 0; k < 7; k++) if (k + 1 < nh) hist[k] = hist[k + 1];
+#pragma unroll
+        for (int k = 0; k < 8; k++) if (k == nh - 1) hist[k] = cur;
+    }
+#pragma unroll
+    for (int k = 0; k < 8; k++) if (k < nh) ring[p.ring_off + c * nh + k] = hist[k];
+}
 
 /* Fused Q_clip (hd=128) + K_clip (hd=128) + V_norm (hd=128) + R_clip (dr=16) in 1 launch:
  * 2 heads/block (3 barriers, 1 DRAM read) for Q/K/V, 16 heads/block (0 SMEM, 0 barriers) for R. */
@@ -292,6 +347,21 @@ static int cc_ink2_kv_scatter(CcBuf *kc, CcBuf *vc, CcBuf *kvs, const CcInk2KvSc
                     fpw(kc), fpw(vc), fp(kvs), *p, s0, nullptr);
     return launched(c, "ink2 kv scatter");
 }
+/* cc_ink2_sconv_fused (one row) with the pending cc_ink2_kv_scatter (one row, fp16 cache) in its launch;
+ * -1 when either would have launched something else (nothing launched) */
+static int cc_ink2_sconv_fused_kvs(CcBuf *x, CcBuf *w, CcBuf *ring, CcBuf *y, CcBuf *res, CcBuf *blk, const CcSconvFused *p,
+                                   CcBuf *kc, CcBuf *vc, CcBuf *kvs, const CcInk2KvScatter *q) {
+    CcCtx *c = live();
+    if (!c || !p || !q || !x || !w || !ring || !y || !kc || !vc || !kvs || !g_cc_rel16) return -1;
+    if (p->S != 1 || p->C < 1 || p->CK < 1 || p->CK > 9 || (p->post == 1 && !res) || (p->post == 2 && (!res || !blk))) return -1;
+    if (q->S != 1 || q->KV < 1 || q->hd != 128 || q->cap < 1 || ((q->ks_off | q->vs_off | q->kv_row) & 3)) return -1;
+    const long nsc = ((long)p->C + 63) / 64;
+    if (nsc + q->KV > 65535) return -1;
+    coli_launch(ccg_sconv_fused_kvs_k, (unsigned)(nsc + q->KV), 64, 0, c->stream, fp(x), fp(w), fpw(ring), fpw(y),
+                res ? fp(res) : nullptr, blk ? fpw(blk) : nullptr, *p, (__half *)fpw(kc), (__half *)fpw(vc), fp(kvs), *q,
+                nullptr, (int)nsc);
+    return launched(c, "ink2 sconv fused + kv scatter");
+}
 
 static int cc_ink2_qkrv_prep(CcBuf *q, CcBuf *r, CcBuf *kvs, CcBuf *prm, const CcInk2QkrvPrep *p) {
     CcCtx *c = live();
@@ -301,6 +371,294 @@ static int cc_ink2_qkrv_prep(CcBuf *q, CcBuf *r, CcBuf *kvs, CcBuf *prm, const C
     coli_launch(ccg_ink2_qkrv_prep_k, (unsigned)(bQ + bK + bV + bR), 256, 0, c->stream,
                 fpw(q), fpw(r), fpw(kvs), fp(prm), *p, bQ, bK, bV);
     return launched(c, "ink2 qkrv prep");
+}
+
+/* ---- a decode row's K/V convolution with q, k, r and v ------------------------------------------- */
+
+/* Inkling-2 Mini decode: clip Q and R, convolve and normalize the two K/V banks. */
+template <bool IS_DCONV, int FIXED_CK = 0>
+__global__ static void __launch_bounds__(128, 6)
+ccg_ink2_kv_conv_qkrv_s1_k(float *__restrict__ q, float *__restrict__ r, float *__restrict__ kvs,
+                           const float *__restrict__ dyn, const float *__restrict__ prm, float *__restrict__ ring,
+                           CcInk2KvConvQkrvS1 p, int fi) {
+    COLI_PDL_WAIT();
+    const int b = (int)blockIdx.x, tid = (int)threadIdx.x;
+    const int bQ = p.H, bK = p.KV, bV = p.KV;
+    if (b >= bQ + bK + bV) {
+        // R_clip: 8 heads of dr=16 per 128-thread block, 0 SMEM, 0 block barriers
+        const int h = (b - bQ - bK - bV) * 8 + (tid >> 4), i = tid & 15;
+        float a = 0.f, ss = 0.f; float *vp = nullptr;
+        if (h < p.H) {
+            vp = r + p.r_off + (long)h * 16;
+            a = vp[i] * prm[p.rc_off + (long)h * 16 + i];
+            ss = a * a;
+        }
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) ss += ccg_shfl_down16(ss, off);
+        ss = ccg_shfl_src16(ss, 0);
+        if (h < p.H) {
+            const float f = p.rel_thr / (sqrtf(ss) + 1e-6f);
+            vp[i] = f < 1.f ? a * f : a;
+        }
+        return;
+    }
+    __shared__ float red[128];
+    float a = 0.f;
+    float *vp = nullptr;
+    int kind = 0;
+    if (b < bQ) {
+        kind = 0;
+        vp = q + p.q_off + (long)b * 128;
+        a = vp[tid] * prm[p.qc_off + (long)b * 128 + tid];
+    } else {
+        const bool is_v = (b >= bQ + bK);
+        kind = is_v ? 2 : 1;
+        const int h = is_v ? (b - bQ - bK) : (b - bQ);
+        const long c = (long)h * 128 + tid;
+        const int C = p.KV * 128;
+        const int CK = FIXED_CK ? FIXED_CK : p.CK, nh = CK - 1;
+        const int ring_off = is_v ? p.rv_off : p.rk_off;
+        const int cw_off = is_v ? p.cw1_off : p.cw0_off;
+        vp = kvs + (is_v ? p.v_off : p.k_off) + (long)h * 128;
+        const float cur = vp[tid];
+        float hist[8];
+        #pragma unroll
+        for (int k = 0; k < 8; k++) hist[k] = k < nh ? ring[ring_off + c * nh + k] : 0.f;
+        float acc;
+        if constexpr (!IS_DCONV) {
+            const float *wc = prm + cw_off + c * CK;
+            const float wl = wc[CK - 1];
+            acc = 0.f;
+            #pragma unroll
+            for (int k = 0; k < 8; k++) if (k < nh) acc += wc[k] * hist[k];
+            acc += wl * cur;
+        } else {
+            const float *dw = dyn + (is_v ? p.dyn_v_off : p.dyn_k_off) + h * CK;
+            acc = cur * (prm[cw_off + c] + dw[0]);
+            #pragma unroll
+            for (int lag = 1; lag < 9; lag++) if (lag < CK) acc += hist[nh - lag] * (prm[cw_off + (long)lag * C + c] + dw[lag]);
+        }
+        a = (acc + cur) / p.fc;
+        #pragma unroll
+        for (int k = 0; k < 7; k++) if (k + 1 < nh) hist[k] = hist[k + 1];
+        #pragma unroll
+        for (int k = 0; k < 8; k++) if (k == nh - 1) hist[k] = cur;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) if (k < nh) ring[ring_off + c * nh + k] = hist[k];
+    }
+    red[tid] = a * a;
+    __syncthreads();
+    if (tid < 64) red[tid] += red[tid + 64];
+    __syncthreads();
+    if (tid < 32) {
+        float v = red[tid] + red[tid + 32];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += ccg_shfl_down(v, off);
+        if (tid == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float sum = red[0];
+    float out_v;
+    if (kind == 2) {
+        const float inv = 1.f / sqrtf(sum / 128.f + p.eps);
+        out_v = a * inv;
+    } else {
+        const float f = p.qk_thr / (sqrtf(sum) + 1e-6f);
+        out_v = f < 1.f ? a * f : a;
+    }
+#ifdef COLI_INK2_TEST_B1_FAULT
+    if (fi && b == bQ && tid == 7) out_v = __uint_as_float(__float_as_uint(out_v) ^ 1u);
+#endif
+    vp[tid] = out_v;
+}
+
+/* the conv kernel above with the sink rows in more CTAs */
+template <bool IS_DCONV, int FIXED_CK, class W>
+__global__ static void __launch_bounds__(128, 6)
+ccg_ink2_kv_conv_qkrv_sink_s1_k(float *__restrict__ q, float *__restrict__ r, float *__restrict__ kvs,
+                           const float *__restrict__ dyn, const float *__restrict__ prm, float *__restrict__ ring,
+                           CcInk2KvConvQkrvS1 p, int fi,
+                           const float *__restrict__ sx, const W *__restrict__ sw, float *__restrict__ sy, int nconv) {
+    COLI_PDL_WAIT();
+    const int b = (int)blockIdx.x, tid = (int)threadIdx.x;
+    const int bQ = p.H, bK = p.KV, bV = p.KV;
+    if (b >= nconv) {
+        /* sink row b - nconv, f32_gemv_ink2_k<2304, W>'s 256 lanes as two a thread (lanes tid and
+         * tid + 128), each lane's 9 fmaf and the 256-leaf tree as there */
+        __shared__ float sp[256];
+        const int o = b - nconv;
+        const W *wr = sw + (size_t)o * 2304;
+        float a0[9], b0[9], a1[9], b1[9], s_lo = 0.f, s_hi = 0.f;
+        #pragma unroll
+        for (int k = 0; k < 9; k++) { a0[k] = sx[tid + k * 256]; b0[k] = ink2_gate_weight(wr[tid + k * 256]); }
+        #pragma unroll
+        for (int k = 0; k < 9; k++) { a1[k] = sx[tid + 128 + k * 256]; b1[k] = ink2_gate_weight(wr[tid + 128 + k * 256]); }
+        #pragma unroll
+        for (int k = 0; k < 9; k++) s_lo = fmaf(a0[k], b0[k], s_lo);
+        #pragma unroll
+        for (int k = 0; k < 9; k++) s_hi = fmaf(a1[k], b1[k], s_hi);
+        if (tid >= 32) sp[tid] = s_lo;
+        sp[tid + 128] = s_hi;
+        __syncthreads();
+        if (tid < 32) {
+            const float s0 = (s_lo + sp[tid + 128]) + (sp[tid + 64] + sp[tid + 192]);
+            const float s1 = (sp[tid + 32] + sp[tid + 160]) + (sp[tid + 96] + sp[tid + 224]);
+            float sum = s0 + s1;
+            #pragma unroll
+            for (int n = 16; n; n >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, n);
+            if (!tid) sy[o] = sum;
+        }
+        return;
+    }
+    if (b >= bQ + bK + bV) {
+        // R_clip: 8 heads of dr=16 per 128-thread block, 0 SMEM, 0 block barriers
+        const int h = (b - bQ - bK - bV) * 8 + (tid >> 4), i = tid & 15;
+        float a = 0.f, ss = 0.f; float *vp = nullptr;
+        if (h < p.H) {
+            vp = r + p.r_off + (long)h * 16;
+            a = vp[i] * prm[p.rc_off + (long)h * 16 + i];
+            ss = a * a;
+        }
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) ss += ccg_shfl_down16(ss, off);
+        ss = ccg_shfl_src16(ss, 0);
+        if (h < p.H) {
+            const float f = p.rel_thr / (sqrtf(ss) + 1e-6f);
+            vp[i] = f < 1.f ? a * f : a;
+        }
+        return;
+    }
+    __shared__ float red[128];
+    float a = 0.f;
+    float *vp = nullptr;
+    int kind = 0;
+    if (b < bQ) {
+        kind = 0;
+        vp = q + p.q_off + (long)b * 128;
+        a = vp[tid] * prm[p.qc_off + (long)b * 128 + tid];
+    } else {
+        const bool is_v = (b >= bQ + bK);
+        kind = is_v ? 2 : 1;
+        const int h = is_v ? (b - bQ - bK) : (b - bQ);
+        const long c = (long)h * 128 + tid;
+        const int C = p.KV * 128;
+        const int CK = FIXED_CK ? FIXED_CK : p.CK, nh = CK - 1;
+        const int ring_off = is_v ? p.rv_off : p.rk_off;
+        const int cw_off = is_v ? p.cw1_off : p.cw0_off;
+        vp = kvs + (is_v ? p.v_off : p.k_off) + (long)h * 128;
+        const float cur = vp[tid];
+        float hist[8];
+        #pragma unroll
+        for (int k = 0; k < 8; k++) hist[k] = k < nh ? ring[ring_off + c * nh + k] : 0.f;
+        float acc;
+        if constexpr (!IS_DCONV) {
+            const float *wc = prm + cw_off + c * CK;
+            const float wl = wc[CK - 1];
+            acc = 0.f;
+            #pragma unroll
+            for (int k = 0; k < 8; k++) if (k < nh) acc += wc[k] * hist[k];
+            acc += wl * cur;
+        } else {
+            const float *dw = dyn + (is_v ? p.dyn_v_off : p.dyn_k_off) + h * CK;
+            acc = cur * (prm[cw_off + c] + dw[0]);
+            #pragma unroll
+            for (int lag = 1; lag < 9; lag++) if (lag < CK) acc += hist[nh - lag] * (prm[cw_off + (long)lag * C + c] + dw[lag]);
+        }
+        a = (acc + cur) / p.fc;
+        #pragma unroll
+        for (int k = 0; k < 7; k++) if (k + 1 < nh) hist[k] = hist[k + 1];
+        #pragma unroll
+        for (int k = 0; k < 8; k++) if (k == nh - 1) hist[k] = cur;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) if (k < nh) ring[ring_off + c * nh + k] = hist[k];
+    }
+    red[tid] = a * a;
+    __syncthreads();
+    if (tid < 64) red[tid] += red[tid + 64];
+    __syncthreads();
+    if (tid < 32) {
+        float v = red[tid] + red[tid + 32];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += ccg_shfl_down(v, off);
+        if (tid == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float sum = red[0];
+    float out_v;
+    if (kind == 2) {
+        const float inv = 1.f / sqrtf(sum / 128.f + p.eps);
+        out_v = a * inv;
+    } else {
+        const float f = p.qk_thr / (sqrtf(sum) + 1e-6f);
+        out_v = f < 1.f ? a * f : a;
+    }
+#ifdef COLI_INK2_TEST_B1_FAULT
+    if (fi && b == bQ && tid == 7) out_v = __uint_as_float(__float_as_uint(out_v) ^ 1u);
+#endif
+    vp[tid] = out_v;
+}
+
+static int cc_ink2_conv_qkrv_s1(CcBuf *q, CcBuf *r, CcBuf *kv, CcBuf *dyn, CcBuf *prm,
+                                CcBuf *ring, const CcInk2KvConvQkrvS1 *p) {
+    CcCtx *c = live();
+    if (!c || !cc_ink2_l4_s1() || !q || !r || !kv || !prm || !ring || !p ||
+        p->H != 24 || p->KV != 8 || p->CK < 1 || p->CK > 9) return 0;
+    const int C = p->KV * 128, K = p->CK;
+    auto fits = [](CcBuf *b, int off, int n) {
+        return off >= 0 && (size_t)off + (size_t)n <= b->bytes / sizeof(float);
+    };
+    if (!fits(q, p->q_off, p->H * 128) || !fits(r, p->r_off, p->H * 16) ||
+        !fits(kv, p->k_off, C) || !fits(kv, p->v_off, C) ||
+        !fits(prm, p->qc_off, p->H * 128) || !fits(prm, p->rc_off, p->H * 16) ||
+        !fits(prm, p->cw0_off, C * K) || !fits(prm, p->cw1_off, C * K) ||
+        !fits(ring, p->rk_off, C * (K - 1)) || !fits(ring, p->rv_off, C * (K - 1)) ||
+        (dyn && (!fits(dyn, p->dyn_k_off, p->KV * K) || !fits(dyn, p->dyn_v_off, p->KV * K)))) return 0;
+    const unsigned g = p->H + 2 * p->KV + (p->H + 7) / 8;
+    // Keep the dynamic tap loop's original FP32 contraction order.
+    auto kernel = dyn ? ccg_ink2_kv_conv_qkrv_s1_k<true>
+                      : (K == 4 ? ccg_ink2_kv_conv_qkrv_s1_k<false, 4> : ccg_ink2_kv_conv_qkrv_s1_k<false>);
+    coli_launch(kernel, g, 128, 0, c->stream, fpw(q), fpw(r), fpw(kv), fp(dyn), fp(prm), fpw(ring), *p, 1);
+    return launched(c, "ink2 conv qkrv s1");
+}
+/* cc_ink2_conv_qkrv_s1 with the sink's O rows (sy + sy_off = W_sink sx, f32_gemv_ink2_k<2304>'s and
+ * f32_gemv_k's bits: each lane's 9 fmaf at a stride of 256, the same 256-leaf tree) in O more CTAs; -1 when not
+ * (nothing launched) */
+static int cc_ink2_conv_qkrv_sink_s1(CcBuf *q, CcBuf *r, CcBuf *kv, CcBuf *dyn, CcBuf *prm, CcBuf *ring,
+                                     const CcInk2KvConvQkrvS1 *p, ColiCudaTensor *ts, CcBuf *sx, CcBuf *sy, size_t sy_off) {
+    CcCtx *c = live();
+    if (!c || !cc_ink2_l4_s1() || !q || !r || !kv || !prm || !ring || !p || !ts || !sx || !sy ||
+        p->H != 24 || p->KV != 8 || p->CK < 1 || p->CK > 9) return -1;
+    int fmt = 0, I = 0, O = 0;
+    const void *w = nullptr;
+    if (!coli_cuda_tensor_shape(ts, &fmt, &I, &O) || fmt != 0 || I != 2304 || O < 1 || O > 512 ||
+        coli_cuda_tensor_device(ts) != c->device || !coli_cuda_tensor_dev(ts, &w, nullptr, nullptr) || !w ||
+        sx->bytes < 2304 * sizeof(float) || sy_off + (size_t)O > sy->bytes / sizeof(float)) return -1;
+    const int C = p->KV * 128, K = p->CK;
+    auto fits = [](CcBuf *b, int off, int n) {
+        return off >= 0 && (size_t)off + (size_t)n <= b->bytes / sizeof(float);
+    };
+    if (!fits(q, p->q_off, p->H * 128) || !fits(r, p->r_off, p->H * 16) ||
+        !fits(kv, p->k_off, C) || !fits(kv, p->v_off, C) ||
+        !fits(prm, p->qc_off, p->H * 128) || !fits(prm, p->rc_off, p->H * 16) ||
+        !fits(prm, p->cw0_off, C * K) || !fits(prm, p->cw1_off, C * K) ||
+        !fits(ring, p->rk_off, C * (K - 1)) || !fits(ring, p->rv_off, C * (K - 1)) ||
+        (dyn && (!fits(dyn, p->dyn_k_off, p->KV * K) || !fits(dyn, p->dyn_v_off, p->KV * K)))) return -1;
+    const unsigned g = p->H + 2 * p->KV + (p->H + 7) / 8;
+    const uint16_t *bw = coli_cuda_ink2_exact_bf16(ts);
+    float *yo = fpw(sy) + sy_off;
+    if (bw) {
+        auto kernel = dyn ? ccg_ink2_kv_conv_qkrv_sink_s1_k<true, 0, uint16_t>
+                          : (K == 4 ? ccg_ink2_kv_conv_qkrv_sink_s1_k<false, 4, uint16_t> : ccg_ink2_kv_conv_qkrv_sink_s1_k<false, 0, uint16_t>);
+        coli_launch(kernel, g + (unsigned)O, 128, 0, c->stream, fpw(q), fpw(r), fpw(kv), fp(dyn), fp(prm), fpw(ring), *p, 1,
+                    fp(sx), bw, yo, (int)g);
+    } else {
+        auto kernel = dyn ? ccg_ink2_kv_conv_qkrv_sink_s1_k<true, 0, float>
+                          : (K == 4 ? ccg_ink2_kv_conv_qkrv_sink_s1_k<false, 4, float> : ccg_ink2_kv_conv_qkrv_sink_s1_k<false, 0, float>);
+        coli_launch(kernel, g + (unsigned)O, 128, 0, c->stream, fpw(q), fpw(r), fpw(kv), fp(dyn), fp(prm), fpw(ring), *p, 1,
+                    fp(sx), (const float *)w, yo, (int)g);
+    }
+    g_st.matmuls++;
+    return launched(c, "ink2 conv qkrv s1 + sink");
 }
 
 /* ---- the prompt's convolutions, one launch each -------------------------------------------------- */
