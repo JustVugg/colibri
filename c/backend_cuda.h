@@ -254,6 +254,20 @@ COLI_CUDA_DLLEXPORT int coli_cuda_matmul(ColiCudaTensor **tensor,
 COLI_CUDA_DLLEXPORT int coli_cuda_vision_attention(int device, float *out, const float *qkv,
                                                    int n, int heads, int D, float scale);
 
+/* Hy4-Flash's attention for S rows (hy4_flash.c), absorbed MLA with a learnable sink per head over
+ * chosen rows of a KV cache on the card. w_dev bf16 [H][Q+V][K]: per head Q rows taking the latent
+ * to q's nope part, then V rows taking the attended latent to the head's output. kv_dev f32
+ * [rows][K+R] ([latent | rope]); sinks_dev f32 [H]. The nw rows new_rows (host [nw][K+R]) are
+ * written to kv_dev rows new_slots first. q host [S][H][Q+R], RoPE applied; row s attends the
+ * kv_dev rows idx[offs[s] .. offs[s+1]), 1 to 4096 of them; ctx host [S][H][V]. 1, or 0 (ctx
+ * untouched) leaving it to the CPU, whose cache then no longer matches the card's. K up to 1024.
+ * Optional in the DLL loader. */
+COLI_CUDA_DLLEXPORT int coli_cuda_hy4_attention(int device, float *ctx, const float *q, int S,
+                                                const float *new_rows, const int *new_slots, int nw,
+                                                const int *idx, const int *offs, const void *w_dev,
+                                                float *kv_dev, const float *sinks_dev, int H, int Q, int R,
+                                                int V, int K, float scale);
+
 /* A vision tower's matrix (the Qwen family's, qwen38_vision.h): y [S][O] = x [S][I] w^T, w [O][I], all
  * float32, the chain's tiled f32 GEMM (TF32 in three parts on sm_80 and later, f32's precision within a
  * few units). w, x and y cross for the call and their device copies are freed after it. 1 on success;

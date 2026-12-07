@@ -1,0 +1,2 @@
+# tiny Hy4-Flash fixture generation (CI): deterministic numpy-only weights and its own GGUF writer
+numpy>=1.24

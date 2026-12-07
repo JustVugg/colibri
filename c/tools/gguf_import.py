@@ -1210,8 +1210,166 @@ def qwen4exp_config(meta, tensors, overrides=None):
     return cfg, layers
 
 
+def hy_v4_flash_config(meta, tensors, overrides=None):
+    """Tencent Hy4-Flash (hy_v4_flash): iHC + hybrid Gated-MLA/DSA + SWA + Engram + LatentMoE.
+    Supports all standard GGUFs, AngelSlim GGUFs (Q4_K_M, Q3_K, IQ2_AH, SPARK-4Bit, SPARK-4Bit-Fast),
+    pruned-expert builds (Prune25), and builds with optional MTP/NextN blocks (MTP_Q8_0)."""
+    p = "hy_v4_flash."
+    need = lambda k: meta[p + k] if (p + k) in meta else sys.exit(f"GGUF metadata lacks {p + k}")
+    n_mtp = int(meta.get(p + "nextn_predict_layers", 0))
+    layers = int(need("block_count")) - n_mtp
+    emb = tensors.get("token_embd.weight") or sys.exit("GGUF has no token_embd.weight")
+    swa_raw = list(need("attention.sliding_window_pattern"))
+    if len(swa_raw) < layers:
+        sys.exit(f"{p}attention.sliding_window_pattern has {len(swa_raw)} entries for {layers} layers")
+    swa_pattern = [1 if bool(v) else 0 for v in swa_raw[:layers]]
+    hc_raw = need("attention.head_count")
+    if isinstance(hc_raw, list):
+        sparse_heads = [int(hc_raw[i]) for i in range(layers) if not swa_pattern[i]]
+        swa_heads = [int(hc_raw[i]) for i in range(layers) if swa_pattern[i]]
+        n_head = sparse_heads[0] if sparse_heads else int(hc_raw[0])
+        n_head_swa = swa_heads[0] if swa_heads else n_head
+    else:
+        n_head = int(hc_raw)
+        n_head_swa = n_head
+    qk_dim = int(need("attention.key_length_mla"))
+    v_dim = int(need("attention.value_length_mla"))
+    rope_dim = int(need("rope.dimension_count"))
+    ff_raw = meta.get(p + "feed_forward_length", 0)
+    inter = int(ff_raw[0] if isinstance(ff_raw, list) else ff_raw)
+    exp_ff_raw = need("expert_feed_forward_length")
+    moe_inter = int(exp_ff_raw[0] if isinstance(exp_ff_raw, list) else exp_ff_raw)
+    clamp_raw = meta.get(p + "swiglu_clamp_exp", 10.0)
+    if isinstance(clamp_raw, list):
+        nonzero = [float(x) for x in clamp_raw if float(x) > 0.0]
+        swiglu_limit = nonzero[0] if nonzero else 0.0
+    else:
+        swiglu_limit = float(clamp_raw)
+    lead_dense = int(meta.get(p + "leading_dense_block_count", 1))
+    theta_sparse = float(meta.get(p + "rope.freq_base", 10000000.0))
+    theta_swa = float(meta.get(p + "rope.freq_base_swa", 10000.0))
+    idx_topk = int(meta.get(p + "attention.indexer.top_k", 0))
+    idx_kpool = int(meta.get(p + "attention.indexer.kpool", 4))
+    text = {
+        "architectures": ["HYV4FlashForCausalLM"],
+        "model_type": "hy_v4_flash",
+        "vocab_size": int(emb["dims"][1]),
+        "hidden_size": int(need("embedding_length")),
+        "num_hidden_layers": layers,
+        "first_k_dense_replace": lead_dense,
+        "intermediate_size": inter,
+        "moe_intermediate_size": moe_inter,
+        "num_attention_heads": n_head,
+        "swa_num_attention_heads": n_head_swa,
+        "num_key_value_heads": n_head,
+        "q_lora_rank": int(need("attention.q_lora_rank")),
+        "kv_lora_rank": int(need("attention.kv_lora_rank")),
+        "qk_head_dim": qk_dim,
+        "qk_nope_head_dim": qk_dim - rope_dim,
+        "qk_rope_head_dim": rope_dim,
+        "v_head_dim": v_dim,
+        "swa_qk_head_dim": qk_dim,
+        "swa_qk_nope_head_dim": qk_dim - rope_dim,
+        "swa_qk_rope_head_dim": rope_dim,
+        "swa_v_head_dim": v_dim,
+        "sliding_window": int(need("attention.sliding_window")),
+        "swa_pattern": swa_pattern,
+        "layer_types": ["sliding_attention" if s else "deepseek_sparse_attention" for s in swa_pattern],
+        "mlp_layer_types": ["dense" if i < lead_dense else "sparse" for i in range(layers)],
+        "rms_norm_eps": float(meta.get(p + "attention.layer_norm_rms_epsilon", 1e-5)),
+        "max_position_embeddings": int(meta.get(p + "context_length", 1048576)),
+        "rope_parameters": {
+            "deepseek_sparse_attention": {"rope_type": "default", "rope_theta": theta_sparse},
+            "sliding_attention": {"rope_type": "default", "rope_theta": theta_swa},
+        },
+        "enable_ihc": True,
+        "hc_mult": int(need("hyper_connection.count")),
+        "hc_eps": float(meta.get(p + "hyper_connection.epsilon", 1e-6)),
+        "hc_magnitude": float(meta.get(p + "hyper_connection.magnitude", 2.0)),
+        "gated_mla": True,
+        "learnable_sink": True,
+        "sandwich_norm": True,
+        "use_mla": True,
+        "n_routed_experts": int(need("expert_count")),
+        "num_experts_per_tok": int(need("expert_used_count")),
+        "n_shared_experts": int(meta.get(p + "expert_shared_count", 1)),
+        "routed_expert_hidden_size": int(meta.get(p + "expert_latent_length", 0)),
+        "routed_scaling_factor": float(meta.get(p + "expert_weights_scale", 1.0)),
+        "norm_topk_prob": bool(meta.get(p + "expert_weights_norm", True)),
+        "moe_router_use_sigmoid": True,
+        "moe_router_enable_expert_bias": True,
+        "swiglu_limit": swiglu_limit,
+        "hidden_act": "silu",
+        "tie_word_embeddings": "output.weight" not in tensors,
+        "num_nextn_predict_layers": n_mtp,
+        "use_dsa": idx_topk > 0,
+        "use_compressed_indexer": idx_topk > 0,
+        "index_topk": idx_topk,
+        "index_n_heads": int(meta.get(p + "attention.indexer.head_count", 16)),
+        "index_head_dim": int(meta.get(p + "attention.indexer.key_length", 128)),
+        "compressed_indexer_compress_ratio": idx_kpool,
+        "compressed_indexer_group_topk": idx_topk // idx_kpool if idx_kpool > 0 else 0,
+        "compressed_indexer_candidate_topk": idx_topk,
+        "compressed_indexer_select_tail": bool(meta.get(p + "attention.indexer.kpool_select_tail", True)),
+    }
+    if p + "ple.layers" in meta:
+        ple_layers = [int(x) for x in meta[p + "ple.layers"]]
+        n_head_ng = int(need("ple.heads_per_ngram"))
+        head_dim_ng = int(need("embedding_length_per_layer_input"))
+        text.update({
+            "engram_layer_ids": [i + 1 for i in ple_layers],
+            "engram_max_ngram_size": int(need("ple.ngram_size")),
+            "engram_n_head_per_ngram": n_head_ng,
+            "engram_n_embed_per_ngram": n_head_ng * head_dim_ng,
+            "engram_pad_id": int(meta.get(p + "engram.pad_token_id", 0)),
+        })
+    cfg = {
+        "architectures": ["HYV4FlashForConditionalGeneration"],
+        "model_type": "hy_v4_flash",
+        "bos_token_id": int(meta.get("tokenizer.ggml.bos_token_id", 120000)),
+        "eos_token_id": int(meta.get("tokenizer.ggml.eos_token_id", 120025)),
+        "text_config": text,
+    }
+    return cfg, layers
+
+
+def hy_v4_flash_engram(meta, cfg):
+    """hy4_engram.json sidecar from hy_v4_flash GGUF metadata (0-based layer_ids)."""
+    p = "hy_v4_flash."
+    if p + "ple.layers" not in meta:
+        return None
+    need = lambda k: meta[p + k] if (p + k) in meta else sys.exit(f"GGUF metadata lacks {p + k}")
+    ids = [int(x) for x in need("ple.layers")]
+    if not ids:
+        return None
+    n = int(need("ple.ngram_size"))
+    heads = int(need("ple.heads_per_ngram"))
+    head_dim = int(need("embedding_length_per_layer_input"))
+    per = (n - 1) * heads
+    sizes = [int(x) for x in need("ple.head_vocab_sizes")]
+    offs = [int(x) for x in need("ple.head_offsets")]
+    mult = [int(x) for x in need("ple.layer_multipliers")]
+    if len(sizes) != len(ids) * per or len(offs) != len(sizes) or len(mult) != len(ids) * n:
+        sys.exit("hy_v4_flash: engram head sizes, offsets and multipliers are inconsistent")
+    token_map = [int(x) for x in need("engram.token_map")]
+    pad_tok = int(meta.get(p + "engram.pad_token_id", 0))
+    pad_id = token_map[pad_tok] if 0 <= pad_tok < len(token_map) else 0
+    return {
+        "max_ngram_size": n,
+        "n_heads": heads,
+        "head_dim": head_dim,
+        "pad_id": pad_id,
+        "layer_ids": ids,
+        "num_embeddings": [sum(sizes[i * per:(i + 1) * per]) for i in range(len(ids))],
+        "primes": [[sizes[i * per + k * heads:i * per + (k + 1) * heads] for k in range(n - 1)] for i in range(len(ids))],
+        "offsets": [offs[i * per:(i + 1) * per] for i in range(len(ids))],
+        "multipliers": [[str(v) for v in mult[i * n:(i + 1) * n]] for i in range(len(ids))],
+        "token_map": token_map,
+    }
+
+
 COPY_UNREAD = {"qwen4exp", "qwen4moe"}   # their engine does not read the colibri container (copy mode)
-ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "inkling2": inkling2_config, "inkling2_loop": inkling2_loop_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "deepseek41": deepseek41_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config, "qwen4moe": qwen4exp_config}
+ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "inkling2": inkling2_config, "inkling2_loop": inkling2_loop_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "deepseek41": deepseek41_config, "hy_v4_flash": hy_v4_flash_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config, "qwen4moe": qwen4exp_config}
 
 # unsloth ships Qwen3.8-Flash-Next's MTP head apart, in an MTP/ folder of the repository:
 # shared-* borrow token_embd and output from the model (the engine always does), the
@@ -1274,7 +1432,8 @@ DSPARK_PREFERENCE = ("Q8_0", "BF16")
 # mergers (Qwen3-VL's) is another one.
 MMPROJ_PROJECTORS = {"lfm3": "lfm3vl", "mistral-large4": "pixtral", "inkling2": ("inkling2", "inkling2v"),
                      "inkling2_loop": ("inkling2", "inkling2v"),
-                     "qwen4exp": "qwen3vl_merger", "qwen4moe": "qwen3vl_merger"}
+                     "qwen4exp": "qwen3vl_merger", "qwen4moe": "qwen3vl_merger",
+                     "hy_v4_flash": "hy_v4_flash"}   # AngelSlim's mmproj-Hy4-flash-*.gguf, the engine's hy4_vision.h
 
 
 def write_qwen_vision_config(out_dir, mmproj, meta):
@@ -2039,6 +2198,8 @@ def main():
                                      encoding="utf-8")
     if arch == "deepseek41" and (engram := deepseek41_engram(meta, cfg)):
         (args.out / "dsv41_engram.json").write_text(json.dumps(engram), encoding="utf-8")
+    if arch == "hy_v4_flash" and (engram := hy_v4_flash_engram(meta, cfg)):
+        (args.out / "hy4_engram.json").write_text(json.dumps(engram), encoding="utf-8")
     target = src
     if args.mode == "copy":
         target = args.out / "model.colibri.gguf"

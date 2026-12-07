@@ -44,6 +44,7 @@ FILES = [
     "deepseek_v4", "deepseek_v4.exe", "deepseek_v4.cflags", "deepseek_v4.cudaflags",
     "deepseek_v4.ldflags",
     "deepseek_v41", "deepseek_v41.exe",
+    "hy4_flash", "hy4_flash.exe",
     "mimo", "mimo.exe",
     "qwenimage", "qwenimage.exe",
     "laya", "laya.exe",

@@ -340,6 +340,31 @@ typedef struct { int S, T, H, hd, q_off, q_row, k_off, v_off, kv_row, o_off, o_r
  * then times the signs at sg[s_off ..], and each block of B (a power of two, at most 8192) a Sylvester Walsh-Hadamard
  * transform times k (1 / sqrt(B), the host's float). y must not be x when rep > 1. */
 typedef struct { int n, I, B, rep, nk, x_off, y_off, s_off; float k; } CcHadamard;
+/* Hy4-Flash's layer ops (cuda_hy4c.cuh; its comment has each one's arithmetic). The step buffer st holds ints: the
+ * first row's slot, the indexer groups to pool (from P0, NP of them), and row s's three RoPE positions and Engram mask
+ * at CC_HY4_ST_ROW + 4 s; the ops read them on the device, so a frame recorded once replays at any position. rb: the
+ * first of the step's rows a call takes. hc: mode 0 the attention's or FFN's mix (the post weights into w at w_off +
+ * s H), 1 the final head's; nw_off >= 0 normalizes the collapse with those weights (neps). kv: a latent row into slot
+ * pos (pos % cap with a ring) of kv, a device address, and down's row s at d_off + s d_row when down. attn: win > 0
+ * a window of win positions, < 0 every position up to the row's, 0 the row's list (list[r l_row] its count, its
+ * positions after it); its scratch cc_hy4_attn_floats floats for G rows at a time. hc's part: cc_hy4_hc_floats. */
+#define CC_HY4_ST_POS0 0
+#define CC_HY4_ST_P0   2
+#define CC_HY4_ST_NP   3
+#define CC_HY4_ST_ROW  8
+typedef struct { int S, H, D, mode, x_off, x_row, fn_off, sc_off, b_off, y_off, y_row, w_off, nw_off; float eps, hc_eps, mag, neps; } CcHy4Hc;
+typedef struct { int S, H, D, rb, kv_off, kv_row, x_off, x_row, b_off, g_off, hs_off, pg_off; float eps; } CcHy4Engram;
+typedef struct { int S, nseg, rb, x_off, x_row, x_seg, r_off, R, f_off, sec1, sec2; } CcHy4Rope;
+typedef struct { int S, K, R, rb, x_off, x_row, nw_off, f_off, sec1, sec2, cap, d_off, d_row; float eps; } CcHy4Kv;
+typedef struct { int S, W, rb, x_off, x_row, y_off, y_row, cap; } CcHy4Put;
+typedef struct { int maxg, ID, kpool, R, vg_row, ape_off, nw_off, f_off, sec1, sec2; float eps; } CcHy4Pool;
+typedef struct { int S, IH, ID, kpool, keep, tail, rb, q_off, q_row, w_off, w_row, gmax, sc_row, l_row; float wscale; } CcHy4Sel;
+typedef struct { int S, G, H, Q, R, V, K, win, cap, lcap, l_row, q_off, q_row, o_off, o_row; float scale; } CcHy4Attn;
+static inline size_t cc_hy4_hc_floats(int S, int H, int D) { return (size_t)S * (size_t)((H * D + 1535) / 1536) * (size_t)(2 * H + 1); }
+static inline size_t cc_hy4_attn_floats(const CcHy4Attn *p) {
+    const size_t gh = (size_t)p->G * p->H, nz = (size_t)(p->lcap + 255) / 256;
+    return gh * ((size_t)(p->K + p->R) + (size_t)p->lcap + (size_t)p->K + nz * (size_t)p->K);
+}
 /* the top K (<= 32) of R rows of V scores, best first, ties to the lower column: values at out[o_off + r o_row + j],
  * their columns as ints at out[o_off + r o_row + K + j]; splits (1 to 256) slices of a row in the first pass, its
  * candidates in sc (R splits 2K floats) (cuda_dflash.cuh) */
@@ -591,6 +616,17 @@ typedef struct ColiCudaChainOps {
     /* DeepSeek V4's roundings and its shared expert's SwiGLU (CcDsRound, CcDsSwiglu; cc_dsv4r_ready) */
     int  (*ds_round)(CcBuf *x, CcBuf *y, const CcDsRound *p);
     int  (*ds_swiglu)(CcBuf *a, CcBuf *b, CcBuf *y, const CcDsSwiglu *p);
+    /* Hy4-Flash's layer ops (CcHy4*; cc_hy4_ready): kv, w, kvc and sinks device addresses (the engine's
+     * coli_cuda_pipe_alloc buffers) */
+    int  (*hy4_hc)(CcBuf *x, CcBuf *prm, CcBuf *y, CcBuf *w, CcBuf *part, const CcHy4Hc *p);
+    int  (*hy4_engram)(CcBuf *kv, CcBuf *prm, CcBuf *st, CcBuf *x, const CcHy4Engram *p);
+    int  (*hy4_rope)(CcBuf *x, CcBuf *prm, CcBuf *st, const CcHy4Rope *p);
+    int  (*hy4_kv)(CcBuf *x, CcBuf *prm, CcBuf *st, void *kv, CcBuf *down, const CcHy4Kv *p);
+    int  (*hy4_put)(CcBuf *x, CcBuf *st, CcBuf *y, const CcHy4Put *p);
+    int  (*hy4_pool)(CcBuf *vg, CcBuf *prm, CcBuf *st, CcBuf *rp, CcBuf *pk, const CcHy4Pool *p);
+    int  (*hy4_sel)(CcBuf *q, CcBuf *w, CcBuf *pk, CcBuf *st, CcBuf *sc, CcBuf *list, const CcHy4Sel *p);
+    int  (*hy4_attn)(CcBuf *q, const void *w, const void *kvc, const void *sinks, CcBuf *st, CcBuf *list, CcBuf *scr, CcBuf *o,
+                     const CcHy4Attn *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -728,6 +764,32 @@ static inline int cc_dsv4r_ready(void) {   /* DeepSeek V4's roundings: a backend
 }
 static inline int cc_ds_round(CcBuf *x, CcBuf *y, const CcDsRound *p) { return cc_dsv4r_ready() ? cc_ops()->ds_round(x, y, p) : 0; }
 static inline int cc_ds_swiglu(CcBuf *a, CcBuf *b, CcBuf *y, const CcDsSwiglu *p) { return cc_dsv4r_ready() ? cc_ops()->ds_swiglu(a, b, y, p) : 0; }
+/* Hy4-Flash's layer ops: a backend that has them */
+static inline int cc_hy4_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, hy4_attn) + sizeof t->hy4_attn && t->hy4_attn;
+}
+static inline int cc_hy4_hc(CcBuf *x, CcBuf *prm, CcBuf *y, CcBuf *w, CcBuf *part, const CcHy4Hc *p) {
+    return cc_hy4_ready() ? cc_ops()->hy4_hc(x, prm, y, w, part, p) : 0;
+}
+static inline int cc_hy4_engram(CcBuf *kv, CcBuf *prm, CcBuf *st, CcBuf *x, const CcHy4Engram *p) {
+    return cc_hy4_ready() ? cc_ops()->hy4_engram(kv, prm, st, x, p) : 0;
+}
+static inline int cc_hy4_rope(CcBuf *x, CcBuf *prm, CcBuf *st, const CcHy4Rope *p) { return cc_hy4_ready() ? cc_ops()->hy4_rope(x, prm, st, p) : 0; }
+static inline int cc_hy4_kv(CcBuf *x, CcBuf *prm, CcBuf *st, void *kv, CcBuf *down, const CcHy4Kv *p) {
+    return cc_hy4_ready() ? cc_ops()->hy4_kv(x, prm, st, kv, down, p) : 0;
+}
+static inline int cc_hy4_put(CcBuf *x, CcBuf *st, CcBuf *y, const CcHy4Put *p) { return cc_hy4_ready() ? cc_ops()->hy4_put(x, st, y, p) : 0; }
+static inline int cc_hy4_pool(CcBuf *vg, CcBuf *prm, CcBuf *st, CcBuf *rp, CcBuf *pk, const CcHy4Pool *p) {
+    return cc_hy4_ready() ? cc_ops()->hy4_pool(vg, prm, st, rp, pk, p) : 0;
+}
+static inline int cc_hy4_sel(CcBuf *q, CcBuf *w, CcBuf *pk, CcBuf *st, CcBuf *sc, CcBuf *list, const CcHy4Sel *p) {
+    return cc_hy4_ready() ? cc_ops()->hy4_sel(q, w, pk, st, sc, list, p) : 0;
+}
+static inline int cc_hy4_attn(CcBuf *q, const void *w, const void *kvc, const void *sinks, CcBuf *st, CcBuf *list, CcBuf *scr, CcBuf *o,
+                              const CcHy4Attn *p) {
+    return cc_hy4_ready() ? cc_ops()->hy4_attn(q, w, kvc, sinks, st, list, scr, o, p) : 0;
+}
 /* GLM-5.3's layer ops: the module has them */
 static inline int cc_glm53_ready(void) {
     const ColiCudaChainOps *t = cc_ops();

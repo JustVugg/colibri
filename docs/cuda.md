@@ -296,6 +296,30 @@ ggml-org's MiMo-V2.6-Flash-MOPD Q2_K_S (106 GB) at the default 131072-position c
 
 The same document gives the same answer on every path. A decode token is the experts' on this machine, about 95% of it: those the card holds, the host pool's computed by the CPU, and the rest from the disk. So the chain gives the decode little by itself; the decode's gain is the tier's: the dense matrices' host copies dropped give its host pool 42.0 GiB of RAM instead of 37.2, and its partial promotions, on for MiMo (`COLI_VK_TIER_PROMOTE_PARTIAL=4`; `0` keeps them off), move up to 4 experts a forward that the card read from the host pool or the CPU computed onto the card, so the third round is the fastest. Mirrors for the whole context (7 GB) had left the tier 1184 experts instead of 1937 and the decode a tenth slower: hence `COLI_CUDA_KV_ROWS`.
 
+### Hy4-Flash on CUDA: every layer on the CUDA chain (`hy4_cuchain.h`)
+
+With `COLI_CUDA=1` Hy4-Flash's trunk, its attention (`coli_cuda_hy4_attention`) and its routed experts' tier were on the card, but every matrix was a call of its own with a host round trip (the rows up, the kernel, the rows down, a wait), and the iHC mixes, the norms, the Engram gate and the indexer's pooling ran on the CPU between them: about fifteen trips a layer, 40 of a decode token's 94 ms on an RTX PRO 4000. Now a layer is one frame on the CUDA chain (`cuda_chain.cu`'s ops and Hy4's own, `cuda_hy4c.cuh`), the streams staying on the card from layer to layer:
+
+- **A frame:** the FFN of the MoE layer before joins the streams (the routed sum the host sent, the latent up projection, the shared expert, the sandwich norm, the iHC write back); an Engram layer's projection and gate (its table rows read on the host at the step's start, a picture's and the pad token's rows masked); the attention's iHC mix and norm, the gated MLA (q's latent and norm, the latent KV row's norm and 3D RoPE into the card's cache, the indexer's keys, its pooled groups and each row's choice, the absorbed attention with the sinks, the sigmoid gate, o, the post norm), the write back; the FFN's mix and norm; a dense layer's MLP, or a MoE layer's router (sigmoid, the bias for the pick, the top 16, their norm and scale) and the latent rows.
+- **The host, once a MoE layer:** the routes into the routing history, the routed experts (the tier's resident ones in one batch while the CPU computes the rest from the RAM cache), their sum back up; the card computes the shared expert meanwhile. A prompt chunk's frame also lets the tier read the experts it will likely stream while it runs.
+- **Graphs:** every op reads the step's positions on the card (the step buffer: the first row's slot, the indexer groups to pool, each row's three RoPE positions and Engram mask), so each layer's decode frame is recorded once and replayed as a CUDA graph, what #3231's graph manager proposed. `HY4_CC_GRAPH=0`: the ops one by one.
+- **The state:** the host's KV rows and index keys stay canonical (each step's new rows come back with its last frame); the card's caches (the attention's KV copy, the index keys and gates, the pooled keys, every slot's positions) are valid up to a watermark that a rollback lowers and a step after CPU steps catches up. A failed frame leaves the host's state as the step found it: the CPU runs the step again and the chain stays off.
+- **Not here:** the DFly drafter's verify (it reads every row's hidden state and the target layers' choices on the host): the chain is off with `COLI_DFLASH`. `COLI_CUDA_CHAIN=0`: never.
+
+bf16 matrices (fmt 9, Hy4's trunk) had no fast product on CUDA: `quant_matmul` read them two bytes a thread, a block a row, and a prompt chunk's rows each read the matrix again. A decode step's rows now take a warp GEMV (a lane 16 bytes a step) and a prompt chunk's TF32's tensor cores, where bf16 is exact (`COLI_CUDA_BF16_GEMV=0`: the old kernel).
+
+A decode step's CPU experts (those neither the card nor the tier's batch takes, about half on this machine) now run in two parallel regions, every gate and up row of all of them and then every down row (`hy4_cpu_experts_row`), instead of three regions an expert; a step's Engram rows are read in parallel; and the CUDA tier counts the chain's bytes (`chain_bytes`) with a 256 MiB reserve beside its own instead of 2 GiB. `make CUDA=1 cuda-hy4c-check` holds every Hy4 op and the bf16 products to the CPU's arithmetic; the tiny model's oracle (`tests/hy4_flash_oracle_harness.py`) runs with `COLI_CUDA=1` on the chain too.
+
+AngelSlim's Hy4-Flash IQ2_AH (135 GB) at 8192 positions, an RTX PRO 4000 (24 GB, PCIe 4.0 x8), an i5-13500 and 62 GB of RAM, `coli serve`, three 200-token answers and a 3,536-token document with a 120-token answer, two serves a side:
+
+| | before (#3290) | matrices a call at a time (now) | the CUDA chain | the Vulkan chain |
+|---|---|---|---|---|
+| three answers, tok/s | 9.4-10.4 | 10.2-11.1 | 12.6-13.8 | 13.0-14.1 (after the first, 7.7) |
+| a decode step | 94 ms | | 69 ms | |
+| the document and its answer | 159 s | 122 s | 80 s | 93 s |
+
+A decode step on the chain: 41 ms of the card's frames (the trunk's 8.95 GB at most of the card's bandwidth, about 21 ms of it, then the attention, the mixes and the tier's batches), 26 ms of the host's part (20 of them the CPU's experts, read from RAM at about 39 GB/s, and 4 the RAM cache's misses read from the disk). The CPU's share shrinks only with more of the card for the tier.
+
 ## OLMoE on the card (`olmoe_cuda_chain.h`)
 
 OLMoE-1B-7B is small enough to hold whole on a card (Q4_K_M: 3.9 GiB of experts and 0.6 GiB of
