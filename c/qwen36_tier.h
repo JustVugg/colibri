@@ -51,6 +51,10 @@ typedef struct { int (*read)(void *ctx, int row0, int n, void *buf); void *ctx, 
  * blocks (the engine's RAM layout when its shared kernel runs the CPU's
  * experts), not the container's signed pairs; staging converts them. */
 void qt_source_planar(int on);
+/* Before qt_init: the bytes qt_note hands over live only for the call (RAM slots that get
+ * recycled, a conversion buffer), so the tier copies each expert as it passes even when RAM
+ * holds every expert (cap >= the experts a layer). */
+void qt_note_copies(int on);
 /* R4 role split: park the dense-i8 lm_head on its own CUDA device
  * (COLI_LMHEAD_GPU=<dev>). One GEMV per token, at token end — outside the
  * per-layer latency chain — so a slower second card can host it without
@@ -449,6 +453,7 @@ static inline int  qt_chain_host_all(void){return 0;}
 static inline int  qt_streaming(void){return 0;}
 static inline int  qt_experts_on(void){return 0;}
 static inline void qt_source_planar(int a){(void)a;}
+static inline void qt_note_copies(int a){(void)a;}
 static inline int  qt_is_resident(int a,int b){(void)a;(void)b;return 0;}
 static inline void qt_shutdown(void){}
 static inline void qt_note(int a,int b,const uint8_t*c,const uint8_t*d,const uint8_t*e,const float*f,const float*g,const float*h){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;}

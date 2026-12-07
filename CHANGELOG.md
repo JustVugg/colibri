@@ -80,6 +80,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   a decode step 94 -> 69 ms; a 3,536-token prompt and its answer 159 -> 80 s (122 a matrix at a time, 93 on
   the Vulkan chain). The tiny model's oracle runs on the CPU, the Vulkan tier and the Vulkan chain in CI
   (Lavapipe), and `make CUDA=1 cuda-hy4c-check` holds every chain op to the CPU's arithmetic.
+- **Our int4-g64 experts on Qwen3.8's CUDA tier, and for Qwen4-35B-A3B.**
+  `tools/convert_qwen38_experts_int4.py` writes Qwen4's official FP8 experts as int4 with a scale per 64
+  inputs: 16.9 GiB against 30, in 232 s on an i5-13500, for +0.023 nats a token (+1.1%) teacher-forced on
+  the CPU. The CUDA tier took FP8 experts only and left a sidecar's on the CPU; it now takes a whole int4-g64
+  sidecar in its int4 mode, copying each expert as it passes, with its warm start from the sidecar and the
+  CUDA chain on by default; `coli plan`, `--gpu` and `--vram` plan the card for it. The experts the card leaves
+  go to the CUDA chain's host pool, as a GGUF's do: a decode step's are computed on the pool's server threads,
+  each expert's rows split among them, and a prompt chunk's GEMMs read their planar blocks over the bus. With a
+  262,144-position window (5,283 experts on the card, 4,957 in the pool) Qwen4 decodes at 80.8 tok/s with 1k
+  tokens in the window and 57.0 with 129k. On an RTX PRO 4000 Qwen4's int4 experts all but fit the card: 69.8-76.7 tok/s
+  with CUDA against 16.6-43.8 with the FP8 experts and 10.9-14.3 before, 68.3-77.0 with Vulkan against
+  23.7-26.5, 11.0-14.8 on the CPU against 8.2-10.8. A build with Vulkan too still hands the sidecar to the
+  Vulkan tier, whose host pool serves the experts the card leaves; `COLI_VULKAN=0` gives it to the CUDA tier
+  ([qwen38.md](docs/qwen38.md#the-int4-g64-sidecar-on-the-cuda-tier)).
+- **`COLI_KV_PLACES`: several conversations at once on qwen38's CUDA chain when the experts do not all fit.**
+  With `KV_SLOTS` above 1 a conversation's place on the card came only out of what the trunk and every expert
+  leave, so Qwen4's int4 experts on a 24 GB card left one place and the conversations ran one after another.
+  `COLI_KV_PLACES=N` takes N places out of the expert tier's budget, and the experts the card then leaves go to
+  the host pool. Qwen4 at 32,768 positions on an RTX PRO 4000: four chats at once at 129.1 tok/s together against
+  76.4, their first tokens within 2.1 s against 10.3, one chat at 81.7 tok/s against 83.1
+  ([qwen38.md](docs/qwen38.md#the-chain-on-the-card-coli_cuda_chain)).
 
 ## [2.4.0] - 2026-12-06
 

@@ -1993,8 +1993,9 @@ qwen38-tiny-fp8-mtp-generate:
 #      batched, prefill-batch and mapped paths at caps 1, 2 and 4, with the
 #      last logits identical to the bit across them; the FP8 experts still
 #      reproduce ref.json and not ref_int4.json, so the gate tells them apart;
-#  (d) under COLI_CUDA=1 on the fake backend the tier declines the int4
-#      experts (it streams FP8 only) and the CPU still reproduces ref_int4.json.
+#  (d) under COLI_CUDA=1 on the fake backend the tier takes the int4 experts
+#      (its int4 mode, planar sources, copied as they pass) and, every issue
+#      refused, the CPU still reproduces ref_int4.json.
 .PHONY: qwen38-tiny-int4-generate qwen38-tiny-int4-check
 qwen38-tiny-int4-generate:
 	$(PYTHON) tools/make_qwen38_tiny.py --out ./qwen38_tiny_int4 --fp8-experts --int4-experts --expert-gain 3

@@ -4184,7 +4184,35 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
  * expanded slot holds F32 rows. */
 static int g_q38_gguf_tier;   /* the tier holds a GGUF's experts as the file has them (q38_tier_start) */
 static int g_q38_fp8_tier;    /* the tier holds native FP8 experts: the CUDA chain defaults on, as for a GGUF (q38cc_env_on) */
+static int g_q38_i4_tier;     /* the tier holds the int4-g64 sidecar's experts (its int4 copy mode, planar sources) */
 static void q38_tier_note(int layer,int eid,const Slot *ex) {
+    if(g_q38_i4_tier){
+        /* the sidecar's planar blocks and their scales per matrix, as the record has them, or back from the CPU's
+         * copy interleaved by 16 into a buffer of this thread's (the tier copies before qt_note returns) */
+        if(!qt_ready()||ex->gate.kind!=Q38_WEIGHT_INT4G64||ex->up.kind!=Q38_WEIGHT_INT4G64||ex->down.kind!=Q38_WEIGHT_INT4G64)return;
+        if(!qt_note_wanted(layer,eid)){ qt_note_heat(layer,eid); return; }
+        const Q38Weight *w[3]={&ex->gate,&ex->up,&ex->down};
+        if(!w[0]->r16&&!w[1]->r16&&!w[2]->r16){
+            qt_note(layer,eid,(const uint8_t*)w[0]->data,(const uint8_t*)w[1]->data,(const uint8_t*)w[2]->data,
+                    w[0]->scales,w[1]->scales,w[2]->scales);
+            return;
+        }
+#ifdef XF16_ON
+        static __thread uint8_t *buf; static __thread size_t cap;
+        size_t tot=0;
+        for(int k=0;k<3;k++)tot+=(size_t)w[k]->rows*(xf_row_bytes(w[k]->cols)+(size_t)xf_groups(w[k]->cols)*sizeof(float));
+        if(tot>cap){ uint8_t *nb=(uint8_t*)realloc(buf,tot); if(!nb)return; buf=nb; cap=tot; }
+        uint8_t *b=buf; const uint8_t *cd[3]; const float *sc[3];
+        for(int k=0;k<3;k++){
+            const size_t cbk=(size_t)w[k]->rows*xf_row_bytes(w[k]->cols);
+            if(w[k]->r16)xf16_unpack(b,(float*)(b+cbk),(const uint8_t*)w[k]->data,w[k]->rows,w[k]->cols);
+            else{ memcpy(b,w[k]->data,cbk); memcpy(b+cbk,w[k]->scales,(size_t)w[k]->rows*xf_groups(w[k]->cols)*sizeof(float)); }
+            cd[k]=b; sc[k]=(const float*)(b+cbk); b+=cbk+(size_t)w[k]->rows*xf_groups(w[k]->cols)*sizeof(float);
+        }
+        qt_note(layer,eid,cd[0],cd[1],cd[2],sc[0],sc[1],sc[2]);
+#endif
+        return;
+    }
     if(g_q38_gguf_tier){
         /* the file's rows: as the slot holds them, or back from its interleaved copy into a
          * buffer of this thread's (the tier copies before qt_note returns) */
@@ -4746,6 +4774,15 @@ static void q38_tier_warm(Model *m,int hist) {
         uint8_t *buf=NULL; size_t cap=0;
         #pragma omp for schedule(dynamic,4)
         for(int i=0;i<n;i++){
+            if(g_q38_i4_tier){   /* a sidecar record: the three matrices' planar codes, then their scales */
+                const Q38Int4Experts *x=m->x4;
+                if((size_t)x->record_bytes>cap){uint8_t *nb=(uint8_t*)realloc(buf,(size_t)x->record_bytes);if(!nb){qt_note_planned(pl[i],pe[i],NULL,NULL,NULL,NULL,NULL,NULL);continue;}buf=nb;cap=(size_t)x->record_bytes;}
+                q38_x4_read(m,pl[i],pe[i],buf,x->record_bytes,"pread Qwen3.8 int4 expert (CUDA tier warm start)");
+                const uint8_t *g=buf,*u=g+x->code_bytes[0],*d=u+x->code_bytes[1];
+                const float *sg=(const float*)(buf+x->scale_off),*su=sg+x->scale_count[0],*sd=su+x->scale_count[1];
+                qt_note_planned(pl[i],pe[i],g,u,d,sg,su,sd);
+                continue;
+            }
             const gguf_tensor *t[3]; q38_gg_expert_tensors(m,pl[i],t);
             int64_t eb[3]; size_t tot=0;
             for(int k=0;k<3;k++){eb[k]=t[k]->nbytes/E;tot+=(size_t)eb[k];}
@@ -4756,8 +4793,8 @@ static void q38_tier_warm(Model *m,int hist) {
         free(buf);
     }
     qt_fill_wait();
-    fprintf(stderr,"[qtier] qwen38: warm start, %d of the GGUF's experts in VRAM, the history's most used first (%s) -- %.1f s\n",
-            n,hist?".coli_usage":"no history: expert by expert across the layers",now_s()-t0);
+    fprintf(stderr,"[qtier] qwen38: warm start, %d of the %s experts in VRAM, the history's most used first (%s) -- %.1f s\n",
+            n,g_q38_i4_tier?"int4-g64 sidecar's":"GGUF's",hist?".coli_usage":"no history: expert by expert across the layers",now_s()-t0);
     free(pl);free(pe);
 }
 #ifdef COLI_CUDA
@@ -4786,7 +4823,7 @@ static int q38_tier_offer_chain(Model *m) {
 #endif
 static void q38_tier_start(Model *m,int cap) {
     const char *on=getenv("COLI_CUDA");
-    g_q38_fp8_tier=0;
+    g_q38_fp8_tier=0; g_q38_i4_tier=0;
     if(!on||on[0]!='1'||on[1]){
 #ifdef COLI_CUDA
         /* unset only: COLI_CUDA=0, or the Vulkan tier, is a choice */
@@ -4841,25 +4878,58 @@ static void q38_tier_start(Model *m,int cap) {
                        "on the CPU and the tier stays off (its fmt 7 copy mode is not wired yet)\n");
         return;
     }
-    if(m->x4){
-        /* The tier streams e4m3 bytes (fmt 8) and copies them at qt_note; its
-         * int4 mode wants every expert resident in RAM. Neither is this. A build with
-         * Vulkan too hands these experts to the Vulkan tier, which takes colibri's int4
-         * and low-bit records (blockdec.glsl), and its dense chain: the same card, unless
-         * COLI_VULKAN=0 keeps them on the CPU (the other engines' way, #2248). */
+    /* a build with Vulkan too hands colibri's sidecars to the Vulkan tier (below) unless COLI_VULKAN says otherwise:
+     * its host pool serves the experts the card leaves (the release's 64 GiB of int4-g64 on a 24 GB card:
+     * 23.7-24.9 tok/s), which this tier computes on the CPU */
+    int vk_handoff=0;
 #ifdef COLI_VULKAN
-        const char *vk=getenv("COLI_VULKAN");
-        if(!(vk&&*vk)){
+    { const char *vk=getenv("COLI_VULKAN"); vk_handoff=!(vk&&*vk); }
+#endif
+    if(m->x4&&!m->x4->lb&&!vk_handoff){
+        /* our int4-g64 sidecar (tools/convert_qwen38_experts_int4.py): the tier's int4 copy mode (fmt 4, a scale per
+         * 64 inputs), fed the planar blocks a slot holds (qt_source_planar), qwen36's way with the same codes. Every
+         * layer from the sidecar (a partial one, Q38_EXPERT_PARTIAL, mixes in FP8 layers: below). The MTP head's
+         * layer keeps the snapshot's FP8 experts and the CPU. The experts the card does not hold are the CPU's
+         * (no host pool for this format yet). */
+        int whole=1;
+        for(int l=0;l<c->layers;l++)whole&=q38_layer_int4(m,l);
+        if(whole){
+            q38_trunk_offer_all(m);                    /* sizes only; the placer decides in qt_init */
+            g_q38_i4_tier=1;                           /* the CUDA chain defaults on (q38cc_env_on) */
+#ifdef COLI_CUDA
+            q38_tier_offer_chain(m);
+#endif
+            qt_source_planar(1);
+            qt_note_copies(1);                         /* the LRU recycles slots, and an r16 slot comes back through a buffer */
+            if(qt_init(c->layers,c->experts,c->hidden,c->inter,cap,c->topk,64,1)){
+                atexit(qt_shutdown);
+                fprintf(stderr,"[qtier] qwen38: the int4-g64 sidecar's experts on the CUDA tier (RAM LRU %d/layer stays; "
+                               "experts go to VRAM as they get hot)\n",cap);
+                q38_trunk_place_all(m);
+                return;
+            }
+            qt_source_planar(0); qt_note_copies(0);
+            g_q38_i4_tier=0;
+        }
+    }
+    if(m->x4){
+        /* the low-bit sidecars and a partial int4 one: the tier streams e4m3 bytes (fmt 8) or a whole int4-g64
+         * sidecar. A build with Vulkan too hands colibri's sidecars to the Vulkan tier, which takes its int4
+         * and low-bit records (blockdec.glsl), and its dense chain: the same card, unless
+         * COLI_VULKAN=0 gives a whole int4-g64 sidecar to this tier (above) and keeps the rest on the CPU
+         * (the other engines' way, #2248). */
+#ifdef COLI_VULKAN
+        if(vk_handoff){
             setenv("COLI_VULKAN","1",1);
-            fprintf(stderr,"[qtier] qwen38: the expert tier streams native FP8 experts only; the %s experts go to "
-                           "the Vulkan tier, the same card (COLI_VULKAN=0 keeps them on the CPU)\n",
-                    m->x4->lb?m->x4->lb->name:"int4-g64");
+            fprintf(stderr,"[qtier] qwen38: the %s experts go to the Vulkan tier and its host pool, the same card "
+                           "(COLI_VULKAN=0: %s)\n",m->x4->lb?m->x4->lb->name:"int4-g64",
+                    m->x4->lb?"they stay on the CPU":"a whole int4-g64 sidecar on the CUDA tier, the rest on the CPU");
             return;
         }
 #endif
-        fprintf(stderr,"[qtier] qwen38: the expert tier streams native FP8 experts only; the %s "
+        fprintf(stderr,"[qtier] qwen38: the expert tier takes native FP8 experts and a whole int4-g64 sidecar; the %s "
                        "experts stay on the CPU and the tier stays off (Q38_EXPERT_INT4=0 gives it the FP8 ones)\n",
-                m->x4->lb?m->x4->lb->name:"int4-g64");
+                m->x4->lb?m->x4->lb->name:"partial int4-g64");
         return;
     }
     if(!m->native_fp8){

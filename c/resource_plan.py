@@ -2050,7 +2050,7 @@ def qwen38_int4_sidecar(info):
                 expert_bytes=record * want["experts"] * len(per_layer),
                 typical_expert_bytes=record, max_expert_bytes=record,
                 expert_bytes_by_layer=per_layer, per_cap_bytes=record * len(per_layer),
-                expert_fixed_bytes=0, qwen38_int4_experts=True)
+                expert_fixed_bytes=0, qwen38_int4_experts=True, qwen38_sidecar=lowbit or "int4g64")
 
 
 def _q38_mtp_igpu_defaults(env, vulkan):
@@ -3829,13 +3829,15 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     physical_cpus = physical_cpu_count() if physical_cpus is None else physical_cpus
     cpu_sockets = cpu_socket_count() if cpu_sockets is None else cpu_sockets
     resolved = info["resolved_family"]
-    if info.get("qwen38_int4_experts"):
-        # qwen38's CUDA tier streams FP8 experts only and stays off when the
-        # int4-g64 sidecar is in use (trunk included): plan the CPU.
+    if info.get("qwen38_int4_experts") and info.get("qwen38_sidecar") != "int4g64":
+        # qwen38's CUDA tier takes native FP8 experts and a whole int4-g64 sidecar
+        # (its int4 mode, priced by the sidecar's records); with a low-bit sidecar
+        # it stays off (trunk included): plan the CPU.
+        name = info.get("qwen38_sidecar")
         if gpu_indices or vram_gb > 0:
             raise ValueError(
-                "Qwen3.8 int4-g64 experts (experts-int4g64/) run on the CPU; "
-                "Q38_EXPERT_INT4=0 gives the GPU tier the FP8 experts")
+                f"Qwen3.8 {name} experts (experts-{name}/) run on the CPU; the GPU tier "
+                "takes the FP8 experts and the int4-g64 sidecar")
         gpus = []
     if not resolved.descriptor.supports_accelerator:
         if gpu_indices:

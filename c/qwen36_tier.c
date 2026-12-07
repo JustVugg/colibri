@@ -138,6 +138,10 @@ static int G_chain_own;   /* qt_chain_own: the arena's experts are the dense cha
  * container's signed pairs, 1 = expert_ffn.h's planar blocks, the layout the
  * engine keeps in RAM when its shared kernel computes the CPU's experts. */
 static int G_src_planar;
+/* qt_note_copies: the bytes qt_note hands over live only for the call (an engine whose RAM slots
+ * get recycled, or that converts into a buffer of its own), so the tier copies them as they pass,
+ * the streaming mode, even with every expert in RAM */
+static int G_note_copy;
 /* A GGUF's experts (qt_init_gguf): the file's rows, padded to words on the device, gate and
  * up of ggml type G_gtg[l] and down of G_gtd[l] in layer l (the types change from layer to
  * layer in published files), fmt 100 + type (cuda_bd.cuh); no scale arrays. G.wfmt QT_GGUF. */
@@ -199,6 +203,7 @@ static int swap_ok(int cand_layer, int victim_layer){
 static size_t qt_mb_gu(int layer){ return G.wfmt==QT_GGUF ? G_gmb[layer] : (size_t)G.D*G.Ih/(G.wfmt==4?2:1); }
 static size_t qt_mb_d(int layer){ return G.wfmt==QT_GGUF ? G_gmbd[layer] : (size_t)G.D*G.Ih/(G.wfmt==4?2:1); }
 void qt_source_planar(int on){ G_src_planar = on ? 1 : 0; }
+void qt_note_copies(int on){ G_note_copy = on ? 1 : 0; }
 
 /* One planar block (64 elements in 32 bytes: byte k = element k low, k+32
  * high, both v+8) as the backend's offset-binary pairs (byte j = element 2j
@@ -908,10 +913,11 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
     if(topk>QT_MAX_ROWS){ fprintf(stderr,"[qtier] topk>%d unsupported\n",QT_MAX_ROWS); return 0; }
     /* cap > n_experts holds every expert too (a slot per expert, never recycled):
      * it used to be refused along with the smaller caps */
-    G_stream = G_fp8_stream || cap < ne || (G_gguf_init && G_gguf_copy);
+    G_stream = G_fp8_stream || cap < ne || (G_gguf_init && G_gguf_copy) || G_note_copy;
     G_trunk_only = expert_is_int4 < 0;
     if(G_stream && !G_fp8_stream && !G_trunk_only)
-        fprintf(stderr,"[qtier] RAM holds %d of %d experts a layer: the tier copies each expert it takes as it passes\n",cap,ne);
+        fprintf(stderr,cap < ne ? "[qtier] RAM holds %d of %d experts a layer: the tier copies each expert it takes as it passes\n"
+                                : "[qtier] RAM holds %d of %d experts a layer; the engine's bytes live for the call: the tier copies each expert it takes as it passes\n",cap,ne);
     memset(&G,0,sizeof G);
     { const char *e=getenv("QT_UPLOAD_SYNC"); G_upload_sync=e&&*e&&*e!='0'; }
     G.nl=nl; G.ne=ne; G.D=D; G.Ih=Ih; G.topk=topk;
@@ -1620,7 +1626,7 @@ const char *qt_chain_host_off(void){
     if(!G.on || G_trunk_only || host_pool_on()) return NULL;
     const char *e = getenv("COLI_CUDA_HOST_POOL");
     if(e && *e == '0') return "COLI_CUDA_HOST_POOL=0";
-    if(G_stream) return "the RAM holds fewer than every expert";
+    if(G_stream) return G_note_copy && !G_fp8_stream ? "the engine's expert bytes live for a call only" : "the RAM holds fewer than every expert";
     if(G.ndev != 1) return "more than one device";
     if(G.wfmt == 1) return "int8 experts";
     if(G.wfmt == 8) return "fp8 experts";
@@ -2686,7 +2692,7 @@ void qt_shutdown(void){
     G.issue_open=0;
     memset(G.is_cnt,0,sizeof G.is_cnt);
     G.on=0;
-    G_fp8_stream=0; G_stream=0; G_trunk_only=0; G_src_planar=0;
+    G_fp8_stream=0; G_stream=0; G_trunk_only=0; G_src_planar=0; G_note_copy=0;
     G_host_on=-1; G_host_all=0; G_host_n=G_host_bytes=0;
     coli_cuda_shutdown();
 }
