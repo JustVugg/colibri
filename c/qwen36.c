@@ -5449,7 +5449,7 @@ static void slot_ensure_allocated(Model *m, Slot *s) {
 static void unpack_int4_to_int8(int8_t *out, const uint8_t *raw, int64_t n)
 {
     int64_t nb = n / 2, b = 0;                  /* n is 3*inter*hidden, always even */
-#if defined(__AVX2__)
+#if defined(__AVX2__) || defined(__SSE2__)   /* the body is SSE2 only */
     const __m128i m4 = _mm_set1_epi8(0x0F), e8 = _mm_set1_epi8(8);
     for (; b + 16 <= nb; b += 16) {
         __m128i by = _mm_loadu_si128((const __m128i *)(raw + b));

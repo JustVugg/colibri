@@ -27,7 +27,7 @@
 #include "ggml_grids.h"
 #include "fma_compat.h"   /* coli_fmaf_exact: gq_dot_i8's min correction without libm (#2882) */
 
-#if defined(__AVX2__) || defined(__F16C__)
+#if defined(__AVX2__) || defined(__F16C__) || defined(__SSE4_1__)
 #include <immintrin.h>
 #endif
 #if defined(_MSC_VER) && defined(__AVX2__)
@@ -1443,6 +1443,7 @@ static int gq_unpack_row(int t, const uint8_t *src, int64_t n, int8_t *w8, float
 }
 
 
+#include "gq_ivb_kernels.h"   /* Ivy Bridge tier: SSSE3/SSE4.1, no AVX2/FMA */
 /* ---- activations in int8, and the integer dot product ----------------
  * An activation row is quantized once per call, in blocks of 32: int8 codes,
  * one float scale per 32 and the code sum per 16 (the min term of the K
@@ -1500,6 +1501,8 @@ static inline void gq_quant_block_avx2(const float *v, int8_t *q, float *d, int3
 static void gq_quant_act(const float *x, int64_t n, int8_t *xq, float *dx, int32_t *xs) {
 #if defined(__AVX2__)
     for (int64_t b = 0; b < n / 32; b++) gq_quant_block_avx2(x + b * 32, xq + b * 32, dx + b, xs + 2 * b);
+#elif defined(GQ_IVB)
+    for (int64_t b = 0; b < n / 32; b++) gq_ivb_quant_block(x + b * 32, xq + b * 32, dx + b, xs + 2 * b);
 #else
     gq_quant_act_ref(x, n, xq, dx, xs);
 #endif
@@ -1523,6 +1526,8 @@ static float gq_dot_i8(const int8_t *w8, const float *sw, const float *mw, int h
     __m128 h = _mm_add_ps(_mm256_castps256_ps128(vacc), _mm256_extractf128_ps(vacc, 1));
     h = _mm_add_ps(h, _mm_movehl_ps(h, h)); h = _mm_add_ss(h, _mm_movehdup_ps(h));
     acc = _mm_cvtss_f32(h);
+#elif defined(GQ_IVB)
+    acc = gq_ivb_dot_i8(w8, sw, xq, dx, n);
 #elif defined(__ARM_NEON) && defined(__aarch64__)
     float32x4_t vacc = vdupq_n_f32(0.f);
     for (int64_t b = 0; b < n / 32; b++) {
@@ -1573,6 +1578,8 @@ static inline float gq_dot_q8_0(const uint8_t *row, const int8_t *xq, const floa
     __m128 h = _mm_add_ps(_mm256_castps256_ps128(vacc), _mm256_extractf128_ps(vacc, 1));
     h = _mm_add_ps(h, _mm_movehl_ps(h, h)); h = _mm_add_ss(h, _mm_movehdup_ps(h));
     acc = _mm_cvtss_f32(h);
+#elif defined(GQ_IVB)
+    { float y1_; gq_ivb_q8_0_body(&y1_, 1, row, xq, dx, (int)n, 1); acc = y1_; }
 #elif defined(__ARM_NEON) && defined(__aarch64__)
     float32x4_t vacc = vdupq_n_f32(0.f);
     for (int64_t b = 0; b < n / 32; b++) {
@@ -2316,6 +2323,9 @@ static inline void gq_row_all(float *y, int ystride, const gq_act *a, const uint
         }
     }
 #else
+#ifdef GQ_IVB
+    if (gq_ivb_row_all(y, ystride, a->S, row, t, I, a->q, a->d, a->s)) return;
+#endif
     if (t == GQ_Q8_0) {
         for (int s = 0; s < a->S; s++) y[(int64_t)s * ystride] = gq_dot_q8_0(row, a->q + (int64_t)s * I, a->d + (int64_t)s * (I / 32), I);
         return;
