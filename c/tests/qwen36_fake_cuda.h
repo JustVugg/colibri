@@ -150,6 +150,7 @@ int coli_cuda_tensor_overwrite(ColiCudaTensor *t, const void *w, const float *sc
 }
 int coli_cuda_available_device_count(void) { return fake_ndev; }
 int coli_cuda_device_count(void) { return fake_ndev; }
+int coli_cuda_device_at(int index) { return index >= 0 && index < fake_ndev ? index : -1; }
 int coli_cuda_init(const int *d, int n) { (void)d; (void)n; return 1; }
 static int fake_lut_published;
 int coli_cuda_fp8_set_lut(const float *lut) { fake_lut_published = lut != NULL; return lut != NULL; }
@@ -793,8 +794,13 @@ static int fcc_matmul_rows(ColiCudaTensor *t, CcBuf *ids, CcBuf *x, CcBuf *y, in
 /* the backend's ew_norm: its layout checks, then ew and norm (one op, as one launch) */
 static int fake_ew_norms;
 static int fcc_ew_norm(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *c, CcBuf *e, const CcEw *pe, CcBuf *w, CcBuf *yn, const CcNorm *pn) {
-    if (!pe || !pn || pn->per_row != 1 || pn->x_off != pe->y_off || pn->x_row != pn->D || pe->D != pn->D ||
-        pe->n != pn->nseg * pn->D || (pn->flags & CC_NORM_PRESCALE) || (pe->op != CC_EW_ADD && pe->op != CC_EW_COMBINE)) return 0;
+    if (!pe || !pn || pn->x_off != pe->y_off || pe->D != pn->D || pe->n != pn->nseg * pn->D || (pn->flags & CC_NORM_PRESCALE)) return 0;
+    const int hc = pe->op == CC_EW_HC_APPLY || pe->op == CC_EW_COMBINE_HC_APPLY;
+    if (hc) {
+        if (pe->C < 1 || pn->per_row != pe->C || pn->x_row != pe->C * pn->D || pn->x_seg != pn->D) return 0;
+    } else {
+        if (pn->per_row != 1 || pn->x_row != pn->D || (pe->op != CC_EW_ADD && pe->op != CC_EW_COMBINE)) return 0;
+    }
     int ok = fcc_ew(y, a, b, c, e, pe) && fcc_norm(y, w, yn, pn);
     if (ok && pe->op == CC_EW_ADD && (pe->flags & 4) && e && w) {
         const float *sg = w->d + pn->w_off + pn->D;
