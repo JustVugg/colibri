@@ -9,16 +9,21 @@
  *   relattn a decode step's split over its positions (a block a tile of 128, then joined), up to 1500
  *   loopgate Inkling-2-Mini's loop gate (CC_EW_LOOPGATE), in place too, and the backend's CC_INK2_* bits
  * make CUDA=1 cuda-inkc-check */
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <ctime>
+#include <string>
 #include <vector>
 #include "../backend_cuda.h"
-#include "../cuda_chain.h"
+#include "../cuda_ink2_chain.h"
 #include "../kv16.h"
 
+
 static const ColiCudaChainOps *T;
+static const ColiCudaInk2ChainOps *L4;
 static int fails;
 static unsigned g_rng = 777;
 static unsigned rnd() { g_rng = g_rng * 1103515245u + 12345u; return (g_rng >> 8) & 0xffffff; }
@@ -174,6 +179,7 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
     CcBuf *all[] = {bq, bk, bv, bs, brr, bp, bt, bo};
     for (CcBuf *b : all) T->free(b);
 }
+
 
 static void test_relattn(int S, int pos_base, int window, int cap, int hd, int dr, int ext, int sink) {
     test_relattn_h(S, pos_base, window, cap, hd, dr, ext, sink, 4, 2);
@@ -386,12 +392,1001 @@ static void test_loopgate(int rows, int D, int inplace) {
     T->free(ba); T->free(bb); T->free(bc); T->free(be); if (!inplace) T->free(by);
 }
 
+static void check_bits(const std::vector<float> &a, const std::vector<float> &b, int ok_run, const char *what) {
+    size_t diffs = 0, first = 0; uint32_t b0 = 0, b1 = 0;
+    if (ok_run && a.size() == b.size()) {
+        for (size_t i = 0; i < a.size(); i++) {
+            uint32_t u0, u1; memcpy(&u0, &a[i], 4); memcpy(&u1, &b[i], 4);
+            if (u0 != u1) { if (!diffs) { first = i; b0 = u0; b1 = u1; } diffs++; }
+        }
+    } else diffs = 1;
+    int ok = ok_run && a.size() == b.size() && diffs == 0;
+    printf("  %s %s: %zu diffs", ok ? "ok  " : "FAIL", what, diffs);
+    if (diffs && a.size() == b.size()) printf(" (first idx=%zu ref=%08x cand=%08x)", first, b0, b1);
+    printf("\n");
+    if (!ok) fails++;
+}
+
+
+
+static void test_mix_bits(void) {
+    const int D = 2304;
+    const float mix_eps = 1e-6f, norm_eps = 1e-5f, scale = 1.f / sqrtf((float)D);
+    /* 1. mix_2304 (S in {1, 4, 64}, nb in {1..4}, non-zero offsets, explicit -0.0f edge case) */
+    for (int S : {1, 4, 64}) {
+        for (int nb = 1; nb <= 4; nb++) {
+            const int maxb = 4, xo = (S == 1 ? 0 : 3), bo = (S == 1 ? 0 : 5), yo = (S == 1 ? 0 : 2);
+            std::vector<float> x = fvec((size_t)xo + (size_t)S * D, 2.f);
+            std::vector<float> blk = fvec((size_t)bo + (size_t)S * maxb * D, 2.f);
+            std::vector<float> prm = fvec((size_t)D, 1.f);
+            if (S == 1 && nb == 1) { x[0] = -0.0f; blk[0] = -0.0f; x[256] = 0.0f; blk[256] = -0.0f; }
+            CcBuf *bx = upf(x), *bb = upf(blk), *bp = upf(prm);
+            CcBuf *by0 = L4->buf(((size_t)yo + (size_t)S * D) * 4, CC_DEV);
+            CcBuf *by1 = L4->buf(((size_t)yo + (size_t)S * D) * 4, CC_DEV);
+            CcInk2Mix mp = {S, D, nb, xo, D, bo, maxb * D, 0, yo, D, mix_eps, scale};
+            setenv("COLI_CUDA_INK2_MIX_FAST", "0", 1);
+            int ok0 = L4->begin() && L4->ink2_mix(bx, bb, bp, by0, &mp) && L4->submit(1);
+            setenv("COLI_CUDA_INK2_MIX_FAST", "1", 1);
+            int ok1 = L4->begin() && L4->ink2_mix(bx, bb, bp, by1, &mp) && L4->submit(1);
+            char what[96]; snprintf(what, sizeof what, "mix2304-bits S=%d nb=%d", S, nb);
+            check_bits(down(by0, yo, (size_t)S * D), down(by1, yo, (size_t)S * D), ok0 && ok1, what);
+            L4->free(bx); L4->free(bb); L4->free(bp); L4->free(by0); L4->free(by1);
+        }
+    }
+    /* 2. mix_multi (NQ in {3,4}, S in {1, 4, 64}, nb in {1, 2, 4, 8} covering grid=(S,NQ) and NE=2/5/10) */
+    for (int S : {1, 4, 64}) {
+        for (int nq : {3, 4}) {
+            const int nbs[] = {1, 2, 4, 8};
+            for (int nb : nbs) {
+                if (S == 4 && nb == 2) continue;
+                const int maxb = 10;
+                std::vector<float> x = fvec((size_t)S * D, 2.f), blk = fvec((size_t)S * maxb * D, 2.f), prm = fvec((size_t)nq * D, 1.f);
+                CcBuf *bx = upf(x), *bb = upf(blk), *bp = upf(prm);
+                CcBuf *ya[4] = {}, *yb[4] = {};
+                for (int q = 0; q < nq; q++) { ya[q] = L4->buf((size_t)S * D * 4, CC_DEV); yb[q] = L4->buf((size_t)S * D * 4, CC_DEV); }
+                setenv("COLI_CUDA_INK2_MIX_FAST", "0", 1);
+                int ok0 = L4->begin();
+                for (int q = 0; q < nq && ok0; q++) {
+                    CcInk2Mix mp = {S, D, nb, 0, D, 0, maxb * D, q * D, 0, D, mix_eps, scale};
+                    ok0 = L4->ink2_mix(bx, bb, bp, ya[q], &mp);
+                }
+                ok0 = ok0 && L4->submit(1);
+                setenv("COLI_CUDA_INK2_MIX_FAST", "1", 1);
+                CcInk2MixMulti mm = {S, D, nb, nq, 0, D, 0, maxb * D, 0, D, mix_eps, scale};
+                int ok1 = L4->begin() && L4->ink2_mix_multi(bx, bb, bp, yb[0], yb[1], yb[2], yb[3], &mm) && L4->submit(1);
+                int all_same = ok0 && ok1;
+                size_t diffs = 0;
+                for (int q = 0; q < nq; q++) {
+                    auto a = down(ya[q], 0, (size_t)S * D), b = down(yb[q], 0, (size_t)S * D);
+                    if (memcmp(a.data(), b.data(), a.size() * 4)) { diffs++; all_same = 0; }
+                    L4->free(ya[q]); L4->free(yb[q]);
+                }
+                printf("  %s mixmulti-bits S=%d NQ=%d nb=%d: %zu q-diffs\n", all_same ? "ok  " : "FAIL", S, nq, nb, diffs);
+                if (!all_same) fails++;
+                L4->free(bx); L4->free(bb); L4->free(bp);
+            }
+        }
+    }
+    /* 3. mix_norm (single S=1/64, nb=1..4, div_fc=1 & 18, mix_eps != norm_eps, non-zero row offset) & mix_multi_norm (NQ=3) */
+    for (int S : {1, 64}) {
+        const int maxb = 4, nb = (S == 1 ? 4 : 3);
+        const float div_fc = (S == 1 ? 18.f : 1.f);
+        std::vector<float> x = fvec((size_t)S * D, 2.f), blk = fvec((size_t)S * maxb * D, 2.f), prm = fvec((size_t)6 * D, 1.2f);
+        CcBuf *bx = upf(x), *bb = upf(blk), *bp = upf(prm);
+        CcBuf *bhq = L4->buf((size_t)S * D * 4, CC_DEV), *by0 = L4->buf((size_t)S * D * 4, CC_DEV), *by1 = L4->buf((size_t)S * D * 4, CC_DEV);
+        CcInk2Mix mp = {S, D, nb, 0, D, 0, maxb * D, 0, 0, D, mix_eps, scale};
+        CcInk2NormMulti nm = {S, D, 1, 0, 0, 0, {D, 0, 0}, norm_eps, div_fc};
+        setenv("COLI_CUDA_INK2_MIX_FAST", "0", 1);
+        int ok0 = L4->begin() && L4->ink2_mix(bx, bb, bp, bhq, &mp) && L4->ink2_norm_multi(bhq, NULL, NULL, bp, by0, NULL, NULL, &nm) && L4->submit(1);
+        setenv("COLI_CUDA_INK2_MIX_FAST", "1", 1);
+        int ok1 = L4->begin() && L4->ink2_mix_norm(bx, bb, bp, by1, &mp, D, norm_eps, div_fc) && L4->submit(1);
+        char what[96]; snprintf(what, sizeof what, "mix-norm-bits S=%d nb=%d div=%g", S, nb, div_fc);
+        check_bits(down(by0, 0, (size_t)S * D), down(by1, 0, (size_t)S * D), ok0 && ok1, what);
+        /* multi<3> mix+norm */
+        if (S == 1) {
+            CcBuf *mh[3], *ya[3], *yb[3];
+            for (int q = 0; q < 3; q++) { mh[q] = L4->buf((size_t)S * D * 4, CC_DEV); ya[q] = L4->buf((size_t)S * D * 4, CC_DEV); yb[q] = L4->buf((size_t)S * D * 4, CC_DEV); }
+            setenv("COLI_CUDA_INK2_MIX_FAST", "0", 1);
+            int m0 = L4->begin();
+            for (int q = 0; q < 3 && m0; q++) {
+                CcInk2Mix mq = {S, D, nb, 0, D, 0, maxb * D, q * D, 0, D, mix_eps, scale};
+                m0 = L4->ink2_mix(bx, bb, bp, mh[q], &mq);
+            }
+            CcInk2NormMulti nm3 = {S, D, 3, 0, 0, 0, {3 * D, 4 * D, 5 * D}, norm_eps, 1.f};
+            m0 = m0 && L4->ink2_norm_multi(mh[0], mh[1], mh[2], bp, ya[0], ya[1], ya[2], &nm3) && L4->submit(1);
+            setenv("COLI_CUDA_INK2_MIX_FAST", "1", 1);
+            CcInk2MixMulti mm = {S, D, nb, 3, 0, D, 0, maxb * D, 0, D, mix_eps, scale};
+            int m1 = L4->begin() && L4->ink2_mix_multi_norm(bx, bb, bp, yb[0], yb[1], yb[2], &mm, 3 * D, 4 * D, 5 * D, norm_eps) && L4->submit(1);
+            for (int q = 0; q < 3; q++) {
+                snprintf(what, sizeof what, "mix-multi3-norm-q%d-bits", q);
+                check_bits(down(ya[q], 0, (size_t)S * D), down(yb[q], 0, (size_t)S * D), m0 && m1, what);
+                L4->free(mh[q]); L4->free(ya[q]); L4->free(yb[q]);
+            }
+        }
+        L4->free(bx); L4->free(bb); L4->free(bp); L4->free(bhq); L4->free(by0); L4->free(by1);
+    }
+}
+
+
+static void test_pf_proj_bits(void) {
+    const int caps = L4->ink2_caps ? L4->ink2_caps() : 0;
+    if (!(caps & CC_INK2_L4_PF_PROJ)) { printf("  FAIL CC_INK2_L4_PF_PROJ not set (caps=%d)\n", caps); fails++; return; }
+    if (L4->ink2_prewarm) L4->ink2_prewarm(1024, 8, 2304, 1152, 128, 24, 128, 4096);
+    int cc_maj = 8;
+#ifdef __CUDACC__
+    (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, 0);
+#endif
+    const int D = 2304, R = 64;
+    const float mix_eps = 1e-6f, norm_eps = 1e-5f, scale = 1.f / sqrtf((float)D);
+    auto make_q8 = [&](int I, int O) -> ColiCudaTensor * {
+        const size_t rb = (size_t)(I / 32) * 34;
+        std::vector<uint8_t> w((size_t)O * rb);
+        for (size_t k = 0; k < w.size(); k++) w[k] = (uint8_t)(rnd() & 255);
+        for (int o = 0; o < O; o++) for (size_t b = 0; b + 34 <= rb; b += 34) {
+            w[(size_t)o * rb + b] = 0x00;
+            w[(size_t)o * rb + b + 1] = (uint8_t)(0x24 + (rnd() % 3));
+        }
+        ColiCudaTensor *t = NULL;
+        if (!coli_cuda_tensor_upload(&t, w.data(), NULL, 108, I, O, 0)) { printf("  FAIL q8 upload\n"); fails++; }
+        return t;
+    };
+    auto make_f32 = [&](int I, int O, float mag) -> ColiCudaTensor * {
+        std::vector<float> w = fvec((size_t)O * I, mag);
+        ColiCudaTensor *t = NULL;
+        if (!coli_cuda_tensor_upload(&t, w.data(), NULL, 0, I, O, 0)) { printf("  FAIL f32 upload\n"); fails++; }
+        return t;
+    };
+
+    /* 1. cc_ink2_qkrvag_pf (Q, K, V, R, AG) across S = 9, 17, 63, 64, 131, 293, 512, 1024 & sep = 0/1 */
+    if (cc_maj >= 8) {
+        const int O5[5] = {3072, 1024, 1024, 384, 3072};
+        ColiCudaTensor *t5[5];
+        for (int j = 0; j < 5; j++) t5[j] = make_q8(D, O5[j]);
+        const int maxS = 1024;
+        std::vector<float> x0 = fvec((size_t)maxS * D, 1.5f), x1 = fvec((size_t)maxS * D, 1.5f), x2 = fvec((size_t)maxS * D, 1.5f);
+        CcBuf *bx0 = upf(x0), *bx1 = upf(x1), *bx2 = upf(x2);
+        const size_t vs_off = ((size_t)maxS * 1024 + 63) & ~(size_t)63;
+        CcBuf *yq0 = L4->buf((size_t)maxS * O5[0] * 4, CC_DEV), *yq1 = L4->buf((size_t)maxS * O5[0] * 4, CC_DEV);
+        CcBuf *ykv0 = L4->buf((vs_off + (size_t)maxS * O5[2]) * 4, CC_DEV), *ykv1 = L4->buf((vs_off + (size_t)maxS * O5[2]) * 4, CC_DEV);
+        CcBuf *yr0 = L4->buf((size_t)maxS * O5[3] * 4, CC_DEV), *yr1 = L4->buf((size_t)maxS * O5[3] * 4, CC_DEV);
+        CcBuf *yg0 = L4->buf((size_t)maxS * O5[4] * 4, CC_DEV), *yg1 = L4->buf((size_t)maxS * O5[4] * 4, CC_DEV);
+        for (int S : {9, 17, 63, 64, 131, 293, 512, 1024}) {
+            /* At S=17 also cover every two-distinct-input alias pattern. */
+            for (int sep = 0; sep <= (S == 17 ? 4 : 1); sep++) {
+                CcBuf *xk = sep == 0 || sep == 2 ? bx0 : bx1;
+                CcBuf *xv = sep == 1 || sep == 2 ? bx2 : sep == 3 ? bx1 : bx0;
+                int ok0 = L4->begin() && L4->matmul(t5[0], bx0, 0, yq0, 0, S) && L4->matmul(t5[1], xk, 0, ykv0, 0, S) &&
+                          L4->matmul(t5[2], xv, 0, ykv0, vs_off, S) && L4->matmul(t5[3], bx0, 0, yr0, 0, S) &&
+                          L4->matmul(t5[4], bx0, 0, yg0, 0, S) && L4->submit(1);
+                int ok1 = L4->begin() && (L4->ink2_qkrvag_pf(t5[0], t5[1], t5[2], t5[3], t5[4], bx0, xk, xv,
+                                                           yq1, ykv1, vs_off, yr1, yg1, S) == 1) && L4->submit(1);
+                char w[96];
+                snprintf(w, sizeof w, "5mat-Q S=%d sep=%d", S, sep);  check_bits(down(yq0, 0, (size_t)S * O5[0]), down(yq1, 0, (size_t)S * O5[0]), ok0 && ok1, w);
+                snprintf(w, sizeof w, "5mat-K S=%d sep=%d", S, sep);  check_bits(down(ykv0, 0, (size_t)S * O5[1]), down(ykv1, 0, (size_t)S * O5[1]), ok0 && ok1, w);
+                snprintf(w, sizeof w, "5mat-V S=%d sep=%d", S, sep);  check_bits(down(ykv0, vs_off, (size_t)S * O5[2]), down(ykv1, vs_off, (size_t)S * O5[2]), ok0 && ok1, w);
+                snprintf(w, sizeof w, "5mat-R S=%d sep=%d", S, sep);  check_bits(down(yr0, 0, (size_t)S * O5[3]), down(yr1, 0, (size_t)S * O5[3]), ok0 && ok1, w);
+                snprintf(w, sizeof w, "5mat-AG S=%d sep=%d", S, sep); check_bits(down(yg0, 0, (size_t)S * O5[4]), down(yg1, 0, (size_t)S * O5[4]), ok0 && ok1, w);
+            }
+        }
+        for (int j = 0; j < 5; j++) coli_cuda_tensor_free(t5[j]);
+        CcBuf *bs[] = {bx0, bx1, bx2, yq0, yq1, ykv0, ykv1, yr0, yr1, yg0, yg1};
+        for (CcBuf *b : bs) L4->free(b);
+    }
+
+    /* 2. cc_ink2_loopgate_pf (rms_hm + lg_down_scaled + loopgate_pf_32), out of place and in place (y==h) */
+    if (cc_maj >= 8) {
+        ColiCudaTensor *tdn = make_f32(2 * D, R, 0.25f), *tf = make_f32(R, D, 0.5f), *tg = make_f32(R, D, 0.5f);
+        const int maxS = 1024;
+        std::vector<float> h0 = fvec((size_t)maxS * D, 2.f), msg = fvec((size_t)maxS * D, 2.f);
+        CcBuf *bh_orig = upf(h0), *bh_ip = L4->buf((size_t)maxS * D * 4, CC_DEV), *bmsg = upf(msg);
+        CcBuf *bhn2 = L4->buf((size_t)maxS * 2 * D * 4, CC_DEV);
+        CcBuf *blz0 = L4->buf((size_t)maxS * R * 4, CC_DEV), *blz1 = L4->buf((size_t)maxS * R * 4, CC_DEV);
+        CcBuf *blf = L4->buf((size_t)maxS * D * 4, CC_DEV), *blg = L4->buf((size_t)maxS * D * 4, CC_DEV);
+        CcBuf *by0 = L4->buf((size_t)maxS * D * 4, CC_DEV), *by1 = L4->buf((size_t)maxS * D * 4, CC_DEV);
+        for (int S : {9, 17, 63, 64, 131, 293, 512, 1024}) {
+            CcInk2NormMulti nm = {S, D, 2, CC_NORM_NOW, 0, 2 * D, {0, 0, 0}, norm_eps, 1.f};
+            CcEw ew = {CC_EW_LOOPGATE, S * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+            int ok0 = L4->begin() && L4->ink2_norm_multi(bh_orig, bmsg, NULL, NULL, bhn2, NULL, NULL, &nm) &&
+                      L4->matmul(tdn, bhn2, 0, blz0, 0, S) && L4->matmul(tf, blz0, 0, blf, 0, S) &&
+                      L4->matmul(tg, blz0, 0, blg, 0, S) && L4->ew(by0, blf, blg, bh_orig, bmsg, &ew) && L4->submit(1);
+            int ok1 = L4->begin() && (L4->ink2_loopgate_pf(tdn, tf, tg, bh_orig, bmsg, blz1, by1, S, norm_eps) == 1) && L4->submit(1);
+            char w[96];
+            snprintf(w, sizeof w, "lg-lz S=%d", S);  check_bits(down(blz0, 0, (size_t)S * R), down(blz1, 0, (size_t)S * R), ok0 && ok1, w);
+            snprintf(w, sizeof w, "lg-oop S=%d", S); check_bits(down(by0, 0, (size_t)S * D),  down(by1, 0, (size_t)S * D),  ok0 && ok1, w);
+            /* In-place y == h */
+            int ok2 = L4->begin() && L4->copy(bh_ip, 0, bh_orig, 0, (size_t)S * D) &&
+                      (L4->ink2_loopgate_pf(tdn, tf, tg, bh_ip, bmsg, blz1, bh_ip, S, norm_eps) == 1) && L4->submit(1);
+            snprintf(w, sizeof w, "lg-inplace S=%d", S); check_bits(down(by0, 0, (size_t)S * D), down(bh_ip, 0, (size_t)S * D), ok0 && ok2, w);
+        }
+        coli_cuda_tensor_free(tdn); coli_cuda_tensor_free(tf); coli_cuda_tensor_free(tg);
+        CcBuf *bs[] = {bh_orig, bh_ip, bmsg, bhn2, blz0, blz1, blf, blg, by0, by1};
+        for (CcBuf *b : bs) L4->free(b);
+    }
+
+    /* 3. cc_ink2_f32_gemm_pf (t_sink O=24 with yo offset, wp_dconv O=32, router O=128 S<=384) */
+    if (cc_maj >= 8) {
+        ColiCudaTensor *tsnk = make_f32(D, 24, 0.5f), *twp = make_f32(D, 32, 0.5f), *trt = make_f32(D, 128, 0.5f);
+        const int maxS = 1024;
+        std::vector<float> x = fvec((size_t)maxS * D, 1.5f);
+        CcBuf *bx = upf(x);
+        const size_t yoff = 2048;
+        CcBuf *y0 = L4->buf((yoff + (size_t)maxS * 128) * 4, CC_DEV), *y1 = L4->buf((yoff + (size_t)maxS * 128) * 4, CC_DEV);
+        for (int S : {9, 17, 63, 64, 131, 293, 384, 512, 1024}) {
+            int ok0 = L4->begin() && L4->matmul(tsnk, bx, 0, y0, yoff, S) && L4->submit(1);
+            int ok1 = L4->begin() && (L4->ink2_f32_gemm_pf(tsnk, bx, 0, y1, yoff, S) == 1) && L4->submit(1);
+            char w[96]; snprintf(w, sizeof w, "f32t-sink S=%d", S);
+            check_bits(down(y0, yoff, (size_t)S * 24), down(y1, yoff, (size_t)S * 24), ok0 && ok1, w);
+            ok0 = L4->begin() && L4->matmul(twp, bx, 0, y0, 0, S) && L4->submit(1);
+            ok1 = L4->begin() && (L4->ink2_f32_gemm_pf(twp, bx, 0, y1, 0, S) == 1) && L4->submit(1);
+            snprintf(w, sizeof w, "f32t-wp S=%d", S);
+            check_bits(down(y0, 0, (size_t)S * 32), down(y1, 0, (size_t)S * 32), ok0 && ok1, w);
+            if (S <= 384) {
+                ok0 = L4->begin() && L4->matmul(trt, bx, 0, y0, 0, S) && L4->submit(1);
+                ok1 = L4->begin() && (L4->ink2_f32_gemm_pf(trt, bx, 0, y1, 0, S) == 1) && L4->submit(1);
+                snprintf(w, sizeof w, "f32t-router S=%d", S);
+                check_bits(down(y0, 0, (size_t)S * 128), down(y1, 0, (size_t)S * 128), ok0 && ok1, w);
+            }
+        }
+        coli_cuda_tensor_free(tsnk); coli_cuda_tensor_free(twp); coli_cuda_tensor_free(trt);
+        L4->free(bx); L4->free(y0); L4->free(y1);
+    }
+
+    /* 4. cc_ink2_mix_multi_norm for S > 8 (NB = 1..4, S = 9, 64, 293, 1024) */
+    {
+        const int maxS = 1024, maxb = 4;
+        std::vector<float> x = fvec((size_t)maxS * D, 1.5f), blk = fvec((size_t)maxS * maxb * D, 1.5f), prm = fvec((size_t)6 * D, 1.2f);
+        CcBuf *bx = upf(x), *bb = upf(blk), *bp = upf(prm);
+        CcBuf *mh[3], *ya[3], *yb[3];
+        for (int q = 0; q < 3; q++) {
+            mh[q] = L4->buf((size_t)maxS * D * 4, CC_DEV);
+            ya[q] = L4->buf((size_t)maxS * D * 4, CC_DEV);
+            yb[q] = L4->buf((size_t)maxS * D * 4, CC_DEV);
+        }
+        for (int S : {9, 64, 293, 1024}) {
+            const int nb = (S == 9) ? 1 : (S == 64) ? 2 : (S == 293) ? 3 : 4;
+            CcInk2MixMulti mm = {S, D, nb, 3, 0, D, 0, maxb * D, 0, D, mix_eps, scale};
+            CcInk2NormMulti nm3 = {S, D, 3, 0, 0, 0, {3 * D, 4 * D, 5 * D}, norm_eps, 1.f};
+            int ok0 = L4->begin() && L4->ink2_mix_multi(bx, bb, bp, mh[0], mh[1], mh[2], NULL, &mm) &&
+                      L4->ink2_norm_multi(mh[0], mh[1], mh[2], bp, ya[0], ya[1], ya[2], &nm3) && L4->submit(1);
+            int ok1 = L4->begin() && L4->ink2_mix_multi_norm(bx, bb, bp, yb[0], yb[1], yb[2], &mm, 3 * D, 4 * D, 5 * D, norm_eps) && L4->submit(1);
+            for (int q = 0; q < 3; q++) {
+                char w[96]; snprintf(w, sizeof w, "mix3norm S=%d nb=%d q=%d", S, nb, q);
+                check_bits(down(ya[q], 0, (size_t)S * D), down(yb[q], 0, (size_t)S * D), ok0 && ok1, w);
+            }
+        }
+        for (int q = 0; q < 3; q++) { L4->free(mh[q]); L4->free(ya[q]); L4->free(yb[q]); }
+        L4->free(bx); L4->free(bb); L4->free(bp);
+    }
+}
+
+static void test_bf16_bits(void) {
+    const int caps = L4->ink2_caps ? L4->ink2_caps() : 0;
+    if (!(caps & CC_INK2_L4_PF_BF16)) { printf("  FAIL CC_INK2_L4_PF_BF16 not set (caps=%d)\n", caps); fails++; return; }
+    if (L4->ink2_prewarm) L4->ink2_prewarm(1024, 8, 2304, 1152, 128, 24, 128, 4096);
+    int cc_maj = 8;
+#ifdef __CUDACC__
+    (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, 0);
+#endif
+    const int D = 2304, R = 64;
+    const float mix_eps = 1e-6f, norm_eps = 1e-5f, scale = 1.f / sqrtf((float)D);
+
+    auto f16_ref = [](uint16_t h) -> float {
+        uint32_t sign = (uint32_t)(h & 0x8000u) << 16, exp = (h >> 10) & 0x1fu, mant = h & 0x3ffu, f;
+        if (exp == 0) {
+            if (mant == 0) f = sign;
+            else {
+                int e = -1;
+                do { e++; mant <<= 1; } while (!(mant & 0x400u));
+                mant &= 0x3ffu;
+                f = sign | ((uint32_t)(127 - 15 - e) << 23) | (mant << 13);
+            }
+        } else if (exp == 31) f = sign | 0x7f800000u | (mant << 13);
+        else f = sign | ((exp + 112u) << 23) | (mant << 13);
+        float r; memcpy(&r, &f, 4); return r;
+    };
+
+    /* 1. GPU Q8_0 embedding (with & without embed_norm, including subnormal FP16 scales & -0.0f) */
+    {
+        const int V = 64, S = 131;
+        std::vector<uint8_t> emb((size_t)V * 2448u);
+        for (int v = 0; v < V; v++) {
+            for (int b = 0; b < 72; b++) {
+                const size_t off = (size_t)v * 2448u + (size_t)b * 34u;
+                uint16_t h = (v == 0 && b == 0) ? 0x0001u   /* smallest subnormal */
+                           : (v == 1 && b == 3) ? 0x8000u   /* -0.0f scale */
+                           : (uint16_t)(0x2400u + (rnd() & 0x0fffu));
+                emb[off + 0] = (uint8_t)(h & 0xffu);
+                emb[off + 1] = (uint8_t)(h >> 8);
+                for (int i = 0; i < 32; i++) emb[off + 2 + i] = (uint8_t)(rnd() & 0xffu);
+            }
+        }
+        std::vector<int> ids(S);
+        for (int s = 0; s < S; s++) ids[s] = s % V;
+        std::vector<float> wn = fvec(D, 1.25f);
+        CcBuf *bemb = L4->buf(emb.size(), CC_DEV), *bids = L4->buf((size_t)S * 4, CC_DEV);
+        CcBuf *bprm = upf(wn), *by = L4->buf((size_t)S * D * 4, CC_DEV);
+        L4->begin(); L4->write(bemb, 0, emb.data(), emb.size()); L4->write(bids, 0, ids.data(), (size_t)S * 4); L4->submit(1);
+        for (int use_norm : {0, 1}) {
+            std::vector<float> ref((size_t)S * D);
+            for (int s = 0; s < S; s++) {
+                const uint8_t *row = emb.data() + (size_t)ids[s] * 2448u;
+                float *xr = ref.data() + (size_t)s * D;
+                for (int b = 0; b < 72; b++) {
+                    const uint16_t h = (uint16_t)row[b * 34] | ((uint16_t)row[b * 34 + 1] << 8);
+                    const float d = f16_ref(h);
+                    for (int i = 0; i < 32; i++) xr[b * 32 + i] = (float)(int8_t)row[b * 34 + 2 + i] * d;
+                }
+                if (use_norm) {
+                    double ms = 0.0;
+                    for (int i = 0; i < D; i++) ms += (double)xr[i] * xr[i];
+                    const float r = 1.f / sqrtf((float)(ms / D) + norm_eps);
+                    for (int i = 0; i < D; i++) xr[i] = (xr[i] * r) * wn[i];
+                }
+            }
+            int ok = L4->begin() && L4->ink2_embd_q8(bemb, bids, bprm, use_norm ? 0 : -1, by, S, norm_eps) && L4->submit(1);
+            char w[96]; snprintf(w, sizeof w, "embd-q8 norm=%d", use_norm);
+            check_bits(ref, down(by, 0, (size_t)S * D), ok, w);
+        }
+        L4->free(bemb); L4->free(bids); L4->free(bprm); L4->free(by);
+    }
+
+    /* 1b. Standalone loop_prep_pf + mix_rms + mix_multi_rms (runs on sm_75+ AND sm_80+) */
+    {
+        const int S = 131, maxb = 5, blk_slot = 3, nl = 12, l_idx = 5, nb = 3;
+        std::vector<float> xprev = fvec((size_t)S * D, 1.5f), xpre = fvec((size_t)S * D, 1.5f);
+        std::vector<float> blk = fvec((size_t)S * maxb * D, 1.5f), prm = fvec((size_t)(nl * 4 + 4) * D, 1.1f);
+        const int lq_off = 4 * D, r_h_off = 12 * nl * S;
+        CcBuf *bx0 = upf(xpre), *bx1 = upf(xprev), *bxprev = upf(xprev), *bxpre = upf(xpre);
+        CcBuf *bblk = upf(blk), *bprm = upf(prm), *bpblk_ref = L4->buf((size_t)S * maxb * D * 4, CC_DEV);
+        CcBuf *bvr = L4->buf((size_t)S * maxb * D * 4, CC_DEV), *bmeta = L4->buf((size_t)S * 2 * D * 4, CC_DEV);
+        CcBuf *bmsg[4], *hq0 = L4->buf((size_t)S * D * 4, CC_DEV), *hk0 = L4->buf((size_t)S * D * 4, CC_DEV), *hv0 = L4->buf((size_t)S * D * 4, CC_DEV);
+        CcBuf *hq1 = L4->buf((size_t)S * D * 4, CC_DEV), *hk1 = L4->buf((size_t)S * D * 4, CC_DEV), *hv1 = L4->buf((size_t)S * D * 4, CC_DEV);
+        for (int g = 0; g < 4; g++) bmsg[g] = L4->buf((size_t)S * D * 4, CC_DEV);
+        std::vector<CcRegion> rg(S);
+        for (int s = 0; s < S; s++) rg[s] = {(size_t)s * maxb * D, ((size_t)s * maxb + blk_slot) * D, (size_t)D};
+        CcInk2MixMulti mm_msg = {S, D, 1, 4, 0, D, 0, maxb * D, lq_off + l_idx * 4 * D, D, mix_eps, scale};
+        CcInk2Mix mp_a = {S, D, nb, 0, D, 0, maxb * D, 0, 0, D, mix_eps, scale};
+        CcInk2MixMulti mm_a = {S, D, nb, 3, 0, D, 0, maxb * D, 0, D, mix_eps, scale};
+        int ok0 = L4->begin() && L4->copy_regions(bpblk_ref, bblk, rg.data(), S) &&
+                  L4->ink2_mix_multi(bxprev, bpblk_ref, bprm, bmsg[0], bmsg[1], bmsg[2], bmsg[3], &mm_msg) &&
+                  L4->ink2_mix_multi(bx0, bblk, bprm, hq0, hk0, hv0, NULL, &mm_a) && L4->submit(1);
+        int ok1 = L4->begin() &&
+                  L4->ink2_loop_prep_pf(bx1, bxpre, bblk, bprm, bvr, bmeta, S, maxb, blk_slot, nl, lq_off, mix_eps, scale, norm_eps) &&
+                  L4->ink2_mix_multi_rms(bx1, bblk, bprm, hq1, hk1, hv1, bmeta, r_h_off, &mm_a, norm_eps) && L4->submit(1);
+        check_bits(xpre, down(bx1, 0, (size_t)S * D), ok0 && ok1, "prep-xpre-copy");
+        check_bits(down(hq0, 0, (size_t)S * D), down(hq1, 0, (size_t)S * D), ok0 && ok1, "mix3rms-hq");
+        check_bits(down(hk0, 0, (size_t)S * D), down(hk1, 0, (size_t)S * D), ok0 && ok1, "mix3rms-hk");
+        check_bits(down(hv0, 0, (size_t)S * D), down(hv1, 0, (size_t)S * D), ok0 && ok1, "mix3rms-hv");
+        /* rebuild msg[0..3] from (vr0, vr1, sc_tab) on the host with std::fmaf and compare it bit for bit with mix_multi */
+        auto vr0 = down(bvr, 0, (size_t)S * D), vr1 = down(bvr, (size_t)S * D, (size_t)S * D);
+        auto meta = down(bmeta, 0, (size_t)(12 * nl + 3) * S);
+        for (int g = 0; g < 4; g++) {
+            std::vector<float> msg_rec((size_t)S * D);
+            for (int s = 0; s < S; s++) {
+                const size_t moff = ((size_t)(l_idx * 4 + g) * S + s) * 2;
+                const float s0 = meta[moff], s1 = meta[moff + 1];
+                for (int d = 0; d < D; d++) {
+                    msg_rec[(size_t)s * D + d] = fmaf(s1, vr1[(size_t)s * D + d], fmaf(s0, vr0[(size_t)s * D + d], 0.f));
+                }
+            }
+            char w[96]; snprintf(w, sizeof w, "prep-msg-reconstruct g=%d", g);
+            check_bits(down(bmsg[g], 0, (size_t)S * D), msg_rec, ok0 && ok1, w);
+        }
+        /* Also check single-query mix_rms */
+        int ok2 = L4->begin() && L4->ink2_mix(bx0, bblk, bprm, hq0, &mp_a) &&
+                  L4->ink2_mix_rms(bx1, bblk, bprm, hq1, bmeta, r_h_off, &mp_a, norm_eps) && L4->submit(1);
+        check_bits(down(hq0, 0, (size_t)S * D), down(hq1, 0, (size_t)S * D), ok2, "mix1rms-hq");
+        for (int g = 0; g < 4; g++) L4->free(bmsg[g]);
+        CcBuf *all[] = {bx0, bx1, bxprev, bxpre, bblk, bprm, bpblk_ref, bvr, bmeta, hq0, hk0, hv0, hq1, hk1, hv1};
+        for (CcBuf *b : all) L4->free(b);
+    }
+
+    if (cc_maj < 8) {
+        printf("  skip sm80-tf32-tiles on sm_%d0 (< sm_80)\n", cc_maj);
+        return;
+    }
+
+    auto make_bf16_f32 = [&](int I, int O, float mag) -> ColiCudaTensor * {
+        std::vector<float> w = fvec((size_t)O * I, mag);
+        for (float &v : w) {
+            uint32_t u; memcpy(&u, &v, 4);
+            u &= 0xffff0000u;
+            memcpy(&v, &u, 4);
+        }
+        ColiCudaTensor *t = NULL;
+        if (!coli_cuda_tensor_upload(&t, w.data(), NULL, 0, I, O, 0)) { printf("  FAIL bf16 f32 upload\n"); fails++; return NULL; }
+        if (!L4->ink2_f32_bf16_prep(t, w.data())) { printf("  FAIL bf16 prep\n"); fails++; }
+        return t;
+    };
+
+    /* 2. BF16 + 2xTF32 + L2-SplitK GEMM (O=24, 32, 128 across S=9..1024, the router at S=512 and 1024 included) */
+    {
+        /* Verify non-BF16 float tensor is cleanly refused by ink2_f32_bf16_prep */
+        std::vector<float> non_bf16(64 * 16, 0.1234567f);
+        ColiCudaTensor *tnb = NULL;
+        coli_cuda_tensor_upload(&tnb, non_bf16.data(), NULL, 0, 64, 16, 0);
+        const int refused = (L4->ink2_f32_bf16_prep(tnb, non_bf16.data()) == 0);
+        printf("  %s bf16-prep-refuses-f32\n", refused ? "ok  " : "FAIL");
+        if (!refused) fails++;
+        coli_cuda_tensor_free(tnb);
+
+        ColiCudaTensor *tsnk = make_bf16_f32(D, 24, 0.5f), *twp = make_bf16_f32(D, 32, 0.5f), *trt = make_bf16_f32(D, 128, 0.5f);
+        const int maxS = 1024;
+        std::vector<float> x = fvec((size_t)maxS * D, 1.5f);
+        CcBuf *bx = upf(x);
+        CcBuf *y0 = L4->buf((size_t)maxS * 128 * 4, CC_DEV), *y1 = L4->buf((size_t)maxS * 128 * 4, CC_DEV);
+        for (int S : {9, 63, 131, 384, 512, 897, 1024}) {
+            for (int which = 0; which < 3; which++) {
+                ColiCudaTensor *tm = which == 0 ? tsnk : which == 1 ? twp : trt;
+                const int O = which == 0 ? 24 : which == 1 ? 32 : 128;
+                int ok0 = L4->begin() && L4->matmul(tm, bx, 0, y0, 0, S) && L4->submit(1);
+                int ok1 = L4->begin() && (L4->ink2_f32_gemm_pf(tm, bx, 0, y1, 0, S) == 1) && L4->submit(1);
+                char w[96]; snprintf(w, sizeof w, "bf16-f32t O=%d S=%d", O, S);
+                check_bits(down(y0, 0, (size_t)S * O), down(y1, 0, (size_t)S * O), ok0 && ok1, w);
+            }
+        }
+        coli_cuda_tensor_free(tsnk); coli_cuda_tensor_free(twp); coli_cuda_tensor_free(trt);
+        L4->free(bx); L4->free(y0); L4->free(y1);
+    }
+
+    /* 3. Loop-pass prep + mix_rms / mix_multi_rms + 1-way & 3-way loopgate_prep_pf (sliding & global) */
+    {
+        const int maxS = 1024, maxb = 5, blk_slot = 3, nl = 12, l_idx = 5;
+        ColiCudaTensor *tlg[12];
+        for (int g = 0; g < 4; g++) {
+            tlg[g * 3 + 0] = make_bf16_f32(2 * D, R, 0.25f);
+            tlg[g * 3 + 1] = make_bf16_f32(R, D, 0.5f);
+            tlg[g * 3 + 2] = make_bf16_f32(R, D, 0.5f);
+        }
+        std::vector<float> xprev = fvec((size_t)maxS * D, 1.5f), xpre = fvec((size_t)maxS * D, 1.5f);
+        std::vector<float> blk = fvec((size_t)maxS * maxb * D, 1.5f);
+        std::vector<float> prm = fvec((size_t)(nl * 4 + 4) * D, 1.1f);
+        const int lq_off = 4 * D;
+        CcBuf *bx = L4->buf((size_t)maxS * D * 4, CC_DEV), *bxprev = upf(xprev), *bxpre = upf(xpre);
+        CcBuf *bblk = upf(blk), *bprm = upf(prm), *bpblk_ref = L4->buf((size_t)maxS * maxb * D * 4, CC_DEV);
+        CcBuf *bvr = L4->buf((size_t)maxS * maxb * D * 4, CC_DEV), *bmeta = L4->buf((size_t)maxS * 2 * D * 4, CC_DEV);
+        CcBuf *bmsg[4], *hq0 = L4->buf((size_t)maxS * D * 4, CC_DEV), *hk0 = L4->buf((size_t)maxS * D * 4, CC_DEV), *hv0 = L4->buf((size_t)maxS * D * 4, CC_DEV);
+        CcBuf *hq1 = L4->buf((size_t)maxS * D * 4, CC_DEV), *hk1 = L4->buf((size_t)maxS * D * 4, CC_DEV), *hv1 = L4->buf((size_t)maxS * D * 4, CC_DEV);
+        CcBuf *hm0 = L4->buf((size_t)maxS * D * 4, CC_DEV), *hm1 = L4->buf((size_t)maxS * D * 4, CC_DEV);
+        CcBuf *blz = L4->buf((size_t)maxS * R * 4, CC_DEV), *blz3 = L4->buf((size_t)maxS * D * 4, CC_DEV);
+        for (int g = 0; g < 4; g++) bmsg[g] = L4->buf((size_t)maxS * D * 4, CC_DEV);
+
+        for (int S : {9, 64, 293, 1024}) {
+            std::vector<CcRegion> rg(S);
+            for (int s = 0; s < S; s++) rg[s] = {(size_t)s * maxb * D, ((size_t)s * maxb + blk_slot) * D, (size_t)D};
+            const int r_h_off = 12 * nl * S;
+            for (int local : {1, 0}) {
+                const int nb = 3;
+                /* reference: the path without the fused prompt ops */
+                CcInk2MixMulti mm_msg = {S, D, 1, 4, 0, D, 0, maxb * D, lq_off + l_idx * 4 * D, D, mix_eps, scale};
+                CcInk2Mix mp_a = {S, D, nb, 0, D, 0, maxb * D, 0, 0, D, mix_eps, scale};
+                CcInk2MixMulti mm_a = {S, D, nb, 3, 0, D, 0, maxb * D, 0, D, mix_eps, scale};
+                CcInk2Mix mp_m = {S, D, nb, 0, D, 0, maxb * D, 3 * D, 0, D, mix_eps, scale};
+                int ok0 = L4->begin() &&
+                          L4->copy(bx, 0, bxpre, 0, (size_t)S * D) &&
+                          L4->copy_regions(bpblk_ref, bblk, rg.data(), S) &&
+                          L4->ink2_mix_multi(bxprev, bpblk_ref, bprm, bmsg[0], bmsg[1], bmsg[2], bmsg[3], &mm_msg) &&
+                          (local ? L4->ink2_mix(bx, bblk, bprm, hq0, &mp_a)
+                                 : L4->ink2_mix_multi(bx, bblk, bprm, hq0, hk0, hv0, NULL, &mm_a)) &&
+                          (L4->ink2_loopgate_pf(tlg[3], tlg[4], tlg[5], local ? hq0 : hk0, bmsg[1], blz, hk0, S, norm_eps) == 1) &&
+                          (L4->ink2_loopgate_pf(tlg[6], tlg[7], tlg[8], local ? hq0 : hv0, bmsg[2], blz, hv0, S, norm_eps) == 1) &&
+                          (L4->ink2_loopgate_pf(tlg[0], tlg[1], tlg[2], hq0, bmsg[0], blz, hq0, S, norm_eps) == 1) &&
+                          L4->ink2_mix(bx, bblk, bprm, hm0, &mp_m) &&
+                          (L4->ink2_loopgate_pf(tlg[9], tlg[10], tlg[11], hm0, bmsg[3], blz, hm0, S, norm_eps) == 1) &&
+                          L4->submit(1);
+
+                /* candidate: loop_prep_pf, and loopgate_prep_pf three-way and one-way */
+                int ok1 = L4->begin() &&
+                          L4->copy(bx, 0, bxprev, 0, (size_t)S * D) &&
+                          L4->ink2_loop_prep_pf(bx, bxpre, bblk, bprm, bvr, bmeta, S, maxb, blk_slot, nl, lq_off, mix_eps, scale, norm_eps) &&
+                          (local ? (L4->ink2_mix_rms(bx, bblk, bprm, hq1, bmeta, r_h_off, &mp_a, norm_eps) &&
+                                    L4->ink2_loopgate_prep_pf(tlg, 3, nl, l_idx, 0, hq1, NULL, NULL, bvr, bmeta, r_h_off, blz3, hq1, hk1, hv1, S) == 1)
+                                 : (L4->ink2_mix_multi_rms(bx, bblk, bprm, hq1, hk1, hv1, bmeta, r_h_off, &mm_a, norm_eps) &&
+                                    L4->ink2_loopgate_prep_pf(tlg, 3, nl, l_idx, 0, hq1, hk1, hv1, bvr, bmeta, r_h_off, blz3, hq1, hk1, hv1, S) == 1)) &&
+                          L4->ink2_mix_rms(bx, bblk, bprm, hm1, bmeta, r_h_off, &mp_m, norm_eps) &&
+                          (L4->ink2_loopgate_prep_pf(tlg + 9, 1, nl, l_idx, 3, hm1, NULL, NULL, bvr, bmeta, r_h_off, blz, hm1, NULL, NULL, S) == 1) &&
+                          L4->submit(1);
+
+                char w[96];
+                snprintf(w, sizeof w, "lg3-hq loc=%d S=%d", local, S);  check_bits(down(hq0, 0, (size_t)S * D), down(hq1, 0, (size_t)S * D), ok0 && ok1, w);
+                snprintf(w, sizeof w, "lg3-hk loc=%d S=%d", local, S);  check_bits(down(hk0, 0, (size_t)S * D), down(hk1, 0, (size_t)S * D), ok0 && ok1, w);
+                snprintf(w, sizeof w, "lg3-hv loc=%d S=%d", local, S);  check_bits(down(hv0, 0, (size_t)S * D), down(hv1, 0, (size_t)S * D), ok0 && ok1, w);
+                snprintf(w, sizeof w, "lg1-mlp loc=%d S=%d", local, S); check_bits(down(hm0, 0, (size_t)S * D), down(hm1, 0, (size_t)S * D), ok0 && ok1, w);
+            }
+        }
+        for (int g = 0; g < 12; g++) coli_cuda_tensor_free(tlg[g]);
+        for (int g = 0; g < 4; g++) L4->free(bmsg[g]);
+        CcBuf *all[] = {bx, bxprev, bxpre, bblk, bprm, bpblk_ref, bvr, bmeta, hq0, hk0, hv0, hq1, hk1, hv1, hm0, hm1, blz, blz3};
+        for (CcBuf *b : all) L4->free(b);
+    }
+}
+
+/* bit-identical check of the one-launch ping-pong sconv, the one-launch K/V sconv/dconv + clip/norm + ring scatter,
+ * the QR clip and the prompt's attention, against the path that launches each step on its own */
+static void test_conv_kv_bits(void) {
+    const int caps = L4->ink2_caps ? L4->ink2_caps() : 0;
+    printf("  %s CC_INK2_L4_PF_CONV_KV capability bit: 0x%x\n", (caps & CC_INK2_L4_PF_CONV_KV) ? "ok  " : "FAIL", caps);
+    if (!(caps & CC_INK2_L4_PF_CONV_KV)) { fails++; return; }
+
+    /* 1. 1-launch sconv_pf_1l (post=0, 1, 2 across CK=4, 9 and S=9, 63, 512, 1024) */
+    {
+        const int maxS = 1024, C = 2304, maxb = 4;
+        std::vector<float> x = fvec((size_t)maxS * C, 1.4f), res = fvec((size_t)maxS * C, 1.2f);
+        std::vector<float> w = fvec((size_t)C * 9, 0.4f), ring0 = fvec((size_t)C * 8, 0.9f);
+        CcBuf *bx = upf(x), *bres = upf(res), *bw = upf(w);
+        CcBuf *br_ref = L4->buf(ring0.size() * 4, CC_DEV), *br_in = L4->buf(ring0.size() * 4, CC_DEV), *br_out = L4->buf(ring0.size() * 4, CC_DEV);
+        CcBuf *by0 = L4->buf((size_t)maxS * C * 4, CC_DEV), *by1 = L4->buf((size_t)maxS * C * 4, CC_DEV);
+        CcBuf *bb0 = L4->buf((size_t)maxS * maxb * C * 4, CC_DEV), *bb1 = L4->buf((size_t)maxS * maxb * C * 4, CC_DEV);
+        for (int CK : {4, 9}) {
+            const int nh = CK - 1;
+            for (int S : {9, 63, 512, 1024}) {
+                for (int post : {0, 1, 2}) {
+                    const float fc = sqrtf((float)(CK + 1));
+                    CcSconvFused sf = {S, C, CK, 0, C, 0, 0, 0, C, 0, C, C, maxb * C, post, fc};
+                    int ok0 = L4->begin() && L4->write(br_ref, 0, ring0.data(), (size_t)C * nh * 4) &&
+                              L4->zero(bb0, 0, (size_t)S * maxb * C) &&
+                              L4->ink2_sconv_fused(bx, bw, br_ref, by0, post ? bres : NULL, post == 2 ? bb0 : NULL, &sf) &&
+                              L4->submit(1);
+                    int ok1 = L4->begin() && L4->write(br_in, 0, ring0.data(), (size_t)C * nh * 4) &&
+                              L4->zero(bb1, 0, (size_t)S * maxb * C) &&
+                              L4->ink2_sconv_pf_1l(bx, bw, br_in, br_out, by1, post ? bres : NULL, post == 2 ? bb1 : NULL, &sf) &&
+                              L4->submit(1);
+                    char tag[96];
+                    snprintf(tag, sizeof tag, "sconv1l-y CK=%d S=%d post=%d", CK, S, post);
+                    check_bits(down(by0, 0, (size_t)S * C), down(by1, 0, (size_t)S * C), ok0 && ok1, tag);
+                    snprintf(tag, sizeof tag, "sconv1l-ring CK=%d S=%d post=%d", CK, S, post);
+                    check_bits(down(br_ref, 0, (size_t)C * nh), down(br_out, 0, (size_t)C * nh), ok0 && ok1, tag);
+                    if (post == 2) {
+                        snprintf(tag, sizeof tag, "sconv1l-blk CK=%d S=%d", CK, S);
+                        check_bits(down(bb0, 0, (size_t)S * maxb * C), down(bb1, 0, (size_t)S * maxb * C), ok0 && ok1, tag);
+                    }
+                }
+            }
+        }
+        CcBuf *all[] = {bx, bres, bw, br_ref, br_in, br_out, by0, by1, bb0, bb1};
+        for (CcBuf *b : all) L4->free(b);
+    }
+
+}
+
+static void test_moe_tiles_bits(void) {
+    if (!L4->ink2_expert_repack) {
+        printf("  FAIL moe-tiles ops missing\n");
+        fails++;
+        return;
+    }
+    int cc_maj = 8;
+#ifdef __CUDACC__
+    (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, 0);
+#endif
+    if (cc_maj < 8) {
+        printf("  skip sm80-moe-mt16 on sm_%d0 (< sm_80)\n", cc_maj);
+        return;
+    }
+
+
+    const int D = 2304, I = 1152, E = 8, K = 8;
+    auto make_nvfp4_mat = [&](int rows, int cols) -> std::vector<uint8_t> {
+        const int b64 = cols / 64;
+        std::vector<uint8_t> m((size_t)rows * (size_t)b64 * 36u);
+        for (int r = 0; r < rows; r++) {
+            for (int b = 0; b < b64; b++) {
+                uint8_t *p = m.data() + ((size_t)r * b64 + b) * 36u;
+                for (int s = 0; s < 4; s++) {
+                    uint8_t sc = (uint8_t)(0x28u + (rnd() & 0x1fu)); /* finite UE4M3 in ~[0.125, 2.0] */
+                    p[s] = sc;
+                }
+                for (int q = 4; q < 36; q++) p[q] = (uint8_t)(rnd() & 0xffu);
+            }
+        }
+        return m;
+    };
+    auto make_q8_mat = [&](int rows, int cols) -> std::vector<uint8_t> {
+        const int b32 = cols / 32;
+        std::vector<uint8_t> m((size_t)rows * (size_t)b32 * 34u);
+        for (int r = 0; r < rows; r++) {
+            for (int b = 0; b < b32; b++) {
+                uint8_t *p = m.data() + ((size_t)r * b32 + b) * 34u;
+                const uint16_t h = (uint16_t)(0x2800u + (rnd() & 0x07ffu)); /* finite FP16 scale */
+                p[0] = (uint8_t)(h & 0xffu);
+                p[1] = (uint8_t)(h >> 8);
+                for (int q = 2; q < 34; q++) p[q] = (uint8_t)(rnd() & 0xffu);
+            }
+        }
+        return m;
+    };
+
+    for (int fmt : {140, 108}) {
+        const int xscaled = (fmt == 140) ? 1 : 0;
+        std::vector<std::vector<uint8_t>> hg(E), hu(E), hd_w(E);
+        std::vector<CcBuf *> bg(E, nullptr), bu(E, nullptr), bd(E, nullptr);
+        std::vector<CcExpert> tabh(E);
+        std::vector<float> xgsc(E, 1.f), esc_pairs(E * 2, 1.f);
+        memset(tabh.data(), 0, E * sizeof(CcExpert));
+        for (int e = 0; e < E; e++) {
+            hg[e]   = (fmt == 140) ? make_nvfp4_mat(I, D) : make_q8_mat(I, D);
+            hu[e]   = (fmt == 140) ? make_nvfp4_mat(I, D) : make_q8_mat(I, D);
+            hd_w[e] = (fmt == 140) ? make_nvfp4_mat(D, I) : make_q8_mat(D, I);
+            bg[e] = L4->buf(hg[e].size(), CC_DEV);
+            bu[e] = L4->buf(hu[e].size(), CC_DEV);
+            bd[e] = L4->buf(hd_w[e].size(), CC_DEV);
+            L4->begin();
+            L4->write(bg[e], 0, hg[e].data(), hg[e].size());
+            L4->write(bu[e], 0, hu[e].data(), hu[e].size());
+            L4->write(bd[e], 0, hd_w[e].data(), hd_w[e].size());
+            L4->submit(1);
+            tabh[e].g = L4->dev_addr(bg[e]);
+            tabh[e].u = L4->dev_addr(bu[e]);
+            tabh[e].d = L4->dev_addr(bd[e]);
+            tabh[e].planar = 0;
+            xgsc[e] = xscaled ? (0.75f + 0.05f * e) : 1.f;
+            esc_pairs[2 * e + 0] = xgsc[e];
+            esc_pairs[2 * e + 1] = xscaled ? (0.85f + 0.03f * e) : 1.f;
+        }
+
+        /* 1. Bijective repack round-trip (planar 0 -> 16 -> 0) */
+        const char dm_on = 1;
+        int ok_rp = L4->begin() &&
+                    L4->ink2_expert_repack(tabh.data(), &fmt, &fmt, &dm_on, 1, E, D, I, 16) &&
+                    L4->ink2_expert_repack(tabh.data(), &fmt, &fmt, &dm_on, 1, E, D, I, 0) &&
+                    L4->submit(1);
+        int bij_ok = ok_rp && (tabh[0].planar == 0);
+        for (int e = 0; e < E && bij_ok; e++) {
+            std::vector<uint8_t> rg(hg[e].size()), ru(hu[e].size()), rd(hd_w[e].size());
+            if (!L4->read(bg[e], 0, rg.data(), rg.size()) ||
+                !L4->read(bu[e], 0, ru.data(), ru.size()) ||
+                !L4->read(bd[e], 0, rd.data(), rd.size()) ||
+                memcmp(rg.data(), hg[e].data(), rg.size()) != 0 ||
+                memcmp(ru.data(), hu[e].data(), ru.size()) != 0 ||
+                memcmp(rd.data(), hd_w[e].data(), rd.size()) != 0) {
+                bij_ok = 0;
+            }
+        }
+        printf("  %s repack-bijective fmt=%d\n", bij_ok ? "ok  " : "FAIL", fmt);
+        if (!bij_ok) fails++;
+
+
+        for (int e = 0; e < E; e++) { L4->free(bg[e]); L4->free(bu[e]); L4->free(bd[e]); }
+    }
+}
+
+
+
+
+
+
+
+/* Only NVIDIA has an SM version; HIP runs the public chain tests. */
+static int ink2_sm_major(void) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    return 0;
+#else
+    int major = 0;
+    return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess ? major : 0;
+#endif
+}
+
+static void test_kv16_direct_bits(void) {
+    const int cc_maj = ink2_sm_major();
+    if (cc_maj < 8) {
+        printf("  skip kv16-direct on sm_%d0 (< sm_80)\n", cc_maj);
+        return;
+    }
+    const char *orig_kv16_direct = getenv("COLI_CUDA_INK2_PREFILL_KV16_DIRECT");
+    std::string saved_kv16_direct = orig_kv16_direct ? orig_kv16_direct : "";
+    const int D = 2304, H = 24, KV = 8, hd = 128, dr = 16, CK = 4, nh = CK - 1, kvo = KV * hd;
+
+    /* 1. embd_q8_fast_k vs embd_q8_k (all-zero row ms==0, -0.0f row, subnormal 0x0001, max 0x7bff, random) */
+    {
+        const int V = 32, S = 97;
+        std::vector<uint8_t> emb((size_t)V * 2448u, 0u);
+        for (int v = 0; v < V; v++) {
+            for (int b = 0; b < 72; b++) {
+                const size_t off = (size_t)v * 2448u + (size_t)b * 34u;
+                uint16_t h = 0u;
+                if (v == 0) h = 0x0000u;                                  /* all-zero ms == 0.0 */
+                else if (v == 1) h = 0x8000u;                             /* all -0.0f ms == 0.0 */
+                else if (v == 2) h = 0x0001u;                             /* smallest subnormal */
+                else if (v == 3) h = (b == 0) ? 0x7bffu : 0x0001u;        /* extreme dynamic range */
+                else h = (uint16_t)(0x2400u + (rnd() & 0x1fffu));
+                emb[off + 0] = (uint8_t)(h & 0xffu);
+                emb[off + 1] = (uint8_t)(h >> 8);
+                for (int i = 0; i < 32; i++)
+                    emb[off + 2 + i] = (v <= 1) ? 0u : (uint8_t)(rnd() & 0xffu);
+            }
+        }
+        std::vector<int> ids(S);
+        for (int s = 0; s < S; s++) ids[s] = s % V;
+        std::vector<float> wn = fvec(D, 1.25f);
+        CcBuf *bemb = L4->buf(emb.size(), CC_DEV), *bids = L4->buf((size_t)S * 4u, CC_DEV);
+        CcBuf *bprm = upf(wn), *by0 = L4->buf((size_t)S * D * 4u, CC_DEV), *by1 = L4->buf((size_t)S * D * 4u, CC_DEV);
+        L4->begin(); L4->write(bemb, 0, emb.data(), emb.size()); L4->write(bids, 0, ids.data(), (size_t)S * 4u); L4->submit(1);
+        for (int use_norm : {0, 1}) {
+            setenv("COLI_CUDA_INK2_PREFILL_KV16_DIRECT", "0", 1);
+            int ok0 = L4->begin() && L4->ink2_embd_q8(bemb, bids, bprm, use_norm ? 0 : -1, by0, S, 1e-6f) && L4->submit(1);
+            setenv("COLI_CUDA_INK2_PREFILL_KV16_DIRECT", "1", 1);
+            int ok1 = L4->begin() && L4->ink2_embd_q8(bemb, bids, bprm, use_norm ? 0 : -1, by1, S, 1e-6f) && L4->submit(1);
+            char tag[96]; snprintf(tag, sizeof tag, "embd-q8-0bit norm=%d", use_norm);
+            check_bits(down(by0, 0, (size_t)S * D), down(by1, 0, (size_t)S * D), ok0 && ok1, tag);
+        }
+        CcBuf *eb[] = {bemb, bids, bprm, by0, by1};
+        for (CcBuf *b : eb) L4->free(b);
+    }
+
+    if (saved_kv16_direct.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_KV16_DIRECT");
+    else setenv("COLI_CUDA_INK2_PREFILL_KV16_DIRECT", saved_kv16_direct.c_str(), 1);
+}
+
+static void test_norm_fuse_bits(void) {
+    const int cc_maj = ink2_sm_major();
+    if (cc_maj < 8) {
+        printf("  skip norm-fuse on sm_%d0 (< sm_80)\n", cc_maj);
+        return;
+    }
+    if (L4->ink2_prewarm) L4->ink2_prewarm(1024, 8, 2304, 1152, 128, 24, 128, 4096);
+    const char *orig_norm_fuse = getenv("COLI_CUDA_INK2_PREFILL_NORM_FUSE");
+    std::string saved_norm_fuse = orig_norm_fuse ? orig_norm_fuse : "";
+    const int D = 2304, E = 128, K = 8;
+    const float mix_eps = 1e-6f, norm_eps = 1e-5f, scale = 1.f / sqrtf((float)D);
+
+    auto make_bf16_f32 = [&](int I, int O, float mag) -> ColiCudaTensor * {
+        std::vector<float> w = fvec((size_t)O * I, mag);
+        for (float &v : w) {
+            uint32_t u; memcpy(&u, &v, 4);
+            u &= 0xffff0000u;
+            memcpy(&v, &u, 4);
+        }
+        ColiCudaTensor *t = NULL;
+        if (!coli_cuda_tensor_upload(&t, w.data(), NULL, 0, I, O, 0) || !L4->ink2_f32_bf16_prep(t, w.data())) {
+            printf("  FAIL bf16 prep\n");
+            fails++;
+        }
+        return t;
+    };
+
+    /* 1. mix_2304_evict_k, mix_multi3_norm_evict_k, norm_multi_2304_k<64/128> (h_clamp=0,1,2 + r_out + DISC_X) & loop_prep_pf_4w_k (SWAP_XPRE) */
+    for (int S : {64, 293, 1024}) {
+        const int maxb = 4, nb = 3, nl = 12, blk_slot = 2;
+        std::vector<float> x0 = fvec((size_t)S * D, 1.8f), x1 = fvec((size_t)S * D, 1.6f), x2 = fvec((size_t)S * D, 1.4f);
+        std::vector<float> blk = fvec((size_t)S * maxb * D, 1.5f);
+        std::vector<float> prm = fvec((size_t)(nl * 4 + 8) * D, 1.1f);
+        const int o_n0 = 0, o_n1 = D, o_n2 = 2 * D, o_aq = 3 * D, o_lq = 6 * D;
+        const size_t hb_sz = (size_t)S * D * 2u;
+        std::vector<uint8_t> z_h(hb_sz, 0u);
+
+        auto run_norm = [&](int sw_on, int hc, std::vector<float> &oy, std::vector<float> &oh,
+                            std::vector<float> &om3y, std::vector<float> &om3h, std::vector<float> &orm,
+                            std::vector<float> &onmy, std::vector<float> &onmh, std::vector<float> &onmr) -> int {
+            setenv("COLI_CUDA_INK2_PREFILL_NORM_FUSE", sw_on ? "1" : "0", 1);
+            CcBuf *bx0 = upf(x0), *bx1 = upf(x1), *bx2 = upf(x2), *bblk = upf(blk), *bprm = upf(prm);
+            CcBuf *by0 = L4->buf((size_t)S * D * 4u, CC_DEV), *by1 = L4->buf((size_t)S * D * 4u, CC_DEV), *by2 = L4->buf((size_t)S * D * 4u, CC_DEV);
+            CcBuf *bh0 = L4->buf(hb_sz, CC_DEV), *bh1 = L4->buf(hb_sz, CC_DEV), *bh2 = L4->buf(hb_sz, CC_DEV);
+            CcBuf *brout = L4->buf((size_t)3 * S * 4u, CC_DEV);
+            L4->begin();
+            L4->write(bh0, 0, z_h.data(), hb_sz); L4->write(bh1, 0, z_h.data(), hb_sz); L4->write(bh2, 0, z_h.data(), hb_sz);
+            L4->submit(1);
+            CcInk2Mix mp = {S, D, nb, 0, D, 0, maxb * D, o_aq, 0, D, mix_eps, scale};
+            CcInk2MixMulti mm = {S, D, nb, 3, 0, D, 0, maxb * D, o_aq, D, mix_eps, scale};
+            int ok = L4->begin() && L4->ink2_mix_norm_f16(bx0, bblk, bprm, by0, bh0, 0, hc, &mp, o_n0, norm_eps, 1.f) && L4->submit(1);
+            oy = down(by0, 0, (size_t)S * D);
+            oh = down(bh0, 0, hb_sz / 4u);
+
+            L4->begin();
+            L4->write(bh0, 0, z_h.data(), hb_sz); L4->write(bh1, 0, z_h.data(), hb_sz); L4->write(bh2, 0, z_h.data(), hb_sz);
+            ok = ok && L4->ink2_mix_multi_norm_f16(bx0, bblk, bprm, by0, by1, by2, bh0, 0, bh1, 0, bh2, 0, hc, &mm, o_n0, o_n1, o_n2, norm_eps) &&
+                 L4->ink2_mix_multi_rms(bx0, bblk, bprm, by0, by1, by2, brout, 0, &mm, norm_eps) && L4->submit(1);
+            om3y = down(by1, 0, (size_t)S * D);
+            om3h = down(bh2, 0, hb_sz / 4u);
+            orm  = down(brout, 0, (size_t)3 * S);
+
+            L4->begin();
+            L4->write(bh0, 0, z_h.data(), hb_sz); L4->write(bh1, 0, z_h.data(), hb_sz); L4->write(bh2, 0, z_h.data(), hb_sz);
+            CcInk2NormMulti nm = {S, D, 3, (sw_on && S >= 256) ? CC_NORM_DISC_X : 0, 0, 0, {o_n0, o_n1, o_n2}, norm_eps, 1.f};
+            ok = ok && L4->ink2_norm_multi_r(bx0, bx1, bx2, bprm, by0, by1, by2, bh0, 0, bh1, 0, bh2, 0, hc, brout, 0, &nm) && L4->submit(1);
+            onmy = down(by2, 0, (size_t)S * D);
+            onmh = down(bh1, 0, hb_sz / 4u);
+            onmr = down(brout, 0, (size_t)3 * S);
+
+            CcBuf *all[] = {bx0, bx1, bx2, bblk, bprm, by0, by1, by2, bh0, bh1, bh2, brout};
+            for (CcBuf *b : all) L4->free(b);
+            return ok;
+        };
+
+        for (int hc : {0, 2}) {
+            std::vector<float> oy0, oh0, m3y0, m3h0, rm0, nmy0, nmh0, nmr0;
+            std::vector<float> oy1, oh1, m3y1, m3h1, rm1, nmy1, nmh1, nmr1;
+            int ok0 = run_norm(0, hc, oy0, oh0, m3y0, m3h0, rm0, nmy0, nmh0, nmr0);
+            int ok1 = run_norm(1, hc, oy1, oh1, m3y1, m3h1, rm1, nmy1, nmh1, nmr1);
+            char tag[96];
+            snprintf(tag, sizeof tag, "mix-norm S=%d hc=%d", S, hc);
+            check_bits(oy0, oy1, ok0 && ok1, tag);
+            check_bits(oh0, oh1, ok0 && ok1, tag);
+            snprintf(tag, sizeof tag, "mix3-norm S=%d hc=%d", S, hc);
+            check_bits(m3y0, m3y1, ok0 && ok1, tag);
+            check_bits(m3h0, m3h1, ok0 && ok1, tag);
+            check_bits(rm0, rm1, ok0 && ok1, tag);
+            snprintf(tag, sizeof tag, "norm-multi-r S=%d hc=%d", S, hc);
+            check_bits(nmy0, nmy1, ok0 && ok1, tag);
+            check_bits(nmh0, nmh1, ok0 && ok1, tag);
+            check_bits(nmr0, nmr1, ok0 && ok1, tag);
+        }
+
+        /* loop_prep_pf_4w_k, plain and SWAP_XPRE, bit-identical to the path without it */
+        {
+            CcBuf *bx_ref = upf(x0), *bxp_ref = upf(x1), *bblk = upf(blk), *bprm = upf(prm);
+            CcBuf *bvr0 = L4->buf((size_t)2 * S * D * 4u, CC_DEV), *bmt0 = L4->buf((size_t)12 * nl * S * 4u, CC_DEV);
+            CcBuf *bx_v2 = upf(x1), *bxp_v2 = upf(x0); /* pre-swapped for SWAP_XPRE */
+            CcBuf *bvr1 = L4->buf((size_t)2 * S * D * 4u, CC_DEV), *bmt1 = L4->buf((size_t)12 * nl * S * 4u, CC_DEV);
+            setenv("COLI_CUDA_INK2_PREFILL_NORM_FUSE", "0", 1);
+            int ok0 = L4->begin() && L4->ink2_loop_prep_pf(bx_ref, bxp_ref, bblk, bprm, bvr0, bmt0, S, maxb, blk_slot, nl, o_lq, mix_eps, scale, norm_eps) && L4->submit(1);
+            setenv("COLI_CUDA_INK2_PREFILL_NORM_FUSE", "1", 1);
+            int ok1 = L4->begin() && L4->ink2_loop_prep_pf(bx_v2, bxp_v2, bblk, bprm, bvr1, bmt1, S, maxb, blk_slot | 512, nl, o_lq, mix_eps, scale, norm_eps) && L4->submit(1);
+            char tag[96];
+            snprintf(tag, sizeof tag, "loop-prep-swap S=%d", S);
+            check_bits(down(bx_ref, 0, (size_t)S * D), down(bx_v2, 0, (size_t)S * D), ok0 && ok1, tag);
+            check_bits(down(bvr0, 0, (size_t)2 * S * D), down(bvr1, 0, (size_t)2 * S * D), ok0 && ok1, tag);
+            check_bits(down(bmt0, 0, (size_t)12 * nl * S), down(bmt1, 0, (size_t)12 * nl * S), ok0 && ok1, tag);
+            CcBuf *lb[] = {bx_ref, bxp_ref, bblk, bprm, bvr0, bmt0, bx_v2, bxp_v2, bvr1, bmt1};
+            for (CcBuf *b : lb) L4->free(b);
+        }
+    }
+
+    /* 2. f32t_bf16_noscr_mt_k (NORM_X=false/true), loopgate_mt (BK=32 + SINGLE_3G), & router_fused (NORM_X=false/true) */
+    {
+        ColiCudaTensor *t_s = make_bf16_f32(D, 24, 0.25f);
+        ColiCudaTensor *t_w = make_bf16_f32(D, 32, 0.25f);
+        ColiCudaTensor *t_r = make_bf16_f32(D, E,  0.25f);
+        ColiCudaTensor *t_lg[9];
+        for (int g = 0; g < 3; g++) {
+            t_lg[g * 3 + 0] = make_bf16_f32(2 * D, 64, 0.2f);
+            t_lg[g * 3 + 1] = make_bf16_f32(64, D, 0.2f);
+            t_lg[g * 3 + 2] = make_bf16_f32(64, D, 0.2f);
+        }
+        for (int S : {64, 512, 1024}) {
+            std::vector<float> x = fvec((size_t)S * D, 1.5f), wn = fvec((size_t)2 * D, 1.2f);
+            CcBuf *bx = upf(x), *bwn = upf(wn), *bxn = L4->buf((size_t)S * D * 4u, CC_DEV), *brn = L4->buf((size_t)S * 4u, CC_DEV);
+            CcBuf *by0_s = L4->buf((size_t)S * 24u * 4u, CC_DEV), *by1_s = L4->buf((size_t)S * 24u * 4u, CC_DEV);
+            CcBuf *by0_w = L4->buf((size_t)S * 32u * 4u, CC_DEV), *by1_w = L4->buf((size_t)S * 32u * 4u, CC_DEV);
+            CcBuf *by0_r = L4->buf((size_t)S * E * 4u, CC_DEV),   *by1_r = L4->buf((size_t)S * E * 4u, CC_DEV);
+            CcInk2NormMulti nm1 = {S, D, 1, 0, 0, 0, {0, 0, 0}, norm_eps, 1.f};
+
+            setenv("COLI_CUDA_INK2_PREFILL_NORM_FUSE", "0", 1);
+            int ok0 = L4->begin() &&
+                      L4->ink2_norm_multi(bx, NULL, NULL, bwn, bxn, NULL, NULL, &nm1) &&
+                      (L4->ink2_f32_gemm_pf(t_s, bxn, 0, by0_s, 0, S) == 1) &&
+                      (L4->ink2_f32_gemm_pf(t_w, bxn, 0, by0_w, 0, S) == 1) &&
+                      (L4->ink2_f32_gemm_pf(t_r, bxn, 0, by0_r, 0, S) == 1) &&
+                      L4->submit(1);
+            setenv("COLI_CUDA_INK2_PREFILL_NORM_FUSE", "1", 1);
+            int ok1 = L4->begin() &&
+                      L4->ink2_norm_multi_r(bx, NULL, NULL, bwn, NULL, NULL, NULL, NULL, 0, NULL, 0, NULL, 0, 0, brn, 0, &nm1) &&
+                      (L4->ink2_f32_gemm_norm_pf(t_s, bx, 0, bwn, 0, brn, 0, by1_s, 0, S) == 1) &&
+                      (L4->ink2_f32_gemm_norm_pf(t_w, bx, 0, bwn, 0, brn, 0, by1_w, 0, S) == 1) &&
+                      (L4->ink2_f32_gemm_pf(t_r, bxn, 0, by1_r, 0, S) == 1) &&
+                      L4->submit(1);
+            char tag[96];
+            snprintf(tag, sizeof tag, "gemm-norm-sink S=%d", S);
+            check_bits(down(by0_s, 0, (size_t)S * 24u), down(by1_s, 0, (size_t)S * 24u), ok0 && ok1, tag);
+            snprintf(tag, sizeof tag, "gemm-norm-wp S=%d", S);
+            check_bits(down(by0_w, 0, (size_t)S * 32u), down(by1_w, 0, (size_t)S * 32u), ok0 && ok1, tag);
+            snprintf(tag, sizeof tag, "gemm-mt-router S=%d", S);
+            check_bits(down(by0_r, 0, (size_t)S * E), down(by1_r, 0, (size_t)S * E), ok0 && ok1, tag);
+
+
+            /* Loopgate mt (BK=32 lg_down + XS=4 SINGLE_3G loopgate_32, sliding y0_alias) */
+            {
+                const char *prev_sconv_route = getenv("COLI_CUDA_INK2_PREFILL_SCONV_ROUTE");
+                const std::string saved_sconv_route_lg = prev_sconv_route ? prev_sconv_route : "";
+                setenv("COLI_CUDA_INK2_PREFILL_SCONV_ROUTE", "0", 1);
+                const int nl = 12, r_h_off = 12 * nl * S;
+                std::vector<float> hq_i = fvec((size_t)S * D, 1.3f), vr_i = fvec((size_t)2 * S * D, 1.1f);
+                std::vector<float> meta_i((size_t)(12 * nl + 3) * S, 0.5f);
+                CcBuf *bhq0 = upf(hq_i), *bhk0 = L4->buf((size_t)S * D * 4u, CC_DEV), *bhv0 = L4->buf((size_t)S * D * 4u, CC_DEV);
+                CcBuf *bhq1 = upf(hq_i), *bhk1 = L4->buf((size_t)S * D * 4u, CC_DEV), *bhv1 = L4->buf((size_t)S * D * 4u, CC_DEV);
+                CcBuf *bvr = upf(vr_i), *bmeta = upf(meta_i), *blz = L4->buf((size_t)3 * S * 64u * 4u, CC_DEV);
+                setenv("COLI_CUDA_INK2_PREFILL_NORM_FUSE", "0", 1);
+                int okl0 = L4->begin() &&
+                           (L4->ink2_loopgate_prep_pf(t_lg, 3, nl, 2, 0, bhq0, NULL, NULL, bvr, bmeta, r_h_off, blz, bhq0, bhk0, bhv0, S) == 1) &&
+                           L4->submit(1);
+                setenv("COLI_CUDA_INK2_PREFILL_NORM_FUSE", "1", 1);
+                int okl1 = L4->begin() &&
+                           (L4->ink2_loopgate_prep_pf(t_lg, 3, nl, 2, 0, bhq1, NULL, NULL, bvr, bmeta, r_h_off, blz, bhq1, bhk1, bhv1, S) == 1) &&
+                           L4->submit(1);
+                snprintf(tag, sizeof tag, "loopgate-3g S=%d", S);
+                check_bits(down(bhq0, 0, (size_t)S * D), down(bhq1, 0, (size_t)S * D), okl0 && okl1, tag);
+                check_bits(down(bhk0, 0, (size_t)S * D), down(bhk1, 0, (size_t)S * D), okl0 && okl1, tag);
+                check_bits(down(bhv0, 0, (size_t)S * D), down(bhv1, 0, (size_t)S * D), okl0 && okl1, tag);
+                CcBuf *lgb[] = {bhq0, bhk0, bhv0, bhq1, bhk1, bhv1, bvr, bmeta, blz};
+                for (CcBuf *b : lgb) L4->free(b);
+                if (saved_sconv_route_lg.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_SCONV_ROUTE");
+                else setenv("COLI_CUDA_INK2_PREFILL_SCONV_ROUTE", saved_sconv_route_lg.c_str(), 1);
+            }
+
+            CcBuf *gb[] = {bx, bwn, bxn, brn, by0_s, by1_s, by0_w, by1_w, by0_r, by1_r};
+            for (CcBuf *b : gb) L4->free(b);
+        }
+        coli_cuda_tensor_free(t_s); coli_cuda_tensor_free(t_w); coli_cuda_tensor_free(t_r);
+        for (int g = 0; g < 9; g++) coli_cuda_tensor_free(t_lg[g]);
+    }
+
+    if (saved_norm_fuse.empty()) unsetenv("COLI_CUDA_INK2_PREFILL_NORM_FUSE");
+    else setenv("COLI_CUDA_INK2_PREFILL_NORM_FUSE", saved_norm_fuse.c_str(), 1);
+}
+
+
+
+
+static void test_public_attention(void);
+static void test_public_rows(void);
+static int test_single_fusions(void);
+
 int main(void) {
+#ifdef _WIN32
+    _putenv_s("COLI_CUDA_CHAIN_TEST", "1");
+#else
+    setenv("COLI_CUDA_CHAIN_TEST", "1", 1);
+#endif
+    int dev = 0;
+    if (!coli_cuda_init(&dev, 1)) { printf("cuda-inkc-check: no CUDA device\n"); return 1; }
     T = coli_cuda_chain_ops();
     if (!T || !T->init(0) || !T->ready()) { printf("cuda-inkc-check: no CUDA chain on this machine\n"); return 1; }
     if (T->size < offsetof(ColiCudaChainOps, ink2_dconv) + sizeof T->ink2_dconv || !T->sconv || !T->relattn) {
         printf("cuda-inkc-check: the module has no Inkling ops\n"); return 1;
     }
+    if (coli_cuda_ink2_chain_ops(1u)) { puts("FAIL accepted the incompatible private v1 table"); return 1; }
+    L4 = coli_cuda_ink2_chain_ops(CC_INK2_CHAIN_VERSION);
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    if (L4) { printf("hip-inkc-check: unexpected NVIDIA extension\n"); return 1; }
+    test_public_attention();
+    test_public_rows();
+    printf(fails ? "hip-inkc-check: %d FAILED\n" : "hip-inkc-check: public ops passed\n", fails);
+    return fails ? 1 : 0;
+#endif
+    if (!L4 || L4->size < sizeof *L4) {
+        printf("cuda-inkc-check: missing separate public and private Inkling-2 attention launchers\n"); return 1;
+    }
+    if (getenv("INK2_PF_PROJ_ONLY") && *getenv("INK2_PF_PROJ_ONLY") == '1') {
+        printf("prefill projections/loopgate/mix3norm bit-exact\n");
+        test_pf_proj_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
+    if (getenv("INK2_BF16_ONLY") && *getenv("INK2_BF16_ONLY") == '1') {
+        printf("prefill embd/bf16-f32t/loop-prep bit-exact\n");
+        test_bf16_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
+    if (getenv("INK2_CONV_KV_ONLY") && *getenv("INK2_CONV_KV_ONLY") == '1') {
+        printf("prefill conv-1l/kv-prep-scatter/glob-v8/slid-v6 bit-exact\n");
+        test_conv_kv_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
+    if (getenv("INK2_MOE_TILES_ONLY") && *getenv("INK2_MOE_TILES_ONLY") == '1') {
+        printf("prefill/decode moe-mt16 repack-16x128/simt8/l2-slice bit-exact\n");
+        test_moe_tiles_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
+    if (getenv("INK2_KV16_DIRECT_ONLY") && *getenv("INK2_KV16_DIRECT_ONLY") == '1') {
+        printf("prefill 0-bit embd_q8_fast + kv_prep_w4 + tcv3_ring16 + disc_qg\n");
+        test_kv16_direct_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
+    if (getenv("INK2_NORM_FUSE_ONLY") && *getenv("INK2_NORM_FUSE_ONLY") == '1') {
+        printf("prefill 0-bit mix_evict/norm_2304/loop_prep_4w + norm_x + loopgate_mt + router_fused\n");
+        test_norm_fuse_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
+    test_public_attention();
+    test_public_rows();
+    return test_single_fusions();
+}
+
+static void test_public_attention(void) {
     printf("sconv\n");
     test_sconv(37, 4, 3, 1); test_sconv(6144, 4, 1, 1); test_sconv(9, 1, 2, 2); test_sconv(5, 9, 6, 3);
     printf("relattn\n");
@@ -404,6 +1399,8 @@ int main(void) {
     test_relattn(2, 9, 0, 64, 256, 64, 8, 1);
     test_relattn(1, 1500, 0, 1501, 128, 16, 512, 1);   /* a decode step at 1500 positions: twelve tiles split and joined */
     test_relattn(8, 700, 0, 708, 64, 8, 64, 0);
+}
+static void test_public_rows(void) {
     /* the tiles' blocks: Inkling-2-Mini's heads (24 over 8), one, two and four heads a KV head, a window sliding
      * inside a block over a wrapped ring, the largest head */
     test_relattn_h(37, 0, 0, 64, 128, 16, 64, 1, 24, 8);
@@ -438,6 +1435,22 @@ int main(void) {
     test_mix(1, 64, 0); test_mix(3, 4608, 8); test_mix(2, 300, 15);
     test_clip(3, 4, 128, 1, 2.f); test_clip(2, 2, 16, 0, 0.5f); test_clip(1, 48, 300, 1, 22.6f);
     test_dconv(2, 16, 4, 3, 1); test_dconv(8, 128, 4, 1, 1); test_dconv(1, 8, 9, 5, 4); test_dconv(3, 4, 1, 2, 2);
+}
+static int test_single_fusions(void) {
+    printf("mix bit-exact\n");
+    test_mix_bits();
+    printf("prefill projections/loopgate/mix3norm bit-exact\n");
+    test_pf_proj_bits();
+    printf("prefill embd/bf16-f32t/loop-prep bit-exact\n");
+    test_bf16_bits();
+    printf("prefill conv-1l/kv-prep-scatter/glob-v8/slid-v6 bit-exact\n");
+    test_conv_kv_bits();
+    printf("prefill/decode moe-mt16 repack-16x128/simt8/l2-slice bit-exact\n");
+    test_moe_tiles_bits();
+    printf("prefill 0-bit embd_q8_fast + kv_prep_w4 + tcv3_ring16 + disc_qg\n");
+    test_kv16_direct_bits();
+    printf("prefill 0-bit mix_evict/norm_2304/loop_prep_4w + norm_x + loopgate_mt + router_fused\n");
+    test_norm_fuse_bits();
     printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
     return fails ? 1 : 0;
 }
