@@ -39,6 +39,7 @@
 
 #include "cuda_ink2_chain.h"
 #include "coli_kv_plan.h"
+#include "inkling2_switches.h"   /* the prompt's switches, which the device's code reads too */
 #include "inkling2_cuda_profile.h"   /* the cards and checkpoints the single-conversation forward is on for */
 
 #define INK2CC_HOST 0   /* the host's convolution states are newer than the device's */
@@ -60,7 +61,9 @@ typedef struct {
     int max_t; float **hostK;                  /* the host cache the mirrors copy */
     int maxb, hmax, kvo_max, qo_max, ro_max, dyn_max;
     CcBuf *prm;
-    size_t *o_n1, *o_n2, *o_n3, *o_post, *o_qc, *o_rc, *o_relp, *o_cw[4], *o_aq, *o_mq, *o_rb, o_outq, o_final, o_lq;
+    size_t *o_n1, *o_n2, *o_n3, *o_post, *o_qc, *o_rc, *o_relp, *o_cw[4], *o_aq, *o_mq, *o_rb, o_outq, o_final, o_lq, o_emb_norm;
+    int has_emb_norm, emb_rows, lg_bf16_ok, dense_p16;
+    CcBuf *emb_q8, *ids_up;
     ColiCudaTensor *t_lm, **t_q, **t_k, **t_v, **t_r, **t_o, **t_ag, **t_sink, **t_router, **t_wp[2];
     ColiCudaTensor **t_lg;                     /* the loop's gates, [layer][q, k, v, mlp][down, forget, gain] */
     int NS;                                    /* state layers (n_state): kc, vc, cap, dlo, dhi, o_csd by them */
@@ -291,6 +294,8 @@ static void ink2cc_free_own(Model *m, Ink2CuChain *ch) {
     }
     cc_free(ch->kv_ring_k); ch->kv_ring_k = NULL;
     cc_free(ch->kv_ring_v); ch->kv_ring_v = NULL;
+    cc_free(ch->emb_q8); ch->emb_q8 = NULL; ch->emb_rows = 0; ch->lg_bf16_ok = 0;
+    cc_free(ch->ids_up); ch->ids_up = NULL;
     ch->t_lm = NULL;
     CcBuf **dm[] = {&ch->dm_tab, &ch->dm_ids, &ch->dm_w, &ch->dm_hid, &ch->dm_y, &ch->kvl};
     for (size_t k = 0; k < sizeof dm / sizeof dm[0]; k++) { cc_free(*dm[k]); *dm[k] = NULL; }
@@ -361,9 +366,12 @@ static ColiCudaTensor *ink2cc_mat(Wt *w, int I, int O) {
     return t;
 }
 /* an f32 matrix [O][I] of the chain's own (the router, the sinks, the dynamic taps' projections, the loop's gates) */
-static int ink2cc_f32(ColiCudaTensor **t, const float *w, int I, int O) {
-    return w && coli_cuda_tensor_upload(t, w, NULL, 0, I, O, g_ink_cuda_dev);
+static int ink2cc_f32(Ink2CuChain *ch, ColiCudaTensor **t, const float *w, int I, int O) {
+    if (!w || !coli_cuda_tensor_upload(t, w, NULL, 0, I, O, g_ink_cuda_dev)) return 0;
+    if (ch->single && ink2_prefill_bf16_on() && (cc_ink2_l4_caps() & CC_INK2_L4_PF_BF16)) (void)cc_ink2_f32_bf16_prep(*t, w);
+    return 1;
 }
+
 
 /* The model's parameters on the device, its tensors resolved; NULL = the chain cannot run. */
 static Ink2CuChain *ink2cc_setup(Model *m) {
@@ -378,6 +386,7 @@ static Ink2CuChain *ink2cc_setup(Model *m) {
         return NULL;
     }
     const char *what = NULL;
+    ch->lg_bf16_ok = (ch->single && c->loop_p > 1 && ink2_prefill_bf16_on() && (cc_ink2_l4_caps() & CC_INK2_L4_PF_BF16)) ? 1 : 0;
     for (int i = 0; i < L && !what; i++) {
         Layer *l = &m->L[i]; Ink2Layer *x2 = l->x2;
         int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i), kvo = KV * hd;
@@ -385,17 +394,21 @@ static Ink2CuChain *ink2cc_setup(Model *m) {
             !(ch->t_v[i] = ink2cc_mat(&l->v, D, kvo)) || !(ch->t_r[i] = ink2cc_mat(&l->r, D, H * dr)) ||
             !(ch->t_o[i] = ink2cc_mat(&l->o, H * hd, D)) || !(ch->t_ag[i] = ink2cc_mat(&l->ag, D, H * hd)))
             what = "an attention matrix";
-        else if (!ink2cc_f32(&ch->t_sink[i], x2->sink, D, H)) what = "a sink projection";
-        else if (!ink2cc_f32(&ch->t_router[i], l->router, D, E)) what = "the router";
-        else if (!c->local[i] && (!ink2cc_f32(&ch->t_wp[0][i], x2->k_wp, D, KV * CK) ||
-                                  !ink2cc_f32(&ch->t_wp[1][i], x2->v_wp, D, KV * CK)))
+        else if (!ink2cc_f32(ch, &ch->t_sink[i], x2->sink, D, H)) what = "a sink projection";
+        else if (!ink2cc_f32(ch, &ch->t_router[i], l->router, D, E)) what = "the router";
+        else if (!c->local[i] && (!ink2cc_f32(ch, &ch->t_wp[0][i], x2->k_wp, D, KV * CK) ||
+                                  !ink2cc_f32(ch, &ch->t_wp[1][i], x2->v_wp, D, KV * CK)))
             what = "a dynamic convolution's projection";
         else if (c->loop_p > 1 && i >= c->loop_s && i < c->loop_e)
             for (int g = 0; g < 4 && !what; g++) {
                 ColiCudaTensor **t = &ch->t_lg[((size_t)i * 4 + g) * 3];
-                if (!ink2cc_f32(&t[0], x2->lg_down[g], 2 * D, c->loop_r) || !ink2cc_f32(&t[1], x2->lg_fgt[g], c->loop_r, D) ||
-                    !ink2cc_f32(&t[2], x2->lg_gain[g], c->loop_r, D))
+                if (!ink2cc_f32(ch, &t[0], x2->lg_down[g], 2 * D, c->loop_r) || !ink2cc_f32(ch, &t[1], x2->lg_fgt[g], c->loop_r, D) ||
+                    !ink2cc_f32(ch, &t[2], x2->lg_gain[g], c->loop_r, D))
                     what = "a loop gate";
+                else if (ch->lg_bf16_ok && (!cc_ink2_f32_bf16_prep(t[0], x2->lg_down[g]) ||
+                                            !cc_ink2_f32_bf16_prep(t[1], x2->lg_fgt[g]) ||
+                                            !cc_ink2_f32_bf16_prep(t[2], x2->lg_gain[g])))
+                    ch->lg_bf16_ok = 0;
             }
     }
     if (!what && !(ch->t_lm = ink2cc_mat(&m->lm_head, D, c->unpad_vocab))) what = "lm_head";
@@ -430,6 +443,7 @@ static Ink2CuChain *ink2cc_setup(Model *m) {
     ch->o_outq = n; n += D;
     ch->o_final = n; n += D;
     ch->o_lq = n; if (c->loop_p > 1) n += (size_t)(c->loop_e - c->loop_s) * 4 * D;
+    ch->o_emb_norm = n; ch->has_emb_norm = ch->single && m->embed_norm != NULL; if (ch->has_emb_norm) n += D;
     float *arena = calloc(n, sizeof(float));
     if (!arena) { ink2cc_free_own(m, ch); return NULL; }
     for (int i = 0; i < L; i++) {
@@ -457,6 +471,7 @@ static Ink2CuChain *ink2cc_setup(Model *m) {
     memcpy(arena + ch->o_outq, m->x2_out_query, D * sizeof(float));
     memcpy(arena + ch->o_final, m->final_norm, D * sizeof(float));
     if (c->loop_p > 1) memcpy(arena + ch->o_lq, m->x2_loopq, (size_t)(c->loop_e - c->loop_s) * 4 * D * sizeof(float));
+    if (ch->has_emb_norm) memcpy(arena + ch->o_emb_norm, m->embed_norm, D * sizeof(float));
     ch->prm = cc_buf(n * sizeof(float), CC_DEV);
     int ok = ch->prm && cc_begin() && cc_write(ch->prm, 0, arena, n * sizeof(float)) && cc_submit(1);
     free(arena);
@@ -466,16 +481,30 @@ static Ink2CuChain *ink2cc_setup(Model *m) {
     for (int v = 0; v < ch->NS; v++)
         for (int b = 0; b < 4; b++) { ch->o_csd[(size_t)b * ch->NS + v] = ch->csd_n; ch->csd_n += (size_t)ink_cs_cells(c, b, v); }
     if (!(ch->rings = cc_buf((ch->csd_n ? ch->csd_n : 1) * sizeof(float), CC_DEV))) { ink2cc_free_own(m, ch); return NULL; }
-    ch->cs_where = INK2CC_HOST; ch->host_zero = 0;
-    {
-        const char *ge = getenv("INK2_CC_GRAPH");
-        const int g_want = !(ge && *ge == '0');
+    ch->cs_where = INK2CC_HOST; ch->host_zero = (m->kv_len == 0 && !m->kvp.tainted);
+    if (!ch->single) {
+        const int g_want = ink2cc_graph_wanted();
         const int lp = c->loop_p > 1, ls = lp ? c->loop_s : L, le = lp ? c->loop_e : L;
         ch->g_steps = L + (lp ? (c->loop_p - 1) * (le - ls) : 0);
         if (g_want && cc_graph_ready() && cc_dev_addr_ready()) {
             ch->gr = calloc((size_t)ch->g_steps * INK2G_SEGS * INK2G_WAYS, sizeof *ch->gr);
             ch->gr_full = calloc(INK2G_FULL_WAYS, sizeof *ch->gr_full);
             if (ch->gr) ch->g_on = 1;
+        }
+    }
+    if (ch->single && ink2_prefill_bf16_on() && (cc_ink2_l4_caps() & CC_INK2_L4_PF_BF16) && D == 2304 &&
+        m->embed.gq && m->embed.gqt == 8 && m->embed.qn >= 2448 && (m->embed.qn % 2448) == 0) {
+        const int emb_rows = (int)(m->embed.qn / 2448);
+        const size_t emb_bytes = (size_t)emb_rows * 2448u;
+        size_t free_b = 0, tot_b = 0;
+        if (coli_cuda_mem_info(g_ink_cuda_dev, &free_b, &tot_b) && free_b > emb_bytes + (512ULL << 20)) {
+            CcBuf *eb = cc_buf(emb_bytes, CC_DEV);
+            if (eb && cc_begin() && cc_write(eb, 0, m->embed.gq, emb_bytes) && cc_submit(1)) {
+                ch->emb_q8 = eb;
+                ch->emb_rows = emb_rows;
+            } else {
+                cc_free(eb);
+            }
         }
     }
     ch->ok = 1;

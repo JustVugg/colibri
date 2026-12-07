@@ -12,6 +12,34 @@
 /* ---- the backend's entry points ------------------------------------------------------------------ */
 
 
+extern "C" int coli_cuda_ink2_qkrvag_pf_async(ColiCudaTensor *tq, ColiCudaTensor *tk, ColiCudaTensor *tv,
+                                              ColiCudaTensor *tr, ColiCudaTensor *tag,
+                                              const float *xq, const float *xk, const float *xv,
+                                              float *yq, float *yk, float *yv, float *yr, float *ygt, int S, void *stream);
+extern "C" int coli_cuda_ink2_qkrvag_f16x_ok(ColiCudaTensor *tq, ColiCudaTensor *tk, ColiCudaTensor *tv,
+                                             ColiCudaTensor *tr, ColiCudaTensor *tag, int S);
+extern "C" int coli_cuda_ink2_qkrvag_f16x_pf_async(ColiCudaTensor *tq, ColiCudaTensor *tk, ColiCudaTensor *tv,
+                                                   ColiCudaTensor *tr, ColiCudaTensor *tag,
+                                                   const void *xhq, const void *xhk, const void *xhv,
+                                                   float *yq, float *yk, float *yv, float *yr, float *ygt, int S, void *stream);
+extern "C" int coli_cuda_ink2_q8_f16x_ok(ColiCudaTensor *t, int S);
+extern "C" int coli_cuda_ink2_q8_gemm_f16x_pf_async(ColiCudaTensor *t, const void *xh_in, float *y, int S, void *stream);
+extern "C" int coli_cuda_ink2_loopgate_pf_async(ColiCudaTensor *tdown, ColiCudaTensor *tf, ColiCudaTensor *tg,
+                                                const float *h, const float *msg, float *lz, float *y,
+                                                int S, float eps, void *stream);
+extern "C" int coli_cuda_ink2_f32_gemm_pf_async(ColiCudaTensor *t, const float *x, float *y, int S, void *stream);
+extern "C" int coli_cuda_ink2_f32_gemm_norm_pf_async(ColiCudaTensor *t, const float *x,
+                                                     const float *w_norm, const float *r_norm,
+                                                     float *y, int S, void *stream);
+extern "C" int coli_cuda_ink2_f32_gemm_norm3_pf_async(ColiCudaTensor *const t[3], const float *const x[3],
+                                                      const float *const w_norm[3], const float *const r_norm[3],
+                                                      float *const y[3], int S, void *stream);
+extern "C" int coli_cuda_ink2_f32_bf16_prep(ColiCudaTensor *t, const float *host_w);
+extern "C" const uint16_t *coli_cuda_ink2_exact_bf16(const ColiCudaTensor *t);
+extern "C" int coli_cuda_ink2_loopgate_prep_pf_async(ColiCudaTensor *const *t_lg, int n_gates, int n_layers, int l_idx, int gate0,
+                                                     const float *h0, const float *h1, const float *h2,
+                                                     const float *vr_buf, const float *meta_buf, int r_h_off,
+                                                     float *lz_buf, float *y0, float *y1, float *y2, int S, void *stream);
 extern "C" int coli_cuda_ink2_expert_repack_async(int device, CcExpert *tabh, const int *fmts, const int *fmtds,
                                                   const char *dm_on, int n_layers, int E, int D, int I,
                                                   int target_planar, void *stream);

@@ -6,6 +6,7 @@
 
 #include "backend_gpu_compat.h"
 #include "cuda_bd.cuh"        /* a GGUF's block formats: fmt 100 + ggml type (blockdec_host.h's table) */
+#include "inkling2_switches.h" /* Inkling-2's prompt switches: ink2_sem_alloc, the backend_cuda_ink2_*.cuh files */
 #include "ledger_map.h"       /* LEDGER_OUT: the memory map and the window Ledger reads */
 #if !(defined(__HIP_PLATFORM_AMD__) || defined(__HIP__))
 #include <cuda_profiler_api.h>
@@ -76,6 +77,8 @@ static void ragged_kv_clear(RaggedKVEntry *e) {
 struct ColiCudaTensor {
     void *weights;
     float *scales;
+    uint16_t *w_bf16;          /* an optional exact BF16 copy, for Inkling-2's fmt 0 prompt GEMMs */
+    uint16_t *w_bf16_mt;       /* the BF16 copy in 16x16 micro-tiles, columns permuted [0,4,1,5,2,6,3,7] */
     size_t weight_bytes;
     int fmt, I, O, device;
     int gs;                    /* quant group size; 0 = per-row scales (#334) */
@@ -171,7 +174,9 @@ typedef struct {
     char *moe_stage; size_t moe_stage_slot; int moe_stage_n;   /* coli_cuda_moe_stage: a decode step's host experts' copies */
     struct { cudaStream_t st; void *p; size_t cap; } skp[8];   /* gemv_i8_w4's split partials, a buffer a stream (gemv_sk_part; CUDA: COLI_CUDA_SK_PART=1) */
     struct { cudaStream_t st; void *p; size_t cap; } hcgp[8];  /* persistent per-stream hcg_part scratch (NVFP4) */
+    int ink2_persist_scr;                                      /* opt-in persistent hcg_part_buf for Inkling-2 dense hcm_gemm/f32t_gemm (0 for Qwen3.6) */
     void *ink2_dec_xq; size_t ink2_dec_xq_cap;                 /* dedicated 32 KiB quant scratch for Inkling-2 S=1 decode (isolated from g_bd_xq) */
+    unsigned *ink2_sem; size_t ink2_sem_cap, ink2_sem_cur;     /* the self-resetting semaphores of the split-K in L2 */
     void *ink2_pf_l2_arena; size_t ink2_pf_l2_cap;             /* one arena [dG | dY_slice | xh] kept in L2 */
     size_t ink2_l2_persist_max, ink2_l2_win_max, ink2_l2_total, ink2_l2_limit_set;
     void *ink2_l2_win_ptr; size_t ink2_l2_win_bytes; cudaStream_t ink2_l2_win_st; int ink2_l2_win_miss;
@@ -2068,8 +2073,11 @@ extern "C" void coli_cuda_shutdown(void) {
                 ctx->hcgp[b] = {nullptr, nullptr, 0};
             }
         }
+        ctx->ink2_persist_scr = 0;
         if (ctx->ink2_dec_xq) cudaFree(ctx->ink2_dec_xq);
         ctx->ink2_dec_xq = nullptr; ctx->ink2_dec_xq_cap = 0;
+        if (ctx->ink2_sem) cudaFree(ctx->ink2_sem);
+        ctx->ink2_sem = nullptr; ctx->ink2_sem_cap = ctx->ink2_sem_cur = 0;
         if (ctx->host_x) cudaFreeHost(ctx->host_x);
         if (ctx->host_y) cudaFreeHost(ctx->host_y);
         if (ctx->host_kv) cudaFreeHost(ctx->host_kv);
@@ -3984,6 +3992,8 @@ extern "C" void coli_cuda_tensor_free(ColiCudaTensor *tensor) {
     }
     if (tensor->weights&&tensor->weights_owned) cudaFree(tensor->weights);
     if (tensor->scales) cudaFree(tensor->scales);
+    if (tensor->w_bf16) cudaFree(tensor->w_bf16);
+    if (tensor->w_bf16_mt) cudaFree(tensor->w_bf16_mt);
     for(int i=0;i<tensor->ragged_count;i++)ragged_kv_clear(&tensor->ragged[i]);
     std::free(tensor);
 }
@@ -5383,6 +5393,208 @@ static void hcg_part_sum(const HcgPart &h, float *y, int S, int O, cudaStream_t 
 #endif
 }
 #if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))   /* HIP has no carveout attribute; hcm_gemm is off there */
+static unsigned *ink2_sem_alloc(DeviceContext *ctx, size_t n_tiles) {
+    constexpr size_t SEM_RING = 32768;
+    if (!ink2_prefill_bf16_on() || !ctx || n_tiles == 0) return nullptr;
+    const size_t cap = n_tiles > SEM_RING ? ((n_tiles + 4095u) & ~(size_t)4095u) : SEM_RING;
+    if (!ctx->ink2_sem || ctx->ink2_sem_cap < cap) {
+        if (ctx->ink2_sem) {
+            (void)cudaDeviceSynchronize();
+            cudaFree(ctx->ink2_sem);
+            ctx->ink2_sem = nullptr; ctx->ink2_sem_cap = ctx->ink2_sem_cur = 0;
+        }
+        unsigned *p = nullptr;
+        if (cudaMalloc(&p, cap * sizeof(unsigned)) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+        if (cudaMemset(p, 0, cap * sizeof(unsigned)) != cudaSuccess) { (void)cudaGetLastError(); cudaFree(p); return nullptr; }
+        ctx->ink2_sem = p; ctx->ink2_sem_cap = cap; ctx->ink2_sem_cur = 0;
+    }
+    const size_t step = (n_tiles + 31u) & ~(size_t)31u;
+    if (ctx->ink2_sem_cur + step > ctx->ink2_sem_cap) ctx->ink2_sem_cur = 0;
+    unsigned *ret = ctx->ink2_sem + ctx->ink2_sem_cur;
+    ctx->ink2_sem_cur += step;
+    return ret;
+}
+
+template<int THREADS, int BM, int BN>
+__device__ __forceinline__ void ink2_last_cta_sum_l2(float *__restrict__ y, int ldy, int m0, int M, int n0, int O,
+                                                     float *__restrict__ tile_part, int ns, unsigned *__restrict__ sem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __shared__ int s_last;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned prev;
+        asm volatile("atom.global.acq_rel.gpu.inc.u32 %0, [%1], %2;\n"
+                     : "=r"(prev) : "l"(sem_ptr), "r"((unsigned)(ns - 1)) : "memory");
+        s_last = (prev == (unsigned)(ns - 1));
+    }
+    __syncthreads();
+    if (!s_last) return;
+    constexpr int TILE_ELEMS = BM * BN;
+    const int tid = (int)threadIdx.x;
+    if ((O & 1) == 0 && (ldy & 1) == 0 && (((uintptr_t)y & 7u) == 0)) {
+        for (int idx2 = tid * 2; idx2 < M * BN; idx2 += THREADS * 2) {
+            const int r = idx2 / BN, cl = idx2 - r * BN, c = n0 + cl;
+            if (c + 1 < O) {
+                float2 v = *reinterpret_cast<const float2 *>(tile_part + idx2);
+                for (int z = 1; z < ns; z++) {
+                    const float2 vz = *reinterpret_cast<const float2 *>(tile_part + (size_t)z * TILE_ELEMS + idx2);
+                    v.x += vz.x; v.y += vz.y;
+                }
+                *reinterpret_cast<float2 *>(y + (size_t)(m0 + r) * ldy + c) = v;
+            } else if (c < O) {
+                float v = tile_part[idx2];
+                for (int z = 1; z < ns; z++) v += tile_part[(size_t)z * TILE_ELEMS + idx2];
+                y[(size_t)(m0 + r) * ldy + c] = v;
+            }
+        }
+    } else {
+        for (int idx = tid; idx < M * BN; idx += THREADS) {
+            const int r = idx / BN, cl = idx - r * BN, c = n0 + cl;
+            if (c < O) {
+                float v = tile_part[idx];
+                for (int z = 1; z < ns; z++) v += tile_part[(size_t)z * TILE_ELEMS + idx];
+                y[(size_t)(m0 + r) * ldy + c] = v;
+            }
+        }
+    }
+#if __CUDA_ARCH__ >= 800
+    __syncthreads();
+    const size_t total_bytes = (size_t)ns * TILE_ELEMS * sizeof(float);
+    char *base_p = reinterpret_cast<char *>(tile_part);
+    for (size_t b = (size_t)tid * 128u; b < total_bytes; b += (size_t)THREADS * 128u) {
+        char *line = base_p + b;
+        asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(line) : "memory");
+    }
+#endif
+#else
+    (void)y; (void)ldy; (void)m0; (void)M; (void)n0; (void)O; (void)tile_part; (void)ns; (void)sem_ptr;
+#endif
+}
+
+/* the split-K reduction from L2 with its slices loaded ahead (float2 loads in parallel over ns <= 8 slices),
+ * summed left to right in FP32 as before, then __syncthreads() and an L2 discard: bit-identical */
+template<int THREADS, int BM, int BN>
+__device__ __forceinline__ void ink2_last_cta_sum_l2_pre(float *__restrict__ y, int ldy, int m0, int M, int n0, int O,
+                                                         float *__restrict__ tile_part, int ns, unsigned *__restrict__ sem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __shared__ int s_last;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned prev;
+        asm volatile("atom.global.acq_rel.gpu.inc.u32 %0, [%1], %2;\n"
+                     : "=r"(prev) : "l"(sem_ptr), "r"((unsigned)(ns - 1)) : "memory");
+        s_last = (prev == (unsigned)(ns - 1));
+    }
+    __syncthreads();
+    if (!s_last) return;
+    constexpr int TILE_ELEMS = BM * BN;
+    const int tid = (int)threadIdx.x;
+    if ((BN & 3) == 0 && (O & 3) == 0 && (ldy & 3) == 0 && (((uintptr_t)y & 15u) == 0) && (((uintptr_t)tile_part & 15u) == 0) && ns <= 8) {
+        for (int idx4 = tid * 4; idx4 < M * BN; idx4 += THREADS * 4) {
+            const int r = idx4 / BN, cl = idx4 - r * BN, c = n0 + cl;
+            if (c + 3 < O) {
+                float4 vz[8];
+                #pragma unroll
+                for (int z = 0; z < 8; z++) {
+                    if (z < ns) vz[z] = *reinterpret_cast<const float4 *>(tile_part + (size_t)z * TILE_ELEMS + idx4);
+                }
+                float4 v = vz[0];
+                #pragma unroll
+                for (int z = 1; z < 8; z++) {
+                    if (z < ns) { v.x += vz[z].x; v.y += vz[z].y; v.z += vz[z].z; v.w += vz[z].w; }
+                }
+                *reinterpret_cast<float4 *>(y + (size_t)(m0 + r) * ldy + c) = v;
+            }
+        }
+    } else if ((O & 1) == 0 && (ldy & 1) == 0 && (((uintptr_t)y & 7u) == 0) && ns <= 8) {
+        for (int idx2 = tid * 2; idx2 < M * BN; idx2 += THREADS * 2) {
+            const int r = idx2 / BN, cl = idx2 - r * BN, c = n0 + cl;
+            if (c + 1 < O) {
+                float2 vz[8];
+                #pragma unroll
+                for (int z = 0; z < 8; z++) {
+                    if (z < ns) vz[z] = *reinterpret_cast<const float2 *>(tile_part + (size_t)z * TILE_ELEMS + idx2);
+                }
+                float2 v = vz[0];
+                #pragma unroll
+                for (int z = 1; z < 8; z++) {
+                    if (z < ns) { v.x += vz[z].x; v.y += vz[z].y; }
+                }
+                *reinterpret_cast<float2 *>(y + (size_t)(m0 + r) * ldy + c) = v;
+            } else if (c < O) {
+                float v = tile_part[idx2];
+                for (int z = 1; z < ns; z++) v += tile_part[(size_t)z * TILE_ELEMS + idx2];
+                y[(size_t)(m0 + r) * ldy + c] = v;
+            }
+        }
+    } else {
+        for (int idx = tid; idx < M * BN; idx += THREADS) {
+            const int r = idx / BN, cl = idx - r * BN, c = n0 + cl;
+            if (c < O) {
+                float v = tile_part[idx];
+                for (int z = 1; z < ns; z++) v += tile_part[(size_t)z * TILE_ELEMS + idx];
+                y[(size_t)(m0 + r) * ldy + c] = v;
+            }
+        }
+    }
+#if __CUDA_ARCH__ >= 800
+    __syncthreads();
+    const size_t total_bytes = (size_t)ns * TILE_ELEMS * sizeof(float);
+    char *base_p = reinterpret_cast<char *>(tile_part);
+    for (size_t b = (size_t)tid * 128u; b < total_bytes; b += (size_t)THREADS * 128u) {
+        char *line = base_p + b;
+        asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(line) : "memory");
+    }
+#endif
+#else
+    (void)y; (void)ldy; (void)m0; (void)M; (void)n0; (void)O; (void)tile_part; (void)ns; (void)sem_ptr;
+#endif
+}
+
+template<int BM, bool P16 = false>
+__global__ static void __launch_bounds__(256, (HcmTile<BM, 128>::MINB))
+hcm_dense_q8_l2sk_k(float *__restrict__ y, float *__restrict__ part, unsigned *__restrict__ sem,
+                    const __half *__restrict__ xh, const bd_u32 *__restrict__ w,
+                    int rw, int S, int I, int O, int kc, int ns) {
+    COLI_PDL_WAIT();
+    const int bx = (int)blockIdx.x, by = (int)blockIdx.y, bz = (int)blockIdx.z;
+    const int m0 = by * BM, M = S - m0 < BM ? S - m0 : BM, n0 = bx * 128, kb0 = bz * kc;
+    const int nk = (I - kb0 < kc ? I - kb0 : kc) / HCM_BK;
+    const bool sk = (ns > 1 && sem != nullptr);
+    const size_t tile_id = (size_t)by * gridDim.x + (size_t)bx;
+    float *tile_part = sk ? (part + tile_id * (size_t)ns * (BM * 128)) : nullptr;
+    float *ydst = sk ? (tile_part + (size_t)bz * (BM * 128)) : (ns > 1 ? (part + (size_t)bz * S * O) : y);
+    HcmArgs A = {ydst, sk ? 128 : O, nullptr, xh, I, nullptr, m0, M, n0, kb0, nk, w, nullptr, rw, O, nullptr, nullptr, 0.f, sk};
+    hcm_body<8, BM, 128, false, false, true, false, P16>(A);
+    if (sk) ink2_last_cta_sum_l2<256, BM, 128>(y, O, m0, M, n0, O, tile_part, ns, sem + tile_id);
+}
+
+template<int BM>
+static void hcm_q8_l2sk_launch(dim3 g, cudaStream_t st, float *y, float *part, unsigned *sem,
+                               const __half *xh, const bd_u32 *w, int rw, int S, int I, int O, int kc, int ns, bool p16 = false) {
+    constexpr int smem = HcmTile<BM, 128>::SMEM;
+    static unsigned set0 = 0, set1 = 0;
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    if (p16) {
+        if (dev < 32 && !(set1 & (1u << dev))) {
+            cudaFuncSetAttribute(hcm_dense_q8_l2sk_k<BM, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+            cudaFuncSetAttribute(hcm_dense_q8_l2sk_k<BM, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void)cudaGetLastError();
+            set1 |= 1u << dev;
+        }
+        coli_launch(hcm_dense_q8_l2sk_k<BM, true>, g, 256, smem, st, y, part, sem, xh, w, rw, S, I, O, kc, ns);
+    } else {
+        if (dev < 32 && !(set0 & (1u << dev))) {
+            cudaFuncSetAttribute(hcm_dense_q8_l2sk_k<BM, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+            cudaFuncSetAttribute(hcm_dense_q8_l2sk_k<BM, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void)cudaGetLastError();
+            set0 |= 1u << dev;
+        }
+        coli_launch(hcm_dense_q8_l2sk_k<BM, false>, g, 256, smem, st, y, part, sem, xh, w, rw, S, I, O, kc, ns);
+    }
+}
+
 template<int T, int BM, int BN, bool GLU = false>
 static void hcm_launch(dim3 g, cudaStream_t st, float *y, const __half *xh, const bd_u32 *w, int rw, int S, int I, int O, int kc,
                        const bd_u32 *wu = nullptr, const bd_u32 *tab = nullptr) {
@@ -5446,36 +5658,72 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     int kc = ((I + ns - 1) / ns + 255) / 256 * 256;   /* a split: whole blocks of 256 */
     if (kc > I) kc = I;
     ns = (I + kc - 1) / kc;
-    size_t n = (size_t)S * I, part = ns > 1 ? (size_t)ns * S * O * sizeof(float) : 0;
+    int launch_tile = tile;
+    /* Inkling-2 only (ctx->ink2_persist_scr, 0 for Qwen3.6): keep dev's (ns, kc), so the sums stay bit-identical,
+     * and take Q8_0 128x128 tiles (two blocks an SM) instead of 256x128 when 256x128 would not fill one wave
+     * (O 3072x2304 at S = 512: 36 blocks for 58 SMs) or would leave a long tail (S = 1024: 72 blocks). */
+    if (ctx->ink2_persist_scr && tt == 8 && !ftile && !glu && tile == 3 && ctx->sms > 0) {
+        const long long tot_blk = blocks * ns;
+        const long long rem = tot_blk % ctx->sms;
+        if ((tot_blk < ctx->sms) || (tot_blk > ctx->sms && rem > 0 && rem < ctx->sms / 2))
+            launch_tile = 1;
+    }
+    if (t->planar == 16 && launch_tile == 2) launch_tile = 1;
+    const int BMl = launch_tile == 3 ? 256 : launch_tile == 4 ? 64 : 128, BNl = launch_tile == 2 ? 256 : 128;
+    dim3 gq((unsigned)((OB + BNl - 1) / BNl), (unsigned)((S + BMl - 1) / BMl), (unsigned)ns);
+    const bool force_p16 = (t->planar == 16);
+    const bool want_l2sk = (ctx->ink2_persist_scr || force_p16) && tt == 8 && !glu && BNl == 128 && (O & 127) == 0;
+    const size_t n_tiles = (size_t)gq.x * (size_t)gq.y;
+    unsigned *sem = (want_l2sk && ns > 1) ? ink2_sem_alloc(ctx, n_tiles) : nullptr;
+    const bool use_l2sk = want_l2sk && (ns == 1 || sem != nullptr || force_p16);
+    size_t n = (size_t)S * I;
+    size_t part = ns > 1 ? ((use_l2sk && sem != nullptr) ? n_tiles * (size_t)ns * (size_t)(BMl * 128) * sizeof(float)
+                                                         : (size_t)ns * S * O * sizeof(float))
+                         : 0;
+    const size_t need = n * 2 + part + 256;
     void *scr = NULL;
-    if (cudaMallocAsync(&scr, n * 2 + part + 256, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    int scr_own = 0;
+    if (ctx->ink2_persist_scr) {
+        scr = hcg_part_buf(ctx, st, need);
+        if (scr) scr_own = 1;
+    }
+    if (!scr && cudaMallocAsync(&scr, need, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
     long long n4 = (long long)(n / 4);
     hcm_half_k<<<(unsigned)((n4 + 255) / 256), 256, 0, st>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<uint2 *>(scr), n4);
     float *yp = ns > 1 ? reinterpret_cast<float *>((char *)scr + ((n * 2 + 255) / 256) * 256) : y;
-    dim3 gq((unsigned)((OB + BNt - 1) / BNt), (unsigned)((S + BMt - 1) / BMt), (unsigned)ns);
     const bd_u32 *wv = (const bd_u32 *)t->weights, *wuv = glu ? (const bd_u32 *)tu->weights : nullptr;
     const __half *xh = (const __half *)scr;
-    #define HCM_GO2(BM_, BN_, G_) do { switch (tt) { \
-        case 1: hcm_launch<1, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
-        case 30: hcm_launch<30, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
-        case 8: hcm_launch<8, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
-        case 12: hcm_launch<12, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
-        case 13: hcm_launch<13, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
-        case 23: hcm_launch<23, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
-        case 20: hcm_launch<20, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
-        case 21: hcm_launch<21, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv, bd_table(ctx)); break; \
-        case 42: hcm_launch<42, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
-        default: hcm_launch<14, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; } } while (0)
-    #define HCM_GO(BM_, BN_) do { if (glu) HCM_GO2(BM_, BN_, true); else HCM_GO2(BM_, BN_, false); } while (0)
-    if (tile == 3) HCM_GO(256, 128); else if (tile == 2) HCM_GO(128, 256); else if (tile == 4) HCM_GO(64, 128); else HCM_GO(128, 128);
-    #undef HCM_GO
-    #undef HCM_GO2
-    if (ns > 1) {
-        long long ny = (long long)S * O;
-        hcm_sum_k<<<(unsigned)((ny + 255) / 256), 256, 0, st>>>(y, yp, ny, ns);
+    if (use_l2sk) {
+        if (launch_tile == 3)      hcm_q8_l2sk_launch<256>(gq, st, y, yp, sem, xh, wv, t->row_words, S, I, O, kc, ns, force_p16);
+        else if (launch_tile == 4) hcm_q8_l2sk_launch<64>(gq, st, y, yp, sem, xh, wv, t->row_words, S, I, O, kc, ns, force_p16);
+        else                       hcm_q8_l2sk_launch<128>(gq, st, y, yp, sem, xh, wv, t->row_words, S, I, O, kc, ns, force_p16);
+        if (ns > 1 && sem == nullptr) {
+            long long ny = (long long)S * O;
+            hcm_sum_k<<<(unsigned)((ny + 255) / 256), 256, 0, st>>>(y, yp, ny, ns);
+        }
+    } else {
+        #define HCM_GO2(BM_, BN_, G_) do { switch (tt) { \
+            case 1: hcm_launch<1, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
+            case 30: hcm_launch<30, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
+            case 8: hcm_launch<8, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
+            case 12: hcm_launch<12, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
+            case 13: hcm_launch<13, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
+            case 23: hcm_launch<23, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
+            case 20: hcm_launch<20, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
+            case 21: hcm_launch<21, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv, bd_table(ctx)); break; \
+            case 42: hcm_launch<42, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
+            default: hcm_launch<14, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; } } while (0)
+        #define HCM_GO(BM_, BN_) do { if (glu) HCM_GO2(BM_, BN_, true); else HCM_GO2(BM_, BN_, false); } while (0)
+        if (launch_tile == 3) HCM_GO(256, 128); else if (launch_tile == 2) HCM_GO(128, 256); else if (launch_tile == 4) HCM_GO(64, 128); else HCM_GO(128, 128);
+        #undef HCM_GO
+        #undef HCM_GO2
+        if (ns > 1) {
+            long long ny = (long long)S * O;
+            hcm_sum_k<<<(unsigned)((ny + 255) / 256), 256, 0, st>>>(y, yp, ny, ns);
+        }
     }
     cudaError_t le = cudaGetLastError();
-    (void)cudaFreeAsync(scr, st);
+    if (!scr_own) (void)cudaFreeAsync(scr, st);
     return cuda_ok(le, "f16 block gemm launch");
 #endif
 }
@@ -6031,8 +6279,14 @@ static int f32t_gemm(DeviceContext *ctx, float *y, const float *x, const float *
     ns = (I + kc - 1) / kc;
     float *yp = y;
     void *scr = NULL;
+    int scr_own = 0;
     if (ns > 1) {
-        if (cudaMallocAsync(&scr, (size_t)ns * S * O * sizeof(float), st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+        const size_t need = (size_t)ns * S * O * sizeof(float);
+        if (ctx->ink2_persist_scr) {
+            scr = hcg_part_buf(ctx, st, need);
+            if (scr) scr_own = 1;
+        }
+        if (!scr && cudaMallocAsync(&scr, need, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
         yp = (float *)scr;
     }
     coli_launch(f32t_gemm_k, dim3((unsigned)((O + 63) / 64), (unsigned)((S + 63) / 64), (unsigned)ns), 128, 0, st, yp, x, w, S, I, O, kc);
@@ -6041,7 +6295,7 @@ static int f32t_gemm(DeviceContext *ctx, float *y, const float *x, const float *
         coli_launch(hcm_sum_k, dim3((unsigned)((ny + 255) / 256)), 256, 0, st, y, (const float *)yp, ny, ns);
     }
     cudaError_t le = cudaGetLastError();
-    if (scr) (void)cudaFreeAsync(scr, st);
+    if (scr && !scr_own) (void)cudaFreeAsync(scr, st);
     return cuda_ok(le, "f32 tensor-core gemm launch");
 #endif
 }
@@ -6609,6 +6863,9 @@ extern "C" int coli_cuda_tensor_dev(const ColiCudaTensor *t, const void **w, con
     if (sc) *sc = t->scales;
     if (gs) *gs = t->gs;
     return 1;
+}
+extern "C" const uint16_t *coli_cuda_ink2_exact_bf16(const ColiCudaTensor *t) {
+    return t->w_bf16;
 }
 
 /* This file's kernels are one module, which the runtime loads at the first launch of any of

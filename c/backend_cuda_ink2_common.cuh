@@ -12,6 +12,10 @@ static inline int ink2_gq_exact_on(void) {
     return (ef && *ef == '1') || (eq && *eq == '1');
 }
 
+static unsigned g_ink2_q8_5mat_64 = 0, g_ink2_q8_5mat_128 = 0, g_ink2_q8_5mat_256 = 0;
+static unsigned g_ink2_q8_5mat_p16_64 = 0, g_ink2_q8_5mat_p16_128 = 0, g_ink2_q8_5mat_p16_256 = 0;
+static unsigned g_ink2_f32t_carve = 0;
+
 /* ---- device helpers ------------------------------------------------------------------------------ */
 
 #if HCM_BODY

@@ -255,6 +255,8 @@ __global__ static void ccg_ink2_dconv_k(float *x, const float *dyn, const float 
  * call cc_relattn_impl and cc_ink2_mix_2304_go; each file after the ones it uses */
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
 #include "cuda_ink2c_common.cuh"    /* the backend's entry points, switches, helpers, the decode graph */
+#include "cuda_ink2c_embed.cuh"     /* the embedding of Q8_0 rows */
+#include "cuda_ink2c_proj.cuh"      /* projections and the loop gate */
 #include "cuda_ink2c_moe.cuh"       /* routing and experts */
 #endif
 

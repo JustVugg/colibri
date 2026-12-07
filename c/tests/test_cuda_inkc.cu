@@ -392,12 +392,242 @@ static void test_loopgate(int rows, int D, int inplace) {
     T->free(ba); T->free(bb); T->free(bc); T->free(be); if (!inplace) T->free(by);
 }
 
+static void check_bits(const std::vector<float> &a, const std::vector<float> &b, int ok_run, const char *what) {
+    size_t diffs = 0, first = 0; uint32_t b0 = 0, b1 = 0;
+    if (ok_run && a.size() == b.size()) {
+        for (size_t i = 0; i < a.size(); i++) {
+            uint32_t u0, u1; memcpy(&u0, &a[i], 4); memcpy(&u1, &b[i], 4);
+            if (u0 != u1) { if (!diffs) { first = i; b0 = u0; b1 = u1; } diffs++; }
+        }
+    } else diffs = 1;
+    int ok = ok_run && a.size() == b.size() && diffs == 0;
+    printf("  %s %s: %zu diffs", ok ? "ok  " : "FAIL", what, diffs);
+    if (diffs && a.size() == b.size()) printf(" (first idx=%zu ref=%08x cand=%08x)", first, b0, b1);
+    printf("\n");
+    if (!ok) fails++;
+}
 
 
 
 
 
+static void test_pf_proj_bits(void) {
+    const int caps = L4->ink2_caps ? L4->ink2_caps() : 0;
+    if (!(caps & CC_INK2_L4_PF_PROJ)) { printf("  FAIL CC_INK2_L4_PF_PROJ not set (caps=%d)\n", caps); fails++; return; }
+    if (L4->ink2_prewarm) L4->ink2_prewarm(1024, 8, 2304, 1152, 128, 24, 128, 4096);
+    int cc_maj = 8;
+#ifdef __CUDACC__
+    (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, 0);
+#endif
+    const int D = 2304, R = 64;
+    const float mix_eps = 1e-6f, norm_eps = 1e-5f, scale = 1.f / sqrtf((float)D);
+    auto make_q8 = [&](int I, int O) -> ColiCudaTensor * {
+        const size_t rb = (size_t)(I / 32) * 34;
+        std::vector<uint8_t> w((size_t)O * rb);
+        for (size_t k = 0; k < w.size(); k++) w[k] = (uint8_t)(rnd() & 255);
+        for (int o = 0; o < O; o++) for (size_t b = 0; b + 34 <= rb; b += 34) {
+            w[(size_t)o * rb + b] = 0x00;
+            w[(size_t)o * rb + b + 1] = (uint8_t)(0x24 + (rnd() % 3));
+        }
+        ColiCudaTensor *t = NULL;
+        if (!coli_cuda_tensor_upload(&t, w.data(), NULL, 108, I, O, 0)) { printf("  FAIL q8 upload\n"); fails++; }
+        return t;
+    };
+    auto make_f32 = [&](int I, int O, float mag) -> ColiCudaTensor * {
+        std::vector<float> w = fvec((size_t)O * I, mag);
+        ColiCudaTensor *t = NULL;
+        if (!coli_cuda_tensor_upload(&t, w.data(), NULL, 0, I, O, 0)) { printf("  FAIL f32 upload\n"); fails++; }
+        return t;
+    };
 
+    /* 1. cc_ink2_qkrvag_pf (Q, K, V, R, AG) across S = 9, 17, 63, 64, 131, 293, 512, 1024 & sep = 0/1 */
+    if (cc_maj >= 8) {
+        const int O5[5] = {3072, 1024, 1024, 384, 3072};
+        ColiCudaTensor *t5[5];
+        for (int j = 0; j < 5; j++) t5[j] = make_q8(D, O5[j]);
+        const int maxS = 1024;
+        std::vector<float> x0 = fvec((size_t)maxS * D, 1.5f), x1 = fvec((size_t)maxS * D, 1.5f), x2 = fvec((size_t)maxS * D, 1.5f);
+        CcBuf *bx0 = upf(x0), *bx1 = upf(x1), *bx2 = upf(x2);
+        const size_t vs_off = ((size_t)maxS * 1024 + 63) & ~(size_t)63;
+        CcBuf *yq0 = L4->buf((size_t)maxS * O5[0] * 4, CC_DEV), *yq1 = L4->buf((size_t)maxS * O5[0] * 4, CC_DEV);
+        CcBuf *ykv0 = L4->buf((vs_off + (size_t)maxS * O5[2]) * 4, CC_DEV), *ykv1 = L4->buf((vs_off + (size_t)maxS * O5[2]) * 4, CC_DEV);
+        CcBuf *yr0 = L4->buf((size_t)maxS * O5[3] * 4, CC_DEV), *yr1 = L4->buf((size_t)maxS * O5[3] * 4, CC_DEV);
+        CcBuf *yg0 = L4->buf((size_t)maxS * O5[4] * 4, CC_DEV), *yg1 = L4->buf((size_t)maxS * O5[4] * 4, CC_DEV);
+        for (int S : {9, 17, 63, 64, 131, 293, 512, 1024}) {
+            /* At S=17 also cover every two-distinct-input alias pattern. */
+            for (int sep = 0; sep <= (S == 17 ? 4 : 1); sep++) {
+                CcBuf *xk = sep == 0 || sep == 2 ? bx0 : bx1;
+                CcBuf *xv = sep == 1 || sep == 2 ? bx2 : sep == 3 ? bx1 : bx0;
+                int ok0 = L4->begin() && L4->matmul(t5[0], bx0, 0, yq0, 0, S) && L4->matmul(t5[1], xk, 0, ykv0, 0, S) &&
+                          L4->matmul(t5[2], xv, 0, ykv0, vs_off, S) && L4->matmul(t5[3], bx0, 0, yr0, 0, S) &&
+                          L4->matmul(t5[4], bx0, 0, yg0, 0, S) && L4->submit(1);
+                int ok1 = L4->begin() && (L4->ink2_qkrvag_pf(t5[0], t5[1], t5[2], t5[3], t5[4], bx0, xk, xv,
+                                                           yq1, ykv1, vs_off, yr1, yg1, S) == 1) && L4->submit(1);
+                char w[96];
+                snprintf(w, sizeof w, "5mat-Q S=%d sep=%d", S, sep);  check_bits(down(yq0, 0, (size_t)S * O5[0]), down(yq1, 0, (size_t)S * O5[0]), ok0 && ok1, w);
+                snprintf(w, sizeof w, "5mat-K S=%d sep=%d", S, sep);  check_bits(down(ykv0, 0, (size_t)S * O5[1]), down(ykv1, 0, (size_t)S * O5[1]), ok0 && ok1, w);
+                snprintf(w, sizeof w, "5mat-V S=%d sep=%d", S, sep);  check_bits(down(ykv0, vs_off, (size_t)S * O5[2]), down(ykv1, vs_off, (size_t)S * O5[2]), ok0 && ok1, w);
+                snprintf(w, sizeof w, "5mat-R S=%d sep=%d", S, sep);  check_bits(down(yr0, 0, (size_t)S * O5[3]), down(yr1, 0, (size_t)S * O5[3]), ok0 && ok1, w);
+                snprintf(w, sizeof w, "5mat-AG S=%d sep=%d", S, sep); check_bits(down(yg0, 0, (size_t)S * O5[4]), down(yg1, 0, (size_t)S * O5[4]), ok0 && ok1, w);
+            }
+        }
+        for (int j = 0; j < 5; j++) coli_cuda_tensor_free(t5[j]);
+        CcBuf *bs[] = {bx0, bx1, bx2, yq0, yq1, ykv0, ykv1, yr0, yr1, yg0, yg1};
+        for (CcBuf *b : bs) L4->free(b);
+    }
+
+
+    /* 3. cc_ink2_f32_gemm_pf (t_sink O=24 with yo offset, wp_dconv O=32, router O=128 S<=384) */
+    if (cc_maj >= 8) {
+        ColiCudaTensor *tsnk = make_f32(D, 24, 0.5f), *twp = make_f32(D, 32, 0.5f), *trt = make_f32(D, 128, 0.5f);
+        const int maxS = 1024;
+        std::vector<float> x = fvec((size_t)maxS * D, 1.5f);
+        CcBuf *bx = upf(x);
+        const size_t yoff = 2048;
+        CcBuf *y0 = L4->buf((yoff + (size_t)maxS * 128) * 4, CC_DEV), *y1 = L4->buf((yoff + (size_t)maxS * 128) * 4, CC_DEV);
+        for (int S : {9, 17, 63, 64, 131, 293, 384, 512, 1024}) {
+            int ok0 = L4->begin() && L4->matmul(tsnk, bx, 0, y0, yoff, S) && L4->submit(1);
+            int ok1 = L4->begin() && (L4->ink2_f32_gemm_pf(tsnk, bx, 0, y1, yoff, S) == 1) && L4->submit(1);
+            char w[96]; snprintf(w, sizeof w, "f32t-sink S=%d", S);
+            check_bits(down(y0, yoff, (size_t)S * 24), down(y1, yoff, (size_t)S * 24), ok0 && ok1, w);
+            ok0 = L4->begin() && L4->matmul(twp, bx, 0, y0, 0, S) && L4->submit(1);
+            ok1 = L4->begin() && (L4->ink2_f32_gemm_pf(twp, bx, 0, y1, 0, S) == 1) && L4->submit(1);
+            snprintf(w, sizeof w, "f32t-wp S=%d", S);
+            check_bits(down(y0, 0, (size_t)S * 32), down(y1, 0, (size_t)S * 32), ok0 && ok1, w);
+            if (S <= 384) {
+                ok0 = L4->begin() && L4->matmul(trt, bx, 0, y0, 0, S) && L4->submit(1);
+                ok1 = L4->begin() && (L4->ink2_f32_gemm_pf(trt, bx, 0, y1, 0, S) == 1) && L4->submit(1);
+                snprintf(w, sizeof w, "f32t-router S=%d", S);
+                check_bits(down(y0, 0, (size_t)S * 128), down(y1, 0, (size_t)S * 128), ok0 && ok1, w);
+            }
+        }
+        coli_cuda_tensor_free(tsnk); coli_cuda_tensor_free(twp); coli_cuda_tensor_free(trt);
+        L4->free(bx); L4->free(y0); L4->free(y1);
+    }
+
+}
+
+static void test_bf16_bits(void) {
+    const int caps = L4->ink2_caps ? L4->ink2_caps() : 0;
+    if (!(caps & CC_INK2_L4_PF_PROJ)) { printf("  FAIL CC_INK2_L4_PF_PROJ not set (caps=%d)\n", caps); fails++; return; }
+    if (L4->ink2_prewarm) L4->ink2_prewarm(1024, 8, 2304, 1152, 128, 24, 128, 4096);
+    int cc_maj = 8;
+#ifdef __CUDACC__
+    (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, 0);
+#endif
+    const int D = 2304, R = 64;
+    const float mix_eps = 1e-6f, norm_eps = 1e-5f, scale = 1.f / sqrtf((float)D);
+
+    auto f16_ref = [](uint16_t h) -> float {
+        uint32_t sign = (uint32_t)(h & 0x8000u) << 16, exp = (h >> 10) & 0x1fu, mant = h & 0x3ffu, f;
+        if (exp == 0) {
+            if (mant == 0) f = sign;
+            else {
+                int e = -1;
+                do { e++; mant <<= 1; } while (!(mant & 0x400u));
+                mant &= 0x3ffu;
+                f = sign | ((uint32_t)(127 - 15 - e) << 23) | (mant << 13);
+            }
+        } else if (exp == 31) f = sign | 0x7f800000u | (mant << 13);
+        else f = sign | ((exp + 112u) << 23) | (mant << 13);
+        float r; memcpy(&r, &f, 4); return r;
+    };
+
+    /* 1. GPU Q8_0 embedding (with & without embed_norm, including subnormal FP16 scales & -0.0f) */
+    {
+        const int V = 64, S = 131;
+        std::vector<uint8_t> emb((size_t)V * 2448u);
+        for (int v = 0; v < V; v++) {
+            for (int b = 0; b < 72; b++) {
+                const size_t off = (size_t)v * 2448u + (size_t)b * 34u;
+                uint16_t h = (v == 0 && b == 0) ? 0x0001u   /* smallest subnormal */
+                           : (v == 1 && b == 3) ? 0x8000u   /* -0.0f scale */
+                           : (uint16_t)(0x2400u + (rnd() & 0x0fffu));
+                emb[off + 0] = (uint8_t)(h & 0xffu);
+                emb[off + 1] = (uint8_t)(h >> 8);
+                for (int i = 0; i < 32; i++) emb[off + 2 + i] = (uint8_t)(rnd() & 0xffu);
+            }
+        }
+        std::vector<int> ids(S);
+        for (int s = 0; s < S; s++) ids[s] = s % V;
+        std::vector<float> wn = fvec(D, 1.25f);
+        CcBuf *bemb = L4->buf(emb.size(), CC_DEV), *bids = L4->buf((size_t)S * 4, CC_DEV);
+        CcBuf *bprm = upf(wn), *by = L4->buf((size_t)S * D * 4, CC_DEV);
+        L4->begin(); L4->write(bemb, 0, emb.data(), emb.size()); L4->write(bids, 0, ids.data(), (size_t)S * 4); L4->submit(1);
+        for (int use_norm : {0, 1}) {
+            std::vector<float> ref((size_t)S * D);
+            for (int s = 0; s < S; s++) {
+                const uint8_t *row = emb.data() + (size_t)ids[s] * 2448u;
+                float *xr = ref.data() + (size_t)s * D;
+                for (int b = 0; b < 72; b++) {
+                    const uint16_t h = (uint16_t)row[b * 34] | ((uint16_t)row[b * 34 + 1] << 8);
+                    const float d = f16_ref(h);
+                    for (int i = 0; i < 32; i++) xr[b * 32 + i] = (float)(int8_t)row[b * 34 + 2 + i] * d;
+                }
+                if (use_norm) {
+                    double ms = 0.0;
+                    for (int i = 0; i < D; i++) ms += (double)xr[i] * xr[i];
+                    const float r = 1.f / sqrtf((float)(ms / D) + norm_eps);
+                    for (int i = 0; i < D; i++) xr[i] = (xr[i] * r) * wn[i];
+                }
+            }
+            int ok = L4->begin() && L4->ink2_embd_q8(bemb, bids, bprm, use_norm ? 0 : -1, by, S, norm_eps) && L4->submit(1);
+            char w[96]; snprintf(w, sizeof w, "embd-q8 norm=%d", use_norm);
+            check_bits(ref, down(by, 0, (size_t)S * D), ok, w);
+        }
+        L4->free(bemb); L4->free(bids); L4->free(bprm); L4->free(by);
+    }
+
+
+    if (cc_maj < 8) {
+        printf("  skip sm80-tf32-tiles on sm_%d0 (< sm_80)\n", cc_maj);
+        return;
+    }
+
+    auto make_bf16_f32 = [&](int I, int O, float mag) -> ColiCudaTensor * {
+        std::vector<float> w = fvec((size_t)O * I, mag);
+        for (float &v : w) {
+            uint32_t u; memcpy(&u, &v, 4);
+            u &= 0xffff0000u;
+            memcpy(&v, &u, 4);
+        }
+        ColiCudaTensor *t = NULL;
+        if (!coli_cuda_tensor_upload(&t, w.data(), NULL, 0, I, O, 0)) { printf("  FAIL bf16 f32 upload\n"); fails++; return NULL; }
+        if (!L4->ink2_f32_bf16_prep(t, w.data())) { printf("  FAIL bf16 prep\n"); fails++; }
+        return t;
+    };
+
+    /* 2. BF16 + 2xTF32 + L2-SplitK GEMM (O=24, 32, 128 across S=9..1024, the router at S=512 and 1024 included) */
+    {
+        /* Verify non-BF16 float tensor is cleanly refused by ink2_f32_bf16_prep */
+        std::vector<float> non_bf16(64 * 16, 0.1234567f);
+        ColiCudaTensor *tnb = NULL;
+        coli_cuda_tensor_upload(&tnb, non_bf16.data(), NULL, 0, 64, 16, 0);
+        const int refused = (L4->ink2_f32_bf16_prep(tnb, non_bf16.data()) == 0);
+        printf("  %s bf16-prep-refuses-f32\n", refused ? "ok  " : "FAIL");
+        if (!refused) fails++;
+        coli_cuda_tensor_free(tnb);
+
+        ColiCudaTensor *tsnk = make_bf16_f32(D, 24, 0.5f), *twp = make_bf16_f32(D, 32, 0.5f), *trt = make_bf16_f32(D, 128, 0.5f);
+        const int maxS = 1024;
+        std::vector<float> x = fvec((size_t)maxS * D, 1.5f);
+        CcBuf *bx = upf(x);
+        CcBuf *y0 = L4->buf((size_t)maxS * 128 * 4, CC_DEV), *y1 = L4->buf((size_t)maxS * 128 * 4, CC_DEV);
+        for (int S : {9, 63, 131, 384, 512, 897, 1024}) {
+            for (int which = 0; which < 3; which++) {
+                ColiCudaTensor *tm = which == 0 ? tsnk : which == 1 ? twp : trt;
+                const int O = which == 0 ? 24 : which == 1 ? 32 : 128;
+                int ok0 = L4->begin() && L4->matmul(tm, bx, 0, y0, 0, S) && L4->submit(1);
+                int ok1 = L4->begin() && (L4->ink2_f32_gemm_pf(tm, bx, 0, y1, 0, S) == 1) && L4->submit(1);
+                char w[96]; snprintf(w, sizeof w, "bf16-f32t O=%d S=%d", O, S);
+                check_bits(down(y0, 0, (size_t)S * O), down(y1, 0, (size_t)S * O), ok0 && ok1, w);
+            }
+        }
+        coli_cuda_tensor_free(tsnk); coli_cuda_tensor_free(twp); coli_cuda_tensor_free(trt);
+        L4->free(bx); L4->free(y0); L4->free(y1);
+    }
+
+}
 
 
 static void test_moe_tiles_bits(void) {
@@ -542,6 +772,18 @@ int main(void) {
     if (!L4 || L4->size < sizeof *L4) {
         printf("cuda-inkc-check: missing separate public and private Inkling-2 attention launchers\n"); return 1;
     }
+    if (getenv("INK2_PF_PROJ_ONLY") && *getenv("INK2_PF_PROJ_ONLY") == '1') {
+        printf("prefill projections/loopgate/mix3norm bit-exact\n");
+        test_pf_proj_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
+    if (getenv("INK2_BF16_ONLY") && *getenv("INK2_BF16_ONLY") == '1') {
+        printf("prefill embd/bf16-f32t/loop-prep bit-exact\n");
+        test_bf16_bits();
+        printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
+        return fails ? 1 : 0;
+    }
     if (getenv("INK2_MOE_TILES_ONLY") && *getenv("INK2_MOE_TILES_ONLY") == '1') {
         printf("prefill/decode moe-mt16 repack-16x128/simt8/l2-slice bit-exact\n");
         test_moe_tiles_bits();
@@ -604,6 +846,10 @@ static void test_public_rows(void) {
     test_dconv(2, 16, 4, 3, 1); test_dconv(8, 128, 4, 1, 1); test_dconv(1, 8, 9, 5, 4); test_dconv(3, 4, 1, 2, 2);
 }
 static int test_single_fusions(void) {
+    printf("prefill projections/loopgate/mix3norm bit-exact\n");
+    test_pf_proj_bits();
+    printf("prefill embd/bf16-f32t/loop-prep bit-exact\n");
+    test_bf16_bits();
     printf("prefill/decode moe-mt16 repack-16x128/simt8/l2-slice bit-exact\n");
     test_moe_tiles_bits();
     printf(fails ? "cuda-inkc-check: %d FAILED\n" : "cuda-inkc-check: all passed\n", fails);
