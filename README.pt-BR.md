@@ -33,7 +33,7 @@ Vulkan e em placas NVIDIA via CUDA. [Qual escolher para a minha máquina](#which
 
 ```
 $ ./coli chat
-  colibri v2.3.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
+  colibri v2.4.0 · GLM-5.2 · 744B MoE · int4 · streaming CPU
   ✓ ready in 32s · resident 9.9 GB
   › ciao!
   ◆ Ciao! Come posso aiutarti oggi?
@@ -255,6 +255,7 @@ velocidade: um NVMe rápido ajuda mais)
 | Qwen3.8-27B (denso): texto e imagens | 56 GB, 51 GB após conversão | 20 GB em int4, 30 GB em int8 | Vulkan | 3,45 tok/s em int4, 2,1 em int8 (servidor de CPU com 16 threads) |
 | **GLM-5.3-Flash** (321B): visão e ferramentas | 328 GB, convertido shard a shard para 195 GB | 25 GB | CUDA, Vulkan | cerca de 20 s por token a quente, 44 s a frio (6 núcleos, 25 GB, disco comum) |
 | **DeepSeek V4.1 Flash** (552B): visão e ferramentas, sem conversão mas com uma preparação única | 510 GB | cerca de 18 GB mais o cache de especialistas (pico de 24,8 GB com 8 por camada) | Vulkan | 0,21-0,24 tok/s (servidor de CPU com 16 threads mantendo 68% dos especialistas) |
+| **Hy4-Flash** | 220B-A12B | LatentMoE + Gated-MLA/DSA + SWA + iHC + Engram (hy4_flash, int4g64 / GGUF) |
 
 <a id="from-a-gguf"></a>
 

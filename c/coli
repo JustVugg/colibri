@@ -494,7 +494,9 @@ def require_model(model, file="tokenizer.json", engine=None, target="", build="c
         sys.exit(f"{C.yel}no model directory given.{C.r}\n  {NO_MODEL_HINT}")
     if not os.path.isdir(model):
         sys.exit(f"{C.yel}model not found:{C.r} {model}\n  set COLI_MODEL or use --model")
-    if file and not os.path.exists(os.path.join(model, file)):
+    if file and not os.path.exists(os.path.join(model, file)) and not (
+        file == "tokenizer.json" and os.path.exists(os.path.join(model, "tokenizer-compat", "tokenizer.json"))
+    ):
         sys.exit(f"{C.yel}{file} is missing from {model}{C.r}")
     if engine and not os.path.exists(engine):
         label = f"{target} " if target else ""
@@ -710,7 +712,7 @@ def env_for_engine(a, arch, plan=None):
     # gained a RAM budget in #855; the qwen36 and qwen38 gateways turn it into
     # the positional cache cap, so they must receive the flag even though the
     # engine gets that cap.
-    if arch in ("deepseek_v4", "deepseek_v41", "kimi", "glm53", "olmoe", "mimo", "ergo", "qwen36", "qwen38"):
+    if arch in ("deepseek_v4", "deepseek_v41", "hy4_flash", "kimi", "glm53", "olmoe", "mimo", "ergo", "qwen36", "qwen38"):
         if a.ram: env["RAM_GB"] = str(a.ram)
     if arch == "glm53":
         # Expert workers: env_for() wires these for glm; glm53 goes through

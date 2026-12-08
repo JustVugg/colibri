@@ -422,7 +422,7 @@ def _qwen38_geometry(config, context, _model_dir):
     vocab = _required_int(config, "vocab_size", family)
     max_positions = _required_int(config, "max_position_embeddings", family)
     eos = _required_int(config, "eos_token_id", family, 0)
-    if layers > 512 or hidden > 65536 or max_positions > 262144 or eos >= vocab:
+    if layers > 512 or hidden > 65536 or max_positions > 1048576 or eos >= vocab:
         raise ValueError(f"{family}: model dimensions exceed the native engine limits")
     if context > max_positions:
         raise ValueError(f"{family}: context {context} exceeds max_position_embeddings "
@@ -431,12 +431,13 @@ def _qwen38_geometry(config, context, _model_dir):
     if not isinstance(kinds, list) or len(kinds) != layers:
         raise ValueError(f"{family}: missing or invalid planning key 'layer_types'")
     # Upstream calls these ``full_attention``; early Qwen4-Exp exports and the
-    # tiny oracle call the same QSA layer ``qwen_sparse_attention``.
-    allowed_kinds = {"linear_attention", "full_attention", "qwen_sparse_attention"}
-    unknown_kinds = sorted({kind for kind in kinds if kind not in allowed_kinds})
+    # tiny oracle call the same QSA layer ``qwen_sparse_attention``; transformers
+    # after 5.16.1 saves it as ``indexed_attention``.
+    qsa_kinds = ("full_attention", "qwen_sparse_attention", "indexed_attention")
+    unknown_kinds = sorted({kind for kind in kinds if kind != "linear_attention" and kind not in qsa_kinds})
     if unknown_kinds:
         raise ValueError(f"{family}: unsupported layer types {unknown_kinds!r}")
-    full = sum(kind in ("full_attention", "qwen_sparse_attention") for kind in kinds)
+    full = sum(kind in qsa_kinds for kind in kinds)
     linear = layers - full
 
     n_kv = _required_int(config, "num_key_value_heads", family)
@@ -915,6 +916,35 @@ def _dsv4_geometry(config, context, _model_dir):
     workspace = (context * (q_rank + 2 * q_width + head_dim + oa_width) +
                  max(q_rank, head_dim)) * 4
 
+    return PlannerGeometry(state, fixed, workspace, experts)
+
+
+def _hy4_flash_geometry(config, context, _model_dir):
+    """Tencent Hy4-Flash: shared MLA latent KV cache (ring for SWA, full for sparse)
+    plus optional compressed DSA indexer caches. Engram tables stream from disk."""
+    section = config.get("text_config", config)
+    layers = _required_int(section, "num_hidden_layers", "hy4_flash")
+    experts = _required_int(section, "n_routed_experts", "hy4_flash")
+    hidden = _required_int(section, "hidden_size", "hy4_flash")
+    kv_lora = _required_int(section, "kv_lora_rank", "hy4_flash")
+    qk_rope = _required_int(section, "qk_rope_head_dim", "hy4_flash")
+    hc_mult = int(section.get("hc_mult", 4))
+    window = int(section.get("sliding_window", 512))
+    swa_pat = section.get("swa_pattern")
+    if isinstance(swa_pat, list) and len(swa_pat) >= layers:
+        n_swa = sum(1 for v in swa_pat[:layers] if v)
+    else:
+        lt = section.get("layer_types") or []
+        n_swa = sum(1 for v in lt[:layers] if v == "sliding_attention")
+    n_sparse = layers - n_swa
+    kv_stride = kv_lora + qk_rope
+    fixed = n_swa * min(window + 512, context) * kv_stride * 4   # the window and one 512-row prompt chunk
+    state = n_sparse * context * kv_stride * 4
+    if section.get("use_compressed_indexer") and int(section.get("index_topk", 0)) > 0:
+        idx_dim = int(section.get("index_head_dim", 128))
+        kpool = max(1, int(section.get("compressed_indexer_compress_ratio", 4)))
+        state += n_sparse * (context * 2 * idx_dim + ((context + kpool - 1) // kpool) * idx_dim) * 4
+    workspace = (hc_mult * hidden * 2 + hidden * 4) * 4
     return PlannerGeometry(state, fixed, workspace, experts)
 
 
@@ -1733,9 +1763,17 @@ FAMILIES = (
     ),
     FamilyDescriptor(
         id="qwen38",
-        model_types=("qwen4_exp", "qwen4_exp_text"),
+        model_types=("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"),
         display_name="Qwen3.8-Flash-Next",
         display_scale="176B",
+        display_variants=(
+            DisplayVariant((("model_type", "qwen4_moe_text"), ("num_hidden_layers", 40),
+                            ("num_experts", 256), ("hidden_size", 2048)),
+                           "Qwen4-35B-A3B", "35B", model_id="qwen4-35b-a3b-colibri"),
+            DisplayVariant((("model_type", "qwen4_exp_text"), ("num_hidden_layers", 48),
+                            ("num_experts", 512), ("hidden_size", 2560)),
+                           "Qwen3.8-Flash-Next", "176B", model_id="qwen3.8-flash-next-colibri"),
+        ),
         engine_artifact="qwen38",
         engine_aliases=(),
         engine_group="qwen38",
@@ -1752,7 +1790,7 @@ FAMILIES = (
         resident_inventory=_qwen38_resident_inventory,
         fixed_resident_inventory=_qwen38_fixed_resident_inventory,
         config_section="text_config",
-        limits=FamilyLimits(8192, 262144, 1024, 8192, 16, 1, "Q38_MAXT"),
+        limits=FamilyLimits(8192, 1048576, 1024, 8192, 16, 1, "Q38_MAXT"),
         capabilities=FamilyCapabilities(True, False, False, True, image=True),
         has_gateway_adapter=True,
         # Like Qwen3.6, direct `coli run` is intentionally not exposed until
@@ -1842,6 +1880,32 @@ FAMILIES = (
         # GLM's prompt template. The engine speaks the SERVE protocol and nothing
         # else, so a one-shot has nowhere to go but the gateway -- which is what
         # coli chat, coli serve and coli web already use.
+        has_cli_adapter=False,
+    ),
+    FamilyDescriptor(
+        id="hy4_flash",
+        model_types=("hy_v4_flash",),
+        display_name="Hy4-Flash",
+        display_scale="220B",
+        reference_experts=512,
+        engine_artifact="hy4_flash",
+        engine_aliases=(),
+        engine_group="hy4_flash",
+        internal_arch="hy4_flash",
+        build_target="hy4_flash",
+        process_names=("hy4_flash",),
+        default_model_id="hy4-flash-colibri",
+        cli_adapter="hy4_flash",
+        gateway_adapter="hy4_flash",
+        planner_id="hy4_flash",
+        planner_geometry=_hy4_flash_geometry,
+        planner_unsupported_reason="",
+        supports_accelerator=True,
+        expert_inventory=_individual_expert_inventory(_GLM_EXPERT),
+        config_section="text_config",
+        limits=FamilyLimits(4096, 1048576, 1024, 16384, 16, 8, "CTX"),
+        capabilities=FamilyCapabilities(True, False, False, True, image=True),
+        has_gateway_adapter=True,
         has_cli_adapter=False,
     ),
     FamilyDescriptor(

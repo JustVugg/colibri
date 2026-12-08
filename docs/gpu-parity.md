@@ -54,7 +54,9 @@ its attention core there too (`COLI_CUDA_ATTN_BATCH`).
 
 A build with both backends runs Qwen3.6 and Qwen3.8 on CUDA when `COLI_CUDA=1`, except a GGUF
 whose expert types the CUDA chain does not take, and Qwen3.8 with colibri's int4-g64 or
-low-bit experts, which the CUDA tier does not stream: those run on Vulkan. The Qwen3.8
+low-bit experts: those run on Vulkan, whose host pool serves the experts the card leaves
+(a CUDA build without Vulkan, or `COLI_VULKAN=0`, puts a whole int4-g64 sidecar on the CUDA
+tier, the rest of the experts on the CPU). The Qwen3.8
 release with the int4-g64 sidecar runs there at 100-102 / 23.7-24.9 tok/s, against 9-18 /
 6.3-6.8 with its experts on the CPU and 7.2-7.4 / 3.1-3.2 with its FP8 experts on the CUDA
 tier (176 GB, most of them from the disk). It runs the engines

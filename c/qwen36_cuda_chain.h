@@ -990,16 +990,26 @@ static void q36cc_room_from_tier(Q36CChain *ch, size_t need) {
     }
 }
 /* the room the planned places past the chain's own take (q36_places_plan), out of the expert budget: sized from
- * the room the trunk leaves on the card when the tier places it (qt_reserve_fn; before the tier starts the backend
- * has no device to ask, and the trunk's room is never theirs: the 27B's 8 places of 1.15 GiB, taken from the whole
- * free memory, left a shared expert's gate off the card and the chain off, 1.1 tok/s). With experts on the card the
- * places take half of that room; without (a dense model), all of it but 1 GiB for the prompts' buffers. */
+ * the room the trunk and every expert leave on the card when the tier places it (qt_reserve_fn; before the tier
+ * starts the backend has no device to ask, and the trunk's room is never theirs: the 27B's 8 places of 1.15 GiB,
+ * taken from the whole free memory, left a shared expert's gate off the card and the chain off, 1.1 tok/s; nor the
+ * experts': places no conversation had opened took two thirds of a 16 GB card's, #3247). All of that room but, for
+ * a dense model, 1 GiB for the prompts' buffers. */
 static Model *g_q36cc_plan_model;
+#ifndef Q36_PROMPT_ROOM_ROWS
+#define Q36_PROMPT_ROOM_ROWS 2048   /* the prompt chunks' rows a card short of its experts keeps room for (q36c_places_bytes) */
+#endif
 static size_t q36cc_places_reserve(size_t room, int experts) {
     size_t b = 0;
     const size_t gib = (size_t)1 << 30;
     if (g_q36cc_plan_model && g_q36_mux_slots > 1 && coli_kv_plan())
-        q36_places_plan(g_q36cc_plan_model, q36cc_kves(), experts ? room : (room > gib ? 2 * (room - gib) : 0), &b);
+    {
+        q36_places_plan(g_q36cc_plan_model, q36cc_kves(), experts ? 2 * room : (room > gib ? 2 * (room - gib) : 0), &b);
+        /* a card short of its experts: room for prompt chunks of 2048 rows and more (q36cc_rows_max: half of what the
+         * staging leaves), as in q36c_places_bytes; the experts' room alone left 1024 (Qwen3.6 Q4_K_M, 15 GB free,
+         * --kv-slots 8: a 13221-token prompt at 1207 tok/s against v2.3.0's 2336 with 4096) */
+        if (experts && !room) b += 2 * (size_t)Q36_PROMPT_ROOM_ROWS * q36cc_row_bytes(g_q36cc_plan_model) + ((size_t)256 << 20);
+    }
     return b;
 }
 static void q36cc_places_plan_at_tier(Model *m) {

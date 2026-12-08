@@ -173,9 +173,9 @@ static void check_matrix(void) {
 int main(void) {
     check_device(8, 9, "NVIDIA L4", GIB(22), Q36_GPU_L4);
     check_device(8, 9, "L4", GIB(22), Q36_GPU_L4);
-    check_device(7, 5, "Tesla T4", GIB(15), Q36_GPU_NONE);
-    check_device(8, 6, "NVIDIA GeForce RTX 3080", GIB(10), Q36_GPU_NONE);
-    check_device(8, 0, "NVIDIA A100-SXM4-80GB", GIB(80), Q36_GPU_NONE);
+    check_device(7, 5, "Tesla T4", GIB(15), Q36_GPU_TURING);
+    check_device(8, 6, "NVIDIA GeForce RTX 3080", GIB(10), Q36_GPU_AMPERE);
+    check_device(8, 0, "NVIDIA A100-SXM4-80GB", GIB(80), Q36_GPU_A100);
     check_value(q36_cuda_device_profile(8, 9, NULL, 0), Q36_GPU_NONE, "missing device name");
     check_value(q36_device_features(Q36_GPU_NONE), 0, "ordinary mode");
     check_value(q36_device_features(-1), 0, "unknown mode");
@@ -196,9 +196,10 @@ int main(void) {
     check_mask(Q36_GPU_A100, 0, 63, 1, 0, 0, a100 & ~Q36_DNREC);
     check_mask(Q36_GPU_A100, 0, 64, 1, 1, 0, a100 & ~(Q36_FLASH_ATTN | Q36_ASYNC_COPIES));
     check_device(8, 6, "NVIDIA GeForce RTX 3090", GIB(24), Q36_GPU_3090);
-    check_device(8, 6, "NVIDIA GeForce RTX 3090 Ti", GIB(24), Q36_GPU_NONE);
+    check_device(8, 6, "NVIDIA GeForce RTX 3090 Ti", GIB(24), Q36_GPU_AMPERE);
     unsigned rtx3090 = Q36_ALL_FEATURES & ~4482u;
     check_value(q36_device_features(Q36_GPU_3090), rtx3090, "RTX 3090 available features");
+    check_value(q36_device_features(Q36_GPU_AMPERE), rtx3090, "Ampere available features");
     const int live[][2] = {{5785, 1298}, {7137, 904}, {8065, 348}};
     for (size_t i = 0; i < sizeof live / sizeof *live; i++) {
         int reused = live[i][0], fresh = live[i][1];
@@ -213,14 +214,75 @@ int main(void) {
     check_device(12, 0, "NVIDIA RTX PRO 4000 Blackwell SFF Edition", GIB(24), Q36_GPU_PRO4000);
     unsigned pro4000 = Q36_ALL_FEATURES & ~5696u;
     check_value(q36_device_features(Q36_GPU_PRO4000), pro4000, "RTX PRO 4000 available features");
+    check_value(q36_device_features(Q36_GPU_HOPPER), pro4000, "Hopper available features");
     check_mask(Q36_GPU_PRO4000, 0, 64, 1, 0, 0, pro4000);
     check_mask(Q36_GPU_PRO4000, 0, 64, 1, 1, 0, pro4000);
     check_device(8, 9, "NVIDIA GeForce RTX 4090", GIB(24), Q36_GPU_4090);
     check_device(12, 0, "NVIDIA GeForce RTX 5090", GIB(32), Q36_GPU_5090);
     check_device(12, 0, "NVIDIA RTX PRO 6000 Blackwell Server Edition", GIB(96), Q36_GPU_PRO6000);
-    check_device(12, 0, "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", GIB(96), Q36_GPU_NONE);
+    check_device(12, 0, "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", GIB(96), Q36_GPU_PRO6000);
     check_device(8, 9, "NVIDIA L40S", GIB(48), Q36_GPU_L40S);
-    check_device(8, 9, "NVIDIA L40", GIB(48), Q36_GPU_NONE);
+    check_device(8, 9, "NVIDIA L40", GIB(48), Q36_GPU_L40S);
+
+    /* Blackwell, Hopper, Ada, Ampere */
+    check_device(12, 0, "NVIDIA GeForce RTX 5080", GIB(16), Q36_GPU_PRO4000);
+    check_device(12, 0, "NVIDIA GeForce RTX 5070 Ti Laptop GPU", GIB(12), Q36_GPU_PRO4000);
+    check_device(12, 0, "NVIDIA GeForce RTX 5060", GIB(8), Q36_GPU_PRO4000);
+    check_device(12, 0, "NVIDIA GeForce RTX 5050", GIB(8), Q36_GPU_PRO4000);
+    check_device(10, 0, "NVIDIA B200", GIB(192), Q36_GPU_HOPPER);
+    check_device(9, 0, "NVIDIA H100 80GB HBM3", GIB(80), Q36_GPU_HOPPER);
+    check_device(9, 0, "NVIDIA H200", GIB(141), Q36_GPU_HOPPER);
+    check_device(8, 9, "NVIDIA GeForce RTX 4080 SUPER", GIB(16), Q36_GPU_L4);
+    check_device(8, 9, "NVIDIA GeForce RTX 4070", GIB(12), Q36_GPU_L4);
+    check_device(8, 9, "NVIDIA GeForce RTX 4060", GIB(8), Q36_GPU_L4);
+    check_device(8, 9, "NVIDIA RTX 6000 Ada Generation", GIB(48), Q36_GPU_L40S);
+    check_device(8, 6, "NVIDIA GeForce RTX 3070", GIB(8), Q36_GPU_AMPERE);
+    check_device(8, 6, "NVIDIA GeForce RTX 3060", GIB(12), Q36_GPU_AMPERE);
+    check_device(8, 6, "NVIDIA RTX A6000", GIB(48), Q36_GPU_AMPERE);
+
+    /* Turing (RTX/T4 vs non-TC GTX 16xx / T-series) */
+    unsigned turing = Q36_EXPERT_ROUTE | Q36_FLASH_ATTN | Q36_ASYNC_COPIES |
+                      Q36_SHORT_MATMUL | Q36_TILED_MATMUL | Q36_FUSED_NORM |
+                      Q36_DNCONV | Q36_DNREC;
+    check_value(q36_device_features(Q36_GPU_TURING), turing, "Turing available features");
+    check_device(7, 5, "NVIDIA GeForce RTX 2080 Ti", GIB(11), Q36_GPU_TURING);
+    check_device(7, 5, "NVIDIA GeForce RTX 2060", GIB(6), Q36_GPU_TURING);
+    check_device(7, 5, "Quadro RTX 6000", GIB(24), Q36_GPU_TURING);
+
+    unsigned pascal = Q36_EXPERT_ROUTE | Q36_ASYNC_COPIES | Q36_SHORT_MATMUL |
+                      Q36_FUSED_NORM | Q36_DNCONV | Q36_DNREC;
+    check_value(q36_device_features(Q36_GPU_TURING_GTX), pascal, "Turing GTX available features (no Tensor Cores)");
+    check_device(7, 5, "NVIDIA GeForce GTX 1660 Ti", GIB(6), Q36_GPU_TURING_GTX);
+    check_device(7, 5, "GeForce GTX 1650", GIB(4), Q36_GPU_TURING_GTX);
+    check_device(7, 5, "NVIDIA T1000", GIB(4), Q36_GPU_TURING_GTX);
+
+    /* Volta (sm_70 / sm_72) */
+    unsigned volta = Q36_EXPERT_ROUTE | Q36_ASYNC_COPIES | Q36_SHORT_MATMUL |
+                     Q36_TILED_MATMUL | Q36_FUSED_NORM | Q36_DNCONV | Q36_DNREC;
+    check_value(q36_device_features(Q36_GPU_VOLTA), volta, "Volta available features");
+    check_device(7, 0, "Tesla V100-SXM2-32GB", GIB(32), Q36_GPU_VOLTA);
+    check_device(7, 0, "NVIDIA TITAN V", GIB(12), Q36_GPU_VOLTA);
+
+    /* Pascal / NVIDIA 1000 series (sm_60 / sm_61) */
+    check_value(q36_device_features(Q36_GPU_PASCAL), pascal, "Pascal available features");
+    check_device(6, 1, "NVIDIA GeForce GTX 1080 Ti", GIB(11), Q36_GPU_PASCAL);
+    check_device(6, 1, "GeForce GTX 1080 Ti", GIB(11), Q36_GPU_PASCAL);
+    check_device(6, 1, "NVIDIA GeForce GTX 1080", GIB(8), Q36_GPU_PASCAL);
+    check_device(6, 1, "NVIDIA GeForce GTX 1070 Ti", GIB(8), Q36_GPU_PASCAL);
+    check_device(6, 1, "NVIDIA GeForce GTX 1070", GIB(8), Q36_GPU_PASCAL);
+    check_device(6, 1, "NVIDIA GeForce GTX 1060 6GB", GIB(6), Q36_GPU_PASCAL);
+    check_device(6, 1, "NVIDIA GeForce GTX 1050 Ti", GIB(4), Q36_GPU_PASCAL);
+    check_device(6, 1, "NVIDIA GeForce GTX 1050", GIB(2), Q36_GPU_PASCAL);
+    check_device(6, 1, "NVIDIA GeForce GT 1030", GIB(2), Q36_GPU_PASCAL);
+    check_device(6, 1, "NVIDIA TITAN Xp", GIB(12), Q36_GPU_PASCAL);
+    check_device(6, 0, "Tesla P100-PCIE-16GB", GIB(16), Q36_GPU_PASCAL);
+    check_device(6, 1, "Tesla P40", GIB(24), Q36_GPU_PASCAL);
+    check_device(6, 1, "Quadro P4000", GIB(8), Q36_GPU_PASCAL);
+
+    /* Pre-1000 Maxwell stays unsupported */
+    check_device(5, 2, "NVIDIA GeForce GTX 980 Ti", GIB(6), Q36_GPU_NONE);
+    check_device(5, 2, "Tesla M40", GIB(12), Q36_GPU_NONE);
+
     check_matrix();
     printf("Qwen3.6 CUDA profiles: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

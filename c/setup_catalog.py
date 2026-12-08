@@ -223,6 +223,31 @@ CATALOG = (
         doc="docs/qwen38.md",
         resident_gb=13.49, experts_gb=120.81, dense_read_gb=8.62, active_gb=10.98, layers=48),
     CatalogModel(
+        id="qwen4-35b", family="qwen38", name="Qwen4-35B-A3B UD-Q4_K_XL",
+        repo="unsloth/Qwen4-35B-A3B-GGUF",
+        include=("UD-Q4_K_XL/*", "mmproj-F16.gguf"), disk_gb=37.14,
+        # docs/qwen38.md#qwen4-35b-a3b: 40 layers, 256 experts, 8 a token; the experts 21.4 GB, the dense part
+        # 2.4 GB and the MTP head 0.6; the second file is the 11.5 GB n-gram table, read a few rows a token
+        ram_min_gb=10, ram_good_gb=28, dense_gb=2.4, rank=41, size_class="small",
+        summary="Qwen4-35B-A3B: chat with thinking, pictures and tools, its MTP head; unsloth's GGUF",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.4.0", doc="docs/qwen38.md#qwen4-35b-a3b",
+        resident_gb=3.32, experts_gb=21.39, dense_read_gb=2.44, active_gb=3.11, layers=40,
+        # listed, never the setup's own pick until its speed off the card is measured (CPU, hybrid)
+        default_pick=False),
+    CatalogModel(
+        id="qwen4-35b-iq3", family="qwen38", name="Qwen4-35B-A3B GSQ-RCO IQ3_XXS",
+        repo="ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+        include=("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                 "mmproj-Qwen4-35B-A3B-BF16.gguf"), disk_gb=38.21,
+        # ISTA-DASLab's mixed-precision build (99.6% of the base model's task average on their card): the experts
+        # 12.1 GB, the dense part 1.9 GB; the n-gram table at Q8_0 (21.8 GB) shipped apart, which the import links
+        ram_min_gb=8, ram_good_gb=18, dense_gb=1.9, rank=40, size_class="small",
+        summary="Qwen4-35B-A3B in 3.25 bits a weight, 14 GB of weights (ISTA-DASLab's GSQ-RCO); pictures and tools",
+        post_install=(("gguf_link", "gguf.json"),), prebuilt_since="2.4.0", doc="docs/qwen38.md#qwen4-35b-a3b",
+        resident_gb=3.42, experts_gb=12.11, dense_read_gb=1.91, active_gb=2.29, layers=40,
+        # listed, never the setup's own pick until its speed off the card is measured (CPU, hybrid)
+        default_pick=False),
+    CatalogModel(
         id="qwen38-flash-next-iq2xs", family="qwen38", name="Qwen3.8-Flash-Next UD-IQ2_XS",
         repo="unsloth/Qwen3.8-Flash-Next-GGUF",
         include=("UD-IQ2_XS/*", "mtp-Qwen3.8-Flash-Next-Q8_0.gguf"), disk_gb=80.0,

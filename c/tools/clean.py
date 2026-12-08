@@ -22,6 +22,7 @@ FILES = [
     # registry in step.
     "qwen36", "qwen36.exe",
     "qwen38", "qwen38.exe",
+    "tests/qwen4_moe_layers", "tests/qwen4_moe_layers.exe",
     "glm53", "glm53.exe",
     "glm", "glm.exe",                       # pre-rename name of the colibri engine
     "iobench", "iobench.exe",
@@ -43,6 +44,7 @@ FILES = [
     "deepseek_v4", "deepseek_v4.exe", "deepseek_v4.cflags", "deepseek_v4.cudaflags",
     "deepseek_v4.ldflags",
     "deepseek_v41", "deepseek_v41.exe",
+    "hy4_flash", "hy4_flash.exe",
     "mimo", "mimo.exe",
     "ergo", "ergo.exe",
     "qwenimage", "qwenimage.exe",

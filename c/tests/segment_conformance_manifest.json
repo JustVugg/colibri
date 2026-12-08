@@ -140,6 +140,20 @@
       "real_adapter_required": true
     },
     {
+      "family_id": "hy4_flash",
+      "state_schema": "fixture/hy4-flash-mla-cla-v1",
+      "state_components": [
+        "mla_kv",
+        "cla_shared_kv",
+        "moe_routing"
+      ],
+      "oracle": {
+        "kind": "generated_tiny",
+        "path": "tools/make_hy4_flash_tiny.py"
+      },
+      "real_adapter_required": true
+    },
+    {
       "family_id": "mimo",
       "state_schema": "fixture/mimo-kv-ring-sink-v1",
       "state_components": [
