@@ -167,6 +167,21 @@
         "path": "tools/make_mimo_tiny.py"
       },
       "real_adapter_required": true
+    },
+    {
+      "family_id": "nemotron_h",
+      "state_schema": "fixture/nemotron-h-mamba-kv-v1",
+      "state_components": [
+        "mamba_recurrent",
+        "convolution",
+        "attention_kv",
+        "vision"
+      ],
+      "oracle": {
+        "kind": "generated_tiny",
+        "path": "tools/make_nemotron_tiny.py"
+      },
+      "real_adapter_required": true
     }
   ]
 }
