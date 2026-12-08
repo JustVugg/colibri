@@ -244,5 +244,35 @@ class Lfm3ImageTest(unittest.TestCase):
         self.assertIsNone(image)
 
 
+
+class QwenImageCeilingTest(Lfm3ImageTest):
+    """Qwen3.6's, Qwen3.8's and Qwen4's pictures: QWEN_MAX_IMAGE_TOKENS unless Q38_ / Q36_MAX_IMAGE_TOKENS says."""
+
+    def setUp(self):
+        super().setUp()
+        openai_server.ARCH, openai_server.CHAT_FLAVOR = "qwen38", "qwen4"
+
+    def tearDown(self):
+        super().tearDown()
+        os.environ.pop("Q38_MAX_IMAGE_TOKENS", None)
+
+    def test_a_gguf_folder_with_its_mmproj(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "gguf.json").write_text(json.dumps({"gguf": "x.gguf", "mmproj": "mmproj-x.gguf"}))
+            self.expand(folder)
+        self.assertEqual(self.ceilings, [openai_server.QWEN_MAX_IMAGE_TOKENS])
+        self.assertEqual(openai_server.QWEN_MAX_IMAGE_TOKENS, 2048)   # a 1920 x 1080 picture whole (2040)
+
+    def test_the_ceiling_comes_from_the_environment(self):
+        os.environ["Q38_MAX_IMAGE_TOKENS"] = "16384"
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "gguf.json").write_text(json.dumps({"gguf": "x.gguf", "mmproj": "mmproj-x.gguf"}))
+            self.expand(folder)
+        self.assertEqual(self.ceilings, [16384])
+
+    def test_no_tower_no_expansion(self):
+        pass   # the engine answers that one (Lfm3ImageTest's covers the gateway's side)
+
+
 if __name__ == "__main__":
     unittest.main()

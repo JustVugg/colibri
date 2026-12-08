@@ -25,7 +25,7 @@ colibri runs the GGUF files people already have on disk. The ggml blocks are com
 | `flint` | Flint (RecursiveSI/flint; [qwen36.md](qwen36.md#flint)) | qwen36 |
 | `muse-spark` | Muse Spark Open, text ([qwen36.md](qwen36.md#muse-spark-open)) | qwen36 |
 | `lfm3` | LFM3-VL, text, and pictures with the `mmproj-*.gguf` next to it ([qwen36.md](qwen36.md#lfm3-vl)) | qwen36 |
-| `qwen4exp` | Qwen3.8-Flash-Next (and its MTP head) | qwen38 |
+| `qwen4exp`, `qwen4moe` | Qwen3.8-Flash-Next and Qwen4-35B-A3B (their MTP heads; Qwen4's pictures with the `mmproj-*.gguf` next to it; ISTA-DASLab's n-gram table from `ngram/`, [qwen38.md](qwen38.md#qwen4-35b-a3b)) | qwen38 |
 | `deepseek4` | DeepSeek V4 Flash | deepseek_v4 |
 | `deepseek41` | DeepSeek V4.1 Flash (files with e4m3 engram rows, and the published K-quant and IQ files; `dflash`, its DSpark head, with `--mtp`) | deepseek_v41 |
 | `inkling` | Inkling | inkling |
@@ -44,7 +44,7 @@ A GGUF of another architecture is refused by `coli import` with the list above.
 ## Two modes
 
 - **`--mode link`** (the default): the engine reads the GGUF where it is. Nothing is copied.
-- **`--mode copy`**: also writes `model.colibri.gguf`, with every dense tensor byte for byte and each layer's routed experts re-laid out one expert per 4 KiB-aligned slot (gate, up and down contiguous), so that an expert is one aligned read. It works for every architecture with routed experts but `qwen4exp`, whose engine reads in place only.
+- **`--mode copy`**: also writes `model.colibri.gguf`, with every dense tensor byte for byte and each layer's routed experts re-laid out one expert per 4 KiB-aligned slot (gate, up and down contiguous), so that an expert is one aligned read. It works for every architecture with routed experts but `qwen4exp` and `qwen4moe`, whose engine reads in place only.
 
 Both are lossless: the same blocks, the same tokens.
 

@@ -137,6 +137,14 @@ OTHER_FAMILY_PATHS = {
                        "official FP8 checkpoint (Qwen/Qwen3.8-Flash-Next-FP8) and run it "
                        "directly, optionally adding int4-g64 experts with "
                        "tools/convert_qwen38_experts_int4.py; see docs/qwen38.md",
+    "qwen4_moe":       "Qwen4-MoE is NOT converted by this tool: download the official "
+                       "checkpoint (Qwen/Qwen4-35B-A3B or Qwen/Qwen4-35B-A3B-FP8) and run "
+                       "it directly on qwen38, optionally adding int4-g64 experts with "
+                       "tools/convert_qwen38_experts_int4.py; see docs/qwen38.md",
+    "qwen4_moe_text":  "Qwen4-MoE is NOT converted by this tool: download the official "
+                       "checkpoint (Qwen/Qwen4-35B-A3B or Qwen/Qwen4-35B-A3B-FP8) and run "
+                       "it directly on qwen38, optionally adding int4-g64 experts with "
+                       "tools/convert_qwen38_experts_int4.py; see docs/qwen38.md",
     "qwen3_5_moe":     "Qwen3.6: use tools/convert_qwen36.py",
     "qwen3_5_moe_text":"Qwen3.6: use tools/convert_qwen36.py",
     "qwen3_5":         "Qwen3.8-27B (dense): use tools/convert_qwen36.py, see docs/qwen36.md",
@@ -165,6 +173,7 @@ OTHER_FAMILY_PATHS = {
     "deepseek_v4":     "DeepSeek V4: see docs/deepseek-v4.md, section Download",
     "deepseek_v41":    "DeepSeek V4.1: no conversion needed -- its experts already ship fp4 and its dense fp8; run tools/prepare_dsv41.py once, see docs/deepseek-v41.md",
     "deepseek_v41_text": "DeepSeek V4.1: no conversion needed -- see docs/deepseek-v41.md",
+    "hy_v4_flash":     "Tencent Hy4-Flash: use tools/convert_hy4_flash_int4.py (int4g64) or tools/gguf_import.py (standard & AngelSlim GGUF)",
     "mimo_v2":         "MiMo-V2.6 is NOT converted: its experts already ship MXFP4 and its "
                        "dense FP8/BF16, and the engine reads the release as downloaded; "
                        "see docs/mimo.md",

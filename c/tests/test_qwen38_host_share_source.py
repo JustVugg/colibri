@@ -121,7 +121,7 @@ class Qwen38HostShareSourceTest(unittest.TestCase):
     def test_the_switch_is_read_once_and_registered(self):
         self.assertEqual(self.h.count('getenv("COLI_CUDA_CHAIN_HOST_THREAD")'), 1)
         on = body(self.h, "static int q38cc_hs_on(Q38CChain *ch, int n) {")
-        self.assertIn("if (n > Q38CC_DM_ROWS || !ch->dm_on) return 0;", on)
+        self.assertIn("if (!ch->dm_on) return 0;", on)
         self.assertIn("g_q38cc_hs_state = e && *e == '0' ? -1 : 2;", on)
         # the thread starts for the first share handed to it, never where every expert is on the card
         self.assertNotIn("pthread_create", on)
