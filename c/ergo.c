@@ -438,6 +438,7 @@ typedef struct {
     kv_prefix kvp;
     uint64_t clock, hits, miss, bytes_read, forwards;
     uint64_t pf_issued, pf_used, pf_waits;   /* the next layer's experts read ahead (ERGO_PREFETCH) */
+    uint8_t *arena; size_t arena_slot; int arena_pinned;   /* every RAM slot in one allocation, page-locked once for the card */
     double t_pf_wait;
     double t_disk, t_expert, t_attn;
     int direct;                   /* ERGO_DIRECT (1): the experts read with O_DIRECT, past the page cache */
@@ -521,10 +522,25 @@ static void expert_table_init(Model *m) {
     }
 }
 
+static size_t ergo_slot_bytes(const Model *m);
 static void cache_init(Model *m, int cap) {
     Cfg *c = &m->c;
     if (cap < c->topk) cap = c->topk;
     if (cap > c->n_experts) cap = c->n_experts;
+#ifdef COLI_CUDA
+    /* with the card: every slot in one allocation, page-locked once (ERGO_CUDA_PIN), so the card copies
+     * a streamed expert at the bus's full rate with no registration in the middle of a token */
+    if (g_cu_dev >= 0 && env_int("ERGO_CUDA_PIN", 1)) {
+        m->arena_slot = ergo_slot_bytes(m);
+        const size_t bytes = (size_t)c->n_layers * (size_t)cap * m->arena_slot;
+        const double t0 = now_s();
+        if (posix_memalign((void **)&m->arena, 4096, bytes) == 0) {
+            m->arena_pinned = coli_cuda_host_register(m->arena, bytes) ? 1 : -1;
+            fprintf(stderr, "[ergo] the experts' RAM slots: %.1f GB in one allocation, %s in %.1f s\n", bytes / 1e9,
+                    m->arena_pinned > 0 ? "page-locked for the card" : "not page-locked (the card copies them slower)", now_s() - t0);
+        } else m->arena = NULL;
+    }
+#endif
     for (int li = 0; li < c->n_layers; li++) {
         if (!c->moe[li]) continue;
         LCache *lc = &m->cache[li];
@@ -554,6 +570,11 @@ static size_t ergo_slot_bytes(const Model *m) {
     return b;
 }
 static void expert_read(Model *m, int li, int eid, Slot *s) {
+    LCache *lc = &m->cache[li];
+    if (!s->buf && m->arena && lc->s && s >= lc->s && s < lc->s + lc->cap) {   /* a cache slot: its place in the arena */
+        s->buf = m->arena + ((size_t)li * (size_t)lc->cap + (size_t)(s - lc->s)) * m->arena_slot;
+        s->pinned = m->arena_pinned;
+    }
     if (!s->buf && posix_memalign((void **)&s->buf, 4096, ergo_slot_bytes(m))) {
         fprintf(stderr, "[ergo] out of memory for an expert slot\n"); exit(1);
     }
@@ -858,6 +879,8 @@ typedef struct {
     int fmt[2];                  /* the slots' formats, up and down: 100 + the ggml type */
     float share[2];              /* of a group's non-resident experts the card streams: decode, prompt */
     int pin;                     /* page-lock a RAM slot before its first copy (ERGO_CUDA_PIN) */
+    int nfix;                    /* slots [0, nfix) keep their residents; [nfix, n) take the streamed experts */
+    int cpu_threads;             /* the CPU's team while the card's thread runs: one fewer (its sync spins) */
     uint64_t clock, res_hits, streamed, stream_bytes, fails;
     double gpu_ms, cpu_ms, wait_ms;
 } GTier;
@@ -920,10 +943,20 @@ static void gt_init(Model *m) {
     }
     free(tmp.buf);
     g_gt.n = n;
+    /* a ring for the streamed experts (ERGO_CUDA_STREAM_SLOTS, 16): every other slot keeps its resident,
+     * which an LRU over all of them lost to the stream within a token (1 hit in 40,875 copies) */
+    int ring = env_int("ERGO_CUDA_STREAM_SLOTS", 16);
+    if (ring < 1) ring = 1;
+    if (ring > n) ring = n;
+    g_gt.nfix = n - ring;
+    for (int si = g_gt.nfix; si < n; si++) { if (g_gt.s[si].key >= 0) g_gt.map[g_gt.s[si].key] = -1; g_gt.s[si].key = -1; }
+    g_gt.cpu_threads = omp_get_max_threads() - 1;
+    if (g_gt.cpu_threads < 1) g_gt.cpu_threads = 1;
     coli_cuda_mem_info(g_cu_dev, &fb, &tb);
-    fprintf(stderr, "[ergo] CUDA expert tier: %d experts on the card (%.2f GB) in %.1f s, the GGUF's calibrated order first; "
-                    "the others streamed over the bus beside the CPU's; %.2f GB free on the card (ERGO_CUDA_EXPERTS=0: off)\n",
-            n, n * (double)eb / 1e9, now_s() - t0, fb / 1e9);
+    fprintf(stderr, "[ergo] CUDA expert tier: %d experts on the card (%.2f GB) in %.1f s, the GGUF's calibrated order first, "
+                    "and %d slots the others stream through beside the CPU's (%d threads then); %.2f GB free on the card "
+                    "(ERGO_CUDA_EXPERTS=0: off)\n",
+            g_gt.nfix, n * (double)eb / 1e9, now_s() - t0, n - g_gt.nfix, g_gt.cpu_threads, fb / 1e9);
 }
 #endif
 
@@ -1201,11 +1234,12 @@ static void mlp_relu2(const DW *up, const DW *down, const float *xn, int n, floa
  * holds expert j's bytes, its pairs are first[j] .. first[j + 1] of xg, u and d; up, relu^2 into
  * u, down into d, in two parallel passes split in row blocks. */
 static void cpu_experts(Model *m, int li, Slot *const *slots, const int *which, int nw, const int *first,
-                        const float *xg, float *u, float *d) {
+                        const float *xg, float *u, float *d, int nt) {
+    if (nt < 1) nt = omp_get_max_threads();
     const int H = m->c.hidden, MI = m->c.moe_inter, BLOCK_ROWS = 256;
     const int gx = m->gx, *gxt = gx ? m->gx_t + 2 * li : NULL;
     const int up_blocks = (MI + BLOCK_ROWS - 1) / BLOCK_ROWS, down_blocks = (H + BLOCK_ROWS - 1) / BLOCK_ROWS;
-    #pragma omp parallel for schedule(dynamic, 1)
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
     for (int task = 0; task < nw * up_blocks; task++) {
         const int j = which ? which[task / up_blocks] : task / up_blocks, blk = task % up_blocks, r = first[j + 1] - first[j];
         if (!r) continue;
@@ -1221,7 +1255,7 @@ static void cpu_experts(Model *m, int li, Slot *const *slots, const int *which, 
         }
         if (scratch != tmp) free(scratch);
     }
-    #pragma omp parallel for schedule(dynamic, 1)
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
     for (int task = 0; task < nw * down_blocks; task++) {
         const int j = which ? which[task / down_blocks] : task / down_blocks, blk = task % down_blocks, r = first[j + 1] - first[j];
         if (!r) continue;
@@ -1287,7 +1321,7 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
         g_gt.s[gslot[j]].used = stamp; jobs[nj++] = j;
     }
     int ns = (int)(g_gt.share[phase] * (float)nb + 0.5f);
-    if (ns > g_gt.n - nr) ns = g_gt.n - nr;
+    if (ns > g_gt.n - g_gt.nfix) ns = g_gt.n - g_gt.nfix;
     /* which of the RAM experts: in a prompt the ones with the most rows */
     int order[4096 + 256];
     for (int j = 0; j < nb; j++) order[j] = nr + j;
@@ -1299,9 +1333,9 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
         }
     for (int k = 0; k < nb; k++) {
         const int j = order[k];
-        if (k < ns) {   /* the least recently used slot no job of this step holds */
+        if (k < ns) {   /* the stream ring's least recently used slot no job of this step holds */
             int best = -1; uint64_t old = UINT64_MAX;
-            for (int si = 0; si < g_gt.n; si++) if (g_gt.s[si].used < stamp && g_gt.s[si].used < old) { old = g_gt.s[si].used; best = si; }
+            for (int si = g_gt.nfix; si < g_gt.n; si++) if (g_gt.s[si].used < stamp && g_gt.s[si].used < old) { old = g_gt.s[si].used; best = si; }
             if (best >= 0) {
                 GSlot *g = &g_gt.s[best];
                 if (g->key >= 0) g_gt.map[g->key] = -1;
@@ -1318,7 +1352,7 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
     const int threaded = nj > 0 && nc > 0 && pthread_create(&th, NULL, gt_work, &w) == 0;
     if (nj > 0 && !threaded) gt_work(&w);
     const double t0 = now_s();
-    if (nc) cpu_experts(m, li, slots, cpu, nc, first, xg, u, d);
+    if (nc) cpu_experts(m, li, slots, cpu, nc, first, xg, u, d, threaded ? g_gt.cpu_threads : 0);
     const double tc = (now_s() - t0) * 1e3;
     if (threaded) pthread_join(th, NULL);
     const double tw = (now_s() - t0) * 1e3 - tc;
@@ -1342,7 +1376,7 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
         if (!slots[j]) { Slot *one[1]; experts_ensure(m, li, &ids[j], 1, one); slots[j] = one[0]; }
         fj[nf++] = j;
     }
-    if (nf) cpu_experts(m, li, slots, fj, nf, first, xg, u, d);
+    if (nf) cpu_experts(m, li, slots, fj, nf, first, xg, u, d, 0);
 }
 #endif
 
@@ -1401,7 +1435,7 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
             gt_split(m, li, ids, slots, nr, nb, n, first, xg, u, d);
         } else
 #endif
-        cpu_experts(m, li, slots, NULL, nb, first, xg, u, d);
+        cpu_experts(m, li, slots, NULL, nb, first, xg, u, d, 0);
         /* each pair's output through its expert's RMSNorm, into its (row, choice) place */
         #pragma omp parallel for schedule(static)
         for (int i = 0; i < total; i++) {
