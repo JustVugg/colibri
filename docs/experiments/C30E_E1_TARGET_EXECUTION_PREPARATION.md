@@ -1,9 +1,12 @@
-# C30e E1 — ordinary target preparation and stopped v4 campaign
+# C30e E1 — ordinary target preparation and v4/v5 campaign record
 
-**Status:** the 12 v4 specs were authorized for an initial native evidence
-campaign, but its **first attempted arm failed monitoring; 11 were not
-launched**. The original campaign is stopped and no further launch is
-authorized. The
+**Status:** the original v4 campaign remains stopped after its **first attempted
+arm failed monitoring; 11 were not launched**. Its unresolved ledger, lock and
+partial evidence remain preserved and must never be resumed. By direct user
+authorization, the fresh v5 campaign subsequently completed all 12 sequential
+target launches with valid supervised verdicts and exact within-backend
+repeatability. The v5 authorization is spent; no further launch is authorized.
+The
 [master](C30E_CPU_METAL_EXECUTION_SURVEILLANCE.md) remains the decision authority.
 The accepted model-free qualification capture fixture PASS at `72ea960d` is
 recorded in the master and [archived](#1-accepted-fixture-evidence). The
@@ -11,12 +14,12 @@ recorded in the master and [archived](#1-accepted-fixture-evidence). The
 pinned ordinary CPU and Metal-requested execution, independently qualified.
 Controlled Metal speculation and dynamic backend alternation remain **deferred,
 not qualified**; the normal speculation safety gate is preserved. **E1 remains
-unqualified. No *additional* model load, inference-service start, E2 or C31
-is authorized.** All 12 specs passed non-launching validation; read-only
-binding and the incident are recorded in §7. Native evidence collection does
-not require cross-engine numerical bounds, rank equality or aligned independent
-state; these remain unresolved research, not passed. Native mathematical,
-structural and continuation correctness and every safety gate remain mandatory.
+unqualified. No inference-service start, E2 or C31 is authorized.** All v5
+specs passed non-launching validation; read-only binding and the v4 incident
+are recorded below. Native evidence collection does not require cross-engine
+numerical bounds, rank equality or aligned independent state; these remain
+unresolved research, not passed. Native mathematical, structural and
+continuation correctness and every safety gate remain mandatory.
 
 ## 1. Accepted fixture evidence
 
@@ -248,9 +251,9 @@ occurred; any future restoration still needs supervision.
 but the first target arm failed the mandatory monitoring/cleanup evidence
 gate. E1 is unqualified. Stop for independent architectural review.**
 
-## 8. Focused supervision repair and fresh unlaunched campaign (review pending)
+## 8. Focused supervision repair and v5 prelaunch readiness (historical)
 
-**2026-12-08; not target authorization.** Independent review accepted the
+**2026-12-08; prelaunch record, superseded by §9.** Independent review accepted the
 preceding incident disposition and requested a supervision-only repair.
 Root cause: the v4 one-off launcher resolved `python3` through a restricted
 `PATH` to Apple Python 3.9.6, which lacks `os.waitid`. The first model child
@@ -310,5 +313,72 @@ on first repeats); no spec or model was launched as a result. Final private
 The old v4 ledger/lock/partial evidence hashes match their pre-repair
 record. Any future launch requires **separate independent review and fresh
 target authorization**, the exact absolute interpreter, unchanged target
-gates and one-model-at-a-time fail-closed campaign procedure. **E1 remains
-unqualified.**
+gates and one-model-at-a-time fail-closed campaign procedure. At that prelaunch
+point, any launch required separate review and fresh authorization. The direct
+authorization and completed v5 result are recorded in §9; no further launch is
+authorized. **E1 remains unqualified.**
+
+## 9. Authorized v5 target campaign — complete, not final qualification
+
+**Authorization and result (2026-12-08).** Following the focused supervision
+correction at `efc6ed0070d3dfcf2b9248a0ca99e560d6658e17`, direct user
+authorization covered the 12 fresh v5 targets: CPU and Metal at checkpoint
+ends 8, 9 and 37, with two independent repeats per configuration. They ran
+sequentially, one model process at a time, using the pinned Python 3.14.8
+executable and hash, the corrected supervised runner, retained diagnostic
+binaries, frozen model/prefix and unchanged inference profiles. No rebuild,
+reference replay, service start, inference change or additional workload cell
+was made.
+
+All **12/12 arms are valid** in the shared v5 campaign ledger; none failed or
+was interrupted. Every capture has complete canonical coverage: end 8,
+1,024 records / 67,065,920 bytes; end 9, 504 / 67,055,972; end 37, 1,624 /
+67,656,292. All six within-backend repeat pairs are whole-file SHA-256 exact,
+including logical f16 K/V, every DeltaNet recurrent and convolution cell,
+ordered routing IDs/weights, committed IDs, metadata and raw logits. Capture
+hashes, arm verdicts, effective-execution reports and all per-arm resource and
+cleanup measurements are reconciled in
+`/Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v5/campaign-reconciliation.json`
+(SHA-256 `505e85fc2bf1003629b7c071ea14d546f912619767fdf3dab908b7f2ee574c4d`).
+That report and the complete arm evidence remain outside Git.
+
+Fresh pre-campaign admission was 81% free with 0 MiB swap and no stale
+experimental process. Per-arm monitoring recorded minimum free memory of 23%
+(above the 20% stop threshold), maximum absolute swap of 263.8125 MiB (below
+the 2,900 MiB stop threshold), no timeout, missing measurement, device/queue
+error or campaign stop. All 12 owned process groups exited cleanly without
+signals or survivors; final host admission recovered to 71% free and 13.25 MiB
+swap. The old v4 ledger, lock and six partial-evidence artifacts still match
+their recorded hashes.
+
+Metal execution is demonstrated for these cells, not inferred from a request
+flag: all six arms report mapped registration, positive eligible dispatch and
+per-phase submitted = completed = published = consumed counts, with no pending,
+discarded, injected, errored or eligible CPU-fallback work. CPU-only execution
+and f16 KV allocation are likewise recorded. CPU and Metal top-1 IDs match at
+the three observed checkpoints (16, 471 and 198); full-logit, route and state
+differences are retained as **diagnostic cross-engine observations only**,
+not qualification failures or evidence of equivalence.
+
+**Disposition and smallest remaining procedure.** This is a successful,
+bounded initial native campaign, not final E1 qualification. The captures
+establish structure and exact within-backend repeatability, but do not by
+themselves establish mathematical state correctness, valid state continuation
+or reuse, or complete E1 coverage. Stop for independent review. The smallest
+remaining procedure is to:
+
+1. Reconcile the retained v5 captures against the existing selected-operation
+   oracle and perform native mathematical, structural and continuation checks
+   over the captured logical state; do not rerun these 12 arms.
+2. Separately review and authorize only the additional cells needed for
+   parallel prefill (`S>=64`, with positive gathered D3 evidence), a second
+   independently selected prefix, matched cold/reuse state continuation, and
+   an upper-context checkpoint. These are uncovered, not implicit passes.
+3. Bind the existing C30d r2 evidence (42 offline checks, 57 runtime checks
+   and the 19-region phase/envelope/no-double-count ledger) to the actual
+   candidate; review applicable emitted-value privacy, effective launch and
+   cleanup. Reuse accepted checks unless identity binding shows a concrete
+   gap; do not broaden this into a new tooling or workload campaign.
+4. Have the independent reviewer disposition every remaining applicable and
+   uncovered row before issuing an E1 verdict. No E2, C31, service startup,
+   controlled Metal verify or alternation is authorized by this result.

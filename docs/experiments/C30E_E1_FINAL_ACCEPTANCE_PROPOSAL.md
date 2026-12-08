@@ -1,13 +1,16 @@
 # C30e E1 — proposed final native acceptance matrix (for independent review)
 
-**Status: policy accepted in principle; bounded campaign stopped after its
-first attempted launch.** E1 remains **unqualified**. No further Colibri
-target launch, inference-service start, capability enhancement, E2 or C31 is
+**Status: policy accepted in principle; the v4 campaign stopped after its first
+attempt, and the fresh v5 initial campaign is now complete.** E1 remains
+**unqualified**. The v5 authorization is spent; no further Colibri target
+launch, inference-service start, capability enhancement, E2 or C31 is
 authorized here. The [master](C30E_CPU_METAL_EXECUTION_SURVEILLANCE.md) governs
 safety and authority; the CCTV placement and preinstallation observer contract
-remain frozen. This proposal reuses the [12 v4 specs](C30E_E1_TARGET_EXECUTION_PREPARATION.md#4-bounded-initial-ordinary-campaign-12-authorized-stopped-after-first-attempt),
-the gated diagnostic binaries, the supervised runner and accepted evidence.
-It does not waive any correctness or safety obligation.
+remain frozen. The v5 campaign reused the same 12 workload cells as the
+[v4 matrix](C30E_E1_TARGET_EXECUTION_PREPARATION.md#4-bounded-initial-ordinary-campaign-12-authorized-stopped-after-first-attempt)
+with fresh specs, evidence paths and ledger, plus the retained diagnostic
+binaries and corrected supervised runner. It does not waive any correctness
+or safety obligation. See §5 for the current result and remaining procedure.
 
 **Architectural position.** Colibri is an independent inference engine;
 llama.cpp is an independent comparative implementation, not an absolute
@@ -87,7 +90,7 @@ diagnostic or different-context result.
 | Optional deferrals (layer-wide fusion, D5 GPU down, qpack/affine, other tiers, GLM, generic paths) | Per-operation exclusion with shared safety retained, or row kept and controlled | Linked-but-not-entered qpack; retained gathered D3 | Reviewer exclusion ledger | deferred / pending | none; an exclusion waives no shared safety row |
 | E2 / C31 boundary | Only a qualified + architecturally approved E1 permits requesting E2 | Frozen CCTV placement accepted | Independent E1 sign-off | not applicable now | none |
 
-## 3. First campaign incident and next procedure
+## 3. First v4 campaign incident (historical)
 
 The authorized campaign attempted **only** `cpu-prefill08-r1`. Read-only
 candidate/spec/storage/admission binding passed 112 checks (81% free, 0 MiB
@@ -135,7 +138,7 @@ No inference service, binary, model, observer or configuration was replaced.
    provenance/privacy applicability. No such cell is authorized here.
 5. Only after each applicable row closes, issue an independent E1 verdict.
 
-## 4. Exact remaining blockers and decisions
+## 4. v4 blockers and decisions (historical snapshot)
 
 1. **Immediate stop:** incompatible Python interpreter left an unresolved
    campaign row and unverified monitored cleanup; independent incident review,
@@ -158,3 +161,50 @@ No inference service, binary, model, observer or configuration was replaced.
 distinguished from unresolved cross-engine equivalence. One attempted target
 arm is incomplete due to a monitor/interpreter failure; no other launch.
 E1 remains unqualified. Stop for independent architectural review.**
+
+## 5. v5 initial campaign result and minimum E1 closure procedure
+
+This current addendum supersedes the campaign-status rows and next-procedure
+statements in §§1–4 for the fresh v5 campaign; the v4 incident remains
+historical and its evidence is unchanged. Direct user authorization covered 12
+sequential target arms: CPU/Metal × ends 8/9/37 × two repeats. All 12 passed
+supervised structural-capture and effective-execution gates. Each backend's
+three repeat pairs are whole-file SHA-256 exact, including complete logical
+K/V and DeltaNet state, ordered routing records, committed IDs and raw logits.
+The per-arm evidence and cross-engine diagnostic-only comparisons are retained
+in the private
+`/Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v5/campaign-reconciliation.json`
+(SHA-256 `505e85fc2bf1003629b7c071ea14d546f912619767fdf3dab908b7f2ee574c4d`).
+The seven originally recorded v4 incident-artifact hashes still match.
+
+For these bounded cells, CPU-only execution/f16 KV and actual Metal mapped
+registration, dispatch, completion, publication and consumption are
+demonstrated. Per-phase Metal accounting reconciles; no eligible CPU fallback,
+unknown, pending, discarded, injected or errored work was reported. Resource
+and cleanup gates passed: minimum free memory 23%, maximum absolute swap
+263.8125 MiB, no timeout or monitor stop, and no owned survivors. The CPU and
+Metal top-1 IDs match at ends 8/9/37 (16/471/198); their full-logit, route and
+state differences remain diagnostic research, not automatic native failures
+or a cross-engine equivalence claim.
+
+**E1 is not qualified.** Exact repeats and complete capture structure do not
+prove native state mathematics or continuation correctness, and this campaign
+does not cover parallel prefill (`S>=64`), another independently selected
+prefix, matched state reuse or upper context. The minimum next procedure is:
+
+1. Independently review and bind the v5 arm evidence to the already accepted
+   candidate, then run mathematical, structural and continuation checks over
+   captured logical K/V and DeltaNet state using the existing selected-operation
+   oracle. Do not repeat the completed arms or reference collection.
+2. Separately review and authorize the smallest missing native cells: parallel
+   prefill with positive gathered D3 evidence; a second independently selected
+   prefix; a cold/matched-reuse continuation pair; and an upper-context
+   checkpoint. These remain uncovered until reviewed evidence exists.
+3. Bind the existing C30d r2 package (42 offline checks, 57 runtime checks,
+   and the 19-region phase/envelope/no-double-count ledger) to the actual
+   candidate; close applicable emitted-value privacy, effective-launch and
+   cleanup review. Reuse accepted checks unless a concrete identity gap is
+   found.
+4. Stop for independent review and issue an E1 decision only after each
+   applicable row is closed or explicitly dispositioned. No further launch,
+   service startup, E2 or C31 is authorized by v5.

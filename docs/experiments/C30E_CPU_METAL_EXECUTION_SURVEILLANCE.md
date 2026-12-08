@@ -7,8 +7,28 @@ is the source-bound camera matrix, corrected clock-domain contract, finite E1
 qualification proposal, and E2/E3/E4/E5 gate checklist. Its proposed capability
 exclusions and pinned execution policy require explicit approval; they do not
 silently amend D1–D4, shared safety, numerical/reference policy, or the
-speculation gate. **E1 remains unqualified; full-target authorization is
-spent; E2 has not begun.** This master remains the decision authority.
+speculation gate. **E1 remains unqualified; the prior v4 full-target
+authorization is spent; E2 has not begun.** This master remains the decision
+authority.
+
+**Current E1 status — v5 initial native campaign complete (2026-12-08):**
+direct user authorization covered CPU and Metal at ends 8, 9 and 37, two
+independent repeats each. All 12 sequential supervised arms passed structural
+capture and effective-execution checks; all six within-backend whole-capture
+repeat pairs are SHA-256 exact. Metal dispatch/completion/publication/consumption
+accounting reconciles per phase, and every owned process group was cleaned up
+without signals or survivors. Minimum free memory was 23%, peak absolute swap
+263.8125 MiB; no stop gate fired. The private reconciliation report is at
+`/Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v5/campaign-reconciliation.json`
+(SHA-256 `505e85fc2bf1003629b7c071ea14d546f912619767fdf3dab908b7f2ee574c4d`).
+The failed v4 campaign and its evidence remain unchanged. This bounded result
+does **not** close native mathematical state correctness, continuation/reuse,
+parallel-prefill, additional-prefix/context or C30d applicability obligations;
+cross-engine numerical/state differences remain diagnostic only. **E1 remains
+unqualified. Stop for independent review; no further launch, service start, E2
+or C31 is authorized.** See the
+[v5 preparation closeout](C30E_E1_TARGET_EXECUTION_PREPARATION.md#9-authorized-v5-target-campaign--complete-not-final-qualification)
+for arm-level evidence and the smallest remaining procedure.
 
 **Final E1 qualification preparation at `88a77b45`:**
 [bounded evidence reconciliation, proposed pinned capability scope and finite
