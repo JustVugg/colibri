@@ -109,6 +109,53 @@ cold: "What is the capital of Italy? Answer in one sentence." with thinking off 
 "The capital of Italy is Rome." and stopped on `<ctrl100>`; prompt 61 tokens in 30 s, 0.75
 tok/s, 44.7 GB of RSS.
 
+### antirez's DwarfStar GGUF
+
+[antirez/ergo-gguf](https://huggingface.co/antirez/ergo-gguf) is one 368 GB file for DwarfStar:
+calibrated IQ2_XXS up and Q2_K down projections for the routed experts, everything else as
+released (BF16 matrices, F32 norms and embedding), its data aligned to 16 KiB, and the 2,048
+experts its calibration found hottest listed in its metadata (`ergo.expert_preload_order`,
+layer * 256 + expert). `coli import` reads it in place too. Checked against the release's own
+bytes (layer 1):
+
+- **Its own names** for the same tensors (`post_attn_norm`, `attn_residual`, `ffn_exp_norm`,
+  `exp_probs_b.weight`, ...), in the same orientation as llama.cpp's: the shared expert's rows
+  are the release's columns, the router's too.
+- **The residual gates as released**, not folded (`attn_residual` bit for bit the release's
+  `post_attention_residual.scale`): the importer leaves `residual_gates` out.
+- **The layer kinds as a period** (`ergo.attention.global_period`, 4) instead of a pattern.
+- **The tokenizer** typed `bpe` with Ergo's pre-tokenizer and its 549,662 merges: read as the
+  SentencePiece form, it is the release's tokenizer.json (vocab, merges, the 249 added tokens).
+- **The preload order** goes into the imported config; the engine reads those experts into its
+  RAM slots before the first request (`ERGO_PRELOAD`).
+
+## The card
+
+With `COLI_CUDA=1`:
+
+- **The dense part on the card.** Each layer's attention and shared expert, then the dense MLP
+  and the head, at int8 (about 21 GB), their host copies dropped so that RAM goes to the experts.
+- **The CUDA expert tier** in what the dense part leaves (`ERGO_CUDA_EXPERTS`): whole experts in
+  the GGUF's blocks, the calibrated order first. A step's experts the card holds run there; of
+  the others, a share is copied over the bus through a ring of slots and computed by a thread of
+  its own while the CPU computes the rest, the share following which side waited. The RAM slots
+  come from one allocation page-locked at startup.
+- **The next layer's experts read ahead** during a decode step (`ERGO_PREFETCH`): the next MoE
+  layer's router scores the residual and its likely experts start reading once the layer's own
+  reads are done; about 70% of them are routed.
+
+antirez's GGUF on gpu (RTX PRO 4000, PCIe 4.0 x8, 62 GB RAM, NVMe RAID), 36 RAM slots a layer,
+"Write a short story, about 150 words, ..." with thinking off, 160 tokens:
+
+| configuration | prompt (73 tokens) | decode | RAM |
+|---|---|---|---|
+| CPU only | 69.5 s | 0.72 tok/s | 48.4 GB (24 slots) |
+| dense part on the card | 46.1 s | 1.13 tok/s | 43.2 GB |
+| + CUDA expert tier (streamed share) | 36.5 s | 1.19 tok/s | 43.3 GB |
+
+The same story in each (greedy). At this size the decode is the experts': about 9.9 GB of them
+a token, through RAM slots that hold 14% of them, a 15 GB/s disk and an x8 bus.
+
 ## Variables
 
 See [ENVIRONMENT.md](ENVIRONMENT.md#ergo-engine-ergo).
