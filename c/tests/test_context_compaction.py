@@ -122,6 +122,15 @@ class CompactionPiecesTest(unittest.TestCase):
         self.assertEqual(error.context, (9000, 8192))
         self.assertEqual(gateway._engine_error(["CONTEXT_EXCEEDED", "70", "64"], "").context, (70, 64))
 
+    def test_a_full_card_is_busy_not_a_context_of_zero(self):
+        # Inkling-2 KV_SLOTS on CUDA: the other slots hold the card; a slot that can still grow is a 400 as before
+        full = gateway._engine_error(["CONTEXT_EXCEEDED", "prompt_tokens=10", "requested=64", "capacity=0", "slot=3",
+                                      "limit=device_memory"], "")
+        self.assertEqual((full.status, full.code, full.headers.get("Retry-After")), (429, "device_busy", "5"))
+        short = gateway._engine_error(["CONTEXT_EXCEEDED", "prompt_tokens=10", "requested=64", "capacity=2040",
+                                       "slot=3", "limit=device_memory"], "")
+        self.assertEqual((short.status, short.context), (400, (10, 2040)))
+
 
 class ChatContextTest(unittest.TestCase):
     def setUp(self):
