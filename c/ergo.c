@@ -479,6 +479,7 @@ typedef struct {
     uint64_t clock, hits, miss, bytes_read, forwards;
     uint64_t pf_issued, pf_used, pf_waits;   /* the next layer's experts read ahead (ERGO_PREFETCH) */
     uint8_t *arena; size_t arena_slot; int arena_pinned;   /* every RAM slot in one allocation, page-locked once for the card */
+    int moe_rank[ERGO_MAX_LAYERS];                         /* a MoE layer's place among them (the arena's rows) */
     double t_pf_wait;
     double t_disk, t_expert, t_attn;
     int direct;                   /* ERGO_DIRECT (1): the experts read with O_DIRECT, past the page cache */
@@ -572,7 +573,9 @@ static void cache_init(Model *m, int cap) {
      * a streamed expert at the bus's full rate with no registration in the middle of a token */
     if (g_gpu == 1 && env_int("ERGO_CUDA_PIN", 1)) {
         m->arena_slot = ergo_slot_bytes(m);
-        const size_t bytes = (size_t)c->n_layers * (size_t)cap * m->arena_slot;
+        int nmoe = 0;
+        for (int li = 0; li < c->n_layers; li++) m->moe_rank[li] = c->moe[li] ? nmoe++ : -1;
+        const size_t bytes = (size_t)nmoe * (size_t)cap * m->arena_slot;
         const double t0 = now_s();
         if (posix_memalign((void **)&m->arena, 4096, bytes) == 0) {
             m->arena_pinned = coli_cuda_host_register(m->arena, bytes) ? 1 : -1;
@@ -612,7 +615,7 @@ static size_t ergo_slot_bytes(const Model *m) {
 static void expert_read(Model *m, int li, int eid, Slot *s) {
     LCache *lc = &m->cache[li];
     if (!s->buf && m->arena && lc->s && s >= lc->s && s < lc->s + lc->cap) {   /* a cache slot: its place in the arena */
-        s->buf = m->arena + ((size_t)li * (size_t)lc->cap + (size_t)(s - lc->s)) * m->arena_slot;
+        s->buf = m->arena + ((size_t)m->moe_rank[li] * (size_t)lc->cap + (size_t)(s - lc->s)) * m->arena_slot;
         s->pinned = m->arena_pinned;
     }
     if (!s->buf && posix_memalign((void **)&s->buf, 4096, ergo_slot_bytes(m))) {
@@ -1133,15 +1136,16 @@ static void model_load(Model *m, const char *dir, int cap) {
     if (any_moe) {
         expert_table_init(m);
         if (cap <= 0) {   /* no cap given: what RAM has free now (the dense part loaded, on the card if it went there)
-                           * less the KV cache to come and 4 GB, in slots of every MoE layer */
+                           * less the KV cache to come and 6 GB (the process's own, the gateway, the prefix store a
+                           * quarter of what is free at the first request), in slots of every MoE layer */
             int moe_layers = 0, glob = 0;
             for (int li = 0; li < c->n_layers; li++) { moe_layers += c->moe[li]; glob += c->global[li]; }
             const double kv = (double)c->kv_heads * c->head_dim * 2 * sizeof(float) *
                               ((double)glob * ctx + (double)(c->n_layers - glob) * (c->window < ctx ? c->window : ctx));
-            const double room = compat_mem_available_gb() * 1e9 - kv - 4e9;
+            const double room = compat_mem_available_gb() * 1e9 - kv - 6e9;
             cap = room > 0 ? (int)(room / ((double)moe_layers * (double)ergo_slot_bytes(m))) : 0;
             if (cap > 64) cap = 64;
-            fprintf(stderr, "[ergo] cache %d/layer from %.1f GB of free RAM (the KV cache %.1f GB and 4 GB aside; ERGO_CAP sets it)\n",
+            fprintf(stderr, "[ergo] cache %d/layer from %.1f GB of free RAM (the KV cache %.1f GB and 6 GB aside; ERGO_CAP sets it)\n",
                     cap < c->topk ? c->topk : cap, compat_mem_available_gb(), kv / 1e9);
         }
         cache_init(m, cap); experts_preload(m);

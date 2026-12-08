@@ -1018,7 +1018,7 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `ERGO_CUDA_PIN` | 1 | Ergo: page-lock a RAM slot before the card's first copy from it (the bus's full rate); 0 copies from pageable memory. |
 | `ERGO_GPU_HOST` | 0 | Ergo with `COLI_CUDA=1` or `COLI_VULKAN=1`: 1 keeps the host copies of the dense matrices the card holds (by default they are dropped and their RAM goes to the experts' cache). |
 | `ERGO_GPU_RESERVE_MB` | 1024 | Ergo with `COLI_CUDA=1` or `COLI_VULKAN=1`: card memory left free when the dense matrices go up (each layer's attention and shared expert first, then the dense MLP and the head). |
-| `ERGO_CAP` | from free RAM | Ergo: expert cache slots per layer when no argument gives one; unset, what RAM has free once the dense part is loaded (on the card with `COLI_CUDA=1`), less the KV cache and 4 GB, at most 64; never below one routing step. |
+| `ERGO_CAP` | from free RAM | Ergo: expert cache slots per layer when no argument gives one; unset, what RAM has free once the dense part is loaded (on the card with `COLI_CUDA=1`), less the KV cache and 6 GB, at most 64; never below one routing step. |
 | `ERGO_LAYERS` | unset | Ergo, checking: only the first N layers, then the final norm and the head (a truncated model compared with transformers on the real weights), never an answer. |
 | `ERGO_LOGITS` | unset | Ergo, oracle: dump every prompt position's logits (f32) to this file. |
 | `ERGO_TRACE` | unset | Ergo, oracle: dump the residual after every sublayer of the first block. |
