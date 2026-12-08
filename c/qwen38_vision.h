@@ -84,6 +84,31 @@ typedef struct {
 static int (*q38v_device_linear)(float *out, const float *in, const Q38Linear *l, int rows);
 /* the same for the blocks' attention: qkv [n][3][heads][D] rotated, into att [n][heads][D] */
 static int (*q38v_device_attention)(float *att, const float *qkv, int n, int heads, int D, float scale);
+/* the blocks [l0, l1) whole on the device: x [n][hidden] in and out, the 2D RoPE's tables
+ * cos_t / sin_t [n][head_dim]; 1 when it ran them, 0 (x untouched) and the loop below does */
+static int (*q38v_device_blocks)(float *x, const Q38Vision *v, int l0, int l1, int n,
+                                 const float *cos_t, const float *sin_t);
+
+/* the blocks [l0, l1)'s arrays in the order the device takes them (coli_cuda_vision_blocks'
+ * ColiCudaVisBlock, qt_vision_blocks' QT_VIS_MATS a block): 1, or 0 where a block is not the
+ * shape it takes (a matrix of another width, a bias missing) */
+#define Q38V_BLOCK_MATS 12
+static int q38v_block_mats(const Q38Vision *v, int l0, int l1, const float **mats)
+{
+    const int H = v->hidden, I = v->inter;
+    if (H != v->heads * v->head_dim) return 0;
+    for (int l = l0; l < l1; l++) {
+        const Q38VBlock *b = &v->blocks[l];
+        if (b->qkv.in != H || b->qkv.out != 3 * H || b->proj.in != H || b->proj.out != H ||
+            b->fc1.in != H || b->fc1.out != I || b->fc2.in != I || b->fc2.out != H) return 0;
+        const float **m = mats + (size_t)(l - l0) * Q38V_BLOCK_MATS;
+        m[0] = b->norm1.w; m[1] = b->norm1.b; m[2] = b->norm2.w; m[3] = b->norm2.b;
+        m[4] = b->qkv.w; m[5] = b->qkv.b; m[6] = b->proj.w; m[7] = b->proj.b;
+        m[8] = b->fc1.w; m[9] = b->fc1.b; m[10] = b->fc2.w; m[11] = b->fc2.b;
+        for (int k = 0; k < Q38V_BLOCK_MATS; k++) if (!m[k]) return 0;
+    }
+    return 1;
+}
 
 static void q38v_linear(float *out, const float *in, const Q38Linear *l, int rows)
 {
@@ -242,6 +267,12 @@ static int q38_vision_forward_tapped(const Q38Vision *v, const float *patches,
 
     /* 3. i blocchi. */
     for (int layer = 0; layer < v->depth; layer++) {
+        if (q38v_device_blocks) {   /* up to the next tap, whose merger reads x after its layer */
+            int end = v->depth;
+            for (int j = 0; j < tap_count; j++)
+                if (taps[j].layer >= layer && taps[j].layer + 1 < end) end = taps[j].layer + 1;
+            if (q38v_device_blocks(x, v, layer, end, n, cos_t, sin_t)) { layer = end - 1; goto blocked; }
+        }
         const Q38VBlock *blk = &v->blocks[layer];
         q38v_layernorm(tmp, x, &blk->norm1, n, H, v->eps);
         q38v_linear(qkv, tmp, &blk->qkv, n);
@@ -303,6 +334,7 @@ static int q38_vision_forward_tapped(const Q38Vision *v, const float *patches,
         q38v_linear(tmp, mlp, &blk->fc2, n);
         #pragma omp parallel for schedule(static)
         for (size_t i = 0; i < (size_t)n * H; i++) x[i] += tmp[i];
+    blocked:
         for (int j = 0; j < tap_count; j++)
             if (taps[j].layer == layer)
                 q38v_merge(taps[j].out, x, tmp, merge_hidden, &taps[j].merger,

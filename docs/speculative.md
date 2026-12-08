@@ -203,6 +203,25 @@ paper and the DFlash2 description, and the checkpoint's tensor names and shapes:
   conversation's positions: a forward the chain did not run, or a state the target took from
   another conversation's prefix, leaves it empty until the next prompt from position 0.
 
+For `RadixArk/Qwen4-35B-A3B-Dflash2`, the Qwen4 target captures the next
+layer's attention input mix after PLE and the attention hyper-connection read.
+The draft's target id names the preceding layer. This follows the training
+feature convention checked in [Splash #951](https://github.com/incoai/splash/pull/951).
+On Qwen4, `dflash_config.target_hidden_reduction` can select `next_layer_mix`
+or `stream_sum`. Without that field, the released RadixArk causal layout and
+tap IDs select the next mix. Other layouts retain the previous capture.
+The loader checks next-layer IDs before reading or uploading weights.
+Qwen3.8-Flash-Next keeps its stream-sum capture. Layer-major, two-lane and
+ordinary CUDA forwards copy the mixed row with `CcDfTap.C=1` before the next
+operation reuses the buffer.
+
+The CPU fake-chain test checks capture values, source/destination strides and
+failure handling. It does not measure CUDA acceptance or speed. CUDA validation
+must compare plain and speculative greedy tokens on the same input and record
+accepted drafts per round. Splash measurements are not Colibri measurements.
+
+### Existing Qwen3.6/Qwen3.8 measurements
+
 The matrices go to the device as Q8_0 blocks (the chain's block GEMVs), the codebooks stay in
 RAM. Each choice above was checked offline against the target's own greedy text and features
 (the drafts the target accepts); the alternatives measured fell to 1 to 3 tokens a block.

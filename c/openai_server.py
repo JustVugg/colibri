@@ -1324,7 +1324,7 @@ def _parse_family_tool_calls(reply, tools, tool_reply, track_spans):
             _sideband_text, calls = parse_k3_tool_calls(tool_reply, tools)
             return reply.strip(), calls, None, None
         return parse_k3_tool_calls(reply, tools) + (None, None)  # pre-#1147 engines
-    if chat_flavor() in ("qwen36", "qwen38", "qwen3_coder", "lfm3"):
+    if chat_flavor() in ("qwen36", "qwen38", "qwen4", "qwen3_coder", "lfm3"):
         return parse_qwen_tool_calls(reply, tools) + (None, None)
     if chat_flavor() == "muse":
         return parse_muse_tool_calls(reply, tools) + (None, None)
@@ -1334,6 +1334,8 @@ def _parse_family_tool_calls(reply, tools, tool_reply, track_spans):
         return parse_inkling2_tool_calls(reply, tools) + (None, None)
     if ARCH == "mimo":
         return _parse_mimo_tool_calls(reply, tools, track_spans)
+    if ARCH == "hy4_flash":
+        return parse_hy4_flash_tool_calls(reply, tools) + (None, None)
     return _parse_tool_calls(reply, tools, track_spans)
 
 
@@ -1353,6 +1355,8 @@ def _tool_stream_markers():
         return (ML4_CALLS,)
     if ARCH == "inkling" and chat_flavor() == "inkling2":
         return (INK2_CALL_OPEN,)
+    if ARCH == "hy4_flash":
+        return (HY4_TOOL_CALLS_OPEN, HY4_TOOL_CALL_OPEN)
     return (BOX_START,)
 
 
@@ -1377,7 +1381,7 @@ _TOOL_TRACE_LOCK = threading.Lock()
 def _call_openers(text):
     """How many tool calls `text` opens, counted by the family's per-call marker."""
     # shortcut: kimi's marker opens a block, not a call; count its calls if K3 is ever traced
-    marker = ("<function=" if chat_flavor() in ("qwen36", "qwen38", "qwen3_coder", "lfm3")
+    marker = ("<function=" if chat_flavor() in ("qwen36", "qwen38", "qwen4", "qwen3_coder", "lfm3")
               else _tool_stream_markers()[-1])
     return text.count(marker)
 
@@ -1424,7 +1428,7 @@ class ToolTextStream:
         self.tools = tools
         self.sideband = sideband
         self.qwen = (QwenToolStream(emit, tools) if chat_flavor() in
-                     ("qwen36", "qwen38", "qwen3_coder", "lfm3") else None)
+                     ("qwen36", "qwen38", "qwen4", "qwen3_coder", "lfm3") else None)
         self.buf = ""
         self.in_tool = False
         self.hold = _tool_hold()
@@ -1526,6 +1530,26 @@ def detect_chat_flavor(family_id, model_dir):
                     "effective_reasoning_effort = reasoning_effort if reasoning_effort is defined" in text and
                     "enable_thinking" not in text):
                 return "glm53_full"
+        return None
+    if family_id == "qwen38" and model_dir:
+        try:
+            config = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            config = {}
+        if isinstance(config, dict):
+            text_cfg = config.get("text_config")
+            types = (config.get("model_type"), text_cfg.get("model_type") if isinstance(text_cfg, dict) else None)
+            if any(t in ("qwen4_moe", "qwen4_moe_text") for t in types):
+                return "qwen4"
+        for name in ("chat_template.jinja", "tokenizer-compat/chat_template.jinja",
+                     "tokenizer_config.json", "tokenizer-compat/tokenizer_config.json"):
+            try:
+                text = (Path(model_dir) / name).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if "Qwen4 Jinja chat template" in text or (
+                    "<|im_start|>tool\\n" in text and "Reasoning effort is set to " in text):
+                return "qwen4"
         return None
     if family_id != "qwen36" or not model_dir:
         return None
@@ -3304,7 +3328,7 @@ def render_chat_qwen3_coder(messages, tools=None, tool_choice=None, add_generati
 QWEN_CALL_RE = re.compile(
     r"<tool_call>\s*<function=([^>\n]+)>\s*(.*?)</function>\s*</tool_call>", re.S)
 QWEN_FUNCTION_RE = re.compile(r"<function=([^>\n]+)>\s*(.*?)</function>", re.S)
-QWEN_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n(.*?)\n</parameter>", re.S)
+QWEN_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>?\n(.*?)\n</parameter(?:[>=]|(?=\s|$))", re.S)
 
 
 def _qwen_argument(raw, declared, root=None):
@@ -3809,6 +3833,205 @@ def render_chat_qwen38(messages, enable_thinking=True, reasoning_effort=None, to
     if add_generation_prompt:
         parts.append("<|im_start|>assistant\n")
         parts.append("<think>\n" if enable_thinking else "<think>\n\n</think>\n\n")
+    return "".join(parts)
+
+
+def _qwen4_tool_block(tools):
+    """Qwen4's `# Tools` system section, byte-identical to tokenizer-compat/chat_template.jinja."""
+    lines = [
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+    ]
+    for tool in tools:
+        if not isinstance(tool, dict):
+            raise APIError(400, "Each tool must be an object.", "tools")
+        if tool.get("type") == "function" and "function" in tool:
+            entry = tool
+        elif "function" in tool:
+            entry = {"type": "function", "function": tool["function"]}
+        else:
+            entry = {"type": "function", "function": tool}
+        lines.append(json.dumps(entry, ensure_ascii=False, separators=(", ", ": ")) + "\n")
+    lines.append(
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+        "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+        "{parameter-value}\n</parameter>\n</function>\n</tool_call>"
+    )
+    return "".join(lines)
+
+
+def _qwen4_tool_calls(tool_calls, index):
+    """Render Qwen4 assistant tool_calls, byte-identical to tokenizer-compat/chat_template.jinja."""
+    if tool_calls is not None and not isinstance(tool_calls, list):
+        raise APIError(400, "`tool_calls` must be an array.", f"messages.{index}.tool_calls")
+    out = []
+    for position, call in enumerate(tool_calls or []):
+        if not isinstance(call, dict):
+            raise APIError(400, "Each tool call must be an object.",
+                           f"messages.{index}.tool_calls.{position}")
+        fn = call.get("function") if isinstance(call.get("function"), dict) else call
+        name = fn.get("name")
+        if not isinstance(name, str) or not name:
+            raise APIError(400, "`function.name` must be a non-empty string.",
+                           f"messages.{index}.tool_calls.{position}.function.name")
+        out.append(f"<tool_call>\n<function={name}>\n")
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            if args.strip():
+                try:
+                    args = json.loads(args)
+                except (TypeError, ValueError, RecursionError):
+                    raise APIError(400, "`function.arguments` must be a JSON object.",
+                                   f"messages.{index}.tool_calls.{position}.function.arguments")
+            else:
+                args = None
+        if isinstance(args, dict):
+            for key, value in args.items():
+                kstr = key if isinstance(key, str) else json.dumps(
+                    key, ensure_ascii=False, separators=(", ", ": "))
+                vstr = value if isinstance(value, str) else json.dumps(
+                    value, ensure_ascii=False, separators=(", ", ": "))
+                out.append(f"<parameter={kstr}>\n{vstr}\n</parameter>\n")
+        elif args is not None:
+            raise APIError(400, "`function.arguments` must be a JSON object.",
+                           f"messages.{index}.tool_calls.{position}.function.arguments")
+        out.append("</function>\n</tool_call>")
+    return "".join(out)
+
+
+def _qwen4_reorder_tool_results(messages):
+    """Reorder consecutive text-only tool results by matching tool_call_id against the
+    preceding assistant's tool_calls order, mirroring tokenizer-compat/chat_template.jinja."""
+    ordered = []
+    call_ids = []
+    pending = []
+    unresolved = False
+    for message in list(messages) + [None]:
+        if message is None or not isinstance(message, dict) or message.get("role") != "tool":
+            if pending:
+                if not unresolved:
+                    pending.sort(key=lambda item: item[0])
+                ordered.extend(item[1] for item in pending)
+                pending = []
+                unresolved = False
+            if message is not None:
+                if isinstance(message, dict) and message.get("role") == "assistant":
+                    call_ids = []
+                    for call in (message.get("tool_calls") or []):
+                        if isinstance(call, dict) and call.get("id") is not None:
+                            call_ids.append(str(call["id"]))
+                ordered.append(message)
+        else:
+            content = message.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, str) and (
+                            not isinstance(part, dict) or part.get("type") != "text"):
+                        unresolved = True
+            elif content is not None and not isinstance(content, str):
+                unresolved = True
+            cid = message.get("tool_call_id")
+            pos = None
+            if cid is not None:
+                scid = str(cid)
+                for idx_c, call_id in enumerate(call_ids):
+                    if call_id == scid:
+                        pos = idx_c
+                        break
+            if pos is None:
+                unresolved = True
+            pending.append((pos, message))
+    return ordered
+
+
+def render_chat_qwen4(messages, enable_thinking=True, reasoning_effort=None, tools=None,
+                      tool_choice=None, add_generation_prompt=True, preserve_thinking=True):
+    """Qwen4-35B-A3B's chat template (tokenizer-compat/chat_template.jinja), byte for byte.
+
+    Key differences from Qwen3.8:
+    - Always opens with its own `<|im_start|>system\\nReasoning effort is set to {effort}.`
+      turn (plus `# Tools` when tools are present); the user's own system/developer messages
+      follow as separate `<|im_start|>system` turns.
+    - Supported efforts: xhigh, high (default), low, off (when thinking is disabled).
+    - `<think>{reasoning}</think>{content}{tool_calls}` with no newlines around tags.
+    - Tool results render as `<|im_start|>tool\\n{content}\\n<|im_end|>\\n`."""
+    if not isinstance(messages, list) or not messages:
+        raise APIError(400, "`messages` must be a non-empty array.", "messages")
+    if tool_choice in ("none",):
+        tools = None
+    if tools is not None and not isinstance(tools, list):
+        raise APIError(400, "`tools` must be an array.", "tools")
+    tools, forced = _forced_tools(tools, tool_choice)
+
+    if not enable_thinking:
+        effort = "off"
+    else:
+        raw_effort = reasoning_effort if reasoning_effort is not None else "high"
+        mapped = {"minimal": "low", "medium": "high", "none": "off"}.get(raw_effort, raw_effort)
+        if mapped not in ("xhigh", "high", "low", "off"):
+            raise APIError(400, "Qwen4 reasoning_effort must be xhigh, high, low, or off.",
+                           "reasoning_effort")
+        effort = mapped
+
+    sys_body = f"Reasoning effort is set to {effort}."
+    if tools:
+        block = _qwen4_tool_block(tools)
+        if forced:
+            block += forced_tool_instruction(forced)
+        elif tool_choice == "required":
+            block += TOOL_CHOICE_REQUIRED_INSTRUCTION
+        sys_body += "\n\n" + block
+    parts = [f"<|im_start|>system\n{sys_body}<|im_end|>\n"]
+
+    ordered = _qwen4_reorder_tool_results(messages)
+    last_user = -1
+    if not preserve_thinking:
+        for idx, msg in enumerate(ordered):
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                last_user = idx
+
+    for index, message in enumerate(ordered):
+        if not isinstance(message, dict):
+            raise APIError(400, "Each message must be an object.", f"messages.{index}")
+        role = message.get("role")
+        if role == "developer":
+            role = "system"
+        if role not in ("system", "user", "assistant", "tool"):
+            raise APIError(400, f"Unsupported role {role!r}.", f"messages.{index}.role")
+        raw = message.get("content")
+        text = content_text(raw, f"messages.{index}.content") if raw is not None else ""
+        if role in ("system", "user"):
+            parts.append(f"<|im_start|>{role}\n{text}<|im_end|>\n")
+        elif role == "assistant":
+            if not preserve_thinking and index < last_user:
+                reasoning = ""
+            else:
+                raw_r = message.get("reasoning_content")
+                if raw_r is None:
+                    raw_r = message.get("reasoning")
+                if raw_r is None:
+                    reasoning = ""
+                elif isinstance(raw_r, str):
+                    reasoning = raw_r.strip()
+                else:
+                    raise APIError(400, "`reasoning_content` must be a string.",
+                                   f"messages.{index}.reasoning_content")
+            if add_generation_prompt is CONTINUE_IN_THINK and index == len(ordered) - 1:
+                parts.append(f"<|im_start|>assistant\n<think>{reasoning}")
+                continue
+            body_text = text.strip()
+            calls = message.get("tool_calls")
+            rendered_calls = _qwen4_tool_calls(calls, index) if calls else ""
+            terminator = "" if (not add_generation_prompt and index == len(ordered) - 1) else "<|im_end|>\n"
+            parts.append(
+                f"<|im_start|>assistant\n<think>{reasoning}</think>{body_text}{rendered_calls}{terminator}"
+            )
+        elif role == "tool":
+            parts.append(f"<|im_start|>tool\n{text}\n<|im_end|>\n")
+
+    if add_generation_prompt:
+        parts.append("<|im_start|>assistant\n<think></think>" if effort == "off"
+                     else "<|im_start|>assistant\n<think>")
     return "".join(parts)
 
 
@@ -4364,10 +4587,82 @@ def expand_qwen38_images(messages, model_dir, max_tokens=None, pad=QWEN38_IMAGE_
     return rewritten, images
 
 
+# Hy4-Flash's pictures: its processor's window, a canvas in multiples of 32 (patches of 16, merged
+# 2 x 2) between 4096 and 4194304 pixels, each merged row closed by a newline token, so (h/32) x
+# (w/32 + 1) tokens between HY4_IMAGE_START and HY4_IMAGE_END (the renderer's, below)
+
+
+def _preprocess_hy4_image(data, max_tokens=None):
+    """Tencent's HYV4VLImageProcessor, as the engine's IMAGE frame takes it: the picture in RGB, the
+    canvas smart_resize gives with factor 32 inside [4096, 4194304] pixels (fewer when max_tokens asks),
+    LANCZOS, rescaled to [0, 1] and normalized by mean 0.5 and std 0.5: (H x W x 3 f32, H/16, W/16)."""
+    try:
+        import io
+        import sys as _sys
+        from pathlib import Path as _Path
+        import numpy
+        from PIL import Image
+        _sys.path.insert(0, str(_Path(__file__).resolve().parent / "tools"))
+        from qwen38_image import smart_resize
+    except ImportError as problem:
+        raise APIError(400, f"image support needs Pillow and numpy ({problem}); "
+                            "pip install pillow numpy", "messages")
+    try:
+        picture = Image.open(io.BytesIO(data)).convert("RGB")
+    except Exception as problem:
+        raise APIError(400, f"the picture could not be read ({problem}).", "messages")
+    width, height = picture.size
+    most = 4194304
+    while True:
+        h_bar, w_bar = smart_resize(height, width, factor=32, min_pixels=4096, max_pixels=most)
+        tokens = (h_bar // 32) * (w_bar // 32 + 1)
+        if not max_tokens or tokens <= max_tokens or most <= 4096:
+            break
+        most = max(4096, int(most * 0.9))
+    if (w_bar, h_bar) != (width, height):
+        picture = picture.resize((w_bar, h_bar), Image.LANCZOS)
+    pixels = (numpy.asarray(picture, dtype=numpy.float32) / 255.0 - 0.5) / 0.5
+    return numpy.ascontiguousarray(pixels, dtype=numpy.float32), h_bar // 16, w_bar // 16
+
+
+def expand_hy4_images(messages, max_tokens=None):
+    """Hy4-Flash: each picture becomes its start token, its (h/32) x (w/32 + 1) pad tokens and its end
+    token, as the template and the processor write it; returns (messages, [(pixels, grid_h, grid_w)])."""
+    images = []
+    rewritten = []
+    for index, message in enumerate(messages):
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            rewritten.append(message)
+            continue
+        pieces = []
+        for position, part in enumerate(content):
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            if kind == "text":
+                pieces.append(_text_part(part, index, position))
+            elif kind in ("image_url", "input_image"):
+                data = _image_bytes_from_url(_image_part_url(part, kind))
+                pixels, grid_h, grid_w = _preprocess_hy4_image(data, max_tokens)
+                tokens = (grid_h // 2) * (grid_w // 2 + 1)
+                images.append((pixels, grid_h, grid_w))
+                pieces.append(HY4_IMAGE_START + HY4_IMAGE_PAD * tokens + HY4_IMAGE_END)
+            else:
+                raise APIError(400, f"unsupported content part {kind!r}.", "messages")
+        rewritten.append({**message, "content": "".join(pieces)})
+    return rewritten, images
+
+
 # LFM3-VL's placeholder (its processor's image_token), and a ceiling on a picture's tokens: its
 # window reaches 16M pixels, 16384 tokens, and the tower attends over all of a picture's patches
 LFM3_IMAGE_PAD = "<|image|>"
 LFM3_MAX_IMAGE_TOKENS = 1024
+# Qwen3.6's and Qwen4's (and Qwen3.8's) ceiling: the processor's window reaches 16.7M pixels, 16384 tokens,
+# and the tower attends over all of a picture's patches. 2048 tokens keep a 1920 x 1080 picture whole (2040)
+# and a 12-megapixel photo to about 2 megapixels: its tower in the CUDA card's room beside an expert tier
+# (coli_cuda_vision_blocks), where 4800 tokens went to the CPU (293 s on an RTX PRO 4000).
+QWEN_MAX_IMAGE_TOKENS = 2048
 
 
 def _preprocess_ml4_image(data, model_dir, max_tokens=None):
@@ -5263,6 +5558,487 @@ def render_chat_dsv41(messages, enable_thinking=False, reasoning_effort=None, to
     return "".join(prompt)
 
 
+# ---- Hy4-Flash (Tencent HYV4Flash) chat template, reasoning & tool-calling ----------------
+# Exact special tokens and structure from Hy4-Flash's official tokenizer_config.json Jinja template.
+HY4_HYTK = ":6124c78e"
+HY4_START = f"<｜hy_start{HY4_HYTK}｜>"
+HY4_MIDDLE = f"<｜hy_middle{HY4_HYTK}｜>"
+HY4_END = f"<｜hy_end{HY4_HYTK}｜>"
+HY4_IMAGE_START = f"<｜hy_image▁start{HY4_HYTK}｜>"
+HY4_IMAGE_PAD = f"<｜hy_image▁pad{HY4_HYTK}｜>"
+HY4_IMAGE_END = f"<｜hy_image▁end{HY4_HYTK}｜>"
+HY4_VIDEO_START = f"<｜hy_video▁start{HY4_HYTK}｜>"
+HY4_VIDEO_PAD = f"<｜hy_video▁pad{HY4_HYTK}｜>"
+HY4_VIDEO_END = f"<｜hy_video▁end{HY4_HYTK}｜>"
+HY4_THINK_OPEN = f"<think{HY4_HYTK}>"
+HY4_THINK_CLOSE = f"</think{HY4_HYTK}>"
+HY4_TOOL_CALLS_OPEN = f"<tool_calls{HY4_HYTK}>"
+HY4_TOOL_CALLS_CLOSE = f"</tool_calls{HY4_HYTK}>"
+HY4_TOOL_CALL_OPEN = f"<tool_call{HY4_HYTK}>"
+HY4_TOOL_CALL_CLOSE = f"</tool_call{HY4_HYTK}>"
+HY4_ARG_KEY_OPEN = f"<arg_key{HY4_HYTK}>"
+HY4_ARG_KEY_CLOSE = f"</arg_key{HY4_HYTK}>"
+HY4_ARG_VALUE_OPEN = f"<arg_value{HY4_HYTK}>"
+HY4_ARG_VALUE_CLOSE = f"</arg_value{HY4_HYTK}>"
+HY4_TOOL_RESPONSE_OPEN = f"<tool_response{HY4_HYTK}>"
+HY4_TOOL_RESPONSE_CLOSE = f"</tool_response{HY4_HYTK}>"
+HY4_REASONING_MODE = f"<｜reasoning_mode{HY4_HYTK}｜>"
+DEFAULT_HY4_FLASH_CHAT_STOP_SEQUENCES = (HY4_END,)
+
+HY4_REASONING_EFFORT_MAP = {
+    "no_think": "no_think",
+    "none": "no_think",
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "max",
+    "max": "max",
+}
+
+_HY4_TOOL_CALL_RE = re.compile(
+    re.escape(HY4_TOOL_CALL_OPEN) + r"(.*?)" + re.escape(HY4_TOOL_CALL_CLOSE),
+    re.S,
+)
+_HY4_ARG_PAIR_RE = re.compile(
+    re.escape(HY4_ARG_KEY_OPEN) + r"(.*?)" + re.escape(HY4_ARG_KEY_CLOSE)
+    + r"\s*" + re.escape(HY4_ARG_VALUE_OPEN) + r"(.*?)" + re.escape(HY4_ARG_VALUE_CLOSE),
+    re.S,
+)
+
+
+def _hy4_tool_to_json(tool):
+    """Serialize a tool dict omitting defer_loading and strict, matching Hy4's Jinja macro."""
+    filtered = {k: v for k, v in tool.items() if k not in ("defer_loading", "strict")}
+    return json.dumps(filtered, ensure_ascii=False)
+
+
+def _hy4_render_tools_prompt(tools):
+    """Render Hy4-Flash's # Tools system preamble with <tools>...</tools> signatures."""
+    rendered = []
+    for tool in tools:
+        t = tool["function"] if isinstance(tool, dict) and "function" in tool else tool
+        if isinstance(t, dict) and t.get("defer_loading"):
+            continue
+        rendered.append(_hy4_tool_to_json(t))
+    return (
+        "# Tools\n\nYou may call one or more functions to assist with the user query."
+        "\n\nYou are provided with function signatures within <tools></tools> XML tags:"
+        "\n<tools>\n" + "\n".join(rendered) + "\n</tools>\n\n"
+        f"For function call returns, you should first print {HY4_TOOL_CALLS_OPEN}"
+        "\nFor each function call, you should return object like:\n"
+        f"{HY4_TOOL_CALL_OPEN}{{function-name}}"
+        f"{HY4_ARG_KEY_OPEN}{{arg-key-1}}{HY4_ARG_KEY_CLOSE}"
+        f"{HY4_ARG_VALUE_OPEN}{{arg-value-1}}{HY4_ARG_VALUE_CLOSE}"
+        f"{HY4_ARG_KEY_OPEN}{{arg-key-2}}{HY4_ARG_KEY_CLOSE}"
+        f"{HY4_ARG_VALUE_OPEN}{{arg-value-2}}{HY4_ARG_VALUE_CLOSE}"
+        f"...{HY4_TOOL_CALL_CLOSE}"
+        f"\nAt the end of function call returns, you should print {HY4_TOOL_CALLS_CLOSE}"
+    )
+
+
+def render_chat_hy4_flash(messages, tools=None, reasoning_effort=None, enable_thinking=None,
+                          tool_choice=None, add_generation_prompt=True,
+                          preserved_thinking=None, raw_last_assistant=False,
+                          add_vision_id=False):
+    """Render OpenAI chat messages using Tencent Hy4-Flash's exact tokenizer_config.json template."""
+    if enable_thinking is False:
+        effort = "no_think"
+    elif reasoning_effort is None:
+        effort = "high" if enable_thinking else "no_think"
+    elif isinstance(reasoning_effort, str) and reasoning_effort in HY4_REASONING_EFFORT_MAP:
+        effort = HY4_REASONING_EFFORT_MAP[reasoning_effort]
+    else:
+        raise APIError(
+            400,
+            f"reasoning_effort error : {reasoning_effort}, should be no_think/low/high/max",
+            "reasoning_effort",
+        )
+
+    active_tools = None if tool_choice == "none" else (tools or None)
+    if preserved_thinking is None:
+        preserved_thinking = bool(active_tools)
+
+    vision_counts = {"image": 0, "video": 0}
+
+    def render_content(content, do_vision_count=True, is_system_content=False):
+        if isinstance(content, str):
+            return content
+        if content is None:
+            return ""
+        if isinstance(content, (list, tuple)):
+            parts = []
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    parts.append(item.get("text", ""))
+                elif isinstance(item, dict) and (
+                    "image" in item or "image_url" in item
+                    or item.get("type") in ("image", "image_url")
+                ):
+                    if is_system_content:
+                        raise APIError(400, "System message cannot contain images.", "messages")
+                    if do_vision_count:
+                        vision_counts["image"] += 1
+                    if add_vision_id:
+                        parts.append(f"Picture {vision_counts['image']}: ")
+                    parts.append(HY4_IMAGE_START + HY4_IMAGE_PAD + HY4_IMAGE_END)
+                elif isinstance(item, dict) and (
+                    "video" in item or "video_url" in item
+                    or item.get("type") in ("video", "video_url")
+                ):
+                    if is_system_content:
+                        raise APIError(400, "System message cannot contain videos.", "messages")
+                    if do_vision_count:
+                        vision_counts["video"] += 1
+                    if add_vision_id:
+                        parts.append(f"Video {vision_counts['video']}: ")
+                    parts.append(HY4_VIDEO_START + HY4_VIDEO_PAD + HY4_VIDEO_END)
+                elif isinstance(item, str):
+                    parts.append(item)
+                else:
+                    parts.append(str(item))
+            return "".join(parts)
+        return str(content)
+
+    def render_tool_response(message):
+        content = message.get("content")
+        parts = [HY4_TOOL_RESPONSE_OPEN]
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, (list, tuple)):
+            tools_open = False
+            for item in content:
+                is_search = isinstance(item, dict) and item.get("type") == "tool_search_output"
+                if is_search and not tools_open:
+                    parts.append("<tools>\n")
+                    tools_open = True
+                elif not is_search and tools_open:
+                    parts.append("</tools>")
+                    tools_open = False
+                if is_search:
+                    search_tools = item.get("tools")
+                    if isinstance(search_tools, (list, tuple)):
+                        for tool in search_tools:
+                            t = tool["function"] if isinstance(tool, dict) and "function" in tool else tool
+                            parts.append(_hy4_tool_to_json(t) + "\n")
+                elif isinstance(item, dict) and "output" in item:
+                    parts.append(render_content(item["output"]))
+                else:
+                    parts.append(render_content([item]))
+            if tools_open:
+                parts.append("</tools>")
+        else:
+            parts.append(render_content(content))
+        parts.append(HY4_TOOL_RESPONSE_CLOSE)
+        return "".join(parts)
+
+    def render_tool_responses(tool_messages, tool_call_ids):
+        ordered = []
+        matched = True
+        if tool_call_ids and len(tool_call_ids) == len(tool_messages):
+            for tcid in tool_call_ids:
+                hits = [
+                    tm for tm in tool_messages
+                    if (tm.get("tool_call_id") if "tool_call_id" in tm else tm.get("id")) == tcid
+                ]
+                if len(hits) == 1:
+                    ordered.append(hits[0])
+                else:
+                    matched = False
+                    break
+        else:
+            matched = False
+        return "".join(render_tool_response(tm) for tm in (ordered if matched else tool_messages))
+
+    # Merge consecutive role=="tool" messages into a single clustered tool turn.
+    normed_messages = []
+    cluster = []
+    for msg in messages:
+        if msg.get("role") == "tool":
+            cluster.append(msg)
+        else:
+            if cluster:
+                normed_messages.append({"role": "tool", "content": cluster})
+                cluster = []
+            normed_messages.append(msg)
+    if cluster:
+        normed_messages.append({"role": "tool", "content": cluster})
+
+    has_leading_system = bool(normed_messages and normed_messages[0].get("role") == "system")
+    last_user_index = -1
+    for idx, msg in enumerate(normed_messages):
+        if msg.get("role") == "user":
+            last_user_index = idx
+
+    out = []
+    if not has_leading_system:
+        out.append(HY4_START + "system" + HY4_MIDDLE)
+        if active_tools:
+            out.append(_hy4_render_tools_prompt(active_tools))
+        out.append(HY4_REASONING_MODE + "reasoning_effort:" + effort)
+        out.append(HY4_END)
+
+    last_is_assistant = False
+    prev_tool_call_ids = []
+    n_msgs = len(normed_messages)
+    for idx, msg in enumerate(normed_messages):
+        role = msg.get("role")
+        is_first = (idx == 0)
+        is_last = (idx == n_msgs - 1)
+        if role == "system":
+            out.append(HY4_START + "system" + HY4_MIDDLE)
+            if is_first:
+                if active_tools:
+                    out.append(_hy4_render_tools_prompt(active_tools))
+                sys_content = render_content(msg.get("content"), is_system_content=True)
+                if active_tools and sys_content:
+                    out.append("\n\n")
+                out.append(sys_content)
+                out.append(HY4_REASONING_MODE + "reasoning_effort:" + effort)
+            else:
+                out.append(render_content(msg.get("content"), is_system_content=True))
+            out.append(HY4_END)
+        elif role == "user":
+            out.append(HY4_START + "user" + HY4_MIDDLE)
+            out.append(render_content(msg.get("content")))
+            out.append(HY4_END)
+        elif role == "assistant":
+            content_body = render_content(msg.get("content"))
+            reasoning_text = ""
+            if isinstance(msg.get("reasoning"), str) and msg["reasoning"]:
+                reasoning_text = msg["reasoning"]
+            elif isinstance(msg.get("reasoning_content"), str) and msg["reasoning_content"]:
+                reasoning_text = msg["reasoning_content"]
+            if effort != "no_think" and (preserved_thinking or idx > last_user_index) and reasoning_text:
+                content = HY4_THINK_OPEN + reasoning_text + HY4_THINK_CLOSE + content_body
+            else:
+                content = HY4_THINK_OPEN + HY4_THINK_CLOSE + content_body
+            out.append(HY4_START + "assistant" + HY4_MIDDLE)
+            tool_calls = msg.get("tool_calls") or []
+            if tool_calls:
+                ids = []
+                complete = True
+                for tc in tool_calls:
+                    tcid = tc.get("id") or tc.get("tool_call_id") if isinstance(tc, dict) else None
+                    if tcid:
+                        ids.append(tcid)
+                    else:
+                        complete = False
+                prev_tool_call_ids = ids if complete else []
+                out.append(content)
+                out.append(HY4_TOOL_CALLS_OPEN)
+                for tc in tool_calls:
+                    func = tc["function"] if isinstance(tc, dict) and "function" in tc else tc
+                    args = func.get("arguments", {})
+                    if isinstance(args, str):
+                        try:
+                            parsed = json.loads(args) if args.strip() else {}
+                            args = parsed if isinstance(parsed, dict) else {}
+                        except ValueError:
+                            args = {}
+                    elif not isinstance(args, dict):
+                        args = {}
+                    out.append(HY4_TOOL_CALL_OPEN + func.get("name", ""))
+                    for key, value in args.items():
+                        out.append(HY4_ARG_KEY_OPEN + str(key) + HY4_ARG_KEY_CLOSE)
+                        if not isinstance(value, str):
+                            value = json.dumps(value, ensure_ascii=False)
+                        out.append(HY4_ARG_VALUE_OPEN + value + HY4_ARG_VALUE_CLOSE)
+                    out.append(HY4_TOOL_CALL_CLOSE)
+                out.append(HY4_TOOL_CALLS_CLOSE)
+            else:
+                if is_last and add_generation_prompt is CONTINUE_IN_THINK:
+                    out.append(HY4_THINK_OPEN + reasoning_text)
+                elif is_last and raw_last_assistant:
+                    out.append(content_body)
+                else:
+                    out.append(content)
+            # Continuation / prefill: leave the last assistant turn open without hy_end.
+            if not (is_last and (raw_last_assistant or not add_generation_prompt)):
+                out.append(HY4_END)
+        elif role == "tool":
+            out.append(HY4_START + "tool" + HY4_MIDDLE)
+            out.append(render_tool_responses(msg.get("content") or [], prev_tool_call_ids))
+            out.append(HY4_END)
+        else:
+            out.append(HY4_START + str(role) + HY4_MIDDLE)
+            out.append(render_content(msg.get("content")))
+            out.append(HY4_END)
+
+        if role != "assistant" or not (msg.get("tool_calls")):
+            prev_tool_call_ids = []
+        if is_last and role == "assistant":
+            last_is_assistant = True
+
+    if add_generation_prompt and not last_is_assistant:
+        if effort == "no_think":
+            out.append(HY4_START + "assistant" + HY4_MIDDLE + HY4_THINK_OPEN + HY4_THINK_CLOSE)
+        else:
+            out.append(HY4_START + "assistant" + HY4_MIDDLE + HY4_THINK_OPEN)
+    return "".join(out)
+
+
+def _hy4_parse_arg_value(raw, schema=None, root=None):
+    """Coerce a Hy4 <arg_value:6124c78e> string according to its schema (or JSON fallback)."""
+    if schema is not None:
+        kinds = _declared_kinds(schema, root) or [None]
+        if "string" in kinds:
+            if raw == "null" and "null" in kinds:
+                return None
+            if len(kinds) == 1 or (len(kinds) == 2 and "null" in kinds):
+                return raw
+    try:
+        parsed = json.loads(raw, parse_constant=_reject_json_constant)
+        if _json_shaped(parsed):
+            return parsed
+    except ValueError:
+        pass
+    return raw
+
+
+def parse_hy4_flash_tool_calls(reply, tools=None):
+    """Parse Hy4-Flash <tool_calls:6124c78e><tool_call:6124c78e>...</tool_call:6124c78e></tool_calls:6124c78e>
+    blocks into OpenAI-compatible tool_calls.
+
+    Returns `(content, calls)`. On any malformed block or undeclared tool name, falls back
+    cleanly to `(reply.strip(), [])` so no broken tool call is emitted.
+    """
+    reply = reply or ""
+    p_outer = reply.find(HY4_TOOL_CALLS_OPEN)
+    p_inner = reply.find(HY4_TOOL_CALL_OPEN)
+    positions = [p for p in (p_outer, p_inner) if p >= 0]
+    if not positions:
+        return reply.strip(), []
+    first = min(positions)
+    body = reply[first:]
+
+    tool_schemas = {}
+    if tools:
+        for t in tools:
+            if isinstance(t, dict):
+                fn = t.get("function") or t
+                if isinstance(fn, dict) and fn.get("name"):
+                    tool_schemas[fn["name"]] = fn.get("parameters") or {}
+
+    # Reject unclosed <tool_call:6124c78e> blocks.
+    open_count = body.count(HY4_TOOL_CALL_OPEN)
+    close_count = body.count(HY4_TOOL_CALL_CLOSE)
+    if open_count == 0 or open_count != close_count:
+        return reply.strip(), []
+
+    matches = list(_HY4_TOOL_CALL_RE.finditer(body))
+    if len(matches) != open_count:
+        return reply.strip(), []
+
+    calls = []
+    for m in matches:
+        inner = m.group(1)
+        arg_pos = inner.find(HY4_ARG_KEY_OPEN)
+        if arg_pos >= 0:
+            name = inner[:arg_pos].strip()
+            args_part = inner[arg_pos:]
+        else:
+            name = inner.strip()
+            args_part = ""
+        if not name or (tools and name not in tool_schemas):
+            return reply.strip(), []
+
+        # Ensure every arg_key / arg_value tag in args_part is cleanly paired.
+        if (args_part.count(HY4_ARG_KEY_OPEN) != args_part.count(HY4_ARG_KEY_CLOSE)
+                or args_part.count(HY4_ARG_VALUE_OPEN) != args_part.count(HY4_ARG_VALUE_CLOSE)
+                or args_part.count(HY4_ARG_KEY_OPEN) != args_part.count(HY4_ARG_VALUE_OPEN)):
+            return reply.strip(), []
+
+        param_root = tool_schemas.get(name)
+        props = (param_root.get("properties") or {}) if isinstance(param_root, dict) else {}
+        args = {}
+        pairs = list(_HY4_ARG_PAIR_RE.finditer(args_part))
+        if len(pairs) != args_part.count(HY4_ARG_KEY_OPEN):
+            return reply.strip(), []
+        for pm in pairs:
+            key = pm.group(1).strip()
+            raw_val = pm.group(2)
+            if not key:
+                return reply.strip(), []
+            args[key] = _hy4_parse_arg_value(raw_val, props.get(key), param_root)
+
+        calls.append({
+            "id": f"call_{uuid.uuid4().hex[:24]}",
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False),
+            },
+        })
+
+    return reply[:first].strip(), calls
+
+
+class Hy4FlashStreamSplit:
+    """Split Hy4-Flash's <think:6124c78e>...</think:6124c78e> reasoning markers into
+    reasoning_content and answer text without leaking partial markers across chunks."""
+    MARKERS = (HY4_THINK_OPEN, HY4_THINK_CLOSE)
+
+    def __init__(self, on_thinking, on_text, on_thinking_end=None, initial_thinking=True,
+                 track_spans=False):
+        self.on_thinking = on_thinking
+        self.on_text = on_text
+        self.on_thinking_end = on_thinking_end
+        self.thinking = initial_thinking
+        self.buf = ""
+        self.track_spans = track_spans
+        self.thinking_spans = []
+        self.text_spans = []
+        self.consumed = 0
+
+    def _emit(self, text):
+        if text:
+            (self.on_thinking if self.thinking else self.on_text)(text)
+        if not self.track_spans:
+            return
+        if text:
+            spans = self.thinking_spans if self.thinking else self.text_spans
+            _append_span(spans, self.consumed, self.consumed + len(text),
+                         spans[-1][2] + (spans[-1][1] - spans[-1][0]) if spans else 0)
+        self.consumed += len(text)
+
+    def feed(self, chunk):
+        self.buf += chunk
+        while True:
+            hits = [(offset, marker) for marker in self.MARKERS
+                    if (offset := self.buf.find(marker)) >= 0]
+            if hits:
+                offset, marker = min(hits, key=lambda hit: hit[0])
+                self._emit(self.buf[:offset])
+                self.buf = self.buf[offset + len(marker):]
+                if self.track_spans:
+                    self.consumed += len(marker)
+                if marker == HY4_THINK_CLOSE and self.thinking:
+                    self.thinking = False
+                    if self.on_thinking_end:
+                        self.on_thinking_end()
+                elif marker == HY4_THINK_OPEN and not self.thinking:
+                    self.thinking = True
+                continue
+
+            hold = 0
+            max_len = max(len(m) for m in self.MARKERS)
+            for size in range(1, min(len(self.buf), max_len - 1) + 1):
+                if any(marker.startswith(self.buf[-size:]) for marker in self.MARKERS):
+                    hold = size
+            flush = len(self.buf) - hold
+            if flush:
+                self._emit(self.buf[:flush])
+                self.buf = self.buf[flush:]
+            return
+
+    def finish(self):
+        self._emit(self.buf)
+        self.buf = ""
+
+    close = finish
+
+
 # ---- continuing an unfinished assistant turn (COLI_CONTINUE_ASSISTANT) ----------------
 # A trailing `assistant` message means "continue writing this turn", not "here is a turn I
 # already finished". The official template says exactly that, and says it in one place --
@@ -5292,7 +6068,7 @@ def render_chat_dsv41(messages, enable_thinking=False, reasoning_effort=None, to
 # on by default, and a family without its open-turn shape yet must not start rejecting requests
 # nobody opted into. Each renderer adds itself here in the same commit that derives its shape.
 CONTINUATION_FAMILIES = {"glm53", "qwen38", "qwen36", "glm", "olmoe", "deepseek_v4", "inkling",
-                         "kimi", "deepseek_v41", "mimo"}
+                         "kimi", "deepseek_v41", "mimo", "hy4_flash"}
 
 
 _CPU_LAST = {}
@@ -5498,7 +6274,7 @@ def default_reasoning_effort():
     opt-in default (none), which COLI_THINK=1 turns on for all of them."""
     if chat_flavor() in ("qwen38", "muse", "glm53_full"):
         return "xhigh"
-    if ARCH == "mimo" or chat_flavor() == "lfm3" or os.environ.get("COLI_THINK", "0") == "1":
+    if ARCH == "mimo" or chat_flavor() in ("lfm3", "qwen4") or os.environ.get("COLI_THINK", "0") == "1":
         return "high"
     return None
 
@@ -5550,6 +6326,9 @@ def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None,
     if ARCH == "glm53":
         return render_chat_glm53(messages, enable_thinking, reasoning_effort, tools,
                                  tool_choice, add_generation_prompt)
+    if chat_flavor() == "qwen4":
+        return render_chat_qwen4(messages, enable_thinking, reasoning_effort, tools,
+                                 tool_choice, add_generation_prompt, preserve_thinking)
     if chat_flavor() == "qwen38":
         return render_chat_qwen38(messages, enable_thinking, reasoning_effort, tools,
                                   tool_choice, add_generation_prompt)
@@ -5591,6 +6370,11 @@ def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None,
     if ARCH == "mimo":
         return render_chat_mimo(messages, enable_thinking, reasoning_effort, tools,
                                 tool_choice, add_generation_prompt)
+    if ARCH == "hy4_flash":
+        return render_chat_hy4_flash(messages, tools=tools, reasoning_effort=reasoning_effort,
+                                     enable_thinking=enable_thinking, tool_choice=tool_choice,
+                                     add_generation_prompt=add_generation_prompt,
+                                     preserved_thinking=True if preserve_thinking else None)
     return render_chat(messages, enable_thinking, reasoning_effort, tools, tool_choice)
 
 
@@ -5729,14 +6513,22 @@ def split_thinking_reply_spans(text, enable_thinking=True, add_generation_prompt
     return _split_thinking(text, enable_thinking, True, add_generation_prompt)
 
 
+def _thinking_stream_split(on_thinking, on_text, on_thinking_end=None,
+                           initial_thinking=True, track_spans=False):
+    """Return the active family's reasoning stream splitter."""
+    cls = Hy4FlashStreamSplit if ARCH == "hy4_flash" else ThinkingStreamSplit
+    return cls(on_thinking, on_text, on_thinking_end=on_thinking_end,
+               initial_thinking=initial_thinking, track_spans=track_spans)
+
+
 def _split_thinking(text, enable_thinking, track_spans, add_generation_prompt=True):
     """The split itself. One implementation behind both spellings, so the maps can never
     describe a different routing than the text they came with."""
     thinking, answer = [], []
-    split = ThinkingStreamSplit(thinking.append, answer.append,
-                                initial_thinking=starts_in_reasoning(enable_thinking,
-                                                                     add_generation_prompt),
-                                track_spans=track_spans)
+    split = _thinking_stream_split(thinking.append, answer.append,
+                                   initial_thinking=starts_in_reasoning(enable_thinking,
+                                                                        add_generation_prompt),
+                                   track_spans=track_spans)
     split.feed(text)
     split.finish()
     return "".join(thinking), "".join(answer), (split.thinking_spans, split.text_spans)
@@ -6081,6 +6873,8 @@ def stop_policy(body, chat):
         # the marker as ordinary text pieces. Keep that template boundary out
         # of OpenAI responses without overriding an explicit client stop.
         return DEFAULT_QWEN36_CHAT_STOP_SEQUENCES, ignore_leading
+    if chat and ARCH == "hy4_flash" and not sequences:
+        return DEFAULT_HY4_FLASH_CHAT_STOP_SEQUENCES, ignore_leading
     return sequences, ignore_leading
 
 
@@ -10436,9 +11230,9 @@ class APIHandler(BaseHTTPRequestHandler):
                     tool_text.feed(chunk)
                 # #597: keep GLM reasoning out of the tool-call buffer — a think splitter sends it
                 # to reasoning_content and passes only the answer text on to feed_content/parser.
-                think = (ThinkingStreamSplit(emit_reasoning, feed_content,
-                                             initial_thinking=starts_in_reasoning(
-                                                 enable_thinking, add_generation_prompt))
+                think = (_thinking_stream_split(emit_reasoning, feed_content,
+                                                initial_thinking=starts_in_reasoning(
+                                                    enable_thinking, add_generation_prompt))
                          if glm_think else
                          # Inkling-2: its turn's parts, a call as INK2_CALL_OPEN + JSON
                          ink_stream_split(feed_content, emit_reasoning, tools=tools)
@@ -10483,7 +11277,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 if splitter is not None:                   # inkling content/marker splitter
                     content_split = splitter
                 elif glm_think:                            # GLM <think> reasoning → reasoning_content
-                    content_split = ThinkingStreamSplit(
+                    content_split = _thinking_stream_split(
                         emit_reasoning, emit,
                         initial_thinking=starts_in_reasoning(enable_thinking,
                                                              add_generation_prompt))
@@ -10559,16 +11353,18 @@ class APIHandler(BaseHTTPRequestHandler):
             raise APIError(400, "`strict_tool_calls` does not support `logprobs` yet.",
                            "logprobs", "unsupported_parameter")
         reasoning_effort = body.get("reasoning_effort")
-        efforts = (None, "none", "minimal", "low", "medium", "high", "xhigh")
+        efforts = ((None, "none", "off", "minimal", "low", "medium", "high", "xhigh", "no_think", "max")
+                   if ARCH == "hy4_flash" else
+                   (None, "none", "off", "minimal", "low", "medium", "high", "xhigh"))
         if reasoning_effort not in efforts:
-            raise APIError(400, "`reasoning_effort` must be none, minimal, low, medium, high, or xhigh.",
+            raise APIError(400, "`reasoning_effort` must be none, off, minimal, low, medium, high, or xhigh.",
                            "reasoning_effort")
         # COLI_THINK=1 makes thinking the default when the client sends NEITHER reasoning_effort
         # nor enable_thinking (a global switch, like the old server's --think). An explicit
         # client value always wins. Default off => exact OpenAI-standard behavior.
         if reasoning_effort is None and "enable_thinking" not in body:
             reasoning_effort = default_reasoning_effort()
-        enable_thinking = body.get("enable_thinking", reasoning_effort not in (None, "none"))
+        enable_thinking = body.get("enable_thinking", reasoning_effort not in (None, "none", "off", "no_think"))
         if not isinstance(enable_thinking, bool):
             raise APIError(400, "`enable_thinking` must be a boolean.", "enable_thinking")
         if not template_thinks() and enable_thinking:
@@ -10589,8 +11385,8 @@ class APIHandler(BaseHTTPRequestHandler):
         # block then carries what the model wrote. Either way the resent history is the
         # engine's state byte for byte and prefix reuse can engage. Only the qwen36
         # renderer reads it.
-        preserve_thinking = body.get("preserve_thinking",
-                                     preserve_thinking_default(body.get("messages"), enable_thinking))
+        preserve_default = True if chat_flavor() == "qwen4" else preserve_thinking_default(body.get("messages"), enable_thinking)
+        preserve_thinking = body.get("preserve_thinking", preserve_default)
         if not isinstance(preserve_thinking, bool):
             raise APIError(400, "`preserve_thinking` must be a boolean.", "preserve_thinking")
         # The request's shape is checked before the image expanders and the renderer read it.
@@ -10804,6 +11600,9 @@ class APIHandler(BaseHTTPRequestHandler):
                            "messages", "unsupported_content_type")
         if ARCH == "glm53":
             messages, images = expand_glm53_images(messages, model_dir)
+        elif ARCH == "hy4_flash":
+            ceiling = os.environ.get("HY4_MAX_IMAGE_TOKENS")
+            messages, images = expand_hy4_images(messages, int(ceiling) if ceiling else QWEN_MAX_IMAGE_TOKENS)
         elif ARCH == "deepseek_v41":
             ceiling = os.environ.get("V41_MAX_IMAGE_TOKENS")
             messages, images = expand_dsv41_images(messages, model_dir,
@@ -10835,7 +11634,7 @@ class APIHandler(BaseHTTPRequestHandler):
             ceiling = os.environ.get("Q38_MAX_IMAGE_TOKENS" if ARCH == "qwen38"
                                      else "Q36_MAX_IMAGE_TOKENS")
             messages, images = expand_qwen38_images(messages, model_dir,
-                                                    int(ceiling) if ceiling else None)
+                                                    int(ceiling) if ceiling else QWEN_MAX_IMAGE_TOKENS)
         else:
             return messages, None
         if len(images) > 1:
@@ -10890,7 +11689,7 @@ class APIHandler(BaseHTTPRequestHandler):
         model_decides = kind in (None, "adaptive")
         enable_thinking = kind == "enabled"
         if not enable_thinking and model_decides:
-            if chat_flavor() in ("qwen38", "lfm3") or ARCH == "mimo":
+            if chat_flavor() in ("qwen38", "qwen4", "lfm3") or ARCH == "mimo":
                 enable_thinking = True
             elif os.environ.get("COLI_THINK", "0") == "1":
                 enable_thinking = True
@@ -10912,7 +11711,8 @@ class APIHandler(BaseHTTPRequestHandler):
                                       default_effort if enable_thinking else None,
                                       tools, tool_choice,
                                       add_generation_prompt=add_generation_prompt,
-                                      preserve_thinking=preserve_thinking_default(messages, enable_thinking))
+                                      preserve_thinking=(True if chat_flavor() == "qwen4"
+                                                         else preserve_thinking_default(messages, enable_thinking)))
         return translated, prompt, tools, enable_thinking, add_generation_prompt, image
 
     def anthropic_generation(self, body, prompt, request_id, tools, enable_thinking,
@@ -11124,7 +11924,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 # lo splitter serve pure col ragionamento "spento", o il
                 # pensiero finisce incollato davanti alla risposta. Flint, Muse Spark and
                 # Mistral-Large-4 open the block themselves: the splitter starts in text.
-                split = ThinkingStreamSplit(
+                split = _thinking_stream_split(
                     emit_thinking, emit_answer, close_thinking,
                     initial_thinking=starts_in_reasoning(enable_thinking, add_generation_prompt))
 

@@ -545,6 +545,8 @@ static int coop_on(const char *env) {
 
 static void dsv4_init(void);       /* chain_dsv4.comp (DeepSeek V4.1 / V4), below */
 static void dsv4_shutdown(void);
+static void hy4_init(void);        /* chain_hy4.comp (Hy4-Flash), below */
+static void hy4_shutdown(void);
 static void kvs_shutdown(void);    /* chain_kvs.comp (the split KV cache), below */
 /* The compute shared memory a workgroup may declare: the device's
  * maxComputeSharedMemorySize, or COLI_VK_SHARED_LIMIT (tests: Lavapipe reports 32 KiB of
@@ -739,6 +741,7 @@ int vkc_init(void) {
      * subgroups of 64 or 32, the shader's tiling four subgroups' (the first four of eight at 32) */
     if (KC.core.coop_sg == 64 || KC.core.coop_sg == 32) KC.mod_fa = load_module(KC.core.spv_path, "chain_attn_flash.spv");
     dsv4_init();
+    hy4_init();
     /* the int8/int4 prompt GEMM on the matrix units (chain_gemm.comp, 256 invocations:
      * four subgroups of 64, or eight of 32 as NVIDIA's cooperative matrices run);
      * COLI_VK_CHAIN_GEMM=0 leaves those formats to the GEMMs below */
@@ -882,15 +885,18 @@ static long chain_spin_us(void) {
  * from there on. The chain's work a submission had fixed sizes: the attention's slices
  * (COLI_VK_ATTN_SLICE), a frame every few layers (COLI_VK_CHAIN_SPLIT), set on fast GPUs. Each
  * frame's time on the device is now read from two timestamps when it comes back: past
- * COLI_VK_FRAME_MS (400; 0 = off) the next frames are made smaller, a level a time (the
+ * COLI_VK_FRAME_MS (1500; 0 = off) the next frames are made smaller, a level a time (the
  * attention's budget halved, a frame every 2 layers, then every one), and after 64 frames under
- * a quarter of it one level back. The same ops in the same order cut at other places: the
+ * half of it one level back. 1500 ms is three quarters of Windows' TDR: at 400 and back only
+ * under a quarter (100 ms), a Quadro P5200's prompt frames (0.9-2.1 s at any level) took the
+ * governor to its smallest frames on the first 14K-token prompt and kept it there, Qwen3.6's
+ * prompt 184 -> 130 tok/s against v2.2.0 (#3247), with no timeout at 1500. The same ops in the same order cut at other places: the
  * bytes do not move. A frame past the limit says so on stderr and in the event log, with what it
  * held, so that a run that comes close to a driver's timeout leaves a line saying which. */
 #define FRAME_GOV_LEVELS 6
 static double frame_gov_ms(void) {
     const char *e = getenv("COLI_VK_FRAME_MS");
-    double v = e && *e ? atof(e) : 400.0;
+    double v = e && *e ? atof(e) : 1500.0;
     return v < 0 ? 0 : v;
 }
 static void frame_gov(const VkcFrame *f, double ms) {
@@ -917,7 +923,7 @@ static void frame_gov(const VkcFrame *f, double ms) {
                            "smallest frames; a driver's timeout is near (COLI_VK_CHAIN_ROWS lowers the prompt's chunk)",
                            ms, f->nops, f->nattn, f->ncopy, f->copy_mb);
         }
-    } else if (ms < KC.gov_ms / 4 && KC.gov_shrink > 0 && ++KC.gov_fast >= 64) {
+    } else if (ms < KC.gov_ms / 2 && KC.gov_shrink > 0 && ++KC.gov_fast >= 64) {
         KC.gov_shrink--; KC.gov_fast = 0;
     }
 }
@@ -4490,6 +4496,7 @@ void vkc_shutdown(void) {
     if (KC.pl) vkDestroyPipelineLayout(KC.dev, KC.pl, NULL);
     if (KC.dsl) vkDestroyDescriptorSetLayout(KC.dev, KC.dsl, NULL);
     dsv4_shutdown();
+    hy4_shutdown();
     kvs_shutdown();
     memset(&KC, 0, sizeof KC);
     KC.cur = -1; KC.gemm_rows = -1;
@@ -4689,6 +4696,92 @@ int vkc_dsv4_swiglu(VkcBuf *a, VkcBuf *b, VkcBuf *y, const VkcDsSwiglu *p) {
     uint32_t gx, gy; grid(((uint64_t)p->n + 255) / 256, &gx, &gy);
     VkcBind bd[6] = {B(a, 0), B(b, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(y, 1)};
     return dsv4_rec(PK_EW, 8, p, sizeof *p, bd, 6, gx, gy);
+}
+
+/* ---- Hy4-Flash's layer ops (chain_hy4.comp) -------------------------------------------
+ * Their own optional pipeline, as DeepSeek's: without the shader only these ops decline. */
+static struct { VkShaderModule mod; VkPipeline pipe; } g_h4[2];
+#define H4 (g_h4[g_kd])
+static void hy4_init(void) {
+    if (spv_there("chain_hy4.spv") && (H4.mod = load_module(KC.core.spv_path, "chain_hy4.spv"))) H4.pipe = make_pipe(H4.mod, NULL);
+}
+static void hy4_shutdown(void) {
+    if (H4.pipe) vkDestroyPipeline(KC.dev, H4.pipe, NULL);
+    if (H4.mod) vkDestroyShaderModule(KC.dev, H4.mod, NULL);
+    memset(&H4, 0, sizeof H4);
+}
+int vkc_hy4_ready(void) { return vkc_ready() && H4.pipe; }
+static int hy4_rec(int kind, int mode, const void *b, size_t bytes, VkcBind *bd, int nb, uint32_t gx, uint32_t gy, uint32_t gz) {
+    if (!H4.pipe || !open_frame() || KC.lost || bytes > sizeof(int) * 31) return 0;
+    Dsv4PC pc; memset(&pc, 0, sizeof pc);
+    pc.mode = mode; memcpy(pc.w, b, bytes);
+    KC.kind = kind;
+    return record(H4.pipe, bd, nb, &pc, sizeof pc, gx, gy, gz);
+}
+int vkc_hy4_hc(VkcBuf *x, VkcBuf *prm, VkcBuf *y, VkcBuf *w, VkcBuf *part, const VkcHy4Hc *p) {
+    if (!x || !prm || !y || !part || (!p->mode && !w) || p->S < 1 || p->S > 65535 || p->H < 1 || p->H > 16 || p->D < 1 ||
+        vkc_hy4_hc_floats(p->S, p->H, p->D) * sizeof(float) > part->bytes) return 0;
+    const uint32_t nb = (uint32_t)((p->H * p->D + 1535) / 1536);
+    VkcBind b0[6] = {B(x, 0), B(prm, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(part, 1)};
+    VkcBind b1[8] = {B(x, 0), B(prm, 0), B(part, 0), B(NULL, 0), B(NULL, 0), B(y, 1), B(NULL, 0), B(p->mode ? NULL : w, 1)};
+    return hy4_rec(PK_EW, 15, p, sizeof *p, b0, 6, (uint32_t)p->S, nb, 1) && hy4_rec(PK_EW, 0, p, sizeof *p, b1, 8, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_engram(VkcBuf *kv, VkcBuf *prm, VkcBuf *st, VkcBuf *x, const VkcHy4Engram *p) {
+    if (!kv || !prm || !st || !x || p->S < 1 || p->S > 65535 || p->H < 1 || p->D < 1 || p->D > 4608) return 0;
+    VkcBind bd[6] = {B(kv, 0), B(prm, 0), B(NULL, 0), B(st, 0), B(NULL, 0), B(x, 1)};
+    return hy4_rec(PK_EW, 1, p, sizeof *p, bd, 6, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_rope(VkcBuf *x, VkcBuf *prm, VkcBuf *st, const VkcHy4Rope *p) {
+    if (!x || !prm || !st || p->S < 1 || p->S > 65535 || p->nseg < 1 || p->nseg > 65535 || p->R < 2 || (p->R & 1)) return 0;
+    VkcBind bd[6] = {B(NULL, 0), B(prm, 0), B(NULL, 0), B(st, 0), B(NULL, 0), B(x, 1)};
+    return hy4_rec(PK_ROPE, 2, p, sizeof *p, bd, 6, (uint32_t)p->nseg, (uint32_t)p->S, 1);
+}
+int vkc_hy4_kv(VkcBuf *x, VkcBuf *prm, VkcBuf *st, VkcBuf *kv, VkcBuf *down, const VkcHy4Kv *p) {
+    if (!x || !prm || !st || !kv || (p->d_row > 0 && !down) || p->S < 1 || p->S > 65535 || p->K < 1 || p->R < 0 || (p->R & 1)) return 0;
+    VkcBind bd[8] = {B(x, 0), B(prm, 0), B(NULL, 0), B(st, 0), B(NULL, 0), B(kv, 1), B(NULL, 0), B(p->d_row > 0 ? down : NULL, 1)};
+    return hy4_rec(PK_ROPE, 3, p, sizeof *p, bd, 8, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_put(VkcBuf *x, VkcBuf *st, VkcBuf *y, const VkcHy4Put *p, int ints) {
+    if (!st || !y || (!ints && !x) || p->S < 1 || p->S > 65535 || p->W < 1) return 0;
+    VkcBind bd[7] = {B(ints ? NULL : x, 0), B(NULL, 0), B(NULL, 0), B(st, 0), B(NULL, 0), B(ints ? NULL : y, 1), B(ints ? y : NULL, 1)};
+    return hy4_rec(PK_EW, ints ? 5 : 4, p, sizeof *p, bd, 7, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_pool(VkcBuf *vg, VkcBuf *prm, VkcBuf *st, VkcBuf *rp, VkcBuf *pk, const VkcHy4Pool *p) {
+    if (!vg || !prm || !st || !rp || !pk || p->maxg < 1 || p->maxg > 65535 || p->ID < 2 || p->ID > 4608 || p->kpool < 1 ||
+        p->kpool > 16 || p->R > p->ID) return 0;
+    VkcBind bd[6] = {B(vg, 0), B(prm, 0), B(NULL, 0), B(st, 0), B(rp, 0), B(pk, 1)};
+    return hy4_rec(PK_DSA, 6, p, sizeof *p, bd, 6, (uint32_t)p->maxg, 1, 1);
+}
+int vkc_hy4_sel(VkcBuf *q, VkcBuf *w, VkcBuf *pk, VkcBuf *st, VkcBuf *sc, VkcBuf *list, const VkcHy4Sel *p) {
+    if (!q || !w || !pk || !st || !sc || !list || p->S < 1 || p->S > 65535 || p->IH < 1 || p->ID < 1 ||
+        p->IH * p->ID + p->IH > 4608 || p->kpool < 1 || p->keep < 0 || p->gmax < 1 || p->sc_row < p->gmax) return 0;
+    VkcBind b0[8] = {B(q, 0), B(w, 0), B(pk, 0), B(st, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(sc, 1)};
+    VkcBind b1[8] = {B(NULL, 0), B(NULL, 0), B(NULL, 0), B(st, 0), B(NULL, 0), B(NULL, 0), B(list, 1), B(sc, 0)};
+    return hy4_rec(PK_DSA, 7, p, sizeof *p, b0, 8, (uint32_t)((p->gmax + 63) / 64), (uint32_t)p->S, 1) &&
+           hy4_rec(PK_DSA, 8, p, sizeof *p, b1, 8, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_attn(VkcBuf *q, VkcBuf *w, VkcBuf *kv, VkcBuf *prm, VkcBuf *st, VkcBuf *list, VkcBuf *scr, VkcBuf *o, const VkcHy4Attn *p) {
+    if (!q || !w || !kv || !prm || !st || !scr || !o || (!p->win && !list) || p->S < 1 || p->S > 65535 || p->G < 1 || p->H < 1 ||
+        p->H > 65535 || p->K < 1 || p->K > 4608 || p->Q < 1 || p->V < 1 || p->R < 0 || p->lcap < 1 ||
+        8 * (p->K + p->R) > 4608 || vkc_hy4_attn_floats(p) * sizeof(float) > scr->bytes) return 0;
+    const int nz = (p->lcap + 255) / 256;
+    int ok = 1;
+    for (int r0 = 0; ok && r0 < p->S; r0 += p->G) {
+        const int gn = p->S - r0 < p->G ? p->S - r0 : p->G;
+        int v[19];
+        memcpy(v, p, 17 * sizeof(int));
+        v[17] = r0; v[18] = gn;
+        VkcBind ba[8] = {B(q, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(w, 0), B(scr, 1)};
+        VkcBind bs[8] = {B(NULL, 0), B(prm, 0), B(kv, 0), B(st, 0), B(p->win ? NULL : list, 0), B(NULL, 0), B(NULL, 0), B(scr, 1)};
+        VkcBind bo[8] = {B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(o, 1), B(w, 0), B(scr, 0)};
+        ok = hy4_rec(PK_ATTN, 9, v, sizeof v, ba, 8, (uint32_t)p->H, (uint32_t)gn, (uint32_t)((p->K + 255) / 256)) &&
+             hy4_rec(PK_ATTN, 10, v, sizeof v, bs, 8, (uint32_t)((p->lcap + 7) / 8), (uint32_t)gn, (uint32_t)((p->H + 7) / 8)) &&
+             hy4_rec(PK_ATTN, 11, v, sizeof v, bs, 8, (uint32_t)p->H, (uint32_t)gn, 1) &&
+             hy4_rec(PK_ATTN, 12, v, sizeof v, bs, 8, (uint32_t)((p->K + 63) / 64), (uint32_t)gn, (uint32_t)nz) &&
+             hy4_rec(PK_ATTN, 13, v, sizeof v, bs, 8, (uint32_t)((p->H * p->K + 255) / 256), (uint32_t)gn, 1) &&
+             hy4_rec(PK_ATTN, 14, v, sizeof v, bo, 8, (uint32_t)p->H, (uint32_t)gn, (uint32_t)((p->V + 255) / 256));
+    }
+    return ok;
 }
 
 /* ---- a KV cache split between the device and the host (chain_kvs.comp) ------------

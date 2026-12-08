@@ -5,6 +5,187 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- **Hy4-Flash.** Tencent's Hy4-Flash (220B, 12B active: hyper-connections, gated MLA over sparse and
+  window layers, a compressed indexer, Engram tables streamed from disk, LatentMoE) runs in its own
+  engine from AngelSlim's GGUFs and the standard GGUFs (`coli import`) and from an int4-g64 conversion
+  of the official checkpoint, on the CPU and with CUDA. KairaCode's #3231. On an RTX PRO 4000 with 62 GB
+  of RAM, AngelSlim's IQ2_AH (135 GB) gives a 200-token answer at 8.4 tok/s from the request (3.6 in
+  #3231), 9.4 after its first token once the experts are warm, 7.7 with 3,500 tokens of context; a
+  3,536-token prompt's first token comes after 142 s; on the CPU alone 2.6-3.1 tok/s after the first
+  token. On top of #3231:
+  - its attention on the card: `coli_cuda_hy4_attention` (an optional export of the CUDA backend) runs
+    the absorbed MLA with its sinks over the rows the window or the indexer choose, 64 rows of a prompt
+    chunk a call, in five kernels that read each chosen KV row once for every head; the absorbed
+    matrices in bf16 and a copy of the KV rows stay on the card (1.41 GB at 8192 positions, counted
+    before the expert tier; `COLI_HY4_CU_ATTN=0` keeps it on the CPU). A token at 3,500 tokens of context
+    261 -> 130 ms against the CPU's attention;
+  - bf16 kept as bf16: the checkpoint's bf16 matrices were widened to f32 in RAM and on the card; now
+    `matmul_bf16w` reads them as they are on the CPU (the same bits as the widened matrix) and the card
+    holds them in its bf16 format. The trunk on the card 13.75 -> 8.95 GB, the expert tier 2,522 ->
+    4,238 experts;
+  - a prompt's cold experts on the card: chunks of 512 rows (`COLI_PREFILL_CHUNK`) and the tier's
+    streaming, fed from the RAM cache, so each expert enough rows meet is computed on the card instead
+    of the CPU. A 3,536-token prompt and its answer 720 -> 159 s (272 with the attention alone on the card);
+  - a warm start from the history: the routing history (`.coli_usage`) is written at the end of each
+    answer, not only at an exit a server never reaches, and at the next start the tier takes the
+    hottest experts and the RAM cache the next ones (`hy4_warmstart.h`'s plan, read in parallel: 12,229
+    experts in 5 s). The second session's first answer: its first token 9.5 -> 1.9 s, 6.3 -> 10.5 tok/s;
+  - the DFly drafter (`COLI_DFLASH` naming AngelSlim's `hy4-flash_dfly` GGUF, `COLI_DFLY_K` drafts a
+    round, 2): drafts from the target's final hidden state and the KV rows its five target layers chose,
+    its matrices and the target's LM head on the card, one verify step for the token in hand and the
+    drafts; a draft is kept as the target would have chosen it (greedy: its argmax; sampling: with the
+    target's probability of it, a rejected one resampled without it). 1.7-2.1 tokens a verify step; a
+    3-row verify step takes about two tokens' time, so it helps code (6.8 -> 7.7 tok/s, the same text)
+    and not prose (9.9 -> 7.8): off unless named. #3231's drafter, warm-start and vision tests run in
+    `make test`;
+  - pictures: `coli import` links AngelSlim's `mmproj-Hy4-flash-*.gguf` next to the model (`HY4_MMPROJ`
+    names another, `0` none) and the engine says `vision=1`. The gateway prepares a picture as Tencent's
+    processor does (a canvas in multiples of 32 between 4096 and 4194304 pixels, at most
+    `HY4_MAX_IMAGE_TOKENS` tokens, 2048, LANCZOS, normalized by 0.5) and writes its tokens between the
+    template's `hy_image` start and end, a newline token closing each merged row; #3231's SigLIP2 tower
+    gives their rows, its 27 blocks on the CUDA card (`coli_cuda_vision_blocks`, the Qwen towers' path):
+    a 1280 x 960 picture in 1.7 s, 140 on the CPU. The picture's tokens take the reference's 3D
+    positions (its rows and columns from where the text left off, the text after it from their
+    largest + 1), so the attention, the indexer's queries and its pooled keys turn by the interleaved
+    3D M-RoPE ([12, 10, 10]); a text token's three positions are equal and its bits are those of the
+    1D RoPE. The Engram adds nothing on a picture's tokens. A red circle, a green triangle and a blue
+    square came back with their colors and places;
+  - its RAM expert cache from the RAM available (`RAM_GB` still sets it) at the experts' own size in the
+    file, the misses of a layer step read together, the cache's lookups by index: 8 GB of 7 MB guesses
+    held 1,130 experts, the same machine now holds 16,900, and the misses of a step go from 150 to 5;
+  - the indexer's best groups chosen in linear time (the same groups, ties to the earlier one) with its
+    scores in parallel: 12.5 -> 3.2 ms a token at 3,500 tokens of context;
+  - the Engram rows as Tencent's reference (transformers' `modeling_hy_v4_flash.py`) builds them, its
+    pad token adding nothing, and `hy4_engram.json`'s orders, heads, primes, offsets, multipliers and
+    rows checked before they index anything;
+  - from 9 rows a GGUF's matrices take the shared batched CPU kernel, whose sums round differently from
+    one row's: the test asks those chunks for the same answer, not the same bits.
+- **Hy4-Flash on the CUDA chain and the Vulkan chain.** With `COLI_CUDA=1` every layer of a prompt and of a
+  decode step runs on the card as one frame (`hy4_cuchain.h` on the chain's ops and Hy4's own,
+  `cuda_hy4c.cuh`: the iHC mix, the Engram gate, the 3D M-RoPE, the latent KV rows, the compressed
+  indexer's pooled groups and choice, the sink attention), the host taking part once a MoE layer for the
+  routed experts; each decode frame is recorded once and replayed as a CUDA graph (`HY4_CC_GRAPH`), what
+  #3231's graph manager proposed. With `COLI_VULKAN=1` Hy4-Flash now runs on Vulkan at all: its routed
+  experts on the Vulkan tier, its trunk on the device and every layer on the Vulkan chain (`hy4_chain.h`,
+  `chain_hy4.comp`), on by default on a discrete GPU. bf16 matrices on CUDA (fmt 9, Hy4's trunk) take a warp
+  GEMV and TF32's tensor cores instead of a block a row (`COLI_CUDA_BF16_GEMV=0`: the old kernel); a decode
+  step's CPU experts run in two parallel regions instead of three an expert; the Engram's table rows of a
+  step are read in parallel; the expert files lose the kernel's readahead; the CUDA tier counts the chain's
+  bytes and keeps a smaller reserve beside its own (4,460 -> 4,775 experts). AngelSlim's IQ2_AH on an RTX PRO
+  4000 with 62 GB of RAM, three 200-token answers: 9.4-10.4 tok/s before, 12.6-13.8 on the CUDA chain
+  (10.2-11.1 with the matrices a call at a time), 13.0-14.1 on the Vulkan chain after the first answer after
+  a start (3.8-4.6 on Vulkan without it);
+  a decode step 94 -> 69 ms; a 3,536-token prompt and its answer 159 -> 80 s (122 a matrix at a time, 93 on
+  the Vulkan chain). The tiny model's oracle runs on the CPU, the Vulkan tier and the Vulkan chain in CI
+  (Lavapipe), and `make CUDA=1 cuda-hy4c-check` holds every chain op to the CPU's arithmetic.
+- **Our int4-g64 experts on Qwen3.8's CUDA tier, and for Qwen4-35B-A3B.**
+  `tools/convert_qwen38_experts_int4.py` writes Qwen4's official FP8 experts as int4 with a scale per 64
+  inputs: 16.9 GiB against 30, in 232 s on an i5-13500, for +0.023 nats a token (+1.1%) teacher-forced on
+  the CPU. The CUDA tier took FP8 experts only and left a sidecar's on the CPU; it now takes a whole int4-g64
+  sidecar in its int4 mode, copying each expert as it passes, with its warm start from the sidecar and the
+  CUDA chain on by default; `coli plan`, `--gpu` and `--vram` plan the card for it. The experts the card leaves
+  go to the CUDA chain's host pool, as a GGUF's do: a decode step's are computed on the pool's server threads,
+  each expert's rows split among them, and a prompt chunk's GEMMs read their planar blocks over the bus. With a
+  262,144-position window (5,283 experts on the card, 4,957 in the pool) Qwen4 decodes at 80.8 tok/s with 1k
+  tokens in the window and 57.0 with 129k. On an RTX PRO 4000 Qwen4's int4 experts all but fit the card: 69.8-76.7 tok/s
+  with CUDA against 16.6-43.8 with the FP8 experts and 10.9-14.3 before, 68.3-77.0 with Vulkan against
+  23.7-26.5, 11.0-14.8 on the CPU against 8.2-10.8. A build with Vulkan too still hands the sidecar to the
+  Vulkan tier, whose host pool serves the experts the card leaves; `COLI_VULKAN=0` gives it to the CUDA tier
+  ([qwen38.md](docs/qwen38.md#the-int4-g64-sidecar-on-the-cuda-tier)).
+- **`COLI_KV_PLACES`: several conversations at once on qwen38's CUDA chain when the experts do not all fit.**
+  With `KV_SLOTS` above 1 a conversation's place on the card came only out of what the trunk and every expert
+  leave, so Qwen4's int4 experts on a 24 GB card left one place and the conversations ran one after another.
+  `COLI_KV_PLACES=N` takes N places out of the expert tier's budget, and the experts the card then leaves go to
+  the host pool. Qwen4 at 32,768 positions on an RTX PRO 4000: four chats at once at 129.1 tok/s together against
+  76.4, their first tokens within 2.1 s against 10.3, one chat at 81.7 tok/s against 83.1
+  ([qwen38.md](docs/qwen38.md#the-chain-on-the-card-coli_cuda_chain)).
+
+## [2.4.0] - 2026-12-06
+
+### Added
+
+- **Qwen4-35B-A3B.** The Qwen3.8 engine runs Qwen4-35B-A3B (35B, 3B active, a 20B n-gram table, a vision
+  tower and an MTP head) from unsloth's GGUFs, from ISTA-DASLab's GSQ-RCO GGUFs and from the official FP8
+  checkpoint, on the CPU, with Vulkan and on the CUDA chain; its chat template with `reasoning_effort` from
+  `off` to `xhigh` and its XML tool calls. On an RTX PRO 4000 UD-Q4_K_XL decodes at 78-106 tok/s with
+  CUDA, 61-65 with Vulkan and 9.6-13 on the CPU; a chat of ten turns at 131072 positions with `--vram 8`
+  keeps the chain on the card at 30-50. KairaCode's #3240 (with its CUDA chain work: split-K partials on
+  by default, `COLI_CUDA_SK_PART=0` the single pass), #3269 (`indexed_attention` layers) and #3270 (the
+  `qwen4` pre-tokenizer); the setup downloads `qwen4-35b` and `qwen4-35b-iq3` by name
+  ([qwen38.md](docs/qwen38.md#qwen4-35b-a3b)).
+- **Qwen4's pictures, on the card.** mstekh's #3275 reads Qwen4's tower from its mmproj and turns a
+  picture's rows by their interleaved 3D positions. The CUDA and Vulkan chains now take those positions as
+  their rows' angles, so a request with a picture keeps its prompt and its answer on the card instead of the
+  CPU: a 448 x 448 picture's first token in 0.6 s against 66-73 on an RTX PRO 4000 (with the tower below), the
+  answer at the text's speed, the same words as the CPU's.
+- **The Qwen vision towers' blocks on the CUDA card.** Qwen3.6's and Qwen4's towers sent each matrix to
+  the card alone, through a kernel made for a few rows, and brought every activation back: 12.4 s of
+  Qwen4's tower for a 1280 x 960 picture, 11.1 of them in the matrices. A call now runs its blocks on the
+  card one after the other with the chain's tiled f32 GEMM, the next block's weights crossing while this one
+  computes: that picture's first token in 1.9 s against 14.2, a 896 x 896 one's in 1.2 against 9.4, each
+  product within f32's precision (3e-7 of the largest output against double). `coli_cuda_vision_linear` and `coli_cuda_vision_blocks`, optional in the DLL loader.
+- **DFlash2 for Qwen4.** RadixArk's drafter for Qwen4-35B-A3B, 1.73 tokens a forward against the MTP
+  head's 1.59 (3.54 against 2.06 on code), 72-133 tok/s on an RTX PRO 4000. Anionex's #3263 (the next
+  attention mix it reads) and KairaCode's #3268 (drafter configs that do not fit their target refused).
+- **ISTA-DASLab's n-gram table, linked on import.** Their GSQ-RCO GGUFs ship Qwen4's n-gram table once
+  for every build, in `ngram/`; `coli import` links it under the build's second file name (the BF16 one when
+  both are there), and the setup's link step no longer takes it for a model.
+
+### Changed
+
+- **Qwen pictures: 2048 tokens at most unless set.** Qwen3.6's, Qwen3.8's and Qwen4's gateway shrinks a
+  picture to 2048 tokens (`Q36_MAX_IMAGE_TOKENS`, `Q38_MAX_IMAGE_TOKENS`; the processor's own window goes
+  to 16384): a 1920 x 1080 picture goes whole, a 12-megapixel photo comes down to about 2 megapixels, and
+  the tower keeps to the CUDA card's room beside an expert tier, where a 2560 x 1920 picture's 768 MB were
+  refused and its blocks went to the CPU (293 s). Where the room is short the tower's blocks also take a
+  lighter layout before giving up.
+
+### Fixed
+
+- **A dense model's trunk before the whole context's KV mirrors (#3249).** v2.3.0's KV plan took the CUDA
+  card's KV mirrors for the whole context out of the tier's allowance before it placed the trunk:
+  Qwen3.8-27B UD-IQ2_XXS at 32768 positions on a 10 GB card left 24 of its 304 trunk matrices on the CPU,
+  the chain and the MTP head off, 54.6 -> 10.0 tok/s. The trunk is now placed against the mirrors at their
+  least and takes what it needs out of their room: all of it on the card, the chain and MTP on (44 tok/s
+  against 13 with 8.9 GB free on an RTX PRO 4000).
+- **Places for other conversations only past every expert (#3247).** With `--kv-slots` above 1 the places
+  that keep a whole context took half of the card's free memory before the experts: a 16 GB card kept 4
+  places no conversation had opened and a third of Qwen3.6's experts. A card short of its experts now plans
+  the chain's own place and room for 2048-row prompt chunks, the other conversations' state through the
+  host; on the whole card the experts come first too. Qwen3.6 Q4_K_M, `--kv-slots 8`, 65536 positions, an
+  RTX PRO 4000: with 15 GB free, CUDA decodes at 57-62 tok/s against 48-55 and reads a 13K prompt at 2809
+  against 2336, Vulkan at 58-63 against 38-49 and 1065 (898 in v2.2.0, 1776 in v2.3.0, whose unopened
+  places had left the prompt its room); with the whole card, 98-102 against 58-60 with CUDA and 79-90
+  against 54-62 with Vulkan.
+- **The Vulkan frame governor at 1500 ms (#3247).** At 400 ms, and back a level only after frames under a
+  quarter of it, a Pascal card's prompt frames took the governor to its smallest frames on the first long
+  prompt and kept it there (Qwen3.6's prompt 184 -> 130 tok/s on a Quadro P5200). `COLI_VK_FRAME_MS` now
+  defaults to 1500, three quarters of Windows' 2 s timeout, and a level comes back under half of it.
+
+### Fixed
+
+- **Qwen3.8 and Qwen4: a picture past about 836 x 836 is no longer answered without it.** The engine took
+  an IMAGE frame of 16 MiB at most; a larger one was refused by the codec, its bytes skipped line by line,
+  and the SUBMIT answered without the picture (a red circle and a blue square came back as a vertical
+  rectangle). The frame takes up to 1 GiB, as Qwen3.6's: Qwen4's processor window goes to 16.7 megapixels.
+- **CUDA on Windows: Qwen3.8's and Qwen4's hybrid prompt chunks no longer stall.** A prompt chunk's host
+  share now goes to the host-share thread as a decode step's does, and under WDDM the chunk's frame is
+  submitted before the share is served (`COLI_CUDA_CHAIN_SERVE_LAG=1` the old order), so the device no longer
+  waits for a host that waits for it. From KairaCode's #3240 (#3267).
+- **CUDA: Qwen3.8's and Qwen4's chain fits its reserve to the card instead of passing it over.** On a card
+  the trunk leaves short (an RTX 3070 at 32768 positions: 4.10 GiB asked into 3.79), the placer passed the
+  whole reserve over, the experts took the card and the chain found no memory. The reserve is a plan: the
+  prompt's rows, then the layer-by-layer segment, then the MTP head go down until it fits.
+  kreuzzelg's #3252 and #3253 (#3267).
+- **Qwen4's official FP8 checkpoint.** Its scale sidecars are read as the unbroken runs they are
+  (kreuzzelg's #3256) and its FP8 experts go to the CUDA tier and chain by default, with clear messages
+  for what stays off the card (KairaCode's #3260) (#3254).
+- **Qwen4's GGUF rows checked against the official model.** Anionex's #3264 compares the fused GGUF's
+  layers, attention mixes and logits with transformers' `Qwen4MoeForCausalLM` and requires four wrong-row
+  mutations to fail it (`make qwen4-moe-oracle-check`, optional).
+
 ## [2.3.0] - 2026-12-02
 
 ### Fixed

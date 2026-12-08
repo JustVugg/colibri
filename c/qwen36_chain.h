@@ -1133,10 +1133,32 @@ static void q36c_conv_free(Model *m, Q36cConv *v) {
 /* A place's mirrors start at Q36C_CONV_ROWS rows and double as its conversation grows
  * (q36c_conv_grow): a conversation takes the device memory its length needs, not the
  * context's. A sliding layer's ring keeps its rows. */
-/* the room the planned places past the chain's own take (q36_places_plan), for the expert tier */
-static size_t q36c_places_bytes(Model *m) {
+/* the room the planned places past the chain's own take (q36_places_plan), for the expert tier: out of what the
+ * device has past every expert, the dense part and the chain's own mirrors (`own`), never out of the experts' room.
+ * Half the device's free memory, taken first, left a Quadro P5200 16 GB with Qwen3.6's int4 container at
+ * --kv-slots 8 and 65536 positions 1995 experts on the card instead of 5465 for 4 places no conversation had
+ * opened, its prompt and decode below v2.2.0's (#3247); a card that holds every expert keeps its places. */
+/* a prompt row's device bytes before the chain exists (q36c_chunk_row_bytes on a chain of every layer) */
+static size_t q36c_probe_row_bytes(Model *m) {
+    static Q36Chain probe; memset(&probe, 0, sizeof probe);
+    for (int i = 0; i < m->c.n_layers; i++) probe.n_attn += m->c.is_attn[i] != 0;
+    return q36c_chunk_row_bytes(&probe, m);
+}
+/* A card short of its experts stages a prompt chunk's host-pool experts once a chunk, so the chunk's
+ * rows decide how often: places no conversation had opened left v2.3.0's chunks 7168 rows (Qwen3.6
+ * Q4_K_M, 15.2 GiB free, --kv-slots 8: a 13221-token prompt at 1776 tok/s), the experts' room alone
+ * 512 (508 tok/s, 168 GiB over PCIe). The plan keeps 2048 rows' room for them, twice (vkc_chunk_rows
+ * takes half of what is free), out of the experts the card could not hold all of anyway. */
+#ifndef Q36_PROMPT_ROOM_ROWS
+#define Q36_PROMPT_ROOM_ROWS 2048
+#endif
+static size_t q36c_places_bytes(Model *m, size_t taken) {   /* taken: every expert's slot, the dense part, `own` */
     size_t b = 0;
-    if (g_q36_mux_slots > 1 && coli_kv_plan()) q36_places_plan(m, q36c_kvh_want() ? 2 : sizeof(float), vkc_dev_avail(), &b);
+    if (g_q36_mux_slots > 1 && coli_kv_plan()) {
+        const size_t av = vkc_dev_avail(), spare = av > taken ? av - taken : 0;
+        q36_places_plan(m, q36c_kvh_want() ? 2 : sizeof(float), 2 * spare, &b);
+        if (m->c.n_experts > 0 && av < taken) b += 2 * (size_t)Q36_PROMPT_ROOM_ROWS * q36c_probe_row_bytes(m);
+    }
     return b;
 }
 static size_t q36c_conv_kv_bytes(Model *m, Q36Chain *ch, int cap) {

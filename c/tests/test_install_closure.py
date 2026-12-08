@@ -103,7 +103,7 @@ class InstalledRuntime(unittest.TestCase):
             # This exercises the actual install recipe, not the engine build:
             # no model or compiler is needed to serve the chat's static page.
             engines = ("colibri-tui", "colibri", "glm53", "inkling", "kimi_k3",
-                       "olmoe", "qwen36", "qwen38", "deepseek_v41", "mimo",
+                       "olmoe", "qwen36", "qwen38", "deepseek_v41", "hy4_flash", "mimo",
                        "qwenimage", "laya", "gliner_decide")
             for name in engines:
                 (source / name).write_text("unused engine fixture\n", encoding="utf-8")

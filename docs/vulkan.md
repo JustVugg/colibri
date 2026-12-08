@@ -2374,6 +2374,35 @@ and the tests prove the tokens on the tiny fixture, on Lavapipe and on the 780M:
 [VK] kimi_k3: dense chain off (an integrated GPU with the expert tier: not measured; COLI_VK_CHAIN=0 off, 1 on, 2 prompts only)
 ```
 
+### Hy4-Flash on the chain
+
+`hy4_chain.h` (hy4_flash) is `hy4_cuchain.h`'s twin, frame for frame, on the chain's matmul, norm, elementwise and
+route ops and Hy4's own in `chain_hy4.comp` (`vkc_hy4_*`, the arithmetic of `cuda_hy4c.cuh`): the iHC mix (each
+row's streams in slices of 1536, then the slices added in order), the Engram gate, the interleaved 3D M-RoPE, a
+latent KV row's norm and RoPE into its slot, the compressed indexer's pooled groups and each row's choice, and the
+absorbed MLA with its sinks over a row's list, window or every position. What runs where, per layer:
+
+| | hy4_flash |
+|---|---|
+| device, frame A1 | the MoE layer before joining the streams (its routed sum from the host through the latent up projection, plus the shared expert, the sandwich norm, the iHC write back); an Engram layer's projection and gate (its table rows read by the host at the step's start, in parallel); the attention's iHC mix and norm, the gated MLA (q's latent and norm, the latent KV row into the device's cache, the indexer's keys, gates and pooled groups and each row's choice, the absorbed attention with the sinks, the sigmoid gate, o, the post norm), the write back; the FFN's mix and norm; a dense layer's MLP, or the router (sigmoid, the bias for the pick, the top 16, the norm and scale) and the latent rows |
+| host | the routes into the routing history, the routed experts in the latent: the tier's batch and the CPU's share (a decode step's CPU experts in two parallel regions, `hy4_cpu_experts_row`), summed in rank order; each step's new KV rows and index keys copied into the host's caches |
+| device, frame A2 (not waited for) | the shared expert |
+| after the last layer | the iHC head, the final RMSNorm and lm_head on the last row |
+
+The chain keeps its own caches (each layer's latent KV rows, its absorbed attention matrix in bf16, the indexer's
+keys, gates and pooled keys, every slot's RoPE positions); the host's stay canonical, so a frame that fails leaves
+the step to the CPU. The absorbed matrices are bf16, the GGUF's own bits for AngelSlim's: another format's are
+rounded (an f32 checkpoint's logits move by 2e-3 of the largest, as on CUDA). On by default on a discrete GPU beside
+the expert tier; on an integrated GPU not measured, so off there (`COLI_VK_CHAIN=1` turns it on). The DFly drafter
+keeps it off. `tests/vulkan_engines.sh hy4` runs Tencent's oracle on the tiny model on the CPU, on the tier and on
+the chain under Lavapipe.
+
+AngelSlim's IQ2_AH (135 GB) on an RTX PRO 4000 (NVIDIA's Vulkan driver) with 62 GB of RAM, three 200-token
+answers: 3.8-4.6 tok/s with the experts on the tier and the trunk on the device but the attention on the CPU
+(`COLI_VK_CHAIN=0`), 13.0-14.1 on the chain after the first answer after a start (7.7, the device's warm-up); a
+3,536-token prompt and its answer in 93 s. The Vulkan tier holds 5,927 experts there, so the CPU computes fewer of
+a decode step's experts than on CUDA's tier.
+
 ### The routed experts in the frame (`vk_dmoe.h`)
 
 A chain stops its frame at every MoE layer: the router's logits go down, the host routes,
