@@ -9,8 +9,8 @@ pinned ordinary CPU and Metal-requested execution, independently qualified.
 Controlled Metal speculation and dynamic backend alternation remain **deferred,
 not qualified**; the normal speculation safety gate is preserved. **E1 remains
 unqualified. No model load, inference-service start, E2 or C31 is authorized
-here.** The 12-launch matrix in §4 is a **bounded initial campaign**, not
-complete E1 coverage (§5).
+here.** The proposed 12-launch matrix in §4 has four blocked later-decode
+specs. It does not cover the remaining E1 obligations in §5.
 
 ## 1. Accepted fixture evidence
 
@@ -28,45 +28,56 @@ reproduction scripts are versioned in
 
 ## 2. Supervised runner — campaign protection and effective-execution binding
 
-`c/tools/c30e_e1_supervised_runner.py` (SHA-256
-`020608d94eab2a34c94164f2bacde4c2bb29af39c7d73e0bfc4ad495c78cfc8b`)
-reuses `c30e_e1_memory.py` and `c30e_e1_observation_profile.py`. It takes an
-exact non-inherited environment, binds identity, runs one fresh private capture
-with immediate storage preflight, monitors one owned process group and uses a
-shared **campaign ledger** outside Git:
+**Campaign.** `c/tools/c30e_e1_supervised_runner.py` acquires exclusive
+`active.lock` before any ledger read or decision. The ledger binds the explicit
+campaign ID, canonical directory and mode; target specs also bind the
+canonical campaign directory. An unresolved `started` or
+interrupted row, failed row, duplicate run ID, or reused evidence directory
+refuses a later arm. The runner persists `started` before admission or launch
+and atomically replaces and syncs the JSON ledger and verdict files. It records
+the terminal verdict digest before releasing the lock. Unexpected exceptions
+preserve the lock for independent reconciliation; clearing the lock alone
+cannot advance an unresolved ledger. A normal failed arm records a terminal
+abort and blocks all later arms.
 
-- `--campaign <private-dir>` is required. `campaign.json` records every arm's
-  `run_id`, fresh evidence directory and status; `active.lock` is exclusive
-  (`O_CREAT|O_EXCL`) so exactly one arm owns the campaign at a time.
-- A duplicate run ID, reused evidence directory, active lock, or any prior
-  `invalid`/`device_error` arm refuses before launch. A failed arm sets
-  `aborted=true`, `failed_arm` and a reason, blocking **every** subsequent arm
-  regardless of which fresh evidence directory it uses.
-- Structural capture validity (`structural_capture_valid`) is reported
-  **separately** from effective execution qualification
-  (`effective_execution_qualified`). The capture validator still checks exact
-  size, canonical order, duplicates, truncation, finiteness, distinct-file
-  comparison and whole-file digest; it does not authenticate a backend.
-- For `--mode target`, a fresh `execution_evidence` JSON must bind
-  `binary_sha256`, `snapshot_sha256`, `run_id` and `capture_sha256`; it must pass
-  `check_effective()` (registration, required dispatch paths, no prohibited
-  paths), carry typed `completed`, `published`, `consumed`, `refusals` and
-  `prohibited_paths`, `silent_fallback=false` and `device_errors=0`. A silent
-  CPU fallback or absent completion/publication/consumer **cannot** qualify a
-  positive Metal arm. A device error aborts the entire campaign even if the
-  capture is structurally valid.
+**Execution evidence.** The runner directly launches the hash-pinned binary
+under the exact environment and retains its exclusive combined process log
+and memory trace in the fresh private arm directory. It enables the existing
+`C30E_MEMORY_PHASES=1` markers and checks their PID and phase order against
+the monitor's owned PID and phase observations. `c30e_e1_execution.py`
+derives `execution.json` there after execution, binding the raw log and
+trace digests, binary, snapshot, prefix, environment, campaign/run, PID and
+capture digest. Target specs cannot supply an execution-evidence file.
+Structural capture validity and effective execution are separate verdicts.
 
-**Controls.** Model-free runner evidence:
+- The Metal path reconciles mapped registration, process-cumulative legacy IQ2
+  and v2 accounting, and the typed expert-path counters. It requires positive
+  IQ2 output consumption in each executed phase. Per phase,
+  submitted = completed = published = consumed = legacy GPU row-dots; CPU
+  totals, operation totals and eligible-matrix totals must also reconcile.
+  Pending, unknown, discarded, injected or failed dispatches and eligible
+  CPU fallback are disqualifying. The existing counters expose guard reasons
+  such as type-ineligible and down-type; they do not independently attribute
+  every command to a specific kernel or capture checkpoint.
+- The CPU-only binary's existing log establishes CPU-only availability and
+  f16 KV allocation; the runner checks its actual report schema, which has
+  no v2 GPU trace. Prohibited paths are checked using the pinned build and
+  exact environment, phase exclusions, and observable runtime markers.
+  A device/queue error from the owned log requests a monitor stop and aborts
+  the campaign; terminal v2 errors also fail the arm and campaign.
+
+**Controls.** Retained model-free runner evidence:
 `/Users/creemac/colibri/c30e-e1-evidence/runner-qualification-20261208-v2/`
-(15/15 checks), and campaign controls:
-`/Users/creemac/colibri/c30e-e1-evidence/campaign-controls-20261208-v1/`
-(8/8 checks: r1 valid, lock-holder refusal, r2 valid in a *different* fresh
-directory, failing arm invalid with retained evidence, later arm refused,
-digest unchanged, no survivors). Policy unit tests
-`c/tests/test_c30e_e1_supervised_runner.py` (SHA-256
-`b1f6d3b9…891c`) now have **6 tests OK**, including campaign abort, single-arm
-ownership, silent-fallback/device-error rejection and the `margin > 2*B_logit`
-rank rule. No target, model or service process was started.
+(15/15) and `campaign-controls-20261208-v1/` (8/8). Final unit evidence is at
+`/Users/creemac/colibri/c30e-e1-evidence/focused-final-unit-btfcu716/`:
+13/13 controls under the fixture gate (84% minimum free, 0 MiB swap
+growth), including lock-before-read, identity mismatch, campaign-directory
+substitution, atomic write failure, interruption, and parser rejection of
+malformed or synthetic declarations. Live model-free control evidence is at
+`/Users/creemac/colibri/c30e-e1-evidence/focused-controls-gzp2wjb0/`:
+the retained capture fixture passed with its existing digest; the failing
+control persisted an invalid verdict, and the later arm was refused. The
+synthetic device-error log stopped its owned child with SIGTERM and no survivors.
 
 ## 3. Compile-gated diagnostic engine — reconciled provenance
 
@@ -100,7 +111,7 @@ not entered). The CPU gated build links no qpack object and declares
 Frozen `c/qwen36` (`be461e0d…`) and `c/qwen36.c30d` (`f98b16a1…`) remain
 unchanged; the non-gated binary ignored `C30E_QUAL_*` and created no capture.
 
-## 4. Bounded initial ordinary campaign (12 launches, zero authorized)
+## 4. Bounded initial ordinary campaign (12 proposed, four blocked, zero authorized)
 
 **Bindings.** Snapshot:
 `/Users/creemac/.lmstudio/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ2_XXS.colibri`,
@@ -118,28 +129,33 @@ prompt ids, 38 full ids), SHA-256
 `COLI_PROMPT_CACHE=0`, `Q36_E1_ACCOUNTING=1`, `Q36_IQ2_VERBOSE=1`,
 `COLI_METAL_RESSET=0`, `COLI_METAL_UNTRACKED=0`, `HOME=/nonexistent`,
 `PATH=/usr/bin:/bin:/usr/sbin:/sbin`. CPU adds the four Metal IQ2 keys at `0`;
-Metal sets them to `1`. `SNAP` is the bound snapshot; the only added keys are
-`C30E_QUAL_CAPTURE` and `C30E_QUAL_END`. Engine argv is exactly
+Metal sets them to `1`. `SNAP` is the bound snapshot. The runner adds
+`C30E_QUAL_CAPTURE`, `C30E_QUAL_END` and `C30E_MEMORY_PHASES=1`. Engine argv is exactly
 `[<hash-bound-binary>, 16, 4, <prefix.json>]`. No force/verify/override hook.
 
 | Cell | End | S / rows | Records / bytes | Arms × repeats | Launches |
 |---|---:|---:|---:|---:|---:|
 | Cold prefill | 8 | 8 / 8 | 1008 / 67,065,024 | CPU + Metal × 2 | 4 |
 | First ordinary decode | 9 | 1 / 1 | 502 / 67,055,860 | CPU + Metal × 2 | 4 |
-| Later ordinary decode | 38 | 1 / 1 | 1662 / 67,677,620 | CPU + Metal × 2 | 4 |
-| **Initial campaign total** | | | | | **12 model launches** |
+| Later ordinary decode (blocked) | 38 | 1 / 1 | 1662 / 67,677,620 | CPU + Metal × 2 | 4 |
+| **Initial campaign proposal** | | | | | **12 proposed; 8 reachable** |
 
-The 12 corrected specs are outside Git at
-`/Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v2/specs/`
-(`index.json`, distinct fresh captures, second repeat wired to `--compare`,
-fresh `execution/…json` destinations, `campaign_id`, Metal `qpack=true`). All
-12 passed non-launching `validate_spec(..., "target")`. Each launch is only:
+The 12 specs and `index.json` are outside Git under
+`/Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v3/`.
+Non-launching validation passed for all eight end-8/end-9 specs and rejected
+all four end-38 specs: `tf_nll()` consumes
+at most 37 input IDs from this 38-ID scoring sequence because the last ID
+is a label. Earlier checkpoints select the capture end while the same
+teacher-forced process completes the full scoring run. Effective execution
+evidence covers that run and its phases. The verifier must disposition the
+end-38 cell or approve a reachable replacement. Launch form, pending separate
+authorization:
 
 ```sh
 python3 c/tools/c30e_e1_supervised_runner.py \
-  --spec /Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v2/specs/<spec>.json \
+  --spec /Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v3/specs/<spec>.json \
   --evidence-dir <fresh-private-dir-outside-checkout> \
-  --campaign /Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v2/campaign \
+  --campaign /Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v3/campaign \
   --mode target --target-authorized
 ```
 
@@ -173,11 +189,12 @@ under separate authorization or explicitly dispositioned by independent review.
    reuse procedure, upper-context cell and the C30d evidence obligations.
 4. Approve the [model-reference policy](C30E_E1_MODEL_REFERENCE_POLICY.md) and
    signed bounds (`margin > 2*B_logit`) before any target result.
-5. Separately authorize the 12 bounded launches, the shared campaign ledger and
-   supervised restoration with before/after hashes.
+5. Disposition the end-38 cell, then separately authorize the resulting
+   bounded launch list, shared campaign ledger and supervised restoration
+   with before/after hashes.
 6. Decide controlled Metal verify disposition only when separately raised; the
    normal gate stays intact.
 
-**Disposition: focused corrections and model-free controls complete; 12-launch
-initial campaign only; E1 unqualified; no target load, service start, E2 or
-C31. Stop for independent architectural review.**
+**Disposition: focused corrections and model-free controls complete. E1 is
+unqualified and target execution remains unauthorized. Stop for independent
+architectural review.**

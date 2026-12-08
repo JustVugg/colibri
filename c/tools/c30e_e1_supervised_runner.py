@@ -24,7 +24,9 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -32,8 +34,9 @@ REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 
 from c30e_e1_memory import DarwinMemory, run_monitored
+from c30e_e1_execution import PINNED_BINARIES, device_error_line, execution_evidence
 from c30e_e1_observation_profile import (
-    CPU, FIXED, INFRA, METAL, check as profile_check, check_effective,
+    CPU, FIXED, INFRA, METAL, check as profile_check,
 )
 from c30e_e1_qual_capture import expected_size, preflight, validate
 
@@ -41,7 +44,6 @@ FIXTURE_GATE = {"admission_free": 40, "admission_swap": 3400,
                 "stop_free": 20, "swap_growth": 256, "timeout": 30}
 TARGET_GATE = {"admission_free": 40, "admission_swap": 2600,
                "stop_free": 20, "swap_limit": 2900, "timeout": 120}
-CAPTURE_KEYS = ("C30E_QUAL_CAPTURE", "C30E_QUAL_END")
 STALE_NAMES = ("qwen36", "c30e-e1-supervised", "c30e-iq2-", "brewer", "serve_one_turn")
 
 
@@ -84,7 +86,7 @@ def status():
 
 def stale_processes():
     out = subprocess.run(["ps", "-axo", "pid,ppid,etime,command"],
-                         capture_output=True, text=True, timeout=10).stdout
+                         capture_output=True, text=True, check=True, timeout=10).stdout
     return [ln.strip() for ln in out.splitlines()
             if any(name in ln for name in STALE_NAMES)
             and "ps -axo" not in ln and "c30e_e1_supervised_runner" not in ln]
@@ -130,69 +132,76 @@ def campaign_files(root):
     return root / "campaign.json", root / "active.lock"
 
 
-def campaign_decision(ledger, run_id, evidence_dir):
-    """Pure campaign gate; a failed arm or device error blocks all later arms."""
-    if ledger.get("aborted"):
+def campaign_decision(ledger, identity, run_id, evidence_dir):
+    """Only a matching ledger with settled, valid history may advance."""
+    if not isinstance(ledger, dict) or any(ledger.get(k) != v for k, v in identity.items()):
+        return "campaign identity mismatch"
+    if ledger.get("aborted") is True:
         return f"campaign aborted by {ledger.get('failed_arm')}: {ledger.get('abort_reason')}"
-    arms = ledger.get("arms", [])
-    if any(arm.get("run_id") == run_id for arm in arms):
+    arms = ledger.get("arms")
+    if ledger.get("aborted") is not False or not isinstance(arms, list) or any(
+        not isinstance(arm, dict) or not valid_id(arm.get("run_id"))
+        or not isinstance(arm.get("evidence_dir"), str) for arm in arms
+    ):
+        return "malformed campaign ledger"
+    if any(arm.get("status") != "valid" for arm in arms):
+        return "campaign has an unresolved or failed arm"
+    if any(not re.fullmatch(r"[0-9a-f]{64}", str(arm.get("verdict_sha256"))) for arm in arms):
+        return "campaign has a terminal arm without a valid verdict digest"
+    if any(arm["run_id"] == run_id for arm in arms):
         return "run_id already owned by this campaign"
-    if any(arm.get("evidence_dir") == str(Path(evidence_dir).resolve()) for arm in arms):
+    if any(arm["evidence_dir"] == str(evidence_dir) for arm in arms):
         return "evidence directory already owned by this campaign"
-    if any(arm.get("status") in ("invalid", "device_error") for arm in arms):
-        return "campaign has a failed arm; no subsequent arm may launch"
     return None
 
 
-def effective_execution(profile, path, capture_sha256, run_id):
-    """Bind effective Metal/CPU execution evidence; structural capture is separate.
-
-    Returns (qualified, problems, device_error). A silent CPU fallback, absent
-    terminal/publication/consumer, prohibited path or identity mismatch fails.
-    """
-    path = Path(path)
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        events = json.loads(path.read_text())
-    except (OSError, ValueError) as exc:
-        return False, [f"execution evidence unreadable: {exc}"], False
-    flat = dict(profile)
-    problems = list(check_effective(flat, events))
-    binding = events.get("bound_to_binary_and_snapshot")
-    if not isinstance(binding, dict):
-        problems.append("execution evidence lacks binary/snapshot binding")
-    else:
-        for key, expected in (("binary_sha256", profile.get("binary_sha256")),
-                              ("snapshot_sha256", profile.get("snapshot_sha256")),
-                              ("run_id", run_id), ("capture_sha256", capture_sha256)):
-            if binding.get(key) != expected:
-                problems.append(f"execution evidence {key} mismatch")
-    device_errors = events.get("device_errors")
-    if not isinstance(device_errors, int) or device_errors < 0:
-        problems.append("device_errors must be a non-negative integer")
-        device_errors = 1
-    if events.get("silent_fallback") is not False:
-        problems.append("silent CPU fallback is not an effective execution")
-    for key in ("completed", "published", "consumed", "refusals", "prohibited_paths"):
-        if key not in events:
-            problems.append(f"execution evidence missing {key}")
-    if not isinstance(events.get("prohibited_paths"), list) or events["prohibited_paths"]:
-        problems.append("prohibited dispatch path present")
-    if not isinstance(events.get("refusals"), list) or any(
-            not isinstance(r, dict) or not r.get("operation") or not r.get("reason")
-            or r.get("cpu_recompute_ok") is not True for r in events.get("refusals", [])):
-        problems.append("fallback/refusal entries need typed reason and CPU recompute disposition")
-    if profile.get("arm") == "metal":
-        for key in ("completed", "published", "consumed"):
-            value = events.get(key)
-            if not isinstance(value, int) or value < 1:
-                problems.append(f"Metal arm needs positive {key} evidence")
-        if events.get("registration") != "mapped_active":
-            problems.append("Metal mapped registration not demonstrated")
-    return not problems, problems, device_errors > 0
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def save(path, data):
-    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    """Publish a complete, durable record before allowing the next arm."""
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            json.dump(data, stream, indent=2, sort_keys=True, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(pending, path)
+            sync_directory(path.parent)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+class CampaignBusy(Exception):
+    pass
+
+
+@contextmanager
+def campaign_lock(path, run_id):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError as exc:
+        raise CampaignBusy("campaign lock exists (active or interrupted owner)") from exc
+    with os.fdopen(fd, "w") as stream:
+        json.dump({"pid": os.getpid(), "run_id": run_id}, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    sync_directory(path.parent)
+    # Any exception deliberately leaves the lock in place for independent
+    # reconciliation, even if the ledger write or process cleanup was interrupted.
+    yield
+    path.unlink()
+    sync_directory(path.parent)
+
+
+def valid_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", value)
 
 
 def outside(path):
@@ -231,7 +240,7 @@ def validate_spec(spec, mode):
     if not isinstance(capture, dict):
         return None, errors + ["capture object missing"]
     cap_path = Path(capture.get("path", ""))
-    if not outside(cap_path) or not cap_path.parent.is_dir() or cap_path.exists():
+    if not outside(cap_path) or not cap_path.parent.is_dir() or os.path.lexists(cap_path):
         errors.append("capture path must be fresh, absolute and outside the checkout")
     try:
         count, size = expected_size(capture.get("spec", {}))
@@ -243,23 +252,43 @@ def validate_spec(spec, mode):
         errors.append("argv must be a non-empty string list")
     elif argv[0] != str(binary):
         errors.append("argv[0] must be the hash-bound binary")
-    exec_path = None
+    prefix_info = None
     if mode == "target":
-        prefix = Path(argv[3]) if len(argv) == 4 else None
+        if profile.get("binary_sha256") != PINNED_BINARIES.get(arm):
+            errors.append("target needs the retained accounting-enabled gated binary")
+        features = profile.get("build_features")
+        if not isinstance(features, dict) or features.get("qpack") is not (arm == "metal"):
+            errors.append("target qpack linkage must match the retained binary")
+        prefix = Path(argv[3]) if isinstance(argv, list) and len(argv) == 4 \
+            and isinstance(argv[3], str) else None
         if prefix is None or not outside(prefix) or not prefix.is_file():
             errors.append("target argv must be [binary, cache_layers, expert_bits, prefix]")
-        elif spec.get("prefix_sha256") and sha256(prefix) != spec["prefix_sha256"]:
-            errors.append("prefix hash mismatch")
-        if len(argv) == 4 and (argv[1], argv[2]) != ("16", "4"):
+        else:
+            raw_prefix = prefix.read_bytes()
+            digest = hashlib.sha256(raw_prefix).hexdigest()
+            if digest != spec.get("prefix_sha256"):
+                errors.append("prefix hash mismatch")
+            try:
+                ids = json.loads(raw_prefix)
+                prompt, full = ids["prompt_ids"], ids["full_ids"]
+                end, rows = capture["spec"]["end"], capture["spec"]["rows"]
+                if not (0 < len(prompt) <= end < len(full)
+                        and full[:len(prompt)] == prompt
+                        and rows == (len(prompt) if end == len(prompt) else 1)):
+                    errors.append("capture checkpoint unreachable or shape disagrees with teacher forcing")
+                prefix_info = {"path": str(prefix), "sha256": digest,
+                               "positions": len(full), "prompt_positions": len(prompt)}
+            except (ValueError, KeyError, TypeError):
+                errors.append("invalid teacher-forced prefix or capture checkpoint")
+        if prefix is not None and (argv[1], argv[2]) != ("16", "4"):
             errors.append("cache/layer and expert bits must be the pre-registered 16 and 4")
-        exec_path = Path(spec.get("execution_evidence", ""))
-        if not outside(exec_path) or not exec_path.parent.is_dir() or exec_path.exists():
-            errors.append("execution evidence path must be fresh, absolute and outside checkout")
-        if not spec.get("campaign_id"):
-            errors.append("target arm must belong to a reviewed campaign")
+        if "execution_evidence" in spec:
+            errors.append("target cannot supply execution evidence; runner derives it from the owned log")
     env = dict(base)
     env.update({"C30E_QUAL_CAPTURE": str(cap_path),
-                "C30E_QUAL_END": str(capture.get("spec", {}).get("end", ""))})
+                 "C30E_QUAL_END": str(capture.get("spec", {}).get("end", ""))})
+    if mode == "target":
+        env["C30E_MEMORY_PHASES"] = "1"
     core = {"mode": mode, "arm": arm, "profile": profile, "argv": argv,
             "env": env, "env_sha256": hashlib.sha256(
                 json.dumps(env, sort_keys=True).encode()).hexdigest(),
@@ -267,7 +296,7 @@ def validate_spec(spec, mode):
             "expected_records": count, "expected_bytes": size,
             "gate": FIXTURE_GATE if mode == "control" else TARGET_GATE,
             "binary": str(binary), "snapshot": str(snap),
-            "execution_evidence": str(exec_path) if exec_path else None,
+            "prefix": prefix_info,
             "campaign_id": spec.get("campaign_id")}
     return core, errors
 
@@ -291,66 +320,70 @@ def main():
     if not outside(campaign):
         ap.error("--campaign must be outside the checkout")
     spec = json.loads(args.spec.read_text())
-    run_id = spec.get("run_id", "unknown-run")
-    core, errors = validate_spec(spec, args.mode)
-
-    campaign.mkdir(parents=True, exist_ok=True)
+    run_id, campaign_id = spec.get("run_id"), spec.get("campaign_id")
+    if not valid_id(run_id) or not valid_id(campaign_id):
+        ap.error("run_id and campaign_id must be explicit safe identifiers")
+    if args.mode == "target" and spec.get("campaign_dir") != str(campaign):
+        ap.error("--campaign must match the canonical directory bound in the target spec")
+    identity = {"campaign_id": campaign_id, "mode": args.mode, "directory": str(campaign)}
+    campaign.mkdir(mode=0o700, exist_ok=True)
+    if campaign.stat().st_mode & 0o077 or campaign.stat().st_uid != os.getuid():
+        ap.error("--campaign must be a private directory owned by the runner user")
     ledger_path, lock_path = campaign_files(campaign)
-    ledger = json.loads(ledger_path.read_text()) if ledger_path.exists() else {
-        "campaign_id": spec.get("campaign_id") or f"campaign-{time.strftime('%Y%m%dT%H%M%SZ')}",
-        "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "aborted": False, "abort_reason": None, "failed_arm": None, "arms": [],
-    }
+    try:
+        with campaign_lock(lock_path, run_id):
+            sync_directory(campaign.parent)
+            return run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path)
+    except CampaignBusy as exc:
+        # A contender cannot modify either the ledger or the owner's evidence.
+        print(f"CAMPAIGN REFUSED: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"CAMPAIGN FAILED CLOSED: {exc!r}; verify ledger and lock before recovery",
+              file=sys.stderr)
+        return 1
+
+
+def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path):
+    if os.path.lexists(ledger_path):
+        ledger = json.loads(ledger_path.read_text())
+    else:
+        ledger = {**identity, "aborted": False, "abort_reason": None,
+                  "failed_arm": None, "arms": []}
+        save(ledger_path, ledger)
+    reason = campaign_decision(ledger, identity, run_id, outdir)
+    if reason:
+        print("CAMPAIGN REFUSED: " + reason, file=sys.stderr)
+        return 2
+    core, errors = validate_spec(spec, args.mode)
     if errors:
         save(campaign / f"refusal-{run_id}.json",
              {"errors": errors, "engine_started": False, "campaign": str(campaign)})
         print("SPEC REFUSED: " + json.dumps(errors, sort_keys=True), file=sys.stderr)
         return 2
-    reason = campaign_decision(ledger, run_id, outdir)
-    if reason is None and lock_path.exists():
-        reason = "another arm currently owns the campaign lock"
-    if reason:
-        save(campaign / f"refusal-{run_id}.json",
-             {"reason": reason, "engine_started": False, "campaign": str(campaign)})
-        print("CAMPAIGN REFUSED: " + reason, file=sys.stderr)
-        return 2
     try:
-        fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except OSError as exc:
-        save(campaign / f"refusal-{run_id}.json",
-             {"reason": f"campaign lock unavailable: {exc}", "engine_started": False})
-        print(f"CAMPAIGN REFUSED: lock unavailable: {exc}", file=sys.stderr)
+        outdir.mkdir(mode=0o700, parents=True, exist_ok=False)
+    except FileExistsError:
+        print("REFUSED: fresh evidence directory required", file=sys.stderr)
         return 2
-    with os.fdopen(fd, "w") as f:
-        f.write(json.dumps({"pid": os.getpid(), "run_id": run_id,
-                            "evidence_dir": str(outdir),
-                            "acquired": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n")
+    sync_directory(outdir.parent)
+    arm_record = {"run_id": run_id, "evidence_dir": str(outdir),
+                  "arm": core["arm"], "status": "started", "problems": []}
+    ledger["arms"].append(arm_record)
+    save(ledger_path, ledger)
 
-    try:
-        try:
-            outdir.mkdir(parents=True, exist_ok=False)
-        except OSError as exc:
-            save(campaign / f"refusal-{run_id}.json",
-                 {"reason": f"fresh evidence directory required: {exc}", "engine_started": False})
-            print(f"REFUSED: fresh evidence directory required: {exc}", file=sys.stderr)
-            return 2
-        arm_record = {"run_id": run_id, "evidence_dir": str(outdir),
-                      "arm": core["arm"], "status": "started", "problems": []}
-        ledger["arms"].append(arm_record)
+    def abort_campaign(reason, engine_started=False, partial=False, device_error=False):
+        ledger["aborted"] = True
+        ledger["abort_reason"] = reason
+        ledger["failed_arm"] = run_id
+        arm_record["status"] = "device_error" if device_error else "invalid"
+        arm_record["problems"] = reason if isinstance(reason, list) else [str(reason)]
+        save(outdir / "abort.json", {"reason": reason, "engine_started": engine_started,
+                                     "partial_evidence_retained": partial,
+                                     "campaign": str(campaign)})
         save(ledger_path, ledger)
 
-        def abort_campaign(reason, engine_started=False, partial=False):
-            ledger["aborted"] = True
-            ledger["abort_reason"] = reason
-            ledger["failed_arm"] = run_id
-            arm_record["status"] = "device_error" if partial and isinstance(reason, list) \
-                and any("device error" in str(x) for x in reason) else "invalid"
-            arm_record["problems"] = reason if isinstance(reason, list) else [str(reason)]
-            save(ledger_path, ledger)
-            save(outdir / "abort.json", {"reason": reason, "engine_started": engine_started,
-                                         "partial_evidence_retained": partial,
-                                         "campaign": str(campaign)})
-
+    try:
         before, stale, st0 = host(), stale_processes(), status()
         gate = core["gate"]
         admitted = admission_ok(before, gate, stale)
@@ -365,6 +398,7 @@ def main():
                   "compiler": {"clang": subprocess.run(["clang", "--version"],
                                capture_output=True, text=True, timeout=10).stdout.splitlines()[0]},
                   "provenance": {"runner_sha256": sha256(__file__),
+                                  "execution_parser_sha256": sha256(HERE / "c30e_e1_execution.py"),
                                  "profile_checker_sha256": sha256(HERE / "c30e_e1_observation_profile.py"),
                                  "memory_monitor_sha256": sha256(HERE / "c30e_e1_memory.py"),
                                  "validator_sha256": sha256(HERE / "c30e_e1_qual_capture.py"),
@@ -393,14 +427,21 @@ def main():
             return 2
         result["preflight"] = pf
         save(outdir / "manifest.json", result)
+        if any(result["provenance"][key] != core["profile"][key]
+               for key in ("binary_sha256", "snapshot_sha256")) or (
+            core["prefix"] and sha256(core["prefix"]["path"]) != core["prefix"]["sha256"]
+        ):
+            abort_campaign("identity changed before launch")
+            return 2
 
         log, obs = outdir / "arm.log", outdir / "memory.jsonl"
         monitor = run_monitored(core["argv"], env=core["env"], log=log, observations=obs,
                                 arm=f"e1-{args.mode}-{core['arm']}", timeout=gate["timeout"],
                                 interval=0.5, swap_growth=gate.get("swap_growth"),
                                 swap_limit=gate.get("swap_limit"),
-                                admission_swap=gate["admission_swap"])
-        result["engine_started"] = True
+                                admission_swap=gate["admission_swap"],
+                                stop_on_log=device_error_line if args.mode == "target" else None)
+        result["engine_started"] = monitor["cleanup"]["launched"]
         result["monitor"] = monitor
         result["arm_log"] = log.read_text(errors="replace")
 
@@ -450,21 +491,20 @@ def main():
 
         device_error = False
         if args.mode == "target":
-            exec_path = Path(core["execution_evidence"])
-            if not exec_path.is_file():
-                problems.append("execution evidence missing")
-                result["effective_execution_qualified"] = False
-            else:
-                qualified, eff_problems, device_error = effective_execution(
-                    core["profile"], exec_path,
-                    result.get("capture", {}).get("file_sha256"), run_id)
-                result["effective_execution"] = {
-                    "qualified": qualified, "problems": eff_problems,
-                    "device_error": device_error, "sha256": sha256(exec_path)}
-                result["effective_execution_qualified"] = qualified
-                problems.extend(eff_problems)
-                if device_error:
-                    problems.append("device error evidence invalidates the campaign")
+            exec_path = outdir / "execution.json"
+            observed = execution_evidence(log, monitor, core, {
+                "run_id": run_id, "campaign_id": core["campaign_id"],
+                "binary_sha256": result["provenance"]["binary_sha256"],
+                "snapshot_sha256": result["provenance"]["snapshot_sha256"],
+                "prefix_sha256": core["prefix"]["sha256"], "env_sha256": core["env_sha256"],
+                "capture_sha256": result.get("capture", {}).get("file_sha256"),
+                "observations_sha256": sha256(obs),
+            })
+            save(exec_path, observed)
+            result["effective_execution"] = {"path": str(exec_path), "sha256": sha256(exec_path)}
+            result["effective_execution_qualified"] = observed["qualified"]
+            device_error = bool(observed["device_errors"])
+            problems.extend(observed["problems"])
         after, stale_end, st1 = host(), stale_processes(), status()
         result["resource_after"] = {"free_pct": after["free"], "swap_mib": after["swap"]}
         post_stop = stop_reason(after, monitor["baseline"], gate)
@@ -478,15 +518,24 @@ def main():
         if stale_end:
             problems.append("stale experimental process after arm")
         if sha256(core["binary"]) != result["provenance"]["binary_sha256"] or \
-           snapshot_digest(core["snapshot"]) != result["provenance"]["snapshot_sha256"]:
+           snapshot_digest(core["snapshot"]) != result["provenance"]["snapshot_sha256"] or (
+               core["prefix"] and sha256(core["prefix"]["path"]) != core["prefix"]["sha256"]):
             problems.append("identity changed during arm")
         result["valid"] = not problems and (args.mode == "control" or
                                             result["effective_execution_qualified"] is True)
         result["problems"] = problems
-        save(outdir / f"arm-{args.mode}-{time.strftime('%Y%m%dT%H%M%S')}.json", result)
+        if result["valid"]:
+            for path in (log, obs, cap):
+                with path.open("rb") as stream:
+                    os.fsync(stream.fileno())
+            sync_directory(cap.parent)
+        verdict_path = outdir / f"arm-{args.mode}-{time.strftime('%Y%m%dT%H%M%S')}.json"
+        save(verdict_path, result)
         save(outdir / "manifest.json", result)
+        arm_record["verdict_sha256"] = sha256(verdict_path)
         if problems or not result["valid"]:
-            abort_campaign(problems or ["effective execution not qualified"], True, True)
+            abort_campaign(problems or ["effective execution not qualified"],
+                           result["engine_started"], True, device_error)
             print("ARM INVALID: " + json.dumps(problems, sort_keys=True), file=sys.stderr)
             return 1
         arm_record["status"] = "valid"
@@ -498,11 +547,15 @@ def main():
               "effective_execution_qualified": result["effective_execution_qualified"],
               "campaign": str(campaign), "evidence": str(outdir)}, sort_keys=True))
         return 0
-    finally:
+    except BaseException as exc:
+        # The lock stays held even if this diagnostic cannot be saved. The
+        # durable started record also blocks a retry if the lock is removed.
         try:
-            lock_path.unlink()
-        except FileNotFoundError:
+            save(outdir / "interrupted.json", {"error": repr(exc), "run_id": run_id,
+                                               "cleanup_verified_by_runner": False})
+        except Exception:
             pass
+        raise
 
 
 if __name__ == "__main__":

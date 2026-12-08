@@ -115,7 +115,7 @@ FIXTURE_MARKER = re.compile(rb"^PHASE ([a-z_]+) (begin|end)\b")
 
 def run_monitored(cmd, *, env, log, observations, arm, timeout, interval=0.5,
                   fast_loading=False, swap_limit=None, swap_growth=None,
-                  admission_swap=2600, host=None):
+                  admission_swap=2600, host=None, stop_on_log=None):
     """Run one owned arm; retain baseline, periodic samples, phase events and recovery."""
     if not math.isfinite(interval) or interval <= 0 or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("sampling interval and timeout must be finite and positive")
@@ -124,19 +124,20 @@ def run_monitored(cmd, *, env, log, observations, arm, timeout, interval=0.5,
         with open(log, "xb") as writer, open(log, "rb") as reader, open(observations, "x") as output:
             return _observe(native, host or native.host, cmd, env, writer, reader, output,
                             arm, timeout, interval, fast_loading, swap_limit, swap_growth,
-                            admission_swap)
+                            admission_swap, stop_on_log)
     finally:
         native.close()
 
 
 def _observe(native, host, cmd, env, writer, reader, output, arm, timeout, interval,
-             fast_loading, swap_limit, swap_growth, admission_swap):
+             fast_loading, swap_limit, swap_growth, admission_swap, stop_on_log):
     phase, pid, previous, remainder = "baseline", None, None, b""
     baseline, peaks, minimum_free = {}, {}, None
     engine_phases = []
     last, max_gap, sample_count, sample_cpu_ns = None, 0, 0, 0
     deadline_misses, max_sample_ns = 0, 0
     active_elapsed_ns = active_cpu_ns = 0
+    log_stop = None
 
     def emit(kind, **fields):
         record = {"kind": kind, "monotonic_ns": monotonic_ns(), "arm": arm,
@@ -146,10 +147,12 @@ def _observe(native, host, cmd, env, writer, reader, output, arm, timeout, inter
         return record
 
     def markers():
-        nonlocal phase, remainder
+        nonlocal phase, remainder, log_stop
         lines = (remainder + reader.read()).split(b"\n")
         remainder = lines.pop()
         for line in lines:
+            if stop_on_log and stop_on_log(line):
+                log_stop = "device error in owned process log"
             m = MARKER.fullmatch(line)
             fixture = FIXTURE_MARKER.match(line)
             if m and int(m[2]) == pid:
@@ -258,7 +261,7 @@ def _observe(native, host, cmd, env, writer, reader, output, arm, timeout, inter
                     stop = f"timeout>{timeout}s"
                     break
                 if now >= due:
-                    stop = resource_stop(sample(checked_group()))
+                    stop = resource_stop(sample(checked_group())) or log_stop
                     if stop:
                         break
                     period = int((min(interval, 0.25) if fast_loading and phase in
@@ -304,6 +307,7 @@ def _observe(native, host, cmd, env, writer, reader, output, arm, timeout, inter
                        "signal_errors": signal_errors,
                        "children_before_cleanup": children, "live_children_after_signals": survivors}
         markers()
+        stop = stop or log_stop
         phase = "recovery"
         emit("phase", **cleanup)
         # Space recovery points as well. The last host snapshot is also the

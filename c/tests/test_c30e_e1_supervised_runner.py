@@ -1,17 +1,19 @@
-"""Pure admission/stop policy controls; no process or model is launched."""
+"""Model-free campaign and accounting controls."""
+import contextlib
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import c30e_e1_supervised_runner as runner
+from c30e_e1_execution import PINNED_BINARIES, V2_COUNTS, execution_evidence
 from c30e_e1_supervised_runner import (
     FIXTURE_GATE, TARGET_GATE, admission_ok, campaign_decision,
-    effective_execution, rank_margin_ok, sha256, stop_reason,
-)
-from c30e_e1_observation_profile import (
-    FIXED, INFRA, METAL, REQUIRED_CAPABILITIES,
+    rank_margin_ok, stop_reason,
 )
 
 
@@ -43,53 +45,173 @@ class Policy(unittest.TestCase):
         self.assertTrue(rank_margin_ok(0.0021, 0.001))
 
     def test_campaign_abort_blocks_every_later_arm(self):
-        ledger = {"aborted": False, "arms": []}
-        self.assertIsNone(campaign_decision(ledger, "a", "/private/evidence/a"))
-        ledger["arms"].append({"run_id": "a", "evidence_dir": "/private/evidence/a",
-                               "status": "invalid", "problems": ["exit=1"]})
-        self.assertIsNotNone(campaign_decision(ledger, "b", "/private/evidence/b"))
-        self.assertIsNotNone(campaign_decision(ledger, "b", "/private/evidence/b"))
-        ledger2 = {"aborted": True, "abort_reason": "device error", "failed_arm": "a", "arms": []}
-        self.assertIsNotNone(campaign_decision(ledger2, "b", "/private/evidence/b"))
+        identity = {"campaign_id": "campaign", "mode": "control", "directory": "/private/campaign"}
+        ledger = {**identity, "aborted": False, "arms": []}
+        self.assertIsNone(campaign_decision(ledger, identity, "a", "/private/evidence/a"))
+        for state in ("invalid", "device_error", "started", "interrupted", "unknown"):
+            ledger["arms"] = [{"run_id": "a", "evidence_dir": "/private/evidence/a", "status": state}]
+            self.assertIn("unresolved or failed",
+                          campaign_decision(ledger, identity, "b", "/private/evidence/b"))
+        ledger["aborted"] = True
+        self.assertIn("aborted", campaign_decision(ledger, identity, "b", "/private/evidence/b"))
 
-    def test_effective_execution_rejects_silent_fallback_and_device_error(self):
-        env = dict(INFRA)
-        env.update(FIXED)
-        env.update(METAL)
-        env["SNAP"] = "/private/var/tmp/control-snapshot"
-        binary = Path("/usr/bin/false")
-        bsha, ssha = sha256(binary), "0" * 64
-        profile = {"arm": "metal", "env": env, "binary": str(binary),
-                   "binary_sha256": bsha,
-                   "build_features": {"metal": True, "cuda": False, "vulkan": False,
-                                      "segment_adapter": False, "edge_adapter": False,
-                                      "qpack": True},
-                   "retained_capabilities": sorted(REQUIRED_CAPABILITIES),
-                   "model_format": "gguf_text_iq2_gate_up_cpu_down",
-                   "snapshot": env["SNAP"], "snapshot_sha256": ssha,
-                   "qpack_dispatch_prohibited": True}
-        base = {"bound_to_binary_and_snapshot": {"binary_sha256": bsha, "snapshot_sha256": ssha,
-                                                 "run_id": "r", "capture_sha256": "c"},
-                "dispatches": ["iq2_gemv", "iq2_gathered_multi", "cpu_kv"],
-                "registration": "mapped_active", "completed": 1, "published": 1,
-                "consumed": 1, "completed_published_consumed_iq2": 1,
-                "refusals": [], "prohibited_paths": [],
-                "device_errors": 0, "silent_fallback": False}
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "events.json"
-            path.write_text(json.dumps(base))
-            qualified, problems, device_error = effective_execution(profile, path, "c", "r")
-            self.assertTrue(qualified, problems)
-            self.assertFalse(device_error)
-            silent = dict(base, silent_fallback=True, consumed=0)
-            path.write_text(json.dumps(silent))
-            qualified, problems, device_error = effective_execution(profile, path, "c", "r")
-            self.assertFalse(qualified)
-            self.assertTrue(any("silent" in p or "consumed" in p for p in problems))
-            fault = dict(base, device_errors=1)
-            path.write_text(json.dumps(fault))
-            _, _, device_error = effective_execution(profile, path, "c", "r")
-            self.assertTrue(device_error)
+
+class CampaignControls(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.campaign = self.root / "campaign"
+        self.campaign.mkdir(mode=0o700)
+        self.ledger, self.lock = runner.campaign_files(self.campaign)
+        self.spec = self.root / "spec.json"
+        self.output = self.root / "arm-a"
+
+    def run_cli(self, run_id="a", campaign_id="control"):
+        self.spec.write_text(json.dumps({"run_id": run_id, "campaign_id": campaign_id}))
+        argv = ["runner", "--spec", str(self.spec), "--campaign", str(self.campaign),
+                "--evidence-dir", str(self.root / f"arm-{run_id}"), "--mode", "control"]
+        stderr = io.StringIO()
+        with patch.object(sys, "argv", argv), contextlib.redirect_stderr(stderr):
+            return runner.main(), stderr.getvalue()
+
+    def test_lock_precedes_ledger_and_contender_does_not_write(self):
+        self.ledger.write_text("unreadable ledger")
+        with runner.campaign_lock(self.lock, "owner"):
+            code, message = self.run_cli()
+            self.assertEqual(code, 2)
+            self.assertIn("campaign lock exists", message)
+            self.assertEqual(set(self.campaign.iterdir()), {self.ledger, self.lock})
+        self.assertEqual(self.ledger.read_text(), "unreadable ledger")
+        code, message = self.run_cli()
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED CLOSED", message)
+        self.assertTrue(self.lock.exists())
+
+    def test_ledger_identity_mismatch_refuses_before_spec_validation(self):
+        identity = {"campaign_id": "control", "mode": "control", "directory": str(self.campaign)}
+        for key in identity:
+            runner.save(self.ledger, {**identity, key: "different", "aborted": False, "arms": []})
+            with patch.object(runner, "validate_spec") as validate_spec:
+                code, message = self.run_cli()
+            self.assertEqual(code, 2)
+            self.assertIn("identity mismatch", message)
+            validate_spec.assert_not_called()
+
+    def test_target_cannot_repoint_campaign_to_a_fresh_directory(self):
+        self.spec.write_text(json.dumps({"run_id": "a", "campaign_id": "proposed",
+                                         "campaign_dir": str(self.campaign)}))
+        other_dir = self.root / "alternate"
+        argv = ["runner", "--spec", str(self.spec), "--campaign", str(other_dir),
+                "--evidence-dir", str(self.output), "--mode", "target", "--target-authorized"]
+        with patch.object(sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as exc:
+                runner.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("directory bound in the target spec", err.getvalue())
+        self.assertFalse(other_dir.exists())
+
+    def test_unexpected_exception_leaves_lock_and_durable_started_arm(self):
+        with patch.object(runner, "validate_spec", return_value=({"arm": "cpu"}, [])), \
+             patch.object(runner, "host", side_effect=RuntimeError("injected interruption")):
+            code, message = self.run_cli()
+        self.assertEqual(code, 1)
+        self.assertIn("injected interruption", message)
+        self.assertTrue((self.output / "interrupted.json").is_file())
+        self.assertEqual(self.run_cli("b")[0], 2)
+        self.lock.unlink()  # Simulate an operator clearing just the lock.
+        code, message = self.run_cli("b")
+        self.assertEqual(code, 2)
+        self.assertIn("unresolved", message)
+
+    def test_failed_atomic_verdict_preserves_started_record(self):
+        runner.save(self.ledger, {"arms": [{"status": "started"}]})
+        with patch.object(runner.os, "replace", side_effect=OSError("injected write failure")):
+            with self.assertRaises(OSError), runner.campaign_lock(self.lock, "owner"):
+                runner.save(self.ledger, {"arms": [{"status": "valid"}]})
+        self.assertEqual(json.loads(self.ledger.read_text())["arms"], [{"status": "started"}])
+        self.assertTrue(self.lock.exists())
+        self.assertEqual(set(self.campaign.iterdir()), {self.ledger, self.lock})
+
+
+class AccountingControls(unittest.TestCase):
+    # Parser controls only. No target CLI accepts these files as evidence.
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.log = Path(tmp.name) / "arm.log"
+        self.markers = ["loading", "registration", "registered", "prefill",
+                        "prefill_complete", "decode", "teardown"]
+        self.monitor = {"cleanup": {"pid": 123, "launched": True, "signals": [], "signal_errors": [],
+                                    "children_before_cleanup": [], "live_children_after_signals": []},
+                        "exit": 0, "stop": None, "engine_phases": self.markers}
+        self.core = {"mode": "target", "arm": "metal",
+                     "prefix": {"positions": 38, "prompt_positions": 8}}
+        self.binding = {"binary_sha256": PINNED_BINARIES["metal"], "capture_sha256": "capture"}
+        phase = dict.fromkeys(V2_COUNTS, 0)
+        phase.update(SUBMITTED=4, COMPLETED=4, PUBLISHED=4, CONSUMED=4,
+                     CPU_DONE=2, CPU_DIRECT=2, COMMANDS=1)
+        terminal = "/".join(f"{k}:{v}" for k, v in phase.items())
+        marks = [f"C30E_MEM {i + 1} 123 {name} -" for i, name in enumerate(self.markers)]
+        self.text = "\n".join([
+            *marks[:3], "[qwen36] KV cache: float16, 0.02 GiB at 1024 positions",
+            *marks[3:-1],
+            "[qwen36 iq2] requested=1 backend_initialized=1 registration_state=1 "
+            "eligible_matrices=4 confirmed_dispatched_completed_host_matrices=4 "
+            "eligible_cpu_fallback_completed_matrices=0 pending_cpu=0 discarded_completed_gpu_row_dots=0",
+            "[qwen36 c30e-e1-iq2] operations=4 invalid=0 registration_state=1 "
+            "registration_intervals=2 registration_failed=0 registration_bytes=16384 "
+            "prefill=GPU:4/CPU:2/DISCARDED_GPU:0 decode=GPU:4/CPU:2/DISCARDED_GPU:0 "
+            "units=output_row_dot_products",
+            "[qwen36 c30e-e1-iq2-v2] operations=4 invalid=0 pending=0 pending_published=0 "
+            "pending_consumer_unknown=0 coverage=bound_qwen_iq2_operations units=output_row_dot_products "
+            f"prefill={terminal} decode={terminal}", marks[-1],
+            "[qwen36] IQ2 expert path: attempts=4 gpu=2 type-ineligible=1",
+            "TF-NLL: 1.0 nats/token over 30 tokens | ppl = 2.7",
+        ]) + "\n"
+
+    def parse(self, text=None):
+        self.log.write_text(self.text if text is None else text)
+        return execution_evidence(self.log, self.monitor, self.core, self.binding)
+
+    def test_accounting_conservation_and_process_binding(self):
+        result = self.parse()
+        self.assertTrue(result["qualified"], result["problems"])
+        for before, after in [
+            ("123 prefill ", "456 prefill "), ("123 decode ", "123 verify "),
+            ("positions", "positions\n[qpack] projections: metal=1"),
+            ("CONSUMED:4", "CONSUMED:0"), ("COMPLETED:4", "COMPLETED:5"),
+            ("CPU_DIRECT:2", "CPU_DIRECT:1"), ("pending=0 ", "pending=1 "),
+            ("UNKNOWN:0/", "UNKNOWN:1/"), ("gpu=2", "gpu=0"),
+            ("gpu=2", "gpu=2 dispatch-failed=1"),
+        ]:
+            with self.subTest(after=after):
+                self.assertFalse(self.parse(self.text.replace(before, after))["qualified"])
+
+    def test_device_errors_and_synthetic_declarations(self):
+        for text in (
+            self.text + "[metal] IQ2_XXS GEMV failed: command buffer error\n",
+            self.text.replace("/ERROR:0/", "/ERROR:1/"),
+        ):
+            result = self.parse(text)
+            self.assertTrue(result["device_errors"])
+            self.assertFalse(result["qualified"])
+        self.assertFalse(self.parse('{"qualified": true, "consumed": 4}')["qualified"])
+        self.binding["binary_sha256"] = "fixture"
+        self.assertFalse(self.parse()["qualified"])
+
+    def test_cpu_only_build_uses_its_actual_report_shape(self):
+        self.core["arm"] = "cpu"
+        self.binding["binary_sha256"] = PINNED_BINARIES["cpu"]
+        self.monitor["engine_phases"] = [m for m in self.markers if not m.startswith("regist")]
+        text = "\n".join(line for line in self.text.splitlines()
+                         if not any(word in line for word in (
+                             "registration", "registered", "iq2-v2", "IQ2 expert path:")))
+        text += ("\n[qwen36 iq2] requested=0 backend=unavailable in this build\n"
+                 "[qwen36 c30e-e1-iq2] operations=0 invalid=0 units=output_row_dot_products\n")
+        text = text.replace("C30E_MEM 7 123 teardown -\n", "") + "C30E_MEM 7 123 teardown -\n"
+        result = self.parse(text)
+        self.assertTrue(result["qualified"], result["problems"])
 
 
 if __name__ == "__main__":
