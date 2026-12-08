@@ -17954,6 +17954,82 @@ static int head_scores_argmax(const float *scores, int vocab,
     *best_logit = maximum;
     return winner < 0 ? -1 : 0;
 }
+typedef struct { float p; int id; } V4SampleProb;
+static int v4_sample_desc(const void *a, const void *b) {
+    float pa = ((const V4SampleProb *)a)->p, pb = ((const V4SampleProb *)b)->p;
+    if (pa != pb) return pb > pa ? 1 : -1;
+    return ((const V4SampleProb *)a)->id - ((const V4SampleProb *)b)->id;
+}
+/* Build the top-p truncated softmax distribution in `rank[0..n-1]` and return
+ * the kept count and its unnormalized sum `*kept_out`. */
+static int v4_sample_dist(const float *scores, int vocab, float temperature,
+                          float top_p, V4SampleProb *rank, double *kept_out) {
+    float top = -FLT_MAX;
+    for (int i = 0; i < vocab; i++)
+        if (isfinite(scores[i]) && scores[i] > top) top = scores[i];
+    if (top == -FLT_MAX) { *kept_out = 0.0; return 0; }
+    double total = 0.0;
+    for (int i = 0; i < vocab; i++) {
+        float p = isfinite(scores[i]) ? expf((scores[i] - top) / temperature) : 0.0f;
+        total += p;
+        rank[i].p = p;
+        rank[i].id = i;
+    }
+    if (total <= 0.0) { *kept_out = 0.0; return 0; }
+    qsort(rank, (size_t)vocab, sizeof(*rank), v4_sample_desc);
+    double cut = (top_p > 0.0f && top_p < 1.0f) ? top_p * total : total;
+    double kept = 0.0;
+    int n = 0;
+    while (n < vocab && (n == 0 || kept < cut)) kept += rank[n++].p;
+    *kept_out = kept;
+    return n;
+}
+static int v4_sample_scores(const float *scores, int vocab, float temperature,
+                            float top_p, int *best_token, float *best_logit) {
+    if (temperature <= 0.0f)
+        return head_scores_argmax(scores, vocab, best_token, best_logit);
+    if (vocab < 1) return -1;
+    V4SampleProb *rank = malloc((size_t)vocab * sizeof(*rank));
+    if (!rank) return -1;
+    double kept = 0.0;
+    int n = v4_sample_dist(scores, vocab, temperature, top_p, rank, &kept);
+    if (n <= 0 || kept <= 0.0) {
+        free(rank);
+        return head_scores_argmax(scores, vocab, best_token, best_logit);
+    }
+    double draw = ((double)rand() / ((double)RAND_MAX + 1.0)) * kept;
+    double acc = 0.0;
+    int pick = rank[0].id;
+    for (int i = 0; i < n; i++) {
+        acc += rank[i].p;
+        if (acc >= draw) { pick = rank[i].id; break; }
+    }
+    free(rank);
+    *best_token = pick;
+    *best_logit = scores[pick];
+    return 0;
+}
+/* Probability v4_sample_scores assigns to `token` under (temperature, top_p),
+ * or 0.0 outside the kept set. Matches deepseek_v41.c's spec_accept_prob. */
+static double v4_spec_accept_prob(const float *scores, int vocab,
+                                  float temperature, float top_p, int token) {
+    if (vocab < 1 || token < 0 || token >= vocab) return 0.0;
+    V4SampleProb *rank = malloc((size_t)vocab * sizeof(*rank));
+    if (!rank) return 0.0;
+    double kept = 0.0;
+    int n = v4_sample_dist(scores, vocab, temperature, top_p, rank, &kept);
+    double prob = 0.0;
+    if (n > 0 && kept > 0.0) {
+        for (int i = 0; i < n; i++)
+            if (rank[i].id == token) { prob = rank[i].p / kept; break; }
+    }
+    free(rank);
+    return prob;
+}
+static int head_scores_batch(ColiV4Engine *engine, const float *hidden,
+                             const ColiSafetensorsIndex *index,
+                             const ColiDeepSeekV4Config *config, int batch,
+                             float *scores);
 static int head_argmax_impl(ColiV4Engine *engine, const float *hidden,
                             const ColiSafetensorsIndex *index,
                             const ColiDeepSeekV4Config *config,
@@ -19582,8 +19658,9 @@ static int session_generate_impl(ColiV4Session *session,
     /* The numeric channel (docs/systemone.md). Scratch sized to the head, kept on
      * the session so every early return below leaves nothing behind. */
     const int vocab = config->vocab_size;
+    const int sampling = options->temperature > 0.0f;
     const int echo = options->logprobs > 0 && options->on_echo != NULL;
-    const int want_scores = echo || options->pin || options->on_scores != NULL;
+    const int want_scores = echo || options->pin || options->on_scores != NULL || sampling;
     if (want_scores && (!session->echo_hidden || !session->echo_scores)) {
         free(session->echo_hidden);
         free(session->echo_scores);
@@ -19732,8 +19809,9 @@ static int session_generate_impl(ColiV4Session *session,
     if (final_hidden(hidden, last, index, config, error, error_size) ||
         (want_scores
              ? (head_scores(engine, hidden, index, config, session->echo_scores) ||
-                head_scores_argmax(session->echo_scores, vocab, &current,
-                                   &current_logit))
+                v4_sample_scores(session->echo_scores, vocab,
+                                 options->temperature, options->top_p,
+                                 &current, &current_logit))
              : head_argmax(engine, hidden, index, config, &current,
                            &current_logit))) {
         kv_prefix_taint(&session->fed);
@@ -19791,6 +19869,8 @@ static int session_generate_impl(ColiV4Session *session,
         session->mux.max_new = max_new;
         session->mux.done = done || generated_count >= max_new;
         session->mux.logprobs = options->logprobs;
+        session->mux.temperature = options->temperature;
+        session->mux.top_p = options->top_p;
         session->mux.first_at = first_at;
         session->mux.on_token = on_token;
         session->mux.user_data = user_data;
@@ -19915,11 +19995,21 @@ static int session_generate_impl(ColiV4Session *session,
                                     (size_t)item * config->hidden_size,
                                 state + (size_t)item * hd, index, config,
                                 error, error_size)) heads_ok = 0;
-                    if (heads_ok && head_argmax_batch(
-                            engine, batch_hidden, index, config, batch,
-                            predictions, logits)) heads_ok = 0;
+                    float *batch_scores = NULL;
+                    if (heads_ok && sampling) {
+                        batch_scores = malloc((size_t)batch * vocab * sizeof(float));
+                        if (!batch_scores ||
+                            head_scores_batch(engine, batch_hidden, index,
+                                              config, batch, batch_scores))
+                            heads_ok = 0;
+                    } else if (heads_ok && head_argmax_batch(
+                                   engine, batch_hidden, index, config, batch,
+                                   predictions, logits)) {
+                        heads_ok = 0;
+                    }
                     free(batch_hidden);
                     if (!heads_ok) {
+                        free(batch_scores);
                         (void)spec_attention_restore(
                             attention, snapshots, config->num_hidden_layers);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
@@ -19935,9 +20025,49 @@ static int session_generate_impl(ColiV4Session *session,
                     }
 
                     int accepted = 0;
-                    while (accepted < proposals &&
-                           predictions[accepted] == drafts[accepted])
-                        accepted++;
+                    if (!sampling) {
+                        while (accepted < proposals &&
+                               predictions[accepted] == drafts[accepted])
+                            accepted++;
+                    } else {
+                        while (accepted < proposals) {
+                            float *row = batch_scores + (size_t)accepted * vocab;
+                            int proposed = drafts[accepted];
+                            double p = v4_spec_accept_prob(
+                                row, vocab, options->temperature,
+                                options->top_p, proposed);
+                            if (((double)rand() / ((double)RAND_MAX + 1.0)) < p) {
+                                predictions[accepted] = proposed;
+                                logits[accepted] = row[proposed];
+                                accepted++;
+                            } else {
+                                float saved = row[proposed];
+                                row[proposed] = -INFINITY;
+                                if (v4_sample_scores(row, vocab,
+                                                     options->temperature,
+                                                     options->top_p,
+                                                     &predictions[accepted],
+                                                     &logits[accepted])) {
+                                    predictions[accepted] = proposed;
+                                    logits[accepted] = saved;
+                                }
+                                break;
+                            }
+                        }
+                        if (accepted == proposals) {
+                            const float *row =
+                                batch_scores + (size_t)proposals * vocab;
+                            if (v4_sample_scores(row, vocab,
+                                                 options->temperature,
+                                                 options->top_p,
+                                                 &predictions[proposals],
+                                                 &logits[proposals]))
+                                head_scores_argmax(row, vocab,
+                                                   &predictions[proposals],
+                                                   &logits[proposals]);
+                        }
+                        free(batch_scores);
+                    }
                     session->spec_attempts++;
                     session->spec_drafted += (uint64_t)proposals;
                     session->spec_accepted += (uint64_t)accepted;
@@ -20045,10 +20175,11 @@ static int session_generate_impl(ColiV4Session *session,
         session->state = state;
         session->next = next;
         if (final_hidden(hidden, state, index, config, error, error_size) ||
-            (options->on_scores
+            ((options->on_scores || sampling)
                  ? (head_scores(engine, hidden, index, config, session->echo_scores) ||
-                    head_scores_argmax(session->echo_scores, vocab, &current,
-                                       &current_logit))
+                    v4_sample_scores(session->echo_scores, vocab,
+                                     options->temperature, options->top_p,
+                                     &current, &current_logit))
                  : head_argmax(engine, hidden, index, config, &current,
                                &current_logit))) {
             kv_prefix_taint(&session->fed);
@@ -20241,7 +20372,8 @@ int coli_v4_sessions_step(ColiV4Session **sessions, int count,
         const float *row = scores + (size_t)t * vocab;
         int current = 0;
         float logit = 0.0f;
-        if (head_scores_argmax(row, vocab, &current, &logit)) {
+        if (v4_sample_scores(row, vocab, session->mux.temperature,
+                             session->mux.top_p, &current, &logit)) {
             snprintf(error, error_size, "V4 head failed");
             goto taint;
         }
@@ -20804,12 +20936,6 @@ static int v4_serve_admit(ColiV4Engine *engine, ColiV4Session *session,
         v4_serve_error(stdout, request->id, "unsupported request extension");
         return 0;
     }
-    if (request->temperature != 0.0f)
-        fprintf(stderr, "[V4] temperature %.3g ignored; target engine is greedy\n",
-                request->temperature);
-    if (request->top_p != 1.0f)
-        fprintf(stderr, "[V4] top_p %.3g ignored; target engine is greedy\n",
-                request->top_p);
 
     int prompt_count = tok_encode(&session->tokenizer, request->prompt,
                                   request->prompt_bytes, session->prompt_ids,
@@ -20903,6 +21029,8 @@ static int v4_serve_one(ColiV4Engine *engine, ColiV4Session *session,
             .on_echo = request->logprobs > 0 ? v4_serve_echo : NULL,
             .on_scores = request->logprobs > 0 ? v4_serve_scores : NULL,
             .scores_user_data = &stream,
+            .temperature = request->temperature,
+            .top_p = request->top_p,
         },
         v4_serve_token, &stream, &stats, error, sizeof(error));
     if (stream.fatal) return -1;
@@ -21073,6 +21201,8 @@ static void v4_mux_start(ColiV4Engine *engine, V4MuxRequest *r) {
             .on_scores = r->request.logprobs > 0 ? v4_serve_scores : NULL,
             .scores_user_data = &r->stream,
             .prefill_only = 1,
+            .temperature = r->request.temperature,
+            .top_p = r->request.top_p,
         },
         v4_serve_token, &r->stream, &stats, error, sizeof(error));
     if (result) {
@@ -21250,6 +21380,8 @@ static int v4_serve_main(void) {
     const char *prewarm = getenv("COLI_V4_PREWARM");
     if (!prewarm || atoi(prewarm) != 0)
         coli_v4_expert_store_prewarm(engine->experts);
+    const char *seed_env = getenv("SEED");
+    srand(seed_env ? (unsigned)strtoul(seed_env, NULL, 10) : (unsigned)time(NULL));
     coli_serve_stdio_init();
     coli_serve_write_ready(stdout, v4_serve_rss_gb());
     v4_hwinfo_emit();

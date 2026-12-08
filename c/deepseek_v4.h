@@ -157,6 +157,10 @@ typedef struct {
     /* Return after the prompt and its first token, the decoding's state kept in the
      * session for coli_v4_sessions_step (a multiplexed serve, KV_SLOTS): no draft. */
     int prefill_only;
+    /* Sampling parameters. temperature <= 0 selects greedy argmax (the default).
+     * top_p in (0, 1) applies nucleus truncation when temperature > 0. */
+    float temperature;
+    float top_p;
 } ColiV4SessionGenerateOptions;
 
 typedef struct {
