@@ -64,6 +64,9 @@
 #include "pin_pool.h"
 #include "tok.h"
 #include "serve_codec.h"
+#ifdef COLI_CUDA
+#include "backend_cuda.h"   /* the dense matrices on the card (COLI_CUDA=1, dense_to_cuda) */
+#endif
 #include "serve_poll.h"
 #include "stop_ids.h"
 #include "route_trace.h"   /* the routing history (.coli_usage) */
@@ -245,10 +248,14 @@ static void load_cfg(Cfg *c, const char *dir) {
 enum { DW_F32 = 0, DW_BF16 = 1, DW_I8 = 3, DW_GQ = 4 };
 typedef struct {
     int fmt, O, I, gqt;   /* gqt: a GGUF's ggml type (DW_GQ), its blocks as the file has them */
-    void *w;     /* f32 / bf16 / int8 */
+    void *w;     /* f32 / bf16 / int8; NULL once the card holds the only copy (dense_to_cuda) */
     float *s;    /* I8: [O] */
+    void *cu;    /* its copy on the CUDA card (a ColiCudaTensor), NULL on the CPU */
 } DW;
 static int g_dense_bits = 8;
+#ifdef COLI_CUDA
+static int g_cu_dev = -1;   /* the card the dense matrices are on (COLI_CUDA=1), -1 for none */
+#endif
 
 static void matmul_bf16(float *y, const float *x, const uint16_t *W, int S, int I, int O) {
     #pragma omp parallel for schedule(static)
@@ -269,7 +276,30 @@ static void matmul_bf16(float *y, const float *x, const uint16_t *W, int S, int 
     }
 }
 
+#ifdef COLI_CUDA
+/* the backend's format of a dense matrix: int8 rows with a scale each (1), bf16 (9), f32 (0), a
+ * GGUF's blocks (100 + its type) where the card has their kernels; -1 for none */
+static int dw_cu_fmt(const DW *d) {
+    switch (d->fmt) {
+    case DW_I8: return 1;
+    case DW_BF16: return 9;
+    case DW_F32: return 0;
+    case DW_GQ: return coli_cuda_block_elems(100 + d->gqt) > 0 && d->I % 32 == 0 ? 100 + d->gqt : -1;
+    }
+    return -1;
+}
+#endif
 static void dw_matmul(float *y, const float *x, int S, const DW *d) {
+#ifdef COLI_CUDA
+    if (d->cu) {
+        ColiCudaTensor *t = (ColiCudaTensor *)d->cu;
+        if (coli_cuda_matmul(&t, y, x, d->w, d->s, dw_cu_fmt(d), S, d->I, d->O, g_cu_dev, 0)) return;
+        if (!d->w) {   /* the card held the only copy */
+            fprintf(stderr, "[ergo] CUDA: a dense matmul failed on the card and its host copy was dropped -- stopping\n");
+            exit(1);
+        }
+    }
+#endif
     switch (d->fmt) {
     case DW_F32:  matmul(y, x, (const float *)d->w, S, d->I, d->O); break;
     case DW_BF16: matmul_bf16(y, x, (const uint16_t *)d->w, S, d->I, d->O); break;
@@ -661,6 +691,59 @@ static void residual_gate(shards *S, const char *name, int H, int folded, float 
     free(w);
 }
 
+/* COLI_CUDA=1: the dense matrices on the card (COLI_GPUS picks it), each layer's attention and
+ * shared expert first, then the dense layer's MLP and the head, while the card keeps
+ * ERGO_CUDA_RESERVE_MB (1024) free for the calls' scratch; their host copies are dropped
+ * (ERGO_CUDA_HOST=1 keeps them), so the RAM they held goes to the experts' cache. Ergo's dense
+ * part is about 18 GB at int8: the CPU read it from RAM at every token. The routed experts, the
+ * router and the attention's softmax stay on the CPU. */
+static void dense_to_cuda(Model *m) {
+#ifdef COLI_CUDA
+    const char *e = getenv("COLI_CUDA");
+    if (!e || atoi(e) == 0) return;
+    int dev = 0;
+    const char *g = getenv("COLI_GPUS");
+    if (g && *g) dev = atoi(g);
+    if (!coli_cuda_init(&dev, 1)) { fprintf(stderr, "[ergo] COLI_CUDA=1 but CUDA did not start: the CPU runs everything\n"); return; }
+    g_cu_dev = coli_cuda_device_at(0);
+    Cfg *c = &m->c;
+    DW *list[ERGO_MAX_LAYERS * 6 + 1]; int n = 0;
+    for (int li = 0; li < c->n_layers; li++) {
+        Layer *l = &m->L[li];
+        list[n++] = &l->qkv; list[n++] = &l->o;
+        if (c->moe[li]) { list[n++] = &l->sup; list[n++] = &l->sdown; }
+    }
+    for (int li = 0; li < c->n_layers; li++) if (!c->moe[li]) { list[n++] = &m->L[li].up; list[n++] = &m->L[li].down; }
+    list[n++] = &m->head;
+    const size_t reserve = (size_t)env_int("ERGO_CUDA_RESERVE_MB", 1024) << 20;
+    const int keep_host = env_int("ERGO_CUDA_HOST", 0);
+    size_t on = 0, all = 0, freed = 0; int placed = 0;
+    const double t0 = now_s();
+    for (int i = 0; i < n; i++) {
+        DW *d = list[i];
+        const int fmt = dw_cu_fmt(d);
+        const size_t bytes = d->fmt == DW_I8 ? (size_t)d->O * d->I + (size_t)d->O * sizeof(float)
+                           : d->fmt == DW_BF16 ? (size_t)d->O * d->I * 2
+                           : d->fmt == DW_F32 ? (size_t)d->O * d->I * 4 : (size_t)gq_row_bytes(d->gqt, d->I) * d->O;
+        all += bytes;
+        size_t fb = 0, tb = 0;
+        if (fmt < 0 || !d->w || !coli_cuda_mem_info(g_cu_dev, &fb, &tb) || fb < reserve + bytes) continue;
+        ColiCudaTensor *t = NULL;
+        if (!coli_cuda_tensor_upload_g(&t, d->w, d->s, fmt, d->I, d->O, g_cu_dev, 0)) continue;
+        d->cu = t; placed++; on += bytes;
+        if (!keep_host) { free(d->w); d->w = NULL; free(d->s); d->s = NULL; freed += bytes; }
+    }
+    /* the scales stay where the card reads them: with the host copy dropped, the call passes none */
+    size_t fb = 0, tb = 0;
+    coli_cuda_mem_info(g_cu_dev, &fb, &tb);
+    fprintf(stderr, "[ergo] CUDA: %d of %d dense matrices on the card (%.2f of %.2f GB) in %.1f s, %.2f GB of RAM back "
+                    "(ERGO_CUDA_HOST=1 keeps it); %.2f GB free on the card\n",
+            placed, n, on / 1e9, all / 1e9, now_s() - t0, freed / 1e9, fb / 1e9);
+#else
+    (void)m;
+#endif
+}
+
 static void model_load(Model *m, const char *dir, int cap) {
     Cfg *c = &m->c;
     load_cfg(c, dir);
@@ -746,6 +829,7 @@ static void model_load(Model *m, const char *dir, int cap) {
         l->snorm = load_vec(&m->S, LNAME("feed_forward.shared_expert_output_norm.scale"), H);
 #undef LNAME
     }
+    dense_to_cuda(m);
     int any_moe = 0;
     for (int li = 0; li < c->n_layers; li++) any_moe |= c->moe[li];
     if (any_moe) { expert_table_init(m); cache_init(m, cap); experts_preload(m); }

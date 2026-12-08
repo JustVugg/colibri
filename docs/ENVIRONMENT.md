@@ -1009,6 +1009,8 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `ERGO_DIRECT` | 1 | Ergo: 0 reads the experts through the page cache instead of `O_DIRECT`. |
 | `ERGO_CHUNK` | 64 | Ergo: prompt tokens per prefill block. |
 | `ERGO_CTX` | `CTX`, else 8192 | Ergo: context the KV cache is sized for, capped by the checkpoint. |
+| `ERGO_CUDA_HOST` | 0 | Ergo with `COLI_CUDA=1`: 1 keeps the host copies of the dense matrices the card holds (by default they are dropped and their RAM goes to the experts' cache). |
+| `ERGO_CUDA_RESERVE_MB` | 1024 | Ergo with `COLI_CUDA=1`: card memory left free when the dense matrices go up (each layer's attention and shared expert first, then the dense MLP and the head). |
 | `ERGO_CAP` | 64 | Ergo: expert cache slots per layer when no argument gives one; never below one routing step. |
 | `ERGO_LAYERS` | unset | Ergo, checking: only the first N layers, then the final norm and the head (a truncated model compared with transformers on the real weights), never an answer. |
 | `ERGO_LOGITS` | unset | Ergo, oracle: dump every prompt position's logits (f32) to this file. |
