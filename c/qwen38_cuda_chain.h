@@ -4853,8 +4853,9 @@ static int q38cc_conv_get(Q38CChain *ch, Model *m, int slot, int evict) {
     return k;
 }
 /* KV_SLOTS > 1 with COLI_KV_PLAN: the places past the chain's own, their room kept out of the experts' budget when
- * the tier sets it (qt_reserve_fn, from the room the trunk leaves: half of it where experts share it, all but 1 GiB
- * without them), as qwen36's; past them a conversation waits for a place. g_q38cc_places: the planned count. */
+ * the tier sets it (qt_reserve_fn, from the room the trunk and every expert leave: all of it, or for a model with no
+ * experts all but 1 GiB), as qwen36's since #3283; past them a conversation waits for a place. g_q38cc_places: the
+ * planned count. */
 static Model *g_q38cc_plan_model;
 static size_t q38cc_place_bytes_est(Model *m) {   /* q38cc_conv_bytes before the chain exists: its element's guess */
     Cfg *c = &m->c;
@@ -4873,7 +4874,7 @@ static size_t q38cc_places_reserve(size_t room, int experts) {
     Model *m = g_q38cc_plan_model;
     if (!m || g_q38_mux_slots < 2 || !coli_kv_plan()) return 0;
     const size_t per = q38cc_place_bytes_est(m), margin = (size_t)512 << 20, gib = (size_t)1 << 30;
-    const size_t avail = experts ? room / 2 : (room > gib ? room - gib : 0);
+    const size_t avail = experts ? room : (room > gib ? room - gib : 0);
     /* COLI_KV_PLACES=N: N conversations' places whatever the experts leave, their room out of the experts' budget;
      * the experts the card then leaves go to the host pool (a GGUF's, an int4-g64 sidecar's), so the conversations
      * run together where the plan above would queue them (a model whose experts do not all fit, room 0) */

@@ -8992,6 +8992,30 @@ class EngineLoadFailTest(unittest.TestCase):
             self._engine(f"LOAD_FAIL kind=unsupported {detail}\n".encode(), returncode=1)
         self.assertEqual((caught.exception.kind, caught.exception.detail), ("unsupported", detail))
 
+    def test_a_windows_policy_block_says_what_to_do(self):
+        """#3331: Smart App Control refused an unsigned engine, and the user saw
+        `OSError: [WinError 4551]` and a traceback. The gateway says what blocked it and
+        where to change that; any other start error stays the error it was."""
+        class Refused(OSError):
+            def __init__(self, code):
+                super().__init__(code, "An Application Control policy has blocked this file")
+                self.winerror = code
+        for code in (4551, 1260):
+            with self.subTest(code=code):
+                with patch("openai_server.ARCH", "inkling"), \
+                     patch("openai_server.subprocess.Popen", side_effect=Refused(code)):
+                    with self.assertRaises(openai_server.EngineLoadError) as caught:
+                        Engine("inkling", "model")
+                self.assertEqual(caught.exception.kind, "blocked")
+                self.assertIn(f"WinError {code}", caught.exception.detail)
+                self.assertIn("Smart App Control", caught.exception.detail)
+                self.assertIn("not code-signed", caught.exception.detail)
+        with patch("openai_server.ARCH", "inkling"), \
+             patch("openai_server.subprocess.Popen", side_effect=FileNotFoundError(2, "No such file")):
+            with self.assertRaises(FileNotFoundError):
+                Engine("inkling", "model")
+        self.assertIsNone(openai_server.windows_policy_block(OSError(13, "denied")))
+
     def test_exit_statuses_in_words(self):
         status = openai_server.engine_exit_status
         self.assertIn("illegal instruction", status(0xC000001D))

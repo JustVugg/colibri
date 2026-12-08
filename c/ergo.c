@@ -638,19 +638,42 @@ static void cache_init(Model *m, int cap) {
     Cfg *c = &m->c;
     if (cap < c->topk) cap = c->topk;
     if (cap > c->n_experts) cap = c->n_experts;
+#if defined(COLI_CUDA) || defined(COLI_VULKAN)
+    /* with the card: every slot in one allocation, page-locked once (CUDA: ERGO_CUDA_PIN) or imported once
+     * a layer at a time (Vulkan's staged uploads: coli_vk_host_keep), so the card copies a streamed expert at
+     * the bus's rate with no registration or import in the middle of a token */
+    int arena = 0;
 #ifdef COLI_CUDA
-    /* with the card: every slot in one allocation, page-locked once (ERGO_CUDA_PIN), so the card copies
-     * a streamed expert at the bus's full rate with no registration in the middle of a token */
-    if (g_gpu == 1 && env_int("ERGO_CUDA_PIN", 1)) {
+    arena |= g_gpu == 1 && env_int("ERGO_CUDA_PIN", 1);
+#endif
+#ifdef COLI_VULKAN
+    arena |= g_gpu == 2 && env_int("ERGO_GPU_EXPERTS", 1) != 0 && coli_vk_staged();
+#endif
+    if (arena) {
         m->arena_slot = ergo_slot_bytes(m);
         int nmoe = 0;
         for (int li = 0; li < c->n_layers; li++) m->moe_rank[li] = c->moe[li] ? nmoe++ : -1;
         const size_t bytes = (size_t)nmoe * (size_t)cap * m->arena_slot;
         const double t0 = now_s();
         if (posix_memalign((void **)&m->arena, 4096, bytes) == 0) {
-            m->arena_pinned = coli_cuda_host_register(m->arena, bytes) ? 1 : -1;
+#ifdef COLI_CUDA
+            if (g_gpu == 1) m->arena_pinned = coli_cuda_host_register(m->arena, bytes) ? 1 : -1;
+#endif
+#ifdef COLI_VULKAN
+            int kept = 0;
+            if (g_gpu == 2) {   /* as many layers as the driver takes (NVIDIA's stops short of 54 GB on 62 GB of RAM) */
+                const size_t block = (size_t)cap * m->arena_slot;
+                for (int r = 0; r < nmoe; r++) kept += coli_vk_host_keep(m->arena + (size_t)r * block, block);
+                m->arena_pinned = kept == nmoe ? 1 : -1;
+                if (kept && kept < nmoe)
+                    fprintf(stderr, "[ergo] the experts' RAM slots: %d of %d layers' imported by the device once, the others "
+                                    "imported at each copy\n", kept, nmoe);
+            }
+#endif
             fprintf(stderr, "[ergo] the experts' RAM slots: %.1f GB in one allocation, %s in %.1f s\n", bytes / 1e9,
-                    m->arena_pinned > 0 ? "page-locked for the card" : "not page-locked (the card copies them slower)", now_s() - t0);
+                    m->arena_pinned > 0 ? (g_gpu == 1 ? "page-locked for the card" : "imported by the device once")
+                                        : g_gpu == 1 ? "not page-locked (the card copies them slower)"
+                                                     : "not all imported by the device", now_s() - t0);
         } else m->arena = NULL;
     }
 #endif
@@ -857,6 +880,11 @@ static int g_pf_k = -1;
 static const float *g_pf_h;   /* the residual of the layer being computed (layers_cpu) */
 static const float *g_pf_lg;  /* or the next MoE layer's router logits over it, the CUDA chain's (ergo_cuchain.h) */
 static int expert_on_card(int li, int e, int E);
+#ifdef COLI_VULKAN
+static int vt_has(int li, int e, int E);   /* ergo_vktier.h */
+static void vt_init(Model *m);
+static void vt_report(void);
+#endif
 static void rmsnorm(float *out, const float *x, const float *w, int n, float eps);
 static void prefetch_next(Model *m, int li, const float *h, const float *lg, int n) {
     Cfg *c = &m->c;
@@ -1139,14 +1167,19 @@ static void gt_init(Model *m) {
 
 static int expert_on_card(int li, int e, int E) {
 #ifdef COLI_CUDA
-    return g_gt.n && g_gt.map[li * E + e] >= 0;
-#else
-    (void)li; (void)e; (void)E; return 0;
+    if (g_gt.n) return g_gt.map[li * E + e] >= 0;
 #endif
+#ifdef COLI_VULKAN
+    if (vt_has(li, e, E)) return 1;
+#endif
+    (void)li; (void)e; (void)E; return 0;
 }
 
 #ifdef COLI_CUDA
 static int ecc_init(Model *m);   /* ergo_cuchain.h */
+#endif
+#ifdef COLI_VULKAN
+static int evc_init(Model *m);   /* ergo_vkchain.h */
 #endif
 static void model_load(Model *m, const char *dir, int cap) {
     Cfg *c = &m->c;
@@ -1237,6 +1270,9 @@ static void model_load(Model *m, const char *dir, int cap) {
 #ifdef COLI_CUDA
     ecc_init(m);   /* the CUDA chain's buffers before the expert tier takes what the card has free */
 #endif
+#ifdef COLI_VULKAN
+    evc_init(m);   /* the Vulkan chain's, likewise */
+#endif
     int any_moe = 0;
     for (int li = 0; li < c->n_layers; li++) any_moe |= c->moe[li];
     /* coli --ctx arrives as CTX; ERGO_CTX wins over it */
@@ -1263,6 +1299,9 @@ static void model_load(Model *m, const char *dir, int cap) {
         cache_init(m, cap); experts_preload(m);
 #ifdef COLI_CUDA
         gt_init(m);
+#endif
+#ifdef COLI_VULKAN
+        vt_init(m);
 #endif
     }
     kv_alloc(m, ctx);
@@ -1634,6 +1673,8 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
 }
 #endif
 
+#include "ergo_vktier.h"   /* the routed experts on a Vulkan device */
+
 /* The CPU's routed experts: every (row, choice) pair of sel runs its expert, up,
  * relu^2, down, then the expert's own RMSNorm; pair i's output lands in y at row i.
  * Each group of resident experts runs in two parallel passes (up of every expert,
@@ -1652,19 +1693,16 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
     float *xg = xmalloc((size_t)n * K * H * sizeof(float), "expert inputs");
     float *u = xmalloc((size_t)n * K * MI * sizeof(float), "expert up");
     float *d = xmalloc((size_t)n * K * H * sizeof(float), "expert down");
-    /* the card's residents (the CUDA expert tier) come out of the union: no RAM, no disk */
+    /* the card's residents (the CUDA or Vulkan expert tier) come out of the union: no RAM, no disk */
     int nres = 0;
     int *res = xmalloc((size_t)E * sizeof(int), "experts on the card");
-#ifdef COLI_CUDA
-    if (g_gt.n) {
+    {
         int k = 0;
         for (int j = 0; j < nu; j++) {
-            const int key = li * E + uni[j];
-            if (g_gt.map[key] >= 0) res[nres++] = uni[j]; else uni[k++] = uni[j];
+            if (expert_on_card(li, uni[j], E)) res[nres++] = uni[j]; else uni[k++] = uni[j];
         }
         nu = k;
     }
-#endif
     int *first = xmalloc((size_t)(cap + nres + 1) * sizeof(int), "expert pair offsets");
     Slot *slots[4096 + 256];
     for (int b = 0; b < nu || (b == 0 && nres); b += cap) {
@@ -1688,13 +1726,17 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
         first[nr + nb] = total;
         for (int i = 0; i < total; i++)
             memcpy(xg + (size_t)i * H, xn + (size_t)(pair[i] / K) * H, (size_t)H * sizeof(float));
+#if defined(COLI_CUDA) || defined(COLI_VULKAN)
+        int ids[4096 + 256];
+        for (int j = 0; j < nr + nb; j++) ids[j] = j < nr ? res[j] : uni[b + j - nr];
+#endif
 #ifdef COLI_CUDA
-        if (g_gt.n) {
-            const int *grp = nr ? res : NULL;
-            int ids[4096 + 256];
-            for (int j = 0; j < nr + nb; j++) ids[j] = j < nr ? grp[j] : uni[b + j - nr];
-            gt_split(m, li, ids, slots, nr, nb, n, first, xg, u, d);
-        } else
+        if (g_gt.n) gt_split(m, li, ids, slots, nr, nb, n, first, xg, u, d);
+        else
+#endif
+#ifdef COLI_VULKAN
+        if (g_vt.n) vt_split(m, li, ids, slots, nr, nb, n, first, xg, u, d);
+        else
 #endif
         cpu_experts(m, li, slots, NULL, nb, first, xg, u, d, 0);
         /* each pair's output through its expert's RMSNorm, into its (row, choice) place */
@@ -1847,6 +1889,9 @@ static void layers_cpu(Model *m, float *h, int n, int p0, int l0, float *xn, flo
 #ifdef COLI_CUDA
 #include "ergo_cuchain.h"
 #endif
+#ifdef COLI_VULKAN
+#include "ergo_vkchain.h"
+#endif
 
 /* One block of n tokens at m->pos. logits: NULL, or [n, V] when all_rows, else [V] for
  * the last row. */
@@ -1857,15 +1902,20 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
     if (g_prof < 0) g_prof = env_int("ERGO_PROF", 0);
     g_prof_on = g_prof > 0 && n == 1;
     const double tfw = g_prof_on ? now_s() : 0;
+    int chained = 0;
 #ifdef COLI_CUDA
-    if (ecc_forward(m, ids, n, logits, all_rows)) {
+    chained = ecc_forward(m, ids, n, logits, all_rows);
+#endif
+#ifdef COLI_VULKAN
+    if (!chained) chained = evc_forward(m, ids, n, logits, all_rows);
+#endif
+    if (chained) {
         if (g_prof_on) { g_pt_fw += now_s() - tfw; g_pc_fw++; }
         kv_prefix_record(&m->kvp, ids, m->pos, n);
         m->pos += n;
         m->forwards++;
         return;
     }
-#endif
     float *h = xmalloc((size_t)n * H * sizeof(float), "residual");
     float *xn = xmalloc((size_t)n * H * sizeof(float), "normed");
     float *tmp = xmalloc((size_t)n * H * sizeof(float), "block out");
@@ -2795,6 +2845,9 @@ int main(int argc, char **argv) {
                 g_gt.n, (unsigned long long)g_gt.res_hits, (unsigned long long)g_gt.streamed, g_gt.stream_bytes / 1e9,
                 (unsigned long long)g_gt.fails, g_gt.gpu_ms / 1e3, g_gt.cpu_ms / 1e3, g_gt.wait_ms / 1e3,
                 g_gt.share[0], g_gt.share[1]);
+#endif
+#ifdef COLI_VULKAN
+    vt_report();
 #endif
     return 0;
 }

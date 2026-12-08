@@ -3545,11 +3545,24 @@ static void host_init(long long all) {
                         "of the model: the %lld its memory leaves and a copy of its own, from which the routed ones move up, up "
                         "to %d a forward; COLI_VK_TIER_PROMOTE sets it, COLI_VK_TIER_HOST=0 off%s)\n",
                 T.engine, held, human((double)lim, hb, sizeof hb), left, T.promote_rate, hl);
-    else
+    else {
+        /* Short of the experts the device leaves, the others come from the engine's RAM cache or the disk at every
+         * prompt chunk: on a 64 GB laptop a freshly imported Qwen4 GGUF read prompts at 72 tok/s with 8,019 of the
+         * 8,563 experts its card left in the pool, at 169 once the pool held them all (#3325). The room that takes,
+         * where RAM is what it lacks (not the driver's heap): COLI_VK_TIER_HOST_GB, or that much more free RAM. */
+        char hm[160] = "";
+        if (!hh[0] && fit < left) {
+            const double need = (double)left * (double)T.exp_bytes + (double)blk, have = (double)lim;
+            char x[32], y[32];
+            if (need > have) snprintf(hm, sizeof hm, "; the others from the RAM cache or the disk: a pool of %s holds them "
+                                                     "too (COLI_VK_TIER_HOST_GB, or %s more free RAM at the start)",
+                                      human(need, x, sizeof x), human(need - have, y, sizeof y));
+        }
         fprintf(stderr, VKT_TAG " tier %s: host pool on, %d experts in %s of system RAM the device reads over PCIe "
-                        "(the %lld its memory leaves%s%s%s%s; COLI_VK_TIER_HOST=0 off, COLI_VK_TIER_HOST_GB sets it)\n",
+                        "(the %lld its memory leaves%s%s%s%s%s; COLI_VK_TIER_HOST=0 off, COLI_VK_TIER_HOST_GB sets it)\n",
                 T.engine, T.dmax[2], human((double)lim, hb, sizeof hb), left, fit < left ? ", not all of them" : "",
-                hh[0] ? ": the driver's heap for it leaves " : "", hh, hl);
+                hh[0] ? ": the driver's heap for it leaves " : "", hh, hl, hm);
+    }
     if (T.ppart)
         fprintf(stderr, VKT_TAG " tier %s: promotions from the host pool, up to %d a forward, each device resident they "
                         "displace copied down into the place the newcomer left (COLI_VK_TIER_PROMOTE_PARTIAL)\n", T.engine, T.promote_rate);

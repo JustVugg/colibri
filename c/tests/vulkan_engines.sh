@@ -1336,13 +1336,20 @@ family_hy4() {
     $PY tests/hy4_flash_oracle_harness.py --binary ./hy4_flash --fixture ./hy4_tiny
 }
 
-# Amazon Ergo: the dense matrices on the device (the routed experts stay the CPU's on Vulkan), the
-# tiny model's tokens against transformers' own (ref.json), as on the CPU
+# Amazon Ergo: the tiny model's tokens against transformers' own (ref.json), as on the CPU, with the
+# chain and the expert tier on the device (the release's MXFP4 experts, relu^2 with no gate), the tier
+# streaming through two slots beside eight residents, the tier with no chain, and the dense matrices alone
 family_ergo() {
   make ergo VK=1
   $PY tools/make_ergo_tiny.py --output ./ergo_tiny --force
   $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
-  COLI_VULKAN=1 USAGE_SAVE=0 ERGO_EXPECT_LOG="[ergo] Vulkan: 17 of 17 dense matrices on the card" \
+  COLI_VULKAN=1 USAGE_SAVE=0 ERGO_EXPECT_LOG="[ergo] Vulkan chain: steps" \
+    $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
+  COLI_VULKAN=1 USAGE_SAVE=0 ERGO_GPU_EXPERT_GB=0.0005 ERGO_VK_STREAM_SLOTS=2 ERGO_EXPECT_LOG="[ergo] Vulkan expert tier:" \
+    $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
+  COLI_VULKAN=1 USAGE_SAVE=0 ERGO_VK_CHAIN=0 ERGO_EXPECT_LOG="[ergo] Vulkan expert tier:" \
+    $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
+  COLI_VULKAN=1 USAGE_SAVE=0 ERGO_VK_CHAIN=0 ERGO_GPU_EXPERTS=0 ERGO_EXPECT_LOG="[ergo] Vulkan: 17 of 17 dense matrices on the card" \
     $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
 }
 

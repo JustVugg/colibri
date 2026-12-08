@@ -4685,6 +4685,12 @@ def main():
             sys.exit(handler(a) or 0)
         except (FamilyConfigError,UnknownFamilyError) as error:
             sys.exit(f"{C.yel}unsupported model:{C.r} {error}")
+        except OSError as error:
+            # an engine Windows refused under an application control policy (#3331): what to do, not a traceback
+            from openai_server import windows_policy_block
+            blocked=windows_policy_block(error, getattr(error,"filename",None))
+            if blocked: sys.exit(f"{C.yel}engine blocked:{C.r} {blocked}")
+            raise
     banner(); print(__doc__)
 
 if __name__=="__main__":
