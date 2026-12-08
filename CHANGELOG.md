@@ -21,6 +21,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   - the next layer's likely experts read during this one's (about 70% of them routed);
   - a decode token a layer at a time on the card's chain (`ergo_cuchain.h`), the residual stream staying
     there, the shared expert beside the host's routed experts: the dense work 97 -> 52 ms a token;
+  - the same on any Vulkan device: the expert tier (`ergo_vktier.h`, the backend's expert batch with an
+    expert that has no gate, `COLI_VK_ACT_RELU2`) and the chain (`ergo_vkchain.h`, `VKC_EW_RELU2`); the
+    same card through Vulkan 1.37 -> 1.57 tok/s and its prompt 38.1 -> 25.0 s. With staged uploads the
+    RAM slots are imported by the device once (`coli_vk_host_keep`), a batch's streamed experts going up
+    in one submission (`coli_vk_tensor_overwrite_n`);
   - drafts from the context (`ERGO_SPEC`): a run of tokens seen before is verified in one forward, each
     draft token taken while the model would have produced it, how many chosen from the measured cost of a
     row and the share taken. A reply that copies its context 1.28 -> 1.47 tok/s, the same text; prose

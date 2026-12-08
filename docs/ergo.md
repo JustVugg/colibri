@@ -150,6 +150,21 @@ With `COLI_CUDA=1`:
   the card beside them. The per-matrix path made five host round trips a layer; a prompt block
   stays on it, its GEMMs sharing each weight load across the rows.
 
+With `COLI_VULKAN=1` (any Vulkan device: AMD, Intel, NVIDIA without CUDA) the same three pieces:
+
+- **The dense part and the routers on the device**, int8 rows.
+- **The Vulkan expert tier** (`ergo_vktier.h`, `ERGO_GPU_EXPERTS`): whole experts in the device
+  memory the dense part leaves, as the GGUF's blocks or the release's MXFP4, computed by the
+  backend's expert batch with Ergo's activation (`COLI_VK_ACT_RELU2`: relu(up)^2, an expert with
+  no gate, whose up tensor stands in the gate's place and is read once); the residents first, a
+  ring of `ERGO_VK_STREAM_SLOTS` the others stream through, a share of each step beside the CPU's.
+  With staged uploads (a card without Resizable BAR) the RAM slots are one allocation the device
+  imports a layer at a time once (`coli_vk_host_keep`), as many layers as the driver takes, and a
+  batch's streamed experts go up in one submission from those pages.
+- **The Vulkan chain** (`ergo_vkchain.h`, `ERGO_VK_CHAIN`): ergo_cuchain.h's frames on vk_chain.h
+  (`VKC_EW_RELU2` beside the residual gate), its matrices on the per-row GEMV at every row count so
+  a verify's rows get a decode step's bits.
+
 ## Drafts from the context
 
 `ERGO_SPEC` (on by default): when the tokens just read end in a run of three or more that occurred
@@ -181,6 +196,16 @@ The first four rows are 160 tokens, the last 64 (1.63 tok/s at 64 tokens before 
 With `ERGO_PROF=1` a chain token takes 587 ms, 535 of them the routed experts (about 9.9 GB of
 them a token, through RAM slots that hold 17% of them, a 20 GB/s disk and an x8 bus); the
 per-matrix path's dense work took 97 ms a token, the chain's takes about 52.
+
+The same story through Vulkan on the same card (64 tokens, 6 threads; staged uploads, the driver
+importing part of the 54.6 GB of RAM slots):
+
+| configuration | prompt | decode |
+|---|---|---|
+| dense part on the device, the per-matrix path | 38.1 s | 1.37 tok/s |
+| + the Vulkan chain | 38.4 s | 1.41 tok/s |
+| + the Vulkan expert tier, no chain | 25.1 s | 1.50 tok/s |
+| the chain and the tier | 25.0 s | 1.57 tok/s |
 
 A prompt of 801 tokens is read in 72.7 s. A reply that copies a 29-line Python function with one
 name changed (a 655-token prompt, 160 tokens): 1.28 tok/s without drafts, 1.47 with them (+15%),
