@@ -4835,11 +4835,25 @@ def expand_glm53_images(messages, model_dir):
 DSV41_IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
 
 
+def _dsv41_no_placeholder(text, param):
+    """encoding.py _validate_no_image_sp_tokens: the placeholder only ever comes from an image
+    part, so text carrying it would put an image token past the image checks and counts.
+    It runs in expand_dsv41_images, i.e. on the chat endpoints (the vendor's encode_messages
+    path); /v1/systemone text, an endpoint the vendor does not have, renders without it."""
+    if isinstance(text, str) and DSV41_IMAGE_PLACEHOLDER in text:
+        raise APIError(400, f"text must not contain the image placeholder "
+                            f"{DSV41_IMAGE_PLACEHOLDER}; send images as image content parts.",
+                       param)
+
+
 def expand_dsv41_images(messages, model_dir, max_tokens=None):
     """Replace image parts with their placeholder span and pull out the patches."""
     images, rewritten = [], []
     for index, message in enumerate(messages):
         content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(message, dict):
+            for field in ("content", "reasoning_content"):
+                _dsv41_no_placeholder(message.get(field), f"messages.{index}.{field}")
         if not isinstance(content, list):
             rewritten.append(message)
             continue
@@ -4850,6 +4864,7 @@ def expand_dsv41_images(messages, model_dir, max_tokens=None):
             kind = part.get("type")
             if kind == "text":
                 pieces.append(_text_part(part, index, position))
+                _dsv41_no_placeholder(pieces[-1], f"messages.{index}.content.{position}.text")
             elif kind in ("image_url", "input_image"):
                 url = _image_part_url(part, kind)
                 data = _image_bytes_from_url(url)
@@ -5140,25 +5155,45 @@ def render_chat_glm53(messages, enable_thinking=False, reasoning_effort=None, to
 #   <｜System｜>             leads the conversation when there is a system message or a
 #                           reasoning-effort line; also precedes a mid-conversation one
 #   Reasoning Effort: N     index 0 only, thinking mode only, N in 1..100
-#   <｜User｜> / <｜Assistant｜>
+#   <｜User｜> / <｜Assistant｜> / <｜latest_reminder｜>
 #   <think> or </think>     the generation cue: open in thinking mode, closed otherwise
+#   <｜action｜> etc.        a user turn's `task` token (encoding.py DS_TASK_SP_TOKENS)
 #   assistant turns end with <｜end▁of▁sentence｜>
 #
 # Two details the reference hides in its control flow, both reproduced below. First,
-# <think> and </think> straddle a turn boundary: the OPENING token is the transition the
-# reference appends after a user turn, the CLOSING one belongs to the assistant turn that
-# follows, so an assistant turn always starts with one or the other and there is no such
-# thing as a past assistant turn without a </think>. Second, the reference drops the
-# reasoning of turns before the last user message -- except when the conversation declares
-# tools, where it keeps every one of them (`if any(m.get("tools") ...)`), because a tool
-# call is only interpretable next to the reasoning that produced it.
+# <｜Assistant｜> and the <think>/</think> after it are the TRANSITION the reference appends
+# after a user (or mid-conversation system) turn, not part of the assistant turn; the
+# assistant turn itself carries only `reasoning</think>` when its reasoning is kept and
+# nothing at all when it is dropped. Second, the reference drops the reasoning of turns
+# before the last user message -- except when the conversation declares tools, where it
+# keeps every one of them (`if any(m.get("tools") ...)`), because a tool call is only
+# interpretable next to the reasoning that produced it.
 DSV41_BOS = "<｜begin▁of▁sentence｜>"
 DSV41_EOS = "<｜end▁of▁sentence｜>"
 DSV41_SYSTEM = "<｜System｜>"
 DSV41_USER = "<｜User｜>"
 DSV41_ASSISTANT = "<｜Assistant｜>"
-# encoding.py REASONING_EFFORT_MAPPINGS; the default there is "high"
-DSV41_EFFORT = {"minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 100}
+DSV41_REMINDER = "<｜latest_reminder｜>"
+# encoding.py REASONING_EFFORT_MAPPINGS (default "high"), plus the gateway's generic level
+# names: xhigh = max, minimal = low, medium = high
+DSV41_EFFORT = {"minimal": 50, "low": 50, "medium": 75, "high": 75, "max": 100, "xhigh": 100}
+# encoding.py DS_TASK_SP_TOKENS: internal classification tasks a user turn can end on
+DSV41_TASKS = {"action": "<｜action｜>", "query": "<｜query｜>",
+               "authority": "<｜authority｜>", "domain": "<｜domain｜>",
+               "title": "<｜title｜>", "read_url": "<｜read_url｜>"}
+
+
+def dsv41_effort_budget(effort):
+    """encoding.py render_reasoning_effort: an int in [1, 100] or a named level; a level it
+    does not know is a 400, not a silent fallback."""
+    if effort in (None, "none"):
+        return DSV41_EFFORT["high"]
+    if type(effort) is int and 1 <= effort <= 100:      # not bool, as in the reference
+        return effort
+    if isinstance(effort, str) and effort in DSV41_EFFORT:
+        return DSV41_EFFORT[effort]
+    raise APIError(400, "DeepSeek V4.1 `reasoning_effort` must be an integer in [1, 100] or "
+                        "one of minimal, low, medium, high, max, xhigh.", "reasoning_effort")
 
 
 def _dsv41_tools_block(tools):
@@ -5190,10 +5225,13 @@ def _dsv41_merge_turns(messages):
         role = message.get("role")
         if role == "developer":
             role = "system"
-        if role not in ("system", "user", "assistant", "tool"):
+        if role not in ("system", "user", "assistant", "tool", "latest_reminder"):
             raise APIError(400, f"Unsupported role {role!r}.", f"messages.{index}.role")
         raw = message.get("content")
         text = content_text(raw, f"messages.{index}.content") if raw is not None else ""
+        if isinstance(raw, list):
+            # encoding.py joins a message's content blocks with a blank line
+            text = "\n\n".join(part["text"] for part in raw)
         if role == "assistant":
             reasoning = message.get("reasoning_content")
             if reasoning is not None and not isinstance(reasoning, str):
@@ -5207,12 +5245,25 @@ def _dsv41_merge_turns(messages):
             block = ({"kind": "tool_result", "id": result_id if isinstance(result_id, str) else "",
                       "text": v41_dsml.render_tool_result(text)} if role == "tool"
                      else {"kind": "text", "id": "", "text": text})
-            if turns and turns[-1]["role"] == "user":
+            task = message.get("task") if role == "user" else None
+            if task is not None and (not isinstance(task, str) or task not in DSV41_TASKS):
+                raise APIError(400, f"Unsupported task {task!r}.", f"messages.{index}.task")
+            # merge_tool_messages: a user message never joins a turn that ends on a task
+            if turns and turns[-1]["role"] == "user" and (role == "tool"
+                                                         or turns[-1]["task"] is None):
                 turns[-1]["parts"].append(block)
             else:
-                turns.append({"role": "user", "parts": [block]})
+                turns.append({"role": "user", "parts": [block], "task": task})
+        elif role == "latest_reminder":
+            turns.append({"role": role, "content": text})
         else:
-            turns.append({"role": "system", "content": text})
+            # a system message may declare its own tools, rendered after its content
+            tools = message.get("tools")
+            if tools is not None and not isinstance(tools, list):
+                raise APIError(400, "`tools` must be an array.", f"messages.{index}.tools")
+            if tools:
+                text += "\n\n" + _dsv41_tools_block(tools)
+            turns.append({"role": "system", "content": text, "tools": bool(tools)})
     # A parallel-call round trip arrives in whatever order the client's tools finished;
     # the model reads them positionally, so restore the order it called them in.
     order = {}
@@ -5483,9 +5534,11 @@ def render_chat_dsv41(messages, enable_thinking=False, reasoning_effort=None, to
     into the following user turn.
 
     add_generation_prompt=False continues a trailing assistant turn: the last turn is rendered
-    open -- its <think></think> block and content as a PAST turn, but without the closing
-    <｜end▁of▁sentence｜> and with no cue appended. That is the same drop-the-terminator move as
-    deepseek_v4, whose EOS this shares; the model resumes from the content it was handed.
+    open -- as a PAST turn after the transition the turn before it appends (so in chat mode it
+    carries no </think> of its own, in thinking mode its reasoning and </think>), but without
+    the closing <｜end▁of▁sentence｜> and with no cue appended. That is the same
+    drop-the-terminator move as deepseek_v4, whose EOS this shares; the model resumes from
+    the content it was handed.
     """
     if not isinstance(messages, list) or not messages:
         raise APIError(400, "`messages` must be a non-empty array.", "messages")
@@ -5512,49 +5565,73 @@ def render_chat_dsv41(messages, enable_thinking=False, reasoning_effort=None, to
             # No system message: the reference renders tools on an empty one, so the block
             # arrives as <｜System｜> + "\n\n" + tools. Keep that exact byte layout.
             turns.insert(0, {"role": "system", "content": "\n\n" + tools_text})
-    budget = DSV41_EFFORT.get(reasoning_effort or "high", 75)
+    # validated in both modes, as the reference does, though only thinking mode prints it
+    budget = dsv41_effort_budget(reasoning_effort)
     effort = (f"Reasoning Effort: {budget} (range 1-100, the higher the value, the more "
               f"thorough the reasoning)\n\n") if enable_thinking else ""
-    # find_last_user_index: a mid-conversation system message counts as a user turn,
-    # because it is one of the two things the reference puts an assistant header after.
+    # find_last_user_index: a mid-conversation system message counts as a user turn, a user
+    # turn made only of tool results does not (the current turn goes on across them).
     last_user = -1
     for index, turn in enumerate(turns):
-        if turn["role"] == "user" or (turn["role"] == "system" and index > 0):
+        if ((turn["role"] == "user" and any(p["kind"] == "text" for p in turn["parts"]))
+                or (turn["role"] == "system" and index > 0)):
             last_user = index
     # With tools on the table the reference keeps every turn's reasoning; without them it
     # drops the reasoning of everything before the last user message. A client that sends
     # the reasoning back gets the kept form too: the engine holds those turns as they were
     # generated, and with them stripped the next turn reads the whole conversation again
     # (resends_reasoning).
-    drop_thinking = not tools and not resends_reasoning(messages)
+    drop_thinking = (not tools and not any(turn.get("tools") for turn in turns)
+                     and not resends_reasoning(messages))
     prompt = [DSV41_BOS]
+    # a transition or task token with no assistant turn rendered after it yet: the prompt
+    # already ends inside an assistant slot (a trailing reminder sits in that slot too)
+    pending = False
     for index, turn in enumerate(turns):
         role = turn["role"]
+        last = index == len(turns) - 1
+        if index == 0 and (effort or role == "system"):
+            prompt.append(DSV41_SYSTEM + effort)
         if role == "system":
-            prompt.append(DSV41_SYSTEM)
-            if index == 0:
-                prompt.append(effort)
-            prompt.append(turn["content"])
+            prompt.append((DSV41_SYSTEM if index > 0 else "") + turn["content"])
+        elif role == "latest_reminder":
+            prompt.append(DSV41_REMINDER + turn["content"])
         elif role == "user":
-            if index == 0 and effort:
-                prompt.append(DSV41_SYSTEM + effort)
-            prompt.append(DSV41_USER)
-            prompt.append("\n\n".join(part["text"] for part in turn["parts"]))
+            prompt.append(DSV41_USER + "\n\n".join(part["text"] for part in turn["parts"]))
         else:
-            keep = enable_thinking and (not drop_thinking or index > last_user)
-            prompt.append(DSV41_ASSISTANT)
-            prompt.append(f"<think>{turn.get('reasoning_content') or ''}</think>"
-                          if keep else "</think>")
+            # a turn answering a task never carries reasoning (prev_has_task)
+            keep = (enable_thinking and not (index and turns[index - 1].get("task"))
+                    and (not drop_thinking or index > last_user))
+            if keep:
+                prompt.append((turn.get("reasoning_content") or "") + "</think>")
             prompt.append(turn["content"])
             if turn.get("tool_calls"):
                 prompt.append(v41_dsml.render_tool_calls(turn["tool_calls"]))
             # A continued turn is the last message rendered open: no EOS, no cue below.
-            if add_generation_prompt or index != len(turns) - 1:
+            if add_generation_prompt or not last:
                 prompt.append(DSV41_EOS)
-    # the generation cue, exactly as render_message appends it after a user turn
-    if add_generation_prompt:
-        prompt.append(DSV41_ASSISTANT)
-        prompt.append("<think>" if enable_thinking and len(turns) - 1 >= last_user else "</think>")
+            pending = False
+        # the reference's transition, appended only before an assistant turn (or a reminder)
+        # and at the end of the conversation
+        if last and not add_generation_prompt:
+            break
+        if not last and turns[index + 1]["role"] not in ("assistant", "latest_reminder"):
+            continue
+        task = turn.get("task")
+        if task == "action":
+            prompt.append(DSV41_ASSISTANT + ("<think>" if enable_thinking else "</think>"))
+        if task:
+            prompt.append(DSV41_TASKS[task])
+        elif role == "user" or (role == "system" and index > 0):
+            prompt.append(DSV41_ASSISTANT + ("<think>" if enable_thinking and (
+                not drop_thinking or index >= last_user) else "</think>"))
+        else:
+            continue
+        pending = True
+    # A generation prompt after a turn the reference appends no cue to (an assistant, the
+    # leading system message): the cue it would append after a user turn.
+    if add_generation_prompt and not pending:
+        prompt.append(DSV41_ASSISTANT + ("<think>" if enable_thinking else "</think>"))
     return "".join(prompt)
 
 
@@ -6586,7 +6663,12 @@ def _anthropic_block_text(blocks, param, images=None):
         if not isinstance(block.get("text"), str):
             raise APIError(400, "Text blocks require a string `text` field.", f"{where}.text")
         parts.append(block["text"])
-    return "".join(parts)
+    return _anthropic_join(parts)
+
+
+def _anthropic_join(texts):
+    # encoding.py joins a V4.1 message's content blocks (tool results too) on a blank line
+    return ("\n\n" if ARCH == "deepseek_v41" else "").join(texts)
 
 
 def anthropic_to_openai(body):
@@ -6686,7 +6768,7 @@ def anthropic_to_openai(body):
                                "unsupported_content_type")
         # tool results precede the user's own text: they answer the previous assistant turn
         messages.extend(results)
-        text = "".join(texts)
+        text = _anthropic_join(texts)
         if role == "assistant":
             if text or reasoning or calls:
                 entry = {"role": "assistant", "content": text or None}
@@ -6775,6 +6857,9 @@ DEFAULT_QWEN36_CHAT_STOP_SEQUENCES = ("<|im_end|>", "<|im_start|>")
 # atexit teardown writes HEAT_FILE). EOF is only observed between turns,
 # so an in-flight generation delays exit; override for impatient scripts.
 _ENGINE_DRAIN_S = float(os.environ.get("COLI_ENGINE_DRAIN_S", "30"))
+# How long abort_stalled waits per try for the engine's stdout to close once the
+# process is killed: the OMP re-exec holds it until the job is closed.
+_ENGINE_REAP_S = 5.0
 
 
 def parse_stop_sequences(body):
@@ -8079,8 +8164,17 @@ def _win_kill_on_close_job(pid):
         PROCESS_SET_QUOTA, PROCESS_TERMINATE = 0x0100, 0x0001
 
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # argtypes too: without them a 64-bit HANDLE argument is passed as a C int
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
         k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         k32.OpenProcess.restype = wintypes.HANDLE
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
         job = k32.CreateJobObjectW(None, None)
         if not job:
             return None
@@ -8102,7 +8196,8 @@ def _win_kill_on_close_job(pid):
 
 
 def _release_engine_job(engine):
-    """Close this engine's kill-on-close job handle once; every restart used to leak one."""
+    """Close this engine's Windows job handle once. Every engine start creates one, so a
+    handle left open leaked one per restart and kept KILL_ON_JOB_CLOSE from firing."""
     job = getattr(engine, "_win_job", None)
     if sys.platform != "win32" or not isinstance(job, int) or job <= 0:
         return
@@ -8485,6 +8580,13 @@ class Engine:
         # does (Clef), so the record carries the caller's values, not the gateway's
         # defaults (systemone_decision_record). None: the default form.
         self.decide_record = self.caps.get("decide_record")
+        # ctx=N: the context the engine actually holds (qwen38: KV bank and max positions);
+        # a smaller one than asked is the ceiling compaction, /v1/models and max_tokens use
+        held = self.caps.get("ctx", "")
+        if held.isdigit() and int(held) > 0 and (not self.context_limit or int(held) < self.context_limit):
+            self.context_limit = int(held)
+            if self.max_tokens:
+                self.max_tokens = min(self.max_tokens, self.context_limit)   # no turn outgrows it
         self.dispatcher = threading.Thread(target=self._dispatch_stdout,
                                            name="colibri-stdout", daemon=True)
         self.dispatcher.start()
@@ -8493,7 +8595,9 @@ class Engine:
     def alive(self):
         """The process runs and its output is still read: after the dispatcher stops, every
         request fails, so an engine whose process outlived its reader counts as gone too."""
-        return not self.closed and self.dispatcher_error is None and self.process.poll() is None
+        # The OMP re-exec may leave a child owning stdout after its launcher exits: the
+        # reader sees EOF only when the last engine process actually dies.
+        return not self.closed and self.dispatcher_error is None and self.dispatcher.is_alive()
 
     def stalled_reason(self):
         """A request with no frame for stall_timeout (decode_stall_timeout once it is
@@ -8520,7 +8624,9 @@ class Engine:
         return None
 
     def abort_stalled(self, reason):
-        """Do not admit work on a replacement until the old process is reaped."""
+        """Do not admit work on a replacement until the old process is reaped. That includes
+        its stdout: the OMP re-exec outlives the launcher (see `alive`), so the job holding
+        it is closed and the reader has to reach EOF before this says yes."""
         with self.pending_lock:
             self.closed = True
         if self.process.poll() is None:
@@ -8532,6 +8638,11 @@ class Engine:
         if self.process.poll() is None:
             return False
         self._fail_pending(RuntimeError(reason))
+        _release_engine_job(self)
+        if self.dispatcher is not threading.current_thread():
+            self.dispatcher.join(timeout=_ENGINE_REAP_S)
+            if self.dispatcher.is_alive():
+                return False
         return True
 
     @staticmethod
@@ -9302,6 +9413,7 @@ class Engine:
                         self.process.wait(timeout=5)
                     except subprocess.TimeoutExpired:
                         pass
+        _release_engine_job(self)
         if self.dispatcher is not threading.current_thread():
             self.dispatcher.join(timeout=5)
         _release_engine_job(self)
@@ -9388,6 +9500,15 @@ MAX_BODY = _positive_env("COLI_MAX_BODY", MAX_BODY)
 
 class APIServer(ThreadingHTTPServer):
     daemon_threads = True
+    # On Windows SO_REUSEADDR allows a second `coli serve` / `coli web` to bind
+    # an already-listening port (and hijack 127.0.0.1 over 0.0.0.0) instead of
+    # failing fast before loading the engine.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     # SEC: ThreadingHTTPServer spawns one thread per TCP connection with no
     # ceiling, and each carries a default 8 MiB stack. Opening connections and
@@ -10040,12 +10161,15 @@ class APIHandler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
                 return
             if path == "/health":
-                if not engine_alive(self.server.engine) or self.server.scheduler.paused:
+                engine = self.server.engine
+                if engine is None or not engine_alive(engine) or self.server.scheduler.paused:
                     # The HTTP side answering is not the service answering (#2290): a
                     # supervisor or a load balancer sees the engine gone while it is.
-                    self.send_json(503, {"status": "restarting" if self.server.keeps_engine
-                                         else "engine_down"}, request_id,
-                                   {"Retry-After": "5"})
+                    # Before the first engine is up the server already answers: "loading".
+                    status = ("restarting" if self.server.keeps_engine
+                              else "loading" if engine is None else "engine_down")
+                    self.send_json(503, {"status": status}, request_id,
+                                   {"Retry-After": "1" if status == "loading" else "5"})
                     return
                 # Liveness is always public; hardware/scheduler internals only when a
                 # request is authed (or no key set), so a configured key isn't leaked
@@ -10120,6 +10244,11 @@ class APIHandler(BaseHTTPRequestHandler):
                 self.send_json(200, payload, request_id)
                 return
             self.require_auth()
+            if path == "/v1/models" or (path.startswith("/v1/models/")
+                                        and unquote(path[11:]) == self.server.model_id):
+                if self.server.engine is None:
+                    raise APIError(503, "The model is still loading.", None, "engine_loading",
+                                   "server_error", {"Retry-After": "1"})
             if path == "/v1/models":
                 # `data` is OpenAI's list; `models` is Jev's (name, description,
                 # release_date), which the TypeSafe SDKs' models.list() reads.
@@ -10172,6 +10301,9 @@ class APIHandler(BaseHTTPRequestHandler):
             # served model answers whatever name was asked for.
             if path != "/v1/systemone":
                 self.check_model(body)
+            if self.server.engine is None:
+                raise APIError(503, "The model is still loading.", None, "engine_loading",
+                               "server_error", {"Retry-After": "1"})
             if is_image_engine(self.server.engine) and path in TEXT_ENDPOINTS:
                 raise APIError(400, f"`{self.server.model_id}` is an image generation model and "
                                     "does not chat: POST /v1/images/generations instead.",
@@ -11372,7 +11504,9 @@ class APIHandler(BaseHTTPRequestHandler):
         efforts = ((None, "none", "off", "minimal", "low", "medium", "high", "xhigh", "no_think", "max")
                    if ARCH == "hy4_flash" else
                    (None, "none", "off", "minimal", "low", "medium", "high", "xhigh"))
-        if reasoning_effort not in efforts:
+        if ARCH == "deepseek_v41":
+            dsv41_effort_budget(reasoning_effort)   # encoding.py's own levels and 1..100 budget
+        elif reasoning_effort not in efforts:
             raise APIError(400, "`reasoning_effort` must be none, off, minimal, low, medium, high, or xhigh.",
                            "reasoning_effort")
         # COLI_THINK=1 makes thinking the default when the client sends NEITHER reasoning_effort
@@ -11450,11 +11584,15 @@ class APIHandler(BaseHTTPRequestHandler):
                                           tools, tool_choice, audio_out=audio_clips,
                                           add_generation_prompt=add_generation_prompt,
                                           preserve_thinking=preserve_thinking)
+            # the reply to a V4.1 task is the answer, even with thinking on: the reference
+            # gives the turn after any task (action too) no reasoning and no </think>
+            reasoning_reply = enable_thinking and not (
+                ARCH == "deepseek_v41" and prompt.endswith(tuple(DSV41_TASKS.values())))
             exceeded = self._context_pressure(body, prompt) if compact and attempt == 0 else None
             if exceeded is None:
                 try:
                     self.generation(body, prompt, request_id, True, tools, tool_choice,
-                                    enable_thinking=enable_thinking,
+                                    enable_thinking=reasoning_reply,
                                     add_generation_prompt=add_generation_prompt,
                                     audio=b"".join(audio_clips) if audio_clips else None,
                                     image=image, compaction=report, fit=compact and attempt == 0)
@@ -12055,6 +12193,14 @@ def keep_engine(server, start, stopping, watch=ENGINE_WATCH_S, delays=ENGINE_RES
             dead.close()          # reaps the process and fails what it still held
         except Exception as error:
             print(f"[gateway] closing the dead engine: {error}", file=sys.stderr)
+        _release_engine_job(dead)
+        # Drain admitted calls before replacing the process: their finally blocks
+        # return slot leases and may still publish pins from the old KV.
+        with server.scheduler.condition:
+            while server.scheduler.active:
+                if stopping.is_set():
+                    return
+                server.scheduler.condition.wait(0.05)
         # what /v1/systemone photographed lived in the dead engine's KV
         server.pinned_prefixes.clear()
         delay, ceiling = delays
@@ -12080,6 +12226,7 @@ def keep_engine(server, start, stopping, watch=ENGINE_WATCH_S, delays=ENGINE_RES
                 server.max_tokens = getattr(server.engine, "max_tokens", None) or server.max_tokens
         if fresh is not None:     # the server stopped while it loaded
             fresh.close()
+            _release_engine_job(fresh)
             return
         server.scheduler.resume()
         print(f"[gateway] the engine is running again (restart {server.engine_restarts})",
@@ -12133,6 +12280,10 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
     # milliseconds rather than loading hundreds of GB and leaking a child.
     server = APIServer((host, port), None, model_id, api_key, max_tokens, origins,
                        max_queue, queue_timeout, kv_slots, allowed_hosts=allowed_hosts)
+    # Answer HTTP while the engine loads (minutes for a large model): /health says
+    # "loading" and a request gets a 503 with Retry-After instead of a refused connection.
+    http_thread = threading.Thread(target=server.serve_forever, name="colibri-http", daemon=True)
+    http_thread.start()
     runtime = None
     stopping = threading.Event()
     previous_sigterm = signal.getsignal(signal.SIGTERM)
@@ -12187,11 +12338,12 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
                 print(f"[gateway] engine load failed: kind={error.kind} {error.detail}",
                       file=sys.stderr)
                 sys.exit(1)
-        server.engine = runtime
         server.scheduler.set_concurrency(engine_concurrency(runtime, kv_slots))   # its CAPS, read at its start
         server.context_limit = getattr(runtime, "context_limit", None)
         if not max_tokens:   # the engine resolved it: the context it holds
             server.max_tokens = getattr(runtime, "max_tokens", None) or 1024
+        # last: HTTP already runs, and a non-None engine ends "loading" for requests
+        server.engine = runtime
         if family.modality != "image":
             # Said once at start-up, so a checkpoint that declares a tower it does
             # not carry is visible in the log and not only in a client's 400.
@@ -12216,18 +12368,22 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
             signal.signal(signal.SIGBREAK,
                           lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
         try:
-            server.serve_forever()
+            while http_thread.is_alive():
+                http_thread.join(0.5)
         except KeyboardInterrupt:
             pass
     finally:
         with server.engine_swap:
             stopping.set()
         signal.signal(signal.SIGTERM, previous_sigterm)
+        server.shutdown()
+        http_thread.join(timeout=2)
         server.scheduler.close()
         server.server_close()
         # the engine running now: keep_engine may have replaced the first one
         for running in {id(e): e for e in (server.engine, runtime) if e is not None}.values():
             running.close()
+            _release_engine_job(running)   # the image engine keeps its job here too
 
 
 def main():
