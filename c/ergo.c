@@ -2581,6 +2581,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
         int emitted = 0, limited = 1, cancelled = 0, done_early = 0, refused = -1;
         char piece[512];
         spec_init(SPEC_KMAX + 1);
+        const unsigned long long sv0 = g_spec.verifies, st0 = g_spec.taken, sd0 = g_spec.drafted;
         while (emitted < rq.budget && !cancelled && !done_early) {
             int token = sample_without(logits, c->vocab, command.temperature, command.top_p, refused);
             int stop = 0;
@@ -2624,6 +2625,9 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
         ColiServeDone done = { emitted, wall > 0 ? emitted / wall : 0.0,
                                (th + tm) ? 100.0 * th / (double)(th + tm) : 0.0, rss_gb(), rq.n_prompt, limited };
         coli_serve_write_done(stdout, command.id, &done);
+        if (g_spec.verifies > sv0)
+            fprintf(stderr, "[ergo] drafts: %llu verified, %llu of %llu draft tokens taken, %d tokens\n",
+                    g_spec.verifies - sv0, g_spec.taken - st0, g_spec.drafted - sd0, emitted);
         serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, rq.n_prompt, emitted,
                    m->t_disk - rq.disk0, 0.0, m->t_expert - rq.expert0, m->t_attn - rq.attn0, 0.0,
                    (unsigned long long)(m->forwards - rq.fw0));
