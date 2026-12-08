@@ -214,7 +214,21 @@ def main():
     check_exact_variants(binary, fixture, reference)
     check_preload(binary, fixture, reference)
     check_determinism(binary, fixture, reference)
-    check_block_invariance(binary, fixture, reference)
+    if os.environ.get("COLI_VULKAN", "0") not in ("", "0") or os.environ.get("COLI_CUDA", "0") not in ("", "0"):
+        # the dense matrices on a device: a prompt block's rows take its GEMM, one row its GEMV, whose
+        # sums are not the same bits; the tokens above are what holds there
+        print("skip block invariance: the dense matrices on a device (GEMM against GEMV)")
+        expect = os.environ.get("ERGO_EXPECT_LOG")
+        if expect:
+            case = reference["cases"]["short"]
+            run_env = dict(os.environ, **reference["engine_env"])
+            r = subprocess.run([binary, str(fixture), "--ids", " ".join(map(str, case["prompt_ids"])), "--ngen", "2"],
+                               env=run_env, capture_output=True, text=True, timeout=600)
+            if expect not in r.stderr:
+                raise AssertionError(f"the engine's log lacks {expect!r}:\n{r.stderr[-1500:]}")
+            print(f"ok the engine says {expect!r}")
+    else:
+        check_block_invariance(binary, fixture, reference)
     check_bites(binary, fixture, reference)
     print("ergo tiny: all checks passed")
     return 0

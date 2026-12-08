@@ -67,7 +67,13 @@
 #include <pthread.h>
 #include <sched.h>
 #ifdef COLI_CUDA
-#include "backend_cuda.h"   /* the dense matrices on the card (COLI_CUDA=1, dense_to_cuda) */
+#include "backend_cuda.h"   /* the dense matrices and the expert tier on the card (COLI_CUDA=1) */
+#endif
+#ifdef COLI_VULKAN
+#include "backend_vulkan.h" /* the dense matrices on the device (COLI_VULKAN=1) */
+#endif
+#if defined(COLI_CUDA) || defined(COLI_VULKAN)
+#define ERGO_GPU 1
 #endif
 #include "serve_poll.h"
 #include "stop_ids.h"
@@ -250,13 +256,16 @@ static void load_cfg(Cfg *c, const char *dir) {
 enum { DW_F32 = 0, DW_BF16 = 1, DW_I8 = 3, DW_GQ = 4 };
 typedef struct {
     int fmt, O, I, gqt;   /* gqt: a GGUF's ggml type (DW_GQ), its blocks as the file has them */
-    void *w;     /* f32 / bf16 / int8; NULL once the card holds the only copy (dense_to_cuda) */
+    void *w;     /* f32 / bf16 / int8; NULL once the card holds the only copy (dense_to_gpu) */
     float *s;    /* I8: [O] */
-    void *cu;    /* its copy on the CUDA card (a ColiCudaTensor), NULL on the CPU */
+    void *gt;    /* its copy on the card (a ColiCudaTensor or a ColiVkTensor, g_gpu says which), NULL on the CPU */
 } DW;
 static int g_dense_bits = 8;
+#ifdef ERGO_GPU
+static int g_gpu;           /* where dense_to_gpu put the dense matrices: 0 the CPU, 1 CUDA, 2 Vulkan */
+#endif
 #ifdef COLI_CUDA
-static int g_cu_dev = -1;   /* the card the dense matrices are on (COLI_CUDA=1), -1 for none */
+static int g_cu_dev = -1;   /* the CUDA card (COLI_CUDA=1), -1 for none */
 #endif
 
 static void matmul_bf16(float *y, const float *x, const uint16_t *W, int S, int I, int O) {
@@ -278,26 +287,57 @@ static void matmul_bf16(float *y, const float *x, const uint16_t *W, int S, int 
     }
 }
 
-#ifdef COLI_CUDA
-/* the backend's format of a dense matrix: int8 rows with a scale each (1), bf16 (9), f32 (0), a
- * GGUF's blocks (100 + its type) where the card has their kernels; -1 for none */
-static int dw_cu_fmt(const DW *d) {
+#ifdef ERGO_GPU
+/* The card's calls, whichever backend dense_to_gpu opened. */
+static const char *gpu_name(void) { return g_gpu == 1 ? "CUDA" : "Vulkan"; }
+/* a dense matrix's format there: int8 rows with a scale each (1), bf16 (CUDA 9, Vulkan 11), f32
+ * (CUDA 0, Vulkan 10), a GGUF's blocks (100 + its type: CUDA's per-matrix kernels; Vulkan has none
+ * outside its expert batch and chain); -1 for none */
+static int dw_gpu_fmt(const DW *d) {
     switch (d->fmt) {
     case DW_I8: return 1;
-    case DW_BF16: return 9;
-    case DW_F32: return 0;
-    case DW_GQ: return coli_cuda_block_elems(100 + d->gqt) > 0 && d->I % 32 == 0 ? 100 + d->gqt : -1;
+    case DW_BF16: return g_gpu == 1 ? 9 : 11;
+    case DW_F32: return g_gpu == 1 ? 0 : 10;
+#ifdef COLI_CUDA
+    case DW_GQ: return g_gpu == 1 && coli_cuda_block_elems(100 + d->gqt) > 0 && d->I % 32 == 0 ? 100 + d->gqt : -1;
+#endif
     }
     return -1;
 }
+static int gpu_upload(void **t, const void *w, const float *s, int fmt, int I, int O) {
+#ifdef COLI_CUDA
+    if (g_gpu == 1) { ColiCudaTensor *c = NULL; if (!coli_cuda_tensor_upload_g(&c, w, s, fmt, I, O, g_cu_dev, 0)) return 0; *t = c; return 1; }
+#endif
+#ifdef COLI_VULKAN
+    if (g_gpu == 2) { ColiVkTensor *v = NULL; if (!coli_vk_tensor_ensure(&v, w, s, fmt, I, O, 0)) return 0; *t = v; return 1; }
+#endif
+    return 0;
+}
+static int gpu_matmul(void *t, float *y, const float *x, const void *w, const float *s, int fmt, int S, int I, int O) {
+#ifdef COLI_CUDA
+    if (g_gpu == 1) { ColiCudaTensor *c = (ColiCudaTensor *)t; return coli_cuda_matmul(&c, y, x, w, s, fmt, S, I, O, g_cu_dev, 0); }
+#endif
+#ifdef COLI_VULKAN
+    if (g_gpu == 2) { ColiVkTensor *v = (ColiVkTensor *)t; return coli_vk_matmul(&v, y, x, w, s, fmt, S, I, O, 0); }
+#endif
+    return 0;
+}
+static size_t gpu_free_bytes(void) {
+#ifdef COLI_CUDA
+    if (g_gpu == 1) { size_t fb = 0, tb = 0; coli_cuda_mem_info(g_cu_dev, &fb, &tb); return fb; }
+#endif
+#ifdef COLI_VULKAN
+    if (g_gpu == 2) return coli_vk_free_bytes();
+#endif
+    return 0;
+}
 #endif
 static void dw_matmul(float *y, const float *x, int S, const DW *d) {
-#ifdef COLI_CUDA
-    if (d->cu) {
-        ColiCudaTensor *t = (ColiCudaTensor *)d->cu;
-        if (coli_cuda_matmul(&t, y, x, d->w, d->s, dw_cu_fmt(d), S, d->I, d->O, g_cu_dev, 0)) return;
+#ifdef ERGO_GPU
+    if (d->gt) {
+        if (gpu_matmul(d->gt, y, x, d->w, d->s, dw_gpu_fmt(d), S, d->I, d->O)) return;
         if (!d->w) {   /* the card held the only copy */
-            fprintf(stderr, "[ergo] CUDA: a dense matmul failed on the card and its host copy was dropped -- stopping\n");
+            fprintf(stderr, "[ergo] %s: a dense matmul failed on the card and its host copy was dropped -- stopping\n", gpu_name());
             exit(1);
         }
     }
@@ -530,7 +570,7 @@ static void cache_init(Model *m, int cap) {
 #ifdef COLI_CUDA
     /* with the card: every slot in one allocation, page-locked once (ERGO_CUDA_PIN), so the card copies
      * a streamed expert at the bus's full rate with no registration in the middle of a token */
-    if (g_cu_dev >= 0 && env_int("ERGO_CUDA_PIN", 1)) {
+    if (g_gpu == 1 && env_int("ERGO_CUDA_PIN", 1)) {
         m->arena_slot = ergo_slot_bytes(m);
         const size_t bytes = (size_t)c->n_layers * (size_t)cap * m->arena_slot;
         const double t0 = now_s();
@@ -835,21 +875,29 @@ static void residual_gate(shards *S, const char *name, int H, int folded, float 
     free(w);
 }
 
-/* COLI_CUDA=1: the dense matrices on the card (COLI_GPUS picks it), each layer's attention and
- * shared expert first, then the dense layer's MLP and the head, while the card keeps
- * ERGO_CUDA_RESERVE_MB (1024) free for the calls' scratch; their host copies are dropped
- * (ERGO_CUDA_HOST=1 keeps them), so the RAM they held goes to the experts' cache. Ergo's dense
- * part is about 18 GB at int8: the CPU read it from RAM at every token. The routed experts, the
- * router and the attention's softmax stay on the CPU. */
-static void dense_to_cuda(Model *m) {
+/* COLI_CUDA=1 (COLI_GPUS picks the card), else COLI_VULKAN=1: the dense matrices on the card, each
+ * layer's attention and shared expert first, then the dense layer's MLP and the head, while it keeps
+ * ERGO_GPU_RESERVE_MB (1024) free for the calls' scratch; their host copies are dropped
+ * (ERGO_GPU_HOST=1 keeps them), so the RAM they held goes to the experts' cache. Ergo's dense part is
+ * about 21 GB at int8 with the head: the CPU read it from RAM at every token. The routed experts (on
+ * CUDA, the expert tier's share), the router and the attention's softmax stay on the CPU. */
+static void dense_to_gpu(Model *m) {
+#ifdef ERGO_GPU
+    const char *ce = getenv("COLI_CUDA"), *ve = getenv("COLI_VULKAN");
 #ifdef COLI_CUDA
-    const char *e = getenv("COLI_CUDA");
-    if (!e || atoi(e) == 0) return;
-    int dev = 0;
-    const char *g = getenv("COLI_GPUS");
-    if (g && *g) dev = atoi(g);
-    if (!coli_cuda_init(&dev, 1)) { fprintf(stderr, "[ergo] COLI_CUDA=1 but CUDA did not start: the CPU runs everything\n"); return; }
-    g_cu_dev = coli_cuda_device_at(0);
+    if (ce && atoi(ce) != 0) {
+        int dev = 0;
+        const char *g = getenv("COLI_GPUS");
+        if (g && *g) dev = atoi(g);
+        if (coli_cuda_init(&dev, 1)) { g_gpu = 1; g_cu_dev = coli_cuda_device_at(0); }
+        else fprintf(stderr, "[ergo] COLI_CUDA=1 but CUDA did not start: the CPU runs everything\n");
+    }
+#endif
+#ifdef COLI_VULKAN
+    if (!g_gpu && ve && atoi(ve) != 0 && coli_vk_init_env("ergo")) g_gpu = 2;
+#endif
+    (void)ce; (void)ve;
+    if (!g_gpu) return;
     Cfg *c = &m->c;
     DW *list[ERGO_MAX_LAYERS * 6 + 1]; int n = 0;
     for (int li = 0; li < c->n_layers; li++) {
@@ -859,30 +907,26 @@ static void dense_to_cuda(Model *m) {
     }
     for (int li = 0; li < c->n_layers; li++) if (!c->moe[li]) { list[n++] = &m->L[li].up; list[n++] = &m->L[li].down; }
     list[n++] = &m->head;
-    const size_t reserve = (size_t)env_int("ERGO_CUDA_RESERVE_MB", 1024) << 20;
-    const int keep_host = env_int("ERGO_CUDA_HOST", 0);
+    const size_t reserve = (size_t)env_int("ERGO_GPU_RESERVE_MB", 1024) << 20;
+    const int keep_host = env_int("ERGO_GPU_HOST", 0);
     size_t on = 0, all = 0, freed = 0; int placed = 0;
     const double t0 = now_s();
     for (int i = 0; i < n; i++) {
         DW *d = list[i];
-        const int fmt = dw_cu_fmt(d);
+        const int fmt = dw_gpu_fmt(d);
         const size_t bytes = d->fmt == DW_I8 ? (size_t)d->O * d->I + (size_t)d->O * sizeof(float)
                            : d->fmt == DW_BF16 ? (size_t)d->O * d->I * 2
                            : d->fmt == DW_F32 ? (size_t)d->O * d->I * 4 : (size_t)gq_row_bytes(d->gqt, d->I) * d->O;
         all += bytes;
-        size_t fb = 0, tb = 0;
-        if (fmt < 0 || !d->w || !coli_cuda_mem_info(g_cu_dev, &fb, &tb) || fb < reserve + bytes) continue;
-        ColiCudaTensor *t = NULL;
-        if (!coli_cuda_tensor_upload_g(&t, d->w, d->s, fmt, d->I, d->O, g_cu_dev, 0)) continue;
-        d->cu = t; placed++; on += bytes;
+        if (fmt < 0 || !d->w || gpu_free_bytes() < reserve + bytes) continue;
+        if (!gpu_upload(&d->gt, d->w, d->s, fmt, d->I, d->O)) { d->gt = NULL; continue; }
+        placed++; on += bytes;
+        /* the scales went up with the rows: with the host copy dropped, a call passes none */
         if (!keep_host) { free(d->w); d->w = NULL; free(d->s); d->s = NULL; freed += bytes; }
     }
-    /* the scales stay where the card reads them: with the host copy dropped, the call passes none */
-    size_t fb = 0, tb = 0;
-    coli_cuda_mem_info(g_cu_dev, &fb, &tb);
-    fprintf(stderr, "[ergo] CUDA: %d of %d dense matrices on the card (%.2f of %.2f GB) in %.1f s, %.2f GB of RAM back "
-                    "(ERGO_CUDA_HOST=1 keeps it); %.2f GB free on the card\n",
-            placed, n, on / 1e9, all / 1e9, now_s() - t0, freed / 1e9, fb / 1e9);
+    fprintf(stderr, "[ergo] %s: %d of %d dense matrices on the card (%.2f of %.2f GB) in %.1f s, %.2f GB of RAM back "
+                    "(ERGO_GPU_HOST=1 keeps it); %.2f GB free on the card\n",
+            gpu_name(), placed, n, on / 1e9, all / 1e9, now_s() - t0, freed / 1e9, gpu_free_bytes() / 1e9);
 #else
     (void)m;
 #endif
@@ -911,7 +955,7 @@ typedef struct {
 static GTier g_gt;
 static void gt_init(Model *m) {
     Cfg *c = &m->c;
-    if (g_cu_dev < 0 || !m->gx || env_int("ERGO_CUDA_EXPERTS", 1) == 0) return;
+    if (g_gpu != 1 || !m->gx || env_int("ERGO_GPU_EXPERTS", 1) == 0) return;
     int tu = -1, td = -1;
     for (int li = 0; li < c->n_layers; li++) {
         if (!c->moe[li]) continue;
@@ -928,9 +972,9 @@ static void gt_init(Model *m) {
     const size_t eb = coli_cuda_alloc_footprint((size_t)m->gx_len[2 * first]) + coli_cuda_alloc_footprint((size_t)m->gx_len[2 * first + 1]);
     size_t fb = 0, tb = 0;
     coli_cuda_mem_info(g_cu_dev, &fb, &tb);
-    const size_t reserve = (size_t)env_int("ERGO_CUDA_RESERVE_MB", 1024) << 20;
+    const size_t reserve = (size_t)env_int("ERGO_GPU_RESERVE_MB", 1024) << 20;
     int want = fb > reserve ? (int)((fb - reserve) / eb) : 0;
-    const char *gb = getenv("ERGO_CUDA_EXPERT_GB");
+    const char *gb = getenv("ERGO_GPU_EXPERT_GB");
     if (gb && *gb) { int cap = (int)(atof(gb) * 1e9 / (double)eb); if (cap < want) want = cap; }
     if (want < 1) { fprintf(stderr, "[ergo] CUDA expert tier off: no room on the card past the dense matrices\n"); return; }
     g_gt.fmt[0] = 100 + tu; g_gt.fmt[1] = 100 + td;
@@ -979,7 +1023,7 @@ static void gt_init(Model *m) {
     coli_cuda_mem_info(g_cu_dev, &fb, &tb);
     fprintf(stderr, "[ergo] CUDA expert tier: %d experts on the card (%.2f GB) in %.1f s, the GGUF's calibrated order first, "
                     "and %d slots the others stream through beside the CPU's (%d threads then); %.2f GB free on the card "
-                    "(ERGO_CUDA_EXPERTS=0: off)\n",
+                    "(ERGO_GPU_EXPERTS=0: off)\n",
             g_gt.nfix, n * (double)eb / 1e9, now_s() - t0, n - g_gt.nfix, g_gt.cpu_threads, fb / 1e9);
 }
 #endif
@@ -1077,7 +1121,7 @@ static void model_load(Model *m, const char *dir, int cap) {
         l->snorm = load_vec(&m->S, LNAME("feed_forward.shared_expert_output_norm.scale"), H);
 #undef LNAME
     }
-    dense_to_cuda(m);
+    dense_to_gpu(m);
     int any_moe = 0;
     for (int li = 0; li < c->n_layers; li++) any_moe |= c->moe[li];
     /* coli --ctx arrives as CTX; ERGO_CTX wins over it */
