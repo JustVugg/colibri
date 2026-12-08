@@ -1,8 +1,10 @@
 # C30e E1 — proposed independent model-reference and numerical acceptance policy
 
-**Status: proposal for independent architectural review.** No model-level
-numerical bound or reference has been approved. Every numeric/state verdict is
-therefore **blocked** until a named verifier signs the items in §6. This policy
+**Status: proposal for independent architectural review.** Independent review
+approved upstream llama.cpp CPU `b10809` as a reference candidate; §8 records
+the bounded collection. No model-level numerical bound has been approved.
+Numeric, discrete and state verdicts remain **blocked** until a named verifier
+signs the applicable items in §6 and the missing evidence is available. This policy
 does not qualify a target arm, require cross-backend byte identity, relax the
 existing operation gates, or invent tolerance to accommodate the historical
 2/30 top-choice disagreement. The
@@ -197,5 +199,72 @@ would require separate approval and a pinned CPU arithmetic configuration.
    and retain the existing wider coverage gaps. The reference replays do not
    change the proposed 12 target launches.
 
-**Disposition: policy proposed; no tolerance approved; E1 unqualified. Stop for
-independent architectural review.**
+## 8. Bounded llama.cpp reference collection
+
+**One CPU reference replay completed; the remaining replay was aborted.**
+The collection used the existing upstream `b10809` libraries and the minimal
+[`c/tools/c30e_e1_llama_reference.c`](../../c/tools/c30e_e1_llama_reference.c)
+offline client. The fresh read-only GGUF digest matched §7. A metadata-only
+preflight skipped all tensor loads and matched all 248,320 vocabulary entries
+by token ID against the bound snapshot tokenizer. The client recorded the
+exact 38 frozen IDs and fed positions 0–7 as one batch, followed by positions
+8–36 one at a time. ID 37 was used only as the last predictor's scoring label.
+
+The sole registered backend was the installed M4 GGML CPU module. The
+recorded loaded images matched the bound client, `libllama`, GGML and OpenMP
+objects before and after the replay. The replay used mmap without mlock, one
+CPU thread for both batch and decode, f16 K/V, and no GPU offload, speculative
+execution or warmup. Admission was 84% free and 0 MiB swap. The monitor
+recorded 79% minimum free, 0 MiB peak swap, 17.35 s active / 18.37 s with
+recovery, exit 0, and no survivors or cleanup signals.
+
+The post-run verifier erroneously required the requested 64 context slots
+to equal the effective allocation. Upstream pads context capacity to 256
+in [`llama-context.cpp`](https://github.com/ggml-org/llama.cpp/blob/5266f24da75dc449bd56cbed7addb9c8e4a6a73e/src/llama-context.cpp#L288);
+the log records 256, with the original 37 consumed positions and batch size
+8. The collection stopped on that verification failure. Offline review
+reconciled the first replay's actual configuration, outputs and cleanup
+without launching it again. **`D_ref` and reference repeatability remain
+unmeasured.**
+
+| Capture end | Predictor position | Finite FP32 logits | Top two token IDs | Top-two gap | Scored ID / NLL (nats) |
+|---:|---:|---:|---|---:|---|
+| 8 | 7 | 248,320 | 34, 68610 | 0.151528 | 16 / 2.915681 |
+| 9 | 8 | 248,320 | 471, 13 | 0.321520 | 471 / 1.404072 |
+| 37 | 36 | 248,320 | 198, 81 | 4.431424 | 41 / 7.148032 |
+
+The three raw rows are 993,280 bytes each. Existing graph callbacks also
+exported ordered top-eight expert IDs and normalized weights for all 400
+applicable layer/forward-row pairs (320, 40 and 40 at the respective ends;
+800 records). Offline validation found every expected record with finite
+weights and valid distinct IDs. These are usable reference-side route
+observations. No aligned logical live K/V or DeltaNet recurrence/conv values
+were exported, so live-state comparison is blocked.
+
+The retained matched-prefix historical Colibri CPU and Metal traces both
+chose ID **16** at end 8, where this reference chose **34**. Both historical
+arms matched the reference top choice at ends 9 and 37. This is a concrete
+cross-implementation discrepancy at the prefill boundary, not a final v4
+candidate verdict or an error bound. The small reference gap makes the
+rank-margin decision particularly sensitive to a justified logit bound.
+
+**Acceptance options for review.** Retain the raw logits and route rows as
+one independent observation alongside the existing operation oracle and
+historical regression data. A strict same-ID rule would require investigating
+the end-8 disagreement before any pass. A bounded numerical rule requires a
+separately authorized repeat under the explicitly pinned effective 256-slot
+configuration, a justified full-graph budget and the signed `margin >
+2·B_logit` rule; none can be inferred from the observed gap or a historical
+disagreement. Keep live-state qualification blocked until the logical export
+is aligned. No Colibri target arm is authorized by this collection.
+
+Evidence is outside Git at
+`/Users/creemac/colibri/c30e-e1-evidence/reference-b10809-20261208-v1/`:
+`final-binding.json` (SHA-256 `ceccef6213912a12bc5fb0faf9a9359b37bf2086411711ea419277451a3506e5`),
+`replay-1/` (raw rows, routing, process log and monitor),
+`collection-aborted.json`, and `comparison.json`
+(SHA-256 `0840c43cc5161246d585f47fc77cd9386f4e2f8cb2270743ad280a18ba2db8ce`).
+
+**Disposition: one independent observation retained; repeatability,
+numerical acceptance and live-state qualification remain blocked. E1 is
+unqualified. Stop for independent review.**

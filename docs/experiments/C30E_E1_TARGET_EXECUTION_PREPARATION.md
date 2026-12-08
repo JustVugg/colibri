@@ -191,8 +191,9 @@ under separate authorization or explicitly dispositioned by independent review.
    waiving reachable shared safety.
 3. Freeze or explicitly mark uncovered: parallel prefill `S>=64`, second prefix,
    reuse procedure, upper-context cell and the C30d evidence obligations.
-4. Approve the [reference option and numerical policy](C30E_E1_MODEL_REFERENCE_POLICY.md#7-reference-assessment-for-the-exact-gguf)
-   and sign the bounds (`margin > 2*B_logit`) before any target result.
+4. Review the [retained upstream CPU reference replay](C30E_E1_MODEL_REFERENCE_POLICY.md#8-bounded-llamacpp-reference-collection).
+   Resolve repeatability and state-export gaps and sign the numerical policy
+   and bounds (`margin > 2*B_logit`) before any target result.
 5. Separately authorize the 12-launch v4 list, shared campaign ledger and
    supervised restoration with before/after hashes.
 6. Decide controlled Metal verify disposition only when separately raised; the

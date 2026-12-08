@@ -112,6 +112,18 @@ independent candidate. Exact-input exports, on-host feasibility and signed
 full-model bounds still need approval. The historical Colibri CPU output is
 regression evidence. **Zero target launches authorized; E1 remains unqualified.**
 
+**Independent reference collection (2026-12-08; review pending):** the approved
+upstream llama.cpp CPU `b10809` candidate completed one monitored exact-input
+replay and exported full logits and all 40 layers' selected routing for ends
+8, 9 and 37. A post-run configuration check treated llama.cpp's documented
+64-to-256 context padding as a failure, so the second replay was aborted.
+Offline reconciliation retained the first replay: no safety stop, 79%
+minimum free, 0 MiB swap, no survivors. The reference top ID at end 8 is 34
+versus 16 in both historical Colibri arms. See the
+[collection evidence and remaining decisions](C30E_E1_MODEL_REFERENCE_POLICY.md#8-bounded-llamacpp-reference-collection).
+Repeatability, signed bounds, and live-state alignment remain blocked.
+**No Colibri target launch was made or authorized.**
+
 **Historical resume anchor (2026-12-04; checkout verified at `82f67777`):** branch
 `feature-IQ2_XXS`, HEAD and remote
 `82f67777041b8c3b00af461a0b436c81fd880336`. Pre-existing untracked artifacts
