@@ -46,6 +46,7 @@ FILES = [
     "deepseek_v41", "deepseek_v41.exe",
     "hy4_flash", "hy4_flash.exe",
     "mimo", "mimo.exe",
+    "ergo", "ergo.exe",
     "qwenimage", "qwenimage.exe",
     "laya", "laya.exe",
     "gliner_decide", "gliner_decide.exe",

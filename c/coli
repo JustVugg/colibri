@@ -712,7 +712,7 @@ def env_for_engine(a, arch, plan=None):
     # gained a RAM budget in #855; the qwen36 and qwen38 gateways turn it into
     # the positional cache cap, so they must receive the flag even though the
     # engine gets that cap.
-    if arch in ("deepseek_v4", "deepseek_v41", "hy4_flash", "kimi", "glm53", "olmoe", "mimo", "qwen36", "qwen38"):
+    if arch in ("deepseek_v4", "deepseek_v41", "hy4_flash", "kimi", "glm53", "olmoe", "mimo", "ergo", "qwen36", "qwen38"):
         if a.ram: env["RAM_GB"] = str(a.ram)
     if arch == "glm53":
         # Expert workers: env_for() wires these for glm; glm53 goes through
@@ -2242,9 +2242,10 @@ def chat_brio(a, base, model_id, msgs, question, options, w):
 # Families whose template thinks by default but that coli chat starts with thinking
 # OFF. On a model that streams its experts from disk at about 1 tok/s, the default
 # reasoning of MiMo-V2.6's template is minutes of tokens before the first word of the
-# answer, and a terminal that shows a spinner for that long looks hung. The API and
-# the web keep the template's default; here `--think` turns it on.
-CHAT_THINK_OFF = {"mimo"}
+# answer, and a terminal that shows a spinner for that long looks hung (Ergo's, at
+# under 1 tok/s, more so). The API and the web keep the template's default; here
+# `--think` turns it on.
+CHAT_THINK_OFF = {"mimo", "ergo"}
 
 def server_arch(base, api_key=None, timeout=1.5):
     """The family a coli serve runs, from /health; None when it does not say."""

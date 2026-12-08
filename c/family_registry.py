@@ -1060,6 +1060,82 @@ def _mimo_resident_inventory(name, size, _config, _dtype=None):
     return 0 if _MIMO_NOT_LOADED.match(name) else size
 
 
+def _ergo_geometry(config, context, _model_dir):
+    """Amazon Ergo: what ergo.c allocates per context (kv_alloc), in f32.
+
+        global layers  context * kv_heads * head_dim * 2 * 4
+        local layers   min(window, context) * kv_heads * head_dim * 2 * 4, a ring
+                       that never grows (fixed)
+
+    Every global_attention_every_n_layers-th layer attends to everything, the
+    others to the last local_attention_window keys (layer_types, when the config
+    lists them, says the same). On the released 64 layers 16 are global.
+    Workspace mirrors prefill(): the residual, normed and block rows of the whole
+    prompt, the per-chunk buffers at the default 64-row ERGO_CHUNK, and the score
+    row of one head.
+    """
+    layers = _required_int(config, "num_hidden_layers", "ergo")
+    experts = _required_int(config, "num_experts", "ergo")
+    top_k = _required_int(config, "num_experts_per_tok", "ergo")
+    hidden = _required_int(config, "hidden_size", "ergo")
+    heads = _required_int(config, "num_attention_heads", "ergo")
+    kv = _required_int(config, "num_key_value_heads", "ergo")
+    moe_inter = _required_int(config, "moe_intermediate_size", "ergo")
+    dense_inter = _required_int(config, "first_dense_intermediate_size", "ergo")
+    window = _required_int(config, "local_attention_window", "ergo")
+    every = _required_int(config, "global_attention_every_n_layers", "ergo")
+    head_dim = hidden // heads   # the modeling code's definition; ergo.c refuses another head_dim
+    kinds = config.get("layer_types")
+    if kinds is None:
+        local = sum(1 for i in range(layers) if (i + 1) % every)
+    elif isinstance(kinds, list) and len(kinds) == layers:
+        local = sum(1 for kind in kinds if kind == "sliding_attention")
+    else:
+        raise ValueError("ergo: layer_types must list every layer")
+    state = (layers - local) * context * kv * head_dim * 2 * 4
+    fixed = local * min(window, context) * kv * head_dim * 2 * 4
+    block = 64
+    workspace = (context * hidden * 3 + block * (heads + 2 * kv) * head_dim
+                 + block * heads * head_dim + block * dense_inter
+                 + block * top_k * (2 * hidden + moe_inter) + context) * 4
+    return PlannerGeometry(state, fixed, workspace, experts)
+
+
+# The routed experts are stacked per layer, four tensors of [num_experts, ...]: an
+# expert is its slice of each (ergo.c reads the four slices on a miss).
+_ERGO_EXPERT = re.compile(
+    r"^(?:model\.)?layers\.(\d+)\.feed_forward\.(?:up_proj|up_proj_scale|down_proj|down_proj_scale)$")
+
+
+def _ergo_expert_inventory(name, size, config, _dtype=None):
+    match = _ERGO_EXPERT.match(name)
+    if match is None:
+        return ()
+    experts = _required_int(config, "num_experts", "ergo")
+    if size % experts:
+        raise ValueError(f"ergo: stacked expert tensor {name!r} is not divisible "
+                         f"by {experts} experts")
+    layer = int(match.group(1))
+    return tuple((layer, expert, size // experts) for expert in range(experts))
+
+
+def _ergo_resident_inventory(name, size, _config, _dtype=None):
+    # the F32 embedding table (8.6 GB on the release) is read a row at a time, never held
+    return 0 if name in ("tok_embeddings.weight", "model.tok_embeddings.weight") else size
+
+
+def _ergo_dense_in_ram(on_disk_bytes):
+    """The trunk is BF16 on disk and ERGO_DENSE_BITS says what the engine holds: 0
+    (default) the BF16 as it is, 8 int8 rows with a scale each (~21.9 GB of the
+    release's ~43), 32 f32."""
+    import os
+    try:
+        bits = int(os.environ.get("ERGO_DENSE_BITS", "0"))
+    except ValueError:
+        bits = 0
+    return int(on_disk_bytes * {8: 0.51, 32: 2.0}.get(bits, 1.0))
+
+
 _DSV41_MTP_EXPERT = re.compile(r"^mtp\.(\d+)\.ffn\.experts\.(\d+)\.")
 
 
@@ -1880,6 +1956,50 @@ FAMILIES = (
         # the gateway's cue with thinking on (render_chat_mimo): the template's
         # ChatML with no newline after <|im_end|>, and the <think> the model writes
         tune_prompt_template="<|im_start|>user\n{prompt}<|im_end|><|im_start|>assistant\n<think>",
+    ),
+    FamilyDescriptor(
+        id="ergo",
+        model_types=("ergo",),
+        display_name="Ergo",
+        display_scale="1.1T",
+        # Amazon-FMR/Ergo (MXFP4, read as released): 64 layers, the first dense,
+        # 256 experts, top-8.
+        reference_experts=256,
+        engine_artifact="ergo",
+        split_dirs_env="ERGO_DIRS",
+        engine_aliases=(),
+        engine_group="ergo",
+        internal_arch="ergo",
+        build_target="ergo",
+        process_names=("ergo",),
+        default_model_id="ergo",
+        cli_adapter="ergo",
+        gateway_adapter="ergo",
+        planner_id="ergo",
+        planner_geometry=_ergo_geometry,
+        planner_unsupported_reason="",
+        # A CUDA build puts the dense trunk on the card (cu_dense.h, COLI_CUDA=1);
+        # the routed experts stay in RAM and on disk.
+        supports_accelerator=True,
+        expert_inventory=_ergo_expert_inventory,
+        resident_inventory=_ergo_resident_inventory,
+        dense_load_ratio=_ergo_dense_in_ram,
+        config_section="root",
+        # top-8 routing: the engine raises any smaller cache to one routing step.
+        # One KV slot: the engine serves one request at a time.
+        limits=FamilyLimits(8192, 1048576, 1024, 16384, 1, 16, "CTX"),
+        # tools (the <ctrl3> JSON form, parse_ergo_tool_calls), thinking (on by
+        # default, as the template has it); text only, no grammars
+        capabilities=FamilyCapabilities(True, False, False, True, submit_gbytes=True),
+        has_gateway_adapter=True,
+        # the engine is driven through the gateway (SERVE), as mimo's
+        has_cli_adapter=False,
+        # the gateway's cue with thinking on (render_chat_ergo): the template's
+        # default system turn, the user turn, and the <ctrl1> the model reasons in
+        tune_prompt_template=("System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful "
+                              "agent that is good at everything. Do not present yourself as a real "
+                              "human being; act as a helpful assistant.<ctrl100>\n"
+                              "User<ctrl0>{prompt}<ctrl100>\nAssistant<ctrl0><ctrl1>"),
     ),
     FamilyDescriptor(
         id="qwen_image",

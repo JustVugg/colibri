@@ -1334,6 +1334,8 @@ def _parse_family_tool_calls(reply, tools, tool_reply, track_spans):
         return parse_inkling2_tool_calls(reply, tools) + (None, None)
     if ARCH == "mimo":
         return _parse_mimo_tool_calls(reply, tools, track_spans)
+    if ARCH == "ergo":
+        return parse_ergo_tool_calls(reply, tools) + (None, None)
     if ARCH == "hy4_flash":
         return parse_hy4_flash_tool_calls(reply, tools) + (None, None)
     return _parse_tool_calls(reply, tools, track_spans)
@@ -1355,6 +1357,8 @@ def _tool_stream_markers():
         return (ML4_CALLS,)
     if ARCH == "inkling" and chat_flavor() == "inkling2":
         return (INK2_CALL_OPEN,)
+    if ARCH == "ergo":
+        return (ERGO_CALL_OPEN,)
     if ARCH == "hy4_flash":
         return (HY4_TOOL_CALLS_OPEN, HY4_TOOL_CALL_OPEN)
     return (BOX_START,)
@@ -3714,6 +3718,189 @@ def _parse_mimo_tool_calls(reply, tools, track_spans):
     return content, calls, box_map, _compose_span_maps(box_map, step)
 
 
+# ---- Ergo (Amazon) ------------------------------------------------------------------------
+# Each turn is `Label<ctrl0>...<ctrl100>`, turns joined by a newline; a default system turn
+# when the request has none; tools declared as JSON at the end of the first system turn;
+# every assistant turn carries its reasoning block (<ctrl1>...<ctrl2>, empty or not) and its
+# calls as <ctrl3>{"name":...,"arguments":...}<ctrl4>; tool results are `CodeExecutor` turns,
+# in the order of the calls they answer. All of it from the release's chat_template.jinja
+# (Amazon-FMR/Ergo); tests/test_ergo_chat_template.py holds this to strings read off it.
+
+ERGO_LABELS = {"system": "System", "developer": "System", "user": "User",
+               "assistant": "Assistant", "tool": "CodeExecutor", "function": "CodeExecutor"}
+ERGO_DEFAULT_SYSTEM = ("You are Ergo, a model built by Amazon. You are a helpful agent that is good "
+                       "at everything. Do not present yourself as a real human being; act as a "
+                       "helpful assistant.")
+ERGO_TURN, ERGO_END = "<ctrl0>", "<ctrl100>"
+ERGO_THINK_OPEN, ERGO_THINK_CLOSE = "<ctrl1>", "<ctrl2>"
+ERGO_CALL_OPEN, ERGO_CALL_CLOSE = "<ctrl3>", "<ctrl4>"
+
+
+def _ergo_tools(tools):
+    """tool_definitions(): each schema in the client's key order, a root `type` (and empty
+    `properties` with it) added where the client left them out."""
+    definitions = []
+    for tool in tools:
+        fn = _tool_function(tool)
+        params = fn.get("parameters")
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            raise APIError(400, "Tool parameters must be a JSON object.", "tools")
+        schema = {} if "type" in params else {"type": "object"}
+        if "type" not in params and "properties" not in params:
+            schema["properties"] = {}
+        for key, value in params.items():
+            schema[key] = value
+            if key == "type" and "properties" not in params:
+                schema["properties"] = {}
+        definitions.append({"type": "function", "function": {
+            "name": fn.get("name"), "description": fn.get("description") or "", "parameters": schema}})
+    return ("\nThe tool definition is:\n\n```json\n"
+            + json.dumps(definitions, ensure_ascii=False, separators=(",", ":")) + "\n```")
+
+
+def _ergo_tool_calls(calls, index):
+    out = []
+    for position, call in enumerate(calls):
+        where = f"messages.{index}.tool_calls.{position}"
+        fn = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
+            raise APIError(400, "A tool call needs a `function.name`.", f"{where}.function")
+        args = fn.get("arguments") or {}
+        if isinstance(args, str):   # an OpenAI client's JSON string, written as it is
+            name = json.dumps(fn["name"], ensure_ascii=False)
+            out.append(f'{ERGO_CALL_OPEN}{{"name":{name},"arguments":{args}}}{ERGO_CALL_CLOSE}')
+        else:
+            out.append(ERGO_CALL_OPEN + json.dumps({"name": fn["name"], "arguments": args},
+                                                   ensure_ascii=False, separators=(",", ":"))
+                       + ERGO_CALL_CLOSE)
+    return "".join(out)
+
+
+def render_chat_ergo(messages, enable_thinking=True, reasoning_effort=None, tools=None,
+                     tool_choice=None, add_generation_prompt=True):
+    """Ergo's chat template. The cue opens the reasoning block (`<ctrl1>`), as the template's
+    does; with thinking off the template closes it at once (`<ctrl1><ctrl2>`).
+
+    add_generation_prompt=False continues a trailing assistant turn: its past-turn render
+    minus the closing <ctrl100>, and no cue."""
+    if not isinstance(messages, list) or not messages:
+        raise APIError(400, "`messages` must be a non-empty array.", "messages")
+    if tool_choice in ("none",):
+        tools = None
+    if tools is not None and not isinstance(tools, list):
+        raise APIError(400, "`tools` must be an array.", "tools")
+    tools, forced = _forced_tools(tools, tool_choice)
+    pending_tools = None
+    if tools:
+        pending_tools = _ergo_tools(tools)
+        if forced:
+            pending_tools += forced_tool_instruction(forced)
+        elif tool_choice == "required":
+            pending_tools += TOOL_CHOICE_REQUIRED_INSTRUCTION
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise APIError(400, "Each message must be an object.", f"messages.{index}")
+        if message.get("role") not in ERGO_LABELS:
+            raise APIError(400, f"Unsupported role {message.get('role')!r}.", f"messages.{index}.role")
+    parts = []
+
+    def turn(message, index, closed=True):
+        nonlocal pending_tools
+        role = message["role"]
+        raw = message.get("content")
+        body = content_text(raw, f"messages.{index}.content") if raw is not None else ""
+        text = ("\n" if parts else "") + ERGO_LABELS[role] + ERGO_TURN
+        if role == "assistant":
+            reasoning = message.get("reasoning_content")
+            if reasoning is not None and not isinstance(reasoning, str):
+                raise APIError(400, "`reasoning_content` must be a string.",
+                               f"messages.{index}.reasoning_content")
+            text += ERGO_THINK_OPEN + (reasoning or "") + ERGO_THINK_CLOSE + body
+            calls = message.get("tool_calls")
+            if calls:
+                if not isinstance(calls, list):
+                    raise APIError(400, "`tool_calls` must be an array.",
+                                   f"messages.{index}.tool_calls")
+                text += _ergo_tool_calls(calls, index)
+        else:
+            text += body
+            if ERGO_LABELS[role] == "System" and pending_tools:
+                text += pending_tools
+                pending_tools = None
+        parts.append(text + (ERGO_END if closed else ""))
+
+    if not any(m["role"] in ("system", "developer") for m in messages):
+        turn({"role": "system", "content": ERGO_DEFAULT_SYSTEM}, -1)
+    last = len(messages) - 1
+    answered = set()
+    for index, message in enumerate(messages):
+        if index in answered:   # written right after the assistant turn it answers
+            continue
+        if message["role"] == "assistant" and not add_generation_prompt and index == last:
+            turn(message, index, closed=False)   # the open turn: no terminator, no cue
+            return "".join(parts)
+        turn(message, index)
+        calls = message.get("tool_calls") if message["role"] == "assistant" else None
+        if calls:
+            # The format has no call id: the n-th result answers the n-th call. The results
+            # that follow go in the order of the calls, then those that match no call.
+            results = []
+            for later in range(index + 1, len(messages)):
+                if messages[later]["role"] not in ("tool", "function"):
+                    break
+                results.append(later)
+            answered.update(results)
+            ids = []
+            for call in calls:
+                if isinstance(call, dict) and "id" in call and call["id"] not in ids:
+                    ids.append(call["id"])
+            for call_id in ids:
+                for later in results:
+                    if messages[later].get("tool_call_id") == call_id:
+                        turn(messages[later], later)
+            for later in results:
+                if messages[later].get("tool_call_id") not in ids:
+                    turn(messages[later], later)
+    if add_generation_prompt:
+        parts.append("\nAssistant" + ERGO_TURN + ERGO_THINK_OPEN + ("" if enable_thinking else ERGO_THINK_CLOSE))
+    return "".join(parts)
+
+
+def parse_ergo_tool_calls(reply, tools=None):
+    """Ergo's <ctrl3>{"name": ..., "arguments": {...}}<ctrl4> blocks back into OpenAI tool_calls;
+    the rest is the content. A block whose JSON does not parse (cut short by the token
+    budget), whose arguments are not an object, or whose name the request did not declare
+    stays text."""
+    reply = reply or ""
+    names = {_tool_function(t).get("name") for t in (tools or [])}
+    calls, content, pos = [], [], 0
+    while True:
+        i = reply.find(ERGO_CALL_OPEN, pos)
+        j = reply.find(ERGO_CALL_CLOSE, i) if i >= 0 else -1
+        if i < 0 or j < 0:
+            content.append(reply[pos:])
+            break
+        block = reply[i:j + len(ERGO_CALL_CLOSE)]
+        try:
+            obj = json.loads(reply[i + len(ERGO_CALL_OPEN):j], parse_constant=_reject_json_constant)
+        except (TypeError, ValueError, RecursionError):
+            obj = None
+        args = obj.get("arguments", {}) if isinstance(obj, dict) else None
+        if (not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or not isinstance(args, dict)
+                or not _json_shaped(args) or (tools and obj["name"] not in names)):
+            content.append(reply[pos:i] + block)
+        else:
+            content.append(reply[pos:i])
+            # compact, as the template writes a call back: the resent history matches the reply
+            calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                          "function": {"name": obj["name"], "arguments": json.dumps(
+                              args, ensure_ascii=False, allow_nan=False, separators=(",", ":"))}})
+        pos = j + len(ERGO_CALL_CLOSE)
+    return "".join(content).strip(), calls
+
+
 def render_chat_qwen38(messages, enable_thinking=True, reasoning_effort=None, tools=None,
                        tool_choice=None, add_generation_prompt=True):
     """Text-only Qwen3.8 chat-template subset with native reasoning hints.
@@ -5421,12 +5608,12 @@ def render_chat_mistral_large4(messages, enable_thinking=True, reasoning_effort=
     return "".join(out)
 
 
-def ml4_think_filter(on_text):
+def ml4_think_filter(on_text, marks=((ML4_THINK_OPEN, THINK_OPEN), (ML4_THINK_CLOSE, THINK_CLOSE))):
     """Mistral-Large-4's [THINK] / [/THINK] in the engine's text as <think> / </think>, the
-    markers the reasoning splitters read; a tail that may be the start of one waits for the
-    next piece. feed(text, final) returns nothing; on_text gets the translated text."""
+    markers the reasoning splitters read (Ergo's <ctrl1> / <ctrl2> too, given as `marks`); a
+    tail that may be the start of one waits for the next piece. feed(text, final) returns
+    nothing; on_text gets the translated text."""
     held = [""]
-    marks = ((ML4_THINK_OPEN, THINK_OPEN), (ML4_THINK_CLOSE, THINK_CLOSE))
 
     def feed(text, final=False):
         buf = held[0] + text
@@ -6068,7 +6255,7 @@ class Hy4FlashStreamSplit:
 # on by default, and a family without its open-turn shape yet must not start rejecting requests
 # nobody opted into. Each renderer adds itself here in the same commit that derives its shape.
 CONTINUATION_FAMILIES = {"glm53", "qwen38", "qwen36", "glm", "olmoe", "deepseek_v4", "inkling",
-                         "kimi", "deepseek_v41", "mimo", "hy4_flash"}
+                         "kimi", "deepseek_v41", "mimo", "hy4_flash", "ergo"}
 
 
 _CPU_LAST = {}
@@ -6270,11 +6457,11 @@ def lift_chat_template_kwargs(body):
 def default_reasoning_effort():
     """The reasoning_effort of a chat request that names neither reasoning_effort nor
     enable_thinking: Qwen3.8's, Muse Spark's and the full GLM-5.3's templates think at their
-    maximum unless told, MiMo-V2.6's and LFM3's think too; the other families keep the older
+    maximum unless told, MiMo-V2.6's, Ergo's and LFM3's think too; the other families keep the older
     opt-in default (none), which COLI_THINK=1 turns on for all of them."""
     if chat_flavor() in ("qwen38", "muse", "glm53_full"):
         return "xhigh"
-    if ARCH == "mimo" or chat_flavor() in ("lfm3", "qwen4") or os.environ.get("COLI_THINK", "0") == "1":
+    if ARCH in ("mimo", "ergo") or chat_flavor() in ("lfm3", "qwen4") or os.environ.get("COLI_THINK", "0") == "1":
         return "high"
     return None
 
@@ -6369,6 +6556,9 @@ def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None,
                                  tool_choice, add_generation_prompt)
     if ARCH == "mimo":
         return render_chat_mimo(messages, enable_thinking, reasoning_effort, tools,
+                                tool_choice, add_generation_prompt)
+    if ARCH == "ergo":
+        return render_chat_ergo(messages, enable_thinking, reasoning_effort, tools,
                                 tool_choice, add_generation_prompt)
     if ARCH == "hy4_flash":
         return render_chat_hy4_flash(messages, tools=tools, reasoning_effort=reasoning_effort,
@@ -7870,8 +8060,8 @@ def cap_for_arch(arch, cap, env=None, model=None):
     # Inkling the same: its eight legacy slots read nearly every routed expert of a step
     # (Inkling-2 routes eight) from the page cache on a model the RAM holds whole (Inkling-2-Mini
     # at 17.6 GB: 4.3 tok/s of decode on the CPU, 28% of the time in the copies)
-    if arch in ("deepseek_v41", "mimo", "qwen36", "qwen38", "inkling") and model is not None:
-        # V4.1, MiMo, Qwen3.6 and Qwen3.8 only read their argv cap, not RAM_GB.
+    if arch in ("deepseek_v41", "mimo", "ergo", "qwen36", "qwen38", "inkling") and model is not None:
+        # V4.1, MiMo, Ergo, Qwen3.6 and Qwen3.8 only read their argv cap, not RAM_GB.
         # Without --auto-tier the legacy eight slots silently discarded both --ram
         # and RAM_GB (#1666), and Qwen3.8's implicit one slot, Qwen3.6's eight, left
         # a `coli web` or `coli serve` without --cap or a tune profile reading
@@ -7888,7 +8078,7 @@ def cap_for_arch(arch, cap, env=None, model=None):
                               gpu_indices=[])
             slots = plan["tiers"]["ram"]["cache_slots_per_layer"]
         except (OSError, ValueError, KeyError, TypeError) as error:
-            if arch in ("deepseek_v41", "mimo"):
+            if arch in ("deepseek_v41", "mimo", "ergo"):
                 raise
             # The Qwen engines ran on their implicit cap before the plan was
             # applied: a model the planner cannot read still starts as before,
@@ -8999,6 +9189,10 @@ class Engine:
         if chat_flavor() == "mistral_large4":   # [THINK] as <think> before every splitter
             ml4_feed = ml4_think_filter(on_text)
             on_text = lambda text, _feed=ml4_feed: _feed(text)
+        elif ARCH == "ergo":   # <ctrl1> / <ctrl2> as <think> / </think>, the same way
+            ml4_feed = ml4_think_filter(on_text, ((ERGO_THINK_OPEN, THINK_OPEN),
+                                                  (ERGO_THINK_CLOSE, THINK_CLOSE)))
+            on_text = lambda text, _feed=ml4_feed: _feed(text)
 
         def decode(data):
             text = decoder.decode(data)
@@ -9222,7 +9416,7 @@ class Engine:
                 tail = decoder.decode(b"", final=True)
                 if tail:
                     on_text(tail)
-                if chat_flavor() == "mistral_large4":
+                if chat_flavor() == "mistral_large4" or ARCH == "ergo":
                     ml4_feed("", True)   # what waited as a possible marker's start
                 tool_tail = tool_decoder.decode(b"", final=True)
                 if tool_tail and on_tool is not None:
@@ -11689,7 +11883,7 @@ class APIHandler(BaseHTTPRequestHandler):
         model_decides = kind in (None, "adaptive")
         enable_thinking = kind == "enabled"
         if not enable_thinking and model_decides:
-            if chat_flavor() in ("qwen38", "qwen4", "lfm3") or ARCH == "mimo":
+            if chat_flavor() in ("qwen38", "qwen4", "lfm3") or ARCH in ("mimo", "ergo"):
                 enable_thinking = True
             elif os.environ.get("COLI_THINK", "0") == "1":
                 enable_thinking = True

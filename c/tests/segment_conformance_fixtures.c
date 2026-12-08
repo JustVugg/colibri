@@ -143,6 +143,14 @@ static const ColiSegmentConformanceFixture g_fixtures[] = {
             COLI_SEGMENT_FIXTURE_VISION_TOWER,
         3, 8, 6, 64, UINT32_C(0x4d494d4f),
     },
+    {
+        "ergo", "Ergo", "fixture/ergo-kv-ring-v1",
+        "global-attention KV (no position embedding) + sliding-window KV ring",
+        "tools/make_ergo_tiny.py",
+        COLI_SEGMENT_FIXTURE_KV |
+            COLI_SEGMENT_FIXTURE_SLIDING_RING,
+        2, 8, 5, 64, UINT32_C(0x4552474f),
+    },
 };
 
 static int fail(char *error, size_t error_size, const char *message) {
@@ -396,6 +404,7 @@ DECLARE_OPEN_WRAPPER(deepseek_v4, 7)
 DECLARE_OPEN_WRAPPER(deepseek_v41, 8)
 DECLARE_OPEN_WRAPPER(hy4_flash, 9)
 DECLARE_OPEN_WRAPPER(mimo, 10)
+DECLARE_OPEN_WRAPPER(ergo, 11)
 
 #define FIXTURE_ADAPTER(name)                                                  \
     {                                                                          \
@@ -424,6 +433,7 @@ static const ColiSegmentAdapter g_adapters[] = {
     FIXTURE_ADAPTER(deepseek_v41),
     FIXTURE_ADAPTER(hy4_flash),
     FIXTURE_ADAPTER(mimo),
+    FIXTURE_ADAPTER(ergo),
 };
 
 int coli_segment_conformance_register_fixtures(void) {

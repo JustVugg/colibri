@@ -1,0 +1,9 @@
+tag	block	arm	domain	ngen	rc	wall_s	tok_s	hit_pct	ppl	GB_read	reads_s	expmm_s	shared/attn_s
+001_F1_ov0_prose	F1	ov0	prose	48	0	228	0.552	60.3	6.4217	334.95	51.91	29.00	1.82/2.67
+002_F1_dflt_prose	F1	dflt	prose	48	0	196	0.698	60.3	6.4217	334.95	26.06	36.89	1.78/2.51
+003_F1_dflt_prose	F1	dflt	prose	48	0	195	0.688	60.3	6.4217	334.95	26.01	37.81	1.80/2.52
+004_F1_ov0_prose	F1	ov0	prose	48	0	228	0.552	60.3	6.4217	334.95	51.91	29.00	1.82/2.66
+005_F1_ov0_prose	F1	ov0	prose	48	0	229	0.554	60.3	6.4217	334.95	51.99	28.47	1.81/2.68
+006_F1_dflt_prose	F1	dflt	prose	48	0	195	0.687	60.3	6.4217	334.95	25.91	38.04	1.80/2.54
+007_F1_dflt_prose	F1	dflt	prose	48	0	196	0.692	60.3	6.4217	334.95	25.80	37.72	1.80/2.50
+008_F1_ov0_prose	F1	ov0	prose	48	0	229	0.554	60.3	6.4217	334.95	51.95	28.63	1.81/2.68

@@ -3716,7 +3716,7 @@ CHAT_CONTEXT_AGENT_SHARE = 0.25
 # so the step counts it beside the state. DeepSeek V4.1 prefills a prompt in one
 # forward, about 200 KB a token: on a 64 GB box the 262144 the state alone allowed
 # took 53.7 GB of workspace, left the cache no slot, and `coli serve` did not start.
-CHAT_CONTEXT_WORKSPACE = ("deepseek_v41", "mimo")
+CHAT_CONTEXT_WORKSPACE = ("deepseek_v41", "mimo", "ergo")
 
 
 def chat_context(model, env=None, kv_slots=1, available=None):
@@ -3730,7 +3730,7 @@ def chat_context(model, env=None, kv_slots=1, available=None):
     limits = family.limits
     if family.modality != "text" or checkpoint_decides(resolved) or not limits.context_env:
         return None, "not a chat model"
-    for name in (limits.context_env,) + (("MIMO_CTX",) if family.id == "mimo" else ()):
+    for name in (limits.context_env,) + {"mimo": ("MIMO_CTX",), "ergo": ("ERGO_CTX",)}.get(family.id, ()):
         if env.get(name):
             return None, f"{name} is set"
     ram = env.get("RAM_GB", "")

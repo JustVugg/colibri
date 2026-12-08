@@ -633,7 +633,7 @@ jobs:
         run: |
           cd c
           rc=0
-          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash mimo qwenimage laya gliner_decide"
+          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash mimo ergo qwenimage laya gliner_decide"
           if [ "${{ matrix.v4 }}" = "1" ]; then ENGINES="$ENGINES deepseek-v4"; fi
           # -j: deepseek-v4 is a dozen units, and the macOS and Windows runners have the cores
           # (one engine a call, so a failure still names its engine)
@@ -2406,6 +2406,9 @@ jobs:
           make mimo.exe CUDA_DLL=1
           test -f mimo.exe || { echo "mimo CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "mimo.exe built against the DLL loader"
+          make ergo.exe CUDA_DLL=1
+          test -f ergo.exe || { echo "ergo CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
+          echo "ergo.exe built against the DLL loader"
           make inkling.exe CUDA_DLL=1
           test -f inkling.exe || { echo "inkling CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "inkling.exe built against the DLL loader"
@@ -2479,6 +2482,7 @@ jobs:
             c/deepseek_v41.exe
             c/hy4_flash.exe
             c/mimo.exe
+            c/ergo.exe
             c/inkling.exe
             c/olmoe.exe
             c/laya.exe
