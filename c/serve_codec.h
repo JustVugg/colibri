@@ -525,6 +525,14 @@ static inline int coli_serve_write_error(FILE *output, const char *id, const cha
     return fputc('\n', output) != EOF && fflush(output) == 0;
 }
 
+static inline int coli_serve_clamp_cached_tokens(int cached_tokens, int prompt_tokens)
+{
+    int cached = cached_tokens < 0 ? 0 : cached_tokens;
+    if (prompt_tokens >= 0 && cached > prompt_tokens)
+        cached = prompt_tokens;
+    return cached;
+}
+
 static inline int coli_serve_write_done(
     FILE *output, const char *id, const ColiServeDone *done)
 {
@@ -532,6 +540,18 @@ static inline int coli_serve_write_done(
                 done->completion_tokens, done->tokens_per_second,
                 done->cache_hit_percent, done->rss_gb, done->prompt_tokens,
                 done->length_limited) < 0)
+        return 0;
+    return fflush(output) == 0;
+}
+
+static inline int coli_serve_write_done_cached(
+    FILE *output, const char *id, const ColiServeDone *done, int cached_tokens)
+{
+    if (fprintf(output, "DONE %s STAT %d %.3f %.1f %.2f %d %d cached=%d\n", id,
+                done->completion_tokens, done->tokens_per_second,
+                done->cache_hit_percent, done->rss_gb, done->prompt_tokens,
+                done->length_limited,
+                coli_serve_clamp_cached_tokens(cached_tokens, done->prompt_tokens)) < 0)
         return 0;
     return fflush(output) == 0;
 }
@@ -558,6 +578,19 @@ static inline int coli_serve_format_done(
                          done->completion_tokens, done->tokens_per_second,
                          done->cache_hit_percent, done->rss_gb,
                          done->prompt_tokens, done->length_limited);
+    return count >= 0 && (size_t)count < capacity ? count : -1;
+}
+
+static inline int coli_serve_format_done_cached(
+    char *output, size_t capacity, const char *id, const ColiServeDone *done,
+    int cached_tokens)
+{
+    int count = snprintf(output, capacity,
+                         "DONE %s STAT %d %.3f %.1f %.2f %d %d cached=%d\n", id,
+                         done->completion_tokens, done->tokens_per_second,
+                         done->cache_hit_percent, done->rss_gb,
+                         done->prompt_tokens, done->length_limited,
+                         coli_serve_clamp_cached_tokens(cached_tokens, done->prompt_tokens));
     return count >= 0 && (size_t)count < capacity ? count : -1;
 }
 

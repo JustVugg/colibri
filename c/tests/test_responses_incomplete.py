@@ -50,6 +50,20 @@ class IncompleteResponseTest(unittest.TestCase):
                 self.assertEqual(last["response"]["status"], "completed")
                 self.assertNotIn("incomplete_details", last["response"])
 
+    def test_cached_tokens_propagated_to_input_tokens_details(self):
+        e = shim.Events("model", set())
+        e.chunk({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]})
+        e.chunk({"choices": [], "usage": {
+            "prompt_tokens": 12, "completion_tokens": 2,
+            "prompt_tokens_details": {"cached_tokens": 9},
+        }})
+        events = [json.loads(line[6:]) for line in e.finish().splitlines() if line.startswith("data: ")]
+        for response in (events[-1]["response"], e.response("completed")):
+            self.assertEqual(response["usage"]["input_tokens"], 12)
+            self.assertEqual(response["usage"]["input_tokens_details"], {"cached_tokens": 9})
+            self.assertEqual(response["usage"]["output_tokens"], 2)
+            self.assertEqual(response["usage"]["total_tokens"], 14)
+
 
 if __name__ == "__main__":
     unittest.main()

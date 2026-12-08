@@ -6291,10 +6291,10 @@ static int g53_turn_finish(GModel *m, Tok *tokenizer, G53Turn *t) {
                    m->t_attn - t->s_attn, m->t_head - t->s_head,
                    (unsigned long long)(m->forwards - t->s_fw));
     }
-    serve_line("DONE %llu STAT %d %.2f %.1f %.1f %d %d\n", q->id, t->emitted,
+    serve_line("DONE %llu STAT %d %.2f %.1f %.1f %d %d cached=%d\n", q->id, t->emitted,
                elapsed > 0 ? t->emitted / elapsed : 0.0,
                m->miss + m->hits ? 100.0 * m->hits / (double)(m->hits + m->miss) : 0.0,
-               rss_gb(), t->prompt_tokens, t->limited);
+               rss_gb(), t->prompt_tokens, t->limited, t->reused);
     if (t->emitted > 0)   /* the turn's disk: the layers' wait for expert reads (fetch-ahead's included), the reads */
         fprintf(stderr, "[glm53] disk: %.2f ms a token waited, %.2f expert reads a token (prompt included)\n",
                 1e3 * (m->t_disk - t->s_disk) / t->emitted, (double)(m->miss - t->s_miss) / t->emitted);

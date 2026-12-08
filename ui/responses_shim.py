@@ -159,7 +159,9 @@ class Events:
         if status in ("completed", "incomplete"):
             u = self.usage or {}
             pt, ct = int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
-            r["usage"] = {"input_tokens": pt, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": ct,
+            details = u.get("prompt_tokens_details")
+            cached = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
+            r["usage"] = {"input_tokens": pt, "input_tokens_details": {"cached_tokens": cached}, "output_tokens": ct,
                           "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": pt + ct}
         return r
 
@@ -416,6 +418,13 @@ def serve(h, backend, auth=None):
                                 count = usage.get(field)
                                 if count is not None and (type(count) is not int or count < 0):
                                     raise ValueError("invalid upstream " + field)
+                            details = usage.get("prompt_tokens_details")
+                            if details is not None:
+                                if not isinstance(details, dict):
+                                    raise ValueError("invalid upstream prompt_tokens_details")
+                                cached = details.get("cached_tokens")
+                                if cached is not None and (type(cached) is not int or cached < 0):
+                                    raise ValueError("invalid upstream cached_tokens")
                         send(ev.chunk(chunk))
                     if not done or not finished:
                         raise ValueError("upstream stream ended before completion")
