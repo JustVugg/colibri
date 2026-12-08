@@ -1057,7 +1057,7 @@ static int ink2df_prepare(Model *m, Ink2CuChain *ch, int rows) {
         if (mt->df_failed) return 0;
         mt->df_failed = 1;
         d = calloc(1, sizeof *d); mc = calloc(1, sizeof *mc);
-        if (!d || !mc || !df_load(d, mt->df_dir, c->hidden, c->vocab, g_ink_cuda_dev, ch->t_lm, ink2df_embed, m)) {
+        if (!d || !mc || !df_load(d, mt->df_dir, c->hidden, c->vocab, g_ink_cuda_dev, ch->t_lm, ink2df_embed, m, c->n_layers, 0)) {
             free(d); free(mc);
             fprintf(stderr, "[CUDA] INK2_DFLASH: no drafter\n");
             return 0;
@@ -1151,8 +1151,9 @@ static int ink2mcc_head_up(Model *m, Ink2Mtp *mt, Ink2Mcc *mc) {
         memcpy(wh + (int64_t)o * D, row + 2 * R, (size_t)D * 4);
         memcpy(we + (int64_t)o * W + R, row + 2 * R + D, (size_t)D * 4);
     }
+    Ink2CuChain *ch = ink2cc_of(m);
     ColiCudaTensor *twe = NULL;
-    int ok = ink2cc_f32(&mc->hwh, wh, D, 3 * R) && ink2cc_f32(&twe, we, W, 3 * R) &&
+    int ok = ch && ink2cc_f32(ch, &mc->hwh, wh, D, 3 * R) && ink2cc_f32(ch, &twe, we, W, 3 * R) &&
              (mc->hws = cc_buf((size_t)3 * R * R * 4, CC_DEV)) && (mc->hhout = cc_buf((size_t)D * R * 4, CC_DEV)) &&
              (mc->hrb = cc_buf((size_t)3 * R * 4, CC_DEV)) && (mc->hhb = cc_buf((size_t)D * 4, CC_DEV)) &&
              (mc->htab = cc_buf((size_t)V * 3 * R * 4, CC_DEV)) && (mc->hs[0] = cc_buf((size_t)R * 4, CC_DEV)) &&
@@ -1639,7 +1640,7 @@ static int ink2mcc_step(Model *m, int tok, int t, int *out) {
         if (ch->failed) { free(x); free(lg); return ink2m_plain(m, tok, t, out); }
         float *vl = falloc((int64_t)n * V);
         ch->vrows = n; ch->vlog = vl;
-        const int took = ink2cc_forward(m, x, n, t, 0, lg);
+        const int took = ink2cc_forward(m, x, NULL, n, t, 0, lg);
         ch->vrows = 0; ch->vlog = NULL;
         if (took != 1) { free(x); free(lg); free(vl); return ink2m_plain(m, tok, t, out); }
         for (int r = 0; r < n; r++) {
@@ -1682,7 +1683,7 @@ static int ink2mcc_step(Model *m, int tok, int t, int *out) {
                 ink2cc_fatal("the device failed during a verify's rollback");
             }
             if (mc) { mc->pendn -= n - (a + 1) < mc->pendn ? n - (a + 1) : mc->pendn; mc->rollbacks++; }   /* the rejected rows' captures */
-        } else if (!ink2mcc_restore(m, t, n) || ink2cc_forward(m, x, a + 1, t, 0, lg) != 1) {
+        } else if (!ink2mcc_restore(m, t, n) || ink2cc_forward(m, x, NULL, a + 1, t, 0, lg) != 1) {
             if (!cc_lost()) cc_finish();
             ink2cc_recover(m, t + a + 1);
         }

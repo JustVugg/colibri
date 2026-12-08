@@ -1947,7 +1947,7 @@ static int ink2cc_dmoe(Ink2CuChain *ch, Model *m, int rows) {
      * reserve on-demand pf_* buffers without moving decode dm_* addresses; requires lazy K/V (!ch->conv || ch->q8_kv)
      * since ch->kvl only holds ch->dm_rows rows. */
     if (ch->conv && !ch->q8_kv) return 0;
-    const int gguf_rows = ink2cc_dm_rows_want() && (cc_ink2_caps() & CC_INK2_MOE_ROWS);
+    const int gguf_rows = ink2cc_moe_rows_want(0) && (cc_ink2_caps() & CC_INK2_MOE_ROWS);
     for (int i = 0; i < L; i++) {
         if (!ch->dm_on[i]) return 0;
         if (ch->dm_fmt[i] != 4 && !(gguf_rows && ch->dm_fmt[i] >= 100)) return 0;
@@ -2865,7 +2865,7 @@ lost:   /* a frame failed: the device is gone (or would not take a command); the
         ch->mx_rows = NULL;
         g_cu_chain = 0; ch->failed = 1;
         fprintf(stderr, "[CUDA] inkling2 chain: a frame of a %d-conversation step failed; the CPU runs from here on\n", S);
-        ink2cc_mux_lost(m);
+        ink2cc_mux_stop(m, S, pos_base);
         return 0;
     }
     ink2cc_recover(m, pos_base);
