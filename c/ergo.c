@@ -770,9 +770,10 @@ static void experts_ensure(Model *m, int li, const int *want, int n, Slot **out)
         int best = -1;
         if (lc->n < lc->cap) best = lc->n++;
         else best = slot_victim(lc, stamp);
-        if (best < 0) {   /* every slot this step does not use is still being read ahead: wait for one */
+        if (best < 0) {   /* every slot this step does not use was being read ahead: wait for one (it may have
+                           * landed since slot_victim looked: then it is free, and taken as it is) */
             for (int s = 0; s < lc->n && best < 0; s++)
-                if (lc->s[s].used < stamp && __atomic_load_n(&lc->s[s].loading, __ATOMIC_ACQUIRE)) {
+                if (lc->s[s].used < stamp) {
                     while (__atomic_load_n(&lc->s[s].loading, __ATOMIC_ACQUIRE)) sched_yield();
                     best = s;
                 }
