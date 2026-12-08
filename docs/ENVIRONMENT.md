@@ -997,6 +997,42 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `PF_AHEAD` | on | qwen36 with a GGUF: while a prompt step computes a chunk of experts, the PILOT pool reads the next chunk's misses (`PF_CHUNK`). `0`: off. |
 | `PILOT_THREADS` | `1` | qwen36: the threads of the PILOT prefetch pool, which share its queue (clamped to [1, 16]). |
 
+## Ergo engine (`ergo`)
+
+[Amazon Ergo](ergo.md), read from its MXFP4 release as it is.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ERGO_DENSE_BITS` | 8 | Ergo: 8 keeps the dense weights as int8 per row (Ergo's dense part is 37 GiB at BF16), not exact; 0 keeps them as released (BF16), exact; 32 is f32, the oracle's configuration. |
+| `ERGO_READ_THREADS` | 8 | Ergo: parallel expert reads per layer. |
+| `ERGO_PREFETCH` | 1 | Ergo, decode: once a layer's attention is done, the next MoE layer's router scores the residual and its likely experts that are neither on the card nor in RAM are read on threads of their own while this layer's experts compute; the next layer waits for one still in flight. 0: off. |
+| `ERGO_PREFETCH_K` | 8 | Ergo: experts read ahead a layer, at most half the layer's slots. |
+| `ERGO_PREFETCH_THREADS` | 4 | Ergo: the read-ahead's threads. |
+| `ERGO_PRELOAD` | 1 | Ergo: a GGUF that lists its calibrated hottest experts (antirez's DwarfStar GGUF, `expert_preload_order` in the imported config) has them read into the caches at startup, up to each layer's slots; 0 starts cold. |
+| `ERGO_PROF` | 0 | Ergo: 1 prints at the end where a decode token's time went, piece by piece (q/k/v, the attention, o, the routed and shared experts, the read-ahead, the head), in ms a token. |
+| `ERGO_SPEC` | 1 | Ergo: drafts from the context. When the tokens just read end in a run of at least `ERGO_SPEC_MIN` that occurred before, what followed it is verified in one forward with the next token, each draft token taken while the model would have produced it (greedy: its argmax; sampled: drawn with its probability, the next token from the rest of the distribution on a refusal), the state wound back past the first refused one. How many to verify is chosen per step from the measured cost of a row more and the share of drafts taken after runs of that length, so prose rarely drafts and a reply that copies its context (code edited, a document quoted) takes long runs. 0: off; 2 verifies every draft whole (the tests). Not with logprobs. |
+| `ERGO_SPEC_K` | 8 | Ergo: the most draft tokens a step verifies (1..15). |
+| `ERGO_SPEC_MIN` | 3 | Ergo: the shortest earlier run that starts a draft (1..8). |
+| `ERGO_DIRECT` | 1 | Ergo: 0 reads the experts through the page cache instead of `O_DIRECT`. |
+| `ERGO_CHUNK` | 2048 | Ergo: prompt tokens per prefill block; each block reads nearly every routed expert of a layer once (about 318 GB of antirez's GGUF): 801 tokens with CUDA took 404 s in blocks of 64, 253 s in 256, 223 s in 512. A block's MoE buffers take about 0.7 MB a token. |
+| `ERGO_CTX` | `CTX`, else 8192 | Ergo: context the KV cache is sized for, capped by the checkpoint. |
+| `ERGO_GPU_EXPERTS` | 1 | Ergo with `COLI_CUDA=1`: the CUDA expert tier, whole experts in the card memory the dense matrices leave (the GGUF's calibrated order first); a step's experts the card holds run there, and a share of the others is copied over the bus and computed by the card beside the CPU, the share following which side waited. 0: off. GGUF experts of one type across the layers only. |
+| `ERGO_GPU_EXPERT_GB` | the card's free memory less `ERGO_GPU_RESERVE_MB` | Ergo: the CUDA expert tier's size in GB at most. |
+| `ERGO_CUDA_STREAM_SLOTS` | 16 | Ergo, the CUDA expert tier: the slots the streamed experts go through; the others keep their residents (an LRU over every slot lost them to the stream within a token). |
+| `ERGO_CUDA_Q8` | 1 | Ergo, CUDA: the dense int8 rows go to the card as Q8_0 blocks (the same codes, the row's scale in each block of 32), whose kernels have a tiled GEMM for a prompt block's rows; CUDA's int8 kernel runs a block per output and input row and read a matrix 512 times for a block of 512. 0: the int8 kernel. |
+| `ERGO_CUDA_CHAIN` | 1 | Ergo, CUDA: a step of up to `ERGO_CUDA_CHAIN_ROWS` rows (a decode token) runs a layer at a time on the card's chain, the residual stream staying there, the host taking the attention over its KV cache and the routed experts, the shared expert beside them (ergo_cuchain.h); it needs every dense matrix and router on the card. 0: the per-matrix path, a host round trip a matrix. |
+| `ERGO_CUDA_CHAIN_ROWS` | 16 | Ergo, CUDA: the most rows a step the chain takes (1..64); a longer one (a prompt block) runs on the per-matrix path, its GEMMs sharing each weight load across the rows. |
+| `ERGO_CUDA_PIN` | 1 | Ergo: page-lock a RAM slot before the card's first copy from it (the bus's full rate); 0 copies from pageable memory. |
+| `ERGO_GPU_HOST` | 0 | Ergo with `COLI_CUDA=1` or `COLI_VULKAN=1`: 1 keeps the host copies of the dense matrices the card holds (by default they are dropped and their RAM goes to the experts' cache). |
+| `ERGO_GPU_RESERVE_MB` | 1024 | Ergo with `COLI_CUDA=1` or `COLI_VULKAN=1`: card memory left free when the dense matrices go up (each layer's attention and shared expert first, then the dense MLP and the head). |
+| `ERGO_CAP` | from free RAM | Ergo: expert cache slots per layer when no argument gives one; unset, what RAM has free once the dense part is loaded (on the card with `COLI_CUDA=1`), less the KV cache and 6 GB, at most 64; never below one routing step. |
+| `ERGO_LAYERS` | unset | Ergo, checking: only the first N layers, then the final norm and the head (a truncated model compared with transformers on the real weights), never an answer. |
+| `ERGO_LOGITS` | unset | Ergo, oracle: dump every prompt position's logits (f32) to this file. |
+| `ERGO_TRACE` | unset | Ergo, oracle: dump the residual after every sublayer of the first block. |
+| `ERGO_EVICT` | `lru` | Ergo: which RAM slot gives way to a missing expert: the least recently used, or `heat`: the coldest (each use adds 1, halving every `ERGO_HEAT_HALF` lookups of the layer), so an expert a conversation keeps returning to outlives one it met once. |
+| `ERGO_HEAT_HALF` | 32 | Ergo with `ERGO_EVICT=heat`: the lookups of a layer over which a slot's heat halves. |
+| `ERGO_DIRS` | unset | Ergo: extra directories holding shards. |
+
 ## OLMoE engine (`olmoe`)
 
 Read **only** by `c/olmoe.c`. This is the sister engine used for streaming-cache research, so most of these are experiment knobs.

@@ -2924,6 +2924,9 @@ __global__ static void cc_ew_k(float *__restrict__ y, const float *__restrict__ 
     } else if (p.op == 13) {   /* Inkling-2-Mini's loop gate, ink2_loop_gate's last line: y may be c */
         float h = c[p.c_off + i];
         y[p.y_off + i] = (1.f - tanhf(a[p.a_off + i])) * h + tanhf(b[p.b_off + i]) * e[p.e_off + i];
+    } else if (p.op == 15) {   /* Ergo's relu(x)^2 (ergo.c relu2) */
+        float v = a[p.a_off + i];
+        y[p.y_off + i] = v > 0.f ? v * v : 0.f;
     } else if (p.op == 14) {   /* fused CC_EW_COMBINE + CC_EW_HC_APPLY */
         int W = p.C * p.D;
         int r = (int)(i / W), rem = (int)(i - (long long)r * W), k = rem / p.D, d = rem - k * p.D;
@@ -4836,6 +4839,7 @@ static int cc_ew(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *
     case CC_EW_RESGATE: if (!a || !b || !cb || !e || p->D < 1) return 0; break;
     case CC_EW_HEADGATE: if (!a || !b || p->D < 1) return 0; break;   /* LFM3's gate a head (cc_lfm3) */
     case CC_EW_LOOPGATE: if (!a || !b || !cb || !e) return 0; break;  /* Inkling-2-Mini's loop gate */
+    case CC_EW_RELU2: if (!a) return 0; break;                        /* Ergo's MLPs */
     case CC_EW_COMBINE_HC_APPLY:
         if (!a || p->D < 1 || p->C < 1) return 0;
         if ((p->flags & 1) && !b) return 0;
@@ -5330,7 +5334,8 @@ static int cc_attn_w(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
     return cc_attn_w2(q, kc, vc, o, gate, snk, w, 0);
 }
 
-static int cc_muse(void) { return 1; }   /* the norm's PRESCALE, ew's SIGMUL and RESGATE */
+static int cc_muse(void) { return 1; }
+static int cc_ergo(void) { return 1; }   /* ew's CC_EW_RELU2 */   /* the norm's PRESCALE, ew's SIGMUL and RESGATE */
 static int cc_kv16(void) { return 1; }   /* ew's F16 */
 static int cc_lfm3(void) { return 1; }   /* dnconv's order 2, ew's HEADGATE */
 static int cc_pick_launch(CcCtx *c, const float *lg, void *out, int n, int rows) {
@@ -5876,5 +5881,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_vae,
     cc_ds_round, cc_ds_swiglu,
     cc_hy4_hc, cc_hy4_engram, cc_hy4_rope, cc_hy4_kv, cc_hy4_put, cc_hy4_pool, cc_hy4_sel, cc_hy4_attn,
+    cc_ergo,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

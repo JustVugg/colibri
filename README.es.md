@@ -255,6 +255,7 @@ la decide el disco: un NVMe rápido es lo que más ayuda)
 | **GLM-5.3-Flash** (321B): visión y herramientas | 328 GB, convertidos shard a shard en 195 GB | 25 GB | CUDA, Vulkan | unos 20 s por token en caliente, 44 s en frío (6 núcleos, 25 GB, disco normal) |
 | **DeepSeek V4.1 Flash** (552B): visión y herramientas, sin conversión sino una preparación única | 510 GB | unos 18 GB más la caché de expertos (24.8 GB en el pico con 8 por capa) | Vulkan | 0.21-0.24 tok/s (servidor CPU de 16 hilos que retiene el 68% de los expertos) |
 | **Hy4-Flash** | 220B-A12B | LatentMoE + Gated-MLA/DSA + SWA + iHC + Engram (hy4_flash, int4g64 / GGUF) |
+| **Ergo** | 1.1T-A55B | GQA, sliding window + global NoPE layers, relu² MoE with per-expert norms (ergo, the MXFP4 release as it is / GGUF, CPU and CUDA) |
 
 <a id="from-a-gguf"></a>
 

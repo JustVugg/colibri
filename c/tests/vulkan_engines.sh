@@ -1336,6 +1336,16 @@ family_hy4() {
     $PY tests/hy4_flash_oracle_harness.py --binary ./hy4_flash --fixture ./hy4_tiny
 }
 
+# Amazon Ergo: the dense matrices on the device (the routed experts stay the CPU's on Vulkan), the
+# tiny model's tokens against transformers' own (ref.json), as on the CPU
+family_ergo() {
+  make ergo VK=1
+  $PY tools/make_ergo_tiny.py --output ./ergo_tiny --force
+  $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
+  COLI_VULKAN=1 USAGE_SAVE=0 ERGO_EXPECT_LOG="[ergo] Vulkan: 17 of 17 dense matrices on the card" \
+    $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
+}
+
 family_kimi() {
   make kimi_k3 VK=1
   $PY tools/make_kimi_k3_tiny.py --output ./kimi_k3_tiny --force
@@ -5225,7 +5235,8 @@ case "${1:-}" in
   deepseek)       family_deepseek ;;
   deepseek-sanitize) family_deepseek_sanitize ;;
   kimi)           family_kimi ;;
-  hy4)            family_hy4 ;;
+  hy4)            family_hy4; family_ergo ;;
+  ergo)           family_ergo ;;
   kimi-mimo-sanitize) family_kimi_mimo_sanitize ;;
   mimo-chain)     family_mimo_chain ;;
   mimo-chain-sanitize) family_mimo_chain_sanitize ;;
@@ -5286,5 +5297,5 @@ case "${1:-}" in
   partial-*)      g=${1#partial-}; fn=ptl_family_${g//-/_}
                   declare -F "$fn" >/dev/null || { echo "no partial-chain group ${g}" >&2; exit 2; }
                   "$fn" ;;
-  *) echo "usage: $0 mux|mux-sanitize|mux-deepseek|mux-deepseek-sanitize|decide|decide-sanitize|staged|<family>-staged|shader|qwen|qwen-sanitize|inkling-olmoe|inkling-olmoe-sanitize|inkling2|mimo-qwenimage|deepseek|deepseek-sanitize|kimi|hy4|kimi-mimo-sanitize|glm|glm-sanitize|qwen-chain|qwen-chain-sanitize|qwen-spec|qwen-spec-sanitize|mimo-chain|mimo-chain-sanitize|inkling-olmoe-chain|inkling-olmoe-chain-sanitize|glm-chain|glm-chain-sanitize|kimi-chain|kimi-chain-sanitize|deepseek-chain|deepseek-chain-sanitize|dense-only-<group>[-sanitize]|partial-<group>[-sanitize]|prefill-qwen|prefill-qwen-sanitize|prefill-inkling-olmoe|prefill-mimo-kimi|prefill-glm|prefill-deepseek|kv-split|kv-split-sanitize|kv-split-cold|kv-split-cold-sanitize|layers-dev2[-mla|-deepseek][-sanitize]|layers-dev2-<engine>|kv-split-deepseek|kv-split-deepseek-sanitize|dev2|dev2-deepseek-kimi-mimo|dev2-sanitize" >&2; exit 2 ;;
+  *) echo "usage: $0 mux|mux-sanitize|mux-deepseek|mux-deepseek-sanitize|decide|decide-sanitize|staged|<family>-staged|shader|qwen|qwen-sanitize|inkling-olmoe|inkling-olmoe-sanitize|inkling2|mimo-qwenimage|deepseek|deepseek-sanitize|kimi|hy4|ergo|kimi-mimo-sanitize|glm|glm-sanitize|qwen-chain|qwen-chain-sanitize|qwen-spec|qwen-spec-sanitize|mimo-chain|mimo-chain-sanitize|inkling-olmoe-chain|inkling-olmoe-chain-sanitize|glm-chain|glm-chain-sanitize|kimi-chain|kimi-chain-sanitize|deepseek-chain|deepseek-chain-sanitize|dense-only-<group>[-sanitize]|partial-<group>[-sanitize]|prefill-qwen|prefill-qwen-sanitize|prefill-inkling-olmoe|prefill-mimo-kimi|prefill-glm|prefill-deepseek|kv-split|kv-split-sanitize|kv-split-cold|kv-split-cold-sanitize|layers-dev2[-mla|-deepseek][-sanitize]|layers-dev2-<engine>|kv-split-deepseek|kv-split-deepseek-sanitize|dev2|dev2-deepseek-kimi-mimo|dev2-sanitize" >&2; exit 2 ;;
 esac
