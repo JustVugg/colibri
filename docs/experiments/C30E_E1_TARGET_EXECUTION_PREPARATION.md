@@ -247,3 +247,68 @@ occurred; any future restoration still needs supervision.
 **Disposition: the reference is closed; candidate binding passed offline,
 but the first target arm failed the mandatory monitoring/cleanup evidence
 gate. E1 is unqualified. Stop for independent architectural review.**
+
+## 8. Focused supervision repair and fresh unlaunched campaign (review pending)
+
+**2026-12-08; not target authorization.** Independent review accepted the
+preceding incident disposition and requested a supervision-only repair.
+Root cause: the v4 one-off launcher resolved `python3` through a restricted
+`PATH` to Apple Python 3.9.6, which lacks `os.waitid`. The first model child
+was already spawned when the monitor raised; the same unavailable API also
+prevented its emergency cleanup path from running. The structurally complete
+v4 capture cannot qualify. Its `started` row, `active.lock` and partial
+private evidence remain untouched and must not be reused or cleared.
+
+`c30e_e1_supervised_runner.py` now requires the **resolved** executable
+`/opt/homebrew/Cellar/python@3.14/3.14.8_1/Frameworks/Python.framework/Versions/3.14/bin/python3.14`,
+Python **3.14.8**, executable SHA-256
+`1860df605473e659fb393abbec47ef75a187b07777c0acf4322b9a1a1f057a08`.
+Target mode refuses a different executable/version/digest or missing Darwin
+`waitid`, `P_PID`, `WEXITED`, `WNOHANG`, `WNOWAIT` before the engine can start.
+A short **model-free** child proves two non-reaping `WNOWAIT` observations
+of its exit followed by successful reaping; its still-owned group is killed
+and reaped on probe failure. The monitor independently guards those
+capabilities before spawn and directs unexpected post-spawn exceptions,
+including a failing `waitid`, through owned-process-group TERM/KILL,
+non-reaping leader checks, survivor inspection while the PID remains
+anchored, and fail-closed reporting. Unverified cleanup leaves the campaign
+locked/blocked. No PID/name-based broad cleanup, threshold change,
+inference change, rebuild, reference replay or service startup was made.
+
+Focused **model-free** qualification ran using that exact interpreter and
+the CPU target-style non-inherited environment (fixture-only capture path)
+under the existing fixture admission/stop gates. **21/21 tests passed**:
+wrong interpreter and missing `waitid`/`WNOWAIT` refuse before spawning;
+normal phases/samples/recovery work; low free, high swap, timeout, missing
+measurement and unexpected sampler/`waitid` exceptions contain small owned
+fixture processes. Existing ledger ownership, interruption, failed-arm
+refusal, repeat comparison, accounting and campaign controls passed without
+rerunning the broader previously accepted controls. The outer monitor
+recorded exit 0, no stop or signal, 27 samples, minimum 79% free, zero
+remaining owned children; an independent later group query found no
+survivor (80% free, 0 MiB swap). Private result SHA-256:
+`27a72e41b2af3f9b78945c6bea11f5a594aa1716cadc24f6e16be7d432b07b65`;
+cleanup verification SHA-256:
+`ff55d0b3dd57cf21ceeccd5511148dda530bc978c92e0d4ca04895932cffd0fb`
+under `safety/supervision-interpreter-20261208-v3/`. This proves the
+focused model-free paths, **not** native inference qualification or a
+real-driver error.
+
+Fresh private `target-matrix-20261208-v5/` contains **12 unlaunched**
+specs (CPU/Metal × ends 8/9/37 × two repeats) and private empty capture/
+arm directories. Its `campaign/` ledger/lock directory does **not** exist:
+no v5 arm has been launched or authorized. Reused the accepted v4 112-check
+candidate/binary/source/prefix binding; revalidated only changed supervision
+source and interpreter behavior and the fresh spec identity, path,
+storage and repeat wiring: **60/60 checks pass**. Original diagnostic
+binaries, model, prefix, effective inference profiles, checkpoints and
+capture shapes are unchanged. The preliminary offline report recorded and
+corrected a comparison-script artifact (`compare` is absent, not `null`,
+on first repeats); no spec or model was launched as a result. Final private
+`readiness.json` SHA-256:
+`d7175229774c95f2ea78691d453e60bc30d05b64592e12bddd275cca1ec6e89c`.
+The old v4 ledger/lock/partial evidence hashes match their pre-repair
+record. Any future launch requires **separate independent review and fresh
+target authorization**, the exact absolute interpreter, unchanged target
+gates and one-model-at-a-time fail-closed campaign procedure. **E1 remains
+unqualified.**

@@ -152,6 +152,24 @@ and the [native acceptance proposal](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md).
 No inference service, production behavior, CCTV placement or speculation gate
 was changed. **E1 remains unqualified.**
 
+**Supervision-only correction and v5 preparation (2026-12-08; review pending):**
+the v4 failure was an interpreter/capability and cleanup-path failure, not
+evidence of a model defect. Target mode now pins the resolved Python 3.14.8
+executable and SHA-256, refuses missing Darwin `waitid`/`WNOWAIT` before
+engine launch, and behaviorally probes non-reaping waits with a model-free
+child. Unexpected post-spawn monitor exceptions take the same anchored
+owned-group emergency cleanup path; an uncertain cleanup fails closed and
+blocks later arms. Existing gates and diagnostic binaries were not changed.
+Under the exact interpreter/target-style environment, **21/21 focused
+model-free controls passed**; the outer monitor and a separate group query
+verified no owned survivors. The fresh private v5 campaign has **12
+unlaunched original cells**, 60/60 changed-supervision/new-identity checks,
+and no created ledger/lock. The failed v4 ledger, lock and partial capture
+are preserved unchanged. See
+[preparation §8](C30E_E1_TARGET_EXECUTION_PREPARATION.md#8-focused-supervision-repair-and-fresh-unlaunched-campaign-review-pending)
+for the pinned executable, hashes and qualification evidence. **No target
+authorization; E1 remains unqualified. Stop for independent review.**
+
 **Historical resume anchor (2026-12-04; checkout verified at `82f67777`):** branch
 `feature-IQ2_XXS`, HEAD and remote
 `82f67777041b8c3b00af461a0b436c81fd880336`. Pre-existing untracked artifacts

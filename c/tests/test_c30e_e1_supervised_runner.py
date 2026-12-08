@@ -18,6 +18,27 @@ from c30e_e1_supervised_runner import (
 
 
 class Policy(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin runtime")
+    def test_exact_target_interpreter_and_real_wnowait_probe(self):
+        bound = runner.target_runtime()
+        self.assertEqual(bound["sha256"], runner.PINNED_PYTHON_SHA256)
+        self.assertIn("two non-reaping observations", bound["darwin_waitid_wnowait"])
+        with patch.object(runner.os, "waitid", None), \
+             patch.object(runner.subprocess, "Popen") as spawn:
+            with self.assertRaisesRegex(RuntimeError, "waitid/WNOWAIT unavailable"):
+                runner.target_runtime()
+            spawn.assert_not_called()
+        with patch.object(runner.os, "WNOWAIT", None), \
+             patch.object(runner.subprocess, "Popen") as spawn:
+            with self.assertRaisesRegex(RuntimeError, "waitid/WNOWAIT unavailable"):
+                runner.target_runtime()
+            spawn.assert_not_called()
+        with patch.object(runner.sys, "executable", "/usr/bin/python3"), \
+             patch.object(runner.subprocess, "Popen") as spawn:
+            with self.assertRaisesRegex(RuntimeError, "interpreter identity"):
+                runner.target_runtime()
+            spawn.assert_not_called()
+
     def test_fixture_admission_boundaries(self):
         self.assertTrue(admission_ok({"free": 40, "swap": 3400}, FIXTURE_GATE, []))
         self.assertFalse(admission_ok({"free": 39, "swap": 3400}, FIXTURE_GATE, []))
@@ -54,6 +75,15 @@ class Policy(unittest.TestCase):
                           campaign_decision(ledger, identity, "b", "/private/evidence/b"))
         ledger["aborted"] = True
         self.assertIn("aborted", campaign_decision(ledger, identity, "b", "/private/evidence/b"))
+
+    def test_uncertain_cleanup_cannot_advance_campaign(self):
+        identity = {"campaign_id": "campaign", "mode": "control", "directory": "/private/campaign"}
+        for state in ("started", "invalid"):
+            ledger = {**identity, "aborted": state == "invalid",
+                      "abort_reason": "owned group cleanup unverified",
+                      "arms": [{"run_id": "a", "evidence_dir": "/private/evidence/a",
+                                "status": state, "problems": ["owned group cleanup unverified"]}]}
+            self.assertIsNotNone(campaign_decision(ledger, identity, "b", "/private/evidence/b"))
 
 
 class CampaignControls(unittest.TestCase):

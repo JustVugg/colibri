@@ -22,6 +22,7 @@ import os
 import platform
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,53 @@ FIXTURE_GATE = {"admission_free": 40, "admission_swap": 3400,
 TARGET_GATE = {"admission_free": 40, "admission_swap": 2600,
                "stop_free": 20, "swap_limit": 2900, "timeout": 120}
 STALE_NAMES = ("qwen36", "c30e-e1-supervised", "c30e-iq2-", "brewer", "serve_one_turn")
+# Exact interpreter for the already approved Darwin target host. Never select
+# it from PATH: the system Python 3.9 lacks os.waitid and cannot contain a
+# post-spawn monitor failure safely.
+PINNED_PYTHON = Path("/opt/homebrew/Cellar/python@3.14/3.14.8_1/Frameworks/"
+                     "Python.framework/Versions/3.14/bin/python3.14")
+PINNED_PYTHON_SHA256 = "1860df605473e659fb393abbec47ef75a187b07777c0acf4322b9a1a1f057a08"
+PINNED_PYTHON_VERSION = (3, 14, 8)
+
+
+def target_runtime():
+    """Refuse wrong interpreters first; prove Darwin non-reaping wait behavior."""
+    actual = Path(sys.executable).resolve(strict=True)
+    if (sys.platform != "darwin" or actual != PINNED_PYTHON
+            or sys.version_info[:3] != PINNED_PYTHON_VERSION
+            or sha256(actual) != PINNED_PYTHON_SHA256):
+        raise RuntimeError("target interpreter identity/version mismatch")
+    if not callable(getattr(os, "waitid", None)) or any(
+        not isinstance(getattr(os, name, None), int)
+        for name in ("P_PID", "WEXITED", "WNOHANG", "WNOWAIT")
+    ):
+        raise RuntimeError("Darwin waitid/WNOWAIT unavailable before target launch")
+    # Model-free executable child; keep its PID unreaped until the second
+    # WNOWAIT observation and verify wait() still owns the same exit.
+    probe = subprocess.Popen([str(actual), "-c", "pass"],
+                             env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                                  "HOME": "/nonexistent"},
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    try:
+        first = os.waitid(os.P_PID, probe.pid, os.WEXITED | os.WNOWAIT)
+        second = os.waitid(os.P_PID, probe.pid, os.WEXITED | os.WNOWAIT)
+        if (first is None or second is None or first.si_pid != probe.pid
+                or second.si_pid != probe.pid or first.si_status != 0
+                or second.si_status != 0 or probe.wait(timeout=5) != 0):
+            raise RuntimeError("Darwin waitid/WNOWAIT behavioral probe failed")
+    finally:
+        # On probe exceptions, kill only its still-owned group before reaping.
+        # Never use poll() here: it can reap the leader and permit PID reuse.
+        if probe.returncode is None:
+            try:
+                os.killpg(probe.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            probe.wait(timeout=5)
+    return {"executable": str(actual), "sha256": PINNED_PYTHON_SHA256,
+            "version": ".".join(map(str, PINNED_PYTHON_VERSION)),
+            "darwin_waitid_wnowait": "two non-reaping observations and wait verified"}
 
 
 def sha256(path):
@@ -325,6 +373,14 @@ def main():
         ap.error("run_id and campaign_id must be explicit safe identifiers")
     if args.mode == "target" and spec.get("campaign_dir") != str(campaign):
         ap.error("--campaign must match the canonical directory bound in the target spec")
+    if args.mode == "target":
+        try:
+            runtime = target_runtime()
+        except BaseException as exc:
+            print(f"TARGET RUNTIME REFUSED BEFORE ENGINE LAUNCH: {exc!r}", file=sys.stderr)
+            return 2
+    else:
+        runtime = None
     identity = {"campaign_id": campaign_id, "mode": args.mode, "directory": str(campaign)}
     campaign.mkdir(mode=0o700, exist_ok=True)
     if campaign.stat().st_mode & 0o077 or campaign.stat().st_uid != os.getuid():
@@ -333,7 +389,8 @@ def main():
     try:
         with campaign_lock(lock_path, run_id):
             sync_directory(campaign.parent)
-            return run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path)
+            return run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path,
+                           runtime=runtime)
     except CampaignBusy as exc:
         # A contender cannot modify either the ledger or the owner's evidence.
         print(f"CAMPAIGN REFUSED: {exc}", file=sys.stderr)
@@ -344,7 +401,7 @@ def main():
         return 1
 
 
-def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path):
+def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path, runtime=None):
     if os.path.lexists(ledger_path):
         ledger = json.loads(ledger_path.read_text())
     else:
@@ -390,8 +447,9 @@ def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path):
         result = {"purpose": "supervised E1 capture arm; control mode is model-free",
                   "run_id": run_id, "campaign": str(campaign),
                   "campaign_id": core["campaign_id"], "mode": args.mode, "core": core,
-                  "platform": {"system": platform.system(), "release": platform.release(),
-                               "machine": platform.machine(), "python": sys.version.split()[0]},
+                   "platform": {"system": platform.system(), "release": platform.release(),
+                                "machine": platform.machine(), "python": sys.version.split()[0]},
+                   "interpreter": runtime,
                   "git": {"head": git("rev-parse", "HEAD"),
                           "branch": git("branch", "--show-current"),
                           "status": st0, "tracked_diff": git("diff", "--name-only")},

@@ -114,11 +114,19 @@ FIXTURE_MARKER = re.compile(rb"^PHASE ([a-z_]+) (begin|end)\b")
 
 
 def run_monitored(cmd, *, env, log, observations, arm, timeout, interval=0.5,
-                  fast_loading=False, swap_limit=None, swap_growth=None,
-                  admission_swap=2600, host=None, stop_on_log=None):
+                   fast_loading=False, swap_limit=None, swap_growth=None,
+                   admission_swap=2600, host=None, stop_on_log=None):
     """Run one owned arm; retain baseline, periodic samples, phase events and recovery."""
     if not math.isfinite(interval) or interval <= 0 or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("sampling interval and timeout must be finite and positive")
+    # Do not spawn a child if the only non-reaping PID/PGID ownership anchor is
+    # unavailable. The runner additionally tests WNOWAIT behavior with a real
+    # model-free child before target mode; this guard protects direct callers.
+    if not callable(getattr(os, "waitid", None)) or any(
+        not isinstance(getattr(os, name, None), int)
+        for name in ("P_PID", "WEXITED", "WNOHANG", "WNOWAIT")
+    ):
+        raise RuntimeError("Darwin waitid/WNOWAIT capability missing; refused before launch")
     native = DarwinMemory()
     try:
         with open(log, "xb") as writer, open(log, "rb") as reader, open(observations, "x") as output:
@@ -233,13 +241,12 @@ def _observe(native, host, cmd, env, writer, reader, output, arm, timeout, inter
         stop = "pre-launch admission fail"
 
     if not stop:
+        launch_time = monotonic_ns()
+        launch_cpu = time.process_time_ns()
         proc = subprocess.Popen(cmd, env=env, stdout=writer, stderr=subprocess.STDOUT,
                                 start_new_session=True)
         pid = proc.pid
         phase = "loading"
-        launch_time = monotonic_ns()
-        launch_cpu = time.process_time_ns()
-        due = launch_time
         signals, signal_errors = [], []
 
         def send(sig):
@@ -248,12 +255,13 @@ def _observe(native, host, cmd, env, writer, reader, output, arm, timeout, inter
                 signals.append(sig.name)
             except ProcessLookupError:
                 pass
-            except PermissionError as exc:
+            except OSError as exc:
                 # Darwin may return EPERM when an unreaped zombie is the
-                # group's only member. Record the errno and verify liveness.
+                # group's only member. Record any failure and verify liveness.
                 signal_errors.append({"signal": sig.name, "errno": exc.errno})
 
         try:
+            due = launch_time
             emit("phase")
             while not os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
                 now = monotonic_ns()
@@ -272,25 +280,35 @@ def _observe(native, host, cmd, env, writer, reader, output, arm, timeout, inter
                 time.sleep(max(0, min(0.05, (due - monotonic_ns()) / 1e9)))
             if not stop and monotonic_ns() - launch_time > timeout * 1e9:
                 stop = f"timeout>{timeout}s"
-        except OSError as exc:
-            stop = f"measurement failed: {exc}"
+        except BaseException as exc:
+            # Includes programmer errors in the sampler and missing waitid:
+            # neither may bypass the owned-group emergency cleanup below.
+            stop = f"monitor exception: {type(exc).__name__}: {exc}"
         finally:
             active_elapsed_ns = monotonic_ns() - launch_time
             active_cpu_ns = time.process_time_ns() - launch_cpu
             # Keep the leader unreaped while signalling: its PID/group cannot
             # be reused. Even on exceptions, never clean up by process name.
-            leader_exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            def nonreaping_exit():
+                nonlocal stop
+                try:
+                    return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                except BaseException as exc:
+                    stop = stop or f"non-reaping wait failed: {type(exc).__name__}: {exc}"
+                    return None
+
+            leader_exited = nonreaping_exit()
             try:
                 children = [p for p in checked_group() if p != pid]
-            except OSError as exc:
+            except BaseException as exc:
                 children = None
-                stop = stop or f"process-group measurement failed: {exc}"
+                stop = stop or f"process-group measurement failed: {type(exc).__name__}: {exc}"
             if children and leader_exited:
                 stop = stop or "owned children remained after target exit"
             if stop or not leader_exited or children:
                 send(signal.SIGTERM)
                 time.sleep(0.1)
-                leader_exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                leader_exited = nonreaping_exit()
                 if not leader_exited or children is None or children:
                     send(signal.SIGKILL)
             # Check while the group identifier is still anchored to the
@@ -298,11 +316,19 @@ def _observe(native, host, cmd, env, writer, reader, output, arm, timeout, inter
             try:
                 survivors = [p for p in checked_group()
                              if p != pid and native.process(p)["exit_abstime"] in (0, None)]
-            except OSError:
+            except BaseException:
                 survivors = None
             if survivors is None or survivors:
                 stop = stop or "owned group cleanup unverified"
-            exit_code = proc.wait(timeout=10)
+            try:
+                exit_code = proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                stop = stop or "owned leader did not exit after signals"
+                send(signal.SIGKILL)
+                try:
+                    exit_code = proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    stop = "owned leader cleanup unverified"
             cleanup = {"launched": True, "pid": pid, "exit": exit_code, "signals": signals,
                        "signal_errors": signal_errors,
                        "children_before_cleanup": children, "live_children_after_signals": survivors}
@@ -318,8 +344,8 @@ def _observe(native, host, cmd, env, writer, reader, output, arm, timeout, inter
             try:
                 reason = resource_stop(sample())
                 stop = stop or reason
-            except OSError as exc:
-                stop = stop or f"recovery measurement failed: {exc}"
+            except BaseException as exc:
+                stop = stop or f"recovery measurement failed: {type(exc).__name__}: {exc}"
 
     elapsed = monotonic_ns() - started
     summary = {"exit": exit_code, "stop": stop, "cleanup": cleanup, "baseline": baseline,
