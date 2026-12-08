@@ -1134,6 +1134,18 @@ Read **only** by `c/gliner_decide.c`, the decision engine ([gliner_decide.md](gl
 
 With a `VK=1` build, `COLI_VULKAN=1` runs the forward on a Vulkan device (`COLI_VK_CHAIN`, `COLI_VK_DENSE` above; [vulkan.md](vulkan.md#the-decision-engines)).
 
+## Nemotron-H engine (`nemotron`)
+
+Read by `c/nemotron.c` (Nemotron-H / Nemotron-3.5-Super-VL) and its CUDA chain `c/nemotron_cuda_chain.h`.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `SNAP`, `MODEL_DIR`, `MODEL`, `COLI_MODEL` | unset | Model folder, tried in this order; a non-numeric positional argument overrides them. With one of them set, a numeric positional argument is the expert cache size (`--cap`), the way the gateway starts the engine. |
+| `SERVE` | `0` | `1`: serve mode, same as `--serve` (SUBMIT/STOP/CANCEL in; DATA, ERROR, DONE out). |
+| `CTX` | `4096` | Context tokens. The f32 KV is pre-allocated for all of it on the host and on the card; a value above the checkpoint's `max_position_embeddings` is lowered to it with a log line. |
+| `COLI_NEMOTRON_CPU` | `0` | `1`: never load the CUDA chain, run on the CPU (`--cpu`). |
+| `COLI_NEMOTRON_CUDA_DLL` | Windows: `coli_cuda_nemotron.dll` next to the executable; elsewhere `./libcoli_cuda_nemotron.so` | Path of the CUDA backend library when it is not linked into the binary. Without a backend, or when the card has no room for the weights or the context's KV, the engine runs on the CPU. |
+
 ---
 
 ## Server / CLI (`openai_server.py`, `coli`)
