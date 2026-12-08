@@ -84,8 +84,21 @@ is emitted only after post-`q36_logits_out` full logits. Capture records:
 is **offline only**. Shape fields: `end,layers,attention_layers,routed_layers,
 rows,logit_rows,topk,kv_heads,head_dim,kv_bytes,rec_cells,conv_cells,vocab,
 experts`.
-`--compare` enforces byte equality across the whole covered payload set,
-not only logits. The checker does **not** independently authenticate the
+Before any capture, use
+`python3 c/tools/c30e_e1_qual_capture.py --spec <reviewed-shape.json>
+--preflight-output <fresh-absolute-private-file>` for a deterministic complete
+record/byte count and available-volume check. It requires the estimated
+capture bytes **plus 256 MiB of free storage**, a fresh path and an existing
+directory; this is a storage check, **not** the memory/swap admission gate.
+The supervised launcher must repeat the storage preflight immediately before
+each arm, preserve its result and refuse a changed/insufficient destination.
+Capture validation checks the exact expected size and canonical record order
+in a single streaming pass, with bounded 1 MiB payload chunks and constant
+record-coverage bookkeeping; terminal DONE is enforced by the expected
+sequence, not a search through prior records. `--compare` requires **two
+distinct independently validated files** and compares whole-file SHA-256
+digests, including every header and payload, not only logits. The checker
+does **not** independently authenticate the
 snapshot, effective backend, sampling/continuation or model accuracy; it
 prints only digests/counts. A reviewer must bind effective process environment,
 binary/object hash, target snapshot/format, CPU/METAL command terminal and
@@ -96,12 +109,14 @@ access, and never paste them in a public report.
 
 **Isolated control:** `python3 -m unittest c.tests.test_c30e_e1_qual_capture -v`
 compiles a tiny model-free C writer and checks exact roundtrip, exclusive
-creation, truncation, trailing garbage, wrong dimensions and same-file
-reproducibility. It must run only with fixture admission free≥40%,
+creation, duplicate and missing records, truncation, trailing garbage,
+wrong dimensions and two **distinct** same-profile files, including a
+finite altered-logit mismatch. It must run only with fixture admission free≥40%,
 swap≤3400 MiB, no stale experiment, stop free<20%, swap growth>256 MiB,
 missing readings or 30 seconds. On this handoff admission is **closed**:
-`memory_pressure -Q` reported 69% free but `sysctl vm.swapusage` reported
-6247.38 MiB used. The isolated C control has **not** been run. Static
+`memory_pressure -Q` reported 63% free but `sysctl vm.swapusage` reported
+3971.44 MiB used (above the 3400 MiB fixture ceiling). The isolated C
+control has **not** been run. Static
 `python3 -m py_compile` of checker/test completed; that is not a substitute
 for the roundtrip or for an independently reviewed diagnostic build.
 Before any target request, reviewer must also check the diagnostic build's
@@ -190,6 +205,8 @@ python3 c/tools/c30e_e1_compare.py --check-only --evidence-dir <private-root> \
 # C30E_QUAL_END=<pre-registered-forward-end>, SNAP=<approved-snapshot>,
 # binary argv: <new-gated-binary> 16 4 <pre-registered-prefix.json>.
 # Repeat each arm/checkpoint in new processes; no C30E_VERIFY_AT or force hook.
+python3 c/tools/c30e_e1_qual_capture.py --spec <reviewed-shape.json> \
+  --preflight-output <fresh-absolute-private-file>
 python3 c/tools/c30e_e1_qual_capture.py --capture <private-file> \
   --spec <reviewed-shape.json> --compare <same-arm-repeat-private-file>
 ```
