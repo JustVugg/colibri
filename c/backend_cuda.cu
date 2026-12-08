@@ -5132,7 +5132,7 @@ struct HcmArgs {
     const bd_u32 *tab;   /* the decoders' table (bd_table): IQ grids */
     const float *hn; float fc;   /* MIX: the hyper-connection read's normalized streams (rows of 4 O) and its divisor */
     HcgEpi ep;           /* a routed expert's activation and scales (hcm_moe; zero: silu(g) * u, no scale) */
-    __half *yh;   /* GLU: optional direct f16 write into HcmHalfCache for immediately following down_proj */
+    __half *yh = nullptr;   /* GLU: optional direct f16 write into HcmHalfCache or hh for immediately following down_proj */
 };
 /* MIX (BN 128): Qwen3.8's hyper-connection read's up projection and its mix in one pass. The block's
  * weight rows are four streams' 32 outputs from n0 (row b O + n0 + i, output i of stream b, O the
@@ -5281,10 +5281,12 @@ __device__ __forceinline__ void hcm_body(const HcmArgs &A) {
                     int r = wr * WM + i * 16 + g + (e < 2 ? 0 : 8), c = (n0 >> 1) + (((wc * WN + j * 8) >> 4) << 3) + tig * 2;
                     if (r >= M) continue;
                     const size_t yrow = (size_t)(A.yrows ? A.yrows[r] : m0 + r);
-                    float *yr = A.y + yrow * A.ldy + c;
                     float v0 = hcg_epi_glu(A.ep, g_[e], u_[e]), v1 = hcg_epi_glu(A.ep, g_[e + 1], u_[e + 1]);
-                    if (c + 1 < O && !(O & 1)) *reinterpret_cast<float2 *>(yr) = make_float2(v0, v1);
-                    else { if (c < O) yr[0] = v0; if (c + 1 < O) yr[1] = v1; }
+                    if (A.y) {
+                        float *yr = A.y + yrow * A.ldy + c;
+                        if (c + 1 < O && !(O & 1)) *reinterpret_cast<float2 *>(yr) = make_float2(v0, v1);
+                        else { if (c < O) yr[0] = v0; if (c + 1 < O) yr[1] = v1; }
+                    }
                     if (A.yh) {
                         __half *yhr = A.yh + yrow * A.ldy + c;
                         if (c + 1 < O && !(O & 1)) *reinterpret_cast<__half2 *>(yhr) = __halves2half2(hcg_h(v0), hcg_h(v1));
@@ -7441,7 +7443,7 @@ __global__ static void __launch_bounds__(256) hcg_moe_dn_bd_k(const CcExpert *__
  * 2-bucket BM=32 tails (m.cur[0] tiles at 0..n32-1); BUCKET == 1: 2-bucket BM=64 tiles (at n32..). */
 template<int T, int BM = 64, int BUCKET = -1>
 __global__ static void __launch_bounds__(256, (HcmTile<BM, 128>::MINB)) hcm_moe_gu_k(const CcExpert *__restrict__ tab,
-        const __half *__restrict__ xh, float *__restrict__ hid, MoeSort m, CcMoe p, int rw, const bd_u32 *__restrict__ btab) {
+        const __half *__restrict__ xh, __half *__restrict__ hh, MoeSort m, CcMoe p, int rw, const bd_u32 *__restrict__ btab) {
     COLI_PDL_WAIT();
     __shared__ int xr[BM], pr[BM];
     int tidx;
@@ -7459,10 +7461,11 @@ __global__ static void __launch_bounds__(256, (HcmTile<BM, 128>::MINB)) hcm_moe_
     int e, M = moe_tile_rows<BM>(m, p, tidx, xr, pr, &e, 0);
     __syncthreads();
     const CcExpert ex = tab[p.t_off + e];
-    HcmArgs A = {hid, p.I, pr, xh, p.D, xr, 0, M, (int)blockIdx.x * 128, 0, p.D / HCM_BK,
+    HcmArgs A = {nullptr, p.I, pr, xh, p.D, xr, 0, M, (int)blockIdx.x * 128, 0, p.D / HCM_BK,
                  (const bd_u32 *)ex.g, (const bd_u32 *)ex.u, rw, p.I, btab};
     if (p.act || p.esc_off > 0)   /* Inkling-2's SiTU-GLU and its NVFP4 layers' scales (CcMoe.act, esc_off) */
         A.ep = HcgEpi{p.act, p.act_a, p.act_b, p.esc_off > 0 ? moe_esc(tab, p, e).x : 0.f, 0.f};
+    A.yh = hh;
     hcm_body<T, BM, 128, true>(A);
 }
 template<int T, int BM = 64, int BUCKET = -1>
@@ -7493,7 +7496,7 @@ __global__ static void __launch_bounds__(256, (HcmTile<BM, 128>::MINB)) hcm_moe_
 }
 #if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
 template<int T, int BM, int BUCKET>
-static void hcm_moe_gu_go(dim3 g, cudaStream_t st, const CcExpert *tab, const __half *xh, float *hid, MoeSort m, CcMoe p, int rw, const bd_u32 *btab) {
+static void hcm_moe_gu_go(dim3 g, cudaStream_t st, const CcExpert *tab, const __half *xh, __half *hh, MoeSort m, CcMoe p, int rw, const bd_u32 *btab) {
     constexpr int smem = HcmTile<BM, 128>::SMEM;
     static unsigned set = 0;
     int dev = 0;
@@ -7504,7 +7507,7 @@ static void hcm_moe_gu_go(dim3 g, cudaStream_t st, const CcExpert *tab, const __
         (void)cudaGetLastError();
         set |= 1u << dev;
     }
-    coli_launch(hcm_moe_gu_k<T, BM, BUCKET>, g, 256, smem, st, tab, xh, hid, m, p, rw, btab);
+    coli_launch(hcm_moe_gu_k<T, BM, BUCKET>, g, 256, smem, st, tab, xh, hh, m, p, rw, btab);
 }
 template<int T, int BM, int BUCKET>
 static void hcm_moe_dn_go(dim3 g, cudaStream_t st, const CcExpert *tab, const __half *hh, float *hid, MoeSort m, CcMoe p, int rw, const bd_u32 *btab, int wrow0) {
@@ -7599,16 +7602,14 @@ static int hcm_moe(DeviceContext *ctx, const CcExpert *tab, const float *x, floa
         case 29: GO_<29, BM_, BK_>(__VA_ARGS__); break; case 42: GO_<42, BM_, BK_>(__VA_ARGS__); break; \
         case 40: GO_<40, BM_, BK_>(__VA_ARGS__); break; \
         default: GO_<14, BM_, BK_>(__VA_ARGS__); break; } } while (0)
-    long long h4 = (long long)(nh / 4);
     if (two_bucket) {
-        if (max_n32 > 0) HCM_MOE(hcm_moe_gu_go, 32, 0, tg, dim3(gx_gu, max_n32), st, tab, (const __half *)xh, hid, m, *p, rwg, btab);
-        if (max_n64 > 0) HCM_MOE(hcm_moe_gu_go, 64, 1, tg, dim3(gx_gu, max_n64), st, tab, (const __half *)xh, hid, m, *p, rwg, btab);
+        if (max_n32 > 0) HCM_MOE(hcm_moe_gu_go, 32, 0, tg, dim3(gx_gu, max_n32), st, tab, (const __half *)xh, hh, m, *p, rwg, btab);
+        if (max_n64 > 0) HCM_MOE(hcm_moe_gu_go, 64, 1, tg, dim3(gx_gu, max_n64), st, tab, (const __half *)xh, hh, m, *p, rwg, btab);
     } else if (m.TR == 128) {
-        HCM_MOE(hcm_moe_gu_go, 128, -1, tg, dim3(gx_gu, (unsigned)m.T), st, tab, (const __half *)xh, hid, m, *p, rwg, btab);
+        HCM_MOE(hcm_moe_gu_go, 128, -1, tg, dim3(gx_gu, (unsigned)m.T), st, tab, (const __half *)xh, hh, m, *p, rwg, btab);
     } else {
-        HCM_MOE(hcm_moe_gu_go, 64, -1, tg, dim3(gx_gu, (unsigned)m.T), st, tab, (const __half *)xh, hid, m, *p, rwg, btab);
+        HCM_MOE(hcm_moe_gu_go, 64, -1, tg, dim3(gx_gu, (unsigned)m.T), st, tab, (const __half *)xh, hh, m, *p, rwg, btab);
     }
-    coli_launch(hcm_half_k, (unsigned)((h4 + 255) / 256), 256, 0, st, reinterpret_cast<const float4 *>(hid), reinterpret_cast<uint2 *>(hh), h4);
     for (int c0 = 0; c0 < p->D; c0 += cols > 0 ? cols : p->D) {
         CcMoe q = *p;   /* the slice: its outputs, down's rows from c0, its sums into y from column c0 */
         if (cols > 0) { q.D = p->D - c0 < cols ? p->D - c0 : cols; q.y_off = p->y_off + c0; }
