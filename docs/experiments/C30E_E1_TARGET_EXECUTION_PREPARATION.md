@@ -191,14 +191,18 @@ under separate authorization or explicitly dispositioned by independent review.
    waiving reachable shared safety.
 3. Freeze or explicitly mark uncovered: parallel prefill `S>=64`, second prefix,
    reuse procedure, upper-context cell and the C30d evidence obligations.
-4. Review the [retained upstream CPU reference replay](C30E_E1_MODEL_REFERENCE_POLICY.md#8-bounded-llamacpp-reference-collection).
-   Resolve repeatability and state-export gaps and sign the numerical policy
-   and bounds (`margin > 2*B_logit`) before any target result.
+4. Review the [completed upstream CPU reference collection](C30E_E1_MODEL_REFERENCE_POLICY.md#8-completed-llamacpp-reference-collection)
+   and its [end-8 investigation](C30E_E1_MODEL_REFERENCE_POLICY.md#9-offline-investigation-of-the-end-8-disagreement).
+   Reference repeatability is measured and byte-exact (`D_ref = 0`), but the
+   aligned live-state export is still absent and no full-graph budget or
+   numerical policy is signed. Sign those before any target result.
+   Review the [proposed final native acceptance matrix](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md).
 5. Separately authorize the 12-launch v4 list, shared campaign ledger and
    supervised restoration with before/after hashes.
 6. Decide controlled Metal verify disposition only when separately raised; the
    normal gate stays intact.
 
-**Disposition: focused corrections and model-free controls complete. E1 is
-unqualified and target execution remains unauthorized. Stop for independent
-architectural review.**
+**Disposition: focused corrections, model-free controls and the two-replay
+reference collection are complete; the final native acceptance matrix is
+proposed, not approved. E1 is unqualified and target execution remains
+unauthorized. Stop for independent architectural review.**
