@@ -785,6 +785,958 @@ static void check_xq_forget(void) {
     free(w); free(x); free(x2); free(want); free(got);
 }
 
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+/* Exhaustive NVFP4 (fmt 140) bit-exactness verification: compares fast path (g_bd_nvfp4_fast=1:
+ * bd_dec16h(40) + deferred HcgW<240> + 0-SMEM 2-pass bd_gemv_f_nvfp4_k + persistent ctx->hcgp[8])
+ * against exact dev baseline (g_bd_nvfp4_fast=0) across all 256 UE4M3 scales x 16 nibbles,
+ * Inkling-2-Mini shapes (2304->1152 and 1152->2304), S = 1..200, and 2 concurrent streams. */
+static void check_nvfp4_bits(int do_bench) {
+    const int shapes[][2] = {{2304, 1152}, {1152, 2304}};
+    const int S_gemv[] = {1, 2, 3, 4, 5, 7, 8, 9, 10, 15};
+    const int S_gemm[] = {16, 40, 64, 65, 128, 200};
+    const int Smax = 200;
+    for (int sh = 0; sh < 2; sh++) {
+        const int I = shapes[sh][0], O = shapes[sh][1], rw = (I / 64) * 9;
+        const size_t wbytes = (size_t)O * rw * 4;
+        uint8_t *w = (uint8_t *)malloc(wbytes);
+        for (size_t i = 0; i < wbytes; i++) w[i] = (uint8_t)rnd();
+        /* Inject EVERY scale byte 0x00..0xFF and EVERY nibble pair 0x00..0xFF into the first 64 blocks */
+        for (int blk = 0; blk < 64; blk++) {
+            uint8_t *bp = w + (size_t)blk * 36;
+            for (int sb = 0; sb < 4; sb++) {
+                bp[sb] = (uint8_t)(blk * 4 + sb);
+                for (int j = 0; j < 8; j++) bp[4 + 8 * sb + j] = (uint8_t)((j << 4) | ((j + 8) & 15));
+            }
+        }
+        float *x = (float *)malloc((size_t)Smax * I * 4);
+        for (size_t i = 0; i < (size_t)Smax * I; i++) x[i] = ((int)(rnd() % 20001) - 10000) * 1e-4f;
+        bd_u32 *wd = NULL; float *xd = NULL, *y0d = NULL, *y1d = NULL;
+        cudaMalloc(&wd, wbytes); cudaMalloc(&xd, (size_t)Smax * I * 4);
+        cudaMalloc(&y0d, (size_t)Smax * O * 4); cudaMalloc(&y1d, (size_t)Smax * O * 4);
+        cudaMemcpy(wd, w, wbytes, cudaMemcpyHostToDevice);
+        cudaMemcpy(xd, x, (size_t)Smax * I * 4, cudaMemcpyHostToDevice);
+        float *y0 = (float *)malloc((size_t)Smax * O * 4), *y1 = (float *)malloc((size_t)Smax * O * 4);
+
+        auto cmp_bits = [&](const char *kind, int S, double t0_us, double t1_us) {
+            cudaMemcpy(y0, y0d, (size_t)S * O * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(y1, y1d, (size_t)S * O * 4, cudaMemcpyDeviceToHost);
+            size_t diffs = 0, first = 0; uint32_t b0 = 0, b1 = 0;
+            for (size_t i = 0; i < (size_t)S * O; i++) {
+                uint32_t u0, u1; memcpy(&u0, &y0[i], 4); memcpy(&u1, &y1[i], 4);
+                if (u0 != u1) { if (!diffs) { first = i; b0 = u0; b1 = u1; } diffs++; }
+            }
+            if (diffs) {
+                printf("FAIL nvfp4-%s [%d x %d] S=%d: %zu diffs (first=%zu ref=%08x cand=%08x)\n", kind, O, I, S, diffs, first, b0, b1);
+                fails++;
+            } else if (do_bench) {
+                printf("  ok nvfp4-%-4s [%4d x %4d] S=%3d: dev=%7.1f us | fast=%7.1f us | %5.2fx | 0 diffs\n",
+                       kind, O, I, S, t0_us, t1_us, t0_us / t1_us);
+            }
+        };
+        for (int S : S_gemv) {
+            cudaMemset(y0d, 0, (size_t)S * O * 4); cudaMemset(y1d, 0, (size_t)S * O * 4);
+            g_bd_nvfp4_fast = 0;
+            int ok0 = bd_gemv_launch(y0d, xd, wd, g_tab, 140, I, O, rw, S, g_smem, 0, 0) && cudaDeviceSynchronize() == cudaSuccess;
+            double t0 = 0, t1 = 0;
+            if (do_bench) {
+                double a = now();
+                for (int r = 0; r < 20; r++) bd_gemv_launch(y0d, xd, wd, g_tab, 140, I, O, rw, S, g_smem, 0, 0);
+                cudaDeviceSynchronize(); t0 = (now() - a) * 1e6 / 20.0;
+            }
+            g_bd_nvfp4_fast = 1;
+            int ok1 = bd_gemv_launch(y1d, xd, wd, g_tab, 140, I, O, rw, S, g_smem, 0, 0) && cudaDeviceSynchronize() == cudaSuccess;
+            if (do_bench) {
+                double a = now();
+                for (int r = 0; r < 20; r++) bd_gemv_launch(y1d, xd, wd, g_tab, 140, I, O, rw, S, g_smem, 0, 0);
+                cudaDeviceSynchronize(); t1 = (now() - a) * 1e6 / 20.0;
+            }
+            if (!ok0 || !ok1) { printf("FAIL nvfp4-gemv [%d x %d] S=%d: launch failed\n", O, I, S); fails++; }
+            else cmp_bits("gemv", S, t0, t1);
+        }
+        for (int S : S_gemm) {
+            cudaMemset(y0d, 0, (size_t)S * O * 4); cudaMemset(y1d, 0, (size_t)S * O * 4);
+            g_bd_nvfp4_fast = 0;
+            int ok0 = coli_cuda_bd_gemm_raw(0, wd, 140, I, O, rw, xd, y0d, S, NULL) && cudaDeviceSynchronize() == cudaSuccess;
+            double t0 = 0, t1 = 0;
+            if (do_bench) {
+                double a = now();
+                for (int r = 0; r < 20; r++) coli_cuda_bd_gemm_raw(0, wd, 140, I, O, rw, xd, y0d, S, NULL);
+                cudaDeviceSynchronize(); t0 = (now() - a) * 1e6 / 20.0;
+            }
+            g_bd_nvfp4_fast = 1;
+            int ok1 = coli_cuda_bd_gemm_raw(0, wd, 140, I, O, rw, xd, y1d, S, NULL) && cudaDeviceSynchronize() == cudaSuccess;
+            if (do_bench) {
+                double a = now();
+                for (int r = 0; r < 20; r++) coli_cuda_bd_gemm_raw(0, wd, 140, I, O, rw, xd, y1d, S, NULL);
+                cudaDeviceSynchronize(); t1 = (now() - a) * 1e6 / 20.0;
+            }
+            if (!ok0 || !ok1) { printf("FAIL nvfp4-gemm [%d x %d] S=%d: launch failed\n", O, I, S); fails++; }
+            else cmp_bits("gemm", S, t0, t1);
+        }
+        /* Concurrent 2-stream check on persistent ctx->hcgp[8] (mirrors cu_xb g_sub[0..1]) */
+        if (sh == 0) {
+            cudaStream_t s0, s1; cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking); cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking);
+            float *r0d = NULL, *r1d = NULL, *c0d = NULL, *c1d = NULL;
+            const int Sa = 40, Sb = 96;
+            cudaMalloc(&r0d, (size_t)Sa * O * 4); cudaMalloc(&r1d, (size_t)Sb * O * 4);
+            cudaMalloc(&c0d, (size_t)Sa * O * 4); cudaMalloc(&c1d, (size_t)Sb * O * 4);
+            g_bd_nvfp4_fast = 0;
+            coli_cuda_bd_gemm_raw(0, wd, 140, I, O, rw, xd, r0d, Sa, NULL);
+            coli_cuda_bd_gemm_raw(0, wd, 140, I, O, rw, xd + (size_t)Sa * I, r1d, Sb, NULL);
+            cudaDeviceSynchronize();
+            g_bd_nvfp4_fast = 1;
+            for (int rep = 0; rep < 6; rep++) {
+                coli_cuda_bd_gemm_raw(0, wd, 140, I, O, rw, xd, c0d, Sa, s0);
+                coli_cuda_bd_gemm_raw(0, wd, 140, I, O, rw, xd + (size_t)Sa * I, c1d, Sb, s1);
+            }
+            cudaStreamSynchronize(s0); cudaStreamSynchronize(s1);
+            cudaMemcpy(y0, r0d, (size_t)Sa * O * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(y1, c0d, (size_t)Sa * O * 4, cudaMemcpyDeviceToHost);
+            int bad0 = memcmp(y0, y1, (size_t)Sa * O * 4) != 0;
+            cudaMemcpy(y0, r1d, (size_t)Sb * O * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(y1, c1d, (size_t)Sb * O * 4, cudaMemcpyDeviceToHost);
+            int bad1 = memcmp(y0, y1, (size_t)Sb * O * 4) != 0;
+            if (bad0 || bad1) { printf("FAIL nvfp4-2stream: bad0=%d bad1=%d\n", bad0, bad1); fails++; }
+            else printf("  ok nvfp4-2stream persistent hcgp[8]: 0 diffs\n");
+            cudaFree(r0d); cudaFree(r1d); cudaFree(c0d); cudaFree(c1d);
+            cudaStreamDestroy(s0); cudaStreamDestroy(s1);
+        }
+        cudaFree(wd); cudaFree(xd); cudaFree(y0d); cudaFree(y1d);
+        free(w); free(x); free(y0); free(y1);
+    }
+    g_bd_nvfp4_fast = -1;
+    printf("nvfp4-bits: %s\n", fails ? "FAILED" : "all 0 diffs");
+}
+
+extern "C" int coli_cuda_ink2_prefill_moe_async(int device, const float *x, float *y,
+                                                const CcInk2PrefillMoe *p, void *stream);
+__device__ __forceinline__ float test_situ_tanh(float x) { return fabsf(x) < 0.000244140625f ? x : tanhf(x); }
+__global__ static void test_ref_act_k(float *g, const float *u, long long n, float a, float b) {
+    const long long i = (long long)blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const float gt = g[i], ut = u[i];
+    g[i] = a * test_situ_tanh(gt / a) * (1.f / (1.f + expf(-gt))) * (b * test_situ_tanh(ut / b));
+}
+/* The three prompt routers must agree on each rank, not just the histogram. A zero
+ * projection gives identical logits even in the fused kernel; the bias sets the order. */
+static void check_ink2_router_order(void) {
+    DeviceContext *ctx = find_ctx(0);
+    if (!ctx || ctx->compute_major < 8) { puts("  SKIP fused router order: requires sm_80+"); return; }
+    constexpr int S = 64, E = 128, K = 8, D = 256;
+    std::vector<float> zero((size_t)E * D), bias(E);
+    std::vector<int> order(E), ranks(S * K);
+    float *x = nullptr, *db = nullptr, *dw = nullptr;
+    int *out = nullptr, *cnt = nullptr; unsigned *sem = nullptr;
+    ColiCudaTensor *t = nullptr;
+    bool ok = cudaMalloc(&x, S * D * sizeof(float)) == cudaSuccess && cudaMemset(x, 0, S * D * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&db, E * sizeof(float)) == cudaSuccess && cudaMalloc(&dw, S * K * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&out, S * K * sizeof(int)) == cudaSuccess && cudaMalloc(&cnt, E * sizeof(int)) == cudaSuccess &&
+              cudaMalloc(&sem, (1 + E) * sizeof(unsigned)) == cudaSuccess &&
+              coli_cuda_tensor_upload(&t, zero.data(), nullptr, 0, D, E, 0) && coli_cuda_ink2_f32_bf16_prep(t, zero.data());
+    for (int ties = 0; ok && ties <= 1; ties++) {
+        for (int e = 0; e < E; e++) { order[e] = e; bias[e] = (float)((37 * e) % (ties ? 8 : E)); }
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            return bias[a] != bias[b] ? bias[a] > bias[b] : a < b;
+        });
+        ok = cudaMemcpy(db, bias.data(), E * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+        for (int path = 0; ok && path < 3; path++) {
+            int *picked = out;
+            if (path == 2) {
+                CcInk2PfRouteWin p = {S, E, K, 0, 1, 0, S, 0, 1.f, 0, nullptr, nullptr};
+                ok = ink2_pf_reserve_droute(ctx, ink2_pf_vm_droute_layout(nullptr, S).bytes, nullptr);
+                if (!ok) break;
+                picked = ink2_pf_vm_droute_layout(ctx->ink2_pf_droute, S).pos;
+                ok = cudaMemset(picked, 0xff, S * K * sizeof(int)) == cudaSuccess &&
+                     coli_cuda_ink2_pf_router_fused_async(t, x, nullptr, nullptr, db, cnt, &p, 0, nullptr) == 1;
+            } else {
+                ok = cudaMemset(out, 0xff, S * K * sizeof(int)) == cudaSuccess &&
+                     cudaMemset(sem, 0, (E + 1) * sizeof(unsigned)) == cudaSuccess;
+                if (!ok) break;
+                if (path == 0) ink2_pf_route_128_k<<<S / 4, 128>>>(x, db, out, dw, S, 1.f);
+                else ink2_pf_route_place_win_k<<<S / 4, 128>>>(x, db, dw, (int *)(sem + 1), out, cnt,
+                                                               sem, nullptr, 0, S, S / 4, 1.f, 0);
+            }
+            ok = ok && cudaMemcpy(ranks.data(), picked, ranks.size() * sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess;
+            for (int j = 0; ok && j < S * K; j++) ok = (path ? ranks[j] >> 16 : ranks[j]) == order[j % K];
+            printf("  %s router rank path=%d ties=%d\n", ok ? "ok" : "FAIL", path, ties);
+        }
+    }
+    if (!ok) fails++;
+    if (t) coli_cuda_tensor_free(t);
+    cudaFree(x); cudaFree(db); cudaFree(dw); cudaFree(out); cudaFree(cnt); cudaFree(sem);
+}
+/* A sizing query returns no pointers; a bound layout still puts every field at its byte offset. */
+static void check_ink2_route_layout(void) {
+    alignas(256) unsigned char storage[11008];
+    const auto s = ink2_pf_droute_layout(nullptr, 64), b = ink2_pf_droute_layout(storage, 64);
+    const auto m = ink2_pf_vm_droute_layout(nullptr, 64), v = ink2_pf_vm_droute_layout(storage, 64);
+    auto at = [&](const void *ptr, size_t off) { return ptr == storage + off; };
+    const bool ok = !s.ids && !s.weff && !s.tok && !s.exp && !s.pos && !s.cur && !s.bige &&
+                    !m.cur_tmp && !m.weff && !m.pos && !m.tok && !m.ids_tmp &&
+                    s.bytes == sizeof storage && b.bytes == s.bytes && m.bytes == 7168 && v.bytes == m.bytes &&
+                    at(b.ids, 0) && at(b.weff, 2048) && at(b.tok, 4096) && at(b.exp, 6144) &&
+                    at(b.pos, 8192) && at(b.cur, 10240) && at(b.bige, 10752) &&
+                    at(v.cur_tmp, 0) && at(v.weff, 1024) && at(v.pos, 3072) && at(v.tok, 5120) && v.ids_tmp == v.tok;
+    printf("  %s router scratch layouts\n", ok ? "ok" : "FAIL");
+    if (!ok) fails++;
+}
+static void check_ink2_prefill_moe(int do_bench) {
+    check_ink2_route_layout();
+    check_ink2_router_order();
+    /* bit-identical A/B check of coli_cuda_ink2_prefill_moe_async, the grouped prompt MoE, against dev's path
+     * (g_bd_nvfp4_fast=0 per-expert bd_gemv_launch / coli_cuda_bd_gemm_raw + cu_act_k + CPU scatter-sum).
+     * Tests Inkling-2-Mini real geometry [D=2304, I=1152, E=128, K=8] across S in {64, 512, 1024},
+     * both NVFP4 (fmt=140, xscaled=1) and Q8_0 (fmt=108, xscaled=0), both host_fma=0/1,
+     * covering n=0, n=1, n=2..15, n=16..64, n>64 (skewed hot expert) and trimmed rank (-1). */
+    const int D = 2304, I = 1152, E = 128, K = 8;
+    const float act_a = 15.f, act_b = 15.f;
+    struct Case { int fmt, xscaled, S, host_fma; const char *name; bool device_route = false; };
+    const Case cases[] = {
+        {140, 1,   64, 1, "nvfp4-S64-fma1"},
+        {140, 1,  512, 1, "nvfp4-S512-fma1"},
+        {140, 1, 1024, 1, "nvfp4-S1024-fma1"},
+        {140, 1,   64, 0, "nvfp4-S64-fma0"},
+        {108, 0,   64, 1, "q8_0-S64-fma1"},
+        {108, 0,  512, 1, "q8_0-S512-fma1"},
+        {108, 0, 1024, 1, "q8_0-S1024-fma1"},
+        {140, 1,   64, 1, "nvfp4-device-route-scales", true},
+    };
+    const int Smax = 1024;
+    float *hX = (float *)malloc((size_t)Smax * D * 4);
+    for (size_t i = 0; i < (size_t)Smax * D; i++) hX[i] = ((int)(rnd() % 20001) - 10000) * 1e-4f;
+    float *dX_in = NULL, *dY_cand = NULL;
+    cudaMalloc(&dX_in, (size_t)Smax * D * 4);
+    cudaMalloc(&dY_cand, (size_t)Smax * D * 4);
+    cudaMemcpy(dX_in, hX, (size_t)Smax * D * 4, cudaMemcpyHostToDevice);
+
+    /* Allocate 128 distinct experts (reused across NVFP4 cases, then reallocated for Q8_0) */
+    for (int fidx = 0; fidx < 2; fidx++) {
+        const int fmt = fidx == 0 ? 140 : 108;
+        const size_t rb_gu = (size_t)D / BD_BLK[fmt - 100] * BD_BYTES[fmt - 100];
+        const size_t rb_dn = (size_t)I / BD_BLK[fmt - 100] * BD_BYTES[fmt - 100];
+        const int rw_gu = (int)((rb_gu + 3) / 4), rw_dn = (int)((rb_dn + 3) / 4);
+        const size_t wg_bytes = (size_t)I * rw_gu * 4, wd_bytes = (size_t)D * rw_dn * 4;
+        /* Share a small pool of 16 distinct random expert weight sets across E=128 (keeps VRAM <120 MiB) */
+        const int P = 16;
+        uint8_t *pool_g = NULL, *pool_u = NULL, *pool_d = NULL;
+        cudaMalloc(&pool_g, (size_t)P * wg_bytes);
+        cudaMalloc(&pool_u, (size_t)P * wg_bytes);
+        cudaMalloc(&pool_d, (size_t)P * wd_bytes);
+        uint8_t *tmp_gu = (uint8_t *)malloc(wg_bytes), *tmp_dn = (uint8_t *)malloc(wd_bytes);
+        for (int p = 0; p < P; p++) {
+            for (size_t k = 0; k < wg_bytes; k++) tmp_gu[k] = (uint8_t)rnd();
+            if (fmt == 140) {
+                /* Inject edge-case x8=0x00..0xFF and nibbles including 8 (-0.0) into row 0 */
+                for (int blk = 0; blk < D / 64; blk++) {
+                    uint8_t *bp = tmp_gu + (size_t)blk * 36;
+                    for (int sb = 0; sb < 4; sb++) {
+                        bp[sb] = (uint8_t)((p * 17 + blk * 4 + sb) & 255);
+                        for (int j = 0; j < 8; j++) bp[4 + 8 * sb + j] = (uint8_t)((j << 4) | ((j + 8) & 15));
+                    }
+                }
+            }
+            cudaMemcpy(pool_g + (size_t)p * wg_bytes, tmp_gu, wg_bytes, cudaMemcpyHostToDevice);
+            for (size_t k = 0; k < wg_bytes; k++) tmp_gu[k] = (uint8_t)rnd();
+            cudaMemcpy(pool_u + (size_t)p * wg_bytes, tmp_gu, wg_bytes, cudaMemcpyHostToDevice);
+            for (size_t k = 0; k < wd_bytes; k++) tmp_dn[k] = (uint8_t)rnd();
+            cudaMemcpy(pool_d + (size_t)p * wd_bytes, tmp_dn, wd_bytes, cudaMemcpyHostToDevice);
+        }
+        free(tmp_gu); free(tmp_dn);
+        CcExpert tabh[E];
+        float xgsc[E], xdsc[E];
+        for (int e = 0; e < E; e++) {
+            memset(&tabh[e], 0, sizeof tabh[e]);
+            tabh[e].g = pool_g + (size_t)(e % P) * wg_bytes;
+            tabh[e].u = pool_u + (size_t)(e % P) * wg_bytes;
+            tabh[e].d = pool_d + (size_t)(e % P) * wd_bytes;
+            xgsc[e] = 0.05f + 0.002f * (float)(e % 37);
+            xdsc[e] = 0.04f + 0.0015f * (float)(e % 41);
+        }
+
+        for (size_t ci = 0; ci < sizeof cases / sizeof cases[0]; ci++) {
+            const Case &cs = cases[ci];
+            if (cs.fmt != fmt) continue;
+            const int S = cs.S;
+            if (cs.device_route) {
+                /* Last case for this format: finite nonzero block scales and codes. */
+                cudaMemset(pool_g, 0x22, (size_t)P * wg_bytes);
+                cudaMemset(pool_u, 0x24, (size_t)P * wg_bytes);
+                cudaMemset(pool_d, 0x21, (size_t)P * wd_bytes);
+            }
+            std::vector<int> ib(S * K), ofs(E), cnt(E, 0), cur(E), pos_of_rk(S * K, -1);
+            std::vector<float> w_eff(S * K, 0.f);
+            for (int s = 0; s < S; s++) {
+                int chosen[K];
+                for (int kk = 0; kk < K; kk++) {
+                    int e;
+                    /* Force diverse bucket distribution: hot experts (>128, 65..128), medium (16..64),
+                     * small (2, 4, 8, 9, 15), singleton (1), empty (0), trimmed (-1). */
+                    if (cs.device_route) e = (s * K + kk) % E;
+                    else if (s == S - 1 && kk == K - 1) { e = -1; } /* trimmed rank edge case */
+                    else if (S == 1024 && kk == 0 && s < 400) { e = 0; }           /* exactly 400: coal_ns1_128_128_k<true> for GU and <false> for DN */
+                    else if (S == 1024 && kk == 1 && (s % 7) == 0) { e = 1; }      /* ~147 rows -> coal_128_64 GU (ns=3) + coal_ns1_128 DN (ns=1) */
+                    else if (S == 1024 && kk == 2 && s < 129) { e = 2; }           /* exact 129 -> coal_ns1_128 DN edge / hcm256 */
+                    else if (S == 1024 && kk == 3 && s < 128) { e = 3; }           /* exact 128 -> coal_128_64 ns=2 DN / hcm128 */
+                    else if (S == 1024 && kk == 4 && s < 65)  { e = 4; }           /* exact 65 -> coal_128_64 low edge */
+                    else if (S == 1024 && kk == 5 && s < 64)  { e = 5; }           /* exact 64 -> coal_64_128 edge */
+                    else if (S == 1024 && kk == 6 && s < 16)  { e = 6; }           /* exact 16 -> coal_64_128 low edge */
+                    else if (S == 512  && kk == 0 && (s % 5) == 0) { e = 0; }      /* ~103 rows -> coal_128_64 */
+                    else if (S == 512  && kk == 1 && (s % 7) == 0) { e = 1; }      /* ~74 rows -> coal_128_64 */
+                    else if (S == 512  && kk == 2 && s < 33)  { e = 118; }         /* exact 33 -> coal_64_128 */
+                    else if (S == 512  && kk == 2 && s >= 33 && s < 50) { e = 119; } /* exact 17 -> coal_64_128 */
+                    else if (S == 512  && kk == 2 && s >= 50 && s < 65) { e = 120; } /* exactly 15: sm15's top edge */
+                    else if (S == 512  && kk == 3 && s < 9)   { e = 121; }         /* exactly 9: sm15's low edge */
+                    else if (S == 512  && kk == 4 && s < 8)   { e = 122; }         /* exactly 8: sm8's top edge */
+                    else if (S == 512  && kk == 4 && s >= 8 && s < 13) { e = 125; } /* exactly 5: sm8's low edge */
+                    else if (S == 512  && kk == 5 && s < 4)   { e = 123; }         /* exactly 4: sm4's top edge */
+                    else if (S == 512  && kk == 5 && s >= 4 && s < 7) { e = 117; } /* exactly 3: sm4's low edge */
+                    else if (S == 512  && kk == 6 && s < 2)   { e = 124; }         /* exact 2 -> sm2 edge */
+                    else if (kk == 7 && s < 1) { e = 126; }                        /* exactly 1: the one-row kernels with two and four outputs a warp */
+                    else {
+                        do {
+                            const int cap_e = (S == 512) ? 117 : (S == 1024 ? 126 : E - 2);
+                            const int lo_e = (S == 1024) ? 7 : 0;
+                            e = lo_e + (int)(rnd() % (cap_e - lo_e)); /* leave forced experts exact & 127 empty */
+                            int dup = 0;
+                            for (int j = 0; j < kk; j++) if (chosen[j] == e) dup = 1;
+                            if (!dup) break;
+                        } while (1);
+                    }
+                    chosen[kk] = e;
+                    ib[s * K + kk] = e;
+                    if (e >= 0) {
+                        cnt[e]++;
+                        float w = cs.device_route ? 1.f / K : 0.05f + ((float)(rnd() % 1000) * 1e-4f);
+                        w_eff[s * K + kk] = cs.xscaled ? w * xdsc[e] : w;
+                    }
+                }
+            }
+            int tot = 0;
+            for (int e = 0; e < E; e++) { ofs[e] = tot; cur[e] = tot; tot += cnt[e]; }
+            std::vector<int> tok_of_pos(tot), exp_of_pos(tot);
+            for (int j = 0; j < S * K; j++) {
+                int e = ib[j];
+                if (e < 0) continue;
+                int pos = cur[e]++;
+                tok_of_pos[pos] = j / K;
+                exp_of_pos[pos] = e;
+                pos_of_rk[j] = pos;
+            }
+
+            /* True dev reference: host xp scale -> per-expert dev GEMV/GEMM + act + host scatter-sum */
+            float *hXp = (float *)malloc((size_t)tot * D * 4);
+            for (int pos = 0; pos < tot; pos++) {
+                const float *xr = hX + (size_t)tok_of_pos[pos] * D;
+                float *xd = hXp + (size_t)pos * D;
+                if (cs.xscaled) { const float sc = xgsc[exp_of_pos[pos]]; for (int d = 0; d < D; d++) xd[d] = xr[d] * sc; }
+                else memcpy(xd, xr, (size_t)D * 4);
+            }
+            float *rX = NULL, *rG = NULL, *rU = NULL, *rY = NULL;
+            cudaMalloc(&rX, (size_t)tot * D * 4); cudaMalloc(&rG, (size_t)tot * I * 4);
+            cudaMalloc(&rU, (size_t)tot * I * 4); cudaMalloc(&rY, (size_t)tot * D * 4);
+            cudaMemcpy(rX, hXp, (size_t)tot * D * 4, cudaMemcpyHostToDevice);
+            g_bd_nvfp4_fast = 0;
+            auto run_ref_gpu = [&]() {
+                for (int e = 0; e < E; e++) {
+                    int ne = cnt[e]; if (!ne) continue;
+                    int o0 = ofs[e];
+                    float *xe = rX + (size_t)o0 * D, *ge = rG + (size_t)o0 * I, *ue = rU + (size_t)o0 * I, *ye = rY + (size_t)o0 * D;
+                    if (ne >= 16) {
+                        coli_cuda_bd_gemm_raw(0, tabh[e].g, fmt, D, I, rw_gu, xe, ge, ne, NULL);
+                        coli_cuda_bd_gemm_raw(0, tabh[e].u, fmt, D, I, rw_gu, xe, ue, ne, NULL);
+                    } else {
+                        bd_gemv_launch(ge, xe, (const bd_u32 *)tabh[e].g, g_tab, fmt, D, I, rw_gu, ne, g_smem, 0, NULL);
+                        bd_gemv_launch(ue, xe, (const bd_u32 *)tabh[e].u, g_tab, fmt, D, I, rw_gu, ne, g_smem, 0, NULL);
+                    }
+                    long long na = (long long)ne * I;
+                    test_ref_act_k<<<(unsigned)((na + 255) / 256), 256>>>(ge, ue, na, act_a, act_b);
+                    if (ne >= 16) coli_cuda_bd_gemm_raw(0, tabh[e].d, fmt, I, D, rw_dn, ge, ye, ne, NULL);
+                    else          bd_gemv_launch(ye, ge, (const bd_u32 *)tabh[e].d, g_tab, fmt, I, D, rw_dn, ne, g_smem, 0, NULL);
+                }
+            };
+            run_ref_gpu();
+            cudaDeviceSynchronize();
+            float *hYr = (float *)malloc((size_t)tot * D * 4);
+            cudaMemcpy(hYr, rY, (size_t)tot * D * 4, cudaMemcpyDeviceToHost);
+            float *hRef = (float *)calloc((size_t)S * D, 4);
+            for (int s = 0; s < S; s++) {
+                float *os = hRef + (size_t)s * D;
+                for (int kk = 0; kk < K; kk++) {
+                    int pos = pos_of_rk[s * K + kk];
+                    if (pos < 0) continue;
+                    float wk = w_eff[s * K + kk];
+                    const float *cp = hYr + (size_t)pos * D;
+                    if (cs.host_fma) {
+                        for (int d = 0; d < D; d++) os[d] = fmaf(wk, cp[d], os[d]);
+                    } else {
+                        for (int d = 0; d < D; d++) { volatile float prod = wk * cp[d]; os[d] = os[d] + prod; }
+                    }
+                }
+            }
+
+            /* candidate: the prompt MoE on the device, fully grouped */
+            CcInk2PrefillMoe pm{};
+            pm.S = S; pm.E = E; pm.K = K; pm.D = D; pm.I = I;
+            pm.fmt = fmt; pm.fmt_d = fmt; pm.tot = tot;
+            pm.xscaled = cs.xscaled; pm.host_fma = cs.host_fma;
+            pm.act_a = act_a; pm.act_b = act_b;
+            pm.tabh = tabh; pm.xgsc = cs.xscaled ? xgsc : NULL;
+            pm.ofs = ofs.data(); pm.cnt = cnt.data();
+            pm.tok_of_pos = tok_of_pos.data(); pm.exp_of_pos = exp_of_pos.data();
+            pm.pos_of_rk = pos_of_rk.data(); pm.w_eff = w_eff.data();
+            if (cs.device_route) {
+                /* Eight equal logits per row, all others lower. The host oracle above uses the
+                 * same eight IDs and exact 1/8 weights, not the device router's output. */
+                std::vector<float> logits((size_t)S * E, -32.f);
+                std::vector<int> counts(E);
+                for (int j = 0; j < S * K; j++) logits[(size_t)(j / K) * E + ib[j]] = 0.f;
+                float *dl = nullptr, *db = nullptr; int *dc = nullptr;
+                CcInk2PfRouteDev route = {S, E, K, 0, 1.f};
+                int routed = cudaMalloc(&dl, logits.size() * sizeof(float)) == cudaSuccess &&
+                    cudaMalloc(&db, E * sizeof(float)) == cudaSuccess && cudaMalloc(&dc, E * sizeof(int)) == cudaSuccess &&
+                    cudaMemset(db, 0, E * sizeof(float)) == cudaSuccess &&
+                    cudaMemcpy(dl, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                    coli_cuda_ink2_pf_route_dev_async(0, dl, db, dc, &route, nullptr) &&
+                    cudaMemcpy(counts.data(), dc, E * sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess && counts == cnt;
+                if (!routed) { printf("FAIL device route counts\n"); fails++; }
+                cudaFree(dl); cudaFree(db); cudaFree(dc);
+                pm.dev_routed = pm.moe_rows = 1; pm.xdsc = xdsc;
+                pm.tok_of_pos = pm.exp_of_pos = pm.pos_of_rk = nullptr; pm.w_eff = nullptr;
+                /* planar=0 rejects the tile path even when its switch is on. */
+            }
+            g_bd_nvfp4_fast = 1;
+            cudaMemset(dY_cand, 0xA5, (size_t)S * D * 4); /* poison output to verify full overwrite without memset */
+            int ok = coli_cuda_ink2_prefill_moe_async(0, dX_in, dY_cand, &pm, NULL) && cudaDeviceSynchronize() == cudaSuccess;
+            float *hCand = (float *)malloc((size_t)S * D * 4);
+            cudaMemcpy(hCand, dY_cand, (size_t)S * D * 4, cudaMemcpyDeviceToHost);
+            size_t diffs = 0, first = 0; uint32_t b0 = 0, b1 = 0;
+            for (size_t i = 0; i < (size_t)S * D; i++) {
+                uint32_t u0, u1; memcpy(&u0, &hRef[i], 4); memcpy(&u1, &hCand[i], 4);
+                if (u0 != u1) { if (!diffs) { first = i; b0 = u0; b1 = u1; } diffs++; }
+            }
+            if (cs.device_route) {
+                bool nonzero = false;
+                for (size_t i = 0; i < (size_t)S * D; i++) {
+                    if (!std::isfinite(hRef[i])) ok = 0;
+                    nonzero |= hRef[i] != 0.f;
+                }
+                ok = ok && nonzero;
+            }
+            if (!ok || diffs) {
+                printf("FAIL ink2-pf-moe %s: ok=%d diffs=%zu (first s=%zu d=%zu ref=%08x cand=%08x)\n",
+                       cs.name, ok, diffs, first / D, first % D, b0, b1);
+                fails++;
+            } else if (do_bench && cs.host_fma == 1 && !cs.device_route) {
+                /* time the per-expert GPU path (g_bd_nvfp4_fast=1) against the fully grouped one */
+                const int reps = S >= 512 ? 5 : 15;
+                g_bd_nvfp4_fast = 1;
+                run_ref_gpu(); cudaDeviceSynchronize();
+                double a0 = now();
+                for (int r = 0; r < reps; r++) run_ref_gpu();
+                cudaDeviceSynchronize();
+                double t_per_expert = (now() - a0) * 1e3 / reps;
+                coli_cuda_ink2_prefill_moe_async(0, dX_in, dY_cand, &pm, NULL); cudaDeviceSynchronize();
+                double a1 = now();
+                for (int r = 0; r < reps; r++) coli_cuda_ink2_prefill_moe_async(0, dX_in, dY_cand, &pm, NULL);
+                cudaDeviceSynchronize();
+                double t_grouped = (now() - a1) * 1e3 / reps;
+                printf("  ok ink2-pf-moe %-16s: per-expert=%6.2f ms | grouped=%6.2f ms | %5.2fx | 0 diffs\n",
+                       cs.name, t_per_expert, t_grouped, t_per_expert / t_grouped);
+            } else {
+                printf("  ok ink2-pf-moe %-16s: 0 diffs\n", cs.name);
+            }
+            free(hXp); free(hYr); free(hRef); free(hCand);
+            cudaFree(rX); cudaFree(rG); cudaFree(rU); cudaFree(rY);
+        }
+        cudaFree(pool_g); cudaFree(pool_u); cudaFree(pool_d);
+    }
+    /* check ink2_persist_scr=1 on the dense hcm_gemm (Q8_0 split-K, ns=1, and the shapes that take BM128 instead of BM256
+     * for the wave tail) and on f32t_gemm */
+    {
+        DeviceContext *ctx = find_ctx(0);
+        const int prev_ps = ctx ? ctx->ink2_persist_scr : 0;
+        const int test_S[3] = {64, 512, 1024};
+        struct Q8Shape { const char *tag; int I, O; };
+        const Q8Shape q8s[3] = {{"R_384", 2304, 384}, {"O_2304", 3072, 2304}, {"Q_3072", 2304, 3072}};
+        const int maxI = 3072, maxO = 3072, Of = 64;
+        const size_t max_rb = (size_t)(maxI / 32) * 34;
+        const int max_rw = (int)((max_rb + 3) / 4);
+        float *hXin2 = (float *)malloc((size_t)1024 * maxI * 4);
+        for (size_t k = 0; k < (size_t)1024 * maxI; k++) hXin2[k] = ((int)(rnd() % 2001) - 1000) * 1e-3f;
+        float *dXin2 = NULL; cudaMalloc(&dXin2, (size_t)1024 * maxI * 4);
+        cudaMemcpy(dXin2, hXin2, (size_t)1024 * maxI * 4, cudaMemcpyHostToDevice);
+        uint8_t *hwq = (uint8_t *)malloc((size_t)maxO * max_rw * 4);
+        for (size_t k = 0; k < (size_t)maxO * max_rw * 4; k++) hwq[k] = (uint8_t)rnd();
+        void *dwq = NULL; cudaMalloc(&dwq, (size_t)maxO * max_rw * 4);
+        cudaMemcpy(dwq, hwq, (size_t)maxO * max_rw * 4, cudaMemcpyHostToDevice);
+        float *hwf = (float *)malloc((size_t)Of * 2304 * 4);
+        for (size_t k = 0; k < (size_t)Of * 2304; k++) hwf[k] = ((int)(rnd() % 2001) - 1000) * 1e-3f;
+        float *dwf = NULL; cudaMalloc(&dwf, (size_t)Of * 2304 * 4);
+        cudaMemcpy(dwf, hwf, (size_t)Of * 2304 * 4, cudaMemcpyHostToDevice);
+        float *dy0 = NULL, *dy1 = NULL;
+        cudaMalloc(&dy0, (size_t)1024 * maxO * 4); cudaMalloc(&dy1, (size_t)1024 * maxO * 4);
+        float *h0 = (float *)malloc((size_t)1024 * maxO * 4), *h1 = (float *)malloc((size_t)1024 * maxO * 4);
+        for (int si = 0; si < 3; si++) {
+            const int S = test_S[si];
+            for (int qi = 0; qi < 3; qi++) {
+                const int Iq = q8s[qi].I, Oq = q8s[qi].O;
+                const int rw = (int)(((size_t)(Iq / 32) * 34 + 3) / 4);
+                ColiCudaTensor tq{}; tq.weights = dwq; tq.fmt = 108; tq.I = Iq; tq.O = Oq; tq.device = 0; tq.row_words = rw;
+                tq.weight_bytes = (size_t)Oq * rw * 4;
+                if (ctx) ctx->ink2_persist_scr = 0;
+                int ok0 = hcm_gemm(ctx, &tq, dy0, dXin2, S, NULL) && cudaDeviceSynchronize() == cudaSuccess;
+                if (ctx) { (void)hcg_part_buf(ctx, NULL, 32u << 20); ctx->ink2_persist_scr = 1; }
+                int ok1 = hcm_gemm(ctx, &tq, dy1, dXin2, S, NULL) && cudaDeviceSynchronize() == cudaSuccess;
+                cudaMemcpy(h0, dy0, (size_t)S * Oq * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(h1, dy1, (size_t)S * Oq * 4, cudaMemcpyDeviceToHost);
+                if (!ok0 || !ok1 || memcmp(h0, h1, (size_t)S * Oq * 4) != 0) {
+                    printf("FAIL ink2-persist-scr hcm_gemm %s S=%d (ok=%d/%d)\n", q8s[qi].tag, S, ok0, ok1); fails++;
+                } else {
+                    printf("  ok ink2-persist-scr hcm_gemm %-6s S=%4d: 0 diffs\n", q8s[qi].tag, S);
+                }
+            }
+            if (S <= 512) {
+                if (ctx) ctx->ink2_persist_scr = 0;
+                int ok0 = f32t_gemm(ctx, dy0, dX_in, dwf, S, 2304, Of, NULL) && cudaDeviceSynchronize() == cudaSuccess;
+                if (ctx) ctx->ink2_persist_scr = 1;
+                int ok1 = f32t_gemm(ctx, dy1, dX_in, dwf, S, 2304, Of, NULL) && cudaDeviceSynchronize() == cudaSuccess;
+                cudaMemcpy(h0, dy0, (size_t)S * Of * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(h1, dy1, (size_t)S * Of * 4, cudaMemcpyDeviceToHost);
+                if (!ok0 || !ok1 || memcmp(h0, h1, (size_t)S * Of * 4) != 0) {
+                    printf("FAIL ink2-persist-scr f32t_gemm S=%d (ok=%d/%d)\n", S, ok0, ok1); fails++;
+                } else {
+                    printf("  ok ink2-persist-scr f32t_gemm S=%d: 0 diffs\n", S);
+                }
+            }
+        }
+        if (ctx) ctx->ink2_persist_scr = prev_ps;
+        free(hXin2); free(hwq); free(hwf); free(h0); free(h1);
+        cudaFree(dXin2); cudaFree(dwq); cudaFree(dwf); cudaFree(dy0); cudaFree(dy1);
+    }
+    cudaFree(dX_in); cudaFree(dY_cand); free(hX);
+    g_bd_nvfp4_fast = -1;
+    printf("ink2-pf-moe: %s\n", fails ? "FAILED" : "all 0 diffs");
+}
+
+/* the decode's helpers: exhaustive device tests of bdi_ue4m3h_pair, bdi_km4_fast and bdx_quant_q8_warp */
+__global__ static void test_ue4m3_pair_k(int *err_cnt) {
+    const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= 65536u) return;
+    const bd_u32 b0 = idx & 255u, b1 = (idx >> 8) & 255u;
+    const float r0 = bdi_ue4m3h(b0), r1 = bdi_ue4m3h(b1);
+    const float2 p0 = bdi_ue4m3h_pair(b0 | (b1 << 8), 0u);
+    const float2 p1 = bdi_ue4m3h_pair((b0 << 16) | (b1 << 24), 1u);
+    if (__float_as_uint(r0) != __float_as_uint(p0.x) || __float_as_uint(r1) != __float_as_uint(p0.y) ||
+        __float_as_uint(r0) != __float_as_uint(p1.x) || __float_as_uint(r1) != __float_as_uint(p1.y))
+        atomicAdd(err_cnt, 1);
+}
+__global__ static void test_km4_fast_k(int *err_cnt) {
+    const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= 65536u) return;
+    const bd_u32 w_lo = idx | ((idx ^ 0xA55Au) << 16);
+    const bd_u32 w_hi = (idx << 16) | (idx ^ 0x5AA5u);
+    if (bdi_km4(w_lo, 0) != bdi_km4_fast<0>(w_lo) || bdi_km4(w_lo, 4) != bdi_km4_fast<4>(w_lo) ||
+        bdi_km4(w_hi, 0) != bdi_km4_fast<0>(w_hi) || bdi_km4(w_hi, 4) != bdi_km4_fast<4>(w_hi))
+        atomicAdd(err_cnt, 1);
+}
+__global__ static void test_q8_warp_ref_k(const float *x, int I, int nr, uint4 *q, float *dx) {
+    const int nb = I >> 5;
+    const int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= nr * nb) return;
+    const int r = idx / nb, b = idx - r * nb;
+    bdx_quant_q8_block(x + (size_t)r * I, I, r, b, q, dx);
+}
+__global__ static void test_q8_warp_cand_k(const float *x, int I, int nr, uint4 *q, float *dx) {
+    const int nb = I >> 5, qr = bd_xq_row(I);
+    const int wp = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5), ln = (int)threadIdx.x & 31;
+    if (wp >= nr * nb) return;
+    const int r = wp / nb, b = wp - r * nb;
+    bdx_quant_q8_warp(x[(size_t)r * I + (size_t)b * 32 + ln], r, b, nb, qr, q, dx);
+}
+
+/* the one-row decode kernels, bit-identical, and a microbenchmark with cold DRAM (>= 192 MiB):
+ * f32_gemv_ink2_k, bd_gemv_q8_s1_k, bd_gemv_q8_5mat_s1_k, preq APIs,
+ * bdi_ue4m3h_pair (65536 pairs), bdi_km4_fast (131072 cases), bdx_quant_q8_warp,
+ * moe_bd_gu_s1_cp_k + moe_bd_dn_s1_cp_k (exact-sized ex.d OOB-safe, NVFP4 & Q8_0). */
+static void check_ink2_decode_s1(int do_bench) {
+    DeviceContext *ctx = find_ctx(0);
+    if (!ctx) { printf("FAIL ink2-dec-s1: no ctx\n"); fails++; return; }
+    const int prev_df = ctx->ink2_decode_fast, prev_cp = g_ink2_moe_cp;
+    (void)ink2_dec_xq_buf(ctx, 65536u, NULL);
+
+    /* 0. exhaustive bit-identical checks of the SWAR and warp-Q8 primitives */
+    {
+        int *d_err = NULL, h_err = -1;
+        cudaMalloc(&d_err, 4);
+        cudaMemset(d_err, 0, 4);
+        test_ue4m3_pair_k<<<256, 256>>>(d_err);
+        cudaDeviceSynchronize(); cudaMemcpy(&h_err, d_err, 4, cudaMemcpyDeviceToHost);
+        if (h_err != 0) { printf("FAIL bdi_ue4m3h_pair: %d/65536 diffs\n", h_err); fails++; }
+        else printf("  ok %-28s: 65536/65536 pairs, 0 diffs\n", "bdi_ue4m3h_pair");
+
+        cudaMemset(d_err, 0, 4);
+        test_km4_fast_k<<<256, 256>>>(d_err);
+        cudaDeviceSynchronize(); cudaMemcpy(&h_err, d_err, 4, cudaMemcpyDeviceToHost);
+        if (h_err != 0) { printf("FAIL bdi_km4_fast: %d diffs\n", h_err); fails++; }
+        else printf("  ok %-28s: 131072/131072 cases, 0 diffs\n", "bdi_km4_fast<0/4>");
+        cudaFree(d_err);
+
+        for (int nr : {1, 3}) {
+            const int I = (nr == 1) ? 3072 : 2304;
+            std::vector<float> hx((size_t)nr * I);
+            for (size_t i = 0; i < hx.size(); i++) hx[i] = ((int)(rnd() % 20001) - 10000) * 1e-4f;
+            /* Edge cases: all-zero block, -0.0f, tiny subnormal, huge value, tie half-to-even, NaN */
+            for (int k = 0; k < 32; k++) hx[k] = (k & 1) ? -0.0f : 0.0f;
+            for (int k = 0; k < 32; k++) hx[32 + k] = (k == 7) ? 1e-38f : -0.0f;
+            for (int k = 0; k < 32; k++) hx[64 + k] = (k == 0) ? 127.f : (float)(k - 16) * 0.5f;
+            hx[96] = NAN; hx[97] = 1.5f; hx[98] = -2.5f;
+            hx[128] = 1e20f; hx[129] = -1e20f;
+            const size_t nb_bytes = bd_xq_q8_bytes(I, nr);
+            const int qr = bd_xq_row(I);
+            float *dx = NULL; void *b0 = NULL, *b1 = NULL;
+            cudaMalloc(&dx, hx.size() * 4); cudaMalloc(&b0, nb_bytes); cudaMalloc(&b1, nb_bytes);
+            cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemset(b0, 0, nb_bytes); cudaMemset(b1, 0, nb_bytes);
+            const int tot_b = nr * (I >> 5);
+            test_q8_warp_ref_k<<<(tot_b + 255) / 256, 256>>>(dx, I, nr, (uint4 *)b0, (float *)((uint4 *)b0 + (size_t)nr * qr));
+            test_q8_warp_cand_k<<<(tot_b * 32 + 255) / 256, 256>>>(dx, I, nr, (uint4 *)b1, (float *)((uint4 *)b1 + (size_t)nr * qr));
+            cudaDeviceSynchronize();
+            std::vector<uint8_t> h0(nb_bytes), h1(nb_bytes);
+            cudaMemcpy(h0.data(), b0, nb_bytes, cudaMemcpyDeviceToHost);
+            cudaMemcpy(h1.data(), b1, nb_bytes, cudaMemcpyDeviceToHost);
+            /* Compare only live q blocks (bd_x4(2*b), bd_x4(2*b+1)) and dx[r*nb+b] (padding slots untouched) */
+            size_t qdiffs = 0;
+            for (int r = 0; r < nr; r++) {
+                for (int b = 0; b < (I >> 5); b++) {
+                    const size_t o0 = ((size_t)r * qr + bd_x4(2 * b)) * 16;
+                    const size_t o1 = ((size_t)r * qr + bd_x4(2 * b + 1)) * 16;
+                    if (memcmp(&h0[o0], &h1[o0], 16) || memcmp(&h0[o1], &h1[o1], 16)) qdiffs++;
+                    const size_t od = (size_t)nr * qr * 16 + ((size_t)r * (I >> 5) + b) * 4;
+                    if (memcmp(&h0[od], &h1[od], 4)) qdiffs++;
+                }
+            }
+            if (qdiffs) { printf("FAIL bdx_quant_q8_warp nr=%d I=%d: %zu block diffs\n", nr, I, qdiffs); fails++; }
+            else printf("  ok bdx_quant_q8_warp nr=%d I=%4d: 0 diffs (incl. 0/-0/sub/huge/NaN)\n", nr, I);
+            cudaFree(dx); cudaFree(b0); cudaFree(b1);
+        }
+    }
+
+    auto cmp_vec = [&](const float *a, const float *b, size_t n, const char *what, double t_dev, double t_c) {
+        size_t diffs = 0, first = 0; uint32_t b0 = 0, b1 = 0;
+        for (size_t i = 0; i < n; i++) {
+            uint32_t u0, u1; memcpy(&u0, &a[i], 4); memcpy(&u1, &b[i], 4);
+            if (u0 != u1) { if (!diffs) { first = i; b0 = u0; b1 = u1; } diffs++; }
+        }
+        if (diffs) {
+            printf("FAIL %s: %zu diffs (first=%zu ref=%08x cand=%08x)\n", what, diffs, first, b0, b1);
+            fails++;
+        } else if (do_bench && t_dev > 0.0) {
+            printf("  ok %-28s: dev=%6.1f us | ldg=%6.1f us (%.2fx) | 0 diffs\n", what, t_dev, t_c, t_dev / t_c);
+        } else {
+            printf("  ok %-28s: 0 diffs\n", what);
+        }
+    };
+
+    /* 1. f32_gemv_ink2_k: (2304->24, 2304->32, 2304->128, 4608->64, 1024->64) at S=1 & S=4 */
+    {
+        const int shapes[][3] = {{2304, 24, 1}, {2304, 32, 1}, {2304, 128, 1}, {4608, 64, 1}, {4608, 64, 4}, {1024, 64, 1}};
+        for (auto &sh : shapes) {
+            const int I = sh[0], O = sh[1], S = sh[2];
+            std::vector<float> hx((size_t)S * I), hw((size_t)O * I), h0((size_t)S * O), h1((size_t)S * O);
+            for (auto &v : hx) v = ((int)(rnd() % 20001) - 10000) * 1e-4f;
+            for (auto &v : hw) v = ((int)(rnd() % 20001) - 10000) * 1e-4f;
+            ColiCudaTensor *t = NULL;
+            coli_cuda_tensor_upload(&t, hw.data(), NULL, 0, I, O, 0);
+            float *dx = NULL, *dy0 = NULL, *dy1 = NULL;
+            cudaMalloc(&dx, (size_t)S * I * 4); cudaMalloc(&dy0, (size_t)S * O * 4); cudaMalloc(&dy1, (size_t)S * O * 4);
+            cudaMemcpy(dx, hx.data(), (size_t)S * I * 4, cudaMemcpyHostToDevice);
+            ctx->ink2_decode_fast = 0;
+            int ok0 = coli_cuda_tensor_gemm_async(t, dy0, dx, S, NULL) && cudaDeviceSynchronize() == cudaSuccess;
+            double t0 = 0, t1 = 0;
+            if (do_bench && S == 1) {
+                double a = now();
+                for (int r = 0; r < 100; r++) coli_cuda_tensor_gemm_async(t, dy0, dx, S, NULL);
+                cudaDeviceSynchronize(); t0 = (now() - a) * 1e6 / 100.0;
+            }
+            ctx->ink2_decode_fast = 1;
+            int ok1 = coli_cuda_tensor_gemm_async(t, dy1, dx, S, NULL) && cudaDeviceSynchronize() == cudaSuccess;
+            if (do_bench && S == 1) {
+                double a = now();
+                for (int r = 0; r < 100; r++) coli_cuda_tensor_gemm_async(t, dy1, dx, S, NULL);
+                cudaDeviceSynchronize(); t1 = (now() - a) * 1e6 / 100.0;
+            }
+            cudaMemcpy(h0.data(), dy0, (size_t)S * O * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(h1.data(), dy1, (size_t)S * O * 4, cudaMemcpyDeviceToHost);
+            char nm[64]; snprintf(nm, sizeof nm, "f32-gemv %dx%d S=%d", I, O, S);
+            if (!ok0 || !ok1) { printf("FAIL %s launch\n", nm); fails++; }
+            else cmp_vec(h0.data(), h1.data(), (size_t)S * O, nm, t0, t1);
+            coli_cuda_tensor_free(t); cudaFree(dx); cudaFree(dy0); cudaFree(dy1);
+        }
+    }
+
+    /* 2. bd_gemv_q8_s1_k (O_proj 3072->2304, lm_head-like 2304->200058 / 4099) & 5-mat Q+K+V+R+AG (sep=0 & sep=1) */
+    {
+        auto make_q8 = [&](int I, int O) -> ColiCudaTensor * {
+            long rb = ref_row_bytes(8, I);
+            std::vector<uint8_t> w((size_t)O * rb);
+            for (size_t k = 0; k < w.size(); k++) w[k] = (uint8_t)rnd();
+            for (int o = 0; o < O; o++) for (long b = 0; b + 34 <= rb; b += 34) bd_fix(8, &w[(size_t)o * rb + b]);
+            ColiCudaTensor *t = NULL;
+            coli_cuda_tensor_upload(&t, w.data(), NULL, 108, I, O, 0);
+            return t;
+        };
+        const int s_shapes[][2] = {{3072, 2304}, {2304, 4099}, {2304, do_bench ? 200058 : 3072}};
+        for (auto &sh : s_shapes) {
+            const int I = sh[0], O = sh[1];
+            ColiCudaTensor *t = make_q8(I, O);
+            std::vector<float> hx(I), h0(O), h1(O);
+            for (auto &v : hx) v = ((int)(rnd() % 20001) - 10000) * 1e-4f;
+            float *dx = NULL, *dy0 = NULL, *dy1 = NULL;
+            cudaMalloc(&dx, (size_t)I * 4); cudaMalloc(&dy0, (size_t)O * 4); cudaMalloc(&dy1, (size_t)O * 4);
+            cudaMemcpy(dx, hx.data(), (size_t)I * 4, cudaMemcpyHostToDevice);
+            ctx->ink2_decode_fast = 0;
+            coli_cuda_tensor_gemm_async(t, dy0, dx, 1, NULL); cudaDeviceSynchronize();
+            cudaMemcpy(h0.data(), dy0, (size_t)O * 4, cudaMemcpyDeviceToHost);
+            double td = 0, tc = 0;
+            const int reps = O > 50000 ? 15 : 80;
+            if (do_bench) { double a = now(); for (int r = 0; r < reps; r++) coli_cuda_tensor_gemm_async(t, dy0, dx, 1, NULL); cudaDeviceSynchronize(); td = (now() - a) * 1e6 / reps; }
+            ctx->ink2_decode_fast = 1;
+            coli_cuda_tensor_gemm_async(t, dy1, dx, 1, NULL); cudaDeviceSynchronize();
+            cudaMemcpy(h1.data(), dy1, (size_t)O * 4, cudaMemcpyDeviceToHost);
+            if (do_bench) { double a = now(); for (int r = 0; r < reps; r++) coli_cuda_tensor_gemm_async(t, dy1, dx, 1, NULL); cudaDeviceSynchronize(); tc = (now() - a) * 1e6 / reps; }
+            char nm[64]; snprintf(nm, sizeof nm, "q8-s1 %dx%d", I, O);
+            cmp_vec(h0.data(), h1.data(), O, nm, td, tc);
+            coli_cuda_tensor_free(t); cudaFree(dx); cudaFree(dy0); cudaFree(dy1);
+        }
+        /* 5-mat Q+K+V+R+AG (sep=0 & sep=1, real Inkling dims: 3072, 1024, 1024, 384, 3072) */
+        const int I = 2304, O5[5] = {3072, 1024, 1024, 384, 3072};
+        ColiCudaTensor *t5[5];
+        for (int j = 0; j < 5; j++) t5[j] = make_q8(I, O5[j]);
+        float *dx[3], *yref[5], *ycnd[5];
+        for (int j = 0; j < 3; j++) {
+            std::vector<float> hx(I); for (auto &v : hx) v = ((int)(rnd() % 20001) - 10000) * 1e-4f;
+            cudaMalloc(&dx[j], (size_t)I * 4); cudaMemcpy(dx[j], hx.data(), (size_t)I * 4, cudaMemcpyHostToDevice);
+        }
+        for (int j = 0; j < 5; j++) { cudaMalloc(&yref[j], (size_t)O5[j] * 4); cudaMalloc(&ycnd[j], (size_t)O5[j] * 4); }
+        for (int sep : {0, 1}) {
+            const float *xk = sep ? dx[1] : dx[0], *xv = sep ? dx[2] : dx[0];
+            ctx->ink2_decode_fast = 0;
+            auto run_ref5 = [&]() {
+                coli_cuda_tensor_gemm_async(t5[0], yref[0], dx[0], 1, NULL);
+                coli_cuda_tensor_gemm_async(t5[1], yref[1], xk,    1, NULL);
+                coli_cuda_tensor_gemm_async(t5[2], yref[2], xv,    1, NULL);
+                coli_cuda_tensor_gemm_async(t5[3], yref[3], dx[0], 1, NULL);
+                coli_cuda_tensor_gemm_async(t5[4], yref[4], dx[0], 1, NULL);
+            };
+            run_ref5(); cudaDeviceSynchronize();
+            double td = 0, tc = 0;
+            if (do_bench) { double a = now(); for (int r = 0; r < 60; r++) run_ref5(); cudaDeviceSynchronize(); td = (now() - a) * 1e6 / 60.0; }
+            ctx->ink2_decode_fast = 1;
+            auto check5 = [&](double &tout) {
+                for (int j = 0; j < 5; j++) cudaMemset(ycnd[j], 0xA5, (size_t)O5[j] * 4);
+                int r = coli_cuda_ink2_qkrvag_s1_async(t5[0], t5[1], t5[2], t5[3], t5[4], dx[0], xk, xv,
+                                                       ycnd[0], ycnd[1], ycnd[2], ycnd[3], ycnd[4], NULL);
+                cudaDeviceSynchronize();
+                if (r != 1) { printf("FAIL qkrvag5 sep=%d r=%d\n", sep, r); fails++; return; }
+                for (int j = 0; j < 5; j++) {
+                    std::vector<float> a(O5[j]), b(O5[j]);
+                    cudaMemcpy(a.data(), yref[j], (size_t)O5[j] * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(b.data(), ycnd[j], (size_t)O5[j] * 4, cudaMemcpyDeviceToHost);
+                    if (memcmp(a.data(), b.data(), (size_t)O5[j] * 4) != 0) {
+                        printf("FAIL qkrvag5 sep=%d mat=%d diffs!\n", sep, j); fails++;
+                    }
+                }
+                if (do_bench) {
+                    double a = now();
+                    for (int rep = 0; rep < 60; rep++)
+                        coli_cuda_ink2_qkrvag_s1_async(t5[0], t5[1], t5[2], t5[3], t5[4], dx[0], xk, xv,
+                                                       ycnd[0], ycnd[1], ycnd[2], ycnd[3], ycnd[4], NULL);
+                    cudaDeviceSynchronize(); tout = (now() - a) * 1e6 / 60.0;
+                }
+            };
+            check5(tc);
+            if (do_bench) printf("  ok q8-5mat sep=%d               : dev=%6.1f us | ldg=%6.1f us (%.2fx) | 0 diffs\n",
+                                 sep, td, tc, td / tc);
+            else printf("  ok q8-5mat sep=%d               : 0 diffs\n", sep);
+        }
+        for (int j = 0; j < 5; j++) { coli_cuda_tensor_free(t5[j]); cudaFree(yref[j]); cudaFree(ycnd[j]); }
+        for (int j = 0; j < 3; j++) cudaFree(dx[j]);
+    }
+
+    /* 3. moe_bd_s1 + moe_sum_s1_k (NVFP4 40/40 with esc_off & Q8_0 8/8 without esc_off, real Inkling D=2304, I=1152, K=8, E=16) */
+    for (int tc = 0; tc < 2; tc++) {
+        const int fmt = tc == 0 ? 40 : 8, esc = tc == 0 ? 1 : 0;
+        const int D = 2304, I = 1152, K = 8, E = 16;
+        const long rg = ref_row_bytes(fmt, D), rd = ref_row_bytes(fmt, I);
+        const int bg = ref_block_bytes(fmt), bdb = ref_block_bytes(fmt);
+        const size_t gb = (size_t)rg * I, db = (size_t)rd * D;
+        const size_t esc_off = ((size_t)E * sizeof(CcExpert) + 255) / 256 * 256;
+        char *htab = (char *)calloc(esc_off + (size_t)E * 8, 1);
+        CcExpert *tab = (CcExpert *)htab;
+        float *es = (float *)(htab + esc_off);
+        std::vector<ColiCudaTensor *> tt(3 * E, nullptr);
+        std::vector<uint8_t> bufG(gb), bufU(gb), bufD(db);
+        for (int e = 0; e < E; e++) {
+            for (size_t k = 0; k < gb; k++) { bufG[k] = (uint8_t)rnd(); bufU[k] = (uint8_t)rnd(); }
+            for (size_t k = 0; k < db; k++) bufD[k] = (uint8_t)rnd();
+            auto fix = [&](uint8_t *p, long rlen, int blen, int rows) {
+                for (int o = 0; o < rows; o++) for (long b = 0; b + blen <= rlen; b += blen) {
+                    bd_fix(fmt, p + (size_t)o * rlen + b);
+                    if (fmt == 40) for (int j = 0; j < 4; j++) p[(size_t)o * rlen + b + j] = (uint8_t)(((2 + rnd() % 3) << 3) | (rnd() & 7));
+                }
+            };
+            fix(bufG.data(), rg, bg, I); fix(bufU.data(), rg, bg, I); fix(bufD.data(), rd, bdb, D);
+            coli_cuda_tensor_upload(&tt[3 * e], bufG.data(), NULL, 100 + fmt, D, I, 0);
+            coli_cuda_tensor_upload(&tt[3 * e + 1], bufU.data(), NULL, 100 + fmt, D, I, 0);
+            coli_cuda_tensor_upload(&tt[3 * e + 2], bufD.data(), NULL, 100 + fmt, I, D, 0);
+            const float *sc; int gsz;
+            coli_cuda_tensor_dev(tt[3 * e], &tab[e].g, &sc, &gsz);
+            coli_cuda_tensor_dev(tt[3 * e + 1], &tab[e].u, &sc, &gsz);
+            coli_cuda_tensor_dev(tt[3 * e + 2], &tab[e].d, &sc, &gsz);
+            es[2 * e] = esc ? 0.08f + 0.01f * (e % 7) : 1.f;
+            es[2 * e + 1] = esc ? 0.06f + 0.01f * (e % 5) : 1.f;
+        }
+        std::vector<float> hx(D), hw(K), h0(D), h1(D), h2(D);
+        std::vector<int> hids(K);
+        for (auto &v : hx) v = ((int)(rnd() % 20001) - 10000) * 1e-4f;
+        for (int k = 0; k < K; k++) { hids[k] = (k == 7 && tc == 1) ? -1 : k * 2 % E; hw[k] = 0.05f + 0.03f * k; }
+        char *dtab = NULL; float *dx = NULL, *dw = NULL, *dy0 = NULL, *dy1 = NULL, *dh = NULL; int *di = NULL;
+        cudaMalloc(&dtab, esc_off + (size_t)E * 8); cudaMalloc(&dx, (size_t)D * 4); cudaMalloc(&dw, (size_t)K * 4);
+        cudaMalloc(&dy0, (size_t)D * 4); cudaMalloc(&dy1, (size_t)D * 4);
+        cudaMalloc(&dh, cc_moe_hid_floats(1, K, D, I, E) * 4); cudaMalloc(&di, (size_t)K * 4);
+        cudaMemcpy(dtab, htab, esc_off + (size_t)E * 8, cudaMemcpyHostToDevice);
+        cudaMemcpy(dx, hx.data(), (size_t)D * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dw, hw.data(), (size_t)K * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(di, hids.data(), (size_t)K * 4, cudaMemcpyHostToDevice);
+        CcMoe mp{};
+        mp.S = 1; mp.K = K; mp.D = D; mp.I = I; mp.fmt = 100 + fmt; mp.fmt_d = 100 + fmt; mp.parts = 3; mp.E = E;
+        mp.act = 1; mp.x_row = D; mp.i_row = K; mp.w_row = K; mp.y_row = D; mp.h_off = -1;
+        mp.esc_off = esc ? (int)esc_off : 0; mp.act_a = 15.f; mp.act_b = 15.f;
+        ctx->ink2_decode_fast = 0;
+        coli_cuda_moe_async(0, (const CcExpert *)dtab, dx, di, dw, dh, dy0, NULL, &mp, NULL); cudaDeviceSynchronize();
+        cudaMemcpy(h0.data(), dy0, (size_t)D * 4, cudaMemcpyDeviceToHost);
+        ctx->ink2_decode_fast = 1; g_ink2_moe_cp = 1;
+        cudaMemset(dy1, 0xA5, (size_t)D * 4);
+        coli_cuda_moe_async(0, (const CcExpert *)dtab, dx, di, dw, dh, dy1, NULL, &mp, NULL); cudaDeviceSynchronize();
+        cudaMemcpy(h1.data(), dy1, (size_t)D * 4, cudaMemcpyDeviceToHost);
+        /* Also test pre-quantized coli_cuda_ink2_moe_s1_preq_async with exact-sized ex.d */
+        {
+            const size_t q8b = bd_xq_q8_bytes(D, 1);
+            void *dq8 = NULL;
+            cudaMalloc(&dq8, q8b);
+            const int nb = D >> 5, qr = bd_xq_row(D);
+            test_q8_warp_cand_k<<<(nb * 32 + 255) / 256, 256>>>(dx, D, 1, (uint4 *)dq8, (float *)((uint4 *)dq8 + qr));
+            cudaMemset(dy1, 0xA5, (size_t)D * 4);
+            int rp = coli_cuda_ink2_moe_s1_preq_async(0, (const CcExpert *)dtab, dq8, di, dw, dh, dy1, &mp, NULL);
+            cudaDeviceSynchronize();
+            cudaMemcpy(h2.data(), dy1, (size_t)D * 4, cudaMemcpyDeviceToHost);
+            if (rp != 1 || memcmp(h0.data(), h2.data(), (size_t)D * 4) != 0) {
+                printf("FAIL moe-s1-preq %s (rp=%d diffs!)\n", fmt == 40 ? "nvfp4" : "q8_0", rp);
+                fails++;
+            } else {
+                printf("  ok moe-s1-preq %-16s: 0 diffs (exact-sized ex.d)\n", fmt == 40 ? "nvfp4" : "q8_0");
+            }
+            cudaFree(dq8);
+        }
+        /* Also check the fallback without shared memory (g_ink2_moe_cp = 0) bit-exactness */
+        g_ink2_moe_cp = 0;
+        cudaMemset(dy1, 0xA5, (size_t)D * 4);
+        coli_cuda_moe_async(0, (const CcExpert *)dtab, dx, di, dw, dh, dy1, NULL, &mp, NULL); cudaDeviceSynchronize();
+        cudaMemcpy(h2.data(), dy1, (size_t)D * 4, cudaMemcpyDeviceToHost);
+        if (memcmp(h0.data(), h2.data(), (size_t)D * 4) != 0) { printf("FAIL moe-s1-nocp %s diffs\n", fmt == 40 ? "nvfp4" : "q8_0"); fails++; }
+        char nm[64]; snprintf(nm, sizeof nm, "moe-s1-cp %s (K=8)", fmt == 40 ? "nvfp4" : "q8_0");
+        cmp_vec(h0.data(), h1.data(), D, nm, 0.0, 0.0);
+        cudaFree(dtab); cudaFree(dx); cudaFree(dw); cudaFree(dy0); cudaFree(dy1); cudaFree(dh); cudaFree(di);
+        for (auto *p : tt) if (p) coli_cuda_tensor_free(p);
+        free(htab);
+    }
+
+    /* 4. a microbenchmark with cold DRAM (>= 192 MiB of distinct weights), so that the L4's 48 MiB of L2 cannot hide
+     * the reads: generic is dev's moe_bd_gu/dn_k, s1 moe_bd_s1_k without shared memory, cp the cp.async.cg kernels
+     * with preq (the names the output prints) */
+    if (do_bench) {
+        printf("--- Cold-DRAM (>=192 MiB) Decode Microbench (L4 ceiling ~258 GB/s; >265 GB/s = L2 leak!) ---\n");
+        for (int tc = 0; tc < 2; tc++) {
+            const int fmt = tc == 0 ? 40 : 8, esc = tc == 0 ? 1 : 0;
+            const int D = 2304, I = 1152, K = 8;
+            const int M = (fmt == 40) ? 6 : 3;   /* 6 * 35.83 MB = 215 MB NVFP4; 3 * 67.68 MB = 203 MB Q8_0 */
+            const int E = M * K;
+            const long rg = ref_row_bytes(fmt, D), rd = ref_row_bytes(fmt, I);
+            const size_t gb = (size_t)rg * I, db = (size_t)rd * D;
+            const size_t layer_bytes = (size_t)K * (2 * gb + db);
+            const size_t tot_bytes = (size_t)M * layer_bytes;
+            const size_t esc_off = ((size_t)E * sizeof(CcExpert) + 255) / 256 * 256;
+            char *htab = (char *)calloc(esc_off + (size_t)E * 8, 1);
+            CcExpert *tab = (CcExpert *)htab;
+            float *es = (float *)(htab + esc_off);
+            uint8_t *pool_g = NULL, *pool_u = NULL, *pool_d = NULL;
+            cudaMalloc(&pool_g, (size_t)E * gb);
+            cudaMalloc(&pool_u, (size_t)E * gb);
+            cudaMalloc(&pool_d, (size_t)E * db);
+            cudaMemset(pool_g, 0x22, (size_t)E * gb);
+            cudaMemset(pool_u, 0x24, (size_t)E * gb);
+            cudaMemset(pool_d, 0x26, (size_t)E * db);
+            for (int e = 0; e < E; e++) {
+                tab[e].g = pool_g + (size_t)e * gb;
+                tab[e].u = pool_u + (size_t)e * gb;
+                tab[e].d = pool_d + (size_t)e * db;
+                es[2 * e] = 0.08f; es[2 * e + 1] = 0.06f;
+            }
+            char *dtab = NULL; float *dx = NULL, *dw = NULL, *dy = NULL, *dh = NULL; int *di = NULL; void *dq8 = NULL;
+            cudaMalloc(&dtab, esc_off + (size_t)E * 8); cudaMalloc(&dx, (size_t)D * 4);
+            cudaMalloc(&dw, (size_t)K * 4); cudaMalloc(&dy, (size_t)D * 4);
+            cudaMalloc(&dh, cc_moe_hid_floats(1, K, D, I, E) * 4);
+            cudaMalloc(&di, (size_t)M * K * 4);
+            cudaMalloc(&dq8, bd_xq_q8_bytes(D, 1));
+            std::vector<float> hx(D, 0.01f), hw(K, 0.125f);
+            std::vector<int> hids((size_t)M * K);
+            for (int i = 0; i < M * K; i++) hids[i] = i;
+            cudaMemcpy(dtab, htab, esc_off + (size_t)E * 8, cudaMemcpyHostToDevice);
+            cudaMemcpy(dx, hx.data(), (size_t)D * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dw, hw.data(), (size_t)K * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(di, hids.data(), (size_t)M * K * 4, cudaMemcpyHostToDevice);
+            const int nb = D >> 5, qr = bd_xq_row(D);
+            test_q8_warp_cand_k<<<(nb * 32 + 255) / 256, 256>>>(dx, D, 1, (uint4 *)dq8, (float *)((uint4 *)dq8 + qr));
+            CcMoe mp{};
+            mp.S = 1; mp.K = K; mp.D = D; mp.I = I; mp.fmt = 100 + fmt; mp.fmt_d = 100 + fmt; mp.parts = 3; mp.E = E;
+            mp.act = 1; mp.x_row = D; mp.i_row = K; mp.w_row = K; mp.y_row = D; mp.h_off = -1;
+            mp.esc_off = esc ? (int)esc_off : 0; mp.act_a = 15.f; mp.act_b = 15.f;
+            auto bench_mode = [&](int mode) -> double {
+                const int reps = 24;
+                auto run_once = [&]() {
+                    for (int m = 0; m < M; m++) {
+                        mp.i_off = m * K;
+                        if (mode == 0) { ctx->ink2_decode_fast = 0; coli_cuda_moe_async(0, (const CcExpert *)dtab, dx, di, dw, dh, dy, NULL, &mp, NULL); }
+                        else if (mode == 1) { ctx->ink2_decode_fast = 1; g_ink2_moe_cp = 0; coli_cuda_moe_async(0, (const CcExpert *)dtab, dx, di, dw, dh, dy, NULL, &mp, NULL); }
+                        else { ctx->ink2_decode_fast = 1; g_ink2_moe_cp = 1; coli_cuda_ink2_moe_s1_preq_async(0, (const CcExpert *)dtab, dq8, di, dw, dh, dy, &mp, NULL); }
+                    }
+                };
+                run_once(); cudaDeviceSynchronize();
+                double a = now();
+                for (int r = 0; r < reps; r++) run_once();
+                cudaDeviceSynchronize();
+                return (now() - a) * 1e6 / (double)(reps * M);
+            };
+            const double t_gen = bench_mode(0), t_s1 = bench_mode(1), t_cp = bench_mode(2);
+            const double bw_gen = (double)layer_bytes / (t_gen * 1e3);
+            const double bw_s1 = (double)layer_bytes / (t_s1 * 1e3);
+            const double bw_cp = (double)layer_bytes / (t_cp * 1e3);
+            printf("  COLD %-5s (%.0f MiB, %.2f MB/layer): generic=%6.1f us (%5.1f GB/s) | s1=%6.1f us (%5.1f GB/s) | s1-cp=%6.1f us (%5.1f GB/s, %+.1f%%)%s\n",
+                   fmt == 40 ? "NVFP4" : "Q8_0", (double)tot_bytes / (1024.0 * 1024.0), (double)layer_bytes / 1e6,
+                   t_gen, bw_gen, t_s1, bw_s1, t_cp, bw_cp, (t_gen - t_cp) / t_gen * 100.0,
+                   bw_cp > 265.0 ? " [L2 LEAK!]" : "");
+            cudaFree(pool_g); cudaFree(pool_u); cudaFree(pool_d);
+            cudaFree(dtab); cudaFree(dx); cudaFree(dw); cudaFree(dy); cudaFree(dh); cudaFree(di); cudaFree(dq8);
+            free(htab);
+        }
+    }
+
+    ctx->ink2_decode_fast = prev_df;
+    g_ink2_moe_cp = prev_cp;
+    printf("ink2-dec-s1: %s\n", fails ? "FAILED" : "all 0 diffs");
+}
+#endif
+
 int main(void) {
     int devs[1] = {0};
     if (!coli_cuda_init(devs, 1)) { printf("SKIP: no CUDA device\n"); return 0; }
@@ -812,6 +1764,31 @@ int main(void) {
         return fails != 0;
     }
     /* BENCH_ONLY="t:I:O,...": time those (and check them) only, e.g. LFM3's decode matrices */
+    if (getenv("NVFP4_ONLY")) {
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+        check_nvfp4_bits(getenv("NVFP4_BENCH") && *getenv("NVFP4_BENCH") == '1');
+#endif
+        cudaFree(g_tab);
+        printf(fails ? "FAILED: %d\n" : "OK\n", fails);
+        return fails != 0;
+    }
+    if (getenv("INK2_PF_MOE_ONLY")) {
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+        const int bm = getenv("INK2_PF_MOE_BENCH") && *getenv("INK2_PF_MOE_BENCH") == '1';
+        check_ink2_prefill_moe(bm);
+#endif
+        cudaFree(g_tab);
+        printf(fails ? "FAILED: %d\n" : "OK\n", fails);
+        return fails != 0;
+    }
+    if (getenv("INK2_DEC_ONLY")) {
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+        check_ink2_decode_s1(getenv("INK2_DEC_BENCH") && *getenv("INK2_DEC_BENCH") == '1');
+#endif
+        cudaFree(g_tab);
+        printf(fails ? "FAILED: %d\n" : "OK\n", fails);
+        return fails != 0;
+    }
     if (getenv("BENCH_ONLY")) {
         char *spec = strdup(getenv("BENCH_ONLY")), *save = NULL;
         printf("BENCH (rows of x: 1 to BENCH_ROWS)\n");
@@ -869,6 +1846,11 @@ int main(void) {
         for (size_t i = 0; i < sizeof bt / sizeof *bt; i++)
             for (size_t k = 0; k < sizeof bs / sizeof *bs; k++) check(bt[i], bs[k][0], bs[k][1], 1);
     }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    check_nvfp4_bits(0);
+    check_ink2_prefill_moe(0);
+    check_ink2_decode_s1(0);
+#endif
     cudaFree(g_tab);
     printf("the batched launch checked bit for bit on %d shapes\n", g_batch_ok);
     printf(fails ? "FAILED: %d\n" : "OK\n", fails);
