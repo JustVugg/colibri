@@ -1874,6 +1874,11 @@ ergo-tiny-generate:
 	$(PYTHON) tools/make_ergo_tiny.py --output ./ergo_tiny --force
 ergo-tiny-check: ergo-tiny-generate ergo$(EXE)
 	$(PYTHON) tests/ergo_tiny_harness.py --binary ./ergo$(EXE) --fixture ./ergo_tiny
+# The same fixture served: the prefix store's checkpoints where a turn ends (the windowed layers'
+# rings), every comparison against a cold engine
+.PHONY: ergo-tiny-serve-check
+ergo-tiny-serve-check: ergo-tiny-generate ergo$(EXE)
+	ERGO_TINY=./ergo_tiny $(PYTHON) -m unittest -v tests.test_ergo_prefix_store
 
 # Xiaomi MiMo-V2.6 (Flash 309B, Pro 1.02T): one file plus its ViT header, reading the
 # release as it is -- MXFP4 experts streamed per layer, FP8/BF16 dense resident.

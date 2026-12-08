@@ -1678,6 +1678,21 @@ jobs:
       - name: Generate the fixture, build laya, compare with the committed reference
         run: make -C c laya-tiny-check
 
+  ergo-tiny-check:
+    name: Ergo tiny oracle (vs transformers' Ergo) and its prefix store served
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the fixture generator's one dependency
+        run: pip install numpy
+      - name: Generate the fixture, build ergo, compare with the committed reference
+        run: make -C c ergo-tiny-check
+      - name: The prefix store against a cold engine
+        run: make -C c ergo-tiny-serve-check
+
   gliner-decide-tiny-check:
     name: GLiNER2.5-Decide tiny oracle (vs the gliner2 package) and POST /v1/systemone end to end
     runs-on: ubuntu-latest
