@@ -128,6 +128,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   76.4, their first tokens within 2.1 s against 10.3, one chat at 81.7 tok/s against 83.1
   ([qwen38.md](docs/qwen38.md#the-chain-on-the-card-coli_cuda_chain)).
 
+### Fixed
+
+- **Vulkan without Resizable BAR: the expert tier no longer stops when the window is full (#3330).** On a card
+  whose host-visible device memory is a window of a few hundred MiB, another process (a browser, the compositor)
+  can take all of it; the expert batch's first scratch was refused and the tier stopped for good, every expert on
+  the CPU. An allocation the window refuses now goes to the system memory the card reads over PCIe, the second
+  device's too. Qwen3.6-35B-A3B Q4_K_M on an RTX PRO 4000 with its 246 MiB window full: 64 tokens in 0.7 s
+  against 1.6 s, as with the window free, the same text.
+- **An engine Windows blocks says why (#3331).** Smart App Control (Windows 11) and App Control or AppLocker
+  policies refuse programs that are not code-signed, and the engines are not: the gateway and `coli` now say in
+  one line what blocked the engine and where Smart App Control is set, instead of a traceback ending in
+  WinError 4551 (or 1260).
+- **qwen38 on Vulkan plans its conversations' places past every expert (#3325).** With `--kv-slots` above one
+  the places took half the free memory before the experts, as qwen36's did before #3283. They now come out of
+  the room past every expert, the dense part and the chain's own mirrors, and a card short of its experts keeps
+  room for 2048-row prompt chunks instead; the CUDA chain's plan takes the room the tier leaves past every expert
+  whole, as qwen36's. Qwen4-35B-A3B UD-Q4_K_XL on an RTX PRO 4000, `--kv-slots 8 --ctx 65536`: 8,057 experts on
+  the card against 4,394, the decode after a 15K-token prompt 34.0 -> 45.3 tok/s, the prompt 428 -> 435 tok/s. A
+  host pool short of the experts the card leaves now says the size that holds them all.
+- **DeepSeek V4's attention on Vulkan gives the same bits in every pass on NVIDIA.** The prompt's passes
+  (`chain_dsv4_pa.comp`) and the split cache's (`chain_kvs.comp`) were held to the decode pass's bits by
+  `tests/test_vk_chain.c`, and differed on an RTX PRO 4000 (ten cases): NVIDIA's compiler fused `d += q * k`
+  where it chose. The three now write their multiply-adds out (`fma`, `precise`).
+
 ## [2.4.0] - 2026-12-06
 
 ### Added
