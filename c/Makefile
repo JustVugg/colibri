@@ -575,7 +575,7 @@ TEST_RULES  := $(patsubst tests/%,%,$(filter tests/test_%,$(RULE_NAMES)))
 TEST_EXCLUDE = test_uring test_deepseek_v4 test_v4_ownership test_v4_serve_framing \
 	test_segment_adapters_registration test_segment_adapters_real test_olmoe_segment_real \
 	test_edge_adapters_registration test_edge_adapters_real \
-	test_xdna_execution test_xdna_failure \
+	test_xdna_execution test_xdna_failure test_npu_lane \
 	test_gsgemv_sse41 test_qgemv_sse41 test_olmoe_dot_i8_16_sse41 test_st_f16_bf16_simd_sse41 test_qwen38_tier_engine test_qwen38_fp8_scale_layout test_qwen38_dn_gpu test_qwen38_cuda_chain \
 	test_e8x4g64_loader test_qwenimage_vae test_qwenimage_vision test_vk_tier \
 	test_i4_grouped_sse41 test_i4_grouped_sse41_o1 test_i4_grouped_sse41_no_contract test_idot_ssse3 test_int_kernel_exact_ssse3 \
@@ -593,6 +593,8 @@ TEST_BINS += tests/test_uring$(EXE)
 endif
 ifneq (,$(IS_WIN)$(LINUX))
 TEST_BINS += tests/test_xdna_execution$(EXE) tests/test_xdna_failure$(EXE)
+# the Intel NPU lane's host side, on its synthetic helpers (the same loader shape)
+TEST_BINS += tests/test_npu_lane$(EXE)
 endif
 ifneq (,$(X86_64))
 TEST_BINS += tests/test_gsgemv_sse41$(EXE) tests/test_qgemv_sse41$(EXE) \
@@ -860,6 +862,18 @@ CFLAGS   += -DCOLI_XDNA
 XDNA_OBJ  = backend_xdna.o
 endif
 
+# Optional Intel NPU lane (OpenVINO), Inkling-2's routed experts in prompt chunks. Same
+# opt-in shape as XDNA=1: the host never links OpenVINO; backend_npu.c resolves the helper
+# (coli_npu.dll, built with MSVC by tools/build_npu_helper.cmd) beside the executable at
+# run time, so an NPU=1 build starts normally without NPU, OpenVINO or helper, and stays
+# off until `coli --npu` (COLI_NPU=1). See docs/intel-npu.md.
+NPU       ?= 0
+NPU_OBJ    =
+ifeq ($(NPU),1)
+CFLAGS   += -DCOLI_NPU
+NPU_OBJ   = backend_npu.o
+endif
+
 all: colibri$(EXE)
 
 # Tiny Kimi K3 fixture + vendor oracle (and K3.1's, the same weights plus the DSA
@@ -989,7 +1003,7 @@ glm: colibri$(EXE)
 # rewrite it ONLY when they change (evaluated here at parse time, so the file's
 # timestamp moves exactly when the config moves). The binary and CUDA/loader objects depend
 # on it, so they relink on a config change and stay put otherwise. (#306)
-BUILD_CONFIG     := $(CC)|$(CFLAGS)|$(LDFLAGS)|CUDA=$(CUDA)|CUDA_DLL=$(CUDA_DLL)|ARCH=$(ARCH)|CUDA_ARCH=$(CUDA_ARCH)|CUDA_GLIBC_MATH_COMPAT=$(CUDA_GLIBC_MATH_COMPAT)|METAL=$(METAL)|HIP=$(HIP)|HIP_DLL=$(HIP_DLL)|HIP_ARCH=$(HIP_ARCH)|VK=$(VK)|XDNA=$(XDNA)
+BUILD_CONFIG     := $(CC)|$(CFLAGS)|$(LDFLAGS)|CUDA=$(CUDA)|CUDA_DLL=$(CUDA_DLL)|ARCH=$(ARCH)|CUDA_ARCH=$(CUDA_ARCH)|CUDA_GLIBC_MATH_COMPAT=$(CUDA_GLIBC_MATH_COMPAT)|METAL=$(METAL)|HIP=$(HIP)|HIP_DLL=$(HIP_DLL)|HIP_ARCH=$(HIP_ARCH)|VK=$(VK)|XDNA=$(XDNA)|NPU=$(NPU)
 BUILD_CONFIG_OLD := $(shell cat .build-config 2>/dev/null)
 ifneq "$(BUILD_CONFIG)" "$(BUILD_CONFIG_OLD)"
 # $(file ...) writes via make's own primitive (GNU Make >= 4.0, 2013), NOT by
@@ -1112,6 +1126,9 @@ backend_loader.o: backend_loader.c .build-config
 xdna-obj: backend_xdna.o
 backend_xdna.o: backend_xdna.c .build-config
 	$(CC) $(CFLAGS) -c backend_xdna.c -o $@
+# The Intel NPU lane's host side (NPU=1): resolves coli_npu.dll at run time, links nothing.
+backend_npu.o: backend_npu.c .build-config
+	$(CC) $(CFLAGS) -c backend_npu.c -o $@
 
 # The optional helper on Linux: the ONLY target that compiles against XRT, and
 # never part of `all` or `check`. Needs the XRT SDK (headers + libxrt_coreutil)
@@ -2349,8 +2366,8 @@ ifneq ($(EXE),)
 .PHONY: inkling
 inkling: inkling$(EXE)
 endif
-inkling$(EXE): inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(CFLAGS) inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o inkling$(EXE) $(LDFLAGS)
+inkling$(EXE): inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(NPU_OBJ) .build-config
+	$(CC) $(CFLAGS) inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(NPU_OBJ) -o inkling$(EXE) $(LDFLAGS)
 
 # ENGINES WITHOUT A CUDA BACKEND (#783).
 # kimi_k3.c contains no COLI_CUDA code at all — its GPU path is Vulkan. But
@@ -2466,6 +2483,28 @@ tests/test_xdna_execution$(EXE): tests/test_xdna_execution.c backend_xdna.c $(XD
 # is a separate owner from test_xdna_execution.
 tests/test_xdna_failure$(EXE): tests/test_xdna_failure.c colibri.c tests/backend_xdna_lane.o $(XDNA_FAKE_HELPERS) $(VK_OBJ)
 	$(CC) $(CFLAGS) -DCOLI_XDNA $< tests/backend_xdna_lane.o $(VK_OBJ) -o $@ $(LDFLAGS)
+
+# Intel NPU lane (backend_npu.c), host side only: binding refusals, memory cap, request life
+# cycle and failure path against synthetic helpers that contain no OpenVINO and touch no
+# device. The real helper's numerics are measured on hardware (COLI_NPU_CHECK, docs/intel-npu.md).
+NPU_FAKE_HELPERS = tests/npu_fake_helper$(XDNA_DLEXT) \
+                   tests/npu_fake_helper_abi_old$(XDNA_DLEXT) \
+                   tests/npu_fake_helper_partial$(XDNA_DLEXT)
+tests/npu_fake_helper$(XDNA_DLEXT): tests/npu_fake_helper.c
+	$(CC) $(CFLAGS) $(XDNA_SHARED) $< -o $@ $(LDFLAGS)
+tests/npu_fake_helper_abi_old$(XDNA_DLEXT): tests/npu_fake_helper.c
+	$(CC) $(CFLAGS) -DFAKE_ABI_OLD $(XDNA_SHARED) $< -o $@ $(LDFLAGS)
+tests/npu_fake_helper_partial$(XDNA_DLEXT): tests/npu_fake_helper.c
+	$(CC) $(CFLAGS) -DFAKE_PARTIAL $(XDNA_SHARED) $< -o $@ $(LDFLAGS)
+# backend_npu.c as its own object (one unit per command, so -MMD records its headers)
+tests/backend_npu_lane.o: backend_npu.c .build-config
+	$(CC) $(CFLAGS) -c backend_npu.c -o $@
+tests/test_npu_lane$(EXE): tests/test_npu_lane.c tests/backend_npu_lane.o $(NPU_FAKE_HELPERS)
+	$(CC) $(CFLAGS) $< tests/backend_npu_lane.o -o $@ $(LDFLAGS)
+# The lane's GGUF row -> f16 decode (backend_npu_rows.h): the vector path bit for bit against
+# the scalar one, every type it accelerates. Portable: no loader, no helper.
+tests/test_npu_rows$(EXE): tests/test_npu_rows.c tests/backend_npu_lane.o
+	$(CC) $(CFLAGS) $< tests/backend_npu_lane.o -o $@ $(LDFLAGS)
 
 # NOT a test gate -- intentionally absent from TEST_BINS (its name does not match
 # the tests/test_*$(EXE) pattern the gate list is derived from). It needs a real
@@ -4205,7 +4244,7 @@ AUTODEP_OWN_FLAGS = bench_cuda_resident_batch bench_load_tq_peak_rss \
 ENGINE_RULES := $(foreach n,$(RULE_NAMES),$(if $(findstring /,$(n)),,$(if $(wildcard $(n).c),$(n))))
 AUTODEP_TESTS := $(patsubst tests/%,%,$(filter tests/%,$(RULE_NAMES)))
 AUTODEP_OBJS      = backend_vulkan.o vk_tier.o vk_chain.o backend_loader.o backend_xdna.o qwen36_tier.o \
-	tests/backend_xdna_lane.o tests/edge_runtime.o tests/edge_runtime_nocuda.o \
+	tests/backend_xdna_lane.o tests/backend_npu_lane.o backend_npu.o tests/edge_runtime.o tests/edge_runtime_nocuda.o \
 	tests/segment_runtime.o tests/segment_runtime_nocuda.o \
 	tests/segment_conformance_fixtures.o tests/deepseek_v4_native_quant.o \
 	qwen36_qpack.o qpack.o tests/qwen36_qpack.o tests/qpack_qwen36.o tests/qpack.o \
