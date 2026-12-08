@@ -827,14 +827,26 @@ def mistral_large4_config(meta, tensors, overrides=None):
 
 
 def ergo_config(meta, tensors, overrides=None):
-    """Amazon Ergo (llama.cpp's ergo) as the ergo engine's config.json, the release's shape: the
-    layer kinds from the sliding-window pattern (true = sliding, false = global, no RoPE)."""
+    """Amazon Ergo as the ergo engine's config.json, the release's shape, from llama.cpp's GGUFs and
+    from antirez's DwarfStar one (antirez/ergo-gguf): the layer kinds from llama.cpp's sliding-window
+    pattern (true = sliding, false = global, no RoPE) or from DwarfStar's global period (every
+    period-th layer global); the residual gates folded in llama.cpp's (attn_resid_scale), as
+    released in DwarfStar's (attn_residual)."""
     p = "ergo."
     need = lambda k: meta[p + k] if (p + k) in meta else sys.exit(f"GGUF metadata lacks {p + k}")
     layers = int(need("block_count"))
-    pattern = [bool(x) for x in need("attention.sliding_window_pattern")][:layers]
+    if p + "attention.sliding_window_pattern" in meta:
+        pattern = [bool(x) for x in meta[p + "attention.sliding_window_pattern"]][:layers]
+    elif p + "attention.global_period" in meta:
+        period = int(meta[p + "attention.global_period"])
+        pattern = [(i + 1) % period != 0 for i in range(layers)] if period > 0 else []
+    else:
+        sys.exit("GGUF metadata lacks ergo.attention.sliding_window_pattern or ergo.attention.global_period")
     if len(pattern) != layers:
         sys.exit("ergo: the sliding-window pattern does not list every layer")
+    folded = "blk.0.attn_resid_scale.weight" in tensors
+    if not folded and "blk.0.attn_residual.weight" not in tensors:
+        sys.exit("ergo: neither llama.cpp's residual scales (attn_resid_scale) nor the released gates (attn_residual)")
     emb = tensors.get("token_embd.weight") or sys.exit("GGUF has no token_embd.weight")
     hidden, heads = int(need("embedding_length")), int(need("attention.head_count"))
     if int(need("attention.key_length")) * heads != hidden:
@@ -858,11 +870,16 @@ def ergo_config(meta, tensors, overrides=None):
         "max_position_embeddings": int(meta.get(p + "context_length", 1048576)),
         "tie_word_embeddings": "output.weight" not in tensors,
         "bos_token_id": meta.get("tokenizer.ggml.bos_token_id"), "eos_token_id": meta.get("tokenizer.ggml.eos_token_id"),
+    }
+    if folded:
         # llama.cpp's converter folds each residual gate: the norm after a branch times sig(w), and
         # the residual's scale sqrt(1 + sig(w)) * exp(-softplus(w) / 2) as the tensor (checked on
         # the IQ2_XXS GGUF against the release: within 4e-7)
-        "residual_gates": "folded",
-    }
+        cfg["residual_gates"] = "folded"
+    if p + "expert_preload_order" in meta:
+        # DwarfStar's calibrated hot experts, layer * experts + expert, hottest first: the engine's
+        # warm start when no history of its own is there yet
+        cfg["expert_preload_order"] = [int(x) for x in meta[p + "expert_preload_order"]]
     return cfg, layers
 
 
@@ -1781,6 +1798,11 @@ def tokenizer_files(meta):
     if model == "llama" and (meta.get("tokenizer.ggml.merges") or meta.get("tokenizer.ggml.scores")):
         if meta.get("tokenizer.ggml.add_space_prefix", True):
             sys.exit("tokenizer model 'llama' with a space prefix (Llama-2's SentencePiece): not supported")
+        return spm_tokenizer_files(meta)
+    # antirez's DwarfStar GGUF of Amazon Ergo: the same SentencePiece-style BPE, its merges and the
+    # added tokens typed (105 CONTROL, 144 USER_DEFINED), named "bpe" with Ergo's pre-tokenizer: the
+    # tokenizer.json it gives is the release's (vocab, the 549,662 merges, the 249 added tokens)
+    if model == "bpe" and meta.get("tokenizer.ggml.pre") == "ergo" and meta.get("tokenizer.ggml.merges"):
         return spm_tokenizer_files(meta)
     if model != "gpt2":
         sys.exit(f"tokenizer model {model!r} is not byte-level BPE (gpt2): not supported")

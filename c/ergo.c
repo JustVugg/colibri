@@ -106,6 +106,8 @@ typedef struct {
     int gates_folded;              /* "residual_gates": "folded" (a GGUF): the norm after a branch already times
                                     * sig(w), and the scale is the residual's gate itself */
     int max_positions;
+    int *preload, npreload;        /* "expert_preload_order" (antirez's DwarfStar GGUF): layer * experts + expert,
+                                    * the calibrated hottest first, read into the caches before the first request */
 } Cfg;
 
 static double jnum(jval *o, const char *key, double fallback) {
@@ -224,6 +226,15 @@ static void load_cfg(Cfg *c, const char *dir) {
     if (!(c->eps > 0) || !(c->eps < 1)) die_cfg("rms_norm_eps out of range");
     if (!(c->theta > 0)) die_cfg("rope_theta out of range");
     if (c->max_positions < 1) c->max_positions = 524288;
+    jval *po = json_get(root, "expert_preload_order");
+    if (po && po->t == J_ARR && po->len > 0 && any_moe) {
+        c->preload = xmalloc((size_t)po->len * sizeof(int), "expert preload order");
+        for (int i = 0; i < po->len; i++) {
+            jval *v = po->kids[i];
+            int id = v && v->t == J_NUM ? (int)v->num : -1;
+            if (id >= 0 && id < c->n_layers * c->n_experts && c->moe[id / c->n_experts]) c->preload[c->npreload++] = id;
+        }
+    }
     json_free(root); free(arena); free(text);
 }
 
@@ -574,6 +585,34 @@ static void experts_ensure(Model *m, int li, const int *want, int n, Slot **out)
     m->t_disk += now_s() - t0;
 }
 
+/* The calibrated hottest experts (the config's expert_preload_order, antirez's DwarfStar GGUF) into
+ * the caches before the first request, in its order, up to each layer's slots: the first tokens
+ * find them there instead of reading them one routing step at a time. ERGO_PRELOAD=0: cold. */
+static void experts_preload(Model *m) {
+    Cfg *c = &m->c;
+    if (!c->npreload || env_int("ERGO_PRELOAD", 1) == 0) return;
+    const double t0 = now_s();
+    typedef struct { int li; Slot *s; } Pre;
+    Pre *todo = xmalloc((size_t)c->npreload * sizeof(Pre), "expert preload");
+    int n = 0;
+    for (int i = 0; i < c->npreload; i++) {
+        const int li = c->preload[i] / c->n_experts, e = c->preload[i] % c->n_experts;
+        LCache *lc = &m->cache[li];
+        if (li >= c->n_layers || !c->moe[li] || !lc->s || lc->n >= lc->cap || lc->by_expert[e] >= 0) continue;
+        Slot *s = &lc->s[lc->n];
+        s->eid = e; s->used = 0; lc->by_expert[e] = lc->n++;
+        todo[n].li = li; todo[n].s = s; n++;
+    }
+    int threads = env_int("ERGO_READ_THREADS", 8);
+    #pragma omp parallel for num_threads(threads) schedule(dynamic, 1)
+    for (int k = 0; k < n; k++) expert_read(m, todo[k].li, todo[k].s->eid, todo[k].s);
+    m->bytes_read += (uint64_t)n * (uint64_t)m->e_bytes;
+    free(todo);
+    const double dt = now_s() - t0;
+    fprintf(stderr, "[ergo] preloaded %d experts of the GGUF's calibrated order (%d listed) in %.1f s, %.1f GB/s "
+                    "(ERGO_PRELOAD=0: cold)\n", n, c->npreload, dt, dt > 0 ? (double)n * (double)m->e_bytes / dt / 1e9 : 0.0);
+}
+
 static void kv_alloc(Model *m, int ctx) {
     Cfg *c = &m->c;
     m->ctx = ctx;
@@ -709,7 +748,7 @@ static void model_load(Model *m, const char *dir, int cap) {
     }
     int any_moe = 0;
     for (int li = 0; li < c->n_layers; li++) any_moe |= c->moe[li];
-    if (any_moe) { expert_table_init(m); cache_init(m, cap); }
+    if (any_moe) { expert_table_init(m); cache_init(m, cap); experts_preload(m); }
     /* coli --ctx arrives as CTX; ERGO_CTX wins over it */
     const char *ctx_text = getenv("ERGO_CTX");
     if (!ctx_text || !*ctx_text) ctx_text = getenv("CTX");

@@ -436,6 +436,15 @@ static const st_gg_name st_gg_ergo_layer[] = {
     {"ffn_up_shexp.weight", "feed_forward.shared_up.weight"}, {"ffn_down_shexp.weight", "feed_forward.shared_down.weight"},
     {"ffn_post_shexp_norm.weight", "feed_forward.shared_expert_output_norm.scale"},
     {"ffn_up_exps.weight", "feed_forward.experts.%d.up"}, {"ffn_down_exps.weight", "feed_forward.experts.%d.down"},
+    /* antirez's DwarfStar GGUF (antirez/ergo-gguf): the same tensors under names of its own, the
+     * matrices in the same orientation (the shared up's rows the release's columns, the router's
+     * too: checked against the release's bytes, layer 1) and the residual gates as released,
+     * not folded (layer 1's attention gate bit for bit) */
+    {"post_attn_norm.weight", "post_attention_norm.weight"}, {"attn_residual.weight", "post_attention_residual.scale"},
+    {"post_ffn_norm.weight", "post_ffn_norm.weight"}, {"ffn_residual.weight", "post_ffn_residual.scale"},
+    {"exp_probs_b.weight", "feed_forward.router_bias"},
+    {"ffn_exp_norm.weight", "feed_forward.expert_output_norm.scale"},
+    {"ffn_shexp_norm.weight", "feed_forward.shared_expert_output_norm.scale"},
     {NULL, NULL}};
 
 /* OLMoE (olmoe): conversion/olmo.py OlmoeModel, the checkpoint's names; q and k as the

@@ -13,6 +13,7 @@ What is checked, all token-exact (argmax, no tolerances):
   - the same tokens from every exact configuration: native BF16 dense
     weights, an expert cache no larger than one routing step (every layer
     evicts), prefill in blocks of 3 and of 1 (the window ring across blocks)
+  - the experts a config lists to preload (expert_preload_order) change no token
   - determinism (two identical runs, identical tokens)
   - block invariance, BIT for bit: the logits of every position are the same
     bytes whatever the prefill blocks (64, 3, 1) and the expert cache
@@ -80,6 +81,37 @@ def check_exact_variants(binary, fixture, reference):
                 raise AssertionError(f"{label}: greedy mismatch in case '{name}': engine {got} vs reference "
                                      f"{case['greedy_new_ids']}")
         print(f"ok {label}: identical in {len(reference['cases'])} cases")
+
+
+def check_preload(binary, fixture, reference):
+    """A config with expert_preload_order (antirez's DwarfStar GGUF carries one) fills the caches
+    before the first token: the engine says so, and the tokens are the same, with a cache of one
+    routing step too (the preloaded slots are evicted like any other)."""
+    copy = Path(tempfile.mkdtemp(prefix="ergo-tiny-preload-")) / "fixture"
+    try:
+        shutil.copytree(fixture, copy)
+        cfg = json.loads((copy / "config.json").read_text())
+        experts, layers = cfg["num_experts"], cfg["num_hidden_layers"]
+        # every expert of the MoE layers, the last layer's first: more than a cache of 4 holds
+        cfg["expert_preload_order"] = [li * experts + e for li in range(layers - 1, 0, -1) for e in range(experts)]
+        (copy / "config.json").write_text(json.dumps(cfg))
+        for extra in ({}, {"ERGO_CAP": "4"}):
+            env = dict(os.environ, **reference["engine_env"], **extra)
+            for name, case in reference["cases"].items():
+                command = [binary, str(copy), "--ids", " ".join(map(str, case["prompt_ids"])),
+                           "--ngen", str(case["max_new_tokens"])]
+                result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=600)
+                if result.returncode != 0:
+                    raise AssertionError(f"preload: engine exited {result.returncode}:\n{result.stderr[-2000:]}")
+                if "[ergo] preloaded" not in result.stderr:
+                    raise AssertionError("preload: the engine did not preload the config's experts")
+                got = [int(w) for w in result.stdout.split() if w.lstrip("-").isdigit()][:len(case["greedy_new_ids"])]
+                if got != case["greedy_new_ids"]:
+                    raise AssertionError(f"preload {extra}: greedy mismatch in case '{name}': {got} vs "
+                                         f"{case['greedy_new_ids']}")
+        print(f"ok preloaded experts: identical in {len(reference['cases'])} cases, with a cache of 4 too")
+    finally:
+        shutil.rmtree(copy.parent, ignore_errors=True)
 
 
 def check_determinism(binary, fixture, reference):
@@ -177,6 +209,7 @@ def main():
     check_greedy(binary, fixture, reference)
     check_teacher_forcing(binary, fixture, reference, vocab)
     check_exact_variants(binary, fixture, reference)
+    check_preload(binary, fixture, reference)
     check_determinism(binary, fixture, reference)
     check_block_invariance(binary, fixture, reference)
     check_bites(binary, fixture, reference)
