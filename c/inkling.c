@@ -4479,6 +4479,16 @@ static int pi_desc(const void *a, const void *b) {
     float d = ((const PI*)b)->p - ((const PI*)a)->p;
     return d > 0 ? 1 : d < 0 ? -1 : 0;
 }
+static double ink_nucleus_mass(const PI *rank, int count, double cut, int *kept) {
+    double mass = 0;
+    *kept = 0;
+    while (*kept < count && mass < cut) {
+        mass += rank[*kept].p;
+        (*kept)++;
+    }
+    return mass;
+}
+
 static int ink_argmax_scalar(const float *logit, int n) {
     int best = 0;
     for (int i = 1; i < n; i++) if (logit[i] > logit[best]) best = i;
@@ -4506,18 +4516,56 @@ static int sample_logits(const float *logit, int n, float temp, float top_p) {
     const int best = ink_argmax_scalar(logit, n);
     if (temp <= 0.f) return best;
     PI *c = malloc((size_t)n * sizeof(PI));
-    double sum = 0;
+    const float head_min = 1e-6f;
+    double sum = 0, head_mass = 0;
+    int head_count = 0;
     for (int i = 0; i < n; i++) {
         c[i].p = expf((logit[i] - logit[best]) / temp);
         c[i].i = i; sum += c[i].p;
+        if (c[i].p >= head_min) {
+            head_mass += c[i].p;
+            head_count++;
+        }
     }
-    qsort(c, n, sizeof(PI), pi_desc);
     double cut = (top_p > 0.f && top_p < 1.f) ? top_p * sum : sum;
-    double acc = 0; int k = 0;
-    while (k < n && acc < cut) acc += c[k++].p;
+    PI *rank = c;
+    int count = n;
+    /* Skip the shortcut when a fallback would repeat most of the sort. */
+    if (cut < sum && head_mass >= cut && head_count <= n / 4) {
+        /* Every omitted weight is smaller than each candidate. Keep the
+         * original order available in case we need the full sort. */
+        PI *head = malloc((size_t)head_count * sizeof(PI));
+        if (head) {
+            count = 0;
+            for (int i = 0; i < n; i++)
+                if (c[i].p >= head_min) head[count++] = c[i];
+            rank = head;
+        }
+    }
+    int k;
+    qsort(rank, count, sizeof(PI), pi_desc);
+    double acc = ink_nucleus_mass(rank, count, cut, &k);
+    if (rank != c) {
+        int tied = 0;
+        for (int i = 1; i < count && i <= k; i++) {
+            if (rank[i].p == rank[i - 1].p) {
+                tied = 1;
+                break;
+            }
+        }
+        /* The full qsort may order equal weights differently. Use it to
+         * preserve seeded draws across ties or a rounded-down prefix. */
+        if (tied || acc < cut) {
+            free(rank);
+            rank = c;
+            qsort(rank, n, sizeof(PI), pi_desc);
+            acc = ink_nucleus_mass(rank, n, cut, &k);
+        }
+    }
     double r = rng_next() * acc, run = 0;
-    int pick = c[0].i;
-    for (int i = 0; i < k; i++) { run += c[i].p; if (run >= r) { pick = c[i].i; break; } }
+    int pick = rank[0].i;
+    for (int i = 0; i < k; i++) { run += rank[i].p; if (run >= r) { pick = rank[i].i; break; } }
+    if (rank != c) free(rank);
     free(c);
     return pick;
 }
