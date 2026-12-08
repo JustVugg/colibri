@@ -155,7 +155,8 @@ class AutotuneUnitTest(unittest.TestCase):
         limited = plan(cores=48, gpu=False)
         limited["cpu"].update(team_threads=7, limit_threads=7)
         steps = candidate_steps(limited, {"OMP_NUM_THREADS": "7"}, "qwen36")
-        self.assertEqual([name for name, _ in steps if name.startswith("omp-")], ["omp-1", "omp-2", "omp-4", "omp-3"])
+        self.assertEqual([name for name, _ in steps if name.startswith("omp-")],
+                         ["omp-1", "omp-2", "omp-3", "omp-4"])
 
     def test_resource_candidates_only_shrink_the_safe_expert_cache(self):
         p = plan(cores=16, gpu=False, cold=40 * (1024 ** 3))

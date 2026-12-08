@@ -196,13 +196,13 @@ def candidate_steps(plan: dict, base_env: dict, arch: str = "glm") -> list[tuple
         # both ends. A small, sync-overhead-bound model (the V4 tiny fixture is
         # the poster child) is fastest at 1 thread, while a large disk-bound MoE
         # wants every core; the old two-point sweep (cores, cores//2) could never
-        # observe the low end, so it left a multi-fold gain untuned on the small
+        # observe the low end, so it left a multi-fold gain untuned on small
         # models. Sweep a bounded geometric set from 1 up to cores. The search
         # stays O(log cores); the gain floor and the OutputDrift contract still
         # decide, so a value that is wrong for a given topology is simply not
         # kept.
-        omp_values = [t for t in dict.fromkeys((1, 2, 4, cores // 4, cores // 2, cores))
-                      if 1 <= t <= cores]
+        omp_values = sorted({t for t in (1, 2, 4, cores // 4, cores // 2, cores)
+                             if 1 <= t <= cores})
         for threads in omp_values:
             if threads != current_threads:
                 steps.append((f"omp-{threads}", {"OMP_NUM_THREADS": str(threads)}))

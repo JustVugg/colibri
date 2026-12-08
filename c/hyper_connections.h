@@ -226,10 +226,11 @@ static inline int coli_hc_post_team(float *output, const float *branch,
         hc < 1 || dimension < 1)
         return -1;
     /* destination x column is embarrassingly parallel (disjoint output);
-     * collapse(2) gives full-width parallelism regardless of hc's small
-     * size. The inner source-reduction (hc terms) keeps its own order. */
+     * for typical single-row shapes (hc*dimension <= 65536, e.g. 4*5120 = 80 KiB),
+     * running on one thread avoids libgomp wake/barrier stalls while keeping
+     * bit-identical arithmetic. */
 #ifdef _OPENMP
-    #pragma omp parallel for collapse(2) schedule(static) if(team == 0)
+    #pragma omp parallel for collapse(2) schedule(static) if(team == 0 && (size_t)hc * (size_t)dimension > 65536u)
 #endif
     for (int destination = 0; destination < hc; destination++) {
         for (int column = 0; column < dimension; column++) {
