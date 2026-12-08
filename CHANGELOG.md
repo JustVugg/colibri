@@ -7,6 +7,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **Amazon Ergo.** Amazon's Ergo (1.1T, 55B active: GQA over sliding-window and global NoPE layers,
+  sandwich norms with residual gates, relu² MoE of 256 experts with a norm each) runs in its own engine,
+  held to transformers' Ergo code on a tiny model and on the release's first shards. It reads the MXFP4
+  release (626 GB) as it is, and llama.cpp's and antirez's DwarfStar GGUFs in place (`coli import`); the
+  GGUFs' calibrated hottest experts are read into RAM at startup. On an RTX PRO 4000 with 62 GB of RAM,
+  antirez's GGUF (368 GB) decodes at 1.73 tok/s (0.72 on the CPU alone) and reads a 73-token prompt in
+  21.5 s, 801 tokens in 72.7 s:
+  - the dense part on the card (CUDA, or a Vulkan device), int8 rows as Q8_0 blocks, their host copies
+    given back to the expert cache, which sizes itself from free RAM;
+  - a CUDA expert tier: a share of each step's experts copied over the bus and computed there beside
+    the CPU's, the share following which side waited;
+  - the next layer's likely experts read during this one's (about 70% of them routed);
+  - a decode token a layer at a time on the card's chain (`ergo_cuchain.h`), the residual stream staying
+    there, the shared expert beside the host's routed experts: the dense work 97 -> 52 ms a token;
+  - drafts from the context (`ERGO_SPEC`): a run of tokens seen before is verified in one forward, each
+    draft token taken while the model would have produced it, how many chosen from the measured cost of a
+    row and the share taken. A reply that copies its context 1.28 -> 1.47 tok/s, the same text; prose
+    rarely drafts;
+  - coli serve and chat with tool calls, the prefix store in blocks of 32 with checkpoints where a turn
+    ends (three of its four layers keep a ring that cannot be wound back).
+
 - **Hy4-Flash.** Tencent's Hy4-Flash (220B, 12B active: hyper-connections, gated MLA over sparse and
   window layers, a compressed indexer, Engram tables streamed from disk, LatentMoE) runs in its own
   engine from AngelSlim's GGUFs and the standard GGUFs (`coli import`) and from an int4-g64 conversion

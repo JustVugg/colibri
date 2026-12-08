@@ -101,6 +101,15 @@ static int env_int(const char *name, int fallback) {
     const char *v = getenv(name);
     return (v && *v) ? atoi(v) : fallback;
 }
+/* ERGO_PROF=1: where a decode step's time goes, by piece (one-row forwards only), printed at the end */
+enum { PF_EMBED, PF_NORM, PF_QKV, PF_QKNR, PF_ATT, PF_O, PF_GATE, PF_ROUTER, PF_ROUTE, PF_PREF, PF_EXPERTS,
+       PF_SHARED, PF_COMBINE, PF_HEAD, PF_N };
+static const char *const g_pf_names[PF_N] = {"embedding", "norms", "qkv", "q/k norms+rope", "attention core", "o",
+    "residual gates", "router", "routing", "read-ahead", "routed experts", "shared expert", "combine", "head"};
+static int g_prof = -1, g_prof_on;
+static double g_pt[PF_N], g_pt_fw; static unsigned long long g_pc[PF_N], g_pc_fw;
+#define PROF0 double _pt0 = g_prof_on ? now_s() : 0
+#define PROF(k) do { if (g_prof_on) { double _t = now_s(); g_pt[k] += _t - _pt0; g_pc[k]++; _pt0 = _t; } } while (0)
 static inline float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 static inline float relu2(float x) { return x > 0 ? x * x : 0.0f; }
 
@@ -845,9 +854,10 @@ static void pf_start(int threads) {
 }
 static int g_pf_k = -1;
 static const float *g_pf_h;   /* the residual of the layer being computed (layers_cpu) */
+static const float *g_pf_lg;  /* or the next MoE layer's router logits over it, the CUDA chain's (ergo_cuchain.h) */
 static int expert_on_card(int li, int e, int E);
 static void rmsnorm(float *out, const float *x, const float *w, int n, float eps);
-static void prefetch_next(Model *m, int li, const float *h, int n) {
+static void prefetch_next(Model *m, int li, const float *h, const float *lg, int n) {
     Cfg *c = &m->c;
     if (g_pf_k < 0) {
         g_pf_k = env_int("ERGO_PREFETCH", 1) ? env_int("ERGO_PREFETCH_K", 8) : 0;
@@ -862,8 +872,8 @@ static void prefetch_next(Model *m, int li, const float *h, int n) {
     LCache *lc = &m->cache[nl];
     const int H = c->hidden, E = c->n_experts;
     float *xp = xmalloc((size_t)H * sizeof(float), "read-ahead row"), *sc = xmalloc((size_t)E * sizeof(float), "read-ahead scores");
-    rmsnorm(xp, h, l->ln_ffn, H, c->eps);
-    matmul(sc, xp, l->router, 1, H, E);
+    if (lg) memcpy(sc, lg, (size_t)E * sizeof(float));
+    else { rmsnorm(xp, h, l->ln_ffn, H, c->eps); matmul(sc, xp, l->router, 1, H, E); }
     for (int e = 0; e < E; e++) sc[e] = sigmoidf(sc[e]) + l->bias[e];
     const uint64_t stamp = ++m->clock;
     const int most = g_pf_k < lc->cap / 2 ? g_pf_k : lc->cap / 2;   /* half the layer's slots at most */
@@ -891,13 +901,16 @@ static void prefetch_next(Model *m, int li, const float *h, int n) {
     free(xp); free(sc);
 }
 
+#define ERGO_RING_SPARE 16   /* SPEC_KMAX + 1 */
 static void kv_alloc(Model *m, int ctx) {
     Cfg *c = &m->c;
     m->ctx = ctx;
     const size_t kd = (size_t)c->kv_heads * c->head_dim;
     for (int li = 0; li < c->n_layers; li++) {
         Layer *l = &m->L[li];
-        l->rows = c->global[li] ? ctx : (c->window < ctx ? c->window : ctx);
+        /* a sliding layer's ring: the window and ERGO_RING_SPARE rows past it, the most a speculative
+         * verify writes and then gives back (spec_step), so none it overwrites is one the window reads */
+        l->rows = c->global[li] ? ctx : (c->window + ERGO_RING_SPARE < ctx ? c->window + ERGO_RING_SPARE : ctx);
         free(l->K); free(l->V); free(l->ring_pos);
         l->K = xmalloc((size_t)l->rows * kd * sizeof(float), "K cache");
         l->V = xmalloc((size_t)l->rows * kd * sizeof(float), "V cache");
@@ -1131,6 +1144,9 @@ static int expert_on_card(int li, int e, int E) {
 #endif
 }
 
+#ifdef COLI_CUDA
+static int ecc_init(Model *m);   /* ergo_cuchain.h */
+#endif
 static void model_load(Model *m, const char *dir, int cap) {
     Cfg *c = &m->c;
     load_cfg(c, dir);
@@ -1217,6 +1233,9 @@ static void model_load(Model *m, const char *dir, int cap) {
 #undef LNAME
     }
     dense_to_gpu(m);
+#ifdef COLI_CUDA
+    ecc_init(m);   /* the CUDA chain's buffers before the expert tier takes what the card has free */
+#endif
     int any_moe = 0;
     for (int li = 0; li < c->n_layers; li++) any_moe |= c->moe[li];
     /* coli --ctx arrives as CTX; ERGO_CTX wins over it */
@@ -1285,47 +1304,71 @@ static void rope_init(const Cfg *c) {
     g_inv_freq = xmalloc((size_t)(hd / 2) * sizeof(float), "inv_freq");
     for (int i = 0; i < hd / 2; i++) g_inv_freq[i] = 1.0f / powf(c->theta, (float)(2 * i) / (float)hd);
 }
-static void rope(float *v, int hd, int pos) {
+/* a position's cos and sin, cs[2i] and cs[2i + 1] for the pair i: every head of the row reads the same */
+static void rope_table(float *cs, int hd, int pos) {
     for (int i = 0; i < hd / 2; i++) {
         double ang = (double)pos * (double)g_inv_freq[i];
-        float cs = (float)cos(ang), sn = (float)sin(ang);
+        cs[2 * i] = (float)cos(ang); cs[2 * i + 1] = (float)sin(ang);
+    }
+}
+static void rope(float *v, int hd, const float *cs) {
+    for (int i = 0; i < hd / 2; i++) {
         float a = v[2 * i], b = v[2 * i + 1];
-        v[2 * i] = a * cs - b * sn;
-        v[2 * i + 1] = b * cs + a * sn;
+        v[2 * i] = a * cs[2 * i] - b * cs[2 * i + 1];
+        v[2 * i + 1] = b * cs[2 * i] + a * cs[2 * i + 1];
     }
 }
 
 /* Attention of n rows at positions p0.. of layer li: xn the normed input [n, H], out
  * wo's output [n, H]. A sliding layer sees its last `window` positions (itself
  * included), a global one everything. */
-static void attention(Model *m, int li, const float *xn, int n, int p0, float *out) {
+/* The attention of n rows from their q/k/v projections (qkv [n, qd + 2 kd], normed and rotated here in
+ * place): the new K/V rows into the layer's cache, the softmax over the keys each row sees, the heads'
+ * outputs into ctxv [n, qd] (the input of o). attention() and the CUDA chain's step (ergo_cuchain.h). */
+static void attention_core(Model *m, int li, float *qkv, int n, int p0, float *ctxv) {
     Cfg *c = &m->c;
     Layer *l = &m->L[li];
     const int nh = c->heads, kvh = c->kv_heads, hd = c->head_dim, glob = c->global[li];
     const int qd = nh * hd, kd = kvh * hd, rows = qd + 2 * kd;
-    double t0 = now_s();
-    float *qkv = xmalloc((size_t)n * rows * sizeof(float), "qkv");
-    dw_matmul(qkv, xn, n, &l->qkv);
+    PROF0;
     #pragma omp parallel for schedule(static)
     for (int t = 0; t < n; t++) {
         float *q = qkv + (size_t)t * rows, *kk = q + qd;
         for (int h = 0; h < nh; h++) rmsnorm(q + h * hd, q + h * hd, l->qn, hd, c->eps);
         for (int h = 0; h < kvh; h++) rmsnorm(kk + h * hd, kk + h * hd, l->kn, hd, c->eps);
         if (!glob) {
-            for (int h = 0; h < nh; h++) rope(q + h * hd, hd, p0 + t);
-            for (int h = 0; h < kvh; h++) rope(kk + h * hd, hd, p0 + t);
+            float cs[2 * 256];   /* head_dim <= 256 (load_cfg) */
+            rope_table(cs, hd, p0 + t);
+            for (int h = 0; h < nh; h++) rope(q + h * hd, hd, cs);
+            for (int h = 0; h < kvh; h++) rope(kk + h * hd, hd, cs);
         } else if (c->qk_scale > 0) {
             for (int i = 0; i < qd; i++) q[i] *= c->qk_scale;
             for (int i = 0; i < kd; i++) kk[i] *= c->qk_scale;
         }
     }
+    PROF(PF_QKNR);
     /* Keys this block can see: [lo, p0 + n). A sliding layer's ring still holds the
      * ones before p0; a global layer's cache holds everything, the block written first. */
     const int window = glob ? 0 : c->window;
     const int lo = glob ? 0 : (p0 - (window - 1) > 0 ? p0 - (window - 1) : 0);
     const int nkeys = p0 + n - lo;
     float *Kc, *Vc;
-    if (!glob) {
+    /* a short block (a decode token, a verify) writes its rows into a sliding layer's ring first and reads
+     * every key there (slot p % rows): the slots it takes held positions its window no longer reads. A longer
+     * one would overwrite keys its first rows read: those are copied out first. */
+    const int ring = !glob && (l->rows >= m->ctx || n <= l->rows - c->window + 1) ? l->rows : 0;
+    if (ring) {
+        for (int p = lo; p < p0; p++)
+            if (l->ring_pos[p % ring] != p) { fprintf(stderr, "[ergo] window ring lost position %d\n", p); exit(1); }
+        for (int t = 0; t < n; t++) {
+            const int p = p0 + t, slot = p % ring;
+            const float *src = qkv + (size_t)t * rows + qd;
+            memcpy(l->K + (size_t)slot * kd, src, (size_t)kd * sizeof(float));
+            memcpy(l->V + (size_t)slot * kd, src + kd, (size_t)kd * sizeof(float));
+            l->ring_pos[slot] = p;
+        }
+        Kc = l->K; Vc = l->V;
+    } else if (!glob) {
         Kc = xmalloc((size_t)nkeys * kd * sizeof(float), "window keys");
         Vc = xmalloc((size_t)nkeys * kd * sizeof(float), "window values");
         for (int p = lo; p < p0; p++) {
@@ -1347,7 +1390,6 @@ static void attention(Model *m, int li, const float *xn, int n, int p0, float *o
         }
         Kc = l->K; Vc = l->V;
     }
-    float *ctxv = xmalloc((size_t)n * qd * sizeof(float), "attention output");
     const float scale = 1.0f / sqrtf((float)hd);
     const int group = nh / kvh;
     /* a row's query heads of one KV head together: each key and value row read once for the group
@@ -1364,7 +1406,7 @@ static void attention(Model *m, int li, const float *xn, int n, int p0, float *o
                 float best[64], den[64];
                 for (int g = 0; g < G; g++) best[g] = -INFINITY;
                 for (int j = first; j <= p; j++) {
-                    const float *kr = Kc + (size_t)(j - lo) * kd + (size_t)kh * hd;
+                    const float *kr = Kc + (size_t)(ring ? j % ring : j - lo) * kd + (size_t)kh * hd;
                     for (int g = 0; g < G; g++) {
                         const float *q = qkv + (size_t)t * rows + (size_t)(kh * group + g) * hd;
                         const float s = dotf(q, kr, hd) * scale;
@@ -1380,7 +1422,7 @@ static void attention(Model *m, int li, const float *xn, int n, int p0, float *o
                     for (int i = 0; i < hd; i++) o[i] = 0;
                 }
                 for (int j = first; j <= p; j++) {
-                    const float *vr = Vc + (size_t)(j - lo) * kd + (size_t)kh * hd;
+                    const float *vr = Vc + (size_t)(ring ? j % ring : j - lo) * kd + (size_t)kh * hd;
                     for (int g = 0; g < G; g++) {
                         const float w = score[(size_t)g * cnt + (j - first)] / den[g];
                         float *o = ctxv + (size_t)t * qd + (size_t)(kh * group + g) * hd;
@@ -1391,7 +1433,7 @@ static void attention(Model *m, int li, const float *xn, int n, int p0, float *o
         }
         free(score);
     }
-    if (!glob) {   /* the ring keeps the block's last `window` positions */
+    if (!glob && !ring) {   /* the ring keeps the block's last `rows` positions */
         int from = n > l->rows ? n - l->rows : 0;
         for (int t = from; t < n; t++) {
             int p = p0 + t, slot = p % l->rows;
@@ -1402,7 +1444,22 @@ static void attention(Model *m, int li, const float *xn, int n, int p0, float *o
         }
         free(Kc); free(Vc);
     }
+    PROF(PF_ATT);
+}
+static void attention(Model *m, int li, const float *xn, int n, int p0, float *out) {
+    Cfg *c = &m->c;
+    Layer *l = &m->L[li];
+    const int qd = c->heads * c->head_dim, rows = qd + 2 * c->kv_heads * c->head_dim;
+    double t0 = now_s();
+    PROF0;
+    float *qkv = xmalloc((size_t)n * rows * sizeof(float), "qkv");
+    dw_matmul(qkv, xn, n, &l->qkv);
+    PROF(PF_QKV);
+    float *ctxv = xmalloc((size_t)n * qd * sizeof(float), "attention output");
+    attention_core(m, li, qkv, n, p0, ctxv);
+    _pt0 = g_prof_on ? now_s() : 0;
     dw_matmul(out, ctxv, n, &l->o);
+    PROF(PF_O);
     free(ctxv); free(qkv);
     m->t_attn += now_s() - t0;
 }
@@ -1499,7 +1556,9 @@ static void *gt_work(void *arg) {
  * first in a prompt (the card's GEMM takes rows the CPU's GEMV does not), the rest to the CPU. */
 static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int nb, int n, const int *first,
                      const float *xg, float *u, float *d) {
-    const int E = m->c.n_experts, all = nr + nb, phase = n > 1;
+    /* the decode share for a verify of a draft too (up to 16 rows: an expert has a row or two of them), the
+     * prompt share for a prompt block, whose experts take many rows each */
+    const int E = m->c.n_experts, all = nr + nb, phase = n > 16;
     int gslot[4096 + 256], jobs[4096 + 256], cpu[4096 + 256], failed[4096 + 256];
     int nj = 0, nc = 0;
     const uint64_t stamp = ++g_gt.clock;
@@ -1612,7 +1671,11 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
         if (nb > 0) experts_ensure(m, li, uni + b, nb, slots + nr);
         /* the next layer's guesses start reading once this layer's own reads are done: issued before them,
          * they took the disk from the reads the layer waits for (11 -> 7 GB/s, no gain at 71% of them used) */
-        if (b == 0 && g_pf_h) { prefetch_next(m, li, g_pf_h, n); g_pf_h = NULL; }
+        if (b == 0 && (g_pf_h || g_pf_lg)) {
+            const double tp = g_prof_on ? now_s() : 0;
+            prefetch_next(m, li, g_pf_h, g_pf_lg, n); g_pf_h = NULL; g_pf_lg = NULL;
+            if (g_prof_on) { const double d = now_s() - tp; g_pt[PF_PREF] += d; g_pc[PF_PREF]++; g_pt[PF_EXPERTS] -= d; }
+        }
         double t0 = now_s();
         int total = 0;
         for (int j = 0; j < nr + nb; j++) {
@@ -1646,15 +1709,11 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
 
 /* Route every row, run the chosen experts, add each row's in its own routing order,
  * then the shared expert. out [n, H]. */
-static void moe(Model *m, int li, const float *xn, int n, float *out) {
+/* n rows' router logits [n, E] (scored in place) to their K experts sel and weights wt [n, K] */
+static void route_rows(Model *m, int li, float *logits, int n, int *sel, float *wt) {
     Cfg *c = &m->c;
     Layer *l = &m->L[li];
-    const int H = c->hidden, E = c->n_experts, K = c->topk;
-    int *sel = xmalloc((size_t)n * K * sizeof(int), "routing");
-    float *wt = xmalloc((size_t)n * K * sizeof(float), "routing weights");
-    float *logits = xmalloc((size_t)n * E * sizeof(float), "router logits");
-    if (l->rdw.gt) dw_matmul(logits, xn, n, &l->rdw);   /* on the card */
-    else matmul(logits, xn, l->router, n, H, E);
+    const int E = c->n_experts, K = c->topk;
     for (int t = 0; t < n; t++) {
         float *score = logits + (size_t)t * E;
         for (int e = 0; e < E; e++) score[e] = sigmoidf(score[e]);
@@ -1678,11 +1737,43 @@ static void moe(Model *m, int li, const float *xn, int n, float *out) {
         for (int j = 0; j < K; j++) m->ehit[li][s[j]] = 1;
         rt_route(li, t, s, w, K);
     }
-    free(logits);
+}
+/* The routed experts' weighted sum of n rows into r [n, H] (the shared expert apart) */
+static void routed_sum(Model *m, int li, const float *xn, int n, const int *sel, const float *wt, float *r) {
+    const int H = m->c.hidden, K = m->c.topk;
     float *y = xmalloc((size_t)n * K * H * sizeof(float), "expert out");
     moe_cpu(m, li, xn, n, sel, y);
+    for (int t = 0; t < n; t++) {
+        float *o = r + (size_t)t * H;
+        memset(o, 0, (size_t)H * sizeof(float));
+        for (int q = 0; q < K; q++) {
+            const size_t i = (size_t)t * K + q;
+            const float *yy = y + i * H, w = wt[i];
+            for (int d = 0; d < H; d++) o[d] += w * yy[d];
+        }
+    }
+    free(y);
+}
+static void moe(Model *m, int li, const float *xn, int n, float *out) {
+    Cfg *c = &m->c;
+    Layer *l = &m->L[li];
+    const int H = c->hidden, E = c->n_experts, K = c->topk;
+    int *sel = xmalloc((size_t)n * K * sizeof(int), "routing");
+    float *wt = xmalloc((size_t)n * K * sizeof(float), "routing weights");
+    float *logits = xmalloc((size_t)n * E * sizeof(float), "router logits");
+    PROF0;
+    if (l->rdw.gt) dw_matmul(logits, xn, n, &l->rdw);   /* on the card */
+    else matmul(logits, xn, l->router, n, H, E);
+    PROF(PF_ROUTER);
+    route_rows(m, li, logits, n, sel, wt);
+    free(logits);
+    PROF(PF_ROUTE);
+    float *y = xmalloc((size_t)n * K * H * sizeof(float), "expert out");
+    moe_cpu(m, li, xn, n, sel, y);
+    PROF(PF_EXPERTS);
     float *sh = xmalloc((size_t)n * H * sizeof(float), "shared expert");
     mlp_relu2(&l->sup, &l->sdown, xn, n, sh);
+    PROF(PF_SHARED);
     double t1 = now_s();
     for (int t = 0; t < n; t++) {
         float *o = out + (size_t)t * H;
@@ -1696,6 +1787,7 @@ static void moe(Model *m, int li, const float *xn, int n, float *out) {
         for (int d = 0; d < H; d++) o[d] += sh[(size_t)t * H + d];
     }
     m->t_expert += now_s() - t1;
+    PROF(PF_COMBINE);
     free(y); free(sh); free(sel); free(wt);
 }
 
@@ -1731,18 +1823,29 @@ static void layers_cpu(Model *m, float *h, int n, int p0, int l0, float *xn, flo
     const int H = c->hidden;
     for (int li = l0; li < c->n_layers && n > 0; li++) {
         Layer *l = &m->L[li];
+        PROF0;
         for (int t = 0; t < n; t++) rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_in, H, c->eps);
+        PROF(PF_NORM);
         attention(m, li, xn, n, p0, tmp);
+        _pt0 = g_prof_on ? now_s() : 0;
         gate_in(h, tmp, n, H, l->ln_post_attn, l->ga_branch, l->ga_resid, c->eps);
+        PROF(PF_GATE);
         if (trace) fwrite(h, sizeof(float), (size_t)n * H, trace);
         g_pf_h = h;   /* the residual the next layer's experts are guessed from (prefetch_next, in moe_cpu) */
         for (int t = 0; t < n; t++) rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_ffn, H, c->eps);
+        PROF(PF_NORM);
         if (c->moe[li]) moe(m, li, xn, n, tmp);
-        else mlp_relu2(&l->up, &l->down, xn, n, tmp);
+        else { mlp_relu2(&l->up, &l->down, xn, n, tmp); PROF(PF_SHARED); }
+        _pt0 = g_prof_on ? now_s() : 0;
         gate_in(h, tmp, n, H, l->ln_post_ffn, l->gf_branch, l->gf_resid, c->eps);
+        PROF(PF_GATE);
         if (trace) fwrite(h, sizeof(float), (size_t)n * H, trace);
     }
 }
+
+#ifdef COLI_CUDA
+#include "ergo_cuchain.h"
+#endif
 
 /* One block of n tokens at m->pos. logits: NULL, or [n, V] when all_rows, else [V] for
  * the last row. */
@@ -1750,10 +1853,24 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
     Cfg *c = &m->c;
     const int H = c->hidden;
     if (m->pos + n > m->ctx) { fprintf(stderr, "[ergo] context full (%d + %d > %d)\n", m->pos, n, m->ctx); exit(1); }
+    if (g_prof < 0) g_prof = env_int("ERGO_PROF", 0);
+    g_prof_on = g_prof > 0 && n == 1;
+    const double tfw = g_prof_on ? now_s() : 0;
+#ifdef COLI_CUDA
+    if (ecc_forward(m, ids, n, logits, all_rows)) {
+        if (g_prof_on) { g_pt_fw += now_s() - tfw; g_pc_fw++; }
+        kv_prefix_record(&m->kvp, ids, m->pos, n);
+        m->pos += n;
+        m->forwards++;
+        return;
+    }
+#endif
     float *h = xmalloc((size_t)n * H * sizeof(float), "residual");
     float *xn = xmalloc((size_t)n * H * sizeof(float), "normed");
     float *tmp = xmalloc((size_t)n * H * sizeof(float), "block out");
+    PROF0;
     embed_rows(m, ids, n, h);
+    PROF(PF_EMBED);
     /* ERGO_TRACE=<file>: the residual after the embedding and after every attention and
      * every MLP of the first block, f32 [2L+1][n][H] */
     static FILE *trace;
@@ -1765,9 +1882,12 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
     traced = 1;
     if (logits) {
         const int from = all_rows ? 0 : n - 1, rows = n - from;
+        _pt0 = g_prof_on ? now_s() : 0;
         for (int t = from; t < n; t++) rmsnorm(xn + (size_t)(t - from) * H, h + (size_t)t * H, m->norm, H, c->eps);
         dw_matmul(logits, xn, rows, &m->head);
+        PROF(PF_HEAD);
     }
+    if (g_prof_on) { g_pt_fw += now_s() - tfw; g_pc_fw++; }
     kv_prefix_record(&m->kvp, ids, m->pos, n);
     m->pos += n;
     m->forwards++;
@@ -1853,6 +1973,161 @@ static int sample(const float *logits, int vocab, float temperature, float top_p
     for (int i = 0; i < n; i++) { acc += rank[i].p; if (acc >= draw) { pick = rank[i].id; break; } }
     free(rank);
     return pick;
+}
+
+/* ERGO_SPEC (1): drafts from the context itself (n-gram lookup). The token about to be fed and the ones
+ * before it end in a run of tokens that occurred earlier; what followed that occurrence is the draft, and
+ * one forward of the token and the draft's first k tokens verifies them: each draft token the logits at
+ * its place would have produced (greedy: the argmax; sampled: drawn with the target's probability, the
+ * next token from the rest of it on a refusal, so the text is drawn from the model's own distribution)
+ * is taken, the first one that is not ends the step, and the state is wound back to the taken ones
+ * (the KV rows after them are written again later; a sliding layer's ring keeps ERGO_RING_SPARE rows past
+ * the window so a refused row never overwrites one the window still reads).
+ * A verify of r rows costs more than one row (each row brings experts of its own to read, carry and
+ * compute: nearly linear on Ergo), so k is chosen per step for the most positions a second: the expected
+ * positions (1 + a + a^2 + ... + a^k, a the measured share of draft tokens taken after a match of that
+ * length) over the cost (1 + beta k, beta the measured cost of a row more against a one-row step). No
+ * draft is worth it on prose; a reply that copies its context (code edited, a document quoted, a tool
+ * call's arguments) takes long runs. */
+#define SPEC_KMAX 15
+#define SPEC_NMAX 8
+typedef struct {
+    int on, kmax, nmin;
+    double a[SPEC_NMAX + 1];   /* draft tokens taken, by the matched run's length (SPEC_NMAX: that or more) */
+    double c1, beta;           /* a one-row step's seconds; a row more's cost as a share of it */
+    int *hist; int hcap;
+    unsigned long long steps, verifies, drafted, taken, rows;
+} Spec;
+static Spec g_spec = {.on = -1};
+static void spec_init(int vocab_rows_max) {
+    if (g_spec.on >= 0) return;
+    g_spec.on = env_int("ERGO_SPEC", 1);   /* 2: every draft verified whole (the tests' way to reach the verify) */
+    if (g_spec.on < 0) g_spec.on = 0;
+    g_spec.kmax = env_int("ERGO_SPEC_K", 8);
+    if (g_spec.kmax > SPEC_KMAX) g_spec.kmax = SPEC_KMAX;
+    if (g_spec.kmax > vocab_rows_max - 1) g_spec.kmax = vocab_rows_max - 1;
+    if (g_spec.kmax < 1) g_spec.on = 0;
+    g_spec.nmin = env_int("ERGO_SPEC_MIN", 3);
+    if (g_spec.nmin < 1) g_spec.nmin = 1;
+    if (g_spec.nmin > SPEC_NMAX) g_spec.nmin = SPEC_NMAX;
+    /* priors until measured: a longer matched run is likelier copied on */
+    for (int n = 0; n <= SPEC_NMAX; n++) g_spec.a[n] = n < 3 ? 0.3 : n >= SPEC_NMAX ? 0.9 : 0.5 + 0.08 * (n - 3);
+    g_spec.beta = 0.8;
+}
+/* The draft after hist[0..len): the longest run ending hist that occurred before (nmin..SPEC_NMAX tokens),
+ * its latest occurrence's continuation, up to kmax tokens and never a stop id; *matched its length. */
+static int spec_find(const int *hist, int len, int kmax, int nmin, const int *eos, int n_eos, int *draft, int *matched) {
+    *matched = 0;
+    if (len < nmin + 1) return 0;
+    int best = -1, bestn = 0;
+    for (int s = len - 2; s >= nmin - 1 && bestn < SPEC_NMAX; s--) {   /* an earlier run ending at s */
+        if (hist[s] != hist[len - 1]) continue;
+        int nm = 1;
+        while (nm < SPEC_NMAX && s - nm >= 0 && hist[s - nm] == hist[len - 1 - nm]) nm++;
+        if (nm > bestn) { bestn = nm; best = s; }
+    }
+    if (bestn < nmin) return 0;
+    int k = 0;
+    for (int j = best + 1; j < len && k < kmax; j++) {
+        int stop = 0;
+        for (int i = 0; i < n_eos; i++) stop |= hist[j] == eos[i];
+        if (stop) break;
+        draft[k++] = hist[j];
+    }
+    *matched = bestn;
+    return k;
+}
+/* how many of a k-token draft to verify: the k with the most expected positions a unit of time, 0 for none */
+static int spec_choose(int k, int matched) {
+    const double a = g_spec.a[matched < SPEC_NMAX ? matched : SPEC_NMAX];
+    double best = 1.02, e = 1, p = 1;   /* a draft must beat a plain step by 2% */
+    int pick = 0;
+    for (int j = 1; j <= k; j++) {
+        p *= a; e += p;
+        const double v = e / (1 + g_spec.beta * j);
+        if (v > best) { best = v; pick = j; }
+    }
+    return pick;
+}
+/* the sampling distribution's probability of token d (sample's temperature and top_p) */
+static double sample_prob(const float *logits, int vocab, float temperature, float top_p, int d) {
+    SampleProb *rank = xmalloc((size_t)vocab * sizeof(SampleProb), "sampling");
+    const float top = logits[argmax(logits, vocab)];
+    double total = 0.0, pd = 0.0;
+    for (int i = 0; i < vocab; i++) { float p = expf((logits[i] - top) / temperature); total += p; rank[i].p = p; rank[i].id = i; }
+    qsort(rank, (size_t)vocab, sizeof(SampleProb), sample_desc);
+    double cut = (top_p > 0.0f && top_p < 1.0f) ? top_p * total : total, kept = 0.0;
+    int n = 0;
+    while (n < vocab && kept < cut) kept += rank[n++].p;
+    for (int i = 0; i < n; i++) if (rank[i].id == d) { pd = rank[i].p / kept; break; }
+    free(rank);
+    return pd;
+}
+/* sample's draw without token x (a refused draft token: the rest of the target's distribution) */
+static int sample_without(float *logits, int vocab, float temperature, float top_p, int x) {
+    if (x < 0 || temperature <= 0.0f) return sample(logits, vocab, temperature, top_p);
+    const float keep = logits[x];
+    logits[x] = -INFINITY;
+    const int t = sample(logits, vocab, temperature, top_p);
+    logits[x] = keep;
+    return t;
+}
+/* Feed token t (drawn from *logits) and refill *logits for the position after: one row, or t and a draft
+ * verified (above). The draft tokens taken go to out (each one's logits dumped as sample dumps them),
+ * at most room of them; returns their count. *refused: a sampled draft token the next draw leaves out, -1. */
+static int spec_step(Model *m, int t, float *logits, float temperature, float top_p, const int *eos, int n_eos,
+                     int room, int *out, int *refused) {
+    *refused = -1;
+    const int V = m->c.vocab, p0 = m->pos;
+    int draft[SPEC_KMAX], k = 0, matched = 0;
+    if (g_spec.on > 0 && room > 0 && m->kvp.fed && m->kvp.len == p0) {
+        if (g_spec.hcap < p0 + 1) { free(g_spec.hist); g_spec.hcap = m->ctx + 1; g_spec.hist = xmalloc((size_t)g_spec.hcap * sizeof(int), "spec history"); }
+        memcpy(g_spec.hist, m->kvp.fed, (size_t)p0 * sizeof(int));
+        g_spec.hist[p0] = t;
+        const int kmax = room < g_spec.kmax ? room : g_spec.kmax;
+        k = spec_find(g_spec.hist, p0 + 1, kmax, g_spec.nmin, eos, n_eos, draft, &matched);
+        if (p0 + 1 + k > m->ctx) k = m->ctx - p0 - 1;
+        if (k > 0 && g_spec.on == 1) k = spec_choose(k, matched);
+    }
+    g_spec.steps++;
+    const double t0 = now_s();
+    if (!k) {
+        prefill(m, &t, 1, logits, NULL, NULL);
+        const double dt = now_s() - t0;
+        g_spec.c1 = g_spec.c1 > 0 ? 0.9 * g_spec.c1 + 0.1 * dt : dt;
+        return 0;
+    }
+    int rows[SPEC_KMAX + 1];
+    rows[0] = t;
+    memcpy(rows + 1, draft, (size_t)k * sizeof(int));
+    float *L = xmalloc((size_t)(k + 1) * V * sizeof(float), "verify logits");
+    forward(m, rows, k + 1, L, 1);
+    int got = 0;
+    for (; got < k; got++) {
+        float *li = L + (size_t)got * V;
+        const int d = draft[got];
+        int ok;
+        if (temperature <= 0.0f) ok = argmax(li, V) == d;
+        else ok = (double)rand() / RAND_MAX < sample_prob(li, V, temperature, top_p, d);
+        if (!ok) { if (temperature > 0.0f) *refused = d; break; }
+        coli_logit_dump(li, V);
+        out[got] = d;
+    }
+    memcpy(logits, L + (size_t)got * V, (size_t)V * sizeof(float));
+    free(L);
+    /* the state wound back to t and the taken tokens */
+    m->pos = p0 + 1 + got;
+    if (m->kvp.len > m->pos) m->kvp.len = m->pos;
+    const double dt = now_s() - t0;
+    if (g_spec.c1 > 0) {
+        const double b = (dt / g_spec.c1 - 1) / k;
+        g_spec.beta = 0.8 * g_spec.beta + 0.2 * (b > 0 ? b : 0);
+    }
+    double *a = &g_spec.a[matched < SPEC_NMAX ? matched : SPEC_NMAX];
+    for (int j = 0; j < (got < k ? got + 1 : k); j++) *a = 0.9 * *a + 0.1 * (j < got ? 1.0 : 0.0);
+    g_spec.verifies++; g_spec.drafted += (unsigned long long)k; g_spec.taken += (unsigned long long)got;
+    g_spec.rows += (unsigned long long)(k + 1);
+    return got;
 }
 
 /* ---------------------------------------------------------------- photos ---- */
@@ -2303,10 +2578,11 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
         }
         ErgoReq rq;
         if (!ergo_serve_start(m, tokenizer, &command, ids, logits, &rq)) continue;
-        int emitted = 0, limited = 1, cancelled = 0, done_early = 0;
+        int emitted = 0, limited = 1, cancelled = 0, done_early = 0, refused = -1;
         char piece[512];
+        spec_init(SPEC_KMAX + 1);
         while (emitted < rq.budget && !cancelled && !done_early) {
-            int token = sample(logits, c->vocab, command.temperature, command.top_p);
+            int token = sample_without(logits, c->vocab, command.temperature, command.top_p, refused);
             int stop = 0;
             for (int i = 0; i < n_eos; i++) if (token == eos[i]) stop = 1;
             if (stop) { limited = 0; break; }
@@ -2329,7 +2605,14 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
                 coli_serve_command_dispose(&control);
             }
             if (cancelled || done_early || emitted >= rq.budget) break;
-            prefill(m, &token, 1, logits, NULL, NULL);
+            if (command.logprobs > 0) { prefill(m, &token, 1, logits, NULL, NULL); continue; }   /* a logprob tail a token */
+            int out[SPEC_KMAX];
+            const int got = spec_step(m, token, logits, command.temperature, command.top_p, eos, n_eos, rq.budget - emitted, out, &refused);
+            for (int j = 0; j < got; j++) {   /* the draft tokens the step took (never a stop id) */
+                written = tok_decode(tokenizer, &out[j], 1, piece, (int)sizeof(piece));
+                if (written > 0) coli_serve_write_data(stdout, command.id, piece, (size_t)written);
+                emitted++;
+            }
         }
         if (cancelled) {
             coli_serve_write_error(stdout, command.id, "CANCELLED");
@@ -2450,20 +2733,27 @@ int main(int argc, char **argv) {
     float temperature = getenv("COLI_TEMP") ? (float)atof(getenv("COLI_TEMP")) : 0.0f;
     int eos[8], n_eos = coli_load_stop_ids(dir, eos, 8, NULL);
     double td = now_s();
-    int produced = 0;
+    int produced = 0, refused = -1;
     char piece[512];
-    for (int g = 0; g < ngen; g++) {
-        int token = sample(logits, c->vocab, temperature, 1.0f);
-        int stop = 0;
+    spec_init(SPEC_KMAX + 1);
+    for (int g = 0; g < ngen;) {
+        int token = sample_without(logits, c->vocab, temperature, 1.0f, refused);
+        int stop = 0, out[SPEC_KMAX], got = 0;
         for (int i = 0; i < n_eos; i++) stop |= token == eos[i];
-        if (have_tok && !ids_text) {
-            int w = tok_decode(&tokenizer, &token, 1, piece, (int)sizeof(piece));
-            fwrite(piece, 1, (size_t)(w > 0 ? w : 0), stdout);
-        } else printf("%d ", token);
-        fflush(stdout);
-        produced++;
+        for (int j = -1; j < got; j++) {   /* the token, then the draft tokens the step took */
+            const int tk = j < 0 ? token : out[j];
+            if (have_tok && !ids_text) {
+                int w = tok_decode(&tokenizer, &tk, 1, piece, (int)sizeof(piece));
+                fwrite(piece, 1, (size_t)(w > 0 ? w : 0), stdout);
+            } else printf("%d ", tk);
+            fflush(stdout);
+            produced++; g++;
+            if (j < 0) {
+                if (stop && have_tok && !ids_text) break;
+                if (g < ngen) got = spec_step(m, token, logits, temperature, 1.0f, eos, n_eos, ngen - g, out, &refused);
+            }
+        }
         if (stop && have_tok && !ids_text) break;
-        if (g + 1 < ngen) prefill(m, &token, 1, logits, NULL, NULL);
     }
     printf("\n");
     fflush(stdout);
@@ -2477,11 +2767,22 @@ int main(int argc, char **argv) {
             (unsigned long long)m->hits, (unsigned long long)m->miss, m->bytes_read / 1e6, rss_gb(),
             m->t_disk, m->t_disk > 0 ? m->bytes_read / 1e9 / m->t_disk : 0.0, m->t_expert, m->t_attn,
             total - m->t_disk - m->t_expert - m->t_attn);
+    if (g_spec.verifies)
+        fprintf(stderr, "[ergo] drafts: %llu of %llu steps verified one (%llu rows), %llu of %llu draft tokens taken (%.0f%%); "
+                        "a row more cost %.2f of a one-row step\n",
+                g_spec.verifies, g_spec.steps, g_spec.rows, g_spec.taken, g_spec.drafted,
+                g_spec.drafted ? 100.0 * (double)g_spec.taken / (double)g_spec.drafted : 0.0, g_spec.beta);
     if (m->pf_issued)
         fprintf(stderr, "[ergo] read-ahead: %llu experts of the next layer read during this one's, %llu of them routed "
                         "(%.0f%%), %llu waited for (%.2fs)\n",
                 (unsigned long long)m->pf_issued, (unsigned long long)m->pf_used,
                 100.0 * (double)m->pf_used / (double)m->pf_issued, (unsigned long long)m->pf_waits, m->t_pf_wait);
+    if (g_prof > 0 && g_pc_fw) {
+        double sum = 0;
+        fprintf(stderr, "[ergo] profile of %llu one-row forwards, ms a forward:", g_pc_fw);
+        for (int k = 0; k < PF_N; k++) { sum += g_pt[k]; fprintf(stderr, " %s %.2f (%llu)", g_pf_names[k], g_pt[k] * 1e3 / g_pc_fw, g_pc[k] / g_pc_fw); }
+        fprintf(stderr, "; unaccounted %.2f; forward %.2f\n", (g_pt_fw - sum) * 1e3 / g_pc_fw, g_pt_fw * 1e3 / g_pc_fw);
+    }
 #ifdef COLI_CUDA
     if (g_gt.n)
         fprintf(stderr, "[ergo] CUDA expert tier: %d slots, %llu resident hits, %llu streamed (%.1f GB over the bus), "

@@ -135,7 +135,7 @@ With `COLI_CUDA=1`:
 
 - **The dense part on the card.** Each layer's attention and shared expert, then the dense MLP
   and the head, at int8 (about 21 GB), their host copies dropped so that RAM goes to the experts.
-- **The CUDA expert tier** in what the dense part leaves (`ERGO_CUDA_EXPERTS`): whole experts in
+- **The CUDA expert tier** in what the dense part leaves (`ERGO_GPU_EXPERTS`): whole experts in
   the GGUF's blocks, the calibrated order first. A step's experts the card holds run there; of
   the others, a share is copied over the bus through a ring of slots and computed by a thread of
   its own while the CPU computes the rest, the share following which side waited. The RAM slots
@@ -143,18 +143,48 @@ With `COLI_CUDA=1`:
 - **The next layer's experts read ahead** during a decode step (`ERGO_PREFETCH`): the next MoE
   layer's router scores the residual and its likely experts start reading once the layer's own
   reads are done; about 70% of them are routed.
+- **A layer at a time on the card's chain** (`ergo_cuchain.h`, `ERGO_CUDA_CHAIN`): a decode token
+  (or a verify, up to 16 rows) keeps the residual stream on the card from layer to layer. The host
+  takes part twice a layer: the attention over its KV cache once q/k/v come down, and the routed
+  experts once the router's logits and the normed rows come down, while the shared expert runs on
+  the card beside them. The per-matrix path made five host round trips a layer; a prompt block
+  stays on it, its GEMMs sharing each weight load across the rows.
 
-antirez's GGUF on gpu (RTX PRO 4000, PCIe 4.0 x8, 62 GB RAM, NVMe RAID), 36 RAM slots a layer,
-"Write a short story, about 150 words, ..." with thinking off, 160 tokens:
+## Drafts from the context
 
-| configuration | prompt (73 tokens) | decode | RAM |
+`ERGO_SPEC` (on by default): when the tokens just read end in a run of three or more that occurred
+earlier, what followed it is verified in one forward with the next token. Each draft token the
+model would have produced is taken (greedy: its argmax; sampled: drawn with its probability, the
+next token drawn from the rest of the distribution on a refusal), and the state is wound back past
+the first refused one. A sliding layer's ring holds 16 rows past the window, so a refused row never
+overwrites one the window still reads. On Ergo a row more costs nearly a whole step (each row
+brings experts of its own: 0.87 of a step, measured), so the engine verifies a draft only when the
+share of drafts taken after runs of that length, against that cost, says it pays. Prose rarely
+drafts; a reply that copies its context (code edited, a document quoted, a tool call's arguments)
+takes long runs. `make ergo-tiny-check` holds 48 tokens a case with every draft verified to the
+tokens of none.
+
+## Measured
+
+antirez's GGUF on gpu (RTX PRO 4000, PCIe 4.0 x8, 62 GB RAM, NVMe RAID), greedy, thinking off.
+"Write a short story, about 150 words, ..." (a 73-token prompt):
+
+| configuration | prompt | decode | RAM |
 |---|---|---|---|
-| CPU only | 69.5 s | 0.72 tok/s | 48.4 GB (24 slots) |
-| dense part on the card | 46.1 s | 1.13 tok/s | 43.2 GB |
-| + CUDA expert tier (streamed share) | 36.5 s | 1.19 tok/s | 43.3 GB |
+| CPU only, 24 RAM slots a layer | 69.5 s | 0.72 tok/s | 48.4 GB |
+| dense part on the card, 36 slots | 46.1 s | 1.13 tok/s | 43.2 GB |
+| + CUDA expert tier | 36.5 s | 1.19 tok/s | 43.3 GB |
+| + read-ahead, slots from free RAM (44), prompt blocks of 2048 | 21.5 s | 1.63 tok/s | 52.5 GB |
+| + the CUDA chain | 21.5 s | 1.73 tok/s | 52.5 GB |
 
-The same story in each (greedy). At this size the decode is the experts': about 9.9 GB of them
-a token, through RAM slots that hold 14% of them, a 15 GB/s disk and an x8 bus.
+The first four rows are 160 tokens, the last 64 (1.63 tok/s at 64 tokens before the chain).
+With `ERGO_PROF=1` a chain token takes 587 ms, 535 of them the routed experts (about 9.9 GB of
+them a token, through RAM slots that hold 17% of them, a 20 GB/s disk and an x8 bus); the
+per-matrix path's dense work took 97 ms a token, the chain's takes about 52.
+
+A prompt of 801 tokens is read in 72.7 s. A reply that copies a 29-line Python function with one
+name changed (a 655-token prompt, 160 tokens): 1.28 tok/s without drafts, 1.47 with them (+15%),
+91 of 93 draft tokens taken, the same text.
 
 ## Variables
 

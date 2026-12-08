@@ -14,6 +14,9 @@ What is checked, all token-exact (argmax, no tolerances):
     weights, an expert cache no larger than one routing step (every layer
     evicts), prefill in blocks of 3 and of 1 (the window ring across blocks)
   - the experts a config lists to preload (expert_preload_order) change no token
+  - drafts from the context (ERGO_SPEC): every draft verified (2) gives the tokens of none (0), 48 a
+    case, with drafts both taken and refused, so the state wound back to the taken ones is the state
+    one token at a time builds (a sliding layer's ring included)
   - determinism (two identical runs, identical tokens)
   - block invariance, BIT for bit: the logits of every position are the same
     bytes whatever the prefill blocks (64, 3, 1) and the expert cache
@@ -117,6 +120,32 @@ def check_preload(binary, fixture, reference):
         shutil.rmtree(copy.parent, ignore_errors=True)
 
 
+def check_spec(binary, fixture, reference):
+    """Drafts from the context, every one verified (ERGO_SPEC=2, runs of one token): 48 tokens a case,
+    the same as without drafts, with a cache of one routing step too; across the cases drafts are taken
+    and refused, or the check proves nothing."""
+    import re
+    taken = drafted = 0
+    for name, case in reference["cases"].items():
+        outs = []
+        for extra in ({"ERGO_SPEC": "0"}, {"ERGO_SPEC": "2", "ERGO_SPEC_MIN": "1"},
+                      {"ERGO_SPEC": "2", "ERGO_SPEC_MIN": "1", "ERGO_CAP": "4"}):
+            env = dict(os.environ, **reference["engine_env"], **extra)
+            r = subprocess.run([binary, str(fixture), "--ids", " ".join(map(str, case["prompt_ids"])), "--ngen", "48"],
+                               env=env, capture_output=True, text=True, timeout=600)
+            if r.returncode != 0:
+                raise AssertionError(f"spec {extra}: engine exited {r.returncode}:\n{r.stderr[-2000:]}")
+            outs.append([int(w) for w in r.stdout.split()])
+            m = re.search(r"(\d+) of (\d+) draft tokens taken", r.stderr)
+            if m:
+                taken += int(m.group(1)); drafted += int(m.group(2))
+        if len(outs[0]) != 48 or outs[1] != outs[0] or outs[2] != outs[0]:
+            raise AssertionError(f"drafts change case '{name}': {outs[0]} vs {outs[1]} vs {outs[2]}")
+    if not (0 < taken < drafted):
+        raise AssertionError(f"the drafts proved nothing: {taken} of {drafted} taken")
+    print(f"ok drafts: {len(reference['cases'])} cases x 48 tokens identical, {taken} of {drafted} draft tokens taken")
+
+
 def check_determinism(binary, fixture, reference):
     case = reference["cases"]["short"]
     first = run_engine(binary, fixture, case["prompt_ids"], case["max_new_tokens"], reference["engine_env"])
@@ -213,6 +242,7 @@ def main():
     check_teacher_forcing(binary, fixture, reference, vocab)
     check_exact_variants(binary, fixture, reference)
     check_preload(binary, fixture, reference)
+    check_spec(binary, fixture, reference)
     check_determinism(binary, fixture, reference)
     if os.environ.get("COLI_VULKAN", "0") not in ("", "0") or os.environ.get("COLI_CUDA", "0") not in ("", "0"):
         # the dense matrices on a device: a prompt block's rows take its GEMM, one row its GEMV, whose
