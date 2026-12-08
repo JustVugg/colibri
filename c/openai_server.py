@@ -7950,6 +7950,22 @@ def engine_illegal_instruction(status):
     return status == -4 or status == 0xC000001D
 
 
+def windows_policy_block(error, path=None):
+    """What to do about an engine Windows would not start under an application control policy, or None
+    for any other error (#3331). Smart App Control (Windows 11) and an organization's App Control or
+    AppLocker policy refuse a program that is not code-signed: CreateProcess fails with WinError 4551
+    (the Code Integrity log's event 3077) or 1260, and the engines are not signed."""
+    code = getattr(error, "winerror", None)
+    if code not in (4551, 1260):
+        return None
+    name = os.path.basename(str(path)) if path else "the engine"
+    return (f"Windows blocked {name} (WinError {code}): an application control policy refused it, as Smart App "
+            "Control does on Windows 11 or an organization's App Control or AppLocker policy, because colibri's "
+            "engines are not code-signed. Smart App Control is in Windows Security > App & browser control > "
+            "Smart App Control settings; Microsoft's page on it says whether this Windows can turn it on again "
+            "once it is off. A policy your organization sets: ask its administrator to allow the colibri folder.")
+
+
 class EngineLoadError(RuntimeError):
     """The engine said why it could not load, and exited before READY.
 
@@ -8622,11 +8638,17 @@ class Engine:
         # not reach the engine — the C runtime's default would kill it
         # before its stdin-EOF teardown (atexit -> HEAT_FILE save) can run.
         spawn_flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
-        self.process = subprocess.Popen(
-            [str(executable), str(resolved_cap)], env=child_env,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
-            creationflags=spawn_flags,
-        )
+        try:
+            self.process = subprocess.Popen(
+                [str(executable), str(resolved_cap)], env=child_env,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+                creationflags=spawn_flags,
+            )
+        except OSError as error:
+            blocked = windows_policy_block(error, executable)
+            if blocked:   # serve prints EngineLoadError as one line, not a traceback
+                raise EngineLoadError("blocked", blocked) from None
+            raise
         # Keep the job handle on the instance: KILL_ON_JOB_CLOSE fires when the
         # LAST handle closes, so this reference is what ties the engine (and the
         # OMP re-exec that orphans itself) to the server's lifetime (#1049).
