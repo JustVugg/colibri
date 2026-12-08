@@ -692,6 +692,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"ERGO_CHUNK", CE_INT, CE_ERGO, 0, NULL},
     {"ERGO_CTX", CE_INT, CE_ERGO, 0, NULL},
     {"ERGO_CUDA_PIN", CE_INT, CE_ERGO, 0, NULL},
+    {"ERGO_CUDA_Q8", CE_INT, CE_ERGO, 0, NULL},
     {"ERGO_CUDA_STREAM_SLOTS", CE_INT, CE_ERGO, 0, NULL},
     {"ERGO_DENSE_BITS", CE_INT, CE_ERGO, 0, NULL},
     {"ERGO_DIRECT", CE_INT, CE_ERGO, 0, NULL},

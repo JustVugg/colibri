@@ -223,6 +223,7 @@ static void load_cfg(Cfg *c, const char *dir) {
     if (c->vocab < 2 || c->vocab > (1 << 22)) die_cfg("vocab_size out of range");
     if (c->hidden < 32 || c->hidden > 65536 || c->hidden % 32) die_cfg("hidden_size must be a positive multiple of 32");
     if (c->heads < 1 || c->kv_heads < 1 || c->heads % c->kv_heads || c->heads > 1024) die_cfg("attention heads must be a multiple of kv heads");
+    if (c->heads / c->kv_heads > 64) die_cfg("more than 64 query heads a KV head");
     if (c->head_dim < 2 || c->head_dim % 2 || c->head_dim * c->heads != c->hidden) die_cfg("head dim out of range");
     int any_moe = 0, any_dense = 0, any_swa = 0;
     for (int i = 0; i < c->n_layers; i++) { any_moe |= c->moe[i]; any_dense |= !c->moe[i]; any_swa |= !c->global[i]; }
@@ -259,6 +260,7 @@ typedef struct {
     void *w;     /* f32 / bf16 / int8; NULL once the card holds the only copy (dense_to_gpu) */
     float *s;    /* I8: [O] */
     void *gt;    /* its copy on the card (a ColiCudaTensor or a ColiVkTensor, g_gpu says which), NULL on the CPU */
+    int gfmt;    /* the card copy's format (dw_gpu_fmt's, or Q8_0 blocks for int8 rows on CUDA) */
 } DW;
 static int g_dense_bits = 8;
 #ifdef ERGO_GPU
@@ -351,10 +353,49 @@ static size_t gpu_free_bytes(void) {
     return 0;
 }
 #endif
+#ifdef COLI_CUDA
+/* f32 to f16, round to nearest even (a Q8_0 block's scale) */
+static uint16_t f32_to_f16(float f) {
+    uint32_t x; memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u; int32_t e = (int32_t)((x >> 23) & 0xff) - 127 + 15; uint32_t m = x & 0x7fffffu;
+    if (((x >> 23) & 0xff) == 0xff) return (uint16_t)(sign | 0x7c00u | (m ? 0x200u : 0));
+    if (e >= 31) return (uint16_t)(sign | 0x7c00u);
+    if (e <= 0) {   /* subnormal or zero */
+        if (e < -10) return (uint16_t)sign;
+        m |= 0x800000u;
+        const int shift = 14 - e;
+        uint32_t h = m >> shift, rem = m & ((1u << shift) - 1), half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (h & 1))) h++;
+        return (uint16_t)(sign | h);
+    }
+    uint32_t h = ((uint32_t)e << 10) | (m >> 13), rem = m & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1))) h++;
+    return (uint16_t)(sign | h);
+}
+/* int8 rows with a scale each as Q8_0 blocks: the same codes, the row's scale in each block of 32.
+ * CUDA's per-matrix int8 kernel runs a block per (output row, input row), so a prompt block of 512
+ * rows read each matrix 512 times; its block formats have a tiled GEMM (bd_tensor_gemm) */
+static uint8_t *i8_rows_q8_0(const DW *d, size_t *bytes) {
+    if (d->fmt != DW_I8 || d->I % 32 || !d->w || !d->s) return NULL;
+    const int nb = d->I / 32;
+    const size_t rb = (size_t)nb * 34;
+    uint8_t *q = (uint8_t *)malloc(rb * (size_t)d->O);
+    if (!q) return NULL;
+    #pragma omp parallel for schedule(static)
+    for (int o = 0; o < d->O; o++) {
+        const uint16_t h = f32_to_f16(d->s[o]);
+        const int8_t *src = (const int8_t *)d->w + (size_t)o * d->I;
+        uint8_t *dst = q + (size_t)o * rb;
+        for (int b = 0; b < nb; b++) { memcpy(dst + (size_t)b * 34, &h, 2); memcpy(dst + (size_t)b * 34 + 2, src + (size_t)b * 32, 32); }
+    }
+    *bytes = rb * (size_t)d->O;
+    return q;
+}
+#endif
 static void dw_matmul(float *y, const float *x, int S, const DW *d) {
 #ifdef ERGO_GPU
     if (d->gt) {
-        if (gpu_matmul(d->gt, y, x, d->w, d->s, dw_gpu_fmt(d), S, d->I, d->O)) return;
+        if (gpu_matmul(d->gt, y, x, d->w, d->s, d->gfmt, S, d->I, d->O)) return;
         if (!d->w) {   /* the card held the only copy */
             fprintf(stderr, "[ergo] %s: a dense matmul failed on the card and its host copy was dropped -- stopping\n", gpu_name());
             exit(1);
@@ -932,6 +973,9 @@ static void dense_to_gpu(Model *m) {
     list[n++] = &m->head;
     const size_t reserve = (size_t)env_int("ERGO_GPU_RESERVE_MB", 1024) << 20;
     const int keep_host = env_int("ERGO_GPU_HOST", 0);
+#ifdef COLI_CUDA
+    const int q8 = env_int("ERGO_CUDA_Q8", 1);   /* int8 rows as Q8_0 blocks on CUDA (0: the int8 kernel) */
+#endif
     size_t on = 0, all = 0, freed = 0; int placed = 0;
     const double t0 = now_s();
     for (int i = 0; i < n; i++) {
@@ -941,8 +985,22 @@ static void dense_to_gpu(Model *m) {
                            : d->fmt == DW_BF16 ? (size_t)d->O * d->I * 2
                            : d->fmt == DW_F32 ? (size_t)d->O * d->I * 4 : (size_t)gq_row_bytes(d->gqt, d->I) * d->O;
         all += bytes;
-        if (fmt < 0 || !d->w || gpu_free_bytes() < reserve + bytes) continue;
+        if (fmt < 0 || !d->w) continue;
+#ifdef COLI_CUDA
+        if (g_gpu == 1 && d->fmt == DW_I8 && q8) {   /* Q8_0 blocks: the prompt's rows through a tiled GEMM */
+            size_t qb = 0;
+            uint8_t *qr = gpu_free_bytes() >= reserve + bytes + bytes / 16 ? i8_rows_q8_0(d, &qb) : NULL;
+            if (qr && gpu_upload(&d->gt, qr, NULL, 100 + GQ_Q8_0, d->I, d->O)) {
+                free(qr); d->gfmt = 100 + GQ_Q8_0; placed++; on += qb;
+                if (!keep_host) { free(d->w); d->w = NULL; free(d->s); d->s = NULL; freed += bytes; }
+                continue;
+            }
+            free(qr); d->gt = NULL;
+        }
+#endif
+        if (gpu_free_bytes() < reserve + bytes) continue;
         if (!gpu_upload(&d->gt, d->w, d->s, fmt, d->I, d->O)) { d->gt = NULL; continue; }
+        d->gfmt = fmt;
         placed++; on += bytes;
         /* the scales went up with the rows: with the host copy dropped, a call passes none */
         if (!keep_host) { free(d->w); d->w = NULL; free(d->s); d->s = NULL; freed += bytes; }
@@ -958,6 +1016,7 @@ static void dense_to_gpu(Model *m) {
         if (gpu_free_bytes() < reserve + bytes || !gpu_upload(&l->rdw.gt, l->router, NULL, dw_gpu_fmt(&l->rdw), c->hidden, c->n_experts)) {
             l->rdw.gt = NULL; continue;
         }
+        l->rdw.gfmt = dw_gpu_fmt(&l->rdw);
         routers++; on += bytes;
     }
     fprintf(stderr, "[ergo] %s: %d of %d dense matrices on the card and %d routers (%.2f of %.2f GB) in %.1f s, %.2f GB of RAM "
@@ -1291,30 +1350,42 @@ static void attention(Model *m, int li, const float *xn, int n, int p0, float *o
     float *ctxv = xmalloc((size_t)n * qd * sizeof(float), "attention output");
     const float scale = 1.0f / sqrtf((float)hd);
     const int group = nh / kvh;
+    /* a row's query heads of one KV head together: each key and value row read once for the group
+     * (the loop over heads read them `group` times, 8 on Ergo), the same sums in the same order a head */
     #pragma omp parallel
     {
-        float *score = xmalloc((size_t)nkeys * sizeof(float), "scores");
+        float *score = xmalloc((size_t)group * nkeys * sizeof(float), "scores");
         #pragma omp for collapse(2) schedule(static)
         for (int t = 0; t < n; t++) {
-            for (int h = 0; h < nh; h++) {
-                const int p = p0 + t, kh = h / group;
+            for (int kh = 0; kh < kvh; kh++) {
+                const int p = p0 + t;
                 const int first = window ? (p - (window - 1) > lo ? p - (window - 1) : lo) : 0;
-                const float *q = qkv + (size_t)t * rows + (size_t)h * hd;
-                float best = -INFINITY;
+                const int cnt = p - first + 1, G = group;   /* at most 64 (load_cfg) */
+                float best[64], den[64];
+                for (int g = 0; g < G; g++) best[g] = -INFINITY;
                 for (int j = first; j <= p; j++) {
                     const float *kr = Kc + (size_t)(j - lo) * kd + (size_t)kh * hd;
-                    float s = dotf(q, kr, hd) * scale;
-                    score[j - first] = s;
-                    if (s > best) best = s;
+                    for (int g = 0; g < G; g++) {
+                        const float *q = qkv + (size_t)t * rows + (size_t)(kh * group + g) * hd;
+                        const float s = dotf(q, kr, hd) * scale;
+                        score[(size_t)g * cnt + (j - first)] = s;
+                        if (s > best[g]) best[g] = s;
+                    }
                 }
-                float den = 0;
-                for (int j = first; j <= p; j++) { score[j - first] = expf(score[j - first] - best); den += score[j - first]; }
-                float *o = ctxv + (size_t)t * qd + (size_t)h * hd;
-                for (int i = 0; i < hd; i++) o[i] = 0;
+                for (int g = 0; g < G; g++) {
+                    float *sc = score + (size_t)g * cnt, d = 0;
+                    for (int j = 0; j < cnt; j++) { sc[j] = expf(sc[j] - best[g]); d += sc[j]; }
+                    den[g] = d;
+                    float *o = ctxv + (size_t)t * qd + (size_t)(kh * group + g) * hd;
+                    for (int i = 0; i < hd; i++) o[i] = 0;
+                }
                 for (int j = first; j <= p; j++) {
                     const float *vr = Vc + (size_t)(j - lo) * kd + (size_t)kh * hd;
-                    const float w = score[j - first] / den;
-                    for (int i = 0; i < hd; i++) o[i] += w * vr[i];
+                    for (int g = 0; g < G; g++) {
+                        const float w = score[(size_t)g * cnt + (j - first)] / den[g];
+                        float *o = ctxv + (size_t)t * qd + (size_t)(kh * group + g) * hd;
+                        for (int i = 0; i < hd; i++) o[i] += w * vr[i];
+                    }
                 }
             }
         }
@@ -2024,6 +2095,10 @@ static int ergo_ps_on(void) {
     if (!g_ergo_ps_init) {
         const char *e = getenv("COLI_KV_PREFIX");
         g_ergo_ps_init = 1;
+        /* blocks of 32 tokens unless COLI_PREFIX_STORE_BLOCK says otherwise: a prompt token costs Ergo a
+         * third of a second, and with the engines' 256 a conversation under 256 tokens kept no checkpoint
+         * (a tool call's next turn read its 156 tokens again: 86.8 s) */
+        if (!getenv("COLI_PREFIX_STORE_BLOCK")) setenv("COLI_PREFIX_STORE_BLOCK", "32", 0);
         coli_ps_init_env(&g_ergo_ps, e && *e == '0', compat_mem_available_gb() * 1024.0);
     }
     return g_ergo_ps.on;
@@ -2040,7 +2115,7 @@ static int ergo_ps_parts(Model *m, ColiPsPart *parts) {
     }
     return n;
 }
-typedef struct { float **K, **V; int **rp; int n_layers; } ErgoPsState;
+typedef struct { float **K, **V; int **rp; int n_layers, rows; } ErgoPsState;   /* rows: the ring rows kept, min(P, window) */
 static void ergo_ps_state_free(void *v) {
     ErgoPsState *x = (ErgoPsState *)v;
     if (!x) return;
@@ -2052,14 +2127,19 @@ static ErgoPsState *ergo_ps_state_save(Model *m, size_t *bytes) {
     ErgoPsState *x = (ErgoPsState *)calloc(1, sizeof *x);
     if (!x) return NULL;
     x->n_layers = L;
+    /* a prompt shorter than the window wrote its first P slots only: those are the checkpoint (a full
+     * ring is 201 MB on Ergo's 48 sliding layers) */
+    x->rows = c->window;
+    for (int li = 0; li < L; li++) if (!c->global[li]) { x->rows = m->pos < m->L[li].rows ? m->pos : m->L[li].rows; break; }
     int ok = (x->K = (float **)calloc((size_t)L, sizeof(float *))) && (x->V = (float **)calloc((size_t)L, sizeof(float *))) &&
              (x->rp = (int **)calloc((size_t)L, sizeof(int *)));
     *bytes = sizeof *x;
     for (int li = 0; ok && li < L; li++) {
         Layer *l = &m->L[li];
         if (c->global[li]) continue;
-        const size_t kb = (size_t)l->rows * c->kv_heads * c->head_dim * sizeof(float), rb = (size_t)l->rows * sizeof(int);
-        ok = (x->K[li] = (float *)malloc(kb)) && (x->V[li] = (float *)malloc(kb)) && (x->rp[li] = (int *)malloc(rb));
+        const int R = x->rows < l->rows ? x->rows : l->rows;
+        const size_t kb = (size_t)R * c->kv_heads * c->head_dim * sizeof(float), rb = (size_t)R * sizeof(int);
+        ok = (x->K[li] = (float *)malloc(kb ? kb : 1)) && (x->V[li] = (float *)malloc(kb ? kb : 1)) && (x->rp[li] = (int *)malloc(rb ? rb : 1));
         if (!ok) break;
         memcpy(x->K[li], l->K, kb); memcpy(x->V[li], l->V, kb); memcpy(x->rp[li], l->ring_pos, rb);
         *bytes += 2 * kb + rb;
@@ -2095,9 +2175,11 @@ static int ergo_ps_take(Model *m, const int *ids, int np, int held) {
     for (int li = 0; li < c->n_layers; li++) {
         Layer *l = &m->L[li];
         if (c->global[li] || !x->K[li]) continue;
-        const size_t kb = (size_t)l->rows * c->kv_heads * c->head_dim * sizeof(float);
+        const int R = x->rows < l->rows ? x->rows : l->rows;
+        const size_t kb = (size_t)R * c->kv_heads * c->head_dim * sizeof(float);
         memcpy(l->K, x->K[li], kb); memcpy(l->V, x->V[li], kb);
-        memcpy(l->ring_pos, x->rp[li], (size_t)l->rows * sizeof(int));
+        memcpy(l->ring_pos, x->rp[li], (size_t)R * sizeof(int));
+        for (int r = R; r < l->rows; r++) l->ring_pos[r] = -1;   /* slots the checkpoint's prompt never wrote */
     }
     m->pos = P;
     kv_prefix_clear(&m->kvp);
