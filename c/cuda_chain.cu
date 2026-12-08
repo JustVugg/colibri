@@ -2837,7 +2837,6 @@ __global__ static void __launch_bounds__(256) cc_ple_k(const float *__restrict__
         cc_ple_reduce2(r1, r2, tid);
         float dot = r1[0] / sqrtf((float)p.H);
         float shaped = (dot > 0.f ? 1.f : dot < 0.f ? -1.f : 0.f) * sqrtf(fmaxf(fabsf(dot), 1e-6f));
-        if (dot == 0.f) shaped = sqrtf(1e-6f);   /* copysign(x, +0) is +x */
         float gt = cc_sig(shaped);
         __syncthreads();
         float c3 = 0.f;

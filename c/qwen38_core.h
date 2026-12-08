@@ -3709,7 +3709,9 @@ static void q38_ple(Model *m,const int *ids,int S,const float *hyper,float *out)
                 q38_rms0(kn+(int64_t)b*H,keys+(int64_t)b*H,l->ple_norm_key+(int64_t)b*H,H,c->eps);
                 q38_rms0(qn+(int64_t)b*H,hyper+(int64_t)s*W+(int64_t)b*H,l->ple_norm_query+(int64_t)b*H,H,c->eps);
                 float dot=0.f;for(int d=0;d<H;d++)dot+=kn[(int64_t)b*H+d]*qn[(int64_t)b*H+d];dot/=sqrtf((float)H);
-                float shaped=copysignf(sqrtf(fmaxf(fabsf(dot),1e-6f)),dot),g=q38_sigmoid(shaped);
+                /* PLE applies sign(dot) after the magnitude floor. Both zeros have sign 0. */
+                float shaped=dot==0.f?0.f:copysignf(sqrtf(fmaxf(fabsf(dot),1e-6f)),dot);
+                float g=q38_sigmoid(shaped);
                 for(int d=0;d<H;d++)gated[(int64_t)b*H+d]=g*value[d];
                 q38_rms0(norm+(int64_t)b*H,gated+(int64_t)b*H,l->ple_norm_conv+(int64_t)b*H,H,c->eps);
             }
