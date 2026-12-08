@@ -78,6 +78,8 @@ static int qwen36_max_ctx(void) {
 #include "omp_tune.h"
 #include "kv_prefix.h"
 #include "spec_draft.h" /* prompt-lookup drafts and the gate that decides when they pay (COLI_LOOKUP=1) */
+#include "spec_exact.h" /* sampled requests: MTP / DFlash2 drafts drawn from the drafter, kept by min(1, p/q) */
+static double q36_rand01(void) { return (double)rand() / ((double)RAND_MAX + 1.0); }   /* serve_sample's RNG */
 #include "pin_pool.h"   /* riuso del prefisso tra turni (shared) */
 #include "decode_batch.h" /* ColiSubmit + coli_submit_ext: le chiavi key=value di SUBMIT */
 #include "serve_codec.h"  /* the request frames, as the sibling engines read them */
@@ -1401,6 +1403,7 @@ typedef struct {
 #ifdef COLI_CUDA
     void *cchain;              /* the CUDA dense chain's device state (qwen36_cuda_chain.h), NULL until it runs */
 #endif
+    int *greedy_out, greedy_done;   /* Q36_GREEDY_CARD: argmax per logit row on the card (no logits down) */
     /* A speculative verify (prompt lookup, q36_spec_step) copies the DeltaNet state
      * after each of its first snap_rows rows, row r into slot r (0 = no copy), so a
      * draft rejected after row r+1 rolls back by swapping slot r in. snap_slots: the
@@ -8578,6 +8581,7 @@ static int q36_places_plan(Model *m, size_t es, size_t avail, size_t *bytes) {
 #include "qwen36_chain.h"  /* COLI_VK_CHAIN: every layer's dense chain on the device */
 #endif
 static void q36_embed_row(Model *m, int id, int pos, float *row);
+static void q36_embed_batch(Model *m, const int *ids, int S, int pos_base, float *dst);
 static int q36_cuda_tier_drafts(Model *m);   /* the CUDA tier whole, run by the CUDA chain */
 #include "qwen36_mtp.h"    /* Q36_MTP: the MTP head drafts for the speculative step */
 static void q36_mtp_lm_head(Model *m, const float *row, float *logits) {
@@ -8640,6 +8644,67 @@ static void q36_embed_row(Model *m, int id, int pos, float *row) {
     if (g_hd_embed && !(vrow >= 0 && vrow < m->vis_rows_n))
         q36_hd_row(row, D, q36_hd_sign_of(D), 1);   /* prism.hadamard: a token's row back from the rotated basis */
     if (m->c.muse && !(vrow >= 0 && vrow < m->vis_rows_n)) rmsnorm_plain(row, row, D, m->c.eps);   /* Muse Spark: the token's row normalised */
+}
+static void q36_embed_batch(Model *m, const int *ids, int S, int pos_base, float *dst) {
+    if (S <= 0) return;
+    const int D = m->c.hidden;
+    if (S < 64) {
+        #pragma omp parallel for schedule(static) if (S >= 16)
+        for (int s = 0; s < S; s++) q36_embed_row(m, ids[s], pos_base + s, dst + (int64_t)s * D);
+        return;
+    }
+    size_t ht_cap = 128;
+    while (ht_cap < (size_t)S * 2u) ht_cap <<= 1;
+    int ht_stk[8192], first_stk[4096];
+    int *ht = S <= 4096 ? ht_stk : (int *)malloc(ht_cap * sizeof(int));
+    int *first_s = S <= 4096 ? first_stk : (int *)malloc((size_t)S * sizeof(int));
+    if (!ht || !first_s) {
+        if (S > 4096) { free(ht); free(first_s); }
+        #pragma omp parallel for schedule(static)
+        for (int s = 0; s < S; s++) q36_embed_row(m, ids[s], pos_base + s, dst + (int64_t)s * D);
+        return;
+    }
+    for (size_t i = 0; i < ht_cap; i++) ht[i] = -1;
+    const size_t mask = ht_cap - 1u;
+    const int *vmap = m->vis_map;
+    const int vlen = m->vis_map_len;
+    int has_dup = 0;
+    for (int s = 0; s < S; s++) {
+        int pos = pos_base + s;
+        if (vmap && pos >= 0 && pos < vlen && vmap[pos] >= 0) {
+            first_s[s] = -1;
+            continue;
+        }
+        int tok = ids[s];
+        uint32_t h = (uint32_t)tok * 2654435761u;
+        size_t slot = (size_t)(h ^ (h >> 16)) & mask;
+        for (;;) {
+            int prev = ht[slot];
+            if (prev < 0) {
+                ht[slot] = s;
+                first_s[s] = -1;
+                break;
+            }
+            if (ids[prev] == tok) {
+                first_s[s] = prev;
+                has_dup = 1;
+                break;
+            }
+            slot = (slot + 1u) & mask;
+        }
+    }
+    #pragma omp parallel for schedule(dynamic, 16)
+    for (int s = 0; s < S; s++) {
+        if (first_s[s] < 0) q36_embed_row(m, ids[s], pos_base + s, dst + (int64_t)s * D);
+    }
+    if (has_dup) {
+        #pragma omp parallel for schedule(static)
+        for (int s = 0; s < S; s++) {
+            int src = first_s[s];
+            if (src >= 0) memcpy(dst + (int64_t)s * D, dst + (int64_t)src * D, (size_t)D * sizeof(float));
+        }
+    }
+    if (S > 4096) { free(ht); free(first_s); }
 }
 #ifdef QWEN36_METAL_GRAPH
 /* A token's embedding row, without the image rows (the Metal graph takes no images). */
@@ -8772,15 +8837,14 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
             exit(1);
         }
     }
-    /* a prompt's rows over the team: each decoded from the file's blocks on its own (LFM3's
-     * Q6_K table, 2048 a row: on one thread the prompt waited for them before the device) */
-    #pragma omp parallel for schedule(static) if (S >= 16)
-    for (int s = 0; s < S; s++) q36_embed_row(m, ids[s], pos_base + s, x + (int64_t)s*D);
+    /* a prompt's rows over the team: deduplicated by token id, each unique row decoded once */
+    q36_embed_batch(m, ids, S, pos_base, x);
     tier_rebuild_evicted(m);
     int chain_n = 0;   /* layers the chain ran (a partial chain: the CPU runs the rest) */
+    int chain_took = 0;   /* the Vulkan or CUDA chain ran every layer and final norm/lm_head (or greedy pick) */
     float *chain_logit = NULL;   /* the Vulkan or the CUDA chain ran the final norm and lm_head */
     int stopped = 0;   /* a chain saw the prompt's control between two chunks */
-    (void)chain_logit; (void)stopped;
+    (void)chain_logit; (void)stopped; (void)chain_took;
 #ifdef COLI_VULKAN
     /* COLI_VK_CHAIN: the layers, the final norm and lm_head on the device; x comes
      * back only when the prefill read-out below needs every row. A partial chain
@@ -8805,31 +8869,36 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
             for (int s = 0; s < S; s++)
                 q36_embed_row(m, ids[s], pos_base + s, x + (int64_t)s*D);
         } else if (rows_only) { free(chain_logit); chain_logit = NULL; }
+        else chain_took = 1;
     }
 #endif
 #ifdef COLI_CUDA
     /* COLI_CUDA_CHAIN: the same on the CUDA device (qwen36_cuda_chain.h), every layer */
-    if (g_cuda_chain && !chain_logit && !stopped) {
-        int echo = 0, rows_only = 0;
+    if (g_cuda_chain && !chain_took && !stopped) {
+        int echo = 0, rows_only = 0, prompt_echo = 0;
 #ifndef QWEN36_NO_MAIN
-        echo = g_echo_k > 0 && g_echo_id && S > 1;
+        prompt_echo = g_echo_k > 0 && g_echo_id && S > 1;
+        echo = prompt_echo;
 #endif
         if (g_hidden_sink || g_q36_mtp.on) echo = 1;   /* the head reads every row */
-        chain_logit = falloc((int64_t)nlogits * c->vocab);
+        m->greedy_done = 0;
+        const int card_greedy = !prompt_echo && !g_hidden_sink && !lf && q36cc_greedy_ok(m, S, nlogits);
+        if (!card_greedy) chain_logit = falloc((int64_t)nlogits * c->vocab);
         g_q36_ctl = control;
         chain_n = q36cc_forward(m, x, S, pos_base, lf, echo, nlogits, chain_logit, &rows_only);
         g_q36_ctl = NULL;
         if (!chain_n && control && control->result) {
             free(chain_logit); chain_logit = NULL; stopped = 1;
         } else if (!chain_n) {
-            free(chain_logit); chain_logit = NULL;
+            free(chain_logit); chain_logit = NULL; m->greedy_done = 0;
             q36cc_cpu_step(m, pos_base);
             for (int s = 0; s < S; s++)
                 q36_embed_row(m, ids[s], pos_base + s, x + (int64_t)s*D);
-        } else if (rows_only) { free(chain_logit); chain_logit = NULL; }
+        } else if (rows_only) { free(chain_logit); chain_logit = NULL; m->greedy_done = 0; }
+        else chain_took = 1;
     }
 #endif
-    if (stopped || (!chain_logit && layers_forward_rows(m, x, S, pos_base, chain_n, lf, control))) {
+    if (stopped || (!chain_took && layers_forward_rows(m, x, S, pos_base, chain_n, lf, control))) {
         /* Some layers (or a chain's first chunks) may have advanced, others not. Neither
          * the previous prefix nor a partially processed prompt describes this state. */
         q36_prefill_abort(m, pos_base, S);
@@ -8889,22 +8958,27 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
         free(erow); free(elog);
     }
 #endif
-    float *last = falloc(D);
-    float *logit;
-    if (chain_logit) logit = chain_logit;   /* the chain ran the final norm and lm_head */
-    else
-    logit = falloc((int64_t)nlogits * c->vocab);
+    float *logit = NULL;
     double _th = tm_now();
-    if (!chain_logit)
-    for (int r = 0; r < nlogits; r++) {
-        float *lr = logit + (int64_t)r * c->vocab;
-        rmsnorm_row(last, x + (int64_t)(S - nlogits + r)*D, m->final_norm, D, c->eps);
-        if (!q36_qt_lmhead(m, lr, last, D, c->vocab))
-            matmul_d(lr, last, &m->lm_head, 1, D, c->vocab);
+    if (chain_took && m->greedy_done) {
+        logit = NULL;   /* Q36_GREEDY_CARD: argmax already in m->greedy_out */
+    } else if (chain_logit) {
+        logit = chain_logit;   /* the chain ran the final norm and lm_head */
+        q36_logits_out(c, logit, (int64_t)nlogits * c->vocab);
+    } else {
+        float *last = falloc(D);
+        logit = falloc((int64_t)nlogits * c->vocab);
+        for (int r = 0; r < nlogits; r++) {
+            float *lr = logit + (int64_t)r * c->vocab;
+            rmsnorm_row(last, x + (int64_t)(S - nlogits + r)*D, m->final_norm, D, c->eps);
+            if (!q36_qt_lmhead(m, lr, last, D, c->vocab))
+                matmul_d(lr, last, &m->lm_head, 1, D, c->vocab);
+        }
+        q36_logits_out(c, logit, (int64_t)nlogits * c->vocab);
+        free(last);
     }
-    q36_logits_out(c, logit, (int64_t)nlogits * c->vocab);   /* the chain's too */
     if (tm_on()) { tm_add(S, 5, tm_now()-_th); if (S==1) g_tm_dec_tokens++; else g_tm_pre_tokens += S; }
-    free(x); free(last);
+    free(x);
     if (lf) fclose(lf);
     if (m->resident_collecting) {
         int prefill_end = m->first_step;
@@ -9429,6 +9503,9 @@ static void q36_park(Model *m, int np, int max_tok) {
               least = mn && atoi(mn) > 0 ? atoi(mn) : Q36_PARK_MIN, n = np + gen + Q36_PARK_SPEC;
     if ((e && *e == '0') || g_q36_park.on || g_q36_mux_slots != 1 || !m->kvp.fed || m->kvp.tainted ||
         H < least || m->kv_len != H || m->vis_rows || n >= H || !m->K || !m->V) return;
+#ifdef COLI_CUDA
+    q36cc_sync_host(m);   /* Q36_KV_LAZY: pull device-only K/V rows before copying host KV */
+#endif
     const Cfg *c = &m->c; const size_t es = q36_kv_es(), D = (size_t)c->k_head_dim;
     int ok = (g_q36_park.K = calloc((size_t)c->n_layers, sizeof(void *))) != NULL &&
              (g_q36_park.V = calloc((size_t)c->n_layers, sizeof(void *))) != NULL &&
@@ -9648,6 +9725,9 @@ static Q36PsState *q36_ps_state_save(Model *m, size_t *bytes) {
 static void q36_ps_save(Model *m, const int *ids, int P, int with_state) {
     if (!q36_ps_on(m) || P < g_q36_ps.B || m->kvp.tainted || m->kv_len != P) return;
     if (!with_state && q36_ps_needs_state(m)) return;   /* blocks alone serve nothing here */
+#ifdef COLI_CUDA
+    q36cc_sync_host(m);   /* Q36_KV_LAZY: ensure host K/V rows are up to date before snapshotting */
+#endif
     ColiPsPart *parts = (ColiPsPart *)malloc((size_t)2 * m->c.n_layers * sizeof *parts);
     if (!parts) return;
     int np = q36_ps_parts(m, parts);
@@ -10034,6 +10114,7 @@ static void ensure_kv(Model *m){
  * Whether a proposal is drafted is the gate's call (spec_draft.h): the measured
  * acceptance by draft position and the measured cost of a verify by its rows;
  * COLI_SPEC_GATE=0 drafts every proposal in full (tests). */
+#include "argmax_first.h"
 typedef struct {
     int lookup, lookup_max;      /* COLI_LOOKUP: on; COLI_LOOKUP_DRAFTS: drafts per verify, 1..5 */
     int mtp_force, mtp_force_row;
@@ -10048,6 +10129,7 @@ typedef struct {
     int ahead_n, ahead_i, ahead_pos;   /* a verify's rows at ahead_pos.., ahead_i the next to hand out */
     int ids[Q36_SPEC_ROWS];
     float *ahead_logit;
+    int greedy, next_tok, ahead_tok[Q36_SPEC_ROWS];   /* Q36_GREEDY_CARD: argmax per row without logits down */
     uint64_t drafts, accepted, verifies, forwards, tokens;
     int ended_ahead;             /* the generation ended with a verify's rows unconsumed (undone) */
     /* The Metal graph's MTP head (qwen36_graph_mtp_load) drafts, one token a verify. Its confidence (the draft's
@@ -10058,7 +10140,15 @@ typedef struct {
     float min_p, draft_p;
     uint64_t skipped, idle;
     unsigned past;
+    /* sampled requests (spec_exact.h): the caller's temperature and nucleus, set at each pick;
+     * the verify's MTP/DFlash2 drafts' q, whether they were drawn from it, and whether q
+     * describes them (not under a forced mode, which replaces drafts) */
+    float temp, top_p;
+    SpecQ q[Q36_SPEC_ROWS];
+    int q_ok, drawn;
 } Q36Spec;
+/* the rule for sampled requests' head drafts, for the process (COLI_SPEC_SOFT, default auto) */
+static SpecSoftGate g_q36_soft; static int g_q36_soft_ready = 0;
 static const int *g_q36_oracle; static int g_q36_oracle_n;   /* ref.json's full ids (COLI_LOOKUP_FORCE) */
 
 static int q36_spec_force_mode(const char *v, int *row) {
@@ -10315,8 +10405,13 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
         int i = sp->ahead_i;
         if (tok == sp->ids[i] && pos == sp->ahead_pos + i &&
             (sp->ahead_src == SPEC_SRC_MTP ? sp->mtp_force : sp->force) != 'r') {
-            float *logit = falloc(V);
-            memcpy(logit, sp->ahead_logit + (int64_t)(i - 1) * V, (size_t)V * sizeof(float));
+            float *logit = NULL;
+            if (sp->greedy && !sp->ahead_logit) {
+                sp->next_tok = sp->ahead_tok[i];
+            } else {
+                logit = falloc(V);
+                memcpy(logit, sp->ahead_logit + (int64_t)(i - 1) * V, (size_t)V * sizeof(float));
+            }
             if (sp->ahead_src == SPEC_SRC_MTP) sp->mtp_accepted++; else sp->accepted++;
             if (++sp->ahead_i == sp->ahead_n) q36_spec_settle(m, sp, sp->ahead_n, 0);
             return logit;
@@ -10364,16 +10459,22 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
         }
         if (k > 0 && !q36_spec_alloc(m, k)) k = 0;
     } else if (sp->mtp && room > 0 && q36_draft_ready(pos)) k = -q36_mtp_depth(sp, room, NULL);
+    sp->q_ok = sp->drawn = 0;
     if (k < 0) {   /* the MTP head's drafts: the first from the model's row, the deeper ones
                     * from the head's own row before */
         int km = -k;
         k = q36_spec_alloc(m, km) ? km : 0;
+        if (!g_q36_soft_ready) { spec_soft_gate_init(&g_q36_soft, 2); g_q36_soft_ready = 1; }
+        const int forced = sp->mtp_force != 0;
+        sp->q_ok = sp->temp > 0.f && g_q36_soft.mode != 0 && !forced;
+        sp->drawn = sp->q_ok && spec_soft_gate_drawn(&g_q36_soft, sp->temp);
 #ifdef COLI_CUDA
         if (k && g_q36_df.on) {   /* DFlash2's drafter: the block in one pass, its time the verify's */
             float pr[Q36_SPEC_ROWS], *emb = falloc(c->hidden);
             t_verify = now_s();
             q36_embed_row(m, tok, pos, emb);
-            int n = df_draft(&g_q36_df, emb, tok, pos, k, d, pr);
+            int n = df_draft(&g_q36_df, emb, tok, pos, k, d, pr, sp->q_ok ? sp->q : NULL, sp->drawn,
+                             sp->temp, q36_rand01);
             free(emb);
             if (n < k) k = n;
             for (int j = 0; j < k; j++) sp->ahead_p[j] = pr[j];
@@ -10394,6 +10495,8 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
         if (k) {
             float *hd = falloc(c->hidden);
             t_verify = now_s();
+            g_q36_mtp.q = sp->q_ok ? &sp->q[0] : NULL; g_q36_mtp.qdrawn = sp->drawn;
+            g_q36_mtp.qtemp = sp->temp; g_q36_mtp.qtopp = sp->top_p;
             d[0] = q36_mtp_draft(m, tok, pos, hd);
             sp->ahead_p[0] = g_q36_mtp.last_p;
             double t_first = now_s();
@@ -10406,6 +10509,7 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
                     (sp->mtp_pstep && sp->mtp_depth && !sp->mtp_force &&
                      !spec_gate_deeper_p(&sp->gate, SPEC_SRC_MTP, j, sp->ahead_p))) { k = j; break; }
                 double t1 = now_s();
+                g_q36_mtp.q = sp->q_ok ? &sp->q[j] : NULL;
                 d[j] = q36_mtp_draft_more(m, hd, d[j - 1], pos + j);
                 sp->ahead_p[j] = g_q36_mtp.last_p;
                 spec_gate_draft_cost(&sp->gate, SPEC_SRC_MTP, now_s() - t1);
@@ -10420,6 +10524,7 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
                 k = kp < 1 ? 1 : kp;
             }
             t_verify += now_s() - t_first;   /* the deeper drafts are the gate's draft cost, not the verify's */
+            g_q36_mtp.q = NULL;
             free(hd);
             if (sp->mtp_force) {
                 Q36Spec forced = *sp; forced.force = sp->mtp_force; forced.force_row = sp->mtp_force_row;
@@ -10434,20 +10539,38 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
     if (!k) {
         sp->forwards++;
         double t0 = now_s();
+        if (sp->greedy) { m->greedy_out = &sp->next_tok; m->greedy_done = 0; }
         float *logit = step(m, &tok, 1, pos);
+        m->greedy_out = NULL;
         spec_gate_forward(&sp->gate, 1, now_s() - t0);
+        if (sp->greedy && logit && !m->greedy_done) {
+            sp->next_tok = argmax_first(logit, V);
+            free(logit); logit = NULL;
+        }
         return logit;
     }
-    int S = k + 1;
+    int S = k + 1, picks[Q36_SPEC_ROWS];
     sp->ids[0] = tok; memcpy(sp->ids + 1, d, (size_t)k * sizeof(int));
     m->snap_rows = k; g_q36_rowwise = 1;
     double t0 = t_verify ? t_verify : now_s();
+    if (sp->greedy) { m->greedy_out = picks; m->greedy_done = 0; }
     float *logit = step_ex(m, sp->ids, S, pos, S);
+    m->greedy_out = NULL;
     spec_gate_forward(&sp->gate, S, now_s() - t0);
     m->snap_rows = 0; g_q36_rowwise = 0;
     sp->forwards++; sp->verifies++;
     if (src == SPEC_SRC_MTP) sp->mtp_drafts += (uint64_t)k; else sp->drafts += (uint64_t)k;
     sp->ahead_n = S; sp->ahead_i = 1; sp->ahead_pos = pos; sp->ahead_src = src;
+    if (sp->greedy) {
+        if (logit && !m->greedy_done) {
+            for (int r = 0; r < S; r++) picks[r] = argmax_first(logit + (int64_t)r * V, V);
+            free(logit); logit = NULL;
+        }
+        sp->next_tok = picks[0];
+        for (int r = 1; r < S; r++) sp->ahead_tok[r] = picks[r];
+        sp->ahead_logit = NULL;
+        return NULL;
+    }
     sp->ahead_logit = falloc((int64_t)k * V);
     memcpy(sp->ahead_logit, logit + V, (size_t)k * V * sizeof(float));
     return logit;
@@ -10463,6 +10586,12 @@ static void q36_spec_end(Model *m, Q36Spec *sp) {
 }
 
 static void q36_spec_report(const Q36Spec *sp, const char *scope) {
+    if (sp->mtp_drafts && g_q36_soft.rows)
+        fprintf(stderr, "[qwen36 mtp sampled] %s: expected keep %.1f%% drawn vs %.1f%% argmax over %llu rows | "
+                        "drawn drafts kept %llu/%llu (COLI_SPEC_SOFT=%s)\n", scope,
+                100.0 * g_q36_soft.keep_drawn, 100.0 * g_q36_soft.keep_point, (unsigned long long)g_q36_soft.rows,
+                (unsigned long long)g_q36_soft.drawn_kept, (unsigned long long)g_q36_soft.drawn_drafts,
+                g_q36_soft.mode == 2 ? "auto" : g_q36_soft.mode ? "1" : "0");
     if (sp->mtp_drafts) {
         char g[384]; spec_gate_describe(&sp->gate, SPEC_SRC_MTP, g, sizeof g);
         /* the graph's drafts skip the gate: what it measured follows "off:" */
@@ -10523,10 +10652,14 @@ static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
     int len = np;
     Q36Spec *sp = &g_q36_run_spec;
     q36_spec_begin(m, sp, prompt, np);   /* COLI_LOOKUP=1: drafts, every token still the argmax below */
+    sp->greedy = !getenv("DUMP") && !getenv("COLI_LOGIT_DUMP");
     for (int s = 0; s < n_new; s++) {
-        dump_logits(logit, c->vocab);
-        int best = 0; float bv = logit[0];
-        for (int i = 1; i < c->vocab; i++) if (logit[i] > bv) { bv = logit[i]; best = i; }
+        if (logit) dump_logits(logit, c->vocab);
+        int best;
+        if (logit) {
+            best = 0; float bv = logit[0];
+            for (int i = 1; i < c->vocab; i++) if (logit[i] > bv) { bv = logit[i]; best = i; }
+        } else best = sp->next_tok;
         if (s == 0 && g_ttft < 0) g_ttft = now_s() - g_gen_t0;   /* record TTFT */
         if (g_stream) { stream_token(best); fflush(stdout); }
         if (s == n_new - 1) { free(logit); out[len++] = best; break; }
@@ -10813,6 +10946,31 @@ static void serve_data(const char *id, const char *p, int n){
 }
 
 #include "qwen36_sample.h"
+
+/* The caller's pick when a verify's head draft (MTP or DFlash2) waits for it (spec_exact.h,
+ * as qwen38.c's q38_spec_pick): a draft drawn from the drafter's q is settled by
+ * min(1, p/q), else a residual token (never the draft); an argmax draft keeps the plain
+ * serve_sample, the same rand() draws as without drafts, and only tells the gate. */
+static int q36_spec_pick(Q36Spec *sp, const float *lo, int V, float temp, float top_p) {
+    sp->temp = temp; sp->top_p = top_p;   /* the next verify drafts at the request's sampling */
+    if (temp > 0.f && sp->q_ok && sp->ahead_n && sp->ahead_i < sp->ahead_n && sp->ahead_src == SPEC_SRC_MTP) {
+        int i = sp->ahead_i;
+        float *p = (float *)malloc((size_t)V * sizeof(float));
+        if (p && !spec_exact_target(p, lo, V, temp, top_p)) {
+            spec_soft_gate_observe(&g_q36_soft, p, V, &sp->q[i - 1]);
+            if (sp->drawn) {
+                coli_logit_dump(lo, V);
+                double keep = q36_rand01(), res = q36_rand01();
+                int kept, tok = spec_exact_settle(p, V, &sp->q[i - 1], sp->ids[i], keep, res, &kept);
+                g_q36_soft.drawn_drafts++; if (kept) g_q36_soft.drawn_kept++;
+                free(p);
+                return tok;
+            }
+        }
+        free(p);
+    }
+    return serve_sample(lo, V, temp, top_p);
+}
 
 /* Chat turns end on <|im_end|>, base completions on <|endoftext|>. Resolve
  * both ids from the tokenizer's added_tokens: Qwen3.6's 248320-token vocab
@@ -11385,9 +11543,10 @@ static void serve_one_turn(Model *m, ServeReq *q){
     double t0=clk.t0;
     unsigned char sbuf[16]; int sbn=0;
     Q36Spec spec; q36_spec_begin(m, &spec, ids, np);   /* COLI_LOOKUP=1: drafts, every token still sampled from the exact logits */
+    spec.greedy = q->temp <= 0.f && q->logprobs == 0 && !getenv("COLI_LOGIT_DUMP") && !getenv("DUMP");
     for(int s=0;s<q->max_tok;s++){
-        dump_logits(lo, m->c.vocab);
-        int tk = serve_sample(lo, m->c.vocab, q->temp, q->top_p);
+        if(lo) dump_logits(lo, m->c.vocab);
+        int tk = (!lo && spec.greedy) ? spec.next_tok : q36_spec_pick(&spec, lo, m->c.vocab, q->temp, q->top_p);
         /* La coda si calcola PRIMA della free: dopo, lo non c'e piu. */
         char lptail[1024]; lptail[0]=0;
         if(q->logprobs>0) coli_logprob_tail(lptail,sizeof lptail,lo,m->c.vocab,tk,q->logprobs);
@@ -12251,6 +12410,138 @@ static void tier_warmstart(Model *m, int expert_is_int4) {
     int *wpl = malloc((size_t)cap_total*sizeof(int));
     int *wpe = malloc((size_t)cap_total*sizeof(int));
     int wn = qt_plan_fill(wpl, wpe, cap_total);
+#ifdef COLI_CUDA
+    /* Direct-to-VRAM GGUF exact-arena wave warmstart when ALL active experts fit in VRAM:
+     * skips 20+ GB RAM cache allocation, skips CPU Q36_ILV16 interleaving, reads 64-expert waves
+     * in parallel via OpenMP straight into double-buffered page-locked staging buffers, and DMAs
+     * each wave directly into the contiguous VRAM arena asynchronously (3-4x faster load, ~13x less RAM). */
+    if (g_gguf && wn > 0 && qt_warm_gguf_ready()) {
+        int active_tot = 0;
+        for (int l = 0; l < m->c.n_layers; l++) if (!q36_dense_l(&m->c, l)) active_tot += m->c.n_experts;
+        const char *wd_env = getenv("Q36_WARM_DIRECT");
+        int want_wd = !(wd_env && *wd_env == '0');
+        if (want_wd && wn == active_tot) {
+            enum { Q36_GWAVE = 64 };
+            size_t max_sl = qt_warm_gguf_max_slot();
+            size_t stg_bytes = (size_t)Q36_GWAVE * max_sl;
+            size_t stg_stride = (stg_bytes + 4095u) & ~(size_t)4095u;
+            uint8_t *stg_base = NULL;
+            if (max_sl > 0) {
+#ifdef _WIN32
+                stg_base = (uint8_t *)_aligned_malloc(2 * stg_stride, 4096);
+#else
+                if (posix_memalign((void **)&stg_base, 4096, 2 * stg_stride)) stg_base = NULL;
+#endif
+            }
+            if (stg_base) {
+                memset(stg_base, 0, 2 * stg_stride);
+                uint8_t *stg[2] = { stg_base, stg_base + stg_stride };
+                int pinned = coli_cuda_host_register(stg_base, 2 * stg_stride);
+                int ok_all = 1, done_n = 0, used_async = 0;
+                int cur = 0, prev_valid = 0, prev_dev = 0, prev_l = 0, prev_e0 = 0, prev_cnt = 0;
+                int prev_aslot[Q36_GWAVE];
+                for (int l = 0; l < m->c.n_layers && ok_all; l++) {
+                    if (q36_dense_l(&m->c, l)) continue;
+                    const GqExp *x = &m->gqx[l];
+                    const int E = m->c.n_experts;
+                    for (int e0 = 0; e0 < E && ok_all; e0 += Q36_GWAVE) {
+                        int cnt = E - e0 < Q36_GWAVE ? E - e0 : Q36_GWAVE;
+                        int dev = 0, aslot[Q36_GWAVE];
+                        void *dptr[Q36_GWAVE];
+                        size_t ou = 0, od = 0, sl = 0;
+                        int got = 0;
+                        for (int k = 0; k < cnt; k++) {
+                            if (!qt_warm_gguf_begin(l, e0 + k, &dev, &dptr[k], &ou, &od, &sl, &aslot[k])) break;
+                            got++;
+                        }
+                        if (got != cnt) {
+                            for (int k = 0; k < got; k++) qt_warm_gguf_commit(l, e0 + k, aslot[k], 0);
+                            ok_all = 0;
+                            break;
+                        }
+                        int io_err = 0;
+                        #pragma omp parallel for schedule(static) reduction(|:io_err)
+                        for (int k = 0; k < cnt; k++) {
+                            int e = e0 + k;
+                            uint8_t *dst = stg[cur] + (size_t)k * sl;
+                            if (x->packed) {
+                                int64_t raw = x->eb_g + x->eb_u + x->eb_d;
+                                if (gguf_read(&g_gg, x->packed, dst, (int64_t)e * x->stride, raw)) { io_err = 1; continue; }
+                                if (od != (size_t)(x->eb_g + x->eb_u)) memmove(dst + od, dst + x->eb_g + x->eb_u, (size_t)x->eb_d);
+                                if (ou != (size_t)x->eb_g)             memmove(dst + ou, dst + x->eb_g, (size_t)x->eb_u);
+                            } else {
+                                if (gguf_read(&g_gg, x->g, dst,      (int64_t)e * x->eb_g, x->eb_g) ||
+                                    gguf_read(&g_gg, x->u, dst + ou, (int64_t)e * x->eb_u, x->eb_u) ||
+                                    gguf_read(&g_gg, x->d, dst + od, (int64_t)e * x->eb_d, x->eb_d)) io_err = 1;
+                            }
+                        }
+                        if (prev_valid) {
+                            int sync_ok = coli_cuda_pipe_sync(prev_dev);
+                            for (int k = 0; k < prev_cnt; k++) {
+                                if (!qt_warm_gguf_commit(prev_l, prev_e0 + k, prev_aslot[k], sync_ok)) ok_all = 0;
+                                else if (sync_ok) done_n++;
+                            }
+                            if (!sync_ok) ok_all = 0;
+                            prev_valid = 0;
+                        }
+                        int contig = ok_all && !io_err;
+                        for (int k = 1; k < cnt && contig; k++) {
+                            if ((const char *)dptr[k] != (const char *)dptr[0] + (size_t)k * sl) contig = 0;
+                        }
+                        int up_ok = ok_all && !io_err;
+                        int issued_async = 0;
+                        if (up_ok && pinned && contig && coli_cuda_copy_async(dev, dptr[0], stg[cur], (size_t)cnt * sl)) {
+                            prev_valid = 1;
+                            prev_dev = dev;
+                            prev_l = l;
+                            prev_e0 = e0;
+                            prev_cnt = cnt;
+                            memcpy(prev_aslot, aslot, (size_t)cnt * sizeof(int));
+                            cur ^= 1;
+                            issued_async = 1;
+                            used_async = 1;
+                        }
+                        if (!issued_async) {
+                            if (up_ok) {
+                                if (contig) up_ok = coli_cuda_pipe_upload(dev, dptr[0], stg[cur], (size_t)cnt * sl);
+                                else {
+                                    for (int k = 0; k < cnt && up_ok; k++)
+                                        up_ok = coli_cuda_pipe_upload(dev, dptr[k], stg[cur] + (size_t)k * sl, sl);
+                                }
+                            }
+                            for (int k = 0; k < cnt; k++) {
+                                if (!qt_warm_gguf_commit(l, e0 + k, aslot[k], up_ok)) ok_all = 0;
+                                else if (up_ok) done_n++;
+                            }
+                            if (!up_ok) ok_all = 0;
+                        }
+                    }
+                }
+                if (prev_valid) {
+                    int sync_ok = coli_cuda_pipe_sync(prev_dev);
+                    for (int k = 0; k < prev_cnt; k++) {
+                        if (!qt_warm_gguf_commit(prev_l, prev_e0 + k, prev_aslot[k], sync_ok)) ok_all = 0;
+                        else if (sync_ok) done_n++;
+                    }
+                    if (!sync_ok) ok_all = 0;
+                    prev_valid = 0;
+                }
+                if (pinned) coli_cuda_host_unregister(stg_base);
+#ifdef _WIN32
+                _aligned_free(stg_base);
+#else
+                free(stg_base);
+#endif
+                if (ok_all && done_n == wn) {
+                    free(wpl); free(wpe);
+                    fprintf(stderr, "[qtier] warmstart (direct-to-VRAM GGUF waves of %d, %s%s): %d/%d experts in VRAM, 0 RAM copy -- %.2f s\n",
+                            Q36_GWAVE, pinned ? "pinned" : "pageable", used_async ? ", async double-buffered" : "", done_n, wn, now_s() - t0);
+                    return;
+                }
+            }
+        }
+    }
+#endif
     if (qt_streaming()) {
         /* Copy mode (the RAM holds fewer than every expert of a layer): each
          * planned expert is read into a slot of the thread's own, handed over

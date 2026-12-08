@@ -163,6 +163,8 @@ static void t_host_share(void) {
     fake_chain_table.matmul = t_op_matmul; fake_chain_table.ew = t_op_ew; fake_chain_table.copy = t_op_copy;
     fake_chain_table.route = t_op_route; fake_chain_table.moe = t_op_moe;
     fake_chain_table.signal = t_op_signal; fake_chain_table.wait_host = t_op_wait_host;
+    fake_chain_table.matmul_glu = NULL; fake_chain_table.matmul_swiglu = NULL;
+    fake_chain_table.side_begin = NULL; fake_chain_table.side_switch = NULL; fake_chain_table.side_end = NULL;
     fake_chain_up = 1;
     unsetenv("COLI_CUDA_CHAIN_HOST_THREAD");
     printf(" a decode step's hybrid layers' host shares while the recording thread's launches wait for the stream\n");

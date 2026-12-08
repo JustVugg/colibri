@@ -1129,7 +1129,7 @@ libcoli_xdna.so: backend_xdna_helper.cpp
 # shell that has the MSVC environment set (e.g. after vcvars64.bat, or from a
 # "x64 Native Tools Command Prompt"). COLI_CUDA_BUILDING_DLL enables
 # __declspec(dllexport) so the 15 API symbols are exported.
-cuda-dll: backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda_ink.cu backend_cuda.h cuda_chain.h cu_tier_ops.h fp8_format.h backend_cuda_ink.h ledger_map.h qwen36_cuda_profile.h
+cuda-dll: backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda_ink.cu backend_cuda.h cuda_chain.h cu_tier_ops.h fp8_format.h backend_cuda_ink.h ledger_map.h qwen36_cuda_profile.h cuda_f8_mma.cuh f8_mma.h
 	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
 	@command -v cl >/dev/null 2>&1 || { echo "cl.exe (MSVC) not in PATH — run vcvars64.bat first" >&2; exit 1; }
 	# The banner is localized ("for x64" / "per x64" / "pour x64"): match the arch token only (#1531).
@@ -1178,7 +1178,7 @@ backend_cuda_ink.o: backend_cuda_ink.cu backend_cuda_ink.h .build-config
 	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
 	"$(NVCC)" $(NVCCFLAGS) -c backend_cuda_ink.cu -o $@
 
-backend_cuda.o: backend_cuda.cu backend_cuda.h cuda_bd.cuh cuda_chain.h fp8_format.h backend_gpu_compat.h ledger_map.h .build-config qwen36_cuda_profile.h
+backend_cuda.o: backend_cuda.cu backend_cuda.h cuda_bd.cuh cuda_chain.h fp8_format.h backend_gpu_compat.h ledger_map.h .build-config qwen36_cuda_profile.h cuda_f8_mma.cuh f8_mma.h
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) -c backend_cuda.cu -o $@
 
@@ -1380,6 +1380,16 @@ expert-group-rows-test: tests/test_expert_group_rows_cuda.cu backend_cuda.cu bac
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_expert_group_rows_cuda.cu -o expert_group_rows_test$(EXE) $(GPU_TEST_LIBS)
 	./expert_group_rows_test$(EXE)
+
+# COLI_CUDA_F8_MMA (cuda_f8_mma.cuh): the tensor-core fmt=8 expert group against the
+# warp kernels and a CPU double reference within a derived per-output bound, its
+# invariances, and kernel times at 1..256 rows per expert. Needs an sm_80+ GPU; on
+# demand (args: make f8-mma-test F8_MMA_ARGS="D I count", default 2048 512 10).
+.PHONY: f8-mma-test
+f8-mma-test: tests/test_f8_mma_cuda.cu backend_cuda.cu backend_cuda.h fp8_format.h backend_gpu_compat.h cuda_f8_mma.cuh f8_mma.h
+	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
+	"$(GPUCC)" $(GPUFLAGS) tests/test_f8_mma_cuda.cu -o f8_mma_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./f8_mma_test$(EXE) $(F8_MMA_ARGS)
 
 cuda-test: tests/test_mxfp4_expert_cuda.cu tests/test_mxfp4_group_cuda.cu backend_cuda.cu backend_cuda.h fp8_format.h backend_gpu_compat.h tests/test_backend_cuda.cu tests/test_ragged_attention.cu tests/test_absorb_determinism.cu tests/test_mxfp4_cuda.cu tests/mxfp4_ref.c tests/test_fp8_warp_cuda.cu tests/test_fp8_tc_cuda.cu tests/test_fp8_cuda.cu tests/test_weights_owned_cuda.cu tests/test_cuda_fmt_trap_cuda.cu tests/test_alloc_footprint_cuda.cu tests/test_cuda_init_failure.cu tests/test_expert_group_rows_cuda.cu tests/test_vision_attention_cuda.cu tests/test_vision_blocks_cuda.cu tests/test_gemv_sk_part_cuda.cu tests/test_bf16_cuda.cu
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
@@ -1607,6 +1617,19 @@ cuda-dflash-check: backend_cuda.o cuda_chain.o
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_dflash.cu -o cuda_dflash_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	./cuda_dflash_test$(EXE)
 
+# A GGUF's block formats on the device (cuda_bd.cuh): every type's GEMV against the CPU's decoders
+# (tests/cuda_bd_ref.c), a verify's rows, the SwiGLU pass, the tensor cores' rows, and the GEMVs' grid
+# (COLI_CUDA_BD_BLOCKS) to the bit under caps from 1 block to past every row. Needs a GPU; BENCH=1 and
+# BENCH_GRID=1 add timings. The test includes backend_cuda.cu itself.
+.PHONY: cuda-bd-check
+cuda-bd-check: tests/test_cuda_bd.cu tests/cuda_bd_ref.c ggml_quants.h backend_cuda.cu backend_cuda.h cuda_bd.cuh blockdec_host.h fp8_format.h backend_gpu_compat.h
+	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
+	$(CC) $(filter-out -Xclang -fopenmp,$(CFLAGS)) -fno-openmp -fPIC -c tests/cuda_bd_ref.c -o tests/cuda_bd_ref.o
+	# On Windows the link is MSVC's, but gq_matmul_f32's 32 KB stack row makes MinGW gcc emit a stack
+	# probe (___chkstk_ms) that only libgcc defines: link the libgcc the object was compiled against.
+	"$(GPUCC)" $(GPUFLAGS) tests/test_cuda_bd.cu $(if $(filter 1,$(HIP)),-x none) tests/cuda_bd_ref.o $(if $(IS_WIN),"$(shell $(CC) -print-libgcc-file-name)") -o cuda_bd_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./cuda_bd_test$(EXE)
+
 hip-test:
 	$(MAKE) cuda-test HIP=1
 
@@ -1637,6 +1660,7 @@ gpu-compile: backend_cuda.o cuda_chain.o
 	"$(GPUCC)" $(GPUFLAGS) tests/test_weights_owned_cuda.cu -o weights_owned_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	"$(GPUCC)" $(GPUFLAGS) tests/test_cuda_fmt_trap_cuda.cu -o cuda_fmt_trap_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	"$(GPUCC)" $(GPUFLAGS) tests/test_gemv_sk_part_cuda.cu -o gemv_sk_part_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	"$(GPUCC)" $(GPUFLAGS) tests/test_f8_mma_cuda.cu -o f8_mma_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 
 # fmt=8 groups on the tensor cores alone; BENCH=1 adds the kernels' time against the warp kernels
 fp8-tc-test: backend_cuda.cu backend_cuda.h fp8_format.h backend_gpu_compat.h tests/test_fp8_tc_cuda.cu
@@ -2185,6 +2209,23 @@ qwen38-tiny-mtp-generate:
 	$(PYTHON) tools/make_qwen38_tiny.py --out ./qwen38_tiny_int4_mtp --fp8-experts --int4-experts --expert-gain 3 --mtp
 	@for d in qwen38_tiny_mtp qwen38_tiny_fp8_mtp qwen38_tiny_int4_mtp; do \
 		$(PYTHON) tools/make_edge_tiny_tokenizer.py --vocab-size 64 ./$$d || exit $$?; done
+
+# Drawn MTP drafts (spec_exact.h, COLI_SPEC_SOFT=1): sampled turns follow plain decoding's
+# distribution (per-position two-sample chi-square; position 0, never drafted, is the control).
+.PHONY: qwen38-spec-soft-check
+qwen38-spec-soft-check: qwen38-tiny-mtp-generate qwen38$(EXE)
+	$(PYTHON) tests/qwen38_spec_soft_harness.py --engine ./qwen38$(EXE) --model ./qwen38_tiny_mtp
+
+# The same on qwen36, over tests/basalt_fixture.py's pack converted by tools/convert_basalt_to_gguf.py:
+# its nextn MTP head on the CPU. DFlash2 drafts take the same pick (q36_spec_pick); their selector's
+# drawn path is gated by tests/test_dflash_select.c.
+.PHONY: qwen36-spec-soft-check
+qwen36-spec-soft-check: qwen36$(EXE)
+	@rm -rf build/q36soft && mkdir -p build/q36soft
+	$(PYTHON) -c "import sys; sys.path[:0] = ['tests', 'tools']; import basalt_fixture as B; from pathlib import Path; B.write_pack(Path('build/q36soft/pack.basalt'), ref=False)"
+	$(PYTHON) tools/convert_basalt_to_gguf.py build/q36soft/pack.basalt build/q36soft/pack.gguf
+	$(PYTHON) tools/gguf_import.py build/q36soft/pack.gguf build/q36soft/m
+	$(PYTHON) tests/qwen38_spec_soft_harness.py --family qwen36 --engine ./qwen36$(EXE) --model build/q36soft/m --turns 20000
 
 qwen38-tiny-mtp-check: qwen38-tiny-mtp-generate qwen38$(EXE)
 	$(PYTHON) tests/qwen38_mtp_harness.py --engine ./qwen38$(EXE) --bf16 ./qwen38_tiny_mtp \
@@ -3065,6 +3106,15 @@ tests/test_cfg_topk$(EXE): tests/test_cfg_topk.c colibri.c $(VK_OBJ)
 tests/test_topp$(EXE): tests/test_topp.c colibri.c $(VK_OBJ)
 	$(CC) $(CFLAGS) $< $(VK_OBJ) -o $@ $(LDFLAGS)
 
+# spec_exact.h: drawn drafts kept by min(1, p/q) follow the target exactly (Monte Carlo),
+# top-p ban-in-logits leak vs probability-space settle, nucleus vs full sort, rule gate.
+tests/test_spec_exact$(EXE): tests/test_spec_exact.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+# DFlash2's host path selector: greedy bit-identical to the old one, drawn paths follow q.
+tests/test_dflash_select$(EXE): tests/test_dflash_select.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
 # bench_topp is a microbenchmark (old qsort vs new heap partial-select, #335), NOT a test
 # gate -- intentionally absent from TEST_BINS. Build on demand: make tests/bench_topp
 tests/bench_topp$(EXE): tests/bench_topp.c colibri.c $(VK_OBJ)
@@ -3251,6 +3301,11 @@ tests/test_int3_load$(EXE): tests/test_int3_load.c colibri.c $(VK_OBJ)
 	$(CC) $(CFLAGS) $< $(VK_OBJ) -o $@ $(LDFLAGS)
 
 tests/test_fp8_passthrough$(EXE): tests/test_fp8_passthrough.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+# COLI_CUDA_F8_MMA's index maps, e4m3 pair widening and dispatch gate on the CPU
+# (f8_mma.h): a model of one f8m_group block against the direct dot, bit for bit.
+tests/test_f8_mma_idx$(EXE): tests/test_f8_mma_idx.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 # Host-only: backend_cuda.h's format predicate is plain C, so its truth table is
