@@ -8800,6 +8800,10 @@ class Engine:
                                                      "recent": collections.deque(maxlen=32),
                                                      "forwards0": self.hits_live_seq}
                         entry.events.put(("accept", {"prompt_tokens": int(fields[2])}))
+                elif kind == "PREFILL" and len(fields) >= 5:
+                    # Engines (e.g. inkling with KV_SLOTS mux) report prefill completion
+                    # (PREFILL <req_id> <new_tokens> <reused_tokens> <ms>) before DATA/DONE.
+                    pass
                 elif kind == "DONE" and len(fields) >= 7:
                     request_id = fields[1]
                     stats = self._stats(fields[2:])

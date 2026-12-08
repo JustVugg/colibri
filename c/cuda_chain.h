@@ -314,14 +314,16 @@ typedef struct { int S, pos_base, IH, ID, topk, force, q_off, q_row, w_off, w_ro
 typedef struct { int S, D, nb, x_off, x_row, b_off, b_row, w_off, y_off, y_row; float eps; } CcAres;
 /* Inkling's and Inkling-2's ops (cuda_inkc.cuh), the Vulkan chain's vkc_sconv, vkc_relattn and
  * vkc_ink2_* with the same fields in the same order (vk_chain.h has their contracts) */
-typedef struct { int mode, S, C, CK, x_off, x_row, w_off, ring_off, n; float fc; } CcSconv;
+/* snap_row > 0 (CC_INK2_SNAP, the sequential kernels of S < 16 rows): the state after each row s also at
+ * ring[snap_off + s * snap_row + ring_off ...], so a verify's rejected rows roll back with one copy */
+typedef struct { int mode, S, C, CK, x_off, x_row, w_off, ring_off, n; float fc; int snap_off, snap_row; } CcSconv;
 typedef struct { int S, H, KVH, hd, pos_base, cap, window, ext, d_rel;
                  int q_off, q_row, o_off, o_row, k_off, v_off, ks_off, vs_off, kv_row;
                  int r_off, r_row, relp_off, tau_off; float scale;
                  int has_sink, sink_off; } CcRelAttn;
 typedef struct { int S, D, nb, x_off, x_row, b_off, b_row, w_off, y_off, y_row; float eps, scale; } CcInk2Mix;
 typedef struct { int nseg, n, per_row, x_off, x_row, has_w, w_off; float thr; } CcInk2Clip;
-typedef struct { int S, C, K, hd, x_off, x_row, d_off, d_row, st_off, ring_off; float fc; } CcInk2Dconv;
+typedef struct { int S, C, K, hd, x_off, x_row, d_off, d_row, st_off, ring_off; float fc; int snap_off, snap_row; } CcInk2Dconv;
 /* Per-slot Q8 KV descriptor for Inkling-2 multi-slot batched CUDA chain (cuda_inkc.cuh):
  * k_q/v_q hold int8_t[KV][cap][hd], k_sc/v_sc hold float[KV][cap] per-head-row scales. */
 typedef struct { void *k_q; float *k_sc; void *v_q; float *v_sc; int cap; int pos; } CcInk2KvRow;
@@ -645,10 +647,16 @@ typedef struct ColiCudaChainOps {
     int  (*relattn_q8_packed)(CcBuf *q, CcBuf *kv_tab, size_t tab_off, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau,
                               CcBuf *segs, CcBuf *tile_map, int ntiles, const CcRelAttn *p);
     int  (*ink2_kv_put_q8_packed)(CcBuf *kv_tab, size_t tab_off, CcBuf *kvs, CcBuf *segs, CcBuf *row_seg, int N, int KV, int hd, int vs_off);
+    /* INK2_MTP's rnn head on the device (inkling2_mtp.h): a draft step's gates and its output row */
+    int  (*ink2_rnn_gate)(CcBuf *ws, CcBuf *pre, size_t pre_off, CcBuf *tab, CcBuf *prev, int V, CcBuf *bias,
+                          CcBuf *s_in, CcBuf *s_out, CcBuf *ov, int R);
+    int  (*ink2_rnn_out)(CcBuf *hout, CcBuf *ov, CcBuf *hk, size_t hk_off, CcBuf *hb, CcBuf *y, int D, int R);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
 #define CC_INK2_MOE_ROWS 4   /* CC_INK2_MOE's in a prompt chunk's rows too, a GGUF's experts (the f16 tiles' SiTU-GLU and scales) */
+#define CC_INK2_SNAP     8   /* CcSconv's and CcInk2Dconv's snap_off/snap_row in the sequential conv kernels */
+#define CC_INK2_NO_Q8_PF 16  /* set after cc_init on a pre-Ampere card: relattn_q8_packed (KV_SLOTS prompts) declines there */
 /* the table's size without the optional ops: a backend at least this big has the chain */
 #define CC_OPS_BASE_SIZE (offsetof(ColiCudaChainOps, route))
 
@@ -1152,6 +1160,17 @@ static inline int cc_relattn_q8_packed(CcBuf *q, CcBuf *kv_tab, size_t tab_off, 
 }
 static inline int cc_ink2_kv_put_q8_packed(CcBuf *kv_tab, size_t tab_off, CcBuf *kvs, CcBuf *segs, CcBuf *row_seg, int N, int KV, int hd, int vs_off) {
     return cc_ink2_pack_ready() ? cc_ops()->ink2_kv_put_q8_packed(kv_tab, tab_off, kvs, segs, row_seg, N, KV, hd, vs_off) : 0;
+}
+static inline int cc_ink2_rnn_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, ink2_rnn_out) + sizeof t->ink2_rnn_out && t->ink2_rnn_gate && t->ink2_rnn_out;
+}
+static inline int cc_ink2_rnn_gate(CcBuf *ws, CcBuf *pre, size_t pre_off, CcBuf *tab, CcBuf *prev, int V, CcBuf *bias,
+                                   CcBuf *s_in, CcBuf *s_out, CcBuf *ov, int R) {
+    return cc_ink2_rnn_ready() ? cc_ops()->ink2_rnn_gate(ws, pre, pre_off, tab, prev, V, bias, s_in, s_out, ov, R) : 0;
+}
+static inline int cc_ink2_rnn_out(CcBuf *hout, CcBuf *ov, CcBuf *hk, size_t hk_off, CcBuf *hb, CcBuf *y, int D, int R) {
+    return cc_ink2_rnn_ready() ? cc_ops()->ink2_rnn_out(hout, ov, hk, hk_off, hb, y, D, R) : 0;
 }
 #endif
 

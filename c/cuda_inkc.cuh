@@ -41,6 +41,11 @@ __global__ static void ccg_sconv_k(float *x, const float *w, float *ring, CcScon
         for (int k = 0; k < 7; k++) if (k + 1 < nh) hist[k] = hist[k + 1];
 #pragma unroll
         for (int k = 0; k < 8; k++) if (k == nh - 1) hist[k] = cur;
+        if (p.snap_row > 0) {   /* CC_INK2_SNAP: the state after row s */
+            float *sn = ring + p.snap_off + (long)s * p.snap_row + p.ring_off + c * nh;
+#pragma unroll
+            for (int k = 0; k < 8; k++) if (k < nh) sn[k] = hist[k];
+        }
     }
 #pragma unroll
     for (int k = 0; k < 8; k++) if (k < nh) ring[p.ring_off + c * nh + k] = hist[k];
@@ -740,6 +745,11 @@ __global__ static void ccg_ink2_dconv_k(float *x, const float *dyn, const float 
         for (int k = 0; k < 7; k++) if (k + 1 < nh) hist[k] = hist[k + 1];
 #pragma unroll
         for (int k = 0; k < 8; k++) if (k == nh - 1) hist[k] = cur;
+        if (p.snap_row > 0) {   /* CC_INK2_SNAP: the state after row s */
+            float *sn = ring + p.snap_off + (long)s * p.snap_row + p.ring_off + c * nh;
+#pragma unroll
+            for (int k = 0; k < 8; k++) if (k < nh) sn[k] = hist[k];
+        }
     }
 #pragma unroll
     for (int k = 0; k < 8; k++) if (k < nh) ring[p.ring_off + c * nh + k] = hist[k];
@@ -2675,4 +2685,64 @@ static int cc_ink2_kv_put_q8_packed(CcBuf *kv_tab, size_t tab_off, CcBuf *kvs, C
                 reinterpret_cast<const CcInk2Seg *>(segs->d), reinterpret_cast<const int2 *>(row_seg->d),
                 N, KV, hd, vs_off);
     return launched(c, "ink2 kv put q8 packed");
+}
+
+/* ==== INK2_MTP's rnn head on the device (inkling2_mtp.h, ink2mcc_draft): a draft's step without the host ====
+ * gate: z's products as gco = Ws s + pre (Wh h_k) + tab[prev] (the w1 and embedding parts of every token, made
+ * once) + bias; s' = sigmoid(g) s + (1 - sigmoid(g)) tanh(c), ov = tanh(o); prev the token the last step
+ * picked (an int on the device). One block of three warps a channel. */
+__global__ static void ccg_ink2_rnn_gate_k(const float *__restrict__ ws, const float *__restrict__ pre,
+                                           const float *__restrict__ tab, const int *__restrict__ prevp, int V,
+                                           const float *__restrict__ bias, const float *__restrict__ s_in,
+                                           float *__restrict__ s_out, float *__restrict__ ov, int R) {
+    COLI_PDL_WAIT();
+    const int e = (int)blockIdx.x, warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
+    if (e >= R) return;
+    int prev = prevp[0];
+    if (prev < 0 || prev >= V) prev = 0;
+    const long r = (long)warp * R + e;
+    float a = 0.f;
+    for (int j = lane; j < R; j += 32) a += ws[r * R + j] * s_in[j];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+    __shared__ float g[3];
+    if (lane == 0) g[warp] = a + pre[r] + tab[(long)prev * 3 * R + r] + bias[r];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const float gt = 1.f / (1.f + expf(-g[0]));
+        s_out[e] = gt * s_in[e] + (1.f - gt) * tanhf(g[1]);
+        ov[e] = tanhf(g[2]);
+    }
+}
+/* out: y = h_k + hidden_out(ov) + its bias, a warp a row */
+__global__ static void ccg_ink2_rnn_out_k(const float *__restrict__ hout, const float *__restrict__ ov,
+                                          const float *__restrict__ hk, const float *__restrict__ hb,
+                                          float *__restrict__ y, int D, int R) {
+    COLI_PDL_WAIT();
+    const int o = (int)blockIdx.x * 8 + ((int)threadIdx.x >> 5), lane = (int)threadIdx.x & 31;
+    if (o >= D) return;
+    float a = 0.f;
+    for (int j = lane; j < R; j += 32) a += hout[(long)o * R + j] * ov[j];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) a += __shfl_xor_sync(0xffffffffu, a, off);
+    if (lane == 0) y[o] = hk[o] + a + hb[o];
+}
+static int cc_ink2_rnn_gate(CcBuf *ws, CcBuf *pre, size_t pre_off, CcBuf *tab, CcBuf *prev, int V, CcBuf *bias,
+                            CcBuf *s_in, CcBuf *s_out, CcBuf *ov, int R) {
+    CcCtx *c = live();
+    if (!c || !ws || !pre || !tab || !prev || !bias || !s_in || !s_out || !ov || R < 1 || V < 1) return 0;
+    if ((size_t)3 * R * R * 4 > ws->bytes || (pre_off + (size_t)3 * R) * 4 > pre->bytes || (size_t)V * 3 * R * 4 > tab->bytes ||
+        prev->bytes < 4 || (size_t)3 * R * 4 > bias->bytes || (size_t)R * 4 > s_in->bytes || (size_t)R * 4 > s_out->bytes ||
+        (size_t)R * 4 > ov->bytes || s_in == s_out) return 0;
+    coli_launch(ccg_ink2_rnn_gate_k, (unsigned)R, 96, 0, c->stream, fp(ws), fp(pre) + pre_off, fp(tab),
+                reinterpret_cast<const int *>(prev->d), V, fp(bias), fp(s_in), fpw(s_out), fpw(ov), R);
+    return launched(c, "ink2 rnn gate");
+}
+static int cc_ink2_rnn_out(CcBuf *hout, CcBuf *ov, CcBuf *hk, size_t hk_off, CcBuf *hb, CcBuf *y, int D, int R) {
+    CcCtx *c = live();
+    if (!c || !hout || !ov || !hk || !hb || !y || D < 1 || R < 1) return 0;
+    if ((size_t)D * R * 4 > hout->bytes || (size_t)R * 4 > ov->bytes || (hk_off + (size_t)D) * 4 > hk->bytes ||
+        (size_t)D * 4 > hb->bytes || (size_t)D * 4 > y->bytes) return 0;
+    coli_launch(ccg_ink2_rnn_out_k, (unsigned)((D + 7) / 8), 256, 0, c->stream, fp(hout), fp(ov), fp(hk) + hk_off, fp(hb), fpw(y), D, R);
+    return launched(c, "ink2 rnn out");
 }
