@@ -10,7 +10,8 @@ static int cc_ink2_prewarm(int warm_rows, int K, int D, int I, int E, int H, int
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
     cudaFuncAttributes fa;
     const void *fns[] = {
-        (const void *)cc_norm_k, (const void *)cc_ew_k, (const void *)cc_route_k,
+        (const void *)cc_norm_k<8>, (const void *)cc_norm_k<12>, (const void *)cc_norm_k<16>, (const void *)cc_norm_k<0>,
+        (const void *)cc_ew_k, (const void *)cc_route_k,
         (const void *)cc_copy_k, (const void *)cc_regions_k, (const void *)cc_copy_grid_k,
         (const void *)ccg_sconv_k, (const void *)ccg_relattn_k<float>, (const void *)ccg_relattn_k<__half>, (const void *)ccg_relattn_join_k,
         (const void *)ccg_relattn_pf_k<4, float>,  (const void *)ccg_relattn_pf_k<8, float>,  (const void *)ccg_relattn_pf_k<16, float>,
