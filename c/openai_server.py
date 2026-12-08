@@ -6492,11 +6492,11 @@ def lift_chat_template_kwargs(body):
 def default_reasoning_effort():
     """The reasoning_effort of a chat request that names neither reasoning_effort nor
     enable_thinking: Qwen3.8's, Muse Spark's and the full GLM-5.3's templates think at their
-    maximum unless told, MiMo-V2.6's and LFM3's think too; the other families keep the older
-    opt-in default (none), which COLI_THINK=1 turns on for all of them."""
+    maximum unless told, MiMo-V2.6's, Ergo's and LFM3's think too; the other families keep the
+    older opt-in default (none), which COLI_THINK=1 turns on for all of them."""
     if chat_flavor() in ("qwen38", "muse", "glm53_full"):
         return "xhigh"
-    if ARCH == "mimo" or chat_flavor() in ("lfm3", "qwen4") or os.environ.get("COLI_THINK", "0") == "1":
+    if ARCH in ("mimo", "ergo") or chat_flavor() in ("lfm3", "qwen4") or os.environ.get("COLI_THINK", "0") == "1":
         return "high"
     return None
 
@@ -11917,7 +11917,7 @@ class APIHandler(BaseHTTPRequestHandler):
         model_decides = kind in (None, "adaptive")
         enable_thinking = kind == "enabled"
         if not enable_thinking and model_decides:
-            if chat_flavor() in ("qwen38", "qwen4", "lfm3") or ARCH == "mimo":
+            if chat_flavor() in ("qwen38", "qwen4", "lfm3") or ARCH in ("mimo", "ergo"):
                 enable_thinking = True
             elif os.environ.get("COLI_THINK", "0") == "1":
                 enable_thinking = True

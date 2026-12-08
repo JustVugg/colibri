@@ -31,7 +31,7 @@ from openai_server import (APIError, engine_exit_status, APIHandler, APIServer, 
                            read_engine_turn, render_chat, render_chat_qwen, render_chat_for_arch,
                            render_chat_glm53, render_chat_inkling, render_chat_kimi,
                             render_chat_olmoe, render_chat_qwen,
-                            render_chat_qwen38, render_chat_v4, render_chat_dsv41,
+                            render_chat_qwen38, render_chat_v4, render_chat_dsv41, render_chat_ergo,
                             render_chat_mimo,
                            _dsv4_tool_calls, serve,
                            resolve_generation_prompt, split_thinking_reply,
@@ -4374,6 +4374,25 @@ class HTTPTest(unittest.TestCase):
                     "model": "test-model", "messages": history}) as response:
                 self.assertEqual(response.status, 200)
         self.assertEqual(self.engine.calls[-1][0], render_chat_qwen38(history, True, "xhigh"))
+
+    def test_ergo_thinks_unless_told(self):
+        """Ergo's template leaves the reasoning block open unless enable_thinking is false. A
+        request with no thinking field got the closed block, and the model answered "Is 397 a
+        prime number?" with no reasoning ("No, 397 is not prime"); the same prompt with the
+        block open reasons its way to "prime"."""
+        history = [{"role": "user", "content": "Is 397 a prime number?"}]
+        cases = (({}, render_chat_ergo(history, True)),
+                 ({"reasoning_effort": "off"}, render_chat_ergo(history, False)),
+                 ({"enable_thinking": False}, render_chat_ergo(history, False)))
+        self.assertTrue(cases[0][1].endswith("Assistant<ctrl0><ctrl1>"))
+        with patch("openai_server.ARCH", "ergo"), patch("openai_server.CHAT_FLAVOR", None), \
+                patch.dict(os.environ, {"COLI_THINK": "0"}):
+            for extra, expected in cases:
+                with self.subTest(extra=extra):
+                    with self.request("/v1/chat/completions", {
+                            "model": "test-model", "messages": history, **extra}) as response:
+                        self.assertEqual(response.status, 200)
+                    self.assertEqual(self.engine.calls[-1][0], expected)
 
     def test_chat_template_kwargs_reach_the_template(self):
         """Many OpenAI-compatible clients turn a Qwen model's thinking off with
