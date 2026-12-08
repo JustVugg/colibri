@@ -1204,7 +1204,7 @@ popToggle($('#exportBtn'),$('#exportPop'));popToggle($('#plusBtn'),$('#plusPop')
 /* ================================================= conversations (kept in this browser) */
 let CONVS=load('colibri.local.convs')||[],cur=null,busy=false,stopFlag=false,abortCtl=null,phase='idle';
 const ta=$('#prompt'),send=$('#send'),thread=$('#thread'),stage=$('#stage'),chips=$('#cchips');
-function saveConvs(){let list=CONVS.slice(0,100);while(list.length&&!save('colibri.local.convs',list))list=list.slice(0,Math.floor(list.length*.7))}
+function saveConvs(){let list=CONVS.slice(0,100);if(!list.length){try{localStorage.removeItem('colibri.local.convs')}catch(e){}return}while(list.length&&!save('colibri.local.convs',list))list=list.slice(0,Math.floor(list.length*.7))}
 function newConv(){cur={id:Date.now().toString(36)+Math.random().toString(36).slice(2,6),title:'Nuova chat',t:Date.now(),messages:[]};renderThread();renderConvList();$('#topTitle').textContent='Nuova chat';app.dataset.preview='closed'}
 function dayLabel(t){const d=new Date(t),n=new Date();const a=new Date(n.getFullYear(),n.getMonth(),n.getDate()).getTime();if(t>=a)return 'Oggi';if(t>=a-864e5)return 'Ieri';return 'Prima'}
 function renderConvList(){const q=($('#navSearch').value||'').toLowerCase();let html='',last='';
