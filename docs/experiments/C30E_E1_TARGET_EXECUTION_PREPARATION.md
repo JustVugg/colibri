@@ -181,14 +181,14 @@ readings, device/queue error, coverage/correctness mismatch or uncertain
 restoration. Any failed arm or device error aborts the shared campaign. The
 first CPU prefill attempt failed the monitor before a verdict (§7).
 
-## 5. Coverage gaps — the 12 launches are not complete E1 coverage
+## 5. Coverage gaps — the 8 cold target launches and reuse procedure are not complete E1 coverage
 
 | Gap | Required before an E1 coverage claim |
 |---|---|
-| Parallel prefill (`S>=64`) | Separate reviewed prefix/cell and capture shape; the initial matrix only has `S=8` prefill and `S=1` decode. Gathered D3 positive evidence must be bound there |
-| Second independently selected prefix | Clear/near-margin prefix frozen by the verifier, not inferred from a trial Metal run |
-| Matched logical reuse | `COLI_PROMPT_CACHE=0`/`PPL=1` reset state each process; a separately approved reuse procedure and cold/reuse pair is required |
-| Upper-context checkpoint | Pre-declared context/prefix; current validator shape for `end=192`, `rows=1`, `logit_rows=1` is 7,824 records / 70,979,492 bytes. A 192-row shape with one logit row is 23,104 / 71,835,936 bytes; it is not proposed given the observed 23% minimum-free result. No second prefix supplies the cell yet |
+| Parallel prefill (`S>=64`) | Separate P2/cell/capture; 4 bounded arms (CPU/Metal ×2). Gathered D3 positive evidence must be bound there |
+| Second independently selected prefix | One deterministic P2 of 193 IDs frozen by an independent verifier, with exact digest and no model-output selection. No clear/near-margin label is asserted |
+| Matched logical reuse | Separate cold/warm supervisor/profile adaptation, 64/64 restore accounting and ownership evidence; not part of the cold end-192 cell |
+| Upper-context checkpoint | Pre-declared P2/context; current validator shape for `end=192`, `rows=1`, `logit_rows=1` is 7,824 records / 70,979,492 bytes. It is bounded end-192 coverage, not maximum context. The proposed cold 4-arm cell uses no cache. |
 | C30d obligations | The r2 gate comprises 42 offline plus 15 runtime assertions (57 total), with a retained 19-region phase/envelope/no-double-count ledger. Those results are bound to the historical source/side-engine, not the v5 candidate; production privacy remains unqualified. See the candidate applicability review in the final acceptance proposal |
 | Controlled Metal verify | Already deferred; do not reopen here. Normal speculation refusal remains in force |
 
@@ -202,8 +202,9 @@ under separate authorization or explicitly dispositioned by independent review.
    qpack linkage.
 2. Approve the two pinned effective profiles and each proposed exclusion without
    waiving reachable shared safety.
-3. Freeze or explicitly mark uncovered: parallel prefill `S>=64`, second prefix,
-   reuse procedure, upper-context cell and the C30d evidence obligations.
+3. Freeze P2 and independently authorize, if approved, four S=64 prefill arms
+   and four cache-disabled cold end-192 arms. Keep cache reuse separate.
+   Freeze or mark uncovered the C30d and privacy evidence obligations.
 4. Review the [completed upstream CPU reference collection](C30E_E1_MODEL_REFERENCE_POLICY.md#8-completed-llamacpp-reference-collection)
     and its [end-8 investigation](C30E_E1_MODEL_REFERENCE_POLICY.md#9-offline-investigation-of-the-end-8-disagreement).
     Reference repeatability is exact (`D_ref = 0`); no full-graph bound or
@@ -408,6 +409,7 @@ candidate source is
 offline review identified no new target failure, but C30d applicability,
 production privacy and the independent prefix remain open. See §6 of the
 [final acceptance proposal](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md#6-offline-native-review-and-conditional-e1-closure-matrix)
-for the complete obligation matrix, the proposed 12-launch count and its
-supervisor/prefix blockers. No model launch, reference replay, service start,
+for the complete obligation matrix, the proposed 8 cold target launches and
+separate cache-reuse procedure. P2 remains unfrozen and no launch is
+authorized. No model launch, reference replay, service start,
 rebuild, or tooling change was made; v4 evidence remains untouched.

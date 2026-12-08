@@ -39,11 +39,11 @@ the first eight logical K/V positions are also byte-identical across ends 8,
 mathematical proof of the captured states. The older selected-operation oracle
 remains scoped to its recorded layer-0 IQ2 inputs. C30d r2 remains valid for
 its historical side-engine scope, but its source identity does not match the
-v5 candidate; production evidence privacy is unqualified. The conditional
-remaining matrix is not launch-ready: its second prefix is not independently
-frozen, and the current exact-profile supervisor prohibits the prompt-cache
-configuration needed for the proposed reuse pair. No tooling or evidence
-artifacts were changed, and no new launch is authorized.
+v5 candidate; production evidence privacy is unqualified. The remaining matrix is separated: P2 is not independently frozen; four
+S=64 parallel-prefill arms and four cache-disabled end-192 cold arms remain
+preparatory only. Cache reuse requires a separate supervisor/profile adaptation
+and is not launch-authorized. No tooling or evidence artifacts were changed,
+and no new launch is authorized.
 
 **Final E1 qualification preparation at `88a77b45`:**
 [bounded evidence reconciliation, proposed pinned capability scope and finite

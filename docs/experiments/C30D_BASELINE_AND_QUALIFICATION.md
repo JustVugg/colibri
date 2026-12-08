@@ -296,3 +296,26 @@ unchanged, do not reproduce the credential or request content, and rotate the
 credential if it is still valid. No production emitted-value filter or
 sanitized process-evidence path is established. No C30d rerun, rebuild, or
 service start is authorized by this applicability review.
+
+**Function/accounting applicability to the actual candidate.** Candidate
+binding is function-level, not inferred solely from whole-source hash:
+
+- the candidate source/build must contain the 19-region enum/name table,
+  distinct prefill/decode/verify owners and no-double-count envelopes;
+- the 42 offline checks may be rerun offline against candidate source and a
+  scratch build, but source/build PASS alone is not runtime evidence;
+- candidate-specific runtime requires positive prefill/decode/verify coverage,
+  complete 19-region telemetry, worker accounting, 4x MoE/attention relations,
+  30-layer DeltaNet relations and target stop/restore evidence;
+- r2 output identity and overhead remain historical observations, not
+  candidate qualification.
+
+**Narrow privacy remedy for independent review.** Preserve every historical
+private original unchanged. Future process evidence shall record canonical
+argv fields and binary hashes without credential values or raw command strings.
+Future request/completion evidence shall omit or irreversibly redact content;
+synthetic credentials and synthetic prompt/completion text shall be used for
+privacy controls. Acceptance requires proof that evidence contains no raw
+secrets or request/completion content, private directories are owner-only,
+and cleanup is verified. This is proposed only; no tooling or service startup
+is authorized.

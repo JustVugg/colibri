@@ -82,8 +82,8 @@ diagnostic or different-context result.
 |---|---|---|---|---|---|
 | 12 v4 target launches | Ends 8/9/37 × CPU/Metal × two repeats under shared ledger | Specs and non-launching validation pass | Incident review and separately authorized fresh procedure; original lock/ledger cannot advance | **1 attempted, 0 valid, 11 not launched** | none |
 | Parallel prefill `S ≥ 64` | Reviewed prefix and capture shape; gathered D3 positive evidence bound | none in the v4 matrix | Separate prefix/cell/capture | uncovered | none |
-| Second independently selected prefix | Clear/near-margin prefix frozen by verifier, not chosen from a trial Metal run | none | Freeze and review | uncovered | none |
-| Matched logical reuse | Cold/reuse pair under approved procedure | none (`COLI_PROMPT_CACHE=0`, `PPL=1` reset state) | Approve procedure and run pair | uncovered | none |
+| Second independently selected prefix | One deterministic P2 of 193 IDs; exact array/digest frozen by independent verifier, with no model-output selection | none | Freeze and review | uncovered | No clear-margin or near-margin claim is made without supporting evidence |
+| Matched logical reuse | Cold/reuse pair under approved procedure | none (`COLI_PROMPT_CACHE=0`, `PPL=1` reset state) | Approve separate supervisor/profile adaptation and run pair | uncovered | Cache reuse is intentionally decoupled from end-192 cold continuation |
 | Upper-context checkpoint | Pre-declared prefix/context and capture shape | none | Freeze cell or mark uncovered | uncovered | none |
 | Controlled Metal verify / speculation | Separate non-bypassing safety-reviewed procedure; normal refusal intact | Normal lookup/MTP refusal; within-backend position-34 settlement | Separate authorization or explicit scope disposition | deferred | none; normal refusal is not verification |
 | Dynamic backend alternation | Not required for CCTV placement | none | Explicit deferral record | not applicable (deferred) | none; do not reopen |
@@ -276,38 +276,117 @@ request content into qualification artifacts. Treat the credential as
 exposed and rotate it if it is still valid. No production emitted-value
 filter or sanitized process-evidence path is established.
 
-### 6.3 Finite conditional remaining-cell proposal
+### 6.3 Finite remaining workload preparation
 
-The smallest repeatable proposal combines the second prefix, `S=64` gathered
-prefill, cold/reuse continuation and end-192 upper-context state into two
-workload cells. **This is not a launch-ready or authorized matrix.** The
-independent verifier must first select and freeze the second prefix; no such
-token sequence or digest exists in the retained evidence. No trial Metal
-run or reference replay may be used to select it.
+The remaining target work is separated into two launch cells. Cache reuse is
+not combined with either launch authorization; it requires a separately
+reviewed procedure.
 
-Let `P2` be that verifier-frozen sequence of 193 token IDs, selected under the
-existing independent clear/near-margin rule and not from trial Metal results.
-Both cells use its first 64 IDs as the prompt, the accepted model/snapshot, pinned Python 3.14.8,
-the retained diagnostic CPU/Metal binaries, argv shape `[binary, 16, 4,
-prefix.json]`, f16 KV, `PPL=1`, and the unchanged v5 backend-specific profile
-except where the reuse row explicitly lists cache settings.
+#### Independent second-prefix freeze procedure
 
-| Cell | Exact proposed input and capture | Required assertions | Repeats and launches |
+The independent verifier, not the campaign runner or a trial target process,
+shall select P2 before target execution. P2 means exactly 193 model token IDs:
+`P2[0:64]` is the shared first-prefix and `P2[0:193]` is the 192-input
+end-192 full sequence. The procedure is:
+
+1. Bind the exact candidate snapshot, exact tokenizer vocabulary and pinned
+   Python 3.14.8 manifest. Bind no target binary or observed output to selection.
+2. From an approved plain-text corpus manifest, derive a fixed selection seed
+   from the candidate snapshot digest and corpus digest. Select a
+   deterministic, offset-bounded 193-ID window. Selection shall not use logits,
+   rankings, margins, routing, trial runs or model outputs.
+3. Verify all 193 IDs against the frozen vocabulary, canonicalize P2 as
+   `{"prompt_ids": P2[0:64], "full_ids": P2}`, and freeze the exact array plus
+   SHA-256 digest in an independently signed manifest.
+4. Reject or reseed only for concrete manifest/tokenizer validity failures.
+   Repeating the selection is not an output-margin trial.
+
+No clear-margin or near-margin claim is made here. The retained evidence has
+no model-output margin measurement for P2, and such a label would require
+separate evidence. P2 is not frozen yet; its exact IDs/digest remain an
+independent-review blocker.
+
+#### Parallel prefill: 4 target arms
+
+All four arms use P2 once frozen, the exact candidate snapshot and pinned
+Python, `COLI_PROMPT_CACHE=0`, `PPL=1`, f16 KV, `end=64`, `rows=64`,
+`logit_rows=1`, and the existing cache-disabled effective profile.
+
+| Arm | Exact input/capture | Mandatory assertions | Launch count |
 |---|---|---|---:|
-| Parallel prefill / independent prefix | `prompt_ids=P2[0:64]`; `full_ids=P2[0:67]` (two scored positions after the prompt); capture `end=64`, `rows=64`, `logit_rows=1`, 40 layers, 10 attention layers, all 40 routed layers, f16 KV. Expected 7,744 records / 68,517,664 bytes. | Complete logical state and ordered routes for all 64 rows; raw final-row logits; Metal prefill phase has positive gathered D3 dispatch with submitted=completed=published=consumed and no fallback/error; CPU remains CPU-only; two captures per backend are byte-identical. | CPU ×2 + Metal ×2 = **4** |
-| Cold/reuse continuation at upper context | `prompt_ids=P2[0:64]`; `full_ids=P2[0:193]` (192 input positions); capture `end=192`, `rows=1`, `logit_rows=1`, same model shape. Expected 7,824 records / 70,979,492 bytes. For each backend and each of two independent pairs, cold starts with a fresh empty private cache directory; warm uses the same directory and must restore exactly the 64-token prefix. Both use `COLI_PROMPT_CACHE=1`, `COLI_PROMPT_CACHE_MIN=64`, `COLI_PROMPT_CACHE_DIR=<pair-private-dir>` and `COLI_PCACHE_LOG=1`; all other effective settings remain unchanged. | Require explicit cache-save and exact 64/64 restore evidence; full logical K/V and DeltaNet state, logits, ordered routes and committed IDs must match cold-to-warm exactly within backend; each mode's two independent captures must also match byte-for-byte. Preserve/hash each cache artifact and prove cleanup. Cross-engine equality is not required. | CPU and Metal × (2 cold + 2 warm) = **8** |
-| **Conditional total** | One sequential model/process at a time; no 192-row prefill. Capture storage is 841,906,592 bytes total, plus four actual cache snapshots, logs and at least 256 MiB free-storage reserve. | Fresh admission per launch: free memory ≥40%, absolute swap ≤2,600 MiB; stop below 20%, above 2,900 MiB absolute swap, on missing readings, >120 s, device/queue error, mismatch, failed restore or uncertain cleanup. The v5 minimum-free observation was 23%; it does not relax admission or stop thresholds. | **12 launches** |
+| CPU parallel prefill, repeats 1/2 | `prompt_ids=P2[0:64]`; `full_ids=P2[0:67]`; 40 layers, 10 attention layers, all 40 routed layers | Complete 7,744-record logical state/route capture, 68,517,664 bytes; raw final-row logits; CPU-only routing and no Metal dispatch; repeat pair SHA-256 exact | 2 |
+| Metal parallel prefill, repeats 1/2 | Same P2 and shape | Complete same-size capture; positive gathered D3 dispatch with submitted=completed=published=consumed; no fallback, discarded, injected or eligible-but-unconsumed work; repeat pair SHA-256 exact | 2 |
 
-Two blockers prevent authorizing these 12 launches now. First, `P2` is not
-independently selected or hash-frozen, so exact IDs cannot responsibly be
-predeclared here. Second, the current supervisor's exact allowlist fixes
-`COLI_PROMPT_CACHE=0` and requires its existing prefill accounting; a full
-cache hit skips prompt prefill. The proposed reuse arm therefore cannot pass
-the current runner/profile contract. No runner/profile changes are made or
-authorized. Independent review must either authorize a compatible pre-existing
-supervised procedure or leave reuse uncovered; do not proceed by bypassing
-the supervisor. Until both blockers are resolved, the remaining-cell
-launch count is **zero authorized**.
+Positive D3 plus complete ordered routes and logical state is the acceptance
+unit for this cell. It does not add cache reuse or an upper-context claim.
+
+#### Cold end-192 continuation: 4 target arms
+
+All four arms use P2, `prompt_ids=P2[0:64]`,
+`full_ids=P2[0:193]`, `end=192`, `rows=1`, `logit_rows=1`, f16 KV and the
+existing cache-disabled supervised profile. This is bounded end-192 coverage,
+not maximum-context qualification.
+
+| Arm | Exact input/capture | Mandatory assertions | Launch count |
+|---|---|---|---:|
+| CPU cold end 192, repeats 1/2 | 192 input positions; fresh process/start, no cache restoration | Complete 7,824-record logical state/route capture, 70,979,492 bytes; raw logits and ordered routes; repeat pair SHA-256 exact | 2 |
+| Metal cold end 192, repeats 1/2 | Same P2 and shape | Complete same-size capture; effective Metal execution and per-phase dispatch accounting; repeat pair SHA-256 exact | 2 |
+
+The four prefill captures require approximately 274,070,656 bytes and the
+four cold captures approximately 283,917,968 bytes. Retain at least 256 MiB
+free storage beyond both sets and logs/manifests.
+
+Fresh admission remains at least 40% free memory and no more than 2,600 MiB
+absolute swap. Stop below 20%, above 2,900 MiB absolute swap, on missing
+readings, more than 120 seconds, device/queue failure, capture or repeat
+mismatch, or uncertain cleanup. The v5 23% minimum-free result is historical
+context only and does not relax these gates.
+
+#### State-correctness assertions
+
+Minimum source-bound assertions are:
+
+- **KV structure:** the full logical K and V array has its predeclared shape,
+  finite f16 values, no stale or sparse placeholder, and exact
+  position/head/dimension addressing. KV writes at positions 0–63 must be
+  reproducible and remain address-consistent across continuation.
+- **DeltaNet:** every linear-attention layer has complete recurrence and
+  convolution cells with exact shapes and finite values; captured transitions
+  must satisfy the existing source recurrence/control implementation.
+- **Routing/logits:** ordered expert records and IDs match the full row order;
+  raw logits are complete; no route or logit is reconstructed offline.
+- **Continuation:** P2[0:64] cold prefix and P2[0:193] end-192 transition
+  preserve committed position order and state generations. Logical
+  continuation does not imply prompt-cache restoration.
+- **Minimum oracle scope:** bind the existing layer-0 IQ2 oracle and
+  `c30e_e1_numeric_state_fixture.c`/capture fixture to the candidate. They
+  prove named packed arithmetic and finite/structural state at fixture scope;
+  they do not prove every full-model logit or recurrence transition.
+- **Missing evidence:** add only candidate/operation assertions exposed by P2
+  S=64 or end-192 that existing fixtures do not cover. No full-model reference
+  implementation is proposed.
+
+#### Cache-reuse supervisor adaptation: proposed, not implemented
+
+Keep the existing cold profile unchanged. A separate cache-review profile
+would add only cache-hit controls and accounting:
+
+- cold: private empty cache directory, cache save enabled, expected
+  `prefill=64`, `restore=0`;
+- warm: expected exact 64/64 prefix restore, pair-owned cache directory, no
+  prompt prefill on a verified hit;
+- evidence: cache lookup/save/restore records, cache/object SHA-256,
+  owner/process IDs, KV/DN generations, ordered routes, raw logits and
+  committed token sequence;
+- accounting: separate cache lookup/save/restore stages; do not count a
+  skipped prefill as ordinary prefill or hide it in D3 telemetry;
+- cold/warm comparison: exact state, logits and routes within backend and
+  exact repeat equality for independent cold and warm captures;
+- cleanup: pair-private cache removal or verified ownership-preserving
+  retirement, no survivors and no shared cache reuse.
+
+This adaptation remains a proposal; it authorizes no implementation,
+cache-hold tooling or target execution.
 
 ### 6.4 Current obligation matrix
 
@@ -318,8 +397,9 @@ launch count is **zero authorized**.
 | Selected-operation IQ2 arithmetic | **accepted (scoped)** | Existing independent oracle covers recorded layer-0 packed gate/up inputs and weighted sums only |
 | Native mathematical correctness of complete logits/state | **uncovered** | Selected-operation oracle is limited to recorded layer-0 IQ2 frames; no complete state/graph oracle |
 | Parallel prefill `S≥64` / positive gathered D3 | **uncovered** | Proposed four-launch cell; not run |
-| Independently selected second prefix | **uncovered** | Independent verifier must supply the exact frozen `P2`; no trial Metal selection |
-| Matched cold/reuse and upper-context end 192 | **uncovered** | Proposed eight-launch cell is incompatible with current fixed supervisor profile |
+| Parallel prefill S>=64 | **uncovered** | Proposed 4-arm CPU/Metal ×2 cell; P2 not frozen |
+| Cold end-192 continuation | **uncovered** | Proposed 4-arm CPU/Metal ×2 cache-disabled cell; P2 not frozen |
+| Matched cold/reuse | **uncovered** | Cache reuse requires a separately reviewed supervisor/profile adaptation |
 | C30d 19-region accounting | **accepted (r2 scope); pending candidate applicability** | Actual r2 ledger reconciles; source/binary identity differs from v5 target binaries |
 | Production privacy / evidence handling | **failed / unqualified** | Synthetic schema control only; retained request and process artifacts are not privacy-minimized |
 | C30d and v5 cleanup/restoration | **accepted (scoped)** | r2 stop/restore evidence and v5 owned-process cleanup both passed; privacy issue remains separate |
@@ -327,5 +407,6 @@ launch count is **zero authorized**.
 | Cross-engine differences | **diagnostic only** | Retain observations under the accepted reference policy; no automatic native failure or equivalence claim |
 
 E1 remains unqualified. Stop here for independent review and explicit
-authorization of any future cell; success of the proposed 12 launches would
-not itself qualify final E1.
+authorization of P2, the 4 parallel-prefill arms, and/or the 4 cold end-192
+arms; cache reuse remains separate. Success of all eight cold target arms
+would not itself qualify final E1.
