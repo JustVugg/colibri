@@ -795,6 +795,50 @@ class ResourcePlanTest(unittest.TestCase):
             devices = _discover_nvidia_gpus()
         self.assertTrue(devices[0]["unified_memory"])
 
+    def _discover_two(self, visible):
+        from resource_plan import _discover_nvidia_gpus
+        two = (
+            "0, NVIDIA GeForce RTX 3070, 8192, 7000, 8.6, GPU-aaaa-1111\n"
+            "1, NVIDIA GeForce RTX 4090, 24576, 22000, 8.9, GPU-bbbb-2222\n"
+        )
+        ok = subprocess.CompletedProcess(args=[], returncode=0, stdout=two, stderr="")
+        env = dict(os.environ)
+        if visible is None:
+            env.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            env["CUDA_VISIBLE_DEVICES"] = visible
+        with mock.patch("resource_plan.subprocess.run", return_value=ok), \
+             mock.patch.dict(os.environ, env, clear=True):
+            return _discover_nvidia_gpus()
+
+    def test_cuda_visible_devices_renumbers_and_budgets_only_visible_card(self):
+        devices = self._discover_two("1")
+        self.assertEqual(len(devices), 1)
+        self.assertEqual(devices[0]["index"], 0)
+        self.assertEqual(devices[0]["physical_index"], 1)
+        self.assertIn("4090", devices[0]["name"])
+        plan = build_plan(self.model, ram_gb=16, available_memory=32 * GB,
+                          available_disk=100 * GB, gpus=devices,
+                          physical_cpus=8, cpu_sockets=1)
+        env = environment_for_plan(plan)
+        self.assertEqual(env.get("COLI_GPU"), "0")
+        self.assertNotIn("COLI_GPUS", env)
+        self.assertEqual(plan["tiers"]["vram"]["devices"][0]["index"], 0)
+
+    def test_cuda_visible_devices_reorders_uuids_and_empty_spec(self):
+        reordered = self._discover_two("1,0")
+        self.assertEqual([d["index"] for d in reordered], [0, 1])
+        self.assertEqual([d["physical_index"] for d in reordered], [1, 0])
+
+        by_uuid = self._discover_two("GPU-bbbb")
+        self.assertEqual(len(by_uuid), 1)
+        self.assertEqual(by_uuid[0]["physical_index"], 1)
+        self.assertEqual(by_uuid[0]["index"], 0)
+
+        for hidden in ("", "-1", "NoDevFiles"):
+            with self.subTest(hidden=hidden):
+                self.assertEqual(self._discover_two(hidden), [])
+
     # --- identity-only devices -------------------------------------------
     # A device can be discovered without its free memory being qualified as a
     # Colibri placement budget. That is the state of a Windows AMD device found

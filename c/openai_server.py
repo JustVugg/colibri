@@ -7032,6 +7032,31 @@ def validate_tools(body):
                                    f"tools.{idx}.function.parameters.required.{position}", "invalid_value")
 
 
+def validate_tools_and_choice(body):
+    validate_tools(body)
+    choice = body.get("tool_choice")
+    if choice is not None:
+        if isinstance(choice, str):
+            if choice not in ("auto", "none", "required"):
+                raise APIError(400, "`tool_choice` must be one of \"auto\", \"none\", \"required\", "
+                                    "or a function object.", "tool_choice", "unsupported_value")
+        elif isinstance(choice, dict):
+            name = _tool_choice_name(choice)
+            if not name:
+                raise APIError(400, "`tool_choice` function object must include a name.",
+                               "tool_choice", "invalid_value")
+            declared = [(t.get("function", t) if isinstance(t, dict) else {}).get("name")
+                        for t in (body.get("tools") or body.get("functions") or [])]
+            if name not in declared:
+                raise APIError(400, f"`tool_choice` names {name!r}, which is not in `tools`.",
+                               "tool_choice", "invalid_value")
+        else:
+            raise APIError(400, "`tool_choice` must be a string or a function object.",
+                           "tool_choice", "invalid_value")
+        if choice != "none" and not (body.get("tools") or body.get("functions")):
+            raise APIError(400, "`tool_choice` requires `tools`.", "tool_choice", "invalid_value")
+
+
 def generation_options(body, limit):
     n = body.get("n", 1)
     if isinstance(n, bool) or not isinstance(n, int):
@@ -7064,28 +7089,7 @@ def generation_options(body, limit):
             raise APIError(400, "Colibri supports only text output via `modalities`.",
                            "modalities", "unsupported_value")
     # `tools`/`functions` are handled by render_chat (declaration) + parse_tool_calls (output).
-    validate_tools(body)
-    choice = body.get("tool_choice")
-    if choice is not None:
-        if isinstance(choice, str):
-            if choice not in ("auto", "none", "required"):
-                raise APIError(400, "`tool_choice` must be one of \"auto\", \"none\", \"required\", "
-                                    "or a function object.", "tool_choice", "unsupported_value")
-        elif isinstance(choice, dict):
-            name = _tool_choice_name(choice)
-            if not name:
-                raise APIError(400, "`tool_choice` function object must include a name.",
-                               "tool_choice", "invalid_value")
-            declared = [(t.get("function", t) if isinstance(t, dict) else {}).get("name")
-                        for t in (body.get("tools") or body.get("functions") or [])]
-            if name not in declared:
-                raise APIError(400, f"`tool_choice` names {name!r}, which is not in `tools`.",
-                               "tool_choice", "invalid_value")
-        else:
-            raise APIError(400, "`tool_choice` must be a string or a function object.",
-                           "tool_choice", "invalid_value")
-        if choice != "none" and not (body.get("tools") or body.get("functions")):
-            raise APIError(400, "`tool_choice` requires `tools`.", "tool_choice", "invalid_value")
+    validate_tools_and_choice(body)
     stop_sequences = parse_stop_sequences(body)
     if body.get("frequency_penalty", 0) or body.get("presence_penalty", 0):
         raise APIError(400, "Token penalties are not supported yet.", None, "unsupported_parameter")
@@ -9896,10 +9900,15 @@ class APIHandler(BaseHTTPRequestHandler):
         if not self.server.api_key:
             return True
         import hmac
-        if hmac.compare_digest(self.headers.get("Authorization", ""),
-                               f"Bearer {self.server.api_key}"):
+        def _const_eq(a, b):
+            return hmac.compare_digest(
+                a.encode("utf-8", "surrogateescape"),
+                b.encode("utf-8", "surrogateescape"),
+            )
+        if _const_eq(self.headers.get("Authorization", ""),
+                     f"Bearer {self.server.api_key}"):
             return True
-        return hmac.compare_digest(self.headers.get("x-api-key", ""), self.server.api_key)
+        return _const_eq(self.headers.get("x-api-key", ""), self.server.api_key)
 
     def require_auth(self):
         if not self._is_authed():
@@ -10882,7 +10891,11 @@ class APIHandler(BaseHTTPRequestHandler):
             return error_object(error)
         kind = ANTHROPIC_ERROR_TYPES.get(
             error.status, "api_error" if error.status >= 500 else "invalid_request_error")
-        return {"type": "error", "error": {"type": kind, "message": error.message}}
+        message = error.message
+        if error.code == "context_length_exceeded" and getattr(error, "context", None):
+            used, limit = error.context
+            message = f"prompt is too long: {used} tokens > {limit} maximum"
+        return {"type": "error", "error": {"type": kind, "message": message}}
 
     def _generation_request_options(self, body, chat):
         """The request's generation options, validated, with no work admitted and no engine
@@ -11703,6 +11716,7 @@ class APIHandler(BaseHTTPRequestHandler):
             translated["tools"] = tools
         if tool_choice is not None:
             translated["tool_choice"] = tool_choice
+        validate_tools_and_choice(translated)
         if tool_choice == "none":
             tools = None
         default_effort = "xhigh" if chat_flavor() == "qwen38" and model_decides else "high"
@@ -11820,21 +11834,15 @@ class APIHandler(BaseHTTPRequestHandler):
                     request_id, queue_headers)
                 return
 
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("X-Accel-Buffering", "no")
-            self.send_header("Connection", "close")   # see the OpenAI path: SSE is close-framed
-            self.close_connection = True
-            self.send_header("x-request-id", request_id)
-            for name, value in queue_headers.items():
-                self.send_header(name, value)
-            self.send_cors_headers()
-            self.end_headers()
-            connected = [True]
+            connected = [False]
+            stream_started = [False]
+            ka_thread = [None]
             write_lock = threading.Lock()
             last_write = [time.time()]
             ka_stop = threading.Event()
+            text_index = 1 if enable_thinking else 0
+            stream_state = {"thinking_closed": not enable_thinking,
+                            "text_started": not enable_thinking, "blank": ""}
 
             def send_event(name, payload):
                 if not connected[0]:
@@ -11857,23 +11865,38 @@ class APIHandler(BaseHTTPRequestHandler):
                     if time.time() - last_write[0] >= 10.0:
                         send_event("ping", {"type": "ping"})
 
-            send_event("message_start", {"type": "message_start", "message": {
-                "id": message_id, "type": "message", "role": "assistant",
-                "model": self.server.model_id, "content": [], "stop_reason": None,
-                "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}})
-            text_index = 1 if enable_thinking else 0
-            stream_state = {"thinking_closed": not enable_thinking,
-                            "text_started": not enable_thinking, "blank": ""}
-            if enable_thinking:
-                send_event("content_block_start", {"type": "content_block_start", "index": 0,
-                    "content_block": {"type": "thinking", "thinking": "", "signature": ""}})
-            else:
-                send_event("content_block_start", {"type": "content_block_start", "index": 0,
-                                                   "content_block": {"type": "text", "text": ""}})
-            ka_thread = threading.Thread(target=keepalive, daemon=True)
-            ka_thread.start()
-            stream_cleanup.callback(ka_thread.join, timeout=2)
-            stream_cleanup.callback(ka_stop.set)
+            def start_stream(_accept_info=None):
+                if stream_started[0]:
+                    return
+                stream_started[0] = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")   # see the OpenAI path: SSE is close-framed
+                self.close_connection = True
+                self.send_header("x-request-id", request_id)
+                for name, value in queue_headers.items():
+                    self.send_header(name, value)
+                self.send_cors_headers()
+                self.end_headers()
+                connected[0] = True
+                last_write[0] = time.time()
+                prompt_tokens = (_accept_info or {}).get("prompt_tokens") or 0
+                send_event("message_start", {"type": "message_start", "message": {
+                    "id": message_id, "type": "message", "role": "assistant",
+                    "model": self.server.model_id, "content": [], "stop_reason": None,
+                    "stop_sequence": None, "usage": {"input_tokens": prompt_tokens, "output_tokens": 0}}})
+                if enable_thinking:
+                    send_event("content_block_start", {"type": "content_block_start", "index": 0,
+                        "content_block": {"type": "thinking", "thinking": "", "signature": ""}})
+                else:
+                    send_event("content_block_start", {"type": "content_block_start", "index": 0,
+                                                       "content_block": {"type": "text", "text": ""}})
+                ka_thread[0] = threading.Thread(target=keepalive, daemon=True)
+                ka_thread[0].start()
+                stream_cleanup.callback(ka_thread[0].join, timeout=2)
+                stream_cleanup.callback(ka_stop.set)
 
             raw = []
             sideband = ToolSideband(ARCH == "kimi" and bool(tools), stop_sequences,
@@ -11929,6 +11952,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     initial_thinking=starts_in_reasoning(enable_thinking, add_generation_prompt))
 
             def on_text(chunk):
+                start_stream()
                 raw.append(chunk)
                 (split.feed if split else emit_answer)(chunk)
 
@@ -11940,9 +11964,11 @@ class APIHandler(BaseHTTPRequestHandler):
             channels = chat_channels(stop_filter.feed)   # Muse Spark's messages first
             stats = self.server.generate(
                 prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
-                lambda: not connected[0], grammar=grammar, stopped=generation_stopped,
+                lambda: (not connected[0]) if stream_started[0] else self.client_disconnected(),
+                grammar=grammar, stopped=generation_stopped, on_accept=start_stream,
                 **({"on_tool": sideband.feed} if sideband.enabled else {}),
                 **({"image": image} if image is not None else {}))
+            start_stream()
             if channels:
                 channels.finish()
             stop_filter.finish()
@@ -11953,7 +11979,8 @@ class APIHandler(BaseHTTPRequestHandler):
             if tool_text:
                 tool_text.finish()
             ka_stop.set()
-            ka_thread.join(timeout=2)
+            if ka_thread[0] is not None:
+                ka_thread[0].join(timeout=2)
             if stream_state["text_started"]:
                 send_event("content_block_stop", {"type": "content_block_stop",
                                                   "index": text_index})

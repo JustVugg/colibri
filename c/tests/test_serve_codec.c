@@ -144,21 +144,59 @@ static void test_token_ids_rejected_without_losing_frame_boundary(void)
 
 static void test_invalid_headers_and_bodies(void)
 {
-    static const char *invalid[] = {
-        "SUBMIT req 0 6 4 0.7 0.95\n",
-        "SUBMIT req 0 5 0 0.7 0.95\n",
-        "SUBMIT req 0 5 5 0.7 0.95\n",
-        "SUBMIT req 0 5 4 nan 0.95\n",
-        "SUBMIT req 0 5 4 0.7 inf\n",
-        "SUBMIT req 0 5 4 0.7 0.95 extra\n",
+    static const char *invalid_framed[] = {
+        "SUBMIT req 0 6 4 0.7 0.95\n123456\nSTOP after\n",
+        "SUBMIT req 0 5 0 0.7 0.95\n12345\nSTOP after\n",
+        "SUBMIT req 0 5 5 0.7 0.95\n12345\nSTOP after\n",
+        "SUBMIT req 0 5 4 nan 0.95\n12345\nSTOP after\n",
+        "SUBMIT req 0 5 4 0.7 inf\n12345\nSTOP after\n",
     };
-    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
-        FILE *input = bytes_input(invalid[i], strlen(invalid[i]));
+    for (size_t i = 0; i < sizeof(invalid_framed) / sizeof(invalid_framed[0]); i++) {
+        FILE *input = bytes_input(invalid_framed[i], strlen(invalid_framed[i]));
         ColiServeCommand command;
         assert(coli_serve_read_command(input, &profile, &command) ==
                COLI_SERVE_READ_BAD_REQUEST);
+        assert(coli_serve_read_command(input, &profile, &command) ==
+               COLI_SERVE_READ_OK);
+        assert(command.kind == COLI_SERVE_COMMAND_STOP);
+        assert(strcmp(command.id, "after") == 0);
+        coli_serve_command_dispose(&command);
         fclose(input);
     }
+
+    static const char *invalid_unframed[] = {
+        "SUBMIT req 0 6 4 0.7 0.95\n",
+        "SUBMIT req 0 5 4 0.7 0.95 extra\n",
+    };
+    for (size_t i = 0; i < sizeof(invalid_unframed) / sizeof(invalid_unframed[0]); i++) {
+        FILE *input = bytes_input(invalid_unframed[i], strlen(invalid_unframed[i]));
+        ColiServeCommand command;
+        assert(coli_serve_read_command(input, &profile, &command) ==
+               COLI_SERVE_READ_BAD_FRAME);
+        fclose(input);
+    }
+
+    /* Regression test for #3336: unknown extension key must skip the payload
+     * before returning BAD_REQUEST so payload bytes are never read as commands. */
+    static const char injected[] =
+        "SUBMIT 1 0 36 16 0.7 1 foo=1\n"
+        "hello\n"
+        "CANCEL 2\n"
+        "SUBMIT 9 0 1 99 0 1\n"
+        "X\n"
+        "STOP 42\n";
+    FILE *inj_in = bytes_input(injected, sizeof(injected) - 1);
+    ColiServeCommand inj_cmd;
+    assert(coli_serve_read_command(inj_in, &profile, &inj_cmd) ==
+           COLI_SERVE_READ_BAD_REQUEST);
+    assert(inj_cmd.kind == COLI_SERVE_COMMAND_SUBMIT);
+    assert(strcmp(inj_cmd.id, "1") == 0);
+    assert(coli_serve_read_command(inj_in, &profile, &inj_cmd) ==
+           COLI_SERVE_READ_OK);
+    assert(inj_cmd.kind == COLI_SERVE_COMMAND_STOP);
+    assert(strcmp(inj_cmd.id, "42") == 0);
+    coli_serve_command_dispose(&inj_cmd);
+    fclose(inj_in);
 
     static const char short_body[] = "SUBMIT req 0 5 4 0.7 0.95\nabc";
     FILE *input = bytes_input(short_body, sizeof(short_body) - 1);
@@ -199,6 +237,16 @@ static void test_invalid_headers_and_bodies(void)
     assert(coli_serve_read_command(input, &profile, &command) ==
            COLI_SERVE_READ_BAD_REQUEST);
     assert(fgetc(input) == EOF);
+    fclose(input);
+
+    char overlong_submit[180];
+    int s_prefix = snprintf(overlong_submit, sizeof(overlong_submit), "SUBMIT 1 0 5 1 0 1 ");
+    assert(s_prefix > 0);
+    memset(overlong_submit + s_prefix, 'x', 140);
+    overlong_submit[s_prefix + 140] = '\n';
+    input = bytes_input(overlong_submit, (size_t)(s_prefix + 141));
+    assert(coli_serve_read_command(input, &profile, &command) ==
+           COLI_SERVE_READ_BAD_FRAME);
     fclose(input);
 }
 
@@ -279,10 +327,9 @@ static void test_decide_and_decision(void)
     fclose(input);
 
     static const char *const bad[] = {
-        "DECIDE d-2 0\n",              /* no byte count */
-        "DECIDE d-2 0 9\nabc\n",      /* over the profile's payload limit */
-        "DECIDE d-2 -1 1\nx\n",       /* negative slot */
-        "DECIDE d-2 0 1 7\nx\n",      /* a field too many */
+        "DECIDE d-2 0 9\n123456789\n", /* over the profile's payload limit */
+        "DECIDE d-2 -1 1\nx\n",        /* negative slot */
+        "DECIDE d-2 0 1 7\nx\n",       /* a field too many */
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         input = bytes_input(bad[i], strlen(bad[i]));
@@ -292,6 +339,10 @@ static void test_decide_and_decision(void)
         coli_serve_command_dispose(&command);
         fclose(input);
     }
+    input = bytes_input("DECIDE d-2 0\n", 13);
+    assert(coli_serve_read_command(input, &profile, &command) ==
+           COLI_SERVE_READ_BAD_FRAME);
+    fclose(input);
     static const char short_body[] = "DECIDE d-3 0 4\nab";
     input = bytes_input(short_body, sizeof(short_body) - 1);
     assert(coli_serve_read_command(input, &profile, &command) == COLI_SERVE_READ_BAD_FRAME);

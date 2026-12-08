@@ -957,6 +957,8 @@ class LoaderStubFixtureTest(unittest.TestCase):
         self.assertIn("coli_cuda_vision_blocks", f.optional)
         # attention_project_ragged: paged ragged KV runtime (#795).
         self.assertIn("coli_cuda_attention_project_ragged", f.mandatory)
+        # ragged_forget: invalidate cached ragged KV rows on slot reuse (#3337).
+        self.assertIn("coli_cuda_ragged_forget", f.optional)
         # fp8_set_lut: fmt=8 e4m3 dense/expert kernels (#817).
         self.assertIn("coli_cuda_fp8_set_lut", f.optional)
         # expert_group_pinned: old DLLs remain usable outside SPEC_PIN (#689).
