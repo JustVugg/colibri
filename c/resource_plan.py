@@ -3713,10 +3713,9 @@ CHAT_CONTEXT_SHARE = 0.10
 CHAT_CONTEXT_AGENT = 65536
 CHAT_CONTEXT_AGENT_SHARE = 0.25
 # The engines that size their expert cache from the plan and cannot start without a
-# slot a layer (cap_for_arch): the plan reserves their workspace at the full context,
-# so the step counts it beside the state. DeepSeek V4.1 prefills a prompt in one
-# forward, about 200 KB a token: on a 64 GB box the 262144 the state alone allowed
-# took 53.7 GB of workspace, left the cache no slot, and `coli serve` did not start.
+# slot a layer (cap_for_arch): the plan reserves their workspace beside the state.
+# DeepSeek V4.1 prefills a prompt in segments (COLI_PROMPT_SEGMENT, default 16384,
+# ~3.4 GB of workspace) so the workspace stays bounded past one segment.
 CHAT_CONTEXT_WORKSPACE = ("deepseek_v41", "mimo")
 
 

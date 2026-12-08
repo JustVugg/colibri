@@ -1120,6 +1120,33 @@ class FamilyRegistryTest(unittest.TestCase):
         self.assertEqual(geometry.context_state_bytes, 0)
         self.assertEqual(geometry.fixed_state_bytes, 4 * 8 * 32 * 4)
 
+    def test_dsv41_geometry_workspace_is_bounded_by_prompt_segment(self):
+        config = {
+            "model_type": "deepseek_v41",
+            "text_config": {
+                "model_type": "deepseek_v41_text",
+                "num_hidden_layers": 40,
+                "n_routed_experts": 384,
+                "hidden_size": 5120,
+                "head_dim": 512,
+                "sliding_window": 128,
+                "index_head_dim": 128,
+                "hc_mult": 4,
+                "compress_ratios": [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0],
+                "kv_source_layer_ids": [2, 8, 14, 20],
+            },
+        }
+        by_id, _ = _build_registry(FAMILIES)
+        family = by_id["deepseek_v41"]
+        resolved = type("R", (), {"descriptor": family, "family_config": config,
+                                   "model_dir": "."})()
+        seg = planner_geometry(resolved, 16384)
+        full = planner_geometry(resolved, 262144)
+        self.assertEqual(full.workspace_bytes, seg.workspace_bytes)
+        self.assertLess(full.workspace_bytes, 4_000_000_000)
+        with mock.patch.dict("os.environ", {"COLI_PROMPT_SEGMENT": "4096"}):
+            self.assertLess(planner_geometry(resolved, 262144).workspace_bytes, full.workspace_bytes)
+
     def test_cli_and_gateway_dispatch_follow_the_registry(self):
         import openai_server
         from importlib.machinery import SourceFileLoader

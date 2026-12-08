@@ -246,6 +246,36 @@ class ResourcePlanTest(unittest.TestCase):
         self.assertEqual(automatic, 128)
         self.assertEqual(cap_for_arch("deepseek_v41", 4, {"RAM_GB": "12"}, self.model), 4)
 
+    def test_v41_flash_262k_fits_64gb_with_bounded_segment_workspace(self):
+        from openai_server import cap_for_arch
+
+        (self.model / "config.json").write_text(json.dumps({
+            "model_type": "deepseek_v41",
+            "text_config": {
+                "model_type": "deepseek_v41_text",
+                "num_hidden_layers": 40,
+                "n_routed_experts": 384,
+                "hidden_size": 5120,
+                "head_dim": 512,
+                "sliding_window": 128,
+                "index_head_dim": 128,
+                "hc_mult": 4,
+                "compress_ratios": [0, 0] + [2] * 18 + [1] * 20,
+                "kv_source_layer_ids": [2, 8, 14, 20],
+            },
+        }))
+        write_shard(self.model / "model.safetensors", [
+            ("embed.weight", 1 * GB),
+            *[(f"layers.{layer}.ffn.experts.{expert}.w1.weight", 12 * 1024**2)
+              for layer in range(40) for expert in range(2)],
+        ])
+        with mock.patch("resource_plan.memory_available", return_value=64 * GB):
+            slots = cap_for_arch("deepseek_v41", None, {"CTX": "262144"}, self.model)
+            self.assertGreaterEqual(slots, 1)
+            with mock.patch.dict("os.environ", {"COLI_PROMPT_SEGMENT": "262144"}):
+                with self.assertRaisesRegex(ValueError, "one expert slot"):
+                    cap_for_arch("deepseek_v41", None, {"CTX": "262144"}, self.model)
+
     def test_sibling_plan_advises_no_colibri_knob(self):
         other = tempfile.TemporaryDirectory()
         self.addCleanup(other.cleanup)

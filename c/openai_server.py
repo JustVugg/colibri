@@ -7970,7 +7970,7 @@ def cap_for_arch(arch, cap, env=None, model=None):
         try:
             plan = build_plan(model, ram_gb=0 if ram == "auto" else float(ram),
                               context=int(settings.get(limits.context_env, limits.default_context)),
-                              gpu_indices=[])
+                              gpu_indices=[], env=settings)
             slots = plan["tiers"]["ram"]["cache_slots_per_layer"]
         except (OSError, ValueError, KeyError, TypeError) as error:
             if arch in ("deepseek_v41", "mimo"):
@@ -8045,7 +8045,7 @@ def decision_head_env(env, model):
         context = int(env.get(limits.context_env) or default_context(resolved))
         ram = env.get("RAM_GB", "0")
         plan = build_plan(model, ram_gb=0 if ram in ("", "auto") else float(ram), context=context,
-                          gpu_indices=[])
+                          gpu_indices=[], env=env)
     except Exception as error:          # the engine's own default stands
         line = f"[{head.id}] dense trunk left at the engine's default (no plan: {error})"
         print(line, file=sys.stderr)

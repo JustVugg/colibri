@@ -948,6 +948,18 @@ def _hy4_flash_geometry(config, context, _model_dir):
     return PlannerGeometry(state, fixed, workspace, experts)
 
 
+_DSV41_PROMPT_SEGMENT_ROWS = 16384
+
+
+def _dsv41_prompt_rows(context):
+    """The most rows one V4.1 forward holds: the context, or the prompt segment."""
+    try:
+        segment = int(os.environ.get("COLI_PROMPT_SEGMENT", "") or 0)
+    except ValueError:
+        segment = 0
+    return min(context, segment if segment > 0 else _DSV41_PROMPT_SEGMENT_ROWS)
+
+
 def _dsv41_geometry(config, context, _model_dir):
     """DeepSeek V4.1 Flash: window ring, compressed KV and index keys, engram rows.
 
@@ -964,8 +976,9 @@ def _dsv41_geometry(config, context, _model_dir):
     Counting them as resident would tell a user with 128 GB that this model
     cannot be served, which is the opposite of true.
 
-    Workspace mirrors forward()'s per-chunk buffers: hc_mult residual copies
-    plus the sublayer scratch, at batch == context.
+    Workspace mirrors forward_full_step()'s per-segment buffers: hc_mult
+    residual copies plus the sublayer scratch, bounded by one prompt segment
+    (COLI_PROMPT_SEGMENT, default 16384 in v41_forward_prefill).
     """
     section = config.get("text_config", config)
     layers = _required_int(section, "num_hidden_layers", "deepseek_v41")
@@ -1001,7 +1014,8 @@ def _dsv41_geometry(config, context, _model_dir):
         compressed = (context + ratio - 1) // ratio
         state += compressed * (head_dim + index_hd) * 4
 
-    workspace = (context * hc_mult * hidden * 2 + context * hidden * 2 + hidden) * 4
+    rows = _dsv41_prompt_rows(context)
+    workspace = (rows * hc_mult * hidden * 2 + rows * hidden * 2 + hidden) * 4
     return PlannerGeometry(state, fixed, workspace, experts)
 
 
