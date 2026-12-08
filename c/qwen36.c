@@ -4829,7 +4829,8 @@ static int qwen_graph_eligible(Model *m) {
     if (!why) {
         const char *device = q36_gpu_default_device_name();
         if (!*device) why = "no Metal device";
-        else if (strstr(device, "Apple Paravirtual device")) why = "the Apple Paravirtual device of a virtual machine";
+        else if (!q36_gpu_completes(5.0)) why = "the Metal device does not finish work (as the Apple Paravirtual device of "
+                                                "GitHub's macOS runners)";
         else if (!q36_gpu_init()) why = "the Metal device cannot run the graph's kernels";
     }
     if (why) fprintf(stderr, "[qwen36-metal] the Metal graph is off: %s; the CPU engine runs the model\n", why);

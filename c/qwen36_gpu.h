@@ -34,6 +34,7 @@ const char *q36_gpu_device_name(void);   /* the initialized device's name, "none
  * like the rest of this layer except q36_tensor_new and q36_tensor_free. */
 const char *q36_gpu_default_device_name(void);
 int q36_gpu_compile_check(void);
+int q36_gpu_completes(double seconds);   /* the default device finishes a small fill within `seconds` */
 
 q36_tensor *q36_tensor_new(size_t bytes);    /* zero filled */
 q36_tensor *q36_tensor_view(q36_tensor *base, size_t offset, size_t bytes);

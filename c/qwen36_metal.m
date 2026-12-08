@@ -155,6 +155,34 @@ const char *q36_gpu_default_device_name(void) {
     return name;
 }
 
+/* Whether the default Metal device finishes work: a small buffer filled by the GPU, waited for at most `seconds`, and
+ * its bytes checked. GitHub's Apple Silicon runners expose an Apple Paravirtual device whose command buffers never
+ * complete (47 minutes of a 6-minute job); a leased Mac's (instabox, an M5 Pro's) runs every kernel of the graph and
+ * passes tests/test_qwen36_kernels.c. The name told them apart badly: it is the same on both. 1 done, 0 not. */
+int q36_gpu_completes(double seconds) {
+    __block int done = 0;
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        id<MTLCommandQueue> queue = device ? [device newCommandQueue] : nil;
+        id<MTLBuffer> buf = queue ? [device newBufferWithLength:4096 options:MTLResourceStorageModeShared] : nil;
+        if (!buf) return 0;
+        memset(buf.contents, 0, 4096);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit fillBuffer:buf range:NSMakeRange(0, 4096) value:0xA5];
+        [blit endEncoding];
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { (void)b; dispatch_semaphore_signal(sem); }];
+        [cb commit];
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * 1e9))) == 0 &&
+            cb.status == MTLCommandBufferStatusCompleted) {
+            const uint8_t *p = (const uint8_t *)buf.contents;
+            done = p[0] == 0xA5 && p[4095] == 0xA5;
+        }
+    }
+    return done;
+}
+
 int q36_gpu_compile_check(void) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();

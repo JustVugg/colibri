@@ -17,9 +17,10 @@ after a turn that ends inside a verify, and the head's logits are the same
 bits with its window in one batch or two. Without the head, prompt lookup's
 forced drafts (COLI_LOOKUP_FORCE) check verifies of up to six rows.
 
-On a device that cannot run the graph (the Apple Paravirtual device of CI
-runners and VMs) the engine steps aside to the CPU engine with one line; the
-test checks that line and skips the comparisons.
+On a device that cannot run the graph (the Apple Paravirtual device of GitHub's
+runners, which never finishes a command buffer) the engine steps aside to the
+CPU engine with one line; the test checks that line and skips the comparisons.
+A leased Mac's paravirtual device finishes them and runs the comparisons.
 
 With qwen36-canonical (QWEN36_CANONICAL_TOOL) it also writes the fixture's
 experts.qc and checks the experts read from it and QWEN36_PREFETCH.
@@ -617,7 +618,7 @@ class GraphRuns(unittest.TestCase):
             env.update(e)
         p = subprocess.run([ENGINE, "8", "4", path], env=env, capture_output=True, timeout=600)
         run = {"code": p.returncode, "stdout": p.stdout, "stderr": p.stderr.decode(errors="replace"), "env": env,
-               "n_new": n_new}
+               "n_new": n_new or (len(ref[1]) - len(ref[0]) if ref else 0)}   # N_NEW=0 on a ref.json: the rest of it
         for key in ("layers", "logits"):
             path = os.path.join(out, key + ".f32")
             run[key] = floats_of(path) if os.path.exists(path) else array("f")
@@ -1324,7 +1325,7 @@ class Qwen36GgufGraphTest(GraphRuns):
     DeltaNet's value heads and A as the file keeps them."""
 
     # qwen_graph_eligible's reasons that are the device's: only they may keep the graph off this file
-    DEVICE = ("no Metal device", "the Apple Paravirtual device of a virtual machine",
+    DEVICE = ("no Metal device", "the Metal device does not finish work",
               "the Metal device cannot run the graph's kernels")
 
     @classmethod

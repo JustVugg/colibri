@@ -1959,14 +1959,14 @@ static void test_gq_experts(int H, int I, int K, int E, int rows, int tg, int tu
 }
 
 int main(void) {
-    /* GitHub's Apple Silicon runners expose Metal through the Apple Paravirtual device, where command
-     * buffers never complete (tests/test_backend_metal.mm skips it too), and which need not meet the
-     * engine's requirements: there only the kernels' compilation is checked. */
+    /* GitHub's Apple Silicon runners expose Metal through an Apple Paravirtual device whose command buffers never
+     * complete (tests/test_backend_metal.mm skips it too): there only the kernels' compilation is checked. A leased
+     * Mac's paravirtual device (instabox) finishes them and runs every case. */
     const char *device = q36_gpu_default_device_name();
     if (!*device) { puts("SKIPPED: no Metal device"); return 0; }
-    if (strstr(device, "Apple Paravirtual device")) {
+    if (!q36_gpu_completes(5.0)) {
         if (!q36_gpu_compile_check()) { printf("FAILED: %s: the kernels did not compile (see above)\n", device); return 1; }
-        printf("SKIPPED: %s: the kernels compile, none runs here\n", device);
+        printf("SKIPPED: %s: the kernels compile, but the device does not finish work, so none runs here\n", device);
         return 0;
     }
     /* The engine needs the same: a Metal device with unified memory, and kernels that compile on it. */
