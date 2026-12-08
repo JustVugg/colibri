@@ -1056,18 +1056,31 @@ static void model_load(Model *m, const char *dir, int cap) {
     dense_to_cuda(m);
     int any_moe = 0;
     for (int li = 0; li < c->n_layers; li++) any_moe |= c->moe[li];
-    if (any_moe) {
-        expert_table_init(m); cache_init(m, cap); experts_preload(m);
-#ifdef COLI_CUDA
-        gt_init(m);
-#endif
-    }
     /* coli --ctx arrives as CTX; ERGO_CTX wins over it */
     const char *ctx_text = getenv("ERGO_CTX");
     if (!ctx_text || !*ctx_text) ctx_text = getenv("CTX");
     int ctx = (ctx_text && *ctx_text) ? atoi(ctx_text) : 8192;
     if (ctx > c->max_positions) ctx = c->max_positions;
     if (ctx < 16) ctx = 16;
+    if (any_moe) {
+        expert_table_init(m);
+        if (cap <= 0) {   /* no cap given: what RAM has free now (the dense part loaded, on the card if it went there)
+                           * less the KV cache to come and 4 GB, in slots of every MoE layer */
+            int moe_layers = 0, glob = 0;
+            for (int li = 0; li < c->n_layers; li++) { moe_layers += c->moe[li]; glob += c->global[li]; }
+            const double kv = (double)c->kv_heads * c->head_dim * 2 * sizeof(float) *
+                              ((double)glob * ctx + (double)(c->n_layers - glob) * (c->window < ctx ? c->window : ctx));
+            const double room = compat_mem_available_gb() * 1e9 - kv - 4e9;
+            cap = room > 0 ? (int)(room / ((double)moe_layers * (double)ergo_slot_bytes(m))) : 0;
+            if (cap > 64) cap = 64;
+            fprintf(stderr, "[ergo] cache %d/layer from %.1f GB of free RAM (the KV cache %.1f GB and 4 GB aside; ERGO_CAP sets it)\n",
+                    cap < c->topk ? c->topk : cap, compat_mem_available_gb(), kv / 1e9);
+        }
+        cache_init(m, cap); experts_preload(m);
+#ifdef COLI_CUDA
+        gt_init(m);
+#endif
+    }
     kv_alloc(m, ctx);
     m->ehit = xmalloc((size_t)c->n_layers * sizeof(uint8_t *), "hits");
     for (int li = 0; li < c->n_layers; li++) m->ehit[li] = xcalloc((size_t)(c->n_experts > 0 ? c->n_experts : 1), 1, "hits row");
@@ -2189,8 +2202,7 @@ int main(int argc, char **argv) {
     }
     Model *m = xcalloc(1, sizeof(Model), "model");
     double t0 = now_s();
-    if (cap <= 0) cap = 64;
-    model_load(m, dir, cap);
+    model_load(m, dir, cap);   /* cap <= 0: sized from the RAM the dense part leaves (model_load) */
     Cfg *c = &m->c;
     rope_init(c);
     ergo_telemetry_init(dir, c);

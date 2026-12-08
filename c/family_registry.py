@@ -1191,11 +1191,12 @@ def _ergo_expert_inventory(name, size, config, _dtype=None):
 
 
 def _ergo_resident_inventory(name, size, _config, dtype=None):
-    """What ergo.c holds in RAM: not the F32 embedding (8 GiB, a row read from disk a
-    token), and the BF16 matrices at int8 (ERGO_DENSE_BITS=8, the default)."""
-    if name == "tok_embeddings.weight":
+    """What ergo.c holds in RAM: not the embedding (8 GiB at F32, a row read from disk a
+    token, the release's name or a GGUF's), and the BF16 matrices at int8 (ERGO_DENSE_BITS=8,
+    the default), a GGUF's too (antirez's DwarfStar GGUF keeps the dense part BF16)."""
+    if name in ("tok_embeddings.weight", "token_embd.weight"):
         return 0
-    if dtype == "BF16":
+    if dtype in ("BF16", "GGUF_BF16"):
         return size // 2
     return size
 
@@ -1905,8 +1906,8 @@ FAMILIES = (
         planner_id="ergo",
         planner_geometry=_ergo_geometry,
         planner_unsupported_reason="",
-        # the CPU engine; the GPU tier comes with its relu^2 expert kernels
-        supports_accelerator=False,
+        # COLI_CUDA=1: the dense part on the card, then the CUDA expert tier in what it leaves
+        supports_accelerator=True,
         expert_inventory=_ergo_expert_inventory,
         resident_inventory=_ergo_resident_inventory,
         config_section="root",
