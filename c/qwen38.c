@@ -4497,14 +4497,6 @@ int main(int argc, char **argv) {
     if (g_q38_gguf_tier || g_q38_i4_tier || g_q38_mx4_tier) q38_tier_warm(&m, hist > 0);   /* the CUDA tier's warm start, the history's most used experts first */
 #ifdef COLI_CUDA
     if (g_cuda_chain) q38cc_dm_recheck(&m);   /* every expert on the card: the frame takes them, whatever the RAM cache's size */
-    if (g_cuda_chain && m.mtp && q38cc_head_on_card(&m)) {
-        const char *me = getenv("Q38_MTP"), *de = getenv("Q38_MTP_DRAFTS");
-        if (!(me && *me) && !(de && *de) && q38cc_main_res_pct(&m) < 50) {
-            m.mtp = 0;
-            q38cc_head_card_free(&m);
-            fprintf(stderr, "[qwen38] speculative decoding with the MTP head: off (<50%% main experts on card; Q38_MTP=1 drafts anyway)\n");
-        }
-    }
     if (g_cuda_chain) q38cc_pool_init(&m);    /* the experts the card leaves, in RAM it reads over the bus */
 #endif
     q38_vocab_init(snap, &m);
