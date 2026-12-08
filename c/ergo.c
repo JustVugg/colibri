@@ -396,7 +396,8 @@ static void dw_load_bf16(DW *d, shards *S, const char *name, int O, int I, int t
 
 /* ------------------------------------------------------------------ model ---- */
 
-typedef struct { int eid; uint64_t used; uint8_t *buf; const uint8_t *part[4]; } Slot;   /* part: each matrix's bytes in buf */
+typedef struct { int eid; uint64_t used; uint8_t *buf; const uint8_t *part[4]; int pinned; } Slot;   /* part: each matrix's bytes in buf;
+                                                                                                    * pinned: buf page-locked for the card's copies */
 typedef struct { Slot *s; int n, cap; int *by_expert; } LCache;
 typedef struct { int fd[4]; int64_t off[4]; } ERef;   /* up codes, up scales, down codes, down scales;
                                                          * a GGUF's: up blocks, down blocks in [0], [1] */
@@ -744,6 +745,90 @@ static void dense_to_cuda(Model *m) {
 #endif
 }
 
+#ifdef COLI_CUDA
+#include <pthread.h>
+/* The CUDA expert tier: slots on the card for whole experts (up and down in the GGUF's blocks), what
+ * the dense matrices leave of it. A step's experts the card holds are its (no RAM, no disk); of the
+ * others, a share is copied over the bus into the least recently used slots and computed there, by a
+ * thread of its own, while the CPU computes the rest: on an RTX PRO 4000 at PCIe 4.0 x8 an expert of
+ * antirez's GGUF (19.7 MB) crosses in about 1.6 ms, where the CPU computes it in about 2.1. The share
+ * follows which side waited, apart for the decode (one row) and the prompt (rows a group). */
+typedef struct { ColiCudaTensor *up, *down; int key; uint64_t used; } GSlot;   /* key: layer * experts + expert, -1 */
+typedef struct {
+    GSlot *s; int n;
+    int *map;                    /* [layers * experts]: the slot, -1 */
+    int fmt[2];                  /* the slots' formats, up and down: 100 + the ggml type */
+    float share[2];              /* of a group's non-resident experts the card streams: decode, prompt */
+    int pin;                     /* page-lock a RAM slot before its first copy (ERGO_CUDA_PIN) */
+    uint64_t clock, res_hits, streamed, stream_bytes, fails;
+    double gpu_ms, cpu_ms, wait_ms;
+} GTier;
+static GTier g_gt;
+static void gt_init(Model *m) {
+    Cfg *c = &m->c;
+    if (g_cu_dev < 0 || !m->gx || env_int("ERGO_CUDA_EXPERTS", 1) == 0) return;
+    int tu = -1, td = -1;
+    for (int li = 0; li < c->n_layers; li++) {
+        if (!c->moe[li]) continue;
+        if (tu < 0) { tu = m->gx_t[2 * li]; td = m->gx_t[2 * li + 1]; }
+        else if (tu != m->gx_t[2 * li] || td != m->gx_t[2 * li + 1]) {
+            fprintf(stderr, "[ergo] CUDA expert tier off: the layers' experts are of more than one type\n"); return;
+        }
+    }
+    if (tu < 0 || coli_cuda_block_elems(100 + tu) <= 0 || coli_cuda_block_elems(100 + td) <= 0) {
+        fprintf(stderr, "[ergo] CUDA expert tier off: no card kernels for %s / %s\n", gq_type_name(tu), gq_type_name(td)); return;
+    }
+    int first = -1;
+    for (int li = 0; li < c->n_layers && first < 0; li++) if (c->moe[li]) first = li;
+    const size_t eb = coli_cuda_alloc_footprint((size_t)m->gx_len[2 * first]) + coli_cuda_alloc_footprint((size_t)m->gx_len[2 * first + 1]);
+    size_t fb = 0, tb = 0;
+    coli_cuda_mem_info(g_cu_dev, &fb, &tb);
+    const size_t reserve = (size_t)env_int("ERGO_CUDA_RESERVE_MB", 1024) << 20;
+    int want = fb > reserve ? (int)((fb - reserve) / eb) : 0;
+    const char *gb = getenv("ERGO_CUDA_EXPERT_GB");
+    if (gb && *gb) { int cap = (int)(atof(gb) * 1e9 / (double)eb); if (cap < want) want = cap; }
+    if (want < 1) { fprintf(stderr, "[ergo] CUDA expert tier off: no room on the card past the dense matrices\n"); return; }
+    g_gt.fmt[0] = 100 + tu; g_gt.fmt[1] = 100 + td;
+    g_gt.map = xmalloc((size_t)c->n_layers * c->n_experts * sizeof(int), "card expert map");
+    for (int i = 0; i < c->n_layers * c->n_experts; i++) g_gt.map[i] = -1;
+    g_gt.s = xcalloc((size_t)want, sizeof(GSlot), "card expert slots");
+    g_gt.share[0] = 0.5f; g_gt.share[1] = 0.8f;
+    g_gt.pin = env_int("ERGO_CUDA_PIN", 1);
+    /* the slots filled with the GGUF's calibrated order (then the first experts), hottest first */
+    const double t0 = now_s();
+    Slot tmp = {0};
+    int n = 0, next = 0;
+    while (n < want) {
+        int key = -1;
+        if (next < c->npreload) key = c->preload[next++];
+        else {
+            static int scan = 0;
+            while (scan < c->n_layers * c->n_experts && (!c->moe[scan / c->n_experts] || g_gt.map[scan] >= 0)) scan++;
+            if (scan >= c->n_layers * c->n_experts) break;
+            key = scan++;
+        }
+        if (g_gt.map[key] >= 0) continue;
+        const int li = key / c->n_experts, e = key % c->n_experts;
+        const int si = m->cache[li].by_expert ? m->cache[li].by_expert[e] : -1;
+        const Slot *src = si >= 0 ? &m->cache[li].s[si] : (expert_read(m, li, e, &tmp), &tmp);
+        GSlot *g = &g_gt.s[n];
+        if (!coli_cuda_tensor_upload(&g->up, src->part[0], NULL, g_gt.fmt[0], c->hidden, c->moe_inter, g_cu_dev) ||
+            !coli_cuda_tensor_upload(&g->down, src->part[1], NULL, g_gt.fmt[1], c->moe_inter, c->hidden, g_cu_dev)) {
+            if (g->up) coli_cuda_tensor_free(g->up);
+            g->up = NULL;
+            break;
+        }
+        g->key = key; g->used = 0; g_gt.map[key] = n++;
+    }
+    free(tmp.buf);
+    g_gt.n = n;
+    coli_cuda_mem_info(g_cu_dev, &fb, &tb);
+    fprintf(stderr, "[ergo] CUDA expert tier: %d experts on the card (%.2f GB) in %.1f s, the GGUF's calibrated order first; "
+                    "the others streamed over the bus beside the CPU's; %.2f GB free on the card (ERGO_CUDA_EXPERTS=0: off)\n",
+            n, n * (double)eb / 1e9, now_s() - t0, fb / 1e9);
+}
+#endif
+
 static void model_load(Model *m, const char *dir, int cap) {
     Cfg *c = &m->c;
     load_cfg(c, dir);
@@ -832,7 +917,12 @@ static void model_load(Model *m, const char *dir, int cap) {
     dense_to_cuda(m);
     int any_moe = 0;
     for (int li = 0; li < c->n_layers; li++) any_moe |= c->moe[li];
-    if (any_moe) { expert_table_init(m); cache_init(m, cap); experts_preload(m); }
+    if (any_moe) {
+        expert_table_init(m); cache_init(m, cap); experts_preload(m);
+#ifdef COLI_CUDA
+        gt_init(m);
+#endif
+    }
     /* coli --ctx arrives as CTX; ERGO_CTX wins over it */
     const char *ctx_text = getenv("ERGO_CTX");
     if (!ctx_text || !*ctx_text) ctx_text = getenv("CTX");
@@ -1001,6 +1091,155 @@ static void mlp_relu2(const DW *up, const DW *down, const float *xn, int n, floa
     free(u);
 }
 
+/* The experts which[0..nw) of a group (all nw of them when which is NULL) on the CPU: slots[j]
+ * holds expert j's bytes, its pairs are first[j] .. first[j + 1] of xg, u and d; up, relu^2 into
+ * u, down into d, in two parallel passes split in row blocks. */
+static void cpu_experts(Model *m, int li, Slot *const *slots, const int *which, int nw, const int *first,
+                        const float *xg, float *u, float *d) {
+    const int H = m->c.hidden, MI = m->c.moe_inter, BLOCK_ROWS = 256;
+    const int gx = m->gx, *gxt = gx ? m->gx_t + 2 * li : NULL;
+    const int up_blocks = (MI + BLOCK_ROWS - 1) / BLOCK_ROWS, down_blocks = (H + BLOCK_ROWS - 1) / BLOCK_ROWS;
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int task = 0; task < nw * up_blocks; task++) {
+        const int j = which ? which[task / up_blocks] : task / up_blocks, blk = task % up_blocks, r = first[j + 1] - first[j];
+        if (!r) continue;
+        const int o0 = blk * BLOCK_ROWS, rows = MI - o0 < BLOCK_ROWS ? MI - o0 : BLOCK_ROWS;
+        const uint8_t *q = slots[j]->part[0], *s = slots[j]->part[1];
+        float tmp[4 * 256];
+        float *scratch = r * rows <= (int)(sizeof(tmp) / sizeof(tmp[0])) ? tmp : xmalloc((size_t)r * rows * sizeof(float), "expert scratch");
+        if (gx) gq_matmul(scratch, xg + (size_t)first[j] * H, q + (size_t)o0 * gq_row_bytes(gxt[0], H), gxt[0], r, H, rows);
+        else matmul_mxfp4(scratch, xg + (size_t)first[j] * H, q + (size_t)o0 * (H / 2), s + (size_t)o0 * (H / 32), r, H, rows);
+        for (int i = 0; i < r; i++) {
+            float *dst = u + (size_t)(first[j] + i) * MI + o0;
+            for (int o = 0; o < rows; o++) dst[o] = relu2(scratch[(size_t)i * rows + o]);
+        }
+        if (scratch != tmp) free(scratch);
+    }
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int task = 0; task < nw * down_blocks; task++) {
+        const int j = which ? which[task / down_blocks] : task / down_blocks, blk = task % down_blocks, r = first[j + 1] - first[j];
+        if (!r) continue;
+        const int o0 = blk * BLOCK_ROWS, rows = H - o0 < BLOCK_ROWS ? H - o0 : BLOCK_ROWS;
+        const uint8_t *q = gx ? slots[j]->part[1] : slots[j]->part[2], *s = gx ? NULL : slots[j]->part[3];
+        float tmp[4 * 256];
+        float *scratch = r * rows <= (int)(sizeof(tmp) / sizeof(tmp[0])) ? tmp : xmalloc((size_t)r * rows * sizeof(float), "expert scratch");
+        if (gx) gq_matmul(scratch, u + (size_t)first[j] * MI, q + (size_t)o0 * gq_row_bytes(gxt[1], MI), gxt[1], r, MI, rows);
+        else matmul_mxfp4(scratch, u + (size_t)first[j] * MI, q + (size_t)o0 * (MI / 2), s + (size_t)o0 * (MI / 32), r, MI, rows);
+        for (int i = 0; i < r; i++)
+            memcpy(d + (size_t)(first[j] + i) * H + o0, scratch + (size_t)i * rows, (size_t)rows * sizeof(float));
+        if (scratch != tmp) free(scratch);
+    }
+}
+
+#ifdef COLI_CUDA
+/* the card's half of a group: jobs[] index the group's lists (ids, slots, first); a resident's slot
+ * is the card's already, a streamed one's took the least recently used slot of the step's
+ * (gslot), its RAM bytes copied there first */
+typedef struct {
+    Model *m; const int *jobs; int nj; Slot *const *slots; const int *gslot; const int *first;
+    const float *xg; float *u; float *d; int *failed; double ms;
+} GWork;
+static void *gt_work(void *arg) {
+    GWork *w = (GWork *)arg;
+    const double t0 = now_s();
+    const int H = w->m->c.hidden, MI = w->m->c.moe_inter;
+    for (int k = 0; k < w->nj; k++) {
+        const int j = w->jobs[k];
+        GSlot *g = &g_gt.s[w->gslot[j]];
+        const Slot *src = w->slots[j];
+        if (src) {   /* streamed: its bytes from the RAM slot to the card's */
+            Slot *ps = (Slot *)src;
+            if (g_gt.pin && !ps->pinned) ps->pinned = coli_cuda_host_register(ps->buf, ergo_slot_bytes(w->m)) ? 1 : -1;
+            if (!coli_cuda_tensor_overwrite(g->up, src->part[0], NULL) || !coli_cuda_tensor_overwrite(g->down, src->part[1], NULL)) {
+                w->failed[j] = 1; continue;
+            }
+            g_gt.streamed++;
+            g_gt.stream_bytes += (uint64_t)coli_cuda_tensor_bytes(g->up) + coli_cuda_tensor_bytes(g->down);
+        } else g_gt.res_hits++;
+        const int r = w->first[j + 1] - w->first[j];
+        if (!r) continue;
+        float *u = w->u + (size_t)w->first[j] * MI, *d = w->d + (size_t)w->first[j] * H;
+        ColiCudaTensor *tu = g->up, *td = g->down;
+        if (!coli_cuda_matmul(&tu, u, w->xg + (size_t)w->first[j] * H, NULL, NULL, g_gt.fmt[0], r, H, MI, g_cu_dev, 0)) { w->failed[j] = 1; continue; }
+        for (size_t i = 0; i < (size_t)r * MI; i++) u[i] = relu2(u[i]);
+        if (!coli_cuda_matmul(&td, d, u, NULL, NULL, g_gt.fmt[1], r, MI, H, g_cu_dev, 0)) w->failed[j] = 1;
+    }
+    w->ms = (now_s() - t0) * 1e3;
+    return NULL;
+}
+/* A group on the card and the CPU together: ids[0..nr) the card's residents (slots NULL), then nb
+ * experts with their bytes in RAM; of those the share the card streams goes to it, the busiest
+ * first in a prompt (the card's GEMM takes rows the CPU's GEMV does not), the rest to the CPU. */
+static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int nb, int n, const int *first,
+                     const float *xg, float *u, float *d) {
+    const int E = m->c.n_experts, all = nr + nb, phase = n > 1;
+    int gslot[4096 + 256], jobs[4096 + 256], cpu[4096 + 256], failed[4096 + 256];
+    int nj = 0, nc = 0;
+    const uint64_t stamp = ++g_gt.clock;
+    for (int j = 0; j < nr; j++) {
+        gslot[j] = g_gt.map[li * E + ids[j]];
+        g_gt.s[gslot[j]].used = stamp; jobs[nj++] = j;
+    }
+    int ns = (int)(g_gt.share[phase] * (float)nb + 0.5f);
+    if (ns > g_gt.n - nr) ns = g_gt.n - nr;
+    /* which of the RAM experts: in a prompt the ones with the most rows */
+    int order[4096 + 256];
+    for (int j = 0; j < nb; j++) order[j] = nr + j;
+    if (phase)
+        for (int a = 1; a < nb; a++) {
+            int v = order[a], rv = first[v + 1] - first[v], q = a - 1;
+            while (q >= 0 && first[order[q] + 1] - first[order[q]] < rv) { order[q + 1] = order[q]; q--; }
+            order[q + 1] = v;
+        }
+    for (int k = 0; k < nb; k++) {
+        const int j = order[k];
+        if (k < ns) {   /* the least recently used slot no job of this step holds */
+            int best = -1; uint64_t old = UINT64_MAX;
+            for (int si = 0; si < g_gt.n; si++) if (g_gt.s[si].used < stamp && g_gt.s[si].used < old) { old = g_gt.s[si].used; best = si; }
+            if (best >= 0) {
+                GSlot *g = &g_gt.s[best];
+                if (g->key >= 0) g_gt.map[g->key] = -1;
+                g->key = li * E + ids[j]; g->used = stamp; g_gt.map[g->key] = best;
+                gslot[j] = best; jobs[nj++] = j;
+                continue;
+            }
+        }
+        cpu[nc++] = j;
+    }
+    memset(failed, 0, sizeof(int) * (size_t)all);
+    GWork w = {m, jobs, nj, slots, gslot, first, xg, u, d, failed, 0};
+    pthread_t th;
+    const int threaded = nj > 0 && nc > 0 && pthread_create(&th, NULL, gt_work, &w) == 0;
+    if (nj > 0 && !threaded) gt_work(&w);
+    const double t0 = now_s();
+    if (nc) cpu_experts(m, li, slots, cpu, nc, first, xg, u, d);
+    const double tc = (now_s() - t0) * 1e3;
+    if (threaded) pthread_join(th, NULL);
+    const double tw = (now_s() - t0) * 1e3 - tc;
+    g_gt.gpu_ms += w.ms; g_gt.cpu_ms += tc; g_gt.wait_ms += tw > 0 ? tw : 0;
+    /* the share: more to the card when it waited for the CPU, less when the CPU waited for it */
+    if (nj > nr && nc > 0) {
+        float *sh = &g_gt.share[phase];
+        if (w.ms < 0.85 * tc) *sh += 0.04f; else if (w.ms > 1.15 * tc) *sh -= 0.04f;
+        if (*sh < 0.f) *sh = 0.f;
+        if (*sh > 1.f) *sh = 1.f;
+    }
+    /* what the card could not do: the CPU, its bytes into RAM first for a resident */
+    int nf = 0, fj[4096 + 256];
+    for (int k = 0; k < nj; k++) {
+        const int j = jobs[k];
+        if (!failed[j]) continue;
+        GSlot *g = &g_gt.s[gslot[j]];
+        if (g->key >= 0) g_gt.map[g->key] = -1;
+        g->key = -1; g->used = 0;
+        g_gt.fails++;
+        if (!slots[j]) { Slot *one[1]; experts_ensure(m, li, &ids[j], 1, one); slots[j] = one[0]; }
+        fj[nf++] = j;
+    }
+    if (nf) cpu_experts(m, li, slots, fj, nf, first, xg, u, d);
+}
+#endif
+
 /* The CPU's routed experts: every (row, choice) pair of sel runs its expert, up,
  * relu^2, down, then the expert's own RMSNorm; pair i's output lands in y at row i.
  * Each group of resident experts runs in two parallel passes (up of every expert,
@@ -1016,57 +1255,47 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
     free(seen);
     const int cap = m->cache[li].cap;
     int *pair = xmalloc((size_t)n * K * sizeof(int), "pairs");       /* group order -> (row, choice) */
-    int *first = xmalloc((size_t)(cap + 1) * sizeof(int), "expert pair offsets");
     float *xg = xmalloc((size_t)n * K * H * sizeof(float), "expert inputs");
     float *u = xmalloc((size_t)n * K * MI * sizeof(float), "expert up");
     float *d = xmalloc((size_t)n * K * H * sizeof(float), "expert down");
-    const int BLOCK_ROWS = 256;
-    const int gx = m->gx, *gxt = gx ? m->gx_t + 2 * li : NULL;   /* a GGUF's types: up, down */
-    Slot *slots[4096];
-    for (int b = 0; b < nu; b += cap) {
-        const int nb = nu - b < cap ? nu - b : cap;
-        experts_ensure(m, li, uni + b, nb, slots);
+    /* the card's residents (the CUDA expert tier) come out of the union: no RAM, no disk */
+    int nres = 0;
+    int *res = xmalloc((size_t)E * sizeof(int), "experts on the card");
+#ifdef COLI_CUDA
+    if (g_gt.n) {
+        int k = 0;
+        for (int j = 0; j < nu; j++) {
+            const int key = li * E + uni[j];
+            if (g_gt.map[key] >= 0) res[nres++] = uni[j]; else uni[k++] = uni[j];
+        }
+        nu = k;
+    }
+#endif
+    int *first = xmalloc((size_t)(cap + nres + 1) * sizeof(int), "expert pair offsets");
+    Slot *slots[4096 + 256];
+    for (int b = 0; b < nu || (b == 0 && nres); b += cap) {
+        const int nb = nu - b < cap ? nu - b : cap, nr = b == 0 ? nres : 0;   /* the residents with the first group */
+        if (nb > 0) experts_ensure(m, li, uni + b, nb, slots + nr);
         double t0 = now_s();
         int total = 0;
-        for (int j = 0; j < nb; j++) {
-            const int e = uni[b + j];
+        for (int j = 0; j < nr + nb; j++) {
+            const int e = j < nr ? res[j] : uni[b + j - nr];
+            if (j < nr) slots[j] = NULL;
             first[j] = total;
             for (int i = 0; i < n * K; i++) if (sel[i] == e) pair[total++] = i;
         }
-        first[nb] = total;
+        first[nr + nb] = total;
         for (int i = 0; i < total; i++)
             memcpy(xg + (size_t)i * H, xn + (size_t)(pair[i] / K) * H, (size_t)H * sizeof(float));
-        const int up_blocks = (MI + BLOCK_ROWS - 1) / BLOCK_ROWS, down_blocks = (H + BLOCK_ROWS - 1) / BLOCK_ROWS;
-        #pragma omp parallel for schedule(dynamic, 1)
-        for (int task = 0; task < nb * up_blocks; task++) {
-            const int j = task / up_blocks, blk = task % up_blocks, r = first[j + 1] - first[j];
-            if (!r) continue;
-            const int o0 = blk * BLOCK_ROWS, rows = MI - o0 < BLOCK_ROWS ? MI - o0 : BLOCK_ROWS;
-            const uint8_t *q = slots[j]->part[0], *s = slots[j]->part[1];
-            float tmp[4 * 256];
-            float *scratch = r * rows <= (int)(sizeof(tmp) / sizeof(tmp[0])) ? tmp : xmalloc((size_t)r * rows * sizeof(float), "expert scratch");
-            if (gx) gq_matmul(scratch, xg + (size_t)first[j] * H, q + (size_t)o0 * gq_row_bytes(gxt[0], H), gxt[0], r, H, rows);
-            else matmul_mxfp4(scratch, xg + (size_t)first[j] * H, q + (size_t)o0 * (H / 2), s + (size_t)o0 * (H / 32), r, H, rows);
-            for (int i = 0; i < r; i++) {
-                float *dst = u + (size_t)(first[j] + i) * MI + o0;
-                for (int o = 0; o < rows; o++) dst[o] = relu2(scratch[(size_t)i * rows + o]);
-            }
-            if (scratch != tmp) free(scratch);
-        }
-        #pragma omp parallel for schedule(dynamic, 1)
-        for (int task = 0; task < nb * down_blocks; task++) {
-            const int j = task / down_blocks, blk = task % down_blocks, r = first[j + 1] - first[j];
-            if (!r) continue;
-            const int o0 = blk * BLOCK_ROWS, rows = H - o0 < BLOCK_ROWS ? H - o0 : BLOCK_ROWS;
-            const uint8_t *q = gx ? slots[j]->part[1] : slots[j]->part[2], *s = gx ? NULL : slots[j]->part[3];
-            float tmp[4 * 256];
-            float *scratch = r * rows <= (int)(sizeof(tmp) / sizeof(tmp[0])) ? tmp : xmalloc((size_t)r * rows * sizeof(float), "expert scratch");
-            if (gx) gq_matmul(scratch, u + (size_t)first[j] * MI, q + (size_t)o0 * gq_row_bytes(gxt[1], MI), gxt[1], r, MI, rows);
-            else matmul_mxfp4(scratch, u + (size_t)first[j] * MI, q + (size_t)o0 * (MI / 2), s + (size_t)o0 * (MI / 32), r, MI, rows);
-            for (int i = 0; i < r; i++)
-                memcpy(d + (size_t)(first[j] + i) * H + o0, scratch + (size_t)i * rows, (size_t)rows * sizeof(float));
-            if (scratch != tmp) free(scratch);
-        }
+#ifdef COLI_CUDA
+        if (g_gt.n) {
+            const int *grp = nr ? res : NULL;
+            int ids[4096 + 256];
+            for (int j = 0; j < nr + nb; j++) ids[j] = j < nr ? grp[j] : uni[b + j - nr];
+            gt_split(m, li, ids, slots, nr, nb, n, first, xg, u, d);
+        } else
+#endif
+        cpu_experts(m, li, slots, NULL, nb, first, xg, u, d);
         /* each pair's output through its expert's RMSNorm, into its (row, choice) place */
         #pragma omp parallel for schedule(static)
         for (int i = 0; i < total; i++) {
@@ -1075,7 +1304,7 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
         }
         m->t_expert += now_s() - t0;
     }
-    free(first); free(xg); free(u); free(d); free(pair); free(uni);
+    free(first); free(xg); free(u); free(d); free(pair); free(uni); free(res);
 }
 
 /* Route every row, run the chosen experts, add each row's in its own routing order,
@@ -1897,5 +2126,13 @@ int main(int argc, char **argv) {
             (unsigned long long)m->hits, (unsigned long long)m->miss, m->bytes_read / 1e6, rss_gb(),
             m->t_disk, m->t_disk > 0 ? m->bytes_read / 1e9 / m->t_disk : 0.0, m->t_expert, m->t_attn,
             total - m->t_disk - m->t_expert - m->t_attn);
+#ifdef COLI_CUDA
+    if (g_gt.n)
+        fprintf(stderr, "[ergo] CUDA expert tier: %d slots, %llu resident hits, %llu streamed (%.1f GB over the bus), "
+                        "%llu failed; card %.2fs, CPU %.2fs, waited %.2fs for the card; share decode %.2f, prompt %.2f\n",
+                g_gt.n, (unsigned long long)g_gt.res_hits, (unsigned long long)g_gt.streamed, g_gt.stream_bytes / 1e9,
+                (unsigned long long)g_gt.fails, g_gt.gpu_ms / 1e3, g_gt.cpu_ms / 1e3, g_gt.wait_ms / 1e3,
+                g_gt.share[0], g_gt.share[1]);
+#endif
     return 0;
 }
