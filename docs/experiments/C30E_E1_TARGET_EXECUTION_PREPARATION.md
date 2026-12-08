@@ -9,8 +9,8 @@ pinned ordinary CPU and Metal-requested execution, independently qualified.
 Controlled Metal speculation and dynamic backend alternation remain **deferred,
 not qualified**; the normal speculation safety gate is preserved. **E1 remains
 unqualified. No model load, inference-service start, E2 or C31 is authorized
-here.** The proposed 12-launch matrix in §4 has four blocked later-decode
-specs. It does not cover the remaining E1 obligations in §5.
+here.** All 12 proposed specs in §4 pass non-launching validation. The initial
+campaign does not cover the remaining E1 obligations in §5.
 
 ## 1. Accepted fixture evidence
 
@@ -111,7 +111,7 @@ not entered). The CPU gated build links no qpack object and declares
 Frozen `c/qwen36` (`be461e0d…`) and `c/qwen36.c30d` (`f98b16a1…`) remain
 unchanged; the non-gated binary ignored `C30E_QUAL_*` and created no capture.
 
-## 4. Bounded initial ordinary campaign (12 proposed, four blocked, zero authorized)
+## 4. Bounded initial ordinary campaign (12 proposed, zero authorized)
 
 **Bindings.** Snapshot:
 `/Users/creemac/.lmstudio/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ2_XXS.colibri`,
@@ -121,8 +121,12 @@ directory digest `8f9589d91d7b4f41f912d758436205b537055227a8c4ff38b8a2ee8c06774d
 prompt ids, 38 full ids), SHA-256
 `6441dd9832a140f78bda0c51f377fdecf2aa405815dcb32b341f9031fa99964d`. Shape:
 40 layers; attention layers `[3,7,11,15,19,23,27,31,35,39]`; routed layers
-`0..38`; `kv_heads=2`, `head_dim=256`, `kv_bytes=2`, `rec_cells=524288`,
+`0..39`; `kv_heads=2`, `head_dim=256`, `kv_bytes=2`, `rec_cells=524288`,
 `conv_cells=24576`, `vocab=248320`, `experts=256`, `topk=8`, `logit_rows=1`.
+Layer 39 uses CPU IQ2_S gate/up and still emits ordered route IDs and weights:
+see `moe_ex()` in `c/qwen36.c` and the retained `cpu-ordinary.routes` in
+`probe-20261204/comparison/` (1,480 rows across all 40 layers). The spec now
+counts those records as required by the existing all-routed-layer contract.
 
 **Exact configuration per arm.** `OMP_NUM_THREADS=1`, `PPL=1`, `Q36_KV=f16`,
 `COLI_LOOKUP=0`, `Q36_MTP=0`, `Q36_EXP_I8=0`, `COLI_METAL_IQ2_FUSE_GU=0`,
@@ -135,27 +139,27 @@ Metal sets them to `1`. `SNAP` is the bound snapshot. The runner adds
 
 | Cell | End | S / rows | Records / bytes | Arms × repeats | Launches |
 |---|---:|---:|---:|---:|---:|
-| Cold prefill | 8 | 8 / 8 | 1008 / 67,065,024 | CPU + Metal × 2 | 4 |
-| First ordinary decode | 9 | 1 / 1 | 502 / 67,055,860 | CPU + Metal × 2 | 4 |
-| Later ordinary decode (blocked) | 38 | 1 / 1 | 1662 / 67,677,620 | CPU + Metal × 2 | 4 |
-| **Initial campaign proposal** | | | | | **12 proposed; 8 reachable** |
+| Cold prefill | 8 | 8 / 8 | 1024 / 67,065,920 | CPU + Metal × 2 | 4 |
+| First ordinary decode | 9 | 1 / 1 | 504 / 67,055,972 | CPU + Metal × 2 | 4 |
+| Later ordinary decode | 37 | 1 / 1 | 1624 / 67,656,292 | CPU + Metal × 2 | 4 |
+| **Initial campaign proposal** | | | | | **12 proposed; 12 reachable** |
 
 The 12 specs and `index.json` are outside Git under
-`/Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v3/`.
-Non-launching validation passed for all eight end-8/end-9 specs and rejected
-all four end-38 specs: `tf_nll()` consumes
-at most 37 input IDs from this 38-ID scoring sequence because the last ID
-is a label. Earlier checkpoints select the capture end while the same
-teacher-forced process completes the full scoring run. Effective execution
-evidence covers that run and its phases. The verifier must disposition the
-end-38 cell or approve a reachable replacement. Launch form, pending separate
-authorization:
+`/Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v4/`.
+End 37 replaces end 38 using the original frozen prefix: `tf_nll()` consumes
+37 input IDs and scores the 38th as a label. Each capture selects one end
+while the same teacher-forced process completes the full scoring run.
+Effective execution evidence covers that run and its phases.
+`validation.json` binds the 12 spec hashes and confirms the unchanged prefix,
+profiles, repeat wiring and expected shapes. Validation passed without
+launching any spec (2.95 s, minimum free 84%, zero swap growth; observation
+and result files alongside it). Launch form, pending separate authorization:
 
 ```sh
 python3 c/tools/c30e_e1_supervised_runner.py \
-  --spec /Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v3/specs/<spec>.json \
+  --spec /Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v4/specs/<spec>.json \
   --evidence-dir <fresh-private-dir-outside-checkout> \
-  --campaign /Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v3/campaign \
+  --campaign /Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v4/campaign \
   --mode target --target-authorized
 ```
 
@@ -187,11 +191,10 @@ under separate authorization or explicitly dispositioned by independent review.
    waiving reachable shared safety.
 3. Freeze or explicitly mark uncovered: parallel prefill `S>=64`, second prefix,
    reuse procedure, upper-context cell and the C30d evidence obligations.
-4. Approve the [model-reference policy](C30E_E1_MODEL_REFERENCE_POLICY.md) and
-   signed bounds (`margin > 2*B_logit`) before any target result.
-5. Disposition the end-38 cell, then separately authorize the resulting
-   bounded launch list, shared campaign ledger and supervised restoration
-   with before/after hashes.
+4. Approve the [reference option and numerical policy](C30E_E1_MODEL_REFERENCE_POLICY.md#7-reference-assessment-for-the-exact-gguf)
+   and sign the bounds (`margin > 2*B_logit`) before any target result.
+5. Separately authorize the 12-launch v4 list, shared campaign ledger and
+   supervised restoration with before/after hashes.
 6. Decide controlled Metal verify disposition only when separately raised; the
    normal gate stays intact.
 

@@ -11,7 +11,7 @@ from c30e_e1_observation_profile import CPU, FIXED, INFRA, METAL
 from c30e_e1_qual_capture import expected_size
 from c30e_e1_execution import PINNED_BINARIES
 
-ROOT = Path("/Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v3")
+ROOT = Path("/Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v4")
 SPECS = ROOT / "specs"
 CAPS = ROOT / "captures"
 SPECS.mkdir(parents=True, exist_ok=True)
@@ -29,12 +29,13 @@ CAPABILITIES = ["D1_registration_leases", "D2_batched_iq2", "D3_gathered_multi",
                 "shared_metadata_telemetry", "cpu_kv_and_state"]
 SHAPE_BASE = dict(layers=40,
                   attention_layers=[3, 7, 11, 15, 19, 23, 27, 31, 35, 39],
-                  routed_layers=list(range(39)), kv_heads=2, head_dim=256,
+                  # Layer 39 routes IQ2_S on CPU; the writer records it as well.
+                  routed_layers=list(range(40)), kv_heads=2, head_dim=256,
                   kv_bytes=2, rec_cells=524288, conv_cells=24576,
                   vocab=248320, experts=256, topk=8, logit_rows=1)
 CHECKPOINTS = {"prefill08": dict(end=8, rows=8),
                "decode09": dict(end=9, rows=1),
-               "decode38": dict(end=38, rows=1)}
+               "decode37": dict(end=37, rows=1)}
 assert hashlib.sha256(PREFIX.read_bytes()).hexdigest() == PREFIX_SHA
 last_reachable_end = len(json.loads(PREFIX.read_text())["full_ids"]) - 1
 # Second-repeat compare is wired by arm/checkpoint to the first-repeat capture.
@@ -59,9 +60,9 @@ for arm in ("cpu", "metal"):
         for rep in (1, 2):
             cap = CAPS / f"{arm}-{cp}-r{rep}.bin"
             obj = {
-                "run_id": f"ordinary-{arm}-{cp}-r{rep}-20261208-v3",
+                "run_id": f"ordinary-{arm}-{cp}-r{rep}-20261208-v4",
                 "threads": "1",
-                "campaign_id": "ordinary-initial-20261208-v3",
+                "campaign_id": "ordinary-initial-20261208-v4",
                 "campaign_dir": str((ROOT / "campaign").resolve()),
                 "profile": profile,
                 "capture": {"path": str(cap), "spec": shape},

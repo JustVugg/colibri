@@ -15,7 +15,7 @@ hardcoded so the exact commands and evidence layout remain reproducible.
 | `c30e_e1_prep_preserve_fixture_evidence.py` | Copy the fixture evidence into the durable private repository and reconcile manifest, logs and hashes |
 | `c30e_e1_prep_runner_control_specs.py` | Generate bounded model-free control specs for the supervised runner |
 | `c30e_e1_prep_summarize_runner_controls.py` | Summarize runner control results and workspace preservation checks |
-| `c30e_e1_prep_target_specs.py` | Generate the 12 proposed v3 target specs (no launch) with distinct captures, second-repeat compare, campaign IDs, qpack-correct Metal profile and checkpoint reachability in the index. The runner derives execution evidence from its own log. |
+| `c30e_e1_prep_target_specs.py` | Generate the 12 proposed v4 target specs (no launch) for ends 8, 9 and 37, with all 40 routed layers, distinct captures and second-repeat compare. The runner derives execution evidence from its own log. |
 | `c30e_e1_prep_campaign_control_specs.py` | Generate distinct model-free campaign abort/ownership control specs |
 | `c30e_e1_prep_summarize_campaign_controls.py` | Summarize campaign ledger, abort propagation and single-arm ownership checks |
 

@@ -92,16 +92,25 @@ complete E1 coverage; parallel prefill `S>=64`, second prefix, reuse,
 upper-context and C30d obligations remain explicit gaps. No target load or
 service start is authorized.
 
-**Second focused handoff (2026-12-08; pending independent review):** review of
+**Second focused handoff (2026-12-08; subsequently accepted by static review):** review of
 `cc1b4e02` accepted the provenance, rank-margin and coverage corrections. The
 [preparation record](C30E_E1_TARGET_EXECUTION_PREPARATION.md) now documents
 lock-before-ledger ownership, durable terminal verdicts and fail-closed
 interruption, plus execution evidence derived directly from the retained
 engines' monitored process logs. Bounded model-free controls passed; no
 engine rebuild was needed. Eight specs pass non-launching validation; the
-four end-38 specs are blocked because the frozen prefix only reaches end 37.
-The verifier must disposition that cell and the remaining approval decisions
-before any launch. **Zero target launches authorized; E1 remains unqualified.**
+four v3 end-38 specs were blocked because the frozen prefix only reaches end 37.
+
+**Final target-authorization handoff (2026-12-08):** independent static
+review accepted the focused campaign-safety and execution-evidence corrections
+in `a1afa04a`. The [v4 matrix](C30E_E1_TARGET_EXECUTION_PREPARATION.md#4-bounded-initial-ordinary-campaign-12-proposed-zero-authorized)
+uses ends 8, 9 and 37 on the original frozen prefix and counts layer 39's
+CPU IQ2_S route records. All 12 specs passed non-launching validation.
+The [numerical reference assessment](C30E_E1_MODEL_REFERENCE_POLICY.md#7-reference-assessment-for-the-exact-gguf)
+identifies installed upstream llama.cpp CPU `b10809` as the strongest
+independent candidate. Exact-input exports, on-host feasibility and signed
+full-model bounds still need approval. The historical Colibri CPU output is
+regression evidence. **Zero target launches authorized; E1 remains unqualified.**
 
 **Historical resume anchor (2026-12-04; checkout verified at `82f67777`):** branch
 `feature-IQ2_XXS`, HEAD and remote

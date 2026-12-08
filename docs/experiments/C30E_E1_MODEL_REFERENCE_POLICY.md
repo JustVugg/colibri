@@ -26,7 +26,7 @@ Two distinct reference artifacts must not be conflated:
 Before any target result, freeze and sign: tokenizer, weight and snapshot
 identities, exact input IDs from the reviewed prefix, seed, context and
 thread/FMA settings, f16 logical-KV semantics, the checkpoint list
-(`end = 8, 9, 38`), capture shape, and the bound-derivation report of §3.
+(`end = 8, 9, 37`), capture shape, and the bound-derivation report of §3.
 Bounds are computed from `R` and its reconstruction, **never** from observed
 CPU-versus-Metal differences. Retrofitting a bound after measurement fails that
 row.
@@ -104,6 +104,98 @@ pass the Metal arm.
    unresolved, E1 remains blocked.
 6. Decide controlled Metal verify separately; normal Metal lookup/MTP refusal
    remains in force either way.
+
+## 7. Reference assessment for the exact GGUF
+
+**Preferred independent candidate: the installed upstream llama.cpp CPU
+runtime.** `/opt/homebrew/Cellar/llama.cpp/0.4.0/` identifies itself as
+build `b10809`, commit `5266f24da75dc449bd56cbed7addb9c8e4a6a73e`. Its
+[Qwen35 MoE graph](https://github.com/ggml-org/llama.cpp/blob/5266f24da75dc449bd56cbed7addb9c8e4a6a73e/src/models/qwen35moe.cpp)
+handles the 40-layer 35B-A3B trunk, DeltaNet, full attention and MoE,
+and separates NextN/MTP execution. The
+[GGML CPU type table](https://github.com/ggml-org/llama.cpp/blob/5266f24da75dc449bd56cbed7addb9c8e4a6a73e/ggml/src/ggml-cpu/ggml-cpu.c)
+has a native IQ2_XXS dot path. This is an independent graph, tokenizer
+implementation and evaluator relative to `qwen36.c`, with shared GGUF
+semantics and quantization tables. It is a cross-implementation reference,
+not a high-precision oracle. The inspected `libllama.0.4.0.dylib` SHA-256 is
+`f89287623f9e23b259c8dc330d2ca026e3053292401c712d1a1e3bcb78266f23`; the
+installed GGML 0.23.0 `libggml-cpu-apple_m4.so` is
+`15b099fb0091042e2d10c4df4660abb9743bee8d9c1d4c062271d771fdc212e8`.
+Pin the actual executable, loaded libraries/backend and export path before
+use; this inspection did not load the model or verify effective CPU dispatch.
+
+The required input is the **single original GGUF**, 11,819,399,456 bytes,
+SHA-256 `627e2b05f83088448e27861ec392d56efc2b178783cae5adfa4ad2d988441203`
+(retained preflight). The Colibri snapshot is link-mode; its separate
+`tokenizer.json` has SHA-256
+`aef33b834eb88f4b341793dea22e04777dad152cc02a144ffb238d15e4d14e10`.
+Verify the embedded GGUF vocabulary and token-ID mapping against the snapshot
+and feed the frozen IDs directly. The preset label `UD-IQ2_XXS` does not mean
+all tensors are IQ2_XXS: the trunk includes other quantizations and the
+ordinary path includes layer 39's IQ2_S routing. Colibri also has default
+dense-weight requantization and activation/reduction choices that can differ
+from GGML on the same input file. Those differences belong in the numerical
+justification; neither implementation should be retuned to make the comparison pass.
+
+| Option | Existing evidence and proper use |
+|---|---|
+| **Upstream llama.cpp CPU, `b10809`** | Best candidate for same-file matched-input inference. Its installed API accepts explicit token IDs via `llama_batch`/`llama_decode` and exposes FP32 predictor rows via `llama_get_logits_ith`, graph callbacks for routing tensors, and sequence serialization for hybrid attention/recurrent state. No retained exact-file, exact-prefix data set covering all three checkpoints was found. Callback availability and a serialized state blob do not establish an aligned full-state export. |
+| **Unsloth llama.cpp, `b11985-mix-c116c32`, source `6f4cc4d72556554a7c137de536e2fbd93fd7f907`** | Installed build with source/package manifest and Qwen35 MoE support. A fallback if the upstream build cannot interpret this exact file, subject to verifying CPU placement and an equivalent offline export. The installed bundle is Metal-profiled; the retained unrelated GLM parity example and presence of `llama-server` do not establish this comparison. LM Studio's llama.cpp backends are the same implementation family and add neither a second independent reference nor matched state evidence. |
+| **Historical Colibri CPU (`qwen36-trace-v16`)** | Strongest local regression comparator on the exact GGUF and frozen prefix. Retained `probe-20261204/comparison/cpu-ordinary.*` shows CPU-only f16, fixed-ID ordinary scoring, 30 scored tokens, 0.578731 nats/token, route records and sampled state; the older `first-divergence/cpu-*.logits` files are individually one 248,320-value row, not a checkpoint series. Same engine ancestry and shared loader/graph/state code mean agreement cannot establish independent full-model correctness. The historical 2/30 CPU/Metal top-choice disagreement remains negative evidence. |
+| **Selected-operation oracle; original Qwen HF/MLX** | `probe-20261204/comparison/first-prefill-authorized-20261204-v1/analysis/oracle.txt` and the [master](C30E_CPU_METAL_EXECUTION_SURVEILLANCE.md) retain independent integer/double checks on real gathered gate/up inputs (nine rows and 4,608 lanes per matrix), plus weighted-sum checks. Use these for the named operations only. Original Qwen BF16 or alternate MLX quantizations can corroborate architecture/tokenizer semantics; their weights and numerical paths differ from this packed GGUF. |
+
+**Practical feasibility.** This Mac has an Apple M4 and 16 GiB of unified
+memory. The GGUF alone is 11.01 GiB on disk; mmap and sparse expert access make
+a short sequential CPU replay plausible, but file size is neither resident
+memory nor a prediction of peak footprint, page-in rate or duration. A
+read-only host snapshot was 84% free and 0 MiB swap. The historical Colibri
+CPU run reported 4.45 GB peak RSS and 9.0 s for scoring in the cited log;
+Colibri's streamed expert path does not predict llama.cpp's envelope. For any
+separately approved reference collection, use one process/model at a time,
+CPU-only mmap without `mlock`, a short pinned context, f16 K/V, pinned CPU
+and batch threads, no warmup, offload, prompt reuse, sampling or speculation.
+Require the existing target admission (free ≥40%, absolute swap ≤2600 MiB)
+and stop gates (free <20%, absolute swap >2900 MiB, >120 s, missing readings,
+device/queue error, mismatch or uncertain restoration). If the reference cannot
+meet them, leave the local reference blocked; evidence from a higher-memory host
+would require separate approval and a pinned CPU arithmetic configuration.
+
+**Smallest defensible acceptance procedure (pending approval):**
+
+1. The verifier binds the exact GGUF, vocabulary, prefix, reference source and
+   runtime hashes. Confirm an existing offline export can return every required
+   raw row and map state/layout semantics. Stock `llama-debug --save-logits`
+   can provide a useful end-8 logit cross-check if its printed prompt IDs
+   match exactly; it tokenizes text and decodes a single batch, so a
+   9- or 37-token debug prompt does not reproduce 8-then-1 prefill/decode
+   boundaries. `llama-perplexity --save-all-logits` writes quantized
+   log-probabilities in its PPL chunk schedule, not the raw FP32 predictor
+   rows. Interactive text, API top-logprobs, and opaque state hashes are
+   insufficient. If no existing approved export can provide a row, mark it
+   blocked; this assessment adds no exporter or engine.
+2. If the export and envelope are approved, collect **two separately authorized
+   reference replays**, each covering all three ends in one history. Feed the
+   eight prompt IDs as one batch, then the original continuation IDs one at a
+   time through ID index 36; ID index 37 is the final scoring label. Compare
+   the predictor after each selected end (`end−1` index), ordered routes and
+   weights for the relevant forward rows across all 40 trunk layers, and
+   logical f16 K/V plus DeltaNet recurrence and conv state at ends 8, 9 and 37.
+   Align K/V axis, position and rounding semantics, and recurrent layout/head
+   order before evaluating any difference. A raw native-state byte comparison
+   across implementations has no acceptance meaning.
+3. Use the two references to estimate reference repeatability and reuse the
+   existing selected-operation oracle. The verifier must sign a justified
+   full-model numerical/state budget and margin policy **before** target
+   measurements. Reference repeatability does not measure reference bias,
+   and the selected gate/up oracle does not by itself justify a full-graph
+   `Q` or `Q_state`. If a defensible bound or an aligned export is unavailable,
+   keep numerical, discrete and live-state qualification blocked. A separately
+   labeled historical regression result may still be useful evidence.
+4. Only with separate target authorization, apply the pre-approved checks to
+   the two pinned arms independently. Keep within-arm exact-repeat evidence
+   separate from reference agreement, report failures and unresolved margins,
+   and retain the existing wider coverage gaps. The reference replays do not
+   change the proposed 12 target launches.
 
 **Disposition: policy proposed; no tolerance approved; E1 unqualified. Stop for
 independent architectural review.**
