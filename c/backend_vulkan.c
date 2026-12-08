@@ -1304,7 +1304,23 @@ static int alloc_buf_mt_q(size_t bytes, VkBuffer *buf, VkDeviceMemory *mem, void
         .priority = G.prio};
     if (G.has_prio) ai.pNext = &pri;
 #endif
-    const VkResult ar = vkAllocateMemory(G.dev, &ai, NULL, mem);
+    VkResult ar = vkAllocateMemory(G.dev, &ai, NULL, mem);
+    /* The host-visible device memory full: on a card without Resizable BAR a window of a few hundred MiB
+     * that another process can take whole (a browser, the compositor). The system memory the card reads
+     * over PCIe (the tier's host pool's type) instead: a scratch there costs a little speed, where the
+     * refusal stopped the expert batch for good and sent every expert to the CPU (#3330). */
+    if ((ar == VK_ERROR_OUT_OF_DEVICE_MEMORY || ar == VK_ERROR_OUT_OF_HOST_MEMORY) && memtype == G.memtype &&
+        G.memtype_sys >= 0 && (uint32_t)G.memtype_sys != memtype) {
+        const int ms = vk_bind_type(0, G.phys, req.memoryTypeBits, (uint32_t)G.memtype_sys);
+        if (ms >= 0 && ms != mt) {
+            ai.memoryTypeIndex = (uint32_t)ms;
+            ar = vkAllocateMemory(G.dev, &ai, NULL, mem);
+            static int said;
+            if (ar == VK_SUCCESS && !said++)
+                fprintf(stderr, "[VK] the host-visible device memory refused %.1f MiB: that scratch and the next ones "
+                                "the window refuses go to system memory the device reads over PCIe\n", bytes / 1048576.0);
+        }
+    }
     if (ar != VK_SUCCESS) {
         if (!quiet || (ar != VK_ERROR_OUT_OF_DEVICE_MEMORY && ar != VK_ERROR_OUT_OF_HOST_MEMORY))
             fprintf(stderr, "[VK] vkAllocateMemory failed: %d\n", ar);
@@ -3631,7 +3647,18 @@ static int alloc_hostvis_d2(size_t bytes, VkBuffer *buf, VkDeviceMemory *mem, vo
     if (mt < 0) { vkDestroyBuffer(G2.dev, *buf, NULL); *buf = VK_NULL_HANDLE; *mem = VK_NULL_HANDLE; return 0; }
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = req.size, .memoryTypeIndex = (uint32_t)mt};
-    VKCHECK(vkAllocateMemory(G2.dev, &ai, NULL, mem), "d2 vkAllocateMemory");
+    VkResult ar = vkAllocateMemory(G2.dev, &ai, NULL, mem);
+    if ((ar == VK_ERROR_OUT_OF_DEVICE_MEMORY || ar == VK_ERROR_OUT_OF_HOST_MEMORY) && memtype == G2.memtype) {
+        /* the second card's host-visible window full: its system memory, as alloc_buf_mt_q's */
+        const int sys = pick_memtype_sys(G2.phys, req.memoryTypeBits);
+        const int ms = sys >= 0 ? vk_bind_type(1, G2.phys, req.memoryTypeBits, (uint32_t)sys) : -1;
+        if (ms >= 0 && ms != mt) { ai.memoryTypeIndex = (uint32_t)ms; ar = vkAllocateMemory(G2.dev, &ai, NULL, mem); }
+    }
+    if (ar != VK_SUCCESS) {
+        fprintf(stderr, "[VK] d2 vkAllocateMemory failed: %d\n", ar);
+        vkDestroyBuffer(G2.dev, *buf, NULL); *buf = VK_NULL_HANDLE; *mem = VK_NULL_HANDLE;
+        return 0;
+    }
     VKCHECK(vkBindBufferMemory(G2.dev, *buf, *mem, 0), "d2 vkBindBufferMemory");
     if (ptr) VKCHECK(vkMapMemory(G2.dev, *mem, 0, bytes, 0, ptr), "d2 vkMapMemory");
     return 1;
