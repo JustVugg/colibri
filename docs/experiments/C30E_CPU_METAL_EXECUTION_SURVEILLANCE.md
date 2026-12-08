@@ -103,7 +103,7 @@ four v3 end-38 specs were blocked because the frozen prefix only reaches end 37.
 
 **Final target-authorization handoff (2026-12-08):** independent static
 review accepted the focused campaign-safety and execution-evidence corrections
-in `a1afa04a`. The [v4 matrix](C30E_E1_TARGET_EXECUTION_PREPARATION.md#4-bounded-initial-ordinary-campaign-12-proposed-zero-authorized)
+in `a1afa04a`. The [v4 matrix](C30E_E1_TARGET_EXECUTION_PREPARATION.md#4-bounded-initial-ordinary-campaign-12-authorized-stopped-after-first-attempt)
 uses ends 8, 9 and 37 on the original frozen prefix and counts layer 39's
 CPU IQ2_S route records. All 12 specs passed non-launching validation.
 The [numerical reference assessment](C30E_E1_MODEL_REFERENCE_POLICY.md#7-reference-assessment-for-the-exact-gguf)
@@ -112,7 +112,7 @@ independent candidate. Exact-input exports, on-host feasibility and signed
 full-model bounds still need approval. The historical Colibri CPU output is
 regression evidence. **Zero target launches authorized; E1 remains unqualified.**
 
-**Independent reference collection (2026-12-08; completed, review pending):**
+**Independent reference collection (2026-12-08; accepted and closed):**
 the approved upstream llama.cpp CPU `b10809` candidate completed the second
 monitored exact-input replay after the 64/256 context configuration was
 approved. Both replays exported full logits and all 40 layers' selected
@@ -125,8 +125,32 @@ checkpoint evidence and no inferred tolerance. See the
 [collection](C30E_E1_MODEL_REFERENCE_POLICY.md#8-completed-llamacpp-reference-collection),
 the [end-8 investigation](C30E_E1_MODEL_REFERENCE_POLICY.md#9-offline-investigation-of-the-end-8-disagreement)
 and the [proposed final native acceptance matrix](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md).
-Signed bounds, aligned live-state export and target authorization remain
-blocked. **No Colibri target launch was made or authorized.**
+Signed full-graph bounds and aligned independent live-state export remain
+**unresolved cross-engine research**; they are not prerequisites to collecting
+native execution evidence and are not passed. Strict same-ID is not a native
+alternative gate. Complete native state math, structure and continuation
+remain mandatory; repeatability alone does not prove correctness. The
+leading end-8 candidates are relatively close, but the unfiltered
+full-vocabulary softmax does **not** show a nearly flat distribution or
+qualified native sampling probabilities.
+
+**Authorized native v4 campaign — stopped at its first arm (2026-12-08):**
+read-only candidate/artifact/spec/storage/admission binding passed 112 checks;
+the 12 original launches were authorized only as an initial evidence campaign.
+The one-off launcher selected `/usr/bin/python3` (3.9.6), which lacks
+`os.waitid`. The existing runner spawned the CPU end-8 child, then its
+memory monitor failed before periodic sampling or verified cleanup. The
+campaign left `active.lock` and a `started` row; **1 attempted, 0 valid, 11
+not launched**. The capture is structurally complete (1,024 records /
+67,065,920 bytes) but is **unqualified partial evidence**. The process later
+exited; a subsequent check found no survivor, 77% free and 0 MiB swap, which
+cannot replace missing continuous monitoring or cleanup verification.
+Preserve the failed ledger and private incident evidence; no resumption or
+further target launch is authorized. See
+[preparation §7](C30E_E1_TARGET_EXECUTION_PREPARATION.md#7-read-only-applicability-and-first-arm-safety-incident)
+and the [native acceptance proposal](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md).
+No inference service, production behavior, CCTV placement or speculation gate
+was changed. **E1 remains unqualified.**
 
 **Historical resume anchor (2026-12-04; checkout verified at `82f67777`):** branch
 `feature-IQ2_XXS`, HEAD and remote

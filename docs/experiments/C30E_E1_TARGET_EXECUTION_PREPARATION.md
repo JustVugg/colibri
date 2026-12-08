@@ -1,6 +1,9 @@
-# C30e E1 — ordinary target execution preparation (no target authorized)
+# C30e E1 — ordinary target preparation and stopped v4 campaign
 
-**Status:** preparation and bounded model-free qualification only. The
+**Status:** the 12 v4 specs were authorized for an initial native evidence
+campaign, but its **first attempted arm failed monitoring; 11 were not
+launched**. The original campaign is stopped and no further launch is
+authorized. The
 [master](C30E_CPU_METAL_EXECUTION_SURVEILLANCE.md) remains the decision authority.
 The accepted model-free qualification capture fixture PASS at `72ea960d` is
 recorded in the master and [archived](#1-accepted-fixture-evidence). The
@@ -8,9 +11,12 @@ recorded in the master and [archived](#1-accepted-fixture-evidence). The
 pinned ordinary CPU and Metal-requested execution, independently qualified.
 Controlled Metal speculation and dynamic backend alternation remain **deferred,
 not qualified**; the normal speculation safety gate is preserved. **E1 remains
-unqualified. No model load, inference-service start, E2 or C31 is authorized
-here.** All 12 proposed specs in §4 pass non-launching validation. The initial
-campaign does not cover the remaining E1 obligations in §5.
+unqualified. No *additional* model load, inference-service start, E2 or C31
+is authorized.** All 12 specs passed non-launching validation; read-only
+binding and the incident are recorded in §7. Native evidence collection does
+not require cross-engine numerical bounds, rank equality or aligned independent
+state; these remain unresolved research, not passed. Native mathematical,
+structural and continuation correctness and every safety gate remain mandatory.
 
 ## 1. Accepted fixture evidence
 
@@ -111,7 +117,7 @@ not entered). The CPU gated build links no qpack object and declares
 Frozen `c/qwen36` (`be461e0d…`) and `c/qwen36.c30d` (`f98b16a1…`) remain
 unchanged; the non-gated binary ignored `C30E_QUAL_*` and created no capture.
 
-## 4. Bounded initial ordinary campaign (12 proposed, zero authorized)
+## 4. Bounded initial ordinary campaign (12 authorized, stopped after first attempt)
 
 **Bindings.** Snapshot:
 `/Users/creemac/.lmstudio/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ2_XXS.colibri`,
@@ -142,7 +148,7 @@ Metal sets them to `1`. `SNAP` is the bound snapshot. The runner adds
 | Cold prefill | 8 | 8 / 8 | 1024 / 67,065,920 | CPU + Metal × 2 | 4 |
 | First ordinary decode | 9 | 1 / 1 | 504 / 67,055,972 | CPU + Metal × 2 | 4 |
 | Later ordinary decode | 37 | 1 / 1 | 1624 / 67,656,292 | CPU + Metal × 2 | 4 |
-| **Initial campaign proposal** | | | | | **12 proposed; 12 reachable** |
+| **Original finite campaign** | | | | | **12 authorized; 1 attempted, 0 valid, 11 not launched** |
 
 The 12 specs and `index.json` are outside Git under
 `/Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v4/`.
@@ -153,7 +159,7 @@ Effective execution evidence covers that run and its phases.
 `validation.json` binds the 12 spec hashes and confirms the unchanged prefix,
 profiles, repeat wiring and expected shapes. Validation passed without
 launching any spec (2.95 s, minimum free 84%, zero swap growth; observation
-and result files alongside it). Launch form, pending separate authorization:
+and result files alongside it). Original launch form, **not reusable**:
 
 ```sh
 python3 c/tools/c30e_e1_supervised_runner.py \
@@ -166,7 +172,8 @@ python3 c/tools/c30e_e1_supervised_runner.py \
 Target gate: free ≥40%, **absolute** swap ≤2600 MiB, no stale process, one model
 at a time; stop free <20%, absolute swap >2900 MiB, runtime >120 s, missing
 readings, device/queue error, coverage/correctness mismatch or uncertain
-restoration. Any failed arm or device error aborts the shared campaign.
+restoration. Any failed arm or device error aborts the shared campaign. The
+first CPU prefill attempt failed the monitor before a verdict (§7).
 
 ## 5. Coverage gaps — the 12 launches are not complete E1 coverage
 
@@ -192,17 +199,51 @@ under separate authorization or explicitly dispositioned by independent review.
 3. Freeze or explicitly mark uncovered: parallel prefill `S>=64`, second prefix,
    reuse procedure, upper-context cell and the C30d evidence obligations.
 4. Review the [completed upstream CPU reference collection](C30E_E1_MODEL_REFERENCE_POLICY.md#8-completed-llamacpp-reference-collection)
-   and its [end-8 investigation](C30E_E1_MODEL_REFERENCE_POLICY.md#9-offline-investigation-of-the-end-8-disagreement).
-   Reference repeatability is measured and byte-exact (`D_ref = 0`), but the
-   aligned live-state export is still absent and no full-graph budget or
-   numerical policy is signed. Sign those before any target result.
-   Review the [proposed final native acceptance matrix](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md).
-5. Separately authorize the 12-launch v4 list, shared campaign ledger and
-   supervised restoration with before/after hashes.
+    and its [end-8 investigation](C30E_E1_MODEL_REFERENCE_POLICY.md#9-offline-investigation-of-the-end-8-disagreement).
+    Reference repeatability is exact (`D_ref = 0`); no full-graph bound or
+    aligned independent state export is signed. These are **not** native
+    launch prerequisites, strict same-ID is not an alternative gate and
+    equivalence does not pass. See the [native matrix](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md).
+5. Independently review the §7 interpreter/monitor failure and retained
+    failed campaign lock. Any more target work requires **new** authorization,
+    a compatible interpreter and fresh campaign/evidence paths. Supervised
+    restoration with before/after hashes remains mandatory.
 6. Decide controlled Metal verify disposition only when separately raised; the
    normal gate stays intact.
 
-**Disposition: focused corrections, model-free controls and the two-replay
-reference collection are complete; the final native acceptance matrix is
-proposed, not approved. E1 is unqualified and target execution remains
-unauthorized. Stop for independent architectural review.**
+## 7. Read-only applicability and first-arm safety incident
+
+Before launch, read-only binding passed **112 checks** on the v4 specs,
+source/build manifest and transitive headers, retained binaries and objects,
+execution parser and capture validator, snapshot/prefix, repeat wiring,
+free storage (≥62.41 GiB), fresh output paths and admission (81% free, 0 MiB
+swap). The capture directory was restricted to owner access. The source-backed
+exclusion ledger and hashes are preserved outside Git in
+`target-matrix-20261208-v4/offline-candidate-binding.json` (SHA-256
+`ab73c4b846387189046614b0a6930468b9ffb7d73ab5ae2adfac2b0d6f34510f`).
+Qpack/affine is linked but disabled by absent `QWEN36_QPACK`; layer-wide
+fusion, GPU KV/down, spinner/residency/untracked, cache/int8, CUDA/Vulkan,
+generic async, controlled verify and alternation are not claimed. **Shared**
+backend init, queue, mapping/owner, admission, metadata, counter, retirement
+and drain remain applicable. Gathered D3 and ordinary IQ2 remain required;
+normal speculation refusal stays intact.
+
+The one-off launcher selected Apple Python **3.9.6** by invoking `python3`
+with only system directories on `PATH`. Its `os` lacks `waitid`. The runner
+spawned the CPU end-8 child, then `c30e_e1_memory.py` raised `AttributeError`
+before periodic observations or verified cleanup. The ledger retained one
+unresolved `started` arm and `active.lock`; **no later arm ran**. Private
+`incident-review.json` (SHA-256
+`d0716dd2bdbd87298f2ea1b35df0134a5704e4729a1bc310e659ca2f5ed7f337`)
+binds the process log, sparse memory trace, 0600 capture and later
+process/host readings. Offline validation found the capture structurally
+complete (1,024 records / 67,065,920 bytes), and the child later exited
+without a current survivor. **Neither fact retroactively proves continuous
+resource safety, verified cleanup or effective execution.** There is no
+runner verdict or valid arm. Do not clear the lock, reuse the capture or
+resume the campaign. No service or binary/config/observer replacement
+occurred; any future restoration still needs supervision.
+
+**Disposition: the reference is closed; candidate binding passed offline,
+but the first target arm failed the mandatory monitoring/cleanup evidence
+gate. E1 is unqualified. Stop for independent architectural review.**

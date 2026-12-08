@@ -1,15 +1,16 @@
-# C30e E1 — proposed independent model-reference and numerical acceptance policy
+# C30e E1 — independent reference evidence and unresolved equivalence policy
 
-**Status: proposal for independent architectural review.** Independent review
-approved upstream llama.cpp CPU `b10809` as a reference candidate; §8 records
-the completed two-replay collection and §9 the offline investigation of the
-end-8 disagreement. Reference repeatability is now measured and exact, but no
-model-level numerical bound has been approved. Numeric, discrete and state
-verdicts remain **blocked** until a named verifier signs the applicable items
-in §6 and the missing evidence is available. This policy
-does not qualify a target arm, require cross-backend byte identity, relax the
-existing operation gates, or invent tolerance to accommodate the historical
-2/30 top-choice disagreement. The
+**Status: reference experiment accepted and closed.** Independent review
+accepted both upstream llama.cpp CPU `b10809` replays (§8) and the retained
+end-8 investigation (§9) within their observed scope. Reference repeatability
+is exact, but cross-engine numerical equivalence, rank equivalence and aligned
+independent live-state export remain **unresolved research obligations**, not
+prerequisites to *collecting native target evidence*. No cross-engine
+numerical, discrete or state-equivalence verdict is passed. Native logical
+state correctness requires structural, mathematical and continuation evidence;
+within-backend repeatability alone does not prove it. No automatic strict
+cross-engine token-identity gate or fitted tolerance is permitted. This policy
+does not qualify a target arm or relax existing operation/safety gates. The
 [master](C30E_CPU_METAL_EXECUTION_SURVEILLANCE.md) governs safety and authority;
 the [ordinary handoff](C30E_E1_ORDINARY_READINESS.md) defines the scope.
 
@@ -24,16 +25,15 @@ Two distinct reference artifacts must not be conflated:
   live state or token decisions.
 - The **full-model independent reference `R`** is a separately reviewed CPU
   implementation with a hash-bound source/object/report identity, distinct from
-  the test binary's own CPU result. It is required for the numerical, decision
-  and live-state rows of §2.
+  the test binary's own CPU result. It supports comparative observations, not
+  mathematical authority or mandatory native campaign admission.
 
-Before any target result, freeze and sign: tokenizer, weight and snapshot
-identities, exact input IDs from the reviewed prefix, seed, context and
-thread/FMA settings, f16 logical-KV semantics, the checkpoint list
-(`end = 8, 9, 37`), capture shape, and the bound-derivation report of §3.
-Bounds are computed from `R` and its reconstruction, **never** from observed
-CPU-versus-Metal differences. Retrofitting a bound after measurement fails that
-row.
+Before a **native target launch**, bind tokenizer, weight and snapshot
+identities, exact input IDs, effective settings, f16 logical-KV semantics,
+checkpoints (`end = 8, 9, 37`), capture shape and safety/execution procedure.
+The §3 bound report is required only **before claiming bounded cross-engine
+equivalence**, not before native evidence collection. Retrofitting a bound to
+observed differences cannot pass the equivalence row.
 
 ## 2. Five separate verdicts
 
@@ -41,13 +41,14 @@ row.
 |---|---|---|---|
 | **Mathematical correctness** | Is each named arithmetic operation correct on the recorded packed inputs? | Selected-operation integer/high-precision double oracle on actual codes/scales; existing per-case IQ2 integer `max_norm ≤ 1e-5`, f32 `≤ 0.01`, byte-identical batch-one, and the sole approved 256×1 exception unchanged; each backend judged separately. This row does **not** substitute for the full-model reference | Any new kernel tolerance, transfer of IQ2 limits to other operations, missing selected-operation oracle, or unexplained full-model divergence |
 | **Pinned repeatability** | Does one pinned arm repeat byte-exactly? | Two same-build/config/shape executions per arm and checkpoint with **zero** mismatches in full capture (all headers/payloads) and committed tokens; runner `--compare` enforces whole-file SHA-256 equality of two distinct captures | Any mismatch fails the advertised byte-reproducibility claim; never converted into a tolerance |
-| **Matched-input numerical comparison** | Do full logits match `R` at the same checkpoints? | Finite full logits for every predictor row; per-logit and normalized error within the pre-registered, reference-derived bound of §3 | Non-finite or missing logits, bound not signed before run, or bound chosen to fit historical disagreement |
-| **Discrete decisions** | Are routing and token decisions exactly correct? | Selected expert IDs and their order at every routed layer/row, token IDs, positions, accepted order and sampling metadata equal `R` **exactly** for both arms independently | Any mismatch is a fail; when each logit is bounded independently by `B_logit`, a top-1/top-2 margin in `R` not greater than `2·B_logit` makes that checkpoint `unresolved`, not a pass |
-| **Live-state integrity** | Is all live state present and correct? | Complete logical live K and V rows (f16) and every DeltaNet rec/conv cell; exact 18-field shape and record count; within-arm byte identity across repeats; cross-arm/state values within pre-registered state bounds from §4; no allocated-capacity, hash or sparse slice substituted | Missing/non-finite/truncated record, coverage mismatch, or cross-arm byte identity demanded as a pass criterion |
+| **Independent numerical observation** | What differs from `R` at matched checkpoints? | Preserve finite full logits and report raw per-logit and aggregate differences without a pass claim; §3 applies only to a separately claimed bounded cross-engine equivalence | Missing/non-finite rows invalidate the observation; unsigned or fitted bounds cannot establish equivalence but do not prohibit native collection |
+| **Native discrete/transaction integrity** | Are routing, committed tokens, positions and state transitions valid? | Validate ordered IDs/weights, native sequence, accepted order and metadata under the pinned native contract; preserve cross-engine differences as observations | Native invalid IDs/order, corrupted positions/transactions or unexplained within-backend instability fail; a different `R` token alone does not |
+| **Native live-state integrity** | Is all logical state present and correct? | Complete logical K/V (f16) and every DeltaNet rec/conv cell, exact shape/count, within-arm repeatability **and** mathematical/structural/continuation validation; no capacity/hash/sparse substitute | Missing/non-finite/truncated state, invalid continuation or proven defect fail; no aligned reference export is **not** evidence of a native defect |
 
 ## 3. Logit bound derivation — no invented slack
 
-For each frozen checkpoint, run `R` twice under its own pinned settings and
+**Conditional research method, not native campaign admission.** For each
+frozen checkpoint, run `R` twice under its own pinned settings and
 measure `D_ref = max_v |R1[v] − R2[v]|` over the full vocabulary. Independently
 reconstruct the selected packed operations in high precision and obtain a
 reviewer-signed propagation bound `Q` for the same codes, scales, reduction
@@ -67,14 +68,14 @@ order and f16 KV semantics. Pre-register:
 
 The historical 2/30 cross-backend top-choice disagreement is evidence against
 an unqualified strict interchangeability claim. It is recorded, **not** used to
-raise `B_logit`. If a reviewer wishes to approve a different model-level policy,
-its reference, budget, margins, state/continuation and discrete-decision rules
-must be justified and signed **before** new measurements; absent that, these
-verdicts stay `blocked`.
+raise `B_logit`. Any later cross-engine equivalence claim needs a justified,
+independently signed budget and decision rules; absent that, **equivalence**
+stays unresolved. Native collection and native defect criteria do not wait.
 
 ## 4. State bound derivation
 
-Apply the §3 method cell-by-cell to live K/V and DeltaNet rec/conv arrays:
+**Conditional cross-engine state research only.** Apply the §3 method
+cell-by-cell to live K/V and DeltaNet rec/conv arrays:
 `B_state = max(2·D_ref_state, Q_state)` from two reference runs and the signed
 high-precision reconstruction of the same state cells, per layer/position.
 Compare CPU-to-`R` and Metal-to-`R` independently. Cross-backend state
@@ -85,29 +86,32 @@ uncovered).
 
 ## 5. Cross-backend scope
 
-Pinned CPU and Metal-requested arms are independently compared with `R`; each
-must satisfy its own declared mathematical, numerical, decision and state
-rows. Cross-backend output/state comparisons remain an E1 evidence obligation,
-but strict cross-backend interchangeability is **not** presumed or required by
-this policy. Dynamic CPU↔Metal alternation remains deferred, and preserving the
-normal speculation safety gate is unconditional. A `METAL=0` binary, flag-only
-arm, silent CPU fallback, missing terminal/consumer or excluded entry cannot
-pass the Metal arm.
+Pinned CPU and Metal-requested arms must each satisfy applicable **native**
+mathematical, repeatability, state, execution and safety rows. Compare with `R`
+offline as diagnostic research; do not impose byte, rank or top-token equality
+as native gates or dismiss a demonstrated native defect. Cross-engine
+equivalence and aligned independent state remain unresolved, not passed.
+Dynamic CPU↔Metal alternation remains deferred; the normal speculation safety
+gate is unconditional. A `METAL=0` binary, flag-only arm, silent CPU fallback,
+missing terminal/consumer or excluded entry cannot pass the Metal arm.
 
-## 6. Exact decisions required before any target run
+## 6. Decisions separated by authority
 
-1. Name the independent verifier; bind the full-model reference implementation
-   and separately bind the selected-operation oracle, with hash/source/object
-   identities and reports.
-2. Sign the frozen prefix/checkpoint list and capture-shape manifest.
-3. Sign `D_ref`, `Q`, `B_logit`, `B_norm`, aggregate rule and the sufficient
-   rank-margin rule `margin > 2·B_logit` before measurement.
-4. Sign per-cell `D_ref_state`, `Q_state`, `B_state` and continuation semantics.
-5. Decide the disposition of the known 2/30 top-choice disagreement and whether
-   strict cross-backend model equivalence remains mandatory; if mandatory and
-   unresolved, E1 remains blocked.
-6. Decide controlled Metal verify separately; normal Metal lookup/MTP refusal
-   remains in force either way.
+1. Before a native launch: bind the candidate, selected-operation oracle's
+   exact tested scope, frozen prefix/shape, pinned profiles/exclusions,
+   mandatory safety, runner and restoration. No cross-engine full-graph
+   budget, rank or aligned reference state is required to **collect** data.
+2. For native closure: establish applicable operation math, within-backend
+   repeatability, complete logical state integrity through mathematical,
+   structural and continuation evidence, actual dispatch/consumer, ownership,
+   C30d/privacy, accounting and resource safety. No repeatability-only or
+   cross-engine agreement shortcut.
+3. For a later **cross-engine equivalence claim only**: appoint a verifier,
+   sign `Q`, `B_logit`, `B_norm`, aggregate/margin policy and, if state is
+   claimed, aligned cells and `Q_state`/`B_state`. No strict same-ID default
+   or fitted tolerance; retain the 2/30 and end-8 observations.
+4. Controlled Metal verify and dynamic alternation remain deferred; preserve
+   normal Metal lookup/MTP refusal.
 
 ## 7. Reference assessment for the exact GGUF
 
@@ -164,7 +168,8 @@ device/queue error, mismatch or uncertain restoration). If the reference cannot
 meet them, leave the local reference blocked; evidence from a higher-memory host
 would require separate approval and a pinned CPU arithmetic configuration.
 
-**Smallest defensible acceptance procedure (pending approval):**
+**Historical assessment before the accepted collection (not an authorization
+or prerequisite to native evidence):**
 
 1. The verifier binds the exact GGUF, vocabulary, prefix, reference source and
    runtime hashes. Confirm an existing offline export can return every required
@@ -189,17 +194,17 @@ would require separate approval and a pinned CPU arithmetic configuration.
    across implementations has no acceptance meaning.
 3. Use the two references to estimate reference repeatability and reuse the
    existing selected-operation oracle. The verifier must sign a justified
-   full-model numerical/state budget and margin policy **before** target
-   measurements. Reference repeatability does not measure reference bias,
+    full-model numerical/state budget and margin policy **before any
+    cross-engine equivalence claim**, not before native collection. Reference
+    repeatability does not measure reference bias,
    and the selected gate/up oracle does not by itself justify a full-graph
    `Q` or `Q_state`. If a defensible bound or an aligned export is unavailable,
-   keep numerical, discrete and live-state qualification blocked. A separately
-   labeled historical regression result may still be useful evidence.
+    keep **cross-engine equivalence** unresolved; native state integrity still
+    needs its own mathematical, structural and continuation evidence.
 4. Only with separate target authorization, apply the pre-approved checks to
-   the two pinned arms independently. Keep within-arm exact-repeat evidence
-   separate from reference agreement, report failures and unresolved margins,
-   and retain the existing wider coverage gaps. The reference replays do not
-   change the proposed 12 target launches.
+    the two pinned arms independently for diagnostic comparison. Keep within-arm
+    exact-repeat evidence separate from reference agreement, report failures
+    and unresolved margins, and retain wider native coverage gaps.
 
 ## 8. Completed llama.cpp reference collection
 
@@ -293,7 +298,10 @@ probability `0.064548` (NLL `2.740344`). Token **16** is rank 3 with logit
 `12.601105` and probability `0.054167` (NLL `2.915681`). The full top five is
 `34, 68610, 16, 760, 40`, with probabilities `0.064548, 0.055472, 0.054167,
 0.039124, 0.035886`; the 34−16 gap is `0.175338` and the 34−68610 gap is
-`0.151528`. The distribution is nearly flat, so the top choice is a near tie.
+`0.151528`. **Only the leading candidates are relatively close.** These are
+unfiltered full-vocabulary softmax probabilities, **not** qualified native
+sampling probabilities; they do not establish a nearly flat distribution
+over the entire vocabulary.
 
 **Historical Colibri checkpoint files at end 8.** The retained CPU file ranks
 token 16 first (logit `14.806510`) and token 68610 second (`13.973948`), margin
@@ -330,6 +338,10 @@ None of these is established and none supplies a numerical tolerance. A
 proven arithmetic defect, invalid state transition, unexplained within-backend
 instability or unsafe execution would remain disqualifying.
 
-**Disposition:** retain the disagreement as an independent observation. Do not
-infer a bound from the observed gap, the historical disagreement, or the
-affine residual. E1 remains unqualified; no Colibri target launch is authorized.
+**Disposition:** retain the disagreement as independent research evidence.
+Do not infer a bound from the observed gap, historical disagreement or affine
+residual; do not claim equivalence or a native defect from this disagreement
+alone. The reference collection is closed and must not be repeated. Native
+target collection has a separate safety/candidate gate in the
+[preparation record](C30E_E1_TARGET_EXECUTION_PREPARATION.md); E1 remains
+unqualified.
