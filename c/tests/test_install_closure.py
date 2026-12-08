@@ -80,6 +80,29 @@ class InstallClosure(unittest.TestCase):
                     self.assertNotIn("ModuleNotFoundError", result.stderr)
 
 
+    @unittest.skipIf(sys.platform == "win32", "symlinks need privileges on Windows")
+    def test_source_checkout_before_its_build_runs_its_own_tools(self):
+        """No engine next to coli yet, as in a fresh clone: the tools that need none
+        (`coli mirror`, `coli convert`) are this checkout's tools/, not
+        $(PREFIX)/libexec/colibri/tools, which a checkout does not have."""
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp) / "c"
+            checkout.mkdir()
+            shutil.copy2(HERE / "coli", checkout / "coli")
+            for asset in [*HERE.glob("*.py"), *(p for p in pack_python.needed(HERE)
+                                                 if p.parent == HERE and p.suffix != ".py")]:
+                os.symlink(asset, checkout / asset.name)
+            os.symlink(HERE / "tools", checkout / "tools")
+            env = {k: v for k, v in os.environ.items() if k not in ("COLI_ENGINE", "PYTHONPATH")}
+            result = subprocess.run(
+                [sys.executable, str(checkout / "coli"), "mirror", "plan",
+                 "--model", str(Path(tmp) / "model"), "--mirror", str(Path(tmp) / "mirror")],
+                capture_output=True, text=True, env=env, cwd=tmp, timeout=60)
+            output = result.stdout + result.stderr
+            self.assertNotIn("libexec", output)
+            self.assertIn("colibri.partial-mirror.v1", output)
+
+
 @unittest.skipIf(sys.platform == "win32", "make install uses POSIX install")
 @unittest.skipUnless(MAKE and shutil.which("install"), "make and install required")
 class InstalledRuntime(unittest.TestCase):
