@@ -82,9 +82,12 @@ struct ColiCudaTensor {
     int gs;                    /* quant group size; 0 = per-row scales (#334) */
     int ng;                    /* number of scale groups per row = ceil(I/gs) for fmt=4 */
     int row_words;             /* fmt >= 100 (a GGUF's blocks): a row's 32-bit words, zero-padded */
+    float out_scale;           /* fmt >= 100: the matrix's per-tensor scale (a GGUF's <name>.scale) on each output;
+                                * 0 (calloc's) = none (coli_cuda_tensor_set_out_scale) */
     size_t scale_count;        /* scale elements: ue8m0 bytes for fmt=7, floats otherwise */
     int tracked;
     int weights_owned;
+    int view;                  /* coli_cuda_tensor_upload_view: weights and scales are the caller's */
 #ifdef COLI_ANS
     size_t archive_bytes;
     int compressed;
@@ -2358,7 +2361,21 @@ extern "C" const void *coli_cuda_bd_scratch_of(void *stream) {
     return bd_xq_scratch_token((cudaStream_t)stream);
 }
 static int bd_tensor_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st);
+/* the factor on t's outputs: its .scale, 1 without one */
+static inline float bd_oscale(const ColiCudaTensor *t) { return t->out_scale != 0.f ? t->out_scale : 1.f; }
+static int bd_tensor_gemv_body(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st, int *ys_done);
+/* A matrix with a per-tensor scale (e.g. NVFP4 GGUF projections): its products as without it,
+ * then each output times the scale once -- inside the float GEMV's store (NVFP4's decode form), else one
+ * epilogue kernel on the stream after the product. A matrix without one runs exactly as before. */
 static int bd_tensor_gemv(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st) {
+    int done = 0;
+    if (!bd_tensor_gemv_body(ctx, t, y, x, S, st, &done)) return 0;
+    const float s = bd_oscale(t);
+    if (s == 1.f || done) return 1;
+    bd_oscale_launch(y, (long long)S * t->O, s, st);
+    return cuda_ok(cudaGetLastError(), "block scale launch");
+}
+static int bd_tensor_gemv_body(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st, int *ys_done) {
     const bd_u32 *tab = bd_table(ctx);
     if (!tab || ((uintptr_t)x & 15)) return 0;
     /* the float form for every type and every row count: COLI_CUDA_BD_FLOAT=1 (tests), or
@@ -2376,8 +2393,16 @@ static int bd_tensor_gemv(DeviceContext *ctx, ColiCudaTensor *t, float *y, const
         return cuda_ok(cudaGetLastError(), "block mmq launch");
 #endif
     if (!exact && S > BD_GEMV_MAX_S && bd_tensor_gemm(ctx, t, y, x, S, st)) return 1;
-    if (!bd_gemv_launch(y, x, (const bd_u32 *)t->weights, tab, t->fmt, t->I, t->O, t->row_words, S, ctx->smem_optin, exact, st)) return 0;
+    if (!bd_gemv_launch(y, x, (const bd_u32 *)t->weights, tab, t->fmt, t->I, t->O, t->row_words, S, ctx->smem_optin, exact, st,
+                        bd_oscale(t), ys_done)) return 0;
     return cuda_ok(cudaGetLastError(), "block gemv launch");
+}
+/* t's per-tensor scale (fmt >= 100 only, finite and not 0; 1 clears it). 0 when not taken: the
+ * caller keeps the matrix on the host, whose product applies it */
+extern "C" int coli_cuda_tensor_set_out_scale(ColiCudaTensor *t, float s) {
+    if (!t || t->fmt < 100 || !(s == s) || s == 0.f || s > 3.0e38f || s < -3.0e38f) return 0;
+    t->out_scale = s == 1.f ? 0.f : s;
+    return 1;
 }
 /* a block-format tensor in device memory the caller owns (an arena's slot of cap bytes):
  * coli_cuda_tensor_free leaves the memory, and its bytes are counted where it was allocated */
@@ -2406,6 +2431,9 @@ extern "C" int coli_cuda_block_elems(int fmt) { return bd_file_row_bytes(fmt, 25
  * thread_local so the widely-wired upload signature (and the Windows DLL ABI)
  * stays untouched. pin_load uploads in parallel, hence thread_local. */
 static thread_local int g_upload_gs = 0;
+/* coli_cuda_tensor_upload_view's destination, the same way (NULL: cudaMalloc) */
+static thread_local void *g_upload_view_w = nullptr, *g_upload_view_s = nullptr;
+static thread_local size_t g_upload_view_wb = 0, g_upload_view_sb = 0;
 extern "C" int coli_cuda_tensor_upload_g(ColiCudaTensor **tensor,
                                          const void *weights, const float *scales,
                                          int fmt, int I, int O, int device, int gs);
@@ -2447,14 +2475,17 @@ extern "C" int coli_cuda_tensor_upload(ColiCudaTensor **tensor,
         t->ng = (int)fp8_nblk(I);
         t->scale_count = (size_t)fp8_nblk(O) * (size_t)t->ng;
     }
-    if (!cuda_ok(cudaMalloc(&t->weights, t->weight_bytes), "tensor allocation")) {
+    if (g_upload_view_w) {
+        if (t->weight_bytes > g_upload_view_wb) { coli_cuda_tensor_free(t); return 0; }
+        t->weights = g_upload_view_w; t->view = 1;
+    } else if (!cuda_ok(cudaMalloc(&t->weights, t->weight_bytes), "tensor allocation")) {
         coli_cuda_tensor_free(t);
         return 0;
     }
     /* Ownership is a fact of the allocation, not the copy: set it BEFORE the
      * memcpy, or a failed H2D upload frees the tensor while weights_owned is
      * still 0 and free()'s ownership gate leaks the device buffer. */
-    t->weights_owned=1;
+    t->weights_owned=!t->view;
     if (!cuda_ok(cudaMemcpy(t->weights, weights, t->weight_bytes, cudaMemcpyHostToDevice), "tensor upload")) {
         coli_cuda_tensor_free(t);
         return 0;
@@ -2463,7 +2494,11 @@ extern "C" int coli_cuda_tensor_upload(ColiCudaTensor **tensor,
         offset_to_signed_s4<<<(unsigned)((t->weight_bytes+255)/256),256>>>((uint8_t*)t->weights,t->weight_bytes);
         if(!cuda_ok(cudaGetLastError(),"int4 weight conversion")){coli_cuda_tensor_free(t);return 0;}}
     if (!fmt_scale_free(fmt)) {
-        if (!cuda_ok(cudaMalloc(&t->scales, tensor_scale_bytes(t)), "scale allocation") ||
+        if (t->view) {
+            if (!g_upload_view_s || tensor_scale_bytes(t) > g_upload_view_sb) { coli_cuda_tensor_free(t); return 0; }
+            t->scales = static_cast<float *>(g_upload_view_s);
+        }
+        if ((!t->view && !cuda_ok(cudaMalloc(&t->scales, tensor_scale_bytes(t)), "scale allocation")) ||
             !cuda_ok(cudaMemcpy(t->scales, scales, tensor_scale_bytes(t), cudaMemcpyHostToDevice), "scale upload")) {
             coli_cuda_tensor_free(t);
             return 0;
@@ -2486,11 +2521,23 @@ extern "C" int coli_cuda_tensor_upload_g(ColiCudaTensor **tensor,
     g_upload_gs = 0;
     return r;
 }
+extern "C" int coli_cuda_tensor_upload_view(ColiCudaTensor **tensor,
+        const void *weights, const float *scales, int fmt, int I, int O, int device, int gs,
+        void *dev_w, size_t dev_w_bytes, void *dev_s, size_t dev_s_bytes){
+    if (!tensor) return 1;                  /* probe */
+    if (*tensor || !dev_w || fmt >= 100) return 0;   /* never cached-tensor; block formats use upload_at */
+    g_upload_gs = gs>0 ? gs : 0;
+    g_upload_view_w = dev_w; g_upload_view_wb = dev_w_bytes; g_upload_view_s = dev_s; g_upload_view_sb = dev_s_bytes;
+    int r = coli_cuda_tensor_upload(tensor, weights, scales, fmt, I, O, device);
+    g_upload_gs = 0;
+    g_upload_view_w = g_upload_view_s = nullptr; g_upload_view_wb = g_upload_view_sb = 0;
+    return r;
+}
 
 extern "C" int coli_cuda_tensor_overwrite(ColiCudaTensor *t, const void *weights, const float *scales) {
     /* a block-format tensor: its own buffer or an arena's slot (coli_cuda_tensor_upload_at) */
     if (t && weights && t->weights && t->fmt >= 100) { DeviceContext *c = find_ctx(t->device); return select_ctx(c) && bd_rows_copy(t, weights, 0); }
-    if (!t || !weights || !t->weights || !t->weights_owned) return 0;
+    if (!t || !weights || !t->weights || !(t->weights_owned || t->view)) return 0;
 #ifdef COLI_ANS
     if (t->compressed) return 0;            /* archive bytes, not a weight buffer of this size */
 #endif
@@ -4045,7 +4092,7 @@ extern "C" void coli_cuda_tensor_free(ColiCudaTensor *tensor) {
         if (ctx->tensor_bytes >= bytes) ctx->tensor_bytes -= bytes;
     }
     if (tensor->weights&&tensor->weights_owned) cudaFree(tensor->weights);
-    if (tensor->scales) cudaFree(tensor->scales);
+    if (tensor->scales && !tensor->view) cudaFree(tensor->scales);
     for(int i=0;i<tensor->ragged_count;i++)ragged_kv_clear(&tensor->ragged[i]);
     std::free(tensor);
 }
@@ -5726,7 +5773,7 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
     static int on = -1;   /* COLI_CUDA_HCMIX=0: the matmul and the mix apart */
     if (on < 0) { const char *e = getenv("COLI_CUDA_HCMIX"); on = !(e && *e == '0'); }
     DeviceContext *ctx = find_ctx(t->device);
-    if (!on || !select_ctx(ctx) || t->fmt < 100) return -1;
+    if (!on || !select_ctx(ctx) || t->fmt < 100 || bd_oscale(t) != 1.f) return -1;   /* a scale before the sigmoid: apart */
     int tt = hcm_type(t->fmt, t->I);
     if (tt == 22 || tt == 42 || tt == 40 || tt == 16 || tt == 17 || tt == 6 || tt == 7) tt = 0;   /* hcm_gemm's dense types alone */
     if ((tt == 21 || tt == 18 || tt == 29) && !bd_table(ctx)) tt = 0;
@@ -6552,6 +6599,8 @@ extern "C" int coli_cuda_tensor_glu_async(ColiCudaTensor *tg, ColiCudaTensor *tu
     } else if (g_bd_x_same == 2) {
         hcm_half_forget_stream(st, nullptr);
     }
+    /* a scale on either matrix sits inside the silu: the two matmuls (each scaled) and the caller's SwiGLU */
+    if (bd_oscale(tg) != 1.f || bd_oscale(tu) != 1.f) return 0;
 #if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
     {
         DeviceContext *bc = find_ctx(tg->device);
@@ -6597,6 +6646,7 @@ extern "C" int coli_cuda_tensor_gemv_rows_async(ColiCudaTensor *t, const int *id
     const bd_u32 *tab = select_ctx(ctx) ? bd_table(ctx) : nullptr;
     if (!tab || !bd_gemv_rows_launch(y_dev, x_dev, (const bd_u32 *)t->weights, tab, ids_dev, t->fmt, t->I, t->O, t->row_words, n,
                                      ctx->smem_optin, (cudaStream_t)stream)) return 0;
+    bd_oscale_launch(y_dev, n, bd_oscale(t), (cudaStream_t)stream);   /* the listed rows' outputs, scaled as the whole GEMV's */
     return cuda_ok(cudaGetLastError(), "block rows gemv launch");
 }
 /* f32 rows with few outputs for a prompt chunk's rows (Qwen3.8's gated residuals: inject, 4

@@ -1618,9 +1618,9 @@ cuda-dflash-check: backend_cuda.o cuda_chain.o
 	./cuda_dflash_test$(EXE)
 
 # A GGUF's block formats on the device (cuda_bd.cuh): every type's GEMV against the CPU's decoders
-# (tests/cuda_bd_ref.c), a verify's rows, the SwiGLU pass, the tensor cores' rows, and the GEMVs' grid
-# (COLI_CUDA_BD_BLOCKS) to the bit under caps from 1 block to past every row. Needs a GPU; BENCH=1 and
-# BENCH_GRID=1 add timings. The test includes backend_cuda.cu itself.
+# (tests/cuda_bd_ref.c), a verify's rows, the SwiGLU pass, the tensor cores' rows, the GEMVs' grid
+# (COLI_CUDA_BD_BLOCKS) to the bit under caps from 1 block to past every row, and per-tensor scales
+# (SCALED=1). Needs a GPU; BENCH=1 and BENCH_GRID=1 add timings. The test includes backend_cuda.cu itself.
 .PHONY: cuda-bd-check
 cuda-bd-check: tests/test_cuda_bd.cu tests/cuda_bd_ref.c ggml_quants.h backend_cuda.cu backend_cuda.h cuda_bd.cuh blockdec_host.h fp8_format.h backend_gpu_compat.h
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
@@ -1628,7 +1628,7 @@ cuda-bd-check: tests/test_cuda_bd.cu tests/cuda_bd_ref.c ggml_quants.h backend_c
 	# On Windows the link is MSVC's, but gq_matmul_f32's 32 KB stack row makes MinGW gcc emit a stack
 	# probe (___chkstk_ms) that only libgcc defines: link the libgcc the object was compiled against.
 	"$(GPUCC)" $(GPUFLAGS) tests/test_cuda_bd.cu $(if $(filter 1,$(HIP)),-x none) tests/cuda_bd_ref.o $(if $(IS_WIN),"$(shell $(CC) -print-libgcc-file-name)") -o cuda_bd_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
-	./cuda_bd_test$(EXE)
+	$(if $(filter 1,$(SCALED)),SCALED_ONLY=1 )./cuda_bd_test$(EXE)
 
 hip-test:
 	$(MAKE) cuda-test HIP=1
@@ -3768,6 +3768,9 @@ tests/test_qwen36_tier_mxfp4_gpu$(EXE): tests/test_qwen36_tier_mxfp4_gpu.c qwen3
 	@case "$(CUDA_OBJ)" in *backend_*) ;; *) echo "tests/test_qwen36_tier_mxfp4_gpu needs CUDA=1, CUDA_DLL=1 or HIP=1" >&2; exit 1 ;; esac
 	$(CC) $(CFLAGS) $< $(CUDA_OBJ) -o $@ $(LDFLAGS)
 
+# QT_ARENA=1 exact-size slab slots for FP8/int4 experts + copy-mode coldest cache.
+tests/test_qwen36_tier_arena$(EXE): tests/test_qwen36_tier_arena.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
 # Same fake backend, qwen36 below full residency (#2090): cap < n_experts in copy
 # mode, the engine's planar int4 staged as the container's pairs, hits keeping
 # residents warm, the trunk-only cases, and cap == n_experts as before.
@@ -3831,6 +3834,11 @@ tests/test_qwen36_ckpt_same_file_win$(EXE): tests/test_qwen36_ckpt_same_file_win
 # The CUDA dense chain (COLI_CUDA_CHAIN=1, qwen36_cuda_chain.h): logits, state, verify
 # rollback and a lost device against the CPU path, on the fake backend's host-side table.
 tests/test_qwen36_cuda_chain$(EXE): tests/test_qwen36_cuda_chain.c qwen36.c qwen36_tier.c $(VK_OBJ)
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
+
+# A GGUF matrix with a per-tensor .scale placed on the tier with the scale on its tensor,
+# the DeltaNet in_proj of two scales as two tensors, and the chain's logits the CPU's (fake backend).
+tests/test_qwen36_scaled_gguf$(EXE): tests/test_qwen36_scaled_gguf.c qwen36.c qwen36_tier.c $(VK_OBJ)
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
 
 # dnout / attnproj / shexp offered, placed and served from VRAM (fake backend).
