@@ -1344,6 +1344,19 @@ int main(int argc, char **argv) {
             ck(q36_mc_init(&m3) && !g_q36_mc.pick_dev && g_q36_mc.outd->kind == CC_DOWN,
                "Q36_MTP_DUMP set when the head is set up: the logits buffer on the host, as before");
             unsetenv("Q36_MTP_DUMP");
+            /* a mixed container (convert_qwen36.py --down-bits): int4 gate/up, int8 down. Below the
+             * block formats the backend's MoE kernels read all three in one format: the head stays off */
+            uint8_t *q4 = calloc((size_t)D * INTER / 2, 1); float *sg = calloc(INTER * (D / 64), sizeof(float));
+            for (int e = 0; e < E; e++) {
+                p->eg[e].q4 = p->eu[e].q4 = q4; p->eg[e].sg = p->eu[e].sg = sg; p->eg[e].ng = p->eu[e].ng = D / 64;
+            }
+            memset(&g_q36_mc, 0, sizeof g_q36_mc);
+            ck(!q36_mc_init(&m3) && !g_q36_mc.on, "int4 gate/up with an int8 down: the head stays off the card");
+            for (int e = 0; e < E; e++) {
+                p->eg[e].q4 = p->eu[e].q4 = NULL; p->eg[e].sg = p->eu[e].sg = NULL; p->eg[e].ng = p->eu[e].ng = 0;
+            }
+            free(q4); free(sg);
+            memset(&g_q36_mc, 0, sizeof g_q36_mc);
         }
         if (hc == 3) {   /* the device's copy of the list (read straight from the fake's buffer) */
             q36_mtp_vocab_step(7);   /* an id outside the list: appended at its tail */
@@ -1648,6 +1661,98 @@ int main(int argc, char **argv) {
         qt_shutdown();
         fake_chain_table.size = CC_OPS_BASE_SIZE;
         unsetenv("COLI_KV_PLAN");
+    }
+
+    printf(" R. Q36_GPU_SAMPLE: nucleus candidates on the card, overflow fallback, device-loss fallback\n");
+    {
+        unsetenv("CUDA_EXPERT_GB"); unsetenv("COLI_PLACE"); fake_planar_rows = 0;
+        fake_chain_table.size = sizeof(ColiCudaChainOps);
+        ck(qt_init(NL, E, D, INTER, E, TOPK, 0, 0), "tier up for Q36_GPU_SAMPLE");
+        Model me, mg; build_model(&me, &w); build_model(&mg, &w);
+        place_trunk(&me, &w); share_trunk(&mg, &me);
+        Q36CChain *ce = q36cc_setup(&me, 1, NULL), *cg = q36cc_setup(&mg, 1, NULL);
+        ck(ce != NULL && ce->ok && cg != NULL && cg->ok, "chain setup for Q36_GPU_SAMPLE");
+        int rids[24]; for (int i = 0; i < 24; i++) rids[i] = (i * 7 + 3) % V;
+        int pos = 4;
+        g_cuda_chain = 1;
+        float *l0e = step_ex(&me, rids, pos, 0, 1);
+        float *l0g = step_ex(&mg, rids, pos, 0, 1);
+        free(l0e); free(l0g);
+        const float temps[] = {0.6f, 2.0f, 1.0f}, tops[] = {0.9f, 0.99f, 0.5f};
+        int took = 1, same = 1, picks = 0, settled = 0;
+        for (int a = 0; a < 3; a++) {
+            float *le = step_ex(&me, rids + pos, 3, pos, 3);
+            const unsigned long long sr0 = cg->sample_rows;
+            mg.card_want = 1; mg.card_temp = temps[a]; mg.card_topp = tops[a]; mg.card_done = 0;
+            float *lg = step_ex(&mg, rids + pos, 3, pos, 3);
+            mg.card_want = 0;
+            took &= !lg && mg.card_done && cg->sample_rows == sr0 + 3;
+            Q36Spec sc, sl; memset(&sc, 0, sizeof sc); memset(&sl, 0, sizeof sl);
+            sc.card_valid = 1; sc.card_m = &mg; sc.card_seq = q36cc_sample_seq(&mg); sc.card_t = temps[a]; sc.card_p = tops[a];
+            for (int r = 0; r < 3 && le; r++)
+                for (int d = 0; d < 2; d++)
+                    for (int s = 0; s < 64; s++) {
+                        Q36Spec *two[2] = {&sc, &sl};
+                        for (int k = 0; k < 2; k++) {
+                            Q36Spec *q = two[k];
+                            q->q_ok = q->drawn = d; q->ahead_n = d ? 4 : 0; q->ahead_i = r + 1; q->ahead_src = SPEC_SRC_MTP;
+                            q->ids[r + 1] = (s * 7 + r) % V; specq_point(&q->q[r], q->ids[r + 1]);
+                        }
+                        sc.card_row = r;
+                        srand(1000u + 37u * s); int x = q36_spec_pick(&sc, NULL, V, temps[a], tops[a]);
+                        srand(1000u + 37u * s); int y = q36_spec_pick(&sl, le + (size_t)r * V, V, temps[a], tops[a]);
+                        same &= x == y; picks++; settled += d;
+                    }
+            free(le); free(lg);
+            pos += 3;
+        }
+        ck(took, "Q36_GPU_SAMPLE: a sampled verify's rows stay on the card (no logits down), counted");
+        ck(same && settled > 0, "and every pick from the card's candidates is the logits' pick for the same srand, plain and settled");
+        printf("  %d picks compared (%d settles)\n", picks, settled);
+        {   /* an overflowed list reads the row whole; device loss during that read draws from listed candidates */
+            float *le = step_ex(&me, rids + pos, 1, pos, 1);
+            mg.card_want = 1; mg.card_temp = 0.6f; mg.card_topp = 0.9f; mg.card_done = 0;
+            float *lg = step_ex(&mg, rids + pos, 1, pos, 1);
+            mg.card_want = 0;
+            ((CcSampleHdr *)cc_ptr(cg->spick))->flags |= 1;
+            const unsigned long long f0 = cg->sample_falls;
+            Q36Spec sc, sl; memset(&sc, 0, sizeof sc); memset(&sl, 0, sizeof sl);
+            sc.card_valid = 1; sc.card_m = &mg; sc.card_seq = q36cc_sample_seq(&mg); sc.card_t = 0.6f; sc.card_p = 0.9f;
+            int ok = !lg && mg.card_done && le;
+            for (int s = 0; s < 16 && ok; s++) {
+                srand(77u + s); int x = q36_spec_pick(&sc, NULL, V, 0.6f, 0.9f);
+                srand(77u + s); ok &= x == q36_spec_pick(&sl, le, V, 0.6f, 0.9f);
+            }
+            ck(ok && cg->sample_falls == f0 + 16, "an overflowed list falls back to the row read whole: the same picks, counted");
+            {   /* the device lost before that read: no exit, the token comes from the listed candidates */
+                const CcSampleHdr *h = (const CcSampleHdr *)cc_ptr(cg->spick);
+                const CcSampleCand *cd = (const CcSampleCand *)(h + 1);
+                fake_chain_lost = 1;
+                srand(91u); int x = q36_spec_pick(&sc, NULL, V, 0.6f, 0.9f), listed = 0;
+                fake_chain_lost = 0;
+                for (int j = 0; j < h->n; j++) listed |= cd[j].id == x;
+                ck(listed, "a row that cannot be read after a device loss draws from its listed candidates");
+            }
+            free(le); free(lg);
+            pos += 1;
+        }
+        {   /* Q36_GPU_SAMPLE=0, a greedy request or top_p 1: the logits come down as before */
+            int ok = 1;
+            for (int c = 0; c < 3; c++) {
+                g_q36_gpu_sample = c == 0 ? 0 : 1;
+                mg.card_want = 1; mg.card_temp = c == 1 ? 0.f : 0.6f; mg.card_topp = c == 2 ? 1.f : 0.9f; mg.card_done = 0;
+                float *lg = step_ex(&mg, rids + pos, 1, pos, 1);
+                mg.card_want = 0;
+                ok &= lg != NULL && !mg.card_done;
+                free(lg);
+                pos += 1;
+            }
+            g_q36_gpu_sample = 1;
+            ck(ok, "Q36_GPU_SAMPLE=0, temperature 0 or top_p 1: card_done stays 0, the logits come down");
+        }
+        g_cuda_chain = 0;
+        qt_shutdown();
+        fake_chain_table.size = CC_OPS_BASE_SIZE;
     }
     if (fails) { printf("test_qwen36_cuda_chain: %d failure(s)\n", fails); return 1; }
     printf("OK test_qwen36_cuda_chain: the CUDA chain gives the CPU path's logits; host and device state agree; a lost device rebuilds; the host pool follows before a large prompt chunk only; the promotions' brake only with a history; the MTP head and the CPU's layers read a long prompt a chunk at a time\n");

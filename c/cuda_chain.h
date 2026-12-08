@@ -372,6 +372,24 @@ typedef struct { int R, V, K, x_off, x_row, o_off, o_row, splits; } CcDfTopk;
 /* a target layer's rows as the drafter's context: y[y_off + r y_row + c] = sum over b < C of x[x_off + r x_row + b D + c] */
 typedef struct { int n, D, C, x_off, x_row, y_off, y_row; } CcDfTap;
 
+/* ---- a decode step the device reads (Qwen3.8's Q38_CC_STEPGRAPH) ---------------------- */
+#define CC_STEP_POS   0
+#define CC_STEP_ROWS  1
+#define CC_STEP_PK0   2
+#define CC_STEP_SEQ   3
+#define CC_STEP_ERR   4
+#define CC_STEP_INTS  16
+#define CC_STEP_ERR_KV   1u
+#define CC_STEP_ERR_PK   2u
+#define CC_STEP_ERR_QSA  4u
+#define CC_STEP_ERR_ATTN 8u
+typedef struct { int v[CC_STEP_INTS]; } CcStep;
+typedef struct { int S, heads, len, half, ring, cap;
+                 int dst_off, dst_head, dst_pos, src_off, src_row, src_head; int step_off; int rsv[3]; } CcKvAppend;
+#define CC_ATTN_S_ROWS 12
+typedef struct { CcAttn a; int half, nmax, step_off; int rsv[3]; } CcAttnS;
+typedef struct { int n, H, W, C, R, norm_off, inject, flags; float eps, fc; int rsv[4]; } CcGrRead;
+
 typedef struct ColiCudaChainOps {
     size_t size;
     /* after coli_cuda_init, for a configured device; 1 = the chain is up on it. Each
@@ -627,7 +645,49 @@ typedef struct ColiCudaChainOps {
     int  (*hy4_sel)(CcBuf *q, CcBuf *w, CcBuf *pk, CcBuf *st, CcBuf *sc, CcBuf *list, const CcHy4Sel *p);
     int  (*hy4_attn)(CcBuf *q, const void *w, const void *kvc, const void *sinks, CcBuf *st, CcBuf *list, CcBuf *scr, CcBuf *o,
                      const CcHy4Attn *p);
+    /* Q38_CC_STEPGRAPH step ops, multi-block pick, fused HC read/combine, doorbell, side stream */
+    int  (*step_load)(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, int n);
+    int  (*kv_append_s)(CcBuf *dst, CcBuf *src, CcBuf *dst2, CcBuf *src2, CcBuf *step, const CcKvAppend *p);
+    int  (*qsa_s)(CcBuf *src, CcBuf *w, CcBuf *pk, CcBuf *cs, CcBuf *sc, CcBuf *sel, CcBuf *step, const CcQsa *p, int step_off);
+    int  (*attn_s)(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, CcBuf *step, const CcAttnS *p);
+    int  (*attn_s_reserve)(const CcAttnS *p);
+    int  (*pick_rows_mb)(CcBuf *logits, size_t off, CcBuf *out, int n, int rows);
+    int  (*gr_read)(ColiCudaTensor *down, ColiCudaTensor *up, ColiCudaTensor *inject, CcBuf *hcs, CcBuf *prm, CcBuf *hn,
+                    CcBuf *low, CcBuf *mix, CcBuf *mixed, CcBuf *inj, const CcGrRead *p);
+    int  (*combine_apply)(CcBuf *hcs, CcBuf *blk, CcBuf *routed, CcBuf *ds, CcBuf *sgd, CcBuf *inj, const CcEw *cb, const CcEw *ap);
+    int  (*wait_ge)(CcBuf *flag, size_t word, CcBuf *step, size_t step_off, int sw, unsigned add);
+    int  (*flag_set)(CcBuf *flag, size_t word, CcBuf *step, size_t step_off, int sw, unsigned add);
+    int  (*side_begin)(void);
+    int  (*side_switch)(void);
+    int  (*side_end)(void);
+    /* sample_rows (Q36_GPU_SAMPLE): the nucleus candidates of `rows` rows of n logits at
+     * logits[off + r n]. prm (CC_UP): {float temp, top_p}, read at every launch (a graph replays
+     * with new values). scr: CC_DEV, at least rows * CC_SAMPLE_SCR bytes. out (CC_DOWN): row
+     * out_row0 + r at byte (out_row0 + r) * CC_SAMPLE_ROW(cap): a CcSampleHdr then up to cap
+     * CcSampleCand (id, raw logit, any order): every token whose p = expf((v - max) / temp) falls
+     * in the exponent buckets down to the one where the bucket totals pass top_p of the sum,
+     * plus two more (serve_sample's rule with one more bucket of margin). */
+    int  (*sample_rows)(CcBuf *logits, size_t off, CcBuf *prm, CcBuf *scr, CcBuf *out, int out_row0, int n, int rows, int cap);
+    /* INT8 GPU KV cache (per-(head,pos) FP32 scale at KVH*cap*hd) */
+    int  (*kv_copy_i8)(CcBuf *dst, CcBuf *src, CcBuf *dst2, CcBuf *src2, int pos_base, int S, int heads, int cap, int len);
+    int  (*attn_i8)(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, const CcAttn *p);
+    /* GPU-native logit presence & repeat penalty (Q38_PRESENCE_PENALTY / Q38_REPEAT_PENALTY, stepgraph-safe) */
+    int  (*logit_penalty)(CcBuf *logits, size_t off, CcBuf *pen, int n, int rows);
 } ColiCudaChainOps;
+/* sample_rows' output (C and C++ alike). flags: bit0 more candidates than cap (n = cap), bit1
+ * the max or the sum not finite. sum: the double sum of every p; last: the last bucket kept.
+ * picked: 1-based token id (token_id + 1) when the GPU also sorted the nucleus and drew the token
+ * (prm[3] == 1.f, prm[2] = u); 0 when the host should run serve_nucleus_cand + serve_draw
+ * (also ABI-safe with older DLLs that zeroed the trailing `double pad`). */
+typedef struct { float mx; int n; int flags; int last; double sum; int picked; int pad; } CcSampleHdr;
+typedef struct { int id; float lg; } CcSampleCand;
+#define CC_PENALTY_MAX 2048
+typedef struct { int count; float pres_pen; float rep_pen; int pad; } CcPenaltyHdr;
+#define CC_PENALTY_BYTES (sizeof(CcPenaltyHdr) + (size_t)CC_PENALTY_MAX * sizeof(int))
+#define CC_SAMPLE_CAP 16384
+#define CC_SAMPLE_P 64   /* blocks a row */
+#define CC_SAMPLE_ROW(cap) (sizeof(CcSampleHdr) + (size_t)(cap) * sizeof(CcSampleCand))
+#define CC_SAMPLE_SCR ((size_t)CC_SAMPLE_P * (4 + 8 + 256 * 8) + 64)
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
 #define CC_INK2_MOE_ROWS 4   /* CC_INK2_MOE's in a prompt chunk's rows too, a GGUF's experts (the f16 tiles' SiTU-GLU and scales) */
@@ -1096,6 +1156,71 @@ static inline int cc_vae_ready(void) {
     return t && t->size >= offsetof(ColiCudaChainOps, vae) + sizeof t->vae && t->vae;
 }
 static inline int cc_vae(CcBuf *x, CcBuf *o, CcBuf *tab, const CcVae *p) { return cc_vae_ready() ? cc_ops()->vae(x, o, tab, p) : 0; }
+#define CC_OPS_HAS(t, f) ((t) && (t)->size >= offsetof(ColiCudaChainOps, f) + sizeof (t)->f && (t)->f)
+static inline int cc_step_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return CC_OPS_HAS(t, step_load) && CC_OPS_HAS(t, kv_append_s) && CC_OPS_HAS(t, qsa_s) && CC_OPS_HAS(t, attn_s) &&
+           CC_OPS_HAS(t, attn_s_reserve);
+}
+static inline int cc_step_load(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, int n) {
+    return cc_step_ready() ? cc_ops()->step_load(dst, doff, src, soff, n) : 0;
+}
+static inline int cc_kv_append_s(CcBuf *dst, CcBuf *src, CcBuf *dst2, CcBuf *src2, CcBuf *step, const CcKvAppend *p) {
+    return cc_step_ready() ? cc_ops()->kv_append_s(dst, src, dst2, src2, step, p) : 0;
+}
+static inline int cc_qsa_s(CcBuf *src, CcBuf *w, CcBuf *pk, CcBuf *cs, CcBuf *sc, CcBuf *sel, CcBuf *step, const CcQsa *p, int step_off) {
+    return cc_step_ready() ? cc_ops()->qsa_s(src, w, pk, cs, sc, sel, step, p, step_off) : 0;
+}
+static inline int cc_attn_s(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, CcBuf *step, const CcAttnS *p) {
+    return cc_step_ready() ? cc_ops()->attn_s(q, kc, vc, o, gate, sel, step, p) : 0;
+}
+static inline int cc_attn_s_reserve(const CcAttnS *p) { return cc_step_ready() ? cc_ops()->attn_s_reserve(p) : 0; }
+static inline int cc_pick_rows_mb_ready(void) { const ColiCudaChainOps *t = cc_ops(); return CC_OPS_HAS(t, pick_rows_mb); }
+static inline int cc_pick_rows_mb(CcBuf *logits, size_t off, CcBuf *out, int n, int rows) {
+    return cc_pick_rows_mb_ready() ? cc_ops()->pick_rows_mb(logits, off, out, n, rows) : 0;
+}
+static inline int cc_gr_read_ready(void) { const ColiCudaChainOps *t = cc_ops(); return CC_OPS_HAS(t, gr_read); }
+static inline int cc_gr_read(ColiCudaTensor *down, ColiCudaTensor *up, ColiCudaTensor *inject, CcBuf *hcs, CcBuf *prm, CcBuf *hn,
+                             CcBuf *low, CcBuf *mix, CcBuf *mixed, CcBuf *inj, const CcGrRead *p) {
+    return cc_gr_read_ready() ? cc_ops()->gr_read(down, up, inject, hcs, prm, hn, low, mix, mixed, inj, p) : -1;
+}
+static inline int cc_combine_apply_ready(void) { const ColiCudaChainOps *t = cc_ops(); return CC_OPS_HAS(t, combine_apply); }
+static inline int cc_combine_apply(CcBuf *hcs, CcBuf *blk, CcBuf *routed, CcBuf *ds, CcBuf *sgd, CcBuf *inj, const CcEw *cb, const CcEw *ap) {
+    return cc_combine_apply_ready() ? cc_ops()->combine_apply(hcs, blk, routed, ds, sgd, inj, cb, ap) : -1;
+}
+static inline int cc_doorbell_ready(void) { const ColiCudaChainOps *t = cc_ops(); return CC_OPS_HAS(t, wait_ge) && CC_OPS_HAS(t, flag_set); }
+static inline int cc_wait_ge(CcBuf *flag, size_t word, CcBuf *step, size_t step_off, int sw, unsigned add) {
+    return cc_doorbell_ready() ? cc_ops()->wait_ge(flag, word, step, step_off, sw, add) : 0;
+}
+static inline int cc_flag_set(CcBuf *flag, size_t word, CcBuf *step, size_t step_off, int sw, unsigned add) {
+    return cc_doorbell_ready() ? cc_ops()->flag_set(flag, word, step, step_off, sw, add) : 0;
+}
+static inline int cc_side_ready(void) { const ColiCudaChainOps *t = cc_ops(); return CC_OPS_HAS(t, side_begin) && CC_OPS_HAS(t, side_end); }
+static inline int cc_side_begin(void) { return cc_side_ready() ? cc_ops()->side_begin() : 0; }
+static inline int cc_side_switch_ready(void) { const ColiCudaChainOps *t = cc_ops(); return cc_side_ready() && CC_OPS_HAS(t, side_switch); }
+static inline int cc_side_switch(void) { return cc_side_switch_ready() ? cc_ops()->side_switch() : 0; }
+static inline int cc_side_end(void) { return cc_side_ready() ? cc_ops()->side_end() : 0; }
+static inline int cc_sample_rows_ready(void) { const ColiCudaChainOps *t = cc_ops(); return CC_OPS_HAS(t, sample_rows); }
+static inline int cc_sample_rows(CcBuf *logits, size_t off, CcBuf *prm, CcBuf *scr, CcBuf *out, int out_row0, int n, int rows, int cap) {
+    return cc_sample_rows_ready() ? cc_ops()->sample_rows(logits, off, prm, scr, out, out_row0, n, rows, cap) : 0;
+}
+static inline int cc_kv8_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return CC_OPS_HAS(t, kv_copy_i8) && CC_OPS_HAS(t, attn_i8);
+}
+static inline int cc_kv_copy_i8(CcBuf *dst, CcBuf *src, CcBuf *dst2, CcBuf *src2, int pos_base, int S, int heads, int cap, int len) {
+    return cc_kv8_ready() ? cc_ops()->kv_copy_i8(dst, src, dst2, src2, pos_base, S, heads, cap, len) : 0;
+}
+static inline int cc_attn_i8(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, const CcAttn *p) {
+    return cc_kv8_ready() ? cc_ops()->attn_i8(q, kc, vc, o, gate, sel, p) : 0;
+}
+static inline int cc_logit_penalty_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return CC_OPS_HAS(t, logit_penalty);
+}
+static inline int cc_logit_penalty(CcBuf *logits, size_t off, CcBuf *pen, int n, int rows) {
+    return cc_logit_penalty_ready() ? cc_ops()->logit_penalty(logits, off, pen, n, rows) : 0;
+}
 #endif
 
 #ifdef __cplusplus

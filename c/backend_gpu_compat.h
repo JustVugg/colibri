@@ -203,11 +203,13 @@ static inline hipError_t cudaGraphInstantiate(hipGraphExec_t *exec,
  * below sm_90, the legacy default stream) coli_launch is a plain launch and the wait returns at
  * once. */
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-#define COLI_PDL_WAIT()          asm volatile("griddepcontrol.wait;" ::: "memory")
-#define COLI_PDL_TRIGGER()       asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
+#define COLI_PDL_WAIT()               asm volatile("griddepcontrol.wait;" ::: "memory")
+#define COLI_PDL_TRIGGER()            asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
+#define COLI_PDL_LAUNCH_DEPENDENTS()  asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
 #else
-#define COLI_PDL_WAIT()          ((void)0)
-#define COLI_PDL_TRIGGER()       ((void)0)
+#define COLI_PDL_WAIT()               ((void)0)
+#define COLI_PDL_TRIGGER()            ((void)0)
+#define COLI_PDL_LAUNCH_DEPENDENTS()  ((void)0)
 #endif
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__)
 #include <cstdlib>

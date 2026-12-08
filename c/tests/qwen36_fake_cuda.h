@@ -16,7 +16,14 @@
  *   fake_upload_hook  - called at the start of every tensor upload, on the
  *                       uploader thread, with the tensor's fmt. A test that
  *                       needs an upload to take TIME (a real cudaMemcpy does)
- *                       sleeps here; NULL (the default) uploads instantly. */
+ *                       sleeps here; NULL (the default) uploads instantly.
+ *   fake_group_hook   - called by coli_cuda_expert_group_issue with the group's
+ *                       tensors, the row count and the input rows; its return
+ *                       value is what issue returns, and coli_cuda_expert_group_take
+ *                       then hands back fake_group_out. With fake_own_mx4 set, an
+ *                       fmt 7 upload keeps its own copy of the nibbles and scale
+ *                       bytes (the tier frees its staging after the call), so the
+ *                       hook can compute the experts. NULL: fake_issue_hook's. */
 #ifndef QWEN36_FAKE_CUDA_H
 #define QWEN36_FAKE_CUDA_H
 #include <math.h>
@@ -29,7 +36,8 @@
 
 #include "../backend_cuda.h"
 
-struct ColiCudaTensor { int fmt, I, O, device, gs; const void *w; const float *sc; };
+/* own: w is the tensor's own copy, freed with it; os: a block tensor's per-tensor scale (0 = none) */
+struct ColiCudaTensor { int fmt, I, O, device, gs; const void *w; const float *sc; int own, owned; float os; };
 
 static int fake_uploads;
 static int fake_overwrites;      /* coli_cuda_tensor_overwrite calls (in-place swaps) */
@@ -38,6 +46,13 @@ static int last_fmt = -1;
 static size_t last_bytes;
 static unsigned char captured[4096];
 static size_t captured_len;
+/* fmt=7: the ue8m0 scale bytes of the first three uploads (gate, up, down) */
+static unsigned char captured_e8[3][4096];
+static size_t captured_e8_len[3];
+static int fake_own_mx4;
+static int (*fake_group_hook)(ColiCudaTensor *const *g, ColiCudaTensor *const *u, ColiCudaTensor *const *d,
+                              int count, const float *x) = NULL;
+static const float *fake_group_out;
 
 static int fake_ndev = 1;
 static size_t fake_free_bytes = 2ull << 30;    /* what coli_cuda_mem_info reports as free */
@@ -62,6 +77,19 @@ static int upload_common(ColiCudaTensor **t, const void *w, const float *sc, int
         if (q && s) { memcpy(q, w, (size_t)I * O); memcpy(s, sc, (size_t)O * sizeof(float)); n->w = q; n->sc = s; }
         else { free(q); free(s); n->w = NULL; n->sc = NULL; }
     }
+    if (fake_own_mx4 && fmt == 7 && w && sc) {   /* [O, I/2] nibbles and [O, I/32] scale bytes */
+        size_t wb = (size_t)O * ((I + 1) / 2), sb = (size_t)O * ((I + 31) / 32);
+        void *q = malloc(wb), *e = malloc(sb);
+        if (q && e) { memcpy(q, w, wb); memcpy(e, sc, sb); n->w = q; n->sc = (const float *)e; n->own = n->owned = 1; }
+        else { free(q); free(e); n->w = NULL; n->sc = NULL; }
+    }
+#ifdef GGML_QUANTS_H
+    if (fake_dense_compute && fmt >= 100 && w && gq_row_bytes(fmt - 100, I) > 0) {   /* a GGUF's rows: the caller may free its copy */
+        size_t nb = (size_t)gq_row_bytes(fmt - 100, I) * O;
+        void *c = malloc(nb);
+        if (c) { memcpy(c, w, nb); n->w = c; n->sc = NULL; n->own = 1; } else n->w = NULL;
+    }
+#endif
     if (fake_dense_compute && fmt == 0 && w) {   /* f32 rows (the chain's b|a, gate rows): the caller frees its copy */
         float *f = (float *)malloc((size_t)I * O * sizeof(float));
         if (f) { memcpy(f, w, (size_t)I * O * sizeof(float)); n->w = f; n->sc = NULL; } else n->w = NULL;
@@ -71,9 +99,14 @@ static int upload_common(ColiCudaTensor **t, const void *w, const float *sc, int
     fake_uploads++;
     last_fmt = fmt;
     last_bytes = (size_t)I * O / ((fmt == 1 || fmt == 8) ? 1 : 2);
-    if (fake_uploads == 1) {
+    if (fake_uploads == 1 && w) {
         captured_len = last_bytes < sizeof captured ? last_bytes : sizeof captured;
         memcpy(captured, w, captured_len);
+    }
+    if (fmt == 7 && sc && fake_uploads <= 3) {
+        size_t nb = (size_t)O * ((I + 31) / 32);
+        captured_e8_len[fake_uploads - 1] = nb < sizeof captured_e8[0] ? nb : sizeof captured_e8[0];
+        memcpy(captured_e8[fake_uploads - 1], sc, captured_e8_len[fake_uploads - 1]);
     }
     return 1;
 }
@@ -81,13 +114,31 @@ int coli_cuda_tensor_upload(ColiCudaTensor **t, const void *w, const float *s,
                             int fmt, int I, int O, int device) {
     return upload_common(t, w, s, fmt, I, O, device, 0);
 }
+/* the backend's rule (backend_cuda.cu): block formats only, a finite nonzero scale, 1 clears it;
+ * fake_out_scale_absent answers as a DLL that predates it. Counted. */
+static int fake_out_scale_absent, fake_out_scales;
+int coli_cuda_tensor_set_out_scale(ColiCudaTensor *t, float s) {
+    if (fake_out_scale_absent || !t || t->fmt < 100 || !(s == s) || s == 0.f || isinf(s)) return 0;
+    t->os = s == 1.f ? 0.f : s;
+    fake_out_scales++;
+    return 1;
+}
+#ifdef GGML_QUANTS_H
+/* y[S, O] of a GGUF block tensor: ggml_quants.h's float reference (the CPU's GQ_EXACT form), each
+ * output times the tensor's scale after its sum, as the backend's kernels apply it */
+static int fake_block_matmul(const ColiCudaTensor *t, float *y, const float *x, int S) {
+    if (!t->w || gq_matmul_f32(y, x, (const uint8_t *)t->w, t->fmt - 100, S, t->I, t->O)) return 0;
+    if (t->os != 0.f) for (int64_t i = 0; i < (int64_t)S * t->O; i++) y[i] *= t->os;
+    return 1;
+}
+#endif
 int coli_cuda_tensor_upload_g(ColiCudaTensor **t, const void *w, const float *s,
                               int fmt, int I, int O, int device, int gs) {
     return upload_common(t, w, s, fmt, I, O, device, gs);
 }
 static int fake_tensor_frees;   /* tensors freed (a tier giving memory back) */
 void coli_cuda_tensor_free(ColiCudaTensor *t) {
-    if (t && fake_dense_compute && t->fmt == 1) { free((void *)t->w); free((void *)t->sc); }
+    if (t && (t->own || t->owned || (fake_dense_compute && t->fmt == 1))) { free((void *)t->w); free((void *)t->sc); }
     fake_tensor_frees += t != NULL;
     free(t);
 }
@@ -105,21 +156,52 @@ int coli_cuda_host_register(void *p, size_t bytes) {
     return ok;
 }
 void coli_cuda_host_unregister(void *p) { (void)p; fake_host_unregs++; }
+/* fake_copy_async_absent: a backend that predates coli_cuda_copy_async (the loader's 0) */
+static int fake_copy_async_absent;
+int coli_cuda_copy_async(int device, void *dst, const void *src, size_t bytes) {
+    (void)device; if (fake_copy_async_absent || !dst || !src) return 0; memcpy(dst, src, bytes); return 1;
+}
 int coli_cuda_planar_rows(int device, int D, int I) { (void)device; (void)D; (void)I; return fake_planar_rows; }
 /* a GGUF's block formats: fake_block_elems for every fmt >= 100 (0: the backend takes none) */
 static int fake_block_elems;
 int coli_cuda_block_elems(int fmt) { return fmt >= 100 ? fake_block_elems : 0; }
-/* device memory (the tier's arena): host memory here; fake_alloc_fail refuses it */
-static int fake_alloc_fail;
 void coli_cuda_ledger_label(const char *kind, const char *name) { (void)kind; (void)name; }
 void coli_cuda_ledger_step(void) {}
-void *coli_cuda_pipe_alloc(int device, size_t bytes) { (void)device; return fake_alloc_fail ? NULL : calloc(1, bytes ? bytes : 1); }
-void coli_cuda_pipe_free(int device, void *p) { (void)device; free(p); }
-/* an arena's slot: the fake keeps the host bytes as an upload would */
-static int fake_upload_at;
+/* device memory (the tier's arena): host memory here; fake_alloc_fail refuses it;
+ * fake_pipe_max != 0 refuses larger allocs (fragmented card) */
+static int fake_alloc_fail, fake_pipe_allocs, fake_pipe_frees;
+static size_t fake_pipe_bytes, fake_pipe_max;
+void *coli_cuda_pipe_alloc(int device, size_t bytes) {
+    (void)device;
+    if (fake_alloc_fail || (fake_pipe_max && bytes > fake_pipe_max)) return NULL;
+    void *p = calloc(1, bytes ? bytes : 1);
+    if (p) { fake_pipe_allocs++; fake_pipe_bytes += bytes; }
+    return p;
+}
+void coli_cuda_pipe_free(int device, void *p) { (void)device; if (p) fake_pipe_frees++; free(p); }
+int coli_cuda_pipe_upload(int device, void *dst, const void *src, size_t bytes) {
+    (void)device; if (!dst || !src) return 0; memcpy(dst, src, bytes); return 1;
+}
+int coli_cuda_pipe_sync(int device) { (void)device; return 1; }
+/* an arena's slot: the fake keeps the host bytes as an upload would; fake_upload_at_null_fail:
+ * an older backend that refuses weights == NULL (wrapping bytes already in the slot) */
+static int fake_upload_at, fake_upload_at_null_fail;
+static void (*fake_upload_at_hook)(void *dev, size_t cap, const void *w, int fmt, int I, int O) = NULL;
 int coli_cuda_tensor_upload_at(ColiCudaTensor **t, void *dev, size_t cap, const void *w, int fmt, int I, int O, int device) {
-    (void)dev; (void)cap; fake_upload_at++;
+    if (fake_upload_at_hook && dev && w) { fake_upload_at_hook(dev, cap, w, fmt, I, O); w = dev; }
+    if (!w && fake_upload_at_null_fail) return 0;
+    fake_upload_at++;
     return upload_common(t, w, NULL, fmt, I, O, device, 0);
+}
+/* QT_ARENA scaled-tensor view: upload_view records its slot; NULL tensor = probe */
+static int fake_upload_view_n, fake_upload_view_absent;
+int coli_cuda_tensor_upload_view(ColiCudaTensor **t, const void *w, const float *s, int fmt, int I, int O,
+                                 int device, int gs, void *dw, size_t dwb, void *ds, size_t dsb) {
+    if (!t) return !fake_upload_view_absent;
+    if (fake_upload_view_absent || !dw || !dwb || (fmt && fmt != 6 && fmt != 9 && (!ds || !dsb))) return 0;
+    if (!upload_common(t, w, s, fmt, I, O, device, gs)) return 0;
+    fake_upload_view_n++;
+    return 1;
 }
 /* a block-format matrix a range of rows at a time: the first range makes the tensor (one upload),
  * the rest go to it; nothing is kept (the fake computes no block format). _absent: an older
@@ -144,6 +226,8 @@ int coli_cuda_tensor_overwrite(ColiCudaTensor *t, const void *w, const float *sc
     if (fake_upload_hook) fake_upload_hook(t->fmt);
     if (fake_dense_compute && t->fmt == 1 && t->w && t->sc) {
         memcpy((void *)t->w, w, (size_t)t->I * t->O); memcpy((void *)t->sc, sc, (size_t)t->O * sizeof(float));
+    } else if (t->owned) {
+        memcpy((void *)t->w, w, (size_t)t->O * ((t->I + 1) / 2)); memcpy((void *)t->sc, sc, (size_t)t->O * ((t->I + 31) / 32));
     } else { t->w = w; t->sc = sc; }
     fake_overwrites++;
     return 1;
@@ -162,11 +246,12 @@ int coli_cuda_mem_info(int device, size_t *freeb, size_t *total) {
 int coli_cuda_expert_group_issue(ColiCudaTensor *const *g, ColiCudaTensor *const *u,
                                  ColiCudaTensor *const *d, const int *rows,
                                  int count, const float *x) {
-    (void)u; (void)d; (void)rows;
+    (void)rows;
+    if (fake_group_hook) return fake_group_hook(g, u, d, count, x);
     if (fake_issue_hook) return fake_issue_hook(count > 0 ? g[0]->device : -1, count, x);
     return 0;
 }
-const float *coli_cuda_expert_group_take(int device) { (void)device; return NULL; }
+const float *coli_cuda_expert_group_take(int device) { (void)device; return fake_group_hook ? fake_group_out : NULL; }
 void coli_cuda_group_stats(uint64_t *calls, uint64_t *experts, uint64_t *rows,
                            double *h2d, double *kernel, double *d2h) {
     if (calls) *calls = 0; if (experts) *experts = 0; if (rows) *rows = 0;
@@ -207,6 +292,9 @@ int coli_cuda_matmul(ColiCudaTensor **tensor, float *y, const float *x, const vo
         return 0;
     }
     ColiCudaTensor *t = tensor ? *tensor : NULL;
+#ifdef GGML_QUANTS_H
+    if (fake_dense_compute && t && t->fmt >= 100 && t->I == I && t->O == O) return fake_block_matmul(t, y, x, S);
+#endif
     if (fake_dense_compute && t && t->fmt == 1 && t->w && t->sc && t->I == I && t->O == O) {
         const int8_t *q = (const int8_t *)t->w;
         for (int s = 0; s < S; s++) for (int o = 0; o < O; o++) {
@@ -305,6 +393,7 @@ int coli_cuda_dn_step(ColiCudaDn *d, ColiCudaTensor *proj, ColiCudaTensor *projz
  * f32 rows of a fmt 0 tensor. fake_chain_fail_at: the n-th cc_submit fails (a lost
  * device); fake_chain_frames counts the submits. */
 #include "../cuda_chain.h"
+#include "sample_cand_ref.h"
 #include "../qwen36_cuda_profile.h"
 struct CcBuf { int kind; size_t bytes; float *d; };
 static int fake_chain_up, fake_chain_lost, fake_chain_dev = -1, fake_chain_frames, fake_chain_fail_at, fake_chain_ops, fake_chain_down_copies;
@@ -395,6 +484,10 @@ static int fcc_matmul(ColiCudaTensor *t, CcBuf *x, size_t xo, CcBuf *y, size_t y
             const float *w = (const float *)t->w;
             for (int o = 0; o < t->O; o++) { const float *wr = w + (size_t)o * t->I; float a = 0.f;
                 for (int i = 0; i < t->I; i++) a += xs[i] * wr[i]; ys[o] = a; }
+#ifdef GGML_QUANTS_H
+        } else if (t->fmt >= 100) {
+            if (!fake_block_matmul(t, ys, xs, 1)) return 0;
+#endif
         } else return 0;
     }
     return 1;
@@ -531,6 +624,11 @@ static int fcc_dnrec(int KD, CcBuf *cv, CcBuf *ab, CcBuf *z, CcBuf *st, CcBuf *p
     return 1;
 }
 static float fcc_sig(float x) { return 1.f / (1.f + expf(-x)); }
+/* ew's CC_EW_F16 (op 11): a test that wants it sets the rounding (kv16.h's, which this
+ * header does not include: the tier tests have no engine) and the table's kv16; unset, the
+ * op is refused as an older backend's would be. fake_chain_f16_ops counts its launches. */
+static float (*fake_chain_f16)(float);
+static int fake_chain_f16_ops;
 static int fcc_ew(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *c, CcBuf *e, const CcEw *p) {
     if (!fcc_ready() || !y || !p) return 0;
     fake_chain_ops++;
@@ -559,8 +657,10 @@ static int fcc_ew(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *c, CcBuf *e, const CcEw *
             if (p->flags & 2) { float g = (p->flags & 4) ? fcc_sig(E[p->e_off + r * p->e_row]) : 1.f; t = t + g * Cc[p->c_off + r * p->D + d]; }
             Y[p->y_off + i] += A[p->a_off + r * p->C + k] * t;
         }
+        else if (p->op == 11 && fake_chain_f16) Y[p->y_off + i] = fake_chain_f16(A[p->a_off + i]);
         else return 0;
     }
+    if (p->op == 11) fake_chain_f16_ops++;
     return 1;
 }
 static int fcc_qsa(CcBuf *src, CcBuf *w, CcBuf *pk, CcBuf *cs, CcBuf *sc, CcBuf *sel, const CcQsa *p) {
@@ -737,7 +837,7 @@ static int fcc_wait_host(CcBuf *flag, size_t word, unsigned v) {
     fake_chain_ops++; return 1;
 }
 static int fcc_tensor_dev(const ColiCudaTensor *t, const void **w, const float **sc, int *gs) {
-    if (!t || !t->w || !t->sc) return 0;
+    if (!t || !t->w || (!t->sc && t->fmt < 100)) return 0;
     *w = t->w; *sc = t->sc; if (gs) *gs = t->gs; return 1;
 }
 static int fcc_pick(CcBuf *logits, CcBuf *out, int n) {
@@ -767,6 +867,23 @@ static int fcc_pick_rows(CcBuf *logits, size_t off, CcBuf *out, int n, int rows)
         out->d[2 * r + 1] = z > 0.f ? 1.f / z : 0.f;
     }
     fake_pick_rows += rows;
+    return 1;
+}
+/* sample_rows: the card's rule on the host (tests/sample_cand_ref.h) */
+static int fake_sample_rows;   /* rows sample_rows answered */
+static int fcc_sample_rows(CcBuf *logits, size_t off, CcBuf *prm, CcBuf *scr, CcBuf *out, int out_row0, int n, int rows, int cap) {
+    if (!fcc_ready() || !logits || !prm || !scr || !out || n < 1 || rows < 1 || cap < 1 || out_row0 < 0 ||
+        (off + (size_t)rows * n) * 4 > logits->bytes || prm->bytes < 8 || scr->bytes < (size_t)rows * CC_SAMPLE_SCR ||
+        (size_t)(out_row0 + rows) * CC_SAMPLE_ROW(cap) > out->bytes) return 0;
+    fake_chain_ops++;
+    for (int r = 0; r < rows; r++) {
+        char *row = (char *)out->d + (size_t)(out_row0 + r) * CC_SAMPLE_ROW(cap);
+        CcSampleHdr *h = (CcSampleHdr *)row;
+        memset(h, 0, sizeof *h);
+        h->n = sample_cand_ref(logits->d + off + (size_t)r * n, n, prm->d[0], prm->d[1], 2, cap,
+                               (SampleCand *)(row + sizeof *h), &h->mx, &h->sum, &h->last, &h->flags);
+    }
+    fake_sample_rows += rows;
     return 1;
 }
 static int fcc_matmul_rows(ColiCudaTensor *t, CcBuf *ids, CcBuf *x, CcBuf *y, int n) {
@@ -856,6 +973,7 @@ static ColiCudaChainOps fake_chain_table = {
     .ew_norm = fcc_ew_norm, .matmul_swiglu = fcc_matmul_swiglu, .select_qwen36_profile = fcc_select_qwen36_profile,
     .set_kernel_mask = fcc_set_kernel_mask,
     .probe_qwen36_profile = fcc_probe_qwen36_profile,
+    .sample_rows = fcc_sample_rows,
 };
 static int fake_chain_absent;   /* 1: a backend without the chain (an older DLL) */
 const ColiCudaChainOps *coli_cuda_chain_ops(void) { return fake_chain_absent ? NULL : &fake_chain_table; }

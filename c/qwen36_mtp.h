@@ -20,6 +20,10 @@ typedef struct {
     uint64_t voc_gen; int voc_reuse; /* one more at every rebuild of voc's list; the prompt tokens serve kept */
     float last_p;                    /* the newest draft's probability under the head */
     int pick_id, pick_ok;            /* q36_mg_row / q36_mc_row compact pick */
+    /* a sampled request's verify (q36_spec_step, spec_exact.h): the next draft's q goes to *q,
+     * from the head's logits at qtemp/qtopp; qdrawn draws the draft from it. A compact pick
+     * on the device leaves no logits: a point mass then, and the argmax. */
+    SpecQ *q; int qdrawn; float qtemp, qtopp;
     int *vid;                        /* Q36_MTP_VOCAB_IDS: row j of dvoc scores id vid[j] (NULL: id j) */
     void *Kc, *Vc; int stride;       /* the head's KV rows [KV][stride][hd], q36_kv_es() bytes an element */
     void **Kp, **Vp;                 /* the model's per-layer pointers and the head's after them */
@@ -353,15 +357,18 @@ static void q36_mtp_kv_rows(Model *m, const int *tok, const float *hid, int R, i
     double t0 = now_s();
     float *cat = falloc((int64_t)R * 2 * D), *x = falloc((int64_t)R * D), *nrm = falloc((int64_t)R * D);
     float *k = falloc((int64_t)R * kvo), *v = falloc((int64_t)R * kvo);
+    q36_embed_batch(m, tok, R, pos0, x);
+    #pragma omp parallel for schedule(static) if (R >= 16)
     for (int r = 0; r < R; r++) {
         float *em = cat + (int64_t)r * 2 * D;
-        q36_embed_row(m, tok[r], pos0 + r, em);
-        rmsnorm_row(em, em, p->enorm, D, c->eps);
-        rmsnorm_row(cat + (int64_t)r * 2 * D + D, hid + (int64_t)r * D, p->hnorm, D, c->eps);
+        rmsnorm_row(em, x + (int64_t)r * D, p->enorm, D, c->eps);
+        rmsnorm_row(em + D, hid + (int64_t)r * D, p->hnorm, D, c->eps);
     }
     matmul_d(x, cat, &p->eh, R, 2 * D, D);
+    #pragma omp parallel for schedule(static) if (R >= 16)
     for (int r = 0; r < R; r++) rmsnorm_row(nrm + (int64_t)r * D, x + (int64_t)r * D, p->L.in_ln, D, c->eps);
     matmul_d(k, nrm, &p->L.k, R, D, kvo); matmul_d(v, nrm, &p->L.v, R, D, kvo);
+    #pragma omp parallel for schedule(static) if (R >= 16)
     for (int r = 0; r < R; r++) for (int h = 0; h < KV; h++) {
         float *kh = k + (int64_t)r * kvo + h * kvd;
         if (p->L.kn) rmsnorm_row(kh, kh, p->L.kn, kvd, c->eps);
@@ -530,13 +537,18 @@ static int q36_mg_input(Model *m, const int *tok, const float *hid, int R, int p
     Q36MtpGpu *g = &g_q36_mg; Cfg *c = &m->c;
     int D = c->hidden, KV = c->kv_heads, kvd = c->k_head_dim, kvo = KV * kvd, half = c->rotary_dim / 2;
     float *em = vkc_ptr(g->emb), *cs = vkc_ptr(g->cs);
-    for (int r = 0; r < R; r++) q36_embed_row(m, tok[r], pos0 + r, em + (size_t)r * D);
+    q36_embed_batch(m, tok, R, pos0, em);
     if (hid) memcpy(vkc_ptr(g->hin), hid, (size_t)R * D * 4);
-    for (int s = 0; s < R; s++)
-        for (int j = 0; j < half; j++) {
-            float ang = (pos0 + s) * powf(c->theta, -2.0f * j / c->rotary_dim);
-            cs[(s * half + j) * 2] = cosf(ang); cs[(s * half + j) * 2 + 1] = sinf(ang);
-        }
+    if (half > 0) {
+        float inv[256];
+        for (int j = 0; j < half && j < 256; j++) inv[j] = powf(c->theta, -2.0f * j / c->rotary_dim);
+        #pragma omp parallel for schedule(static) if (R >= 16)
+        for (int s = 0; s < R; s++)
+            for (int j = 0; j < half; j++) {
+                float ang = (pos0 + s) * (j < 256 ? inv[j] : powf(c->theta, -2.0f * j / c->rotary_dim));
+                cs[((size_t)s * half + j) * 2] = cosf(ang); cs[((size_t)s * half + j) * 2 + 1] = sinf(ang);
+            }
+    }
     VkcRegion *rg = malloc(sizeof *rg * (size_t)R * KV);
     if (!rg) return 0;
     for (int s = 0; s < R; s++) for (int h = 0; h < KV; h++)
@@ -714,11 +726,12 @@ static void q36_mtp_rows(Model *m, const int *tok, const float *hid, int R, int 
     if (!logits) { q36_mtp_kv_rows(m, tok, hid, R, pos0); return; }
     double t0 = now_s();
     float *cat = falloc((int64_t)R * 2 * D), *x = falloc((int64_t)R * D), *nrm = falloc((int64_t)R * D), *tmp = falloc((int64_t)R * D);
+    q36_embed_batch(m, tok, R, pos0, x);
+    #pragma omp parallel for schedule(static) if (R >= 16)
     for (int r = 0; r < R; r++) {
         float *em = cat + (int64_t)r * 2 * D;
-        q36_embed_row(m, tok[r], pos0 + r, em);
-        rmsnorm_row(em, em, p->enorm, D, c->eps);
-        rmsnorm_row(cat + (int64_t)r * 2 * D + D, hid + (int64_t)r * D, p->hnorm, D, c->eps);
+        rmsnorm_row(em, x + (int64_t)r * D, p->enorm, D, c->eps);
+        rmsnorm_row(em + D, hid + (int64_t)r * D, p->hnorm, D, c->eps);
     }
     matmul_d(x, cat, &p->eh, R, 2 * D, D);
     for (int r = 0; r < R; r++) rmsnorm_row(nrm + (int64_t)r * D, x + (int64_t)r * D, p->L.in_ln, D, c->eps);
@@ -833,6 +846,27 @@ static void q36_mtp_pend_at(Model *m, int pos) {
     memcpy(p->pend, p->last + (int64_t)(pos - 1 - p->last_base) * D, sizeof(float) * D);
     p->len = pos - 1; p->has_pend = 1;
 }
+/* The draft from a head row's logits lg (or the device's compact pick): the argmax, its
+ * probability in last_p; under a sampled verify (p->q) also its q, and with qdrawn the draft
+ * drawn from q instead. */
+static int q36_mtp_pick(Q36Mtp *p, const float *lg, int V) {
+    int best = 0;
+    if (p->pick_ok) {   /* last_p set there */
+        best = p->pick_id; p->pick_ok = 0;
+        if (p->q) specq_point(p->q, best);
+        return best;
+    }
+    for (int i = 1; i < V; i++) if (lg[i] > lg[best]) best = i;
+    /* the draft's softmax probability: how deep a verify should go (Q36_MTP_PMIN) */
+    float z = 0, mx = lg[best];
+    for (int i = 0; i < V; i++) if (lg[i] - mx > -20.f) z += expf(lg[i] - mx);
+    p->last_p = z > 0 ? (float)(1.0 / z) : 0.f;
+    if (p->q) {
+        specq_from_logits(p->q, lg, V, p->qtemp, p->qtopp, SPEC_Q_MAX);
+        if (p->qdrawn) best = specq_draw(p->q, (double)rand() / ((double)RAND_MAX + 1.0));
+    }
+    return best;
+}
 /* The head's draft for the token after `tok` (about to be fed at pos): its row at pos;
  * `hidden` (D floats, may be NULL) gets the row's state for a deeper draft */
 static float *q36_mtp_scratch(float **buf, int *cap, int need) {
@@ -857,16 +891,7 @@ static int q36_mtp_draft(Model *m, int tok, int pos, float *hidden) {
         fclose(f);
     }
     p->done_pos = pos; p->done_tok = tok; p->drafts++;
-    int best = 0;
-    if (p->pick_ok) { best = p->pick_id; p->pick_ok = 0; }   /* last_p set there */
-    else {
-        for (int i = 1; i < V; i++) if (lg[i] > lg[best]) best = i;
-        /* the draft's softmax probability: how deep a verify should go (Q36_MTP_PMIN) */
-        float z = 0, mx = lg[best];
-        for (int i = 0; i < V; i++) if (lg[i] - mx > -20.f) z += expf(lg[i] - mx);
-        p->last_p = z > 0 ? (float)(1.0 / z) : 0.f;
-    }
-    return best;
+    return q36_mtp_pick(p, lg, V);
 }
 
 /* A deeper draft: the head's row at `pos` on its own state of the row before (`hidden`,
@@ -888,16 +913,7 @@ static int q36_mtp_draft_more(Model *m, float *hidden, int tok, int pos) {
 #endif
     q36_mtp_rows(m, &tok, h, 1, pos, lg, hidden);
     p->drafts++;
-    int best = 0;
-    if (p->pick_ok) { best = p->pick_id; p->pick_ok = 0; }   /* last_p set there */
-    else {
-        for (int i = 1; i < V; i++) if (lg[i] > lg[best]) best = i;
-        /* the draft's softmax probability: how deep a verify should go (Q36_MTP_PMIN) */
-        float z = 0, mx = lg[best];
-        for (int i = 0; i < V; i++) if (lg[i] - mx > -20.f) z += expf(lg[i] - mx);
-        p->last_p = z > 0 ? (float)(1.0 / z) : 0.f;
-    }
-    return best;
+    return q36_mtp_pick(p, lg, V);
 }
 
 /* Q36_MTP=1: the head, after the model and the device are up. Unset, the head drafts by itself for a dense model

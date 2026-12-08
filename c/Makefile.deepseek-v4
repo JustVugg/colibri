@@ -231,6 +231,8 @@ V4_DEEPGEMM_FLAGS += -DCOLI_DSV4_NO_TC
 endif
 V4_NVCCFLAGS = -O3 -std=c++20 --expt-relaxed-constexpr --expt-extended-lambda -Xcompiler=-fPIC \
                $(V4_CUDA_GENCODE) $(V4_DEEPGEMM_FLAGS)
+NVCC_THREADS ?= 0
+V4_NVCCFLAGS += --threads $(NVCC_THREADS)   # compile the gencode targets in parallel
 CFLAGS += -DCOLI_V4_GPU_TIER
 V4_WIN_EXTRA_OBJS += backend_cuda_dsv4.o
 # libcuda (driver API, TMA descriptors) is linked from the toolkit stubs: the
