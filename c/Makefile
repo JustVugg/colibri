@@ -1391,6 +1391,15 @@ expert-group-rows-test: tests/test_expert_group_rows_cuda.cu backend_cuda.cu bac
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_expert_group_rows_cuda.cu -o expert_group_rows_test$(EXE) $(GPU_TEST_LIBS)
 	./expert_group_rows_test$(EXE)
+# A prompt product's row has the same bits in a chunk of any width, 9..2048 rows (the K split counted
+# at a fixed width, not the chunk's): int8 rows and Q8_0 at the Qwen4 / Qwen3.8 trunk shapes. Needs a
+# GPU (sm_80+ takes the split tiles); FULL=1 every width, BENCH=1 timings.
+gemm_width_test$(EXE): tests/test_gemm_width_cuda.cu backend_cuda.cu backend_cuda.h cuda_bd.cuh fp8_format.h backend_gpu_compat.h
+	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
+	"$(GPUCC)" $(GPUFLAGS) tests/test_gemm_width_cuda.cu -o gemm_width_test$(EXE) $(GPU_TEST_LIBS)
+.PHONY: gemm-width-test
+gemm-width-test: gemm_width_test$(EXE)
+	./gemm_width_test$(EXE)
 
 # COLI_CUDA_F8_MMA (cuda_f8_mma.cuh): the tensor-core fmt=8 expert group against the
 # warp kernels and a CPU double reference within a derived per-output bound, its
