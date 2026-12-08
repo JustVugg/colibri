@@ -268,6 +268,25 @@ static int g_gpu;           /* where dense_to_gpu put the dense matrices: 0 the 
 static int g_cu_dev = -1;   /* the CUDA card (COLI_CUDA=1), -1 for none */
 #endif
 
+/* q.k a key (attention): the same sum for a row whatever block it is in; AVX2 in four lanes (the
+ * scalar loop did not vectorize, its sum has an order: 801 prompt tokens' attention took 59 s) */
+static inline float dotf(const float *a, const float *b, int n) {
+    int i = 0; float s = 0;
+#ifdef __AVX2__
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps(), s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+    for (; i + 32 <= n; i += 32) {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), s1);
+        s2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16), s2);
+        s3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24), s3);
+    }
+    for (; i + 8 <= n; i += 8) s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), s0);
+    s = hsum256(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)));
+#endif
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
+}
+
 static void matmul_bf16(float *y, const float *x, const uint16_t *W, int S, int I, int O) {
     #pragma omp parallel for schedule(static)
     for (int o = 0; o < O; o++) {
@@ -451,6 +470,7 @@ typedef struct {
     DW qkv, o;
     DW up, down;                  /* the dense MLP */
     float *router, *bias;         /* [E, H], [E] */
+    DW rdw;                       /* the router as a dense f32 matrix, for the card (its rows are router's) */
     float *enorm;                 /* [E, H]: each expert's output norm */
     DW sup, sdown;                /* the shared expert */
     float *snorm;
@@ -927,9 +947,22 @@ static void dense_to_gpu(Model *m) {
         /* the scales went up with the rows: with the host copy dropped, a call passes none */
         if (!keep_host) { free(d->w); d->w = NULL; free(d->s); d->s = NULL; freed += bytes; }
     }
-    fprintf(stderr, "[ergo] %s: %d of %d dense matrices on the card (%.2f of %.2f GB) in %.1f s, %.2f GB of RAM back "
-                    "(ERGO_GPU_HOST=1 keeps it); %.2f GB free on the card\n",
-            gpu_name(), placed, n, on / 1e9, all / 1e9, now_s() - t0, freed / 1e9, gpu_free_bytes() / 1e9);
+    /* the routers (f32, 8 MB a layer) after them: a prompt block's 512 rows scored on the CPU took
+     * most of "the rest"; their host copies stay (the read-ahead scores one row on the CPU) */
+    int routers = 0;
+    for (int li = 0; li < c->n_layers; li++) {
+        Layer *l = &m->L[li];
+        if (!c->moe[li] || !l->router) continue;
+        l->rdw = (DW){.fmt = DW_F32, .O = c->n_experts, .I = c->hidden, .w = l->router};
+        const size_t bytes = (size_t)c->n_experts * c->hidden * sizeof(float);
+        if (gpu_free_bytes() < reserve + bytes || !gpu_upload(&l->rdw.gt, l->router, NULL, dw_gpu_fmt(&l->rdw), c->hidden, c->n_experts)) {
+            l->rdw.gt = NULL; continue;
+        }
+        routers++; on += bytes;
+    }
+    fprintf(stderr, "[ergo] %s: %d of %d dense matrices on the card and %d routers (%.2f of %.2f GB) in %.1f s, %.2f GB of RAM "
+                    "back (ERGO_GPU_HOST=1 keeps it); %.2f GB free on the card\n",
+            gpu_name(), placed, n, routers, on / 1e9, all / 1e9, now_s() - t0, freed / 1e9, gpu_free_bytes() / 1e9);
 #else
     (void)m;
 #endif
@@ -1270,9 +1303,7 @@ static void attention(Model *m, int li, const float *xn, int n, int p0, float *o
                 float best = -INFINITY;
                 for (int j = first; j <= p; j++) {
                     const float *kr = Kc + (size_t)(j - lo) * kd + (size_t)kh * hd;
-                    float s = 0;
-                    for (int i = 0; i < hd; i++) s += q[i] * kr[i];
-                    s *= scale;
+                    float s = dotf(q, kr, hd) * scale;
                     score[j - first] = s;
                     if (s > best) best = s;
                 }
@@ -1406,7 +1437,17 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
         g_gt.s[gslot[j]].used = stamp; jobs[nj++] = j;
     }
     int ns = (int)(g_gt.share[phase] * (float)nb + 0.5f);
-    if (ns > g_gt.n - g_gt.nfix) ns = g_gt.n - g_gt.nfix;
+    /* the ring's slots, least recently used first: the card's thread takes its jobs one after another,
+     * so a slot takes a second streamed expert once its first is done (the ring capped a prompt
+     * group's share at its 16 slots, and the CPU computed the rest: 74 s against the card's 35) */
+    int ring[4096 + 256], nring = 0;
+    for (int si = g_gt.nfix; si < g_gt.n; si++) if (g_gt.s[si].used < stamp) ring[nring++] = si;
+    for (int a = 1; a < nring; a++) {
+        int v = ring[a], q = a - 1;
+        while (q >= 0 && g_gt.s[ring[q]].used > g_gt.s[v].used) { ring[q + 1] = ring[q]; q--; }
+        ring[q + 1] = v;
+    }
+    if (!nring) ns = 0;
     /* which of the RAM experts: in a prompt the ones with the most rows */
     int order[4096 + 256];
     for (int j = 0; j < nb; j++) order[j] = nr + j;
@@ -1418,16 +1459,13 @@ static void gt_split(Model *m, int li, const int *ids, Slot **slots, int nr, int
         }
     for (int k = 0; k < nb; k++) {
         const int j = order[k];
-        if (k < ns) {   /* the stream ring's least recently used slot no job of this step holds */
-            int best = -1; uint64_t old = UINT64_MAX;
-            for (int si = g_gt.nfix; si < g_gt.n; si++) if (g_gt.s[si].used < stamp && g_gt.s[si].used < old) { old = g_gt.s[si].used; best = si; }
-            if (best >= 0) {
-                GSlot *g = &g_gt.s[best];
-                if (g->key >= 0) g_gt.map[g->key] = -1;
-                g->key = li * E + ids[j]; g->used = stamp; g_gt.map[g->key] = best;
-                gslot[j] = best; jobs[nj++] = j;
-                continue;
-            }
+        if (k < ns) {   /* the ring's slots in turn; the last expert a slot takes stays there */
+            const int best = ring[k % nring];
+            GSlot *g = &g_gt.s[best];
+            if (g->key >= 0) g_gt.map[g->key] = -1;
+            g->key = li * E + ids[j]; g->used = stamp; g_gt.map[g->key] = best;
+            gslot[j] = best; jobs[nj++] = j;
+            continue;
         }
         cpu[nc++] = j;
     }
@@ -1544,7 +1582,8 @@ static void moe(Model *m, int li, const float *xn, int n, float *out) {
     int *sel = xmalloc((size_t)n * K * sizeof(int), "routing");
     float *wt = xmalloc((size_t)n * K * sizeof(float), "routing weights");
     float *logits = xmalloc((size_t)n * E * sizeof(float), "router logits");
-    matmul(logits, xn, l->router, n, H, E);
+    if (l->rdw.gt) dw_matmul(logits, xn, n, &l->rdw);   /* on the card */
+    else matmul(logits, xn, l->router, n, H, E);
     for (int t = 0; t < n; t++) {
         float *score = logits + (size_t)t * E;
         for (int e = 0; e < E; e++) score[e] = sigmoidf(score[e]);
@@ -1681,11 +1720,12 @@ static void echo_frame(const Echo *e, int pos, int token, const float *lo, int v
     fflush(stdout);
 }
 
-/* A prompt in blocks of ERGO_CHUNK rows (default 64): the last row's logits, or every row's into
+/* A prompt in blocks of ERGO_CHUNK rows (default 512): the last row's logits, or every row's into
  * all_logits (the teacher-forcing dump). With `echo`, every row goes through the head and is read
  * out as it comes. 0 when a served prompt's STOP or CANCEL stopped it before a block. */
 static int prefill(Model *m, const int *ids, int n, float *logits, float *all_logits, const Echo *echo) {
-    int chunk = env_int("ERGO_CHUNK", 64);
+    int chunk = env_int("ERGO_CHUNK", 512);   /* each block reads a layer's routed experts once: 801 tokens took 404 s in
+                                                * blocks of 64 and 223 s in blocks of 512 (antirez's GGUF, CUDA) */
     if (chunk < 1) chunk = 1;
     const int V = m->c.vocab;
     float *rows = NULL;
