@@ -15,7 +15,9 @@ hardcoded so the exact commands and evidence layout remain reproducible.
 | `c30e_e1_prep_preserve_fixture_evidence.py` | Copy the fixture evidence into the durable private repository and reconcile manifest, logs and hashes |
 | `c30e_e1_prep_runner_control_specs.py` | Generate bounded model-free control specs for the supervised runner |
 | `c30e_e1_prep_summarize_runner_controls.py` | Summarize runner control results and workspace preservation checks |
-| `c30e_e1_prep_target_specs.py` | Generate the 12 finite ordinary target specs (no launch) with distinct fresh capture paths and second-repeat compare wiring |
+| `c30e_e1_prep_target_specs.py` | Generate the 12 bounded initial-campaign target specs (no launch) with distinct fresh captures, second-repeat compare, campaign IDs, qpack-correct Metal profile and effective-evidence destinations |
+| `c30e_e1_prep_campaign_control_specs.py` | Generate distinct model-free campaign abort/ownership control specs |
+| `c30e_e1_prep_summarize_campaign_controls.py` | Summarize campaign ledger, abort propagation and single-arm ownership checks |
 
 The archived fixture run completed both monitored arms cleanly; the original
 harness hit a summary-only ordering error afterwards, so its manifest was

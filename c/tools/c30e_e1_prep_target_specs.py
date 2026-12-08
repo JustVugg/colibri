@@ -10,11 +10,13 @@ sys.path.insert(0, str(REPO / "c/tools"))
 from c30e_e1_observation_profile import CPU, FIXED, INFRA, METAL
 from c30e_e1_qual_capture import expected_size
 
-ROOT = Path("/Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v1")
+ROOT = Path("/Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261208-v2")
 SPECS = ROOT / "specs"
 CAPS = ROOT / "captures"
+EXEC = ROOT / "execution"
 SPECS.mkdir(parents=True, exist_ok=True)
 CAPS.mkdir(parents=True, exist_ok=True)
+EXEC.mkdir(parents=True, exist_ok=True)
 
 SNAP = Path("/Users/creemac/.lmstudio/models/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ2_XXS.colibri")
 SNAP_SHA = "8f9589d91d7b4f41f912d758436205b537055227a8c4ff38b8a2ee8c06774d18"
@@ -48,7 +50,7 @@ for arm in ("cpu", "metal"):
     env["SNAP"] = str(SNAP)
     profile = {
         "arm": arm, "env": env, "binary": str(binary), "binary_sha256": bsha,
-        "build_features": dict(FEATURES, metal=(arm == "metal")),
+        "build_features": dict(FEATURES, metal=(arm == "metal"), qpack=(arm == "metal")),
         "retained_capabilities": CAPABILITIES,
         "model_format": "gguf_text_iq2_gate_up_cpu_down",
         "snapshot": str(SNAP), "snapshot_sha256": SNAP_SHA,
@@ -59,13 +61,16 @@ for arm in ("cpu", "metal"):
         count, size = expected_size(shape)
         for rep in (1, 2):
             cap = CAPS / f"{arm}-{cp}-r{rep}.bin"
+            exec_path = EXEC / f"{arm}-{cp}-r{rep}.json"
             obj = {
-                "run_id": f"ordinary-{arm}-{cp}-r{rep}-20261208-v1",
+                "run_id": f"ordinary-{arm}-{cp}-r{rep}-20261208-v2",
                 "threads": "1",
+                "campaign_id": "ordinary-initial-20261208-v2",
                 "profile": profile,
                 "capture": {"path": str(cap), "spec": shape},
                 "argv": [str(binary), "16", "4", str(PREFIX)],
                 "prefix_sha256": PREFIX_SHA,
+                "execution_evidence": str(exec_path),
             }
             if rep == 2:
                 obj["compare"] = str(CAPS / f"{arm}-{cp}-r1.bin")
@@ -74,7 +79,9 @@ for arm in ("cpu", "metal"):
             index[path.name] = {"arm": arm, "checkpoint": cp, "repeat": rep,
                                 "end": shape["end"], "rows": shape["rows"],
                                 "records": count, "bytes": size,
-                                "capture": str(cap), "compare": obj.get("compare")}
+                                "capture": str(cap), "compare": obj.get("compare"),
+                                "execution_evidence": str(exec_path),
+                                "qpack_linked": arm == "metal"}
 (ROOT / "index.json").write_text(json.dumps(index, indent=2, sort_keys=True) + "\n")
 print(json.dumps({"specs": len(index), "root": str(ROOT),
                   "launches": len(index)}, indent=2))

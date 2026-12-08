@@ -79,6 +79,19 @@ reference rather than from historical CPU/Metal disagreement. No model load,
 service start, E2 or C31 is authorized; controlled Metal speculation and dynamic
 alternation remain deferred and the normal speculation gate is preserved.
 
+**Focused corrections accepted for review (2026-12-08):** the
+[target execution preparation](C30E_E1_TARGET_EXECUTION_PREPARATION.md) now
+records campaign-wide abort protection and single-arm ownership across fresh
+evidence directories, reconciliation of the actual `c/qwen36.c` digest
+(`9f1bc003…`) and Metal qpack linkage, and separation of structural capture
+validity from effective Metal execution evidence. The
+[reference policy](C30E_E1_MODEL_REFERENCE_POLICY.md) uses the sufficient rule
+`margin > 2·B_logit` and distinguishes selected-operation oracles from the
+full-model reference. The 12-launch matrix is a bounded initial campaign, not
+complete E1 coverage; parallel prefill `S>=64`, second prefix, reuse,
+upper-context and C30d obligations remain explicit gaps. No target load or
+service start is authorized.
+
 **Historical resume anchor (2026-12-04; checkout verified at `82f67777`):** branch
 `feature-IQ2_XXS`, HEAD and remote
 `82f67777041b8c3b00af461a0b436c81fd880336`. Pre-existing untracked artifacts
