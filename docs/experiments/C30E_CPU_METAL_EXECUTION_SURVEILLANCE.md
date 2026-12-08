@@ -44,6 +44,41 @@ policy. Profile exclusions and capability scope still need independent
 decisions.
 **E1 remains unqualified.** The full-target diagnostic authorization is spent.
 
+**Accepted model-free qualification capture fixture (2026-12-08, at
+`72ea960de01acd0bc1fd00de901f1968a8c4142f`):** independent architectural
+review accepted the bounded fixture PASS reported at this HEAD **within its
+tested scope only**. `python3 -m unittest c.tests.test_c30e_e1_qual_capture -v`
+ran under the fixture monitor (admission 86% free, 0.00 MiB swap; stop free<20%,
+swap growth>256 MiB, missing readings or 30 s): one test `OK`, exit 0, no stop,
+2.13 s wall, minimum free 86%, swap growth 0 MiB, 7 samples, zero deadline
+misses, no signals or surviving owned children. A second monitored offline
+validator arm covered the same model-free writer: exclusive creation (rewrite
+aborted), 18-record/580-byte canonical coverage, storage preflight with 256 MiB
+reserve, two independently written byte-identical captures
+(`6dba8fa72e54b41c038287c46e33971be3a2f114dc138d7d34867012f4488b6d`), same-file
+comparison refusal, and altered-logit detection (`6a8e3c5a9b3a26aa32cffffed03d3ab477b4b58405600cba43fb6f4880bcc2c5`,
+`pinned repeatability mismatch`). All 16 recorded checks passed; the reconstructed
+manifest was reconciled against the original stdout/memory logs and file hashes.
+Complete evidence is preserved outside Git at
+`/Users/creemac/colibri/c30e-e1-evidence/safety/qual-capture-fixture-20261208-v1/`
+(`result.json`, `reconciliation.json`, `hashes.txt`, original logs and captures).
+This acceptance does **not** qualify a target arm, the supervised runner, the
+build-gated engine, model numerics or live state; E1 stays unqualified and no
+target/service launch is authorized by it.
+
+**Final target-execution preparation (2026-12-08; still no launch):** the
+[ordinary target execution preparation](C30E_E1_TARGET_EXECUTION_PREPARATION.md)
+records the accepted fixture archive, a supervised clean-environment runner
+qualified by bounded model-free controls, and both compile-gated diagnostic
+engines built and hash-bound under monitored admission (frozen `c/qwen36` and
+`c/qwen36.c30d` unchanged). It defines a finite 12-launch ordinary CPU/Metal
+matrix (zero launches currently authorized). The separate
+[model-reference and numerical acceptance policy](C30E_E1_MODEL_REFERENCE_POLICY.md)
+proposes five distinct verdicts and derives bounds from an independent
+reference rather than from historical CPU/Metal disagreement. No model load,
+service start, E2 or C31 is authorized; controlled Metal speculation and dynamic
+alternation remain deferred and the normal speculation gate is preserved.
+
 **Historical resume anchor (2026-12-04; checkout verified at `82f67777`):** branch
 `feature-IQ2_XXS`, HEAD and remote
 `82f67777041b8c3b00af461a0b436c81fd880336`. Pre-existing untracked artifacts
