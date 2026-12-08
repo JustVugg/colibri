@@ -1118,7 +1118,7 @@ static void gt_init(Model *m) {
         }
         g->key = key; g->used = 0; g_gt.map[key] = n++;
     }
-    free(tmp.buf);
+    compat_aligned_free(tmp.buf);
     g_gt.n = n;
     /* a ring for the streamed experts (ERGO_CUDA_STREAM_SLOTS, 16): every other slot keeps its resident,
      * which an LRU over all of them lost to the stream within a token (1 hit in 40,875 copies) */

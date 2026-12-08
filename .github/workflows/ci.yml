@@ -2418,6 +2418,9 @@ jobs:
           make hy4_flash.exe CUDA_DLL=1
           test -f hy4_flash.exe || { echo "hy4_flash CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "hy4_flash.exe built against the DLL loader"
+          make ergo.exe CUDA_DLL=1
+          test -f ergo.exe || { echo "ergo CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
+          echo "ergo.exe built against the DLL loader"
           make mimo.exe CUDA_DLL=1
           test -f mimo.exe || { echo "mimo CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "mimo.exe built against the DLL loader"
@@ -2493,6 +2496,7 @@ jobs:
             c/qwen38.exe
             c/deepseek_v41.exe
             c/hy4_flash.exe
+            c/ergo.exe
             c/mimo.exe
             c/inkling.exe
             c/olmoe.exe
@@ -2515,7 +2519,7 @@ jobs:
       # rieseguiva un binario non strumentato. Uno di quei test era rosso da
       # settimane senza che nessuno potesse vederlo.
       - name: Build the engines those tests exercise
-        run: make -C c -j"$(nproc)" kimi_k3 inkling colibri olmoe qwen38 qwen36 deepseek_v41 qwenimage glm53 mimo
+        run: make -C c -j"$(nproc)" kimi_k3 inkling colibri olmoe qwen38 qwen36 deepseek_v41 qwenimage glm53 mimo ergo
       - name: Python test suite
         run: cd c && python3 -m unittest discover -s tests -p 'test_*.py'
 
