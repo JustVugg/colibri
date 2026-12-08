@@ -64,6 +64,8 @@
 #include "pin_pool.h"
 #include "tok.h"
 #include "serve_codec.h"
+#include <pthread.h>
+#include <sched.h>
 #ifdef COLI_CUDA
 #include "backend_cuda.h"   /* the dense matrices on the card (COLI_CUDA=1, dense_to_cuda) */
 #endif
@@ -396,7 +398,7 @@ static void dw_load_bf16(DW *d, shards *S, const char *name, int O, int I, int t
 
 /* ------------------------------------------------------------------ model ---- */
 
-typedef struct { int eid; uint64_t used; uint8_t *buf; const uint8_t *part[4]; int pinned; } Slot;   /* part: each matrix's bytes in buf;
+typedef struct { int eid; uint64_t used; uint8_t *buf; const uint8_t *part[4]; int pinned; int loading, pf; } Slot;   /* pf: read ahead, not routed yet */   /* part: each matrix's bytes in buf;
                                                                                                     * pinned: buf page-locked for the card's copies */
 typedef struct { Slot *s; int n, cap; int *by_expert; } LCache;
 typedef struct { int fd[4]; int64_t off[4]; } ERef;   /* up codes, up scales, down codes, down scales;
@@ -435,6 +437,8 @@ typedef struct {
     int ctx, pos;
     kv_prefix kvp;
     uint64_t clock, hits, miss, bytes_read, forwards;
+    uint64_t pf_issued, pf_used, pf_waits;   /* the next layer's experts read ahead (ERGO_PREFETCH) */
+    double t_pf_wait;
     double t_disk, t_expert, t_attn;
     int direct;                   /* ERGO_DIRECT (1): the experts read with O_DIRECT, past the page cache */
     uint8_t **ehit;               /* [layer][expert] routed this turn, for HITS */
@@ -584,7 +588,15 @@ static void experts_ensure(Model *m, int li, const int *want, int n, Slot **out)
     uint64_t stamp = ++m->clock;
     for (int j = 0; j < n; j++) {
         int si = lc->by_expert[want[j]];
-        if (si >= 0) { out[j] = &lc->s[si]; out[j]->used = stamp; m->hits++; }
+        if (si >= 0) {
+            out[j] = &lc->s[si]; out[j]->used = stamp; m->hits++;
+            if (__atomic_load_n(&out[j]->loading, __ATOMIC_ACQUIRE)) {   /* read ahead, still in flight */
+                const double tw = now_s();
+                while (__atomic_load_n(&out[j]->loading, __ATOMIC_ACQUIRE)) sched_yield();
+                m->pf_waits++; m->t_pf_wait += now_s() - tw;
+            }
+            if (out[j]->pf) { out[j]->pf = 0; m->pf_used++; }
+        }
         else { out[j] = NULL; miss_idx[nmiss++] = j; }
     }
     for (int k = 0; k < nmiss; k++) {
@@ -593,11 +605,21 @@ static void experts_ensure(Model *m, int li, const int *want, int n, Slot **out)
         else {
             uint64_t oldest = UINT64_MAX;
             for (int s = 0; s < lc->n; s++)
-                if (lc->s[s].used < stamp && lc->s[s].used < oldest) { oldest = lc->s[s].used; best = s; }
+                if (lc->s[s].used < stamp && lc->s[s].used < oldest && !__atomic_load_n(&lc->s[s].loading, __ATOMIC_ACQUIRE)) {
+                    oldest = lc->s[s].used; best = s;
+                }
+        }
+        if (best < 0) {   /* every slot this step does not use is still being read ahead: wait for one */
+            for (int s = 0; s < lc->n && best < 0; s++)
+                if (lc->s[s].used < stamp && __atomic_load_n(&lc->s[s].loading, __ATOMIC_ACQUIRE)) {
+                    while (__atomic_load_n(&lc->s[s].loading, __ATOMIC_ACQUIRE)) sched_yield();
+                    best = s;
+                }
         }
         if (best < 0) { fprintf(stderr, "[ergo] expert cache smaller than one routing step\n"); exit(1); }
         Slot *s = &lc->s[best];
         if (s->eid >= 0) lc->by_expert[s->eid] = -1;
+        s->pf = 0;
         s->eid = want[miss_idx[k]];
         s->used = stamp;
         lc->by_expert[s->eid] = best;
@@ -642,6 +664,82 @@ static void experts_preload(Model *m) {
     const double dt = now_s() - t0;
     fprintf(stderr, "[ergo] preloaded %d experts of the GGUF's calibrated order (%d listed) in %.1f s, %.1f GB/s "
                     "(ERGO_PRELOAD=0: cold)\n", n, c->npreload, dt, dt > 0 ? (double)n * (double)m->e_bytes / dt / 1e9 : 0.0);
+}
+
+/* Read ahead (ERGO_PREFETCH, on): during a decode step, once a layer's attention is done, the
+ * next MoE layer's router scores the residual (under that layer's FFN norm) and its likely
+ * experts that are in neither the card's slots nor RAM start reading into that layer's cache, on
+ * threads of their own, while this layer's experts compute; the next layer's lookup waits for one
+ * still in flight. The next layer's real input differs by its attention, so some reads go unused
+ * (the line at the end counts them): ERGO_PREFETCH_K experts a row (8). */
+typedef struct { Model *m; int li; Slot *s; } PfJob;
+static struct { pthread_mutex_t mu; pthread_cond_t cv; PfJob *q; int head, tail, cap, started; } g_pf = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, 0, 0, 0, 0};
+static void *pf_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_pf.mu);
+        while (g_pf.head == g_pf.tail) pthread_cond_wait(&g_pf.cv, &g_pf.mu);
+        PfJob j = g_pf.q[g_pf.head % g_pf.cap]; g_pf.head++;
+        pthread_mutex_unlock(&g_pf.mu);
+        expert_read(j.m, j.li, j.s->eid, j.s);
+        __atomic_store_n(&j.s->loading, 0, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+static void pf_start(int threads) {
+    g_pf.cap = 4096; g_pf.q = xmalloc((size_t)g_pf.cap * sizeof(PfJob), "read-ahead queue");
+    for (int i = 0; i < threads; i++) { pthread_t t; if (pthread_create(&t, NULL, pf_worker, NULL) == 0) { pthread_detach(t); g_pf.started++; } }
+}
+static int g_pf_k = -1;
+static int expert_on_card(int li, int e, int E);
+static void rmsnorm(float *out, const float *x, const float *w, int n, float eps);
+static void prefetch_next(Model *m, int li, const float *h, int n) {
+    Cfg *c = &m->c;
+    if (g_pf_k < 0) {
+        g_pf_k = env_int("ERGO_PREFETCH", 1) ? env_int("ERGO_PREFETCH_K", 8) : 0;
+        if (g_pf_k > c->n_experts) g_pf_k = c->n_experts;
+        if (g_pf_k > 0) pf_start(env_int("ERGO_PREFETCH_THREADS", 4));
+    }
+    if (g_pf_k <= 0 || !g_pf.started || n != 1) return;
+    int nl = li + 1;
+    while (nl < c->n_layers && !c->moe[nl]) nl++;
+    if (nl >= c->n_layers) return;
+    Layer *l = &m->L[nl];
+    LCache *lc = &m->cache[nl];
+    const int H = c->hidden, E = c->n_experts;
+    float *xp = xmalloc((size_t)H * sizeof(float), "read-ahead row"), *sc = xmalloc((size_t)E * sizeof(float), "read-ahead scores");
+    rmsnorm(xp, h, l->ln_ffn, H, c->eps);
+    matmul(sc, xp, l->router, 1, H, E);
+    for (int e = 0; e < E; e++) sc[e] = sigmoidf(sc[e]) + l->bias[e];
+    const uint64_t stamp = ++m->clock;
+    const int most = g_pf_k < lc->cap / 2 ? g_pf_k : lc->cap / 2;   /* half the layer's slots at most */
+    for (int k = 0; k < most; k++) {
+        int best = -1; float bv = -INFINITY;
+        for (int e = 0; e < E; e++) if (sc[e] > bv) { bv = sc[e]; best = e; }
+        if (best < 0) break;
+        sc[best] = -INFINITY;
+        if (lc->by_expert[best] >= 0 || expert_on_card(nl, best, E)) continue;
+        int slot = -1;
+        if (lc->n < lc->cap) slot = lc->n++;
+        else {
+            uint64_t oldest = UINT64_MAX;
+            for (int s = 0; s < lc->n; s++)
+                if (lc->s[s].used < oldest && !__atomic_load_n(&lc->s[s].loading, __ATOMIC_ACQUIRE)) { oldest = lc->s[s].used; slot = s; }
+        }
+        if (slot < 0) break;
+        Slot *s = &lc->s[slot];
+        if (s->eid >= 0) lc->by_expert[s->eid] = -1;
+        s->eid = best; s->used = stamp; s->pf = 1; lc->by_expert[best] = slot;
+        __atomic_store_n(&s->loading, 1, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&g_pf.mu);
+        g_pf.q[g_pf.tail % g_pf.cap] = (PfJob){m, nl, s}; g_pf.tail++;
+        pthread_cond_signal(&g_pf.cv);
+        pthread_mutex_unlock(&g_pf.mu);
+        m->pf_issued++;
+        m->bytes_read += (uint64_t)m->e_bytes;
+    }
+    free(xp); free(sc);
 }
 
 static void kv_alloc(Model *m, int ctx) {
@@ -828,6 +926,14 @@ static void gt_init(Model *m) {
             n, n * (double)eb / 1e9, now_s() - t0, fb / 1e9);
 }
 #endif
+
+static int expert_on_card(int li, int e, int E) {
+#ifdef COLI_CUDA
+    return g_gt.n && g_gt.map[li * E + e] >= 0;
+#else
+    (void)li; (void)e; (void)E; return 0;
+#endif
+}
 
 static void model_load(Model *m, const char *dir, int cap) {
     Cfg *c = &m->c;
@@ -1397,6 +1503,7 @@ static void layers_cpu(Model *m, float *h, int n, int p0, int l0, float *xn, flo
         attention(m, li, xn, n, p0, tmp);
         gate_in(h, tmp, n, H, l->ln_post_attn, l->ga_branch, l->ga_resid, c->eps);
         if (trace) fwrite(h, sizeof(float), (size_t)n * H, trace);
+        if (c->moe[li]) prefetch_next(m, li, h, n);   /* the next MoE layer's likely experts, read while this one computes */
         for (int t = 0; t < n; t++) rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_ffn, H, c->eps);
         if (c->moe[li]) moe(m, li, xn, n, tmp);
         else mlp_relu2(&l->up, &l->down, xn, n, tmp);
@@ -2126,6 +2233,11 @@ int main(int argc, char **argv) {
             (unsigned long long)m->hits, (unsigned long long)m->miss, m->bytes_read / 1e6, rss_gb(),
             m->t_disk, m->t_disk > 0 ? m->bytes_read / 1e9 / m->t_disk : 0.0, m->t_expert, m->t_attn,
             total - m->t_disk - m->t_expert - m->t_attn);
+    if (m->pf_issued)
+        fprintf(stderr, "[ergo] read-ahead: %llu experts of the next layer read during this one's, %llu of them routed "
+                        "(%.0f%%), %llu waited for (%.2fs)\n",
+                (unsigned long long)m->pf_issued, (unsigned long long)m->pf_used,
+                100.0 * (double)m->pf_used / (double)m->pf_issued, (unsigned long long)m->pf_waits, m->t_pf_wait);
 #ifdef COLI_CUDA
     if (g_gt.n)
         fprintf(stderr, "[ergo] CUDA expert tier: %d slots, %llu resident hits, %llu streamed (%.1f GB over the bus), "

@@ -1005,10 +1005,16 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 |---|---|---|
 | `ERGO_DENSE_BITS` | 8 | Ergo: 8 keeps the dense weights as int8 per row (Ergo's dense part is 37 GiB at BF16), not exact; 0 keeps them as released (BF16), exact; 32 is f32, the oracle's configuration. |
 | `ERGO_READ_THREADS` | 8 | Ergo: parallel expert reads per layer. |
+| `ERGO_PREFETCH` | 1 | Ergo, decode: once a layer's attention is done, the next MoE layer's router scores the residual and its likely experts that are neither on the card nor in RAM are read on threads of their own while this layer's experts compute; the next layer waits for one still in flight. 0: off. |
+| `ERGO_PREFETCH_K` | 8 | Ergo: experts read ahead a layer, at most half the layer's slots. |
+| `ERGO_PREFETCH_THREADS` | 4 | Ergo: the read-ahead's threads. |
 | `ERGO_PRELOAD` | 1 | Ergo: a GGUF that lists its calibrated hottest experts (antirez's DwarfStar GGUF, `expert_preload_order` in the imported config) has them read into the caches at startup, up to each layer's slots; 0 starts cold. |
 | `ERGO_DIRECT` | 1 | Ergo: 0 reads the experts through the page cache instead of `O_DIRECT`. |
 | `ERGO_CHUNK` | 64 | Ergo: prompt tokens per prefill block. |
 | `ERGO_CTX` | `CTX`, else 8192 | Ergo: context the KV cache is sized for, capped by the checkpoint. |
+| `ERGO_CUDA_EXPERTS` | 1 | Ergo with `COLI_CUDA=1`: the CUDA expert tier, whole experts in the card memory the dense matrices leave (the GGUF's calibrated order first); a step's experts the card holds run there, and a share of the others is copied over the bus and computed by the card beside the CPU, the share following which side waited. 0: off. GGUF experts of one type across the layers only. |
+| `ERGO_CUDA_EXPERT_GB` | the card's free memory less `ERGO_CUDA_RESERVE_MB` | Ergo: the CUDA expert tier's size in GB at most. |
+| `ERGO_CUDA_PIN` | 1 | Ergo: page-lock a RAM slot before the card's first copy from it (the bus's full rate); 0 copies from pageable memory. |
 | `ERGO_CUDA_HOST` | 0 | Ergo with `COLI_CUDA=1`: 1 keeps the host copies of the dense matrices the card holds (by default they are dropped and their RAM goes to the experts' cache). |
 | `ERGO_CUDA_RESERVE_MB` | 1024 | Ergo with `COLI_CUDA=1`: card memory left free when the dense matrices go up (each layer's attention and shared expert first, then the dense MLP and the head). |
 | `ERGO_CAP` | 64 | Ergo: expert cache slots per layer when no argument gives one; never below one routing step. |
