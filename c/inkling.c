@@ -3426,6 +3426,7 @@ static void ink_vk_moe(Model *m, Layer *l, int layer, const float *x, int S, flo
         }
         int ndev;
         if (xscaled) {
+            #pragma omp parallel for schedule(static) if (n > 512)
             for (int i = 0; i < n; i++) {
                 if (ib[i] < 0) continue;
                 const float sc = l->xgsc[ib[i]], *xr = xb + (int64_t)(i / K) * D;
@@ -3446,6 +3447,7 @@ static void ink_vk_moe(Model *m, Layer *l, int layer, const float *x, int S, flo
             ink_vk_cpu_pairs(m, layer, xb, n, ib, taken, ctb, g);
             memset(taken, 0, (size_t)n);
         }
+        #pragma omp parallel for schedule(static) if (rows > 64)
         for (int s = 0; s < rows; s++) {
             float *os = out + (int64_t)(s0 + s) * D;
             const float *w = wgt + (int64_t)(s0 + s) * (K + ns);
