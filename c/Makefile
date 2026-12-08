@@ -543,7 +543,7 @@ endif
 # and any two that each added a test conflicted on that line by construction; #386 hit it
 # twice while being rebased. A first attempt (#731) globbed tests/test_*.c, which was wrong
 # in the other direction: it promoted files that deliberately have no rule (a branch's
-# work-in-progress test, test_fse, test_tok, test_tok_kimi, test_vk_mxfp4) into gates, and
+# work-in-progress test, test_tok, test_tok_kimi, test_vk_mxfp4) into gates, and
 # they fail to link. Having a rule is the honest definition of "this is a gate".
 # RULE_NAMES is every `NAME$(EXE):` rule, with its directory; one pass over the
 # Makefile serves both TEST_RULES here and ENGINE_RULES (#1741, end of file).
@@ -576,7 +576,7 @@ TEST_EXCLUDE = test_uring test_deepseek_v4 test_v4_ownership test_v4_serve_frami
 	test_segment_adapters_registration test_segment_adapters_real test_olmoe_segment_real \
 	test_edge_adapters_registration test_edge_adapters_real \
 	test_xdna_execution test_xdna_failure test_npu_lane \
-	test_gsgemv_sse41 test_qgemv_sse41 test_olmoe_dot_i8_16_sse41 test_st_f16_bf16_simd_sse41 test_qwen38_tier_engine test_qwen38_dn_gpu test_qwen38_cuda_chain \
+	test_gsgemv_sse41 test_qgemv_sse41 test_olmoe_dot_i8_16_sse41 test_st_f16_bf16_simd_sse41 test_qwen38_tier_engine test_qwen38_fp8_scale_layout test_qwen38_dn_gpu test_qwen38_cuda_chain \
 	test_e8x4g64_loader test_qwenimage_vae test_qwenimage_vision test_vk_tier \
 	test_i4_grouped_sse41 test_i4_grouped_sse41_o1 test_i4_grouped_sse41_no_contract test_idot_ssse3 test_int_kernel_exact_ssse3 \
 	test_ggml_quants test_gguf_c test_gq_dot
@@ -795,6 +795,8 @@ VK_SPV   += shaders/chain_gemv2.spv
 # indexer's scores in tiles of rows on a module of their own (workgroup memory is
 # sized a module), and a prompt chunk's attention in three passes
 VK_SPV   += shaders/chain_dsv4.spv shaders/chain_dsv4_idx.spv shaders/chain_dsv4_pa.spv
+# Hy4-Flash's iHC, Engram gate, RoPE, KV rows, compressed indexer and sink attention (vk_chain.h: vkc_hy4_*)
+VK_SPV   += shaders/chain_hy4.spv
 # Kimi K3's attention residuals and SiTU-GLU (vk_chain.h)
 VK_SPV   += shaders/chain_ares.spv
 # Inkling-2's attention residuals, L2 clips and dynamic convolutions (vk_chain.h: vkc_ink2_*)
@@ -820,11 +822,13 @@ VK_SPV   += shaders/qmatmul_grp_q.spv shaders/qmatmul_grp_gate_up_q.spv
 VK_SPV   += shaders/qmatmul_grp_qc.spv shaders/qmatmul_grp_gate_up_qc.spv
 # inkling's chain ops (made on first use): the short convolution and the attention
 # with its relative-position bias
-VK_SPV   += shaders/chain_sconv.spv shaders/chain_relattn.spv
+VK_SPV   += shaders/chain_sconv.spv shaders/chain_relattn.spv shaders/chain_relattn_tile.spv
 # blocked attention for prompt chunks (made on first use; vk_chain.c, chain_attnb.comp)
 VK_SPV   += shaders/chain_attnb.spv
 # a grid of copy regions in one dispatch (made on first use; vk_chain.c, chain_copy2d.comp)
 VK_SPV   += shaders/chain_copy2d.spv
+# prism.hadamard's activation rotation (made on first use; vk_chain.c, chain_hadamard.comp)
+VK_SPV   += shaders/chain_hadamard.spv
 # the int8/int4 prompt GEMM on the matrix units (optional at run time)
 VK_SPV   += shaders/chain_gemm.spv
 # the KV cache split between the device and the host past the device's budget
@@ -877,7 +881,8 @@ all: colibri$(EXE)
 # deterministic; ref.json is committed and comes from Moonshot's own modeling
 # code (tools/make_kimi_k3_ref.py, maintainer-run, SHA-256-pinned), so CI
 # needs neither torch nor network.  kimi_k3 builds on every platform, so
-# unlike the V4 targets this needs no support gate.
+# unlike the V4 targets this needs no support gate.  tests/kimi_k3_mirror_check.py
+# reads the routed experts from COLI_MODEL_MIRROR copies and expects the same tokens.
 .PHONY: kimi-k3-tiny-generate kimi-k3-tiny-check
 kimi-k3-tiny-generate:
 	$(PYTHON) tools/make_kimi_k3_tiny.py --output ./kimi_k3_tiny --force
@@ -885,6 +890,9 @@ kimi-k3-tiny-generate:
 
 kimi-k3-tiny-check: kimi-k3-tiny-generate kimi_k3$(EXE)
 	$(PYTHON) tests/test_kimi_k3_tiny.py \
+		--binary ./kimi_k3$(EXE) \
+		--fixture ./kimi_k3_tiny
+	$(PYTHON) tests/kimi_k3_mirror_check.py \
 		--binary ./kimi_k3$(EXE) \
 		--fixture ./kimi_k3_tiny
 	$(PYTHON) tests/test_kimi_k3_ckpt.py \
@@ -1191,7 +1199,7 @@ backend_cuda.o: backend_cuda.cu backend_cuda.h cuda_bd.cuh cuda_chain.h fp8_form
 
 # The dense chain on a CUDA device (cuda_chain.h): the backend's twin of vk_chain.c,
 # built into the same backend (one table export, coli_cuda_chain_ops).
-cuda_chain.o: cuda_chain.cu cuda_chain.h cuda_dsv4c.cuh cuda_glm53c.cuh cuda_k3c.cuh cuda_inkc.cuh cuda_dflash.cuh backend_cuda.h backend_gpu_compat.h .build-config qwen36_cuda_profile.h
+cuda_chain.o: cuda_chain.cu cuda_chain.h cuda_dsv4c.cuh cuda_glm53c.cuh cuda_k3c.cuh cuda_inkc.cuh cuda_dflash.cuh cuda_hy4c.cuh backend_cuda.h backend_gpu_compat.h .build-config qwen36_cuda_profile.h
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) -c cuda_chain.cu -o $@
 
@@ -1388,7 +1396,7 @@ expert-group-rows-test: tests/test_expert_group_rows_cuda.cu backend_cuda.cu bac
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_expert_group_rows_cuda.cu -o expert_group_rows_test$(EXE) $(GPU_TEST_LIBS)
 	./expert_group_rows_test$(EXE)
 
-cuda-test: tests/test_mxfp4_expert_cuda.cu tests/test_mxfp4_group_cuda.cu backend_cuda.cu backend_cuda.h fp8_format.h backend_gpu_compat.h tests/test_backend_cuda.cu tests/test_ragged_attention.cu tests/test_absorb_determinism.cu tests/test_mxfp4_cuda.cu tests/mxfp4_ref.c tests/test_fp8_warp_cuda.cu tests/test_fp8_cuda.cu tests/test_weights_owned_cuda.cu tests/test_cuda_fmt_trap_cuda.cu tests/test_alloc_footprint_cuda.cu tests/test_cuda_init_failure.cu tests/test_expert_group_rows_cuda.cu tests/test_vision_attention_cuda.cu tests/test_gemv_sk_part_cuda.cu
+cuda-test: tests/test_mxfp4_expert_cuda.cu tests/test_mxfp4_group_cuda.cu backend_cuda.cu backend_cuda.h fp8_format.h backend_gpu_compat.h tests/test_backend_cuda.cu tests/test_ragged_attention.cu tests/test_absorb_determinism.cu tests/test_mxfp4_cuda.cu tests/mxfp4_ref.c tests/test_fp8_warp_cuda.cu tests/test_fp8_tc_cuda.cu tests/test_fp8_cuda.cu tests/test_weights_owned_cuda.cu tests/test_cuda_fmt_trap_cuda.cu tests/test_alloc_footprint_cuda.cu tests/test_cuda_init_failure.cu tests/test_expert_group_rows_cuda.cu tests/test_vision_attention_cuda.cu tests/test_vision_blocks_cuda.cu tests/test_gemv_sk_part_cuda.cu tests/test_bf16_cuda.cu
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_backend_cuda.cu -o backend_cuda_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	./backend_cuda_test$(EXE)
@@ -1406,6 +1414,9 @@ cuda-test: tests/test_mxfp4_expert_cuda.cu tests/test_mxfp4_group_cuda.cu backen
 	# the Qwen vision tower's attention on the card against double precision, and its bits launch to launch
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_vision_attention_cuda.cu -o vision_attention_test$(EXE) $(GPU_TEST_LIBS)
 	./vision_attention_test$(EXE)
+	# the tower's matrices and whole blocks on the card against double precision
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_vision_blocks_cuda.cu -o vision_blocks_test$(EXE) $(GPU_TEST_LIBS)
+	./vision_blocks_test$(EXE)
 	# weight_at's device-side refusal (the __trap()) on real silicon. The
 	# host-side half is tests/test_cuda_fmt_guard.c, which runs in the CPU
 	# suite and cannot execute device code. Includes backend_cuda.cu itself:
@@ -1413,6 +1424,15 @@ cuda-test: tests/test_mxfp4_expert_cuda.cu tests/test_mxfp4_group_cuda.cu backen
 	# API by design. Re-execs itself per probe (the trap poisons the context).
 	"$(GPUCC)" $(GPUFLAGS) tests/test_cuda_fmt_trap_cuda.cu -o cuda_fmt_trap_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	./cuda_fmt_trap_test$(EXE)
+	# fmt=9 (bf16): decode sweep over all 65536 bit patterns against st.h's
+	# bf16_to_f32, matmul parity against a double CPU reference, and the
+	# scale-free contract (upload/refresh/byte count with scales == NULL,
+	# plus the negative control that a scaled format still refuses NULL).
+	# Includes backend_cuda.cu itself, so only the test file is compiled.
+	# Runs early: it is the cheapest kernel test in the recipe and has no
+	# host-dependent failure mode.
+	"$(GPUCC)" $(GPUFLAGS) tests/test_bf16_cuda.cu -o bf16_cuda_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./bf16_cuda_test$(EXE)
 	# fmt=8 warp kernels (COLI_CUDA_F8_WARP): decode sweep, census + tail
 	# shapes, S-invariance, NaN/denormal policy. Includes backend_cuda.cu
 	# itself (kernel-level oracle), so only the test file is compiled.
@@ -1420,6 +1440,9 @@ cuda-test: tests/test_mxfp4_expert_cuda.cu tests/test_mxfp4_group_cuda.cu backen
 	# failure on some hosts and would otherwise abort the recipe first.
 	"$(GPUCC)" $(GPUFLAGS) tests/test_fp8_warp_cuda.cu -o fp8_warp_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	./fp8_warp_test$(EXE)
+	# fmt=8 groups on the tensor cores (COLI_CUDA_F8_TC): within the CPU's bound, the warp kernels' bits off
+	"$(GPUCC)" $(GPUFLAGS) tests/test_fp8_tc_cuda.cu -o fp8_tc_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./fp8_tc_test$(EXE)
 	# The batch and ragged absorb kernels must reproduce their own output: they
 	# reduce in a fixed tree order with no atomics, so two identical launches
 	# that disagree have read shared memory another thread was still writing.
@@ -1566,6 +1589,7 @@ cuda-chain-check: backend_cuda.o cuda_chain.o
 	$(MAKE) cuda-dsv4c-check
 	$(MAKE) cuda-glm53c-check
 	$(MAKE) cuda-k3c-check
+	$(MAKE) cuda-hy4c-check
 	$(MAKE) cuda-inkc-check
 # DeepSeek V4.1's layer ops on the CUDA chain (cuda_dsv4c.cuh) against the CPU's references.
 cuda-dsv4c-check: backend_cuda.o cuda_chain.o
@@ -1582,6 +1606,11 @@ cuda-glm53c-check: backend_cuda.o cuda_chain.o
 cuda-k3c-check: backend_cuda.o cuda_chain.o
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_k3c.cu -o cuda_k3c_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	./cuda_k3c_test$(EXE)
+
+# Hy4-Flash's ops on the CUDA chain (cuda_hy4c.cuh) against hy4_flash.c's arithmetic.
+cuda-hy4c-check: backend_cuda.o cuda_chain.o
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_hy4c.cu -o cuda_hy4c_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./cuda_hy4c_test$(EXE)
 
 # Inkling's and Inkling-2's ops on the CUDA chain (cuda_inkc.cuh) against the CPU's arithmetic.
 cuda-inkc-check: backend_cuda.o cuda_chain.o
@@ -1619,9 +1648,16 @@ gpu-compile: backend_cuda.o cuda_chain.o
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_ragged_attention.cu -o ragged_attention_test$(EXE) $(GPU_TEST_LIBS)
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_absorb_determinism.cu -o absorb_determinism_test$(EXE) $(GPU_TEST_LIBS)
 	"$(GPUCC)" $(GPUFLAGS) tests/test_fp8_warp_cuda.cu -o fp8_warp_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	"$(GPUCC)" $(GPUFLAGS) tests/test_fp8_tc_cuda.cu -o fp8_tc_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	"$(GPUCC)" $(GPUFLAGS) tests/test_weights_owned_cuda.cu -o weights_owned_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	"$(GPUCC)" $(GPUFLAGS) tests/test_cuda_fmt_trap_cuda.cu -o cuda_fmt_trap_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	"$(GPUCC)" $(GPUFLAGS) tests/test_gemv_sk_part_cuda.cu -o gemv_sk_part_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+
+# fmt=8 groups on the tensor cores alone; BENCH=1 adds the kernels' time against the warp kernels
+fp8-tc-test: backend_cuda.cu backend_cuda.h fp8_format.h backend_gpu_compat.h tests/test_fp8_tc_cuda.cu
+	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
+	"$(GPUCC)" $(GPUFLAGS) tests/test_fp8_tc_cuda.cu -o fp8_tc_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./fp8_tc_test$(EXE)
 
 cuda-bench: backend_cuda.cu backend_cuda.h fp8_format.h backend_gpu_compat.h tests/bench_tensor_core.cu
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
@@ -1716,8 +1752,11 @@ ifneq ($(EXE),)
 .PHONY: qwenimage
 qwenimage: qwenimage$(EXE)
 endif
-qwenimage$(EXE): qwenimage.c $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(CFLAGS) qwenimage.c $(VK_OBJ) -o qwenimage$(EXE) $(LDFLAGS)
+qwenimage$(EXE): qwenimage.c $(QWEN36_METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(CUDA_OBJ) .build-config
+	$(CC) $(CFLAGS) qwenimage.c $(QWEN36_METAL_OBJ) $(VK_OBJ) $(CUDA_OBJ) -o qwenimage$(EXE) $(LDFLAGS) $(QWEN36_GRAPH_LDFLAGS)
+
+tests/bench_qwenimage_metal$(EXE): tests/bench_qwenimage_metal.c $(QWEN36_METAL_OBJ) $(VK_OBJ) .build-config
+	$(CC) $(CFLAGS) $< $(QWEN36_METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS) $(QWEN36_GRAPH_LDFLAGS)
 
 # colibri-tui: the terminal interface (docs/tui.md), a client of coli serve. One C file and the
 # chat page's mascot (tui_mascot.h, from tools/make_tui_mascot.py); no OpenMP, no GPU, no
@@ -1807,6 +1846,23 @@ jev-sdk-check: mimo$(EXE) laya$(EXE) gliner_decide$(EXE) qwen36$(EXE) mimo-tiny-
 tests/test_qi_gemm$(EXE): tests/test_qi_gemm.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+# Hy4-Flash's headers on their own: the DFly drafter, the warm start's plan, the vision tower
+tests/test_hy4_dfly$(EXE): tests/test_hy4_dfly.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+tests/test_hy4_warmstart$(EXE): tests/test_hy4_warmstart.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+tests/test_hy4_vision$(EXE): tests/test_hy4_vision.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+# Tencent Hy4-Flash (hy_v4_flash, 220B-A12B): iHC + hybrid Gated-MLA/DSA + SWA +
+# streamed Engram + LatentMoE. Supports Colibri int4g64, standard GGUF, and AngelSlim GGUF.
+ifneq ($(EXE),)
+.PHONY: hy4_flash
+hy4_flash: hy4_flash$(EXE)
+endif
+hy4_flash$(EXE): hy4_flash.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
+	$(CC) $(CFLAGS) hy4_flash.c $(CUDA_OBJ) $(VK_OBJ) -o hy4_flash$(EXE) $(LDFLAGS)
+
 # DeepSeek V4.1 Flash: one file, like every other portable engine. The fp4 experts
 # stream from the official checkpoint and quant.h's mxfp4 kernel reads them as they
 # are, so there is no conversion target here to go with it.
@@ -1836,6 +1892,12 @@ mimo-tiny-generate:
 
 mimo-tiny-check: mimo-tiny-generate mimo$(EXE)
 	$(PYTHON) tests/mimo_tiny_harness.py --binary ./mimo$(EXE) --fixture ./mimo_tiny
+
+# MiMo-V2.6's CUDA chain (mimo_cuchain.h) against the CPU and the oracle on the tiny fixture, on a
+# machine with a card: make CUDA=1 mimo-cuda-chain-check
+.PHONY: mimo-cuda-chain-check
+mimo-cuda-chain-check: mimo-tiny-generate mimo$(EXE)
+	$(PYTHON) tests/mimo_cuda_chain_harness.py --binary ./mimo$(EXE) --fixture ./mimo_tiny
 
 # The same fixture served: KV prefix reuse, System One photos (the windowed layers'
 # rings, pictures, nested and stale photos), and /v1/systemone and chat logprobs
@@ -1902,6 +1964,26 @@ qwen38-tiny-fp8-check: qwen38-tiny-fp8-generate qwen38$(EXE)
 
 qwen38-tier-engine-check: qwen38-tiny-fp8-generate tests/test_qwen38_tier_engine$(EXE)
 	./tests/test_qwen38_tier_engine$(EXE)
+	COLI_MAP_EXPERTS=1 ./tests/test_qwen38_tier_engine$(EXE)   # the slots view the shard's mapping: promoted all the same
+
+# The same fixture with a layer's scale sidecars where Qwen4-35B-A3B's FP8 release has them (#3254), and in the
+# other places a checkpoint may keep them (gaps between them, two shards, F32, a broken header): the scale bank
+# of each against the release's layout. The oracle runs on the first too, native and expanded -- it passes with
+# or without q38_scale_bank_runs, since the CPU's per-matrix loader needs no bank: only the test binary below
+# catches a layer left without one.
+QWEN38_FP8_LAYOUT = $(PYTHON) tools/safetensors_interleave_scales.py
+.PHONY: qwen38-fp8-scale-layout-check
+qwen38-fp8-scale-layout-check: qwen38-tiny-fp8-generate qwen38$(EXE) tests/test_qwen38_fp8_scale_layout$(EXE)
+	$(QWEN38_FP8_LAYOUT) ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved
+	$(QWEN38_FP8_LAYOUT) --layout apart ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved_apart
+	$(QWEN38_FP8_LAYOUT) --shards 2 ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved_shards
+	$(QWEN38_FP8_LAYOUT) --f32 ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved_f32
+	$(QWEN38_FP8_LAYOUT) --overlap ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved_overlap
+	@for native in 1 0; do for cap in 1 2; do \
+		Q38_NATIVE_FP8=$$native OMP_NUM_THREADS=2 SNAP=./qwen38_tiny_fp8_interleaved ./qwen38$(EXE) $$cap 8 ./qwen38_tiny_fp8_interleaved/ref.json || exit $$?; \
+	done; \
+	done
+	./tests/test_qwen38_fp8_scale_layout$(EXE)
 
 qwen38-dn-gpu-check: qwen38-tiny-fp8-generate tests/test_qwen38_dn_gpu$(EXE)
 	./tests/test_qwen38_dn_gpu$(EXE)
@@ -1928,8 +2010,9 @@ qwen38-tiny-fp8-mtp-generate:
 #      batched, prefill-batch and mapped paths at caps 1, 2 and 4, with the
 #      last logits identical to the bit across them; the FP8 experts still
 #      reproduce ref.json and not ref_int4.json, so the gate tells them apart;
-#  (d) under COLI_CUDA=1 on the fake backend the tier declines the int4
-#      experts (it streams FP8 only) and the CPU still reproduces ref_int4.json.
+#  (d) under COLI_CUDA=1 on the fake backend the tier takes the int4 experts
+#      (its int4 mode, planar sources, copied as they pass) and, every issue
+#      refused, the CPU still reproduces ref_int4.json.
 .PHONY: qwen38-tiny-int4-generate qwen38-tiny-int4-check
 qwen38-tiny-int4-generate:
 	$(PYTHON) tools/make_qwen38_tiny.py --out ./qwen38_tiny_int4 --fp8-experts --int4-experts --expert-gain 3
@@ -2261,6 +2344,10 @@ tests/test_qwen36_tokenizer_flint$(EXE): tests/test_qwen36_tokenizer_flint.c qwe
 tests/test_qwen36_tokenizer_o200k$(EXE): tests/test_qwen36_tokenizer_o200k.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
 	$(CC) $(QWEN36_CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(QWEN36_LDFLAGS)
 
+# A GGUF's qwen4 pre-tokenizer (Qwen3.5's split, whole pieces first) against HF's tokenizers (tests/fixtures/qwen4_tok_*).
+tests/test_qwen36_tokenizer_qwen4$(EXE): tests/test_qwen36_tokenizer_qwen4.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
+	$(CC) $(QWEN36_CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(QWEN36_LDFLAGS)
+
 # The serve sampler draws the same tokens as a sort of the whole vocabulary.
 tests/test_qwen36_sample$(EXE): tests/test_qwen36_sample.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
@@ -2572,6 +2659,17 @@ qwen38-vision-serve-check: qwen38$(EXE)
 	$(PYTHON) tools/make_edge_tiny_tokenizer.py --vocab-size 64 ./qwen38_mm_tiny
 	$(PYTHON) tests/test_qwen38_vision_serve.py --binary ./qwen38$(EXE) --fixture ./qwen38_mm_tiny
 
+# Qwen4-35B-A3B with one image against transformers, token for token: interleaved
+# M-RoPE positions (a 1D engine fails ref.json, the generator checks that), the
+# tower from the checkpoint and the same tower from an mmproj (Q38_MMPROJ), with
+# expert caches of one and four per layer. Needs transformers with qwen4_moe (main).
+.PHONY: qwen4-vl-tiny-check
+qwen4-vl-tiny-check: qwen38$(EXE)
+	$(PYTHON) tools/make_qwen4_vl_tiny.py --out ./qwen4_vl_tiny --mmproj
+	SNAP=./qwen4_vl_tiny ./qwen38$(EXE) 1 8 ./qwen4_vl_tiny/ref.json
+	SNAP=./qwen4_vl_tiny ./qwen38$(EXE) 4 8 ./qwen4_vl_tiny/ref.json
+	SNAP=./qwen4_vl_tiny_nv Q38_MMPROJ=./qwen4_vl_tiny/mmproj-tiny-F32.gguf ./qwen38$(EXE) 4 8 ./qwen4_vl_tiny/ref.json
+
 tests/test_qwen38_prefix$(EXE): tests/test_qwen38_prefix.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
@@ -2627,6 +2725,9 @@ tests/test_st_mirror$(EXE): tests/test_st_mirror.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_st_mirror_gguf$(EXE): tests/test_st_mirror_gguf.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_mirror_policy$(EXE): tests/test_mirror_policy.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_st_overlay$(EXE): tests/test_st_overlay.c
@@ -3701,6 +3802,11 @@ tests/test_qwen36_expert_convert$(EXE): tests/test_qwen36_expert_convert.c
 tests/test_qwen38_tier_engine$(EXE): tests/test_qwen38_tier_engine.c qwen38.c qwen36_tier.c $(VK_OBJ)
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
 
+# The FP8 scale bank from the release's layout and from the others (fake backend): runs from
+# qwen38-fp8-scale-layout-check, which writes their fixtures.
+tests/test_qwen38_fp8_scale_layout$(EXE): tests/test_qwen38_fp8_scale_layout.c qwen38.c qwen36_tier.c $(VK_OBJ)
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
+
 # Q38_DN_GPU=1 on the tiny FP8 fixture (fake backend, oracle): runs from qwen38-dn-gpu-check.
 tests/test_qwen38_dn_gpu$(EXE): tests/test_qwen38_dn_gpu.c qwen38.c qwen36_tier.c $(VK_OBJ)
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
@@ -4016,7 +4122,7 @@ check:
 	$(MAKE) portable
 	$(MAKE) test
 
-install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) mimo$(EXE) qwenimage$(EXE) laya$(EXE) gliner_decide$(EXE) \
+install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) hy4_flash$(EXE) mimo$(EXE) qwenimage$(EXE) laya$(EXE) gliner_decide$(EXE) \
 	$(if $(filter 1,$(COLI_V4_SUPPORTED)),deepseek-v4,)
 	$(INSTALL) -d $(DESTDIR)$(BINDIR)
 	$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)
@@ -4033,6 +4139,7 @@ install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE)
 	$(INSTALL) -m 755 laya$(EXE) $(DESTDIR)$(LIBEXECDIR)/laya$(EXE)
 	$(INSTALL) -m 755 gliner_decide$(EXE) $(DESTDIR)$(LIBEXECDIR)/gliner_decide$(EXE)
 	$(INSTALL) -m 755 deepseek_v41$(EXE) $(DESTDIR)$(LIBEXECDIR)/deepseek_v41$(EXE)
+	$(INSTALL) -m 755 hy4_flash$(EXE) $(DESTDIR)$(LIBEXECDIR)/hy4_flash$(EXE)
 	$(INSTALL) -m 755 mimo$(EXE) $(DESTDIR)$(LIBEXECDIR)/mimo$(EXE)
 	$(INSTALL) -m 755 colibri-tui$(EXE) $(DESTDIR)$(LIBEXECDIR)/colibri-tui$(EXE)
 	@if [ -f deepseek_v4$(EXE) ]; then \
@@ -4132,3 +4239,20 @@ AUTODEP_DEPS      = $(addsuffix .d,$(basename $(AUTODEP_BINS)))
 $(foreach b,$(AUTODEP_BINS),$(eval $(b): $(basename $(b)).d))
 $(AUTODEP_DEPS): ;
 -include $(wildcard $(AUTODEP_DEPS))
+
+# Read side of the same class: buffer sized from the tensor, read with config dims.
+tests/test_colibri_read_trust$(EXE): tests/test_colibri_read_trust.c colibri.c $(VK_OBJ)
+	$(CC) $(CFLAGS) $< $(VK_OBJ) -o $@ $(LDFLAGS)
+tests/test_inkling_read_trust$(EXE): tests/test_inkling_read_trust.c inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ)
+	$(CC) $(CFLAGS) $< $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
+tests/test_olmoe_read_trust$(EXE): tests/test_olmoe_read_trust.c olmoe.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# Generated official Qwen4Moe fixture; excluded from the dependency-free check.
+.PHONY: qwen4-moe-oracle-check
+qwen4-moe-oracle-check: qwen38$(EXE) tests/qwen4_moe_layers$(EXE)
+	$(PYTHON) tests/qwen4_moe_oracle.py --fixture $(QWEN4_FIXTURE)
+tests/qwen4_moe_layers$(EXE): tests/qwen4_moe_layers.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+tests/test_qwen4_fused_rows$(EXE): tests/test_qwen4_fused_rows.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)

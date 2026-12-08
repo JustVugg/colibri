@@ -171,11 +171,17 @@ class ThePick(unittest.TestCase):
         self.assertEqual((model, est["tier"]), ("inkling2-mini-iq2", "ram"))
 
     def test_a_desktop_with_32_gb_and_no_card(self):
-        self.assertEqual(pick(machine(32, 50), "cpu")[0], "qwen36-35b")
+        self.assertEqual(pick(machine(32, 50), "cpu")[0], "flint-q3")   # 2 GB a token of 2.5B active: from RAM fastest
 
     def test_a_small_card_holds_the_dense_part_and_some_experts(self):
         model, est = pick(machine(32, 45, [("NVIDIA GeForce RTX 3060", 12)]), "cuda")
-        self.assertEqual((model, est["tier"]), ("qwen36-35b", "hybrid"))
+        # the ternary 27B (7.9 GB) fits the card whole, ahead of Qwen3.6-35B-A3B half on it
+        self.assertEqual((model, est["tier"]), ("bonsai-27b", "gpu"))
+        self.assertGreater(est["tok_s"], model_fit.SMOOTH)
+        rows = setup_catalog.recommend(32 * GB, 1000 * GB, fit=machine(32, 45, [("NVIDIA GeForce RTX 3060", 12)]),
+                                       backends={"qwen36": "cuda"})
+        est = {r["entry"].id: r.get("est") for r in rows}["qwen36-35b"]
+        self.assertEqual(est["tier"], "hybrid")   # the next one: the dense part and some experts on the card
         self.assertGreater(est["tok_s"], model_fit.SMOOTH)
 
     def test_a_24_gb_card_runs_qwen38_half_on_it(self):
@@ -215,7 +221,7 @@ class ThePick(unittest.TestCase):
     def test_the_disk_and_the_ram_still_decide(self):
         self.assertEqual(pick(machine(4, 20), "cpu")[0], None)
         model, _ = pick(machine(64, 60, [("NVIDIA GeForce RTX 4090", 24)]), "cuda", disk_gb=60)
-        self.assertEqual(model, "qwen36-35b")   # Qwen3.8's 80 GB do not fit the disk
+        self.assertEqual(model, "qwen38-27b")   # Qwen3.8's 80 GB do not fit the disk; the dense 27B's 17.7 on the card do
 
     def test_the_menu_lists_the_smooth_ones_by_capability_then_the_rest(self):
         rows = setup_catalog.recommend(67 * GB, 160 * GB, fit=D,
@@ -234,7 +240,10 @@ class TheCatalogFigures(unittest.TestCase):
             with self.subTest(entry=e.id):
                 if e.modality != "text":
                     continue
-                self.assertGreater(e.active_gb, e.dense_read_gb)
+                if e.experts_gb:   # a dense model (the ternary ones) reads all of it, no expert past the dense part
+                    self.assertGreater(e.active_gb, e.dense_read_gb)
+                else:
+                    self.assertEqual(e.active_gb, e.dense_read_gb)
                 self.assertGreater(e.layers, 0)
                 self.assertLessEqual(e.active_gb, e.resident_gb + e.experts_gb)
                 self.assertLess(e.resident_gb + e.experts_gb, e.disk_gb * 1.05 + 1)
@@ -273,6 +282,34 @@ class GgufLink(unittest.TestCase):
             (root / "other.gguf").write_bytes(b"")
             with self.assertRaises(SystemExit):
                 gguf_link.model_gguf(root)
+
+    def test_an_ngram_table_shipped_apart(self):
+        """ISTA-DASLab's Qwen4 GGUFs: the build's first part, the n-gram table once for every build in
+        ngram/; the link step finds the build, the importer links the table as its last part."""
+        sys.path.insert(0, str(C / "tools"))
+        import gguf_link
+        import gguf_import
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ngram").mkdir()
+            first = root / "Q-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+            first.write_bytes(b"build")
+            (root / "ngram" / "Q-ngram-Q8_0.gguf").write_bytes(b"table q8")
+            (root / "mmproj-Q-BF16.gguf").write_bytes(b"")
+            self.assertEqual(gguf_link.model_gguf(root), first)
+            parts = gguf_import.split_parts(first)
+            self.assertEqual([p.name for p in parts], [first.name, "Q-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"])
+            self.assertEqual(parts[1].read_bytes(), b"table q8")
+            self.assertEqual(gguf_import.split_parts(first), parts)   # linked once: the second import finds the part
+            # two tables: the BF16 one, the checkpoint's precision
+            other = root / "Q-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
+            other.write_bytes(b"build 2")
+            (root / "ngram" / "Q-ngram-BF16.gguf").write_bytes(b"table bf16")
+            self.assertEqual(gguf_import.split_parts(other)[1].read_bytes(), b"table bf16")
+            # a part missing before the last one is not a table's: still incomplete
+            (root / "R-00001-of-00003.gguf").write_bytes(b"")
+            with self.assertRaises(SystemExit):
+                gguf_import.split_parts(root / "R-00001-of-00003.gguf")
 
 
 if __name__ == "__main__":

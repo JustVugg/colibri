@@ -334,7 +334,7 @@ def gateway_connection(backend, timeout=3600):
     return http.client.HTTPConnection(backend.hostname, backend.port or 80, timeout=timeout)
 
 
-def serve(h, backend):
+def serve(h, backend, auth=None):
     """POST /v1/responses on handler h, against the colibri gateway at `backend` (a parsed URL)"""
     n = int(h.headers.get("Content-Length") or 0)
     if n <= 0 or n > MAX_BODY:
@@ -347,6 +347,8 @@ def serve(h, backend):
     headers = {"Content-Type": "application/json"}
     if h.headers.get("Authorization"):
         headers["Authorization"] = h.headers["Authorization"]
+    elif auth:
+        headers["Authorization"] = auth
     conn = gateway_connection(backend)
     try:
         conn.request("POST", "/v1/chat/completions", body=json.dumps(chat), headers=headers)

@@ -575,7 +575,7 @@ static int glmc_mirror(GlmChain *ch, Model *m, int need, int rows) {
     int dr = ch->ks.on ? ch->ks.rows : cap;
     for (int i = lo; i < lo + L; i++) {
         vkc_free(ch->kv[i].lat); vkc_free(ch->kv[i].rope); vkc_free(ch->ik[i]);
-        ch->kv[i] = (VkcMlaCache){NULL, NULL, 0}; ch->ik[i] = NULL; ch->kv_valid[i] = 0;
+        ch->kv[i] = (VkcMlaCache){NULL, NULL, 0, 0}; ch->ik[i] = NULL; ch->kv_valid[i] = 0;
     }
     ch->cap = 0; ch->dev_rows = 0;
     for (int i = lo; i < lo + L; i++) {
@@ -855,7 +855,7 @@ static int glmc_forward_seg(Model *m, GlmChain *ch, float *xh, int S, int pos_ba
     return N;
 lost:   /* a frame failed: the device is gone (or would not take a command); the CPU takes over */
     free(inv); free(outs);
-    if (!vkc_lost()) { vkc_finish(); coli_vk_mark_lost_dev(ch->d); }
+    vkc_frame_failed("glm", pos_base, S);   /* the device lost only when it said so (#2793) */
     g_vk_chain = 0; ch->failed = 1;
     { GlmChain *o = glmc_of(m, !ch->d); if (o) o->failed = 1; }
     fprintf(stderr, "[VK] %s chain: the device was lost; the CPU runs this forward again and from here on "
@@ -961,7 +961,7 @@ static size_t glmc_mux_bytes(GlmChain *ch, Model *m, int cap) {
 static void glmc_mux_free(GlmChain *ch, GlmcMirror *v) {
     for (int i = ch->lo; i < ch->lo + ch->n && v->kv; i++) {
         vkc_free(v->kv[i].lat); vkc_free(v->kv[i].rope); vkc_free(v->ik[i]);
-        v->kv[i] = (VkcMlaCache){NULL, NULL, 0}; v->ik[i] = NULL; v->kv_valid[i] = 0;
+        v->kv[i] = (VkcMlaCache){NULL, NULL, 0, 0}; v->ik[i] = NULL; v->kv_valid[i] = 0;
     }
     v->owner = NULL; v->cap = 0;
 }
@@ -1174,7 +1174,7 @@ static int glmc_mux_seg(Model *m, GlmChain *ch, float *xh, int S, KVState *const
     return N;
 lost:   /* a frame failed: the device is gone (or would not take a command); the CPU takes over */
     free(mir); free(cl); free(inv);
-    if (!vkc_lost()) { vkc_finish(); coli_vk_mark_lost_dev(ch->d); }
+    vkc_frame_failed("glm", -1, S);   /* the device lost only when it said so (#2793) */
     g_vk_chain = 0; ch->failed = 1;
     { GlmChain *o = glmc_of(m, !ch->d); if (o) o->failed = 1; }
     fprintf(stderr, "[VK] %s chain: the device was lost in a multiplexed step; the CPU runs it again and from here on "

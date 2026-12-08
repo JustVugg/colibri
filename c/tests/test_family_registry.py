@@ -110,6 +110,27 @@ MINIMAX_M3_FIXTURE = FamilyDescriptor(
 )
 
 
+def _qwen4_exp_text():
+    return {
+        "model_type": "qwen4_exp_text",
+        "num_hidden_layers": 48, "hidden_size": 2560, "vocab_size": 248320,
+        "max_position_embeddings": 262144, "eos_token_id": 248044,
+        "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256,
+        "rope_parameters": {"partial_rotary_factor": 1.001},
+        "layer_types": ["linear_attention"] * 36 + ["full_attention"] * 12,
+        "indexer_kv_heads": 1, "indexer_head_dim": 256,
+        "indexer_n_heads": 4, "indexer_budget": 2048, "indexer_compress_ratio": 4,
+        "linear_num_value_heads": 48, "linear_num_key_heads": 16,
+        "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4, "hc_count": 4, "hc_lowrank": 320,
+        "ple_layer_ids": [2], "ple_embed_dim": 2560,
+        "ple_conv_kernel_size": 4, "ngram_size": 3,
+        "heads_per_ngram": 8, "split_ngram_parts": 128,
+        "num_experts": 512, "moe_intermediate_size": 640,
+        "num_experts_per_tok": 10, "shared_expert_intermediate_size": 640,
+    }
+
+
 class FamilyRegistryTest(unittest.TestCase):
     def test_qwen36_public_metadata_advertises_gateway_tool_support(self):
         family = next(family for family in FAMILIES if family.id == "qwen36")
@@ -143,6 +164,12 @@ class FamilyRegistryTest(unittest.TestCase):
         caps = FamilyCapabilities(True, False, False, True)
         self.assertFalse(caps.logprobs_echo)
         self.assertFalse(caps.submit_gbytes)
+        # `seed` is the engine's word that it seeds each request from the SUBMIT key;
+        # no engine does yet, so the gateway sends the key to none of them.
+        self.assertFalse(caps.seed)
+        for family in FAMILIES:
+            with self.subTest(seeds=family.id):
+                self.assertFalse(family.capabilities.seed)
 
     def test_capabilities_carry_the_image_bit_for_families_with_an_image_path(self):
         # The bit says the gateway has a placeholder expansion for the family. Whether
@@ -336,24 +363,7 @@ class FamilyRegistryTest(unittest.TestCase):
         # int(256 * 1.001) is 256, so the derived-dimension check never sees
         # that the factor is larger than the head. The indexer dim is the
         # head dim too, or the sparse-indexer check would reject it first.
-        text = {
-            "model_type": "qwen4_exp_text",
-            "num_hidden_layers": 48, "hidden_size": 2560, "vocab_size": 248320,
-            "max_position_embeddings": 262144, "eos_token_id": 248044,
-            "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256,
-            "rope_parameters": {"partial_rotary_factor": 1.001},
-            "layer_types": ["linear_attention"] * 36 + ["full_attention"] * 12,
-            "indexer_kv_heads": 1, "indexer_head_dim": 256,
-            "indexer_n_heads": 4, "indexer_budget": 2048, "indexer_compress_ratio": 4,
-            "linear_num_value_heads": 48, "linear_num_key_heads": 16,
-            "linear_key_head_dim": 128, "linear_value_head_dim": 128,
-            "linear_conv_kernel_dim": 4, "hc_count": 4, "hc_lowrank": 320,
-            "ple_layer_ids": [2], "ple_embed_dim": 2560,
-            "ple_conv_kernel_size": 4, "ngram_size": 3,
-            "heads_per_ngram": 8, "split_ngram_parts": 128,
-            "num_experts": 512, "moe_intermediate_size": 640,
-            "num_experts_per_tok": 10, "shared_expert_intermediate_size": 640,
-        }
+        text = _qwen4_exp_text()
         family = _build_registry(FAMILIES)[1]["qwen4_exp_text"]
         over = type("R", (), {"descriptor": family, "family_config": text, "model_dir": "."})()
         with self.assertRaisesRegex(ValueError, "partial_rotary_factor"):
@@ -362,6 +372,19 @@ class FamilyRegistryTest(unittest.TestCase):
         exact["rope_parameters"]["partial_rotary_factor"] = 1.0
         ok = type("R", (), {"descriptor": family, "family_config": exact, "model_dir": "."})()
         self.assertEqual(planner_geometry(ok, 32).configured_experts, 512)
+
+    def test_qwen4_indexed_attention_counts_as_qsa_layer(self):
+        # transformers > 5.16.1 saves the QSA layers as indexed_attention.
+        family = _build_registry(FAMILIES)[1]["qwen4_exp_text"]
+        geometry = {}
+        for kind in ("full_attention", "qwen_sparse_attention", "indexed_attention"):
+            text = _qwen4_exp_text()
+            text["rope_parameters"]["partial_rotary_factor"] = 0.25
+            text["layer_types"] = ["linear_attention"] * 36 + [kind] * 12
+            resolved = type("R", (), {"descriptor": family, "family_config": text, "model_dir": "."})()
+            geometry[kind] = planner_geometry(resolved, 32)
+        self.assertEqual(geometry["indexed_attention"], geometry["full_attention"])
+        self.assertEqual(geometry["qwen_sparse_attention"], geometry["full_attention"])
 
     def test_qwen38_gguf_directory_is_sized_as_the_file_holds_it(self):
         # tools/gguf_import.py: resource_plan names each expert's slice of the
@@ -1157,6 +1180,7 @@ class FamilyRegistryTest(unittest.TestCase):
             # V4.1 ships its chat encoding as a Python module (encoding/encoding.py),
             # not a jinja template, so the replay prompt stays the bare text like V4.
             "deepseek_v41": "hello {world}",
+            "hy4_flash": "hello {world}",
             # MiMo-V2.6: render_chat_mimo's cue with thinking on (its template's default)
             "mimo": "<|im_start|>user\nhello {world}<|im_end|><|im_start|>assistant\n<think>",
             # An image model has no chat template and nothing to tune; the

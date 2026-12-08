@@ -60,6 +60,7 @@ typedef struct VkcBuf VkcBuf;
 int  vkc_init(void);          /* after coli_vk_init; 1 = the chain's pipelines are up */
 int  vkc_ready(void);
 int  vkc_lost(void);
+int  vkc_lost_any(void);   /* either device lost: a chain split over two reaches its recovery back on the primary */
 void vkc_shutdown(void);      /* before coli_vk_shutdown (register it with atexit after it) */
 /* The device the calls go to: 0 the primary, 1 COLI_VK_DEV2's (coli_vk_core_dev), each
  * with a context of its own that vkc_init opens and vkc_shutdown closes while it is
@@ -116,6 +117,13 @@ int  vkc_zero(VkcBuf *dst, size_t off, size_t n);
  * COLI_VK_COPY_GRID=0 never), else one copy command */
 typedef struct { size_t dst, src, n; } VkcRegion;
 int  vkc_copy_regions(VkcBuf *dst, VkcBuf *src, const VkcRegion *r, int n);
+/* prism.hadamard's activation rotation (chain_hadamard.comp): n packed rows of I floats from x_off into y from y_off;
+ * with rep > 1 the value heads go from tiled (k + nk q) to grouped (q + rep k) first, each I / (rep nk) wide; then
+ * times the signs at sg[s_off ..] and each block of B (a power of two, at most 4096) a Sylvester Walsh-Hadamard
+ * transform times k (1 / sqrt(B)): qwen36.c q36_hd_row's bits. y must not be x when rep > 1. ready: its pipeline made. */
+typedef struct { uint32_t n, I, B, rep, nk, x_off, y_off, s_off; float k; } VkcHadamard;
+int  vkc_hadamard_ready(void);
+int  vkc_hadamard(VkcBuf *x, VkcBuf *sg, VkcBuf *y, const VkcHadamard *p);
 int  vkc_write(VkcBuf *dst, size_t off, const void *src, size_t bytes);   /* through the frame's staging */
 /* synchronous: finishes what is in flight, copies, waits (the open frame, if any, is submitted first) */
 int  vkc_read(VkcBuf *src, size_t off, void *dst, size_t bytes);
@@ -168,7 +176,6 @@ int  vkc_attn_block_rows(void);
  * unnormalized at o_off + s*o_row + h*vd and (m, l) at st_off + (s*H + h)*2. Blocked for
  * any S, its tiles at multiples of their size: a row's bits do not depend on the step
  * around it. No lists, sink or ring; 0 without the blocked pipeline. */
-int  vkc_attn_part(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, const VkcAttnW *p, int blk, int anchor, int st_off);
 /* The same over chunks of `ch` positions (a multiple of 16), nz of them, chunk z's part at
  * o_off + z*o_z + s*o_row + h*vd and (m, l) at st_off + z*st_z + (s*H + h)*2 (vkc_kvs_join
  * joins them): a decode row's positions over many workgroups. */
@@ -274,6 +281,10 @@ int vkc_mla_ready(void);
 typedef struct { int S, H, K, R, pos_base, kv_start, qa_off, qa_row, qa_seg, qr_off, qr_row, qr_seg,
                  lat_off, lat_row, rope_off, rope_row, sel_off, sel_row, o_off, o_row, o_seg; float scale; } VkcMlaCore;
 int vkc_mla_core(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *p);
+/* the same over float16 caches (h: lat and rope in halves, lat_off/lat_row/rope_off/rope_row in halves) */
+int vkc_mla_core_h(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *p, int h);
+/* 1 when the MLA shaders take float16 caches (a VkcMlaCache with h) and the float16 copy is there */
+int vkc_mla_lat16_ready(void);
 /* chain_mla.comp modes 1 and 2: nseg segments, segment g at row g / per_row, index
  * g % per_row: x_off + row*x_row + j*x_seg (y likewise; y may be x).
  * RoPE: the first rd floats rotate with the cos/sin pairs at cs_off + row*cs_row, the
@@ -335,7 +346,10 @@ typedef struct {
                                    * (the host keeps them in float16: colibri's KV16) */
 } VkcMla;
 typedef struct { VkcBuf *qa, *q, *kv, *qabs, *clat, *ctx; int rows; } VkcMlaScratch;
-typedef struct { VkcBuf *lat, *rope; int cap; } VkcMlaCache;   /* [cap][K] and [cap][R] (rope NULL with R 0) */
+/* [cap][K] and [cap][R] (rope NULL with R 0); h: both in float16, two a word (vkc_mla_lat16_ready; offsets and
+ * rows in halves, K and R even), the new rows rounded to the nearest float16 as vkc_mla_qkv writes them and the
+ * float32 ones copied to down for the host's cache; a host row uploaded into it rounds the same way (kv16_pack) */
+typedef struct { VkcBuf *lat, *rope; int cap; int h; } VkcMlaCache;
 /* scratch for `rows` rows (grows, never shrinks); free releases it */
 int  vkc_mla_scratch(VkcMlaScratch *s, const VkcMla *m, int rows);
 void vkc_mla_scratch_free(VkcMlaScratch *s);
@@ -433,6 +447,19 @@ int  vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcB
  * * (hd + 2) floats at most, the engine's for its widest step (NULL: no split, as before).
  * COLI_VK_RELATTN_SPLIT=0 keeps every step whole. */
 void vkc_relattn_part(VkcBuf *part);
+/* From COLI_VK_RELATTN_TILE rows (9; 0 never) a step's attention runs chain_relattn_tile.comp: a workgroup a
+ * KV head and a block of rows with that head's query heads (H / KVH <= 4), each K and V row of a tile read once
+ * for all of them, the arithmetic chain_relattn's mode 0's in its order (the same bits). rows >= 0 sets the
+ * threshold (tests); returns the one before. */
+int  vkc_relattn_tile_rows(int rows);
+/* The rings vkc_relattn reads (kc, vc) in float16, two a word (offsets in halves): on >= 0 sets it for the calls
+ * after (the engine, at its chain's start), returns the one before. The step's own rows (kvs) stay float32;
+ * vkc_copy_regions_h puts them into such a ring. _ready: 1 when the device takes it. */
+int  vkc_relattn_kv16(int on);
+int  vkc_relattn_kv16_ready(void);
+/* COLI_VK_RELATTN_TILE_DEC (off): the split decode's partials on chain_relattn_tile.comp (a KV head's query
+ * heads a workgroup, the same bits as mode 1); on >= 0 sets it (tests), returns the one before */
+int  vkc_relattn_tile_dec(int on);
 /* Inkling-2's ops (chain_ink2.comp, made on first use; inkling2_chain.h):
  *   vkc_ink2_mix   the attention residuals' mix of nb block states (b_off + s*b_row + e*D) and
  *                  the partial stream (x_off + s*x_row), each RMS-normalised without a weight,
@@ -444,7 +471,7 @@ void vkc_relattn_part(VkcBuf *part);
  *                  hd channels), (conv + input) / fc, the state of K-1 inputs a channel in ring */
 typedef struct { int S, D, nb, x_off, x_row, b_off, b_row, w_off, y_off, y_row; float eps, scale; } VkcInk2Mix;
 typedef struct { int nseg, n, per_row, x_off, x_row, has_w, w_off; float thr; } VkcInk2Clip;
-typedef struct { int S, C, K, hd, x_off, x_row, d_off, d_row, st_off, ring_off; float fc; } VkcInk2Dconv;
+typedef struct { int S, C, K, hd, x_off, x_row, d_off, d_row, st_off, ring_off; float fc; int snap; } VkcInk2Dconv;   /* snap > 0: the state after each row s also at ring_off + (s+1)*snap (an MTP verify) */
 int  vkc_ink2_ready(void);
 int  vkc_ink2_mix(VkcBuf *x, VkcBuf *blk, VkcBuf *prm, VkcBuf *y, const VkcInk2Mix *p);
 int  vkc_ink2_clip(VkcBuf *x, VkcBuf *prm, const VkcInk2Clip *p);
@@ -672,6 +699,39 @@ int vkc_dsv4_round(VkcBuf *x, VkcBuf *y, const VkcDsRound *p);
 typedef struct { int n, a_off, b_off, y_off; float lim; } VkcDsSwiglu;
 int vkc_dsv4_swiglu(VkcBuf *a, VkcBuf *b, VkcBuf *y, const VkcDsSwiglu *p);
 
+/* Hy4-Flash's layer ops (chain_hy4.comp, the twins of cuda_hy4c.cuh's; its comment has each one's arithmetic):
+ * the fields of cuda_chain.h's CcHy4* in the same order, the step buffer st of ints (CC_HY4_ST_*: the first row's
+ * slot, the indexer groups to pool, each row's RoPE positions and Engram mask), so a frame recorded once replays at
+ * any position. kv writes into the cache kv (a VkcBuf here) and the host's copy down (d_row 0: none); put with
+ * ints copies the step's int rows (the RoPE positions); attn reads the sinks from prm at sink_off and its bf16
+ * matrix [H][Q + V][K] from w, its scratch vkc_hy4_attn_floats floats for G rows at a time. */
+#define VKC_HY4_ST_POS0 0
+#define VKC_HY4_ST_P0   2
+#define VKC_HY4_ST_NP   3
+#define VKC_HY4_ST_ROW  8
+int vkc_hy4_ready(void);
+typedef struct { int S, H, D, mode, x_off, x_row, fn_off, sc_off, b_off, y_off, y_row, w_off, nw_off; float eps, hc_eps, mag, neps; } VkcHy4Hc;
+typedef struct { int S, H, D, rb, kv_off, kv_row, x_off, x_row, b_off, g_off, hs_off, pg_off; float eps; } VkcHy4Engram;
+typedef struct { int S, nseg, rb, x_off, x_row, x_seg, r_off, R, f_off, sec1, sec2; } VkcHy4Rope;
+typedef struct { int S, K, R, rb, x_off, x_row, nw_off, f_off, sec1, sec2, cap, d_off, d_row; float eps; } VkcHy4Kv;
+typedef struct { int S, W, rb, x_off, x_row, y_off, y_row, cap; } VkcHy4Put;
+typedef struct { int maxg, ID, kpool, R, vg_row, ape_off, nw_off, f_off, sec1, sec2; float eps; } VkcHy4Pool;
+typedef struct { int S, IH, ID, kpool, keep, tail, rb, q_off, q_row, w_off, w_row, gmax, sc_row, l_row; float wscale; } VkcHy4Sel;
+typedef struct { int S, G, H, Q, R, V, K, win, cap, lcap, l_row, q_off, q_row, o_off, o_row; float scale; int sink_off; } VkcHy4Attn;
+static inline size_t vkc_hy4_hc_floats(int S, int H, int D) { return (size_t)S * (size_t)((H * D + 1535) / 1536) * (size_t)(2 * H + 1); }
+static inline size_t vkc_hy4_attn_floats(const VkcHy4Attn *p) {
+    const size_t gh = (size_t)p->G * p->H, nz = (size_t)(p->lcap + 255) / 256;
+    return gh * ((size_t)(p->K + p->R) + (size_t)p->lcap + (size_t)p->K + nz * (size_t)p->K);
+}
+int vkc_hy4_hc(VkcBuf *x, VkcBuf *prm, VkcBuf *y, VkcBuf *w, VkcBuf *part, const VkcHy4Hc *p);
+int vkc_hy4_engram(VkcBuf *kv, VkcBuf *prm, VkcBuf *st, VkcBuf *x, const VkcHy4Engram *p);
+int vkc_hy4_rope(VkcBuf *x, VkcBuf *prm, VkcBuf *st, const VkcHy4Rope *p);
+int vkc_hy4_kv(VkcBuf *x, VkcBuf *prm, VkcBuf *st, VkcBuf *kv, VkcBuf *down, const VkcHy4Kv *p);
+int vkc_hy4_put(VkcBuf *x, VkcBuf *st, VkcBuf *y, const VkcHy4Put *p, int ints);
+int vkc_hy4_pool(VkcBuf *vg, VkcBuf *prm, VkcBuf *st, VkcBuf *rp, VkcBuf *pk, const VkcHy4Pool *p);
+int vkc_hy4_sel(VkcBuf *q, VkcBuf *w, VkcBuf *pk, VkcBuf *st, VkcBuf *sc, VkcBuf *list, const VkcHy4Sel *p);
+int vkc_hy4_attn(VkcBuf *q, VkcBuf *w, VkcBuf *kv, VkcBuf *prm, VkcBuf *st, VkcBuf *list, VkcBuf *scr, VkcBuf *o, const VkcHy4Attn *p);
+
 /* Big prefill chunks: the prompt rows an engine's chain runs per chunk. COLI_VK_CHAIN_ROWS=n
  * takes n (1..65535). Unset (or "auto"): the most rows, up to COLI_VK_CHAIN_ROWS_MAX
  * (8192), whose buffers take at most half of the device memory free at the engine's first
@@ -681,6 +741,9 @@ int vkc_dsv4_swiglu(VkcBuf *a, VkcBuf *b, VkcBuf *y, const VkcDsSwiglu *p);
  * the cap; below 256 keep the rows that fit, at least one. Decided once per engine
  * and printed as a [VK] line. */
 int vkc_chunk_rows(const char *engine, size_t row_bytes);
+/* The room an engine's plan keeps on device 0 for its conversations' places (KV_SLOTS > 1,
+ * COLI_KV_PLAN): set when the tier is sized, before the first chunk; vkc_chunk_rows leaves it. */
+void vkc_set_places_room(size_t bytes);
 /* 1 when the chunk is the budget's (COLI_VK_CHAIN_ROWS unset or "auto"): an engine that
  * blocks a prompt on the host before the chain (MiMo's MIMO_CHUNK, DeepSeek V4's
  * V4_PREFILL_CHUNK) then hands the chain blocks of the chain's chunk; with
@@ -914,6 +977,8 @@ int vkc_vae_ready(void);
 /* counters, for the engines' [VK] lines */
 typedef struct {
     unsigned long long frames, waits, ops, matmuls, gemms, barriers, bytes_up, bytes_down;
+    unsigned long long stage_relieved;   /* staging refused, the frames so far done and their staging back (vkc_write) */
+    unsigned long long gov_shrinks;      /* frames past COLI_VK_FRAME_MS: the next ones made smaller (the frame governor) */
     double wait_ms;               /* host time blocked in fence waits */
     size_t dev_bytes;             /* live chain buffers */
     unsigned long long attn_blocked;   /* attention calls through chain_attnb (blocks of rows) */
@@ -932,8 +997,20 @@ typedef struct {
     unsigned long long grp_wide;       /* of the grouped expert GEMMs, those at the wider item (qmatmul_grp*_bdcw.comp) */
     unsigned long long dsa_tiled;      /* DeepSeek V4's indexer scores in tiles of rows (chain_dsv4_idx.comp, mode 11) */
     unsigned long long moe_pipes;      /* chain_moe.comp's pipelines made (a driver's compile each: 20 minutes on a Radeon RX 580) */
+    unsigned long long relattn_tile;   /* Inkling attention dispatches on chain_relattn_tile.comp */
 } VkcStats;
 void vkc_stats(VkcStats *st);
+/* A chain's frame failed and the chain turns itself off: the device lost only when it said so; a frame refused for
+ * want of memory leaves it to the per-matrix path and the expert tier. One line (stderr and the event log) says which,
+ * what the memory refused last, at which position (#2793). */
+void vkc_frame_failed(const char *engine, int pos, int rows);
+/* After a stop with the device alive (vkc_frame_failed's second case), 1 when the engine may bring its chain back at
+ * this request: the first after the stop, then the 2nd, 4th ... 64th after each further one, so a cause that persists
+ * costs one failed frame ever more rarely. The frames' staging is given back first. 0 after a lost device. */
+int  vkc_chain_retry(const char *engine);
+/* Between two requests (a serve loop, before it reads the next): after a device lost for real, the engine exits for
+ * the gateway to start it again on a fresh device (once in ten minutes; COLI_VK_LOST_RESTART=0 keeps the CPU). */
+void vkc_restart_if_lost(const char *engine);
 /* COLI_VK_CHAIN_PROF=1: one stderr line of device time per kind of op */
 void vkc_prof_print(void);
 

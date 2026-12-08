@@ -293,6 +293,9 @@ jobs:
           # ASan and UBSan (MiMo's tier runs in mimo-qwenimage)
           - family: kimi
             req: c/tools/requirements-kimi-k3-tiny.txt
+          # Hy4-Flash's oracle on the CPU, on the tier and on the dense chain
+          - family: hy4
+            req: c/tools/requirements-hy4-flash-tiny.txt
           - family: kimi-mimo-sanitize
             req: c/tools/requirements-mimo-tiny.txt
             extra: -r c/tools/requirements-qwenimage-tiny.txt   # qwenimage under ASan too
@@ -502,10 +505,10 @@ jobs:
           # DeepSeek's in legs of their own (their fixtures pin another transformers)
           - family: mux
             req: c/tools/requirements-qwen38-tiny.txt
-            extra: numpy pillow
+            extra: numpy pillow gguf>=0.19   # Inkling-2-Mini's fixture is a GGUF
           - family: mux-sanitize
             req: c/tools/requirements-qwen38-tiny.txt
-            extra: numpy pillow
+            extra: numpy pillow gguf>=0.19   # Inkling-2-Mini's fixture is a GGUF
           - family: mux-deepseek
             req: c/tools/requirements-deepseek-v4-tiny.txt
             extra: sympy pillow
@@ -630,7 +633,7 @@ jobs:
         run: |
           cd c
           rc=0
-          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 mimo qwenimage laya gliner_decide"
+          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash mimo qwenimage laya gliner_decide"
           if [ "${{ matrix.v4 }}" = "1" ]; then ENGINES="$ENGINES deepseek-v4"; fi
           # -j: deepseek-v4 is a dozen units, and the macOS and Windows runners have the cores
           # (one engine a call, so a failure still names its engine)
@@ -1602,7 +1605,7 @@ jobs:
       - name: Generate the upstream text fixture and run the token-and-logit oracle
         run: make -C c qwen38-tiny-check
       - name: Routed experts as the release ships them (FP8 shards), then the engine on the fake CUDA tier
-        run: make -C c qwen38-tiny-fp8-check qwen38-tier-engine-check qwen38-dn-gpu-check qwen38-cuda-chain-check
+        run: make -C c qwen38-tiny-fp8-check qwen38-tier-engine-check qwen38-fp8-scale-layout-check qwen38-dn-gpu-check qwen38-cuda-chain-check
       - name: Routed experts as int4-g64 from the converter's sidecar, then read from mirror copies
         run: make -C c qwen38-tiny-int4-check qwen38-tiny-mirror-check
       - name: Routed experts as AMD Quark's MXFP4 from the converter's sidecar
@@ -1779,6 +1782,11 @@ jobs:
           for ref in a b; do
             ./qwenimage --model "$fixture" --ref "$fixture/edit/$ref"
           done
+      - name: Single-reference editing through the CLI and Images API
+        run: |
+          cd c
+          QWENIMAGE_EDIT_TINY="$RUNNER_TEMP/qwenimage-edit" \
+            python3 -m unittest -v tests.test_qwen_image_gateway.RealEngineEditsTest
       - name: The shipping defaults (int8 weights) end to end, and the serve protocol
         run: |
           cd c
@@ -2392,6 +2400,9 @@ jobs:
           make deepseek_v41.exe CUDA_DLL=1
           test -f deepseek_v41.exe || { echo "deepseek_v41 CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "deepseek_v41.exe built against the DLL loader"
+          make hy4_flash.exe CUDA_DLL=1
+          test -f hy4_flash.exe || { echo "hy4_flash CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
+          echo "hy4_flash.exe built against the DLL loader"
           make mimo.exe CUDA_DLL=1
           test -f mimo.exe || { echo "mimo CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "mimo.exe built against the DLL loader"
@@ -2407,6 +2418,9 @@ jobs:
           make gliner_decide.exe CUDA_DLL=1
           test -f gliner_decide.exe || { echo "gliner_decide CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "gliner_decide.exe built against the DLL loader"
+          make qwenimage.exe CUDA_DLL=1
+          test -f qwenimage.exe || { echo "qwenimage CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
+          echo "qwenimage.exe built against the DLL loader"
           # the table inkling.exe's ink_cuda_* forward through (backend_cuda_ink.h)
           objdump -p coli_cuda.dll | grep -q "coli_cuda_ink_ops" || { echo "coli_cuda.dll does not export coli_cuda_ink_ops" >&2; exit 1; }
       - name: make cuda-dsv4-dll and cuda-dsv4-dg-dll (DeepSeek V4, as the release ships them)
@@ -2463,11 +2477,13 @@ jobs:
             c/glm53.exe
             c/qwen38.exe
             c/deepseek_v41.exe
+            c/hy4_flash.exe
             c/mimo.exe
             c/inkling.exe
             c/olmoe.exe
             c/laya.exe
             c/gliner_decide.exe
+            c/qwenimage.exe
 
   python:
     name: Python tests

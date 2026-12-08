@@ -302,7 +302,7 @@ def _cc_lacks_static_openmp(cc):
     nothing, so it counts as "not missing" and never blocks a build that might work."""
     try:
         r = subprocess.run([cc, "-print-file-name=libgomp.a"], capture_output=True,
-                           text=True, timeout=30)
+                           text=True, timeout=30, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return False
     return r.returncode == 0 and r.stdout.strip() == "libgomp.a"
@@ -410,7 +410,7 @@ TEXT_HINTS = {
     "cuda-win32": "the Windows CUDA build needs the CUDA Toolkit and MSVC: see docs/windows.md",
     "cuda-win32-release": ("unpack the release's windows-x86_64-cuda.zip next to the engines "
                            "(coli_cuda.dll and the CUDA builds of colibri, glm53, qwen36, qwen38, "
-                           "kimi_k3, deepseek_v41, mimo, inkling, olmoe, laya and gliner_decide)"),
+                           "kimi_k3, deepseek_v41, hy4_flash, mimo, inkling, olmoe, laya, gliner_decide and qwenimage)"),
     "build-other": "install gcc (with OpenMP) and make from your distribution",
     "vulkan-other": ("install the Vulkan loader development files, glslc (shaderc) and the "
                      "Mesa Vulkan drivers from your distribution"),
@@ -486,8 +486,9 @@ VULKAN_IGPU_MEASURED = frozenset({"qwen36", "qwen38"})
 #:     docs/cuda.md measures them (OLMoE 316 tok/s of decode against 32.5 on the CPU,
 #:     Laya 0.69 s a request against 11.4-13.0).
 #:
-#: The remaining engine, qwenimage, has no CUDA path (Vulkan and the CPU): it is not
-#: here, so it is not built with CUDA.
+#:   backend_cuda.o through the dense chain (qwen_image: qwenimage_cuchain.h): every block
+#:     of a diffusion step on the card, the weights as the file holds them, the attention
+#:     on the tensor cores (cc_attn_full); COLI_CUDA=1 turns it on.
 CUDA_ENGINES = {
     "qwen36": {"object": "backend_cuda.o"},
     "qwen38": {"object": "backend_cuda.o"},
@@ -495,11 +496,13 @@ CUDA_ENGINES = {
     "kimi": {"object": "backend_cuda.o"},
     "glm53": {"object": "backend_cuda.o"},
     "deepseek_v41": {"object": "backend_cuda.o"},
+    "hy4_flash": {"object": "backend_cuda.o"},
     "mimo": {"object": "backend_cuda.o"},
     "inkling": {"object": "backend_cuda_ink.o"},
     "olmoe": {"object": "backend_cuda.o"},
     "laya": {"object": "backend_cuda.o"},
     "gliner_decide": {"object": "backend_cuda.o"},
+    "qwen_image": {"object": "backend_cuda.o"},
     "deepseek_v4": {"object": "backend_cuda_dsv4.o", "min_compute": 60,
                     "min_toolkit": (12, 0), "no_tc_below": (12, 8)},
 }
@@ -771,16 +774,17 @@ RELEASE_VULKAN = ("linux-x86_64.tar.gz", "windows-x86_64.zip")
 #: deepseek_v4, whose DLLs are their own (inkling's bf16 matrices come through the DLL's
 #: ink_ops table), and the oldest card its DLL runs on: CUDA_ARCH=portable is SASS for sm_80
 #: and newer plus compute_120 PTX.
-WINDOWS_CUDA_ENGINES = ("glm", "glm53", "qwen36", "qwen38", "kimi", "deepseek_v41", "mimo", "inkling",
-                        "olmoe", "laya", "gliner_decide")
+WINDOWS_CUDA_ENGINES = ("glm", "glm53", "qwen36", "qwen38", "kimi", "deepseek_v41", "hy4_flash", "mimo", "inkling",
+                        "olmoe", "laya", "gliner_decide", "qwen_image")
 WINDOWS_CUDA_FLOOR = 80
 RELEASE_CUDA_WIN32 = "windows-x86_64-cuda.zip"
 #: The engines the package got later, each with the last release whose package lacks it:
 #: v2.1.0's has no glm53.exe (#2541), no qwen38.exe (#2846) and none of deepseek_v41.exe,
-#: mimo.exe, inkling.exe, olmoe.exe, laya.exe and gliner_decide.exe. With such a release the
-#: engine stays on Vulkan.
+#: mimo.exe, inkling.exe, olmoe.exe, laya.exe and gliner_decide.exe, and v2.2.0's no
+#: qwenimage.exe. With such a release the engine stays on Vulkan.
 WINDOWS_CUDA_LATER = {"glm53": "2.1.0", "qwen38": "2.1.0", "deepseek_v41": "2.1.0", "mimo": "2.1.0",
-                      "inkling": "2.1.0", "olmoe": "2.1.0", "laya": "2.1.0", "gliner_decide": "2.1.0"}
+                      "inkling": "2.1.0", "olmoe": "2.1.0", "laya": "2.1.0", "gliner_decide": "2.1.0",
+                      "qwen_image": "2.2.0"}
 
 
 def prebuilt_vulkan(family, tc):
@@ -881,7 +885,7 @@ def build_engine(family, backend, tc, out=print, make_args=(), update=False):
         out(f"  building: make {' '.join(shown)}  (a few minutes; log: {log_file})")
     write_state("build", engine=family.engine_artifact, backend=backend)
     with open(_ensure_log(build_log_name(backend)), "w", encoding="utf-8", errors="replace") as log:
-        process = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
+        process = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
         tail = []
         for line in process.stdout:
@@ -1501,6 +1505,13 @@ def last_turn_speed(profile):
     return round(tokens / wall, 2) if wall > 0 and tokens else None
 
 
+# The servers this process started in the background, by port: until one writes its
+# pidfile (a slow start can take longer than start_server's wait), its state is
+# "loading", so a second start in the same process (MCP's start, which a lock
+# serializes) does not launch another server beside it.
+_BACKGROUND_STARTS = {}
+
+
 def server_status(cfg):
     port, host = int(cfg["port"]), cfg.get("host", DEFAULT_HOST)
     pid = None
@@ -1509,6 +1520,9 @@ def server_status(cfg):
             pid = int(handle.read().split()[0])
     except (OSError, ValueError, IndexError):
         pid = None
+    started = _BACKGROUND_STARTS.get(port)
+    if pid is None and started is not None and started.poll() is None:
+        pid = started.pid
     alive = _pid_alive(pid)
     shown = "127.0.0.1" if host in ("0.0.0.0", "") else host
     code, health = _get_json(f"http://{shown}:{port}/health", require_colibri=True)
@@ -1600,6 +1614,7 @@ def start_server(cfg, *, background=False, open_browser=True, out=print, wait=5.
         kwargs["start_new_session"] = True
     process = spawn_detached(cmd, **kwargs)
     handle.close()
+    _BACKGROUND_STARTS[int(cfg["port"])] = process
     deadline = time.time() + wait
     while time.time() < deadline and process.poll() is None:
         time.sleep(0.25)
@@ -1673,7 +1688,7 @@ def stop_server(cfg, out=print):
     # (cp1252 there) would raise on its box-drawing characters.
     result = subprocess.run([sys.executable, coli, "stop", "--port", str(cfg["port"])],
                             capture_output=True, encoding="utf-8", errors="replace", timeout=120,
-                            env=dict(os.environ, COLI_COLOR="0"))
+                            env=dict(os.environ, COLI_COLOR="0"), stdin=subprocess.DEVNULL)
     text = (result.stdout + result.stderr).strip()
     lines = [re.sub(r"\x1b\[[0-9;]*m", "", line).strip() for line in text.splitlines()]
     # Keep what `coli stop` reports, not its banner.
@@ -1958,7 +1973,7 @@ def run_post_install(entry, launcher_dir, model_dir, ui):
         script = os.path.join(launcher_dir, "tools", f"{tool}.py")
         ui.say(f"  writing {creates} (tools/{tool}.py)")
         result = subprocess.run([sys.executable, script, model_dir], capture_output=True,
-                                encoding="utf-8", errors="replace")
+                                encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
         if result.returncode != 0 or not os.path.exists(os.path.join(model_dir, creates)):
             raise SetupError(f"tools/{tool}.py failed: {(result.stderr or result.stdout).strip()[-400:]}")
 
@@ -2153,6 +2168,9 @@ def config_ready(cfg):
 
 
 def cmd_setup(a, ui=None):
+    if a.port is not None and not 1 <= a.port <= 65535:
+        raise SetupError("port must be from 1 to 65535; "
+                         "rerun `coli setup --port PORT`")
     interactive = sys.stdin.isatty() and not a.yes and not a.json
     ui = ui or UI(interactive, quiet=a.json)
     ui.say("colibri setup\n")

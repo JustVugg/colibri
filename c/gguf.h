@@ -59,6 +59,7 @@ typedef struct {
 typedef struct {
     int n_files;
     int *fds;
+    int *dfds;                /* each part opened again with O_DIRECT where there is one (gguf_read_direct), -1 none */
 #ifdef _WIN32
     HANDLE *wh;               /* each part opened again overlapped: reads that do not queue (gguf_read) */
 #endif
@@ -256,7 +257,8 @@ static int gguf_parse_one(gguf_ctx *g, int part, const char *path, int want_kv) 
         if (r.bad) { free(t->name); break; }
         /* 64.. are the engine's own interleaved forms (GQ_*_R16), built at load for whole groups
          * of 16 rows: never a file's type, or its rows are read as groups they do not fill */
-        int64_t rb = (t->type >= 0 && t->type < GQ_TYPE_MAX) ? gq_row_bytes(t->type, t->ne[0]) : -1;
+        /* GQ_F8_E4M3 (44) is the engine's id for the GGUF table's plain type 43 (below), never a file's */
+        int64_t rb = (t->type >= 0 && t->type < GQ_TYPE_MAX && t->type != GQ_F8_E4M3) ? gq_row_bytes(t->type, t->ne[0]) : -1;
         if (rb < 0) { r.bad = 1; snprintf(g->err, sizeof g->err, "%s: tensor %s: type %d (%s) cannot hold rows of %lld", path, t->name, t->type, gq_type_name(t->type), (long long)t->ne[0]); free(t->name); break; }
         int64_t rows = numel / t->ne[0];
         if (rb > INT64_MAX / rows) {
@@ -276,6 +278,18 @@ static int gguf_parse_one(gguf_ctx *g, int part, const char *path, int want_kv) 
         const uint64_t end = gguf_header_only ? (uint64_t)INT64_MAX : r.size;
         for (int i = t0; i < g->n_tensors; i++) {
             gguf_tensor *t = &g->t[i];
+            /* ggml type 43 is MXFP8 here (33 bytes a block of 32) but plain F8_E4M3 in the GGUF type table
+             * (AngelSlim's Hy4 Engram table): a type-43 tensor whose bytes, up to the next tensor or the end
+             * of the file, hold it at a byte a value plus less than one alignment of padding is E4M3. An
+             * intact MXFP8 tensor always has room for its 33/32 bytes, so it never matches.
+             * shortcut: "next tensor" assumes data in index order (GGUF writers lay it out so); a
+             * header read alone cannot tell the last tensor of a part, which then stays MXFP8 */
+            if (t->type == GQ_MXFP8 && t->off <= end && data <= end - t->off) {
+                const gguf_tensor *nx = i + 1 < g->n_tensors ? &g->t[i + 1] : NULL;
+                const uint64_t lim = nx && nx->off > t->off ? nx->off - t->off : end - data - t->off;
+                const int64_t e = gq_row_bytes(GQ_F8_E4M3, t->ne[0]) * (t->nbytes / gq_row_bytes(GQ_MXFP8, t->ne[0]));
+                if ((uint64_t)t->nbytes > lim && (uint64_t)e <= lim && lim - (uint64_t)e < alignment) { t->type = GQ_F8_E4M3; t->nbytes = e; }
+            }
             if (t->off % alignment || t->off > end || data > end - t->off || (uint64_t)t->nbytes > end - data - t->off) {
                 r.bad = 1;
                 if (gguf_header_only)
@@ -294,7 +308,8 @@ static int gguf_parse_one(gguf_ctx *g, int part, const char *path, int want_kv) 
 static void gguf_close(gguf_ctx *g) {
     if (!g) return;
     for (int i = 0; i < g->n_files; i++) { if (g->fds && g->fds[i] >= 0) close(g->fds[i]); if (g->paths) free(g->paths[i]); }
-    free(g->fds); free(g->paths);
+    for (int i = 0; g->dfds && i < g->n_files; i++) if (g->dfds[i] >= 0) close(g->dfds[i]);
+    free(g->fds); free(g->dfds); free(g->paths);
 #ifdef _WIN32
     for (int i = 0; g->wh && i < g->n_files; i++) if (g->wh[i] && g->wh[i] != INVALID_HANDLE_VALUE) CloseHandle(g->wh[i]);
     free(g->wh);
@@ -342,6 +357,8 @@ static int gguf_open(gguf_ctx *g, const char *path) {
     g->paths = (char **)calloc((size_t)parts, sizeof(char *));
     if (!g->fds || !g->paths) { snprintf(g->err, sizeof g->err, "out of memory"); gguf_close(g); return -1; }
     for (int p = 0; p < parts; p++) g->fds[p] = -1;
+    g->dfds = (int *)malloc(sizeof(int) * (size_t)parts);   /* NULL: gguf_read_direct reads as gguf_read */
+    for (int p = 0; g->dfds && p < parts; p++) g->dfds[p] = -1;
 #ifdef _WIN32
     g->wh = (HANDLE *)calloc((size_t)parts, sizeof(HANDLE));   /* NULL entries: gguf_read keeps fds[] */
 #endif
@@ -357,6 +374,9 @@ static int gguf_open(gguf_ctx *g, const char *path) {
         g->fds[p] = open(pp, O_RDONLY);
 #endif
         if (g->fds[p] < 0) { snprintf(g->err, sizeof g->err, "%s: %s", pp, strerror(errno)); gguf_close(g); return -1; }
+#if defined(O_DIRECT) && !defined(_WIN32)
+        if (g->dfds) g->dfds[p] = open(pp, O_RDONLY | O_DIRECT);   /* refused (tmpfs, some FUSE): -1, buffered reads */
+#endif
 #ifdef _WIN32
         /* A handle from open() is synchronous, and Windows runs one I/O at a time on a synchronous
          * file object: an OpenMP team reading a GGUF's rows through fds[] reads them one after
@@ -389,7 +409,7 @@ static int gguf_read(const gguf_ctx *g, const gguf_tensor *t, void *dst, int64_t
         HANDLE wh = g->wh ? g->wh[t->file] : NULL;
         HANDLE h = wh ? wh : (HANDLE)_get_osfhandle(g->fds[t->file]);
         if (h == INVALID_HANDLE_VALUE) return -1;
-        DWORD want = left > (1 << 30) ? (DWORD)(1 << 30) : (DWORD)left, got = 0;
+        DWORD want = left > (16 << 20) ? (DWORD)(16 << 20) : (DWORD)left, got = 0;
         OVERLAPPED ov; memset(&ov, 0, sizeof ov);
         ov.Offset = (DWORD)(pos & 0xFFFFFFFFu); ov.OffsetHigh = (DWORD)(pos >> 32);
         if (wh) {   /* overlapped: an event of this read's own, waited on here */
@@ -408,6 +428,41 @@ static int gguf_read(const gguf_ctx *g, const gguf_tensor *t, void *dst, int64_t
         p += r; pos += (uint64_t)r; left -= r;
     }
     return 0;
+}
+
+/* gguf_read through the part's O_DIRECT twin (dfds), past the page cache: an expert read from
+ * the disk is wanted once, and a buffered read copies it into the page cache, which under a
+ * RAM cap (a cgroup counts the page cache) the kernel then reclaims, refaults and compacts
+ * around the engine's threads (as glm53.c's G53_DIRECT). The read covers whole 4 KiB blocks
+ * into an aligned buffer of its own and copies the n bytes out: the bytes are gguf_read's.
+ * No twin, an aligned buffer refused or a short read: gguf_read. Safe in parallel. */
+#define GGUF_DIRECT_ALIGN 4096
+static int gguf_read_direct(const gguf_ctx *g, const gguf_tensor *t, void *dst, int64_t off, int64_t n) {
+#if defined(O_DIRECT) && !defined(_WIN32)
+    if (off < 0 || n < 0 || off > t->nbytes || n > t->nbytes - off) return -1;
+    const int fd = g->dfds && t->file < g->n_files ? g->dfds[t->file] : -1;
+    if (fd < 0 || n == 0) return gguf_read(g, t, dst, off, n);
+    const uint64_t pos = t->off + (uint64_t)off;
+    const uint64_t a0 = pos & ~(uint64_t)(GGUF_DIRECT_ALIGN - 1);
+    const uint64_t a1 = (pos + (uint64_t)n + GGUF_DIRECT_ALIGN - 1) & ~(uint64_t)(GGUF_DIRECT_ALIGN - 1);
+    void *buf = NULL;
+    if (posix_memalign(&buf, GGUF_DIRECT_ALIGN, (size_t)(a1 - a0)) != 0 || !buf) return gguf_read(g, t, dst, off, n);
+    uint64_t got = 0;
+    while (a0 + got < a1) {
+        size_t want = (size_t)(a1 - a0 - got); if (want > (1u << 30)) want = 1u << 30;
+        ssize_t r = pread(fd, (uint8_t *)buf + got, want, (off_t)(a0 + got));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;   /* the file's end inside the last block: a short read there is whole */
+        got += (uint64_t)r;
+        if ((uint64_t)r % GGUF_DIRECT_ALIGN) break;
+    }
+    if (got < pos + (uint64_t)n - a0) { free(buf); return gguf_read(g, t, dst, off, n); }
+    memcpy(dst, (uint8_t *)buf + (pos - a0), (size_t)n);
+    free(buf);
+    return 0;
+#else
+    return gguf_read(g, t, dst, off, n);
+#endif
 }
 
 /* Ask the OS to read n bytes at byte `off` inside tensor t ahead (POSIX_FADV_WILLNEED), so a

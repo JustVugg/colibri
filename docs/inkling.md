@@ -377,6 +377,24 @@ check in Python. A picture (64 x 48, red on the left, blue on the right) with ea
 "The picture has red and blue. Red is on the left." (UD-Q4_K_XL), "The picture has two colors:
 red and blue. The red color is on the left." (UD-IQ2_XXS and int4 g64).
 
+**A prompt chunk's experts in the frame.** Both chains now run a prompt chunk's routed experts on the
+device too, a chunk one frame, instead of waiting for the device at each of its 48 steps while the
+tier ran the experts from the host. On CUDA the backend's f16 tiles take SiTU-GLU and the NVFP4
+layers' global scales (and NVFP4's blocks on the hcm tiles), `CC_INK2_MOE_ROWS`; on Vulkan the
+chain's grouped GEMMs take them, the scales from the expert table's words 19 and 20, a chunk 1024
+rows at most. `COLI_CUDA_CHAIN_MOE_ROWS=0` and `COLI_VK_CHAIN_MOE_ROWS=0` keep the host's step. A
+2934-token document through `coli serve` on machine D, prompt tok/s (its tokens over the time to the
+first token), the decode of four 256-token answers beside:
+
+| Model | CUDA before | CUDA | Vulkan before | Vulkan |
+|---|---|---|---|---|
+| UD-Q4_K_XL | 333, 42.5-43.2 | 1212, 42.5-43.2 | 290, 40.4-41.1 | 830, 40.1-40.6 |
+| UD-IQ2_XXS | 350, 48.3-48.9 | 942, 47.7-49.3 | 290, 47.6-48.4 | 810, 47.1-47.7 |
+
+The document's 16-token answer is the same in all of them. A short prompt's answer can take another
+word at a near tie, as the tiles sum in another order than the tier's GEMMs (on UD-Q4_K_XL the code
+answer on CUDA now matches the Vulkan one, which it did not before).
+
 The drafter (`INK2_MTP=1`, the container's `mtp/`) counts its target layers over the passes
 (5, 23, 41 and 48 of 48). Its drafts are good: on a code prompt it kept 60 of 68 with one draft
 a step and 86 of 126 with three (3.05 tokens a verify), with the same text as without it. But a

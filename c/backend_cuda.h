@@ -44,8 +44,8 @@ extern "C" {
  * same arrangement colibri.c uses for metal_fused_fmt_ok.
  *
  * NOT a statement about which formats the CUDA BACKEND supports: quant_matmul
- * has its own explicit branches for fmt=6 (E8/IQ3) and fmt=7 (MXFP4) that
- * never route through weight_at (and its own fmt=8 branch for the dense path
+ * has its own explicit branches for fmt=6 (E8/IQ3), fmt=7 (MXFP4) and fmt=9 (bf16:
+ * not admitted here, it rides coli_cuda_matmul's own branch) that never route through weight_at (and its own fmt=8 branch for the dense path
  * -- weight_at's fmt=8 branch serves the absorb kernels, which share the same
  * c_e4m3 LUT). This predicate is scoped to weight_at's own dispatch, which is
  * what the absorb and grouped-expert kernels decode through.
@@ -206,8 +206,13 @@ COLI_CUDA_DLLEXPORT int coli_cuda_tensor_upload_compressed(ColiCudaTensor **tens
 
 /*
  * y[S,O] = x[S,I] @ W[O,I]^T.
- * fmt matches QT in glm.c: 0=f32, 1=int8, 2=int4, 3=int2, 4=grouped int4.
+ * fmt matches QT in glm.c: 0=f32, 1=int8, 2=int4, 3=int2, 4=grouped int4,
+ * plus 9=bf16, which this backend decodes in a device branch of its own: a
+ * checkpoint whose dense side (attention projections, gated residual, shared
+ * expert, router, lm_head) is bf16 end to end carries no scales at all, and
+ * bf16 -> f32 is the identity on the top 16 bits.
  * gs is the group size for fmt=4 (0 for all other formats).
+ * Formats 0, 6 and 9 are scale-free: pass scales = NULL for them.
  * The first successful call uploads W and its scales; later calls reuse it.
  * Returns 1 on success and 0 when CUDA is not initialized or the format is invalid.
  */
@@ -248,6 +253,45 @@ COLI_CUDA_DLLEXPORT int coli_cuda_matmul(ColiCudaTensor **tensor,
  * to the CPU. Optional in the DLL loader. */
 COLI_CUDA_DLLEXPORT int coli_cuda_vision_attention(int device, float *out, const float *qkv,
                                                    int n, int heads, int D, float scale);
+
+/* Hy4-Flash's attention for S rows (hy4_flash.c), absorbed MLA with a learnable sink per head over
+ * chosen rows of a KV cache on the card. w_dev bf16 [H][Q+V][K]: per head Q rows taking the latent
+ * to q's nope part, then V rows taking the attended latent to the head's output. kv_dev f32
+ * [rows][K+R] ([latent | rope]); sinks_dev f32 [H]. The nw rows new_rows (host [nw][K+R]) are
+ * written to kv_dev rows new_slots first. q host [S][H][Q+R], RoPE applied; row s attends the
+ * kv_dev rows idx[offs[s] .. offs[s+1]), 1 to 4096 of them; ctx host [S][H][V]. 1, or 0 (ctx
+ * untouched) leaving it to the CPU, whose cache then no longer matches the card's. K up to 1024.
+ * Optional in the DLL loader. */
+COLI_CUDA_DLLEXPORT int coli_cuda_hy4_attention(int device, float *ctx, const float *q, int S,
+                                                const float *new_rows, const int *new_slots, int nw,
+                                                const int *idx, const int *offs, const void *w_dev,
+                                                float *kv_dev, const float *sinks_dev, int H, int Q, int R,
+                                                int V, int K, float scale);
+
+/* A vision tower's matrix (the Qwen family's, qwen38_vision.h): y [S][O] = x [S][I] w^T, w [O][I], all
+ * float32, the chain's tiled f32 GEMM (TF32 in three parts on sm_80 and later, f32's precision within a
+ * few units). w, x and y cross for the call and their device copies are freed after it. 1 on success;
+ * 0 (y untouched) leaves it to the CPU. Optional in the DLL loader. */
+COLI_CUDA_DLLEXPORT int coli_cuda_vision_linear(int device, float *y, const float *x, const float *w,
+                                                int S, int I, int O);
+
+/* One block of a Qwen vision tower (qwen38_vision.h's Q38VBlock): its LayerNorms (weight, bias), its
+ * attention's qkv [3H][H] and proj [H][H], its MLP's fc1 [inter][H] and fc2 [H][inter], each with its
+ * bias; float32 host arrays. */
+typedef struct ColiCudaVisBlock {
+    const float *norm1_w, *norm1_b, *norm2_w, *norm2_b;
+    const float *qkv_w, *qkv_b, *proj_w, *proj_b, *fc1_w, *fc1_b, *fc2_w, *fc2_b;
+} ColiCudaVisBlock;
+
+/* x [n][H] (H = heads * D) through `count` blocks on the card, as q38_vision_forward's loop:
+ * x += proj(attention(rope(qkv(LN1(x))))), x += fc2(GELU-tanh(fc1(LN2(x)))), the 2D RoPE from
+ * cos_t / sin_t [n][D], the attention coli_cuda_vision_attention's. x crosses once each way, each
+ * block's weights once (the next one's while this one computes); the copies are freed after the call.
+ * D as coli_cuda_vision_attention takes. 1 on success, x the blocks' output; 0 (x untouched) leaves
+ * them to the CPU. Optional in the DLL loader. */
+COLI_CUDA_DLLEXPORT int coli_cuda_vision_blocks(int device, float *x, int n, int heads, int D, int inter,
+                                                float eps, const float *cos_t, const float *sin_t,
+                                                const ColiCudaVisBlock *blocks, int count);
 
 /* Fused expert pipeline: y = down(silu(gate(x)) * up(x)).  All three tensors
  * must already be resident on one device.  Activations cross PCIe once in

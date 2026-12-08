@@ -108,6 +108,7 @@ typedef struct { int S, VH, KH, VD, Ktot, cv_off, cv_row, b_off, b_row, a_off, a
 #define CC_EW_F16      11   /* y = a clamped to +-65504, rounded to the nearest float16, as kv16.h (cc_kv16_ready) */
 #define CC_EW_HEADGATE 12   /* y = a * sigmoid(b[b_off + i / D]): a gate per head of D values, LFM3's (cc_lfm3_ready) */
 #define CC_EW_LOOPGATE 13   /* y = (1 - tanh(a)) * c + tanh(b) * e: Inkling-2-Mini's loop gate (cc_ink2_caps' CC_INK2_LOOPGATE) */
+#define CC_EW_COMBINE_HC_APPLY 14   /* fused CC_EW_COMBINE + CC_EW_HC_APPLY: y += a[r*C+k] * (b + sig(e)*c) */
 typedef struct { int op, n, D, C, flags, e_row, y_off, a_off, b_off, c_off, e_off; float fc; } CcEw;
 /* chain_qsa.comp (mode 0: nb block keys from b0; mode 1: S rows' selections) */
 typedef struct { int mode, ID, R, b0, half_, S, pos_base, budget, IQ, q_off, q_row, nbmax, sel_row; float eps;
@@ -166,7 +167,8 @@ typedef struct {
                      0 = fmt's; a matrix's rows as the file has them, padded to words */
     int lay_S, lay_s0;   /* parts 2 only: hid as a parts 1 of lay_S rows left it (0: S), this call's
                             S rows its rows lay_s0.. (a prompt chunk's lanes sum their own rows) */
-    /* cc_ink2_caps' CC_INK2_MOE, a decode step's rows (S up to CC_MOE_FRAME_ROWS) only:
+    /* cc_ink2_caps' CC_INK2_MOE, a decode step's rows (S up to CC_MOE_FRAME_ROWS), with CC_INK2_MOE_ROWS a prompt
+     * chunk's of a GGUF's experts too:
      * esc_off > 0, each expert's scales outside its matrices, float pairs (gate's and up's one
      * number, then down's) at byte esc_off of the table's buffer, entry t_off + e's pair at
      * t_off + e (Inkling-2's NVFP4 layers from a GGUF: the gate's and up's outputs times the
@@ -273,6 +275,14 @@ typedef struct { int S, pos_base, ratio, IH, ID, width, q_off, q_row, w_off, w_r
 typedef struct { int S, pos_base, ratio, width, block, topb, sc_row, mask_row, mask_off; } CcDsCand;   /* the mask a byte an entry */
 typedef struct { int S, width, topk, sc_row, l_off, l_row, base, order; } CcDsTopk;
 typedef struct { int S, H, D, kv_off, kv_row, x_off, x_row, qw_off, kw_off; float eps; } CcDsEngram;
+/* DeepSeek V4's roundings and SwiGLU (cuda_dsv4c.cuh; vk_chain.h's vkc_dsv4_round and vkc_dsv4_swiglu, the
+ * same fields in the same order) */
+#define CC_DS_BF16     0
+#define CC_DS_E4M3     1
+#define CC_DS_E2M1     2
+#define CC_DS_HADAMARD 3
+typedef struct { int kind, nseg, per_row, len, block, flags, x_off, x_row, x_seg, y_off, y_row, y_seg; float hscale; } CcDsRound;
+typedef struct { int n, a_off, b_off, y_off; float lim; } CcDsSwiglu;
 /* GLM-5.3's (and Kimi K3's) linear attention (cuda_glm53c.cuh), the Vulkan chain's vkc_kda_conv
  * and vkc_kda_rec_flags with the same fields in the same order (vk_chain.h has their contract):
  * the short convolution's window and the recurrence's state on the device across calls; from
@@ -317,6 +327,44 @@ typedef struct { int n, g_off, u_off, y_off; float b1, b2; } CcSitu;
  * blocks of B rows (x[r-1] 0 at a block's first row), k_t = prm[b_off + t C + c] plus (flags 2: times 1 plus)
  * kp[kp_off + r kp_row + t kp_tap + g kp_g], g = c / gs (flags 1: c % (C / gs)); y apart from x */
 typedef struct { int n, C, B, gs, x_off, x_row, kp_off, kp_row, kp_tap, kp_g, y_off, y_row, b_off, flags; } CcDfConv;
+/* vae: Qwen-Image's VAE decoder's two steps of its convolutions that are not a GEMM (vk_chain.h's VkcVae, field for
+ * field: chain_vae.comp's arithmetic): mode 0 a band's 3x3 taps [kx][ky][c] a pixel (up 1: x nearest-upsampled 2x),
+ * mode 1 the DupUp3D shortcut added; maps channel-last, offsets in floats, tab int32 [Co][4] */
+typedef struct { int mode, C, H, W, up, Ho, Wo, y0, n, x_off, o_off, Co, dupC; } CcVae;
+/* attn_full: every query row of a head over every key of T, no causal limit (vk_chain.h's VkcAttnFull, field for
+ * field): q[q_off + i*q_row + h*hd + d], k and v at k_off and v_off + t*kv_row + h*hd + d, the output at
+ * o_off + i*o_row + h*hd + d, the softmax's scale; offsets and rows in floats, multiples of 4; hd 64 or 128 */
+typedef struct { int S, T, H, hd, q_off, q_row, k_off, v_off, kv_row, o_off, o_row; float scale; } CcAttnFull;
+/* hadamard: prism.hadamard's activation rotation (cuda_hadamard.cuh). n packed rows of I floats from x_off into y from
+ * y_off: with rep > 1 the value heads go from tiled (k + nk r) to grouped (r + rep k) first, each I / (rep nk) wide;
+ * then times the signs at sg[s_off ..], and each block of B (a power of two, at most 8192) a Sylvester Walsh-Hadamard
+ * transform times k (1 / sqrt(B), the host's float). y must not be x when rep > 1. */
+typedef struct { int n, I, B, rep, nk, x_off, y_off, s_off; float k; } CcHadamard;
+/* Hy4-Flash's layer ops (cuda_hy4c.cuh; its comment has each one's arithmetic). The step buffer st holds ints: the
+ * first row's slot, the indexer groups to pool (from P0, NP of them), and row s's three RoPE positions and Engram mask
+ * at CC_HY4_ST_ROW + 4 s; the ops read them on the device, so a frame recorded once replays at any position. rb: the
+ * first of the step's rows a call takes. hc: mode 0 the attention's or FFN's mix (the post weights into w at w_off +
+ * s H), 1 the final head's; nw_off >= 0 normalizes the collapse with those weights (neps). kv: a latent row into slot
+ * pos (pos % cap with a ring) of kv, a device address, and down's row s at d_off + s d_row when down. attn: win > 0
+ * a window of win positions, < 0 every position up to the row's, 0 the row's list (list[r l_row] its count, its
+ * positions after it); its scratch cc_hy4_attn_floats floats for G rows at a time. hc's part: cc_hy4_hc_floats. */
+#define CC_HY4_ST_POS0 0
+#define CC_HY4_ST_P0   2
+#define CC_HY4_ST_NP   3
+#define CC_HY4_ST_ROW  8
+typedef struct { int S, H, D, mode, x_off, x_row, fn_off, sc_off, b_off, y_off, y_row, w_off, nw_off; float eps, hc_eps, mag, neps; } CcHy4Hc;
+typedef struct { int S, H, D, rb, kv_off, kv_row, x_off, x_row, b_off, g_off, hs_off, pg_off; float eps; } CcHy4Engram;
+typedef struct { int S, nseg, rb, x_off, x_row, x_seg, r_off, R, f_off, sec1, sec2; } CcHy4Rope;
+typedef struct { int S, K, R, rb, x_off, x_row, nw_off, f_off, sec1, sec2, cap, d_off, d_row; float eps; } CcHy4Kv;
+typedef struct { int S, W, rb, x_off, x_row, y_off, y_row, cap; } CcHy4Put;
+typedef struct { int maxg, ID, kpool, R, vg_row, ape_off, nw_off, f_off, sec1, sec2; float eps; } CcHy4Pool;
+typedef struct { int S, IH, ID, kpool, keep, tail, rb, q_off, q_row, w_off, w_row, gmax, sc_row, l_row; float wscale; } CcHy4Sel;
+typedef struct { int S, G, H, Q, R, V, K, win, cap, lcap, l_row, q_off, q_row, o_off, o_row; float scale; } CcHy4Attn;
+static inline size_t cc_hy4_hc_floats(int S, int H, int D) { return (size_t)S * (size_t)((H * D + 1535) / 1536) * (size_t)(2 * H + 1); }
+static inline size_t cc_hy4_attn_floats(const CcHy4Attn *p) {
+    const size_t gh = (size_t)p->G * p->H, nz = (size_t)(p->lcap + 255) / 256;
+    return gh * ((size_t)(p->K + p->R) + (size_t)p->lcap + (size_t)p->K + nz * (size_t)p->K);
+}
 /* the top K (<= 32) of R rows of V scores, best first, ties to the lower column: values at out[o_off + r o_row + j],
  * their columns as ints at out[o_off + r o_row + K + j]; splits (1 to 256) slices of a row in the first pass, its
  * candidates in sc (R splits 2K floats) (cuda_dflash.cuh) */
@@ -546,9 +594,43 @@ typedef struct ColiCudaChainOps {
     int  (*relattn_pb)(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau,
                        CcBuf *pb, CcBuf *part, int nc, const CcRelAttn *p);
     int  (*ink2_kv_put)(CcBuf *kc, CcBuf *vc, CcBuf *kvs, CcBuf *pb, int S, int KV, int hd, int cap, int vs_off);
+    /* relattn, relattn_pb and ink2_kv_put over rings (kc, vc) of float16, offsets in halves, for the calls after
+     * (on 1) or of float32 (0); returns the one before, on < 0 asks */
+    int  (*relattn_kv16)(int on);
+    /* a decode step's rows each of its own conversation (inkling2_cuchain.h's places): their state at the device
+     * addresses tab holds from entry tab_off, row s at pos[s] (cuda_inkc.cuh) */
+    int  (*sconv_rows)(CcBuf *x, CcBuf *w, CcBuf *tab, int tab_off, int rows, const CcSconv *p);
+    int  (*ink2_dconv_rows)(CcBuf *x, CcBuf *dyn, CcBuf *st, CcBuf *tab, int tab_off, int rows, const CcInk2Dconv *p);
+    int  (*relattn_rows)(CcBuf *q, CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp, CcBuf *tau,
+                         CcBuf *pos, CcBuf *part, int nc, int whole1, const CcRelAttn *p);
+    int  (*ink2_kv_put_rows)(CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *kvs, CcBuf *pos, int rows, int KV, int hd, int cap, int vs_off);
+    /* mla_lat16: the latent and rope caches mla_core reads in float16 (offsets in halves) for the calls after; returns
+     * the one before (on < 0: asks) */
+    int  (*mla_lat16)(int on);
+    /* prism.hadamard's activation rotation (CcHadamard) */
+    int  (*hadamard)(CcBuf *x, CcBuf *sg, CcBuf *y, const CcHadamard *p);
+    /* full attention over every key (vk_chain.h's VkcAttnFull, Qwen-Image's diffusion transformer): f16 mma */
+    int  (*attn_full)(CcBuf *qkv, CcBuf *o, const CcAttnFull *p);
+    /* Qwen-Image's VAE decoder's taps and DupUp3D shortcut (CcVae) */
+    int  (*vae)(CcBuf *x, CcBuf *o, CcBuf *tab, const CcVae *p);
+    /* DeepSeek V4's roundings and its shared expert's SwiGLU (CcDsRound, CcDsSwiglu; cc_dsv4r_ready) */
+    int  (*ds_round)(CcBuf *x, CcBuf *y, const CcDsRound *p);
+    int  (*ds_swiglu)(CcBuf *a, CcBuf *b, CcBuf *y, const CcDsSwiglu *p);
+    /* Hy4-Flash's layer ops (CcHy4*; cc_hy4_ready): kv, w, kvc and sinks device addresses (the engine's
+     * coli_cuda_pipe_alloc buffers) */
+    int  (*hy4_hc)(CcBuf *x, CcBuf *prm, CcBuf *y, CcBuf *w, CcBuf *part, const CcHy4Hc *p);
+    int  (*hy4_engram)(CcBuf *kv, CcBuf *prm, CcBuf *st, CcBuf *x, const CcHy4Engram *p);
+    int  (*hy4_rope)(CcBuf *x, CcBuf *prm, CcBuf *st, const CcHy4Rope *p);
+    int  (*hy4_kv)(CcBuf *x, CcBuf *prm, CcBuf *st, void *kv, CcBuf *down, const CcHy4Kv *p);
+    int  (*hy4_put)(CcBuf *x, CcBuf *st, CcBuf *y, const CcHy4Put *p);
+    int  (*hy4_pool)(CcBuf *vg, CcBuf *prm, CcBuf *st, CcBuf *rp, CcBuf *pk, const CcHy4Pool *p);
+    int  (*hy4_sel)(CcBuf *q, CcBuf *w, CcBuf *pk, CcBuf *st, CcBuf *sc, CcBuf *list, const CcHy4Sel *p);
+    int  (*hy4_attn)(CcBuf *q, const void *w, const void *kvc, const void *sinks, CcBuf *st, CcBuf *list, CcBuf *scr, CcBuf *o,
+                     const CcHy4Attn *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
+#define CC_INK2_MOE_ROWS 4   /* CC_INK2_MOE's in a prompt chunk's rows too, a GGUF's experts (the f16 tiles' SiTU-GLU and scales) */
 /* the table's size without the optional ops: a backend at least this big has the chain */
 #define CC_OPS_BASE_SIZE (offsetof(ColiCudaChainOps, route))
 
@@ -675,6 +757,38 @@ static inline int cc_ds_cand(CcBuf *sc, CcBuf *mask, const CcDsCand *p) { return
 static inline int cc_ds_topk(CcBuf *sc, CcBuf *list, const CcDsTopk *p) { return cc_dsv4_ready() ? cc_ops()->ds_topk(sc, list, p) : 0; }
 static inline int cc_ds_engram(CcBuf *kv, CcBuf *prm, CcBuf *x, const CcDsEngram *p) {
     return cc_dsv4_ready() ? cc_ops()->ds_engram(kv, prm, x, p) : 0;
+}
+static inline int cc_dsv4r_ready(void) {   /* DeepSeek V4's roundings: a backend that has them */
+    const ColiCudaChainOps *t = cc_ops();
+    return cc_dsv4_ready() && t->size >= offsetof(ColiCudaChainOps, ds_swiglu) + sizeof t->ds_swiglu && t->ds_round && t->ds_swiglu;
+}
+static inline int cc_ds_round(CcBuf *x, CcBuf *y, const CcDsRound *p) { return cc_dsv4r_ready() ? cc_ops()->ds_round(x, y, p) : 0; }
+static inline int cc_ds_swiglu(CcBuf *a, CcBuf *b, CcBuf *y, const CcDsSwiglu *p) { return cc_dsv4r_ready() ? cc_ops()->ds_swiglu(a, b, y, p) : 0; }
+/* Hy4-Flash's layer ops: a backend that has them */
+static inline int cc_hy4_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, hy4_attn) + sizeof t->hy4_attn && t->hy4_attn;
+}
+static inline int cc_hy4_hc(CcBuf *x, CcBuf *prm, CcBuf *y, CcBuf *w, CcBuf *part, const CcHy4Hc *p) {
+    return cc_hy4_ready() ? cc_ops()->hy4_hc(x, prm, y, w, part, p) : 0;
+}
+static inline int cc_hy4_engram(CcBuf *kv, CcBuf *prm, CcBuf *st, CcBuf *x, const CcHy4Engram *p) {
+    return cc_hy4_ready() ? cc_ops()->hy4_engram(kv, prm, st, x, p) : 0;
+}
+static inline int cc_hy4_rope(CcBuf *x, CcBuf *prm, CcBuf *st, const CcHy4Rope *p) { return cc_hy4_ready() ? cc_ops()->hy4_rope(x, prm, st, p) : 0; }
+static inline int cc_hy4_kv(CcBuf *x, CcBuf *prm, CcBuf *st, void *kv, CcBuf *down, const CcHy4Kv *p) {
+    return cc_hy4_ready() ? cc_ops()->hy4_kv(x, prm, st, kv, down, p) : 0;
+}
+static inline int cc_hy4_put(CcBuf *x, CcBuf *st, CcBuf *y, const CcHy4Put *p) { return cc_hy4_ready() ? cc_ops()->hy4_put(x, st, y, p) : 0; }
+static inline int cc_hy4_pool(CcBuf *vg, CcBuf *prm, CcBuf *st, CcBuf *rp, CcBuf *pk, const CcHy4Pool *p) {
+    return cc_hy4_ready() ? cc_ops()->hy4_pool(vg, prm, st, rp, pk, p) : 0;
+}
+static inline int cc_hy4_sel(CcBuf *q, CcBuf *w, CcBuf *pk, CcBuf *st, CcBuf *sc, CcBuf *list, const CcHy4Sel *p) {
+    return cc_hy4_ready() ? cc_ops()->hy4_sel(q, w, pk, st, sc, list, p) : 0;
+}
+static inline int cc_hy4_attn(CcBuf *q, const void *w, const void *kvc, const void *sinks, CcBuf *st, CcBuf *list, CcBuf *scr, CcBuf *o,
+                              const CcHy4Attn *p) {
+    return cc_hy4_ready() ? cc_ops()->hy4_attn(q, w, kvc, sinks, st, list, scr, o, p) : 0;
 }
 /* GLM-5.3's layer ops: the module has them */
 static inline int cc_glm53_ready(void) {
@@ -932,6 +1046,56 @@ static inline int cc_relattn_pb(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf 
 static inline int cc_ink2_kv_put(CcBuf *kc, CcBuf *vc, CcBuf *kvs, CcBuf *pb, int S, int KV, int hd, int cap, int vs_off) {
     return cc_ink2_pb_ready() ? cc_ops()->ink2_kv_put(kc, vc, kvs, pb, S, KV, hd, cap, vs_off) : 0;
 }
+/* Inkling's rings in float16 (relattn_kv16): 1 when the module takes them and the float16 copies (kvh) */
+static inline int cc_relattn_kv16_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, relattn_kv16) + sizeof t->relattn_kv16 && t->relattn_kv16 && cc_kvh_ready();
+}
+static inline int cc_relattn_kv16(int on) { return cc_relattn_kv16_ready() ? cc_ops()->relattn_kv16(on) : 0; }
+/* the rows ops (sconv_rows .. ink2_kv_put_rows): 1 when the module has them and device addresses (the tables') */
+static inline int cc_ink2_rows_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, ink2_kv_put_rows) + sizeof t->ink2_kv_put_rows && t->sconv_rows &&
+           t->ink2_dconv_rows && t->relattn_rows && t->ink2_kv_put_rows && cc_dev_addr_ready();
+}
+static inline int cc_sconv_rows(CcBuf *x, CcBuf *w, CcBuf *tab, int tab_off, int rows, const CcSconv *p) {
+    return cc_ink2_rows_ready() ? cc_ops()->sconv_rows(x, w, tab, tab_off, rows, p) : 0;
+}
+static inline int cc_ink2_dconv_rows(CcBuf *x, CcBuf *dyn, CcBuf *st, CcBuf *tab, int tab_off, int rows, const CcInk2Dconv *p) {
+    return cc_ink2_rows_ready() ? cc_ops()->ink2_dconv_rows(x, dyn, st, tab, tab_off, rows, p) : 0;
+}
+static inline int cc_relattn_rows(CcBuf *q, CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *o, CcBuf *kvs, CcBuf *r, CcBuf *relp,
+                                  CcBuf *tau, CcBuf *pos, CcBuf *part, int nc, int whole1, const CcRelAttn *p) {
+    return cc_ink2_rows_ready() ? cc_ops()->relattn_rows(q, ktab, vtab, tab_off, o, kvs, r, relp, tau, pos, part, nc, whole1, p) : 0;
+}
+static inline int cc_ink2_kv_put_rows(CcBuf *ktab, CcBuf *vtab, int tab_off, CcBuf *kvs, CcBuf *pos, int rows, int KV, int hd, int cap,
+                                      int vs_off) {
+    return cc_ink2_rows_ready() ? cc_ops()->ink2_kv_put_rows(ktab, vtab, tab_off, kvs, pos, rows, KV, hd, cap, vs_off) : 0;
+}
+/* GLM-5.3's latent mirror in float16 (mla_lat16): 1 when the module takes it and the float16 copies (kvh) */
+static inline int cc_mla_lat16_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, mla_lat16) + sizeof t->mla_lat16 && t->mla_lat16 && cc_kvh_ready();
+}
+static inline int cc_mla_lat16(int on) { return cc_mla_lat16_ready() ? cc_ops()->mla_lat16(on) : 0; }
+/* prism.hadamard's rotation: 1 when the module has it (a DLL before it has not: the chain then stays off for such a file) */
+static inline int cc_hadamard_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, hadamard) + sizeof t->hadamard && t->hadamard;
+}
+static inline int cc_hadamard(CcBuf *x, CcBuf *sg, CcBuf *y, const CcHadamard *p) { return cc_hadamard_ready() ? cc_ops()->hadamard(x, sg, y, p) : 0; }
+/* full attention (CcAttnFull): 1 when the module has it (a DLL before it has not: Qwen-Image's chain then the encoders') */
+static inline int cc_attn_full_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, attn_full) + sizeof t->attn_full && t->attn_full;
+}
+static inline int cc_attn_full(CcBuf *qkv, CcBuf *o, const CcAttnFull *p) { return cc_attn_full_ready() ? cc_ops()->attn_full(qkv, o, p) : 0; }
+/* the VAE decoder's op (CcVae): 1 when the module has it (an older DLL: the CPU decodes) */
+static inline int cc_vae_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, vae) + sizeof t->vae && t->vae;
+}
+static inline int cc_vae(CcBuf *x, CcBuf *o, CcBuf *tab, const CcVae *p) { return cc_vae_ready() ? cc_ops()->vae(x, o, tab, p) : 0; }
 #endif
 
 #ifdef __cplusplus

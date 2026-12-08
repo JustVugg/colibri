@@ -1094,6 +1094,17 @@ def _q38_chain_rows(env):
 _VK_CHAIN_LAYOUT["qwen38"] = _q38_chain_layout
 
 
+def _glm53_rows_cap(env):
+    """glm53_chain.h g53c_rows_cap: the most rows a step of the chain takes, COLI_VK_CHAIN_ROWS
+    (not "auto"), else COLI_VK_CHAIN_ROWS_MAX, else 8192, within 1..65535 (atoi's reading)."""
+    rows = (env.get("COLI_VK_CHAIN_ROWS") or "").strip()
+    value = rows if rows and rows != "auto" else (env.get("COLI_VK_CHAIN_ROWS_MAX") or "").strip()
+    if not value:
+        return 8192
+    match = re.match(r"\s*([+-]?\d+)", value)
+    return min(max(int(match[1]) if match else 0, 1), 65535)
+
+
 def _glm53_chain_layout(info, env, vulkan):
     """glm53_chain.h g53c_fit_plan: each layer's device bytes (the mHC mixes in f32, its
     matrices at GLM53_BITS as quantize_loaded leaves them (32: f32, uploaded as bf16 or f16 where
@@ -1152,8 +1163,24 @@ def _glm53_chain_layout(info, env, vulkan):
                      mat(ID, D, a + "indexer.wk.weight") + mat(IH, D, a + "indexer.weights_proj.weight") +
                      mat(ID, D, a + "indexer.index_kpool_compress_gate"))
             floats = 2 * D + 2 * (3 + nm) + ql + kvl + 2 * ID + pool * ID
-            size += (vk_buf_bytes(256 * kvl * 4) + 2 * vk_buf_bytes(256 * ID * 4) +
-                     vk_buf_bytes((256 // pool + 1) * ID * 4))
+            # g53c_fit's mirror: 256 rows, or planned (COLI_KV_PLAN, on) a serve slot's whole context
+            # (GLM53_MAXT, 8192), its latent rows at most 32768 (glm53_chain.h)
+            ctx0 = 256
+            if str(env.get("COLI_KV_PLAN", "1"))[:1] != "0":
+                try:
+                    ctx0 = max(64, int(env.get("GLM53_MAXT") or 8192))
+                except ValueError:
+                    ctx0 = 8192
+            cap0 = min(ctx0, 32768)
+            # the latent in float16 (COLI_VK_KV16, on; g53c_lat16_want), the index keys and gates float32,
+            # those for a window of two pools past a step's most rows (COLI_VK_IDX_WINDOW, on; g53c_icap),
+            # the whole context where that is no bigger
+            lat = 2 if str(env.get("COLI_VK_KV16", "1"))[:1] != "0" and kvl % 2 == 0 else 4
+            icap = ctx0
+            if str(env.get("COLI_VK_IDX_WINDOW", "1"))[:1] != "0":
+                icap = min(ctx0, 2 * pool + _glm53_rows_cap(env))
+            size += (vk_buf_bytes(cap0 * kvl * lat) + 2 * vk_buf_bytes(icap * ID * 4) +
+                     vk_buf_bytes((ctx0 // pool + 1) * ID * 4))
         else:
             a = p + "self_attn."
             size += (mat(P, D, a + "q_proj.weight") + mat(P, D, a + "k_proj.weight") + mat(P, D, a + "v_proj.weight") +
@@ -2023,7 +2050,7 @@ def qwen38_int4_sidecar(info):
                 expert_bytes=record * want["experts"] * len(per_layer),
                 typical_expert_bytes=record, max_expert_bytes=record,
                 expert_bytes_by_layer=per_layer, per_cap_bytes=record * len(per_layer),
-                expert_fixed_bytes=0, qwen38_int4_experts=True)
+                expert_fixed_bytes=0, qwen38_int4_experts=True, qwen38_sidecar=lowbit or "int4g64")
 
 
 def _q38_mtp_igpu_defaults(env, vulkan):
@@ -3802,13 +3829,15 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     physical_cpus = physical_cpu_count() if physical_cpus is None else physical_cpus
     cpu_sockets = cpu_socket_count() if cpu_sockets is None else cpu_sockets
     resolved = info["resolved_family"]
-    if info.get("qwen38_int4_experts"):
-        # qwen38's CUDA tier streams FP8 experts only and stays off when the
-        # int4-g64 sidecar is in use (trunk included): plan the CPU.
+    if info.get("qwen38_int4_experts") and info.get("qwen38_sidecar") != "int4g64":
+        # qwen38's CUDA tier takes native FP8 experts and a whole int4-g64 sidecar
+        # (its int4 mode, priced by the sidecar's records); with a low-bit sidecar
+        # it stays off (trunk included): plan the CPU.
+        name = info.get("qwen38_sidecar")
         if gpu_indices or vram_gb > 0:
             raise ValueError(
-                "Qwen3.8 int4-g64 experts (experts-int4g64/) run on the CPU; "
-                "Q38_EXPERT_INT4=0 gives the GPU tier the FP8 experts")
+                f"Qwen3.8 {name} experts (experts-{name}/) run on the CPU; the GPU tier "
+                "takes the FP8 experts and the int4-g64 sidecar")
         gpus = []
     if not resolved.descriptor.supports_accelerator:
         if gpu_indices:

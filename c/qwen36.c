@@ -71,6 +71,7 @@ static int qwen36_max_ctx(void) {
 #include <unistd.h>
 #endif
 #include "cpu_check.h"   /* the processor runs what this build assumes, or it says so (#1979) */
+#include "coli_kv_plan.h"   /* the KV cache for the whole context at once (COLI_KV_PLAN) */
 #include "serve_poll.h"       /* CANCEL a meta' turno (#1332) */
 #include "cli_args.h"
 #include "st.h"
@@ -175,6 +176,64 @@ static int   g_gguf = 0;
 static int   g_gguf_dry = 0;       /* GGUF_CHECK=1: validate every tensor the loader wants, read none */
 static int   g_gguf_plain = 0;     /* qwen3moe, qwen3, lfm3: llama.cpp's names for a Qwen3 layer (ffn_norm after attention) */
 static int   g_ssm_a_direct = 0, g_dn_tiled = 0;
+/* prism.hadamard (Prism ML's ternary Bonsai GGUFs, e.g. Ternary-Bonsai-2-27B): every matrix the file
+ * names in weight_names was multiplied offline by an orthogonal blockwise rotation along its input, so it
+ * gives W x only from the activation in the same basis, A(x) = H (D x): D the file's sign vector for
+ * that input width, H a normalized Sylvester Walsh-Hadamard transform on each block of block_size.
+ * token_embd's rows (inverse_weight_names) are stored in that basis too and come back with A^-1 = D H.
+ * The matrices keep their ternary blocks as they are; a row of activations costs I log2(block) adds.
+ * gdn_v_grouped: the DeltaNet output projection (ssm_out) was rotated with its value heads grouped by key
+ * head while the file's other tensors keep llama.cpp's tiled order, so its input goes from tiled
+ * [hd, nk, rep] to grouped [hd, rep, nk] before the rotation (QW hd_rep, hd_nk).
+ * Version 2 (tied_output, the small models): no output.weight, the head reads token_embd's rotated rows,
+ * so its input is rotated as a named matrix's is. */
+static int g_hd_block, g_hd_n, g_hd_embed, g_hd_hits, g_hd_vgrouped, g_hd_tied;
+static int g_hd_width[8]; static float *g_hd_sign[8];
+static char **g_hd_names; static uint64_t g_hd_names_n;
+static void q36_fwht(float *x, int n) {   /* in place, normalized: H_n / sqrt(n), its own inverse */
+    int h = 1;
+    if (n >= 8) {   /* the first three stages on 8 values at a time in registers, the same sums in the same order:
+                     * 1.5 ms of a 27B token's 64 layers against 4.4 a stage at a time */
+        for (int i = 0; i < n; i += 8) {
+            const float a0 = x[i] + x[i+1], a1 = x[i] - x[i+1], a2 = x[i+2] + x[i+3], a3 = x[i+2] - x[i+3];
+            const float a4 = x[i+4] + x[i+5], a5 = x[i+4] - x[i+5], a6 = x[i+6] + x[i+7], a7 = x[i+6] - x[i+7];
+            const float b0 = a0 + a2, b2 = a0 - a2, b1 = a1 + a3, b3 = a1 - a3, b4 = a4 + a6, b6 = a4 - a6, b5 = a5 + a7, b7 = a5 - a7;
+            x[i] = b0 + b4; x[i+4] = b0 - b4; x[i+1] = b1 + b5; x[i+5] = b1 - b5;
+            x[i+2] = b2 + b6; x[i+6] = b2 - b6; x[i+3] = b3 + b7; x[i+7] = b3 - b7;
+        }
+        h = 8;
+    }
+    for (; h < n; h <<= 1)
+        for (int i = 0; i < n; i += h << 1)
+            for (int j = i; j < i + h; j++) { const float a = x[j], b = x[j + h]; x[j] = a + b; x[j + h] = a - b; }
+    const float k = 1.f / sqrtf((float)n);
+    for (int i = 0; i < n; i++) x[i] *= k;
+}
+/* one row: A(x) = H (D x) for the input of a rotated matrix, or A^-1(y) = D (H y) (inv) for an embedding row */
+static void q36_hd_row(float *x, int I, const float *sign, int inv) {
+    if (!inv) for (int i = 0; i < I; i++) x[i] *= sign[i];
+    for (int b = 0; b + g_hd_block <= I; b += g_hd_block) q36_fwht(x + b, g_hd_block);
+    if (inv) for (int i = 0; i < I; i++) x[i] *= sign[i];
+}
+static const float *q36_hd_sign_of(int I) {
+    for (int k = 0; k < g_hd_n; k++) if (g_hd_width[k] == I) return g_hd_sign[k];
+    return NULL;
+}
+/* the sign vector a matrix of the file reads its input with, NULL when it is not rotated */
+static const float *q36_hd_of(const char *name, int I) {
+    if (!g_hd_block || !name) return NULL;
+    for (uint64_t k = 0; k < g_hd_names_n; k++) {
+        if (!g_hd_names[k] || strcmp(g_hd_names[k], name)) continue;
+        const float *sg = q36_hd_sign_of(I);
+        if (!sg || I % g_hd_block) {
+            fprintf(stderr, "GGUF %s: rotated (prism.hadamard) along an input of %d no sign vector of the file covers -- refusing\n", name, I);
+            exit(1);
+        }
+        g_hd_hits++;
+        return sg;
+    }
+    return NULL;
+}
 #ifdef COLI_SEGMENT_ADAPTER
 #include "segment_runtime.h"
 #include "segment_adapters.h"
@@ -753,6 +812,7 @@ static int load_tokenizer_gguf(const gguf_ctx *g){
     g_pretok_flint = pre && !strcmp(pre, "flint");
     g_pretok_o200k = g_ignore_merges = pre && (!strcmp(pre, "gpt-4o") || !strcmp(pre, "llama4"));   /* tiktoken's split and rule */
     if (pre && !strcmp(pre, "lfm2")) g_pretok_d3 = g_ignore_merges = 1;   /* LFM3: digits by three, whole pieces first */
+    if (pre && !strcmp(pre, "qwen4")) g_ignore_merges = 1;   /* Qwen4: Qwen3.5's split, tiktoken-encoded (whole pieces first) */
     int n = (int)tk->n;
     const int32_t *types = (ty && ty->type == GGUF_T_ARRAY && (ty->atype == GGUF_T_I32 || ty->atype == GGUF_T_U32) && ty->n == tk->n)
                            ? (const int32_t *)ty->arr : NULL;
@@ -1157,8 +1217,11 @@ typedef struct { const float *w; int8_t *q; float *sc; int I, O; uint8_t *q4; fl
                  uint8_t *gq; int gq_type; float gs; int wf16; int gq_gone;
                  int mapped; /* q/sc are canonical.qc's pages (qwen_dense_mapped), or gq the GGUF's
                               * (the Metal graph, qwen_gguf_map): never freed */
-                 int q8r16, q4r16; } QW;   /* q8r16: q's rows interleaved by 16 (idot.h i8r16_*, q36_trunk_q8_interleave);
-                                             * q4r16: q4's and sg's likewise (idot.h i4r16_*, q36_q4_interleave_one) */
+                 int q8r16, q4r16;
+                 const float *hd; int hd_rep, hd_nk; } QW;
+/* q8r16: q's rows interleaved by 16 (idot.h i8r16_*, q36_trunk_q8_interleave); q4r16: q4's and sg's likewise
+ * (idot.h i4r16_*, q36_q4_interleave_one). hd: prism.hadamard's signs for I when the file rotated this matrix
+ * (q36_hd_of); hd_rep > 1: its input's value heads from tiled to grouped first (gdn_v_grouped, ssm_out). */
 static void qw_free(QW *w) {
 #ifdef COLI_VULKAN
     if (w->vk) coli_vk_tensor_free((ColiVkTensor *)w->vk);
@@ -2257,7 +2320,31 @@ static double g_q36_exp_bytes __attribute__((unused));   /* read only where GQ_R
 static void q36_codes_now(QW *w);
 static void q36_gq_reload(QW *w);
 static void q36_gq_drop(QW *w);
-static void matmul_d(float *y, const float *x, const QW *w, int S, int I, int O){
+static void matmul_d_body(float *y, const float *x, const QW *w, int S, int I, int O);
+/* prism.hadamard: S rows of x as the rotated matrix w reads them (A(x), ssm_out's heads grouped first), a copy
+ * to free; NULL when w is not rotated. matmul_d and every device path fed from the host read it. */
+static float *q36_hd_copy(const QW *w, const float *x, int S, int I) {
+    if (!w || !w->hd) return NULL;
+    float *xr = malloc((size_t)S * I * sizeof(float));
+    if (!xr) { fprintf(stderr, "OOM rotating an activation (prism.hadamard)\n"); exit(1); }
+    if (w->hd_rep > 1) {   /* value heads tiled (head k + nk r) to grouped (head r + rep k), each hd wide */
+        const int rep = w->hd_rep, nk = w->hd_nk, hdim = I / (rep * nk);
+        #pragma omp parallel for schedule(static) if (S > 1)
+        for (int s = 0; s < S; s++)
+            for (int k = 0; k < nk; k++) for (int r = 0; r < rep; r++)
+                memcpy(xr + (int64_t)s * I + (size_t)(r + rep * k) * hdim, x + (int64_t)s * I + (size_t)(k + nk * r) * hdim, (size_t)hdim * sizeof(float));
+    } else memcpy(xr, x, (size_t)S * I * sizeof(float));
+    #pragma omp parallel for schedule(static) if (S > 1)
+    for (int s = 0; s < S; s++) q36_hd_row(xr + (int64_t)s * I, I, w->hd, 0);
+    return xr;
+}
+/* a rotated matrix (prism.hadamard) reads A(x): the rows rotated into a copy, the product as for any matrix */
+static void matmul_d(float *y, const float *x, const QW *w, int S, int I, int O) {
+    float *xr = q36_hd_copy(w, x, S, I);
+    matmul_d_body(y, xr ? xr : x, w, S, I, O);
+    free(xr);
+}
+static void matmul_d_body(float *y, const float *x, const QW *w, int S, int I, int O){
 #ifdef COLI_QWEN_BATCH_TEST
     g_qwen_matmul_d_calls++;
 #endif
@@ -2400,11 +2487,40 @@ static void q36_trunk_q8_interleave(Model *m) {
 /* A dense matrix the tier placed in VRAM (handle+1 kept in the Layer, 0 = CPU):
  * a device matmul, or 0 and the caller runs matmul_d as before. The
  * tier turns a failing handle off itself, so the fallback is permanent. */
+/* the tier's lm_head (qt_lmhead_matmul) on the rows a rotated head reads (prism.hadamard) */
+static int q36_qt_lmhead(Model *m, float *y, const float *x, int I, int O) {
+    float *xr = q36_hd_copy(&m->lm_head, x, 1, I);
+    const int ok = qt_lmhead_matmul(y, xr ? xr : x, I, O);
+    free(xr);
+    return ok;
+}
+/* prism.hadamard: the rotated matrix each placed handle holds (qdw_place), so its device product reads A(x) too */
+static const QW **g_qtd_hd; static int g_qtd_hd_n;
+static void q36_qtd_hd_note(int h, const QW *w) {
+    if (!w->hd || h < 0) return;
+    if (h >= g_qtd_hd_n) {
+        const int n = h + 64;
+        const QW **t = realloc(g_qtd_hd, (size_t)n * sizeof *t);
+        if (!t) { fprintf(stderr, "OOM prism.hadamard handles\n"); exit(1); }
+        for (int k = g_qtd_hd_n; k < n; k++) t[k] = NULL;
+        g_qtd_hd = t; g_qtd_hd_n = n;
+    }
+    g_qtd_hd[h] = w;
+}
+static inline const QW *q36_qtd_hd_of(int hp1) { return hp1 > 0 && hp1 - 1 < g_qtd_hd_n ? g_qtd_hd[hp1 - 1] : NULL; }
 static inline int qtd_batch(int hp1, float *y, const float *x, int S, int I, int O){
-    return hp1 > 0 && qt_dense_matmul_batch(hp1 - 1, y, x, S, I, O);
+    if (hp1 <= 0) return 0;
+    float *xr = q36_hd_copy(q36_qtd_hd_of(hp1), x, S, I);
+    const int ok = qt_dense_matmul_batch(hp1 - 1, y, xr ? xr : x, S, I, O);
+    free(xr);
+    return ok;
 }
 static inline int qtd(int hp1, float *y, const float *x, int I, int O){
-    return hp1 > 0 && qt_dense_matmul(hp1 - 1, y, x, I, O);
+    if (hp1 <= 0) return 0;
+    float *xr = q36_hd_copy(q36_qtd_hd_of(hp1), x, 1, I);
+    const int ok = qt_dense_matmul(hp1 - 1, y, xr ? xr : x, I, O);
+    free(xr);
+    return ok;
 }
 /* Bytes of w's dense-i8 copy (int8 rows + per-row scales), 0 when there is
  * none (COLI_DENSE_I8=0): nothing to offer, the CPU path stands. */
@@ -2467,9 +2583,11 @@ static int qdw_place(const QW *w, int dev){
         int h = src || r ? qt_dense_init_fmt(src, r, NULL, fmt, w->I, w->O, dev) : -1;
         free(rows);
         if (h >= 0) q36_gq_drop((QW *)w);   /* the device's copy is the one read from here on */
+        q36_qtd_hd_note(h, w);
         return h >= 0 ? h + 1 : 0;
     }
     int h = qt_dense_init(w->q, w->sc, w->I, w->O, dev);
+    q36_qtd_hd_note(h, w);
     return h >= 0 ? h + 1 : 0;
 }
 
@@ -3456,6 +3574,17 @@ static void load_tq(Model *m, const char *name, int I, int O, int quantize, cons
         const gguf_tensor *t = gg_tensor(name);
         memset(out, 0, sizeof *out); out->I = I; out->O = O;
         if (!t) { fprintf(stderr, "GGUF: missing %s\n", name); exit(1); }
+        out->hd = q36_hd_of(t->name, I);
+        if (!out->hd && g_hd_tied && !strcmp(t->name, "token_embd.weight") && !strcmp(name, "lm_head.weight"))
+            out->hd = q36_hd_sign_of(I);   /* version 2: the head is the rotated embedding */
+        if (out->hd && g_hd_vgrouped && strstr(t->name, ".ssm_out.")) {
+            const int vh = m->c.dn_vheads, nk = m->c.dn_kheads;
+            if (vh <= 0 || nk <= 0 || vh % nk || I % vh) {
+                fprintf(stderr, "GGUF %s: prism.hadamard gdn_v_grouped with %d value and %d key heads over %d -- refusing\n", t->name, vh, nk, I);
+                exit(1);
+            }
+            out->hd_rep = vh / nk; out->hd_nk = nk;
+        }
         if (t->ne[0] != I || gg_numel(t) != (int64_t)I * O) {
             fprintf(stderr, "GGUF %s: shape [%lld x %lld], config implies [%d x %d] -- refusing\n",
                     t->name, (long long)t->ne[0], (long long)(gg_numel(t) / t->ne[0]), I, O); exit(1);
@@ -3953,6 +4082,15 @@ static int q36_vis_device(float *out, const float *in, const Q38Linear *l, int r
 static int q36_vis_device_attention(float *att, const float *qkv, int n, int heads, int D, float scale) {
     return qt_vision_attention(att, qkv, n, heads, D, scale);
 }
+/* the blocks whole on the card (qt_vision_blocks): x crosses once each way, not every matrix */
+static int q36_vis_device_blocks(float *x, const Q38Vision *v, int l0, int l1, int n, const float *cos_t, const float *sin_t) {
+    const int count = l1 - l0;
+    const float **mats = count > 0 ? (const float **)malloc((size_t)count * Q38V_BLOCK_MATS * sizeof *mats) : NULL;
+    int ok = mats && q38v_block_mats(v, l0, l1, mats) &&
+             qt_vision_blocks(x, n, v->heads, v->head_dim, v->inter, v->eps, cos_t, sin_t, mats, count);
+    free(mats);
+    return ok;
+}
 #endif
 static int q36_vision_attach(Model *m, const float *patches, int grid_h, int grid_w,
                              const int *ids, int n) {
@@ -3995,6 +4133,7 @@ static int q36_vision_attach(Model *m, const float *patches, int grid_h, int gri
         const char *e = getenv("COLI_CUDA_VISION");
         q38v_device_linear = qt_ready() && !(e && *e == '0') ? q36_vis_device : NULL;
         q38v_device_attention = q38v_device_linear ? q36_vis_device_attention : NULL;
+        q38v_device_blocks = q38v_device_linear ? q36_vis_device_blocks : NULL;
         if (q38v_device_linear) where = "the CUDA card";
     }
 #endif
@@ -4055,6 +4194,56 @@ static long q36_kv_arr_int(const gguf_kv *kv, uint64_t k) {
     case GGUF_T_I64: return (long)((const int64_t *)kv->arr)[k];
     default: return -1;
     }
+}
+/* prism.hadamard from the file's metadata (see g_hd_block): 0 when the file declares no rotation, 1 when it
+ * does. Anything this engine does not implement refuses the file, as the format asks:
+ * read without the rotation it would only give noise. */
+static int q36_hd_open(const gguf_ctx *g) {
+    if (!gguf_get(g, "prism.hadamard.version")) return 0;
+    const int64_t ver = gguf_get_int(g, "prism.hadamard.version", 0), B = gguf_get_int(g, "prism.hadamard.block_size", 0);
+    const char *tr = gguf_get_str(g, "prism.hadamard.transform"), *ax = gguf_get_str(g, "prism.hadamard.axis"),
+               *sm = gguf_get_str(g, "prism.hadamard.sign_mode");
+    const gguf_kv *wd = gguf_get(g, "prism.hadamard.sign_widths"), *sv = gguf_get(g, "prism.hadamard.sign_values"),
+                  *wn = gguf_get(g, "prism.hadamard.weight_names"), *iv = gguf_get(g, "prism.hadamard.inverse_weight_names"),
+                  *vg = gguf_get(g, "prism.hadamard.gdn_v_grouped");
+    const gguf_kv *to = gguf_get(g, "prism.hadamard.tied_output");
+    const int tied = to && to->v.u;
+    if ((ver != 1 && ver != 2) || (ver == 2) != tied || (tied && gguf_find(g, "output.weight")) || B < 2 || (B & (B - 1)) || B > (1 << 16) || !tr || strcmp(tr, "normalized-sylvester-walsh-hadamard") ||
+        !ax || strcmp(ax, "input-last-dimension") || !sm || strcmp(sm, "explicit") ||
+        !wd || wd->type != GGUF_T_ARRAY || !wd->arr || !wd->n || wd->n > 8 || !sv || sv->type != GGUF_T_ARRAY || !sv->arr ||
+        !wn || wn->type != GGUF_T_ARRAY || !wn->strs || (iv && (iv->type != GGUF_T_ARRAY || (iv->n && !iv->strs)))) {
+        fprintf(stderr, "GGUF: a prism.hadamard rotation this engine does not implement (version %lld, block %lld, %s, %s, signs %s) -- refusing\n",
+                (long long)ver, (long long)B, tr ? tr : "?", ax ? ax : "?", sm ? sm : "?");
+        exit(1);
+    }
+    uint64_t at = 0;
+    for (uint64_t k = 0; k < wd->n; k++) {
+        const long n = q36_kv_arr_int(wd, k);
+        if (n <= 0 || n % B || at + (uint64_t)n > sv->n) { fprintf(stderr, "GGUF: prism.hadamard sign width %ld does not fit its blocks or values -- refusing\n", n); exit(1); }
+        float *sg = malloc((size_t)n * sizeof(float));
+        if (!sg) { fprintf(stderr, "OOM prism.hadamard signs\n"); exit(1); }
+        for (long i = 0; i < n; i++) {
+            const long v = q36_kv_arr_int(sv, at + (uint64_t)i);
+            if (v != 1 && v != -1) { fprintf(stderr, "GGUF: prism.hadamard sign %ld is not +1 or -1 -- refusing\n", v); exit(1); }
+            sg[i] = (float)v;
+        }
+        g_hd_width[k] = (int)n; g_hd_sign[k] = sg; at += (uint64_t)n;
+    }
+    if (at != sv->n) { fprintf(stderr, "GGUF: prism.hadamard has %llu signs for widths of %llu -- refusing\n", (unsigned long long)sv->n, (unsigned long long)at); exit(1); }
+    g_hd_n = (int)wd->n; g_hd_block = (int)B; g_hd_names = wn->strs; g_hd_names_n = wn->n;
+    for (uint64_t k = 0; iv && k < iv->n; k++) {
+        if (iv->strs[k] && !strcmp(iv->strs[k], "token_embd.weight")) { g_hd_embed = 1; continue; }
+        fprintf(stderr, "GGUF: prism.hadamard inverse rotation of %s, which this engine does not implement -- refusing\n", iv->strs[k] ? iv->strs[k] : "?");
+        exit(1);
+    }
+    g_hd_vgrouped = vg && vg->v.u;
+    g_hd_tied = tied;
+    if (tied && !g_hd_embed) { fprintf(stderr, "GGUF: prism.hadamard ties the head to an embedding it does not rotate -- refusing\n"); exit(1); }
+    fprintf(stderr, "[gguf] prism.hadamard: %llu matrices in a rotated basis (blocks of %d, %d sign vectors%s%s%s); "
+                    "the activations they read are rotated to match\n",
+            (unsigned long long)g_hd_names_n, g_hd_block, g_hd_n, g_hd_embed ? ", the embedding's rows rotated back" : "",
+            g_hd_vgrouped ? ", ssm_out's value heads grouped" : "", g_hd_tied ? ", the head tied to it" : "");
+    return 1;
 }
 static void gguf_model_eos(const gguf_ctx *g) {
     const gguf_kv *eog = gguf_get(g, "tokenizer.ggml.eog_token_ids");
@@ -6359,6 +6548,12 @@ static inline void attention_task(const Model *m, const Layer *l, int layer,
                 const int j = t - t0;
                 const uint16_t *krow16 = (const uint16_t *)Kl + q36_kv_at(m, layer, kvh, t);
                 int g = 0;
+                for (; g + 3 < gq; g += 4) {   /* the key row converted once for four heads (the same bits) */
+                    float d4[4];
+                    kv16_dot_lanes_x4(d4, qbase + (int64_t)g*hd, qbase + (int64_t)(g + 1)*hd, qbase + (int64_t)(g + 2)*hd,
+                                      qbase + (int64_t)(g + 3)*hd, krow16, kvd);
+                    for (int q = 0; q < 4; q++) sc[(int64_t)(g + q)*ss + j] = d4[q] * scale;
+                }
                 for (; g + 1 < gq; g += 2) {
                     float d2[2];
                     kv16_dot_lanes_x2(d2, qbase + (int64_t)g*hd, qbase + (int64_t)(g + 1)*hd, krow16, kvd);
@@ -7251,6 +7446,11 @@ static int moe_gq_decode(Model *m, int layer, const float *x, float *out, const 
     return 0;
 }
 
+static int moe_gq_par_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("MOE_GQ_PAR"); on = !(e && *e == '0'); }
+    return on;
+}
 static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, const int *idx, const float *val) {
     Cfg *c = &m->c; const int D = q36_eh(c), K = c->topk, I = c->inter, E = c->n_experts;
     const GqExp *gx = &m->gqx[layer];
@@ -7290,6 +7490,12 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
         const int *tl = tok + cnt[e]; const float *wl = wt + cnt[e];
         ColiExpertView ev; q36_gq_expert_acquire(&store, layer, e, &ev);   /* leased: the lookahead's PILOT loads may not evict it mid-matmul */
         const uint8_t *wg = ev.gate.data, *wu = ev.up.data, *wd = ev.down.data;
+        /* the expert's loops past its matmuls over the threads too (MOE_GQ_PAR, on): its rows' gather, the
+         * activation and the sum. A prompt's team waited on them, an expert at a time: a quarter of a Coder
+         * prompt's samples in libgomp. A row is a token of its own within one expert, so each output's sum
+         * keeps its order (the experts one after the other), and every element's arithmetic is its own. */
+        const int par = moe_gq_par_on() && n > 1;
+        #pragma omp parallel for schedule(static) if (par)
         for (int r = 0; r < n; r++) memcpy(X + (int64_t)r * D, x + (int64_t)tl[r] * D, sizeof(float) * (size_t)D);
         const int ex = f8 && !gq_act_set(&act, X, n, D);
         if (ex) {
@@ -7305,9 +7511,16 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
             gq_matmul(G, X, wg, gx->hg, n, D, I);
             gq_matmul(U, X, wu, gx->hu, n, D, I);
         }
-        if (gx->sg) for (int64_t q = 0; q < (int64_t)n * I; q++) G[q] *= gx->sg[e];
-        if (gx->su) for (int64_t q = 0; q < (int64_t)n * I; q++) U[q] *= gx->su[e];
-        for (int64_t q = 0; q < (int64_t)n * I; q++) { float gv = G[q]; G[q] = (gv / (1.f + expf(-gv))) * U[q]; }
+        {
+            const float sgv = gx->sg ? gx->sg[e] : 1.f, suv = gx->su ? gx->su[e] : 1.f;
+            const int64_t nq = (int64_t)n * I;
+            #pragma omp parallel for schedule(static) if (par)
+            for (int64_t q = 0; q < nq; q++) {
+                if (gx->sg) G[q] *= sgv;
+                if (gx->su) U[q] *= suv;
+                float gv = G[q]; G[q] = (gv / (1.f + expf(-gv))) * U[q];
+            }
+        }
         if (ex && !gq_act_set(&ah, G, n, I)) {
             const int64_t rbd = gq_row_bytes(gx->hd, I);
             #pragma omp parallel for schedule(static)
@@ -7315,11 +7528,13 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
         } else
         gq_matmul(Y, G, wd, gx->hd, n, I, D);
         coli_expert_release(&store, &ev);
-        if (gx->sd) for (int64_t q = 0; q < (int64_t)n * D; q++) Y[q] *= gx->sd[e];
-        if (m->L[layer].post_en)   /* Muse Spark: every expert's output scaled, then normalised */
-            for (int r = 0; r < n; r++) rmsnorm_scaled(Y + (int64_t)r * D, Y + (int64_t)r * D, m->L[layer].post_en, D, c->post_eps);
+        #pragma omp parallel for schedule(static) if (par)
         for (int r = 0; r < n; r++) {
-            float *os = out + (int64_t)tl[r] * D; const float *ys = Y + (int64_t)r * D; const float w = wl[r];
+            float *ys = Y + (int64_t)r * D;
+            if (gx->sd) for (int d = 0; d < D; d++) ys[d] *= gx->sd[e];
+            if (m->L[layer].post_en)   /* Muse Spark: every expert's output scaled, then normalised */
+                rmsnorm_scaled(ys, ys, m->L[layer].post_en, D, c->post_eps);
+            float *os = out + (int64_t)tl[r] * D; const float w = wl[r];
             for (int d = 0; d < D; d++) os[d] += w * ys[d];
         }
     }
@@ -7819,7 +8034,12 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
         const float *xb = x + (int64_t)base * H;
         extern double g_dn_sub[4];
         double _d0 = tm_now();
-        int gpu_block = qt_dnproj_ready(layer) && qt_dnproj_matmul_batch(layer, qkvz, xb, rows, H, proj_dim);
+        int gpu_block = 0;
+        if (qt_dnproj_ready(layer)) {   /* prism.hadamard: qkv and z read the same rotated rows */
+            float *xr = q36_hd_copy(&l->dn_qkv, xb, rows, H);
+            gpu_block = qt_dnproj_matmul_batch(layer, qkvz, xr ? xr : xb, rows, H, proj_dim);
+            free(xr);
+        }
         if (!gpu_block) {
             matmul_d(qkvb, xb, &l->dn_qkv, rows, H, conv_dim);
             matmul_d(zb,   xb, &l->dn_z,   rows, H, value_dim);
@@ -8315,6 +8535,45 @@ static void serve_echo(const char *id, int pos, int token, const float *lo, int 
 static float *g_hidden_sink = NULL;
 
 static void q36_seq_swap(Model *m, Q36Seq *q);   /* below: a chain swaps a conversation in to rebuild it */
+/* KV_SLOTS > 1 with COLI_KV_PLAN (coli_kv_plan.h): the conversations whose places on the device hold
+ * their whole context from the start. A place past the chain's own takes its DeltaNet state and its KV
+ * mirrors at the context's length when it opens and keeps them: no place grows, shrinks or takes
+ * another's mirrors while conversations run. Before, a place started at 2048 positions and doubled as
+ * its conversation grew, taking the room from the least recently used places' mirrors and then from
+ * the expert tier, mid-answer. As many places as half of `avail` holds, the room past every expert the
+ * card can take (q36c_places_bytes, q36cc_places_reserve: a card short of its experts plans the chain's
+ * own place alone and room for 2048-row prompt chunks, #3247); past them a conversation takes the least recently used place, its state
+ * through the host, as when the device has no room for one more. es: the mirrors' element size. */
+static int g_q36_places_plan = -1;
+/* KV_SLOTS: the slots whose requests run now (serve_mux keeps it). A place a running conversation holds is never
+ * handed to another conversation (q36c_conv_get, q36cc_conv_get), and a request that finds no place waits for one
+ * (q36_mux_room) instead of starting without: a step with one conversation short of a place ran every row on the
+ * host's path (the 27B at 8 conversations on a 24 GB card, 5 places: 1.8 tok/s each against 15 at 4). */
+static unsigned char *g_q36_mux_busy;
+static size_t q36_place_bytes(Model *m, int ctx, size_t es) {
+    Cfg *c = &m->c; int R = q36_ring_for(c, ctx);
+    size_t b = 0, nr = q36_rec_cells(c) * sizeof(float), nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1) * sizeof(float);
+    for (int i = 0; i < c->n_layers; i++)
+        b += c->is_attn[i] ? 2 * (size_t)c->kv_heads * c->k_head_dim * es * (size_t)(R && c->win_layer && c->win_layer[i] ? R : ctx)
+                           : nr + nc;
+    return b;
+}
+#define Q36_PLACE_MARGIN ((size_t)512 << 20)   /* q36c_conv_new's and q36cc_conv_new's */
+/* the places planned (the chain's own counted), and what the ones past it take */
+static int q36_places_plan(Model *m, size_t es, size_t avail, size_t *bytes) {
+    const int n = g_q36_mux_slots;
+    if (bytes) *bytes = 0;
+    if (n < 2 || !coli_kv_plan()) return n;
+    const size_t per = q36_place_bytes(m, qwen36_max_ctx(), es);
+    int p = 1;
+    while (p < n && (size_t)p * per + Q36_PLACE_MARGIN <= avail / 2) p++;
+    g_q36_places_plan = p;
+    if (bytes && p > 1) *bytes = (size_t)(p - 1) * per + Q36_PLACE_MARGIN;
+    fprintf(stderr, "[qwen36] KV plan: %d of KV_SLOTS=%d conversations keep their whole context (%d positions) on the "
+                    "device, %.2f GiB each%s\n", p, n, qwen36_max_ctx(), per / 1073741824.0,
+            p < n ? "; the others' state goes through the host when they come back (a shorter --ctx holds more)" : "");
+    return p;
+}
 #ifdef COLI_VULKAN
 #include "qwen36_chain.h"  /* COLI_VK_CHAIN: every layer's dense chain on the device */
 #endif
@@ -8333,7 +8592,7 @@ static void q36_mtp_lm_head(Model *m, const float *row, float *logits) {
         return;
     }
 #endif
-    if (!qt_lmhead_matmul(logits, row, c->hidden, c->vocab)) matmul_d(logits, row, &m->lm_head, 1, c->hidden, c->vocab);
+    if (!q36_qt_lmhead(m, logits, row, c->hidden, c->vocab)) matmul_d(logits, row, &m->lm_head, 1, c->hidden, c->vocab);
 }
 /* The scores of the lm_head rows ids[0..n) on one normed row, on the host: the MTP head's draft
  * list (Q36_MTP_VOCAB). Without host rows, the whole vocabulary and then the listed ids. */
@@ -8378,6 +8637,8 @@ static void q36_embed_row(Model *m, int id, int pos, float *row) {
         if (!qem_row(&m->embed_native, id, row, (size_t)D)) { fprintf(stderr, "invalid embedding row for token %d\n", id); exit(1); }
     } else
         memcpy(row, m->embed + (int64_t)id*D, D*sizeof(float));
+    if (g_hd_embed && !(vrow >= 0 && vrow < m->vis_rows_n))
+        q36_hd_row(row, D, q36_hd_sign_of(D), 1);   /* prism.hadamard: a token's row back from the rotated basis */
     if (m->c.muse && !(vrow >= 0 && vrow < m->vis_rows_n)) rmsnorm_plain(row, row, D, m->c.eps);   /* Muse Spark: the token's row normalised */
 }
 #ifdef QWEN36_METAL_GRAPH
@@ -8445,7 +8706,7 @@ static void q36_df_attach(Model *m) {
     }
     if (getenv("Q36_MTP") && !strcmp(getenv("Q36_MTP"), "1"))
         fprintf(stderr, "[dflash] COLI_DFLASH and Q36_MTP=1: the drafter drafts, the MTP head stays off\n");
-    df_load(&g_q36_df, dir, m->c.hidden, m->c.vocab, ch->dev, ch->t_lm, q36_df_embed, m);
+    df_load(&g_q36_df, dir, m->c.hidden, m->c.vocab, ch->dev, ch->t_lm, q36_df_embed, m, m->c.n_layers, 0);
 }
 static int q36_df_on(void) { return g_q36_df.on; }
 static int q36_draft_ready(int pos) { return g_q36_df.on ? df_ready(&g_q36_df, pos) : q36_mtp_ready(pos); }
@@ -8620,7 +8881,7 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
             serve_echo(g_echo_id, pos_base, ids[0], NULL, c->vocab, 0);
         for (int p = 0; p + 1 < S; p++) {
             rmsnorm_row(erow, x + (int64_t)p*D, m->final_norm, D, c->eps);
-            if (!qt_lmhead_matmul(elog, erow, D, c->vocab))
+            if (!q36_qt_lmhead(m, elog, erow, D, c->vocab))
                 matmul_d(elog, erow, &m->lm_head, 1, D, c->vocab);
             q36_logits_out(c, elog, c->vocab);
             serve_echo(g_echo_id, pos_base + p + 1, ids[p+1], elog, c->vocab, g_echo_k);
@@ -8638,7 +8899,7 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
     for (int r = 0; r < nlogits; r++) {
         float *lr = logit + (int64_t)r * c->vocab;
         rmsnorm_row(last, x + (int64_t)(S - nlogits + r)*D, m->final_norm, D, c->eps);
-        if (!qt_lmhead_matmul(lr, last, D, c->vocab))
+        if (!q36_qt_lmhead(m, lr, last, D, c->vocab))
             matmul_d(lr, last, &m->lm_head, 1, D, c->vocab);
     }
     q36_logits_out(c, logit, (int64_t)nlogits * c->vocab);   /* the chain's too */
@@ -8801,7 +9062,7 @@ static float *q36_step_rows(Model *m, const Q36Row *rows, const int *ids, int S,
     /* the head once for every row; the CUDA tier's copy answers a row at a time */
     int on_card = 1;
     for (int s = 0; s < S && on_card; s++)
-        on_card = qt_lmhead_matmul(logit + (int64_t)s * c->vocab, last + (int64_t)s*D, D, c->vocab);
+        on_card = q36_qt_lmhead(m, logit + (int64_t)s * c->vocab, last + (int64_t)s*D, D, c->vocab);
     if (!on_card) matmul_d(logit, last, &m->lm_head, S, D, c->vocab);
     q36_logits_out(c, logit, (int64_t)S * c->vocab);
     if (tm_on()) { tm_add(S, 5, tm_now()-_th); g_tm_dec_tokens += S; }
@@ -9619,6 +9880,14 @@ static void ensure_kv(Model *m){
      * new length paid the reallocation, the rows' copy and (a GPU chain) its KV mirrors' again
      * on every turn (LFM3-VL-2B on CUDA: a prompt of a new length 48 ms instead of 35). The
      * RAM plan reserves the whole context's cache already. */
+    /* planned (coli_kv_plan.h): the whole context's rows at the first allocation, so the rows never move */
+    if (m->max_t < qwen36_max_ctx()) {
+        const int top = qwen36_max_ctx(), R = q36_ring_for(c, top);
+        double b = 0;
+        for (int i = 0; i < c->n_layers; i++)
+            if (c->is_attn[i]) b += 2.0 * c->kv_heads * c->k_head_dim * (double)q36_kv_es() * (R && c->win_layer && c->win_layer[i] ? R : top);
+        if (coli_kv_plan_host(b, compat_mem_available_gb() * 1e9)) m->max_t = top;
+    }
 #ifdef COLI_CUDA
     if (!(g_cuda_chain && q36cc_prompt_cache_enabled(ch)))
 #endif
@@ -10828,6 +11097,9 @@ static int q36cc_reuses_live_prefix(Model *m, const int *ids, int np) {
 static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, float **lo_out,
                            Q36ReqClock *clk){
     int *ids=NULL, np=0;
+#ifdef COLI_VULKAN
+    q36c_retry(m);   /* a chain that stopped with the device alive comes back (vkc_chain_retry) */
+#endif
     encode_text(q->payload, &ids, &np);          /* payload is raw prompt text; qwen36 adds no BOS */
     if(g_pending_image.present){
         Cfg *vc = &m->c;
@@ -11542,6 +11814,7 @@ static int g_q36_mux_cur;       /* the slot the Model holds, -1 when every one i
 typedef struct {
     ServeReq q;
     int active, cancel, stop, limited, forwards;
+    int waiting; unsigned long long wseq;   /* read, waiting for a place on the device (q36_mux_room), in arrival order */
     int *ids, np, gen;
     float *lo;                  /* the logits the next pick reads */
     Q36ReqClock clk;
@@ -11591,6 +11864,7 @@ static int q36_mux_alloc(Model *m){
 /* A request's end, as serve_one ends one. */
 static void q36_mux_finish(Model *m, Q36MuxReq *r){
     free(r->lo); r->lo = NULL; free(r->ids); r->ids = NULL; r->active = 0;
+    if (g_q36_mux_busy && r->q.slot >= 0 && r->q.slot < g_q36_mux_slots) g_q36_mux_busy[r->q.slot] = 0;   /* its place may go to a waiting one */
     free(r->ahead); r->ahead = NULL; r->dn = r->acc = 0;
     if (g_q36_mux_cur != r->q.slot) q36_mux_bind(m, r->q.slot);
     /* an image turn's rope positions go with the turn, as q36_vision_detach drops them */
@@ -11691,14 +11965,60 @@ static int q36_mux_budget(void) {
 }
 #endif
 
+/* can slot's conversation start now with its state on the device (the chain's places)? 1 without places */
+static int q36_mux_room(Model *m, int slot) {
+#ifdef COLI_VULKAN
+    if (g_vk_chain) return q36c_mux_room(m, slot);
+#endif
+#ifdef COLI_CUDA
+    if (g_cuda_chain) return q36cc_mux_room(m, slot);
+#endif
+    (void)m; (void)slot;
+    return 1;
+}
+/* a read request's prompt and first token (serve_mux's, when it has a place) */
+static void q36_mux_admit(Model *m, Q36MuxReq *t, int mux_drafts) {
+    t->waiting = 0;
+    q36_mux_bind(m, t->q.slot);
+    int ok = q36_serve_start(m, &t->q, &t->ids, &t->np, &t->lo, &t->clk);
+    /* the image's rows are the prompt's: no decode row reads them; its rope
+     * positions stay with the conversation until the turn ends */
+    free(m->vis_rows); free(m->vis_map); m->vis_rows = NULL; m->vis_map = NULL;
+    m->vis_rows_n = m->vis_map_len = 0;
+    if (ok) { t->active = 1; t->limited = 1; t->forwards = 1; if (g_q36_mux_busy) g_q36_mux_busy[t->q.slot] = 1; }
+    else { free(m->mpos); m->mpos = NULL; m->mpos_len = m->rope_delta = 0; }
+#ifdef COLI_CUDA
+    if (ok && mux_drafts) q36_mtp_vocab_begin(t->ids, t->np);   /* the draft vocabulary, as a lone request's */
+#else
+    (void)mux_drafts;
+#endif
+    free(t->q.payload); t->q.payload = NULL;
+    if (ok) emap_emit(m);
+}
+/* the waiting requests that find a place start, the oldest first (a later one does not pass it) */
+static int q36_mux_admit_waiting(Model *m, Q36MuxReq *rq, int n, int mux_drafts) {
+    int started = 0;
+    for (;;) {
+        int k = -1;
+        for (int i = 0; i < n; i++) if (rq[i].waiting && (k < 0 || rq[i].wseq < rq[k].wseq)) k = i;
+        if (k < 0 || !q36_mux_room(m, rq[k].q.slot)) break;
+        q36_mux_admit(m, &rq[k], mux_drafts);
+        started++;
+    }
+    return started;
+}
+
 static void serve_mux(Model *m){
     int n = g_q36_mux_slots, V = m->c.vocab, input_eof = 0;
     Q36MuxReq *rq = calloc((size_t)n, sizeof *rq);
+    unsigned char *busy = calloc((size_t)n, 1);
+    unsigned long long wclock = 0, waits = 0;
+    g_q36_mux_busy = busy;
     const int R = n * Q36_SPEC_ROWS;   /* a step's rows, drafts too */
     Q36Row *rows = malloc((size_t)R * sizeof *rows);
     int *tok = malloc((size_t)R * sizeof(int)), *who = malloc((size_t)R * sizeof(int)), *snap = malloc((size_t)R * sizeof(int));
     float *hid = NULL;
-    if (!rq || !rows || !tok || !who || !snap) { fprintf(stderr, "[serve] out of memory\n"); exit(1); }
+    if (!rq || !busy || !rows || !tok || !who || !snap) { fprintf(stderr, "[serve] out of memory\n"); exit(1); }
     int mux_drafts = 0;
 #ifdef COLI_CUDA
     /* the conversations draft with the MTP head on the CUDA chain's card (its state a conversation each) */
@@ -11723,6 +12043,7 @@ static void serve_mux(Model *m){
     if (g_cuda_chain) q36cc_mux_init(m);
 #endif
     for (;;) {
+        q36_mux_admit_waiting(m, rq, n, mux_drafts);
         int active = 0; for (int i = 0; i < n; i++) active += rq[i].active;
         if (g_q36_held_eof) input_eof = 1;   /* a prompt's checks read the end of input */
         /* idle: wait for a command; decoding: take one only when one is there. The frames a
@@ -11736,28 +12057,26 @@ static void serve_mux(Model *m){
                     if (r == 4) rq[i].cancel = 1;
                     else rq[i].stop = 1;
                 }
+                for (int i = 0; i < n; i++) if (rq[i].waiting && !strcmp(rq[i].q.id, q.id)) {
+                    if (r == 4) {   /* cancelled before it started: it ends as a cancelled prompt does */
+                        printf("ERROR %s CANCELLED\n", rq[i].q.id); fflush(stdout);
+                        free(rq[i].q.payload); rq[i].q.payload = NULL; rq[i].waiting = 0;
+                    } else rq[i].stop = 1;   /* stopped: it starts and its first pick ends it, as for a running one */
+                }
             } else if (r == 2 || r == 3) {
                 int bad = q.slot < 0 || q.slot >= n;
-                if (bad || rq[q.slot].active) {
+                if (bad || rq[q.slot].active || rq[q.slot].waiting) {
                     printf("ERROR %s %s\n", q.id, bad ? "invalid cache slot" : "SLOT_BUSY"); fflush(stdout);
                 } else if (r == 3) {
                     q36_mux_bind(m, q.slot); clef_serve_one(m, &q);
                 } else {
                     Q36MuxReq *t = &rq[q.slot];
                     memset(t, 0, sizeof *t); t->q = q; q.payload = NULL;
-                    q36_mux_bind(m, t->q.slot);
-                    int ok = q36_serve_start(m, &t->q, &t->ids, &t->np, &t->lo, &t->clk);
-                    /* the image's rows are the prompt's: no decode row reads them; its rope
-                     * positions stay with the conversation until the turn ends */
-                    free(m->vis_rows); free(m->vis_map); m->vis_rows = NULL; m->vis_map = NULL;
-                    m->vis_rows_n = m->vis_map_len = 0;
-                    if (ok) { t->active = 1; t->limited = 1; t->forwards = 1; }
-                    else { free(m->mpos); m->mpos = NULL; m->mpos_len = m->rope_delta = 0; }
-#ifdef COLI_CUDA
-                    if (ok && mux_drafts) q36_mtp_vocab_begin(t->ids, t->np);   /* the draft vocabulary, as a lone request's */
-#endif
-                    free(t->q.payload); t->q.payload = NULL;
-                    if (ok) emap_emit(m);
+                    t->waiting = 1; t->wseq = ++wclock;
+                    q36_mux_admit_waiting(m, rq, n, mux_drafts);
+                    if (t->waiting && !waits++)
+                        fprintf(stderr, "[qwen36] KV_SLOTS=%d: a conversation waits for a place on the device (the others' "
+                                        "keep it and their speed; it starts when one of them ends)\n", n);
                 }
                 free(q.payload);
             }
@@ -11864,7 +12183,9 @@ static void serve_mux(Model *m){
         for (int i = 0; i < n; i++) { dr += rq[i].drafts; ac += rq[i].accepted; }
         if (dr) fprintf(stderr, "[qwen36] KV_SLOTS=%d: %llu drafts, %llu accepted (%.1f%%)\n", n, dr, ac, 100.0 * (double)ac / (double)dr);
     }
-    free(rq); free(rows); free(tok); free(who); free(snap); free(hid);
+    if (waits) fprintf(stderr, "[qwen36] KV_SLOTS=%d: %llu request%s waited for a place on the device\n", n, waits, waits == 1 ? "" : "s");
+    g_q36_mux_busy = NULL;
+    free(rq); free(busy); free(rows); free(tok); free(who); free(snap); free(hid);
 }
 
 static void serve_loop(Model *m){
@@ -11886,6 +12207,9 @@ static void serve_loop(Model *m){
     if(g_q36_mux_slots>1){ serve_mux(m); q36_ps_report(); return; }
     for(;;){
         ServeReq q={0}; int r;
+#ifdef COLI_VULKAN
+vkc_restart_if_lost("qwen36");   /* a device lost for real: a fresh engine (the gateway) */
+#endif
         do r=serve_read_req(stdin,stdout,&q); while(r==0||r==4||r==5);
         if(r<0){ q36_mtp_vocab_save(); q36_ps_report(); return; }
         /* Resend the grid after EVERY turn, not only after READY: at boot the
@@ -12213,6 +12537,7 @@ static void vk_tier_start(Model *m, const char *snap, int cap, int expert_is_int
         gu = (VktFmt){gs ? VKT_SRC_I8_GS : VKT_SRC_I8_ROW, gs}; dn = gu;
     }
     int64_t ng = (int64_t)c->inter * q36_eh(c);
+    const size_t chain_own = g_vk_chain ? q36c_late_bytes(m, coli_kv_plan() || qwen36_max_ctx() < Q36C_KV_START ? qwen36_max_ctx() : Q36C_KV_START) : 0;
     size_t slot = g_vk_slot_bytes = g_gguf ? (size_t)m->gqe_max
                 : (size_t)(xf_mode(m) ? (2 * ng + ng) / 2 : 3 * ng) +
                   (size_t)(2 * scale_count_gu(c) + scale_count_d(c)) * sizeof(float);
@@ -12224,7 +12549,7 @@ static void vk_tier_start(Model *m, const char *snap, int cap, int expert_is_int
                     .ram_floor = slot * (size_t)c->topk * (size_t)c->n_layers, .ram_given = vk_ram_given,
                     .ram_later = q36_kv_later(m) + q36_ps_plan(m),
                     .dense_bytes = vk_dense_bytes(m), .stage = g_vk_chain,
-                    .chain_bytes = g_vk_chain ? q36c_late_bytes(m, qwen36_max_ctx() < Q36C_KV_START ? qwen36_max_ctx() : Q36C_KV_START) : 0,
+                    .chain_bytes = g_vk_chain ? chain_own + q36c_places_bytes(m, chain_own + vk_dense_bytes(m) + slot * (size_t)c->n_experts * (size_t)c->n_layers) : 0,
                     .in_ram = vk_in_ram, .ram_ctx = m,
                     .load = vk_load, .release = vk_release, .load_ctx = m,
                     .layer_gate_up = lgu, .layer_down = ldn};
@@ -12330,6 +12655,7 @@ int main(int argc, char **argv) {
         if (getenv("GGUF_CHECK")) {
             /* everything the engine would load, checked against the header alone */
             g_gguf = 1; g_gguf_dry = 1; g_ssm_a_direct = 1; g_dn_tiled = 1;
+            q36_hd_open(&g_gg);
             static Model mc; model_init(&mc, snap, 1, 4);
             int unused = gguf_report_unused(&mc.c);
             int tok = load_tokenizer_gguf(&g_gg);
@@ -12340,6 +12666,14 @@ int main(int argc, char **argv) {
             return tok ? 2 : 0;
         }
         g_gguf = 1; g_ssm_a_direct = 1; g_dn_tiled = 1;
+        {   const int hd = q36_hd_open(&g_gg);
+            if (hd) {   /* CUDA and Vulkan rotate (their chains' hadamard op, or the host's rows before a per-matrix product);
+                         * the Metal graph does not yet */
+                const char *me = getenv("COLI_METAL");
+                if (me && *me == '1') fprintf(stderr, "[gguf] prism.hadamard: the Metal graph does not rotate the activations yet; the CPU\n");
+                setenv("COLI_METAL", "0", 1);
+            }
+        }
         fprintf(stderr, "[gguf] %s: %d file(s), %d tensors, read in place (native ggml types, no conversion)\n",
                 gp, g_gg.n_files, g_gg.n_tensors);
         /* The CUDA tier and chain take a GGUF's blocks (cuda_bd.cuh) when the backend has the
@@ -12517,6 +12851,15 @@ int main(int argc, char **argv) {
     g_expert_gs = m.c.expert_gs;
     if (g_expert_gs) fprintf(stderr, "[qwen36] group-scaled experts: gs=%d\n", g_expert_gs);
     fprintf(stderr, "resident weights loaded in %.1fs | RSS after load: %.2f GB\n", m.dense_load_s, rss_gb());
+    if (g_hd_embed && !q36_hd_sign_of(m.c.hidden)) {
+        fprintf(stderr, "GGUF: prism.hadamard rotates the embedding's rows with no sign vector of the hidden width %d -- refusing\n", m.c.hidden);
+        return 1;
+    }
+    if (g_hd_block && (uint64_t)g_hd_hits != g_hd_names_n) {   /* a rotated matrix read by another loader would be noise */
+        fprintf(stderr, "GGUF: prism.hadamard names %llu rotated matrices, the engine read %d of them through the rotation -- refusing\n",
+                (unsigned long long)g_hd_names_n, g_hd_hits);
+        return 1;
+    }
 #ifdef COLI_VULKAN
     /* After the weights: the dense matrices upload at their first matmul_d.
      * No device (or COLI_VULKAN unset) leaves g_vk_ready 0, the CPU path. */
@@ -12690,7 +13033,12 @@ int main(int argc, char **argv) {
      * its budget: out of the tier's allowance, or the tier fills the card and the chain's
      * prompt scratch and KV mirror find no room (Muse Spark's f32 router: 496 MiB) */
     if (q36cc_env_on() && getenv("COLI_CUDA") && getenv("COLI_CUDA")[0] == '1') {
-        qt_reserve(q36cc_own_bytes(&m) + q36cc_mirror_bytes(&m, qwen36_max_ctx()));   /* and the KV mirrors of a model whose chain needs them whole */
+        qt_reserve(q36cc_own_bytes(&m));
+        {   /* and the KV mirrors of a model whose chain needs them whole, at the least the chain starts with (a short chat's) */
+            const int ctx = qwen36_max_ctx(), least = ctx < 8192 ? ctx : 8192;
+            qt_reserve_mirror(q36cc_mirror_bytes(&m, ctx), q36cc_mirror_bytes(&m, least));
+        }
+        q36cc_places_plan_at_tier(&m);   /* and the planned places', from the free memory the tier reads */
         q36_gguf_stage_reserve(&m);   /* and a GGUF's prompt staging, where the card holds fewer than all its experts */
     }
 #endif
@@ -12842,7 +13190,8 @@ int main(int argc, char **argv) {
         const Q36Checkpoint profile_checkpoint = q36_qualified_checkpoint(snap);
         if (q36cc_env_on() && q36cc_setup(&m, g_q36_mux_slots, &profile_checkpoint)) { g_cuda_chain = 1; chain_up = 1; atexit(cc_shutdown); }
 #endif
-        if (!chain_up && dn_gpu_env_on()) {
+        /* prism.hadamard: the per-layer DeltaNet step reads the host's rows into in_proj and out_proj without the rotation */
+        if (!chain_up && dn_gpu_env_on() && !g_hd_block) {
             int n = 0; double vram = 0;
             for (int i = 0; i < m.c.n_layers; i++) {
                 if (m.c.is_attn[i] || !m.L[i].qth_dnout || !qt_dnproj_ready(i)) continue;

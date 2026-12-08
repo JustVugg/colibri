@@ -200,6 +200,9 @@ class GenerationScheduler:
         self.max_queue = max_queue
         self.queue_timeout = queue_timeout
         self.capacity = capacity
+        # the requests the engine runs at once: its slots, or fewer when its CAPS line says so (`concurrent=N`,
+        # set_concurrency): an engine that serves one request at a time keeps `capacity` cached conversations
+        self.max_active = capacity
         self.free_slots = set(range(capacity))
         self.slot_keys = {}
         self.slot_last_used = {}
@@ -226,6 +229,12 @@ class GenerationScheduler:
         """`slot` pins the request to that slot (a client's `cache_slot`); `prefer` and
         `cache_key` rank free slots for KV prefix reuse: an exact prefix hit wins, then an
         unused slot (preferring `prefer`), then the least recently used slot."""
+        # #2477: a summary (context compaction) is admitted before the request's own
+        # validation runs; an impossible target never takes a ticket or aliases a real slot
+        if slot is not None and (isinstance(slot, bool) or not isinstance(slot, int)
+                                 or not 0 <= slot < self.capacity):
+            raise APIError(400, f"`cache_slot` must be an integer between 0 and {self.capacity - 1}.",
+                           "cache_slot")
         ticket = object()
         entry = (ticket, slot)          # (#B2) remember each waiter's target slot for fair, per-slot admission
         queued_at = time.monotonic()
@@ -300,9 +309,17 @@ class GenerationScheduler:
             self.paused = False
             self.condition.notify_all()
 
+    def set_concurrency(self, n):
+        """At most `n` requests run at once (1 to the slots): the engine's CAPS `concurrent`."""
+        with self.condition:
+            self.max_active = max(1, min(int(n), self.capacity))
+            self.condition.notify_all()
+
     def _available_slot(self, slot, ticket=None, prefer=None, cache_key=None):
         # Caller holds the condition lock. Pinned waiters reserve only their
         # target; an older any-slot waiter has priority over every free slot.
+        if self.active >= self.max_active:
+            return None
         # For any-slot waiters with a cache_key: exact prefix hit first, then
         # an unused slot (preferring `prefer`), then the LRU cold slot so a
         # hash collision or busy slot never evicts a recently active conversation.
@@ -728,6 +745,59 @@ def _declared_kinds(declared, root, depth=8):
     return None
 
 
+def _strict_tool(fn):
+    """A tool declared in OpenAI's strict mode: `"strict": true` on its function (or on a bare function object)."""
+    return isinstance(fn, dict) and fn.get("strict") is True
+
+
+def _strict_missing(fn, args):
+    """The required parameters a call to fn left out, after a strict tool's nullable ones are filled into args as null.
+
+    OpenAI's strict mode lists every parameter in `required` and makes the optional ones nullable
+    ({"anyOf": [{"type": "string"}, {"type": "null"}]}, or "type": ["string", "null"]), and a strict-mode
+    server returns each of them, null where the model had nothing to say. Qwen writes only the parameters
+    it uses, as its template teaches, so a call that left one out was refused and its text stayed in the
+    reply (HolmesGPT, #3184). A required parameter whose schema does not allow null is still missing, and a
+    tool without `strict` fills nothing."""
+    params = fn.get("parameters") if isinstance(fn, dict) else None
+    params = params if isinstance(params, dict) else {}
+    props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+    missing = [key for key in (params.get("required") or []) if key not in args]
+    if missing and _strict_tool(fn):
+        for key in missing:
+            kinds = _declared_kinds(props.get(key), params)
+            if kinds is not None and "null" in kinds:
+                args[key] = None
+        missing = [key for key in missing if key not in args]
+    return missing
+
+
+def _strict_fill_calls(calls, tools):
+    """Every family's calls to a strict tool, with the nullable required parameters the model left out as null
+    (_strict_missing). A call whose arguments are not a JSON object stays as it is."""
+    strict = {}
+    for tool in tools or ():
+        fn = tool.get("function", tool) if isinstance(tool, dict) else None
+        if _strict_tool(fn) and isinstance(fn.get("name"), str):
+            strict[fn["name"]] = fn
+    for call in (calls or ()) if strict else ():
+        function = call.get("function") if isinstance(call, dict) else None
+        fn = strict.get(function.get("name")) if isinstance(function, dict) else None
+        if fn is None:
+            continue
+        try:
+            args = json.loads(function.get("arguments") or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(args, dict):
+            continue
+        before = len(args)
+        _strict_missing(fn, args)
+        if len(args) != before:
+            function["arguments"] = json.dumps(args, ensure_ascii=False, allow_nan=False)
+    return calls
+
+
 def _declared_type(declared, root):
     """The one type the GLM-form parsers coerce to: the first declared that is not null."""
     return next((kind for kind in _declared_kinds(declared, root) or () if kind != "null"), None)
@@ -924,6 +994,7 @@ def parse_glm_tool_calls_strict(reply, tools):
 
     declared = {_tool_function(tool).get("name"): _tool_function(tool).get("parameters") or {}
                 for tool in tools}
+    functions = {_tool_function(tool).get("name"): _tool_function(tool) for tool in tools}
     calls = []
     boxes = list(_BOX_RE.finditer(reply))
     outside = _BOX_RE.sub("", reply)
@@ -960,7 +1031,7 @@ def parse_glm_tool_calls_strict(reply, tools):
                 invalid("argument does not match its declared type")
             args[key] = parsed
             cursor = match.end()
-        if any(key not in args for key in params.get("required") or []):
+        if _strict_missing(functions[name], args):
             invalid("missing required argument")
         try:
             arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
@@ -1171,11 +1242,14 @@ def parse_k3_tool_calls(reply, tools=None):
                         args[key] = val
                     else:
                         try:
-                            args[key] = json.loads(val)
+                            parsed = json.loads(val)
+                            if not _json_shaped(parsed):    # NaN, Infinity, 1e999
+                                raise ValueError(val)
+                            args[key] = parsed
                         except (json.JSONDecodeError, ValueError):
                             container = _literal_container(val, (typ,))
                             args[key] = val if container is None else container
-                arguments = json.dumps(args, ensure_ascii=False)
+                arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
             calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                           "function": {"name": name, "arguments": arguments}})
     if THINK_CLOSE in text:
@@ -1227,6 +1301,13 @@ def parse_arch_tool_calls_spans(reply, tools, tool_reply=None):
 
 
 def _parse_arch_tool_calls(reply, tools, tool_reply, track_spans):
+    """The family's parse, its calls to a strict tool with the nullable parameters the model left out as
+    null (_strict_fill_calls, #3184)."""
+    content, calls, box_map, content_map = _parse_family_tool_calls(reply, tools, tool_reply, track_spans)
+    return content, _strict_fill_calls(calls, tools), box_map, content_map
+
+
+def _parse_family_tool_calls(reply, tools, tool_reply, track_spans):
     """parse_arch_tool_calls plus the tool-call stage's maps: `(content, tool_calls,
     box_map, content_map)`.
 
@@ -1243,7 +1324,7 @@ def _parse_arch_tool_calls(reply, tools, tool_reply, track_spans):
             _sideband_text, calls = parse_k3_tool_calls(tool_reply, tools)
             return reply.strip(), calls, None, None
         return parse_k3_tool_calls(reply, tools) + (None, None)  # pre-#1147 engines
-    if chat_flavor() in ("qwen36", "qwen38", "qwen3_coder", "lfm3"):
+    if chat_flavor() in ("qwen36", "qwen38", "qwen4", "qwen3_coder", "lfm3"):
         return parse_qwen_tool_calls(reply, tools) + (None, None)
     if chat_flavor() == "muse":
         return parse_muse_tool_calls(reply, tools) + (None, None)
@@ -1253,6 +1334,8 @@ def _parse_arch_tool_calls(reply, tools, tool_reply, track_spans):
         return parse_inkling2_tool_calls(reply, tools) + (None, None)
     if ARCH == "mimo":
         return _parse_mimo_tool_calls(reply, tools, track_spans)
+    if ARCH == "hy4_flash":
+        return parse_hy4_flash_tool_calls(reply, tools) + (None, None)
     return _parse_tool_calls(reply, tools, track_spans)
 
 
@@ -1272,6 +1355,8 @@ def _tool_stream_markers():
         return (ML4_CALLS,)
     if ARCH == "inkling" and chat_flavor() == "inkling2":
         return (INK2_CALL_OPEN,)
+    if ARCH == "hy4_flash":
+        return (HY4_TOOL_CALLS_OPEN, HY4_TOOL_CALL_OPEN)
     return (BOX_START,)
 
 
@@ -1290,6 +1375,44 @@ def _tool_hold():
     return max(len(m) for m in _tool_stream_markers()) - 1
 
 
+_TOOL_TRACE_LOCK = threading.Lock()
+
+
+def _call_openers(text):
+    """How many tool calls `text` opens, counted by the family's per-call marker."""
+    # shortcut: kimi's marker opens a block, not a call; count its calls if K3 is ever traced
+    marker = ("<function=" if chat_flavor() in ("qwen36", "qwen38", "qwen4", "qwen3_coder", "lfm3")
+              else _tool_stream_markers()[-1])
+    return text.count(marker)
+
+
+def _tool_trace(request_id, stream, finish, stats, calls, answer, reasoning):
+    """COLI_TOOL_TRACE=<path.jsonl> (off by default): append one JSON line per chat request
+    with tools, so tool-call failure rates can be counted on real replies and the parsers
+    replayed offline on the same text. A failed write is logged, never raised."""
+    path = os.environ.get("COLI_TOOL_TRACE")
+    if not path:
+        return
+    openers, thought = _call_openers(answer), _call_openers(reasoning)
+    error = (f"{openers} call opener(s), {len(calls)} call(s) parsed" if openers > len(calls)
+             else "call opener only in the reasoning" if thought and not calls else None)
+    line = json.dumps({
+        "ts": round(time.time(), 3), "request_id": request_id, "family": chat_flavor(),
+        "stream": stream, "finish": finish, "length_limited": bool(stats["length_limited"]),
+        "completion_tokens": stats.get("completion_tokens"),
+        "n_calls": len(calls), "names": [c["function"]["name"] for c in calls],
+        "openers": openers, "reasoning_openers": thought, "parse_error": error,
+        "answer_chars": len(answer), "answer": answer[:16384],
+        "reasoning_chars": len(reasoning), "reasoning_tail": reasoning[-2048:],
+    }, ensure_ascii=False)
+    try:
+        with _TOOL_TRACE_LOCK, open(path, "a", encoding="utf-8") as trace:
+            trace.write(line + "\n")
+    except OSError as exc:
+        sys.stderr.write(f"[api] COLI_TOOL_TRACE: cannot append to {path}: {exc}\n")
+        sys.stderr.flush()
+
+
 class ToolTextStream:
     """A streamed answer's text with a tool call's syntax kept out of it, for every family and
     for both API surfaces (/v1/chat/completions and /v1/messages each had this loop).
@@ -1302,12 +1425,15 @@ class ToolTextStream:
 
     def __init__(self, emit, tools, sideband):
         self.emit = emit
+        self.tools = tools
         self.sideband = sideband
         self.qwen = (QwenToolStream(emit, tools) if chat_flavor() in
-                     ("qwen36", "qwen38", "qwen3_coder", "lfm3") else None)
+                     ("qwen36", "qwen38", "qwen4", "qwen3_coder", "lfm3") else None)
         self.buf = ""
         self.in_tool = False
         self.hold = _tool_hold()
+        self.raw = []                    # the answer as fed: the GLM form's prose after a call (finish)
+        self.emitted = 0                 # its characters released so far, from the start
 
     def feed(self, chunk):
         if self.qwen is not None:
@@ -1316,6 +1442,7 @@ class ToolTextStream:
         if self.sideband.seen:
             self.emit(chunk)
             return
+        self.raw.append(chunk)
         if self.in_tool:
             return                       # tool markers never reach the client as text
         self.buf += chunk
@@ -1323,21 +1450,35 @@ class ToolTextStream:
         if cut >= 0:
             if cut:
                 self.emit(self.buf[:cut])
+                self.emitted += cut
             self.buf = ""
             self.in_tool = True
             return
         flush = max(0, len(self.buf) - self.hold)
         if flush:
             self.emit(self.buf[:flush])
+            self.emitted += flush
             self.buf = self.buf[flush:]
 
     def finish(self):
-        """The end of the reply: the held tail goes out when no call began. Returns the Qwen
-        form's calls, parsed as they streamed, or None when the caller parses the reply."""
+        """The end of the reply: the held tail goes out when no call began. In the GLM form
+        (GLM-5.2, GLM-5.3) the prose around and after complete calls goes out too, as the
+        parser keeps it (#2469: only the text before the first call reached a streamed
+        reply, all of it a whole one); the streamed prefix is not repeated and the calls'
+        markers and arguments stay out. Returns the Qwen form's calls, parsed as they
+        streamed, the GLM form's from that parse, or None when the caller parses the reply."""
         if self.qwen is not None:
             return self.qwen.finish()
         if not self.in_tool and self.buf:
             self.emit(self.buf)
+        elif self.in_tool and ARCH in ("glm", "glm53") and chat_flavor() not in ("muse", "mistral_large4"):
+            content, calls, _boxes, spans = parse_tool_calls_spans("".join(self.raw), self.tools)
+            for begin, end, target in spans or ():
+                first = max(begin, self.emitted)
+                if first < end:
+                    self.emit(content[target + first - begin:target + end - begin])
+            self.buf = ""
+            return calls                 # the parse the caller would make (one parse, one log line)
         self.buf = ""
         return None
 
@@ -1389,6 +1530,26 @@ def detect_chat_flavor(family_id, model_dir):
                     "effective_reasoning_effort = reasoning_effort if reasoning_effort is defined" in text and
                     "enable_thinking" not in text):
                 return "glm53_full"
+        return None
+    if family_id == "qwen38" and model_dir:
+        try:
+            config = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            config = {}
+        if isinstance(config, dict):
+            text_cfg = config.get("text_config")
+            types = (config.get("model_type"), text_cfg.get("model_type") if isinstance(text_cfg, dict) else None)
+            if any(t in ("qwen4_moe", "qwen4_moe_text") for t in types):
+                return "qwen4"
+        for name in ("chat_template.jinja", "tokenizer-compat/chat_template.jinja",
+                     "tokenizer_config.json", "tokenizer-compat/tokenizer_config.json"):
+            try:
+                text = (Path(model_dir) / name).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if "Qwen4 Jinja chat template" in text or (
+                    "<|im_start|>tool\\n" in text and "Reasoning effort is set to " in text):
+                return "qwen4"
         return None
     if family_id != "qwen36" or not model_dir:
         return None
@@ -1651,10 +1812,10 @@ def parse_inkling2_tool_calls(reply, tools=None):
         if not isinstance(obj, dict) or not isinstance(obj.get("name"), str):
             continue
         args = obj.get("args", {})
-        if not isinstance(args, dict) or (tools and obj["name"] not in names):
+        if not isinstance(args, dict) or not _json_shaped(args) or (tools and obj["name"] not in names):
             continue
         calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
-                      "function": {"name": obj["name"], "arguments": json.dumps(args, ensure_ascii=False)}})
+                      "function": {"name": obj["name"], "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False)}})
     text = "".join(content).replace(INK2_CALL_OPEN, "").replace(INK2_CALL_CLOSE, "")
     return text.strip(), calls
 
@@ -3088,6 +3249,8 @@ def render_chat_qwen3_coder(messages, tools=None, tool_choice=None, add_generati
         parts.append("<|im_start|>system\n" + QWEN3_CODER_SYSTEM)
     if tools:
         parts.append(_qwen3_coder_tool_block(tools))
+        if tool_choice == "required":
+            parts.append(TOOL_CHOICE_REQUIRED_INSTRUCTION)
     if system is not None or tools:
         parts.append("<|im_end|>\n")
     loop = messages[start:]
@@ -3165,7 +3328,7 @@ def render_chat_qwen3_coder(messages, tools=None, tool_choice=None, add_generati
 QWEN_CALL_RE = re.compile(
     r"<tool_call>\s*<function=([^>\n]+)>\s*(.*?)</function>\s*</tool_call>", re.S)
 QWEN_FUNCTION_RE = re.compile(r"<function=([^>\n]+)>\s*(.*?)</function>", re.S)
-QWEN_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n(.*?)\n</parameter>", re.S)
+QWEN_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>?\n(.*?)\n</parameter(?:[>=]|(?=\s|$))", re.S)
 
 
 def _qwen_argument(raw, declared, root=None):
@@ -3215,7 +3378,7 @@ def parse_qwen_tool_calls(reply, tools=None, *, strip_text=True):
     anything the schema did not promise."""
     schema = {}
     roots = {}
-    required = {}
+    fns = {}
     closed = set()
     for tool in (tools or []):
         fn = tool.get("function", tool) if isinstance(tool, dict) else {}
@@ -3225,27 +3388,36 @@ def parse_qwen_tool_calls(reply, tools=None, *, strip_text=True):
             if isinstance(params, dict):
                 schema[name] = params
                 roots[name] = fn.get("parameters")
-                required[name] = set((fn.get("parameters") or {}).get("required") or [])
+                fns[name] = fn
                 if (fn.get("parameters") or {}).get("additionalProperties") is False:
                     closed.add(name)
 
+    def refuse(name, why):
+        """A call left in the text, said with its reason: before, only a reply with no call at all said
+        anything, and a second call refused beside a first that parsed said nothing (#3184)"""
+        sys.stderr.write(f"[api] qwen tool call to {name!r} not taken: {why}\n")
+        sys.stderr.flush()
+
     def make_call(name, body):
         if tools and name not in schema:
-            return None
+            return refuse(name, "the request declares no such tool")
         args = {}
         if QWEN_PARAM_RE.sub("", body).strip():
-            return None
+            return refuse(name, "text outside its parameters")
         for key, raw in QWEN_PARAM_RE.findall(body):
             key = key.strip()
-            if key in args or (name in closed and key not in schema[name]):
-                return None
+            if key in args:
+                return refuse(name, f"parameter {key!r} twice")
+            if name in closed and key not in schema[name]:
+                return refuse(name, f"parameter {key!r} is not declared (additionalProperties is false)")
             declared = (schema.get(name) or {}).get(key) or {}
             try:
                 args[key] = _qwen_argument(raw, declared, roots.get(name))
             except (TypeError, ValueError):
-                return None
-        if required.get(name, set()) - set(args):
-            return None
+                return refuse(name, f"parameter {key!r} does not match its declared type")
+        missing = _strict_missing(fns.get(name), args)
+        if missing:
+            return refuse(name, "missing required " + ", ".join(repr(key) for key in missing))
         return {
             "id": f"call_{uuid.uuid4().hex[:24]}",
             "type": "function",
@@ -3661,6 +3833,205 @@ def render_chat_qwen38(messages, enable_thinking=True, reasoning_effort=None, to
     if add_generation_prompt:
         parts.append("<|im_start|>assistant\n")
         parts.append("<think>\n" if enable_thinking else "<think>\n\n</think>\n\n")
+    return "".join(parts)
+
+
+def _qwen4_tool_block(tools):
+    """Qwen4's `# Tools` system section, byte-identical to tokenizer-compat/chat_template.jinja."""
+    lines = [
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+    ]
+    for tool in tools:
+        if not isinstance(tool, dict):
+            raise APIError(400, "Each tool must be an object.", "tools")
+        if tool.get("type") == "function" and "function" in tool:
+            entry = tool
+        elif "function" in tool:
+            entry = {"type": "function", "function": tool["function"]}
+        else:
+            entry = {"type": "function", "function": tool}
+        lines.append(json.dumps(entry, ensure_ascii=False, separators=(", ", ": ")) + "\n")
+    lines.append(
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+        "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+        "{parameter-value}\n</parameter>\n</function>\n</tool_call>"
+    )
+    return "".join(lines)
+
+
+def _qwen4_tool_calls(tool_calls, index):
+    """Render Qwen4 assistant tool_calls, byte-identical to tokenizer-compat/chat_template.jinja."""
+    if tool_calls is not None and not isinstance(tool_calls, list):
+        raise APIError(400, "`tool_calls` must be an array.", f"messages.{index}.tool_calls")
+    out = []
+    for position, call in enumerate(tool_calls or []):
+        if not isinstance(call, dict):
+            raise APIError(400, "Each tool call must be an object.",
+                           f"messages.{index}.tool_calls.{position}")
+        fn = call.get("function") if isinstance(call.get("function"), dict) else call
+        name = fn.get("name")
+        if not isinstance(name, str) or not name:
+            raise APIError(400, "`function.name` must be a non-empty string.",
+                           f"messages.{index}.tool_calls.{position}.function.name")
+        out.append(f"<tool_call>\n<function={name}>\n")
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            if args.strip():
+                try:
+                    args = json.loads(args)
+                except (TypeError, ValueError, RecursionError):
+                    raise APIError(400, "`function.arguments` must be a JSON object.",
+                                   f"messages.{index}.tool_calls.{position}.function.arguments")
+            else:
+                args = None
+        if isinstance(args, dict):
+            for key, value in args.items():
+                kstr = key if isinstance(key, str) else json.dumps(
+                    key, ensure_ascii=False, separators=(", ", ": "))
+                vstr = value if isinstance(value, str) else json.dumps(
+                    value, ensure_ascii=False, separators=(", ", ": "))
+                out.append(f"<parameter={kstr}>\n{vstr}\n</parameter>\n")
+        elif args is not None:
+            raise APIError(400, "`function.arguments` must be a JSON object.",
+                           f"messages.{index}.tool_calls.{position}.function.arguments")
+        out.append("</function>\n</tool_call>")
+    return "".join(out)
+
+
+def _qwen4_reorder_tool_results(messages):
+    """Reorder consecutive text-only tool results by matching tool_call_id against the
+    preceding assistant's tool_calls order, mirroring tokenizer-compat/chat_template.jinja."""
+    ordered = []
+    call_ids = []
+    pending = []
+    unresolved = False
+    for message in list(messages) + [None]:
+        if message is None or not isinstance(message, dict) or message.get("role") != "tool":
+            if pending:
+                if not unresolved:
+                    pending.sort(key=lambda item: item[0])
+                ordered.extend(item[1] for item in pending)
+                pending = []
+                unresolved = False
+            if message is not None:
+                if isinstance(message, dict) and message.get("role") == "assistant":
+                    call_ids = []
+                    for call in (message.get("tool_calls") or []):
+                        if isinstance(call, dict) and call.get("id") is not None:
+                            call_ids.append(str(call["id"]))
+                ordered.append(message)
+        else:
+            content = message.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, str) and (
+                            not isinstance(part, dict) or part.get("type") != "text"):
+                        unresolved = True
+            elif content is not None and not isinstance(content, str):
+                unresolved = True
+            cid = message.get("tool_call_id")
+            pos = None
+            if cid is not None:
+                scid = str(cid)
+                for idx_c, call_id in enumerate(call_ids):
+                    if call_id == scid:
+                        pos = idx_c
+                        break
+            if pos is None:
+                unresolved = True
+            pending.append((pos, message))
+    return ordered
+
+
+def render_chat_qwen4(messages, enable_thinking=True, reasoning_effort=None, tools=None,
+                      tool_choice=None, add_generation_prompt=True, preserve_thinking=True):
+    """Qwen4-35B-A3B's chat template (tokenizer-compat/chat_template.jinja), byte for byte.
+
+    Key differences from Qwen3.8:
+    - Always opens with its own `<|im_start|>system\\nReasoning effort is set to {effort}.`
+      turn (plus `# Tools` when tools are present); the user's own system/developer messages
+      follow as separate `<|im_start|>system` turns.
+    - Supported efforts: xhigh, high (default), low, off (when thinking is disabled).
+    - `<think>{reasoning}</think>{content}{tool_calls}` with no newlines around tags.
+    - Tool results render as `<|im_start|>tool\\n{content}\\n<|im_end|>\\n`."""
+    if not isinstance(messages, list) or not messages:
+        raise APIError(400, "`messages` must be a non-empty array.", "messages")
+    if tool_choice in ("none",):
+        tools = None
+    if tools is not None and not isinstance(tools, list):
+        raise APIError(400, "`tools` must be an array.", "tools")
+    tools, forced = _forced_tools(tools, tool_choice)
+
+    if not enable_thinking:
+        effort = "off"
+    else:
+        raw_effort = reasoning_effort if reasoning_effort is not None else "high"
+        mapped = {"minimal": "low", "medium": "high", "none": "off"}.get(raw_effort, raw_effort)
+        if mapped not in ("xhigh", "high", "low", "off"):
+            raise APIError(400, "Qwen4 reasoning_effort must be xhigh, high, low, or off.",
+                           "reasoning_effort")
+        effort = mapped
+
+    sys_body = f"Reasoning effort is set to {effort}."
+    if tools:
+        block = _qwen4_tool_block(tools)
+        if forced:
+            block += forced_tool_instruction(forced)
+        elif tool_choice == "required":
+            block += TOOL_CHOICE_REQUIRED_INSTRUCTION
+        sys_body += "\n\n" + block
+    parts = [f"<|im_start|>system\n{sys_body}<|im_end|>\n"]
+
+    ordered = _qwen4_reorder_tool_results(messages)
+    last_user = -1
+    if not preserve_thinking:
+        for idx, msg in enumerate(ordered):
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                last_user = idx
+
+    for index, message in enumerate(ordered):
+        if not isinstance(message, dict):
+            raise APIError(400, "Each message must be an object.", f"messages.{index}")
+        role = message.get("role")
+        if role == "developer":
+            role = "system"
+        if role not in ("system", "user", "assistant", "tool"):
+            raise APIError(400, f"Unsupported role {role!r}.", f"messages.{index}.role")
+        raw = message.get("content")
+        text = content_text(raw, f"messages.{index}.content") if raw is not None else ""
+        if role in ("system", "user"):
+            parts.append(f"<|im_start|>{role}\n{text}<|im_end|>\n")
+        elif role == "assistant":
+            if not preserve_thinking and index < last_user:
+                reasoning = ""
+            else:
+                raw_r = message.get("reasoning_content")
+                if raw_r is None:
+                    raw_r = message.get("reasoning")
+                if raw_r is None:
+                    reasoning = ""
+                elif isinstance(raw_r, str):
+                    reasoning = raw_r.strip()
+                else:
+                    raise APIError(400, "`reasoning_content` must be a string.",
+                                   f"messages.{index}.reasoning_content")
+            if add_generation_prompt is CONTINUE_IN_THINK and index == len(ordered) - 1:
+                parts.append(f"<|im_start|>assistant\n<think>{reasoning}")
+                continue
+            body_text = text.strip()
+            calls = message.get("tool_calls")
+            rendered_calls = _qwen4_tool_calls(calls, index) if calls else ""
+            terminator = "" if (not add_generation_prompt and index == len(ordered) - 1) else "<|im_end|>\n"
+            parts.append(
+                f"<|im_start|>assistant\n<think>{reasoning}</think>{body_text}{rendered_calls}{terminator}"
+            )
+        elif role == "tool":
+            parts.append(f"<|im_start|>tool\n{text}\n<|im_end|>\n")
+
+    if add_generation_prompt:
+        parts.append("<|im_start|>assistant\n<think></think>" if effort == "off"
+                     else "<|im_start|>assistant\n<think>")
     return "".join(parts)
 
 
@@ -4216,10 +4587,82 @@ def expand_qwen38_images(messages, model_dir, max_tokens=None, pad=QWEN38_IMAGE_
     return rewritten, images
 
 
+# Hy4-Flash's pictures: its processor's window, a canvas in multiples of 32 (patches of 16, merged
+# 2 x 2) between 4096 and 4194304 pixels, each merged row closed by a newline token, so (h/32) x
+# (w/32 + 1) tokens between HY4_IMAGE_START and HY4_IMAGE_END (the renderer's, below)
+
+
+def _preprocess_hy4_image(data, max_tokens=None):
+    """Tencent's HYV4VLImageProcessor, as the engine's IMAGE frame takes it: the picture in RGB, the
+    canvas smart_resize gives with factor 32 inside [4096, 4194304] pixels (fewer when max_tokens asks),
+    LANCZOS, rescaled to [0, 1] and normalized by mean 0.5 and std 0.5: (H x W x 3 f32, H/16, W/16)."""
+    try:
+        import io
+        import sys as _sys
+        from pathlib import Path as _Path
+        import numpy
+        from PIL import Image
+        _sys.path.insert(0, str(_Path(__file__).resolve().parent / "tools"))
+        from qwen38_image import smart_resize
+    except ImportError as problem:
+        raise APIError(400, f"image support needs Pillow and numpy ({problem}); "
+                            "pip install pillow numpy", "messages")
+    try:
+        picture = Image.open(io.BytesIO(data)).convert("RGB")
+    except Exception as problem:
+        raise APIError(400, f"the picture could not be read ({problem}).", "messages")
+    width, height = picture.size
+    most = 4194304
+    while True:
+        h_bar, w_bar = smart_resize(height, width, factor=32, min_pixels=4096, max_pixels=most)
+        tokens = (h_bar // 32) * (w_bar // 32 + 1)
+        if not max_tokens or tokens <= max_tokens or most <= 4096:
+            break
+        most = max(4096, int(most * 0.9))
+    if (w_bar, h_bar) != (width, height):
+        picture = picture.resize((w_bar, h_bar), Image.LANCZOS)
+    pixels = (numpy.asarray(picture, dtype=numpy.float32) / 255.0 - 0.5) / 0.5
+    return numpy.ascontiguousarray(pixels, dtype=numpy.float32), h_bar // 16, w_bar // 16
+
+
+def expand_hy4_images(messages, max_tokens=None):
+    """Hy4-Flash: each picture becomes its start token, its (h/32) x (w/32 + 1) pad tokens and its end
+    token, as the template and the processor write it; returns (messages, [(pixels, grid_h, grid_w)])."""
+    images = []
+    rewritten = []
+    for index, message in enumerate(messages):
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            rewritten.append(message)
+            continue
+        pieces = []
+        for position, part in enumerate(content):
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            if kind == "text":
+                pieces.append(_text_part(part, index, position))
+            elif kind in ("image_url", "input_image"):
+                data = _image_bytes_from_url(_image_part_url(part, kind))
+                pixels, grid_h, grid_w = _preprocess_hy4_image(data, max_tokens)
+                tokens = (grid_h // 2) * (grid_w // 2 + 1)
+                images.append((pixels, grid_h, grid_w))
+                pieces.append(HY4_IMAGE_START + HY4_IMAGE_PAD * tokens + HY4_IMAGE_END)
+            else:
+                raise APIError(400, f"unsupported content part {kind!r}.", "messages")
+        rewritten.append({**message, "content": "".join(pieces)})
+    return rewritten, images
+
+
 # LFM3-VL's placeholder (its processor's image_token), and a ceiling on a picture's tokens: its
 # window reaches 16M pixels, 16384 tokens, and the tower attends over all of a picture's patches
 LFM3_IMAGE_PAD = "<|image|>"
 LFM3_MAX_IMAGE_TOKENS = 1024
+# Qwen3.6's and Qwen4's (and Qwen3.8's) ceiling: the processor's window reaches 16.7M pixels, 16384 tokens,
+# and the tower attends over all of a picture's patches. 2048 tokens keep a 1920 x 1080 picture whole (2040)
+# and a 12-megapixel photo to about 2 megapixels: its tower in the CUDA card's room beside an expert tier
+# (coli_cuda_vision_blocks), where 4800 tokens went to the CPU (293 s on an RTX PRO 4000).
+QWEN_MAX_IMAGE_TOKENS = 2048
 
 
 def _preprocess_ml4_image(data, model_dir, max_tokens=None):
@@ -5022,7 +5465,8 @@ def parse_mistral_tool_calls(reply, tools=None):
             args, end = decoder.raw_decode(rest.lstrip())
         except ValueError:
             return reply.strip(), []
-        if not isinstance(args, dict) or rest.lstrip()[end:].strip().replace(ML4_EOS, ""):
+        if (not isinstance(args, dict) or not _json_shaped(args)   # 1e999 reads as inf
+                or rest.lstrip()[end:].strip().replace(ML4_EOS, "")):
             return reply.strip(), []
         calls.append({"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
                       "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False)}})
@@ -5114,6 +5558,487 @@ def render_chat_dsv41(messages, enable_thinking=False, reasoning_effort=None, to
     return "".join(prompt)
 
 
+# ---- Hy4-Flash (Tencent HYV4Flash) chat template, reasoning & tool-calling ----------------
+# Exact special tokens and structure from Hy4-Flash's official tokenizer_config.json Jinja template.
+HY4_HYTK = ":6124c78e"
+HY4_START = f"<｜hy_start{HY4_HYTK}｜>"
+HY4_MIDDLE = f"<｜hy_middle{HY4_HYTK}｜>"
+HY4_END = f"<｜hy_end{HY4_HYTK}｜>"
+HY4_IMAGE_START = f"<｜hy_image▁start{HY4_HYTK}｜>"
+HY4_IMAGE_PAD = f"<｜hy_image▁pad{HY4_HYTK}｜>"
+HY4_IMAGE_END = f"<｜hy_image▁end{HY4_HYTK}｜>"
+HY4_VIDEO_START = f"<｜hy_video▁start{HY4_HYTK}｜>"
+HY4_VIDEO_PAD = f"<｜hy_video▁pad{HY4_HYTK}｜>"
+HY4_VIDEO_END = f"<｜hy_video▁end{HY4_HYTK}｜>"
+HY4_THINK_OPEN = f"<think{HY4_HYTK}>"
+HY4_THINK_CLOSE = f"</think{HY4_HYTK}>"
+HY4_TOOL_CALLS_OPEN = f"<tool_calls{HY4_HYTK}>"
+HY4_TOOL_CALLS_CLOSE = f"</tool_calls{HY4_HYTK}>"
+HY4_TOOL_CALL_OPEN = f"<tool_call{HY4_HYTK}>"
+HY4_TOOL_CALL_CLOSE = f"</tool_call{HY4_HYTK}>"
+HY4_ARG_KEY_OPEN = f"<arg_key{HY4_HYTK}>"
+HY4_ARG_KEY_CLOSE = f"</arg_key{HY4_HYTK}>"
+HY4_ARG_VALUE_OPEN = f"<arg_value{HY4_HYTK}>"
+HY4_ARG_VALUE_CLOSE = f"</arg_value{HY4_HYTK}>"
+HY4_TOOL_RESPONSE_OPEN = f"<tool_response{HY4_HYTK}>"
+HY4_TOOL_RESPONSE_CLOSE = f"</tool_response{HY4_HYTK}>"
+HY4_REASONING_MODE = f"<｜reasoning_mode{HY4_HYTK}｜>"
+DEFAULT_HY4_FLASH_CHAT_STOP_SEQUENCES = (HY4_END,)
+
+HY4_REASONING_EFFORT_MAP = {
+    "no_think": "no_think",
+    "none": "no_think",
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "max",
+    "max": "max",
+}
+
+_HY4_TOOL_CALL_RE = re.compile(
+    re.escape(HY4_TOOL_CALL_OPEN) + r"(.*?)" + re.escape(HY4_TOOL_CALL_CLOSE),
+    re.S,
+)
+_HY4_ARG_PAIR_RE = re.compile(
+    re.escape(HY4_ARG_KEY_OPEN) + r"(.*?)" + re.escape(HY4_ARG_KEY_CLOSE)
+    + r"\s*" + re.escape(HY4_ARG_VALUE_OPEN) + r"(.*?)" + re.escape(HY4_ARG_VALUE_CLOSE),
+    re.S,
+)
+
+
+def _hy4_tool_to_json(tool):
+    """Serialize a tool dict omitting defer_loading and strict, matching Hy4's Jinja macro."""
+    filtered = {k: v for k, v in tool.items() if k not in ("defer_loading", "strict")}
+    return json.dumps(filtered, ensure_ascii=False)
+
+
+def _hy4_render_tools_prompt(tools):
+    """Render Hy4-Flash's # Tools system preamble with <tools>...</tools> signatures."""
+    rendered = []
+    for tool in tools:
+        t = tool["function"] if isinstance(tool, dict) and "function" in tool else tool
+        if isinstance(t, dict) and t.get("defer_loading"):
+            continue
+        rendered.append(_hy4_tool_to_json(t))
+    return (
+        "# Tools\n\nYou may call one or more functions to assist with the user query."
+        "\n\nYou are provided with function signatures within <tools></tools> XML tags:"
+        "\n<tools>\n" + "\n".join(rendered) + "\n</tools>\n\n"
+        f"For function call returns, you should first print {HY4_TOOL_CALLS_OPEN}"
+        "\nFor each function call, you should return object like:\n"
+        f"{HY4_TOOL_CALL_OPEN}{{function-name}}"
+        f"{HY4_ARG_KEY_OPEN}{{arg-key-1}}{HY4_ARG_KEY_CLOSE}"
+        f"{HY4_ARG_VALUE_OPEN}{{arg-value-1}}{HY4_ARG_VALUE_CLOSE}"
+        f"{HY4_ARG_KEY_OPEN}{{arg-key-2}}{HY4_ARG_KEY_CLOSE}"
+        f"{HY4_ARG_VALUE_OPEN}{{arg-value-2}}{HY4_ARG_VALUE_CLOSE}"
+        f"...{HY4_TOOL_CALL_CLOSE}"
+        f"\nAt the end of function call returns, you should print {HY4_TOOL_CALLS_CLOSE}"
+    )
+
+
+def render_chat_hy4_flash(messages, tools=None, reasoning_effort=None, enable_thinking=None,
+                          tool_choice=None, add_generation_prompt=True,
+                          preserved_thinking=None, raw_last_assistant=False,
+                          add_vision_id=False):
+    """Render OpenAI chat messages using Tencent Hy4-Flash's exact tokenizer_config.json template."""
+    if enable_thinking is False:
+        effort = "no_think"
+    elif reasoning_effort is None:
+        effort = "high" if enable_thinking else "no_think"
+    elif isinstance(reasoning_effort, str) and reasoning_effort in HY4_REASONING_EFFORT_MAP:
+        effort = HY4_REASONING_EFFORT_MAP[reasoning_effort]
+    else:
+        raise APIError(
+            400,
+            f"reasoning_effort error : {reasoning_effort}, should be no_think/low/high/max",
+            "reasoning_effort",
+        )
+
+    active_tools = None if tool_choice == "none" else (tools or None)
+    if preserved_thinking is None:
+        preserved_thinking = bool(active_tools)
+
+    vision_counts = {"image": 0, "video": 0}
+
+    def render_content(content, do_vision_count=True, is_system_content=False):
+        if isinstance(content, str):
+            return content
+        if content is None:
+            return ""
+        if isinstance(content, (list, tuple)):
+            parts = []
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    parts.append(item.get("text", ""))
+                elif isinstance(item, dict) and (
+                    "image" in item or "image_url" in item
+                    or item.get("type") in ("image", "image_url")
+                ):
+                    if is_system_content:
+                        raise APIError(400, "System message cannot contain images.", "messages")
+                    if do_vision_count:
+                        vision_counts["image"] += 1
+                    if add_vision_id:
+                        parts.append(f"Picture {vision_counts['image']}: ")
+                    parts.append(HY4_IMAGE_START + HY4_IMAGE_PAD + HY4_IMAGE_END)
+                elif isinstance(item, dict) and (
+                    "video" in item or "video_url" in item
+                    or item.get("type") in ("video", "video_url")
+                ):
+                    if is_system_content:
+                        raise APIError(400, "System message cannot contain videos.", "messages")
+                    if do_vision_count:
+                        vision_counts["video"] += 1
+                    if add_vision_id:
+                        parts.append(f"Video {vision_counts['video']}: ")
+                    parts.append(HY4_VIDEO_START + HY4_VIDEO_PAD + HY4_VIDEO_END)
+                elif isinstance(item, str):
+                    parts.append(item)
+                else:
+                    parts.append(str(item))
+            return "".join(parts)
+        return str(content)
+
+    def render_tool_response(message):
+        content = message.get("content")
+        parts = [HY4_TOOL_RESPONSE_OPEN]
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, (list, tuple)):
+            tools_open = False
+            for item in content:
+                is_search = isinstance(item, dict) and item.get("type") == "tool_search_output"
+                if is_search and not tools_open:
+                    parts.append("<tools>\n")
+                    tools_open = True
+                elif not is_search and tools_open:
+                    parts.append("</tools>")
+                    tools_open = False
+                if is_search:
+                    search_tools = item.get("tools")
+                    if isinstance(search_tools, (list, tuple)):
+                        for tool in search_tools:
+                            t = tool["function"] if isinstance(tool, dict) and "function" in tool else tool
+                            parts.append(_hy4_tool_to_json(t) + "\n")
+                elif isinstance(item, dict) and "output" in item:
+                    parts.append(render_content(item["output"]))
+                else:
+                    parts.append(render_content([item]))
+            if tools_open:
+                parts.append("</tools>")
+        else:
+            parts.append(render_content(content))
+        parts.append(HY4_TOOL_RESPONSE_CLOSE)
+        return "".join(parts)
+
+    def render_tool_responses(tool_messages, tool_call_ids):
+        ordered = []
+        matched = True
+        if tool_call_ids and len(tool_call_ids) == len(tool_messages):
+            for tcid in tool_call_ids:
+                hits = [
+                    tm for tm in tool_messages
+                    if (tm.get("tool_call_id") if "tool_call_id" in tm else tm.get("id")) == tcid
+                ]
+                if len(hits) == 1:
+                    ordered.append(hits[0])
+                else:
+                    matched = False
+                    break
+        else:
+            matched = False
+        return "".join(render_tool_response(tm) for tm in (ordered if matched else tool_messages))
+
+    # Merge consecutive role=="tool" messages into a single clustered tool turn.
+    normed_messages = []
+    cluster = []
+    for msg in messages:
+        if msg.get("role") == "tool":
+            cluster.append(msg)
+        else:
+            if cluster:
+                normed_messages.append({"role": "tool", "content": cluster})
+                cluster = []
+            normed_messages.append(msg)
+    if cluster:
+        normed_messages.append({"role": "tool", "content": cluster})
+
+    has_leading_system = bool(normed_messages and normed_messages[0].get("role") == "system")
+    last_user_index = -1
+    for idx, msg in enumerate(normed_messages):
+        if msg.get("role") == "user":
+            last_user_index = idx
+
+    out = []
+    if not has_leading_system:
+        out.append(HY4_START + "system" + HY4_MIDDLE)
+        if active_tools:
+            out.append(_hy4_render_tools_prompt(active_tools))
+        out.append(HY4_REASONING_MODE + "reasoning_effort:" + effort)
+        out.append(HY4_END)
+
+    last_is_assistant = False
+    prev_tool_call_ids = []
+    n_msgs = len(normed_messages)
+    for idx, msg in enumerate(normed_messages):
+        role = msg.get("role")
+        is_first = (idx == 0)
+        is_last = (idx == n_msgs - 1)
+        if role == "system":
+            out.append(HY4_START + "system" + HY4_MIDDLE)
+            if is_first:
+                if active_tools:
+                    out.append(_hy4_render_tools_prompt(active_tools))
+                sys_content = render_content(msg.get("content"), is_system_content=True)
+                if active_tools and sys_content:
+                    out.append("\n\n")
+                out.append(sys_content)
+                out.append(HY4_REASONING_MODE + "reasoning_effort:" + effort)
+            else:
+                out.append(render_content(msg.get("content"), is_system_content=True))
+            out.append(HY4_END)
+        elif role == "user":
+            out.append(HY4_START + "user" + HY4_MIDDLE)
+            out.append(render_content(msg.get("content")))
+            out.append(HY4_END)
+        elif role == "assistant":
+            content_body = render_content(msg.get("content"))
+            reasoning_text = ""
+            if isinstance(msg.get("reasoning"), str) and msg["reasoning"]:
+                reasoning_text = msg["reasoning"]
+            elif isinstance(msg.get("reasoning_content"), str) and msg["reasoning_content"]:
+                reasoning_text = msg["reasoning_content"]
+            if effort != "no_think" and (preserved_thinking or idx > last_user_index) and reasoning_text:
+                content = HY4_THINK_OPEN + reasoning_text + HY4_THINK_CLOSE + content_body
+            else:
+                content = HY4_THINK_OPEN + HY4_THINK_CLOSE + content_body
+            out.append(HY4_START + "assistant" + HY4_MIDDLE)
+            tool_calls = msg.get("tool_calls") or []
+            if tool_calls:
+                ids = []
+                complete = True
+                for tc in tool_calls:
+                    tcid = tc.get("id") or tc.get("tool_call_id") if isinstance(tc, dict) else None
+                    if tcid:
+                        ids.append(tcid)
+                    else:
+                        complete = False
+                prev_tool_call_ids = ids if complete else []
+                out.append(content)
+                out.append(HY4_TOOL_CALLS_OPEN)
+                for tc in tool_calls:
+                    func = tc["function"] if isinstance(tc, dict) and "function" in tc else tc
+                    args = func.get("arguments", {})
+                    if isinstance(args, str):
+                        try:
+                            parsed = json.loads(args) if args.strip() else {}
+                            args = parsed if isinstance(parsed, dict) else {}
+                        except ValueError:
+                            args = {}
+                    elif not isinstance(args, dict):
+                        args = {}
+                    out.append(HY4_TOOL_CALL_OPEN + func.get("name", ""))
+                    for key, value in args.items():
+                        out.append(HY4_ARG_KEY_OPEN + str(key) + HY4_ARG_KEY_CLOSE)
+                        if not isinstance(value, str):
+                            value = json.dumps(value, ensure_ascii=False)
+                        out.append(HY4_ARG_VALUE_OPEN + value + HY4_ARG_VALUE_CLOSE)
+                    out.append(HY4_TOOL_CALL_CLOSE)
+                out.append(HY4_TOOL_CALLS_CLOSE)
+            else:
+                if is_last and add_generation_prompt is CONTINUE_IN_THINK:
+                    out.append(HY4_THINK_OPEN + reasoning_text)
+                elif is_last and raw_last_assistant:
+                    out.append(content_body)
+                else:
+                    out.append(content)
+            # Continuation / prefill: leave the last assistant turn open without hy_end.
+            if not (is_last and (raw_last_assistant or not add_generation_prompt)):
+                out.append(HY4_END)
+        elif role == "tool":
+            out.append(HY4_START + "tool" + HY4_MIDDLE)
+            out.append(render_tool_responses(msg.get("content") or [], prev_tool_call_ids))
+            out.append(HY4_END)
+        else:
+            out.append(HY4_START + str(role) + HY4_MIDDLE)
+            out.append(render_content(msg.get("content")))
+            out.append(HY4_END)
+
+        if role != "assistant" or not (msg.get("tool_calls")):
+            prev_tool_call_ids = []
+        if is_last and role == "assistant":
+            last_is_assistant = True
+
+    if add_generation_prompt and not last_is_assistant:
+        if effort == "no_think":
+            out.append(HY4_START + "assistant" + HY4_MIDDLE + HY4_THINK_OPEN + HY4_THINK_CLOSE)
+        else:
+            out.append(HY4_START + "assistant" + HY4_MIDDLE + HY4_THINK_OPEN)
+    return "".join(out)
+
+
+def _hy4_parse_arg_value(raw, schema=None, root=None):
+    """Coerce a Hy4 <arg_value:6124c78e> string according to its schema (or JSON fallback)."""
+    if schema is not None:
+        kinds = _declared_kinds(schema, root) or [None]
+        if "string" in kinds:
+            if raw == "null" and "null" in kinds:
+                return None
+            if len(kinds) == 1 or (len(kinds) == 2 and "null" in kinds):
+                return raw
+    try:
+        parsed = json.loads(raw, parse_constant=_reject_json_constant)
+        if _json_shaped(parsed):
+            return parsed
+    except ValueError:
+        pass
+    return raw
+
+
+def parse_hy4_flash_tool_calls(reply, tools=None):
+    """Parse Hy4-Flash <tool_calls:6124c78e><tool_call:6124c78e>...</tool_call:6124c78e></tool_calls:6124c78e>
+    blocks into OpenAI-compatible tool_calls.
+
+    Returns `(content, calls)`. On any malformed block or undeclared tool name, falls back
+    cleanly to `(reply.strip(), [])` so no broken tool call is emitted.
+    """
+    reply = reply or ""
+    p_outer = reply.find(HY4_TOOL_CALLS_OPEN)
+    p_inner = reply.find(HY4_TOOL_CALL_OPEN)
+    positions = [p for p in (p_outer, p_inner) if p >= 0]
+    if not positions:
+        return reply.strip(), []
+    first = min(positions)
+    body = reply[first:]
+
+    tool_schemas = {}
+    if tools:
+        for t in tools:
+            if isinstance(t, dict):
+                fn = t.get("function") or t
+                if isinstance(fn, dict) and fn.get("name"):
+                    tool_schemas[fn["name"]] = fn.get("parameters") or {}
+
+    # Reject unclosed <tool_call:6124c78e> blocks.
+    open_count = body.count(HY4_TOOL_CALL_OPEN)
+    close_count = body.count(HY4_TOOL_CALL_CLOSE)
+    if open_count == 0 or open_count != close_count:
+        return reply.strip(), []
+
+    matches = list(_HY4_TOOL_CALL_RE.finditer(body))
+    if len(matches) != open_count:
+        return reply.strip(), []
+
+    calls = []
+    for m in matches:
+        inner = m.group(1)
+        arg_pos = inner.find(HY4_ARG_KEY_OPEN)
+        if arg_pos >= 0:
+            name = inner[:arg_pos].strip()
+            args_part = inner[arg_pos:]
+        else:
+            name = inner.strip()
+            args_part = ""
+        if not name or (tools and name not in tool_schemas):
+            return reply.strip(), []
+
+        # Ensure every arg_key / arg_value tag in args_part is cleanly paired.
+        if (args_part.count(HY4_ARG_KEY_OPEN) != args_part.count(HY4_ARG_KEY_CLOSE)
+                or args_part.count(HY4_ARG_VALUE_OPEN) != args_part.count(HY4_ARG_VALUE_CLOSE)
+                or args_part.count(HY4_ARG_KEY_OPEN) != args_part.count(HY4_ARG_VALUE_OPEN)):
+            return reply.strip(), []
+
+        param_root = tool_schemas.get(name)
+        props = (param_root.get("properties") or {}) if isinstance(param_root, dict) else {}
+        args = {}
+        pairs = list(_HY4_ARG_PAIR_RE.finditer(args_part))
+        if len(pairs) != args_part.count(HY4_ARG_KEY_OPEN):
+            return reply.strip(), []
+        for pm in pairs:
+            key = pm.group(1).strip()
+            raw_val = pm.group(2)
+            if not key:
+                return reply.strip(), []
+            args[key] = _hy4_parse_arg_value(raw_val, props.get(key), param_root)
+
+        calls.append({
+            "id": f"call_{uuid.uuid4().hex[:24]}",
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": json.dumps(args, ensure_ascii=False, allow_nan=False),
+            },
+        })
+
+    return reply[:first].strip(), calls
+
+
+class Hy4FlashStreamSplit:
+    """Split Hy4-Flash's <think:6124c78e>...</think:6124c78e> reasoning markers into
+    reasoning_content and answer text without leaking partial markers across chunks."""
+    MARKERS = (HY4_THINK_OPEN, HY4_THINK_CLOSE)
+
+    def __init__(self, on_thinking, on_text, on_thinking_end=None, initial_thinking=True,
+                 track_spans=False):
+        self.on_thinking = on_thinking
+        self.on_text = on_text
+        self.on_thinking_end = on_thinking_end
+        self.thinking = initial_thinking
+        self.buf = ""
+        self.track_spans = track_spans
+        self.thinking_spans = []
+        self.text_spans = []
+        self.consumed = 0
+
+    def _emit(self, text):
+        if text:
+            (self.on_thinking if self.thinking else self.on_text)(text)
+        if not self.track_spans:
+            return
+        if text:
+            spans = self.thinking_spans if self.thinking else self.text_spans
+            _append_span(spans, self.consumed, self.consumed + len(text),
+                         spans[-1][2] + (spans[-1][1] - spans[-1][0]) if spans else 0)
+        self.consumed += len(text)
+
+    def feed(self, chunk):
+        self.buf += chunk
+        while True:
+            hits = [(offset, marker) for marker in self.MARKERS
+                    if (offset := self.buf.find(marker)) >= 0]
+            if hits:
+                offset, marker = min(hits, key=lambda hit: hit[0])
+                self._emit(self.buf[:offset])
+                self.buf = self.buf[offset + len(marker):]
+                if self.track_spans:
+                    self.consumed += len(marker)
+                if marker == HY4_THINK_CLOSE and self.thinking:
+                    self.thinking = False
+                    if self.on_thinking_end:
+                        self.on_thinking_end()
+                elif marker == HY4_THINK_OPEN and not self.thinking:
+                    self.thinking = True
+                continue
+
+            hold = 0
+            max_len = max(len(m) for m in self.MARKERS)
+            for size in range(1, min(len(self.buf), max_len - 1) + 1):
+                if any(marker.startswith(self.buf[-size:]) for marker in self.MARKERS):
+                    hold = size
+            flush = len(self.buf) - hold
+            if flush:
+                self._emit(self.buf[:flush])
+                self.buf = self.buf[flush:]
+            return
+
+    def finish(self):
+        self._emit(self.buf)
+        self.buf = ""
+
+    close = finish
+
+
 # ---- continuing an unfinished assistant turn (COLI_CONTINUE_ASSISTANT) ----------------
 # A trailing `assistant` message means "continue writing this turn", not "here is a turn I
 # already finished". The official template says exactly that, and says it in one place --
@@ -5143,7 +6068,7 @@ def render_chat_dsv41(messages, enable_thinking=False, reasoning_effort=None, to
 # on by default, and a family without its open-turn shape yet must not start rejecting requests
 # nobody opted into. Each renderer adds itself here in the same commit that derives its shape.
 CONTINUATION_FAMILIES = {"glm53", "qwen38", "qwen36", "glm", "olmoe", "deepseek_v4", "inkling",
-                         "kimi", "deepseek_v41", "mimo"}
+                         "kimi", "deepseek_v41", "mimo", "hy4_flash"}
 
 
 _CPU_LAST = {}
@@ -5349,7 +6274,7 @@ def default_reasoning_effort():
     opt-in default (none), which COLI_THINK=1 turns on for all of them."""
     if chat_flavor() in ("qwen38", "muse", "glm53_full"):
         return "xhigh"
-    if ARCH == "mimo" or chat_flavor() == "lfm3" or os.environ.get("COLI_THINK", "0") == "1":
+    if ARCH == "mimo" or chat_flavor() in ("lfm3", "qwen4") or os.environ.get("COLI_THINK", "0") == "1":
         return "high"
     return None
 
@@ -5401,6 +6326,9 @@ def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None,
     if ARCH == "glm53":
         return render_chat_glm53(messages, enable_thinking, reasoning_effort, tools,
                                  tool_choice, add_generation_prompt)
+    if chat_flavor() == "qwen4":
+        return render_chat_qwen4(messages, enable_thinking, reasoning_effort, tools,
+                                 tool_choice, add_generation_prompt, preserve_thinking)
     if chat_flavor() == "qwen38":
         return render_chat_qwen38(messages, enable_thinking, reasoning_effort, tools,
                                   tool_choice, add_generation_prompt)
@@ -5442,6 +6370,11 @@ def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None,
     if ARCH == "mimo":
         return render_chat_mimo(messages, enable_thinking, reasoning_effort, tools,
                                 tool_choice, add_generation_prompt)
+    if ARCH == "hy4_flash":
+        return render_chat_hy4_flash(messages, tools=tools, reasoning_effort=reasoning_effort,
+                                     enable_thinking=enable_thinking, tool_choice=tool_choice,
+                                     add_generation_prompt=add_generation_prompt,
+                                     preserved_thinking=True if preserve_thinking else None)
     return render_chat(messages, enable_thinking, reasoning_effort, tools, tool_choice)
 
 
@@ -5580,14 +6513,22 @@ def split_thinking_reply_spans(text, enable_thinking=True, add_generation_prompt
     return _split_thinking(text, enable_thinking, True, add_generation_prompt)
 
 
+def _thinking_stream_split(on_thinking, on_text, on_thinking_end=None,
+                           initial_thinking=True, track_spans=False):
+    """Return the active family's reasoning stream splitter."""
+    cls = Hy4FlashStreamSplit if ARCH == "hy4_flash" else ThinkingStreamSplit
+    return cls(on_thinking, on_text, on_thinking_end=on_thinking_end,
+               initial_thinking=initial_thinking, track_spans=track_spans)
+
+
 def _split_thinking(text, enable_thinking, track_spans, add_generation_prompt=True):
     """The split itself. One implementation behind both spellings, so the maps can never
     describe a different routing than the text they came with."""
     thinking, answer = [], []
-    split = ThinkingStreamSplit(thinking.append, answer.append,
-                                initial_thinking=starts_in_reasoning(enable_thinking,
-                                                                     add_generation_prompt),
-                                track_spans=track_spans)
+    split = _thinking_stream_split(thinking.append, answer.append,
+                                   initial_thinking=starts_in_reasoning(enable_thinking,
+                                                                        add_generation_prompt),
+                                   track_spans=track_spans)
     split.feed(text)
     split.finish()
     return "".join(thinking), "".join(answer), (split.thinking_spans, split.text_spans)
@@ -5785,6 +6726,8 @@ def anthropic_tools(body):
             function = {"name": name, "parameters": schema or {"type": "object", "properties": {}}}
             if isinstance(tool.get("description"), str):
                 function["description"] = tool["description"]
+            if tool.get("strict") is True:   # Anthropic's strict tools, as OpenAI's (_strict_missing)
+                function["strict"] = True
             tools.append({"type": "function", "function": function})
         tools = tools or None
 
@@ -5930,6 +6873,8 @@ def stop_policy(body, chat):
         # the marker as ordinary text pieces. Keep that template boundary out
         # of OpenAI responses without overriding an explicit client stop.
         return DEFAULT_QWEN36_CHAT_STOP_SEQUENCES, ignore_leading
+    if chat and ARCH == "hy4_flash" and not sequences:
+        return DEFAULT_HY4_FLASH_CHAT_STOP_SEQUENCES, ignore_leading
     return sequences, ignore_leading
 
 
@@ -6144,8 +7089,7 @@ def generation_options(body, limit):
     stop_sequences = parse_stop_sequences(body)
     if body.get("frequency_penalty", 0) or body.get("presence_penalty", 0):
         raise APIError(400, "Token penalties are not supported yet.", None, "unsupported_parameter")
-    # `seed` is accepted for request-shape compatibility and silently discarded:
-    # this server puts no per-request seed on the wire, at any temperature.
+    # `seed` is read by seed_option(), against the engine that serves the request.
     # response_format -> optional per-request grammar for the engine's grammar-forced
     # draft source (#70/#148). NEVER a sampling constraint: drafts are verified, so a
     # schema the engine cannot compile degrades to "no speedup", not to an error and
@@ -6704,7 +7648,26 @@ def _completion_choice_fields(stats, *, raw_text, text, chat, engine_k, echo, di
     return text, logprobs_obj, finish_reason
 
 
-def _engine_extension_args(engine_k):
+SEED_MIN, SEED_MAX = -2 ** 63, 2 ** 63 - 1
+
+
+def seed_option(body, honoured):
+    """The `seed` to send the engine, or None.
+
+    An engine that does not seed its requests (`FamilyCapabilities.seed`) is sent
+    nothing and the field stays accepted and ignored, as before (#1720). One that
+    does gets any signed 64-bit integer; anything else is a named 400, since a
+    seed the engine cannot take would otherwise be dropped in silence."""
+    seed = body.get("seed")
+    if seed is None or not honoured:
+        return None
+    if isinstance(seed, bool) or not isinstance(seed, int) or not SEED_MIN <= seed <= SEED_MAX:
+        raise APIError(400, "`seed` must be an integer between -2^63 and 2^63-1.",
+                       "seed", "invalid_value")
+    return seed
+
+
+def _engine_extension_args(engine_k, seed=None):
     """The `Engine.generate()` keyword arguments that carry this request's SUBMIT
     extension, built once from the parsed options and spread at each call site.
 
@@ -6719,10 +7682,13 @@ def _engine_extension_args(engine_k):
     /v1/systemone's scoring sends its keys through the same rule (`_engine_gbytes_args`):
     without the field, colibri.c refused its header and the request waited for an answer
     that never came."""
-    if not engine_k:
-        return {}
-    args = {"logprobs": engine_k}
-    args.update(_engine_gbytes_args())
+    args = {}
+    if engine_k:
+        args["logprobs"] = engine_k
+    if seed is not None:
+        args["seed"] = seed
+    if args:
+        args.update(_engine_gbytes_args())
     return args
 
 
@@ -7320,6 +8286,10 @@ def engine_chats(engine):
     return getattr(engine, "chats", True) is not False
 
 
+# Request-scoped frames that show the engine is still working on that request.
+_PROGRESS_FRAMES = frozenset(("ACCEPT", "DATA", "ECHO", "TOOL", "DECISION"))
+
+
 class _Pending:
     """One in-flight engine request: the queue its frames are delivered on, whether it asked
     for the per-token numeric channel, and any fault the dispatcher has recorded against it.
@@ -7334,9 +8304,12 @@ class _Pending:
     keeps holding it until the engine says the turn is over. Dropping the entry instead
     would free the admission while the engine is still generating, and the next request
     would submit into a pipe nobody is reading."""
-    __slots__ = ("events", "logprob_channel", "failed")
+    __slots__ = ("events", "logprob_channel", "failed", "progress_at", "decoding_at", "cancel_at")
 
     def __init__(self, logprob_channel=False):
+        self.progress_at = time.monotonic()
+        self.decoding_at = None   # the first DATA frame: the prompt is read, tokens follow
+        self.cancel_at = None
         self.events = queue.Queue()
         self.logprob_channel = logprob_channel
         self.failed = None
@@ -7384,8 +8357,23 @@ class Engine:
         self.supports_logprobs_echo = (family.capabilities.logprobs_echo
                                        and CHAT_FLAVOR in (None, arch))
         self.supports_tok_ids = (arch == "glm")
+        self.supports_seed = family.capabilities.seed
         child_env = dict(env or os.environ, SNAP=str(model), SERVE="1", SERVE_BATCH="1",
                          NGEN=str(max_tokens), KV_SLOTS=str(kv_slots))
+        # All three are off unless set (0 = off). When one fires the engine is killed and
+        # every request on it fails, and no default is safe for every machine this runs
+        # on: an engine streaming from a slow disk can read a prompt silently for many
+        # minutes and take minutes over one token, and it answers a CANCEL only when the
+        # step it is in ends. A server that knows its model's pace sets them (docs/api.md).
+        self.stall_timeout = float(child_env.get("COLI_ENGINE_STALL_TIMEOUT") or "0")
+        self.decode_stall_timeout = float(child_env.get("COLI_ENGINE_DECODE_STALL_TIMEOUT") or "0")
+        self.cancel_timeout = float(child_env.get("COLI_ENGINE_CANCEL_TIMEOUT") or "0")
+        for name, value in (("COLI_ENGINE_STALL_TIMEOUT", self.stall_timeout),
+                            ("COLI_ENGINE_DECODE_STALL_TIMEOUT", self.decode_stall_timeout),
+                            ("COLI_ENGINE_CANCEL_TIMEOUT", self.cancel_timeout)):
+            if not (math.isfinite(value) and value >= 0):
+                raise ValueError(f"{name} must be finite and not negative")
+        self._stall_error = None
         tune_child_env(child_env, arch)
         decision_head_env(child_env, model)
         # before the cap: the RAM plan reserves the context it is given
@@ -7492,6 +8480,45 @@ class Engine:
         request fails, so an engine whose process outlived its reader counts as gone too."""
         return not self.closed and self.dispatcher_error is None and self.process.poll() is None
 
+    def stalled_reason(self):
+        """A request with no frame for stall_timeout (decode_stall_timeout once it is
+        decoding), or no terminal frame cancel_timeout after CANCEL/STOP once it is
+        decoding; each only when set. Before the first DATA frame an engine may read a CANCEL only when the
+        prompt is done, so the cancel deadline starts there. Timed here, not on stdout,
+        so a blocked pipe write counts too."""
+        with self.pending_lock:
+            if self._stall_error is not None:
+                return self._stall_error
+            now = time.monotonic()
+            for request_id, entry in self.pending.items():
+                decoding = entry.decoding_at is not None
+                if (self.cancel_timeout and entry.cancel_at is not None and decoding
+                        and now - max(entry.cancel_at, entry.decoding_at) >= self.cancel_timeout):
+                    self._stall_error = f"engine cancellation timed out for request {request_id}"
+                    return self._stall_error
+                limit = self.decode_stall_timeout if decoding else self.stall_timeout
+                if limit and now - entry.progress_at >= limit:
+                    self._stall_error = (f"engine sent nothing for request {request_id} "
+                                         f"in {limit:g} s while "
+                                         f"{'decoding' if decoding else 'reading the prompt'}")
+                    return self._stall_error
+        return None
+
+    def abort_stalled(self, reason):
+        """Do not admit work on a replacement until the old process is reaped."""
+        with self.pending_lock:
+            self.closed = True
+        if self.process.poll() is None:
+            try:
+                self.process.kill()
+                self.process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+        if self.process.poll() is None:
+            return False
+        self._fail_pending(RuntimeError(reason))
+        return True
+
     @staticmethod
     def _stats(fields):
         if len(fields) < 5 or fields[0] != "STAT":
@@ -7528,6 +8555,11 @@ class Engine:
         silent connection close instead of the 500 engine_error the failure
         actually is. _write_all's own RuntimeError is already the named
         error this raises for an OSError, so it is re-raised as-is."""
+        if frame in ("CANCEL", "STOP"):
+            with self.pending_lock:
+                entry = self.pending.get(request_id)
+                if entry is not None and entry.cancel_at is None:
+                    entry.cancel_at = time.monotonic()
         try:
             with self.write_lock:
                 _write_all(self.process.stdin, data, frame)
@@ -7602,6 +8634,14 @@ class Engine:
         if entry.failed is None:
             entry.failed = error
 
+    def _progressed(self, request_id, decoding):
+        with self.pending_lock:
+            entry = self.pending.get(request_id)
+            if entry is not None:
+                entry.progress_at = time.monotonic()
+                if decoding and entry.decoding_at is None:
+                    entry.decoding_at = entry.progress_at
+
     def _dispatch_stdout(self):
         try:
             while True:
@@ -7612,6 +8652,8 @@ class Engine:
                 if not fields:
                     continue
                 kind = fields[0]
+                if kind in _PROGRESS_FRAMES and len(fields) >= 2:
+                    self._progressed(fields[1], kind == "DATA")
                 if kind == "DATA" and len(fields) >= 3:
                     # 3 fields: the legacy frame. More: the U7a per-token
                     # numeric channel ("DATA <id> <n> <lp> <k> [tid tlp]*k"),
@@ -7932,7 +8974,7 @@ class Engine:
     def generate(self, prompt, max_tokens, temperature, top_p, on_text, cache_slot=0,
                  cancelled=None, grammar=None, stopped=None, on_accept=None, audio=None,
                  on_tool=None, image=None, logprobs=0, pin=False, on_echo=None,
-                 gbytes_before_ext=False):
+                 gbytes_before_ext=False, seed=None):
         if isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or not 0 <= cache_slot < self.kv_slots:
             raise APIError(400, "Invalid cache slot.", "cache_slot")
         # GLM's ids=1 intake consumes decimal token IDs directly, without a
@@ -8009,6 +9051,8 @@ class Engine:
             ext += " pin=1"
         if token_ids:
             ext += " ids=1"
+        if seed is not None:
+            ext += f" seed={int(seed)}"
         # `gbytes_before_ext` asks for the 7th numeric field ahead of the extension keys
         # even with no grammar or audio payload to describe. It defaults to False, so
         # every caller that does not ask keeps the wire it had.
@@ -8056,14 +9100,16 @@ class Engine:
         # the dispatcher never parses a tail for a request that did not ask for one.
         generated_logprobs = []
 
-        def _cancel():
+        refused = None     # the caller's APIError from on_accept: raised once the engine stopped
+
+        def _cancel(why=None):
             # #2290: the client left mid-turn. The admission (the slot) stays this
             # request's until the engine stops, so say so: without a line the server
             # looks healthy and idle while every later request queues behind it.
             nonlocal cancel_sent, cancel_at
             cancel_sent = True
             cancel_at = time.monotonic()
-            sys.stderr.write(f"[api] {request_id}: the client left while the engine was "
+            sys.stderr.write(f"[api] {request_id}: {why or 'the client left'} while the engine was "
                              f"{'generating' if produced else 'reading the prompt'}; "
                              "cancelling, the slot frees when the engine stops\n")
             self._write_frame(request_id, f"CANCEL {request_id}\n".encode(), "CANCEL")
@@ -8071,18 +9117,25 @@ class Engine:
         def _cancelled():
             sys.stderr.write(f"[api] {request_id}: the engine stopped "
                              f"{time.monotonic() - cancel_at:.1f} s after the cancel; the slot is free\n")
-            return ClientCancelled()
+            return refused or ClientCancelled()
 
         def _accept(info):
             # #597: commit exactly once, on the first of ACCEPT / DATA / DONE. A new engine sends
             # ACCEPT before any output, so on_accept fires before prefill and a preceding
             # CONTEXT_EXCEEDED never reaches here (it propagates as a 400 with nothing committed).
             # An older engine that never sends ACCEPT still commits on its first DATA/DONE.
-            nonlocal accepted
+            # on_accept may turn the prompt down with an APIError (context compaction, by the
+            # engine's count): the turn is cancelled and the error raised when the engine stops,
+            # by #2290's rule, as nothing was committed.
+            nonlocal accepted, refused
             if not accepted:
                 accepted = True
                 if on_accept is not None:
-                    on_accept(info)
+                    try:
+                        on_accept(info)
+                    except APIError as error:
+                        refused = error
+                        _cancel("the prompt was turned down at its accept")
 
         while True:
             try:
@@ -8249,6 +9302,25 @@ def is_image_engine(engine):
     return getattr(engine, "modality", "text") == "image"
 
 
+def engine_concurrency(engine, kv_slots):
+    """The requests an engine runs at once: CAPS `concurrent=N` when it says so, else its slots. glm53 serves
+    one request at a time over its KV_SLOTS conversations: four requests at once on four slots had three
+    answered SLOT_BUSY (HTTP 500) before the scheduler kept them in its queue."""
+    caps = getattr(engine, "caps", None) or {}
+    try:
+        n = int(caps.get("concurrent", kv_slots))
+    except (TypeError, ValueError):
+        n = kv_slots
+    return max(1, min(n, kv_slots))
+
+
+def engine_gone_error(error):
+    """The error a request gets when its engine's process ended under it (the dispatcher saw it go,
+    or the request was written to an engine already gone): the engine's, not the request's."""
+    text = str(error)
+    return text.startswith("colibri engine exited unexpectedly") or text.startswith("colibri engine dispatcher stopped")
+
+
 def engine_alive(engine):
     """False once the served engine has died: Engine and ImageEngine say so through
     `alive`; an object without it (a test double, an embedder's engine) is taken as running."""
@@ -8346,6 +9418,7 @@ class APIServer(ThreadingHTTPServer):
         self.api_key = api_key
         self.max_tokens = max_tokens
         self.scheduler = GenerationScheduler(max_queue, queue_timeout, kv_slots)
+        self.scheduler.set_concurrency(engine_concurrency(engine, kv_slots))
         self.kv_slots = kv_slots
         self.cors_origins = tuple(cors_origins)
         # Extra Host header values trusted past the DNS-rebinding guard, for a
@@ -8391,6 +9464,8 @@ class APIServer(ThreadingHTTPServer):
         if is_image_engine(self.engine):
             info = getattr(self.engine, "info", None) or {}
             entry["image"] = {key: info.get(key) for key in IMAGE_OPTION_KEYS}
+            if "image_editing" in entry["capabilities"]:
+                entry["image"]["supports_image_edits"] = True
         return entry
 
     def state_seen(self, state, capacity=256):
@@ -8404,11 +9479,17 @@ class APIServer(ThreadingHTTPServer):
                 self._states_seen.popitem(last=False)
         return seen
 
+    def image_edits_available(self):
+        return (image_engine.supports_image_edits(self.engine.info)
+                and image_engine.edit_decoder_available())
+
     def capabilities(self):
         """What the served model does, for /v1/models and /health: an image model
         draws (image_generation); every text engine answers POST /v1/systemone
         (systemone), and a decision engine does only that (decision)."""
         if is_image_engine(self.engine):
+            if self.image_edits_available():
+                return ["image_generation", "image_editing"]
             return ["image_generation"]
         if engine_decides(self.engine) and not engine_chats(self.engine):
             return ["systemone", "decision"]
@@ -8434,7 +9515,10 @@ class APIServer(ThreadingHTTPServer):
         modality). An engine that announced nothing is text: the card under-claims
         rather than promising a picture nobody checked."""
         modalities = ["text"]
-        if family_by_id(ARCH).capabilities.image and getattr(self.engine, "vision", None) is True:
+        if is_image_engine(self.engine):
+            if self.image_edits_available():
+                modalities.append("image")
+        elif family_by_id(ARCH).capabilities.image and getattr(self.engine, "vision", None) is True:
             modalities.append("image")
         return modalities
 
@@ -8453,13 +9537,42 @@ class APIServer(ThreadingHTTPServer):
 
         if kwargs.get("on_tool") is not None:
             kwargs["on_tool"] = measured(kwargs["on_tool"])
+        engine = self.engine
         try:
-            stats = self.engine.generate(prompt, max_tokens, temperature, top_p,
-                                         measured(on_text), *args, **kwargs)
+            try:
+                stats = engine.generate(prompt, max_tokens, temperature, top_p,
+                                        measured(on_text), *args, **kwargs)
+            except RuntimeError as error:
+                # The engine went before this request produced anything (it exits for a fresh device after
+                # losing one, a crash between two requests): keep_engine starts it again, and the request
+                # runs there once instead of failing. A second failure, or one after output, is the request's.
+                if first_output or not engine_gone_error(error):
+                    raise
+                fresh = self.await_fresh_engine(engine)
+                if fresh is None:
+                    raise
+                print(f"[gateway] the request runs on the engine started again ({error})", file=sys.stderr)
+                stats = fresh.generate(prompt, max_tokens, temperature, top_p,
+                                       measured(on_text), *args, **kwargs)
         finally:
             self.scheduler.observe_timing("engine_call_seconds", time.monotonic() - started)
         self.note_prompt_size(prompt, stats, kwargs.get("image") is not None)
         return stats
+
+    # How long a request whose engine went before it started waits for keep_engine's next one:
+    # an engine's load (a model in RAM, its expert tier's warm start) takes seconds to minutes.
+    ENGINE_RETRY_WAIT_S = _positive_env("COLI_ENGINE_RETRY_WAIT", 900)
+
+    def await_fresh_engine(self, old, timeout=None):
+        """The engine keep_engine put in place of `old` once it runs; None past the timeout
+        (no watchdog, a start that keeps failing) or while the server stops."""
+        deadline = time.monotonic() + (self.ENGINE_RETRY_WAIT_S if timeout is None else timeout)
+        while time.monotonic() < deadline:
+            now = self.engine
+            if now is not old and engine_alive(now):
+                return now
+            time.sleep(0.25)
+        return None
 
     def note_prompt_size(self, prompt, stats, image=False):
         """Tokens per prompt character, measured on the prompts served (a picture's
@@ -9054,6 +10167,8 @@ class APIHandler(BaseHTTPRequestHandler):
                                "model", "unsupported_endpoint")
             if path == "/v1/images/generations":
                 self.image_generation(body, request_id)
+            elif path == "/v1/images/edits":
+                self.image_generation(body, request_id, edit=True)
             elif path == "/v1/chat/completions":
                 self.chat_completion(body, request_id)
             elif path == "/v1/completions":
@@ -9546,7 +10661,7 @@ class APIHandler(BaseHTTPRequestHandler):
     # what was actually drawn (the seed above all: without it an image cannot be
     # reproduced). One image at a time through the same scheduler as chat, so
     # the queue, its limits and /metrics mean the same thing for both.
-    def image_generation(self, body, request_id):
+    def image_generation(self, body, request_id, *, edit=False):
         engine = self.server.engine
         if not is_image_engine(engine):
             if not engine_chats(engine):
@@ -9556,8 +10671,16 @@ class APIHandler(BaseHTTPRequestHandler):
             raise APIError(400, f"`{self.server.model_id}` does not generate images: it is a "
                                 "chat model (POST /v1/chat/completions).",
                            "model", "unsupported_endpoint")
+        if edit:
+            if not image_engine.supports_image_edits(engine.info):
+                raise APIError(400, f"`{self.server.model_id}` does not support reference-image edits.",
+                               "model", "unsupported_endpoint")
+            if not image_engine.edit_decoder_available():
+                raise APIError(503, image_engine.EDIT_DECODER_REQUIRED, None,
+                               "image_decoder_unavailable", "server_error")
         try:
             request = image_engine.image_request(body, engine.info)
+            uploaded = image_engine.edit_image_bytes(body) if edit else None
         except image_engine.ImageRequestError as error:
             raise APIError(400, str(error), error.param, "invalid_value")
         stream = body.get("stream", False)
@@ -9585,15 +10708,19 @@ class APIHandler(BaseHTTPRequestHandler):
             if not engine.alive:
                 raise APIError(503, f"The image engine is not running ({engine.dead or 'exited'}).",
                                None, "engine_unavailable", "server_error")
+            try:
+                reference = image_engine.prepare_edit_reference(uploaded) if edit else None
+            except image_engine.ImageRequestError as error:
+                raise APIError(400, str(error), error.param, "invalid_value") from None
             queue_headers = {"x-colibri-queue-wait-ms": str(round(queue_wait * 1000))}
             if stream:
                 self._image_stream(engine, request, request_id, created, queue_headers,
-                                   partial_images)
+                                   partial_images, reference=reference)
                 return
             try:
                 result = engine.generate(request["prompt"], request["width"], request["height"],
                                          request["steps"], request["seed"], preview=False,
-                                         cancelled=self.client_disconnected)
+                                         cancelled=self.client_disconnected, reference=reference)
             except image_engine.ImageCancelled:
                 raise ClientCancelled() from None
             except image_engine.ImageEngineError as error:
@@ -9613,7 +10740,7 @@ class APIHandler(BaseHTTPRequestHandler):
                             "timings": result["timings"]}}
 
     def _image_stream(self, engine, request, request_id, created, queue_headers,
-                      partial_images):
+                      partial_images, *, reference=None):
         """SSE: progress, optional partial images, completed, [DONE].
 
         The 200 is committed on the engine's first frame, not before: an engine
@@ -9622,6 +10749,7 @@ class APIHandler(BaseHTTPRequestHandler):
         import base64
         lock = threading.Lock()
         state = {"started": False, "connected": True, "last": time.monotonic(), "partials": 0}
+        prefix = "image_edit" if reference is not None else "image_generation"
 
         def start():
             if state["started"]:
@@ -9665,7 +10793,7 @@ class APIHandler(BaseHTTPRequestHandler):
             return not state["connected"] or self.client_disconnected()
 
         def on_progress(frame):
-            event("image_generation.progress",
+            event(f"{prefix}.progress",
                   {key: frame.get(key) for key in ("stage", "step", "steps", "elapsed")})
 
         def on_preview(frame, pixels):
@@ -9683,7 +10811,7 @@ class APIHandler(BaseHTTPRequestHandler):
             except (KeyError, TypeError, ValueError) as error:
                 sys.stderr.write(f"[api] {request_id}: unusable PREVIEW frame ({error})\n")
                 return
-            event("image_generation.partial_image",
+            event(f"{prefix}.partial_image",
                   {"b64_json": base64.b64encode(png).decode("ascii"),
                    "partial_image_index": state["partials"]})
             state["partials"] += 1
@@ -9699,7 +10827,7 @@ class APIHandler(BaseHTTPRequestHandler):
                                      request["steps"], request["seed"],
                                      preview=partial_images != 0, on_progress=on_progress,
                                      on_preview=on_preview, cancelled=cancelled,
-                                     on_idle=on_idle)
+                                     on_idle=on_idle, reference=reference)
         except image_engine.ImageCancelled:
             if not state["started"]:
                 raise ClientCancelled() from None
@@ -9719,7 +10847,7 @@ class APIHandler(BaseHTTPRequestHandler):
                                       "code": "engine_error"}})
             write(b"data: [DONE]\n\n")
             return
-        event("image_generation.completed", self._image_payload(result, created))
+        event(f"{prefix}.completed", self._image_payload(result, created))
         write(b"data: [DONE]\n\n")
 
     def _fail(self, error, request_id):
@@ -9756,19 +10884,9 @@ class APIHandler(BaseHTTPRequestHandler):
             error.status, "api_error" if error.status >= 500 else "invalid_request_error")
         return {"type": "error", "error": {"type": kind, "message": error.message}}
 
-    def generation(self, body, prompt, request_id, chat, tools=None, tool_choice=None,
-                   enable_thinking=False, audio=None, image=None,
-                   add_generation_prompt=True, compaction=None):
-        # COLI_DEBUG tees the engine transaction to stderr: 1 = decoded output stream only,
-        # 2 = both sides (rendered prompt + output). render_chat already folds prior turns and
-        # tool results into `prompt`, so level 2 is the full conversation the engine saw.
-        try:
-            dbg = int(os.environ.get("COLI_DEBUG", "0"))
-        except ValueError:
-            dbg = 0
-        if dbg >= 2:
-            sys.stderr.write(f"\n===== PROMPT [{request_id}] =====\n{prompt}\n===== OUTPUT [{request_id}] =====\n")
-            sys.stderr.flush()
+    def _generation_request_options(self, body, chat):
+        """The request's generation options, validated, with no work admitted and no engine
+        call (#2477: context compaction summarizes before generation() runs)."""
         maximum, temperature, top_p, grammar, _requested_stop_sequences = generation_options(
             body, self.server.max_tokens)
         family = family_by_id(ARCH)
@@ -9779,29 +10897,14 @@ class APIHandler(BaseHTTPRequestHandler):
                                 "engine yet.", "response_format", "unsupported_parameter")
         engine_k, echo, display_k = logprobs_options(
             body, chat, getattr(self.server.engine, "supports_logprobs_echo", False))
+        seed = seed_option(body, getattr(self.server.engine, "supports_seed", False))
         stop_sequences, ignore_leading_stop = stop_policy(body, chat)
-        # tools and tool_choice come from chat_completion() already processed/filtered
-        if chat and tool_choice == "none":
-            tools = None          # client forbade tools: never surface tool_calls
         cache_slot = body.get("cache_slot")
         if (cache_slot is not None and
                 (isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or
                  not 0 <= cache_slot < self.server.kv_slots)):
             raise APIError(400, f"`cache_slot` must be an integer between 0 and {self.server.kv_slots - 1}.",
                            "cache_slot")
-        prefer_slot = None
-        cache_key = None
-        if cache_slot is None and self.server.kv_slots > 1:
-            # #634: each conversation prefers a stable KV slot so multi-turn reuses its
-            # cached prefix instead of re-prefilling. Only when the request carries a
-            # conversation; raw /v1/completions keeps the scheduler's free-slot pick. A
-            # preference, not a pin: when that slot is busy with another conversation and
-            # another is free, the request takes the free one (its prefix read again)
-            # rather than waiting for the other conversation to end.
-            conversation = body.get("messages")
-            if isinstance(conversation, list) and conversation:
-                cache_key = conversation_cache_key(conversation)
-                prefer_slot = conversation_cache_slot(conversation, self.server.kv_slots)
         stream = body.get("stream", False)
         if not isinstance(stream, bool):
             raise APIError(400, "`stream` must be a boolean.", "stream")
@@ -9819,6 +10922,64 @@ class APIHandler(BaseHTTPRequestHandler):
             # bool("false") is True: a string, number or object would have turned the usage frame on
             raise APIError(400, "`stream_options.include_usage` must be a boolean.", "stream_options.include_usage")
         include_usage = bool(include_usage)
+        return (maximum, temperature, top_p, grammar, engine_k, echo, display_k, seed,
+                stop_sequences, ignore_leading_stop, cache_slot, stream, include_usage)
+
+    def generation(self, body, prompt, request_id, chat, tools=None, tool_choice=None,
+                   enable_thinking=False, audio=None, image=None,
+                   add_generation_prompt=True, compaction=None, fit=False):
+        # COLI_DEBUG tees the engine transaction to stderr: 1 = decoded output stream only,
+        # 2 = both sides (rendered prompt + output). render_chat already folds prior turns and
+        # tool results into `prompt`, so level 2 is the full conversation the engine saw.
+        try:
+            dbg = int(os.environ.get("COLI_DEBUG", "0"))
+        except ValueError:
+            dbg = 0
+        if dbg >= 2:
+            sys.stderr.write(f"\n===== PROMPT [{request_id}] =====\n{prompt}\n===== OUTPUT [{request_id}] =====\n")
+            sys.stderr.flush()
+        (maximum, temperature, top_p, grammar, engine_k, echo, display_k, seed,
+         stop_sequences, ignore_leading_stop, cache_slot, stream, include_usage) = (
+            self._generation_request_options(body, chat))
+        # tools and tool_choice come from chat_completion() already processed/filtered
+        if chat and tool_choice == "none":
+            tools = None          # client forbade tools: never surface tool_calls
+
+        def fits(info=None):
+            """fit (context compaction): the engine's own count of the prompt, at its ACCEPT,
+            leaves the answer the room _context_pressure promises (up to a quarter of the
+            context), or the turn is refused as context_length_exceeded and the conversation
+            compacted. The pressure check before it estimates by characters, and a prompt of
+            code has more tokens a character than the chat's prose measured: it passed, and the
+            engine cut the answer to what was left of the context."""
+            used = (info or {}).get("prompt_tokens")
+            limit = getattr(self.server, "context_limit", None)
+            if not fit or used is None or not limit:
+                return
+            room = min(maximum, limit // 4)
+            if used + room <= limit:
+                return
+            print(f"[compact] the engine counts {used} prompt tokens: {limit - used} left for the answer, "
+                  f"less than {room}; compacting first", file=sys.stderr)
+            error = APIError(400, f"This model's maximum context length is {limit} tokens, however your "
+                             f"messages resulted in {used} tokens, which leaves less than {room} for the "
+                             f"answer.", "messages", "context_length_exceeded")
+            error.context = (used, limit)
+            raise error
+
+        prefer_slot = None
+        cache_key = None
+        if cache_slot is None and self.server.kv_slots > 1:
+            # #634: each conversation prefers a stable KV slot so multi-turn reuses its
+            # cached prefix instead of re-prefilling. Only when the request carries a
+            # conversation; raw /v1/completions keeps the scheduler's free-slot pick. A
+            # preference, not a pin: when that slot is busy with another conversation and
+            # another is free, the request takes the free one (its prefix read again)
+            # rather than waiting for the other conversation to end.
+            conversation = body.get("messages")
+            if isinstance(conversation, list) and conversation:
+                cache_key = conversation_cache_key(conversation)
+                prefer_slot = conversation_cache_slot(conversation, self.server.kv_slots)
         object_name = "chat.completion" if chat else "text_completion"
         id_prefix = "chatcmpl-" if chat else "cmpl-"
         completion_id = id_prefix + uuid.uuid4().hex
@@ -9849,10 +11010,11 @@ class APIHandler(BaseHTTPRequestHandler):
                     prompt, maximum, temperature, top_p, (channels.feed if channels else stop_filter.feed), cache_slot,
                     self.client_disconnected, grammar=grammar, stopped=generation_stopped,
                     **({"on_tool": sideband.feed} if sideband.enabled else {}),
+                    **({"on_accept": fits} if fit else {}),
                     **({"audio": audio} if audio else {}),
                     **({"image": image} if image is not None else {}),
                     **({"on_echo": prompt_echoes.append} if engine_k and echo else {}),
-                    **_engine_extension_args(engine_k))
+                    **_engine_extension_args(engine_k, seed))
                 if channels:
                     channels.finish()
                 stop_filter.finish()
@@ -9909,6 +11071,10 @@ class APIHandler(BaseHTTPRequestHandler):
                     echo=echo, display_k=display_k, prompt_echoes=prompt_echoes,
                     stop_spans=stop_filter.spans, content_spans=content_spans,
                     cache_slot=cache_slot)
+                if generation_stopped():
+                    # The API's stop filter can match in the final allowed token.
+                    # Its observed stop takes precedence over the raw engine cap.
+                    length_finish = "stop"
                 if chat and tools:
                     message = {"role": "assistant", "content": content or None, "refusal": None}
                     if reasoning:
@@ -9916,6 +11082,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     if calls:
                         message["tool_calls"] = calls
                     finish = "tool_calls" if calls else length_finish
+                    _tool_trace(request_id, False, finish, stats, calls, text, reasoning)
                     choice = {"index": 0, "message": message, "logprobs": logprobs_obj,
                               "finish_reason": finish}
                 else:
@@ -9989,7 +11156,11 @@ class APIHandler(BaseHTTPRequestHandler):
                           {"index": 0, "text": text, "logprobs": None, "finish_reason": None})
                 event([choice])
 
+            traced_reasoning = []         # kept only for COLI_TOOL_TRACE
+
             def emit_reasoning(text):     # thinking → reasoning_content deltas (chat only)
+                if tools and os.environ.get("COLI_TOOL_TRACE"):
+                    traced_reasoning.append(text)
                 event([{"index": 0, "delta": {"reasoning_content": text},
                         "logprobs": None, "finish_reason": None}])
 
@@ -10007,6 +11178,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 nonlocal connected
                 if stream_started[0]:
                     return
+                fits(_accept_info)
                 stream_started[0] = True
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -10058,9 +11230,9 @@ class APIHandler(BaseHTTPRequestHandler):
                     tool_text.feed(chunk)
                 # #597: keep GLM reasoning out of the tool-call buffer — a think splitter sends it
                 # to reasoning_content and passes only the answer text on to feed_content/parser.
-                think = (ThinkingStreamSplit(emit_reasoning, feed_content,
-                                             initial_thinking=starts_in_reasoning(
-                                                 enable_thinking, add_generation_prompt))
+                think = (_thinking_stream_split(emit_reasoning, feed_content,
+                                                initial_thinking=starts_in_reasoning(
+                                                    enable_thinking, add_generation_prompt))
                          if glm_think else
                          # Inkling-2: its turn's parts, a call as INK2_CALL_OPEN + JSON
                          ink_stream_split(feed_content, emit_reasoning, tools=tools)
@@ -10081,7 +11253,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     **({"on_tool": sideband.feed} if sideband.enabled else {}),
                     on_accept=start_stream, **({"audio": audio} if audio else {}),
                     **({"image": image} if image is not None else {}),
-                    **_engine_extension_args(engine_k))
+                    **_engine_extension_args(engine_k, seed))
                 if channels:
                     channels.finish()
                 stop_filter.finish()
@@ -10097,12 +11269,15 @@ class APIHandler(BaseHTTPRequestHandler):
                              "type": "function", "function": {"name": tc["function"]["name"],
                              "arguments": tc["function"]["arguments"]}}]},
                             "logprobs": None, "finish_reason": None}])
-                finish = "tool_calls" if calls else ("length" if stats["length_limited"] else "stop")
+                finish = "tool_calls" if calls else (
+                    "length" if stats["length_limited"] and not generation_stopped() else "stop")
+                _tool_trace(request_id, True, finish, stats, calls, "".join(raw),
+                            "".join(traced_reasoning))
             else:
                 if splitter is not None:                   # inkling content/marker splitter
                     content_split = splitter
                 elif glm_think:                            # GLM <think> reasoning → reasoning_content
-                    content_split = ThinkingStreamSplit(
+                    content_split = _thinking_stream_split(
                         emit_reasoning, emit,
                         initial_thinking=starts_in_reasoning(enable_thinking,
                                                              add_generation_prompt))
@@ -10119,13 +11294,13 @@ class APIHandler(BaseHTTPRequestHandler):
                     self.client_disconnected, grammar=grammar, stopped=stop_filter.stopped,
                     on_accept=start_stream, **({"audio": audio} if audio else {}),
                     **({"image": image} if image is not None else {}),
-                    **_engine_extension_args(engine_k))
+                    **_engine_extension_args(engine_k, seed))
                 if channels:
                     channels.finish()
                 stop_filter.finish()
                 if content_split:
                     content_split.close()
-                finish = "length" if stats["length_limited"] else "stop"
+                finish = "length" if stats["length_limited"] and not stop_filter.stopped() else "stop"
             # generate() returned, so the prompt was ACCEPTed and start_stream() ran; guard anyway.
             start_stream()
             ka_stop.set()                          # generation done: stop the keepalive pump
@@ -10178,16 +11353,18 @@ class APIHandler(BaseHTTPRequestHandler):
             raise APIError(400, "`strict_tool_calls` does not support `logprobs` yet.",
                            "logprobs", "unsupported_parameter")
         reasoning_effort = body.get("reasoning_effort")
-        efforts = (None, "none", "minimal", "low", "medium", "high", "xhigh")
+        efforts = ((None, "none", "off", "minimal", "low", "medium", "high", "xhigh", "no_think", "max")
+                   if ARCH == "hy4_flash" else
+                   (None, "none", "off", "minimal", "low", "medium", "high", "xhigh"))
         if reasoning_effort not in efforts:
-            raise APIError(400, "`reasoning_effort` must be none, minimal, low, medium, high, or xhigh.",
+            raise APIError(400, "`reasoning_effort` must be none, off, minimal, low, medium, high, or xhigh.",
                            "reasoning_effort")
         # COLI_THINK=1 makes thinking the default when the client sends NEITHER reasoning_effort
         # nor enable_thinking (a global switch, like the old server's --think). An explicit
         # client value always wins. Default off => exact OpenAI-standard behavior.
         if reasoning_effort is None and "enable_thinking" not in body:
             reasoning_effort = default_reasoning_effort()
-        enable_thinking = body.get("enable_thinking", reasoning_effort not in (None, "none"))
+        enable_thinking = body.get("enable_thinking", reasoning_effort not in (None, "none", "off", "no_think"))
         if not isinstance(enable_thinking, bool):
             raise APIError(400, "`enable_thinking` must be a boolean.", "enable_thinking")
         if not template_thinks() and enable_thinking:
@@ -10208,8 +11385,8 @@ class APIHandler(BaseHTTPRequestHandler):
         # block then carries what the model wrote. Either way the resent history is the
         # engine's state byte for byte and prefix reuse can engage. Only the qwen36
         # renderer reads it.
-        preserve_thinking = body.get("preserve_thinking",
-                                     preserve_thinking_default(body.get("messages"), enable_thinking))
+        preserve_default = True if chat_flavor() == "qwen4" else preserve_thinking_default(body.get("messages"), enable_thinking)
+        preserve_thinking = body.get("preserve_thinking", preserve_default)
         if not isinstance(preserve_thinking, bool):
             raise APIError(400, "`preserve_thinking` must be a boolean.", "preserve_thinking")
         # The request's shape is checked before the image expanders and the renderer read it.
@@ -10233,6 +11410,10 @@ class APIHandler(BaseHTTPRequestHandler):
         if not isinstance(messages, list) or not messages:
             raise APIError(400, "`messages` must be a non-empty array.", "messages")
         compact = compaction_requested(body)
+        if compact:
+            # #2477: a summary is inference too; the request's options are refused (400) before
+            # context pressure sends its earlier messages through the engine
+            self._generation_request_options(body, True)
         render = dict(enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
                       tools=tools, tool_choice=tool_choice, preserve_thinking=preserve_thinking)
         lead, conversation = split_lead(messages)
@@ -10260,7 +11441,7 @@ class APIHandler(BaseHTTPRequestHandler):
                                     enable_thinking=enable_thinking,
                                     add_generation_prompt=add_generation_prompt,
                                     audio=b"".join(audio_clips) if audio_clips else None,
-                                    image=image, compaction=report)
+                                    image=image, compaction=report, fit=compact and attempt == 0)
                     return
                 except APIError as error:
                     context = getattr(error, "context", None)
@@ -10303,17 +11484,18 @@ class APIHandler(BaseHTTPRequestHandler):
         """Summarize the conversation before its last exchanges; (new done, new summary),
         or None when there is nothing older left to summarize.
 
-        The summary is asked for after the history the engine already holds (everything
-        before the new user message), rendered as the conversation was, so the engine
-        prefills only the request to summarize. A range too long for that is halved."""
+        Each summary request contains only the prefix that will be replaced, rendered
+        with any summary already accumulated. The selected verbatim tail is excluded.
+        A range too long for the available context is halved."""
         limit = getattr(self.server, "context_limit", None) or 4096
         ratio = getattr(self.server, "tokens_per_char", None) or COMPACT_DEFAULT_RATIO
         start = compaction_tail_start(conversation, done, ratio, int(limit * COMPACT_KEEP_SHARE))
         if start is None:
             return None
-        users = [i for i in range(done, len(conversation))
-                 if isinstance(conversation[i], dict) and conversation[i].get("role") == "user"]
-        end = users[-1]                   # the summary covers everything before the new request
+        # This summary is cached under keys[start] and replaces only that prefix.
+        # Including the retained tail would duplicate it in this turn and leak its
+        # branch-specific facts into any conversation sharing the shorter prefix.
+        end = start
         if end <= done:
             return None
         words = max(80, min(400, limit // 24))
@@ -10418,6 +11600,9 @@ class APIHandler(BaseHTTPRequestHandler):
                            "messages", "unsupported_content_type")
         if ARCH == "glm53":
             messages, images = expand_glm53_images(messages, model_dir)
+        elif ARCH == "hy4_flash":
+            ceiling = os.environ.get("HY4_MAX_IMAGE_TOKENS")
+            messages, images = expand_hy4_images(messages, int(ceiling) if ceiling else QWEN_MAX_IMAGE_TOKENS)
         elif ARCH == "deepseek_v41":
             ceiling = os.environ.get("V41_MAX_IMAGE_TOKENS")
             messages, images = expand_dsv41_images(messages, model_dir,
@@ -10449,7 +11634,7 @@ class APIHandler(BaseHTTPRequestHandler):
             ceiling = os.environ.get("Q38_MAX_IMAGE_TOKENS" if ARCH == "qwen38"
                                      else "Q36_MAX_IMAGE_TOKENS")
             messages, images = expand_qwen38_images(messages, model_dir,
-                                                    int(ceiling) if ceiling else None)
+                                                    int(ceiling) if ceiling else QWEN_MAX_IMAGE_TOKENS)
         else:
             return messages, None
         if len(images) > 1:
@@ -10495,9 +11680,16 @@ class APIHandler(BaseHTTPRequestHandler):
         thinking = body.get("thinking")
         if thinking is not None and not isinstance(thinking, dict):
             raise APIError(400, "`thinking` must be an object.", "thinking")
-        enable_thinking = bool(thinking and thinking.get("type") == "enabled")
-        if not enable_thinking and thinking is None:
-            if chat_flavor() in ("qwen38", "lfm3") or ARCH == "mimo":
+        kind = None if thinking is None else thinking.get("type")
+        if thinking is not None and kind not in ("enabled", "disabled", "adaptive"):
+            raise APIError(400, "`thinking.type` must be enabled, disabled or adaptive.",
+                           "thinking.type", "invalid_value")
+        # `adaptive` (what Claude Code sends) leaves it to the model whether to think:
+        # here that is the family's default, as for a request with no `thinking`.
+        model_decides = kind in (None, "adaptive")
+        enable_thinking = kind == "enabled"
+        if not enable_thinking and model_decides:
+            if chat_flavor() in ("qwen38", "qwen4", "lfm3") or ARCH == "mimo":
                 enable_thinking = True
             elif os.environ.get("COLI_THINK", "0") == "1":
                 enable_thinking = True
@@ -10513,13 +11705,14 @@ class APIHandler(BaseHTTPRequestHandler):
             translated["tool_choice"] = tool_choice
         if tool_choice == "none":
             tools = None
-        default_effort = "xhigh" if chat_flavor() == "qwen38" and thinking is None else "high"
+        default_effort = "xhigh" if chat_flavor() == "qwen38" and model_decides else "high"
         add_generation_prompt = resolve_generation_prompt(messages, body)
         prompt = render_chat_for_arch(messages, enable_thinking,
                                       default_effort if enable_thinking else None,
                                       tools, tool_choice,
                                       add_generation_prompt=add_generation_prompt,
-                                      preserve_thinking=preserve_thinking_default(messages, enable_thinking))
+                                      preserve_thinking=(True if chat_flavor() == "qwen4"
+                                                         else preserve_thinking_default(messages, enable_thinking)))
         return translated, prompt, tools, enable_thinking, add_generation_prompt, image
 
     def anthropic_generation(self, body, prompt, request_id, tools, enable_thinking,
@@ -10731,7 +11924,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 # lo splitter serve pure col ragionamento "spento", o il
                 # pensiero finisce incollato davanti alla risposta. Flint, Muse Spark and
                 # Mistral-Large-4 open the block themselves: the splitter starts in text.
-                split = ThinkingStreamSplit(
+                split = _thinking_stream_split(
                     emit_thinking, emit_answer, close_thinking,
                     initial_thinking=starts_in_reasoning(enable_thinking, add_generation_prompt))
 
@@ -10828,9 +12021,15 @@ def keep_engine(server, start, stopping, watch=ENGINE_WATCH_S, delays=ENGINE_RES
     is set; serve() runs it on its own thread."""
     while not stopping.wait(watch):
         dead = server.engine
-        if engine_alive(dead):
+        stalled = getattr(dead, "stalled_reason", lambda: None)()
+        if not stalled and engine_alive(dead):
             continue
         server.scheduler.pause()
+        if stalled:
+            print(f"[gateway] {stalled}; retiring the engine", file=sys.stderr)
+            if not dead.abort_stalled(stalled):
+                continue  # retry reaping; never load a second engine over a live one
+
         if stopping.wait(grace):
             return
         cause = (getattr(dead, "dispatcher_error", None) or getattr(dead, "dead", None)
@@ -10859,6 +12058,7 @@ def keep_engine(server, start, stopping, watch=ENGINE_WATCH_S, delays=ENGINE_RES
             if not stopping.is_set():
                 server.engine, fresh = fresh, None
                 server.engine_restarts += 1
+                server.scheduler.set_concurrency(engine_concurrency(server.engine, server.kv_slots))
                 # its RAM plan ran again (chat_context_env), so the context it holds may differ
                 server.context_limit = getattr(server.engine, "context_limit", None)
                 server.max_tokens = getattr(server.engine, "max_tokens", None) or server.max_tokens
@@ -10953,7 +12153,9 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
                 # takes the engine down with this server, however the server ends.
                 image._win_job = _win_kill_on_close_job(getattr(image.process, "pid", None))
                 return image
-            return Engine(engine,model,cap,max_tokens,env,kv_slots,family)
+            # COLI_ENGINE_SUPERVISED: keep_engine starts this engine again when it ends, so an engine whose GPU was
+            # lost for real may exit to come back on a fresh device (vkc_restart_if_lost); one run without it stays
+            return Engine(engine,model,cap,max_tokens,dict(env or os.environ, COLI_ENGINE_SUPERVISED="1"),kv_slots,family)
 
         if family.modality == "image":
             runtime = start_engine()
@@ -10970,6 +12172,7 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
                       file=sys.stderr)
                 sys.exit(1)
         server.engine = runtime
+        server.scheduler.set_concurrency(engine_concurrency(runtime, kv_slots))   # its CAPS, read at its start
         server.context_limit = getattr(runtime, "context_limit", None)
         if not max_tokens:   # the engine resolved it: the context it holds
             server.max_tokens = getattr(runtime, "max_tokens", None) or 1024

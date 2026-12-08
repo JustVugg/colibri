@@ -118,6 +118,35 @@ class Qwen36MtpGgufTest(unittest.TestCase):
                 stat = lambda t: re.search(r"\[qwen36 mtp\] [^\n]*?\(\d+/\d+ drafts\)", t).group(0)
                 self.assertEqual(stat(log), stat(wlog), "the drafts differ from the head inside")
 
+    def test_unset_the_head_drafts_by_itself_with_plain_decodings_tokens(self):
+        # Q36_MTP unset: a dense model whose GGUF has the head drafts with it (three drafts a verify), the
+        # tokens plain decoding's; Q36_MTP=0 keeps it off, and a file without the layer stays quiet
+        model = self.models["head"]
+        plain, _ = self.run_engine(model, self.ref(model, [0] * GEN))
+        ref = self.ref(model, [int(t) for t in plain])
+        got, log = self.run_engine(model, ref, Q36_MTP="")
+        self.assertIn("[mtp] the checkpoint's MTP head drafts, 3 drafts a verify", log, log[-2000:])
+        self.assertIn(HEAD, log, log[-2000:])
+        self.assertEqual(got, plain, "the head on by itself moved the tokens")
+        off, log = self.run_engine(model, ref)
+        self.assertNotIn("the checkpoint's MTP head drafts", log)
+        model = self.models["plain"]
+        none, log = self.run_engine(model, self.ref(model, [0] * GEN), Q36_MTP="")
+        self.assertNotIn("[mtp]", log)
+
+    def test_on_the_vulkan_chain_the_dense_head_runs_on_the_device(self):
+        # a dense model's head beside the Vulkan chain runs on its device (the chain's ops) rather than the CPU,
+        # and unset Q36_MTP turns it on there too; the tokens are plain decoding's. Lavapipe where there is no GPU.
+        model = self.models["head"]
+        plain, _ = self.run_engine(model, self.ref(model, [0] * GEN))
+        ref = self.ref(model, [int(t) for t in plain])
+        got, log = self.run_engine(model, ref, Q36_MTP="", COLI_VULKAN="1", COLI_VK_CHAIN="1")
+        if not re.search(r"\[VK\] qwen36 chain: \d+ forwards", log):
+            self.skipTest("no Vulkan chain here (a build without Vulkan, or no device)")
+        self.assertIn("[mtp] the head runs on the device", log, log[-2000:])
+        self.assertIn("[mtp] the checkpoint's MTP head drafts", log, log[-2000:])
+        self.assertEqual(got, plain, "the dense head on the Vulkan device moved the tokens")
+
     def test_a_file_without_the_layer_runs_as_before(self):
         model = self.models["plain"]
         ref = self.ref(model, [0] * GEN)

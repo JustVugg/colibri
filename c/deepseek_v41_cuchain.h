@@ -23,10 +23,13 @@
  *
  * Not here: a decode step, a speculative verify, DSpark's targets, a model past the device's
  * memory (a matrix the dense budget does not take, scratch refused): forward_full runs the
- * layers; KV_SLOTS above 1. COLI_CUDA_CHAIN=0: never. COLI_CUDA_V41_ROWS: a chunk's rows (256). */
+ * layers. KV_SLOTS above 1: each conversation's prompts, its rows up from the host when another's ran before
+ * (v41u_mux_enter). COLI_CUDA_CHAIN=0: never. COLI_CUDA_V41_ROWS: a chunk's rows (256). */
 #ifndef DEEPSEEK_V41_CUCHAIN_H
 #define DEEPSEEK_V41_CUCHAIN_H
+#include "coli_kv_plan.h"   /* COLI_KV_PLAN: the KV for the whole context at once */
 #include "cuda_chain.h"
+#include "xtier_pf.h"
 
 typedef struct {
     int start, n, pb, nr;
@@ -47,9 +50,11 @@ typedef struct {
     CcBuf **win, **ckv, **ikey, **ring;
     int *kv_valid, *ccap, win_valid;
     CcBuf *xs, *xn, *mix, *hpa, *hpf, *col, *nrm, *qa, *qr, *q, *kv, *heads, *grp, *br, *craw, *cscr;
-    CcBuf *iq, *ihw, *isc, *cs, *erows, *ekv, *gs, *us, *hs, *ds, *h2d, *xd, *hpd, *pull, *routed;
+    CcBuf *iq, *ihw, *isc, *cs, *erows, *ekv, *gs, *us, *hs, *ds, *h2d, *xd, *hpd, *pull, *routed, *gsc, *gsc2, *nxu, *nxf;
     CcBuf *lw_xs, *lw_hp, *lw_ds, *lw_list, *lw_mask;
-    float *lw_in, *lw_out;
+    float *lw_in, *lw_out, *lw_sc;   /* lw_sc: the segment's router logits (the gate on the device, gsc) */
+    float *lw_nx;                     /* a decode row's next-layer router logits (gsc2: V41_LOOKAHEAD) */
+    uint32_t nx_seq;                  /* the late frame's mark that gsc2 landed: nxu's value copied into nxf after it */
     size_t lw_cap;
     unsigned long long forwards;
     double host_ms;
@@ -83,23 +88,71 @@ static void v41u_lower(Model *m, int pos) {
     }
 }
 
+/* KV_SLOTS > 1: v41_mux_bind bound slot's conversation; its prompt's rows go up from the host whole (the chain runs
+ * prompts only: each one's upload is a small part of it) */
+static int g_v41u_held;   /* the conversation the device's rows are, slot + 1 (0 none) */
+static void v41u_mux_enter(Model *m, int slot) {
+    if (slot < 0 || slot + 1 == g_v41u_held) return;
+    v41u_lower(m, 0);
+    g_v41u_held = slot + 1;
+}
 static int v41u_cand_on(const Cfg *c) {   /* deepseek_v41_chain.h's v41c_cand_on */
     int cs = c->candidate_source;
     return cs >= 0 && cs < c->n_layers && c->index_source[cs] && c->compress_ratio[cs] > 0;
 }
-/* A prompt's rows layer by layer, at most COLI_CUDA_V41_SEG of them (4096) at once: a longer one
+/* A prompt's rows layer by layer, at most COLI_CUDA_V41_SEG of them (16384) at once: a longer one
  * goes in segments of whole chunks, each through every layer before the next, so what a prompt's
  * rows hold on the device (their streams, mixes, shared expert and candidate mask) stays what
  * the tier left the chain (v41u_plan_bytes). */
 static int v41u_seg_env(void) {
     static int seg = -1;
-    if (seg < 0) { const char *e = getenv("COLI_CUDA_V41_SEG"); seg = e && atoi(e) > 0 ? atoi(e) : 4096; }
+    /* 16384 (t151, the 9.6k ledger: 4096, three segments, 63.2 s and 102 GB from the disk; one segment 57.1 s and 74 GB,
+     * the same answer and the answers as fast); a segment the device refuses halves (v41u_forward_lm) */
+    if (seg < 0) { const char *e = getenv("COLI_CUDA_V41_SEG"); seg = e && atoi(e) > 0 ? atoi(e) : 16384; }
     return seg;
 }
 static int v41u_rows_env(void) {
     static int rows = -1;
     if (rows < 0) { const char *e = getenv("COLI_CUDA_V41_ROWS"); rows = e && atoi(e) > 0 ? atoi(e) : 256; }
     return rows;
+}
+/* V41_CUDA_DECODE (on; 0 off): a step of at most one chunk too (a decode step, a short prompt) runs its
+ * layers here, its state staying on the device between steps, instead of forward_full's
+ * matrices one call at a time */
+static int v41u_decode_env(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_CUDA_DECODE"); on = !(e && *e == '0'); }   /* on (t116); 0: forward_full's */
+    return on;
+}
+static int v41u_gate_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_CUDA_GATE"); on = !(e && *e == '0'); }
+    return on;
+}
+/* the shared expert after the frame the host waits for (the router's logits and the routed
+ * experts' rows): the device computes it while the CPU routes and computes its experts, on the
+ * same stream before the branch's sum reads it (V41_CUDA_SHARED_LATE=0: inside the frame) */
+/* a decode step's (one chunk's) branch sum not waited for: the next layer's frame follows it on the same
+ * stream and the host reads nothing of it (a prompt's chunks share the host's routed buffer, so they
+ * wait). V41_CUDA_SUM_WAIT=1: every one waited. */
+static int v41u_sum_nowait(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_CUDA_SUM_WAIT"); on = !(e && *e == '1'); }
+    return on;
+}
+/* a segment of one chunk (a decode step): its streams, mixes and shared expert's rows stay in xs, hpf and ds
+ * from one layer to the next, so the copies to and from the segment's arrays (lw_xs, lw_hp, lw_ds), there
+ * for a prompt's chunks, are left out but for the last layer's (the state the host reads back). The same
+ * values: 9 copies a layer less. V41_CUDA_SEG_COPY=1: every one made. */
+static int v41u_seg_skip(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_CUDA_SEG_COPY"); on = !(e && *e == '1'); }
+    return on;
+}
+static int v41u_shared_late(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_CUDA_SHARED_LATE"); on = !(e && *e == '0'); }
+    return on;
 }
 static int v41u_seg_rows(const V41U *ch) {
     const int s = v41u_seg_env();
@@ -139,7 +192,7 @@ static size_t v41u_plan_bytes(const Model *m, int ctx) {
 static int v41u_wanted(Model *m) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN"); on = !(e && *e == '0'); }
-    return on && !g_v41u_off && g_v41_mux_slots <= 1 && xt_cuda() && g_cud.on && m->gguf && cc_available() && cc_dsv4_ready();
+    return on && !g_v41u_off && xt_cuda() && g_cud.on && m->gguf && cc_available() && cc_dsv4_ready();
 }
 /* the struct, its device's context, the parameters, every layer's matrices and state: 0 =
  * declined (the CPU runs the layers from then on) */
@@ -244,6 +297,7 @@ static int v41u_cache(V41U *ch, Model *m, int i, int rows) {
     if (ch->ccap[i] >= rows) return 1;
     int r = c->compress_ratio[i], host = c->max_positions / (r > 0 ? r : 1), cap = 64;
     while (cap < rows) cap *= 2;
+    if (coli_kv_plan()) cap = host;   /* planned: the whole context at the first, never grown (coli_kv_plan.h) */
     if (cap > host) cap = host;
     if (cap < rows) return 0;
     cc_free(ch->ckv[i]); cc_free(ch->ikey[i]);
@@ -273,7 +327,9 @@ static int v41u_scratch(V41U *ch, Model *m, int rows, int ctx) {
            v41u_res(&ch->ekv, r * (size_t)D * (H + 1), CC_DEV) && v41u_res(&ch->gs, r * c->moe_inter, CC_DEV) &&
            v41u_res(&ch->us, r * c->moe_inter, CC_DEV) && v41u_res(&ch->hs, r * c->moe_inter, CC_DEV) &&
            v41u_res(&ch->ds, r * D, CC_DEV) && v41u_res(&ch->h2d, r * D, CC_DOWN) &&
-           v41u_res(&ch->xd, r * HD, CC_DOWN) && v41u_res(&ch->hpd, r * hr, CC_DOWN) && v41u_res(&ch->routed, r * D, CC_UP);
+           v41u_res(&ch->xd, r * HD, CC_DOWN) && v41u_res(&ch->hpd, r * hr, CC_DOWN) && v41u_res(&ch->routed, r * D, CC_UP) &&
+           v41u_res(&ch->gsc, r * c->n_routed, CC_DOWN) && v41u_res(&ch->gsc2, c->n_routed, CC_DOWN) &&
+           v41u_res(&ch->nxu, 1, CC_UP) && v41u_res(&ch->nxf, 1, CC_DOWN);
 }
 
 /* ---- one layer's pieces (deepseek_v41_chain.h's, op for op) --------------------------------- */
@@ -493,6 +549,7 @@ static int v41u_state_pull(V41U *ch, Model *m, int start, int E, const size_t *p
  * last layer and its FFN mix back into h and pre_mix (every row when all, else the last), the
  * host's state as the CPU would have left it. Returns the layers run (all of them), 0: not
  * taken (h and pre_mix untouched; *lost: a frame failed). */
+static XtPf g_v41_xtpf;   /* the tier's prefetch of a prompt layer beside its attention (xtier_pf.h) */
 static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, int spec, int all, int *lost) {
     *lost = 0;
     Cfg *c = &m->c;
@@ -503,7 +560,7 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
     V41U *ch = g_v41u;
     v41u_lower(m, start);   /* this forward writes from start: nothing the device holds past it is the host's */
     const int W = ch->W, LR = W + ch->K, rows = n < ch->rows ? n : ch->rows;
-    if (n <= rows) return 0;   /* a prompt of more than one chunk */
+    if (n <= rows && !v41u_decode_env()) return 0;   /* a prompt of more than one chunk */
     /* in segments of whole chunks, as even as they come, up to v41u_seg_rows each */
     const int chunks = (n + rows - 1) / rows, nseg = (n + v41u_seg_rows(ch) - 1) / v41u_seg_rows(ch);
     const int cand = v41u_cand_on(c);
@@ -580,7 +637,9 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
         if (a) ch->lw_in = a;
         float *b = a ? (float *)realloc(ch->lw_out, (size_t)per * D * sizeof(float)) : NULL;
         if (b) ch->lw_out = b;
-        ok = a && b;
+        float *g = b ? (float *)realloc(ch->lw_sc, (size_t)per * c->n_routed * sizeof(float)) : NULL;
+        if (g) ch->lw_sc = g;
+        ok = a && b && g;
         if (ok) ch->lw_cap = (size_t)per;
     }
     float *hp0 = ok ? (float *)calloc((size_t)rows * hr, sizeof(float)) : NULL;
@@ -611,43 +670,88 @@ static int v41u_forward(Model *m, float *h, float *pre_mix, int n, int start, in
             ok = cc_begin() && cc_write(ch->lw_xs, (size_t)(c0 - s0) * HD, h + (size_t)c0 * HD, (size_t)nr * HD * sizeof(float)) &&
                  cc_write(ch->lw_hp, (size_t)(c0 - s0) * hr, hp0, (size_t)nr * hr * sizeof(float)) && cc_submit(1);
         }
+        int live = 0;   /* xs, hpf and ds hold the one chunk's state (one below) */
         for (int i = 0; ok && i < L; i++) {
             Layer *l = &m->L[i];
             const int first = tail && i > m->ptail_after && tf > s0 ? tf : s0;
             if (first >= se) continue;
+            const int one = v41u_seg_skip() && first == s0 && se - s0 <= rows, last = i + 1 == L;
             double ta = now_s();
-            XT(stream_prefetch)(i, se - first);
+            PH_START;
+            /* the router's logits in the frame (V41_CUDA_GATE=0: moe_run_at's own call, on the CPU or the device) */
+            ColiCudaTensor *gt = v41u_gate_on() ? v41u_tb(&l->gate_w) : NULL;
+            const int late = v41u_shared_late();
+            /* a decode row: the next layer's router on this layer's FFN input too (the fetch thread's look-ahead) */
+            ColiCudaTensor *gt2 = gt && la_on() && se - first == 1 && i + 1 < L ? v41u_tb(&m->L[i + 1].gate_w) : NULL;
+            if (gt2 && !ch->lw_nx && !(ch->lw_nx = (float *)malloc((size_t)c->n_routed * sizeof(float)))) gt2 = NULL;
+            if (se - first >= 16) xtpf_post(&g_v41_xtpf, i, se - first);   /* beside the attention (xtier_pf.h) */
+            else XT(stream_prefetch)(i, se - first);
             for (int c0 = first; ok && c0 < se; c0 += rows) {
                 if (coli_prompt_break()) { stopped = 1; break; }
                 const int nr = se - c0 < rows ? se - c0 : rows, pb = start + c0, lc = c0 - s0;
                 f.pb = pb; f.nr = nr; f.lo = c0 * LR;
                 v41u_chunk_tables(ch, m, start, pb, nr, f.csB, cs_, wl);   /* the RoPE rows (the list's window half is up) */
                 ok = cc_begin() && cc_write(ch->cs, 0, cs_, (size_t)(f.csB + (nr + ch->rmax - 1) * rd) * sizeof(float)) &&
-                     cc_copy(ch->xs, 0, ch->lw_xs, (size_t)lc * HD, (size_t)nr * HD) && cc_copy(ch->hpf, 0, ch->lw_hp, (size_t)lc * hr, (size_t)nr * hr);
+                     ((one && live) || (cc_copy(ch->xs, 0, ch->lw_xs, (size_t)lc * HD, (size_t)nr * HD) &&
+                                        cc_copy(ch->hpf, 0, ch->lw_hp, (size_t)lc * hr, (size_t)nr * hr)));
+                PH_MARK(PH_OTHER);
                 if (ok && l->engram_index >= 0) ok = v41u_engram(ch, m, i, nr, pb, er);
                 ok = ok && v41u_pre(ch, m, ch->fna[i], ch->o_hca[i], ch->hpa, ch->hpf, ch->o_an[i], nr) &&
                      v41u_attention(ch, m, i, &f) && v41u_post(ch, m, ch->hpa, nr) &&
                      v41u_pre(ch, m, ch->fnf[i], ch->o_hcf[i], ch->hpf, ch->hpa, ch->o_fn[i], nr) &&
-                     cc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && v41u_shared(ch, m, l, nr) &&
-                     cc_copy(ch->lw_xs, (size_t)lc * HD, ch->xs, 0, (size_t)nr * HD) && cc_copy(ch->lw_hp, (size_t)lc * hr, ch->hpf, 0, (size_t)nr * hr) &&
-                     cc_copy(ch->lw_ds, (size_t)lc * D, ch->ds, 0, (size_t)nr * D) && cc_submit(1);
+                     cc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && (late || v41u_shared(ch, m, l, nr)) &&
+                     (!gt || cc_ops()->matmul(gt, ch->nrm, 0, ch->gsc, 0, nr)) &&
+                     (!gt2 || late || cc_ops()->matmul(gt2, ch->nrm, 0, ch->gsc2, 0, 1)) &&
+                     (one || cc_copy(ch->lw_xs, (size_t)lc * HD, ch->xs, 0, (size_t)nr * HD)) &&
+                     ((one && !last) || cc_copy(ch->lw_hp, (size_t)lc * hr, ch->hpf, 0, (size_t)nr * hr)) &&
+                     (late || one || cc_copy(ch->lw_ds, (size_t)lc * D, ch->ds, 0, (size_t)nr * D));
+                PH_MARK(PH_CENQ);
+                ok = ok && cc_submit(1);
+                PH_MARK(PH_CWAIT);
                 if (ok) memcpy(ch->lw_in + (size_t)lc * D, cc_ptr(ch->h2d), (size_t)nr * D * sizeof(float));
+                if (ok && gt) memcpy(ch->lw_sc + (size_t)lc * c->n_routed, cc_ptr(ch->gsc), (size_t)nr * c->n_routed * sizeof(float));
+                if (ok && gt2 && !late) memcpy(ch->lw_nx, cc_ptr(ch->gsc2), (size_t)c->n_routed * sizeof(float));
+                if (ok && late) {   /* nrm stays until the next chunk's frame, which the stream runs after this */
+                    /* the look-ahead's router first, off the frame the host waits for: its logits straight into
+                     * host memory, then a mark the host polls (the fetch thread's prediction reads them a few
+                     * tens of us later, after this layer's routing and issue) */
+                    float mark = 0.f;
+                    if (gt2) { const uint32_t q = ++ch->nx_seq; memcpy(&mark, &q, sizeof q); }
+                    ok = cc_begin() &&
+                         (!gt2 || (cc_ops()->matmul(gt2, ch->nrm, 0, ch->gsc2, 0, 1) && cc_write(ch->nxu, 0, &mark, sizeof mark) &&
+                                   cc_copy(ch->nxf, 0, ch->nxu, 0, 1))) &&
+                         v41u_shared(ch, m, l, nr) && (one || cc_copy(ch->lw_ds, (size_t)lc * D, ch->ds, 0, (size_t)nr * D)) && cc_submit(0);
+                    PH_MARK(PH_CENQ);
+                }
             }
+            xtpf_wait(&g_v41_xtpf);   /* the prefetch done before the layer's routed experts, or a way out */
             m->t_attn += now_s() - ta;
             if (!ok || stopped) break;
             const double t1 = now_s();
+            PH_MARK(PH_OTHER);
+            g_v41_pre_scores = gt ? ch->lw_sc + (size_t)(first - s0) * c->n_routed : NULL;
+            g_v41_next_scores = !gt2 ? NULL : late ? (const float *)cc_ptr(ch->gsc2) : ch->lw_nx;
+            g_v41_next_mark = gt2 && late ? (volatile const uint32_t *)cc_ptr(ch->nxf) : NULL;
+            g_v41_next_seq = ch->nx_seq;
             moe_run_at(m, l, &m->cache[i], "layers", i, c->n_routed, c->n_activated, ch->lw_in + (size_t)(first - s0) * D, se - first,
                        ch->lw_out + (size_t)(first - s0) * D, 0);
+            g_v41_pre_scores = NULL; g_v41_next_scores = NULL; g_v41_next_mark = NULL;
             ch->host_ms += (now_s() - t1) * 1e3;
+            ph_t0_ = g_ph_live || g_php_live ? now_s() : 0;   /* moe_run_at's parts marked themselves */
             for (int c0 = first; ok && c0 < se; c0 += rows) {   /* each chunk's FFN branch into its streams */
                 const int nr = se - c0 < rows ? se - c0 : rows, lc = c0 - s0;
                 memcpy(cc_ptr(ch->routed), ch->lw_out + (size_t)lc * D, (size_t)nr * D * sizeof(float));
                 CcEw add = {CC_EW_ADD, nr * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-                ok = cc_begin() && cc_copy(ch->xs, 0, ch->lw_xs, (size_t)lc * HD, (size_t)nr * HD) &&
-                     cc_copy(ch->hpf, 0, ch->lw_hp, (size_t)lc * hr, (size_t)nr * hr) && cc_copy(ch->ds, 0, ch->lw_ds, (size_t)lc * D, (size_t)nr * D) &&
+                ok = cc_begin() &&
+                     (one || (cc_copy(ch->xs, 0, ch->lw_xs, (size_t)lc * HD, (size_t)nr * HD) &&
+                              cc_copy(ch->hpf, 0, ch->lw_hp, (size_t)lc * hr, (size_t)nr * hr) && cc_copy(ch->ds, 0, ch->lw_ds, (size_t)lc * D, (size_t)nr * D))) &&
                      cc_ops()->ew(ch->br, ch->routed, ch->ds, NULL, NULL, &add) && v41u_post(ch, m, ch->hpf, nr) &&
-                     cc_copy(ch->lw_xs, (size_t)lc * HD, ch->xs, 0, (size_t)nr * HD) && cc_submit(1);
+                     ((one && !last) || cc_copy(ch->lw_xs, (size_t)lc * HD, ch->xs, 0, (size_t)nr * HD));
+                PH_MARK(PH_CENQ);
+                ok = ok && cc_submit(!(v41u_sum_nowait() && se - first <= rows && i + 1 < L));
+                PH_MARK(PH_CWAIT);
             }
+            live = one;
         }
         /* the segment's streams and mixes (every row's, or the prompt's last) and, after the last
          * one, what the host's state gets back */

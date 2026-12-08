@@ -293,10 +293,14 @@ ld2_glm53() {
                                             $PY tools/make_edge_tiny_tokenizer.py --vocab-size 128 ./glm53_l6_serve > /dev/null; }
   local ids F="--model glm53_l6s-i4" G="GLM53_BITS=32 USAGE_SAVE=0" s
   local M="--model glm53_mm_tiny --ids 103,117,268,268,268,268,120,121 --patches glm53_mm_tiny/patches.f32 --grid 4x4"
+  # the MLA latent mirror in float32 (COLI_VK_KV16=0): the CPU's bits on both devices; the
+  # float16 default in the gate after the splits
+  local -x COLI_VK_KV16=0
   ids=$($PY -c "print(','.join(str((i*37+5)%120+2) for i in range(100)))")
   for s in "2 2" "3 3" "1 5" "4 1"; do
     ld2_mla glm53 "ld2 glm53 ${s/ / + }" ${s% *} ${s#* } $G -- $F --ids $ids --greedy 6
   done
+  LOGITS_TOL=1e-3 ld2_mla glm53 "ld2 glm53 2 + 2, float16 latent" 2 2 $G COLI_VK_KV16=1 -- $F --ids $ids --greedy 6
   ld2_mla glm53 "ld2 glm53 decode" 3 3 $G -- $F --ids 5,7,9,11,13,17,19,23 --greedy 8
   ld2_mla glm53 "ld2 glm53 4-bit trunk" 2 3 GLM53_BITS=4 USAGE_SAVE=0 -- $F --ids $ids --greedy 4
   ld2_mla glm53 "ld2 glm53 chain chunks of 3" 2 2 $G COLI_VK_CHAIN_ROWS=3 -- $F --ids $ids --greedy 4

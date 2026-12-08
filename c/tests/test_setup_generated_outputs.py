@@ -102,6 +102,19 @@ class GeneratedOutputReadinessTests(unittest.TestCase):
         self.assertTrue(setup_download.is_complete(str(self.model)))
         self.assertTrue(setup_flow.config_ready(self.cfg))
 
+    def test_engine_history_grown_by_runs_keeps_the_install_ready(self):
+        # #3211: a repository's .coli_usage, then the engine's own after it ran.
+        usage = self.model / ".coli_usage"
+        usage.write_bytes(b"\0" * 64)
+        manifest = json.loads((self.model / setup_download.MANIFEST).read_text())
+        manifest["files"].append({"path": ".coli_usage", "size": 64})
+        (self.model / setup_download.MANIFEST).write_text(json.dumps(manifest))
+        self.assertTrue(setup_flow.config_ready(self.cfg))
+        usage.write_bytes(b"\1" * 97)
+        self.assertTrue(setup_flow.config_ready(self.cfg))
+        usage.unlink()
+        self.assertFalse(setup_flow.config_ready(self.cfg))
+
     def test_missing_generated_tokenizer_is_not_ready(self):
         (self.model / "tokenizer.json").unlink()
         self.assertTrue(setup_download.is_complete(str(self.model)))

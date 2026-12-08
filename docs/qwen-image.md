@@ -89,12 +89,33 @@ tensors, and a Turbo one by `turbo` in its name (`--variant turbo|base` when the
 name does not say). ComfyUI's copy of the VAE (Comfy-Org) is laid out otherwise
 and is refused with the name of the one to use.
 
-The transformer's and the text encoder's matrices stay in the file's blocks
-(Q2_K to Q6_K, IQ4_XS and the others under 8 bits a weight) and are decoded
-while the products run, so in RAM they weigh what they weigh on disk; Q8_0, F16
-and BF16 matrices become int8 rows, as the checkpoint's bf16 ones do (smaller
-than Q8_0's 8.5 bits a weight, and nothing to decode). `COLI_IMG_NATIVE=0`
-makes every type int8 rows.
+With the default `COLI_IMG_BITS=8`, the loader keeps supported sub-8-bit
+weights such as Q4_K and IQ4_XS in their GGUF blocks when the row width
+allows it. The matrix kernels decode those blocks during multiplication.
+Q8_0 can also stay packed for float32 activations. With INT8 activations,
+the loader converts Q8_0 to signed INT8 rows. It uses INT8 rows for large
+F16 and BF16 matrices too. Set `COLI_IMG_NATIVE=0` to convert the packed
+matrices to INT8 rows at load time.
+
+### Metal projections (experimental)
+
+On Apple Silicon, build with `make -C c METAL=1 qwenimage` and set
+`COLI_IMG_METAL=1` to run the transformer's dense projections on Metal.
+
+```sh
+COLI_IMG_METAL=1 c/qwenimage --model ~/Models/Qwen-Image-2.1-Turbo \
+  --prompt "a red fox in the snow, photograph" --width 512 --height 512 \
+  --steps 8 --seed 42 --out fox.png
+```
+
+The Metal kernel reads Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS weights
+in their GGUF layout. For signed INT8 rows, the input and output widths must
+both be multiples of 32. Both kernels take float32 activations in batches
+of more than eight rows. The engine reports the total GPU projection count
+and how many of those projections used GGUF blocks.
+
+The CPU handles other block types, smaller batches, attention, the text encoder
+and the VAE. Metal's accumulation order can change the last bits of the result.
 
 ### What the files give
 
@@ -335,6 +356,40 @@ since the engine draws one image at a time. `GET /v1/models` marks the model
 with `"capabilities": ["image_generation"]` and its size rules;
 `/v1/chat/completions` answers 400 and points to the images endpoint.
 
+## Edit one reference image
+
+Install Pillow in the Python environment that runs `coli`. Pass a PNG,
+JPEG, or WebP reference with `--image`. Colibri resizes it once for the
+text encoder and the DiT. Use the generation options above for output
+size, steps, and seed.
+
+```sh
+coli run --model ~/Models/Qwen-Image-2.1 --image fox.png --size 1024x576 \
+  --seed 42 --out edited.png "Give the fox a blue scarf"
+```
+
+Check `GET /v1/models` for `image_editing`. The server advertises it when
+the model supports edits and the server can import Pillow. Send the
+generation fields to `POST /v1/images/edits` as JSON, plus one `image`
+string containing the file bytes as base64 or an image data URL such as
+`data:image/png;base64,...`. The default body limit is 4 MiB. Set
+`COLI_MAX_BODY` in bytes to change it. Leave `mask` and `strength` out of
+the request.
+
+```sh
+python3 -c 'import base64, json; print(json.dumps({
+    "model": "qwen-image-2.1-colibri",
+    "prompt": "Give the fox a blue scarf",
+    "image": base64.b64encode(open("fox.png", "rb").read()).decode("ascii"),
+    "size": "1024x576",
+    "seed": 42,
+}))' | curl -fsS http://127.0.0.1:8000/v1/images/edits \
+  -H 'Content-Type: application/json' --data-binary @-
+```
+
+Read the PNG from `data[0].b64_json` and the generation metadata from
+`colibri`. Set `"stream": true` for `image_edit.*` events.
+
 ## Timings
 
 Measured on a server with 8 Zen 4 cores (AVX-512, 8 OpenMP threads), 768x512,
@@ -419,6 +474,34 @@ time in the attention (the image tokens over each other, 4096 of them), the othe
 half in the matrices. A discrete card has not been measured on this path yet; the
 matrices-one-by-one path took a 512x512 step in 4.5 s on an RTX 5060 Ti 16 GB
 (#1910), the attention still on the CPU.
+
+### CUDA
+
+A `make qwenimage CUDA=1` build runs the transformer on the CUDA card by itself (`COLI_CUDA=0` or
+`COLI_CUDA_CHAIN=0` keeps the CPU's): `qwenimage_cuchain.h` is the Vulkan chain's twin on the CUDA ops,
+every block of a step on the card with the image rows resident from `img_in` to `proj_out`. The products
+are the chain's matmul on the weights as the file holds them (a GGUF's blocks through the backend's f16
+tensor-core tiles, int8 rows, bf16, f32), the attention the chain's full attention (`cc_attn_full`: every
+image row of a head over the prompt's keys and the image's, f16 `mma.sync`, the softmax online in float),
+and the VAE decodes there too (`qwenimage_vae_cu.h`: the same taps and GEMMs as on Vulkan). The prompt's
+prefix through the blocks and the timestep's modulation use the transformer's matrices on the card as well
+(at 1024x1024 the encoding 8.1 -> 7.3 s, the eight steps 17.3 -> 15.9 s); the text encoder stays on the CPU
+(on the card it saved nothing measurable). The whole
+transformer stays on the card or the CPU runs it: a card without room for every block and a 1024x1024
+step's buffers says so at the start (the Q4_K_M GGUF's is 4.1 GB, the int8 checkpoint's 7.1).
+
+Measured on an RTX PRO 4000 (24 GB, 70 W) with the Turbo Q4_K_M GGUF and the Qwen3-VL-8B UD-Q4_K_XL text
+encoder, 8 steps, one `qwenimage` run (load included):
+
+| | 512x512 | 1024x1024 |
+|---|---|---|
+| CPU (the same machine's 14 cores) | 96 s, 10.1 s a step | |
+| Vulkan, the chain | 15.2 s, 0.58 s a step | 46.6 s, 4.2 s a step, VAE 4.3 s |
+| CUDA | 12.1 s, 0.41 s a step | 23.7 s, 1.59 s a step, VAE 3.4 s |
+
+Against the CPU's 512x512 picture the CUDA one scores 29.4 dB and the Vulkan one 29.8 (the device sums in
+other orders and the products take f16 operands, and eight steps carry that on); by eye they cannot be
+told apart. The VAE on the card gives the CPU's pixels within one in 255 (95.9 dB).
 
 Every stage of the engine is checked against the diffusers pipeline: on the
 real checkpoint in f32 the text encoder, all eight denoising steps and the VAE

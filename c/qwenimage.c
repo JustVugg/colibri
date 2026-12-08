@@ -53,6 +53,12 @@
 #include "tok.h"
 #include "qwen38_nfc.h"
 #include "qi_gemm.h"
+#ifdef COLI_METAL
+#include "qwen36_gpu.h"  /* shared Metal projection kernels */
+static int g_metal_ready;
+static unsigned long long g_metal_calls, g_metal_gg_calls;
+static q36_tensor *g_metal_input, *g_metal_output;
+#endif
 #include "serve_poll.h"
 #if defined(__has_include)
 #if __has_include("qwenimage_vae.h")
@@ -66,6 +72,10 @@
  * tokens of a product in one call. One command buffer: main thread only. */
 #include "backend_vulkan.h"
 static int g_vk_ready, g_vk_tried;
+#endif
+#ifdef COLI_CUDA
+/* CUDA=1: the DiT's every block a step on the card (qwenimage_cuchain.h; COLI_CUDA=0 keeps the CPU's) */
+#include "backend_cuda.h"
 #endif
 
 static double now_s(void) { return compat_now_s(); }
@@ -154,8 +164,36 @@ typedef struct {
     int gpu;        /* may run on the GPU (COLI_VULKAN): the DiT's matrices */
     void *vk;       /* its device copy, made on first use */
     int vk_off;     /* the upload failed: this one stays on the CPU */
+    void *cu;       /* its CUDA copy (qwenimage_cuchain.h), made when the chain starts or at its first product there */
+    int cu_off;     /* the card refused it, or the backend does not take its type: the CPU's */
+#ifdef COLI_METAL
+    q36_tensor *metal_weight, *metal_scale;
+#endif
     QiGG gg;        /* QI_GG: the file's rows (m.w points here) */
 } Lin;
+
+static void lin_alloc_i8(Lin *l, int N, int K, int device){
+    size_t bytes = (size_t)N * K;
+    l->m.fmt = QI_I8;
+#ifdef COLI_METAL
+    if (device && g_metal_ready && N % 32 == 0 && K % 32 == 0) {
+        l->metal_weight = q36_tensor_new(bytes);
+        l->metal_scale = q36_tensor_new((size_t)N * sizeof(float));
+        if (l->metal_weight && l->metal_scale) {
+            /* Quantize directly into shared storage. CPU fallback reads these same bytes. */
+            l->m.w = q36_tensor_data(l->metal_weight);
+            l->m.sc = q36_tensor_data(l->metal_scale);
+            return;
+        }
+        q36_tensor_free(l->metal_weight); l->metal_weight = NULL;
+        q36_tensor_free(l->metal_scale); l->metal_scale = NULL;
+    }
+#else
+    (void)device;
+#endif
+    l->m.w = l->own = xmalloc(bytes);
+    l->m.sc = l->own_sc = fmalloc(N);
+}
 
 static st_tensor *need_tensor(shards *S, const char *name, int64_t n0, int64_t n1){
     st_tensor *t = st_find(S, name);
@@ -187,7 +225,7 @@ static int qi_load_threads(void){
 
 /* An f32 matrix into the storage bits asks for (8 = int8 rows, 16 = bf16, 32 = f32);
  * tmp becomes the matrix's or is freed. */
-static void lin_from_f32(Lin *out, float *tmp, int N, int K, int bits){
+static void lin_from_f32(Lin *out, float *tmp, int N, int K, int bits, int device){
     memset(out, 0, sizeof *out);
     out->m.N = N; out->m.K = K;
     if (bits == 32) {
@@ -202,11 +240,9 @@ static void lin_from_f32(Lin *out, float *tmp, int N, int K, int bits){
         free(tmp);
         out->m.fmt = QI_BF16; out->m.w = out->own = b;
     } else {
-        int8_t *q = xmalloc((size_t)N * K);
-        float *sc = fmalloc(N);
-        qi_quantize_i8(tmp, N, K, q, sc);
+        lin_alloc_i8(out, N, K, device);
+        qi_quantize_i8(tmp, N, K, (int8_t *)out->m.w, (float *)out->m.sc);
         free(tmp);
-        out->m.fmt = QI_I8; out->m.w = out->own = q; out->m.sc = out->own_sc = sc;
     }
 }
 
@@ -260,7 +296,7 @@ static int qi_gg_keep(int gt, int K){
 static int g_lin_gg, g_lin_conv;   /* matrices kept in the file's blocks, and converted (the load's line) */
 
 /* bits: 8 = int8 rows, 16 = bf16, 32 = f32. Small matrices ask for 32. */
-static void lin_load(shards *S, const char *name, int N, int K, int bits, Lin *out){
+static void lin_load_storage(shards *S, const char *name, int N, int K, int bits, Lin *out, int device){
     st_tensor *t = need_tensor(S, name, N, K);
     if (st_is_ggml(t->dtype)) {
         const int gt = st_ggml_type(t->dtype);
@@ -270,9 +306,17 @@ static void lin_load(shards *S, const char *name, int N, int K, int bits, Lin *o
                     name, gt, gt < GQ_TYPE_MAX ? gq_type_name(gt) : "?", N, K);
             exit(1);
         }
-        uint8_t *raw = xmalloc((size_t)t->nbytes);
-        st_read_raw_cap(S, name, raw, t->nbytes, 1);
         if (bits == 8 && g_native && qi_gg_keep(gt, K)) {
+            memset(out, 0, sizeof *out);
+            uint8_t *raw = NULL;
+#ifdef COLI_METAL
+            if (device && g_metal_ready && q36_gq_row_bytes(gt, K) == (uint64_t)rb) {
+                out->metal_weight = q36_tensor_new((size_t)t->nbytes);
+                if (out->metal_weight) raw = q36_tensor_data(out->metal_weight);
+            }
+#endif
+            if (!raw) raw = out->own = xmalloc((size_t)t->nbytes);
+            st_read_raw_cap(S, name, raw, t->nbytes, 1);
             /* the file's rows, and the int8 scale of each decoded row (qi_quantize_i8's) */
             float *sc = fmalloc(N), *row = fmalloc(K);
             for (int n = 0; n < N; n++) {
@@ -282,18 +326,19 @@ static void lin_load(shards *S, const char *name, int N, int K, int bits, Lin *o
                 sc[n] = am > 1e-12f ? am / 127.f : 1.f;
             }
             free(row);
-            memset(out, 0, sizeof *out);
             out->m.N = N; out->m.K = K; out->m.fmt = QI_GG;
             out->gg = (QiGG){ raw, rb, gt, qi_gg_decode };
-            out->m.w = &out->gg; out->own = raw; out->m.sc = out->own_sc = sc;
+            out->m.w = &out->gg; out->m.sc = out->own_sc = sc;
             #pragma omp atomic
             g_lin_gg++;
             return;
         }
+        uint8_t *raw = xmalloc((size_t)t->nbytes);
+        st_read_raw_cap(S, name, raw, t->nbytes, 1);
         float *tmp = fmalloc((size_t)N * K);
         for (int n = 0; n < N; n++) qi_gg_decode(gt, raw + (int64_t)n * rb, tmp + (int64_t)n * K, K);
         free(raw);
-        lin_from_f32(out, tmp, N, K, bits);
+        lin_from_f32(out, tmp, N, K, bits, device);
         #pragma omp atomic
         g_lin_conv++;
         return;
@@ -304,16 +349,18 @@ static void lin_load(shards *S, const char *name, int N, int K, int bits, Lin *o
         st_read_raw_cap(S, name, raw, (int64_t)N * K * 2, 1);
         memset(out, 0, sizeof *out);
         out->m.N = N; out->m.K = K;
-        int8_t *q = xmalloc((size_t)N * K);
-        float *sc = fmalloc(N);
-        qi_quantize_i8_bf16(raw, N, K, q, sc);
+        lin_alloc_i8(out, N, K, device);
+        qi_quantize_i8_bf16(raw, N, K, (int8_t *)out->m.w, (float *)out->m.sc);
         free(raw);
-        out->m.fmt = QI_I8; out->m.w = out->own = q; out->m.sc = out->own_sc = sc;
         return;
     }
     float *tmp = fmalloc((size_t)N * K);
     st_read_f32_cap(S, name, tmp, (int64_t)N * K, 1);
-    lin_from_f32(out, tmp, N, K, bits);
+    lin_from_f32(out, tmp, N, K, bits, device);
+}
+
+static void lin_load(shards *S, const char *name, int N, int K, int bits, Lin *out){
+    lin_load_storage(S, name, N, K, bits, out, 0);
 }
 /* The load's line: the storage of the matrices just loaded (and the counters reset). */
 static const char *qi_storage(int bits){
@@ -327,15 +374,22 @@ static const char *qi_storage(int bits){
 }
 
 static void lin_free(Lin *l){
+#ifdef COLI_METAL
+    q36_tensor_free(l->metal_weight);
+    q36_tensor_free(l->metal_scale);
+#endif
 #ifdef COLI_VULKAN
     if (l->vk) coli_vk_tensor_free((ColiVkTensor *)l->vk);
+#endif
+#ifdef COLI_CUDA
+    if (l->cu) coli_cuda_tensor_free((ColiCudaTensor *)l->cu);
 #endif
     free(l->own); free(l->own_sc); memset(l, 0, sizeof *l);
 }
 static size_t lin_bytes(const Lin *l){
     size_t e = l->m.fmt == QI_F32 ? 4 : l->m.fmt == QI_BF16 ? 2 : 1;
     size_t w = l->m.fmt == QI_GG ? (size_t)l->m.N * (size_t)l->gg.rb : (size_t)l->m.N * l->m.K * e;
-    return w + (l->own_sc ? (size_t)l->m.N * 4 : 0);
+    return w + (l->m.sc ? (size_t)l->m.N * 4 : 0);
 }
 static float *vec_load(shards *S, const char *name, int n){
     need_tensor(S, name, n, 1);
@@ -375,9 +429,58 @@ static int qi_vk_linear(float *y, const float *x, int M, const Lin *l){
 
 /* QWENIMAGE_PROF=1: where a step's time goes (linears, attention, the rest) */
 static int g_prof; static double g_t_lin, g_t_att;
+
+#ifdef COLI_METAL
+static int qi_metal_reserve(q36_tensor **tensor, size_t bytes){
+    if (q36_tensor_bytes(*tensor) >= bytes) return 1;
+    q36_tensor_free(*tensor);
+    *tensor = q36_tensor_new(bytes);
+    return *tensor != NULL;
+}
+
+static int qi_metal_linear(float *y, const float *x, int M, const Lin *l){
+    if (!g_metal_ready || !l->metal_weight || M <= 8) return 0;
+#ifdef _OPENMP
+    if (omp_in_parallel()) return 0;
+#endif
+    size_t xbytes = (size_t)M * l->m.K * sizeof(float);
+    size_t ybytes = (size_t)M * l->m.N * sizeof(float);
+    if (!qi_metal_reserve(&g_metal_input, xbytes) || !qi_metal_reserve(&g_metal_output, ybytes)) return 0;
+    memcpy(q36_tensor_data(g_metal_input), x, xbytes);
+    int packed = l->m.fmt == QI_GG;
+    int ok = packed ? q36_dot_gq(g_metal_output, g_metal_input, l->metal_weight, l->gg.gt, 1.f, M, l->m.K, l->m.N)
+                    : q36_dot_i8(g_metal_output, g_metal_input, l->metal_weight, l->metal_scale, M, l->m.K, l->m.N);
+    if (!ok || !q36_gpu_sync()) {
+        fprintf(stderr, "[Metal] qwenimage: projection dispatch failed; using CPU for later projections\n");
+        g_metal_ready = 0;
+        return 0;
+    }
+    memcpy(y, q36_tensor_data(g_metal_output), ybytes);
+    g_metal_calls++;
+    if (packed) g_metal_gg_calls++;
+    return 1;
+}
+
+static void qi_metal_cleanup(void){
+    q36_tensor_free(g_metal_input);
+    q36_tensor_free(g_metal_output);
+    q36_gpu_cleanup();
+}
+#endif
+
+#ifdef COLI_CUDA
+static int qcc_linear(float *y, const float *x, int M, const Lin *l);   /* qwenimage_cuchain.h: a product on the CUDA card */
+#endif
 static inline void linear(float *y, const float *x, int M, const Lin *l){
     double t0 = g_prof ? now_s() : 0;
-    if (!qi_vk_linear(y, x, M, l)) {
+#ifdef COLI_CUDA
+    if (qcc_linear(y, x, M, l)) { if (g_prof) g_t_lin += now_s() - t0; return; }
+#endif
+    if (!qi_vk_linear(y, x, M, l)
+#ifdef COLI_METAL
+        && !qi_metal_linear(y, x, M, l)
+#endif
+    ) {
         if (g_act8 && l->act8 && (l->m.fmt == QI_I8 || l->m.fmt == QI_GG)) qi_gemm_act8(y, l->m.N, x, l->m.K, M, &l->m, NULL);
         else qi_gemm(y, x, M, &l->m, NULL);
     }
@@ -747,6 +850,9 @@ static void dit_config(Dit *d, const char *model){
 #ifdef COLI_VULKAN
 static void qic_plan(Dit *d);   /* qwenimage_chain.h: the blocks the device keeps */
 #endif
+#ifdef COLI_CUDA
+static void qcc_plan(Dit *d);   /* qwenimage_cuchain.h: the CUDA chain, its weights up */
+#endif
 static void dit_load(Dit *d, const char *model){
     if (d->loaded) return;
     char dir[2048]; qi_part(model, "transformer", dir, sizeof dir);
@@ -772,13 +878,13 @@ static void dit_load(Dit *d, const char *model){
         DitBlock *B = &d->B[l];
         char n[256];
 #define BN(s) (snprintf(n, sizeof n, "transformer_blocks.%d.%s", l, s), n)
-        lin_load(&S, BN("attn.to_q.weight"), D, D, g_bits, &B->q);
-        lin_load(&S, BN("attn.to_k.weight"), D, D, g_bits, &B->k);
-        lin_load(&S, BN("attn.to_v.weight"), D, D, g_bits, &B->v);
-        lin_load(&S, BN("attn.to_out.0.weight"), D, D, g_bits, &B->o);
-        lin_load(&S, BN("img_mlp.gate_layer.weight"), d->mlp, D, g_bits, &B->gate);
-        lin_load(&S, BN("img_mlp.proj.weight"), d->mlp, D, g_bits, &B->proj);
-        lin_load(&S, BN("img_mlp.out.weight"), D, d->mlp, g_bits, &B->out);
+        lin_load_storage(&S, BN("attn.to_q.weight"), D, D, g_bits, &B->q, 1);
+        lin_load_storage(&S, BN("attn.to_k.weight"), D, D, g_bits, &B->k, 1);
+        lin_load_storage(&S, BN("attn.to_v.weight"), D, D, g_bits, &B->v, 1);
+        lin_load_storage(&S, BN("attn.to_out.0.weight"), D, D, g_bits, &B->o, 1);
+        lin_load_storage(&S, BN("img_mlp.gate_layer.weight"), d->mlp, D, g_bits, &B->gate, 1);
+        lin_load_storage(&S, BN("img_mlp.proj.weight"), d->mlp, D, g_bits, &B->proj, 1);
+        lin_load_storage(&S, BN("img_mlp.out.weight"), D, d->mlp, g_bits, &B->out, 1);
         B->q.act8 = B->k.act8 = B->v.act8 = B->o.act8 = B->gate.act8 = B->proj.act8 = B->out.act8 = 1;
         B->q.gpu = B->k.gpu = B->v.gpu = B->o.gpu = B->gate.gpu = B->proj.gpu = B->out.gpu = 1;
         B->nq = vec_load(&S, BN("attn.norm_q.weight"), d->hd);
@@ -795,6 +901,9 @@ static void dit_load(Dit *d, const char *model){
     fprintf(stderr, "[qwenimage] transformer: %d blocks, %.2f GB resident (%s), %.1f s\n",
             d->layers, (bytes + lin_bytes(&d->mod) + lin_bytes(&d->txt1) + lin_bytes(&d->txt2)) / 1e9,
             qi_storage(g_bits), now_s() - t0);
+#ifdef COLI_CUDA
+    qcc_plan(d);   /* the CUDA chain first: a build with Vulkan too then keeps its device for the rest */
+#endif
 #ifdef COLI_VULKAN
     /* after the DiT's weights, once: a missing device costs one line */
     if (!g_vk_tried) {
@@ -1008,6 +1117,12 @@ static void dit_step_free(DitStep *s){
     free(s->kbuf); free(s->vbuf); free(s->cs); free(s->sn); free(s->x); scratch_free(&s->w);
 }
 
+#ifdef COLI_CUDA
+#include "qwenimage_cuchain.h"   /* a CUDA build: every block of a step on the CUDA device */
+#ifdef QI_HAVE_VAE
+#include "qwenimage_vae_cu.h"    /* and the VAE decoder after it */
+#endif
+#endif
 #ifdef COLI_VULKAN
 #include "qwenimage_chain.h"   /* COLI_VK_CHAIN: every block of a step on the device */
 #ifdef QI_HAVE_VAE
@@ -1018,6 +1133,9 @@ static void dit_step_free(DitStep *s){
 /* The VAE decode: on the device when the transformer's chain runs, else (or when the
  * device's decode fails) the CPU's. */
 static int qi_vae_decode(QiVae *v, const float *z, int h, int w, uint8_t *rgba, float *out_f){
+#ifdef COLI_CUDA
+    if (g_qcc.on && !g_qcc.failed && qcv_decode(v, z, h, w, rgba, out_f) == 0) return 0;
+#endif
 #ifdef COLI_VULKAN
     if (g_qic_on > 0 && !g_qic.failed && !g_qic.streamed && qvv_decode(v, z, h, w, rgba, out_f) == 0) return 0;
 #endif
@@ -1025,6 +1143,9 @@ static int qi_vae_decode(QiVae *v, const float *z, int h, int w, uint8_t *rgba, 
 }
 #endif
 static void dit_forward(Dit *d, const Prefix *p, DitStep *s, const float *lat, float t, float *out){
+#ifdef COLI_CUDA
+    if (qcc_forward(d, p, s, lat, t, out)) return;
+#endif
 #ifdef COLI_VULKAN
     if (qic_forward(d, p, s, lat, t, out)) return;
 #endif
@@ -1582,9 +1703,74 @@ static void send_error(const char *id, const char *m){
     fflush(stdout);
 }
 
+static int engine_edit_supported(Engine *e){
+#ifdef QI_HAVE_VAE
+    if (!te_image_supported(&e->te, e->model)) return 0;
+    char dir[2100]; qi_part(e->model, "vae", dir, sizeof dir);
+    return qie_supported(dir, e->dit.in_ch);
+#else
+    (void)e;
+    return 0;
+#endif
+}
+
+static int serve_reference(jval *j, int supported, QiReference *ref, char *msg, size_t msgn){
+    jval *path = json_get(j, "reference_path");
+    jval *w = json_get(j, "reference_width"), *h = json_get(j, "reference_height");
+    if (!path && !w && !h) return 0;
+    if (!supported) {
+        snprintf(msg, msgn, "the image engine does not support reference-image edits");
+        return -1;
+    }
+#ifdef QI_HAVE_VAE
+    if (!path || path->t != J_STR || !*path->str || !w || w->t != J_NUM || !h || h->t != J_NUM ||
+        !(w->num >= 32 && w->num <= 2048 && h->num >= 32 && h->num <= 2048) ||
+        w->num != floor(w->num) || h->num != floor(h->num) ||
+        !reference_size((int)w->num, (int)h->num)) {
+        snprintf(msg, msgn, "the reference requires a private file and valid RGBA8 dimensions");
+        return -1;
+    }
+    /* Only the local protocol names a file. The HTTP gateway passes a private
+     * file of decoded pixels and never passes a path supplied by a client. */
+    size_t bytes = (size_t)w->num * (size_t)h->num * 4;
+    int flags = COMPAT_O_RDONLY;
+#ifdef O_NONBLOCK
+    flags |= O_NONBLOCK;
+#endif
+    int fd = open(path->str, flags);
+    struct stat sb;
+    if (fd < 0 || fstat(fd, &sb) || !S_ISREG(sb.st_mode) || (uint64_t)sb.st_size != bytes) {
+        if (fd >= 0) close(fd);
+        snprintf(msg, msgn, "the reference file must contain exactly %zu RGBA8 bytes", bytes);
+        return -1;
+    }
+    uint8_t *pixels = xmalloc(bytes);
+    size_t done = 0;
+    while (done < bytes) {
+        ssize_t n = read(fd, pixels + done, bytes - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += (size_t)n;
+    }
+    close(fd);
+    if (done != bytes) {
+        free(pixels);
+        snprintf(msg, msgn, "could not read all reference pixels");
+        return -1;
+    }
+    *ref = (QiReference){ pixels, (int)w->num, (int)h->num };
+    return 0;
+#else
+    (void)ref;
+    return -1;
+#endif
+}
+
 static int serve_loop(Engine *e, int dw, int dh, int dsteps){
+    int edit_supported = engine_edit_supported(e);
     printf("READY {\"model\":\"qwen-image-2.1\",\"default_width\":%d,\"default_height\":%d,\"default_steps\":%d,"
-           "\"min_side\":256,\"max_side\":2048,\"multiple\":32}\n", dw, dh, dsteps);
+           "\"min_side\":256,\"max_side\":2048,\"multiple\":32%s}\n", dw, dh, dsteps,
+           edit_supported ? ",\"supports_image_edits\":true" : "");
     fflush(stdout);
     char *line;
     for (;;) {
@@ -1602,15 +1788,18 @@ static int serve_loop(Engine *e, int dw, int dh, int dsteps){
         const char *prompt = j && (v = json_get(j, "prompt")) && v->t == J_STR ? v->str : NULL;
         int w = (int)jnum(j, "width", dw), h = (int)jnum(j, "height", dh), steps = (int)jnum(j, "steps", dsteps);
         uint64_t seed = (uint64_t)jnum(j, "seed", (double)(time(NULL) & 0x7fffffff));
+        QiReference ref = {0};
         if (!j) send_error(id, "bad GEN line (not JSON)");
         else if (!prompt || !*prompt) send_error(id, "empty prompt");
         else if (check_size(w, h, steps, msg, sizeof msg)) send_error(id, msg);
+        else if (serve_reference(j, edit_supported, &ref, msg, sizeof msg)) send_error(id, msg);
         else {
             g_cancel_pending = 0;
             uint8_t *rgba = xmalloc((size_t)w * h * 4);
             double tm[3];
             Progress pg = { id, serve_cancelled, (int)jnum(j, "preview", 0) };
-            if (engine_generate(e, prompt, w, h, steps, seed, rgba, tm, &pg, msg, sizeof msg, NULL)) send_error(id, msg);
+            if (engine_generate(e, prompt, w, h, steps, seed, rgba, tm, &pg, msg, sizeof msg,
+                                ref.pixels ? &ref : NULL)) send_error(id, msg);
             else {
                 printf("IMAGE {\"id\":\""); json_escape_out(id);
                 printf("\",\"width\":%d,\"height\":%d,\"channels\":4,\"bytes\":%lld,\"seed\":%llu,\"steps\":%d,"
@@ -1622,6 +1811,7 @@ static int serve_loop(Engine *e, int dw, int dh, int dsteps){
             }
             free(rgba);
         }
+        free((void *)ref.pixels);
         if (j) json_free(j);
         free(arena); free(line);
     }
@@ -1911,7 +2101,17 @@ static int run_oracle(Engine *e, const char *refdir){
 
 /* Once, at the end: how many products the GPU actually took, so a run that
  * asked for Vulkan and quietly stayed on the CPU says so. */
-static void qi_vk_report(void){
+static void qi_gpu_report(void){
+#ifdef COLI_CUDA
+    qcc_report();
+#ifdef QI_HAVE_VAE
+    if (g_qcv.decodes) fprintf(stderr, "[CUDA] qwenimage vae: %llu decodes on the device\n", g_qcv.decodes);
+#endif
+#endif
+#ifdef COLI_METAL
+    if (g_metal_ready || g_metal_calls)
+        fprintf(stderr, "[Metal] qwenimage: %llu DiT projections on the GPU (%llu from GGUF blocks)\n", g_metal_calls, g_metal_gg_calls);
+#endif
 #ifdef COLI_VULKAN
     if (g_vk_ready) fprintf(stderr, "[VK] qwenimage: %llu matmuls on the GPU\n", coli_vk_matmul_calls());
     qic_report();
@@ -1931,9 +2131,11 @@ static void usage(void){
         "       COLI_IMG_NATIVE=0  a GGUF's block types (Q2_K..Q6_K, IQ*) as int8 rows too (default: the file's blocks)\n"
         "       COLI_IMG_TE=resident|stage  keep the text encoder loaded between prompts (serve default: resident)\n"
         "       COLI_IMG_LOAD_THREADS=n  layers loaded at once (default 4)\n"
+        "       COLI_IMG_METAL=1 (a METAL=1 build): DiT projections with int8 rows or native GGUF blocks and f32 activations on Apple GPUs\n"
         "       COLI_VK_QI_RESIDENT=n  transformer blocks kept on the GPU (default: what its free memory holds)\n"
         "       COLI_VULKAN=1 (a VK=1 build): the transformer on the GPU; COLI_VK_CHAIN=0 keeps each step's blocks\n"
-        "                    off the device chain (the matrices one by one)\n");
+        "                    off the device chain (the matrices one by one)\n"
+        "       a CUDA=1 build: every block of a step on the CUDA device; COLI_CUDA=0 or COLI_CUDA_CHAIN=0 keeps the CPU's\n");
 }
 
 int main(int argc, char **argv){
@@ -1979,10 +2181,25 @@ int main(int argc, char **argv){
     if (g_act8 && a8 && *a8 == '1') fprintf(stderr, "[qwenimage] COLI_IMG_ACT8 needs VNNI; this build has none, staying on f32 activations\n");
     g_act8 = 0;
 #endif
+    const char *metal = getenv("COLI_IMG_METAL");
+    if (metal && !strcmp(metal, "1")) {
+#ifdef COLI_METAL
+        if (g_bits == 8 && !g_act8 && q36_gpu_init()) {
+            q36_gpu_set_exact(0); /* the batched matrix kernel, with f32 accumulation */
+            g_metal_ready = 1;
+            atexit(qi_metal_cleanup);
+            fprintf(stderr, "[Metal] qwenimage: DiT projections on %s\n", q36_gpu_device_name());
+        } else {
+            fprintf(stderr, "[Metal] qwenimage: Metal projections need COLI_IMG_BITS=8, f32 activations and a usable GPU\n");
+        }
+#else
+        fprintf(stderr, "[qwenimage] COLI_IMG_METAL needs a METAL=1 build\n");
+#endif
+    }
     if (!seed_set && !serve && !ref) seed = (uint64_t)time(NULL);
     static Engine e;
     engine_init(&e, model);
-    if (ref) { int rc = run_oracle(&e, ref); qi_vk_report(); return rc; }
+    if (ref) { int rc = run_oracle(&e, ref); qi_gpu_report(); return rc; }
     if (getenv("QWENIMAGE_PRINT_TOKENS")) {          /* tokenizer check against the processor */
         int n, drop; int *ids = te_encode_prompt(&e.te, prompt ? prompt : "", &n, &drop);
         printf("drop %d ids", drop);
@@ -1995,7 +2212,7 @@ int main(int argc, char **argv){
         te_load(&e.te, model);
         dit_load(&e.dit, model);
         int rc = serve_loop(&e, width, height, steps);
-        qi_vk_report();
+        qi_gpu_report();
         return rc;
     }
     char msg[512];
@@ -2008,6 +2225,6 @@ int main(int argc, char **argv){
     if (write_png(out, rgba, width, height)) { fprintf(stderr, "[qwenimage] cannot write %s\n", out); return 1; }
     fprintf(stderr, "[qwenimage] %s  %dx%d  %d steps  seed %llu  encode %.1f s  denoise %.1f s  decode %.1f s\n",
             out, width, height, steps, (unsigned long long)seed, tm[0], tm[1], tm[2]);
-    qi_vk_report();
+    qi_gpu_report();
     return 0;
 }

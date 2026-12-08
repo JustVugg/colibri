@@ -30,6 +30,14 @@
 #if defined(__AVX2__) || defined(__F16C__)
 #include <immintrin.h>
 #endif
+#if defined(_MSC_VER) && defined(__AVX2__)
+#ifndef __FMA__
+#define __FMA__ 1
+#endif
+#ifndef __F16C__
+#define __F16C__ 1
+#endif
+#endif
 /* AVX-512 with VNNI (vpdpbusd: four u8 x s8 products into an int32 lane) and VBMI
  * (vpmultishiftqb: bytes from arbitrary bit offsets), as on Zen 4 and Ice Lake on.
  * The kernels under it give the AVX2 kernels' bits: the same int32 lanes, the same
@@ -91,7 +99,7 @@ enum {
     GQ_IQ3_XXS = 18, GQ_IQ1_S = 19, GQ_IQ4_NL = 20, GQ_IQ3_S = 21, GQ_IQ2_S = 22,
     GQ_IQ4_XS = 23, GQ_I8 = 24, GQ_I16 = 25, GQ_I32 = 26, GQ_I64 = 27,
     GQ_F64 = 28, GQ_IQ1_M = 29, GQ_BF16 = 30, GQ_TQ1_0 = 34, GQ_TQ2_0 = 35,
-    GQ_MXFP4 = 39, GQ_NVFP4 = 40, GQ_Q1_0 = 41, GQ_Q2_0 = 42, GQ_MXFP8 = 43, GQ_TYPE_MAX = 44
+    GQ_MXFP4 = 39, GQ_NVFP4 = 40, GQ_Q1_0 = 41, GQ_Q2_0 = 42, GQ_MXFP8 = 43, GQ_F8_E4M3 = 44, GQ_TYPE_MAX = 45
 };
 
 typedef struct { const char *name; int blck; int bytes; int supported; } gq_type_info;
@@ -133,6 +141,7 @@ static const gq_type_info GQ_TYPES[GQ_TYPE_MAX] = {
     [GQ_Q1_0]    = { "Q1_0",    128, 18, 1 },
     [GQ_Q2_0]    = { "Q2_0",    64,  18, 1 },
     [GQ_MXFP8]   = { "MXFP8",   32,  33, 1 },   /* unsloth's DeepSeek V4.1 Engram tables (UD-IQ3_S, UD-Q3_K_XL and up) */
+    [GQ_F8_E4M3] = { "F8_E4M3", 32,  32, 1 },   /* the GGUF type table's 43, read as such by gguf.h (AngelSlim's Hy4 Engram table) */
 };
 
 /* Not GGUF types: a block type's rows interleaved in groups of 16 (gq_r16_*, below), made by
@@ -167,7 +176,6 @@ static inline int gq_r16_of_grown(int t) {
                  case GQ_IQ2_S: return GQ_IQ2_S_R16; case GQ_IQ3_XXS: return GQ_IQ3_XXS_R16;
                  case GQ_IQ1_S: return GQ_IQ1_S_R16; case GQ_IQ1_M: return GQ_IQ1_M_R16; default: return -1; }
 }
-static inline int gq_type_ok(int t) { return t >= 0 && t < GQ_TYPE_MAX && GQ_TYPES[t].blck > 0 && GQ_TYPES[t].supported; }
 static inline const char *gq_type_name(int t) {
     static const char *r16[] = { "Q2_0r16", "Q4_Kr16", "Q5_Kr16", "Q6_Kr16", "Q3_Kr16", "IQ4_XSr16", "Q8_0r16", "Q4_0r16", "IQ4_NLr16", "IQ3_Sr16",
                                  "IQ2_XXSr16", "IQ2_XSr16", "IQ2_Sr16", "IQ3_XXSr16", "IQ1_Sr16", "IQ1_Mr16", "Q2_Kr16", "MXFP4r16", "NVFP4r16" };
@@ -539,6 +547,11 @@ GQ_EXACT_FN static void gq_blk_mxfp8(const uint8_t *b, float *y) {
     const float d = gq_e8m0(b[0]);
     for (int j = 0; j < 32; j++) y[j] = gq_e4m3(b[1 + j]) * d;
 }
+/* plain E4M3, no block scale: the GGUF type table's 43 (gguf.h tells it from MXFP8 by its size) */
+GQ_EXACT_FN static void gq_blk_f8_e4m3(const uint8_t *b, float *y) {
+    GQ_EXACT_BEGIN
+    for (int j = 0; j < 32; j++) y[j] = gq_e4m3(b[j]);
+}
 GQ_EXACT_FN static void gq_blk_q1_0(const uint8_t *b, float *y) {
     GQ_EXACT_BEGIN
     const float d = gq_f16(gq_rd16(b)), nd = -d; const uint8_t *qs = b + 2;
@@ -566,6 +579,7 @@ static inline gq_blk_fn gq_blk_decoder(int t) {
     case GQ_TQ1_0: return gq_blk_tq1_0;   case GQ_TQ2_0: return gq_blk_tq2_0;
     case GQ_NVFP4: return gq_blk_nvfp4;   case GQ_Q1_0: return gq_blk_q1_0;
     case GQ_Q2_0: return gq_blk_q2_0;     case GQ_MXFP8: return gq_blk_mxfp8;
+    case GQ_F8_E4M3: return gq_blk_f8_e4m3;
     default: return NULL;
     }
 }
@@ -852,10 +866,6 @@ static inline __m256i gq_grid4(const uint8_t *g0, const uint8_t *g1, const uint8
 static inline __m256i gq_gather8x4(const uint8_t *grid, __m128i ix) { return _mm256_i32gather_epi64((const long long *)grid, ix, 8); }
 static inline __m256i gq_gather4x8(const uint8_t *grid, __m256i ix) { return _mm256_i32gather_epi32((const int *)grid, ix, 4); }
 /* 32 bytes -> low nibbles and high nibbles as two 32-byte vectors */
-static inline void gq_nib32(const uint8_t *p, __m256i *lo, __m256i *hi) {
-    const __m256i m = _mm256_set1_epi8(0x0F), v = _mm256_loadu_si256((const __m256i *)p);
-    *lo = _mm256_and_si256(v, m); *hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m);
-}
 /* 16 bytes -> 32 values: low nibbles then high nibbles, looked up in tab */
 static inline __m256i gq_nib16_lut(const uint8_t *p, __m128i tab) {
     const __m128i m = _mm_set1_epi8(0x0F), v = _mm_loadu_si128((const __m128i *)p);
@@ -1430,7 +1440,7 @@ GQ_EXACT_FN static void gq_ublk(int t, const uint8_t *b, int8_t *w, float *sw, f
 /* 1 if type t has an integer form (every block type does; F32/F16/BF16 do not). */
 /* MXFP8's values carry their own exponents: no int8 form with a scale per 16 (its rows are read as floats,
  * the Engram table's lookups) */
-static inline int gq_has_int(int t) { return gq_blk_decoder(t) != NULL && t != GQ_MXFP8; }
+static inline int gq_has_int(int t) { return gq_blk_decoder(t) != NULL && t != GQ_MXFP8 && t != GQ_F8_E4M3; }
 /* Unpack n elements (whole blocks) of row src. 0, or -1 for a float/unknown type. */
 static int gq_unpack_row(int t, const uint8_t *src, int64_t n, int8_t *w8, float *sw, float *mw) {
     if (!gq_has_int(t) || n % GQ_TYPES[t].blck) return -1;
@@ -2902,6 +2912,9 @@ static void gq_r16_unpack(int t, uint8_t *dst, const uint8_t *src, int rows, int
     if (gq_r16_base(t) < 0) return;
     const int base = gq_r16_base(t), bb = GQ_TYPES[base].bytes, nb = I / GQ_TYPES[base].blck, gb = gq_r16_group_bytes(t);
     const int64_t rb = (int64_t)nb * bb;
+    /* groups apart over the team (a routed expert's matrix back to the file's rows on its way to a
+     * device tier, on the engine's thread): each group's rows its own bytes */
+    #pragma omp parallel for schedule(static) if (rows >= 256)
     for (int g = 0; g < rows / 16; g++)
         for (int b = 0; b < nb; b++)
             for (int r = 0; r < 16; r++)
@@ -4261,6 +4274,27 @@ GQ_F8_SV gq_sv_iq2_n(const uint8_t *const *b, int sc, __m256 D, int ib, __m256 *
 }
 GQ_F8_SV gq_sv_iq2_xs(const uint8_t *const *b, __m256 D, int ib, __m256 *sv0, __m256 *sv1) { gq_sv_iq2_n(b, 66, D, ib, sv0, sv1); }
 GQ_F8_SV gq_sv_iq2_s(const uint8_t *const *b, __m256 D, int ib, __m256 *sv0, __m256 *sv1) { gq_sv_iq2_n(b, 74, D, ib, sv0, sv1); }
+/* IQ1_S: a sub-block's four groups of the grid (levels -1, 0, 1) as 8 g + delta, delta -1 or +1 by
+ * the word's top bit (gq_sb_iq1_s's values, never 0): |v| as the bytes, v's signs on x */
+GQ_SB_FN __m256i gq_ug_iq1_s(const uint8_t *b, int ib, __m256i *sg) {
+    const uint8_t *qs = b + 2 + 4 * ib; const uint32_t qh = gq_rd16(b + 34 + 2 * ib);
+    const int8_t *G = GGML_IQ1S_GRID;
+    __m256i v = _mm256_setr_epi64x(gq_ld64(G + 8 * (qs[0] | ((qh & 7) << 8))), gq_ld64(G + 8 * (qs[1] | (((qh >> 3) & 7) << 8))),
+                                   gq_ld64(G + 8 * (qs[2] | (((qh >> 6) & 7) << 8))), gq_ld64(G + 8 * (qs[3] | (((qh >> 9) & 7) << 8))));
+    v = _mm256_add_epi8(v, v); v = _mm256_add_epi8(v, v); v = _mm256_add_epi8(v, v);   /* 8 g, byte-wise */
+    v = _mm256_add_epi8(v, _mm256_set1_epi8((char)(1 - (int)((qh >> 14) & 2))));   /* no branch: the bit is a coin */
+    *sg = v;
+    return _mm256_abs_epi8(v);
+}
+/* IQ1_S's scale per 32, d (2 s + 1) / 8 as gq_ublk's product: s in bits 12-14 of the sub-block's
+ * 16-bit word (16-bit loads: the last word ends the 50-byte block) */
+GQ_F8_SV gq_sv_iq1_s(const uint8_t *const *b, __m256 D, int ib, __m256 *sv0, __m256 *sv1) {
+    const int off = 34 + 2 * ib;
+    const __m256i qh = _mm256_setr_epi32(gq_rd16(b[0] + off), gq_rd16(b[1] + off), gq_rd16(b[2] + off), gq_rd16(b[3] + off),
+                                         gq_rd16(b[4] + off), gq_rd16(b[5] + off), gq_rd16(b[6] + off), gq_rd16(b[7] + off));
+    const __m256i ls = _mm256_add_epi32(_mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(qh, 12), _mm256_set1_epi32(7)), 1), _mm256_set1_epi32(1));
+    *sv0 = *sv1 = _mm256_mul_ps(_mm256_mul_ps(D, _mm256_cvtepi32_ps(ls)), _mm256_set1_ps(0.125f));
+}
 #define GQ_F8R(NAME, BYTES, UG, SV, PER16) \
 GQ_SB_FN void NAME(GQ_F8_ARGS) { \
     GQ_F8_ZERO \
@@ -4291,6 +4325,7 @@ GQ_F8R(gq_f8_iq3_s, 110, gq_ug_iq3_s, gq_sv_iq3_s, 0)
 GQ_F8R(gq_f8_iq2_xxs, 66, gq_ug_iq2_xxs, gq_sv_iq2_xxs, 0)
 GQ_F8R(gq_f8_iq2_xs, 74, gq_ug_iq2_xs, gq_sv_iq2_xs, 1)
 GQ_F8R(gq_f8_iq2_s, 82, gq_ug_iq2_s, gq_sv_iq2_s, 1)
+GQ_F8R(gq_f8_iq1_s, 50, gq_ug_iq1_s, gq_sv_iq1_s, 0)
 #define GQ_F8_N(CALL) do { switch (n) { case 1: { const int S = 1; CALL; } break; case 2: { const int S = 2; CALL; } break; \
         case 3: { const int S = 3; CALL; } break; default: { const int S = 4; CALL; } break; } } while (0)
 #endif
@@ -4299,7 +4334,7 @@ static inline int gq_f8_ok(int t, int I) {
 #ifdef GQ_F8_ON
     if (gq_exact_mode()) return 0;
     switch (t) {
-    case GQ_IQ4_XS: case GQ_IQ2_XXS: case GQ_IQ2_XS: case GQ_IQ2_S: case GQ_IQ3_XXS: case GQ_IQ3_S:
+    case GQ_IQ4_XS: case GQ_IQ2_XXS: case GQ_IQ2_XS: case GQ_IQ2_S: case GQ_IQ3_XXS: case GQ_IQ3_S: case GQ_IQ1_S:
     case GQ_Q4_K: case GQ_Q5_K: case GQ_Q6_K: case GQ_Q3_K: return I % 256 == 0;
     case GQ_Q8_0: case GQ_IQ4_NL: case GQ_Q5_0: case GQ_Q5_1: return I % 32 == 0;
     case GQ_Q2_0: return I % 64 == 0;
@@ -4325,6 +4360,7 @@ static void gq_rows_f8(float *y, int ystride, const gq_act *a, const uint8_t *ro
             case GQ_IQ2_S: GQ_F8_N(gq_f8_iq2_s(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_IQ3_XXS: GQ_F8_N(gq_f8_iq3_xxs(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_IQ3_S: GQ_F8_N(gq_f8_iq3_s(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
+            case GQ_IQ1_S: GQ_F8_N(gq_f8_iq1_s(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;
             case GQ_Q4_K: GQ_F8_N(gq_f8_q45_k(ys, ystride, rw, rb, xq, dx, xs, I, S, 0)); break;
             case GQ_Q5_K: GQ_F8_N(gq_f8_q45_k(ys, ystride, rw, rb, xq, dx, xs, I, S, 1)); break;
             case GQ_Q6_K: GQ_F8_N(gq_f8_q6_k(ys, ystride, rw, rb, xq, dx, xs, I, S)); break;

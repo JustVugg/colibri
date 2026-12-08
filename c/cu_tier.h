@@ -22,6 +22,7 @@ void cut_warm_report(const char *engine, int n, double seconds);
 int  cut_put(int layer, int eid, const VktExpertSrc *src);
 void cut_put_done(void);
 void cut_note(int layer, int eid, const VktExpertSrc *src);
+int  cut_note_ref(int layer, int eid, const VktExpertSrc *src, void (*rel)(void *), void *relc);
 int  cut_issue(int layer, const float *x, int S, int K, const int *idx, uint8_t *taken);
 int  cut_issue_w(int layer, const float *x, int S, int K, const int *idx, const float *w, uint8_t *taken);
 int  cut_wants(int layer, int eid);
@@ -33,6 +34,7 @@ void cut_report(const char *scope, unsigned long long ram_hits, unsigned long lo
 size_t cut_expert_bytes(int hidden, int inter, VktFmt gate_up, VktFmt down);
 int  cut_step_rows(int S, int block);
 int  cut_stream_prefetch(int layer, int S);
+void cut_cpu_late(double ms);
 int  cut_devices(void);
 int  cut_layers(void);
 int  cut_ram_first(int layer, int eid);
@@ -60,6 +62,7 @@ static inline int cut_score(int l,uint64_t *s){(void)l;(void)s;return -1;}
 static inline int cut_dev_table_hybrid(int l,uint32_t *e,VktHostExpert *h){(void)l;(void)e;(void)h;return -1;}
 static inline int cut_dev_entry(int l,int e,uint32_t *t,uint32_t *th,VktHostExpert *h,uint8_t *o){(void)l;(void)e;(void)t;(void)th;(void)h;(void)o;return -1;}
 static inline int cut_host_pairs(const VktHostExpert *const *h,const float *const *x,int n,int D,int I,float l,int t,float *g,float *u,float *o){(void)h;(void)x;(void)n;(void)D;(void)I;(void)l;(void)t;(void)g;(void)u;(void)o;return 0;}
+static inline int cut_host_pairs_w(const VktHostExpert *const *h,const float *const *x,int n,int D,int I,float l,int t,float *g,float *u,float *o,const float *w){(void)h;(void)x;(void)n;(void)D;(void)I;(void)l;(void)t;(void)g;(void)u;(void)o;(void)w;return 0;}
 static inline int cut_dev_changes(unsigned s,int *c,int m){(void)s;(void)c;(void)m;return -1;}
 static inline int  cut_wanted(void){return 0;}
 static inline int  cut_init(const VktConfig *c, uint32_t *const *h){(void)c;(void)h;return 0;}
@@ -70,6 +73,7 @@ static inline void cut_warm_report(const char *e,int n,double s){(void)e;(void)n
 static inline int  cut_put(int l,int e,const VktExpertSrc *s){(void)l;(void)e;(void)s;return 0;}
 static inline void cut_put_done(void){}
 static inline void cut_note(int l,int e,const VktExpertSrc *s){(void)l;(void)e;(void)s;}
+static inline int cut_note_ref(int l,int e,const VktExpertSrc *s,void (*r)(void *),void *c){(void)l;(void)e;(void)s;(void)r;(void)c;return 0;}
 static inline int  cut_issue(int l,const float *x,int S,int K,const int *i,uint8_t *t){(void)l;(void)x;(void)S;(void)K;(void)i;(void)t;return 0;}
 static inline int  cut_issue_w(int l,const float *x,int S,int K,const int *i,const float *w,uint8_t *t){(void)l;(void)x;(void)S;(void)K;(void)i;(void)w;(void)t;return 0;}
 static inline int  cut_wants(int l,int e){(void)l;(void)e;return 0;}
@@ -81,6 +85,7 @@ static inline void cut_report(const char *s,unsigned long long r,unsigned long l
 static inline size_t cut_expert_bytes(int h,int i,VktFmt a,VktFmt b){(void)h;(void)i;(void)a;(void)b;return 0;}
 static inline int  cut_step_rows(int S,int b){return S<b?S:b;}
 static inline int  cut_stream_prefetch(int l,int S){(void)l;(void)S;return 0;}
+static inline void cut_cpu_late(double ms){(void)ms;}
 static inline int  cut_devices(void){return 0;}
 static inline int  cut_layers(void){return 0;}
 static inline int  cut_ram_first(int l,int e){(void)l;(void)e;return 0;}
