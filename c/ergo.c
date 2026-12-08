@@ -398,9 +398,9 @@ static void dw_load_bf16(DW *d, shards *S, const char *name, int O, int I, int t
 
 /* ------------------------------------------------------------------ model ---- */
 
-typedef struct { int eid; uint64_t used; uint8_t *buf; const uint8_t *part[4]; int pinned; int loading, pf; } Slot;   /* pf: read ahead, not routed yet */   /* part: each matrix's bytes in buf;
+typedef struct { int eid; uint64_t used; uint8_t *buf; const uint8_t *part[4]; int pinned; int loading, pf; float heat; int last; } Slot;   /* pf: read ahead, not routed yet */   /* part: each matrix's bytes in buf;
                                                                                                     * pinned: buf page-locked for the card's copies */
-typedef struct { Slot *s; int n, cap; int *by_expert; } LCache;
+typedef struct { Slot *s; int n, cap; int *by_expert; int step; } LCache;   /* step: the layer's lookups so far (the heat's clock) */
 typedef struct { int fd[4]; int64_t off[4]; } ERef;   /* up codes, up scales, down codes, down scales;
                                                          * a GGUF's: up blocks, down blocks in [0], [1] */
 
@@ -600,6 +600,36 @@ static void expert_read(Model *m, int li, int eid, Slot *s) {
     }
 }
 
+/* Which slot gives way (ERGO_EVICT): the least recently used (lru, the default), or the coldest (heat:
+ * each use adds 1 to a slot's heat, which halves every ERGO_HEAT_HALF lookups of its layer, 32), so
+ * an expert a conversation keeps coming back to outlives one it met once. Never a slot this lookup
+ * uses or one still being read ahead. */
+static int g_evict_heat = -1; static float g_heat_decay;
+static inline float slot_heat(const LCache *lc, const Slot *s) {
+    return s->heat * powf(g_heat_decay, (float)(lc->step - s->last));
+}
+static void evict_init(void) {
+    if (g_evict_heat >= 0) return;
+    const char *ev = getenv("ERGO_EVICT");
+    const int half = env_int("ERGO_HEAT_HALF", 32);
+    g_heat_decay = powf(0.5f, 1.0f / (float)(half > 0 ? half : 32));
+    g_evict_heat = ev && !strcmp(ev, "heat");
+}
+static int slot_victim(const LCache *lc, uint64_t stamp) {
+    evict_init();
+    int best = -1; uint64_t oldest = UINT64_MAX; float coldest = INFINITY;
+    for (int s = 0; s < lc->n; s++) {
+        const Slot *x = &lc->s[s];
+        if (x->used >= stamp || __atomic_load_n(&x->loading, __ATOMIC_ACQUIRE)) continue;
+        if (g_evict_heat) { float h = slot_heat(lc, x); if (h < coldest || (h == coldest && x->used < oldest)) { coldest = h; oldest = x->used; best = s; } }
+        else if (x->used < oldest) { oldest = x->used; best = s; }
+    }
+    return best;
+}
+static inline void slot_touch(LCache *lc, Slot *s) {
+    s->heat = slot_heat(lc, s) + 1.0f; s->last = lc->step;
+}
+
 /* Make the experts want[0..n) of layer li resident (n <= cap), their slots in out.
  * Hits keep their slot; misses take the least recently used slots not in want, read
  * in parallel. */
@@ -607,10 +637,13 @@ static void experts_ensure(Model *m, int li, const int *want, int n, Slot **out)
     LCache *lc = &m->cache[li];
     int miss_idx[4096], nmiss = 0;
     uint64_t stamp = ++m->clock;
+    evict_init();
+    lc->step++;
     for (int j = 0; j < n; j++) {
         int si = lc->by_expert[want[j]];
         if (si >= 0) {
             out[j] = &lc->s[si]; out[j]->used = stamp; m->hits++;
+            slot_touch(lc, out[j]);
             if (__atomic_load_n(&out[j]->loading, __ATOMIC_ACQUIRE)) {   /* read ahead, still in flight */
                 const double tw = now_s();
                 while (__atomic_load_n(&out[j]->loading, __ATOMIC_ACQUIRE)) sched_yield();
@@ -623,13 +656,7 @@ static void experts_ensure(Model *m, int li, const int *want, int n, Slot **out)
     for (int k = 0; k < nmiss; k++) {
         int best = -1;
         if (lc->n < lc->cap) best = lc->n++;
-        else {
-            uint64_t oldest = UINT64_MAX;
-            for (int s = 0; s < lc->n; s++)
-                if (lc->s[s].used < stamp && lc->s[s].used < oldest && !__atomic_load_n(&lc->s[s].loading, __ATOMIC_ACQUIRE)) {
-                    oldest = lc->s[s].used; best = s;
-                }
-        }
+        else best = slot_victim(lc, stamp);
         if (best < 0) {   /* every slot this step does not use is still being read ahead: wait for one */
             for (int s = 0; s < lc->n && best < 0; s++)
                 if (lc->s[s].used < stamp && __atomic_load_n(&lc->s[s].loading, __ATOMIC_ACQUIRE)) {
@@ -640,7 +667,7 @@ static void experts_ensure(Model *m, int li, const int *want, int n, Slot **out)
         if (best < 0) { fprintf(stderr, "[ergo] expert cache smaller than one routing step\n"); exit(1); }
         Slot *s = &lc->s[best];
         if (s->eid >= 0) lc->by_expert[s->eid] = -1;
-        s->pf = 0;
+        s->pf = 0; s->heat = 0; s->last = lc->step; slot_touch(lc, s);
         s->eid = want[miss_idx[k]];
         s->used = stamp;
         lc->by_expert[s->eid] = best;
@@ -713,6 +740,7 @@ static void pf_start(int threads) {
     for (int i = 0; i < threads; i++) { pthread_t t; if (pthread_create(&t, NULL, pf_worker, NULL) == 0) { pthread_detach(t); g_pf.started++; } }
 }
 static int g_pf_k = -1;
+static const float *g_pf_h;   /* the residual of the layer being computed (layers_cpu) */
 static int expert_on_card(int li, int e, int E);
 static void rmsnorm(float *out, const float *x, const float *w, int n, float eps);
 static void prefetch_next(Model *m, int li, const float *h, int n) {
@@ -743,15 +771,11 @@ static void prefetch_next(Model *m, int li, const float *h, int n) {
         if (lc->by_expert[best] >= 0 || expert_on_card(nl, best, E)) continue;
         int slot = -1;
         if (lc->n < lc->cap) slot = lc->n++;
-        else {
-            uint64_t oldest = UINT64_MAX;
-            for (int s = 0; s < lc->n; s++)
-                if (lc->s[s].used < oldest && !__atomic_load_n(&lc->s[s].loading, __ATOMIC_ACQUIRE)) { oldest = lc->s[s].used; slot = s; }
-        }
+        else slot = slot_victim(lc, stamp);
         if (slot < 0) break;
         Slot *s = &lc->s[slot];
         if (s->eid >= 0) lc->by_expert[s->eid] = -1;
-        s->eid = best; s->used = stamp; s->pf = 1; lc->by_expert[best] = slot;
+        s->eid = best; s->used = stamp; s->pf = 1; s->heat = 0.5f; s->last = lc->step; lc->by_expert[best] = slot;
         __atomic_store_n(&s->loading, 1, __ATOMIC_RELEASE);
         pthread_mutex_lock(&g_pf.mu);
         g_pf.q[g_pf.tail % g_pf.cap] = (PfJob){m, nl, s}; g_pf.tail++;
@@ -1429,6 +1453,9 @@ static void moe_cpu(Model *m, int li, const float *xn, int n, const int *sel, fl
     for (int b = 0; b < nu || (b == 0 && nres); b += cap) {
         const int nb = nu - b < cap ? nu - b : cap, nr = b == 0 ? nres : 0;   /* the residents with the first group */
         if (nb > 0) experts_ensure(m, li, uni + b, nb, slots + nr);
+        /* the next layer's guesses start reading once this layer's own reads are done: issued before them,
+         * they took the disk from the reads the layer waits for (11 -> 7 GB/s, no gain at 71% of them used) */
+        if (b == 0 && g_pf_h) { prefetch_next(m, li, g_pf_h, n); g_pf_h = NULL; }
         double t0 = now_s();
         int total = 0;
         for (int j = 0; j < nr + nb; j++) {
@@ -1550,7 +1577,7 @@ static void layers_cpu(Model *m, float *h, int n, int p0, int l0, float *xn, flo
         attention(m, li, xn, n, p0, tmp);
         gate_in(h, tmp, n, H, l->ln_post_attn, l->ga_branch, l->ga_resid, c->eps);
         if (trace) fwrite(h, sizeof(float), (size_t)n * H, trace);
-        if (c->moe[li]) prefetch_next(m, li, h, n);   /* the next MoE layer's likely experts, read while this one computes */
+        g_pf_h = h;   /* the residual the next layer's experts are guessed from (prefetch_next, in moe_cpu) */
         for (int t = 0; t < n; t++) rmsnorm(xn + (size_t)t * H, h + (size_t)t * H, l->ln_ffn, H, c->eps);
         if (c->moe[li]) moe(m, li, xn, n, tmp);
         else mlp_relu2(&l->up, &l->down, xn, n, tmp);

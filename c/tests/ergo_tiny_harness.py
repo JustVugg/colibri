@@ -74,6 +74,7 @@ def check_exact_variants(binary, fixture, reference):
         "buffered expert reads": {"ERGO_DIRECT": "0"},
         "no read-ahead of the next layer's experts": {"ERGO_PREFETCH": "0"},
         "read-ahead into a cache of one routing step": {"ERGO_CAP": "4", "ERGO_PREFETCH_K": "16"},
+        "the coldest slot gives way (heat)": {"ERGO_CAP": "5", "ERGO_EVICT": "heat"},
     }
     for label, extra in variants.items():
         env = dict(reference["engine_env"], **extra)

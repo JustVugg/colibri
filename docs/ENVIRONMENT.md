@@ -1021,6 +1021,8 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `ERGO_LAYERS` | unset | Ergo, checking: only the first N layers, then the final norm and the head (a truncated model compared with transformers on the real weights), never an answer. |
 | `ERGO_LOGITS` | unset | Ergo, oracle: dump every prompt position's logits (f32) to this file. |
 | `ERGO_TRACE` | unset | Ergo, oracle: dump the residual after every sublayer of the first block. |
+| `ERGO_EVICT` | `lru` | Ergo: which RAM slot gives way to a missing expert: the least recently used, or `heat`: the coldest (each use adds 1, halving every `ERGO_HEAT_HALF` lookups of the layer), so an expert a conversation keeps returning to outlives one it met once. |
+| `ERGO_HEAT_HALF` | 32 | Ergo with `ERGO_EVICT=heat`: the lookups of a layer over which a slot's heat halves. |
 | `ERGO_DIRS` | unset | Ergo: extra directories holding shards. |
 
 ## OLMoE engine (`olmoe`)
