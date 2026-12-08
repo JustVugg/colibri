@@ -2339,7 +2339,7 @@ static int cc_relattn_q8(CcBuf *q, CcBuf *kv_tab, size_t tab_off, CcBuf *o, CcBu
         coli_launch(ccg_relattn_q8_k, dim3((unsigned)p->H, (unsigned)p->S, (unsigned)nc), 128, 0, c->stream,
                     fp(q), tab, fpw(o), fp(kvs), fp(r), fp(relp), fp(tau), *p, fpw(part_buf), mux);
         coli_launch(ccg_relattn_join_k, dim3((unsigned)p->H, (unsigned)p->S), 256, 0, c->stream,
-                    fp(part_buf), fp(tau), fpw(o), *p, nc);
+                    fp(part_buf), fp(tau), fpw(o), (const float *)nullptr, *p, nc);
         return launched(c, "relattn q8 split");
     }
     coli_launch(ccg_relattn_q8_k, dim3((unsigned)p->H, (unsigned)p->S), 128, 0, c->stream,
