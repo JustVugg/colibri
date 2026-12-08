@@ -23,6 +23,9 @@ original logs and file hashes passed all checks: 18 records / 580 bytes,
 capture digest `6dba8fa72e54b41c038287c46e33971be3a2f114dc138d7d34867012f4488b6d`,
 altered payload `6a8e3c5a9b3a26aa32cffffed03d3ab477b4b58405600cba43fb6f4880bcc2c5`,
 admission 86% free / 0.00 MiB swap, 16/16 checks true, no signals or survivors.
+The one-off scripts used to produce and reconcile these private records are
+retained in [`c/tools/C30E_E1_PREP_HELPERS.md`](../../c/tools/C30E_E1_PREP_HELPERS.md)
+so they are versioned with the rest of the E1 preparation.
 
 ## 2. Supervised clean-environment runner — qualified with model-free controls
 
