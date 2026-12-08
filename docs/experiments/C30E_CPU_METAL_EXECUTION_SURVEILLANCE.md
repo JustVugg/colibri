@@ -28,7 +28,22 @@ cross-engine numerical/state differences remain diagnostic only. **E1 remains
 unqualified. Stop for independent review; no further launch, service start, E2
 or C31 is authorized.** See the
 [v5 preparation closeout](C30E_E1_TARGET_EXECUTION_PREPARATION.md#9-authorized-v5-target-campaign--complete-not-final-qualification)
-for arm-level evidence and the smallest remaining procedure.
+for arm-level evidence and the
+[offline correctness review and conditional closure matrix](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md#6-offline-native-review-and-conditional-e1-closure-matrix).
+
+**Offline review after the v5 closeout (no new execution).** All 12 retained
+captures were revalidated against their per-arm manifests and the accepted
+reconciliation; six repeat pairs remain byte-identical. Within each backend,
+the first eight logical K/V positions are also byte-identical across ends 8,
+9 and 37. These are structural and prefix-consistency results, not a
+mathematical proof of the captured states. The older selected-operation oracle
+remains scoped to its recorded layer-0 IQ2 inputs. C30d r2 remains valid for
+its historical side-engine scope, but its source identity does not match the
+v5 candidate; production evidence privacy is unqualified. The conditional
+remaining matrix is not launch-ready: its second prefix is not independently
+frozen, and the current exact-profile supervisor prohibits the prompt-cache
+configuration needed for the proposed reuse pair. No tooling or evidence
+artifacts were changed, and no new launch is authorized.
 
 **Final E1 qualification preparation at `88a77b45`:**
 [bounded evidence reconciliation, proposed pinned capability scope and finite
@@ -5071,10 +5086,11 @@ accepted bounded fixtures; this run confirms the raw-slab accounting
 distinction, not a blanket concurrent shutdown proof. C30d r2's
 19-region frozen history and privacy-preserving artifact separation
 remain unchanged. The existing r2 runtime validator was also run against its
-retained six-request ON timing records: all 57 checks passed, including actual
-phase/call reconciliation and nested-envelope no-double-counting controls.
-The E1 test adds a bounded schema/value privacy control and exercises the
-existing C30d accounting on those retained ON/OFF records; this is not
+retained six-request ON timing records: the gate's 57 checks are 42 offline
+plus 15 runtime assertions, including actual phase/call reconciliation and
+nested-envelope no-double-counting controls. The E1 test adds a bounded
+schema/value privacy control and exercises those 15 runtime assertions and
+the existing C30d accounting on the retained ON/OFF records; this is not
 production privacy qualification or a substitute for independent target
 validation. Private storage alone is not a filtering test. A real device
 `Error`, full logits, live KV/DeltaNet state, speculative interior depths

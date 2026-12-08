@@ -20,6 +20,9 @@ are recorded below. Native evidence collection does not require cross-engine
 numerical bounds, rank equality or aligned independent state; these remain
 unresolved research, not passed. Native mathematical, structural and
 continuation correctness and every safety gate remain mandatory.
+The [offline review and conditional closure matrix](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md#6-offline-native-review-and-conditional-e1-closure-matrix)
+supersedes the generic remaining-procedure description below; it does not
+authorize another launch.
 
 ## 1. Accepted fixture evidence
 
@@ -185,8 +188,8 @@ first CPU prefill attempt failed the monitor before a verdict (§7).
 | Parallel prefill (`S>=64`) | Separate reviewed prefix/cell and capture shape; the initial matrix only has `S=8` prefill and `S=1` decode. Gathered D3 positive evidence must be bound there |
 | Second independently selected prefix | Clear/near-margin prefix frozen by the verifier, not inferred from a trial Metal run |
 | Matched logical reuse | `COLI_PROMPT_CACHE=0`/`PPL=1` reset state each process; a separately approved reuse procedure and cold/reuse pair is required |
-| Upper-context checkpoint | Pre-declared context/prefix; for `end=192`, `rows=1` the size is 7,822 / 70,979,380 bytes (22,720 / 71,814,432 for a 192-row prefill), but no prefix supplies it |
-| C30d obligations | Reuse of the 42 offline and 57 runtime r2 checks and the 19-region phase/envelope/no-double-count ledger is **subject to independent source/identity binding** on the actual candidate; actual emitted-value privacy, effective launch and cleanup still need review. A diagnostic replay is not a target pass |
+| Upper-context checkpoint | Pre-declared context/prefix; current validator shape for `end=192`, `rows=1`, `logit_rows=1` is 7,824 records / 70,979,492 bytes. A 192-row shape with one logit row is 23,104 / 71,835,936 bytes; it is not proposed given the observed 23% minimum-free result. No second prefix supplies the cell yet |
+| C30d obligations | The r2 gate comprises 42 offline plus 15 runtime assertions (57 total), with a retained 19-region phase/envelope/no-double-count ledger. Those results are bound to the historical source/side-engine, not the v5 candidate; production privacy remains unqualified. See the candidate applicability review in the final acceptance proposal |
 | Controlled Metal verify | Already deferred; do not reopen here. Normal speculation refusal remains in force |
 
 These are gaps, not passes. E1 remains unqualified until they are either covered
@@ -364,8 +367,8 @@ not qualification failures or evidence of equivalence.
 bounded initial native campaign, not final E1 qualification. The captures
 establish structure and exact within-backend repeatability, but do not by
 themselves establish mathematical state correctness, valid state continuation
-or reuse, or complete E1 coverage. Stop for independent review. The smallest
-remaining procedure is to:
+or reuse, or complete E1 coverage. Stop for independent review. The offline
+review and finite conditional matrix in §10 refine the remaining procedure:
 
 1. Reconcile the retained v5 captures against the existing selected-operation
    oracle and perform native mathematical, structural and continuation checks
@@ -374,11 +377,37 @@ remaining procedure is to:
    parallel prefill (`S>=64`, with positive gathered D3 evidence), a second
    independently selected prefix, matched cold/reuse state continuation, and
    an upper-context checkpoint. These are uncovered, not implicit passes.
-3. Bind the existing C30d r2 evidence (42 offline checks, 57 runtime checks
-   and the 19-region phase/envelope/no-double-count ledger) to the actual
+3. Bind the existing C30d r2 evidence (42 offline checks, 15 runtime
+   assertions; 57 total gate checks; and the 19-region
+   phase/envelope/no-double-count ledger) to the actual
    candidate; review applicable emitted-value privacy, effective launch and
    cleanup. Reuse accepted checks unless identity binding shows a concrete
    gap; do not broaden this into a new tooling or workload campaign.
 4. Have the independent reviewer disposition every remaining applicable and
    uncovered row before issuing an E1 verdict. No E2, C31, service startup,
    controlled Metal verify or alternation is authorized by this result.
+
+## 10. Offline review and conditional closure matrix
+
+The v5 evidence was revalidated offline against its arm manifests and the
+accepted reconciliation: 12/12 captures are structurally complete, all six
+same-backend repeat pairs are exact, and each backend's first eight logical
+K/V positions match byte-for-byte across ends 8, 9 and 37. The matched K/V
+prefix proves cross-checkpoint consistency only; it does not prove correct
+K/V values or DeltaNet recurrence mathematics. The retained operation oracle
+is limited to its actual layer-0 IQ2 input frames, not all v5 logits or full
+live state.
+
+The C30d r2 gate's 57 total checks are 42 offline plus 15 runtime assertions.
+The retained 19-region ledger, six-request ON/OFF accounting, and verified
+historical stop/restore remain reusable for that side-engine run only. Its
+recorded `c/qwen36.c` hash is
+`d16224b3d8f7c0c846c7993f67450ed400a3314c4ddb653adf514d330b462370`; the v5
+candidate source is
+`9f1bc003071cae1d2b29b6e018f2897a6bc95f1c4d849e9647cd012bc327f63d`. The
+offline review identified no new target failure, but C30d applicability,
+production privacy and the independent prefix remain open. See §6 of the
+[final acceptance proposal](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md#6-offline-native-review-and-conditional-e1-closure-matrix)
+for the complete obligation matrix, the proposed 12-launch count and its
+supervisor/prefix blockers. No model launch, reference replay, service start,
+rebuild, or tooling change was made; v4 evidence remains untouched.

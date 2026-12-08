@@ -177,7 +177,8 @@ Smoke (single probe, side engine, `Q36_EXEC_PROFILE=1`):
 
 Full six-request workload, OFF then ON, independent empty prompt caches:
 
-- gate: **PASS (57 checks, 0 failures)**; 6 rows, 6 instrumented,
+- gate: **PASS (57 total checks: 42 offline + 15 runtime, 0 failures)**;
+  6 rows, 6 instrumented,
   5 complete requests (prefill 6 / decode 6 / verify 5), worst over-account
   0.0.
 - comparison: **6 requests, outputs IDENTICAL**.
@@ -265,3 +266,33 @@ execution point, sequencing reason, concurrency potential, shared-resource
 constraints and source/runtime evidence. It is a catalogue, not a redesign
 proposal; no partitioning decision follows from the runtime qualification
 passing.
+
+## 7. C30e E1 candidate applicability review
+
+C30d r2 remains accepted for its recorded side-engine scope; it is not an
+E1-target qualification. The r2 source hash was
+`d16224b3d8f7c0c846c7993f67450ed400a3314c4ddb653adf514d330b462370`, while the
+v5 E1 candidate source is
+`9f1bc003071cae1d2b29b6e018f2897a6bc95f1c4d849e9647cd012bc327f63d`. The r2
+runtime used the side binary `c/qwen36.c30d` (SHA-256
+`f98b16a1c8cf10e67991c728f4cfab4e4942cf63947f53f00dabb129e8903c26`) and
+baseline executable `c/qwen36` (`be461e0dd59d530870e62095a35e6560e9aa71b982adc9a6e05bacd024792b91`), not the v5 gated CPU/Metal target binaries.
+
+The reported 57 checks are **42 offline plus 15 runtime assertions**, not 57
+runtime checks. The model-free E1 closeout control replays only the 15 runtime
+assertions and the ON/OFF envelope reconciliation against the six retained
+r2 rows; it does not rerun the offline checks, which include a scratch build.
+The 19-region r2 ledger remains useful accounting evidence for that historical
+side engine, but no current v5 target run emitted and reconciled that C30d
+ledger. Applying it to the v5 binaries therefore remains pending.
+
+The r2 side-engine shutdown and original-service restoration were verified
+(`stopped=yes`, port free, `RESTORE_OK`); no cleanup failure is identified for
+that run. The separate privacy obligation is failed/unqualified: the bounded
+privacy control covers synthetic records only, retained request artifacts
+contain raw prompt/completion data, and a process-verification artifact
+contains a credential-bearing command line. Preserve the private originals
+unchanged, do not reproduce the credential or request content, and rotate the
+credential if it is still valid. No production emitted-value filter or
+sanitized process-evidence path is established. No C30d rerun, rebuild, or
+service start is authorized by this applicability review.
