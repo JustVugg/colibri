@@ -1010,7 +1010,7 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `ERGO_PREFETCH_THREADS` | 4 | Ergo: the read-ahead's threads. |
 | `ERGO_PRELOAD` | 1 | Ergo: a GGUF that lists its calibrated hottest experts (antirez's DwarfStar GGUF, `expert_preload_order` in the imported config) has them read into the caches at startup, up to each layer's slots; 0 starts cold. |
 | `ERGO_DIRECT` | 1 | Ergo: 0 reads the experts through the page cache instead of `O_DIRECT`. |
-| `ERGO_CHUNK` | 512 | Ergo: prompt tokens per prefill block; each block reads a layer's routed experts once (801 tokens of antirez's GGUF with CUDA: 404 s in blocks of 64, 253 s in 256, 223 s in 512). |
+| `ERGO_CHUNK` | 2048 | Ergo: prompt tokens per prefill block; each block reads nearly every routed expert of a layer once (about 318 GB of antirez's GGUF): 801 tokens with CUDA took 404 s in blocks of 64, 253 s in 256, 223 s in 512. A block's MoE buffers take about 0.7 MB a token. |
 | `ERGO_CTX` | `CTX`, else 8192 | Ergo: context the KV cache is sized for, capped by the checkpoint. |
 | `ERGO_GPU_EXPERTS` | 1 | Ergo with `COLI_CUDA=1`: the CUDA expert tier, whole experts in the card memory the dense matrices leave (the GGUF's calibrated order first); a step's experts the card holds run there, and a share of the others is copied over the bus and computed by the card beside the CPU, the share following which side waited. 0: off. GGUF experts of one type across the layers only. |
 | `ERGO_GPU_EXPERT_GB` | the card's free memory less `ERGO_GPU_RESERVE_MB` | Ergo: the CUDA expert tier's size in GB at most. |

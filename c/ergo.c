@@ -1791,12 +1791,13 @@ static void echo_frame(const Echo *e, int pos, int token, const float *lo, int v
     fflush(stdout);
 }
 
-/* A prompt in blocks of ERGO_CHUNK rows (default 512): the last row's logits, or every row's into
+/* A prompt in blocks of ERGO_CHUNK rows (default 2048): the last row's logits, or every row's into
  * all_logits (the teacher-forcing dump). With `echo`, every row goes through the head and is read
  * out as it comes. 0 when a served prompt's STOP or CANCEL stopped it before a block. */
 static int prefill(Model *m, const int *ids, int n, float *logits, float *all_logits, const Echo *echo) {
-    int chunk = env_int("ERGO_CHUNK", 512);   /* each block reads a layer's routed experts once: 801 tokens took 404 s in
-                                                * blocks of 64 and 223 s in blocks of 512 (antirez's GGUF, CUDA) */
+    int chunk = env_int("ERGO_CHUNK", 2048);   /* each block reads nearly every routed expert of a layer once (antirez's
+                                                 * GGUF: about 318 GB a block): 801 tokens took 404 s in blocks of 64,
+                                                 * 223 s in 512 (CUDA); a block's MoE buffers are 1.4 GB at 2048 */
     if (chunk < 1) chunk = 1;
     const int V = m->c.vocab;
     float *rows = NULL;
