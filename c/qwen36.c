@@ -78,6 +78,8 @@ static int qwen36_max_ctx(void) {
 #include "omp_tune.h"
 #include "kv_prefix.h"
 #include "spec_draft.h" /* prompt-lookup drafts and the gate that decides when they pay (COLI_LOOKUP=1) */
+#include "spec_exact.h" /* sampled requests: MTP / DFlash2 drafts drawn from the drafter, kept by min(1, p/q) */
+static double q36_rand01(void) { return (double)rand() / ((double)RAND_MAX + 1.0); }   /* serve_sample's RNG */
 #include "pin_pool.h"   /* riuso del prefisso tra turni (shared) */
 #include "decode_batch.h" /* ColiSubmit + coli_submit_ext: le chiavi key=value di SUBMIT */
 #include "serve_codec.h"  /* the request frames, as the sibling engines read them */
@@ -1401,6 +1403,9 @@ typedef struct {
 #ifdef COLI_CUDA
     void *cchain;              /* the CUDA dense chain's device state (qwen36_cuda_chain.h), NULL until it runs */
 #endif
+    int *greedy_out, greedy_done;   /* Q36_GREEDY_CARD: argmax per logit row on the card (no logits down) */
+    int card_want, card_done;       /* Q36_GPU_SAMPLE: the rows' nucleus candidates on the card (no logits down) */
+    float card_temp, card_topp;     /* the sampling they are taken at */
     /* A speculative verify (prompt lookup, q36_spec_step) copies the DeltaNet state
      * after each of its first snap_rows rows, row r into slot r (0 = no copy), so a
      * draft rejected after row r+1 rolls back by swapping slot r in. snap_slots: the
@@ -1444,7 +1449,7 @@ static int q36_ring_spare(void) {
      * reads must survive them (spare >= k - j - 1, SPEC_MAX_DRAFTS - 1 at worst) */
     static int s = -1;
     if (s < 0) { const char *e = getenv("Q36_KV_RING_SPARE"); s = e && *e ? atoi(e) : Q36_RING_SPARE; }
-    if (s < SPEC_MAX_DRAFTS + 1) s = SPEC_MAX_DRAFTS + 1;
+    if (s < Q36_SPEC_ROWS + 1) s = Q36_SPEC_ROWS + 1;
     return s;
 }
 static int q36_ring_for(const Cfg *c, int max_t) {
@@ -2548,12 +2553,52 @@ static int qdw_gq_fmt(const QW *w) {
         const int be = coli_cuda_block_elems(100 + w->wf16);
         return be > 0 && w->I % be == 0 && w->I % 32 == 0 ? 100 + w->wf16 : 0;
     }
-    if (!g_gguf || !(w->gq || w->gq_gone) || w->gs != 1.f) return 0;
+    if (!g_gguf || !(w->gq || w->gq_gone)) return 0;
     const int r = gq_r16_base(w->gq_type), t = r >= 0 ? r : w->gq_type, be = coli_cuda_block_elems(100 + t);
     return be > 0 && w->I % be == 0 && w->I % 32 == 0 ? 100 + t : 0;
 #else
     (void)w; return 0;
 #endif
+}
+/* the factor on w's outputs the device applies: a block matrix's .scale, 1 for any other form
+ * (a 16-bit matrix has its scale in its values, load_t_n) */
+static float qdw_gs(const QW *w) { return w->gq || w->gq_gone ? w->gs : 1.f; }
+static size_t qdw_gq_bytes(const QW *w);
+static const void *qdw_gq_rows(const QW *w, int fmt, uint8_t **rows);
+/* A GGUF DeltaNet layer's in_proj on device dev: qkv's rows then z's as one tensor where both have
+ * one type and one scale, else (unsloth's two types, NVFP4's two scales) two tensors, each the
+ * file's blocks with its own scale. -1 not a GGUF's blocks (the caller's int8 path), 0 not placed
+ * (the CPU's), 1 one tensor, 2 two; *vram grows by what went up. */
+static int q36_dnproj_place_gguf(Model *m, int i, int dev, double *vram) {
+    const QW *qkv = &m->L[i].dn_qkv, *zw = &m->L[i].dn_z;
+    const int O_qkv = m->c.dn_conv_dim, O_z = m->c.dn_vheads * m->c.dn_vdim, Of = O_qkv + O_z, Hd = m->c.hidden;
+    const int gf = qdw_gq_fmt(qkv), gz = qdw_gq_fmt(zw);
+    const float sq = qdw_gs(qkv), sz = qdw_gs(zw);
+    if (!gf || !gz) return -1;
+    int r = 0;
+    if (gf == gz && sq == sz) {   /* a GGUF's blocks: qkv's rows, then z's */
+        const size_t rb = (size_t)gq_row_bytes(gf - 100, Hd);
+        Q36Rows s; const QtRows *rs = q36_gq_stream(&s, qkv, zw, gf);
+        uint8_t *ra = NULL, *rz = NULL, *cat = rs ? NULL : malloc(rb * Of);
+        const void *a = rs ? NULL : qdw_gq_rows(qkv, gf, &ra), *z = rs ? NULL : qdw_gq_rows(zw, gf, &rz);
+        if (rs || (cat && a && z)) {
+            if (!rs) { memcpy(cat, a, rb * O_qkv); memcpy(cat + rb * O_qkv, z, rb * O_z); }
+            if (qt_dnproj_init_fmt(i, cat, rs, NULL, gf, Hd, Of, dev, sq)) { r = 1; *vram += (double)rb * Of; }
+        }
+        free(ra); free(rz); free(cat);
+        if (r) { q36_gq_drop((QW *)qkv); q36_gq_drop((QW *)zw); }
+        return r;
+    }
+    const size_t rq = (size_t)gq_row_bytes(gf - 100, Hd), rzb = (size_t)gq_row_bytes(gz - 100, Hd);
+    Q36Rows sqs, szs;
+    const QtRows *rq_s = q36_gq_stream(&sqs, qkv, NULL, gf), *rz_s = q36_gq_stream(&szs, zw, NULL, gz);
+    uint8_t *ra = NULL, *rz = NULL;
+    const void *a = rq_s ? NULL : qdw_gq_rows(qkv, gf, &ra), *z = rz_s ? NULL : qdw_gq_rows(zw, gz, &rz);
+    if ((a || rq_s) && (z || rz_s) && qt_dnproj_init_fmt(i, a, rq_s, NULL, gf, Hd, O_qkv, dev, sq) &&
+        qt_dnproj_z_init_fmt(i, z, rz_s, gz, Hd, O_z, dev, sz)) { r = 2; *vram += (double)rq * O_qkv + (double)rzb * O_z; }
+    free(ra); free(rz);
+    if (r) { q36_gq_drop((QW *)qkv); q36_gq_drop((QW *)zw); }
+    return r;
 }
 static size_t qdw_gq_bytes(const QW *w) {
     const int fmt = qdw_gq_fmt(w);
@@ -2580,7 +2625,7 @@ static int qdw_place(const QW *w, int dev){
         const int fmt = qdw_gq_fmt(w);
         Q36Rows s; const QtRows *r = fmt ? q36_gq_stream(&s, w, NULL, fmt) : NULL;
         uint8_t *rows = NULL; const void *src = fmt && !r ? qdw_gq_rows(w, fmt, &rows) : NULL;
-        int h = src || r ? qt_dense_init_fmt(src, r, NULL, fmt, w->I, w->O, dev) : -1;
+        int h = src || r ? qt_dense_init_fmt(src, r, NULL, fmt, w->I, w->O, dev, qdw_gs(w)) : -1;
         free(rows);
         if (h >= 0) q36_gq_drop((QW *)w);   /* the device's copy is the one read from here on */
         q36_qtd_hd_note(h, w);
@@ -8578,6 +8623,7 @@ static int q36_places_plan(Model *m, size_t es, size_t avail, size_t *bytes) {
 #include "qwen36_chain.h"  /* COLI_VK_CHAIN: every layer's dense chain on the device */
 #endif
 static void q36_embed_row(Model *m, int id, int pos, float *row);
+static void q36_embed_batch(Model *m, const int *ids, int S, int pos_base, float *dst);
 static int q36_cuda_tier_drafts(Model *m);   /* the CUDA tier whole, run by the CUDA chain */
 #include "qwen36_mtp.h"    /* Q36_MTP: the MTP head drafts for the speculative step */
 static void q36_mtp_lm_head(Model *m, const float *row, float *logits) {
@@ -8640,6 +8686,67 @@ static void q36_embed_row(Model *m, int id, int pos, float *row) {
     if (g_hd_embed && !(vrow >= 0 && vrow < m->vis_rows_n))
         q36_hd_row(row, D, q36_hd_sign_of(D), 1);   /* prism.hadamard: a token's row back from the rotated basis */
     if (m->c.muse && !(vrow >= 0 && vrow < m->vis_rows_n)) rmsnorm_plain(row, row, D, m->c.eps);   /* Muse Spark: the token's row normalised */
+}
+static void q36_embed_batch(Model *m, const int *ids, int S, int pos_base, float *dst) {
+    if (S <= 0) return;
+    const int D = m->c.hidden;
+    if (S < 64) {
+        #pragma omp parallel for schedule(static) if (S >= 16)
+        for (int s = 0; s < S; s++) q36_embed_row(m, ids[s], pos_base + s, dst + (int64_t)s * D);
+        return;
+    }
+    size_t ht_cap = 128;
+    while (ht_cap < (size_t)S * 2u) ht_cap <<= 1;
+    int ht_stk[8192], first_stk[4096];
+    int *ht = S <= 4096 ? ht_stk : (int *)malloc(ht_cap * sizeof(int));
+    int *first_s = S <= 4096 ? first_stk : (int *)malloc((size_t)S * sizeof(int));
+    if (!ht || !first_s) {
+        if (S > 4096) { free(ht); free(first_s); }
+        #pragma omp parallel for schedule(static)
+        for (int s = 0; s < S; s++) q36_embed_row(m, ids[s], pos_base + s, dst + (int64_t)s * D);
+        return;
+    }
+    for (size_t i = 0; i < ht_cap; i++) ht[i] = -1;
+    const size_t mask = ht_cap - 1u;
+    const int *vmap = m->vis_map;
+    const int vlen = m->vis_map_len;
+    int has_dup = 0;
+    for (int s = 0; s < S; s++) {
+        int pos = pos_base + s;
+        if (vmap && pos >= 0 && pos < vlen && vmap[pos] >= 0) {
+            first_s[s] = -1;
+            continue;
+        }
+        int tok = ids[s];
+        uint32_t h = (uint32_t)tok * 2654435761u;
+        size_t slot = (size_t)(h ^ (h >> 16)) & mask;
+        for (;;) {
+            int prev = ht[slot];
+            if (prev < 0) {
+                ht[slot] = s;
+                first_s[s] = -1;
+                break;
+            }
+            if (ids[prev] == tok) {
+                first_s[s] = prev;
+                has_dup = 1;
+                break;
+            }
+            slot = (slot + 1u) & mask;
+        }
+    }
+    #pragma omp parallel for schedule(dynamic, 16)
+    for (int s = 0; s < S; s++) {
+        if (first_s[s] < 0) q36_embed_row(m, ids[s], pos_base + s, dst + (int64_t)s * D);
+    }
+    if (has_dup) {
+        #pragma omp parallel for schedule(static)
+        for (int s = 0; s < S; s++) {
+            int src = first_s[s];
+            if (src >= 0) memcpy(dst + (int64_t)s * D, dst + (int64_t)src * D, (size_t)D * sizeof(float));
+        }
+    }
+    if (S > 4096) { free(ht); free(first_s); }
 }
 #ifdef QWEN36_METAL_GRAPH
 /* A token's embedding row, without the image rows (the Metal graph takes no images). */
@@ -8772,15 +8879,14 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
             exit(1);
         }
     }
-    /* a prompt's rows over the team: each decoded from the file's blocks on its own (LFM3's
-     * Q6_K table, 2048 a row: on one thread the prompt waited for them before the device) */
-    #pragma omp parallel for schedule(static) if (S >= 16)
-    for (int s = 0; s < S; s++) q36_embed_row(m, ids[s], pos_base + s, x + (int64_t)s*D);
+    /* a prompt's rows over the team: deduplicated by token id, each unique row decoded once */
+    q36_embed_batch(m, ids, S, pos_base, x);
     tier_rebuild_evicted(m);
     int chain_n = 0;   /* layers the chain ran (a partial chain: the CPU runs the rest) */
+    int chain_took = 0;   /* the Vulkan or CUDA chain ran every layer and final norm/lm_head (or greedy pick) */
     float *chain_logit = NULL;   /* the Vulkan or the CUDA chain ran the final norm and lm_head */
     int stopped = 0;   /* a chain saw the prompt's control between two chunks */
-    (void)chain_logit; (void)stopped;
+    (void)chain_logit; (void)stopped; (void)chain_took;
 #ifdef COLI_VULKAN
     /* COLI_VK_CHAIN: the layers, the final norm and lm_head on the device; x comes
      * back only when the prefill read-out below needs every row. A partial chain
@@ -8805,31 +8911,37 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
             for (int s = 0; s < S; s++)
                 q36_embed_row(m, ids[s], pos_base + s, x + (int64_t)s*D);
         } else if (rows_only) { free(chain_logit); chain_logit = NULL; }
+        else chain_took = 1;
     }
 #endif
 #ifdef COLI_CUDA
     /* COLI_CUDA_CHAIN: the same on the CUDA device (qwen36_cuda_chain.h), every layer */
-    if (g_cuda_chain && !chain_logit && !stopped) {
-        int echo = 0, rows_only = 0;
+    if (g_cuda_chain && !chain_took && !stopped) {
+        int echo = 0, rows_only = 0, prompt_echo = 0;
 #ifndef QWEN36_NO_MAIN
-        echo = g_echo_k > 0 && g_echo_id && S > 1;
+        prompt_echo = g_echo_k > 0 && g_echo_id && S > 1;
+        echo = prompt_echo;
 #endif
         if (g_hidden_sink || g_q36_mtp.on) echo = 1;   /* the head reads every row */
-        chain_logit = falloc((int64_t)nlogits * c->vocab);
+        m->greedy_done = 0; m->card_done = 0;
+        const int card_greedy = !prompt_echo && !g_hidden_sink && !lf && q36cc_greedy_ok(m, S, nlogits);
+        const int card_sample = !card_greedy && !prompt_echo && !g_hidden_sink && !lf && q36cc_sample_ok(m, S, nlogits);
+        if (!card_greedy && !card_sample) chain_logit = falloc((int64_t)nlogits * c->vocab);
         g_q36_ctl = control;
         chain_n = q36cc_forward(m, x, S, pos_base, lf, echo, nlogits, chain_logit, &rows_only);
         g_q36_ctl = NULL;
         if (!chain_n && control && control->result) {
             free(chain_logit); chain_logit = NULL; stopped = 1;
         } else if (!chain_n) {
-            free(chain_logit); chain_logit = NULL;
+            free(chain_logit); chain_logit = NULL; m->greedy_done = 0; m->card_done = 0;
             q36cc_cpu_step(m, pos_base);
             for (int s = 0; s < S; s++)
                 q36_embed_row(m, ids[s], pos_base + s, x + (int64_t)s*D);
-        } else if (rows_only) { free(chain_logit); chain_logit = NULL; }
+        } else if (rows_only) { free(chain_logit); chain_logit = NULL; m->greedy_done = 0; m->card_done = 0; }
+        else chain_took = 1;
     }
 #endif
-    if (stopped || (!chain_logit && layers_forward_rows(m, x, S, pos_base, chain_n, lf, control))) {
+    if (stopped || (!chain_took && layers_forward_rows(m, x, S, pos_base, chain_n, lf, control))) {
         /* Some layers (or a chain's first chunks) may have advanced, others not. Neither
          * the previous prefix nor a partially processed prompt describes this state. */
         q36_prefill_abort(m, pos_base, S);
@@ -8889,22 +9001,27 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
         free(erow); free(elog);
     }
 #endif
-    float *last = falloc(D);
-    float *logit;
-    if (chain_logit) logit = chain_logit;   /* the chain ran the final norm and lm_head */
-    else
-    logit = falloc((int64_t)nlogits * c->vocab);
+    float *logit = NULL;
     double _th = tm_now();
-    if (!chain_logit)
-    for (int r = 0; r < nlogits; r++) {
-        float *lr = logit + (int64_t)r * c->vocab;
-        rmsnorm_row(last, x + (int64_t)(S - nlogits + r)*D, m->final_norm, D, c->eps);
-        if (!q36_qt_lmhead(m, lr, last, D, c->vocab))
-            matmul_d(lr, last, &m->lm_head, 1, D, c->vocab);
+    if (chain_took && (m->greedy_done || m->card_done)) {
+        logit = NULL;   /* Q36_GREEDY_CARD: argmax already in m->greedy_out; Q36_GPU_SAMPLE: candidates on the card */
+    } else if (chain_logit) {
+        logit = chain_logit;   /* the chain ran the final norm and lm_head */
+        q36_logits_out(c, logit, (int64_t)nlogits * c->vocab);
+    } else {
+        float *last = falloc(D);
+        logit = falloc((int64_t)nlogits * c->vocab);
+        for (int r = 0; r < nlogits; r++) {
+            float *lr = logit + (int64_t)r * c->vocab;
+            rmsnorm_row(last, x + (int64_t)(S - nlogits + r)*D, m->final_norm, D, c->eps);
+            if (!q36_qt_lmhead(m, lr, last, D, c->vocab))
+                matmul_d(lr, last, &m->lm_head, 1, D, c->vocab);
+        }
+        q36_logits_out(c, logit, (int64_t)nlogits * c->vocab);
+        free(last);
     }
-    q36_logits_out(c, logit, (int64_t)nlogits * c->vocab);   /* the chain's too */
     if (tm_on()) { tm_add(S, 5, tm_now()-_th); if (S==1) g_tm_dec_tokens++; else g_tm_pre_tokens += S; }
-    free(x); free(last);
+    free(x);
     if (lf) fclose(lf);
     if (m->resident_collecting) {
         int prefill_end = m->first_step;
@@ -9372,7 +9489,7 @@ static void reset_recurrent(Model *m){
 
 static int q36_pes_after_abort(Model *m, int pos_base, int S);
 static void q36_prefill_abort(Model *m, int pos_base, int S) {
-    /* back to the prompt-end snapshot when its rows lie before the stopped read; else nothing */
+    /* back to the prompt-end or turn snapshot when its rows lie before the stopped read; else nothing */
     if (!q36_pes_after_abort(m, pos_base, S)) { reset_recurrent(m); m->kv_len = 0; }
     pin_drop();   /* the prefix record no longer certifies the pins' KV rows */
     m->resident_collecting = 0;
@@ -9429,6 +9546,9 @@ static void q36_park(Model *m, int np, int max_tok) {
               least = mn && atoi(mn) > 0 ? atoi(mn) : Q36_PARK_MIN, n = np + gen + Q36_PARK_SPEC;
     if ((e && *e == '0') || g_q36_park.on || g_q36_mux_slots != 1 || !m->kvp.fed || m->kvp.tainted ||
         H < least || m->kv_len != H || m->vis_rows || n >= H || !m->K || !m->V) return;
+#ifdef COLI_CUDA
+    q36cc_sync_host(m);   /* Q36_KV_LAZY: pull device-only K/V rows before copying host KV */
+#endif
     const Cfg *c = &m->c; const size_t es = q36_kv_es(), D = (size_t)c->k_head_dim;
     int ok = (g_q36_park.K = calloc((size_t)c->n_layers, sizeof(void *))) != NULL &&
              (g_q36_park.V = calloc((size_t)c->n_layers, sizeof(void *))) != NULL &&
@@ -9648,6 +9768,9 @@ static Q36PsState *q36_ps_state_save(Model *m, size_t *bytes) {
 static void q36_ps_save(Model *m, const int *ids, int P, int with_state) {
     if (!q36_ps_on(m) || P < g_q36_ps.B || m->kvp.tainted || m->kv_len != P) return;
     if (!with_state && q36_ps_needs_state(m)) return;   /* blocks alone serve nothing here */
+#ifdef COLI_CUDA
+    q36cc_sync_host(m);   /* Q36_KV_LAZY: ensure host K/V rows are up to date before snapshotting */
+#endif
     ColiPsPart *parts = (ColiPsPart *)malloc((size_t)2 * m->c.n_layers * sizeof *parts);
     if (!parts) return;
     int np = q36_ps_parts(m, parts);
@@ -9781,11 +9904,11 @@ static void q36_pes_commit(Model *m) {
 
 /* the snapshot's state into the Model, its n positions the record; the devices' rows past them
  * are the abandoned turn's (the chains' watermarks come down to n) */
-static void q36_pes_put(Model *m, int n) {
-    q36_pin_state_put(m, g_q36_pes.st);
+static void q36_snap_put(Model *m, const int *ids, const Q36PinState *st, int n) {
+    q36_pin_state_put(m, st);
     m->kv_len = n;
     kv_prefix_clear(&m->kvp);
-    kv_prefix_record(&m->kvp, g_q36_pes.ids, 0, n);
+    kv_prefix_record(&m->kvp, ids, 0, n);
 #ifdef COLI_VULKAN
     q36c_rollback(m, -1, n);
 #endif
@@ -9805,27 +9928,109 @@ static int q36_pes_restore(Model *m, const int *ids, int np, const float **logit
         memcmp(g_q36_pes.ids, ids, (size_t)n * sizeof(int)) != 0) return 0;
     if (!kv_prefix_holds(&m->kvp, g_q36_pes.ids, n) ||
         !q36_ring_holds(m->ring_pos, m->kv_ring, n - m->c.window + 1, n)) { g_q36_pes.len = 0; return 0; }
-    q36_pes_put(m, n);
+    q36_snap_put(m, g_q36_pes.ids, g_q36_pes.st, n);
     if (n == np) *logit = g_q36_pes.logit;
     return n;
+}
+
+/* The turn snapshot: the DeltaNet state where a user turn's reply opens (the prompt's last
+ * <|im_start|>), taken while that turn's first prompt is read. Qwen3.6's template drops a past
+ * reply's <think> block once the next user message comes, so the conversation the next user turn
+ * resends leaves the held state right after that reply's `<|im_start|>assistant\n`, before every
+ * prompt-end snapshot of the turn's tool rounds: an agent session read its whole conversation
+ * again on every user turn (20-38k tokens a turn on a 35B model). The K/V rows stay where they are,
+ * as the prompt-end snapshot's do, and kv_prefix_holds says whether they still stand. The tool
+ * rounds keep it: only a prompt whose last message is a user's own (not a <tool_response>), or
+ * one it no longer begins, takes a new one. COLI_TURN_SNAPSHOT=0 (or COLI_PROMPT_SNAPSHOT=0,
+ * COLI_KV_PREFIX=0) turns it off. */
+static struct { int *ids; int len, cap; Q36PinState *st; } g_q36_tts;
+
+static int q36_tts_on(const Model *m) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_TURN_SNAPSHOT"); on = !(e && *e == '0'); }
+    return on && q36_pes_on() && !QWEN_GRAPH(m);
+}
+
+/* Where a read of ids[from, np) keeps the turn snapshot: the last opener `turn`, or -1 */
+static int q36_tts_cut(const Model *m, const int *ids, int np, int from, int turn) {
+    if (turn < 0 || !q36_tts_on(m) || m->kvp.tainted || g_q36_park.on) return -1;
+    int t = np - 1;
+    while (t > 0 && ids[t] != turn) t--;
+    if (t <= from) return -1;
+    const int n = g_q36_tts.len;
+    if (n > 0 && n < np && !memcmp(g_q36_tts.ids, ids, (size_t)n * sizeof(int))) {
+        /* the one held begins this prompt: a new one only where a user's own message comes before */
+        int u = t - 1;
+        while (u > 0 && ids[u] != turn) u--;
+        if (ids[u] != turn) return -1;
+        unsigned char txt[512]; int k = 0;
+        for (int i = u + 1; i < t && k < 32; i++) { int bn = 0; decode_id_to_bytes(ids[i], txt + k, &bn); k += bn; }
+        static const char tool[] = "user\n<tool_response>";
+        if (k < 5 || memcmp(txt, "user\n", 5) || (k >= (int)sizeof tool - 1 && !memcmp(txt, tool, sizeof tool - 1))) return -1;
+    }
+    return t;
+}
+
+/* After a read up to t: the state there, with its ids */
+static void q36_tts_save(Model *m, const int *ids, int t) {
+    if (m->kv_len != t) return;
+    const double t0 = now_s();
+    g_q36_tts.len = 0;
+    if (g_q36_tts.cap < t) {
+        int *grown = (int *)realloc(g_q36_tts.ids, (size_t)t * sizeof(int));
+        if (!grown) return;
+        g_q36_tts.ids = grown; g_q36_tts.cap = t;
+    }
+    if (!(g_q36_tts.st = q36_pin_state_save(m, g_q36_tts.st))) return;
+    memcpy(g_q36_tts.ids, ids, (size_t)t * sizeof(int));
+    g_q36_tts.len = t;
+    if (getenv("COLI_PREFIX_LOG")) {
+        fprintf(stderr, "[PREFIX] turn snapshot at %d tokens, %.1f ms\n", t, (now_s() - t0) * 1e3);
+        fflush(stderr);
+    }
+}
+
+/* The turn snapshot back when it begins this prompt and its rows still stand: its length, or 0 */
+static int q36_tts_restore(Model *m, const int *ids, int np) {
+    const int n = g_q36_tts.len;
+    if (!q36_tts_on(m) || n < 1 || n >= np || !g_q36_tts.st ||
+        memcmp(g_q36_tts.ids, ids, (size_t)n * sizeof(int)) != 0) return 0;
+    if (!kv_prefix_holds(&m->kvp, g_q36_tts.ids, n) ||
+        !q36_ring_holds(m->ring_pos, m->kv_ring, n - m->c.window + 1, n)) {
+        if (!g_q36_park.on) g_q36_tts.len = 0;   /* a parked conversation brings its rows back */
+        return 0;
+    }
+    q36_snap_put(m, g_q36_tts.ids, g_q36_tts.st, n);
+    return n;
+}
+
+/* A snapshot of n positions that lies before a stopped read at pos_base and whose rows still stand */
+static int q36_snap_before(const Model *m, const int *ids, int n, const Q36PinState *st, int pos_base) {
+    return n >= 1 && n <= pos_base && st && kv_prefix_holds(&m->kvp, ids, n) &&
+           q36_ring_holds(m->ring_pos, m->kv_ring, n - m->c.window + 1, n);
 }
 
 /* A read stopped part way (a client gone mid-prompt): some layers advanced, others not, and
  * the record still says what came before the read. The rows before pos_base are untouched, so
  * a snapshot that lies before it is the state again at once (the next turn reads only what is
  * new), with the ring slots the read may have written forgotten, whatever order the layers
- * wrote them in. */
+ * wrote them in. Either snapshot serves, the longer first: a read that began at a restored turn
+ * snapshot (a new user turn, the past reply's <think> dropped) leaves the prompt-end snapshot's
+ * rows no longer in the record, and without the turn snapshot the next turn read it all again. */
 static int q36_pes_after_abort(Model *m, int pos_base, int S) {
-    const int n = g_q36_pes.len;
-    if (QWEN_GRAPH(m)) return 0;
-    if (!q36_pes_on() || n < 1 || n > pos_base || !g_q36_pes.st ||
-        !kv_prefix_holds(&m->kvp, g_q36_pes.ids, n)) return 0;
+    if (QWEN_GRAPH(m) || !q36_pes_on()) return 0;
     if (m->ring_pos && m->kv_ring)
         for (int t = pos_base; t < pos_base + S && t < pos_base + m->kv_ring; t++) m->ring_pos[t % m->kv_ring] = -1;
-    if (!q36_ring_holds(m->ring_pos, m->kv_ring, n - m->c.window + 1, n)) return 0;
-    q36_pes_put(m, n);
+    const int np = q36_snap_before(m, g_q36_pes.ids, g_q36_pes.len, g_q36_pes.st, pos_base) ? g_q36_pes.len : 0;
+    const int nt = q36_tts_on(m) && q36_snap_before(m, g_q36_tts.ids, g_q36_tts.len, g_q36_tts.st, pos_base)
+                 ? g_q36_tts.len : 0;
+    if (!np && !nt) return 0;
+    const int turn = nt > np;
+    if (turn) q36_snap_put(m, g_q36_tts.ids, g_q36_tts.st, nt);
+    else      q36_snap_put(m, g_q36_pes.ids, g_q36_pes.st, np);
     if (getenv("COLI_PREFIX_LOG"))
-        fprintf(stderr, "[PREFIX] the read stopped at %d: back to the prompt-end snapshot, %d tokens\n", pos_base, n);
+        fprintf(stderr, "[PREFIX] the read stopped at %d: back to the %s snapshot, %d tokens\n",
+                pos_base, turn ? "turn" : "prompt-end", turn ? nt : np);
     return 1;
 }
 
@@ -10034,12 +10239,15 @@ static void ensure_kv(Model *m){
  * Whether a proposal is drafted is the gate's call (spec_draft.h): the measured
  * acceptance by draft position and the measured cost of a verify by its rows;
  * COLI_SPEC_GATE=0 drafts every proposal in full (tests). */
+#include "argmax_first.h"
 typedef struct {
     int lookup, lookup_max;      /* COLI_LOOKUP: on; COLI_LOOKUP_DRAFTS: drafts per verify, 1..5 */
     int mtp_force, mtp_force_row;
     int mtp, ahead_src;          /* Q36_MTP: the head drafts too; the source of the verify ahead */
     int mtp_depth;               /* Q36_MTP_DRAFTS: drafts per verify, 1..7 (1 unset); 0 ("auto") = the gate's pick up to 7 */
     int mtp_pstep;               /* Q36_MTP_PSTEP: the verify's depth from the drafts' own probabilities */
+    int keep;                    /* COLI_SPEC_GATE_KEEP: the gate goes on from the generation before's */
+    int decline, decline_n;      /* Q36_SPEC_DECLINE: a fixed depth worth less than a plain step is not drafted; its probe's clock */
     float ahead_p[Q36_SPEC_ROWS];/* those probabilities, for the gate once the verify is judged */
     uint64_t mtp_drafts, mtp_accepted;
     int force, force_row;        /* COLI_LOOKUP_FORCE (tests): the oracle's tokens as the proposal */
@@ -10048,6 +10256,7 @@ typedef struct {
     int ahead_n, ahead_i, ahead_pos;   /* a verify's rows at ahead_pos.., ahead_i the next to hand out */
     int ids[Q36_SPEC_ROWS];
     float *ahead_logit;
+    int greedy, next_tok, ahead_tok[Q36_SPEC_ROWS];   /* Q36_GREEDY_CARD: argmax per row without logits down */
     uint64_t drafts, accepted, verifies, forwards, tokens;
     int ended_ahead;             /* the generation ended with a verify's rows unconsumed (undone) */
     /* The Metal graph's MTP head (qwen36_graph_mtp_load) drafts, one token a verify. Its confidence (the draft's
@@ -10058,7 +10267,22 @@ typedef struct {
     float min_p, draft_p;
     uint64_t skipped, idle;
     unsigned past;
+    /* sampled requests (spec_exact.h): the caller's temperature and nucleus, set at each pick;
+     * the verify's MTP/DFlash2 drafts' q, whether they were drawn from it, and whether q
+     * describes them (not under a forced mode, which replaces drafts) */
+    float temp, top_p;
+    SpecQ q[Q36_SPEC_ROWS];
+    int q_ok, drawn;
+    /* Q36_GPU_SAMPLE: card asks for the rows' nucleus candidates instead of their logits (serve_one_turn,
+     * a sampled request); card_valid: the last forward left them, card_row the row the next pick reads,
+     * card_seq the forward they belong to (no forward may run before the last pick of its rows) */
+    int card, card_valid, card_row;
+    float card_t, card_p;        /* the sampling the card took them at */
+    unsigned long long card_seq;
+    Model *card_m;
 } Q36Spec;
+/* the rule for sampled requests' head drafts, for the process (COLI_SPEC_SOFT, default auto) */
+static SpecSoftGate g_q36_soft; static int g_q36_soft_ready = 0;
 static const int *g_q36_oracle; static int g_q36_oracle_n;   /* ref.json's full ids (COLI_LOOKUP_FORCE) */
 
 static int q36_spec_force_mode(const char *v, int *row) {
@@ -10098,6 +10322,8 @@ static float q36_mtp_min_p(void) {
 }
 #endif
 
+static SpecGate g_q36_gate_kept; static int g_q36_gate_kept_on;   /* COLI_SPEC_GATE_KEEP=1 */
+
 static void q36_spec_begin(Model *m, Q36Spec *sp, const int *prompt, int np) {
     memset(sp, 0, sizeof *sp);
     const char *e = getenv("COLI_LOOKUP");
@@ -10112,6 +10338,11 @@ static void q36_spec_begin(Model *m, Q36Spec *sp, const int *prompt, int np) {
     sp->force = q36_spec_force_mode(getenv("COLI_LOOKUP_FORCE"), &sp->force_row);
     e = getenv("COLI_SPEC_GATE");
     spec_gate_init(&sp->gate, e && *e == '0');
+    /* COLI_SPEC_GATE_KEEP=1: what the last generation measured (acceptance, rho, the draft costs)
+     * instead of the priors: a turn of the MTP profile ran whole on rows 2:1.50 3:2.00 for a real 1.04 */
+    e = getenv("COLI_SPEC_GATE_KEEP");
+    sp->keep = e && *e == '1' && !sp->gate.off;
+    if (sp->keep && g_q36_gate_kept_on) spec_gate_carry(&sp->gate, &g_q36_gate_kept);
     /* DFlash2: a request's first step plain, so its deep verifies are priced with T(1) measured
      * (SPEC_RHO0 makes eight rows cost 4.5 steps: the drafts were cut at about four, 56 tok/s on code
      * against 65 at seven) */
@@ -10140,6 +10371,8 @@ static void q36_spec_begin(Model *m, Q36Spec *sp, const int *prompt, int np) {
      * within a fixed depth above; Q36_MTP_PSTEP=0 keeps it whatever the drafts look like */
     e = getenv("Q36_MTP_PSTEP");
     sp->mtp_pstep = !(e && *e == '0');
+    e = getenv("Q36_SPEC_DECLINE");
+    sp->decline = e && *e == '1';
 #ifdef QWEN36_METAL_GRAPH
     /* The Metal graph drafts with its own MTP head (the other engines' head is not loaded beside it, so sp->mtp
      * is 0); prompt lookup only under COLI_LOOKUP_FORCE (tests of the verify). */
@@ -10287,10 +10520,42 @@ static int q36_mtp_depth(Q36Spec *sp, int room, double *value) {
             return 0;
         }
         int km = sp->mtp_depth < maxm ? sp->mtp_depth : maxm;
+        /* Q36_SPEC_DECLINE=1: no draft while no depth up to the fixed one is worth a plain step, by the
+         * measured acceptance, rows and the drafter's block (DFlash2 at 93k positions: a 181 ms block
+         * before a 51 ms step, 5.7 tok/s). The first such step of a generation and every SPEC_PROBE after it draft all the same (a kept gate,
+         * COLI_SPEC_GATE_KEEP, would else never probe in generations shorter than SPEC_PROBE), so the
+         * acceptance and the block's cost stay measured and drafting comes back. Needs T(1) measured. */
+        if (sp->decline && !sp->gate.off && !sp->mtp_force && sp->gate.t_w[1] > 0.0) {
+            double bv = 1.0;
+            for (int k = 1; k <= km; k++) { double v = spec_gate_value(&sp->gate, SPEC_SRC_MTP, k, NULL); if (v > bv) bv = v; }
+            if (!(bv > 1.0)) {
+                if (sp->decline_n++ % SPEC_PROBE) { sp->gate.declined[SPEC_SRC_MTP]++; if (value) *value = 1.0; return 0; }
+                sp->gate.probes[SPEC_SRC_MTP]++;
+            }
+        }
         if (value) *value = spec_gate_value(&sp->gate, SPEC_SRC_MTP, km, NULL);
         return km;
     }
     return spec_gate_pick(&sp->gate, SPEC_SRC_MTP, maxm, value);
+}
+
+/* Q36_GPU_SAMPLE around a forward: ask for the candidates, then note whether the chain left them */
+static void q36_spec_card_want(Model *m, Q36Spec *sp) {
+    m->card_done = 0;
+    m->card_want = sp->card; m->card_temp = sp->temp; m->card_topp = sp->top_p;
+}
+static int q36_spec_card_took(Model *m, Q36Spec *sp) {
+    m->card_want = 0;
+    if (!m->card_done) return 0;
+    m->card_done = 0;
+#ifdef COLI_CUDA
+    sp->card_valid = 1; sp->card_row = 0; sp->card_m = m; sp->card_seq = q36cc_sample_seq(m);
+    sp->card_t = m->card_temp; sp->card_p = m->card_topp;
+    return 1;
+#else
+    (void)sp;
+    return 0;
+#endif
 }
 
 /* The logits that follow `tok`, fed at `pos`, exactly as step(m,&tok,1,pos) gives
@@ -10311,12 +10576,21 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
 #ifdef QWEN36_METAL_GRAPH
     if (sp->graph_mtp) q36_spec_past(m, sp, tok);
 #endif
+    const int card_was = sp->card_valid;
+    sp->card_valid = 0;
     if (sp->ahead_n) {
         int i = sp->ahead_i;
         if (tok == sp->ids[i] && pos == sp->ahead_pos + i &&
             (sp->ahead_src == SPEC_SRC_MTP ? sp->mtp_force : sp->force) != 'r') {
-            float *logit = falloc(V);
-            memcpy(logit, sp->ahead_logit + (int64_t)(i - 1) * V, (size_t)V * sizeof(float));
+            float *logit = NULL;
+            if (sp->greedy && !sp->ahead_logit) {
+                sp->next_tok = sp->ahead_tok[i];
+            } else if (card_was && !sp->ahead_logit) {
+                sp->card_valid = 1; sp->card_row = i;   /* row i's candidates, still on the card */
+            } else {
+                logit = falloc(V);
+                memcpy(logit, sp->ahead_logit + (int64_t)(i - 1) * V, (size_t)V * sizeof(float));
+            }
             if (sp->ahead_src == SPEC_SRC_MTP) sp->mtp_accepted++; else sp->accepted++;
             if (++sp->ahead_i == sp->ahead_n) q36_spec_settle(m, sp, sp->ahead_n, 0);
             return logit;
@@ -10364,22 +10638,32 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
         }
         if (k > 0 && !q36_spec_alloc(m, k)) k = 0;
     } else if (sp->mtp && room > 0 && q36_draft_ready(pos)) k = -q36_mtp_depth(sp, room, NULL);
+    sp->q_ok = sp->drawn = 0;
     if (k < 0) {   /* the MTP head's drafts: the first from the model's row, the deeper ones
                     * from the head's own row before */
         int km = -k;
         k = q36_spec_alloc(m, km) ? km : 0;
+        if (!g_q36_soft_ready) { spec_soft_gate_init(&g_q36_soft, 2); g_q36_soft_ready = 1; }
+        const int forced = sp->mtp_force != 0;
+        sp->q_ok = sp->temp > 0.f && g_q36_soft.mode != 0 && !forced;
+        sp->drawn = sp->q_ok && spec_soft_gate_drawn(&g_q36_soft, sp->temp);
 #ifdef COLI_CUDA
         if (k && g_q36_df.on) {   /* DFlash2's drafter: the block in one pass, its time the verify's */
             float pr[Q36_SPEC_ROWS], *emb = falloc(c->hidden);
             t_verify = now_s();
             q36_embed_row(m, tok, pos, emb);
-            int n = df_draft(&g_q36_df, emb, tok, pos, k, d, pr);
+            int n = df_draft(&g_q36_df, emb, tok, pos, k, d, pr, sp->q_ok ? sp->q : NULL, sp->drawn,
+                             sp->temp, q36_rand01);
             free(emb);
             if (n < k) k = n;
             for (int j = 0; j < k; j++) sp->ahead_p[j] = pr[j];
-            if (sp->mtp_pstep && sp->mtp_depth && !sp->mtp_force && k > 1) {
+            /* Q36_SPEC_DECLINE: the block's time is the gate's cost of drafting, not the verify's rows'
+             * (lookup's verifies read the same T(rows)), and drafts the gate values under a plain step
+             * are dropped, the first too */
+            if (sp->decline && n > 0) { spec_gate_pre_cost(&sp->gate, SPEC_SRC_MTP, now_s() - t_verify); t_verify = 0; }
+            if (sp->mtp_pstep && sp->mtp_depth && !sp->mtp_force && k > (sp->decline ? 0 : 1)) {
                 int kp = spec_gate_pick_p(&sp->gate, SPEC_SRC_MTP, k, sp->ahead_p, NULL);
-                k = kp < 1 ? 1 : kp;
+                k = kp < 1 ? (sp->decline ? 0 : 1) : kp;
             }
             if (k && sp->mtp_force) {
                 Q36Spec forced = *sp; forced.force = sp->mtp_force; forced.force_row = sp->mtp_force_row;
@@ -10394,6 +10678,8 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
         if (k) {
             float *hd = falloc(c->hidden);
             t_verify = now_s();
+            g_q36_mtp.q = sp->q_ok ? &sp->q[0] : NULL; g_q36_mtp.qdrawn = sp->drawn;
+            g_q36_mtp.qtemp = sp->temp; g_q36_mtp.qtopp = sp->top_p;
             d[0] = q36_mtp_draft(m, tok, pos, hd);
             sp->ahead_p[0] = g_q36_mtp.last_p;
             double t_first = now_s();
@@ -10406,6 +10692,7 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
                     (sp->mtp_pstep && sp->mtp_depth && !sp->mtp_force &&
                      !spec_gate_deeper_p(&sp->gate, SPEC_SRC_MTP, j, sp->ahead_p))) { k = j; break; }
                 double t1 = now_s();
+                g_q36_mtp.q = sp->q_ok ? &sp->q[j] : NULL;
                 d[j] = q36_mtp_draft_more(m, hd, d[j - 1], pos + j);
                 sp->ahead_p[j] = g_q36_mtp.last_p;
                 spec_gate_draft_cost(&sp->gate, SPEC_SRC_MTP, now_s() - t1);
@@ -10420,6 +10707,7 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
                 k = kp < 1 ? 1 : kp;
             }
             t_verify += now_s() - t_first;   /* the deeper drafts are the gate's draft cost, not the verify's */
+            g_q36_mtp.q = NULL;
             free(hd);
             if (sp->mtp_force) {
                 Q36Spec forced = *sp; forced.force = sp->mtp_force; forced.force_row = sp->mtp_force_row;
@@ -10434,20 +10722,43 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
     if (!k) {
         sp->forwards++;
         double t0 = now_s();
+        if (sp->greedy) { m->greedy_out = &sp->next_tok; m->greedy_done = 0; }
+        else q36_spec_card_want(m, sp);
         float *logit = step(m, &tok, 1, pos);
+        m->greedy_out = NULL;
+        if (q36_spec_card_took(m, sp)) { free(logit); logit = NULL; }
         spec_gate_forward(&sp->gate, 1, now_s() - t0);
+        if (sp->greedy && logit && !m->greedy_done) {
+            sp->next_tok = argmax_first(logit, V);
+            free(logit); logit = NULL;
+        }
         return logit;
     }
-    int S = k + 1;
+    int S = k + 1, picks[Q36_SPEC_ROWS];
     sp->ids[0] = tok; memcpy(sp->ids + 1, d, (size_t)k * sizeof(int));
     m->snap_rows = k; g_q36_rowwise = 1;
     double t0 = t_verify ? t_verify : now_s();
+    if (sp->greedy) { m->greedy_out = picks; m->greedy_done = 0; }
+    else q36_spec_card_want(m, sp);
     float *logit = step_ex(m, sp->ids, S, pos, S);
+    m->greedy_out = NULL;
+    const int card_took = q36_spec_card_took(m, sp);
     spec_gate_forward(&sp->gate, S, now_s() - t0);
     m->snap_rows = 0; g_q36_rowwise = 0;
     sp->forwards++; sp->verifies++;
     if (src == SPEC_SRC_MTP) sp->mtp_drafts += (uint64_t)k; else sp->drafts += (uint64_t)k;
     sp->ahead_n = S; sp->ahead_i = 1; sp->ahead_pos = pos; sp->ahead_src = src;
+    if (sp->greedy) {
+        if (logit && !m->greedy_done) {
+            for (int r = 0; r < S; r++) picks[r] = argmax_first(logit + (int64_t)r * V, V);
+            free(logit); logit = NULL;
+        }
+        sp->next_tok = picks[0];
+        for (int r = 1; r < S; r++) sp->ahead_tok[r] = picks[r];
+        sp->ahead_logit = NULL;
+        return NULL;
+    }
+    if (card_took) { free(logit); sp->ahead_logit = NULL; return NULL; }
     sp->ahead_logit = falloc((int64_t)k * V);
     memcpy(sp->ahead_logit, logit + V, (size_t)k * V * sizeof(float));
     return logit;
@@ -10457,12 +10768,19 @@ static float *q36_spec_step(Model *m, Q36Spec *sp, int tok, int pos, int more) {
  * state is the one plain decoding leaves after the same tokens. */
 static void q36_spec_end(Model *m, Q36Spec *sp) {
     if (sp->ahead_n) { sp->ended_ahead = 1; q36_spec_settle(m, sp, sp->ahead_i, 0); }
+    if (sp->keep && !sp->gate.off) { g_q36_gate_kept = sp->gate; g_q36_gate_kept_on = 1; }
 #ifdef QWEN36_METAL_GRAPH
     if (m->graph) qg_gguf_lock(m, m->graph, 0, 1);   /* a request without a decode step: the dense pages go back */
 #endif
 }
 
 static void q36_spec_report(const Q36Spec *sp, const char *scope) {
+    if (sp->mtp_drafts && g_q36_soft.rows)
+        fprintf(stderr, "[qwen36 mtp sampled] %s: expected keep %.1f%% drawn vs %.1f%% argmax over %llu rows | "
+                        "drawn drafts kept %llu/%llu (COLI_SPEC_SOFT=%s)\n", scope,
+                100.0 * g_q36_soft.keep_drawn, 100.0 * g_q36_soft.keep_point, (unsigned long long)g_q36_soft.rows,
+                (unsigned long long)g_q36_soft.drawn_kept, (unsigned long long)g_q36_soft.drawn_drafts,
+                g_q36_soft.mode == 2 ? "auto" : g_q36_soft.mode ? "1" : "0");
     if (sp->mtp_drafts) {
         char g[384]; spec_gate_describe(&sp->gate, SPEC_SRC_MTP, g, sizeof g);
         /* the graph's drafts skip the gate: what it measured follows "off:" */
@@ -10523,10 +10841,14 @@ static void generate(Model *m, const int *prompt, int np, int n_new, int *out) {
     int len = np;
     Q36Spec *sp = &g_q36_run_spec;
     q36_spec_begin(m, sp, prompt, np);   /* COLI_LOOKUP=1: drafts, every token still the argmax below */
+    sp->greedy = !getenv("DUMP") && !getenv("COLI_LOGIT_DUMP");
     for (int s = 0; s < n_new; s++) {
-        dump_logits(logit, c->vocab);
-        int best = 0; float bv = logit[0];
-        for (int i = 1; i < c->vocab; i++) if (logit[i] > bv) { bv = logit[i]; best = i; }
+        if (logit) dump_logits(logit, c->vocab);
+        int best;
+        if (logit) {
+            best = 0; float bv = logit[0];
+            for (int i = 1; i < c->vocab; i++) if (logit[i] > bv) { bv = logit[i]; best = i; }
+        } else best = sp->next_tok;
         if (s == 0 && g_ttft < 0) g_ttft = now_s() - g_gen_t0;   /* record TTFT */
         if (g_stream) { stream_token(best); fflush(stdout); }
         if (s == n_new - 1) { free(logit); out[len++] = best; break; }
@@ -10814,6 +11136,104 @@ static void serve_data(const char *id, const char *p, int n){
 
 #include "qwen36_sample.h"
 
+static int q36_spec_pick(Q36Spec *sp, const float *lo, int V, float temp, float top_p);
+#ifdef COLI_CUDA
+static int q36_rank_id_asc(const void *a, const void *b) {
+    const SampleProb *x = (const SampleProb *)a, *y = (const SampleProb *)b;
+    return (x->id > y->id) - (x->id < y->id);
+}
+/* Q36_GPU_SAMPLE: the pick from the row's candidates on the card, q36_spec_pick's arithmetic and rand()
+ * calls on the nucleus alone (serve_nucleus_cand, spec_exact_settle_sparse); a list that cannot stand
+ * for the row (overflow, a non-finite row, a walk short of the cut) reads the whole row and picks as before */
+static int q36_spec_pick_card(Q36Spec *sp, int V, float temp, float top_p) {
+    const CcSampleHdr *h; const CcSampleCand *cd;
+    const int r = sp->card_row;
+    if (!q36cc_card_row(sp->card_m, r, sp->card_seq, &h, &cd))
+        q36cc_fatal("a sampled row's candidates were overwritten before its pick");
+    SampleProb *rank = NULL; double kept = 0.0; int n = -1;
+    if (!h->flags && h->n > 0 && temp == sp->card_t && top_p == sp->card_p) {
+        rank = (SampleProb *)malloc((size_t)h->n * sizeof *rank);
+        if (rank) n = serve_nucleus_cand((const SampleCand *)cd, h->n, h->mx, h->sum, h->last, temp, top_p, rank, &kept);
+    }
+    if (n < 0) {
+        free(rank);
+        float *row = falloc(V);
+        if (q36cc_logit_row(sp->card_m, r, sp->card_seq, row)) {
+            int tok = q36_spec_pick(sp, row, V, temp, top_p);
+            free(row);
+            return tok;
+        }
+        free(row);
+        /* the device failed after the forward: the next forward finds it and moves to the CPU; this token
+         * draws from the listed candidates. shortcut: inexact for this one token when the list overflowed,
+         * only after a device fault */
+        if (h->n < 1) q36cc_fatal("a sampled row's logits could not be read and it lists no candidates");
+        fprintf(stderr, "[chain] qwen36: a sampled row's logits could not be read; drawing from its %d listed candidates\n", h->n);
+        rank = (SampleProb *)malloc((size_t)h->n * sizeof *rank);
+        if (!rank) q36cc_fatal("out of memory drawing a sampled row");
+        for (int j = 0; j < h->n; j++) { rank[j].id = cd[j].id; rank[j].p = expf((cd[j].lg - h->mx) / temp); }
+        qsort(rank, (size_t)h->n, sizeof *rank, sample_prob_desc);
+        n = 0; kept = 0.0;
+        while (n < h->n && kept < top_p * h->sum) kept += rank[n++].p;
+        int tok = serve_draw(rank, n, kept);
+        free(rank);
+        return tok;
+    }
+    if (temp > 0.f && sp->q_ok && sp->ahead_n && sp->ahead_i < sp->ahead_n && sp->ahead_src == SPEC_SRC_MTP) {
+        const int i = sp->ahead_i;
+        SampleProb *byid = (SampleProb *)malloc((size_t)n * sizeof *byid);
+        int *ids = (int *)malloc((size_t)n * sizeof(int));
+        float *p = (float *)malloc((size_t)n * sizeof(float));
+        if (byid && ids && p) {
+            memcpy(byid, rank, (size_t)n * sizeof *byid);
+            qsort(byid, (size_t)n, sizeof *byid, q36_rank_id_asc);
+            for (int k = 0; k < n; k++) { ids[k] = byid[k].id; p[k] = (float)(byid[k].p / kept); }   /* spec_exact_target's */
+            spec_soft_gate_observe_ab(&g_q36_soft, spec_exact_keep_drawn_sparse(n, ids, p, &sp->q[i - 1]),
+                                      spec_exact_keep_point_sparse(n, ids, p, &sp->q[i - 1]));
+            if (sp->drawn) {
+                double keep = q36_rand01(), res = q36_rand01();
+                int kd, tok = spec_exact_settle_sparse(n, ids, p, &sp->q[i - 1], sp->ids[i], keep, res, &kd);
+                g_q36_soft.drawn_drafts++; if (kd) g_q36_soft.drawn_kept++;
+                free(byid); free(ids); free(p); free(rank);
+                return tok;
+            }
+        }
+        free(byid); free(ids); free(p);
+    }
+    int tok = serve_draw(rank, n, kept);
+    free(rank);
+    return tok;
+}
+#endif
+/* The caller's pick when a verify's head draft (MTP or DFlash2) waits for it (spec_exact.h,
+ * as qwen38.c's q38_spec_pick): a draft drawn from the drafter's q is settled by
+ * min(1, p/q), else a residual token (never the draft); an argmax draft keeps the plain
+ * serve_sample, the same rand() draws as without drafts, and only tells the gate. */
+static int q36_spec_pick(Q36Spec *sp, const float *lo, int V, float temp, float top_p) {
+    sp->temp = temp; sp->top_p = top_p;   /* the next verify drafts at the request's sampling */
+    if (!lo && sp->greedy) return sp->next_tok;
+#ifdef COLI_CUDA
+    if (!lo && sp->card_valid) return q36_spec_pick_card(sp, V, temp, top_p);
+#endif
+    if (temp > 0.f && sp->q_ok && sp->ahead_n && sp->ahead_i < sp->ahead_n && sp->ahead_src == SPEC_SRC_MTP) {
+        int i = sp->ahead_i;
+        float *p = (float *)malloc((size_t)V * sizeof(float));
+        if (p && !spec_exact_target(p, lo, V, temp, top_p)) {
+            spec_soft_gate_observe(&g_q36_soft, p, V, &sp->q[i - 1]);
+            if (sp->drawn) {
+                coli_logit_dump(lo, V);
+                double keep = q36_rand01(), res = q36_rand01();
+                int kept, tok = spec_exact_settle(p, V, &sp->q[i - 1], sp->ids[i], keep, res, &kept);
+                g_q36_soft.drawn_drafts++; if (kept) g_q36_soft.drawn_kept++;
+                free(p);
+                return tok;
+            }
+        }
+        free(p);
+    }
+    return serve_sample(lo, V, temp, top_p);
+}
+
 /* Chat turns end on <|im_end|>, base completions on <|endoftext|>. Resolve
  * both ids from the tokenizer's added_tokens: Qwen3.6's 248320-token vocab
  * puts them at 248044+, so the old hardcoded 151645 (the 151k-vocab Qwen id)
@@ -10834,14 +11254,12 @@ static int serve_eos_ids(int *ids, int cap){
     return n;
 }
 
-#ifdef QWEN36_METAL_GRAPH
 /* The token that opens a turn of the chat template, -1 without one. */
 static int serve_turn_id(void){
     for(int k=0;k<g_nspecial;k++)
         if(!strcmp(g_sp_str[k],"<|im_start|>")) return g_sp_id[k];
     return -1;
 }
-#endif
 
 /* Un CANCEL per la richiesta in corso, visto SENZA bloccare (#1332).
  *
@@ -11222,6 +11640,11 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
             fprintf(stderr, "[PREFIX] resuming from the prompt-end snapshot: %d of %d prompt tokens\n", reuse, np);
             fflush(stderr);
         }
+        /* a new user turn: the last one's reply resent without its <think> block */
+        if (!reuse && (reuse = q36_tts_restore(m, ids, np)) && getenv("COLI_PREFIX_LOG")) {
+            fprintf(stderr, "[PREFIX] resuming from the turn snapshot: %d of %d prompt tokens\n", reuse, np);
+            fflush(stderr);
+        }
     }
     /* the prompt the store holds further than the slot does: another conversation's on the same
      * system prompt, or this one's before another took the slot (q36_ps_take) */
@@ -11320,6 +11743,16 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
             prefill_control = control.result;
             if (!prefill_control) { q36_ps_save(m, ids, marks[k], 1); at = marks[k]; }
         }
+        /* and where the reply opens, the state the next user turn starts from (q36_tts_cut);
+         * the marks never pass it */
+        const int cut = q->logprobs == 0 && !q->pin && !q36_attention_only(m) ? q36_tts_cut(m, ids, np, reuse, serve_turn_id()) : -1;
+        if (!prefill_control && cut >= at) {
+            if (cut > at) {
+                free(step_ex_control(m, ids + at, cut - at, at, 1, interruptible ? &control : NULL));
+                prefill_control = control.result;
+            }
+            if (!prefill_control) { q36_tts_save(m, ids, cut); at = cut; }
+        }
         if (!prefill_control) {
             lo = step_ex_control(m, ids + at, np - at, at, 1,
                                  interruptible ? &control : NULL);
@@ -11385,9 +11818,11 @@ static void serve_one_turn(Model *m, ServeReq *q){
     double t0=clk.t0;
     unsigned char sbuf[16]; int sbn=0;
     Q36Spec spec; q36_spec_begin(m, &spec, ids, np);   /* COLI_LOOKUP=1: drafts, every token still sampled from the exact logits */
+    spec.greedy = q->temp <= 0.f && q->logprobs == 0 && !getenv("COLI_LOGIT_DUMP") && !getenv("DUMP");
+    spec.card = q->temp > 0.f && q->top_p > 0.f && q->top_p < 1.f && q->logprobs == 0 && !getenv("COLI_LOGIT_DUMP") && !getenv("DUMP");
     for(int s=0;s<q->max_tok;s++){
-        dump_logits(lo, m->c.vocab);
-        int tk = serve_sample(lo, m->c.vocab, q->temp, q->top_p);
+        if(lo) dump_logits(lo, m->c.vocab);
+        int tk = (!lo && spec.greedy) ? spec.next_tok : q36_spec_pick(&spec, lo, m->c.vocab, q->temp, q->top_p);
         /* La coda si calcola PRIMA della free: dopo, lo non c'e piu. */
         char lptail[1024]; lptail[0]=0;
         if(q->logprobs>0) coli_logprob_tail(lptail,sizeof lptail,lo,m->c.vocab,tk,q->logprobs);
@@ -12251,6 +12686,138 @@ static void tier_warmstart(Model *m, int expert_is_int4) {
     int *wpl = malloc((size_t)cap_total*sizeof(int));
     int *wpe = malloc((size_t)cap_total*sizeof(int));
     int wn = qt_plan_fill(wpl, wpe, cap_total);
+#ifdef COLI_CUDA
+    /* Direct-to-VRAM GGUF exact-arena wave warmstart when ALL active experts fit in VRAM:
+     * skips 20+ GB RAM cache allocation, skips CPU Q36_ILV16 interleaving, reads 64-expert waves
+     * in parallel via OpenMP straight into double-buffered page-locked staging buffers, and DMAs
+     * each wave directly into the contiguous VRAM arena asynchronously (3-4x faster load, ~13x less RAM). */
+    if (g_gguf && wn > 0 && qt_warm_gguf_ready()) {
+        int active_tot = 0;
+        for (int l = 0; l < m->c.n_layers; l++) if (!q36_dense_l(&m->c, l)) active_tot += m->c.n_experts;
+        const char *wd_env = getenv("Q36_WARM_DIRECT");
+        int want_wd = !(wd_env && *wd_env == '0');
+        if (want_wd && wn == active_tot) {
+            enum { Q36_GWAVE = 64 };
+            size_t max_sl = qt_warm_gguf_max_slot();
+            size_t stg_bytes = (size_t)Q36_GWAVE * max_sl;
+            size_t stg_stride = (stg_bytes + 4095u) & ~(size_t)4095u;
+            uint8_t *stg_base = NULL;
+            if (max_sl > 0) {
+#ifdef _WIN32
+                stg_base = (uint8_t *)_aligned_malloc(2 * stg_stride, 4096);
+#else
+                if (posix_memalign((void **)&stg_base, 4096, 2 * stg_stride)) stg_base = NULL;
+#endif
+            }
+            if (stg_base) {
+                memset(stg_base, 0, 2 * stg_stride);
+                uint8_t *stg[2] = { stg_base, stg_base + stg_stride };
+                int pinned = coli_cuda_host_register(stg_base, 2 * stg_stride);
+                int ok_all = 1, done_n = 0, used_async = 0;
+                int cur = 0, prev_valid = 0, prev_dev = 0, prev_l = 0, prev_e0 = 0, prev_cnt = 0;
+                int prev_aslot[Q36_GWAVE];
+                for (int l = 0; l < m->c.n_layers && ok_all; l++) {
+                    if (q36_dense_l(&m->c, l)) continue;
+                    const GqExp *x = &m->gqx[l];
+                    const int E = m->c.n_experts;
+                    for (int e0 = 0; e0 < E && ok_all; e0 += Q36_GWAVE) {
+                        int cnt = E - e0 < Q36_GWAVE ? E - e0 : Q36_GWAVE;
+                        int dev = 0, aslot[Q36_GWAVE];
+                        void *dptr[Q36_GWAVE];
+                        size_t ou = 0, od = 0, sl = 0;
+                        int got = 0;
+                        for (int k = 0; k < cnt; k++) {
+                            if (!qt_warm_gguf_begin(l, e0 + k, &dev, &dptr[k], &ou, &od, &sl, &aslot[k])) break;
+                            got++;
+                        }
+                        if (got != cnt) {
+                            for (int k = 0; k < got; k++) qt_warm_gguf_commit(l, e0 + k, aslot[k], 0);
+                            ok_all = 0;
+                            break;
+                        }
+                        int io_err = 0;
+                        #pragma omp parallel for schedule(static) reduction(|:io_err)
+                        for (int k = 0; k < cnt; k++) {
+                            int e = e0 + k;
+                            uint8_t *dst = stg[cur] + (size_t)k * sl;
+                            if (x->packed) {
+                                int64_t raw = x->eb_g + x->eb_u + x->eb_d;
+                                if (gguf_read(&g_gg, x->packed, dst, (int64_t)e * x->stride, raw)) { io_err = 1; continue; }
+                                if (od != (size_t)(x->eb_g + x->eb_u)) memmove(dst + od, dst + x->eb_g + x->eb_u, (size_t)x->eb_d);
+                                if (ou != (size_t)x->eb_g)             memmove(dst + ou, dst + x->eb_g, (size_t)x->eb_u);
+                            } else {
+                                if (gguf_read(&g_gg, x->g, dst,      (int64_t)e * x->eb_g, x->eb_g) ||
+                                    gguf_read(&g_gg, x->u, dst + ou, (int64_t)e * x->eb_u, x->eb_u) ||
+                                    gguf_read(&g_gg, x->d, dst + od, (int64_t)e * x->eb_d, x->eb_d)) io_err = 1;
+                            }
+                        }
+                        if (prev_valid) {
+                            int sync_ok = coli_cuda_pipe_sync(prev_dev);
+                            for (int k = 0; k < prev_cnt; k++) {
+                                if (!qt_warm_gguf_commit(prev_l, prev_e0 + k, prev_aslot[k], sync_ok)) ok_all = 0;
+                                else if (sync_ok) done_n++;
+                            }
+                            if (!sync_ok) ok_all = 0;
+                            prev_valid = 0;
+                        }
+                        int contig = ok_all && !io_err;
+                        for (int k = 1; k < cnt && contig; k++) {
+                            if ((const char *)dptr[k] != (const char *)dptr[0] + (size_t)k * sl) contig = 0;
+                        }
+                        int up_ok = ok_all && !io_err;
+                        int issued_async = 0;
+                        if (up_ok && pinned && contig && coli_cuda_copy_async(dev, dptr[0], stg[cur], (size_t)cnt * sl)) {
+                            prev_valid = 1;
+                            prev_dev = dev;
+                            prev_l = l;
+                            prev_e0 = e0;
+                            prev_cnt = cnt;
+                            memcpy(prev_aslot, aslot, (size_t)cnt * sizeof(int));
+                            cur ^= 1;
+                            issued_async = 1;
+                            used_async = 1;
+                        }
+                        if (!issued_async) {
+                            if (up_ok) {
+                                if (contig) up_ok = coli_cuda_pipe_upload(dev, dptr[0], stg[cur], (size_t)cnt * sl);
+                                else {
+                                    for (int k = 0; k < cnt && up_ok; k++)
+                                        up_ok = coli_cuda_pipe_upload(dev, dptr[k], stg[cur] + (size_t)k * sl, sl);
+                                }
+                            }
+                            for (int k = 0; k < cnt; k++) {
+                                if (!qt_warm_gguf_commit(l, e0 + k, aslot[k], up_ok)) ok_all = 0;
+                                else if (up_ok) done_n++;
+                            }
+                            if (!up_ok) ok_all = 0;
+                        }
+                    }
+                }
+                if (prev_valid) {
+                    int sync_ok = coli_cuda_pipe_sync(prev_dev);
+                    for (int k = 0; k < prev_cnt; k++) {
+                        if (!qt_warm_gguf_commit(prev_l, prev_e0 + k, prev_aslot[k], sync_ok)) ok_all = 0;
+                        else if (sync_ok) done_n++;
+                    }
+                    if (!sync_ok) ok_all = 0;
+                    prev_valid = 0;
+                }
+                if (pinned) coli_cuda_host_unregister(stg_base);
+#ifdef _WIN32
+                _aligned_free(stg_base);
+#else
+                free(stg_base);
+#endif
+                if (ok_all && done_n == wn) {
+                    free(wpl); free(wpe);
+                    fprintf(stderr, "[qtier] warmstart (direct-to-VRAM GGUF waves of %d, %s%s): %d/%d experts in VRAM, 0 RAM copy -- %.2f s\n",
+                            Q36_GWAVE, pinned ? "pinned" : "pageable", used_async ? ", async double-buffered" : "", done_n, wn, now_s() - t0);
+                    return;
+                }
+            }
+        }
+    }
+#endif
     if (qt_streaming()) {
         /* Copy mode (the RAM holds fewer than every expert of a layer): each
          * planned expert is read into a slot of the thread's own, handed over
@@ -13096,7 +13663,7 @@ int main(int argc, char **argv) {
             const int fmt = qdw_gq_fmt(&m.lm_head);
             Q36Rows s; const QtRows *r = q36_gq_stream(&s, &m.lm_head, NULL, fmt);
             uint8_t *rows = NULL; const void *src = r ? NULL : qdw_gq_rows(&m.lm_head, fmt, &rows);
-            const int up = (src || r) && qt_lmhead_init_fmt(src, r, NULL, fmt, m.lm_head.I, m.lm_head.O);
+            const int up = (src || r) && qt_lmhead_init_fmt(src, r, NULL, fmt, m.lm_head.I, m.lm_head.O, qdw_gs(&m.lm_head));
             free(rows);
             if (up) q36_gq_drop(&m.lm_head);
         }
@@ -13115,34 +13682,8 @@ int main(int argc, char **argv) {
                 if (dev == QT_PLACE_CPU) continue;
                 const int8_t *q1 = m.L[i].dn_qkv.q, *q2 = m.L[i].dn_z.q;
                 const float *s1 = m.L[i].dn_qkv.sc, *s2 = m.L[i].dn_z.sc;
-                const int gf = qdw_gq_fmt(&m.L[i].dn_qkv), gz = qdw_gq_fmt(&m.L[i].dn_z);
-                if (!q1 && gf && gf == gz) {   /* a GGUF's blocks: qkv's rows, then z's */
-                    const size_t rb = (size_t)gq_row_bytes(gf - 100, Hd);
-                    Q36Rows s; const QtRows *r = q36_gq_stream(&s, &m.L[i].dn_qkv, &m.L[i].dn_z, gf);
-                    uint8_t *ra = NULL, *rz = NULL, *cat = r ? NULL : malloc(rb * Of);
-                    const void *a = r ? NULL : qdw_gq_rows(&m.L[i].dn_qkv, gf, &ra), *z = r ? NULL : qdw_gq_rows(&m.L[i].dn_z, gf, &rz);
-                    int up = 0;
-                    if (r || (cat && a && z)) {
-                        if (!r) { memcpy(cat, a, rb * O_qkv); memcpy(cat + rb * O_qkv, z, rb * O_z); }
-                        if ((up = qt_dnproj_init_fmt(i, cat, r, NULL, gf, Hd, Of, dev))) { placed++; vram += (double)rb * Of; }
-                    }
-                    free(ra); free(rz); free(cat);
-                    if (up) { q36_gq_drop(&m.L[i].dn_qkv); q36_gq_drop(&m.L[i].dn_z); }
-                    continue;
-                }
-                if (!q1 && gf && gz) {   /* two types (unsloth's mixes): two tensors, each the file's blocks */
-                    const size_t rq = (size_t)gq_row_bytes(gf - 100, Hd), rzb = (size_t)gq_row_bytes(gz - 100, Hd);
-                    Q36Rows s, sz;
-                    const QtRows *r = q36_gq_stream(&s, &m.L[i].dn_qkv, NULL, gf), *rzs = q36_gq_stream(&sz, &m.L[i].dn_z, NULL, gz);
-                    uint8_t *ra = NULL, *rz = NULL;
-                    const void *a = r ? NULL : qdw_gq_rows(&m.L[i].dn_qkv, gf, &ra), *z = rzs ? NULL : qdw_gq_rows(&m.L[i].dn_z, gz, &rz);
-                    const int up = (a || r) && (z || rzs) && qt_dnproj_init_fmt(i, a, r, NULL, gf, Hd, O_qkv, dev) &&
-                                   qt_dnproj_z_init_fmt(i, z, rzs, gz, Hd, O_z, dev);
-                    if (up) { placed++; split++; vram += (double)rq * O_qkv + (double)rzb * O_z; }
-                    free(ra); free(rz);
-                    if (up) { q36_gq_drop(&m.L[i].dn_qkv); q36_gq_drop(&m.L[i].dn_z); }
-                    continue;
-                }
+                const int gg = q1 ? -1 : q36_dnproj_place_gguf(&m, i, dev, &vram);
+                if (gg >= 0) { placed += gg > 0; split += gg == 2; continue; }
                 if (!q1 || !q2) continue;      /* dense-i8 off: CPU path stands */
                 int8_t *qf = malloc((size_t)Of * Hd);
                 float  *sf = malloc((size_t)Of * sizeof(float));
@@ -13160,7 +13701,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "[dnp] %d DeltaNet-Projektionen auf GPU (%.2f GB VRAM)\n",
                         placed, vram / 1073741824.0);
             if (split)
-                fprintf(stderr, "[dnp] %d of them as two tensors, qkv and z in the file's two types\n", split);
+                fprintf(stderr, "[dnp] %d of them as two tensors, qkv and z in the file's two types or scales\n", split);
         }
         /* The rest of the trunk, wherever the placer put it: out_proj,
          * attention projections, shared expert. Handles live in the Layer. */
