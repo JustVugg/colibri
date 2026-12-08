@@ -775,7 +775,7 @@ def _strict_missing(fn, args):
 def _strict_fill_calls(calls, tools):
     """Fill omitted nullable parameters of strict calls and reject calls still missing required keys.
 
-    A call whose arguments are not a JSON object stays as it is."""
+    Malformed JSON and non-object arguments on strict calls are rejected before execution."""
     strict = {}
     for tool in tools or ():
         fn = tool.get("function", tool) if isinstance(tool, dict) else None
@@ -788,10 +788,22 @@ def _strict_fill_calls(calls, tools):
         if fn is None:
             continue
         try:
-            args = json.loads(function.get("arguments") or "{}")
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(args, dict):
+            args = json.loads(function.get("arguments"), parse_constant=_reject_json_constant)
+        except (TypeError, ValueError, RecursionError):
+            reason = "arguments are not valid JSON"
+        else:
+            if not isinstance(args, dict):
+                reason = "arguments must be a JSON object"
+            else:
+                try:
+                    valid_values = _json_shaped(args)
+                except RecursionError:
+                    valid_values = False
+                reason = None if valid_values else "arguments must contain only finite JSON values"
+        if reason is not None:
+            sys.stderr.write(f"[api] strict tool call to {function['name']!r} not taken: {reason}\n")
+            sys.stderr.flush()
+            rejected.add(i)
             continue
         before = len(args)
         missing = _strict_missing(fn, args)
@@ -1425,7 +1437,11 @@ class ToolTextStream:
     the engine's side channel: once it has spoken, the text is all text. Every other family
     writes a marker: text up to it goes out, a marker-length tail is held so one split across
     chunks is still caught, and nothing after the marker is text. The calls themselves are
-    parsed from the whole reply by the caller."""
+    parsed from the whole reply by the caller.
+
+    GLM tool-call syntax stays suppressed even when strict validation rejects a call. Only
+    model-authored prose outside tool blocks is emitted; if every call is rejected and there
+    is no surrounding prose, the response intentionally has empty content and no tool calls."""
 
     def __init__(self, emit, tools, sideband):
         self.emit = emit
