@@ -65,9 +65,11 @@ A 16 GB Mac VM ("Apple M5 Pro (Virtual)", 12 vCPU, paravirtual GPU), a
 | the same, chain and tier | 14.4-15.3 s | 3.15-3.4 tok/s |
 
 The model does not fit in RAM, so decode waits on the disk: about 155 of the
-250 ms of a Qwen4 forward are expert reads. On this 16 GB machine about 75 RAM
-cache slots per layer is the best setting. At 90 slots the system starts to
-swap.
+250 ms of a Qwen4 forward are expert reads. The RAM plan sizes the expert cache
+itself: on macOS, where the expert reads skip the file cache, it keeps half of
+the slack it keeps elsewhere, 68 slots a layer on this machine instead of 54.
+Back to back there: 56 slots 7.9-8.7 tok/s, 68 slots 9.0-9.8, 75 slots 8.6-10.2
+with slower prompts; at 90 slots the system starts to swap.
 
 ## Settings
 
@@ -78,5 +80,6 @@ swap.
 | `COLI_VK_TIER_DECODE` | by the round trip | `1` the tier takes decode and verify steps, `0` the CPU does |
 | `COLI_VK_TIER_GEMM_ROWS` | 9 on Metal | the rows from which an expert's product runs on the GPU |
 | `QWEN36_METAL_EXACT` | off | the GPU's products in the CPU's order of additions (slower; for checks) |
+| `QWEN36_EXPERTS_IN_PLACE` | off | the Qwen3.6 graph reads routed experts in place from the file's pages, not copies in the cache's slots (slower on the VM; not measured on a Mac with its own GPU) |
 
 See [ENVIRONMENT.md](ENVIRONMENT.md) for the full rows.
