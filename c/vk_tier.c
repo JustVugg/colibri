@@ -3779,6 +3779,11 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
         double avail = (double)mem_available();
         double ram_room = avail > 0 ? avail - (double)T.c.ram_reserve - (double)T.c.dense_bytes - (double)T.c.ram_later - 2.0 * GiB : room;
         want = ram_room / 4;
+        /* Metal: the tier takes a prompt's chunks only (vkt_takes) and the decode reads the CPU's RAM cache, so a
+         * cache sized to the RAM (--cap) left it nothing and the prompt's cold experts stayed on the CPU (Qwen4
+         * UD-Q4_K_XL on a 16 GB Mac, --cap 95: 15 -> 71 s). Its streaming slots and a few residents at least:
+         * 320 MiB is 64 slots and ~90 residents there, the 14.7 s prompt, four of the RAM cache's slots a layer. */
+        if (coli_vk_device_metal() && !tier_decode_on() && want < 320.0 * 1048576.0) want = 320.0 * 1048576.0;
     } else want = room;
     if (want > room) want = room;
     if (want < 0) want = 0;
