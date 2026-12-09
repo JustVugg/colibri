@@ -1098,8 +1098,10 @@ static int q38c_attention(Q38Chain *ch, Model *m, Layer *l, int i, int n, int pb
          vkc_copy_regions(ch->ik[i], ch->ip, ri, n) &&
          vkc_copy(ch->kvd, ko, ch->k, 0, (size_t)n * kvo) &&
          vkc_copy(ch->kvd, ko + (size_t)ch->rows * kvo, ch->v, 0, (size_t)n * kvo);
-    for (int s = 0; s < n && ok; s++)   /* index keys back, compact */
-        ok = vkc_copy(ch->kvd, ko + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, ch->ip, (size_t)s * ipw + (size_t)IQ * ID, ID);
+    if (ok) {   /* index keys back, compact */
+        for (int s = 0; s < n; s++) ri[s].dst = ko + 2 * (size_t)ch->rows * kvo + (size_t)s * ID;
+        ok = vkc_copy_regions(ch->kvd, ch->ip, ri, n);
+    }
     free(rg); free(ri);
     /* the pooled keys of the blocks this step completes (and any behind the watermark) */
     int nb = (pb + n) / R, b0 = ch->pk_valid[i];

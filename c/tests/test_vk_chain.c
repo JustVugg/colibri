@@ -1268,6 +1268,17 @@ static void test_qsa(void) {
         {.what = "first blocks", .rows = 8, .pos_base = 0},   /* 0 to 2 blocks: every block taken */
     };
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) test_qsa_select(&QSA_MODEL, &cases[i]);
+    if (!getenv("COLI_VK_ATTN_SLICE")) {
+        /* sliced QSA (64-row alignment + non-multiple tail): exact same selection as unsliced */
+        VkcStats s0, s1; vkc_stats(&s0);
+        setenv("COLI_VK_ATTN_SLICE", "1", 1);
+        static const QsaCase sliced = {.what = "sliced 150 rows", .rows = 150, .pos_base = 8000, .key_count = 97, .min_rows_with_cut_ties = 1};
+        test_qsa_select(&QSA_MODEL, &sliced);
+        unsetenv("COLI_VK_ATTN_SLICE");
+        vkc_stats(&s1);
+        CHECK(s1.attn_slices >= s0.attn_slices + 2, "qsa sliced: %llu extra submissions", s1.attn_slices - s0.attn_slices);
+        printf("  qsa selection in slices: %llu extra submissions\n", s1.attn_slices - s0.attn_slices);
+    }
 }
 
 /* ---- PLE ---------------------------------------------------------------------------- */
