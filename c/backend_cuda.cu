@@ -7354,9 +7354,135 @@ __global__ static void __launch_bounds__(256) moe_bd_dn_k(const CcExpert *__rest
         if (ql == 0 && live) hid[dn + (size_t)j * p.D + o] = v;
     }
 }
+/* A verify's rows (2 to 4) with an expert in more than one of them: its weights read once. moe_bd_gu_k's blocks, a row's
+ * blockIdx.y; a slot whose expert an earlier row routes to is that row's to compute, and a block computes its slots for
+ * every later row that routes to the same expert too (the rows' x quantized each as alone, bdi_step's rows: each output
+ * the bits moe_bd_gu_k gives it). COLI_CUDA_MOE_DEDUP=0: a row's slots each read alone */
+template<int TG>
+__global__ static void __launch_bounds__(256) moe_bd_gu_dk(const CcExpert *__restrict__ tab, const float *__restrict__ x,
+        const int *__restrict__ ids, float *__restrict__ hid, CcMoe p, int lpr, int rw, const bd_u32 *__restrict__ btab,
+        const char *__restrict__ stg, size_t sslot) {
+    COLI_PDL_WAIT();
+    extern __shared__ uint4 bd_sm4[];
+    __shared__ CcExpert ke[CC_ROUTE_KMAX];
+    __shared__ int kl[CC_ROUTE_KMAX];
+    __shared__ float kg[CC_ROUTE_KMAX];
+    __shared__ int kr[CC_ROUTE_KMAX][4];   /* slot k's expert at row r: that row's slot (-1 none) */
+    constexpr int TW = bd_tab_words(TG);
+    BdTabs tb = bd_tables_fill<TG>(reinterpret_cast<bd_u32 *>(bd_sm4), btab);
+    const int s = blockIdx.y, tid = threadIdx.x, nb = p.D / 32, qr = bd_xq_row(p.D), S = p.S;
+    uint4 *xq = bd_sm4 + TW / 4;
+    float *dx = reinterpret_cast<float *>(xq + S * qr);
+    int *xs = reinterpret_cast<int *>(dx + S * nb);
+    for (int r = 0; r < S; r++) bdx_quant(x + p.x_off + (size_t)r * p.x_row, 1, p.D, xq + r * qr, dx + r * nb, xs + r * 2 * nb);
+    if (tid < p.K) {
+        const int e = ids[p.i_off + s * p.i_row + tid];
+        const int on = e >= 0 && tab[p.t_off + e].g != nullptr;
+        int dup = 0;
+        for (int r = 0; r < s && !dup; r++) for (int k2 = 0; k2 < p.K; k2++) if (ids[p.i_off + r * p.i_row + k2] == e) { dup = 1; break; }
+        kl[tid] = on && !dup;
+        #pragma unroll
+        for (int r = 0; r < 4; r++) kr[tid][r] = -1;
+        if (on && !dup) {
+            CcExpert ex = tab[p.t_off + e];
+            int pc = stg ? ((const int *)stg)[s * p.K + tid] : -1;
+            if (pc >= 0) bd_stage_at(&ex, stg, sslot, pc);
+            ke[tid] = ex;
+            kg[tid] = moe_esc(tab, p, e).x;
+            kr[tid][s] = tid;
+            for (int r = s + 1; r < S; r++) for (int k2 = 0; k2 < p.K; k2++) if (ids[p.i_off + r * p.i_row + k2] == e) { kr[tid][r] = k2; break; }
+        }
+    }
+    __syncthreads();
+    BdX X = {xq, dx, xs, qr, nb};
+    int lane = tid & 31, warp = tid >> 5, rps = 32 / lpr, sub = lane / lpr, ql = lane % lpr, nq = p.D / 32;
+    int NU = p.K * p.I, stride = (int)gridDim.x * 8 * rps;
+    for (int u0 = ((int)blockIdx.x * 8 + warp) * rps; u0 < NU; u0 += stride) {   /* uniform in the warp */
+        int u = min(u0 + sub, NU - 1), k = u / p.I, o = u - k * p.I;
+        bool live = u0 + sub < NU && kl[k];
+        float g[4] = {0.f, 0.f, 0.f, 0.f}, uu[4] = {0.f, 0.f, 0.f, 0.f};
+        if (live) {
+            const bd_u32 *wg = (const bd_u32 *)ke[k].g + (size_t)o * rw, *wu = (const bd_u32 *)ke[k].u + (size_t)o * rw;
+            BD_STEP_UNROLL
+            for (int q = ql; q < nq; q += lpr) { bdi_step<TG, 4>(wg, (bd_u32)q, X, S, tb, g); bdi_step<TG, 4>(wu, (bd_u32)q, X, S, tb, uu); }
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; r++) if (r < S) {
+            const float gr = mg_lanes_sum(g[r], lpr), ur = mg_lanes_sum(uu[r], lpr);
+            const int kk = live ? kr[k][r] : -1;
+            if (ql == 0 && kk >= 0) hid[((size_t)r * p.K + kk) * p.I + o] = moe_glu(p, gr * kg[k], ur * kg[k]);
+        }
+    }
+}
+/* moe_bd_dn_k's form of moe_bd_gu_dk: a slot whose expert an earlier slot of an earlier row routes to returns, else its
+ * tile for every row from its own on that routes to the expert, each row's hidden quantized as alone */
+template<int TD>
+__global__ static void __launch_bounds__(256) moe_bd_dn_dk(const CcExpert *__restrict__ tab, const int *__restrict__ ids,
+        float *__restrict__ hid, CcMoe p, int lpr, int tiles, int rw, const bd_u32 *__restrict__ btab,
+        const char *__restrict__ stg, size_t sslot) {
+    COLI_PDL_WAIT();
+    extern __shared__ uint4 bd_sm4[];
+    int wgi = (int)(blockIdx.x + blockIdx.y * gridDim.x), j = wgi / tiles, tile = wgi - j * tiles;
+    if (j >= p.S * p.K) return;
+    int s = j / p.K, k = j - s * p.K, e = ids[p.i_off + s * p.i_row + k];
+    if (e < 0) return;
+    for (int r = 0; r < s; r++) for (int k2 = 0; k2 < p.K; k2++) if (ids[p.i_off + r * p.i_row + k2] == e) return;   /* an earlier row's */
+    CcExpert ex = tab[p.t_off + e];
+    if (!ex.g) return;
+    int pc = stg ? ((const int *)stg)[j] : -1;
+    if (pc >= 0) bd_stage_at(&ex, stg, sslot, pc);
+    int rs[4], ks[4], n = 0;
+    rs[n] = s; ks[n] = k; n++;
+    for (int r = s + 1; r < p.S && n < 4; r++) for (int k2 = 0; k2 < p.K; k2++) if (ids[p.i_off + r * p.i_row + k2] == e) { rs[n] = r; ks[n] = k2; n++; break; }
+    constexpr int TW = bd_tab_words(TD);
+    BdTabs tb = bd_tables_fill<TD>(reinterpret_cast<bd_u32 *>(bd_sm4), btab);
+    int nb = p.I / 32, qr = bd_xq_row(p.I);
+    uint4 *xq = bd_sm4 + TW / 4;
+    float *dx = reinterpret_cast<float *>(xq + 4 * qr);
+    int *xs = reinterpret_cast<int *>(dx + 4 * nb);
+    for (int i = 0; i < n; i++)
+        bdx_quant(hid + ((size_t)rs[i] * p.K + ks[i]) * p.I, 1, p.I, xq + i * qr, dx + i * nb, xs + i * 2 * nb);
+    __syncthreads();
+    BdX X = {xq, dx, xs, qr, nb};
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rps = 32 / lpr, sub = lane / lpr, ql = lane % lpr, nq = p.I / 32;
+    int per_tile = (p.D + tiles - 1) / tiles, lo = tile * per_tile, hi = min(lo + per_tile, p.D);
+    size_t dn = (size_t)p.S * p.K * p.I;
+    for (int o0 = lo + warp * rps; o0 < hi; o0 += 8 * rps) {   /* uniform in the warp */
+        int o = o0 + sub;
+        bool live = o < hi;
+        float v[4] = {0.f, 0.f, 0.f, 0.f};
+        if (live) {
+            const bd_u32 *wd = (const bd_u32 *)ex.d + (size_t)o * rw;
+            BD_STEP_UNROLL
+            for (int q = ql; q < nq; q += lpr) bdi_step<TD, 4>(wd, (bd_u32)q, X, n, tb, v);
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; i++) if (i < n) {
+            const float vi = mg_lanes_sum(v[i], lpr);
+            if (ql == 0 && live) hid[dn + ((size_t)rs[i] * p.K + ks[i]) * p.D + o] = vi;
+        }
+    }
+}
+static int moe_dedup_on(int S) {
+    static int on = -1;   /* COLI_CUDA_MOE_DEDUP=0: each row's slots read alone */
+    if (on < 0) { const char *e = getenv("COLI_CUDA_MOE_DEDUP"); on = !(e && *e == '0'); }
+    return on && S >= 2 && S <= 4;
+}
 template<int TG>
 static int moe_bd_gu_launch(const CcExpert *tab, const float *x, const int *ids, float *hid, const CcMoe *p, const bd_u32 *btab,
                             size_t smem_max, const char *stg, size_t sslot, cudaStream_t st) {
+    if (moe_dedup_on(p->S) && p->esc_off == 0 && p->act == 0) {
+        const size_t sd = (size_t)bd_tab_words(TG) * 4 + bd_x_bytes(p->D, p->S);
+        if (sd <= smem_max) {
+            static unsigned raised_d;
+            bd_smem_raise((const void *)moe_bd_gu_dk<TG>, sd, smem_max, &raised_d);
+            int lpr = bd_lpr(p->D), upw = 8 * (32 / lpr), nwg = (p->K * p->I + upw - 1) / upw;
+            if (nwg > 1024) nwg = 1024;
+            int rw = (int)((size_t)p->D / BD_BLK[TG] * BD_BYTES[TG] + 3) / 4;
+            coli_launch(moe_bd_gu_dk<TG>, dim3((unsigned)nwg, (unsigned)p->S), 256, sd, st, tab, x, ids, hid, *p, lpr, rw, btab, stg, sslot);
+            return 1;
+        }
+    }
     size_t sm = (size_t)bd_tab_words(TG) * 4 + bd_x_bytes(p->D, 1);
     if (sm > smem_max) return 0;
     static unsigned raised;
@@ -7370,6 +7496,19 @@ static int moe_bd_gu_launch(const CcExpert *tab, const float *x, const int *ids,
 template<int TD>
 static int moe_bd_dn_launch(const CcExpert *tab, const int *ids, float *hid, const CcMoe *p, const bd_u32 *btab,
                             size_t smem_max, const char *stg, size_t sslot, cudaStream_t st) {
+    if (moe_dedup_on(p->S) && p->esc_off == 0 && p->act == 0) {
+        const size_t sd = (size_t)bd_tab_words(TD) * 4 + bd_x_bytes(p->I, 4);
+        if (sd <= smem_max) {
+            static unsigned raised_d;
+            bd_smem_raise((const void *)moe_bd_dn_dk<TD>, sd, smem_max, &raised_d);
+            int lpr = bd_lpr(p->I), rpp = 8 * (32 / lpr), tiles = (p->D + rpp - 1) / rpp;
+            uint64_t nb = (uint64_t)p->S * p->K * tiles;
+            unsigned gx = nb < 65535 ? (unsigned)nb : 65535u, gy = (unsigned)((nb + gx - 1) / gx);
+            int rw = (int)((size_t)p->I / BD_BLK[TD] * BD_BYTES[TD] + 3) / 4;
+            coli_launch(moe_bd_dn_dk<TD>, dim3(gx, gy), 256, sd, st, tab, ids, hid, *p, lpr, tiles, rw, btab, stg, sslot);
+            return 1;
+        }
+    }
     size_t sm = (size_t)bd_tab_words(TD) * 4 + bd_x_bytes(p->I, 1);
     if (sm > smem_max) return 0;
     static unsigned raised;
