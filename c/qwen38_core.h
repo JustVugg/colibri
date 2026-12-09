@@ -5512,7 +5512,7 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
      * CUDA tier: a decode row's residents go to the device (qt_issue) and the rest are
      * grouped here, as without it; more rows keep the loop. */
     int cuda=qt_ready()&&layer<c->layers;
-    if((vkt_ready()&&layer<vkt_layers())||(cuda&&S>1&&!idx_in))return 0;
+    if((vkt_ready()&&layer<vkt_layers()&&vkt_takes(S))||(cuda&&S>1&&!idx_in))return 0;
     if(g_q38_act||g_q38_dump||g_q38_cov)return 0;
     const int np=S*K;
     Q38GroupedScratch *gs=q38_grouped_scratch_get(m,S,np,E,H,I,SI);
@@ -5710,7 +5710,7 @@ static void q38_moe_decode_ex(Model *m,Layer *l,int layer,const float *x,int S,f
     Cfg *c=&m->c;int H=c->hidden,E=c->experts,K=c->topk,I=c->inter,SI=c->shared_inter;
     float *logits=falloc(E),*sg=falloc(SI),*su=falloc(SI),*sh=falloc(SI),*shared=falloc(H);
     float *eg=falloc(I),*eu=falloc(I),*eh=falloc(I),*eo=falloc(H);
-    int vk=vkt_ready()&&layer<vkt_layers();   /* the Vulkan tier: outputs buffered per rank */
+    int vk=vkt_ready()&&layer<vkt_layers()&&vkt_takes(S);   /* the Vulkan tier: outputs buffered per rank */
     float *ebuf=vk?falloc((int64_t)K*H):NULL;
     for(int s=0;s<S;s++){
         const float *xs=x+(int64_t)s*H;float *ys=out+(int64_t)s*H;memset(ys,0,(size_t)H*sizeof(float));
@@ -5866,7 +5866,7 @@ static void q38_moe_prefill(Model *m,Layer *l,int layer,const float *x,
     }
 
     /* the Vulkan tier: per assignment, whether the device takes it and its output */
-    int vk=vkt_ready()&&layer<vkt_layers();
+    int vk=vkt_ready()&&layer<vkt_layers()&&vkt_takes(S);
     int *vk_idx=vk?(int*)malloc((size_t)max_assign*sizeof(int)):NULL;
     uint8_t *vk_taken=vk?(uint8_t*)calloc((size_t)max_assign,1):NULL;
     const float **vk_dev=vk?(const float**)malloc((size_t)max_assign*sizeof(*vk_dev)):NULL;
@@ -6090,8 +6090,9 @@ static void q38_moe_ex(Model *m,Layer *l,int layer,const float *x,int S,float *o
                        const float *logits_in,int routed_only) {
     /* Up to Q38_GROUPED_ROWS rows (decode, an MTP verify, a prompt chunk) grouped by
      * expert, two parallel regions a layer, when it applies; it gives the bits the
-     * paths below give. */
-    if(S>=1){
+     * paths below give. A step the Vulkan tier takes (vkt_takes: on Metal a prompt chunk
+     * only) goes to the paths below whole, where the tier streams its cold experts. */
+    if(S>=1&&!(vkt_ready()&&layer<vkt_layers()&&vkt_takes(S))){
         /* rows in groups: each its own grouped call (every row computed as alone, so
          * the split changes no bits), as many rows as the grouped path takes at once
          * (their assignments all in the expert cache); the first group decides whether

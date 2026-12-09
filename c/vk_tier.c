@@ -3111,12 +3111,21 @@ static int issue(int layer, const float *x, int S, int K, const int *idx, const 
     T.t_issued = vkt_now_ms();
     return took;
 }
+/* COLI_VK_TIER_DECODE (vkt_takes): 0 leaves decode-sized steps to the CPU; unset, on except on Metal */
+static int tier_decode_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("COLI_VK_TIER_DECODE"); v = e && *e ? *e != '0' : !coli_vk_device_metal(); }
+    return v;
+}
+int vkt_takes(int S) { return __atomic_load_n(&T.on, __ATOMIC_RELAXED) && (S > VKT_UP_ROWS || tier_decode_on()); }
 int vkt_issue(int layer, const float *x, int S, int K, const int *idx, uint8_t *taken) {
     T.late_pairs = 0;   /* vkt_cpu_late corrects only the join of the step it follows */
+    if (!vkt_takes(S)) return 0;
     return issue(layer, x, S, K, idx, NULL, taken);
 }
 int vkt_issue_w(int layer, const float *x, int S, int K, const int *idx, const float *w, uint8_t *taken) {
     T.late_pairs = 0;
+    if (!vkt_takes(S)) return 0;
     return issue(layer, x, S, K, idx, w, taken);
 }
 
@@ -4196,8 +4205,8 @@ int vkt_ram_first(int layer, int eid) {
     VSlot *s = __atomic_load_n(&T.s, __ATOMIC_ACQUIRE);
     uint32_t *routed = __atomic_load_n(&T.routed_at, __ATOMIC_ACQUIRE), *seq = __atomic_load_n(&T.layer_seq, __ATOMIC_ACQUIRE);
     int L = T.c.layers, E = T.c.experts;
-    if (!__atomic_load_n(&T.on, __ATOMIC_RELAXED) || !T.excl || !s || !routed || !seq ||
-        layer < 0 || layer >= L || eid < 0 || eid >= E) return 0;
+    if (!__atomic_load_n(&T.on, __ATOMIC_RELAXED) || !T.excl || !s || !routed || !seq || !tier_decode_on() ||
+        layer < 0 || layer >= L || eid < 0 || eid >= E) return 0;   /* the CPU's decode reads them from RAM */
     size_t i = (size_t)layer * E + eid;
     if (__atomic_load_n(&routed[i], __ATOMIC_RELAXED) == __atomic_load_n(&seq[layer], __ATOMIC_ACQUIRE)) return 0;
     return __atomic_load_n(&s[i].state, __ATOMIC_RELAXED) == VS_RESIDENT;
