@@ -7526,8 +7526,10 @@ __global__ static void __launch_bounds__(256) moe_bd_dn_dk(const CcExpert *__res
     }
 }
 static int moe_dedup_on(int S) {
-    static int on = -1;   /* COLI_CUDA_MOE_DEDUP=0: each row's slots read alone */
-    if (on < 0) { const char *e = getenv("COLI_CUDA_MOE_DEDUP"); on = !(e && *e == '0'); }
+    /* COLI_CUDA_MOE_DEDUP=1 (off): Qwen4's 2-row verifies on an RTX PRO 4000 SFF went 1.21 -> 1.24 of a step with it (the
+     * card's L2 already served a shared expert's second read; each block quantizes every row) */
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_MOE_DEDUP"); on = e && *e == '1'; }
     return on && S >= 2 && S <= 4;
 }
 template<int TG>
