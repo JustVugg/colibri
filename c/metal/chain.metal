@@ -649,6 +649,13 @@ kernel void vkc_ple(device const float *keys [[buffer(0)]], device float *hyp [[
 // even column, value - 8) times the row's scale; 4 int4 and 13 int8 times a scale a group of gs inputs; 10 f32, 11
 // bf16, 14 f16 (no scale). A row of W is rb bytes (the engine's rows, one after the other).
 struct vkc_qmv_args { int fmt, S, I, O, rb, gs, x_off, y_off; };
+// FP8 E4M3 (qmatmul.comp's e4m3): bias 7, 0x7F / 0xFF NaN, subnormals m * 2^-9
+inline float vkc_e4m3(uint b) {
+    if ((b & 0x7fu) == 0x7fu) return as_type<float>(0x7fc00000u);
+    uint e = (b >> 3) & 0xfu, m = b & 7u;
+    float v = e == 0u ? float(m) * 0.001953125f : ldexp(1.0f + float(m) * 0.125f, int(e) - 7);
+    return (b & 0x80u) != 0u ? -v : v;
+}
 kernel void vkc_qmv(device const float *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
                     device const float *sc [[buffer(2)]], device float *y [[buffer(3)]],
                     constant vkc_qmv_args &p [[buffer(15)]], uint2 wg [[threadgroup_position_in_grid]],
@@ -663,11 +670,12 @@ kernel void vkc_qmv(device const float *x [[buffer(0)]], device const uchar *w [
     for (int i = int(lane); i < p.I; i += 32) {
         float v;
         if (p.fmt == 1 || p.fmt == 13) v = float(as_type<char>(row[i]));
+        else if (p.fmt == 12) v = vkc_e4m3(row[i]);
         else if (p.fmt == 2 || p.fmt == 4) { uchar b = row[i >> 1]; v = float(int((i & 1) ? (b >> 4) : (b & 15)) - 8); }
         else if (p.fmt == 10) v = ((device const float *)row)[i];
         else if (p.fmt == 11) v = as_type<float>(uint(((device const ushort *)row)[i]) << 16);
         else v = float(((device const half *)row)[i]);
-        if (p.fmt == 4 || p.fmt == 13) v *= sc[ulong(o) * ulong(ng) + ulong(i / p.gs)];
+        if (p.fmt == 4 || p.fmt == 12 || p.fmt == 13) v *= sc[ulong(o) * ulong(ng) + ulong(i / p.gs)];
         sum += xr[i] * v;
     }
     float tot = simd_sum(sum);

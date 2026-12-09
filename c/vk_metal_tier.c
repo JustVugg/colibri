@@ -100,11 +100,11 @@ void vkm_pool_release(ColiVkTensor *t) {
  * int8 and int4 a row, one a group for the grouped formats */
 size_t coli_vk_tensor_scale_count(int fmt, int I, int O, int gs) {
     if (fmt == 10 || fmt == 11 || fmt == 14 || (fmt >= 100 && fmt < 200)) return 1;
-    if (fmt == 4 || fmt == 13) return gs > 0 ? (size_t)O * (((size_t)I + gs - 1) / gs) : 0;
+    if (fmt == 4 || fmt == 12 || fmt == 13) return gs > 0 ? (size_t)O * (((size_t)I + gs - 1) / gs) : 0;
     return (size_t)O;
 }
 size_t coli_vk_tensor_alloc_bytes(int fmt, int I, int O, int gs, size_t *scale_bytes) {
-    if ((fmt == 4 || fmt == 13) && gs < 1) { if (scale_bytes) *scale_bytes = 0; return 0; }
+    if ((fmt == 4 || fmt == 12 || fmt == 13) && gs < 1) { if (scale_bytes) *scale_bytes = 0; return 0; }
     if (scale_bytes) *scale_bytes = coli_vk_tensor_scale_count(fmt, I, O, gs) * sizeof(float);
     return coli_vk_tensor_row_bytes(fmt, I) * (size_t)O;
 }
@@ -113,7 +113,7 @@ size_t coli_vk_tensor_bytes(const ColiVkTensor *t) { return t ? t->bytes : 0; }
 static int tier_alloc(int pool, ColiVkTensor **out, int fmt, int I, int O, int gs, size_t pad_w, size_t pad_s,
                       uint8_t **rows, size_t *stride, float **scales) {
     if (!out || I < 1 || O < 1 || !vkm_open()) return 0;
-    if (fmt != 4 && fmt != 13) gs = 0;
+    if (fmt != 4 && fmt != 12 && fmt != 13) gs = 0;
     if (!vkm_fmt_ok(fmt, gs)) return 0;
     size_t sb = 0, wb = coli_vk_tensor_alloc_bytes(fmt, I, O, gs, &sb);
     if (!wb) return 0;
@@ -197,7 +197,7 @@ static int slot_place(ColiVkTensor *t) {
 int coli_vk_tensor_refill_as(ColiVkTensor *t, int fmt, int I, int O, int gs, uint8_t **rows, size_t *stride,
                              float **scales) {
     if (!t || !t->pool) return 0;
-    if (fmt != 4 && fmt != 13) gs = 0;
+    if (fmt != 4 && fmt != 12 && fmt != 13) gs = 0;
     if (t->fmt != fmt || t->I != I || t->O != O || t->gs != gs) {
         size_t sb = 0, wb = coli_vk_tensor_alloc_bytes(fmt, I, O, gs, &sb);
         if (!vkm_fmt_ok(fmt, gs) || !wb || wb > t->wcap || sb > t->scap) return 0;

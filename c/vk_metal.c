@@ -178,15 +178,15 @@ size_t coli_vk_tensor_row_bytes(int fmt, int I) {
     switch (fmt) {
     case 10: return (size_t)I * 4;
     case 11: case 14: return (size_t)I * 2;
-    case 1: case 13: return (size_t)I;
+    case 1: case 12: case 13: return (size_t)I;
     case 2: case 4: return (size_t)(I + 1) / 2;
     default: return fmt >= 100 && fmt < 200 ? (size_t)q36_gq_row_bytes(fmt - 100, I) : 0;
     }
 }
-/* fmt 1 and 2 a scale a row (qmatmul.comp), 4 and 13 one a group of gs inputs, the float formats none */
+/* fmt 1 and 2 a scale a row (qmatmul.comp), 4, 12 (FP8 E4M3) and 13 one a group of gs inputs, the float formats none */
 static size_t vkm_scales(int fmt, int I, int O, int gs) {
     if (fmt == 1 || fmt == 2) return (size_t)O;
-    if (fmt != 4 && fmt != 13) return 0;
+    if (fmt != 4 && fmt != 12 && fmt != 13) return 0;
     int g = gs > 0 ? gs : I;
     return (size_t)O * (size_t)((I + g - 1) / g);
 }
@@ -405,7 +405,7 @@ int vkc_rope(VkcBuf *x, VkcBuf *cs, const VkcRope *p) {
 /* y[S][O] = x[S][I] W^T: a GGUF's blocks on the Qwen3.6 graph's kernels, float weights on its float kernel */
 int vkm_fmt_ok(int fmt, int gs) {
     if (fmt == 1 || fmt == 2 || fmt == 10 || fmt == 11 || fmt == 14) return 1;
-    if (fmt == 4 || fmt == 13) return gs > 0;
+    if (fmt == 4 || fmt == 12 || fmt == 13) return gs > 0;
     return fmt >= 100 && fmt < 200 && q36_gq_row_bytes(fmt - 100, 256) > 0;   /* the block types q36_dot_gq takes */
 }
 int vkm_mm(const ColiVkTensor *t, q36_tensor *x, q36_tensor *y, int S) {
