@@ -1299,6 +1299,15 @@ tests/test_qwen36_kernels: tests/test_qwen36_kernels.c qwen36_gpu.h qwen36_cpu_m
 test-qwen36-kernels: tests/test_qwen36_kernels
 	./tests/test_qwen36_kernels
 
+# qwen38's decode on the GPU, each operation against the CPU-side reference on random data at
+# the real model's shapes (no model needed): make test-qwen38-metal METAL=1
+tests/test_qwen38_metal: tests/test_qwen38_metal.c qwen38_metal.h ggml_quants.h qwen38_metal.o
+	$(CC) -O2 -Wall -Wextra -Wno-unused-function -std=c11 $< qwen38_metal.o -framework Metal -framework Foundation -lm -o $@
+
+.PHONY: test-qwen38-metal
+test-qwen38-metal: tests/test_qwen38_metal
+	./tests/test_qwen38_metal
+
 # The Metal graph against the CPU engine on a fixture the test writes (no
 # model needed). Needs a METAL=1 build of qwen36; where the graph cannot run
 # (the Apple Paravirtual device) it checks that the CPU engine takes over.
