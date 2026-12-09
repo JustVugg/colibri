@@ -364,6 +364,56 @@ __global__ static void cc_norm_k(const float *__restrict__ x, const float *__res
             y[yb + i] = x[xb + i] * (pre ? w[wb + i] : wv) * r * p.post;
         }
 }
+/* cc_norm_k for D <= 2048 with a warp a segment, eight segments a block: lane l holds cc_norm_k's threads
+ * t = l + 32 m (m < 8), each partial summed over the same elements t + 256 k in the same order, then the same tree
+ * (its levels 128, 64 and 32 inside a lane, 16 to 1 by shfl_down, each add red[t] + red[t + off]): the same r, the
+ * same products, the same bits, without a block's eight barriers a segment (a prompt's hyper-connection norms:
+ * 40,000 segments of 2048 a site) */
+__global__ static void __launch_bounds__(256) cc_norm_wk(const float *__restrict__ x, const float *__restrict__ w,
+                                                         float *__restrict__ y, CcNorm p) {
+    COLI_PDL_WAIT();
+    const int lane = threadIdx.x & 31, g = (int)blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (g >= p.nseg) return;
+    int row = g / p.per_row, j = g - row * p.per_row;
+    int xb = p.x_off + row * p.x_row + j * p.x_seg;
+    int yb = p.y_off + row * p.y_row + j * p.y_seg;
+    int wb = p.w_off + (p.w_mod > 0 ? (j % p.w_mod) * p.D : 0);
+    const bool pre = (p.flags & 8) != 0, wt = pre || !(p.flags & 2);
+    float xv[8][8], part[8];
+    #pragma unroll
+    for (int m = 0; m < 8; m++) {
+        float acc = 0.f;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const int i = lane + 32 * m + 256 * k;
+            xv[m][k] = i < p.D ? x[xb + i] : 0.f;
+            const float wk = wt && i < p.D ? w[wb + i] : 0.f;
+            if (i < p.D) { float v = pre ? xv[m][k] * wk : xv[m][k]; acc += v * v; }
+        }
+        part[m] = acc;
+    }
+    #pragma unroll
+    for (int m = 0; m < 4; m++) part[m] += part[m + 4];
+    #pragma unroll
+    for (int m = 0; m < 2; m++) part[m] += part[m + 2];
+    part[0] += part[1];
+    float v = part[0];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = v + __shfl_down_sync(0xffffffffu, v, off);
+    const float tot = __shfl_sync(0xffffffffu, v, 0);
+    float r = (p.flags & 4) ? 1.f / sqrtf(tot + p.eps) : 1.f / sqrtf(tot / (float)p.D + p.eps);
+    #pragma unroll
+    for (int m = 0; m < 8; m++) {
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const int i = lane + 32 * m + 256 * k;
+            if (i >= p.D) continue;
+            const float wk = wt ? w[wb + i] : 0.f;
+            float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + wk : wk);
+            y[yb + i] = xv[m][k] * (pre ? wk : wv) * r * p.post;
+        }
+    }
+}
 /* cc_addnorm: a block a row, a thread elements tid + 256 k as cc_norm_k's loops take them and its
  * tree, so each sum, scale and product is cc_norm_k's and the add cc_ew_k's (the products and the
  * add spelled out: an fma would round once where the kernels apart round twice). NV: D <= 256 NV */
@@ -4146,7 +4196,12 @@ static int cc_norm(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
     if (!c->device_profile || (mode ? !strcmp(mode, "1") : !cc_uses_feature(c, Q36_FUSED_NORM))) {
         CcNorm ordinary = *p;
         if (c->device_profile && ordinary.eps < 0.f) ordinary.eps = -ordinary.eps;
-        coli_launch(cc_norm_k, grid1((size_t)p->nseg, 1), 256, 0, c->stream, fp(x), fp(w), fpw(y), ordinary);
+        static int wk = -1;   /* COLI_CUDA_NORM_WARP=0: a block a segment (cc_norm_k) */
+        if (wk < 0) { const char *e = getenv("COLI_CUDA_NORM_WARP"); wk = !(e && *e == '0'); }
+        if (wk && p->D <= 8 * 256)
+            coli_launch(cc_norm_wk, grid1((size_t)p->nseg, 8), 256, 0, c->stream, fp(x), fp(w), fpw(y), ordinary);
+        else
+            coli_launch(cc_norm_k, grid1((size_t)p->nseg, 1), 256, 0, c->stream, fp(x), fp(w), fpw(y), ordinary);
         return launched(c, "norm");
     }
     const bool req_skip_y = p->eps < 0.f;
