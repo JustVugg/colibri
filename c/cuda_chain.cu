@@ -3231,6 +3231,69 @@ __global__ static void __launch_bounds__(256) cc_route_256_k(const float *__rest
         w[p.w_off + s * p.w_row + tid] = x * p.scale;
     }
 }
+/* cc_route_256_k's picks with one warp a row: lane l holds the 256 threads' values l, 32 + l, .. 224 + l (g = 0..7, the
+ * block's warp g at lane l), so each warp's max and sum are the same butterflies over the same lanes, taken in warp
+ * order as the block's shared memory took them, and a pick is the largest value above NEG with the lowest expert on
+ * a tie, as there: the same ids and weights, bit for bit, without a barrier (8 picks: 16 of them) */
+__global__ static void __launch_bounds__(32) cc_route_256w_k(const float *__restrict__ l, const float *__restrict__ bias,
+                                                             int *__restrict__ ids, float *__restrict__ w, CcRoute p) {
+    COLI_PDL_WAIT();
+    const float NEG = -3.402823466e38f;
+    int s = blockIdx.x;
+    if (s >= p.S) return;
+    const int lane = threadIdx.x;
+    float sc[8], pk[8];
+    #pragma unroll
+    for (int g = 0; g < 8; g++) {
+        const int t = g * 32 + lane;
+        float v0 = l[p.l_off + s * p.l_row + t];
+        if (p.has_bias == 2) v0 += bias[p.b_off + t];
+        sc[g] = v0 / p.temp;   /* lv */
+    }
+    if (p.kind == 0) {
+        float mx = NEG;
+        #pragma unroll
+        for (int g = 0; g < 8; g++) mx = fmaxf(mx, cc_wmax(sc[g]));
+        float sum = 0.f;
+        #pragma unroll
+        for (int g = 0; g < 8; g++) { sc[g] = expf(sc[g] - mx); sum += cc_wsum(sc[g]); }
+        #pragma unroll
+        for (int g = 0; g < 8; g++) sc[g] = sc[g] / sum;
+    } else {
+        #pragma unroll
+        for (int g = 0; g < 8; g++) sc[g] = 1.f / (1.f + expf(-sc[g]));
+    }
+    #pragma unroll
+    for (int g = 0; g < 8; g++) {
+        const float pkv = p.has_bias == 1 ? sc[g] + bias[p.b_off + g * 32 + lane] : sc[g];
+        pk[g] = isnan(pkv) ? NEG : pkv;
+    }
+    int my_id = -1;
+    float my_w = 0.f, wsum = 0.f;
+    for (int k = 0; k < p.K; k++) {
+        /* this lane's largest left (the lowest of its experts on a tie: g ascending), then the warp's */
+        float b = NEG; int c = 0x7fffffff; float bs = 0.f;
+        #pragma unroll
+        for (int g = 0; g < 8; g++) if (pk[g] > NEG && (pk[g] > b || c == 0x7fffffff)) { b = pk[g]; c = g * 32 + lane; bs = sc[g]; }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ob = cc_shfl_xor(b, o), os = cc_shfl_xor(bs, o); const int oc = cc_shfl_xor(c, o);
+            if (oc != 0x7fffffff && (c == 0x7fffffff || ob > b || (ob == b && oc < c))) { b = ob; c = oc; bs = os; }
+        }
+        if (c == 0x7fffffff) c = -1;
+        const float wk = c >= 0 ? (p.has_bias == 1 ? bs : b) : 0.f;
+        wsum += wk;
+        if (lane == k) { my_id = c; my_w = wk; }
+        if (c >= 0 && (c & 31) == lane) pk[c >> 5] = NEG;
+    }
+    if (lane < p.K) {
+        float div = wsum + p.norm_eps;
+        bool norm = (p.norm == 1 || (p.norm == 2 && p.K > 1)) && div > 0.f;
+        float x = norm ? my_w / div : my_w;
+        ids[p.i_off + s * p.i_row + lane] = my_id;
+        w[p.w_off + s * p.w_row + lane] = x * p.scale;
+    }
+}
 __global__ static void __launch_bounds__(256) cc_route_k(const float *__restrict__ l, const float *__restrict__ bias,
                                                          int *__restrict__ ids, float *__restrict__ w, CcRoute p) {
     COLI_PDL_WAIT();
@@ -5134,7 +5197,11 @@ static int cc_route(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, const CcRoute *
         const char *e = getenv("COLI_CUDA_ROUTE_FAST");
         const bool fast = e ? *e != '0' : (!c->device_profile || (c->kernel_mask & Q36_EXPERT_ROUTE) != 0);
         if (fast) {
-            coli_launch(cc_route_256_k, (unsigned)p->S, 256, 0, c->stream, fp(l), fp(bias), (int *)fpw(ids), fpw(w), *p);
+            /* COLI_CUDA_ROUTE_WARP (on): a warp a row, the same picks and weights (cc_route_256w_k) */
+            static int warp = -1;
+            if (warp < 0) { const char *ew = getenv("COLI_CUDA_ROUTE_WARP"); warp = !(ew && *ew == '0'); }
+            if (warp) coli_launch(cc_route_256w_k, (unsigned)p->S, 32, 0, c->stream, fp(l), fp(bias), (int *)fpw(ids), fpw(w), *p);
+            else coli_launch(cc_route_256_k, (unsigned)p->S, 256, 0, c->stream, fp(l), fp(bias), (int *)fpw(ids), fpw(w), *p);
             return launched(c, "route");
         }
     }
