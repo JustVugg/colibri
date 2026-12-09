@@ -182,6 +182,29 @@ int main(void) {
     test_ink2_dconv(2, 16, 4, 3, 1); test_ink2_dconv(8, 128, 4, 1, 1); test_ink2_dconv(1, 8, 9, 5, 4);
     test_ink2_dconv(3, 4, 1, 2, 2);
     printf("inkling done (%d failed)\n", fails);
+    /* multi-head latent attention (GLM-5.3, GLM-5.2, Kimi K3, DeepSeek): the per-head matmuls in every format the Metal
+     * tensors hold (not int3-g64 or MXFP4 rows), the row ops, then test_vk_chain.c's layer cases that use them */
+    if (!vkc_mla_ready()) { fails++; printf("FAIL: the MLA kernels did not load\n"); }
+    else {
+        int hf[7] = {1, 2, 4, 10, 11, 12, 13};
+        for (int k = 0; k < 7; k++) { test_hgemv(hf[k], 0); test_hgemv(hf[k], 1); }
+        test_mla_rows();
+        /* H Q R V K q_lora D S pos kv_start style split list gate fq fkv fo */
+        MlaCase cases[] = {
+            {4, 24, 8, 32, 32, 64, 128, 1, 12, 0, 1, 0, 0, 0, 10, 10, 10},     /* colibri's tiny, decode */
+            {4, 24, 8, 32, 32, 64, 128, 5, 7, 0, 1, 0, 0, 0, 10, 10, 10},      /* prefill rows after earlier ones */
+            {4, 24, 8, 32, 32, 64, 128, 1, 70, 0, 1, 0, 1, 0, 10, 10, 10},     /* a selection list */
+            {3, 16, 16, 20, 48, 0, 96, 3, 9, 0, 0, 1, 0, 1, 1, 1, 1},          /* no q latent, rotate-half, split, gate, int8 */
+            {2, 64, 0, 64, 128, 64, 128, 4, 66, 0, 0, 1, 1, 0, 4, 4, 4},       /* NoPE, int4-g64, lists */
+            {2, 32, 64, 16, 64, 128, 128, 1, 300, 5, 1, 0, 0, 0, 2, 2, 11},    /* a long context from kv_start, int4 rows, bf16 */
+            {2, 192, 64, 256, 512, 128, 256, 2, 70, 0, 1, 0, 0, 0, 4, 4, 4},   /* GLM-5.2's heads */
+            {4, 24, 8, 32, 32, 64, 128, 1, 400, 0, 1, 0, 1, 0, 10, 10, 10},    /* a selection list over 400 */
+            {2, 192, 64, 256, 512, 128, 256, 3, 600, 7, 1, 0, 0, 0, 4, 4, 4},  /* GLM-5.2's heads, three rows after 600 */
+            {4, 24, 8, 32, 32, 64, 128, 40, 30, 0, 1, 0, 0, 0, 10, 10, 10},    /* 40 rows after 30 */
+        };
+        for (size_t k = 0; k < sizeof cases / sizeof *cases; k++) test_mla(cases[k]);
+        printf("mla done (%d failed)\n", fails);
+    }
     mc_xb(10, COLI_VK_ACT_SWIGLU, 0.f, 3); mc_xb(108, COLI_VK_ACT_SWIGLU, 0.f, 3); mc_xb(108, COLI_VK_ACT_SWIGLU, 0.f, 11);
     mc_xb(108, COLI_VK_ACT_SWIGLU, 0.5f, 3); mc_xb(10, COLI_VK_ACT_SITU, 0.f, 3);
     printf("expert batch done (%d failed)\n", fails);

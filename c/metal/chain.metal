@@ -1296,3 +1296,212 @@ kernel void vkc_xb_act(device float *gate [[buffer(0)]], device const float *up 
     }
     gate[i] = h;
 }
+
+// ---- chain_mla.comp: multi-head latent attention's core over the latent and rope caches (mode 0), RoPE from a host
+// table over segments (mode 1), LayerNorm over segments (mode 2); the push constants' 32 words as the shader reads
+// them (vk_chain.h's VkcMlaCore and VkcMlaRow). LAT16: both caches float16 (offsets in halves). The same arithmetic in
+// the same order: the core's online softmax over tiles of 64 positions, a simdgroup a position, the tree reductions.
+struct vkc_mla_args { int v[32]; };
+template <bool LAT16>
+static inline float vkc_mla_lf(device const float *f, int i) {
+    if (LAT16) return float(((device const half *)f)[i]);
+    return f[i];
+}
+template <bool LAT16>
+kernel void vkc_mla(device const float *qa [[buffer(0)]], device const float *qrb [[buffer(1)]],
+                    device const float *lc [[buffer(2)]], device const float *rc [[buffer(3)]],
+                    device const int *sel [[buffer(4)]], device float *ob [[buffer(5)]],
+                    constant vkc_mla_args &p [[buffer(15)]], uint3 wg [[threadgroup_position_in_grid]],
+                    uint3 nwg [[threadgroups_per_grid]], uint tidu [[thread_index_in_threadgroup]],
+                    uint laneu [[thread_index_in_simdgroup]], uint sgu [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float qs[1024], qrs[128], sc[64], red[256];
+    threadgroup int tp[64];
+    const int tid = int(tidu), lane = int(laneu), sg = int(sgu), nsg = 8, sgs = 32;
+    if (p.v[0] == 0) {
+        const int S_ = p.v[1], K_ = p.v[3], R_ = p.v[4], POS_BASE = p.v[5], KV_START = p.v[6];
+        const int h = int(wg.x), s = int(wg.y);
+        (void)S_;
+        int qb = p.v[7] + s * p.v[8] + h * p.v[9], rb = p.v[10] + s * p.v[11] + h * p.v[12];
+        const int LAT_OFF = p.v[13], LAT_ROW = p.v[14], ROPE_OFF = p.v[15], ROPE_ROW = p.v[16];
+        const int SEL_OFF = p.v[17], SEL_ROW = p.v[18];
+        const float SCALE = as_type<float>(p.v[22]);
+        for (int i = tid; i < K_; i += 256) qs[i] = qa[qb + i];
+        for (int i = tid; i < R_; i += 256) qrs[i] = qrb[rb + i];
+        int n = POS_BASE + s + 1 - KV_START;
+        bool list = false;
+        int lb = 0;
+        if (SEL_ROW > 0) {
+            lb = SEL_OFF + s * SEL_ROW;
+            int c = sel[lb];
+            if (c >= 0) { n = c; list = true; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float m = -3.0e38f, l = 0.0f;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int t0 = 0; t0 < n; t0 += 64) {
+            int cnt = min(64, n - t0);
+            if (tid < 64) {
+                int t = -1;
+                if (tid < cnt) t = list ? sel[lb + 1 + t0 + tid] : KV_START + t0 + tid;
+                tp[tid] = t;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = sg; j < cnt; j += nsg) {
+                int t = tp[j];
+                float a = 0.0f;
+                if (t >= 0) {
+                    int lo = LAT_OFF + t * LAT_ROW, ro = ROPE_OFF + t * ROPE_ROW;
+                    for (int i = lane; i < K_; i += sgs) a += qs[i] * vkc_mla_lf<LAT16>(lc, lo + i);
+                    for (int i = lane; i < R_; i += sgs) a += qrs[i] * vkc_mla_lf<LAT16>(rc, ro + i);
+                }
+                float tot = simd_sum(a);
+                if (lane == 0) sc[j] = t >= 0 ? tot * SCALE : -3.0e38f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            red[tid] = tid < cnt ? sc[tid] : -3.0e38f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int off = 128; off > 0; off >>= 1) {
+                if (tid < off) red[tid] = max(red[tid], red[tid + off]);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            float mt = red[0];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (mt > -1.0e38f) {
+                float mn = max(m, mt);
+                float corr = m > -1.0e38f ? exp(m - mn) : 0.0f;
+                if (tid < 64) sc[tid] = tid < cnt && tp[tid] >= 0 ? exp(sc[tid] - mn) : 0.0f;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                red[tid] = tid < 64 ? sc[tid] : 0.0f;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int off = 128; off > 0; off >>= 1) {
+                    if (tid < off) red[tid] += red[tid + off];
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                l = l * corr + red[0];
+                for (int k = 0; k < 4; k++) {
+                    int i = tid + 256 * k;
+                    if (i >= K_) break;
+                    float a = acc[k] * corr;
+                    for (int j = 0; j < cnt; j++) {
+                        int t = tp[j];
+                        if (t >= 0) a += sc[j] * vkc_mla_lf<LAT16>(lc, LAT_OFF + t * LAT_ROW + i);
+                    }
+                    acc[k] = a;
+                }
+                m = mn;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float inv = l > 0.0f ? 1.0f / l : 0.0f;
+        int ob0 = p.v[19] + s * p.v[20] + h * p.v[21];
+        for (int k = 0; k < 4; k++) {
+            int i = tid + 256 * k;
+            if (i >= K_) break;
+            ob[ob0 + i] = acc[k] * inv;
+        }
+        return;
+    }
+    const int NSEG = p.v[1], PER_ROW = p.v[2], RD = p.v[3], SEG_LEN = p.v[4], STYLE = p.v[5];
+    int g = int(wg.x + wg.y * nwg.x);
+    if (g >= NSEG) return;
+    int row = g / PER_ROW, j = g - row * PER_ROW;
+    int xb = p.v[6] + row * p.v[7] + j * p.v[8], yb = p.v[9] + row * p.v[10] + j * p.v[11];
+    if (p.v[0] == 1) {
+        int half_ = RD / 2;
+        for (int i = tid; i < RD; i += 256) red[i] = qa[xb + i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int cb = p.v[12] + row * p.v[13];
+        for (int i = tid; i < half_; i += 256) {
+            float c = qrb[cb + 2 * i], sn = qrb[cb + 2 * i + 1];
+            float a = STYLE == 1 ? red[2 * i] : red[i], b = STYLE == 1 ? red[2 * i + 1] : red[i + half_];
+            ob[yb + i] = a * c - b * sn;
+            ob[yb + i + half_] = b * c + a * sn;
+        }
+        if (p.v[18] != 0) for (int i = RD + tid; i < SEG_LEN; i += 256) ob[yb + i] = qa[xb + i];
+        return;
+    }
+    const int D = SEG_LEN, W_OFF = p.v[14], B_OFF = p.v[15], HAS_B = p.v[16];
+    const float EPS = as_type<float>(p.v[17]);
+    float a = 0.0f;
+    for (int i = tid; i < D; i += 256) a += qa[xb + i];
+    red[tid] = a;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float mean = red[0] / float(D);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    a = 0.0f;
+    for (int i = tid; i < D; i += 256) { float d = qa[xb + i] - mean; a += d * d; }
+    red[tid] = a;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float rr = 1.0f / sqrt(red[0] / float(D) + EPS);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = tid; i < D; i += 256) {
+        float v = (qa[xb + i] - mean) * rr * qrb[W_OFF + i];
+        ob[yb + i] = HAS_B != 0 ? v + qrb[B_OFF + i] : v;
+    }
+}
+typedef decltype(vkc_mla<false>) vkc_mla_t;
+template [[host_name("vkc_mla")]] kernel vkc_mla_t vkc_mla<false>;
+template [[host_name("vkc_mla_h")]] kernel vkc_mla_t vkc_mla<true>;
+
+// ---- chain_hgemv.comp: per-head block matmuls of a resident tensor (MLA's weight halves). Head h's block is the rows
+// h*hstride + hoff + [0, n) of W. mode 0: y[s][h][o] = sum_i W[row][i] x[s][h][i], a simdgroup an output row (with
+// has_gate, times sigmoid(g)); mode 1 (transposed): y[s][h][i] = sum_d W[row0 + d][i] x[s][h][d], a threadgroup a
+// (h, s), a thread a column, d in order. W in the Metal tensors' row layout (rb bytes a row: vkc_qmv's formats).
+struct vkc_hgemv_args { int mode, fmt, I, rb, gs, S, H, n, hstride, hoff, x_off, x_row, x_seg, y_off, y_row, y_seg,
+                        g_off, g_row, has_gate; };
+static inline float vkc_hgemv_w(device const uchar *w, device const float *sc, constant vkc_hgemv_args &p, int row, int i) {
+    device const uchar *r = w + ulong(row) * ulong(p.rb);
+    const int f = p.fmt, ng = p.gs > 0 ? (p.I + p.gs - 1) / p.gs : 1;
+    if (f == 10) return ((device const float *)r)[i];
+    if (f == 11) return as_type<float>(uint(((device const ushort *)r)[i]) << 16);
+    if (f == 14) return float(((device const half *)r)[i]);
+    if (f == 1) return float(as_type<char>(r[i])) * sc[row];
+    if (f == 13) return float(as_type<char>(r[i])) * sc[ulong(row) * ulong(ng) + ulong(i / p.gs)];
+    if (f == 12) return vkc_e4m3(r[i]) * sc[ulong(row) * ulong(ng) + ulong(i / p.gs)];
+    uchar b = r[i >> 1];
+    float v = float(int((i & 1) ? (b >> 4) : (b & 15)) - 8);
+    return f == 2 ? v * sc[row] : v * sc[ulong(row) * ulong(ng) + ulong(i / p.gs)];
+}
+kernel void vkc_hgemv(device const float *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
+                      device const float *sc [[buffer(2)]], device float *y [[buffer(3)]],
+                      device const float *g [[buffer(4)]], constant vkc_hgemv_args &p [[buffer(15)]],
+                      uint3 wg [[threadgroup_position_in_grid]], uint3 nwg [[threadgroups_per_grid]],
+                      uint tidu [[thread_index_in_threadgroup]], uint laneu [[thread_index_in_simdgroup]],
+                      uint sgu [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float xs[1024];
+    const int tid = int(tidu);
+    if (p.mode == 0) {
+        const int s = int(wg.y), lane = int(laneu), nsg = 8, total = p.H * p.n, stride = int(nwg.x) * nsg;
+        for (int og = int(wg.x) * nsg + int(sgu); og < total; og += stride) {
+            int h = og / p.n, o = og - h * p.n;
+            int row = h * p.hstride + p.hoff + o;
+            int xb = p.x_off + s * p.x_row + h * p.x_seg;
+            float a = 0.0f;
+            for (int i = lane; i < p.I; i += 32) a += vkc_hgemv_w(w, sc, p, row, i) * x[xb + i];
+            float tot = simd_sum(a);
+            if (lane == 0) {
+                if (p.has_gate != 0) tot *= 1.0f / (1.0f + exp(-g[p.g_off + s * p.g_row + h * p.n + o]));
+                y[p.y_off + s * p.y_row + h * p.y_seg + o] = tot;
+            }
+        }
+        return;
+    }
+    const int h = int(wg.x), s = int(wg.y);
+    int xb = p.x_off + s * p.x_row + h * p.x_seg;
+    for (int d = tid; d < p.n; d += 256) xs[d] = x[xb + d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int r0 = h * p.hstride + p.hoff, yb = p.y_off + s * p.y_row + h * p.y_seg;
+    for (int i = tid; i < p.I; i += 256) {
+        float a = 0.0f;
+        for (int d = 0; d < p.n; d++) a += xs[d] * vkc_hgemv_w(w, sc, p, r0 + d, i);
+        y[yb + i] = a;
+    }
+}

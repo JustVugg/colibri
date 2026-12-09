@@ -72,16 +72,6 @@ int vkc_kvs_ready(void) { return 0; }
 int vkc_kvs_rel(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *out, VkcBuf *r, VkcBuf *tau, VkcBuf *relp, VkcBuf *tab, const VkcKvsRel *p) { return 0; }
 int vkc_mhc(int mode, VkcBuf *x, VkcBuf *m, VkcBuf *hp, VkcBuf *prm, VkcBuf *y, const VkcMhc *p) { return 0; }
 int vkc_mhc_ready(void) { return 0; }
-int vkc_mla_attn(const VkcMla *m, VkcMlaScratch *s, int S, int pos_base, int kv_start, VkcMlaCache *c, VkcBuf *sel, size_t sel_off, int sel_row, VkcBuf *gate, size_t gate_off, VkcBuf *out, size_t out_off) { return 0; }
-int vkc_mla_core(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *p) { return 0; }
-int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p) { return 0; }
-int vkc_mla_lat16_ready(void) { return 0; }
-int vkc_mla_lnorm(VkcBuf *x, VkcBuf *prm, VkcBuf *y, const VkcMlaRow *p) { return 0; }
-int vkc_mla_qkv(const VkcMla *m, VkcMlaScratch *s, VkcBuf *x, size_t x_off, int S, int pos_base, VkcBuf *cs, VkcMlaCache *c, VkcBuf *down, size_t down_off) { return 0; }
-int vkc_mla_ready(void) { return 0; }
-int vkc_mla_rope(VkcBuf *x, VkcBuf *cs, VkcBuf *y, const VkcMlaRow *p) { return 0; }
-int vkc_mla_scratch(VkcMlaScratch *s, const VkcMla *m, int rows) { return 0; }
-void vkc_mla_scratch_free(VkcMlaScratch *s) {}
 int vkc_moe(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcBuf *hid, VkcBuf *y, const VkcMoe *p) { return 0; }
 void vkc_moe_gv_hq(int on) {}
 int vkc_moe_idot(void) { return 0; }

@@ -1044,7 +1044,7 @@ shaders/qmatmul_grp_gate_up.spv: shaders/qmatmul_grp.comp
 shaders/qmatmul_grp_gemv_gate_up.spv: shaders/qmatmul_grp_gemv.comp
 	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
 	$(GLSLC) --target-env=vulkan1.2 -DGATE_UP $< -o $@
-vk_chain.o: vk_chain.c .build-config
+vk_chain.o: vk_chain.c vk_mla_layer.h .build-config
 	$(CC) $(CFLAGS) -c vk_chain.c -o $@
 # the block formats' decoders (fmt >= 100), included by the GEMV shaders and the chain's
 # routed experts; the chain's block GEMV reads the same table
@@ -3155,7 +3155,7 @@ vk-chain-check: tests/test_vk_chain$(EXE)
 # The chain on Metal (vk_metal.c, metal/chain.metal): each op it runs against a CPU reference. At -O1: Apple's
 # clang at -O2 computes test_dnrec_rows's CPU reference otherwise once fvec is inlined (the device's inputs and
 # outputs traced bit for bit the same at -O0 to -O3; -fno-inline, or fvec alone not inlined, passes).
-vk_metal.o: vk_metal.c vk_metal_int.h vk_chain.h backend_vulkan.h qwen36_gpu.h .build-config
+vk_metal.o: vk_metal.c vk_metal_int.h vk_mla_layer.h vk_chain.h backend_vulkan.h qwen36_gpu.h .build-config
 	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) -c vk_metal.c -o $@
 vk_metal_tier.o: vk_metal_tier.c vk_metal_int.h vk_chain.h backend_vulkan.h qwen36_gpu.h .build-config
 	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) -c vk_metal_tier.c -o $@

@@ -745,3 +745,59 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
     struct { VkcRelAttn a; int s0, mode, nc; } x = {*p, 0, 0, 0};
     return q36_chain_run(k0, bd, 8, &x, sizeof x, (uint32_t)p->H, (uint32_t)p->S, 1, 128, 1, 1);
 }
+
+/* ---- multi-head latent attention (chain_mla.comp, chain_hgemv.comp): the core over the latent and rope caches, RoPE
+ * and LayerNorm over segments, the per-head block matmuls; the layer ops on them are vk_mla_layer.h's, as Vulkan's.
+ * A long prompt chunk is one dispatch (no frame to cut); a decode's rows take the core too (no blocks of positions). */
+int vkc_mla_ready(void) { return vkc_ready() && q36_chain_ready("vkc_mla") && q36_chain_ready("vkc_hgemv"); }
+int vkc_mla_lat16_ready(void) { return vkc_mla_ready() && q36_chain_ready("vkc_mla_h") && vkc_kvh_ready(); }
+int vkc_mla_core_h(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *p, int h) {
+    if (!vkc_mla_ready() || !qabs || !lat || !clat || p->S < 1 || p->H < 1 || p->K < 1 || p->K > 1024 || p->R < 0 ||
+        p->R > 128 || (p->R > 0 && (!rope || !qr)) || p->pos_base < 0 || p->kv_start < 0 || p->kv_start > p->pos_base)
+        return 0;
+    if (h && !vkc_mla_lat16_ready()) return 0;
+    int32_t pc[32] = {0};
+    memcpy(&pc[1], p, sizeof *p);   /* VkcMlaCore: 21 ints and the scale, words 1-22 */
+    if (!sel) pc[18] = 0;           /* sel_row */
+    q36_tensor *bufs[6] = {qabs->t, p->R > 0 ? qr->t : NULL, lat->t, p->R > 0 ? rope->t : NULL, pc[18] > 0 ? sel->t : NULL,
+                           clat->t};
+    g_st.ops++;
+    return q36_chain_run(h ? "vkc_mla_h" : "vkc_mla", bufs, 6, pc, sizeof pc, (uint32_t)p->H, (uint32_t)p->S, 1, 256, 1, 1);
+}
+int vkc_mla_core(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *p) {
+    return vkc_mla_core_h(qabs, qr, lat, rope, sel, clat, p, 0);
+}
+static int vkm_mla_rowop(int mode, VkcBuf *x, VkcBuf *aux, VkcBuf *y, const VkcMlaRow *p) {
+    if (!vkc_mla_ready() || !x || !aux || !y || p->nseg < 0) return 0;
+    if (p->nseg == 0) return 1;
+    if (mode == 1 && (p->rd < 2 || p->rd > 256 || (p->rd & 1) || p->rd > p->seg_len)) return 0;
+    if (mode == 2 && p->seg_len < 1) return 0;
+    int32_t pc[32] = {0};
+    pc[0] = mode;
+    memcpy(&pc[1], p, sizeof *p);   /* VkcMlaRow: 16 ints and eps, words 1-17 */
+    pc[18] = x != y;                /* copy_rest */
+    q36_tensor *bufs[6] = {x->t, aux->t, NULL, NULL, NULL, y->t};
+    g_st.ops++;
+    return q36_chain_run("vkc_mla", bufs, 6, pc, sizeof pc, (uint32_t)p->nseg, 1, 1, 256, 1, 1);
+}
+int vkc_mla_rope(VkcBuf *x, VkcBuf *cs, VkcBuf *y, const VkcMlaRow *p) { return vkm_mla_rowop(1, x, cs, y, p); }
+int vkc_mla_lnorm(VkcBuf *x, VkcBuf *prm, VkcBuf *y, const VkcMlaRow *p) { return vkm_mla_rowop(2, x, prm, y, p); }
+int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const VkcHgemv *p) {
+    if (!vkc_mla_ready() || !t || !x || !y || p->S < 1 || p->S > 65535 || p->H < 1 || p->H > 65535 || p->n < 1 ||
+        (p->trans && p->n > 1024)) return 0;
+    const int f = t->fmt;
+    if (!(f == 1 || f == 2 || f == 4 || f == 10 || f == 11 || f == 12 || f == 13 || f == 14)) return 0;
+    if ((f == 4 || f == 12 || f == 13) && t->gs < 1) return 0;
+    if ((int64_t)(p->H - 1) * p->hstride + p->hoff + p->n > (int64_t)t->O) return 0;   /* the rows exist */
+    struct { int mode, fmt, I, rb, gs, S, H, n, hstride, hoff, x_off, x_row, x_seg, y_off, y_row, y_seg, g_off, g_row, has_gate; } a =
+        {p->trans, f, t->I, (int)coli_vk_tensor_row_bytes(f, t->I), t->gs, p->S, p->H, p->n, p->hstride, p->hoff,
+         p->x_off, p->x_row, p->x_seg, p->y_off, p->y_row, p->y_seg, p->g_off, p->g_row, gate && p->has_gate};
+    q36_tensor *bufs[5] = {x->t, t->w, t->sc, y->t, a.has_gate ? gate->t : NULL};
+    g_st.ops++;
+    if (p->trans) return q36_chain_run("vkc_hgemv", bufs, 5, &a, sizeof a, (uint32_t)p->H, (uint32_t)p->S, 1, 256, 1, 1);
+    int64_t rows = (int64_t)p->H * p->n, wg = (rows + 7) / 8;
+    if (wg > 4096) wg = 4096;
+    return q36_chain_run("vkc_hgemv", bufs, 5, &a, sizeof a, (uint32_t)wg, (uint32_t)p->S, 1, 256, 1, 1);
+}
+#define VKC_MLA_OK() vkc_mla_ready()
+#include "vk_mla_layer.h"

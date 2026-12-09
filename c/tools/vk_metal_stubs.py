@@ -11,7 +11,7 @@ import re
 import sys
 
 HEADERS = ("backend_vulkan.h", "vk_chain.h", "vk_tier.h")
-HAVE = ("vk_metal.c", "vk_metal_tier.c", "vk_tier.c")   # what the Metal build defines
+HAVE = ("vk_metal.c", "vk_mla_layer.h", "vk_metal_tier.c", "vk_tier.c")   # what the Metal build defines (vk_metal.c includes vk_mla_layer.h)
 
 
 def strip(text):
