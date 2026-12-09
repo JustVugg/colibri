@@ -2099,12 +2099,13 @@ static int attn_slice_wg(void) {
     int v = e && *e ? atoi(e) : KC.core.integrated ? 0 : 64;
     return v < 0 ? 0 : v;
 }
-static int attn_slice_rows(int S, int pos_base, double width, int align, int wg) {
+static int attn_slice_rows_span(int S, int span, double width, int align, int wg) {
     long long b = attn_slice_budget();
     if (align < 1) align = 1;
     if (wg < 1) wg = 1;
     if (!b || S <= align) return S;
-    double per_row = (double)(pos_base + S) * (width > 1 ? width : 1);
+    if (span < 1) span = 1;
+    double per_row = (double)span * (width > 1 ? width : 1);
     long long rr = (long long)((double)b / per_row), mw = attn_slice_wg();
     rr = rr / align * align;
     if (rr < align) rr = align;
@@ -2118,6 +2119,9 @@ static int attn_slice_rows(int S, int pos_base, double width, int align, int wg)
     if (rr >= S) return S;
     long long k = (S + rr - 1) / rr;   /* that many slices, of one size on the blocks */
     return (int)(((S + k - 1) / k + align - 1) / align * align);
+}
+static int attn_slice_rows(int S, int pos_base, double width, int align, int wg) {
+    return attn_slice_rows_span(S, pos_base + S, width, align, wg);
 }
 static int attn_slice_next(void) {   /* the open frame out, a new one in */
     KC.st.attn_slices++;
@@ -2346,8 +2350,11 @@ int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBu
      * 100 -> 7.8 s), so a slice of theirs takes VKC_FA_SLICE times the units, about twice
      * chain_attnb's time a submission. At the budget's own size Qwen3.6's 16K prompt was cut
      * into slices of 64 rows, 16 workgroups and a submission each: 5.9 s of attention */
-    int S = w.a.S, rr = attn_slice_rows(S, w.a.pos_base, (double)w.a.H * (w.a.hd > w.vd ? w.a.hd : w.vd) / (fp ? VKC_FA_SLICE : 1),
-                                        fp ? VKC_FA_ROWS / fgq : blocked ? br : 1, fp ? w.a.KVH * fsub : blocked ? w.a.KVH : w.a.H);
+    int S = w.a.S, span = w.a.pos_base + S;
+    if (sel && w.a.sel_row > 0 && w.a.sel_row - 1 < span) span = w.a.sel_row - 1;
+    if (w.win > 0 && w.win < span) span = w.win;
+    int rr = attn_slice_rows_span(S, span, (double)w.a.H * (w.a.hd > w.vd ? w.a.hd : w.vd) / (fp ? VKC_FA_SLICE : 1),
+                                  fp ? VKC_FA_ROWS / fgq : blocked ? br : 1, fp ? w.a.KVH * fsub : blocked ? w.a.KVH : w.a.H);
     int ok = 1;
     for (int r0 = 0; ok && r0 < S; r0 += rr) {
         VkcAttnW x = w;
@@ -2707,15 +2714,32 @@ int vkc_qsa(VkcBuf *src, VkcBuf *w, VkcBuf *pk, VkcBuf *cs, VkcBuf *sc, VkcBuf *
         VkcBind bd[4] = {B(src, 0), B(w, 0), B(pk, 1), B(cs, 0)};
         return record(KC.pipe[P_QSA], bd, 4, p, sizeof *p, (uint32_t)p->nb, 1, 1);
     }
+    /* A long prompt chunk's QSA scores + radix select in slices of rows, a submission each
+     * (attn_slice_rows): 64-row alignment guarantees sel's byte offset (r0 * sel_row * 4)
+     * is a multiple of 256 (Vulkan's max minStorageBufferOffsetAlignment). */
+    int S = p->S, R = p->R > 0 ? p->R : 1;
+    int rr = attn_slice_rows(S, p->pos_base, (double)p->IQ * p->ID / (R * 4.0), 64, 1);
+    if (rr < S && open_frame() && open_frame()->nops > 0 && !attn_slice_next()) return 0;
     VkcBind none = {VK_NULL_HANDLE, 0, 0, 0};
-    VkcBind scores[6] = {B(src, 0), none, B(pk, 0), none, B(sc, 1), none};
-    VkcBind select[6] = {none, none, none, none, B(sc, 0), B(sel, 1)};
-    int blocks = (p->pos_base + p->S) / p->R;   /* complete blocks in the last row */
-    VkcQsa pass = *p;
-    pass.mode = QSA_SCORES;
-    if (!record(KC.pipe[P_QSA], scores, 6, &pass, sizeof pass, (uint32_t)p->S, (uint32_t)((blocks + QSA_WG - 1) / QSA_WG), 1)) return 0;
-    pass.mode = QSA_SELECT;
-    return record(KC.pipe[P_QSA], select, 6, &pass, sizeof pass, (uint32_t)p->S, 1, 1);
+    for (int r0 = 0; r0 < S; r0 += rr) {
+        int n = S - r0 < rr ? S - r0 : rr;
+        if (r0 && !attn_slice_next()) return 0;
+        KC.kind = PK_QSA;
+        VkcBind sel_b = B(sel, 1);
+        sel_b.off = (VkDeviceSize)r0 * (VkDeviceSize)p->sel_row * 4;
+        VkcBind scores[6] = {B(src, 0), none, B(pk, 0), none, B(sc, 1), none};
+        VkcBind select[6] = {none, none, none, none, B(sc, 0), sel_b};
+        int blocks = (p->pos_base + r0 + n) / R;   /* complete blocks in this slice's last row */
+        VkcQsa pass = *p;
+        pass.S = n;
+        pass.pos_base = p->pos_base + r0;
+        pass.q_off = p->q_off + r0 * p->q_row;
+        pass.mode = QSA_SCORES;
+        if (!record(KC.pipe[P_QSA], scores, 6, &pass, sizeof pass, (uint32_t)n, (uint32_t)((blocks + QSA_WG - 1) / QSA_WG), 1)) return 0;
+        pass.mode = QSA_SELECT;
+        if (!record(KC.pipe[P_QSA], select, 6, &pass, sizeof pass, (uint32_t)n, 1, 1)) return 0;
+    }
+    return 1;
 }
 int vkc_ple(VkcBuf *keys, VkcBuf *hyp, VkcBuf *val, VkcBuf *prm, VkcBuf *gated, VkcBuf *normv,
             VkcBuf *conv, VkcBuf *ring, const VkcPle *p) {
