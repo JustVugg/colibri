@@ -7,6 +7,7 @@
 #define main vk_chain_main
 #include "test_vk_chain.c"
 #undef main
+#include "qwen36_gpu.h"   /* q36_gpu_completes: a device that never finishes its work */
 
 /* transfers in the frame's order: a write after a copy that read the place leaves the copy what it read */
 static void mc_transfers(void) {
@@ -138,6 +139,11 @@ static void mc_xb(int fmt, int act, float limit, int NE) {
 }
 
 int main(void) {
+    /* GitHub's Apple Silicon runners: an Apple Paravirtual device whose command buffers never complete (as
+     * test_qwen36_kernels.c and test_backend_metal.mm find), so only the build is checked there */
+    const char *device = q36_gpu_default_device_name();
+    if (!*device) { puts("SKIPPED: no Metal device"); return 0; }
+    if (!q36_gpu_completes(5.0)) { printf("SKIPPED: %s: the chain builds, but the device does not finish work, so none runs here\n", device); return 0; }
     if (!coli_vk_init(NULL) || !vkc_init()) { printf("FAIL: no Metal device for the chain\n"); return 1; }
     mc_transfers();
     test_copy_regions(3, 4, 32, 64, 0, 1, 0); test_copy_regions(100, 4, 32, 256, 7, 1, 0);
