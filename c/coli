@@ -4410,6 +4410,19 @@ def cmd_mirror(a):
     return subprocess.call(command)
 
 
+def _line_count(value):
+    """`coli logs -n`: a count of lines from the end, at least one, as the MCP logs tool
+    takes it. tail_file slices [-n:], so 0 printed the whole log and -3 all of it but
+    its first three lines."""
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}")
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, not {n}")
+    return n
+
+
 def main():
     common=argparse.ArgumentParser(add_help=False)
     common.add_argument("--model", default=DEF_MODEL); common.add_argument("--ram", type=int, default=0)  # 0 = auto (il motore usa l'88% della RAM disponibile)
@@ -4621,7 +4634,8 @@ def main():
     pstatus=sub.add_parser("status",help="what is set up, whether it runs, its URLs and speed")
     pstatus.add_argument("--json",action="store_true")
     plogs=sub.add_parser("logs",help="the last lines of the background server (or install) log")
-    plogs.add_argument("-n","--lines",type=int,default=100)
+    plogs.add_argument("-n","--lines",type=_line_count,default=100,
+                       help="how many lines from the end (default 100)")
     plogs.add_argument("--install",action="store_true",help="the install log instead of the server's")
     sub.add_parser("mcp",help="Model Context Protocol server on stdio, for AI coding assistants")
     pb=sub.add_parser("bench", parents=[common]); pb.add_argument("tasks", nargs="*")
