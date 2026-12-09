@@ -7,7 +7,9 @@
 #include "vk_tier.h"
 #pragma clang diagnostic ignored "-Wunused-parameter"
 
+size_t coli_vk_f32_payload(const float *w, int I, int O) { return 0; }
 int coli_vk_init_dev2(const char *spv_path, int devidx) { return 0; }
+int coli_vk_matmul_f32(ColiVkTensor **tensor, float *y, const float *x, const float *w, int S, int I, int O) { return 0; }
 void coli_vk_mem_info_dev(int d, size_t *used_bytes, size_t *tensor_count) {}
 int coli_vk_set_vq2_books(const int8_t *a, const int8_t *b) { return 0; }
 int vkc_ares_mix(VkcBuf *x, VkcBuf *blk, VkcBuf *prm, VkcBuf *y, const VkcAres *p) { return 0; }
@@ -20,6 +22,7 @@ int vkc_attn_full_coop_ready(int hd) { return 0; }
 int vkc_attn_part_chunks(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, const VkcAttnW *p, int blk, int anchor, int st_off, int ch, int nz, int o_z, int st_z) { return 0; }
 VkcBuf * vkc_buf_addr(size_t bytes, uint64_t *addr) { return NULL; }
 int vkc_chain_retry(const char *engine) { return 0; }
+int vkc_chunk_auto(void) { return 0; }
 int vkc_dsa_pool_keys(VkcBuf *keys, VkcBuf *gates, VkcBuf *prm, VkcBuf *pk, const VkcDsaPool *p) { return 0; }
 int vkc_dsa_pool_select(VkcBuf *iq, VkcBuf *hw, VkcBuf *pk, VkcBuf *sc, VkcBuf *sel, const VkcDsaPick *p) { return 0; }
 int vkc_dsa_select(VkcBuf *iq, VkcBuf *hw, VkcBuf *keys, VkcBuf *sc, VkcBuf *sel, const VkcDsa *p) { return 0; }
@@ -40,6 +43,15 @@ int vkc_ev_signal(uint64_t g) { return 0; }
 int vkc_ev_wait(uint64_t g) { return 0; }
 int vkc_fetch(VkcBuf *reg, int first, int n, uint32_t max_words, VkcBuf *dst) { return 0; }
 void vkc_frame_failed(const char *engine, int pos, int rows) {}
+int vkc_hy4_attn(VkcBuf *q, VkcBuf *w, VkcBuf *kv, VkcBuf *prm, VkcBuf *st, VkcBuf *list, VkcBuf *scr, VkcBuf *o, const VkcHy4Attn *p) { return 0; }
+int vkc_hy4_engram(VkcBuf *kv, VkcBuf *prm, VkcBuf *st, VkcBuf *x, const VkcHy4Engram *p) { return 0; }
+int vkc_hy4_hc(VkcBuf *x, VkcBuf *prm, VkcBuf *y, VkcBuf *w, VkcBuf *part, const VkcHy4Hc *p) { return 0; }
+int vkc_hy4_kv(VkcBuf *x, VkcBuf *prm, VkcBuf *st, VkcBuf *kv, VkcBuf *down, const VkcHy4Kv *p) { return 0; }
+int vkc_hy4_pool(VkcBuf *vg, VkcBuf *prm, VkcBuf *st, VkcBuf *rp, VkcBuf *pk, const VkcHy4Pool *p) { return 0; }
+int vkc_hy4_put(VkcBuf *x, VkcBuf *st, VkcBuf *y, const VkcHy4Put *p, int ints) { return 0; }
+int vkc_hy4_ready(void) { return 0; }
+int vkc_hy4_rope(VkcBuf *x, VkcBuf *prm, VkcBuf *st, const VkcHy4Rope *p) { return 0; }
+int vkc_hy4_sel(VkcBuf *q, VkcBuf *w, VkcBuf *pk, VkcBuf *st, VkcBuf *sc, VkcBuf *list, const VkcHy4Sel *p) { return 0; }
 int vkc_hybrid_host_signal(uint64_t h) { return 0; }
 int vkc_hybrid_host_wait(uint64_t g) { return 0; }
 int vkc_hybrid_ready(void) { return 0; }
