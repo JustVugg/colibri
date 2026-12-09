@@ -460,6 +460,13 @@ def package_hint(kinds, os_info=None, platform_name=None):
 #: (--backend vulkan). A discrete GPU, with its own VRAM, runs Vulkan for every one.
 VULKAN_IGPU_MEASURED = frozenset({"qwen36", "qwen38"})
 
+
+def _backend_label(decision):
+    """the backend as the Engine line says it: a qwen38 CPU build on Apple Silicon is built with
+    Metal (the make arguments add METAL=1), so it says METAL"""
+    b = decision["backend"].upper()
+    return "METAL" if b == "CPU" and str(decision.get("reason", "")).startswith("Apple GPU") else b
+
 #: The engines with a CUDA path on Linux, and what their CUDA build needs, read
 #: from the code (tests/test_setup_flow.py, CudaEngineTable, checks each entry
 #: against the Makefiles and the sources):
@@ -669,7 +676,9 @@ def choose_backend(hw, family, tc, requested="auto", exclude=()):
         # run under a Vulkan setup would look like a GPU one (#2846).
         raise SetupError(f"--backend vulkan: no Vulkan device answered{_no_vulkan_detail(nvidia)}; "
                          "run with --backend auto to see what this machine can use")
-    if not vk and not nvidia:
+    if not vk and not nvidia and host_os() == "darwin" and platform.machine() == "arm64" and family.id == "qwen38":
+        decision["reason"] = "Apple GPU, unified memory; COLI_METAL=0 keeps the CPU"
+    elif not vk and not nvidia:
         decision["reason"] = "no GPU found: the engine runs on the CPU"
     elif nvidia and blocked is None and not decision["missing"]:
         # An NVIDIA card with no path to it and nothing to install that would open one:
@@ -1266,7 +1275,7 @@ def resolve_with_fallback(ui, family, entry, decision, tc, hw, requested, failed
             following["reason"] = (f"the {BACKEND_NAME[error.backend]} build failed "
                                    f"(full log: {error.log}): using {USING[following['backend']]}")
             decision = following
-            ui.say(f"\nEngine: {family.engine_artifact} with {decision['backend'].upper()} "
+            ui.say(f"\nEngine: {family.engine_artifact} with {_backend_label(decision)} "
                    f"({decision['reason']})")
             for kind, hint in decision["missing"]:
                 ui.say(f"  to use the GPU through {kind.upper()}, first run:  {hint}")
@@ -2309,7 +2318,7 @@ def cmd_setup(a, ui=None):
         decision["reason"] = (f"the {BACKEND_NAME[failed[-1]]} build failed in the last run "
                               f"(log: {log_path(build_log_name(failed[-1]))}): "
                               f"using {USING[decision['backend']]}")
-    ui.say(f"\nEngine: {family.engine_artifact} with {decision['backend'].upper()} "
+    ui.say(f"\nEngine: {family.engine_artifact} with {_backend_label(decision)} "
            f"({decision['reason']})")
     for kind, hint in decision["missing"]:
         ui.say(f"  to use the GPU through {kind.upper()}, first run:  {hint}")
