@@ -2151,6 +2151,62 @@ __global__ static void __launch_bounds__(NW * 32) bd_gemv_i8_mk(BdMulti P, const
         }
     }
 }
+/* bd_gemv_i8_mk for a few wide rows (a hyper-connection read's down and inject: 260 rows of 8192, one warp each left
+ * 3.7 warps a multiprocessor and ran at half the card's bandwidth): KS warps a row, part p the steps ln + lpr (p + KS j)
+ * of its lanes, each part's lanes added as the GEMV's, then the parts in order. Its own bits, the same for every S
+ * (a decode step's rows and a verify's alike); x quantized once (bdx_quant_k) */
+template <int T, int NR, int KS>
+__global__ static void __launch_bounds__(256) bd_gemv_i8_mks(BdMulti P, const bd_u32 *__restrict__ tab, int I, int rowWords, int S,
+                                                             int nr, int lpr, const uint4 *__restrict__ gq) {
+    COLI_PDL_WAIT();
+    extern __shared__ uint4 bd_sm4[];
+    __shared__ float red[8][NR][32];
+    BdTabs tb = bd_tables_fill<T>(reinterpret_cast<bd_u32 *>(bd_sm4), tab);
+    int m = 0;
+    while (m + 1 < P.n && (int)blockIdx.x >= P.b0[m + 1]) m++;
+    const bd_u32 *__restrict__ W = P.W[m];
+    float *__restrict__ y = P.y[m];
+    const int O = P.O[m], bx = (int)blockIdx.x - P.b0[m], nbx = P.b0[m + 1] - P.b0[m];
+    const int s0 = (int)blockIdx.y * nr, nrow = min(nr, S - s0);
+    const int nb = I / 32, qr = bd_xq_row(I);
+    const float *gdx = reinterpret_cast<const float *>(gq + (size_t)S * qr);
+    const int *gxs = reinterpret_cast<const int *>(gdx + (size_t)S * nb);
+    const BdX X = {gq + (size_t)s0 * qr, gdx + (size_t)s0 * nb, gxs + (size_t)s0 * 2 * nb, qr, nb};
+    __syncthreads();   /* the tables */
+    constexpr int NWR = 8 / KS;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, part = warp % KS, wr = warp / KS;
+    const int rps = 32 / lpr, sub = lane / lpr, ln = lane % lpr;
+    const int stride = nbx * NWR * rps, steps = I / 32;
+    for (int ob = bx * NWR * rps; ob < O; ob += stride) {   /* the block's rows: the same trip count in every warp */
+        const int o = ob + wr * rps + sub;
+        const bool live = o < O;
+        const size_t ro = (size_t)(live ? o : O - 1) * rowWords;
+        float acc[NR];
+        #pragma unroll
+        for (int r = 0; r < NR; r++) acc[r] = 0.f;
+        BD_STEP_UNROLL   /* the next steps' loads in flight: the same sums in the same order */
+        for (int q = live ? ln + lpr * part : steps; q < steps; q += lpr * KS) bdi_step<T, NR>(W + ro, (bd_u32)q, X, nrow, tb, acc);
+        #pragma unroll
+        for (int r = 0; r < NR; r++) if (r < nrow) {
+            float v = acc[r];
+            for (int off = lpr / 2; off > 0; off >>= 1) v += bd_shfl_xor(v, off);
+            if (ln == 0) red[warp][r][sub] = v;
+        }
+        __syncthreads();
+        if (part == 0 && ln == 0 && live) {
+            #pragma unroll
+            for (int r = 0; r < NR; r++) if (r < nrow) {
+                float v = red[warp][r][sub];
+                #pragma unroll
+                for (int pp = 1; pp < KS; pp++) v += red[warp + pp][r][sub];
+                if (P.ep[m] == 1) { const float t = v / P.fc[m]; v = t * (1.f / (1.f + expf(-t))); }
+                else if (P.ep[m] == 2) v = 2.f * (1.f / (1.f + expf(-(v / P.fc[m]))));
+                y[(size_t)(s0 + r) * O + o] = v;
+            }
+        }
+        __syncthreads();
+    }
+}
 template <int T>
 static int bd_gemv_multi_t(BdMulti P, const bd_u32 *tab, const float *x, int I, int rowWords, int S, size_t smem_max, cudaStream_t st) {
     const int nr = S < BD_GEMV_NR ? S : BD_GEMV_NR, lpr = bd_lpr(I);
@@ -2158,6 +2214,28 @@ static int bd_gemv_multi_t(BdMulti P, const bd_u32 *tab, const float *x, int I, 
     if (sm > smem_max) return 0;
     int most = 0;
     for (int k = 0; k < P.n; k++) most = P.O[k] > most ? P.O[k] : most;
+    /* COLI_CUDA_MULTI_SPLIT (on): rows few and wide enough that a warp each leaves the card waiting (a row's warps
+     * 512 or fewer, eight steps a lane or more), four warps a row (bd_gemv_i8_mks: their own bits, every S alike) */
+    static int split = -1;
+    if (split < 0) { const char *e = getenv("COLI_CUDA_MULTI_SPLIT"); split = !(e && *e == '0'); }
+    if (split && most * lpr / 32 <= 8 * 64 && I / 32 / lpr >= 8) {
+        const uint4 *gq = bd_xq_quant(x, S, I, st);
+        if (!gq) return 0;
+        const int rows_b = 2 * (32 / lpr);   /* 8 warps, 4 a row */
+        int tot = 0;
+        for (int k = 0; k < P.n; k++) {
+            int bx = (P.O[k] + rows_b - 1) / rows_b;
+            if (bx > 4 * BD_GEMV_BLOCKS) bx = 4 * BD_GEMV_BLOCKS;
+            P.b0[k] = tot; tot += bx;
+        }
+        P.b0[P.n] = tot;
+        const dim3 g((unsigned)tot, (unsigned)((S + nr - 1) / nr));
+#define BD_MS(NR_) do { static unsigned raised; bd_smem_raise((const void *)bd_gemv_i8_mks<T, NR_, 4>, sm, smem_max, &raised); \
+        coli_launch(bd_gemv_i8_mks<T, NR_, 4>, g, 256, sm, st, P, tab, I, rowWords, S, nr, lpr, gq); } while (0)
+        if (nr > 1) BD_MS(BD_GEMV_NR); else BD_MS(1);
+#undef BD_MS
+        return 1;
+    }
     /* two warps a block when 8-warp blocks would leave most multiprocessors idle */
     const int nw = most * lpr / 32 <= 8 * 64 ? 2 : 8, rows_b = nw * 32 / lpr;
     int tot = 0;
