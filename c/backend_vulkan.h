@@ -425,6 +425,9 @@ int coli_vk_device_integrated(void);
 /* 1 in a METAL=1 build, where vk_metal.c answers these calls on Apple's GPU (its frames wait 0.4 to 0.7 ms a round
  * trip on a macOS VM, a discrete card's a few tens of us): 0 here */
 int coli_vk_device_metal(void);
+/* a batch's round trip on the device in microseconds, an empty one measured once (the median of a few); 0 unknown
+ * (Vulkan's: not measured) */
+double coli_vk_device_wait_us(void);
 /* 1 if the selected device is an integrated GPU with many active compute units
  * (COLI_VK_IGPU_MANY_CU, vk_igpu_threshold.h), 0 otherwise or when it reports none. */
 int coli_vk_device_igpu_many_cu(void);

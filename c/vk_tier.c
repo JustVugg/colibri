@@ -3111,10 +3111,24 @@ static int issue(int layer, const float *x, int S, int K, const int *idx, const 
     T.t_issued = vkt_now_ms();
     return took;
 }
-/* COLI_VK_TIER_DECODE (vkt_takes): 0 leaves decode-sized steps to the CPU; unset, on except on Metal */
+/* COLI_VK_TIER_DECODE (vkt_takes): 0 leaves decode-sized steps to the CPU, 1 hands them to the tier. Unset: on, and
+ * on Metal by the device's round trip (asked once, at the tier's start: a batch's wait an empty batch measures). A
+ * decode step on the tier waits for the device about twice a layer: on a paravirtual GPU (0.4-0.7 ms a wait) the
+ * CPU's grouped path was faster (Qwen4 UD-Q4_K_XL on a 16 GB Mac VM: 5.4 tok/s on the tier, 8.5-9.2 on the CPU);
+ * under 200 us a wait (Apple Silicon's own GPU) the tier takes them */
 static int tier_decode_on(void) {
     static int v = -1;
-    if (v < 0) { const char *e = getenv("COLI_VK_TIER_DECODE"); v = e && *e ? *e != '0' : !coli_vk_device_metal(); }
+    if (v < 0) {
+        const char *e = getenv("COLI_VK_TIER_DECODE");
+        if (e && *e) v = *e != '0';
+        else if (!coli_vk_device_metal()) v = 1;
+        else {
+            const double us = coli_vk_device_wait_us();
+            v = us > 0 && us < 200.0;
+            fprintf(stderr, VKT_TAG " tier: a batch's round trip %.0f us on this device: decode steps on %s "
+                            "(COLI_VK_TIER_DECODE sets it)\n", us, v ? "the tier" : "the CPU's grouped path");
+        }
+    }
     return v;
 }
 int vkt_takes(int S) { return __atomic_load_n(&T.on, __ATOMIC_RELAXED) && (S > VKT_UP_ROWS || tier_decode_on()); }
@@ -3986,6 +4000,7 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
                 T.form[1].gu_fmt, T.xmax, human((double)T.x_bytes, hx, sizeof hx), human((double)T.x_budget, hp, sizeof hp));
     }
     fprintf(stderr, "\n");
+    (void)tier_decode_on();   /* asked here, outside any frame (on Metal it measures the device) */
     d2_init(fit, all, act);   /* COLI_VK_DEV2: the experts after these on a second device */
     host_init(all);           /* and the rest in system RAM the device reads */
     /* hybrid steps: a decode step's or a verify's host pool experts of block types on the CPU,

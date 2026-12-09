@@ -4590,6 +4590,7 @@ int coli_vk_device_integrated(void) {
     return G.phys ? vk_integrated(G.phys) : 0;
 }
 int coli_vk_device_metal(void) { return 0; }
+double coli_vk_device_wait_us(void) { return 0.0; }
 /* An integrated GPU with COLI_VK_IGPU_MANY_CU active compute units or more. A device without
  * VK_AMD_shader_core_properties2 reports no count and is treated as having fewer. */
 int coli_vk_device_igpu_many_cu(void) {

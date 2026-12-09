@@ -30,10 +30,13 @@ and the CPU side runs on one thread.
   there. The experts a chunk needs and the tier does not hold are streamed
   through its slots. On Metal the tier keeps at least 320 MiB for this, so a
   large RAM cache (`--cap`) does not push the prompt back to the CPU.
-- **Decode and verify** (8 rows or fewer): the routed experts run on the CPU's
-  grouped path, from the RAM cache. On this GPU, waiting for each layer's
-  experts cost more than computing them on the CPU. `COLI_VK_TIER_DECODE=1`
-  hands decode steps to the tier as well.
+- **Decode and verify** (8 rows or fewer): the tier measures the GPU's round
+  trip for an empty batch once, when it starts. Under 200 us (Apple Silicon's own
+  GPU), the tier takes decode steps too. Above that (a paravirtual GPU at
+  0.4-0.7 ms), the routed experts run on the CPU's grouped path from the RAM
+  cache, because waiting for each layer's experts cost more than computing them
+  (Qwen4 on the VM: 5.4 tok/s with the tier, 8.5-9.2 without).
+  `COLI_VK_TIER_DECODE` sets it.
 - **MTP drafts** stay on with the chain on Metal.
 - **Block types** on the GPU: Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4 and
   NVFP4 (Inkling-2's experts). The kernels decode them with the CPU's exact
@@ -66,7 +69,7 @@ swap.
 | --- | --- | --- |
 | `COLI_METAL_SPIN_MS` | 2 | how long the host spins on a batch before it sleeps on it |
 | `COLI_METAL_XB_FUSED` | on | the tier's GGUF experts on the fused gate/up and down kernels |
-| `COLI_VK_TIER_DECODE` | off on Metal | the tier takes decode and verify steps too |
+| `COLI_VK_TIER_DECODE` | by the round trip | `1` the tier takes decode and verify steps, `0` the CPU does |
 | `COLI_VK_TIER_GEMM_ROWS` | 9 on Metal | the rows from which an expert's product runs on the GPU |
 | `QWEN36_METAL_EXACT` | off | the GPU's products in the CPU's order of additions (slower; for checks) |
 

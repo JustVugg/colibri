@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <stdint.h>
 #include <sys/sysctl.h>
 #include "backend_vulkan.h"
@@ -48,6 +49,26 @@ int coli_vk_device_shares_ram(void) { return 1; }    /* Apple silicon: the GPU's
 int coli_vk_device_igpu_many_cu(void) { return 0; }
 int coli_vk_device_integrated(void) { return 1; }
 int coli_vk_device_metal(void) { return 1; }
+static double vkm_now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e6 + t.tv_nsec / 1e3; }
+/* a frame of one small clear, submitted and waited for nine times (vkc_submit's spin first): the median */
+double coli_vk_device_wait_us(void) {
+    static double us = -1;
+    if (us >= 0) return us;
+    us = 0;
+    VkcBuf *b = vkm_open() ? vkc_buf(256, VKC_DEV) : NULL;
+    if (!b) return 0;
+    double t[9];
+    int n = 0;
+    for (int i = 0; i < 9; i++) {
+        const double t0 = vkm_now_us();
+        if (!vkc_begin() || !vkc_zero(b, 0, 64) || !vkc_submit(1)) break;
+        t[n++] = vkm_now_us() - t0;
+    }
+    vkc_free(b);
+    for (int i = 1; i < n; i++) for (int j = i; j > 0 && t[j - 1] > t[j]; j--) { double x = t[j]; t[j] = t[j - 1]; t[j - 1] = x; }
+    us = n ? t[n / 2] : 0;
+    return us;
+}
 size_t coli_vk_device_local_bytes(void) { return (size_t)(vkm_ram() / 4 * 3); }
 size_t coli_vk_device_local_bytes_dev(int d) { return d ? 0 : coli_vk_device_local_bytes(); }
 size_t coli_vk_import_alignment(void) { return 0; }
