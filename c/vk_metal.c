@@ -912,3 +912,86 @@ int vkc_situ(VkcBuf *g, VkcBuf *u, VkcBuf *y, const VkcSitu *p) {
     g_st.ops++;
     return q36_chain_run("vkc_ares", bufs, 4, pc, sizeof pc, groups((uint64_t)p->n, 256), 1, 1, 256, 1, 1);
 }
+
+/* ---- DeepSeek V4.1 Flash's and V4's attention ops (chain_dsv4.comp's modes 0-10; Vulkan's split attention and its
+ * tiled indexer, chain_dsv4_pa and chain_dsv4_idx, are not on Metal: their arithmetic is modes 0 and 10's) -------- */
+int vkc_dsv4_ready(void) { return vkc_ready() && q36_chain_ready("vkc_dsv4"); }
+static int vkm_dsv4(int mode, const void *b, size_t bytes, q36_tensor *const *bufs, uint32_t gx, uint32_t gy) {
+    if (!vkc_dsv4_ready() || bytes > sizeof(int32_t) * 31) return 0;
+    int32_t pc[32] = {0};
+    pc[0] = mode;
+    memcpy(&pc[1], b, bytes);
+    g_st.ops++;
+    return q36_chain_run("vkc_dsv4", bufs, 8, pc, sizeof pc, gx, gy, 1, 256, 1, 1);
+}
+#define VKM_T(b) ((b) ? (b)->t : NULL)
+int vkc_dsv4_attn(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm, VkcBuf *out, const VkcDsAttn *p) {
+    if (p->S < 1 || p->S > 65535 || p->H < 1 || p->H > 65535 || p->hd < 1 || p->hd > 1024 || p->cnt < 1 || p->cnt > 3072)
+        return 0;
+    q36_tensor *bufs[8] = {VKM_T(q), VKM_T(win), VKM_T(cmp ? cmp : win), VKM_T(list), VKM_T(prm), VKM_T(out), NULL, NULL};
+    return vkm_dsv4(0, p, sizeof *p, bufs, (uint32_t)p->H, (uint32_t)p->S);
+}
+int vkc_dsv4_rope(VkcBuf *x, VkcBuf *cs, const VkcDsRope *p) {
+    if (p->nseg < 0 || p->per_row < 1 || p->rd < 2 || (p->rd & 1)) return 0;
+    if (p->nseg == 0) return vkc_dsv4_ready();
+    q36_tensor *bufs[8] = {NULL, NULL, NULL, NULL, VKM_T(cs), VKM_T(x), NULL, NULL};
+    return vkm_dsv4(1, p, sizeof *p, bufs, groups((uint64_t)p->nseg * (p->rd / 2), 256), 1);
+}
+int vkc_dsv4_compress(VkcBuf *kv, VkcBuf *sc, VkcBuf *ring, VkcBuf *prm, VkcBuf *out, const VkcDsComp *p) {
+    if (p->S < 0 || p->ratio < 1 || p->P < 1 || p->D < 1 || p->D > p->P || (p->overlap && p->P < 2 * p->D)) return 0;
+    if (p->S == 0) return vkc_dsv4_ready();
+    q36_tensor *bufs[8] = {VKM_T(kv), VKM_T(sc), NULL, NULL, p->ape_off >= 0 ? VKM_T(prm) : NULL, VKM_T(out), NULL, VKM_T(ring)};
+    return vkm_dsv4(2, p, sizeof *p, bufs, 1, 1);
+}
+int vkc_dsv4_score(VkcBuf *iq, VkcBuf *hw, VkcBuf *keys, VkcBuf *mask, VkcBuf *sc, const VkcDsScore *p) {
+    int wide = p->IH > 64 || p->IH * p->ID > 4096;
+    if (p->S < 1 || p->S > 65535 || p->IH < 1 || p->IH > 4096 || p->ID < 1 || p->ratio < 1 || p->width < 0 ||
+        p->sc_row < p->width || (p->mask_row > 0 && !mask)) return 0;
+    if (p->width == 0) return vkc_dsv4_ready();
+    q36_tensor *bufs[8] = {VKM_T(iq), VKM_T(hw), VKM_T(keys), p->mask_row > 0 ? VKM_T(mask) : NULL, NULL, VKM_T(sc), NULL, NULL};
+    if (p->IH <= 256 && p->width >= 32) {   /* on a grid (mode 10, modes 3's and 9's bits) */
+        int P = 256 / p->IH;
+        return vkm_dsv4(10, p, sizeof *p, bufs, (uint32_t)((p->width + P - 1) / P), (uint32_t)p->S);
+    }
+    return vkm_dsv4(wide ? 9 : 3, p, sizeof *p, bufs, (uint32_t)p->S, 1);
+}
+int vkc_dsv4_cand(VkcBuf *sc, VkcBuf *mask, const VkcDsCand *p) {
+    if (p->S < 1 || p->S > 65535 || p->block < 1 || p->ratio < 1 || p->width < 0 ||
+        (p->width + p->block - 1) / p->block > 4096 || p->mask_row < p->width) return 0;
+    q36_tensor *bufs[8] = {VKM_T(sc), NULL, NULL, NULL, NULL, NULL, VKM_T(mask), NULL};
+    return vkm_dsv4(4, p, sizeof *p, bufs, (uint32_t)p->S, 1);
+}
+int vkc_dsv4_topk(VkcBuf *sc, VkcBuf *list, const VkcDsTopk *p) {
+    if (p->S < 1 || p->S > 65535 || p->topk < 0 || p->width < 0 || (p->order && p->topk > 4096)) return 0;
+    if (p->topk == 0) return vkc_dsv4_ready();
+    q36_tensor *bufs[8] = {VKM_T(sc), NULL, NULL, NULL, NULL, NULL, VKM_T(list), NULL};
+    return vkm_dsv4(5, p, sizeof *p, bufs, (uint32_t)p->S, 1);
+}
+int vkc_dsv4_engram(VkcBuf *kv, VkcBuf *prm, VkcBuf *x, const VkcDsEngram *p) {
+    if (p->S < 1 || p->S > 65535 || p->H < 1 || p->D < 1) return 0;
+    q36_tensor *bufs[8] = {VKM_T(kv), VKM_T(prm), NULL, NULL, NULL, VKM_T(x), NULL, NULL};
+    return vkm_dsv4(6, p, sizeof *p, bufs, (uint32_t)p->H, (uint32_t)p->S);
+}
+int vkc_dsv4_round(VkcBuf *x, VkcBuf *y, const VkcDsRound *p) {
+    if (!x || !y || p->kind < VKC_DS_BF16 || p->kind > VKC_DS_HADAMARD || p->nseg < 0 || p->per_row < 1 || p->len < 1)
+        return 0;
+    if ((p->kind == VKC_DS_E4M3 || p->kind == VKC_DS_E2M1) && (p->block < 1 || p->block > 256)) return 0;
+    if (p->kind == VKC_DS_HADAMARD && (p->len > 4096 || (p->len & (p->len - 1)))) return 0;
+    if (p->nseg == 0) return vkc_dsv4_ready();
+    int w[14];
+    memcpy(w, p, 12 * sizeof(int));
+    w[12] = x == y;
+    memcpy(&w[13], &p->hscale, sizeof(float));
+    uint64_t ng = p->kind == VKC_DS_BF16 ? ((uint64_t)p->nseg * p->len + 255) / 256
+                : p->kind == VKC_DS_HADAMARD ? (uint64_t)p->nseg
+                : (uint64_t)p->nseg * ((p->len + p->block - 1) / p->block);
+    q36_tensor *bufs[8] = {x == y ? NULL : x->t, NULL, NULL, NULL, NULL, y->t, NULL, NULL};
+    return vkm_dsv4(7, w, sizeof w, bufs, (uint32_t)ng, 1);
+}
+int vkc_dsv4_swiglu(VkcBuf *a, VkcBuf *b, VkcBuf *y, const VkcDsSwiglu *p) {
+    if (!a || !b || !y || p->n < 0) return 0;
+    if (p->n == 0) return vkc_dsv4_ready();
+    q36_tensor *bufs[8] = {a->t, b->t, NULL, NULL, NULL, y->t, NULL, NULL};
+    return vkm_dsv4(8, p, sizeof *p, bufs, groups((uint64_t)p->n, 256), 1);
+}
+#undef VKM_T

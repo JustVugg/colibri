@@ -38,16 +38,6 @@ int vkc_attn_part_chunks(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, const Vkc
 VkcBuf * vkc_buf_addr(size_t bytes, uint64_t *addr) { return NULL; }
 int vkc_chain_retry(const char *engine) { return 0; }
 int vkc_chunk_auto(void) { return 0; }
-int vkc_dsv4_attn(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm, VkcBuf *out, const VkcDsAttn *p) { return 0; }
-int vkc_dsv4_cand(VkcBuf *sc, VkcBuf *mask, const VkcDsCand *p) { return 0; }
-int vkc_dsv4_compress(VkcBuf *kv, VkcBuf *sc, VkcBuf *ring, VkcBuf *prm, VkcBuf *out, const VkcDsComp *p) { return 0; }
-int vkc_dsv4_engram(VkcBuf *kv, VkcBuf *prm, VkcBuf *x, const VkcDsEngram *p) { return 0; }
-int vkc_dsv4_ready(void) { return 0; }
-int vkc_dsv4_rope(VkcBuf *x, VkcBuf *cs, const VkcDsRope *p) { return 0; }
-int vkc_dsv4_round(VkcBuf *x, VkcBuf *y, const VkcDsRound *p) { return 0; }
-int vkc_dsv4_score(VkcBuf *iq, VkcBuf *hw, VkcBuf *keys, VkcBuf *mask, VkcBuf *sc, const VkcDsScore *p) { return 0; }
-int vkc_dsv4_swiglu(VkcBuf *a, VkcBuf *b, VkcBuf *y, const VkcDsSwiglu *p) { return 0; }
-int vkc_dsv4_topk(VkcBuf *sc, VkcBuf *list, const VkcDsTopk *p) { return 0; }
 int vkc_ev_host_done(uint64_t g) { return 0; }
 int vkc_ev_host_set(uint64_t g) { return 0; }
 int vkc_ev_ready(void) { return 0; }

@@ -1955,3 +1955,404 @@ kernel void vkc_ares(device const float *xv [[buffer(0)]], device const float *b
         yv[yb + d] = a;
     }
 }
+
+// ---- chain_dsv4.comp: DeepSeek V4.1 Flash's (and V4's) attention ops, modes 0-10 as the shader numbers them: 0 the
+// sparse attention with a sink over the window ring and the compressed rows, 1 interleaved RoPE, 2 the compressor's
+// rolling group, 3 / 9 / 10 the indexer's scores (staged queries, queries from memory, on a grid), 4 the candidate
+// blocks, 5 the top-k, 6 the engram gate, 7 V4's roundings (bf16, E4M3 and E2M1 per block, the Hadamard transform),
+// 8 V4's SwiGLU. The 32 words: the mode, then the op's struct (vk_chain.h's VkcDs*). Buffers 0-7 as the shader binds.
+struct vkc_dsv4_args { int v[32]; };
+static inline float vkc_bf16r(float f) {
+    uint u = as_type<uint>(f);
+    if ((u & 0x7f800000u) != 0x7f800000u) u += 0x7fffu + ((u >> 16) & 1u);
+    return as_type<float>(u & 0xffff0000u);
+}
+static inline float vkc_pow2(int k) { return as_type<float>(uint(k + 127) << 23); }
+static inline float vkc_e4m3r(float x) {
+    float a = abs(x), r;
+    if (a == 0.0f) return x;
+    if (a >= 448.0f) r = 448.0f;
+    else if (a < 0.015625f) {
+        float s = a * 512.0f, f = floor(s), fr = s - f;
+        if (fr > 0.5f || (fr == 0.5f && (int(f) & 1) == 1)) f += 1.0f;
+        r = f * 0.001953125f;
+    } else {
+        uint b = as_type<uint>(a);
+        int E = int((b >> 23) & 0xffu) - 127;
+        uint sg = 0x800000u | (b & 0x7fffffu), q = sg >> 20, rem = sg & 0xfffffu;
+        if (rem > 0x80000u || (rem == 0x80000u && (q & 1u) == 1u)) q++;
+        r = float(q) * vkc_pow2(E - 3);
+    }
+    return x < 0.0f ? -r : r;
+}
+static inline float vkc_e2m1r(float x) {
+    float a = abs(x), r;
+    if (a <= 0.25f) return 0.0f;
+    if (a <= 0.75f) r = 0.5f;
+    else if (a <= 1.25f) r = 1.0f;
+    else if (a <= 1.75f) r = 1.5f;
+    else if (a <= 2.5f) r = 2.0f;
+    else if (a <= 3.5f) r = 3.0f;
+    else if (a <= 5.0f) r = 4.0f;
+    else r = 6.0f;
+    return x < 0.0f ? -r : r;
+}
+static inline uint vkc_tsum(uint v, int tid, threadgroup uint *cnt) {   // chain_dsv4.comp's tree over 256 counts
+    cnt[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) cnt[tid] += cnt[tid + off];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint t = cnt[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return t;
+}
+kernel void vkc_dsv4(device const float *b0 [[buffer(0)]], device const float *b1 [[buffer(1)]],
+                     device const float *b2 [[buffer(2)]], device const int *l3 [[buffer(3)]],
+                     device const float *b4 [[buffer(4)]], device float *y5 [[buffer(5)]], device int *i6 [[buffer(6)]],
+                     device float *r7 [[buffer(7)]], constant vkc_dsv4_args &p [[buffer(15)]],
+                     uint3 wg [[threadgroup_position_in_grid]], uint3 nwg [[threadgroups_per_grid]],
+                     uint tidu [[thread_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    threadgroup float sm[4160], red[256];
+    threadgroup uint cnt[256];
+    const float NEG_INF = as_type<float>(0xff800000u), POS_INF = as_type<float>(0x7f800000u);
+    const int tid = int(tidu), m = p.v[0];
+    const int gidx = int(wg.x * 256u + tidu + wg.y * nwg.x * 256u), gwg = int(wg.x + wg.y * nwg.x);
+    if (m == 0) {   // the sparse attention with a sink
+        int h = int(wg.x), s = int(wg.y);
+        int S = p.v[1], H = p.v[2], hd = p.v[3], n = p.v[4];
+        if (s >= S || h >= H) return;
+        int lb = p.v[5] + s * p.v[6], nwin = p.v[7], woff = p.v[8], coff = p.v[9];
+        int qb = p.v[10] + s * p.v[11] + h * hd, ob = p.v[12] + s * p.v[13] + h * hd;
+        float sink = b4[p.v[14] + h];
+        int flags = p.v[15];
+        float scale = as_type<float>(p.v[16]);
+        for (int i = tid; i < hd; i += 256) sm[i] = b0[qb + i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float best = -1.0e30f;
+        for (int j = tid; j < n; j += 256) {
+            int e = l3[lb + j];
+            float sc = NEG_INF;
+            if (e >= 0) {
+                float d = 0.0f;
+                if (e < nwin) { int kb = woff + e * hd; for (int i = 0; i < hd; i++) d += sm[i] * b1[kb + i]; }
+                else { int kb = coff + (e - nwin) * hd; for (int i = 0; i < hd; i++) d += sm[i] * b2[kb + i]; }
+                sc = d * scale;
+                if (sc > best) best = sc;
+            }
+            sm[1024 + j] = sc;
+        }
+        red[tid] = best;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off && red[tid + off] > red[tid]) red[tid] = red[tid + off];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        best = red[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int j = tid; j < n; j += 256) { float sc = sm[1024 + j]; sm[1024 + j] = sc > NEG_INF ? exp(sc - best) : 0.0f; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float den = exp(sink - best);
+            for (int j = 0; j < n; j++) if (l3[lb + j] >= 0) den += sm[1024 + j];
+            red[0] = den;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float den = red[0];
+        for (int i = tid; i < hd; i += 256) {
+            float acc = 0.0f;
+            for (int j = 0; j < n; j++) {
+                int e = l3[lb + j];
+                if (e < 0) continue;
+                float w = sm[1024 + j];
+                if ((flags & 1) != 0) w = vkc_bf16r(w);
+                float k = e < nwin ? b1[woff + e * hd + i] : b2[coff + (e - nwin) * hd + i];
+                acc += w * k;
+            }
+            float o = acc / den;
+            y5[ob + i] = (flags & 1) != 0 ? vkc_bf16r(o) : o;
+        }
+        return;
+    }
+    if (m == 1) {   // RoPE on interleaved pairs
+        int nseg = p.v[1], per_row = p.v[2], half_ = p.v[3] / 2, t = gidx;
+        if (t >= nseg * half_) return;
+        int g = t / half_, i = t - g * half_, row = g / per_row, j = g - row * per_row;
+        int xb = p.v[4] + row * p.v[5] + j * p.v[6] + 2 * i, cb = p.v[7] + row * p.v[8] + 2 * i;
+        float c = b4[cb], sn = b4[cb + 1];
+        if (p.v[9] != 0) sn = -sn;
+        float a = y5[xb], b = y5[xb + 1];
+        float x0 = a * c - b * sn, x1 = a * sn + b * c;
+        if ((p.v[10] & 1) != 0) { x0 = vkc_bf16r(x0); x1 = vkc_bf16r(x1); }
+        y5[xb] = x0; y5[xb + 1] = x1;
+        return;
+    }
+    if (m == 2) {   // the compressor's rolling group
+        int S = p.v[1], pb = p.v[2], R = p.v[3], P = p.v[4], D = p.v[5], ov = p.v[6];
+        int kvo = p.v[7], kvr = p.v[8], sco = p.v[9], scr = p.v[10], ape = p.v[11], oo = p.v[12], orow = p.v[13], ro = p.v[14];
+        int rows = ov != 0 ? 2 * R : R, so = ro + rows * P;
+        for (int s = 0; s < S; s++) {
+            int pos = pb + s, slot = pos % R, srow = ov != 0 ? R + slot : slot;
+            for (int c = tid; c < P; c += 256) {
+                r7[ro + srow * P + c] = b0[kvo + s * kvr + c];
+                float v = b1[sco + s * scr + c];
+                if (ape >= 0) v = v + b4[ape + slot * P + c];
+                r7[so + srow * P + c] = v;
+            }
+            if ((pos + 1) % R != 0) continue;
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            int g = pos / R;
+            for (int d = tid; d < D; d += 256) {
+                float best = NEG_INF;
+                for (int k = 0; k < rows; k++) { int col = (ov != 0 && k >= R) ? D + d : d; float v = r7[so + k * P + col]; if (v > best) best = v; }
+                float tot = 0.0f, mix = 0.0f;
+                for (int k = 0; k < rows; k++) {
+                    int col = (ov != 0 && k >= R) ? D + d : d;
+                    float w = exp(r7[so + k * P + col] - best);
+                    tot += w;
+                    mix += w * r7[ro + k * P + col];
+                }
+                y5[oo + g * orow + d] = mix / tot;
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            if (ov != 0) {
+                for (int c = tid; c < R * P; c += 256) { r7[ro + c] = r7[ro + R * P + c]; r7[so + c] = r7[so + R * P + c]; }
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            }
+        }
+        return;
+    }
+    if (m == 3 || m == 9 || m == 10) {   // the indexer's scores
+        int s = m == 10 ? int(wg.y) : int(wg.x);
+        int pos = p.v[2] + s, lens = (pos + 1) / p.v[3];
+        int IH = p.v[4], ID = p.v[5], width = p.v[6];
+        int qb = p.v[7] + s * p.v[8], wb = p.v[9] + s * p.v[10];
+        int ko = p.v[11], kr = p.v[12], mr = p.v[13], sb = p.v[16] + s * p.v[14], mb = p.v[17] + s * mr;
+        float wscale = as_type<float>(p.v[15]);
+        if (m == 10) {
+            int P = max(1, 256 / IH), j0 = int(wg.x) * P;
+            if (j0 >= width) return;
+            bool sh = IH <= 64 && IH * ID <= 4096;
+            int wo = sh ? 4096 : 0;
+            if (sh) for (int i = tid; i < IH * ID; i += 256) sm[i] = b0[qb + i];
+            for (int h = tid; h < IH; h += 256) sm[wo + h] = b1[wb + h] * wscale;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int jj = tid / IH, h = tid - jj * IH, j = j0 + jj;
+            if (jj < P && j < width && j < lens && (mr <= 0 || l3[mb + j] != 0)) {
+                int kb = ko + j * kr;
+                float d = 0.0f;
+                if (sh) for (int i = 0; i < ID; i++) d = fma(sm[h * ID + i], b2[kb + i], d);
+                else for (int i = 0; i < ID; i++) d = fma(b0[qb + h * ID + i], b2[kb + i], d);
+                red[tid] = d;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int jt = j0 + tid;
+            if (tid < P && jt < width) {
+                float v = NEG_INF;
+                if (jt < lens && (mr <= 0 || l3[mb + jt] != 0)) {
+                    float tot = 0.0f;
+                    for (int g = 0; g < IH; g++) { float d = red[tid * IH + g]; if (d > 0.0f) tot = fma(d, sm[wo + g], tot); }
+                    v = tot;
+                }
+                y5[sb + jt] = v;
+            }
+            return;
+        }
+        if (m == 3) for (int i = tid; i < IH * ID; i += 256) sm[i] = b0[qb + i];
+        int wo = m == 3 ? 4096 : 0;
+        for (int h = tid; h < IH; h += 256) sm[wo + h] = b1[wb + h] * wscale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int j = tid; j < width; j += 256) {
+            float v = NEG_INF;
+            if (j < lens && (mr <= 0 || l3[mb + j] != 0)) {
+                int kb = ko + j * kr;
+                float tot = 0.0f;
+                for (int h = 0; h < IH; h++) {
+                    float d = 0.0f;
+                    if (m == 3) for (int i = 0; i < ID; i++) d += sm[h * ID + i] * b2[kb + i];
+                    else for (int i = 0; i < ID; i++) d += b0[qb + h * ID + i] * b2[kb + i];
+                    if (d > 0.0f) tot += d * sm[wo + h];
+                }
+                v = tot;
+            }
+            y5[sb + j] = v;
+        }
+        return;
+    }
+    if (m == 4) {   // the candidate blocks
+        int s = int(wg.x), pos = p.v[2] + s, lens = (pos + 1) / p.v[3];
+        int width = p.v[4], blk = p.v[5], topb = p.v[6], sb = s * p.v[7], mb = s * p.v[8];
+        int blocks = (width + blk - 1) / blk;
+        for (int b = tid; b < blocks; b += 256) {
+            float top = NEG_INF;
+            for (int i = b * blk; i < (b + 1) * blk && i < width; i++) { float v = b0[sb + i]; if (v > top) top = v; }
+            sm[b] = top;
+        }
+        for (int i = tid; i < width; i += 256) i6[mb + i] = 0;
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        int last = lens >= 1 ? (lens - 1) / blk : (blk == 1 ? -1 : 0);
+        if (tid == 0 && last >= 0 && last < blocks) sm[last] = POS_INF;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int wanted = min(topb, blocks);
+        for (int pick = 0; pick < wanted; pick++) {
+            float bv = NEG_INF; int bi = -1;
+            for (int b = tid; b < blocks; b += 256) { float v = sm[b]; if (v > NEG_INF && (bi < 0 || v > bv)) { bv = v; bi = b; } }
+            red[tid] = bv; cnt[tid] = uint(bi < 0 ? 0x7fffffff : bi);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int off = 128; off > 0; off >>= 1) {
+                if (tid < off) {
+                    float ov = red[tid + off]; uint oi = cnt[tid + off];
+                    if (oi != 0x7fffffffu && (cnt[tid] == 0x7fffffffu || ov > red[tid] || (ov == red[tid] && oi < cnt[tid]))) {
+                        red[tid] = ov; cnt[tid] = oi;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            uint chosen = cnt[0];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (chosen == 0x7fffffffu) break;
+            int cb = int(chosen);
+            for (int i = cb * blk + tid; i < (cb + 1) * blk && i < width; i += 256) i6[mb + i] = 1;
+            if (tid == 0) sm[cb] = NEG_INF;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return;
+    }
+    if (m == 5) {   // the top-k
+        int s = int(wg.x);
+        int width = p.v[2], topk_ = p.v[3], sb = s * p.v[4], lb = p.v[5] + s * p.v[6], base = p.v[7], order = p.v[8];
+        uint nv = 0u;
+        for (int j = tid; j < width; j += 256) if (b0[sb + j] > NEG_INF) nv++;
+        int valid = int(vkc_tsum(nv, tid, cnt));
+        int keep = min(topk_, valid);
+        for (int k = keep + tid; k < topk_; k += 256) i6[lb + k] = -1;
+        if (keep == 0) return;
+        uint K = 0u;
+        for (int bit = 31; bit >= 0; bit--) {
+            uint cand = K | (1u << uint(bit));
+            uint c = 0u;
+            for (int j = tid; j < width; j += 256) { float v = b0[sb + j]; if (v > NEG_INF && vkc_okey(v) >= cand) c++; }
+            if (vkc_tsum(c, tid, cnt) >= uint(keep)) K = cand;
+        }
+        uint ab = 0u;
+        for (int j = tid; j < width; j += 256) { float v = b0[sb + j]; if (v > NEG_INF && vkc_okey(v) > K) ab++; }
+        int above = int(vkc_tsum(ab, tid, cnt)), need = keep - above;
+        uint seen_eq = 0u, placed = 0u;
+        for (int j0 = 0; j0 < width; j0 += 256) {
+            int j = j0 + tid;
+            float v = j < width ? b0[sb + j] : NEG_INF;
+            bool ok = v > NEG_INF;
+            uint key = ok ? vkc_okey(v) : 0u;
+            uint eq = ok && key == K ? 1u : 0u;
+            uint eq_before = vkc_wscan(eq, tid, cnt) + seen_eq;
+            bool sel = ok && (key > K || (eq == 1u && eq_before < uint(need)));
+            uint sv = sel ? 1u : 0u;
+            uint at = vkc_wscan(sv, tid, cnt) + placed;
+            if (sel) {
+                if (order == 0) i6[lb + int(at)] = base + j;
+                else sm[int(at)] = float(j);
+            }
+            seen_eq += vkc_tsum(eq, tid, cnt);
+            placed += vkc_tsum(sv, tid, cnt);
+        }
+        if (order == 0) return;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int a = tid; a < keep; a += 256) {
+            int ja = int(sm[a]); float va = b0[sb + ja];
+            int r = 0;
+            for (int b = 0; b < keep; b++) { int jb = int(sm[b]); float vb = b0[sb + jb]; if (vb > va || (vb == va && jb < ja)) r++; }
+            i6[lb + r] = base + ja;
+        }
+        return;
+    }
+    if (m == 6) {   // the engram gate
+        int c = int(wg.x), s = int(wg.y), S = p.v[1], H = p.v[2], D = p.v[3];
+        if (s >= S || c >= H) return;
+        int kb = p.v[4] + s * p.v[5], xb = p.v[6] + s * p.v[7] + c * D, qw = p.v[8] + c * D, kw = p.v[9] + c * D;
+        float eps = as_type<float>(p.v[10]);
+        float xs = 0.0f, ks = 0.0f, dt = 0.0f;
+        for (int i = tid; i < D; i += 256) {
+            float xv = y5[xb + i], kv = b0[kb + c * D + i];
+            xs += xv * xv; ks += kv * kv; dt += xv * b1[qw + i] * b1[kw + i] * kv;
+        }
+        sm[tid] = xs; sm[256 + tid] = ks; sm[512 + tid] = dt;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) { sm[tid] += sm[tid + off]; sm[256 + tid] += sm[256 + tid + off]; sm[512 + tid] += sm[512 + tid + off]; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float r = (1.0f / sqrt(sm[0] / float(D) + eps)) * (1.0f / sqrt(sm[256] / float(D) + eps));
+        float t = sm[512] * r / sqrt(float(D));
+        float mag = abs(t);
+        if (mag < 1.0e-6f) mag = 1.0e-6f;
+        float sr = sqrt(mag);
+        if (t < 0.0f) sr = -sr;
+        float g = vkc_kda_sig(sr);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int vb = kb + H * D;
+        for (int i = tid; i < D; i += 256) y5[xb + i] = y5[xb + i] + g * b0[vb + i];
+        return;
+    }
+    if (m == 8) {   // V4's SwiGLU
+        int t = gidx;
+        if (t >= p.v[1]) return;
+        float g = vkc_bf16r(b0[p.v[2] + t]), u = vkc_bf16r(b1[p.v[3] + t]), lim = as_type<float>(p.v[5]);
+        if (lim > 0.0f) { g = min(g, lim); u = max(-lim, min(u, lim)); }
+        y5[p.v[4] + t] = vkc_bf16r(g * vkc_kda_sig(g) * u);
+        return;
+    }
+    // mode 7: V4's roundings
+    const bool inplace = p.v[13] != 0;
+    int g = gwg, kind = p.v[1], nseg = p.v[2], per_row = p.v[3], len = p.v[4], blk = p.v[5], flags = p.v[6];
+    if (kind == 0) {
+        int t = g * 256 + tid;
+        if (t >= nseg * len) return;
+        int sg = t / len, i = t - sg * len, row = sg / per_row, j = sg - row * per_row;
+        int xa = p.v[7] + row * p.v[8] + j * p.v[9] + i;
+        float v = inplace ? y5[xa] : b0[xa];
+        y5[p.v[10] + row * p.v[11] + j * p.v[12] + i] = vkc_bf16r(v);
+        return;
+    }
+    if (kind == 3) {
+        if (g >= nseg) return;
+        int row = g / per_row, j = g - row * per_row;
+        int xb = p.v[7] + row * p.v[8] + j * p.v[9], yb = p.v[10] + row * p.v[11] + j * p.v[12];
+        for (int i = tid; i < len; i += 256) sm[i] = inplace ? y5[xb + i] : b0[xb + i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int w = 1; w < len; w *= 2) {
+            for (int k = tid; k < len / 2; k += 256) {
+                int bs = (k / w) * 2 * w, i = k - (k / w) * w;
+                float l = sm[bs + i], rr = sm[bs + w + i];
+                sm[bs + i] = l + rr;
+                sm[bs + w + i] = l - rr;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float hs = as_type<float>(p.v[14]);
+        for (int i = tid; i < len; i += 256) y5[yb + i] = vkc_bf16r(sm[i] * hs);
+        return;
+    }
+    int nblk = (len + blk - 1) / blk, sg = g / nblk, bk = g - sg * nblk;
+    if (sg >= nseg) return;
+    int row = sg / per_row, j = sg - row * per_row, i = bk * blk + tid;
+    bool live = tid < blk && i < len;
+    int xa = p.v[7] + row * p.v[8] + j * p.v[9] + i, ya = p.v[10] + row * p.v[11] + j * p.v[12] + i;
+    float v = live ? (inplace ? y5[xa] : b0[xa]) : 0.0f;
+    red[tid] = abs(v);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) red[tid] = max(red[tid], red[tid + off]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float mx = kind == 1 ? max(red[0], 1.0e-4f) : max(red[0], 6.0f * vkc_pow2(-126));
+    uint mbits = as_type<uint>(mx), man = mbits & 0x7fffffu;
+    int E = int((mbits >> 23) & 0xffu) - 127;
+    int e = kind == 1 ? (man <= 0x600000u ? E - 8 : E - 7) : (man <= 0x400000u ? E - 2 : E - 1);
+    e = clamp(e, -126, 126);
+    float r = kind == 1 ? vkc_e4m3r(clamp(v * vkc_pow2(-e), -448.0f, 448.0f)) * vkc_pow2(e)
+                        : vkc_e2m1r(clamp(v * vkc_pow2(-e), -6.0f, 6.0f)) * vkc_pow2(e);
+    if ((flags & 1) != 0) r = vkc_bf16r(r);
+    if (live) y5[ya] = r;
+}
