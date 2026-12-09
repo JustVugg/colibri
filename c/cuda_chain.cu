@@ -4942,6 +4942,20 @@ one:
 #undef CC_DR
     return launched(c, "dnrec");
 }
+/* CC_EW_HC_APPLY four elements a thread (D a multiple of 4, the offsets of whole float4s): the four of a stream's
+ * segment share its a, b's four are contiguous, the same y += a * b each (the same contraction, the same bits) */
+__global__ static void cc_hcapply4_k(float *__restrict__ y, const float *__restrict__ a, const float *__restrict__ b, CcEw p) {
+    COLI_PDL_WAIT();
+    const long long i = ((long long)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i >= p.n) return;
+    const int W = p.C * p.D;
+    const int r = (int)(i / W), rem = (int)(i - (long long)r * W), k = rem / p.D, d = rem - k * p.D;
+    const float av = a[p.a_off + r * p.C + k];
+    float4 yv = *reinterpret_cast<float4 *>(y + p.y_off + i);
+    const float4 bv = *reinterpret_cast<const float4 *>(b + p.b_off + r * p.D + d);
+    yv.x += av * bv.x; yv.y += av * bv.y; yv.z += av * bv.z; yv.w += av * bv.w;
+    *reinterpret_cast<float4 *>(y + p.y_off + i) = yv;
+}
 static int cc_ew(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *p) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
     if (!c || !y || !p || p->n < 1) return 0;
@@ -4967,6 +4981,13 @@ static int cc_ew(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *
         if ((p->flags & 4) && !e) return 0;
         break;
     default: return 0;
+    }
+    static int vec = -1;   /* COLI_CUDA_EW_VEC=0: HC_APPLY an element a thread too */
+    if (vec < 0) { const char *ev = getenv("COLI_CUDA_EW_VEC"); vec = !(ev && *ev == '0'); }
+    if (vec && p->op == CC_EW_HC_APPLY && p->n % 4 == 0 && p->D % 4 == 0 && p->y_off % 4 == 0 && p->b_off % 4 == 0 &&
+        !((uintptr_t)y->d & 15) && !((uintptr_t)b->d & 15)) {
+        coli_launch(cc_hcapply4_k, grid1((size_t)p->n / 4, 256), 256, 0, c->stream, fpw(y), fp(a), fp(b), *p);
+        return launched(c, "hc apply");
     }
     coli_launch(cc_ew_k, grid1((size_t)p->n, 256), 256, 0, c->stream, fpw(y), fp(a), fp(b), fp(cb), fp(e), *p);
     return launched(c, "ew");
