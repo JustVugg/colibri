@@ -344,13 +344,17 @@ def _q36_dense_tensors(info, env):
     return dict(info, dense_bytes=total, embed_bytes=embedding, dense_tensors=adjusted)
 
 
-def _engine_state_bytes(family_id, state_bytes, env):
+def _engine_state_bytes(family_id, state_bytes, env, halved=0):
     """The KV the engine allocates for the planner's float32 state of a context: qwen36.c keeps
-    K and V as float16 (kv16.h) unless Q36_KV=f32. Only the cache's sizing takes it; chat_context
-    keeps the float32 steps, so the default context stays what it was: a wider one would grow
-    the CUDA chain's mirrors on the card further at a request without max_tokens (#2900)."""
+    K and V as float16 (kv16.h) unless Q36_KV=f32, a served qwen38 its K and V (halved: their
+    float32 bytes, PlannerGeometry.halved_state_bytes; the index keys stay float32) unless
+    Q38_KV=f32. Only the cache's sizing takes it; chat_context keeps the float32 steps, so the
+    default context stays what it was: a wider one would grow the CUDA chain's mirrors on the card
+    further at a request without max_tokens (#2900)."""
     if family_id == "qwen36" and (env.get("Q36_KV") or "").strip() != "f32":
         return state_bytes // 2
+    if family_id == "qwen38" and (env.get("Q38_KV") or "").strip() != "f32":
+        return state_bytes - min(halved, state_bytes) // 2
     return state_bytes
 
 
@@ -3897,7 +3901,8 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     unified = placement_unified or _host_unified_memory() or bool(shared_dense_bytes)
     typical = info["typical_expert_bytes"]
     max_expert = info["max_expert_bytes"] or typical
-    state_bytes = _engine_state_bytes(family_id, geometry.context_state_bytes, env_now)
+    state_bytes = _engine_state_bytes(family_id, geometry.context_state_bytes, env_now,
+                                      getattr(geometry, "halved_state_bytes", 0))
     kv_bytes = (state_bytes + geometry.fixed_state_bytes) * kv_slots
     kv_buffer = geometry.workspace_bytes
     # expert_fixed_bytes is retained once per model (currently Qwen3.8's

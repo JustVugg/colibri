@@ -244,8 +244,14 @@ typedef enum {
  * here, and q38_seq_swap trades the two sets of pointers. A multiplexed decode
  * step (q38_forward_rows) parks every conversation here and reads each row's
  * from its Q38Row. */
+/* The host's K and V caches (the Model's, a Q38Seq's, a park's, a segment session's): halves where q38_kv16
+ * rounds them where they are made (a value rounded to float16 is a half exactly: the same values in half the
+ * RAM), floats with Q38_KV=f32. Opaque, so that no row is read as floats by mistake: q38_kv_put, q38_kv_get,
+ * q38_kv_row and q38_kv_at address it, in elements. The index keys (IK) stay floats. */
+typedef struct Q38Kv Q38Kv;
 typedef struct Q38Seq {
-    float **K, **V, **IK, **DN_rec, **DN_conv;
+    Q38Kv **K, **V;
+    float **IK, **DN_rec, **DN_conv;
     int kv_len;
     kv_prefix kvp;
     int64_t *ple_history;
@@ -277,7 +283,8 @@ typedef struct {
      * layer, dn_dev_fresh says the card holds the host's state, dn_host_stale
      * says the card advanced past the host copy (pull before any CPU use). */
     uint8_t *dn_dev_fresh, *dn_host_stale; int dn_dev;
-    float **K, **V, **IK;
+    Q38Kv **K, **V;                    /* halves or floats (Q38Kv, q38_kv16) */
+    float **IK;
     int kv_len, kv_cap, max_t;
     kv_prefix kvp; /* token identity of the live attention rows, not a snapshot */
     st_tensor *ple_parts[Q38_MAX_PLE_PARTS];
@@ -1739,8 +1746,8 @@ static void q38_alloc_state(Model *m) {
     m->DN_rec=(float**)calloc((size_t)c->layers,sizeof(float*));
     m->dn_dev_fresh=(uint8_t*)calloc((size_t)c->layers,1); m->dn_host_stale=(uint8_t*)calloc((size_t)c->layers,1); m->dn_dev=0;
     m->DN_conv=(float**)calloc((size_t)c->layers,sizeof(float*));
-    m->K=(float**)calloc((size_t)c->layers+1,sizeof(float*));    /* +1: the MTP head's row */
-    m->V=(float**)calloc((size_t)c->layers+1,sizeof(float*));
+    m->K=(Q38Kv**)calloc((size_t)c->layers+1,sizeof(Q38Kv*));    /* +1: the MTP head's row */
+    m->V=(Q38Kv**)calloc((size_t)c->layers+1,sizeof(Q38Kv*));
     m->IK=(float**)calloc((size_t)c->layers+1,sizeof(float*));
     if(!m->DN_rec||!m->DN_conv||!m->K||!m->V||!m->IK){fprintf(stderr,"OOM model state metadata\n");exit(1);}
     for(int i=m->range_begin;i<m->range_end;i++) if(!c->is_attn[i]) {
@@ -4024,6 +4031,24 @@ static inline int q38_kv16(void){
     }
     return g_q38_kv16;
 }
+/* the host's K/V caches (Q38Kv): a half an element where q38_kv16 rounds, a float otherwise */
+static inline size_t q38_kv_es(void){return q38_kv16()?sizeof(uint16_t):sizeof(float);}
+static inline Q38Kv *q38_kv_alloc(size_t n){return n>SIZE_MAX/sizeof(float)?NULL:(Q38Kv*)malloc(n*q38_kv_es());}
+static inline void *q38_kv_at(Q38Kv *b,size_t i){return (char*)b+i*q38_kv_es();}
+static inline const void *q38_kv_cat(const Q38Kv *b,size_t i){return (const char*)b+i*q38_kv_es();}
+/* n floats in at element i: rounded to halves where the cache holds them (exact: they are float16's already) */
+static inline void q38_kv_put(Q38Kv *b,size_t i,const float *src,size_t n){
+    if(q38_kv16())kv16_pack((uint16_t*)b+i,src,(int64_t)n);else memcpy((float*)b+i,src,n*sizeof(float));
+}
+static inline void q38_kv_get(float *dst,const Q38Kv *b,size_t i,size_t n){
+    if(q38_kv16())kv16_unpack(dst,(const uint16_t*)b+i,(int64_t)n);else memcpy(dst,(const float*)b+i,n*sizeof(float));
+}
+/* n elements at i as floats: in place for a cache of floats, else widened into tmp (n floats) */
+static inline const float *q38_kv_row(const Q38Kv *b,size_t i,size_t n,float *tmp){
+    if(!q38_kv16())return (const float*)b+i;
+    kv16_unpack(tmp,(const uint16_t*)b+i,(int64_t)n);
+    return tmp;
+}
 
 static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int pos_base,float *out) {
     Cfg *c=&m->c;int H=c->hidden,QH=c->q_heads,KVH=c->kv_heads,D=c->head_dim;
@@ -4041,14 +4066,14 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
     #pragma omp parallel for schedule(static) if(S>1)
     for(int s=0;s<S;s++){
         int pos=mr?mr[s].pos:pos_base+s;
-        float *Kl=mr?mr[s].seq->K[layer]:m->K[layer],*Vl=mr?mr[s].seq->V[layer]:m->V[layer];
+        Q38Kv *Kl=mr?mr[s].seq->K[layer]:m->K[layer],*Vl=mr?mr[s].seq->V[layer]:m->V[layer];
         float *IKl=mr?mr[s].seq->IK[layer]:m->IK[layer];
         for(int h=0;h<KVH;h++){
             float *kh=kp+(int64_t)s*KVH*D+(int64_t)h*D,*vh=vp+(int64_t)s*KVH*D+(int64_t)h*D;
             q38_rms0(kh,kh,l->kn,D,c->eps);q38_rope_pos(m,kh,D,c->rotary_dim,pos,theta);
             if(q38_kv16()){kv16_round(kh,D);kv16_round(vh,D);}
-            memcpy(Kl+((int64_t)h*m->kv_cap+pos)*D,kh,(size_t)D*sizeof(float));
-            memcpy(Vl+((int64_t)h*m->kv_cap+pos)*D,vh,(size_t)D*sizeof(float));
+            q38_kv_put(Kl,((size_t)h*m->kv_cap+pos)*D,kh,(size_t)D);
+            q38_kv_put(Vl,((size_t)h*m->kv_cap+pos)*D,vh,(size_t)D);
         }
         memcpy(IKl+(int64_t)pos*ID,ip+(int64_t)s*(IQ+1)*ID+(int64_t)IQ*ID,(size_t)ID*sizeof(float));
     }
@@ -4123,12 +4148,12 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
     const int nsub=G/gq;
     #pragma omp parallel
     {
-        float *qh=falloc((int64_t)gq*D),*mx=falloc(2*gq),*den=mx+gq,*score=NULL;size_t score_cap=0;
+        float *qh=falloc((int64_t)gq*D),*mx=falloc(2*gq),*den=mx+gq,*score=NULL,*kvrow=falloc(D);size_t score_cap=0;
         #pragma omp for schedule(dynamic,1)
         for(int it=0;it<S*KVH*nsub;it++){
             const int s=it/(KVH*nsub),r=it%(KVH*nsub),kv=r/nsub,h0=kv*G+(r%nsub)*gq;
             const int pos=mr?mr[s].pos:pos_base+s,ns=nsel[s];
-            const float *Kl=mr?mr[s].seq->K[layer]:m->K[layer],*Vl=mr?mr[s].seq->V[layer]:m->V[layer];
+            const Q38Kv *Kl=mr?mr[s].seq->K[layer]:m->K[layer],*Vl=mr?mr[s].seq->V[layer]:m->V[layer];
             const int *sel=selected+(int64_t)s*maxsel;
             size_t need=(size_t)gq*(ns>0?ns:1);
             if(need>score_cap){free(score);score=falloc((int64_t)need);score_cap=need;}
@@ -4138,7 +4163,7 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
                 mx[g]=-INFINITY;
             }
             for(int j=0;j<ns;j++){
-                const float *kh=Kl+((int64_t)kv*m->kv_cap+sel[j])*D;
+                const float *kh=q38_kv_row(Kl,((size_t)kv*m->kv_cap+sel[j])*D,(size_t)D,kvrow);
                 int g=0;
                 for(;g+4<=gq;g+=4){
                     float d4[4];q38_dot8_x4(d4,qh+(int64_t)g*D,D,kh,D);
@@ -4152,7 +4177,7 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
                 den[g]=dn;memset(heads+(int64_t)s*QH*D+(int64_t)(h0+g)*D,0,(size_t)D*sizeof(float));
             }
             for(int j=0;j<ns;j++){
-                const float *vh=Vl+((int64_t)kv*m->kv_cap+sel[j])*D;
+                const float *vh=q38_kv_row(Vl,((size_t)kv*m->kv_cap+sel[j])*D,(size_t)D,kvrow);
                 for(int g=0;g<gq;g++){float a=score[(int64_t)g*ns+j]/den[g];float *oh=heads+(int64_t)s*QH*D+(int64_t)(h0+g)*D;for(int d=0;d<D;d++)oh[d]+=a*vh[d];}
             }
             for(int g=0;g<gq;g++){
@@ -4160,7 +4185,7 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
                 for(int d=0;d<D;d++)oh[d]*=q38_sigmoid(qraw[D+d]);
             }
         }
-        free(qh);free(mx);free(score);
+        free(qh);free(mx);free(score);free(kvrow);
     }
     double attn_dt=now_s()-qsa_started;
     free(nblk);free(nsel);free(qidx);free(selected);free(rank);
@@ -6175,9 +6200,11 @@ static void ensure_kv(Model *m) {
     int rows=q38_layer_rows(m);
     if(m->K){for(int i=0;i<rows;i++){free(m->K[i]);free(m->V[i]);free(m->IK[i]);}free(m->K);free(m->V);free(m->IK);}
     /* +1: the MTP head's attention rows at index c.layers */
-    m->K=(float**)calloc((size_t)c->layers+1,sizeof(float*));m->V=(float**)calloc((size_t)c->layers+1,sizeof(float*));m->IK=(float**)calloc((size_t)c->layers+1,sizeof(float*));
+    m->K=(Q38Kv**)calloc((size_t)c->layers+1,sizeof(Q38Kv*));m->V=(Q38Kv**)calloc((size_t)c->layers+1,sizeof(Q38Kv*));m->IK=(float**)calloc((size_t)c->layers+1,sizeof(float*));
     for(int i=0;i<rows;i++)if(i==c->layers||c->is_attn[i]){
-        m->K[i]=falloc((int64_t)c->kv_heads*m->max_t*c->head_dim);m->V[i]=falloc((int64_t)c->kv_heads*m->max_t*c->head_dim);m->IK[i]=falloc((int64_t)m->max_t*c->idx_dim);
+        const size_t kv=(size_t)c->kv_heads*m->max_t*c->head_dim;   /* halves or floats (q38_kv16) */
+        m->K[i]=q38_kv_alloc(kv);m->V[i]=q38_kv_alloc(kv);m->IK[i]=falloc((int64_t)m->max_t*c->idx_dim);
+        if(!m->K[i]||!m->V[i]){fprintf(stderr,"OOM allocating the K/V cache (%zu elements a layer)\n",kv);exit(1);}
     }
     m->kv_cap=m->max_t;
     kv_prefix_alloc(&m->kvp,m->kv_cap); /* ensure_kv discards the old rows */
@@ -6390,7 +6417,7 @@ static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits
  * follows one sequence. */
 static void q38_seq_swap(Model *m,Q38Seq *q) {
 #define Q38_SEQ_SWAP(T,a,b) do{T t_=(a);(a)=(b);(b)=t_;}while(0)
-    Q38_SEQ_SWAP(float**,m->K,q->K); Q38_SEQ_SWAP(float**,m->V,q->V); Q38_SEQ_SWAP(float**,m->IK,q->IK);
+    Q38_SEQ_SWAP(Q38Kv**,m->K,q->K); Q38_SEQ_SWAP(Q38Kv**,m->V,q->V); Q38_SEQ_SWAP(float**,m->IK,q->IK);
     Q38_SEQ_SWAP(float**,m->DN_rec,q->DN_rec); Q38_SEQ_SWAP(float**,m->DN_conv,q->DN_conv);
     Q38_SEQ_SWAP(int,m->kv_len,q->kv_len); Q38_SEQ_SWAP(kv_prefix,m->kvp,q->kvp);
     Q38_SEQ_SWAP(int64_t*,m->ple_history,q->ple_history);
@@ -6404,14 +6431,14 @@ static void q38_seq_swap(Model *m,Q38Seq *q) {
 static void q38_seq_free(Model *m,Q38Seq *q);
 static int q38_seq_alloc(Model *m,Q38Seq *q) {
     Cfg *c=&m->c; memset(q,0,sizeof *q);
-    q->K=(float**)calloc((size_t)c->layers+1,sizeof(float*)); q->V=(float**)calloc((size_t)c->layers+1,sizeof(float*));
+    q->K=(Q38Kv**)calloc((size_t)c->layers+1,sizeof(Q38Kv*)); q->V=(Q38Kv**)calloc((size_t)c->layers+1,sizeof(Q38Kv*));
     q->IK=(float**)calloc((size_t)c->layers+1,sizeof(float*));
     q->DN_rec=(float**)calloc((size_t)c->layers,sizeof(float*)); q->DN_conv=(float**)calloc((size_t)c->layers,sizeof(float*));
     int ok=q->K&&q->V&&q->IK&&q->DN_rec&&q->DN_conv&&kv_prefix_alloc(&q->kvp,m->kv_cap);
     for(int i=0;ok&&i<c->layers;i++){
         if(c->is_attn[i]){
             size_t kv=(size_t)c->kv_heads*m->kv_cap*c->head_dim;
-            q->K[i]=(float*)malloc(kv*sizeof(float)); q->V[i]=(float*)malloc(kv*sizeof(float));
+            q->K[i]=q38_kv_alloc(kv); q->V[i]=q38_kv_alloc(kv);
             q->IK[i]=(float*)malloc((size_t)m->kv_cap*c->idx_dim*sizeof(float));
             ok=q->K[i]&&q->V[i]&&q->IK[i];
         } else if(i>=m->range_begin&&i<m->range_end){

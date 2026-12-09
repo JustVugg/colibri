@@ -2220,7 +2220,7 @@ static float *q38_serve_prefill(Model *m,const int *ids,int from,int np,ColiProm
  * it may write; COLI_PARK=0 never parks. */
 #define Q38_PARK_MIN 1024
 #define Q38_PARK_GEN 4096    /* the request's tokens whose rows are kept apart: past them it is not a short one */
-static struct { int on, len, kv_len, rows, nl; int *fed; Q38PinState *st; float **K, **V, **IK;
+static struct { int on, len, kv_len, rows, nl; int *fed; Q38PinState *st; Q38Kv **K, **V; float **IK;
                 Q38PrefixCache snap; } g_q38_park;   /* snap: the conversation's prompt-end snapshot, kept too */
 
 static void q38_park_free_rows(void){
@@ -2230,16 +2230,17 @@ static void q38_park_free_rows(void){
         if(g_q38_park.IK)free(g_q38_park.IK[i]);
     }
     free(g_q38_park.K);free(g_q38_park.V);free(g_q38_park.IK);free(g_q38_park.fed);
-    g_q38_park.K=g_q38_park.V=g_q38_park.IK=NULL;g_q38_park.fed=NULL;g_q38_park.nl=0;g_q38_park.on=0;
+    g_q38_park.K=g_q38_park.V=NULL;g_q38_park.IK=NULL;g_q38_park.fed=NULL;g_q38_park.nl=0;g_q38_park.on=0;
 }
 /* rows [0, n) of an attention layer's K, V (head by head) and index keys, between the cache and a copy */
 static void q38_park_rows(Model *m,int i,int n,int out){
     const Cfg *c=&m->c;const size_t D=(size_t)c->head_dim,ID=(size_t)c->idx_dim;
+    const size_t es=q38_kv_es();   /* the caches' elements: halves or floats, a park's as the Model's */
     for(int h=0;h<c->kv_heads;h++){
-        float *k=m->K[i]+(size_t)h*m->kv_cap*D,*v=m->V[i]+(size_t)h*m->kv_cap*D;
-        float *pk=g_q38_park.K[i]+(size_t)h*n*D,*pv=g_q38_park.V[i]+(size_t)h*n*D;
-        if(out){memcpy(pk,k,(size_t)n*D*sizeof(float));memcpy(pv,v,(size_t)n*D*sizeof(float));}
-        else{memcpy(k,pk,(size_t)n*D*sizeof(float));memcpy(v,pv,(size_t)n*D*sizeof(float));}
+        void *k=q38_kv_at(m->K[i],(size_t)h*m->kv_cap*D),*v=q38_kv_at(m->V[i],(size_t)h*m->kv_cap*D);
+        void *pk=q38_kv_at(g_q38_park.K[i],(size_t)h*n*D),*pv=q38_kv_at(g_q38_park.V[i],(size_t)h*n*D);
+        if(out){memcpy(pk,k,(size_t)n*D*es);memcpy(pv,v,(size_t)n*D*es);}
+        else{memcpy(k,pk,(size_t)n*D*es);memcpy(v,pv,(size_t)n*D*es);}
     }
     if(out)memcpy(g_q38_park.IK[i],m->IK[i],(size_t)n*ID*sizeof(float));
     else memcpy(m->IK[i],g_q38_park.IK[i],(size_t)n*ID*sizeof(float));
@@ -2252,13 +2253,13 @@ static void q38_park(Model *m,int np,int max_tok){
     const Cfg *c=&m->c;const int L=q38_layer_rows(m),n=np+gen+Q38_SPEC_ROWS;
     const size_t D=(size_t)c->head_dim,ID=(size_t)c->idx_dim;
     g_q38_park.nl=L;
-    g_q38_park.K=(float**)calloc((size_t)L,sizeof(float*));g_q38_park.V=(float**)calloc((size_t)L,sizeof(float*));
+    g_q38_park.K=(Q38Kv**)calloc((size_t)L,sizeof(Q38Kv*));g_q38_park.V=(Q38Kv**)calloc((size_t)L,sizeof(Q38Kv*));
     g_q38_park.IK=(float**)calloc((size_t)L,sizeof(float*));g_q38_park.fed=(int*)malloc((size_t)H*sizeof(int));
     int ok=g_q38_park.K&&g_q38_park.V&&g_q38_park.IK&&g_q38_park.fed;
     for(int i=0;ok&&i<L;i++){
         if(!m->K[i])continue;
-        g_q38_park.K[i]=(float*)malloc((size_t)c->kv_heads*n*D*sizeof(float));
-        g_q38_park.V[i]=(float*)malloc((size_t)c->kv_heads*n*D*sizeof(float));
+        g_q38_park.K[i]=q38_kv_alloc((size_t)c->kv_heads*n*D);
+        g_q38_park.V[i]=q38_kv_alloc((size_t)c->kv_heads*n*D);
         g_q38_park.IK[i]=(float*)malloc((size_t)n*ID*sizeof(float));
         ok=g_q38_park.K[i]&&g_q38_park.V[i]&&g_q38_park.IK[i];
         if(ok)q38_park_rows(m,i,n,1);
@@ -2351,7 +2352,8 @@ static int q38_ps_on(const Model *m){
 static size_t q38_ps_plan(const Model *m){ q38_ps_on(m); return g_q38_ps.on?g_q38_ps.budget:0; }
 /* every attention layer's K and V rows (head by head) and index keys, the MTP head's with them */
 static int q38_ps_parts(const Model *m,ColiPsPart *parts){
-    const Cfg *c=&m->c;const size_t D=(size_t)c->head_dim*sizeof(float),ID=(size_t)c->idx_dim*sizeof(float);
+    /* K's and V's rows in the caches' elements (halves or floats: the store's layout says which, q38_kv16) */
+    const Cfg *c=&m->c;const size_t D=(size_t)c->head_dim*q38_kv_es(),ID=(size_t)c->idx_dim*sizeof(float);
     int n=0;
     for(int i=0;i<q38_layer_rows(m);i++){
         if(!m->K[i]||!m->V[i]||!m->IK[i])continue;
@@ -4833,7 +4835,8 @@ typedef struct {
 
 typedef struct {
     Qwen38SegmentEngine *engine;
-    float **K, **V, **IK, **DN_rec, **DN_conv;
+    Q38Kv **K, **V;                  /* halves or floats, as the Model's (q38_kv16) */
+    float **IK, **DN_rec, **DN_conv;
     int64_t ple_history[2];
     int ple_history_len;
     float *PLE_conv_state;
@@ -4935,7 +4938,7 @@ static int qwen38_segment_session_create(void *impl,void **out,const ColiSegment
         return coli_segment_adapter_error(error,error_size,"Qwen3.8 session state exceeds memory limit");
     Qwen38SegmentSession *s=(Qwen38SegmentSession*)calloc(1,sizeof(*s)); if(!s)return coli_segment_adapter_error(error,error_size,"out of memory creating Qwen3.8 session");
     s->engine=e;s->context_tokens=options->context_tokens;
-    int n=e->model.c.layers; s->K=(float**)calloc((size_t)n,sizeof(float*));s->V=(float**)calloc((size_t)n,sizeof(float*));s->IK=(float**)calloc((size_t)n,sizeof(float*));
+    int n=e->model.c.layers; s->K=(Q38Kv**)calloc((size_t)n,sizeof(Q38Kv*));s->V=(Q38Kv**)calloc((size_t)n,sizeof(Q38Kv*));s->IK=(float**)calloc((size_t)n,sizeof(float*));
     s->DN_rec=(float**)calloc((size_t)n,sizeof(float*));s->DN_conv=(float**)calloc((size_t)n,sizeof(float*));
     if(!s->K||!s->V||!s->IK||!s->DN_rec||!s->DN_conv)goto oom;
     Cfg *c=&e->model.c;
@@ -4944,7 +4947,7 @@ static int qwen38_segment_session_create(void *impl,void **out,const ColiSegment
         if(c->is_attn[i]){
             if(coli_segment_size_mul((size_t)c->kv_heads,s->context_tokens,&cells)||coli_segment_size_mul(cells,(size_t)c->head_dim,&cells))goto oom;
             if(coli_segment_size_mul(cells,sizeof(float),&bytes))goto oom;
-            s->K[i]=(float*)calloc(cells,sizeof(float));s->V[i]=(float*)calloc(cells,sizeof(float));
+            s->K[i]=(Q38Kv*)calloc(cells,q38_kv_es());s->V[i]=(Q38Kv*)calloc(cells,q38_kv_es());
             if(coli_segment_size_mul((size_t)s->context_tokens,(size_t)c->idx_dim,&cells)||coli_segment_size_mul(cells,sizeof(float),&bytes))goto oom;s->IK[i]=(float*)calloc(cells,sizeof(float));
             if(!s->K[i]||!s->V[i]||!s->IK[i])goto oom;
         }else{
@@ -5003,8 +5006,8 @@ static int qwen38_segment_spans(Qwen38SegmentSession *s,uint32_t position,ColiSe
     ColiSegmentStateSpan *v=(ColiSegmentStateSpan*)calloc(cap,sizeof(*v));if(cap&&!v)return coli_segment_adapter_error(error,error_size,"out of memory describing Qwen3.8 state");size_t n=0;
     for(uint32_t i=s->engine->layer_begin;i<s->engine->layer_end;i++)if(c->is_attn[i]){
         size_t cells,rb,stride;
-        if(coli_segment_size_mul((size_t)position,(size_t)c->head_dim,&cells)||coli_segment_size_mul(cells,sizeof(float),&rb)||coli_segment_size_mul((size_t)s->context_tokens,(size_t)c->head_dim,&stride)){free(v);return coli_segment_adapter_error(error,error_size,"Qwen3.8 attention state size overflow");}
-        for(int h=0;h<c->kv_heads;h++){v[n++]=(ColiSegmentStateSpan){s->K[i]+(size_t)h*stride,rb};v[n++]=(ColiSegmentStateSpan){s->V[i]+(size_t)h*stride,rb};}
+        if(coli_segment_size_mul((size_t)position,(size_t)c->head_dim,&cells)||coli_segment_size_mul(cells,q38_kv_es(),&rb)||coli_segment_size_mul((size_t)s->context_tokens,(size_t)c->head_dim,&stride)){free(v);return coli_segment_adapter_error(error,error_size,"Qwen3.8 attention state size overflow");}
+        for(int h=0;h<c->kv_heads;h++){v[n++]=(ColiSegmentStateSpan){q38_kv_at(s->K[i],(size_t)h*stride),rb};v[n++]=(ColiSegmentStateSpan){q38_kv_at(s->V[i],(size_t)h*stride),rb};}
         if(coli_segment_size_mul((size_t)position,(size_t)c->idx_dim,&cells)||coli_segment_size_mul(cells,sizeof(float),&cells)){free(v);return coli_segment_adapter_error(error,error_size,"Qwen3.8 indexer state size overflow");} v[n++]=(ColiSegmentStateSpan){s->IK[i],cells};
     }else{
         size_t cells;

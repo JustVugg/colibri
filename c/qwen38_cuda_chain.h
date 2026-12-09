@@ -920,13 +920,17 @@ static int q38cc_bufs(Q38CChain *ch, Model *m, int rows) {
 }
 /* n of the host's K or V values from src into a mirror at element at (a float16 mirror takes
  * them as halves: the values the rounding left, exact) */
-static int q38cc_kv_up(const Q38CChain *ch, CcBuf *dst, size_t at, const float *src, size_t n) {
-    if (!ch->kvh) return cc_write(dst, at, src, n * sizeof(float));
-    uint16_t *h = (uint16_t *)malloc(n * sizeof(uint16_t));
-    if (!h) return 0;
-    kv16_pack(h, src, (int64_t)n);
-    int ok = cc_write(dst, at / 2, h, n * sizeof(uint16_t));   /* at even: a head's rows start on whole floats */
-    free(h);
+/* n elements of a host cache from element i (Q38Kv: halves or floats) into a mirror at element at: halves into
+ * halves as they are, floats into floats; the other two packed or widened on the way */
+static int q38cc_kv_up(const Q38CChain *ch, CcBuf *dst, size_t at, const Q38Kv *src, size_t i, size_t n) {
+    if (ch->kvh && q38_kv16()) return cc_write(dst, at / 2, q38_kv_cat(src, i), n * sizeof(uint16_t));   /* at even */
+    if (!ch->kvh && !q38_kv16()) return cc_write(dst, at, q38_kv_cat(src, i), n * sizeof(float));
+    void *t = malloc(n * (ch->kvh ? sizeof(uint16_t) : sizeof(float)));
+    if (!t) return 0;
+    int ok;
+    if (ch->kvh) { kv16_pack((uint16_t *)t, (const float *)q38_kv_cat(src, i), (int64_t)n); ok = cc_write(dst, at / 2, t, n * sizeof(uint16_t)); }
+    else { q38_kv_get((float *)t, src, i, n); ok = cc_write(dst, at, t, n * sizeof(float)); }
+    free(t);
     return ok;
 }
 /* every attention layer's mirrors off the card (the host's K/V rows stay canonical) */
@@ -1274,7 +1278,7 @@ static int q38cc_push_kv(Q38CChain *ch, Model *m, int i, int pos_base) {
     int t0 = ch->kv_valid[i], n = pos_base - t0;
     for (int h = 0; h < KVH && ok; h++) {
         size_t src = ((size_t)h * m->kv_cap + t0) * D, dst = ((size_t)h * ch->cap + t0) * D;
-        ok = q38cc_kv_up(ch, ch->kc[i], dst, m->K[i] + src, (size_t)n * D) && q38cc_kv_up(ch, ch->vc[i], dst, m->V[i] + src, (size_t)n * D);
+        ok = q38cc_kv_up(ch, ch->kc[i], dst, m->K[i], src, (size_t)n * D) && q38cc_kv_up(ch, ch->vc[i], dst, m->V[i], src, (size_t)n * D);
     }
     ok = ok && cc_write(ch->ik[i], (size_t)t0 * ID, m->IK[i] + (size_t)t0 * ID, (size_t)n * ID * 4);
     ch->kv_valid[i] = pos_base;
@@ -1588,8 +1592,8 @@ static void q38cc_kv_down(Q38CChain *ch, Model *m, int i, int n, int pb) {
     for (int s = 0; s < n; s++) {
         for (int h = 0; h < c->kv_heads; h++) {
             size_t dst = ((size_t)h * m->kv_cap + pb + s) * c->head_dim, src = (size_t)s * kvo + (size_t)h * c->head_dim;
-            memcpy(m->K[i] + dst, kv + src, c->head_dim * sizeof(float));
-            memcpy(m->V[i] + dst, kv + (size_t)ch->rows * kvo + src, c->head_dim * sizeof(float));
+            q38_kv_put(m->K[i], dst, kv + src, (size_t)c->head_dim);   /* float16's values already (CC_EW_F16) where halves */
+            q38_kv_put(m->V[i], dst, kv + (size_t)ch->rows * kvo + src, (size_t)c->head_dim);
         }
         memcpy(m->IK[i] + (size_t)(pb + s) * ID, kv + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, ID * sizeof(float));
     }
@@ -5193,7 +5197,7 @@ static int q38cc_mux_push(Q38CChain *ch, Model *m, int c0, int n) {
             const int t0 = v->kv_valid[i], k = pos - t0;
             for (int h = 0; h < KVH && ok; h++) {
                 const size_t src = ((size_t)h * m->kv_cap + t0) * D, dst = ((size_t)h * v->cap + t0) * D;
-                ok = q38cc_kv_up(ch, v->kc[i], dst, q->K[i] + src, (size_t)k * D) && q38cc_kv_up(ch, v->vc[i], dst, q->V[i] + src, (size_t)k * D);
+                ok = q38cc_kv_up(ch, v->kc[i], dst, q->K[i], src, (size_t)k * D) && q38cc_kv_up(ch, v->vc[i], dst, q->V[i], src, (size_t)k * D);
             }
             ok = ok && cc_write(v->ik[i], (size_t)t0 * ID, q->IK[i] + (size_t)t0 * ID, (size_t)k * ID * 4);
             v->kv_valid[i] = pos;
@@ -5331,8 +5335,8 @@ static void q38cc_kv_down_mx(Q38CChain *ch, Model *m, int i, int n, int c0) {
         const int pos = ch->mx_rows[c0 + s].pos;
         for (int h = 0; h < c->kv_heads; h++) {
             size_t dst = ((size_t)h * m->kv_cap + pos) * c->head_dim, src = (size_t)s * kvo + (size_t)h * c->head_dim;
-            memcpy(q->K[i] + dst, kv + src, c->head_dim * sizeof(float));
-            memcpy(q->V[i] + dst, kv + (size_t)ch->rows * kvo + src, c->head_dim * sizeof(float));
+            q38_kv_put(q->K[i], dst, kv + src, (size_t)c->head_dim);
+            q38_kv_put(q->V[i], dst, kv + (size_t)ch->rows * kvo + src, (size_t)c->head_dim);
         }
         memcpy(q->IK[i] + (size_t)pos * ID, kv + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, ID * sizeof(float));
     }
