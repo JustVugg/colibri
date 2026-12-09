@@ -3282,6 +3282,18 @@ static int q36_iq2_fuse_gu_on(void) {
     if (on < 0) { const char *e = getenv("COLI_METAL_IQ2_FUSE_GU"); on = e && *e && *e != '0'; }
     return on;
 }
+#if defined(C30E_FIRST_DIVERGENCE) && defined(COLI_METAL)
+typedef struct {
+    const float *gate, *up;
+    e1_phase phase;
+    uint64_t rows, inner, submitted_units, completed_units, published_units;
+    unsigned submitted_commands, completed_commands;
+    int valid;
+} C30ED3Pending;
+static _Thread_local C30ED3Pending c30e_d3_pending;
+static _Thread_local C30ED3Pending c30e_d3_last;
+static _Thread_local unsigned c30e_d3_records;
+#endif
 /* One command buffer for `count` IQ2 GEMV dispatches sharing activation `a`.
  * `a->S` rows per dispatch; S==1 for decode. Returns 0 (CPU fallback) unless
  * every weight resolved and the single command buffer completed. */
@@ -3296,6 +3308,30 @@ static int q36_iq2_xxs_metal_multi_w_raw(const void *const *w, float *const *y,
                                     &observation);
     q36_e1_v2_observe(&observation,(uint64_t)count*(uint64_t)a->S*(uint64_t)O,
                       y,count,(uint64_t)a->S*(uint64_t)O);
+#if defined(C30E_FIRST_DIVERGENCE) && defined(COLI_METAL)
+    if (ok && a->S>1 && count==2) {
+        c30e_d3_pending=(C30ED3Pending){0};
+        if (g_q36_e1_v2_active>=0 && g_q36_e1_v2_entries) {
+            const e1_iq2_op_v2 *op=&g_q36_e1_v2_entries[g_q36_e1_v2_active].op;
+            c30e_d3_pending.gate=y[0]; c30e_d3_pending.up=y[1];
+            c30e_d3_pending.phase=op->phase;
+            c30e_d3_pending.rows=(uint64_t)a->S; c30e_d3_pending.inner=(uint64_t)O;
+            c30e_d3_pending.submitted_units=op->submitted_units;
+            c30e_d3_pending.completed_units=op->completed_units;
+            c30e_d3_pending.published_units=op->published_units;
+            c30e_d3_pending.submitted_commands=op->submitted_commands;
+            c30e_d3_pending.completed_commands=op->completed_commands;
+            c30e_d3_pending.valid=op->valid && !op->finalized &&
+                                  op->phase==E1_PHASE_PREFILL &&
+                                  op->units==2ULL*(uint64_t)a->S*(uint64_t)O &&
+                                  op->submitted_units==op->units &&
+                                  op->completed_units==op->units &&
+                                  op->published_units==op->units &&
+                                  op->submitted_commands==op->completed_commands &&
+                                  op->completed_commands==((unsigned)a->S+63U)/64U;
+        }
+    }
+#endif
     if (ok) {
         q36_perf_iq2(count);
         for (int i = 0; i < count; i++) q36_iq2_fb(Q36_IQ2_FB_GPU);
@@ -7830,6 +7866,9 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
         const int *tl = tok + cnt[e]; const float *wl = wt + cnt[e];
 #ifdef C30E_FIRST_DIVERGENCE
         int capture_row = -1, capture_iq2 = 0, capture_metal = 0;
+#ifdef COLI_METAL
+        int c30e_d3_multi_completed = 0;
+#endif
         if (c30e_capture.file)
             for (int r = 0; r < n; r++)
                 if (tl[r] == c30e_capture.row) capture_row = r;
@@ -7870,8 +7909,9 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
                 if (gx->hg!=GQ_IQ2_XXS || gx->hu!=GQ_IQ2_XXS) q36_iq2_fb(Q36_IQ2_FB_TYPE);
                 else if (!q36_iq2_expert_metal_enabled()) q36_iq2_fb(Q36_IQ2_FB_UNREG);
             }
-            if (!q36_iq2_xxs_metal_try2_batch(G,gq_slot_W(sl,gx,0),gx->hg,
-                                              U,gq_slot_W(sl,gx,1),gx->hu,&act,I)) {
+            int pair_ok = q36_iq2_xxs_metal_try2_batch(G,gq_slot_W(sl,gx,0),gx->hg,
+                                                       U,gq_slot_W(sl,gx,1),gx->hu,&act,I);
+            if (!pair_ok) {
 #ifdef C30E_FIRST_DIVERGENCE
                 if (getenv("C30E_ABORT_CPU_FALLBACK")) {
                     q36_e1_iq2_report();
@@ -7895,7 +7935,15 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
                 }
             }
 #ifdef C30E_FIRST_DIVERGENCE
-            else capture_metal = 1;
+            else {
+                capture_metal = 1;
+#ifdef COLI_METAL
+                /* For S>1, try2_batch is the gathered multi kernel. Defer the
+                 * diagnostic record until the caller consumes both output slices. */
+                c30e_d3_multi_completed = n > 1 && c30e_d3_pending.valid &&
+                    c30e_d3_pending.gate==G && c30e_d3_pending.up==U;
+#endif
+            }
 #endif
 #else
             gq_matmul2_act(G, gq_slot_W(sl, gx, 0), gx->hg, U, gq_slot_W(sl, gx, 1), gx->hu, &act, I);
@@ -7932,11 +7980,51 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
         if (mp) g_mp_mm += tm_now() - _m0;
         double _a0 = mp ? tm_now() : 0;
 #ifdef COLI_METAL
+#ifdef C30E_FIRST_DIVERGENCE
+        e1_phase c30e_d3_phase = q36_e1_phase();
+        unsigned long long c30e_d3_consumed_before =
+            g_q36_e1_v2_consumed[(int)c30e_d3_phase];
+#endif
         for (int off=0;off<n;off+=64) {
             int b=n-off<64?n-off:64;
             q36_e1_v2_accept(G+(int64_t)off*I,(uint64_t)b*I);
             q36_e1_v2_accept(U+(int64_t)off*I,(uint64_t)b*I);
         }
+#ifdef C30E_FIRST_DIVERGENCE
+        if (c30e_d3_multi_completed) {
+            const unsigned long long consumed =
+                g_q36_e1_v2_consumed[(int)c30e_d3_phase] - c30e_d3_consumed_before;
+            const uint64_t expected = 2ULL * (uint64_t)n * (uint64_t)I;
+            const unsigned long long expected_commands=((unsigned long long)n+63ULL)/64ULL;
+            if (!c30e_d3_pending.valid || c30e_d3_pending.gate!=G ||
+                c30e_d3_pending.up!=U || c30e_d3_pending.phase!=c30e_d3_phase ||
+                c30e_d3_phase!=E1_PHASE_PREFILL ||
+                c30e_d3_pending.submitted_commands!=expected_commands ||
+                c30e_d3_pending.completed_commands!=expected_commands ||
+                c30e_d3_pending.rows!=(uint64_t)n || c30e_d3_pending.inner!=(uint64_t)I ||
+                c30e_d3_pending.submitted_units!=expected ||
+                c30e_d3_pending.completed_units!=expected ||
+                c30e_d3_pending.published_units!=expected ||
+                consumed!=expected) {
+                fprintf(stderr, "[qwen36 c30e-e1-d3] conservation failure layer=%d expert=%d rows=%d\n",
+                        layer,e,n);
+                fflush(stderr);
+                exit(78);
+            }
+            fprintf(stderr, "[qwen36 c30e-e1-d3] phase=prefill layer=%d expert=%d rows=%d matrices=2 inner=%d "
+                            "commands=%u dispatches=%u submitted_units=%llu completed_units=%llu "
+                            "published_units=%llu consumed_units=%llu cpu_fallback_units=0\n",
+                    layer,e,n,(int)c30e_d3_pending.inner,c30e_d3_pending.submitted_commands,
+                    2U*c30e_d3_pending.submitted_commands,
+                    (unsigned long long)c30e_d3_pending.submitted_units,
+                    (unsigned long long)c30e_d3_pending.completed_units,
+                    (unsigned long long)c30e_d3_pending.published_units,consumed);
+            fflush(stderr);
+            c30e_d3_last=c30e_d3_pending;
+            c30e_d3_records++;
+            c30e_d3_pending=(C30ED3Pending){0};
+        }
+#endif
 #endif
         for (int64_t q = 0; q < (int64_t)n * I; q++) { float gv = G[q]; G[q] = (gv / (1.f + expf(-gv))) * U[q]; }
         if (!q36_exp_i8_on() && q36_iq2_verbose_on())

@@ -103,6 +103,7 @@ def main():
         *extra_commands,
         ["clang", *common, "-DCOLI_METAL",
          *(["-DQWEN36_QPACK"] if args.fixture == "profile" else []),
+         *( ["-DC30E_FIRST_DIVERGENCE"] if args.fixture == "profile" else []),
          "-ffunction-sections", "-fdata-sections",
          "-Xpreprocessor", "-fopenmp", "-I" + str(OMP / "include"),
           "-MMD", "-MF", str(fixture_deps),
@@ -194,7 +195,8 @@ def main():
         max_slices = int(max_slices_match.group(1))
         expected_lines = [
             "PROFILE decode=gemv commands=2 published_consumed=64 down=cpu",
-            "PROFILE gathered=multi commands=1 published_consumed=128",
+            "[qwen36 c30e-e1-d3] phase=prefill layer=0 expert=0 rows=2 matrices=2 inner=32 commands=1 dispatches=2 submitted_units=128 completed_units=128 published_units=128 consumed_units=128 cpu_fallback_units=0",
+            "PROFILE gathered=multi commands=1 dispatches=2 rows=2 submitted=128 completed=128 published=128 consumed=128 cpu_fallback=0",
             "PROFILE uncovered=first_completed_second_pre_submit submitted_delta=32 discarded=32 cpu_recomputed=64",
             "PROFILE ineligible=cpu no_iq2_submission=1",
             "PROFILE abandoned_reuse=invalid stale_consumed=0 distinct_pending=unresolved",
@@ -204,7 +206,8 @@ def main():
             "PROFILE cpu_kv=roundtrip gpu_kv=refused",
             "PROFILE ownership=drained metadata=zero qpack=linked_not_entered",
         ]
-        lines = [line for line in log.read_text().splitlines() if line.startswith("PROFILE ")]
+        lines = [line for line in log.read_text().splitlines()
+                 if line.startswith(("PROFILE ", "[qwen36 c30e-e1-d3]"))]
     manifest["memory"], manifest["terminal_results"] = memory, lines
     manifest["run_sha256"] = {p.name: digest(p) for p in (log, observations)}
     pending_ok = args.fixture != "terminal" or any(

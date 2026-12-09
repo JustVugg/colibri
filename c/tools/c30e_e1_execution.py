@@ -23,6 +23,37 @@ DEVICE_ERROR = re.compile(
     rb"^\[metal\].*(?:command buffer.*(?:failed|error)|cmdbuf.*error|"
     rb"IQ2_XXS .*failed:|(?:device|queue).*(?:failed|error|unavailable))", re.I
 )
+D3_RECORD = re.compile(
+    r"^\[qwen36 c30e-e1-d3\] phase=(\w+) layer=(\d+) expert=(\d+) rows=(\d+) "
+    r"matrices=(\d+) inner=(\d+) commands=(\d+) dispatches=(\d+) "
+    r"submitted_units=(\d+) completed_units=(\d+) published_units=(\d+) "
+    r"consumed_units=(\d+) cpu_fallback_units=(\d+)$"
+)
+
+
+def parse_d3_line(line):
+    match = D3_RECORD.fullmatch(line)
+    if not match:
+        raise ValueError("malformed gathered D3 record")
+    (phase, layer, expert, rows, matrices, inner, commands, dispatches,
+     submitted, completed, published, consumed, fallback) = match.groups()
+    result = {"phase": phase, "layer": int(layer), "expert": int(expert),
+              "rows": int(rows), "matrices": int(matrices), "inner": int(inner),
+              "commands": int(commands), "dispatches": int(dispatches),
+              "submitted_units": int(submitted), "completed_units": int(completed),
+              "published_units": int(published), "consumed_units": int(consumed),
+              "cpu_fallback_units": int(fallback)}
+    units = 2 * result["rows"] * result["inner"]
+    ncommands = (result["rows"] + 63) // 64
+    if (phase != "prefill" or not 0 <= result["layer"] < 40 or
+            not 0 <= result["expert"] < 256 or not 2 <= result["rows"] <= 64 or
+            result["matrices"] != 2 or result["inner"] <= 0 or
+            result["commands"] != ncommands or result["dispatches"] != 2 * ncommands or
+            any(result[k] != units for k in ("submitted_units", "completed_units",
+                                              "published_units", "consumed_units")) or
+            result["cpu_fallback_units"] != 0):
+        raise ValueError("gathered D3 accounting conservation failed")
+    return result
 PROHIBITED_LOG = re.compile(
     r"^\[(?:qpack|gpu|vk|cuda|metal test|qwen36 (?:mtp|lookup|spec gate))\]|"
     r"^\[metal\].*\b(?:residency set|untracked hazard|spinner)\b", re.I
@@ -108,6 +139,44 @@ def execution_evidence(log, monitor, core, binding):
             raise ValueError(f"missing, duplicate or misplaced {tag.strip()} record")
         return entries[0][1]
 
+    d3_records = []
+    seen_d3 = set()
+    for line_number, line in enumerate(lines, 1):
+        if line.startswith("[qwen36 c30e-e1-d3]"):
+            match = D3_RECORD.fullmatch(line)
+            if not match:
+                problems.append(f"malformed gathered D3 record at line {line_number}")
+                continue
+            (phase, layer, expert, rows, matrices, inner, commands, dispatches,
+             submitted, completed, published, consumed, cpu_fallback) = match.groups()
+            record_fields = dict(phase=phase, layer=int(layer), expert=int(expert), rows=int(rows),
+                                 matrices=int(matrices), inner=int(inner), commands=int(commands),
+                                 dispatches=int(dispatches), submitted_units=int(submitted),
+                                 completed_units=int(completed), published_units=int(published),
+                                 consumed_units=int(consumed), cpu_fallback_units=int(cpu_fallback))
+            expected_units = 2 * record_fields["rows"] * record_fields["inner"]
+            expected_commands = (record_fields["rows"] + 63) // 64
+            if (phase != "prefill" or record_fields["layer"] < 0 or record_fields["layer"] >= 40 or
+                    record_fields["expert"] < 0 or record_fields["expert"] >= 256 or
+                    record_fields["rows"] < 2 or record_fields["rows"] > 64 or
+                    record_fields["matrices"] != 2 or record_fields["inner"] <= 0 or
+                    record_fields["commands"] != expected_commands or
+                    record_fields["dispatches"] != 2 * expected_commands or
+                    any(record_fields[k] != expected_units for k in
+                        ("submitted_units", "completed_units", "published_units", "consumed_units")) or
+                    record_fields["cpu_fallback_units"] != 0):
+                problems.append(f"gathered D3 accounting conservation failed at line {line_number}")
+            if bounds and not (bounds[0] < line_number - 1 < bounds[1]):
+                problems.append(f"gathered D3 record outside prefill interval at line {line_number}")
+            identity = tuple(sorted(record_fields.items()))
+            if identity in seen_d3:
+                problems.append(f"duplicate gathered D3 record at line {line_number}")
+            seen_d3.add(identity)
+            d3_records.append(record_fields)
+    result["gathered_d3"] = {"records": d3_records, "total_commands": sum(r["commands"] for r in d3_records),
+                              "total_dispatches": sum(r["dispatches"] for r in d3_records),
+                              "total_consumed_units": sum(r["consumed_units"] for r in d3_records)}
+
     try:
         nll = record("TF-NLL:", None)
         if not re.search(rf"\bover {scored} tokens \| ppl =", nll):
@@ -164,6 +233,11 @@ def execution_evidence(log, monitor, core, binding):
                     or fallback or matrices["pending_cpu"] or matrices["discarded_completed_gpu_row_dots"]
                     or matrices["eligible_matrices"] != confirmed + fallback):
                 problems.append("unreconciled Metal dispatch or fallback")
+            if core.get("shape", {}).get("rows") == 64 and core.get("arm") == "metal":
+                if not d3_records:
+                    problems.append("S=64 Metal arm has no path-specific gathered D3 consumer evidence")
+                elif sum(r["consumed_units"] for r in d3_records) > totals["prefill"]["GPU"]:
+                    problems.append("gathered D3 consumed units exceed reconciled prefill GPU units")
             for phase, p in outcomes.items():
                 if p["ERROR"]:
                     result["device_errors"] = True

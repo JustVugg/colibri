@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import c30e_e1_supervised_runner as runner
-from c30e_e1_execution import PINNED_BINARIES, V2_COUNTS, execution_evidence
+from c30e_e1_execution import PINNED_BINARIES, V2_COUNTS, execution_evidence, parse_d3_line
 from c30e_e1_supervised_runner import (
     FIXTURE_GATE, TARGET_GATE, admission_ok, campaign_decision,
     rank_margin_ok, stop_reason,
@@ -164,6 +164,37 @@ class CampaignControls(unittest.TestCase):
         self.assertEqual(set(self.campaign.iterdir()), {self.ledger, self.lock})
 
 
+class D3Controls(unittest.TestCase):
+    def test_path_specific_record_accepts_reconciled_gathered_multi(self):
+        line = ("[qwen36 c30e-e1-d3] phase=prefill layer=4 expert=17 rows=2 "
+                "matrices=2 inner=512 commands=1 dispatches=2 submitted_units=2048 "
+                "completed_units=2048 published_units=2048 consumed_units=2048 cpu_fallback_units=0")
+        result = parse_d3_line(line)
+        self.assertEqual(result["commands"], 1)
+        self.assertEqual(result["dispatches"], 2)
+        self.assertEqual(result["consumed_units"], 2048)
+
+    def test_path_specific_record_rejects_invalid_or_unreconciled_evidence(self):
+        base = ("[qwen36 c30e-e1-d3] phase=prefill layer=4 expert=17 rows=2 "
+                "matrices=2 inner=512 commands=1 dispatches=2 submitted_units=2048 "
+                "completed_units=2048 published_units=2048 consumed_units=2048 cpu_fallback_units=0")
+        mutations = (
+            base.replace("commands=1", "commands=0"),
+            base.replace("dispatches=2", "dispatches=1"),
+            base.replace("consumed_units=2048", "consumed_units=1024"),
+            base.replace("cpu_fallback_units=0", "cpu_fallback_units=1"),
+            base.replace("phase=prefill", "phase=decode"),
+            base.replace("layer=4", "layer=40"),
+            base.replace("expert=17", "expert=256"),
+            base.replace("rows=2", "rows=1"),
+            base + " extra=1",
+        )
+        for line in mutations:
+            with self.subTest(line=line):
+                with self.assertRaises(ValueError):
+                    parse_d3_line(line)
+
+
 class AccountingControls(unittest.TestCase):
     # Parser controls only. No target CLI accepts these files as evidence.
     def setUp(self):
@@ -217,6 +248,27 @@ class AccountingControls(unittest.TestCase):
         ]:
             with self.subTest(after=after):
                 self.assertFalse(self.parse(self.text.replace(before, after))["qualified"])
+
+    def test_path_specific_d3_evidence_binding(self):
+        # S=64 Metal arms require reconciled gathered-multi consumer evidence.
+        self.core["shape"] = {"rows": 64}
+        line = ("[qwen36 c30e-e1-d3] phase=prefill layer=0 expert=0 rows=2 "
+                "matrices=2 inner=1 commands=1 dispatches=2 submitted_units=4 "
+                "completed_units=4 published_units=4 consumed_units=4 cpu_fallback_units=0")
+        text = self.text.replace("[qwen36 iq2] requested=1", line + "\n[qwen36 iq2] requested=1")
+        result = self.parse(text)
+        self.assertTrue(result["qualified"], result["problems"])
+        self.assertEqual(result["gathered_d3"]["total_consumed_units"], 4)
+        for label, bad in (
+            ("missing", text.replace(line + "\n", "")),
+            ("duplicate", text.replace(line + "\n", line + "\n" + line + "\n")),
+            ("inconsistent", text.replace("consumed_units=4", "consumed_units=2")),
+            ("misplaced", text.replace("[qwen36] KV cache:",
+                                       line + "\n[qwen36] KV cache:")),
+        ):
+            with self.subTest(label=label):
+                verdict = self.parse(bad)
+                self.assertFalse(verdict["qualified"], verdict["problems"])
 
     def test_device_errors_and_synthetic_declarations(self):
         for text in (

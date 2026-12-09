@@ -216,9 +216,21 @@ int main(void) {
     moe_gq_run(&m,0,x,2,y,route,weight);
     assert(!slot.busy && !g_q36_e1_v2_invalid);
     assert(g_q36_e1_v2_commands[E1_PHASE_PREFILL]==1 &&
-           g_q36_e1_v2_consumed[E1_PHASE_PREFILL]==4*I &&
+           g_q36_e1_v2_submitted[E1_PHASE_PREFILL]==2*2*I &&
+           g_q36_e1_v2_completed[E1_PHASE_PREFILL]==2*2*I &&
+           g_q36_e1_v2_published[E1_PHASE_PREFILL]==2*2*I &&
+           g_q36_e1_v2_consumed[E1_PHASE_PREFILL]==2*2*I &&
            g_q36_e1_v2_cpu[E1_PHASE_PREFILL]==0);
-    puts("PROFILE gathered=multi commands=1 published_consumed=128");
+    assert(c30e_d3_records==1 && c30e_d3_last.valid &&
+           c30e_d3_last.gate!=NULL && c30e_d3_last.up!=NULL &&
+           c30e_d3_last.gate!=c30e_d3_last.up && c30e_d3_last.rows==2 &&
+           c30e_d3_last.inner==I && c30e_d3_last.phase==E1_PHASE_PREFILL &&
+           c30e_d3_last.submitted_commands==1 &&
+           c30e_d3_last.completed_commands==1 &&
+           c30e_d3_last.submitted_units==2*2*I &&
+           c30e_d3_last.completed_units==2*2*I &&
+           c30e_d3_last.published_units==2*2*I);
+    puts("PROFILE gathered=multi commands=1 dispatches=2 rows=2 submitted=128 completed=128 published=128 consumed=128 cpu_fallback=0");
     fflush(stdout);
     /* A registered slab is not enough if the exact subrange is uncovered. */
     coli_metal_unregister(up);
