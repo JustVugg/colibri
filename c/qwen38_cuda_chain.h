@@ -1004,7 +1004,10 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
         size_t fr = 0, tot = 0;
         if (!coli_cuda_mem_info(ch->dev, &fr, &tot)) fr = 0;
         const size_t keep = (size_t)512 << 20;   /* the chain's buffers that grow with a chunk, the driver's own */
-        from_free = fr > keep ? (int)((fr - keep) / per) : 0;
+        /* and a chunk's QSA scores at the new capacity (cc_reserve below takes them while the old ones are held: 2048
+         * rows at 131072 positions are half a GiB) */
+        const size_t qsc = ch->rows > 0 ? (size_t)ch->rows * 2 * (size_t)nbmax * 4 : 0;
+        from_free = fr > keep + qsc ? (int)((fr - keep - qsc) / per) : 0;
         if (from_free > n_attn) from_free = n_attn;
         if (from_free < n_attn && !(carved = q38cc_arena_carve(ch, m, (size_t)(n_attn - from_free) * per))) from_free = n_attn;
         ch->kv_grows++;
