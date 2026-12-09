@@ -4645,6 +4645,36 @@ __global__ static void __launch_bounds__(256) hcg2_dense_k(float *__restrict__ y
     (void)y; (void)x; (void)w; (void)sc; (void)gs; (void)S; (void)I; (void)O; (void)kc;
 #endif
 }
+/* x in f16 for the prompt GEMMs (hcm_gemm): a buffer a stream and device that keeps the last conversion, used again
+ * when the caller vouched that x is unchanged since (g_bd_x_same: the chain's q, k and v; DeltaNet's qkv, z, b and a;
+ * a hyper-connection's down and inject), as bd_xq_scratch keeps the GEMVs' quantized x. A stream's kernels run in
+ * order, so the next conversion waits for the GEMM before it. COLI_CUDA_HCM_XH=0: a conversion every GEMM. */
+static std::mutex g_hcm_xh_mu;
+static struct { cudaStream_t st; int dev; void *p; size_t cap; BdXqHeld h; } g_hcm_xh[16];
+static int g_hcm_xh_n;
+static void *hcm_xh_scratch(cudaStream_t st, size_t bytes, BdXqHeld **held) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_HCM_XH"); on = !(e && *e == '0'); }
+    int dev = -1;
+    if (!on || !bytes || cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+    std::lock_guard<std::mutex> lk(g_hcm_xh_mu);
+    auto &c = g_hcm_xh;
+    int i = 0;
+    while (i < g_hcm_xh_n && !(c[i].st == st && c[i].dev == dev)) i++;
+    if (i == g_hcm_xh_n) { if (g_hcm_xh_n == 16) return nullptr; c[g_hcm_xh_n++] = {st, dev, nullptr, 0, {nullptr, 0, 0}}; }
+    if (c[i].cap < bytes) {
+        if (c[i].p && cudaStreamSynchronize(st) == cudaSuccess) cudaFree(c[i].p);
+        c[i].p = nullptr; c[i].cap = 0; c[i].h = {nullptr, 0, 0};
+        if (cudaMalloc(&c[i].p, bytes) != cudaSuccess) { (void)cudaGetLastError(); c[i].p = nullptr; return nullptr; }
+        c[i].cap = bytes;
+    }
+    *held = &c[i].h;
+    return c[i].p;
+}
+static inline void hcm_xh_forget(cudaStream_t st) {
+    std::lock_guard<std::mutex> lk(g_hcm_xh_mu);
+    for (int i = 0; i < g_hcm_xh_n; i++) if (g_hcm_xh[i].st == st) g_hcm_xh[i].h = {nullptr, 0, 0};
+}
 /* the types hcm_dense_k takes, I a multiple of their block; 0 elsewhere (the other tiles) */
 static int hcm_type(int fmt, int I) {
     int tt = fmt - 100;
@@ -5268,14 +5298,21 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
     if (kc > I) kc = I;
     ns = (I + kc - 1) / kc;
     size_t n = (size_t)S * I, part = ns > 1 ? (size_t)ns * S * O * sizeof(float) : 0;
+    BdXqHeld *hh = nullptr;
+    void *xs = hcm_xh_scratch(st, n * 2, &hh);   /* the stream's f16 x, kept for the next GEMM of the same x */
+    const size_t sb = xs ? part : n * 2 + part;
     void *scr = NULL;
-    if (cudaMallocAsync(&scr, n * 2 + part + 256, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    if (sb && cudaMallocAsync(&scr, sb + 256, st) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
     long long n4 = (long long)(n / 4);
-    hcm_half_k<<<(unsigned)((n4 + 255) / 256), 256, 0, st>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<uint2 *>(scr), n4);
-    float *yp = ns > 1 ? reinterpret_cast<float *>((char *)scr + ((n * 2 + 255) / 256) * 256) : y;
+    void *xdst = xs ? xs : scr;
+    if (!(xs && g_bd_x_same && hh->x == x && hh->S == S && hh->I == I)) {
+        hcm_half_k<<<(unsigned)((n4 + 255) / 256), 256, 0, st>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<uint2 *>(xdst), n4);
+        if (xs) *hh = {x, S, I};
+    }
+    float *yp = ns > 1 ? (xs ? reinterpret_cast<float *>(scr) : reinterpret_cast<float *>((char *)scr + ((n * 2 + 255) / 256) * 256)) : y;
     dim3 gq((unsigned)((OB + BNt - 1) / BNt), (unsigned)((S + BMt - 1) / BMt), (unsigned)ns);
     const bd_u32 *wv = (const bd_u32 *)t->weights, *wuv = glu ? (const bd_u32 *)tu->weights : nullptr;
-    const __half *xh = (const __half *)scr;
+    const __half *xh = (const __half *)xdst;
     #define HCM_GO2(BM_, BN_, G_) do { switch (tt) { \
         case 1: hcm_launch<1, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
         case 30: hcm_launch<30, BM_, BN_, G_>(gq, st, yp, xh, wv, t->row_words, S, I, O, kc, wuv); break; \
@@ -5296,7 +5333,7 @@ static int hcm_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float
         hcm_sum_k<<<(unsigned)((ny + 255) / 256), 256, 0, st>>>(y, yp, ny, ns);
     }
     cudaError_t le = cudaGetLastError();
-    (void)cudaFreeAsync(scr, st);
+    if (scr) (void)cudaFreeAsync(scr, st);
     return cuda_ok(le, "f16 block gemm launch");
 #endif
 }
@@ -6351,7 +6388,7 @@ static int tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev
     DeviceContext *ctx = find_ctx(t->device);
     if (!select_ctx(ctx)) return 0;
     cudaStream_t st = (cudaStream_t)stream;
-    if (!g_bd_x_same) bd_xq_forget(st);   /* x may have changed since the stream's quantization */
+    if (!g_bd_x_same) { bd_xq_forget(st); hcm_xh_forget(st); }   /* x may have changed since the stream's quantization */
     if (t->fmt >= 100) return bd_tensor_gemv(ctx, t, y_dev, x_dev, S, st);   /* a GGUF's blocks: cuda_bd.cuh */
     if (t->fmt == 9 && bf16_gemm_launch(ctx, t, y_dev, x_dev, S, st)) return 1;
     if (t->fmt == 1 && S <= GEMV_I8_MAX_S && t->I % 16 == 0 && t->I <= 12288 && ((uintptr_t)x_dev & 15) == 0) {   /* x in float4 loads */
