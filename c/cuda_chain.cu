@@ -80,6 +80,7 @@ struct CcCtx {
     int tiled_f2_big[2];
     int f2_mid, f2_mid_h;   /* the same for head dim 256's blocks of 16 keys (49.5 KiB: a T4 gives 64) */
     int f2_b3[2], f2_m3[2], f2_b6[2];   /* the same for its three- and six-warp kernels (12 query heads a kv head), [float16 cache] */
+    int f2_w8[2], f2_w8m[2];   /* the eight-warp kernels' (128 rows a block; keys in blocks of 32, of 16), [float16 cache] */
     cudaStream_t stream;
     cudaEvent_t ev; int ev_ok, ev_pending;
     cudaEvent_t mark_ev[2]; int mark_made;   /* cc_mark's two marks on the frames' stream */
@@ -1866,6 +1867,16 @@ static int cc_attn_f2_go(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcB
         coli_launch(cc_attn_f2<128, 4, 64, true, KT>, fg, 128, cc_f2_smem_bytes<128, 4, 64, true>(), c->stream,
             fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, win, sk, so, ring, (const int *)nullptr);
     } else {   /* blocks of 32 keys where the card gives 66 KiB, else of 16 (49.5 KiB: a T4 gives 64) */
+        /* COLI_CUDA_ATTN_F2_NW8=32 or 16: eight warps a block, 128 rows (16 tokens at 8 query heads a kv head), each
+         * block of keys read once for twice the tokens of the four-warp block; keys in blocks of 32 (99 KiB) or 16 */
+        static int nw8 = -1;
+        if (nw8 < 0) { const char *e = getenv("COLI_CUDA_ATTN_F2_NW8"); nw8 = e && *e ? atoi(e) : 0; }
+        if (nw8 && 128 % G == 0) {
+            const int h = sizeof(KT) == 2;
+            dim3 f8((unsigned)((p->S + 128 / G - 1) / (128 / G)), (unsigned)p->KVH);
+            if (nw8 == 32 && cc_f2_256<32, KT, 8>(c, c->f2_w8[h], f8, q, kc, vc, o, gate, p, G, win, sk, so, ring, sel)) return 1;
+            if (cc_f2_256<16, KT, 8>(c, c->f2_w8m[h], f8, q, kc, vc, o, gate, p, G, win, sk, so, ring, sel)) return 1;
+        }
         int &big = sizeof(KT) == 2 ? c->f2_big_h : c->f2_big;   /* a float16 cache's kernels are other functions */
         int &mid = sizeof(KT) == 2 ? c->f2_mid_h : c->f2_mid;
         if (!cc_f2_256<32, KT>(c, big, fg, q, kc, vc, o, gate, p, G, win, sk, so, ring, sel) &&
