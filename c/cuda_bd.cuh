@@ -972,6 +972,14 @@ __device__ __forceinline__ bool bd_dec16(int t, const bd_u32 *__restrict__ W, bd
  * x (up to NR: a speculative verify's), each lane's steps against all of them, so the weights
  * are read once for the nr; at most BD_GEMV_BLOCKS blocks, the rest by a grid-stride (each
  * block prepares x once for more rows). chain_gemv_bd.comp's arrangement. */
+/* a lane's step loop unrolled (COLI_BD_UNROLL at build time, default 4; 1 none): a step's loads do not wait for the
+ * steps before it, whose sums still go in one at a time, in order (the same bits) */
+#ifndef COLI_BD_UNROLL
+#define COLI_BD_UNROLL 4
+#endif
+#define BD_PRAGMA_(x) _Pragma(#x)
+#define BD_PRAGMA(x) BD_PRAGMA_(x)
+#define BD_STEP_UNROLL BD_PRAGMA(unroll COLI_BD_UNROLL)
 #define BD_GEMV_NR 4
 #define BD_GEMV_BLOCKS 256
 
@@ -1031,8 +1039,8 @@ __global__ static void __launch_bounds__(256) bd_gemv_i8_k(float *__restrict__ y
         float acc[NR], au[NR];
         #pragma unroll
         for (int r = 0; r < NR; r++) { acc[r] = 0.f; au[r] = 0.f; }
-        if (live)
-            for (int q = ln; q < steps; q += lpr) {
+        BD_STEP_UNROLL   /* the next steps' loads in flight: the same sums in the same order */
+        for (int q = live ? ln : steps; q < steps; q += lpr)   /* none when the row is past O */ {
                 bdi_step<T, NR>(W + ro, (bd_u32)q, X, nrow, tb, acc);
                 if (GLU) bdi_step<T, NR>(Wu + ro, (bd_u32)q, X, nrow, tb, au);
             }
@@ -1075,8 +1083,8 @@ __global__ static void __launch_bounds__(256) bd_gemv_hcmix_k(float *__restrict_
         float acc[NR];
         #pragma unroll
         for (int r = 0; r < NR; r++) acc[r] = 0.f;
-        if (live)
-            for (int q = ln; q < steps; q += lpr) bdi_step<T, NR>(W + ro, (bd_u32)q, X, nrow, tb, acc);
+        BD_STEP_UNROLL   /* the next steps' loads in flight: the same sums in the same order */
+        for (int q = live ? ln : steps; q < steps; q += lpr)   /* none when the row is past O */ bdi_step<T, NR>(W + ro, (bd_u32)q, X, nrow, tb, acc);
         #pragma unroll
         for (int r = 0; r < NR; r++) if (r < nrow) {
             float v = acc[r];
@@ -2044,8 +2052,8 @@ __global__ static void __launch_bounds__(256) bd_gemv_i8_bk(BdBatch P, const bd_
         bool live = o < O;
         const size_t ro = (size_t)(live ? o : O - 1) * rowWords;
         float acc[1] = {0.f};
-        if (live)
-            for (int q = ln; q < steps; q += lpr) bdi_step<T, 1>(W + ro, (bd_u32)q, X, 1, tb, acc);
+        BD_STEP_UNROLL   /* the next steps' loads in flight: the same sums in the same order */
+        for (int q = live ? ln : steps; q < steps; q += lpr)   /* none when the row is past O */ bdi_step<T, 1>(W + ro, (bd_u32)q, X, 1, tb, acc);
         float v = acc[0];
         for (int off = lpr / 2; off > 0; off >>= 1) v += bd_shfl_xor(v, off);
         if (ln == 0 && live) y[o] = v;
@@ -2130,8 +2138,8 @@ __global__ static void __launch_bounds__(NW * 32) bd_gemv_i8_mk(BdMulti P, const
         float acc[NR];
         #pragma unroll
         for (int r = 0; r < NR; r++) acc[r] = 0.f;
-        if (live)
-            for (int q = ln; q < steps; q += lpr) bdi_step<T, NR>(W + ro, (bd_u32)q, X, nrow, tb, acc);
+        BD_STEP_UNROLL   /* the next steps' loads in flight: the same sums in the same order */
+        for (int q = live ? ln : steps; q < steps; q += lpr)   /* none when the row is past O */ bdi_step<T, NR>(W + ro, (bd_u32)q, X, nrow, tb, acc);
         #pragma unroll
         for (int r = 0; r < NR; r++) if (r < nrow) {
             float v = acc[r];

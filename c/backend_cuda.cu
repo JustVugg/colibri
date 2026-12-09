@@ -7295,6 +7295,7 @@ __global__ static void __launch_bounds__(256) moe_bd_gu_k(const CcExpert *__rest
         float g = 0.f, uu = 0.f;
         if (live) {
             const bd_u32 *wg = (const bd_u32 *)ke[k].g + (size_t)o * rw, *wu = (const bd_u32 *)ke[k].u + (size_t)o * rw;
+            BD_STEP_UNROLL   /* the next steps' loads in flight: the same sums in the same order */
             for (int q = ql; q < nq; q += lpr) { bdi_step<TG, 1>(wg, (bd_u32)q, X, 1, tb, &g); bdi_step<TG, 1>(wu, (bd_u32)q, X, 1, tb, &uu); }
         }
         g = mg_lanes_sum(g, lpr); uu = mg_lanes_sum(uu, lpr);
@@ -7333,6 +7334,7 @@ __global__ static void __launch_bounds__(256) moe_bd_dn_k(const CcExpert *__rest
         float v = 0.f;
         if (live) {
             const bd_u32 *wd = (const bd_u32 *)ex.d + (size_t)o * rw;
+            BD_STEP_UNROLL   /* the next steps' loads in flight: the same sums in the same order */
             for (int q = ql; q < nq; q += lpr) bdi_step<TD, 1>(wd, (bd_u32)q, X, 1, tb, &v);
         }
         v = mg_lanes_sum(v, lpr);
