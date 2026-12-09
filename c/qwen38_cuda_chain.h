@@ -873,7 +873,8 @@ static int q38cc_bufs(Q38CChain *ch, Model *m, int rows) {
     int V = c->dn_vheads * c->dn_vdim, E = c->experts, SI = c->shared_inter;
     int Ep = c->ngram_heads * c->ngram_head_dim; if (Ep < 1) Ep = 1;
     size_t r = (size_t)rows, F = 4;
-    int nbmax = m->kv_cap / (c->idx_ratio > 0 ? c->idx_ratio : 1) + 1;
+    const int dcap = ch->cap > 0 ? ch->cap : q38cc_kv_start(m);   /* the mirrors' capacity: qsc grows with them (q38cc_mirror) */
+    int nbmax = dcap / (c->idx_ratio > 0 ? c->idx_ratio : 1) + 1;
     int ok = cc_reserve(&ch->hyper, r * W * F, CC_DEV) && cc_reserve(&ch->hn, r * W * F, CC_DEV) && cc_reserve(&ch->low, r * R * F, CC_DEV) &&
              cc_reserve(&ch->mix, r * W * F, CC_DEV) && cc_reserve(&ch->mixed, r * H * F, CC_DEV) && cc_reserve(&ch->inj_a, r * C * F, CC_DEV) &&
              cc_reserve(&ch->inj_m, r * C * F, CC_DEV) && cc_reserve(&ch->blk, r * H * F, CC_DEV) && cc_reserve(&ch->q, r * QH * 2 * D * F, CC_DEV) &&
@@ -976,7 +977,6 @@ static char *q38cc_arena_carve(Q38CChain *ch, Model *m, size_t bytes) {
  * then on, never uses. */
 static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
     Cfg *c = &m->c; int kvo = c->kv_heads * c->head_dim;
-    int nbmax = m->kv_cap / (c->idx_ratio > 0 ? c->idx_ratio : 1) + 1;
     int want = ch->cap > 0 ? ch->cap : q38cc_kv_start(m);
     if (want > m->kv_cap) want = m->kv_cap;
     if (need > want) {
@@ -986,6 +986,7 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
     }
     if (ch->cap == want) return 1;
     const int grow = ch->cap > 0;
+    const int nbmax = want / (c->idx_ratio > 0 ? c->idx_ratio : 1) + 1;   /* the pooled keys' and the QSA scores' blocks */
     const size_t kvb = ((size_t)kvo * want * (ch->kvh ? 2 : 4) + 255) / 256 * 256, ikb = ((size_t)c->idx_dim * want * 4 + 255) / 256 * 256;
     const size_t per = 2 * kvb + ikb;   /* a layer's K, V and index keys */
     int n_attn = 0;
@@ -997,9 +998,10 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
         cc_finish();   /* the frames that read the mirrors */
         for (int i = 0; i < c->layers + (ch->mtp_on ? 1 : 0); i++) {
             if (!q38cc_attn_at(c, i)) continue;
-            cc_free(ch->kc[i]); cc_free(ch->vc[i]); cc_free(ch->ik[i]);
-            ch->kc[i] = ch->vc[i] = ch->ik[i] = NULL;
+            cc_free(ch->kc[i]); cc_free(ch->vc[i]); cc_free(ch->ik[i]); cc_free(ch->pk[i]);
+            ch->kc[i] = ch->vc[i] = ch->ik[i] = ch->pk[i] = NULL;
         }
+        cc_free(ch->qsc); ch->qsc = NULL;   /* the QSA scores' rows, at the new capacity below */
         size_t fr = 0, tot = 0;
         if (!coli_cuda_mem_info(ch->dev, &fr, &tot)) fr = 0;
         const size_t keep = (size_t)512 << 20;   /* the chain's buffers that grow with a chunk, the driver's own */
@@ -1014,7 +1016,7 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
     int a = 0;
     for (int i = 0; i < c->layers + (ch->mtp_on ? 1 : 0); i++) {
         if (!q38cc_attn_at(c, i)) continue;
-        if (!grow) { cc_free(ch->kc[i]); cc_free(ch->vc[i]); cc_free(ch->ik[i]); }
+        if (!grow) { cc_free(ch->kc[i]); cc_free(ch->vc[i]); cc_free(ch->ik[i]); cc_free(ch->pk[i]); ch->pk[i] = NULL; }
         ch->kv_valid[i] = ch->pk_valid[i] = 0;
         if (a >= from_free && carved) {
             char *base = carved + (size_t)(a - from_free) * per;
@@ -1024,7 +1026,7 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
             ch->vc[i] = cc_buf((size_t)kvo * want * (ch->kvh ? 2 : 4), CC_DEV);
             ch->ik[i] = cc_buf((size_t)c->idx_dim * want * 4, CC_DEV);
         }
-        if (!ch->pk[i]) ch->pk[i] = cc_buf((size_t)c->idx_dim * nbmax * 4, CC_DEV);   /* pooled keys: the host's capacity once */
+        ch->pk[i] = cc_buf((size_t)c->idx_dim * nbmax * 4, CC_DEV);   /* pooled keys, at the mirrors' capacity */
         a++;
         if (!ch->kc[i] || !ch->vc[i] || !ch->ik[i] || !ch->pk[i]) {
             if (grow) fprintf(stderr, "[chain] qwen38: device memory for the K/V mirrors at %d positions refused; the per-matrix path\n", want);
@@ -1032,6 +1034,10 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
         }
     }
     ch->cap = want;
+    if (ch->rows > 0 && !cc_reserve(&ch->qsc, (size_t)ch->rows * 2 * (size_t)nbmax * 4, CC_DEV)) {   /* the chunk's QSA scores */
+        fprintf(stderr, "[chain] qwen38: device memory for the QSA scores at %d positions refused; the per-matrix path\n", want);
+        q38cc_mirror_free(ch, c); return 0;
+    }
     return 1;
 }
 static int q38cc_scratch(Q38CChain *ch, Model *m, int rows) {
