@@ -2019,9 +2019,9 @@ static int bd_gemv_batch_launch(const BdBatch &P, int n, int fmt, const bd_u32 *
  * 2 CC_EW_HC_INJ 2 * sigmoid(v / fc) */
 struct BdMulti { const bd_u32 *W[BD_MULTI_MAX]; float *y[BD_MULTI_MAX]; int O[BD_MULTI_MAX], b0[BD_MULTI_MAX + 1], n;
                  int ep[BD_MULTI_MAX]; float fc[BD_MULTI_MAX]; };
-template <int T, int NR, int NW>
+template <int T, int NR, int NW, bool GQ = true>
 __global__ static void __launch_bounds__(NW * 32) bd_gemv_i8_mk(BdMulti P, const bd_u32 *__restrict__ tab, int I, int rowWords, int S,
-                                                                int nr, int lpr, const uint4 *__restrict__ gq) {
+                                                                int nr, int lpr, const uint4 *__restrict__ gq, const float *__restrict__ x) {
     COLI_PDL_WAIT();
     extern __shared__ uint4 bd_sm4[];
     BdTabs tb = bd_tables_fill<T>(reinterpret_cast<bd_u32 *>(bd_sm4), tab);
@@ -2032,10 +2032,20 @@ __global__ static void __launch_bounds__(NW * 32) bd_gemv_i8_mk(BdMulti P, const
     const int O = P.O[m], bx = (int)blockIdx.x - P.b0[m], nbx = P.b0[m + 1] - P.b0[m];
     const int s0 = (int)blockIdx.y * nr, nrow = min(nr, S - s0);
     const int nb = I / 32, qr = bd_xq_row(I);
-    const float *gdx = reinterpret_cast<const float *>(gq + (size_t)S * qr);
-    const int *gxs = reinterpret_cast<const int *>(gdx + (size_t)S * nb);
-    const BdX X = {gq + (size_t)s0 * qr, gdx + (size_t)s0 * nb, gxs + (size_t)s0 * 2 * nb, qr, nb};
-    __syncthreads();   /* the tables */
+    BdX X;
+    if (GQ) {   /* x quantized once for every block (bdx_quant_k) */
+        const float *gdx = reinterpret_cast<const float *>(gq + (size_t)S * qr);
+        const int *gxs = reinterpret_cast<const int *>(gdx + (size_t)S * nb);
+        X = {gq + (size_t)s0 * qr, gdx + (size_t)s0 * nb, gxs + (size_t)s0 * 2 * nb, qr, nb};
+    } else {    /* each block's rows of x quantized in its shared memory, as bd_gemv_i8_k's blocks do: the same bits */
+        constexpr int TW = bd_tab_words(T);
+        uint4 *xq = bd_sm4 + TW / 4;
+        float *dx = reinterpret_cast<float *>(xq + nr * qr);
+        int *xs = reinterpret_cast<int *>(dx + nr * nb);
+        bdx_quant(x + (size_t)s0 * I, nrow, I, xq, dx, xs);
+        X = {xq, dx, xs, qr, nb};
+    }
+    __syncthreads();   /* the tables, and the quantized rows */
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int rps = 32 / lpr, sub = lane / lpr, ln = lane % lpr;
     const int stride = nbx * NW * rps, steps = I / 32;
@@ -2074,11 +2084,22 @@ static int bd_gemv_multi_t(BdMulti P, const bd_u32 *tab, const float *x, int I, 
         P.b0[k] = tot; tot += bx;
     }
     P.b0[P.n] = tot;
+    const dim3 g((unsigned)tot, (unsigned)((S + nr - 1) / nr));
+    /* eight-warp blocks over rows of 4096 inputs or fewer quantize x themselves (no bdx_quant_k launch: DeltaNet's qkv,
+     * z, b and a, an attention's q, k and v, as their single GEMVs did); two-warp blocks and wider rows read it
+     * quantized once */
+    const size_t smx = bd_gemv_i8_smem(T, I, nr);
+    if (nw == 8 && I <= 4096 && smx <= smem_max) {
+#define BD_MKS(NR_) do { static unsigned raised; bd_smem_raise((const void *)bd_gemv_i8_mk<T, NR_, 8, false>, smx, smem_max, &raised); \
+        coli_launch(bd_gemv_i8_mk<T, NR_, 8, false>, g, 256, smx, st, P, tab, I, rowWords, S, nr, lpr, (const uint4 *)nullptr, x); } while (0)
+        if (nr > 1) BD_MKS(BD_GEMV_NR); else BD_MKS(1);
+#undef BD_MKS
+        return 1;
+    }
     const uint4 *gq = bd_xq_quant(x, S, I, st);
     if (!gq) return 0;
-    const dim3 g((unsigned)tot, (unsigned)((S + nr - 1) / nr));
 #define BD_MK(NR_, NW_) do { static unsigned raised; bd_smem_raise((const void *)bd_gemv_i8_mk<T, NR_, NW_>, sm, smem_max, &raised); \
-        coli_launch(bd_gemv_i8_mk<T, NR_, NW_>, g, NW_ * 32, sm, st, P, tab, I, rowWords, S, nr, lpr, gq); } while (0)
+        coli_launch(bd_gemv_i8_mk<T, NR_, NW_>, g, NW_ * 32, sm, st, P, tab, I, rowWords, S, nr, lpr, gq, x); } while (0)
     if (nr > 1) { if (nw == 2) BD_MK(BD_GEMV_NR, 2); else BD_MK(BD_GEMV_NR, 8); }
     else { if (nw == 2) BD_MK(1, 2); else BD_MK(1, 8); }
 #undef BD_MK
