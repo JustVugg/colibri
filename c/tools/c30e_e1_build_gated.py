@@ -21,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 from c30e_e1_memory import DarwinMemory, run_monitored
+import c30e_e1_resource_policy as resource_policy
 
 OMP = Path("/opt/homebrew/opt/libomp")
 SOURCES = {
@@ -76,7 +77,11 @@ def main():
     if not (OMP / "include/omp.h").is_file() or not (OMP / "lib/libomp.dylib").is_file():
         ap.error("Homebrew libomp is required")
     before, procs = host(), stale()
-    admitted = before["free"] >= 40 and before["swap"] <= 3400 and not procs
+    with resource_policy.pressure_observation() as observation:
+        gate, selection = resource_policy.select(
+            "fixture", host, observation)
+        selected_pressure = observation.state
+    admitted = gate is not None and not procs
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
            "HOME": os.environ.get("HOME", "/Users/creemac"), "LANG": "C"}
     result = {
@@ -92,7 +97,8 @@ def main():
                      text=True, check=True, timeout=10).stdout.splitlines()[0]
                      for name in ("clang", "clang++")},
         "admission": {"ok": admitted, "free_pct": before["free"], "swap_mib": before["swap"],
-                      "stale": procs, "gate": "free>=40%, swap<=3400MiB, no qwen36 process",
+                      "stale": procs, "policy": selection, "pressure_state": selected_pressure,
+                      "gate": gate["name"] if gate else None,
                       "build_timeout_s": BUILD_TIMEOUT,
                       "fixture_run_timeout_s": 30},
         "source_sha256": {name: sha(p) for name, p in SOURCES.items()},
@@ -114,8 +120,10 @@ def main():
         argv = [str(x) for x in cmd]
         monitor = run_monitored(argv, env=env, log=stepdir / "stdout.log",
                                 observations=stepdir / "memory.jsonl", arm=f"build-{name}",
-                                timeout=timeout, interval=0.5, swap_growth=256,
-                                admission_swap=3400)
+                                timeout=timeout, interval=0.5,
+                                swap_growth=gate["swap_growth"],
+                                swap_limit=gate.get("swap_limit"),
+                                admission_swap=gate["admission_swap"], policy=gate)
         result["steps"].append({"name": name, "command": argv, "monitor": monitor})
         save()
         if monitor["exit"] != 0 or monitor["stop"]:
@@ -174,7 +182,9 @@ def main():
     gate_monitor = run_monitored([str(out / "qwen36-ordinary-check")], env=iso_env,
                                  log=iso / "stdout.log", observations=iso / "memory.jsonl",
                                  arm="ordinary-gate-isolation", timeout=30, interval=0.5,
-                                 swap_growth=256, admission_swap=3400)
+                                 swap_growth=gate["swap_growth"],
+                                 swap_limit=gate.get("swap_limit"),
+                                 admission_swap=gate["admission_swap"], policy=gate)
     result["gate_isolation"] = {
         "monitor": gate_monitor,
         "stdout": (iso / "stdout.log").read_text(errors="replace"),

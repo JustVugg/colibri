@@ -283,7 +283,16 @@ class AccountingControls(unittest.TestCase):
         line = ("[qwen36 c30e-e1-d3] phase=prefill layer=0 expert=0 rows=2 "
                 "matrices=2 inner=1 commands=1 dispatches=2 submitted_units=4 "
                 "completed_units=4 published_units=4 consumed_units=4 cpu_fallback_units=0")
-        text = self.text.replace("[qwen36 iq2] requested=1", line + "\n[qwen36 iq2] requested=1")
+        def insert_before(marker):
+            return self.text.replace(marker, line + "\n" + marker)
+
+        text = insert_before("C30E_MEM 5 123 prefill_complete -")
+        after_prefill = text.replace(line + "\nC30E_MEM 5 123 prefill_complete -",
+                                     "C30E_MEM 5 123 prefill_complete -\n" + line)
+        during_decode = text.replace(line + "\nC30E_MEM 5 123 prefill_complete -",
+                                     "C30E_MEM 5 123 prefill_complete -\n")
+        during_decode = during_decode.replace("C30E_MEM 6 123 decode -",
+                                              "C30E_MEM 6 123 decode -\n" + line)
         for shape in ({"end": 64, "rows": 64}, {"end": 192, "rows": 1}):
             with self.subTest(shape=shape):
                 self.core["shape"] = shape
@@ -291,11 +300,12 @@ class AccountingControls(unittest.TestCase):
                 self.assertTrue(result["qualified"], result["problems"])
                 self.assertEqual(result["gathered_d3"]["total_consumed_units"], 4)
                 for label, bad in (
-                    ("missing", text.replace(line + "\n", "")),
+                    ("missing", self.text),
                     ("duplicate", text.replace(line + "\n", line + "\n" + line + "\n")),
                     ("inconsistent", text.replace("consumed_units=4", "consumed_units=2")),
-                    ("misplaced", text.replace("[qwen36] KV cache:",
-                                               line + "\n[qwen36] KV cache:")),
+                    ("before_prefill", insert_before("C30E_MEM 4 123 prefill -")),
+                    ("after_prefill_complete", after_prefill),
+                    ("during_decode", during_decode),
                 ):
                     with self.subTest(label=label):
                         verdict = self.parse(bad)

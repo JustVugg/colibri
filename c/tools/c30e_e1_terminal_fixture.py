@@ -9,6 +9,7 @@ from pathlib import Path
 
 from c30e_e1_memory import run_monitored
 from c30e_e1_resource_runner import digest, free_pct, git_head, swap_mib
+import c30e_e1_resource_policy as resource_policy
 
 REPO = Path(__file__).resolve().parents[2]
 OMP = Path("/opt/homebrew/opt/libomp").resolve()
@@ -57,10 +58,15 @@ def main():
                  ("qwen36", "c30e-iq2-terminal", "c30e-iq2-pre-submit",
                   "c30e-iq2-dense-refusal", "c30e-iq2-overhead",
                    "c30e-iq2-profile"))]
-    admitted = free is not None and swap is not None and free >= 40 and swap <= 3400 and not stale
+    with resource_policy.pressure_observation() as observation:
+        gate, selection = resource_policy.select(
+            "fixture", lambda: {"free": free_pct(), "swap": swap_mib()}, observation)
+        selected_pressure = observation.state
+    admitted = gate is not None and not stale
     manifest = {
         "base_git_head": git_head(),
-        "admission": {"ok": admitted, "free_pct": free, "swap_mib": swap, "stale": stale},
+        "admission": {"ok": admitted, "free_pct": free, "swap_mib": swap, "stale": stale,
+                      "policy": selection, "pressure_state": selected_pressure},
         "environment": env,
         "tracked_diff": "source.patch",
         "clang": capture("clang", "--version"),
@@ -154,12 +160,15 @@ def main():
 
     log, observations = out / "fixture.log", out / "memory.jsonl"
     manifest["launch"] = [str(exe)]
-    manifest["contract"] = {"timeout_s": 30, "interval_s": 0.5, "admission_swap_mib": 3400,
-                            "max_swap_growth_mib": 256}
+    manifest["contract"] = {"timeout_s": 30, "interval_s": 0.5,
+                            "admission_swap_mib": gate["admission_swap"],
+                            "max_swap_growth_mib": gate["swap_growth"],
+                            "policy": gate["name"]}
     save()
     memory = run_monitored(manifest["launch"], env=env, log=log, observations=observations,
                             arm=f"iq2-{args.fixture}-fixture", timeout=30,
-                            swap_growth=256, admission_swap=3400)
+                            swap_growth=gate["swap_growth"], swap_limit=gate.get("swap_limit"),
+                            admission_swap=gate["admission_swap"], policy=gate)
     if args.fixture == "terminal":
         expected_lines = [
             f"TERMINAL {name} submitted_pending=1 completed=1 device_errors=0 releases={releases} "

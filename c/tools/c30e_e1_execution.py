@@ -137,7 +137,10 @@ def execution_evidence(log, monitor, core, binding):
         bounds = None
     else:
         indices = {name: i for i, _, _, name in markers}
+        # Cumulative accounting is read after prefill completion; path-specific
+        # gathered D3 records must be emitted inside the prefill phase itself.
         bounds = (indices["prefill_complete"], indices["teardown"])
+        d3_bounds = (indices["prefill"], indices["prefill_complete"])
 
     def record(tag, interval):
         entries = [(i, line[len(tag):].strip()) for i, line in enumerate(lines) if line.startswith(tag)]
@@ -172,7 +175,7 @@ def execution_evidence(log, monitor, core, binding):
                         ("submitted_units", "completed_units", "published_units", "consumed_units")) or
                     record_fields["cpu_fallback_units"] != 0):
                 problems.append(f"gathered D3 accounting conservation failed at line {line_number}")
-            if bounds and not (bounds[0] < line_number - 1 < bounds[1]):
+            if not (d3_bounds[0] < line_number - 1 < d3_bounds[1]):
                 problems.append(f"gathered D3 record outside prefill interval at line {line_number}")
             identity = tuple(sorted(record_fields.items()))
             if identity in seen_d3:

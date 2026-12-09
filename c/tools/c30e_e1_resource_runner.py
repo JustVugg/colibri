@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 
 from c30e_e1_memory import run_monitored
+import c30e_e1_resource_policy as resource_policy
 
 C = Path(__file__).resolve().parents[1]
 REPO = C.parent
@@ -92,7 +93,11 @@ def main():
     proc_check = subprocess.run(["ps", "-axo", "pid,command"], capture_output=True,
                                 text=True, timeout=10).stdout
     stale = [ln for ln in proc_check.splitlines() if "qwen36" in ln and "grep" not in ln]
-    admitted = (f0 is not None and f0 >= 40 and s0 is not None and s0 <= 3400 and not stale)
+    with resource_policy.pressure_observation() as observation:
+        gate, selection = resource_policy.select(
+            "fixture", lambda: {"free": free_pct(), "swap": swap_mib()}, observation)
+        selected_pressure = observation.state
+    admitted = gate is not None and not stale
     result = {
         "purpose": "diagnostic resource-phase separation; not E1 qualification",
         "run_id": args.run_id,
@@ -100,8 +105,9 @@ def main():
         "platform": {"system": platform.system(), "release": platform.release(),
                      "machine": platform.machine(), "python": sys.version.split()[0]},
         "admission": {"ok": admitted, "free_pct": f0, "swap_mib": s0,
-                      "gate": "free>=40%, swap<=3400MiB (fixture), no qwen36 process",
-                      "full_target_gate_unchanged": "free>=40%, swap<=2600MiB"},
+                      "policy": selection, "pressure_state": selected_pressure,
+                      "gate": gate["name"] if gate else None,
+                      "strict_profiles_unchanged": True},
         "config": {"cpu_mib": args.cpu_mib, "map_mib": args.map_mib,
                    "elems": args.elems, "iters": args.iters, "touch": args.touch,
                    "timeout_s": args.timeout},
@@ -149,7 +155,10 @@ def main():
         observations = outdir / "memory.jsonl"
         memory = run_monitored([str(exe)], env=env, log=log, observations=observations,
                                arm="resource-fixture", timeout=args.timeout,
-                               interval=args.memory_interval, swap_growth=256, admission_swap=3400)
+                               interval=args.memory_interval,
+                               swap_growth=gate["swap_growth"],
+                               swap_limit=gate.get("swap_limit"),
+                               admission_swap=gate["admission_swap"], policy=gate)
         result["memory"] = memory
         result["phase_lines"] = log.read_text().splitlines()
         result["phases"] = [event for event in map(json.loads, observations.read_text().splitlines())

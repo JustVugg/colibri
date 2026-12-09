@@ -40,11 +40,10 @@ from c30e_e1_observation_profile import (
     CPU, FIXED, INFRA, METAL, check as profile_check,
 )
 from c30e_e1_qual_capture import expected_size, preflight, validate
+import c30e_e1_resource_policy as resource_policy
 
-FIXTURE_GATE = {"admission_free": 40, "admission_swap": 3400,
-                "stop_free": 20, "swap_growth": 256, "timeout": 30}
-TARGET_GATE = {"admission_free": 40, "admission_swap": 2600,
-               "stop_free": 20, "swap_limit": 2900, "timeout": 120}
+FIXTURE_GATE = resource_policy.STRICT_FIXTURE
+TARGET_GATE = resource_policy.STRICT_TARGET
 STALE_NAMES = ("qwen36", "c30e-e1-supervised", "c30e-iq2-", "brewer", "serve_one_turn")
 # Exact interpreter for the already approved Darwin target host. Never select
 # it from PATH: the system Python 3.9 lacks os.waitid and cannot contain a
@@ -148,26 +147,16 @@ def host():
         native.close()
 
 
-def admission_ok(values, gate, stale):
+def admission_ok(values, gate, stale, pressure_state=None):
     """Pure admission decision; negative inputs never relax the gate."""
-    if not stale and values.get("free") is not None and values.get("swap") is not None:
-        return values["free"] >= gate["admission_free"] and \
-            values["swap"] <= gate["admission_swap"]
-    return False
+    return resource_policy.admission_pass(values, gate, stale, pressure_state)
 
 
-def stop_reason(values, baseline, gate):
+def stop_reason(values, baseline, gate, pressure_state=None, warn_since=None):
     """Pure stop decision for a host reading; mirrors the monitor thresholds."""
-    if values.get("free") is None or values.get("swap") is None or \
-       baseline.get("swap") is None:
-        return "missing safety readings"
-    if values["free"] < 20:
-        return f"free<20% ({values['free']}%)"
-    if "swap_growth" in gate and values["swap"] - baseline["swap"] > gate["swap_growth"]:
-        return f"swap increase>{gate['swap_growth']}MiB"
-    if "swap_limit" in gate and values["swap"] > gate["swap_limit"]:
-        return f"absolute swap>{gate['swap_limit']}MiB ({values['swap']})"
-    return None
+    reason, _ = resource_policy.execution_stop(
+        values, baseline, gate, pressure_state or "unknown", warn_since)
+    return reason
 
 
 def rank_margin_ok(margin, bound):
@@ -463,8 +452,13 @@ def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path, runtime
 
     try:
         before, stale, st0 = host(), stale_processes(), status()
-        gate = core["gate"]
-        admitted = admission_ok(before, gate, stale)
+        kind = "target" if args.mode == "target" else "fixture"
+        with resource_policy.pressure_observation() as observation:
+            selected_gate, selection = resource_policy.select(kind, host, observation)
+            selected_pressure = observation.state
+        gate = selected_gate or core["gate"]
+        admitted = selected_gate is not None and admission_ok(before, gate, stale,
+                                                              selected_pressure)
         result = {"purpose": "supervised E1 capture arm; control mode is model-free",
                   "run_id": run_id, "campaign": str(campaign),
                   "campaign_id": core["campaign_id"], "mode": args.mode, "core": core,
@@ -484,7 +478,8 @@ def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path, runtime
                                  "binary_sha256": sha256(core["binary"]),
                                  "snapshot_sha256": snapshot_digest(core["snapshot"])},
                   "prelaunch": {"admission": admitted, "free_pct": before["free"],
-                                "swap_mib": before["swap"], "stale_processes": stale},
+                                "swap_mib": before["swap"], "stale_processes": stale,
+                                "policy": selection, "pressure_state": selected_pressure},
                   "command": [str(x) for x in core["argv"]],
                   "contract": {"timeout_s": gate["timeout"], "interval_s": 0.5,
                                "admission_swap_mib": gate["admission_swap"],
@@ -519,6 +514,7 @@ def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path, runtime
                                 interval=0.5, swap_growth=gate.get("swap_growth"),
                                 swap_limit=gate.get("swap_limit"),
                                 admission_swap=gate["admission_swap"],
+                                policy=gate,
                                 stop_on_log=device_error_line if args.mode == "target" else None)
         result["engine_started"] = monitor["cleanup"]["launched"]
         result["monitor"] = monitor
@@ -586,7 +582,8 @@ def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path, runtime
             problems.extend(observed["problems"])
         after, stale_end, st1 = host(), stale_processes(), status()
         result["resource_after"] = {"free_pct": after["free"], "swap_mib": after["swap"]}
-        post_stop = stop_reason(after, monitor["baseline"], gate)
+        post_stop = stop_reason(after, monitor["baseline"], gate,
+                                monitor.get("pressure", {}).get("state"))
         result["post_arm_stop_check"] = post_stop
         if post_stop:
             problems.append(f"post-arm stop check: {post_stop}")
