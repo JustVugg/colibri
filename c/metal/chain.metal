@@ -2169,11 +2169,11 @@ kernel void vkc_dsv4(device const float *b0 [[buffer(0)]], device const float *b
             if (j < lens && (mr <= 0 || l3[mb + j] != 0)) {
                 int kb = ko + j * kr;
                 float tot = 0.0f;
-                for (int h = 0; h < IH; h++) {
+                for (int h = 0; h < IH; h++) {   // fused as mode 10 writes them, so a decode row (mode 3) gets a prompt row's bits
                     float d = 0.0f;
-                    if (m == 3) for (int i = 0; i < ID; i++) d += sm[h * ID + i] * b2[kb + i];
-                    else for (int i = 0; i < ID; i++) d += b0[qb + h * ID + i] * b2[kb + i];
-                    if (d > 0.0f) tot += d * sm[wo + h];
+                    if (m == 3) for (int i = 0; i < ID; i++) d = fma(sm[h * ID + i], b2[kb + i], d);
+                    else for (int i = 0; i < ID; i++) d = fma(b0[qb + h * ID + i], b2[kb + i], d);
+                    if (d > 0.0f) tot = fma(d, sm[wo + h], tot);
                 }
                 v = tot;
             }
