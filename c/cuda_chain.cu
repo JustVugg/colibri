@@ -5124,6 +5124,27 @@ __global__ static void cc_hcapply4_k(float *__restrict__ y, const float *__restr
     yv.x += av * bv.x; yv.y += av * bv.y; yv.z += av * bv.z; yv.w += av * bv.w;
     *reinterpret_cast<float4 *>(y + p.y_off + i) = yv;
 }
+/* CC_EW_COMBINE_HC_APPLY four elements a thread (cc_hcapply4_k's layout): each element cc_ew_k's op 14, the same
+ * expressions (the same contractions, the same bits), the row's gate once */
+__global__ static void cc_combapply4_k(float *__restrict__ y, const float *__restrict__ a, const float *__restrict__ b,
+                                       const float *__restrict__ c, const float *__restrict__ e, CcEw p) {
+    COLI_PDL_WAIT();
+    const long long i = ((long long)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i >= p.n) return;
+    const int W = p.C * p.D;
+    const int r = (int)(i / W), rem = (int)(i - (long long)r * W), k = rem / p.D, d = rem - k * p.D;
+    float4 t = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (p.flags & 1) t = *reinterpret_cast<const float4 *>(b + p.b_off + r * p.D + d);
+    if (p.flags & 2) {
+        const float g = (p.flags & 4) ? cc_sig(e[p.e_off + r * p.e_row]) : 1.f;
+        const float4 cv = *reinterpret_cast<const float4 *>(c + p.c_off + r * p.D + d);
+        t.x = t.x + g * cv.x; t.y = t.y + g * cv.y; t.z = t.z + g * cv.z; t.w = t.w + g * cv.w;
+    }
+    const float av = a[p.a_off + r * p.C + k];
+    float4 yv = *reinterpret_cast<float4 *>(y + p.y_off + i);
+    yv.x += av * t.x; yv.y += av * t.y; yv.z += av * t.z; yv.w += av * t.w;
+    *reinterpret_cast<float4 *>(y + p.y_off + i) = yv;
+}
 static int cc_ew(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *p) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
     if (!c || !y || !p || p->n < 1) return 0;
@@ -5156,6 +5177,11 @@ static int cc_ew(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *
         !((uintptr_t)y->d & 15) && !((uintptr_t)b->d & 15)) {
         coli_launch(cc_hcapply4_k, grid1((size_t)p->n / 4, 256), 256, 0, c->stream, fpw(y), fp(a), fp(b), *p);
         return launched(c, "hc apply");
+    }
+    if (vec && p->op == CC_EW_COMBINE_HC_APPLY && p->n % 4 == 0 && p->D % 4 == 0 && p->y_off % 4 == 0 && !((uintptr_t)y->d & 15) &&
+        (!(p->flags & 1) || (p->b_off % 4 == 0 && !((uintptr_t)b->d & 15))) && (!(p->flags & 2) || (p->c_off % 4 == 0 && !((uintptr_t)cb->d & 15)))) {
+        coli_launch(cc_combapply4_k, grid1((size_t)p->n / 4, 256), 256, 0, c->stream, fpw(y), fp(a), fp(b), fp(cb), fp(e), *p);
+        return launched(c, "combine and hc apply");
     }
     coli_launch(cc_ew_k, grid1((size_t)p->n, 256), 256, 0, c->stream, fpw(y), fp(a), fp(b), fp(cb), fp(e), *p);
     return launched(c, "ew");
