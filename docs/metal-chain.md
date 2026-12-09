@@ -39,12 +39,13 @@ and the CPU side runs on one thread.
   (Qwen4 on the VM: 5.4 tok/s with the tier, 8.5-9.2 without).
   `COLI_VK_TIER_DECODE` sets it.
 - **MTP drafts** stay on with the chain on Metal.
-- **DeepSeek V4**: its routed experts stay on the CPU (the tier has no device
-  form of V4's expert activation on Metal yet), the chain runs its layers. The
-  matrices the host keeps (the router, the compressor's rows for the CPU's own
-  steps) stay on the CPU too unless `COLI_VK_DENSE=1`.
+- **DeepSeek V4**: its routed experts (MXFP4) run on the tier with V4's own
+  activation (bf16 roundings, the route weight, E4M3 in blocks of 128 before
+  down). The matrices the host keeps (the router, the compressor's rows for the
+  CPU's own steps) stay on the CPU unless `COLI_VK_DENSE=1`.
 - **Block types** on the GPU: Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4 and
-  NVFP4 (Inkling-2's experts). The kernels decode them with the CPU's exact
+  NVFP4 (Inkling-2's experts); per-row int8, int4, MXFP4 (DeepSeek V4's and Kimi
+  K3's experts), FP8 E4M3, bf16, f16 and f32. The kernels decode them with the CPU's exact
   decoders' operations.
 - **Expert reads**: a GGUF expert's read bypasses the page cache
   (`F_NOCACHE`, `Q38_DIRECT`). Without that, every expert in the RAM cache was
