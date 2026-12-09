@@ -166,7 +166,8 @@ def stop_reason(values, baseline, gate, pressure_state=None, warn_since=None, pr
 
 def observer_cleanup_problem(monitor):
     cleanup = monitor.get("observer_cleanup")
-    if cleanup is not None and not cleanup.get("cleanup_verified"):
+    if not isinstance(cleanup, dict) or not all(cleanup.get(k) is True for k in (
+            "closed", "cancel_observed", "callback_lifetime_verified", "cleanup_verified")):
         return "observer cancellation or callback lifetime not verified"
     return None
 
@@ -232,12 +233,18 @@ def resolve_campaign_policy(ledger, kind, host, pressure, persist):
             ledger["resource_policy"] = {
                 "kind": kind, "gate": gate, "decision": decision,
                 "frozen_at": "campaign", "campaign_frozen": True,
+                "observation_contract": "native-sysctl-dispatch-conservative-union-v1",
+                "policy_source_sha256": sha256(HERE / "c30e_e1_resource_policy.py"),
             }
             persist()
         return gate, decision
     if not isinstance(frozen, dict) or not isinstance(frozen.get("gate"), dict) \
             or not isinstance(frozen.get("decision"), dict):
         return None, {"reason": "malformed frozen campaign policy"}
+    if (frozen.get("kind") != kind or frozen.get("observation_contract") !=
+            "native-sysctl-dispatch-conservative-union-v1" or
+            frozen.get("policy_source_sha256") != sha256(HERE / "c30e_e1_resource_policy.py")):
+        return None, {"reason": "frozen campaign supervision contract mismatch"}
     return frozen["gate"], {**frozen["decision"], "campaign_frozen": True,
                             "reused_from": frozen.get("frozen_at")}
 
@@ -487,10 +494,14 @@ def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path, runtime
         with resource_policy.pressure_observation() as observation:
             selected_gate, selection = resolve_campaign_policy(
                 ledger, kind, host, observation, lambda: save(ledger_path, ledger))
-            selected_pressure = observation.state
+            selected_pressure = observation.state if observation.available else "unknown"
+        admission_cleanup = observation.close()
         gate = selected_gate or core["gate"]
         admitted = selected_gate is not None and admission_ok(before, gate, stale,
                                                               selected_pressure)
+        if gate.get("require_pressure_normal") and observer_cleanup_problem(
+                {"observer_cleanup": admission_cleanup}):
+            admitted = False
         result = {"purpose": "supervised E1 capture arm; control mode is model-free",
                   "run_id": run_id, "campaign": str(campaign),
                   "campaign_id": core["campaign_id"], "mode": args.mode, "core": core,
@@ -503,6 +514,7 @@ def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path, runtime
                   "compiler": {"clang": subprocess.run(["clang", "--version"],
                                capture_output=True, text=True, timeout=10).stdout.splitlines()[0]},
                   "provenance": {"runner_sha256": sha256(__file__),
+                                  "resource_policy_sha256": sha256(HERE / "c30e_e1_resource_policy.py"),
                                   "execution_parser_sha256": sha256(HERE / "c30e_e1_execution.py"),
                                  "profile_checker_sha256": sha256(HERE / "c30e_e1_observation_profile.py"),
                                  "memory_monitor_sha256": sha256(HERE / "c30e_e1_memory.py"),
@@ -511,13 +523,15 @@ def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path, runtime
                                  "snapshot_sha256": snapshot_digest(core["snapshot"])},
                   "prelaunch": {"admission": admitted, "free_pct": before["free"],
                                 "swap_mib": before["swap"], "stale_processes": stale,
-                                "policy": selection, "pressure_state": selected_pressure},
+                                "policy": selection, "pressure_state": selected_pressure,
+                                "observer_cleanup": admission_cleanup},
                   "command": [str(x) for x in core["argv"]],
                   "contract": {"timeout_s": gate["timeout"], "interval_s": 0.5,
                                "admission_swap_mib": gate["admission_swap"],
                                "stop": "free<20%, swap growth>256MiB (control) or absolute>2900MiB "
                                        "(target), missing readings, timeout, captured mismatch"},
                   "engine_started": False,
+                  "resource_policy_gate": dict(gate),
                   "structural_capture_valid": False, "effective_execution_qualified": None}
         save(outdir / "manifest.json", result)
         if not admitted:
@@ -541,6 +555,10 @@ def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path, runtime
             return 2
 
         log, obs = outdir / "arm.log", outdir / "memory.jsonl"
+        immediate_stale = stale_processes()
+        if immediate_stale:
+            abort_campaign(["process isolation failed immediately before launch", immediate_stale])
+            return 2
         monitor = run_monitored(core["argv"], env=core["env"], log=log, observations=obs,
                                 arm=f"e1-{args.mode}-{core['arm']}", timeout=gate["timeout"],
                                 interval=0.5, swap_growth=gate.get("swap_growth"),

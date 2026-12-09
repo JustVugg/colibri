@@ -142,7 +142,7 @@ class CampaignControls(unittest.TestCase):
         ledger, persisted = {}, []
 
         def host():
-            return {"free": 35, "swap": 4000}
+            return {"free": 35, "swap": 4000, "pressure_level": 1}
 
         gate, decision = resolve_campaign_policy(ledger, "target", host, Pressure(),
                                                  lambda: persisted.append(True))
@@ -163,12 +163,14 @@ class CampaignControls(unittest.TestCase):
 
     def test_observer_cleanup_must_be_verified(self):
         self.assertIsNone(observer_cleanup_problem(
-            {"observer_cleanup": {"cleanup_verified": True}}))
+            {"observer_cleanup": {"cleanup_verified": True, "closed": True,
+                                  "cancel_observed": True,
+                                  "callback_lifetime_verified": True}}))
         self.assertIn("observer", observer_cleanup_problem(
             {"observer_cleanup": {"cleanup_verified": False}}))
         self.assertIn("observer", observer_cleanup_problem(
             {"observer_cleanup": {"cancel_observed": True}}))
-        self.assertIsNone(observer_cleanup_problem({}))
+        self.assertIn("observer", observer_cleanup_problem({}))
 
     def test_lock_precedes_ledger_and_contender_does_not_write(self):
         self.ledger.write_text("unreadable ledger")

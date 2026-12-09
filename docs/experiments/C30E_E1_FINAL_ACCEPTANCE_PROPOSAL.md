@@ -1,5 +1,13 @@
 # C30e E1 — proposed final native acceptance matrix (for independent review)
 
+**Latest bounded recovery disposition (2026-12-09):** cross-campaign reuse
+was refused on retained evidence; fresh Option B stopped after two valid CPU
+prefill arms and a failed Metal prefill r1 at the unchanged sustained-WARN
+gate. Five further arms were not launched; end192/shared-KV checks remain
+blocked. Original ledger/lock unchanged. See
+[recovery results and binding](C30E_E1_RECOVERY_20261209.md).
+No further target execution; **E1 remains unqualified**.
+
 **Status: policy accepted in principle; the v4 campaign stopped after its first
 attempt, and the fresh v5 initial campaign is now complete.** E1 remains
 **unqualified**. The v5 authorization is spent; no further Colibri target

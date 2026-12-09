@@ -4,6 +4,7 @@ import copy
 import sys
 import unittest
 from unittest.mock import patch
+from unittest.mock import Mock
 
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[1] / "tools"))
 import c30e_e1_resource_policy as policy
@@ -11,6 +12,16 @@ from c30e_e1_memory import DarwinMemoryPressure, UnavailablePressure
 
 
 class ObserverControls(unittest.TestCase):
+    def test_callback_uses_source_handle_not_context(self):
+        observer = object.__new__(DarwinMemoryPressure)
+        observer._source = 1234
+        observer._lib = Mock()
+        observer._lib.dispatch_source_get_data.return_value = 2
+        observer.record_event = Mock()
+        observer._on_event(None)
+        observer._lib.dispatch_source_get_data.assert_called_once_with(1234)
+        observer.record_event.assert_called_once_with(2)
+
     def test_initial_state_is_a_validated_native_observation(self):
         observer = DarwinMemoryPressure()
         try:
@@ -72,6 +83,49 @@ class ObserverControls(unittest.TestCase):
 
 
 class PolicyControls(unittest.TestCase):
+    def setUp(self):
+        # Legacy boundary controls supply only free/swap. Give those controls
+        # an explicit NORMAL sampled observation; dedicated controls below
+        # exercise missing/unknown native samples without this adapter.
+        original = policy.combined_pressure_state
+        self.original_combined = original
+        adapter = patch.object(policy, "combined_pressure_state",
+                               side_effect=lambda v, s: original(
+                                   {"pressure_level": 1, **v}, s))
+        adapter.start()
+        self.addCleanup(adapter.stop)
+
+    def test_mandatory_sample_and_conservative_union(self):
+        self.assertEqual(self.original_combined({}, "normal"), "unknown")
+        self.assertEqual(self.original_combined({"pressure_level": 1}, None), "unknown")
+        for level, expected in ((None, "unknown"), (2, "warn"), (4, "critical"), (8, "unknown")):
+            self.assertEqual(self.original_combined(
+                {"pressure_level": level}, "normal"), expected)
+        self.assertEqual(self.original_combined({"pressure_level": 1}, "warn"), "warn")
+
+    def test_completed_warn_interval_is_latched(self):
+        gate = policy.relaxed_profile()
+        events = [{"state": "warn", "monotonic_ns": 10},
+                  {"state": "normal", "monotonic_ns": 5_000_000_010}]
+        verdict = policy.evaluate_execution(
+            {"free": 80, "swap": 0, "pressure_level": 1}, {"swap": 0},
+            gate, "normal", now=6_000_000_000, pressure_events=events,
+            pressure_available=True)
+        self.assertIn("sustained", verdict["reason"])
+        self.assertEqual(verdict["max_warn_ns"], 5_000_000_000)
+
+    def test_sysctl_warn_without_dispatch_and_live_loss(self):
+        events = [{"state": "warn", "source": "sampled_sysctl", "monotonic_ns": 10}]
+        values = {"free": 80, "swap": 0, "pressure_level": 2}
+        verdict = policy.evaluate_execution(
+            values, {"swap": 0}, policy.relaxed_profile(), "normal",
+            now=5_000_000_010, pressure_events=events, pressure_available=True)
+        self.assertIn("sustained", verdict["reason"])
+        verdict = policy.evaluate_execution(
+            dict(values, pressure_level=1), {"swap": 0}, policy.relaxed_profile(),
+            "normal", pressure_available=False)
+        self.assertIn("unavailable", verdict["reason"])
+
     def test_strict_profiles_are_unchanged(self):
         self.assertEqual(policy.STRICT_FIXTURE, {
             "name": "strict-fixture", "admission_free": 40, "admission_swap": 3400,
@@ -141,25 +195,28 @@ class PolicyControls(unittest.TestCase):
         gate["admission_swap"] = 4320
         gate["swap_limit"] = 4620
         baseline = {"swap": 4300}
-        reason, _ = policy.execution_stop({"free": 20, "swap": 4600}, baseline, gate, "normal")
+        reason, _ = policy.execution_stop({"free": 20, "swap": 4600}, baseline, gate, "normal",
+                                         pressure_available=True)
         self.assertIsNone(reason)
         for values, state, label in (
             ({"free": 19, "swap": 4600}, "normal", "free"),
             ({"free": 30, "swap": 4601}, "normal", "swap"),
             ({"free": 30, "swap": 4600}, "critical", "critical"),
         ):
-            reason, _ = policy.execution_stop(values, baseline, gate, state)
+            reason, _ = policy.execution_stop(values, baseline, gate, state, pressure_available=True)
             self.assertIsNotNone(reason, label)
         fast = dict(gate, warn_sustained_ns=1000)
         reason, since = policy.execution_stop({"free": 30, "swap": 4300}, baseline,
-                                              fast, "warn", now=1000)
+                                              fast, "warn", now=1000, pressure_available=True)
         self.assertIsNone(reason)
         self.assertEqual(since, 1000)
         reason, _ = policy.execution_stop({"free": 30, "swap": 4300}, baseline,
-                                          fast, "warn", warn_since=1000, now=2001)
+                                          fast, "warn", warn_since=1000, now=2001,
+                                          pressure_available=True)
         self.assertIn("sustained", reason)
         reason, since = policy.execution_stop({"free": 30, "swap": 4300}, baseline,
-                                              fast, "normal", warn_since=1000, now=2001)
+                                              fast, "normal", warn_since=1000, now=2001,
+                                              pressure_available=True)
         self.assertIsNone(reason)
         self.assertIsNone(since)
 
@@ -182,6 +239,7 @@ class PolicyControls(unittest.TestCase):
         values, baseline = {"free": 35, "swap": 4000}, {"swap": 4000}
         for state, available, expected in (
             ("unknown", True, "unavailable or unknown"),
+            ("normal", None, "unavailable or unknown"),
             ("warn", False, "unavailable or unknown"),
             ("normal", False, "unavailable or unknown"),
         ):

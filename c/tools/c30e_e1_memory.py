@@ -51,7 +51,7 @@ class DarwinMemoryPressure:
     """
     NORMAL, WARN, CRITICAL = 0x01, 0x02, 0x04
     FLAG_STATE = {NORMAL: "normal", WARN: "warn", CRITICAL: "critical"}
-    LEVEL_STATE = {1: "normal", 2: "warn", 4: "critical", 8: "critical"}
+    LEVEL_STATE = resource_policy.PRESSURE_LEVEL_STATE
 
     def __init__(self):
         if sys.platform != "darwin" or platform.system() != "Darwin":
@@ -71,6 +71,7 @@ class DarwinMemoryPressure:
         lib.dispatch_resume.argtypes = [C.c_void_p]
         lib.dispatch_source_cancel.argtypes = [C.c_void_p]
         lib.dispatch_release.argtypes = [C.c_void_p]
+        lib.dispatch_sync_f.argtypes = [C.c_void_p, C.c_void_p, C.c_void_p]
         self._lock = threading.Lock()
         self.events = []
         self._state = None
@@ -123,7 +124,12 @@ class DarwinMemoryPressure:
         return event
 
     def _on_event(self, source):
-        self.record_event(self._lib.dispatch_source_get_data(source) & 0x07)
+        # *_handler_f receives the source's context, not the source handle.
+        try:
+            self.record_event(self._lib.dispatch_source_get_data(self._source) & 0x07)
+        except Exception as exc:
+            self.error = f"dispatch callback failed: {exc!r}"
+            self.available = False
 
     def record_event(self, flags, at_ns=None):
         """Record a delivered event; callable by focused controls without pressure."""
@@ -157,7 +163,7 @@ class DarwinMemoryPressure:
             return dict(self._cleanup)
         cancel_observed = False
         lifetime_verified = False
-        if self.available:
+        if self._source:
             self._lib.dispatch_source_cancel(self._source)
             for _ in range(50):
                 if self._cancelled:
@@ -165,6 +171,10 @@ class DarwinMemoryPressure:
                 time.sleep(0.01)
             cancel_observed = bool(self._cancelled)
             if cancel_observed:
+                # A cancel callback setting a flag is not proof its ctypes
+                # trampoline has returned. Fence the private serial queue.
+                fence = C.CFUNCTYPE(None, C.c_void_p)(lambda context: None)
+                self._lib.dispatch_sync_f(self._queue, None, fence)
                 # Callbacks are kept referenced until after both releases.
                 self._lib.dispatch_release(C.c_void_p(self._source))
                 self._lib.dispatch_release(C.c_void_p(self._queue))
@@ -311,6 +321,24 @@ def run_monitored(cmd, *, env, log, observations, arm, timeout, interval=0.5,
             if owns_pressure:
                 closed = pressure.close()
                 result["observer_cleanup"] = closed
+                # Cancellation fences the final callbacks. Include transitions
+                # delivered after the last sample before accepting the verdict.
+                tail = [e for e in pressure.drain()
+                        if e.get("kind") == "pressure_transition"]
+                result["pressure"]["events"].extend(tail)
+                verdict = resource_policy.evaluate_execution(
+                    result["after"], result["baseline"], policy or {},
+                    result["pressure"]["state"],
+                    pressure_events=result["pressure"]["events"],
+                    pressure_available=result["pressure"]["available"],
+                    critical_seen=result["pressure"]["critical_seen"],
+                    max_warn_ns=result["pressure"]["max_warn_ns"])
+                result["stop"] = result["stop"] or verdict["reason"]
+                if policy and policy.get("require_pressure_normal") and not closed.get(
+                        "cleanup_verified"):
+                    result["stop"] = result["stop"] or "mandatory observer cleanup unverified"
+                for event in tail:
+                    output.write(json.dumps({"kind": "pressure", "event": event}) + "\n")
                 output.write(json.dumps({"kind": "observer_close", "monotonic_ns": monotonic_ns(),
                                          "arm": arm, **closed}, sort_keys=True) + "\n")
                 output.flush()
@@ -328,8 +356,7 @@ def _observe(native, host, cmd, env, writer, reader, output, arm, timeout, inter
     baseline, peaks, minimum_free = {}, {}, None
     pressure_state = pressure.state if pressure.available else "unknown"
     warn_since, pressure_transitions, pressure_events = None, [], []
-    critical_seen = False
-    pressure_available = pressure.available
+    critical_seen, max_warn_ns = False, 0
     engine_phases = []
     last, max_gap, sample_count, sample_cpu_ns = None, 0, 0, 0
     deadline_misses, max_sample_ns = 0, 0
@@ -391,6 +418,17 @@ def _observe(native, host, cmd, env, writer, reader, output, arm, timeout, inter
         if values.get("free") is None or values.get("swap") is None:
             emit("measurement_error", error="missing free percentage or swap")
             raise OSError("missing free percentage or swap")
+        # The sysctl pressure level is read on every sample independently of
+        # dispatch delivery. Record it as a timestamped native observation so
+        # WARN/CRITICAL are never lost when the callback stays quiet.
+        sampled_state = resource_policy.pressure_state_from_level(
+            values.get("pressure_level")) or "unknown"
+        sampled_event = {"kind": "pressure_sample", "monotonic_ns": start,
+                         "wall_ns": time.time_ns(), "state": sampled_state,
+                         "level": values.get("pressure_level"),
+                         "source": "sampled_sysctl"}
+        pressure_events.append(sampled_event)
+        emit("pressure", event=sampled_event)
         if not baseline:
             baseline = values
         processes = [native.process(p) for p in pids]
@@ -418,7 +456,7 @@ def _observe(native, host, cmd, env, writer, reader, output, arm, timeout, inter
         return values
 
     def resource_stop(values):
-        nonlocal warn_since, critical_seen
+        nonlocal warn_since, critical_seen, max_warn_ns
         if policy:
             gate = policy
         else:
@@ -427,11 +465,17 @@ def _observe(native, host, cmd, env, writer, reader, output, arm, timeout, inter
                 gate["swap_limit"] = swap_limit
             if swap_growth is not None:
                 gate["swap_growth"] = swap_growth
+        # Evaluate availability at the moment of the decision, never from a
+        # value cached at observer initialization.
+        available = pressure.available
+        state = pressure.state if available else "unknown"
         verdict = resource_policy.evaluate_execution(
-            values, baseline, gate, pressure_state, warn_since, monotonic_ns(),
-            pressure_events=pressure_events, pressure_available=pressure_available,
-            critical_seen=critical_seen)
-        warn_since, critical_seen = verdict["warn_since"], verdict["critical_seen"]
+            values, baseline, gate, state, warn_since, monotonic_ns(),
+            pressure_events=pressure_events, pressure_available=available,
+            critical_seen=critical_seen, max_warn_ns=max_warn_ns)
+        warn_since = verdict["warn_since"]
+        critical_seen = verdict["critical_seen"]
+        max_warn_ns = verdict["max_warn_ns"]
         return verdict["reason"]
 
     def checked_group():
@@ -446,8 +490,10 @@ def _observe(native, host, cmd, env, writer, reader, output, arm, timeout, inter
             for index in range(policy["pre_admission_samples"]):
                 if index:
                     time.sleep(policy["pre_admission_interval_s"])
-                readings.append(host())
-                states.append(pressure.state if pressure.available else "unknown")
+                reading = host()
+                readings.append(reading)
+                observed = pressure.state if pressure.available else "unknown"
+                states.append(resource_policy.combined_pressure_state(reading, observed))
                 absorb_pressure()
             swaps = [reading.get("swap") for reading in readings]
             valid = all(swap is not None for swap in swaps)
@@ -473,8 +519,11 @@ def _observe(native, host, cmd, env, writer, reader, output, arm, timeout, inter
     if not stop and (baseline["free"] < admission_free or baseline["swap"] > admission_limit):
         stop = "pre-launch admission fail"
     if not stop and policy and policy.get("require_pressure_normal") and (
-            not pressure.available or pressure.state != "normal"):
+            not pressure.available or resource_policy.combined_pressure_state(
+                baseline, pressure.state) != "normal"):
         stop = "native memory pressure not NORMAL at admission"
+    if not stop:
+        stop = resource_stop(baseline)
 
     if not stop:
         launch_time = monotonic_ns()
@@ -594,13 +643,14 @@ def _observe(native, host, cmd, env, writer, reader, output, arm, timeout, inter
                "interval_s": interval, "fast_loading": fast_loading,
                "resource_policy": policy["name"] if policy else "legacy-parameters",
                "pre_admission": pre_admission,
-               "pressure": {"available": pressure_available,
+                "pressure": {"available": pressure.available,
                             "initial_state": getattr(pressure, "_initial_state", None),
                             "state": pressure_state,
                             "transitions": pressure_transitions,
                             "events": pressure_events,
                             "critical_seen": critical_seen,
-                            "warn_since_ns": warn_since,
+                             "warn_since_ns": warn_since,
+                             "max_warn_ns": max_warn_ns,
                             "unavailable": getattr(pressure, "error", None)},
                "enforced_swap_limit_mib": resource_policy.relaxed_swap_limit(
                    baseline["swap"]) if policy and policy.get("dynamic_swap_limit")

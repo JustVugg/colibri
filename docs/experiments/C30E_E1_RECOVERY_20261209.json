@@ -1,0 +1,25 @@
+{
+  "disposition": "Option B stopped at first mandatory gate failure",
+  "E1_qualified": false,
+  "evidence_root": "/Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261209-synthetic-p2-v1/recovery-20261209-v1",
+  "imported_arms": [],
+  "launched_arms": 3,
+  "valid_arms": 2,
+  "failed_arm": "metal-prefill64-r1",
+  "stop": "sustained native memory pressure warn",
+  "unlaunched_arms": 5,
+  "shared_64_position_KV": "blocked: end192 group did not qualify",
+  "original_campaign_unchanged": true,
+  "original_ledger_sha256": "7a6fcc28d443453279d1c6b5f71125f8068e71a934609da7f7531df00eb12721",
+  "original_active_lock_sha256": "1357b0367d0b49850ead6938fb0e7177717800c843622795dbe4d983eaf4f346",
+  "artifacts_sha256": {
+    "reuse-revalidation.json": "e4435197c7c75ec0c90191e97cac26321248963bef59eb9cc997a24cb0c29347",
+    "recovery-binding.json": "dfe0e91ab6884652103939dacf1bad63db7d7b42fcd9d2682cb0635daa6cc0d4",
+    "final-launch-binding.json": "0e46967e709e5e7b2844e90e4852f00e879ac5644f00491bce0ad8dddf576991",
+    "campaign-results.json": "4ff7abf4da5d5747e972b2a2b80de16ecef7abf71cf4b62223c0f1d79190d111",
+    "campaign/campaign.json": "61eb1d3d9d4e2035ad45fafc4c6734a5a8af7c2078097102bf8030477410f4a8",
+    "evidence/cpu-prefill64-r1/manifest.json": "48d0b9687a2301e200ade0cd5c99eefd7d02193997cc41c4ec94e45a897f280c",
+    "evidence/cpu-prefill64-r2/manifest.json": "f7e80cd6c4852da5763e480177db1230d229bc6613b8b6df502e92ec3e0d06e7",
+    "evidence/metal-prefill64-r1/manifest.json": "92711a5e04cefe33d672f6222a9bdade10c6530599f4112257e145fe980d5aea"
+  }
+}

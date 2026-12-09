@@ -51,6 +51,36 @@ RELAXED_DARWIN = {
 FIXTURE_GATE = STRICT_FIXTURE
 TARGET_GATE = STRICT_TARGET
 
+# Two independent native mechanisms are retained. The libdispatch observer
+# delivers timestamped transitions; the host sampler reads the same kernel
+# pressure level by sysctl on every sample. Neither mechanism supersedes the
+# other: the conservative union of both decides every mandatory observation.
+PRESSURE_LEVEL_STATE = {1: "normal", 2: "warn", 4: "critical"}
+PRESSURE_SEVERITY = {"normal": 0, "warn": 1, "critical": 2}
+
+
+def pressure_state_from_level(level):
+    """Map a sampled native pressure level; unknown levels never imply NORMAL."""
+    return PRESSURE_LEVEL_STATE.get(level)
+
+
+def combined_pressure_state(values, observed_state):
+    """Conservative union of the sampled sysctl level and dispatch state.
+
+    Both mechanisms are mandatory for the relaxed policy. Missing or unknown
+    observations cannot be converted into NORMAL.
+    """
+    if not isinstance(values, dict):
+        values = {}
+    sampled = pressure_state_from_level(values.get("pressure_level"))
+    if sampled is None:
+        return "unknown"
+    if observed_state not in PRESSURE_SEVERITY:
+        return "unknown"
+    states = [state for state in (sampled, observed_state)
+              if state in PRESSURE_SEVERITY]
+    return max(states, key=lambda s: PRESSURE_SEVERITY[s]) if states else "unknown"
+
 
 def relaxed_swap_limit(baseline_swap):
     """Execution ceiling from the measured pre-launch baseline, capped at 4620 MiB."""
@@ -81,7 +111,8 @@ def admission_pass(values, gate, stale, pressure_state=None):
         return False
     if free < gate["admission_free"] or swap > gate["admission_swap"]:
         return False
-    return not gate.get("require_pressure_normal") or pressure_state == "normal"
+    state = combined_pressure_state(values, pressure_state)
+    return not gate.get("require_pressure_normal") or state == "normal"
 
 
 def stable_pre_admission(host, pressure=None, gate=None):
@@ -92,8 +123,10 @@ def stable_pre_admission(host, pressure=None, gate=None):
     for index in range(count):
         if index:
             time.sleep(interval)
-        readings.append(host())
-        states.append(pressure.state if pressure is not None and pressure.available else None)
+        reading = host()
+        readings.append(reading)
+        observed = pressure.state if pressure is not None and pressure.available else "unknown"
+        states.append(combined_pressure_state(reading, observed))
     swaps = [value.get("swap") for value in readings]
     frees = [value.get("free") for value in readings]
     valid = all(swap is not None for swap in swaps) and all(free is not None for free in frees)
@@ -120,11 +153,14 @@ def select(kind, host, pressure=None):
     if admission_pass(values, strict, []):
         return strict, {"selected": strict["name"], "reason": "strict admission passed",
                         "host": values, "pre_admission": None}
-    state = pressure.state if pressure is not None and pressure.available else None
+    observed = pressure.state if pressure is not None and pressure.available else "unknown"
+    state = combined_pressure_state(values, observed)
     if state != "normal":
         return None, {"selected": None,
                       "reason": "relaxed admission requires NORMAL native pressure; "
-                                f"observed {state!r}", "host": values, "pre_admission": None}
+                                f"observed {state!r}", "host": values,
+                      "dispatch_state": observed, "combined_state": state,
+                      "pre_admission": None}
     relaxed = relaxed_profile()
     # The relaxed ceiling is derived from the measured pre-launch baseline,
     # never from the configured admission maximum. The monitor re-derives it
@@ -146,25 +182,51 @@ def select(kind, host, pressure=None):
 
 def evaluate_execution(values, baseline, gate, pressure_state="unknown", warn_since=None,
                        now=None, pressure_events=(), pressure_available=None,
-                       critical_seen=False):
-    """Authoritative execution policy evaluation, shared by controls and monitor."""
+                       critical_seen=False, max_warn_ns=0):
+    """Authoritative execution policy evaluation, shared by controls and monitor.
+
+    Dispatch transitions and the per-sample sysctl level are both mandatory
+    native observations. Events are replayed in timestamp order so a CRITICAL
+    is latched and a WARN interval that starts or ends between samples keeps
+    its real duration. Completed intervals stay latched in ``max_warn_ns``.
+    """
     now = time.monotonic_ns() if now is None else now
-    state = pressure_state
-    saw_warn_event = False
-    for event in pressure_events:
-        event_state = event.get("state")
-        if event_state == "critical":
-            critical_seen = True
-        elif event_state == "warn":
-            saw_warn_event = True
-            if warn_since is None:
-                warn_since = int(event.get("monotonic_ns", now))
-        elif event_state == "normal":
-            warn_since = None
-        elif event_state in ("unknown", None):
-            state = "unknown"
-    if not saw_warn_event and state == "normal":
+    events = list(pressure_events or ())
+    if isinstance(values, dict) and "pressure_level" in values:
+        sampled = pressure_state_from_level(values.get("pressure_level"))
+        events.append({"state": sampled or "unknown", "monotonic_ns": now,
+                       "source": "sampled_sysctl"})
+    # Replay the retained history from its beginning. Each mechanism owns its
+    # own state: NORMAL from one cannot clear WARN from the other.
+    sources = {"dispatch": "normal" if events else pressure_state,
+               "sampled_sysctl": "normal"}
+    if events:
         warn_since = None
+    critical_seen = bool(critical_seen)
+    max_warn_ns = int(max_warn_ns or 0)
+    unknown_seen = False
+    state = pressure_state
+    for event in sorted(events, key=lambda e: e.get("monotonic_ns", now)):
+        event_state = event.get("state")
+        at_ns = int(event.get("monotonic_ns", now))
+        source = event.get("source", "dispatch")
+        sources[source] = event_state
+        unknown_seen |= event_state not in PRESSURE_SEVERITY
+        critical_seen |= event_state == "critical"
+        state = max((s for s in sources.values() if s in PRESSURE_SEVERITY),
+                    key=PRESSURE_SEVERITY.get, default="unknown")
+        if state == "warn":
+            if warn_since is None:
+                warn_since = at_ns
+        else:
+            if warn_since is not None:
+                max_warn_ns = max(max_warn_ns, at_ns - warn_since)
+            warn_since = None
+    state = combined_pressure_state(values, pressure_state)
+    if not events and state == "normal":
+        warn_since = None
+    if state == "warn" and warn_since is None:
+        warn_since = now
     limit = gate.get("swap_limit")
     if gate.get("dynamic_swap_limit") and baseline.get("swap") is not None:
         limit = relaxed_swap_limit(baseline["swap"])
@@ -178,21 +240,20 @@ def evaluate_execution(values, baseline, gate, pressure_state="unknown", warn_si
     elif limit is not None and values["swap"] > limit:
         reason = f"absolute swap>{limit}MiB ({values['swap']})"
     elif gate.get("require_pressure_normal"):
-        if pressure_available is False or state not in ("normal", "warn", "critical"):
+        if pressure_available is not True or unknown_seen or state not in PRESSURE_SEVERITY:
             reason = "native pressure unavailable or unknown"
         elif critical_seen or state == "critical":
             reason = "native memory pressure critical"
-        elif state == "warn":
-            if warn_since is None:
-                warn_since = now
-            elif now - warn_since >= gate["warn_sustained_ns"]:
-                reason = "sustained native memory pressure warn"
-    return {"reason": reason, "warn_since": warn_since,
-            "critical_seen": critical_seen, "swap_limit": limit,
-            "pressure_state": state}
+        elif max_warn_ns >= gate["warn_sustained_ns"] or (
+                state == "warn" and now - warn_since >= gate["warn_sustained_ns"]):
+            reason = "sustained native memory pressure warn"
+    return {"reason": reason, "warn_since": warn_since, "critical_seen": critical_seen,
+            "swap_limit": limit, "pressure_state": state, "max_warn_ns": max_warn_ns}
 
 
-def execution_stop(values, baseline, gate, pressure_state="unknown", warn_since=None, now=None):
+def execution_stop(values, baseline, gate, pressure_state="unknown", warn_since=None, now=None,
+                   pressure_available=None):
     """Compatibility wrapper over the authoritative evaluator."""
-    verdict = evaluate_execution(values, baseline, gate, pressure_state, warn_since, now)
+    verdict = evaluate_execution(values, baseline, gate, pressure_state, warn_since, now,
+                                 pressure_available=pressure_available)
     return verdict["reason"], verdict["warn_since"]
