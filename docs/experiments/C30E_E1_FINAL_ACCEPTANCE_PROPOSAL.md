@@ -27,6 +27,19 @@ settled valid before any end-192 arm. Evidence root:
 `c30e-e1-evidence/target-candidate-20261209-d3-v1` and
 `c30e-e1-evidence/target-matrix-20261209-synthetic-p2-v1/arms`.
 
+**Campaign stop record (2026-12-09).** Under the selected relaxed Darwin
+profile, three prefill arms qualified (`cpu-prefill64-r1/r2`,
+`metal-prefill64-r1`); both CPU captures are byte-identical and the Metal arm
+produced 2,137 in-prefill path-specific D3 records with reconciled accounting.
+`metal-prefill64-r2` was aborted fail-closed by the unchanged 300 MiB swap-growth
+gate (2843.9375 → 3267.75 MiB) with verified SIGTERM cleanup and no observer or
+process-group leak; the campaign ledger retains one unresolved arm and its lock,
+and no end-192 arm was launched. The parser additionally hit an unbound
+`d3_bounds` while the terminated arm lacked a teardown marker; that defect is
+preserved with the evidence for review. Thresholds were not relaxed and the
+campaign was not resumed, per the stop rule. Record:
+`arms/campaign-results-20261209.json`.
+
 **Architectural position.** Colibri is an independent inference engine;
 llama.cpp is an independent comparative implementation, not an absolute
 mathematical authority. Cross-engine numerical disagreement does not by itself
