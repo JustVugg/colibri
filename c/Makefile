@@ -587,6 +587,8 @@ TEST_EXCLUDE += test_cu_tier
 TEST_EXCLUDE += test_qwen36_tier_stream_engine
 # runs qwen36.c's main on a GGUF named on its command line: tests/test_qwen36_gguf_hostdrop.py drives it
 TEST_EXCLUDE += test_qwen36_gguf_hostdrop
+# the chain's ops on Metal: needs METAL=1 and a GPU that finishes its work, run from metal-chain-check
+TEST_EXCLUDE += test_metal_chain
 TEST_BINS    = $(addprefix tests/,$(addsuffix $(EXE),$(filter-out $(TEST_EXCLUDE),$(TEST_RULES))))
 ifneq (,$(LINUX))
 TEST_BINS += tests/test_uring$(EXE)
