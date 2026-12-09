@@ -128,6 +128,16 @@ static void test_matmul(int fmt, int S, int I, int O, size_t xo, size_t yo) {
             W[(size_t)o * I + i] = (v - 8) * sc[o * ng + i / 64];
         }
         codes = q;
+    } else if (fmt == 7) {               /* MXFP4: E2M1 nibbles (bit 3 the sign, low = even column), an f32 scale per 32 */
+        static const float e2m1[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+        gs = 32; int ng = (I + 31) / 32;
+        uint8_t *q = calloc((size_t)O * ((I + 1) / 2), 1); sc = malloc((size_t)O * ng * sizeof *sc);
+        for (int o = 0; o < O; o++) for (int g = 0; g < ng; g++) sc[o * ng + g] = ldexpf(1.f, (int)(rnd() % 5) - 6);
+        for (int o = 0; o < O; o++) for (int i = 0; i < I; i++) {
+            int v = (int)(rnd() % 16); q[(size_t)o * ((I + 1) / 2) + i / 2] |= (uint8_t)(v << ((i & 1) * 4));
+            W[(size_t)o * I + i] = (v & 8 ? -e2m1[v & 7] : e2m1[v & 7]) * sc[o * ng + i / 32];
+        }
+        codes = q;
     } else if (fmt == 10) {
         float *w = fvec((size_t)O * I, 0.05f); memcpy(W, w, (size_t)O * I * sizeof(float)); codes = w;
     } else {                             /* 11 bf16 */

@@ -288,8 +288,8 @@ int main(void) {
     mc_matmul(10, 1, 192, 70, 0, 0); mc_matmul(10, 3, 128, 96, 64, 128); mc_matmul(10, 40, 256, 160, 0, 0);
     mc_matmul(10, 2, 64, 33, 3, 5);
     mc_matmul(108, 1, 256, 70, 0, 0); mc_matmul(108, 7, 512, 96, 64, 32); mc_matmul(108, 40, 1024, 128, 0, 0);
-    { int fmts[4] = {1, 4, 10, 11};   /* test_vk_chain.c's own cases of the per-row formats */
-      for (int k = 0; k < 4; k++) { test_matmul(fmts[k], 1, 192, 70, 0, 0); test_matmul(fmts[k], 3, 128, 96, 64, 128);
+    { int fmts[5] = {1, 4, 7, 10, 11};   /* test_vk_chain.c's own cases of the per-row formats, MXFP4 (V4's experts) too */
+      for (int k = 0; k < 5; k++) { test_matmul(fmts[k], 1, 192, 70, 0, 0); test_matmul(fmts[k], 3, 128, 96, 64, 128);
                                     test_matmul(fmts[k], 40, 256, 160, 0, 0); test_matmul(fmts[k], 2, 64, 33, 3, 5);
                                     test_matmul(fmts[k], 1, 100, 33, 0, 0); test_matmul(fmts[k], 2, 3072, 40, 0, 0); } }
     printf("%s: %d failed\n", fails ? "FAILED" : "PASSED", fails);
