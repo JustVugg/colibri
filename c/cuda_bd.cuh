@@ -2228,10 +2228,16 @@ static int bd_gemv_multi_t(BdMulti P, const bd_u32 *tab, const float *x, int I, 
      * 512 or fewer, eight steps a lane or more), four warps a row (bd_gemv_i8_mks: their own bits, every S alike) */
     static int split = -1;
     if (split < 0) { const char *e = getenv("COLI_CUDA_MULTI_SPLIT"); split = !(e && *e == '0'); }
-    if (split && most * lpr / 32 <= 8 * 64 && I / 32 / lpr >= 8) {
+    const int split_on = split && most * lpr / 32 <= 8 * 64 && I / 32 / lpr >= 8;
+    /* past BD_GEMV_NR rows (a lookup's verify, up to 8) only the split form: its bits for every S, as the GEMV's are the
+     * multi launch's elsewhere */
+    if (S > BD_GEMV_NR && !split_on) return 0;
+    if (split_on) {
         /* x quantized in each block where its rows fit in shared memory (no bdx_quant_k launch), else once */
-        const size_t smx = bd_gemv_i8_smem(T, I, nr);
-        const int inb = smx <= smem_max;
+        /* the blocks' sums (red, static: 8 warps x NR rows x 32) count against the block's shared memory too: past 48 KiB
+         * in all the launch needs the opt-in, else it fails (a verify of 4 rows went back to the GEMV, other bits) */
+        const size_t smx = bd_gemv_i8_smem(T, I, nr), red_b = (size_t)8 * BD_GEMV_NR * 32 * sizeof(float);
+        const int inb = smx + red_b <= smem_max;
         const uint4 *gq = inb ? nullptr : bd_xq_quant(x, S, I, st);
         if (!inb && !gq) return 0;
         const int rows_b = 2 * (32 / lpr);   /* 8 warps, 4 a row */
@@ -2243,7 +2249,7 @@ static int bd_gemv_multi_t(BdMulti P, const bd_u32 *tab, const float *x, int I, 
         }
         P.b0[P.n] = tot;
         const dim3 g((unsigned)tot, (unsigned)((S + nr - 1) / nr));
-#define BD_MS(NR_, GQ_, SM_) do { static unsigned raised; bd_smem_raise((const void *)bd_gemv_i8_mks<T, NR_, 4, GQ_>, SM_, smem_max, &raised); \
+#define BD_MS(NR_, GQ_, SM_) do { static unsigned raised; bd_smem_raise((const void *)bd_gemv_i8_mks<T, NR_, 4, GQ_>, (SM_) + red_b, smem_max - red_b, &raised); \
         coli_launch(bd_gemv_i8_mks<T, NR_, 4, GQ_>, g, 256, SM_, st, P, tab, I, rowWords, S, nr, lpr, gq, x); } while (0)
         if (inb) { if (nr > 1) BD_MS(BD_GEMV_NR, false, smx); else BD_MS(1, false, smx); }
         else { if (nr > 1) BD_MS(BD_GEMV_NR, true, sm); else BD_MS(1, true, sm); }
@@ -2284,7 +2290,7 @@ static int bd_gemv_multi_t(BdMulti P, const bd_u32 *tab, const float *x, int I, 
  * without the integer form, I not a multiple of its block, more rows than BD_GEMV_NR, no scratch) */
 static int bd_gemv_multi_launch(const BdMulti &P, int fmt, const bd_u32 *tab, const float *x, int I, int rowWords, int S,
                                 size_t smem_max, cudaStream_t st) {
-    if (P.n < 1 || P.n > BD_MULTI_MAX || S < 1 || S > BD_GEMV_NR || !bd_fmt_ok(fmt) || I % 32 || I % BD_BLK[fmt - 100]) return 0;
+    if (P.n < 1 || P.n > BD_MULTI_MAX || S < 1 || S > 2 * BD_GEMV_NR || !bd_fmt_ok(fmt) || I % 32 || I % BD_BLK[fmt - 100]) return 0;
     switch (fmt - 100) {
 #define BD_MK_CASE(t) case t: return bd_gemv_multi_t<t>(P, tab, x, I, rowWords, S, smem_max, st);
         BD_MK_CASE(6) BD_MK_CASE(7) BD_MK_CASE(8) BD_MK_CASE(10) BD_MK_CASE(11) BD_MK_CASE(12) BD_MK_CASE(13) BD_MK_CASE(14) BD_MK_CASE(16) BD_MK_CASE(17)

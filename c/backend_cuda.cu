@@ -6211,7 +6211,8 @@ extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, flo
         const char *e = getenv("COLI_CUDA_MULTI"), *f = getenv("COLI_CUDA_BD_FLOAT"), *q = getenv("GQ_EXACT");
         on = !(e && *e == '0') && !(f && *f == '1') && !(q && *q == '1');
     }
-    if (!on || fault_injected() || !t || !y_dev || !x_dev || n < 1 || (n < 2 && !(ep && ep[0])) || n > BD_MULTI_MAX || S < 1 || S > BD_GEMV_NR ||
+    /* up to BD_GEMV_MAX_S rows: past BD_GEMV_NR only where the split form takes them (bd_gemv_multi_t), the GEMV's then */
+    if (!on || fault_injected() || !t || !y_dev || !x_dev || n < 1 || (n < 2 && !(ep && ep[0])) || n > BD_MULTI_MAX || S < 1 || S > BD_GEMV_MAX_S ||
         ((uintptr_t)x_dev & 15)) return 0;
     BdMulti P = {};
     for (int k = 0; k < n; k++) {
