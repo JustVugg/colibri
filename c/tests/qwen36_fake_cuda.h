@@ -623,7 +623,6 @@ static int fcc_ple(CcBuf *keys, CcBuf *hyp, CcBuf *val, CcBuf *prm, CcBuf *gated
             for (int d = 0; d < p->H; d++) dt += (keys->d[kb + d] * rk * (1.f + prm->d[wk + d])) * (hyp->d[hb + d] * rq * (1.f + prm->d[wq + d]));
             float dot = dt / sqrtf((float)p->H);
             float shaped = (dot > 0.f ? 1.f : dot < 0.f ? -1.f : 0.f) * sqrtf(fmaxf(fabsf(dot), 1e-6f));
-            if (dot == 0.f) shaped = sqrtf(1e-6f);
             float gt = fcc_sig(shaped), c3 = 0.f;
             for (int d = 0; d < p->H; d++) { float u = gt * val->d[vb + d]; gated->d[s * W + k * p->H + d] = u; c3 += u * u; }
             float rc = 1.f / sqrtf(c3 / (float)p->H + p->eps);

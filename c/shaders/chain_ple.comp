@@ -66,7 +66,6 @@ void main() {
         reduce2(tid);
         float dot = r1[0] / sqrt(float(p.H));
         float shaped = sign(dot) * sqrt(max(abs(dot), 1e-6));
-        if (dot == 0.0) shaped = sqrt(1e-6);   /* copysign(x, +0) is +x */
         float gt = sig(shaped);
         barrier();
         float c3 = 0.0;
