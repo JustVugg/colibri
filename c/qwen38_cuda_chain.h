@@ -2742,8 +2742,12 @@ static int q38cc_dm_route(Q38CChain *ch, Model *m, Layer *l, int i, int n, unsig
     /* the shared expert reads mixed and writes hs, ds and sgd (gs, us), which nothing below touches */
     const int side = q38cc_side_on() && cc_side_begin();
     if (side && !(q38cc_shared(ch, m, l, i, n) && cc_side_end())) return 0;
-    int ok = cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n) && cc_route(ch->lg, NULL, ch->dm_ids, ch->dm_w, &rp) &&
-             cc_copy(ch->dm_idsd, io, ch->dm_ids, io, (size_t)n * K) && cc_copy(ch->dm_wd, io, ch->dm_w, io, (size_t)n * K);
+    int ok = cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n);
+    if (ok) {   /* the routes and the host's copy of them in one kernel where the backend has it, else the route and two copies */
+        const int rd = cc_route_dup(ch->lg, NULL, ch->dm_ids, ch->dm_w, ch->dm_idsd, ch->dm_wd, &rp);
+        ok = rd > 0 || (rd < 0 && cc_route(ch->lg, NULL, ch->dm_ids, ch->dm_w, &rp) &&
+                        cc_copy(ch->dm_idsd, io, ch->dm_ids, io, (size_t)n * K) && cc_copy(ch->dm_wd, io, ch->dm_w, io, (size_t)n * K));
+    }
     *v = 0;
     if (posted) *posted = 0;
     if (ok && q38cc_dm_hosted(ch, i, n)) {
