@@ -647,7 +647,8 @@ kernel void vkc_ple(device const float *keys [[buffer(0)]], device float *hyp [[
 // ---- the per-row formats of qmatmul.comp: y[s][o] = sum_i x[s][i] * dequant(W[o][i]) (* scale) ------------------
 // A SIMD group a row of output, its lanes over the row's inputs. fmt 1 int8 and 2 int4 (two a byte, the low nibble the
 // even column, value - 8) times the row's scale; 4 int4 and 13 int8 times a scale a group of gs inputs; 10 f32, 11
-// bf16, 14 f16 (no scale). A row of W is rb bytes (the engine's rows, one after the other).
+// bf16, 14 f16 (no scale), 7 MXFP4 (E2M1 nibbles packed as int4's) and 12 FP8 E4M3 times a scale a group. A row of W
+// is rb bytes (the engine's rows, one after the other).
 struct vkc_qmv_args { int fmt, S, I, O, rb, gs, x_off, y_off; };
 // FP8 E4M3 (qmatmul.comp's e4m3): bias 7, 0x7F / 0xFF NaN, subnormals m * 2^-9
 inline float vkc_e4m3(uint b) {
@@ -655,6 +656,11 @@ inline float vkc_e4m3(uint b) {
     uint e = (b >> 3) & 0xfu, m = b & 7u;
     float v = e == 0u ? float(m) * 0.001953125f : ldexp(1.0f + float(m) * 0.125f, int(e) - 7);
     return (b & 0x80u) != 0u ? -v : v;
+}
+// MXFP4's E2M1 nibble (qmatmul.comp's mx4): bit 3 the sign, 0 0.5 1 1.5 2 3 4 6
+inline float vkc_mx4(uint n) {
+    const float v = (n & 7u) < 4u ? float(n & 7u) * 0.5f : (n & 7u) == 4u ? 2.0f : (n & 7u) == 5u ? 3.0f : (n & 7u) == 6u ? 4.0f : 6.0f;
+    return (n & 8u) != 0u ? -v : v;
 }
 kernel void vkc_qmv(device const float *x [[buffer(0)]], device const uchar *w [[buffer(1)]],
                     device const float *sc [[buffer(2)]], device float *y [[buffer(3)]],
@@ -672,10 +678,11 @@ kernel void vkc_qmv(device const float *x [[buffer(0)]], device const uchar *w [
         if (p.fmt == 1 || p.fmt == 13) v = float(as_type<char>(row[i]));
         else if (p.fmt == 12) v = vkc_e4m3(row[i]);
         else if (p.fmt == 2 || p.fmt == 4) { uchar b = row[i >> 1]; v = float(int((i & 1) ? (b >> 4) : (b & 15)) - 8); }
+        else if (p.fmt == 7) { uchar b = row[i >> 1]; v = vkc_mx4((i & 1) ? (b >> 4) : (b & 15)); }
         else if (p.fmt == 10) v = ((device const float *)row)[i];
         else if (p.fmt == 11) v = as_type<float>(uint(((device const ushort *)row)[i]) << 16);
         else v = float(((device const half *)row)[i]);
-        if (p.fmt == 4 || p.fmt == 12 || p.fmt == 13) v *= sc[ulong(o) * ulong(ng) + ulong(i / p.gs)];
+        if (p.fmt == 4 || p.fmt == 7 || p.fmt == 12 || p.fmt == 13) v *= sc[ulong(o) * ulong(ng) + ulong(i / p.gs)];
         sum += xr[i] * v;
     }
     float tot = simd_sum(sum);
