@@ -94,6 +94,9 @@ typedef hipFuncAttributes cudaFuncAttributes;
 #define cudaErrorNotReady        hipErrorNotReady
 #define cudaGetErrorString       hipGetErrorString
 #define cudaGetLastError         hipGetLastError
+#define cudaPointerAttributes hipPointerAttribute_t
+#define cudaPointerGetAttributes hipPointerGetAttributes
+#define cudaMemoryTypeHost hipMemoryTypeHost
 #define cudaPeekAtLastError      hipPeekAtLastError   /* cu_xb.cu */
 #define cudaSetDevice            hipSetDevice
 #define cudaGetDeviceCount       hipGetDeviceCount
@@ -204,10 +207,8 @@ static inline hipError_t cudaGraphInstantiate(hipGraphExec_t *exec,
  * once. */
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define COLI_PDL_WAIT()          asm volatile("griddepcontrol.wait;" ::: "memory")
-#define COLI_PDL_TRIGGER()       asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
 #else
 #define COLI_PDL_WAIT()          ((void)0)
-#define COLI_PDL_TRIGGER()       ((void)0)
 #endif
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__)
 #include <cstdlib>
