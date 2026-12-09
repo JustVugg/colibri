@@ -29,8 +29,93 @@ inline float4 q36_gq_kv4(device const int *tab, uint4 i, float d) {
 inline uint4 q36_gq_bytes4(device const uchar *p) { return uint4(uchar4(*(device const packed_uchar4 *)p)); }
 
 
+// The i-quants of 256-weight blocks (ggml_quants.h gq_blk_iq*: IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_M),
+// group k (0..31) of 8 weights of block b into o, the CPU decoder's arithmetic. Their grids are constant arrays
+// (q38_g_iq2xxs ... q38_g_ksigns) that qwen38_metal.m writes ahead of this source from ggml_grids.h: this file
+// alone does not build.
+constant uint Q38_GQ_IQ2_XXS = 16, Q38_GQ_IQ2_XS = 17, Q38_GQ_IQ3_XXS = 18, Q38_GQ_IQ3_S = 21, Q38_GQ_IQ2_S = 22,
+              Q38_GQ_IQ1_M = 29;
+inline bool q38_is_iq(uint t) {
+    return t == Q38_GQ_IQ2_XXS || t == Q38_GQ_IQ2_XS || t == Q38_GQ_IQ2_S || t == Q38_GQ_IQ3_XXS || t == Q38_GQ_IQ3_S ||
+           t == Q38_GQ_IQ1_M;
+}
+inline uint q38_iq_bytes(uint t) {
+    return t == Q38_GQ_IQ2_XXS ? 66 : t == Q38_GQ_IQ2_XS ? 74 : t == Q38_GQ_IQ2_S ? 82 : t == Q38_GQ_IQ3_XXS ? 98
+         : t == Q38_GQ_IQ3_S ? 110 : 56;
+}
+inline uint q38_rd16(device const uchar *p) { return uint(p[0]) | (uint(p[1]) << 8); }
+inline uint q38_rd32(device const uchar *p) { return q38_rd16(p) | (q38_rd16(p + 2) << 16); }
+inline float q38_f16(uint h) { return float(as_type<half>(ushort(h))); }
+// a grid entry's 4 bytes (a uint of the constant grids) times db, negated where bits sh .. sh + 3 of signs are set
+inline float4 q38_iq_s4(uint g4, float db, uint signs, uint sh) {
+    const float4 v = db * float4(as_type<uchar4>(g4));
+    const uint4 m = (uint4(signs >> sh) >> uint4(0, 1, 2, 3)) & 1u;
+    return select(v, -v, bool4(m));
+}
+inline void q38_iq_put(thread float *o, float4 a, float4 b) {
+    o[0] = a.x; o[1] = a.y; o[2] = a.z; o[3] = a.w; o[4] = b.x; o[5] = b.y; o[6] = b.z; o[7] = b.w;
+}
+inline void q38_iq_group8(uint t, device const uchar *b, uint k, device const int *tab, thread float *o) {
+#pragma clang fp contract(off)
+    if (t == Q38_GQ_IQ1_M) {
+        device const uchar *qs = b, *qh = b + 32, *scp = b + 48;
+        uint sc0 = q38_rd16(scp), sc1 = q38_rd16(scp + 2), sc2 = q38_rd16(scp + 4), sc3 = q38_rd16(scp + 6);
+        uint dh = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
+        const float d = q38_f16(dh);
+        uint s16 = k >> 1, scw = (s16 >> 2) == 0 ? sc0 : (s16 >> 2) == 1 ? sc1 : (s16 >> 2) == 2 ? sc2 : sc3;
+        uint s = (scw >> (3 * (s16 & 3))) & 7u;
+        const float dl = d * float(2 * s + 1);
+        uint h = (qh[k >> 1] >> (4 * (k & 1))) & 15u, idx = uint(qs[k]) | ((h & 7u) << 8);
+        const float delta = (h & 8u) ? -0.125f : 0.125f;
+        const uint2 g = q38_g_iq1s[idx];
+        q38_iq_put(o, dl * (float4(as_type<char4>(g.x)) + delta), dl * (float4(as_type<char4>(g.y)) + delta));
+        return;
+    }
+    const float d = q38_f16(q38_rd16(b));
+    if (t == Q38_GQ_IQ2_XXS) {
+        device const uchar *qs = b + 2;
+        uint ib = k >> 2, l = k & 3, a1 = q38_rd32(qs + 8 * ib + 4);
+        const float db = d * (0.5f + float(a1 >> 28)) * 0.25f;
+        const uint2 g = q38_g_iq2xxs[qs[8 * ib + l]];
+        const uint signs = q38_g_ksigns[(a1 >> (7 * l)) & 127u];
+        q38_iq_put(o, q38_iq_s4(g.x, db, signs, 0), q38_iq_s4(g.y, db, signs, 4));
+    } else if (t == Q38_GQ_IQ2_XS) {
+        device const uchar *qs = b + 2, *sc = b + 66;
+        uint q = q38_rd16(qs + 2 * k), si = k >> 1, s = (sc[si >> 1] >> (4 * (si & 1))) & 15u;
+        const float db = d * (0.5f + float(s)) * 0.25f;
+        const uint2 g = q38_g_iq2xs[q & 511u];
+        const uint signs = q38_g_ksigns[q >> 9];
+        q38_iq_put(o, q38_iq_s4(g.x, db, signs, 0), q38_iq_s4(g.y, db, signs, 4));
+    } else if (t == Q38_GQ_IQ2_S) {
+        device const uchar *qs = b + 2, *sg = b + 34, *qh = b + 66, *sc = b + 74;
+        uint si = k >> 1, s = (sc[si >> 1] >> (4 * (si & 1))) & 15u;
+        const float db = d * (0.5f + float(s)) * 0.25f;
+        uint idx = uint(qs[k]) | (((qh[k >> 2] >> (2 * (k & 3))) & 3u) << 8), signs = sg[k];
+        const uint2 g = q38_g_iq2s[idx];
+        q38_iq_put(o, q38_iq_s4(g.x, db, signs, 0), q38_iq_s4(g.y, db, signs, 4));
+    } else if (t == Q38_GQ_IQ3_XXS) {
+        device const uchar *qs = b + 2, *ss = b + 66;
+        uint ib = k >> 2, l = k & 3, a = q38_rd32(ss + 4 * ib);
+        const float db = d * (0.5f + float(a >> 28)) * 0.5f;
+        const uint signs = q38_g_ksigns[(a >> (7 * l)) & 127u];
+        q38_iq_put(o, q38_iq_s4(q38_g_iq3xxs[qs[8 * ib + 2 * l]], db, signs, 0),
+                   q38_iq_s4(q38_g_iq3xxs[qs[8 * ib + 2 * l + 1]], db, signs, 4));
+    } else {   // IQ3_S
+        device const uchar *qs = b + 2, *qh = b + 66, *sg = b + 74, *sc = b + 106;
+        uint ib = k >> 2, s = (sc[ib >> 1] >> (4 * (ib & 1))) & 15u, signs = sg[k], h = qh[k >> 2] >> (2 * (k & 3));
+        const float db = d * float(1 + 2 * s);
+        uint i0 = uint(qs[2 * k]) | ((h & 1u) << 8), i1 = uint(qs[2 * k + 1]) | (((h >> 1) & 1u) << 8);
+        q38_iq_put(o, q38_iq_s4(q38_g_iq3s[i0], db, signs, 0), q38_iq_s4(q38_g_iq3s[i1], db, signs, 4));
+    }
+}
+
 inline float4 q36_gq_four(uint t, device const uchar *r, uint q, uint m, device const int *tab) {
 #pragma clang fp contract(off)
+    if (q38_is_iq(t)) {   // weights 32 q + 4 m: half m % 2 of group 4 (q % 8) + m / 2
+        float o[8];
+        q38_iq_group8(t, r + q38_iq_bytes(t) * ulong(q >> 3), 4 * (q & 7) + (m >> 1), tab, o);
+        return (m & 1) ? float4(o[4], o[5], o[6], o[7]) : float4(o[0], o[1], o[2], o[3]);
+    }
     // qwen38: float rows (F32 0, F16 1, BF16 30), weights 32 q + 4 m .. + 3
     if (t == 0) return float4(*(device const packed_float4 *)(r + 4 * (32 * ulong(q) + 4 * m)));
     if (t == 1) return float4(*(device const packed_half4 *)(r + 2 * (32 * ulong(q) + 4 * m)));
@@ -289,6 +374,16 @@ kernel void q38m_attn(device const float *q [[buffer(0)]],
 // Step q of the row at r, of ggml type t: w[k] = weights 32q + 4k .. 32q + 4k + 3.
 inline void q36_gq_step(uint t, device const uchar *r, uint q, device const int *tab, thread float4 *w) {
 #pragma clang fp contract(off)
+    if (q38_is_iq(t)) {   // step q % 8 of block q / 8: its four groups of 8
+        device const uchar *b = r + q38_iq_bytes(t) * ulong(q >> 3);
+        for (uint l = 0; l < 4; l++) {
+            float o[8];
+            q38_iq_group8(t, b, 4 * (q & 7) + l, tab, o);
+            w[2 * l] = float4(o[0], o[1], o[2], o[3]);
+            w[2 * l + 1] = float4(o[4], o[5], o[6], o[7]);
+        }
+        return;
+    }
     if (t == Q36_GQ_Q8_0) {             // d, then 32 int8
         device const uchar *b = r + 34 * ulong(q);
         float d = float(*(device const half *)b);
@@ -434,6 +529,21 @@ inline float q36_gqf_q6_k(device const uchar *r, device const float *x, uint nb,
     return acc;
 }
 
+// The i-quants a group of 8 weights a lane (q38_iq_group8): a down projection of 512 inputs keeps all 32 lanes busy
+// (64 groups), where steps of 32 weights left half of them idle.
+inline float q38_gqf_iq(uint t, device const uchar *r, device const float *x, uint in, uint at, uint lpr,
+                        device const int *tab) {
+    const uint bb = q38_iq_bytes(t), ng = in / 8;
+    float4 acc = 0;
+    for (uint g = at; g < ng; g += lpr) {
+        float o[8];
+        q38_iq_group8(t, r + bb * ulong(g >> 5), g & 31, tab, o);
+        device const float *xp = x + 8 * g;
+        acc = fma(float4(o[0], o[1], o[2], o[3]), q36_load4(xp), acc);
+        acc = fma(float4(o[4], o[5], o[6], o[7]), q36_load4(xp + 4), acc);
+    }
+    return (acc.x + acc.y) + (acc.z + acc.w);
+}
 inline float q36_gqf_steps(uint t, device const uchar *r, device const float *x, uint steps, uint at, uint lpr,
                            device const int *tab) {
     float4 acc = 0;
@@ -452,6 +562,7 @@ inline float q36_gqf_part(uint t, device const uchar *r, device const float *x, 
     if (t == Q36_GQ_Q8_0) return q36_gqf_q8_0(r, x, in / 32, at, lpr);
     if (t == Q36_GQ_Q4_K || t == Q36_GQ_Q5_K) return q36_gqf_q45_k(t, r, x, in / 256, at, lpr);
     if (t == Q36_GQ_Q6_K) return q36_gqf_q6_k(r, x, in / 256, at, lpr);
+    if (q38_is_iq(t)) return q38_gqf_iq(t, r, x, in, at, lpr, tab);
     return q36_gqf_steps(t, r, x, in / 32, at, lpr, tab);
 }
 
@@ -927,6 +1038,114 @@ kernel void q38m_moe_sum(device const float *eo [[buffer(0)]],
     block[i] = v;
 }
 
+// The router on the GPU (qwen38_metal.m q38m_dec_route, Q38_METAL_ROUTE), one threadgroup for the
+// step: for each row s the softmax of its e logits, its k best in the CPU loop's order (the highest,
+// ties to the lower id; no finite best: rank z's own id, route_trace.h rt_router_pick), gate = value
+// / (norm ? the k values' sum : the whole sum) into idx and gate [rows][k]; then q38_metal_decode's
+// grouping of the rows * k assignments by expert, in its order: the distinct experts in order of
+// first use, tile j = {expert, first, count} (count 0 past them), pos[p] the slot of assignment p,
+// xrow[slot] its row.
+struct q38m_route_args { uint rows, e, k, norm; };
+#define Q38M_RT_MAXE 512
+// a SIMD group a row (rows <= 8, e <= 512: lane l holds ids l, l + 32, ...), no barrier in the top k
+kernel void q38m_route(device const float *logits [[buffer(0)]],
+                       device int *idx [[buffer(1)]],
+                       device float *gate [[buffer(2)]],
+                       constant q38m_route_args &p [[buffer(3)]],
+                       device q38m_vtile *tiles [[buffer(4)]],
+                       device int *pos [[buffer(5)]],
+                       device uint *xrow [[buffer(6)]],
+                       device uint *disp [[buffer(7)]],   // the experts' indirect grids: {(I+3)/4, nu, 1}, {(H+3)/4, nu, 1}
+                       constant uint2 &io [[buffer(8)]],  // I, H
+                       uint t [[thread_position_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]],
+                       ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup int pk[64];
+    threadgroup int first[64];
+    const uint E = p.e, K = p.k, np = p.rows * K, nv = (E + 31) / 32;
+    if (sg < p.rows) {
+        const uint s = sg;
+        device const float *l = logits + ulong(s) * E;
+        float v[Q38M_RT_MAXE / 32];
+        float mx = -INFINITY;
+        for (uint j = 0; j < nv; j++) {
+            const uint e = j * 32 + lane;
+            v[j] = e < E ? l[e] : -INFINITY;
+            mx = max(mx, v[j]);
+        }
+        mx = simd_max(mx);
+        float all = 0.f;
+        for (uint j = 0; j < nv; j++) {
+            const uint e = j * 32 + lane;
+            v[j] = e < E ? exp(v[j] - mx) : -2.f;   // -2: never picked (a taken id too)
+            if (e < E) all += v[j];
+        }
+        all = simd_sum(all);
+        // this lane's best (the lowest id on a tie: j increasing, strict >)
+        float bv = -1.f;
+        int bi = -1;
+        for (uint j = 0; j < nv; j++) if (v[j] > bv) { bv = v[j]; bi = int(j * 32 + lane); }
+        float top = 0.f, myval = 0.f;
+        int myid = 0;
+        for (uint z = 0; z < K; z++) {
+            const float m = simd_max(bi >= 0 ? bv : -1.f);
+            const int cand = bi >= 0 && bv == m ? bi : 0x7fffffff;
+            int w = simd_min(cand);
+            float wv;
+            if (w == 0x7fffffff) {   // no finite best: rank z's own id (rt_router_pick)
+                w = z < E ? int(z) : 0;
+                const uint ol = uint(w) % 32, oj = uint(w) / 32;
+                float x = 0.f;
+                for (uint j = 0; j < nv; j++) if (j == oj) x = v[j];
+                wv = simd_shuffle(x, ushort(ol));
+            } else wv = m;
+            top += wv;
+            if (lane == z) { myval = wv; myid = w; }
+            if (uint(w) % 32 == lane) {   // the owner takes it out and finds its next best
+                const uint oj = uint(w) / 32;
+                for (uint j = 0; j < nv; j++) if (j == oj) v[j] = -2.f;
+                bv = -1.f; bi = -1;
+                for (uint j = 0; j < nv; j++) if (v[j] > bv) { bv = v[j]; bi = int(j * 32 + lane); }
+            }
+        }
+        if (lane < K) {
+            const float den = p.norm ? top : all;
+            idx[s * K + lane] = myid;
+            gate[s * K + lane] = myval / den;
+            pk[s * K + lane] = myid;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // the grouping, an assignment a thread: first[q] = its expert's first assignment
+    if (t < np) {
+        int f = int(t);
+        for (uint q = 0; q < t; q++) if (pk[q] == pk[t]) { f = int(q); break; }
+        first[t] = f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < np) {
+        const int f = first[t], e = pk[t];
+        uint before = 0, rank = 0, cnt = 0, j = 0;   // slots of earlier experts, earlier of its own, its count, its tile
+        for (uint q = 0; q < np; q++) {
+            if (first[q] < f) before++;
+            if (pk[q] == e) { cnt++; if (q < t) rank++; }
+            if (q < uint(f) && first[q] == int(q)) j++;
+        }
+        const uint w = before + rank;
+        pos[t] = int(w);
+        xrow[w] = t / K;
+        if (f == int(t)) tiles[j] = q38m_vtile{uint(e), before, cnt, 0};
+        // the empty tiles past the distinct experts: thread t clears tile t when t >= their number
+        uint nu = 0;
+        for (uint q = 0; q < np; q++) if (first[q] == int(q)) nu++;
+        if (t >= nu) tiles[t] = q38m_vtile{0, 0, 0, 0};
+        if (t == 0) {
+            disp[0] = (io.x + 3) / 4; disp[1] = nu; disp[2] = 1;
+            disp[3] = (io.y + 3) / 4; disp[4] = nu; disp[5] = 1;
+        }
+    }
+}
+
 // q38m_dnl_conv with the ring each of the first sn.n rows leaves copied to sn.p[row] (an MTP
 // verify's rollback copies, q38_deltanet's snap_conv)
 struct q38m_snap { device float *p[4]; uint n, pad[3]; };
@@ -1094,6 +1313,18 @@ inline void q38m_mr_rows(uint t, device const uchar *r, device const float *x, u
     else if (t == Q36_GQ_Q4_K || t == Q36_GQ_Q5_K) q38m_mr_q45_k<NR>(t, r, x, in, at, lpr, acc);
     else if (t == Q36_GQ_Q6_K) q38m_mr_q6_k<NR>(r, x, in, at, lpr, acc);
     else if (t == 0 || t == 1 || t == 30 || t == 200) q38m_mr_float<NR>(t, r, x, in, at, lpr, acc);
+    else if (q38_is_iq(t)) {   // a group of 8 decoded once for the NR rows
+        const uint bb = q38_iq_bytes(t), ng = in / 8;
+        for (uint g = at; g < ng; g += lpr) {
+            float o[8];
+            q38_iq_group8(t, r + bb * ulong(g >> 5), g & 31, tab, o);
+            const float4 w0 = float4(o[0], o[1], o[2], o[3]), w1 = float4(o[4], o[5], o[6], o[7]);
+            for (uint s = 0; s < NR; s++) {
+                device const float *xp = x + ulong(s) * in + 8 * g;
+                acc[s] += dot(w0, q36_load4(xp)) + dot(w1, q36_load4(xp + 4));
+            }
+        }
+    }
     else for (uint s = 0; s < NR; s++) acc[s] = q36_gqf_steps(t, r, x + ulong(s) * in, in / 32, at, lpr, tab);
 }
 // y[s][o] for s < NR (x and y offset by the caller). ns 1: a SIMD group per output row, 4 a threadgroup;
@@ -1228,4 +1459,206 @@ kernel void q38m_attn_merge(device const float *po [[buffer(0)]],
             if (st[2 * c] > -INFINITY) acc += exp(st[2 * c] - M) * po[(ulong(z) * p.nch + c) * D + d];
         out[ulong(z) * D + d] = acc / den * q38m_sigm(gate[d]);
     }
+}
+
+// ---------------------------------------------------------------------------
+// QSA on the GPU in a decode step (qwen38_metal.m q38m_dec_qsa, Q38_METAL_QSA): q38_attn_core's work
+// between the projections and the attention. Rows (s) at positions pos0 + s. A vector of n floats is
+// held by a SIMD group, lane l its elements l, l + 32, ...: the rotation's pairs (i, i + hf, hf a
+// multiple of 32) stay in one lane. precise:: everywhere the CPU calls libm.
+struct q38m_qsa_args {
+    uint rows, qh, kvh, d, iq, id, cap, hf, pos0, r, budget, maxsel, kv16, maxblocks;
+    float eps;
+};
+#define Q38M_QV 16   // the most elements a lane holds: d, id <= 512
+
+// x (n floats, a lane's v[]) RMS-normed by (1 + w) as q38_rms0, then turned by the position pos on its
+// first 2 hf elements as q38_rope (base[i] the CPU's powf)
+static inline void q38m_norm_rope(thread float *v, uint n, device const float *w, float eps, uint hf,
+                                  constant float *base, uint pos, ushort lane) {
+    const uint nj = n / 32;
+    float ss = 0.f;
+    for (uint j = 0; j < nj; j++) ss += v[j] * v[j];
+    ss = simd_sum(ss);
+    const float r = 1.f / precise::sqrt(ss / float(n) + eps);
+    for (uint j = 0; j < nj; j++) v[j] = v[j] * r * (1.f + w[j * 32 + lane]);
+    const uint hj = hf / 32;
+    for (uint j = 0; j < hj; j++) {
+        const uint i = j * 32 + lane;
+        const float ang = precise::divide(float(pos), base[i]);
+        const float co = precise::cos(ang), si = precise::sin(ang), a = v[j], b = v[j + hj];
+        v[j] = a * co - b * si;
+        v[j + hj] = b * co + a * si;
+    }
+}
+static inline float q38m_kv16(float x) {
+    x = clamp(x, -65504.f, 65504.f);
+    return float(half(x));
+}
+
+// a SIMD group an item of a row: item < kvh the key and value rows h (written to the caches), then the
+// qh query heads (into qn), the iq index query heads (into qidx), and the row's index key (to IK)
+kernel void q38m_qsa_prep(device const float *qp [[buffer(0)]],
+                          device const float *kp [[buffer(1)]],
+                          device const float *vp [[buffer(2)]],
+                          device const float *ip [[buffer(3)]],
+                          device float *Kc [[buffer(4)]],
+                          device float *Vc [[buffer(5)]],
+                          device float *IKc [[buffer(6)]],
+                          device float *qn [[buffer(7)]],
+                          device float *qidx [[buffer(8)]],
+                          device const float *wk [[buffer(9)]],
+                          device const float *wq [[buffer(10)]],
+                          device const float *wi [[buffer(11)]],
+                          constant float *base [[buffer(12)]],
+                          constant q38m_qsa_args &p [[buffer(13)]],
+                          uint g [[threadgroup_position_in_grid]],
+                          ushort lane [[thread_index_in_simdgroup]]) {
+    const uint items = p.kvh + p.qh + p.iq + 1, s = g / items, it = g % items, pos = p.pos0 + s;
+    if (s >= p.rows) return;
+    float v[Q38M_QV];
+    if (it < p.kvh) {
+        const uint h = it, nj = p.d / 32;
+        device const float *k = kp + (ulong(s) * p.kvh + h) * p.d, *vv = vp + (ulong(s) * p.kvh + h) * p.d;
+        for (uint j = 0; j < nj; j++) v[j] = k[j * 32 + lane];
+        q38m_norm_rope(v, p.d, wk, p.eps, p.hf, base, pos, lane);
+        device float *kr = Kc + (ulong(h) * p.cap + pos) * p.d, *vr = Vc + (ulong(h) * p.cap + pos) * p.d;
+        for (uint j = 0; j < nj; j++) {
+            const uint e = j * 32 + lane;
+            const float x = vv[e];
+            kr[e] = p.kv16 ? q38m_kv16(v[j]) : v[j];
+            vr[e] = p.kv16 ? q38m_kv16(x) : x;
+        }
+    } else if (it < p.kvh + p.qh) {
+        const uint h = it - p.kvh, nj = p.d / 32;
+        device const float *q = qp + (ulong(s) * p.qh + h) * 2 * p.d;
+        for (uint j = 0; j < nj; j++) v[j] = q[j * 32 + lane];
+        q38m_norm_rope(v, p.d, wq, p.eps, p.hf, base, pos, lane);
+        device float *o = qn + (ulong(s) * p.qh + h) * p.d;
+        for (uint j = 0; j < nj; j++) o[j * 32 + lane] = v[j];
+    } else if (it < p.kvh + p.qh + p.iq) {
+        const uint h = it - p.kvh - p.qh, nj = p.id / 32;
+        device const float *q = ip + (ulong(s) * (p.iq + 1) + h) * p.id;
+        for (uint j = 0; j < nj; j++) v[j] = q[j * 32 + lane];
+        q38m_norm_rope(v, p.id, wi, p.eps, p.hf, base, pos, lane);
+        device float *o = qidx + (ulong(s) * p.iq + h) * p.id;
+        for (uint j = 0; j < nj; j++) o[j * 32 + lane] = v[j];
+    } else {
+        device const float *k = ip + (ulong(s) * (p.iq + 1) + p.iq) * p.id;
+        device float *o = IKc + ulong(pos) * p.id;
+        for (uint e = lane; e < p.id; e += 32) o[e] = k[e];
+    }
+}
+
+// a SIMD group a context block b: its r index keys pooled (the mean, in the CPU's order), normed and
+// turned at its first row's position, scored against every row that sees it:
+// score[s][b] = sum over the index heads of max(q . key, 0), / sqrt(id)
+kernel void q38m_qsa_score(device const float *IKc [[buffer(0)]],
+                           device const float *qidx [[buffer(1)]],
+                           device const float *wk [[buffer(2)]],
+                           constant float *base [[buffer(3)]],
+                           device float *score [[buffer(4)]],
+                           constant q38m_qsa_args &p [[buffer(5)]],
+                           uint g [[threadgroup_position_in_grid]],
+                           ushort sg [[simdgroup_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]]) {
+    const uint b = g * 4 + sg, nj = p.id / 32;
+    if (b >= p.maxblocks) return;
+    float v[Q38M_QV];
+    for (uint j = 0; j < nj; j++) v[j] = 0.f;
+    for (uint r = 0; r < p.r; r++) {
+        device const float *raw = IKc + (ulong(b) * p.r + r) * p.id;
+        for (uint j = 0; j < nj; j++) v[j] += precise::divide(raw[j * 32 + lane], float(p.r));
+    }
+    q38m_norm_rope(v, p.id, wk, p.eps, p.hf, base, b * p.r, lane);
+    const float rs = precise::sqrt(float(p.id));
+    for (uint s = 0; s < p.rows; s++) {
+        if (b >= (p.pos0 + s + 1) / p.r) continue;
+        float sc = 0.f;
+        for (uint h = 0; h < p.iq; h++) {
+            device const float *q = qidx + (ulong(s) * p.iq + h) * p.id;
+            float a = 0.f;
+            for (uint j = 0; j < nj; j++) a += q[j * 32 + lane] * v[j];
+            a = simd_sum(a);
+            if (a > 0.f) sc += a;
+        }
+        if (lane == 0) score[ulong(s) * p.maxblocks + b] = precise::divide(sc, rs);
+    }
+}
+
+// a threadgroup a row: its budget / r best blocks (the highest scores, ties to the lower block, as
+// q38_block_desc's sort) by a radix select over the scores' ordered bits, written in block order
+// (their r rows each), then the rows past the last whole block. sel [rows][maxsel].
+static inline uint q38m_okey(float f) {
+    uint u = as_type<uint>(f == 0.f ? 0.f : f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+kernel void q38m_qsa_select(device const float *score [[buffer(0)]],
+                            device int *sel [[buffer(1)]],
+                            constant q38m_qsa_args &p [[buffer(2)]],
+                            uint s [[threadgroup_position_in_grid]],
+                            uint t [[thread_position_in_threadgroup]],
+                            uint nt [[threads_per_threadgroup]],
+                            ushort lane [[thread_index_in_simdgroup]],
+                            ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup atomic_uint hist[256];
+    threadgroup uint pre_s, want_s;
+    threadgroup uint sgt[32], seq[32];
+    const uint pos = p.pos0 + s, visible = pos + 1, nb = visible / p.r, tail = nb * p.r;
+    const uint take = min(nb, p.budget / p.r);
+    device int *o = sel + ulong(s) * p.maxsel;
+    device const float *sc = score + ulong(s) * p.maxblocks;
+    if (take == nb) {   // every position
+        for (uint i = t; i < visible; i += nt) o[i] = int(i);
+        return;
+    }
+    uint prefix = 0, mask = 0, want = take;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (uint i = t; i < 256; i += nt) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint b = t; b < nb; b += nt) {
+            const uint u = q38m_okey(sc[b]);
+            if ((u & mask) == prefix) atomic_fetch_add_explicit(&hist[(u >> shift) & 255u], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t == 0) {
+            uint cum = 0, d = 255;
+            for (;; d--) {
+                const uint c = atomic_load_explicit(&hist[d], memory_order_relaxed);
+                if (cum + c >= want || d == 0) break;
+                cum += c;
+            }
+            pre_s = prefix | (d << shift);
+            want_s = want - cum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = pre_s;
+        want = want_s;
+        mask |= 255u << shift;
+    }
+    // prefix: the take-th key; want: how many of the keys equal to it are taken (the lowest blocks)
+    const uint chunk = (nb + nt - 1) / nt, b0 = min(nb, t * chunk), b1 = min(nb, b0 + chunk);
+    uint ngt = 0, neq = 0;
+    for (uint b = b0; b < b1; b++) {
+        const uint u = q38m_okey(sc[b]);
+        ngt += u > prefix;
+        neq += u == prefix;
+    }
+    // exclusive prefix sums over the threads, in thread (block) order
+    const uint xg = simd_prefix_exclusive_sum(ngt), xe = simd_prefix_exclusive_sum(neq);
+    if (lane == 31) { sgt[sg] = xg + ngt; seq[sg] = xe + neq; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint bg = xg, be = xe;
+    for (uint k = 0; k < sg; k++) { bg += sgt[k]; be += seq[k]; }
+    for (uint b = b0; b < b1; b++) {
+        const uint u = q38m_okey(sc[b]);
+        const bool in = u > prefix || (u == prefix && be < want);
+        if (in) {
+            const uint w = bg + min(be, want);
+            for (uint r = 0; r < p.r; r++) o[w * p.r + r] = int(b * p.r + r);
+        }
+        bg += u > prefix;
+        be += u == prefix;
+    }
+    for (uint i = tail + t; i < visible; i += nt) o[take * p.r + (i - tail)] = int(i);
 }

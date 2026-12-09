@@ -128,8 +128,17 @@ outputs). The lm_head and the MTP draft's scoring were already on the GPU. `make
 each of these operations against the CPU-side reference on random data at the model's shapes (no
 model needed): the products at 1 to 8 rows in every type, the hyper-connection read and write, the
 shared and routed experts and their sum, DeltaNet with its snapshots (bit-exact) and the attention.
-With Metal on, prompt chunks are 1024 rows (`Q38_PREFILL_BATCH_ROWS`, workspace
+With Metal on, prompt chunks are 2048 rows (`Q38_PREFILL_BATCH_ROWS`, workspace
 `Q38_PREFILL_WORKSPACE_MIB=1536`) instead of 32, so each expert meets its rows together;
+a chunk's routed experts go to the GPU in groups of 32 (`Q38_METAL_PIPE_GROUP`), each group's
+cache misses read from disk while the GPU computes the group before (`Q38_METAL_PIPE=0`: every
+read first, then one GPU run). Qwen4-35B-A3B IQ4_XS on an M2 Max 32 GB, a 2062-token prompt at
+a cap of 169: 11.0 s to the first token before, 9.8 s with the overlap, 9.0 s with 2048-row
+chunks; the same tokens out. Reading the misses in place from an mmap of the GGUF instead was
+slower (15 s: the GPU faulting the file's pages in). A DeltaNet layer and the two hyper-connection
+reads around it in one command buffer (one where there were three, no copies between) gave 0.07 s of
+the 9 s: a command buffer costs about 1 ms of waiting past its GPU time, the rest is the kernels' own
+time and the experts' reads;
 `Q38_METAL_MIN_ROWS` (16) is the smallest chunk sent. Results differ from the CPU's in the order
 of float sums (the CPU also rounds activations to int8, the GPU does not). The weights the GPU
 reads stay resident (a residency set on the queue, macOS 15): otherwise each command buffer made
@@ -148,9 +157,39 @@ from disk (10-30 ms, RAM-bound at 32 GB), the draft's lm_head (5 ms). The GPU's 
 the CPU's in order and in int8 activation rounding, so greedy text diverges after some hundred
 characters while keeping its quality. (`Q38_METAL_DECODE=1`, an older experiment, sends only
 the routed experts of the CPU's layer loop, which was no faster.)
+The router can run on the GPU too (`Q38_METAL_ROUTE`, on; `0` keeps the picks on the CPU): a layer
+whose 256 experts all sit in its RAM cache (cache/layer of 256, the missing experts read once on the
+first step, as long as RAM stays above the cache floor) keeps a table of their matrices' GPU addresses,
+and the softmax, the top k (a SIMD group a row, the CPU loop's order and ties), the grouping by expert,
+the experts (an indirect dispatch, a tile a distinct expert) and their sum follow the router's product
+in the same command buffer. A DeltaNet layer then never waits for the CPU, and a step's command
+buffers fall to about one an attention layer. The statistics (the routing history, the hits bitmap)
+are replayed from the picks after the step; a layer whose experts do not all fit keeps the CPU's
+picks. Measured on the M2 Max (UD-Q4_K_XL, cache 256/layer, short prompt, greedy, the same text
+token for token): 26 -> 29 tok/s with the MTP head (7189 -> 1982 command buffers for 400 tokens),
+16.5 -> 20.4 without it. A long prompt that brings RAM to the floor reads experts from disk either
+way: a build whose experts fit (ISTA-DASLab's IQ3_XXS) keeps every layer on the GPU's picks.
+An attention layer's QSA runs on the GPU as well (`Q38_METAL_QSA`, on; `0` keeps it on the CPU between
+two command buffers): behind the projections, the K, V and index-key rows are normed, turned and written
+to the caches in place (rounded to float16 under `Q38_KV=f16`), the queries and index queries normed and
+turned, every context block's pooled index key scored against the rows, each row's budget / ratio best
+blocks chosen by a radix select over the scores (ties to the lower block, as the CPU's sort; written in
+block order) with the rows past the last whole block, and the attention runs over them. Not with a
+picture's 3D positions attached. With the router on the GPU too, a decode step is about four command
+buffers. Measured on the M2 Max (UD-Q4_K_XL, cache 256/layer, MTP on, 400 tokens, greedy): 25.4 tok/s
+with both on the CPU (9103 command buffers), 29.8 with both on the GPU (627), the same text token for
+token; a 2062-token prompt and `Q38_KV=f16` give the CPU's text too. A first step reads the experts
+missing for the router before it encodes and makes each layer's new views resident as it goes: left to
+the step's single command buffer, 18 GB made resident at once took 20 s.
 `Q38_METAL_DN_CHUNK=1` runs the DeltaNet recurrence in its chunked form (chunks of 16 tokens, a
 triangular solve each) instead of the token scan: the same values to float rounding, but slower
 there (15 against 8 ms for 1024 rows), the scan's 32 heads already filling the GPU.
+
+The Metal kernels decode the i-quants of 256-weight blocks too (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
+IQ3_S, with the CPU decoder's arithmetic; their grids are compiled into the kernels from `ggml_grids.h`),
+so an IQ3_XXS build's experts and matrices run on the GPU rather than on the CPU. On an M2 Max (32 GB), a
+short prompt and 300 tokens with the IQ3_XXS build: 12.5–13.7 tok/s before, 22.5 at its plan's cap of 253
+experts a layer, 23.8 with routing on the GPU, 26.3 at a cap of 256 (every expert held).
 
 ## Download and run
 

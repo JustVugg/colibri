@@ -3831,8 +3831,9 @@ static int q38_prefill_batch_rows(void) {
 #ifdef Q38_METAL
         /* the GPU wants an expert's rows together: 32 prompt rows give each of the ~100
          * experts they meet two or three; 1024 give it about 32 (2624-token prompt on an M2 Max:
-         * 80 s at 32 rows, 45 s at 1024) */
-        if(q38m_ready())def=1024;
+         * 80 s at 32 rows, 45 s at 1024); 2048, a serve segment whole, reads each expert once a
+         * segment (Qwen4-35B-A3B IQ4_XS, a 2062-token prompt on an M2 Max: 9.8 s at 1024, 9.0 s) */
+        if(q38m_ready())def=2048;
 #endif
         cached=q38_env_positive_int("Q38_PREFILL_BATCH_ROWS",def,1<<20);
     }
@@ -3845,7 +3846,7 @@ static uint64_t q38_prefill_workspace_bytes(void) {
     if(!cached){
         int def=(int)(Q38_PREFILL_WORKSPACE_BYTES>>20);
 #ifdef Q38_METAL
-        if(q38m_ready())def=1536;   /* room for Q38_PREFILL_BATCH_ROWS' 1024 rows above */
+        if(q38m_ready())def=1536;   /* room for Q38_PREFILL_BATCH_ROWS' 2048 rows above */
 #endif
         cached=(uint64_t)q38_env_positive_int("Q38_PREFILL_WORKSPACE_MIB",def,4096)<<20;
     }
@@ -6121,6 +6122,73 @@ static void q38_prefill_expert_rows(Model *m,Slot *expert,const float *xc,int K,
  * weighted reduction still visits rank 0..top-k-1 for every row, preserving the
  * decode path's floating-point accumulation order. */
 #ifdef Q38_METAL
+/* Q38_METAL_PIPE (on): a prompt chunk's routed experts in groups, each group's misses read into the
+ * cache while the GPU computes the group before (q38m_moe_begin / q38m_moe_end), where before every read
+ * came first and the GPU waited for all of them (a 2062-token prompt on an M2 Max: a quarter of its 11 s
+ * in those reads). The experts already cached go first (as one group when the chunk's experts fit in the
+ * cache). The same slots, the same products: only the reads overlap. Q38_METAL_PIPE_GROUP: the experts
+ * a group (32); the cache must hold two groups. */
+static int q38_metal_pipe_on(void) {
+    static int v=-1;
+    if(v<0){const char *e=getenv("Q38_METAL_PIPE");v=!(e&&e[0]=='0');}
+    return v;
+}
+static int q38_metal_moe_pipelined(Model *m,int layer,const int *experts,int n,const int *group_offsets,
+                                   const int *group_counts,const int *assignments,int K,const float *xb,
+                                   int H,int I,float *routed_out) {
+    static int G=0;
+    if(!G){const char *e=getenv("Q38_METAL_PIPE_GROUP");G=e&&atoi(e)>0?atoi(e):32;}
+    LCache *cache=&m->cache[layer];
+    /* the group the GPU reads stays cached while the next is read when the cache holds both (LRU) */
+    if(n<2||cache->cap<2*G)return 0;
+    const int fit=n<=cache->cap;   /* then the cached experts go as one group */
+    int *order=(int*)malloc(sizeof(int)*(size_t)n);
+    Slot **sl=(Slot**)malloc(sizeof(Slot*)*(size_t)n);
+    Q38mExpert *ex=(Q38mExpert*)calloc((size_t)n,sizeof *ex);
+    size_t total=0;
+    for(int j=0;j<n;j++){
+        size_t end=(size_t)group_offsets[experts[j]]+group_counts[experts[j]];
+        if(end>total)total=end;
+    }
+    float *X=order&&sl&&ex?q38m_moe_x(total,H):NULL;   /* sized once: no resize under a pending group */
+    if(!X){free(order);free(sl);free(ex);return 0;}
+    int nh=0;
+    for(int j=0;j<n;j++)if(cache->by_expert[experts[j]]>=0)order[nh++]=experts[j];
+    int nm=nh;
+    for(int j=0;j<n;j++)if(cache->by_expert[experts[j]]<0)order[nm++]=experts[j];
+    const int os[3]={I,I,H},is[3]={H,H,I};
+    int ok=1,pending=0,prev=0,prev_end=0;
+    for(int pos=0;pos<n&&ok;){
+        const int end=fit&&pos==0&&nh>0?nh:(pos+G<n?pos+G:n),cnt=end-pos;
+        if(cnt>=2){if(!q38_expert_get_batch(m,layer,order+pos,cnt,sl+pos))ok=0;}
+        else sl[pos]=q38_expert_get(m,layer,order[pos]);
+        /* the group the GPU is reading must still hold its experts (it does while the chunk's experts
+         * fit in the cache, LRU taking older slots): else its results are wrong, and the caller's path
+         * recomputes them all */
+        for(int j=prev;ok&&j<prev_end;j++)if(sl[j]->eid!=order[j])ok=0;
+        for(int j=pos;ok&&j<end;j++){
+            const Q38Weight *w[3]={&sl[j]->gate,&sl[j]->up,&sl[j]->down};
+            for(int k=0;k<3;k++){
+                if(w[k]->kind!=Q38_WEIGHT_GGML||!w[k]->data||w[k]->rows!=os[k]||w[k]->cols!=is[k]||
+                   gq_r16_base(w[k]->gq_type)>=0||!q38m_type_ok(w[k]->gq_type,is[k])){ok=0;break;}
+                ex[j].w[k]=w[k]->data; ex[j].type[k]=w[k]->gq_type; ex[j].rb[k]=(size_t)gq_row_bytes(w[k]->gq_type,is[k]);
+            }
+            const int e=order[j],first=group_offsets[e];
+            ex[j].first=first; ex[j].count=group_counts[e];
+            for(int a=0;a<group_counts[e];a++)
+                memcpy(X+(int64_t)(first+a)*H,xb+(int64_t)(assignments[first+a]/K)*H,(size_t)H*sizeof(float));
+        }
+        if(pending&&!q38m_moe_end())ok=0;
+        pending=0;
+        if(ok&&!q38m_moe_begin(ex+pos,cnt,H,I,routed_out))ok=0;
+        pending=ok;
+        prev=pos;prev_end=end;pos=end;
+    }
+    if(pending&&!q38m_moe_end())ok=0;
+    free(order);free(sl);free(ex);
+    return ok;
+}
+
 /* COLI_METAL=1: a load group of a prompt chunk's routed experts on the Apple GPU, in one
  * command buffer (gate and up, the SwiGLU, down), the slots' GGUF rows read in place. Every
  * assignment's input row is gathered into the GPU's buffer at its grouped position, as the CPU
@@ -6357,7 +6425,17 @@ static void q38_moe_prefill(Model *m,Layer *l,int layer,const float *x,
          * slots because the preceding outputs already live in routed_out. */
         int load_limit=m->cache[layer].cap;
         if(load_limit<1)load_limit=1;
-        for(int unique_base=0;unique_base<cpu_count;) {
+        int mapped_done=0;
+#ifdef Q38_METAL
+        if(!vk&&!g_q38_act&&cpu_count>1&&rows>=q38m_min_rows()&&q38m_ready()){
+            double gpu_started=now_s();
+            if(q38_metal_pipe_on())
+                mapped_done=q38_metal_moe_pipelined(m,layer,cpu_unique,cpu_count,group_offsets,group_counts,
+                                                    assignments,K,x+(int64_t)base*H,H,I,routed_out);
+            q38_tm_add(m,Q38_TM_ROUTED_EXPERT,gpu_started);
+        }
+#endif
+        for(int unique_base=mapped_done?cpu_count:0;unique_base<cpu_count;) {
             int load_count=cpu_count-unique_base;
             if(load_count>load_limit)load_count=load_limit;
             int loaded_batch=load_count>=2&&q38_expert_get_batch(
@@ -6602,6 +6680,110 @@ static int q38_mdec_expert(const Slot *sl,int H,int I,Q38mExpert *ex) {
     }
     return 1;
 }
+/* The router on the GPU (Q38_METAL_ROUTE, on; 0 keeps the picks on the CPU): a layer whose 256
+ * experts are all in its RAM cache (cache/layer at least the experts, the missing ones read once on
+ * first use) has a table of their matrices on the GPU (q38m_dec_etab), and its softmax, top k,
+ * experts and sum encode behind the router's product in the same command buffer: a DeltaNet
+ * layer no longer waits for the CPU. The statistics (rt_route, the hits bitmap) are replayed from
+ * the picks after the step's last flush. g_q38_mr_ptr[i] keeps the slots' matrices the table names:
+ * any change (a slot reloaded, the cache rebuilt) makes it again. */
+/* QSA on the GPU (Q38_METAL_QSA, on; 0 keeps it on the CPU between two command buffers): an attention
+ * layer's cache writes, index selection and attention encode behind its projections (q38m_dec_qsa), so
+ * the layer no longer waits for the CPU either. Not with a picture's 3D positions attached. */
+static int q38_mqsa_on(void) {
+    static int v=-1;
+    if(v<0){const char *e=getenv("Q38_METAL_QSA");v=!(e&&e[0]=='0');}
+    return v;
+}
+#define Q38_MR_LAYERS 128
+static signed char g_q38_mr_state[Q38_MR_LAYERS];   /* 0 not made, 1 made, -1 not this layer */
+static const void **g_q38_mr_ptr[Q38_MR_LAYERS];
+static const Model *g_q38_mr_model;
+static int q38_mroute_on(void) {
+    static int v=-1;
+    if(v<0){const char *e=getenv("Q38_METAL_ROUTE");v=!(e&&e[0]=='0');}
+    return v;
+}
+/* the experts layer i's cache lacks, read into new slots (preads in parallel); 0: the cache
+ * cannot hold them all */
+static int q38_mroute_fill(Model *m,int i) {
+    const Cfg *c=&m->c;const int E=c->experts;LCache *lc=&m->cache[i];
+    if(!lc->slots||!lc->by_expert||lc->cap<E)return 0;
+    int *miss=(int*)malloc((size_t)E*sizeof(int)),nm=0;
+    Slot **dst=(Slot**)malloc((size_t)E*sizeof(Slot*));
+    if(!miss||!dst){free(miss);free(dst);return 0;}
+    for(int e=0;e<E;e++)if(lc->by_expert[e]<0){
+        if(!q38_cache_grow_ok(lc))break;
+        Slot *sl=&lc->slots[lc->n++];sl->eid=-1;miss[nm]=e;dst[nm++]=sl;
+    }
+    if(nm){
+        static int said;
+        if(!said){said=1;fprintf(stderr,"[metal] qwen38: reading every layer's missing experts once, for the router on the GPU "
+                                        "(Q38_METAL_ROUTE=0: not)\n");}
+        double t0=now_s();
+        const gguf_tensor *t[3];q38_gg_expert_tensors(m,i,t);
+        #pragma omp parallel for schedule(dynamic,1)
+        for(int j=0;j<nm;j++)for(int k=0;k<3;k++)q38_gg_read_expert_k(m,t,miss[j],dst[j],k);
+        for(int j=0;j<nm;j++){dst[j]->eid=miss[j];dst[j]->used=++m->clock;lc->by_expert[miss[j]]=(int)(dst[j]-lc->slots);}
+        m->expert_weight_reads+=(uint64_t)nm;
+        q38_tm_add(m,Q38_TM_EXPERT_READ,t0);
+    }
+    free(miss);free(dst);
+    for(int e=0;e<E;e++)if(lc->by_expert[e]<0)return 0;
+    return 1;
+}
+/* 1: layer i's experts all in RAM and named by its table on the GPU */
+static int q38_mroute_layer(Model *m,int i) {
+    const Cfg *c=&m->c;const int E=c->experts,H=c->hidden,I=c->inter;
+    if(i<0||i>=Q38_MR_LAYERS)return 0;
+    if(g_q38_mr_model!=m){
+        for(int j=0;j<Q38_MR_LAYERS;j++){g_q38_mr_state[j]=0;free(g_q38_mr_ptr[j]);g_q38_mr_ptr[j]=NULL;}
+        q38m_dec_etab_drop();g_q38_mr_model=m;
+    }
+    if(g_q38_mr_state[i]<0)return 0;
+    LCache *lc=&m->cache[i];
+    for(int e=0;e<E;e++)if(lc->by_expert[e]<0){
+        if(!q38_mroute_fill(m,i)){g_q38_mr_state[i]=-1;return 0;}
+        g_q38_mr_state[i]=0;break;
+    }
+    const void **pp=g_q38_mr_ptr[i];
+    int same=g_q38_mr_state[i]==1&&pp;
+    for(int e=0;e<E&&same;e++){
+        const Slot *sl=&lc->slots[lc->by_expert[e]];
+        if(pp[3*e]!=sl->gate.data||pp[3*e+1]!=sl->up.data||pp[3*e+2]!=sl->down.data)same=0;
+    }
+    if(same)return 1;
+    Q38mExpert *ex=(Q38mExpert*)calloc((size_t)E,sizeof(*ex));
+    if(!pp)pp=g_q38_mr_ptr[i]=(const void**)malloc((size_t)3*E*sizeof(void*));
+    int ok=ex&&pp;
+    for(int e=0;e<E&&ok;e++){
+        const Slot *sl=&lc->slots[lc->by_expert[e]];
+        if(!q38_mdec_expert(sl,H,I,&ex[e])){ok=0;break;}
+        pp[3*e]=sl->gate.data;pp[3*e+1]=sl->up.data;pp[3*e+2]=sl->down.data;
+    }
+    ok=ok&&q38m_dec_etab(i,ex,E,H,I);
+    free(ex);
+    g_q38_mr_state[i]=ok?1:-1;
+    return ok;
+}
+/* the statistics of the layers routed on the GPU, from their picks: what the CPU's loop records */
+static void q38_mroute_replay(Model *m,const int *layer,int n,int lo,int S) {
+    const int K=m->c.topk;
+    for(int r=0;r<n;r++){
+        const int i=layer[r];
+        const int *idx=q38m_dec_route_idx(i-lo);const float *g=q38m_dec_route_gate(i-lo);
+        if(!idx||!g)continue;
+        LCache *lc=&m->cache[i];
+        for(int s=0;s<S;s++)rt_route(i,s,idx+s*K,g+s*K,K);
+        for(int p=0;p<S*K;p++){
+            const int e=idx[p];
+            if(e<0||e>=m->c.experts)continue;
+            q38_ehit_mark(m,i,e);m->hits++;
+            if(lc->by_expert[e]>=0)lc->slots[lc->by_expert[e]].used=++m->clock;
+        }
+        rt_trace_end();
+    }
+}
 static int q38_metal_decode(Model *m,float *hyper,const int *ids,int S,int pos_base,int lo,int hi) {
     Cfg *c=&m->c;
     const int H=c->hidden,W=c->hc_width,C=c->hc_count,R=c->hc_rank,E=c->experts,K=c->topk,I=c->inter,SI=c->shared_inter;
@@ -6637,6 +6819,17 @@ static int q38_metal_decode(Model *m,float *hyper,const int *ids,int S,int pos_b
     uint8_t dev0[64]={0};
     int i=lo;
     double t0;
+    const int mroute=q38_mroute_on()&&np<=64&&E<=512&&K<=16&&q38m_dec_route_ready();
+    int mr_layers[Q38_MR_LAYERS],nmr=0;
+    /* every layer's table before the step encodes: a first step reads the missing experts, and each
+     * layer's new views are made resident as it goes (all of them at once, behind a step's single
+     * command buffer, took 20 s on 32 GB: the fresh pages compressed meanwhile) */
+    uint8_t mr_ok[Q38_MR_LAYERS]={0};
+    if(mroute)for(int j=lo;j<hi&&j-lo<Q38_MR_LAYERS;j++){
+        if(!q38_mdec_layer_ok(m,j))break;
+        mr_ok[j-lo]=(uint8_t)q38_mroute_layer(m,j);
+        q38m_rs_sync();
+    }
     for(;i<hi;i++){
         Layer *l=&m->L[i];
         if(i>lo&&!q38_mdec_layer_ok(m,i))break;   /* the CPU from here (the last layer's experts are in) */
@@ -6673,11 +6866,25 @@ static int q38_metal_decode(Model *m,float *hyper,const int *ids,int S,int pos_b
             if(!q38m_dec_mm(&mq,Q38D_MIXED,0,Q38D_QP,0,S)||!q38m_dec_mm(&mk,Q38D_MIXED,0,Q38D_KP,0,S)||
                !q38m_dec_mm(&mv,Q38D_MIXED,0,Q38D_VP,0,S)||!q38m_dec_mm(&mx,Q38D_MIXED,0,Q38D_IP,0,S))
                 q38_mdec_fatal(i,"attention projections");
+            /* QSA on the GPU: the caches' rows, the selection and the attention behind the projections */
+            if(q38_mqsa_on()&&!m->mpos&&c->rotary_dim%2==0&&c->rotary_dim/2<=256&&c->idx_kheads==1&&m->IK&&m->IK[i]&&
+               m->K[i]&&m->V[i]){
+                const float theta=i<c->layers?c->theta:c->mtp_theta;const int half=c->rotary_dim/2;
+                float base[256];
+                for(int z=0;z<half;z++)base[z]=powf(theta,(float)(2*z)/c->rotary_dim);
+                if(q38m_dec_qsa(Q38D_QP,Q38D_KP,Q38D_VP,Q38D_IP,m->K[i],m->V[i],m->IK[i],(size_t)m->kv_cap,l->kn,l->qn,
+                                l->idx_kn,l->idx_qn,base,half,pos_base,S,QH,KVH,D,IQ,ID,c->idx_ratio,c->idx_budget,
+                                q38_kv16(),c->eps,Q38D_QN,Q38D_HEADS)){
+                    if(!q38m_dec_mm(&mo,Q38D_HEADS,0,Q38D_BLOCK,0,S))q38_mdec_fatal(i,"attention output");
+                    goto attn_done;
+                }
+            }
             t0=now_s();
             if(!q38m_dec_flush())q38_mdec_fatal(i,"attention projections");
             m->timers.seconds[Q38_TM_DENSE_MATMUL]+=now_s()-t0;
             q38_attn_core(m,l,i,S,pos_base,qp,kp,vp,ip,heads,1);
             if(!q38m_dec_mm(&mo,Q38D_HEADS,0,Q38D_BLOCK,0,S))q38_mdec_fatal(i,"attention output");
+            attn_done:;
         } else {
             Q38mMat q,z,b,a,o;
             q38_mmat_dec(&l->dn_qkv,&q);q38_mmat_dec(&l->dn_z,&z);q38_mmat_dec(&l->dn_b,&b);q38_mmat_dec(&l->dn_a,&a);q38_mmat_dec(&l->dn_out,&o);
@@ -6698,6 +6905,15 @@ static int q38_metal_decode(Model *m,float *hyper,const int *ids,int S,int pos_b
            !q38m_dec_ffn(Q38D_MIXED,S,H,SI,&sg,&su,&sd,Q38D_SHARED)||
            !q38m_dec_mm(&gv,Q38D_MIXED,0,Q38D_SGL,0,S))
             q38_mdec_fatal(i,"the MoE's input");
+        /* the router on the GPU: the layer's experts and their sum behind its logits, no flush */
+        if(mroute&&i-lo<Q38_MR_LAYERS&&nmr<Q38_MR_LAYERS&&mr_ok[i-lo]){
+            if(q38m_dec_route(i,Q38D_LOGITS,S,E,K,c->norm_topk,Q38D_MIXED,H,I,Q38D_EO,Q38D_SHARED,Q38D_SGL,Q38D_BLOCK,i-lo)){
+                mr_layers[nmr++]=i;
+                if(!q38m_dec_gr_apply(Q38D_HYPER,Q38D_BLOCK,Q38D_INJ,S,H,C))q38_mdec_fatal(i,"hyper-connection write");
+                continue;
+            }
+            g_q38_mr_state[i]=0;   /* its table was dropped (a view forgotten): made again next step */
+        }
         t0=now_s();
         if(!q38m_dec_flush())q38_mdec_fatal(i,"a layer");
         m->timers.seconds[Q38_TM_DENSE_MATMUL]+=now_s()-t0;
@@ -6768,6 +6984,7 @@ static int q38_metal_decode(Model *m,float *hyper,const int *ids,int S,int pos_b
     t0=now_s();
     if(!q38m_dec_flush())q38_mdec_fatal(i,"the last layer");
     m->timers.seconds[Q38_TM_DENSE_MATMUL]+=now_s()-t0;
+    q38_mroute_replay(m,mr_layers,nmr,lo,S);
     memcpy(hyper,hy,(size_t)S*W*sizeof(float));
     q38m_dec_count(i-lo);
     return i;

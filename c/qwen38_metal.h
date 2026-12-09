@@ -33,6 +33,11 @@ typedef struct {
 } Q38mExpert;
 float *q38m_moe_x(size_t rows, int H);
 int q38m_moe_run(const Q38mExpert *ex, int n, int H, int I, float *out);
+/* q38m_moe_run in two halves: committed, then waited for (its results copied into out). One run pending at
+ * a time; until its end its inputs (q38m_moe_x's buffer, sized beforehand for every run that overlaps) and
+ * its experts' weights must stay as they are. begin 1: committed; end 1: computed. */
+int q38m_moe_begin(const Q38mExpert *ex, int n, int H, int I, float *out);
+int q38m_moe_end(void);
 
 /* DeltaNet's delta rule over a prompt chunk (metal/qwen38.metal q38m_dn_rec: the arithmetic of
  * the CPU loop). qk [rows][2][kh][kd] normalized q then k; v of row r, value head h at
@@ -104,6 +109,32 @@ int q38m_dec_sum(int eo, int shared, int sgl, int block, const int *pos, const f
  * read in place; q [S][QH][D] normed and roped, qraw [S][QH][2D] (the gate at + D) -> out [S][QH][D] */
 int q38m_dec_attn(int q, int qraw, const float *K, const float *V, size_t kv_cap, const int *sel, const int *nsel,
                   int maxsel, int S, int QH, int KVH, int D, int out);
+/* The router on the GPU (Q38_METAL_ROUTE): for a layer whose experts are all in RAM. q38m_dec_etab
+ * keeps table `slot` of the E experts' matrices (ex[e], first and count unused); 0: not made (no
+ * residency set, a type the kernels do not read). q38m_dec_route then encodes, after the router's
+ * logits [S][E] in buffer `logits`: the softmax, the top K (gates over the K's sum when norm, else
+ * over all), the grouping by expert, the experts of table `slot` over x [S][H] into eo, and block =
+ * their gated sum + sigmoid(sgl) shared (q38m_dec_sum's). The picks [S][K] stay at record rec,
+ * read after the flush by q38m_dec_route_idx / _gate. q38m_dec_etab_drop forgets every table. */
+int q38m_dec_route_ready(void);
+int q38m_dec_etab(int slot, const Q38mExpert *ex, int E, int H, int I);
+void q38m_dec_etab_drop(void);
+/* the residency set's new views made resident now (not while a step's ops are encoded) */
+void q38m_rs_sync(void);
+int q38m_dec_route(int slot, int logits, int S, int E, int K, int norm, int x, int H, int I, int eo, int shared, int sgl,
+                   int block, int rec);
+const int *q38m_dec_route_idx(int rec);
+const float *q38m_dec_route_gate(int rec);
+/* QSA on the GPU (Q38_METAL_QSA): q38_attn_core's work after a decode step's projections (qp [S][QH][2D],
+ * kp, vp [S][KVH][D], ip [S][IQ + 1][ID], in step buffers) in the command buffer: the K, V and index-key
+ * rows normed (wk; K and V rounded to float16 when kv16) and turned (base[half]: the CPU's powf, positions
+ * pos0 + s) into the caches K, V [KVH][kv_cap][D] and IK [kv_cap][ID] in place, the queries normed (wq)
+ * and turned into buffer qn, the index queries (wiq), every block of R index keys pooled (wik) and
+ * scored, each row's budget / R best blocks and its tail chosen, then q38m_dec_attn's attention into
+ * out. 0: not encoded (a shape it does not take). */
+int q38m_dec_qsa(int qp, int kp, int vp, int ip, float *K, float *V, float *IK, size_t kv_cap, const float *wk,
+                 const float *wq, const float *wik, const float *wiq, const float *base, int half, int pos0, int S, int QH,
+                 int KVH, int D, int IQ, int ID, int R, int budget, int kv16, float eps, int qn, int out);
 int q38m_dec_flush(void);
 void q38m_dec_count(int layers);
 

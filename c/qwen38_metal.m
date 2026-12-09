@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "qwen38_metal.h"
+#include "ggml_grids.h"
 
 static const char q38m_source[] = {
 #embed "metal/qwen38.metal"
@@ -17,7 +18,8 @@ static const char q38m_source[] = {
 /* Twin of q36_gq_args in metal/qwen38.metal. */
 typedef struct { uint32_t rows, in, out, type, row_bytes; float scale; uint32_t lpr; } q38m_gq_args;
 
-enum { GQ_Q8_0 = 8, GQ_Q4_K = 12, GQ_Q5_K = 13, GQ_Q6_K = 14, GQ_IQ4_NL = 20, GQ_IQ4_XS = 23 };
+enum { GQ_Q8_0 = 8, GQ_Q4_K = 12, GQ_Q5_K = 13, GQ_Q6_K = 14, GQ_IQ4_NL = 20, GQ_IQ4_XS = 23, GQ_IQ2_XXS = 16,
+       GQ_IQ2_XS = 17, GQ_IQ3_XXS = 18, GQ_IQ3_S = 21, GQ_IQ2_S = 22, GQ_IQ1_M = 29 };
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_state;   /* 0 not tried, 1 ready, -1 off */
@@ -36,10 +38,13 @@ static id<MTLBuffer> g_dl[20];   /* staging of q38m_dn_layer */
 static unsigned long long g_dnl_calls;
 /* decode on the GPU (q38m_dec_*) */
 static id<MTLComputePipelineState> g_gr_apply, g_moe_vec, g_moe_sum, g_dl_conv_snap, g_dn_snap, g_vmr[5], g_apart, g_amerge;
+static id<MTLComputePipelineState> g_route;
+static id<MTLComputePipelineState> g_qprep, g_qscore, g_qsel;   /* QSA on the GPU (q38m_dec_qsa) */
+static unsigned long long g_qsa_layers;   /* the router on the GPU (q38m_dec_route) */
 static id<MTLCommandBuffer> g_dcb;
 static id<MTLComputeCommandEncoder> g_denc;
 static id<MTLBuffer> g_db[Q38M_DEC_BUFS];
-static id<MTLBuffer> g_dsc[24];   /* the decode ops' own scratch */
+static id<MTLBuffer> g_dsc[32];   /* the decode ops' own scratch */
 static unsigned long long g_dec_flushes, g_dec_layers;
 static double g_dec_s, g_dec_gpu;
 static id<MTLBuffer> g_st[8];   /* staging for the DeltaNet and attention calls */
@@ -61,6 +66,10 @@ static q38m_view g_views[Q38M_VIEWS];
 static id g_rs;          /* id<MTLResidencySet> */
 static int g_rs_dirty;
 static unsigned g_nviews;
+/* the router on the GPU's expert tables (q38m_dec_etab): g_etab_e[slot] its experts, 0 none */
+#define Q38M_ETABS 128
+static id<MTLBuffer> g_etab[Q38M_ETABS];
+static int g_etab_e[Q38M_ETABS];
 
 
 static int q38m_init_locked(void) {
@@ -77,7 +86,37 @@ static int q38m_init_locked(void) {
         }
         NSError *err = nil;
         MTLCompileOptions *opt = [MTLCompileOptions new];
-        id<MTLLibrary> lib = [g_dev newLibraryWithSource:[NSString stringWithUTF8String:q38m_source]
+        /* the i-quants' grids (ggml_grids.h) as constant arrays ahead of the kernels' source */
+        NSMutableString *src = [NSMutableString stringWithCapacity:sizeof q38m_source + 200000];
+        {
+            /* each entry one word or two: IQ2's and IQ1's 8 bytes a uint2, IQ3's 4 a uint (little-endian bytes) */
+            struct { const char *name, *ty; const uint8_t *p; size_t n, per; } gr[] = {
+                {"q38_g_iq2xxs", "uint2", GGML_IQ2XXS_GRID, sizeof GGML_IQ2XXS_GRID, 8},
+                {"q38_g_iq2xs", "uint2", GGML_IQ2XS_GRID, sizeof GGML_IQ2XS_GRID, 8},
+                {"q38_g_iq2s", "uint2", GGML_IQ2S_GRID, sizeof GGML_IQ2S_GRID, 8},
+                {"q38_g_iq3xxs", "uint", GGML_IQ3XXS_GRID, sizeof GGML_IQ3XXS_GRID, 4},
+                {"q38_g_iq3s", "uint", GGML_IQ3S_GRID, sizeof GGML_IQ3S_GRID, 4},
+                {"q38_g_iq1s", "uint2", (const uint8_t *)GGML_IQ1S_GRID, sizeof GGML_IQ1S_GRID, 8},
+                {"q38_g_ksigns", "uchar", GGML_KSIGNS_IQ2XS, sizeof GGML_KSIGNS_IQ2XS, 1}};
+            char *buf = malloc(16 * 16384 + 256);
+            for (size_t g = 0; buf && g < sizeof gr / sizeof gr[0]; g++) {
+                const size_t ne = gr[g].n / gr[g].per;
+                size_t o = (size_t)sprintf(buf, "constant %s %s[%zu] = {", gr[g].ty, gr[g].name, ne);
+                for (size_t i = 0; i < ne; i++) {
+                    const uint8_t *e = gr[g].p + i * gr[g].per;
+                    uint32_t w0 = 0, w1 = 0;
+                    for (size_t b = 0; b < gr[g].per && b < 4; b++) w0 |= (uint32_t)e[b] << (8 * b);
+                    for (size_t b = 4; b < gr[g].per; b++) w1 |= (uint32_t)e[b] << (8 * (b - 4));
+                    if (gr[g].per == 8) o += (size_t)sprintf(buf + o, "{0x%xu,0x%xu},", w0, w1);
+                    else o += (size_t)sprintf(buf + o, "0x%xu,", w0);
+                }
+                sprintf(buf + o, "};\n");
+                [src appendString:[NSString stringWithUTF8String:buf]];
+            }
+            free(buf);
+            [src appendString:[NSString stringWithUTF8String:q38m_source]];
+        }
+        id<MTLLibrary> lib = [g_dev newLibraryWithSource:src
                                                  options:opt error:&err];
         if (!lib) {
             fprintf(stderr, "[metal] qwen38: the kernels do not build: %s\n", err.localizedDescription.UTF8String);
@@ -103,12 +142,13 @@ static int q38m_init_locked(void) {
             g_gr_inj = f4 ? [g_dev newComputePipelineStateWithFunction:f4 error:&err] : nil;
         }
         {
-            const char *names[11] = {"q38m_gr_apply", "q38m_moe_vec", "q38m_moe_sum", "q38m_dnl_conv_snap", "q38m_dn_rec_snap",
+            const char *names[15] = {"q38m_gr_apply", "q38m_moe_vec", "q38m_moe_sum", "q38m_dnl_conv_snap", "q38m_dn_rec_snap",
                                      "q38m_vec_mr1", "q38m_vec_mr2", "q38m_vec_mr3", "q38m_vec_mr4", "q38m_attn_part",
-                                     "q38m_attn_merge"};
-            id<MTLComputePipelineState> __strong *dst[11] = {&g_gr_apply, &g_moe_vec, &g_moe_sum, &g_dl_conv_snap, &g_dn_snap,
-                                                             &g_vmr[1], &g_vmr[2], &g_vmr[3], &g_vmr[4], &g_apart, &g_amerge};
-            for (int i = 0; i < 11; i++) {
+                                     "q38m_attn_merge", "q38m_route", "q38m_qsa_prep", "q38m_qsa_score", "q38m_qsa_select"};
+            id<MTLComputePipelineState> __strong *dst[15] = {&g_gr_apply, &g_moe_vec, &g_moe_sum, &g_dl_conv_snap, &g_dn_snap,
+                                                             &g_vmr[1], &g_vmr[2], &g_vmr[3], &g_vmr[4], &g_apart, &g_amerge,
+                                                             &g_route, &g_qprep, &g_qscore, &g_qsel};
+            for (int i = 0; i < 15; i++) {
                 id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:names[i]]];
                 *dst[i] = f ? [g_dev newComputePipelineStateWithFunction:f error:&err] : nil;
             }
@@ -169,6 +209,7 @@ int q38m_type_ok(int type, int cols) {
     case 0: case 1: case 30:   /* F32, F16, BF16 rows */
     case GQ_Q8_0: case GQ_IQ4_NL: blk = 32; break;
     case GQ_Q4_K: case GQ_Q5_K: case GQ_Q6_K: case GQ_IQ4_XS: blk = 256; break;
+    case GQ_IQ2_XXS: case GQ_IQ2_XS: case GQ_IQ2_S: case GQ_IQ3_XXS: case GQ_IQ3_S: case GQ_IQ1_M: blk = 256; break;   /* q38_iq_group8 */
     default: return 0;
     }
     return cols > 0 && cols % blk == 0;
@@ -216,6 +257,7 @@ void q38m_forget(const void *p) {
             v->base = 0; v->buf = NULL; g_nviews--; removed = 1;
         }
     }
+    if (removed) for (int i = 0; i < Q38M_ETABS; i++) g_etab_e[i] = 0;   /* a table may name it */
     if (removed) {   /* rebuild the probe chains */
         q38m_view *old = malloc(sizeof g_views);
         if (old) {
@@ -325,12 +367,27 @@ static double q38m_now(void) {
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
-static int q38m_wait(id<MTLCommandBuffer> cb, const char *what) {
+/* cb committed, the residency set brought up to date first */
+static void q38m_commit(id<MTLCommandBuffer> cb) {
     if (g_rs_dirty) {
         if (@available(macOS 15.0, *)) { [(id<MTLResidencySet>)g_rs commit]; [(id<MTLResidencySet>)g_rs requestResidency]; }
         g_rs_dirty = 0;
     }
     [cb commit];
+}
+/* a committed cb waited for: 1 completed */
+static int q38m_wait_done(id<MTLCommandBuffer> cb, const char *what) {
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+        g_fail++;
+        fprintf(stderr, "[metal] qwen38: %s failed (%s), the CPU computes it\n", what,
+                cb.error ? cb.error.localizedDescription.UTF8String : "no error given");
+        return 0;
+    }
+    return 1;
+}
+static int q38m_wait(id<MTLCommandBuffer> cb, const char *what) {
+    q38m_commit(cb);
     [cb waitUntilCompleted];
     if (cb.status != MTLCommandBufferStatusCompleted) {
         g_fail++;
@@ -368,8 +425,11 @@ int q38m_gemm(float *y, const float *x, const void *w, int type, size_t rb, int 
     return ok;
 }
 
+int q38m_moe_end(void);
+static int g_mp_pending(void);
 float *q38m_moe_x(size_t rows, int H) {
     if (!q38m_ready()) return NULL;
+    if (g_mp_pending() && (!g_mx || g_mx.length < rows * (size_t)H * sizeof(float))) q38m_moe_end();   /* no resize under a run */
     pthread_mutex_lock(&g_lock);
     id<MTLBuffer> b = q38m_staging(&g_mx, rows * (size_t)H * sizeof(float));
     pthread_mutex_unlock(&g_lock);
@@ -383,11 +443,48 @@ static int q38m_moe_run_each(const Q38mExpert *ex, int n, int H, int I, float *o
  * gate's buffer; down), over tiles of up to 32 rows of one expert: the weights reached through
  * their GPU addresses, so one dispatch spans every expert. Q38_METAL_MOE_OLD=1: an expert's
  * products a dispatch each (q38m_moe_run_each). */
-int q38m_moe_run(const Q38mExpert *ex, int n, int H, int I, float *out) {
-    static int old = -1;
-    if (old < 0) { const char *e = getenv("Q38_METAL_MOE_OLD"); old = e && e[0] == '1'; }
-    if (!q38m_ready() || n < 1 || !g_mx) return 0;
-    if (old || !g_moe) return q38m_moe_run_each(ex, n, H, I, out);
+/* A routed-expert run committed and not yet waited for (q38m_moe_begin .. q38m_moe_end): one at a time; its
+ * results land in out at its experts' rows when it is waited for. */
+static struct {
+    id<MTLCommandBuffer> cb;
+    id<MTLBuffer> yb;
+    int *first, *count, n, H;
+    float *out;
+    double t0;
+} g_mp;
+
+static int g_mp_pending(void) { return g_mp.cb != nil; }
+
+int q38m_moe_end(void) {
+    if (!g_mp.cb) return 0;
+    int ok = 0;
+    pthread_mutex_lock(&g_lock);
+    @autoreleasepool {
+        if (q38m_wait_done(g_mp.cb, "a layer's routed experts")) {
+            const float *ys = (const float *)g_mp.yb.contents;
+            for (int e = 0; e < g_mp.n; e++)
+                memcpy(g_mp.out + (size_t)g_mp.first[e] * g_mp.H, ys + (size_t)g_mp.first[e] * g_mp.H,
+                       (size_t)g_mp.count[e] * g_mp.H * sizeof(float));
+            ok = 1;
+            g_moe_calls++;
+            g_moe_experts += (unsigned long long)g_mp.n;
+        }
+        g_gpu_s += q38m_now() - g_mp.t0;
+        g_mp.cb = nil; g_mp.yb = nil;
+        free(g_mp.first); g_mp.first = g_mp.count = NULL;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return ok;
+}
+
+/* The experts' three matrices as three dispatches of q38m_moe_mm (gate; up and the SwiGLU into the
+ * gate's buffer; down), over tiles of up to 32 rows of one expert: the weights reached through
+ * their GPU addresses, so one dispatch spans every expert. Committed, not waited for: q38m_moe_end
+ * waits and copies the results out (a run still pending is ended first). The inputs stay in
+ * q38m_moe_x's buffer until then, and their weights must not change. 1: committed. */
+int q38m_moe_begin(const Q38mExpert *ex, int n, int H, int I, float *out) {
+    if (g_mp.cb) q38m_moe_end();
+    if (!q38m_ready() || n < 1 || !g_mx || !g_moe) return 0;
     for (int e = 0; e < n; e++)
         for (int k = 0; k < 3; k++)
             if (!q38m_type_ok(ex[e].type[k], k < 2 ? H : I) || ex[e].rb[k] > UINT32_MAX) return 0;
@@ -396,7 +493,10 @@ int q38m_moe_run(const Q38mExpert *ex, int n, int H, int I, float *out) {
         if (ex[e].first + ex[e].count > hi) hi = ex[e].first + ex[e].count;
         nt += (ex[e].count + Q38M_NR - 1) / Q38M_NR;
     }
-    if (!nt) return 1;
+    int *fc = (int *)malloc(sizeof(int) * 2 * (size_t)n);
+    if (!fc) return 0;
+    for (int e = 0; e < n; e++) { fc[e] = ex[e].first; fc[n + e] = ex[e].count; }
+    if (!nt) { free(fc); return 0; }
     int ok = 0;
     pthread_mutex_lock(&g_lock);
     @autoreleasepool {
@@ -442,21 +542,27 @@ int q38m_moe_run(const Q38mExpert *ex, int n, int H, int I, float *out) {
             }
         }
         if (enc) [enc endEncoding];
-        if (bad) {
-            if (cb) [cb commit];   /* nothing was dispatched, or nothing waits on it */
-        } else if (q38m_wait(cb, "a layer's routed experts")) {
-            const float *ys = (const float *)yb.contents;
-            for (int e = 0; e < n; e++)
-                memcpy(out + (size_t)ex[e].first * H, ys + (size_t)ex[e].first * H,
-                       (size_t)ex[e].count * H * sizeof(float));
+        if (cb) q38m_commit(cb);   /* nothing was dispatched when bad: nothing waits on it */
+        if (!bad) {
+            g_mp.cb = cb; g_mp.yb = yb; g_mp.first = fc; g_mp.count = fc + n; g_mp.n = n; g_mp.H = H;
+            g_mp.out = out; g_mp.t0 = t0;
+            fc = NULL;
             ok = 1;
-            g_moe_calls++;
-            g_moe_experts += (unsigned long long)n;
+        } else {
+            g_gpu_s += q38m_now() - t0;
         }
-        g_gpu_s += q38m_now() - t0;
     }
     pthread_mutex_unlock(&g_lock);
+    free(fc);
     return ok;
+}
+
+int q38m_moe_run(const Q38mExpert *ex, int n, int H, int I, float *out) {
+    static int old = -1;
+    if (old < 0) { const char *e = getenv("Q38_METAL_MOE_OLD"); old = e && e[0] == '1'; }
+    if (!q38m_ready() || n < 1 || !g_mx) return 0;
+    if (old || !g_moe) return q38m_moe_run_each(ex, n, H, I, out);
+    return q38m_moe_begin(ex, n, H, I, out) && q38m_moe_end();
 }
 
 static int q38m_moe_run_each(const Q38mExpert *ex, int n, int H, int I, float *out) {
@@ -862,6 +968,7 @@ typedef struct { uint64_t p[4]; uint32_t n, pad[3]; } q38m_snap_c;
 typedef struct { uint32_t ex, first, n, pad; } q38m_vtile_c;
 typedef struct { uint32_t in, out, act, gather; } q38m_vargs_c;
 typedef struct { uint32_t rows, h, k, shared, acc; } q38m_sum_args_c;
+typedef struct { uint32_t rows, e, k, norm; } q38m_route_args_c;
 typedef struct { uint32_t rows, h, c, r; float eps; } q38m_gr_args_c;
 typedef struct { uint32_t rows, cd, ck, vh, kh, kd, vd, tiled, adirect; float eps; } q38m_dnl_args_c;
 typedef struct { uint32_t rows, vh, kh, kd, vd, tiled, cd, voff; } q38m_dn_args_c;
@@ -1240,9 +1347,151 @@ int q38m_dec_sum(int eo, int shared, int sgl, int block, const int *pos, const f
     return 1;
 }
 
+/* ---- The router on the GPU (Q38_METAL_ROUTE): a layer whose every expert is in RAM keeps one table
+ * of their three matrices' GPU addresses (g_etab[slot], [3][E] q38m_mex), so the softmax, the top k,
+ * the grouping by expert, the experts and their sum encode after the router's product in the same
+ * command buffer: no wait for the CPU to pick. The picks land in g_ridx / g_rgate at record rec (a
+ * layer of the step) for the CPU to replay the statistics after the flush. Needs the residency set
+ * (macOS 15): the table's weights are reached through their addresses, never bound. */
+#define Q38M_RREC 128
+#define Q38M_RSTRIDE 64   /* ints a record: 256 bytes, a constant buffer's offset alignment */
+static id<MTLBuffer> g_ridx, g_rgate;
+static unsigned long long g_route_layers;
+
+int q38m_dec_route_ready(void) {
+    if (!q38m_dec_ready() || !g_route || !g_rs || g_route.maxTotalThreadsPerThreadgroup < 256) return 0;
+    pthread_mutex_lock(&g_lock);
+    if (!g_ridx) g_ridx = [g_dev newBufferWithLength:(size_t)Q38M_RREC * Q38M_RSTRIDE * sizeof(int) options:MTLResourceStorageModeShared];
+    if (!g_rgate) g_rgate = [g_dev newBufferWithLength:(size_t)Q38M_RREC * Q38M_RSTRIDE * sizeof(float) options:MTLResourceStorageModeShared];
+    int ok = g_ridx && g_rgate;
+    pthread_mutex_unlock(&g_lock);
+    return ok;
+}
+
+int q38m_dec_etab(int slot, const Q38mExpert *ex, int E, int H, int I) {
+    if (slot < 0 || slot >= Q38M_ETABS || E < 1 || E > 512 || !q38m_dec_route_ready()) return 0;
+    for (int e = 0; e < E; e++)
+        for (int k = 0; k < 3; k++)
+            if (!ex[e].w[k] || !q38m_type_ok(ex[e].type[k], k < 2 ? H : I) || ex[e].type[k] == 0 || ex[e].type[k] == 1 ||
+                ex[e].type[k] == 30 || ex[e].rb[k] > UINT32_MAX)
+                return 0;
+    int ok = 0;
+    pthread_mutex_lock(&g_lock);
+    @autoreleasepool {
+        const size_t bytes = (size_t)3 * E * sizeof(q38m_mex);
+        id<MTLBuffer> b = g_etab[slot];
+        if (!b || b.length < bytes) b = [g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (b) {
+            q38m_mex *et = (q38m_mex *)b.contents;
+            ok = 1;
+            for (int e = 0; e < E && ok; e++) {
+                const int O[3] = {I, I, H};
+                for (int k = 0; k < 3; k++) {
+                    size_t wo = 0;
+                    id<MTLBuffer> w = q38m_view_of(ex[e].w[k], ex[e].rb[k] * (size_t)O[k], &wo);
+                    if (!w) { ok = 0; break; }
+                    et[(size_t)k * E + e] = (q38m_mex){w.gpuAddress + wo, (uint32_t)ex[e].type[k], (uint32_t)ex[e].rb[k], 0};
+                }
+            }
+            if (ok) { g_etab[slot] = b; g_etab_e[slot] = E; }
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return ok;
+}
+
+void q38m_dec_etab_drop(void) {
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < Q38M_ETABS; i++) g_etab_e[i] = 0;
+    pthread_mutex_unlock(&g_lock);
+}
+
+int q38m_dec_route(int slot, int logits, int S, int E, int K, int norm, int x, int H, int I, int eo, int shared, int sgl,
+                   int block, int rec) {
+    const int np = S * K;
+    if (slot < 0 || slot >= Q38M_ETABS || g_etab_e[slot] != E || !g_etab[slot] || rec < 0 || rec >= Q38M_RREC || S < 1 ||
+        S > 8 || K < 1 || K > 32 || np > Q38M_RSTRIDE || E > 512 || !g_ridx || !g_rgate || !g_db[logits] || !g_db[x] ||
+        !g_db[eo] || !g_db[shared] || !g_db[sgl] || !g_db[block])
+        return 0;
+    pthread_mutex_lock(&g_lock);
+    @autoreleasepool {
+        const size_t F = sizeof(float), ro = (size_t)rec * Q38M_RSTRIDE * sizeof(int);
+        id<MTLBuffer> bg = q38m_dec_sc(15, (size_t)64 * I * F), bt = q38m_dec_sc(19, (size_t)64 * sizeof(q38m_vtile_c)),
+                      bp = q38m_dec_sc(20, 64 * sizeof(int)), bx = q38m_dec_sc(21, 64 * sizeof(uint32_t)),
+                      bd = q38m_dec_sc(22, 8 * sizeof(uint32_t));
+        if (!bg || !bt || !bp || !bx || !bd) { pthread_mutex_unlock(&g_lock); return 0; }
+        const uint32_t io[2] = {(uint32_t)I, (uint32_t)H};
+        id<MTLComputeCommandEncoder> enc = q38m_dec_enc();
+        q38m_route_args_c ra = {(uint32_t)S, (uint32_t)E, (uint32_t)K, (uint32_t)(norm != 0)};
+        [enc setComputePipelineState:g_route];
+        [enc setBuffer:g_db[logits] offset:0 atIndex:0];
+        [enc setBuffer:g_ridx offset:ro atIndex:1];
+        [enc setBuffer:g_rgate offset:ro atIndex:2];
+        [enc setBytes:&ra length:sizeof ra atIndex:3];
+        [enc setBuffer:bt offset:0 atIndex:4];
+        [enc setBuffer:bp offset:0 atIndex:5];
+        [enc setBuffer:bx offset:0 atIndex:6];
+        [enc setBuffer:bd offset:0 atIndex:7];
+        [enc setBytes:io length:sizeof io atIndex:8];
+        const NSUInteger nth = (NSUInteger)(S > 2 ? S : 2) * 32;   /* a SIMD group a row, and np <= 64 threads */
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(nth, 1, 1)];
+        /* the experts: q38m_dec_experts' three dispatches, a tile a distinct expert (grids from the GPU) */
+        [enc setComputePipelineState:g_moe_vec];
+        [enc setBuffer:g_tab offset:0 atIndex:1];
+        [enc setBuffer:bt offset:0 atIndex:4];
+        [enc setBuffer:bx offset:0 atIndex:6];
+        for (int k = 0; k < 3; k++) {
+            const int in = k < 2 ? H : I, O = k < 2 ? I : H;
+            q38m_vargs_c va = {(uint32_t)in, (uint32_t)O, (uint32_t)(k == 1), (uint32_t)(k < 2)};
+            [enc setBuffer:g_etab[slot] offset:(size_t)k * E * sizeof(q38m_mex) atIndex:0];
+            [enc setBuffer:k < 2 ? g_db[x] : bg offset:0 atIndex:2];
+            [enc setBuffer:k < 2 ? bg : g_db[eo] offset:0 atIndex:3];
+            [enc setBytes:&va length:sizeof va atIndex:5];
+            [enc dispatchThreadgroupsWithIndirectBuffer:bd indirectBufferOffset:(k < 2 ? 0 : 3) * sizeof(uint32_t)
+                                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        /* their weighted sum with the shared expert's (q38m_dec_sum), pos and gate from the GPU */
+        q38m_sum_args_c a = {(uint32_t)S, (uint32_t)H, (uint32_t)K, 1u, 0u};
+        [enc setComputePipelineState:g_moe_sum];
+        [enc setBuffer:g_db[eo] offset:0 atIndex:0];
+        [enc setBuffer:g_db[shared] offset:0 atIndex:1];
+        [enc setBuffer:g_db[sgl] offset:0 atIndex:2];
+        [enc setBuffer:g_db[block] offset:0 atIndex:3];
+        [enc setBuffer:bp offset:0 atIndex:4];
+        [enc setBuffer:g_rgate offset:ro atIndex:5];
+        [enc setBytes:&a length:sizeof a atIndex:6];
+        [enc dispatchThreads:MTLSizeMake((size_t)S * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        g_route_layers++;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return 1;
+}
+
+void q38m_rs_sync(void) {
+    pthread_mutex_lock(&g_lock);
+    if (g_rs && g_rs_dirty && !g_denc) {
+        if (@available(macOS 15.0, *)) { [(id<MTLResidencySet>)g_rs commit]; [(id<MTLResidencySet>)g_rs requestResidency]; }
+        g_rs_dirty = 0;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+const int *q38m_dec_route_idx(int rec) {
+    return g_ridx && rec >= 0 && rec < Q38M_RREC ? (const int *)g_ridx.contents + (size_t)rec * Q38M_RSTRIDE : NULL;
+}
+const float *q38m_dec_route_gate(int rec) {
+    return g_rgate && rec >= 0 && rec < Q38M_RREC ? (const float *)g_rgate.contents + (size_t)rec * Q38M_RSTRIDE : NULL;
+}
+
 #define Q38M_ACH 64   /* selected positions a threadgroup of q38m_attn_part */
+static int q38m_dec_attn_locked(int q, int qraw, const float *K, const float *V, size_t kv_cap, const int *sel,
+                                const int *nsel, int maxsel, int S, int QH, int KVH, int D, int out, int locked);
 int q38m_dec_attn(int q, int qraw, const float *K, const float *V, size_t kv_cap, const int *sel, const int *nsel,
                   int maxsel, int S, int QH, int KVH, int D, int out) {
+    return sel ? q38m_dec_attn_locked(q, qraw, K, V, kv_cap, sel, nsel, maxsel, S, QH, KVH, D, out, 0) : 0;
+}
+static int q38m_dec_attn_locked(int q, int qraw, const float *K, const float *V, size_t kv_cap, const int *sel,
+                                const int *nsel, int maxsel, int S, int QH, int KVH, int D, int out, int locked) {
     const int G = KVH > 0 ? QH / KVH : 0;
     if (!q38m_dec_ready() || S < 1 || S > 8 || KVH < 1 || QH % KVH || G > 16 || D % 32 || D > 1024 || !g_apart ||
         !g_amerge || g_apart.maxTotalThreadsPerThreadgroup < 256 || g_amerge.maxTotalThreadsPerThreadgroup < 256 ||
@@ -1253,7 +1502,7 @@ int q38m_dec_attn(int q, int qraw, const float *K, const float *V, size_t kv_cap
     for (int s = 0; s < S; s++) if (nsel[s] > mx) mx = nsel[s];
     const int nch = mx > 0 ? (mx + Q38M_ACH - 1) / Q38M_ACH : 1;
     int ok = 0;
-    pthread_mutex_lock(&g_lock);
+    if (!locked) pthread_mutex_lock(&g_lock);
     @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = q38m_dec_enc();
         const size_t kvb = (size_t)KVH * kv_cap * D * sizeof(float);
@@ -1266,7 +1515,7 @@ int q38m_dec_attn(int q, int qraw, const float *K, const float *V, size_t kv_cap
                       bpo = q38m_dec_sc(17, (size_t)8 * QH * nchmax * D * sizeof(float)),
                       bps = q38m_dec_sc(18, (size_t)8 * QH * nchmax * 2 * sizeof(float));
         if (bk && bv && bs && bpo && bps && nch <= nchmax) {
-            memcpy(bs.contents, sel, (size_t)S * maxsel * sizeof(int));
+            if (sel) memcpy(bs.contents, sel, (size_t)S * maxsel * sizeof(int));   /* NULL: q38m_dec_qsa wrote it there */
             int ns[8];
             for (int s = 0; s < S; s++) ns[s] = nsel[s];
             uint32_t a[7] = {(uint32_t)S, (uint32_t)QH, (uint32_t)KVH, (uint32_t)D, (uint32_t)kv_cap, (uint32_t)maxsel, (uint32_t)nch};
@@ -1289,6 +1538,88 @@ int q38m_dec_attn(int q, int qraw, const float *K, const float *V, size_t kv_cap
             [enc setBytes:a length:sizeof a atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((size_t)S * QH, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             ok = 1;
+        }
+    }
+    if (!locked) pthread_mutex_unlock(&g_lock);
+    return ok;
+}
+
+/* QSA on the GPU (q38_attn_core's work between the projections and the attention, metal/qwen38.metal
+ * q38m_qsa_*): the K, V and index-key rows normed, turned and written to the caches in place, the
+ * queries (into buffer qn) and index queries, every context block's pooled key scored, each row's
+ * budget / r best blocks chosen there, then the attention over them (q38m_dec_attn's kernels) into out.
+ * nsel: each row's count, the CPU's formula. 0: not encoded (the CPU's path then). */
+typedef struct { uint32_t rows, qh, kvh, d, iq, id, cap, hf, pos0, r, budget, maxsel, kv16, maxblocks; float eps; } q38m_qsa_args_c;
+int q38m_dec_qsa(int qp, int kp, int vp, int ip, float *K, float *V, float *IK, size_t kv_cap, const float *wk,
+                 const float *wq, const float *wik, const float *wiq, const float *base, int half, int pos0, int S, int QH,
+                 int KVH, int D, int IQ, int ID, int R, int budget, int kv16, float eps, int qn, int out) {
+    const int maxsel = budget + R - 1, maxblocks = (pos0 + S) / R;
+    if (!q38m_dec_ready() || !g_qprep || !g_qscore || !g_qsel || g_qsel.maxTotalThreadsPerThreadgroup < 256 || S < 1 ||
+        S > 8 || D % 32 || ID % 32 || D > 512 || ID > 512 || half < 32 || half % 32 || 2 * half > ID || 2 * half > D ||
+        half > 256 || R < 1 || budget < R || pos0 < 0 || (size_t)(pos0 + S) > kv_cap || !g_db[qp] || !g_db[kp] ||
+        !g_db[vp] || !g_db[ip] || !g_db[qn] || !g_db[out])
+        return 0;
+    int nsel[8];
+    for (int s = 0; s < S; s++) {
+        const int visible = pos0 + s + 1, nb = visible / R, take = nb < budget / R ? nb : budget / R;
+        nsel[s] = take * R + visible - nb * R;
+    }
+    int ok = 0;
+    pthread_mutex_lock(&g_lock);
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> enc = q38m_dec_enc();
+        const size_t F = sizeof(float), kvb = (size_t)KVH * kv_cap * D * F;
+        size_t ko = 0, vo = 0, io = 0, wko = 0, wqo = 0, wiko = 0, wiqo = 0;
+        id<MTLBuffer> bk = q38m_dec_view(enc, K, kvb, &ko, MTLResourceUsageRead | MTLResourceUsageWrite),
+                      bv = q38m_dec_view(enc, V, kvb, &vo, MTLResourceUsageRead | MTLResourceUsageWrite),
+                      bi = q38m_dec_view(enc, IK, kv_cap * ID * F, &io, MTLResourceUsageRead | MTLResourceUsageWrite),
+                      bwk = q38m_dec_view(enc, wk, (size_t)D * F, &wko, MTLResourceUsageRead),
+                      bwq = q38m_dec_view(enc, wq, (size_t)D * F, &wqo, MTLResourceUsageRead),
+                      bwik = q38m_dec_view(enc, wik, (size_t)ID * F, &wiko, MTLResourceUsageRead),
+                      bwiq = q38m_dec_view(enc, wiq, (size_t)ID * F, &wiqo, MTLResourceUsageRead),
+                      bqi = q38m_dec_sc(23, (size_t)S * IQ * ID * F),
+                      bsc = q38m_dec_sc(24, (size_t)S * (maxblocks ? maxblocks : 1) * F),
+                      bs = q38m_dec_sc(16, (size_t)8 * maxsel * sizeof(int) + 64);
+        if (bk && bv && bi && bwk && bwq && bwik && bwiq && bqi && bsc && bs) {
+            q38m_qsa_args_c a = {(uint32_t)S, (uint32_t)QH, (uint32_t)KVH, (uint32_t)D, (uint32_t)IQ, (uint32_t)ID,
+                                 (uint32_t)kv_cap, (uint32_t)half, (uint32_t)pos0, (uint32_t)R, (uint32_t)budget,
+                                 (uint32_t)maxsel, (uint32_t)(kv16 != 0), (uint32_t)maxblocks, eps};
+            const size_t bb = (size_t)half * F;
+            [enc setComputePipelineState:g_qprep];
+            [enc setBuffer:g_db[qp] offset:0 atIndex:0];
+            [enc setBuffer:g_db[kp] offset:0 atIndex:1];
+            [enc setBuffer:g_db[vp] offset:0 atIndex:2];
+            [enc setBuffer:g_db[ip] offset:0 atIndex:3];
+            [enc setBuffer:bk offset:ko atIndex:4];
+            [enc setBuffer:bv offset:vo atIndex:5];
+            [enc setBuffer:bi offset:io atIndex:6];
+            [enc setBuffer:g_db[qn] offset:0 atIndex:7];
+            [enc setBuffer:bqi offset:0 atIndex:8];
+            [enc setBuffer:bwk offset:wko atIndex:9];
+            [enc setBuffer:bwq offset:wqo atIndex:10];
+            [enc setBuffer:bwiq offset:wiqo atIndex:11];
+            [enc setBytes:base length:bb atIndex:12];
+            [enc setBytes:&a length:sizeof a atIndex:13];
+            [enc dispatchThreadgroups:MTLSizeMake((size_t)S * (KVH + QH + IQ + 1), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            if (maxblocks > 0) {
+                [enc setComputePipelineState:g_qscore];
+                [enc setBuffer:bi offset:io atIndex:0];
+                [enc setBuffer:bqi offset:0 atIndex:1];
+                [enc setBuffer:bwik offset:wiko atIndex:2];
+                [enc setBytes:base length:bb atIndex:3];
+                [enc setBuffer:bsc offset:0 atIndex:4];
+                [enc setBytes:&a length:sizeof a atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(((size_t)maxblocks + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            NSUInteger nt = g_qsel.maxTotalThreadsPerThreadgroup < 1024 ? g_qsel.maxTotalThreadsPerThreadgroup : 1024;
+            nt &= ~(NSUInteger)31;
+            [enc setComputePipelineState:g_qsel];
+            [enc setBuffer:bsc offset:0 atIndex:0];
+            [enc setBuffer:bs offset:0 atIndex:1];
+            [enc setBytes:&a length:sizeof a atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(nt, 1, 1)];
+            ok = q38m_dec_attn_locked(qn, qp, K, V, kv_cap, NULL, nsel, maxsel, S, QH, KVH, D, out, 1);
+            if (ok) g_qsa_layers++;
         }
     }
     pthread_mutex_unlock(&g_lock);
@@ -1323,6 +1654,7 @@ void q38m_report(void) {
                     "%llu shared experts, %llu hyper-connection reads, %llu DeltaNet layers, %llu DeltaNet and %llu attention chunks, %.2f s; %llu failed; %u weight views\n",
             g_calls, g_moe_calls, g_moe_experts, g_ffn_calls, g_gr_calls, g_dnl_calls, g_dn_calls, g_attn_calls, g_gpu_s, g_fail, g_nviews);
     if (g_dec_layers)
-        fprintf(stderr, "[metal] qwen38: decode on the GPU: %llu layers in %llu command buffers, %.2f s waited (%.2f s on the GPU)\n",
-                g_dec_layers, g_dec_flushes, g_dec_s, g_dec_gpu);
+        fprintf(stderr, "[metal] qwen38: decode on the GPU: %llu layers in %llu command buffers, %.2f s waited (%.2f s on the GPU); "
+                        "%llu layers routed on the GPU, %llu attention layers' QSA on the GPU\n",
+                g_dec_layers, g_dec_flushes, g_dec_s, g_dec_gpu, g_route_layers, g_qsa_layers);
 }

@@ -1287,7 +1287,7 @@ qwen36_metal.o: qwen36_metal.m qwen36_gpu.h metal/qwen36.metal ggml_grids.h shad
 
 # Qwen4 / Qwen3.8 (qwen38) Metal layer: the prompt's GGUF matrix products and routed
 # experts (metal/qwen38.metal, built in with #embed like qwen36's).
-qwen38_metal.o: qwen38_metal.m qwen38_metal.h metal/qwen38.metal
+qwen38_metal.o: qwen38_metal.m qwen38_metal.h metal/qwen38.metal ggml_grids.h
 	$(QWEN36_METALC) -c qwen38_metal.m -o $@
 
 # Every Qwen3.6 kernel against a double-precision reference. No model needed.
