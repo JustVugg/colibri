@@ -108,12 +108,14 @@ typedef struct {
     int ms_seg, *lmh_ids; size_t lmh_cap;   /* Q38_LM_HYBRID: a segment's layer staged once (ms_mark kept), its routes */
     unsigned long long lmh_layers, lmh_prompts; double lmh_route_ms, lmh_stage_ms, lmh_chunk_ms;
     double lm_attn_ms, lm_moe_ms, lm_all_ms;   /* a layer-major prompt's first passes, its other layers' expert passes, all of it */
+    unsigned long long lm_pipe;   /* layer-major prompts whose first passes kept a chunk's frame in flight */
     CcBuf *ps; int ps_valid;   /* a prompt-end snapshot's DeltaNet states and PLE ring, copied down by the frame (q38cc_snap_down) */
     Q38CCLane lane2; int lane_cur, lane_rows;  /* a prompt chunk's other lane (q38cc_chunk_lanes), the lane whose buffers are in, the rows its host arrays hold */
     unsigned long long lane_chunks;
     CcBuf *qkv, *z, *ab, *cv, *dny, *lg, *gs, *us, *hs, *ds, *sgd;
     CcBuf *emb, *embd, *keys, *val, *gated, *normv;   /* emb: the PLE rows the host writes, embd: on the device */
     CcBuf *mixd, *lgd, *kvd, *outd, *hypd, *find, *routed, *cs, *pcs;
+    CcBuf *cs2, *pcs2, *kvd2;   /* a layer-major prompt's first pass, a chunk's second bank of cs, pcs and kvd (q38cc_lm_pipe) */
     CcBuf *outdev, *gpick;   /* a greedy caller's logits on the card and their picks down (q38cc_greedy_ok) */
     unsigned long long greedy_rows;
     CcBuf *gseg, *nseg;               /* a deep verify's PLE rows past its first copy (q38cc_ple) */
@@ -299,6 +301,12 @@ static int q38cc_rows_for_card(int dev) {
         if (tot <= ((size_t)17 << 30)) return 1024;
     }
     return 2048;
+}
+/* COLI_CUDA_CHAIN_LM_PIPE (q38cc_forward_lm's first pass): 0 waits for each chunk's frame before recording the next */
+static int q38cc_lm_pipe_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_LM_PIPE"); on = !(e && *e == '0'); }
+    return on;
 }
 /* COLI_CUDA_CHAIN_LAYERWISE (q38cc_forward_lm): 0 chunk by chunk */
 static int q38cc_layer_major(void) {
@@ -4296,6 +4304,13 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
             cs_all[((size_t)r * half + j) * 2] = cosf(ang); cs_all[((size_t)r * half + j) * 2 + 1] = sinf(ang);
         }
     }
+    /* the first pass's frame in flight (q38cc_lm_pipe_on): the second banks at the first banks' sizes; not with the
+     * drafter (its taps and mixes read a chunk's rows between frames) or a chain without marks */
+    CcBuf *const cs0 = ch->cs, *const pcs0 = ch->pcs, *const kvd0 = ch->kvd;
+    const int pipe = q38cc_lm_pipe_on() && !q38cc_df(m) && cc_mark_ready() && cs0 && pcs0 && kvd0 && S > rows &&
+                     cc_reserve(&ch->cs2, cc_bytes(cs0), CC_UP) && cc_reserve(&ch->pcs2, cc_bytes(pcs0), CC_UP) &&
+                     cc_reserve(&ch->kvd2, cc_bytes(kvd0), CC_DOWN);
+    if (pipe) ch->lm_pipe++;
     for (int g0 = 0; g0 < S; g0 += SEG) {   /* a segment: its rows' streams up, the first staged layer's copy */
         int gn = S - g0 < SEG ? S - g0 : SEG;
         if (!q38cc_frame_begin(ch) || !cc_write(ch->hyper_all, 0, hyper_h + (size_t)g0 * W, (size_t)gn * W * 4) ||
@@ -4311,9 +4326,24 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
              * staging is free once the layer before read its weights). Each chunk takes the ops it
              * took, on the same values: the streams after the attention wait in hyper_all */
             const double ta = now_s();
-            for (int c0 = g0; c0 < g0 + gn; c0 += rows) {
+            /* one chunk's frame in flight (pipe): chunk k's frame goes without a wait, its K/V rows go down after chunk
+             * k + 1's is submitted, once chunk k's mark says it ran; the buffers the host writes or reads around a frame
+             * (the angles cs, the pooled keys' pcs, the K/V rows kvd) in two banks by the chunk's parity, the PLE layer's
+             * chunk (its rows the host writes into emb) after the one in flight ran. The ops and their values are the
+             * same: only where the host waits moves (an RTX PRO 4000 sat 0.74 ms idle after each of a 10.6K-token
+             * prompt's 491 waits) */
+            int pend = -1, pend_n = 0, pend_pb = 0;   /* the chunk in flight: its bank, its rows, its first position */
+            #define Q38CC_LM_DRAIN() do { if (pend >= 0) { \
+                CcBuf *kv_now = ch->kvd; \
+                if (!cc_mark(pend, 1)) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; free(cs_all); return -1; } \
+                ch->kvd = pend ? ch->kvd2 : kvd0; q38cc_kv_down(ch, m, i, pend_n, pend_pb); ch->kvd = kv_now; pend = -1; } } while (0)
+            for (int c0 = g0, k = 0; c0 < g0 + gn; c0 += rows, k++) {
                 int n = g0 + gn - c0 < rows ? g0 + gn - c0 : rows, pb = pos_base + c0;
-                if (!q38cc_frame_begin(ch)) { free(cs_all); return -1; }
+                if (pipe) {
+                    if (i == c->ple_layer) Q38CC_LM_DRAIN();
+                    ch->cs = k & 1 ? ch->cs2 : cs0; ch->pcs = k & 1 ? ch->pcs2 : pcs0; ch->kvd = k & 1 ? ch->kvd2 : kvd0;
+                }
+                if (!q38cc_frame_begin(ch)) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; free(cs_all); return -1; }
                 if (half) memcpy(cc_ptr(ch->cs), cs_all + (size_t)c0 * half * 2, (size_t)n * half * 2 * sizeof(float));
                 ch->hyp = ch->hyper_all; ch->hoff = c0 - g0;   /* the chunk's streams where they wait, in place */
                 int ok = 1;
@@ -4323,12 +4353,21 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 ok = ok && (c->is_attn[i] ? q38cc_attention(ch, m, l, i, n, pb) : q38cc_deltanet(ch, m, l, i, n, c0, 0));
                 ok = ok && q38cc_gr_apply(ch, m, ch->inj_a, n);
                 double t0 = now_s();
-                ok = ok && cc_submit(1);
+                ok = ok && cc_submit(!pipe) && (!pipe || cc_mark(k & 1, 0));
+                if (ok && pipe) Q38CC_LM_DRAIN();   /* the chunk before this one: ran by now, or waited for here */
                 m->timers.seconds[Q38_TM_DENSE_MATMUL] += now_s() - t0; ch->wait_ms += (now_s() - t0) * 1e3;
-                if (!ok) { free(cs_all); return -1; }
-                q38cc_kv_down(ch, m, i, n, pb);
+                if (!ok) { ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0; free(cs_all); return -1; }
+                if (pipe) { pend = k & 1; pend_n = n; pend_pb = pb; }
+                else q38cc_kv_down(ch, m, i, n, pb);
                 if (c->is_attn[i]) ch->kv_valid[i] = pb + n;
             }
+            if (pipe) {
+                const double t0 = now_s();
+                Q38CC_LM_DRAIN();
+                ch->wait_ms += (now_s() - t0) * 1e3;
+                ch->cs = cs0; ch->pcs = pcs0; ch->kvd = kvd0;
+            }
+            #undef Q38CC_LM_DRAIN
             ch->lm_attn_ms += (now_s() - ta) * 1e3;
             const double tm = now_s();
             const int hyb_i = hyb && ch->dm_part[i];   /* Q38_LM_HYBRID: its routes first, its misses staged once */
@@ -5616,7 +5655,8 @@ static void q38cc_report(Model *m) {
                 ch->lmh_prompts, ch->lmh_layers, ch->lmh_route_ms, ch->lmh_stage_ms, ch->lmh_chunk_ms);
     if (ch->lm_all_ms > 0)
         fprintf(stderr, "[chain] qwen38: layer-major prompts: %.1f ms in all, %.1f ms the layers' first passes (attention, DeltaNet), "
-                        "%.1f ms the expert passes of layers not hybrid\n", ch->lm_all_ms, ch->lm_attn_ms, ch->lm_moe_ms);
+                        "%.1f ms the expert passes of layers not hybrid; %llu with a chunk's frame in flight in the first passes "
+                        "(COLI_CUDA_CHAIN_LM_PIPE=0: each waited for)\n", ch->lm_all_ms, ch->lm_attn_ms, ch->lm_moe_ms, ch->lm_pipe);
     if (ch->dm_skip)
         fprintf(stderr, "[chain] qwen38: %llu hybrid layer steps without a slot of the host's: the device went on without its word "
                         "(COLI_CUDA_CHAIN_HOST_SKIP=0: it waits)\n", ch->dm_skip);

@@ -630,6 +630,9 @@ typedef struct ColiCudaChainOps {
                      const CcHy4Attn *p);
     /* ergo: 1 when ew takes CC_EW_RELU2 (an older backend's switch refuses it) */
     int  (*ergo)(void);
+    /* mark k (0 or 1) on the frames' stream: wait 0 records it after the frames submitted so far, wait 1 waits on the
+     * host until the frames before its last record ran (a frame kept in flight while the host records the next) */
+    int  (*mark)(int k, int wait);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -663,6 +666,8 @@ static inline size_t cc_bytes(const CcBuf *b) { const ColiCudaChainOps *t = cc_o
 static inline int cc_begin(void) { const ColiCudaChainOps *t = cc_ops(); return t ? t->begin() : 0; }
 static inline int cc_submit(int wait) { const ColiCudaChainOps *t = cc_ops(); return t ? t->submit(wait) : 0; }
 static inline int cc_finish(void) { const ColiCudaChainOps *t = cc_ops(); return t ? t->finish() : 0; }
+static inline int cc_mark_ready(void) { const ColiCudaChainOps *t = cc_ops(); return t && t->size >= offsetof(ColiCudaChainOps, mark) + sizeof t->mark && t->mark; }
+static inline int cc_mark(int k, int wait) { const ColiCudaChainOps *t = cc_ops(); return cc_mark_ready() ? t->mark(k, wait) : 0; }
 static inline int cc_copy(CcBuf *dst, size_t doff, CcBuf *src, size_t soff, size_t n) { const ColiCudaChainOps *t = cc_ops(); return t ? t->copy(dst, doff, src, soff, n) : 0; }
 static inline int cc_zero(CcBuf *dst, size_t off, size_t n) { const ColiCudaChainOps *t = cc_ops(); return t ? t->zero(dst, off, n) : 0; }
 static inline int cc_copy_regions(CcBuf *dst, CcBuf *src, const CcRegion *r, int n) { const ColiCudaChainOps *t = cc_ops(); return t ? t->copy_regions(dst, src, r, n) : 0; }

@@ -80,6 +80,7 @@ struct CcCtx {
     int f2_b3[2], f2_m3[2], f2_b6[2];   /* the same for its three- and six-warp kernels (12 query heads a kv head), [float16 cache] */
     cudaStream_t stream;
     cudaEvent_t ev; int ev_ok, ev_pending;
+    cudaEvent_t mark_ev[2]; int mark_made;   /* cc_mark's two marks on the frames' stream */
     /* staging (cc_fetch): the copy stream, and for each of its two banks the copies' event and the
      * buffer's last reader's */
     cudaStream_t cs; cudaEvent_t ev_fetched[2], ev_free[2]; int cs_ok;
@@ -3615,6 +3616,7 @@ static void cc_shutdown(void) {
                 cudaStreamSynchronize(c->stream);
             }
             if (c->ev_ok) cudaEventDestroy(c->ev);
+            if (c->mark_made) { cudaEventDestroy(c->mark_ev[0]); cudaEventDestroy(c->mark_ev[1]); c->mark_made = 0; }
             cudaStreamDestroy(c->stream);
             if (c->cs_ok) {
                 if (!c->lost) cudaStreamSynchronize(c->cs);
@@ -3745,6 +3747,25 @@ static int cc_submit(int wait) {
     g_st.waits++; g_st.wait_ms += cc_now_ms() - t0;
     c->ev_pending = 0;
     if (ok) cc_adec_reap(c);
+    return ok;
+}
+/* mark k after the frames submitted so far (wait 0), or the host's wait for its last record (wait 1): a caller keeps one
+ * frame in flight, submitting frame n + 1 before it waits for frame n's mark */
+static int cc_mark(int k, int wait) {
+    CcCtx *c = live();
+    if (!c || (unsigned)k > 1) return 0;
+    if (!c->mark_made) {
+        if (cudaEventCreateWithFlags(&c->mark_ev[0], cudaEventDisableTiming) != cudaSuccess) return cc_ok(c, cudaErrorMemoryAllocation, "mark event");
+        if (cudaEventCreateWithFlags(&c->mark_ev[1], cudaEventDisableTiming) != cudaSuccess) {
+            (void)cudaEventDestroy(c->mark_ev[0]);
+            return cc_ok(c, cudaErrorMemoryAllocation, "mark event");
+        }
+        c->mark_made = 1;
+    }
+    if (!wait) return cc_ok(c, cudaEventRecord(c->mark_ev[k], c->stream), "mark");
+    double t0 = cc_now_ms();
+    int ok = cc_ok(c, cudaEventSynchronize(c->mark_ev[k]), "mark wait");
+    g_st.waits++; g_st.wait_ms += cc_now_ms() - t0;
     return ok;
 }
 static int cc_finish(void) {
@@ -5882,5 +5903,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_ds_round, cc_ds_swiglu,
     cc_hy4_hc, cc_hy4_engram, cc_hy4_rope, cc_hy4_kv, cc_hy4_put, cc_hy4_pool, cc_hy4_sel, cc_hy4_attn,
     cc_ergo,
+    cc_mark,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
