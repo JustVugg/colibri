@@ -131,7 +131,7 @@ typedef struct {
     CcBuf *hd_dev, *hd_tab; unsigned long long hd_card_rows;
     CcBuf *dv_ids, *dv_y, *dv_x, *dv_pick; unsigned long long dv_drafts;   /* the draft list scored on the card */
     unsigned long long dv_gen; int dv_n; const DraftVocab *dv_at;
-    unsigned long long mtp_rows, drafts;
+    unsigned long long mtp_rows, drafts, mtp_kv_only_rows;   /* mtp_kv_only_rows: prompt rows whose MLP the head skipped */
     float *host_routed, *host_emb;
     unsigned long long forwards, frames, fault_at, dec_n;
     double host_ms, wait_ms, dec_wait_ms, dec_host_ms;
@@ -5570,8 +5570,21 @@ static int q38cc_mtp_rows(Model *m, const float *streams, const int *next, int S
         int ok = cc_norm(ch->fin, ch->prm, ch->mixed, &en) && cc_matmul(q38cc_t(ch, &m->mtp_fc_emb), ch->mixed, 0, ch->blk, 0, n) &&
                  cc_norm(ch->hyper, ch->prm, ch->hn, &hn) && cc_matmul(q38cc_t(ch, &m->mtp_fc_hid), ch->hn, 0, ch->hyper, 0, n * C) &&
                  cc_ew(ch->hyper, ch->ones, ch->blk, NULL, NULL, &add);
-        ok = ok && q38cc_gr_read(ch, m, &l->attn_gr, ch->o_an[L], n, ch->inj_a) && q38cc_attention(ch, m, l, L, n, pb) &&
-             q38cc_gr_apply(ch, m, ch->inj_a, n) && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[L], n, ch->inj_m);
+        ok = ok && q38cc_gr_read(ch, m, &l->attn_gr, ch->o_an[L], n, ch->inj_a) && q38cc_attention(ch, m, l, L, n, pb);
+        /* a chunk before the prompt's last: the head's K and V rows are all it leaves (the next chunk takes the streams
+         * from the host again, and the hidden row and the draft come from the last chunk), so its MLP and routed experts
+         * are not run. Q38_MTP_PROMPT_MLP=1 runs them anyway (the same K, V and draft) */
+        static int mlp_all = -1;
+        if (mlp_all < 0) { const char *e = getenv("Q38_MTP_PROMPT_MLP"); mlp_all = e && *e == '1'; }
+        if (!last && !mlp_all) {
+            ok = ok && cc_submit(1);
+            if (!ok) goto lost;
+            q38cc_kv_down(ch, m, L, n, pb);
+            if (settle) { ch->kv_valid[L] = pb + n; m->mtp_len = pb + n; }
+            ch->mtp_rows += (unsigned long long)n; g_q38cc_mtp_rows += (unsigned long long)n; ch->mtp_kv_only_rows += (unsigned long long)n;
+            continue;
+        }
+        ok = ok && q38cc_gr_apply(ch, m, ch->inj_a, n) && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[L], n, ch->inj_m);
         const int card = card_ok;   /* the head's experts on the card */
         const int hyb = !card && ch->hd_base && ch->srv && ch->dm_dfl && n <= Q38CC_DM_ROWS;   /* on the pool's server */
         if (card) {   /* routed, computed and summed on the card, in Q2_0 (q38cc_head_card) */
