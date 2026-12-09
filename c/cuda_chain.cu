@@ -5255,6 +5255,7 @@ static int cc_route(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, const CcRoute *
 /* cc_route's picks into ids and w and, at the same offsets, into ids2 and w2 (a decode step's routes for the host's
  * books: the copies after a route, in the route's own kernel); with xd the S rows of nx floats of x into it and then,
  * with flag, the word v at its word (a copy and a cc_signal after the route, in the same kernel); -1 not taken */
+static int cc_flush_on(int dev);
 static int cc_route_dup(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, CcBuf *ids2, CcBuf *w2, CcBuf *x, CcBuf *xd, int nx,
                         CcBuf *flag, size_t word, unsigned v, const CcRoute *p) {
     CcCtx *c = live(flag ? CC_ORDERED : CC_OVERLAP_DOWN);   /* a word joins the readbacks before it, as cc_signal */
