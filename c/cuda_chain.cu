@@ -128,6 +128,9 @@ double cc_now_ms(void) {
  * between them see consecutive counts (cc_matmul: its input unchanged since the last) */
 static std::atomic<unsigned long long> g_cc_seq{0};
 static thread_local unsigned long long t_cc_seq = 0;   /* this thread's last count */
+/* the input of the chain's last matmul on this thread (cc_matmul: its quantization and f16 copy stay for the next) */
+struct CcMmLast { const float *x; int S, I; unsigned long long seq; cudaStream_t st; };
+static thread_local CcMmLast g_mm_last = {nullptr, 0, 0, 0, nullptr};
 CcCtx *cur(void) { t_cc_seq = ++g_cc_seq; return g_cur >= 0 ? &g_cc[g_cur] : nullptr; }
 CcCtx *ctx_of(int device) { t_cc_seq = ++g_cc_seq; for (int i = 0; i < g_ncc; i++) if (g_cc[i].device == device) return &g_cc[i]; return nullptr; }
 /* every call: the context's device current (the backend's other calls switch it) */
@@ -372,8 +375,11 @@ __global__ static void cc_norm_k(const float *__restrict__ x, const float *__res
  * (its levels 128, 64 and 32 inside a lane, 16 to 1 by shfl_down, each add red[t] + red[t + off]): the same r, the
  * same products, the same bits, without a block's eight barriers a segment (a prompt's hyper-connection norms:
  * 40,000 segments of 2048 a site) */
+/* the backend's hcg_h: a float to the nearest half, within its range, a NaN staying one (hcm_half_k's rounding) */
+__device__ __forceinline__ __half cc_h16(float f) { return __float2half_rn(f != f ? f : fminf(fmaxf(f, -65504.f), 65504.f)); }
+/* yh: each output also as a half at its index (norm_half: the f16 copy hcm_half_k would make of y for the GEMM after) */
 __global__ static void __launch_bounds__(256) cc_norm_wk(const float *__restrict__ x, const float *__restrict__ w,
-                                                         float *__restrict__ y, CcNorm p) {
+                                                         float *__restrict__ y, CcNorm p, __half *__restrict__ yh) {
     COLI_PDL_WAIT();
     const int lane = threadIdx.x & 31, g = (int)blockIdx.x * 8 + (threadIdx.x >> 5);
     if (g >= p.nseg) return;
@@ -413,7 +419,9 @@ __global__ static void __launch_bounds__(256) cc_norm_wk(const float *__restrict
             if (i >= p.D) continue;
             const float wk = wt ? w[wb + i] : 0.f;
             float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + wk : wk);
-            y[yb + i] = xv[m][k] * (pre ? wk : wv) * r * p.post;
+            const float o = xv[m][k] * (pre ? wk : wv) * r * p.post;
+            y[yb + i] = o;
+            if (yh) yh[yb + i] = cc_h16(o);
         }
     }
 }
@@ -4212,14 +4220,36 @@ static int cc_matmul(ColiCudaTensor *t, CcBuf *x, size_t xo, CcBuf *y, size_t yo
         return 1;
     }
     /* the input of the last matmul, with no call to the chain between (q, k and v; gate and up): its
-     * quantization stays */
-    static thread_local struct { const float *x; int S, I; unsigned long long seq; cudaStream_t st; } last = {nullptr, 0, 0, 0, nullptr};
+     * quantization stays (norm_half's output too: its f16 copy is the GEMM's) */
+    auto &last = g_mm_last;
     const float *xp = x->d + xo;
     coli_cuda_bd_x_same(last.x == xp && last.S == S && last.I == I && last.st == c->stream && last.seq + 1 == t_cc_seq);
     const int ok = coli_cuda_tensor_gemm_async(t, y->d + yo, xp, S, (void *)c->stream);
     coli_cuda_bd_x_same(0);
     last = {xp, S, I, t_cc_seq, c->stream};
     if (!ok) { if (c->capturing) c->cap_broke = 1; else c->lost = 1; last.x = nullptr; return 0; }
+    return 1;
+}
+/* cc_norm's warp form with y's f16 copy written beside it into the scratch the backend's next f16 GEMM of y reads
+ * (coli_cuda_hcm_x_publish): y's S rows of I floats whole from y's start, the next chain call a matmul of them. The same
+ * y, and the copy hcm_half_k would have made: the same bits, a pass over y fewer. -1 not taken (cc_norm then) */
+extern "C" void *coli_cuda_hcm_x_publish(void *stream, const float *x, int S, int I);
+static int cc_norm_half(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !x || !y || !w || !p || p->nseg < 64 || p->D < 1 || p->D > 8 * 256 || p->per_row < 1 || c->device_profile || p->eps < 0.f) return -1;
+    static int wk = -1;
+    if (wk < 0) { const char *e = getenv("COLI_CUDA_NORM_WARP"); wk = !(e && *e == '0'); }
+    static int on = -1;   /* COLI_CUDA_NORM_HALF=0: the norm, then the GEMM's own f16 copy */
+    if (on < 0) { const char *e = getenv("COLI_CUDA_NORM_HALF"); on = !(e && *e == '0'); }
+    if (!wk || !on || p->nseg % p->per_row || p->y_off || p->y_seg != p->D || p->y_row != p->per_row * p->D) return -1;
+    const int S = p->nseg / p->per_row, I = p->y_row;
+    if ((size_t)S * I * 4 > y->bytes || I % 4) return -1;
+    float *yy = fpw(y);
+    __half *yh = (__half *)coli_cuda_hcm_x_publish((void *)c->stream, yy, S, I);
+    if (!yh) return -1;
+    coli_launch(cc_norm_wk, grid1((size_t)p->nseg, 8), 256, 0, c->stream, fp(x), fp(w), yy, *p, yh);
+    if (!launched(c, "norm and f16 copy")) return 0;
+    g_mm_last = {yy, S, I, t_cc_seq, c->stream};   /* the next matmul of y: its f16 copy is here */
     return 1;
 }
 static int cc_addnorm(CcBuf *x, CcBuf *t, CcBuf *w, CcBuf *y, const CcAddNorm *p) {
@@ -4337,7 +4367,7 @@ static int cc_norm(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
         static int wk = -1;   /* COLI_CUDA_NORM_WARP=0: a block a segment (cc_norm_k) */
         if (wk < 0) { const char *e = getenv("COLI_CUDA_NORM_WARP"); wk = !(e && *e == '0'); }
         if (wk && p->D <= 8 * 256 && p->nseg >= 64)   /* a prompt's many segments; a decode step's few keep 256 threads each */
-            coli_launch(cc_norm_wk, grid1((size_t)p->nseg, 8), 256, 0, c->stream, fp(x), fp(w), fpw(y), ordinary);
+            coli_launch(cc_norm_wk, grid1((size_t)p->nseg, 8), 256, 0, c->stream, fp(x), fp(w), fpw(y), ordinary, (__half *)nullptr);
         else
             coli_launch(cc_norm_k, grid1((size_t)p->nseg, 1), 256, 0, c->stream, fp(x), fp(w), fpw(y), ordinary);
         return launched(c, "norm");
@@ -6285,5 +6315,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_side_begin, cc_side_end, cc_side_join,
     cc_route_dup,
     cc_moe_sum_wait,
+    cc_norm_half,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

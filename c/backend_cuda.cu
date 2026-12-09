@@ -4675,6 +4675,18 @@ static inline void hcm_xh_forget(cudaStream_t st) {
     std::lock_guard<std::mutex> lk(g_hcm_xh_mu);
     for (int i = 0; i < g_hcm_xh_n; i++) if (g_hcm_xh[i].st == st) g_hcm_xh[i].h = {nullptr, 0, 0};
 }
+/* the chain's norm_half: the stream's f16 scratch for S rows of I floats at x, recorded as x's copy for the next f16 GEMM
+ * of x (the caller writes the copy before it, on the stream); NULL where there is none */
+extern "C" void *coli_cuda_hcm_x_publish(void *stream, const float *x, int S, int I) {
+    if (!x || S < 1 || I < 1) return nullptr;
+    cudaStream_t st = (cudaStream_t)stream;
+    bd_xq_forget(st);   /* x's new values: no quantization of the old ones stays */
+    BdXqHeld *hh = nullptr;
+    void *p = hcm_xh_scratch(st, (size_t)S * I * 2, &hh);
+    if (!p || !hh) return nullptr;
+    *hh = {x, S, I};
+    return p;
+}
 /* the types hcm_dense_k takes, I a multiple of their block; 0 elsewhere (the other tiles) */
 static int hcm_type(int fmt, int I) {
     int tt = fmt - 100;

@@ -1322,7 +1322,14 @@ static int q38cc_gr_read(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_
     CcBuf *hy[2] = {ch->low, inj};
     const size_t hyo[2] = {0, 0};
     const CcEw *hew[2] = {&lo, inj ? &ij : NULL};
-    int ok = cc_norm(q38cc_hb(ch), ch->prm, ch->hn, &np) && cc_matmul_n_ew(hw, inj ? 2 : 1, ch->hn, 0, hy, hyo, n, hew);
+    /* a prompt chunk's rows: the norm writes hn's f16 copy for down's and inject's GEMMs (cc_norm_half), which follow it
+     * at once, then their HC_LOW and HC_INJ (matmul_multi's fallback order: the same bits) */
+    const int nh = n > 8 ? cc_norm_half(q38cc_hb(ch), ch->prm, ch->hn, &np) : -1;
+    int ok;
+    if (nh == 0) ok = 0;
+    else if (nh > 0) ok = cc_matmul(hw[0], ch->hn, 0, ch->low, 0, n) && (!inj || cc_matmul(hw[1], ch->hn, 0, inj, 0, n)) &&
+                          cc_ew(ch->low, ch->low, NULL, NULL, NULL, &lo) && (!inj || cc_ew(inj, inj, NULL, NULL, NULL, &ij));
+    else ok = cc_norm(q38cc_hb(ch), ch->prm, ch->hn, &np) && cc_matmul_n_ew(hw, inj ? 2 : 1, ch->hn, 0, hy, hyo, n, hew);
     /* the up projection and the mix in one pass where the backend takes them (cc_matmul_hcmix: the same
      * bits, the product's n rows of W never written), else the two ops */
     const int fused = ok ? cc_matmul_hcmix(q38cc_t(ch, &g->up), ch->low, 0, ch->hn, ch->mixed, n, H, C, (float)C) : 0;
