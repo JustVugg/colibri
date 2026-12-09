@@ -6129,13 +6129,14 @@ extern "C" int coli_cuda_tensor_glu_async(ColiCudaTensor *tg, ColiCudaTensor *tu
  * step's or a verify's: BD_GEMV_NR rows at most), in one launch (bd_gemv_multi_launch: x quantized once, every
  * output the bits of its own GEMV). 0: not taken here (fewer than 2 tensors, another type or width, rows bd_mmg_k
  * takes, GQ_EXACT's float form, COLI_CUDA_MULTI=0): the caller's matmuls do them. */
-extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, int S, void *stream) {
+extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, int S, void *stream,
+                                            const int *ep, const float *fc) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("COLI_CUDA_MULTI"), *f = getenv("COLI_CUDA_BD_FLOAT"), *q = getenv("GQ_EXACT");
         on = !(e && *e == '0') && !(f && *f == '1') && !(q && *q == '1');
     }
-    if (!on || fault_injected() || !t || !y_dev || !x_dev || n < 2 || n > BD_MULTI_MAX || S < 1 || S > BD_GEMV_NR ||
+    if (!on || fault_injected() || !t || !y_dev || !x_dev || n < 1 || (n < 2 && !(ep && ep[0])) || n > BD_MULTI_MAX || S < 1 || S > BD_GEMV_NR ||
         ((uintptr_t)x_dev & 15)) return 0;
     BdMulti P = {};
     for (int k = 0; k < n; k++) {
@@ -6146,6 +6147,7 @@ extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, flo
         if (bd_mmq_takes(find_ctx(a->device), a, S)) return 0;   /* its rows on the tensor cores, the caller's */
 #endif
         P.W[k] = (const bd_u32 *)a->weights; P.y[k] = y_dev[k]; P.O[k] = a->O;
+        P.ep[k] = ep ? ep[k] : 0; P.fc[k] = fc ? fc[k] : 1.f;
     }
     P.n = n;
     DeviceContext *bc = find_ctx(t[0]->device);

@@ -34,7 +34,8 @@
 extern "C" int coli_cuda_tensor_shape(const ColiCudaTensor *t, int *fmt, int *I, int *O);
 extern "C" int coli_cuda_tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, void *stream);
 extern "C" int coli_cuda_tensor_glu_async(ColiCudaTensor *tg, ColiCudaTensor *tu, float *y_dev, const float *x_dev, int S, void *stream);
-extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, int S, void *stream);
+extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, int S, void *stream,
+                                            const int *ep, const float *fc);
 /* the caller's word for this thread's next matmul: x as it was at the stream's last one (its
  * quantization kept) */
 extern "C" void coli_cuda_bd_x_same(int on);
@@ -4036,10 +4037,13 @@ static int cc_addnorm(CcBuf *x, CcBuf *t, CcBuf *w, CcBuf *y, const CcAddNorm *p
     #undef CC_AN
     return launched(c, "addnorm");
 }
-static int cc_matmul_multi(ColiCudaTensor *const *w, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S) {
+static int cc_matmul_multi(ColiCudaTensor *const *w, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S,
+                           const CcEw *const *ew) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
-    if (!c || !w || !x || !y || !yo || n < 2 || n > 6 || S < 1 || S > 8) return c ? -1 : 0;
+    if (!c || !w || !x || !y || !yo || n < 1 || n > 6 || S < 1 || S > 8) return c ? -1 : 0;
     float *yd[6];
+    int ep[6] = {0}; float fc[6] = {1.f, 1.f, 1.f, 1.f, 1.f, 1.f};
+    bool any = false;
     int fmt0 = -1, I0 = 0;
     for (int k = 0; k < n; k++) {
         int fmt, I, O;
@@ -4047,12 +4051,20 @@ static int cc_matmul_multi(ColiCudaTensor *const *w, int n, CcBuf *x, size_t xo,
         if (fmt < 100 || (k && (fmt != fmt0 || I != I0))) return -1;
         fmt0 = fmt; I0 = I;
         if ((size_t)(xo + (size_t)S * I) * 4 > x->bytes || (size_t)(yo[k] + (size_t)S * O) * 4 > y[k]->bytes) return 0;
+        /* the op after it, in place over exactly its outputs: HC_LOW or HC_INJ in the epilogue (bd_gemv_i8_mk's ep) */
+        const CcEw *e = ew ? ew[k] : nullptr;
+        if (e) {
+            if (e->n != S * O || (size_t)e->y_off != yo[k] || (size_t)e->a_off != yo[k] || (e->op != CC_EW_HC_LOW && e->op != CC_EW_HC_INJ))
+                return -1;
+            ep[k] = e->op == CC_EW_HC_LOW ? 1 : 2; fc[k] = e->fc; any = true;
+        }
         cc_down_access(y[k]);
         yd[k] = y[k]->d + yo[k];
     }
+    if (n < 2 && !any) return -1;
     (void)fp(x);
     if (c->lost) return 0;
-    if (!coli_cuda_tensor_multi_async(w, n, yd, x->d + xo, S, (void *)c->stream)) return -1;   /* the matmuls one by one */
+    if (!coli_cuda_tensor_multi_async(w, n, yd, x->d + xo, S, (void *)c->stream, ep, fc)) return -1;   /* the ops one by one */
     g_st.matmuls += (unsigned long long)n; g_st.ops++;
     return 1;
 }

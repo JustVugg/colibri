@@ -1169,21 +1169,19 @@ static int q38cc_gr_read(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_
     CcNorm np = {n * C, H, C, q38cc_ho(ch, W), W, H, 0, W, H, (int)norm_off, C, CC_NORM_ADD1, c->eps, 1.f};
     CcEw lo = {CC_EW_HC_LOW, n * R, R, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
     CcEw mx = {CC_EW_HC_MIX, n * H, H, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
-    /* down and inject read the same rows of hn: one launch where the backend takes them (cc_matmul_n, the same bits) */
+    /* down and inject read the same rows of hn: one launch where the backend takes them, their HC_LOW and HC_INJ in
+     * its epilogue (cc_matmul_n_ew: the same bits as the matmuls then the ops) */
+    CcEw ij = {CC_EW_HC_INJ, n * C, C, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
     ColiCudaTensor *hw[2] = {q38cc_t(ch, &g->down), inj ? q38cc_t(ch, &g->inject) : NULL};
     CcBuf *hy[2] = {ch->low, inj};
     const size_t hyo[2] = {0, 0};
-    int ok = cc_norm(q38cc_hb(ch), ch->prm, ch->hn, &np) && cc_matmul_n(hw, inj ? 2 : 1, ch->hn, 0, hy, hyo, n) &&
-             cc_ew(ch->low, ch->low, NULL, NULL, NULL, &lo);
+    const CcEw *hew[2] = {&lo, inj ? &ij : NULL};
+    int ok = cc_norm(q38cc_hb(ch), ch->prm, ch->hn, &np) && cc_matmul_n_ew(hw, inj ? 2 : 1, ch->hn, 0, hy, hyo, n, hew);
     /* the up projection and the mix in one pass where the backend takes them (cc_matmul_hcmix: the same
      * bits, the product's n rows of W never written), else the two ops */
     const int fused = ok ? cc_matmul_hcmix(q38cc_t(ch, &g->up), ch->low, 0, ch->hn, ch->mixed, n, H, C, (float)C) : 0;
     if (fused == 0) ok = 0;
     else if (fused < 0) ok = cc_matmul(q38cc_t(ch, &g->up), ch->low, 0, ch->mix, 0, n) && cc_ew(ch->mixed, ch->mix, ch->hn, NULL, NULL, &mx);
-    if (ok && inj) {
-        CcEw ij = {CC_EW_HC_INJ, n * C, C, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
-        ok = cc_ew(inj, inj, NULL, NULL, NULL, &ij);
-    }
     return ok;
 }
 static int q38cc_gr_apply(Q38CChain *ch, Model *m, CcBuf *inj, int n) {

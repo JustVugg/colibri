@@ -636,7 +636,8 @@ typedef struct ColiCudaChainOps {
     /* matmul_multi: y[k] at yo[k] = x W[k]^T for n tensors (2 to 6) of one type and width that read the same S rows of
      * x at xo, in one launch, each output the bits of its own matmul (a decode step's or a verify's rows); 1 done, -1
      * not taken (the caller's matmuls), 0 a failure */
-    int  (*matmul_multi)(ColiCudaTensor *const *t, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S);
+    int  (*matmul_multi)(ColiCudaTensor *const *t, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S,
+                         const CcEw *const *ew);   /* ew[k]: an in-place HC_LOW or HC_INJ over matrix k's outputs, or NULL */
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -680,15 +681,23 @@ static inline int cc_read(CcBuf *src, size_t off, void *dst, size_t bytes) { con
 static inline int cc_matmul(ColiCudaTensor *w, CcBuf *x, size_t xo, CcBuf *y, size_t yo, int S) { const ColiCudaChainOps *t = cc_ops(); return t ? t->matmul(w, x, xo, y, yo, S) : 0; }
 /* n matmuls of the same x in one launch where the backend takes them (cc's matmul_multi), else one by one: the same
  * bits either way */
-static inline int cc_matmul_n(ColiCudaTensor *const *w, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S) {
+static inline int cc_matmul_n_ew(ColiCudaTensor *const *w, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S,
+                                 const CcEw *const *ew) {
     const ColiCudaChainOps *o = cc_ops();
     if (!o) return 0;
-    if (n > 1 && o->size >= offsetof(ColiCudaChainOps, matmul_multi) + sizeof o->matmul_multi && o->matmul_multi) {
-        const int r = o->matmul_multi(w, n, x, xo, y, yo, S);
+    int any = 0;
+    for (int k = 0; ew && k < n; k++) any |= ew[k] != NULL;
+    if ((n > 1 || any) && o->size >= offsetof(ColiCudaChainOps, matmul_multi) + sizeof o->matmul_multi && o->matmul_multi) {
+        const int r = o->matmul_multi(w, n, x, xo, y, yo, S, ew);
         if (r >= 0) return r;
     }
     for (int k = 0; k < n; k++) if (!o->matmul(w[k], x, xo, y[k], yo[k], S)) return 0;
+    for (int k = 0; ew && k < n; k++) if (ew[k] && !o->ew(y[k], y[k], NULL, NULL, NULL, ew[k])) return 0;
     return 1;
+}
+/* n matmuls of the same x in one launch where the backend takes them, else one by one: the same bits either way */
+static inline int cc_matmul_n(ColiCudaTensor *const *w, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S) {
+    return cc_matmul_n_ew(w, n, x, xo, y, yo, S, NULL);
 }
 static inline int cc_norm(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) { const ColiCudaChainOps *t = cc_ops(); return t ? t->norm(x, w, y, p) : 0; }
 static inline int cc_rope(CcBuf *x, CcBuf *cs, const CcRope *p) { const ColiCudaChainOps *t = cc_ops(); return t ? t->rope(x, cs, p) : 0; }

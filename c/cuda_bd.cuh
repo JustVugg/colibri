@@ -2014,7 +2014,11 @@ static int bd_gemv_batch_launch(const BdBatch &P, int n, int fmt, const bd_u32 *
  * launch gives it. NW warps a block: 8, or 2 when the matrices have few rows (so they spread over the
  * multiprocessors: 256 rows of 8192 inputs were 33 blocks of eight warps). */
 #define BD_MULTI_MAX 6
-struct BdMulti { const bd_u32 *W[BD_MULTI_MAX]; float *y[BD_MULTI_MAX]; int O[BD_MULTI_MAX], b0[BD_MULTI_MAX + 1], n; };
+/* ep[k]: an elementwise op on matrix k's outputs as they are written, cuda_chain.cu's cc_ew_k in place with the same
+ * float operations (so the same bits as the GEMV then the op): 0 none, 1 CC_EW_HC_LOW t = v / fc, t * sigmoid(t),
+ * 2 CC_EW_HC_INJ 2 * sigmoid(v / fc) */
+struct BdMulti { const bd_u32 *W[BD_MULTI_MAX]; float *y[BD_MULTI_MAX]; int O[BD_MULTI_MAX], b0[BD_MULTI_MAX + 1], n;
+                 int ep[BD_MULTI_MAX]; float fc[BD_MULTI_MAX]; };
 template <int T, int NR, int NW>
 __global__ static void __launch_bounds__(NW * 32) bd_gemv_i8_mk(BdMulti P, const bd_u32 *__restrict__ tab, int I, int rowWords, int S,
                                                                 int nr, int lpr, const uint4 *__restrict__ gq) {
@@ -2048,6 +2052,8 @@ __global__ static void __launch_bounds__(NW * 32) bd_gemv_i8_mk(BdMulti P, const
         for (int r = 0; r < NR; r++) if (r < nrow) {
             float v = acc[r];
             for (int off = lpr / 2; off > 0; off >>= 1) v += bd_shfl_xor(v, off);
+            if (P.ep[m] == 1) { const float t = v / P.fc[m]; v = t * (1.f / (1.f + expf(-t))); }
+            else if (P.ep[m] == 2) v = 2.f * (1.f / (1.f + expf(-(v / P.fc[m]))));
             if (ln == 0 && live) y[(size_t)(s0 + r) * O + o] = v;
         }
     }
