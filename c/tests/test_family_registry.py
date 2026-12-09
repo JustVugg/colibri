@@ -373,6 +373,17 @@ class FamilyRegistryTest(unittest.TestCase):
         ok = type("R", (), {"descriptor": family, "family_config": exact, "model_dir": "."})()
         self.assertEqual(planner_geometry(ok, 32).configured_experts, 512)
 
+    def test_qwen38_context_within_max_position_embeddings(self):
+        text = dict(_qwen4_exp_text(), rope_parameters={"partial_rotary_factor": 0.25}, max_position_embeddings=524288)
+        family = _build_registry(FAMILIES)[1]["qwen4_exp_text"]
+        self.assertEqual(family.limits.max_context, 1048576)
+        R = lambda cfg: type("R", (), {"descriptor": family, "family_config": cfg, "model_dir": "."})()
+        self.assertGreater(planner_geometry(R(text), 524288).context_state_bytes, 0)
+        with self.assertRaisesRegex(ValueError, "exceeds max_position_embeddings"):
+            planner_geometry(R(dict(text, max_position_embeddings=262144)), 524288)
+        with self.assertRaisesRegex(ValueError, "native engine limits"):
+            planner_geometry(R(dict(text, max_position_embeddings=2097152)), 32)
+
     def test_qwen4_indexed_attention_counts_as_qsa_layer(self):
         # transformers > 5.16.1 saves the QSA layers as indexed_attention.
         family = _build_registry(FAMILIES)[1]["qwen4_exp_text"]

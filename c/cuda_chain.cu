@@ -37,6 +37,7 @@ extern "C" int coli_cuda_tensor_glu_async(ColiCudaTensor *tg, ColiCudaTensor *tu
 /* the caller's word for this thread's next matmul: x as it was at the stream's last one (its
  * quantization kept) */
 extern "C" void coli_cuda_bd_x_same(int on);
+extern "C" const void *coli_cuda_bd_scratch_of(void *stream);
 extern "C" int coli_cuda_tensor_gemv_rows_async(ColiCudaTensor *t, const int *ids_dev, float *y_dev, const float *x_dev, int n, void *stream);
 /* and the routed experts' kernels (cc_moe), on the same terms, and a resident tensor's device copy */
 extern "C" int coli_cuda_tensor_dev(const ColiCudaTensor *t, const void **w, const float **sc, int *gs);
@@ -4963,12 +4964,12 @@ static int cc_moe(CcBuf *tab, CcBuf *x, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf 
     if (tiled_experts) {
         if (!coli_cuda_qwen36_moe_async(c->device, (const CcExpert *)fp(tab), fp(x), (const int *)fp(ids), fp(w), fpw(hid),
                                        fpw(y), fp(hy), p, (void *)c->stream, hid_floats)) {
-            c->lost = 1; return 0;
+            if (c->capturing) c->cap_broke = 1; else c->lost = 1; return 0;
         }
         return 1;
     }
     if (!coli_cuda_moe_async(c->device, (const CcExpert *)fp(tab), fp(x), (const int *)fp(ids), fp(w), fpw(hid), fpw(y), fp(hy), p,
-                             (void *)c->stream)) { c->lost = 1; return 0; }
+                             (void *)c->stream)) { if (c->capturing) c->cap_broke = 1; else c->lost = 1; return 0; }
     return 1;
 }
 /* a hyper-connection read's up projection and mix (coli_cuda_tensor_gemm_hcmix_async): -1 not taken */
@@ -4980,7 +4981,7 @@ static int cc_matmul_hcmix(ColiCudaTensor *t, CcBuf *x, size_t x_off, CcBuf *hn,
         (x_off + (size_t)n * I) * 4 > x->bytes || (size_t)n * O * 4 > hn->bytes || (size_t)n * H * 4 > y->bytes) return -1;
     const int r = coli_cuda_tensor_gemm_hcmix_async(t, fpw(y), fp(x) + x_off, fp(hn), n, H, C, fc, (void *)c->stream);
     if (r > 0) { g_st.ops++; g_st.matmuls++; return 1; }
-    if (r == 0) c->lost = 1;
+    if (r == 0) { if (c->capturing) c->cap_broke = 1; else c->lost = 1; }
     return r;
 }
 /* moe's parts 3 with down and the sums by slices of cols outputs (coli_cuda_moe_cols_async): -1 not
@@ -5821,7 +5822,10 @@ static void cc_graph_free(void *g) {
     }
     (void)cudaGetLastError();
 }
-static const void *cc_graph_scratch(void) { return nullptr; }
+static const void *cc_graph_scratch(void) {   /* g_cc directly: cur() would move t_cc_seq */
+    const CcCtx *c = g_cur >= 0 ? &g_cc[g_cur] : nullptr;
+    return c && c->up ? coli_cuda_bd_scratch_of((void *)c->stream) : nullptr;
+}
 #define CC_GRAPH_OPS cc_graph_begin, cc_graph_end, cc_graph_launch, cc_graph_free, cc_graph_scratch
 #else
 #define CC_GRAPH_OPS nullptr, nullptr, nullptr, nullptr, nullptr
