@@ -1044,7 +1044,7 @@ shaders/qmatmul_grp_gate_up.spv: shaders/qmatmul_grp.comp
 shaders/qmatmul_grp_gemv_gate_up.spv: shaders/qmatmul_grp_gemv.comp
 	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
 	$(GLSLC) --target-env=vulkan1.2 -DGATE_UP $< -o $@
-vk_chain.o: vk_chain.c vk_mla_layer.h .build-config
+vk_chain.o: vk_chain.c .build-config
 	$(CC) $(CFLAGS) -c vk_chain.c -o $@
 # the block formats' decoders (fmt >= 100), included by the GEMV shaders and the chain's
 # routed experts; the chain's block GEMV reads the same table
