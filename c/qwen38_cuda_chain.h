@@ -1003,7 +1003,10 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
     int want = ch->cap > 0 ? ch->cap : q38cc_kv_start(m);
     if (want > m->kv_cap) want = m->kv_cap;
     if (need > want) {
-        long long g = 2LL * want;
+        /* doubled up to 262144 positions, past them a quarter more (in 64s): a conversation just past a doubling held
+         * the mirrors of twice its length (265k tokens: 524288 positions, 14.4 GiB of Qwen4's, 5 GiB more than 327680),
+         * the experts' arena giving way for them; each growth reads the host's rows up again (q38cc_push_kv) */
+        long long g = want < 262144 ? 2LL * want : (long long)want + ((long long)want / 4 + 63) / 64 * 64;
         if (g < need) g = ((long long)need + 63) / 64 * 64;
         want = g > m->kv_cap ? m->kv_cap : (int)g;
     }
