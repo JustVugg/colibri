@@ -5370,6 +5370,32 @@ extern "C" int coli_cuda_tensor_gemm_hcmix_async(ColiCudaTensor *t, float *mixed
     if (on < 0) { const char *e = getenv("COLI_CUDA_HCMIX"); on = !(e && *e == '0'); }
     DeviceContext *ctx = find_ctx(t->device);
     if (!on || !select_ctx(ctx) || t->fmt < 100) return -1;
+    if (S <= BD_GEMV_MAX_S) {   /* a decode step's or a verify's rows: the GEMV's products and the mix in one launch */
+        /* COLI_CUDA_HCMIX_DEC=0: the GEMV and the ew apart (the same bits); never where bd_tensor_gemv takes the float
+         * form (COLI_CUDA_BD_FLOAT=1, GQ_EXACT=1) */
+        static int dec = -1;
+        if (dec < 0) {
+            const char *e = getenv("COLI_CUDA_HCMIX_DEC"), *f = getenv("COLI_CUDA_BD_FLOAT"), *q = getenv("GQ_EXACT");
+            dec = !(e && *e == '0') && !(f && *f == '1') && !(q && *q == '1');
+        }
+        const int bt = t->fmt - 100;
+        if (!dec || !bd_fmt_ok(t->fmt) || !bdi_has(bt) || t->I % 32 || t->I % BD_BLK[bt]) return -1;
+        const bd_u32 *tab = bd_table(ctx), *wv = (const bd_u32 *)t->weights;
+        if (!tab) return -1;   /* bd_tensor_gemv's own condition */
+        cudaStream_t st = (cudaStream_t)stream;
+        const size_t smax = ctx->smem_optin ? ctx->smem_optin : 48 * 1024;
+        int r = -1;
+        switch (bt) {
+#define BD_HX_CASE(T_) case T_: r = bd_gemv_hcmix_launch<T_>(mixed, x, wv, tab, t->I, H, (int)t->row_words, S, hn, fc, smax, st); break;
+            BD_HX_CASE(6) BD_HX_CASE(7) BD_HX_CASE(8) BD_HX_CASE(10) BD_HX_CASE(11) BD_HX_CASE(12) BD_HX_CASE(13) BD_HX_CASE(14)
+            BD_HX_CASE(16) BD_HX_CASE(17) BD_HX_CASE(18) BD_HX_CASE(19) BD_HX_CASE(20) BD_HX_CASE(21) BD_HX_CASE(22) BD_HX_CASE(23)
+            BD_HX_CASE(29) BD_HX_CASE(42)
+#undef BD_HX_CASE
+            default: break;
+        }
+        if (r < 0) return -1;
+        return cuda_ok(cudaGetLastError(), "GEMV and mix launch") ? 1 : 0;
+    }
     int tt = hcm_type(t->fmt, t->I);
     if (tt == 22 || tt == 42 || tt == 40 || tt == 16 || tt == 17 || tt == 18 || tt == 6 || tt == 7) tt = 0;   /* hcm_gemm's dense types alone */
     if (tt == 21 && !bd_table(ctx)) tt = 0;

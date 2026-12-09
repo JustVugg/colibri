@@ -1045,6 +1045,80 @@ __global__ static void __launch_bounds__(256) bd_gemv_i8_k(float *__restrict__ y
     }
 }
 
+/* A hyper-connection read's up projection and mix for a decode step's or a verify's rows: y (S rows of H) = sum
+ * over the 4 streams k of sigmoid((x W^T)[k H + d]) times hn's row at k H + d, over fc. Each product the bits
+ * bd_gemv_i8_k gives its row (the same lanes and steps, x quantized in the block: the GQ forms' bits too), the mix
+ * CC_EW_HC_MIX's (hcm_mix_k's: the streams in order, then the division), so the bits of the GEMV and the ew; the n
+ * rows of W never written. A warp takes rps / 4 outputs d, sub-group k * (rps / 4) + dd their row k H + d. */
+template <int T, int NR>
+__global__ static void __launch_bounds__(256) bd_gemv_hcmix_k(float *__restrict__ y, const float *__restrict__ x, const bd_u32 *__restrict__ W,
+        const bd_u32 *__restrict__ tab, int I, int H, int rowWords, int S, int nr, int lpr, const float *__restrict__ hn, float fc) {
+    COLI_PDL_WAIT();
+    extern __shared__ uint4 bd_sm4[];
+    constexpr int TW = bd_tab_words(T);
+    BdTabs tb = bd_tables_fill<T>(reinterpret_cast<bd_u32 *>(bd_sm4), tab);
+    const int s0 = (int)blockIdx.y * nr, nrow = min(nr, S - s0);
+    const int nb = I / 32, qr = bd_xq_row(I);
+    uint4 *xq = bd_sm4 + TW / 4;
+    float *dx = reinterpret_cast<float *>(xq + nr * qr);
+    int *xs = reinterpret_cast<int *>(dx + nr * nb);
+    bdx_quant(x + (size_t)s0 * I, nrow, I, xq, dx, xs);
+    __syncthreads();
+    const BdX X = {xq, dx, xs, qr, nb};
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int rps = 32 / lpr, sub = lane / lpr, ln = lane % lpr, dpw = rps / 4, k = sub / dpw, dd = sub % dpw;
+    const int steps = I / 32, stride = (int)gridDim.x * 8 * dpw;
+    for (int d0 = ((int)blockIdx.x * 8 + warp) * dpw; d0 < H; d0 += stride) {
+        const int d = d0 + dd;
+        const bool live = d < H;
+        const size_t ro = (size_t)(k * H + (live ? d : H - 1)) * rowWords;
+        float acc[NR];
+        #pragma unroll
+        for (int r = 0; r < NR; r++) acc[r] = 0.f;
+        if (live)
+            for (int q = ln; q < steps; q += lpr) bdi_step<T, NR>(W + ro, (bd_u32)q, X, nrow, tb, acc);
+        #pragma unroll
+        for (int r = 0; r < NR; r++) if (r < nrow) {
+            float v = acc[r];
+            for (int off = lpr / 2; off > 0; off >>= 1) v += bd_shfl_xor(v, off);
+            float u[4];
+            #pragma unroll
+            for (int kk = 0; kk < 4; kk++) u[kk] = bd_shfl(v, (kk * dpw + dd) * lpr);   /* stream kk's row of this d */
+            if (k == 0 && ln == 0 && live) {
+                const float *hr = hn + (size_t)(s0 + r) * 4 * H + d;
+                float m = 0.f;
+                #pragma unroll
+                for (int kk = 0; kk < 4; kk++) m += (1.f / (1.f + expf(-u[kk]))) * hr[(size_t)kk * H];
+                y[(size_t)(s0 + r) * H + d] = m / fc;
+            }
+        }
+    }
+}
+/* bd_gemv_hcmix_k for S rows (up to BD_GEMV_NR a block): 1 launched, -1 not taken (lpr past 8, shared memory) */
+template <int T>
+static int bd_gemv_hcmix_launch(float *y, const float *x, const bd_u32 *W, const bd_u32 *tab, int I, int H, int rowWords, int S,
+                                const float *hn, float fc, size_t smem_max, cudaStream_t st) {
+    int nr = S < BD_GEMV_NR ? S : BD_GEMV_NR;
+    while (nr > 1 && bd_gemv_i8_smem(T, I, nr) > smem_max) nr--;
+    const size_t sm = bd_gemv_i8_smem(T, I, nr);
+    const int lpr = bd_lpr(I);
+    if (sm > smem_max || lpr > 8) return -1;
+    const int dpw = 32 / lpr / 4;
+    int bx = (H + 8 * dpw - 1) / (8 * dpw);
+    if (bx > BD_GEMV_BLOCKS) bx = BD_GEMV_BLOCKS;
+    const dim3 g((unsigned)bx, (unsigned)((S + nr - 1) / nr));
+    if (nr > 1) {
+        static unsigned raised;
+        bd_smem_raise((const void *)bd_gemv_hcmix_k<T, BD_GEMV_NR>, sm, smem_max, &raised);
+        coli_launch(bd_gemv_hcmix_k<T, BD_GEMV_NR>, g, 256, sm, st, y, x, W, tab, I, H, rowWords, S, nr, lpr, hn, fc);
+    } else {
+        static unsigned raised;
+        bd_smem_raise((const void *)bd_gemv_hcmix_k<T, 1>, sm, smem_max, &raised);
+        coli_launch(bd_gemv_hcmix_k<T, 1>, g, 256, sm, st, y, x, W, tab, I, H, rowWords, S, 1, lpr, hn, fc);
+    }
+    return 1;
+}
+
 /* ---- the integer steps on the tensor cores: bd_mmg_k --------------------------------------
  * y = x W^T for a verify's rows or several conversations' decode rows (4 to 8 of them) with the
  * weights read once for all of them, and each row the bits the GEMV gives it alone (bd_gemv_i8_k).

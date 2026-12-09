@@ -68,6 +68,7 @@ knobs:
 
 | Variable | Default | Effect |
 |---|---|---|
+| `COLI_CUDA_HCMIX_DEC` | on | a decode step's or a verify's hyper-connection up projection and mix in one launch (bd_gemv_hcmix_k): each product the GEMV's bits, the mix CC_EW_HC_MIX's, the product never written; not with `COLI_CUDA_BD_FLOAT=1` or `GQ_EXACT=1`. `0`: the GEMV and the ew apart. |
 | `COLI_CUDA_ROUTE_WARP` | on | the CUDA chain's router over 256 experts (top-8 and the like) with one warp a row instead of a block of 256 threads: each lane the block's warps' values at its place, the same maxima, sums and picks in the same order, the same ids and weights, no barrier. `0`: the block. |
 | `COLI_CUDA_TIER_PIN_IMG` | on | The CUDA expert tier's streaming slots: the host image a cold expert is converted into, page-locked once a slot and kept for its refills, where each refill took a fresh zeroed allocation and its copy up went through the driver's staging. The same bytes. `0`: as before. |
 | `COLI_ENV_STRICT` | `0` | `=1` turns those warnings into `exit(2)`. For CI and for anyone who wants the guarantee rather than the notice. |
