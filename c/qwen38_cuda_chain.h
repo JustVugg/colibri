@@ -1335,6 +1335,7 @@ static int q38cc_gr_apply(Q38CChain *ch, Model *m, CcBuf *inj, int n) {
     CcEw ap = {CC_EW_HC_APPLY, n * c->hc_width, c->hidden, c->hc_count, 0, 1, q38cc_ho(ch, c->hc_width), 0, 0, 0, 0, 1.f};
     return cc_ew(q38cc_hb(ch), inj, ch->blk, NULL, NULL, &ap);
 }
+static int q38cc_side_on(void);
 static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int pb) {
     Cfg *c = &m->c;
     int QH = c->q_heads, KVH = c->kv_heads, D = c->head_dim, kvo = KVH * D, qo = QH * 2 * D, half = c->rotary_dim / 2;
@@ -1342,22 +1343,11 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
     ColiCudaTensor *aw[3] = {q38cc_t(ch, &l->q), q38cc_t(ch, &l->k), q38cc_t(ch, &l->v)};   /* one launch where taken */
     CcBuf *ay[3] = {ch->q, ch->k, ch->v};
     const size_t ayo[3] = {0, 0, 0};
-    int ok = cc_matmul_n(aw, 3, ch->mixed, 0, ay, ayo, n) && cc_matmul(q38cc_t(ch, &l->idx_qk), ch->mixed, 0, ch->ip, 0, n);
     CcNorm kn = {n * KVH, D, KVH, 0, kvo, D, 0, kvo, D, (int)ch->o_kn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
     CcNorm qn = {n * QH, D, QH, 0, qo, 2 * D, 0, qo, 2 * D, (int)ch->o_qn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
     CcNorm in = {n * IQ, ID, IQ, 0, ipw, ID, 0, ipw, ID, (int)ch->o_iqn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
-    ok = ok && cc_norm(ch->k, ch->prm, ch->k, &kn) && cc_norm(ch->q, ch->prm, ch->q, &qn) && cc_norm(ch->ip, ch->prm, ch->ip, &in);
-    if (ok && half) {
-        CcRope rk = {n * KVH, KVH, 0, kvo, D, half, 0, 2 * half}, rq = {n * QH, QH, 0, qo, 2 * D, half, 0, 2 * half};
-        CcRope ri = {n * IQ, IQ, 0, ipw, ID, half, 0, 2 * half};
-        ok = cc_rope(ch->k, ch->cs, &rk) && cc_rope(ch->q, ch->cs, &rq) && cc_rope(ch->ip, ch->cs, &ri);
-    }
-    if (ok && q38_kv16()) {   /* K and V as every backend keeps them (float16), before anything reads them */
-        CcEw r = {CC_EW_F16, n * kvo, kvo, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
-        ok = cc_ew(ch->k, ch->k, NULL, NULL, NULL, &r) && cc_ew(ch->v, ch->v, NULL, NULL, NULL, &r);
-    }
-    if (!ok) return 0;
-    /* the rows into the device caches and the host's */
+    CcRope rk = {n * KVH, KVH, 0, kvo, D, half, 0, 2 * half}, rq = {n * QH, QH, 0, qo, 2 * D, half, 0, 2 * half};
+    CcRope ri_ = {n * IQ, IQ, 0, ipw, ID, half, 0, 2 * half};
     CcRegion *rg = malloc(sizeof *rg * (size_t)n * (KVH > 1 ? KVH : 1));
     CcRegion *ri = malloc(sizeof *ri * (size_t)n);
     if (!rg || !ri) { free(rg); free(ri); return 0; }
@@ -1366,47 +1356,60 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
             rg[s * KVH + h] = (CcRegion){((size_t)h * ch->cap + pb + s) * D, (size_t)s * kvo + (size_t)h * D, (size_t)D};
         ri[s] = (CcRegion){(size_t)(pb + s) * ID, (size_t)s * ipw + (size_t)IQ * ID, (size_t)ID};
     }
+    /* the indexer's half: its query and key rows, the key rows into the mirror, the pooled keys of the blocks this step
+     * completes and the rows' selections; on a branch of its own beside the queries, keys and values where the chain
+     * has one (COLI_CUDA_CHAIN_SIDE: it reads mixed, writes ip, ik, pk, qsc and sel, which the other half leaves) */
+    int nb = (pb + n) / R, b0 = ch->pk_valid[i];
+    if (nb > b0 && half) {   /* the blocks' angles, the host's (pcs) */
+        float *pc = (float *)cc_ptr(ch->pcs);
+        for (int b = b0; b < nb; b++) for (int j = 0; j < half; j++) {
+            /* the head's own base; a picture's 3D position for a layer's block (q38_rope_at, the head drafts none for it) */
+            float ang = (i < c->layers ? q38_rope_at(m, b * R, j) : (float)(b * R)) / powf(i < c->layers ? c->theta : c->mtp_theta, (float)(2 * j) / c->rotary_dim);
+            pc[((b - b0) * half + j) * 2] = cosf(ang); pc[((b - b0) * half + j) * 2 + 1] = sinf(ang);
+        }
+    }
+    /* the stride the capacity's blocks, the rows at once what this lane's scores hold at it (lanes swap their qsc) */
+    const int nbmax = ch->cap / (R > 0 ? R : 1) + 1;
+    int sr = (int)(cc_bytes(ch->qsc) / 4 / (2 * (size_t)nbmax));
+    if (sr > n) sr = n;
+    if (sr < 1) { free(rg); free(ri); return 0; }
+    const int side = n <= 8 && q38cc_side_on() && cc_side_begin();   /* a decode step's or a verify's rows: a prompt's GEMMs fill the card */
+    int ok = cc_matmul(q38cc_t(ch, &l->idx_qk), ch->mixed, 0, ch->ip, 0, n) && cc_norm(ch->ip, ch->prm, ch->ip, &in) &&
+             (!half || cc_rope(ch->ip, ch->cs, &ri_)) && cc_copy_regions(ch->ik[i], ch->ip, ri, n);
+    if (ok && nb > b0) {
+        CcQsa pp = {0, ID, R, b0, half, 0, 0, 0, 0, 0, 0, 0, 0, c->eps, 0, (int)ch->o_ikn[i], 0, nb - b0};
+        ok = cc_qsa(ch->ik[i], ch->prm, ch->pk[i], ch->pcs, NULL, NULL, &pp);
+        ch->pk_valid[i] = nb;
+    }
+    for (int r0 = 0; ok && r0 < n; r0 += sr) {   /* q38cc_qsa_rows of them at once over the same scores (qsc) */
+        const int rn = n - r0 < sr ? n - r0 : sr;
+        CcQsa ps = {1, ID, R, 0, 0, rn, pb + r0, c->idx_budget, IQ, r0 * ipw, ipw, nbmax, q38cc_selrow(c), c->eps, 0, 0, 0, 0,
+                    r0 * q38cc_selrow(c)};
+        ok = cc_qsa(ch->ip, NULL, ch->pk[i], NULL, ch->qsc, ch->sel, &ps);
+    }
+    if (side) ok = cc_side_end() && ok;
+    /* the queries, keys and values: K and V as every backend keeps them (float16), into the device caches and the host's */
+    ok = ok && cc_matmul_n(aw, 3, ch->mixed, 0, ay, ayo, n) && cc_norm(ch->k, ch->prm, ch->k, &kn) && cc_norm(ch->q, ch->prm, ch->q, &qn) &&
+         (!half || (cc_rope(ch->k, ch->cs, &rk) && cc_rope(ch->q, ch->cs, &rq)));
+    if (ok && q38_kv16()) {
+        CcEw r = {CC_EW_F16, n * kvo, kvo, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
+        ok = cc_ew(ch->k, ch->k, NULL, NULL, NULL, &r) && cc_ew(ch->v, ch->v, NULL, NULL, NULL, &r);
+    }
     size_t ko = (size_t)ch->attn_ord[i] * q38cc_kv_stride(ch, c);
-    ok = (ch->kvh ? cc_copy_regions_h(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions_h(ch->vc[i], ch->v, rg, n * KVH)
-                  : cc_copy_regions(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions(ch->vc[i], ch->v, rg, n * KVH)) &&
-         cc_copy_regions(ch->ik[i], ch->ip, ri, n) &&
+    ok = ok && (ch->kvh ? cc_copy_regions_h(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions_h(ch->vc[i], ch->v, rg, n * KVH)
+                        : cc_copy_regions(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions(ch->vc[i], ch->v, rg, n * KVH)) &&
          cc_copy(ch->kvd, ko, ch->k, 0, (size_t)n * kvo) &&
-         cc_copy(ch->kvd, ko + (size_t)ch->rows * kvo, ch->v, 0, (size_t)n * kvo);
+         cc_copy(ch->kvd, ko + (size_t)ch->rows * kvo, ch->v, 0, (size_t)n * kvo) && cc_side_join();
     if (ok) {   /* index keys back, compact: one copy over the rows (a copy a row filled the driver's queue while
                  * a hybrid layer before held the stream, and the host waited on it before serving that layer) */
         for (int s = 0; s < n; s++) ri[s] = (CcRegion){ko + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, (size_t)s * ipw + (size_t)IQ * ID, (size_t)ID};
         ok = cc_copy_regions(ch->kvd, ch->ip, ri, n);
     }
     free(rg); free(ri);
-    /* the pooled keys of the blocks this step completes (and any behind the watermark) */
-    int nb = (pb + n) / R, b0 = ch->pk_valid[i];
-    if (ok && nb > b0) {
-        float *pc = (float *)cc_ptr(ch->pcs);
-        if (half) for (int b = b0; b < nb; b++) for (int j = 0; j < half; j++) {
-            /* the head's own base; a picture's 3D position for a layer's block (q38_rope_at, the head drafts none for it) */
-            float ang = (i < c->layers ? q38_rope_at(m, b * R, j) : (float)(b * R)) / powf(i < c->layers ? c->theta : c->mtp_theta, (float)(2 * j) / c->rotary_dim);
-            pc[((b - b0) * half + j) * 2] = cosf(ang); pc[((b - b0) * half + j) * 2 + 1] = sinf(ang);
-        }
-        CcQsa pp = {0, ID, R, b0, half, 0, 0, 0, 0, 0, 0, 0, 0, c->eps, 0, (int)ch->o_ikn[i], 0, nb - b0};
-        ok = cc_qsa(ch->ik[i], ch->prm, ch->pk[i], ch->pcs, NULL, NULL, &pp);
-        ch->pk_valid[i] = nb;
-    }
-    /* the rows' selections, q38cc_qsa_rows of them at once over the same scores (qsc) */
-    /* the stride the capacity's blocks, the rows at once what this lane's scores hold at it (lanes swap their qsc) */
-    const int nbmax = ch->cap / (R > 0 ? R : 1) + 1;
-    int sr = (int)(cc_bytes(ch->qsc) / 4 / (2 * (size_t)nbmax));
-    if (sr > n) sr = n;
-    if (sr < 1) return 0;
-    for (int r0 = 0; ok && r0 < n; r0 += sr) {
-        const int rn = n - r0 < sr ? n - r0 : sr;
-        CcQsa ps = {1, ID, R, 0, 0, rn, pb + r0, c->idx_budget, IQ, r0 * ipw, ipw, nbmax, q38cc_selrow(c), c->eps, 0, 0, 0, 0,
-                    r0 * q38cc_selrow(c)};
-        ok = cc_qsa(ch->ip, NULL, ch->pk[i], NULL, ch->qsc, ch->sel, &ps);
-    }
+    if (!ok) return 0;
     CcAttn at = {n, QH, KVH, D, pb, ch->cap, 0, qo, 2 * D, D, qo, 2 * D, 1, 0, QH * D, 0, q38cc_selrow(c),
                  1.f / sqrtf((float)D), 0, 0};
-    return ok &&
-           (ch->kvh ? cc_attn_h(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->q, ch->sel, &at)
+    return (ch->kvh ? cc_attn_h(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->q, ch->sel, &at)
                     : cc_attn(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->q, ch->sel, &at)) &&
            cc_matmul(q38cc_t(ch, &l->o), ch->ctx, 0, ch->blk, 0, n);
 }
