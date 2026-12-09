@@ -200,7 +200,6 @@ typedef struct {
     size_t *ar_soff, ar_bump, ar_bytes; const size_t *ar_lsl, *ar_lou, *ar_lod; const int *ar_lcls;
     size_t ar_end;                       /* the exact arena's bytes at the start: the K/V mirrors take its end as they grow */
     int kv_grows; size_t kv_carved;      /* the mirrors' growths, and the arena's end they took (q38cc_mirror) */
-    int qsc_rows, qsc_nb;                /* the QSA scores' rows at once and blocks a row (q38cc_qsc_reserve) */
     int ar_cap, ar_ncls, **ar_cls, *ar_cn, *ar_cc;
     int32_t *vslot, *owner;              /* [L*E] an expert's slot (-1), [ar_n] a slot's expert (-1) */
     uint8_t *busy;                       /* [ar_n] a newcomer's bytes on their way */
@@ -884,7 +883,6 @@ static int q38cc_qsc_reserve(Q38CChain *ch, Model *m, int rows, int cap) {
     const Cfg *c = &m->c;
     const int nb = cap / (c->idx_ratio > 0 ? c->idx_ratio : 1) + 1, sr = q38cc_qsa_rows(c, cap, rows > 0 ? rows : 1);
     if (!cc_reserve(&ch->qsc, (size_t)sr * 2 * (size_t)nb * 4, CC_DEV)) return 0;
-    ch->qsc_rows = sr; ch->qsc_nb = nb;
     return 1;
 }
 static int q38cc_bufs(Q38CChain *ch, Model *m, int rows) {
@@ -1387,7 +1385,11 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
         ch->pk_valid[i] = nb;
     }
     /* the rows' selections, q38cc_qsa_rows of them at once over the same scores (qsc) */
-    const int nbmax = ch->qsc_nb, sr = ch->qsc_rows > 0 ? ch->qsc_rows : n;
+    /* the stride the capacity's blocks, the rows at once what this lane's scores hold at it (lanes swap their qsc) */
+    const int nbmax = ch->cap / (R > 0 ? R : 1) + 1;
+    int sr = (int)(cc_bytes(ch->qsc) / 4 / (2 * (size_t)nbmax));
+    if (sr > n) sr = n;
+    if (sr < 1) return 0;
     for (int r0 = 0; ok && r0 < n; r0 += sr) {
         const int rn = n - r0 < sr ? n - r0 : sr;
         CcQsa ps = {1, ID, R, 0, 0, rn, pb + r0, c->idx_budget, IQ, r0 * ipw, ipw, nbmax, q38cc_selrow(c), c->eps, 0, 0, 0, 0,
@@ -5232,7 +5234,8 @@ static int q38cc_attention_mx(Q38CChain *ch, Model *m, Layer *l, int i, int n, i
         ri[0] = (CcRegion){ko + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, (size_t)s * ipw + (size_t)IQ * ID, (size_t)ID};
         ok = cc_copy_regions(ch->kvd, ch->ip, ri, 1);
     }
-    const int nbmax = ch->qsc_nb;   /* the scores' blocks a row (q38cc_qsc_reserve); a row at a time here */
+    const int nbmax = ch->cap / (R > 0 ? R : 1) + 1;   /* the capacity's blocks a row; a row at a time here */
+    if (cc_bytes(ch->qsc) < (size_t)2 * nbmax * 4) ok = 0;
     for (int s = 0; s < n && ok; s++) {
         Q38ccConv *v = ch->mx_conv[c0 + s];
         const int pos = ch->mx_rows[c0 + s].pos;
