@@ -6181,10 +6181,10 @@ extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, flo
         if (!a || !y_dev[k] || a->fmt < 100 || a->fmt != t[0]->fmt || a->I != t[0]->I || a->row_words != t[0]->row_words ||
             a->device != t[0]->device) return 0;
 #if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
-        /* COLI_CUDA_MULTI_MMQ=1: the verify's rows in the one launch too, where bd_mmg_k would take each matrix (the
-         * same bits: bd_mmg_k gives each row the GEMV's) */
+        /* a verify's rows in the one launch too, where bd_mmg_k would take each matrix (the same bits: bd_mmg_k gives
+         * each row the GEMV's; Qwen4's decode with MTP +1.5%); COLI_CUDA_MULTI_MMQ=0 leaves them to bd_mmg_k */
         static int mmq_too = -1;
-        if (mmq_too < 0) { const char *e = getenv("COLI_CUDA_MULTI_MMQ"); mmq_too = e && *e == '1'; }
+        if (mmq_too < 0) { const char *e = getenv("COLI_CUDA_MULTI_MMQ"); mmq_too = !(e && *e == '0'); }
         if (!mmq_too && bd_mmq_takes(find_ctx(a->device), a, S)) return 0;   /* its rows on the tensor cores, the caller's */
 #endif
         P.W[k] = (const bd_u32 *)a->weights; P.y[k] = y_dev[k]; P.O[k] = a->O;
