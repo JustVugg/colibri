@@ -12,6 +12,21 @@ with fresh specs, evidence paths and ledger, plus the retained diagnostic
 binaries and corrected supervised runner. It does not waive any correctness
 or safety obligation. See §5 for the current result and remaining procedure.
 
+**Separate 2026-12-09 decision (new, narrow authority).** Independent review
+accepted the scoped gathered-D3 diagnostic in `8ae111e2` and its v6 model-free
+qualification. The **separated eight-arm workload matrix** (four S=64
+parallel-prefill arms and four cache-disabled cold end-192 continuation arms,
+CPU/Metal ×2) and the **deterministic synthetic P2 selection procedure** are
+architecturally approved. P2 binding is complete without regenerating it: the
+original accepted snapshot digest remains the selection input. This decision
+authorizes the isolated candidate build and static campaign preparation only;
+it does **not** launch an arm, qualify E1, reopen cache reuse, change any
+threshold, or authorize E2/C31. A further independent review of the actual
+target binaries is required before any launch; the four prefill arms must be
+settled valid before any end-192 arm. Evidence root:
+`c30e-e1-evidence/target-candidate-20261209-d3-v1` and
+`c30e-e1-evidence/target-matrix-20261209-synthetic-p2-v1/arms`.
+
 **Architectural position.** Colibri is an independent inference engine;
 llama.cpp is an independent comparative implementation, not an absolute
 mathematical authority. Cross-engine numerical disagreement does not by itself
@@ -396,9 +411,9 @@ cache-hold tooling or target execution.
 | Structural logical K/V and DeltaNet capture | **accepted (scoped)** | Complete shapes, record order, finite values and full logical state; shared K/V prefix rows match across checkpoints |
 | Selected-operation IQ2 arithmetic | **accepted (scoped)** | Existing independent oracle covers recorded layer-0 packed gate/up inputs and weighted sums only |
 | Native mathematical correctness of complete logits/state | **uncovered** | Selected-operation oracle is limited to recorded layer-0 IQ2 frames; no complete state/graph oracle |
-| Parallel prefill `S≥64` / positive gathered D3 | **uncovered** | Proposed four-launch cell; not run |
-| Parallel prefill S>=64 | **uncovered** | Proposed 4-arm CPU/Metal ×2 cell; P2 not frozen |
-| Cold end-192 continuation | **uncovered** | Proposed 4-arm CPU/Metal ×2 cache-disabled cell; P2 not frozen |
+| Parallel prefill `S≥64` / positive gathered D3 | **authorized / prepared, not launched** | Four specs bound to D3 candidate binaries; path-specific D3 now mandatory for both Metal groups |
+| Parallel prefill S>=64 | **authorized / prepared, not launched** | P2 frozen and bound; four specs statically validated against the new D3 candidate binaries |
+| Cold end-192 continuation | **authorized / prepared, not launched** | P2 frozen and bound; four cache-disabled specs statically validated; blocked until all four prefill arms settle valid |
 | Matched cold/reuse | **uncovered** | Cache reuse requires a separately reviewed supervisor/profile adaptation |
 | C30d 19-region accounting | **accepted (r2 scope); pending candidate applicability** | Actual r2 ledger reconciles; source/binary identity differs from v5 target binaries |
 | Production privacy / evidence handling | **failed / unqualified** | Synthetic schema control only; retained request and process artifacts are not privacy-minimized |

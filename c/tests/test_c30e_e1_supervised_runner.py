@@ -105,6 +105,35 @@ class CampaignControls(unittest.TestCase):
         with patch.object(sys, "argv", argv), contextlib.redirect_stderr(stderr):
             return runner.main(), stderr.getvalue()
 
+    def test_campaign_dependency_requires_settled_prior_arms(self):
+        identity = {"campaign_id": "control", "mode": "control",
+                    "directory": str(self.campaign)}
+        dependency = {"requires_all": ["cpu-prefill64-r1", "metal-prefill64-r1"]}
+        verdict = "a" * 64
+
+        def arm(run_id, status="valid"):
+            return {"run_id": run_id, "evidence_dir": str(self.root / run_id),
+                    "arm": "metal", "status": status, "problems": [],
+                    "verdict_sha256": verdict}
+
+        base = {**identity, "aborted": False, "arms": [arm(x) for x in dependency["requires_all"]]}
+        out = self.root / "arm-end192"
+        self.assertIsNone(runner.campaign_decision(base, identity, "metal-end192-r1", out,
+                                                   dependency))
+        for label, ledger in (
+            ("missing", {**base, "arms": base["arms"][:1]}),
+            ("unresolved", {**base, "arms": [arm(base["arms"][0]["run_id"]),
+                                             arm(base["arms"][1]["run_id"], "started")]}),
+            ("no verdict", {**base, "arms": [dict(arm(x), verdict_sha256=None)
+                                             for x in dependency["requires_all"]]}),
+            ("malformed", {**base, "arms": [], "aborted": True}),
+        ):
+            with self.subTest(label=label):
+                self.assertIsNotNone(runner.campaign_decision(
+                    ledger, identity, "metal-end192-r1", out, dependency))
+        self.assertIsNotNone(runner.campaign_decision(
+            base, identity, "metal-end192-r1", out, {"requires_all": ["metal-end192-r1"]}))
+
     def test_lock_precedes_ledger_and_contender_does_not_write(self):
         self.ledger.write_text("unreadable ledger")
         with runner.campaign_lock(self.lock, "owner"):
@@ -250,25 +279,27 @@ class AccountingControls(unittest.TestCase):
                 self.assertFalse(self.parse(self.text.replace(before, after))["qualified"])
 
     def test_path_specific_d3_evidence_binding(self):
-        # S=64 Metal arms require reconciled gathered-multi consumer evidence.
-        self.core["shape"] = {"rows": 64}
+        # Both Metal workload groups begin with S=64 gathered prefill.
         line = ("[qwen36 c30e-e1-d3] phase=prefill layer=0 expert=0 rows=2 "
                 "matrices=2 inner=1 commands=1 dispatches=2 submitted_units=4 "
                 "completed_units=4 published_units=4 consumed_units=4 cpu_fallback_units=0")
         text = self.text.replace("[qwen36 iq2] requested=1", line + "\n[qwen36 iq2] requested=1")
-        result = self.parse(text)
-        self.assertTrue(result["qualified"], result["problems"])
-        self.assertEqual(result["gathered_d3"]["total_consumed_units"], 4)
-        for label, bad in (
-            ("missing", text.replace(line + "\n", "")),
-            ("duplicate", text.replace(line + "\n", line + "\n" + line + "\n")),
-            ("inconsistent", text.replace("consumed_units=4", "consumed_units=2")),
-            ("misplaced", text.replace("[qwen36] KV cache:",
-                                       line + "\n[qwen36] KV cache:")),
-        ):
-            with self.subTest(label=label):
-                verdict = self.parse(bad)
-                self.assertFalse(verdict["qualified"], verdict["problems"])
+        for shape in ({"end": 64, "rows": 64}, {"end": 192, "rows": 1}):
+            with self.subTest(shape=shape):
+                self.core["shape"] = shape
+                result = self.parse(text)
+                self.assertTrue(result["qualified"], result["problems"])
+                self.assertEqual(result["gathered_d3"]["total_consumed_units"], 4)
+                for label, bad in (
+                    ("missing", text.replace(line + "\n", "")),
+                    ("duplicate", text.replace(line + "\n", line + "\n" + line + "\n")),
+                    ("inconsistent", text.replace("consumed_units=4", "consumed_units=2")),
+                    ("misplaced", text.replace("[qwen36] KV cache:",
+                                               line + "\n[qwen36] KV cache:")),
+                ):
+                    with self.subTest(label=label):
+                        verdict = self.parse(bad)
+                        self.assertFalse(verdict["qualified"], verdict["problems"])
 
     def test_device_errors_and_synthetic_declarations(self):
         for text in (

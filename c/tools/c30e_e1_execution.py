@@ -4,9 +4,15 @@ import re
 
 from c30e_e1_memory import MARKER
 
-PINNED_BINARIES = {
+# Accepted v5 binaries are retained only as historical identity; new evidence
+# must bind the 20261209 D3 candidate built from 8ae111e2.
+ACCEPTED_V5_BINARIES = {
     "cpu": "301fa35e0de9da2197577ee12d1dec634bd68f9f44df3468af40589ee4c87281",
     "metal": "c35d9ec07b2cac36aebd60ca8a2c28df84fdeb1981b397e3ac927efd07daefb5",
+}
+PINNED_BINARIES = {
+    "cpu": "301fa35e0de9da2197577ee12d1dec634bd68f9f44df3468af40589ee4c87281",
+    "metal": "329e2275ad5cccc3e16e9369757007de33bb6d2582ee44b4efc3fd2caae6e643",
 }
 VERBOSE = "[qwen36 iq2] "
 V1 = "[qwen36 c30e-e1-iq2] "
@@ -233,7 +239,10 @@ def execution_evidence(log, monitor, core, binding):
                     or fallback or matrices["pending_cpu"] or matrices["discarded_completed_gpu_row_dots"]
                     or matrices["eligible_matrices"] != confirmed + fallback):
                 problems.append("unreconciled Metal dispatch or fallback")
-            if core.get("shape", {}).get("rows") == 64 and core.get("arm") == "metal":
+            # Both Metal cells begin with an S=64 gathered prefill: prefill64
+            # directly, cold end-192 as its first phase. D3 evidence is
+            # therefore mandatory for either Metal workload group.
+            if core.get("arm") == "metal" and core.get("shape", {}).get("end", 0) >= 64:
                 if not d3_records:
                     problems.append("S=64 Metal arm has no path-specific gathered D3 consumer evidence")
                 elif sum(r["consumed_units"] for r in d3_records) > totals["prefill"]["GPU"]:

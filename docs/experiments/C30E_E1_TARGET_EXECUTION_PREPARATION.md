@@ -195,6 +195,19 @@ first CPU prefill attempt failed the monitor before a verdict (§7).
 These are gaps, not passes. E1 remains unqualified until they are either covered
 under separate authorization or explicitly dispositioned by independent review.
 
+**2026-12-09 disposition.** The eight-cell gap is now separately authorized by
+independent review and statically prepared (P2 bound, eight specs validated,
+isolated D3 candidate built). This changes authority to prepare, not evidence:
+no arm has launched, and final review of the actual target binaries is required
+before any launch. The end-192 group additionally requires all four prefill
+arms to settle valid first. The table above is historical v5 identity; the
+candidate built from `8ae111e2` binds:
+
+| Candidate (`target-candidate-20261209-d3-v1`) | SHA-256 |
+|---|---:|
+| `qwen36-gated-metal` | `329e2275ad5cccc3e16e9369757007de33bb6d2582ee44b4efc3fd2caae6e643` |
+| `qwen36-gated-cpu` | `301fa35e0de9da2197577ee12d1dec634bd68f9f44df3468af40589ee4c87281` |
+
 ## 6. Exact remaining approval decisions
 
 1. Appoint the independent verifier and bind every fixture, runner, campaign and

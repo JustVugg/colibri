@@ -9,6 +9,18 @@ governs safety and authorization; the
 and not reopened here. Preserve frozen binaries, C30d r2, unrelated workspace
 material and the normal Metal speculation safety gate.
 
+**2026-12-09 separate authorization (recorded).** Independent review accepted
+`8ae111e2` and the v6 D3 model-free qualification, and architecturally approved
+the separated eight-arm matrix (four S=64 parallel-prefill, four cache-disabled
+cold end-192) and the deterministic synthetic P2 selection. P2 binding is
+complete without regeneration; the historical accepted snapshot digest is
+preserved as the selection input. The isolated `-O3` CPU/Metal candidate is
+built and the eight specs are statically validated, but no arm is launched and
+E1 remains unqualified. Resource, execution, repeatability, cleanup, abort and
+campaign gates are unchanged; the shared campaign enforces all four prefill
+arms settling valid before any end-192 arm. Final review of the actual target
+binaries is required before launch.
+
 ## 1. Evidence disposition — review before ordering a new experiment
 
 “Reuse” means the stated observation may close **its exact tested row if an

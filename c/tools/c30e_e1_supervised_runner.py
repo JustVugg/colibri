@@ -180,8 +180,12 @@ def campaign_files(root):
     return root / "campaign.json", root / "active.lock"
 
 
-def campaign_decision(ledger, identity, run_id, evidence_dir):
-    """Only a matching ledger with settled, valid history may advance."""
+def campaign_decision(ledger, identity, run_id, evidence_dir, dependency=None):
+    """Only a matching ledger with settled, valid history may advance.
+
+    A spec-declared dependency names run_ids that must already be settled valid
+    in this same ledger; it cannot be satisfied by a fresh or foreign campaign.
+    """
     if not isinstance(ledger, dict) or any(ledger.get(k) != v for k, v in identity.items()):
         return "campaign identity mismatch"
     if ledger.get("aborted") is True:
@@ -200,6 +204,21 @@ def campaign_decision(ledger, identity, run_id, evidence_dir):
         return "run_id already owned by this campaign"
     if any(arm["evidence_dir"] == str(evidence_dir) for arm in arms):
         return "evidence directory already owned by this campaign"
+    if dependency is not None:
+        required = dependency.get("requires_all") if isinstance(dependency, dict) else None
+        if (not isinstance(required, list) or not required or
+                any(not valid_id(item) for item in required) or
+                len(set(required)) != len(required) or run_id in required):
+            return "malformed campaign arm dependency"
+        by_id = {arm["run_id"]: arm for arm in arms}
+        missing = [item for item in required if item not in by_id]
+        if missing:
+            return f"campaign dependency not yet settled: {missing}"
+        invalid = [item for item in required
+                   if by_id[item].get("status") != "valid" or
+                   not re.fullmatch(r"[0-9a-f]{64}", str(by_id[item].get("verdict_sha256")))]
+        if invalid:
+            return f"campaign dependency not qualified: {invalid}"
     return None
 
 
@@ -408,7 +427,8 @@ def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path, runtime
         ledger = {**identity, "aborted": False, "abort_reason": None,
                   "failed_arm": None, "arms": []}
         save(ledger_path, ledger)
-    reason = campaign_decision(ledger, identity, run_id, outdir)
+    dependency = spec.get("campaign_dependency")
+    reason = campaign_decision(ledger, identity, run_id, outdir, dependency)
     if reason:
         print("CAMPAIGN REFUSED: " + reason, file=sys.stderr)
         return 2
@@ -425,7 +445,8 @@ def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path, runtime
         return 2
     sync_directory(outdir.parent)
     arm_record = {"run_id": run_id, "evidence_dir": str(outdir),
-                  "arm": core["arm"], "status": "started", "problems": []}
+                  "arm": core["arm"], "status": "started", "problems": [],
+                  "campaign_dependency": dependency}
     ledger["arms"].append(arm_record)
     save(ledger_path, ledger)
 
