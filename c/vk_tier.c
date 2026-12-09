@@ -3132,14 +3132,20 @@ static int tier_decode_on(void) {
     return v;
 }
 int vkt_takes(int S) { return __atomic_load_n(&T.on, __ATOMIC_RELAXED) && (S > VKT_UP_ROWS || tier_decode_on()); }
+/* a step the tier does not take: none of its experts taken, as issue() says when it declines (the engine reads the
+ * mask whatever the return, a device lost included) */
+static int declined(int S, int K, uint8_t *taken) {
+    if (taken && S > 0 && K > 0) memset(taken, 0, (size_t)S * K);
+    return 0;
+}
 int vkt_issue(int layer, const float *x, int S, int K, const int *idx, uint8_t *taken) {
     T.late_pairs = 0;   /* vkt_cpu_late corrects only the join of the step it follows */
-    if (!vkt_takes(S)) return 0;
+    if (!vkt_takes(S)) return declined(S, K, taken);
     return issue(layer, x, S, K, idx, NULL, taken);
 }
 int vkt_issue_w(int layer, const float *x, int S, int K, const int *idx, const float *w, uint8_t *taken) {
     T.late_pairs = 0;
-    if (!vkt_takes(S)) return 0;
+    if (!vkt_takes(S)) return declined(S, K, taken);
     return issue(layer, x, S, K, idx, w, taken);
 }
 
