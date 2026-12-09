@@ -1055,7 +1055,7 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
         }
     }
     ch->cap = want;
-    if (ch->rows > 0 && !q38cc_qsc_reserve(ch, m, ch->rows, want)) {   /* the chunk's QSA scores */
+    if (grow && ch->rows > 0 && !q38cc_qsc_reserve(ch, m, ch->rows, want)) {   /* the chunk's QSA scores (the scratch's at the start) */
         fprintf(stderr, "[chain] qwen38: device memory for the QSA scores at %d positions refused; the per-matrix path\n", want);
         q38cc_mirror_free(ch, c); return 0;
     }
