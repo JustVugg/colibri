@@ -39,6 +39,10 @@ int coli_v4_hot_split_on(void) { return 0; }
 /* v4_gpu_place (the HIP build) hands the block unit its pick */
 void coli_v4_hot_split_auto(int on) { (void)on; }
 int coli_v4_gpu_resident_first(void) { return 0; }
+int (*coli_v4_expert_store_ram_first)(int layer, int expert);
+uint64_t coli_v4_expert_store_frequency(ColiExpertStore *store, ColiExpertKey key) {
+    (void)store; (void)key; return 0;
+}
 void (*coli_v4_expert_store_vram_held)(ColiExpertStore *store, int layer,
                                        unsigned char *held, int experts);
 /* Backend entries dev gained after #1766's base (the bank-sized mirror reserve,
@@ -62,6 +66,8 @@ int dsv4_cuda_stream_drain(int device) { drained[device]++; return device != 3; 
 void dsv4_cuda_tensor_free(Dsv4CudaTensor *t) { if (t) { live_tensors--; free(t); } }
 void dsv4_cuda_ledger_label(const char *kind, const char *name) { (void)kind; (void)name; }
 void dsv4_cuda_proj_batch_release(void) {}
+void *dsv4_cuda_host_alloc(size_t bytes) { (void)bytes; return NULL; }
+void dsv4_cuda_host_free(void *p) { (void)p; }
 static int fp4_uploads, fp4_refills;
 int dsv4_cuda_upload_fp4(Dsv4CudaTensor **t, const uint8_t *w,
                           const uint8_t *scale, int rows, int cols, int device) {

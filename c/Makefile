@@ -572,7 +572,8 @@ TEST_RULES  := $(patsubst tests/%,%,$(filter tests/test_%,$(RULE_NAMES)))
 # test_qwen38_tier_engine drives qwen38.c over the generated FP8 fixture
 # (qwen38_tiny_fp8, gitignored); it runs from qwen38-tier-engine-check. test_qwen38_dn_gpu does the same from
 # qwen38-dn-gpu-check.
-TEST_EXCLUDE = test_uring test_deepseek_v4 test_v4_ownership test_v4_serve_framing \
+TEST_EXCLUDE = test_uring test_deepseek_v4 test_v4_stripe_read test_v4_ownership test_v4_serve_framing test_v4_prefix_disk \
+	test_v4_np_route test_v4_np_queue test_v4_np_gates \
 	test_segment_adapters_registration test_segment_adapters_real test_olmoe_segment_real \
 	test_edge_adapters_registration test_edge_adapters_real \
 	test_xdna_execution test_xdna_failure \
@@ -587,6 +588,10 @@ TEST_EXCLUDE += test_cu_tier
 TEST_EXCLUDE += test_qwen36_tier_stream_engine
 # runs qwen36.c's main on a GGUF named on its command line: tests/test_qwen36_gguf_hostdrop.py drives it
 TEST_EXCLUDE += test_qwen36_gguf_hostdrop
+# its hooks live in COLI_V4_UNIT_GPU_HOOK.o, linked into V4_TEST_LINK_OBJS on Windows
+ifeq ($(IS_WIN),)
+TEST_EXCLUDE += test_v4_gpu_priority
+endif
 TEST_BINS    = $(addprefix tests/,$(addsuffix $(EXE),$(filter-out $(TEST_EXCLUDE),$(TEST_RULES))))
 ifneq (,$(LINUX))
 TEST_BINS += tests/test_uring$(EXE)
@@ -603,9 +608,10 @@ TEST_BINS += tests/test_gsgemv_sse41$(EXE) tests/test_qgemv_sse41$(EXE) \
 endif
 ifeq ($(COLI_V4_SUPPORTED),1)
 TEST_BINS += tests/test_v4_gpu_devices$(EXE)
-TEST_BINS += tests/test_v4_hybrid_policy$(EXE) tests/test_k3_fill_budget$(EXE) tests/test_v4_bank_pair$(EXE)
-TEST_BINS += tests/test_deepseek_v4$(EXE) tests/test_v4_ownership$(EXE) \
-	tests/test_v4_serve_framing$(EXE) \
+TEST_BINS += tests/test_v4_hybrid_policy$(EXE) tests/test_k3_fill_budget$(EXE) tests/test_v4_bank_pair$(EXE) tests/test_v4_lazy_shared$(EXE)
+TEST_BINS += tests/test_deepseek_v4$(EXE) tests/test_v4_stripe_read$(EXE) tests/test_v4_ownership$(EXE) \
+	tests/test_v4_serve_framing$(EXE) tests/test_v4_prefix_disk$(EXE) \
+	tests/test_v4_np_route$(EXE) tests/test_v4_np_queue$(EXE) tests/test_v4_np_gates$(EXE) \
 	tests/test_segment_adapters_registration$(EXE) \
 	tests/test_edge_adapters_registration$(EXE)
 endif
@@ -3517,6 +3523,21 @@ tests/test_deepseek_v4$(EXE): tests/test_deepseek_v4.c sse41_kernels.h deepseek_
 	$(CC) $(CFLAGS) -DCOLI_V4_TEST_HOOKS $< $(V4_TEST_LINK_OBJS) \
 		-o $@ -pthread $(LDFLAGS)
 
+ifneq ($(IS_WIN),)
+tests/test_v4_gpu_priority$(EXE): tests/test_v4_gpu_priority.c tests/test_deepseek_v4.c \
+		deepseek_v4.c Makefile.deepseek-v4.units \
+		Makefile.deepseek-v4 | tests/test_deepseek_v4$(EXE)
+	$(MAKE) -f Makefile.deepseek-v4 ARCH=$(ARCH) COLI_V4_UNIT_GPU_HOOK.o
+	$(CC) $(CFLAGS) -DCOLI_V4_TEST_HOOKS $< $(filter-out COLI_V4_UNIT_GPU.o,$(V4_TEST_LINK_OBJS)) \
+		COLI_V4_UNIT_GPU_HOOK.o -o $@ -pthread $(LDFLAGS)
+endif
+
+tests/test_v4_stripe_read$(EXE): tests/test_v4_stripe_read.c deepseek_v4.c deepseek_v4_internal.h \
+		compat.h Makefile.deepseek-v4.units Makefile.deepseek-v4 \
+		| tests/test_deepseek_v4$(EXE)
+	$(CC) $(CFLAGS) -DCOLI_V4_TEST_HOOKS $< $(V4_TEST_LINK_OBJS) \
+		-o $@ -pthread $(LDFLAGS)
+
 # Real-DLL gate for the GPU router's retained input buffer (V4_GPU_ROUTE_REUSE=1):
 # bit-exact against the per-call path. Windows only: it needs a GPU and the
 # coli_cuda_dsv4.dll of this tree beside the binary (make cuda-dsv4-dll first), so it
@@ -3576,6 +3597,27 @@ tests/test_v4_ownership$(EXE): tests/test_v4_ownership.c $(V4_OWNERSHIP_OBJS)
 # object file")
 tests/test_v4_serve_framing$(EXE): tests/test_v4_serve_framing.c sse41_kernels.h deepseek_v4.c \
 		deepseek_v4.h deepseek_v4_internal.h serve_codec.h Makefile.deepseek-v4 Makefile.deepseek-v4.units \
+		| tests/test_deepseek_v4$(EXE)
+	$(MAKE) -f Makefile.deepseek-v4 ARCH=$(ARCH) $@
+
+tests/test_v4_prefix_disk$(EXE): tests/test_v4_prefix_disk.c sse41_kernels.h deepseek_v4.c \
+		deepseek_v4.h deepseek_v4_internal.h evidence_digest.h serve_codec.h Makefile.deepseek-v4 Makefile.deepseek-v4.units \
+		| tests/test_deepseek_v4$(EXE)
+	$(MAKE) -f Makefile.deepseek-v4 ARCH=$(ARCH) $@
+
+tests/test_v4_np_route$(EXE): tests/test_v4_np_route.c v4_np_route.h deepseek_v4.c \
+		deepseek_v4_internal.h Makefile.deepseek-v4 Makefile.deepseek-v4.units \
+		| tests/test_deepseek_v4$(EXE)
+	$(MAKE) -f Makefile.deepseek-v4 ARCH=$(ARCH) $@
+
+tests/test_v4_np_queue$(EXE): tests/test_v4_np_queue.c deepseek_v4.c \
+		deepseek_v4.h deepseek_v4_internal.h v4_np_route.h v4_np_gates.h compat.h \
+		Makefile.deepseek-v4 Makefile.deepseek-v4.units \
+		| tests/test_deepseek_v4$(EXE)
+	$(MAKE) -f Makefile.deepseek-v4 ARCH=$(ARCH) $@
+
+tests/test_v4_np_gates$(EXE): tests/test_v4_np_gates.c v4_np_route.h v4_np_gates.h \
+		deepseek_v4.c deepseek_v4_internal.h Makefile.deepseek-v4 Makefile.deepseek-v4.units \
 		| tests/test_deepseek_v4$(EXE)
 	$(MAKE) -f Makefile.deepseek-v4 ARCH=$(ARCH) $@
 
@@ -3842,8 +3884,15 @@ tests/test_v4_gpu_devices$(EXE): tests/test_v4_gpu_devices.c
 tests/test_v4_bank_pair$(EXE): tests/test_v4_bank_pair.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+tests/test_v4_lazy_shared$(EXE): tests/test_v4_lazy_shared.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
 # v4_topk_desc (indexer top-k, V4_IDX_FAST) against the qsort ranking. Pure CPU.
 tests/test_v4_topk$(EXE): tests/test_v4_topk.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+# DeepSeek V4 VRAM tier prewarm ranking & cap/fallback tests. Pure CPU.
+tests/test_v4_tier_prewarm$(EXE): tests/test_v4_tier_prewarm.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_ram_clamp$(EXE): tests/test_ram_clamp.c colibri.c $(VK_OBJ)
@@ -4206,7 +4255,7 @@ tests/test_kimi_cuda_expert$(EXE): tests/test_kimi_cuda_expert.c kimi_k3.c tests
 # The same covers a .d deleted by hand.
 AUTODEP_ELSEWHERE = test_segment_adapters_registration test_segment_adapters_real \
 	test_edge_adapters_registration test_edge_adapters_real test_deepseek_v4 \
-	test_v4_serve_framing
+	test_v4_stripe_read test_v4_serve_framing test_v4_prefix_disk test_v4_np_route test_v4_np_queue test_v4_np_gates
 AUTODEP_OWN_FLAGS = bench_cuda_resident_batch bench_load_tq_peak_rss \
 	bench_indexer_allocations
 ENGINE_RULES := $(foreach n,$(RULE_NAMES),$(if $(findstring /,$(n)),,$(if $(wildcard $(n).c),$(n))))
