@@ -3369,12 +3369,14 @@ static size_t q38_state_later(Model *m){
     const Cfg *c=&m->c;
     int ctx=m->max_t>0?m->max_t:qwen38_max_ctx();
     if(ctx>c->max_positions)ctx=c->max_positions;
+    /* K and V in the caches' elements (halves where q38_kv16 rounds them, Q38Kv), the index keys floats */
+    const size_t pos=(size_t)2*c->kv_heads*c->head_dim*q38_kv_es()+(size_t)c->idx_dim*sizeof(float);
     size_t t=(size_t)ctx,kv=0,dn=0;
     for(int i=0;i<c->layers;i++)
-        if(c->is_attn[i])kv+=t*((size_t)2*c->kv_heads*c->head_dim+(size_t)c->idx_dim)*sizeof(float);
+        if(c->is_attn[i])kv+=t*pos;
         else dn+=((size_t)c->dn_vheads*c->dn_kdim*c->dn_vdim+(size_t)c->dn_conv_dim*(c->dn_convk-1))*sizeof(float);
     int n=g_q38_mux_slots>1?g_q38_mux_slots:1;
-    size_t mtp=q38_layer_rows(m)>c->layers&&n==1?t*((size_t)2*c->kv_heads*c->head_dim+(size_t)c->idx_dim)*sizeof(float):0;
+    size_t mtp=q38_layer_rows(m)>c->layers&&n==1?t*pos:0;
     return kv*(size_t)n+dn*(size_t)(n-1)+mtp;
 }
 
