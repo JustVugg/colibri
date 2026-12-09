@@ -113,7 +113,8 @@ typedef struct { int S, VH, KH, VD, Ktot, cv_off, cv_row, b_off, b_row, a_off, a
 typedef struct { int op, n, D, C, flags, e_row, y_off, a_off, b_off, c_off, e_off; float fc; } CcEw;
 /* chain_qsa.comp (mode 0: nb block keys from b0; mode 1: S rows' selections) */
 typedef struct { int mode, ID, R, b0, half_, S, pos_base, budget, IQ, q_off, q_row, nbmax, sel_row; float eps;
-                 int src_off, w_off, pk_off, nb; } CcQsa;
+                 int src_off, w_off, pk_off, nb;
+                 int sel_out; } CcQsa;   /* sel_out (mode 1): the first row's selection at sel[sel_out] (a chunk's rows in turns) */
 /* chain_ple.comp (mode 0: the gate over S*C (row, stream) pairs; mode 1: the convolution) */
 typedef struct { int mode, S, C, H, CK, NG, keys_off, hyp_off, val_off, snap_row, snap_off; float eps;
                  int prm_off, conv_off, ring_off; } CcPle;

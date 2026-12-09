@@ -200,6 +200,7 @@ typedef struct {
     size_t *ar_soff, ar_bump, ar_bytes; const size_t *ar_lsl, *ar_lou, *ar_lod; const int *ar_lcls;
     size_t ar_end;                       /* the exact arena's bytes at the start: the K/V mirrors take its end as they grow */
     int kv_grows; size_t kv_carved;      /* the mirrors' growths, and the arena's end they took (q38cc_mirror) */
+    int qsc_rows, qsc_nb;                /* the QSA scores' rows at once and blocks a row (q38cc_qsc_reserve) */
     int ar_cap, ar_ncls, **ar_cls, *ar_cn, *ar_cc;
     int32_t *vslot, *owner;              /* [L*E] an expert's slot (-1), [ar_n] a slot's expert (-1) */
     uint8_t *busy;                       /* [ar_n] a newcomer's bytes on their way */
@@ -867,6 +868,25 @@ static Q38CChain *q38cc_setup(Model *m, int mux_slots) {
 }
 
 /* the scratch buffers for `rows` rows (kvd's stride is ch->rows') */
+/* A prompt chunk's QSA selection takes its rows in turns of these many: its scores (qsc) hold 2 floats a compressed
+ * block a row, past a long context the chunk's largest buffer (2048 rows at 131072 positions, ratio 4: half a GiB; at
+ * 1048576, 4 GiB): COLI_CUDA_QSA_MB (256) MiB of them at once, 32 rows at least */
+static int q38cc_qsa_rows(const Cfg *c, int cap, int rows) {
+    static long mb = -1;
+    if (mb < 0) { const char *e = getenv("COLI_CUDA_QSA_MB"); mb = e && *e ? atol(e) : 256; if (mb < 1) mb = 1; }
+    const size_t nb = (size_t)cap / (c->idx_ratio > 0 ? c->idx_ratio : 1) + 1, per = 2 * nb * 4;
+    size_t r = ((size_t)mb << 20) / per;
+    if (r < 32) r = 32;
+    return (int)(r < (size_t)rows ? r : (size_t)rows);
+}
+/* the QSA scores for `rows` a chunk at capacity cap: q38cc_qsa_rows of them at once */
+static int q38cc_qsc_reserve(Q38CChain *ch, Model *m, int rows, int cap) {
+    const Cfg *c = &m->c;
+    const int nb = cap / (c->idx_ratio > 0 ? c->idx_ratio : 1) + 1, sr = q38cc_qsa_rows(c, cap, rows > 0 ? rows : 1);
+    if (!cc_reserve(&ch->qsc, (size_t)sr * 2 * (size_t)nb * 4, CC_DEV)) return 0;
+    ch->qsc_rows = sr; ch->qsc_nb = nb;
+    return 1;
+}
 static int q38cc_bufs(Q38CChain *ch, Model *m, int rows) {
     Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, C = c->hc_count, R = c->hc_rank;
     int QH = c->q_heads, D = c->head_dim, kvo = c->kv_heads * D, ipw = (c->idx_qheads + 1) * c->idx_dim;
@@ -874,12 +894,11 @@ static int q38cc_bufs(Q38CChain *ch, Model *m, int rows) {
     int Ep = c->ngram_heads * c->ngram_head_dim; if (Ep < 1) Ep = 1;
     size_t r = (size_t)rows, F = 4;
     const int dcap = ch->cap > 0 ? ch->cap : q38cc_kv_start(m);   /* the mirrors' capacity: qsc grows with them (q38cc_mirror) */
-    int nbmax = dcap / (c->idx_ratio > 0 ? c->idx_ratio : 1) + 1;
     int ok = cc_reserve(&ch->hyper, r * W * F, CC_DEV) && cc_reserve(&ch->hn, r * W * F, CC_DEV) && cc_reserve(&ch->low, r * R * F, CC_DEV) &&
              cc_reserve(&ch->mix, r * W * F, CC_DEV) && cc_reserve(&ch->mixed, r * H * F, CC_DEV) && cc_reserve(&ch->inj_a, r * C * F, CC_DEV) &&
              cc_reserve(&ch->inj_m, r * C * F, CC_DEV) && cc_reserve(&ch->blk, r * H * F, CC_DEV) && cc_reserve(&ch->q, r * QH * 2 * D * F, CC_DEV) &&
              cc_reserve(&ch->k, r * kvo * F, CC_DEV) && cc_reserve(&ch->v, r * kvo * F, CC_DEV) && cc_reserve(&ch->ip, r * ipw * F, CC_DEV) &&
-             cc_reserve(&ch->ctx, r * QH * D * F, CC_DEV) && cc_reserve(&ch->qsc, r * 2 * (size_t)nbmax * F, CC_DEV) &&
+             cc_reserve(&ch->ctx, r * QH * D * F, CC_DEV) && q38cc_qsc_reserve(ch, m, rows, dcap) &&
              cc_reserve(&ch->sel, r * q38cc_selrow(c) * F, CC_DEV) && cc_reserve(&ch->qkv, r * c->dn_conv_dim * F, CC_DEV) &&
              cc_reserve(&ch->z, r * V * F, CC_DEV) && cc_reserve(&ch->ab, r * 2 * c->dn_vheads * F, CC_DEV) &&
              cc_reserve(&ch->cv, r * c->dn_conv_dim * F, CC_DEV) && cc_reserve(&ch->dny, r * V * F, CC_DEV) &&
@@ -1006,7 +1025,7 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
         const size_t keep = (size_t)512 << 20;   /* the chain's buffers that grow with a chunk, the driver's own */
         /* and a chunk's QSA scores at the new capacity (cc_reserve below takes them while the old ones are held: 2048
          * rows at 131072 positions are half a GiB) */
-        const size_t qsc = ch->rows > 0 ? (size_t)ch->rows * 2 * (size_t)nbmax * 4 : 0;
+        const size_t qsc = ch->rows > 0 ? (size_t)q38cc_qsa_rows(c, want, ch->rows) * 2 * (size_t)nbmax * 4 : 0;
         from_free = fr > keep + qsc ? (int)((fr - keep - qsc) / per) : 0;
         if (from_free > n_attn) from_free = n_attn;
         if (from_free < n_attn && !(carved = q38cc_arena_carve(ch, m, (size_t)(n_attn - from_free) * per))) from_free = n_attn;
@@ -1036,7 +1055,7 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
         }
     }
     ch->cap = want;
-    if (ch->rows > 0 && !cc_reserve(&ch->qsc, (size_t)ch->rows * 2 * (size_t)nbmax * 4, CC_DEV)) {   /* the chunk's QSA scores */
+    if (ch->rows > 0 && !q38cc_qsc_reserve(ch, m, ch->rows, want)) {   /* the chunk's QSA scores */
         fprintf(stderr, "[chain] qwen38: device memory for the QSA scores at %d positions refused; the per-matrix path\n", want);
         q38cc_mirror_free(ch, c); return 0;
     }
@@ -1365,11 +1384,17 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
         ok = cc_qsa(ch->ik[i], ch->prm, ch->pk[i], ch->pcs, NULL, NULL, &pp);
         ch->pk_valid[i] = nb;
     }
-    int nbmax = (int)(cc_bytes(ch->qsc) / 4 / (2 * (size_t)ch->rows));
-    CcQsa ps = {1, ID, R, 0, 0, n, pb, c->idx_budget, IQ, 0, ipw, nbmax, q38cc_selrow(c), c->eps, 0, 0, 0, 0};
+    /* the rows' selections, q38cc_qsa_rows of them at once over the same scores (qsc) */
+    const int nbmax = ch->qsc_nb, sr = ch->qsc_rows > 0 ? ch->qsc_rows : n;
+    for (int r0 = 0; ok && r0 < n; r0 += sr) {
+        const int rn = n - r0 < sr ? n - r0 : sr;
+        CcQsa ps = {1, ID, R, 0, 0, rn, pb + r0, c->idx_budget, IQ, r0 * ipw, ipw, nbmax, q38cc_selrow(c), c->eps, 0, 0, 0, 0,
+                    r0 * q38cc_selrow(c)};
+        ok = cc_qsa(ch->ip, NULL, ch->pk[i], NULL, ch->qsc, ch->sel, &ps);
+    }
     CcAttn at = {n, QH, KVH, D, pb, ch->cap, 0, qo, 2 * D, D, qo, 2 * D, 1, 0, QH * D, 0, q38cc_selrow(c),
                  1.f / sqrtf((float)D), 0, 0};
-    return ok && cc_qsa(ch->ip, NULL, ch->pk[i], NULL, ch->qsc, ch->sel, &ps) &&
+    return ok &&
            (ch->kvh ? cc_attn_h(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->q, ch->sel, &at)
                     : cc_attn(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->q, ch->sel, &at)) &&
            cc_matmul(q38cc_t(ch, &l->o), ch->ctx, 0, ch->blk, 0, n);
@@ -5205,7 +5230,7 @@ static int q38cc_attention_mx(Q38CChain *ch, Model *m, Layer *l, int i, int n, i
         ri[0] = (CcRegion){ko + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, (size_t)s * ipw + (size_t)IQ * ID, (size_t)ID};
         ok = cc_copy_regions(ch->kvd, ch->ip, ri, 1);
     }
-    const int nbmax = (int)(cc_bytes(ch->qsc) / 4 / (2 * (size_t)ch->rows));
+    const int nbmax = ch->qsc_nb;   /* the scores' blocks a row (q38cc_qsc_reserve); a row at a time here */
     for (int s = 0; s < n && ok; s++) {
         Q38ccConv *v = ch->mx_conv[c0 + s];
         const int pos = ch->mx_rows[c0 + s].pos;

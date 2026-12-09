@@ -2816,7 +2816,7 @@ __global__ static void __launch_bounds__(128) cc_qsa_k(const float *__restrict__
     int s = blockIdx.x;
     int visible = p.pos_base + s + 1, blocks = visible / p.R;
     int take = min(blocks, p.budget / p.R);
-    int lb = s * p.sel_row;
+    int lb = p.sel_out + s * p.sel_row;
     if (take >= blocks) {
         if (tid == 0) sel[lb] = -1;
         return;
