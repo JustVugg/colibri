@@ -3621,6 +3621,7 @@ int vkc_situ(VkcBuf *g, VkcBuf *u, VkcBuf *y, const VkcSitu *p) {
 }
 
 #define VKC_MLA_OK() (KC.mla_ok)
+#define VKC_MLA_TENSOR_INFO(t, ti) vkc_tensor_info((t), (ti))   /* the current device's: the second device's chain too */
 #include "vk_mla_layer.h"
 /* ---- inkling's ops: chain_sconv.comp, chain_relattn.comp and Inkling-2's chain_ink2.comp,
  * made on first use ---- */

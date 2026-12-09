@@ -801,6 +801,7 @@ int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const Vkc
     return q36_chain_run("vkc_hgemv", bufs, 5, &a, sizeof a, (uint32_t)wg, (uint32_t)p->S, 1, 256, 1, 1);
 }
 #define VKC_MLA_OK() vkc_mla_ready()
+#define VKC_MLA_TENSOR_INFO(t, ti) coli_vk_tensor_info((t), (ti))   /* one device on Metal */
 #include "vk_mla_layer.h"
 
 /* ---- a DSA lightning indexer's selection (chain_dsa.comp): past 32 positions (pools) the scores on a grid first, as

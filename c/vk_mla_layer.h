@@ -2,6 +2,9 @@
  * vkc_mla_attn_rows, vkc_mla) from the chain's primitives (vkc_matmul, vkc_norm, vkc_mla_rope, vkc_mla_hgemv,
  * vkc_mla_core_h, the copies): one source for the Vulkan chain (vk_chain.c) and the chain on Metal (vk_metal.c),
  * each including it once with VKC_MLA_OK() its own readiness. */
+#ifndef VKC_MLA_TENSOR_INFO   /* a tensor's shape, of the device the layer runs on (vk_chain.c's: either device's) */
+#error "define VKC_MLA_TENSOR_INFO(t, ti) before vk_mla_layer.h"
+#endif
 #ifndef VKC_MLA_OK
 #error "define VKC_MLA_OK() before vk_mla_layer.h"
 #endif
@@ -24,7 +27,7 @@ void vkc_mla_scratch_free(VkcMlaScratch *s) {
 /* the tensor is there and has the shape [O x I] */
 static int mla_shape(ColiVkTensor *t, int O, int I) {
     ColiVkTensorInfo ti;
-    return t && coli_vk_tensor_info(t, &ti) && ti.I == I && ti.O == O;
+    return t && VKC_MLA_TENSOR_INFO(t, &ti) && ti.I == I && ti.O == O;
 }
 int vkc_mla_qkv(const VkcMla *m, VkcMlaScratch *s, VkcBuf *x, size_t x_off, int S, int pos_base,
                 VkcBuf *cs, VkcMlaCache *c, VkcBuf *down, size_t down_off) {
