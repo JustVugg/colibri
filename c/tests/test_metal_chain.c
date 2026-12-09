@@ -7,7 +7,7 @@
 #define main vk_chain_main
 #include "test_vk_chain.c"
 #undef main
-#include "qwen36_gpu.h"   /* q36_gpu_completes: a device that never finishes its work */
+#include "../qwen36_gpu.h"   /* q36_gpu_completes: a device that never finishes its work */
 
 /* transfers in the frame's order: a write after a copy that read the place leaves the copy what it read */
 static void mc_transfers(void) {
