@@ -2004,6 +2004,93 @@ static int bd_gemv_batch_launch(const BdBatch &P, int n, int fmt, const bd_u32 *
         default: return 0;
     }
 }
+
+/* ---- one launch for the matrices of one type and width that read the same rows of x ---------------------------
+ * A decode step's projections of one input (DeltaNet's qkv, z, b and a; an attention's q, k and v; a hyper-
+ * connection's down and inject): up to BD_MULTI_MAX matrices against the same S rows of x (BD_GEMV_NR at most),
+ * x quantized once for all of them (bd_xq_quant, bdx_quant's form). Block b works on matrix m for b in
+ * [b0[m], b0[m+1]), its rows grid-strided over those blocks; a row's lanes, steps and sums are bd_gemv_i8_k's (lpr
+ * from I alone) and the quantized x the same as each block's own, so every output has the bits its matrix's own
+ * launch gives it. NW warps a block: 8, or 2 when the matrices have few rows (so they spread over the
+ * multiprocessors: 256 rows of 8192 inputs were 33 blocks of eight warps). */
+#define BD_MULTI_MAX 6
+struct BdMulti { const bd_u32 *W[BD_MULTI_MAX]; float *y[BD_MULTI_MAX]; int O[BD_MULTI_MAX], b0[BD_MULTI_MAX + 1], n; };
+template <int T, int NR, int NW>
+__global__ static void __launch_bounds__(NW * 32) bd_gemv_i8_mk(BdMulti P, const bd_u32 *__restrict__ tab, int I, int rowWords, int S,
+                                                                int nr, int lpr, const uint4 *__restrict__ gq) {
+    COLI_PDL_WAIT();
+    extern __shared__ uint4 bd_sm4[];
+    BdTabs tb = bd_tables_fill<T>(reinterpret_cast<bd_u32 *>(bd_sm4), tab);
+    int m = 0;
+    while (m + 1 < P.n && (int)blockIdx.x >= P.b0[m + 1]) m++;
+    const bd_u32 *__restrict__ W = P.W[m];
+    float *__restrict__ y = P.y[m];
+    const int O = P.O[m], bx = (int)blockIdx.x - P.b0[m], nbx = P.b0[m + 1] - P.b0[m];
+    const int s0 = (int)blockIdx.y * nr, nrow = min(nr, S - s0);
+    const int nb = I / 32, qr = bd_xq_row(I);
+    const float *gdx = reinterpret_cast<const float *>(gq + (size_t)S * qr);
+    const int *gxs = reinterpret_cast<const int *>(gdx + (size_t)S * nb);
+    const BdX X = {gq + (size_t)s0 * qr, gdx + (size_t)s0 * nb, gxs + (size_t)s0 * 2 * nb, qr, nb};
+    __syncthreads();   /* the tables */
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int rps = 32 / lpr, sub = lane / lpr, ln = lane % lpr;
+    const int stride = nbx * NW * rps, steps = I / 32;
+    for (int o0 = (bx * NW + warp) * rps; o0 < O; o0 += stride) {
+        const int o = o0 + sub;
+        const bool live = o < O;
+        const size_t ro = (size_t)(live ? o : O - 1) * rowWords;
+        float acc[NR];
+        #pragma unroll
+        for (int r = 0; r < NR; r++) acc[r] = 0.f;
+        if (live)
+            for (int q = ln; q < steps; q += lpr) bdi_step<T, NR>(W + ro, (bd_u32)q, X, nrow, tb, acc);
+        #pragma unroll
+        for (int r = 0; r < NR; r++) if (r < nrow) {
+            float v = acc[r];
+            for (int off = lpr / 2; off > 0; off >>= 1) v += bd_shfl_xor(v, off);
+            if (ln == 0 && live) y[(size_t)(s0 + r) * O + o] = v;
+        }
+    }
+}
+template <int T>
+static int bd_gemv_multi_t(BdMulti P, const bd_u32 *tab, const float *x, int I, int rowWords, int S, size_t smem_max, cudaStream_t st) {
+    const int nr = S < BD_GEMV_NR ? S : BD_GEMV_NR, lpr = bd_lpr(I);
+    const size_t sm = (size_t)bd_tab_words(T) * 4;
+    if (sm > smem_max) return 0;
+    int most = 0;
+    for (int k = 0; k < P.n; k++) most = P.O[k] > most ? P.O[k] : most;
+    /* two warps a block when 8-warp blocks would leave most multiprocessors idle */
+    const int nw = most * lpr / 32 <= 8 * 64 ? 2 : 8, rows_b = nw * 32 / lpr;
+    int tot = 0;
+    for (int k = 0; k < P.n; k++) {
+        int bx = (P.O[k] + rows_b - 1) / rows_b;
+        if (bx > BD_GEMV_BLOCKS * (8 / nw)) bx = BD_GEMV_BLOCKS * (8 / nw);
+        P.b0[k] = tot; tot += bx;
+    }
+    P.b0[P.n] = tot;
+    const uint4 *gq = bd_xq_quant(x, S, I, st);
+    if (!gq) return 0;
+    const dim3 g((unsigned)tot, (unsigned)((S + nr - 1) / nr));
+#define BD_MK(NR_, NW_) do { static unsigned raised; bd_smem_raise((const void *)bd_gemv_i8_mk<T, NR_, NW_>, sm, smem_max, &raised); \
+        coli_launch(bd_gemv_i8_mk<T, NR_, NW_>, g, NW_ * 32, sm, st, P, tab, I, rowWords, S, nr, lpr, gq); } while (0)
+    if (nr > 1) { if (nw == 2) BD_MK(BD_GEMV_NR, 2); else BD_MK(BD_GEMV_NR, 8); }
+    else { if (nw == 2) BD_MK(1, 2); else BD_MK(1, 8); }
+#undef BD_MK
+    return 1;
+}
+/* P.n matrices of type fmt, width I, row words rowWords, against the same S rows of x: 1 launched, 0 not taken (a type
+ * without the integer form, I not a multiple of its block, more rows than BD_GEMV_NR, no scratch) */
+static int bd_gemv_multi_launch(const BdMulti &P, int fmt, const bd_u32 *tab, const float *x, int I, int rowWords, int S,
+                                size_t smem_max, cudaStream_t st) {
+    if (P.n < 1 || P.n > BD_MULTI_MAX || S < 1 || S > BD_GEMV_NR || !bd_fmt_ok(fmt) || I % 32 || I % BD_BLK[fmt - 100]) return 0;
+    switch (fmt - 100) {
+#define BD_MK_CASE(t) case t: return bd_gemv_multi_t<t>(P, tab, x, I, rowWords, S, smem_max, st);
+        BD_MK_CASE(6) BD_MK_CASE(7) BD_MK_CASE(8) BD_MK_CASE(10) BD_MK_CASE(11) BD_MK_CASE(12) BD_MK_CASE(13) BD_MK_CASE(14) BD_MK_CASE(16) BD_MK_CASE(17)
+        BD_MK_CASE(18) BD_MK_CASE(19) BD_MK_CASE(20) BD_MK_CASE(21) BD_MK_CASE(22) BD_MK_CASE(23) BD_MK_CASE(29) BD_MK_CASE(42)
+#undef BD_MK_CASE
+        default: return 0;
+    }
+}
 /* S rows of I (packed) quantized into the stream's scratch as bdx_quant's form, the scratch's record
  * set to them; NULL: no scratch */
 static const uint4 *bd_xq_quant_rows(const float *x, int S, int I, cudaStream_t st, int xr = 0) {   /* xr: row stride (0: I) */

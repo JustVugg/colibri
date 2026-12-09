@@ -6125,6 +6125,35 @@ extern "C" int coli_cuda_tensor_glu_async(ColiCudaTensor *tg, ColiCudaTensor *tu
     if (!select_ctx(ctx) || !bd_table(ctx)) return 0;
     return hcm_gemm(ctx, tg, y_dev, x_dev, S, (cudaStream_t)stream, tu);
 }
+/* y[k] = x W[k]^T for n GGUF block tensors of one type, width and device that read the same S rows of x (a decode
+ * step's or a verify's: BD_GEMV_NR rows at most), in one launch (bd_gemv_multi_launch: x quantized once, every
+ * output the bits of its own GEMV). 0: not taken here (fewer than 2 tensors, another type or width, rows bd_mmg_k
+ * takes, GQ_EXACT's float form, COLI_CUDA_MULTI=0): the caller's matmuls do them. */
+extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, int S, void *stream) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("COLI_CUDA_MULTI"), *f = getenv("COLI_CUDA_BD_FLOAT"), *q = getenv("GQ_EXACT");
+        on = !(e && *e == '0') && !(f && *f == '1') && !(q && *q == '1');
+    }
+    if (!on || fault_injected() || !t || !y_dev || !x_dev || n < 2 || n > BD_MULTI_MAX || S < 1 || S > BD_GEMV_NR ||
+        ((uintptr_t)x_dev & 15)) return 0;
+    BdMulti P = {};
+    for (int k = 0; k < n; k++) {
+        const ColiCudaTensor *a = t[k];
+        if (!a || !y_dev[k] || a->fmt < 100 || a->fmt != t[0]->fmt || a->I != t[0]->I || a->row_words != t[0]->row_words ||
+            a->device != t[0]->device) return 0;
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+        if (bd_mmq_takes(find_ctx(a->device), a, S)) return 0;   /* its rows on the tensor cores, the caller's */
+#endif
+        P.W[k] = (const bd_u32 *)a->weights; P.y[k] = y_dev[k]; P.O[k] = a->O;
+    }
+    P.n = n;
+    DeviceContext *bc = find_ctx(t[0]->device);
+    const bd_u32 *tab = select_ctx(bc) ? bd_table(bc) : nullptr;
+    if (!tab || !bd_gemv_multi_launch(P, t[0]->fmt, tab, x_dev, t[0]->I, t[0]->row_words, S, bc->smem_optin, (cudaStream_t)stream))
+        return 0;
+    return cuda_ok(cudaGetLastError(), "block multi launch");
+}
 /* y[j] = row ids[j] of a block-format tensor against one row of x, each the bits the whole GEMV
  * gives that row (a draft's vocabulary, cuda_chain.cu's cc_matmul_rows); 0 where not taken (another
  * format, GQ_EXACT's float form) */

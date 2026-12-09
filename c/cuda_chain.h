@@ -633,6 +633,10 @@ typedef struct ColiCudaChainOps {
     /* mark k (0 or 1) on the frames' stream: wait 0 records it after the frames submitted so far, wait 1 waits on the
      * host until the frames before its last record ran (a frame kept in flight while the host records the next) */
     int  (*mark)(int k, int wait);
+    /* matmul_multi: y[k] at yo[k] = x W[k]^T for n tensors (2 to 6) of one type and width that read the same S rows of
+     * x at xo, in one launch, each output the bits of its own matmul (a decode step's or a verify's rows); 1 done, -1
+     * not taken (the caller's matmuls), 0 a failure */
+    int  (*matmul_multi)(ColiCudaTensor *const *t, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -674,6 +678,18 @@ static inline int cc_copy_regions(CcBuf *dst, CcBuf *src, const CcRegion *r, int
 static inline int cc_write(CcBuf *dst, size_t off, const void *src, size_t bytes) { const ColiCudaChainOps *t = cc_ops(); return t ? t->write(dst, off, src, bytes) : 0; }
 static inline int cc_read(CcBuf *src, size_t off, void *dst, size_t bytes) { const ColiCudaChainOps *t = cc_ops(); return t ? t->read(src, off, dst, bytes) : 0; }
 static inline int cc_matmul(ColiCudaTensor *w, CcBuf *x, size_t xo, CcBuf *y, size_t yo, int S) { const ColiCudaChainOps *t = cc_ops(); return t ? t->matmul(w, x, xo, y, yo, S) : 0; }
+/* n matmuls of the same x in one launch where the backend takes them (cc's matmul_multi), else one by one: the same
+ * bits either way */
+static inline int cc_matmul_n(ColiCudaTensor *const *w, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S) {
+    const ColiCudaChainOps *o = cc_ops();
+    if (!o) return 0;
+    if (n > 1 && o->size >= offsetof(ColiCudaChainOps, matmul_multi) + sizeof o->matmul_multi && o->matmul_multi) {
+        const int r = o->matmul_multi(w, n, x, xo, y, yo, S);
+        if (r >= 0) return r;
+    }
+    for (int k = 0; k < n; k++) if (!o->matmul(w[k], x, xo, y[k], yo[k], S)) return 0;
+    return 1;
+}
 static inline int cc_norm(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) { const ColiCudaChainOps *t = cc_ops(); return t ? t->norm(x, w, y, p) : 0; }
 static inline int cc_rope(CcBuf *x, CcBuf *cs, const CcRope *p) { const ColiCudaChainOps *t = cc_ops(); return t ? t->rope(x, cs, p) : 0; }
 static inline int cc_attn(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBuf *sel, const CcAttn *p) { const ColiCudaChainOps *t = cc_ops(); return t ? t->attn(q, kc, vc, o, gate, sel, p) : 0; }

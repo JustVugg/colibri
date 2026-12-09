@@ -1169,8 +1169,12 @@ static int q38cc_gr_read(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_
     CcNorm np = {n * C, H, C, q38cc_ho(ch, W), W, H, 0, W, H, (int)norm_off, C, CC_NORM_ADD1, c->eps, 1.f};
     CcEw lo = {CC_EW_HC_LOW, n * R, R, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
     CcEw mx = {CC_EW_HC_MIX, n * H, H, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
-    int ok = cc_norm(q38cc_hb(ch), ch->prm, ch->hn, &np) &&
-             cc_matmul(q38cc_t(ch, &g->down), ch->hn, 0, ch->low, 0, n) && cc_ew(ch->low, ch->low, NULL, NULL, NULL, &lo);
+    /* down and inject read the same rows of hn: one launch where the backend takes them (cc_matmul_n, the same bits) */
+    ColiCudaTensor *hw[2] = {q38cc_t(ch, &g->down), inj ? q38cc_t(ch, &g->inject) : NULL};
+    CcBuf *hy[2] = {ch->low, inj};
+    const size_t hyo[2] = {0, 0};
+    int ok = cc_norm(q38cc_hb(ch), ch->prm, ch->hn, &np) && cc_matmul_n(hw, inj ? 2 : 1, ch->hn, 0, hy, hyo, n) &&
+             cc_ew(ch->low, ch->low, NULL, NULL, NULL, &lo);
     /* the up projection and the mix in one pass where the backend takes them (cc_matmul_hcmix: the same
      * bits, the product's n rows of W never written), else the two ops */
     const int fused = ok ? cc_matmul_hcmix(q38cc_t(ch, &g->up), ch->low, 0, ch->hn, ch->mixed, n, H, C, (float)C) : 0;
@@ -1178,7 +1182,7 @@ static int q38cc_gr_read(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_
     else if (fused < 0) ok = cc_matmul(q38cc_t(ch, &g->up), ch->low, 0, ch->mix, 0, n) && cc_ew(ch->mixed, ch->mix, ch->hn, NULL, NULL, &mx);
     if (ok && inj) {
         CcEw ij = {CC_EW_HC_INJ, n * C, C, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
-        ok = cc_matmul(q38cc_t(ch, &g->inject), ch->hn, 0, inj, 0, n) && cc_ew(inj, inj, NULL, NULL, NULL, &ij);
+        ok = cc_ew(inj, inj, NULL, NULL, NULL, &ij);
     }
     return ok;
 }
@@ -1191,8 +1195,10 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
     Cfg *c = &m->c;
     int QH = c->q_heads, KVH = c->kv_heads, D = c->head_dim, kvo = KVH * D, qo = QH * 2 * D, half = c->rotary_dim / 2;
     int IQ = c->idx_qheads, ID = c->idx_dim, R = c->idx_ratio, ipw = (IQ + 1) * ID;
-    int ok = cc_matmul(q38cc_t(ch, &l->q), ch->mixed, 0, ch->q, 0, n) && cc_matmul(q38cc_t(ch, &l->k), ch->mixed, 0, ch->k, 0, n) &&
-             cc_matmul(q38cc_t(ch, &l->v), ch->mixed, 0, ch->v, 0, n) && cc_matmul(q38cc_t(ch, &l->idx_qk), ch->mixed, 0, ch->ip, 0, n);
+    ColiCudaTensor *aw[3] = {q38cc_t(ch, &l->q), q38cc_t(ch, &l->k), q38cc_t(ch, &l->v)};   /* one launch where taken */
+    CcBuf *ay[3] = {ch->q, ch->k, ch->v};
+    const size_t ayo[3] = {0, 0, 0};
+    int ok = cc_matmul_n(aw, 3, ch->mixed, 0, ay, ayo, n) && cc_matmul(q38cc_t(ch, &l->idx_qk), ch->mixed, 0, ch->ip, 0, n);
     CcNorm kn = {n * KVH, D, KVH, 0, kvo, D, 0, kvo, D, (int)ch->o_kn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
     CcNorm qn = {n * QH, D, QH, 0, qo, 2 * D, 0, qo, 2 * D, (int)ch->o_qn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
     CcNorm in = {n * IQ, ID, IQ, 0, ipw, ID, 0, ipw, ID, (int)ch->o_iqn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
@@ -1275,10 +1281,12 @@ static int q38cc_deltanet(Q38CChain *ch, Model *m, Layer *l, int i, int n, int c
     Cfg *c = &m->c;
     int VH = c->dn_vheads, CD = c->dn_conv_dim, V = VH * c->dn_vdim;
     const int fused_ba = ch->t_dn_ba && ch->t_dn_ba[i];
-    int ok = cc_matmul(q38cc_t(ch, &l->dn_qkv), ch->mixed, 0, ch->qkv, 0, n) && cc_matmul(q38cc_t(ch, &l->dn_z), ch->mixed, 0, ch->z, 0, n) &&
-             (fused_ba ? cc_matmul(ch->t_dn_ba[i], ch->mixed, 0, ch->ab, 0, n)
-                       : (cc_matmul(q38cc_t(ch, &l->dn_b), ch->mixed, 0, ch->ab, 0, n) &&
-                          cc_matmul(q38cc_t(ch, &l->dn_a), ch->mixed, 0, ch->ab, (size_t)ch->rows * VH, n)));
+    /* qkv, z, b and a read the same rows: one launch where the backend takes them (cc_matmul_n, the same bits) */
+    ColiCudaTensor *dw[4] = {q38cc_t(ch, &l->dn_qkv), q38cc_t(ch, &l->dn_z), q38cc_t(ch, &l->dn_b), q38cc_t(ch, &l->dn_a)};
+    CcBuf *dy[4] = {ch->qkv, ch->z, ch->ab, ch->ab};
+    const size_t dyo[4] = {0, 0, 0, (size_t)ch->rows * VH};
+    int ok = fused_ba ? cc_matmul_n(dw, 2, ch->mixed, 0, dy, dyo, n) && cc_matmul(ch->t_dn_ba[i], ch->mixed, 0, ch->ab, 0, n)
+                      : cc_matmul_n(dw, 4, ch->mixed, 0, dy, dyo, n);
     int rec_off = 0, ring_off = 0;
     const int one = ns > 1 && q38cc_snap_tab(ch, m, i, c0, ns, &rec_off, &ring_off);
     int segs = ns > 1 && !one ? ns : 1;
@@ -5053,8 +5061,10 @@ static int q38cc_attention_mx(Q38CChain *ch, Model *m, Layer *l, int i, int n, i
     Cfg *c = &m->c;
     int QH = c->q_heads, KVH = c->kv_heads, D = c->head_dim, kvo = KVH * D, qo = QH * 2 * D, half = c->rotary_dim / 2;
     int IQ = c->idx_qheads, ID = c->idx_dim, R = c->idx_ratio, ipw = (IQ + 1) * ID;
-    int ok = cc_matmul(q38cc_t(ch, &l->q), ch->mixed, 0, ch->q, 0, n) && cc_matmul(q38cc_t(ch, &l->k), ch->mixed, 0, ch->k, 0, n) &&
-             cc_matmul(q38cc_t(ch, &l->v), ch->mixed, 0, ch->v, 0, n) && cc_matmul(q38cc_t(ch, &l->idx_qk), ch->mixed, 0, ch->ip, 0, n);
+    ColiCudaTensor *aw[3] = {q38cc_t(ch, &l->q), q38cc_t(ch, &l->k), q38cc_t(ch, &l->v)};   /* one launch where taken */
+    CcBuf *ay[3] = {ch->q, ch->k, ch->v};
+    const size_t ayo[3] = {0, 0, 0};
+    int ok = cc_matmul_n(aw, 3, ch->mixed, 0, ay, ayo, n) && cc_matmul(q38cc_t(ch, &l->idx_qk), ch->mixed, 0, ch->ip, 0, n);
     CcNorm kn = {n * KVH, D, KVH, 0, kvo, D, 0, kvo, D, (int)ch->o_kn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
     CcNorm qn = {n * QH, D, QH, 0, qo, 2 * D, 0, qo, 2 * D, (int)ch->o_qn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
     CcNorm in = {n * IQ, ID, IQ, 0, ipw, ID, 0, ipw, ID, (int)ch->o_iqn[i], 0, CC_NORM_ADD1, c->eps, 1.f};
@@ -5119,10 +5129,12 @@ static int q38cc_deltanet_mx(Q38CChain *ch, Model *m, Layer *l, int i, int n, in
     Cfg *c = &m->c;
     int VH = c->dn_vheads, CD = c->dn_conv_dim, V = VH * c->dn_vdim;
     const int fused_ba = ch->t_dn_ba && ch->t_dn_ba[i];
-    int ok = cc_matmul(q38cc_t(ch, &l->dn_qkv), ch->mixed, 0, ch->qkv, 0, n) && cc_matmul(q38cc_t(ch, &l->dn_z), ch->mixed, 0, ch->z, 0, n) &&
-             (fused_ba ? cc_matmul(ch->t_dn_ba[i], ch->mixed, 0, ch->ab, 0, n)
-                       : (cc_matmul(q38cc_t(ch, &l->dn_b), ch->mixed, 0, ch->ab, 0, n) &&
-                          cc_matmul(q38cc_t(ch, &l->dn_a), ch->mixed, 0, ch->ab, (size_t)ch->rows * VH, n)));
+    /* qkv, z, b and a read the same rows: one launch where the backend takes them (cc_matmul_n, the same bits) */
+    ColiCudaTensor *dw[4] = {q38cc_t(ch, &l->dn_qkv), q38cc_t(ch, &l->dn_z), q38cc_t(ch, &l->dn_b), q38cc_t(ch, &l->dn_a)};
+    CcBuf *dy[4] = {ch->qkv, ch->z, ch->ab, ch->ab};
+    const size_t dyo[4] = {0, 0, 0, (size_t)ch->rows * VH};
+    int ok = fused_ba ? cc_matmul_n(dw, 2, ch->mixed, 0, dy, dyo, n) && cc_matmul(ch->t_dn_ba[i], ch->mixed, 0, ch->ab, 0, n)
+                      : cc_matmul_n(dw, 4, ch->mixed, 0, dy, dyo, n);
     for (int s = 0; s < n && ok; s++) {
         Q38ccConv *v = ch->mx_conv[c0 + s];
         CcDnConv cp = {1, CD, c->dn_convk, s * CD, CD, s * CD, CD, -1, 1, (int)ch->o_conv[i], 0, 0, 0};

@@ -34,6 +34,7 @@
 extern "C" int coli_cuda_tensor_shape(const ColiCudaTensor *t, int *fmt, int *I, int *O);
 extern "C" int coli_cuda_tensor_gemm_async(ColiCudaTensor *t, float *y_dev, const float *x_dev, int S, void *stream);
 extern "C" int coli_cuda_tensor_glu_async(ColiCudaTensor *tg, ColiCudaTensor *tu, float *y_dev, const float *x_dev, int S, void *stream);
+extern "C" int coli_cuda_tensor_multi_async(ColiCudaTensor *const *t, int n, float *const *y_dev, const float *x_dev, int S, void *stream);
 /* the caller's word for this thread's next matmul: x as it was at the stream's last one (its
  * quantization kept) */
 extern "C" void coli_cuda_bd_x_same(int on);
@@ -4035,6 +4036,26 @@ static int cc_addnorm(CcBuf *x, CcBuf *t, CcBuf *w, CcBuf *y, const CcAddNorm *p
     #undef CC_AN
     return launched(c, "addnorm");
 }
+static int cc_matmul_multi(ColiCudaTensor *const *w, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !w || !x || !y || !yo || n < 2 || n > 6 || S < 1 || S > 8) return c ? -1 : 0;
+    float *yd[6];
+    int fmt0 = -1, I0 = 0;
+    for (int k = 0; k < n; k++) {
+        int fmt, I, O;
+        if (!w[k] || !y[k] || !coli_cuda_tensor_shape(w[k], &fmt, &I, &O) || coli_cuda_tensor_device(w[k]) != c->device) return 0;
+        if (fmt < 100 || (k && (fmt != fmt0 || I != I0))) return -1;
+        fmt0 = fmt; I0 = I;
+        if ((size_t)(xo + (size_t)S * I) * 4 > x->bytes || (size_t)(yo[k] + (size_t)S * O) * 4 > y[k]->bytes) return 0;
+        cc_down_access(y[k]);
+        yd[k] = y[k]->d + yo[k];
+    }
+    (void)fp(x);
+    if (c->lost) return 0;
+    if (!coli_cuda_tensor_multi_async(w, n, yd, x->d + xo, S, (void *)c->stream)) return -1;   /* the matmuls one by one */
+    g_st.matmuls += (unsigned long long)n; g_st.ops++;
+    return 1;
+}
 static int cc_matmul_glu(ColiCudaTensor *wg, ColiCudaTensor *wu, CcBuf *x, CcBuf *y, int S) {
     CcCtx *c = live();
     if (!c || !wg || !wu || !x || !y || S < 1) return 0;
@@ -5904,5 +5925,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_hy4_hc, cc_hy4_engram, cc_hy4_rope, cc_hy4_kv, cc_hy4_put, cc_hy4_pool, cc_hy4_sel, cc_hy4_attn,
     cc_ergo,
     cc_mark,
+    cc_matmul_multi,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
