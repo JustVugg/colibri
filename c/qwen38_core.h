@@ -4799,6 +4799,7 @@ static void q38_tier_warm(Model *m,int hist) {
 }
 #ifdef COLI_CUDA
 static size_t q38cc_reserve_bytes(Model *m);   /* qwen38_cuda_chain.h */
+static int q38cc_kv_start_of(int cap);
 static size_t q38cc_stage_mb_env(void); static size_t q38cc_prompt_stage_bytes(Model *m); static size_t q38cc_gguf_stride(Model *m);
 static int q38cc_env_on(void);
 /* the chain's own device memory (COLI_CUDA_CHAIN=1), offered as a component of its own before
@@ -4815,8 +4816,13 @@ static int q38_tier_offer_chain(Model *m) {
     size_t rb=q38cc_reserve_bytes(m);
     g_q38cc_fit_model=m;
     qt_trunk_offer_fit("chain",0,rb,q38cc_reserve_fit);
-    fprintf(stderr,"[qtier] qwen38: %.2f GiB asked for the CUDA chain (its mirrors at %d positions, its scratch and own matrices)\n",
-            rb/1073741824.0,m->kv_cap>0?m->kv_cap:m->max_t>0?m->max_t:qwen38_max_ctx());
+    const int ctx=m->kv_cap>0?m->kv_cap:m->max_t>0?m->max_t:qwen38_max_ctx(), first=q38cc_kv_start_of(ctx);
+    if(first<ctx)
+        fprintf(stderr,"[qtier] qwen38: %.2f GiB asked for the CUDA chain (its mirrors at %d of the context's %d positions, grown as a "
+                       "conversation needs; its scratch and own matrices)\n",rb/1073741824.0,first,ctx);
+    else
+        fprintf(stderr,"[qtier] qwen38: %.2f GiB asked for the CUDA chain (its mirrors at %d positions, its scratch and own matrices)\n",
+                rb/1073741824.0,ctx);
     q38cc_places_plan_at_tier(m);   /* KV_SLOTS > 1: the places past the chain's own, out of the experts' budget */
     return 1;
 }

@@ -510,14 +510,15 @@ static int q38cc_max_snaps(Model *m, int head) {
  * UD-Q4_K_XL on an RTX PRO 4000, --ctx 262144 asked 11.35 GiB for the mirrors at the start and left the experts 8.72 GB
  * (71-77 tok/s), 524288 asked 20.08 GiB and left 1.66 GB (53-64 tok/s), against 97-100 tok/s at 32768. Several
  * conversations' places (q38cc_conv) keep the whole context. */
-static int q38cc_kv_start(const Model *m) {
+static int q38cc_kv_start_of(int cap) {
     static int v = -2;
     if (v == -2) { const char *e = getenv("COLI_CUDA_KV_START"); v = e && *e ? atoi(e) : 65536; }
-    const int cap = m->kv_cap > 0 ? m->kv_cap : 1;
+    if (cap < 1) cap = 1;
     if (v <= 0 || v >= cap || g_q38_mux_slots > 1) return cap;
     const int st = (v + 63) / 64 * 64;
     return st < cap ? st : cap;
 }
+static int q38cc_kv_start(const Model *m) { return q38cc_kv_start_of(m->kv_cap); }
 static size_t q38cc_reserve_plan(Model *m, const Q38CCPlan *p) {
     Cfg *c = &m->c; int L = c->layers, n_attn = 0, head = p->head;
     for (int i = 0; i < L; i++) n_attn += c->is_attn[i] != 0;
@@ -577,7 +578,7 @@ static Q38CCPlan q38cc_plan_now(Model *m) {
     const Cfg *c = &m->c; Q38CCPlan p;
     p.rows = q38cc_rows_for_card(0); p.lm = q38cc_lm_rows(); p.head = q38cc_mtp_planned(m); p.head_card = p.head && q38cc_head_card_on(m);
     p.stage = q38cc_prompt_stage_bytes(m); p.kvh = q38cc_kvh();
-    p.ctx = m->kv_cap > 0 ? q38cc_kv_start(m) : m->max_t > 0 ? m->max_t : qwen38_max_ctx();   /* the mirrors' first capacity */
+    p.ctx = q38cc_kv_start_of(m->kv_cap > 0 ? m->kv_cap : m->max_t > 0 ? m->max_t : qwen38_max_ctx());   /* the mirrors' first capacity */
     if (c->max_positions > 0 && p.ctx > c->max_positions) p.ctx = c->max_positions;
     return p;
 }
