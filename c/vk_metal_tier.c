@@ -16,7 +16,7 @@
  * A prompt step's cold experts stream through two halves of sub-batch buffers (vk_tier.c's streaming), from 9 rows
  * an expert (COLI_VK_TIER_GEMM_ROWS). What it declines the way a Vulkan device without it declines, and vk_tier.c
  * then does without: the second device, the host pool, the grouped step, the dense chain's device-address entries
- * (no experts in the frame), DeepSeek V4's activation. */
+ * (no experts in the frame). DeepSeek V4's activation runs an expert at a time (vkc_xb_act's act 2, then vkc_xb_v4q). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -276,7 +276,8 @@ static int xb_gemm_rows(void) {
 }
 int coli_vk_xb_init(int D, int I, int act, float limit, float a, float b) {
     if (!vkm_open() || D < 1 || I < 1 || !q36_chain_ready("vkc_xb_act")) return 0;
-    if (act != COLI_VK_ACT_SWIGLU && act != COLI_VK_ACT_SITU) return 0;   /* V4's weighs and requantizes: the CPU's */
+    if (act != COLI_VK_ACT_SWIGLU && act != COLI_VK_ACT_SITU && act != COLI_VK_ACT_SWIGLU_V4) return 0;
+    if (act == COLI_VK_ACT_SWIGLU_V4 && !q36_chain_ready("vkc_xb_v4q")) return 0;   /* V4's weighs and requantizes */
     if (XB.on && (XB.D != D || XB.I != I)) return 0;   /* one geometry a process */
     XB.on = 1; XB.D = D; XB.I = I; XB.act = act; XB.limit = limit; XB.a = a; XB.b = b;
     XB.st.queue_shared = 1;
@@ -400,7 +401,7 @@ static int xb_encode_fused(XbBufs *b, ColiVkExpert *const *ex, const int *rows, 
 /* the rows packed, every expert's gate and up, the activation over all of them, every expert's down: encoded on the
  * current batch, not yet committed. *total: the rows. 0 when a buffer could not grow or a product was declined. */
 static int xb_encode(XbBufs *b, int grow, ColiVkExpert *const *ex, const int *rows, int count, const float *const *xrows,
-                     size_t *total) {
+                     const float *wrows, size_t *total) {
     if (!XB.on || count < 1 || !ex || !rows || !xrows) return 0;
     size_t n = 0;
     for (int c = 0; c < count; c++) {
@@ -427,6 +428,14 @@ static int xb_encode(XbBufs *b, int grow, ColiVkExpert *const *ex, const int *ro
         ok = q36_chain_run("vkc_xb_act", bufs, 2, &ap, sizeof ap, (uint32_t)((n * (size_t)I + 255) / 256), 1, 1,
                            256, 1, 1);
     }
+    if (ok && XB.act == COLI_VK_ACT_SWIGLU_V4) {   /* each row times its route weight, bf16, E4M3 in blocks of 128 */
+        float *w = q36_tensor_data(b->pairs);      /* the fused kernels' entries, unused on this path: the weights */
+        for (size_t j = 0; j < n; j++) w[j] = wrows ? wrows[j] : 1.f;
+        struct { int rows, n; } vp = {(int)n, I};
+        q36_tensor *bufs[2] = {b->gt, b->pairs};
+        ok = q36_chain_run("vkc_xb_v4q", bufs, 2, &vp, sizeof vp, (uint32_t)((I + 127) / 128), (uint32_t)n, 1,
+                           128, 1, 1);
+    }
     r0 = 0;
     for (int c = 0; ok && c < count; r0 += (size_t)rows[c], c++) ok = xb_proj(ex[c]->d, b->gt, I, b->y, D, r0, rows[c]);
     *total = n;
@@ -435,10 +444,9 @@ static int xb_encode(XbBufs *b, int grow, ColiVkExpert *const *ex, const int *ro
 }
 int coli_vk_xb_issue_w(ColiVkExpert *const *ex, const int *rows, int count, const float *const *xrows,
                        const float *wrows) {
-    (void)wrows;   /* only V4's activation weighs its rows, and it is declined */
     if (!XB.on || XB.inflight) return 0;
     size_t total = 0;
-    int ok = xb_encode(&XB.main, 1, ex, rows, count, xrows, &total);
+    int ok = xb_encode(&XB.main, 1, ex, rows, count, xrows, wrows, &total);   /* wrows: V4's activation weighs them */
     XB.ms = 0;
     ok = q36_gpu_flush_timed(&XB.ms) && ok;
     if (!ok) { q36_gpu_sync(); return 0; }   /* nothing half done stays in flight: the CPU computes them */
@@ -505,10 +513,9 @@ int coli_vk_xb_sub_reserve(int rows, int experts) {
 }
 int coli_vk_xb_sub_issue(int h, ColiVkExpert *const *ex, const int *rows, int count, const float *const *xrows,
                          const float *wrows) {
-    (void)wrows;
     if (!XB.on || h < 0 || h > 1 || XB.half[h].busy) return 0;
     size_t total = 0;
-    int ok = xb_encode(&XB.half[h].b, 0, ex, rows, count, xrows, &total), mark = q36_gpu_mark();
+    int ok = xb_encode(&XB.half[h].b, 0, ex, rows, count, xrows, wrows, &total), mark = q36_gpu_mark();
     if (!ok || !mark) { q36_gpu_sync(); return 0; }
     XB.half[h].busy = 1; XB.half[h].rows = (int)total; XB.half[h].mark = mark;
     XB.st.sub_batches++; XB.st.sub_experts += (unsigned long long)count; XB.st.sub_rows += total;

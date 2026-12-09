@@ -1275,10 +1275,16 @@ RT_INST_N(4)
 
 // ---- expert_act.comp: a routed expert's gated activation, element by element, for the tier's expert batch
 // (vk_metal_tier.c): hid[i] = act(gate[i], up[i]) for i < n, in place of gate. 0 SwiGLU silu(g) * u (the gate clamped
-// from above and up to [-limit, limit] when limit > 0), 1 SiTU-GLU a*tanh(g/a)*sigmoid(g) * b*tanh(u/b). (DeepSeek V4's
-// act 2 weighs and requantizes its rows before down: the batch declines it, its experts stay on the CPU.)
+// from above and up to [-limit, limit] when limit > 0), 1 SiTU-GLU a*tanh(g/a)*sigmoid(g) * b*tanh(u/b), 2 DeepSeek
+// V4's: gate and up rounded to bf16, the same clamps, g * sigmoid(g) * u (its rows are then weighed and requantized by
+// vkc_xb_v4q before down).
 struct vkc_xb_act_args { int n, act; float limit, a, b; };
 static inline float xb_situ_tanh(float x) { return fabs(x) < 0.000244140625f ? x : tanh(x); }
+static inline float xb_bf16r(float f) {
+    uint u = as_type<uint>(f);
+    if ((u & 0x7f800000u) != 0x7f800000u) u += 0x7fffu + ((u >> 16) & 1u);
+    return as_type<float>(u & 0xffff0000u);
+}
 kernel void vkc_xb_act(device float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
                        constant vkc_xb_act_args &p [[buffer(15)]], uint gid [[thread_position_in_grid]]) {
     int i = int(gid);
@@ -1286,6 +1292,11 @@ kernel void vkc_xb_act(device float *gate [[buffer(0)]], device const float *up 
     float gt = gate[i], ut = up[i], h;
     if (p.act == 1) {
         h = p.a * xb_situ_tanh(gt / p.a) * (1.0f / (1.0f + exp(-gt))) * (p.b * xb_situ_tanh(ut / p.b));
+    } else if (p.act == 2) {
+        float g = xb_bf16r(gt), u = xb_bf16r(ut);
+        if (p.limit > 0.0f) { g = min(g, p.limit); u = max(-p.limit, min(u, p.limit)); }
+        float sg = g >= 0.0f ? 1.0f / (1.0f + exp(-g)) : exp(g) / (1.0f + exp(g));
+        h = g * sg * u;
     } else {
         if (p.limit > 0.0f) {
             if (gt > p.limit) gt = p.limit;
@@ -1997,6 +2008,33 @@ static inline float vkc_e2m1r(float x) {
     else r = 6.0f;
     return x < 0.0f ? -r : r;
 }
+// ---- expert_act_v4.comp: DeepSeek V4's routed expert between its activation (vkc_xb_act's act 2) and down, in place
+// over the batch's hidden rows: hid[r][i] = e4m3(bf16(hid[r][i] * w[r])), w[r] the row's route weight, e4m3 the
+// quantize-dequantize the CPU applies to down's input in blocks of 128 (a power-of-two scale 2^e, the smallest e with
+// max(amax, 1e-4) <= 448 * 2^e). One threadgroup of 128 a (block, row).
+struct vkc_xb_v4q_args { int rows, n; };
+kernel void vkc_xb_v4q(device float *hid [[buffer(0)]], device const float *rw [[buffer(1)]],
+                       constant vkc_xb_v4q_args &p [[buffer(15)]], uint2 tg [[threadgroup_position_in_grid]],
+                       uint t [[thread_position_in_threadgroup]]) {
+    threadgroup float amax[128];
+    int r = int(tg.y), i = int(tg.x) * 128 + int(t);
+    bool live = r < p.rows && i < p.n;
+    ulong at = ulong(r) * ulong(p.n) + ulong(max(i, 0));
+    float v = live ? vkc_bf16r(hid[at] * rw[r]) : 0.0f;
+    amax[t] = abs(v);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 64; s > 0; s >>= 1) {
+        if (t < s) amax[t] = max(amax[t], amax[t + s]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float m = max(amax[0], 1e-4f);
+    uint mb = as_type<uint>(m);
+    int E = int((mb >> 23) & 0xffu) - 127;
+    int e = clamp((mb & 0x7fffffu) <= 0x600000u ? E - 8 : E - 7, -126, 126);
+    float x = clamp(v * vkc_pow2(-e), -448.0f, 448.0f);
+    if (live) hid[at] = vkc_e4m3r(x) * vkc_pow2(e);
+}
+
 static inline uint vkc_tsum(uint v, int tid, threadgroup uint *cnt) {   // chain_dsv4.comp's tree over 256 counts
     cnt[tid] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
