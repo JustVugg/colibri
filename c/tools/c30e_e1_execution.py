@@ -114,6 +114,7 @@ def execution_evidence(log, monitor, core, binding):
     markers = [(i, int(m[1]), int(m[2]), m[3].decode())
                for i, line in enumerate(raw_lines) if (m := MARKER.fullmatch(line))]
     problems = []
+    bounds = d3_bounds = None
     device_lines = [i + 1 for i, line in enumerate(raw_lines) if device_error_line(line)]
     prohibited_lines = [i + 1 for i, line in enumerate(lines) if PROHIBITED_LOG.search(line)]
     result = {"binding": {**binding, "pid": pid, "log_sha256": hashlib.sha256(raw).hexdigest()},
@@ -175,7 +176,9 @@ def execution_evidence(log, monitor, core, binding):
                         ("submitted_units", "completed_units", "published_units", "consumed_units")) or
                     record_fields["cpu_fallback_units"] != 0):
                 problems.append(f"gathered D3 accounting conservation failed at line {line_number}")
-            if not (d3_bounds[0] < line_number - 1 < d3_bounds[1]):
+            if d3_bounds is None:
+                problems.append("gathered D3 interval unavailable: incomplete phase markers")
+            elif not (d3_bounds[0] < line_number - 1 < d3_bounds[1]):
                 problems.append(f"gathered D3 record outside prefill interval at line {line_number}")
             identity = tuple(sorted(record_fields.items()))
             if identity in seen_d3:

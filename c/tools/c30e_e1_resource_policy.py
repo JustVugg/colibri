@@ -52,16 +52,17 @@ FIXTURE_GATE = STRICT_FIXTURE
 TARGET_GATE = STRICT_TARGET
 
 
-def relaxed_swap_limit(admission_swap):
-    """max(2900, admission_swap + 300), capped at 4620 MiB."""
+def relaxed_swap_limit(baseline_swap):
+    """Execution ceiling from the measured pre-launch baseline, capped at 4620 MiB."""
     return min(RELAXED_DARWIN["swap_limit_cap"],
-               max(2900, float(admission_swap) + 300))
+               max(2900, float(baseline_swap) + 300))
 
 
-def relaxed_profile(admission_swap=None):
+def relaxed_profile(baseline_swap=None):
     gate = dict(RELAXED_DARWIN)
-    gate["swap_limit"] = relaxed_swap_limit(
-        RELAXED_DARWIN["admission_swap"] if admission_swap is None else admission_swap)
+    gate["dynamic_swap_limit"] = True
+    gate["swap_limit"] = relaxed_swap_limit(baseline_swap) \
+        if baseline_swap is not None else None
     return gate
 
 
@@ -124,38 +125,74 @@ def select(kind, host, pressure=None):
         return None, {"selected": None,
                       "reason": "relaxed admission requires NORMAL native pressure; "
                                 f"observed {state!r}", "host": values, "pre_admission": None}
-    relaxed = relaxed_profile(strict["admission_swap"])
-    # The relaxed limit is host-specific and may exceed the strict one; rebind
-    # its admission swap to the explicit relaxed value, never to strict.
+    relaxed = relaxed_profile()
+    # The relaxed ceiling is derived from the measured pre-launch baseline,
+    # never from the configured admission maximum. The monitor re-derives it
+    # from its own baseline and records the value it enforced.
     relaxed["admission_swap"] = RELAXED_DARWIN["admission_swap"]
-    relaxed["swap_limit"] = relaxed_swap_limit(relaxed["admission_swap"])
     observation = stable_pre_admission(host, pressure, relaxed)
     if not observation["ok"]:
         return None, {"selected": None, "reason": "relaxed pre-admission controls failed",
                       "host": values, "pre_admission": observation}
+    baseline_swap = observation["samples"][-1]["swap"]
+    relaxed["swap_limit"] = relaxed_swap_limit(baseline_swap)
     return relaxed, {"selected": relaxed["name"],
                      "reason": "strict failed; relaxed observation and policy controls passed",
-                     "host": values, "pre_admission": observation}
+                     "host": values, "pre_admission": observation,
+                     "baseline_swap_mib": baseline_swap,
+                     "execution_swap_limit_mib": relaxed["swap_limit"],
+                     "swap_limit_basis": "measured pre-launch baseline"}
+
+
+def evaluate_execution(values, baseline, gate, pressure_state="unknown", warn_since=None,
+                       now=None, pressure_events=(), pressure_available=None,
+                       critical_seen=False):
+    """Authoritative execution policy evaluation, shared by controls and monitor."""
+    now = time.monotonic_ns() if now is None else now
+    state = pressure_state
+    saw_warn_event = False
+    for event in pressure_events:
+        event_state = event.get("state")
+        if event_state == "critical":
+            critical_seen = True
+        elif event_state == "warn":
+            saw_warn_event = True
+            if warn_since is None:
+                warn_since = int(event.get("monotonic_ns", now))
+        elif event_state == "normal":
+            warn_since = None
+        elif event_state in ("unknown", None):
+            state = "unknown"
+    if not saw_warn_event and state == "normal":
+        warn_since = None
+    limit = gate.get("swap_limit")
+    if gate.get("dynamic_swap_limit") and baseline.get("swap") is not None:
+        limit = relaxed_swap_limit(baseline["swap"])
+    reason = None
+    if values.get("free") is None or values.get("swap") is None or baseline.get("swap") is None:
+        reason = "missing safety readings"
+    elif values["free"] < gate.get("execution_free", 20):
+        reason = f"free<{gate.get('execution_free', 20)}% ({values['free']}%)"
+    elif "swap_growth" in gate and values["swap"] - baseline["swap"] > gate["swap_growth"]:
+        reason = f"swap increase>{gate['swap_growth']}MiB"
+    elif limit is not None and values["swap"] > limit:
+        reason = f"absolute swap>{limit}MiB ({values['swap']})"
+    elif gate.get("require_pressure_normal"):
+        if pressure_available is False or state not in ("normal", "warn", "critical"):
+            reason = "native pressure unavailable or unknown"
+        elif critical_seen or state == "critical":
+            reason = "native memory pressure critical"
+        elif state == "warn":
+            if warn_since is None:
+                warn_since = now
+            elif now - warn_since >= gate["warn_sustained_ns"]:
+                reason = "sustained native memory pressure warn"
+    return {"reason": reason, "warn_since": warn_since,
+            "critical_seen": critical_seen, "swap_limit": limit,
+            "pressure_state": state}
 
 
 def execution_stop(values, baseline, gate, pressure_state="unknown", warn_since=None, now=None):
-    """Pure execution-stop decision mirroring the monitored thresholds."""
-    if values.get("free") is None or values.get("swap") is None or baseline.get("swap") is None:
-        return "missing safety readings", warn_since
-    if values["free"] < gate.get("execution_free", 20):
-        return f"free<{gate.get('execution_free', 20)}% ({values['free']}%)", warn_since
-    if "swap_growth" in gate and values["swap"] - baseline["swap"] > gate["swap_growth"]:
-        return f"swap increase>{gate['swap_growth']}MiB", warn_since
-    if "swap_limit" in gate and values["swap"] > gate["swap_limit"]:
-        return f"absolute swap>{gate['swap_limit']}MiB ({values['swap']})", warn_since
-    if gate.get("require_pressure_normal"):
-        if pressure_state == "critical":
-            return "native memory pressure critical", warn_since
-        if pressure_state == "warn":
-            at = now if now is not None else time.monotonic_ns()
-            if warn_since is None:
-                return None, at
-            if at - warn_since >= gate["warn_sustained_ns"]:
-                return "sustained native memory pressure warn", warn_since
-            return None, warn_since
-    return None, None
+    """Compatibility wrapper over the authoritative evaluator."""
+    verdict = evaluate_execution(values, baseline, gate, pressure_state, warn_since, now)
+    return verdict["reason"], verdict["warn_since"]

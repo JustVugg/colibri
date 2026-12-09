@@ -152,11 +152,23 @@ def admission_ok(values, gate, stale, pressure_state=None):
     return resource_policy.admission_pass(values, gate, stale, pressure_state)
 
 
-def stop_reason(values, baseline, gate, pressure_state=None, warn_since=None):
-    """Pure stop decision for a host reading; mirrors the monitor thresholds."""
-    reason, _ = resource_policy.execution_stop(
-        values, baseline, gate, pressure_state or "unknown", warn_since)
-    return reason
+def stop_reason(values, baseline, gate, pressure_state=None, warn_since=None, pressure=None):
+    """Pure stop decision; uses the same authoritative evaluator as the monitor."""
+    pressure = pressure or {}
+    verdict = resource_policy.evaluate_execution(
+        values, baseline, gate, pressure_state or pressure.get("state") or "unknown",
+        warn_since or pressure.get("warn_since_ns"),
+        pressure_events=pressure.get("events") or pressure.get("transitions") or [],
+        pressure_available=pressure.get("available"),
+        critical_seen=bool(pressure.get("critical_seen")))
+    return verdict["reason"]
+
+
+def observer_cleanup_problem(monitor):
+    cleanup = monitor.get("observer_cleanup")
+    if cleanup is not None and not cleanup.get("cleanup_verified"):
+        return "observer cancellation or callback lifetime not verified"
+    return None
 
 
 def rank_margin_ok(margin, bound):
@@ -209,6 +221,25 @@ def campaign_decision(ledger, identity, run_id, evidence_dir, dependency=None):
         if invalid:
             return f"campaign dependency not qualified: {invalid}"
     return None
+
+
+def resolve_campaign_policy(ledger, kind, host, pressure, persist):
+    """Select once per campaign, then reuse the frozen identity for every arm."""
+    frozen = ledger.get("resource_policy")
+    if frozen is None:
+        gate, decision = resource_policy.select(kind, host, pressure)
+        if gate is not None:
+            ledger["resource_policy"] = {
+                "kind": kind, "gate": gate, "decision": decision,
+                "frozen_at": "campaign", "campaign_frozen": True,
+            }
+            persist()
+        return gate, decision
+    if not isinstance(frozen, dict) or not isinstance(frozen.get("gate"), dict) \
+            or not isinstance(frozen.get("decision"), dict):
+        return None, {"reason": "malformed frozen campaign policy"}
+    return frozen["gate"], {**frozen["decision"], "campaign_frozen": True,
+                            "reused_from": frozen.get("frozen_at")}
 
 
 def sync_directory(path):
@@ -454,7 +485,8 @@ def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path, runtime
         before, stale, st0 = host(), stale_processes(), status()
         kind = "target" if args.mode == "target" else "fixture"
         with resource_policy.pressure_observation() as observation:
-            selected_gate, selection = resource_policy.select(kind, host, observation)
+            selected_gate, selection = resolve_campaign_policy(
+                ledger, kind, host, observation, lambda: save(ledger_path, ledger))
             selected_pressure = observation.state
         gate = selected_gate or core["gate"]
         admitted = selected_gate is not None and admission_ok(before, gate, stale,
@@ -535,6 +567,9 @@ def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path, runtime
            monitor["cleanup"].get("live_children_after_signals") or \
            monitor["cleanup"].get("signals"):
             problems.append("owned group cleanup not verified")
+        problem = observer_cleanup_problem(monitor)
+        if problem:
+            problems.append(problem)
         cap = Path(core["capture_path"])
         if not cap.is_file():
             structural_problems.append("capture missing")
@@ -583,7 +618,7 @@ def run_arm(args, spec, identity, run_id, outdir, campaign, ledger_path, runtime
         after, stale_end, st1 = host(), stale_processes(), status()
         result["resource_after"] = {"free_pct": after["free"], "swap_mib": after["swap"]}
         post_stop = stop_reason(after, monitor["baseline"], gate,
-                                monitor.get("pressure", {}).get("state"))
+                                pressure=monitor.get("pressure", {}))
         result["post_arm_stop_check"] = post_stop
         if post_stop:
             problems.append(f"post-arm stop check: {post_stop}")

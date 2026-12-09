@@ -13,7 +13,7 @@ import c30e_e1_supervised_runner as runner
 from c30e_e1_execution import PINNED_BINARIES, V2_COUNTS, execution_evidence, parse_d3_line
 from c30e_e1_supervised_runner import (
     FIXTURE_GATE, TARGET_GATE, admission_ok, campaign_decision,
-    rank_margin_ok, stop_reason,
+    observer_cleanup_problem, rank_margin_ok, resolve_campaign_policy, stop_reason,
 )
 
 
@@ -133,6 +133,42 @@ class CampaignControls(unittest.TestCase):
                     ledger, identity, "metal-end192-r1", out, dependency))
         self.assertIsNotNone(runner.campaign_decision(
             base, identity, "metal-end192-r1", out, {"requires_all": ["metal-end192-r1"]}))
+
+    def test_campaign_policy_is_frozen_across_arms(self):
+        class Pressure:
+            available = True
+            state = "normal"
+
+        ledger, persisted = {}, []
+
+        def host():
+            return {"free": 35, "swap": 4000}
+
+        gate, decision = resolve_campaign_policy(ledger, "target", host, Pressure(),
+                                                 lambda: persisted.append(True))
+        self.assertEqual(gate["name"], "relaxed-darwin-experimental-20261209")
+        self.assertEqual(len(persisted), 1)
+        # A later arm that would pass strict must not switch campaign policy.
+        again, reused = resolve_campaign_policy(
+            ledger, "target", lambda: {"free": 90, "swap": 0}, Pressure(),
+            lambda: persisted.append(True))
+        self.assertEqual(again, gate)
+        self.assertTrue(reused["campaign_frozen"])
+        self.assertEqual(len(persisted), 1)
+        bad, decision = resolve_campaign_policy(
+            {"resource_policy": {"gate": "broken"}}, "target", host, Pressure(),
+            lambda: None)
+        self.assertIsNone(bad)
+        self.assertIn("malformed", decision["reason"])
+
+    def test_observer_cleanup_must_be_verified(self):
+        self.assertIsNone(observer_cleanup_problem(
+            {"observer_cleanup": {"cleanup_verified": True}}))
+        self.assertIn("observer", observer_cleanup_problem(
+            {"observer_cleanup": {"cleanup_verified": False}}))
+        self.assertIn("observer", observer_cleanup_problem(
+            {"observer_cleanup": {"cancel_observed": True}}))
+        self.assertIsNone(observer_cleanup_problem({}))
 
     def test_lock_precedes_ledger_and_contender_does_not_write(self):
         self.ledger.write_text("unreadable ledger")
@@ -310,6 +346,18 @@ class AccountingControls(unittest.TestCase):
                     with self.subTest(label=label):
                         verdict = self.parse(bad)
                         self.assertFalse(verdict["qualified"], verdict["problems"])
+
+    def test_incomplete_phase_markers_fail_closed_without_exception(self):
+        line = ("[qwen36 c30e-e1-d3] phase=prefill layer=0 expert=0 rows=2 "
+                "matrices=2 inner=1 commands=1 dispatches=2 submitted_units=4 "
+                "completed_units=4 published_units=4 consumed_units=4 cpu_fallback_units=0")
+        text = self.text.replace("C30E_MEM 7 123 teardown -\n", "")
+        text = text.replace("C30E_MEM 5 123 prefill_complete -",
+                            line + "\nC30E_MEM 5 123 prefill_complete -")
+        verdict = self.parse(text)
+        self.assertFalse(verdict["qualified"])
+        self.assertTrue(any("phase markers" in p for p in verdict["problems"]))
+        self.assertTrue(any("interval unavailable" in p for p in verdict["problems"]))
 
     def test_device_errors_and_synthetic_declarations(self):
         for text in (

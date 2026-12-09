@@ -40,6 +40,27 @@ preserved with the evidence for review. Thresholds were not relaxed and the
 campaign was not resumed, per the stop rule. Record:
 `arms/campaign-results-20261209.json`.
 
+**Supervisor corrections and bounded recovery (recorded, not a launch).**
+Independent review required: safe `d3_bounds` handling on incomplete markers;
+campaign-level freezing of the selected resource policy; an execution swap
+ceiling derived from the measured pre-launch baseline; mandatory stop on
+unknown/unavailable native pressure; evaluation of recorded pressure
+transitions (a CRITICAL event is never lost by a later NORMAL sample); event-
+based sustained-WARN timing; and verified observer cancellation/callback
+lifetime before cleanup. The shared evaluator is now
+`c30e_e1_resource_policy.evaluate_execution`; 44 focused controls and a fresh
+model-free profile fixture pass. The fourth arm is separately reconciled as a
+**failed** swap-growth abort (2,843.9375 → 3,267.75 MiB, SIGTERM exit −15, no
+children or observer leak). Directly observed WARN sysctl level 2, minimum free
+21%, +160 pageouts, compression growth and swap growth are recorded; no memory
+leak is diagnosed. The unresolved ledger and lock are preserved unchanged.
+Recovery proposal: with explicit cross-campaign reuse approval and an identical
+frozen policy identity, import the three valid prefill observations and rerun
+only `metal-prefill64-r2` before the four end-192 arms (5 launches); otherwise
+rerun all four prefill arms then the four end-192 arms (8 launches). No launch
+is authorized here. Records:
+`arms/reconciliation-20261209.json`, `arms/recovery-proposal-20261209.json`.
+
 **Architectural position.** Colibri is an independent inference engine;
 llama.cpp is an independent comparative implementation, not an absolute
 mathematical authority. Cross-engine numerical disagreement does not by itself

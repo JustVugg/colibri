@@ -49,6 +49,8 @@ class ObserverControls(unittest.TestCase):
         second = observer.close()
         self.assertTrue(first["closed"] and second["closed"])
         self.assertTrue(first["cancel_observed"])
+        self.assertTrue(first["callback_lifetime_verified"])
+        self.assertTrue(first["cleanup_verified"])
         self.assertEqual(first["spawned_processes"], [])
         self.assertEqual(observer.state, "unknown")
         self.assertFalse(observer.available)
@@ -122,7 +124,11 @@ class PolicyControls(unittest.TestCase):
         gate, decision = policy.select("target", host, FakePressure("normal"))
         self.assertEqual(decision["selected"], "relaxed-darwin-experimental-20261209")
         self.assertEqual(gate["admission_swap"], 4320)
-        self.assertEqual(gate["swap_limit"], 4620)
+        self.assertEqual(decision["baseline_swap_mib"], 4000)
+        self.assertEqual(gate["swap_limit"], 4300)
+        self.assertEqual(decision["execution_swap_limit_mib"], 4300)
+        self.assertEqual(decision["swap_limit_basis"], "measured pre-launch baseline")
+        self.assertTrue(gate["dynamic_swap_limit"])
         self.assertEqual(gate["swap_growth"], 300)
         self.assertEqual(gate["warn_sustained_ns"], 5_000_000_000)
         for unavailable in (FakePressure("unknown"), UnavailablePressure("missing")):
@@ -156,6 +162,55 @@ class PolicyControls(unittest.TestCase):
                                               fast, "normal", warn_since=1000, now=2001)
         self.assertIsNone(reason)
         self.assertIsNone(since)
+
+    def test_execution_ceiling_uses_measured_baseline_not_admission_max(self):
+        gate = policy.relaxed_profile()
+        gate["admission_swap"] = 4320
+        gate["swap_growth"] = 1000
+        baseline = {"swap": 4310}
+        verdict = policy.evaluate_execution({"free": 35, "swap": 4610}, baseline, gate,
+                                            "normal", now=10, pressure_available=True)
+        self.assertIsNone(verdict["reason"])
+        self.assertEqual(verdict["swap_limit"], 4610)
+        over = policy.evaluate_execution({"free": 35, "swap": 4610.1}, baseline, gate,
+                                         "normal", now=10, pressure_available=True)
+        self.assertIn("absolute swap", over["reason"])
+        self.assertNotEqual(verdict["swap_limit"], 4620)
+
+    def test_unknown_or_unavailable_pressure_is_mandatory_stop(self):
+        gate = policy.relaxed_profile(4000)
+        values, baseline = {"free": 35, "swap": 4000}, {"swap": 4000}
+        for state, available, expected in (
+            ("unknown", True, "unavailable or unknown"),
+            ("warn", False, "unavailable or unknown"),
+            ("normal", False, "unavailable or unknown"),
+        ):
+            verdict = policy.evaluate_execution(values, baseline, gate, state,
+                                                pressure_available=available)
+            self.assertIn(expected, verdict["reason"])
+
+    def test_recorded_transitions_outrank_latest_sample(self):
+        gate = dict(policy.relaxed_profile(4000), warn_sustained_ns=1000)
+        values, baseline = {"free": 35, "swap": 4000}, {"swap": 4000}
+        critical_then_normal = [{"state": "critical", "monotonic_ns": 100},
+                                {"state": "normal", "monotonic_ns": 200}]
+        verdict = policy.evaluate_execution(values, baseline, gate, "normal",
+                                            pressure_events=critical_then_normal,
+                                            pressure_available=True, now=300)
+        self.assertIn("critical", verdict["reason"])
+        self.assertTrue(verdict["critical_seen"])
+        warn_events = [{"state": "warn", "monotonic_ns": 100},
+                       {"state": "normal", "monotonic_ns": 200},
+                       {"state": "warn", "monotonic_ns": 300}]
+        verdict = policy.evaluate_execution(values, baseline, gate, "warn", now=1200,
+                                            pressure_events=warn_events,
+                                            pressure_available=True)
+        self.assertIsNone(verdict["reason"])
+        self.assertEqual(verdict["warn_since"], 300)
+        verdict = policy.evaluate_execution(values, baseline, gate, "warn", now=1400,
+                                            pressure_events=warn_events,
+                                            pressure_available=True)
+        self.assertIn("sustained", verdict["reason"])
 
     def test_pressure_observation_context_closes(self):
         with policy.pressure_observation() as observer:
