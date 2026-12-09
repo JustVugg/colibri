@@ -942,12 +942,16 @@ static int qg_experts(Model *m, Qwen36Graph *g, int il, int down, int first, int
         return down ? q36_expert_down(g->ey, g->eh, g->pairs, first, n, gpu, rows, H, I, K, g->slot_scales)
                     : q36_expert_gate_up(g->eh, g->post, g->pairs, first, n, gpu, rows, H, I, K, g->slot_scales);
     const GqExp *x = &m->gqx[il];
-    q36_gq_experts t = {x->hg, x->hu, x->hd, {0}, {0}, {0}};
+    q36_gq_experts t = {x->hg, x->hu, x->hd, {0}, {0}, {0}, {0}, {0}, g_xp && il < c->n_layers};
     for (int j = 0; j < 8; j++) {
         int e = eids[j];
         t.sg[j] = x->sg && e >= 0 ? x->sg[e] : 1.f;
         t.su[j] = x->su && e >= 0 ? x->su[e] : 1.f;
         t.sd[j] = x->sd && e >= 0 ? x->sd[e] : 1.f;
+        if (t.in_place && gpu[j] && e >= 0) {   /* gpu[j] is the gate's window */
+            q36_tensor *const *w = g_xp + 3 * ((size_t)il * c->n_experts + (size_t)e);
+            t.wu[j] = w[1]; t.wd[j] = w[2];
+        }
     }
     qg_gguf_experts++;
     return down ? q36_expert_down_gq(g->ey, g->eh, g->pairs, first, n, gpu, rows, H, I, K, &t)

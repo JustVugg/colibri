@@ -53,6 +53,10 @@ q36_tensor *q36_map_view(q36_map *m, size_t offset, size_t bytes);
 /* A view in a window of its own, of the pages it touches only: for a file whose other bytes the
  * GPU must not hold resident (a GGUF keeps its experts between its dense tensors). */
 q36_tensor *q36_map_view_own(q36_map *m, size_t offset, size_t bytes);
+/* A tensor over [offset, offset + bytes) of the mapping in a window of its own pages, released with the tensor
+ * (q36_tensor_free): a routed expert's rows read in place, which a window shared with others would keep
+ * resident whole. NULL when the device refuses the window. */
+q36_tensor *q36_map_piece(q36_map *m, size_t offset, size_t bytes);
 void q36_map_free(q36_map *m);
 
 int q36_gpu_flush(void);
@@ -211,7 +215,13 @@ int q36_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int rows, int in, i
  * factors (1 without), by slot. Exact mode: a thread per output with the CPU's exact-mode sums.
  * Fast mode: the rows as q36_dot_gq's (a pair's bits do not depend on the others), and prompt
  * batches on the matrix units as q36_expert_gate_up's and q36_expert_down's tiles. */
-typedef struct { int gate, up, down; float sg[8], su[8], sd[8]; } q36_gq_experts;
+typedef struct {
+    int gate, up, down; float sg[8], su[8], sd[8];
+    /* in_place (q36_map_piece): each slot's up and down rows in windows of their own, wu[] and wd[], slots[]
+     * holding its gate rows only; 0: every slot holds gate, up and down. */
+    q36_tensor *wu[8], *wd[8];
+    int in_place;
+} q36_gq_experts;
 int q36_expert_gate_up_gq(q36_tensor *h, q36_tensor *x, q36_tensor *pairs, int first, int n,
                           q36_tensor *const slots[8], int rows, int hidden, int inter, int topk,
                           const q36_gq_experts *t);

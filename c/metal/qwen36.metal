@@ -1726,6 +1726,13 @@ inline float q36_dot4(device const uchar *w, device const float *s, device const
                   device const uchar *w2 [[buffer(6)]], device const uchar *w3 [[buffer(7)]], \
                   device const uchar *w4 [[buffer(8)]], device const uchar *w5 [[buffer(9)]], \
                   device const uchar *w6 [[buffer(10)]], device const uchar *w7 [[buffer(11)]]
+// A GGUF's experts read in place: each slot's up rows in a window of their own (the slot's gate in Q36_SLOTS, its
+// down bound there for the down kernels, q36_expert_gq_args' up and down 0); a slot holding all three binds itself
+// here too, its up past its gate.
+#define Q36_SLOTS_UP device const uchar *u0 [[buffer(14)]], device const uchar *u1 [[buffer(15)]], \
+                     device const uchar *u2 [[buffer(16)]], device const uchar *u3 [[buffer(17)]], \
+                     device const uchar *u4 [[buffer(18)]], device const uchar *u5 [[buffer(19)]], \
+                     device const uchar *u6 [[buffer(20)]], device const uchar *u7 [[buffer(21)]]
 
 // h[choice][i] = silu(gate_i . x[row]) * (up_i . x[row])
 kernel void q36_expert_gate_up(device const float *x [[buffer(0)]],
@@ -3205,14 +3212,16 @@ kernel void q36_expert_gate_up_gq(device const float *x [[buffer(0)]],
                                   constant q36_expert_gq_args &p [[buffer(3)]],
                                   Q36_SLOTS,
                                   device const int *tab [[buffer(12)]],
+                                  Q36_SLOTS_UP,
                                   uint2 at [[thread_position_in_grid]]) {
     if (at.x >= p.I || at.y >= p.n) return;
     device const uchar *ws[8] = {w0, w1, w2, w3, w4, w5, w6, w7};
+    device const uchar *us[8] = {u0, u1, u2, u3, u4, u5, u6, u7};
     uint pair = pairs[p.first + at.y], choice = pair & 0x0fffffffu, s = pair >> 28;
     device const uchar *w = ws[s];
     device const float *row = x + ulong(choice / p.K) * p.H;
     float g = q36_gq_row_dot(p.tg, w + ulong(at.x) * p.rbg, row, p.H, tab) * p.sg[s];
-    float u = q36_gq_row_dot(p.tu, w + p.up + ulong(at.x) * p.rbu, row, p.H, tab) * p.su[s];
+    float u = q36_gq_row_dot(p.tu, us[s] + p.up + ulong(at.x) * p.rbu, row, p.H, tab) * p.su[s];
     float z = g / (1.f + exp(-g));
     h[ulong(choice) * p.I + at.x] = z * u;
 }
@@ -3238,13 +3247,13 @@ kernel void q36_expert_down_gq(device const float *h [[buffer(0)]],
 // as every lane reaches the shuffles.
 template <uint LPR>
 inline void q36_gate_up_gq_lanes(device const float *x, device float *h, constant q36_expert_gq_args &p,
-                                 device const uchar *w, uint choice, uint s, device const int *tab, uint tx,
-                                 ushort lane) {
+                                 device const uchar *w, device const uchar *wu, uint choice, uint s,
+                                 device const int *tab, uint tx, ushort lane) {
     uint lpr = LPR ? LPR : p.lpr, sh = ctz(lpr), i = (tx << (5 - sh)) + (lane >> sh), at = lane & (lpr - 1);
     uint ir = min(i, p.I - 1);
     device const float *row = x + ulong(choice / p.K) * p.H;
     float g = q36_gq_lanes_sum(q36_gqf_part(p.tg, w + ulong(ir) * p.rbg, row, p.H, at, lpr, tab), lpr);
-    float u = q36_gq_lanes_sum(q36_gqf_part(p.tu, w + p.up + ulong(ir) * p.rbu, row, p.H, at, lpr, tab), lpr);
+    float u = q36_gq_lanes_sum(q36_gqf_part(p.tu, wu + p.up + ulong(ir) * p.rbu, row, p.H, at, lpr, tab), lpr);
     if (i >= p.I || at) return;
     g *= p.sg[s];
     u *= p.su[s];
@@ -3254,7 +3263,8 @@ inline void q36_gate_up_gq_lanes(device const float *x, device float *h, constan
 
 template <uint LPR>
 inline void q36_down_gq_lanes(device const float *h, device float *y, constant q36_expert_gq_args &p,
-                              device const uchar *w, uint choice, uint s, device const int *tab, uint tx, ushort lane) {
+                              device const uchar *w, device const uchar *, uint choice, uint s, device const int *tab,
+                              uint tx, ushort lane) {
     uint lpr = LPR ? LPR : p.lpr, sh = ctz(lpr), o = (tx << (5 - sh)) + (lane >> sh), at = lane & (lpr - 1);
     device const uchar *wr = w + p.down + ulong(min(o, p.H - 1)) * p.rbd;
     float v = q36_gq_lanes_sum(q36_gqf_part(p.td, wr, h + ulong(choice) * p.I, p.I, at, lpr, tab), lpr);
@@ -3265,12 +3275,13 @@ inline void q36_down_gq_lanes(device const float *h, device float *y, constant q
 #define Q36_EXPERT_GQ_VEC(name, body, LPR, in, out) \
     kernel void name(device const float *in [[buffer(0)]], device const uint *pairs [[buffer(1)]], \
                      device float *out [[buffer(2)]], constant q36_expert_gq_args &p [[buffer(3)]], Q36_SLOTS, \
-                     device const int *tab [[buffer(12)]], uint2 tg [[threadgroup_position_in_grid]], \
+                     device const int *tab [[buffer(12)]], Q36_SLOTS_UP, uint2 tg [[threadgroup_position_in_grid]], \
                      ushort lane [[thread_index_in_simdgroup]]) { \
         if (tg.y >= p.n) return; \
         device const uchar *ws[8] = {w0, w1, w2, w3, w4, w5, w6, w7}; \
+        device const uchar *us[8] = {u0, u1, u2, u3, u4, u5, u6, u7}; \
         uint pair = pairs[p.first + tg.y], s = pair >> 28; \
-        body<LPR>(in, out, p, ws[s], pair & 0x0fffffffu, s, tab, tg.x, lane); \
+        body<LPR>(in, out, p, ws[s], us[s], pair & 0x0fffffffu, s, tab, tg.x, lane); \
     }
 Q36_EXPERT_GQ_VEC(q36_expert_gate_up_gq_vec, q36_gate_up_gq_lanes, 0, x, h)
 Q36_EXPERT_GQ_VEC(q36_expert_gate_up_gq_vec32, q36_gate_up_gq_lanes, 32, x, h)
@@ -3402,7 +3413,7 @@ inline void q36_gqe_down_store(device float *y, device const uint *pc, constant 
 }
 
 #define Q36_GU_GQ_WROW(cb, t) \
-    ((cb) ? w + p.up + ulong(min(o0 + sn + (t), p.I - 1)) * p.rbu : w + ulong(min(o0 + sn + (t), p.I - 1)) * p.rbg)
+    ((cb) ? wu + p.up + ulong(min(o0 + sn + (t), p.I - 1)) * p.rbu : w + ulong(min(o0 + sn + (t), p.I - 1)) * p.rbg)
 #define Q36_GU_GQ_WT(cb) ((cb) ? p.tu : p.tg)
 #define Q36_GU_GQ_XROW(r) (x + ulong((pc[r] & 0x0fffffffu) / p.K) * p.H)
 #define Q36_DN_GQ_WROW(cb, t) (w + p.down + ulong(min(o0 + 8 * (cb) + sn + (t), p.H - 1)) * p.rbd)
@@ -3417,6 +3428,7 @@ kernel void q36_expert_gate_up_gq_mm(device const float *x [[buffer(0)]],
                                      Q36_SLOTS,
                                      device const int *tab [[buffer(12)]],
                                      constant q36_expert_ranges &rg [[buffer(13)]],
+                                     Q36_SLOTS_UP,
                                      threadgroup float *shared [[threadgroup(0)]],
                                      uint3 tg [[threadgroup_position_in_grid]],
                                      ushort tid [[thread_index_in_threadgroup]],
@@ -3428,6 +3440,8 @@ kernel void q36_expert_gate_up_gq_mm(device const float *x [[buffer(0)]],
     if (nrb <= 4) return;                       // q36_expert_gate_up_gq_mm4's
     device const uchar *ws8[8] = {w0, w1, w2, w3, w4, w5, w6, w7};
     device const uchar *w = ws8[j0];
+    device const uchar *us8[8] = {u0, u1, u2, u3, u4, u5, u6, u7};
+    device const uchar *wu = us8[j0];
     device const uint *pc = pairs + p.first + rg.off[j0] + c0;
     const ushort2 pl = q36_lane_place(lane);
     const ushort sn = pl.x, sm = pl.y;
@@ -3447,6 +3461,7 @@ kernel void q36_expert_gate_up_gq_mm4(device const float *x [[buffer(0)]],
                                       Q36_SLOTS,
                                       device const int *tab [[buffer(12)]],
                                       constant q36_expert_ranges &rg [[buffer(13)]],
+                                      Q36_SLOTS_UP,
                                       uint3 tg [[threadgroup_position_in_grid]],
                                       ushort sg [[simdgroup_index_in_threadgroup]],
                                       ushort lane [[thread_index_in_simdgroup]]) {
@@ -3456,6 +3471,8 @@ kernel void q36_expert_gate_up_gq_mm4(device const float *x [[buffer(0)]],
     if (nrb > 4) return;
     device const uchar *ws8[8] = {w0, w1, w2, w3, w4, w5, w6, w7};
     device const uchar *w = ws8[j0];
+    device const uchar *us8[8] = {u0, u1, u2, u3, u4, u5, u6, u7};
+    device const uchar *wu = us8[j0];
     device const uint *pc = pairs + p.first + rg.off[j0] + c0;
     const ushort2 pl = q36_lane_place(lane);
     const ushort sn = pl.x, sm = pl.y;

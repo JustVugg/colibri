@@ -405,6 +405,17 @@ q36_tensor *q36_map_view_own(q36_map *m, size_t offset, size_t bytes) {
     return q36_map_window(m, offset & ~(m->page - 1), (offset + bytes + m->page - 1) & ~(m->page - 1), offset, bytes);
 }
 
+q36_tensor *q36_map_piece(q36_map *m, size_t offset, size_t bytes) {
+    if (!m || !bytes || offset > m->bytes || bytes > m->bytes - offset) return NULL;
+    size_t begin = offset & ~(m->page - 1), end = (offset + bytes + m->page - 1) & ~(m->page - 1);
+    if (end - begin > (size_t)g_device.maxBufferLength) return NULL;
+    @autoreleasepool {
+        id<MTLBuffer> w = [g_device newBufferWithBytesNoCopy:(void *)(m->base + begin) length:end - begin
+                                                     options:MTLResourceStorageModeShared deallocator:nil];
+        return w ? q36_tensor_make(w, offset - begin, bytes) : NULL;
+    }
+}
+
 void q36_map_free(q36_map *m) {
     if (!m) return;
     for (int i = 0; i < m->count; i++) m->window[i] = nil;
@@ -1610,11 +1621,16 @@ static int q36_experts_gq(int kernel, q36_tensor *out, uint64_t out_bytes, q36_t
                           int inter, int topk, const q36_gq_experts *t, int width) {
     uint64_t rbg = t ? q36_gq_row_bytes(t->gate, hidden) : 0, rbu = t ? q36_gq_row_bytes(t->up, hidden) : 0;
     uint64_t rbd = t ? q36_gq_row_bytes(t->down, inter) : 0;
+    int split = t && t->in_place;   /* gate in slots[], up and down in windows of their own */
     if (rows < 1 || topk < 1 || topk > 8 || !rbg || !rbu || !rbd || rbg > UINT32_MAX || rbu > UINT32_MAX ||
         rbd > UINT32_MAX || !q36_fits(out, out_bytes) || !q36_fits(in, in_bytes) ||
-        !q36_pairs_ok(pairs, first, n, slots, rows, topk, (rbg + rbu) * inter + rbd * hidden)) return 0;
-    for (int k = 0; k < 8; k++)
+        !q36_pairs_ok(pairs, first, n, slots, rows, topk, split ? rbg * inter : (rbg + rbu) * inter + rbd * hidden))
+        return 0;
+    for (int k = 0; k < 8; k++) {
         if (slots[k] && slots[k]->offset % 2) return 0;   /* the blocks' f16 fields are read as halves */
+        if (split && slots[k] && (!q36_fits(t->wu[k], rbu * inter) || !q36_fits(t->wd[k], rbd * hidden) ||
+                                  t->wu[k]->offset % 2 || t->wd[k]->offset % 2)) return 0;
+    }
     @autoreleasepool {
         /* fast mode: the lanes a row of q36_gqf_part (gate and up share a row's lanes) */
         int gate_up = kernel == K_EXPERT_GATE_UP_GQ;
@@ -1622,7 +1638,15 @@ static int q36_experts_gq(int kernel, q36_tensor *out, uint64_t out_bytes, q36_t
         if (gate_up && q36_gq_lanes(t->up, hidden) > lpr) lpr = q36_gq_lanes(t->up, hidden);
         q36_expert_gq_args a = {(uint32_t)hidden, (uint32_t)inter, (uint32_t)topk, (uint32_t)rows, (uint32_t)first,
                                 (uint32_t)n, (uint32_t)t->gate, (uint32_t)t->up, (uint32_t)t->down, (uint32_t)rbg,
-                                (uint32_t)rbu, (uint32_t)rbd, rbg * inter, (rbg + rbu) * inter, {0}, {0}, {0}, lpr};
+                                (uint32_t)rbu, (uint32_t)rbd, split ? 0 : rbg * inter, split ? 0 : (rbg + rbu) * inter,
+                                {0}, {0}, {0}, lpr};
+        /* slots 4..11: gate (and down for the down kernels); 14..21: up. A whole slot binds itself in both. */
+        q36_tensor *w4[8], *w14[8];
+        for (int k = 0; k < 8; k++) {
+            q36_tensor *own = slots[k] ? slots[k] : pairs;
+            w4[k] = split && slots[k] && !gate_up ? t->wd[k] : own;
+            w14[k] = split && slots[k] ? t->wu[k] : own;
+        }
         memcpy(a.sg, t->sg, sizeof a.sg);
         memcpy(a.su, t->su, sizeof a.su);
         memcpy(a.sd, t->sd, sizeof a.sd);
@@ -1639,7 +1663,8 @@ static int q36_experts_gq(int kernel, q36_tensor *out, uint64_t out_bytes, q36_t
             id<MTLComputeCommandEncoder> e = q36_encoder(mm4);
             q36_bind(e, in, 0); q36_bind(e, pairs, 1); q36_bind(e, out, 2);
             [e setBytes:&a length:sizeof(a) atIndex:3];
-            for (int k = 0; k < 8; k++) q36_bind(e, slots[k] ? slots[k] : pairs, (NSUInteger)(4 + k));
+            for (int k = 0; k < 8; k++) q36_bind(e, w4[k], (NSUInteger)(4 + k));
+            for (int k = 0; k < 8; k++) q36_bind(e, w14[k], (NSUInteger)(14 + k));
             [e setBuffer:g_gq_table offset:0 atIndex:12];
             [e setBytes:&rg length:sizeof(rg) atIndex:13];
             [e dispatchThreadgroups:MTLSizeMake(1, cols, 8) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -1656,7 +1681,8 @@ static int q36_experts_gq(int kernel, q36_tensor *out, uint64_t out_bytes, q36_t
         id<MTLComputeCommandEncoder> e = q36_encoder(kernel);
         q36_bind(e, in, 0); q36_bind(e, pairs, 1); q36_bind(e, out, 2);
         [e setBytes:&a length:sizeof(a) atIndex:3];
-        for (int k = 0; k < 8; k++) q36_bind(e, slots[k] ? slots[k] : pairs, (NSUInteger)(4 + k));
+        for (int k = 0; k < 8; k++) q36_bind(e, w4[k], (NSUInteger)(4 + k));
+        for (int k = 0; k < 8; k++) q36_bind(e, w14[k], (NSUInteger)(14 + k));
         [e setBuffer:g_gq_table offset:0 atIndex:12];
         if (!g_exact) {
             q36_groups(e, ((uint64_t)width + 32 / lpr - 1) / (32 / lpr), (uint64_t)n);

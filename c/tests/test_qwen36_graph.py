@@ -860,6 +860,26 @@ class Qwen36GraphTest(GraphRuns):
         self.assertIsNone(guessed_counts(x))
         self.assertEqual(x["logits"], self.run_engine(PROMPT, 6, EXACT, SMALL_CACHE)["logits"])
 
+    def test_experts_in_place(self):
+        """experts.qc read in place (QWEN36_EXPERTS_IN_PLACE, on by default): a line, and the layers, logits and text
+        of the experts copied into the cache's slots (=0) bit for bit, in exact and fast decode with a cache of 24
+        slots (a group's hits computed while its misses load), with fast experts, and with the MTP head, whose experts
+        come from the checkpoint into slots of their own; the line at exit counts the loads."""
+        self.graph()
+        if not CANONICAL:
+            self.skipTest("make -C c test-qwen36-graph METAL=1 sets QWEN36_CANONICAL_TOOL")
+        qc, off = self.experts_qc(), {"QWEN36_EXPERTS_IN_PLACE": "0"}
+        for envs in ((EXACT, SMALL_CACHE), (SMALL_CACHE,), (SMALL_CACHE, {"QWEN36_FAST_EXPERTS": "3"}),
+                     (EXACT, SMALL_CACHE, self.mtp_snap())):
+            copied = self.run_engine(PROMPT, 6, *envs, qc, off)
+            placed = self.run_engine(PROMPT, 6, *envs, qc)
+            self.assert_ran(placed, True)
+            self.assertIn("the GPU reads the routed experts in place", placed["stderr"])
+            self.assertNotIn("reads the routed experts in place", copied["stderr"])
+            self.assertRegex(placed["stderr"], r"read in place: \d+ loads found the expert's pages in memory")
+            for key in ("layers", "logits", "stdout"):
+                self.assertEqual(placed[key], copied[key], f"{envs}: {key}")
+
     def test_prefetch(self):
         """QWEN36_PREFETCH=1 with experts.qc: a line, guesses copied beside the cache and
         taken by their layer, none failed, and the output without it, byte for byte, in
@@ -874,7 +894,11 @@ class Qwen36GraphTest(GraphRuns):
         self.graph()
         if not CANONICAL:
             self.skipTest("make -C c test-qwen36-graph METAL=1 sets QWEN36_CANONICAL_TOOL")
-        qc, on, fast = self.experts_qc(), {"QWEN36_PREFETCH": "1"}, {"QWEN36_FAST_EXPERTS": "3"}
+        # the copies it makes are of slots that hold their bytes: the experts copied, not read in place
+        qc, on, fast = self.experts_qc(), {"QWEN36_PREFETCH": "1", "QWEN36_EXPERTS_IN_PLACE": "0"}, {"QWEN36_FAST_EXPERTS": "3"}
+        placed = self.run_engine(PROMPT, 2, SMALL_CACHE, qc, {"QWEN36_PREFETCH": "1"})
+        self.assert_ran(placed, True)
+        self.assertIn("QWEN36_PREFETCH=1 ignored: the experts are read in place", placed["stderr"])
 
         def copies(run, what):
             """The counts of a run with the option on: its line, copies taken, none failed."""
@@ -1471,6 +1495,26 @@ class Qwen36GgufGraphTest(GraphRuns):
         self.assertTrue(m and int(m.group(3)) > 0 and int(m.group(1)) < int(m.group(2)), forced["stderr"][-3000:])
         for key in ("layers", "logits", "stdout"):
             self.assertEqual(forced[key], plain[key], key)
+
+    def test_experts_in_place(self):
+        """A GGUF's routed experts read in place (QWEN36_EXPERTS_IN_PLACE, on by default), gate, up and down each in a
+        window of its own: a line, and the layers, logits and text of the experts copied into the cache's slots (=0) bit
+        for bit, in exact and fast decode with a cache of 24 slots (a group's hits computed while its misses load) and
+        in a fast prompt layer by layer, for the file's layout and for `coli import --mode copy`'s."""
+        self.graph()
+        packed = os.path.join(self.dir, "packed-in-place")
+        write_packed_copy(self.snap, packed)
+        off = {"QWEN36_EXPERTS_IN_PLACE": "0"}
+        for where in ({}, {"SNAP": packed}):
+            for prompt, n_new, envs in ((PROMPT, 6, (EXACT, G_SMALL_CACHE)), (PROMPT, 6, (G_SMALL_CACHE,)),
+                                        (long_text(2100), 2, (G_STREAM_CACHE, {"QWEN36_PROMPT_ROWS": "1024"}))):
+                copied = self.run_engine(prompt, n_new, *envs, where, off)
+                placed = self.run_engine(prompt, n_new, *envs, where)
+                self.assert_gguf(placed)
+                self.assertIn("the GPU reads the routed experts in place", placed["stderr"])
+                self.assertNotIn("reads the routed experts in place", copied["stderr"])
+                for key in ("layers", "logits", "stdout"):
+                    self.assertEqual(placed[key], copied[key], f"{where} {envs}: {key}")
 
     def test_packed_copy(self):
         """The layout of `coli import --mode copy`, an expert in one read: the layers, logits and text of the file it
