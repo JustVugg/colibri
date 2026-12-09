@@ -22,6 +22,7 @@ COLI_SETUP_HOME):
 It installs nothing system-wide. When a package is missing it prints the exact
 command for this system and lets the user run it.
 """
+import platform
 import http.client
 import json
 import os
@@ -849,6 +850,11 @@ def make_command(family, backend, tc, make_args=()):
             args.append("VK=1")
         if not any(arg.startswith("CUDA_ARCH=") for arg in make_args):
             args.append(f"CUDA_ARCH={os.environ.get('CUDA_ARCH') or 'native'}")
+    # qwen38 on Apple Silicon: built with its Metal layer (the prompt's matrix products and routed
+    # experts on the GPU, docs/qwen38.md; COLI_METAL=0 at run time keeps the CPU), so that a
+    # refresh keeps it instead of rebuilding a CPU engine over it
+    if family.id == "qwen38" and host_os() == "darwin" and platform.machine() == "arm64" and backend == "cpu":
+        args.append("METAL=1")
     args += list(make_args)
     if host_os() == "win32" and tc.get("msys2"):
         bash = os.path.join(tc["msys2"], "usr", "bin", "bash.exe")
