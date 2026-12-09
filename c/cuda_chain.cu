@@ -1917,10 +1917,12 @@ static int cc_attn_f2_go(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcB
         coli_launch(cc_attn_f2<128, 4, 64, true, KT>, fg, 128, cc_f2_smem_bytes<128, 4, 64, true>(), c->stream,
             fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, win, sk, so, ring, (const int *)nullptr);
     } else {   /* blocks of 32 keys where the card gives 66 KiB, else of 16 (49.5 KiB: a T4 gives 64) */
-        /* COLI_CUDA_ATTN_F2_NW8=32 or 16: eight warps a block, 128 rows (16 tokens at 8 query heads a kv head), each
-         * block of keys read once for twice the tokens of the four-warp block; keys in blocks of 32 (99 KiB) or 16 */
+        /* eight warps a block, 128 rows (16 tokens at 8 query heads a kv head), each block of keys read once for twice
+         * the tokens of the four-warp block, keys in blocks of 32 (99 KiB of shared memory) where the card gives it, else of
+         * 16: Qwen4's 10.6k-token prompt 2901 -> 3006 tok/s on an RTX PRO 4000 (its bits are not the four-warp kernel's,
+         * cuda-chain-check's references hold). COLI_CUDA_ATTN_F2_NW8=0 keeps four warps, 16 asks for blocks of 16 */
         static int nw8 = -1;
-        if (nw8 < 0) { const char *e = getenv("COLI_CUDA_ATTN_F2_NW8"); nw8 = e && *e ? atoi(e) : 0; }
+        if (nw8 < 0) { const char *e = getenv("COLI_CUDA_ATTN_F2_NW8"); nw8 = e && *e ? atoi(e) : 32; }
         if (nw8 && 128 % G == 0) {
             const int h = sizeof(KT) == 2;
             dim3 f8((unsigned)((p->S + 128 / G - 1) / (128 / G)), (unsigned)p->KVH);
@@ -4198,7 +4200,7 @@ static int cc_norm(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
         if (c->device_profile && ordinary.eps < 0.f) ordinary.eps = -ordinary.eps;
         static int wk = -1;   /* COLI_CUDA_NORM_WARP=0: a block a segment (cc_norm_k) */
         if (wk < 0) { const char *e = getenv("COLI_CUDA_NORM_WARP"); wk = !(e && *e == '0'); }
-        if (wk && p->D <= 8 * 256)
+        if (wk && p->D <= 8 * 256 && p->nseg >= 64)   /* a prompt's many segments; a decode step's few keep 256 threads each */
             coli_launch(cc_norm_wk, grid1((size_t)p->nseg, 8), 256, 0, c->stream, fp(x), fp(w), fpw(y), ordinary);
         else
             coli_launch(cc_norm_k, grid1((size_t)p->nseg, 1), 256, 0, c->stream, fp(x), fp(w), fpw(y), ordinary);
