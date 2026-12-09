@@ -29,8 +29,6 @@ void coli_vk_set_swiglu_limit(float limit) {}
 int coli_vk_set_vq2_books(const int8_t *a, const int8_t *b) { return 0; }
 void coli_vk_window_trunk_ask(void) {}
 void coli_vk_window_trunk_first(void) {}
-int vkc_ares_mix(VkcBuf *x, VkcBuf *blk, VkcBuf *prm, VkcBuf *y, const VkcAres *p) { return 0; }
-int vkc_ares_ready(void) { return 0; }
 int vkc_attn_block_rows(void) { return 0; }
 int vkc_attn_flash_rows(void) { return 0; }
 int vkc_attn_full(VkcBuf *qkv, VkcBuf *o, const VkcAttnFull *p) { return 0; }
@@ -95,5 +93,4 @@ void vkc_restart_if_lost(const char *engine) {}
 int vkc_route(VkcBuf *logits, VkcBuf *bias, VkcBuf *ids, VkcBuf *w, const VkcRoute *p) { return 0; }
 int vkc_route_ready(void) { return 0; }
 void vkc_set_places_room(size_t bytes) {}
-int vkc_situ(VkcBuf *g, VkcBuf *u, VkcBuf *y, const VkcSitu *p) { return 0; }
 int vkc_vae(VkcBuf *x, VkcBuf *o, VkcBuf *tab, const VkcVae *p) { return 0; }

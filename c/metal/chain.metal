@@ -1896,3 +1896,62 @@ kernel void vkc_mhc(device const float *x [[buffer(0)]], device const float *mx 
     else { for (int k = 0; k < H; k++) v += x[xb + k * D + d]; v = v / float(H); }
     y[p.y_off + s * p.y_row + d] = v;
 }
+
+// ---- chain_ares.comp: Kimi K3's AttnRes mix (mode 0: a row's softmax over its block snapshots and the prefix, scored
+// by the rms-normalized dot with the weight, the CPU's order) and SiTU (mode 1). Words as VkcAres / VkcSitu lay them.
+struct vkc_ares_args { int v[32]; };
+static inline float vkc_situ_tanh(float x) { return abs(x) < 0.000244140625f ? x : tanh(x); }
+kernel void vkc_ares(device const float *xv [[buffer(0)]], device const float *bv [[buffer(1)]],
+                     device const float *wv [[buffer(2)]], device float *yv [[buffer(3)]],
+                     constant vkc_ares_args &p [[buffer(15)]], uint3 wg [[threadgroup_position_in_grid]],
+                     uint3 nwg [[threadgroups_per_grid]], uint tidu [[thread_index_in_threadgroup]]) {
+    threadgroup float rms[256], rdt[256], sc[16];
+    const int tid = int(tidu);
+    if (p.v[0] != 0) {
+        int i = int(wg.x * 256u + tidu + wg.y * nwg.x * 256u);
+        if (i >= p.v[1]) return;
+        const float B1 = as_type<float>(p.v[11]), B2 = as_type<float>(p.v[12]);
+        float g = xv[p.v[4] + i], u = bv[p.v[6] + i];
+        float sg = 1.0f / (1.0f + exp(-g));
+        yv[p.v[9] + i] = B1 * vkc_situ_tanh(g / B1) * sg * B2 * vkc_situ_tanh(u / B2);
+        return;
+    }
+    const int S_ = p.v[1], D_ = p.v[2], NB = p.v[3], X_OFF = p.v[4], X_ROW = p.v[5], B_OFF = p.v[6], B_ROW = p.v[7];
+    const int W_OFF = p.v[8], Y_OFF = p.v[9], Y_ROW = p.v[10];
+    const float EPS = as_type<float>(p.v[11]);
+    int s = int(wg.x + wg.y * nwg.x);
+    if (s >= S_) return;
+    for (int e = 0; e <= NB; e++) {
+        bool blk = e < NB;
+        int base = blk ? B_OFF + s * B_ROW + e * D_ : X_OFF + s * X_ROW;
+        float ms = 0.0f, dt = 0.0f;
+        for (int d = tid; d < D_; d += 256) {
+            float x = blk ? bv[base + d] : xv[base + d];
+            ms += x * x;
+            dt += x * wv[W_OFF + d];
+        }
+        rms[tid] = ms; rdt[tid] = dt;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) { rms[tid] += rms[tid + off]; rdt[tid] += rdt[tid + off]; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0) sc[e] = rdt[0] / sqrt(rms[0] / float(D_) + EPS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        float m = sc[0];
+        for (int e = 1; e <= NB; e++) if (sc[e] > m) m = sc[e];
+        float sum = 0.0f;
+        for (int e = 0; e <= NB; e++) { sc[e] = exp(sc[e] - m); sum += sc[e]; }
+        for (int e = 0; e <= NB; e++) sc[e] /= sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int xb = X_OFF + s * X_ROW, bb = B_OFF + s * B_ROW, yb = Y_OFF + s * Y_ROW;
+    for (int d = tid; d < D_; d += 256) {
+        float a = 0.0f;
+        for (int e = 0; e < NB; e++) a += sc[e] * bv[bb + e * D_ + d];
+        a += sc[NB] * xv[xb + d];
+        yv[yb + d] = a;
+    }
+}

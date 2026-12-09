@@ -225,6 +225,12 @@ int main(void) {
         test_kda_rows(1, 32, 17, VKC_KDA_K3);
         printf("kda, mhc done (%d failed)\n", fails);
     }
+    if (!vkc_ares_ready()) { fails++; printf("FAIL: the AttnRes kernel did not load\n"); }
+    else {
+        test_ares(1, 128, 0); test_ares(3, 128, 1); test_ares(5, 300, 4); test_ares(2, 7168, 8); test_ares(4, 96, 15);
+        test_situ(1.f, 1.f); test_situ(4.f, 25.f);
+        printf("ares done (%d failed)\n", fails);
+    }
     mc_xb(10, COLI_VK_ACT_SWIGLU, 0.f, 3); mc_xb(108, COLI_VK_ACT_SWIGLU, 0.f, 3); mc_xb(108, COLI_VK_ACT_SWIGLU, 0.f, 11);
     mc_xb(108, COLI_VK_ACT_SWIGLU, 0.5f, 3); mc_xb(10, COLI_VK_ACT_SITU, 0.f, 3);
     printf("expert batch done (%d failed)\n", fails);

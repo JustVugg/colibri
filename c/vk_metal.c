@@ -890,3 +890,25 @@ int vkc_mhc(int mode, VkcBuf *x, VkcBuf *m, VkcBuf *hp, VkcBuf *prm, VkcBuf *y, 
     if (mode == 0) return p->S == 0 || q36_chain_run("vkc_mhc", bufs, 5, &pc, sizeof pc, (uint32_t)p->S, 1, 1, 256, 1, 1);
     return n == 0 || q36_chain_run("vkc_mhc", bufs, 5, &pc, sizeof pc, groups(n, 256), 1, 1, 256, 1, 1);
 }
+
+/* ---- Kimi K3's AttnRes mix and SiTU (chain_ares.comp) ------------------------------------------------------------ */
+int vkc_ares_ready(void) { return vkc_ready() && q36_chain_ready("vkc_ares"); }
+int vkc_ares_mix(VkcBuf *x, VkcBuf *blk, VkcBuf *prm, VkcBuf *y, const VkcAres *p) {
+    if (!vkc_ares_ready() || !x || !prm || !y || p->S < 0 || p->D < 1 || p->nb < 0 || p->nb > 15 || (p->nb > 0 && !blk) ||
+        y == x || y == blk) return 0;
+    if (p->S == 0) return 1;
+    int32_t pc[32] = {0};
+    memcpy(&pc[1], p, sizeof *p);
+    q36_tensor *bufs[4] = {x->t, p->nb > 0 ? blk->t : NULL, prm->t, y->t};
+    g_st.ops++;
+    return q36_chain_run("vkc_ares", bufs, 4, pc, sizeof pc, (uint32_t)p->S, 1, 1, 256, 1, 1);
+}
+int vkc_situ(VkcBuf *g, VkcBuf *u, VkcBuf *y, const VkcSitu *p) {
+    if (!vkc_ares_ready() || !g || !u || !y || p->n < 0) return 0;
+    if (p->n == 0) return 1;
+    int32_t pc[32] = {1, p->n, 0, 0, p->g_off, 0, p->u_off, 0, 0, p->y_off, 0, 0, 0};
+    memcpy(&pc[11], &p->b1, 4); memcpy(&pc[12], &p->b2, 4);
+    q36_tensor *bufs[4] = {g->t, u->t, NULL, y->t};
+    g_st.ops++;
+    return q36_chain_run("vkc_ares", bufs, 4, pc, sizeof pc, groups((uint64_t)p->n, 256), 1, 1, 256, 1, 1);
+}
