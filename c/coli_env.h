@@ -154,6 +154,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_BD_FLOAT", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_BD_HCM", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_BD_MMQ", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
+    {"COLI_CUDA_BD_SMALL", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_BD_TILE2", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_BD_TILES", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_BF16_GEMV",              CE_BOOL  , CE_HY4                                          , 0             , NULL},
@@ -169,8 +170,8 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_CHAIN_LANE_STAGE", CE_STR, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_LAYERS", CE_INT, CE_KIMI, 0, NULL},
     {"COLI_CUDA_CHAIN_LAYERWISE", CE_STR, CE_QWEN38, 0, NULL},
-    {"COLI_CUDA_CHAIN_LM_PIPE", CE_BOOL, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_LAYERWISE_ROWS", CE_INT, CE_QWEN38, 0, NULL},
+    {"COLI_CUDA_CHAIN_LM_PIPE", CE_BOOL, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_MOE", CE_STR, CE_INKLING | CE_QWEN | CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_MOE_GROUP", CE_BOOL, CE_QWEN38, 0, NULL},
     {"COLI_CUDA_CHAIN_MOE_ROWS", CE_BOOL, CE_INKLING, 0, NULL},
@@ -251,6 +252,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_MOE_STRIP", CE_INT, CE_QWEN, 0, NULL}, /* Down-projection strip width in columns. Requires a multiple of 256 below D. Default 0 disables strips. */
     {"COLI_CUDA_MOE_TILE128", CE_STR, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_MTP",                    CE_INT   , CE_COLIBRI                                      , 0             , NULL},
+    {"COLI_CUDA_MULTI", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_NORM256_FAST", CE_INT, CE_QWEN, 0, NULL}, /* In-place 256-wide normalization and RoPE fusion mode. Default 1. */
     {"COLI_CUDA_NORM_PLAIN", CE_STR, CE_QWEN, 0, NULL}, /* Use the ordinary normalization kernel when set to 1. */
     {"COLI_CUDA_NORM_SKIP_Y", CE_BOOL, CE_QWEN, 0, NULL}, /* Allows normalization to omit the float output when the caller requests quantized output only. Default on. */
