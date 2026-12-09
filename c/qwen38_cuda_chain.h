@@ -1576,6 +1576,7 @@ static int q38cc_shared(Q38CChain *ch, Model *m, Layer *l, int i, int n) {
 /* block = routed + sigmoid(gate) * shared (q38_moe's out), then hyper += inject x block (fused) */
 static int q38cc_moe_apply(Q38CChain *ch, Model *m, int n, CcBuf *routed) {
     Cfg *c = &m->c;
+    if (!cc_side_join()) return 0;   /* the shared expert's branch (q38cc_dm_route), where it had one */
     CcEw cb = {CC_EW_COMBINE_HC_APPLY, n * c->hc_width, c->hidden, c->hc_count, 1 | 2 | 4 | 8, 1,
                q38cc_ho(ch, c->hc_width), 0, 0, 0, 0, 1.f};
     if (cc_ew(q38cc_hb(ch), ch->inj_m, routed, ch->ds, ch->sgd, &cb)) return 1;
@@ -2722,9 +2723,19 @@ static int q38cc_hs_post(Q38CChain *ch, Model *m, int i, int n, unsigned v);
  * the host's share handed over right after the signal, before any later call of this recording,
  * to the pool's server (*posted 1) or to the host-share thread (hs, *posted 2); 0: the caller
  * serves *v */
+/* COLI_CUDA_CHAIN_SIDE (on): a decode step's or a verify's shared expert on a branch of its own (cc_side_begin),
+ * beside the router, the routes' copies and the routed experts; q38cc_moe_apply waits for it. The same kernels. */
+static int q38cc_side_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_SIDE"); on = !(e && *e == '0'); }
+    return on;
+}
 static int q38cc_dm_route(Q38CChain *ch, Model *m, Layer *l, int i, int n, unsigned *v, struct Q38CCSrv *sv, int hs, int *posted) {
     Cfg *c = &m->c; int H = c->hidden, E = c->experts, K = c->topk, io = i * ch->rows * K;
     CcRoute rp = {n, E, K, 0, 0, E, 0, 0, io, K, io, K, 1, 1, c->norm_topk ? 1 : 0, 1.f, 1.f, 0.f};
+    /* the shared expert reads mixed and writes hs, ds and sgd (gs, us), which nothing below touches */
+    const int side = q38cc_side_on() && cc_side_begin();
+    if (side && !(q38cc_shared(ch, m, l, i, n) && cc_side_end())) return 0;
     int ok = cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n) && cc_route(ch->lg, NULL, ch->dm_ids, ch->dm_w, &rp) &&
              cc_copy(ch->dm_idsd, io, ch->dm_ids, io, (size_t)n * K) && cc_copy(ch->dm_wd, io, ch->dm_w, io, (size_t)n * K);
     *v = 0;
@@ -2743,7 +2754,7 @@ static int q38cc_dm_route(Q38CChain *ch, Model *m, Layer *l, int i, int n, unsig
             *posted = 1;
         } else if (ok && posted && hs && q38cc_hs_post(ch, m, i, n, *v)) *posted = 2;
     }
-    return ok && q38cc_shared(ch, m, l, i, n);
+    return ok && (side || q38cc_shared(ch, m, l, i, n));
 }
 /* a prompt chunk's call on layer i's table, where the int4 pool's entries (planar blocks, Q38CChain.i4_pool) may
  * be: CcMoe.planar, which the f16 GEMMs read; never a decode step's (its table leaves them to the CPU) */

@@ -82,6 +82,9 @@ struct CcCtx {
     int f2_b3[2], f2_m3[2], f2_b6[2];   /* the same for its three- and six-warp kernels (12 query heads a kv head), [float16 cache] */
     int f2_w8[2], f2_w8m[2];   /* the eight-warp kernels' (128 rows a block; keys in blocks of 32, of 16), [float16 cache] */
     cudaStream_t stream;
+    /* side_begin .. side_end: the ops in between on side_st (forked off the frames' stream at side_f), the frames'
+     * stream back after them; side_join: the frames' stream waits for them (side_j) */
+    cudaStream_t side_st, side_main; cudaEvent_t side_f, side_j; int side_made, side_on, side_pend;
     cudaEvent_t ev; int ev_ok, ev_pending;
     cudaEvent_t mark_ev[2]; int mark_made;   /* cc_mark's two marks on the frames' stream */
     /* staging (cc_fetch): the copy stream, and for each of its two banks the copies' event and the
@@ -3682,6 +3685,12 @@ static void cc_shutdown(void) {
             }
             if (c->ev_ok) cudaEventDestroy(c->ev);
             if (c->mark_made) { cudaEventDestroy(c->mark_ev[0]); cudaEventDestroy(c->mark_ev[1]); c->mark_made = 0; }
+            if (c->side_made) {
+                if (c->side_on) c->stream = c->side_main;
+                if (!c->lost) cudaStreamSynchronize(c->side_st);
+                cudaEventDestroy(c->side_f); cudaEventDestroy(c->side_j); cudaStreamDestroy(c->side_st);
+                c->side_made = c->side_on = c->side_pend = 0;
+            }
             cudaStreamDestroy(c->stream);
             if (c->cs_ok) {
                 if (!c->lost) cudaStreamSynchronize(c->cs);
@@ -3812,9 +3821,11 @@ static int cc_begin(void) {
     g_st.frames++;
     return 1;
 }
+static int cc_side_join(void);
 static int cc_submit(int wait) {
     CcCtx *c = live();
     if (!c) return 0;
+    if (!cc_side_join()) return 0;   /* a frame ends with its side branch in */
     c->in_frame = 0;
     if (!cc_ok(c, cudaEventRecord(c->ev, c->stream), "frame event")) return 0;
     c->ev_pending = 1;
@@ -3845,9 +3856,46 @@ static int cc_mark(int k, int wait) {
     g_st.waits++; g_st.wait_ms += cc_now_ms() - t0;
     return ok;
 }
+/* ---- a side branch: ops that read what the frames' stream wrote before side_begin and write buffers nothing on it
+ * touches until side_join, run beside its ops (a decode step's shared expert beside its router and routed experts).
+ * The same kernels: the same bits. side_begin 0: not taken (the ops stay on the frames' stream). */
+static int cc_side_join(void);
+static int cc_side_begin(void) {
+    CcCtx *c = live();
+    if (!c || c->side_on || c->side_pend) return 0;
+    if (!c->side_made) {
+        if (cudaStreamCreateWithFlags(&c->side_st, cudaStreamNonBlocking) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+        if (cudaEventCreateWithFlags(&c->side_f, cudaEventDisableTiming) != cudaSuccess) { (void)cudaGetLastError(); cudaStreamDestroy(c->side_st); return 0; }
+        if (cudaEventCreateWithFlags(&c->side_j, cudaEventDisableTiming) != cudaSuccess) {
+            (void)cudaGetLastError(); cudaEventDestroy(c->side_f); cudaStreamDestroy(c->side_st); return 0;
+        }
+        c->side_made = 1;
+    }
+    cc_flush_norm(c);   /* a deferred norm goes on the frames' stream, before the fork */
+    if (!cc_ok(c, cudaEventRecord(c->side_f, c->stream), "side fork") || !cc_ok(c, cudaStreamWaitEvent(c->side_st, c->side_f, 0), "side wait")) return 0;
+    c->side_main = c->stream; c->stream = c->side_st; c->side_on = 1;
+    return 1;
+}
+static int cc_side_end(void) {
+    CcCtx *c = cur();
+    if (!c || !c->side_on) return 1;
+    cc_flush_norm(c);
+    const int ok = cc_ok(c, cudaEventRecord(c->side_j, c->side_st), "side end");
+    c->stream = c->side_main; c->side_on = 0; c->side_pend = ok;
+    return ok;
+}
+static int cc_side_join(void) {
+    CcCtx *c = cur();
+    if (!c) return 0;
+    if (c->side_on && !cc_side_end()) return 0;
+    if (!c->side_pend) return 1;
+    c->side_pend = 0;
+    return cc_ok(c, cudaStreamWaitEvent(c->stream, c->side_j, 0), "side join");
+}
 static int cc_finish(void) {
     CcCtx *c = live();
     if (!c) return 0;
+    if (!cc_side_join()) return 0;
     double t0 = cc_now_ms();
     int ok = cc_ok(c, cudaStreamSynchronize(c->stream), "finish");
     if (ok && c->cs_ok) ok = cc_ok(c, cudaStreamSynchronize(c->cs), "finish copies");
@@ -6040,5 +6088,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_mark,
     cc_matmul_multi,
     cc_buf_view,
+    cc_side_begin, cc_side_end, cc_side_join,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

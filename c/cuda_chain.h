@@ -642,6 +642,13 @@ typedef struct ColiCudaChainOps {
     /* buf_view: a device buffer over bytes at dev (256-aligned) the caller owns on the chain's device, zeroed; cc_free
      * leaves the memory (a carved part of the expert tier's arena: qwen38's K/V mirrors as the context grows) */
     CcBuf *(*buf_view)(void *dev, size_t bytes);
+    /* side_begin .. side_end: the ops recorded in between run beside the frame's (a stream forked off it), reading
+     * what came before side_begin and writing buffers nothing touches until side_join, when the frame's ops wait for
+     * them (a frame's submit and finish join too). The same kernels, the same bits. side_begin 0: not taken, the ops
+     * stay in line; side_end and side_join 0: a failure */
+    int (*side_begin)(void);
+    int (*side_end)(void);
+    int (*side_join)(void);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -686,6 +693,13 @@ static inline CcBuf *cc_buf_view(void *dev, size_t bytes) {
     const ColiCudaChainOps *o = cc_ops();
     return o && o->size >= offsetof(ColiCudaChainOps, buf_view) + sizeof o->buf_view && o->buf_view ? o->buf_view(dev, bytes) : NULL;
 }
+static inline int cc_side_ready(void) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, side_join) + sizeof o->side_join && o->side_begin && o->side_end && o->side_join;
+}
+static inline int cc_side_begin(void) { return cc_side_ready() ? cc_ops()->side_begin() : 0; }
+static inline int cc_side_end(void) { return cc_side_ready() ? cc_ops()->side_end() : 1; }
+static inline int cc_side_join(void) { return cc_side_ready() ? cc_ops()->side_join() : 1; }
 static inline int cc_matmul(ColiCudaTensor *w, CcBuf *x, size_t xo, CcBuf *y, size_t yo, int S) { const ColiCudaChainOps *t = cc_ops(); return t ? t->matmul(w, x, xo, y, yo, S) : 0; }
 /* n matmuls of the same x in one launch where the backend takes them (cc's matmul_multi), else one by one: the same
  * bits either way */
