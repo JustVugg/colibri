@@ -2114,6 +2114,9 @@ static void q38_report_request_split(const Model *m,const Q38ReqClock *clk,const
     Q38Timers prefill=q38_tm_delta(&clk->prefill_timers,&clk->timers);
     Q38Timers decode=q38_tm_delta(&m->timers,&clk->prefill_timers);
     q38_tm_report_bank(&prefill,"request prefill");
+#ifdef Q38_METAL
+    q38m_report();
+#endif
     q38_tm_report_bank(&decode,"request decode");   /* ms/forward here = per decode step */
     QtCounters now,tier[2];int tier_on=qt_counters(&now);
     tier[0]=q38_qt_delta(&clk->prefill_qt,&clk->qt);tier[1]=q38_qt_delta(&now,&clk->prefill_qt);
