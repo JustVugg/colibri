@@ -2224,10 +2224,11 @@ static int bd_gemv_multi_t(BdMulti P, const bd_u32 *tab, const float *x, int I, 
     if (sm > smem_max) return 0;
     int most = 0;
     for (int k = 0; k < P.n; k++) most = P.O[k] > most ? P.O[k] : most;
-    /* COLI_CUDA_MULTI_SPLIT (on): rows few and wide enough that a warp each leaves the card waiting (a row's warps
-     * 512 or fewer, eight steps a lane or more), four warps a row (bd_gemv_i8_mks: their own bits, every S alike) */
+    /* COLI_CUDA_MULTI_SPLIT=1: rows few and wide enough that a warp each leaves the card waiting (a row's warps 512 or
+     * fewer, eight steps a lane or more), four warps a row (bd_gemv_i8_mks: their own bits, every S alike). Off: Qwen4's
+     * HC down on an RTX PRO 4000 SFF came out even (T(1) 11.2 ms either way, a verify's 2 rows 1.21 against 1.23) */
     static int split = -1;
-    if (split < 0) { const char *e = getenv("COLI_CUDA_MULTI_SPLIT"); split = !(e && *e == '0'); }
+    if (split < 0) { const char *e = getenv("COLI_CUDA_MULTI_SPLIT"); split = e && *e == '1'; }
     const int split_on = split && most * lpr / 32 <= 8 * 64 && I / 32 / lpr >= 8;
     /* past BD_GEMV_NR rows (a lookup's verify, up to 8) only the split form: its bits for every S, as the GEMV's are the
      * multi launch's elsewhere */
