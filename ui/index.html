@@ -277,6 +277,10 @@ code.inl{font-family:var(--mono);font-size:.86em;padding:2px 6px;border-radius:6
 .msg-actions .btn-icon{width:32px;height:32px}
 .notice{display:flex;gap:10px;align-items:flex-start;padding:10px 14px;border:1px dashed var(--line);border-radius:12px;font-size:13px;color:var(--ink-muted)}
 .notice b{color:var(--ink-soft)}
+.lostnote{max-width:930px;margin:0 auto 8px;background:var(--surface);color:var(--ink-soft)}
+.lostnote[hidden]{display:none}
+.lostnote__text{flex:1}
+.imglost{display:flex;align-items:center;gap:8px;max-width:240px;padding:10px 12px;margin-bottom:8px;border:1px dashed var(--line);border-radius:10px;font-size:12.5px;color:var(--ink-muted)}
 .trunc{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 9px;border-radius:999px;background:var(--warn-tint);color:var(--warn-text);font-size:12px;font-weight:700;cursor:help;align-self:flex-start}
 .imgturn{display:flex;flex-direction:column;gap:10px;max-width:560px}
 .imgturn canvas{width:100%;aspect-ratio:1;border-radius:14px;border:1px solid var(--line);image-rendering:auto;background:var(--surface-2)}
@@ -667,6 +671,7 @@ a.cite{display:inline-grid;place-items:center;min-width:17px;height:17px;padding
     </div>
 
     <div class="dock">
+      <div class="notice lostnote" id="lostNote" role="status" hidden><svg class="ic ic--sm"><use href="#i-layers"/></svg><span class="lostnote__text"></span><button class="btn-icon" title="Chiudi"><svg class="ic ic--xs"><use href="#i-x"/></svg></button></div>
       <div class="composer-chips" id="cchips"></div>
       <div class="composer-wrap" id="cwrap">
         <div class="mascot" id="mascot" aria-label="Colibrì, la mascotte. Cliccalo o trascinalo." role="img">
@@ -1041,37 +1046,55 @@ Object.assign(I18N["en"], {
   "Allega una sola immagine PNG, JPEG o WebP.": "Attach one PNG, JPEG or WebP image.",
   "Descrivi la modifica da fare.": "Describe the edit you want.",
   "Allega di nuovo l’immagine per questo modello.": "Attach the image again for this model.",
-  "Impossibile leggere l’immagine.": "Could not read the image."
+  "Impossibile leggere l’immagine.": "Could not read the image.",
+  "La memoria del browser è piena: alcune immagini, a partire dalle chat più vecchie, non ci saranno più dopo aver ricaricato la pagina. Salva ora quello che ti serve.": "The browser's storage is full: some pictures, starting with the oldest chats, will be gone after you reload the page. Save what you need now.",
+  "La memoria del browser è piena: alcune chat non ci saranno più dopo aver ricaricato la pagina. Salva ora quello che ti serve.": "The browser's storage is full: some chats will be gone after you reload the page. Save what you need now.",
+  "Immagine non più salvata in questo browser": "Picture no longer saved in this browser"
 });
 Object.assign(I18N["de"], {
   "Allega una sola immagine PNG, JPEG o WebP.": "Hänge ein einzelnes PNG-, JPEG- oder WebP-Bild an.",
   "Descrivi la modifica da fare.": "Beschreibe die gewünschte Änderung.",
   "Allega di nuovo l’immagine per questo modello.": "Hänge das Bild für dieses Modell erneut an.",
-  "Impossibile leggere l’immagine.": "Das Bild konnte nicht gelesen werden."
+  "Impossibile leggere l’immagine.": "Das Bild konnte nicht gelesen werden.",
+  "La memoria del browser è piena: alcune immagini, a partire dalle chat più vecchie, non ci saranno più dopo aver ricaricato la pagina. Salva ora quello che ti serve.": "Der Browserspeicher ist voll: Einige Bilder, beginnend mit den ältesten Chats, sind nach dem Neuladen der Seite weg. Sichere jetzt, was du brauchst.",
+  "La memoria del browser è piena: alcune chat non ci saranno più dopo aver ricaricato la pagina. Salva ora quello che ti serve.": "Der Browserspeicher ist voll: Einige Chats sind nach dem Neuladen der Seite weg. Sichere jetzt, was du brauchst.",
+  "Immagine non più salvata in questo browser": "Bild nicht mehr in diesem Browser gespeichert"
 });
 Object.assign(I18N["pt-BR"], {
   "Allega una sola immagine PNG, JPEG o WebP.": "Anexe uma única imagem PNG, JPEG ou WebP.",
   "Descrivi la modifica da fare.": "Descreva a alteração desejada.",
   "Allega di nuovo l’immagine per questo modello.": "Anexe a imagem novamente para este modelo.",
-  "Impossibile leggere l’immagine.": "Não foi possível ler a imagem."
+  "Impossibile leggere l’immagine.": "Não foi possível ler a imagem.",
+  "La memoria del browser è piena: alcune immagini, a partire dalle chat più vecchie, non ci saranno più dopo aver ricaricato la pagina. Salva ora quello che ti serve.": "O armazenamento do navegador está cheio: algumas imagens, a começar pelos chats mais antigos, não estarão mais lá depois de recarregar a página. Salve agora o que você precisa.",
+  "La memoria del browser è piena: alcune chat non ci saranno più dopo aver ricaricato la pagina. Salva ora quello che ti serve.": "O armazenamento do navegador está cheio: alguns chats não estarão mais lá depois de recarregar a página. Salve agora o que você precisa.",
+  "Immagine non più salvata in questo browser": "Imagem não está mais salva neste navegador"
 });
 Object.assign(I18N["id"], {
   "Allega una sola immagine PNG, JPEG o WebP.": "Lampirkan satu gambar PNG, JPEG, atau WebP.",
   "Descrivi la modifica da fare.": "Jelaskan perubahan yang diinginkan.",
   "Allega di nuovo l’immagine per questo modello.": "Lampirkan ulang gambar untuk model ini.",
-  "Impossibile leggere l’immagine.": "Gambar tidak dapat dibaca."
+  "Impossibile leggere l’immagine.": "Gambar tidak dapat dibaca.",
+  "La memoria del browser è piena: alcune immagini, a partire dalle chat più vecchie, non ci saranno più dopo aver ricaricato la pagina. Salva ora quello che ti serve.": "Penyimpanan browser penuh: sebagian gambar, mulai dari chat paling lama, akan hilang setelah halaman dimuat ulang. Simpan sekarang yang kamu perlukan.",
+  "La memoria del browser è piena: alcune chat non ci saranno più dopo aver ricaricato la pagina. Salva ora quello che ti serve.": "Penyimpanan browser penuh: sebagian chat akan hilang setelah halaman dimuat ulang. Simpan sekarang yang kamu perlukan.",
+  "Immagine non più salvata in questo browser": "Gambar tidak lagi tersimpan di browser ini"
 });
 Object.assign(I18N["zh-CN"], {
   "Allega una sola immagine PNG, JPEG o WebP.": "请添加一张 PNG、JPEG 或 WebP 图片。",
   "Descrivi la modifica da fare.": "请描述你想怎样修改这张图。",
   "Allega di nuovo l’immagine per questo modello.": "切换模型后，请重新添加图片。",
-  "Impossibile leggere l’immagine.": "无法读取图片。"
+  "Impossibile leggere l’immagine.": "无法读取图片。",
+  "La memoria del browser è piena: alcune immagini, a partire dalle chat più vecchie, non ci saranno più dopo aver ricaricato la pagina. Salva ora quello che ti serve.": "浏览器存储已满：重新加载页面后，部分图片将不再保留，从最早的聊天开始。请现在保存你需要的内容。",
+  "La memoria del browser è piena: alcune chat non ci saranno più dopo aver ricaricato la pagina. Salva ora quello che ti serve.": "浏览器存储已满：重新加载页面后，部分聊天将不再保留。请现在保存你需要的内容。",
+  "Immagine non più salvata in questo browser": "此图片已不再保存在这个浏览器中"
 });
 Object.assign(I18N["zh-TW"], {
   "Allega una sola immagine PNG, JPEG o WebP.": "請附上一張 PNG、JPEG 或 WebP 圖片。",
   "Descrivi la modifica da fare.": "請描述你想怎麼修改這張圖。",
   "Allega di nuovo l’immagine per questo modello.": "切換模型後，請重新附上圖片。",
-  "Impossibile leggere l’immagine.": "無法讀取圖片。"
+  "Impossibile leggere l’immagine.": "無法讀取圖片。",
+  "La memoria del browser è piena: alcune immagini, a partire dalle chat più vecchie, non ci saranno più dopo aver ricaricato la pagina. Salva ora quello che ti serve.": "瀏覽器儲存空間已滿：重新載入頁面後，部分圖片將不再保留，從最早的聊天開始。請現在儲存你需要的內容。",
+  "La memoria del browser è piena: alcune chat non ci saranno più dopo aver ricaricato la pagina. Salva ora quello che ti serve.": "瀏覽器儲存空間已滿：重新載入頁面後，部分聊天將不再保留。請現在儲存你需要的內容。",
+  "Immagine non più salvata in questo browser": "這張圖片已不再保存在這個瀏覽器中"
 });
 let LANG=(()=>{const q=new URLSearchParams(location.search).get('lang');if(q&&LANGS[q])return q;if(ST.lang&&LANGS[ST.lang])return ST.lang;
   const n=(navigator.language||'en').toLowerCase();return Object.keys(LANGS).find(k=>k.toLowerCase()===n)||Object.keys(LANGS).find(k=>k.split('-')[0]===n.split('-')[0])||'en'})();
@@ -1204,7 +1227,40 @@ popToggle($('#exportBtn'),$('#exportPop'));popToggle($('#plusBtn'),$('#plusPop')
 /* ================================================= conversations (kept in this browser) */
 let CONVS=load('colibri.local.convs')||[],cur=null,busy=false,stopFlag=false,abortCtl=null,phase='idle';
 const ta=$('#prompt'),send=$('#send'),thread=$('#thread'),stage=$('#stage'),chips=$('#cchips');
-function saveConvs(){let list=CONVS.slice(0,100);while(list.length&&!save('colibri.local.convs',list))list=list.slice(0,Math.floor(list.length*.7));if(list.length)return;const ids=new Set(CONVS.map(c=>c.id)),old=load('colibri.local.convs'),kept=Array.isArray(old)?old.filter(c=>c&&ids.has(c.id)):[];if(!kept.length||!save('colibri.local.convs',kept))try{localStorage.removeItem('colibri.local.convs')}catch(e){}}
+/* The browser keeps a few MB for the conversations. When the list does not fit, the stored copy
+   loses as little as possible: first pictures, one at a time, the oldest first (the oldest
+   conversation's, the open one's last; the thread shows a placeholder), then whole conversations,
+   oldest first, never the open one. Each try measures the real list, and the fewest steps that fit
+   are kept. CONVS keeps everything while the page is open, and a notice says what a reload loses. */
+function picCount(c){return c.messages.reduce((n,m)=>n+(m.images?.length||0)+(m.image?1:0),0)}
+/* c without its first n pictures, in the order they were added */
+function noPics(c,n){return {...c,messages:c.messages.map(m=>{const k=Math.min(n,m.images?.length||0),img=!!m.image&&n>k;n-=k+img;
+  if(!k&&!img)return m;const r={...m};if(k){r.images=m.images.slice(k);r.imagesLost=k}if(img){delete r.image;r.imageLost=true}return r})}}
+function saveConvs(){const K='colibri.local.convs',all=CONVS.slice(0,100),open=all.indexOf(cur);
+  const others=[...all.keys()].filter(i=>i!==open).reverse();   /* oldest first */
+  const steps=[...others,open].filter(i=>i>=0).flatMap(i=>Array(picCount(all[i])).fill({i,drop:false})).concat(others.map(i=>({i,drop:true})));
+  const at=k=>{const l=all.slice(),pics=new Map();
+    for(const {i,drop} of steps.slice(0,k))if(drop)l[i]=null;else pics.set(i,(pics.get(i)||0)+1);
+    for(const [i,n] of pics)if(l[i])l[i]=noPics(l[i],n);return l.filter(Boolean)};
+  /* the fewest steps that fit, never down to an empty list: that would wipe what is stored */
+  const last=open>=0?steps.length:steps.length-1;let fit=-1;
+  if(last>=0&&save(K,at(0)))fit=0;
+  else for(let lo=1,hi=last;lo<=hi;){const k=(lo+hi)>>1;if(save(K,at(k))){fit=k;hi=k-1}else lo=k+1}
+  if(fit>=0){noteLost(steps.slice(0,fit).some(s=>s.drop)?2:fit?1:0);return}
+  /* nothing fits, or the storage refuses: the stored list keeps only the conversations still in CONVS */
+  const ids=new Set(CONVS.map(c=>c.id)),old=load(K),kept=Array.isArray(old)?old.filter(c=>c&&ids.has(c.id)):[];
+  if(!kept.length||!save(K,kept))try{localStorage.removeItem(K)}catch(e){}
+  noteLost(all.length?2:0)}   /* what CONVS holds now is not stored, whatever older copy is kept */
+/* What a reload will lose, said while the page still holds it: 1 some pictures, 2 whole
+   conversations. Once a session, and again only when it gets worse. No counts: the next turn
+   can drop more. The text goes in as Italian, like the rest of the page, for I18N to translate. */
+function noteLost(level){if(!level||level<=(noteLost.level||0))return;noteLost.level=level;
+  const n=$('#lostNote');n.querySelector('.lostnote__text').textContent=level>1
+    ?'La memoria del browser è piena: alcune chat non ci saranno più dopo aver ricaricato la pagina. Salva ora quello che ti serve.'
+    :'La memoria del browser è piena: alcune immagini, a partire dalle chat più vecchie, non ci saranno più dopo aver ricaricato la pagina. Salva ora quello che ti serve.';
+  n.hidden=false}
+$('#lostNote button').onclick=()=>{$('#lostNote').hidden=true};
+function lostPic(){return `<div class="imglost"><svg class="ic ic--sm"><use href="#i-image"/></svg>${esc(tr('Immagine non più salvata in questo browser'))}</div>`}
 function newConv(){cur={id:Date.now().toString(36)+Math.random().toString(36).slice(2,6),title:'Nuova chat',t:Date.now(),messages:[]};renderThread();renderConvList();$('#topTitle').textContent='Nuova chat';app.dataset.preview='closed'}
 function dayLabel(t){const d=new Date(t),n=new Date();const a=new Date(n.getFullYear(),n.getMonth(),n.getDate()).getTime();if(t>=a)return 'Oggi';if(t>=a-864e5)return 'Ieri';return 'Prima'}
 function renderConvList(){const q=($('#navSearch').value||'').toLowerCase();let html='',last='';
@@ -1622,6 +1678,7 @@ function asstInner(msg,last,live){const arts=[];let h='';CITE=msg.sources||null;
   if(msg.drawing)h+=`<div class="status-line"><span class="dots"><i></i><i></i><i></i></span>${tr('Disegna l\'immagine')}</div>`;
   if(msg.image){const f=msg.imageInfo||{},png=PNGS.get(msg),bits=[];if(f.width&&f.height)bits.push(f.width+'×'+f.height);if(f.seed!=null)bits.push('seed '+f.seed);if(f.steps)bits.push(f.steps+' '+tr('passi'));if(f.secs)bits.push(fmt(f.secs)+' s');
     h+=`<figure class="genimg"><img src="${esc(msg.image)}" alt="${esc(tr('Immagine generata'))}"><figcaption>${bits.map(esc).join(' · ')}<a href="${esc(png||msg.image)}" download="colibri-${f.seed!=null?esc(String(f.seed)):'image'}.${png?'png':'jpg'}">${tr('Scarica')}</a></figcaption></figure>`}
+  if(msg.imageLost)h+=lostPic();
   if(live&&!msg.content&&!msg.reasoning)h+=`<div class="status-line"><span class="dots"><i></i><i></i><i></i></span>${phase==='queued'?'In coda':'Legge il prompt'}</div>`;
   h+=`<div class="md">${md(msg.content||'',arts)}${live&&msg.content?'<span class="caret"></span>':''}</div>`;
   arts.forEach((code,k)=>{h+=`<div class="artifact-card"><span class="filetag">HTML</span><span class="artifact-card__text"><b>pagina${arts.length>1?'-'+(k+1):''}.html</b><small>${nf(Math.round(code.length/102.4)/10)} KB</small></span><button class="openbtn" data-art="${k}">Apri</button></div>`});
@@ -1652,7 +1709,7 @@ thread.addEventListener('toggle',e=>{const det=e.target;if(!det.classList||!det.
   const auto=live?ST.thinkOpenLive:false;if(msg.thinkOpen===undefined&&det.open===auto)return;
   msg.thinkOpen=det.open;if(live){ST.thinkOpenLive=det.open;saveST()}else saveConvs()},true);
 function msgNode(msg,i){const n=document.createElement('div');
-  if(msg.role==='user'){n.className='msg-user';n.innerHTML=((msg.docs||[]).length?'<div class="msgdocs">'+msg.docs.map(d=>`<span class="msgdoc" title="${esc(docLabel(d))}"><svg class="ic ic--xs"><use href="#i-file"/></svg>${esc(d.name)}</span>`).join('')+'</div>':'')+(msg.images||[]).map(s=>`<img class="msgimg" src="${s}" alt="Immagine allegata">`).join('')+esc(msg.content||'')}
+  if(msg.role==='user'){n.className='msg-user';n.innerHTML=((msg.docs||[]).length?'<div class="msgdocs">'+msg.docs.map(d=>`<span class="msgdoc" title="${esc(docLabel(d))}"><svg class="ic ic--xs"><use href="#i-file"/></svg>${esc(d.name)}</span>`).join('')+'</div>':'')+lostPic().repeat(msg.imagesLost||0)+(msg.images||[]).map(s=>`<img class="msgimg" src="${s}" alt="Immagine allegata">`).join('')+esc(msg.content||'')}
   else{n.className='msg-asst';const r=asstInner(msg,i===cur.messages.length-1,false);n.innerHTML=r.html;n._arts=r.arts}
   n.dataset.i=i;return n}
 function renderThread(){thread.innerHTML='';cur.messages.forEach((m,i)=>thread.appendChild(msgNode(m,i)));app.dataset.chat=cur.messages.length?'on':'off';renderMeta()}
@@ -1750,7 +1807,8 @@ function setPill(s,text){$('#pill').dataset.s=s;$('#pillText').textContent=text}
 /* a user turn with documents: their text first, each with its name, then what the user wrote */
 function msgText(m){if(!m.docs||!m.docs.length)return m.content||'';
   return m.docs.map(d=>'Attached document "'+d.name+'"'+(d.pages?' ('+d.pages+(d.pages===1?' page':' pages')+')':'')+':\n\n'+(d.text||'(no text: the pages are attached as images)')).join('\n\n---\n\n')+'\n\n---\n\n'+(m.content||'')}
-function apiMsg(m){const t=msgText(m);const base={role:m.role,content:m.images&&m.images.length&&readsImages()?[...(t?[{type:'text',text:t}]:[]),...m.images.map(u=>({type:'image_url',image_url:{url:u}}))]:t};
+/* pictures the browser could not keep: the model is told they were there */
+function apiMsg(m){const t=(m.imagesLost?`[${m.imagesLost===1?'A picture attached here is':m.imagesLost+' pictures attached here are'} no longer available.]\n\n`:'')+msgText(m);const base={role:m.role,content:m.images&&m.images.length&&readsImages()?[...(t?[{type:'text',text:t}]:[]),...m.images.map(u=>({type:'image_url',image_url:{url:u}}))]:t};
   if(m.role==='assistant'&&m.reasoning&&m.reasoning.trim())base.reasoning_content=m.reasoning;return base}
 async function submit(){let v=ta.value.trim();if((!v&&!pending.length&&!pdocs.length)||busy)return;
   if(readingPictures){say('Sto leggendo...');return}
@@ -1786,6 +1844,8 @@ const PNGS=new WeakMap();
 function toJpeg(src){return new Promise(res=>{const im=new Image();im.onload=()=>{try{const c=document.createElement('canvas');c.width=im.naturalWidth;c.height=im.naturalHeight;c.getContext('2d').drawImage(im,0,0);res(c.toDataURL('image/jpeg',.9))}catch(e){res(src)}};im.onerror=()=>res(src);im.src=src})}
 function validImageTurn(u){
   const refs=u.images||[];
+  /* an edit whose picture the browser could not keep: not redrawn from the prompt alone */
+  if(!refs.length&&u.imagesLost){say('Allega di nuovo l’immagine per questo modello.');return false}
   if(!refs.length)return true;
   if(pictureMode()!=='edit'){say('Questo modello non legge immagini.');return false}
   if(refs.length!==1){say('Allega una sola immagine PNG, JPEG o WebP.');return false}
