@@ -801,3 +801,53 @@ int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const Vkc
 }
 #define VKC_MLA_OK() vkc_mla_ready()
 #include "vk_mla_layer.h"
+
+/* ---- a DSA lightning indexer's selection (chain_dsa.comp): past 32 positions (pools) the scores on a grid first, as
+ * Vulkan's (the same bits) ----------------------------------------------------------------------------------- */
+int vkc_dsa_select(VkcBuf *iq, VkcBuf *hw, VkcBuf *keys, VkcBuf *sc, VkcBuf *sel, const VkcDsa *p) {
+    if (!vkc_mla_ready() || !q36_chain_ready("vkc_dsa") || !iq || !hw || !keys || !sc || !sel || p->S < 1 || p->S > 65535 ||
+        p->IH < 1 || p->IH > 64 || p->ID < 1 || p->IH * p->ID > 4096 || p->topk < 1 || p->pos_base < 0 ||
+        p->sc_row < p->pos_base + p->S || p->sel_row < 1 + (p->topk < p->pos_base + p->S ? p->topk : p->pos_base + p->S))
+        return 0;
+    int32_t pc[32] = {0};
+    memcpy(&pc[1], p, sizeof *p);   /* VkcDsa: words 1-16, scored at 17 */
+    q36_tensor *bufs[5] = {iq->t, hw->t, keys->t, sc->t, sel->t};
+    int nk = p->pos_base + p->S;
+    g_st.ops++;
+    if (nk > p->topk && nk >= 32) {
+        pc[0] = 3;
+        int P = 256 / p->IH > 0 ? 256 / p->IH : 1;
+        if (!q36_chain_run("vkc_dsa", bufs, 5, pc, sizeof pc, (uint32_t)((nk + P - 1) / P), (uint32_t)p->S, 1, 256, 1, 1)) return 0;
+        pc[0] = 0; pc[17] = 1;
+    }
+    return q36_chain_run("vkc_dsa", bufs, 5, pc, sizeof pc, (uint32_t)p->S, 1, 1, 256, 1, 1);
+}
+int vkc_dsa_pool_keys(VkcBuf *keys, VkcBuf *gates, VkcBuf *prm, VkcBuf *pk, const VkcDsaPool *p) {
+    if (!vkc_mla_ready() || !q36_chain_ready("vkc_dsa") || p->np < 0 || p->pool < 1 || p->p0 < 0 || p->ID < 1) return 0;
+    if (p->np == 0) return 1;
+    if (!keys || !gates || !prm || !pk) return 0;
+    int32_t pc[32] = {1};
+    memcpy(&pc[1], p, sizeof *p);
+    q36_tensor *bufs[8] = {NULL, NULL, keys->t, NULL, NULL, pk->t, gates->t, prm->t};
+    g_st.ops++;
+    return q36_chain_run("vkc_dsa", bufs, 8, pc, sizeof pc, (uint32_t)p->np, 1, 1, 256, 1, 1);
+}
+int vkc_dsa_pool_select(VkcBuf *iq, VkcBuf *hw, VkcBuf *pk, VkcBuf *sc, VkcBuf *sel, const VkcDsaPick *p) {
+    if (!vkc_mla_ready() || !q36_chain_ready("vkc_dsa") || !iq || !hw || !pk || !sc || !sel || p->S < 1 || p->S > 65535 ||
+        p->IH < 1 || p->IH > 64 || p->ID < 1 || p->IH * p->ID > 4096 || p->pool < 1 || p->topk < p->pool ||
+        p->topk % p->pool || p->topk / p->pool > 1024 || p->pos_base < 0 || p->sc_row < (p->pos_base + p->S) / p->pool ||
+        p->sel_row < 1 + p->topk + (p->tail ? p->pool - 1 : 0))
+        return 0;
+    int32_t pc[32] = {2};
+    memcpy(&pc[1], p, sizeof *p);   /* VkcDsaPick: words 1-16, scored at 17 */
+    q36_tensor *bufs[6] = {iq->t, hw->t, NULL, sc->t, sel->t, pk->t};
+    int np = (p->pos_base + p->S) / p->pool;
+    g_st.ops++;
+    if (np >= 32) {
+        pc[0] = 4;
+        int P = 256 / p->IH > 0 ? 256 / p->IH : 1;
+        if (!q36_chain_run("vkc_dsa", bufs, 6, pc, sizeof pc, (uint32_t)((np + P - 1) / P), (uint32_t)p->S, 1, 256, 1, 1)) return 0;
+        pc[0] = 2; pc[17] = 1;
+    }
+    return q36_chain_run("vkc_dsa", bufs, 6, pc, sizeof pc, (uint32_t)p->S, 1, 1, 256, 1, 1);
+}

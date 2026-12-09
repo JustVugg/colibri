@@ -1505,3 +1505,206 @@ kernel void vkc_hgemv(device const float *x [[buffer(0)]], device const uchar *w
         y[yb + i] = a;
     }
 }
+
+// ---- chain_dsa.comp: a DSA lightning indexer's top-k selection for the MLA core's lists. mode 0 a row's top-k positions
+// (bisection on the scores' order-keeping keys, then the positions above the threshold in order, then those at it),
+// 1 the k-pooled keys, 2 the pools' top-k, 3 and 4 modes 0's and 2's scores alone on a grid (the same bits); the 32
+// push-constant words as the shader reads them (vk_chain.h's VkcDsa, VkcDsaPool, VkcDsaPick).
+struct vkc_dsa_args { int v[32]; };
+static inline uint vkc_okey(float f) {
+    uint u = as_type<uint>(f);
+    if (u == 0x80000000u) u = 0u;
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+static inline uint vkc_wsum(uint v, int lane, int sg, threadgroup uint *cnt) {
+    uint t = simd_sum(v);
+    if (lane == 0) cnt[sg] = t;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint tot = 0u;
+    for (int g = 0; g < 8; g++) tot += cnt[g];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return tot;
+}
+static inline uint vkc_wscan(uint v, int tid, threadgroup uint *cnt) {
+    cnt[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int off = 1; off < 256; off <<= 1) {
+        uint a = tid >= off ? cnt[tid - off] : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        cnt[tid] += a;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint incl = cnt[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return incl - v;
+}
+static inline uint vkc_kth_key(device const float *sc, int sb, int n, int keep, int tid, int lane, int sg, threadgroup uint *cnt) {
+    uint K = 0u;
+    for (int b = 31; b >= 0; b--) {
+        uint cand = K | (1u << uint(b));
+        uint c = 0u;
+        for (int t = tid; t < n; t += 256) if (vkc_okey(sc[sb + t]) >= cand) c++;
+        if (vkc_wsum(c, lane, sg, cnt) >= uint(keep)) K = cand;
+    }
+    return K;
+}
+kernel void vkc_dsa(device const float *iq [[buffer(0)]], device const float *hw [[buffer(1)]],
+                    device const float *kc [[buffer(2)]], device float *sc [[buffer(3)]], device int *sel [[buffer(4)]],
+                    device float *pk [[buffer(5)]], device const float *gt [[buffer(6)]], device const float *prm [[buffer(7)]],
+                    constant vkc_dsa_args &p [[buffer(15)]], uint3 wg [[threadgroup_position_in_grid]],
+                    uint tidu [[thread_index_in_threadgroup]], uint laneu [[thread_index_in_simdgroup]],
+                    uint sgu [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float qs[4096], ws[64], dh[256];
+    threadgroup uint cnt[256], pkey[1024];
+    threadgroup int plist[1024];
+    const int tid = int(tidu), lane = int(laneu), sg = int(sgu), mode = p.v[0];
+    const int S_ = p.v[1], POS_BASE = p.v[2], IH_ = p.v[3], ID_ = p.v[4], TOPK = p.v[5];
+    (void)S_;
+    if (mode == 1) {   // the pooled keys
+        const int POOL1 = p.v[2], P0 = p.v[3], G_OFF = p.v[5], G_ROW = p.v[6], APE_OFF = p.v[7], PK_OFF1 = p.v[8];
+        const int K_OFF1 = p.v[9], K_ROW1 = p.v[10];
+        int pp = P0 + int(wg.x), start = pp * POOL1;
+        for (int d = tid; d < ID_; d += 256) {
+            float mxv = -3.402823466e38f;
+            for (int j = 0; j < POOL1; j++) {
+                float lg = gt[G_OFF + (start + j) * G_ROW + d] + prm[APE_OFF + j * ID_ + d];
+                if (lg > mxv) mxv = lg;
+            }
+            float total = 0.0f;
+            for (int j = 0; j < POOL1; j++) total += exp(gt[G_OFF + (start + j) * G_ROW + d] + prm[APE_OFF + j * ID_ + d] - mxv);
+            float mixed = 0.0f;
+            for (int j = 0; j < POOL1; j++) {
+                float wgt = exp(gt[G_OFF + (start + j) * G_ROW + d] + prm[APE_OFF + j * ID_ + d] - mxv) / total;
+                mixed += wgt * kc[K_OFF1 + (start + j) * K_ROW1 + d];
+            }
+            pk[PK_OFF1 + pp * ID_ + d] = mixed;
+        }
+        return;
+    }
+    const int Q_OFF = p.v[7], Q_ROW = p.v[8], W_OFF = p.v[9], W_ROW = p.v[10], SC_ROW = p.v[13], SEL_ROW = p.v[14];
+    const int SCORED = p.v[17];
+    if (mode == 0 || mode == 3) {
+        const int FORCE = p.v[6], K_OFF = p.v[11], K_ROW = p.v[12];
+        const float QSCALE = as_type<float>(p.v[15]), WSCALE = as_type<float>(p.v[16]);
+        if (mode == 3) {   // the scores on a grid
+            int s = int(wg.y), P = max(1, 256 / IH_), nk = POS_BASE + s + 1, t0 = int(wg.x) * P;
+            if ((nk <= TOPK && FORCE == 0) || t0 >= nk) return;
+            int nq = IH_ * ID_, qb = Q_OFF + s * Q_ROW;
+            for (int i = tid; i < nq; i += 256) qs[i] = iq[qb + i];
+            for (int h = tid; h < IH_; h += 256) ws[h] = hw[W_OFF + s * W_ROW + h];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int j = tid / IH_, h = tid - j * IH_, t = t0 + j;
+            if (j < P && t < nk) {
+                int kb = K_OFF + t * K_ROW;
+                float d = 0.0f;
+                for (int i = 0; i < ID_; i++) d += qs[h * ID_ + i] * kc[kb + i];
+                dh[tid] = d * QSCALE;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < P && t0 + tid < nk) {
+                float a = 0.0f;
+                for (int g = 0; g < IH_; g++) { float d = dh[tid * IH_ + g]; if (d > 0.0f) a += ws[g] * d; }
+                sc[s * SC_ROW + t0 + tid] = a * WSCALE;
+            }
+            return;
+        }
+        int s = int(wg.x), nk = POS_BASE + s + 1, lb = s * SEL_ROW;
+        if (nk <= TOPK && FORCE == 0) { if (tid == 0) sel[lb] = -1; return; }
+        int keep = min(nk, TOPK), sb = s * SC_ROW;
+        if (SCORED == 0) {
+            int nq = IH_ * ID_, qb = Q_OFF + s * Q_ROW;
+            for (int i = tid; i < nq; i += 256) qs[i] = iq[qb + i];
+            for (int h = tid; h < IH_; h += 256) ws[h] = hw[W_OFF + s * W_ROW + h];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int t = tid; t < nk; t += 256) {
+                int kb = K_OFF + t * K_ROW;
+                float a = 0.0f;
+                for (int h = 0; h < IH_; h++) {
+                    float d = 0.0f;
+                    for (int i = 0; i < ID_; i++) d += qs[h * ID_ + i] * kc[kb + i];
+                    d *= QSCALE;
+                    if (d > 0.0f) a += ws[h] * d;
+                }
+                sc[sb + t] = a * WSCALE;
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        }
+        uint K = vkc_kth_key(sc, sb, nk, keep, tid, lane, sg, cnt);
+        int chunk = (nk + 255) / 256, c0 = tid * chunk, c1 = min(nk, c0 + chunk);
+        uint above = 0u, at = 0u;
+        for (int t = c0; t < c1; t++) { uint k = vkc_okey(sc[sb + t]); above += k > K ? 1u : 0u; at += k == K ? 1u : 0u; }
+        uint n1 = vkc_wsum(above, lane, sg, cnt);
+        uint o = vkc_wscan(above, tid, cnt);
+        for (int t = c0; t < c1; t++) if (vkc_okey(sc[sb + t]) > K) sel[lb + 1 + int(o++)] = t;
+        o = n1 + vkc_wscan(at, tid, cnt);
+        for (int t = c0; t < c1 && o < uint(keep); t++) if (vkc_okey(sc[sb + t]) == K) sel[lb + 1 + int(o++)] = t;
+        if (tid == 0) sel[lb] = keep;
+        return;
+    }
+    // modes 2 and 4: the pools
+    const int POOL2 = p.v[6], PK_OFF2 = p.v[11], TAIL = p.v[12];
+    const float WDIV = as_type<float>(p.v[15]), PSCALE = as_type<float>(p.v[16]);
+    if (mode == 4) {
+        int s = int(wg.y), P = max(1, 256 / IH_), nvis = (POS_BASE + s + 1) / POOL2, p0 = int(wg.x) * P;
+        if (p0 >= nvis) return;
+        int nq = IH_ * ID_, qb = Q_OFF + s * Q_ROW;
+        for (int i = tid; i < nq; i += 256) qs[i] = iq[qb + i];
+        for (int h = tid; h < IH_; h += 256) ws[h] = hw[W_OFF + s * W_ROW + h] / WDIV;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int j = tid / IH_, h = tid - j * IH_, pp = p0 + j;
+        if (j < P && pp < nvis) {
+            float dot = 0.0f;
+            for (int d = 0; d < ID_; d++) dot += qs[h * ID_ + d] * pk[PK_OFF2 + pp * ID_ + d];
+            dh[tid] = dot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < P && p0 + tid < nvis) {
+            float score = 0.0f;
+            for (int g = 0; g < IH_; g++) { float dot = dh[tid * IH_ + g]; if (dot > 0.0f) score += ws[g] * dot * PSCALE; }
+            sc[s * SC_ROW + p0 + tid] = score;
+        }
+        return;
+    }
+    int s = int(wg.x), q = POS_BASE + s, pool = POOL2;
+    int nvis = (q + 1) / pool, wanted = TOPK / pool, keep = min(wanted, nvis);
+    int width = TAIL != 0 ? TOPK + pool - 1 : TOPK, lb = s * SEL_ROW, sb = s * SC_ROW;
+    for (int i = tid; i < width; i += 256) sel[lb + 1 + i] = -1;
+    if (SCORED == 0) {
+        int nq = IH_ * ID_, qb = Q_OFF + s * Q_ROW;
+        for (int i = tid; i < nq; i += 256) qs[i] = iq[qb + i];
+        for (int h = tid; h < IH_; h += 256) ws[h] = hw[W_OFF + s * W_ROW + h] / WDIV;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int pp = tid; pp < nvis; pp += 256) {
+            float score = 0.0f;
+            for (int h = 0; h < IH_; h++) {
+                float dot = 0.0f;
+                for (int d = 0; d < ID_; d++) dot += qs[h * ID_ + d] * pk[PK_OFF2 + pp * ID_ + d];
+                if (dot > 0.0f) score += ws[h] * dot * PSCALE;
+            }
+            sc[sb + pp] = score;
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    }
+    if (keep > 0) {
+        uint K = vkc_kth_key(sc, sb, nvis, keep, tid, lane, sg, cnt);
+        int chunk = (nvis + 255) / 256, c0 = tid * chunk, c1 = min(nvis, c0 + chunk);
+        uint above = 0u, at = 0u;
+        for (int t = c0; t < c1; t++) { uint k = vkc_okey(sc[sb + t]); above += k > K ? 1u : 0u; at += k == K ? 1u : 0u; }
+        uint n1 = vkc_wsum(above, lane, sg, cnt);
+        uint o = vkc_wscan(above, tid, cnt);
+        for (int t = c0; t < c1; t++) { uint k = vkc_okey(sc[sb + t]); if (k > K) { plist[o] = t; pkey[o] = k; o++; } }
+        o = n1 + vkc_wscan(at, tid, cnt);
+        for (int t = c0; t < c1 && o < uint(keep); t++) { uint k = vkc_okey(sc[sb + t]); if (k == K) { plist[o] = t; pkey[o] = k; o++; } }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = tid; i < keep; i += 256) {
+            uint ki = pkey[i]; int pi = plist[i], r = 0;
+            for (int j = 0; j < keep; j++) { uint kj = pkey[j]; if (kj > ki || (kj == ki && plist[j] < pi)) r++; }
+            for (int j = 0; j < pool; j++) sel[lb + 1 + r * pool + j] = pi * pool + j;
+        }
+    }
+    if (TAIL != 0 && tid == 0) {
+        int visible = q + 1, tail = visible % pool, ts = visible - tail;
+        for (int j = 0; j < tail && j < pool - 1; j++) sel[lb + 1 + TOPK + j] = ts + j;
+    }
+    if (tid == 0) sel[lb] = width;
+}
