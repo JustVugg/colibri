@@ -1524,6 +1524,8 @@ uint64_t q36_gq_row_bytes(int type, int n) {
     case 14: block = 256; bytes = 210; break;    /* Q6_K */
     case 20: block = 32;  bytes = 18;  break;    /* IQ4_NL */
     case 23: block = 256; bytes = 136; break;    /* IQ4_XS */
+    case 39: block = 32;  bytes = 17;  break;    /* MXFP4 */
+    case 40: block = 64;  bytes = 36;  break;    /* NVFP4 */
     default: return 0;
     }
     return n > 0 && n % block == 0 ? (uint64_t)(n / block) * bytes : 0;

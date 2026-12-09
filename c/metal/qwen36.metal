@@ -2706,8 +2706,9 @@ kernel void q36_attn_gqa_reduce(device const float *s [[buffer(0)]],
 
 // ggml_quants.h's type ids
 constant uint Q36_GQ_Q8_0 = 8, Q36_GQ_Q4_K = 12, Q36_GQ_Q5_K = 13, Q36_GQ_Q6_K = 14, Q36_GQ_IQ4_NL = 20,
-              Q36_GQ_IQ4_XS = 23;
+              Q36_GQ_IQ4_XS = 23, Q36_GQ_MXFP4 = 39, Q36_GQ_NVFP4 = 40;
 constant uint Q36_BDT_IQ4NL = 214;  // blockdec_table.h's BDT_IQ4NL: kvalues_iq4nl, as int
+constant uint Q36_BDT_MXFP4 = 230;  // blockdec_table.h's BDT_MXFP4: kvalues_mxfp4 (the e2m1 values doubled), as int
 
 struct q36_gq_args { uint rows, in, out, type, row_bytes; float scale; uint lpr; };
 
@@ -2717,6 +2718,42 @@ inline float4 q36_gq_kv4(device const int *tab, uint4 i, float d) {
 }
 
 inline uint4 q36_gq_bytes4(device const uchar *p) { return uint4(uchar4(*(device const packed_uchar4 *)p)); }
+
+// The FP4 types' block scales, halved because the table holds the e2m1 values doubled: ggml_quants.h's
+// gq_e8m0_half (MXFP4's exponent) and gq_ue4m3_half (NVFP4's unsigned E4M3 scale, bias 7; 0 and 0x7F are 0), bit for bit.
+inline float q36_e8m0_half(uint x) { return as_type<float>(x < 2 ? (0x00200000u << x) : ((x - 1) << 23)); }
+inline float q36_ue4m3_half(uint x) {
+    if (x == 0 || x == 0x7F) return 0.f;
+    uint e = (x >> 3) & 15, m = x & 7;
+    if (e == 0) return float(m) * (1.f / 1024.f);
+    return as_type<float>(((e + 119) << 23) | (m << 20));
+}
+
+// Weights 4 m .. 4 m + 3 of step q (32 weights) of an FP4 row, as gq_blk_mxfp4 and gq_blk_nvfp4 decode them. MXFP4
+// (ggml type 39): a block of 32 is the exponent byte and 16 bytes, the low nibbles weights 0..15, the high 16..31.
+// NVFP4 (40): a block of 64 is four scale bytes (one a group of 16) and 32 bytes, 8 a group, byte j of group g its
+// weights j (low nibble) and 8 + j (high); a step is half a block, two groups.
+inline float4 q36_gq_fp4_four(uint t, device const uchar *r, uint q, uint m, device const int *tab) {
+#pragma clang fp contract(off)
+    device const uchar *qs;
+    float d;
+    uint hi;
+    if (t == Q36_GQ_MXFP4) {
+        device const uchar *b = r + 17 * ulong(q);
+        d = q36_e8m0_half(b[0]);
+        qs = b + 1 + 4 * (m & 3);
+        hi = m >= 4;
+    } else {
+        device const uchar *b = r + 36 * ulong(q >> 1);
+        uint g = 2 * (q & 1) + (m >> 2);
+        d = q36_ue4m3_half(b[g]);
+        qs = b + 4 + 8 * g + 4 * (m & 1);
+        hi = (m & 3) >= 2;
+    }
+    uint4 v = q36_gq_bytes4(qs), n = hi ? v >> 4 : v & 15u;
+    return d * float4(tab[Q36_BDT_MXFP4 + n.x], tab[Q36_BDT_MXFP4 + n.y], tab[Q36_BDT_MXFP4 + n.z],
+                      tab[Q36_BDT_MXFP4 + n.w]);
+}
 
 // Step q of the row at r, of ggml type t: w[k] = weights 32q + 4k .. 32q + 4k + 3.
 inline void q36_gq_step(uint t, device const uchar *r, uint q, device const int *tab, thread float4 *w) {
@@ -2759,6 +2796,10 @@ inline void q36_gq_step(uint t, device const uchar *r, uint q, device const int 
             uint4 v = ((q36_gq_bytes4(ql + 4 * k) >> sh) & 15u) | (((q36_gq_bytes4(qh + 4 * k) >> hs) & 3u) << 4);
             w[k] = (k < 4 ? s0 : s1) * float4(int4(v) - 32);
         }
+        return;
+    }
+    if (t == Q36_GQ_MXFP4 || t == Q36_GQ_NVFP4) {
+        for (uint k = 0; k < 8; k++) w[k] = q36_gq_fp4_four(t, r, q, k, tab);
         return;
     }
     // IQ4_NL: d, then 16 bytes, the low nibbles weights 0..15, the high 16..31. IQ4_XS: d, the
@@ -2972,6 +3013,7 @@ kernel void q36_dot_gq_row32(device const uchar *w [[buffer(0)]],
 // lanes decode their own weights straight into the matrix operands.
 inline float4 q36_gq_four(uint t, device const uchar *r, uint q, uint m, device const int *tab) {
 #pragma clang fp contract(off)
+    if (t == Q36_GQ_MXFP4 || t == Q36_GQ_NVFP4) return q36_gq_fp4_four(t, r, q, m, tab);
     if (t == Q36_GQ_Q8_0) {
         device const uchar *b = r + 34 * ulong(q);
         return float4(char4(*(device const packed_char4 *)(b + 2 + 4 * m))) * float(*(device const half *)b);

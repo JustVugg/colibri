@@ -148,7 +148,7 @@ int coli_vk_chain_decide(const char *engine, int tier_on, int igpu) {
 int coli_vk_block_elems(int fmt) {
     if (fmt >= 100 && fmt < 200) {
         int t = fmt - 100;
-        return t == 8 ? 32 : t == 20 ? 32 : (t >= 10 && t <= 14) || t == 23 ? 256 : 0;   /* Q8_0, IQ4_NL, K, IQ4_XS */
+        return t == 8 || t == 20 || t == 39 ? 32 : t == 40 ? 64 : (t >= 10 && t <= 14) || t == 23 ? 256 : 0;   /* Q8_0, IQ4_NL, MXFP4, NVFP4, K, IQ4_XS */
     }
     return 0;
 }
