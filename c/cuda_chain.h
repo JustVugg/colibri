@@ -109,6 +109,7 @@ typedef struct { int S, VH, KH, VD, Ktot, cv_off, cv_row, b_off, b_row, a_off, a
 #define CC_EW_HEADGATE 12   /* y = a * sigmoid(b[b_off + i / D]): a gate per head of D values, LFM3's (cc_lfm3_ready) */
 #define CC_EW_LOOPGATE 13   /* y = (1 - tanh(a)) * c + tanh(b) * e: Inkling-2-Mini's loop gate (cc_ink2_caps' CC_INK2_LOOPGATE) */
 #define CC_EW_COMBINE_HC_APPLY 14   /* fused CC_EW_COMBINE + CC_EW_HC_APPLY: y += a[r*C+k] * (b + sig(e)*c) */
+#define CC_EW_RELU2    15   /* y = relu(a)^2, Ergo's MLPs (cc_ergo_ready) */
 typedef struct { int op, n, D, C, flags, e_row, y_off, a_off, b_off, c_off, e_off; float fc; } CcEw;
 /* chain_qsa.comp (mode 0: nb block keys from b0; mode 1: S rows' selections) */
 typedef struct { int mode, ID, R, b0, half_, S, pos_base, budget, IQ, q_off, q_row, nbmax, sel_row; float eps;
@@ -627,6 +628,8 @@ typedef struct ColiCudaChainOps {
     int  (*hy4_sel)(CcBuf *q, CcBuf *w, CcBuf *pk, CcBuf *st, CcBuf *sc, CcBuf *list, const CcHy4Sel *p);
     int  (*hy4_attn)(CcBuf *q, const void *w, const void *kvc, const void *sinks, CcBuf *st, CcBuf *list, CcBuf *scr, CcBuf *o,
                      const CcHy4Attn *p);
+    /* ergo: 1 when ew takes CC_EW_RELU2 (an older backend's switch refuses it) */
+    int  (*ergo)(void);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -911,6 +914,10 @@ static inline int cc_rope_f16_ready(void) {
 }
 static inline int cc_rope_f16(CcBuf *x, CcBuf *v, CcBuf *cs, const CcRope *p, int seg) {
     return cc_rope_f16_ready() ? cc_ops()->rope_f16(x, v, cs, p, seg) : 0;
+}
+static inline int cc_ergo_ready(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= offsetof(ColiCudaChainOps, ergo) + sizeof t->ergo && t->ergo && t->ergo();
 }
 static inline int cc_muse_ready(void) {
     const ColiCudaChainOps *t = cc_ops();

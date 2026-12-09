@@ -186,6 +186,8 @@ void main() {
             h = p.a * situ_tanh(gt / p.a) * (1.0 / (1.0 + exp(-gt))) * (p.b * situ_tanh(ut / p.b));
         } else if (p.act == 2) {
             h = act_v4(gt, ut, p.limit);
+        } else if (p.act == 3) {   // relu(u)^2, an expert with no gate (its gate binding is up's tensor)
+            h = ut > 0.0 ? ut * ut : 0.0;
         } else {
             if (p.limit > 0.0) {
                 if (gt > p.limit) gt = p.limit;
