@@ -2015,8 +2015,9 @@ static inline float vkc_e2m1r(float x) {
 struct vkc_xb_v4q_args { int rows, n; };
 kernel void vkc_xb_v4q(device float *hid [[buffer(0)]], device const float *rw [[buffer(1)]],
                        constant vkc_xb_v4q_args &p [[buffer(15)]], uint2 tg [[threadgroup_position_in_grid]],
-                       uint t [[thread_position_in_threadgroup]]) {
+                       uint2 tl [[thread_position_in_threadgroup]]) {
     threadgroup float amax[128];
+    uint t = tl.x;
     int r = int(tg.y), i = int(tg.x) * 128 + int(t);
     bool live = r < p.rows && i < p.n;
     ulong at = ulong(r) * ulong(p.n) + ulong(max(i, 0));
