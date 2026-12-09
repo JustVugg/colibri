@@ -2,19 +2,20 @@
 
 [Qwen3.6 on Metal](qwen36-metal.md) · [Vulkan](vulkan.md) · [Environment](ENVIRONMENT.md)
 
-The engines that run their layers as one chain on a GPU (`vk_chain.h`: Qwen4 and
-Qwen3.8 through the qwen38 engine, Inkling-2) run it on Apple's GPU in a
-`METAL=1` build. `c/vk_metal.c` implements the chain's calls with Metal on the
-Qwen3.6 graph's runtime (`qwen36_metal.m`), and `c/metal/chain.metal` holds the
-kernels the graph did not have. The routed-expert tier (`vk_tier.c`) is compiled
-as it is, with its device side in `c/vk_metal_tier.c`. Its experts sit in Metal
-buffers that the CPU fills in place, because the CPU and the GPU share the
-memory.
+The engines that run their layers as one chain on a GPU (`vk_chain.h`) run it on
+Apple's GPU in a `METAL=1` build: qwen38 (Qwen4, Qwen3.8), inkling (Inkling-2),
+olmoe, mimo, colibri (GLM-5.2), glm53 (GLM-5.3), kimi_k3 (Kimi K3 and K3.1),
+deepseek_v41, deepseek_v4 and hy4_flash. `c/vk_metal.c` implements the chain's
+calls with Metal on the Qwen3.6 graph's runtime (`qwen36_metal.m`), and
+`c/metal/chain.metal` holds the kernels the graph did not have. The
+routed-expert tier (`vk_tier.c`) is compiled as it is, with its device side in
+`c/vk_metal_tier.c`. Its experts sit in Metal buffers that the CPU fills in
+place, because the CPU and the GPU share the memory.
 
 ## Build and run
 
 ```sh
-make -C c qwen38 inkling METAL=1
+make -C c qwen38 inkling METAL=1                # or any engine above; deepseek-v4 for deepseek_v4
 COLI_VULKAN=1 ./c/coli serve --model /path/to/qwen4.colibri   # the chain and its tier on the GPU
 ```
 
@@ -38,6 +39,10 @@ and the CPU side runs on one thread.
   (Qwen4 on the VM: 5.4 tok/s with the tier, 8.5-9.2 without).
   `COLI_VK_TIER_DECODE` sets it.
 - **MTP drafts** stay on with the chain on Metal.
+- **DeepSeek V4**: its routed experts stay on the CPU (the tier has no device
+  form of V4's expert activation on Metal yet), the chain runs its layers. The
+  matrices the host keeps (the router, the compressor's rows for the CPU's own
+  steps) stay on the CPU too unless `COLI_VK_DENSE=1`.
 - **Block types** on the GPU: Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, MXFP4 and
   NVFP4 (Inkling-2's experts). The kernels decode them with the CPU's exact
   decoders' operations.
