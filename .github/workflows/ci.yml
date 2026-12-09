@@ -706,7 +706,7 @@ jobs:
         run: |
           cd c
           rc=0
-          for t in colibri inkling kimi_k3 qwen36; do
+          for t in colibri inkling kimi_k3 qwen36 qwen38; do
             echo "::group::$t METAL=1"
             make clean >/dev/null 2>&1 || true
             make $t METAL=1 || { echo "FAILED: $t METAL=1"; rc=1; }
@@ -740,13 +740,23 @@ jobs:
           cd c
           make test-qwen36-kernels
       - if: matrix.os == 'macos-latest'
+        name: Metal chain ops
+        # vk_chain.h's calls on Metal (vk_metal.c, vk_metal_tier.c, metal/chain.metal) against the CPU
+        # (tests/test_metal_chain.c), every chain engine's path on Apple's GPU. On a device whose
+        # fill does not finish it prints SKIPPED.
+        timeout-minutes: 10
+        run: |
+          cd c
+          make metal-chain-check METAL=1
+      - if: matrix.os == 'macos-latest'
         name: qwen36 Metal graph
         # The graph against the CPU engine on a model the test writes
-        # (tests/test_qwen36_graph.py), not part of `make check` either. On the
-        # runner's Apple Paravirtual device the graph steps aside at start: the
-        # test checks that the CPU engine takes over with its line, and skips
-        # the comparisons.
-        timeout-minutes: 10
+        # (tests/test_qwen36_graph.py), not part of `make check` either. The
+        # runner's Apple Paravirtual device finishes the graph's work, so every
+        # comparison runs on it (about 14 minutes); on a device that does not,
+        # the graph steps aside at start and the test checks that the CPU engine
+        # takes over with its line.
+        timeout-minutes: 25
         run: |
           cd c
           make test-qwen36-graph METAL=1 PYTHON=python3

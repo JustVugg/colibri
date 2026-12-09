@@ -587,6 +587,8 @@ TEST_EXCLUDE += test_cu_tier
 TEST_EXCLUDE += test_qwen36_tier_stream_engine
 # runs qwen36.c's main on a GGUF named on its command line: tests/test_qwen36_gguf_hostdrop.py drives it
 TEST_EXCLUDE += test_qwen36_gguf_hostdrop
+# the chain's ops on Metal: needs METAL=1 and a GPU that finishes its work, run from metal-chain-check
+TEST_EXCLUDE += test_metal_chain
 TEST_BINS    = $(addprefix tests/,$(addsuffix $(EXE),$(filter-out $(TEST_EXCLUDE),$(TEST_RULES))))
 ifneq (,$(LINUX))
 TEST_BINS += tests/test_uring$(EXE)
@@ -747,6 +749,17 @@ METAL_OBJ = backend_metal.o
 QWEN36_METAL_OBJ = qwen36_metal.o
 QWEN36_GRAPH_CFLAGS = -DQWEN36_METAL
 QWEN36_GRAPH_LDFLAGS = -framework Accelerate
+endif
+# METAL=1 without VK=1: the chain engines' Vulkan chain (vk_chain.h) on Metal, vk_metal.c on the Qwen3.6 graph's
+# runtime (qwen36_metal.o) with the chain's shaders in metal/chain.metal, and the routed-expert tier (vk_tier.c as
+# it is, vk_tier_metal.o) on vk_metal_tier.c's device side; COLI_VULKAN=1 turns them on, as Vulkan.
+CHAIN_METAL_OBJ =
+CHAIN_METAL_CFLAGS =
+ifeq ($(METAL),1)
+ifneq ($(VK),1)
+CHAIN_METAL_OBJ = vk_metal.o vk_metal_tier.o vk_tier_metal.o vk_metal_stubs.o qwen36_metal.o
+CHAIN_METAL_CFLAGS = -DCOLI_VULKAN
+endif
 endif
 
 # VK=1 adds an opt-in Vulkan compute backend (any Vulkan 1.2 driver, e.g. Mesa/RADV)
@@ -920,8 +933,8 @@ ifeq ($(COLI_V4_SUPPORTED),1)
 # CUDA=1 on Linux: the routed-expert tier on the CUDA device too (cu_tier.h), from this
 # Makefile's CUDA objects, which Makefile.deepseek-v4 links (V4_CUT_OBJS).
 V4_CUT_OBJS = $(if $(filter 1,$(CUDA)),$(if $(IS_WIN),,$(CUDA_OBJ)))
-deepseek-v4: $(VK_SPV) $(V4_CUT_OBJS)
-	$(MAKE) -f Makefile.deepseek-v4 ARCH=$(ARCH) V4_CUT_OBJS="$(V4_CUT_OBJS)" deepseek-v4
+deepseek-v4: $(VK_SPV) $(V4_CUT_OBJS) $(CHAIN_METAL_OBJ)
+	$(MAKE) -f Makefile.deepseek-v4 ARCH=$(ARCH) V4_CUT_OBJS="$(V4_CUT_OBJS)" V4_METAL_OBJS="$(CHAIN_METAL_OBJ)" deepseek-v4
 
 deepseek-v4-clean:
 	$(MAKE) -f Makefile.deepseek-v4 deepseek-v4-clean
@@ -1011,8 +1024,8 @@ endif
 endif
 .build-config: ;
 
-colibri$(EXE): colibri.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(XDNA_OBJ) .build-config
-	$(CC) $(CFLAGS) colibri.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(XDNA_OBJ) -o colibri$(EXE) $(LDFLAGS)
+colibri$(EXE): colibri.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(XDNA_OBJ) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) colibri.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(XDNA_OBJ) $(CHAIN_METAL_OBJ) -o colibri$(EXE) $(LDFLAGS)
 
 # Vulkan backend object (plain C + vulkan headers) and its SPIR-V shaders.
 backend_vulkan.o: backend_vulkan.c .build-config
@@ -1278,7 +1291,7 @@ metal-test: tests/test_backend_metal.mm backend_metal.mm backend_metal.h affine_
 # Qwen3.6 Metal layer: the kernels live in metal/qwen36.metal and are built
 # into qwen36_metal.o (#embed), so the executable needs no files at run time.
 QWEN36_METALC = clang -x objective-c -std=gnu2x -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter
-qwen36_metal.o: qwen36_metal.m qwen36_gpu.h metal/qwen36.metal ggml_grids.h shaders/blockdec_table.h
+qwen36_metal.o: qwen36_metal.m qwen36_gpu.h metal/qwen36.metal metal/chain.metal ggml_grids.h shaders/blockdec_table.h
 	$(QWEN36_METALC) -c qwen36_metal.m -o $@
 
 # Every Qwen3.6 kernel against a double-precision reference. No model needed.
@@ -1668,8 +1681,8 @@ ifneq ($(EXE),)
 .PHONY: olmoe
 olmoe: olmoe$(EXE)
 endif
-olmoe$(EXE): olmoe.c $(CHAIN_CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(CFLAGS) olmoe.c $(CHAIN_CUDA_OBJ) $(VK_OBJ) -o olmoe$(EXE) $(LDFLAGS)
+olmoe$(EXE): olmoe.c $(CHAIN_CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) olmoe.c $(CHAIN_CUDA_OBJ) $(VK_OBJ) $(CHAIN_METAL_OBJ) -o olmoe$(EXE) $(LDFLAGS)
 
 # Qwen3.6-35B-A3B engine (hybrid Gated Attention + Gated DeltaNet + streaming
 # MoE). With CUDA=1 the optional VRAM expert tier (qwen36_tier.c) is compiled
@@ -1843,8 +1856,8 @@ ifneq ($(EXE),)
 .PHONY: hy4_flash
 hy4_flash: hy4_flash$(EXE)
 endif
-hy4_flash$(EXE): hy4_flash.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(CFLAGS) hy4_flash.c $(CUDA_OBJ) $(VK_OBJ) -o hy4_flash$(EXE) $(LDFLAGS)
+hy4_flash$(EXE): hy4_flash.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) hy4_flash.c $(CUDA_OBJ) $(VK_OBJ) $(CHAIN_METAL_OBJ) -o hy4_flash$(EXE) $(LDFLAGS)
 
 # DeepSeek V4.1 Flash: one file, like every other portable engine. The fp4 experts
 # stream from the official checkpoint and quant.h's mxfp4 kernel reads them as they
@@ -1853,8 +1866,8 @@ ifneq ($(EXE),)
 .PHONY: deepseek_v41
 deepseek_v41: deepseek_v41$(EXE)
 endif
-deepseek_v41$(EXE): deepseek_v41.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(CFLAGS) deepseek_v41.c $(CUDA_OBJ) $(VK_OBJ) -o deepseek_v41$(EXE) $(LDFLAGS)
+deepseek_v41$(EXE): deepseek_v41.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) deepseek_v41.c $(CUDA_OBJ) $(VK_OBJ) $(CHAIN_METAL_OBJ) -o deepseek_v41$(EXE) $(LDFLAGS)
 
 # Amazon Ergo (1.1T, 55B active): one file reading the MXFP4 release as it is -- the
 # routed experts streamed per layer (four reads an expert), the dense part resident.
@@ -1886,8 +1899,8 @@ ifneq ($(EXE),)
 .PHONY: mimo
 mimo: mimo$(EXE)
 endif
-mimo$(EXE): mimo.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(CFLAGS) mimo.c $(CUDA_OBJ) $(VK_OBJ) -o mimo$(EXE) $(LDFLAGS)
+mimo$(EXE): mimo.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) mimo.c $(CUDA_OBJ) $(VK_OBJ) $(CHAIN_METAL_OBJ) -o mimo$(EXE) $(LDFLAGS)
 
 # Tiny MiMo fixture + vendor oracle, the Kimi K3 pattern: the generator is numpy (and
 # Pillow for the test picture) and deterministic; ref.json is committed and comes from
@@ -1922,8 +1935,8 @@ ifneq ($(EXE),)
 .PHONY: qwen38
 qwen38: qwen38$(EXE)
 endif
-qwen38$(EXE): qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(QWEN36_CFLAGS) qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o qwen38$(EXE) $(QWEN36_LDFLAGS)
+qwen38$(EXE): qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(QWEN36_CFLAGS) $(CHAIN_METAL_CFLAGS) qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) $(CHAIN_METAL_OBJ) -o qwen38$(EXE) $(QWEN36_LDFLAGS)
 
 .PHONY: qwen38-tiny-generate qwen38-tiny-check
 qwen38-tiny-generate:
@@ -2368,8 +2381,8 @@ ifneq ($(EXE),)
 .PHONY: inkling
 inkling: inkling$(EXE)
 endif
-inkling$(EXE): inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(CFLAGS) inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o inkling$(EXE) $(LDFLAGS)
+inkling$(EXE): inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(CHAIN_METAL_OBJ) -o inkling$(EXE) $(LDFLAGS)
 
 # ENGINES WITHOUT A CUDA BACKEND (#783).
 # kimi_k3.c contains no COLI_CUDA code at all — its GPU path is Vulkan. But
@@ -2389,15 +2402,15 @@ ifneq ($(EXE),)
 .PHONY: glm53
 glm53: glm53$(EXE)
 endif
-glm53$(EXE): glm53.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(CFLAGS) glm53.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o glm53$(EXE) $(LDFLAGS)
+glm53$(EXE): glm53.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) glm53.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(CHAIN_METAL_OBJ) -o glm53$(EXE) $(LDFLAGS)
 
 ifneq ($(EXE),)
 .PHONY: kimi_k3
 kimi_k3: kimi_k3$(EXE)
 endif
-kimi_k3$(EXE): kimi_k3.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(METAL_OBJ) .build-config
-	$(CC) $(CFLAGS) kimi_k3.c $(CUDA_OBJ) $(VK_OBJ) $(METAL_OBJ) -o kimi_k3$(EXE) $(LDFLAGS)
+kimi_k3$(EXE): kimi_k3.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(METAL_OBJ) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) kimi_k3.c $(CUDA_OBJ) $(VK_OBJ) $(METAL_OBJ) $(CHAIN_METAL_OBJ) -o kimi_k3$(EXE) $(LDFLAGS)
 
 # Use a baseline that matches the compiler target. macOS already targets a
 # portable baseline when ARCH is empty; forcing the x86 value there breaks
@@ -3164,6 +3177,25 @@ tests/test_vk_chain$(EXE): tests/test_vk_chain.c $(VK_OBJ) $(VK_SPV)
 .PHONY: vk-chain-check
 vk-chain-check: tests/test_vk_chain$(EXE)
 	./tests/test_vk_chain$(EXE) shaders/qmatmul.spv
+
+# The chain on Metal (vk_metal.c, metal/chain.metal): each op it runs against a CPU reference. At -O1: Apple's
+# clang at -O2 computes test_dnrec_rows's CPU reference otherwise once fvec is inlined (the device's inputs and
+# outputs traced bit for bit the same at -O0 to -O3; -fno-inline, or fvec alone not inlined, passes).
+vk_metal.o: vk_metal.c vk_metal_int.h vk_mla_layer.h vk_chain.h backend_vulkan.h qwen36_gpu.h .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) -c vk_metal.c -o $@
+vk_metal_tier.o: vk_metal_tier.c vk_metal_int.h vk_chain.h backend_vulkan.h qwen36_gpu.h .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) -c vk_metal_tier.c -o $@
+# vk_tier.c for Metal: its give-back answers the Vulkan chain's memory, which Metal's chain does not ask
+vk_tier_metal.o: vk_tier.c vk_tier.h backend_vulkan.h tier.h .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) -DVKT_NO_GIVE_BACK=1 -c vk_tier.c -o $@
+vk_metal_stubs.o: vk_metal_stubs.c backend_vulkan.h vk_chain.h vk_tier.h .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) -std=gnu2x -c vk_metal_stubs.c -o $@
+tests/test_metal_chain$(EXE): tests/test_metal_chain.c $(CHAIN_METAL_OBJ) $(VK_OBJ)
+	@[ "$(METAL)" = 1 ] && [ "$(VK)" != 1 ] || { echo "tests/test_metal_chain needs METAL=1 (and no VK=1)" >&2; exit 1; }
+	$(CC) $(CFLAGS) -O1 -DCOLI_VULKAN $< $(CHAIN_METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
+.PHONY: metal-chain-check
+metal-chain-check: tests/test_metal_chain$(EXE)
+	./tests/test_metal_chain$(EXE)
 
 # Checks the choice of memory type and the size, budget and room of the device memory
 # (vk_memtype.h) on memory-property tables written by the test. It needs the Vulkan headers

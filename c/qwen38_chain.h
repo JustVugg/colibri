@@ -725,9 +725,12 @@ static void q38c_start(Model *m) {
      * is close: a verify of three rows costs about 2.5 plain steps there, and the head reads
      * every prompt row. Unset, Q38_MTP leaves the head off, before its matrices and its
      * experts' pool take the device's memory; Q38_MTP=1 drafts, the head's layer on the
-     * device unless Q38_MTP_CHAIN=0. */
+     * device unless Q38_MTP_CHAIN=0. On Metal they pay: a forward there waits for its frames (0.4 to 0.7 ms a round
+     * trip, about 80 a forward) and reads the routed experts the RAM leaves from the disk, both once for the step's
+     * rows (an M5 Pro VM, 16 GB, Qwen4 UD-Q4_K_XL: 5.8 tok/s plain, 10.2 with the head's two drafts, 2.6 tokens a
+     * forward), so the head stays on there. */
     const char *mtp_env = getenv("Q38_MTP");
-    if (m->mtp && !(mtp_env && *mtp_env) && g_vk_chain == COLI_VK_CHAIN_ON && !partial && n0 == L) {
+    if (m->mtp && !(mtp_env && *mtp_env) && g_vk_chain == COLI_VK_CHAIN_ON && !partial && n0 == L && !coli_vk_device_metal()) {
         m->mtp = 0;
         fprintf(stderr, "[qwen38] speculative decoding with the MTP head: off (the dense chain runs every layer on the "
                         "device; Q38_MTP=1 drafts, the head's layer on the device too)\n");

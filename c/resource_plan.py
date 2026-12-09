@@ -3907,7 +3907,14 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     # The base is colibri.c's slack (expert_avail: 1.2 + 2.5 GB and 64 experts in
     # flight). olmoe.c sets aside 0.5 GB of activations beside its resident dense
     # (model_init_range, #2785).
-    base_reserve = 0.5 * GB if family_id == "olmoe" else 1.2 * GB + 2.5 * GB + 64 * max_expert
+    # On macOS Qwen3.8's engine reads a GGUF's experts past the file cache (F_NOCACHE,
+    # Q38_DIRECT): the reads add nothing to the cache that slack was for, and half of it
+    # is enough. Qwen4 UD-Q4_K_XL on a 16 GB Mac: 54 slots a layer with the whole slack,
+    # 68 with half; 75 decoded fastest, 90 swapped.
+    slack = 2.5 * GB
+    if sys.platform == "darwin" and family_id == "qwen38" and str(env_now.get("Q38_DIRECT", "")).strip() != "0":
+        slack = 1.25 * GB
+    base_reserve = 0.5 * GB if family_id == "olmoe" else 1.2 * GB + slack + 64 * max_expert
     runtime_bytes = int(base_reserve +
                         info["expert_fixed_bytes"] + kv_bytes + kv_buffer + shared_dense_bytes)
     per_cap = info["per_cap_bytes"]
