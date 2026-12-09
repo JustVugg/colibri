@@ -1001,7 +1001,6 @@ static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
             cc_free(ch->kc[i]); cc_free(ch->vc[i]); cc_free(ch->ik[i]); cc_free(ch->pk[i]);
             ch->kc[i] = ch->vc[i] = ch->ik[i] = ch->pk[i] = NULL;
         }
-        cc_free(ch->qsc); ch->qsc = NULL;   /* the QSA scores' rows, at the new capacity below */
         size_t fr = 0, tot = 0;
         if (!coli_cuda_mem_info(ch->dev, &fr, &tot)) fr = 0;
         const size_t keep = (size_t)512 << 20;   /* the chain's buffers that grow with a chunk, the driver's own */
