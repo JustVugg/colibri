@@ -4234,6 +4234,21 @@ static int cc_matmul(ColiCudaTensor *t, CcBuf *x, size_t xo, CcBuf *y, size_t yo
  * (coli_cuda_hcm_x_publish): y's S rows of I floats whole from y's start, the next chain call a matmul of them. The same
  * y, and the copy hcm_half_k would have made: the same bits, a pass over y fewer. -1 not taken (cc_norm then) */
 extern "C" void *coli_cuda_hcm_x_publish(void *stream, const float *x, int S, int I);
+extern "C" int coli_cuda_norm_q_async(const float *x, const float *w, float *y, const CcNorm *p, void *stream);
+/* cc_norm (cc_norm_k's bits) with y's quantization for the GEMV after it in the same launch (a decode step's
+ * hyper-connection read: the down and inject multi launch reads it, no bdx_quant_k); -1 not taken (cc_norm then) */
+static int cc_norm_q(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !x || !y || !p || c->device_profile || p->nseg < 1 || p->nseg >= 64 || p->D > 8 * 256) return -1;
+    static int on = -1;   /* COLI_CUDA_NORM_Q=0: the norm, then the GEMV's own quantization */
+    if (on < 0) { const char *e = getenv("COLI_CUDA_NORM_Q"); on = !(e && *e == '0'); }
+    if (!on || p->per_row < 1 || p->nseg % p->per_row || (size_t)(p->nseg / p->per_row) * p->y_row * 4 > y->bytes) return -1;
+    float *yy = fpw(y);
+    if (!coli_cuda_norm_q_async(fp(x), fp(w), yy, p, (void *)c->stream)) { (void)cudaGetLastError(); return -1; }
+    if (!launched(c, "norm and quantization")) return 0;
+    g_mm_last = {yy, p->nseg / p->per_row, p->y_row, t_cc_seq, c->stream};   /* the next multi launch of y reads its codes */
+    return 1;
+}
 static int cc_norm_half(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
     if (!c || !x || !y || !w || !p || p->nseg < 64 || p->D < 1 || p->D > 8 * 256 || p->per_row < 1 || c->device_profile || p->eps < 0.f) return -1;
@@ -4293,7 +4308,13 @@ static int cc_matmul_multi(ColiCudaTensor *const *w, int n, CcBuf *x, size_t xo,
     if (n < 2 && !any) return -1;
     (void)fp(x);
     if (c->lost) return 0;
-    if (!coli_cuda_tensor_multi_async(w, n, yd, x->d + xo, S, (void *)c->stream, ep, fc)) return -1;   /* the ops one by one */
+    /* right after norm_q of x: its quantization in the stream's scratch is x's (bd_xq_quant keeps it); else none kept */
+    const float *xp = x->d + xo;
+    coli_cuda_bd_x_same(g_mm_last.x == xp && g_mm_last.S == S && g_mm_last.I == I0 && g_mm_last.st == c->stream && g_mm_last.seq + 1 == t_cc_seq);
+    const int mr = coli_cuda_tensor_multi_async(w, n, yd, xp, S, (void *)c->stream, ep, fc);
+    coli_cuda_bd_x_same(0);
+    g_mm_last.x = nullptr;
+    if (!mr) return -1;   /* the ops one by one */
     g_st.matmuls += (unsigned long long)n; g_st.ops++;
     return 1;
 }
@@ -6343,5 +6364,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_route_dup,
     cc_moe_sum_wait,
     cc_norm_half,
+    cc_norm_q,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

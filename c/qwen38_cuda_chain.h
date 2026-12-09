@@ -1329,7 +1329,10 @@ static int q38cc_gr_read(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_
     if (nh == 0) ok = 0;
     else if (nh > 0) ok = cc_matmul(hw[0], ch->hn, 0, ch->low, 0, n) && (!inj || cc_matmul(hw[1], ch->hn, 0, inj, 0, n)) &&
                           cc_ew(ch->low, ch->low, NULL, NULL, NULL, &lo) && (!inj || cc_ew(inj, inj, NULL, NULL, NULL, &ij));
-    else ok = cc_norm(q38cc_hb(ch), ch->prm, ch->hn, &np) && cc_matmul_n_ew(hw, inj ? 2 : 1, ch->hn, 0, hy, hyo, n, hew);
+    else {   /* a decode step's or a verify's rows: the norm quantizes hn for the multi launch too (cc_norm_q), else cc_norm */
+        const int nq = cc_norm_q(q38cc_hb(ch), ch->prm, ch->hn, &np);
+        ok = nq != 0 && (nq > 0 || cc_norm(q38cc_hb(ch), ch->prm, ch->hn, &np)) && cc_matmul_n_ew(hw, inj ? 2 : 1, ch->hn, 0, hy, hyo, n, hew);
+    }
     /* the up projection and the mix in one pass where the backend takes them (cc_matmul_hcmix: the same
      * bits, the product's n rows of W never written), else the two ops */
     const int fused = ok ? cc_matmul_hcmix(q38cc_t(ch, &g->up), ch->low, 0, ch->hn, ch->mixed, n, H, C, (float)C) : 0;

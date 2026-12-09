@@ -4675,6 +4675,68 @@ static inline void hcm_xh_forget(cudaStream_t st) {
     std::lock_guard<std::mutex> lk(g_hcm_xh_mu);
     for (int i = 0; i < g_hcm_xh_n; i++) if (g_hcm_xh[i].st == st) g_hcm_xh[i].h = {nullptr, 0, 0};
 }
+/* cuda_chain.cu's cc_norm_k line for line (its bits), then each block's segment of y quantized as bdx_quant_k quantizes it
+ * into gq (S rows of I = y_row, the GEMV's layout): a decode step's hyper-connection norm and its quantization in one
+ * launch (coli_cuda_norm_q_async) */
+__global__ static void __launch_bounds__(256) cc_norm_q_k(const float *__restrict__ x, const float *__restrict__ w, float *__restrict__ y,
+                                                          CcNorm p, uint4 *gq, int gS) {
+    COLI_PDL_WAIT();
+    __shared__ float red[256];
+    int g = blockIdx.x;
+    if (g >= p.nseg) return;
+    int row = g / p.per_row, j = g - row * p.per_row;
+    int xb = p.x_off + row * p.x_row + j * p.x_seg;
+    int yb = p.y_off + row * p.y_row + j * p.y_seg;
+    int wb = p.w_off + (p.w_mod > 0 ? (j % p.w_mod) * p.D : 0);
+    int tid = threadIdx.x;
+    float acc = 0.f;
+    const bool pre = (p.flags & 8) != 0, wt = pre || !(p.flags & 2);
+    float xv[8], wv8[8];
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const int i = tid + 256 * k;
+        xv[k] = i < p.D ? x[xb + i] : 0.f;
+        wv8[k] = wt && i < p.D ? w[wb + i] : 0.f;
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; k++)
+        if (tid + 256 * k < p.D) { float v = pre ? xv[k] * wv8[k] : xv[k]; acc += v * v; }
+    red[tid] = acc;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        __syncthreads();
+    }
+    float r = (p.flags & 4) ? 1.f / sqrtf(red[0] + p.eps) : 1.f / sqrtf(red[0] / (float)p.D + p.eps);
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const int i = tid + 256 * k;
+        if (i >= p.D) continue;
+        float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + wv8[k] : wv8[k]);
+        y[yb + i] = xv[k] * (pre ? wv8[k] : wv) * r * p.post;
+    }
+    __syncthreads();   /* the segment written: its blocks of 32 read back as bdx_quant_k reads them */
+    const int I = p.y_row, nb = I / 32, qr = bd_xq_row(I), bps = p.D / 32;
+    float *gdx = reinterpret_cast<float *>(gq + (size_t)gS * qr);
+    int *gxs = reinterpret_cast<int *>(gdx + (size_t)gS * nb);
+    for (int b = tid; b < bps; b += 256) bdx_quant_block(y + p.y_off + (size_t)row * p.y_row, I, row, j * bps + b, gq, gdx, gxs);
+}
+/* cc_norm_q_k over the S rows of y (y whole from y_off: y_seg D, y_row per_row D), y's quantization recorded in the stream's
+ * scratch as bd_xq_quant's of y for the next GEMV of it (the caller's word that it follows at once); 0 not taken */
+extern "C" int coli_cuda_norm_q_async(const float *x, const float *w, float *y, const CcNorm *p, void *stream) {
+    if (!x || !y || !p || p->nseg < 1 || p->per_row < 1 || p->nseg % p->per_row || p->D > 8 * 256 || p->D % 32 || p->y_off ||
+        p->y_seg != p->D || p->y_row != p->per_row * p->D || (!(p->flags & 2) && !w) || p->eps < 0.f) return 0;
+    const int S = p->nseg / p->per_row, I = p->y_row;
+    if (S > BD_GEMV_MAX_S || I % 32) return 0;
+    cudaStream_t st = (cudaStream_t)stream;
+    BdXqHeld *h = nullptr;
+    uint4 *gq = (uint4 *)bd_xq_scratch(st, bd_x_bytes(I, S), &h);
+    if (!gq || !h) return 0;
+    coli_launch(cc_norm_q_k, dim3((unsigned)p->nseg), 256, 0, st, x, w, y, *p, gq, S);
+    if (!cuda_ok(cudaGetLastError(), "norm and quantization launch")) { *h = {nullptr, 0, 0}; return 0; }
+    *h = {y, S, I};
+    return 1;
+}
 /* the chain's norm_half: the stream's f16 scratch for S rows of I floats at x, recorded as x's copy for the next f16 GEMM
  * of x (the caller writes the copy before it, on the stream); NULL where there is none */
 extern "C" void *coli_cuda_hcm_x_publish(void *stream, const float *x, int S, int I) {
