@@ -851,3 +851,42 @@ int vkc_dsa_pool_select(VkcBuf *iq, VkcBuf *hw, VkcBuf *pk, VkcBuf *sc, VkcBuf *
     }
     return q36_chain_run("vkc_dsa", bufs, 6, pc, sizeof pc, (uint32_t)p->S, 1, 1, 256, 1, 1);
 }
+
+/* ---- Kimi Delta Attention (chain_kda.comp) and the manifold-constrained hyper-connections (chain_mhc.comp) ----- */
+int vkc_kda_ready(void) { return vkc_ready() && q36_chain_ready("vkc_kda_128"); }
+int vkc_kda_conv(VkcBuf *in, VkcBuf *w, VkcBuf *win, VkcBuf *out, const VkcKdaConv *p) {
+    if (!vkc_kda_ready() || !in || !w || !win || !out || p->K < 1 || p->K > 8 || p->P < 1 || p->C < 1 || p->S < 1) return 0;
+    int32_t pc[32] = {0};
+    memcpy(&pc[1], p, sizeof *p);
+    q36_tensor *bufs[4] = {in->t, w->t, win->t, out->t};
+    g_st.ops++;
+    return q36_chain_run("vkc_kda_128", bufs, 4, pc, sizeof pc, groups((uint64_t)p->C, 128), 1, 1, 128, 1, 1);
+}
+int vkc_kda_rec_flags(int KD, VkcBuf *m, VkcBuf *f, VkcBuf *b, VkcBuf *g, VkcBuf *prm, VkcBuf *st, VkcBuf *y,
+                      const VkcKdaRec *p, int flags) {
+    if (!vkc_kda_ready() || !m || !f || !b || !g || !prm || !st || !y || p->VD < 1 || p->VD > 128 || p->H < 1 || p->S < 1 ||
+        (flags & ~(VKC_KDA_EXP_A | VKC_KDA_K3))) return 0;
+    if (KD != 16 && KD != 32 && KD != 64 && KD != 128 && KD != 256) return 0;
+    char name[24];
+    snprintf(name, sizeof name, "vkc_kda_%d", KD);
+    int32_t pc[32] = {1};
+    memcpy(&pc[1], p, sizeof *p);   /* VkcKdaRec: words 1-19, flags at 20 */
+    pc[20] = flags;
+    q36_tensor *bufs[7] = {m->t, prm->t, st->t, y->t, f->t, b->t, g->t};
+    g_st.ops++;
+    return q36_chain_run(name, bufs, 7, pc, sizeof pc, (uint32_t)p->H, 1, 1, 128, 1, 1);
+}
+int vkc_kda_rec(int KD, VkcBuf *m, VkcBuf *f, VkcBuf *b, VkcBuf *g, VkcBuf *prm, VkcBuf *st, VkcBuf *y, const VkcKdaRec *p) {
+    return vkc_kda_rec_flags(KD, m, f, b, g, prm, st, y, p, 0);
+}
+int vkc_mhc_ready(void) { return vkc_ready() && q36_chain_ready("vkc_mhc"); }
+int vkc_mhc(int mode, VkcBuf *x, VkcBuf *m, VkcBuf *hp, VkcBuf *prm, VkcBuf *y, const VkcMhc *p) {
+    if (!vkc_mhc_ready() || mode < 0 || mode > 4 || p->S < 0 || (mode != 4 && (p->H < 1 || p->H > 8 || p->D < 1))) return 0;
+    if (mode == 0 && p->iters < 1) return 0;
+    struct { int mode; VkcMhc b; } pc = {mode, *p};
+    q36_tensor *bufs[5] = {x ? x->t : NULL, m ? m->t : NULL, hp ? hp->t : NULL, prm ? prm->t : NULL, y ? y->t : NULL};
+    uint64_t n = mode == 4 ? (uint64_t)p->n : mode == 2 ? (uint64_t)p->S * p->H * p->D : (uint64_t)p->S * p->D;
+    g_st.ops++;
+    if (mode == 0) return p->S == 0 || q36_chain_run("vkc_mhc", bufs, 5, &pc, sizeof pc, (uint32_t)p->S, 1, 1, 256, 1, 1);
+    return n == 0 || q36_chain_run("vkc_mhc", bufs, 5, &pc, sizeof pc, groups(n, 256), 1, 1, 256, 1, 1);
+}

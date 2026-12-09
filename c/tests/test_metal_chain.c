@@ -213,6 +213,18 @@ int main(void) {
         test_kpool(1, 2, 4, 16, 2, 4, 0); test_kpool(2, 30, 16, 16, 2, 6, 1); test_kpool(2, 1000, 4, 32, 4, 128, 1);
         printf("dsa done (%d failed)\n", fails);
     }
+    /* Kimi Delta Attention (GLM-5.3, Kimi K3) and the manifold-constrained hyper-connections (GLM-5.3, DeepSeek V4) */
+    if (!vkc_kda_ready() || !vkc_mhc_ready()) { fails++; printf("FAIL: the KDA or mHC kernels did not load\n"); }
+    else {
+        test_kda(3, 16, 4, 1.f); test_kda(2, 32, 4, 1.f); test_kda(4, 128, 3, 1.f); test_kda(1, 64, 2, 1.f);
+        test_kda(2, 16, 4, 0.002f);
+        test_mhc(2, 64, 3); test_mhc(4, 96, 20); test_mhc(3, 40, 1);
+        test_kda_k3(2, 16, 4, 1.f); test_kda_k3(3, 32, 4, 1.f); test_kda_k3(2, 128, 4, 1.f); test_kda_k3(1, 64, 2, 1.f);
+        test_kda_k3(2, 16, 4, 0.002f);
+        test_kda_rows(2, 128, 37, 0); test_kda_rows(3, 64, 9, 0); test_kda_rows(2, 128, 40, VKC_KDA_EXP_A | VKC_KDA_K3);
+        test_kda_rows(1, 32, 17, VKC_KDA_K3);
+        printf("kda, mhc done (%d failed)\n", fails);
+    }
     mc_xb(10, COLI_VK_ACT_SWIGLU, 0.f, 3); mc_xb(108, COLI_VK_ACT_SWIGLU, 0.f, 3); mc_xb(108, COLI_VK_ACT_SWIGLU, 0.f, 11);
     mc_xb(108, COLI_VK_ACT_SWIGLU, 0.5f, 3); mc_xb(10, COLI_VK_ACT_SITU, 0.f, 3);
     printf("expert batch done (%d failed)\n", fails);

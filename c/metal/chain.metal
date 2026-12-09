@@ -1708,3 +1708,191 @@ kernel void vkc_dsa(device const float *iq [[buffer(0)]], device const float *hw
     }
     if (tid == 0) sel[lb] = width;
 }
+
+// ---- chain_kda.comp: Kimi Delta Attention (GLM-5.3's and Kimi K3's linear layers). mode 0 the short convolution, a
+// thread a channel, the rows in order; mode 1 the recurrence and the output norm, a threadgroup of 128 a head, thread v
+// the state's column v in registers (KD an instance each: vkc_kda_16 .. vkc_kda_256), the CPU's products and sums in
+// its order, no multiply fused into an add (GLSL's precise). Words as vk_chain.h's VkcKdaConv / VkcKdaRec lay them.
+struct vkc_kda_args { int v[32]; };
+static inline float vkc_kda_sig(float x) {
+    if (x >= 0.0f) return 1.0f / (1.0f + exp(-x));
+    float e = exp(x);
+    return e / (1.0f + e);
+}
+template <int KD>
+kernel void vkc_kda(device const float *xin [[buffer(0)]], device const float *w [[buffer(1)]], device float *st [[buffer(2)]],
+                    device float *o [[buffer(3)]], device const float *fr [[buffer(4)]], device const float *br [[buffer(5)]],
+                    device const float *gr [[buffer(6)]], constant vkc_kda_args &p [[buffer(15)]],
+                    uint3 wg [[threadgroup_position_in_grid]], uint3 nwg [[threadgroups_per_grid]],
+                    uint tidu [[thread_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+    threadgroup float sq[KD], sk[KD], al[KD], ov[128], scal[2];
+    if (p.v[0] == 0) {
+        const int S_ = p.v[1], C_ = p.v[2], KW = p.v[3], PW = p.v[4];
+        int c = int(wg.x * 128u + tidu + wg.y * nwg.x * 128u);
+        if (c >= C_) return;
+        int part = c / PW, j = c - part * PW;
+        float hist[8];
+        int wb = p.v[11] + c * KW, tb = p.v[10] + c * KW;
+        for (int k = 0; k < 8; k++) hist[k] = k < KW ? st[wb + k] : 0.0f;
+        for (int s = 0; s < S_; s++) {
+            for (int k = 0; k < 7; k++) if (k + 1 < KW) hist[k] = hist[k + 1];
+            float cur = xin[p.v[5] + part * p.v[7] + s * p.v[6] + j];
+            for (int k = 0; k < 8; k++) if (k == KW - 1) hist[k] = cur;
+            float sum = 0.0f;
+            for (int k = 0; k < 8; k++) if (k < KW) sum += w[tb + k] * hist[k];
+            o[p.v[8] + s * p.v[9] + c] = sum / (1.0f + exp(-sum));
+        }
+        for (int k = 0; k < 8; k++) if (k < KW) st[wb + k] = hist[k];
+        return;
+    }
+    const int S_ = p.v[1], H_ = p.v[2], VD = p.v[3], Pw = p.v[4], M_OFF = p.v[5], M_ROW = p.v[6], F_OFF = p.v[7], F_ROW = p.v[8];
+    const int B_OFF = p.v[9], B_ROW = p.v[10], G_OFF = p.v[11], G_ROW = p.v[12], Y_OFF = p.v[13], Y_ROW = p.v[14];
+    const int ST_OFF = p.v[15], PRM_OFF = p.v[16], FLAGS = p.v[20];
+    const float LB = as_type<float>(p.v[17]), NEPS = as_type<float>(p.v[18]), EPS = as_type<float>(p.v[19]);
+    int h = int(wg.x), v = int(tidu);
+    bool own = v < VD;
+    float col[KD];
+    int sb = ST_OFF + h * KD * VD;
+    for (int k = 0; k < KD; k++) col[k] = own ? st[sb + k * VD + v] : 0.0f;
+    float ea = (FLAGS & 1) != 0 ? w[PRM_OFF + h] : exp(w[PRM_OFF + h]);
+    float nw = own ? w[PRM_OFF + H_ + Pw + v] : 0.0f;
+    for (int s = 0; s < S_; s++) {
+        int mb = M_OFF + s * M_ROW;
+        for (int k = v; k < KD; k += 128) {
+            sq[k] = xin[mb + h * KD + k];
+            sk[k] = xin[mb + Pw + h * KD + k];
+            float f = fr[F_OFF + s * F_ROW + h * KD + k] + w[PRM_OFF + H_ + h * KD + k];
+            al[k] = exp(LB * vkc_kda_sig(ea * f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (v == 0) {
+            if ((FLAGS & 2) != 0) {
+                float qs = 0.0f, ks = 0.0f;
+                for (int k = 0; k < KD; k++) { qs += sq[k] * sq[k]; ks += sk[k] * sk[k]; }
+                scal[0] = 1.0f / sqrt(qs + NEPS);
+                scal[1] = 1.0f / sqrt(ks + NEPS);
+            } else {
+                float qs = NEPS, ks = NEPS;
+                for (int k = 0; k < KD; k++) { qs += sq[k] * sq[k]; ks += sk[k] * sk[k]; }
+                scal[0] = (1.0f / sqrt(float(KD))) / sqrt(qs);
+                scal[1] = 1.0f / sqrt(ks);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float qn = scal[0], kn = scal[1];
+        float beta = vkc_kda_sig(br[B_OFF + s * B_ROW + h]);
+        float val = own ? xin[mb + 2 * Pw + h * VD + v] : 0.0f;
+        float mem = 0.0f, res = 0.0f;
+        if ((FLAGS & 2) != 0) {
+            for (int k = v; k < KD; k += 128) { float qv = (sq[k] * qn) * (1.0f / sqrt(float(KD))); sq[k] = qv; sk[k] = sk[k] * kn; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int k = 0; k < KD; k++) { col[k] *= al[k]; mem += sk[k] * col[k]; }
+            float vt = (val - mem) * beta;
+            for (int k = 0; k < KD; k++) { col[k] += sk[k] * vt; res += sq[k] * col[k]; }
+        } else {
+            for (int k = 0; k < KD; k++) { col[k] *= al[k]; mem += (sk[k] * kn) * col[k]; }
+            for (int k = 0; k < KD; k++) { col[k] += (sk[k] * kn) * (val - mem) * beta; res += (sq[k] * qn) * col[k]; }
+        }
+        ov[v] = own ? res : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (v == 0) {
+            float sum = 0.0f;
+            for (int d = 0; d < VD; d++) sum += ov[d] * ov[d];
+            scal[0] = 1.0f / sqrt(sum / float(VD) + EPS);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (own) { float yv = res * scal[0] * nw * vkc_kda_sig(gr[G_OFF + s * G_ROW + h * VD + v]); o[Y_OFF + s * Y_ROW + h * VD + v] = yv; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (own) for (int k = 0; k < KD; k++) st[sb + k * VD + v] = col[k];
+}
+typedef decltype(vkc_kda<16>) vkc_kda_t;
+template [[host_name("vkc_kda_16")]] kernel vkc_kda_t vkc_kda<16>;
+template [[host_name("vkc_kda_32")]] kernel vkc_kda_t vkc_kda<32>;
+template [[host_name("vkc_kda_64")]] kernel vkc_kda_t vkc_kda<64>;
+template [[host_name("vkc_kda_128")]] kernel vkc_kda_t vkc_kda<128>;
+template [[host_name("vkc_kda_256")]] kernel vkc_kda_t vkc_kda<256>;
+
+// ---- chain_mhc.comp: manifold-constrained hyper-connections (GLM-5.3, DeepSeek V4): mode 0 a row's split (its norm,
+// pre, post and the Sinkhorn-balanced comb, one thread in the CPU's order), 1 the pre mix, 2 the post/comb write, 3 the
+// streams' mean, 4 the clamped SwiGLU. Words as vk_chain.h's VkcMhc (mode first).
+struct vkc_mhc_args { int mode, S, H, D, iters, x_off, x_row, m_off, m_row, hp_off, hp_row, y_off, y_row, prm_off, n;
+                      float eps, hc_eps, lim; };
+kernel void vkc_mhc(device const float *x [[buffer(0)]], device const float *mx [[buffer(1)]], device float *hp [[buffer(2)]],
+                    device const float *prm [[buffer(3)]], device float *y [[buffer(4)]], constant vkc_mhc_args &p [[buffer(15)]],
+                    uint3 wg [[threadgroup_position_in_grid]], uint3 nwg [[threadgroups_per_grid]],
+                    uint tidu [[thread_index_in_threadgroup]]) {
+    threadgroup float red[256], ms[96];
+    const int tid = int(tidu);
+    if (p.mode == 0) {
+        int s = int(wg.x), H = p.H, HD = H * p.D, nm = (2 + H) * H;
+        int xb = p.x_off + s * p.x_row;
+        float a = 0.0f;
+        for (int i = tid; i < HD; i += 256) { float v = x[xb + i]; a += v * v; }
+        red[tid] = a;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) red[tid] += red[tid + off];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float r = 1.0f / sqrt(red[0] / float(HD) + p.eps);
+        for (int i = tid; i < nm; i += 256) ms[i] = mx[p.m_off + s * p.m_row + i] * r;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid != 0) return;
+        int hb = p.hp_off + s * p.hp_row, pb = p.prm_off;
+        for (int i = 0; i < H; i++) {
+            hp[hb + i] = vkc_kda_sig(ms[i] * prm[pb] + prm[pb + 3 + i]) + p.hc_eps;
+            hp[hb + H + i] = 2.0f * vkc_kda_sig(ms[H + i] * prm[pb + 1] + prm[pb + 3 + H + i]);
+        }
+        int cb = hb + 2 * H, mo = 2 * H;
+        for (int row = 0; row < H; row++) {
+            float mxv = -3.0e38f;
+            for (int c = 0; c < H; c++) {
+                float v = ms[mo + row * H + c] * prm[pb + 2] + prm[pb + 3 + mo + row * H + c];
+                hp[cb + row * H + c] = v;
+                if (v > mxv) mxv = v;
+            }
+            float sum = 0.0f;
+            for (int c = 0; c < H; c++) { float v = exp(hp[cb + row * H + c] - mxv); hp[cb + row * H + c] = v; sum += v; }
+            for (int c = 0; c < H; c++) hp[cb + row * H + c] = hp[cb + row * H + c] / sum + p.hc_eps;
+        }
+        float sums[8];
+        for (int c = 0; c < H; c++) { float sm = 0.0f; for (int row = 0; row < H; row++) sm += hp[cb + row * H + c]; sums[c] = sm; }
+        for (int row = 0; row < H; row++) for (int c = 0; c < H; c++) hp[cb + row * H + c] /= sums[c] + p.hc_eps;
+        for (int it = 1; it < p.iters; it++) {
+            for (int row = 0; row < H; row++) { float sm = 0.0f; for (int c = 0; c < H; c++) sm += hp[cb + row * H + c]; sums[row] = sm; }
+            for (int row = 0; row < H; row++) for (int c = 0; c < H; c++) hp[cb + row * H + c] /= sums[row] + p.hc_eps;
+            for (int c = 0; c < H; c++) { float sm = 0.0f; for (int row = 0; row < H; row++) sm += hp[cb + row * H + c]; sums[c] = sm; }
+            for (int row = 0; row < H; row++) for (int c = 0; c < H; c++) hp[cb + row * H + c] /= sums[c] + p.hc_eps;
+        }
+        return;
+    }
+    int i = int(wg.x * 256u + tidu + wg.y * nwg.x * 256u);
+    if (p.mode == 4) {
+        if (i >= p.n) return;
+        float g = x[p.x_off + i], u = mx[p.m_off + i];
+        g = g > p.lim ? p.lim : g;
+        u = u < -p.lim ? -p.lim : (u > p.lim ? p.lim : u);
+        y[p.y_off + i] = (g / (1.0f + exp(-g))) * u;
+        return;
+    }
+    int H = p.H, D = p.D;
+    if (p.mode == 2) {
+        if (i >= p.S * H * D) return;
+        int s = i / (H * D), r = i - s * H * D, j = r / D, d = r - j * D;
+        int xb = p.x_off + s * p.x_row, hb = p.hp_off + s * p.hp_row;
+        float v = 0.0f;
+        for (int k = 0; k < H; k++) v += hp[hb + 2 * H + k * H + j] * x[xb + k * D + d];
+        v += hp[hb + H + j] * mx[p.m_off + s * p.m_row + d];
+        y[p.y_off + s * p.y_row + j * D + d] = v;
+        return;
+    }
+    if (i >= p.S * D) return;
+    int s = i / D, d = i - s * D;
+    int xb = p.x_off + s * p.x_row, hb = p.hp_off + s * p.hp_row;
+    float v = 0.0f;
+    if (p.mode == 1) { for (int k = 0; k < H; k++) v += hp[hb + k] * x[xb + k * D + d]; }
+    else { for (int k = 0; k < H; k++) v += x[xb + k * D + d]; v = v / float(H); }
+    y[p.y_off + s * p.y_row + d] = v;
+}
