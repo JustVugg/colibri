@@ -3235,14 +3235,18 @@ __global__ static void __launch_bounds__(256) cc_route_256_k(const float *__rest
  * block's warp g at lane l), so each warp's max and sum are the same butterflies over the same lanes, taken in warp
  * order as the block's shared memory took them, and a pick is the largest value above NEG with the lowest expert on
  * a tie, as there: the same ids and weights, bit for bit, without a barrier (8 picks: 16 of them) */
-__global__ static void __launch_bounds__(32) cc_route_256w_k(const float *__restrict__ l, const float *__restrict__ bias,
+/* route_dup's form: one block of a warp a row; each row's picks into ids2 and w2 too and its nx floats of x into xd (the
+ * host's), then, every row in, the word v at flag (cc_signal_k's fences) */
+__global__ static void __launch_bounds__(256) cc_route_256w_k(const float *__restrict__ l, const float *__restrict__ bias,
                                                              int *__restrict__ ids, float *__restrict__ w, CcRoute p,
-                                                             int *__restrict__ ids2 = nullptr, float *__restrict__ w2 = nullptr) {
+                                                             int *__restrict__ ids2 = nullptr, float *__restrict__ w2 = nullptr,
+                                                             const float *__restrict__ x = nullptr, float *xd = nullptr, int nx = 0,
+                                                             volatile unsigned *flag = nullptr, unsigned v = 0) {
     COLI_PDL_WAIT();
     const float NEG = -3.402823466e38f;
-    int s = blockIdx.x;
-    if (s >= p.S) return;
-    const int lane = threadIdx.x;
+    const int s = (int)blockIdx.x * (int)(blockDim.x >> 5) + (int)(threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (s < p.S) {
     float sc[8], pk[8];
     #pragma unroll
     for (int g = 0; g < 8; g++) {
@@ -3290,10 +3294,17 @@ __global__ static void __launch_bounds__(32) cc_route_256w_k(const float *__rest
     if (lane < p.K) {
         float div = wsum + p.norm_eps;
         bool norm = (p.norm == 1 || (p.norm == 2 && p.K > 1)) && div > 0.f;
-        float x = norm ? my_w / div : my_w;
+        float xw = norm ? my_w / div : my_w;
         ids[p.i_off + s * p.i_row + lane] = my_id;
-        w[p.w_off + s * p.w_row + lane] = x * p.scale;
-        if (ids2) { ids2[p.i_off + s * p.i_row + lane] = my_id; w2[p.w_off + s * p.w_row + lane] = x * p.scale; }   /* route_dup's */
+        w[p.w_off + s * p.w_row + lane] = xw * p.scale;
+        if (ids2) { ids2[p.i_off + s * p.i_row + lane] = my_id; w2[p.w_off + s * p.w_row + lane] = xw * p.scale; }   /* route_dup's */
+    }
+    if (xd) for (int k = lane; k < nx; k += 32) xd[(size_t)s * nx + k] = x[(size_t)s * nx + k];
+    }   /* s < p.S */
+    if (flag) {
+        __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) { *flag = v; __threadfence_system(); }
     }
 }
 __global__ static void __launch_bounds__(256) cc_route_k(const float *__restrict__ l, const float *__restrict__ bias,
@@ -5202,7 +5213,8 @@ static int cc_route(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, const CcRoute *
             /* COLI_CUDA_ROUTE_WARP (on): a warp a row, the same picks and weights (cc_route_256w_k) */
             static int warp = -1;
             if (warp < 0) { const char *ew = getenv("COLI_CUDA_ROUTE_WARP"); warp = !(ew && *ew == '0'); }
-            if (warp) coli_launch(cc_route_256w_k, (unsigned)p->S, 32, 0, c->stream, fp(l), fp(bias), (int *)fpw(ids), fpw(w), *p);
+            if (warp) coli_launch(cc_route_256w_k, (unsigned)p->S, 32, 0, c->stream, fp(l), fp(bias), (int *)fpw(ids), fpw(w), *p,
+                                  (int *)nullptr, (float *)nullptr, (const float *)nullptr, (float *)nullptr, 0, (volatile unsigned *)nullptr, 0u);
             else coli_launch(cc_route_256_k, (unsigned)p->S, 256, 0, c->stream, fp(l), fp(bias), (int *)fpw(ids), fpw(w), *p);
             return launched(c, "route");
         }
@@ -5211,11 +5223,16 @@ static int cc_route(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, const CcRoute *
     return launched(c, "route");
 }
 /* cc_route's picks into ids and w and, at the same offsets, into ids2 and w2 (a decode step's routes for the host's
- * books: the copies after a route, in the route's own kernel); -1 not taken (the caller routes and copies) */
-static int cc_route_dup(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, CcBuf *ids2, CcBuf *w2, const CcRoute *p) {
-    CcCtx *c = live(CC_OVERLAP_DOWN);
-    if (!c || !l || !ids || !w || !ids2 || !w2 || !p || p->S < 1 || p->E != 256 || p->K < 1 || p->K > 32 || (p->kind != 0 && p->kind != 1) ||
-        p->n_group > 1 || p->has_bias < 0 || p->has_bias > 2 || (p->has_bias && !bias) || !(p->temp > 0.f)) return -1;
+ * books: the copies after a route, in the route's own kernel); with xd the S rows of nx floats of x into it and then,
+ * with flag, the word v at its word (a copy and a cc_signal after the route, in the same kernel); -1 not taken */
+static int cc_route_dup(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, CcBuf *ids2, CcBuf *w2, CcBuf *x, CcBuf *xd, int nx,
+                        CcBuf *flag, size_t word, unsigned v, const CcRoute *p) {
+    CcCtx *c = live(flag ? CC_ORDERED : CC_OVERLAP_DOWN);   /* a word joins the readbacks before it, as cc_signal */
+    if (!c || !l || !ids || !w || !ids2 || !w2 || !p || p->S < 1 || p->S > 8 || p->E != 256 || p->K < 1 || p->K > 32 ||
+        (p->kind != 0 && p->kind != 1) || p->n_group > 1 || p->has_bias < 0 || p->has_bias > 2 || (p->has_bias && !bias) || !(p->temp > 0.f))
+        return -1;
+    if ((xd && (!x || nx < 1 || (size_t)p->S * nx * 4 > x->bytes || (size_t)p->S * nx * 4 > xd->bytes)) ||
+        (flag && (flag->kind != CC_DOWN || (word + 1) * 4 > flag->bytes))) return -1;
     const char *e = getenv("COLI_CUDA_ROUTE_FAST");
     if (!(e ? *e != '0' : (!c->device_profile || (c->kernel_mask & Q36_EXPERT_ROUTE) != 0))) return -1;
     static int warp = -1;
@@ -5224,9 +5241,18 @@ static int cc_route_dup(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, CcBuf *ids2
     const size_t ni = (size_t)(p->i_off + (p->S - 1) * p->i_row + p->K) * 4, nw = (size_t)(p->w_off + (p->S - 1) * p->w_row + p->K) * 4;
     if ((size_t)(p->l_off + (p->S - 1) * p->l_row + p->E) * 4 > l->bytes || ni > ids->bytes || ni > ids2->bytes || nw > w->bytes || nw > w2->bytes) return -1;
     cc_down_access(ids2); cc_down_access(w2);   /* as cc_copy's destination */
-    g_st.bytes_down += (size_t)p->S * p->K * 8;
-    coli_launch(cc_route_256w_k, (unsigned)p->S, 32, 0, c->stream, fp(l), fp(bias), (int *)fpw(ids), fpw(w), *p, (int *)ids2->d, w2->d);
-    return launched(c, "route") ? 1 : 0;
+    if (xd) { cc_down_access(xd); (void)fp(x); }
+    g_st.bytes_down += (size_t)p->S * p->K * 8 + (xd ? (size_t)p->S * nx * 4 : 0);
+    coli_launch(cc_route_256w_k, 1u, 32u * (unsigned)p->S, 0, c->stream, fp(l), fp(bias), (int *)fpw(ids), fpw(w), *p, (int *)ids2->d, w2->d,
+                xd ? (const float *)x->d : (const float *)nullptr, xd ? xd->d : (float *)nullptr, xd ? nx : 0,
+                flag ? (volatile unsigned *)flag->d + word : (volatile unsigned *)nullptr, v);
+    if (!launched(c, "route")) return 0;
+    if (flag && cc_flush_on(c->device)) {   /* cc_signal's: the frame's work on its way to the card */
+        const cudaError_t r = cudaStreamQuery(c->stream);
+        if (r == cudaErrorNotReady) (void)cudaGetLastError();
+        else if (!cc_ok(c, r, "signal flush")) return 0;
+    }
+    return 1;
 }
 static int cc_moe(CcBuf *tab, CcBuf *x, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *y, CcBuf *hy, const CcMoe *p) {
     CcCtx *c = cur();

@@ -2742,21 +2742,27 @@ static int q38cc_dm_route(Q38CChain *ch, Model *m, Layer *l, int i, int n, unsig
     /* the shared expert reads mixed and writes hs, ds and sgd (gs, us), which nothing below touches */
     const int side = q38cc_side_on() && cc_side_begin();
     if (side && !(q38cc_shared(ch, m, l, i, n) && cc_side_end())) return 0;
-    int ok = cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n);
-    if (ok) {   /* the routes and the host's copy of them in one kernel where the backend has it, else the route and two copies */
-        const int rd = cc_route_dup(ch->lg, NULL, ch->dm_ids, ch->dm_w, ch->dm_idsd, ch->dm_wd, &rp);
+    const int hosted = q38cc_dm_hosted(ch, i, n);
+    const int la = hosted && q38la_on() && ch->la_idsd && n <= Q38CC_DM_ROWS && i + 1 < c->layers;
+    const int sig = hosted && !la;   /* the rows and the host's word in the route's kernel (the look-ahead's routes go first) */
+    int ok = cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n), rd = -1;
+    if (ok) {   /* the routes, the host's copy of them, its rows and its word in one kernel where the backend has it, else
+                 * the route, two copies, the rows' copy and the signal */
+        rd = cc_route_dup(ch->lg, NULL, ch->dm_ids, ch->dm_w, ch->dm_idsd, ch->dm_wd, sig ? ch->mixed : NULL, sig ? ch->mixd : NULL, H,
+                          sig ? ch->dm_dfl : NULL, 0, sig ? ch->dm_seq + 1 : 0, &rp);
         ok = rd > 0 || (rd < 0 && cc_route(ch->lg, NULL, ch->dm_ids, ch->dm_w, &rp) &&
                         cc_copy(ch->dm_idsd, io, ch->dm_ids, io, (size_t)n * K) && cc_copy(ch->dm_wd, io, ch->dm_w, io, (size_t)n * K));
     }
     *v = 0;
     if (posted) *posted = 0;
-    if (ok && q38cc_dm_hosted(ch, i, n)) {
-        if (q38la_on() && ch->la_idsd && n <= Q38CC_DM_ROWS && i + 1 < c->layers) {   /* the next layer's routes, read with the word */
+    if (ok && hosted) {
+        if (la) {   /* the next layer's routes, read with the word */
             CcRoute lp = {n, E, K, 0, 0, E, 0, 0, 0, K, 0, K, 1, 1, c->norm_topk ? 1 : 0, 1.f, 1.f, 0.f};
             ok = cc_matmul(q38cc_t(ch, &m->L[i + 1].router), ch->mixed, 0, ch->la_lg, 0, n) && cc_route(ch->la_lg, NULL, ch->la_ids, ch->la_w, &lp) &&
                  cc_copy(ch->la_idsd, (size_t)(i + 1) * ch->rows * K, ch->la_ids, 0, (size_t)n * K);
         }
-        *v = ++ch->dm_seq; ok = ok && cc_copy(ch->mixd, 0, ch->mixed, 0, (size_t)n * H) && cc_signal(ch->dm_dfl, 0, *v);
+        *v = ++ch->dm_seq;
+        if (!(sig && rd > 0)) ok = ok && cc_copy(ch->mixd, 0, ch->mixed, 0, (size_t)n * H) && cc_signal(ch->dm_dfl, 0, *v);
         int fg = 100 + Q38CC_I4_TYPE, fd = fg;   /* the int4 pool's places: Q38CC_I4_TYPE */
         if (ok && posted && sv && (ch->i4_pool || (qt_chain_layer_format(i, &fg, &fd) && fg >= 100 && fd >= 100))) {   /* the server's from here */
             q38cc_srv_post(sv, i, n, *v, fg - 100, fd - 100, (const int *)cc_ptr(ch->dm_idsd) + io, (const float *)cc_ptr(ch->dm_wd) + io,

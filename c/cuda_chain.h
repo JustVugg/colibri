@@ -650,8 +650,11 @@ typedef struct ColiCudaChainOps {
     int (*side_end)(void);
     int (*side_join)(void);
     /* route_dup: route's picks into ids and w and, at the same offsets, into ids2 and w2 (CC_DOWN: the host's copy of a
-     * decode step's routes, in the route's own kernel); 1 done, -1 not taken (the caller's route and copies), 0 a failure */
-    int (*route_dup)(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, CcBuf *ids2, CcBuf *w2, const CcRoute *p);
+     * decode step's routes, in the route's own kernel); with xd (S rows up to 8) the rows of nx floats of x into xd and
+     * then, with flag, the word v at its word (copy and signal after the route, in the same kernel). 1 done, -1 not
+     * taken (the caller's route, copies and signal), 0 a failure */
+    int (*route_dup)(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, CcBuf *ids2, CcBuf *w2, CcBuf *x, CcBuf *xd, int nx,
+                     CcBuf *flag, size_t word, unsigned v, const CcRoute *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -700,9 +703,11 @@ static inline int cc_side_ready(void) {
     const ColiCudaChainOps *o = cc_ops();
     return o && o->size >= offsetof(ColiCudaChainOps, side_join) + sizeof o->side_join && o->side_begin && o->side_end && o->side_join;
 }
-static inline int cc_route_dup(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, CcBuf *ids2, CcBuf *w2, const CcRoute *p) {
+static inline int cc_route_dup(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, CcBuf *ids2, CcBuf *w2, CcBuf *x, CcBuf *xd, int nx,
+                               CcBuf *flag, size_t word, unsigned v, const CcRoute *p) {
     const ColiCudaChainOps *o = cc_ops();
-    return o && o->size >= offsetof(ColiCudaChainOps, route_dup) + sizeof o->route_dup && o->route_dup ? o->route_dup(l, bias, ids, w, ids2, w2, p) : -1;
+    return o && o->size >= offsetof(ColiCudaChainOps, route_dup) + sizeof o->route_dup && o->route_dup ?
+           o->route_dup(l, bias, ids, w, ids2, w2, x, xd, nx, flag, word, v, p) : -1;
 }
 static inline int cc_side_begin(void) { return cc_side_ready() ? cc_ops()->side_begin() : 0; }
 static inline int cc_side_end(void) { return cc_side_ready() ? cc_ops()->side_end() : 1; }
