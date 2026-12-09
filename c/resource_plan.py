@@ -3730,7 +3730,8 @@ def chat_context(model, env=None, kv_slots=1, available=None):
     limits = family.limits
     if family.modality != "text" or checkpoint_decides(resolved) or not limits.context_env:
         return None, "not a chat model"
-    for name in (limits.context_env,) + (("MIMO_CTX",) if family.id == "mimo" else ()):
+    own = {"mimo": ("MIMO_CTX",), "ergo": ("ERGO_CTX",)}.get(family.id, ())
+    for name in (limits.context_env,) + own:
         if env.get(name):
             return None, f"{name} is set"
     ram = env.get("RAM_GB", "")

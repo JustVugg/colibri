@@ -135,6 +135,14 @@ static const ColiSegmentConformanceFixture g_fixtures[] = {
         3, 8, 6, 64, UINT32_C(0x48593446),
     },
     {
+        "ergo", "Amazon Ergo", "fixture/ergo-kv-ring-v1",
+        "global NoPE KV + sliding-window KV ring",
+        "tools/make_ergo_tiny.py",
+        COLI_SEGMENT_FIXTURE_KV |
+            COLI_SEGMENT_FIXTURE_SLIDING_RING,
+        2, 8, 4, 64, UINT32_C(0x4552474f),
+    },
+    {
         "mimo", "MiMo-V2.6", "fixture/mimo-kv-ring-sink-v1",
         "full-attention KV + sliding-window KV ring with sink logits + vision",
         "tools/make_mimo_tiny.py",
@@ -395,7 +403,8 @@ DECLARE_OPEN_WRAPPER(qwen38, 6)
 DECLARE_OPEN_WRAPPER(deepseek_v4, 7)
 DECLARE_OPEN_WRAPPER(deepseek_v41, 8)
 DECLARE_OPEN_WRAPPER(hy4_flash, 9)
-DECLARE_OPEN_WRAPPER(mimo, 10)
+DECLARE_OPEN_WRAPPER(ergo, 10)
+DECLARE_OPEN_WRAPPER(mimo, 11)
 
 #define FIXTURE_ADAPTER(name)                                                  \
     {                                                                          \
@@ -423,6 +432,7 @@ static const ColiSegmentAdapter g_adapters[] = {
     FIXTURE_ADAPTER(deepseek_v4),
     FIXTURE_ADAPTER(deepseek_v41),
     FIXTURE_ADAPTER(hy4_flash),
+    FIXTURE_ADAPTER(ergo),
     FIXTURE_ADAPTER(mimo),
 };
 

@@ -633,7 +633,7 @@ jobs:
         run: |
           cd c
           rc=0
-          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash mimo qwenimage laya gliner_decide"
+          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo qwenimage laya gliner_decide"
           if [ "${{ matrix.v4 }}" = "1" ]; then ENGINES="$ENGINES deepseek-v4"; fi
           # -j: deepseek-v4 is a dozen units, and the macOS and Windows runners have the cores
           # (one engine a call, so a failure still names its engine)
@@ -1687,6 +1687,21 @@ jobs:
       - name: Generate the fixture, build laya, compare with the committed reference
         run: make -C c laya-tiny-check
 
+  ergo-tiny-check:
+    name: Ergo tiny oracle (vs transformers' Ergo) and its prefix store served
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the fixture generator's one dependency
+        run: pip install numpy
+      - name: Generate the fixture, build ergo, compare with the committed reference
+        run: make -C c ergo-tiny-check
+      - name: The prefix store against a cold engine
+        run: make -C c ergo-tiny-serve-check
+
   gliner-decide-tiny-check:
     name: GLiNER2.5-Decide tiny oracle (vs the gliner2 package) and POST /v1/systemone end to end
     runs-on: ubuntu-latest
@@ -2412,6 +2427,9 @@ jobs:
           make hy4_flash.exe CUDA_DLL=1
           test -f hy4_flash.exe || { echo "hy4_flash CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "hy4_flash.exe built against the DLL loader"
+          make ergo.exe CUDA_DLL=1
+          test -f ergo.exe || { echo "ergo CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
+          echo "ergo.exe built against the DLL loader"
           make mimo.exe CUDA_DLL=1
           test -f mimo.exe || { echo "mimo CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "mimo.exe built against the DLL loader"
@@ -2487,6 +2505,7 @@ jobs:
             c/qwen38.exe
             c/deepseek_v41.exe
             c/hy4_flash.exe
+            c/ergo.exe
             c/mimo.exe
             c/inkling.exe
             c/olmoe.exe
@@ -2509,7 +2528,7 @@ jobs:
       # rieseguiva un binario non strumentato. Uno di quei test era rosso da
       # settimane senza che nessuno potesse vederlo.
       - name: Build the engines those tests exercise
-        run: make -C c -j"$(nproc)" kimi_k3 inkling colibri olmoe qwen38 qwen36 deepseek_v41 qwenimage glm53 mimo
+        run: make -C c -j"$(nproc)" kimi_k3 inkling colibri olmoe qwen38 qwen36 deepseek_v41 qwenimage glm53 mimo ergo
       - name: Python test suite
         run: cd c && python3 -m unittest discover -s tests -p 'test_*.py'
 

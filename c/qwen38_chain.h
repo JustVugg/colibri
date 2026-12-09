@@ -225,6 +225,17 @@ static int q38c_kvh_want(void) {
  * the mirror was split (its attention twice the time) and the chunks were 151 rows: on
  * an RTX PRO 4000, Qwen3.8 IQ2_XS at 64K of context decoded at 32 to 36 tok/s beside a
  * 19.8 GiB tier and at 40 beside 16 GiB, its prefill 87 against 115 tok/s. */
+/* a prompt row's chain scratch, counted as q38c_chunk_rows counts it, at a context's capacity */
+static size_t q38c_prompt_row_bytes(Model *m, int ctx) {
+    Q38Chain *ch = q38c_of(m, 0);
+    if (!ch || ctx < 1) return 0;
+    int keep = ch->rows, cap = m->kv_cap;
+    m->kv_cap = ctx;
+    ch->rows = 1; g_q38c_count = 0; q38c_bufs(ch, m, 1); long long b1 = g_q38c_count;
+    ch->rows = 2; g_q38c_count = 0; q38c_bufs(ch, m, 2); long long b2 = g_q38c_count;
+    g_q38c_count = -1; ch->rows = keep; m->kv_cap = cap;
+    return b2 > b1 ? (size_t)(b2 - b1) : 0;
+}
 static size_t q38c_late_bytes(Model *m, int ctx) {
     Q38Chain *ch = q38c_of(m, 0);
     if (!ch || ctx < 1) return 0;
@@ -234,13 +245,7 @@ static size_t q38c_late_bytes(Model *m, int ctx) {
     const size_t es = q38c_kvh_want() ? 2 : sizeof(float);   /* the K/V mirrors' element; the index keys stay float32 */
     size_t kv = (size_t)ch->n_attn * ((2 * kvo * es + idx * sizeof(float)) * (size_t)ctx + idx * nb * sizeof(float)), q = vkc_dev_avail() / 4;
     if (kv > q) kv = q;
-    /* a row's scratch counted as q38c_chunk_rows counts it, at this context's capacity */
-    int keep = ch->rows, cap = m->kv_cap;
-    m->kv_cap = ctx;
-    ch->rows = 1; g_q38c_count = 0; q38c_bufs(ch, m, 1); long long b1 = g_q38c_count;
-    ch->rows = 2; g_q38c_count = 0; q38c_bufs(ch, m, 2); long long b2 = g_q38c_count;
-    g_q38c_count = -1; ch->rows = keep; m->kv_cap = cap;
-    return kv + 512 * (size_t)(b2 - b1);
+    return kv + 512 * q38c_prompt_row_bytes(m, ctx);
 }
 /* Plan and allocate the KV mirror before sizing a prompt chunk. */
 static int q38c_mirror(Q38Chain *ch, Model *m) {
@@ -1445,8 +1450,15 @@ static int q38c_lm_layers(Model *m, Q38Chain *ch, const int *ids, int S, int pos
  * split takes places (q38c_pool_ok); otherwise serve_mux keeps the chain off, as before. */
 static int g_q38c_places = -1;   /* the planned places, -1 unplanned */
 /* KV_SLOTS > 1 with COLI_KV_PLAN: the places past the chain's own, kept out of the expert tier's budget
- * (vk_tier's chain_bytes): as many as half the device's free memory holds when the tier is sized */
-static size_t q38c_places_bytes(Model *m) {
+ * (vk_tier's chain_bytes): as many as the room past every expert, the dense part and the chain's own mirrors
+ * holds (`taken`), never out of the experts' room, as qwen36's since #3283. Half the device's free memory,
+ * taken first, left a Quadro P5200 16 GB with Qwen4-35B-A3B UD-Q5_K_M at --kv-slots 8 and 65536 positions
+ * 1,677 experts on the card for 4 places no conversation had opened (#3325); a card that holds every expert
+ * keeps its places. */
+#ifndef Q38_PROMPT_ROOM_ROWS
+#define Q38_PROMPT_ROOM_ROWS 2048   /* the prompt chunks' rows a card short of its experts keeps room for */
+#endif
+static size_t q38c_places_bytes(Model *m, size_t taken) {
     if (g_q38_mux_slots < 2 || !coli_kv_plan()) return 0;
     Cfg *c = &m->c;
     const int ctx = m->kv_cap > 0 ? m->kv_cap : m->max_t > 0 ? m->max_t : qwen38_max_ctx();
@@ -1458,13 +1470,19 @@ static size_t q38c_places_bytes(Model *m) {
         per += c->is_attn[i] ? 2 * kvo * cap * (q38c_kvh_want() ? 2 : 4) + ((size_t)c->idx_dim * cap + (size_t)c->idx_dim * nb) * 4
                              : (nr + nc) * 4;
     if (c->ple_layer >= 0) per += 2 * q38c_ple_cells(c) * 4;
-    const size_t margin = (size_t)512 << 20, avail = vkc_dev_avail() / 2;
+    const size_t margin = (size_t)512 << 20, dev = vkc_dev_avail(), avail = dev > taken ? dev - taken : 0;
     int p = 1;
     while (p < g_q38_mux_slots && (size_t)p * per + margin <= avail) p++;
     g_q38c_places = p;
     fprintf(stderr, "[qwen38] KV plan: %d of KV_SLOTS=%d conversations keep their whole context on the device, %.2f GiB each%s\n",
             p, g_q38_mux_slots, per / 1073741824.0, p < g_q38_mux_slots ? "; the others wait for a place (a shorter --ctx holds more)" : "");
-    return p > 1 ? (size_t)(p - 1) * per + margin : 0;
+    size_t b = p > 1 ? (size_t)(p - 1) * per + margin : 0;
+    /* A card short of its experts stages a prompt chunk's host-pool experts once a chunk, so the chunk's rows decide how
+     * often: the experts' room alone left Qwen4-35B-A3B UD-Q4_K_XL at --kv-slots 8 and 65536 positions 1.9 GiB for the
+     * KV mirror and the chunk (a 15K-token prompt 5% slower). Room for 2048-row chunks, twice (vkc_chunk_rows takes half
+     * of what is free), out of the experts such a card could not hold all of anyway, as qwen36's (#3247). */
+    if (c->experts > 0 && dev < taken) b += 2 * (size_t)Q38_PROMPT_ROOM_ROWS * q38c_prompt_row_bytes(m, ctx);
+    return b;
 }
 static size_t q38c_conv_bytes(const Q38Chain *ch, Model *m) {
     Cfg *c = &m->c;
