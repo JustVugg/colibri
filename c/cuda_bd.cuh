@@ -2155,9 +2155,9 @@ __global__ static void __launch_bounds__(NW * 32) bd_gemv_i8_mk(BdMulti P, const
  * 3.7 warps a multiprocessor and ran at half the card's bandwidth): KS warps a row, part p the steps ln + lpr (p + KS j)
  * of its lanes, each part's lanes added as the GEMV's, then the parts in order. Its own bits, the same for every S
  * (a decode step's rows and a verify's alike); x quantized once (bdx_quant_k) */
-template <int T, int NR, int KS>
+template <int T, int NR, int KS, bool GQ = true>
 __global__ static void __launch_bounds__(256) bd_gemv_i8_mks(BdMulti P, const bd_u32 *__restrict__ tab, int I, int rowWords, int S,
-                                                             int nr, int lpr, const uint4 *__restrict__ gq) {
+                                                             int nr, int lpr, const uint4 *__restrict__ gq, const float *__restrict__ x) {
     COLI_PDL_WAIT();
     extern __shared__ uint4 bd_sm4[];
     __shared__ float red[8][NR][32];
@@ -2169,10 +2169,20 @@ __global__ static void __launch_bounds__(256) bd_gemv_i8_mks(BdMulti P, const bd
     const int O = P.O[m], bx = (int)blockIdx.x - P.b0[m], nbx = P.b0[m + 1] - P.b0[m];
     const int s0 = (int)blockIdx.y * nr, nrow = min(nr, S - s0);
     const int nb = I / 32, qr = bd_xq_row(I);
-    const float *gdx = reinterpret_cast<const float *>(gq + (size_t)S * qr);
-    const int *gxs = reinterpret_cast<const int *>(gdx + (size_t)S * nb);
-    const BdX X = {gq + (size_t)s0 * qr, gdx + (size_t)s0 * nb, gxs + (size_t)s0 * 2 * nb, qr, nb};
-    __syncthreads();   /* the tables */
+    BdX X;
+    if (GQ) {   /* x quantized once for every block (bdx_quant_k) */
+        const float *gdx = reinterpret_cast<const float *>(gq + (size_t)S * qr);
+        const int *gxs = reinterpret_cast<const int *>(gdx + (size_t)S * nb);
+        X = {gq + (size_t)s0 * qr, gdx + (size_t)s0 * nb, gxs + (size_t)s0 * 2 * nb, qr, nb};
+    } else {    /* the block's rows of x quantized in its shared memory (bd_gemv_i8_k's: the same bits), no launch of its own */
+        constexpr int TW = bd_tab_words(T);
+        uint4 *xq = bd_sm4 + TW / 4;
+        float *dx = reinterpret_cast<float *>(xq + nr * qr);
+        int *xs = reinterpret_cast<int *>(dx + nr * nb);
+        bdx_quant(x + (size_t)s0 * I, nrow, I, xq, dx, xs);
+        X = {xq, dx, xs, qr, nb};
+    }
+    __syncthreads();   /* the tables, and the quantized rows */
     constexpr int NWR = 8 / KS;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, part = warp % KS, wr = warp / KS;
     const int rps = 32 / lpr, sub = lane / lpr, ln = lane % lpr;
@@ -2219,8 +2229,11 @@ static int bd_gemv_multi_t(BdMulti P, const bd_u32 *tab, const float *x, int I, 
     static int split = -1;
     if (split < 0) { const char *e = getenv("COLI_CUDA_MULTI_SPLIT"); split = !(e && *e == '0'); }
     if (split && most * lpr / 32 <= 8 * 64 && I / 32 / lpr >= 8) {
-        const uint4 *gq = bd_xq_quant(x, S, I, st);
-        if (!gq) return 0;
+        /* x quantized in each block where its rows fit in shared memory (no bdx_quant_k launch), else once */
+        const size_t smx = bd_gemv_i8_smem(T, I, nr);
+        const int inb = smx <= smem_max;
+        const uint4 *gq = inb ? nullptr : bd_xq_quant(x, S, I, st);
+        if (!inb && !gq) return 0;
         const int rows_b = 2 * (32 / lpr);   /* 8 warps, 4 a row */
         int tot = 0;
         for (int k = 0; k < P.n; k++) {
@@ -2230,9 +2243,10 @@ static int bd_gemv_multi_t(BdMulti P, const bd_u32 *tab, const float *x, int I, 
         }
         P.b0[P.n] = tot;
         const dim3 g((unsigned)tot, (unsigned)((S + nr - 1) / nr));
-#define BD_MS(NR_) do { static unsigned raised; bd_smem_raise((const void *)bd_gemv_i8_mks<T, NR_, 4>, sm, smem_max, &raised); \
-        coli_launch(bd_gemv_i8_mks<T, NR_, 4>, g, 256, sm, st, P, tab, I, rowWords, S, nr, lpr, gq); } while (0)
-        if (nr > 1) BD_MS(BD_GEMV_NR); else BD_MS(1);
+#define BD_MS(NR_, GQ_, SM_) do { static unsigned raised; bd_smem_raise((const void *)bd_gemv_i8_mks<T, NR_, 4, GQ_>, SM_, smem_max, &raised); \
+        coli_launch(bd_gemv_i8_mks<T, NR_, 4, GQ_>, g, 256, SM_, st, P, tab, I, rowWords, S, nr, lpr, gq, x); } while (0)
+        if (inb) { if (nr > 1) BD_MS(BD_GEMV_NR, false, smx); else BD_MS(1, false, smx); }
+        else { if (nr > 1) BD_MS(BD_GEMV_NR, true, sm); else BD_MS(1, true, sm); }
 #undef BD_MS
         return 1;
     }
