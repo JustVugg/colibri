@@ -259,6 +259,12 @@ int main(void) {
         test_ds_swiglu(5000, 10.0f); test_ds_swiglu(3000, 0.0f);
         printf("dsv4 done (%d failed)\n", fails);
     }
+    /* full attention (Qwen-Image's blocks) */
+    {
+        test_attn_full(5, 9, 2, 32); test_attn_full(64, 64, 1, 128); test_attn_full(130, 200, 3, 128);
+        test_attn_full(70, 129, 2, 64); test_attn_full(1, 300, 4, 128);
+        printf("attn_full done (%d failed)\n", fails);
+    }
     mc_xb(10, COLI_VK_ACT_SWIGLU, 0.f, 3); mc_xb(108, COLI_VK_ACT_SWIGLU, 0.f, 3); mc_xb(108, COLI_VK_ACT_SWIGLU, 0.f, 11);
     mc_xb(108, COLI_VK_ACT_SWIGLU, 0.5f, 3); mc_xb(10, COLI_VK_ACT_SITU, 0.f, 3);
     printf("expert batch done (%d failed)\n", fails);

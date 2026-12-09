@@ -31,7 +31,6 @@ void coli_vk_window_trunk_ask(void) {}
 void coli_vk_window_trunk_first(void) {}
 int vkc_attn_block_rows(void) { return 0; }
 int vkc_attn_flash_rows(void) { return 0; }
-int vkc_attn_full(VkcBuf *qkv, VkcBuf *o, const VkcAttnFull *p) { return 0; }
 int vkc_attn_full_coop(VkcBuf *qkv, VkcBuf *o, const VkcAttnFull *p) { return 0; }
 int vkc_attn_full_coop_ready(int hd) { return 0; }
 int vkc_attn_part_chunks(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, const VkcAttnW *p, int blk, int anchor, int st_off, int ch, int nz, int o_z, int st_z) { return 0; }

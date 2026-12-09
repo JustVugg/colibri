@@ -2356,3 +2356,103 @@ kernel void vkc_dsv4(device const float *b0 [[buffer(0)]], device const float *b
     if ((flags & 1) != 0) r = vkc_bf16r(r);
     if (live) y5[ya] = r;
 }
+
+// ---- chain_attn_full.comp: full (non-causal) attention for Qwen-Image's blocks: a threadgroup of 256 a block of 64
+// query rows of a head, the keys in tiles of 64, Q^T and K^T chunks of 16 dims staged (the shader's 32 and its V chunks
+// of 32 keys take 39 KB, past Metal's 32 KB: 16 each, the same sums in the same order), the softmax online in float
+// (HD 32, 64, 128 an instance each: vkc_attn_full_32 ..). Words as VkcAttnFull.
+struct vkc_attn_full_args { int S, T, H, hd, q_off, q_row, k_off, v_off, kv_row, o_off, o_row; float scale; };
+template <int HD>
+kernel void vkc_attn_full(device const float *x [[buffer(0)]], device float *o [[buffer(1)]],
+                          constant vkc_attn_full_args &p [[buffer(15)]], uint3 wg [[threadgroup_position_in_grid]],
+                          uint tidu [[thread_index_in_threadgroup]]) {
+    constexpr int BR = 64, BC = 64, DC = 16, VC = 16, LD = 68, NG = HD >= 64 ? HD / 64 : 1;   // Metal: 32 KB of threadgroup memory
+    threadgroup float4 sb4[2 * DC * LD / 4];
+    threadgroup float4 pt4[BC * LD / 4];
+    threadgroup float red[BR * 16];
+    threadgroup float *sbf = (threadgroup float *)sb4;
+    const int t = int(tidu), ty = t / 16, tx = t % 16;
+    const int h = int(wg.y), r0 = int(wg.x) * BR, hb = h * HD;
+    float4 acc[4][2];
+    float2 acc2[4];
+    float m[4], l[4];
+    for (int i = 0; i < 4; i++) { m[i] = -1e30f; l[i] = 0.0f; acc[i][0] = float4(0.0f); acc[i][1] = float4(0.0f); acc2[i] = float2(0.0f); }
+    for (int kb = 0; kb < p.T; kb += BC) {
+        float4 s[4];
+        for (int i = 0; i < 4; i++) s[i] = float4(0.0f);
+        for (int dc = 0; dc < HD; dc += DC) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int e = t; e < BR * DC; e += 256) {
+                int r = e / DC, c = e - r * DC, row = r0 + r, key = kb + r;
+                int qi = c * LD + r, ki = DC * LD + c * LD + r;
+                sbf[qi] = row < p.S ? x[p.q_off + row * p.q_row + hb + dc + c] : 0.0f;
+                sbf[ki] = key < p.T ? x[p.k_off + key * p.kv_row + hb + dc + c] : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int c = 0; c < DC; c++) {
+                float4 a = sb4[(c * LD + 4 * ty) >> 2], b = sb4[(DC * LD + c * LD + 4 * tx) >> 2];
+                s[0] += a.x * b; s[1] += a.y * b; s[2] += a.z * b; s[3] += a.w * b;
+            }
+        }
+        float mn[4];
+        for (int i = 0; i < 4; i++) {
+            float mt = -1e30f;
+            for (int j = 0; j < 4; j++) { s[i][j] = kb + 4 * tx + j < p.T ? s[i][j] * p.scale : -1e30f; mt = max(mt, s[i][j]); }
+            red[(4 * ty + i) * 16 + tx] = mt;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = 0; i < 4; i++) {
+            float mx = m[i];
+            for (int k = 0; k < 16; k++) mx = max(mx, red[(4 * ty + i) * 16 + k]);
+            mn[i] = mx;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 e4[4];
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) e4[i][j] = kb + 4 * tx + j < p.T ? exp(s[i][j] - mn[i]) : 0.0f;
+            red[(4 * ty + i) * 16 + tx] = e4[i].x + e4[i].y + e4[i].z + e4[i].w;
+        }
+        for (int j = 0; j < 4; j++) pt4[((4 * tx + j) * LD + 4 * ty) >> 2] = float4(e4[0][j], e4[1][j], e4[2][j], e4[3][j]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = 0; i < 4; i++) {
+            float sum = 0.0f;
+            for (int k = 0; k < 16; k++) sum += red[(4 * ty + i) * 16 + k];
+            float al = exp(m[i] - mn[i]);
+            l[i] = l[i] * al + sum; m[i] = mn[i];
+            acc[i][0] *= al; acc[i][1] *= al; acc2[i] *= al;
+        }
+        for (int kc = 0; kc < BC; kc += VC) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int e = t; e < VC * HD / 4; e += 256) {
+                int kk = (4 * e) / HD, d = 4 * e - kk * HD, key = kb + kc + kk;
+                int base = p.v_off + key * p.kv_row + hb + d;
+                sb4[e] = key < p.T ? float4(x[base], x[base + 1], x[base + 2], x[base + 3]) : float4(0.0f);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int kk = 0; kk < VC; kk++) {
+                float4 pv = pt4[((kc + kk) * LD + 4 * ty) >> 2];
+                if (HD >= 64) {
+                    for (int g = 0; g < NG; g++) {
+                        float4 vv = sb4[(kk * HD + 64 * g + 4 * tx) >> 2];
+                        acc[0][g] += pv.x * vv; acc[1][g] += pv.y * vv; acc[2][g] += pv.z * vv; acc[3][g] += pv.w * vv;
+                    }
+                } else {
+                    float2 vv = float2(sbf[kk * HD + 2 * tx], sbf[kk * HD + 2 * tx + 1]);
+                    acc2[0] += pv.x * vv; acc2[1] += pv.y * vv; acc2[2] += pv.z * vv; acc2[3] += pv.w * vv;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        int row = r0 + 4 * ty + i;
+        if (row >= p.S) continue;
+        float inv = 1.0f / l[i];
+        int ob = p.o_off + row * p.o_row + hb;
+        if (HD >= 64) { for (int g = 0; g < NG; g++) for (int k = 0; k < 4; k++) o[ob + 64 * g + 4 * tx + k] = acc[i][g][k] * inv; }
+        else { o[ob + 2 * tx] = acc2[i].x * inv; o[ob + 2 * tx + 1] = acc2[i].y * inv; }
+    }
+}
+typedef decltype(vkc_attn_full<32>) vkc_attn_full_t;
+template [[host_name("vkc_attn_full_32")]] kernel vkc_attn_full_t vkc_attn_full<32>;
+template [[host_name("vkc_attn_full_64")]] kernel vkc_attn_full_t vkc_attn_full<64>;
+template [[host_name("vkc_attn_full_128")]] kernel vkc_attn_full_t vkc_attn_full<128>;

@@ -995,3 +995,14 @@ int vkc_dsv4_swiglu(VkcBuf *a, VkcBuf *b, VkcBuf *y, const VkcDsSwiglu *p) {
     return vkm_dsv4(8, p, sizeof *p, bufs, groups((uint64_t)p->n, 256), 1);
 }
 #undef VKM_T
+
+/* ---- full attention (chain_attn_full.comp: Qwen-Image's blocks); the cooperative-matrix form is Vulkan's alone ---- */
+int vkc_attn_full(VkcBuf *qkv, VkcBuf *o, const VkcAttnFull *p) {
+    if (!vkc_ready() || !qkv || !o || p->S < 1 || p->T < 1 || p->H < 1 || (p->hd != 32 && p->hd != 64 && p->hd != 128) ||
+        (int64_t)p->S > 65535LL * 64 || p->H > 65535) return 0;
+    const char *k = p->hd == 32 ? "vkc_attn_full_32" : p->hd == 64 ? "vkc_attn_full_64" : "vkc_attn_full_128";
+    if (!q36_chain_ready(k)) return 0;
+    q36_tensor *bufs[2] = {qkv->t, o->t};
+    g_st.ops++;
+    return q36_chain_run(k, bufs, 2, p, sizeof *p, (uint32_t)((p->S + 63) / 64), (uint32_t)p->H, 1, 256, 1, 1);
+}
