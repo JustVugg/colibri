@@ -1102,6 +1102,7 @@ __global__ static void __launch_bounds__(256) bd_gemv_hcmix_k(float *__restrict_
         }
     }
 }
+static inline void bd_smem_raise(const void *k, size_t sm, size_t smem_max, unsigned *raised);
 /* bd_gemv_hcmix_k for S rows (up to BD_GEMV_NR a block): 1 launched, -1 not taken (lpr past 8, shared memory) */
 template <int T>
 static int bd_gemv_hcmix_launch(float *y, const float *x, const bd_u32 *W, const bd_u32 *tab, int I, int H, int rowWords, int S,
