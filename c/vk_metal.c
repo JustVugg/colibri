@@ -1006,3 +1006,96 @@ int vkc_attn_full(VkcBuf *qkv, VkcBuf *o, const VkcAttnFull *p) {
     g_st.ops++;
     return q36_chain_run(k, bufs, 2, p, sizeof *p, (uint32_t)((p->S + 63) / 64), (uint32_t)p->H, 1, 256, 1, 1);
 }
+
+/* ---- Hy4-Flash's layer ops (chain_hy4.comp's modes 0-15), the grids Vulkan's -------------------------------------- */
+int vkc_hy4_ready(void) { return vkc_ready() && q36_chain_ready("vkc_hy4"); }
+static int vkm_hy4(int mode, const void *b, size_t bytes, q36_tensor *const *bufs, uint32_t gx, uint32_t gy, uint32_t gz) {
+    if (!vkc_hy4_ready() || bytes > sizeof(int32_t) * 31) return 0;
+    int32_t pc[32] = {0};
+    pc[0] = mode;
+    memcpy(&pc[1], b, bytes);
+    g_st.ops++;
+    return q36_chain_run("vkc_hy4", bufs, 8, pc, sizeof pc, gx, gy, gz, 256, 1, 1);
+}
+#define VKM_T(b) ((b) ? (b)->t : NULL)
+int vkc_hy4_hc(VkcBuf *x, VkcBuf *prm, VkcBuf *y, VkcBuf *w, VkcBuf *part, const VkcHy4Hc *p) {
+    if (!x || !prm || !y || !part || (!p->mode && !w) || p->S < 1 || p->S > 65535 || p->H < 1 || p->H > 16 || p->D < 1 ||
+        vkc_hy4_hc_floats(p->S, p->H, p->D) * sizeof(float) > vkc_bytes(part)) return 0;
+    const uint32_t nb = (uint32_t)((p->H * p->D + 1535) / 1536);
+    q36_tensor *b0[8] = {x->t, prm->t, NULL, NULL, NULL, part->t, NULL, NULL};
+    q36_tensor *b1[8] = {x->t, prm->t, part->t, NULL, NULL, y->t, NULL, p->mode ? NULL : VKM_T(w)};
+    return vkm_hy4(15, p, sizeof *p, b0, (uint32_t)p->S, nb, 1) && vkm_hy4(0, p, sizeof *p, b1, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_engram(VkcBuf *kv, VkcBuf *prm, VkcBuf *st, VkcBuf *x, const VkcHy4Engram *p) {
+    if (!kv || !prm || !st || !x || p->S < 1 || p->S > 65535 || p->H < 1 || p->D < 1 || p->D > 4608) return 0;
+    q36_tensor *bufs[8] = {kv->t, prm->t, NULL, st->t, NULL, x->t, NULL, NULL};
+    return vkm_hy4(1, p, sizeof *p, bufs, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_rope(VkcBuf *x, VkcBuf *prm, VkcBuf *st, const VkcHy4Rope *p) {
+    if (!x || !prm || !st || p->S < 1 || p->S > 65535 || p->nseg < 1 || p->nseg > 65535 || p->R < 2 || (p->R & 1)) return 0;
+    q36_tensor *bufs[8] = {NULL, prm->t, NULL, st->t, NULL, x->t, NULL, NULL};
+    return vkm_hy4(2, p, sizeof *p, bufs, (uint32_t)p->nseg, (uint32_t)p->S, 1);
+}
+int vkc_hy4_kv(VkcBuf *x, VkcBuf *prm, VkcBuf *st, VkcBuf *kv, VkcBuf *down, const VkcHy4Kv *p) {
+    if (!x || !prm || !st || !kv || (p->d_row > 0 && !down) || p->S < 1 || p->S > 65535 || p->K < 1 || p->R < 0 || (p->R & 1)) return 0;
+    q36_tensor *bufs[8] = {x->t, prm->t, NULL, st->t, NULL, kv->t, NULL, p->d_row > 0 ? down->t : NULL};
+    return vkm_hy4(3, p, sizeof *p, bufs, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_put(VkcBuf *x, VkcBuf *st, VkcBuf *y, const VkcHy4Put *p, int ints) {
+    if (!st || !y || (!ints && !x) || p->S < 1 || p->S > 65535 || p->W < 1) return 0;
+    q36_tensor *bufs[8] = {ints ? NULL : x->t, NULL, NULL, st->t, NULL, ints ? NULL : y->t, ints ? y->t : NULL, NULL};
+    return vkm_hy4(ints ? 5 : 4, p, sizeof *p, bufs, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_pool(VkcBuf *vg, VkcBuf *prm, VkcBuf *st, VkcBuf *rp, VkcBuf *pk, const VkcHy4Pool *p) {
+    if (!vg || !prm || !st || !rp || !pk || p->maxg < 1 || p->maxg > 65535 || p->ID < 2 || p->ID > 4608 || p->kpool < 1 ||
+        p->kpool > 16 || p->R > p->ID) return 0;
+    q36_tensor *bufs[8] = {vg->t, prm->t, NULL, st->t, rp->t, pk->t, NULL, NULL};
+    return vkm_hy4(6, p, sizeof *p, bufs, (uint32_t)p->maxg, 1, 1);
+}
+int vkc_hy4_sel(VkcBuf *q, VkcBuf *w, VkcBuf *pk, VkcBuf *st, VkcBuf *sc, VkcBuf *list, const VkcHy4Sel *p) {
+    if (!q || !w || !pk || !st || !sc || !list || p->S < 1 || p->S > 65535 || p->IH < 1 || p->ID < 1 ||
+        p->IH * p->ID + p->IH > 4608 || p->kpool < 1 || p->keep < 0 || p->gmax < 1 || p->sc_row < p->gmax) return 0;
+    q36_tensor *b0[8] = {q->t, w->t, pk->t, st->t, NULL, NULL, NULL, sc->t};
+    q36_tensor *b1[8] = {NULL, NULL, NULL, st->t, NULL, NULL, list->t, sc->t};
+    return vkm_hy4(7, p, sizeof *p, b0, (uint32_t)((p->gmax + 63) / 64), (uint32_t)p->S, 1) &&
+           vkm_hy4(8, p, sizeof *p, b1, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_attn(VkcBuf *q, VkcBuf *w, VkcBuf *kv, VkcBuf *prm, VkcBuf *st, VkcBuf *list, VkcBuf *scr, VkcBuf *o, const VkcHy4Attn *p) {
+    if (!q || !w || !kv || !prm || !st || !scr || !o || (!p->win && !list) || p->S < 1 || p->S > 65535 || p->G < 1 || p->H < 1 ||
+        p->H > 65535 || p->K < 1 || p->K > 4608 || p->Q < 1 || p->V < 1 || p->R < 0 || p->lcap < 1 ||
+        8 * (p->K + p->R) > 4608 || vkc_hy4_attn_floats(p) * sizeof(float) > vkc_bytes(scr)) return 0;
+    const int nz = (p->lcap + 255) / 256;
+    int ok = 1;
+    for (int r0 = 0; ok && r0 < p->S; r0 += p->G) {
+        const int gn = p->S - r0 < p->G ? p->S - r0 : p->G;
+        int v[19];
+        memcpy(v, p, 17 * sizeof(int));
+        v[17] = r0; v[18] = gn;
+        q36_tensor *ba[8] = {q->t, NULL, NULL, NULL, NULL, NULL, w->t, scr->t};
+        q36_tensor *bs[8] = {NULL, prm->t, kv->t, st->t, p->win ? NULL : VKM_T(list), NULL, NULL, scr->t};
+        q36_tensor *bo[8] = {NULL, NULL, NULL, NULL, NULL, o->t, w->t, scr->t};
+        ok = vkm_hy4(9, v, sizeof v, ba, (uint32_t)p->H, (uint32_t)gn, (uint32_t)((p->K + 255) / 256)) &&
+             vkm_hy4(10, v, sizeof v, bs, (uint32_t)((p->lcap + 7) / 8), (uint32_t)gn, (uint32_t)((p->H + 7) / 8)) &&
+             vkm_hy4(11, v, sizeof v, bs, (uint32_t)p->H, (uint32_t)gn, 1) &&
+             vkm_hy4(12, v, sizeof v, bs, (uint32_t)((p->K + 63) / 64), (uint32_t)gn, (uint32_t)nz) &&
+             vkm_hy4(13, v, sizeof v, bs, (uint32_t)((p->H * p->K + 255) / 256), (uint32_t)gn, 1) &&
+             vkm_hy4(14, v, sizeof v, bo, (uint32_t)p->H, (uint32_t)gn, (uint32_t)((p->V + 255) / 256));
+    }
+    return ok;
+}
+#undef VKM_T
+
+/* ---- the router's pick (chain_route.comp) ----------------------------------------------------------------------- */
+int vkc_route_ready(void) { return vkc_ready() && q36_chain_ready("vkc_route"); }
+int vkc_route(VkcBuf *logits, VkcBuf *bias, VkcBuf *ids, VkcBuf *w, const VkcRoute *p) {
+    if (!vkc_route_ready() || !logits || !ids || !w || p->S < 1 || p->E < 1 || p->E > VKC_ROUTE_EMAX || p->K < 1 ||
+        p->K > VKC_ROUTE_KMAX || p->K > p->E || p->kind < 0 || p->kind > 2 || p->has_bias < 0 || p->has_bias > 2 ||
+        (p->has_bias && !bias) || !(p->temp > 0.0f) ||
+        (p->n_group > 1 && (p->n_group > 64 || p->E % p->n_group || p->topk_group < 1 || p->topk_group > p->n_group)))
+        return 0;
+    VkcRoute q = *p;
+    if (!q.has_bias) q.b_off = q.l_off;
+    q36_tensor *bufs[4] = {logits->t, q.has_bias ? bias->t : logits->t, ids->t, w->t};
+    g_st.ops++;
+    return q36_chain_run("vkc_route", bufs, 4, &q, sizeof q, (uint32_t)q.S, 1, 1, 256, 1, 1);
+}

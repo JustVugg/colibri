@@ -44,15 +44,6 @@ int vkc_ev_signal(uint64_t g) { return 0; }
 int vkc_ev_wait(uint64_t g) { return 0; }
 int vkc_fetch(VkcBuf *reg, int first, int n, uint32_t max_words, VkcBuf *dst) { return 0; }
 void vkc_frame_failed(const char *engine, int pos, int rows) {}
-int vkc_hy4_attn(VkcBuf *q, VkcBuf *w, VkcBuf *kv, VkcBuf *prm, VkcBuf *st, VkcBuf *list, VkcBuf *scr, VkcBuf *o, const VkcHy4Attn *p) { return 0; }
-int vkc_hy4_engram(VkcBuf *kv, VkcBuf *prm, VkcBuf *st, VkcBuf *x, const VkcHy4Engram *p) { return 0; }
-int vkc_hy4_hc(VkcBuf *x, VkcBuf *prm, VkcBuf *y, VkcBuf *w, VkcBuf *part, const VkcHy4Hc *p) { return 0; }
-int vkc_hy4_kv(VkcBuf *x, VkcBuf *prm, VkcBuf *st, VkcBuf *kv, VkcBuf *down, const VkcHy4Kv *p) { return 0; }
-int vkc_hy4_pool(VkcBuf *vg, VkcBuf *prm, VkcBuf *st, VkcBuf *rp, VkcBuf *pk, const VkcHy4Pool *p) { return 0; }
-int vkc_hy4_put(VkcBuf *x, VkcBuf *st, VkcBuf *y, const VkcHy4Put *p, int ints) { return 0; }
-int vkc_hy4_ready(void) { return 0; }
-int vkc_hy4_rope(VkcBuf *x, VkcBuf *prm, VkcBuf *st, const VkcHy4Rope *p) { return 0; }
-int vkc_hy4_sel(VkcBuf *q, VkcBuf *w, VkcBuf *pk, VkcBuf *st, VkcBuf *sc, VkcBuf *list, const VkcHy4Sel *p) { return 0; }
 int vkc_hybrid_host_signal(uint64_t h) { return 0; }
 int vkc_hybrid_host_wait(uint64_t g) { return 0; }
 int vkc_hybrid_ready(void) { return 0; }
@@ -79,7 +70,5 @@ void vkc_moe_set_idot(int on) {}
 int vkc_prewarm(const VkcPrewarm *w) { return 0; }
 void vkc_prof_print(void) {}
 void vkc_restart_if_lost(const char *engine) {}
-int vkc_route(VkcBuf *logits, VkcBuf *bias, VkcBuf *ids, VkcBuf *w, const VkcRoute *p) { return 0; }
-int vkc_route_ready(void) { return 0; }
 void vkc_set_places_room(size_t bytes) {}
 int vkc_vae(VkcBuf *x, VkcBuf *o, VkcBuf *tab, const VkcVae *p) { return 0; }
