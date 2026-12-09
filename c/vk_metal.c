@@ -1,0 +1,726 @@
+/* vk_metal.c -- the Vulkan backend's chain API (vk_chain.h) and the parts of backend_vulkan.h the chain engines
+ * call, on Metal, for macOS (METAL=1 builds the chain engines with it in place of backend_vulkan.c, vk_chain.c and
+ * vk_tier.c). An engine's chain (qwen38_chain.h and the others) runs unchanged: its buffers are Metal buffers in
+ * memory the CPU and the GPU share, its frames the Qwen3.6 graph's command batches (qwen36_metal.m: one serial
+ * encoder a batch, so each op sees the ones recorded before it, the order vk_chain.h's barriers give), its ops
+ * shaders/chain_*.comp in the Metal Shading Language (metal/chain.metal) and the Qwen3.6 graph's kernels for a
+ * GGUF's blocks.
+ *
+ * The routed experts' tier is vk_tier.c itself, on the device side in vk_metal_tier.c. What is in neither answers
+ * as a device that cannot (vk_metal_stubs.c, made by tools/vk_metal_stubs.py): the second device, the split KV
+ * cache, the device's MoE in the frame. An op the chain records and this file does not run returns 0, and the
+ * engine's chain stops for the CPU, as on a device that lost a frame. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <sys/sysctl.h>
+#include "backend_vulkan.h"
+#include "vk_chain.h"
+#include "qwen36_gpu.h"
+#include "vk_metal_int.h"
+
+/* ---- the device ---------------------------------------------------------------------------------------------- */
+
+static int g_on, g_tried, g_lost;
+static unsigned long long g_serial, g_matmuls;
+static size_t g_tensor_bytes, g_tensor_count;
+static int g_gemm_rows = -1;
+static VkcStats g_st;
+
+int vkm_open(void) {
+    if (g_tried) return g_on;
+    g_tried = 1;
+    g_on = q36_gpu_init() && q36_chain_ready("vkc_ew");
+    return g_on;
+}
+
+static uint64_t vkm_ram(void) {
+    uint64_t ram = 0; size_t len = sizeof ram;
+    if (sysctlbyname("hw.memsize", &ram, &len, NULL, 0) || !ram) ram = (uint64_t)8 << 30;
+    return ram;
+}
+
+int coli_vk_init(const char *spv_path) { (void)spv_path; return vkm_open(); }
+void coli_vk_shutdown(void) {}
+const char *coli_vk_device_name(void) { return q36_gpu_device_name(); }
+int coli_vk_device_shares_ram(void) { return 1; }    /* Apple silicon: the GPU's memory is the CPU's RAM */
+int coli_vk_device_igpu_many_cu(void) { return 0; }
+int coli_vk_device_integrated(void) { return 1; }
+int coli_vk_device_metal(void) { return 1; }
+size_t coli_vk_device_local_bytes(void) { return (size_t)(vkm_ram() / 4 * 3); }
+size_t coli_vk_device_local_bytes_dev(int d) { return d ? 0 : coli_vk_device_local_bytes(); }
+size_t coli_vk_import_alignment(void) { return 0; }
+void coli_vk_mem_info(size_t *used_bytes, size_t *tensor_count) {
+    if (used_bytes) *used_bytes = g_tensor_bytes;
+    if (tensor_count) *tensor_count = g_tensor_count;
+}
+int coli_vk_mem_budget(double *used_gb, double *budget_gb) {
+    if (used_gb) *used_gb = (double)g_tensor_bytes / 1e9;
+    if (budget_gb) *budget_gb = (double)coli_vk_device_local_bytes() / 1e9;
+    return 1;
+}
+int coli_vk_mem_budget_dev(int d, double *used_gb, double *budget_gb) { return d ? 0 : coli_vk_mem_budget(used_gb, budget_gb); }
+const char *coli_vk_shader_path(char *buf, size_t n) { if (buf && n) buf[0] = '\0'; return "metal"; }
+unsigned long long coli_vk_matmul_calls(void) { return g_matmuls; }
+
+int coli_vk_init_env_tier(const char *engine, int tier_on) {
+    const char *e = getenv("COLI_VULKAN");
+    if (!(e && *e && strcmp(e, "0"))) return 0;
+    if (!vkm_open()) {
+        fprintf(stderr, "[VK] %s: no usable Metal device; the engine stays on the CPU\n", engine ? engine : "engine");
+        return 0;
+    }
+    fprintf(stderr, "[VK] %s: the chain on Metal, %s (memory the CPU shares%s)\n", engine ? engine : "engine",
+            q36_gpu_device_name(), tier_on ? "; the routed experts' tier on it" : "; the routed experts on the CPU");
+    return 1;
+}
+int coli_vk_init_env(const char *engine) { return coli_vk_init_env_tier(engine, 0); }
+
+static int env_int(const char *name, int def) {
+    const char *e = getenv(name);
+    return e && *e ? atoi(e) : def;
+}
+/* The dense matrices the CPU's own steps multiply (the per-matrix path, coli_vk_matmul): on Metal each is a batch the
+ * CPU waits for (0.4 to 0.7 ms a round trip on the instabox VM), so only where the chain runs the decode and the CPU
+ * has few such steps left (COLI_VK_CHAIN on, its default); with the chain for prompts only (COLI_VK_CHAIN=2) or off the
+ * CPU multiplies its own copies. COLI_VK_DENSE decides when set. */
+static int vkm_chain_env(void) { return env_int("COLI_VK_CHAIN", 1); }   /* 0 off, 2 prompts only, else on */
+static int vkm_dense_default(void) {
+    const char *e = getenv("COLI_VK_DENSE");
+    if (e && *e) return atoi(e) != 0;
+    int c = vkm_chain_env();
+    return c != 0 && c != 2;
+}
+static int g_dense = -1;
+int coli_vk_dense_decide(const char *engine, int tier_on, int def) {
+    (void)engine; (void)tier_on; (void)def;
+    g_dense = vkm_dense_default();
+    return g_dense;
+}
+int coli_vk_dense(void) { if (g_dense < 0) g_dense = vkm_dense_default(); return g_dense; }
+/* The dense weights the chain holds on Metal are in the same RAM as the host's copies of them: where the chain runs
+ * the decode, as on an integrated GPU under Vulkan, the engine drops its copies (and reads one back from the disk if
+ * the CPU ever needs it), which leaves that RAM to the routed experts' cache. With the chain for prompts only the CPU
+ * runs the decode from them: they stay. COLI_VK_DENSE_HOST=1 keeps them, 0 drops them. */
+static int g_dho;
+static unsigned long long g_dho_drop_n, g_dho_drop_b, g_dho_load_n, g_dho_load_b;
+int coli_vk_dense_host_decide(const char *engine, int dense_on_device, size_t dense_bytes) {
+    (void)dense_bytes;
+    const char *e = getenv("COLI_VK_DENSE_HOST");
+    int c = vkm_chain_env();
+    g_dho = dense_on_device && vkc_ready() && (e && *e ? atoi(e) == 0 : c != 0 && c != 2);
+    if (engine) fprintf(stderr, "[VK] %s: dense weights %s\n", engine,
+                        g_dho ? "on Metal only (the same RAM as the host's copies; COLI_VK_DENSE_HOST=1 keeps them)"
+                              : "on Metal and in host RAM");
+    return g_dho;
+}
+int coli_vk_dense_device_only(void) { return g_dho; }
+void coli_vk_dense_host_dropped(size_t bytes) {
+    __atomic_add_fetch(&g_dho_drop_n, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_dho_drop_b, (unsigned long long)bytes, __ATOMIC_RELAXED);
+}
+void coli_vk_dense_host_reloaded(size_t bytes) {
+    __atomic_add_fetch(&g_dho_load_n, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_dho_load_b, (unsigned long long)bytes, __ATOMIC_RELAXED);
+}
+void coli_vk_dense_host_placed(const char *engine, const char *kept) {
+    if (!g_dho) return;
+    fprintf(stderr, "[VK] %s: %llu dense matrices on Metal only, %.1f MiB of host RAM given back%s%s\n",
+            engine ? engine : "engine", __atomic_load_n(&g_dho_drop_n, __ATOMIC_RELAXED),
+            (double)__atomic_load_n(&g_dho_drop_b, __ATOMIC_RELAXED) / 1048576.0,
+            kept && *kept ? "; kept on the host: " : "", kept && *kept ? kept : "");
+}
+unsigned long long coli_vk_dense_host_dropped_bytes(void) { return __atomic_load_n(&g_dho_drop_b, __ATOMIC_RELAXED); }
+void coli_vk_dense_host_layers(int on_device, int layers) { (void)on_device; (void)layers; }
+
+int coli_vk_chain_decide(const char *engine, int tier_on, int igpu) {
+    (void)tier_on; (void)igpu;
+    int v = env_int("COLI_VK_CHAIN", COLI_VK_CHAIN_ON);
+    int mode = v == 0 ? COLI_VK_CHAIN_OFF : v == 2 ? COLI_VK_CHAIN_PREFILL : COLI_VK_CHAIN_ON;
+    if (engine) fprintf(stderr, "[VK] %s: dense chain %s on Metal\n", engine, mode == COLI_VK_CHAIN_OFF ? "off" : "on");
+    return mode;
+}
+
+/* ---- resident tensors (coli_vk_tensor_ensure): the weights copied into a Metal buffer once ---------------------- */
+
+
+int coli_vk_block_elems(int fmt) {
+    if (fmt >= 100 && fmt < 200) {
+        int t = fmt - 100;
+        return t == 8 ? 32 : t == 20 ? 32 : (t >= 10 && t <= 14) || t == 23 ? 256 : 0;   /* Q8_0, IQ4_NL, K, IQ4_XS */
+    }
+    return 0;
+}
+
+size_t coli_vk_tensor_row_bytes(int fmt, int I) {
+    switch (fmt) {
+    case 10: return (size_t)I * 4;
+    case 11: case 14: return (size_t)I * 2;
+    case 1: case 13: return (size_t)I;
+    case 2: case 4: return (size_t)(I + 1) / 2;
+    default: return fmt >= 100 && fmt < 200 ? (size_t)q36_gq_row_bytes(fmt - 100, I) : 0;
+    }
+}
+/* fmt 1 and 2 a scale a row (qmatmul.comp), 4 and 13 one a group of gs inputs, the float formats none */
+static size_t vkm_scales(int fmt, int I, int O, int gs) {
+    if (fmt == 1 || fmt == 2) return (size_t)O;
+    if (fmt != 4 && fmt != 13) return 0;
+    int g = gs > 0 ? gs : I;
+    return (size_t)O * (size_t)((I + g - 1) / g);
+}
+size_t coli_vk_tensor_payload(int fmt, int I, int O, int gs) {
+    return coli_vk_tensor_row_bytes(fmt, I) * (size_t)O + vkm_scales(fmt, I, O, gs) * 4;
+}
+
+int coli_vk_tensor_ensure(ColiVkTensor **tensor, const void *weights, const float *scales, int fmt, int I, int O,
+                          int grp) {
+    if (!tensor || !weights || I < 1 || O < 1) return 0;
+    if (*tensor) return (*tensor)->fmt == fmt && (*tensor)->I == I && (*tensor)->O == O;
+    size_t rb = coli_vk_tensor_row_bytes(fmt, I), ns = vkm_scales(fmt, I, O, grp);
+    if (!rb || (ns && !scales)) return 0;
+    if (!vkm_open()) return 0;
+    ColiVkTensor *t = calloc(1, sizeof *t);
+    if (!t) return 0;
+    t->fmt = fmt; t->I = I; t->O = O; t->gs = grp;
+    t->w = q36_tensor_upload(weights, rb * (size_t)O);
+    t->sc = ns ? q36_tensor_upload(scales, ns * 4) : NULL;
+    if (!t->w || (ns && !t->sc)) { q36_tensor_free(t->w); q36_tensor_free(t->sc); free(t); return 0; }
+    t->bytes = t->wcap = rb * (size_t)O; t->scap = ns * 4; t->bytes += t->scap;
+    g_tensor_bytes += t->bytes; g_tensor_count++;
+    *tensor = t;
+    return 1;
+}
+int coli_vk_tensor_ensure2(ColiVkTensor **tensor, const void *weights, const float *scales, int fmt, int I, int O,
+                           int grp) {
+    return coli_vk_tensor_ensure(tensor, weights, scales, fmt, I, O, grp);
+}
+int coli_vk_tensor_dev(const ColiVkTensor *t) { (void)t; return 0; }
+/* an f32 matrix in 2 bytes a value when they hold it exactly: bf16 (fmt 11), f16 (14), else f32 (10) */
+static int f32_is_f16(float f) {
+    _Float16 h = (_Float16)f;
+    float back = (float)h;
+    return memcmp(&back, &f, 4) == 0;
+}
+int coli_vk_f32_fmt(const float *w, size_t n) {
+    const uint32_t *u = (const uint32_t *)w;
+    int bf16 = 1, f16 = 1;
+    for (size_t i = 0; i < n && (bf16 || f16); i++) {
+        if (u[i] & 0xffffu) bf16 = 0;
+        if (f16 && !f32_is_f16(w[i])) f16 = 0;
+    }
+    return bf16 ? 11 : f16 ? 14 : 10;
+}
+int coli_vk_tensor_ensure_f32(ColiVkTensor **tensor, const float *w, int I, int O, int dev2) {
+    if (*tensor) {
+        const int f = (*tensor)->fmt;
+        return (f == 10 || f == 11 || f == 14) && (*tensor)->I == I && (*tensor)->O == O;
+    }
+    if (!w || dev2) return 0;
+    size_t n = (size_t)I * O;
+    const int fmt = coli_vk_f32_fmt(w, n);
+    if (fmt == 10) return coli_vk_tensor_ensure(tensor, w, NULL, 10, I, O, 0);
+    uint16_t *h = malloc(n * sizeof *h);
+    if (!h) return 0;
+    const uint32_t *u = (const uint32_t *)w;
+    if (fmt == 11) for (size_t i = 0; i < n; i++) h[i] = (uint16_t)(u[i] >> 16);
+    else for (size_t i = 0; i < n; i++) { _Float16 v = (_Float16)w[i]; memcpy(&h[i], &v, 2); }
+    int ok = coli_vk_tensor_ensure(tensor, h, NULL, fmt, I, O, 0);
+    free(h);
+    return ok;
+}
+void coli_vk_tensor_free(ColiVkTensor *t) {
+    if (!t) return;
+    if (t->pool) vkm_pool_release(t);
+    else { g_tensor_bytes -= t->bytes; g_tensor_count--; }
+    q36_tensor_free(t->w); q36_tensor_free(t->sc);
+    free(t);
+}
+
+/* ---- the chain's buffers ------------------------------------------------------------------------------------- */
+
+struct VkcBuf { q36_tensor *t; size_t bytes; int kind; };
+
+int vkc_init(void) { return vkm_open(); }
+int vkc_ready(void) { return g_on && !g_lost; }
+int vkc_lost(void) { return g_lost; }
+int vkc_lost_any(void) { return g_lost; }
+void vkc_shutdown(void) { if (g_on) q36_gpu_sync(); }
+void vkc_shutdown_all(void) { vkc_shutdown(); }
+int vkc_device(int d) { (void)d; return 0; }
+int vkc_device_now(void) { return 0; }
+
+VkcBuf *vkc_buf(size_t bytes, int kind) {
+    if (!vkm_open()) return NULL;
+    VkcBuf *b = calloc(1, sizeof *b);
+    if (!b) return NULL;
+    b->t = q36_tensor_new(bytes ? (bytes + 15) / 16 * 16 : 16);
+    if (!b->t) { free(b); return NULL; }
+    b->bytes = bytes; b->kind = kind;
+    return b;
+}
+void vkc_free(VkcBuf *b) {
+    if (!b) return;
+    q36_tensor_free(b->t);   /* a batch in flight keeps its own reference to the buffer */
+    free(b);
+}
+int vkc_reserve(VkcBuf **b, size_t bytes, int kind) {
+    if (*b && (*b)->bytes >= bytes && (*b)->kind == kind) return 1;
+    size_t want = bytes;
+    if (*b) { want = (*b)->bytes + (*b)->bytes / 2; if (want < bytes) want = bytes; vkc_free(*b); }
+    *b = vkc_buf(want, kind);
+    return *b != NULL;
+}
+void *vkc_ptr(const VkcBuf *b) { return b ? q36_tensor_data(b->t) : NULL; }
+size_t vkc_bytes(const VkcBuf *b) { return b ? b->bytes : 0; }
+VkcBuf *vkc_host(const void *ptr, size_t bytes, size_t *off) { (void)ptr; (void)bytes; (void)off; return NULL; }
+
+/* ---- frames -------------------------------------------------------------------------------------------------- */
+
+/* A frame's wait spins on its status for up to COLI_METAL_SPIN_MS (2; 0 sleeps at once), and every frame keeps the
+ * GPU's clocks up for a quarter of a second (the Qwen3.6 graph's keep-alive, QWEN36_METAL_KEEPALIVE=0 off): between
+ * two frames the CPU computes a layer's routed experts, and a batch after 2 ms of that took 0.72 ms against 0.42 back
+ * to back on the instabox VM. */
+static double vkm_spin_ms(void) {
+    static double v = -1;
+    if (v < 0) { const char *e = getenv("COLI_METAL_SPIN_MS"); v = e && *e ? atof(e) : 2.0; if (v < 0) v = 0; }
+    return v;
+}
+int vkm_sync(void) { return q36_gpu_sync_spin(vkm_spin_ms()); }
+int vkc_begin(void) {
+    if (!vkc_ready()) return 0;
+    q36_gpu_keepalive(0.25);
+    return 1;
+}
+int vkc_submit(int wait) {
+    if (!vkc_ready()) return 0;
+    int ok = q36_gpu_flush();
+    if (ok && wait) ok = vkm_sync();
+    if (!ok) g_lost = 1;
+    g_serial++; g_st.frames++;
+    return ok;
+}
+int vkc_finish(void) {
+    if (!vkc_ready()) return 0;
+    int ok = q36_gpu_flush() && vkm_sync();
+    if (!ok) g_lost = 1;
+    return ok;
+}
+unsigned long long vkc_serial(void) { return g_serial; }
+int vkc_wait_serial(unsigned long long serial) { (void)serial; return vkc_finish(); }
+int vkc_barrier(void) { return vkc_ready(); }
+int vkc_split_layers(void) { return env_int("COLI_VK_CHAIN_SPLIT", 4); }
+int vkc_layer_recorded(int *layers) {
+    int every = vkc_split_layers();
+    if (every < 1 || ++*layers < every) return 1;
+    *layers = 0;
+    return vkc_submit(0) && vkc_begin();
+}
+void vkc_stats(VkcStats *st) { if (st) *st = g_st; }
+void vkc_gemm_rows(int rows) { g_gemm_rows = rows; }
+/* a GGUF's block formats take a prompt's rows: q36_dot_gq runs more than 8 rows on the matrix units (fast mode), and
+ * its exact mode a thread an output with the CPU's sums, both a prompt chunk's whole rows */
+int vkc_gemm_bd_ready(void) { return vkc_ready(); }
+
+/* ---- transfers (offsets and counts in floats) ---------------------------------------------------------------- */
+
+int vkc_copy(VkcBuf *dst, size_t doff, VkcBuf *src, size_t soff, size_t n) {
+    if (!vkc_ready() || !dst || !src || (doff + n) * 4 > dst->bytes || (soff + n) * 4 > src->bytes) return 0;
+    return q36_chain_copy(dst->t, doff * 4, src->t, soff * 4, n * 4);
+}
+int vkc_zero(VkcBuf *dst, size_t off, size_t n) {
+    if (!vkc_ready() || !dst || (off + n) * 4 > dst->bytes) return 0;
+    return q36_chain_fill(dst->t, off * 4, n * 4, 0);
+}
+int vkc_copy_regions(VkcBuf *dst, VkcBuf *src, const VkcRegion *r, int n) {
+    for (int i = 0; i < n; i++) if (!vkc_copy(dst, r[i].dst, src, r[i].src, r[i].n)) return 0;
+    return vkc_ready();
+}
+/* in the frame's order: the bytes go up in a buffer of their own and are copied there by the batch */
+int vkc_write(VkcBuf *dst, size_t off, const void *src, size_t bytes) {
+    if (!vkc_ready() || !dst || off * 4 + bytes > dst->bytes) return 0;
+    if (!bytes) return 1;
+    q36_tensor *up = q36_tensor_upload(src, bytes);
+    if (!up) return 0;
+    int ok = q36_chain_copy(dst->t, off * 4, up, 0, bytes);
+    q36_tensor_free(up);
+    g_st.bytes_up += bytes;
+    return ok;
+}
+int vkc_read(VkcBuf *src, size_t off, void *dst, size_t bytes) {
+    if (!vkc_ready() || !src || off * 4 + bytes > src->bytes) return 0;
+    if (!bytes) return 1;
+    if (!vkc_finish()) return 0;
+    memcpy(dst, (const char *)q36_tensor_data(src->t) + off * 4, bytes);
+    g_st.bytes_down += bytes;
+    return 1;
+}
+
+/* ---- ops ----------------------------------------------------------------------------------------------------- */
+
+static uint32_t groups(uint64_t n, uint32_t per) { return (uint32_t)((n + per - 1) / per); }
+
+int vkc_ew(VkcBuf *y, VkcBuf *a, VkcBuf *b, VkcBuf *c, VkcBuf *e, const VkcEw *p) {
+    if (!vkc_ready() || !y || p->n < 1) return p->n == 0 && vkc_ready();
+    q36_tensor *bufs[5] = {y->t, a ? a->t : NULL, b ? b->t : NULL, c ? c->t : NULL, e ? e->t : NULL};
+    g_st.ops++;
+    return q36_chain_run("vkc_ew", bufs, 5, p, sizeof *p, groups((uint64_t)p->n, 256), 1, 1, 256, 1, 1);
+}
+int vkc_norm(VkcBuf *x, VkcBuf *w, VkcBuf *y, const VkcNorm *p) {
+    if (!vkc_ready() || !x || !y || p->nseg < 1) return p->nseg == 0 && vkc_ready();
+    q36_tensor *bufs[3] = {x->t, w ? w->t : NULL, y->t};
+    g_st.ops++;
+    return q36_chain_run("vkc_norm", bufs, 3, p, sizeof *p, (uint32_t)p->nseg, 1, 1, 256, 1, 1);
+}
+int vkc_rope(VkcBuf *x, VkcBuf *cs, const VkcRope *p) {
+    if (!vkc_ready() || !x || !cs) return 0;
+    uint64_t n = (uint64_t)p->nseg * (uint64_t)p->half_;
+    if (!n) return 1;
+    q36_tensor *bufs[2] = {x->t, cs->t};
+    g_st.ops++;
+    return q36_chain_run("vkc_rope", bufs, 2, p, sizeof *p, groups(n, 64), 1, 1, 64, 1, 1);
+}
+
+/* y[S][O] = x[S][I] W^T: a GGUF's blocks on the Qwen3.6 graph's kernels, float weights on its float kernel */
+int vkm_fmt_ok(int fmt, int gs) {
+    if (fmt == 1 || fmt == 2 || fmt == 10 || fmt == 11 || fmt == 14) return 1;
+    if (fmt == 4 || fmt == 13) return gs > 0;
+    return fmt >= 100 && fmt < 200 && q36_gq_row_bytes(fmt - 100, 256) > 0;   /* the block types q36_dot_gq takes */
+}
+int vkm_mm(const ColiVkTensor *t, q36_tensor *x, q36_tensor *y, int S) {
+    if (!t || !x || !y || S < 1 || !vkm_fmt_ok(t->fmt, t->gs)) return 0;
+    if (t->fmt >= 100) return q36_dot_gq(y, x, t->w, t->fmt - 100, 1.f, S, t->I, t->O);
+    struct { int fmt, S, I, O, rb, gs, x_off, y_off; } a = {t->fmt, S, t->I, t->O,
+        (int)coli_vk_tensor_row_bytes(t->fmt, t->I), t->gs, 0, 0};
+    q36_tensor *bufs[4] = {x, t->w, t->sc, y};
+    return q36_chain_run("vkc_qmv", bufs, 4, &a, sizeof a, groups((uint64_t)t->O, 8), (uint32_t)S, 1, 256, 1, 1);
+}
+int vkc_matmul(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S) {
+    if (!vkc_ready() || !t || !x || !y || S < 1) return 0;
+    size_t xb = (size_t)S * t->I * 4, yb = (size_t)S * t->O * 4;
+    if (xo * 4 + xb > x->bytes || yo * 4 + yb > y->bytes) return 0;
+    q36_tensor *xv = q36_tensor_view(x->t, xo * 4, xb), *yv = q36_tensor_view(y->t, yo * 4, yb);
+    int ok = xv && yv && vkm_mm(t, xv, yv, S);
+    q36_tensor_free(xv); q36_tensor_free(yv);
+    if (ok) { g_st.ops++; g_st.matmuls++; g_matmuls++; }
+    return ok;
+}
+
+/* The per-matrix path: one product, synchronous */
+int coli_vk_matmul(ColiVkTensor **tensor, float *y, const float *x, const void *weights, const float *scales, int fmt,
+                   int S, int I, int O, int gs) {
+    if (!coli_vk_tensor_ensure(tensor, weights, scales, fmt, I, O, gs)) return 0;
+    VkcBuf *xb = vkc_buf((size_t)S * I * 4, VKC_UP), *yb = vkc_buf((size_t)S * O * 4, VKC_DOWN);
+    int ok = xb && yb;
+    if (ok) {
+        memcpy(vkc_ptr(xb), x, (size_t)S * I * 4);
+        ok = vkc_matmul(*tensor, xb, 0, yb, 0, S) && vkc_finish();
+        if (ok) memcpy(y, vkc_ptr(yb), (size_t)S * O * 4);
+    }
+    vkc_free(xb); vkc_free(yb);
+    return ok;
+}
+
+/* ---- planning: memory the CPU shares, so the chain's whole -------------------------------------------------- */
+
+int vkc_chunk_rows(const char *engine, size_t row_bytes) {
+    (void)row_bytes;
+    int v = env_int("COLI_VK_CHAIN_ROWS", 0);
+    if (v > 0) return v > 65535 ? 65535 : v;
+    static int said;
+    int rows = env_int("COLI_VK_CHAIN_ROWS_MAX", 2048);
+    if (rows < 1) rows = 1;
+    if (!said++) fprintf(stderr, "[VK] %s chain: prompt chunks of up to %d rows on Metal\n", engine ? engine : "engine", rows);
+    return rows;
+}
+size_t vkc_dev_avail(void) {
+    size_t total = coli_vk_device_local_bytes();
+    return total > g_tensor_bytes ? total - g_tensor_bytes : 0;
+}
+size_t vkc_fit_buf(size_t bytes) { return (bytes + 15) / 16 * 16; }
+size_t vkc_fit_tensor(int fmt, int I, int O, int gs) { return coli_vk_tensor_payload(fmt, I, O, gs); }
+
+/* vkc_fit: every layer and the tail on the device, whose memory is the RAM the CPU shares */
+int vkc_fit(const char *engine, int L, const size_t *layer_bytes, const size_t *matrix_bytes, size_t fixed_bytes,
+            size_t tail_bytes, VkcFit *fit) {
+    memset(fit, 0, sizeof *fit);
+    fit->L = L;
+    int forced = env_int("COLI_VK_CHAIN_LAYERS", -1);
+    fit->n = forced >= 0 ? (forced < L ? forced : L) : L;
+    fit->forced = forced >= 0;
+    fit->tail = fit->n == L;
+    fit->fixed = fit->engine_fixed = fixed_bytes;
+    fit->tail_b = tail_bytes;
+    fit->per = calloc((size_t)(L > 0 ? L : 1), sizeof(size_t));
+    fit->mat = calloc((size_t)(L > 0 ? L : 1), sizeof(size_t));
+    for (int i = 0; i < L; i++) {
+        if (fit->per && layer_bytes) fit->per[i] = layer_bytes[i];
+        if (fit->mat && matrix_bytes) fit->mat[i] = matrix_bytes[i];
+        if (i < fit->n && layer_bytes) fit->used_b += layer_bytes[i];
+    }
+    fit->free_b = vkc_dev_avail();
+    fprintf(stderr, "[VK] %s chain: %d of %d layers on Metal (%.2f GiB of matrices and state)\n", engine ? engine : "engine",
+            fit->n, L, (double)fit->used_b / 1073741824.0);
+    return fit->n;
+}
+void vkc_fit_shrink(const char *engine, VkcFit *fit, int n, const char *why) {
+    fprintf(stderr, "[VK] %s chain: %d of %d layers on Metal (layer %d did not reach it: %s)\n", engine ? engine : "engine",
+            n, fit->L, n, why ? why : "?");
+    fit->n = n; fit->tail = 0;
+}
+void vkc_fit_mark(VkcFit *fit, int layer) { (void)fit; (void)layer; }
+void vkc_fit_placed(const char *engine, const VkcFit *fit) {
+    fprintf(stderr, "[VK] %s chain: %d of %d layers placed, %.2f GiB of matrices on Metal\n", engine ? engine : "engine",
+            fit->n, fit->L, (double)g_tensor_bytes / 1073741824.0);
+}
+int vkc_fit_partial(const VkcFit *fit) { return fit->n < fit->L || !fit->tail; }
+int vkc_fit_rows(int def) { int v = env_int("COLI_VK_CHAIN_ROWS", 0); return v > 0 ? v : def; }
+
+/* ---- attention, DeltaNet, QSA, PLE: shaders/chain_*.comp's arithmetic (metal/chain.metal) --------------------- */
+
+static q36_tensor *T(VkcBuf *b) { return b ? b->t : NULL; }
+
+static int attn_run(const char *k, VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBuf *sel, VkcBuf *snk,
+                    const VkcAttnW *pw) {
+    VkcAttnW w = *pw;
+    if (w.vd <= 0) w.vd = w.a.hd;
+    if (!vkc_ready() || w.a.hd > 256 || w.vd > 256 || w.a.KVH < 1 || w.a.H % w.a.KVH || w.win < 0 || w.ring < 0 ||
+        (w.sink && !snk) || !q || !kc || !vc || !o)
+        return 0;
+    if (w.a.S < 1 || w.a.H < 1) return 1;
+    q36_tensor *bufs[7] = {T(q), T(kc), T(vc), T(o), T(gate), T(sel), T(snk)};
+    g_st.ops++;
+    return q36_chain_run(k, bufs, 7, &w, sizeof w, (uint32_t)w.a.H, (uint32_t)w.a.S, 1, 128, 1, 1);
+}
+int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBuf *sel, VkcBuf *snk, const VkcAttnW *p) {
+    return attn_run("vkc_attn", q, kc, vc, o, gate, sel, snk, p);
+}
+int vkc_attn_wh(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBuf *sel, VkcBuf *snk, const VkcAttnW *p) {
+    return attn_run("vkc_attn_h", q, kc, vc, o, gate, sel, snk, p);
+}
+int vkc_attn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBuf *sel, const VkcAttn *p) {
+    VkcAttnW w; memset(&w, 0, sizeof w); w.a = *p;
+    return vkc_attn_w(q, kc, vc, o, gate, sel, NULL, &w);
+}
+int vkc_attn_h(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBuf *sel, const VkcAttn *p) {
+    VkcAttnW w; memset(&w, 0, sizeof w); w.a = *p;
+    return vkc_attn_wh(q, kc, vc, o, gate, sel, NULL, &w);
+}
+int vkc_kvh_ready(void) { return vkc_ready() && q36_chain_ready("vkc_attn_h") && q36_chain_ready("vkc_copy_h"); }
+
+/* float32 regions of src into a float16 cache (dst's offsets and lengths in halves) */
+int vkc_copy_regions_h(VkcBuf *dst, VkcBuf *src, const VkcRegion *r, int n) {
+    if (!vkc_ready() || !dst || !src || dst == src) return 0;
+    if (n < 1) return 1;
+    uint32_t *reg = malloc((size_t)n * 3 * sizeof *reg), most = 0;
+    if (!reg) return 0;
+    for (int i = 0; i < n; i++) {
+        if ((r[i].dst + r[i].n) * 2 > dst->bytes || (r[i].src + r[i].n) * 4 > src->bytes || r[i].n > UINT32_MAX ||
+            r[i].dst > UINT32_MAX || r[i].src > UINT32_MAX) { free(reg); return 0; }
+        reg[3 * i] = (uint32_t)r[i].dst; reg[3 * i + 1] = (uint32_t)r[i].src; reg[3 * i + 2] = (uint32_t)r[i].n;
+        if (r[i].n > most) most = (uint32_t)r[i].n;
+    }
+    q36_tensor *rt = q36_tensor_upload(reg, (size_t)n * 3 * sizeof *reg);
+    free(reg);
+    if (!rt) return 0;
+    uint32_t nreg = (uint32_t)n;
+    q36_tensor *bufs[3] = {dst->t, src->t, rt};
+    int ok = !most || q36_chain_run("vkc_copy_h", bufs, 3, &nreg, sizeof nreg, groups(most, 64), (uint32_t)n, 1, 64, 1, 1);
+    q36_tensor_free(rt);
+    return ok;
+}
+
+int vkc_dnconv(VkcBuf *in, VkcBuf *w, VkcBuf *ring, VkcBuf *out, VkcBuf *snap, const VkcDnConv *p) {
+    if (!vkc_ready() || p->CK < 1 || p->CK > 9 || !in || !w || !ring || !out) return 0;
+    if (p->CD < 1 || p->S < 1) return 1;
+    q36_tensor *bufs[5] = {in->t, w->t, ring->t, out->t, T(snap)};
+    g_st.ops++;
+    return q36_chain_run("vkc_dnconv", bufs, 5, p, sizeof *p, groups((uint64_t)p->CD, 64), 1, 1, 64, 1, 1);
+}
+
+int vkc_dnrec(int KD, VkcBuf *cv, VkcBuf *ab, VkcBuf *z, VkcBuf *st, VkcBuf *prm, VkcBuf *y, VkcBuf *snap,
+              const VkcDnRec *p) {
+    if (!vkc_ready() || p->VD > 128 || p->KH < 1 || p->VH % p->KH || !cv || !ab || !z || !st || !prm || !y) return 0;
+    if (p->VH < 1 || p->S < 1) return 1;
+    static const int nspl[4] = {8, 4, 2, 1};
+    q36_tensor *bufs[7] = {cv->t, ab->t, z->t, st->t, prm->t, y->t, T(snap)};
+    for (int i = 0; i < 4; i++) {   /* the most lanes a column the pipeline takes */
+        char name[48];
+        snprintf(name, sizeof name, "vkc_dnrec_%d_%d", KD, nspl[i]);
+        if (KD < nspl[i] || !q36_chain_ready(name)) continue;
+        if (q36_chain_run(name, bufs, 7, p, sizeof *p, (uint32_t)p->VH, 1, 1, (uint32_t)(128 * nspl[i]), 1, 1)) {
+            g_st.ops++;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int vkc_qsa(VkcBuf *src, VkcBuf *w, VkcBuf *pk, VkcBuf *cs, VkcBuf *sc, VkcBuf *sel, const VkcQsa *p) {
+    if (!vkc_ready() || p->ID > 256 || p->R < 1) return 0;
+    q36_tensor *bufs[6] = {T(src), T(w), T(pk), T(cs), T(sc), T(sel)};
+    g_st.ops++;
+    if (p->mode == 0) return p->nb < 1 || q36_chain_run("vkc_qsa", bufs, 6, p, sizeof *p, (uint32_t)p->nb, 1, 1, 128, 1, 1);
+    if (p->S < 1) return 1;
+    int blocks = (p->pos_base + p->S) / p->R;
+    VkcQsa pass = *p;
+    pass.mode = 1;
+    if (blocks > 0 && !q36_chain_run("vkc_qsa", bufs, 6, &pass, sizeof pass, (uint32_t)p->S, groups((uint64_t)blocks, 128),
+                                     1, 128, 1, 1))
+        return 0;
+    pass.mode = 2;
+    return q36_chain_run("vkc_qsa", bufs, 6, &pass, sizeof pass, (uint32_t)p->S, 1, 1, 128, 1, 1);
+}
+
+int vkc_ple(VkcBuf *keys, VkcBuf *hyp, VkcBuf *val, VkcBuf *prm, VkcBuf *gated, VkcBuf *normv, VkcBuf *conv,
+            VkcBuf *ring, const VkcPle *p) {
+    if (!vkc_ready() || !hyp || !gated || !normv) return 0;
+    q36_tensor *bufs[8] = {T(keys), hyp->t, T(val), T(prm), gated->t, normv->t, T(conv), T(ring)};
+    g_st.ops++;
+    if (p->mode == 0) return p->S * p->C < 1 ||
+        q36_chain_run("vkc_ple", bufs, 8, p, sizeof *p, (uint32_t)(p->S * p->C), 1, 1, 256, 1, 1);
+    if ((p->CK - 1) * p->NG > 32) return 0;
+    uint64_t W = (uint64_t)p->C * p->H;
+    return !W || q36_chain_run("vkc_ple", bufs, 8, p, sizeof *p, groups(W, 256), 1, 1, 256, 1, 1);
+}
+
+/* ---- Inkling's ops: chain_sconv.comp, chain_relattn.comp, chain_relattn_tile.comp, chain_ink2.comp's arithmetic,
+ * with vk_chain.c's choices (the tiles from COLI_VK_RELATTN_TILE rows, the split decode, its tiles with
+ * COLI_VK_RELATTN_TILE_DEC=1). A long prompt chunk is one dispatch: Metal has no frame to cut. ----------------- */
+
+int vkc_sconv_ready(void) { return vkc_ready() && q36_chain_ready("vkc_sconv"); }
+int vkc_relattn_ready(void) { return vkc_ready() && q36_chain_ready("vkc_relattn"); }
+int vkc_ink2_ready(void) { return vkc_ready() && q36_chain_ready("vkc_ink2"); }
+
+int vkc_sconv(VkcBuf *x, VkcBuf *w, VkcBuf *ring, const VkcSconv *p) {
+    if (!vkc_ready() || !x || (p->mode == 0 && (p->CK < 1 || p->CK > 9 || !w || !ring))) return 0;
+    int n = p->mode == 0 ? p->C : p->n;
+    if (n < 1) return 1;
+    q36_tensor *bufs[3] = {x->t, p->mode == 0 ? w->t : NULL, p->mode == 0 ? ring->t : NULL};
+    g_st.ops++;
+    return q36_chain_run("vkc_sconv", bufs, 3, p, sizeof *p, groups((uint64_t)n, 64), 1, 1, 64, 1, 1);
+}
+
+int vkc_ink2_mix(VkcBuf *x, VkcBuf *blk, VkcBuf *prm, VkcBuf *y, const VkcInk2Mix *p) {
+    if (!vkc_ready() || !x || !prm || !y || p->S < 0 || p->D < 1 || p->nb < 0 || p->nb > 15 || (p->nb > 0 && !blk) ||
+        y == x || y == blk)
+        return 0;
+    if (p->S == 0) return 1;
+    int32_t pc[13] = {0, p->S, p->D, p->nb, p->x_off, p->x_row, p->b_off, p->b_row, p->w_off, p->y_off, p->y_row, 0, 0};
+    memcpy(&pc[11], &p->eps, 4); memcpy(&pc[12], &p->scale, 4);
+    q36_tensor *bufs[4] = {x->t, p->nb > 0 ? blk->t : NULL, prm->t, y->t};
+    g_st.ops++;
+    return q36_chain_run("vkc_ink2", bufs, 4, pc, sizeof pc, (uint32_t)p->S, 1, 1, 256, 1, 1);
+}
+int vkc_ink2_clip(VkcBuf *x, VkcBuf *prm, const VkcInk2Clip *p) {
+    if (!vkc_ready() || !x || p->nseg < 0 || p->n < 1 || p->per_row < 1 || (p->has_w && !prm)) return 0;
+    if (p->nseg == 0) return 1;
+    int32_t pc[13] = {1, p->nseg, p->n, p->per_row, p->x_off, p->x_row, p->has_w, 0, p->w_off, 0, 0, 0, 0};
+    memcpy(&pc[11], &p->thr, 4);
+    q36_tensor *bufs[4] = {x->t, NULL, p->has_w ? prm->t : NULL, NULL};
+    g_st.ops++;
+    return q36_chain_run("vkc_ink2", bufs, 4, pc, sizeof pc, (uint32_t)p->nseg, 1, 1, 256, 1, 1);
+}
+int vkc_ink2_dconv(VkcBuf *x, VkcBuf *dyn, VkcBuf *prm, VkcBuf *ring, const VkcInk2Dconv *p) {
+    if (!vkc_ready() || !x || !dyn || !prm || !ring || p->S < 0 || p->C < 1 || p->K < 1 || p->K > 9 || p->hd < 1 ||
+        p->C % p->hd)
+        return 0;
+    if (p->S == 0) return 1;
+    int32_t pc[13] = {2, p->S, p->C, p->K, p->x_off, p->x_row, p->d_off, p->d_row, p->st_off, p->ring_off, p->hd, 0,
+                      p->snap};
+    memcpy(&pc[11], &p->fc, 4);
+    q36_tensor *bufs[4] = {x->t, dyn->t, prm->t, ring->t};
+    g_st.ops++;
+    return q36_chain_run("vkc_ink2", bufs, 4, pc, sizeof pc, groups((uint64_t)p->C, 256), 1, 1, 256, 1, 1);
+}
+
+static int g_relattn_kv16;   /* vkc_relattn_kv16: the rings' K and V float16 */
+int vkc_relattn_kv16(int on) {
+    int was = g_relattn_kv16;
+    if (on >= 0) g_relattn_kv16 = on != 0;
+    return was;
+}
+int vkc_relattn_kv16_ready(void) { return vkc_ready() && q36_chain_ready("vkc_relattn_h") && vkc_kvh_ready(); }
+static VkcBuf *g_relattn_part;   /* the split decode's partials, the engine's buffer; NULL: no split */
+void vkc_relattn_part(VkcBuf *part) { g_relattn_part = part; }
+static int g_relattn_tile = -1, g_relattn_tile_dec = -1;
+int vkc_relattn_tile_rows(int rows) {
+    if (g_relattn_tile < 0) g_relattn_tile = env_int("COLI_VK_RELATTN_TILE", 9);
+    int was = g_relattn_tile;
+    if (rows >= 0) g_relattn_tile = rows;
+    return was;
+}
+int vkc_relattn_tile_dec(int on) {
+    if (g_relattn_tile_dec < 0) { const char *e = getenv("COLI_VK_RELATTN_TILE_DEC"); g_relattn_tile_dec = e && *e == '1'; }
+    int was = g_relattn_tile_dec;
+    if (on >= 0) g_relattn_tile_dec = on;
+    return was;
+}
+static int relattn_split_wanted(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_RELATTN_SPLIT"); on = !(e && *e == '0'); }
+    return on;
+}
+/* chain_relattn_tile.comp's kernel for (G, ND, SPLIT) and the rings' form, NULL when it is not there */
+static const char *rtile_kernel(int G, int nd, int split) {
+    static char names[4][2][2][2][32];
+    if (G < 1 || G > 4 || nd < 1 || nd > 2 || split < 0 || split > 1) return NULL;
+    char *k = names[G - 1][nd - 1][split][g_relattn_kv16];
+    snprintf(k, 32, "vkc_rtile_%d_%d_%d_%d", G, nd, split, g_relattn_kv16);
+    return q36_chain_ready(k) ? k : NULL;
+}
+/* rb and jc for the tiles: rb rows a block (24 / G at most), jc V rows a pass, (jc + rb - 1) * hd within 4096 floats */
+static void kt_block(int G, int hd, int *rb, int *jc) {
+    int b = 24 / G;
+    while (b > 1 && 4096 / hd - b + 1 < 4) b--;
+    int j = 4096 / hd - b + 1;
+    *rb = b; *jc = j > 32 ? 32 : j;
+}
+int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBuf *r, VkcBuf *relp, VkcBuf *tau,
+                const VkcRelAttn *p) {
+    const char *k0 = g_relattn_kv16 ? "vkc_relattn_h" : "vkc_relattn";
+    if (!vkc_ready() || !q36_chain_ready(k0) || p->hd > 256 || p->d_rel > 64 || p->d_rel < 0 || p->KVH < 1 ||
+        p->H % p->KVH || p->cap < 1 || !q || !kc || !vc || !o || !kvs || !tau)
+        return 0;
+    if (p->S < 1 || p->H < 1) return 1;
+    const int G = p->H / p->KVH, nd = p->hd > 128 ? 2 : 1;
+    g_st.ops++;
+    /* a decode step over many positions: its positions over threadgroups, then their join */
+    int nmax = p->pos_base + p->S;
+    if (p->window > 0 && nmax > p->window) nmax = p->window;
+    const int nc = (nmax + 127) / 128;
+    const size_t need = (size_t)p->S * p->H * nc * (p->hd + 2) * sizeof(float);
+    if (p->S <= 8 && nc >= 2 && g_relattn_part && need <= g_relattn_part->bytes && relattn_split_wanted()) {
+        struct { VkcRelAttn a; int s0, mode, nc; } x = {*p, 0, 1, nc};
+        q36_tensor *b1[8] = {q->t, kc->t, vc->t, g_relattn_part->t, kvs->t, T(r), T(relp), tau->t};
+        q36_tensor *b2[8] = {q->t, kc->t, vc->t, o->t, g_relattn_part->t, T(r), T(relp), tau->t};
+        const char *sp = G <= 4 && vkc_relattn_tile_dec(-1) ? rtile_kernel(G, nd, 1) : NULL;
+        if (sp) {
+            int rb, jc;
+            kt_block(G, p->hd, &rb, &jc);
+            struct { VkcRelAttn a; int s0, rb, jc, nc; } xs = {*p, 0, rb, jc, nc};
+            if (!q36_chain_run(sp, b1, 8, &xs, sizeof xs, (uint32_t)p->KVH, (uint32_t)((p->S + rb - 1) / rb),
+                               (uint32_t)nc, 256, 1, 1))
+                return 0;
+            g_st.relattn_tile++;
+        } else if (!q36_chain_run(k0, b1, 8, &x, sizeof x, (uint32_t)p->H, (uint32_t)p->S, (uint32_t)nc, 128, 1, 1))
+            return 0;
+        x.mode = 2;
+        return q36_chain_run(k0, b2, 8, &x, sizeof x, (uint32_t)p->H, (uint32_t)p->S, 1, 128, 1, 1);
+    }
+    q36_tensor *bd[8] = {q->t, kc->t, vc->t, o->t, kvs->t, T(r), T(relp), tau->t};
+    /* a prompt chunk's rows: the tiles, rb rows of a KV head's G heads a threadgroup */
+    const int tile_rows = vkc_relattn_tile_rows(-1);
+    const char *tk = tile_rows > 0 && p->S >= tile_rows && G <= 4 ? rtile_kernel(G, nd, 0) : NULL;
+    if (tk) {
+        int rb, jc;
+        kt_block(G, p->hd, &rb, &jc);
+        struct { VkcRelAttn a; int s0, rb, jc, nc; } x = {*p, 0, rb, jc, 0};
+        if (!q36_chain_run(tk, bd, 8, &x, sizeof x, (uint32_t)p->KVH, (uint32_t)((p->S + rb - 1) / rb), 1, 256, 1, 1))
+            return 0;
+        g_st.relattn_tile++;
+        return 1;
+    }
+    struct { VkcRelAttn a; int s0, mode, nc; } x = {*p, 0, 0, 0};
+    return q36_chain_run(k0, bd, 8, &x, sizeof x, (uint32_t)p->H, (uint32_t)p->S, 1, 128, 1, 1);
+}

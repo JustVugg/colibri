@@ -22,6 +22,11 @@ static const char q36_source[] = {
 #embed "metal/qwen36.metal"
     , 0
 };
+/* The Vulkan chain's ops on Metal (vk_metal.c, q36_chain_run): compiled at their first use. */
+static const char q36_chain_source[] = {
+#embed "metal/chain.metal"
+    , 0
+};
 
 /* Twins of the argument structs in metal/qwen36.metal: same fields, same order. */
 typedef struct { uint32_t n, rows, in, out, mode; float eps; uint32_t group, stride, ld; } q36_dense_args;
@@ -422,6 +427,107 @@ static id<MTLComputeCommandEncoder> q36_encoder(int kernel) {
     return g_encoder;
 }
 
+/* ---- the chain's kernels (metal/chain.metal) by name -------------------- */
+
+static id<MTLLibrary> g_chain_lib;
+static int g_chain_lib_failed;
+static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *g_chain_pipes;
+static id<MTLBuffer> g_chain_dummy;
+
+static id<MTLComputePipelineState> q36_chain_pipe(const char *kernel) {
+    if (!g_device || g_chain_lib_failed) return nil;
+    if (!g_chain_lib) {
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        if (@available(macOS 15.0, *)) {
+            options.mathMode = MTLMathModeSafe;
+            options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            options.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+        }
+        NSError *error = nil;
+        g_chain_lib = [g_device newLibraryWithSource:[NSString stringWithUTF8String:q36_chain_source] options:options
+                                               error:&error];
+        if (!g_chain_lib) {
+            g_chain_lib_failed = 1;
+            fprintf(stderr, "[metal-chain] kernel compilation failed: %s\n",
+                    error ? error.localizedDescription.UTF8String : "unknown error");
+            return nil;
+        }
+        g_chain_pipes = [NSMutableDictionary dictionary];
+        g_chain_dummy = [g_device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    }
+    NSString *name = [NSString stringWithUTF8String:kernel];
+    id<MTLComputePipelineState> p = g_chain_pipes[name];
+    if (p) return p;
+    id<MTLFunction> fn = [g_chain_lib newFunctionWithName:name];
+    NSError *error = nil;
+    p = fn ? [g_device newComputePipelineStateWithFunction:fn error:&error] : nil;
+    if (!p) {
+        fprintf(stderr, "[metal-chain] kernel %s: %s\n", kernel,
+                fn ? (error ? error.localizedDescription.UTF8String : "no pipeline") : "not in the library");
+        return nil;
+    }
+    g_chain_pipes[name] = p;
+    return p;
+}
+
+int q36_chain_ready(const char *kernel) {
+    @autoreleasepool { return q36_chain_pipe(kernel) != nil; }
+}
+
+int q36_chain_run(const char *kernel, q36_tensor *const *bufs, int nbufs, const void *params, size_t psize,
+                  uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tx, uint32_t ty, uint32_t tz) {
+    if (nbufs < 0 || nbufs > 15 || psize > 4096 || !gx || !gy || !gz || !tx || !ty || !tz) return 0;
+    @autoreleasepool {
+        id<MTLComputePipelineState> p = q36_chain_pipe(kernel);
+        if (!p || (NSUInteger)tx * ty * tz > p.maxTotalThreadsPerThreadgroup) return 0;
+        if (!g_encoder) {
+            if (!g_batch) g_batch = [g_queue commandBuffer];
+            g_encoder = [g_batch computeCommandEncoderWithDispatchType:g_concurrent ? MTLDispatchTypeConcurrent
+                                                                                    : MTLDispatchTypeSerial];
+        }
+        [g_encoder setComputePipelineState:p];
+        for (int i = 0; i < nbufs; i++) {
+            if (bufs[i]) [g_encoder setBuffer:bufs[i]->buffer offset:bufs[i]->offset atIndex:(NSUInteger)i];
+            else [g_encoder setBuffer:g_chain_dummy offset:0 atIndex:(NSUInteger)i];
+        }
+        if (params && psize) [g_encoder setBytes:params length:psize atIndex:15];
+        [g_encoder dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+    }
+    return 1;
+}
+
+/* dst[doff, doff + bytes) = src[soff, ...), in the batch's order (a blit between two compute passes) */
+int q36_chain_copy(q36_tensor *dst, size_t doff, q36_tensor *src, size_t soff, size_t bytes) {
+    if (!dst || !src || doff + bytes > dst->bytes || soff + bytes > src->bytes) return 0;
+    if (!bytes) return 1;
+    @autoreleasepool {
+        if (g_encoder) { [g_encoder endEncoding]; g_encoder = nil; }
+        if (!g_batch) g_batch = [g_queue commandBuffer];
+        id<MTLBlitCommandEncoder> b = [g_batch blitCommandEncoder];
+        [b copyFromBuffer:src->buffer sourceOffset:src->offset + soff toBuffer:dst->buffer
+        destinationOffset:dst->offset + doff size:bytes];
+        [b endEncoding];
+    }
+    return 1;
+}
+
+int q36_chain_fill(q36_tensor *dst, size_t off, size_t bytes, uint8_t value) {
+    if (!dst || off + bytes > dst->bytes) return 0;
+    if (!bytes) return 1;
+    @autoreleasepool {
+        if (g_encoder) { [g_encoder endEncoding]; g_encoder = nil; }
+        if (!g_batch) g_batch = [g_queue commandBuffer];
+        id<MTLBlitCommandEncoder> b = [g_batch blitCommandEncoder];
+        [b fillBuffer:dst->buffer range:NSMakeRange(dst->offset + off, bytes) value:value];
+        [b endEncoding];
+    }
+    return 1;
+}
+
 void q36_gpu_concurrent(int on) {
     on = on != 0;
     if (on == g_concurrent) return;
@@ -576,6 +682,19 @@ void q36_gpu_keepalive(double seconds) {
     g_ka_until = seconds > 0 ? q36_now() + seconds : 0;
     pthread_cond_signal(&g_ka_wake);
     pthread_mutex_unlock(&g_ka_mutex);
+}
+
+/* q36_gpu_sync for a short wait: the CPU spins on the last batch's status for up to spin_ms before it sleeps in
+ * waitUntilCompleted. On the paravirtual device of a macOS VM (instabox, M5 Pro) the sleep and its wake took 0.49 ms
+ * a round trip against 0.37 spinning, and now and then tens of ms (58 against 6): the chain's frames wait about 80
+ * times a token. */
+int q36_gpu_sync_spin(double spin_ms) {
+    q36_gpu_flush();
+    if (g_last && spin_ms > 0) {
+        const double until = q36_now() + spin_ms * 1e-3;
+        while (g_last.status < MTLCommandBufferStatusCompleted && q36_now() < until) {}
+    }
+    return q36_gpu_sync();
 }
 
 uint64_t q36_gpu_keepalive_runs(void) {
