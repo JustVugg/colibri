@@ -5381,6 +5381,87 @@ static int cc_wait_host_if(CcBuf *flag, size_t word, unsigned v, CcBuf *tab, siz
                                            (const int *)ids->d + i_off, nk, E, (float *)hy->d, (int)hn);
     return launched(c, "wait host if");
 }
+/* cc_wait_if_k and the backend's moe_sum_k in one kernel (a decode step's sum, no scales outside the matrices): the
+ * step's routes looked up as the wait looks them up; one the host's, thread 0 of each block waits for its word and
+ * the sum starts from the host's rows (hy), else from 0 (what the wait wrote there), then the device's slots in order:
+ * the same sums, without the wait's launch and its zeros written over the bus */
+__global__ static void __launch_bounds__(256) cc_moe_sum_wait_k(const CcExpert *__restrict__ tab, const int *__restrict__ ids,
+        const float *__restrict__ w, const float *__restrict__ hid, const float *__restrict__ hy, float *__restrict__ y, CcMoe p,
+        volatile unsigned *f, unsigned v, unsigned long long ns) {
+    COLI_PDL_WAIT();
+    __shared__ int host;
+    if (threadIdx.x == 0) host = 0;
+    __syncthreads();
+    for (int j = threadIdx.x; j < p.S * p.K; j += blockDim.x) {   /* cc_wait_host_if's nk routes: the rows' slots at i_off */
+        const int e = ids[p.i_off + (j / p.K) * p.i_row + j % p.K];
+        if (e >= 0 && e < p.E && !tab[p.t_off + e].g) host = 1;
+    }
+    __syncthreads();
+    if (host) {
+        if (threadIdx.x == 0) {
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+            unsigned long long t0, t;
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+            for (unsigned k = 1; *f < v; k++) {
+                if (k & 1023u) continue;
+                asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+                if (t - t0 > ns) { f[1] = v; break; }
+            }
+#else
+            (void)ns;
+            while (*f < v) { }
+#endif
+            __threadfence_system();
+        }
+        __syncthreads();
+    }
+    const int s = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
+    if (d >= p.D) return;
+    const size_t dn = (size_t)p.S * p.K * p.I;
+    float acc = host ? hy[p.h_off + (size_t)s * p.D + d] : 0.f;
+    for (int k0 = 0; k0 < p.K; k0 += 8) {   /* moe_sum_k's: eight slots a pass, the sum in the slots' order */
+        int e[8];
+        bool on[8];
+        float wk[8], hk[8];
+        #pragma unroll
+        for (int j = 0; j < 8; j++) e[j] = k0 + j < p.K ? ids[p.i_off + s * p.i_row + k0 + j] : -1;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) on[j] = e[j] >= 0 && tab[p.t_off + e[j]].g;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            wk[j] = on[j] ? w[p.w_off + s * p.w_row + k0 + j] : 0.f;
+            hk[j] = on[j] ? hid[dn + (size_t)(s * p.K + k0 + j) * p.D + d] : 0.f;
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; j++) if (on[j]) acc += wk[j] * hk[j];
+    }
+    y[p.y_off + (size_t)s * p.y_row + d] = acc;
+}
+/* cc_wait_host_if(flag, word, v, tab, p->t_off, ids, p->i_off, S K, E, hy, S D) then cc_moe's parts 2 (hy at h_off 0) in one
+ * kernel: a decode step's rows (S up to 8, routes S K contiguous at i_off, no scales outside the matrices, hid as this
+ * call's parts 1 left it); -1 not taken (the caller's two calls) */
+static int cc_moe_sum_wait(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *y, CcBuf *hy, CcBuf *flag, size_t word, unsigned v,
+                           const CcMoe *p) {
+    CcCtx *c = live();
+    if (!c || c->device_profile || !tab || !ids || !w || !hid || !y || !hy || !flag || !p || flag->kind != CC_UP || (word + 2) * 4 > flag->bytes)
+        return -1;
+    if (p->act || p->parts != 2 || p->S < 1 || p->S > 8 || p->K < 1 || p->K > 32 || p->i_row != p->K || p->h_off != 0 || p->esc_off > 0 ||
+        (p->lay_S > 0 && p->lay_S != p->S) || p->lay_s0 || p->E < 1 || p->D < 1) return -1;
+    if ((size_t)(p->t_off + p->E) * sizeof(CcExpert) > tab->bytes || (size_t)(p->i_off + p->S * p->K) * 4 > ids->bytes ||
+        (size_t)(p->w_off + (p->S - 1) * p->w_row + p->K) * 4 > w->bytes || (size_t)p->S * p->D * 4 > hy->bytes ||
+        ((size_t)p->S * p->K * p->I + (size_t)p->S * p->K * p->D) * 4 > hid->bytes ||
+        (size_t)(p->y_off + (p->S - 1) * p->y_row + p->D) * 4 > y->bytes) return -1;
+    static unsigned long long ns;
+    if (!ns) {
+        const char *e = getenv("COLI_CUDA_HOST_WAIT_S");
+        const double sec = e && *e && atof(e) > 0 ? atof(e) : 30.0;
+        ns = (unsigned long long)(sec * 1e9);
+    }
+    const dim3 g((unsigned)((p->D + 255) / 256), (unsigned)p->S);
+    coli_launch(cc_moe_sum_wait_k, g, 256, 0, c->stream, (const CcExpert *)tab->d, (const int *)fp(ids), fp(w), fp(hid), fp(hy), fpw(y), *p,
+                (volatile unsigned *)flag->d + word, v, ns);
+    return launched(c, "moe sum and wait") ? 1 : 0;
+}
 static int cc_moe_stage_op(CcBuf *b, size_t slot_bytes, int slots) {
     CcCtx *c = live();
     if (!c || (b && (b->kind != CC_DEV || slots < 1 || CC_MOE_STAGE_MAP + (size_t)slots * slot_bytes > b->bytes))) return 0;
@@ -6203,5 +6284,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_buf_view,
     cc_side_begin, cc_side_end, cc_side_join,
     cc_route_dup,
+    cc_moe_sum_wait,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

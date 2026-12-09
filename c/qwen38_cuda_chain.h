@@ -2800,9 +2800,13 @@ static int q38cc_dm_sum(Q38CChain *ch, Model *m, int i, int n, unsigned v, CcBuf
     CcBuf *tab = q38cc_dm_tab(ch, n);
     CcMoe ms = {n, K, H, c->inter, ch->dm_fmt, ch->dm_gs, 0, 2, i * E, 0, H, io, K, io, K, 0, H, v ? 0 : -1, E, 0, 0, lay_S, lay_s0, 0, 0.f, 0.f};
     if (ch->dm_fmt >= 100) qt_chain_layer_format(i, &ms.fmt, &ms.fmt_d);
-    int ok = !v || (q38cc_dm_skips(ch, n, lay_S) ? cc_wait_host_if(ch->dm_hfl, 0, v, tab, (size_t)i * E, ch->dm_ids, (size_t)io, n * K, E,
-                                                                    ch->dm_hy, (size_t)n * H)
-                                                 : cc_wait_host(ch->dm_hfl, 0, v));
+    /* the host's word and the sum in one kernel where the backend has it (a step whose routes may all be the card's) */
+    const int skips = v && q38cc_dm_skips(ch, n, lay_S);
+    const int one = skips && hid == ch->dm_hid ? cc_moe_sum_wait(tab, ch->dm_ids, ch->dm_w, hid, ch->dm_y, ch->dm_hy, ch->dm_hfl, 0, v, &ms) : -1;
+    if (one == 0) return 0;
+    if (one > 0) { ch->dm_steps++; return 1; }
+    int ok = !v || (skips ? cc_wait_host_if(ch->dm_hfl, 0, v, tab, (size_t)i * E, ch->dm_ids, (size_t)io, n * K, E, ch->dm_hy, (size_t)n * H)
+                          : cc_wait_host(ch->dm_hfl, 0, v));
     ok = ok && cc_moe(tab, NULL, ch->dm_ids, ch->dm_w, hid, ch->dm_y, ch->dm_hy, &ms);
     ch->dm_steps++;
     return ok;

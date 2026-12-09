@@ -655,6 +655,10 @@ typedef struct ColiCudaChainOps {
      * taken (the caller's route, copies and signal), 0 a failure */
     int (*route_dup)(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, CcBuf *ids2, CcBuf *w2, CcBuf *x, CcBuf *xd, int nx,
                      CcBuf *flag, size_t word, unsigned v, const CcRoute *p);
+    /* moe_sum_wait: wait_host_if(flag, word, v, tab, p->t_off, ids, p->i_off, S K, E, hy, S D) then moe's parts 2 with hy (h_off
+     * 0), one kernel: no zeros written to hy when the host has no slot; 1 done, -1 not taken (the caller's two calls) */
+    int (*moe_sum_wait)(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *y, CcBuf *hy, CcBuf *flag, size_t word, unsigned v,
+                        const CcMoe *p);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -708,6 +712,12 @@ static inline int cc_route_dup(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, CcBu
     const ColiCudaChainOps *o = cc_ops();
     return o && o->size >= offsetof(ColiCudaChainOps, route_dup) + sizeof o->route_dup && o->route_dup ?
            o->route_dup(l, bias, ids, w, ids2, w2, x, xd, nx, flag, word, v, p) : -1;
+}
+static inline int cc_moe_sum_wait(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *y, CcBuf *hy, CcBuf *flag, size_t word,
+                                  unsigned v, const CcMoe *p) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, moe_sum_wait) + sizeof o->moe_sum_wait && o->moe_sum_wait ?
+           o->moe_sum_wait(tab, ids, w, hid, y, hy, flag, word, v, p) : -1;
 }
 static inline int cc_side_begin(void) { return cc_side_ready() ? cc_ops()->side_begin() : 0; }
 static inline int cc_side_end(void) { return cc_side_ready() ? cc_ops()->side_end() : 1; }
