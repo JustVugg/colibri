@@ -94,6 +94,9 @@ typedef hipFuncAttributes cudaFuncAttributes;
 #define cudaErrorNotReady        hipErrorNotReady
 #define cudaGetErrorString       hipGetErrorString
 #define cudaGetLastError         hipGetLastError
+#define cudaPointerAttributes hipPointerAttribute_t
+#define cudaPointerGetAttributes hipPointerGetAttributes
+#define cudaMemoryTypeHost hipMemoryTypeHost
 #define cudaPeekAtLastError      hipPeekAtLastError   /* cu_xb.cu */
 #define cudaSetDevice            hipSetDevice
 #define cudaGetDeviceCount       hipGetDeviceCount
