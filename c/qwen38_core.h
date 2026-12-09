@@ -20,6 +20,7 @@
 #include "spec_draft.h"   /* prompt-lookup drafts and the gate that decides when drafting pays */
 #include "draft_vocab.h"  /* the tokens the MTP head scores for a draft (Q38_MTP_VOCAB) */
 #include "expert_ffn.h"   /* the int4-g64 routed experts (experts-int4g64/ sidecar) run through its f32 kernel */
+#include "spin_pool.h"     /* the decode step's small matmuls on a spinning team (MinGW libgomp: ~30-120 us a region) */
 #include "fma_compat.h"   /* coli_fmaf: fmaf where the CPU fuses, else a vectorizable exact product (#2606) */
 #include "int2_g32.h"     /* the int2-g32 routed experts (experts-int2g32/ sidecar) */
 #include "lowbit_g16.h"   /* the int2-g16 and int3-g16 routed experts (experts-int2g16/, experts-int3g16/) */
@@ -386,18 +387,31 @@ static double rss_gb(void) { return compat_rss_gb(); }
 
 static inline float *falloc(int64_t n) { return coli_falloc(n); }
 
-/* W is row-major [O,I], y=x@W^T. */
-static void q38_matmul(float *y, const float *x, const float *W, int S, int I, int O) {
-    #pragma omp parallel for schedule(static)
-    for (int o = 0; o < O; o++) {
-        const float *w = W + (int64_t)o * I;
+/* The small F32 and BF16 matrices the int8 trunk leaves (the hyper-connection inject and
+ * DeltaNet gate projections, a few thousand multiply-adds a token each): under Q38_MM_INLINE
+ * multiply-adds on the caller (a dispatch costs more than the work), larger ones on the
+ * spinning team. Every row keeps its arithmetic: the same bits. */
+#define Q38_MM_INLINE (1<<17)
+typedef struct { float *y; const float *x; const void *W; int S,I,O; } Q38FMM;
+static void q38_fmm(SpFn fn, float *y, const float *x, const void *W, int S, int I, int O) {
+    Q38FMM mm = {y, x, W, S, I, O};
+    if ((int64_t)S * I * O < Q38_MM_INLINE) fn(&mm, 0, O); else sp_for(O, fn, &mm);
+}
+static void q38_f32_rows(void *ctx, int lo, int hi) {
+    const Q38FMM *mm = (const Q38FMM*)ctx; const int S = mm->S, I = mm->I, O = mm->O;
+    for (int o = lo; o < hi; o++) {
+        const float *w = (const float*)mm->W + (int64_t)o * I;
         for (int s = 0; s < S; s++) {
-            const float *xs = x + (int64_t)s * I;
+            const float *xs = mm->x + (int64_t)s * I;
             float a = 0.f;
             for (int i = 0; i < I; i++) a += xs[i] * w[i];
-            y[(int64_t)s * O + o] = a;
+            mm->y[(int64_t)s * O + o] = a;
         }
     }
+}
+/* W is row-major [O,I], y=x@W^T. */
+static void q38_matmul(float *y, const float *x, const float *W, int S, int I, int O) {
+    q38_fmm(q38_f32_rows, y, x, W, S, I, O);
 }
 
 static void q38_weight_free(Q38Weight *weight) {
@@ -488,10 +502,10 @@ static inline __attribute__((always_inline)) void q38_bf16_rows(float *y,int ys,
     }
 }
 #endif
-static void q38_matmul_bf16(float *y,const float *x,const uint16_t *W,
-                            int S,int I,int O) {
-    #pragma omp parallel for schedule(static)
-    for(int o=0;o<O;o++){
+static void q38_bf16_mm_rows(void *ctx,int lo,int hi) {
+    const Q38FMM *mm=(const Q38FMM*)ctx; float *y=mm->y; const float *x=mm->x; const uint16_t *W=(const uint16_t*)mm->W;
+    const int S=mm->S,I=mm->I,O=mm->O;
+    for(int o=lo;o<hi;o++){
         const uint16_t *w=W+(int64_t)o*I;
 #if defined(__AVX2__)&&defined(__FMA__)
         for(int s0=0;s0<S;s0+=4){
@@ -512,6 +526,10 @@ static void q38_matmul_bf16(float *y,const float *x,const uint16_t *W,
 #endif
     }
 }
+static void q38_matmul_bf16(float *y,const float *x,const uint16_t *W,
+                            int S,int I,int O) {
+    q38_fmm(q38_bf16_mm_rows,y,x,W,S,I,O);
+}
 
 /* The routed experts as the checkpoint ships them: e4m3 bytes with one f32
  * scale per 128x128 block. quant.h's matmul_fp8 decodes every byte through a
@@ -528,13 +546,44 @@ static int q38_fp8_vector_on(void) {
     if(v<0){ const char *e=getenv("Q38_FP8_KERNEL"); v=!(e&&!strcmp(e,"scalar")); }
     return v;
 }
+/* a matmul's arguments for its row-range kernel on the spinning team (sp_for) */
+typedef struct { float *y; const float *x; const uint8_t *q8; const float *bscale; int S,I,O; const float **xr; const uint8_t *e8; } Q38MM;
 #ifdef __AVX2__
 #define Q38_FP8_ROWS 8
-static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
-                               const float *bscale,int S,int I,int O) {
+/* Sixteen e4m3 bytes through F16C (x86-64-v3): ((b<<8)&0x8000)|((b<<7)&0x3F80) is the
+ * float16 whose value is the e4m3 value times 2^-8, subnormals included (both formats'
+ * subnormals are the same fractions of their smallest normal), and vcvtph2ps widens it
+ * in hardware; the exact multiply by 2^8 gives e4m3_decode8's floats. Half its integer
+ * work per weight, and no f32 subnormal into a multiply (e4m3_decode8's 2^120 scaling of a
+ * subnormal byte is a microcode assist on Intel cores). The NaN bytes (0x7F/0xFF) would
+ * come out finite: a block holding one takes e4m3_decode8 (q38_fp8_nan_free). */
+static inline void q38_e4m3_f16c16(const uint8_t *p,__m256 *lo,__m256 *hi) {
+#ifndef __F16C__
+    *lo=e4m3_decode8(p); *hi=e4m3_decode8(p+8);   /* an AVX2 build without -mf16c: the same floats */
+#else
+    __m256i b=_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)p));
+    __m256i h=_mm256_or_si256(_mm256_and_si256(_mm256_slli_epi16(b,8),_mm256_set1_epi16((short)0x8000)),
+                              _mm256_and_si256(_mm256_slli_epi16(b,7),_mm256_set1_epi16(0x3F80)));
+    *lo=_mm256_mul_ps(_mm256_cvtph_ps(_mm256_castsi256_si128(h)),_mm256_set1_ps(256.f));
+    *hi=_mm256_mul_ps(_mm256_cvtph_ps(_mm256_extracti128_si256(h,1)),_mm256_set1_ps(256.f));
+#endif
+}
+/* 1: none of the n bytes is an e4m3 NaN */
+static inline int q38_fp8_nan_free(const uint8_t *w,int n) {
+    __m256i any=_mm256_setzero_si256(); int i=0;
+    for(;i+32<=n;i+=32){
+        __m256i v=_mm256_and_si256(_mm256_loadu_si256((const __m256i*)(w+i)),_mm256_set1_epi8(0x7F));
+        any=_mm256_or_si256(any,_mm256_cmpeq_epi8(v,_mm256_set1_epi8(0x7F)));
+    }
+    int ok=_mm256_testz_si256(any,any);
+    for(;i<n;i++)ok&=(w[i]&0x7F)!=0x7F;
+    return ok;
+}
+static void q38_fp8_vec_rows(void *ctx,int lo,int hi) {
+    const Q38MM *mm=(const Q38MM*)ctx; float *y=mm->y; const float *x=mm->x; const uint8_t *q8=mm->q8;
+    const float *bscale=mm->bscale; int S=mm->S,I=mm->I,O=mm->O;
     int64_t nblkI=fp8_nblk(I);
-    #pragma omp parallel for schedule(static)
-    for(int o=0;o<O;o++){
+    for(int o=lo;o<hi;o++){
         const uint8_t *w=q8+(int64_t)o*I;
         const float *scl=bscale+((int64_t)o/FP8_BLOCK)*nblkI;
         if(S==1){
@@ -543,10 +592,15 @@ static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
             for(int64_t bi=0;bi*FP8_BLOCK<I;bi++){
                 int base=(int)(bi*FP8_BLOCK),blen=I-base<FP8_BLOCK?I-base:FP8_BLOCK,i=0;
                 __m256 acc=_mm256_setzero_ps();
+                if(q38_fp8_nan_free(w+base,blen))for(;i+16<=blen;i+=16){   /* the same products into acc in the same order */
+                    __m256 w0,w1; q38_e4m3_f16c16(w+base+i,&w0,&w1);
+                    acc=_mm256_fmadd_ps(w0,_mm256_loadu_ps(x+base+i),acc);
+                    acc=_mm256_fmadd_ps(w1,_mm256_loadu_ps(x+base+i+8),acc);
+                }
                 for(;i+8<=blen;i+=8)
                     acc=_mm256_fmadd_ps(e4m3_decode8(w+base+i),_mm256_loadu_ps(x+base+i),acc);
                 float part=hsum256(acc);
-                for(;i<blen;i++)part+=e4m3_decode(w[base+i])*x[base+i];
+                for(;i<blen;i++)part=fmaf(e4m3_decode(w[base+i]),x[base+i],part);   /* fmaf as below: gcc must not contract one tail and not the other */
                 a+=(double)part*scl[bi];
             }
             y[o]=(float)a; continue;
@@ -556,6 +610,10 @@ static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
             for(int64_t bi=0;bi*FP8_BLOCK<I;bi++){
                 int base=(int)(bi*FP8_BLOCK),blen=I-base<FP8_BLOCK?I-base:FP8_BLOCK,i=0;
                 float wf[FP8_BLOCK];
+                if(q38_fp8_nan_free(w+base,blen))for(;i+16<=blen;i+=16){
+                    __m256 w0,w1; q38_e4m3_f16c16(w+base+i,&w0,&w1);
+                    _mm256_storeu_ps(wf+i,w0); _mm256_storeu_ps(wf+i+8,w1);
+                }
                 for(;i+8<=blen;i+=8)_mm256_storeu_ps(wf+i,e4m3_decode8(w+base+i));
                 for(;i<blen;i++)wf[i]=e4m3_decode(w[base+i]);
                 float sc=scl[bi];
@@ -565,7 +623,7 @@ static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
                     for(;k+8<=blen;k+=8)
                         acc=_mm256_fmadd_ps(_mm256_loadu_ps(wf+k),_mm256_loadu_ps(xs+k),acc);
                     float part=hsum256(acc);
-                    for(;k<blen;k++)part+=wf[k]*xs[k];
+                    for(;k<blen;k++)part=fmaf(wf[k],xs[k],part);
                     a[r]+=(double)part*sc;
                 }
             }
@@ -573,9 +631,119 @@ static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
         }
     }
 }
+static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
+                               const float *bscale,int S,int I,int O) {
+    Q38MM mm={y,x,q8,bscale,S,I,O,NULL,NULL}; sp_for(O,q38_fp8_vec_rows,&mm);
+}
+#endif
+/* The same kernel 16 bytes at a time on AVX-512 (Zen 4/5, Intel server cores), picked at run
+ * time so the x86-64-v3 build keeps its baseline: the bytes decode to the same floats, a
+ * block's partial sum runs over 16 lanes in two accumulators instead of 8 in one (only the
+ * float summation order inside a block differs from the AVX2 kernel; the blocks still add in
+ * double), and decode and the batch path sum a block the same way, so a row has the same
+ * bits whatever S is. Q38_FP8_KERNEL=avx2 keeps the AVX2 kernel; COLI_ISA caps it too. */
+static int q38_isa_cap(void);
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(_MSC_VER)
+#define Q38_FP8_512 1
+#define Q38_T512 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,fma")))
+Q38_T512 static inline __m512 q38_e4m3_decode16(const uint8_t *p) {
+    __m512i b=_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)p));
+    __m512i low=_mm512_and_si512(b,_mm512_set1_epi32(0x7F));
+    __m512i bits=_mm512_or_si512(_mm512_slli_epi32(_mm512_and_si512(b,_mm512_set1_epi32(0x80)),24),
+                                 _mm512_slli_epi32(low,20));
+    __m512 v=_mm512_mul_ps(_mm512_castsi512_ps(bits),_mm512_set1_ps(0x1p120f));
+    return _mm512_mask_blend_ps(_mm512_cmpeq_epi32_mask(low,_mm512_set1_epi32(0x7F)),v,_mm512_set1_ps(NAN));
+}
+/* q38_e4m3_f16c16's float16 trick, sixteen lanes in one register (a NaN-free block only) */
+Q38_T512 static inline __m512 q38_e4m3_f16c512(const uint8_t *p) {
+    __m256i b=_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)p));
+    __m256i h=_mm256_or_si256(_mm256_and_si256(_mm256_slli_epi16(b,8),_mm256_set1_epi16((short)0x8000)),
+                              _mm256_and_si256(_mm256_slli_epi16(b,7),_mm256_set1_epi16(0x3F80)));
+    return _mm512_mul_ps(_mm512_cvtph_ps(h),_mm512_set1_ps(256.f));
+}
+Q38_T512 static float q38_fp8_part512(const uint8_t *w,const float *x,int blen) {
+    __m512 a0=_mm512_setzero_ps(),a1=_mm512_setzero_ps();
+    int i=0;
+    if(q38_fp8_nan_free(w,blen))for(;i+32<=blen;i+=32){
+        a0=_mm512_fmadd_ps(q38_e4m3_f16c512(w+i),_mm512_loadu_ps(x+i),a0);
+        a1=_mm512_fmadd_ps(q38_e4m3_f16c512(w+i+16),_mm512_loadu_ps(x+i+16),a1);
+    }
+    for(;i+32<=blen;i+=32){
+        a0=_mm512_fmadd_ps(q38_e4m3_decode16(w+i),_mm512_loadu_ps(x+i),a0);
+        a1=_mm512_fmadd_ps(q38_e4m3_decode16(w+i+16),_mm512_loadu_ps(x+i+16),a1);
+    }
+    for(;i+16<=blen;i+=16)a0=_mm512_fmadd_ps(q38_e4m3_decode16(w+i),_mm512_loadu_ps(x+i),a0);
+    float part=_mm512_reduce_add_ps(_mm512_add_ps(a0,a1));
+    for(;i<blen;i++)part=fmaf(e4m3_decode(w[i]),x[i],part);
+    return part;
+}
+/* q38_fp8_part512 over a block already decoded (the batch path): the same accumulators and the
+ * same order, so a row gets the same bits whatever S is (an MTP verify replays decode steps) */
+Q38_T512 static float q38_fp8_partf512(const float *wf,const float *x,int blen) {
+    __m512 a0=_mm512_setzero_ps(),a1=_mm512_setzero_ps();
+    int i=0;
+    for(;i+32<=blen;i+=32){
+        a0=_mm512_fmadd_ps(_mm512_loadu_ps(wf+i),_mm512_loadu_ps(x+i),a0);
+        a1=_mm512_fmadd_ps(_mm512_loadu_ps(wf+i+16),_mm512_loadu_ps(x+i+16),a1);
+    }
+    for(;i+16<=blen;i+=16)a0=_mm512_fmadd_ps(_mm512_loadu_ps(wf+i),_mm512_loadu_ps(x+i),a0);
+    float part=_mm512_reduce_add_ps(_mm512_add_ps(a0,a1));
+    for(;i<blen;i++)part=fmaf(wf[i],x[i],part);
+    return part;
+}
+Q38_T512 static void q38_fp8_512_rows(void *ctx,int lo,int hi) {
+    const Q38MM *mm=(const Q38MM*)ctx; float *y=mm->y; const float *x=mm->x; const uint8_t *q8=mm->q8;
+    const float *bscale=mm->bscale; int S=mm->S,I=mm->I,O=mm->O;
+    int64_t nblkI=fp8_nblk(I);
+    for(int o=lo;o<hi;o++){
+        const uint8_t *w=q8+(int64_t)o*I;
+        const float *scl=bscale+((int64_t)o/FP8_BLOCK)*nblkI;
+        if(S==1){
+            double a=0;
+            for(int64_t bi=0;bi*FP8_BLOCK<I;bi++){
+                int base=(int)(bi*FP8_BLOCK),blen=I-base<FP8_BLOCK?I-base:FP8_BLOCK;
+                a+=(double)q38_fp8_part512(w+base,x+base,blen)*scl[bi];
+            }
+            y[o]=(float)a; continue;
+        }
+        for(int s0=0;s0<S;s0+=Q38_FP8_ROWS){
+            int ns=S-s0<Q38_FP8_ROWS?S-s0:Q38_FP8_ROWS; double a[Q38_FP8_ROWS]={0};
+            for(int64_t bi=0;bi*FP8_BLOCK<I;bi++){
+                int base=(int)(bi*FP8_BLOCK),blen=I-base<FP8_BLOCK?I-base:FP8_BLOCK,i=0;
+                float wf[FP8_BLOCK];
+                if(q38_fp8_nan_free(w+base,blen))for(;i+16<=blen;i+=16)_mm512_storeu_ps(wf+i,q38_e4m3_f16c512(w+base+i));
+                for(;i+16<=blen;i+=16)_mm512_storeu_ps(wf+i,q38_e4m3_decode16(w+base+i));
+                for(;i<blen;i++)wf[i]=e4m3_decode(w[base+i]);
+                float sc=scl[bi];
+                for(int r=0;r<ns;r++)a[r]+=(double)q38_fp8_partf512(wf,x+(int64_t)(s0+r)*I+base,blen)*sc;
+            }
+            for(int r=0;r<ns;r++)y[(int64_t)(s0+r)*O+o]=(float)a[r];
+        }
+    }
+}
+static void q38_matmul_fp8_512(float *y,const float *x,const uint8_t *q8,
+                               const float *bscale,int S,int I,int O) {
+    Q38MM mm={y,x,q8,bscale,S,I,O,NULL,NULL}; sp_for(O,q38_fp8_512_rows,&mm);
+}
+/* 1: AVX-512 usable (cpuid and the OS's ZMM state, which __builtin_cpu_supports checks), not
+ * turned off by Q38_FP8_KERNEL=avx2|scalar, and COLI_ISA allows it */
+static int q38_fp8_512_on(void) {
+    static int v=-1;
+    if(v<0){
+        const char *e=getenv("Q38_FP8_KERNEL");
+        __builtin_cpu_init();
+        v=!(e&&(!strcmp(e,"avx2")||!strcmp(e,"scalar")))&&__builtin_cpu_supports("avx512f")&&
+          __builtin_cpu_supports("avx512bw")&&__builtin_cpu_supports("avx512vl")&&__builtin_cpu_supports("avx512dq")&&
+          q38_isa_cap()>=3;
+    }
+    return v;
+}
 #endif
 static void q38_matmul_fp8(float *y,const float *x,const uint8_t *q8,const float *bscale,
                            int S,int I,int O) {
+#ifdef Q38_FP8_512
+    if(q38_fp8_512_on()){ q38_matmul_fp8_512(y,x,q8,bscale,S,I,O); return; }
+#endif
 #ifdef __AVX2__
     if(q38_fp8_vector_on()){ q38_matmul_fp8_vec(y,x,q8,bscale,S,I,O); return; }
 #endif
@@ -589,15 +757,12 @@ static void q38_matmul_fp8(float *y,const float *x,const uint8_t *q8,const float
  * fixtures) keeps its tail in pairs and finishes with the last group's scale.
  * Each output row is computed the same way whatever S is, so decode and the
  * prefill batch give the same bits. */
-static void q38_matmul_int4g64(float *y,const float *x,const uint8_t *codes,
-                               const float *scales,int S,int I,int O) {
+static void q38_int4g64_rows(void *ctx,int lo,int hi) {
+    const Q38MM *mm=(const Q38MM*)ctx; float *y=mm->y; const uint8_t *codes=mm->q8;
+    const float *scales=mm->bscale; const float **xs_rows=mm->xr; int S=mm->S,I=mm->I,O=mm->O;
     int64_t row_bytes=q38_int4_row_bytes(I),groups=q38_int4_groups(I);
     int body=I/XF_BLOCK*XF_BLOCK;
-    const float **xs_rows=(const float**)malloc((size_t)(S>0?S:1)*sizeof(float*));
-    if(!xs_rows){fprintf(stderr,"OOM int4 rows\n");exit(1);}
-    for(int s=0;s<S;s++)xs_rows[s]=x+(int64_t)s*I;
-    #pragma omp parallel for schedule(static)
-    for(int o=0;o<O;o++){
+    for(int o=lo;o<hi;o++){
         const uint8_t *w=codes+(int64_t)o*row_bytes;
         const float *sc=scales+(int64_t)o*groups;
         /* every row at once: the nibbles widened once, each row's bits xf_dot_f32's */
@@ -611,6 +776,13 @@ static void q38_matmul_int4g64(float *y,const float *x,const uint8_t *codes,
             y[(int64_t)s*O+o]=coli_fmaf(tail,sc[groups-1],y[(int64_t)s*O+o]);
         }
     }
+}
+static void q38_matmul_int4g64(float *y,const float *x,const uint8_t *codes,
+                               const float *scales,int S,int I,int O) {
+    const float **xs_rows=(const float**)malloc((size_t)(S>0?S:1)*sizeof(float*));
+    if(!xs_rows){fprintf(stderr,"OOM int4 rows\n");exit(1);}
+    for(int s=0;s<S;s++)xs_rows[s]=x+(int64_t)s*I;
+    Q38MM mm={y,x,codes,scales,S,I,O,xs_rows,NULL}; sp_for(O,q38_int4g64_rows,&mm);
     free(xs_rows);
 }
 
@@ -721,6 +893,259 @@ static void q38_xf16_rows(float *y,int ys,const Q38Weight *w,const gq_act *ga,in
     }
 }
 #endif
+/* The trunk's int8 rows on the spinning team: matmul_q_idot's arithmetic row by row, and a
+ * decode's interleaved groups as matmul_q_idot_r16 runs them (its static split); a prompt's
+ * groups keep its dynamic schedule. The int8 dot is picked at run time: the x86-64-v3 build
+ * compiles idot.h's AVX2 maddubs/madd path only, so an AVX-512 VNNI CPU (Zen 4/5, Ice Lake
+ * and later server cores) or an AVX-VNNI one (Alder/Raptor Lake: 256-bit VEX vpdpbusd)
+ * never reached vpdpbusd. Integer sums, then the same scaling: every level gives the AVX2
+ * kernel's bits. COLI_ISA=avx512|avxvnni|avx2 caps the level. */
+enum { Q38_ISA_AVX2=1, Q38_ISA_AVXVNNI=2, Q38_ISA_AVX512=3 };
+/* COLI_ISA's cap on the CPU kernels: 3 avx512, 2 avxvnni, 1 avx2; unset 3, anything else said once and 3 */
+static int q38_isa_cap(void) {
+    static int v=0;
+    if(!v){
+        const char *e=getenv("COLI_ISA"); int c=3;
+        if(e&&*e){
+            if(!strcmp(e,"avxvnni"))c=2; else if(!strcmp(e,"avx2"))c=1;
+            else if(strcmp(e,"avx512"))fprintf(stderr,"[qwen38] COLI_ISA=%s is not avx512, avxvnni or avx2: ignored, the CPU's best kernels\n",e);
+        }
+        v=c;
+    }
+    return v;
+}
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(_MSC_VER)
+#include <cpuid.h>
+#endif
+/* 1: the CPU (and the OS's saved register state) has the level; Zen 5 has AVX-512 VNNI but
+ * no VEX AVX-VNNI, so the levels are not a ladder */
+static int q38_isa_has(int level) {
+    if(level<=Q38_ISA_AVX2)return 1;
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(_MSC_VER)
+    __builtin_cpu_init();   /* gcc's cpuinfo checks XGETBV: a level only when the OS saves its registers */
+    if(level==Q38_ISA_AVXVNNI){   /* CPUID 7.1 EAX bit 4: clang before 19 has no "avxvnni" for __builtin_cpu_supports */
+        unsigned a,b,c,d;
+        return __builtin_cpu_supports("avx2")&&__get_cpuid_count(7,1,&a,&b,&c,&d)&&(a>>4&1);
+    }
+    return __builtin_cpu_supports("avx512f")&&__builtin_cpu_supports("avx512bw")&&__builtin_cpu_supports("avx512vl")&&
+           __builtin_cpu_supports("avx512dq")&&__builtin_cpu_supports("avx512vnni");
+#else
+    return 0;
+#endif
+}
+static int q38_isa(void) {
+    static int v=-1;
+    if(v<0){
+        int l=q38_isa_cap();
+        while(l>Q38_ISA_AVX2&&!q38_isa_has(l))l--;
+        v=l;
+    }
+    return v;
+}
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(_MSC_VER)
+#define Q38_VNNI_RT 1
+/* dot_i8i8 with vpdpbusd: |w| times x with w's sign, as idot.h's AVX2 path forms it */
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni")))
+static int32_t q38_dot_i8_512(const int8_t *w,const int8_t *x,int I) {
+    __m512i a0=_mm512_setzero_si512(),a1=_mm512_setzero_si512(); int i=0;
+    for(;i+128<=I;i+=128){
+        __m512i w0=_mm512_loadu_si512((const void*)(w+i)),x0=_mm512_loadu_si512((const void*)(x+i));
+        __m512i w1=_mm512_loadu_si512((const void*)(w+i+64)),x1=_mm512_loadu_si512((const void*)(x+i+64));
+        a0=_mm512_dpbusd_epi32(a0,_mm512_abs_epi8(w0),_mm512_mask_sub_epi8(x0,_mm512_movepi8_mask(w0),_mm512_setzero_si512(),x0));
+        a1=_mm512_dpbusd_epi32(a1,_mm512_abs_epi8(w1),_mm512_mask_sub_epi8(x1,_mm512_movepi8_mask(w1),_mm512_setzero_si512(),x1));
+    }
+    for(;i+64<=I;i+=64){
+        __m512i w0=_mm512_loadu_si512((const void*)(w+i)),x0=_mm512_loadu_si512((const void*)(x+i));
+        a0=_mm512_dpbusd_epi32(a0,_mm512_abs_epi8(w0),_mm512_mask_sub_epi8(x0,_mm512_movepi8_mask(w0),_mm512_setzero_si512(),x0));
+    }
+    int32_t s=_mm512_reduce_add_epi32(_mm512_add_epi32(a0,a1));
+    for(;i<I;i++)s+=(int32_t)w[i]*x[i];
+    return s;
+}
+__attribute__((target("avxvnni,avx2")))
+static int32_t q38_dot_i8_vnni256(const int8_t *w,const int8_t *x,int I) {
+    __m256i a0=_mm256_setzero_si256(),a1=_mm256_setzero_si256(); int i=0;
+    for(;i+64<=I;i+=64){
+        __m256i w0=_mm256_loadu_si256((const __m256i*)(w+i)),x0=_mm256_loadu_si256((const __m256i*)(x+i));
+        __m256i w1=_mm256_loadu_si256((const __m256i*)(w+i+32)),x1=_mm256_loadu_si256((const __m256i*)(x+i+32));
+        a0=_mm256_dpbusd_avx_epi32(a0,_mm256_abs_epi8(w0),_mm256_sign_epi8(x0,w0));
+        a1=_mm256_dpbusd_avx_epi32(a1,_mm256_abs_epi8(w1),_mm256_sign_epi8(x1,w1));
+    }
+    for(;i+32<=I;i+=32){
+        __m256i w0=_mm256_loadu_si256((const __m256i*)(w+i)),x0=_mm256_loadu_si256((const __m256i*)(x+i));
+        a0=_mm256_dpbusd_avx_epi32(a0,_mm256_abs_epi8(w0),_mm256_sign_epi8(x0,w0));
+    }
+    __m256i a=_mm256_add_epi32(a0,a1);
+    __m128i h=_mm_add_epi32(_mm256_castsi256_si128(a),_mm256_extracti128_si256(a,1));
+    h=_mm_add_epi32(h,_mm_shuffle_epi32(h,0x4E)); h=_mm_add_epi32(h,_mm_shuffle_epi32(h,0xB1));
+    int32_t s=_mm_cvtsi128_si32(h);
+    for(;i<I;i++)s+=(int32_t)w[i]*x[i];
+    return s;
+}
+#ifdef IDOT_R16
+/* i8r16_group's vpdpbusd paths for a build without them: the same integer sums (the
+ * unsigned weight bytes against the signed activation quad, 128 * the row's sum off) and
+ * the same scaling, so the AVX2 path's bits */
+__attribute__((target("avx512f,avx512bw,avx512vnni")))
+static void q38_r16_group_512(float *y,int O,const int8_t *grp,const float *sc,const int8_t *xq,
+                              const float *sx,const int32_t *xsum,int I,int n) {
+    __m512i p[8];
+    for(int s=0;s<n;s++)p[s]=_mm512_setzero_si512();
+    for(int j=0;j<I/4;j++){
+        const __m512i c=_mm512_loadu_si512((const void*)(grp+64*(size_t)j));
+        for(int s=0;s<n;s++)p[s]=_mm512_dpbusd_epi32(p[s],c,_mm512_set1_epi32(i8r16_ld32(xq+(size_t)s*I+4*j)));
+    }
+    const __m512 scv=_mm512_loadu_ps(sc);
+    for(int s=0;s<n;s++){
+        const __m512i d=_mm512_sub_epi32(p[s],_mm512_set1_epi32(128*xsum[s]));
+        _mm512_storeu_ps(y+(size_t)s*O,_mm512_mul_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(d),scv),_mm512_set1_ps(sx[s])));
+    }
+}
+__attribute__((target("avxvnni,avx2")))
+static void q38_r16_group_vnni256(float *y,int O,const int8_t *grp,const float *sc,const int8_t *xq,
+                                  const float *sx,const int32_t *xsum,int I,int n) {
+    if(n<=2){   /* decode: one vpdpbusd chain a half is latency-bound; four chains a row, the same integer sums */
+        __m256i p[2][4];
+        for(int s=0;s<n;s++)for(int k=0;k<4;k++)p[s][k]=_mm256_setzero_si256();
+        int j=0;
+        for(;j+2<=I/4;j+=2){
+            const __m256i c0=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j)),c1=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j+32));
+            const __m256i c2=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j+64)),c3=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j+96));
+            for(int s=0;s<n;s++){
+                const __m256i x0=_mm256_set1_epi32(i8r16_ld32(xq+(size_t)s*I+4*j)),x1=_mm256_set1_epi32(i8r16_ld32(xq+(size_t)s*I+4*j+4));
+                p[s][0]=_mm256_dpbusd_avx_epi32(p[s][0],c0,x0); p[s][1]=_mm256_dpbusd_avx_epi32(p[s][1],c1,x0);
+                p[s][2]=_mm256_dpbusd_avx_epi32(p[s][2],c2,x1); p[s][3]=_mm256_dpbusd_avx_epi32(p[s][3],c3,x1);
+            }
+        }
+        for(;j<I/4;j++){
+            const __m256i c0=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j)),c1=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j+32));
+            for(int s=0;s<n;s++){
+                const __m256i x0=_mm256_set1_epi32(i8r16_ld32(xq+(size_t)s*I+4*j));
+                p[s][0]=_mm256_dpbusd_avx_epi32(p[s][0],c0,x0); p[s][1]=_mm256_dpbusd_avx_epi32(p[s][1],c1,x0);
+            }
+        }
+        for(int s=0;s<n;s++)for(int h=0;h<2;h++){
+            const __m256i d=_mm256_sub_epi32(_mm256_add_epi32(p[s][h],p[s][h+2]),_mm256_set1_epi32(128*xsum[s]));
+            _mm256_storeu_ps(y+(size_t)s*O+8*h,_mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(d),_mm256_loadu_ps(sc+8*h)),_mm256_set1_ps(sx[s])));
+        }
+        return;
+    }
+    for(int h=0;h<2;h++){
+        __m256i p[8];
+        for(int s=0;s<n;s++)p[s]=_mm256_setzero_si256();
+        for(int j=0;j<I/4;j++){
+            const __m256i c=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j+32*h));
+            for(int s=0;s<n;s++)p[s]=_mm256_dpbusd_avx_epi32(p[s],c,_mm256_set1_epi32(i8r16_ld32(xq+(size_t)s*I+4*j)));
+        }
+        const __m256 scv=_mm256_loadu_ps(sc+8*h);
+        for(int s=0;s<n;s++){
+            const __m256i d=_mm256_sub_epi32(p[s],_mm256_set1_epi32(128*xsum[s]));
+            _mm256_storeu_ps(y+(size_t)s*O+8*h,_mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(d),scv),_mm256_set1_ps(sx[s])));
+        }
+    }
+}
+#endif
+#endif
+typedef struct { float *y; const int8_t *xq; const float *sx; const int32_t *xsum; const int8_t *q; const float *sc; int S,I,O,isa; } Q38QMM;
+static void q38_idot_rows(void *ctx,int lo,int hi) {
+    const Q38QMM *m=(const Q38QMM*)ctx; int S=m->S,I=m->I,O=m->O;
+    for(int o=lo;o<hi;o++){
+        const int8_t *w=m->q+(int64_t)o*I; float sc=m->sc[o];
+#ifdef Q38_VNNI_RT
+        if(m->isa>=Q38_ISA_AVXVNNI){
+            for(int s=0;s<S;s++){
+                const int8_t *xs=m->xq+(int64_t)s*I;
+                int32_t d=m->isa==Q38_ISA_AVX512?q38_dot_i8_512(w,xs,I):q38_dot_i8_vnni256(w,xs,I);
+                m->y[(int64_t)s*O+o]=(float)d*sc*m->sx[s];
+            }
+            continue;
+        }
+#endif
+        for(int s0=0;s0<S;s0+=IDOT_MAX_ROWS){   /* matmul_q_idot's body */
+            int n=S-s0<IDOT_MAX_ROWS?S-s0:IDOT_MAX_ROWS; int32_t d[IDOT_MAX_ROWS];
+            if(n==1)d[0]=dot_i8i8(w,m->xq+(int64_t)s0*I,I);
+            else dot_i8i8_rows(w,m->xq+(int64_t)s0*I,I,n,d);
+            for(int r=0;r<n;r++)m->y[(int64_t)(s0+r)*O+o]=(float)d[r]*sc*m->sx[s0+r];
+        }
+    }
+}
+static void q38_matmul_q_idot(float *y,const int8_t *xq,const float *sx,const int8_t *q,
+                              const float *scale,int S,int I,int O) {
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
+    if(S>=2){ matmul_q_idot_mm(y,xq,sx,q,scale,S,I,O); return; }
+#endif
+    Q38QMM mm={y,xq,sx,NULL,q,scale,S,I,O,q38_isa()}; sp_for(O,q38_idot_rows,&mm);
+}
+#ifdef IDOT_R16
+static void q38_r16_groups(void *ctx,int lo,int hi) {
+    const Q38QMM *m=(const Q38QMM*)ctx; int S=m->S,I=m->I,O=m->O;
+    for(int g=lo;g<hi;g++){   /* matmul_q_idot_r16's decode loop */
+        const int8_t *grp=m->q+(size_t)g*16*I; const float *sc=m->sc+16*g;
+        for(int s0=0;s0<S;s0+=8){
+            const int n=S-s0<8?S-s0:8; float *ys=m->y+(size_t)s0*O+16*g;
+            const int8_t *xs=m->xq+(size_t)s0*I; const float *sxs=m->sx+s0; const int32_t *xss=m->xsum+s0;
+#ifdef Q38_VNNI_RT
+            if(m->isa==Q38_ISA_AVX512){ q38_r16_group_512(ys,O,grp,sc,xs,sxs,xss,I,n); continue; }
+            if(m->isa==Q38_ISA_AVXVNNI){ q38_r16_group_vnni256(ys,O,grp,sc,xs,sxs,xss,I,n); continue; }
+#endif
+            switch(n){
+            case 1: i8r16_group(ys,O,grp,sc,xs,sxs,xss,I,1); break;
+            case 2: i8r16_group(ys,O,grp,sc,xs,sxs,xss,I,2); break;
+            case 3: i8r16_group(ys,O,grp,sc,xs,sxs,xss,I,3); break;
+            default: i8r16_group(ys,O,grp,sc,xs,sxs,xss,I,n); break;
+            }
+        }
+    }
+}
+static void q38_matmul_q_idot_r16(float *y,const int8_t *xq,const float *sx,const int32_t *xsum,
+                                  const int8_t *q,const float *scale,int S,int I,int O) {
+    Q38QMM mm={y,xq,sx,xsum,q,scale,S,I,O,q38_isa()};
+#if defined(Q38_VNNI_RT) && !defined(__AVX512VNNI__)
+    if(S>=4&&mm.isa>=Q38_ISA_AVXVNNI){   /* a prompt's groups: matmul_q_idot_r16's dynamic schedule, vpdpbusd */
+        #pragma omp parallel for schedule(dynamic,1)
+        for(int g=0;g<O/16;g++)q38_r16_groups(&mm,g,g+1);
+        return;
+    }
+#endif
+    if(S>=4){ matmul_q_idot_r16(y,xq,sx,xsum,q,scale,S,I,O); return; }
+    sp_for(O/16,q38_r16_groups,&mm);
+}
+#endif
+#ifdef __AVX2__
+static inline float q38_mx4_dot(const uint8_t *w,const uint8_t *scl,const float *xs,int ng) {
+    /* matmul_mxfp4's AVX2 body (quant.h) for one output: keep the two in step */
+    const __m128i lut2=_mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
+    const __m128i m4=_mm_set1_epi8(0x0F);
+    __m256 acc=_mm256_setzero_ps();
+    for(int g=0;g<ng;g++){
+        __m128i by=_mm_loadu_si128((const __m128i*)(w+g*16));
+        __m128i lo=_mm_and_si128(by,m4), hi=_mm_and_si128(_mm_srli_epi16(by,4),m4);
+        __m128i n0=_mm_shuffle_epi8(lut2,_mm_unpacklo_epi8(lo,hi));
+        __m128i n1=_mm_shuffle_epi8(lut2,_mm_unpackhi_epi8(lo,hi));
+        const float *xg=xs+g*32;
+        __m256 ga=_mm256_mul_ps(_mm256_loadu_ps(xg),_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(n0)));
+        ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+8),_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(n0,8))),ga);
+        ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+16),_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(n1)),ga);
+        ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+24),_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(n1,8))),ga);
+        acc=_mm256_fmadd_ps(ga,_mm256_set1_ps(mx4_scale(scl[g])*0.5f),acc);
+    }
+    return hsum256(acc);
+}
+/* An MXFP4 matrix's rows on the spinning team (matmul_mxfp4 opens an OpenMP region per
+ * matrix: three per routed expert); each output is q38_mx4_dot, matmul_mxfp4's AVX2 body,
+ * so the bits are its own. */
+static void q38_mx4_rows(void *ctx,int lo,int hi) {
+    const Q38MM *mm=(const Q38MM*)ctx; int I=mm->I,O=mm->O;
+    for(int o=lo;o<hi;o++)for(int s=0;s<mm->S;s++)
+        mm->y[(int64_t)s*O+o]=q38_mx4_dot(mm->q8+(int64_t)o*(I/2),mm->e8+(int64_t)o*(I/32),mm->x+(int64_t)s*I,I/32);
+}
+#endif
+static void q38_matmul_mxfp4(float *y,const float *x,const uint8_t *q4,const uint8_t *e8,int S,int I,int O) {
+#ifdef __AVX2__
+    if(I%32==0){ Q38MM mm={y,x,q4,NULL,S,I,O,NULL,e8}; sp_for(O,q38_mx4_rows,&mm); return; }
+#endif
+    matmul_mxfp4(y,x,q4,e8,S,I,O);
+}
 static void q38_weight_matmul(float *y,const float *x,const Q38Weight *weight,
                               int S,int I,int O) {
     /* Every CPU kernel below computes a row the same way whatever S is, so an
@@ -784,13 +1209,13 @@ static void q38_weight_matmul(float *y,const float *x,const Q38Weight *weight,
             int32_t xsum[64],*xs=S<=64?xsum:(int32_t*)malloc((size_t)S*sizeof(int32_t));
             if(!xs){fprintf(stderr,"OOM activation quantization\n");exit(1);}
             for(int s=0;s<S;s++){int32_t t=0;const int8_t *r=xq+(int64_t)s*I;for(int i=0;i<I;i++)t+=r[i];xs[s]=t;}
-            matmul_q_idot_r16(y,xq,sx,xs,weight->q8,weight->q8sc,S,I,O);
+            q38_matmul_q_idot_r16(y,xq,sx,xs,weight->q8,weight->q8sc,S,I,O);
             if(xs!=xsum)free(xs);
             free(xq);free(sx);
             return;
         }
 #endif
-        matmul_q_idot(y,xq,sx,weight->q8,weight->q8sc,S,I,O);
+        q38_matmul_q_idot(y,xq,sx,weight->q8,weight->q8sc,S,I,O);
         free(xq);free(sx);
         return;
     }
@@ -859,7 +1284,7 @@ static void q38_weight_matmul(float *y,const float *x,const Q38Weight *weight,
         }
     }
     else if(weight->kind==Q38_WEIGHT_MXFP4&&weight->x2q)   /* a row's bits do not depend on S */
-        matmul_mxfp4(y,x,(const uint8_t*)weight->data,weight->x2q,S,I,O);
+        q38_matmul_mxfp4(y,x,(const uint8_t*)weight->data,weight->x2q,S,I,O);
     else if(weight->kind==Q38_WEIGHT_GGML){
         if(gq_matmul(y,x,(const uint8_t*)weight->data,weight->gq_type,S,I,O)){
             fprintf(stderr,"qwen38: GGUF matrix of type %s is not supported\n",gq_type_name(weight->gq_type));exit(1);
@@ -2183,6 +2608,26 @@ static void model_init(Model *m,const char *snap,int cap,int bits) {
     model_init_range(m,snap,cap,bits,0,0,1,1);
 }
 
+/* q38_gr_read's element work on the spinning team: the S x C stream norms, then the
+ * mix over S x H outputs. Each norm and each output is computed whole by one thread
+ * in the serial order: the same bits as the loops they replace. Without the team they
+ * stay serial on the caller (sp_run), as before: an OpenMP region costs more than them. */
+typedef struct { const GatedResidual *g; const float *hyper,*mix; float *norm,*mixed; int H,W,C; float eps; } Q38GrJob;
+static void q38_gr_rms_rows(void *ctx,int lo,int hi) {
+    const Q38GrJob *j=(const Q38GrJob*)ctx;
+    for(int i=lo;i<hi;i++){
+        int64_t s=i/j->C,b=i%j->C,at=s*j->W+b*j->H;
+        q38_rms0(j->norm+at,j->hyper+at,j->g->norm+b*j->H,j->H,j->eps);
+    }
+}
+static void q38_gr_mix_rows(void *ctx,int lo,int hi) {
+    const Q38GrJob *j=(const Q38GrJob*)ctx; int H=j->H,W=j->W,C=j->C;
+    for(int i=lo;i<hi;i++){
+        int64_t s=i/H,d=i%H; float v=0.f;
+        for(int b=0;b<C;b++) v+=q38_sigmoid(j->mix[s*W+(int64_t)b*H+d])*j->norm[s*W+(int64_t)b*H+d];
+        j->mixed[s*H+d]=v/C;
+    }
+}
 static void q38_gr_read(Model *m,const GatedResidual *g,const float *hyper,
                         int S,float *mixed,float *inject) {
     const Cfg *c=&m->c;
@@ -2192,16 +2637,12 @@ static void q38_gr_read(Model *m,const GatedResidual *g,const float *hyper,
     /* Makes the initialized-input invariant visible to aggressive interprocedural
      * warning analysis; every element is overwritten by q38_rms0 below. */
     memset(norm,0,(size_t)S*W*sizeof(float));
-    for(int s=0;s<S;s++) for(int b=0;b<C;b++)
-        q38_rms0(norm+(int64_t)s*W+(int64_t)b*H,hyper+(int64_t)s*W+(int64_t)b*H,g->norm+(int64_t)b*H,H,c->eps);
+    Q38GrJob job={g,hyper,mix,norm,mixed,H,W,C,c->eps};
+    sp_run(S*C,q38_gr_rms_rows,&job);
     q38_dense_matmul(m,low,norm,&g->down,S,W,R);
     for(int64_t z=0;z<(int64_t)S*R;z++) low[z]=q38_silu(low[z]/C);
     q38_dense_matmul(m,mix,low,&g->up,S,R,W);
-    for(int s=0;s<S;s++) for(int d=0;d<H;d++){
-        float v=0.f;
-        for(int b=0;b<C;b++) v+=q38_sigmoid(mix[(int64_t)s*W+(int64_t)b*H+d])*norm[(int64_t)s*W+(int64_t)b*H+d];
-        mixed[(int64_t)s*H+d]=v/C;
-    }
+    sp_run(S*H,q38_gr_mix_rows,&job);
     if(inject){
         q38_dense_matmul(m,inject,norm,&g->inject,S,W,C);
         for(int64_t z=0;z<(int64_t)S*C;z++) inject[z]=2.f*q38_sigmoid(inject[z]/C);
