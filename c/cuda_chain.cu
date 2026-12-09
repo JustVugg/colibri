@@ -66,7 +66,7 @@ extern "C" void coli_cuda_set_qwen36_mask(int device, unsigned mask);
 extern "C" void coli_cuda_set_l2_fetch(int device, int enabled);
 extern "C" int coli_cuda_qwen36_gemm_seq_async(ColiCudaTensor *, float *, const float *, int, void *, uint64_t);
 
-struct CcBuf { int kind, dev; size_t bytes; float *d; void *h; unsigned long long down_seq; };
+struct CcBuf { int kind, dev; size_t bytes; float *d; void *h; unsigned long long down_seq; int view; };   /* view: memory the caller owns */
 
 namespace {
 #define CC_UP_MARKS 1024   /* host_up's marks in flight (three a promoted expert) */
@@ -3774,11 +3774,23 @@ static void cc_free(CcBuf *b) {
         }
         if (!c->lost) cudaStreamSynchronize(c->stream);   /* the frames that may read it */
         if (!c->lost && c->cs_ok) cudaStreamSynchronize(c->cs);   /* and the copies that may write it */
-        if (b->kind == CC_DEV) { cudaFree(b->d); g_st.dev_bytes -= b->bytes; }
+        if (b->view) {}   /* the caller's memory: nothing to free */
+        else if (b->kind == CC_DEV) { cudaFree(b->d); g_st.dev_bytes -= b->bytes; }
         else cudaFreeHost(b->h);
     }
     (void)cudaGetLastError();
     std::free(b);
+}
+/* a device buffer over memory the caller owns on the chain's device (a carved part of the expert tier's arena): zeroed
+ * on the chain's stream, never freed by cc_free */
+static CcBuf *cc_buf_view(void *dev, size_t bytes) {
+    CcCtx *c = live();
+    if (!c || !dev || !bytes || ((uintptr_t)dev & 255)) return nullptr;
+    CcBuf *b = (CcBuf *)std::calloc(1, sizeof *b);
+    if (!b) return nullptr;
+    b->kind = CC_DEV; b->dev = c->device; b->bytes = bytes; b->d = (float *)dev; b->view = 1;
+    if (cudaMemsetAsync(b->d, 0, bytes, c->stream) != cudaSuccess) { (void)cudaGetLastError(); std::free(b); return nullptr; }
+    return b;
 }
 static int cc_reserve(CcBuf **b, size_t bytes, int kind) {
     if (*b && (*b)->bytes >= bytes && (*b)->kind == kind) return 1;
@@ -6027,5 +6039,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_ergo,
     cc_mark,
     cc_matmul_multi,
+    cc_buf_view,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

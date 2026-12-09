@@ -638,6 +638,9 @@ typedef struct ColiCudaChainOps {
      * not taken (the caller's matmuls), 0 a failure */
     int  (*matmul_multi)(ColiCudaTensor *const *t, int n, CcBuf *x, size_t xo, CcBuf *const *y, const size_t *yo, int S,
                          const CcEw *const *ew);   /* ew[k]: an in-place HC_LOW or HC_INJ over matrix k's outputs, or NULL */
+    /* buf_view: a device buffer over bytes at dev (256-aligned) the caller owns on the chain's device, zeroed; cc_free
+     * leaves the memory (a carved part of the expert tier's arena: qwen38's K/V mirrors as the context grows) */
+    CcBuf *(*buf_view)(void *dev, size_t bytes);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -678,6 +681,10 @@ static inline int cc_zero(CcBuf *dst, size_t off, size_t n) { const ColiCudaChai
 static inline int cc_copy_regions(CcBuf *dst, CcBuf *src, const CcRegion *r, int n) { const ColiCudaChainOps *t = cc_ops(); return t ? t->copy_regions(dst, src, r, n) : 0; }
 static inline int cc_write(CcBuf *dst, size_t off, const void *src, size_t bytes) { const ColiCudaChainOps *t = cc_ops(); return t ? t->write(dst, off, src, bytes) : 0; }
 static inline int cc_read(CcBuf *src, size_t off, void *dst, size_t bytes) { const ColiCudaChainOps *t = cc_ops(); return t ? t->read(src, off, dst, bytes) : 0; }
+static inline CcBuf *cc_buf_view(void *dev, size_t bytes) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, buf_view) + sizeof o->buf_view && o->buf_view ? o->buf_view(dev, bytes) : NULL;
+}
 static inline int cc_matmul(ColiCudaTensor *w, CcBuf *x, size_t xo, CcBuf *y, size_t yo, int S) { const ColiCudaChainOps *t = cc_ops(); return t ? t->matmul(w, x, xo, y, yo, S) : 0; }
 /* n matmuls of the same x in one launch where the backend takes them (cc's matmul_multi), else one by one: the same
  * bits either way */

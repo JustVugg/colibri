@@ -198,6 +198,8 @@ typedef struct {
      * (ar_cap at most), each layer's slot bytes, gate/up/down offsets and size class, a class's slots,
      * the bytes carved (ar_bump) of the arena's */
     size_t *ar_soff, ar_bump, ar_bytes; const size_t *ar_lsl, *ar_lou, *ar_lod; const int *ar_lcls;
+    size_t ar_end;                       /* the exact arena's bytes at the start: the K/V mirrors take its end as they grow */
+    int kv_grows; size_t kv_carved;      /* the mirrors' growths, and the arena's end they took (q38cc_mirror) */
     int ar_cap, ar_ncls, **ar_cls, *ar_cn, *ar_cc;
     int32_t *vslot, *owner;              /* [L*E] an expert's slot (-1), [ar_n] a slot's expert (-1) */
     uint8_t *busy;                       /* [ar_n] a newcomer's bytes on their way */
@@ -502,6 +504,20 @@ static int q38cc_max_snaps(Model *m, int head) {
     }
     return 0;
 }
+/* The K/V mirrors' first capacity: COLI_CUDA_KV_START positions (65536 by default, 0 the whole context), the context's
+ * when less. They grow as a conversation needs (q38cc_mirror: doubled, from the device's free memory and the expert
+ * arena's end), so a long --ctx no longer takes the card from the experts before any conversation uses it: Qwen4
+ * UD-Q4_K_XL on an RTX PRO 4000, --ctx 262144 asked 11.35 GiB for the mirrors at the start and left the experts 8.72 GB
+ * (71-77 tok/s), 524288 asked 20.08 GiB and left 1.66 GB (53-64 tok/s), against 97-100 tok/s at 32768. Several
+ * conversations' places (q38cc_conv) keep the whole context. */
+static int q38cc_kv_start(const Model *m) {
+    static int v = -2;
+    if (v == -2) { const char *e = getenv("COLI_CUDA_KV_START"); v = e && *e ? atoi(e) : 65536; }
+    const int cap = m->kv_cap > 0 ? m->kv_cap : 1;
+    if (v <= 0 || v >= cap || g_q38_mux_slots > 1) return cap;
+    const int st = (v + 63) / 64 * 64;
+    return st < cap ? st : cap;
+}
 static size_t q38cc_reserve_plan(Model *m, const Q38CCPlan *p) {
     Cfg *c = &m->c; int L = c->layers, n_attn = 0, head = p->head;
     for (int i = 0; i < L; i++) n_attn += c->is_attn[i] != 0;
@@ -561,7 +577,7 @@ static Q38CCPlan q38cc_plan_now(Model *m) {
     const Cfg *c = &m->c; Q38CCPlan p;
     p.rows = q38cc_rows_for_card(0); p.lm = q38cc_lm_rows(); p.head = q38cc_mtp_planned(m); p.head_card = p.head && q38cc_head_card_on(m);
     p.stage = q38cc_prompt_stage_bytes(m); p.kvh = q38cc_kvh();
-    p.ctx = m->kv_cap > 0 ? m->kv_cap : m->max_t > 0 ? m->max_t : qwen38_max_ctx();   /* the Vulkan chain plans the same context */
+    p.ctx = m->kv_cap > 0 ? q38cc_kv_start(m) : m->max_t > 0 ? m->max_t : qwen38_max_ctx();   /* the mirrors' first capacity */
     if (c->max_positions > 0 && p.ctx > c->max_positions) p.ctx = c->max_positions;
     return p;
 }
@@ -902,24 +918,119 @@ static void q38cc_mirror_free(Q38CChain *ch, const Cfg *c) {
     }
     ch->cap = 0;
 }
-/* the K/V, index-key and pooled-key mirrors at the host's capacity, every layer's or none: a
- * refused one frees the layers already placed, which the chain, off from then on, never uses */
-static int q38cc_mirror(Q38CChain *ch, Model *m) {
+static int q38cc_promote_settle(Q38CChain *ch, Model *m);
+static int q38cc_pool_entry(Q38CChain *ch, Model *m, int i, int k, CcExpert *x);
+/* The exact arena's last `bytes` (from its end at the start, ar_end) for the K/V mirrors: the slots there leave the
+ * chain's books (out of their class's list, busy for good), their experts go back to the pool as a promotion's victim
+ * does, the tables written before the next frame; no slot is carved there again (ar_bytes). NULL: no such arena or no
+ * room. Between frames, no promotion in flight. */
+static char *q38cc_arena_carve(Q38CChain *ch, Model *m, size_t bytes) {
+    if (!ch->own || !ch->ar_soff || !ch->ar_base || !ch->ar_end) return NULL;
+    bytes = (bytes + 255) / 256 * 256;
+    if (bytes + ((size_t)256 << 20) > ch->ar_end) return NULL;   /* the experts keep a quarter GiB at least */
+    const size_t limit = ch->ar_end - bytes;
+    if (limit < ch->ar_bytes) {
+        for (int t = 0; ch->npend && t < 1000; t++) { cc_finish(); if (!q38cc_promote_settle(ch, m)) return NULL; }
+        if (ch->npend) return NULL;
+        const int L = m->c.layers, E = m->c.experts;
+        size_t *csz = (size_t *)calloc((size_t)ch->ar_ncls, sizeof(size_t));
+        if (!csz) return NULL;
+        for (int i = 0; i < L; i++) if (ch->ar_lcls[i] >= 0 && ch->ar_lcls[i] < ch->ar_ncls) csz[ch->ar_lcls[i]] = ch->ar_lsl[i];
+        int out = 0;
+        for (int k = 0; k < ch->ar_ncls; k++) {
+            int w = 0;
+            for (int j = 0; j < ch->ar_cn[k]; j++) {
+                const int r = ch->ar_cls[k][j];
+                if (ch->ar_soff[r] + csz[k] <= limit) { ch->ar_cls[k][w++] = r; continue; }
+                const int v = ch->owner[r];
+                if (v >= 0) {   /* the resident to the pool, as a promotion's victim (q38cc_promote_pick) */
+                    ch->vslot[v] = -1; ch->dm_res[v] = 2;
+                    if (!(ch->pool_of && ch->pool_of[v] >= 0 && q38cc_pool_entry(ch, m, v / E, ch->pool_of[v], &ch->dm_host[v]))) {
+                        memset(&ch->dm_host[v], 0, sizeof(CcExpert));
+                        if (ch->promo_partial) { ch->dm_res[v] = 0; ch->dm_part[v / E] = 1; }
+                    }
+                    ch->chg[ch->nchg++] = v;
+                    ch->owner[r] = -1; out++;
+                }
+                ch->busy[r] = 1;   /* the mirrors' bytes from now on */
+            }
+            ch->ar_cn[k] = w;
+        }
+        free(csz);
+        ch->ar_bytes = limit;
+        if (ch->ar_bump > limit) ch->ar_bump = limit;
+        ch->stage_dirty = 1;
+        if (!q38cc_promote_settle(ch, m)) return NULL;   /* the tables without them, before the next frame */
+        fprintf(stderr, "[chain] qwen38: the K/V mirrors take the expert arena's last %.2f GiB (%d experts back to the pool)\n",
+                bytes / 1073741824.0, out);
+    }
+    ch->kv_carved = bytes;
+    return ch->ar_base + limit;
+}
+/* The K/V, index-key and pooled-key mirrors, every layer's or none, for `need` positions: at the start
+ * q38cc_kv_start's capacity, then doubled (whole 64s, the host's capacity at most) whenever a forward reaches past it.
+ * A growth waits for the frames, frees the mirrors, takes the device's free memory and, for what it lacks, the expert
+ * arena's end (q38cc_arena_carve), and marks every layer's rows unsent: the next frame sends the host's rows up again
+ * (q38cc_push_kv) in the new capacity's layout. A refused one frees the layers already placed, which the chain, off from
+ * then on, never uses. */
+static int q38cc_mirror(Q38CChain *ch, Model *m, int need) {
     Cfg *c = &m->c; int kvo = c->kv_heads * c->head_dim;
     int nbmax = m->kv_cap / (c->idx_ratio > 0 ? c->idx_ratio : 1) + 1;
-    if (ch->cap != m->kv_cap) {
+    int want = ch->cap > 0 ? ch->cap : q38cc_kv_start(m);
+    if (want > m->kv_cap) want = m->kv_cap;
+    if (need > want) {
+        long long g = 2LL * want;
+        if (g < need) g = ((long long)need + 63) / 64 * 64;
+        want = g > m->kv_cap ? m->kv_cap : (int)g;
+    }
+    if (ch->cap == want) return 1;
+    const int grow = ch->cap > 0;
+    const size_t kvb = ((size_t)kvo * want * (ch->kvh ? 2 : 4) + 255) / 256 * 256, ikb = ((size_t)c->idx_dim * want * 4 + 255) / 256 * 256;
+    const size_t per = 2 * kvb + ikb;   /* a layer's K, V and index keys */
+    int n_attn = 0;
+    for (int i = 0; i < c->layers + (ch->mtp_on ? 1 : 0); i++) n_attn += q38cc_attn_at(c, i);
+    char *carved = NULL; int from_free = n_attn;
+    if (grow) {
+        const double t0 = now_s();
+        const int was = ch->cap;
+        cc_finish();   /* the frames that read the mirrors */
         for (int i = 0; i < c->layers + (ch->mtp_on ? 1 : 0); i++) {
             if (!q38cc_attn_at(c, i)) continue;
-            cc_free(ch->kc[i]); cc_free(ch->vc[i]); cc_free(ch->ik[i]); cc_free(ch->pk[i]);
-            ch->kv_valid[i] = ch->pk_valid[i] = 0;
-            ch->kc[i] = cc_buf((size_t)kvo * m->kv_cap * (ch->kvh ? 2 : 4), CC_DEV);
-            ch->vc[i] = cc_buf((size_t)kvo * m->kv_cap * (ch->kvh ? 2 : 4), CC_DEV);
-            ch->ik[i] = cc_buf((size_t)c->idx_dim * m->kv_cap * 4, CC_DEV);
-            ch->pk[i] = cc_buf((size_t)c->idx_dim * nbmax * 4, CC_DEV);
-            if (!ch->kc[i] || !ch->vc[i] || !ch->ik[i] || !ch->pk[i]) { q38cc_mirror_free(ch, c); return 0; }
+            cc_free(ch->kc[i]); cc_free(ch->vc[i]); cc_free(ch->ik[i]);
+            ch->kc[i] = ch->vc[i] = ch->ik[i] = NULL;
         }
-        ch->cap = m->kv_cap;
+        size_t fr = 0, tot = 0;
+        if (!coli_cuda_mem_info(ch->dev, &fr, &tot)) fr = 0;
+        const size_t keep = (size_t)512 << 20;   /* the chain's buffers that grow with a chunk, the driver's own */
+        from_free = fr > keep ? (int)((fr - keep) / per) : 0;
+        if (from_free > n_attn) from_free = n_attn;
+        if (from_free < n_attn && !(carved = q38cc_arena_carve(ch, m, (size_t)(n_attn - from_free) * per))) from_free = n_attn;
+        ch->kv_grows++;
+        fprintf(stderr, "[chain] qwen38: the K/V mirrors grow from %d to %d positions (%d of %d layers from free memory, %.2f GiB of "
+                        "the expert arena) in %.0f ms; the host's rows go up again\n", was, want, from_free, n_attn,
+                carved ? (double)(n_attn - from_free) * per / 1073741824.0 : 0.0, (now_s() - t0) * 1e3);
     }
+    int a = 0;
+    for (int i = 0; i < c->layers + (ch->mtp_on ? 1 : 0); i++) {
+        if (!q38cc_attn_at(c, i)) continue;
+        if (!grow) { cc_free(ch->kc[i]); cc_free(ch->vc[i]); cc_free(ch->ik[i]); }
+        ch->kv_valid[i] = ch->pk_valid[i] = 0;
+        if (a >= from_free && carved) {
+            char *base = carved + (size_t)(a - from_free) * per;
+            ch->kc[i] = cc_buf_view(base, kvb); ch->vc[i] = cc_buf_view(base + kvb, kvb); ch->ik[i] = cc_buf_view(base + 2 * kvb, ikb);
+        } else {
+            ch->kc[i] = cc_buf((size_t)kvo * want * (ch->kvh ? 2 : 4), CC_DEV);
+            ch->vc[i] = cc_buf((size_t)kvo * want * (ch->kvh ? 2 : 4), CC_DEV);
+            ch->ik[i] = cc_buf((size_t)c->idx_dim * want * 4, CC_DEV);
+        }
+        if (!ch->pk[i]) ch->pk[i] = cc_buf((size_t)c->idx_dim * nbmax * 4, CC_DEV);   /* pooled keys: the host's capacity once */
+        a++;
+        if (!ch->kc[i] || !ch->vc[i] || !ch->ik[i] || !ch->pk[i]) {
+            if (grow) fprintf(stderr, "[chain] qwen38: device memory for the K/V mirrors at %d positions refused; the per-matrix path\n", want);
+            q38cc_mirror_free(ch, c); return 0;
+        }
+    }
+    ch->cap = want;
     return 1;
 }
 static int q38cc_scratch(Q38CChain *ch, Model *m, int rows) {
@@ -1634,7 +1745,7 @@ static int q38cc_promote_init(Q38CChain *ch, Model *m) {
     for (int k = 0; k < n; k++) ch->owner[k] = -1;
     int held = 0;
     if (exact) {
-        ch->ar_cap = n; ch->ar_n = 0; ch->ar_ncls = xa.ncls; ch->ar_bump = xa.bump; ch->ar_bytes = xa.bytes;
+        ch->ar_cap = n; ch->ar_n = 0; ch->ar_ncls = xa.ncls; ch->ar_bump = xa.bump; ch->ar_bytes = xa.bytes; ch->ar_end = xa.bytes;
         ch->ar_lsl = xa.lsl; ch->ar_lou = xa.lou; ch->ar_lod = xa.lod; ch->ar_lcls = xa.lcls;
         for (int i = 0; i < L; i++) for (int e = 0; e < E; e++) {
             int k = qt_chain_slot(i, e);   /* its offset in 256-byte units */
@@ -4688,7 +4799,7 @@ static void q38cc_prewarm(Model *m) {
     if (!ch || !ch->ok || ch->failed || cc_lost()) return;
     Cfg *c = &m->c; const int CH = q38cc_rows_for_card(ch->dev), W = c->hc_width, H = c->hidden, C = c->hc_count;
     const double t0 = now_s();
-    int ok = q38cc_mirror(ch, m) && q38cc_scratch(ch, m, CH);
+    int ok = q38cc_mirror(ch, m, 0) && q38cc_scratch(ch, m, CH);
     if (ok && m->mtp) ok = cc_reserve(&ch->hypd, (size_t)CH * W * 4, CC_DOWN);   /* q38cc_forward's want_streams */
     if (ok && ch->dm_on && c->experts > 0) ok = q38cc_dm_bufs(ch, m);
     if (ok && ch->mtp_on && m->mtp) ok = cc_reserve(&ch->fin, (size_t)CH * H * 4, CC_UP) && cc_reserve(&ch->ones, (size_t)CH * C * 4, CC_DEV);
@@ -4952,7 +5063,7 @@ static int q38cc_mux_room(Model *m, int slot) {
 /* serve_mux's start: the chain's own arrays (the mirrors at the whole context) become the held conversation's place */
 static void q38cc_mux_init(Model *m) {
     Q38CChain *ch = q38cc_of(m);
-    if (!g_cuda_chain || !q38cc_pool_ok(ch) || ch->conv || !q38cc_mirror(ch, m)) return;
+    if (!g_cuda_chain || !q38cc_pool_ok(ch) || ch->conv || !q38cc_mirror(ch, m, m->kv_cap)) return;
     if (!(ch->conv = calloc((size_t)g_q38_mux_slots, sizeof *ch->conv))) return;
     for (int k = 0; k < g_q38_mux_slots; k++) ch->conv[k].slot = -1;
     ch->nconv = 1; ch->conv_cur = 0;
@@ -5265,7 +5376,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         fprintf(stderr, "[chain] qwen38: device memory for a verify's %d copies refused; this verify on the CPU\n", m->snap_rows);
         return 0;
     }
-    if ((!mx && !q38cc_mirror(ch, m)) || !q38cc_scratch(ch, m, rows) || (want_streams && !cc_reserve(&ch->hypd, (size_t)rows * W * 4, CC_DOWN)) ||
+    if ((!mx && !q38cc_mirror(ch, m, pos_base + S)) || !q38cc_scratch(ch, m, rows) || (want_streams && !cc_reserve(&ch->hypd, (size_t)rows * W * 4, CC_DOWN)) ||
         (nlogits > 2 && !cc_reserve(&ch->outd, (size_t)nlogits * V * 4, CC_DOWN)) ||
         (mixed_h && !cc_reserve(&ch->find, (size_t)rows * H * 4, CC_DOWN))) {
         fprintf(stderr, "[chain] qwen38: device memory for %d rows refused; the per-matrix path\n", rows);
@@ -5509,7 +5620,7 @@ static int q38cc_mtp_rows(Model *m, const float *streams, const int *next, int S
     int half = c->rotary_dim / 2, R = c->idx_ratio > 0 ? c->idx_ratio : 1;
     Layer *l = &m->L[L];
     Q38CCSrv *sv = NULL;   /* the head's experts on the pool's server (q38cc_head_pool) */
-    if (!q38cc_mirror(ch, m)) return 0;
+    if (!q38cc_mirror(ch, m, pos_base + S + 1)) return 0;
     /* the draft list scored on the card: the list (rebuilt by a request, tokens appended after) into
      * host memory the card reads, the listed lm_head rows, the pick */
     DraftVocab *dv = pick ? m->draft_vocab : NULL;
