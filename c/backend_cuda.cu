@@ -2318,20 +2318,6 @@ static int bd_tensor_gemv(DeviceContext *ctx, ColiCudaTensor *t, float *y, const
         return cuda_ok(cudaGetLastError(), "block mmq launch");
 #endif
     if (!exact && S > BD_GEMV_MAX_S && bd_tensor_gemm(ctx, t, y, x, S, st)) return 1;
-    /* a small matrix's decode rows on two-warp blocks (bd_gemv_multi_launch with one matrix): an eight-warp grid of
-     * fewer than 128 blocks leaves most multiprocessors idle (a hyper-connection's 8192 x 256 down and 256 x 8192 up,
-     * a shared expert's down: 32 to 64 blocks); the same bits. COLI_CUDA_BD_SMALL=0 keeps the eight-warp GEMV */
-    static int small = -1;
-    if (small < 0) { const char *e = std::getenv("COLI_CUDA_BD_SMALL"); small = !(e && *e == '0'); }
-    if (!exact && small && S <= BD_GEMV_NR && t->fmt >= 100) {
-        const int lpr = bd_lpr(t->I), bx8 = (t->O + 256 / lpr - 1) / (256 / lpr);
-        if (bx8 < 128) {
-            BdMulti P = {};
-            P.W[0] = (const bd_u32 *)t->weights; P.y[0] = y; P.O[0] = t->O; P.n = 1;
-            if (bd_gemv_multi_launch(P, t->fmt, tab, x, t->I, t->row_words, S, ctx->smem_optin, st))
-                return cuda_ok(cudaGetLastError(), "block small gemv launch");
-        }
-    }
     if (!bd_gemv_launch(y, x, (const bd_u32 *)t->weights, tab, t->fmt, t->I, t->O, t->row_words, S, ctx->smem_optin, exact, st)) return 0;
     return cuda_ok(cudaGetLastError(), "block gemv launch");
 }
