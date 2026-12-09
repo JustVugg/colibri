@@ -2237,7 +2237,9 @@ static int bd_gemv_multi_t(BdMulti P, const bd_u32 *tab, const float *x, int I, 
         /* the blocks' sums (red, static: 8 warps x NR rows x 32) count against the block's shared memory too: past 48 KiB
          * in all the launch needs the opt-in, else it fails (a verify of 4 rows went back to the GEMV, other bits) */
         const size_t smx = bd_gemv_i8_smem(T, I, nr), red_b = (size_t)8 * BD_GEMV_NR * 32 * sizeof(float);
-        const int inb = smx + red_b <= smem_max;
+        /* one row (a decode step's): its blocks quantize it, no bdx_quant_k launch; a verify's rows once for every block
+         * (130 blocks quantizing 2 x 8192 each cost its 2-row step 4 %): the same codes either way */
+        const int inb = nr == 1 && smx + red_b <= smem_max;
         const uint4 *gq = inb ? nullptr : bd_xq_quant(x, S, I, st);
         if (!inb && !gq) return 0;
         const int rows_b = 2 * (32 / lpr);   /* 8 warps, 4 a row */
