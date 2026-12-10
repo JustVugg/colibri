@@ -11308,6 +11308,131 @@ static int tf_nll(Model *m, const int *full, int nfull, int np, double *nll_out)
     return scored;
 }
 
+/* R2/R3a cache-restoration diagnostic (C30E_CACHE_QUAL builds only; requires
+ * C30E_FIRST_DIVERGENCE capture machinery). One teacher-forced process:
+ * seed = prompt[0..64), then exactly full[64] (end 65) and full[65] (end 66)
+ * as ordinary S=1 steps. Modes via env C30E_CACHE_QUAL:
+ *   cold_on  - prefill 64, capture pre-store, actual q36_pcache_store,
+ *              capture ends 65/66.
+ *   cold_off - identical to cold_on except Q36_EXEC_PROFILE (the caller
+ *              stores into its own fresh cache dir the same way).
+ *   warm_on  - actual q36_pcache_restore of the 64 seed; on a full hit,
+ *              capture the restored state/logits with no forward at all,
+ *              then the same two continuation steps (first forward is at
+ *              position 64: zero prefix recomputation). On any miss the
+ *              driver takes generate()'s exact miss branch --
+ *              reset_recurrent() + kv_len=0 BEFORE any forward -- so the
+ *              buffers a failed replay may have dirtied are never consumed.
+ * Capture paths are fresh absolute env paths (PRE/POST/END65/END66); every
+ * step boundary is logged as a fixed numeric C30E_CACHE_QUAL event. */
+#if defined(C30E_CACHE_QUAL) && !defined(C30E_FIRST_DIVERGENCE)
+#error "C30E_CACHE_QUAL requires C30E_FIRST_DIVERGENCE"
+#endif
+#ifdef C30E_CACHE_QUAL
+static void c30e_cache_qual_event(const char *name, long a, long b) {
+    fprintf(stderr, "C30E_CACHE_QUAL %s %ld %ld\n", name, a, b);
+    fflush(stderr);
+}
+static int c30e_cache_qual_set_capture(const char *path_env, int end) {
+    const char *p = getenv(path_env);
+    if (!p || p[0] != '/') return 0;
+    char buf[16];
+    snprintf(buf, sizeof buf, "%d", end);
+    if (setenv("C30E_QUAL_CAPTURE", p, 1) || setenv("C30E_QUAL_END", buf, 1)) return 0;
+    return 1;
+}
+/* Restored-state checkpoint: the same record stream c30e_qual_state +
+ * step-end logits write, but with no forward and therefore no route
+ * records (the cache retains none; none are fabricated). */
+static void c30e_cache_qual_capture_post_restore(Model *m, const int *ids,
+                                                 const float *logit) {
+    if (!logit || m->kv_len != 64 || m->kvp.len != 64) {
+        c30e_cache_qual_event("post_restore_capture_refused", m->kv_len, m->kvp.len);
+        exit(2);
+    }
+    c30e_qual_state(m, ids, 0, 64);
+    c30e_qual_write(C30E_QUAL_LOGITS, 64, -1, 63, logit,
+                    (size_t)m->c.vocab * sizeof(float));
+    c30e_qual_finish(64);
+}
+static int c30e_cache_qual_run(Model *m, const int *prompt, const int *full,
+                               int np, int nfull) {
+    if (np != 64 || nfull != 66) {
+        c30e_cache_qual_event("refused_shape", np, nfull);
+        return 2;
+    }
+    const char *mode = getenv("C30E_CACHE_QUAL");
+    const int warm = mode && !strcmp(mode, "warm_on");
+    const int cold_on = mode && !strcmp(mode, "cold_on");
+    const int cold_off = mode && !strcmp(mode, "cold_off");
+    if (!warm && !cold_on && !cold_off) {
+        c30e_cache_qual_event("refused_mode", warm ? 1 : 0, cold_on ? 1 : 0);
+        return 2;
+    }
+    q36_exec_reset();           /* serve_start's per-request arming, once */
+    m->max_t = nfull;
+    ensure_kv(m);
+    int restored = 0;
+    if (warm) {
+        float *pc_logit = NULL;
+        c30e_cache_qual_event("restore_begin", m->kv_len, np);
+        int pc = (g_pc_dir[0] && !m->kvp.tainted && q36_pcache_on())
+                     ? q36_pcache_restore(m, prompt, np, &pc_logit)
+                     : 0;
+        c30e_cache_qual_event("restore_done", pc, m->kv_len);
+        if (pc == np && pc_logit) {
+            if (!c30e_cache_qual_set_capture("C30E_CACHE_QUAL_POST", 64)) return 2;
+            c30e_cache_qual_capture_post_restore(m, prompt, pc_logit);
+            c30e_cache_qual_event("post_restore_captured", m->kv_len, m->kvp.len);
+            free(pc_logit);
+            restored = 1;
+        } else {
+            free(pc_logit);
+            reset_recurrent(m);
+            m->kv_len = 0;
+            c30e_cache_qual_event("cold_reset_after_restore_miss",
+                                  m->kv_len, m->kvp.len);
+        }
+    }
+    if (!restored) {
+        reset_recurrent(m);
+        m->kv_len = 0;
+        if (!c30e_cache_qual_set_capture("C30E_CACHE_QUAL_PRE", 64)) return 2;
+        g_q36_e1_phase = E1_PHASE_PREFILL;
+        c30e_memory_phase("prefill");
+        float *logit = step(m, prompt, np, 0);
+        c30e_memory_phase("prefill_complete");
+        c30e_cache_qual_event("pre_store_captured", m->kv_len, np);
+        if (cold_on || cold_off) {
+            if (!(g_pc_dir[0] && np >= q36_pcache_min() && !m->kvp.tainted &&
+                  q36_pcache_on())) {
+                c30e_cache_qual_event("store_skipped_conditions", np, 0);
+                free(logit);
+                return 2;
+            }
+            q36_pcache_store(m, prompt, np, logit);
+            c30e_cache_qual_event("store_done", np, m->kv_len);
+        }
+        free(logit);
+    }
+    g_q36_e1_phase = E1_PHASE_DECODE;
+    c30e_memory_phase("decode");
+    if (!c30e_cache_qual_set_capture("C30E_CACHE_QUAL_END65", 65)) return 2;
+    float *l65 = step(m, &full[64], 1, 64);
+    free(l65);
+    c30e_cache_qual_event("end65_captured", m->kv_len, 65);
+    if (!c30e_cache_qual_set_capture("C30E_CACHE_QUAL_END66", 66)) return 2;
+    float *l66 = step(m, &full[65], 1, 65);
+    free(l66);
+    c30e_cache_qual_event("end66_captured", m->kv_len, 66);
+    q36_exec_emit();
+    printf("\n");
+    fflush(stdout);
+    q36_e1_iq2_report();
+    return 0;
+}
+#endif
+
 static int *read_int_array(jval *o, const char *key, int *n_out) {
     jval *a = json_get(o, key);
     if (!a || a->t != J_ARR) { fprintf(stderr, "ref.json: missing array \"%s\"\n", key); exit(1); }
@@ -13574,6 +13699,13 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+#ifdef C30E_CACHE_QUAL
+    if (getenv("C30E_CACHE_QUAL") && is_ref) {
+        int rc = c30e_cache_qual_run(&m, prompt, full, np, nfull);
+        free(buf); free(arena);
+        return rc;
+    }
+#endif
     if (is_ref && getenv("PPL") && atoi(getenv("PPL")) == 1) {
         double nll; double t = now_s();
         int scored = tf_nll(&m, full, nfull, np, &nll);

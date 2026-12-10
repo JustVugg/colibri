@@ -39,15 +39,23 @@ def shape(spec):
     # The writer's layer, row and payload fields are 32/32/32 bits.
     if spec["end"] * spec["kv_heads"] > 0x7fffffff:
         raise ValueError("logical KV row index overflow")
+    # Route records are written by forwards only. The R2 post-restore
+    # checkpoint is captured with no forward (the cache retains no prefix
+    # routing), so its spec sets route_rows=0; older specs omit the field
+    # and keep route_rows == rows exactly.
+    route_rows = spec.get("route_rows", spec["rows"])
+    if type(route_rows) is not int or route_rows < 0 or route_rows > spec["rows"]:
+        raise ValueError("invalid route_rows")
 
 
 def records(spec):
     """Exact emission order; O(1) memory even at upper context."""
     end, rows, heads = (spec[k] for k in ("end", "rows", "kv_heads"))
+    route_rows = spec.get("route_rows", rows)
     routed, attn = set(spec["routed_layers"]), set(spec["attention_layers"])
     for layer in range(spec["layers"]):
         if layer in routed:
-            for row in range(rows):
+            for row in range(route_rows):
                 yield (ROUTE_IDS, layer, row, spec["topk"] * 4)
                 yield (ROUTE_WEIGHTS, layer, row, spec["topk"] * 4)
     yield (META, -1, -1, 32)
@@ -71,10 +79,11 @@ def expected_size(spec):
     shape(spec)
     attn = len(spec["attention_layers"])
     dn = spec["layers"] - attn
-    route = len(spec["routed_layers"]) * spec["rows"] * 2
+    route_rows = spec.get("route_rows", spec["rows"])
+    route = len(spec["routed_layers"]) * route_rows * 2
     kv = attn * spec["end"] * spec["kv_heads"] * 2
     count = route + kv + dn * 2 + spec["logit_rows"] + 3
-    payload = (len(spec["routed_layers"]) * spec["rows"] * spec["topk"] * 8 +
+    payload = (len(spec["routed_layers"]) * route_rows * spec["topk"] * 8 +
                kv * spec["head_dim"] * spec["kv_bytes"] +
                dn * (spec["rec_cells"] + spec["conv_cells"]) * 4 +
                spec["logit_rows"] * spec["vocab"] * 4 + 32 + spec["rows"] * 4)
