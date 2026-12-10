@@ -714,7 +714,8 @@ def run_arm(spec, core, outdir, campaign, ledger_path, gate, ledger, readiness):
         acct = accounting.reconcile(
             kind, instrumented, regions, accounting.parse_events(text),
             iq2_present="[qwen36 c30e-e1-iq2]" in text, arm=core["arm"],
-            execution_qualified=execution["qualified"])
+            execution_qualified=execution["qualified"],
+            bypass_evidence=accounting.parse_metal_bypass(text))
         result["accounting"] = acct
         if not acct["pass"]:
             problems.append("accounting reconciliation failed")

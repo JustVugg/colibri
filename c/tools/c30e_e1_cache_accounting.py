@@ -69,6 +69,12 @@ EXEC_TOKEN = re.compile(
     r"exec_([a-z_]+?)_(calls|wall_s|capacity_s|body_s|worker_min_s|"
     r"worker_max_s|workers|team_min|team_max)=(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)")
 EVENT_LINE = re.compile(r"C30E_CACHE_QUAL ([a-z][a-z0-9_]*) (-?\d+) (-?\d+)")
+D3_LINE = re.compile(r"\[qwen36 c30e-e1-d3\] ([^\n]*)")
+V2_PREFILL = re.compile(
+    r"prefill=SUBMITTED:(\d+)/COMPLETED:(\d+)/PUBLISHED:(\d+)/CONSUMED:(\d+)/"
+    r"DISCARDED_PUBLISHED:(\d+)/COMPLETED_UNPUBLISHED:(\d+)/ERROR:(\d+)/UNKNOWN:(\d+)/"
+    r"SUBMISSION_UNKNOWN:(\d+)/PUBLICATION_UNKNOWN:(\d+)/PUBLISHED_SLICE_UNKNOWN:(\d+)/"
+    r"CPU_DONE:(\d+)/CPU_RECOMPUTED:(\d+)/CPU_DIRECT:(\d+)/COMMANDS:(\d+)/INJECTED:(\d+)")
 
 
 def parse_exec(log_text):
@@ -88,6 +94,106 @@ def parse_events(log_text):
     return [(name, int(a), int(b)) for name, a, b in EVENT_LINE.findall(log_text)]
 
 
+def parse_metal_bypass(log_text):
+    """Independently derive the number of gate/up CPU hooks bypassed by Metal.
+
+    Source of truth (not subtraction from the CPU expectation):
+      * one c30e-e1-d3 record per successful gathered multi-row Metal gate/up
+        expert (2 matrices, conservation checked at emission);
+      * the iq2-v2 prefill COMMANDS/SUBMITTED telemetry: a gathered expert emits
+        `commands` dispatches (one per 64-row chunk), a single-row try2_act
+        expert emits exactly two observes (gate, up);
+      * the expert-path `gpu` counter counts *matrices*, not experts/hooks.
+
+    Returns fixed labels only; the counts stay in the private report.
+    """
+    problems = []
+    d3 = []
+    for line in log_text.splitlines():
+        if not line.startswith("[qwen36 c30e-e1-d3]"):
+            continue
+        m = D3_LINE.match(line)
+        if not m:
+            problems.append("d3_malformed")
+            continue
+        f = dict(re.findall(r"([a-z_]+)=([A-Za-z0-9_]+)", m.group(1)))
+        try:
+            need = ("phase", "layer", "expert", "rows", "matrices", "inner",
+                    "commands", "dispatches", "submitted_units", "completed_units",
+                    "published_units", "consumed_units", "cpu_fallback_units")
+            if not all(k in f for k in need):
+                raise ValueError("d3 fields")
+            r = {k: (v if k == "phase" else int(v)) for k, v in f.items()}
+        except (ValueError, KeyError):
+            problems.append("d3_malformed")
+            continue
+        if r["phase"] != "prefill" or r["matrices"] != 2 or r["rows"] < 2 \
+                or r["inner"] <= 0 or r["commands"] != (r["rows"] + 63) // 64 \
+                or r["dispatches"] != 2 * r["commands"] \
+                or r["cpu_fallback_units"] != 0 \
+                or not (r["submitted_units"] == r["completed_units"] ==
+                        r["published_units"] == r["consumed_units"] ==
+                        2 * r["rows"] * r["inner"]):
+            problems.append("d3_conservation_failed")
+            continue
+        d3.append(r)
+    if not d3:
+        problems.append("bypass_evidence_absent")
+    pairs = [(r["layer"], r["expert"]) for r in d3]
+    if len(pairs) != len(set(pairs)):
+        problems.append("d3_duplicate_expert")
+    inners = {r["inner"] for r in d3}
+    if len(inners) != 1:
+        problems.append("d3_inner_disagrees")
+    inner = inners.pop() if len(inners) == 1 else 0
+    v2 = None
+    for line in log_text.splitlines():
+        m = V2_PREFILL.search(line)
+        if m:
+            v2 = [int(x) for x in m.groups()]
+            break
+    if v2 is None:
+        problems.append("v2_prefill_absent")
+        return {"valid": False, "problems": problems, "gathered_experts": len(d3),
+                "single_row_experts": 0, "verified_bypassed_experts": 0}
+    (sub, comp, pub, cons, discarded, unpublished, error, unknown,
+     sub_unknown, pub_unknown, slice_unknown, cpu_done, cpu_recomputed,
+     cpu_direct, commands, injected) = v2
+    # A usable V2 ledger: complete GPU conservation, no pending/unknown/CPU
+    # recomputation, otherwise the command arithmetic cannot be trusted.
+    if (sub != comp or comp != pub or pub != cons or sub <= 0
+            or any((discarded, unpublished, error, unknown, sub_unknown,
+                    pub_unknown, slice_unknown, cpu_done, cpu_recomputed,
+                    cpu_direct, injected))):
+        problems.append("v2_prefill_not_conserved")
+    pending = re.search(r"\bpending=(\d+)", log_text)
+    if pending is None or int(pending.group(1)) != 0:
+        problems.append("v2_pending_unresolved")
+    d3_commands = sum(r["commands"] for r in d3)
+    d3_units = sum(r["submitted_units"] for r in d3)
+    remaining_commands = commands - d3_commands
+    if remaining_commands < 0 or remaining_commands % 2:
+        problems.append("command_matrix_conversion_failed")
+    single = max(0, remaining_commands // 2)
+    remaining_units = sub - d3_units
+    if inner and remaining_units != 2 * single * inner:
+        problems.append("unit_expert_conversion_failed")
+    gpu_matrices = None
+    for line in log_text.splitlines():
+        if "IQ2 expert path:" in line:
+            m = re.search(r"\bgpu=(\d+)", line)
+            if m:
+                gpu_matrices = int(m.group(1))
+                break
+    # `gpu` counts matrices (2 per gathered expert's dispatch), not experts.
+    if gpu_matrices is None or gpu_matrices != 2 * d3_commands:
+        problems.append("gpu_matrix_conversion_failed")
+    return {"valid": not problems, "problems": problems,
+            "gathered_experts": len(d3), "d3_commands": d3_commands,
+            "d3_submitted_units": d3_units, "inner": inner,
+            "single_row_experts": single, "verified_bypassed_experts": len(d3) + single}
+
+
 def _on(regions, reg):
     return regions.get(reg, {}).get("calls", 0) > 0
 
@@ -96,9 +202,8 @@ def _complete(regions, reg):
     return all(regions.get(reg, {}).get(k) is not None for k in METRICS)
 
 
-def coverage_problems(kind, regions, arm=None, execution_qualified=False):
-    """Fixed labels only. Missing required regions fail; Metal bypass regions
-    may be absent only with positive effective-execution evidence."""
+def coverage_problems(kind, regions, arm=None, execution_qualified=False,
+                      bypass_evidence=None):
     problems = []
     required = set(REQUIRED_ALWAYS)
     if kind == "cold_on":
@@ -113,12 +218,15 @@ def coverage_problems(kind, regions, arm=None, execution_qualified=False):
         elif not _complete(regions, reg):
             problems.append("incomplete:" + reg)
     if kind != "cold_off":
-        if arm == "metal" and not execution_qualified:
+        if arm == "metal":
             for reg in METAL_BYPASS_REGIONS:
                 if reg == "pre_moe" and kind == "warm_on":
                     continue  # a warm hit has no prefill at all
                 if not _on(regions, reg):
-                    problems.append("unverified_metal_bypass:" + reg)
+                    # Absence alone (or execution_qualified alone) is never
+                    # proof of a bypass: the D3/V2 counters must establish it.
+                    if not (bypass_evidence or {}).get("valid"):
+                        problems.append("unverified_metal_bypass:" + reg)
         if kind == "warm_on":
             for reg in sorted(r for r in REGIONS if r.startswith("pre_")):
                 if _on(regions, reg):
@@ -151,7 +259,7 @@ def count_problems(kind, regions):
 
 
 def reconcile(kind, instrumented, regions, events, iq2_present=True,
-              arm=None, execution_qualified=False):
+              arm=None, execution_qualified=False, bypass_evidence=None):
     """kind: cold_on | cold_off | warm_on. Returns check list; every entry
     is {id, pass} with fixed ids only (values stay in the private report)."""
     if kind not in ("cold_on", "cold_off", "warm_on"):
@@ -191,7 +299,8 @@ def reconcile(kind, instrumented, regions, events, iq2_present=True,
     # Mandatory coverage and expected counts (fixed labels only). A missing
     # required region now fails instead of being skipped by the old
     # "only where present" numerical rules.
-    coverage = coverage_problems(kind, regions, arm, execution_qualified)
+    coverage = coverage_problems(kind, regions, arm, execution_qualified,
+                                 bypass_evidence)
     counts = count_problems(kind, regions)
     add("mandatory_region_coverage", not coverage)
     add("expected_region_counts", not counts)
@@ -260,17 +369,23 @@ def reconcile(kind, instrumented, regions, events, iq2_present=True,
     # substitute for the inner-operation count.
     modes_ok = True
     if _on(regions, "pre_moe_whole"):
-        if _on(regions, "pre_moe"):
-            modes_ok &= regions["pre_moe"]["calls"] == \
-                2 * regions["pre_moe_hold"]["calls"]
-        elif arm == "metal" and execution_qualified:
-            # Metal IQ2 device path consumes the gu/down slices, so the CPU
-            # inner hooks are legitimately bypassed -- but only with positive
-            # effective-execution evidence. The hold envelope must still be on.
-            modes_ok &= _on(regions, "pre_moe_hold")
+        expected_hooks = 2 * regions["pre_moe_hold"]["calls"]
+        if arm != "metal":
+            # Strict CPU contract: one fused gate/up hook plus one down hook
+            # per expert hold.
+            modes_ok &= _on(regions, "pre_moe") and \
+                regions["pre_moe"]["calls"] == expected_hooks
         else:
-            # No inner operations and no verified bypass: missing evidence.
-            modes_ok = False
+            # Mixed CPU/Metal: observed CPU inner hooks PLUS independently
+            # verified bypassed gate/up hooks must equal the CPU-equivalent
+            # expectation. `execution_qualified` alone is never sufficient.
+            ev = bypass_evidence or {}
+            observed = int(regions.get("pre_moe", {}).get("calls", 0))
+            if ev.get("valid") is True and _on(regions, "pre_moe_hold") \
+                    and ev.get("verified_bypassed_experts", 0) >= 0:
+                modes_ok &= observed + ev["verified_bypassed_experts"] == expected_hooks
+            else:
+                modes_ok = False
     if _on(regions, "dec_moe_whole"):
         # On Metal the gu/down CPU hooks are legitimately bypassed when the
         # IQ2 device path consumes the slices; the whole/hold equality is kept.

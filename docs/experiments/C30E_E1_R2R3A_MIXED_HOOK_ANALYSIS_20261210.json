@@ -1,0 +1,115 @@
+{
+  "authority": "Offline mixed-hook analysis + recovery proposal (2026-12-10). No launch/rebuild/source/threshold change. Recovery is NOT authorized or executed; E1 remains unqualified.",
+  "base_commit": "55997dae",
+  "c_source_changes": 0,
+  "diagnostic_rebuilds": 0,
+  "focused_control": {
+    "checks": [
+      "actual V3 readiness anchor accepted",
+      "tampered V3 binding rejected",
+      "correct CPU execution accepted (strict 2x relation)",
+      "bypass count derived from evidence (6 gathered + 3 single-row)",
+      "correct mixed CPU/Metal execution accepted",
+      "one missing hook rejected",
+      "one extra hook rejected",
+      "missing bypass evidence rejected",
+      "duplicated D3 expert rejected",
+      "inconsistent V2 units rejected",
+      "gpu matrix/expert conversion error rejected",
+      "dispatch count vs command conversion error rejected",
+      "unverified bypass (no evidence) rejected",
+      "warm hit without prefill accepted",
+      "warm hit with prefill rejected",
+      "retained arm bypass count 3302 derived from its telemetry",
+      "retained arm revalidates under corrected contract"
+    ],
+    "disclosure": "mixed-qual-v1 (failed only because a CPU warm fixture used the Metal dec_moe_gu=2 variant) preserved as failed; v2 is the single valid focused control",
+    "result": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-preparation-20261210/mixed-qual-v2/result.json",
+    "result_sha256": "36969bccb39f5ac3da9ac2b878c86349907acddd22a581dc9c5e13d8970dfe48",
+    "valid": true
+  },
+  "independent_derivation_arm6": {
+    "conservation": "3496 + 3302 == 6798",
+    "cpu_gate_up_fallback_experts": 97,
+    "d3_commands": 2137,
+    "d3_dispatches": 4274,
+    "d3_gathered_experts": 2137,
+    "d3_submitted_units": 19254272,
+    "expected_cpu_equivalent_hooks": 6798,
+    "fb_gpu_matrices": 4274,
+    "matrix_vs_expert_check": "4274 == 2*2137 dispatches (matrices, not hooks)",
+    "note": "bypass count derived from D3/V2/fb telemetry, never by subtracting observed from the CPU expectation; subtraction used only as a closing check",
+    "observed_cpu_inner_hooks": 3496,
+    "single_row_experts_from_commands": 1165,
+    "single_row_experts_from_units": 1165,
+    "v2_commands": 4467,
+    "v2_prefill_submitted_equals_completed_published_consumed": 20447232,
+    "verified_bypassed_experts": 3302
+  },
+  "model_launches": 0,
+  "next_step": "independent review; recovery requires separate authorization",
+  "not_claimed": [
+    "recovery campaign created or authorized",
+    "any new target launch",
+    "E1 qualification"
+  ],
+  "recovery_proposal": {
+    "arms_to_execute": [
+      "r2r3a-metal-cold-on-2",
+      "r2r3a-metal-warm-on-1",
+      "r2r3a-metal-warm-on-2"
+    ],
+    "campaign": "new provenance-bound recovery campaign under r2-r3a-phasefix-20261210/campaign-recovery (not created)",
+    "comparison_settlement": "on seeding, the 3 due Metal comparisons (metal-off-vs-on1-pre/end65/end66) run immediately from retained captures and cache objects, hash-bound; any mismatch aborts before a launch; remaining 13 Metal comparisons become due as on-2/warm arms settle",
+    "continuation": "settled count starts at 7, so ordinal 7 (metal cold-on-2) is admitted next, then 8 and 9; frozen relaxed pressure-aware policy re-frozen; V3 readiness sha eb225188... unchanged; finalize requires 10 valid arms and all 32 comparisons",
+    "executed_now": false,
+    "new_launches_required": 3,
+    "seed": [
+      "5 valid CPU arms from V3 campaign",
+      "valid metal cold-off",
+      "metal cold-on-1 imported with explicit provenance via revalidation-verdict.json"
+    ]
+  },
+  "retained_artifacts_applicable": {
+    "cpu_comparisons": {
+      "all_equal": true,
+      "all_hash_bound": true,
+      "count": 16
+    },
+    "historical_campaigns_preserved": {
+      "v2_original_ledger": "8647fa217facb8c77ea9520ca964f85f7c2bd02e30d993e7e21dbe34e09a0de1",
+      "v2_recovery_ledger": "800a930de119ffce7ba0214d19738f0a27355f1126a59a72cda88d970bc5805b"
+    },
+    "independently_revalidated_arm6": {
+      "arm6_original_disposition": "invalid remains unchanged",
+      "verdict": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-phasefix-20261210/arms/r2r3a-metal-cold-on-1/revalidation-verdict.json",
+      "verdict_sha256": "acb795347afd9cc34271a96ebf70176029b35196d2d4410bf4e66c794b10a760"
+    },
+    "original_failed_campaign": {
+      "arm6_original_verdict_sha256": "eca6c2b1ec0445ceea3c31710d78561234499a0a1d34acb4e741d401879cd5ae",
+      "ledger_sha256": "2122766d51da995025b26e2cff084d67671f81d54bd944b363c307b2daf0d9d6",
+      "unchanged": true
+    },
+    "verified_under_corrected_validator": [
+      "r2r3a-cpu-cold-off",
+      "r2r3a-cpu-cold-on-1",
+      "r2r3a-cpu-cold-on-2",
+      "r2r3a-cpu-warm-on-1",
+      "r2r3a-cpu-warm-on-2",
+      "r2r3a-metal-cold-off",
+      "r2r3a-metal-cold-on-1"
+    ]
+  },
+  "root_cause_confirmed": {
+    "relationship": "observed_cpu_inner_hooks + independently_verified_bypassed_hooks == expected_cpu_equivalent_hooks (=2*pre_moe_hold_calls)",
+    "source": "moe_gq_run: expert acquisition books pre_moe_hold; successful q36_iq2_xxs_metal_try2_batch bypasses the CPU gq_matmul2_act gate/up hook; down projection still runs through CPU gq_matmul"
+  },
+  "validator_correction": {
+    "change": "parse_metal_bypass() derives the bypass count from retained D3/V2/fb telemetry; mixed Metal reconcile requires observed+verified==2*hold; strict CPU 2x relation unchanged; execution_qualified alone never accepted",
+    "files": [
+      "c/tools/c30e_e1_cache_accounting.py",
+      "c/tools/c30e_e1_cache_runner.py"
+    ],
+    "preserved": "coverage, mandatory counts, whole-envelope count, nesting, serial/parallel, conservation, phase/D3, effective execution, cleanup"
+  }
+}

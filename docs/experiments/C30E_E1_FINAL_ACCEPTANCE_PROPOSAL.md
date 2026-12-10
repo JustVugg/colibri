@@ -77,6 +77,15 @@ and proposed-execution descriptions retained below:
   3496 vs 2*hold 6798). Six valid arms and 16 all-equal CPU comparisons
   retained; three Metal arms unexecuted; not finalized. E1 remains
   unqualified pending independent review.
+- [R2/R3a mixed-hook analysis and recovery proposal](C30E_E1_R2R3A_MIXED_HOOK_ANALYSIS_20261210.json):
+  the arm-6 discrepancy was derived independently from retained D3/V2/IQ2
+  telemetry (2137 gathered + 1165 single-row = 3302 verified bypassed hooks;
+  3496 observed + 3302 = 6798 = 2*3399), a bounded Python-only validator
+  correction reconciles mixed execution without weakening CPU or Metal gates,
+  and the 17-check focused control passed. All seven retained arms and 16 CPU
+  comparisons revalidate; a provenance-bound revalidation verdict exists for
+  arm 6. A recovery proposal retaining all of them and requiring only three
+  new Metal launches is prepared but NOT executed.
 
 ### Current eight-row acceptance matrix
 
