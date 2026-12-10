@@ -204,6 +204,8 @@ class FamilyDescriptor:
     # the tokenizer, relative to the model directory: what `coli doctor`
     # checks. Each decision family keeps its configuration in its own layout.
     checkpoint_files: tuple = ()
+    # Tried, in order, when tokenizer_file is absent.
+    tokenizer_fallbacks: tuple = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1741,6 +1743,7 @@ FAMILIES = (
     ),
     FamilyDescriptor(
         id="qwen38",
+        tokenizer_fallbacks=("tokenizer-compat/tokenizer.json",),
         model_types=("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"),
         display_name="Qwen3.8-Flash-Next",
         display_scale="176B",
@@ -2131,6 +2134,8 @@ def _build_registry(families):
                 family.modality not in ("text", "image", "decision") or
                 family.capabilities.decision != (family.modality == "decision") or
                 not isinstance(family.tokenizer_file, str) or not family.tokenizer_file or
+                not isinstance(family.tokenizer_fallbacks, tuple) or
+                any(not isinstance(name, str) or not name for name in family.tokenizer_fallbacks) or
                 not isinstance(family.checkpoint_files, tuple) or
                 any(not isinstance(name, str) or not name for name in family.checkpoint_files)):
             raise RegistryError(f"incomplete family descriptor: {family.id}")
