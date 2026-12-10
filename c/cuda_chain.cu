@@ -4781,7 +4781,25 @@ __global__ static void __launch_bounds__(256) cc_attn_dec_k(const float *__restr
  * column a thread, the positions over 256 / (hd / 4) groups of threads, their sums added group by group.
  * The blocks' rule counts four blocks a KV head (hc); the join is cc_attn_dec_k's mode 1 with
  * that rule. Dynamic shared memory: the heads' q rows and scores, G * (hd + 256) floats. */
-template <int G, typename KT = float>
+/* STG (float16 K and V, a selection list's launch, COLI_CUDA_ATTN_DEC_STAGE): a block of at most CC_DECG_STG positions copies
+ * their K and V rows into shared memory first (cp.async, every row's loads in flight at once, after G * (hd + 256)
+ * floats), then the same sums read them there: the same bits. One block a multiprocessor waited on four K loads, then
+ * four V loads, at a time (Qwen4's 66 working blocks at 10.6k positions, 26 us a layer on an RTX PRO 4000 SFF) */
+#define CC_DECG_STG 64
+__device__ __forceinline__ void cc_cp16(void *dst, const void *src) {
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(d), "l"(src));
+#else
+    *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(src);
+#endif
+}
+__device__ __forceinline__ void cc_cp_wait(void) {
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
+#endif
+}
+template <int G, typename KT = float, bool STG = false>
 __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__restrict__ q, const KT *__restrict__ kc,
         const KT *__restrict__ vc, float *__restrict__ xs, CcAttn p, int nb, int win, int ring, int hc, int tpp,
         const int *__restrict__ sel = nullptr) {
@@ -4816,6 +4834,18 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
     }
     __syncthreads();
     int kbase = kvh * p.cap;
+    const bool stg = STG && cnt <= CC_DECG_STG;   /* block-uniform */
+    KT *ksm = reinterpret_cast<KT *>(cc_decg_sm + G * NV + G * 64), *vsm = ksm + (size_t)CC_DECG_STG * hd;
+    if (stg) {   /* the block's K and V rows, 16 bytes a copy */
+        const int per = hd * (int)sizeof(KT) / 16, tot = 2 * cnt * per;
+        for (int i = tid; i < tot; i += 256) {
+            const int kv = i >= cnt * per, r = i - (kv ? cnt * per : 0), j = r / per, u = r - j * per;
+            const size_t src = (kv ? p.v_off : p.k_off) + (size_t)(kbase + pt[j]) * hd;
+            cc_cp16(reinterpret_cast<char *>((kv ? vsm : ksm) + (size_t)j * hd) + 16 * u, reinterpret_cast<const char *>((kv ? vc : kc) + src) + 16 * u);
+        }
+        cc_cp_wait();
+        __syncthreads();
+    }
     /* the scores. tpp 0: a K row over a warp's lanes, two float4s a lane, the heads' sums by
      * shuffles; tpp 1, 2 or 4: that many threads a position (adjacent lanes, a float4 each in
      * turn along the K row) against the G q rows, their sums joined across the tpp lanes, the max
@@ -4826,10 +4856,10 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
     for (int g = 0; g < G; g++) M[g] = -3.0e38f;
     if (tpp == 0) {
         for (int j = wp; j < cnt; j += 8) {
-            size_t kr = p.k_off + (size_t)(kbase + pt[j]) * hd;
+            const KT *kb = stg ? ksm + (size_t)j * hd : kc + p.k_off + (size_t)(kbase + pt[j]) * hd;
             float4 kk[2];
 #pragma unroll
-            for (int i = 0; i < 2; i++) { int c = lane + 32 * i; kk[i] = c < NV ? cc_kv4(kc, kr + 4 * c) : make_float4(0.f, 0.f, 0.f, 0.f); }
+            for (int i = 0; i < 2; i++) { int c = lane + 32 * i; kk[i] = c < NV ? cc_kv4(kb, 4 * c) : make_float4(0.f, 0.f, 0.f, 0.f); }
             float a[G];
 #pragma unroll
             for (int g = 0; g < G; g++) a[g] = 0.f;
@@ -4862,10 +4892,10 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
 #pragma unroll
             for (int g = 0; g < G; g++) a[g] = 0.f;
             if (j < cnt) {
-                size_t kr = p.k_off + (size_t)(kbase + pt[j]) * hd;
+                const KT *kb = stg ? ksm + (size_t)j * hd : kc + p.k_off + (size_t)(kbase + pt[j]) * hd;
 #pragma unroll 4
                 for (int c = part; c < NV; c += tpp) {
-                    float4 kk = cc_kv4(kc, kr + 4 * c);
+                    float4 kk = cc_kv4(kb, 4 * c);
 #pragma unroll
                     for (int g = 0; g < G; g++) {
                         float4 x = qv[g * NV + c];
@@ -4916,7 +4946,7 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
     for (; j + 3 * NG < cnt; j += 4 * NG) {
         float4 v[4];
 #pragma unroll
-        for (int u = 0; u < 4; u++) { v[u] = cc_kv4(vc, p.v_off + (size_t)(kbase + pt[j + u * NG]) * hd + 4 * c); }
+        for (int u = 0; u < 4; u++) { v[u] = stg ? cc_kv4(vsm + (size_t)(j + u * NG) * hd, 4 * c) : cc_kv4(vc, p.v_off + (size_t)(kbase + pt[j + u * NG]) * hd + 4 * c); }
 #pragma unroll
         for (int u = 0; u < 4; u++)
 #pragma unroll
@@ -4926,7 +4956,7 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
             }
     }
     for (; j < cnt; j += NG) {
-        float4 v = cc_kv4(vc, p.v_off + (size_t)(kbase + pt[j]) * hd + 4 * c);
+        float4 v = stg ? cc_kv4(vsm + (size_t)j * hd, 4 * c) : cc_kv4(vc, p.v_off + (size_t)(kbase + pt[j]) * hd + 4 * c);
 #pragma unroll
         for (int g = 0; g < G; g++) {
             float w = sc[g * 256 + j];
@@ -4973,13 +5003,43 @@ static int cc_decg_tpp(void) {
     if (v == -2) { const char *e = getenv("COLI_CUDA_ATTN_DEC_TPP"); v = e && (*e == '0' || *e == '1' || *e == '2' || *e == '4') ? *e - '0' : -1; }
     return v;
 }
+/* cc_attn_decg_k's staged form (STG) for a launch: float16 rows at 16-byte offsets and a selection list whose blocks are
+ * CC_DECG_STG positions or fewer (cc_attn_dec_len of the list's capacity); COLI_CUDA_ATTN_DEC_STAGE=0 never */
+template <typename KT>
+static int cc_decg_stage(const CcAttn &p, int hc, const int *sel, size_t sm, size_t *sm_out) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_ATTN_DEC_STAGE"); on = !(e && *e == '0'); }
+    if (!on || sizeof(KT) != 2 || !sel || p.sel_row < 2 || p.k_off % 8 || p.v_off % 8 || p.hd % 8 || p.hd > 256 ||
+        cc_attn_dec_len(p.sel_row, hc) > CC_DECG_STG) return 0;
+    *sm_out = sm + (size_t)2 * CC_DECG_STG * p.hd * sizeof(KT);
+    return *sm_out <= 99 * 1024;
+}
 template <typename KT>
 static void cc_decg_launch(CcCtx *c, int G, const float *q, const KT *kc, const KT *vc, float *xs, const CcAttn &p, int nb,
                            int win, int ring, int hc, const int *sel = nullptr, int max_L = 256) {
     dim3 g((unsigned)p.KVH, (unsigned)nb, (unsigned)p.S);
-    size_t sm = (size_t)G * (p.hd + 256) * sizeof(float);
+    size_t sm = (size_t)G * (p.hd + 256) * sizeof(float), sms = 0;
     int tpp = cc_decg_tpp();
     if (tpp < 0) tpp = (max_L <= 64 && p.hd >= 16) ? 4 : 2;
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    if (win == 0 && ring == 0 && c->major >= 8 && cc_decg_stage<KT>(p, hc, sel, sm, &sms)) {
+        /* the opt-in to sms bytes, once a size: a device that refuses it keeps the rows in place */
+#define CC_DGS(G_) do { static size_t set_b; static int bad; \
+            if (!bad && set_b < sms) { \
+                if (cudaFuncSetAttribute(cc_attn_decg_k<G_, KT, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sms) == cudaSuccess) set_b = sms; \
+                else { (void)cudaGetLastError(); bad = 1; } } \
+            if (!bad) { coli_launch(cc_attn_decg_k<G_, KT, true>, g, 256, sms, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel); return; } } while (0)
+        switch (G) {
+        case 2: CC_DGS(2); break;
+        case 4: CC_DGS(4); break;
+        case 6: CC_DGS(6); break;
+        case 8: CC_DGS(8); break;
+        case 12: CC_DGS(12); break;
+        default: CC_DGS(16); break;
+        }
+#undef CC_DGS
+    }
+#endif
     switch (G) {
     case 2: coli_launch(cc_attn_decg_k<2, KT>, g, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel); break;
     case 4: coli_launch(cc_attn_decg_k<4, KT>, g, 256, sm, c->stream, q, kc, vc, xs, p, nb, win, ring, hc, tpp, sel); break;
