@@ -4264,6 +4264,29 @@ extern "C" void *coli_cuda_hcm_x_publish(void *stream, const float *x, int S, in
 extern "C" int coli_cuda_norm_q_async(const float *x, const float *w, float *y, const CcNorm *p, void *stream);
 /* cc_norm (cc_norm_k's bits) with y's quantization for the GEMV after it in the same launch (a decode step's
  * hyper-connection read: the down and inject multi launch reads it, no bdx_quant_k); -1 not taken (cc_norm then) */
+extern "C" int coli_cuda_apply_norm_q_async(float *hy, const float *a, const float *b, const float *cb, const float *e, const CcEw *pe,
+                                            const float *w, float *y, const CcNorm *p, void *stream);
+/* apply_norm_q: cc_ew(y, a, b, cb, e, pe) (CC_EW_HC_APPLY, CC_EW_COMBINE_HC_APPLY) then norm_q of y's streams into yn, one
+ * launch with the same bits (a decode step's apply and the norm after it: the hyper-connection sites) */
+static int cc_apply_norm_q(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e, const CcEw *pe, CcBuf *w, CcBuf *yn, const CcNorm *p) {
+    CcCtx *c = live(CC_OVERLAP_DOWN);
+    if (!c || !y || !a || !yn || !p || !pe || c->device_profile || p->nseg < 1 || p->nseg >= 64 || p->D > 8 * 256) return -1;
+    static int on = -1;   /* COLI_CUDA_APPLY_NORM=0 (or COLI_CUDA_NORM_Q=0): the apply, then the norm */
+    if (on < 0) {
+        const char *e1 = getenv("COLI_CUDA_APPLY_NORM"), *e2 = getenv("COLI_CUDA_NORM_Q");
+        on = !(e1 && *e1 == '0') && !(e2 && *e2 == '0');
+    }
+    if (!on || p->per_row < 1 || p->nseg % p->per_row || (size_t)(p->nseg / p->per_row) * p->y_row * 4 > yn->bytes ||
+        (size_t)pe->y_off * 4 + (size_t)pe->n * 4 > y->bytes) return -1;
+    float *yy = fpw(yn);
+    if (!coli_cuda_apply_norm_q_async(fpw(y), fp(a), fp(b), fp(cb), fp(e), pe, fp(w), yy, p, (void *)c->stream)) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    if (!launched(c, "apply, norm and quantization")) return 0;
+    g_mm_last = {yy, p->nseg / p->per_row, p->y_row, t_cc_seq, c->stream};   /* the next multi launch of yn reads its codes */
+    return 1;
+}
 static int cc_norm_q(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
     CcCtx *c = live(CC_OVERLAP_DOWN);
     if (!c || !x || !y || !p || c->device_profile || p->nseg < 1 || p->nseg >= 64 || p->D > 8 * 256) return -1;
@@ -6393,5 +6416,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_norm_half,
     cc_norm_q,
     cc_write_rep,
+    cc_apply_norm_q,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

@@ -192,7 +192,8 @@ typedef struct {
     size_t dm_stage_size;                /* dm_stage's bytes */
     unsigned long long dm_staged; double dm_stage_bytes;
     unsigned long long lm_forwards;            /* prompts run layer by layer */
-    unsigned long long lazy_prompts, lazy_rows, lazy_back;   /* q38cc_streams_lazy: prompts, MTP rows read on the card, fetches */
+    unsigned long long lazy_prompts, lazy_rows, lazy_back;
+    unsigned long long apply_norms;            /* hyper-connection applies done in the next norm's launch (cc_apply_norm_q) */   /* q38cc_streams_lazy: prompts, MTP rows read on the card, fetches */
     /* adaptive promotion (q38cc_promote_*): the tier's arena is the chain's (own) */
     int own, promo_rate, stage_dirty;
     char *ar_base; size_t ar_slot, ar_off_u, ar_off_d; int ar_n;
@@ -1331,9 +1332,25 @@ static int q38cc_push_state(Q38CChain *ch, Model *m, int pos_base) {
 /* ---- pieces ---------------------------------------------------------------------- */
 static CcBuf *q38cc_hb(const Q38CChain *ch) { return ch->hyp ? ch->hyp : ch->hyper; }
 static int q38cc_ho(const Q38CChain *ch, int W) { return ch->hyp ? ch->hoff * W : 0; }
+/* gr_read with the apply before it in its norm's launch (pe: the apply's ew, with a, b, cb, e): a decode step's or a
+ * verify's rows (cc_apply_norm_q, the same bits as the apply then the norm); -1 where that was not taken and nothing was
+ * launched (the caller's apply then q38cc_gr_read), else gr_read's own result */
+static int q38cc_gr_read_x(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj,
+                           const CcEw *pe, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e);
 static int q38cc_gr_read(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj) {
+    return q38cc_gr_read_x(ch, m, g, norm_off, n, inj, NULL, NULL, NULL, NULL, NULL);
+}
+static int q38cc_gr_read_x(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_off, int n, CcBuf *inj,
+                           const CcEw *pe, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf *e) {
     Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, C = c->hc_count, R = c->hc_rank;
     CcNorm np = {n * C, H, C, q38cc_ho(ch, W), W, H, 0, W, H, (int)norm_off, C, CC_NORM_ADD1, c->eps, 1.f};
+    int pq = 0;   /* the apply and the norm (and hn's codes) done in one launch */
+    if (pe) {
+        if (n > 8) return -1;
+        pq = cc_apply_norm_q(q38cc_hb(ch), a, b, cb, e, pe, ch->prm, ch->hn, &np);
+        if (pq <= 0) return pq;
+        ch->apply_norms++;
+    }
     CcEw lo = {CC_EW_HC_LOW, n * R, R, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
     CcEw mx = {CC_EW_HC_MIX, n * H, H, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
     /* down and inject read the same rows of hn: one launch where the backend takes them, their HC_LOW and HC_INJ in
@@ -1347,7 +1364,8 @@ static int q38cc_gr_read(Q38CChain *ch, Model *m, GatedResidual *g, size_t norm_
      * at once, then their HC_LOW and HC_INJ (matmul_multi's fallback order: the same bits) */
     const int nh = n > 8 ? cc_norm_half(q38cc_hb(ch), ch->prm, ch->hn, &np) : -1;
     int ok;
-    if (nh == 0) ok = 0;
+    if (pq) ok = cc_matmul_n_ew(hw, inj ? 2 : 1, ch->hn, 0, hy, hyo, n, hew);
+    else if (nh == 0) ok = 0;
     else if (nh > 0) ok = cc_matmul(hw[0], ch->hn, 0, ch->low, 0, n) && (!inj || cc_matmul(hw[1], ch->hn, 0, inj, 0, n)) &&
                           cc_ew(ch->low, ch->low, NULL, NULL, NULL, &lo) && (!inj || cc_ew(inj, inj, NULL, NULL, NULL, &ij));
     else {   /* a decode step's or a verify's rows: the norm quantizes hn for the multi launch too (cc_norm_q), else cc_norm */
@@ -1365,6 +1383,14 @@ static int q38cc_gr_apply(Q38CChain *ch, Model *m, CcBuf *inj, int n) {
     Cfg *c = &m->c;
     CcEw ap = {CC_EW_HC_APPLY, n * c->hc_width, c->hidden, c->hc_count, 0, 1, q38cc_ho(ch, c->hc_width), 0, 0, 0, 0, 1.f};
     return cc_ew(q38cc_hb(ch), inj, ch->blk, NULL, NULL, &ap);
+}
+/* gr_apply (inj_ap) then gr_read of g: one launch for the apply and the norm where the backend takes it */
+static int q38cc_apply_read(Q38CChain *ch, Model *m, CcBuf *inj_ap, GatedResidual *g, size_t norm_off, int n, CcBuf *inj) {
+    Cfg *c = &m->c;
+    CcEw ap = {CC_EW_HC_APPLY, n * c->hc_width, c->hidden, c->hc_count, 0, 1, q38cc_ho(ch, c->hc_width), 0, 0, 0, 0, 1.f};
+    const int r = q38cc_gr_read_x(ch, m, g, norm_off, n, inj, &ap, inj_ap, ch->blk, NULL, NULL);
+    if (r >= 0) return r;
+    return q38cc_gr_apply(ch, m, inj_ap, n) && q38cc_gr_read(ch, m, g, norm_off, n, inj);
 }
 static int q38cc_side_on(void);
 static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int pb) {
@@ -1620,6 +1646,18 @@ static int q38cc_moe_apply(Q38CChain *ch, Model *m, int n, CcBuf *routed) {
     if (cc_lost()) return 0;
     CcEw c1 = {CC_EW_COMBINE, n * c->hidden, c->hidden, 1, 1 | 2 | 4 | 8, 1, 0, 0, 0, 0, 0, 1.f};
     return cc_ew(ch->blk, NULL, routed, ch->ds, ch->sgd, &c1) && q38cc_gr_apply(ch, m, ch->inj_m, n);
+}
+/* moe_apply then gr_read of g: one launch for the combine, the apply and the norm where the backend takes it */
+static int q38cc_moe_apply_read(Q38CChain *ch, Model *m, int n, CcBuf *routed, GatedResidual *g, size_t norm_off, CcBuf *inj) {
+    Cfg *c = &m->c;
+    if (n <= 8) {
+        if (!cc_side_join()) return 0;
+        CcEw cb = {CC_EW_COMBINE_HC_APPLY, n * c->hc_width, c->hidden, c->hc_count, 1 | 2 | 4 | 8, 1,
+                   q38cc_ho(ch, c->hc_width), 0, 0, 0, 0, 1.f};
+        const int r = q38cc_gr_read_x(ch, m, g, norm_off, n, inj, &cb, ch->inj_m, routed, ch->ds, ch->sgd);
+        if (r >= 0) return r;
+    }
+    return q38cc_moe_apply(ch, m, n, routed) && q38cc_gr_read(ch, m, g, norm_off, n, inj);
 }
 /* Layer i's new K/V and index-key rows (an attention layer's) into the host's caches once
  * their frame is done */
@@ -5597,15 +5635,18 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         CcBuf *routed = ch->routed;              /* where the layer before left its routed sum */
         for (int i = 0; i < L && ok; i++) {
             Layer *l = &m->L[i];
-            if (pending) ok = q38cc_moe_apply(ch, m, n, routed);
-            if (ok && pending) q38cc_df_tap(m, ch, i - 1, n, 0);   /* DFlash2's drafter: layer i - 1's rows */
+            /* the layer before's combine and apply in this layer's first norm's launch, where nothing reads or writes the
+             * streams between them (the PLE layer, DFlash2's tap) */
+            const int fuse = pending && i != c->ple_layer && !q38cc_df(m);
+            if (pending && !fuse) ok = q38cc_moe_apply(ch, m, n, routed);
+            if (ok && pending && !fuse) q38cc_df_tap(m, ch, i - 1, n, 0);   /* DFlash2's drafter: layer i - 1's rows */
             if (ok && i == c->ple_layer) ok = mx ? q38cc_ple_mx(ch, m, n, c0) : q38cc_ple(ch, m, n, c0, ns);
-            ok = ok && q38cc_gr_read(ch, m, &l->attn_gr, ch->o_an[i], n, ch->inj_a);
+            ok = ok && (fuse ? q38cc_moe_apply_read(ch, m, n, routed, &l->attn_gr, ch->o_an[i], ch->inj_a)
+                             : q38cc_gr_read(ch, m, &l->attn_gr, ch->o_an[i], n, ch->inj_a));
             if (ok) q38cc_df_mix(m, ch, i, n, 0);
             ok = ok && (c->is_attn[i] ? (mx ? q38cc_attention_mx(ch, m, l, i, n, c0) : q38cc_attention(ch, m, l, i, n, pb))
                                       : (mx ? q38cc_deltanet_mx(ch, m, l, i, n, c0) : q38cc_deltanet(ch, m, l, i, n, c0, ns)));
-            ok = ok && q38cc_gr_apply(ch, m, ch->inj_a, n);
-            ok = ok && q38cc_gr_read(ch, m, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m);
+            ok = ok && q38cc_apply_read(ch, m, ch->inj_a, &l->mlp_gr, ch->o_mn[i], n, ch->inj_m);
             if (ok && dm && (n <= Q38CC_DM_ROWS || !ch->dm_part[i] || q38cc_prompt_hybrid())) {   /* routed in the frame; a hybrid layer's host share once the next is recorded */
                 unsigned v = 0;
                 ch->dm_ran[i] = 1;
@@ -5647,12 +5688,13 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
             ok = ok && q38cc_frame_begin(ch);
             routed = ch->routed; pending = 1;
         }
-        if (ok) ok = q38cc_moe_apply(ch, m, n, routed);
-        if (ok) { q38cc_df_tap(m, ch, L - 1, n, 0); q38cc_df_ctx(m, n, pb); }
-        if (ok && want_streams) ok = cc_copy(ch->hypd, 0, ch->hyper, 0, (size_t)n * W);
         int lo0 = S - nlogits > c0 ? S - nlogits - c0 : 0, lo_n = n - lo0;   /* this chunk's logit rows */
         int need_final = mixed_h || (lo0 < n && c0 + n > S - nlogits);
-        if (ok && need_final) ok = q38cc_gr_read(ch, m, &m->final_gr, ch->o_fn, n, NULL);
+        const int fin_fuse = need_final && !q38cc_df(m);   /* the last combine and apply in the final norm's launch */
+        if (ok) ok = fin_fuse ? q38cc_moe_apply_read(ch, m, n, routed, &m->final_gr, ch->o_fn, NULL) : q38cc_moe_apply(ch, m, n, routed);
+        if (ok) { q38cc_df_tap(m, ch, L - 1, n, 0); q38cc_df_ctx(m, n, pb); }
+        if (ok && want_streams) ok = cc_copy(ch->hypd, 0, ch->hyper, 0, (size_t)n * W);
+        if (ok && need_final && !fin_fuse) ok = q38cc_gr_read(ch, m, &m->final_gr, ch->o_fn, n, NULL);
         if (ok && mixed_h) ok = cc_copy(ch->find, 0, ch->mixed, 0, (size_t)n * H);
         if (ok && need_final && lo_n > 0 && c0 + n > S - nlogits) {
             int dst = c0 + lo0 - (S - nlogits);
@@ -5966,6 +6008,9 @@ static void q38cc_report(Model *m) {
     if (ch->dm_staged)
         fprintf(stderr, "[chain] qwen38: %llu prompt layer steps staged the host pool's experts (%.2f GB copied over the bus)\n",
                 ch->dm_staged, ch->dm_stage_bytes / 1073741824.0);
+    if (ch->apply_norms)
+        fprintf(stderr, "[chain] qwen38: %llu hyper-connection applies in the next norm's launch (COLI_CUDA_APPLY_NORM=0: apart)\n",
+                ch->apply_norms);
     if (ch->lazy_prompts)
         fprintf(stderr, "[chain] qwen38: %llu prompts' final streams kept on the card for the MTP head's %llu rows (%llu brought down after all; "
                         "COLI_CUDA_CHAIN_LAZY_STREAMS=0: every row down)\n", ch->lazy_prompts, ch->lazy_rows, ch->lazy_back);

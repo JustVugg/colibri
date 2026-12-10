@@ -4737,6 +4737,92 @@ extern "C" int coli_cuda_norm_q_async(const float *x, const float *w, float *y, 
     *h = {y, S, I};
     return 1;
 }
+/* cc_norm_q_k with the hyper-connection apply before it: segment (row, k) of y (stream k of the row, D floats) becomes
+ * cc_hcapply4_k's (pe op CC_EW_HC_APPLY) or cc_combapply4_k's (CC_EW_COMBINE_HC_APPLY) values, written back, and those
+ * are the norm's x: each element the apply's expressions (the same contractions), the sum, the tree, the products and
+ * the quantization cc_norm_q_k's, so the same bits as the apply then cc_norm_q_k (a decode step's two launches a site) */
+__device__ static float cc_an_sig(float x) { return 1.f / (1.f + expf(-x)); }   /* cuda_chain.cu's cc_sig */
+__global__ static void __launch_bounds__(256) cc_apply_norm_q_k(float *__restrict__ hy, const float *__restrict__ a, const float *__restrict__ b,
+                                                                const float *__restrict__ cb, const float *__restrict__ e, CcEw pe,
+                                                                const float *__restrict__ w, float *__restrict__ y, CcNorm p, uint4 *gq, int gS) {
+    COLI_PDL_WAIT();
+    __shared__ float red[256];
+    int g = blockIdx.x;
+    if (g >= p.nseg) return;
+    int row = g / p.per_row, j = g - row * p.per_row;
+    int xb = p.x_off + row * p.x_row + j * p.x_seg;
+    int yb = p.y_off + row * p.y_row + j * p.y_seg;
+    int wb = p.w_off + (p.w_mod > 0 ? (j % p.w_mod) * p.D : 0);
+    int tid = threadIdx.x;
+    float acc = 0.f;
+    const bool pre = (p.flags & 8) != 0, wt = pre || !(p.flags & 2);
+    const float av = a[pe.a_off + row * pe.C + j];   /* the stream's inject */
+    const bool comb = pe.op == CC_EW_COMBINE_HC_APPLY;
+    const float gt = comb && (pe.flags & 2) ? ((pe.flags & 4) ? cc_an_sig(e[pe.e_off + row * pe.e_row]) : 1.f) : 0.f;
+    float xv[8], wv8[8];
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const int i = tid + 256 * k;
+        float v = 0.f;
+        if (i < p.D) {
+            float t;
+            if (comb) {
+                t = 0.f;
+                if (pe.flags & 1) t = b[pe.b_off + row * pe.D + i];
+                if (pe.flags & 2) t = t + gt * cb[pe.c_off + row * pe.D + i];
+            } else t = b[pe.b_off + row * pe.D + i];
+            v = hy[xb + i];
+            v += av * t;
+            hy[xb + i] = v;
+        }
+        xv[k] = v;
+        wv8[k] = wt && i < p.D ? w[wb + i] : 0.f;
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; k++)
+        if (tid + 256 * k < p.D) { float v = pre ? xv[k] * wv8[k] : xv[k]; acc += v * v; }
+    red[tid] = acc;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        __syncthreads();
+    }
+    float r = (p.flags & 4) ? 1.f / sqrtf(red[0] + p.eps) : 1.f / sqrtf(red[0] / (float)p.D + p.eps);
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const int i = tid + 256 * k;
+        if (i >= p.D) continue;
+        float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + wv8[k] : wv8[k]);
+        y[yb + i] = xv[k] * (pre ? wv8[k] : wv) * r * p.post;
+    }
+    __syncthreads();
+    const int I = p.y_row, nb = I / 32, qr = bd_xq_row(I), bps = p.D / 32;
+    float *gdx = reinterpret_cast<float *>(gq + (size_t)gS * qr);
+    int *gxs = reinterpret_cast<int *>(gdx + (size_t)gS * nb);
+    for (int bb = tid; bb < bps; bb += 256) bdx_quant_block(y + p.y_off + (size_t)row * p.y_row, I, row, j * bps + bb, gq, gdx, gxs);
+}
+/* the apply of pe into hy then coli_cuda_norm_q_async's norm of hy's streams into y, one launch: pe's rows the norm's
+ * (a segment a stream, p->x_row the streams' width, x = hy); 0 not taken */
+extern "C" int coli_cuda_apply_norm_q_async(float *hy, const float *a, const float *b, const float *cb, const float *e, const CcEw *pe,
+                                            const float *w, float *y, const CcNorm *p, void *stream) {
+    if (!hy || !a || !y || !p || !pe || p->nseg < 1 || p->per_row < 1 || p->nseg % p->per_row || p->D > 8 * 256 || p->D % 32 ||
+        p->y_off || p->y_seg != p->D || p->y_row != p->per_row * p->D || (!(p->flags & 2) && !w) || p->eps < 0.f) return 0;
+    if (pe->op != CC_EW_HC_APPLY && pe->op != CC_EW_COMBINE_HC_APPLY) return 0;
+    if (pe->C != p->per_row || pe->D != p->D || p->x_seg != p->D || p->x_row != pe->C * pe->D || p->x_off != pe->y_off ||
+        (long long)pe->n != (long long)(p->nseg / p->per_row) * p->x_row) return 0;
+    if (pe->op == CC_EW_HC_APPLY ? !b : (((pe->flags & 1) && !b) || ((pe->flags & 2) && !cb) || ((pe->flags & 4) && (pe->flags & 2) && !e)))
+        return 0;
+    const int S = p->nseg / p->per_row, I = p->y_row;
+    if (S > BD_GEMV_MAX_S || I % 32) return 0;
+    cudaStream_t st = (cudaStream_t)stream;
+    BdXqHeld *h = nullptr;
+    uint4 *gq = (uint4 *)bd_xq_scratch(st, bd_x_bytes(I, S), &h);
+    if (!gq || !h) return 0;
+    coli_launch(cc_apply_norm_q_k, dim3((unsigned)p->nseg), 256, 0, st, hy, a, b, cb, e, *pe, w, y, *p, gq, S);
+    if (!cuda_ok(cudaGetLastError(), "apply, norm and quantization launch")) { *h = {nullptr, 0, 0}; return 0; }
+    *h = {y, S, I};
+    return 1;
+}
 /* the chain's norm_half: the stream's f16 scratch for S rows of I floats at x, recorded as x's copy for the next f16 GEMM
  * of x (the caller writes the copy before it, on the stream); NULL where there is none */
 extern "C" void *coli_cuda_hcm_x_publish(void *stream, const float *x, int S, int I) {
