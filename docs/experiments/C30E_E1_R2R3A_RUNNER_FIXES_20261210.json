@@ -1,0 +1,40 @@
+{
+  "E1_qualified": false,
+  "authority": "Focused cache-runner corrections after f9371d8b (2026-12-10): model-free only, no rebuild/launch/qwen36.c/observer/threshold change. Stop for review.",
+  "base_commit": "f9371d8b",
+  "corrections": {
+    "1_freshness": "load_readiness(next_run_id=...) validates immutable spec/binary/snapshot/prefix/env identities for all ten specs with fresh=False; capture freshness enforced only for next_run_id (run_target peeks the supplied spec run_id).",
+    "2_warm_admission": "prelaunch_problems(warm) now requires ledger arm status=valid, verdict and manifest valid is True (no status field), run_id match, verdict sha256 == ledger verdict_sha256, manifest==verdict, and recorded cache_after exactly equals live cache inventory (name/sha256/bytes).",
+    "3_ordinal": "next_arm_problems(): entry/spec order must equal count of valid settled ledger arms, checked under campaign lock before freeze/launch.",
+    "4_anchor_and_due": "readiness_anchor_problems() requires sha256(readiness file) == readiness.sha256 in committed C30E_E1_R2R3A_READINESS_V2_20261210.json (enforced in run and finalize); due_comparison_problems() refuses launch while any comparison with both arms settled is missing/unequal/unbound."
+  },
+  "historical_suite_rerun": false,
+  "lifecycle_control": {
+    "checks": [
+      "readiness anchored to reviewed sha256",
+      "unanchored readiness mutation rejected",
+      "real v2 readiness matches independently reviewed sha256",
+      "completed cold arms do not block next arm readiness",
+      "freshness still enforced for the next unexecuted arm",
+      "next ordinal equals settled count (2)",
+      "skipped ordinal rejected",
+      "missing due comparisons block next launch",
+      "completed due comparisons permit next launch",
+      "warm spec valid",
+      "valid cold source permits warm admission",
+      "valid=false source rejected for warm admission"
+    ],
+    "path": "c/tools/c30e_e1_cache_lifecycle_control.py",
+    "real_readiness_anchor": "verified: real v2 readiness sha256 matches reviewed record",
+    "result": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-preparation-20261210/lifecycle-v1/result.json",
+    "result_sha256": "c6dbace7fbd2d4be385c326281e43722534dfc88bb3daf0e7b2b784009498d60",
+    "valid": true
+  },
+  "model_launches": 0,
+  "next_step": "independent review; execution still requires separate authorization",
+  "preserved": {
+    "diagnostic_binaries": "unchanged (build-v2 hashes in V2 record)",
+    "spec_identities": "unchanged ten-spec manifest sha256 5e33e71e3170d4d215f115c4dd13b513d62fbee72a97405df0ffb1cbee868bdf"
+  },
+  "target_arms_executed": 0
+}

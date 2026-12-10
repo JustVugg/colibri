@@ -51,6 +51,8 @@ ORDER = ["cold_off", "cold_on", "cold_on", "warm_on", "warm_on"]
 KIND_SUFFIX = ["cold-off", "cold-on-1", "cold-on-2", "warm-on-1", "warm-on-2"]
 READINESS_CONTRACT = "r2r3a-ten-spec-readiness-v1"
 TARGET_POLICY_CONTRACT = "relaxed-pressure-aware-target-v1"
+REVIEWED_READINESS_RECORD = (REPO / "docs" / "experiments"
+                             / "C30E_E1_R2R3A_READINESS_V2_20261210.json")
 
 
 def capture_spec(checkpoint, end, rows, route_rows):
@@ -319,8 +321,56 @@ def comparison_pairs():
     return pairs
 
 
-def load_readiness(path, fresh=True):
-    """Bind execution to the reviewed ten-spec manifest, not to a supplied spec."""
+def reviewed_readiness_sha256(record_path=None):
+    """Independently reviewed readiness SHA-256 from the committed V2 record."""
+    doc = json.loads(Path(record_path or REVIEWED_READINESS_RECORD).read_text())
+    return doc["readiness"]["sha256"]
+
+
+def readiness_anchor_problems(path, record_path=None):
+    """Anchor a readiness file to the reviewed V2 record hash."""
+    try:
+        expected = reviewed_readiness_sha256(record_path)
+    except (OSError, ValueError, KeyError, TypeError):
+        return ["reviewed readiness record unreadable"]
+    if sha256(path) != expected:
+        return ["readiness sha256 not anchored to reviewed record"]
+    return []
+
+
+def next_arm_problems(ledger, order):
+    """Next arm ordinal must equal the number of previously settled arms."""
+    settled = sum(1 for a in ledger.get("arms", []) if a.get("status") == "valid")
+    if order != settled:
+        return ["next arm ordinal != settled arm count"]
+    return []
+
+
+def due_comparison_problems(root, ledger):
+    """Every comparison whose both arms are settled must be complete/valid."""
+    settled = {a["run_id"] for a in ledger.get("arms", []) if a.get("status") == "valid"}
+    comparisons = ledger.get("comparisons") or {}
+    problems = []
+    for label, a_run, _ak, b_run, _bk, _routes in comparison_pairs():
+        if a_run not in settled or b_run not in settled:
+            continue
+        item = comparisons.get(label)
+        if not isinstance(item, dict) or item.get("equal") is not True:
+            problems.append("due comparison missing or unequal:" + label)
+            continue
+        report = Path(root) / "comparisons" / f"{label}.json"
+        if not report.is_file() or sha256(report) != item.get("report_sha256"):
+            problems.append("due comparison report not hash-bound:" + label)
+    return problems
+
+
+def load_readiness(path, next_run_id=None, **_legacy):
+    """Bind execution to the reviewed ten-spec manifest, not to a supplied spec.
+
+    Immutable identities are validated for all ten specs. Capture freshness
+    is enforced only for ``next_run_id`` (the next unexecuted arm); completed
+    arms legitimately have capture files present.
+    """
     doc = json.loads(Path(path).read_text())
     root = Path(doc["evidence_root"]).resolve()
     seq = expected_sequence()
@@ -363,7 +413,7 @@ def load_readiness(path, fresh=True):
         except (OSError, ValueError):
             problems.append(f"readiness spec unreadable {want['run_id']}")
             continue
-        core, errors = validate_spec(spec, fresh=fresh)
+        core, errors = validate_spec(spec, fresh=(want["run_id"] == next_run_id))
         if errors or core is None:
             problems.append(f"readiness spec invalid {want['run_id']}")
             continue
@@ -439,7 +489,7 @@ def freeze_target_policy(ledger, persist):
     return gate, decision
 
 
-def prelaunch_problems(spec, core, outdir, readiness):
+def prelaunch_problems(spec, core, outdir, readiness, ledger=None):
     """Everything that can block a launch is checked before run_monitored."""
     problems = []
     rid = core["run_id"]
@@ -482,13 +532,27 @@ def prelaunch_problems(spec, core, outdir, readiness):
             problems.append("warm cache ownership not singular")
         else:
             manifest_path = root / "arms" / source / "manifest.json"
+            verdict_path = root / "arms" / source / "verdict.json"
             try:
                 source_manifest = json.loads(manifest_path.read_text())
-                expected_inv = [(c["name"], c["sha256"]) for c in source_manifest["cache_after"]]
-                if (source_manifest.get("status") != "valid" or source_manifest.get("run_id") != source
-                        or [(c["name"], c["sha256"]) for c in inventory] != expected_inv):
+                source_verdict = json.loads(verdict_path.read_text())
+                ledger_arm = next((a for a in (ledger or {}).get("arms", [])
+                                   if a.get("run_id") == source), None)
+                expected_inv = [(c["name"], c["sha256"])
+                                for c in source_verdict["cache_after"]]
+                if (ledger_arm is None or ledger_arm.get("status") != "valid"
+                        or source_verdict.get("valid") is not True
+                        or source_manifest.get("valid") is not True
+                        or source_verdict.get("run_id") != source
+                        or source_manifest.get("run_id") != source
+                        or sha256(verdict_path) != ledger_arm.get("verdict_sha256")
+                        or source_manifest != source_verdict
+                        or [(c["name"], c["sha256"]) for c in inventory] != expected_inv
+                        or [(c["name"], c["sha256"], c["bytes"])
+                            for c in source_verdict["cache_after"]]
+                        != [(c["name"], c["sha256"], c["bytes"]) for c in inventory]):
                     problems.append("warm cache object not bound to source")
-            except (OSError, ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError, StopIteration):
                 problems.append("warm cache source unbound")
     else:
         if cache_dir.name != rid or inventory:
@@ -576,7 +640,7 @@ def run_arm(spec, core, outdir, campaign, ledger_path, gate, ledger, readiness):
         return 0
 
     # Phase 1: no process may be spawned if any of this fails.
-    problems = prelaunch_problems(spec, core, outdir, readiness)
+    problems = prelaunch_problems(spec, core, outdir, readiness, ledger=ledger)
     if problems:
         return finish()
 
@@ -668,7 +732,15 @@ def run_arm(spec, core, outdir, campaign, ledger_path, gate, ledger, readiness):
 def run_target(args):
     if not args.target_authorized:
         args.parser.error("target execution requires a separate --target-authorized decision")
-    readiness, rproblems = load_readiness(args.readiness)
+    anchor = readiness_anchor_problems(args.readiness)
+    if anchor:
+        print("READINESS REFUSED: " + "; ".join(anchor), file=sys.stderr)
+        return 2
+    try:
+        next_run_id = json.loads(args.spec.read_text()).get("run_id")
+    except (OSError, ValueError, AttributeError):
+        next_run_id = None
+    readiness, rproblems = load_readiness(args.readiness, next_run_id=next_run_id)
     if rproblems:
         print("READINESS REFUSED: " + "; ".join(rproblems), file=sys.stderr)
         return 2
@@ -714,6 +786,15 @@ def run_target(args):
                     or sha256(verdict) != arm.get("verdict_sha256")):
                 print("CAMPAIGN REFUSED: prior arm verdict not hash-bound", file=sys.stderr)
                 return 2
+        if (next_arm_problems(ledger, entry["order"])
+                or next_arm_problems(ledger, spec["order"])):
+            print("CAMPAIGN REFUSED: next arm ordinal != settled arm count", file=sys.stderr)
+            return 2
+        due = due_comparison_problems(campaign.parent, ledger)
+        if due:
+            print("CAMPAIGN REFUSED: previously due comparisons incomplete: "
+                  + "; ".join(due), file=sys.stderr)
+            return 2
         problem = campaign_decision(
             ledger, identity, core["run_id"], outdir,
             dependency={"requires_all": spec["requires_all"]} if spec["requires_all"] else None)
@@ -782,7 +863,11 @@ def finalize_problems(root, ledger, readiness):
 
 def finalize(args):
     root = args.evidence_root.resolve()
-    readiness, rproblems = load_readiness(args.readiness, fresh=False)
+    anchor = readiness_anchor_problems(args.readiness)
+    if anchor:
+        print("READINESS REFUSED: " + "; ".join(anchor), file=sys.stderr)
+        return 2
+    readiness, rproblems = load_readiness(args.readiness)
     if rproblems:
         print("READINESS REFUSED: " + "; ".join(rproblems), file=sys.stderr)
         return 2
