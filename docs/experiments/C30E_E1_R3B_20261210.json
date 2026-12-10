@@ -1,0 +1,62 @@
+{
+  "authority": "separately authorized R3b only (2026-12-10); R2/R3a/R4/E2/C31 remain unauthorized",
+  "E1_qualified": false,
+  "production_privacy_qualified_for_tested_boundaries": true,
+  "model_launches": 0,
+  "live_server_started": false,
+  "real_credentials_used": false,
+  "inference_mathematics_changes": false,
+  "historical_evidence_modified": false,
+  "executions": {
+    "budget": "one bounded model-free privacy qualification execution",
+    "performed": [
+      {
+        "run": "r3b-privacy-v1",
+        "valid": false,
+        "head": "37da2c3b",
+        "outcome": "production-sink PASS and qualification-writer PASS; process-evidence FAIL because the test's copied-system-binary dummy was SIGKILLed (AMFI) before the serializer was exercised. Production/tool input hashes identical to v2; only the test harness dummy construction changed afterwards."
+      },
+      {
+        "run": "r3b-privacy-v2",
+        "valid": true,
+        "head": "d53a0846",
+        "outcome": "all sections PASS with a compiled native dummy sleeper"
+      }
+    ],
+    "disclosure": "Two executions were performed because the v1 harness dummy never reached the serializer assertion; v1 is preserved unchanged as a failed run and v2 is the first effective process-evidence qualification. No production code changed between the runs."
+  },
+  "evidence_root": "/Users/creemac/colibri/c30e-e1-evidence",
+  "changes": {
+    "c/openai_server.py": "with_timings now delegates to _build_request_timings/_append_timings_log; _timings_egress admits only exact numeric field names (fixed list plus exec_<19 regions>_<9 metrics> matching q36_exec_emit, plus exec_profile), finite values (explicit None kept for allowlisted fields), and fixed prefix_reuse_source/miss enums; persisted record validates completion_tokens as a non-negative int or null and writes with allow_nan=False; unknown fields/bad types/nonfinite values dropped; legitimate computed/copied numeric telemetry and API timings/response shapes preserved",
+    "researchLogs/logs/colibri-c12-workloads/c30d_workload.py": "persisted entries no longer contain content/reasoning/request/reply (counts, sha256 artifact identities, fixed finish enum, sanitized fixed-key numeric usage and wall time only); HTTP errors print only the status code, transport errors a fixed code, response bodies never read or printed; --dry-run no longer prints prompt text; API key preferentially read from an inherited fd (--api-key-fd), legacy --api-key retained for compatibility",
+    "c/tools/c30e_e1_supervised_runner.py": "stale_processes() records pid,ppid,etime,comm instead of the raw command line",
+    "c/tools/c30e_e1_build_gated.py": "stale() likewise records comm, not command",
+    "c/tools/c30e_e1_resource_runner.py": "admission process check likewise records comm, not command"
+  },
+  "qualification_v2": {
+    "lines": [
+      "R3B production-sink PASS",
+      "R3B qualification-writer PASS",
+      "R3B process-evidence PASS",
+      "R3B all PASS"
+    ],
+    "admission_free_pct": 82,
+    "admission_swap_mib": 0.0,
+    "scope": "actual _build_request_timings/_append_timings_log sink (canary keys/values, inf/nan/bool/string numbers, free-string reuse miss dropped; required numeric telemetry and computed timings preserved; bad completion count nulled; I/O failure silent); actual c30d_workload.main() over stubbed transport (success persists no payload and sanitizes usage; HTTP 503 and transport failures emit fixed codes only; fd secret channel verified in-memory; dry-run prints no prompt); actual stale_processes()/stale() serializers against a live compiled dummy whose argv carried a canary (comm-only evidence, canary absent, dummy found and terminated)"
+  },
+  "not_claimed": [
+    "historical r2/desktop evidence retroactively sanitized (unchanged; owner credential rotation remains a separate action)",
+    "convenience launcher scripts changed (explicitly out of scope)",
+    "engine-side STAT-line parser exec_* acceptance narrowed (egress allowlist is the enforced boundary; parser remains numeric-only)",
+    "production API error response bodies altered (legitimate responses preserved)",
+    "R3a candidate accounting, R2 restoration, or any full-model behaviour"
+  ],
+  "artifacts_sha256": {
+    "r3b-privacy-20261210/r3b-privacy-v1/result.json": "3e5a7f628695567c498b4e3b9b67e9b045cc52f599cbe156e4647da2d27e004e",
+    "r3b-privacy-20261210/r3b-privacy-v1/fixture.log": "0db1cffbf29a65918a05376715e725ec8d2acad9c21c9e3eca58737150527701",
+    "r3b-privacy-20261210/r3b-privacy-v1/memory.jsonl": "4449ca1a21930b9cf1107549b900ce1ff2f14faf0268bd092c1ca29cbf1768d9",
+    "r3b-privacy-20261210/r3b-privacy-v2/result.json": "8252738d21f9d43fff7f8e70264d50e086964c2b047298e5456e26bd21c00671",
+    "r3b-privacy-20261210/r3b-privacy-v2/fixture.log": "ddcd5091fb82d5ab8fd124a8bb30db2c36441186788060fae8a71738f5f3bdf4",
+    "r3b-privacy-20261210/r3b-privacy-v2/memory.jsonl": "84a28da7e55bfca9faeadcc7e47b955e2e6e4258427b216d6ae4a7aac470ce71"
+  }
+}

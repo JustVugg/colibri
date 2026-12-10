@@ -19,6 +19,9 @@ and proposed-execution descriptions retained below:
 - [R1a/R1b execution binding](C30E_E1_R1_20261210.json): separately authorized
   2026-12-10 execution of the two model-free fixtures below (one each, both
   valid, zero model launches). No other proposal row is authorized by this.
+- [R3b production privacy binding](C30E_E1_R3B_20261210.json): separately
+  authorized 2026-12-10 egress corrections and model-free qualification
+  (v1 harness failure preserved, v2 valid). R2/R3a/R4 remain unauthorized.
 
 ### Current eight-row acceptance matrix
 
@@ -34,7 +37,7 @@ authorization. Evidence IDs resolve in the offline review.
 | 4 | Correct cold continuation; separately matched restoration/transactions | P2 cold end192 plus four shared-prefix KV comparisons; V5 shared-prefix consistency; historical within-backend position-34 settlement only | **Accepted bounded cold continuation consistency; restored-cache execution uncovered** | R2 proposes only a new cache-specific cold/store→restore→continuation experiment. Full speculative transaction coverage needs explicit ordinary-profile exclusion or its own safe authorization, not a gate bypass |
 | 5 | Real CPU path; Metal registration→submission→Completed→publication→consumer, per-phase conservation, positive gathered D3 and no prohibited fallback | C2 accepted `8ae111e2`/v6 binding; P2 manifests/execution JSON; V5 execution on C1; F1/F2 final-source same-link controls | **Accepted D1–D4 ordinary pinned path, including gathered D3** | Does not qualify optional layer-wide fusion, GPU down/KV, qpack dispatch, alternate families or real driver faults |
 | 6 | Mapping/owner retention, typed fallback terminal conservation, retirement, owned cleanup; no early release or surviving child | F1/F2 exact candidate source; F3–F5 exact backend/result ABI, reconstructed earlier caller sources; accepted process-owned mapping contract; P2 verified normal/observer cleanup | **Accepted exercised scopes; historical failures preserved** | R1b executed 2026-12-10: the combined terminal fixture rebuilt against the current candidate caller/backend reproduced the exact dense 1/0, second-GEMV 2/1, later-chunk 130/128 and standalone-GEMM 0/0 CPU/discarded counts with once-only releases and coherent metadata, superseding the source-delta caveat for these slices. Shared/off-profile rows still require explicit dispositions; actual driver Error remains untested/fail closed |
-| 7 | Accurate phase/envelope accounting, fail-closed resource/campaign controls, privacy and provenance | S1 corrected native-pressure contract and cleanup; P2 eight-entry ledger and import provenance; D1 historical r2 42+15 checks; A1 read-only 35 source checks and 15 retained runtime assertions | **Supervision/cleanup accepted; C30d source applicability established; candidate runtime ledger pending; production privacy failed/unqualified** | No `Q36_EXEC_PROFILE=1` runtime data in V5/P2. R2/R3 bind ordinary OMP=1/Metal accounting, no-double-count and privacy. No claim of new 57/57 qualification or multi-worker/verify coverage |
+| 7 | Accurate phase/envelope accounting, fail-closed resource/campaign controls, privacy and provenance | S1 corrected native-pressure contract and cleanup; P2 eight-entry ledger and import provenance; D1 historical r2 42+15 checks; A1 read-only 35 source checks and 15 retained runtime assertions; R3b executed 2026-12-10 ([binding](C30E_E1_R3B_20261210.json)): production timings egress allowlist (exact fields/regions×metrics, finite numerics, fixed reuse enums), qualification workload persists no payload and prints no HTTP bodies, fd secret channel, comm-only process evidence — v2 valid, v1 failed harness run preserved | **Supervision/cleanup accepted; C30d source applicability established; candidate runtime ledger pending; production privacy qualified for the tested egress boundaries** | No `Q36_EXEC_PROFILE=1` runtime data in V5/P2; R3a (unauthorized) binds ordinary OMP=1/Metal accounting. No claim of new 57/57 qualification or multi-worker/verify coverage. Historical private evidence unchanged; convenience launchers unchanged; owner credential rotation remains separate |
 | 8 | Preserve independent numerical observations; distinguish diagnostics from a signed equivalence claim | Retained reference CPU repeats and full-row comparisons; O1 selected native arithmetic; V5/P2 evaluated per backend | **Reference evidence accepted; equivalence remains research** | No full-graph bound or automatic same-token/state rule adopted. Unexplained concrete native defects still disqualify; a new full-model reference is not proposed |
 
 ### Remaining scope decisions and stopping boundary
@@ -46,9 +49,11 @@ authorization. Evidence IDs resolve in the offline review.
 - **Outstanding:** general native mathematical claims beyond R1a's named
   exact cases; actual full-model cache restoration (R2, unauthorized);
   upper-context scope (R4 deferred to E4 by decision, no maximum-context
-  claim); C30d runtime applicability; production privacy; exact
+  claim); C30d runtime applicability (R3a, unauthorized); exact
   shared/off-profile safety and speculative-scope dispositions (speculation
-  remains disabled).
+  remains disabled). Production privacy egress is qualified for the R3b
+  tested boundaries; the production caller cold-reset ordering question is
+  retained for R2 preparation.
   Every such item is explicitly mapped in the offline review and finite
   proposal. Current source/build binding does not qualify a future changed
   cache/privacy/accounting diagnostic build.
@@ -58,10 +63,11 @@ authorization. Evidence IDs resolve in the offline review.
   demonstrated inference defect. Original ledgers, locks and verdicts stay
   unchanged; a later successful campaign does not convert them into passes.
 
-**Authority after R1:** R1a/R1b were executed under separate authorization
-(one model-free execution each; see the R1 binding). No further launch,
-service, implementation, rebuild, supervisor change, cache implementation,
-threshold change, E2 or C31 is authorized. R2/R3/R4 remain unauthorized.
+**Authority after R1/R3b:** R1a/R1b and R3b were executed under separate
+authorizations (see the R1 and R3b bindings; the R3b v1 harness failure and
+v2 pass are both preserved there). No further launch, service,
+implementation, rebuild, supervisor change, cache implementation, threshold
+change, E2 or C31 is authorized. R2/R3a/R4 remain unauthorized.
 Stop for independent review; E1 remains unqualified.
 
 ---

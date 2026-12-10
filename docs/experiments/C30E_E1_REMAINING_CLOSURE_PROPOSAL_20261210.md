@@ -9,6 +9,13 @@ fixture gate; see the [R1 binding](C30E_E1_R1_20261210.json) and the
 consolidated ledger. Production inference source was not changed. R2, R3 and
 R4 remain unauthorized; R4 is deferred to E4 by decision.
 
+**R3b execution status (2026-12-10):** the §3.2 egress corrections were
+implemented at the production timings sink, the C30d qualification workload
+writer/error paths and the active process-evidence serializers, and
+qualified model-free with synthetic canaries (v1 harness-dummy failure
+preserved; v2 valid — see the [R3b binding](C30E_E1_R3B_20261210.json)).
+R3a, R2 and R4 remain unauthorized.
+
 The [current ledger](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md) and
 [offline applicability review](C30E_E1_OFFLINE_CLOSURE_REVIEW_20261210.md)
 define what is already answered. V5's 12 arms and P2's accepted eight entries
