@@ -1161,6 +1161,8 @@ static void q38_df_attach(Model *m) {
     if (m->mtp) fprintf(stderr, "[dflash] the drafter drafts, the MTP head stays off\n");
     df_load(&g_q38_df, dir, m->c.hidden, m->c.vocab, ch->dev, lm, q38_df_embed, m, m->c.layers,
             m->c.qwen4_moe ? m->c.layers : 0);
+    if (m->c.qwen4_moe && g_q38_df.on && g_q38_df.select)
+        g_q38_df.selector_confidence = q38_env_bool("Q38_DFLASH_SELECTOR_CONFIDENCE", 0);
 }
 #else
 static int q38_df_on(void) { return 0; }
