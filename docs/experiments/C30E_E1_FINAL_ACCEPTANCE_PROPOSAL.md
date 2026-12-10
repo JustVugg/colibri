@@ -1,6 +1,16 @@
 # C30e E1 — proposed final native acceptance matrix (for independent review)
 
-**Latest bounded recovery disposition (2026-12-09):** cross-campaign reuse
+**Latest clean-host disposition (2026-12-10):** two newly qualified CPU
+prefill observations were independently revalidated and imported; all six
+authorized fresh arms passed under the unchanged corrected relaxed contract.
+Both Metal prefill and both backend end192 repeat pairs are byte-exact;
+all four within-backend shared 64-position KV comparisons pass. Both older
+aborted campaigns remain unchanged. See
+[clean-host recovery evidence and binding](C30E_E1_CLEANHOST_20261210.md).
+Execution is complete and stopped for independent review; **E1 remains
+unqualified pending its other outstanding obligations**.
+
+**Previous bounded recovery disposition (2026-12-09):** cross-campaign reuse
 was refused on retained evidence; fresh Option B stopped after two valid CPU
 prefill arms and a failed Metal prefill r1 at the unchanged sustained-WARN
 gate. Five further arms were not launched; end192/shared-KV checks remain
