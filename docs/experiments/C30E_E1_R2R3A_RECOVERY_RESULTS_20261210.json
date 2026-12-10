@@ -1,0 +1,83 @@
+{
+  "E1_qualified": false,
+  "arms": {
+    "comparisons_completed": 0,
+    "imported_valid": 1,
+    "new_launches": 1,
+    "new_valid": 0,
+    "valid_entries": 1
+  },
+  "artifacts_sha256": {
+    "arms/r2r3a-cpu-cold-off/verdict.json": "d35779d581bf08dbfedba32c0e95b403672298ed24e420e9f6708052f3e5bc67",
+    "arms/r2r3a-cpu-cold-on-1/arm.log": "3353f709576edf03e3ecfc1d7098b356e578cc9aba1e2fd36ecdad3d5a5efc5d",
+    "arms/r2r3a-cpu-cold-on-1/captures/end65.bin": "b04326fddeb3c1a83d009efc8eaddfccc9fb58d5ec98791c6536391202ab9a5a",
+    "arms/r2r3a-cpu-cold-on-1/captures/end66.bin": "a7d1e7fbd738d1e225cac0d4b54f2c43398015d5c343c5fa1e352353dcf1d2bb",
+    "arms/r2r3a-cpu-cold-on-1/captures/pre.bin": "5bb30234e0750f842a01fe5d2913490a5b9fb3d00cdcbe2b5a13a17f6eca66cc",
+    "arms/r2r3a-cpu-cold-on-1/manifest.json": "68727c3f96cfc4e2e28ba5dda1e6e38fba889ea2578fadc8ae47015115fe9cd5",
+    "arms/r2r3a-cpu-cold-on-1/memory.jsonl": "4dea77030e85e7a2c9fb692ccfa59057de23c62c3e33e0979f5b89968b092139",
+    "arms/r2r3a-cpu-cold-on-1/verdict.json": "68727c3f96cfc4e2e28ba5dda1e6e38fba889ea2578fadc8ae47015115fe9cd5",
+    "campaign-recovery/campaign.json": "800a930de119ffce7ba0214d19738f0a27355f1126a59a72cda88d970bc5805b",
+    "campaign-recovery/imported-r2r3a-cpu-cold-off-verdict.json": "880580df7a5558e79a3a4d9a2f47966a2029650c4584b5bf25cc4c235f8b7f77",
+    "campaign/campaign.json": "8647fa217facb8c77ea9520ca964f85f7c2bd02e30d993e7e21dbe34e09a0de1",
+    "recovery-manifest.json": "5ef03f44ca434f0b7f3eb80ad8a9491f1455ad2aaccf81f096d30d08162930c3"
+  },
+  "authority": "Conditional recovery authorization (2026-12-10): one retained arm + nine new launches; hard stop on first mandatory failure, no retries/repairs.",
+  "base_commit": "45dd2348",
+  "failure": {
+    "accounting": {
+      "count_problems": [
+        "unexpected_count:pre_moe_whole"
+      ],
+      "coverage_problems": [
+        "missing:pre_moe",
+        "missing:pre_moe_hold",
+        "missing:pre_moe_whole",
+        "verify_region_present:verify_moe",
+        "verify_region_present:verify_moe_hold",
+        "verify_region_present:verify_moe_whole"
+      ],
+      "failed_checks": [
+        "mandatory_region_coverage",
+        "expected_region_counts",
+        "verify_absent_speculation_off"
+      ],
+      "pass": false
+    },
+    "captures_complete": {
+      "end65": true,
+      "end66": true,
+      "pre": true
+    },
+    "execution_qualified": true,
+    "ledger_aborted": true,
+    "order": 1,
+    "problems": [
+      "accounting reconciliation failed"
+    ],
+    "run_id": "r2r3a-cpu-cold-on-1"
+  },
+  "finalized": false,
+  "next_step": "independent review; any accounting-applicability correction or further execution requires separate authorization. E1 remains unqualified.",
+  "not_executed": [
+    "r2r3a-cpu-cold-on-2",
+    "r2r3a-cpu-warm-on-1",
+    "r2r3a-cpu-warm-on-2",
+    "r2r3a-metal-cold-off",
+    "r2r3a-metal-cold-on-1",
+    "r2r3a-metal-cold-on-2",
+    "r2r3a-metal-warm-on-1",
+    "r2r3a-metal-warm-on-2"
+  ],
+  "outcome": "STOPPED_FIRST_GATE_FAILURE",
+  "recovery_binding": {
+    "lifecycle_checks": "imported verdict hash-bound; next ordinal 1; no due comparisons before arm 1",
+    "original_campaign_preserved": {
+      "ledger_sha256": "8647fa217facb8c77ea9520ca964f85f7c2bd02e30d993e7e21dbe34e09a0de1",
+      "verdict_sha256": "d35779d581bf08dbfedba32c0e95b403672298ed24e420e9f6708052f3e5bc67"
+    },
+    "recovery_manifest_sha256": "5ef03f44ca434f0b7f3eb80ad8a9491f1455ad2aaccf81f096d30d08162930c3",
+    "recovery_verdict_sha256": "880580df7a5558e79a3a4d9a2f47966a2029650c4584b5bf25cc4c235f8b7f77",
+    "relocation": "only campaign ledger directory relocated to campaign-recovery; all spec computational fields, capture/cache paths and binaries identical to anchored readiness 5e33e71e...",
+    "retained_arm": "r2r3a-cpu-cold-off"
+  }
+}

@@ -44,6 +44,12 @@ and proposed-execution descriptions retained below:
   the retained arm revalidated offline, and a recovery proposal prepared —
   see the [R2/R3a recovery proposal](C30E_E1_R2R3A_RECOVERY_PROPOSAL_20261210.json)
   (retains arm 0, nine new launches if separately authorized).
+- [R2/R3a recovery execution result](C30E_E1_R2R3A_RECOVERY_RESULTS_20261210.json):
+  recovery was executed with arm 0 imported and stopped at the first new
+  mandatory failure (arm 1, cpu cold_on_1: accounting reconciliation —
+  mandatory pre_moe coverage missing / verify regions present); the
+  remaining eight arms were not executed and the campaign was not
+  finalized. E1 remains unqualified pending independent review.
 
 ### Current eight-row acceptance matrix
 

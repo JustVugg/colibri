@@ -729,6 +729,25 @@ def run_arm(spec, core, outdir, campaign, ledger_path, gate, ledger, readiness):
     return finish()
 
 
+def arm_verdict_ok(root, arm):
+    """Hash-bind a ledger arm; imported recovery arms bind their recovery verdict."""
+    if arm.get("status") != "valid":
+        return False
+    if arm.get("imported"):
+        path = Path(arm.get("recovery_verdict_path", ""))
+        if not path.is_file() or sha256(path) != arm.get("verdict_sha256"):
+            return False
+        try:
+            doc = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return False
+        return (doc.get("valid") is True and doc.get("imported") is True
+                and doc.get("run_id") == arm.get("run_id")
+                and doc.get("original_verdict_sha256") == arm.get("original_verdict_sha256"))
+    verdict = Path(root) / "arms" / str(arm.get("run_id")) / "verdict.json"
+    return verdict.is_file() and sha256(verdict) == arm.get("verdict_sha256")
+
+
 def run_target(args):
     if not args.target_authorized:
         args.parser.error("target execution requires a separate --target-authorized decision")
@@ -759,10 +778,18 @@ def run_target(args):
             or sha256(args.spec) != bound["spec_sha256"]):
         print("SPEC REFUSED: supplied spec is not the readiness-bound artifact", file=sys.stderr)
         return 2
-    campaign = Path(spec["campaign_dir"]).resolve()
-    canonical = Path(readiness["evidence_root"]).resolve() / "campaign"
-    if str(campaign) != str(canonical) or str(campaign) != str(args.campaign.resolve()):
-        args.parser.error("--campaign must be the readiness-bound canonical directory")
+    root = Path(readiness["evidence_root"]).resolve()
+    if getattr(args, "recovery", False):
+        # Recovery relocates only the campaign ledger directory; specs,
+        # capture/cache paths and all computational settings are unchanged.
+        campaign = (root / "campaign-recovery").resolve()
+        if str(campaign) != str(args.campaign.resolve()):
+            args.parser.error("--campaign must be the recovery campaign directory")
+    else:
+        campaign = Path(spec["campaign_dir"]).resolve()
+        canonical = root / "campaign"
+        if str(campaign) != str(canonical) or str(campaign) != str(args.campaign.resolve()):
+            args.parser.error("--campaign must be the readiness-bound canonical directory")
     target_runtime()
     outdir = campaign.parent / "arms" / core["run_id"]
     if os.path.lexists(outdir) and any(outdir.iterdir()):
@@ -781,9 +808,7 @@ def run_target(args):
             print("CAMPAIGN REFUSED: exact ten-arm order broken", file=sys.stderr)
             return 2
         for arm in ledger["arms"]:
-            verdict = campaign.parent / "arms" / arm["run_id"] / "verdict.json"
-            if (arm.get("status") != "valid" or not verdict.is_file()
-                    or sha256(verdict) != arm.get("verdict_sha256")):
+            if not arm_verdict_ok(campaign.parent, arm):
                 print("CAMPAIGN REFUSED: prior arm verdict not hash-bound", file=sys.stderr)
                 return 2
         if (next_arm_problems(ledger, entry["order"])
@@ -835,9 +860,7 @@ def finalize_problems(root, ledger, readiness):
         problems.append("ledger order differs from reviewed manifest")
     for arm in arms:
         rid = arm.get("run_id")
-        verdict = root / "arms" / str(rid) / "verdict.json"
-        if arm.get("status") != "valid" or not verdict.is_file() \
-                or sha256(verdict) != arm.get("verdict_sha256"):
+        if not arm_verdict_ok(root, arm):
             problems.append("arm not valid or not hash-bound:" + str(rid))
     bound = {a["run_id"]: a for a in readiness["arms"]}
     for arm in arms:
@@ -871,7 +894,7 @@ def finalize(args):
     if rproblems:
         print("READINESS REFUSED: " + "; ".join(rproblems), file=sys.stderr)
         return 2
-    campaign = root / "campaign"
+    campaign = root / ("campaign-recovery" if getattr(args, "recovery", False) else "campaign")
     ledger_path, _ = campaign_files(campaign)
     if not ledger_path.is_file():
         print("FINALIZE REFUSED: no campaign ledger", file=sys.stderr)
@@ -915,10 +938,12 @@ def main():
     p.add_argument("--campaign", type=Path, required=True)
     p.add_argument("--readiness", type=Path, required=True)
     p.add_argument("--target-authorized", action="store_true")
+    p.add_argument("--recovery", action="store_true")
     p.set_defaults(parser=ap, func=run_target)
     p = sub.add_parser("finalize")
     p.add_argument("--evidence-root", type=Path, required=True)
     p.add_argument("--readiness", type=Path, required=True)
+    p.add_argument("--recovery", action="store_true")
     p.set_defaults(parser=ap, func=finalize)
     args = ap.parse_args()
     return args.func(args)
