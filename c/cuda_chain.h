@@ -676,6 +676,12 @@ typedef struct ColiCudaChainOps {
     /* norm_rope: norm of x into y, then rope of y (pr's segments the norm's), then with f16 each value of y's segments rounded to
      * float16 (CC_EW_F16), one launch with the same bits; 1 done, -1 not taken (the caller's calls), 0 a failure */
     int (*norm_rope)(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p, CcBuf *cs, const CcRope *pr, int f16);
+    /* kv_store: an attention step's new rows where they go, one launch: k's and v's regions rg (nr each) into the caches kc and
+     * vc (float16 with half, else floats), k and v whole (nkv floats) into kvd at ko and vo, ip's regions ri (ni) into kvd; with
+     * r16 v's values rounded to float16 first (CC_EW_F16, v too), k's already so. The same values as cc_ew's rounding,
+     * cc_copy_regions(_h) and cc_copy; 1 done, -1 not taken (the caller's calls), 0 a failure */
+    int (*kv_store)(CcBuf *k, CcBuf *v, CcBuf *kc, CcBuf *vc, int half, const CcRegion *rg, int nr, CcBuf *kvd, size_t ko, size_t vo,
+                    size_t nkv, CcBuf *ip, const CcRegion *ri, int ni, int r16);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -757,6 +763,12 @@ static inline int cc_apply_norm_q(CcBuf *y, CcBuf *a, CcBuf *b, CcBuf *cb, CcBuf
 static inline int cc_norm_rope(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p, CcBuf *cs, const CcRope *pr, int f16) {
     const ColiCudaChainOps *o = cc_ops();
     return o && o->size >= offsetof(ColiCudaChainOps, norm_rope) + sizeof o->norm_rope && o->norm_rope ? o->norm_rope(x, w, y, p, cs, pr, f16) : -1;
+}
+static inline int cc_kv_store(CcBuf *k, CcBuf *v, CcBuf *kc, CcBuf *vc, int half, const CcRegion *rg, int nr, CcBuf *kvd, size_t ko,
+                              size_t vo, size_t nkv, CcBuf *ip, const CcRegion *ri, int ni, int r16) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, kv_store) + sizeof o->kv_store && o->kv_store ?
+           o->kv_store(k, v, kc, vc, half, rg, nr, kvd, ko, vo, nkv, ip, ri, ni, r16) : -1;
 }
 static inline int cc_side_begin(void) { return cc_side_ready() ? cc_ops()->side_begin() : 0; }
 static inline int cc_side_end(void) { return cc_side_ready() ? cc_ops()->side_end() : 1; }

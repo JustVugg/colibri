@@ -192,10 +192,12 @@ typedef struct {
     size_t dm_stage_size;                /* dm_stage's bytes */
     unsigned long long dm_staged; double dm_stage_bytes;
     unsigned long long lm_forwards;            /* prompts run layer by layer */
-    unsigned long long lazy_prompts, lazy_rows, lazy_back;
-    unsigned long long apply_norms;
-    CcBuf *sync_ps; unsigned long long sync_ones;
-    unsigned long long norm_ropes;             /* a decode step's attention norms with their rope in one launch (cc_norm_rope) */   /* q38cc_sync_one's copy of the state, in one pass */            /* hyper-connection applies done in the next norm's launch (cc_apply_norm_q) */   /* q38cc_streams_lazy: prompts, MTP rows read on the card, fetches */
+    unsigned long long lazy_prompts, lazy_rows, lazy_back;   /* q38cc_streams_lazy: prompts, MTP rows read on the card, fetches */
+    unsigned long long apply_norms;            /* hyper-connection applies done in the next norm's launch (cc_apply_norm_q) */
+    CcBuf *sync_ps; unsigned long long sync_ones;   /* q38cc_sync_one's copy of the state, in one pass */
+    unsigned long long norm_ropes;             /* a decode step's attention norms with their rope in one launch (cc_norm_rope) */
+    unsigned long long kv_stores;              /* an attention step's rows stored in one launch (cc_kv_store) */
+    double hg_t, hg_sum; unsigned long long hg_n;   /* a decode step's frame end, the host's time from it to the next step's frame */
     /* adaptive promotion (q38cc_promote_*): the tier's arena is the chain's (own) */
     int own, promo_rate, stage_dirty;
     char *ar_base; size_t ar_slot, ar_off_u, ar_off_d; int ar_n;
@@ -320,8 +322,15 @@ static int q38cc_rows_for_card(int dev) {
     const char *e = getenv("COLI_CUDA_CHAIN_ROWS");
     if (e && *e) return q38cc_rows_env();
     if (g_q38cc_rows_fit) return g_q38cc_rows_fit;   /* what q38cc_reserve_fit lowered the card's default to */
-    size_t fr = 0, tot = 0;
-    if (coli_cuda_mem_info(dev, &fr, &tot) && tot > 0) {
+    /* the card's size once: every step asks (a decode step three times), and cudaMemGetInfo took 20-47 us each on an
+     * RTX PRO 4000, between a token's pick and the next step's first launch */
+    static size_t tots[8];
+    size_t tot = dev >= 0 && dev < 8 ? tots[dev] : 0;
+    if (!tot) {
+        size_t fr = 0, t = 0;
+        if (coli_cuda_mem_info(dev, &fr, &t) && t > 0) { tot = t; if (dev >= 0 && dev < 8) tots[dev] = t; }
+    }
+    if (tot > 0) {
         if (tot <= ((size_t)9 << 30)) return 256;
         if (tot <= ((size_t)13 << 30)) return 512;
         if (tot <= ((size_t)17 << 30)) return 1024;
@@ -1497,19 +1506,27 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
     }
     ok = ok && (krope > 0 || cc_norm(ch->k, ch->prm, ch->k, &kn)) && (qrope > 0 || cc_norm(ch->q, ch->prm, ch->q, &qn)) &&
          (!half || ((krope > 0 || cc_rope(ch->k, ch->cs, &rk)) && (qrope > 0 || cc_rope(ch->q, ch->cs, &rq))));
-    if (ok && kv16) {
-        CcEw r = {CC_EW_F16, n * kvo, kvo, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
-        ok = (krope > 0 || cc_ew(ch->k, ch->k, NULL, NULL, NULL, &r)) && cc_ew(ch->v, ch->v, NULL, NULL, NULL, &r);
-    }
+    CcEw r16 = {CC_EW_F16, n * kvo, kvo, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
+    if (ok && kv16 && krope <= 0) ok = cc_ew(ch->k, ch->k, NULL, NULL, NULL, &r16);   /* k's rounding where its rope's launch did not */
     size_t ko = (size_t)ch->attn_ord[i] * q38cc_kv_stride(ch, c);
-    ok = ok && (ch->kvh ? cc_copy_regions_h(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions_h(ch->vc[i], ch->v, rg, n * KVH)
-                        : cc_copy_regions(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions(ch->vc[i], ch->v, rg, n * KVH)) &&
-         cc_copy(ch->kvd, ko, ch->k, 0, (size_t)n * kvo) &&
-         cc_copy(ch->kvd, ko + (size_t)ch->rows * kvo, ch->v, 0, (size_t)n * kvo) && cc_side_join();
-    if (ok) {   /* index keys back, compact: one copy over the rows (a copy a row filled the driver's queue while
-                 * a hybrid layer before held the stream, and the host waited on it before serving that layer) */
-        for (int s = 0; s < n; s++) ri[s] = (CcRegion){ko + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, (size_t)s * ipw + (size_t)IQ * ID, (size_t)ID};
-        ok = cc_copy_regions(ch->kvd, ch->ip, ri, n);
+    /* index keys back, compact: one copy over the rows (a copy a row filled the driver's queue while a hybrid layer before
+     * held the stream, and the host waited on it before serving that layer) */
+    for (int s = 0; s < n; s++) ri[s] = (CcRegion){ko + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, (size_t)s * ipw + (size_t)IQ * ID, (size_t)ID};
+    int kst = -1;   /* a decode step's or a verify's rows: v's rounding and the six copies in one launch (cc_kv_store), after the join */
+    if (ok && n <= 8) {
+        ok = cc_side_join();
+        kst = ok ? cc_kv_store(ch->k, ch->v, ch->kc[i], ch->vc[i], ch->kvh, rg, n * KVH, ch->kvd, ko, ko + (size_t)ch->rows * kvo,
+                               (size_t)n * kvo, ch->ip, ri, n, kv16) : -1;
+        if (kst == 0) ok = 0;
+        if (kst > 0) ch->kv_stores++;
+    }
+    if (ok && kst < 0) {
+        ok = (!kv16 || cc_ew(ch->v, ch->v, NULL, NULL, NULL, &r16)) &&
+             (ch->kvh ? cc_copy_regions_h(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions_h(ch->vc[i], ch->v, rg, n * KVH)
+                      : cc_copy_regions(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions(ch->vc[i], ch->v, rg, n * KVH)) &&
+             cc_copy(ch->kvd, ko, ch->k, 0, (size_t)n * kvo) &&
+             cc_copy(ch->kvd, ko + (size_t)ch->rows * kvo, ch->v, 0, (size_t)n * kvo) && cc_side_join() &&
+             cc_copy_regions(ch->kvd, ch->ip, ri, n);
     }
     free(rg); free(ri);
     if (!ok) return 0;
@@ -5674,6 +5691,11 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
             q38cc_srv_open(sv, (const volatile unsigned *)cc_ptr(ch->dm_dfl), (volatile unsigned *)cc_ptr(ch->dm_hfl),
                            (const float *)cc_ptr(ch->mixd), (float *)cc_ptr(ch->dm_hy));
         if (dm) cc_host_wait_arm(ch->dm_hfl);
+        if (ch->hg_t > 0) {   /* the host's time between a decode step's frame and this one */
+            const double g = now_s() - ch->hg_t;
+            if (n <= Q38CC_DM_ROWS && g < 0.004) { ch->hg_sum += g; ch->hg_n++; }   /* not a request's turn between them */
+            ch->hg_t = 0;
+        }
         if (!q38cc_frame_begin(ch) || !q38cc_hyper_in(ch, hyper_h + (size_t)c0 * W, n, W, g_q38cc_hyper_one) ||
             !(mx ? q38cc_mux_push(ch, m, c0, n) : q38cc_push_state(ch, m, pb))) goto lost;
         if (dm && q38cc_dm_tab(ch, n) == ch->dm_tabb && !q38cc_stage_from(ch, m, 0)) goto lost;   /* the first staged layer's copy */
@@ -5757,6 +5779,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
          * the experts the chain promotes, which land on their own (q38cc_promote_settle); a prompt
          * chunk's, everything (its stagings) */
         ok = ok && (n > Q38CC_DM_ROWS ? cc_finish() : cc_submit(1));
+        if (ok && n <= Q38CC_DM_ROWS) ch->hg_t = now_s();
         if (hs_used) ok = q38cc_hs_join(!ok) && ok;   /* the host-share thread's jobs, joined either way */
         if (ch->la) q38la_idle(ch->la);
         if (sv) { ok = q38cc_srv_close(sv, ok, ch->dm_seq) && ok; q38cc_srv_books(ch); sv = NULL; }
@@ -6065,6 +6088,11 @@ static void q38cc_report(Model *m) {
     if (ch->apply_norms)
         fprintf(stderr, "[chain] qwen38: %llu hyper-connection applies in the next norm's launch (COLI_CUDA_APPLY_NORM=0: apart)\n",
                 ch->apply_norms);
+    if (ch->hg_n)
+        fprintf(stderr, "[chain] qwen38: %llu decode steps after another, %.0f us of the host's between a frame's end and the next "
+                        "step's frame (the MTP head's drafts between them included)\n", ch->hg_n, ch->hg_sum / ch->hg_n * 1e6);
+    if (ch->kv_stores)
+        fprintf(stderr, "[chain] qwen38: %llu attention steps' new rows stored in one launch (COLI_CUDA_KV_STORE=0: six)\n", ch->kv_stores);
     if (ch->lazy_prompts)
         fprintf(stderr, "[chain] qwen38: %llu prompts' final streams kept on the card for the MTP head's %llu rows (%llu brought down after all; "
                         "COLI_CUDA_CHAIN_LAZY_STREAMS=0: every row down)\n", ch->lazy_prompts, ch->lazy_rows, ch->lazy_back);

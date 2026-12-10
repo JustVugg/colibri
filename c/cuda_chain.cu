@@ -3297,8 +3297,10 @@ __global__ static void __launch_bounds__(256) cc_route_256_k(const float *__rest
  * block's warp g at lane l), so each warp's max and sum are the same butterflies over the same lanes, taken in warp
  * order as the block's shared memory took them, and a pick is the largest value above NEG with the lowest expert on
  * a tie, as there: the same ids and weights, bit for bit, without a barrier (8 picks: 16 of them) */
-/* route_dup's form: one block of a warp a row; each row's picks into ids2 and w2 too and its nx floats of x into xd (the
- * host's), then, every row in, the word v at flag (cc_signal_k's fences) */
+/* route_dup's form: one block, warp s row s's picks, into ids2 and w2 too; the S rows of nx floats of x into xd (the
+ * host's) by every thread of the block, then, every row in, the word v at flag (cc_signal_k's fences). The rows' copy
+ * by its row's warp alone (64 loads a lane, a row of 2048) was most of a decode step's 7.6-9.0 us route on an RTX PRO
+ * 4000, the device's experts waiting behind it */
 __global__ static void __launch_bounds__(256) cc_route_256w_k(const float *__restrict__ l, const float *__restrict__ bias,
                                                              int *__restrict__ ids, float *__restrict__ w, CcRoute p,
                                                              int *__restrict__ ids2 = nullptr, float *__restrict__ w2 = nullptr,
@@ -3361,8 +3363,16 @@ __global__ static void __launch_bounds__(256) cc_route_256w_k(const float *__res
         w[p.w_off + s * p.w_row + lane] = xw * p.scale;
         if (ids2) { ids2[p.i_off + s * p.i_row + lane] = my_id; w2[p.w_off + s * p.w_row + lane] = xw * p.scale; }   /* route_dup's */
     }
-    if (xd) for (int k = lane; k < nx; k += 32) xd[(size_t)s * nx + k] = x[(size_t)s * nx + k];
     }   /* s < p.S */
+    if (xd) {   /* route_dup's one block: rows 0..S-1 */
+        const int tot = p.S * nx, nt = (int)blockDim.x;
+        if (!(tot & 3) && !((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(xd)) & 15)) {
+            const float4 *x4 = reinterpret_cast<const float4 *>(x);
+            float4 *d4 = reinterpret_cast<float4 *>(xd);
+            for (int k = (int)threadIdx.x; k < tot / 4; k += nt) d4[k] = x4[k];
+        } else
+            for (int k = (int)threadIdx.x; k < tot; k += nt) xd[k] = x[k];
+    }
     if (flag) {
         __threadfence_system();
         __syncthreads();
@@ -5441,7 +5451,9 @@ static int cc_route_dup(CcBuf *l, CcBuf *bias, CcBuf *ids, CcBuf *w, CcBuf *ids2
     cc_down_access(ids2); cc_down_access(w2);   /* as cc_copy's destination */
     if (xd) { cc_down_access(xd); (void)fp(x); }
     g_st.bytes_down += (size_t)p->S * p->K * 8 + (xd ? (size_t)p->S * nx * 4 : 0);
-    coli_launch(cc_route_256w_k, 1u, 32u * (unsigned)p->S, 0, c->stream, fp(l), fp(bias), (int *)fpw(ids), fpw(w), *p, (int *)ids2->d, w2->d,
+    static int wide = -1;   /* COLI_CUDA_ROUTE_COPY_WIDE=0: the rows' copy by each row's warp (a block of S warps) */
+    if (wide < 0) { const char *ew = getenv("COLI_CUDA_ROUTE_COPY_WIDE"); wide = !(ew && *ew == '0'); }
+    coli_launch(cc_route_256w_k, 1u, xd && wide ? 256u : 32u * (unsigned)p->S, 0, c->stream, fp(l), fp(bias), (int *)fpw(ids), fpw(w), *p, (int *)ids2->d, w2->d,
                 xd ? (const float *)x->d : (const float *)nullptr, xd ? xd->d : (float *)nullptr, xd ? nx : 0,
                 flag ? (volatile unsigned *)flag->d + word : (volatile unsigned *)nullptr, v);
     if (!launched(c, "route")) return 0;
@@ -5659,6 +5671,61 @@ static int cc_moe_sum_wait(CcBuf *tab, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *
     coli_launch(cc_moe_sum_wait_k, g, 256, 0, c->stream, (const CcExpert *)tab->d, (const int *)fp(ids), fp(w), fp(hid), fp(hy), fpw(y), *p,
                 (volatile unsigned *)flag->d + word, v, ns);
     return launched(c, "moe sum and wait") ? 1 : 0;
+}
+/* kv_store's launch: a block an item, its len floats from s to d; mode 1 and 3 each value rounded to float16 first
+ * (cc_f16_round, CC_EW_F16's), 2 and 3 stored as float16 (cc_copy_grid_h_k's __float2half_rn), 0 and 1 as floats */
+#define CC_KVS_MAX 64
+struct CcKvsItem { unsigned long long d, s; int len, mode; };
+struct CcKvsList { CcKvsItem it[CC_KVS_MAX]; };
+__global__ static void __launch_bounds__(256) cc_kv_store_k(CcKvsList L) {
+    COLI_PDL_WAIT();
+    const CcKvsItem t = L.it[blockIdx.x];
+    const float *src = reinterpret_cast<const float *>(t.s);
+    for (int j = threadIdx.x; j < t.len; j += 256) {
+        float x = src[j];
+        if (t.mode & 1) x = cc_f16_round(x);
+        if (t.mode & 2) reinterpret_cast<__half *>(t.d)[j] = __float2half_rn(x);
+        else reinterpret_cast<float *>(t.d)[j] = x;
+    }
+}
+/* kv_store: q38cc_attention's rows after their rope (v's rounding, the caches' regions, the host's copies of k and v, the
+ * index keys' regions), one launch where six were; v rounded in place too, and each reader of v rounds what it reads
+ * (the rounding of a rounded value is itself), so the items need no order. COLI_CUDA_KV_STORE=0: the six calls */
+static int cc_kv_store(CcBuf *k, CcBuf *v, CcBuf *kc, CcBuf *vc, int half, const CcRegion *rg, int nr, CcBuf *kvd, size_t ko, size_t vo,
+                       size_t nkv, CcBuf *ip, const CcRegion *ri, int ni, int r16) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_KV_STORE"); on = !(e && *e == '0'); }
+    if (!on) return -1;
+    CcCtx *c = live();   /* cc_copy_regions' ordering: the readbacks before it joined */
+    if (!c || c->device_profile || !k || !v || !kc || !vc || !kvd || !ip || !k->d || !v->d || !kc->d || !vc->d || !kvd->d || !ip->d ||
+        nr < 0 || ni < 0 || (nr && !rg) || (ni && !ri) || kc == k || vc == v || 2 * nr + 3 + ni > CC_KVS_MAX || nkv > 0x7fffffff)
+        return -1;
+    const size_t eb = half ? 2 : 4;
+    for (int i = 0; i < nr; i++)
+        if ((rg[i].dst + rg[i].n) * eb > kc->bytes || (rg[i].dst + rg[i].n) * eb > vc->bytes || (rg[i].src + rg[i].n) * 4 > k->bytes ||
+            (rg[i].src + rg[i].n) * 4 > v->bytes || rg[i].n > 0x7fffffff) return -1;
+    for (int i = 0; i < ni; i++)
+        if ((ri[i].dst + ri[i].n) * 4 > kvd->bytes || (ri[i].src + ri[i].n) * 4 > ip->bytes || ri[i].n > 0x7fffffff) return -1;
+    if ((ko + nkv) * 4 > kvd->bytes || (vo + nkv) * 4 > kvd->bytes || nkv * 4 > k->bytes || nkv * 4 > v->bytes) return -1;
+    CcKvsList L;
+    int n = 0;
+    auto add = [&](const void *d, const void *s_, size_t len, int mode) {
+        if (len) L.it[n++] = {(unsigned long long)(uintptr_t)d, (unsigned long long)(uintptr_t)s_, (int)len, mode};
+    };
+    char *kcd = reinterpret_cast<char *>(fpw(kc)), *vcd = reinterpret_cast<char *>(fpw(vc));
+    float *kd = fpw(kvd), *vd = fpw(v);
+    const float *ks = fp(k), *is = fp(ip);
+    cc_down_access(kvd);
+    for (int i = 0; i < nr; i++) add(kcd + rg[i].dst * eb, ks + rg[i].src, rg[i].n, half ? 2 : 0);
+    for (int i = 0; i < nr; i++) add(vcd + rg[i].dst * eb, vd + rg[i].src, rg[i].n, (half ? 2 : 0) | (r16 ? 1 : 0));
+    add(kd + ko, ks, nkv, 0);
+    add(kd + vo, vd, nkv, r16 ? 1 : 0);
+    for (int i = 0; i < ni; i++) add(kd + ri[i].dst, is + ri[i].src, ri[i].n, 0);
+    if (r16) add(vd, vd, nkv, 1);
+    if (!n) return 1;
+    if (kvd->kind != CC_DEV) g_st.bytes_down += (2 * nkv + (size_t)ni * (ni ? ri[0].n : 0)) * 4;
+    coli_launch(cc_kv_store_k, (unsigned)n, 256, 0, c->stream, L);
+    return launched(c, "attention rows stored") ? 1 : 0;
 }
 static int cc_moe_stage_op(CcBuf *b, size_t slot_bytes, int slots) {
     CcCtx *c = live();
@@ -6488,5 +6555,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_write_rep,
     cc_apply_norm_q,
     cc_norm_rope,
+    cc_kv_store,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
