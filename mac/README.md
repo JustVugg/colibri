@@ -1,5 +1,24 @@
 # Colibri.app for macOS
 
+## Install (Apple Silicon Mac)
+
+```bash
+git clone https://github.com/Mr-OpenR/colibri ~/colibri
+~/colibri/mac/install.sh
+```
+
+The installer checks the Command Line Tools, installs `libomp` and Python 3.13
+with Homebrew if they are missing, builds the app, and puts it in `~/Applications`.
+Open **Colibri** from there, or from Spotlight. Homebrew itself is installed from
+https://brew.sh if the Mac doesn't have it yet.
+
+- Update: `cd ~/colibri && git pull && mac/install.sh`
+- Remove the app: `~/colibri/mac/install.sh --uninstall` (the checkout stays)
+
+The checkout must stay in `~/colibri`, because the app stores that path.
+
+## Build only
+
 A double-clickable app that sets colibrì up and opens its chat in the browser.
 It runs the same `start-here.sh` as the Terminal route, in a Terminal window, so
 you see the progress and can stop it with Ctrl+C.
