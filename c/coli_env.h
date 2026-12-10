@@ -278,6 +278,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_PIPE_S_MIN",             CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_CUDA_PR13_FLASH_DEV", CE_STR, CE_QWEN, 0, NULL}, /* Use direct Flash attention for a long prefix when set to 1. */
     {"COLI_CUDA_PROFILE", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
+    {"COLI_CUDA_QSA_FAST", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL}, /* A decode step's indexer scores in staged tiles and its selection on 256 threads; 0: a thread a block of keys, one block of 128. */
     {"COLI_CUDA_QSA_MB", CE_INT, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_QSA_TILES", CE_BOOL, CE_COLIBRI | CE_KIMI | CE_OLMOE | CE_QWEN | CE_GLM53 | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
     {"COLI_CUDA_QX_CACHE", CE_BOOL, CE_QWEN, 0, NULL}, /* Reuse quantized activations across eligible projections. Defaults to the active profile. */
@@ -286,6 +287,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_CUDA_RELATTN_TILE_DEC", CE_BOOL, CE_INKLING, 0, NULL},
     {"COLI_CUDA_RESID",                  CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"COLI_CUDA_ROUTER",                 CE_INT   , CE_COLIBRI                                      , 0             , NULL},
+    {"COLI_CUDA_ROUTER_ROUTE", CE_BOOL, CE_QWEN, 0, NULL}, /* A qwen38 decode step's router and its routes in one launch, x quantized there for the routed experts; 0: two launches. */
     {"COLI_CUDA_ROUTE_COPY_WIDE", CE_BOOL, CE_QWEN, 0, NULL}, /* A decode step's route kernel copies its rows to the host with the whole block (256 threads); 0: a warp a row. */
     {"COLI_CUDA_ROUTE_FAST", CE_BOOL, CE_QWEN, 0, NULL}, /* Specialized router for 256 experts. Defaults to the active profile. */
     {"COLI_CUDA_ROUTE_WARP", CE_BOOL, CE_QWEN, 0, NULL}, /* The 256-expert router with a warp a row (cc_route_256w_k); 0: a block of 256. */

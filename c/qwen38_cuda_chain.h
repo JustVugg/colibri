@@ -114,6 +114,9 @@ typedef struct {
     Q38CCLane lane2; int lane_cur, lane_rows;  /* a prompt chunk's other lane (q38cc_chunk_lanes), the lane whose buffers are in, the rows its host arrays hold */
     unsigned long long lane_chunks;
     CcBuf *qkv, *z, *ab, *cv, *dny, *lg, *gs, *us, *hs, *ds, *sgd;
+    /* mixed's rows quantized by the router's launch (cc_router_route) for the routed experts (cc_moe_xq): mixq_n rows of
+     * mixq_src's, valid for the next q38cc_mixq_take of as many rows of the same buffer */
+    CcBuf *mixq, *mixq_src; int mixq_n;
     CcBuf *emb, *embd, *keys, *val, *gated, *normv;   /* emb: the PLE rows the host writes, embd: on the device */
     CcBuf *mixd, *lgd, *kvd, *outd, *hypd, *find, *routed, *cs, *pcs;
     CcBuf *cs2, *pcs2, *kvd2;   /* a layer-major prompt's first pass, a chunk's second bank of cs, pcs and kvd (q38cc_lm_pipe) */
@@ -197,6 +200,7 @@ typedef struct {
     CcBuf *sync_ps; unsigned long long sync_ones;   /* q38cc_sync_one's copy of the state, in one pass */
     unsigned long long norm_ropes;             /* a decode step's attention norms with their rope in one launch (cc_norm_rope) */
     unsigned long long kv_stores;              /* an attention step's rows stored in one launch (cc_kv_store) */
+    unsigned long long router_routes;          /* a layer's router and routes in one launch (cc_router_route) */
     double hg_t, hg_sum; unsigned long long hg_n;   /* a decode step's frame end, the host's time from it to the next step's frame */
     /* adaptive promotion (q38cc_promote_*): the tier's arena is the chain's (own) */
     int own, promo_rate, stage_dirty;
@@ -936,6 +940,7 @@ static int q38cc_bufs(Q38CChain *ch, Model *m, int rows) {
              cc_reserve(&ch->z, r * V * F, CC_DEV) && cc_reserve(&ch->ab, r * 2 * c->dn_vheads * F, CC_DEV) &&
              cc_reserve(&ch->cv, r * c->dn_conv_dim * F, CC_DEV) && cc_reserve(&ch->dny, r * V * F, CC_DEV) &&
              cc_reserve(&ch->lg, r * E * F, CC_DEV) && cc_reserve(&ch->gs, r * SI * F, CC_DEV) && cc_reserve(&ch->us, r * SI * F, CC_DEV) &&
+             cc_reserve(&ch->mixq, (r < 8 ? r : 8) * cc_xq_row_bytes(H), CC_DEV) &&
              cc_reserve(&ch->hs, r * SI * F, CC_DEV) && cc_reserve(&ch->ds, r * H * F, CC_DEV) && cc_reserve(&ch->sgd, r * F, CC_DEV) &&
              cc_reserve(&ch->keys, r * W * F, CC_DEV) && cc_reserve(&ch->val, r * H * F, CC_DEV) &&
              cc_reserve(&ch->gated, r * W * F, CC_DEV) && cc_reserve(&ch->normv, r * W * F, CC_DEV) &&
@@ -2871,6 +2876,27 @@ static int q38cc_side_on(void) {
     if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_SIDE"); on = !(e && *e == '0'); }
     return on;
 }
+/* the router of l on mixed into lg, the routes into ids and w and, with ids2, into ids2 and w2 at the same offsets, with flag
+ * mixed's rows into mixd and then flag's word v: one launch where the backend has it (cc_router_route), else the calls */
+/* mixed's n rows quantized by the last router's launch, for the routed experts after it (cc_moe_xq), or NULL; taken once */
+static CcBuf *q38cc_mixq_take(Q38CChain *ch, int n) {
+    CcBuf *q = ch->mixq_n == n && ch->mixq_src == ch->mixed ? ch->mixq : NULL;
+    ch->mixq_n = 0;
+    return q;
+}
+static int q38cc_router_route(Q38CChain *ch, Model *m, Layer *l, int n, CcBuf *ids, CcBuf *w, CcBuf *ids2, CcBuf *w2, CcBuf *flag,
+                              unsigned v, const CcRoute *rp) {
+    const int H = m->c.hidden;
+    ch->mixq_n = 0;
+    const int r = cc_router_route(q38cc_t(ch, &l->router), ch->mixed, ch->lg, ids, w, ids2, w2, flag ? ch->mixd : NULL, H, flag, 0, v,
+                                  n <= 8 ? ch->mixq : NULL, rp);
+    if (r > 0 && n <= 8 && ch->mixq) { ch->mixq_n = n; ch->mixq_src = ch->mixed; }
+    if (r >= 0) { ch->router_routes += r > 0; return r; }
+    const size_t io = (size_t)rp->i_off, nk = (size_t)n * rp->K;
+    return cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n) && cc_route(ch->lg, NULL, ids, w, rp) &&
+           (!ids2 || (cc_copy(ids2, io, ids, io, nk) && cc_copy(w2, io, w, io, nk))) &&
+           (!flag || (cc_copy(ch->mixd, 0, ch->mixed, 0, (size_t)n * H) && cc_signal(flag, 0, v)));
+}
 static int q38cc_dm_route(Q38CChain *ch, Model *m, Layer *l, int i, int n, unsigned *v, struct Q38CCSrv *sv, int hs, int *posted) {
     Cfg *c = &m->c; int H = c->hidden, E = c->experts, K = c->topk, io = i * ch->rows * K;
     CcRoute rp = {n, E, K, 0, 0, E, 0, 0, io, K, io, K, 1, 1, c->norm_topk ? 1 : 0, 1.f, 1.f, 0.f};
@@ -2880,9 +2906,16 @@ static int q38cc_dm_route(Q38CChain *ch, Model *m, Layer *l, int i, int n, unsig
     const int hosted = q38cc_dm_hosted(ch, i, n);
     const int la = hosted && q38la_on() && ch->la_idsd && n <= Q38CC_DM_ROWS && i + 1 < c->layers;
     const int sig = hosted && !la;   /* the rows and the host's word in the route's kernel (the look-ahead's routes go first) */
-    int ok = cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n), rd = -1;
-    if (ok) {   /* the routes, the host's copy of them, its rows and its word in one kernel where the backend has it, else
-                 * the route, two copies, the rows' copy and the signal */
+    /* the router and all of the below in one launch where the backend has it (cc_router_route), mixed's rows quantized
+     * there for the routed experts (q38cc_mixq_take) */
+    ch->mixq_n = 0;
+    int rd = cc_router_route(q38cc_t(ch, &l->router), ch->mixed, ch->lg, ch->dm_ids, ch->dm_w, ch->dm_idsd, ch->dm_wd,
+                             sig ? ch->mixd : NULL, H, sig ? ch->dm_dfl : NULL, 0, sig ? ch->dm_seq + 1 : 0, n <= 8 ? ch->mixq : NULL, &rp);
+    int ok = rd != 0;
+    if (rd > 0) { ch->router_routes++; if (n <= 8 && ch->mixq) { ch->mixq_n = n; ch->mixq_src = ch->mixed; } }
+    else if (rd < 0 && (ok = cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n))) {
+        /* the routes, the host's copy of them, its rows and its word in one kernel where the backend has it, else
+         * the route, two copies, the rows' copy and the signal */
         rd = cc_route_dup(ch->lg, NULL, ch->dm_ids, ch->dm_w, ch->dm_idsd, ch->dm_wd, sig ? ch->mixed : NULL, sig ? ch->mixd : NULL, H,
                           sig ? ch->dm_dfl : NULL, 0, sig ? ch->dm_seq + 1 : 0, &rp);
         ok = rd > 0 || (rd < 0 && cc_route(ch->lg, NULL, ch->dm_ids, ch->dm_w, &rp) &&
@@ -2920,7 +2953,7 @@ static int q38cc_dm_card(Q38CChain *ch, Model *m, int i, int n) {
     CcMoe mp = {n, K, H, c->inter, ch->dm_fmt, ch->dm_gs, 0, 1, i * E, 0, H, io, K, io, K, 0, H, -1, E, 0, 0, 0, 0, 0, 0.f, 0.f};
     if (ch->dm_fmt >= 100) qt_chain_layer_format(i, &mp.fmt, &mp.fmt_d);   /* a GGUF's types change from layer to layer */
     q38cc_moe_planar(ch, &mp, i);
-    int ok = (!stg || cc_fetch_wait()) && cc_moe(tab, ch->mixed, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &mp);
+    int ok = (!stg || cc_fetch_wait()) && cc_moe_xq(tab, ch->mixed, q38cc_mixq_take(ch, n), ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &mp);
     if (ok && stg) ok = cc_fetch_done() && q38cc_stage_from(ch, m, i + 1);   /* the sum below reads no weights */
     return ok;
 }
@@ -2953,7 +2986,7 @@ static int q38cc_dm_card_sum(Q38CChain *ch, Model *m, int i, int n) {
     CcMoe mp = {n, K, H, c->inter, ch->dm_fmt, ch->dm_gs, 0, 3, i * E, 0, H, io, K, io, K, 0, H, -1, E, 0, 0, 0, 0, 0, 0.f, 0.f};
     if (ch->dm_fmt >= 100) qt_chain_layer_format(i, &mp.fmt, &mp.fmt_d);
     q38cc_moe_planar(ch, &mp, i);
-    const int ok = cc_moe(tab, ch->mixed, ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &mp);
+    const int ok = cc_moe_xq(tab, ch->mixed, q38cc_mixq_take(ch, n), ch->dm_ids, ch->dm_w, ch->dm_hid, ch->dm_y, NULL, &mp);
     ch->dm_steps++;
     return ok;
 }
@@ -5961,21 +5994,18 @@ static int q38cc_mtp_rows(Model *m, const float *streams, const int *next, int S
         if (card) {   /* routed, computed and summed on the card, in Q2_0 (q38cc_head_card) */
             CcRoute rp = {n, E, c->topk, 0, 0, E, 0, 0, 0, c->topk, 0, c->topk, 1, 1, c->norm_topk ? 1 : 0, 1.f, 1.f, 0.f};
             CcMoe mp = {n, c->topk, H, c->inter, 100 + GQ_Q2_0, 0, 0, 3, 0, 0, H, 0, c->topk, 0, c->topk, 0, H, -1, E, 0, 100 + GQ_Q2_0, 0, 0, 0, 0.f, 0.f};
-            ok = ok && cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n) && cc_route(ch->lg, NULL, ch->hd_ids, ch->hd_w, &rp) &&
-                 q38cc_shared(ch, m, l, L, n) && cc_moe(ch->hd_tab, ch->mixed, ch->hd_ids, ch->hd_w, ch->dm_hid, ch->dm_y, NULL, &mp) &&
+            ok = ok && q38cc_router_route(ch, m, l, n, ch->hd_ids, ch->hd_w, NULL, NULL, NULL, 0, &rp) &&
+                 q38cc_shared(ch, m, l, L, n) && cc_moe_xq(ch->hd_tab, ch->mixed, q38cc_mixq_take(ch, n), ch->hd_ids, ch->hd_w, ch->dm_hid, ch->dm_y, NULL, &mp) &&
                  q38cc_moe_apply(ch, m, n, ch->dm_y);
             ch->hd_card_rows += (unsigned long long)n;
         } else if (hyb) {   /* routed on the device, the server computes them while the card runs the shared expert, one frame */
             CcRoute rp = {n, E, c->topk, 0, 0, E, 0, 0, 0, c->topk, 0, c->topk, 1, 1, c->norm_topk ? 1 : 0, 1.f, 1.f, 0.f};
             const unsigned v = ++ch->dm_seq;
-            const size_t nk = (size_t)n * c->topk;
             sv = ch->srv;
             cc_host_wait_arm(ch->dm_hfl);
             q38cc_srv_open(sv, (const volatile unsigned *)cc_ptr(ch->dm_dfl), (volatile unsigned *)cc_ptr(ch->dm_hfl),
                            (const float *)cc_ptr(ch->mixd), (float *)cc_ptr(ch->dm_hy));
-            ok = ok && cc_matmul(q38cc_t(ch, &l->router), ch->mixed, 0, ch->lg, 0, n) && cc_route(ch->lg, NULL, ch->hd_ids, ch->hd_w, &rp) &&
-                 cc_copy(ch->hd_idsd, 0, ch->hd_ids, 0, nk) && cc_copy(ch->hd_wd, 0, ch->hd_w, 0, nk) &&
-                 cc_copy(ch->mixd, 0, ch->mixed, 0, (size_t)n * H) && cc_signal(ch->dm_dfl, 0, v);
+            ok = ok && q38cc_router_route(ch, m, l, n, ch->hd_ids, ch->hd_w, ch->hd_idsd, ch->hd_wd, ch->dm_dfl, v, &rp);
             if (ok) q38cc_srv_post(sv, L, n, v, ch->hd_tg, ch->hd_td, (const int *)cc_ptr(ch->hd_idsd), (const float *)cc_ptr(ch->hd_wd), ch->hd_res, 0);
             ok = ok && q38cc_shared(ch, m, l, L, n) && cc_wait_host(ch->dm_hfl, 0, v) && q38cc_moe_apply(ch, m, n, ch->dm_hy);
             ch->hd_rows += (unsigned long long)n;
@@ -6093,6 +6123,8 @@ static void q38cc_report(Model *m) {
                         "step's frame (the MTP head's drafts between them included)\n", ch->hg_n, ch->hg_sum / ch->hg_n * 1e6);
     if (ch->kv_stores)
         fprintf(stderr, "[chain] qwen38: %llu attention steps' new rows stored in one launch (COLI_CUDA_KV_STORE=0: six)\n", ch->kv_stores);
+    if (ch->router_routes)
+        fprintf(stderr, "[chain] qwen38: %llu layers' routers and routes in one launch (COLI_CUDA_ROUTER_ROUTE=0: two)\n", ch->router_routes);
     if (ch->lazy_prompts)
         fprintf(stderr, "[chain] qwen38: %llu prompts' final streams kept on the card for the MTP head's %llu rows (%llu brought down after all; "
                         "COLI_CUDA_CHAIN_LAZY_STREAMS=0: every row down)\n", ch->lazy_prompts, ch->lazy_rows, ch->lazy_back);

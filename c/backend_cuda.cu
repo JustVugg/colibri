@@ -6,6 +6,7 @@
 
 #include "backend_gpu_compat.h"
 #include "cuda_bd.cuh"        /* a GGUF's block formats: fmt 100 + ggml type (blockdec_host.h's table) */
+#include "cuda_route.cuh"     /* the chain's routes over 256 experts (router_route_k's last block) */
 #include "ledger_map.h"       /* LEDGER_OUT: the memory map and the window Ledger reads */
 #if !(defined(__HIP_PLATFORM_AMD__) || defined(__HIP__))
 #include <cuda_profiler_api.h>
@@ -4747,6 +4748,7 @@ __global__ static void __launch_bounds__(256) cc_apply_norm_q_k(float *__restric
                                                                 const float *__restrict__ w, float *__restrict__ y, CcNorm p, uint4 *gq, int gS) {
     COLI_PDL_WAIT();
     __shared__ float red[256];
+    __shared__ __align__(16) float ys[8 * 256];   /* the segment's outputs, quantized from here (not read back from y) */
     int g = blockIdx.x;
     if (g >= p.nseg) return;
     int row = g / p.per_row, j = g - row * p.per_row;
@@ -4793,13 +4795,15 @@ __global__ static void __launch_bounds__(256) cc_apply_norm_q_k(float *__restric
         const int i = tid + 256 * k;
         if (i >= p.D) continue;
         float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + wv8[k] : wv8[k]);
-        y[yb + i] = xv[k] * (pre ? wv8[k] : wv) * r * p.post;
+        const float o = xv[k] * (pre ? wv8[k] : wv) * r * p.post;
+        y[yb + i] = o;
+        ys[i] = o;
     }
     __syncthreads();
     const int I = p.y_row, nb = I / 32, qr = bd_xq_row(I), bps = p.D / 32;
     float *gdx = reinterpret_cast<float *>(gq + (size_t)gS * qr);
     int *gxs = reinterpret_cast<int *>(gdx + (size_t)gS * nb);
-    for (int bb = tid; bb < bps; bb += 256) bdx_quant_block(y + p.y_off + (size_t)row * p.y_row, I, row, j * bps + bb, gq, gdx, gxs);
+    for (int bb = tid; bb < bps; bb += 256) bdx_quant_block_at(ys + 32 * bb, I, row, j * bps + bb, gq, gdx, gxs);
 }
 /* the apply of pe into hy then coli_cuda_norm_q_async's norm of hy's streams into y, one launch: pe's rows the norm's
  * (a segment a stream, p->x_row the streams' width, x = hy); 0 not taken */
@@ -5940,6 +5944,70 @@ __global__ static void __launch_bounds__(256) f32_gemv_k(float *__restrict__ y, 
         __syncthreads();
     }
     if (!threadIdx.x) y[(size_t)s * O + o] = partial[0];
+}
+/* A decode step's router and its routes in one launch (coli_cuda_router_route_async): block (o, s) the router's output o
+ * of row s as f32_gemv_k computes it (its loads, its fused multiply-adds, its tree), and the block that finishes last the
+ * routes (cr_route_256w: cuda_chain.cu's cc_route_256w_k's work, its copies of them, x's rows to the host and the word),
+ * the logits read through the L2. With gxq the blocks o < I / 32 quantize x's block o of row s on the way, as bdx_quant
+ * would (BdX's layout, bd_x_bytes(I, 1) a row: moe_bd_gu_k's gxq). The same bits as the router's launch then the
+ * route's, one launch and its wait fewer; count: a word at 0 between launches (the last block puts it back) */
+__global__ static void __launch_bounds__(256) router_route_k(const float *__restrict__ W, const float *__restrict__ x, int I,
+        float *l, const float *__restrict__ bias, int *__restrict__ ids, float *__restrict__ w, CcRoute p,
+        int *__restrict__ ids2, float *__restrict__ w2, float *xd, int nx, volatile unsigned *flag, unsigned v,
+        uint4 *__restrict__ gxq, unsigned *count) {
+    COLI_PDL_WAIT();
+    __shared__ float partial[256];
+    __shared__ unsigned last;
+    const int o = (int)blockIdx.x, s = (int)blockIdx.y;
+    {   /* f32_gemv_k's */
+        int i = threadIdx.x;
+        const float *wr = W + (size_t)o * I, *xr = x + (size_t)s * I;
+        float sum = 0.f;
+        for (; i + 7 * 256 < I; i += 8 * 256) {
+            float a[8], b[8];
+            #pragma unroll
+            for (int k = 0; k < 8; k++) { a[k] = xr[i + k * 256]; b[k] = wr[i + k * 256]; }
+            #pragma unroll
+            for (int k = 0; k < 8; k++) sum = fmaf(a[k], b[k], sum);
+        }
+        for (; i < I; i += 256) sum = fmaf(xr[i], wr[i], sum);
+        partial[threadIdx.x] = sum;
+        __syncthreads();
+        for (int n = 128; n; n >>= 1) {
+            if (threadIdx.x < n) partial[threadIdx.x] += partial[threadIdx.x + n];
+            __syncthreads();
+        }
+        if (!threadIdx.x) l[p.l_off + s * p.l_row + o] = partial[0];
+    }
+    if (gxq && o < I / 32 && threadIdx.x == 32) {
+        uint4 *row = gxq + (size_t)s * (bd_x_bytes(I, 1) / 16);
+        float *rdx = reinterpret_cast<float *>(row + bd_xq_row(I));
+        bdx_quant_block(x + (size_t)s * I, I, 0, o, row, rdx, reinterpret_cast<int *>(rdx + I / 32));
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(count, 1u) == gridDim.x * gridDim.y - 1u;
+    __syncthreads();
+    if (!last) return;
+    if (threadIdx.x == 0) *count = 0u;
+    __threadfence();
+    cr_route_256w(l, bias, ids, w, p, ids2, w2, x, xd, nx, flag, v, (int)(threadIdx.x >> 5));
+}
+/* router_route_k's launch: t an f32 matrix of p->E = 256 rows of I >= 1024 (tensor_gemm_async's f32_gemv_k), S of 1 to 8
+ * rows of x (I floats each, packed), the logits at l as p says (l_off, l_row); ids2 and w2 (or none), xd with nx = I (or
+ * none), flag's word v (or none), gxq (S rows of bd_x_bytes(I, 1), I a multiple of 128, or none) as router_route_k takes
+ * them. 1 launched, 0 a failure, -1 not taken */
+extern "C" int coli_cuda_router_route_async(const ColiCudaTensor *t, const float *x, float *l, const float *bias, int *ids, float *w,
+                                            const CcRoute *p, int *ids2, float *w2, float *xd, int nx, volatile unsigned *flag, unsigned v,
+                                            void *gxq, unsigned *count, void *stream) {
+    if (fault_injected()) return 0;
+    if (!t || !t->weights || t->fmt != 0 || !x || !l || !ids || !w || !p || !count || p->S < 1 || p->S > GEMV_I8_MAX_S || p->S > 8 ||
+        p->E != 256 || t->O != p->E || t->I < 1024 || (!ids2) != (!w2) || (xd && nx != t->I) || (gxq && t->I % 128)) return -1;
+    DeviceContext *ctx = find_ctx(t->device);
+    if (!select_ctx(ctx)) return 0;
+    coli_launch(router_route_k, dim3((unsigned)t->O, (unsigned)p->S), 256, 0, (cudaStream_t)stream, (const float *)t->weights, x, t->I, l, bias,
+                ids, w, *p, ids2, w2, xd, xd ? nx : 0, flag, v, (uint4 *)gxq, count);
+    return cuda_ok(cudaGetLastError(), "chain router and routes launch");
 }
 /* f32_gemm_k's products on the tensor cores in three TF32 parts (sm_80 and later): x = xh + xl,
  * w = wh + wl, each part rounded to TF32, xh wh and the corrections xh wl + xl wh summed apart in
@@ -7421,7 +7489,7 @@ __global__ static void __launch_bounds__(256) bd_stage_k(const CcExpert *__restr
 template<int TG>
 __global__ static void __launch_bounds__(256) moe_bd_gu_k(const CcExpert *__restrict__ tab, const float *__restrict__ x,
         const int *__restrict__ ids, float *__restrict__ hid, CcMoe p, int lpr, int rw, const bd_u32 *__restrict__ btab,
-        const char *__restrict__ stg, size_t sslot) {
+        const char *__restrict__ stg, size_t sslot, const uint4 *__restrict__ gxq) {
     COLI_PDL_WAIT();
     extern __shared__ uint4 bd_sm4[];
     __shared__ CcExpert ke[CC_ROUTE_KMAX];
@@ -7433,7 +7501,11 @@ __global__ static void __launch_bounds__(256) moe_bd_gu_k(const CcExpert *__rest
     uint4 *xq = bd_sm4 + TW / 4;
     float *dx = reinterpret_cast<float *>(xq + qr);
     int *xs = reinterpret_cast<int *>(dx + nb);
-    bdx_quant(x + p.x_off + (size_t)s * p.x_row, 1, p.D, xq, dx, xs);
+    if (gxq) {   /* x's row quantized once already (bd_x_bytes(D, 1) a row, BdX's layout): the same codes and scales */
+        const int n4 = (int)(bd_x_bytes(p.D, 1) / 16);
+        const uint4 *src = gxq + (size_t)s * n4;
+        for (int k = tid; k < n4; k += (int)blockDim.x) xq[k] = src[k];
+    } else bdx_quant(x + p.x_off + (size_t)s * p.x_row, 1, p.D, xq, dx, xs);
     if (tid < p.K) {
         int e = ids[p.i_off + s * p.i_row + tid];
         int on = e >= 0 && tab[p.t_off + e].g != nullptr;
@@ -7620,7 +7692,7 @@ static int moe_dedup_on(int S) {
 }
 template<int TG>
 static int moe_bd_gu_launch(const CcExpert *tab, const float *x, const int *ids, float *hid, const CcMoe *p, const bd_u32 *btab,
-                            size_t smem_max, const char *stg, size_t sslot, cudaStream_t st) {
+                            size_t smem_max, const char *stg, size_t sslot, cudaStream_t st, const uint4 *gxq) {
     if (moe_dedup_on(p->S) && p->esc_off == 0 && p->act == 0) {
         const size_t sd = (size_t)bd_tab_words(TG) * 4 + bd_x_bytes(p->D, p->S);
         if (sd <= smem_max) {
@@ -7640,7 +7712,7 @@ static int moe_bd_gu_launch(const CcExpert *tab, const float *x, const int *ids,
     int lpr = bd_lpr(p->D), upw = 8 * (32 / lpr), nwg = (p->K * p->I + upw - 1) / upw;   /* units a block */
     if (nwg > 1024) nwg = 1024;
     int rw = (int)((size_t)p->D / BD_BLK[TG] * BD_BYTES[TG] + 3) / 4;
-    coli_launch(moe_bd_gu_k<TG>, dim3((unsigned)nwg, (unsigned)p->S), 256, sm, st, tab, x, ids, hid, *p, lpr, rw, btab, stg, sslot);
+    coli_launch(moe_bd_gu_k<TG>, dim3((unsigned)nwg, (unsigned)p->S), 256, sm, st, tab, x, ids, hid, *p, lpr, rw, btab, stg, sslot, gxq);
     return 1;
 }
 template<int TD>
@@ -7677,7 +7749,8 @@ static int moe_bd_ok(const CcMoe *p) {
     return tg >= 0 && tg < 43 && td >= 0 && td < 43 && bd_fmt_ok(p->fmt) && bd_fmt_ok(td + 100) && bdi_moe_has(tg) && bdi_moe_has(td) &&
            p->D % BD_BLK[tg] == 0 && p->I % BD_BLK[td] == 0 && p->K <= CC_ROUTE_KMAX && !p->planar;
 }
-static int moe_bd_launch(DeviceContext *ctx, const CcExpert *tab, const float *x, const int *ids, float *hid, const CcMoe *p, cudaStream_t st) {
+static int moe_bd_launch(DeviceContext *ctx, const CcExpert *tab, const float *x, const int *ids, float *hid, const CcMoe *p, cudaStream_t st,
+                         const uint4 *gxq = nullptr) {
     const bd_u32 *btab = bd_table(ctx);
     if (!btab || ((uintptr_t)(x + p->x_off) & 15) || p->x_row % 4) return 0;
     int ok = 0, tg = p->fmt - 100, td = (p->fmt_d ? p->fmt_d : p->fmt) - 100;
@@ -7692,7 +7765,7 @@ static int moe_bd_launch(DeviceContext *ctx, const CcExpert *tab, const float *x
         coli_launch(bd_stage_k, dim3(48u, (unsigned)sn), 256, 0, st, tab, ids, *p, ctx->moe_stage, sslot, ctx->moe_stage_n, gub, dnb);
     }
     switch (tg) {
-#define BD_GU_CASE(t) case t: ok = moe_bd_gu_launch<t>(tab, x, ids, hid, p, btab, ctx->smem_optin, stg, sslot, st); break;
+#define BD_GU_CASE(t) case t: ok = moe_bd_gu_launch<t>(tab, x, ids, hid, p, btab, ctx->smem_optin, stg, sslot, st, gxq); break;
         BD_MOE_TYPES(BD_GU_CASE)
 #undef BD_GU_CASE
         default: return 0;
@@ -7729,8 +7802,21 @@ extern "C" int coli_cuda_moe_stage(int device, void *stage, size_t slot_bytes, i
     ctx->moe_stage_n = stage ? (slots < BD_STAGE_SLOTS ? slots : BD_STAGE_SLOTS) : 0;
     return 1;
 }
+/* coli_cuda_moe_async with gxq: x's rows already quantized (cuda_chain.h's cc_xq_row_bytes(D) a row, x's rows packed:
+ * the chain's cc_router_route), which a decode step's GGUF experts' gate and up blocks copy instead of quantizing x each
+ * (moe_bd_gu_k: the same codes, the same bits; 41.8 -> 41.0 us a layer of Qwen4's on an RTX PRO 4000) */
+static int moe_async(int device, const CcExpert *tab, const float *x, const int *ids, const float *w,
+                     float *hid, float *y, const float *hy, const CcMoe *p, void *stream, const void *gxq);
+extern "C" int coli_cuda_moe_xq_async(int device, const CcExpert *tab, const float *x, const void *gxq, const int *ids, const float *w,
+                                      float *hid, float *y, const float *hy, const CcMoe *p, void *stream) {
+    return moe_async(device, tab, x, ids, w, hid, y, hy, p, stream, gxq);
+}
 extern "C" int coli_cuda_moe_async(int device, const CcExpert *tab, const float *x, const int *ids, const float *w,
                                    float *hid, float *y, const float *hy, const CcMoe *p, void *stream) {
+    return moe_async(device, tab, x, ids, w, hid, y, hy, p, stream, nullptr);
+}
+static int moe_async(int device, const CcExpert *tab, const float *x, const int *ids, const float *w,
+                     float *hid, float *y, const float *hy, const CcMoe *p, void *stream, const void *gxq) {
     if (fault_injected()) return 0;
     if (!tab || !ids || !hid || !p || p->S < 1 || p->K < 1 || p->D < 32 || p->I < 32 || p->D % 32 || p->I % 32 || p->act < 0 || p->act > 1 ||
         p->esc_off < 0) return 0;
@@ -7750,7 +7836,8 @@ extern "C" int coli_cuda_moe_async(int device, const CcExpert *tab, const float 
         int brows = tiles && btab && LS > CC_MOE_FRAME_ROWS && p->E > 0 && p->E <= 4096 && hcg_ok(bc) && p->D % HCG_BK == 0 && p->I % HCG_BK == 0 &&
                     (!x || ((uintptr_t)(x + p->x_off) & 15) == 0) && p->x_row % 4 == 0;
         MoeSort bm = moe_sort_of(hid, p);
-        if ((p->parts & 1) && (!x || !(brows ? moe_rows_bd_launch(bc, tab, x, ids, hid, bm, p, btab, bst) : moe_bd_launch(bc, tab, x, ids, hid, p, bst))))
+        const uint4 *gq = gxq && p->x_off == 0 && p->x_row == p->D && p->D % 128 == 0 ? (const uint4 *)gxq : nullptr;
+        if ((p->parts & 1) && (!x || !(brows ? moe_rows_bd_launch(bc, tab, x, ids, hid, bm, p, btab, bst) : moe_bd_launch(bc, tab, x, ids, hid, p, bst, gq))))
             return 0;
         if (p->parts & 2) {
             if (!w || !y || (p->h_off >= 0 && !hy)) return 0;
