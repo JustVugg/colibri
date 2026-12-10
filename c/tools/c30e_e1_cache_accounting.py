@@ -11,6 +11,11 @@ incomplete. Old EPS (1e-6), serial tolerances (capacity==wall within
 1e-5, body==0 within 1e-9) and residual rules are unchanged from
 c30d_preflight; nothing here is presented as a new 57/57.
 
+Mandatory region coverage and expected call counts are enforced before any
+numerical check; a missing required region fails. A closed bypass allowlist
+covers batched-prefill DeltaNet, the S==1 fallback and Metal IQ2 dispatch
+bypasses, the last only with positive effective-execution evidence.
+
 Cache expectations are explicit: a warm hit must show NO prefill ledger
 activity (skipped prefill is absent, not a successful prefill), a cold
 arm must show it, verify regions must be absent everywhere (speculation
@@ -38,6 +43,27 @@ PARALLEL_REGIONS = ("pre_attn", "verify_attn", "dec_attn", "pre_moe",
 EPS = 1e-6          # unchanged from c30d_preflight
 LAYERS = 40
 DN_LAYERS = 30
+ATTN_LAYERS = 10
+# The diagnostic seed has one 64-token prefill forward and two S=1
+# continuation forwards (ends 65 and 66). These are expected counts, not new
+# tolerances; the old EPS/serial/residual criteria below are unchanged.
+PREFILL_FORWARDS = 1
+DECODE_FORWARDS = 2
+# A required region must have calls > 0 and complete telemetry; its absence is
+# never silently accepted. The bypass set is closed and carries fixed reasons:
+# a Metal IQ2 dispatch/consumption bypass is allowed only with positive
+# effective-execution evidence, otherwise it is missing evidence.
+REQUIRED_ALWAYS = ("dec_attn", "dec_moe_whole", "dec_moe_hold", "dec_dn_rec")
+REQUIRED_COLD = ("pre_moe_whole", "pre_moe_hold")
+REQUIRED_CPU_ONLY = ("pre_moe", "dec_moe_gu", "dec_moe_down")
+METAL_BYPASS_REGIONS = REQUIRED_CPU_ONLY
+LEGITIMATE_ABSENT = {
+    "pre_attn": "prompt attention may take the serial sgemm path; the sum with pre_attn_sgemm is checked",
+    "pre_attn_sgemm": "accelerate prompt path may be bypassed; the sum with pre_attn is checked",
+    "pre_dn_conv": "batched prompt DeltaNet path books no per-row convolution",
+    "pre_dn_rec": "batched prompt DeltaNet path books no per-row recurrence",
+    "dec_moe_matmul": "S==1 decode kernel succeeded; the generic fallback did not run",
+}
 
 EXEC_TOKEN = re.compile(
     r"exec_([a-z_]+?)_(calls|wall_s|capacity_s|body_s|worker_min_s|"
@@ -70,7 +96,62 @@ def _complete(regions, reg):
     return all(regions.get(reg, {}).get(k) is not None for k in METRICS)
 
 
-def reconcile(kind, instrumented, regions, events, iq2_present=True):
+def coverage_problems(kind, regions, arm=None, execution_qualified=False):
+    """Fixed labels only. Missing required regions fail; Metal bypass regions
+    may be absent only with positive effective-execution evidence."""
+    problems = []
+    required = set(REQUIRED_ALWAYS)
+    if kind == "cold_on":
+        required |= set(REQUIRED_COLD)
+    if kind != "cold_off" and arm == "cpu":
+        required |= {"dec_moe_gu", "dec_moe_down"}
+        if kind == "cold_on":
+            required.add("pre_moe")
+    for reg in sorted(required):
+        if not _on(regions, reg):
+            problems.append("missing:" + reg)
+        elif not _complete(regions, reg):
+            problems.append("incomplete:" + reg)
+    if kind != "cold_off":
+        if arm == "metal" and not execution_qualified:
+            for reg in METAL_BYPASS_REGIONS:
+                if reg == "pre_moe" and kind == "warm_on":
+                    continue  # a warm hit has no prefill at all
+                if not _on(regions, reg):
+                    problems.append("unverified_metal_bypass:" + reg)
+        if kind == "warm_on":
+            for reg in sorted(r for r in REGIONS if r.startswith("pre_")):
+                if _on(regions, reg):
+                    problems.append("warm_prefill_present:" + reg)
+        for reg in sorted(r for r in REGIONS if r.startswith("verify_")):
+            if _on(regions, reg):
+                problems.append("verify_region_present:" + reg)
+    return problems
+
+
+def count_problems(kind, regions):
+    """Expected call counts for the fixed seed; fixed labels only."""
+    def calls(reg):
+        return int(regions.get(reg, {}).get("calls", 0))
+
+    problems = []
+    expected_decode = {"dec_attn": ATTN_LAYERS * DECODE_FORWARDS,
+                       "dec_moe_whole": LAYERS * DECODE_FORWARDS,
+                       "dec_dn_rec": DN_LAYERS * DECODE_FORWARDS}
+    for reg, expected in sorted(expected_decode.items()):
+        if calls(reg) != expected:
+            problems.append(f"unexpected_count:{reg}")
+    if kind == "cold_on":
+        if (calls("pre_attn") + calls("pre_attn_sgemm")
+                != ATTN_LAYERS * PREFILL_FORWARDS):
+            problems.append("unexpected_count:pre_attn_total")
+        if calls("pre_moe_whole") != LAYERS * PREFILL_FORWARDS:
+            problems.append("unexpected_count:pre_moe_whole")
+    return problems
+
+
+def reconcile(kind, instrumented, regions, events, iq2_present=True,
+              arm=None, execution_qualified=False):
     """kind: cold_on | cold_off | warm_on. Returns check list; every entry
     is {id, pass} with fixed ids only (values stay in the private report)."""
     if kind not in ("cold_on", "cold_off", "warm_on"):
@@ -106,6 +187,14 @@ def reconcile(kind, instrumented, regions, events, iq2_present=True):
         add("off_control_no_exec_regions", not regions)
         add("iq2_accounting_present", iq2_present)
         return {"kind": kind, "pass": all(c["pass"] for c in checks), "checks": checks}
+
+    # Mandatory coverage and expected counts (fixed labels only). A missing
+    # required region now fails instead of being skipped by the old
+    # "only where present" numerical rules.
+    coverage = coverage_problems(kind, regions, arm, execution_qualified)
+    counts = count_problems(kind, regions)
+    add("mandatory_region_coverage", not coverage)
+    add("expected_region_counts", not counts)
 
     # Prefill expectation differs by cache outcome -- never both "pass".
     prefill_on = any(_on(regions, r) for r in REGIONS if r.startswith("pre_"))
@@ -169,11 +258,13 @@ def reconcile(kind, instrumented, regions, events, iq2_present=True):
         modes_ok &= _on(regions, "pre_moe_hold") and \
             regions["pre_moe_whole"]["calls"] == 2 * regions["pre_moe_hold"]["calls"]
     if _on(regions, "dec_moe_whole"):
-        modes_ok &= all(_on(regions, r) for r in
-                        ("dec_moe_hold", "dec_moe_gu", "dec_moe_down"))
+        # On Metal the gu/down CPU hooks are legitimately bypassed when the
+        # IQ2 device path consumes the slices; the whole/hold equality is kept.
+        parts = ("dec_moe_hold",) if arm == "metal" else \
+            ("dec_moe_hold", "dec_moe_gu", "dec_moe_down")
+        modes_ok &= all(_on(regions, r) for r in parts)
         c = regions["dec_moe_whole"]["calls"]
-        modes_ok &= c == regions["dec_moe_hold"]["calls"] == \
-            regions["dec_moe_gu"]["calls"] == regions["dec_moe_down"]["calls"]
+        modes_ok &= all(regions[r]["calls"] == c for r in parts)
     add("mode_region_call_relations", modes_ok)
 
     # Cross-region 4x MoE/attention relations, verify term excluded.
@@ -198,7 +289,9 @@ def reconcile(kind, instrumented, regions, events, iq2_present=True):
     add("decode_dn_rec_30_per_forward", dn_ok)
 
     add("iq2_accounting_present", iq2_present)
-    return {"kind": kind, "pass": all(c["pass"] for c in checks), "checks": checks}
+    return {"kind": kind, "pass": all(c["pass"] for c in checks), "checks": checks,
+            "coverage_problems": coverage, "count_problems": counts,
+            "legitimate_absent_reasons": dict(LEGITIMATE_ABSENT)}
 
 
 def assertion_enumeration():

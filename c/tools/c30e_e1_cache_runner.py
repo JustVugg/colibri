@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -30,13 +31,16 @@ sys.path.insert(0, str(HERE))
 
 import c30e_e1_cache_accounting as accounting
 import c30e_e1_cache_compare as cache_compare
+import c30e_e1_cache_execution as cache_execution
 import c30e_e1_qual_capture as qual
+import c30e_e1_resource_policy as resource_policy
+from c30e_e1_execution import device_error_line
 from c30e_e1_memory import run_monitored
 from c30e_e1_supervised_runner import (campaign_decision, campaign_files,
-                                       campaign_lock, host, outside,
-                                       resolve_campaign_policy, save,
-                                       sha256, snapshot_digest, stale_processes,
-                                       sync_directory, target_runtime, valid_id)
+                                       campaign_lock, host, observer_cleanup_problem,
+                                       outside, save, sha256, snapshot_digest,
+                                       stale_processes, sync_directory, target_runtime,
+                                       valid_id)
 
 SHAPE_BASE = {"layers": 40, "logit_rows": 1, "topk": 8, "kv_heads": 2,
               "head_dim": 256, "kv_bytes": 2, "rec_cells": 524288,
@@ -45,6 +49,8 @@ SHAPE_BASE = {"layers": 40, "logit_rows": 1, "topk": 8, "kv_heads": 2,
               "routed_layers": list(range(40))}
 ORDER = ["cold_off", "cold_on", "cold_on", "warm_on", "warm_on"]
 KIND_SUFFIX = ["cold-off", "cold-on-1", "cold-on-2", "warm-on-1", "warm-on-2"]
+READINESS_CONTRACT = "r2r3a-ten-spec-readiness-v1"
+TARGET_POLICY_CONTRACT = "relaxed-pressure-aware-target-v1"
 
 
 def capture_spec(checkpoint, end, rows, route_rows):
@@ -151,7 +157,7 @@ def build_spec(*, evidence_root, arm, idx, binary, snapshot, prefix_path):
     }
 
 
-def validate_spec(spec):
+def validate_spec(spec, fresh=True):
     """Pure validation; opens only bound identity files. Fixed errors."""
     errors = []
     seq = {s["run_id"]: s for s in expected_sequence()}
@@ -196,7 +202,7 @@ def validate_spec(spec):
         errors.append("capture paths mismatch")
     for key in ("pre", "post", "end65", "end66"):
         p = Path(captures.get(key, ""))
-        if not p.is_absolute() or os.path.lexists(p):
+        if not p.is_absolute() or (fresh and os.path.lexists(p)):
             errors.append("capture path not fresh")
             break
     if specs != capture_specs():
@@ -255,11 +261,18 @@ def prepare(args):
                               prefix_path=root / "prefix66.json")
             path = root / "specs" / f"{cid}.json"
             path.write_text(json.dumps(spec, indent=2, sort_keys=True) + "\n")
-            specs.append({"run_id": cid, "spec": str(path),
+            specs.append({"run_id": cid, "arm": arm, "kind": ORDER[idx],
+                          "order": {s["run_id"]: s["order"]
+                                    for s in expected_sequence()}[cid],
+                          "spec": str(path),
                           "spec_sha256": sha256(path),
                           "env_sha256": hashlib.sha256(json.dumps(
                               spec["env"], sort_keys=True).encode()).hexdigest()})
     readiness = {"evidence_root": str(root), "campaign_id": "r2r3a-20261210",
+                 "readiness_contract": READINESS_CONTRACT,
+                 "target_policy_contract": TARGET_POLICY_CONTRACT,
+                 "comparison_labels": [p[0] for p in comparison_pairs()],
+                 "target_arms_executed": 0,
                  "prefix66_sha256": sha256(root / "prefix66.json"),
                  "prefix193_sha256": sha256(args.prefix193),
                  "snapshot": str(args.snapshot.resolve()),
@@ -284,50 +297,317 @@ def cache_inventory(cache_dir):
             for p in files]
 
 
-def run_arm(spec, core, outdir, campaign, ledger_path, gate, ledger):
+def comparison_pairs():
+    """The closed set of immediate/final comparisons, fixed order per arm."""
+    pairs = []
+    for arm in ("cpu", "metal"):
+        off, on1, on2, w1, w2 = (run_id_for(arm, i) for i in range(5))
+        for key in ("pre", "end65", "end66"):
+            pairs.append((f"{arm}-off-vs-on1-{key}", off, key, on1, key, "exact"))
+            pairs.append((f"{arm}-on1-vs-on2-{key}", on1, key, on2, key, "exact"))
+            if key == "pre":
+                pairs.append((f"{arm}-on1pre-vs-w1post", on1, "pre", w1, "post",
+                              "prefix_absent_ok"))
+                pairs.append((f"{arm}-on1pre-vs-w2post", on1, "pre", w2, "post",
+                              "prefix_absent_ok"))
+                pairs.append((f"{arm}-w1post-vs-w2post", w1, "post", w2, "post", "exact"))
+            else:
+                pairs.append((f"{arm}-on1-vs-w1-{key}", on1, key, w1, key, "exact"))
+                pairs.append((f"{arm}-on1-vs-w2-{key}", on1, key, w2, key, "exact"))
+                pairs.append((f"{arm}-w1-vs-w2-{key}", w1, key, w2, key, "exact"))
+        pairs.append((f"{arm}-cache-objects-cold1-cold2", on1, None, on2, None, "objects"))
+    return pairs
+
+
+def load_readiness(path, fresh=True):
+    """Bind execution to the reviewed ten-spec manifest, not to a supplied spec."""
+    doc = json.loads(Path(path).read_text())
+    root = Path(doc["evidence_root"]).resolve()
+    seq = expected_sequence()
+    problems = []
+    if root.is_relative_to(REPO):
+        problems.append("readiness root inside checkout")
+    if doc.get("readiness_contract") != READINESS_CONTRACT:
+        problems.append("readiness contract mismatch")
+    if doc.get("campaign_id") != "r2r3a-20261210" or doc.get("order") != seq:
+        problems.append("readiness order mismatch")
+    if doc.get("comparison_labels") != [p[0] for p in comparison_pairs()]:
+        problems.append("readiness comparison set mismatch")
+    arms = doc.get("arms")
+    if not isinstance(arms, list) or len(arms) != len(seq):
+        problems.append("readiness arm count mismatch")
+        return doc, problems
+    prefix = root / "prefix66.json"
+    if sha256(prefix) != doc.get("prefix66_sha256"):
+        problems.append("readiness prefix binding mismatch")
+    snap = Path(doc.get("snapshot", ""))
+    if not outside(snap) or not snap.is_dir() or snapshot_digest(snap) != doc.get("snapshot_sha256"):
+        problems.append("readiness snapshot binding mismatch")
+    binaries = doc.get("binaries") or {}
+    by_id = {s["run_id"]: s for s in seq}
+    for i, entry in enumerate(arms):
+        want = seq[i]
+        if (entry.get("run_id") != want["run_id"] or entry.get("arm") != want["arm"]
+                or entry.get("kind") != want["kind"] or entry.get("order") != want["order"]):
+            problems.append(f"readiness order entry {i}")
+            continue
+        spec_path = root / "specs" / f"{want['run_id']}.json"
+        if Path(entry.get("spec", "")).resolve() != spec_path or not spec_path.is_file():
+            problems.append(f"readiness spec path {want['run_id']}")
+            continue
+        if sha256(spec_path) != entry.get("spec_sha256"):
+            problems.append(f"readiness spec hash {want['run_id']}")
+            continue
+        try:
+            spec = json.loads(spec_path.read_text())
+        except (OSError, ValueError):
+            problems.append(f"readiness spec unreadable {want['run_id']}")
+            continue
+        core, errors = validate_spec(spec, fresh=fresh)
+        if errors or core is None:
+            problems.append(f"readiness spec invalid {want['run_id']}")
+            continue
+        if entry.get("env_sha256") != hashlib.sha256(json.dumps(
+                spec["env"], sort_keys=True).encode()).hexdigest():
+            problems.append(f"readiness env hash {want['run_id']}")
+        bind = binaries.get(spec["arm"]) or {}
+        if (Path(spec["binary"]).resolve() != Path(bind.get("path", "")).resolve()
+                or spec["binary_sha256"] != bind.get("sha256")):
+            problems.append(f"readiness binary binding {want['run_id']}")
+        if (str(spec["snapshot"]) != str(snap)
+                or spec["snapshot_sha256"] != doc.get("snapshot_sha256")):
+            problems.append(f"readiness snapshot binding {want['run_id']}")
+        if spec["prefix"]["sha256"] != doc.get("prefix66_sha256"):
+            problems.append(f"readiness prefix binding {want['run_id']}")
+        if spec["order"] != by_id[spec["run_id"]]["order"]:
+            problems.append(f"readiness spec order {want['run_id']}")
+    sizes = doc.get("capture_expected_bytes") or {}
+    if any(not isinstance(sizes.get(k), int) or sizes[k] <= 0 for k in
+           ("pre", "post", "end65", "end66")):
+        problems.append("readiness storage binding missing")
+    return doc, problems
+
+
+def freeze_target_policy(ledger, persist):
+    """Freeze the approved relaxed pressure-aware target contract.
+
+    Strict selection is deliberately not used here: strict profiles have no
+    native NORMAL/WARN/CRITICAL requirement and could bypass it. The frozen
+    gate requires both native mechanisms, stable pre-admission and a baseline-
+    derived swap ceiling, and is reused unchanged for all ten arms.
+    """
+    frozen = ledger.get("resource_policy")
+    if frozen is None:
+        with resource_policy.pressure_observation() as observation:
+            if not observation.available or observation.state != "normal":
+                return None, {"reason": "relaxed target requires NORMAL native pressure"}
+            gate = resource_policy.relaxed_profile()
+            decision = resource_policy.stable_pre_admission(host, observation, gate)
+            if not decision["ok"]:
+                return None, {"reason": "relaxed target pre-admission failed",
+                              "pre_admission": decision}
+            baseline_swap = decision["samples"][-1]["swap"]
+            gate["swap_limit"] = resource_policy.relaxed_swap_limit(baseline_swap)
+            gate["contract"] = TARGET_POLICY_CONTRACT
+            ledger["resource_policy"] = {
+                "kind": "target", "gate": gate,
+                "decision": {**decision, "baseline_swap_mib": baseline_swap},
+                "frozen_at": "campaign", "campaign_frozen": True,
+                "observation_contract": TARGET_POLICY_CONTRACT,
+                "policy_source_sha256": sha256(HERE / "c30e_e1_resource_policy.py"),
+                "native_observation": {"available": True, "state": observation.state},
+            }
+            persist()
+            return gate, ledger["resource_policy"]["decision"]
+    if (not isinstance(frozen, dict) or frozen.get("kind") != "target"
+            or frozen.get("observation_contract") != TARGET_POLICY_CONTRACT
+            or frozen.get("policy_source_sha256") != sha256(HERE / "c30e_e1_resource_policy.py")):
+        return None, {"reason": "frozen target policy contract mismatch"}
+    gate = frozen.get("gate")
+    decision = frozen.get("decision")
+    admitted = decision.get("ok") if isinstance(decision, dict) else None
+    if admitted is None:
+        admitted = (decision.get("pre_admission") or {}).get("ok") \
+            if isinstance(decision, dict) else None
+    if (not isinstance(gate, dict) or not isinstance(decision, dict)
+            or gate.get("name") != resource_policy.RELAXED_DARWIN["name"]
+            or gate.get("require_pressure_normal") is not True
+            or not gate.get("swap_limit") or gate.get("contract") != TARGET_POLICY_CONTRACT
+            or admitted is not True
+            or (frozen.get("native_observation") or {}).get("state") != "normal"):
+        return None, {"reason": "frozen target policy is not the relaxed pressure-aware contract"}
+    return gate, decision
+
+
+def prelaunch_problems(spec, core, outdir, readiness):
+    """Everything that can block a launch is checked before run_monitored."""
+    problems = []
+    rid = core["run_id"]
+    seq = {s["run_id"]: s for s in expected_sequence()}
+    # run_arm creates the empty captures directory before this check; only
+    # pre-existing *other* content makes an evidence directory stale.
+    stale_entries = [p for p in outdir.iterdir() if p.name != "captures"] \
+        if outdir.is_dir() else []
+    if stale_entries:
+        problems.append("evidence directory not fresh")
+    binary = Path(spec["binary"])
+    if (sha256(binary) != spec.get("binary_sha256")
+            or sha256(binary) != (readiness["binaries"].get(core["arm"]) or {}).get("sha256")):
+        problems.append("binary identity not bound")
+    if (snapshot_digest(spec["snapshot"]) != spec.get("snapshot_sha256")
+            or spec["snapshot_sha256"] != readiness.get("snapshot_sha256")):
+        problems.append("snapshot identity not bound")
+    if spec["prefix"]["sha256"] != readiness.get("prefix66_sha256"):
+        problems.append("prefix identity not bound")
+    for key, shape in spec["capture_specs"].items():
+        path = Path(spec["captures"][key])
+        if not path.is_absolute() or os.path.lexists(path):
+            problems.append("capture path not fresh:" + key)
+            continue
+        try:
+            qual.preflight(path, shape)
+        except (OSError, ValueError):
+            problems.append("capture preflight failed:" + key)
+    required_total = 10 * sum(readiness["capture_expected_bytes"].values())
+    root = Path(readiness["evidence_root"])
+    if shutil.disk_usage(root).free < required_total + (1 << 28):
+        problems.append("aggregate storage unavailable")
+    if stale_processes():
+        problems.append("stale process before launch")
+    cache_dir = Path(spec["cache"]["dir"])
+    source = spec["cache"]["source_run_id"]
+    inventory = cache_inventory(cache_dir)
+    if core["kind"] == "warm_on":
+        if source != run_id_for(core["arm"], 1) or len(inventory) != 1:
+            problems.append("warm cache ownership not singular")
+        else:
+            manifest_path = root / "arms" / source / "manifest.json"
+            try:
+                source_manifest = json.loads(manifest_path.read_text())
+                expected_inv = [(c["name"], c["sha256"]) for c in source_manifest["cache_after"]]
+                if (source_manifest.get("status") != "valid" or source_manifest.get("run_id") != source
+                        or [(c["name"], c["sha256"]) for c in inventory] != expected_inv):
+                    problems.append("warm cache object not bound to source")
+            except (OSError, ValueError, KeyError, TypeError):
+                problems.append("warm cache source unbound")
+    else:
+        if cache_dir.name != rid or inventory:
+            problems.append("cold cache dir not fresh/owned")
+    if seq[rid]["order"] != spec["order"]:
+        problems.append("spec order not bound")
+    return problems
+
+
+def run_due_comparisons(root, ledger, ledger_path, persist):
+    """Compare as soon as each pair's second artifact is valid; stop on mismatch."""
+    settled = {a["run_id"] for a in ledger["arms"] if a.get("status") == "valid"}
+    comparisons = ledger.setdefault("comparisons", {})
+    reports = root / "comparisons"
+    reports.mkdir(exist_ok=True)
+    for label, a_run, a_key, b_run, b_key, routes in comparison_pairs():
+        if label in comparisons or a_run not in settled or b_run not in settled:
+            continue
+        if routes == "objects":
+            _, ma = load_arm(root, a_run)
+            _, mb = load_arm(root, b_run)
+            rep = {"equal": [(c["name"], c["sha256"], c["bytes"]) for c in ma["cache_after"]]
+                   == [(c["name"], c["sha256"], c["bytes"]) for c in mb["cache_after"]],
+                   "routes_mode": "objects", "label": label, "mismatches": [],
+                   "mismatch_count": 0, "kinds": {}}
+        else:
+            sa, ma = load_arm(root, a_run)
+            sb, mb = load_arm(root, b_run)
+            rep = cache_compare.compare_captures(
+                root / "arms" / a_run / "captures" / f"{a_key}.bin",
+                sa["capture_specs"][a_key],
+                root / "arms" / b_run / "captures" / f"{b_key}.bin",
+                sb["capture_specs"][b_key], routes=routes, label=label)
+        safe = cache_compare.safe_summary(rep) if "kinds" in rep and routes != "objects" \
+            else {"label": label, "equal": rep["equal"], "routes_mode": rep["routes_mode"],
+                  "mismatch_count": rep["mismatch_count"], "mismatches": rep["mismatches"]}
+        path = reports / f"{label}.json"
+        save(path, rep)
+        comparisons[label] = {"equal": rep["equal"], "summary": safe,
+                              "report_sha256": sha256(path)}
+        persist()
+        if not rep["equal"]:
+            ledger["aborted"] = True
+            ledger["abort_reason"] = [f"comparison mismatch:{label}"]
+            ledger["failed_arm"] = b_run
+            persist()
+            print("COMPARISON MISMATCH " + label, file=sys.stderr)
+            return 1
+    return 0
+
+
+def run_arm(spec, core, outdir, campaign, ledger_path, gate, ledger, readiness):
+    """Launch only after every pre-launch problem check has passed."""
     arm_record = {"run_id": core["run_id"], "evidence_dir": str(outdir),
                   "status": "started"}
     ledger["arms"].append(arm_record)
     save(ledger_path, ledger)
-    problems = []
     outdir.mkdir(parents=True, exist_ok=False)
-    capdir = outdir / "captures"
-    capdir.mkdir()
+    (outdir / "captures").mkdir()
     kind = core["kind"]
     result = {"run_id": core["run_id"], "arm": core["arm"], "kind": kind,
               "spec_sha256": sha256(Path(spec["spec_path"])) if "spec_path" in spec else None,
               "mode": "cache-target", "gate": gate["name"],
               "engine_started": False}
+
+    def finish():
+        result["problems"] = problems
+        result["valid"] = not problems
+        verdict = outdir / "verdict.json"
+        save(verdict, result)
+        save(outdir / "manifest.json", result)
+        arm_record["verdict_sha256"] = sha256(verdict)
+        if problems:
+            ledger["aborted"] = True
+            ledger["abort_reason"] = problems
+            ledger["failed_arm"] = core["run_id"]
+            arm_record["status"] = "invalid"
+            save(ledger_path, ledger)
+            print("ARM INVALID " + json.dumps({"run_id": core["run_id"],
+                  "problems": problems}, sort_keys=True), file=sys.stderr)
+            return 1
+        arm_record["status"] = "valid"
+        save(ledger_path, ledger)
+        print("ARM VALID " + json.dumps({"run_id": core["run_id"]}, sort_keys=True))
+        return 0
+
+    # Phase 1: no process may be spawned if any of this fails.
+    problems = prelaunch_problems(spec, core, outdir, readiness)
+    if problems:
+        return finish()
+
+    kind = core["kind"]
+    cache_dir = Path(spec["cache"]["dir"])
+    before_cache = cache_inventory(cache_dir) if kind == "warm_on" else []
+    identity_before = {"binary": sha256(spec["binary"]),
+                       "snapshot": snapshot_digest(spec["snapshot"]),
+                       "prefix": sha256(spec["prefix"]["path"])}
+    result["identity_before"] = identity_before
+    result["cache_before"] = before_cache
+    log, obs = outdir / "arm.log", outdir / "memory.jsonl"
     try:
-        for key, shape in spec["capture_specs"].items():
-            qual.preflight(Path(spec["captures"][key]), shape)
-        cache_dir = Path(spec["cache"]["dir"])
-        before_cache = cache_inventory(cache_dir) if kind == "warm_on" else []
-        if kind == "warm_on" and len(before_cache) != 1:
-            problems.append("warm cache source not exactly one object")
-        if kind != "warm_on" and cache_dir.exists() and any(cache_dir.iterdir()):
-            problems.append("cold cache dir not empty")
-        stale_before = stale_processes()
-        if stale_before:
-            problems.append("stale process before launch")
-        identity_before = {"binary": sha256(spec["binary"]),
-                           "snapshot": snapshot_digest(spec["snapshot"]),
-                           "prefix": sha256(spec["prefix"]["path"])}
-        result["identity_before"] = identity_before
-        result["cache_before"] = before_cache
-        log, obs = outdir / "arm.log", outdir / "memory.jsonl"
         result["engine_started"] = True
-        mon = run_monitored(spec["argv"], env=spec["env"], log=log, observations=obs,
-                            arm=f"r2r3a-{core['run_id']}", timeout=gate["timeout"],
-                            interval=0.5, swap_growth=gate.get("swap_growth"),
-                            swap_limit=gate.get("swap_limit"),
-                            admission_swap=gate["admission_swap"], policy=gate)
+        mon = run_monitored(
+            spec["argv"], env=spec["env"], log=log, observations=obs,
+            arm=f"r2r3a-{core['run_id']}", timeout=gate["timeout"],
+            interval=0.5, swap_growth=gate.get("swap_growth"),
+            swap_limit=gate.get("swap_limit"), admission_swap=gate["admission_swap"],
+            policy=gate, stop_on_log=device_error_line)
         result["monitor"] = mon
         if mon["exit"] != 0 or mon["stop"]:
             problems.append("monitor failure")
+        cleanup_problem = observer_cleanup_problem(mon)
+        if cleanup_problem:
+            problems.append(cleanup_problem)
         if mon["cleanup"].get("live_children_after_signals") or mon["cleanup"].get("signals"):
             problems.append("cleanup not verified")
-        # Captures per kind.
+        if any(device_error_line(line) for line in log.read_bytes().splitlines()):
+            problems.append("device error in owned log")
+
         expected_caps = ("post", "end65", "end66") if kind == "warm_on" \
             else ("pre", "end65", "end66")
         absent_caps = ("pre",) if kind == "warm_on" else ("post",)
@@ -337,11 +617,13 @@ def run_arm(spec, core, outdir, campaign, ledger_path, gate, ledger):
             if not p.is_file():
                 problems.append(f"capture missing {key}")
             else:
-                result["captures"][key] = qual.validate(p, spec["capture_specs"][key])
+                checked = qual.validate(p, spec["capture_specs"][key])
+                result["captures"][key] = checked
+                if not checked.get("complete"):
+                    problems.append(f"capture incomplete {key}")
         for key in absent_caps:
             if Path(spec["captures"][key]).exists():
                 problems.append(f"unexpected capture {key}")
-        # Cache object afterwards.
         after_cache = cache_inventory(cache_dir)
         result["cache_after"] = after_cache
         if kind == "warm_on":
@@ -350,58 +632,67 @@ def run_arm(spec, core, outdir, campaign, ledger_path, gate, ledger):
                 problems.append("cache object changed across warm reader")
         elif len(after_cache) != 1:
             problems.append("cold cache object count != 1")
-        # Accounting reconciliation from the owned log.
+
+        # Effective execution: an IQ2 report marker alone never qualifies.
+        capture_hashes = {key: sha256(Path(spec["captures"][key]))
+                          for key in expected_caps
+                          if Path(spec["captures"][key]).is_file()}
+        execution = cache_execution.evidence(
+            log, mon, arm=core["arm"], kind=kind,
+            binary_sha256=identity_before["binary"], captures=capture_hashes,
+            positions=spec["prefix"]["positions"])
+        result["execution"] = execution
+        if not execution["qualified"]:
+            problems.append("effective execution evidence failed")
+
         text = log.read_text(errors="replace") if log.exists() else ""
         instrumented, regions = accounting.parse_exec(text)
-        acct = accounting.reconcile(kind, instrumented, regions,
-                                     accounting.parse_events(text),
-                                     iq2_present="[qwen36 c30e-e1-iq2]" in text)
+        acct = accounting.reconcile(
+            kind, instrumented, regions, accounting.parse_events(text),
+            iq2_present="[qwen36 c30e-e1-iq2]" in text, arm=core["arm"],
+            execution_qualified=execution["qualified"])
         result["accounting"] = acct
         if not acct["pass"]:
             problems.append("accounting reconciliation failed")
-        # Identity must not change during the arm.
-        if sha256(spec["binary"]) != identity_before["binary"] or \
-                snapshot_digest(spec["snapshot"]) != identity_before["snapshot"]:
+        if (sha256(spec["binary"]) != identity_before["binary"]
+                or snapshot_digest(spec["snapshot"]) != identity_before["snapshot"]):
             problems.append("identity changed during arm")
         if stale_processes():
             problems.append("stale process after arm")
     except BaseException as exc:
         result["error"] = type(exc).__name__
         problems.append("arm exception")
-    result["problems"] = problems
-    result["valid"] = not problems
-    verdict = outdir / "verdict.json"
-    save(verdict, result)
-    save(outdir / "manifest.json", result)
-    arm_record["verdict_sha256"] = sha256(verdict)
-    if problems:
-        ledger["aborted"] = True
-        ledger["abort_reason"] = problems
-        ledger["failed_arm"] = core["run_id"]
-        arm_record["status"] = "invalid"
-        save(ledger_path, ledger)
-        print("ARM INVALID " + json.dumps({"run_id": core["run_id"],
-              "problems": problems}, sort_keys=True), file=sys.stderr)
-        return 1
-    arm_record["status"] = "valid"
-    save(ledger_path, ledger)
-    print("ARM VALID " + json.dumps({"run_id": core["run_id"]}, sort_keys=True))
-    return 0
+    return finish()
 
 
 def run_target(args):
     if not args.target_authorized:
         args.parser.error("target execution requires a separate --target-authorized decision")
+    readiness, rproblems = load_readiness(args.readiness)
+    if rproblems:
+        print("READINESS REFUSED: " + "; ".join(rproblems), file=sys.stderr)
+        return 2
     spec = json.loads(args.spec.read_text())
     core, errors = validate_spec(spec)
     if errors:
         print("SPEC INVALID: " + "; ".join(errors), file=sys.stderr)
         return 2
+    seq = expected_sequence()
+    entry = next((s for s in seq if s["run_id"] == core["run_id"]), None)
+    if entry is None or spec["order"] != entry["order"]:
+        print("SPEC REFUSED: run_id/order not in reviewed manifest", file=sys.stderr)
+        return 2
+    bound = readiness["arms"][entry["order"]]
+    if (Path(bound["spec"]).resolve() != args.spec.resolve()
+            or sha256(args.spec) != bound["spec_sha256"]):
+        print("SPEC REFUSED: supplied spec is not the readiness-bound artifact", file=sys.stderr)
+        return 2
     campaign = Path(spec["campaign_dir"]).resolve()
-    if str(campaign) != str(args.campaign.resolve()):
-        args.parser.error("--campaign must match the canonical directory bound in the spec")
-    runtime = target_runtime()
-    outdir = (Path(spec["campaign_dir"]).parent / "arms" / core["run_id"]).resolve()
+    canonical = Path(readiness["evidence_root"]).resolve() / "campaign"
+    if str(campaign) != str(canonical) or str(campaign) != str(args.campaign.resolve()):
+        args.parser.error("--campaign must be the readiness-bound canonical directory")
+    target_runtime()
+    outdir = campaign.parent / "arms" / core["run_id"]
     if os.path.lexists(outdir) and any(outdir.iterdir()):
         print("ARM REFUSED: evidence directory not fresh", file=sys.stderr)
         return 2
@@ -410,11 +701,19 @@ def run_target(args):
     identity = {"campaign_id": spec["campaign_id"], "mode": "cache-target",
                 "directory": str(campaign)}
     with campaign_lock(lock_path, core["run_id"]):
-        if os.path.lexists(ledger_path):
-            ledger = json.loads(ledger_path.read_text())
-        else:
-            ledger = {**identity, "aborted": False, "abort_reason": None,
-                      "arms": [], "resource_policy": None}
+        ledger = json.loads(ledger_path.read_text()) if os.path.lexists(ledger_path) else \
+            {**identity, "aborted": False, "abort_reason": None, "arms": [],
+             "resource_policy": None, "comparisons": {}}
+        prior = [a["run_id"] for a in ledger["arms"]]
+        if prior != [s["run_id"] for s in seq[:len(prior)]]:
+            print("CAMPAIGN REFUSED: exact ten-arm order broken", file=sys.stderr)
+            return 2
+        for arm in ledger["arms"]:
+            verdict = campaign.parent / "arms" / arm["run_id"] / "verdict.json"
+            if (arm.get("status") != "valid" or not verdict.is_file()
+                    or sha256(verdict) != arm.get("verdict_sha256")):
+                print("CAMPAIGN REFUSED: prior arm verdict not hash-bound", file=sys.stderr)
+                return 2
         problem = campaign_decision(
             ledger, identity, core["run_id"], outdir,
             dependency={"requires_all": spec["requires_all"]} if spec["requires_all"] else None)
@@ -425,15 +724,17 @@ def run_target(args):
         def persist():
             save(ledger_path, ledger)
 
-        import c30e_e1_resource_policy as resource_policy
-        with resource_policy.pressure_observation() as observation:
-            gate, _sel = resolve_campaign_policy(ledger, "target", host, observation, persist)
+        gate, decision = freeze_target_policy(ledger, persist)
         if gate is None:
-            print("CAMPAIGN REFUSED: no target gate", file=sys.stderr)
+            print("CAMPAIGN REFUSED: " + str((decision or {}).get("reason", "no target gate")),
+                  file=sys.stderr)
             return 2
-        spec = dict(spec)
-        spec["spec_path"] = str(args.spec.resolve())
-        return run_arm(spec, core, outdir, campaign, ledger_path, gate, ledger)
+        bound_spec = dict(spec)
+        bound_spec["spec_path"] = str(args.spec.resolve())
+        rc = run_arm(bound_spec, core, outdir, campaign, ledger_path, gate, ledger, readiness)
+        if rc:
+            return rc
+        return run_due_comparisons(campaign.parent, ledger, ledger_path, persist)
 
 
 def load_arm(root, run_id):
@@ -442,55 +743,73 @@ def load_arm(root, run_id):
     return spec, manifest
 
 
+def finalize_problems(root, ledger, readiness):
+    """Ten hash-bound valid arms and all immediate comparisons are mandatory."""
+    problems = []
+    seq = expected_sequence()
+    arms = ledger.get("arms")
+    if not isinstance(arms, list) or len(arms) != 10:
+        return ["ledger does not have ten arms"]
+    if [a.get("run_id") for a in arms] != [s["run_id"] for s in seq]:
+        problems.append("ledger order differs from reviewed manifest")
+    for arm in arms:
+        rid = arm.get("run_id")
+        verdict = root / "arms" / str(rid) / "verdict.json"
+        if arm.get("status") != "valid" or not verdict.is_file() \
+                or sha256(verdict) != arm.get("verdict_sha256"):
+            problems.append("arm not valid or not hash-bound:" + str(rid))
+    bound = {a["run_id"]: a for a in readiness["arms"]}
+    for arm in arms:
+        entry = bound.get(arm.get("run_id"))
+        if entry is None or sha256(root / "specs" / f"{arm['run_id']}.json") != \
+                entry.get("spec_sha256"):
+            problems.append("arm spec not readiness-bound:" + str(arm.get("run_id")))
+    comparisons = ledger.get("comparisons") or {}
+    for label, *_ in comparison_pairs():
+        item = comparisons.get(label)
+        if not isinstance(item, dict) or item.get("equal") is not True:
+            problems.append("comparison missing or unequal:" + label)
+            continue
+        path = root / "comparisons" / f"{label}.json"
+        if not path.is_file() or sha256(path) != item.get("report_sha256"):
+            problems.append("comparison report not hash-bound:" + label)
+    if ledger.get("aborted") is True:
+        problems.append("campaign ledger is aborted")
+    if (ledger.get("resource_policy") or {}).get("observation_contract") != TARGET_POLICY_CONTRACT:
+        problems.append("frozen target policy contract missing")
+    return problems
+
+
 def finalize(args):
     root = args.evidence_root.resolve()
-    results = {}
-    ok = True
-
-    def cmp_pair(label, a_run, a_key, b_run, b_key, routes):
-        nonlocal ok
-        sa, ma = load_arm(root, a_run)
-        sb, mb = load_arm(root, b_run)
-        path_a = root / "arms" / a_run / "captures" / f"{a_key}.bin"
-        path_b = root / "arms" / b_run / "captures" / f"{b_key}.bin"
-        rep = cache_compare.compare_captures(
-            path_a, sa["capture_specs"][a_key], path_b, sb["capture_specs"][b_key],
-            routes=routes, label=label)
-        results[label] = cache_compare.safe_summary(rep)
-        ok = ok and rep["equal"]
-
-    for arm in ("cpu", "metal"):
-        off, on1, on2, w1, w2 = (run_id_for(arm, i) for i in range(5))
-        for key in ("pre", "end65", "end66"):
-            cmp_pair(f"{arm}-off-vs-on1-{key}", off, key, on1, key, "exact")
-            cmp_pair(f"{arm}-on1-vs-on2-{key}", on1, key, on2, key, "exact")
-            if key == "pre":
-                cmp_pair(f"{arm}-on1pre-vs-w1post", on1, "pre", w1, "post",
-                         "prefix_absent_ok")
-                cmp_pair(f"{arm}-on1pre-vs-w2post", on1, "pre", w2, "post",
-                         "prefix_absent_ok")
-                cmp_pair(f"{arm}-w1post-vs-w2post", w1, "post", w2, "post", "exact")
-            else:
-                cmp_pair(f"{arm}-on1-vs-w1-{key}", on1, key, w1, key, "exact")
-                cmp_pair(f"{arm}-on1-vs-w2-{key}", on1, key, w2, key, "exact")
-                cmp_pair(f"{arm}-w1-vs-w2-{key}", w1, key, w2, key, "exact")
-        # Cache objects: cold1 == cold2, and cold1 unchanged by warm readers
-        # (arm manifests already assert per-reader immutability).
-        inv = {}
-        for rid in (on1, on2):
-            _, man = load_arm(root, rid)
-            inv[rid] = [(c["name"], c["sha256"], c["bytes"]) for c in man["cache_after"]]
-        same = inv[on1] == inv[on2]
-        results[f"{arm}-cache-objects-cold1-cold2"] = {"equal": same}
-        ok = ok and same
-    report = {"equal": ok, "comparisons": results,
+    readiness, rproblems = load_readiness(args.readiness, fresh=False)
+    if rproblems:
+        print("READINESS REFUSED: " + "; ".join(rproblems), file=sys.stderr)
+        return 2
+    campaign = root / "campaign"
+    ledger_path, _ = campaign_files(campaign)
+    if not ledger_path.is_file():
+        print("FINALIZE REFUSED: no campaign ledger", file=sys.stderr)
+        return 2
+    ledger = json.loads(ledger_path.read_text())
+    problems = finalize_problems(root, ledger, readiness)
+    if problems:
+        print("FINALIZE REFUSED: " + "; ".join(problems), file=sys.stderr)
+        return 2
+    results = {label: (ledger["comparisons"][label]["summary"])
+               for label, *_ in comparison_pairs()}
+    report = {"equal": True, "comparisons": results,
               "assertions": accounting.assertion_enumeration(),
-              "assertions_enumerated": len(accounting.assertion_enumeration())}
+              "assertions_enumerated": len(accounting.assertion_enumeration()),
+              "finalize_binding": {"readiness_contract": READINESS_CONTRACT,
+                                   "target_policy_contract": TARGET_POLICY_CONTRACT,
+                                   "arms": len(ledger["arms"]),
+                                   "comparisons": len(results)}}
     out = root / "campaign-comparison.json"
-    out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
-    print(json.dumps({"equal": ok, "comparisons": len(results),
+    save(out, report)
+    print(json.dumps({"equal": True, "comparisons": len(results),
                       "report_sha256": sha256(out)}, sort_keys=True))
-    return 0 if ok else 1
+    return 0
 
 
 def main():
@@ -509,10 +828,12 @@ def main():
     p = sub.add_parser("run")
     p.add_argument("--spec", type=Path, required=True)
     p.add_argument("--campaign", type=Path, required=True)
+    p.add_argument("--readiness", type=Path, required=True)
     p.add_argument("--target-authorized", action="store_true")
     p.set_defaults(parser=ap, func=run_target)
     p = sub.add_parser("finalize")
     p.add_argument("--evidence-root", type=Path, required=True)
+    p.add_argument("--readiness", type=Path, required=True)
     p.set_defaults(parser=ap, func=finalize)
     args = ap.parse_args()
     return args.func(args)

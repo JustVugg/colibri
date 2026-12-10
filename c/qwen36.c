@@ -13702,6 +13702,10 @@ int main(int argc, char **argv) {
 #ifdef C30E_CACHE_QUAL
     if (getenv("C30E_CACHE_QUAL") && is_ref) {
         int rc = c30e_cache_qual_run(&m, prompt, full, np, nfull);
+        /* The diagnostic path returns before tf_nll()'s normal teardown;
+         * emit the same terminal phase marker so owned-process phase
+         * coverage is complete for the effective-execution evidence. */
+        c30e_memory_phase("teardown");
         free(buf); free(arena);
         return rc;
     }
