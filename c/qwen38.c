@@ -3006,7 +3006,9 @@ static float *q38_serve_prefill_at(Model *m,const int *ids,int from,int np,ColiP
     if(a<=from)return q38_serve_prefill(m,ids,from,np,ctl);
     float *lo=q38_serve_prefill(m,ids,from,a,ctl);
     if(!lo)return NULL;
+    q38_pf_mark("answer start",a,np);
     *snapped=q38_prefix_cache_save(m,ids,a,lo,0);
+    q38_pf_mark("snapshot",a,np);
     free(lo);
     return q38_serve_prefill(m,ids,a,np,ctl);
 }
@@ -3057,7 +3059,9 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
 #ifdef COLI_VULKAN
     if(lone) q38c_retry(m);   /* a chain that stopped with the device alive comes back (vkc_chain_retry) */
 #endif
+    q38_pf_mark(NULL,0,0);
     encode_text_n(q->payload,(size_t)q->plen,&ids,&np); /* byte-counted prompt; qwen38 adds no BOS */
+    q38_pf_mark("encoded",np,0);
     if(g_pending_image.present&&!lone){
         /* a picture's answer turns by its 3D rope positions (q38_vision_attach) for as long as it
          * decodes; a multiplexed step's rows carry one position each */
@@ -3221,6 +3225,7 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
             else k->len=0;                 /* senza stato lo scatto e una bugia */
         }
     }
+    q38_pf_mark("prefilled",reuse,np);
     if(reuse!=np&&!snapped&&
        !q38_prefix_cache_save(m,ids,np,lo,0)&&getenv("Q38_PREFIX_LOG"))
         fprintf(stderr,"[qwen38 prefix] cache disabled for request %s (state snapshot unavailable)\n",q->id);
@@ -3230,6 +3235,7 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     /* the prompt has been read: what follows is the decode's share of the request */
     clk->prefill_hits=m->hits; clk->prefill_misses=m->miss; clk->prefill_timers=m->timers;
     qt_counters(&clk->prefill_qt);
+    q38_pf_mark("serve start done",np,0);
     *ids_out=ids; *np_out=np; *lo_out=lo;
     return 1;
 }

@@ -665,6 +665,11 @@ typedef struct ColiCudaChainOps {
     /* norm_q: norm (a decode step's rows, up to 8) and y's quantization for the multi launch that follows it at once (y whole
      * from its start, as norm_half's); 1 done, -1 not taken (norm then), 0 a failure */
     int (*norm_q)(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p);
+    /* write_rep: `rows` rows of src (src_pitch floats apart, the first `len` of each) into dst (a DEV buffer) at off, rows
+     * pitch floats apart, each into its `reps` places len floats apart (the first from the host, the others copied on the
+     * device): a prompt's embeddings as its rows' hyper-connection streams, a quarter of the bytes over the bus; 1 done,
+     * -1 not taken (the caller writes the rows whole), 0 a failure */
+    int (*write_rep)(CcBuf *dst, size_t off, size_t pitch, const float *src, size_t src_pitch, size_t len, int rows, int reps);
 } ColiCudaChainOps;
 #define CC_INK2_MOE      1   /* cc_moe's act 1, esc_off, planar 2 entries and NVFP4 (fmt 140) in a decode step's rows */
 #define CC_INK2_LOOPGATE 2   /* cc_ew's CC_EW_LOOPGATE */
@@ -732,6 +737,11 @@ static inline int cc_norm_half(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
 static inline int cc_norm_q(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
     const ColiCudaChainOps *o = cc_ops();
     return o && o->size >= offsetof(ColiCudaChainOps, norm_q) + sizeof o->norm_q && o->norm_q ? o->norm_q(x, w, y, p) : -1;
+}
+static inline int cc_write_rep(CcBuf *dst, size_t off, size_t pitch, const float *src, size_t src_pitch, size_t len, int rows, int reps) {
+    const ColiCudaChainOps *o = cc_ops();
+    return o && o->size >= offsetof(ColiCudaChainOps, write_rep) + sizeof o->write_rep && o->write_rep ?
+           o->write_rep(dst, off, pitch, src, src_pitch, len, rows, reps) : -1;
 }
 static inline int cc_side_begin(void) { return cc_side_ready() ? cc_ops()->side_begin() : 0; }
 static inline int cc_side_end(void) { return cc_side_ready() ? cc_ops()->side_end() : 1; }

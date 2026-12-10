@@ -4184,6 +4184,33 @@ static int cc_write(CcBuf *dst, size_t off, const void *src, size_t bytes) {
     if (dst->kind != CC_DEV) { std::memcpy((char *)dst->h + off * 4, src, bytes); return 1; }
     return cc_ok(c, cudaMemcpyAsync(dst->d + off, src, bytes, cudaMemcpyHostToDevice, c->stream), "write");
 }
+/* cc_write_rep's copies on the device: row r's first len floats into its places 1..reps-1 */
+__global__ static void cc_rep_k(float *__restrict__ d, long long rows, long long pitch, long long len, int reps) {
+    COLI_PDL_WAIT();
+    const long long per = (long long)(reps - 1) * len, gid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= rows * per) return;
+    const long long r = gid / per, k = gid - r * per, p = 1 + k / len, j = k - (p - 1) * len;
+    d[r * pitch + p * len + j] = d[r * pitch + j];
+}
+/* `rows` rows of the host's src into a DEV buffer, each row's first len floats reps times over: the first through the
+ * copy engine (one 2D copy), the others on the device. The same values as cc_write of the rows whole when the host's
+ * row holds its first len floats reps times (a prompt's hyper-connection streams start as the embedding in each) */
+static int cc_write_rep(CcBuf *dst, size_t off, size_t pitch, const float *src, size_t src_pitch, size_t len, int rows, int reps) {
+    CcCtx *c = live();
+    if (!c || !dst || !src || rows < 0 || reps < 1 || len < 1 || pitch < len * (size_t)reps || src_pitch < len) return 0;
+    if (dst->kind != CC_DEV) return -1;
+    if (!rows) return 1;
+    if ((off + (size_t)(rows - 1) * pitch + len * (size_t)reps) * 4 > dst->bytes) return 0;
+    if (c->device_profile) coli_cuda_qx_invalidate(c->device, dst->d + off, (size_t)rows * pitch);
+    g_st.bytes_up += (size_t)rows * len * 4; g_st.ops++;
+    if (!cc_ok(c, cudaMemcpy2DAsync(dst->d + off, pitch * 4, src, src_pitch * 4, len * 4, (size_t)rows, cudaMemcpyHostToDevice, c->stream),
+               "write rows"))
+        return 0;
+    if (reps == 1) return 1;
+    const long long tot = (long long)rows * (long long)(reps - 1) * (long long)len;
+    coli_launch(cc_rep_k, grid1((size_t)tot, 256), 256, 0, c->stream, dst->d + off, (long long)rows, (long long)pitch, (long long)len, reps);
+    return launched(c, "write rows (copies)");
+}
 static int cc_read(CcBuf *src, size_t off, void *dst, size_t bytes) {
     CcCtx *c = live();
     if (!c || !src || !dst) return 0;
@@ -6365,5 +6392,6 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_moe_sum_wait,
     cc_norm_half,
     cc_norm_q,
+    cc_write_rep,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }

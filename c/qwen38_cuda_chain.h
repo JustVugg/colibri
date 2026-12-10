@@ -84,6 +84,7 @@ typedef struct {
     int dn_where, host_zero, snap_valid;
     CcBuf *hyper, *hn, *low, *mix, *mixed, *inj_a, *inj_m, *blk, *q, *k, *v, *ip, *ctx, *qsc, *sel;
     CcBuf *hyper_all;                          /* every row's streams through a prompt run layer by layer (q38cc_forward_lm) */
+    const float *lz_h; int lz_n;               /* q38cc_streams_lazy: the host rows whose final streams stay in hyper_all */
     /* the streams the hyper-connections read and write (q38cc_gr_read, q38cc_gr_apply, q38cc_ple):
      * hyper, or (hyp) a prompt chunk's rows of hyper_all from row hoff, in place */
     CcBuf *hyp; int hoff;
@@ -191,6 +192,7 @@ typedef struct {
     size_t dm_stage_size;                /* dm_stage's bytes */
     unsigned long long dm_staged; double dm_stage_bytes;
     unsigned long long lm_forwards;            /* prompts run layer by layer */
+    unsigned long long lazy_prompts, lazy_rows, lazy_back;   /* q38cc_streams_lazy: prompts, MTP rows read on the card, fetches */
     /* adaptive promotion (q38cc_promote_*): the tier's arena is the chain's (own) */
     int own, promo_rate, stage_dirty;
     char *ar_base; size_t ar_slot, ar_off_u, ar_off_d; int ar_n;
@@ -269,6 +271,25 @@ static int q38cc_main_res_pct(Model *m) {
     return (int)((res * 100) / tot);
 }
 static int g_cuda_chain = 0;     /* COLI_CUDA_CHAIN asked for it and the chain is up */
+/* q38_forward's rows hold their first stream only (its count of streams), the embedding every stream starts from: the
+ * chain writes it into each (cc_write_rep), a quarter of a prompt's bytes over the bus and no copies on the host; 0 whole */
+static int g_q38cc_hyper_one = 0;
+/* step()'s forward, whose streams only the MTP head's rows read next (q38_mtp_feed): a layer-major prompt's last segment
+ * leaves its final streams in hyper_all for q38cc_mtp_rows to copy on the card, and only its last row comes down (the
+ * rest on demand, q38cc_streams_host); COLI_CUDA_CHAIN_LAZY_STREAMS=0 brings every row down */
+static int g_q38cc_streams_lazy = 0;
+static int q38cc_lazy_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_LAZY_STREAMS"); on = !(e && *e == '0'); }
+    return on;
+}
+#define Q38CC_ONE_ROWS 64   /* a forward of this many rows or more (a prompt's) */
+static int q38cc_hyper_one_ok(int S) {
+    static int on = -1;   /* COLI_CUDA_CHAIN_ONE_STREAM=0: the host writes every stream */
+    if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_ONE_STREAM"); on = !(e && *e == '0'); }
+    const ColiCudaChainOps *o = on && g_cuda_chain && S >= Q38CC_ONE_ROWS ? cc_ops() : NULL;
+    return o && o->size >= offsetof(ColiCudaChainOps, write_rep) + sizeof o->write_rep && o->write_rep;
+}
 static unsigned long long g_q38cc_mtp_rows;   /* the MTP head's rows the chain ran, every model (tests) */
 
 /* COLI_CUDA_CHAIN=1 asks for the chain, 0 turns it off; unset, on for a GGUF (without it the
@@ -4229,12 +4250,17 @@ static void q38cc_dm_books(Q38CChain *ch, Model *m, int n, int pb) {
  * copy kernel (cc_copy), not the copy engine, where they waited behind the megabytes of the experts
  * the chain promotes (cc_host_up: a draft's frame up to 12.5 ms late on an RTX PRO 4000); a
  * prompt chunk's through the engine. The frames before have finished: the mapped rows are free. */
-static int q38cc_hyper_in(Q38CChain *ch, const float *h, int n, int W) {
+/* one: the rows hold their first stream only (q38cc_hyper_one: the embedding, which every stream starts from), so its
+ * count of streams, else 0 */
+static int q38cc_hyper_in(Q38CChain *ch, const float *h, int n, int W, int one) {
     const size_t b = (size_t)n * W * 4;
     if (n <= Q38CC_DM_ROWS && cc_reserve(&ch->hyper_up, (size_t)Q38CC_DM_ROWS * W * 4, CC_UP)) {
-        memcpy(cc_ptr(ch->hyper_up), h, b);
+        float *u = (float *)cc_ptr(ch->hyper_up);
+        if (one > 1) { const int H = W / one; for (int s = 0; s < n; s++) for (int k = 0; k < one; k++) memcpy(u + (size_t)s * W + (size_t)k * H, h + (size_t)s * W, (size_t)H * 4); }
+        else memcpy(u, h, b);
         return cc_copy(ch->hyper, 0, ch->hyper_up, 0, (size_t)n * W);
     }
+    if (one > 1) return cc_write_rep(ch->hyper, 0, (size_t)W, h, (size_t)W, (size_t)(W / one), n, one) > 0;
     return cc_write(ch->hyper, 0, h, b);
 }
 static int q38cc_frame_begin(Q38CChain *ch) {
@@ -4513,7 +4539,12 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
     if (pipe) ch->lm_pipe++;
     for (int g0 = 0; g0 < S; g0 += SEG) {   /* a segment: its rows' streams up, the first staged layer's copy */
         int gn = S - g0 < SEG ? S - g0 : SEG;
-        if (!q38cc_frame_begin(ch) || !cc_write(ch->hyper_all, 0, hyper_h + (size_t)g0 * W, (size_t)gn * W * 4) ||
+        const int lazy = want_streams && g_q38cc_streams_lazy && q38cc_lazy_on() && g0 + gn >= S;   /* the last segment's streams stay */
+        const int one = g_q38cc_hyper_one;   /* the rows' first stream only: the chain writes it into each */
+        int up = q38cc_frame_begin(ch);
+        if (up) up = one > 1 ? cc_write_rep(ch->hyper_all, 0, (size_t)W, hyper_h + (size_t)g0 * W, (size_t)W, (size_t)(W / one), gn, one) > 0
+                             : cc_write(ch->hyper_all, 0, hyper_h + (size_t)g0 * W, (size_t)gn * W * 4);
+        if (!up ||
             !q38cc_push_state(ch, m, pos_base + g0) || !q38cc_stage_from(ch, m, 0)) { free(cs_all); return -1; }
         for (int i = 0; i < L; i++) {
             /* a served prompt's STOP or CANCEL between two layers (prompt_break.h): 2, the caller
@@ -4588,7 +4619,10 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                           q38cc_dm_layer_lm(ch, m, l, i, n, c0 == g0, c0 + n >= g0 + gn);
                 ok = ok && q38cc_moe_apply(ch, m, n, ch->dm_y);
                 if (ok) q38cc_df_tap(m, ch, i, n, c0 - g0);
-                if (ok && want_streams && i == L - 1) ok = cc_copy(ch->hypd, 0, ch->hyper_all, (size_t)(c0 - g0) * W, (size_t)n * W);   /* q38cc_forward reserved it */
+                /* the streams down (q38cc_forward reserved hypd): a lazy segment's last row only */
+                const int last_in = c0 <= S - 1 && S - 1 < c0 + n;
+                if (ok && want_streams && i == L - 1 && !lazy) ok = cc_copy(ch->hypd, 0, ch->hyper_all, (size_t)(c0 - g0) * W, (size_t)n * W);
+                if (ok && want_streams && i == L - 1 && lazy && last_in) ok = cc_copy(ch->hypd, 0, ch->hyper_all, (size_t)(S - 1 - g0) * W, (size_t)W);
                 int lo0 = S - nlogits > c0 ? S - nlogits - c0 : 0, lo_n = n - lo0;
                 if (ok && i == L - 1 && lo0 < n && c0 + n > S - nlogits) {
                     int dst = c0 + lo0 - (S - nlogits);
@@ -4599,7 +4633,8 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
                 ok = ok && cc_submit(1);   /* the frame's stream: the next staged layer's copy goes on beside the next frames */
                 m->timers.seconds[Q38_TM_DENSE_MATMUL] += now_s() - t0; ch->wait_ms += (now_s() - t0) * 1e3;
                 if (!ok || (hyb_i && cc_host_wait_gave_up(ch->dm_hfl, "qwen38"))) { if (hyb_i) q38cc_lmh_end(ch); free(cs_all); return -1; }
-                if (want_streams && i == L - 1) memcpy(hyper_h + (size_t)c0 * W, cc_ptr(ch->hypd), (size_t)n * W * 4);   /* the frame is done */
+                if (want_streams && i == L - 1 && !lazy) memcpy(hyper_h + (size_t)c0 * W, cc_ptr(ch->hypd), (size_t)n * W * 4);   /* the frame is done */
+                if (want_streams && i == L - 1 && lazy && last_in) memcpy(hyper_h + (size_t)(S - 1) * W, cc_ptr(ch->hypd), (size_t)W * 4);
                 /* layer i's books for these rows (q38cc_dm_books' for one layer; its K/V rows went down after the first pass) */
                 const int *idv = (const int *)cc_ptr(ch->dm_idsd) + (size_t)i * ch->rows * K;
                 for (int s = 0; s < n; s++) { rt_count(i, idv + s * K, K); if (!ch->own) qt_chain_count(i, idv + s * K, K); }
@@ -4630,6 +4665,11 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
         for (int k = 0; k < (S + rows - 1) / rows; k++) q38cc_promote_pick(ch, m, nlast);
     }
     memcpy(logit, cc_ptr(ch->outd), (size_t)nlogits * V * sizeof(float));
+    if (want_streams && g_q38cc_streams_lazy && q38cc_lazy_on()) {   /* the last segment's rows wait in hyper_all */
+        const int g0 = (S - 1) / SEG * SEG;
+        ch->lz_h = hyper_h + (size_t)g0 * W; ch->lz_n = S - g0;
+        ch->lazy_prompts++;
+    }
     ch->lm_forwards++;
     if (hyb) ch->lmh_prompts++;
     return 1;
@@ -4817,7 +4857,7 @@ static int q38cc_chunk_lanes(Q38CChain *ch, Model *m, const int *ids, int c0, in
             }
         }
         if (c->ple_layer >= 0 && c->ple_layer < L) q38cc_ple_rows(m, ids, cl[k], nl[k], ch->host_emb);
-        ok = q38cc_hyper_in(ch, hyper_h + (size_t)cl[k] * W, nl[k], W);
+        ok = q38cc_hyper_in(ch, hyper_h + (size_t)cl[k] * W, nl[k], W, g_q38cc_hyper_one);
     }
     for (int k = 0; k < 2 && ok; k++) { q38cc_lane_use(ch, k); ok = q38cc_lane_a(ch, m, 0, nl[k], cl[k], pl[k], 0, &v[k], cl[k] - c0); }
     for (int i = 0; i < L && ok; i++)
@@ -5453,6 +5493,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
     /* a multiplexed step only through q38cc_mux_step (its rows' places in ch->mx_conv) */
     if (!g_cuda_chain || (m->mux_rows && !(ch && ch->mx_rows))) return 0;
     if (!ch || !ch->ok || ch->failed) return 0;
+    ch->lz_h = NULL;   /* hyper_all is this forward's from here on */
     const Q38Row *mx = ch->mx_rows;
     Cfg *c = &m->c; int H = c->hidden, W = c->hc_width, L = c->layers, E = c->experts, V = c->vocab;
     int CH = q38cc_rows_for_card(ch->dev), rows = S < CH ? S : CH;
@@ -5546,7 +5587,7 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
             q38cc_srv_open(sv, (const volatile unsigned *)cc_ptr(ch->dm_dfl), (volatile unsigned *)cc_ptr(ch->dm_hfl),
                            (const float *)cc_ptr(ch->mixd), (float *)cc_ptr(ch->dm_hy));
         if (dm) cc_host_wait_arm(ch->dm_hfl);
-        if (!q38cc_frame_begin(ch) || !q38cc_hyper_in(ch, hyper_h + (size_t)c0 * W, n, W) ||
+        if (!q38cc_frame_begin(ch) || !q38cc_hyper_in(ch, hyper_h + (size_t)c0 * W, n, W, g_q38cc_hyper_one) ||
             !(mx ? q38cc_mux_push(ch, m, c0, n) : q38cc_push_state(ch, m, pb))) goto lost;
         if (dm && q38cc_dm_tab(ch, n) == ch->dm_tabb && !q38cc_stage_from(ch, m, 0)) goto lost;   /* the first staged layer's copy */
         int ok = 1, pending = 0, pend_i = -1;   /* pend_i: the hybrid layer the host serves after recording the next */
@@ -5675,6 +5716,19 @@ lost:   /* a frame failed: the device is gone (or would not take a command); the
 
 /* The MTP head's rows from head row pos on are the host's (the CPU ran them): the device's
  * mirror of its layer behind them */
+/* q38cc_streams_lazy's rows that overlap streams[0, S) brought down into the host's rows (a reader on the host: the head
+ * on the CPU after the chain declined it); 1 when the host's rows hold them */
+static int q38cc_streams_host(Model *m, const float *streams, int S) {
+    Q38CChain *ch = q38cc_of(m);
+    if (!ch || !ch->lz_h || !streams) return 1;
+    const int W = m->c.hc_width;
+    if (streams + (size_t)S * W <= ch->lz_h || streams >= ch->lz_h + (size_t)ch->lz_n * W) return 1;
+    float *h = (float *)ch->lz_h;
+    const int n = ch->lz_n;
+    ch->lz_h = NULL; ch->lazy_back++;
+    return !cc_lost() && cc_read(ch->hyper_all, 0, h, (size_t)n * W * 4);
+}
+static void q38cc_streams_drop(Model *m) { Q38CChain *ch = q38cc_of(m); if (ch) ch->lz_h = NULL; }
 static void q38cc_mtp_host(Model *m, int pos) {
     Q38CChain *ch = q38cc_of(m);
     if (!ch || !ch->ok || !ch->mtp_on) return;
@@ -5738,9 +5792,12 @@ static int q38cc_mtp_rows(Model *m, const float *streams, const int *next, int S
     for (int base = 0; base < S; base += rows) {
         int n = S - base < rows ? S - base : rows, pb = pos_base + base, last = base + n == S;
         float *fin_h = (float *)cc_ptr(ch->fin);
+        /* a prompt's rows on the team (2048 rows' embeddings and angles took ~20 ms on one core of the host) */
+        #pragma omp parallel for schedule(static) if(n >= 64)
         for (int s = 0; s < n; s++) q38_embed_row(m, next[base + s], pb + s + 1, fin_h + (size_t)s * H);
         if (half) {
             float *cs = (float *)cc_ptr(ch->cs);
+            #pragma omp parallel for schedule(static) if(n >= 64)
             for (int s = 0; s < n; s++) for (int j = 0; j < half; j++) {
                 float ang = (float)(pb + s) / powf(c->mtp_theta, (float)(2 * j) / c->rotary_dim);
                 cs[(s * half + j) * 2] = cosf(ang); cs[(s * half + j) * 2 + 1] = sinf(ang);
@@ -5754,7 +5811,12 @@ static int q38cc_mtp_rows(Model *m, const float *streams, const int *next, int S
             ones_ok = cc_write(ch->ones, 0, ones, (size_t)n * C * 4);
             free(ones);
         }
-        if (!q38cc_frame_begin(ch) || !q38cc_hyper_in(ch, streams + (size_t)base * W, n, W) ||
+        /* the rows' streams: still in hyper_all after the prompt that made them (q38cc_streams_lazy), else from the host */
+        const float *sh = streams + (size_t)base * W;
+        const int dev = ch->lz_h && sh >= ch->lz_h && sh + (size_t)n * W <= ch->lz_h + (size_t)ch->lz_n * W;
+        if (dev) ch->lazy_rows += (unsigned long long)n;
+        if (!q38cc_frame_begin(ch) ||
+            !(dev ? cc_copy(ch->hyper, 0, ch->hyper_all, (size_t)(sh - ch->lz_h), (size_t)n * W) : q38cc_hyper_in(ch, sh, n, W, 0)) ||
             !ones_ok || !q38cc_push_kv(ch, m, L, pb)) goto lost;
         if (n > ch->ones_n) ch->ones_n = n;   /* ones are ones: written once for as many rows */
         CcNorm en = {n, H, 1, 0, H, H, 0, H, H, (int)ch->o_mtp_emb, 0, CC_NORM_ADD1, c->eps, 1.f};
@@ -5904,6 +5966,9 @@ static void q38cc_report(Model *m) {
     if (ch->dm_staged)
         fprintf(stderr, "[chain] qwen38: %llu prompt layer steps staged the host pool's experts (%.2f GB copied over the bus)\n",
                 ch->dm_staged, ch->dm_stage_bytes / 1073741824.0);
+    if (ch->lazy_prompts)
+        fprintf(stderr, "[chain] qwen38: %llu prompts' final streams kept on the card for the MTP head's %llu rows (%llu brought down after all; "
+                        "COLI_CUDA_CHAIN_LAZY_STREAMS=0: every row down)\n", ch->lazy_prompts, ch->lazy_rows, ch->lazy_back);
     if (ch->lm_forwards)
         fprintf(stderr, "[chain] qwen38: %llu prompts layer by layer, each layer's host pool experts staged once "
                         "(COLI_CUDA_CHAIN_LAYERWISE=0: chunk by chunk)\n", ch->lm_forwards);

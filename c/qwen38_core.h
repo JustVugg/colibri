@@ -376,6 +376,15 @@ static int g_capture_last_logit;
 static int g_q38_rowwise;
 
 static double now_s(void) { return compat_now_s(); }
+/* COLI_PF_TRACE=1: a served prompt's pieces on stderr, in ms from the request's start (q38_pf_mark(NULL) sets it) */
+static double g_q38_pf_t0;
+static void q38_pf_mark(const char *what, int a, int b) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_PF_TRACE"); on = e && *e == '1'; }
+    if (!on) return;
+    if (!what) { g_q38_pf_t0 = now_s(); return; }
+    fprintf(stderr, "[pf] %8.1f ms  %s %d %d\n", (now_s() - g_q38_pf_t0) * 1e3, what, a, b);
+}
 
 static inline void q38_tm_add(Model *m,Q38Timer timer,double started) {
     m->timers.seconds[timer] += now_s() - started;
@@ -6288,10 +6297,23 @@ static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits
     Cfg *c=&m->c;int H=c->hidden,W=c->hc_width,C=c->hc_count;
     m->timers.forwards++;
     float *hyper=falloc((int64_t)S*W);
+    /* the CUDA chain's prompt rows: the first stream only, which the chain writes into each on the card
+     * (q38cc_hyper_one_ok); its fallback below embeds them whole again */
+    int one=0,cprompt=0;   /* cprompt: the CUDA chain takes this forward as a prompt's rows */
+#ifdef COLI_CUDA
+    cprompt=g_cuda_chain&&S>=Q38CC_ONE_ROWS;
+    one=q38cc_hyper_one_ok(S);
+#endif
+#ifdef COLI_VULKAN
+    if(g_vk_chain)one=cprompt=0;
+#endif
     /* Le righe PLE partono ADESSO, non al layer 2 dove servono: sono note dagli
      * id dei token soltanto, e i due layer che le precedono danno il tempo di
-     * farle arrivare dal disco. */
-    q38_ple_prefetch(m,ids,S);
+     * farle arrivare dal disco. The CUDA chain's prompt reads them itself at its PLE layer, chunk by
+     * chunk while the card runs the chunks before (q38cc_ple_rows): read here first they held the card
+     * back 50-60 ms of a 10.6K-token prompt (Qwen4-35B-A3B, RTX PRO 4000; Q38_PLE_PREFETCH=1 reads them here) */
+    free(m->ple_pref); m->ple_pref=NULL; m->ple_pref_rows=0;
+    if(!cprompt||q38_env_bool("Q38_PLE_PREFETCH",0))q38_ple_prefetch(m,ids,S);
     for(int s=0;s<S;s++)
         if(ids[s]<0||ids[s]>=c->vocab){fprintf(stderr,"token id %d outside vocabulary\n",ids[s]);exit(1);}
     /* a prompt's rows on the team: a 4180-token prompt's embedding rows and their copies into the
@@ -6300,8 +6322,9 @@ static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits
     for(int s=0;s<S;s++){
         float *e=hyper+(int64_t)s*W;
         q38_embed_row(m,ids[s],pos_base+s,e);
-        for(int b=1;b<C;b++)memcpy(e+(int64_t)b*H,e,(size_t)H*sizeof(float));
+        if(!one)for(int b=1;b<C;b++)memcpy(e+(int64_t)b*H,e,(size_t)H*sizeof(float));
     }
+    if(S>8)q38_pf_mark("embedded",pos_base,S);
     float *mixed=falloc((int64_t)S*H),*inject=falloc((int64_t)S*C),*block=falloc((int64_t)S*H);
     int first=0;   /* the layers a partial dense chain ran on the device (COLI_VULKAN) */
     float *chain_logit=NULL;   /* the Vulkan or the CUDA chain ran the final mixer and lm_head */
@@ -6345,7 +6368,9 @@ static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits
         m->greedy_done=0;
         /* a greedy caller's rows picked on the card (q38cc_greedy_ok): no logits come down */
         chain_logit=falloc(!echo&&q38cc_greedy_ok(m,S,nlogits)?1:(int64_t)nlogits*c->vocab);
+        g_q38cc_hyper_one=one?C:0;
         int took=q38cc_forward(m,ids,S,pos_base,nlogits,hyper,streams!=NULL,echo?mixed:NULL,chain_logit);
+        g_q38cc_hyper_one=0;
         if(took){
             free(m->ple_pref); m->ple_pref=NULL; m->ple_pref_rows=0;   /* consumed, as q38_layer_forward does */
         } else {
@@ -6699,6 +6724,7 @@ static void q38_mtp_rows(Model *m,const float *streams,const int *next,int S,int
         free(lc);
         if(rc)return;
         q38cc_mtp_host(m,pos_base);
+        q38cc_streams_host(m,streams,S+1);   /* the rows the chain left on the card, for the head on the host */
     }
 #endif
     int cap=q38_bounded_prefill_rows(S,0,(uint64_t)(3*W+2*H+C)*sizeof(float));
@@ -6802,9 +6828,21 @@ static int q38_mtp_draft_more(Model *m,float *hidden,int tok,int row) {
 
 static float *step(Model *m,const int *ids,int S,int pos_base) {
     float *streams=NULL;
+    if(S>8)q38_pf_mark("step",pos_base,S);
+#ifdef COLI_CUDA
+    g_q38cc_streams_lazy=m->mtp!=0;   /* the streams' only reader is q38_mtp_feed, next */
+#endif
     float *logit=q38_forward(m,ids,S,pos_base,1,m->mtp?&streams:NULL);
+#ifdef COLI_CUDA
+    g_q38cc_streams_lazy=0;
+#endif
+    if(S>8)q38_pf_mark("forward done",pos_base,S);
+    if(logit&&streams){q38_mtp_feed(m,ids,S,pos_base,streams);if(S>8)q38_pf_mark("mtp feed done",pos_base,S);}
+#ifdef COLI_CUDA
+    q38cc_streams_drop(m);
+#endif
+    free(streams);
     if(!logit)return NULL;   /* g_q38_breaker stopped it */
-    if(streams){q38_mtp_feed(m,ids,S,pos_base,streams);free(streams);}
     return logit;
 }
 
