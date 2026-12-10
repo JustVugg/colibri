@@ -60,6 +60,13 @@ and proposed-execution descriptions retained below:
   preprocessed source identical); both CPU arms' matching capture hashes
   are preserved as numerical evidence without reinterpreting the failed
   arm. Future execution requires separate authorization.
+- [R2/R3a readiness v3](C30E_E1_R2R3A_READINESS_V3_20261210.json): refreshed
+  ten-spec readiness bound to the corrected v3 diagnostic binaries
+  (readiness SHA-256 `eb225188…`), computational settings proved identical
+  to v2 apart from binary/paths. Retained evidence applicability is
+  documented there; R3a ON-arm accounting, warm restoration, Metal arms
+  and all comparisons still require new execution. Zero arms executed
+  under v3; E1 remains unqualified.
 
 ### Current eight-row acceptance matrix
 

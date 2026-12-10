@@ -1,0 +1,199 @@
+{
+  "E1_qualified": false,
+  "authority": "Refreshed R2/R3a readiness after diagnostic phase-attribution correction (2026-12-10). Zero launches under this record; execution requires separate authorization naming this readiness.",
+  "base_commit": "c3b64947",
+  "control": {
+    "checks": [
+      "cold prefill -> XPRE_MOE_WHOLE, absent verify",
+      "S>1 missing timing -> XVERIFY_MOE_WHOLE (defect reproduced)",
+      "S=1 continuation/warm step -> decode, absent prefill/verify",
+      "timing cleared after cold forward (pointer NULL asserted)"
+    ],
+    "execution": "one focused model-free execution (phase-fix-v1, 9/9 PASS); actual moe_gq_run classification via g_exec counters, not fabricated log strings",
+    "file": "c/tests/c30e_e1_phase_control.c",
+    "run_log_sha256": "0308e78c76292420a63f44f7cb570f5e4bd9fb0ae93017fc9b1d7d060ab347ce"
+  },
+  "correction": "compile-gated driver establishes/clears Q36PrefillTiming around the cold step() exactly as q36_serve_start (c/qwen36.c:11949-11956 production reference)",
+  "correction_commit": "1c8a5444",
+  "diagnostic_bindings_v3": {
+    "build_record_sha256": "b40f499e499a3bbc319e5be3607f2a0cb5673730ffbe915cab91cb9f48346777",
+    "cpu": {
+      "sha256": "3eca6be067460080d5d862ac96dc3a74f4f57ce0819f13c8469a961f1754f212"
+    },
+    "metal": {
+      "sha256": "591cb8d1dec3d90b65e3cd8f807727dca18bb3dfe7e57e1fa000cd3ece488cbf"
+    },
+    "ordinary_preprocess_identical_to_9564cedb": true,
+    "supersedes": "v2 diagnostic binaries 1df2e5d7/2cd04f0f (phase-defective driver)"
+  },
+  "evidence_applicability": {
+    "remains_applicable": [
+      "CPU cold OFF + ON capture hashes identical at pre/end65/end66 (accounting noninterference numerical evidence)",
+      "both aborted campaigns' ledgers/verdicts/captures preserved byte-identical with original failure dispositions",
+      "corrected-validator CPU execution revalidation of retained cold-off arm",
+      "ordinary-candidate bindings (preprocess inertness)"
+    ],
+    "requires_new_execution": [
+      "R3a accounting pass for any ON arm (phase attribution was defective; failed ON arm NOT reinterpreted as pass)",
+      "warm restore + post-restore capture evidence",
+      "all Metal arms",
+      "all 32 comparisons",
+      "finalization"
+    ]
+  },
+  "model_launches": 0,
+  "next_step": "independent review; any execution must be separately authorized and bound to readiness sha256 eb225188... (above)",
+  "other_selectors_verified": [
+    "attention XPRE_ATTN/XVERIFY_ATTN (lines 6791, 6887) key on q36_prefill_active()",
+    "DeltaNet XPRE_DN_REC (line 8741) keys on q36_prefill_active()",
+    "all receive the corrected context from the single timing pointer; continuation S=1 steps run with pointer NULL and phase DECODE; warm restore path never enters the prefill branch on a hit"
+  ],
+  "readiness_v3": {
+    "arms": [
+      {
+        "arm": "cpu",
+        "env_sha256": "ae5a506d68b96285306183dcc50b6ef05e2a88653f5f172bd17e415046b0b97d",
+        "kind": "cold_off",
+        "order": 0,
+        "run_id": "r2r3a-cpu-cold-off",
+        "spec_sha256": "f617e06e02a798de01580db310f4a66d806f7acfdd8f494a3d0a6f7b5c723ede"
+      },
+      {
+        "arm": "cpu",
+        "env_sha256": "f631dc51dff7c94abfd0a961bc036291e816e273b10831a7f1d2ea6d616d4982",
+        "kind": "cold_on",
+        "order": 1,
+        "run_id": "r2r3a-cpu-cold-on-1",
+        "spec_sha256": "bce343f66a52f6cc75b3e9fba7bdf13800204124bebeccd745c94d201c2e0ac3"
+      },
+      {
+        "arm": "cpu",
+        "env_sha256": "4f1268185a7b0bbc293e46bf081c7f9b6f0146dc0038bc911856820c8a989d89",
+        "kind": "cold_on",
+        "order": 2,
+        "run_id": "r2r3a-cpu-cold-on-2",
+        "spec_sha256": "432c8284e81c34a7265cbdbfa035fe9a9df770a43694594172a458d0c4d85e14"
+      },
+      {
+        "arm": "cpu",
+        "env_sha256": "4dde6a3a1d94298589b7276b22dbc84de4c4eb122dca9e6541274639ae1d23a1",
+        "kind": "warm_on",
+        "order": 3,
+        "run_id": "r2r3a-cpu-warm-on-1",
+        "spec_sha256": "bc772be5e9acf947876f784696d618941481268fb2173b5a2ce0b4ff5c208c0b"
+      },
+      {
+        "arm": "cpu",
+        "env_sha256": "a63ed183d70b1195db892b2d6f77bbcaa67997c4c106299c1ab11bd97a7e6777",
+        "kind": "warm_on",
+        "order": 4,
+        "run_id": "r2r3a-cpu-warm-on-2",
+        "spec_sha256": "7cb67edf675097f362836a069a8d57e0462f368121c8d3b08e295a5910c5cf6b"
+      },
+      {
+        "arm": "metal",
+        "env_sha256": "27980bf7c5afa14b7a1798845ddaa026c7f9d4cfd76588543411a05bd1ad16f4",
+        "kind": "cold_off",
+        "order": 5,
+        "run_id": "r2r3a-metal-cold-off",
+        "spec_sha256": "0ac378e6f4ff2d1b858aae1a25ccb9ed92917031544dac2c645309f1954013a1"
+      },
+      {
+        "arm": "metal",
+        "env_sha256": "d4fe8f74ef740eba90827933b86b4831fcbb8d9a52b0821bd060024490e9bbad",
+        "kind": "cold_on",
+        "order": 6,
+        "run_id": "r2r3a-metal-cold-on-1",
+        "spec_sha256": "8ad2b7efec8ce967339075f5161ed77ac11692a6c6b9eafd7467c10eabc3c95e"
+      },
+      {
+        "arm": "metal",
+        "env_sha256": "a3cfc8c249bace208edd1c33e4d7441db320324e23eca5e8eb9e6289d9d7465a",
+        "kind": "cold_on",
+        "order": 7,
+        "run_id": "r2r3a-metal-cold-on-2",
+        "spec_sha256": "7e5b65182407f13c0d852f21c329ea9e5fbbdda1391d22f332780debcc1615d9"
+      },
+      {
+        "arm": "metal",
+        "env_sha256": "74e85b423656290d22176fabf3f4e108eaa360c3d59d221643eb5bd7f123d071",
+        "kind": "warm_on",
+        "order": 8,
+        "run_id": "r2r3a-metal-warm-on-1",
+        "spec_sha256": "c1c903875053802892fb6238ff9690c409ec8412be590f967f7b1d27f3db5065"
+      },
+      {
+        "arm": "metal",
+        "env_sha256": "ab8e75c582bb7218a795b0aacfdae78de3f81f93342349bf861bbde56fd5b613",
+        "kind": "warm_on",
+        "order": 9,
+        "run_id": "r2r3a-metal-warm-on-2",
+        "spec_sha256": "2f29521456872bad4f48ff482b4b96b725b1345753e4494dd7734d86cbf0c371"
+      }
+    ],
+    "comparison_count": 32,
+    "comparison_labels": [
+      "cpu-off-vs-on1-pre",
+      "cpu-on1-vs-on2-pre",
+      "cpu-on1pre-vs-w1post",
+      "cpu-on1pre-vs-w2post",
+      "cpu-w1post-vs-w2post",
+      "cpu-off-vs-on1-end65",
+      "cpu-on1-vs-on2-end65",
+      "cpu-on1-vs-w1-end65",
+      "cpu-on1-vs-w2-end65",
+      "cpu-w1-vs-w2-end65",
+      "cpu-off-vs-on1-end66",
+      "cpu-on1-vs-on2-end66",
+      "cpu-on1-vs-w1-end66",
+      "cpu-on1-vs-w2-end66",
+      "cpu-w1-vs-w2-end66",
+      "cpu-cache-objects-cold1-cold2",
+      "metal-off-vs-on1-pre",
+      "metal-on1-vs-on2-pre",
+      "metal-on1pre-vs-w1post",
+      "metal-on1pre-vs-w2post",
+      "metal-w1post-vs-w2post",
+      "metal-off-vs-on1-end65",
+      "metal-on1-vs-on2-end65",
+      "metal-on1-vs-w1-end65",
+      "metal-on1-vs-w2-end65",
+      "metal-w1-vs-w2-end65",
+      "metal-off-vs-on1-end66",
+      "metal-on1-vs-on2-end66",
+      "metal-on1-vs-w1-end66",
+      "metal-on1-vs-w2-end66",
+      "metal-w1-vs-w2-end66",
+      "metal-cache-objects-cold1-cold2"
+    ],
+    "computational_diffs": [],
+    "path": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-phasefix-20261210/readiness.json",
+    "proof_vs_v2": "arm/kind/order/requires_all/build_features/seed/capture_specs/prefix/snapshot identical to v2 specs; only binary identity, environment binary paths and evidence-root-relative paths differ",
+    "sha256": "eb2251889a4487465793ade9a17979ee24e205d0d7533a5bd2b5f8c4093c3f29"
+  },
+  "retained_evidence": {
+    "capture_hashes_match": true,
+    "captures": {
+      "r2r3a-cpu-cold-off": {
+        "end65": "b04326fddeb3c1a83d009efc8eaddfccc9fb58d5ec98791c6536391202ab9a5a",
+        "end66": "a7d1e7fbd738d1e225cac0d4b54f2c43398015d5c343c5fa1e352353dcf1d2bb",
+        "pre": "5bb30234e0750f842a01fe5d2913490a5b9fb3d00cdcbe2b5a13a17f6eca66cc"
+      },
+      "r2r3a-cpu-cold-on-1": {
+        "end65": "b04326fddeb3c1a83d009efc8eaddfccc9fb58d5ec98791c6536391202ab9a5a",
+        "end66": "a7d1e7fbd738d1e225cac0d4b54f2c43398015d5c343c5fa1e352353dcf1d2bb",
+        "pre": "5bb30234e0750f842a01fe5d2913490a5b9fb3d00cdcbe2b5a13a17f6eca66cc"
+      }
+    },
+    "ledgers": {
+      "original": "8647fa217facb8c77ea9520ca964f85f7c2bd02e30d993e7e21dbe34e09a0de1",
+      "recovery": "800a930de119ffce7ba0214d19738f0a27355f1126a59a72cda88d970bc5805b"
+    },
+    "verdicts": {
+      "r2r3a-cpu-cold-off": "d35779d581bf08dbfedba32c0e95b403672298ed24e420e9f6708052f3e5bc67",
+      "r2r3a-cpu-cold-on-1": "68727c3f96cfc4e2e28ba5dda1e6e38fba889ea2578fadc8ae47015115fe9cd5"
+    }
+  },
+  "root_cause": "c30e_cache_qual_run set g_q36_e1_phase but not g_q36_prefill_timing; q36_prefill_active() tests the timing pointer, so moe_gq_run booked S=64 prefill to XVERIFY_MOE* regions",
+  "target_arms_executed": 0
+}
