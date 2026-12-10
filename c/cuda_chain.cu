@@ -2993,8 +2993,9 @@ __device__ static int cc_scan256(int x, int *wbuf, int *tot) {
 /* cc_qsa_k's mode 1 (a row's selection from its scores) on 256 threads (COLI_CUDA_QSA_FAST): the same radix select of the
  * take-th key, each byte's bin found by a scan of the histogram from the top (cc_qsa_k's thread 0 walked its 256 bins
  * alone, four times), then the same list in the blocks' order. One block of 128 took 28 us a layer at 10.6k positions */
-__global__ static void __launch_bounds__(256) cc_qsa_sel_k(const float *__restrict__ sc, int *__restrict__ sel, CcQsa p) {
+__global__ static void __launch_bounds__(256) cc_qsa_sel_k(const float *__restrict__ scg, int *__restrict__ sel, CcQsa p, int cap) {
     COLI_PDL_WAIT();
+    extern __shared__ float scs[];   /* cap: the row's scores here when they fit (read five times below) */
     __shared__ unsigned hist[256];
     __shared__ int suf[257], wbuf[8];
     __shared__ unsigned s_pre;
@@ -3006,10 +3007,16 @@ __global__ static void __launch_bounds__(256) cc_qsa_sel_k(const float *__restri
         if (tid == 0) sel[lb] = -1;
         return;
     }
-    const int sb = s * 2 * p.nbmax;
+    const float *sc = scg;
+    int sb = s * 2 * p.nbmax;
+    if (blocks <= cap) {
+        for (int b = tid; b < blocks; b += 256) scs[b] = scg[sb + b];
+        sc = scs; sb = 0;   /* the barrier below orders it */
+    }
     unsigned pre = 0u, msk = 0u;
     int rem = take;
     for (int sh = 24; sh >= 0; sh -= 8) {
+        __syncthreads();
         hist[tid] = 0u;
         __syncthreads();
         for (int b = tid; b < blocks; b += 256) {
@@ -4781,10 +4788,10 @@ __global__ static void __launch_bounds__(256) cc_attn_dec_k(const float *__restr
  * column a thread, the positions over 256 / (hd / 4) groups of threads, their sums added group by group.
  * The blocks' rule counts four blocks a KV head (hc); the join is cc_attn_dec_k's mode 1 with
  * that rule. Dynamic shared memory: the heads' q rows and scores, G * (hd + 256) floats. */
-/* STG (float16 K and V, a selection list's launch, COLI_CUDA_ATTN_DEC_STAGE): a block of at most CC_DECG_STG positions copies
- * their K and V rows into shared memory first (cp.async, every row's loads in flight at once, after G * (hd + 256)
- * floats), then the same sums read them there: the same bits. One block a multiprocessor waited on four K loads, then
- * four V loads, at a time (Qwen4's 66 working blocks at 10.6k positions, 26 us a layer on an RTX PRO 4000 SFF) */
+/* STG (float16 V, a selection list's launch, COLI_CUDA_ATTN_DEC_STAGE): a block of at most CC_DECG_STG positions starts
+ * copying their V rows into shared memory (cp.async, after G * (hd + 256) floats) before its scores, and its sums read
+ * them there: the same bits, V's loads behind the scores' instead of four at a time after them. K and V both staged
+ * (80 KiB, a block a multiprocessor) ran no faster */
 #define CC_DECG_STG 64
 __device__ __forceinline__ void cc_cp16(void *dst, const void *src) {
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
@@ -4794,9 +4801,14 @@ __device__ __forceinline__ void cc_cp16(void *dst, const void *src) {
     *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(src);
 #endif
 }
-__device__ __forceinline__ void cc_cp_wait(void) {
+__device__ __forceinline__ void cc_cp_commit(void) {
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
-    asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void cc_cp_wait_all(void) {
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.wait_all;\n" ::: "memory");
 #endif
 }
 template <int G, typename KT = float, bool STG = false>
@@ -4835,16 +4847,14 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
     __syncthreads();
     int kbase = kvh * p.cap;
     const bool stg = STG && cnt <= CC_DECG_STG;   /* block-uniform */
-    KT *ksm = reinterpret_cast<KT *>(cc_decg_sm + G * NV + G * 64), *vsm = ksm + (size_t)CC_DECG_STG * hd;
-    if (stg) {   /* the block's K and V rows, 16 bytes a copy */
-        const int per = hd * (int)sizeof(KT) / 16, tot = 2 * cnt * per;
+    KT *vsm = reinterpret_cast<KT *>(cc_decg_sm + G * NV + G * 64);
+    if (stg) {   /* the block's V rows, 16 bytes a copy, in flight while the scores run */
+        const int per = hd * (int)sizeof(KT) / 16, tot = cnt * per;
         for (int i = tid; i < tot; i += 256) {
-            const int kv = i >= cnt * per, r = i - (kv ? cnt * per : 0), j = r / per, u = r - j * per;
-            const size_t src = (kv ? p.v_off : p.k_off) + (size_t)(kbase + pt[j]) * hd;
-            cc_cp16(reinterpret_cast<char *>((kv ? vsm : ksm) + (size_t)j * hd) + 16 * u, reinterpret_cast<const char *>((kv ? vc : kc) + src) + 16 * u);
+            const int j = i / per, u = i - j * per;
+            cc_cp16(reinterpret_cast<char *>(vsm + (size_t)j * hd) + 16 * u, reinterpret_cast<const char *>(vc + p.v_off + (size_t)(kbase + pt[j]) * hd) + 16 * u);
         }
-        cc_cp_wait();
-        __syncthreads();
+        cc_cp_commit();
     }
     /* the scores. tpp 0: a K row over a warp's lanes, two float4s a lane, the heads' sums by
      * shuffles; tpp 1, 2 or 4: that many threads a position (adjacent lanes, a float4 each in
@@ -4856,7 +4866,7 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
     for (int g = 0; g < G; g++) M[g] = -3.0e38f;
     if (tpp == 0) {
         for (int j = wp; j < cnt; j += 8) {
-            const KT *kb = stg ? ksm + (size_t)j * hd : kc + p.k_off + (size_t)(kbase + pt[j]) * hd;
+            const KT *kb = kc + p.k_off + (size_t)(kbase + pt[j]) * hd;
             float4 kk[2];
 #pragma unroll
             for (int i = 0; i < 2; i++) { int c = lane + 32 * i; kk[i] = c < NV ? cc_kv4(kb, 4 * c) : make_float4(0.f, 0.f, 0.f, 0.f); }
@@ -4892,7 +4902,7 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
 #pragma unroll
             for (int g = 0; g < G; g++) a[g] = 0.f;
             if (j < cnt) {
-                const KT *kb = stg ? ksm + (size_t)j * hd : kc + p.k_off + (size_t)(kbase + pt[j]) * hd;
+                const KT *kb = kc + p.k_off + (size_t)(kbase + pt[j]) * hd;
 #pragma unroll 4
                 for (int c = part; c < NV; c += tpp) {
                     float4 kk = cc_kv4(kb, 4 * c);
@@ -4936,6 +4946,7 @@ __global__ static void __launch_bounds__(256) cc_attn_decg_k(const float *__rest
         for (int m = 16; m > 0; m >>= 1) x += cc_shfl_xor(x, m);
         if (lane == 0) red[g * 8 + wp] = x;
     }
+    if (stg) cc_cp_wait_all();   /* this thread's V copies, then the barrier below makes every thread's visible */
     __syncthreads();
     int c = tid % NV, grp = tid / NV;
     float4 acc[G];
@@ -5011,7 +5022,7 @@ static int cc_decg_stage(const CcAttn &p, int hc, const int *sel, size_t sm, siz
     if (on < 0) { const char *e = getenv("COLI_CUDA_ATTN_DEC_STAGE"); on = !(e && *e == '0'); }
     if (!on || sizeof(KT) != 2 || !sel || p.sel_row < 2 || p.k_off % 8 || p.v_off % 8 || p.hd % 8 || p.hd > 256 ||
         cc_attn_dec_len(p.sel_row, hc) > CC_DECG_STG) return 0;
-    *sm_out = sm + (size_t)2 * CC_DECG_STG * p.hd * sizeof(KT);
+    *sm_out = sm + (size_t)CC_DECG_STG * p.hd * sizeof(KT);
     return *sm_out <= 99 * 1024;
 }
 template <typename KT>
@@ -5500,7 +5511,10 @@ static int cc_qsa(CcBuf *src, CcBuf *w, CcBuf *pk, CcBuf *cs, CcBuf *sc, CcBuf *
             coli_launch(cc_qsa_score_d, dim3((unsigned)(((mb > 0 ? mb : 1) + 31) / 32), (unsigned)p->S), 128, sd, c->stream, fp(src), fp(pk), fpw(sc), *p);
         else
             coli_launch(cc_qsa_score_k, dim3((unsigned)(((mb > 0 ? mb : 1) + 127) / 128), (unsigned)p->S), 128, 0, c->stream, fp(src), fp(pk), fpw(sc), *p);
-        if (fast) coli_launch(cc_qsa_sel_k, (unsigned)p->S, 256, 0, c->stream, (const float *)fp(sc), (int *)sel->d, *p);
+        if (fast) {   /* the scores in shared memory up to 8192 blocks (32 KiB) */
+            const int cap = mb <= 8192 ? (mb > 0 ? mb : 1) : 0;
+            coli_launch(cc_qsa_sel_k, (unsigned)p->S, 256, (size_t)cap * 4, c->stream, (const float *)fp(sc), (int *)sel->d, *p, cap);
+        }
         else coli_launch(cc_qsa_k, (unsigned)p->S, 128, 0, c->stream, fp(src), nullptr, fpw(pk), nullptr, fpw(sc), (int *)sel->d, *p);
     } else return 0;
     return launched(c, "qsa");
