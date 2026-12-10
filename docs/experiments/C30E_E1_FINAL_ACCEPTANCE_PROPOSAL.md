@@ -86,6 +86,10 @@ and proposed-execution descriptions retained below:
   comparisons revalidate; a provenance-bound revalidation verdict exists for
   arm 6. A recovery proposal retaining all of them and requiring only three
   new Metal launches is prepared but NOT executed.
+  Reporting correction: the mixed-qual-v2 result SHA-256 is
+  `36969bccb39f5ac3da9ac2b878c86349907acddd22a581dc9c5e13d8970dfe48`;
+  `d1b1e5143f31c99f6439128af3b5485ad3386474ee2a6ef42a14db3dd6804a73`
+  identifies the earlier V3 harness control, not the mixed-hook control.
 
 ### Current eight-row acceptance matrix
 
