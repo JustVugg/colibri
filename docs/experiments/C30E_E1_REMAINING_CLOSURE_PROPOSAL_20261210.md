@@ -3,6 +3,12 @@
 **Authority now: offline review/documentation only. Nothing below is authorized
 to implement, build or execute. E1 remains unqualified.**
 
+**R1 execution status (2026-12-10):** under separate authorization, R1a and
+R1b were each executed once, model-free, and both passed under the unchanged
+fixture gate; see the [R1 binding](C30E_E1_R1_20261210.json) and the
+consolidated ledger. Production inference source was not changed. R2, R3 and
+R4 remain unauthorized; R4 is deferred to E4 by decision.
+
 The [current ledger](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md) and
 [offline applicability review](C30E_E1_OFFLINE_CLOSURE_REVIEW_20261210.md)
 define what is already answered. V5's 12 arms and P2's accepted eight entries

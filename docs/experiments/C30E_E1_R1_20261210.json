@@ -1,0 +1,68 @@
+{
+  "authority": "separately authorized R1a/R1b only (2026-12-10); all other proposal rows remain unauthorized",
+  "E1_qualified": false,
+  "model_launches": 0,
+  "model_free_qualification_executions": {
+    "limit": 2,
+    "used": 2,
+    "R1a": 1,
+    "R1b": 1
+  },
+  "production_inference_changes": false,
+  "candidate_production_source_unchanged_from_4cb523ed": true,
+  "fixture_source_commit": "5c091a69",
+  "evidence_root": "/Users/creemac/colibri/c30e-e1-evidence",
+  "R1a": {
+    "fixture": "c/tests/c30e_e1_state_correctness_fixture.c",
+    "runner": "c/tools/c30e_e1_state_fixture.py",
+    "valid": true,
+    "admission_free_pct": 82,
+    "admission_swap_mib": 0.0,
+    "lines": [
+      "STATE dn-headed-exact PASS",
+      "STATE dn-scalar-out-exact PASS",
+      "STATE dn-block-serial-exact PASS",
+      "STATE kv-growth-1024-to-1536 PASS",
+      "STATE pcache-exact-restore PASS",
+      "STATE pcache-wrong-ids-cold-reset PASS",
+      "STATE pcache-bad-hash-cold-reset PASS",
+      "STATE pcache-truncated-cold-reset PASS",
+      "STATE pcache-wrong-shape-cold-reset PASS",
+      "STATE all PASS"
+    ],
+    "scope": "actual candidate deltanet()/ensure_kv()/q36_pcache_* on synthetic Models; hand-computed exact states for saturated-gate cases (silu(200)=200, sigmoid(200)=1, sigmoid(-200)=0, exp decay 0 and 1/2, axis l2norm 1.0f); block-vs-serial bitwise state/ring/output equality; KV addressing and 1024->1536 growth preservation including shorter-request stride retention; exact prompt-cache restore and fail-closed wrong-ids/bad-hash/truncated/wrong-shape rejection followed by the caller's reset_recurrent+kv_len=0 cold branch and verified cold KV rewrite",
+    "not_claimed": "general sigmoid/softplus/projection/transcendental accuracy, full-graph mathematics, DeltaNet transitions beyond the named exact cases and schedule equivalence, or full-model cache-restored continuation (R2)"
+  },
+  "R1b": {
+    "fixture": "c/tests/test_qwen36_iq2_terminal.c",
+    "runner": "c/tools/c30e_e1_terminal_fixture.py --fixture terminal",
+    "valid": true,
+    "admission_free_pct": 81,
+    "admission_swap_mib": 0.0,
+    "lines": [
+      "TERMINAL dense-gemv submitted_pending=1 completed=1 device_errors=0 releases=1 simulated=1 cpu=1 gpu=0 discarded=0",
+      "TERMINAL second-gemv submitted_pending=1 completed=1 device_errors=0 releases=1 simulated=1 cpu=2 gpu=0 discarded=1",
+      "TERMINAL later-multi-chunk submitted_pending=1 completed=1 device_errors=0 releases=2 simulated=1 cpu=130 gpu=0 discarded=128",
+      "TERMINAL standalone-gemm submitted_pending=1 completed=1 device_errors=0 releases=1 simulated=1 cpu=0 gpu=0 discarded=0"
+    ],
+    "scope": "existing combined terminal fixture rebuilt/rebound against current candidate qwen36.c and backend_metal.mm (input hashes in result.json); changed paired/chunked caller slices conserve submission/publication/discard/recompute units under the already-tested simulated terminal Error; real and effective terminals retained separately by the fixture; actual driver Error not provoked",
+    "not_claimed": "shared/off-profile dispositions or real device-error behaviour"
+  },
+  "artifacts_sha256": {
+    "r1-state-terminal-20261210/r1a-state-correctness-v1/result.json": "f13f593bc34ba09ff03f510757d86fa2e08297171e99b84def19bff3e09e5686",
+    "r1-state-terminal-20261210/r1a-state-correctness-v1/fixture.log": "bea2e073ad33289a9871b782f9de610c081a2985158ae4d69d5397d24f2bd2f5",
+    "r1-state-terminal-20261210/r1a-state-correctness-v1/memory.jsonl": "1ab96a20fce65add2595e6debac26dccd363131c7a72a298541c1db027c4cf3e",
+    "r1-state-terminal-20261210/r1a-state-correctness-v1/build.log": "dde726f795732dc23452329999db17c488eff85da058cf3c5155721b50deff71",
+    "r1-state-terminal-20261210/r1b-terminal-v1/result.json": "29498f567d21acb305fc615a3410eaee1734e54738612e6af3f1815b3cbcdc7e",
+    "r1-state-terminal-20261210/r1b-terminal-v1/fixture.log": "f2ab4133cdcee1eea0d76124aca821e8e5816bf2c2aa287cda877432f12d9e36",
+    "r1-state-terminal-20261210/r1b-terminal-v1/memory.jsonl": "681a5e1e6e1b1152cb1ed75ec8605f92381780d5ef44177269a97af3c6986e58",
+    "r1-state-terminal-20261210/r1b-terminal-v1/build.log": "58d584b34e8ca4bf6cd0718620737f7618b1cd194c74cfec16b6f4d879e623b7"
+  },
+  "remaining_after_R1": [
+    "R2 restored-cache full-model execution (unauthorized)",
+    "R3a candidate C30d runtime accounting and R3b production privacy (unauthorized)",
+    "R4 upper-context deferred to E4 by decision; no maximum-context claim",
+    "shared/off-profile dispositions and real driver Error remains untested/fail closed",
+    "speculation remains disabled/out of E1 scope"
+  ]
+}
