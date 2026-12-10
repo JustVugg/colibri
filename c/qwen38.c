@@ -1001,7 +1001,8 @@ static void q38_vocab_decide(Model *m, const char *snap) {
     if (!m->mtp) return;
     int top0 = DRAFT_VOCAB_DEFAULT_TOP;
 #ifdef COLI_CUDA
-    if (q38cc_head_on_card(m)) top0 = DRAFT_VOCAB_CARD_TOP;   /* the list scored on the card: a longer one costs little there */
+    if (q38cc_head_on_card(m))   /* the list scored on the card: a longer one costs little there */
+        top0 = m->c.vocab > DRAFT_VOCAB_BIG_VOCAB ? DRAFT_VOCAB_CARD_TOP_BIG : DRAFT_VOCAB_CARD_TOP;
 #endif
     int top = q38_env_int_in_range("Q38_MTP_VOCAB", top0 < m->c.vocab ? top0 : m->c.vocab, 0, m->c.vocab);
     if (!top || g_q38_mtp_dump) return;
