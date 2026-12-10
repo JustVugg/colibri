@@ -132,7 +132,9 @@ def status():
 
 
 def stale_processes():
-    out = subprocess.run(["ps", "-axo", "pid,ppid,etime,command"],
+    # Process proof records pid/ppid/etime/comm only: never the raw command
+    # line, which can carry credentials in another process's arguments.
+    out = subprocess.run(["ps", "-axo", "pid,ppid,etime,comm"],
                          capture_output=True, text=True, check=True, timeout=10).stdout
     return [ln.strip() for ln in out.splitlines()
             if any(name in ln for name in STALE_NAMES)

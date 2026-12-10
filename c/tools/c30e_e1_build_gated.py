@@ -57,7 +57,7 @@ def host():
 
 
 def stale():
-    out = subprocess.run(["ps", "-axo", "pid,ppid,etime,command"],
+    out = subprocess.run(["ps", "-axo", "pid,ppid,etime,comm"],
                          capture_output=True, text=True, timeout=10).stdout
     return [ln.strip() for ln in out.splitlines()
             if "qwen36" in ln and "ps -axo" not in ln and "c30e_e1_build_gated" not in ln]

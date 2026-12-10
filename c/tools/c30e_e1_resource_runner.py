@@ -90,7 +90,7 @@ def main():
     outdir.mkdir(parents=True, exist_ok=False)
 
     f0, s0 = free_pct(), swap_mib()
-    proc_check = subprocess.run(["ps", "-axo", "pid,command"], capture_output=True,
+    proc_check = subprocess.run(["ps", "-axo", "pid,comm"], capture_output=True,
                                 text=True, timeout=10).stdout
     stale = [ln for ln in proc_check.splitlines() if "qwen36" in ln and "grep" not in ln]
     with resource_policy.pressure_observation() as observation:

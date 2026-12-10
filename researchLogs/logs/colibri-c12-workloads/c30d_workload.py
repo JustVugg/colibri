@@ -62,6 +62,24 @@ def plan():
     return work
 
 
+USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
+FINISH_REASONS = {"stop", "length", "tool_calls", "content_filter",
+                  "function_call", "error"}
+
+
+def safe_usage(usage):
+    """Only fixed numeric usage counters may be persisted; anything else in
+    the reply's usage block is dropped, never copied."""
+    if not isinstance(usage, dict):
+        return None
+    return {k: usage[k] for k in USAGE_FIELDS
+            if isinstance(usage.get(k), int) and not isinstance(usage.get(k), bool)}
+
+
+def safe_finish(finish):
+    return finish if finish in FINISH_REASONS else None
+
+
 def post(url, key, body, timeout):
     data = json.dumps(body).encode()
     req = urllib.request.Request(url, data=data, method="POST", headers={
@@ -85,20 +103,27 @@ def text_of(reply):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://127.0.0.1:8001")
-    ap.add_argument("--api-key", required=True)
+    ap.add_argument("--api-key", default=None,
+                    help="legacy argv key; prefer --api-key-fd")
+    ap.add_argument("--api-key-fd", type=int, default=None,
+                    help="read the API key from this inherited file descriptor "
+                         "instead of argv")
     ap.add_argument("--model", default=MODEL)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--phase", required=True, choices=("off", "on"))
     ap.add_argument("--timeout", type=float, default=900.0)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
+    if args.api_key_fd is not None:
+        args.api_key = os.read(args.api_key_fd, 65536).decode().strip()
+    if not args.api_key:
+        ap.error("an API key is required (--api-key-fd preferred)")
 
     work = plan()
     if args.dry_run:
         for i, w in enumerate(work):
             print("%d %-8s max_tokens=%-4d chars=%d measured=%s"
                   % (i, w["kind"], w["max_tokens"], len(w["prompt"]), w["measured"]))
-            print("    " + w["prompt"].replace("\n", " | ")[:120] + "...")
         return 0
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -120,27 +145,28 @@ def main():
         try:
             reply = post(url, args.api_key, body, args.timeout)
         except urllib.error.HTTPError as e:
-            detail = e.read().decode(errors="replace")[:2000]
-            print("FAIL index %d HTTP %s: %s" % (i, e.code, detail), file=sys.stderr)
+            print("FAIL index %d HTTP %s" % (i, e.code), file=sys.stderr)
             return 2
-        except Exception as e:  # noqa: BLE001 - the window must fail loudly
-            print("FAIL index %d: %r" % (i, e), file=sys.stderr)
+        except Exception:  # noqa: BLE001 - the window must fail loudly, with a fixed code
+            print("FAIL index %d transport_error" % i, file=sys.stderr)
             return 2
         wall = time.time() - t0
         content, reasoning, finish = text_of(reply)
+        finish = safe_finish(finish)
+        usage = safe_usage(reply.get("usage"))
         norm = {"content": content, "reasoning": reasoning, "finish_reason": finish,
-                "usage": reply.get("usage")}
+                "usage": usage}
         digest = hashlib.sha256(json.dumps(norm, sort_keys=True).encode()).hexdigest()
+        # Persist only counts, hashes (artifact identities for the on/off
+        # comparison), the fixed finish enum, sanitized usage and wall time.
+        # Request/reply/content/reasoning text is compared in memory only and
+        # never written to evidence.
         entry = dict(index=i, kind=w["kind"], measured=w["measured"],
                      max_tokens=w["max_tokens"], prompt_sha256=hashlib.sha256(
                          w["prompt"].encode()).hexdigest(),
                      output_sha256=digest, content_chars=len(content),
                      reasoning_chars=len(reasoning), finish_reason=finish,
-                     content=content, reasoning=reasoning,
-                     usage=reply.get("usage"), wall_s=wall,
-                     request={"messages": body["messages"], "max_tokens": w["max_tokens"],
-                              "temperature": 0, "top_p": 1, "stream": False},
-                     reply=reply)
+                     usage=usage, wall_s=wall)
         with open(os.path.join(args.out_dir, "req-%02d-%s.json" % (i, w["kind"])), "w") as f:
             json.dump(entry, f, indent=2, sort_keys=True)
         manifest["entries"].append({k: entry[k] for k in

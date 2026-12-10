@@ -489,6 +489,148 @@ _TOOL_FALLBACK = os.environ.get("COLI_TOOL_FALLBACK", "0") == "1"
 # non-empty value is used as the path. Default OFF.
 _TIMINGS_LOG = os.environ.get("COLI_LOG_TIMINGS", "").strip()
 
+# Privacy egress allowlist for request timings (R3b): only these exact field
+# names, finite numeric values and fixed reuse enums may reach the timings
+# log file or the timings block of an API response. Unknown fields, string
+# numbers, booleans and nonfinite values are dropped, never echoed.
+_TIMINGS_NUMERIC_FIELDS = frozenset({
+    "request_prepare_s", "queue_wait_s", "engine_submit_to_accept_s",
+    "accept_to_first_output_s", "engine_ttft_s", "engine_call_s",
+    "request_to_engine_done_s", "decode_tokens_per_sec",
+    "prefill_s", "prompt_tokens", "reused_prompt_tokens",
+    "tokenize_s", "prefix_match_s", "snapshot_restore_s", "snapshot_store_s",
+    "prefill_embedding_s", "prefill_chunk_count", "prefill_chunk_avg_s",
+    "prefill_chunk_max_s",
+    "prefill_deltanet_s", "prefill_attention_s", "prefill_moe_s",
+    "prefill_shared_s", "prefill_router_s", "prefill_lm_head_s",
+    "prefill_dn_proj_s", "prefill_dn_conv_s", "prefill_dn_state_norm_s",
+    "prefill_dn_out_proj_s",
+    "prefill_moe_hold_s", "prefill_moe_mm_s", "prefill_moe_act_s",
+    "prefill_moe_bytes", "prefill_moe_experts", "prefill_moe_pairs",
+    "prefill_moe_calls", "decode_engine_tokens", "decode_deltanet_s",
+    "decode_attention_s", "decode_moe_s", "decode_shared_s",
+    "decode_router_s", "decode_head_s", "decode_step_s",
+    "decode_expert_fetch_s", "decode_expert_compute_s",
+    "decode_dn_proj_s", "decode_dn_conv_s", "decode_dn_recur_norm_s",
+    "decode_dn_norm_out_s",
+    "first_sample_s", "first_emit_after_prefill_s",
+})
+# Exec-profile regions must match q36_exec_emit()'s name table in qwen36.c;
+# metrics are its fixed suffixes, so no arbitrary exec_* name can pass.
+_EXEC_REGIONS = (
+    "pre_attn", "dec_attn", "verify_attn", "pre_attn_sgemm",
+    "pre_dn_conv", "pre_dn_rec", "dec_dn_rec", "verify_dn_rec",
+    "pre_moe", "dec_moe_gu", "dec_moe_down", "dec_moe_matmul",
+    "verify_moe", "verify_moe_whole", "verify_moe_hold",
+    "pre_moe_whole", "pre_moe_hold", "dec_moe_whole", "dec_moe_hold",
+)
+_EXEC_METRICS = ("calls", "wall_s", "capacity_s", "body_s", "worker_min_s",
+                 "worker_max_s", "workers", "team_min", "team_max")
+_TIMINGS_EXEC_FIELDS = frozenset(
+    f"exec_{region}_{metric}" for region in _EXEC_REGIONS for metric in _EXEC_METRICS)
+_TIMINGS_REUSE_SOURCES = frozenset({"live_state", "pin_snapshot", "disk_snapshot", "none"})
+_TIMINGS_REUSE_MISSES = frozenset({
+    "disabled", "tainted_state", "no_live_state", "prompt_not_longer",
+    "divergent_prefix", "state_not_reusable", "ring_window_unavailable",
+    "logprobs_requires_full_prompt", "no_matching_disk_snapshot"})
+
+
+def _timings_egress(timings):
+    """Keep only allowlisted timings fields with finite numeric values
+    (explicit None is kept for allowlisted fields) or fixed reuse enums."""
+    out = {}
+    for name, value in timings.items():
+        if name in _TIMINGS_NUMERIC_FIELDS or name == "exec_profile" \
+                or name in _TIMINGS_EXEC_FIELDS:
+            if value is None:
+                out[name] = None
+            elif isinstance(value, (int, float)) and not isinstance(value, bool) \
+                    and math.isfinite(value):
+                out[name] = value
+        elif name == "prefix_reuse_source" and value in _TIMINGS_REUSE_SOURCES:
+            out[name] = value
+        elif name == "prefix_reuse_miss" and value in _TIMINGS_REUSE_MISSES:
+            out[name] = value
+    return out
+
+
+def _build_request_timings(stats, *, request_started, generation_started,
+                           queue_wait, accepted, first_output, finished):
+    engine_ttft = (first_output - generation_started
+                   if first_output is not None else None)
+    accepted_to_output = (first_output - accepted
+                          if accepted is not None and first_output is not None else None)
+    decode_seconds = (finished - first_output
+                      if first_output is not None else None)
+    completion_tokens = stats.get("completion_tokens", 0)
+    timings = {
+        "request_prepare_s": max(0.0, generation_started - request_started - queue_wait),
+        "queue_wait_s": queue_wait,
+        "engine_submit_to_accept_s": (
+            accepted - generation_started if accepted is not None else None),
+        "accept_to_first_output_s": accepted_to_output,
+        "engine_ttft_s": engine_ttft,
+        "engine_call_s": finished - generation_started,
+        "request_to_engine_done_s": finished - request_started,
+        "decode_tokens_per_sec": (
+            completion_tokens / decode_seconds
+            if decode_seconds is not None and decode_seconds > 1e-6
+            and isinstance(completion_tokens, int) and not isinstance(completion_tokens, bool)
+            else None),
+    }
+    for name in (
+        "prefill_s", "prompt_tokens", "reused_prompt_tokens",
+        "tokenize_s", "prefix_match_s", "snapshot_restore_s", "snapshot_store_s",
+        "prefill_embedding_s", "prefill_chunk_count", "prefill_chunk_avg_s",
+        "prefill_chunk_max_s",
+        "prefill_deltanet_s", "prefill_attention_s", "prefill_moe_s",
+        "prefill_shared_s", "prefill_router_s", "prefill_lm_head_s",
+        "prefill_dn_proj_s", "prefill_dn_conv_s", "prefill_dn_state_norm_s",
+        "prefill_dn_out_proj_s",
+        "prefill_moe_hold_s", "prefill_moe_mm_s", "prefill_moe_act_s",
+        "prefill_moe_bytes", "prefill_moe_experts", "prefill_moe_pairs",
+        "prefill_moe_calls", "decode_engine_tokens", "decode_deltanet_s",
+        "decode_attention_s", "decode_moe_s", "decode_shared_s",
+        "decode_router_s", "decode_head_s", "decode_step_s",
+        "decode_expert_fetch_s", "decode_expert_compute_s",
+        "decode_dn_proj_s", "decode_dn_conv_s", "decode_dn_recur_norm_s",
+        "decode_dn_norm_out_s",
+        "first_sample_s", "first_emit_after_prefill_s",
+    ):
+        value = stats.get(name)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            timings[name] = value
+    # C30b: exec_* names are exec_<region>_<metric> from the engine's fixed
+    # region table. Copy numeric ones only; _timings_egress drops any name
+    # outside the exact region x metric set.
+    for name, value in stats.items():
+        if name.startswith("exec_") and isinstance(value, (int, float)) \
+                and not isinstance(value, bool):
+            timings[name] = value
+    for name in ("prefix_reuse_source", "prefix_reuse_miss"):
+        value = stats.get(name)
+        if isinstance(value, str):
+            timings[name] = value
+    return _timings_egress(timings)
+
+
+def _append_timings_log(path_value, *, stream, completion_tokens, timings):
+    if not path_value:
+        return
+    path = path_value if path_value != "1" else "timings-log.jsonl"
+    count = completion_tokens if isinstance(completion_tokens, int) \
+        and not isinstance(completion_tokens, bool) and completion_tokens >= 0 else None
+    record = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "stream": bool(stream),
+        "completion_tokens": count,
+        "timings": _timings_egress(timings)}
+    try:
+        with open(path, "a") as fh:
+            fh.write(json.dumps(record, allow_nan=False) + "\n")
+    except (OSError, ValueError):
+        pass
+
 
 # ---- raw-stream span maps ---------------------------------------------------------------
 # Every transformation between the engine's raw stream and the string a client receives is
@@ -9540,77 +9682,16 @@ class APIHandler(BaseHTTPRequestHandler):
                 return feed
 
             def with_timings(stats):
-                finished = time.monotonic()
-                accepted = engine_accepted_at[0]
-                first_output = first_output_at[0]
-                engine_ttft = (first_output - generation_started
-                               if first_output is not None else None)
-                accepted_to_output = (first_output - accepted
-                                      if accepted is not None and first_output is not None else None)
-                decode_seconds = (finished - first_output
-                                  if first_output is not None else None)
-                completion_tokens = stats.get("completion_tokens", 0)
-                timings = {
-                    "request_prepare_s": max(0.0, generation_started - request_started - queue_wait),
-                    "queue_wait_s": queue_wait,
-                    "engine_submit_to_accept_s": (
-                        accepted - generation_started if accepted is not None else None),
-                    "accept_to_first_output_s": accepted_to_output,
-                    "engine_ttft_s": engine_ttft,
-                    "engine_call_s": finished - generation_started,
-                    "request_to_engine_done_s": finished - request_started,
-                    "decode_tokens_per_sec": (
-                        completion_tokens / decode_seconds
-                        if decode_seconds is not None and decode_seconds > 1e-6
-                        and isinstance(completion_tokens, int) and not isinstance(completion_tokens, bool)
-                        else None),
-                }
-                for name in (
-                    "prefill_s", "prompt_tokens", "reused_prompt_tokens",
-                    "tokenize_s", "prefix_match_s", "snapshot_restore_s", "snapshot_store_s",
-                    "prefill_embedding_s", "prefill_chunk_count", "prefill_chunk_avg_s",
-                    "prefill_chunk_max_s",
-                    "prefill_deltanet_s", "prefill_attention_s", "prefill_moe_s",
-                    "prefill_shared_s", "prefill_router_s", "prefill_lm_head_s",
-                    "prefill_dn_proj_s", "prefill_dn_conv_s", "prefill_dn_state_norm_s",
-                    "prefill_dn_out_proj_s",
-                    "prefill_moe_hold_s", "prefill_moe_mm_s", "prefill_moe_act_s",
-                    "prefill_moe_bytes", "prefill_moe_experts", "prefill_moe_pairs",
-                    "prefill_moe_calls", "decode_engine_tokens", "decode_deltanet_s",
-                    "decode_attention_s", "decode_moe_s", "decode_shared_s",
-                    "decode_router_s", "decode_head_s", "decode_step_s",
-                    "decode_expert_fetch_s", "decode_expert_compute_s",
-                    "decode_dn_proj_s", "decode_dn_conv_s", "decode_dn_recur_norm_s",
-                    "decode_dn_norm_out_s",
-                    "first_sample_s", "first_emit_after_prefill_s",
-                ):
-                    value = stats.get(name)
-                    if isinstance(value, (int, float)) and not isinstance(value, bool):
-                        timings[name] = value
-                # C30b: exec_* names are dynamic (exec_<region>_<metric>), so they
-                # cannot live in the fixed allowlist above. Copy every numeric one
-                # the engine reported, or the JSONL drops the worker accounting.
-                for name, value in stats.items():
-                    if name.startswith("exec_") and isinstance(value, (int, float)) \
-                            and not isinstance(value, bool):
-                        timings[name] = value
-                for name in ("prefix_reuse_source", "prefix_reuse_miss"):
-                    value = stats.get(name)
-                    if isinstance(value, str):
-                        timings[name] = value
+                timings = _build_request_timings(
+                    stats, request_started=request_started,
+                    generation_started=generation_started, queue_wait=queue_wait,
+                    accepted=engine_accepted_at[0], first_output=first_output_at[0],
+                    finished=time.monotonic())
                 result = dict(stats)
                 result["timings"] = timings
-                if _TIMINGS_LOG:
-                    try:
-                        path = _TIMINGS_LOG if _TIMINGS_LOG != "1" else "timings-log.jsonl"
-                        with open(path, "a") as fh:
-                            fh.write(json.dumps({
-                                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                "stream": bool(stream),
-                                "completion_tokens": stats.get("completion_tokens"),
-                                "timings": timings}) + "\n")
-                    except OSError:
-                        pass
+                _append_timings_log(
+                    _TIMINGS_LOG, stream=stream,
+                    completion_tokens=stats.get("completion_tokens"), timings=timings)
                 return result
 
             queue_headers = {"x-colibri-queue-wait-ms": str(round(queue_wait * 1000))}
