@@ -1,0 +1,84 @@
+{
+  "E1_qualified": false,
+  "authority": "Recovery proposal only (2026-12-10): no launches, rebuilds or inference changes. Execution requires separate authorization and independent review of this proposal.",
+  "base_commit": "69fecd1a",
+  "defect": {
+    "condition_after": "appended only when arm=='metal'; CPU-only paths follow qualified c30e_e1_execution.phase_counts semantics (absent phase = zeros, placeholder allocation from build identity) ",
+    "condition_before": "cold_prefill_accounting_missing appended for every non-warm arm when legacy IQ2 record lacks prefill",
+    "distinction": "retained arm env Q36_EXEC_PROFILE=0 (phase records legitimately absent) with Q36_E1_ACCOUNTING=1 (accounting subsystem on; decode counters present in log)",
+    "file": "c/tools/c30e_e1_cache_execution.py"
+  },
+  "not_claimed": [
+    "recovery campaign implemented or authorized",
+    "any of the nine remaining arms executed",
+    "R2 restored-cache or R3a candidate results",
+    "E1 qualification"
+  ],
+  "recovery_design": {
+    "arms_retained": [
+      "r2r3a-cpu-cold-off"
+    ],
+    "arms_to_execute": [
+      "r2r3a-cpu-cold-on-1",
+      "r2r3a-cpu-cold-on-2",
+      "r2r3a-cpu-warm-on-1",
+      "r2r3a-cpu-warm-on-2",
+      "r2r3a-metal-cold-off",
+      "r2r3a-metal-cold-on-1",
+      "r2r3a-metal-cold-on-2",
+      "r2r3a-metal-warm-on-1",
+      "r2r3a-metal-warm-on-2"
+    ],
+    "hard_stop": "same boundary: first gate/comparison failure stops; no retries/repairs under any recovery authorization without fresh review",
+    "new_launches_required": 9,
+    "principle": "original failed campaign/verdict/ledger preserved unmodified; recovery is a new provenance-bound campaign that imports arm 0 as its settled first arm",
+    "seed_requirements": [
+      "new campaign ledger entry for arm 0 with status valid derived solely from the corrected-validator revalidation report hash-bound to the original verdict/log/capture hashes above",
+      "settled count starts at 1 so the ordinal gate admits arm 1 next; due comparisons (cpu off-vs-on1-*) run immediately after arm 1 settles",
+      "frozen relaxed target policy re-frozen for the new campaign; readiness anchor unchanged (5e33e71e...) and all nine remaining specs byte-identical to the reviewed manifest",
+      "finalize requires 10 arms (retained arm 0 plus nine new hash-bound arms) and all 32 comparisons, with arm-0 comparison inputs read from the retained captures"
+    ]
+  },
+  "retained_arm": {
+    "capture_sha256": {
+      "end65": "b04326fddeb3c1a83d009efc8eaddfccc9fb58d5ec98791c6536391202ab9a5a",
+      "end66": "a7d1e7fbd738d1e225cac0d4b54f2c43398015d5c343c5fa1e352353dcf1d2bb",
+      "pre": "5bb30234e0750f842a01fe5d2913490a5b9fb3d00cdcbe2b5a13a17f6eca66cc"
+    },
+    "log_sha256": "0055b2e0ba00a7952dca812705284a9dcc89d287cd444eaabd3acca3d0c524ab",
+    "manifest_sha256": "d35779d581bf08dbfedba32c0e95b403672298ed24e420e9f6708052f3e5bc67",
+    "order": 0,
+    "original_problems": [
+      "effective execution evidence failed"
+    ],
+    "other_evidence": {
+      "accounting_pass": true,
+      "captures_complete": {
+        "end65": true,
+        "end66": true,
+        "pre": true
+      },
+      "monitor_exit": 0
+    },
+    "preserved_unchanged": {
+      "ledger_sha256": "8647fa217facb8c77ea9520ca964f85f7c2bd02e30d993e7e21dbe34e09a0de1",
+      "verdict_sha256_matches_results_record": true
+    },
+    "revalidation": {
+      "control_checks": [
+        "cpu cold with absent prefill IQ2 counters qualifies",
+        "metal cold missing prefill accounting still fails",
+        "retained arm: EXEC_PROFILE OFF, E1_ACCOUNTING ON",
+        "retained cpu cold-off arm revalidates under corrected validator",
+        "revalidation used the original owned log"
+      ],
+      "control_result_sha256": "672701b78411c063e6aa16323ad175ca5f440c67aa544f40b95134f386f80f2b",
+      "problems": [],
+      "qualified": true
+    },
+    "run_id": "r2r3a-cpu-cold-off",
+    "spec_sha256": "fec65234dd1db239af739f01c7d3a62c7b7a194fb51f55400214ca7546899739",
+    "verdict_sha256": "d35779d581bf08dbfedba32c0e95b403672298ed24e420e9f6708052f3e5bc67"
+  },
+  "target_launches_in_this_proposal": 0
+}

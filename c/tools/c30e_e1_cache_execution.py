@@ -145,7 +145,11 @@ def evidence(log, monitor, *, arm, kind, binary_sha256, captures, positions=66):
                   for p in phases}
         if kind == "warm_on" and "prefill" in legacy:
             problems.append("warm_claims_prefill_execution")
-        if "prefill" not in legacy and kind != "warm_on":
+        # Q36_EXEC_PROFILE (not Q36_E1_ACCOUNTING) gates phase-specific
+        # records: CPU-only paths legitimately omit prefill counters, as in
+        # the qualified c30e_e1_execution. Metal cold arms must still carry
+        # mandatory prefill accounting.
+        if metal and "prefill" not in legacy and kind != "warm_on":
             problems.append("cold_prefill_accounting_missing")
         kv = _record(lines, KV, (0, indices.get("prefill", indices["teardown"]))
                      if bounds else None)

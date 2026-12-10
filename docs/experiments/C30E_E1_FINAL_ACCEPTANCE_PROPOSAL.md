@@ -39,7 +39,11 @@ and proposed-execution descriptions retained below:
   at the first mandatory gate failure (arm 0, cpu cold_off: effective
   execution evidence `cold_prefill_accounting_missing`); campaign aborted,
   no retries/repairs, remaining nine arms not executed, not finalized.
-  E1 remains unqualified pending independent review.
+  E1 remains unqualified pending independent review. The CPU-specific
+  applicability defect was then corrected (Metal requirements unchanged),
+  the retained arm revalidated offline, and a recovery proposal prepared —
+  see the [R2/R3a recovery proposal](C30E_E1_R2R3A_RECOVERY_PROPOSAL_20261210.json)
+  (retains arm 0, nine new launches if separately authorized).
 
 ### Current eight-row acceptance matrix
 
