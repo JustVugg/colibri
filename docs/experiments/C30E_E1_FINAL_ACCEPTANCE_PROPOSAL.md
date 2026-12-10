@@ -34,6 +34,12 @@ and proposed-execution descriptions retained below:
   model-free negative controls v11 valid and rebuilt isolated diagnostic
   binaries. Ten reviewed specs, zero executed. Execution remains unauthorized
   pending independent review.
+- [R2/R3a authorized execution result](C30E_E1_R2R3A_RESULTS_20261210.json):
+  execution of the ten reviewed specs was separately authorized and stopped
+  at the first mandatory gate failure (arm 0, cpu cold_off: effective
+  execution evidence `cold_prefill_accounting_missing`); campaign aborted,
+  no retries/repairs, remaining nine arms not executed, not finalized.
+  E1 remains unqualified pending independent review.
 
 ### Current eight-row acceptance matrix
 

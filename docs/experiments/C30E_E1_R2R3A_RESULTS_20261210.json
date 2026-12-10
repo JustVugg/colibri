@@ -1,0 +1,48 @@
+{
+  "E1_qualified": false,
+  "arms_executed": 1,
+  "arms_valid": 0,
+  "artifacts_sha256": {
+    "arms/r2r3a-cpu-cold-off/arm.log": "0055b2e0ba00a7952dca812705284a9dcc89d287cd444eaabd3acca3d0c524ab",
+    "arms/r2r3a-cpu-cold-off/captures/end65.bin": "b04326fddeb3c1a83d009efc8eaddfccc9fb58d5ec98791c6536391202ab9a5a",
+    "arms/r2r3a-cpu-cold-off/captures/end66.bin": "a7d1e7fbd738d1e225cac0d4b54f2c43398015d5c343c5fa1e352353dcf1d2bb",
+    "arms/r2r3a-cpu-cold-off/captures/pre.bin": "5bb30234e0750f842a01fe5d2913490a5b9fb3d00cdcbe2b5a13a17f6eca66cc",
+    "arms/r2r3a-cpu-cold-off/manifest.json": "d35779d581bf08dbfedba32c0e95b403672298ed24e420e9f6708052f3e5bc67",
+    "arms/r2r3a-cpu-cold-off/memory.jsonl": "65bb55683973f9d51e631d472eed29a89890dee42efd5b9482de164481211238",
+    "arms/r2r3a-cpu-cold-off/verdict.json": "d35779d581bf08dbfedba32c0e95b403672298ed24e420e9f6708052f3e5bc67",
+    "campaign/campaign.json": "8647fa217facb8c77ea9520ca964f85f7c2bd02e30d993e7e21dbe34e09a0de1",
+    "readiness.json": "5e33e71e3170d4d215f115c4dd13b513d62fbee72a97405df0ffb1cbee868bdf"
+  },
+  "authority": "Authorized execution of ten R2/R3a specs bound by C30E_E1_R2R3A_READINESS_V2_20261210.json (readiness sha256 5e33e71e3170d4d215f115c4dd13b513d62fbee72a97405df0ffb1cbee868bdf); hard stop on first mandatory gate failure, no retries/repairs/rebuilds.",
+  "base_commit": "428c54d9",
+  "campaign_outcome": "STOPPED_FIRST_GATE_FAILURE",
+  "comparisons_completed": 0,
+  "failure": {
+    "detail": "CPU cold_off control ran to completion (monitor exit 0, all captures complete, accounting pass True) but scoped effective-execution evidence required cold prefill accounting records, absent in this OFF arm; evidence qualified=false.",
+    "execution_problems": [
+      "cold_prefill_accounting_missing"
+    ],
+    "ledger_abort_reason": [
+      "effective execution evidence failed"
+    ],
+    "ledger_aborted": true,
+    "order": 0,
+    "problems": [
+      "effective execution evidence failed"
+    ],
+    "run_id": "r2r3a-cpu-cold-off"
+  },
+  "finalized": false,
+  "next_step": "independent review; any harness correction/re-execution requires separate authorization; E1 remains unqualified pending that review and outstanding scope dispositions",
+  "not_executed": [
+    "r2r3a-cpu-cold-on-1",
+    "r2r3a-cpu-cold-on-2",
+    "r2r3a-cpu-warm-on-1",
+    "r2r3a-cpu-warm-on-2",
+    "r2r3a-metal-cold-off",
+    "r2r3a-metal-cold-on-1",
+    "r2r3a-metal-cold-on-2",
+    "r2r3a-metal-warm-on-1",
+    "r2r3a-metal-warm-on-2"
+  ]
+}
