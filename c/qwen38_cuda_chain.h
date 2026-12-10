@@ -193,7 +193,8 @@ typedef struct {
     unsigned long long dm_staged; double dm_stage_bytes;
     unsigned long long lm_forwards;            /* prompts run layer by layer */
     unsigned long long lazy_prompts, lazy_rows, lazy_back;
-    unsigned long long apply_norms;            /* hyper-connection applies done in the next norm's launch (cc_apply_norm_q) */   /* q38cc_streams_lazy: prompts, MTP rows read on the card, fetches */
+    unsigned long long apply_norms;
+    CcBuf *sync_ps; unsigned long long sync_ones;   /* q38cc_sync_one's copy of the state, in one pass */            /* hyper-connection applies done in the next norm's launch (cc_apply_norm_q) */   /* q38cc_streams_lazy: prompts, MTP rows read on the card, fetches */
     /* adaptive promotion (q38cc_promote_*): the tier's arena is the chain's (own) */
     int own, promo_rate, stage_dirty;
     char *ar_base; size_t ar_slot, ar_off_u, ar_off_d; int ar_n;
@@ -1160,10 +1161,43 @@ static void q38cc_recover(Model *m, int upto) {
     m->ple_pref = pref; m->ple_pref_rows = pref_rows; m->snap_rows = snap; g_q38_rowwise = rowwise;
     free(ids); free(hyper); free(mixed); free(inject); free(block);
 }
+static size_t q38cc_snap_floats(const Q38CChain *ch, const Model *m);
 static int q38cc_sync_one(Model *m, Q38CChain *ch) {
     if (!ch || !ch->ok || ch->dn_where != Q38CC_DEV) return 1;
     Cfg *c = &m->c;
     size_t nr = (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim, nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
+    /* every layer's state into mapped memory by the stream, one wait, then the host's arrays on the team (q38cc_snap_down's
+     * copies into a buffer of its own): a read a layer waited for each of 60 copies, 22-27 ms of a park or a prompt's
+     * segment boundary on an RTX PRO 4000 (Qwen4-35B-A3B). COLI_CUDA_CHAIN_SYNC_ONE=0: a read a layer */
+    static int one = -1;
+    if (one < 0) { const char *e = getenv("COLI_CUDA_CHAIN_SYNC_ONE"); one = !(e && *e == '0'); }
+    const size_t np = ch->ple_ring && m->PLE_conv_state ? q38cc_ple_cells(c) : 0;
+    if (one && !cc_lost() && cc_reserve(&ch->sync_ps, q38cc_snap_floats(ch, m) * 4, CC_DOWN)) {
+        int ok = cc_begin();
+        size_t o = 0;
+        for (int i = 0; i < c->layers && ok; i++) {
+            if (c->is_attn[i]) continue;
+            ok = cc_copy(ch->sync_ps, o, ch->rec[i], 0, nr) && cc_copy(ch->sync_ps, o + nr, ch->ring[i], 0, nc);
+            o += nr + nc;
+        }
+        if (ok && np) ok = cc_copy(ch->sync_ps, o, ch->ple_ring, (size_t)ch->ple_slot[0] * np, np);
+        ok = ok && cc_submit(1);
+        if (ok) {
+            const float *p = (const float *)cc_ptr(ch->sync_ps);
+            int li[256], nl = 0;
+            for (int i = 0; i < c->layers && nl < 256; i++) if (!c->is_attn[i]) li[nl++] = i;
+            #pragma omp parallel for schedule(static)
+            for (int k = 0; k < nl; k++) {
+                memcpy(m->DN_rec[li[k]], p + (size_t)k * (nr + nc), nr * 4);
+                memcpy(m->DN_conv[li[k]], p + (size_t)k * (nr + nc) + nr, nc * 4);
+            }
+            if (np) memcpy(m->PLE_conv_state, p + (size_t)nl * (nr + nc), np * 4);
+            ch->dn_where = Q38CC_BOTH;
+            ch->sync_ones++;
+            return 1;
+        }
+        if (cc_lost()) return 0;
+    }
     int ok = 1;
     for (int i = 0; i < c->layers && ok; i++) {
         if (c->is_attn[i]) continue;
@@ -1220,12 +1254,11 @@ static int q38cc_snap_take(Model *m, float **rec, float **conv, float *ple) {
     Cfg *c = &m->c;
     const size_t nr = (size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim, nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
     const float *p = (const float *)cc_ptr(ch->ps);
-    size_t o = 0;
-    for (int i = 0; i < c->layers; i++) {
-        if (c->is_attn[i]) continue;
-        memcpy(rec[i], p + o, nr * 4); memcpy(conv[i], p + o + nr, nc * 4);
-        o += nr + nc;
-    }
+    int li[256], nl = 0;
+    for (int i = 0; i < c->layers && nl < 256; i++) if (!c->is_attn[i]) li[nl++] = i;
+    #pragma omp parallel for schedule(static)   /* the layers on the team */
+    for (int k = 0; k < nl; k++) { memcpy(rec[li[k]], p + (size_t)k * (nr + nc), nr * 4); memcpy(conv[li[k]], p + (size_t)k * (nr + nc) + nr, nc * 4); }
+    size_t o = (size_t)nl * (nr + nc);
     if (ple && ch->ple_ring && m->PLE_conv_state) memcpy(ple, p + o, q38cc_ple_cells(c) * 4);
     ch->ps_valid = 0;
     return 1;
@@ -6008,6 +6041,9 @@ static void q38cc_report(Model *m) {
     if (ch->dm_staged)
         fprintf(stderr, "[chain] qwen38: %llu prompt layer steps staged the host pool's experts (%.2f GB copied over the bus)\n",
                 ch->dm_staged, ch->dm_stage_bytes / 1073741824.0);
+    if (ch->sync_ones)
+        fprintf(stderr, "[chain] qwen38: %llu copies of the state to the host in one pass (COLI_CUDA_CHAIN_SYNC_ONE=0: a read a layer)\n",
+                ch->sync_ones);
     if (ch->apply_norms)
         fprintf(stderr, "[chain] qwen38: %llu hyper-connection applies in the next norm's launch (COLI_CUDA_APPLY_NORM=0: apart)\n",
                 ch->apply_norms);

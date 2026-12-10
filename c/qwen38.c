@@ -1725,6 +1725,8 @@ static int q38_pin_state_copy(Model *m, Q38PinState **slot, int to_state){
         }
         *slot = st;
     }
+    /* the layers on the team: a copy's 30 states into fresh pages took 20-25 ms on one core (Qwen4-35B-A3B) */
+    #pragma omp parallel for schedule(static)
     for (int i = 0; i < c->layers; i++){
         if (c->is_attn[i] || !st->rec[i]) continue;
         if (to_state){
@@ -1882,7 +1884,8 @@ static void q38_prefix_copy_state(Model *m,int to_cache){
     else q38cc_host_wrote(m,0);
 #endif
     }
-    for(int i=0;i<m->c.layers&&!dev;i++)if(!m->c.is_attn[i]){
+    #pragma omp parallel for schedule(static) if(!dev)
+    for(int i=0;i<m->c.layers;i++)if(!dev&&!m->c.is_attn[i]){
         float *rec=to_cache?g_q38_prefix.dn_rec[i]:m->DN_rec[i];
         float *conv=to_cache?g_q38_prefix.dn_conv[i]:m->DN_conv[i];
         const float *src_rec=to_cache?m->DN_rec[i]:g_q38_prefix.dn_rec[i];
@@ -2385,6 +2388,7 @@ static int q38_ps_save(Model *m,const int *ids,int P){
     int kept=0;
     double avail=-1;
     if(q38_prefix_geometry(m,&rec,&conv,&ple)&&q38_pin_state_copy(m,&st,1)){
+        q38_pf_mark("store: state copied",P,0);
         size_t sb=sizeof *st+ple*sizeof(float);
         for(int i=0;i<m->c.layers;i++)if(!m->c.is_attn[i])sb+=(rec+conv)*sizeof(float);
         avail=compat_mem_available_gb()*1024.0;
@@ -3101,7 +3105,9 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
         q->max_tok = budget;
     }
     printf("ACCEPT %s %d\n",q->id,np); fflush(stdout);
+    q38_pf_mark("accepted",np,0);
     if(lone)q38_park_decide(m,ids,np,q->max_tok);   /* a conversation parked by the last request: back, kept or dropped */
+    q38_pf_mark("park decided",np,0);
     clk->started=now_s(); clk->hits=m->hits; clk->misses=m->miss; clk->timers=m->timers; qt_counters(&clk->qt);
     /* Prima gli scatti CHIESTI, e il piu profondo: sono punti di ritorno che
      * il client ha dichiarato, e battono la cache automatica, che insegue solo
@@ -3148,10 +3154,12 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
         }
     }
     if(!reuse&&!prefix_off){ reuse=q38_prefix_restore(m,ids,np); reused_from="the prompt-end snapshot"; }
+    q38_pf_mark("reuse looked up",reuse,np);
     /* the prompt the store holds further than the slot does: another conversation's on the same
      * system prompt, this one's before another took the slot or on the other slot (q38_ps_take) */
     if(!q->logprobs&&!prefix_off&&!(m->vis_map&&m->vis_rows_n>0)){
         int got=q38_ps_take(m,ids,np,reuse);
+        q38_pf_mark("store taken",got,np);
         if(got<0){reuse=0;pin_lo=NULL;}   /* a file failed part way: the slot is empty */
         else if(got){reuse=got;pin_lo=NULL;reused_from="the store";}
     }
@@ -3190,6 +3198,7 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
         lo=q38_serve_prefill_at(m,ids,reuse,np,pc,snap_ok,&snapped);
     }else{
         if(lone&&!prefix_off&&!q->logprobs)q38_park(m,np,q->max_tok);   /* a short request: the conversation kept apart */
+        q38_pf_mark("parked",np,0);
         /* A miss invalidates the snapshot before reset so no later request can
          * pair its recurrent state with the old token record. */
         q38_prefix_cache_invalidate();reset_recurrent(m);m->kv_len=0;
@@ -3337,12 +3346,15 @@ static int serve_one_turn(Model *m, ServeReq *q){
     fflush(stdout);
     /* the conversation as the turn left it, for its next turn after another took the slot (one as
      * long as a parked one at least: COLI_PARK_MIN); the marks' files first, before its save evicts them */
+    q38_pf_mark("turn done",m->kv_len,0);
     q38_psd_flush(m);
+    q38_pf_mark("marks flushed",m->kv_len,0);
     {
         const char *mn=getenv("COLI_PARK_MIN");
         const int least=mn&&atoi(mn)>0?atoi(mn):Q38_PARK_MIN;
         if(m->kv_len>=least&&m->kvp.len==m->kv_len)q38_ps_save(m,m->kvp.fed,m->kv_len);
     }
+    q38_pf_mark("store saved",m->kv_len,0);
     serve_hits(m);
     q38_tm_report_bank(&timers,"request");
     q38_report_request_split(m,&clk,q->id);
