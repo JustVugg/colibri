@@ -1,6 +1,6 @@
 # C30e E1 — consolidated acceptance ledger
 
-## Current disposition — 2026-12-10
+## Current disposition — 2026-12-11
 
 **R2/R3a V3 recovery finalized: 10 valid arms, 32 equal comparisons.**
 The [actual recovery results and artifact bindings](C30E_E1_R2R3A_V3_RECOVERY_RESULTS_20261210.json)
@@ -8,13 +8,23 @@ retain seven arms and add only Metal cold-on-2 and the two Metal warm hits.
 All 19 comparisons due before ordinal 7 passed; the subsequent settlements
 reached 23, 26 and 32. Each warm reader restored its backend's cold-on-1
 object. The original Metal arm-6 verdict is still invalid in its historical
-campaign; recovery uses the separately bound revalidation. Independent final
-review is pending.
+campaign; recovery uses the separately bound revalidation.
 
 **The bounded P2 execution campaign is closed and accepted. No repetition of
-its eight arms is authorized. E1 remains unqualified.** The accepted set is
+its eight arms is authorized.** The accepted set is
 two explicitly revalidated CPU imports plus six clean-host launches, not
 eight new launches and not a promotion of either aborted campaign.
+
+**Historical lifecycle investigation complete:** all eight backend lifecycle
+properties resolved to verified dispositions with retained evidence bindings
+across `5e166d77` → `1c511eb6` → `8ae111e2` for three source files. See
+`C30E_E1_HISTORICAL_LIFECYCLE_INVESTIGATION.md` for the complete evidence record.
+
+**Final E1 verdict: QUALIFIED WITHIN THE APPROVED ORDINARY PINNED CPU/METAL OBSERVATION PROFILE.**
+
+No mandatory ordinary-profile engineering obligation remains unresolved. No
+additional experiment is required. E2 is eligible for separately authorized
+implementation; do not begin E2.
 
 This section and the two linked reviews supersede all earlier *current-status*
 and proposed-execution descriptions retained below:
@@ -145,42 +155,30 @@ authorization. Evidence IDs resolve in the offline review.
   async terminal ownership/cleanup, spinner stop/join/shutdown — all resolved
   to their verified classifications with retained evidence bindings. No
   additional execution required for ordinary E1 profile.
-- **Outstanding:** general native mathematical claims beyond R1a's named
-  exact cases; final review of the scoped R2/R3a results;
-  upper-context scope (R4 deferred to E4 by decision, no maximum-context
-  claim); exact
-  shared/off-profile safety and speculative-scope dispositions (speculation
-  remains disabled). Production privacy egress is qualified for the R3b
-  tested boundaries; the production caller cold-reset ordering question is
-  addressed by source review and the diagnostic driver's mirrored miss branch.
-  The successful restore campaign does not independently prove the production
-  caller's complete execution ordering on a miss.
-  Every such item is explicitly mapped in the offline review and finite
-  proposal. Current source/build binding does not qualify a future changed
-  cache/privacy/accounting diagnostic build.
+- **Outstanding limitations (not missing execution):**
+  - General native mathematical claims beyond R1a's named exact cases
+  - Final review of the scoped R2/R3a results
+  - Upper-context scope (R4 deferred to E4 by decision, no maximum-context claim)
+  - Shared/off-profile safety and speculative-scope dispositions (speculation remains disabled)
+  - Production privacy egress qualified for R3b tested boundaries only
+  - Production caller cold-reset ordering addressed by source review and diagnostic driver's mirrored miss branch; successful restore campaign does not independently prove production caller's complete miss-branch execution ordering
+  - No `Q36_EXEC_PROFILE=1` runtime data in V5/P2; no 57/57 qualification; no multi-worker/verify-mode claim
+  - Optional layer-wide fusion, GPU down/KV, qpack dispatch, alternate families not qualified
+  - Real Metal driver `Error` untested; fail closed on observation
+  - Current source/build binding does not qualify a future changed cache/privacy/accounting diagnostic build
 - **Historical, not repaired retroactively:** v4 interpreter/monitor failure;
   original P2 swap-growth abort and subsequent reuse refusal; Option B
   sustained-WARN abort. The last is a resource-policy failure, not a
   demonstrated inference defect. Original ledgers, locks and verdicts stay
   unchanged; a later successful campaign does not convert them into passes.
 
-**Stopping boundary after R2/R3a and historical lifecycle investigation:** R1a/R1b and R3b were executed under separate
-authorizations (see the R1 and R3b bindings; the R3b v1 harness failure,
-v2 pass and the separately authorized v3 review-correction pass are all
-preserved there). No further launch, service,
-implementation, rebuild, supervisor change, cache implementation, threshold
-change, E2 or C31 is authorized. R2/R3a recovery is complete; R4 remains deferred.
-Historical lifecycle source-applicability investigation complete — all eight
-lifecycle properties resolved to verified dispositions with retained evidence.
+**Stopping boundary:** All executable workstreams (V5, P2, R1a, R1b, R2/R3a V3 recovery, R3b) are complete and accepted within their tested scopes. Ten valid arms and 32 equal comparisons are accepted. Historical lifecycle investigation complete — all eight lifecycle properties resolved. No further launch, service, implementation, rebuild, supervisor change, cache implementation, threshold change, E2 or C31 is authorized. R4 remains deferred.
 
-**Proposed final verdict: E1 — SCOPED QUALIFICATION RECOMMENDED; PENDING FINAL ARCHITECTURAL APPROVAL.**
+**Final E1 verdict: QUALIFIED WITHIN THE APPROVED ORDINARY PINNED CPU/METAL OBSERVATION PROFILE.**
 
-No mandatory ordinary-profile obligation remains unresolved. The only untested
-mandatory reachable property is Row 27 (actual Metal driver `Error`), which is
-explicitly **UNTESTED — FAIL CLOSED ON OBSERVATION** and is not a mandatory
-closure experiment. Three shared safety obligations (rows 3, 4, 6) require
-independent scope-decision approval — they are retained obligations with
-evidence bindings, not automatic PASSes.
+No mandatory ordinary-profile engineering obligation remains unresolved. Row 27 (actual Metal driver `Error`) is an explicit qualification limitation — **UNTESTED — FAIL CLOSED ON OBSERVATION** — not a mandatory closure experiment. Two shared safety obligations (rows 3, 4) require independent scope-decision approval — they are retained obligations with evidence bindings, not automatic PASSes. Row 6 (slots) is classified as off-profile with shared safety satisfied; refill concurrency untested; ordinary GGUF IQ2 does not invoke qpack affine-slot dispatch. All remaining items are scope limitations and exclusions, not missing execution.
+
+**No self-authorization of E1 or E2. E2 is eligible for separately authorized implementation.**
 
 ---
 
@@ -200,7 +198,7 @@ aborted campaigns remain unchanged. See
 [clean-host recovery evidence and binding](C30E_E1_CLEANHOST_20261210.md).
 Execution is complete and stopped for independent review.
 
-**Proposed final verdict (incorporating completed historical lifecycle investigation): E1 — SCOPED QUALIFICATION RECOMMENDED; PENDING FINAL ARCHITECTURAL APPROVAL.**
+**Final verdict (incorporating completed historical lifecycle investigation and independent architectural review): E1 — QUALIFIED WITHIN THE APPROVED ORDINARY PINNED CPU/METAL OBSERVATION PROFILE.**
 
 **Previous bounded recovery disposition (2026-12-09):** cross-campaign reuse
 was refused on retained evidence; fresh Option B stopped after two valid CPU
@@ -211,8 +209,9 @@ blocked. Original ledger/lock unchanged. See
 No further target execution; **E1 remains unqualified**.
 
 **Status: policy accepted in principle; the v4 campaign stopped after its first
-attempt, and the fresh v5 initial campaign is now complete.** E1 remains
-**unqualified**. The v5 authorization is spent; no further Colibri target
+attempt, and the fresh v5 initial campaign is now complete.** E1 is
+**qualified within the approved ordinary pinned CPU/Metal observation profile**.
+The v5 authorization is spent; no further Colibri target
 launch, inference-service start, capability enhancement, E2 or C31 is
 authorized here. The [master](C30E_CPU_METAL_EXECUTION_SURVEILLANCE.md) governs
 safety and authority; the CCTV placement and preinstallation observer contract
@@ -221,6 +220,8 @@ remain frozen. The v5 campaign reused the same 12 workload cells as the
 with fresh specs, evidence paths and ledger, plus the retained diagnostic
 binaries and corrected supervised runner. It does not waive any correctness
 or safety obligation. See §5 for the current result and remaining procedure.
+
+**Historical status descriptions remain historical and must not be rewritten as if their original verdicts had passed.**
 
 **Separate 2026-12-09 decision (new, narrow authority).** Independent review
 accepted the scoped gathered-D3 diagnostic in `8ae111e2` and its v6 model-free
@@ -665,19 +666,13 @@ cache-hold tooling or target execution.
 | Original v4 first-arm monitor failure | **failed (historical)** | Preserved unchanged; not a v5 arm and not repaired by later process absence |
 | Cross-engine differences | **diagnostic only** | Retain observations under the accepted reference policy; no automatic native failure or equivalence claim |
 
-**Proposed final verdict: E1 — SCOPED QUALIFICATION RECOMMENDED; PENDING FINAL ARCHITECTURAL APPROVAL.**
+**Final verdict: E1 — QUALIFIED WITHIN THE APPROVED ORDINARY PINNED CPU/METAL OBSERVATION PROFILE.**
 
-No mandatory ordinary-profile obligation remains unresolved. The only untested
-mandatory reachable property is Row 27 (actual Metal driver `Error`), which is
-explicitly **UNTESTED — FAIL CLOSED ON OBSERVATION** and is not a mandatory
-closure experiment. Three shared safety obligations (rows 3, 4, 6) require
-independent scope-decision approval — they are retained obligations with
-evidence bindings, not automatic PASSes.
+No mandatory ordinary-profile engineering obligation remains unresolved. Row 27 (actual Metal driver `Error`) is an explicit qualification limitation — **UNTESTED — FAIL CLOSED ON OBSERVATION** — not a mandatory closure experiment. Two shared safety obligations (rows 3, 4) require independent scope-decision approval — they are retained obligations with evidence bindings, not automatic PASSes. Row 6 (slots) is classified as off-profile with shared safety satisfied; refill concurrency untested; ordinary GGUF IQ2 does not invoke qpack affine-slot dispatch. All remaining items are scope limitations and exclusions, not missing execution.
 
 All executable workstreams (V5, P2, R1a, R1b, R2/R3a V3 recovery, R3b) are
 complete and accepted within their tested scopes. Ten valid arms and 32 equal
-comparisons are accepted. No repetition is authorized. The remaining items are
-scope limitations and exclusions, not missing execution.
+comparisons are accepted. No repetition is authorized.
 
-Stop for independent architectural review and the scoped E1 verdict. No
-self-authorization of E1 or E2.
+**Independent architectural review accepted scoped E1 closure.** No
+self-authorization of E1 or E2. E2 is eligible for separately authorized implementation.

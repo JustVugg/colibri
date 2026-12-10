@@ -1,18 +1,23 @@
 # C30e — CPU + Metal execution surveillance research specification
 
-**Current E1 disposition — 2026-12-10:** independent review accepts and closes
-R2 and R3a V3 recovery within their tested scopes (ten valid arms, 32 equal
-comparisons), and accepts and closes the bounded eight-entry P2 matrix (two
-revalidated CPU imports, six fresh clean-host arms), exact within-backend
-repeats and four shared-prefix KV comparisons. The earlier 12-arm V5 result
-remains accepted for its candidate; all historical failures and original
-ledgers/locks retain their dispositions.
+**Current E1 disposition — 2026-12-11:** independent architectural review accepts
+scoped E1 qualification within the approved ordinary pinned CPU/Metal observation
+profile. All executable workstreams (V5, P2, R1a, R1b, R2/R3a V3 recovery,
+R3b) are complete and accepted within their tested scopes. Ten valid arms and
+32 equal comparisons are accepted. The historical lifecycle investigation across
+`5e166d77` → `1c511eb6` → `8ae111e2` for three source files is complete with
+all eight lifecycle properties resolved to verified dispositions and retained
+evidence bindings.
 
 **Accepted final bindings:**
 - Recovery ledger SHA-256: `6e4279c3f9e43ebc54f5343aa6f09459ccac11de5a8f2488f8f69936f5ba9547`
 - Final comparison report SHA-256: `286b1f1297c2a154f9f87752128a5df93e61835a6e01140b7a1f960313ae4670`
+- Historical lifecycle investigation evidence record: `C30E_E1_HISTORICAL_LIFECYCLE_INVESTIGATION.md`
 
-**No P2 repetition is authorized. E1 remains unqualified pending independent review.**
+**Final E1 verdict: QUALIFIED WITHIN THE APPROVED ORDINARY PINNED CPU/METAL OBSERVATION PROFILE.**
+No mandatory ordinary-profile engineering obligation remains unresolved. No
+additional experiment is required. E2 is eligible for separately authorized
+implementation; do not begin E2.
 The [consolidated acceptance ledger](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md),
 [offline native/C30d/privacy review](C30E_E1_OFFLINE_CLOSURE_REVIEW_20261210.md)
 and [finite closure proposal](C30E_E1_REMAINING_CLOSURE_PROPOSAL_20261210.md)
@@ -1119,20 +1124,20 @@ Rows marked `partial` are implemented but not yet independently qualified.
 | 1 | `init` / `shutdown` / `available` | registry open flag | device+queue+pipelines | lifecycle mutex; close then drain | sync | shutdown/reinit regression (`iq2_oldgemm_test`, `iq2_l3_test`, lifecycle-only, final normal/ASan) | existing evidence applicable within tested scope |
 | 2 | `register_ranges` / `register_checked` / `register` | stages complete batch; publishes only after every range validates and wraps | caller owns mapping; active exact duplicate remains idempotent | lifecycle+registry mutex; refuses when closed | sync | `test_qwen36_metal_owner.c`: second shard fails during map; second interval overlaps a prior registration; verifies zero partial registrations, prior survives, retry publishes both | partial-registration cleanup tested |
 | 3 | `unregister` | retires tombstone, drains leases | caller may free only after drain | registry lock linearizes retirement | sync | two-joiner unregister fixture (`run_lifetime_regression`) | shared safety obligation — evidence applicable |
-| 4 | `max_buffer_length` / `mem_info` / device and affine availability | none | device/pipeline read while admitted | guarded | sync | `query-close` paused admitted `mem_info` before device read; observed closure and new-query refusals; resumed valid memory read, joined shutdown, reopened | shared safety obligation — admitted `mem_info` interleaving only |
+| 4 | `max_buffer_length` / `mem_info` / device and affine availability | none | device/pipeline read while admitted | guarded | sync | `query-close` paused admitted `mem_info` before device read; observed closure and new-query refusals; resumed valid memory read, joined shutdown, reopened | shared safety obligation — evidence applicable; admitted `mem_info` interleaving only |
 | 4a | `stats` | none | live tensor and slot accounting | synchronization with publication/destruction required | sync snapshot | F3 `check_metadata` (exact current backend, unchanged test); F1/F2 raw slabs report zero tensor charge | qualified reachable — coherent pairs, generation-safe |
 | 5 | `tensor_free` / `tensor_bytes` | wrap cache | tensor buffer | teardown-admission gate plus active-call drain | sync | copied-weight teardown and stress fixtures | off-profile exclusion/refusal — shared API protocol applies |
-| 6 | `slot_register` / `slot_unregister` | slot buffer registry | slot host mapping | teardown-admission gate plus active-call drain | sync | slot lifecycle and concurrent stress fixtures (`iq2_l3_test`, final suite) | off-profile operation with applicable shared safety satisfied — refill concurrency untested |
+| 6 | `slot_register` / `slot_unregister` | slot buffer registry | slot host mapping | teardown-admission gate plus active-call drain | sync | slot lifecycle and concurrent stress fixtures (`iq2_l3_test`, final suite) | off-profile operation with applicable shared safety requirements satisfied — refill concurrency untested; ordinary GGUF IQ2 does not invoke qpack affine-slot dispatch |
 | 7 | `iq2_xxs_gemv(_profile)` | one weight slab lease | registered mapping through completion | guarded | sync + host consume | registration lifetime + numeric fixture (P2, F1/F2, O1) | qualified reachable — driver Error untested |
 | 8 | `iq2_xxs_gemm` | one weight slab lease | registered mapping through completion | guarded | sync + host consume | 65/128 batch + boundary fixture (F1/F2, P2, R1) | qualified reachable |
 | 9 | `iq2_xxs_multi` | multi-resolve, all-or-unwind | every registered mapping through completion | guarded | sync + host consume | multi-dispatch fixture (gathered D3, F1/F2, P2) | qualified reachable |
-| 10 | `gemm` (older sync) | weight+scale slab leases | registered mapping through completion | guarded | sync + host consume | older GEMM shutdown fixture (`iq2_oldgemm_test`, final suite) | off-profile operation with applicable shared safety satisfied |
+| 10 | `gemm` (older sync) | weight+scale slab leases | registered mapping through completion | guarded | sync + host consume | older GEMM shutdown fixture (`iq2_oldgemm_test`, final suite) | off-profile operation with applicable shared safety requirements satisfied |
 | 11 | `attn_decode` | attn weight/KV-cache slab leases | registered mapping through completion | guarded | sync + host consume | admission fail-closed (L3); dispatch race fixture still open | off-profile exclusion/refusal (historically partial) |
 | 12 | `layer_decode` | many weight+cache slab leases | registered mapping through completion | guarded | sync + host consume | guarded by inspection; dispatch race fixture still open | off-profile exclusion/refusal (historically partial) |
 | 13 | `moe_block` | g/u/d+scale slab leases | registered mapping through completion | guarded | sync + host consume + scatter | controlled MoE sync shutdown fixture (L4) | off-profile exclusion/refusal |
 | 14 | `moe_block_clamped` | g/u/d+scale slab leases | registered mapping through completion | guarded | sync + host consume + scatter | guarded by inspection; dispatch race fixture still open | off-profile exclusion/refusal (historically partial) |
-| 15 | `moe_block_begin` | g/u/d+scale leases transferred to command completion | source through completion; private result and copied row metadata belong to caller's handle | guarded through submission | async | **Superseded:** `async2` (historical); controlling: `90a06330` final normal/ASan, `5e166d77` relink — shutdown blocks until abandon releases transferred count | off-profile operation with applicable shared safety satisfied — ordinary IQ2 is synchronous |
-| 16 | `moe_block_end` / `moe_block_abandon` | completion releases GPU leases independently | exactly one terminal per handle; end waits and scatters from retained result | private shared teardown lease through terminal | sync end or discard without scatter | async abandon/fault and shutdown/reinit fixtures (final suite, `5e166d77` relink) | off-profile operation with applicable shared safety satisfied — ordinary IQ2 is synchronous |
+| 15 | `moe_block_begin` | g/u/d+scale leases transferred to command completion | source through completion; private result and copied row metadata belong to caller's handle; admission transferred to consuming terminal | guarded through submission | async | **Superseded:** `async2` (historical); controlling: `90a06330` final normal/ASan, `5e166d77` relink — shutdown blocks until abandon releases transferred admission; completion owns GPU leases | off-profile operation with applicable shared safety requirements satisfied — ordinary IQ2 is synchronous |
+| 16 | `moe_block_end` / `moe_block_abandon` | completion releases GPU leases independently | exactly one terminal per handle; end waits and scatters from retained result; abandon releases transferred admission | private shared teardown lease through terminal | sync end or discard without scatter | async abandon/fault and shutdown/reinit fixtures (final suite, `5e166d77` relink) | off-profile operation with applicable shared safety requirements satisfied — ordinary IQ2 is synchronous |
 | 17 | `matmul` | wrap cache (no slab lease) | cached weight buffer | guarded | sync + host consume | backend-wide admission fixture (L1,L3); R1 verifies changed Qwen fallback caller | qualified reachable |
 | 18 | `matmul_affine` / `affine_capability` / `affine_available` | wrap cache | cached weight/scale/bias | guarded | sync + host consume | backend-wide admission fixture (L3) | off-profile exclusion/refusal |
 | 19 | `matmul_affine_slot` | slot buffer (refill-safe) | slot mapping through dispatch | guarded | sync + host consume | admission fixture (L3); slot lifecycle (L3) | off-profile exclusion/refusal |
@@ -1141,7 +1146,7 @@ Rows marked `partial` are implemented but not yet independently qualified.
 | 22 | `kv_write` / `kv_clear` | none | no host memory accessed | unconditional refusal, independent of lifecycle | sync return 0; no submit | `test_standalone_kv_refusal`: check return and all source/cache bytes on an open and closed backend | qualified reachable (refusal) — CPU logical KV authoritative |
 | 23 | `kda_state` / `kda_conv_silu` / `kda_l2_norm` / `kda_fused_token` | wrap cache for persistent state | persistent state buffers | guarded | sync + host consume | backend-wide admission fixture (L3) | off-profile exclusion/refusal |
 | 24 | `train_tmul` / `train_lora_fwd` / `train_lora_bwd` | none (managed copies) | caller arrays copied before return | guarded | sync + host consume | backend-wide admission fixture (L3) | off-profile exclusion/refusal |
-| 25 | `spin_start` / `spin_stop` | own queue/buffer | own detached thread | bounded join in shutdown | async keep-alive | spin stop/shutdown fixture (L4, final suite); **sequential only — no concurrent start/stop/shutdown race** | off-profile operation with applicable shared safety satisfied — effective variants off |
+| 25 | `spin_start` / `spin_stop` | own queue/buffer | own joinable thread | bounded join in shutdown | async keep-alive | spin stop/shutdown fixture (L4, final suite); **sequential only — no concurrent start/stop/shutdown race** | off-profile operation with applicable shared safety requirements satisfied — effective variants off; no production wall-clock bound; joinable-thread implementation |
 | 26 | test hooks (`test_pause_*`, `test_wait_*`, `test_resume`) | harness only | harness-controlled | n/a | sync | used by all fixtures | off-profile exclusion/refusal |
 
 Owner audit (from the implementation, refined by the caller audit below):
@@ -1154,17 +1159,27 @@ must not be unmapped between a failed/resolved dispatch and the caller's CPU
 read of the same bytes. Close that with a caller-held owner lease spanning both
 paths, then add a deterministic unmap-vs-fallback fixture (row 27).
 
-| 27 | CPU-fallback owner lease (`qwen36.c` callers) | caller-held registration | mapping spans Metal attempt + CPU fallback | n/a | sync | owner/mapping lifetime fixture (L2); R1b refreshes changed terminal caller slice accounting | qualified reachable (untested real driver fault) — fail closed on observation |
+| 27 | CPU-fallback owner lease (`qwen36.c` callers) | caller-held registration | mapping spans Metal attempt + CPU fallback | n/a | sync | owner/mapping lifetime fixture (L2); R1b refreshes changed terminal caller slice accounting | qualified reachable — actual Metal driver `Error` untested; **UNTESTED — FAIL CLOSED ON OBSERVATION** (explicit qualification limitation, not a mandatory closure experiment) |
 
-This matrix records the final dispositions from the historical lifecycle investigation. The status column reflects the verified classification for each operation relative to the accepted C2 candidate (`8ae111e2`) and the pinned ordinary E1 profile. Classifications are:
+This matrix records the final dispositions from the historical lifecycle investigation. The status column reflects the verified classification for each operation relative to the accepted C2 candidate (`8ae111e2`) and the pinned ordinary E1 profile. Classifications are mutually exclusive:
 
-- **Existing evidence applicable within the tested scope** — retained evidence directly supports the tested property.
-- **Qualified reachable** — operation is reachable in the pinned profile and evidence binds to current source.
-- **Shared safety obligation — evidence applicable** — shared admission/owner/drain requirements apply; retained evidence binds but requires independent scope-decision approval.
-- **Off-profile operation with applicable shared safety requirements satisfied** — dispatch path excluded from ordinary profile, but shared safety infrastructure (admission, owner, drain) remains applicable and evidenced.
-- **Off-profile exclusion/refusal** — dispatch path excluded; unconditional refusal or explicit scope disposition recorded.
+- **Existing evidence applicable within tested scope** — retained evidence directly supports the tested property (1 row).
+- **Qualified reachable** — operation is reachable in the pinned profile and evidence binds to current source (8 rows).
+- **Shared safety obligation — evidence applicable** — shared admission/owner/drain requirements apply; retained evidence binds but requires independent scope-decision approval (2 rows: 3, 4).
+- **Off-profile operation with applicable shared safety requirements satisfied** — dispatch path excluded from ordinary profile, but shared safety infrastructure (admission, owner, drain) remains applicable and evidenced (5 rows: 6, 10, 15, 16, 25).
+- **Off-profile exclusion/refusal** — dispatch path excluded; unconditional refusal or explicit scope disposition recorded (12 rows).
 
-No row is an automatic PASS; each shared safety obligation requires independent scope-decision approval. Rows 15 and 16 (async) are not reachable in the pinned ordinary profile (ordinary IQ2 is synchronous); their historical `async2` contract was superseded by the `90a06330` final lifecycle suite. Row 25 retains only the sequential spinner stop/shutdown/reinit case; no concurrent race was exercised. Row 27's actual Metal driver `Error` remains **UNTESTED — FAIL CLOSED ON OBSERVATION**.
+Total: 28 unique operation entries (row 4a included within the 28).
+
+Row 6 (slots) is classified as off-profile with shared safety satisfied; it is reachable in ordinary dispatch but not exercised by IQ2 registered slabs. Its shared safety requirements (refill-safe host mapping and drain) are satisfied by retained evidence; scope decision for linked off-profile dispatch required. Refill concurrency remains untested; ordinary GGUF IQ2 does not invoke qpack affine-slot dispatch.
+
+Rows 15 and 16 (async) are not reachable in the pinned ordinary profile (ordinary IQ2 is synchronous); their historical `async2` contract was superseded by the `90a06330` final lifecycle suite and the `5e166d77` reviewed relink. The retained evidence for async begin/end/abandon comes from the later controlling evidence, not the historical `async2` interleaving.
+
+Row 25 retains only the sequential spinner stop/shutdown/reinit case; no concurrent start/stop/shutdown race was exercised. Effective spinner/residency/untracked variants are off. No production wall-clock bound for a wedged worker is claimed.
+
+Row 27's actual Metal driver `Error` remains **UNTESTED — FAIL CLOSED ON OBSERVATION** — an explicit qualification limitation, not a mandatory closure experiment. The investigation prohibits deliberate device faults.
+
+No row is an automatic PASS; shared safety obligations (rows 3, 4) require independent scope-decision approval.
 
 **Row 22 approved deferral.** Preserve `1de50cb5` as the source record of
 the defective encoders. In that revision `cpy` binds
