@@ -1,11 +1,18 @@
 # C30e — CPU + Metal execution surveillance research specification
 
 **Current E1 disposition — 2026-12-10:** independent review accepts and closes
-the bounded eight-entry P2 matrix (two revalidated CPU imports, six fresh
-clean-host arms), exact within-backend repeats and four shared-prefix KV
-comparisons. The earlier 12-arm V5 result remains accepted for its candidate;
-all historical failures and original ledgers/locks retain their dispositions.
-**No P2 repetition is authorized. E1 remains unqualified.**
+R2 and R3a V3 recovery within their tested scopes (ten valid arms, 32 equal
+comparisons), and accepts and closes the bounded eight-entry P2 matrix (two
+revalidated CPU imports, six fresh clean-host arms), exact within-backend
+repeats and four shared-prefix KV comparisons. The earlier 12-arm V5 result
+remains accepted for its candidate; all historical failures and original
+ledgers/locks retain their dispositions.
+
+**Accepted final bindings:**
+- Recovery ledger SHA-256: `6e4279c3f9e43ebc54f5343aa6f09459ccac11de5a8f2488f8f69936f5ba9547`
+- Final comparison report SHA-256: `286b1f1297c2a154f9f87752128a5df93e61835a6e01140b7a1f960313ae4670`
+
+**No P2 repetition is authorized. E1 remains unqualified pending independent review.**
 The [consolidated acceptance ledger](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md),
 [offline native/C30d/privacy review](C30E_E1_OFFLINE_CLOSURE_REVIEW_20261210.md)
 and [finite closure proposal](C30E_E1_REMAINING_CLOSURE_PROPOSAL_20261210.md)
