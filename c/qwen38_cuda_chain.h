@@ -194,7 +194,8 @@ typedef struct {
     unsigned long long lm_forwards;            /* prompts run layer by layer */
     unsigned long long lazy_prompts, lazy_rows, lazy_back;
     unsigned long long apply_norms;
-    CcBuf *sync_ps; unsigned long long sync_ones;   /* q38cc_sync_one's copy of the state, in one pass */            /* hyper-connection applies done in the next norm's launch (cc_apply_norm_q) */   /* q38cc_streams_lazy: prompts, MTP rows read on the card, fetches */
+    CcBuf *sync_ps; unsigned long long sync_ones;
+    unsigned long long norm_ropes;             /* a decode step's attention norms with their rope in one launch (cc_norm_rope) */   /* q38cc_sync_one's copy of the state, in one pass */            /* hyper-connection applies done in the next norm's launch (cc_apply_norm_q) */   /* q38cc_streams_lazy: prompts, MTP rows read on the card, fetches */
     /* adaptive promotion (q38cc_promote_*): the tier's arena is the chain's (own) */
     int own, promo_rate, stage_dirty;
     char *ar_base; size_t ar_slot, ar_off_u, ar_off_d; int ar_n;
@@ -1464,8 +1465,14 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
     if (sr > n) sr = n;
     if (sr < 1) { free(rg); free(ri); return 0; }
     const int side = n <= 8 && q38cc_side_on() && cc_side_begin();   /* a decode step's or a verify's rows: a prompt's GEMMs fill the card */
-    int ok = cc_matmul(q38cc_t(ch, &l->idx_qk), ch->mixed, 0, ch->ip, 0, n) && cc_norm(ch->ip, ch->prm, ch->ip, &in) &&
-             (!half || cc_rope(ch->ip, ch->cs, &ri_)) && cc_copy_regions(ch->ik[i], ch->ip, ri, n);
+    /* a decode step's or a verify's rows: each norm and its rope in one launch (cc_norm_rope, the same bits) */
+    const int nrope = half && n <= 8;
+    int ok = cc_matmul(q38cc_t(ch, &l->idx_qk), ch->mixed, 0, ch->ip, 0, n);
+    if (ok) {
+        const int nr = nrope ? cc_norm_rope(ch->ip, ch->prm, ch->ip, &in, ch->cs, &ri_, 0) : -1;
+        ok = nr != 0 && (nr > 0 || (cc_norm(ch->ip, ch->prm, ch->ip, &in) && (!half || cc_rope(ch->ip, ch->cs, &ri_))));
+    }
+    ok = ok && cc_copy_regions(ch->ik[i], ch->ip, ri, n);
     if (ok && nb > b0) {
         CcQsa pp = {0, ID, R, b0, half, 0, 0, 0, 0, 0, 0, 0, 0, c->eps, 0, (int)ch->o_ikn[i], 0, nb - b0};
         ok = cc_qsa(ch->ik[i], ch->prm, ch->pk[i], ch->pcs, NULL, NULL, &pp);
@@ -1479,11 +1486,20 @@ static int q38cc_attention(Q38CChain *ch, Model *m, Layer *l, int i, int n, int 
     }
     if (side) ok = cc_side_end() && ok;
     /* the queries, keys and values: K and V as every backend keeps them (float16), into the device caches and the host's */
-    ok = ok && cc_matmul_n(aw, 3, ch->mixed, 0, ay, ayo, n) && cc_norm(ch->k, ch->prm, ch->k, &kn) && cc_norm(ch->q, ch->prm, ch->q, &qn) &&
-         (!half || (cc_rope(ch->k, ch->cs, &rk) && cc_rope(ch->q, ch->cs, &rq)));
-    if (ok && q38_kv16()) {
+    ok = ok && cc_matmul_n(aw, 3, ch->mixed, 0, ay, ayo, n);
+    const int kv16 = q38_kv16();
+    int krope = -1, qrope = -1;   /* k's norm, rope (and float16 rounding) in one launch, q's norm and rope in another */
+    if (ok && nrope) {
+        krope = cc_norm_rope(ch->k, ch->prm, ch->k, &kn, ch->cs, &rk, kv16);
+        if (krope > 0) qrope = cc_norm_rope(ch->q, ch->prm, ch->q, &qn, ch->cs, &rq, 0);
+        if (krope == 0 || qrope == 0) ok = 0;
+        if (krope > 0) ch->norm_ropes += qrope > 0 ? 2 : 1;
+    }
+    ok = ok && (krope > 0 || cc_norm(ch->k, ch->prm, ch->k, &kn)) && (qrope > 0 || cc_norm(ch->q, ch->prm, ch->q, &qn)) &&
+         (!half || ((krope > 0 || cc_rope(ch->k, ch->cs, &rk)) && (qrope > 0 || cc_rope(ch->q, ch->cs, &rq))));
+    if (ok && kv16) {
         CcEw r = {CC_EW_F16, n * kvo, kvo, 0, 0, 0, 0, 0, 0, 0, 0, 1.f};
-        ok = cc_ew(ch->k, ch->k, NULL, NULL, NULL, &r) && cc_ew(ch->v, ch->v, NULL, NULL, NULL, &r);
+        ok = (krope > 0 || cc_ew(ch->k, ch->k, NULL, NULL, NULL, &r)) && cc_ew(ch->v, ch->v, NULL, NULL, NULL, &r);
     }
     size_t ko = (size_t)ch->attn_ord[i] * q38cc_kv_stride(ch, c);
     ok = ok && (ch->kvh ? cc_copy_regions_h(ch->kc[i], ch->k, rg, n * KVH) && cc_copy_regions_h(ch->vc[i], ch->v, rg, n * KVH)
@@ -6041,6 +6057,8 @@ static void q38cc_report(Model *m) {
     if (ch->dm_staged)
         fprintf(stderr, "[chain] qwen38: %llu prompt layer steps staged the host pool's experts (%.2f GB copied over the bus)\n",
                 ch->dm_staged, ch->dm_stage_bytes / 1073741824.0);
+    if (ch->norm_ropes)
+        fprintf(stderr, "[chain] qwen38: %llu attention norms with their rope in one launch (COLI_CUDA_NORM_ROPE=0: apart)\n", ch->norm_ropes);
     if (ch->sync_ones)
         fprintf(stderr, "[chain] qwen38: %llu copies of the state to the host in one pass (COLI_CUDA_CHAIN_SYNC_ONE=0: a read a layer)\n",
                 ch->sync_ones);
