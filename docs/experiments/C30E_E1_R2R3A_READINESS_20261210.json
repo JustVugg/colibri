@@ -1,0 +1,265 @@
+{
+  "E1_qualified": false,
+  "arms": [
+    {
+      "arm": "cpu",
+      "cache_source_run_id": "r2r3a-cpu-cold-off",
+      "capture_expected_bytes": {
+        "end65": 68256612,
+        "end66": 68278052,
+        "pre": 68517664
+      },
+      "env_sha256": "bd59c7ea749e82309b8a4c585fb63587060fc852b9797bcb668e4e340aeb892b",
+      "kind": "cold_off",
+      "order": 0,
+      "profiling": "off",
+      "requires_all": [],
+      "run_id": "r2r3a-cpu-cold-off",
+      "spec_sha256": "f720973075f4b39bc244b790d93c01ad8a5224930b931f767ec4f7b861f4b79c"
+    },
+    {
+      "arm": "cpu",
+      "cache_source_run_id": "r2r3a-cpu-cold-on-1",
+      "capture_expected_bytes": {
+        "end65": 68256612,
+        "end66": 68278052,
+        "pre": 68517664
+      },
+      "env_sha256": "be50cbbcce588c2dc88ddbde1a7ced5f00eb93d6d483c3ff9035df51e2d98a6e",
+      "kind": "cold_on",
+      "order": 1,
+      "profiling": "on",
+      "requires_all": [
+        "r2r3a-cpu-cold-off"
+      ],
+      "run_id": "r2r3a-cpu-cold-on-1",
+      "spec_sha256": "1b796a4ad70abcbf4eb4f979c1ccedb46d6051c0981b3c791f115c0c1feb0275"
+    },
+    {
+      "arm": "cpu",
+      "cache_source_run_id": "r2r3a-cpu-cold-on-2",
+      "capture_expected_bytes": {
+        "end65": 68256612,
+        "end66": 68278052,
+        "pre": 68517664
+      },
+      "env_sha256": "874825901a18cc92cee29522bf7e0bd7e6c098a1e2c718a70c27a7630128b341",
+      "kind": "cold_on",
+      "order": 2,
+      "profiling": "on",
+      "requires_all": [
+        "r2r3a-cpu-cold-on-1"
+      ],
+      "run_id": "r2r3a-cpu-cold-on-2",
+      "spec_sha256": "51799e6587dce39a6cd21a604225d2232a14714c33f63b8aee2c39b2e5d718bf"
+    },
+    {
+      "arm": "cpu",
+      "cache_source_run_id": "r2r3a-cpu-cold-on-1",
+      "capture_expected_bytes": {
+        "end65": 68256612,
+        "end66": 68278052,
+        "post": 68230944
+      },
+      "env_sha256": "4bf1fbcb9266201631bb45bee831e894298dd056f4d2d6e02b09ef89191e39a5",
+      "kind": "warm_on",
+      "order": 3,
+      "profiling": "on",
+      "requires_all": [
+        "r2r3a-cpu-cold-on-1",
+        "r2r3a-cpu-cold-on-2"
+      ],
+      "run_id": "r2r3a-cpu-warm-on-1",
+      "spec_sha256": "154d1170f97673952bc62a2634d6c53ad859ebb19d82b9d6edd83a5c1c066a9e"
+    },
+    {
+      "arm": "cpu",
+      "cache_source_run_id": "r2r3a-cpu-cold-on-1",
+      "capture_expected_bytes": {
+        "end65": 68256612,
+        "end66": 68278052,
+        "post": 68230944
+      },
+      "env_sha256": "fc927150473a92fbda1027ee784661a030ac4e958eeb4c78e6c2bf22d6224d1c",
+      "kind": "warm_on",
+      "order": 4,
+      "profiling": "on",
+      "requires_all": [
+        "r2r3a-cpu-cold-on-1",
+        "r2r3a-cpu-cold-on-2"
+      ],
+      "run_id": "r2r3a-cpu-warm-on-2",
+      "spec_sha256": "de41df8670418f8117ad33e0675c1ac2adaaf2487d96ed7edbc6f2c52d134aa9"
+    },
+    {
+      "arm": "metal",
+      "cache_source_run_id": "r2r3a-metal-cold-off",
+      "capture_expected_bytes": {
+        "end65": 68256612,
+        "end66": 68278052,
+        "pre": 68517664
+      },
+      "env_sha256": "85e0bd276769fef18c0e035bf4fc7be8b3e51884776a28497e45e22f4639620e",
+      "kind": "cold_off",
+      "order": 5,
+      "profiling": "off",
+      "requires_all": [],
+      "run_id": "r2r3a-metal-cold-off",
+      "spec_sha256": "6aea0e6b38dd67354f2da671ce54fa4cd38ab94ae286aa23ac7f812faab17ff0"
+    },
+    {
+      "arm": "metal",
+      "cache_source_run_id": "r2r3a-metal-cold-on-1",
+      "capture_expected_bytes": {
+        "end65": 68256612,
+        "end66": 68278052,
+        "pre": 68517664
+      },
+      "env_sha256": "5ad2daa5fc5c77e8f69348cefb6add255dc05914b28bce974800fb94697bdecc",
+      "kind": "cold_on",
+      "order": 6,
+      "profiling": "on",
+      "requires_all": [
+        "r2r3a-metal-cold-off"
+      ],
+      "run_id": "r2r3a-metal-cold-on-1",
+      "spec_sha256": "74212c51bd027b8ba45c541dbf45f3a4862f613b85785e436cf1dda72793d964"
+    },
+    {
+      "arm": "metal",
+      "cache_source_run_id": "r2r3a-metal-cold-on-2",
+      "capture_expected_bytes": {
+        "end65": 68256612,
+        "end66": 68278052,
+        "pre": 68517664
+      },
+      "env_sha256": "4e38a68089d02e785c424dad9f556852f7a78c7589b87e1ce78c444cac35c8e7",
+      "kind": "cold_on",
+      "order": 7,
+      "profiling": "on",
+      "requires_all": [
+        "r2r3a-metal-cold-on-1"
+      ],
+      "run_id": "r2r3a-metal-cold-on-2",
+      "spec_sha256": "cda5ec0fe237a3f05da868c6812cd44f0ebfc39255fda422f863e07e653a0136"
+    },
+    {
+      "arm": "metal",
+      "cache_source_run_id": "r2r3a-metal-cold-on-1",
+      "capture_expected_bytes": {
+        "end65": 68256612,
+        "end66": 68278052,
+        "post": 68230944
+      },
+      "env_sha256": "ee44b5e63aeb59de5cdcac51c1432780f7af0480d6be0a7f2ed644e7f722d75e",
+      "kind": "warm_on",
+      "order": 8,
+      "profiling": "on",
+      "requires_all": [
+        "r2r3a-metal-cold-on-1",
+        "r2r3a-metal-cold-on-2"
+      ],
+      "run_id": "r2r3a-metal-warm-on-1",
+      "spec_sha256": "58e08149ad854226c849c38412f2c6727caee4a691987356c60cabad03fd37a8"
+    },
+    {
+      "arm": "metal",
+      "cache_source_run_id": "r2r3a-metal-cold-on-1",
+      "capture_expected_bytes": {
+        "end65": 68256612,
+        "end66": 68278052,
+        "post": 68230944
+      },
+      "env_sha256": "65b4097dd0f20c60d42a98709dfdbd6969edcbcf91bf3d052681adf594023715",
+      "kind": "warm_on",
+      "order": 9,
+      "profiling": "on",
+      "requires_all": [
+        "r2r3a-metal-cold-on-1",
+        "r2r3a-metal-cold-on-2"
+      ],
+      "run_id": "r2r3a-metal-warm-on-2",
+      "spec_sha256": "d285887968525501217df12a253de3999e2160df71bf0a12daf1ef4063b24f59"
+    }
+  ],
+  "artifacts_sha256": {
+    "r2-r3a-20261210/prefix66.json": "a2216c5225438d0e5776a67e3d0cd99559079226f23df5ad37e3e9fd85b8ab2a",
+    "r2-r3a-20261210/readiness.json": "3b9d7bc7fdcc066806159e6bb9ece18b0ef25df9a943721f9211fde3f17639db",
+    "r2-r3a-preparation-20261210/build-v1/result.json": "399396074367354f2468ceee37c44fa56cf870f5d4cd494c8fa43673fc130caf",
+    "r2-r3a-preparation-20261210/controls-v2/result.json": "a64d08d3f1ea949d1421056f7f8e4a7bf3ba00aca39998e85b04dc23f66f90c1"
+  },
+  "authority": "R2/R3a preparation only (2026-12-10); no target arm execution authorized; stop for independent review. R1/R3b/V5/P2 not repeated.",
+  "candidate_baseline": "9564cedb (ordinary preprocessed qwen36.c byte-identical after diagnostic additions)",
+  "controls": {
+    "v1": {
+      "disclosure": "preserved failed harness run: event regex missed digits in end65/end66 names; traceback before accounting section; fixed in 0c33a0e6 and rerun as v2. Synthetic-capture and comparator sections had already passed in v1.",
+      "valid": false
+    },
+    "v2": {
+      "result_sha256": "a64d08d3f1ea949d1421056f7f8e4a7bf3ba00aca39998e85b04dc23f66f90c1",
+      "scope": "synthetic post-restore capture (validated route_rows=0, repeat-exact, refusal guard), comparator exactness incl. same-length negative control, accounting synthetics incl. warm-prefill rejection, spec mutation validation + unauthorized-run refusal",
+      "valid": true
+    }
+  },
+  "design": {
+    "accounting": "warm ON: prefill ledger must be absent (cache hit), decode present, verify absent; cold ON: prefill+decode present, verify absent; cold OFF: no exec tokens (noninterference). Old EPS 1e-6 and serial tolerances unchanged; 57-assertion enumeration generated by c30e_e1_cache_accounting.assertion_enumeration() with per-assertion dispositions (multi-worker and verify assertions excluded with reasons, serve-row decode assertions excluded for the CLI driver; no 57/57 claim)",
+    "cache_object_rule": "cold1==cold2 byte-identical; each warm reader leaves its source object byte-identical (mtime excluded)",
+    "checkpoints_per_arm": "cold: pre-store(64, with routes) + end65 + end66; warm: post-restore(64, routes absent by design, cached logits row) + end65 + end66",
+    "cold_reset_ordering": "q36_pcache_restore writes KV/DeltaNet rows before the final hash verdict; both production callers (generate, q36_serve_start) execute reset_recurrent+kv_len=0 before any forward on a miss. The diagnostic warm path mirrors generate()'s miss branch exactly and logs restore_done -> cold_reset_after_restore_miss -> first step; a miss invalidates the arm. Full-model ordering evidence is the execution event stream (not yet produced); the synthetic capture control covers the new writer + refusal guard, building on the accepted R1a synthetic caller contract without repeating R1a.",
+    "comparator": "exact streaming per-record payload digests over private captures (c30e_e1_cache_compare.py); same-length one-byte-diff negative control passes (detected, K record coordinates only, no payload/canary in diagnostics); safe counts alone never reported as identity; prefix routes cold-present/warm-absent is the only sanctioned coverage asymmetry",
+    "gates": "campaign ledger/lock + frozen target gate + pinned-interpreter runtime check imported unchanged from the supervised runner; run_monitored ownership/cleanup; exact-env allowlists per arm; captures are private gated numerical evidence only",
+    "seed": "first 64 accepted synthetic IDs; continuation inputs full[64], full[65]; ends 65/66",
+    "warm_cache_source": "both warm arms restore the cold-on-1 cache object of their backend; cold-on-2 is the repeatability store control",
+    "zero_prefix_forward_proof": "warm first forward is the S=1 end65 step (capture META rows=1 at kv_len 64->65); restore_done event must equal 64 and pre-store capture must be absent"
+  },
+  "diagnostic_binaries": {
+    "build_record_sha256": "399396074367354f2468ceee37c44fa56cf870f5d4cd494c8fa43673fc130caf",
+    "cpu": {
+      "path": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-preparation-20261210/build-v1/qwen36-cache-diag-cpu",
+      "sha256": "5108294661fbe9072a0c509a84eb953426f2dcd55b69d04be034d801e114aece"
+    },
+    "defines": [
+      "C30E_FIRST_DIVERGENCE",
+      "C30E_CACHE_QUAL"
+    ],
+    "isolation_controls": "nonexistent SNAP exits nonzero creating no capture/cache files (both backends)",
+    "metal": {
+      "path": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-preparation-20261210/build-v1/qwen36-cache-diag-metal",
+      "sha256": "e1ab463a20c3732a35ff74c2dee79332edfdc2f180ede590e5f7038fe2d9fe5d"
+    },
+    "ordinary_candidate_unchanged": true,
+    "ordinary_preprocess_identical_to_baseline": true
+  },
+  "execution_readiness": {
+    "next_step": "independent review; execution requires separate authorization naming these ten specs",
+    "specs_validated": 10,
+    "unauthorized_run_refused": true
+  },
+  "harness_commits": [
+    "696798ed",
+    "0c33a0e6"
+  ],
+  "model_launches": 0,
+  "not_claimed": [
+    "any target-arm execution or R2 restoration result",
+    "full-model cold-reset ordering evidence (event stream pending execution)",
+    "candidate C30d runtime accounting passes (synthetic parser controls only)",
+    "maximum-context or upper-context behaviour (R4 deferred)",
+    "R1 repetition (new synthetic control covers only the new capture writer)"
+  ],
+  "prefix": {
+    "derivation": "accepted synthetic prefix193 prompt_ids (64) + full_ids[:66]; positions 64/65 are the two frozen teacher-forced continuation inputs",
+    "path": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-20261210/prefix66.json",
+    "prefix193_sha256": "107c632290582e986813b332b1b18b68321a6b4bbd5fcea5dbb1d1bdc2e91821",
+    "sha256": "a2216c5225438d0e5776a67e3d0cd99559079226f23df5ad37e3e9fd85b8ab2a"
+  },
+  "snapshot": {
+    "path": "/Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261209-synthetic-p2-v1/snapshot",
+    "snapshot_sha256": "0c6e0b701d788296a36aa911a202e4ada1575f6eeb6bd9c2ce40bb865f2c2b93"
+  },
+  "storage_estimate_bytes": {
+    "per_arm_all_four_captures": 273283272,
+    "ten_arms_worst_case": 2732832720
+  },
+  "target_arms_executed": 0
+}

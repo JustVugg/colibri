@@ -21,6 +21,21 @@ with fixed-class serialization) were then implemented and qualified in
 one additional authorized execution (v3 valid; v1/v2 preserved with the
 original budget disclosure). R3a, R2 and R4 remain unauthorized.
 
+**R2/R3a preparation status (2026-12-10):** under separate preparation-only
+authorization (no target execution), the combined cache-restoration +
+C30d accounting harness was implemented: diagnostic driver capturing
+pre-store / post-restore / end65 / end66 through the actual
+`q36_pcache_store`/`q36_pcache_restore`, exact byte comparator (with the
+same-length negative control; safe counts are never identity), scoped
+accounting reconciliation with the 57-assertion disposition enumeration,
+isolated CPU/Metal diagnostic builds (ordinary preprocessed source
+byte-identical to the pre-diagnostic baseline), model-free controls
+(v2 valid; v1 regex harness failure preserved), and exactly ten validated
+target specifications (8 cache arms + 2 cold OFF controls) with a
+refusing unauthorized-run gate — see the
+[R2/R3a readiness record](C30E_E1_R2R3A_READINESS_20261210.json).
+Execution of any arm remains unauthorized pending independent review.
+
 The [current ledger](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md) and
 [offline applicability review](C30E_E1_OFFLINE_CLOSURE_REVIEW_20261210.md)
 define what is already answered. V5's 12 arms and P2's accepted eight entries
