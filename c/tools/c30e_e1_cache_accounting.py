@@ -42,7 +42,7 @@ DN_LAYERS = 30
 EXEC_TOKEN = re.compile(
     r"exec_([a-z_]+?)_(calls|wall_s|capacity_s|body_s|worker_min_s|"
     r"worker_max_s|workers|team_min|team_max)=(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)")
-EVENT_LINE = re.compile(r"C30E_CACHE_QUAL ([a-z_]+) (-?\d+) (-?\d+)")
+EVENT_LINE = re.compile(r"C30E_CACHE_QUAL ([a-z][a-z0-9_]*) (-?\d+) (-?\d+)")
 
 
 def parse_exec(log_text):
