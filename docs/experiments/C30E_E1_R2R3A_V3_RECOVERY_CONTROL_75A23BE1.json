@@ -1,0 +1,130 @@
+{
+  "E1_qualified": false,
+  "base_commit": "75a23be1",
+  "budget": {
+    "historical_model_reruns": 0,
+    "model_launches": 0,
+    "new_invocations": 1,
+    "rebuilds": 0,
+    "source_or_control_modifications": 0
+  },
+  "execution": {
+    "argv": [
+      "python3",
+      "-B",
+      "-u",
+      "c/tools/c30e_e1_v3_recovery_control.py",
+      "-v"
+    ],
+    "exit_status": 0,
+    "log_sha256": "7086859de42247083360f53dbdec4677cc7b816d1457a62b7d3548ec6c3bbfa6"
+  },
+  "failures": [],
+  "individual_outcomes": {
+    "test_all_retained_arms": {
+      "r2r3a-cpu-cold-off: accounting": "PASS",
+      "r2r3a-cpu-cold-off: execution": "PASS",
+      "r2r3a-cpu-cold-on-1: accounting": "PASS",
+      "r2r3a-cpu-cold-on-1: execution": "PASS",
+      "r2r3a-cpu-cold-on-2: accounting": "PASS",
+      "r2r3a-cpu-cold-on-2: execution": "PASS",
+      "r2r3a-cpu-warm-on-1: accounting": "PASS",
+      "r2r3a-cpu-warm-on-1: execution": "PASS",
+      "r2r3a-cpu-warm-on-2: accounting": "PASS",
+      "r2r3a-cpu-warm-on-2: execution": "PASS",
+      "r2r3a-metal-cold-off: accounting": "PASS",
+      "r2r3a-metal-cold-off: execution": "PASS",
+      "r2r3a-metal-cold-on-1: accounting": "PASS",
+      "r2r3a-metal-cold-on-1: execution": "PASS"
+    },
+    "test_import_and_lifecycle": {
+      "13 missing comparisons prevent ten-arm finalization": "PASS",
+      "16 prior comparisons": "PASS",
+      "19 comparisons present": "PASS",
+      "all seven verdict bindings": "PASS",
+      "due settlement succeeds": "PASS",
+      "duplicate entry rejected": "PASS",
+      "finalization at seven refused": "PASS",
+      "inconsistent original hash rejected": "PASS",
+      "no due problems": "PASS",
+      "ordinal 7 dependency satisfied": "PASS",
+      "ordinal 7 next": "PASS",
+      "ordinal 8 missing dependency rejected": "PASS",
+      "ordinal 8 out of sequence rejected": "PASS",
+      "seven-arm seed size": "PASS",
+      "synthetic ordinal 7: dependency satisfied": "PASS",
+      "synthetic ordinal 7: next": "PASS",
+      "synthetic ordinal 8: dependency satisfied": "PASS",
+      "synthetic ordinal 8: next": "PASS",
+      "synthetic ordinal 9: dependency satisfied": "PASS",
+      "synthetic ordinal 9: next": "PASS",
+      "tampered cache object rejected": "PASS",
+      "tampered log rejected": "PASS",
+      "tampered original manifest rejected": "PASS",
+      "tampered original verdict rejected": "PASS",
+      "tampered pre capture rejected": "PASS",
+      "tampered resource timeline rejected": "PASS",
+      "tampered revalidation verdict rejected": "PASS",
+      "three previously due comparisons": "PASS",
+      "valid imported warm source accepted": "PASS"
+    },
+    "test_phase_accounting": {
+      "CPU missing prefill hook rejected": "PASS",
+      "Metal bypass greater than holds rejected": "PASS",
+      "r2r3a-cpu-cold-on-1: 79 down vs 80 whole rejected": "PASS",
+      "r2r3a-cpu-cold-on-1: accounting passes": "PASS",
+      "r2r3a-cpu-cold-on-1: execution qualifies": "PASS",
+      "r2r3a-cpu-cold-on-1: missing GU rejected": "PASS",
+      "r2r3a-cpu-cold-on-1: missing down rejected": "PASS",
+      "r2r3a-metal-cold-on-1: 79 down vs 80 whole rejected": "PASS",
+      "r2r3a-metal-cold-on-1: accounting passes": "PASS",
+      "r2r3a-metal-cold-on-1: execution qualifies": "PASS",
+      "r2r3a-metal-cold-on-1: missing GU rejected": "PASS",
+      "r2r3a-metal-cold-on-1: missing down rejected": "PASS"
+    },
+    "test_warm_decode": {
+      "78 GPU layer calls": "PASS",
+      "inconsistent consumed units rejected": "PASS",
+      "warm Metal decode-only accounting passes": "PASS",
+      "warm Metal execution qualifies": "PASS",
+      "zero V1 GPU units rejected": "PASS",
+      "zero commands rejected": "PASS",
+      "zero confirmed matrices rejected": "PASS"
+    }
+  },
+  "integrity": {
+    "distinct_file_hashes_verified_before_and_after": 89,
+    "readiness_sha256": "eb2251889a4487465793ade9a17979ee24e205d0d7533a5bd2b5f8c4093c3f29",
+    "report": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-v3-recovery-control-05672d1b/integrity.json",
+    "sha256": "d9abcaa095b49370de1d75c002289e5cc02bf660301cb920a5498a660d676654",
+    "snapshot_digest_verified_before": "0c6e0b701d788296a36aa911a202e4ada1575f6eeb6bd9c2ce40bb865f2c2b93"
+  },
+  "outcome": "PASS",
+  "previous_attempt": {
+    "exit_status": 2,
+    "preserved": true,
+    "raw_result_sha256": "276a5dc70de70a65d2455d0389b35c6f274f6d121c8b345deefcbaf4483f6856",
+    "record": "docs/experiments/C30E_E1_R2R3A_V3_RECOVERY_CONTROL_05672D1B.json",
+    "record_sha256": "6cf5f70b64ae294c926254b8fb11952193f07f1ba80c3992030e0a80b6b10c2d"
+  },
+  "raw_result": {
+    "path": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-v3-recovery-control-75a23be1/qualification.log",
+    "text": "test_all_retained_arms (__main__.RecoveryControl.test_all_retained_arms) ... PASS retained execution and accounting: r2r3a-cpu-cold-off\nPASS retained execution and accounting: r2r3a-cpu-cold-on-1\nPASS retained execution and accounting: r2r3a-cpu-cold-on-2\nPASS retained execution and accounting: r2r3a-cpu-warm-on-1\nPASS retained execution and accounting: r2r3a-cpu-warm-on-2\nPASS retained execution and accounting: r2r3a-metal-cold-off\nPASS retained execution and accounting: r2r3a-metal-cold-on-1\nok\ntest_import_and_lifecycle (__main__.RecoveryControl.test_import_and_lifecycle) ... ok\ntest_phase_accounting (__main__.RecoveryControl.test_phase_accounting) ... ok\ntest_warm_decode (__main__.RecoveryControl.test_warm_decode) ... ok\n\n----------------------------------------------------------------------\nRan 4 tests in 0.854s\n\nOK\n"
+  },
+  "recovery_disposition": "All seven retained arms passed current execution and accounting. Disposable seven-arm ledger accepted the separately revalidated Metal source, settled three due comparisons (16 to 19) and passed ordinal 7 dependency and sequence gates. These offline gates support a subsequent recovery; no actual recovery ledger, launch or resource pre-admission was performed.",
+  "source_sha256": {
+    "c/tools/c30e_e1_cache_accounting.py": "54e560bbea9b3edf2018f4164ad13d37097eea51773cbdfef0c2b34c0e22d12b",
+    "c/tools/c30e_e1_cache_compare.py": "b48c156c99693d228cb305673f7fc3328f5c7b052ce9775d590e33c4c1933532",
+    "c/tools/c30e_e1_cache_execution.py": "3fde632f1ebb8b5704ebb8f4baf6691d75710c7a94da8b466303c321c554dbfd",
+    "c/tools/c30e_e1_cache_runner.py": "e2f4e69c00af5af9ead408496eb415047fa1f45dea2dbd5c9c5175ed69d8431b",
+    "c/tools/c30e_e1_execution.py": "1fe066fae79554c5b135491398004b9f989d542a12505adc21dc4439f7a9cfcf",
+    "c/tools/c30e_e1_memory.py": "785c58fdadbe767bd9a50a9d915da0b3f2919ae5e863a89a53a796de49e89108",
+    "c/tools/c30e_e1_qual_capture.py": "caf60eb263dc79f7671caf9c1b4406f0ae569bd0843d3a0a829eb175f4d94cd1",
+    "c/tools/c30e_e1_resource_policy.py": "fe75c6925bcba687574e91e87db95948771ab84b0fc2d6b1bf577afb5d73ef99",
+    "c/tools/c30e_e1_supervised_runner.py": "479f8d87bd9a182d3311d6868307168164a9636c92c989832ddb3fcf2a0faa91",
+    "c/tools/c30e_e1_v3_recovery_control.py": "8347f0e4cbe9a4584840ad6aa23eff27c5d0b4c015074761defdaae733b1ff1c"
+  },
+  "tests_run": 4,
+  "validator_commit": "05672d1b",
+  "working_directory": "/Users/creemac/colibri/colibri"
+}

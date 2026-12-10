@@ -99,6 +99,14 @@ and proposed-execution descriptions retained below:
   recovery ledger was created. Seven-arm import and ordinal 7 admission remain
   unqualified. No retry or model launch; E1 remains unqualified.
 
+- [Separately authorized V3 recovery control](C30E_E1_R2R3A_V3_RECOVERY_CONTROL_75A23BE1.json):
+  all four model-free tests passed. All seven retained arms passed execution and
+  accounting validation. A disposable ledger accepted the imported Metal
+  cold-on-1 source, settled the three due Metal comparisons (19/19 due), and
+  admitted ordinal 7 through the dependency and order checks. The 89 retained
+  file hashes matched before and after. No actual recovery ledger or target
+  launch; E1 remains unqualified.
+
 ### Current eight-row acceptance matrix
 
 “Accepted (scoped)” closes only the stated criterion for the identified
