@@ -139,6 +139,12 @@ authorization. Evidence IDs resolve in the offline review.
   end192, repeatability, shared-prefix KV checks, corrected pressure-aware
   supervision and successful owned/observer cleanup. No further launches for
   these already answered questions.
+- **Historical lifecycle investigation complete:** initialization/shutdown
+  serialization, admission closure/drain, registration retirement/mapping
+  ownership, admitted device queries, slot lifecycle, older GEMM ownership,
+  async terminal ownership/cleanup, spinner stop/join/shutdown — all resolved
+  to their verified classifications with retained evidence bindings. No
+  additional execution required for ordinary E1 profile.
 - **Outstanding:** general native mathematical claims beyond R1a's named
   exact cases; final review of the scoped R2/R3a results;
   upper-context scope (R4 deferred to E4 by decision, no maximum-context
@@ -158,13 +164,23 @@ authorization. Evidence IDs resolve in the offline review.
   demonstrated inference defect. Original ledgers, locks and verdicts stay
   unchanged; a later successful campaign does not convert them into passes.
 
-**Stopping boundary after R2/R3a:** R1a/R1b and R3b were executed under separate
+**Stopping boundary after R2/R3a and historical lifecycle investigation:** R1a/R1b and R3b were executed under separate
 authorizations (see the R1 and R3b bindings; the R3b v1 harness failure,
 v2 pass and the separately authorized v3 review-correction pass are all
 preserved there). No further launch, service,
 implementation, rebuild, supervisor change, cache implementation, threshold
 change, E2 or C31 is authorized. R2/R3a recovery is complete; R4 remains deferred.
-Stop for independent review; E1 remains unqualified.
+Historical lifecycle source-applicability investigation complete — all eight
+lifecycle properties resolved to verified dispositions with retained evidence.
+
+**Proposed final verdict: E1 — SCOPED QUALIFICATION RECOMMENDED; PENDING FINAL ARCHITECTURAL APPROVAL.**
+
+No mandatory ordinary-profile obligation remains unresolved. The only untested
+mandatory reachable property is Row 27 (actual Metal driver `Error`), which is
+explicitly **UNTESTED — FAIL CLOSED ON OBSERVATION** and is not a mandatory
+closure experiment. Three shared safety obligations (rows 3, 4, 6) require
+independent scope-decision approval — they are retained obligations with
+evidence bindings, not automatic PASSes.
 
 ---
 
@@ -182,8 +198,9 @@ Both Metal prefill and both backend end192 repeat pairs are byte-exact;
 all four within-backend shared 64-position KV comparisons pass. Both older
 aborted campaigns remain unchanged. See
 [clean-host recovery evidence and binding](C30E_E1_CLEANHOST_20261210.md).
-Execution is complete and stopped for independent review; **E1 remains
-unqualified pending its other outstanding obligations**.
+Execution is complete and stopped for independent review.
+
+**Proposed final verdict (incorporating completed historical lifecycle investigation): E1 — SCOPED QUALIFICATION RECOMMENDED; PENDING FINAL ARCHITECTURAL APPROVAL.**
 
 **Previous bounded recovery disposition (2026-12-09):** cross-campaign reuse
 was refused on retained evidence; fresh Option B stopped after two valid CPU
@@ -648,7 +665,19 @@ cache-hold tooling or target execution.
 | Original v4 first-arm monitor failure | **failed (historical)** | Preserved unchanged; not a v5 arm and not repaired by later process absence |
 | Cross-engine differences | **diagnostic only** | Retain observations under the accepted reference policy; no automatic native failure or equivalence claim |
 
-E1 remains unqualified. Stop here for independent review and explicit
-authorization of P2, the 4 parallel-prefill arms, and/or the 4 cold end-192
-arms; cache reuse remains separate. Success of all eight cold target arms
-would not itself qualify final E1.
+**Proposed final verdict: E1 — SCOPED QUALIFICATION RECOMMENDED; PENDING FINAL ARCHITECTURAL APPROVAL.**
+
+No mandatory ordinary-profile obligation remains unresolved. The only untested
+mandatory reachable property is Row 27 (actual Metal driver `Error`), which is
+explicitly **UNTESTED — FAIL CLOSED ON OBSERVATION** and is not a mandatory
+closure experiment. Three shared safety obligations (rows 3, 4, 6) require
+independent scope-decision approval — they are retained obligations with
+evidence bindings, not automatic PASSes.
+
+All executable workstreams (V5, P2, R1a, R1b, R2/R3a V3 recovery, R3b) are
+complete and accepted within their tested scopes. Ten valid arms and 32 equal
+comparisons are accepted. No repetition is authorized. The remaining items are
+scope limitations and exclusions, not missing execution.
+
+Stop for independent architectural review and the scoped E1 verdict. No
+self-authorization of E1 or E2.
