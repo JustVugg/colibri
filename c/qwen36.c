@@ -11398,9 +11398,15 @@ static int c30e_cache_qual_run(Model *m, const int *prompt, const int *full,
         reset_recurrent(m);
         m->kv_len = 0;
         if (!c30e_cache_qual_set_capture("C30E_CACHE_QUAL_PRE", 64)) return 2;
+        /* Production-equivalent prefill context (cf. q36_serve_start):
+           q36_prefill_active() keys on g_q36_prefill_timing, not on
+           g_q36_e1_phase, so establish and clear it around the forward. */
+        Q36PrefillTiming prefill_timing = {0};
         g_q36_e1_phase = E1_PHASE_PREFILL;
+        g_q36_prefill_timing = &prefill_timing;
         c30e_memory_phase("prefill");
         float *logit = step(m, prompt, np, 0);
+        g_q36_prefill_timing = NULL;
         c30e_memory_phase("prefill_complete");
         c30e_cache_qual_event("pre_store_captured", m->kv_len, np);
         if (cold_on || cold_off) {

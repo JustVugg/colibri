@@ -1,0 +1,51 @@
+{
+  "E1_qualified": false,
+  "authority": "Diagnostic phase-attribution correction (2026-12-10): compile-gated driver only; no launches/rebuild-of-ordinary/inference/threshold changes. Stop for review.",
+  "base_commit": "c3b64947",
+  "candidate_applicability": "correction is inside #ifdef C30E_CACHE_QUAL: ordinary candidate binaries unchanged (preprocess-identical); new diagnostic binaries bind only future R2/R3a execution, which still requires separate authorization. E1 remains unqualified.",
+  "cause": "c30e_cache_qual_run set g_q36_e1_phase=E1_PHASE_PREFILL but never g_q36_prefill_timing; q36_prefill_active() tests the timing pointer, so moe_gq_run attributed the S=64 cold prefill to XVERIFY_MOE/XVERIFY_MOE_HOLD/XVERIFY_MOE_WHOLE",
+  "control": {
+    "distinctions": [
+      "cold prefill -> XPRE_MOE_WHOLE only",
+      "S>1 without timing -> XVERIFY_MOE_WHOLE (old defect reproduced)",
+      "S=1 continuation/warm step -> decode region, absent from prefill/verify"
+    ],
+    "file": "c/tests/c30e_e1_phase_control.c",
+    "mechanism": "includes actual qwen36.c; calls actual moe_gq_run with all routes -1 under timing-set / timing-missing / S=1 contexts; reads real g_exec region call counts",
+    "result": "9/9 PASS",
+    "run_log_sha256": "0308e78c76292420a63f44f7cb570f5e4bd9fb0ae93017fc9b1d7d060ab347ce"
+  },
+  "correction": {
+    "change": "establish Q36PrefillTiming prefill_timing={0} and g_q36_prefill_timing=&prefill_timing before the cold step(m,prompt,np,0), clear to NULL immediately after, mirroring q36_serve_start lines 11949-11956",
+    "file": "c/qwen36.c (C30E_CACHE_QUAL section only)"
+  },
+  "diagnostic_binaries_v3": {
+    "build_record_sha256": "b40f499e499a3bbc319e5be3607f2a0cb5673730ffbe915cab91cb9f48346777",
+    "cpu_sha256": "3eca6be067460080d5d862ac96dc3a74f4f57ce0819f13c8469a961f1754f212",
+    "isolation_controls": "pass both backends",
+    "metal_sha256": "591cb8d1dec3d90b65e3cd8f807727dca18bb3dfe7e57e1fa000cd3ece488cbf",
+    "ordinary_preprocess_identical_to_9564cedb": true
+  },
+  "model_launches": 0,
+  "preserved_numerical_evidence": {
+    "captures": {
+      "r2r3a-cpu-cold-off": {
+        "end65": "b04326fddeb3c1a83d009efc8eaddfccc9fb58d5ec98791c6536391202ab9a5a",
+        "end66": "a7d1e7fbd738d1e225cac0d4b54f2c43398015d5c343c5fa1e352353dcf1d2bb",
+        "pre": "5bb30234e0750f842a01fe5d2913490a5b9fb3d00cdcbe2b5a13a17f6eca66cc"
+      },
+      "r2r3a-cpu-cold-on-1": {
+        "end65": "b04326fddeb3c1a83d009efc8eaddfccc9fb58d5ec98791c6536391202ab9a5a",
+        "end66": "a7d1e7fbd738d1e225cac0d4b54f2c43398015d5c343c5fa1e352353dcf1d2bb",
+        "pre": "5bb30234e0750f842a01fe5d2913490a5b9fb3d00cdcbe2b5a13a17f6eca66cc"
+      }
+    },
+    "checkpoint_hashes_match_off_vs_on1": true,
+    "note": "historical counters/verdicts unchanged; arm-1 accounting failure NOT reinterpreted as pass; matching captures are numerical evidence only",
+    "recovery_ledger_sha256": "800a930de119ffce7ba0214d19738f0a27355f1126a59a72cda88d970bc5805b",
+    "verdicts": {
+      "r2r3a-cpu-cold-off": "d35779d581bf08dbfedba32c0e95b403672298ed24e420e9f6708052f3e5bc67",
+      "r2r3a-cpu-cold-on-1": "68727c3f96cfc4e2e28ba5dda1e6e38fba889ea2578fadc8ae47015115fe9cd5"
+    }
+  }
+}

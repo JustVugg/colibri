@@ -50,6 +50,16 @@ and proposed-execution descriptions retained below:
   mandatory pre_moe coverage missing / verify regions present); the
   remaining eight arms were not executed and the campaign was not
   finalized. E1 remains unqualified pending independent review.
+- [R2/R3a diagnostic phase-attribution fix](C30E_E1_R2R3A_PHASE_FIX_20261210.json):
+  source review traced the arm-1 accounting failure to the compile-gated
+  diagnostic driver not establishing `g_q36_prefill_timing` around the cold
+  prefill forward (misattributing S=64 MoE work to verify regions). The
+  driver now mirrors the production timing context; a control exercising
+  the actual `moe_gq_run` classification passes for cold/continuation/
+  warm contexts. Only isolated diagnostic binaries were rebuilt (ordinary
+  preprocessed source identical); both CPU arms' matching capture hashes
+  are preserved as numerical evidence without reinterpreting the failed
+  arm. Future execution requires separate authorization.
 
 ### Current eight-row acceptance matrix
 
