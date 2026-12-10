@@ -17,13 +17,13 @@ https://brew.sh if the Mac doesn't have it yet.
 
 The checkout must stay in `~/colibri`, because the app stores that path.
 
-## Build only
+## About the app
 
 A double-clickable app that sets colibrì up and opens its chat in the browser.
 It runs the same `start-here.sh` as the Terminal route, in a Terminal window, so
 you see the progress and can stop it with Ctrl+C.
 
-## Build it once
+## Build it by hand
 
 ```bash
 git clone https://github.com/JustVugg/colibri
