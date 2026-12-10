@@ -1,5 +1,17 @@
 # C30e — CPU + Metal execution surveillance research specification
 
+**Current E1 disposition — 2026-12-10:** independent review accepts and closes
+the bounded eight-entry P2 matrix (two revalidated CPU imports, six fresh
+clean-host arms), exact within-backend repeats and four shared-prefix KV
+comparisons. The earlier 12-arm V5 result remains accepted for its candidate;
+all historical failures and original ledgers/locks retain their dispositions.
+**No P2 repetition is authorized. E1 remains unqualified.**
+The [consolidated acceptance ledger](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md),
+[offline native/C30d/privacy review](C30E_E1_OFFLINE_CLOSURE_REVIEW_20261210.md)
+and [finite closure proposal](C30E_E1_REMAINING_CLOSURE_PROPOSAL_20261210.md)
+supersede older status and proposed-next-run descriptions below. This update
+is offline documentation only; no implementation, execution, E2 or C31.
+
 **Pre-installation specification consolidation (proposed for independent
 architectural review at `8a211db442962260ec4621aa48419c5932ec98bc`):**
 [C30e CCTV placement and installation contract](C30E_PREINSTALLATION_OBSERVER_CONTRACT.md)
@@ -11,7 +23,7 @@ speculation gate. **E1 remains unqualified; the prior v4 full-target
 authorization is spent; E2 has not begun.** This master remains the decision
 authority.
 
-**Current E1 status — v5 initial native campaign complete (2026-12-08):**
+**Historical E1 checkpoint — v5 initial campaign complete (2026-12-08):**
 direct user authorization covered CPU and Metal at ends 8, 9 and 37, two
 independent repeats each. All 12 sequential supervised arms passed structural
 capture and effective-execution checks; all six within-backend whole-capture
@@ -29,9 +41,9 @@ unqualified. Stop for independent review; no further launch, service start, E2
 or C31 is authorized.** See the
 [v5 preparation closeout](C30E_E1_TARGET_EXECUTION_PREPARATION.md#9-authorized-v5-target-campaign--complete-not-final-qualification)
 for arm-level evidence and the
-[offline correctness review and conditional closure matrix](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md#6-offline-native-review-and-conditional-e1-closure-matrix).
+[historical offline review](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md#6-historical-offline-review-and-conditional-closure-matrix).
 
-**Offline review after the v5 closeout (no new execution).** All 12 retained
+**Historical offline review after the v5 closeout (no new execution).** All 12 retained
 captures were revalidated against their per-arm manifests and the accepted
 reconciliation; six repeat pairs remain byte-identical. Within each backend,
 the first eight logical K/V positions are also byte-identical across ends 8,

@@ -1,4 +1,15 @@
-# C30e E1 — final qualification preparation (proposal for independent review)
+# C30e E1 — historical final qualification preparation
+
+**Superseded status/authority (2026-12-10):** retain this document as the
+historical preparation and safety-contract record. V5 and the bounded
+eight-arm P2 campaign are now complete and accepted in their stated scopes;
+no repetition of P2 is authorized. The
+[consolidated current ledger](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md) and
+[finite remaining closure proposal](C30E_E1_REMAINING_CLOSURE_PROPOSAL_20261210.md)
+govern the outstanding questions. Earlier descriptions below of missing
+capture machinery, unlaunched P2 arms or required reference equivalence are
+historical and must not be used as current execution instructions.
+E1 remains unqualified; no implementation or execution authorized.
 
 **Base:** `88a77b45e96b4447c24ea46f85fda04593ebb23e`.
 **Status:** E1 **unqualified**; previous full-target authorization spent. This is

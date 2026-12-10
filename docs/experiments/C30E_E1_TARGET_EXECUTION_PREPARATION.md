@@ -1,6 +1,13 @@
 # C30e E1 — ordinary target preparation and v4/v5 campaign record
 
-**Status:** the original v4 campaign remains stopped after its **first attempted
+**Current ledger (2026-12-10):** V5 and the bounded P2 matrix are accepted in
+their stated scopes; P2 execution is closed with no repetition authorized.
+See the [consolidated ledger](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md) and
+[finite remaining proposal](C30E_E1_REMAINING_CLOSURE_PROPOSAL_20261210.md).
+The records and procedures below remain historical, not renewed authority.
+E1 remains unqualified.
+
+**Historical v4/v5 status:** the original v4 campaign remains stopped after its **first attempted
 arm failed monitoring; 11 were not launched**. Its unresolved ledger, lock and
 partial evidence remain preserved and must never be resumed. By direct user
 authorization, the fresh v5 campaign subsequently completed all 12 sequential
@@ -20,7 +27,7 @@ are recorded below. Native evidence collection does not require cross-engine
 numerical bounds, rank equality or aligned independent state; these remain
 unresolved research, not passed. Native mathematical, structural and
 continuation correctness and every safety gate remain mandatory.
-The [offline review and conditional closure matrix](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md#6-offline-native-review-and-conditional-e1-closure-matrix)
+The [consolidated acceptance ledger](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md)
 supersedes the generic remaining-procedure description below; it does not
 authorize another launch.
 
@@ -421,7 +428,7 @@ candidate source is
 `9f1bc003071cae1d2b29b6e018f2897a6bc95f1c4d849e9647cd012bc327f63d`. The
 offline review identified no new target failure, but C30d applicability,
 production privacy and the independent prefix remain open. See §6 of the
-[final acceptance proposal](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md#6-offline-native-review-and-conditional-e1-closure-matrix)
+[consolidated acceptance ledger](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md)
 for the complete obligation matrix, the proposed 8 cold target launches and
 separate cache-reuse procedure. P2 remains unfrozen and no launch is
 authorized. No model launch, reference replay, service start,

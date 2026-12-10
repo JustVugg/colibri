@@ -1,4 +1,70 @@
-# C30e E1 — proposed final native acceptance matrix (for independent review)
+# C30e E1 — consolidated acceptance ledger
+
+## Current disposition — 2026-12-10
+
+**The bounded P2 execution campaign is closed and accepted. No repetition of
+its eight arms is authorized. E1 remains unqualified.** The accepted set is
+two explicitly revalidated CPU imports plus six clean-host launches, not
+eight new launches and not a promotion of either aborted campaign.
+
+This section and the two linked reviews supersede all earlier *current-status*
+and proposed-execution descriptions retained below:
+
+- [Offline native correctness, candidate and C30d/privacy review](C30E_E1_OFFLINE_CLOSURE_REVIEW_20261210.md)
+  (evidence IDs and per-operation applicability).
+- [Finite remaining closure proposal](C30E_E1_REMAINING_CLOSURE_PROPOSAL_20261210.md)
+  (questions, changes, minimum counts, criteria and explicit scope decisions).
+- [Accepted P2 matrix and hashes](C30E_E1_CLEANHOST_20261210.md);
+  [machine-readable offline audit binding](C30E_E1_OFFLINE_CLOSURE_20261210.json).
+
+### Current eight-row acceptance matrix
+
+“Accepted (scoped)” closes only the stated criterion for the identified
+candidate/profile. `Pending disposition` is not a waiver or a new execution
+authorization. Evidence IDs resolve in the offline review.
+
+| # | Obligation and criterion | Exact evidence / candidate applicability | Current disposition | Remaining gap |
+|---:|---|---|---|---|
+| 1 | Named arithmetic satisfies its existing integer `max_norm≤1e-5`, f32 `≤0.01`, batch-one identity and sole approved 256×1 exception; no fitted model tolerance | O1 retained layer-0 oracle recomputed identically; CPU quant source/tables and Metal GEMV/GEMM bodies bind to final D3 candidate C2; F1/F2 same-link controls bind all recorded C inputs | **Accepted, named operations/inputs only** | DeltaNet transition mathematics, un-oracled attention/projections/non-IQ2/activation claims and full-state/model mathematics are not supplied by this local oracle. R1 defines bounded missing controls and the required scope decision; no new full-model reference |
+| 2 | Whole-capture repeatability: two distinct files per backend/shape, exact equality | V5: 12 valid arms, six pairs on C1; P2: eight valid entries, four pairs on C2 (CPU binary identical to C1; Metal diagnostic binary differs). A1 revalidates all 20 files and ten pairs | **Accepted for these pinned cells; campaigns closed** | No repeatability claim for untested cache-restored, upper-context or speculative paths. Do not rerun V5/P2 |
+| 3 | Complete logical K/V, DeltaNet rec/conv, ordered checkpoint routes/IDs and requested full logit rows; no capacity/sparse substitute | V5/P2 full capture validation, X1 exporter controls, A1 frozen-position checks; within-backend K/V persistence over 8 positions (V5) and 64 (P2) | **Accepted structural completeness, exact persistence and repeatability** | Not an oracle of state values, all intermediate transitions, every prefill logit row, or every continuation route. Native mathematics remains separately incomplete |
+| 4 | Correct cold continuation; separately matched restoration/transactions | P2 cold end192 plus four shared-prefix KV comparisons; V5 shared-prefix consistency; historical within-backend position-34 settlement only | **Accepted bounded cold continuation consistency; restored-cache execution uncovered** | R2 proposes only a new cache-specific cold/store→restore→continuation experiment. Full speculative transaction coverage needs explicit ordinary-profile exclusion or its own safe authorization, not a gate bypass |
+| 5 | Real CPU path; Metal registration→submission→Completed→publication→consumer, per-phase conservation, positive gathered D3 and no prohibited fallback | C2 accepted `8ae111e2`/v6 binding; P2 manifests/execution JSON; V5 execution on C1; F1/F2 final-source same-link controls | **Accepted D1–D4 ordinary pinned path, including gathered D3** | Does not qualify optional layer-wide fusion, GPU down/KV, qpack dispatch, alternate families or real driver faults |
+| 6 | Mapping/owner retention, typed fallback terminal conservation, retirement, owned cleanup; no early release or surviving child | F1/F2 exact candidate source; F3–F5 exact backend/result ABI, reconstructed earlier caller sources; accepted process-owned mapping contract; P2 verified normal/observer cleanup | **Accepted exercised scopes; historical failures preserved** | Changed caller slice/accounting paths do not acquire an old post-submit PASS merely from identical backend code. R1 proposes one separately authorized model-free caller refresh; shared/off-profile rows require explicit dispositions. Actual driver Error remains untested/fail closed |
+| 7 | Accurate phase/envelope accounting, fail-closed resource/campaign controls, privacy and provenance | S1 corrected native-pressure contract and cleanup; P2 eight-entry ledger and import provenance; D1 historical r2 42+15 checks; A1 read-only 35 source checks and 15 retained runtime assertions | **Supervision/cleanup accepted; C30d source applicability established; candidate runtime ledger pending; production privacy failed/unqualified** | No `Q36_EXEC_PROFILE=1` runtime data in V5/P2. R2/R3 bind ordinary OMP=1/Metal accounting, no-double-count and privacy. No claim of new 57/57 qualification or multi-worker/verify coverage |
+| 8 | Preserve independent numerical observations; distinguish diagnostics from a signed equivalence claim | Retained reference CPU repeats and full-row comparisons; O1 selected native arithmetic; V5/P2 evaluated per backend | **Reference evidence accepted; equivalence remains research** | No full-graph bound or automatic same-token/state rule adopted. Unexplained concrete native defects still disqualify; a new full-model reference is not proposed |
+
+### Remaining scope decisions and stopping boundary
+
+- **Completed:** V5, independent P2 selection, S=64 gathered prefill, cold
+  end192, repeatability, shared-prefix KV checks, corrected pressure-aware
+  supervision and successful owned/observer cleanup. No further launches for
+  these already answered questions.
+- **Outstanding:** named native mathematical/state gaps; actual cache
+  restoration; upper-context scope; C30d runtime applicability; production
+  privacy; exact shared/off-profile safety and speculative-scope dispositions.
+  Every such item is explicitly mapped in the offline review and finite
+  proposal. Current source/build binding does not qualify a future changed
+  cache/privacy/accounting diagnostic build.
+- **Historical, not repaired retroactively:** v4 interpreter/monitor failure;
+  original P2 swap-growth abort and subsequent reuse refusal; Option B
+  sustained-WARN abort. The last is a resource-policy failure, not a
+  demonstrated inference defect. Original ledgers, locks and verdicts stay
+  unchanged; a later successful campaign does not convert them into passes.
+
+**Authority: offline review/documentation only.** No launch, service,
+implementation, rebuild, supervisor change, cache implementation, threshold
+change, E2 or C31 is authorized. Stop for independent review and separate
+implementation/execution authorization.
+
+---
+
+## Historical records — superseded proposals and preserved dispositions
+
+Everything below records the decision state at its original checkpoint.
+Old “current”, “pending”, “not launched” and “authorize P2” statements are
+historical quotations in substance, **not** current statuses or permissions.
+The current ledger above closes the P2 campaign without deleting any failure.
 
 **Latest clean-host disposition (2026-12-10):** two newly qualified CPU
 prefill observations were independently revalidated and imported; all six
@@ -100,7 +166,7 @@ capture exists; `failed` = observed disqualifying result; `not applicable` =
 only with a reviewer-recorded reason; `not a pass` = no promotion from a
 diagnostic or different-context result.
 
-## 1. Eight-row proposed acceptance matrix
+## 1. Historical eight-row proposed acceptance matrix
 
 | # | Obligation | Required acceptance criterion | Previously accepted evidence | Remaining evidence required | Disposition | Justification for change |
 |---:|---|---|---|---|---|---|
@@ -113,7 +179,7 @@ diagnostic or different-context result.
 | 7 | Accurate accounting and preservation of existing safety invariants | Legacy and v2 process-cumulative accounting reconcile per phase; 19-region phase/envelope/no-double-count ledger; admission and stop gates; campaign lock and fail-closed ledger; C30d/privacy/provenance | Lock-before-read, campaign identity binding, durable atomic verdicts, interruption refusal and later-arm refusal; 15/15 and 8/8 model-free controls; non-launching v4 validation | Resolve interpreter/monitor failure; then actual per-phase target accounting, emitted-value privacy, C30d r2 (42 offline + 15 runtime; 57 total) and 19-region binding, restoration | **accepted (model-free scope)**; **failed first target-monitor attempt**; target actuals pending | None. Process-cumulative evidence is not a per-kernel or per-checkpoint dispatch trace |
 | 8 | Independent cross-engine numerical observations | Retain full independent rows/routes and disagreements as research; compare offline without automatic byte/rank/token equivalence or fitted tolerance | Two accepted, exact llama.cpp CPU replays with 800 routing records; end-8 investigation and end-9 full-row metrics | Aligned export and signed bound **only if later claiming equivalence**; offline diagnostic comparison after valid native captures | **reference evidence accepted; equivalence unresolved** | Cross-engine equivalence is not a prerequisite for native evidence collection or automatic native pass/fail; a concrete native defect remains disqualifying |
 
-## 2. Obligation-by-obligation ledger
+## 2. Historical obligation-by-obligation ledger
 
 ### A. Correctness, reference and decisions
 
@@ -229,7 +295,7 @@ distinguished from unresolved cross-engine equivalence. One attempted target
 arm is incomplete due to a monitor/interpreter failure; no other launch.
 E1 remains unqualified. Stop for independent architectural review.**
 
-## 5. v5 initial campaign result and minimum E1 closure procedure
+## 5. Historical v5 result and then-proposed closure procedure
 
 This current addendum supersedes the campaign-status rows and next-procedure
 statements in §§1–4 for the fresh v5 campaign; the v4 incident remains
@@ -276,7 +342,7 @@ prefix, matched state reuse or upper context. The minimum next procedure is:
    applicable row is closed or explicitly dispositioned. No further launch,
    service startup, E2 or C31 is authorized by v5.
 
-## 6. Offline native review and conditional E1 closure matrix
+## 6. Historical offline review and conditional closure matrix
 
 This addendum records offline work after commit `9c619ec4`; it does not amend
 the accepted architecture or authorize target execution. No model launch,
@@ -455,7 +521,7 @@ would add only cache-hit controls and accounting:
 This adaptation remains a proposal; it authorizes no implementation,
 cache-hold tooling or target execution.
 
-### 6.4 Current obligation matrix
+### 6.4 Historical obligation matrix (superseded by the current ledger above)
 
 | Obligation | Status | Evidence or remaining closure |
 |---|---|---|
