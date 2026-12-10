@@ -323,6 +323,19 @@ model card says). In the engine (`c/inkling2.h`, `ink2_layers_forward`):
   attention-residual mix three ways (q, k and v, then each normed on its own), a global layer
   its three mixes, and the MLP's input mix before its norm.
 
+**CUDA, one conversation.** The single-conversation profile is selected by the physical card
+and checkpoint, not by VRAM alone. It recognizes the L4 and the **RTX PRO 6000 Blackwell
+Server Edition (sm_120)** with the verified `Inkling-2-Mini-UD-Q4_K_XL.gguf` weights.
+Workstation / Max-Q editions and other unlisted cards keep the public chain. There is no
+need to override an L4 switch. On the Server Edition, the 512-token prefill can exceed the
+48 MiB workspace for five fused split-K projections. If the fused launch declines, the
+engine submits the projections separately with the same normalized FP16 inputs; a real CUDA
+launch error is not retried. For ordinary single-slot text requests on the Server Edition, the
+engine chooses prefill and decode permissions from the fresh and reused token counts and the
+chain's cold state. An unlisted request shape adds no overrides to the card's existing path.
+`COLI_CUDA_INK2_POLICY_TRACE=1` reports the two masks and their reset; it does not select a
+profile. This selector does not change Qwen's device profiles.
+
 Two ways to run it, as for the Small:
 
 - **A GGUF.** unsloth's files ([unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF),

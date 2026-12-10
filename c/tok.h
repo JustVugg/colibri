@@ -50,6 +50,14 @@ static int hm_get(hmap *m, const char *k, int klen){
 }
 
 typedef struct { char *str; int len; int id; } Special;
+#define TOK_PCACHE_CAP 8192 /* 8192 * 80 B = 640 KiB (<< 16 MiB cap) */
+typedef struct {
+    uint64_t hash;
+    uint8_t klen;   /* 1..32, 0 = empty */
+    uint8_t ntok;   /* 0..8 */
+    char key[32];
+    int ids[8];
+} TokPce;
 typedef struct {
     hmap vocab;          /* stringa byte-level -> id */
     hmap merges;         /* "left\0right" -> rank */
@@ -60,6 +68,8 @@ typedef struct {
                                                  * id_added, che copre anche <think>/<tool_call> ("special"
                                                  * false), i quali sono testo vero e vanno renderizzati. */
     Special *sp; int nsp;                       /* added tokens, ordinati per lunghezza decrescente */
+    int sp_head[256]; int *sp_next;             /* T->sp indexed by first byte, in the same order */
+    TokPce *pcache;                             /* a raw piece's id, cached (at most 640 KiB) */
     jval *json_root;                            /* owns borrowed vocab/special strings */
     uint32_t byte2cp[256]; int byte2cp_len[256]; char byte2str[256][3];
     int16_t cp2byte[1024];
@@ -154,12 +164,21 @@ static void tok_free(Tok *T){
     hm_free(&T->merges,1);
     hm_free(&T->vocab,0);
     free(T->sp);
+    free(T->sp_next);
+    free(T->pcache);
     free(T->spn);
     free(T->id2str);
     free(T->id_added);
     free(T->id_special);
     json_free(T->json_root);
     memset(T,0,sizeof(*T));
+}
+
+/* COLI_TOK_FAST=0: no piece cache and no fast scan for the added tokens; the same ids. Read once */
+static inline int tok_fast_on(void){
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_TOK_FAST"); on = !(e && *e == '0'); }
+    return on;
 }
 
 /* Validate the JSON number before converting it: casting an infinite or
@@ -176,6 +195,7 @@ static int tk_checked_id(const jval *value){
 
 static void tok_load(Tok *T, const char *path){
     memset(T,0,sizeof(*T));
+    for(int i=0;i<256;i++) T->sp_head[i]=-1;
     tk_build_bytemap(T);
     long fn; char *buf=tk_read_file(path,&fn);
     jval *root=memchr(buf,0,(size_t)fn) ? NULL : json_parse_checked(buf);
@@ -321,24 +341,66 @@ static void tok_load(Tok *T, const char *path){
             T->sp=raw; T->nsp=nr; T->spn=nrm; T->nspn=nn;
         }
     }
+    /* Index the final raw added-token list: the SPM split above can replace it. */
+    if(T->nsp>0){
+        T->sp_next=(int*)malloc((size_t)T->nsp*sizeof(int));
+        if(!T->sp_next){ fprintf(stderr,"tokenizer.json: OOM sizing sp_next\n"); exit(1); }
+        for(int k=T->nsp-1;k>=0;k--){
+            if(T->sp[k].len>0){
+                unsigned char fb=(unsigned char)T->sp[k].str[0];
+                T->sp_next[k]=T->sp_head[fb];
+                T->sp_head[fb]=k;
+            }else{
+                T->sp_next[k]=-1;
+            }
+        }
+    }
     T->json_root=root;
 }
 
 /* ---------- BPE su un pezzo: byte grezzi [a,b) -> id appesi a out ---------- */
 static void bpe_piece(Tok *T, const unsigned char *p, int a, int b, int *out, int *no, int max){
     int nb=b-a;
+    int fast=tok_fast_on();
+    TokPce *pc_ent=NULL;
+    uint64_t pc_h=0;
+    if(fast && nb>=1 && nb<=32){
+        if(!T->pcache) T->pcache=(TokPce*)calloc(TOK_PCACHE_CAP,sizeof(TokPce));
+        if(T->pcache){
+            pc_h=tk_fnv((const char*)(p+a),nb);
+            pc_ent=&T->pcache[pc_h&(TOK_PCACHE_CAP-1)];
+            if(pc_ent->klen==(uint8_t)nb && pc_ent->hash==pc_h && !memcmp(pc_ent->key,p+a,(size_t)nb)){
+                for(int i=0;i<(int)pc_ent->ntok && *no<max;i++) out[(*no)++]=pc_ent->ids[i];
+                return;
+            }
+        }
+    }
     /* stringa byte-level (concatenazione di byte2str): <=2 byte per byte di input */
-    char *s=malloc(2*nb+1); int sl=0;
+    char s_stk[257];
+    char *s=(fast && nb<=128) ? s_stk : (char*)malloc((size_t)(2*nb+1));
+    int sl=0;
     for(int i=a;i<b;i++){ int bb=p[i]; memcpy(s+sl,T->byte2str[bb],T->byte2cp_len[bb]); sl+=T->byte2cp_len[bb]; }
     s[sl]=0;
     /* ignore_merges: se l'intero pezzo e' un token, emettilo diretto */
     int whole=hm_get(&T->vocab,s,sl);
-    if(whole>=0){ if(*no<max) out[(*no)++]=whole; free(s); return; }
+    if(whole>=0){
+        if(*no<max) out[(*no)++]=whole;
+        if(pc_ent){
+            pc_ent->hash=pc_h; pc_ent->klen=(uint8_t)nb; pc_ent->ntok=1;
+            memcpy(pc_ent->key,p+a,(size_t)nb); pc_ent->ids[0]=whole;
+        }
+        if(s!=s_stk) free(s);
+        return;
+    }
     /* simboli iniziali = codepoint della stringa byte-level */
-    int *soff=malloc((sl+1)*sizeof(int)), *slen=malloc((sl+1)*sizeof(int)); int ns=0;
+    int soff_stk[257], slen_stk[257];
+    char kbuf_stk[514];
+    int *soff=(fast && sl<=256) ? soff_stk : (int*)malloc((size_t)(sl+1)*sizeof(int));
+    int *slen=(fast && sl<=256) ? slen_stk : (int*)malloc((size_t)(sl+1)*sizeof(int));
+    int ns=0;
     for(int i=0;i<sl;){ uint32_t cp; int k=u8_next((const unsigned char*)s,sl,i,&cp);
         soff[ns]=i; slen[ns]=k; ns++; i+=k; }
-    char *kbuf=malloc(2*sl+2);
+    char *kbuf=(fast && sl<=256) ? kbuf_stk : (char*)malloc((size_t)(2*sl+2));
     for(;;){
         int best=INT_MAX, bp=-1;
         for(int i=0;i+1<ns;i++){
@@ -357,11 +419,23 @@ static void bpe_piece(Tok *T, const unsigned char *p, int a, int b, int *out, in
         for(int j=bp+1;j<ns-1;j++){ soff[j]=soff[j+1]; slen[j]=slen[j+1]; }
         ns--;
     }
+    int cids[8], nc=0, can_cache=(pc_ent!=NULL);
     for(int i=0;i<ns;i++){
         int id=hm_get(&T->vocab,s+soff[i],slen[i]);
-        if(id>=0 && *no<max) out[(*no)++]=id;
+        if(id>=0){
+            if(*no<max) out[(*no)++]=id;
+            if(can_cache){ if(nc<8) cids[nc++]=id; else can_cache=0; }
+        }
     }
-    free(s); free(soff); free(slen); free(kbuf);
+    if(can_cache){
+        pc_ent->hash=pc_h; pc_ent->klen=(uint8_t)nb; pc_ent->ntok=(uint8_t)nc;
+        memcpy(pc_ent->key,p+a,(size_t)nb);
+        for(int i=0;i<nc;i++) pc_ent->ids[i]=cids[i];
+    }
+    if(s!=s_stk) free(s);
+    if(soff!=soff_stk) free(soff);
+    if(slen!=slen_stk) free(slen);
+    if(kbuf!=kbuf_stk) free(kbuf);
 }
 
 /* ---------- pre-tokenizer regex (pattern cl100k) su una porzione di testo ----------
@@ -876,13 +950,23 @@ static void spm_span(Tok *T, const char *text, int a, int b, int *out, int *no, 
 /* ---------- encode: testo -> id (split sugli added token, poi pretok+BPE) ---------- */
 static int tok_encode(Tok *T, const char *text, int len, int *out, int max){
     const unsigned char *p=(const unsigned char*)text; int no=0; int i=0;
+    int fast=tok_fast_on();
     while(i<len){
         /* prossima occorrenza di un added-token a partire da >= i (match piu' lungo) */
         int hitpos=-1, hitlen=0, hitid=-1;
-        for(int j=i;j<len && hitpos<0;j++){
-            for(int k=0;k<T->nsp;k++){
-                int sl=T->sp[k].len;
-                if(sl>0 && j+sl<=len && !memcmp(p+j,T->sp[k].str,sl)){ hitpos=j; hitlen=sl; hitid=T->sp[k].id; break; }
+        if(fast && T->nsp>0){
+            for(int j=i;j<len && hitpos<0;j++){
+                for(int k=T->sp_head[p[j]];k>=0;k=T->sp_next[k]){
+                    int sl=T->sp[k].len;
+                    if(j+sl<=len && !memcmp(p+j,T->sp[k].str,sl)){ hitpos=j; hitlen=sl; hitid=T->sp[k].id; break; }
+                }
+            }
+        }else if(!fast){
+            for(int j=i;j<len && hitpos<0;j++){
+                for(int k=0;k<T->nsp;k++){
+                    int sl=T->sp[k].len;
+                    if(sl>0 && j+sl<=len && !memcmp(p+j,T->sp[k].str,sl)){ hitpos=j; hitlen=sl; hitid=T->sp[k].id; break; }
+                }
             }
         }
         int chunk_end = (hitpos<0) ? len : hitpos;
