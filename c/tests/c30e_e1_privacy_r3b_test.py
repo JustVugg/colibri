@@ -255,10 +255,15 @@ def process_evidence(outdir):
     import c30e_e1_supervised_runner as supervised
     import c30e_e1_build_gated as build_gated
 
-    yes_src = shutil.which("yes") or "/usr/bin/yes"
+    # A copied system binary is SIGKILLed by AMFI on macOS, so build a tiny
+    # native sleeper named like the engine; its comm matches the stale
+    # needles while its argv carries only the canary.
     fake = outdir / "qwen36yes"
-    shutil.copy(yes_src, fake)
-    os.chmod(fake, 0o755)
+    src = outdir / "qwen36yes.c"
+    src.write_text("#include <unistd.h>\nint main(void) { pause(); return 0; }\n")
+    build = subprocess.run(["clang", "-O1", str(src), "-o", str(fake)],
+                           capture_output=True, text=True, timeout=60)
+    check(build.returncode == 0, "dummy sleeper compiled")
     proc = subprocess.Popen([str(fake), C_ARGV],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
