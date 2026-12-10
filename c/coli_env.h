@@ -403,6 +403,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_PROMPT_BREAK_AFTER", CE_INT, CE_COLIBRI | CE_INKLING | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_ERGO, 0, NULL},
     {"COLI_PROMPT_SEGMENT", CE_INT, CE_COLIBRI | CE_INKLING | CE_OLMOE | CE_QWEN38 | CE_DSV41 | CE_MIMO | CE_ERGO, 0, NULL},
     {"COLI_PROMPT_SNAPSHOT", CE_STR, CE_QWEN, 0, NULL},
+    {"COLI_PS_ANSWER", CE_BOOL, CE_QWEN38, 0, NULL},
     {"COLI_PYTHON", CE_STR, 0, 0, NULL},   /* colibri-tui: the Python that runs COLI_DOCS */
     {"COLI_RAM_OVERCOMMIT",              CE_INT   , CE_COLIBRI | CE_KIMI                            , 0             , NULL},
     {"COLI_RTOP8",                       CE_STR   , CE_ALL                                          , 0             , NULL},
