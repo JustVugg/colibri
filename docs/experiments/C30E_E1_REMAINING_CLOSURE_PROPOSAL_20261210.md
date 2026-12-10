@@ -14,7 +14,12 @@ implemented at the production timings sink, the C30d qualification workload
 writer/error paths and the active process-evidence serializers, and
 qualified model-free with synthetic canaries (v1 harness-dummy failure
 preserved; v2 valid — see the [R3b binding](C30E_E1_R3B_20261210.json)).
-R3a, R2 and R4 remain unauthorized.
+Four independent-review corrections (fd-required qualification channel,
+safe-fields-only evidence with in-memory comparison, type-checked enums
+with fixed malformed/writer diagnostics, private process classification
+with fixed-class serialization) were then implemented and qualified in
+one additional authorized execution (v3 valid; v1/v2 preserved with the
+original budget disclosure). R3a, R2 and R4 remain unauthorized.
 
 The [current ledger](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md) and
 [offline applicability review](C30E_E1_OFFLINE_CLOSURE_REVIEW_20261210.md)

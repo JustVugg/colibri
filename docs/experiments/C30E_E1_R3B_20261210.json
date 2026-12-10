@@ -8,7 +8,7 @@
   "inference_mathematics_changes": false,
   "historical_evidence_modified": false,
   "executions": {
-    "budget": "one bounded model-free privacy qualification execution",
+    "budget": "one bounded model-free privacy qualification execution, plus one separately authorized additional execution (v3) for the independent-review corrections",
     "performed": [
       {
         "run": "r3b-privacy-v1",
@@ -21,17 +21,24 @@
         "valid": true,
         "head": "d53a0846",
         "outcome": "all sections PASS with a compiled native dummy sleeper"
+      },
+      {
+        "run": "r3b-privacy-v3",
+        "valid": true,
+        "head": "2aecbb08",
+        "outcome": "separately authorized additional execution for the four independent-review corrections: fd-required credential rejection (argv key, missing, bad/text/empty descriptor), safe-fields-only workload evidence with in-memory off/on comparison and c30d_compare safe-schema check, malformed enum/reply and writer-failure fixed diagnostics, and private command-line process classification (direct, interpreter-launched and wrapper-script conflicts) with pid/ppid/etime/fixed-class serialization only. All sections PASS."
       }
     ],
-    "disclosure": "Two executions were performed because the v1 harness dummy never reached the serializer assertion; v1 is preserved unchanged as a failed run and v2 is the first effective process-evidence qualification. No production code changed between the runs."
+    "disclosure": "v1 and v2 are preserved unchanged, including the v1 failed harness run and the original two-execution deviation from the one-execution budget (the v1 dummy never reached the serializer assertion; v2 was the first effective process-evidence qualification and no production code changed between them). v3 is the single additional execution authorized for the review corrections; no further R3b execution is authorized."
   },
   "evidence_root": "/Users/creemac/colibri/c30e-e1-evidence",
   "changes": {
-    "c/openai_server.py": "with_timings now delegates to _build_request_timings/_append_timings_log; _timings_egress admits only exact numeric field names (fixed list plus exec_<19 regions>_<9 metrics> matching q36_exec_emit, plus exec_profile), finite values (explicit None kept for allowlisted fields), and fixed prefix_reuse_source/miss enums; persisted record validates completion_tokens as a non-negative int or null and writes with allow_nan=False; unknown fields/bad types/nonfinite values dropped; legitimate computed/copied numeric telemetry and API timings/response shapes preserved",
-    "researchLogs/logs/colibri-c12-workloads/c30d_workload.py": "persisted entries no longer contain content/reasoning/request/reply (counts, sha256 artifact identities, fixed finish enum, sanitized fixed-key numeric usage and wall time only); HTTP errors print only the status code, transport errors a fixed code, response bodies never read or printed; --dry-run no longer prints prompt text; API key preferentially read from an inherited fd (--api-key-fd), legacy --api-key retained for compatibility",
-    "c/tools/c30e_e1_supervised_runner.py": "stale_processes() records pid,ppid,etime,comm instead of the raw command line",
-    "c/tools/c30e_e1_build_gated.py": "stale() likewise records comm, not command",
-    "c/tools/c30e_e1_resource_runner.py": "admission process check likewise records comm, not command"
+    "c/openai_server.py": "with_timings now delegates to _build_request_timings/_append_timings_log; _timings_egress admits only exact numeric field names (fixed list plus exec_<19 regions>_<9 metrics> matching q36_exec_emit, plus exec_profile), finite values (explicit None kept for allowlisted fields), and fixed prefix_reuse_source/miss enums; enum membership is tested only after a str type check and non-str field names/non-dict timings are dropped, so malformed unhashable values never raise out of the writer; persisted record validates completion_tokens as a non-negative int or null and writes with allow_nan=False; unknown fields/bad types/nonfinite values dropped; legitimate computed/copied numeric telemetry and API timings/response shapes preserved",
+    "researchLogs/logs/colibri-c12-workloads/c30d_workload.py": "descriptor channel now required on this qualification path: --api-key-fd must be present and readable/non-empty else fixed api_key_fd_required/unreadable/empty/invalid diagnostics (argv keys are explicitly rejected without echo; unrelated server/launcher --api-key surfaces unchanged); persisted entries/manifest carry only safe fields (index, kind, measured, max_tokens, prompt_chars, fixed artifact_id, content/reasoning char counts, fixed finish enum type-checked before membership, sanitized fixed-key numeric usage, wall time) — model and URL are in-memory request inputs never persisted, no unsalted prompt/output text hashes, no payload; out-dir path no longer printed; malformed replies and writer failures emit fixed malformed_reply/writer_error codes with no traceback; HTTP errors print only a validated status code, transport errors a fixed code, bodies never read or printed; --dry-run no longer prints prompt text",
+    "researchLogs/logs/colibri-c12-workloads/c30d_compare.py": "check_outputs now compares only the safe persisted schema (kind/measured/max_tokens/prompt_chars/content_chars/reasoning_chars/finish_reason/usage) and records comparison_scope safe_counts_enums_usage; byte-level text identity is by authorized in-memory comparison, not a persisted hash; report path no longer printed",
+    "c/tools/c30e_e1_supervised_runner.py": "stale_processes() inspects comm+command privately in memory (preserving direct and interpreter/wrapper-launched detection for the existing needles) and serializes only {pid,ppid,etime,class} with fixed class labels",
+    "c/tools/c30e_e1_build_gated.py": "stale() likewise: private command inspection, {pid,ppid,etime,class=engine} serialization",
+    "c/tools/c30e_e1_resource_runner.py": "stale_processes() likewise (new shared helper used by admission); the R3b fixture runner admission check likewise persists only {pid,class}"
   },
   "qualification_v2": {
     "lines": [
@@ -43,6 +50,17 @@
     "admission_free_pct": 82,
     "admission_swap_mib": 0.0,
     "scope": "actual _build_request_timings/_append_timings_log sink (canary keys/values, inf/nan/bool/string numbers, free-string reuse miss dropped; required numeric telemetry and computed timings preserved; bad completion count nulled; I/O failure silent); actual c30d_workload.main() over stubbed transport (success persists no payload and sanitizes usage; HTTP 503 and transport failures emit fixed codes only; fd secret channel verified in-memory; dry-run prints no prompt); actual stale_processes()/stale() serializers against a live compiled dummy whose argv carried a canary (comm-only evidence, canary absent, dummy found and terminated)"
+  },
+  "qualification_v3": {
+    "lines": [
+      "R3B production-sink PASS",
+      "R3B qualification-writer PASS",
+      "R3B process-evidence PASS",
+      "R3B all PASS"
+    ],
+    "admission_free_pct": 82,
+    "admission_swap_mib": 0.0,
+    "scope": "v2 coverage plus: production sink with list/dict/str/int malformed enum values and non-dict timings (dropped/emptied, no raise); workload with canary model/URL/out-dir path (absent from every persisted file and stream; entries exactly the safe field set with prompt_chars and req-<index>-<kind> artifact_id, manifest without model/url); authorized in-memory off/on reply equality and c30d_compare.check_outputs on the new safe schema (identical run compared=6/no problems, differing-length run reported); unhashable finish_reason dropped to null; list reply and dict content -> fixed malformed_reply; existing-file out-dir -> fixed writer_error; argv-key/both/missing/bad-fd/text-fd/empty-fd credential rejections with fixed codes, no echoed secret and zero transport calls; direct compiled dummy, python -c serve_one_turn dummy and python qwen36wrap.py script dummy all detected by supervised/build-gated/resource serializers with {pid,ppid,etime,class} records only (canary argv, script name and launch detail absent)"
   },
   "not_claimed": [
     "historical r2/desktop evidence retroactively sanitized (unchanged; owner credential rotation remains a separate action)",
@@ -57,6 +75,9 @@
     "r3b-privacy-20261210/r3b-privacy-v1/memory.jsonl": "4449ca1a21930b9cf1107549b900ce1ff2f14faf0268bd092c1ca29cbf1768d9",
     "r3b-privacy-20261210/r3b-privacy-v2/result.json": "8252738d21f9d43fff7f8e70264d50e086964c2b047298e5456e26bd21c00671",
     "r3b-privacy-20261210/r3b-privacy-v2/fixture.log": "ddcd5091fb82d5ab8fd124a8bb30db2c36441186788060fae8a71738f5f3bdf4",
-    "r3b-privacy-20261210/r3b-privacy-v2/memory.jsonl": "84a28da7e55bfca9faeadcc7e47b955e2e6e4258427b216d6ae4a7aac470ce71"
+    "r3b-privacy-20261210/r3b-privacy-v2/memory.jsonl": "84a28da7e55bfca9faeadcc7e47b955e2e6e4258427b216d6ae4a7aac470ce71",
+    "r3b-privacy-20261210/r3b-privacy-v3/result.json": "819d3e08b02f16b9bf19e25ce335470c90ca94d14bc4cef81bcc8b534627b15c",
+    "r3b-privacy-20261210/r3b-privacy-v3/fixture.log": "ddcd5091fb82d5ab8fd124a8bb30db2c36441186788060fae8a71738f5f3bdf4",
+    "r3b-privacy-20261210/r3b-privacy-v3/memory.jsonl": "fdd640921d3c418b6bf938b0002a18f1b81b0a70bd178a93b459f03f4f3918f9"
   }
 }
