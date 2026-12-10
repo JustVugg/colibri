@@ -210,3 +210,6 @@ c/qwen36_tiny_mtp*/
 c/qwen4_moe_tiny/
 c/tests/qwen4_moe_layers
 c/tests/qwen4_moe_layers.exe
+
+# macOS launcher built by mac/build-app.sh (made locally, not committed)
+/Colibri.app/
