@@ -91,6 +91,14 @@ and proposed-execution descriptions retained below:
   `d1b1e5143f31c99f6439128af3b5485ad3386474ee2a6ef42a14db3dd6804a73`
   identifies the earlier V3 harness control, not the mixed-hook control.
 
+- [V3 recovery behavioral qualification attempt](C30E_E1_R2R3A_V3_RECOVERY_CONTROL_05672D1B.json):
+  retained integrity checks passed (89 distinct files and the snapshot digest).
+  The one authorized control invocation exited 2 before discovery: the suite
+  sets fail-fast internally and rejected the redundant `-f` argument.
+  No behavioral assertions ran, no Metal comparisons were settled, and no
+  recovery ledger was created. Seven-arm import and ordinal 7 admission remain
+  unqualified. No retry or model launch; E1 remains unqualified.
+
 ### Current eight-row acceptance matrix
 
 “Accepted (scoped)” closes only the stated criterion for the identified

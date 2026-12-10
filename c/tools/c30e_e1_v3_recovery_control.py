@@ -69,6 +69,14 @@ def warm_log():
 
 
 class RecoveryControl(unittest.TestCase):
+    def test_all_retained_arms(self):
+        for item in runner.expected_sequence()[:7]:
+            rid = item["run_id"]
+            text, evidence = retained(rid)
+            self.assertTrue(evidence["qualified"], rid + ": execution")
+            self.assertTrue(reconcile(text, evidence)["pass"], rid + ": accounting")
+            print("PASS retained execution and accounting:", rid, flush=True)
+
     def test_phase_accounting(self):
         for rid in (runner.run_id_for("cpu", 1), SOURCE):
             text, ev = retained(rid)
@@ -79,6 +87,8 @@ class RecoveryControl(unittest.TestCase):
                 incomplete = dict(regions)
                 del incomplete[missing]
                 self.assertFalse(reconcile(text, ev, incomplete)["pass"])
+            wrong_down = dict(regions, dec_moe_down=dict(regions["dec_moe_down"], calls=79))
+            self.assertFalse(reconcile(text, ev, wrong_down)["pass"])
             if ev["arm"] == "cpu":
                 regions["pre_moe"]["calls"] -= 1
                 self.assertFalse(reconcile(text, ev, regions)["pass"])
@@ -155,7 +165,14 @@ class RecoveryControl(unittest.TestCase):
 
             self.assertTrue(all(runner.arm_verdict_ok(root, arm) for arm in arms))
             self.assertTrue(admitted())
-            for artifact in (directory / "verdict.json", rv, next(Path(cache["dir"]).iterdir())):
+            duplicate = dict(ledger, arms=arms + [dict(imported)])
+            inconsistent = dict(ledger, arms=arms[:-1] + [
+                dict(imported, original_verdict_sha256="0" * 64)])
+            for invalid in (duplicate, inconsistent):
+                self.assertFalse(runner.warm_source_ok(root, "metal", cache, invalid))
+            for artifact in (directory / "verdict.json", directory / "manifest.json", rv,
+                             directory / "memory.jsonl", directory / "arm.log",
+                             directory / "captures/pre.bin", next(Path(cache["dir"]).iterdir())):
                 # Both file and parent are temporary copies, never links.
                 saved = root / "saved-artifact"
                 artifact.rename(saved)
