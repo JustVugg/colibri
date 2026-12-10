@@ -95,7 +95,8 @@ def evidence(log, monitor, *, arm, kind, binary_sha256, captures, positions=66):
         bounds = d3_bounds = None
     else:
         indices = {name: i for i, _, _, name in markers}
-        bounds = (indices.get("prefill_complete", 0), indices["teardown"])
+        bounds = (indices["decode"] if kind == "warm_on" else indices["prefill_complete"],
+                  indices["teardown"])
         d3_bounds = ((indices["prefill"], indices["prefill_complete"])
                      if "prefill" in indices else None)
 
@@ -176,7 +177,8 @@ def evidence(log, monitor, *, arm, kind, binary_sha256, captures, positions=66):
             terminal = fields(_record(lines, V2, bounds))
             pending = counts(terminal, ("invalid", "pending", "pending_published",
                                         "pending_consumer_unknown"))
-            if (any(pending.values()) or terminal.get("coverage") != "bound_qwen_iq2_operations"
+            if (any(pending.values()) or {"verify", "unattributed"} & terminal.keys()
+                    or terminal.get("coverage") != "bound_qwen_iq2_operations"
                     or terminal.get("units") != "output_row_dot_products"
                     or counts(terminal, ("operations",)) != counts(legacy, ("operations",))):
                 problems.append("terminal_iq2_accounting_unresolved")
@@ -203,8 +205,33 @@ def evidence(log, monitor, *, arm, kind, binary_sha256, captures, positions=66):
                                            (indices["teardown"], len(lines)) if bounds else None))
             expert = counts(expert_fields, expert_fields.keys())
             confirmed = matrices["confirmed_dispatched_completed_host_matrices"]
-            if (set(expert) - EXPERT_COUNTS or not 0 < expert.get("gpu", 0) <= confirmed
-                    or expert["gpu"] > expert.get("attempts", 0)
+            # Frozen V3: unfused S=1 try2_act submits one GEMV per matrix,
+            # 512 outputs per GEMV, eight expert pairs per eligible layer call.
+            # Only multi_w_raw increments the expert-path gpu counter.
+            commands = outcomes["decode"]["COMMANDS"]
+            gpu = expert.get("gpu", 0)
+            gpu_layers, partial = divmod(commands, 2 * 8)
+            # This checkpoint has 39 IQ2 gate/up layers and one non-IQ2
+            # layer per forward, with two decode forwards in every V3 arm.
+            if (gpu_layers != 2 * 39 or partial
+                    or outcomes["decode"]["CONSUMED"] != commands * 512
+                    or outcomes["decode"]["CPU_DONE"] or commands > confirmed):
+                problems.append("decode_gate_up_dispatch_inconsistent")
+            if kind == "warm_on":
+                # All process totals are decode-only on a hit. Zero reasons
+                # (including gpu) are omitted from the expert-path report.
+                if (gpu or confirmed != commands
+                        or counts(legacy, ("operations",))["operations"] * 2 != commands
+                        or counts(vfields, ("gq_moe_iq2_gu_matrices_read",))[
+                            "gq_moe_iq2_gu_matrices_read"] != commands
+                        or expert.get("attempts") != 80 * 2 * 8
+                        or expert.get("down-type") != 80
+                        or expert.get("type-ineligible", 0) != 80 - gpu_layers):
+                    problems.append("warm_decode_dispatch_unreconciled")
+            elif gpu <= 0:
+                problems.append("cold_expert_gpu_missing")
+            if (set(expert) - EXPERT_COUNTS or gpu > confirmed
+                    or gpu > expert.get("attempts", 0)
                     or any(expert.get(k, 0) for k in ("dispatch-failed", "not-registered",
                                                       "batch-off"))
                     or matrices["eligible_cpu_fallback_completed_matrices"]
@@ -215,6 +242,8 @@ def evidence(log, monitor, *, arm, kind, binary_sha256, captures, positions=66):
             if ("prefill" in totals and d3
                     and sum(r["consumed_units"] for _, r in d3) > totals["prefill"]["GPU"]):
                 problems.append("d3_exceeds_prefill_gpu_units")
+            if not problems:
+                result["decode_gpu_layer_calls"] = gpu_layers
     except (ValueError, KeyError, IndexError) as exc:
         problems.append(f"execution_accounting_unusable:{type(exc).__name__}")
 

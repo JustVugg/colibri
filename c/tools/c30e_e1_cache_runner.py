@@ -489,6 +489,74 @@ def freeze_target_policy(ledger, persist):
     return gate, decision
 
 
+def imported_metal_source_ok(root, entry):
+    """Verify the sole reviewed V3 import against independent committed hashes."""
+    source = run_id_for("metal", 1)
+    directory = root / "arms" / source
+    path = directory / "revalidation-verdict.json"
+    records = REVIEWED_READINESS_RECORD.parent
+    try:
+        result = json.loads((records / "C30E_E1_R2R3A_V3_RESULTS_20261210.json").read_text())
+        analysis = json.loads((records / "C30E_E1_R2R3A_MIXED_HOOK_ANALYSIS_20261210.json").read_text())
+        anchor = analysis["retained_artifacts_applicable"]["independently_revalidated_arm6"]
+        if (entry["run_id"] != source or entry["status"] != "valid"
+                or entry["imported"] is not True
+                or Path(entry["evidence_dir"]) != directory
+                or Path(entry["recovery_verdict_path"]) != path
+                or not sha256(path) == entry["verdict_sha256"] == anchor["verdict_sha256"]):
+            return False
+        for name in ("manifest.json", "verdict.json", "arm.log", "memory.jsonl"):
+            if sha256(directory / name) != result["artifacts_sha256"][f"arms/{source}/{name}"]:
+                return False
+        original = json.loads((directory / "verdict.json").read_text())
+        derived = json.loads(path.read_text())
+        spec = root / "specs" / f"{source}.json"
+        captures = derived["capture_sha256"]
+        # The reviewed original verdict binds the monitor, including observer
+        # and process cleanup. Its only failure was accounting attribution.
+        return (original["valid"] is False and original["run_id"] == source
+                and original["problems"] == ["accounting reconciliation failed"]
+                and original["execution"]["qualified"] is True
+                and not observer_cleanup_problem(original["monitor"])
+                and derived["valid"] is True and derived["run_id"] == source
+                and derived["accounting_revalidation"]["pass"] is True
+                and sha256(directory / "verdict.json") == derived["original_verdict_sha256"]
+                == entry["original_verdict_sha256"]
+                and derived["log_sha256"] == original["execution"]["log_sha256"]
+                and sha256(spec) == derived["spec_sha256"] == original["spec_sha256"]
+                and captures == original["execution"]["capture_sha256"]
+                and set(captures) == {"pre", "end65", "end66"}
+                and all(sha256(directory / "captures" / f"{key}.bin") == digest
+                        for key, digest in captures.items())
+                and cache_inventory(root / "cache" / source) == original["cache_after"]
+                and len(original["cache_after"]) == 1)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def warm_source_ok(root, arm, cache, ledger):
+    source = run_id_for(arm, 1)
+    directory = root / "arms" / source
+    cache_dir = root / "cache" / source
+    if cache != {"source_run_id": source, "dir": str(cache_dir)}:
+        return False
+    entries = [a for a in ledger.get("arms", []) if a.get("run_id") == source]
+    if len(entries) != 1 or entries[0].get("status") != "valid":
+        return False
+    entry = entries[0]
+    if entry.get("imported"):
+        return arm == "metal" and imported_metal_source_ok(root, entry)
+    try:
+        verdict = directory / "verdict.json"
+        doc = json.loads(verdict.read_text())
+        return (doc["valid"] is True and doc["run_id"] == source
+                and sha256(verdict) == entry["verdict_sha256"] == sha256(directory / "manifest.json")
+                and len(doc["cache_after"]) == 1
+                and cache_inventory(cache_dir) == doc["cache_after"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def prelaunch_problems(spec, core, outdir, readiness, ledger=None):
     """Everything that can block a launch is checked before run_monitored."""
     problems = []
@@ -525,37 +593,11 @@ def prelaunch_problems(spec, core, outdir, readiness, ledger=None):
     if stale_processes():
         problems.append("stale process before launch")
     cache_dir = Path(spec["cache"]["dir"])
-    source = spec["cache"]["source_run_id"]
-    inventory = cache_inventory(cache_dir)
     if core["kind"] == "warm_on":
-        if source != run_id_for(core["arm"], 1) or len(inventory) != 1:
-            problems.append("warm cache ownership not singular")
-        else:
-            manifest_path = root / "arms" / source / "manifest.json"
-            verdict_path = root / "arms" / source / "verdict.json"
-            try:
-                source_manifest = json.loads(manifest_path.read_text())
-                source_verdict = json.loads(verdict_path.read_text())
-                ledger_arm = next((a for a in (ledger or {}).get("arms", [])
-                                   if a.get("run_id") == source), None)
-                expected_inv = [(c["name"], c["sha256"])
-                                for c in source_verdict["cache_after"]]
-                if (ledger_arm is None or ledger_arm.get("status") != "valid"
-                        or source_verdict.get("valid") is not True
-                        or source_manifest.get("valid") is not True
-                        or source_verdict.get("run_id") != source
-                        or source_manifest.get("run_id") != source
-                        or sha256(verdict_path) != ledger_arm.get("verdict_sha256")
-                        or source_manifest != source_verdict
-                        or [(c["name"], c["sha256"]) for c in inventory] != expected_inv
-                        or [(c["name"], c["sha256"], c["bytes"])
-                            for c in source_verdict["cache_after"]]
-                        != [(c["name"], c["sha256"], c["bytes"]) for c in inventory]):
-                    problems.append("warm cache object not bound to source")
-            except (OSError, ValueError, KeyError, TypeError, StopIteration):
-                problems.append("warm cache source unbound")
+        if not warm_source_ok(root, core["arm"], spec["cache"], ledger or {}):
+            problems.append("warm cache object not bound to source")
     else:
-        if cache_dir.name != rid or inventory:
+        if cache_dir.name != rid or cache_inventory(cache_dir):
             problems.append("cold cache dir not fresh/owned")
     if seq[rid]["order"] != spec["order"]:
         problems.append("spec order not bound")
@@ -715,6 +757,7 @@ def run_arm(spec, core, outdir, campaign, ledger_path, gate, ledger, readiness):
             kind, instrumented, regions, accounting.parse_events(text),
             iq2_present="[qwen36 c30e-e1-iq2]" in text, arm=core["arm"],
             execution_qualified=execution["qualified"],
+            decode_gpu_layer_calls=execution.get("decode_gpu_layer_calls"),
             bypass_evidence=accounting.parse_metal_bypass(text))
         result["accounting"] = acct
         if not acct["pass"]:
@@ -735,6 +778,8 @@ def arm_verdict_ok(root, arm):
     if arm.get("status") != "valid":
         return False
     if arm.get("imported"):
+        if arm.get("run_id") == run_id_for("metal", 1):
+            return imported_metal_source_ok(Path(root), arm)
         path = Path(arm.get("recovery_verdict_path", ""))
         if not path.is_file() or sha256(path) != arm.get("verdict_sha256"):
             return False

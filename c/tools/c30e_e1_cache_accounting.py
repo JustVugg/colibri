@@ -53,10 +53,10 @@ DECODE_FORWARDS = 2
 # never silently accepted. The bypass set is closed and carries fixed reasons:
 # a Metal IQ2 dispatch/consumption bypass is allowed only with positive
 # effective-execution evidence, otherwise it is missing evidence.
-REQUIRED_ALWAYS = ("dec_attn", "dec_moe_whole", "dec_moe_hold", "dec_dn_rec")
+# All down projections and the non-IQ2 layer's gate/up remain on the CPU.
+REQUIRED_ALWAYS = ("dec_attn", "dec_moe_whole", "dec_moe_hold", "dec_dn_rec",
+                   "dec_moe_down", "dec_moe_gu")
 REQUIRED_COLD = ("pre_moe_whole", "pre_moe_hold")
-REQUIRED_CPU_ONLY = ("pre_moe", "dec_moe_gu", "dec_moe_down")
-METAL_BYPASS_REGIONS = REQUIRED_CPU_ONLY
 LEGITIMATE_ABSENT = {
     "pre_attn": "prompt attention may take the serial sgemm path; the sum with pre_attn_sgemm is checked",
     "pre_attn_sgemm": "accelerate prompt path may be bypassed; the sum with pre_attn is checked",
@@ -208,25 +208,13 @@ def coverage_problems(kind, regions, arm=None, execution_qualified=False,
     required = set(REQUIRED_ALWAYS)
     if kind == "cold_on":
         required |= set(REQUIRED_COLD)
-    if kind != "cold_off" and arm == "cpu":
-        required |= {"dec_moe_gu", "dec_moe_down"}
-        if kind == "cold_on":
-            required.add("pre_moe")
+        required.add("pre_moe")
     for reg in sorted(required):
         if not _on(regions, reg):
             problems.append("missing:" + reg)
         elif not _complete(regions, reg):
             problems.append("incomplete:" + reg)
     if kind != "cold_off":
-        if arm == "metal":
-            for reg in METAL_BYPASS_REGIONS:
-                if reg == "pre_moe" and kind == "warm_on":
-                    continue  # a warm hit has no prefill at all
-                if not _on(regions, reg):
-                    # Absence alone (or execution_qualified alone) is never
-                    # proof of a bypass: the D3/V2 counters must establish it.
-                    if not (bypass_evidence or {}).get("valid"):
-                        problems.append("unverified_metal_bypass:" + reg)
         if kind == "warm_on":
             for reg in sorted(r for r in REGIONS if r.startswith("pre_")):
                 if _on(regions, reg):
@@ -259,7 +247,8 @@ def count_problems(kind, regions):
 
 
 def reconcile(kind, instrumented, regions, events, iq2_present=True,
-              arm=None, execution_qualified=False, bypass_evidence=None):
+              arm=None, execution_qualified=False, bypass_evidence=None,
+              decode_gpu_layer_calls=None):
     """kind: cold_on | cold_off | warm_on. Returns check list; every entry
     is {id, pass} with fixed ids only (values stay in the private report)."""
     if kind not in ("cold_on", "cold_off", "warm_on"):
@@ -369,7 +358,8 @@ def reconcile(kind, instrumented, regions, events, iq2_present=True,
     # substitute for the inner-operation count.
     modes_ok = True
     if _on(regions, "pre_moe_whole"):
-        expected_hooks = 2 * regions["pre_moe_hold"]["calls"]
+        holds = regions.get("pre_moe_hold", {}).get("calls", 0)
+        expected_hooks = 2 * holds
         if arm != "metal":
             # Strict CPU contract: one fused gate/up hook plus one down hook
             # per expert hold.
@@ -380,20 +370,25 @@ def reconcile(kind, instrumented, regions, events, iq2_present=True,
             # verified bypassed gate/up hooks must equal the CPU-equivalent
             # expectation. `execution_qualified` alone is never sufficient.
             ev = bypass_evidence or {}
-            observed = int(regions.get("pre_moe", {}).get("calls", 0))
+            observed = regions.get("pre_moe", {}).get("calls", 0)
             if ev.get("valid") is True and _on(regions, "pre_moe_hold") \
-                    and ev.get("verified_bypassed_experts", 0) >= 0:
+                    and 0 <= ev.get("verified_bypassed_experts", -1) <= holds \
+                    and observed >= holds:
                 modes_ok &= observed + ev["verified_bypassed_experts"] == expected_hooks
             else:
                 modes_ok = False
     if _on(regions, "dec_moe_whole"):
-        # On Metal the gu/down CPU hooks are legitimately bypassed when the
-        # IQ2 device path consumes the slices; the whole/hold equality is kept.
-        parts = ("dec_moe_hold",) if arm == "metal" else \
+        parts = ("dec_moe_hold", "dec_moe_down") if arm == "metal" else \
             ("dec_moe_hold", "dec_moe_gu", "dec_moe_down")
         modes_ok &= all(_on(regions, r) for r in parts)
         c = regions["dec_moe_whole"]["calls"]
-        modes_ok &= all(regions[r]["calls"] == c for r in parts)
+        modes_ok &= all(regions.get(r, {}).get("calls") == c for r in parts)
+        if arm == "metal":
+            cpu_gu = regions.get("dec_moe_gu", {}).get("calls", 0)
+            modes_ok &= (execution_qualified is True
+                         and type(decode_gpu_layer_calls) is int
+                         and 0 < decode_gpu_layer_calls <= c
+                         and cpu_gu + decode_gpu_layer_calls == c)
     add("mode_region_call_relations", modes_ok)
 
     # Cross-region 4x MoE/attention relations, verify term excluded.
