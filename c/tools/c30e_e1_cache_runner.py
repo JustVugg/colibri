@@ -52,7 +52,7 @@ KIND_SUFFIX = ["cold-off", "cold-on-1", "cold-on-2", "warm-on-1", "warm-on-2"]
 READINESS_CONTRACT = "r2r3a-ten-spec-readiness-v1"
 TARGET_POLICY_CONTRACT = "relaxed-pressure-aware-target-v1"
 REVIEWED_READINESS_RECORD = (REPO / "docs" / "experiments"
-                             / "C30E_E1_R2R3A_READINESS_V2_20261210.json")
+                             / "C30E_E1_R2R3A_READINESS_V3_20261210.json")
 
 
 def capture_spec(checkpoint, end, rows, route_rows):
@@ -324,7 +324,7 @@ def comparison_pairs():
 def reviewed_readiness_sha256(record_path=None):
     """Independently reviewed readiness SHA-256 from the committed V2 record."""
     doc = json.loads(Path(record_path or REVIEWED_READINESS_RECORD).read_text())
-    return doc["readiness"]["sha256"]
+    return doc["readiness_v3"]["sha256"]
 
 
 def readiness_anchor_problems(path, record_path=None):

@@ -253,10 +253,24 @@ def reconcile(kind, instrumented, regions, events, iq2_present=True,
     add("nested_subsets_within_envelopes", nested_ok)
 
     # Mode relations (verify sub-relations excluded: speculation off).
+    # Authoritative C30d contract (c30d_preflight.py): pre_moe_calls ==
+    # 2 * pre_moe_hold_calls. The inner `pre_moe` region is booked by the
+    # gate+up and down matmul hooks (Q36_EXEC_MOE_HOOKS in ggml_quants.h);
+    # the separate whole-envelope count is a nesting invariant, never a
+    # substitute for the inner-operation count.
     modes_ok = True
     if _on(regions, "pre_moe_whole"):
-        modes_ok &= _on(regions, "pre_moe_hold") and \
-            regions["pre_moe_whole"]["calls"] == 2 * regions["pre_moe_hold"]["calls"]
+        if _on(regions, "pre_moe"):
+            modes_ok &= regions["pre_moe"]["calls"] == \
+                2 * regions["pre_moe_hold"]["calls"]
+        elif arm == "metal" and execution_qualified:
+            # Metal IQ2 device path consumes the gu/down slices, so the CPU
+            # inner hooks are legitimately bypassed -- but only with positive
+            # effective-execution evidence. The hold envelope must still be on.
+            modes_ok &= _on(regions, "pre_moe_hold")
+        else:
+            # No inner operations and no verified bypass: missing evidence.
+            modes_ok = False
     if _on(regions, "dec_moe_whole"):
         # On Metal the gu/down CPU hooks are legitimately bypassed when the
         # IQ2 device path consumes the slices; the whole/hold equality is kept.

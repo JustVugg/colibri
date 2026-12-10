@@ -1,0 +1,47 @@
+{
+  "E1_qualified": false,
+  "authority": "Scoped V3 qualification-harness corrections (2026-12-10): anchor to V3 readiness + correct CPU MoE call-count relation with Metal applicability. No rebuild/source/threshold changes.",
+  "base_commit": "9191f604",
+  "control": {
+    "checks": [
+      "actual V3 readiness file matches approved sha256",
+      "actual V3 readiness anchor accepted",
+      "V3 ten-spec manifest binds and loads",
+      "candidate anchor uses V3 record field",
+      "wrong (V2) readiness record rejected",
+      "tampered readiness binding rejected",
+      "correct CPU pre_moe == 2*pre_moe_hold accepted",
+      "whole-envelope substitute does not override correct inner relation",
+      "erroneous whole-envelope relationship rejected",
+      "verified Metal IQ2 bypass accepted with positive execution",
+      "unverified Metal bypass rejected",
+      "Metal with wrong inner count rejected (no unconditional exemption)",
+      "missing mandatory accounting rejected"
+    ],
+    "file": "c/tools/c30e_e1_v3_qual_control.py",
+    "mechanism": "actual candidate readiness_anchor_problems/load_readiness and accounting.reconcile; no fabricated acceptance values",
+    "result": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-preparation-20261210/v3-qual-v1/result.json",
+    "result_sha256": "d1b1e5143f31c99f6439128af3b5485ad3386474ee2a6ef42a14db3dd6804a73",
+    "valid": true
+  },
+  "corrections": {
+    "1_readiness_anchor": {
+      "approved_sha256": "eb2251889a4487465793ade9a17979ee24e205d0d7533a5bd2b5f8c4093c3f29",
+      "file": "c/tools/c30e_e1_cache_runner.py",
+      "from": "C30E_E1_R2R3A_READINESS_V2_20261210.json / readiness.sha256",
+      "preserved": "all admission/spec/binary/env/dependency bindings unchanged",
+      "to": "C30E_E1_R2R3A_READINESS_V3_20261210.json / readiness_v3.sha256"
+    },
+    "2_moe_relationship": {
+      "authoritative_contract": "c30d_preflight.py line 359: exec_pre_moe_calls != 2*exec_pre_moe_hold_calls",
+      "file": "c/tools/c30e_e1_cache_accounting.py",
+      "from": "pre_moe_whole_calls == 2*pre_moe_hold_calls",
+      "instrumented_sites": "ggml_quants.h Q36_EXEC_MOE_HOOKS books pre_moe per gate+up/down matmul; hold booked once per expert in moe_gq_run",
+      "metal": "pre_moe may be absent only with positive execution_qualified (verified GPU bypass); if present, the 2x relation still applies; no unconditional exemption",
+      "preserved": "whole-envelope count, nesting, coverage, conservation, effective-execution requirements",
+      "to": "pre_moe_calls == 2*pre_moe_hold_calls (authoritative c30d_preflight.py)"
+    }
+  },
+  "model_launches": 0,
+  "next_step": "conditional target execution only if all controls and pre-admission pass; hard stop on first mandatory failure"
+}
