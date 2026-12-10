@@ -7,15 +7,16 @@ Sends a fixed, ordered set of chat completions that exercises, in one run:
   * ordinary decode        -> S==1 forwards
   * prompt-lookup verify   -> S>1 forwards while g_q36_prefill_timing is NULL
 
-The same prompt sequence is used with Q36_EXEC_PROFILE off and on, so the two
-phases are directly comparable and their outputs can be diffed bit for bit.
+The same prompt sequence is used with Q36_EXEC_PROFILE off and on. Output
+comparison is performed in memory by an authorized caller; this writer
+persists only safe counts/enums/artifact identities, never text or
+unsalted text hashes.
 
 Nothing here changes serving: temperature 0 (greedy), stream false, one request
 at a time.  Prompts carry a unique nonce first line so the prompt cache cannot
 skip the prefill of a later repetition.
 """
 import argparse
-import hashlib
 import json
 import os
 import sys
@@ -77,7 +78,21 @@ def safe_usage(usage):
 
 
 def safe_finish(finish):
-    return finish if finish in FINISH_REASONS else None
+    # Type-check before membership: an unhashable malformed finish value
+    # (list/dict) must map to None, never raise out of the writer.
+    return finish if isinstance(finish, str) and finish in FINISH_REASONS else None
+
+
+def fd_number(value):
+    """argparse type for --api-key-fd with a fixed diagnostic (the rejected
+    text is never echoed into usage errors)."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("api_key_fd_invalid")
+    if number < 0:
+        raise argparse.ArgumentTypeError("api_key_fd_invalid")
+    return number
 
 
 def post(url, key, body, timeout):
@@ -91,33 +106,68 @@ def post(url, key, body, timeout):
 
 
 def text_of(reply):
-    choices = reply.get("choices") or []
+    """Extract (content, reasoning, finish) with strict shape checks.
+
+    Any malformed shape raises ValueError with a fixed message; the caller
+    turns that into the fixed `malformed_reply` diagnostic. No part of the
+    reply is ever repr'd into a diagnostic."""
+    if not isinstance(reply, dict):
+        raise ValueError("malformed_reply")
+    choices = reply.get("choices")
+    if choices is None:
+        return "", "", None
+    if not isinstance(choices, list):
+        raise ValueError("malformed_reply")
     if not choices:
         return "", "", None
-    msg = choices[0].get("message") or {}
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        raise ValueError("malformed_reply")
+    msg = choice.get("message")
+    if msg is None:
+        msg = {}
+    if not isinstance(msg, dict):
+        raise ValueError("malformed_reply")
     content = msg.get("content") or ""
     reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
-    return content, reasoning, choices[0].get("finish_reason")
+    if not isinstance(content, str) or not isinstance(reasoning, str):
+        raise ValueError("malformed_reply")
+    return content, reasoning, choice.get("finish_reason")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://127.0.0.1:8001")
+    # The qualification path requires the inherited-descriptor secret
+    # channel. --api-key is retained only as an explicitly rejected legacy
+    # spelling so an argv key can never be echoed by an error path; it is
+    # not accepted here. (Unrelated server/launcher --api-key surfaces are
+    # unchanged.)
     ap.add_argument("--api-key", default=None,
-                    help="legacy argv key; prefer --api-key-fd")
-    ap.add_argument("--api-key-fd", type=int, default=None,
+                    help="rejected on this qualification path; use --api-key-fd")
+    ap.add_argument("--api-key-fd", type=fd_number, default=None,
                     help="read the API key from this inherited file descriptor "
-                         "instead of argv")
+                         "(required)")
     ap.add_argument("--model", default=MODEL)
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--phase", required=True, choices=("off", "on"))
+    ap.add_argument("--phase", required=True)
     ap.add_argument("--timeout", type=float, default=900.0)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
-    if args.api_key_fd is not None:
-        args.api_key = os.read(args.api_key_fd, 65536).decode().strip()
+    if args.phase not in ("off", "on"):
+        ap.error("phase_invalid")
+    if args.api_key is not None or args.api_key_fd is None:
+        ap.error("api_key_fd_required")
+    try:
+        raw_key = os.read(args.api_key_fd, 65536)
+    except OSError:
+        ap.error("api_key_fd_unreadable")
+    try:
+        args.api_key = raw_key.decode().strip()
+    except UnicodeDecodeError:
+        ap.error("api_key_fd_unreadable")
     if not args.api_key:
-        ap.error("an API key is required (--api-key-fd preferred)")
+        ap.error("api_key_fd_empty")
 
     work = plan()
     if args.dry_run:
@@ -126,9 +176,15 @@ def main():
                   % (i, w["kind"], w["max_tokens"], len(w["prompt"]), w["measured"]))
         return 0
 
-    os.makedirs(args.out_dir, exist_ok=True)
+    try:
+        os.makedirs(args.out_dir, exist_ok=True)
+    except OSError:
+        print("FAIL writer_error", file=sys.stderr)
+        return 2
+    # The model name and endpoint URL are request inputs held in memory
+    # only; neither arbitrary value is persisted into evidence.
     url = args.base_url.rstrip("/") + "/v1/chat/completions"
-    manifest = {"phase": args.phase, "model": args.model, "url": url,
+    manifest = {"phase": args.phase,
                 "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "entries": []}
     t_start = time.time()
@@ -145,42 +201,51 @@ def main():
         try:
             reply = post(url, args.api_key, body, args.timeout)
         except urllib.error.HTTPError as e:
-            print("FAIL index %d HTTP %s" % (i, e.code), file=sys.stderr)
+            code = e.code if isinstance(e.code, int) \
+                and not isinstance(e.code, bool) else "unknown"
+            print("FAIL index %d HTTP %s" % (i, code), file=sys.stderr)
             return 2
         except Exception:  # noqa: BLE001 - the window must fail loudly, with a fixed code
             print("FAIL index %d transport_error" % i, file=sys.stderr)
             return 2
         wall = time.time() - t0
-        content, reasoning, finish = text_of(reply)
+        try:
+            content, reasoning, finish = text_of(reply)
+        except Exception:  # noqa: BLE001 - fixed code, never a reply repr
+            print("FAIL index %d malformed_reply" % i, file=sys.stderr)
+            return 2
         finish = safe_finish(finish)
-        usage = safe_usage(reply.get("usage"))
-        norm = {"content": content, "reasoning": reasoning, "finish_reason": finish,
-                "usage": usage}
-        digest = hashlib.sha256(json.dumps(norm, sort_keys=True).encode()).hexdigest()
-        # Persist only counts, hashes (artifact identities for the on/off
-        # comparison), the fixed finish enum, sanitized usage and wall time.
-        # Request/reply/content/reasoning text is compared in memory only and
-        # never written to evidence.
+        usage = safe_usage(reply.get("usage") if isinstance(reply, dict) else None)
+        # Normal evidence carries only safe fields: the fixed artifact
+        # identity (index+kind), character counts, the fixed finish enum,
+        # sanitized usage and wall time. No unsalted hash of prompt or
+        # output text, and no request/reply text, is persisted; content
+        # comparisons happen in memory by the authorized caller.
         entry = dict(index=i, kind=w["kind"], measured=w["measured"],
-                     max_tokens=w["max_tokens"], prompt_sha256=hashlib.sha256(
-                         w["prompt"].encode()).hexdigest(),
-                     output_sha256=digest, content_chars=len(content),
+                     max_tokens=w["max_tokens"], prompt_chars=len(w["prompt"]),
+                     artifact_id="req-%02d-%s" % (i, w["kind"]),
+                     content_chars=len(content),
                      reasoning_chars=len(reasoning), finish_reason=finish,
                      usage=usage, wall_s=wall)
-        with open(os.path.join(args.out_dir, "req-%02d-%s.json" % (i, w["kind"])), "w") as f:
-            json.dump(entry, f, indent=2, sort_keys=True)
-        manifest["entries"].append({k: entry[k] for k in
-                                    ("index", "kind", "measured", "max_tokens",
-                                     "prompt_sha256", "output_sha256", "content_chars",
-                                     "reasoning_chars", "finish_reason", "usage", "wall_s")})
+        try:
+            with open(os.path.join(args.out_dir, "req-%02d-%s.json" % (i, w["kind"])), "w") as f:
+                json.dump(entry, f, indent=2, sort_keys=True)
+        except OSError:
+            print("FAIL index %d writer_error" % i, file=sys.stderr)
+            return 2
+        manifest["entries"].append(dict(entry))
         print("[%s] %d/%d %-8s %5.1fs chars=%d finish=%s"
               % (args.phase, i + 1, len(work), w["kind"], wall, len(content), finish),
               flush=True)
     manifest["elapsed_s"] = time.time() - t_start
     manifest["finished_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    with open(os.path.join(args.out_dir, "manifest.json"), "w") as f:
-        json.dump(manifest, f, indent=2, sort_keys=True)
-    print("[%s] done in %.1fs -> %s" % (args.phase, manifest["elapsed_s"], args.out_dir))
+    try:
+        with open(os.path.join(args.out_dir, "manifest.json"), "w") as f:
+            json.dump(manifest, f, indent=2, sort_keys=True)
+    except OSError:
+        print("FAIL writer_error", file=sys.stderr)
+        return 2
+    print("[%s] done in %.1fs" % (args.phase, manifest["elapsed_s"]))
     return 0
 
 

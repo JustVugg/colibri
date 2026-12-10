@@ -62,6 +62,32 @@ def swap_mib():
     return float(m.group(1)) if m else None
 
 
+def stale_processes():
+    """Safe stale-engine proof: the raw command line is inspected privately
+    in memory (wrapper/interpreter launches included) but only pid/ppid/
+    etime and the fixed "engine" classification are returned."""
+    out = subprocess.run(["ps", "-axo", "pid,ppid,etime,comm,command"],
+                         capture_output=True, text=True, timeout=10).stdout
+    found = []
+    for ln in out.splitlines()[1:]:
+        fields = ln.split(None, 4)
+        if len(fields) < 5:
+            continue
+        pid_s, ppid_s, etime, comm, command = fields
+        if "ps -axo" in command or "grep" in fields[3]:
+            continue
+        if "qwen36" not in comm and "qwen36" not in command:
+            continue
+        try:
+            pid, ppid = int(pid_s), int(ppid_s)
+        except ValueError:
+            continue
+        found.append({"pid": pid, "ppid": ppid,
+                      "etime": etime if re.fullmatch(r"[\d:-]+", etime) else "unknown",
+                      "class": "engine"})
+    return found
+
+
 def git_head():
     try:
         return subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True,
@@ -90,9 +116,7 @@ def main():
     outdir.mkdir(parents=True, exist_ok=False)
 
     f0, s0 = free_pct(), swap_mib()
-    proc_check = subprocess.run(["ps", "-axo", "pid,comm"], capture_output=True,
-                                text=True, timeout=10).stdout
-    stale = [ln for ln in proc_check.splitlines() if "qwen36" in ln and "grep" not in ln]
+    stale = stale_processes()
     with resource_policy.pressure_observation() as observation:
         gate, selection = resource_policy.select(
             "fixture", lambda: {"free": free_pct(), "swap": swap_mib()}, observation)

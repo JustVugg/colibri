@@ -57,10 +57,29 @@ def host():
 
 
 def stale():
-    out = subprocess.run(["ps", "-axo", "pid,ppid,etime,comm"],
+    # The raw command line is inspected privately in memory only (so a
+    # wrapper/interpreter-launched engine is still detected); serialized
+    # proof is pid/ppid/etime plus the fixed "engine" classification.
+    out = subprocess.run(["ps", "-axo", "pid,ppid,etime,comm,command"],
                          capture_output=True, text=True, timeout=10).stdout
-    return [ln.strip() for ln in out.splitlines()
-            if "qwen36" in ln and "ps -axo" not in ln and "c30e_e1_build_gated" not in ln]
+    found = []
+    for ln in out.splitlines()[1:]:
+        fields = ln.split(None, 4)
+        if len(fields) < 5:
+            continue
+        pid_s, ppid_s, etime, comm, command = fields
+        if "ps -axo" in command or "c30e_e1_build_gated" in command:
+            continue
+        if "qwen36" not in comm and "qwen36" not in command:
+            continue
+        try:
+            pid, ppid = int(pid_s), int(ppid_s)
+        except ValueError:
+            continue
+        found.append({"pid": pid, "ppid": ppid,
+                      "etime": etime if re.fullmatch(r"[\d:-]+", etime) else "unknown",
+                      "class": "engine"})
+    return found
 
 
 def main():

@@ -537,9 +537,17 @@ _TIMINGS_REUSE_MISSES = frozenset({
 
 def _timings_egress(timings):
     """Keep only allowlisted timings fields with finite numeric values
-    (explicit None is kept for allowlisted fields) or fixed reuse enums."""
+    (explicit None is kept for allowlisted fields) or fixed reuse enums.
+
+    Enum membership is tested only after a str type check: a malformed
+    unhashable value (list/dict) must be dropped, never raise TypeError
+    out of the writer. Non-dict input yields an empty egress."""
+    if not isinstance(timings, dict):
+        return {}
     out = {}
     for name, value in timings.items():
+        if not isinstance(name, str):
+            continue
         if name in _TIMINGS_NUMERIC_FIELDS or name == "exec_profile" \
                 or name in _TIMINGS_EXEC_FIELDS:
             if value is None:
@@ -547,9 +555,11 @@ def _timings_egress(timings):
             elif isinstance(value, (int, float)) and not isinstance(value, bool) \
                     and math.isfinite(value):
                 out[name] = value
-        elif name == "prefix_reuse_source" and value in _TIMINGS_REUSE_SOURCES:
+        elif name == "prefix_reuse_source" and isinstance(value, str) \
+                and value in _TIMINGS_REUSE_SOURCES:
             out[name] = value
-        elif name == "prefix_reuse_miss" and value in _TIMINGS_REUSE_MISSES:
+        elif name == "prefix_reuse_miss" and isinstance(value, str) \
+                and value in _TIMINGS_REUSE_MISSES:
             out[name] = value
     return out
 
@@ -604,7 +614,8 @@ def _build_request_timings(stats, *, request_started, generation_started,
     # region table. Copy numeric ones only; _timings_egress drops any name
     # outside the exact region x metric set.
     for name, value in stats.items():
-        if name.startswith("exec_") and isinstance(value, (int, float)) \
+        if isinstance(name, str) and name.startswith("exec_") \
+                and isinstance(value, (int, float)) \
                 and not isinstance(value, bool):
             timings[name] = value
     for name in ("prefix_reuse_source", "prefix_reuse_miss"):
@@ -628,7 +639,7 @@ def _append_timings_log(path_value, *, stream, completion_tokens, timings):
     try:
         with open(path, "a") as fh:
             fh.write(json.dumps(record, allow_nan=False) + "\n")
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         pass
 
 

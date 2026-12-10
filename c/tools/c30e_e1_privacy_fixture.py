@@ -32,6 +32,7 @@ INPUTS = [
     "c/tools/c30e_e1_resource_policy.py",
     "c/tools/c30e_e1_privacy_fixture.py",
     "researchLogs/logs/colibri-c12-workloads/c30d_workload.py",
+    "researchLogs/logs/colibri-c12-workloads/c30d_compare.py",
 ]
 
 
@@ -51,10 +52,26 @@ def main():
         return subprocess.check_output(cmd, cwd=REPO, env=env, text=True, timeout=10).strip()
 
     free, swap = free_pct(), swap_mib()
-    processes = capture("ps", "-axo", "pid,comm")
-    stale = [line for line in processes.splitlines()
-             if Path(line.strip().split(maxsplit=1)[-1]).name.startswith(
-                 ("qwen36", "c30e-e1-privacy"))]
+    # Admission stale proof: command lines are inspected privately in
+    # memory; only pid plus a fixed classification is persisted.
+    stale = []
+    for line in capture("ps", "-axo", "pid,comm,command").splitlines()[1:]:
+        fields = line.split(None, 2)
+        if len(fields) < 3:
+            continue
+        pid_s, comm, command = fields
+        if "ps -axo" in command:
+            continue
+        label = None
+        if "qwen36" in comm or "qwen36" in command:
+            label = "engine"
+        elif "c30e-e1-privacy" in comm or "c30e-e1-privacy" in command:
+            label = "privacy_fixture"
+        if label:
+            try:
+                stale.append({"pid": int(pid_s), "class": label})
+            except ValueError:
+                continue
     with resource_policy.pressure_observation() as observation:
         gate, selection = resource_policy.select(
             "fixture", lambda: {"free": free_pct(), "swap": swap_mib()}, observation)

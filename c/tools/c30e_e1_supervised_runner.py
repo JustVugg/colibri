@@ -131,14 +131,42 @@ def status():
     return {"entries": len(out.splitlines()), "sha256": hashlib.sha256(out.encode()).hexdigest()}
 
 
+# Fixed classification labels for stale-process proof. The raw command line
+# is inspected privately in memory (so interpreter/wrapper-launched
+# conflicts are still detected) but never serialized: only pid/ppid/etime
+# and one of these fixed labels reach normal evidence.
+STALE_CLASSES = {
+    "qwen36": "engine",
+    "c30e-e1-supervised": "supervised",
+    "c30e-iq2-": "iq2_fixture",
+    "brewer": "brewer",
+    "serve_one_turn": "serve_one_turn",
+}
+
+
 def stale_processes():
-    # Process proof records pid/ppid/etime/comm only: never the raw command
-    # line, which can carry credentials in another process's arguments.
-    out = subprocess.run(["ps", "-axo", "pid,ppid,etime,comm"],
+    out = subprocess.run(["ps", "-axo", "pid,ppid,etime,comm,command"],
                          capture_output=True, text=True, check=True, timeout=10).stdout
-    return [ln.strip() for ln in out.splitlines()
-            if any(name in ln for name in STALE_NAMES)
-            and "ps -axo" not in ln and "c30e_e1_supervised_runner" not in ln]
+    found = []
+    for ln in out.splitlines()[1:]:
+        fields = ln.split(None, 4)
+        if len(fields) < 5:
+            continue
+        pid_s, ppid_s, etime, _comm, command = fields
+        if "ps -axo" in command or "c30e_e1_supervised_runner" in command:
+            continue
+        label = next((STALE_CLASSES[name] for name in STALE_NAMES
+                      if name in _comm or name in command), None)
+        if label is None:
+            continue
+        try:
+            pid, ppid = int(pid_s), int(ppid_s)
+        except ValueError:
+            continue
+        found.append({"pid": pid, "ppid": ppid,
+                      "etime": etime if re.fullmatch(r"[\d:-]+", etime) else "unknown",
+                      "class": label})
+    return found
 
 
 def host():
