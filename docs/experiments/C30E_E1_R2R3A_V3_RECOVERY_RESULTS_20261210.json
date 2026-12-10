@@ -1,0 +1,591 @@
+{
+  "E1_qualified": false,
+  "R2": "Within each backend, exact logical state and applicable capture records for the cold repeats, route-less restored checkpoint and two frozen continuation steps at ends 65/66. Cache object unchanged across warm reads. No cross-backend or full-graph numerical equivalence claim.",
+  "R3a": "Scoped V3 diagnostic accounting: OFF/ON noninterference, cold prefill and two S=1 decode steps, no prefill on warm hits, pinned OMP=1. No new 57/57, multi-worker or verify-mode qualification.",
+  "admission": {
+    "comparisons": {
+      "cpu-cache-objects-cold1-cold2": "ae5e015f9b96d703f960617726b0edcc3f706815e9cbcfe53fb1d1352f2288e3",
+      "cpu-off-vs-on1-end65": "052feeb75b34a8f883d4ab2aaefcdb25fcbd66dea54f203fc1c17ba034d2f585",
+      "cpu-off-vs-on1-end66": "6c1fb489b19e246a160e43ec07c9b07cd8a7923ed81d4de7c8f2b0013627a933",
+      "cpu-off-vs-on1-pre": "9a5db5c7477ce904ccf32a5db43b1e726ad6a6bef3eaa6a62f5f5ca76d0dbb43",
+      "cpu-on1-vs-on2-end65": "344dc16fb2cc15a94e641167cd7ccd788a8680619a4b4b03f107b26ce883a679",
+      "cpu-on1-vs-on2-end66": "3c6b744861bbacbe00fafeb6d5c7ea7d1b3180e549c416e4c1caed7b2d643a4f",
+      "cpu-on1-vs-on2-pre": "00eaa888e657de214b71d2d23e8ff98aef8e5b8d1717f5a5c40e135054788b3d",
+      "cpu-on1-vs-w1-end65": "abbcb09d72191b813047d63f49e6462ac223adbe28bf50c478480a8788f2c836",
+      "cpu-on1-vs-w1-end66": "0ba5e9e61d5b7e2e08c0a9cd6f6dd7aade7148987091c8d6630739f300b85999",
+      "cpu-on1-vs-w2-end65": "4c1a95dad20c8a3309de411e3de918e71ee7908f5b8d44fd511584513486cf54",
+      "cpu-on1-vs-w2-end66": "7fe981286650db4fce147c60c2991f5b2abbd99a9737b4a31170bfe1edc551a6",
+      "cpu-on1pre-vs-w1post": "b9f6738e4857232e2998a4d3dfd0183c75fad01ce546e95cbd71f3e3be6caf25",
+      "cpu-on1pre-vs-w2post": "dad25605e25d8aabc8468ea953b08ca16c0fd2510dd8549b4132538ef075bd38",
+      "cpu-w1-vs-w2-end65": "c0e36ad9d5d76f38f50703a570a9258f3841358a912507cc258dc1aa5ee9a83e",
+      "cpu-w1-vs-w2-end66": "6e88eed0ebfd444e305ebe8fa2c3e9f5e5b2bd3d369affbb82efad855431a669",
+      "cpu-w1post-vs-w2post": "ee5d5a6a1c89ef97712176da575822f41049173a39eead7e8507b8ad0da69811",
+      "metal-off-vs-on1-end65": "b2521e5bb1319c9ada91ff040ecd15fc25c39ea9e50f28be407fc8b120d4fb14",
+      "metal-off-vs-on1-end66": "20a911e78d77a708d257b21a3876b240f1f2319bd1d77121e768c367eb2b75f5",
+      "metal-off-vs-on1-pre": "f5fb1febf681fbadbca022c3b5233f590041fbba820f0fdc17e89132380a23b9"
+    },
+    "retained_arms": 7,
+    "retained_files_verified": 89,
+    "seed_ledger_sha256": "b6d4a853934f86fb5d4516bf842ebdd7c583199fdf765d13438883e7ec8aedb8",
+    "settled_ledger_sha256": "72a11173df07905c49f6d7568a3c5416d6d75452075698243d769614f0f91447"
+  },
+  "all_32_equal_and_hash_bound": true,
+  "arms": [
+    {
+      "cache_objects": [
+        {
+          "bytes": 68168008,
+          "name": "pfx_3c3f87a18ff322b38b2b8c4617290c4b.bin",
+          "sha256": "f5f712146c9ef9b1f4f87c1b7f1349e8394b1bb6fa7521669784cf734ad78121"
+        }
+      ],
+      "effective_execution_qualified": true,
+      "gathered_d3_records": 0,
+      "order": 0,
+      "origin": "retained valid",
+      "original_accounting_pass": true,
+      "original_verdict_valid": true,
+      "phases": [
+        "loading",
+        "prefill",
+        "prefill_complete",
+        "decode",
+        "teardown"
+      ],
+      "run_id": "r2r3a-cpu-cold-off",
+      "valid_ledger_verdict_sha256": "c0f2156c6154ca752987cf275467304c0bbbdda4d4df12270f529517d2b31de3"
+    },
+    {
+      "cache_objects": [
+        {
+          "bytes": 68168008,
+          "name": "pfx_3c3f87a18ff322b38b2b8c4617290c4b.bin",
+          "sha256": "f5f712146c9ef9b1f4f87c1b7f1349e8394b1bb6fa7521669784cf734ad78121"
+        }
+      ],
+      "effective_execution_qualified": true,
+      "gathered_d3_records": 0,
+      "order": 1,
+      "origin": "retained valid",
+      "original_accounting_pass": true,
+      "original_verdict_valid": true,
+      "phases": [
+        "loading",
+        "prefill",
+        "prefill_complete",
+        "decode",
+        "teardown"
+      ],
+      "run_id": "r2r3a-cpu-cold-on-1",
+      "valid_ledger_verdict_sha256": "e9dc8fcb8bc6cba41421461714535a5c161190e5140b9b07926b97147fd5c4f3"
+    },
+    {
+      "cache_objects": [
+        {
+          "bytes": 68168008,
+          "name": "pfx_3c3f87a18ff322b38b2b8c4617290c4b.bin",
+          "sha256": "f5f712146c9ef9b1f4f87c1b7f1349e8394b1bb6fa7521669784cf734ad78121"
+        }
+      ],
+      "effective_execution_qualified": true,
+      "gathered_d3_records": 0,
+      "order": 2,
+      "origin": "retained valid",
+      "original_accounting_pass": true,
+      "original_verdict_valid": true,
+      "phases": [
+        "loading",
+        "prefill",
+        "prefill_complete",
+        "decode",
+        "teardown"
+      ],
+      "run_id": "r2r3a-cpu-cold-on-2",
+      "valid_ledger_verdict_sha256": "4b0567c55c418947961cdaca011b8f4da38525ea447f152845618425e079cd05"
+    },
+    {
+      "cache_objects": [
+        {
+          "bytes": 68168008,
+          "name": "pfx_3c3f87a18ff322b38b2b8c4617290c4b.bin",
+          "sha256": "f5f712146c9ef9b1f4f87c1b7f1349e8394b1bb6fa7521669784cf734ad78121"
+        }
+      ],
+      "effective_execution_qualified": true,
+      "gathered_d3_records": 0,
+      "order": 3,
+      "origin": "retained valid",
+      "original_accounting_pass": true,
+      "original_verdict_valid": true,
+      "phases": [
+        "loading",
+        "decode",
+        "teardown"
+      ],
+      "run_id": "r2r3a-cpu-warm-on-1",
+      "valid_ledger_verdict_sha256": "b6a49f5fa3708d615e482d9745184b4443026b552475d12bfae72b6f6122dc3e"
+    },
+    {
+      "cache_objects": [
+        {
+          "bytes": 68168008,
+          "name": "pfx_3c3f87a18ff322b38b2b8c4617290c4b.bin",
+          "sha256": "f5f712146c9ef9b1f4f87c1b7f1349e8394b1bb6fa7521669784cf734ad78121"
+        }
+      ],
+      "effective_execution_qualified": true,
+      "gathered_d3_records": 0,
+      "order": 4,
+      "origin": "retained valid",
+      "original_accounting_pass": true,
+      "original_verdict_valid": true,
+      "phases": [
+        "loading",
+        "decode",
+        "teardown"
+      ],
+      "run_id": "r2r3a-cpu-warm-on-2",
+      "valid_ledger_verdict_sha256": "5c63b362195f517b5c09753e283ffa47dca276f9d7746aa988e9e6b7363c561d"
+    },
+    {
+      "cache_objects": [
+        {
+          "bytes": 68168008,
+          "name": "pfx_3c3f87a18ff322b38b2b8c4617290c4b.bin",
+          "sha256": "07f71e7214dd46688ca4b8907151229d7b8ef2d2ccb0747faefa0d040e3c3e59"
+        }
+      ],
+      "effective_execution_qualified": true,
+      "gathered_d3_records": 2137,
+      "order": 5,
+      "origin": "retained valid",
+      "original_accounting_pass": true,
+      "original_verdict_valid": true,
+      "phases": [
+        "loading",
+        "registration",
+        "registered",
+        "prefill",
+        "prefill_complete",
+        "decode",
+        "teardown"
+      ],
+      "run_id": "r2r3a-metal-cold-off",
+      "valid_ledger_verdict_sha256": "3abbd67b4a724f53580dc37ee9be3bc90b49c0f88fad456c8e3d4087342e352b"
+    },
+    {
+      "cache_objects": [
+        {
+          "bytes": 68168008,
+          "name": "pfx_3c3f87a18ff322b38b2b8c4617290c4b.bin",
+          "sha256": "07f71e7214dd46688ca4b8907151229d7b8ef2d2ccb0747faefa0d040e3c3e59"
+        }
+      ],
+      "effective_execution_qualified": true,
+      "gathered_d3_records": 2137,
+      "order": 6,
+      "origin": "revalidated import",
+      "original_accounting_pass": false,
+      "original_verdict_valid": false,
+      "phases": [
+        "loading",
+        "registration",
+        "registered",
+        "prefill",
+        "prefill_complete",
+        "decode",
+        "teardown"
+      ],
+      "run_id": "r2r3a-metal-cold-on-1",
+      "valid_ledger_verdict_sha256": "acb795347afd9cc34271a96ebf70176029b35196d2d4410bf4e66c794b10a760"
+    },
+    {
+      "cache_objects": [
+        {
+          "bytes": 68168008,
+          "name": "pfx_3c3f87a18ff322b38b2b8c4617290c4b.bin",
+          "sha256": "07f71e7214dd46688ca4b8907151229d7b8ef2d2ccb0747faefa0d040e3c3e59"
+        }
+      ],
+      "decode_gpu_layer_calls": 78,
+      "effective_execution_qualified": true,
+      "gathered_d3_records": 2137,
+      "observer_cleanup_verified": true,
+      "order": 7,
+      "origin": "new launch",
+      "original_accounting_pass": true,
+      "original_verdict_valid": true,
+      "phases": [
+        "loading",
+        "registration",
+        "registered",
+        "prefill",
+        "prefill_complete",
+        "decode",
+        "teardown"
+      ],
+      "process_exit": 0,
+      "resource_gate": "relaxed-darwin-experimental-20261209",
+      "run_id": "r2r3a-metal-cold-on-2",
+      "valid_ledger_verdict_sha256": "2b68e5d3155801692499e8ab15ad2febee62a231643dd0c94107d0719a03b117"
+    },
+    {
+      "cache_objects": [
+        {
+          "bytes": 68168008,
+          "name": "pfx_3c3f87a18ff322b38b2b8c4617290c4b.bin",
+          "sha256": "07f71e7214dd46688ca4b8907151229d7b8ef2d2ccb0747faefa0d040e3c3e59"
+        }
+      ],
+      "decode_gpu_layer_calls": 78,
+      "effective_execution_qualified": true,
+      "gathered_d3_records": 0,
+      "observer_cleanup_verified": true,
+      "order": 8,
+      "origin": "new launch",
+      "original_accounting_pass": true,
+      "original_verdict_valid": true,
+      "phases": [
+        "loading",
+        "registration",
+        "registered",
+        "decode",
+        "teardown"
+      ],
+      "process_exit": 0,
+      "resource_gate": "relaxed-darwin-experimental-20261209",
+      "run_id": "r2r3a-metal-warm-on-1",
+      "valid_ledger_verdict_sha256": "4d5eb6459c8803745df2c5981498ab058f3c9804ed81eef526a66d50181bf4fe"
+    },
+    {
+      "cache_objects": [
+        {
+          "bytes": 68168008,
+          "name": "pfx_3c3f87a18ff322b38b2b8c4617290c4b.bin",
+          "sha256": "07f71e7214dd46688ca4b8907151229d7b8ef2d2ccb0747faefa0d040e3c3e59"
+        }
+      ],
+      "decode_gpu_layer_calls": 78,
+      "effective_execution_qualified": true,
+      "gathered_d3_records": 0,
+      "observer_cleanup_verified": true,
+      "order": 9,
+      "origin": "new launch",
+      "original_accounting_pass": true,
+      "original_verdict_valid": true,
+      "phases": [
+        "loading",
+        "registration",
+        "registered",
+        "decode",
+        "teardown"
+      ],
+      "process_exit": 0,
+      "resource_gate": "relaxed-darwin-experimental-20261209",
+      "run_id": "r2r3a-metal-warm-on-2",
+      "valid_ledger_verdict_sha256": "06f37e343aeeb760f62e61c09bd9cb872949486dc5b284f3549c66c6294ae729"
+    }
+  ],
+  "artifacts_sha256": {
+    "arms/r2r3a-cpu-cold-off/arm.log": "463b44d882fc54e181af6fdc85da9468e9b4c170d0ac0c9faa92018d1a6ec698",
+    "arms/r2r3a-cpu-cold-off/captures/end65.bin": "b04326fddeb3c1a83d009efc8eaddfccc9fb58d5ec98791c6536391202ab9a5a",
+    "arms/r2r3a-cpu-cold-off/captures/end66.bin": "a7d1e7fbd738d1e225cac0d4b54f2c43398015d5c343c5fa1e352353dcf1d2bb",
+    "arms/r2r3a-cpu-cold-off/captures/pre.bin": "5bb30234e0750f842a01fe5d2913490a5b9fb3d00cdcbe2b5a13a17f6eca66cc",
+    "arms/r2r3a-cpu-cold-off/manifest.json": "c0f2156c6154ca752987cf275467304c0bbbdda4d4df12270f529517d2b31de3",
+    "arms/r2r3a-cpu-cold-off/memory.jsonl": "da589266ce33b2a5679a21857aaef3ad211a88d7a8bc0e79d6ffe283a6981d2c",
+    "arms/r2r3a-cpu-cold-off/verdict.json": "c0f2156c6154ca752987cf275467304c0bbbdda4d4df12270f529517d2b31de3",
+    "arms/r2r3a-cpu-cold-on-1/arm.log": "c0836e06e420fe4aa491df5ba9154265de85b51330b9bb168ee13b8ad820ea84",
+    "arms/r2r3a-cpu-cold-on-1/captures/end65.bin": "b04326fddeb3c1a83d009efc8eaddfccc9fb58d5ec98791c6536391202ab9a5a",
+    "arms/r2r3a-cpu-cold-on-1/captures/end66.bin": "a7d1e7fbd738d1e225cac0d4b54f2c43398015d5c343c5fa1e352353dcf1d2bb",
+    "arms/r2r3a-cpu-cold-on-1/captures/pre.bin": "5bb30234e0750f842a01fe5d2913490a5b9fb3d00cdcbe2b5a13a17f6eca66cc",
+    "arms/r2r3a-cpu-cold-on-1/manifest.json": "e9dc8fcb8bc6cba41421461714535a5c161190e5140b9b07926b97147fd5c4f3",
+    "arms/r2r3a-cpu-cold-on-1/memory.jsonl": "d76ed64cfca7ce337fa13b04d08b0626c9e420742a32aae2cefe6dbe40bfe8c4",
+    "arms/r2r3a-cpu-cold-on-1/verdict.json": "e9dc8fcb8bc6cba41421461714535a5c161190e5140b9b07926b97147fd5c4f3",
+    "arms/r2r3a-cpu-cold-on-2/arm.log": "15c9f28b1e3ec286e9db65e17fa0cc3cf6e35275d54b91b1b14f8725cb8867aa",
+    "arms/r2r3a-cpu-cold-on-2/captures/end65.bin": "b04326fddeb3c1a83d009efc8eaddfccc9fb58d5ec98791c6536391202ab9a5a",
+    "arms/r2r3a-cpu-cold-on-2/captures/end66.bin": "a7d1e7fbd738d1e225cac0d4b54f2c43398015d5c343c5fa1e352353dcf1d2bb",
+    "arms/r2r3a-cpu-cold-on-2/captures/pre.bin": "5bb30234e0750f842a01fe5d2913490a5b9fb3d00cdcbe2b5a13a17f6eca66cc",
+    "arms/r2r3a-cpu-cold-on-2/manifest.json": "4b0567c55c418947961cdaca011b8f4da38525ea447f152845618425e079cd05",
+    "arms/r2r3a-cpu-cold-on-2/memory.jsonl": "81438500863af62e60535a7f0c76e8b6ad24a2f798326da587b856d63c3ffcfa",
+    "arms/r2r3a-cpu-cold-on-2/verdict.json": "4b0567c55c418947961cdaca011b8f4da38525ea447f152845618425e079cd05",
+    "arms/r2r3a-cpu-warm-on-1/arm.log": "1aff40f8d0d26b214bc1427d8eba0b60308400a17b3a8d7762641c3a07cbdc7b",
+    "arms/r2r3a-cpu-warm-on-1/captures/end65.bin": "b04326fddeb3c1a83d009efc8eaddfccc9fb58d5ec98791c6536391202ab9a5a",
+    "arms/r2r3a-cpu-warm-on-1/captures/end66.bin": "a7d1e7fbd738d1e225cac0d4b54f2c43398015d5c343c5fa1e352353dcf1d2bb",
+    "arms/r2r3a-cpu-warm-on-1/captures/post.bin": "c0c99fb0a82292aea17e02c7f4f817425819633feab538106d8fe6c8763437f0",
+    "arms/r2r3a-cpu-warm-on-1/manifest.json": "b6a49f5fa3708d615e482d9745184b4443026b552475d12bfae72b6f6122dc3e",
+    "arms/r2r3a-cpu-warm-on-1/memory.jsonl": "af4e7cb1426debede507e08afaaabcc40163f4f54d80705655d1516144da342d",
+    "arms/r2r3a-cpu-warm-on-1/verdict.json": "b6a49f5fa3708d615e482d9745184b4443026b552475d12bfae72b6f6122dc3e",
+    "arms/r2r3a-cpu-warm-on-2/arm.log": "0609a34e315f3f637a3c58c7cb3c9869c648237e47437724f2de96b3d1e8f100",
+    "arms/r2r3a-cpu-warm-on-2/captures/end65.bin": "b04326fddeb3c1a83d009efc8eaddfccc9fb58d5ec98791c6536391202ab9a5a",
+    "arms/r2r3a-cpu-warm-on-2/captures/end66.bin": "a7d1e7fbd738d1e225cac0d4b54f2c43398015d5c343c5fa1e352353dcf1d2bb",
+    "arms/r2r3a-cpu-warm-on-2/captures/post.bin": "c0c99fb0a82292aea17e02c7f4f817425819633feab538106d8fe6c8763437f0",
+    "arms/r2r3a-cpu-warm-on-2/manifest.json": "5c63b362195f517b5c09753e283ffa47dca276f9d7746aa988e9e6b7363c561d",
+    "arms/r2r3a-cpu-warm-on-2/memory.jsonl": "f02c24791b89c504994ac7bfecea55992a90e7b2f499e80f01e81e872d96674c",
+    "arms/r2r3a-cpu-warm-on-2/verdict.json": "5c63b362195f517b5c09753e283ffa47dca276f9d7746aa988e9e6b7363c561d",
+    "arms/r2r3a-metal-cold-off/arm.log": "553f0cf0ed10ed1cd02bd66483e53c664a72abf52db1b99cdd9d74ed5fcfbb49",
+    "arms/r2r3a-metal-cold-off/captures/end65.bin": "72f63207caaa9af06b406b67e4dca4179a49de9a3143ac506c9cae94f2cb03e6",
+    "arms/r2r3a-metal-cold-off/captures/end66.bin": "695c5ea163dda323a9d44952118d5c1a62517bd324f845cb9165fdcc96f2b0e0",
+    "arms/r2r3a-metal-cold-off/captures/pre.bin": "49437e7b84719d031907497864b977b6b6e624354285b3f9e2e63dfb778b054e",
+    "arms/r2r3a-metal-cold-off/manifest.json": "3abbd67b4a724f53580dc37ee9be3bc90b49c0f88fad456c8e3d4087342e352b",
+    "arms/r2r3a-metal-cold-off/memory.jsonl": "1a0dbcf00b872cfb029d94ad67c282084b85a067ea1d169d15d82052be9b1365",
+    "arms/r2r3a-metal-cold-off/verdict.json": "3abbd67b4a724f53580dc37ee9be3bc90b49c0f88fad456c8e3d4087342e352b",
+    "arms/r2r3a-metal-cold-on-1/arm.log": "73b0e893fab4682b3c95fb93ddf38c2199ab9c252fe8eeac0d4cc898038350f6",
+    "arms/r2r3a-metal-cold-on-1/captures/end65.bin": "72f63207caaa9af06b406b67e4dca4179a49de9a3143ac506c9cae94f2cb03e6",
+    "arms/r2r3a-metal-cold-on-1/captures/end66.bin": "695c5ea163dda323a9d44952118d5c1a62517bd324f845cb9165fdcc96f2b0e0",
+    "arms/r2r3a-metal-cold-on-1/captures/pre.bin": "49437e7b84719d031907497864b977b6b6e624354285b3f9e2e63dfb778b054e",
+    "arms/r2r3a-metal-cold-on-1/manifest.json": "eca6c2b1ec0445ceea3c31710d78561234499a0a1d34acb4e741d401879cd5ae",
+    "arms/r2r3a-metal-cold-on-1/memory.jsonl": "f318965afbc1ea6168ffe27b37e1efcc020fac61b7aec5fbfeda2f45aff312ad",
+    "arms/r2r3a-metal-cold-on-1/revalidation-verdict.json": "acb795347afd9cc34271a96ebf70176029b35196d2d4410bf4e66c794b10a760",
+    "arms/r2r3a-metal-cold-on-1/verdict.json": "eca6c2b1ec0445ceea3c31710d78561234499a0a1d34acb4e741d401879cd5ae",
+    "arms/r2r3a-metal-cold-on-2/arm.log": "8eadedbc71d1dcc93916d98d97d6b1db10cc5c643cb8d18c49329ac170635f7c",
+    "arms/r2r3a-metal-cold-on-2/captures/end65.bin": "72f63207caaa9af06b406b67e4dca4179a49de9a3143ac506c9cae94f2cb03e6",
+    "arms/r2r3a-metal-cold-on-2/captures/end66.bin": "695c5ea163dda323a9d44952118d5c1a62517bd324f845cb9165fdcc96f2b0e0",
+    "arms/r2r3a-metal-cold-on-2/captures/pre.bin": "49437e7b84719d031907497864b977b6b6e624354285b3f9e2e63dfb778b054e",
+    "arms/r2r3a-metal-cold-on-2/manifest.json": "2b68e5d3155801692499e8ab15ad2febee62a231643dd0c94107d0719a03b117",
+    "arms/r2r3a-metal-cold-on-2/memory.jsonl": "8617848666ddb9cff2703efc1cb1242a4cd4bd0b7c2e281144a0a556f391967d",
+    "arms/r2r3a-metal-cold-on-2/verdict.json": "2b68e5d3155801692499e8ab15ad2febee62a231643dd0c94107d0719a03b117",
+    "arms/r2r3a-metal-warm-on-1/arm.log": "44d2784cc59d2107cdb514062577076a84f86d614b60088e0c90a74cedce763a",
+    "arms/r2r3a-metal-warm-on-1/captures/end65.bin": "72f63207caaa9af06b406b67e4dca4179a49de9a3143ac506c9cae94f2cb03e6",
+    "arms/r2r3a-metal-warm-on-1/captures/end66.bin": "695c5ea163dda323a9d44952118d5c1a62517bd324f845cb9165fdcc96f2b0e0",
+    "arms/r2r3a-metal-warm-on-1/captures/post.bin": "c83b0017ba12b66f1993ad794dd94873512e4435cef11cacb4d97c851bbb6a01",
+    "arms/r2r3a-metal-warm-on-1/manifest.json": "4d5eb6459c8803745df2c5981498ab058f3c9804ed81eef526a66d50181bf4fe",
+    "arms/r2r3a-metal-warm-on-1/memory.jsonl": "3abe97db4415061d5d53fe3d03e1f81f638b20bf5b02792f14fbe731e044790d",
+    "arms/r2r3a-metal-warm-on-1/verdict.json": "4d5eb6459c8803745df2c5981498ab058f3c9804ed81eef526a66d50181bf4fe",
+    "arms/r2r3a-metal-warm-on-2/arm.log": "eb749f22bc69de8ac7df7132736cf792db740c4abba038cecbc37845c15679ed",
+    "arms/r2r3a-metal-warm-on-2/captures/end65.bin": "72f63207caaa9af06b406b67e4dca4179a49de9a3143ac506c9cae94f2cb03e6",
+    "arms/r2r3a-metal-warm-on-2/captures/end66.bin": "695c5ea163dda323a9d44952118d5c1a62517bd324f845cb9165fdcc96f2b0e0",
+    "arms/r2r3a-metal-warm-on-2/captures/post.bin": "c83b0017ba12b66f1993ad794dd94873512e4435cef11cacb4d97c851bbb6a01",
+    "arms/r2r3a-metal-warm-on-2/manifest.json": "06f37e343aeeb760f62e61c09bd9cb872949486dc5b284f3549c66c6294ae729",
+    "arms/r2r3a-metal-warm-on-2/memory.jsonl": "a4c54044f5bea1557cfb5f63934e5425fbbfdaa9a9b93cc35acf87305bd2e9e6",
+    "arms/r2r3a-metal-warm-on-2/verdict.json": "06f37e343aeeb760f62e61c09bd9cb872949486dc5b284f3549c66c6294ae729",
+    "cache/r2r3a-cpu-cold-off/pfx_3c3f87a18ff322b38b2b8c4617290c4b.bin": "f5f712146c9ef9b1f4f87c1b7f1349e8394b1bb6fa7521669784cf734ad78121",
+    "cache/r2r3a-cpu-cold-on-1/pfx_3c3f87a18ff322b38b2b8c4617290c4b.bin": "f5f712146c9ef9b1f4f87c1b7f1349e8394b1bb6fa7521669784cf734ad78121",
+    "cache/r2r3a-cpu-cold-on-2/pfx_3c3f87a18ff322b38b2b8c4617290c4b.bin": "f5f712146c9ef9b1f4f87c1b7f1349e8394b1bb6fa7521669784cf734ad78121",
+    "cache/r2r3a-metal-cold-off/pfx_3c3f87a18ff322b38b2b8c4617290c4b.bin": "07f71e7214dd46688ca4b8907151229d7b8ef2d2ccb0747faefa0d040e3c3e59",
+    "cache/r2r3a-metal-cold-on-1/pfx_3c3f87a18ff322b38b2b8c4617290c4b.bin": "07f71e7214dd46688ca4b8907151229d7b8ef2d2ccb0747faefa0d040e3c3e59",
+    "cache/r2r3a-metal-cold-on-2/pfx_3c3f87a18ff322b38b2b8c4617290c4b.bin": "07f71e7214dd46688ca4b8907151229d7b8ef2d2ccb0747faefa0d040e3c3e59",
+    "campaign-comparison.json": "286b1f1297c2a154f9f87752128a5df93e61835a6e01140b7a1f960313ae4670",
+    "campaign-recovery/admission.json": "66117b1be201202d874dcc65507fb0b95b9de15cc6b9e2ec487dcf990c937bc2",
+    "campaign-recovery/campaign.json": "6e4279c3f9e43ebc54f5343aa6f09459ccac11de5a8f2488f8f69936f5ba9547",
+    "campaign-recovery/finalize.log": "8a516f0b63946443f45be20b34d2f68be27bc2a227ff2f6fcfe0377bdce960df",
+    "campaign-recovery/run-7.log": "9261b6b73910e901d62dc40e019721b6269406656184538198c0da7deec826f1",
+    "campaign-recovery/run-8.log": "7733552d7a2d8aaea9ce825b222723181372b4c9863a3188bd2d1eed88bf146d",
+    "campaign-recovery/run-9.log": "716cfa3e3c993b4251c0da57847ffffb472c371dd6fe5fc50236e8f91bab41f4",
+    "campaign-recovery/settlement-7.json": "bf8be4600850eaf1b8d87d56250255dfc2ebd386cdb104d3b34cfda54f8c9b90",
+    "campaign-recovery/settlement-8.json": "98cb5992e7cbb430ab57ce6ccde5ee720585df75785405f6a9a7a4411cd15c8f",
+    "campaign-recovery/settlement-9.json": "5b5f2d3020da731b67253dc9d1f7be0332f4ad077406eb3af4b1e9ac910c35ac",
+    "campaign/campaign.json": "2122766d51da995025b26e2cff084d67671f81d54bd944b363c307b2daf0d9d6",
+    "comparisons/cpu-cache-objects-cold1-cold2.json": "ae5e015f9b96d703f960617726b0edcc3f706815e9cbcfe53fb1d1352f2288e3",
+    "comparisons/cpu-off-vs-on1-end65.json": "052feeb75b34a8f883d4ab2aaefcdb25fcbd66dea54f203fc1c17ba034d2f585",
+    "comparisons/cpu-off-vs-on1-end66.json": "6c1fb489b19e246a160e43ec07c9b07cd8a7923ed81d4de7c8f2b0013627a933",
+    "comparisons/cpu-off-vs-on1-pre.json": "9a5db5c7477ce904ccf32a5db43b1e726ad6a6bef3eaa6a62f5f5ca76d0dbb43",
+    "comparisons/cpu-on1-vs-on2-end65.json": "344dc16fb2cc15a94e641167cd7ccd788a8680619a4b4b03f107b26ce883a679",
+    "comparisons/cpu-on1-vs-on2-end66.json": "3c6b744861bbacbe00fafeb6d5c7ea7d1b3180e549c416e4c1caed7b2d643a4f",
+    "comparisons/cpu-on1-vs-on2-pre.json": "00eaa888e657de214b71d2d23e8ff98aef8e5b8d1717f5a5c40e135054788b3d",
+    "comparisons/cpu-on1-vs-w1-end65.json": "abbcb09d72191b813047d63f49e6462ac223adbe28bf50c478480a8788f2c836",
+    "comparisons/cpu-on1-vs-w1-end66.json": "0ba5e9e61d5b7e2e08c0a9cd6f6dd7aade7148987091c8d6630739f300b85999",
+    "comparisons/cpu-on1-vs-w2-end65.json": "4c1a95dad20c8a3309de411e3de918e71ee7908f5b8d44fd511584513486cf54",
+    "comparisons/cpu-on1-vs-w2-end66.json": "7fe981286650db4fce147c60c2991f5b2abbd99a9737b4a31170bfe1edc551a6",
+    "comparisons/cpu-on1pre-vs-w1post.json": "b9f6738e4857232e2998a4d3dfd0183c75fad01ce546e95cbd71f3e3be6caf25",
+    "comparisons/cpu-on1pre-vs-w2post.json": "dad25605e25d8aabc8468ea953b08ca16c0fd2510dd8549b4132538ef075bd38",
+    "comparisons/cpu-w1-vs-w2-end65.json": "c0e36ad9d5d76f38f50703a570a9258f3841358a912507cc258dc1aa5ee9a83e",
+    "comparisons/cpu-w1-vs-w2-end66.json": "6e88eed0ebfd444e305ebe8fa2c3e9f5e5b2bd3d369affbb82efad855431a669",
+    "comparisons/cpu-w1post-vs-w2post.json": "ee5d5a6a1c89ef97712176da575822f41049173a39eead7e8507b8ad0da69811",
+    "comparisons/metal-cache-objects-cold1-cold2.json": "c08631a222eb5f42e89464fc8dec04079429e4d3e973cdece77a6a29d9200787",
+    "comparisons/metal-off-vs-on1-end65.json": "b2521e5bb1319c9ada91ff040ecd15fc25c39ea9e50f28be407fc8b120d4fb14",
+    "comparisons/metal-off-vs-on1-end66.json": "20a911e78d77a708d257b21a3876b240f1f2319bd1d77121e768c367eb2b75f5",
+    "comparisons/metal-off-vs-on1-pre.json": "f5fb1febf681fbadbca022c3b5233f590041fbba820f0fdc17e89132380a23b9",
+    "comparisons/metal-on1-vs-on2-end65.json": "55ebfab32d2a701f74c158925799f14df68f915cbc6a5ea065ba96fa46045775",
+    "comparisons/metal-on1-vs-on2-end66.json": "28b976cfad4f9e9709bd781efdc0644339e5d06e46e0db80afd6338b1b1dd4f1",
+    "comparisons/metal-on1-vs-on2-pre.json": "00aeedb72cdc5c02f1484205127aa7a38164a5dfb83e9ac50678e8a24c82363c",
+    "comparisons/metal-on1-vs-w1-end65.json": "25beb702d2ef7b5b7519f56d5a779456b98a088b227297d05ae66945e914b429",
+    "comparisons/metal-on1-vs-w1-end66.json": "ae1c3160146723a2b94889233fa9faba66a10c4b09109f89aa84183d03a22aed",
+    "comparisons/metal-on1-vs-w2-end65.json": "0c1fd5b17d77858e5a6aebcf884863df1733e1bba4ca9e945dc3eb97e54cff5c",
+    "comparisons/metal-on1-vs-w2-end66.json": "47495e8e0f3979b17bc6b36a7781931fe4c3317e79a0e9b05d586fc7d80e098f",
+    "comparisons/metal-on1pre-vs-w1post.json": "e64e9e0f47e075e1db4c282213ff9066c8e225e9caec0b214f60d81b664ecf83",
+    "comparisons/metal-on1pre-vs-w2post.json": "53447c0b728f56e857fd4d33b4dca6e080db066093adb0a8b3f65183109df718",
+    "comparisons/metal-w1-vs-w2-end65.json": "3f6d957be6d7798ac9753095f2e66a22329e8ca9510e6a29a274480a6f4b216d",
+    "comparisons/metal-w1-vs-w2-end66.json": "0e6bcc3ca225f3d60cf7b8c6696db6a8eae665c05319b580a1f3dd642e063ef9",
+    "comparisons/metal-w1post-vs-w2post.json": "d39bd45209066bd5d6457fe11dfd689910e6694bcaf9fef545f1e19c497c1f16",
+    "prefix66.json": "a2216c5225438d0e5776a67e3d0cd99559079226f23df5ad37e3e9fd85b8ab2a",
+    "readiness.json": "eb2251889a4487465793ade9a17979ee24e205d0d7533a5bd2b5f8c4093c3f29",
+    "specs/r2r3a-cpu-cold-off.json": "f617e06e02a798de01580db310f4a66d806f7acfdd8f494a3d0a6f7b5c723ede",
+    "specs/r2r3a-cpu-cold-on-1.json": "bce343f66a52f6cc75b3e9fba7bdf13800204124bebeccd745c94d201c2e0ac3",
+    "specs/r2r3a-cpu-cold-on-2.json": "432c8284e81c34a7265cbdbfa035fe9a9df770a43694594172a458d0c4d85e14",
+    "specs/r2r3a-cpu-warm-on-1.json": "bc772be5e9acf947876f784696d618941481268fb2173b5a2ce0b4ff5c208c0b",
+    "specs/r2r3a-cpu-warm-on-2.json": "7cb67edf675097f362836a069a8d57e0462f368121c8d3b08e295a5910c5cf6b",
+    "specs/r2r3a-metal-cold-off.json": "0ac378e6f4ff2d1b858aae1a25ccb9ed92917031544dac2c645309f1954013a1",
+    "specs/r2r3a-metal-cold-on-1.json": "8ad2b7efec8ce967339075f5161ed77ac11692a6c6b9eafd7467c10eabc3c95e",
+    "specs/r2r3a-metal-cold-on-2.json": "7e5b65182407f13c0d852f21c329ea9e5fbbdda1391d22f332780debcc1615d9",
+    "specs/r2r3a-metal-warm-on-1.json": "c1c903875053802892fb6238ff9690c409ec8412be590f967f7b1d27f3db5065",
+    "specs/r2r3a-metal-warm-on-2.json": "2f29521456872bad4f48ff482b4b96b725b1345753e4494dd7734d86cbf0c371"
+  },
+  "base_commit": "0c6cca26",
+  "binaries": {
+    "cpu": {
+      "path": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-preparation-20261210/build-v3/qwen36-cache-diag-cpu",
+      "sha256": "3eca6be067460080d5d862ac96dc3a74f4f57ce0819f13c8469a961f1754f212"
+    },
+    "metal": {
+      "path": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-preparation-20261210/build-v3/qwen36-cache-diag-metal",
+      "sha256": "591cb8d1dec3d90b65e3cd8f807727dca18bb3dfe7e57e1fa000cd3ece488cbf"
+    }
+  },
+  "budget": {
+    "additional_controls": 0,
+    "historical_model_reruns": 0,
+    "new_model_launches": 3,
+    "rebuilds": 0,
+    "source_changes": 0,
+    "threshold_changes": 0
+  },
+  "evidence_root": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-phasefix-20261210",
+  "final_comparison_report_sha256": "286b1f1297c2a154f9f87752128a5df93e61835a6e01140b7a1f960313ae4670",
+  "final_ledger_sha256": "6e4279c3f9e43ebc54f5343aa6f09459ccac11de5a8f2488f8f69936f5ba9547",
+  "finalizer_binding": {
+    "arms": 10,
+    "comparisons": 32,
+    "readiness_contract": "r2r3a-ten-spec-readiness-v1",
+    "target_policy_contract": "relaxed-pressure-aware-target-v1"
+  },
+  "finalizer_exit_status": 0,
+  "outcome": "FINALIZED_SCOPED_PASS_PENDING_INDEPENDENT_FINAL_REVIEW",
+  "qualification": {
+    "historical_campaigns": {
+      "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-phasefix-20261210/campaign/campaign.json": {
+        "abort_reason": [
+          "accounting reconciliation failed"
+        ],
+        "failed_arm": "r2r3a-metal-cold-on-1",
+        "sha256": "2122766d51da995025b26e2cff084d67671f81d54bd944b363c307b2daf0d9d6"
+      },
+      "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-review-fixes-20261210/campaign-recovery/campaign.json": {
+        "abort_reason": [
+          "accounting reconciliation failed"
+        ],
+        "failed_arm": "r2r3a-cpu-cold-on-1",
+        "sha256": "800a930de119ffce7ba0214d19738f0a27355f1126a59a72cda88d970bc5805b"
+      },
+      "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-review-fixes-20261210/campaign/campaign.json": {
+        "abort_reason": [
+          "effective execution evidence failed"
+        ],
+        "failed_arm": "r2r3a-cpu-cold-off",
+        "sha256": "8647fa217facb8c77ea9520ca964f85f7c2bd02e30d993e7e21dbe34e09a0de1"
+      }
+    },
+    "qualification_log_sha256": "7086859de42247083360f53dbdec4677cc7b816d1457a62b7d3548ec6c3bbfa6",
+    "qualification_record_sha256": "74276f45ffa6ee67c451677dac82ea370c5b8c81a7865bc72e2a308358ae0b69",
+    "readiness_sha256": "eb2251889a4487465793ade9a17979ee24e205d0d7533a5bd2b5f8c4093c3f29",
+    "retained_integrity_sha256": "d9abcaa095b49370de1d75c002289e5cc02bf660301cb920a5498a660d676654"
+  },
+  "qualified_sources": {
+    "c/tools/c30e_e1_cache_accounting.py": "54e560bbea9b3edf2018f4164ad13d37097eea51773cbdfef0c2b34c0e22d12b",
+    "c/tools/c30e_e1_cache_compare.py": "b48c156c99693d228cb305673f7fc3328f5c7b052ce9775d590e33c4c1933532",
+    "c/tools/c30e_e1_cache_execution.py": "3fde632f1ebb8b5704ebb8f4baf6691d75710c7a94da8b466303c321c554dbfd",
+    "c/tools/c30e_e1_cache_runner.py": "e2f4e69c00af5af9ead408496eb415047fa1f45dea2dbd5c9c5175ed69d8431b",
+    "c/tools/c30e_e1_execution.py": "1fe066fae79554c5b135491398004b9f989d542a12505adc21dc4439f7a9cfcf",
+    "c/tools/c30e_e1_memory.py": "785c58fdadbe767bd9a50a9d915da0b3f2919ae5e863a89a53a796de49e89108",
+    "c/tools/c30e_e1_qual_capture.py": "caf60eb263dc79f7671caf9c1b4406f0ae569bd0843d3a0a829eb175f4d94cd1",
+    "c/tools/c30e_e1_resource_policy.py": "fe75c6925bcba687574e91e87db95948771ab84b0fc2d6b1bf577afb5d73ef99",
+    "c/tools/c30e_e1_supervised_runner.py": "479f8d87bd9a182d3311d6868307168164a9636c92c989832ddb3fcf2a0faa91",
+    "c/tools/c30e_e1_v3_recovery_control.py": "8347f0e4cbe9a4584840ad6aa23eff27c5d0b4c015074761defdaae733b1ff1c"
+  },
+  "readiness_sha256": "eb2251889a4487465793ade9a17979ee24e205d0d7533a5bd2b5f8c4093c3f29",
+  "reconfirmed_prior_artifacts": 89,
+  "resource_policy": {
+    "gate": {
+      "admission_free": 30,
+      "admission_swap": 4320,
+      "contract": "relaxed-pressure-aware-target-v1",
+      "dynamic_swap_limit": true,
+      "execution_free": 20,
+      "name": "relaxed-darwin-experimental-20261209",
+      "pre_admission_interval_s": 0.5,
+      "pre_admission_samples": 3,
+      "require_pressure_normal": true,
+      "scope": "current qualification host only; not a global or Apple-certified limit",
+      "stable_swap_delta_mib": 32,
+      "swap_growth": 300,
+      "swap_limit": 2900,
+      "swap_limit_cap": 4620,
+      "timeout": 120,
+      "warn_sustained_ns": 5000000000
+    },
+    "name": "relaxed-darwin-experimental-20261209",
+    "native_observation": {
+      "available": true,
+      "state": "normal"
+    },
+    "pre_admission": {
+      "baseline_swap_mib": 0.0,
+      "interval_s": 0.5,
+      "ok": true,
+      "pressure_ok": true,
+      "pressure_states": [
+        "normal",
+        "normal",
+        "normal"
+      ],
+      "sample_count": 3,
+      "samples": [
+        {
+          "compressed_bytes": 1779040256,
+          "compressor_uncompressed_pages": 280429,
+          "free": 76,
+          "pageins": 7285319,
+          "pageouts": 2469,
+          "pressure_level": 1,
+          "swap": 0.0,
+          "swap_bytes": 0
+        },
+        {
+          "compressed_bytes": 1779040256,
+          "compressor_uncompressed_pages": 280429,
+          "free": 76,
+          "pageins": 7285319,
+          "pageouts": 2469,
+          "pressure_level": 1,
+          "swap": 0.0,
+          "swap_bytes": 0
+        },
+        {
+          "compressed_bytes": 1779040256,
+          "compressor_uncompressed_pages": 280429,
+          "free": 76,
+          "pageins": 7285319,
+          "pageouts": 2469,
+          "pressure_level": 1,
+          "swap": 0.0,
+          "swap_bytes": 0
+        }
+      ],
+      "stable": true,
+      "swap_delta_mib": 0.0
+    }
+  },
+  "settlements": [
+    {
+      "comparison_count": 23,
+      "exit_status": 0,
+      "ledger_sha256": "04cd5984b9b6c1ef74e1840ee9c7dd7a2016ab031d34e454b3e49acb8f83509d",
+      "run_id": "r2r3a-metal-cold-on-2",
+      "runner_log_sha256": "9261b6b73910e901d62dc40e019721b6269406656184538198c0da7deec826f1"
+    },
+    {
+      "comparison_count": 26,
+      "exit_status": 0,
+      "ledger_sha256": "80a46ca81ee3f5b5c6fd43bd785e1e4030e11c506247723651172d427468e4cc",
+      "run_id": "r2r3a-metal-warm-on-1",
+      "runner_log_sha256": "7733552d7a2d8aaea9ce825b222723181372b4c9863a3188bd2d1eed88bf146d"
+    },
+    {
+      "comparison_count": 32,
+      "exit_status": 0,
+      "ledger_sha256": "6e4279c3f9e43ebc54f5343aa6f09459ccac11de5a8f2488f8f69936f5ba9547",
+      "run_id": "r2r3a-metal-warm-on-2",
+      "runner_log_sha256": "716cfa3e3c993b4251c0da57847ffffb472c371dd6fe5fc50236e8f91bab41f4"
+    }
+  ],
+  "snapshot_digest": "0c6e0b701d788296a36aa911a202e4ada1575f6eeb6bd9c2ce40bb865f2c2b93"
+}
