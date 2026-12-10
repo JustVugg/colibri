@@ -67,6 +67,16 @@ and proposed-execution descriptions retained below:
   documented there; R3a ON-arm accounting, warm restoration, Metal arms
   and all comparisons still require new execution. Zero arms executed
   under v3; E1 remains unqualified.
+- [R2/R3a V3 harness fixes and control](C30E_E1_R2R3A_V3_HARNESS_FIXES_20261210.json):
+  V3 readiness anchor and the authoritative CPU MoE call-count relation
+  (`pre_moe_calls == 2*pre_moe_hold_calls`, Metal bypass only with positive
+  execution evidence); 13/13 focused model-free checks passed.
+- [R2/R3a V3 execution result](C30E_E1_R2R3A_V3_RESULTS_20261210.json):
+  ten-arm V3 campaign stopped at the first mandatory failure (arm 6,
+  metal cold_on_1: `mode_region_call_relations` — inner pre_moe count
+  3496 vs 2*hold 6798). Six valid arms and 16 all-equal CPU comparisons
+  retained; three Metal arms unexecuted; not finalized. E1 remains
+  unqualified pending independent review.
 
 ### Current eight-row acceptance matrix
 

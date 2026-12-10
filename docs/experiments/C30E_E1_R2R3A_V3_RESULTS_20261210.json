@@ -1,0 +1,151 @@
+{
+  "E1_qualified": false,
+  "artifacts_sha256": {
+    "arms/r2r3a-cpu-cold-off/arm.log": "463b44d882fc54e181af6fdc85da9468e9b4c170d0ac0c9faa92018d1a6ec698",
+    "arms/r2r3a-cpu-cold-off/manifest.json": "c0f2156c6154ca752987cf275467304c0bbbdda4d4df12270f529517d2b31de3",
+    "arms/r2r3a-cpu-cold-off/memory.jsonl": "da589266ce33b2a5679a21857aaef3ad211a88d7a8bc0e79d6ffe283a6981d2c",
+    "arms/r2r3a-cpu-cold-off/verdict.json": "c0f2156c6154ca752987cf275467304c0bbbdda4d4df12270f529517d2b31de3",
+    "arms/r2r3a-cpu-cold-on-1/arm.log": "c0836e06e420fe4aa491df5ba9154265de85b51330b9bb168ee13b8ad820ea84",
+    "arms/r2r3a-cpu-cold-on-1/manifest.json": "e9dc8fcb8bc6cba41421461714535a5c161190e5140b9b07926b97147fd5c4f3",
+    "arms/r2r3a-cpu-cold-on-1/memory.jsonl": "d76ed64cfca7ce337fa13b04d08b0626c9e420742a32aae2cefe6dbe40bfe8c4",
+    "arms/r2r3a-cpu-cold-on-1/verdict.json": "e9dc8fcb8bc6cba41421461714535a5c161190e5140b9b07926b97147fd5c4f3",
+    "arms/r2r3a-cpu-cold-on-2/arm.log": "15c9f28b1e3ec286e9db65e17fa0cc3cf6e35275d54b91b1b14f8725cb8867aa",
+    "arms/r2r3a-cpu-cold-on-2/manifest.json": "4b0567c55c418947961cdaca011b8f4da38525ea447f152845618425e079cd05",
+    "arms/r2r3a-cpu-cold-on-2/memory.jsonl": "81438500863af62e60535a7f0c76e8b6ad24a2f798326da587b856d63c3ffcfa",
+    "arms/r2r3a-cpu-cold-on-2/verdict.json": "4b0567c55c418947961cdaca011b8f4da38525ea447f152845618425e079cd05",
+    "arms/r2r3a-cpu-warm-on-1/arm.log": "1aff40f8d0d26b214bc1427d8eba0b60308400a17b3a8d7762641c3a07cbdc7b",
+    "arms/r2r3a-cpu-warm-on-1/manifest.json": "b6a49f5fa3708d615e482d9745184b4443026b552475d12bfae72b6f6122dc3e",
+    "arms/r2r3a-cpu-warm-on-1/memory.jsonl": "af4e7cb1426debede507e08afaaabcc40163f4f54d80705655d1516144da342d",
+    "arms/r2r3a-cpu-warm-on-1/verdict.json": "b6a49f5fa3708d615e482d9745184b4443026b552475d12bfae72b6f6122dc3e",
+    "arms/r2r3a-cpu-warm-on-2/arm.log": "0609a34e315f3f637a3c58c7cb3c9869c648237e47437724f2de96b3d1e8f100",
+    "arms/r2r3a-cpu-warm-on-2/manifest.json": "5c63b362195f517b5c09753e283ffa47dca276f9d7746aa988e9e6b7363c561d",
+    "arms/r2r3a-cpu-warm-on-2/memory.jsonl": "f02c24791b89c504994ac7bfecea55992a90e7b2f499e80f01e81e872d96674c",
+    "arms/r2r3a-cpu-warm-on-2/verdict.json": "5c63b362195f517b5c09753e283ffa47dca276f9d7746aa988e9e6b7363c561d",
+    "arms/r2r3a-metal-cold-off/arm.log": "553f0cf0ed10ed1cd02bd66483e53c664a72abf52db1b99cdd9d74ed5fcfbb49",
+    "arms/r2r3a-metal-cold-off/manifest.json": "3abbd67b4a724f53580dc37ee9be3bc90b49c0f88fad456c8e3d4087342e352b",
+    "arms/r2r3a-metal-cold-off/memory.jsonl": "1a0dbcf00b872cfb029d94ad67c282084b85a067ea1d169d15d82052be9b1365",
+    "arms/r2r3a-metal-cold-off/verdict.json": "3abbd67b4a724f53580dc37ee9be3bc90b49c0f88fad456c8e3d4087342e352b",
+    "arms/r2r3a-metal-cold-on-1/arm.log": "73b0e893fab4682b3c95fb93ddf38c2199ab9c252fe8eeac0d4cc898038350f6",
+    "arms/r2r3a-metal-cold-on-1/manifest.json": "eca6c2b1ec0445ceea3c31710d78561234499a0a1d34acb4e741d401879cd5ae",
+    "arms/r2r3a-metal-cold-on-1/memory.jsonl": "f318965afbc1ea6168ffe27b37e1efcc020fac61b7aec5fbfeda2f45aff312ad",
+    "arms/r2r3a-metal-cold-on-1/verdict.json": "eca6c2b1ec0445ceea3c31710d78561234499a0a1d34acb4e741d401879cd5ae",
+    "campaign/campaign.json": "2122766d51da995025b26e2cff084d67671f81d54bd944b363c307b2daf0d9d6",
+    "comparisons/cpu-cache-objects-cold1-cold2.json": "ae5e015f9b96d703f960617726b0edcc3f706815e9cbcfe53fb1d1352f2288e3",
+    "comparisons/cpu-off-vs-on1-end65.json": "052feeb75b34a8f883d4ab2aaefcdb25fcbd66dea54f203fc1c17ba034d2f585",
+    "comparisons/cpu-off-vs-on1-end66.json": "6c1fb489b19e246a160e43ec07c9b07cd8a7923ed81d4de7c8f2b0013627a933",
+    "comparisons/cpu-off-vs-on1-pre.json": "9a5db5c7477ce904ccf32a5db43b1e726ad6a6bef3eaa6a62f5f5ca76d0dbb43",
+    "comparisons/cpu-on1-vs-on2-end65.json": "344dc16fb2cc15a94e641167cd7ccd788a8680619a4b4b03f107b26ce883a679",
+    "comparisons/cpu-on1-vs-on2-end66.json": "3c6b744861bbacbe00fafeb6d5c7ea7d1b3180e549c416e4c1caed7b2d643a4f",
+    "comparisons/cpu-on1-vs-on2-pre.json": "00eaa888e657de214b71d2d23e8ff98aef8e5b8d1717f5a5c40e135054788b3d",
+    "comparisons/cpu-on1-vs-w1-end65.json": "abbcb09d72191b813047d63f49e6462ac223adbe28bf50c478480a8788f2c836",
+    "comparisons/cpu-on1-vs-w1-end66.json": "0ba5e9e61d5b7e2e08c0a9cd6f6dd7aade7148987091c8d6630739f300b85999",
+    "comparisons/cpu-on1-vs-w2-end65.json": "4c1a95dad20c8a3309de411e3de918e71ee7908f5b8d44fd511584513486cf54",
+    "comparisons/cpu-on1-vs-w2-end66.json": "7fe981286650db4fce147c60c2991f5b2abbd99a9737b4a31170bfe1edc551a6",
+    "comparisons/cpu-on1pre-vs-w1post.json": "b9f6738e4857232e2998a4d3dfd0183c75fad01ce546e95cbd71f3e3be6caf25",
+    "comparisons/cpu-on1pre-vs-w2post.json": "dad25605e25d8aabc8468ea953b08ca16c0fd2510dd8549b4132538ef075bd38",
+    "comparisons/cpu-w1-vs-w2-end65.json": "c0e36ad9d5d76f38f50703a570a9258f3841358a912507cc258dc1aa5ee9a83e",
+    "comparisons/cpu-w1-vs-w2-end66.json": "6e88eed0ebfd444e305ebe8fa2c3e9f5e5b2bd3d369affbb82efad855431a669",
+    "comparisons/cpu-w1post-vs-w2post.json": "ee5d5a6a1c89ef97712176da575822f41049173a39eead7e8507b8ad0da69811",
+    "readiness.json": "eb2251889a4487465793ade9a17979ee24e205d0d7533a5bd2b5f8c4093c3f29"
+  },
+  "authority": "Authorized V3 R2/R3a execution (2026-12-10): ten arms, hard stop on first mandatory failure; no retry/repair/rebuild/another campaign.",
+  "base_commit": "e0bd4e5a",
+  "binaries": {
+    "cpu": "3eca6be067460080d5d862ac96dc3a74f4f57ce0819f13c8469a961f1754f212",
+    "metal": "591cb8d1dec3d90b65e3cd8f807727dca18bb3dfe7e57e1fa000cd3ece488cbf"
+  },
+  "budget": {
+    "c_source_changes": 0,
+    "diagnostic_rebuilds": 0,
+    "focused_controls": 1,
+    "historical_reruns": 0,
+    "target_launches": 7
+  },
+  "comparisons_all_equal": true,
+  "comparisons_completed": 16,
+  "comparisons_not_due": 16,
+  "failure": {
+    "capture_complete": {
+      "end65": true,
+      "end66": true,
+      "pre": true
+    },
+    "detail": "Metal inner pre_moe calls=3496 vs 2*pre_moe_hold=6798 (not the CPU 2x relation); instrumented Metal path books 3399 holds and 3496 inner matmul ops. Coverage/counts clean; effective execution qualified. Genuine Metal applicability relationship mismatch, not a control weakness.",
+    "execution_qualified": true,
+    "failed_checks": [
+      "mode_region_call_relations"
+    ],
+    "ledger_aborted": true,
+    "order": 6,
+    "problems": [
+      "accounting reconciliation failed"
+    ],
+    "run_id": "r2r3a-metal-cold-on-1"
+  },
+  "finalized": false,
+  "historical_preserved": {
+    "original_ledger_sha256": "8647fa217facb8c77ea9520ca964f85f7c2bd02e30d993e7e21dbe34e09a0de1",
+    "recovery_ledger_sha256": "800a930de119ffce7ba0214d19738f0a27355f1126a59a72cda88d970bc5805b",
+    "v2_cold-off_verdict_sha256": "d35779d581bf08dbfedba32c0e95b403672298ed24e420e9f6708052f3e5bc67",
+    "v2_cold-on-1_verdict_sha256": "68727c3f96cfc4e2e28ba5dda1e6e38fba889ea2578fadc8ae47015115fe9cd5"
+  },
+  "launches_consumed": 7,
+  "next_step": "independent review; no retry/repair under this authorization; E1 remains unqualified pending final scope dispositions",
+  "outcome": "STOPPED_FIRST_MANDATORY_FAILURE",
+  "per_arm": [
+    {
+      "run_id": "r2r3a-cpu-cold-off",
+      "status": "valid",
+      "verdict_sha256": "c0f2156c6154ca752987cf275467304c0bbbdda4d4df12270f529517d2b31de3"
+    },
+    {
+      "run_id": "r2r3a-cpu-cold-on-1",
+      "status": "valid",
+      "verdict_sha256": "e9dc8fcb8bc6cba41421461714535a5c161190e5140b9b07926b97147fd5c4f3"
+    },
+    {
+      "run_id": "r2r3a-cpu-cold-on-2",
+      "status": "valid",
+      "verdict_sha256": "4b0567c55c418947961cdaca011b8f4da38525ea447f152845618425e079cd05"
+    },
+    {
+      "run_id": "r2r3a-cpu-warm-on-1",
+      "status": "valid",
+      "verdict_sha256": "b6a49f5fa3708d615e482d9745184b4443026b552475d12bfae72b6f6122dc3e"
+    },
+    {
+      "run_id": "r2r3a-cpu-warm-on-2",
+      "status": "valid",
+      "verdict_sha256": "5c63b362195f517b5c09753e283ffa47dca276f9d7746aa988e9e6b7363c561d"
+    },
+    {
+      "run_id": "r2r3a-metal-cold-off",
+      "status": "valid",
+      "verdict_sha256": "3abbd67b4a724f53580dc37ee9be3bc90b49c0f88fad456c8e3d4087342e352b"
+    },
+    {
+      "run_id": "r2r3a-metal-cold-on-1",
+      "status": "invalid",
+      "verdict_sha256": "eca6c2b1ec0445ceea3c31710d78561234499a0a1d34acb4e741d401879cd5ae"
+    }
+  ],
+  "pre_admission": {
+    "anchor_ok": true,
+    "binary_hashes_match": true,
+    "fresh_campaign": true,
+    "historical_campaigns_unchanged": true,
+    "no_stale_processes": true,
+    "swap_mib": 0
+  },
+  "readiness": {
+    "approved_sha256": "eb2251889a4487465793ade9a17979ee24e205d0d7533a5bd2b5f8c4093c3f29",
+    "path": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-phasefix-20261210/readiness.json",
+    "sha256": "eb2251889a4487465793ade9a17979ee24e205d0d7533a5bd2b5f8c4093c3f29"
+  },
+  "remaining_unexecuted": [
+    "r2r3a-metal-cold-on-2",
+    "r2r3a-metal-warm-on-1",
+    "r2r3a-metal-warm-on-2"
+  ],
+  "valid_arms": 6
+}
