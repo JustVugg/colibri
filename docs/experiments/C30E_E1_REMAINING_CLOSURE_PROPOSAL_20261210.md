@@ -36,6 +36,27 @@ refusing unauthorized-run gate — see the
 [R2/R3a readiness record](C30E_E1_R2R3A_READINESS_20261210.json).
 Execution of any arm remains unauthorized pending independent review.
 
+**R2/R3a review corrections (2026-12-10):** independent review confirmed six
+harness defects; all were corrected without changing inference mathematics,
+thresholds or historical evidence. `run_arm` now refuses to spawn on any
+pre-launch problem and binds freshness/ownership/identity/aggregate-storage;
+the approved relaxed pressure-aware target contract is frozen explicitly
+(strict selection and native WARN/CRITICAL cannot be bypassed) with the
+existing observer/process/device-error stop mechanisms; effective execution
+requires CPU exclusion, Metal conservation and cold-prefill gathered D3,
+complete teardown markers and real continuation events, never an IQ2 marker
+alone, and warm hits cannot claim skipped prefill execution; accounting has
+mandatory region coverage and expected counts with a closed Metal-bypass
+allowlist (old tolerances unchanged); all 32 comparisons run immediately when
+their second artifact is valid and stop the campaign on any mismatch, with
+finalization requiring ten hash-bound arms; execution is bound to the reviewed
+ten-spec manifest and exact order. The compile-gated teardown marker required
+rebuilt isolated diagnostic binaries (ordinary preprocessed source still
+byte-identical to baseline `9564cedb`). Model-free negative controls v11 are
+valid (earlier failed iterations preserved) — see the
+[R2/R3a review-correction readiness record](C30E_E1_R2R3A_READINESS_V2_20261210.json).
+No target arm has been executed; E1 remains unqualified.
+
 The [current ledger](C30E_E1_FINAL_ACCEPTANCE_PROPOSAL.md) and
 [offline applicability review](C30E_E1_OFFLINE_CLOSURE_REVIEW_20261210.md)
 define what is already answered. V5's 12 arms and P2's accepted eight entries

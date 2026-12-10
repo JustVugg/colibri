@@ -1,0 +1,294 @@
+{
+  "E1_qualified": false,
+  "artifacts_sha256": {
+    "r2-r3a-preparation-20261210/build-v2/result.json": "cc13454ae36b704e3fa131e2391bf2e6bdfe2728be6098d97fafc0321e6d2bf4",
+    "r2-r3a-preparation-20261210/controls-v11/result.json": "59a0a1d0ff61fe27b4b9410c0ff65109c402ce272684bd56cf131223b8d7b726",
+    "r2-r3a-review-fixes-20261210/prefix66.json": "a2216c5225438d0e5776a67e3d0cd99559079226f23df5ad37e3e9fd85b8ab2a",
+    "r2-r3a-review-fixes-20261210/readiness.json": "5e33e71e3170d4d215f115c4dd13b513d62fbee72a97405df0ffb1cbee868bdf"
+  },
+  "authority": "R2/R3a preparation review corrections (2026-12-10): focused harness fixes and model-free negative controls only. No full-model launch, inference-math change, threshold change, historical rerun or broader investigation. Stop for independent review before any target execution.",
+  "base_commit": "81d8d769",
+  "controls": {
+    "superseded_model_free_runs": "controls-v1 (historical regex failure), v2 (original valid), v3-v10 (failed harness iterations during these corrections) preserved under r2-r3a-preparation-20261210; v11 is the single valid correction control.",
+    "v11": {
+      "base_git_head": "aa915aa87ea108a9540d59528a775fc7ad882447",
+      "result_sha256": "59a0a1d0ff61fe27b4b9410c0ff65109c402ce272684bd56cf131223b8d7b726",
+      "sections": [
+        "synthetic post-restore capture and refusal guard",
+        "comparator exactness + one-byte negative control",
+        "accounting regions/counts/serial with Metal bypass negatives",
+        "spec validation and unauthorized-run refusal",
+        "prelaunch gate (no process on failure; sentinel control)",
+        "relaxed target policy freeze (strict/WARN/CRITICAL/failed-admission negatives)",
+        "synthetic execution evidence (CPU exclusion, conservation, D3, warm no-prefill, missing teardown, device error, marker-only)",
+        "readiness/finalize (hash mutations, order, missing arms/comparisons)"
+      ],
+      "valid": true
+    }
+  },
+  "correction_commit": "aa915aa8",
+  "diagnostic_binaries": {
+    "build_record_sha256": "cc13454ae36b704e3fa131e2391bf2e6bdfe2728be6098d97fafc0321e6d2bf4",
+    "cpu": {
+      "path": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-preparation-20261210/build-v2/qwen36-cache-diag-cpu",
+      "sha256": "1df2e5d7d8ceaeea16a02daf6f2efd139007dbcfbaaa01091805329a31a5ece1"
+    },
+    "defines": [
+      "C30E_FIRST_DIVERGENCE",
+      "C30E_CACHE_QUAL"
+    ],
+    "git_head": "aa915aa87ea108a9540d59528a775fc7ad882447",
+    "isolation_controls": {
+      "all_build_steps_ok": true,
+      "cpu_isolation_no_capture": true,
+      "metal_isolation_no_capture": true,
+      "no_stale_after": true,
+      "ordinary_preprocess_identical": true
+    },
+    "metal": {
+      "path": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-preparation-20261210/build-v2/qwen36-cache-diag-metal",
+      "sha256": "2cd04f0ff720adf73fa80a00ce0e1dca323e4d5aee2ba349cd96fe4a8f5a5ff5"
+    },
+    "ordinary_preprocess_identical_to_9564cedb": true
+  },
+  "execution_readiness": {
+    "comparisons_defined": 32,
+    "next_step": "independent review; execution requires separate authorization naming these ten reviewed specs",
+    "specs_validated": 10,
+    "target_arms_executed": 0,
+    "unauthorized_run_refused": true
+  },
+  "gates": {
+    "campaign": "campaign_decision/lock/ledger imported unchanged from the supervised runner",
+    "ownership": "run_monitored with owned process group, device-error stop_on_log, observer cleanup verification, stale-process proofs, exact env allowlists",
+    "target": "relaxed pressure-aware contract frozen once per campaign and reused unchanged"
+  },
+  "model_launches": 0,
+  "not_claimed": [
+    "any target arm execution, restored-cache result or candidate C30d runtime pass",
+    "independent proof of production caller cold-reset ordering from the diagnostic mirror",
+    "maximum/upper-context behaviour (R4 deferred)",
+    "repetition of R1, R3b, V5 or P2",
+    "new numerical tolerance or full-model reference implementation"
+  ],
+  "readiness": {
+    "arms": [
+      {
+        "arm": "cpu",
+        "env_sha256": "a373ca09ad73f1d2054f444eaf56452acb41c670ec4572d286912c2e8ff81194",
+        "kind": "cold_off",
+        "order": 0,
+        "run_id": "r2r3a-cpu-cold-off",
+        "spec": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-review-fixes-20261210/specs/r2r3a-cpu-cold-off.json",
+        "spec_sha256": "fec65234dd1db239af739f01c7d3a62c7b7a194fb51f55400214ca7546899739"
+      },
+      {
+        "arm": "cpu",
+        "env_sha256": "8eed976c557bfae7c2fd038139094803dade68adbc736f7cd9b0590b78a52fde",
+        "kind": "cold_on",
+        "order": 1,
+        "run_id": "r2r3a-cpu-cold-on-1",
+        "spec": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-review-fixes-20261210/specs/r2r3a-cpu-cold-on-1.json",
+        "spec_sha256": "18f8c539944ed66226e5f843a3c9b2bd917c9faf9756a96e3eb3b343fe349bb1"
+      },
+      {
+        "arm": "cpu",
+        "env_sha256": "03e3669722584ec37fad51c50c1e3d523f36743908e6c62888b32a17805ef9a5",
+        "kind": "cold_on",
+        "order": 2,
+        "run_id": "r2r3a-cpu-cold-on-2",
+        "spec": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-review-fixes-20261210/specs/r2r3a-cpu-cold-on-2.json",
+        "spec_sha256": "3e5eae2ecf5a8a080000e98675cf8d1b9205156ef8f452a6b921a35aa8481e28"
+      },
+      {
+        "arm": "cpu",
+        "env_sha256": "69795aac278b589986675eb3e7e87d4b593f09d933142bc015ce1a07a89b69b5",
+        "kind": "warm_on",
+        "order": 3,
+        "run_id": "r2r3a-cpu-warm-on-1",
+        "spec": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-review-fixes-20261210/specs/r2r3a-cpu-warm-on-1.json",
+        "spec_sha256": "d569d8704ec2e24376c5a8dc11a40267f0c1db0af63abb6f313fa7f685a56aba"
+      },
+      {
+        "arm": "cpu",
+        "env_sha256": "611384031c141b22e8b4a7c8efa788fb9d8aa77bc1c2db2e9562e1a5f7e28160",
+        "kind": "warm_on",
+        "order": 4,
+        "run_id": "r2r3a-cpu-warm-on-2",
+        "spec": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-review-fixes-20261210/specs/r2r3a-cpu-warm-on-2.json",
+        "spec_sha256": "8197ad1400005a9a6322dde8f61c95363fe27ab65fd1bcfe744a43d568f70c25"
+      },
+      {
+        "arm": "metal",
+        "env_sha256": "8262f47c034cccd7c1df7e996402676c301db793e03dce6130f0952b26190fed",
+        "kind": "cold_off",
+        "order": 5,
+        "run_id": "r2r3a-metal-cold-off",
+        "spec": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-review-fixes-20261210/specs/r2r3a-metal-cold-off.json",
+        "spec_sha256": "495283987cf58a69297d1c094983df97e5d4acf8963289096dc31e3ff66186e3"
+      },
+      {
+        "arm": "metal",
+        "env_sha256": "b8a634ccc40cc6cda3f1e9499c555b8009b99edad4907fae3289c029b1a5afc4",
+        "kind": "cold_on",
+        "order": 6,
+        "run_id": "r2r3a-metal-cold-on-1",
+        "spec": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-review-fixes-20261210/specs/r2r3a-metal-cold-on-1.json",
+        "spec_sha256": "9cdebf3aaa017a215b4db8fe43661434e8cecc05701bd50f77e48ee1c1f0033e"
+      },
+      {
+        "arm": "metal",
+        "env_sha256": "2a9804e6a44a104c0c2b01d46696fe63695d0518d7ee007bc7b31c4c9a91fb16",
+        "kind": "cold_on",
+        "order": 7,
+        "run_id": "r2r3a-metal-cold-on-2",
+        "spec": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-review-fixes-20261210/specs/r2r3a-metal-cold-on-2.json",
+        "spec_sha256": "030bb24ae534882de3672817e05186a6c12f056d239b3c89097a3f40dfb4e553"
+      },
+      {
+        "arm": "metal",
+        "env_sha256": "c0726193842b16a42d5c706c785b41aff8f04beb16b1a7026cc5374fbcf26a70",
+        "kind": "warm_on",
+        "order": 8,
+        "run_id": "r2r3a-metal-warm-on-1",
+        "spec": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-review-fixes-20261210/specs/r2r3a-metal-warm-on-1.json",
+        "spec_sha256": "0b9b468e8a2e55fd9b04f7910fa03e551bfb83f0ee5048bc664a992135c7c8e9"
+      },
+      {
+        "arm": "metal",
+        "env_sha256": "318f12fd2e6b1b6c022f8dc59b70e2be310ea740c559793e2d40a8d4b816f11f",
+        "kind": "warm_on",
+        "order": 9,
+        "run_id": "r2r3a-metal-warm-on-2",
+        "spec": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-review-fixes-20261210/specs/r2r3a-metal-warm-on-2.json",
+        "spec_sha256": "3dff1219be1e789bc1de14d6afd0ce13261b4579176fe837207abf41c8aaef35"
+      }
+    ],
+    "campaign_id": "r2r3a-20261210",
+    "capture_expected_bytes": {
+      "end65": 68256612,
+      "end66": 68278052,
+      "post": 68230944,
+      "pre": 68517664
+    },
+    "comparison_labels": [
+      "cpu-off-vs-on1-pre",
+      "cpu-on1-vs-on2-pre",
+      "cpu-on1pre-vs-w1post",
+      "cpu-on1pre-vs-w2post",
+      "cpu-w1post-vs-w2post",
+      "cpu-off-vs-on1-end65",
+      "cpu-on1-vs-on2-end65",
+      "cpu-on1-vs-w1-end65",
+      "cpu-on1-vs-w2-end65",
+      "cpu-w1-vs-w2-end65",
+      "cpu-off-vs-on1-end66",
+      "cpu-on1-vs-on2-end66",
+      "cpu-on1-vs-w1-end66",
+      "cpu-on1-vs-w2-end66",
+      "cpu-w1-vs-w2-end66",
+      "cpu-cache-objects-cold1-cold2",
+      "metal-off-vs-on1-pre",
+      "metal-on1-vs-on2-pre",
+      "metal-on1pre-vs-w1post",
+      "metal-on1pre-vs-w2post",
+      "metal-w1post-vs-w2post",
+      "metal-off-vs-on1-end65",
+      "metal-on1-vs-on2-end65",
+      "metal-on1-vs-w1-end65",
+      "metal-on1-vs-w2-end65",
+      "metal-w1-vs-w2-end65",
+      "metal-off-vs-on1-end66",
+      "metal-on1-vs-on2-end66",
+      "metal-on1-vs-w1-end66",
+      "metal-on1-vs-w2-end66",
+      "metal-w1-vs-w2-end66",
+      "metal-cache-objects-cold1-cold2"
+    ],
+    "evidence_root": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-review-fixes-20261210",
+    "order": [
+      {
+        "arm": "cpu",
+        "kind": "cold_off",
+        "order": 0,
+        "run_id": "r2r3a-cpu-cold-off"
+      },
+      {
+        "arm": "cpu",
+        "kind": "cold_on",
+        "order": 1,
+        "run_id": "r2r3a-cpu-cold-on-1"
+      },
+      {
+        "arm": "cpu",
+        "kind": "cold_on",
+        "order": 2,
+        "run_id": "r2r3a-cpu-cold-on-2"
+      },
+      {
+        "arm": "cpu",
+        "kind": "warm_on",
+        "order": 3,
+        "run_id": "r2r3a-cpu-warm-on-1"
+      },
+      {
+        "arm": "cpu",
+        "kind": "warm_on",
+        "order": 4,
+        "run_id": "r2r3a-cpu-warm-on-2"
+      },
+      {
+        "arm": "metal",
+        "kind": "cold_off",
+        "order": 5,
+        "run_id": "r2r3a-metal-cold-off"
+      },
+      {
+        "arm": "metal",
+        "kind": "cold_on",
+        "order": 6,
+        "run_id": "r2r3a-metal-cold-on-1"
+      },
+      {
+        "arm": "metal",
+        "kind": "cold_on",
+        "order": 7,
+        "run_id": "r2r3a-metal-cold-on-2"
+      },
+      {
+        "arm": "metal",
+        "kind": "warm_on",
+        "order": 8,
+        "run_id": "r2r3a-metal-warm-on-1"
+      },
+      {
+        "arm": "metal",
+        "kind": "warm_on",
+        "order": 9,
+        "run_id": "r2r3a-metal-warm-on-2"
+      }
+    ],
+    "path": "/Users/creemac/colibri/c30e-e1-evidence/r2-r3a-review-fixes-20261210/readiness.json",
+    "prefix193_sha256": "107c632290582e986813b332b1b18b68321a6b4bbd5fcea5dbb1d1bdc2e91821",
+    "prefix66_sha256": "a2216c5225438d0e5776a67e3d0cd99559079226f23df5ad37e3e9fd85b8ab2a",
+    "readiness_contract": "r2r3a-ten-spec-readiness-v1",
+    "sha256": "5e33e71e3170d4d215f115c4dd13b513d62fbee72a97405df0ffb1cbee868bdf",
+    "snapshot": "/Users/creemac/colibri/c30e-e1-evidence/target-matrix-20261209-synthetic-p2-v1/snapshot",
+    "snapshot_sha256": "0c6e0b701d788296a36aa911a202e4ada1575f6eeb6bd9c2ce40bb865f2c2b93",
+    "storage_estimate_bytes": {
+      "per_arm_all_four_captures": 273283272,
+      "ten_arms_worst_case": 2732832720
+    },
+    "target_policy_contract": "relaxed-pressure-aware-target-v1"
+  },
+  "review_corrections": {
+    "1_prelaunch_gate": "run_arm computes all pre-launch problems (fresh evidence dir, fresh capture paths, bound binary/snapshot/prefix and ten-spec storage budget, cache ownership including warm object hash bound to the cold-on-1 manifest, stale processes) and returns before run_monitored; verdict records engine_started=false.",
+    "2_relaxed_target_contract": "freeze_target_policy explicitly freezes the approved relaxed pressure-aware target gate (require_pressure_normal, both native mechanisms, stable pre-admission, baseline-derived swap ceiling, source hash and source-bound contract). resolve_campaign_policy/strict select is never used in the run path, so native WARN/CRITICAL cannot be bypassed. run_monitored receives device_error_line as stop_on_log; observer_cleanup_problem and owned-process cleanup are mandatory.",
+    "3_effective_execution": "New c30e_e1_cache_execution.evidence validates complete phase markers (now including teardown), CPU exclusion, Metal registration/dispatch/fallback reconciliation, SUBMITTED=COMPLETED=PUBLISHED=CONSUMED=GPU conservation, positive gathered D3 for cold Metal prefill and fixed continuation events. Warm hits require restore events and no prefill markers/units/D3; an IQ2 report marker alone is insufficient; device errors invalidate.",
+    "4_accounting_coverage": "Explicit required-region sets and expected counts (one 64-token prefill, two S=1 continuations) fail when regions are missing; fixed bypass allowlist for batched-prefill DeltaNet, the S==1 generic fallback and Metal IQ2 inner/gu/down bypasses (the last only with positive execution evidence). Old EPS=1e-6, serial 1e-5/1e-9 rules and residual rules unchanged; 57-assertion disposition enumeration preserved.",
+    "5_immediate_comparisons": "The closed 32-pair comparison set runs as soon as each second artifact is settled in the campaign ledger (off/on, cold1/cold2 repeatability, cold/restored, warm1/warm2, cache objects), aborts before the next launch on any mismatch; finalize requires ten valid hash-bound arms, all 32 hash-bound comparison reports and the frozen policy contract.",
+    "6_manifest_binding": "run/finalize load the reviewed ten-spec readiness manifest, verify contract, exact order, per-arm spec path/hash/env hash and binary/snapshot/prefix/storage identities; the supplied spec must be that artifact. Global order is enforced independently of per-arm dependencies.",
+    "phase_markers": "Diagnostic driver now emits teardown before returning from the C30E_CACHE_QUAL path; the mirrored cold-reset branch still does not independently prove the production caller's complete ordering."
+  },
+  "target_arms_executed": 0
+}

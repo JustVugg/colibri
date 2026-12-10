@@ -24,9 +24,16 @@ and proposed-execution descriptions retained below:
   (v1 harness failure preserved, v2 valid, v3 review-correction pass).
   R2/R3a/R4 remain unauthorized.
 - [R2/R3a readiness record](C30E_E1_R2R3A_READINESS_20261210.json):
-  preparation-only harness, diagnostic builds, model-free controls and
-  ten validated target specifications (zero executed). Execution remains
-  unauthorized pending independent review.
+  original preparation-only harness, diagnostic builds, model-free controls and
+  ten validated target specifications (zero executed); retained as historical
+  evidence.
+- [R2/R3a review-correction readiness record](C30E_E1_R2R3A_READINESS_V2_20261210.json):
+  six confirmed harness defects corrected (pre-launch gating, frozen relaxed
+  pressure-aware contract, effective-execution evidence, mandatory accounting
+  coverage/counts, immediate comparisons, ten-spec manifest binding), with
+  model-free negative controls v11 valid and rebuilt isolated diagnostic
+  binaries. Ten reviewed specs, zero executed. Execution remains unauthorized
+  pending independent review.
 
 ### Current eight-row acceptance matrix
 
@@ -39,7 +46,7 @@ authorization. Evidence IDs resolve in the offline review.
 | 1 | Named arithmetic satisfies its existing integer `max_norm≤1e-5`, f32 `≤0.01`, batch-one identity and sole approved 256×1 exception; no fitted model tolerance | O1 retained layer-0 oracle recomputed identically; CPU quant source/tables and Metal GEMV/GEMM bodies bind to final D3 candidate C2; F1/F2 same-link controls bind all recorded C inputs | **Accepted, named operations/inputs only** | Un-oracled attention/projections/non-IQ2/activation claims and full-graph mathematics are not supplied by this local oracle. R1a executed 2026-12-10 supplies only the named exact DeltaNet cases (headed/scalar recurrence, causal-conv ring order, decay 0/1/1/2, saturated exact gates) and block-vs-serial schedule equivalence; general transcendental/projection accuracy remains unclaimed and no full-model reference was introduced |
 | 2 | Whole-capture repeatability: two distinct files per backend/shape, exact equality | V5: 12 valid arms, six pairs on C1; P2: eight valid entries, four pairs on C2 (CPU binary identical to C1; Metal diagnostic binary differs). A1 revalidates all 20 files and ten pairs | **Accepted for these pinned cells; campaigns closed** | No repeatability claim for untested cache-restored, upper-context or speculative paths. Do not rerun V5/P2 |
 | 3 | Complete logical K/V, DeltaNet rec/conv, ordered checkpoint routes/IDs and requested full logit rows; no capacity/sparse substitute | V5/P2 full capture validation, X1 exporter controls, A1 frozen-position checks; within-backend K/V persistence over 8 positions (V5) and 64 (P2); R1a candidate-code KV addressing, 1024→1536 growth preservation with shorter-request stride retention, and prompt-cache exact restore plus fail-closed corruption rejection with caller cold reset | **Accepted structural completeness, exact persistence and repeatability; R1a named storage/cache-I/O functions exact on synthetic Models** | Not an oracle of all intermediate transitions, every prefill logit row, or every continuation route. R1a synthetic cache I/O is not R2 full-model restored continuation |
-| 4 | Correct cold continuation; separately matched restoration/transactions | P2 cold end192 plus four shared-prefix KV comparisons; V5 shared-prefix consistency; historical within-backend position-34 settlement only | **Accepted bounded cold continuation consistency; restored-cache execution uncovered** | R2 proposes only a new cache-specific cold/store→restore→continuation experiment; its ten-arm harness/specs are prepared and validated (readiness record), zero executed. Full speculative transaction coverage needs explicit ordinary-profile exclusion or its own safe authorization, not a gate bypass |
+| 4 | Correct cold continuation; separately matched restoration/transactions | P2 cold end192 plus four shared-prefix KV comparisons; V5 shared-prefix consistency; historical within-backend position-34 settlement only | **Accepted bounded cold continuation consistency; restored-cache execution uncovered** | R2 proposes only a new cache-specific cold/store→restore→continuation experiment; its ten-arm harness/specs are prepared, review-corrected and validated (review-correction readiness record), zero executed. Full speculative transaction coverage needs explicit ordinary-profile exclusion or its own safe authorization, not a gate bypass |
 | 5 | Real CPU path; Metal registration→submission→Completed→publication→consumer, per-phase conservation, positive gathered D3 and no prohibited fallback | C2 accepted `8ae111e2`/v6 binding; P2 manifests/execution JSON; V5 execution on C1; F1/F2 final-source same-link controls | **Accepted D1–D4 ordinary pinned path, including gathered D3** | Does not qualify optional layer-wide fusion, GPU down/KV, qpack dispatch, alternate families or real driver faults |
 | 6 | Mapping/owner retention, typed fallback terminal conservation, retirement, owned cleanup; no early release or surviving child | F1/F2 exact candidate source; F3–F5 exact backend/result ABI, reconstructed earlier caller sources; accepted process-owned mapping contract; P2 verified normal/observer cleanup | **Accepted exercised scopes; historical failures preserved** | R1b executed 2026-12-10: the combined terminal fixture rebuilt against the current candidate caller/backend reproduced the exact dense 1/0, second-GEMV 2/1, later-chunk 130/128 and standalone-GEMM 0/0 CPU/discarded counts with once-only releases and coherent metadata, superseding the source-delta caveat for these slices. Shared/off-profile rows still require explicit dispositions; actual driver Error remains untested/fail closed |
 | 7 | Accurate phase/envelope accounting, fail-closed resource/campaign controls, privacy and provenance | S1 corrected native-pressure contract and cleanup; P2 eight-entry ledger and import provenance; D1 historical r2 42+15 checks; A1 read-only 35 source checks and 15 retained runtime assertions; R3b executed 2026-12-10 ([binding](C30E_E1_R3B_20261210.json)): production timings egress allowlist (exact fields/regions×metrics, finite numerics, str-type-checked fixed reuse enums), qualification workload requires the fd secret channel (argv keys rejected), persists no payload/model/URL/path or unsalted text hashes and prints no HTTP bodies (in-memory comparison; safe-fields compare), malformed-input/writer fixed diagnostics, private command-line process classification serialized as pid/ppid/etime/fixed class (direct + interpreter/wrapper controls) — v3 valid after the review corrections, v2 valid, v1 failed harness run preserved | **Supervision/cleanup accepted; C30d source applicability established; candidate runtime ledger pending; production privacy qualified for the tested egress boundaries** | No `Q36_EXEC_PROFILE=1` runtime data in V5/P2; R3a (prepared, unauthorized) binds ordinary OMP=1/Metal accounting. No claim of new 57/57 qualification or multi-worker/verify coverage. Historical private evidence unchanged; convenience launchers unchanged; owner credential rotation remains separate |
@@ -61,8 +68,8 @@ authorization. Evidence IDs resolve in the offline review.
   addressed by design in the prepared R2 harness (diagnostic driver mirrors
   `generate()`'s miss branch with ordered events; full-model evidence
   pending any authorized execution) — see the
-  [R2/R3a readiness record](C30E_E1_R2R3A_READINESS_20261210.json)
-  (prepared, ten specs validated, zero arms executed).
+  [R2/R3a review-correction readiness record](C30E_E1_R2R3A_READINESS_V2_20261210.json)
+  (review-corrected, ten specs validated, zero arms executed).
   Every such item is explicitly mapped in the offline review and finite
   proposal. Current source/build binding does not qualify a future changed
   cache/privacy/accounting diagnostic build.
