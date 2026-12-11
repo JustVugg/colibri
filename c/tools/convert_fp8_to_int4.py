@@ -484,6 +484,26 @@ def dequant_nvfp4(f, name):
     sc = bscale.repeat_interleave(GS, dim=1)[:, :I]               # blocco parziale di coda: slice a I
     return (w4 * sc * gscale).numpy()
 
+# Checkpoint ri-shardato (un re-save della release): un peso FP8 e il suo `_scale_inv`
+# possono finire in DUE shard diversi -- l'indice dice dove sta ogni tensore. Il ramo
+# --indir riempie _SCALE_MAP dall'indice, cosi' dequant() segue una scala nello shard
+# che davvero la contiene. _SCALE_CACHE tiene aperti quegli handle (mmap, sola lettura)
+# per tutta la conversione; ogni worker riempie il proprio (spawn re-importa il modulo).
+# EN: a re-saved checkpoint can split an FP8 weight from its `_scale_inv` across shards;
+# EN: the index knows where each lives. --indir fills _SCALE_MAP so dequant() follows a
+# EN: scale into its real shard. _SCALE_CACHE keeps those handles open per process.
+_SCALE_MAP = {}      # {"<w>_scale_inv": absolute shard path} from model.safetensors.index.json
+_SCALE_CACHE = {}    # {shard path: safe_open handle} lazy, per process
+
+def _scale_map_from_index(indir):
+    # {} senza indice: tutto come prima. EN: {} without an index: nothing changes.
+    idxp = os.path.join(indir, "model.safetensors.index.json")
+    if not os.path.exists(idxp):
+        return {}
+    with open(idxp) as fh:
+        wmap = json.load(fh)["weight_map"]
+    return {k: os.path.join(indir, v) for k, v in wmap.items() if k.endswith("_scale_inv")}
+
 # ---------- dequant di un tensore (nvfp4 / fp8+scale a blocchi / bf16 / f32) ----------
 def dequant(f, name, keys):
     import torch
@@ -502,7 +522,17 @@ def dequant(f, name, keys):
             # layer 1's expert 0 against the published Q8_0 GGUF: max error 0.0039 of its range)
             sc = f.get_tensor(qs).to(torch.float32)
         else:
-            sc = f.get_tensor(name + "_scale_inv").to(torch.float32)   # [ceil(O/128),ceil(I/128)]
+            sn = name + "_scale_inv"
+            if sn not in keys and sn in _SCALE_MAP:
+                # la scala sta in un altro shard; l'indice ha detto quale
+                # EN: the scale lives in another shard; the index said which one
+                from safetensors import safe_open
+                p = _SCALE_MAP[sn]
+                if p not in _SCALE_CACHE:
+                    _SCALE_CACHE[p] = safe_open(p, framework="pt")
+                sc = _SCALE_CACHE[p].get_tensor(sn).to(torch.float32)
+            else:
+                sc = f.get_tensor(sn).to(torch.float32)   # [ceil(O/128),ceil(I/128)]
         O, I = w.shape
         sc = sc.repeat_interleave(128, 0).repeat_interleave(128, 1)[:O, :I]
         return (w * sc).numpy()
@@ -633,12 +663,14 @@ def _shard_already_done(done, key, outdir):
     prev = done.get(key)
     return prev is not None and (prev == "" or os.path.exists(os.path.join(outdir, prev)))
 
-def _init_worker(proj_bits, ml4=False, ml4_stash=None):
+def _init_worker(proj_bits, ml4=False, ml4_stash=None, scale_map=None):
     # Restore per-projection expert-bit overrides in each worker: the "spawn" start method
     # (macOS default) re-imports this module fresh, losing the PROJ_BITS main() populated
-    # (and the Mistral-Large-4 switches check_model_family set).
-    global PROJ_BITS, ML4, ML4_STASH
+    # (and the Mistral-Large-4 switches check_model_family set, and the cross-shard
+    # _SCALE_MAP the --indir path built; each worker's _SCALE_CACHE stays its own).
+    global PROJ_BITS, ML4, ML4_STASH, _SCALE_MAP
     PROJ_BITS = proj_bits; ML4 = ml4; ML4_STASH = ml4_stash
+    _SCALE_MAP = scale_map or {}
 
 def _convert_one(args):
     # Convert one shard in a worker; the main process writes the result, so shard numbering
@@ -884,6 +916,12 @@ def main():
                 check_model_family(json.load(fh), a.indir)
         # niente config.json: fixture sintetiche (glm_tiny) -- si procede come sempre
         shards = sorted(glob.glob(os.path.join(a.indir, "*.safetensors")))
+        # Checkpoint ri-shardato: mappa ogni _scale_inv al suo shard, cosi' dequant()
+        # segue una scala che lo shard del peso non contiene (i worker ricevono la
+        # mappa da _init_worker; senza indice la mappa resta vuota e nulla cambia).
+        # EN: map every _scale_inv to its shard so dequant() can follow a scale the
+        # EN: weight's own shard does not hold; empty without an index.
+        _SCALE_MAP.update(_scale_map_from_index(a.indir))
         from safetensors.numpy import save_file
         # #383: se l'indice c'e', i passaggi --mtp/--indexer convertono SOLO gli shard
         # che contengono i tensori richiesti (3 invece di scandire tutti i 141 — ogni
@@ -953,7 +991,7 @@ def main():
                          a.mtp, a.indexer, a.group_size, bits_map)
                         for i, sp in enumerate(shards)
                         if not _shard_already_done(done, os.path.basename(sp), a.outdir)]
-            _pool = Pool(a.workers, initializer=_init_worker, initargs=(dict(PROJ_BITS), ML4, ML4_STASH))
+            _pool = Pool(a.workers, initializer=_init_worker, initargs=(dict(PROJ_BITS), ML4, ML4_STASH, dict(_SCALE_MAP)))
             _result_it = iter(_pool.imap(_convert_one, _pending))
         for i, sp in enumerate(shards):
             key = os.path.basename(sp)
