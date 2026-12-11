@@ -10857,6 +10857,7 @@ static int *read_int_array(jval *o, const char *key, int *n_out) {
 typedef struct { char id[64]; int slot, max_tok; float temp, top_p; char *payload; int plen;
                  int logprobs;   /* SUBMIT logprobs=k: 0 = canale spento (opt-in) */
                  int pin;        /* SUBMIT pin=1: fotografa lo stato dopo il prefill */
+                 int has_seed; uint64_t rng;   /* SUBMIT seed=<n>: per-request sampler state (#1698) */
                } ServeReq;
 
 /* An image waiting for the SUBMIT that uses it (IMAGE <id> <bytes> <grid_h>
@@ -10927,6 +10928,7 @@ static int serve_read_req(FILE *in, FILE *out, ServeReq *q){
         if(c.payload_bytes > Q36_MAX_PROMPT_BYTES){ coli_serve_command_dispose(&c); coli_serve_write_error(out, q->id, "bad submit header"); return 0; }
         q->slot = c.slot; q->max_tok = c.max_tokens; q->temp = c.temperature; q->top_p = c.top_p;
         q->logprobs = c.logprobs; q->pin = c.pin;
+        q->has_seed = c.has_seed; q->rng = c.has_seed ? coli_rng_seed(c.seed) : 0;
         q->plen = (int)c.payload_bytes;
         q->payload = (char *)coli_serve_command_take_payload(&c);
         return 2;
@@ -11547,7 +11549,7 @@ static void serve_one_turn(Model *m, ServeReq *q){
     Q36Spec spec; q36_spec_begin(m, &spec, ids, np);   /* COLI_LOOKUP=1: drafts, every token still sampled from the exact logits */
     for(int s=0;s<q->max_tok;s++){
         dump_logits(lo, m->c.vocab);
-        int tk = serve_sample(lo, m->c.vocab, q->temp, q->top_p);
+        int tk = serve_sample_rng(lo, m->c.vocab, q->temp, q->top_p, q->has_seed ? &q->rng : NULL);
         /* La coda si calcola PRIMA della free: dopo, lo non c'e piu. */
         char lptail[1024]; lptail[0]=0;
         if(q->logprobs>0) coli_logprob_tail(lptail,sizeof lptail,lo,m->c.vocab,tk,q->logprobs);
@@ -12056,7 +12058,7 @@ static int q36_mux_pick(Model *m, Q36MuxReq *r, const int *eos_ids, int n_eos, i
     if (r->stop) r->limited = 0;
     if (r->cancel || r->stop || r->gen >= r->q.max_tok) { q36_mux_finish(m, r); return 0; }
     dump_logits(r->lo, m->c.vocab);
-    int tk = serve_sample(r->lo, m->c.vocab, r->q.temp, r->q.top_p);
+    int tk = serve_sample_rng(r->lo, m->c.vocab, r->q.temp, r->q.top_p, r->q.has_seed ? &r->q.rng : NULL);
     char lptail[1024]; lptail[0] = 0;
     if (r->q.logprobs > 0) coli_logprob_tail(lptail, sizeof lptail, r->lo, m->c.vocab, tk, r->q.logprobs);
     free(r->lo); r->lo = NULL;
@@ -12089,7 +12091,7 @@ static void q36_mux_settle(Model *m, Q36MuxReq *r, int slot, const float *hid, c
         const float *row = r->lo;
         while (acc < r->dn && !r->stop && !r->cancel && r->gen + acc + 1 < r->q.max_tok) {
             dump_logits(row, V);
-            const int t = serve_sample(row, V, r->q.temp, r->q.top_p);
+            const int t = serve_sample_rng(row, V, r->q.temp, r->q.top_p, r->q.has_seed ? &r->q.rng : NULL);
             int end = t != r->d[acc];
             for (int e = 0; e < n_eos && !end; e++) end = t == eos_ids[e];
             if (end) break;
