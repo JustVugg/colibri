@@ -109,6 +109,25 @@ class TranslationTest(unittest.TestCase):
         self.assertEqual(anthropic_tools({"tool_choice": {"type": "any"}})[1], "required")
         self.assertEqual(anthropic_tools({"tool_choice": {"type": "auto"}})[1], "auto")
 
+    def test_server_tool_type_is_refused_by_name(self):
+        # Claude Code's WebSearch arrives exactly like this: a versioned Anthropic
+        # server-tool type with no input_schema. Served as an empty-schema function
+        # it would be a tool nobody runs; it must be a named 400 instead.
+        with self.assertRaises(APIError) as caught:
+            anthropic_tools({"tools": [{"type": "web_search_20250305",
+                                        "name": "web_search", "max_uses": 5}]})
+        error = caught.exception
+        self.assertEqual(error.status, 400)
+        self.assertIn("web_search_20250305", error.message)
+        self.assertEqual(error.param, "tools.0.type")
+
+    def test_custom_and_untyped_client_tools_still_translate(self):
+        schema = {"type": "object", "properties": {"x": {"type": "string"}}}
+        for tool in ({"name": "f", "input_schema": schema},
+                     {"type": "custom", "name": "f", "input_schema": schema}):
+            tools, _ = anthropic_tools({"tools": [tool]})
+            self.assertEqual(tools[0]["function"]["parameters"], schema)
+
     def test_system_role_rejection_triggers_claude_code_fallback(self):
         with self.assertRaises(APIError) as caught:
             anthropic_to_openai({"messages": [{"role": "system", "content": "no"}]})
