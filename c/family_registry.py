@@ -105,6 +105,9 @@ class PlannerGeometry:
     # A dense checkpoint (no expert count in its config): zero experts is its shape,
     # not a broken MoE config, and the planner keeps every weight resident (#1757).
     dense: bool = False
+    # The float32 bytes of context_state_bytes that an engine keeping K and V as float16 holds in
+    # half (qwen38's served K/V, Q38_KV): resource_plan._engine_state_bytes takes it for the cache's sizing.
+    halved_state_bytes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -465,6 +468,8 @@ def _qwen38_geometry(config, context, _model_dir):
     # never grows it in place. One context-sized bank is therefore both the
     # steady allocation and the allocation peak; no old/new growth pair exists.
     context_state = full * context * (2 * n_kv * head_dim + index_kv * index_dim) * 4
+    # served, the engine keeps K and V as float16 (qwen38_core.h's Q38Kv: they are rounded where they are made)
+    halved_state = full * context * 2 * n_kv * head_dim * 4
 
     value_heads = _required_int(config, "linear_num_value_heads", family)
     key_dim = _required_int(config, "linear_key_head_dim", family)
@@ -563,7 +568,7 @@ def _qwen38_geometry(config, context, _model_dir):
         moe_chunk_bytes, delta_chunk_bytes)
     workspace = max(workspace, prefill_workspace)
     return PlannerGeometry(context_state, fixed, workspace,
-                           experts)
+                           experts, halved_state_bytes=halved_state)
 
 
 def _olmoe_geometry(config, context, _model_dir):

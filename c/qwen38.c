@@ -1001,7 +1001,8 @@ static void q38_vocab_decide(Model *m, const char *snap) {
     if (!m->mtp) return;
     int top0 = DRAFT_VOCAB_DEFAULT_TOP;
 #ifdef COLI_CUDA
-    if (q38cc_head_on_card(m)) top0 = DRAFT_VOCAB_CARD_TOP;   /* the list scored on the card: a longer one costs little there */
+    if (q38cc_head_on_card(m))   /* the list scored on the card: a longer one costs little there */
+        top0 = m->c.vocab > DRAFT_VOCAB_BIG_VOCAB ? DRAFT_VOCAB_CARD_TOP_BIG : DRAFT_VOCAB_CARD_TOP;
 #endif
     int top = q38_env_int_in_range("Q38_MTP_VOCAB", top0 < m->c.vocab ? top0 : m->c.vocab, 0, m->c.vocab);
     if (!top || g_q38_mtp_dump) return;
@@ -1725,6 +1726,8 @@ static int q38_pin_state_copy(Model *m, Q38PinState **slot, int to_state){
         }
         *slot = st;
     }
+    /* the layers on the team: a copy's 30 states into fresh pages took 20-25 ms on one core (Qwen4-35B-A3B) */
+    #pragma omp parallel for schedule(static)
     for (int i = 0; i < c->layers; i++){
         if (c->is_attn[i] || !st->rec[i]) continue;
         if (to_state){
@@ -1882,7 +1885,8 @@ static void q38_prefix_copy_state(Model *m,int to_cache){
     else q38cc_host_wrote(m,0);
 #endif
     }
-    for(int i=0;i<m->c.layers&&!dev;i++)if(!m->c.is_attn[i]){
+    #pragma omp parallel for schedule(static) if(!dev)
+    for(int i=0;i<m->c.layers;i++)if(!dev&&!m->c.is_attn[i]){
         float *rec=to_cache?g_q38_prefix.dn_rec[i]:m->DN_rec[i];
         float *conv=to_cache?g_q38_prefix.dn_conv[i]:m->DN_conv[i];
         const float *src_rec=to_cache?m->DN_rec[i]:g_q38_prefix.dn_rec[i];
@@ -2223,7 +2227,7 @@ static float *q38_serve_prefill(Model *m,const int *ids,int from,int np,ColiProm
  * it may write; COLI_PARK=0 never parks. */
 #define Q38_PARK_MIN 1024
 #define Q38_PARK_GEN 4096    /* the request's tokens whose rows are kept apart: past them it is not a short one */
-static struct { int on, len, kv_len, rows, nl; int *fed; Q38PinState *st; float **K, **V, **IK;
+static struct { int on, len, kv_len, rows, nl; int *fed; Q38PinState *st; Q38Kv **K, **V; float **IK;
                 Q38PrefixCache snap; } g_q38_park;   /* snap: the conversation's prompt-end snapshot, kept too */
 
 static void q38_park_free_rows(void){
@@ -2233,16 +2237,17 @@ static void q38_park_free_rows(void){
         if(g_q38_park.IK)free(g_q38_park.IK[i]);
     }
     free(g_q38_park.K);free(g_q38_park.V);free(g_q38_park.IK);free(g_q38_park.fed);
-    g_q38_park.K=g_q38_park.V=g_q38_park.IK=NULL;g_q38_park.fed=NULL;g_q38_park.nl=0;g_q38_park.on=0;
+    g_q38_park.K=g_q38_park.V=NULL;g_q38_park.IK=NULL;g_q38_park.fed=NULL;g_q38_park.nl=0;g_q38_park.on=0;
 }
 /* rows [0, n) of an attention layer's K, V (head by head) and index keys, between the cache and a copy */
 static void q38_park_rows(Model *m,int i,int n,int out){
     const Cfg *c=&m->c;const size_t D=(size_t)c->head_dim,ID=(size_t)c->idx_dim;
+    const size_t es=q38_kv_es();   /* the caches' elements: halves or floats, a park's as the Model's */
     for(int h=0;h<c->kv_heads;h++){
-        float *k=m->K[i]+(size_t)h*m->kv_cap*D,*v=m->V[i]+(size_t)h*m->kv_cap*D;
-        float *pk=g_q38_park.K[i]+(size_t)h*n*D,*pv=g_q38_park.V[i]+(size_t)h*n*D;
-        if(out){memcpy(pk,k,(size_t)n*D*sizeof(float));memcpy(pv,v,(size_t)n*D*sizeof(float));}
-        else{memcpy(k,pk,(size_t)n*D*sizeof(float));memcpy(v,pv,(size_t)n*D*sizeof(float));}
+        void *k=q38_kv_at(m->K[i],(size_t)h*m->kv_cap*D),*v=q38_kv_at(m->V[i],(size_t)h*m->kv_cap*D);
+        void *pk=q38_kv_at(g_q38_park.K[i],(size_t)h*n*D),*pv=q38_kv_at(g_q38_park.V[i],(size_t)h*n*D);
+        if(out){memcpy(pk,k,(size_t)n*D*es);memcpy(pv,v,(size_t)n*D*es);}
+        else{memcpy(k,pk,(size_t)n*D*es);memcpy(v,pv,(size_t)n*D*es);}
     }
     if(out)memcpy(g_q38_park.IK[i],m->IK[i],(size_t)n*ID*sizeof(float));
     else memcpy(m->IK[i],g_q38_park.IK[i],(size_t)n*ID*sizeof(float));
@@ -2255,13 +2260,13 @@ static void q38_park(Model *m,int np,int max_tok){
     const Cfg *c=&m->c;const int L=q38_layer_rows(m),n=np+gen+Q38_SPEC_ROWS;
     const size_t D=(size_t)c->head_dim,ID=(size_t)c->idx_dim;
     g_q38_park.nl=L;
-    g_q38_park.K=(float**)calloc((size_t)L,sizeof(float*));g_q38_park.V=(float**)calloc((size_t)L,sizeof(float*));
+    g_q38_park.K=(Q38Kv**)calloc((size_t)L,sizeof(Q38Kv*));g_q38_park.V=(Q38Kv**)calloc((size_t)L,sizeof(Q38Kv*));
     g_q38_park.IK=(float**)calloc((size_t)L,sizeof(float*));g_q38_park.fed=(int*)malloc((size_t)H*sizeof(int));
     int ok=g_q38_park.K&&g_q38_park.V&&g_q38_park.IK&&g_q38_park.fed;
     for(int i=0;ok&&i<L;i++){
         if(!m->K[i])continue;
-        g_q38_park.K[i]=(float*)malloc((size_t)c->kv_heads*n*D*sizeof(float));
-        g_q38_park.V[i]=(float*)malloc((size_t)c->kv_heads*n*D*sizeof(float));
+        g_q38_park.K[i]=q38_kv_alloc((size_t)c->kv_heads*n*D);
+        g_q38_park.V[i]=q38_kv_alloc((size_t)c->kv_heads*n*D);
         g_q38_park.IK[i]=(float*)malloc((size_t)n*ID*sizeof(float));
         ok=g_q38_park.K[i]&&g_q38_park.V[i]&&g_q38_park.IK[i];
         if(ok)q38_park_rows(m,i,n,1);
@@ -2354,7 +2359,8 @@ static int q38_ps_on(const Model *m){
 static size_t q38_ps_plan(const Model *m){ q38_ps_on(m); return g_q38_ps.on?g_q38_ps.budget:0; }
 /* every attention layer's K and V rows (head by head) and index keys, the MTP head's with them */
 static int q38_ps_parts(const Model *m,ColiPsPart *parts){
-    const Cfg *c=&m->c;const size_t D=(size_t)c->head_dim*sizeof(float),ID=(size_t)c->idx_dim*sizeof(float);
+    /* K's and V's rows in the caches' elements (halves or floats: the store's layout says which, q38_kv16) */
+    const Cfg *c=&m->c;const size_t D=(size_t)c->head_dim*q38_kv_es(),ID=(size_t)c->idx_dim*sizeof(float);
     int n=0;
     for(int i=0;i<q38_layer_rows(m);i++){
         if(!m->K[i]||!m->V[i]||!m->IK[i])continue;
@@ -2364,28 +2370,32 @@ static int q38_ps_parts(const Model *m,ColiPsPart *parts){
     }
     return n;
 }
-/* ids[0, P) as the Model holds them now, with its state at P (a pin's: the devices' newest first) */
-static int q38_ps_save(Model *m,const int *ids,int P){
-    if(!q38_ps_on(m)||P<g_q38_ps.B)return 0;
+/* ids[0, P) as the Model holds them now, with its state at P (a pin's: the devices' newest first); or, with `given`
+ * (the store owns it from here on), the rows [0, P) the Model holds and that state at P, a checkpoint of any length */
+static int q38_ps_save_st(Model *m,const int *ids,int P,Q38PinState *given){
+    if(!q38_ps_on(m)||P<(given?2:g_q38_ps.B)){q38_pin_state_free(given);return 0;}
     /* nothing else shows a save: without these lines a store that never keeps looks like one never asked */
     const int log=getenv("COLI_PREFIX_LOG")!=NULL;
-    const int head_short=m->mtp&&m->mtp_len<P/g_q38_ps.B*g_q38_ps.B;   /* a whole block without its head rows */
-    if(m->kvp.tainted||m->kv_len!=P||head_short){
+    const int mlen=given?given->mtp_len:m->mtp_len;
+    const int head_short=m->mtp&&mlen<P/g_q38_ps.B*g_q38_ps.B;   /* a whole block without its head rows */
+    if(m->kvp.tainted||(given?!kv_prefix_holds(&m->kvp,ids,P):m->kv_len!=P)||head_short){
         if(log){
             fprintf(stderr,"[PREFIX] store: checkpoint at %d not kept: the state holds %d positions%s%s\n",
                     P,m->kv_len,m->kvp.tainted?", tainted":"",head_short?", MTP head rows short":"");
             fflush(stderr);
         }
+        q38_pin_state_free(given);
         return 0;
     }
     ColiPsPart *parts=(ColiPsPart*)malloc((size_t)3*q38_layer_rows(m)*sizeof *parts+1);
-    if(!parts)return 0;
+    if(!parts){q38_pin_state_free(given);return 0;}
     const int np=q38_ps_parts(m,parts);
-    Q38PinState *st=NULL;
+    Q38PinState *st=given;
     size_t rec=0,conv=0,ple=0;
     int kept=0;
     double avail=-1;
-    if(q38_prefix_geometry(m,&rec,&conv,&ple)&&q38_pin_state_copy(m,&st,1)){
+    if(q38_prefix_geometry(m,&rec,&conv,&ple)&&(given||q38_pin_state_copy(m,&st,1))){
+        q38_pf_mark("store: state copied",P,0);
         size_t sb=sizeof *st+ple*sizeof(float);
         for(int i=0;i<m->c.layers;i++)if(!m->c.is_attn[i])sb+=(rec+conv)*sizeof(float);
         avail=compat_mem_available_gb()*1024.0;
@@ -2401,6 +2411,64 @@ static int q38_ps_save(Model *m,const int *ids,int P){
     }
     free(parts);
     return kept;
+}
+static int q38_ps_save(Model *m,const int *ids,int P){ return q38_ps_save_st(m,ids,P,NULL); }
+/* the prompt-end snapshot (g_q38_prefix: where the answer starts) as a pin's state, for the store; NULL where none */
+static Q38PinState *q38_pin_from_prefix(Model *m){
+    const Cfg *c=&m->c;size_t rec=0,conv=0,ple=0;
+    q38_prefix_settle(m);   /* the chain's copy of it to the host first */
+    if(!g_q38_prefix.valid||g_q38_prefix.owner!=m||!g_q38_prefix.dn_rec||!q38_prefix_geometry(m,&rec,&conv,&ple))return NULL;
+    Q38PinState *st=(Q38PinState*)calloc(1,sizeof *st);
+    if(!st)return NULL;
+    st->n_layers=c->layers;
+    st->rec=(float**)calloc((size_t)c->layers,sizeof(float*));st->conv=(float**)calloc((size_t)c->layers,sizeof(float*));
+    int ok=st->rec&&st->conv;
+    for(int i=0;ok&&i<c->layers;i++){
+        if(c->is_attn[i])continue;
+        st->rec[i]=(float*)malloc(rec*sizeof(float));st->conv[i]=(float*)malloc(conv*sizeof(float));
+        ok=st->rec[i]&&st->conv[i];
+    }
+    if(ok&&ple){st->ple=(float*)malloc(ple*sizeof(float));ok=st->ple!=NULL;}
+    if(ok&&m->mtp){st->mtp_pend=(float*)malloc((size_t)Q38_SPEC_ROWS*c->hc_width*sizeof(float));ok=st->mtp_pend!=NULL&&g_q38_prefix.mtp_pend;}
+    if(!ok){q38_pin_state_free(st);return NULL;}
+    #pragma omp parallel for schedule(static)
+    for(int i=0;i<c->layers;i++)if(!c->is_attn[i]){
+        memcpy(st->rec[i],g_q38_prefix.dn_rec[i],rec*sizeof(float));
+        memcpy(st->conv[i],g_q38_prefix.dn_conv[i],conv*sizeof(float));
+    }
+    if(ple&&g_q38_prefix.ple_conv)memcpy(st->ple,g_q38_prefix.ple_conv,ple*sizeof(float));
+    st->ple_len=g_q38_prefix.ple_history_len;memcpy(st->ple_hist,g_q38_prefix.ple_history,sizeof st->ple_hist);
+    if(m->mtp){
+        memcpy(st->mtp_pend,g_q38_prefix.mtp_pend,(size_t)Q38_SPEC_ROWS*c->hc_width*sizeof(float));
+        st->mtp_len=g_q38_prefix.mtp_len;st->mtp_pend_n=g_q38_prefix.mtp_pend_n;
+        memcpy(st->mtp_pend_tok,g_q38_prefix.mtp_pend_tok,sizeof st->mtp_pend_tok);
+    }
+    return st;
+}
+/* At a turn's end, the prompt's snapshot where its answer starts into the store too (once): the same prompt asked again
+ * after other conversations had the slot takes its rows and state from there and reads only the answer's opening. The
+ * live snapshot is one, the next prompt's; a store checkpoint was only ever a turn's end of 1024 tokens or more and the
+ * messages' starts of whole blocks, so a short prompt asked again read every token again (Qwen4-35B-A3B on an RTX PRO
+ * 4000: a 40-token prompt after a 10.6K one, 0.11 s to its first token; Strata's cache 0.07). COLI_PS_ANSWER=0: not kept */
+static void q38_ps_save_answer(Model *m){
+    static int on=-1;
+    if(on<0){const char *e=getenv("COLI_PS_ANSWER");on=!(e&&*e=='0');}
+    if(!on||!q38_ps_on(m)||!g_q38_prefix.valid||g_q38_prefix.owner!=m||g_q38_prefix.len<2||!g_q38_prefix.ids||
+       g_q38_prefix.len>=m->kv_len||!kv_prefix_holds(&m->kvp,g_q38_prefix.ids,g_q38_prefix.len))return;
+    const int P=g_q38_prefix.len;
+    ColiPsPart *parts=(ColiPsPart*)malloc((size_t)3*q38_layer_rows(m)*sizeof *parts+1);
+    if(!parts)return;
+    const int nparts=q38_ps_parts(m,parts);
+    int have=0;
+    if(coli_ps_layout(&g_q38_ps,parts,nparts)){
+        ColiPsHit h;
+        have=coli_ps_lookup(&g_q38_ps,g_q38_prefix.ids,P,P,1,&h)==P;
+        coli_ps_hit_free(&h);
+    }
+    free(parts);
+    if(have)return;
+    Q38PinState *st=q38_pin_from_prefix(m);
+    if(st)q38_ps_save_st(m,g_q38_prefix.ids,P,st);
 }
 /* The deepest prefix the store holds of ids[0, np), when it reaches past `floor` positions (the slot
  * holds `held`): its rows and state put back, the record and the chains told. The positions now
@@ -2893,7 +2961,10 @@ out:
  * when it reaches as far as the deepest file. */
 static int q38_ps_take(Model *m,const int *ids,int np,int held){
     if(!q38_ps_on(m)||np<2)return 0;
-    const int floor=held+coli_ps_min_gain(&g_q38_ps);
+    /* a few positions are worth a checkpoint here: its state back costs ~10 ms, a 38-token prompt's forward 65 (Qwen4-35B-A3B
+     * on an RTX PRO 4000) */
+    const int gain=coli_ps_min_gain(&g_q38_ps)<16?coli_ps_min_gain(&g_q38_ps):16;
+    const int floor=held+gain;
     char path[1200];
     int dP=q38_psd_on(m)?q38_psd_find(m,ids,np,floor,path,sizeof path):0;
     if(!dP)return q38_ps_take_ram(m,ids,np,held,floor);
@@ -3007,7 +3078,9 @@ static float *q38_serve_prefill_at(Model *m,const int *ids,int from,int np,ColiP
     if(a<=from)return q38_serve_prefill(m,ids,from,np,ctl);
     float *lo=q38_serve_prefill(m,ids,from,a,ctl);
     if(!lo)return NULL;
+    q38_pf_mark("answer start",a,np);
     *snapped=q38_prefix_cache_save(m,ids,a,lo,0);
+    q38_pf_mark("snapshot",a,np);
     free(lo);
     return q38_serve_prefill(m,ids,a,np,ctl);
 }
@@ -3058,7 +3131,9 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
 #ifdef COLI_VULKAN
     if(lone) q38c_retry(m);   /* a chain that stopped with the device alive comes back (vkc_chain_retry) */
 #endif
+    q38_pf_mark(NULL,0,0);
     encode_text_n(q->payload,(size_t)q->plen,&ids,&np); /* byte-counted prompt; qwen38 adds no BOS */
+    q38_pf_mark("encoded",np,0);
     if(g_pending_image.present&&!lone){
         /* a picture's answer turns by its 3D rope positions (q38_vision_attach) for as long as it
          * decodes; a multiplexed step's rows carry one position each */
@@ -3098,7 +3173,9 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
         q->max_tok = budget;
     }
     printf("ACCEPT %s %d\n",q->id,np); fflush(stdout);
+    q38_pf_mark("accepted",np,0);
     if(lone)q38_park_decide(m,ids,np,q->max_tok);   /* a conversation parked by the last request: back, kept or dropped */
+    q38_pf_mark("park decided",np,0);
     clk->started=now_s(); clk->hits=m->hits; clk->misses=m->miss; clk->timers=m->timers; qt_counters(&clk->qt);
     /* Prima gli scatti CHIESTI, e il piu profondo: sono punti di ritorno che
      * il client ha dichiarato, e battono la cache automatica, che insegue solo
@@ -3145,10 +3222,12 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
         }
     }
     if(!reuse&&!prefix_off){ reuse=q38_prefix_restore(m,ids,np); reused_from="the prompt-end snapshot"; }
+    q38_pf_mark("reuse looked up",reuse,np);
     /* the prompt the store holds further than the slot does: another conversation's on the same
      * system prompt, this one's before another took the slot or on the other slot (q38_ps_take) */
     if(!q->logprobs&&!prefix_off&&!(m->vis_map&&m->vis_rows_n>0)){
         int got=q38_ps_take(m,ids,np,reuse);
+        q38_pf_mark("store taken",got,np);
         if(got<0){reuse=0;pin_lo=NULL;}   /* a file failed part way: the slot is empty */
         else if(got){reuse=got;pin_lo=NULL;reused_from="the store";}
     }
@@ -3187,6 +3266,7 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
         lo=q38_serve_prefill_at(m,ids,reuse,np,pc,snap_ok,&snapped);
     }else{
         if(lone&&!prefix_off&&!q->logprobs)q38_park(m,np,q->max_tok);   /* a short request: the conversation kept apart */
+        q38_pf_mark("parked",np,0);
         /* A miss invalidates the snapshot before reset so no later request can
          * pair its recurrent state with the old token record. */
         q38_prefix_cache_invalidate();reset_recurrent(m);m->kv_len=0;
@@ -3222,6 +3302,7 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
             else k->len=0;                 /* senza stato lo scatto e una bugia */
         }
     }
+    q38_pf_mark("prefilled",reuse,np);
     if(reuse!=np&&!snapped&&
        !q38_prefix_cache_save(m,ids,np,lo,0)&&getenv("Q38_PREFIX_LOG"))
         fprintf(stderr,"[qwen38 prefix] cache disabled for request %s (state snapshot unavailable)\n",q->id);
@@ -3231,6 +3312,7 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     /* the prompt has been read: what follows is the decode's share of the request */
     clk->prefill_hits=m->hits; clk->prefill_misses=m->miss; clk->prefill_timers=m->timers;
     qt_counters(&clk->prefill_qt);
+    q38_pf_mark("serve start done",np,0);
     *ids_out=ids; *np_out=np; *lo_out=lo;
     return 1;
 }
@@ -3332,12 +3414,16 @@ static int serve_one_turn(Model *m, ServeReq *q){
     fflush(stdout);
     /* the conversation as the turn left it, for its next turn after another took the slot (one as
      * long as a parked one at least: COLI_PARK_MIN); the marks' files first, before its save evicts them */
+    q38_pf_mark("turn done",m->kv_len,0);
     q38_psd_flush(m);
+    q38_pf_mark("marks flushed",m->kv_len,0);
     {
         const char *mn=getenv("COLI_PARK_MIN");
         const int least=mn&&atoi(mn)>0?atoi(mn):Q38_PARK_MIN;
         if(m->kv_len>=least&&m->kvp.len==m->kv_len)q38_ps_save(m,m->kvp.fed,m->kv_len);
+        q38_ps_save_answer(m);
     }
+    q38_pf_mark("store saved",m->kv_len,0);
     serve_hits(m);
     q38_tm_report_bank(&timers,"request");
     q38_report_request_split(m,&clk,q->id);
@@ -3370,12 +3456,14 @@ static size_t q38_state_later(Model *m){
     const Cfg *c=&m->c;
     int ctx=m->max_t>0?m->max_t:qwen38_max_ctx();
     if(ctx>c->max_positions)ctx=c->max_positions;
+    /* K and V in the caches' elements (halves where q38_kv16 rounds them, Q38Kv), the index keys floats */
+    const size_t pos=(size_t)2*c->kv_heads*c->head_dim*q38_kv_es()+(size_t)c->idx_dim*sizeof(float);
     size_t t=(size_t)ctx,kv=0,dn=0;
     for(int i=0;i<c->layers;i++)
-        if(c->is_attn[i])kv+=t*((size_t)2*c->kv_heads*c->head_dim+(size_t)c->idx_dim)*sizeof(float);
+        if(c->is_attn[i])kv+=t*pos;
         else dn+=((size_t)c->dn_vheads*c->dn_kdim*c->dn_vdim+(size_t)c->dn_conv_dim*(c->dn_convk-1))*sizeof(float);
     int n=g_q38_mux_slots>1?g_q38_mux_slots:1;
-    size_t mtp=q38_layer_rows(m)>c->layers&&n==1?t*((size_t)2*c->kv_heads*c->head_dim+(size_t)c->idx_dim)*sizeof(float):0;
+    size_t mtp=q38_layer_rows(m)>c->layers&&n==1?t*pos:0;
     return kv*(size_t)n+dn*(size_t)(n-1)+mtp;
 }
 
@@ -3460,6 +3548,7 @@ static void q38_mux_finish(Model *m,Q38MuxReq *r){
     const char *mn=getenv("COLI_PARK_MIN");
     const int least=mn&&atoi(mn)>0?atoi(mn):Q38_PARK_MIN;
     if(m->kv_len>=least&&m->kvp.len==m->kv_len)q38_ps_save(m,m->kvp.fed,m->kv_len);
+    q38_ps_save_answer(m);
 }
 
 /* The next token of an active request, as serve_one's loop picks and sends it: 1
@@ -4836,7 +4925,8 @@ typedef struct {
 
 typedef struct {
     Qwen38SegmentEngine *engine;
-    float **K, **V, **IK, **DN_rec, **DN_conv;
+    Q38Kv **K, **V;                  /* halves or floats, as the Model's (q38_kv16) */
+    float **IK, **DN_rec, **DN_conv;
     int64_t ple_history[2];
     int ple_history_len;
     float *PLE_conv_state;
@@ -4938,7 +5028,7 @@ static int qwen38_segment_session_create(void *impl,void **out,const ColiSegment
         return coli_segment_adapter_error(error,error_size,"Qwen3.8 session state exceeds memory limit");
     Qwen38SegmentSession *s=(Qwen38SegmentSession*)calloc(1,sizeof(*s)); if(!s)return coli_segment_adapter_error(error,error_size,"out of memory creating Qwen3.8 session");
     s->engine=e;s->context_tokens=options->context_tokens;
-    int n=e->model.c.layers; s->K=(float**)calloc((size_t)n,sizeof(float*));s->V=(float**)calloc((size_t)n,sizeof(float*));s->IK=(float**)calloc((size_t)n,sizeof(float*));
+    int n=e->model.c.layers; s->K=(Q38Kv**)calloc((size_t)n,sizeof(Q38Kv*));s->V=(Q38Kv**)calloc((size_t)n,sizeof(Q38Kv*));s->IK=(float**)calloc((size_t)n,sizeof(float*));
     s->DN_rec=(float**)calloc((size_t)n,sizeof(float*));s->DN_conv=(float**)calloc((size_t)n,sizeof(float*));
     if(!s->K||!s->V||!s->IK||!s->DN_rec||!s->DN_conv)goto oom;
     Cfg *c=&e->model.c;
@@ -4947,7 +5037,7 @@ static int qwen38_segment_session_create(void *impl,void **out,const ColiSegment
         if(c->is_attn[i]){
             if(coli_segment_size_mul((size_t)c->kv_heads,s->context_tokens,&cells)||coli_segment_size_mul(cells,(size_t)c->head_dim,&cells))goto oom;
             if(coli_segment_size_mul(cells,sizeof(float),&bytes))goto oom;
-            s->K[i]=(float*)calloc(cells,sizeof(float));s->V[i]=(float*)calloc(cells,sizeof(float));
+            s->K[i]=(Q38Kv*)calloc(cells,q38_kv_es());s->V[i]=(Q38Kv*)calloc(cells,q38_kv_es());
             if(coli_segment_size_mul((size_t)s->context_tokens,(size_t)c->idx_dim,&cells)||coli_segment_size_mul(cells,sizeof(float),&bytes))goto oom;s->IK[i]=(float*)calloc(cells,sizeof(float));
             if(!s->K[i]||!s->V[i]||!s->IK[i])goto oom;
         }else{
@@ -5006,8 +5096,8 @@ static int qwen38_segment_spans(Qwen38SegmentSession *s,uint32_t position,ColiSe
     ColiSegmentStateSpan *v=(ColiSegmentStateSpan*)calloc(cap,sizeof(*v));if(cap&&!v)return coli_segment_adapter_error(error,error_size,"out of memory describing Qwen3.8 state");size_t n=0;
     for(uint32_t i=s->engine->layer_begin;i<s->engine->layer_end;i++)if(c->is_attn[i]){
         size_t cells,rb,stride;
-        if(coli_segment_size_mul((size_t)position,(size_t)c->head_dim,&cells)||coli_segment_size_mul(cells,sizeof(float),&rb)||coli_segment_size_mul((size_t)s->context_tokens,(size_t)c->head_dim,&stride)){free(v);return coli_segment_adapter_error(error,error_size,"Qwen3.8 attention state size overflow");}
-        for(int h=0;h<c->kv_heads;h++){v[n++]=(ColiSegmentStateSpan){s->K[i]+(size_t)h*stride,rb};v[n++]=(ColiSegmentStateSpan){s->V[i]+(size_t)h*stride,rb};}
+        if(coli_segment_size_mul((size_t)position,(size_t)c->head_dim,&cells)||coli_segment_size_mul(cells,q38_kv_es(),&rb)||coli_segment_size_mul((size_t)s->context_tokens,(size_t)c->head_dim,&stride)){free(v);return coli_segment_adapter_error(error,error_size,"Qwen3.8 attention state size overflow");}
+        for(int h=0;h<c->kv_heads;h++){v[n++]=(ColiSegmentStateSpan){q38_kv_at(s->K[i],(size_t)h*stride),rb};v[n++]=(ColiSegmentStateSpan){q38_kv_at(s->V[i],(size_t)h*stride),rb};}
         if(coli_segment_size_mul((size_t)position,(size_t)c->idx_dim,&cells)||coli_segment_size_mul(cells,sizeof(float),&cells)){free(v);return coli_segment_adapter_error(error,error_size,"Qwen3.8 indexer state size overflow");} v[n++]=(ColiSegmentStateSpan){s->IK[i],cells};
     }else{
         size_t cells;

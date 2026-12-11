@@ -107,6 +107,17 @@ class TestQwen4MoeSupport(unittest.TestCase):
             self.assertEqual(geom.configured_experts, 256)
             self.assertFalse(geom.dense)
             self.assertGreater(geom.context_state_bytes, 0)
+            # served, K and V are kept as float16 (Q38Kv): their float32 bytes are halved_state_bytes,
+            # the index keys stay float32; Q38_KV=f32 keeps the float32 state
+            c = resolved.family_config
+            full = sum(k != "linear_attention" for k in c["layer_types"])
+            kv = full * 1048576 * 2 * c["num_key_value_heads"] * c["head_dim"] * 4
+            self.assertEqual(geom.halved_state_bytes, kv)
+            from resource_plan import _engine_state_bytes
+            self.assertEqual(_engine_state_bytes("qwen38", geom.context_state_bytes, {}, geom.halved_state_bytes),
+                             geom.context_state_bytes - kv // 2)
+            self.assertEqual(_engine_state_bytes("qwen38", geom.context_state_bytes, {"Q38_KV": "f32"},
+                                                 geom.halved_state_bytes), geom.context_state_bytes)
 
     def test_detect_chat_flavor_qwen4_from_config_and_compat_template(self):
         with tempfile.TemporaryDirectory() as d:
