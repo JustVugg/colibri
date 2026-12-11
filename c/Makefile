@@ -2390,6 +2390,10 @@ tests/test_qwen36_tokenizer_qwen4$(EXE): tests/test_qwen36_tokenizer_qwen4.c qwe
 tests/test_qwen36_sample$(EXE): tests/test_qwen36_sample.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+# Complete rank/RNG/fallback oracle for the default-off shared CPU sorter.
+tests/test_qwen36_sample_radix$(EXE): tests/test_qwen36_sample_radix.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
 # Reproducible local timing evidence; intentionally not a noisy CI perf gate.
 tests/bench_qwen36_dense_batch$(EXE): tests/bench_qwen36_dense_batch.c qwen36.c \
 		$(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
@@ -4066,7 +4070,7 @@ test-c: $(TEST_BINS)
 # itself (the test ALSO skips loudly if the library is somehow still absent,
 # e.g. when invoked via unittest directly — but a green `make test` must mean
 # the pin was actually checked).
-test-python: $(RANSLIB) tests/test_ggml_quants$(EXE) tests/test_gguf_c$(EXE) tests/test_gq_dot$(EXE) tests/test_qwen36_gguf_hostdrop$(EXE)
+test-python: $(RANSLIB) tests/test_ggml_quants$(EXE) tests/test_gguf_c$(EXE) tests/test_gq_dot$(EXE) tests/test_qwen36_gguf_hostdrop$(EXE) tests/test_qwen36_sample_radix$(EXE)
 	$(PYTHON) -m unittest discover -s tests -p 'test_*.py'
 
 # One after the other, also under -j: the C binaries build in parallel, then run, and only

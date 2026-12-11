@@ -1,0 +1,121 @@
+{
+  "experiment": "CASCADE-Q36-G5-DISCRIMINATE-001",
+  "plan_sha256": "46036a5588ab1819aa91a3fe4ab4c2ce81af5c0c637bae2babb7605262a4ac10",
+  "original_baseline_reproduced_all_prior_negative_ids": true,
+  "prior_negative_events": 16,
+  "baseline_original_negative_events": 16,
+  "prior_negatives_not_reproduced": [],
+  "baseline_original_new_negatives": [],
+  "corrected_pair_identical_test_status_signatures": false,
+  "cells": [
+    {
+      "source": "baseline",
+      "configuration": "original",
+      "source_commit": "ab98f29f8acef3a48dc37838c3d896c9acc9b908",
+      "tests_run": 8,
+      "counts": {
+        "pass": 0,
+        "skip": 0,
+        "failure": 4,
+        "error": 9,
+        "subtest_failure": 3
+      },
+      "exit_code": 1,
+      "wall_s": 12.772133999998914
+    },
+    {
+      "source": "retained",
+      "configuration": "corrected",
+      "source_commit": "4eb227b872e01225b1ea9c4fb9293201bf279505",
+      "tests_run": 16,
+      "counts": {
+        "pass": 12,
+        "skip": 0,
+        "failure": 1,
+        "error": 2,
+        "subtest_failure": 3
+      },
+      "exit_code": 1,
+      "wall_s": 27.681338399997912
+    },
+    {
+      "source": "baseline",
+      "configuration": "corrected",
+      "source_commit": "ab98f29f8acef3a48dc37838c3d896c9acc9b908",
+      "tests_run": 16,
+      "counts": {
+        "pass": 13,
+        "skip": 0,
+        "failure": 1,
+        "error": 1,
+        "subtest_failure": 3
+      },
+      "exit_code": 1,
+      "wall_s": 27.41800870001316
+    }
+  ],
+  "corrected_retained_negatives": [
+    [
+      "test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='inkling')",
+      "subtest_failure"
+    ],
+    [
+      "test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='kimi')",
+      "subtest_failure"
+    ],
+    [
+      "test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='olmoe')",
+      "subtest_failure"
+    ],
+    [
+      "test_qwen_image_cli.LauncherTest.test_need_model_wants_the_processor_tokenizer",
+      "failure"
+    ],
+    [
+      "test_setup_flow.ServerControl.test_a_taken_port_moves_to_the_next_free_one",
+      "error"
+    ],
+    [
+      "test_setup_flow.ServerControl.test_finish_keeps_config_when_the_port_does_not_change",
+      "error"
+    ]
+  ],
+  "corrected_baseline_negatives": [
+    [
+      "test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='inkling')",
+      "subtest_failure"
+    ],
+    [
+      "test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='kimi')",
+      "subtest_failure"
+    ],
+    [
+      "test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='olmoe')",
+      "subtest_failure"
+    ],
+    [
+      "test_qwen_image_cli.LauncherTest.test_need_model_wants_the_processor_tokenizer",
+      "failure"
+    ],
+    [
+      "test_setup_flow.ServerControl.test_no_ui_reaches_the_launcher",
+      "error"
+    ]
+  ],
+  "interpretation": "All original negative IDs reproduce without radix, but corrected cells are not fully concordant; platform/environment/teardown gaps remain. No full regression claim or old failure-to-pass relabelling is justified.",
+  "limits": [
+    "Corrected snapshot/environment is a different configuration, not a timing replicate",
+    "Tests are boundary/fixture checks, not forward-state or actual-model API/tool/cancel qualification",
+    "No assertion, production source or expected hash changed",
+    "Any unmatched negative remains unresolved; no automatic retry",
+    "Required generated Qwen oracle/seed/dump and full configured suite remain pending"
+  ],
+  "cost": {
+    "wall_s": 76.76552839999204,
+    "cells": 3,
+    "GPU_model_starts": 0
+  },
+  "G5": "HOLD",
+  "promoted": false,
+  "installed_changes": false
+}

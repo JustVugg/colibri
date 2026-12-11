@@ -1,0 +1,50 @@
+{
+  "id": "CASCADE-Q36-G5-MANDATORY-001",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "prerequisites": [
+    "qwen-fixture-build-v2.json complete with file/package hashes and independent full-layer Torch reference",
+    "Canonical new retained-source archive; same sampler normalized identity as retained-plan.json",
+    "CPU host built with retained flags minus COLI_CUDA; no runtime backend DLLs or installed-model paths"
+  ],
+  "source_adaptation": "Seed test selects QWEN36_ENGINE or platform-specific executable, matching existing dump/TF fixture overrides. No sampling assertions or runtime source changed.",
+  "selectors": [
+    "tests.test_qwen36_seed.Seed",
+    "tests.test_qwen36_dump.Dump",
+    "tests.test_qwen36_tf.TeacherForcing",
+    "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest",
+    "tests.test_qwen36_prompt_snapshot.Qwen36PromptSnapshotTest",
+    "tests.test_qwen36_prompt_snapshot.Qwen36PromptCancelTest",
+    "tests.test_qwen36_prompt_snapshot.Qwen36PromptCancelSlotsTest",
+    "tests.test_qwen36_text_stops",
+    "tests.test_qwen_tool_validation",
+    "tests.test_tool_args_literal",
+    "tests.test_tool_choice_forced",
+    "tests.test_tool_text_stream",
+    "tests.test_responses_tool_choice"
+  ],
+  "arms": [null, "1"],
+  "conditions": {
+    "CPU": true,
+    "threads": 2,
+    "COLI_DENSE_I8": "0 as required by existing independent Torch full-reference gate, not a precision change to any installed recipient model",
+    "QWEN36_TINY_REQUIRED": "1",
+    "QWEN36_ENGINE": "new private qwen36.exe",
+    "tokenizer": "Existing ensure_byte_tokenizer helper, size128, created before any default-size fixture helper",
+    "reference": "Copy/hash existing generated source+converted fixture into fresh host snapshot; never derive expected outputs from the host under test"
+  },
+  "gates": {
+    "skips": "Any selected skip is HOLD; no missing-model credit",
+    "failure": "Stop after first failing arm; preserve complete outcomes/log hashes and owned Job cleanup; no retry",
+    "semantics": "Existing seed identity/difference, greedy independence, logit rows, teacher-forced reference and malformed-reference rejection, prefix/snapshot and mid-prefill cancellation/stop contracts",
+    "API_scope": "Existing local API/tool regression and fixture-backed native serving controls only, not a real user-model agent/tool benchmark"
+  },
+  "budget": {
+    "maximum_build_s": 180,
+    "maximum_arm_s": 360,
+    "maximum_total_s": 900,
+    "GPU_jobs": 0,
+    "concurrency": 1,
+    "automatic_retry": false
+  },
+  "G5": "Incremental required-fixture/native/API regression block only; full configured suite, actual-model HTTP/tools/cancel and rollback/default artifact audit must still be accounted separately"
+}

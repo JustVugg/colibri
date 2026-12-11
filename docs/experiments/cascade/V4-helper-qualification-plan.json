@@ -1,0 +1,108 @@
+{
+  "id": "CASCADE-V4-HELPER-QUALIFICATION-001",
+  "status": "FROZEN_NOT_IMPLEMENTED_OR_EXECUTED",
+  "authority_sha256": "472551288ac990f61eb8c20dfc0d551e4b553c1787b7e46719456b42e2c1e871",
+  "prior_resident_evaluation_sha256": "09d0b9c0459f173f19f7bd48eaba119721cd5c5e3f8b1773c6910ab27fdec00f",
+  "original_closure_sha256": "2977c37bb4d432436da7137f663afbc657e3637776fc6d48919e7279bb8be231",
+  "procedure": "ADAPTIVE_TRANSFER_DOE; qualification dependency only, not a new performance candidate",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "hypothesis": "Expose unchanged real GPU accessor bodies through a narrow helper unit, without resident layer load/free/data/plan/validate collisions or extra engine dependencies",
+  "factor": "Translation-unit packaging only; hard-to-change source block. No workload/precision/backend/LTO/selector changes.",
+  "alternatives": [
+    {
+      "option": "NO_CHANGE",
+      "decision": "Retained runtime/default incumbent; preserves negative, no closure progress"
+    },
+    {
+      "option": "whole resident object",
+      "decision": "Rejected by five surviving preprocessor conflicts"
+    },
+    {
+      "option": "shared real two-accessor region",
+      "decision": "Selected for separately bounded source/correctness qualification only"
+    },
+    {
+      "option": "copied production implementation, stubs, symbol renames, LTO/GC, no GPU tier",
+      "decision": "Rejected as drift, concealment or configuration confound"
+    }
+  ],
+  "implementation_contract": {
+    "source": "Move exactly the two frozen complete definitions to a shared region outside LAYER_RESIDENT, guarded by defined(COLI_V4_UNIT_LAYER_RESIDENT) || defined(COLI_V4_UNIT_LAYER_GPU_HELPERS). Include existing required headers. Do not rewrite expressions/signatures or leave duplicate definitions.",
+    "resident_ownership": "LAYER_RESIDENT continues emitting each accessor exactly once, with identical bodies and all other original resident exports. Production target object list unchanged.",
+    "make": "Explicit test-only helper object variable/rule or extend existing static-pattern target membership in Makefile.deepseek-v4; use same V4_FLAGS_STAMP/V4_DEPFLAGS and header dependencies. Parent test request and link list each include helper exactly once. Do not edit generated-labelled .units or production V4_TARGET_UNITS.",
+    "allowed_native_edit_paths": [
+      "c/deepseek_v4.c",
+      "c/Makefile.deepseek-v4",
+      "c/Makefile",
+      "c/tests/test_v4_layer_gpu_helpers.c"
+    ],
+    "phase": "Implement first in a new private approved-temp copy of sealed input; no failed-cache, installed, Dory or model writes. Review before repository runtime edit.",
+    "source_oracle": "Verbatim LF-normalized function definitions equal authority evidence, including string literals; normalize line markers only for preprocessed comparison, never strip string contents"
+  },
+  "toolchain": {
+    "compiler": "C:/Users/giaco/AppData/Local/Temp/opencode/dory-tools/winlibs/mingw64/bin/gcc.exe",
+    "compiler_sha256": "7e7ed95e0333c76afa593cbb732a4f22c37a9420b091a66b0ebb27077bf3a9b4",
+    "provider_flags_from": "V4-resident-preprocess-plan.json original_provider_command; actual child-Make flags, NOT final host-link flags",
+    "provider_plan_sha256": "4a2b35328a2772ac2187bd2314fdc4056da560b8289d8bd4a0b6b86e019f8f39",
+    "environment": "Reuse probe allowlist; validate sealed linemarker system headers before reusing saved resident output. No CPATH/LIBRARY_PATH injection."
+  },
+  "stages": [
+    {
+      "id": "S0-source",
+      "gate": "Exact allowed diff, two verbatim function bodies, unchanged public headers and units/target lists; anything else HOLD"
+    },
+    {
+      "id": "S1-preprocess",
+      "gate": "Preprocess candidate resident and helper only. Candidate resident export set and literal-preserving accessor tokens equal saved original -E output; helper emits exactly two external functions and none of five conflicting layer names. Include/flag drift HOLD."
+    },
+    {
+      "id": "S2-symbols",
+      "gate": "Compile helper with original child-Make flags. nm has exactly two defined strong project symbols, no undefined project symbols, no conflicting layer names; library dependencies retained for actual link."
+    },
+    {
+      "id": "S3-reference",
+      "gate": "Build original frozen accessor definitions as a separate reference object with reference-only symbol remapping; not a production alternative. Same headers/flags, only source-extraction and reference namespace differ."
+    },
+    {
+      "id": "S4-behavior",
+      "gate": "One deterministic CPU harness links candidate+reference. Compare return codes, pointer identity and complete gpu-array state after every operation. Exercise null weights/suffix; absent names; .weight and bare-name lookup; .weight precedence; first duplicate match; first/middle/last tensor positions; layer formatting; NULL handles; non-target sentinels; fallback; empty tensor list. No model/RNG/GPU access."
+    },
+    {
+      "id": "S5-wiring",
+      "gate": "Source and fake-compiler Make dependency checks show helper built/linked once and header/flags invalidation retained; production list and resident ownership unchanged. No full make or old failing link retry."
+    }
+  ],
+  "limits": {
+    "parallel_compiler_jobs": 1,
+    "max_preprocessor_commands": 2,
+    "preprocess_total_s": 20,
+    "max_compile_commands": 3,
+    "compile_total_s": 90,
+    "max_link_commands": 1,
+    "link_timeout_s": 15,
+    "native_helper_runs": 1,
+    "native_helper_timeout_s": 10,
+    "fake_compiler_make_commands": 4,
+    "fake_make_total_s": 20,
+    "total_wall_s": 180,
+    "full_regression_retries": 0,
+    "GPU_jobs": 0,
+    "automatic_retries": 0
+  },
+  "scope_limit": "Only two layer-GPU names; helper-native correctness is not native regression execution credit, full-link closure, model transfer, G3 completion, serving or G5.",
+  "nine_separate_original_unresolved_names": [
+    "coli_v4_engine_config",
+    "coli_v4_gpu_resident_first",
+    "coli_v4_head_cache_load",
+    "coli_v4_hot_split_on",
+    "coli_v4_hybrid_enabled",
+    "coli_v4_indexer_compressed_values",
+    "g_v4_hyb_cpu_n",
+    "g_v4_hyb_gpu_n",
+    "g_v4_hyb_upload_n"
+  ],
+  "stop": "Any source/identity/compile/symbol/behavior/wiring/timeout/owned-worker failure stops. Preserve failed receipts; no stubs, extra providers, implicit retries or full suite.",
+  "rollback": "Private-copy experiment discarded only by explicit scoped cleanup after evidence preservation; installed/runtime/defaults stay NO_CHANGE. Repository integration requires reviewed exact diff.",
+  "released_commands_this_turn": 0,
+  "G5": "HOLD"
+}

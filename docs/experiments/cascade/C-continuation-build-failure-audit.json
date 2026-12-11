@@ -1,0 +1,141 @@
+{
+  "id": "CASCADE-Q36-C-LINK-FAILURE-AUDIT-001",
+  "result_sha256": "fc62f89705bcb0dcf4933b38cad680f564735f506ddc34dcc6013e034da1044b",
+  "private_log_sha256": "c3936dcaad1482274e3ef4b05aba0daa635c4d66942bd53060060c5fb907b78d",
+  "link_target": "tests/test_deepseek_v4.exe",
+  "undefined_symbols": [
+    "coli_v4_engine_config",
+    "coli_v4_gpu_resident_first",
+    "coli_v4_head_cache_load",
+    "coli_v4_hot_split_on",
+    "coli_v4_hybrid_enabled",
+    "coli_v4_indexer_compressed_values",
+    "coli_v4_layer_gpu",
+    "coli_v4_layer_gpu_set",
+    "g_v4_hyb_cpu_n",
+    "g_v4_hyb_gpu_n",
+    "g_v4_hyb_upload_n"
+  ],
+  "linked_objects": [
+    "COLI_V4_UNIT_ST.o",
+    "COLI_V4_UNIT_CONFIG.o",
+    "COLI_V4_UNIT_MATH.o",
+    "COLI_V4_UNIT_ROUTE_BF16.o",
+    "COLI_V4_UNIT_SPARSE_ATTENTION.o",
+    "COLI_V4_UNIT_RESOURCE_PLAN.o",
+    "COLI_V4_UNIT_PROMPT.o",
+    "COLI_V4_UNIT_KV_CACHE.o",
+    "COLI_V4_UNIT_ATTENTION_CACHE.o",
+    "COLI_V4_UNIT_LAYER.o",
+    "COLI_V4_UNIT_EXPERT_STORE_HOT_ROWS16_TEST.o",
+    "COLI_V4_UNIT_NATIVE_QUANT_BATCH_TEST.o",
+    "COLI_V4_UNIT_EXPERT_ROWS16.o",
+    "COLI_V4_UNIT_NATIVE_QUANT.o",
+    "COLI_V4_UNIT_NATIVE_QUANT_DUAL.o",
+    "COLI_V4_UNIT_NATIVE_QUANT_ROWS16.o",
+    "COLI_V4_UNIT_GPU.o",
+    "backend_loader_dsv4.o"
+  ],
+  "configuration_scope": "Captured Windows regression with LTO=0; no claim that default/other-LTO baseline links fail",
+  "source_provider_map": [
+    {
+      "symbol": "coli_v4_gpu_resident_first",
+      "definition_line": 6363,
+      "guarded_unit": "COLI_V4_UNIT_EXPERT_STORE_AUTO",
+      "provider_in_link_command": false,
+      "provider_object_available": false
+    },
+    {
+      "symbol": "coli_v4_head_cache_load",
+      "definition_line": 1458,
+      "guarded_unit": "COLI_V4_UNIT_HEAD_CACHE",
+      "provider_in_link_command": false,
+      "provider_object_available": false
+    },
+    {
+      "symbol": "coli_v4_hot_split_on",
+      "definition_line": 6187,
+      "guarded_unit": "COLI_V4_UNIT_EXPERT_STORE_AUTO",
+      "provider_in_link_command": false,
+      "provider_object_available": false
+    },
+    {
+      "symbol": "coli_v4_hybrid_enabled",
+      "definition_line": 6165,
+      "guarded_unit": "COLI_V4_UNIT_EXPERT_STORE_AUTO",
+      "provider_in_link_command": false,
+      "provider_object_available": false
+    },
+    {
+      "symbol": "coli_v4_layer_gpu",
+      "definition_line": 1090,
+      "guarded_unit": "COLI_V4_UNIT_LAYER_RESIDENT",
+      "provider_in_link_command": false,
+      "provider_object_available": false
+    }
+  ],
+  "source_identity": [
+    {
+      "path": "c/deepseek_v4.c",
+      "byte_identical_to_integration_base": true,
+      "sha256": "2325bba02b67334d175c87545a75379470da8a264f5a4cd52ac26c74b1942a6c"
+    },
+    {
+      "path": "c/Makefile.deepseek-v4",
+      "byte_identical_to_integration_base": true,
+      "sha256": "7dcc3e954250a42376ce10c7ca46f985580fedfa6afbcf1646b2204de86b8a8b"
+    },
+    {
+      "path": "c/Makefile.deepseek-v4.units",
+      "byte_identical_to_integration_base": true,
+      "sha256": "514c1d9c8d0d926a9743d85ec22ae83d8e0a4e1387321bc92ac65b6b1e9872ba"
+    }
+  ],
+  "V4_test_link_block_identical_to_integration_base": true,
+  "inference": "The five source-mapped undefined functions have guarded provider units absent from the actual link command; remaining undefined names are not mapped here. Source and link-block identity support a pre-existing wiring hypothesis, but no matched baseline link or proposed repair is executed here.",
+  "sealed_cache_changes_after_failure": [
+    {
+      "binary": "tests/test_olmoe_segment_lifecycle.exe",
+      "before_sha256": "fbb7c86dcb1c5a20357f1220afc34be5bdb619b7daf1cee81e47afd4fd9c04b6",
+      "after_sha256": "7e20247dd9bf6eb09e876078585dcc12a5f19aff726d46dadfb68857f074556f"
+    }
+  ],
+  "only_approved_cached_binary_changed": true,
+  "preserved_prior_artifacts": [
+    {
+      "path": "tests/test_olmoe_segment_lifecycle.exe",
+      "backup_matches": true
+    },
+    {
+      "path": "tests/segment_runtime_nocuda.o",
+      "backup_matches": true
+    },
+    {
+      "path": "tests/test_olmoe_segment_lifecycle.d",
+      "backup_matches": true
+    }
+  ],
+  "post_failure_available_unique_entries": 276,
+  "post_failure_missing_unique_entries": [
+    "tests/test_segment_runtime.exe",
+    "tests/test_segment_conformance.exe",
+    "tests/test_glm53_nucleus.exe",
+    "tests/test_compat_prefetch.exe",
+    "tests/test_native_quant.exe",
+    "tests/test_qpack.exe",
+    "tests/test_edge_runtime.exe",
+    "tests/test_kimi_cuda_expert.exe",
+    "tests/test_xdna_execution.exe",
+    "tests/test_xdna_failure.exe",
+    "tests/test_deepseek_v4.exe",
+    "tests/test_v4_ownership.exe",
+    "tests/test_v4_serve_framing.exe",
+    "tests/test_segment_adapters_registration.exe",
+    "tests/test_edge_adapters_registration.exe"
+  ],
+  "availability_is_passed_credit": false,
+  "native_test_executions": 0,
+  "new_builds_or_retries": 0,
+  "GPU_jobs": 0,
+  "G5": "HOLD; no C execution phase or actual-recipient audit"
+}

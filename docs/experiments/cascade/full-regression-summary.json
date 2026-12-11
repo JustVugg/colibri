@@ -1,0 +1,115 @@
+{
+  "id": "CASCADE-Q36-G5-CONFIGURED-002",
+  "source_commit": "e434b69acad4cd134ef80a06f5825fec24ef9e25",
+  "complete": false,
+  "configured_successful": false,
+  "error": null,
+  "C_inventory": 295,
+  "C_build_complete": false,
+  "C_executed": 0,
+  "C_status_counts": {
+    "pass": 0,
+    "failed": 0,
+    "zero_exit_with_skip_text_not_full_pass_credit": 0
+  },
+  "C_execution_complete": false,
+  "Python_native_prerequisites_complete": true,
+  "Python_discovery_complete": true,
+  "Python_tests_run": 3925,
+  "Python_status_counts": {
+    "pass": 3221,
+    "skip": 711,
+    "failure": 3,
+    "error": 6,
+    "subtest_failure": 3,
+    "expected_failure": 0,
+    "unexpected_success": 0
+  },
+  "Python_skip_classes": {
+    "binary_unavailable": 208,
+    "platform_or_backend_scope": 116,
+    "fixture_or_model_unavailable": 220,
+    "unresolved_skip": 75,
+    "dependency_unavailable": 91,
+    "known_capability_not_passed": 1
+  },
+  "mandatory_methods_not_passed": [],
+  "negative_python_events": [
+    {
+      "id": "test_makefile_deps.GeneratedDepsWiringTest.test_every_generated_rule_compiles_one_unit_in_every_build_flavour (flavour='CUDA=1')",
+      "status": "subtest_failure",
+      "private_detail_sha256": "447d386776788f5d7d8df5248e56a59dff3c8bb9b1f4782924806595162c6fcf"
+    },
+    {
+      "id": "test_makefile_deps.GeneratedDepsWiringTest.test_every_generated_rule_compiles_one_unit_in_every_build_flavour (flavour='VK=1')",
+      "status": "subtest_failure",
+      "private_detail_sha256": "447d386776788f5d7d8df5248e56a59dff3c8bb9b1f4782924806595162c6fcf"
+    },
+    {
+      "id": "test_makefile_deps.GeneratedDepsWiringTest.test_every_generated_rule_compiles_one_unit_in_every_build_flavour (flavour='XDNA=1')",
+      "status": "subtest_failure",
+      "private_detail_sha256": "447d386776788f5d7d8df5248e56a59dff3c8bb9b1f4782924806595162c6fcf"
+    },
+    {
+      "id": "test_makefile_deps.GeneratedDepsWiringTest.test_every_generated_rule_compiles_one_unit_with_mmd",
+      "status": "failure",
+      "private_detail_sha256": "3b96a054b8ce7e2cfd3b80f0177be7a47067574b8a648b7a435c2d73bf4c0362"
+    },
+    {
+      "id": "test_makefile_deps.GeneratedDepsWiringTest.test_no_generated_rule_lists_headers_by_hand",
+      "status": "failure",
+      "private_detail_sha256": "acdd82efade277a089c49adb291c533504c66b788e121348a04e0e745d72f526"
+    },
+    {
+      "id": "test_makefile_vk_obj.MakefileVkObjTest.test_the_scan_is_not_vacuous",
+      "status": "failure",
+      "private_detail_sha256": "558c79a08412ed1203aa56f6bb2b8fcdcd6001554da2bab1c2bf4bd10ace6a90"
+    },
+    {
+      "id": "test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_budget_too_small_keeps_nothing",
+      "status": "error",
+      "private_detail_sha256": "610677055d698116beed7e0964864ea09fa8799e0ef43389484346efeccc7320"
+    },
+    {
+      "id": "test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_first_conversation_comes_back",
+      "status": "error",
+      "private_detail_sha256": "5fefb40886b05d5e0f61d6642fd4e1dd8cf812ee64419381dbca6d3a7d87b9ce"
+    },
+    {
+      "id": "test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_new_conversation_on_the_same_system_prompt",
+      "status": "error",
+      "private_detail_sha256": "5faff854f9b5cafdd52defac430aadc604f5503c41fa47bc20a1121b713f85a1"
+    },
+    {
+      "id": "test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_read_out_reads_everything",
+      "status": "error",
+      "private_detail_sha256": "7d79d84745e1c9dcd32ef8a7bb09101ae381faa2a86c205e9fb859f53a1c9c30"
+    },
+    {
+      "id": "test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_store_off",
+      "status": "error",
+      "private_detail_sha256": "c12214bd00c10ea76f03760fdd03d2373756e4bf37c0165f9f51b900856f8bd6"
+    },
+    {
+      "id": "test_qwen36_prefix_store.Qwen36PrefixStoreTest.test_two_slots_the_other_slot",
+      "status": "error",
+      "private_detail_sha256": "22fbe599a1484295b9fab1ec45fc7377dc754ce4e648ef36ac0f41fe42eceb86"
+    }
+  ],
+  "cost": {
+    "wall_s": 1178.5626905999961,
+    "failed_preflight_s": 1.080330299999332,
+    "corrected_preflight_s": 0.7963441000028979,
+    "GPU_jobs": 0
+  },
+  "G5": "HOLD: actual-recipient HTTP/tools/cancel/default-selector/rollback audit and any configured failures/gaps remain unresolved",
+  "remaining": [
+    "Every failed/unbuilt/skipped configuration remains explicit; no suite-completion or source-causation inference from process exit alone",
+    "Optional missing dependency/fixture/backend skips are not executed proof",
+    "Actual-recipient HTTP/tool/cancellation and artifact/default-selector/rollback qualification not launched by this CPU plan",
+    "Partial G3, other-model transfer, unknown CUDA backend source revision and reviewed integration remain open"
+  ],
+  "promoted": false,
+  "installed_changes": false,
+  "old_negatives_waived": false
+}

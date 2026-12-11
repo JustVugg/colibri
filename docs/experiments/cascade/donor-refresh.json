@@ -1,0 +1,179 @@
+{
+  "id": "CASCADE-DONOR-REFRESH-002",
+  "source_commit": "4bf90a9725fc3081a00ab70cfccf0631d19f71a6",
+  "scope": "Read-only source/queue refresh; working-file content hashes are authoritative, not assumed equal to commit",
+  "inventory": [
+    {
+      "path": "docs/experiments/dory-native/DORY_OPTIMISATION.pdl.json",
+      "bytes": 5696,
+      "sha256": "1f4283cdcc3f32f8ea4aec1fb929336fc0e0bb712386825d0453963bdfff8acb"
+    },
+    {
+      "path": "docs/experiments/dory-native/SEQUENTIAL_DOE.md",
+      "bytes": 7460,
+      "sha256": "417ddb4281dae677dce81d2781fe64784412bc6057d33e342af56338a6246714"
+    },
+    {
+      "path": "docs/experiments/dory-native/CAUSAL_MODEL.md",
+      "bytes": 44605,
+      "sha256": "9b0d445a671a22e192f0b33cc9b9d9f37d1da27ac27403a2b9d6429ebbd1351d"
+    },
+    {
+      "path": "docs/experiments/dory-native/OPTIMIZATION_LEDGER.md",
+      "bytes": 32614,
+      "sha256": "ee1842beec2453c8a4db4754bb9d71803af67ac93b80299c970c15c29b96d9e1"
+    },
+    {
+      "path": "docs/experiments/dory-native/COORDINATION.md",
+      "bytes": 21481,
+      "sha256": "32115ce79c634be5b4d4a51d0cfd2af269423d813d11ca5239d8565a6c7fa1f1"
+    },
+    {
+      "path": "docs/experiments/dory-native/ROADMAP.md",
+      "bytes": 36941,
+      "sha256": "e3f183926b2c8d50bb991c5b401e2e7b760a73c2598e9071a23ee8cac02f3f56"
+    },
+    {
+      "path": "docs/experiments/dory-native/LANDSCAPE.md",
+      "bytes": 17333,
+      "sha256": "3db6d0d6664c507b6e7bf963c6fb6381786740902c3fe605ecc1042f685458b6"
+    },
+    {
+      "path": "docs/experiments/dory-native/TRANSFER_REGISTRY.json",
+      "bytes": 96672,
+      "sha256": "35def9ab5e4d31576ae859f268e158fc7a0491ebe96e9ed103a9a755eadf51a2"
+    },
+    {
+      "path": "docs/experiments/dory-native/CALR_ROUTE.md",
+      "bytes": 6000,
+      "sha256": "ecaa49da22abdf544c3d95e47df088956c68aab0adaa60351169a24d81a209d6"
+    },
+    {
+      "path": "docs/experiments/dory-native/WORKLOAD_MANIFEST.json",
+      "bytes": 5878,
+      "sha256": "4c4d430e5f0a20c024bfe8113a65ae250c9e3a55133fe2f985b5d32d9575c2ab"
+    }
+  ],
+  "mechanism_index": [
+    {
+      "id": "M01",
+      "name": "packed Q5_K/Q6_K multirow extraction",
+      "status": "qualified_Dory_opt_in_default_off"
+    },
+    {
+      "id": "M02",
+      "name": "serial packed extraction",
+      "status": "qualified_Dory_opt_in_default_off"
+    },
+    {
+      "id": "M03",
+      "name": "CPU stable radix probability sorting",
+      "status": "qualified_Dory_opt_in_default_off"
+    },
+    {
+      "id": "M04",
+      "name": "borrowed packed tensor arenas",
+      "status": "qualified_Dory_opt_in_memory_improvement"
+    },
+    {
+      "id": "M05",
+      "name": "Q norm then scale epilogue",
+      "status": "integrated_G1_passed_G2_exploratory_NO_CHANGE_not_main"
+    },
+    {
+      "id": "M06",
+      "name": "physical weight to virtual recurrence/cache mapping",
+      "status": "retained_not_new_optimization"
+    },
+    {
+      "id": "M07",
+      "name": "single-owner prefix checkpoint and ring restoration",
+      "status": "retained_single_entry_not_general_rollback"
+    },
+    {
+      "id": "M08",
+      "name": "bounded exact attention fusion",
+      "status": "bounded_retained_unbounded_rejected"
+    },
+    {
+      "id": "M09",
+      "name": "group independent projections prototype",
+      "status": "rejected_closed_G2"
+    },
+    {
+      "id": "M10",
+      "name": "cached CUDA Graph replay",
+      "status": "deferred_source_only"
+    },
+    {
+      "id": "M11",
+      "name": "BF16 head arithmetic-only tuning",
+      "status": "arithmetic_only_closed_deprioritized"
+    },
+    {
+      "id": "M12",
+      "name": "representation-aware exact compute research",
+      "status": "conditional_research_not_promoted"
+    },
+    {
+      "id": "M13",
+      "name": "matched serving boundary observation",
+      "status": "CPU_latched_monitor_controller_passed_physical_provider_and_lease_HOLD"
+    },
+    {
+      "id": "M14",
+      "name": "NR4 exact float-code conversion reuse",
+      "status": "isolated_default_off_corpus_passed_G2_unqualified_reference_noise_route_deferred"
+    },
+    {
+      "id": "M15",
+      "name": "CPU request preparation phase attribution",
+      "status": "single_dual_counter_diagnostic_wall_noise_failed_cycles_comoving_claim_consumed_CPUtiming_deferred_NO_CHANGE"
+    },
+    {
+      "id": "M16",
+      "name": "Prefix checkpoint high-water reservation lifecycle",
+      "status": "retained_lifecycle_eligibility_unestablished_backend_implementation_deferred_no_G1"
+    },
+    {
+      "id": "M17",
+      "name": "Single-token serving output buffer reuse feasibility",
+      "status": "G0_bound_feasible_useful_cost_unknown_production_G1_deferred"
+    },
+    {
+      "id": "M18",
+      "name": "Valid-prefix selective overwritten-ring restoration",
+      "status": "user_requested_pause_control_unestablished_native_work_deferred_NO_CHANGE"
+    }
+  ],
+  "no_duplicate_registry": "This is only a donor version/index receipt; original donor snapshot values in TRANSFER_REGISTRY.json remain structurally immutable. No new target performance result is inferred.",
+  "decision": {
+    "M03": "Continue configured regression and retain default-off; existing measured target scope unchanged.",
+    "M01_M02": "Unresolved exact float-route eligibility and backend source identity; do not change activation precision to force applicability.",
+    "M04": "Qwen already has arena; no incremental saving assigned.",
+    "M05_M08": "Recipient arithmetic/tree eligibility unproven; no direct kernel transplant.",
+    "M09": "Donor G2 rejection preserved; do not reopen without distinct mechanism.",
+    "M13_M18": "Newer diagnostics/lifecycle/tokenizer candidates are source-only, held or control-unqualified in donor; no inferred transferable gain."
+  },
+  "next_rank": [
+    {
+      "rank": 1,
+      "action": "Resolve cheap configured regression gaps for already-large M03 gain",
+      "value": "Protect retention; no new tuning claim"
+    },
+    {
+      "rank": 2,
+      "action": "Held-out same-sampler model/regime eligibility and mandatory fixture availability",
+      "value": "Expand proof only if cheap compatible fixtures exist"
+    },
+    {
+      "rank": 3,
+      "action": "M01/M02 actual unchanged-precision route inventory",
+      "value": "No GPU test until affected fraction and backend source are resolved"
+    }
+  ],
+  "Dory_modified": false,
+  "GPU_jobs": 0,
+  "gain": null,
+  "convergence": false
+}

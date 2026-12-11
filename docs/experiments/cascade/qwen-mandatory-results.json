@@ -1,0 +1,459 @@
+{
+  "experiment": "CASCADE-Q36-G5-MANDATORY-001",
+  "source_commit": "1e5c1308a79915c785ee3751cb897673c7f6affa",
+  "plan_sha256": "9e47c56a9be0a8db6973c85985b1e1c9938ebfda585e6c2144d45a6a21a3ca51",
+  "private_directory": "C:\\Users\\giaco\\AppData\\Local\\Temp\\opencode\\cascade-qwen-mandatory-amx2rat5",
+  "fixture_receipt_sha256": "b682ea02b33dc543c12fd194c20f34787b6cf17ec6357d839889c23ac839afe1",
+  "fixture_tokenizer_sha256": "f439ce39c2a2847f83e93cbdde92ca56da8683bb226e936056795e93dbe978a7",
+  "sampler_normalized_sha256": "d1790464ed3be64df7bc2741d836fafc2d505e2d0ef72f61b30782925ceed625",
+  "flags": [
+    "-D_FILE_OFFSET_BITS=64",
+    "-O3",
+    "-march=x86-64-v3",
+    "-fopenmp",
+    "-fno-fast-math",
+    "-ffp-contract=off",
+    "-Wno-unused-function",
+    "-Wno-unused-parameter"
+  ],
+  "steps": [
+    {
+      "name": "build-retained-CPU-host",
+      "exit_code": 0,
+      "wall_s": 38.670246900001075,
+      "private_log": "build-retained-CPU-host.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "owned_job_closed": true
+    },
+    {
+      "name": "mandatory-None",
+      "exit_code": 0,
+      "wall_s": 8.286847600000328,
+      "private_log": "mandatory-None.log",
+      "log_sha256": "d0b811f60543f8b9016346d0287fab7d6d6e0ffea4f3acd9d8280ec4ece14f45",
+      "owned_job_closed": true
+    }
+  ],
+  "arms": [
+    {
+      "selector": null,
+      "tests_run": 79,
+      "outcomes": [
+        {
+          "id": "tests.test_qwen36_seed.Seed.test_another_seed_other_draws",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_seed.Seed.test_greedy_ignores_the_seed",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_seed.Seed.test_same_seed_same_draws",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_dump.Dump.test_one_row_per_token_and_the_argmax_is_the_token",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_dump.Dump.test_requests_append_and_repeat",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_tf.TeacherForcing.test_a_reference_without_tf_pred_fails",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_tf.TeacherForcing.test_a_wrong_prediction_fails_and_names_the_position",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_tf.TeacherForcing.test_allowance_must_be_a_count",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_tf.TeacherForcing.test_dump_holds_one_row_a_position",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_tf.TeacherForcing.test_every_position_matches",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_tf.TeacherForcing.test_without_tf_the_greedy_oracle_runs",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_a_changed_turn_reuses_up_to_where_it_changes",
+          "status": "skip",
+          "private_detail_sha256": "c2160ca89d5fb4822b9292bed7ecce18fc22fffd086b0ca51b410a6ae392b15d"
+        },
+        {
+          "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_a_diverging_prompt_is_not_reused",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_a_new_shorter_conversation_keeps_its_own_state",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_a_short_request_between_two_turns_keeps_the_conversation",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_a_shorter_prompt_after_a_longer_one",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_a_turn_that_replays_the_reply_is_never_wrong",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_layer_polled_prefill_matches_unpolled_mux",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_multiplexed_submissions_are_not_consumed_by_cancel_poll",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_queued_cancel_skips_prefill_and_emits_no_data",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_queued_stop_is_successful_and_preserves_next_turn",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_reuse_matches_the_same_engine_with_reuse_disabled",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_reused_prefix_yields_identical_tokens",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_three_turns_keep_reusing",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prefix_serve.Qwen36PrefixServeTest.test_two_short_requests_between_two_turns_keep_the_conversation",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prompt_snapshot.Qwen36PromptSnapshotTest.test_a_cancel_after_the_whole_prompt_keeps_its_end",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prompt_snapshot.Qwen36PromptSnapshotTest.test_a_retry_of_the_last_prompt_reads_nothing",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prompt_snapshot.Qwen36PromptSnapshotTest.test_an_edited_answer_resumes_where_the_last_prompt_ended",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prompt_snapshot.Qwen36PromptSnapshotTest.test_another_turn_after_a_retry_resumes_from_it_again",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prompt_snapshot.Qwen36PromptSnapshotTest.test_off_reads_the_conversation_again",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prompt_snapshot.Qwen36PromptCancelTest.test_a_cancel_stops_the_prompt_at_once",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prompt_snapshot.Qwen36PromptCancelTest.test_a_cancel_stops_the_prompt_midway",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prompt_snapshot.Qwen36PromptCancelTest.test_without_the_snapshot_a_stopped_read_starts_over",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prompt_snapshot.Qwen36PromptCancelSlotsTest.test_a_cancel_stops_the_prompt_at_once",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prompt_snapshot.Qwen36PromptCancelSlotsTest.test_a_cancel_stops_the_prompt_midway",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_prompt_snapshot.Qwen36PromptCancelSlotsTest.test_the_other_slots_frames_wait_for_the_read",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_text_stops.QwenStopProtocolTest.test_stop_succeeds_and_cancel_remains_an_error",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_text_stops.QwenTextStopTest.test_explicit_ignore_leading_stop_is_honored",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_text_stops.QwenTextStopTest.test_explicit_stops_and_raw_completions_keep_their_policy",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen36_text_stops.QwenTextStopTest.test_spelled_role_markers_do_not_leak_across_chunks",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen_tool_validation.QwenToolHTTPTest.test_invalid_required_entry_is_a_400_before_generation",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen_tool_validation.QwenToolHTTPTest.test_streaming_and_nonstreaming_agree_on_calls_and_examples",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen_tool_validation.QwenToolValidationTest.test_a_ref_that_points_at_itself_is_untyped",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen_tool_validation.QwenToolValidationTest.test_complete_inner_blocks_recover_with_declared_types",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen_tool_validation.QwenToolValidationTest.test_nullable_and_union_types",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen_tool_validation.QwenToolValidationTest.test_only_accepted_wrapped_calls_are_removed",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen_tool_validation.QwenToolValidationTest.test_prose_examples_and_missing_tool_declarations_are_not_recovered",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen_tool_validation.QwenToolValidationTest.test_stream_release_and_recovery_at_every_split",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen_tool_validation.QwenToolValidationTest.test_types_declared_through_anyof_oneof_allof_and_ref",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen_tool_validation.QwenToolValidationTest.test_unparsed_body_and_duplicate_parameters_are_not_recovered",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen_tool_validation.QwenToolValidationTest.test_untrusted_or_incomplete_arguments_are_not_calls",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_qwen_tool_validation.QwenToolValidationTest.test_wrong_types_and_nonfinite_values_stay_text",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_args_literal.EveryFormTest.test_deepseek_v4_and_v41_arguments_are_json",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_args_literal.EveryFormTest.test_glm_and_flint_form",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_args_literal.EveryFormTest.test_glm_strict_mode_reads_json_only",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_args_literal.EveryFormTest.test_kimi_k3_by_the_written_type",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_args_literal.EveryFormTest.test_muse",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_args_literal.EveryFormTest.test_qwen_form_and_mimo",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_args_literal.LiteralHTTPTest.test_flint_reply_and_the_qwen_form",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_args_literal.LiteralReaderTest.test_everything_else_is_not_read",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_args_literal.LiteralReaderTest.test_python_and_json_literals_become_the_declared_container",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_args_literal.LiteralReaderTest.test_the_text_is_never_run",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_args_literal.NonFiniteArgumentTest.test_glm_form_keeps_the_text",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_args_literal.NonFiniteArgumentTest.test_glm_salvaged_payload_keeps_the_text",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_args_literal.NonFiniteArgumentTest.test_mistral_form_is_not_a_call",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_choice_forced.ForcedFunction.test_a_forced_function_is_offered_alone_and_named",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_choice_forced.ForcedFunction.test_auto_and_required_are_unchanged",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_choice_forced.MistralLarge4ToolChoice.test_a_forced_function_is_offered_alone",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_choice_forced.MistralLarge4ToolChoice.test_auto_and_required_offer_every_tool",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_choice_forced.MistralLarge4ToolChoice.test_none_offers_no_tools",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_text_stream.ToolTextStreamTest.test_a_reply_with_no_call_is_all_text_at_every_cut",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_text_stream.ToolTextStreamTest.test_nothing_is_held_once_the_side_channel_has_the_calls",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_text_stream.ToolTextStreamTest.test_text_before_a_call_at_every_cut",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_text_stream.ToolTextStreamTest.test_the_glm_form_keeps_its_prose_at_every_cut",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_tool_text_stream.ToolTextStreamTest.test_the_qwen_form_gives_its_calls",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_responses_tool_choice.NamedToolChoiceTest.test_existing_string_choices_are_preserved",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_responses_tool_choice.NamedToolChoiceTest.test_named_custom_tool_uses_its_function_wrapper",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_responses_tool_choice.NamedToolChoiceTest.test_named_function_is_forced",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "tests.test_responses_tool_choice.NamedToolChoiceTest.test_omitted_choice_stays_omitted",
+          "status": "pass",
+          "private_detail_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ],
+      "counts": {
+        "pass": 78,
+        "skip": 1,
+        "failure": 0,
+        "error": 0,
+        "subtest_failure": 0
+      },
+      "private_outcomes_sha256": "f0afdf704a6895b57d55a2aa81dc6c6faada2ad10ad67899b3d028586067a1a3"
+    }
+  ],
+  "complete": false,
+  "GPU_jobs": 0,
+  "installed_changes": false,
+  "promoted": false,
+  "G5": "HOLD: mandatory generated-Qwen block, not full configured suite/actual-model API/tools",
+  "wall_s": 47.01396290000412,
+  "host_sha256": "7ff9a14efa371767310b3c5805ac8497d86b6f8f98e0daabc5c18393ad64d574",
+  "error": {
+    "type": "AssertionError",
+    "message": "No missing-fixture/skipped gate credit"
+  }
+}

@@ -1,0 +1,145 @@
+{
+  "experiment": "CASCADE-Q36-G5-CPU-001",
+  "source_commit": "4eb227b872e01225b1ea9c4fb9293201bf279505",
+  "integration_base": "ab98f29f8acef3a48dc37838c3d896c9acc9b908",
+  "negative_status_events": 16,
+  "all_failing_test_sources_byte_identical_to_base": false,
+  "source_checks": [
+    {
+      "path": "c/tests/test_cli_output.py",
+      "integration_base_sha256": "fe3058106145f6cb3f02966281e2c0cfb3b4d4ef3c9d234ac1322f338e8d98f2",
+      "private_snapshot_sha256": "be405ab4202588147bc1448ad629ff58a278180498ac7f5fad136ba1c71a9b51",
+      "byte_identical_to_integration_base": false
+    },
+    {
+      "path": "c/tests/test_gguf_byte_overflow.py",
+      "integration_base_sha256": "ad508cb5842d2754cf6eb5668c6c5491e594894c406a94faf9a78132ab68bfad",
+      "private_snapshot_sha256": "b0428b4a847432cbe6f9c74484467c2456070c7fc253ebfe2434192476729133",
+      "byte_identical_to_integration_base": false
+    },
+    {
+      "path": "c/tests/test_gguf_internal_types.py",
+      "integration_base_sha256": "ea7477c6f6e8bacf5442beab584b6dd620b7983bb0fd529d47a9f03d19fbb145",
+      "private_snapshot_sha256": "67f7faabeb474b575f49604991d77a48768c54dfd5f168127e27ef915758cf32",
+      "byte_identical_to_integration_base": false
+    },
+    {
+      "path": "c/tests/test_gguf_split_path.py",
+      "integration_base_sha256": "2b571d0df4abee87cba1f73b61c766e27cd8bbf6cae704143c5e517debb07e6a",
+      "private_snapshot_sha256": "d475210729ecedaf6f2f33b619e48cba4c1d5aad756005186e9d6aa528149bd3",
+      "byte_identical_to_integration_base": false
+    },
+    {
+      "path": "c/tests/test_gguf_wide_values.py",
+      "integration_base_sha256": "a6df5c7b008d2bfb55e9c9898f7e4f0c1123a62a19f8817e6f52cd5afbbd0e6e",
+      "private_snapshot_sha256": "dff623a822cee458df03156eb1a6354e1806f0330f035e9c035d52eca877432f",
+      "byte_identical_to_integration_base": false
+    },
+    {
+      "path": "c/tests/test_mimo_chat_template.py",
+      "integration_base_sha256": "6921a63b659096d794ec03bfc218e81b335d5f511c11451205fe4cc5c58052e3",
+      "private_snapshot_sha256": "02c152105553038fb43cc923d63b3415abd6a4c813c898ef97eeafa491482815",
+      "byte_identical_to_integration_base": false
+    },
+    {
+      "path": "c/tests/test_qwen3_coder_chat_template.py",
+      "integration_base_sha256": "668e15157917858bc73793a339d69605d99c5ddd8f488443af5b350a9b6bdee4",
+      "private_snapshot_sha256": "411ba00040b303a6caa9111933735fcc8e523e83063650bd933c87ee15dcd3f5",
+      "byte_identical_to_integration_base": false
+    },
+    {
+      "path": "c/tests/test_qwen_image_cli.py",
+      "integration_base_sha256": "db4c1833f48a00beef031557adea59296e657985fe76964056d8a988e2e63eb7",
+      "private_snapshot_sha256": "4f9a5b1791fcc5b389cd0af6ec1aabc4a8fbc151625da6a16c9087005a1610c1",
+      "byte_identical_to_integration_base": false
+    },
+    {
+      "path": "c/tests/test_setup_flow.py",
+      "integration_base_sha256": "262700a408dfc4dbed2500d5f562dac4472ebe2ae5f9613eec9874bf64fbb7a9",
+      "private_snapshot_sha256": "7459486e7dfc0937235b91891b894335cc7b605231fd6643a0094fb5bf3a781a",
+      "byte_identical_to_integration_base": false
+    },
+    {
+      "path": "c/tests/test_st_gguf_expert_count.py",
+      "integration_base_sha256": "ef275ff6c198d2e395642e38e7ced0c0b81d405fb08212ed3f359973beafce48",
+      "private_snapshot_sha256": "0a181e5a7636f71a54b59fb9f9f57184ee145463577d6b3ac736b7a2f2be6087",
+      "byte_identical_to_integration_base": false
+    }
+  ],
+  "template_checks": [
+    {
+      "path": "c/tests/fixtures/mimo_v26_chat_template.jinja",
+      "observed_sha256": "0e893640014bd5bd74a34bd9c102c35be4d560a839af428e7924146c539c7f82",
+      "expected_test_sha256": "11ea52e156de38a458e6b7720ad45915d65b97d4ec979a09f55e3c9bd1b4d059",
+      "integration_base_sha256": "11ea52e156de38a458e6b7720ad45915d65b97d4ec979a09f55e3c9bd1b4d059",
+      "byte_identical_to_integration_base": false,
+      "LF_normalized_sha256": "11ea52e156de38a458e6b7720ad45915d65b97d4ec979a09f55e3c9bd1b4d059",
+      "LF_normalized_matches_expected": true,
+      "CRLF_count": 95
+    },
+    {
+      "path": "c/tests/fixtures/qwen3_coder_chat_template.jinja",
+      "observed_sha256": "e14eb779d4a91789ec3a5e6a9d00e29ce6b475783931d2e9c00a10910f1f0829",
+      "expected_test_sha256": "5a38bfa05833266240066aedc497decc9b00cc0d3e3b8cceea98cf530196ab06",
+      "integration_base_sha256": "5a38bfa05833266240066aedc497decc9b00cc0d3e3b8cceea98cf530196ab06",
+      "byte_identical_to_integration_base": false,
+      "LF_normalized_sha256": "5a38bfa05833266240066aedc497decc9b00cc0d3e3b8cceea98cf530196ab06",
+      "LF_normalized_matches_expected": true,
+      "CRLF_count": 117
+    }
+  ],
+  "groups": [
+    {
+      "ids": [
+        "test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='inkling')",
+        "test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='kimi')",
+        "test_cli_output.OmpThreadsForEveryEngineTest.test_other_engines_get_physical_cores (arch='olmoe')"
+      ],
+      "observation": "Runner forced OMP_NUM_THREADS=2; tests expect default physical-core selection6.",
+      "classification": "configured-environment conflict; no corrected rerun"
+    },
+    {
+      "ids": [
+        "setUpClass (test_gguf_byte_overflow.GgufByteOverflow)",
+        "setUpClass (test_gguf_internal_types.GgufInternalTypes)",
+        "setUpClass (test_gguf_split_path.GgufSplitPath)",
+        "setUpClass (test_gguf_wide_values.GgufWideValues)",
+        "setUpClass (test_st_gguf_expert_count.FusedExpertCount)"
+      ],
+      "observation": "Five setup-class compiler launches requested CC or cc; runner selected GCC for explicit C builds but did not export CC to discovery.",
+      "classification": "compiler lookup setup errors; no corrected rerun"
+    },
+    {
+      "ids": [
+        "test_mimo_chat_template.MimoTemplateTest.test_template_fixture_is_the_release",
+        "test_qwen3_coder_chat_template.Qwen3CoderTemplateTest.test_template_fixture_is_the_release"
+      ],
+      "observation": "Template digest checks investigated against immutable integration-base bytes and LF normalization below.",
+      "classification": "fixture identity checks remain failed, not waived by normalization"
+    },
+    {
+      "ids": [
+        "test_qwen_image_cli.LauncherTest.test_need_model_wants_the_processor_tokenizer"
+      ],
+      "observation": "Assertion expects processor/tokenizer.json while Windows exception renders backslash separators.",
+      "classification": "platform-path mismatch hypothesis; no test weakening"
+    },
+    {
+      "ids": [
+        "test_setup_flow.ServerControl.test_a_taken_port_moves_to_the_next_free_one",
+        "test_setup_flow.ServerControl.test_finish_keeps_config_when_the_port_does_not_change",
+        "test_setup_flow.ServerControl.test_no_ui_reaches_the_launcher",
+        "test_setup_flow.ServerControl.test_start_status_stop",
+        "test_setup_flow.ServerControl.test_start_status_stop"
+      ],
+      "observation": "Runner forced COLI_VULKAN=0 but stand-in launcher test expects1; four setup-flow teardown errors report Windows log file still in use.",
+      "classification": "environment/teardown observations; Job closure subsequently terminates owned descendants, but test errors are not passes"
+    }
+  ],
+  "inference": "Static source/fixture discrimination only. Does not establish that all failures reproduce on baseline, nor prove full-suite correctness.",
+  "status_count_warning": "Status events include class-level skips/errors and subtests; do not sum them as unique tests. Standard runner testsRun is recorded separately.",
+  "G5": "HOLD; no result relabelled",
+  "retries": 0,
+  "GPU_model_starts": 0,
+  "next_minimal_check": "Separately freeze only relevant baseline/fixture confirmations; do not rerun the full suite or performance screen to hide negatives."
+}

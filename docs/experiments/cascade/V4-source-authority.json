@@ -1,0 +1,146 @@
+{
+  "id": "CASCADE-V4-SOURCE-AUTHORITY-001",
+  "source_commit": "7ee38982b3688ea4bdd513cc8e8dfaf5db5c35df",
+  "driver_sha256": "53edf78f093ec9ad7a0d6256e85f5cf3b5612744f224057fc031992cf80b969e",
+  "tracked_path_count": 2752,
+  "tracked_generator_matches": [],
+  "tracked_split_source_matches": [],
+  "accessible_generator_history_command": [
+    "git",
+    "log",
+    "--all",
+    "--format=%H %s",
+    "--",
+    "**/_amalgamate_v4.py",
+    "**/deepseek_v4_layer.c"
+  ],
+  "accessible_generator_history_stdout": "",
+  "checks": [
+    {
+      "command": [
+        "git",
+        "log",
+        "--no-merges",
+        "-6",
+        "--format=%H %s",
+        "--",
+        "c/deepseek_v4.c"
+      ],
+      "stdout": "f5fc89a3854e5e93ba9cf9d7d1af4151667fb58a cuda: a memory map and a decode window for Ledger\n7eb6addc853db51dc44f01b431c4672ffa0f6a0b deepseek_v4: DSV4_CUDA_REQUIRE=1 fails the open instead of a CPU fallback\n2dcfeea44c0dddcdeb7e6a8672cbc175b19f46db deepseek-v4: a GGUF keeps its routed experts in the cache on CUDA, as before the resident mirrors\n65fac3eed9a2061c25217d65dc7bb659cb3bbb03 dsv4 hip: V4_HOT_SPLIT on by itself while the dense mirrors stay in RAM\ne2a3fe6eb4e864292cb12a65a7abd0b5423337e4 omp_tune: a quota-bounded team never above the affinity mask; every team sized from the CPU count bounded by the quota (#2914)\n80cd7c7f67dfd1f768b255d21c26fc28094142b8 dsv4: V4_HOT_SPLIT, hot experts on the card and the rest on the CPU at once\n",
+      "exit_code": 0
+    },
+    {
+      "command": [
+        "git",
+        "show",
+        "7eb6addc853db51dc44f01b431c4672ffa0f6a0b",
+        "--",
+        "c/deepseek_v4.c"
+      ],
+      "stdout": "commit 7eb6addc853db51dc44f01b431c4672ffa0f6a0b\nAuthor: KairaCode <46002471+KairaCode@users.noreply.github.com>\nDate:   Mon Nov 23 01:38:00 2026 +0100\n\n    deepseek_v4: DSV4_CUDA_REQUIRE=1 fails the open instead of a CPU fallback\n    \n    Every place the V4 GPU tier's open gives up and leaves the model on the CPU\n    (backend DLL or its CUDA runtime missing, init failure, a device the build\n    cannot run, DSV4_CUDA=0) now goes through v4_gpu_fallback: with\n    DSV4_CUDA_REQUIRE=1 it prints \"v4_gpu error=gpu-required (<cause>)\" and the\n    open fails, so deepseek_v4 exits 1. A build without the tier refuses before\n    reading any weight. Default off: nothing changes without the switch.\n    \n    Tests: test_deepseek_v4_tiny checks REQUIRE=1 + DSV4_CUDA=0 exits non-zero\n    and REQUIRE=0 runs (no GPU needed); test_dsv4_dll_path (Windows + GPU) checks\n    a missing DLL with the switch exits with the cause, and falls back without.\n    \n    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\ndiff --git a/c/deepseek_v4.c b/c/deepseek_v4.c\nindex 3bb4ec5a..2f8f7aa4 100644\n--- a/c/deepseek_v4.c\n+++ b/c/deepseek_v4.c\n@@ -12521,6 +12521,14 @@ int coli_v4_engine_open(ColiV4Engine **output,\n         goto fail;\n     }\n     engine->runtime.target_model_dir = engine->owned_target_model_dir;\n+#ifndef COLI_V4_GPU_TIER\n+    if (coli_v4_gpu_required()) {   /* before any weight is read: nothing here can start a GPU */\n+        if (error && error_size)\n+            snprintf(error, error_size, \"DSV4_CUDA_REQUIRE=1: this build has no CUDA tier \"\n+                                        \"(build with CUDA=1 or HIP=1)\");\n+        goto fail;\n+    }\n+#endif\n     engine->runtime.memory_limit_bytes = options->memory_limit_bytes;\n     engine->runtime.context_tokens =\n         options->context_tokens > 0 ? options->context_tokens : 4096;\n@@ -12661,6 +12669,14 @@ fail:\n  * batched attention's helpers take it where a layer has no FP8 mirror to find it by (a GGUF) */\n static int g_v4_gpu_open_device = -1;\n \n+/* DSV4_CUDA_REQUIRE=1: a tier that does not start fails the open instead of running the\n+ * whole model on the CPU at a fraction of the speed. Returns what the open returns. */\n+static int v4_gpu_fallback(const char *why) {\n+    if (!coli_v4_gpu_required()) return 0;\n+    fprintf(stderr, \"v4_gpu error=gpu-required (%s); DSV4_CUDA_REQUIRE=1 stops the CPU fallback\\n\", why);\n+    return -1;\n+}\n+\n static int v4_gpu_wanted(void) {\n     const char *setting = getenv(\"DSV4_CUDA\");\n     if (setting && atoi(setting) == 0) return 0;\n@@ -12738,7 +12754,7 @@ int coli_v4_gpu_engine_open(ColiV4Engine *engine) {\n     if (!engine) return -1;\n     engine->gpu.enabled = 0;\n     engine->gpu.device = 0;\n-    if (!v4_gpu_wanted()) return 0;\n+    if (!v4_gpu_wanted()) return v4_gpu_fallback(\"DSV4_CUDA=0\");\n #ifdef COLI_VULKAN\n     {   /* This path mirrors native FP4 experts and FP8 and bf16 matrices only\n          * (v4_gpu_expert_attach_cached_ex): a GGUF's experts and dense part stayed on the CPU\n@@ -12831,7 +12847,7 @@ int coli_v4_gpu_engine_open(ColiV4Engine *engine) {\n     }\n     if (count == 1 && ndevices == 1 && !dsv4_cuda_init(&device, 1)) {\n         fprintf(stderr, \"v4_gpu warning=backend-unavailable; continuing-CPU\\n\");\n-        return 0;\n+        return v4_gpu_fallback(\"backend-unavailable\");\n     }\n     if (count > 1) {\n         dsv4_cuda_set_peer_best_effort(1);\n@@ -12851,7 +12867,7 @@ int coli_v4_gpu_engine_open(ColiV4Engine *engine) {\n                             \"continuing-CPU (rebuild without DEEPGEMM for sm_80+)\\n\",\n                     dsv4_cuda_backend_name(), engine->gpu.devices[i]);\n             dsv4_cuda_shutdown();\n-            return count > 1 ? -1 : 0;\n+            return count > 1 ? -1 : v4_gpu_fallback(\"unsupported device\");\n         }\n     }\n     engine->gpu.device_count = count;\n",
+      "exit_code": 0
+    },
+    {
+      "command": [
+        "git",
+        "show",
+        "e88f4494c1b6640239981d60b5e4e7e12c199e0e",
+        "--",
+        "c/Makefile.deepseek-v4.units"
+      ],
+      "stdout": "commit e88f4494c1b6640239981d60b5e4e7e12c199e0e\nAuthor: JustVugg <JustVugg@users.noreply.github.com>\nDate:   Tue Aug 25 13:34:51 2026 +0200\n\n    feat(segment): add range-native adapters for all engines\n\ndiff --git a/c/Makefile.deepseek-v4.units b/c/Makefile.deepseek-v4.units\nindex 21c5123a..77da4bbc 100644\n--- a/c/Makefile.deepseek-v4.units\n+++ b/c/Makefile.deepseek-v4.units\n@@ -33,3 +33,4 @@ V4_TEST_UNITS = \\\n \tCOLI_V4_UNIT_EXPERT \\\n \tCOLI_V4_UNIT_EXPERT_STORE \\\n \tCOLI_V4_UNIT_LAYER\n+V4_SEGMENT_UNIT = COLI_V4_UNIT_SEGMENT_ADAPTER\n",
+      "exit_code": 0
+    },
+    {
+      "command": [
+        "git",
+        "grep",
+        "-n",
+        "-i",
+        "-E",
+        "_amalgamate_v4|amalgamat",
+        "--",
+        "c/Makefile*",
+        ".github/workflows",
+        "docs/deepseek-v4.md"
+      ],
+      "stdout": ".github/workflows/ci.yml:625:      # V4 remains conditional because its amalgamated target is unsupported on\nc/Makefile.deepseek-v4:1:# DeepSeek V4 amalgamation build \u2014 x86-64/aarch64 Linux, Windows/MSYS2, and\nc/Makefile.deepseek-v4:374:# Build just the amalgamation unit + registry objects (no link). External\nc/Makefile.deepseek-v4.units:1:# Generated by _amalgamate_v4.py \u2014 object units for amalgamated sources.\ndocs/deepseek-v4.md:38:- Production code is in `c/deepseek_v4.c` (amalgamated units); the public\n",
+      "exit_code": 0
+    }
+  ],
+  "source_seals": {
+    "c/deepseek_v4.c": {
+      "git_blob": "0760090689c26216c46335adf5c74c16497d8613",
+      "git_blob_sha256": "2325bba02b67334d175c87545a75379470da8a264f5a4cd52ac26c74b1942a6c"
+    },
+    "c/deepseek_v4_internal.h": {
+      "git_blob": "4ec3cc1812b4daa1ea121933b121dbb234e42a24",
+      "git_blob_sha256": "15b05f7f3ebea2e55960c37bd301bce53a8607042c0ffd43b941c28fb636e6dc"
+    },
+    "c/deepseek_v4.h": {
+      "git_blob": "a5750f13b0c92f5855e581e2f83aefca5b341b08",
+      "git_blob_sha256": "2c15027e3a4602c33178d18d20b708bb045f8ec54845d87212322ff16bf5e29e"
+    },
+    "c/Makefile": {
+      "git_blob": "064d52ccf60e15e728b6212bf078d4ec7e754a93",
+      "git_blob_sha256": "35c41ccdbf0b45ba8580e389a9d484ae97ecdbef3f677dc5ef6c9344fb046701"
+    },
+    "c/Makefile.deepseek-v4": {
+      "git_blob": "47ba90f380c5f17704c10525c5c2d4a8c1a8c65a",
+      "git_blob_sha256": "7dcc3e954250a42376ce10c7ca46f985580fedfa6afbcf1646b2204de86b8a8b"
+    },
+    "c/Makefile.deepseek-v4.units": {
+      "git_blob": "77da4bbcb6600e116a06d3f5ec310897c0c11a2d",
+      "git_blob_sha256": "514c1d9c8d0d926a9743d85ec22ae83d8e0a4e1387321bc92ac65b6b1e9872ba"
+    },
+    "docs/deepseek-v4.md": {
+      "git_blob": "1c57043e350db32f1161427ca788ea231cbccf82",
+      "git_blob_sha256": "53057edd452b9393fd99016d9b07f53061de809cfc036c75e106af9f22761e49"
+    }
+  },
+  "live_donor_document_sha256": {
+    "DORY_OPTIMISATION.pdl.json": "1f4283cdcc3f32f8ea4aec1fb929336fc0e0bb712386825d0453963bdfff8acb",
+    "SEQUENTIAL_DOE.md": "417ddb4281dae677dce81d2781fe64784412bc6057d33e342af56338a6246714",
+    "CAUSAL_MODEL.md": "9b0d445a671a22e192f0b33cc9b9d9f37d1da27ac27403a2b9d6429ebbd1351d",
+    "OPTIMIZATION_LEDGER.md": "ee1842beec2453c8a4db4754bb9d71803af67ac93b80299c970c15c29b96d9e1",
+    "COORDINATION.md": "32115ce79c634be5b4d4a51d0cfd2af269423d813d11ca5239d8565a6c7fa1f1",
+    "ROADMAP.md": "e3f183926b2c8d50bb991c5b401e2e7b760a73c2598e9071a23ee8cac02f3f56",
+    "LANDSCAPE.md": "3db6d0d6664c507b6e7bf963c6fb6381786740902c3fe605ecc1042f685458b6",
+    "TRANSFER_REGISTRY.json": "35def9ab5e4d31576ae859f268e158fc7a0491ebe96e9ed103a9a755eadf51a2",
+    "CALR_ROUTE.md": "ecaa49da22abdf544c3d95e47df088956c68aab0adaa60351169a24d81a209d6",
+    "WORKLOAD_MANIFEST.json": "4c4d430e5f0a20c024bfe8113a65ae250c9e3a55133fe2f985b5d32d9575c2ab"
+  },
+  "decision": "Use checked-in c/deepseek_v4.c as repository-maintained production source; direct source/Make edits are the supported local route evidenced by docs, compile rules and history. Leave generated-labelled unit metadata untouched for this split.",
+  "boundary": "Original generator/source fragments not recovered. No claim about inaccessible refs, upstream author intent, external generator availability, regenerated equality or canonical CALR/AST compliance.",
+  "planned_edit_locus": [
+    "c/deepseek_v4.c",
+    "c/Makefile.deepseek-v4",
+    "c/Makefile",
+    "c/tests/test_v4_layer_gpu_helpers.c"
+  ],
+  "do_not_edit": [
+    "c/Makefile.deepseek-v4.units",
+    "c/deepseek_v4.h",
+    "c/deepseek_v4_internal.h"
+  ],
+  "original_accessor_definitions": [
+    {
+      "symbol": "coli_v4_layer_gpu",
+      "definition_sha256": "2ec60d8c59f5e5967dd9aad857776336a7b94cc927c0cf7ac02c03feab203188",
+      "definition": "void *coli_v4_layer_gpu(const ColiDeepSeekV4LayerWeights *weights,\n                        const char *suffix) {\n    if (!weights || !suffix) return NULL;\n    char name[COLI_V4_MAX_TENSOR_NAME];\n    /* Most resident tensors are \"<suffix>.weight\"; the ffn.gate.bias mirror is\n     * attached to the bare \"<suffix>\" name, so fall back to the exact tensor. */\n    snprintf(name, sizeof(name), \"layers.%d.%s.weight\", weights->plan.layer,\n             suffix);\n    for (size_t i = 0; i < weights->plan.tensor_count; i++)\n        if (strcmp(weights->plan.tensors[i].name, name) == 0)\n            return weights->gpu[i];\n    snprintf(name, sizeof(name), \"layers.%d.%s\", weights->plan.layer, suffix);\n    for (size_t i = 0; i < weights->plan.tensor_count; i++)\n        if (strcmp(weights->plan.tensors[i].name, name) == 0)\n            return weights->gpu[i];\n    return NULL;\n}",
+      "source_line": 1090
+    },
+    {
+      "symbol": "coli_v4_layer_gpu_set",
+      "definition_sha256": "0ad182f3e88ffebc912a8443a028353647defb2957fd5077d1a11c64b35eeb47",
+      "definition": "int coli_v4_layer_gpu_set(ColiDeepSeekV4LayerWeights *weights,\n                          const char *suffix, void *handle) {\n    if (!weights || !suffix) return -1;\n    char name[COLI_V4_MAX_TENSOR_NAME];\n    snprintf(name, sizeof(name), \"layers.%d.%s.weight\", weights->plan.layer,\n             suffix);\n    for (size_t i = 0; i < weights->plan.tensor_count; i++) {\n        if (strcmp(weights->plan.tensors[i].name, name) == 0) {\n            weights->gpu[i] = handle;\n            return 0;\n        }\n    }\n    snprintf(name, sizeof(name), \"layers.%d.%s\", weights->plan.layer, suffix);\n    for (size_t i = 0; i < weights->plan.tensor_count; i++) {\n        if (strcmp(weights->plan.tensors[i].name, name) == 0) {\n            weights->gpu[i] = handle;\n            return 0;\n        }\n    }\n    return -1;\n}",
+      "source_line": 1108
+    }
+  ],
+  "native_source_changes": 0,
+  "compilations": 0,
+  "links": 0,
+  "GPU_jobs": 0,
+  "wall_s": 1.1138663999881828,
+  "G5": "HOLD"
+}

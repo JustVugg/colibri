@@ -1,0 +1,60 @@
+{
+  "id": "CASCADE-Q36-G5-HTTP-PROPOSAL-001",
+  "status": "SOURCE_REVIEW_ONLY_DISABLED_UNTIL_CONFIGURED_RECEIPT_EVALUATED",
+  "owner": "Cascade qualification; parent GPU admission/integration; no installation or default promotion",
+  "source_review": {
+    "gateway": "c/openai_server.py main --engine/--model; serve -> Engine -> APIServer and scheduler",
+    "startup": "serve starts the real engine and keep_engine can restart it after failure",
+    "cancellation": "Engine cancellation waits for actual native ERROR CANCELLED/DONE acknowledgement before slot reuse",
+    "tools": "Existing generated/local tool regression is not evidence of this recipient emitting and accepting a complete tool roundtrip"
+  },
+  "references": [
+    "retained-build.json",
+    "retained-native.json",
+    "qwen-enabled-results.json",
+    "full-regression-plan-v2.json"
+  ],
+  "recipient": "Existing registered Qwen3.5-9B-Q6_K, unchanged model/tokenizer/quantisation/context and pinned retained CUDA backend",
+  "proposed_cells": [
+    {"selector": null, "meaning": "actual default"},
+    {"selector": "1", "meaning": "opt-in"},
+    {"selector": "0", "meaning": "same-artifact opt-out/rollback"}
+  ],
+  "proposed_requests": [
+    "Health/model identity and one fixed warmup",
+    "Matched raw completion and sampled full-sort request with same startup seed/order/temp/top_p/token cap",
+    "Matched streaming and nonstreaming chat; normalize only generated request/call IDs and timestamps, never content/counts/stops",
+    "Inert declared emit_number tool: actual model call name and typed argument plus tool-result continuation; no external tool execution",
+    "Disconnect one greedy stream after first emitted token, require native cancellation acknowledgement and successful same-process subsequent greedy turn",
+    "Explicit selector0 rollback requests must match absent-selector reference semantics and artifact identity"
+  ],
+  "hard_gates": [
+    "Evaluate configured full-regression failures/skips and mandatory78-method coverage before releasing any GPU process",
+    "Fresh live Dory queue and unowned experimental-worker check; one experimental GPU family, ambient desktop not excluded",
+    "Pin gateway source/host/DLL/runtime/model metadata and full-weight preservation identities",
+    "Use loopback ephemeral port and inert fixed inputs only; do not modify installed config/auth/runtime",
+    "Guard native Popen launches with a three-start ledger before startup; watchdog must not create an unbudgeted model restart",
+    "Observe native protocol acknowledgements and loaded module paths/hashes; client socket closure alone is not cancellation proof",
+    "Preflight actual templated input capacity; no trim, context change, retry, seed change or fallback to force a pass",
+    "No model RNG/state/full-vector equivalence inference from output hashes alone",
+    "Any native restart, route/identity/capacity/tool/cancellation mismatch is HOLD with raw evidence"
+  ],
+  "proposed_budget": {
+    "maximum_native_starts": 3,
+    "maximum_process_wall_s": 180,
+    "maximum_total_wall_s": 600,
+    "concurrency": 1,
+    "automatic_retry": false
+  },
+  "risk": [
+    "Gateway restart policy needs an external fail-closed launch-budget guard without altering normal request semantics",
+    "Actual sampled tool emission may fail within the fixed cap; retain it rather than retrying prompts",
+    "Cancellation acknowledgement and post-cancel state must be observed, not inferred from HTTP status",
+    "Retained reference CUDA DLL source revision remains unknown",
+    "Current configured C/Python receipt may expose unrelated platform/fixture failures requiring separate discrimination"
+  ],
+  "GPU_jobs_launched": 0,
+  "measured_gain": null,
+  "G5": "Not credited by this proposal",
+  "remaining_outside": "Partial G3, other-model transfer, source-reviewed integration and deployment/default promotion"
+}

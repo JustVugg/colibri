@@ -632,6 +632,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"DISK_SPLIT",                       CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"DISPLAY", CE_STR, 0, 0, NULL},   /* colibri-tui: an X11 desktop, its clipboard through xclip or xsel */
     {"DN_DBG",                           CE_STR   , CE_QWEN                                         , 0             , NULL},
+    {"DORY_CPU_SAMPLE_RADIX",            CE_STR   , CE_QWEN                                         , 0             , NULL},
     {"DRAFT",                            CE_INT   , CE_COLIBRI                                      , 0             , NULL},
     {"DROP",                             CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"DSA",                              CE_INT   , CE_COLIBRI                                      , 0             , NULL},

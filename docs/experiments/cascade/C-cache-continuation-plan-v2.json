@@ -1,0 +1,16 @@
+{
+  "id": "CASCADE-Q36-G5-C-CONTINUE-002",
+  "extends": "C-cache-continuation-plan.json",
+  "approval": "CASCADE-AUTH-20261129-001",
+  "log_label": "v2",
+  "prior_negative": "C-cache-preflight.json preserves complete=false after666 source and135 binary/depfile identity checks; Make planned one cached target rebuild. No compilation was released.",
+  "diagnosis": "Original exact Make --debug=b -n target trace: .build-config newer than tests/segment_runtime_nocuda.o; rebuilding that object invalidates tests/test_olmoe_segment_lifecycle.exe. This is generated build-stamp invalidation, not native source or sealed binary drift.",
+  "diagnostic_private_basename": "cache-invalidation-diagnostic.log",
+  "allowed_cached_rebuilds": ["tests/test_olmoe_segment_lifecycle.exe"],
+  "preserve_rebuilt_objects": ["tests/segment_runtime_nocuda.o", "tests/test_olmoe_segment_lifecycle.d"],
+  "scope_delta": "Allow only this explained Make refresh, preserve pre-refresh binary/object/depfile bytes and hashes, require other134 sealed binaries to remain unchanged. Do not fake timestamps, use -B, discard files or rewrite original negative receipts.",
+  "admission": "Fresh successful v2 preflight required; any additional cached invalidation is HOLD before compilation",
+  "budget_unchanged": "Unchanged bounded continuation budget from parent plan; no Python suite or model/GPU restart",
+  "duplicate_inventory_entries": "Keep all295 raw inventory entries, execute each unique binary path once and record duplicate aliases; duplicates are not extra tests or independent replicates",
+  "G5": "HOLD; native completion cannot waive earlier Python inspection negatives or actual-recipient audit gaps"
+}
