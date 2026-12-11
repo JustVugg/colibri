@@ -1,7 +1,6 @@
 # Variables in coli_env.h that no reference doc describes (docs/*.md, docs/api-reference/*.md,
 # README.md, GPU_BACKENDS.md). `make check-env` reads this list: a new variable may not join it,
 # and a name leaves it in the commit that documents the variable or removes it.
-ADAPTER
 CLEF_IDS
 CLEF_RECORDS
 CLEF_TOKENIZE
@@ -86,7 +85,6 @@ K3_STAT_EVERY
 KV8_GS
 LANG
 LC_ALL
-LORA_UNSAFE
 MIMO_LAYERS
 MIMO_VISION_DUMP
 ML4_MMPROJ

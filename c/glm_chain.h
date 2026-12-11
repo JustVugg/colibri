@@ -1265,6 +1265,7 @@ static void glmc_start(Model *m) {
 #endif
     if (on && !no && (g_kv8 || g_tq)) no = "a quantized KV cache (KV8, KV_TQ) stays on the CPU";
     if (on && !no && g_pilot) no = "PILOT prefetch reads the residual on the host";
+    if (on && !no && m->lora) no = "a LoRA adapter (ADAPTER) is added on the host";
     const char *why = on && !no ? glmc_check(m) : NULL;
     if (why) fprintf(stderr, "[VK] colibri chain: %s; per-matrix path\n", why);
     /* the fit before anything of the chain is on the device (its pools' first blocks are
