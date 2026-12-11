@@ -33,7 +33,36 @@ static void naive_apply(int S,int O,int I,int rank,float scale,
     }
 }
 
+
+/* PEFT fixtures: a safetensors file of 2-D tensors, each F32 or BF16 */
+typedef struct { const char *name; int bf16, O, I; const float *v; } PeftT;
+static int write_peft(const char *dir, const char *config, const PeftT *ts, int n){
+    char path[1200];
+    snprintf(path,sizeof(path),"mkdir -p %s",dir); if(system(path)) return -1;
+    snprintf(path,sizeof(path),"%s/adapter_config.json",dir);
+    FILE *f=fopen(path,"wb"); if(!f) return -1;
+    fputs(config,f); fclose(f);
+    char hdr[8192]; int hn=0; long long off=0;
+    hn+=snprintf(hdr+hn,sizeof(hdr)-hn,"{");
+    for(int i=0;i<n;i++){
+        long long nb=(long long)ts[i].O*ts[i].I*(ts[i].bf16?2:4);
+        hn+=snprintf(hdr+hn,sizeof(hdr)-hn,"%s\"%s\":{\"dtype\":\"%s\",\"shape\":[%d,%d],\"data_offsets\":[%lld,%lld]}",
+                     i?",":"",ts[i].name,ts[i].bf16?"BF16":"F32",ts[i].O,ts[i].I,off,off+nb);
+        off+=nb;
+    }
+    hn+=snprintf(hdr+hn,sizeof(hdr)-hn,"}");
+    snprintf(path,sizeof(path),"%s/adapter_model.safetensors",dir);
+    f=fopen(path,"wb"); if(!f) return -1;
+    uint64_t hl=(uint64_t)hn; fwrite(&hl,8,1,f); fwrite(hdr,1,(size_t)hn,f);
+    for(int i=0;i<n;i++) for(int k=0;k<ts[i].O*ts[i].I;k++){
+        if(ts[i].bf16){ uint32_t u; memcpy(&u,&ts[i].v[k],4); uint16_t h=(uint16_t)(u>>16); fwrite(&h,2,1,f); }
+        else fwrite(&ts[i].v[k],4,1,f);
+    }
+    return fclose(f);
+}
+
 int main(void){
+    char cmd0[1300];
     const int S=3, O=16, I=24, rank=4;
     const float alpha=8.f;
 
@@ -154,6 +183,66 @@ int main(void){
         CHECK(layer==3);
     }
 
+
+    /* 7) Hugging Face PEFT adapters load as published */
+    {
+        char pdir[1100]; snprintf(pdir,sizeof(pdir),"%s_peft",adir);
+        float A1[2*6], B1[5*2], A2[4*6], B2[3*4];
+        for(int i=0;i<12;i++) A1[i]=(float)(i-6)/8.f;      /* exact in BF16 */
+        for(int i=0;i<10;i++) B1[i]=frand();
+        for(int i=0;i<24;i++) A2[i]=frand();
+        for(int i=0;i<12;i++) B2[i]=frand();
+        PeftT ts[4]={
+            {"base_model.model.model.layers.1.self_attn.o_proj.lora_A.weight",1,2,6,A1},
+            {"base_model.model.model.layers.1.self_attn.o_proj.lora_B.weight",0,5,2,B1},
+            {"base_model.model.model.layers.0.self_attn.q_a_proj.lora_A.weight",0,4,6,A2},
+            {"base_model.model.model.layers.0.self_attn.q_a_proj.lora_B.weight",0,3,4,B2},
+        };
+        const char *cfg="{\"peft_type\":\"LORA\",\"r\":2,\"lora_alpha\":4,\"use_rslora\":false,"
+            "\"rank_pattern\":{\"layers.0.self_attn.q_a_proj\":4},\"alpha_pattern\":{\"q_a_proj\":2},"
+            "\"bias\":\"none\",\"base_model_name_or_path\":\"org/tiny\",\"modules_to_save\":null}";
+        CHECK(write_peft(pdir,cfg,ts,4)==0);
+        LoraAdapter *pa=lora_load(pdir,0x1234ULL,0);      /* no fingerprint to compare */
+        CHECK(pa!=NULL && pa->n==2);
+        CHECK(strcmp(pa->base_model,"org/tiny")==0);
+        const LoraTensor *po=lora_find(pa,1,LORA_T_O), *pq=lora_find(pa,0,LORA_T_QA);
+        CHECK(po && po->rank==2 && po->O==5 && po->I==6 && po->scale==2.f);
+        CHECK(memcmp(po->A,A1,sizeof(A1))==0 && memcmp(po->B,B1,sizeof(B1))==0);
+        CHECK(pq && pq->rank==4 && pq->O==3 && pq->I==6 && pq->scale==0.5f);   /* patterns: r 4, alpha 2 */
+        lora_free(pa);
+
+        /* rsLoRA: alpha / sqrt(r) */
+        char cfg2[600]; snprintf(cfg2,sizeof(cfg2),"{\"r\":2,\"lora_alpha\":4,\"use_rslora\":true,"
+            "\"rank_pattern\":{\"q_a_proj\":4}}");
+        CHECK(write_peft(pdir,cfg2,ts,4)==0);
+        pa=lora_load(pdir,0,0);
+        CHECK(pa && fabsf(lora_find(pa,1,LORA_T_O)->scale-4.f/sqrtf(2.f))<1e-6f);
+        CHECK(lora_find(pa,0,LORA_T_QA)->scale==2.f);
+        lora_free(pa);
+
+        /* refused, never applied in part */
+        const char *bad[]={
+            "{\"r\":2,\"lora_alpha\":4,\"use_dora\":true,\"rank_pattern\":{\"q_a_proj\":4}}",
+            "{\"r\":2,\"lora_alpha\":4,\"fan_in_fan_out\":true,\"rank_pattern\":{\"q_a_proj\":4}}",
+            "{\"r\":2,\"lora_alpha\":4,\"bias\":\"all\",\"rank_pattern\":{\"q_a_proj\":4}}",
+            "{\"r\":2,\"lora_alpha\":4,\"modules_to_save\":[\"lm_head\"],\"rank_pattern\":{\"q_a_proj\":4}}",
+            "{\"peft_type\":\"IA3\",\"r\":2,\"lora_alpha\":4}",
+            "{\"r\":2,\"lora_alpha\":4,\"rank_pattern\":{\"^.*q_a_proj\":4}}",   /* regex key */
+            "{\"r\":2,\"lora_alpha\":4}",                                         /* q_a_proj A is rank 4, not 2 */
+        };
+        for(int k=0;k<(int)(sizeof(bad)/sizeof(bad[0]));k++){
+            CHECK(write_peft(pdir,bad[k],ts,4)==0);
+            CHECK(lora_load(pdir,0,0)==NULL);
+        }
+        float G[2*6]={0}, H[5*2]={0};
+        PeftT mlp[2]={
+            {"base_model.model.model.layers.1.mlp.gate_proj.lora_A.weight",0,2,6,G},
+            {"base_model.model.model.layers.1.mlp.gate_proj.lora_B.weight",0,5,2,H},
+        };
+        CHECK(write_peft(pdir,"{\"r\":2,\"lora_alpha\":4}",mlp,2)==0);
+        CHECK(lora_load(pdir,0,0)==NULL);                  /* a module colibri does not adapt */
+        snprintf(cmd0,sizeof(cmd0),"rm -rf %s",pdir); system(cmd0);
+    }
     /* cleanup */
     char cmd[1200]; snprintf(cmd,sizeof(cmd),"rm -rf %s",adir); system(cmd);
 

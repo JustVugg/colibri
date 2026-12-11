@@ -3184,12 +3184,14 @@ static void model_init_range(Model *m, const char *snap, int cap,
         for(int i=0;i<m->lora->n;i++){
             LoraTensor *t=&m->lora->t[i];
             if(t->layer>=c->n_layers){ fprintf(stderr,"[LORA] layer %d >= n_layers %d\n",t->layer,c->n_layers); exit(1); }
-            if(t->tgt!=LORA_T_O){ fprintf(stderr,"[LORA] target %s: only self_attn.o_proj is applied in v1\n",
+            Layer *L=&m->L[t->layer];
+            QT *base=t->tgt==LORA_T_O ? &L->o : t->tgt==LORA_T_QA ? &L->q_a :
+                     t->tgt==LORA_T_QB ? &L->q_b : t->tgt==LORA_T_KVA ? &L->kv_a : NULL;
+            if(!base){ fprintf(stderr,"[LORA] target %s: not applied yet (kv_b is absorbed into the attention)\n",
                 lora_tgt_suffix[t->tgt]); exit(1); }
-            QT *base=&m->L[t->layer].o;
             if(t->O!=base->O||t->I!=base->I){
-                fprintf(stderr,"[LORA] layer %d o_proj: adapter [%d,%d]x[%d] vs base [%d,%d]\n",
-                    t->layer,t->O,t->rank,t->I,base->O,base->I); exit(1); }
+                fprintf(stderr,"[LORA] layer %d %s: adapter [%d,%d]x[%d] vs base [%d,%d]\n",
+                    t->layer,lora_tgt_suffix[t->tgt],t->O,t->rank,t->I,base->O,base->I); exit(1); }
         }
         fprintf(stderr,"[LORA] adapter %s: %d tensor(s), rank=%d alpha=%g (%s)\n",
             ad,m->lora->n,m->lora->rank,m->lora->alpha,
@@ -3202,6 +3204,11 @@ static inline void lora_hook(Model *m,int layer,int tgt,const float *x,float *y,
     if(!m->lora) return;
     const LoraTensor *t=lora_find(m->lora,layer,tgt);
     if(t) lora_apply(t,x,y,S);
+}
+/* the fused Vulkan q-prep chain never hands q_a's output back to the host */
+static inline int lora_qkv(Model *m,int layer){
+    return m->lora && (lora_find(m->lora,layer,LORA_T_QA)||lora_find(m->lora,layer,LORA_T_QB)||
+                       lora_find(m->lora,layer,LORA_T_KVA));
 }
 
 static void model_init(Model *m, const char *snap, int cap,
@@ -5358,7 +5365,9 @@ static void attention_rows_ml4(Model *m, Layer *l, int layer, float *x, int S, i
     double ta0=now_s();
     float *Q=falloc((int64_t)S*H*qh), *ctx=falloc((int64_t)S*H*vh), *comp=NULL;
     matmul_qt_ex(Q, x, &l->q_b, S, 0);
-    if(src==layer){ comp=falloc((int64_t)S*(kvl+R)); matmul_qt_ex(comp, x, &l->kv_a, S, 0); }
+    lora_hook(m,layer,LORA_T_QB,x,Q,S);   /* this model's q_proj, loaded as q_b */
+    if(src==layer){ comp=falloc((int64_t)S*(kvl+R)); matmul_qt_ex(comp, x, &l->kv_a, S, 0);
+                    lora_hook(m,layer,LORA_T_KVA,x,comp,S); }
     for(int s=0;s<S;s++){
         KVState *ks=kvs?kvs[s]:m->kv;
         int pos=positions?positions[s]:pos_base+s;
@@ -5597,7 +5606,7 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
         if(g_vk_qprep<0) g_vk_qprep=getenv("COLI_VK_QPREP")?atoi(getenv("COLI_VK_QPREP")):1;
         float *dbgQ=NULL,*dbgC=NULL;
         if(g_vk_qprep==2){ dbgQ=falloc((int64_t)S*l->q_b.O); dbgC=falloc((int64_t)S*l->kv_a.O); }
-        if(g_vk_qprep && g_vk_dense && l->q_a.fmt==l->kv_a.fmt && l->q_a.fmt==l->q_b.fmt && VK_FMT_OK(&l->q_a)
+        if(g_vk_qprep && g_vk_dense && !lora_qkv(m,layer) && l->q_a.fmt==l->kv_a.fmt && l->q_a.fmt==l->q_b.fmt && VK_FMT_OK(&l->q_a)
            && l->q_a.gs==l->kv_a.gs && l->q_a.gs==l->q_b.gs && VK_MAY(&l->q_a) && VK_MAY(&l->kv_a) && VK_MAY(&l->q_b))
             vk_qp=coli_vk_attn_qprep(layer,
                 &l->q_a.vk, l->q_a.fmt==1?(const void*)l->q_a.q8:(const void*)l->q_a.q4, l->q_a.s, l->q_a.O,
@@ -5619,17 +5628,20 @@ static void attention_rows(Model *m, Layer *l, int layer, float *x, int S, int p
         if(!vk_matmul_qt(&l->q_a, QR, x, S))
 #endif
         matmul_qt_ex(QR, x, &l->q_a, S, 0);
+        lora_hook(m,layer,LORA_T_QA,x,QR,S);
         for(int s=0;s<S;s++){ float *qr=QR+(int64_t)s*c->q_lora;
             rmsnorm(qr, qr, l->q_a_ln, c->q_lora, c->eps); }         /* q_b legge il residuo NORMATO */
 #ifdef COLI_VULKAN
         if(!vk_matmul_qt(&l->q_b, Q, QR, S))
 #endif
         matmul_qt_ex(Q, QR, &l->q_b, S, 0);
+        lora_hook(m,layer,LORA_T_QB,QR,Q,S);
 #ifdef COLI_VULKAN
         if(!vk_pair)
         if(!vk_matmul_qt(&l->kv_a, comp, x, S))
 #endif
         matmul_qt_ex(comp, x, &l->kv_a, S, 0);
+        lora_hook(m,layer,LORA_T_KVA,x,comp,S);
 #ifdef COLI_VULKAN
         }
         if(dbgQ){ float mq=0,mc=0;
@@ -14095,7 +14107,7 @@ static void glm_dho_start(Model *m){
 #ifdef COLI_CUDA
     cuda = g_cuda_enabled;
 #endif
-    if(cuda || g_kv8 || g_tq || g_pilot || m->c.ml4) chain = COLI_VK_CHAIN_OFF;   /* glmc_start keeps it off */
+    if(cuda || g_kv8 || g_tq || g_pilot || m->c.ml4 || m->lora) chain = COLI_VK_CHAIN_OFF;   /* glmc_start keeps it off */
     int slots = getenv("KV_SLOTS") ? atoi(getenv("KV_SLOTS")) : 1;
     DhoPass p = {0};
     const char *xv = getenv("COLI_EXACT_VERIFY");   /* exact_verify_on() prints its line later, where it always did */
