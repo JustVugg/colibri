@@ -576,9 +576,16 @@ typedef struct {
 } VkUp;
 static VkUp g_up[2] = {{.mx = PTHREAD_MUTEX_INITIALIZER, .fill = 1}, {.mx = PTHREAD_MUTEX_INITIALIZER, .fill = 1}};
 static pthread_mutex_t g_qmx[2] = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER};
+/* The keep-alive (COLI_VK_KEEPALIVE, below) spins only while the backend works: every submit
+ * leaves its time here once the keep-alive runs, and its thread rests when the last one is
+ * COLI_VK_KEEPALIVE_IDLE_MS old. */
+static int g_ka_watch;
+static unsigned long long g_ka_last_ms;
 /* Every submit of the backend and the chain: when the uploader shares the main queue
  * its thread submits there too, and vkQueueSubmit wants the queue externally synced. */
 static VkResult vk_submit(int dev, VkQueue q, const VkSubmitInfo *si, VkFence f) {
+    if (__atomic_load_n(&g_ka_watch, __ATOMIC_RELAXED))
+        __atomic_store_n(&g_ka_last_ms, (unsigned long long)vk_now(), __ATOMIC_RELAXED);
     if (!g_up[dev].shared || q != g_up[dev].q) return vkQueueSubmit(q, 1, si, f);
     pthread_mutex_lock(&g_qmx[dev]);
     VkResult r = vkQueueSubmit(q, 1, si, f);
@@ -725,6 +732,7 @@ static struct {
     /* the routed-expert tier's queue (coli_vk_xb_*): family, index, whether it is the
      * main queue after all, and its timestamp bits; device limits its batches respect */
     VkQueue tqueue; uint32_t tq_fam, tq_idx, tq_ts; int tq_shared;
+    VkQueue kqueue; uint32_t ka_fam, ka_idx; int ka_on;   /* the keep-alive's queue (COLI_VK_KEEPALIVE): a spare one of the main family, or COLI_VK_KEEPALIVE_FAM's */
     size_t ssbo_align, ssbo_range; float ts_period;
     size_t buf_align;            /* what a storage buffer's memory requirements align to */
     uint32_t memtype_dev;        /* DEVICE_LOCAL, for scratch only the device touches */
@@ -1519,6 +1527,7 @@ static void derive_sibling(const char *spv, const char *suffix, char *out, size_
         memcpy(out, spv, pre); strcpy(out + pre, suffix);
     } else snprintf(out, n, "%s", spv);
 }
+static void ka_start(const char *spv_path);   /* the keep-alive (COLI_VK_KEEPALIVE), below with coli_vk_shutdown */
 /* "…/qmatmul.spv" -> "…/attention_absorb.spv" (same directory). */
 static void derive_dir_file(const char *spv, const char *fname, char *out, size_t n) {
     const char *sl = strrchr(spv, '/');
@@ -1713,6 +1722,31 @@ int coli_vk_init(const char *spv_path) {
                 if (qf[qis[k].queueFamilyIndex].queueCount > qis[k].queueCount) {
                     up_fam = qis[k].queueFamilyIndex; up_idx = qis[k].queueCount++; up_shared = 0;
                 }
+    }
+    /* The keep-alive's queue (COLI_VK_KEEPALIVE, below): one more of the main family where it has one */
+    {
+        /* its queue: COLI_VK_KEEPALIVE_FAM, else a compute-capable family other than the main one (a
+         * spare queue of the main family time-slices the chain's: 52 -> 45 tok/s with it, 55 on the
+         * 3070's third family), else a spare queue of the main family anyway */
+        const char *ka = getenv("COLI_VK_KEEPALIVE"), *kf = getenv("COLI_VK_KEEPALIVE_FAM");
+        uint32_t fam = kf && *kf ? (uint32_t)atoi(kf) : G.qfam;
+        if (ka && *ka == '1' && !(kf && *kf))
+            for (uint32_t i = 0; i < nq; i++) {
+                int taken = 0;
+                for (uint32_t k = 0; k < nqi; k++) if (qis[k].queueFamilyIndex == i) taken = 1;
+                if (i != G.qfam && !taken && (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && qf[i].queueCount) { fam = i; break; }
+            }
+        if (ka && *ka == '1') {
+            if (fam != G.qfam && fam < nq && (qf[fam].queueFlags & VK_QUEUE_COMPUTE_BIT) && qf[fam].queueCount && nqi < 3) {
+                int taken = 0;
+                for (uint32_t k = 0; k < nqi; k++) if (qis[k].queueFamilyIndex == fam) taken = 1;
+                if (!taken) {
+                    qis[nqi++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                        .queueFamilyIndex = fam, .queueCount = 1, .pQueuePriorities = qprio};
+                    G.ka_fam = fam; G.ka_idx = 0; G.ka_on = 1;
+                }
+            } else if (qf[G.qfam].queueCount > qis[0].queueCount) { G.ka_fam = G.qfam; G.ka_idx = qis[0].queueCount++; G.ka_on = 1; }
+        }
     }
     /* Pressure-proofing extensions (both optional, detected at runtime):
      * memory_priority ranks allocations for the kernel's eviction order,
@@ -1955,6 +1989,7 @@ int coli_vk_init(const char *spv_path) {
     G.tq_shared = G.tqueue == G.queue;
     if (g_up[0].on || g_up[0].later)
         place_decide(G.phys, pick_memtype(G.phys, COLI_VK_MEM_CPU_WRITES, take), &g_up[0], take);
+    if (G.ka_on) vkGetDeviceQueue(G.dev, G.ka_fam, G.ka_idx, &G.kqueue);
     if (g_up[0].on || g_up[0].later) {
         VkUp *u = &g_up[0];
         u->dev = G.dev; u->fam = up_fam; u->shared = up_shared;
@@ -2013,6 +2048,7 @@ int coli_vk_init(const char *spv_path) {
     if (!G.shader) return 0;
     snprintf(G.spv_path, sizeof G.spv_path, "%s", spv_path);
     if (!build_pipeline(G.dev, 4, sizeof(struct PC), G.shader, &G.dsl, &G.plyt, &G.pipe, &G.dpool, &G.dset)) return 0;
+    ka_start(spv_path);
 
     /* Optional tiled GEMMs: an absent shader or a tile the device cannot hold leaves
      * that slot empty; without the fp32 one every S stays on the GEMV. The cooperative-
@@ -7001,7 +7037,111 @@ static void dev2_shutdown(void) {
     vk_pool_blocks(1);
 }
 
+/* ---- the keep-alive (COLI_VK_KEEPALIVE=1) ----------------------------------------------
+ * The driver's clock governor follows the card's utilisation, and a decode of short dispatches
+ * with host waits between them reads as a light load: an RTX 3070 ran the Vulkan chain at
+ * 780 to 960 MHz SM against 1755 under the CUDA chain (which never lets its stream go idle:
+ * its wait for the host is a kernel). A thread submits shaders/vk_idle.spv (one invocation,
+ * COLI_VK_KEEPALIVE_N rounds of an integer recurrence, about a millisecond) on a queue of its
+ * own again and again, so the card is never idle while the backend works. Measured in R17's
+ * E3 (vulkan.md). Costs a warp and some power, so it rests when the backend has submitted
+ * nothing for COLI_VK_KEEPALIVE_IDLE_MS (3000 by default, 0: never rests): a server between
+ * two requests lets the card idle, and the next request's first submit wakes it within 20 ms.
+ * Ends with the process (coli_vk_shutdown). */
+static struct {
+    pthread_t th; int on, stop;
+    VkCommandPool cp; VkCommandBuffer cb; VkFence fence;
+    VkBuffer buf; VkDeviceMemory mem;
+    VkShaderModule mod; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; VkDescriptorPool dp; VkDescriptorSet ds;
+    uint32_t n; unsigned long long rounds, rests, idle_ms; double ms, rest_ms;
+} g_ka;
+static void ka_nap(void) {
+#ifdef _WIN32
+    Sleep(20);
+#else
+    usleep(20000);
+#endif
+}
+static void *ka_main(void *arg) {
+    (void)arg;
+    double t0 = vk_now();
+    while (!__atomic_load_n(&g_ka.stop, __ATOMIC_RELAXED)) {
+        if (g_ka.idle_ms && (unsigned long long)vk_now() - __atomic_load_n(&g_ka_last_ms, __ATOMIC_RELAXED) >= g_ka.idle_ms) {
+            double r0 = vk_now();   /* nothing submitted for a while: the card may idle */
+            while (!__atomic_load_n(&g_ka.stop, __ATOMIC_RELAXED)
+                   && (unsigned long long)vk_now() - __atomic_load_n(&g_ka_last_ms, __ATOMIC_RELAXED) >= g_ka.idle_ms) ka_nap();
+            g_ka.rests++; g_ka.rest_ms += vk_now() - r0;
+            continue;
+        }
+        vkResetCommandBuffer(g_ka.cb, 0);
+        VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        vkBeginCommandBuffer(g_ka.cb, &bi);
+        vkCmdBindPipeline(g_ka.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_ka.pipe);
+        vkCmdBindDescriptorSets(g_ka.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_ka.pl, 0, 1, &g_ka.ds, 0, NULL);
+        vkCmdPushConstants(g_ka.cb, g_ka.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &g_ka.n);
+        vkCmdDispatch(g_ka.cb, 1, 1, 1);
+        vkEndCommandBuffer(g_ka.cb);
+        vkResetFences(G.dev, 1, &g_ka.fence);
+        VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &g_ka.cb};
+        if (vkQueueSubmit(G.kqueue, 1, &si, g_ka.fence) != VK_SUCCESS) break;
+        if (vkWaitForFences(G.dev, 1, &g_ka.fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) break;
+        g_ka.rounds++;
+    }
+    g_ka.ms = vk_now() - t0;
+    return NULL;
+}
+static void ka_start(const char *spv_path) {
+    if (!G.ka_on || g_ka.on) return;
+    char path[512]; derive_dir_file(spv_path, "vk_idle.spv", path, sizeof path);
+    if (!(g_ka.mod = load_spv(G.dev, path))) { fprintf(stderr, "[VK] keep-alive: no %s, off\n", path); G.ka_on = 0; return; }
+    if (!build_pipeline(G.dev, 1, 4, g_ka.mod, &g_ka.dsl, &g_ka.pl, &g_ka.pipe, &g_ka.dp, &g_ka.ds)) { G.ka_on = 0; return; }
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    if (vkCreateBuffer(G.dev, &bci, NULL, &g_ka.buf) != VK_SUCCESS) { G.ka_on = 0; return; }
+    VkMemoryRequirements req; vkGetBufferMemoryRequirements(G.dev, g_ka.buf, &req);
+    uint32_t mt = 0; while (mt < 32 && !(req.memoryTypeBits & (1u << mt))) mt++;
+    VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = mt};
+    if (vkAllocateMemory(G.dev, &ai, NULL, &g_ka.mem) != VK_SUCCESS || vkBindBufferMemory(G.dev, g_ka.buf, g_ka.mem, 0) != VK_SUCCESS) { G.ka_on = 0; return; }
+    VkDescriptorBufferInfo dbi = {.buffer = g_ka.buf, .offset = 0, .range = 64};
+    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_ka.ds, .dstBinding = 0, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi};
+    vkUpdateDescriptorSets(G.dev, 1, &w, 0, NULL);
+    VkCommandPoolCreateInfo cpi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = G.ka_fam};
+    if (vkCreateCommandPool(G.dev, &cpi, NULL, &g_ka.cp) != VK_SUCCESS) { G.ka_on = 0; return; }
+    VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_ka.cp,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (vkAllocateCommandBuffers(G.dev, &cai, &g_ka.cb) != VK_SUCCESS || vkCreateFence(G.dev, &fci, NULL, &g_ka.fence) != VK_SUCCESS) { G.ka_on = 0; return; }
+    const char *e = getenv("COLI_VK_KEEPALIVE_N");
+    g_ka.n = e && atoi(e) > 0 ? (uint32_t)atoi(e) : 400000u;
+    e = getenv("COLI_VK_KEEPALIVE_IDLE_MS");
+    g_ka.idle_ms = e && *e && atoi(e) >= 0 ? (unsigned long long)atoi(e) : 3000ull;
+    __atomic_store_n(&g_ka_last_ms, (unsigned long long)vk_now(), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ka_watch, 1, __ATOMIC_RELAXED);
+    if (pthread_create(&g_ka.th, NULL, ka_main, NULL)) { __atomic_store_n(&g_ka_watch, 0, __ATOMIC_RELAXED); G.ka_on = 0; return; }
+    g_ka.on = 1;
+    fprintf(stderr, "[VK] keep-alive: a spin of %u rounds submitted on queue %u of family %u again and again while the backend works, so the card does not idle between its dispatches",
+            g_ka.n, G.ka_idx, G.ka_fam);
+    if (g_ka.idle_ms) fprintf(stderr, "; rests after %llu ms without a submit", g_ka.idle_ms);
+    fprintf(stderr, " (COLI_VK_KEEPALIVE)\n");
+}
+static void ka_stop(void) {
+    if (!g_ka.on) return;
+    __atomic_store_n(&g_ka.stop, 1, __ATOMIC_RELAXED);
+    pthread_join(g_ka.th, NULL);
+    __atomic_store_n(&g_ka_watch, 0, __ATOMIC_RELAXED);
+    fprintf(stderr, "[VK] keep-alive: %llu spins in %.1f s (%.0f us each), %llu rests of %.1f s together\n", g_ka.rounds, (g_ka.ms - g_ka.rest_ms) / 1000.0,
+            g_ka.rounds ? (g_ka.ms - g_ka.rest_ms) * 1000.0 / g_ka.rounds : 0.0, g_ka.rests, g_ka.rest_ms / 1000.0);
+    vkDestroyFence(G.dev, g_ka.fence, NULL); vkDestroyCommandPool(G.dev, g_ka.cp, NULL);
+    vkDestroyBuffer(G.dev, g_ka.buf, NULL); vkFreeMemory(G.dev, g_ka.mem, NULL);
+    vkDestroyPipeline(G.dev, g_ka.pipe, NULL); vkDestroyPipelineLayout(G.dev, g_ka.pl, NULL);
+    vkDestroyDescriptorPool(G.dev, g_ka.dp, NULL); vkDestroyDescriptorSetLayout(G.dev, g_ka.dsl, NULL);
+    vkDestroyShaderModule(G.dev, g_ka.mod, NULL);
+    memset(&g_ka, 0, sizeof g_ka);
+}
 void coli_vk_shutdown(void) {
+    ka_stop();
     if (!G.ready) return;
     place_report();
     /* the uploader's thread may still be in a submit on a shared queue */
