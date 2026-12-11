@@ -5013,6 +5013,8 @@ static int ink_serve_start(Model *m, Tok *T, SReq *q, int **ids_out, int *np_out
         free(ids);
         return 0;
     }
+    if (ps_plain && ink_ps_on() && m->kv_len == np && np - reuse >= g_ink_ps.B)
+        ink_ps_save(m, ids, np);   /* the prompt's end: the next turn resumes here when its history drops this turn's reasoning */
     if (q->pin && logit && !media) {
         coli_pin_pool_init(&g_pins, c->unpad_vocab);
         ColiPin *k = coli_pin_store(&g_pins, ids, np, logit);
