@@ -5,7 +5,7 @@
 //   2. hipDeviceProp_t.major/minor on gfx1201 (expected major=12; drives colibri's dispatch gates);
 //   3. device allocation, H2D/D2H transfers, kernel execution, synchronization, error handling.
 //
-// Build:  hipcc -O2 -arch=gfx1201 c/tests/hip_smoke.cu -o /tmp/hip_smoke
+// Build:  hipcc -O2 --offload-arch=gfx1201 c/tests/hip_smoke.cu -o /tmp/hip_smoke
 // Run:    SMOKE_DEV=1 /tmp/hip_smoke        (SMOKE_DEV = device ordinal; default = most VRAM)
 // Exit 0 = all checks passed.
 
@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
     float* d = nullptr;
     CK(hipMalloc(&d, n * sizeof(float)));
     size_t freeb = 0, totb = 0;
-    CK(hipMemGetInfo_v2(&freeb, &totb));
+    CK(hipMemGetInfo(&freeb, &totb));
     std::printf("after alloc: free=%.1f GB / total=%.1f GB\n",
                 (double)freeb / (1 << 30), (double)totb / (1 << 30));
 

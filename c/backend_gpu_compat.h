@@ -123,6 +123,15 @@ typedef hipFuncAttributes cudaFuncAttributes;
 #define cudaMemcpyHostToDevice   hipMemcpyHostToDevice
 #define cudaMemcpyDeviceToHost   hipMemcpyDeviceToHost
 #define cudaMemGetInfo           hipMemGetInfo
+/* cu_xb.cu classifies a host-pool row before the H2D copy: CUDA's
+ * cudaPointerAttributes/cudaPointerGetAttributes pair. HIP's twin is
+ * field-compatible for everything this file reads — hipPointerAttribute_t
+ * exposes `type` (enum hipMemoryType), `device`, and `devicePointer` under
+ * the same names, and hipMemoryTypeHost == cudaMemoryTypeHost == 1 — so a
+ * plain name mapping preserves cu_xb.cu's pa.type check unchanged. */
+#define cudaPointerAttributes    hipPointerAttribute_t   /* cu_xb.cu: host-pool row classification */
+#define cudaPointerGetAttributes hipPointerGetAttributes
+#define cudaMemoryTypeHost       hipMemoryTypeHost
 #define cudaStream_t             hipStream_t
 #define cudaStreamCreate         hipStreamCreate
 #define cudaStreamCreateWithFlags hipStreamCreateWithFlags
