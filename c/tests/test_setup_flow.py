@@ -2651,6 +2651,21 @@ class CommandLine(HomeTestCase):
         self.assertEqual(json.loads(result.stdout)["configured"], False)
         self.assertEqual(self.coli("logs").returncode, 1)
 
+    def test_logs_counts_lines_from_the_end(self):
+        """-n is how many lines from the end, at least one: 0 printed the whole log,
+        and -3 all of it but its first three lines."""
+        Path(setup_flow._ensure_log("serve")).write_text("".join(f"line {i}\n" for i in range(1, 11)))
+        result = self.coli("logs", "-n", "3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip().splitlines()[-3:], ["line 8", "line 9", "line 10"])
+        self.assertNotIn("line 7", result.stdout)
+        for bad in ("0", "-3", "x"):
+            with self.subTest(lines=bad):
+                result = self.coli("logs", "-n", bad)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("argument -n/--lines", result.stderr)
+                self.assertNotIn("line 4", result.stdout)
+
     def test_setup_help_lists_the_options(self):
         result = self.coli("setup", "--help")
         self.assertEqual(result.returncode, 0)
