@@ -282,8 +282,8 @@ def serve_session(engine, model, extra, turns=SERVE_TURNS):
                     fields, line = frame()
                     if not fields or fields[0] in (b"STAT", b"PROF", b"EMAP", b"HITS", b"HITL", b"CAPS"):
                         continue    # timings, and the expert residency and routes (HITL) the draft rows change
-                    if fields[0] == b"DONE":    # tokens/s and RSS vary: keep the count and the reason
-                        line = b" ".join(fields[:4] + fields[-2:])
+                    if fields[0] == b"DONE":    # tokens/s and RSS vary: keep the count, prompt, reason and cached count
+                        line = b" ".join(fields[:4] + fields[7:])
                     frames.append(line)
                     if fields[0] in (b"DONE", b"ERROR"):
                         break

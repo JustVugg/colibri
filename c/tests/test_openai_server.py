@@ -9130,5 +9130,124 @@ class ServedModalityTest(unittest.TestCase):
             self.assertEqual(len(engine.calls), 1)
 
 
+class CachedTokensUsageTests(unittest.TestCase):
+    """Engine-reported cached prompt tokens on DONE surface as
+    usage.prompt_tokens_details.cached_tokens (#1698)."""
+
+    def test_stats_parses_cached_kv_and_positional_v4_tail(self):
+        legacy = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0"])
+        self.assertNotIn("cached_tokens", legacy)
+
+        cold = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=0"])
+        self.assertEqual(cold["cached_tokens"], 0)
+
+        warm = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=7"])
+        self.assertEqual(warm["cached_tokens"], 7)
+
+        clamped = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=25"])
+        self.assertEqual(clamped["cached_tokens"], 10)
+
+        with_cluster = openai_server.Engine._stats([
+            "STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=6", "cluster_g_ms=12.5",
+        ])
+        self.assertEqual(with_cluster["cached_tokens"], 6)
+        self.assertEqual(with_cluster["cluster_g_ms"], 12.5)
+
+        v4_positional = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "8"])
+        self.assertEqual(v4_positional["cached_tokens"], 8)
+
+        malformed = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=-1"])
+        self.assertNotIn("cached_tokens", malformed)
+
+    def test_usage_includes_prompt_tokens_details_only_when_reported(self):
+        self.assertEqual(
+            openai_server.APIHandler.usage({"prompt_tokens": 10, "completion_tokens": 3}),
+            {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13},
+        )
+        self.assertEqual(
+            openai_server.APIHandler.usage({"prompt_tokens": 10, "completion_tokens": 3, "cached_tokens": 0}),
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 3,
+                "total_tokens": 13,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            },
+        )
+        self.assertEqual(
+            openai_server.APIHandler.usage({"prompt_tokens": 10, "completion_tokens": 3, "cached_tokens": 7}),
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 3,
+                "total_tokens": 13,
+                "prompt_tokens_details": {"cached_tokens": 7},
+            },
+        )
+
+    def test_http_chat_and_completions_report_cached_tokens(self):
+        class CachedFakeEngine(FakeEngine):
+            def __init__(self, cached_values):
+                super().__init__()
+                self._cached_values = iter(cached_values)
+
+            def generate(self, *args, **kwargs):
+                stats = super().generate(*args, **kwargs)
+                stats["cached_tokens"] = next(self._cached_values)
+                return stats
+
+        engine = CachedFakeEngine([0, 5, 4, 6])
+        server = openai_server.APIServer(("127.0.0.1", 0), engine, "test-model", "secret", 4)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+
+        def post(path, body):
+            req = Request(
+                base + path,
+                data=json.dumps(body).encode(),
+                headers={"Authorization": "Bearer secret", "Content-Type": "application/json"},
+            )
+            return urlopen(req, timeout=2)
+
+        # 1. Chat completion (non-streaming, cold)
+        with post("/v1/chat/completions", {
+            "model": "test-model", "messages": [{"role": "user", "content": "Hi"}],
+        }) as resp:
+            body = json.load(resp)
+        self.assertEqual(body["usage"]["prompt_tokens_details"], {"cached_tokens": 0})
+
+        # 2. Chat completion (streaming with include_usage, warm)
+        with post("/v1/chat/completions", {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hi again"}],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }) as resp:
+            frames = [
+                json.loads(line[6:])
+                for line in resp.read().decode().splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+        self.assertEqual(frames[-1]["usage"]["prompt_tokens_details"], {"cached_tokens": 5})
+
+        # 3. Legacy completions (non-streaming)
+        with post("/v1/completions", {"model": "test-model", "prompt": "Hello"}) as resp:
+            body = json.load(resp)
+        self.assertEqual(body["usage"]["prompt_tokens_details"], {"cached_tokens": 4})
+
+        # 4. Legacy completions (streaming with include_usage)
+        with post("/v1/completions", {
+            "model": "test-model", "prompt": "Hello", "stream": True,
+            "stream_options": {"include_usage": True},
+        }) as resp:
+            frames = [
+                json.loads(line[6:])
+                for line in resp.read().decode().splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+        self.assertEqual(frames[-1]["usage"]["prompt_tokens_details"], {"cached_tokens": 6})
+
+
 if __name__ == "__main__":
     unittest.main()

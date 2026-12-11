@@ -2080,6 +2080,7 @@ static int q38_serve_budget(int np, int max_tok, int max_ctx, int read_only){
 typedef struct {
     double started; uint64_t hits, misses; Q38Timers timers; QtCounters qt;
     uint64_t prefill_hits, prefill_misses; Q38Timers prefill_timers; QtCounters prefill_qt;
+    int cached_tokens;
 } Q38ReqClock;
 
 static QtCounters q38_qt_delta(const QtCounters *after,const QtCounters *before){
@@ -3280,7 +3281,7 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
         if(ctl.control==3)coli_serve_write_error(stdout,q->id,"CANCELLED");
         else{
             ColiServeDone done={0,0.0,0.0,rss_gb(),np,0};
-            coli_serve_write_done(stdout,q->id,&done);
+            coli_serve_write_done_cached(stdout,q->id,&done,reuse);
         }
         fflush(stdout);
         q38_vision_detach(m);   /* a picture's positions and rows must not reach the next request */
@@ -3311,6 +3312,7 @@ static int q38_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     if(m->draft_vocab)draft_vocab_begin(m->draft_vocab,ids,np,reuse);
     /* the prompt has been read: what follows is the decode's share of the request */
     clk->prefill_hits=m->hits; clk->prefill_misses=m->miss; clk->prefill_timers=m->timers;
+    clk->cached_tokens=reuse;
     qt_counters(&clk->prefill_qt);
     q38_pf_mark("serve start done",np,0);
     *ids_out=ids; *np_out=np; *lo_out=lo;
@@ -3404,7 +3406,7 @@ static int serve_one_turn(Model *m, ServeReq *q){
     Q38Timers timers=q38_tm_delta(&m->timers,&timers_before);
     ColiServeDone done={gen,q38_decode_rate(gen,decode_s),
                         q38_cache_hit_percent(hits,misses),rss_gb(),np,limited};
-    coli_serve_write_done(stdout,q->id,&done);
+    coli_serve_write_done_cached(stdout,q->id,&done,clk.cached_tokens);
     /* Stable dashboard contract.  Disk service and synchronous miss wait
      * intentionally overlap; all finer Qwen phases remain available through
      * COLI_TIMERS=1 without widening the shared frame. */
@@ -3533,7 +3535,7 @@ static void q38_mux_finish(Model *m,Q38MuxReq *r){
     Q38Timers timers=q38_tm_delta(&m->timers,&r->clk.timers);
     ColiServeDone done={r->gen,q38_decode_rate(r->gen,decode_s),
                         q38_cache_hit_percent(hits,misses),rss_gb(),r->np,r->limited};
-    coli_serve_write_done(stdout,r->q.id,&done);
+    coli_serve_write_done_cached(stdout,r->q.id,&done,r->clk.cached_tokens);
     char profile[256];int profile_bytes=q38_format_prof(profile,sizeof profile,wall_s,r->np,r->gen,&timers);
     if(profile_bytes>0)fwrite(profile,1,(size_t)profile_bytes,stdout);
     else fprintf(stderr,"[qwen38] internal error: PROF frame overflow\n");

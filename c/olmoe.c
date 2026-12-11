@@ -2846,7 +2846,7 @@ static void serve_hits(Model *m) {
 static int kv_prefix_off(void){ const char *e = getenv("COLI_KV_PREFIX"); return e && *e == '0'; }
 
 /* The counters when a request's prefill began: DONE and PROF report its share. */
-typedef struct { double t0, attn0, moe0, head0; uint64_t h0, m0, disk0; long long fwd0; } OlmReqClock;
+typedef struct { double t0, attn0, moe0, head0; uint64_t h0, m0, disk0; long long fwd0; int cached_tokens; } OlmReqClock;
 
 /* A short request between two turns of the conversation the Model holds (park.h): the
  * conversation's first rows of every layer's K and V aside with its tokens; the next request
@@ -3116,6 +3116,7 @@ static int olm_serve_start(Model *m, Tok *T, SReq *q, int ctx_cap, int **ids_out
     clk->disk0 = __atomic_load_n(&m->disk_ns, __ATOMIC_RELAXED);
     clk->attn0 = g_prof_attn_s; clk->moe0 = g_prof_moe_s; clk->head0 = g_prof_head_s;
     clk->fwd0 = g_prof_forwards;
+    clk->cached_tokens = reuse;
     /* `reuse` is the ABSOLUTE position of the first fresh token: attention
      * and the KV rows are position-indexed, so this has to be the real
      * offset, not a count of what is left to do. */
@@ -3218,7 +3219,7 @@ static int serve_one_turn(Model *m, Tok *T, SReq *q, int ctx_cap) {
         .prompt_tokens = np,
         .length_limited = limited,
     };
-    coli_serve_write_done(stdout, q->id, &done);
+    coli_serve_write_done_cached(stdout, q->id, &done, clk.cached_tokens);
     /* PROF: per-turn phase timings for the dashboard, field order the protocol's:
      * disk, wait, matmul, attention, lm_head, forwards. disk is what the expert
      * loads took (#1449 first half); matmul is the MoE block time minus that
@@ -3380,7 +3381,7 @@ static void olm_mux_finish(Model *m, OlmMuxReq *r) {
         .prompt_tokens = r->np,
         .length_limited = r->limited,
     };
-    coli_serve_write_done(stdout, r->q.id, &done);
+    coli_serve_write_done_cached(stdout, r->q.id, &done, r->clk.cached_tokens);
     double disk_s = (double)(__atomic_load_n(&m->disk_ns, __ATOMIC_RELAXED) - r->clk.disk0) / 1e9;
     double matmul_s = (g_prof_moe_s - r->clk.moe0) - disk_s; if (matmul_s < 0.0) matmul_s = 0.0;
     printf("PROF %.6f %d %d %.6f 0.0 %.6f %.6f %.6f %lld\n", dt, r->np, r->gen, disk_s, matmul_s,

@@ -11185,7 +11185,7 @@ static int qwen36_serve_budget(int np, int max_tok, int max_ctx, int read_only){
 }
 
 /* The counters when a request's decoding began: PROF and DONE report its share. */
-typedef struct { double s_disk, s_attn, s_moe, s_head, t0; uint64_t hits, miss; } Q36ReqClock;
+typedef struct { double s_disk, s_attn, s_moe, s_head, t0; uint64_t hits, miss; int cached_tokens; } Q36ReqClock;
 /* the expert cache's hit rate over a request's decoding, for DONE (it said 0.0, and
  * tools/datapoint.py read a 0% hit rate for every qwen36 run, #2081) */
 static double q36_turn_hit(const Model *m, const Q36ReqClock *c) {
@@ -11511,7 +11511,7 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
             fflush(stderr);
         }
         if(prefill_control == Q36_CONTROL_CANCEL) printf("ERROR %s CANCELLED\n",q->id);
-        else printf("DONE %s STAT 0 0.000 0.0 %.2f %d 0\n",q->id,rss_gb(),np);
+        else printf("DONE %s STAT 0 0.000 0.0 %.2f %d 0 cached=%d\n",q->id,rss_gb(),np,reuse);
         fflush(stdout);
 #ifdef COLI_CUDA
         q36cc_end_request(request_chain);
@@ -11530,6 +11530,7 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     clk->s_disk=m->t_disk; clk->s_attn=tm_sum(0)+tm_sum(1); clk->s_moe=tm_sum(2); clk->s_head=tm_sum(5);
     clk->hits=m->hits; clk->miss=m->miss;
     clk->t0=now_s();
+    clk->cached_tokens=reuse;
     g_echo_k = 0; g_echo_id = NULL;   /* la lettura riguarda il prefill, non la decodifica */
     g_q36_mtp.voc_reuse = reuse;
     *ids_out=ids; *np_out=np; *lo_out=lo;
@@ -11606,8 +11607,8 @@ static void serve_one_turn(Model *m, ServeReq *q){
                (unsigned long long)forwards);   /* contati, non dedotti: l'ultimo token non ne fa uno */
         fflush(stdout);
     }
-    printf("DONE %s STAT %d %.3f %.1f %.2f %d %d\n",q->id,gen,
-           dt>0?gen/dt:0.0,q36_turn_hit(m,&clk),rss_gb(),np,limited);
+    printf("DONE %s STAT %d %.3f %.1f %.2f %d %d cached=%d\n",q->id,gen,
+           dt>0?gen/dt:0.0,q36_turn_hit(m,&clk),rss_gb(),np,limited,clk.cached_tokens);
     fflush(stdout);
     /* the conversation as the turn left it, for its next turn after another took the slot (one as
      * long as a parked one at least: COLI_PARK_MIN) */
@@ -12040,8 +12041,9 @@ static void q36_mux_finish(Model *m, Q36MuxReq *r){
                tm_sum(5) - r->clk.s_head, (unsigned long long)r->forwards);
         fflush(stdout);
     }
-    printf("DONE %s STAT %d %.3f %.1f %.2f %d %d\n", r->q.id, r->gen,
-           dt > 0 ? r->gen / dt : 0.0, q36_turn_hit(m, &r->clk), rss_gb(), r->np, r->limited);
+    printf("DONE %s STAT %d %.3f %.1f %.2f %d %d cached=%d\n", r->q.id, r->gen,
+           dt > 0 ? r->gen / dt : 0.0, q36_turn_hit(m, &r->clk), rss_gb(), r->np, r->limited,
+           r->clk.cached_tokens);
     fflush(stdout);
     /* the slot's conversation as the turn left it, for its next turn on another slot (one as long
      * as a parked one at least: COLI_PARK_MIN) */
