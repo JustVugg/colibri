@@ -715,9 +715,15 @@ __global__ static void ccg_ink2_clip_w128_k(float *__restrict__ x, const float *
         const float4 sw = __ldg(reinterpret_cast<const float4 *>(w + p.w_off + (long)j * 128) + lane);
         a.x *= sw.x; a.y *= sw.y; a.z *= sw.z; a.w *= sw.w;
     }
-    float ss = a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+    /* ccg_ink2_clip_k's tree (element i + 64, + 32, ... + 1), which qkrv_prep also sums: lane l holds elements 4l..4l+3,
+     * so lanes + 16 .. + 1 are elements + 64 .. + 4, then the lane's own + 2 and + 1 (the fused and the plain clip agree to the bit) */
+    float s0 = __fmul_rn(a.x, a.x), s1 = __fmul_rn(a.y, a.y), s2 = __fmul_rn(a.z, a.z), s3 = __fmul_rn(a.w, a.w);
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    for (int off = 16; off > 0; off >>= 1) {
+        s0 += __shfl_down_sync(0xffffffffu, s0, off); s1 += __shfl_down_sync(0xffffffffu, s1, off);
+        s2 += __shfl_down_sync(0xffffffffu, s2, off); s3 += __shfl_down_sync(0xffffffffu, s3, off);
+    }
+    const float ss = __shfl_sync(0xffffffffu, (s0 + s2) + (s1 + s3), 0);
     const float f = p.thr / (sqrtf(ss) + 1e-6f);
     if (f < 1.f) { a.x *= f; a.y *= f; a.z *= f; a.w *= f; }
     v4[lane] = a;
