@@ -2878,12 +2878,54 @@ def _discover_metal_gpus():
     return devices
 
 
+def _filter_cuda_visible_devices(devices, visible=None):
+    if visible is None:
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        return devices
+    spec = visible.strip()
+    if not spec or spec.lower() == "nodevfiles":
+        return []
+    by_index = {d["index"]: d for d in devices}
+    selected = []
+    seen = set()
+    for raw_tok in spec.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            break
+        matched = None
+        if re.fullmatch(r"\d+", tok):
+            matched = by_index.get(int(tok))
+        elif re.fullmatch(r"-\d+", tok):
+            break
+        else:
+            low = tok.lower()
+            exact = [d for d in devices if (d.get("uuid") or "").lower() == low]
+            if len(exact) == 1:
+                matched = exact[0]
+            else:
+                pref = [d for d in devices if (d.get("uuid") or "").lower().startswith(low)]
+                if len(pref) == 1:
+                    matched = pref[0]
+        if matched is None:
+            break
+        phys = matched["index"]
+        if phys in seen:
+            continue
+        seen.add(phys)
+        copy = dict(matched)
+        copy["physical_index"] = phys
+        copy["index"] = len(selected)
+        selected.append(copy)
+    return selected
+
+
 def _discover_nvidia_gpus():
-    # compute_cap last: a driver that predates the field refuses the whole query,
-    # and then the same without it (setup_hw.py does the same)
+    # compute_cap last before uuid: a driver that predates compute_cap refuses
+    # the whole query, and then the same without it (setup_hw.py does the same)
     result = None
-    for fields_asked in ("index,name,memory.total,memory.free,compute_cap",
-                         "index,name,memory.total,memory.free"):
+    for fields_asked in ("index,name,memory.total,memory.free,compute_cap,uuid",
+                         "index,name,memory.total,memory.free,uuid"):
         command = ["nvidia-smi", f"--query-gpu={fields_asked}", "--format=csv,noheader,nounits"]
         try:
             result = subprocess.run(command, text=True, capture_output=True, check=True, timeout=5)
@@ -2898,12 +2940,21 @@ def _discover_nvidia_gpus():
     import csv
     for fields in csv.reader(result.stdout.splitlines()):
         fields = [f.strip() for f in fields]
-        if len(fields) not in (4, 5):
+        if len(fields) not in (4, 5, 6):
             continue
         cap = None
-        if len(fields) == 5:
+        uuid = None
+        if len(fields) == 6:
             m = re.fullmatch(r"(\d+)\.(\d+)", fields[4])
             cap = (int(m.group(1)), int(m.group(2))) if m else None
+            uuid = fields[5] or None
+            fields = fields[:4]
+        elif len(fields) == 5:
+            m = re.fullmatch(r"(\d+)\.(\d+)", fields[4])
+            if m:
+                cap = (int(m.group(1)), int(m.group(2)))
+            else:
+                uuid = fields[4] or None
             fields = fields[:4]
         try:
             index = int(fields[0])
@@ -2930,8 +2981,10 @@ def _discover_nvidia_gpus():
                   "unified_memory": unified}
         if cap:
             device["compute_cap"] = cap
+        if uuid:
+            device["uuid"] = uuid
         devices.append(device)
-    return devices
+    return _filter_cuda_visible_devices(devices)
 
 
 _HIPINFO_UNITS = {"B": 1, "KB": 1024, "MB": 1024 ** 2,

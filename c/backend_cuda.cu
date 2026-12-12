@@ -3921,6 +3921,26 @@ extern "C" int coli_cuda_attention_project_ragged(ColiCudaTensor *w,ColiCudaTens
            cuda_ok(cudaStreamSynchronize(dc->stream),"ragged attention synchronize");
 }
 
+extern "C" void coli_cuda_ragged_forget(ColiCudaTensor *w,const void *key,int from_pos){
+    if(!w||!key)return;
+    for(int i=0;i<w->ragged_count;i++){
+        RaggedKVEntry *e=&w->ragged[i];
+        if(e->key!=key)continue;
+        if(from_pos<=0){
+            if(e->page_count>0){
+                DeviceContext *dc=find_ctx(w->device);
+                if(dc)select_ctx(dc);
+            }
+            ragged_kv_clear(e);
+            e->host_l=nullptr;
+            e->host_r=nullptr;
+        }else if(e->length>from_pos){
+            e->length=from_pos;
+        }
+        break;
+    }
+}
+
 extern "C" void coli_cuda_tensor_free(ColiCudaTensor *tensor) {
     if (!tensor) return;
     DeviceContext *ctx = find_ctx(tensor->device);

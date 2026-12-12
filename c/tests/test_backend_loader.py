@@ -929,8 +929,8 @@ class LoaderStubFixtureTest(unittest.TestCase):
         """
         f = self.fixture
         self.assertEqual(len(f.mandatory), 47)
-        self.assertEqual(len(f.optional), 30)  # +hy4_attention (Hy4-Flash's decode attention on the card); +vision_linear/vision_blocks (the Qwen tower's matrices and blocks on the card); +ink_ops (inkling's bf16 matrices, backend_cuda_ink.h); +expert_mxfp4: optional Kimi SiTU pipeline; +dn_create/free/set_state/get_state/step; +tensor_overwrite; +chain_ops (the dense chain's table); +host_register/host_unregister/planar_rows (the qwen36 tier's host pool); +block_elems/tensor_upload_at (a GGUF's block formats, the tier's arena); +tier_ops (the routed-expert tier's table, cu_tier_ops.h); +vision_attention (the Qwen vision tower's attention); +tensor_upload_rows (qwen36's GGUF matrices read straight to the device); +ledger_label/ledger_step (Ledger's memory map and decode window, #3016)
-        self.assertEqual(len(f.exports), 77)
+        self.assertEqual(len(f.optional), 31)  # +ragged_forget (drop a reused slot's ragged K/V rows, #3337); +hy4_attention (Hy4-Flash's decode attention on the card); +vision_linear/vision_blocks (the Qwen tower's matrices and blocks on the card); +ink_ops (inkling's bf16 matrices, backend_cuda_ink.h); +expert_mxfp4: optional Kimi SiTU pipeline; +dn_create/free/set_state/get_state/step; +tensor_overwrite; +chain_ops (the dense chain's table); +host_register/host_unregister/planar_rows (the qwen36 tier's host pool); +block_elems/tensor_upload_at (a GGUF's block formats, the tier's arena); +tier_ops (the routed-expert tier's table, cu_tier_ops.h); +vision_attention (the Qwen vision tower's attention); +tensor_upload_rows (qwen36's GGUF matrices read straight to the device); +ledger_label/ledger_step (Ledger's memory map and decode window, #3016)
+        self.assertEqual(len(f.exports), 78)
         self.assertEqual(len(f.exports), len(f.mandatory) + len(f.optional))
         self.assertIn("coli_cuda_init", f.mandatory)
         self.assertIn("coli_cuda_e8_set_grid", f.optional)
@@ -957,6 +957,8 @@ class LoaderStubFixtureTest(unittest.TestCase):
         self.assertIn("coli_cuda_vision_blocks", f.optional)
         # attention_project_ragged: paged ragged KV runtime (#795).
         self.assertIn("coli_cuda_attention_project_ragged", f.mandatory)
+        # ragged_forget: invalidate cached ragged KV rows on slot reuse (#3337).
+        self.assertIn("coli_cuda_ragged_forget", f.optional)
         # fp8_set_lut: fmt=8 e4m3 dense/expert kernels (#817).
         self.assertIn("coli_cuda_fp8_set_lut", f.optional)
         # expert_group_pinned: old DLLs remain usable outside SPEC_PIN (#689).
