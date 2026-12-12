@@ -116,6 +116,7 @@ COLI_CUDA_DLLEXPORT int coli_cuda_device_count(void);
 COLI_CUDA_DLLEXPORT int coli_cuda_device_at(int index);
 COLI_CUDA_DLLEXPORT int coli_cuda_mem_info(int device, size_t *free_bytes, size_t *total_bytes);
 COLI_CUDA_DLLEXPORT int coli_cuda_device_integrated(int device);
+COLI_CUDA_DLLEXPORT int coli_cuda_device_ats(int device);
 /* device < 0 returns aggregate statistics for all configured devices. */
 COLI_CUDA_DLLEXPORT void coli_cuda_stats(int device, size_t *tensor_count, size_t *tensor_bytes);
 COLI_CUDA_DLLEXPORT void coli_cuda_group_stats(uint64_t *calls, uint64_t *experts, uint64_t *rows,
@@ -193,6 +194,9 @@ COLI_CUDA_DLLEXPORT int coli_cuda_block_elems(int fmt);
  * arena's slot, at least O rows of the file's row padded to words), its rows uploaded from
  * weights; coli_cuda_tensor_free leaves the memory. No cudaMalloc, so none of its rounding
  * (a 576 KiB matrix took 1 MiB) and none of its synchronisation. Optional in the DLL loader. */
+COLI_CUDA_DLLEXPORT int coli_cuda_tensor_upload_g_at(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights,
+                                                      const float *scales, int fmt, int I, int O, int device, int gs);
+COLI_CUDA_DLLEXPORT int coli_cuda_upload_g_at_ok(void);
 COLI_CUDA_DLLEXPORT int coli_cuda_tensor_upload_at(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights,
                                                    int fmt, int I, int O, int device);
 #ifdef COLI_ANS

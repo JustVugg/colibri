@@ -770,6 +770,41 @@ class ResourcePlanTest(unittest.TestCase):
         self.assertTrue(any("share one physical memory" in warning
                             for warning in plan["warnings"]))
 
+    def test_unified_memory_automatic_budgets_leave_the_system_its_share(self):
+        # a model larger than the memory, on a GB10: the tier and the RAM budget together leave the system its share
+        gpus = [{"index": 0, "name": "NVIDIA GB10", "total_bytes": 130 * GB,
+                 "free_bytes": 128 * GB, "unified_memory": True}]
+        plan = build_plan(self.model, available_memory=121 * GB, available_disk=1,
+                          gpus=gpus, physical_cpus=8, cpu_sockets=1)
+        ram = plan["tiers"]["ram"]["budget_bytes"]
+        vram = plan["tiers"]["vram"]["budget_bytes"]
+        from resource_plan import UNIFIED_SYSTEM_GB, UNIFIED_SYSTEM_FRACTION
+        self.assertLessEqual(ram + vram, 121 * GB - max(UNIFIED_SYSTEM_GB * GB, int(121 * GB * UNIFIED_SYSTEM_FRACTION)))
+
+    def test_unified_memory_keeps_a_ram_cache_for_a_model_larger_than_the_pool(self):
+        # the tier would take all the pool: the RAM tier keeps its slots (a plan with none is one the engine refuses)
+        from resource_plan import UNIFIED_RAM_SLOTS
+        big = self.model / "big"
+        big.mkdir()
+        (big / "config.json").write_text(json.dumps({
+            "model_type": "glm_moe_dsa", "num_hidden_layers": 2, "n_routed_experts": 256, "kv_lora_rank": 4,
+            "qk_rope_head_dim": 2, "qk_nope_head_dim": 3, "v_head_dim": 5, "num_attention_heads": 2}))
+        mb = 1 << 20   # 256 experts of 64 MB: 16 GB of experts, more than the pool below (sparse files)
+        write_shard(big / "model.safetensors", [("model.embed_tokens.weight", 100),
+                                                ("model.layers.0.self_attn.q_a_proj.weight", 200)] +
+                    [(f"model.layers.1.mlp.experts.{e}.{k}_proj.weight", 32 * mb) for e in range(256) for k in ("gate", "up")])
+        gpus = [{"index": 0, "name": "NVIDIA GB10", "total_bytes": 130 * GB,
+                 "free_bytes": 128 * GB, "unified_memory": True}]
+        plan = build_plan(big, available_memory=20 * GB, available_disk=1,
+                          gpus=gpus, physical_cpus=8, cpu_sockets=1)
+        ram = plan["tiers"]["ram"]
+        self.assertGreater(plan["model"]["expert_bytes"], plan["tiers"]["vram"]["budget_bytes"])
+        self.assertGreaterEqual(ram["cache_slots_per_layer"], 32)
+        self.assertEqual(UNIFIED_RAM_SLOTS, 32)
+        self.assertFalse([w for w in plan["warnings"] if "cannot hold one expert slot" in w])
+        self.assertLessEqual(ram["budget_bytes"] + plan["tiers"]["vram"]["budget_bytes"], 20 * GB - 4 * GB)
+        self.assertEqual(plan["tiers"]["vram"]["card_extra_bytes"], 0)   # not every expert on the card: nothing beside
+
     def test_nvidia_compute_capability_is_read_when_the_driver_has_it(self):
         from resource_plan import _discover_nvidia_gpus
         ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="0, Quadro P2000, 5120, 5000, 6.1\n", stderr="")
@@ -1402,10 +1437,15 @@ memInfo.free:                     23.50 GB (97%)
         # qwen36_tier.c reads CUDA_EXPERT_GB as GiB for the card, trunk included.
         # This card shares the host's memory: it gets the plan's budget with the
         # trunk back in, in GiB. A card of its own sizes itself; the user's wins.
-        tier = plan["tiers"]["vram"]["budget_bytes"] + 2 * MiB
+        # Every expert fits: the room the engine needs beside them (its trunk, the arena's rounding, a prompt chunk's
+        # slots) goes with them, the dense bytes past the trunk and at least a GB, within the pool.
+        vram_tier = plan["tiers"]["vram"]
+        self.assertGreaterEqual(vram_tier["budget_bytes"], plan["model"]["expert_bytes"])
+        self.assertEqual(vram_tier["card_extra_bytes"], plan["tiers"]["ram"]["dense_bytes"] - 2 * MiB + GB)
+        tier = vram_tier["budget_bytes"] + 2 * MiB + vram_tier["card_extra_bytes"]
         self.assertEqual(environment["CUDA_EXPERT_GB"], f"{tier / (1 << 30):.3f}")
         # the units, at a size where GB and GiB differ: 20 GB and a 3 GiB trunk
-        vram = dict(plan["tiers"]["vram"], budget_bytes=20 * GB, trunk_bytes=3 << 30)
+        vram = dict(plan["tiers"]["vram"], budget_bytes=20 * GB, trunk_bytes=3 << 30, card_extra_bytes=0)
         big = dict(plan, tiers=dict(plan["tiers"], vram=vram))
         self.assertEqual(environment_for_plan(big)["CUDA_EXPERT_GB"], "21.626")
         own = build_plan(self.model, context=64, available_memory=16 * GB, available_disk=16 * GB,
@@ -1414,6 +1454,17 @@ memInfo.free:                     23.50 GB (97%)
         self.assertNotIn("CUDA_EXPERT_GB", environment_for_plan(own))
         self.assertEqual(environment_for_plan(own, {"CUDA_EXPERT_GB": "6"})["CUDA_EXPERT_GB"], "6")
         self.assertEqual(environment_for_plan(plan, {"CUDA_EXPERT_GB": "6"})["CUDA_EXPERT_GB"], "6")   # and where it shares memory
+        # DeepSeek V4 on a shared pool that holds every expert: its RAM cache at its least (the engine preloads the
+        # experts onto the device through it); on a card of its own, or with experts left off the card, its own size
+        ds = dict(plan, model=dict(plan["model"], family_id="deepseek_v4"))
+        self.assertEqual(environment_for_plan(ds)["COLI_V4_EXPERT_SLOTS"], "22")
+        self.assertEqual(environment_for_plan(ds)["COLI_CUDA_MOE_BATCH"], "1")
+        self.assertEqual(environment_for_plan(ds)["COLI_CUDA_ATTN_BATCH"], "1")
+        self.assertEqual(environment_for_plan(ds, {"COLI_V4_EXPERT_SLOTS": "40"})["COLI_V4_EXPERT_SLOTS"], "40")
+        ds_own = dict(own, model=dict(own["model"], family_id="deepseek_v4"))
+        self.assertNotIn("COLI_V4_EXPERT_SLOTS", environment_for_plan(ds_own))
+        short = dict(ds, tiers=dict(ds["tiers"], vram=dict(ds["tiers"]["vram"], budget_bytes=ds["model"]["expert_bytes"] - 1)))
+        self.assertNotIn("COLI_V4_EXPERT_SLOTS", environment_for_plan(short))
         self.assertEqual(environment["COLI_GPU"], "0")
         for variable in ("Q38_NATIVE_FP8", "Q38_NATIVE_BF16"):
             with self.subTest(variable=variable), self.assertRaisesRegex(

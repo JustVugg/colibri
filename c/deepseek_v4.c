@@ -14202,6 +14202,13 @@ int coli_v4_gpu_experts_preload(ColiV4Engine *engine, char *error, size_t size) 
         int end = coli_v4_gpu_layer_begin(i + 1, engine->gpu.device_count, layers);
         uint64_t slots = (uint64_t)(end - first) * experts;
         long long free_mb = dsv4_cuda_mem_free_mb(engine->gpu.devices[i]);
+        /* shared memory (GB10): the preload reads every expert through the RAM cache, which grows to its size
+         * beside the mirrors, and the system keeps its share (4 GiB): DeepSeek V4 Flash REAP's 76 GB of mirrors
+         * beside a 37.5 GB cache left 1.8 GB of a GB10's memory */
+        if (free_mb > 0 && dsv4_cuda_device_unified(engine->gpu.devices[i])) {
+            free_mb -= (long long)(engine->runtime.target_expert_cache_bytes >> 20);
+            if (reserve < 4096) reserve = 4096;
+        }
         if (slots > INT_MAX || bytes > UINT64_MAX / slots || free_mb < reserve ||
             bytes * slots / (1024 * 1024) + 1 > (uint64_t)(free_mb - reserve)) {
             if (error && size) snprintf(error, size,
@@ -15500,9 +15507,16 @@ int coli_v4_gpu_moe_batch_union(float *outputs,
         } \
         return -1; \
     } while (0)
-    /* Resident tables use the token pipeline, without a second streaming bank. */
-    if (store && weights && coli_v4_gpu_experts_resident(store, weights->plan.layer))
-        return -1;
+    /* Resident tables (every expert of the layer on the card): the bank's slots copied on the card from their mirrors
+     * (dsv4_cuda_expert_bank_copy) and no second bank, as nothing is read from the store; V4_MOE_BANK_RESIDENT=0 or
+     * a backend without the copy keeps such a layer on the token pipeline (a GB10 holding every expert of DeepSeek
+     * V4 Flash REAP: a 128-row chunk-layer's MoE 170 ms there) */
+    const int resident_layer = store && weights && coli_v4_gpu_experts_resident(store, weights->plan.layer);
+    if (resident_layer) {
+        static int bank_resident = -1;
+        if (bank_resident < 0) { const char *e = getenv("V4_MOE_BANK_RESIDENT"); bank_resident = !(e && *e == '0'); }
+        if (!bank_resident) return -1;
+    }
     if (!coli_v4_gpu_moe_batch_wanted() || bank_failed) return -1;
     /* Decode never touches the bank (and so never starts a second-bank
      * prefetch either): see v4_gpu_moe_batch_in_prefill. */
@@ -15583,7 +15597,7 @@ int coli_v4_gpu_moe_batch_union(float *outputs,
         struct timespec moeb_switch0 = {0, 0};
         if (moeb_prof) clock_gettime(CLOCK_MONOTONIC, &moeb_switch0);
         v4_bank2_join();
-        int double_on = v4_bank_double_usable() && !v4_bank2_alloc_failed;
+        int double_on = v4_bank_double_usable() && !v4_bank2_alloc_failed && !resident_layer;
         if (coli_v4_bank_pair_decide(double_on, v4_bank2_layer,
                                      weights->plan.layer) == V4_BANK_SWAP) {
             /* The prefetched bank becomes the active one; its valid map
@@ -15762,6 +15776,24 @@ int coli_v4_gpu_moe_batch_union(float *outputs,
      * take the whole routing, bank hits included. */
     coli_v4_expert_store_touch_union(store, weights->plan.layer, ids,
                                      batch * topk);
+    if (resident_layer && missing_count) {   /* the missing slots from the layer's mirrors, on the card */
+        V4GpuExpertMirrorCache *rc = v4_gpu_expert_cache(store, weights->plan.layer);
+        int left = 0;
+        for (int i = 0; i < missing_count; i++) {
+            V4GpuExpertMirror *mirror = rc && rc->device == device
+                ? v4_gpu_expert_find(rc, weights->plan.layer, missing[i]) : NULL;
+            Dsv4CudaTensor *bg = NULL, *bu = NULL, *bd = NULL;
+            int copied = mirror && mirror->gate && mirror->up && mirror->down &&
+                dsv4_cuda_expert_bank_copy(bank, missing[i], mirror->gate, mirror->up,
+                                           mirror->down, &bg, &bu, &bd);
+            if (bg) dsv4_cuda_tensor_free(bg);
+            if (bu) dsv4_cuda_tensor_free(bu);
+            if (bd) dsv4_cuda_tensor_free(bd);
+            if (copied) bank_valid[missing[i]] = 1;
+            else missing[left++] = missing[i];   /* the store's, below */
+        }
+        missing_count = left;
+    }
     /* FULL-LAYER PREFETCH: a >=1k-token segment routes to nearly every
      * expert of the layer, and the incremental per-chunk refills that follow
      * the first one (3-30 experts each) run at poor disk queue depth. On the

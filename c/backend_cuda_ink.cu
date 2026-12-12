@@ -6,6 +6,7 @@
 #include <cuda_bf16.h>
 #include <stdio.h>
 #include "backend_cuda_ink.h"
+#include "cuda_uma.h"
 
 static cudaStream_t g_st;
 static float *g_dx = nullptr, *g_dy = nullptr;      /* device activation buffers */
@@ -33,6 +34,10 @@ extern "C" int ink_cuda_init(int dev) {
 extern "C" size_t ink_cuda_free_bytes(void) {
     size_t fr = 0, to = 0;
     if (cudaMemGetInfo(&fr, &to) != cudaSuccess) return 0;
+    int dev = 0, igpu = 0;   /* shared memory: what the host can give back counts (cuda_uma.h) */
+    if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&igpu, cudaDevAttrIntegrated, dev) == cudaSuccess && igpu)
+        fr = coli_uma_free(fr);
+    else (void)cudaGetLastError();
     return fr;
 }
 

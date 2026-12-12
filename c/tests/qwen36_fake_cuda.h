@@ -121,6 +121,22 @@ int coli_cuda_tensor_upload_at(ColiCudaTensor **t, void *dev, size_t cap, const 
     (void)dev; (void)cap; fake_upload_at++;
     return upload_common(t, w, NULL, fmt, I, O, device, 0);
 }
+/* an int4 matrix with group scales in an arena's slot (coli_cuda_tensor_upload_g_at): the fake keeps what an upload
+ * would and counts it. fake_g_at_absent (1 by default): a backend without it, the tier's int4 experts in allocations of
+ * their own as the tests of that path count them; tests/test_qwen36_tier_int4_arena.c turns the arena on */
+static int fake_upload_g_at, fake_g_at_absent = 1;
+int coli_cuda_upload_g_at_ok(void) { return !fake_g_at_absent; }
+int coli_cuda_tensor_upload_g_at(ColiCudaTensor **t, void *dev, size_t cap, const void *w, const float *s,
+                                 int fmt, int I, int O, int device, int gs) {
+    if (fake_g_at_absent || !dev || fmt != 4 || gs <= 0) return 0;
+    const size_t wb = (size_t)O * (size_t)(I / 2), need = (wb + 255) / 256 * 256 + (size_t)O * (size_t)((I + gs - 1) / gs) * sizeof(float);
+    if (need > cap) return 0;
+    fake_upload_g_at++;
+    return upload_common(t, w, s, fmt, I, O, device, gs);
+}
+/* a card of its own (0) or one that shares the host's memory (1) */
+static int fake_integrated;
+int coli_cuda_device_integrated(int device) { (void)device; return fake_integrated; }
 /* a block-format matrix a range of rows at a time: the first range makes the tensor (one upload),
  * the rest go to it; nothing is kept (the fake computes no block format). _absent: an older
  * backend (probe 0); fake_upload_ranges counts the ranges */

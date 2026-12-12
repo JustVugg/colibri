@@ -17,6 +17,7 @@
 #include "backend_gpu_compat.h"
 #include "cuda_bd.cuh"
 #include "cu_tier_ops.h"
+#include "cuda_uma.h"
 #include "vk_alloc.h"
 #define COLI_CUDA_CHAIN_NO_WRAPPERS
 #include "cuda_chain.h"   /* CcExpert: the dense chain's table entry (cu_xb_expert_entry) */
@@ -158,6 +159,7 @@ static size_t cu_device_local_bytes(void) { return C.ready ? C.total : 0; }
 static int cu_mem_budget(double *used_gb, double *budget_gb) {
     size_t fr = 0, tot = 0;
     if (!cu_set() || cudaMemGetInfo(&fr, &tot) != cudaSuccess) return 0;
+    if (C.integrated) { fr = coli_uma_free(fr); if (fr > tot) fr = tot; }
     *used_gb = (double)(tot - fr) / 1e9; *budget_gb = (double)tot / 1e9;
     return 1;
 }
@@ -168,13 +170,13 @@ static int cu_dev_info(int dev, ColiVkDevInfo *out) {
     if (dev == 1) {
         out->name = C2.name; out->integrated = C2.integrated; out->shares_ram = C2.integrated;
         out->local_bytes = C2.total; out->buf_align = CU_ALIGN;
-        if (cudaSetDevice(C2.dev) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess) { out->has_budget = 1; out->free_bytes = fr; }
+        if (cudaSetDevice(C2.dev) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess) { out->has_budget = 1; out->free_bytes = C2.integrated ? coli_uma_free(fr) : fr; }
         cudaSetDevice(C.dev);
         return 1;
     }
     out->name = C.name; out->integrated = C.integrated; out->shares_ram = C.integrated;
     out->local_bytes = C.total; out->buf_align = CU_ALIGN;
-    if (cu_set() && cudaMemGetInfo(&fr, &tot) == cudaSuccess) { out->has_budget = 1; out->free_bytes = fr; }
+    if (cu_set() && cudaMemGetInfo(&fr, &tot) == cudaSuccess) { out->has_budget = 1; out->free_bytes = C.integrated ? coli_uma_free(fr) : fr; }
     return 1;
 }
 /* COLI_VK_DEV2=auto: the first CUDA device that is not the primary; =<index>: that CUDA device,
@@ -1173,6 +1175,7 @@ static int cu_xb_sub_fit(int rows, int experts, size_t extra) {
     if (rows > 65535) rows = 65535;
     size_t fr = 0, tot = 0;
     if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { cudaGetLastError(); return 0; }
+    if (C.integrated) fr = coli_uma_free(fr);
     const size_t held = (g_sub[0].cap + g_sub[1].cap) * cu_sub_dev_row();
     size_t by_dev = (fr / 2 + held) / (2 * cu_sub_dev_row()), by_host = extra / (2 * cu_sub_host_row());
     size_t r = (size_t)rows;

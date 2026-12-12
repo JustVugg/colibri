@@ -5666,9 +5666,9 @@ static int cc_moe_x(CcBuf *tab, CcBuf *x, CcBuf *xq, CcBuf *ids, CcBuf *w, CcBuf
     if ((p->parts & 2) && (!w || !y || (p->h_off >= 0 && !hy))) return 0;
     const int LS = p->lay_S > 0 ? p->lay_S : p->S;
     if (p->lay_S < 0 || p->lay_s0 < 0 || p->lay_s0 > LS - p->S || ((p->parts & 1) && (LS != p->S || p->lay_s0))) return 0;
-    /* CC_INK2_MOE's (the scales' pairs inside the table's buffer; a prompt chunk's rows a GGUF's experts only,
-     * CC_INK2_MOE_ROWS): refused here, not a lost device */
-    if (p->act < 0 || p->act > 1 || p->esc_off < 0 || ((p->act || p->esc_off) && LS > CC_MOE_FRAME_ROWS && p->fmt < 100) ||
+    /* CC_INK2_MOE's (the scales' pairs inside the table's buffer; a prompt chunk's rows a GGUF's experts,
+     * CC_INK2_MOE_ROWS, or int4, CC_INK2_MOE_ROWS_I4): refused here, not a lost device */
+    if (p->act < 0 || p->act > 1 || p->esc_off < 0 || ((p->act || p->esc_off) && LS > CC_MOE_FRAME_ROWS && p->fmt < 100 && p->fmt != 4) ||
         (p->act == 1 && !(p->act_a > 0.f && p->act_b > 0.f)) ||
         (p->esc_off && (p->esc_off % 8 || p->E < 1 || (size_t)p->esc_off + (size_t)(p->t_off + p->E) * 8 > tab->bytes))) return 0;
     if (LS > CC_MOE_FRAME_ROWS && p->E < 1) return 0;
@@ -6686,7 +6686,7 @@ static const void *cc_graph_scratch(void) { return nullptr; }
 #define CC_GRAPH_OPS nullptr, nullptr, nullptr, nullptr, nullptr
 #endif
 
-static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS; }
+static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS | CC_INK2_MOE_ROWS_I4; }
 static const ColiCudaChainOps g_cc_ops = {
     sizeof(ColiCudaChainOps),
     cc_init, cc_ready, cc_lost_, cc_shutdown, cc_device, cc_device_now,

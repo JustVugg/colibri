@@ -2745,6 +2745,14 @@ def memory_limit(*, cgroup_root=Path("/sys/fs/cgroup"),
                                     proc_mountinfo_path=proc_mountinfo_path, whole=True)
 
 
+#: the expert slots a layer the RAM tier keeps on unified memory before the GPU's tier takes the rest of the shared
+#: pool (Qwen3.8-Flash-Next Q6 on a GB10 ran at 30 a layer)
+UNIFIED_RAM_SLOTS = 32
+#: what automatic budgets leave the system on unified memory: this many GiB, or this share of the memory if more
+UNIFIED_SYSTEM_GB = 4
+UNIFIED_SYSTEM_FRACTION = 0.04
+
+
 def _host_unified_memory():
     """Whether the host itself exposes one CPU/GPU physical memory pool.
 
@@ -3944,16 +3952,38 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     requested_vram = max(0, requested_vram - trunk_placed)
     safe_vram = max(0, safe_vram - trunk_placed)
     requested_vram_before_clamp = requested_vram
-    unified_pool = max(0, available_memory - info["dense_bytes"] - runtime_bytes)
+    # The shared pool keeps the system its share when the budgets are automatic (UNIFIED_SYSTEM_GB, at least
+    # UNIFIED_SYSTEM_FRACTION of the memory): without it the tier took what the RAM tier left and the two together all
+    # of it (Qwen3.8-Flash-Next Q6, 169 GB, on a GB10 with 121 GB: a 101.7 GB tier and an 18.6 GB RAM budget, 0 GB left
+    # to the system). 12% (the RAM budget's elsewhere) cost the same model 15-30% of its decode there against the memory
+    # filled (--ram 112: 24-25 tok/s against 21-23); this keeps about 5 GB. An explicit --ram or --vram keeps its number.
+    unified_keep = max(int(UNIFIED_SYSTEM_GB * GB), int(available_memory * UNIFIED_SYSTEM_FRACTION))
+    unified_avail = max(0, available_memory - unified_keep) if (placement_unified and automatic_ram and vram_gb <= 0) \
+        else available_memory
+    unified_pool = max(0, unified_avail - info["dense_bytes"] - runtime_bytes)
+    # ... and the RAM tier keeps a cache of its own before the tier takes the rest: the experts read from the disk
+    # pass through it (the same model with the tier given the whole pool: 0 slots a layer, a plan the engine refuses)
+    ram_floor = 0
+    if placement_unified and automatic_ram and vram_gb <= 0 and per_cap and not geometry.dense:
+        ram_floor = per_cap * min(UNIFIED_RAM_SLOTS, configured_experts or UNIFIED_RAM_SLOTS)
     if placement_unified:
         # Unified devices expose one physical pool to CUDA and the host. Do not
         # let an expert tier consume pages that the RAM tier also believes are
         # available. Dense/runtime reservations are shared exactly once below.
-        requested_vram = min(requested_vram, unified_pool)
-    vram_limit = unified_pool if placement_unified else safe_vram
+        requested_vram = min(requested_vram, max(0, unified_pool - ram_floor))
+    vram_limit = max(0, unified_pool - ram_floor) if placement_unified else safe_vram
     vram_budget = min(requested_vram, vram_limit, info["expert_bytes"])
     vram_experts = int(vram_budget // typical) if typical else 0
     hot_bytes = min(info["expert_bytes"], vram_experts * typical)
+    # A shared pool's tier number is the card's whole allowance (CUDA_EXPERT_GB, its trunk included). A budget cut at
+    # the model's experts left the engine's trunk there, the arena's rounding and a prompt chunk's slots out of it: 550
+    # of Qwen3-Coder-30B UD-Q3_K_XL's 6,144 experts stayed on the CPU of a GB10 (decode 16-29 tok/s, a 10k prompt at
+    # 58). With every expert on the card the room beside them goes with it, within what the pool still has.
+    card_extra = 0
+    if placement_unified and info["expert_bytes"] > 0 and vram_budget >= info["expert_bytes"]:
+        room = max(0, min(requested_vram, vram_limit) - vram_budget)
+        beside = max(0, info["dense_bytes"] - trunk_placed) + max(GB, info["expert_bytes"] * 3 // 100)
+        card_extra = min(room, beside)
     warnings = []
     for gpu in below:
         cc = gpu["compute_cap"]
@@ -4124,7 +4154,7 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
                     "warm_expert_bytes": warm_bytes, "cache_slots_per_layer": cap},
             "vram": {"role": "hot-experts", "devices": gpu_plan,
                      "budget_bytes": vram_budget, "hot_expert_bytes": hot_bytes,
-                     "trunk_bytes": trunk_placed,
+                     "trunk_bytes": trunk_placed, "card_extra_bytes": card_extra,
                      "expert_capacity": vram_experts, "requires_host_backing": False},
         },
         "expected_bottleneck": bottleneck,
@@ -4213,6 +4243,19 @@ def environment_for_plan(plan, env=None, cuda_enabled=True):
         return result
 
     result.setdefault("COLI_CUDA", "1")
+    # DeepSeek V4 on a shared pool that holds every routed expert: the engine preloads them onto the device (its
+    # resident mirrors), each read through its RAM cache, which then keeps its size beside them: 37.5 GB beside DeepSeek
+    # V4 Flash REAP's 76 GB on a GB10, 1.8 GB of the memory left. The cache at its least instead (the 16 pinned
+    # slots and the 6 routed a layer), as the CUDA tier's GGUF path below takes it.
+    model = plan.get("model", {})
+    if (model.get("family_id") == "deepseek_v4" and model.get("expert_bytes", 0) > 0 and
+            vram["budget_bytes"] >= model["expert_bytes"] and
+            any(device.get("unified_memory") for device in vram["devices"] if plans_placement(device))):
+        result.setdefault("COLI_V4_EXPERT_SLOTS", "22")
+        # and a prompt's attention block and MoE batched on the card, the MoE's bank filled from the resident
+        # mirrors (V4_MOE_BANK_RESIDENT): a 128-row chunk-layer's MoE 170 -> 51 ms there
+        result.setdefault("COLI_CUDA_ATTN_BATCH", "1")
+        result.setdefault("COLI_CUDA_MOE_BATCH", "1")
     if "COLI_GPU" not in result and "COLI_GPUS" not in result:
         key = "COLI_GPU" if len(devices) == 1 else "COLI_GPUS"
         result[key] = ",".join(map(str, devices))
@@ -4222,11 +4265,12 @@ def environment_for_plan(plan, env=None, cuda_enabled=True):
     # all the cards, with qwen38's trunk already out: every card would get the
     # total, and the trunk would go twice. So a card of its own gets no number.
     # A card that shares the host's memory keeps one, in the tier's unit: there
-    # the plan's budget is what keeps the tier off the RAM cache's pages.
+    # the plan's budget is what keeps the tier off the RAM cache's pages, with the
+    # room the engine needs beside the experts when they all fit (card_extra_bytes).
     if plan.get("model", {}).get("family_id") not in ("qwen36", "qwen38"):
         result.setdefault("CUDA_EXPERT_GB", f"{vram['budget_bytes'] / GB:.3f}")
     elif any(device.get("unified_memory") for device in vram["devices"] if plans_placement(device)):
-        tier = vram["budget_bytes"] + vram.get("trunk_bytes", 0)
+        tier = vram["budget_bytes"] + vram.get("trunk_bytes", 0) + vram.get("card_extra_bytes", 0)
         result.setdefault("CUDA_EXPERT_GB", f"{tier / (1 << 30):.3f}")
     if result.get("PIN"):
         result.setdefault("PIN_GB", f"{vram['budget_bytes'] / GB:.3f}")

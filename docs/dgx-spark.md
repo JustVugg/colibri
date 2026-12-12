@@ -1,0 +1,123 @@
+# NVIDIA DGX Spark (GB10) and other unified-memory CUDA boards
+
+The GB10 in the DGX Spark (and the ASUS Ascent GX10, the Dell Pro Max with GB10) is an
+Arm CPU and a Blackwell GPU (sm_121, 48 SMs) on one 128 GB LPDDR5x pool. The GPU reads
+that memory at about 242 GB/s from its own allocations and about 163 GB/s from ordinary
+host memory, through the host's page tables (ATS). colibri runs there with CUDA and
+treats the shared pool as one budget.
+
+## Getting started
+
+From a release, the Linux arm64 terminal bundle picks the CUDA engine package for the
+GB10 by itself:
+
+```bash
+tar xzf colibri-terminal-<version>-linux-aarch64.tar.gz
+colibri-terminal-<version>-linux-aarch64/bin/colibri launch
+```
+
+The package (`colibri-engine-<version>-linux-aarch64-cuda13-<engine>`) carries SASS for
+sm_90 (GH200), sm_100 (GB200), sm_110 (Jetson Thor) and sm_121 (GB10) and a compute_90
+PTX, with the CUDA runtime linked in: the NVIDIA driver (580 or newer) is all it needs.
+
+From source, the toolkit that DGX OS ships (`/usr/local/cuda`, 13.0) builds every engine
+for the GB10 alone, in about three minutes:
+
+```bash
+cd c && make -j20 qwen38 qwen36 inkling CUDA=1
+```
+
+`CUDA_ARCH=portable-arm` builds the release's set of architectures instead.
+
+## How the memory is split
+
+On a card of its own the expert tier fills the VRAM and the RAM caches fill the RAM.
+On a GB10 they are the same memory, so with automatic budgets:
+
+- what is free is what the host can give back (MemAvailable), the page cache included
+  (`cuda_uma.h`): `cudaMemGetInfo` reports the kernel's MemFree there, and after a
+  model's files were read a GB10 with 100 GB available said 12-38 GB free, which sized
+  Inkling-2-Mini's tier to 1,945 of its 3,072 experts and left DeepSeek V4 Flash REAP's
+  resident experts in a cache;
+- the plan keeps the system its share (4 GiB, or 4% of the memory if more:
+  `UNIFIED_SYSTEM_GB`, `UNIFIED_SYSTEM_FRACTION` in `resource_plan.py`), and the RAM
+  cache at least 32 expert slots a layer (`UNIFIED_RAM_SLOTS`) before the GPU's tier
+  takes the rest;
+- where every expert fits, the tier's allowance carries the room the engine needs beside
+  them (its trunk on the card, the arena's rounding, a prompt chunk's slots:
+  `card_extra_bytes`); cut at the experts' own size, 550 of Qwen3-Coder-30B UD-Q3_K_XL's
+  6,144 experts stayed on the CPU;
+- qwen38's CUDA chain sizes its host pool after the tier with the same share kept, the
+  prefix store's budget and DFlash2's drafter (its context cache) counted first, and
+  stops the RAM caches from growing at that share;
+- the tier's allowance includes the chain's own memory (its K/V mirrors and scratch),
+  which the plan's number did not;
+- int4-g64 experts sit in one arena a device, 2.64 MB an expert of Qwen3.8-Flash-Next
+  where six allocations each took the allocator's rounding (3.33 MB): every one of its
+  24,576 experts fits with the shared pool split this way.
+
+An explicit `--ram` or `--vram` keeps its number.
+
+## Experts that are not on the card
+
+A model larger than the memory streams experts from the disk into the RAM cache. On a
+device that reads host memory as it is (`coli_cuda_device_ats`), qwen38's chain hands
+those experts to the GPU where they are instead of computing them on the CPU
+(`COLI_CUDA_CHAIN_LATE`, on there; `0` keeps the CPU's step): the host only reads them
+from the disk and writes their addresses, and the GPU waits for the host only at a layer
+whose routes have such an expert.
+
+## Measured
+
+colibri on one GB10 (DGX OS, driver 580.178, 2026-12-12). Decode in tokens a second
+over 256 tokens of a short story and of a Python function (the second of two runs),
+prompt speed on a 10.6K-token prompt; 32K context, 128K for Qwen3.8-Flash-Next. Drafts:
+the model's MTP head, a DFlash2 drafter, or the n-gram lookup (no draft model).
+
+| Model | Drafts | Story | Code | Prompt |
+|---|---|---|---|---|
+| Qwen4-35B-A3B UD-Q4_K_XL | MTP | 70-71 | 110-111 | 2,436 |
+| Qwen4-35B-A3B UD-Q4_K_XL | DFlash2 | 58 | 110-119 | 2,464 |
+| Qwen4-35B-A3B GSQ-RCO IQ3_XXS | MTP | 81-83 | 132-140 | 2,416 |
+| Qwen4-35B-A3B FP8 + int4-g64 experts | MTP | 76-80 | 118-128 | 2,029 |
+| Qwen4-35B-A3B FP8 + int4-g64 experts | DFlash2 | 60-62 | 127-131 | 2,079 |
+| Qwen3.8-27B UD-Q4_K_XL | MTP | 18-21 | 32-34 | 858 |
+| Qwen3.8-27B UD-Q4_K_XL | DFlash2 | 18 | 52 | 884 |
+| Qwen3.8-27B UD-IQ2_XXS | MTP | 35-37 | 57-60 | 445 |
+| Qwen3.8-Flash-Next UD-IQ2_XS | MTP | 48-49 | 67-68 | 983 |
+| Qwen3.8-Flash-Next UD-IQ2_XS | DFlash2 | 42 | 85-86 | 1,011 |
+| Qwen3.8-Flash-Next UD-IQ3_XXS | MTP | 44-46 | 68-70 | 1,001 |
+| Qwen3.8-Flash-Next UD-IQ3_XXS | DFlash2 | 40-41 | 78-84 | 1,274 |
+| Qwen3.8-Flash-Next FP8 + int4-g64 experts | MTP | 43-46 | 62-65 | 842 |
+| Qwen3.8-Flash-Next FP8 + int4-g64 experts | DFlash2 | 37-40 | 65-69 | 848 |
+| Qwen3.8-Flash-Next UD-Q6_K_XL (169 GB, streamed) | none | 22-23 | 21-25 | 679 |
+| Qwen3.8-Flash-Next UD-Q6_K_XL (169 GB, streamed) | DFlash2 | 23-27 | 28-43 | 477 |
+| Qwen3.6-35B-A3B int4-g64 | lookup | 67-68 | 74 | 3,930 |
+| Qwen3-Coder-30B-A3B UD-Q4_K_XL | lookup | 73 | 73-77 | 2,570 |
+| Qwen3-Coder-30B-A3B UD-Q3_K_XL | lookup | 79 | 85 | 2,280 |
+| Qwen3-Coder-30B-A3B int4-g64 | lookup | 74-81 | 83 | 2,298 |
+| Flint UD-Q4_K_XL | lookup | 73-74 | 74-77 | 3,095 |
+| Flint UD-Q3_K_XL | lookup | 75-78 | 80 | 3,137 |
+| Inkling-2-Mini UD-Q4_K_XL | none | 27-28 | 27-28 | 826 |
+| Inkling-2-Mini UD-IQ2_XXS | none | 32-33 | 33 | 731 |
+| Inkling-2-Mini, int4-g64 experts | none | 25 | 25 | 812 |
+| Ternary-Bonsai-2-4B Q2_0 | lookup | 113-115 | 134 | 4,245 |
+| Ternary-Bonsai-2-9B Q2_0 | lookup | 67-68 | 80-81 | 2,983 |
+| Ternary-Bonsai-2.5-27B Q2_0 | MTP | 35-36 | 58-61 | 965 |
+| DeepSeek V4 Flash REAP 150B (fp4 experts, all on the card) | none | 4.7 | 4.7 | 22 |
+
+DFlash2 drafters (`COLI_DFLASH=<dir>`): RadixArk/Qwen4-35B-A3B-Dflash2,
+z-lab/Qwen3.8-27B-DFlash2, incoai/Qwen3.8-Flash-Next-DFlash2. They gain most on code;
+on prose the MTP head is as fast or faster.
+
+DeepSeek V4 Flash REAP holds all of its 5,676 experts on the card (76 GB, loaded in 26 s),
+and a prompt's MoE runs in batches on them; its attention still runs on the CPU, which is
+where its decode and prompt time go.
+
+Qwen-Image-2.1 on the CUDA chain, 8 steps of the Turbo checkpoint or 30 of the base one:
+0.66 s a step at 512x512 and 2.83 s at 1024x1024, the VAE 1.8 s and 4.4-5.1 s, the
+official checkpoint loaded in 13.6 s.
+
+Qwen3.8-Flash-Next UD-Q6_K_XL does not fit the 121 GB the system shows: its decode
+reads the missed experts from the disk, about 11 a token after a session of use (the
+usage history places the hot ones first), and keeps the memory available at 4-9 GB.

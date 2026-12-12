@@ -69,6 +69,7 @@ typedef int            (*fn_available_device_count)(void);
 typedef int            (*fn_device_at)(int index);
 typedef int            (*fn_mem_info)(int device, size_t *free_bytes, size_t *total_bytes);
 typedef int            (*fn_device_integrated)(int device);
+typedef int            (*fn_device_ats)(int device);
 typedef void           (*fn_stats)(int device, size_t *tensor_count, size_t *tensor_bytes);
 typedef void           (*fn_group_stats)(uint64_t *calls, uint64_t *experts, uint64_t *rows,
                                          double *h2d_ms, double *kernel_ms, double *d2h_ms);
@@ -109,6 +110,9 @@ typedef void           (*fn_host_unregister)(void *p);
 typedef int            (*fn_planar_rows)(int device, int D, int I);
 typedef int            (*fn_block_elems)(int fmt);
 typedef int            (*fn_tensor_upload_at)(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights, int fmt, int I, int O, int device);
+typedef int            (*fn_tensor_upload_g_at)(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights, const float *scales,
+                                                int fmt, int I, int O, int device, int gs);
+typedef int            (*fn_upload_g_at_ok)(void);
 typedef const ColiCudaChainOps *(*fn_chain_ops)(void);
 typedef const CuTierOps *(*fn_tier_ops)(void);
 typedef const ColiInkCudaOps *(*fn_ink_ops)(void);
@@ -194,6 +198,7 @@ static struct {
     fn_device_at       device_at;
     fn_mem_info        mem_info;
     fn_device_integrated device_integrated;
+    fn_device_ats device_ats;
     fn_stats           stats;
     fn_group_stats     group_stats;
     fn_group_stats_device group_stats_device;
@@ -210,6 +215,8 @@ static struct {
     fn_host_register host_register; fn_host_unregister host_unregister; fn_planar_rows planar_rows;   /* optional: the tier's RAM staged for a prompt chunk */
     fn_block_elems block_elems;   /* optional: a GGUF's block formats on the device */
     fn_tensor_upload_at tensor_upload_at;   /* optional: a block-format tensor in an arena's slot */
+    fn_tensor_upload_g_at tensor_upload_g_at;   /* optional: an int4 tensor with group scales in an arena's slot */
+    fn_upload_g_at_ok upload_g_at_ok;
     fn_chain_ops chain_ops;                 /* optional: the dense chain (cuda_chain.h); NULL = none */
     fn_tier_ops tier_ops;                   /* optional: the routed-expert tier (cu_tier_ops.h); NULL = none */
     fn_ink_ops ink_ops;                     /* optional: inkling's bf16 matrices (backend_cuda_ink.h); NULL = none */
@@ -1459,6 +1466,7 @@ static int coli_cuda_load(void){
      * "not integrated" (0), so the RAM-budget correction simply doesn't apply
      * rather than taking the whole GPU backend down over one missing symbol. */
     RESOLVE_OPT(device_integrated, fn_device_integrated)
+    RESOLVE_OPT(device_ats, fn_device_ats)
     RESOLVE_OPT(ledger_label, fn_ledger_label)
     RESOLVE_OPT(ledger_step, fn_ledger_step)
     RESOLVE(stats,          fn_stats)
@@ -1483,6 +1491,8 @@ static int coli_cuda_load(void){
     RESOLVE_OPT(planar_rows, fn_planar_rows)
     RESOLVE_OPT(block_elems, fn_block_elems)
     RESOLVE_OPT(tensor_upload_at, fn_tensor_upload_at)
+    RESOLVE_OPT(tensor_upload_g_at, fn_tensor_upload_g_at)
+    RESOLVE_OPT(upload_g_at_ok, fn_upload_g_at_ok)
     RESOLVE_OPT(chain_ops, fn_chain_ops)
     RESOLVE_OPT(tier_ops, fn_tier_ops)
     RESOLVE_OPT(ink_ops, fn_ink_ops)
@@ -1621,6 +1631,11 @@ int coli_cuda_device_integrated(int device){
     return g_cuda.device_integrated(device);
 }
 
+int coli_cuda_device_ats(int device){
+    if(!g_cuda.available || !g_cuda.device_ats) return 0;
+    return g_cuda.device_ats(device);
+}
+
 void coli_cuda_stats(int device, size_t *tensor_count, size_t *tensor_bytes){
     if(!g_cuda.available){ if(tensor_count)*tensor_count=0; if(tensor_bytes)*tensor_bytes=0; return; }
     g_cuda.stats(device, tensor_count, tensor_bytes);
@@ -1735,6 +1750,11 @@ int coli_cuda_planar_rows(int device, int D, int I){
 int coli_cuda_tensor_upload_at(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights, int fmt, int I, int O, int device){
     return g_cuda.available && g_cuda.tensor_upload_at ? g_cuda.tensor_upload_at(tensor, dev, cap, weights, fmt, I, O, device) : 0;
 }
+int coli_cuda_tensor_upload_g_at(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights, const float *scales,
+                                 int fmt, int I, int O, int device, int gs){
+    return g_cuda.available && g_cuda.tensor_upload_g_at ? g_cuda.tensor_upload_g_at(tensor, dev, cap, weights, scales, fmt, I, O, device, gs) : 0;
+}
+int coli_cuda_upload_g_at_ok(void){ return g_cuda.available && g_cuda.upload_g_at_ok && g_cuda.tensor_upload_g_at ? g_cuda.upload_g_at_ok() : 0; }
 int coli_cuda_block_elems(int fmt){
     if(!coli_cuda_load()) return 0;   /* asked before any device: the engine decides where a GGUF runs */
     return g_cuda.block_elems ? g_cuda.block_elems(fmt) : 0;   /* older DLL: no block formats */

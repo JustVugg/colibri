@@ -157,6 +157,9 @@ static size_t *G_gmb, *G_gmbd;          /* a gate (or up) matrix's bytes and a d
 static void *G_arena[QT_MAX_DEV];
 static int *G_afree[QT_MAX_DEV], G_anfree[QT_MAX_DEV], G_aslots[QT_MAX_DEV], G_arena_on;
 static size_t G_aslot, G_aoff_u, G_aoff_d;
+/* int4 experts with group scales (G.wfmt 4, G.egs) in the same arena (G_int4_arena): a slot holds gate, up and down,
+ * each its weights then its scales (coli_cuda_tensor_upload_g_at), at G_aoff_u and G_aoff_d; QT_INT4_ARENA=0 off */
+static int G_int4_arena;
 static size_t qt_pad256(size_t b){ return (b + 255) / 256 * 256; }
 /* Exact slots (qt_gguf_exact_slots, one device): each expert in the room of its own layer's
  * matrices (G_lsl bytes, up and down at G_lou and G_lod), carved from one allocation of the
@@ -424,6 +427,12 @@ static void *uploader(void *arg){
                   && coli_cuda_tensor_upload_at(&tg, b,      ou,      w,      100+G_gtg[layer], G.D,  G.Ih, dv)
                   && coli_cuda_tensor_upload_at(&tu, b + ou, od - ou, w+mb,   100+G_gtg[layer], G.D,  G.Ih, dv)
                   && coli_cuda_tensor_upload_at(&td, b + od, sl - od, w+2*mb, 100+G_gtd[layer], G.Ih, G.D,  dv);
+            } else if(G_int4_arena && G_arena_on){
+                char *b=(char *)G_arena[home2(layer,eid)] + (size_t)(aslot<0?0:aslot)*G_aslot;
+                ok = aslot>=0
+                  && coli_cuda_tensor_upload_g_at(&tg, b,            G_aoff_u,            w,      sg, 4, G.D,  G.Ih, dv, G.egs)
+                  && coli_cuda_tensor_upload_g_at(&tu, b + G_aoff_u, G_aoff_d - G_aoff_u, w+mb,   su, 4, G.D,  G.Ih, dv, G.egs)
+                  && coli_cuda_tensor_upload_g_at(&td, b + G_aoff_d, G_aslot - G_aoff_d,  w+2*mb, sd, 4, G.Ih, G.D,  dv, G.egs);
             } else if(G.wfmt==QT_GGUF){
                 ok = coli_cuda_tensor_upload(&tg, w,      NULL, 100+G_gtg[layer], G.D,  G.Ih, dv)
                   && coli_cuda_tensor_upload(&tu, w+mb,   NULL, 100+G_gtg[layer], G.D,  G.Ih, dv)
@@ -742,7 +751,7 @@ void qt_experts_withdraw(const char *why){
         if(G_arena[i]) coli_cuda_pipe_free(G.dev[i], G_arena[i]);
         G_arena[i] = NULL; free(G_afree[i]); G_afree[i] = NULL; G_aslots[i] = G_anfree[i] = 0;
     }
-    G_arena_on = 0;
+    G_arena_on = 0; G_int4_arena = 0;
     fprintf(stderr,"[qtier] the experts stay on the CPU too (%s; CUDA_EXPERT_GB=<GB> keeps them on the device)\n",
             why ? why : "withdrawn");
 }
@@ -861,8 +870,8 @@ static int qt_arena_up(void){
         }
         for(size_t k=0;k<n;k++) G_afree[i][k]=(int)(n-1-k);
         G_anfree[i]=(int)n;
-        fprintf(stderr,"[qtier] dev %d: the GGUF experts' arena, %zu slots of %.2f MB (%.2f GB)\n",
-                G.dev[i], n, G_aslot/1048576.0, n*G_aslot/1073741824.0);
+        fprintf(stderr,"[qtier] dev %d: the %s experts' arena, %zu slots of %.2f MB (%.2f GB)\n",
+                G.dev[i], G_int4_arena ? "int4" : "GGUF", n, G_aslot/1048576.0, n*G_aslot/1073741824.0);
     }
     G_arena_on=1;
     return 1;
@@ -1008,6 +1017,16 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
     G.exp_bytes = 3*dev_alloc_footprint(mat_bytes)
                 + 2*dev_alloc_footprint(G.sc_gu*sizeof(float))
                 + dev_alloc_footprint(G.sc_d*sizeof(float));
+    G_int4_arena = 0;
+    if(G.wfmt==4 && G.egs>0 && coli_cuda_upload_g_at_ok()){   /* the arena: an expert's bytes, not six allocations' */
+        const char *ae=getenv("QT_INT4_ARENA");
+        if(!(ae && *ae=='0')){
+            G_aoff_u = qt_pad256((size_t)Ih*(D/2)) + qt_pad256(G.sc_gu*sizeof(float));
+            G_aoff_d = 2*G_aoff_u;
+            G_aslot = G_aoff_d + qt_pad256((size_t)D*(Ih/2)) + qt_pad256(G.sc_d*sizeof(float));
+            G.exp_bytes = G_aslot; G_int4_arena = 1; G_exact = 0;
+        }
+    }
     if(G.wfmt==QT_GGUF){   /* the biggest layer's (a slot takes any layer's expert); padded rows, no scales */
         G.exp_bytes = 0; size_t mg=0, md=0;
         for(int l=0;l<nl;l++){
@@ -1055,6 +1074,12 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
         capacity[i] = (bg && strcmp(bg,"auto") && atof(bg)>0)
                    ? (size_t)(atof(bg)*1024.0*1024.0*1024.0)
                    : (freeb>(1ull<<30)+G_reserve+G_mirror_full ? freeb-(1ull<<30)-G_reserve-G_mirror_full : 0);
+        /* a card that shares the host's memory: the plan's CUDA_EXPERT_GB is the experts and the trunk out of the shared
+         * pool, the chain's own reserve (its K/V mirrors, its scratch) not in it; taken from it, Qwen3.8-Flash-Next's
+         * int4-g64 experts left 2065 of 24576 to the CPU with 35 GB of the memory unused (the RAM caches brake at what
+         * the system keeps, so this stays inside it) */
+        if((bg && strcmp(bg,"auto") && atof(bg)>0) && coli_cuda_device_integrated(G.dev[i]))
+            capacity[i] += G_reserve + G_mirror_full;
         /* The trunk is placed against the KV mirrors at their least (a short chat's), not the whole context's: the
          * chain needs every trunk matrix on the card, and a matrix left on the CPU turns it off. Qwen3.8-27B dense
          * UD-IQ2_XXS at 32768 positions on an RTX 3080 10 GB (8.9 GB free): the whole context's 2 GiB of mirrors out
@@ -1300,6 +1325,14 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
         fprintf(stderr,"[qtier] dev %d: budget %.2f GB for experts (~%zu experts)%s\n",
                 G.dev[i], G.budget[i]/1073741824.0, G.budget[i]/per,
                 trunk ? " after trunk" : "");
+    }
+    if(G_int4_arena && !G_trunk_only && !qt_arena_up()){
+        /* no arena: an expert costs what six cudaMallocs take */
+        G_int4_arena = 0;
+        G.exp_bytes = 3*dev_alloc_footprint((size_t)D*Ih/2) + 2*dev_alloc_footprint(G.sc_gu*sizeof(float))
+                    + dev_alloc_footprint(G.sc_d*sizeof(float));
+        fprintf(stderr,"[qtier] the int4 experts' arena was refused: a device allocation a matrix and its scales (%.2f MB an expert)\n",
+                G.exp_bytes/1048576.0);
     }
     if(G.wfmt==QT_GGUF && G.exp_bytes==G_aslot && !G_trunk_only && !qt_arena_up()){
         /* no arena: an expert costs what three cudaMallocs take */
@@ -2676,7 +2709,7 @@ void qt_shutdown(void){
         if(G_arena[i]) coli_cuda_pipe_free(G.dev[i],G_arena[i]);
         G_arena[i]=NULL; free(G_afree[i]); G_afree[i]=NULL; G_aslots[i]=G_anfree[i]=0;
     }
-    G_arena_on=0; G_chain_own=0;
+    G_arena_on=0; G_int4_arena=0; G_chain_own=0;
     if(G_cfree) for(int c=0;c<G_ncls;c++) free(G_cfree[c]);
     free(G_cfree); G_cfree=NULL; free(G_cnfree); G_cnfree=NULL; free(G_ccap); G_ccap=NULL;
     free(G_lsl); G_lsl=NULL; free(G_lou); G_lou=NULL; free(G_lod); G_lod=NULL; free(G_lcls); G_lcls=NULL;
