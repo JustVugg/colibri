@@ -2271,6 +2271,15 @@ static void q38cc_pool_init(Model *m) {
     const int i4 = ch && ch->dm_fmt == 4 && ch->dm_gs == 64 && g_q38_i4_tier && m->x4 && !m->x4->lb &&
                    coli_cuda_planar_rows(ch->dev, m->c.hidden, m->c.inter);
     if (!ch || !ch->ok || !ch->dm_on || !((ch->dm_fmt >= 100 && g_q38_gguf) || i4) || (on && *on == '0') || !cc_fetch_ready()) return;
+    /* a card that reads host memory as it is (a GB10 on the late path, q38cc_late_want): the RAM cache's experts are
+     * the device's already, and a page-locked pool beside it is a second copy in the same memory (Qwen3.8-Flash-Next
+     * UD-Q6_K_XL with a DFlash2 drafter: a 6.78 GiB pool, the memory available down to 3 GB in a long prompt);
+     * COLI_CUDA_CHAIN_POOL=1 makes one there anyway */
+    if (q38cc_late_want(ch) && !(on && *on == '1')) {
+        fprintf(stderr, "[chain] qwen38: no host pool: this card reads the experts in the RAM cache where they are "
+                        "(COLI_CUDA_CHAIN_POOL=1: a pool anyway)\n");
+        return;
+    }
     Cfg *c = &m->c; int L = c->layers, E = c->experts;
     size_t stride = 0;
     size_t *lst = (size_t *)malloc((size_t)L * sizeof(size_t));   /* each layer's expert bytes */

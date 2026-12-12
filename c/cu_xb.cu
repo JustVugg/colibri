@@ -79,6 +79,7 @@ struct ColiVkTensor {
     uint8_t *hw; float *hs;            /* the host pool's rows and scales as the CPU reads them */
     uint8_t *img;                      /* a device pool tensor's host image until it is committed */
     uint8_t *pimg; size_t pimg_cap;    /* a streaming slot's image page-locked, kept for its refills (COLI_CUDA_TIER_PIN_IMG) */
+    int wrap;                          /* over the caller's host bytes (cu_tensor_wrap): no pool range, nothing to free but itself */
 };
 struct ColiVkExpert { ColiVkTensor *g, *u, *d; };
 
@@ -338,6 +339,7 @@ static ColiVkTensor *tensor_new(int k, int fmt, int I, int O, int gs, size_t pad
     return t;
 }
 static void tensor_release(ColiVkTensor *t) {   /* C.mx held */
+    if (t->wrap) { free(t); return; }
     pool_give(t->pool, t->wr); pool_give(t->pool, t->sr);
     C.pool[t->pool].tensors--; C.pool[t->pool].payload -= t->wbytes + t->sbytes;
     if (t->img != t->pimg) free(t->img);
@@ -1344,6 +1346,34 @@ static float *cu_xb_step_begin(int S, int K, const float *x) { (void)S; (void)K;
 static const float *cu_xb_step_sum(const float *w, const uint8_t *use, double *ms) { (void)w; (void)use; (void)ms; return NULL; }
 static void cu_xb_step_end(void) {}
 
+/* a device that reads host memory as it is (cudaDevAttrPageableMemoryAccess through the host's page tables: a GB10) */
+static int cu_ats(void) {
+    static int v = -1;
+    if (v < 0) {
+        int p = 0, t = 0;
+        v = C.ready && C.integrated && cudaDeviceGetAttribute(&p, cudaDevAttrPageableMemoryAccess, C.dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&t, cudaDevAttrPageableMemoryAccessUsesHostPageTables, C.dev) == cudaSuccess && p && t;
+        (void)cudaGetLastError();
+    }
+    return v;
+}
+/* a tensor over the caller's host bytes, read by the device where they are (cu_ats): a GGUF's blocks, whose rows the
+ * tier's form holds as the file has them, 4-byte aligned with whole words a row; the host pool's flag (pool 5), so
+ * an expert of them is a host one where an entry tells; freed as a struct alone (tensor_release) */
+static int cu_tensor_wrap(ColiVkTensor **t, int fmt, int I, int O, int gs, const void *w, const void *s) {
+    (void)s;
+    if (!t || !w || fmt < 100 || !cu_ats() || !cu_fmt_ok(fmt, I, gs) || O < 1 || ((uintptr_t)w & 3)) return 0;
+    const int rw = cu_row_words(fmt, I);
+    if ((size_t)rw * 4 != cu_tensor_row_bytes(fmt, I)) return 0;   /* rows padded on the device: not the file's bytes */
+    ColiVkTensor *n = (ColiVkTensor *)calloc(1, sizeof *n);
+    if (!n) return 0;
+    n->fmt = fmt; n->I = I; n->O = O; n->gs = 0; n->pool = 5; n->wrap = 1;
+    n->rowWords = rw; n->wbytes = n->wcap = (size_t)rw * 4 * (size_t)O;
+    n->w = n->hw = (uint8_t *)w;
+    *t = n;
+    return 1;
+}
+
 /* ---------------------------------------------------------------- the table */
 static const CuTierOps g_ops = {
     CU_TIER_OPS_VERSION,
@@ -1359,5 +1389,6 @@ static const CuTierOps g_ops = {
     cu_xb_step_begin, cu_xb_step_sum, cu_xb_step_end, cu_xb_sub_fit, cu_xb_sub_reserve, cu_xb_sub_issue, cu_xb_sub_issue_step,
     cu_xb_sub_join, cu_xb_sub_busy, cu_xb_sub_copy, cu_xb_sub_copy_drop, cu_xb_issue_split,
     cu_xb_step_x, cu_tensor_upload_rows, cu_xb_sub_out, cu_host_pin, cu_host_unpin, cu_xb_sub_ready,
+    cu_ats, cu_tensor_wrap,
 };
 extern "C" COLI_CUDA_DLLEXPORT const CuTierOps *coli_cuda_tier_ops(void) { return &g_ops; }

@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define CU_TIER_OPS_VERSION 5
+#define CU_TIER_OPS_VERSION 6
 
 typedef struct {
     int version;                 /* CU_TIER_OPS_VERSION */
@@ -117,6 +117,12 @@ typedef struct {
     void   (*host_unpin)(void *p);
     /* version 5: half h's sub-batch done on the device (its copy down landed) without waiting; 1 when none is in flight */
     int    (*xb_sub_ready)(int h);
+    /* version 6: 1 where the device reads host memory as it is, through the host's page tables (a GB10: ATS) */
+    int    (*ats)(void);
+    /* version 6, with ats(): a tensor over bytes in host memory the caller keeps where they are until it frees it (the
+     * engine's RAM cache), read by the device in place: no allocation, no copy; a GGUF's block formats, whose rows are
+     * those bytes as they are. 0 where it cannot */
+    int    (*tensor_wrap)(ColiVkTensor **t, int fmt, int I, int O, int gs, const void *w, const void *s);
 } CuTierOps;
 
 /* The table. Its calls need the CUDA device open (coli_cuda_init first): available() says

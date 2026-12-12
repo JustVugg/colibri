@@ -781,6 +781,49 @@ class ResourcePlanTest(unittest.TestCase):
         from resource_plan import UNIFIED_SYSTEM_GB, UNIFIED_SYSTEM_FRACTION
         self.assertLessEqual(ram + vram, 121 * GB - max(UNIFIED_SYSTEM_GB * GB, int(121 * GB * UNIFIED_SYSTEM_FRACTION)))
 
+    def test_unified_memory_counts_a_dflash_drafter(self):
+        # a DFlash2 drafter's weights, context cache and rows come out of the shared pool, not the tier's room
+        from resource_plan import dflash_device_bytes
+        drafter = self.model / "drafter"
+        drafter.mkdir()
+        (drafter / "config.json").write_text(json.dumps({
+            "hidden_size": 256, "num_hidden_layers": 2, "num_key_value_heads": 2, "head_dim": 64,
+            "dflash_config": {"target_layer_ids": [1, 2, 3]}}))
+        (drafter / "model.safetensors").write_bytes(b"\0" * 1000)
+        env = {"COLI_DFLASH": str(drafter)}
+        expect = 1000 + 2 * 2 * 128 * 1024 * 4 + 8192 * (3 * 256 + 2 * 256 + 2 * 128 + 64) * 4
+        self.assertEqual(dflash_device_bytes(env, 1024), expect)
+        self.assertEqual(dflash_device_bytes({}, 1024), 0)
+        self.assertEqual(dflash_device_bytes({"COLI_DFLASH": str(self.model / "nothing")}, 1024), 0)
+        big = self.model / "big"
+        big.mkdir()
+        (big / "config.json").write_text(json.dumps({
+            "model_type": "glm_moe_dsa", "num_hidden_layers": 2, "n_routed_experts": 256, "kv_lora_rank": 4,
+            "qk_rope_head_dim": 2, "qk_nope_head_dim": 3, "v_head_dim": 5, "num_attention_heads": 2}))
+        mb = 1 << 20
+        write_shard(big / "model.safetensors", [("model.embed_tokens.weight", 100),
+                                                ("model.layers.0.self_attn.q_a_proj.weight", 200)] +
+                    [(f"model.layers.1.mlp.experts.{e}.{k}_proj.weight", 32 * mb) for e in range(256) for k in ("gate", "up")])
+        gpus = [{"index": 0, "name": "NVIDIA GB10", "total_bytes": 130 * GB, "free_bytes": 128 * GB, "unified_memory": True}]
+        bare = build_plan(big, context=1024, available_memory=20 * GB, available_disk=1, gpus=gpus,
+                          physical_cpus=8, cpu_sockets=1, env={})
+        drafted = build_plan(big, context=1024, available_memory=20 * GB, available_disk=1, gpus=gpus,
+                             physical_cpus=8, cpu_sockets=1, env=env)
+        self.assertEqual(bare["tiers"]["vram"]["budget_bytes"] - drafted["tiers"]["vram"]["budget_bytes"], expect)
+        # the prefix store's budget too: COLI_PREFIX_STORE_MB, 4 GiB unset, none with the store off
+        from resource_plan import prefix_store_bytes
+        self.assertEqual(prefix_store_bytes({}), 4096 << 20)
+        self.assertEqual(prefix_store_bytes({"COLI_PREFIX_STORE_MB": "512"}), 512 << 20)
+        self.assertEqual(prefix_store_bytes({"COLI_PREFIX_STORE": "0"}), 0)
+        off = build_plan(big, context=1024, available_memory=20 * GB, available_disk=1, gpus=gpus,
+                         physical_cpus=8, cpu_sockets=1, env={"COLI_PREFIX_STORE": "0"})
+        self.assertEqual(off["tiers"]["vram"]["budget_bytes"] - bare["tiers"]["vram"]["budget_bytes"], 4096 << 20)
+        own = [dict(gpus[0], unified_memory=False, free_bytes=8 * GB)]   # a card of its own: the engine reserves it there
+        self.assertEqual(build_plan(big, context=1024, available_memory=20 * GB, available_disk=1, gpus=own, physical_cpus=8,
+                                    cpu_sockets=1, env=env)["tiers"]["vram"]["budget_bytes"],
+                         build_plan(big, context=1024, available_memory=20 * GB, available_disk=1, gpus=own, physical_cpus=8,
+                                    cpu_sockets=1, env={})["tiers"]["vram"]["budget_bytes"])
+
     def test_unified_memory_keeps_a_ram_cache_for_a_model_larger_than_the_pool(self):
         # the tier would take all the pool: the RAM tier keeps its slots (a plan with none is one the engine refuses)
         from resource_plan import UNIFIED_RAM_SLOTS

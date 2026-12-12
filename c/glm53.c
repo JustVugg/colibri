@@ -2488,8 +2488,10 @@ static void expert_block_read(GModel *m, int index, const int *ids, int here,
     const int reads = expert_block_reserve(m, index, ids, here, slot_of, to_read);
     double t_batch0;
     t_batch0 = now_s();
+    /* the team only for reads to share: a block wholly in the cache (the tier's in-place reads, COLI_VK_TIER_ATS) forked it
+     * for nothing, about 0.5 ms a decode step on a GB10 */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) if (reads > 1)
 #endif
     for (int r = 0; r < reads; r++) {
         const int i = to_read[r];

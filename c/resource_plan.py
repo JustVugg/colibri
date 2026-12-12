@@ -2065,6 +2065,42 @@ def _q38_mtp_igpu_defaults(env, vulkan):
             _vk_flag(env, "COLI_VK_CHAIN") != 2)
 
 
+def dflash_device_bytes(env, context, rows=8192):
+    """What a DFlash2 drafter (COLI_DFLASH=<dir>, dflash_cuda.h) holds on the device: its weights as the
+    directory has them, its context cache (K and V of every drafter layer, f32, for the whole window:
+    df_reserve's cap) and a segment's rows (the target layers' taps, the inputs, K and V: rows of the
+    prompt's layer-major segment). Qwen3.8-Flash-Next's drafter at 128K: 1.2 GB of weights, 5.4 GB of
+    context and 0.7 GB of rows. 0 without a drafter or with a directory the engine would refuse."""
+    path = str((env or {}).get("COLI_DFLASH") or "").strip()
+    if not path or path == "0":
+        return 0
+    try:
+        folder = Path(path).expanduser()
+        cfg = json.loads((folder / "config.json").read_text())
+        D, L = int(cfg["hidden_size"]), int(cfg["num_hidden_layers"])
+        kvo = int(cfg["num_key_value_heads"]) * int(cfg["head_dim"])
+        taps = len((cfg.get("dflash_config") or {}).get("target_layer_ids") or []) or 1
+        weights = sum(f.stat().st_size for f in folder.glob("*.safetensors"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+    context_cache = 2 * L * kvo * max(1, int(context)) * 4
+    row_bytes = (taps * D + 2 * D + 2 * kvo + int(cfg["head_dim"])) * 4
+    return int(weights + context_cache + max(1, int(rows)) * row_bytes)
+
+
+def prefix_store_bytes(env):
+    """The prefix store's budget (prefix_store.h coli_ps_init_env): COLI_PREFIX_STORE_MB, else at most 4096 MiB
+    (a quarter of what is free at the first request); 0 with COLI_PREFIX_STORE=0. It fills as prompts are read."""
+    env = env or {}
+    if str(env.get("COLI_PREFIX_STORE", "")).strip() == "0":
+        return 0
+    mb = str(env.get("COLI_PREFIX_STORE_MB", "")).strip()
+    try:
+        return max(0, int(mb)) << 20 if mb else 4096 << 20
+    except ValueError:
+        return 4096 << 20
+
+
 def _q38_mtp_head(info, env, vulkan):
     """Price Qwen3.8's MTP head when the engine attaches it (qwen38_core.h,
     q38_mtp_attach): on by default when the config names one head and the
@@ -3960,7 +3996,11 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     unified_keep = max(int(UNIFIED_SYSTEM_GB * GB), int(available_memory * UNIFIED_SYSTEM_FRACTION))
     unified_avail = max(0, available_memory - unified_keep) if (placement_unified and automatic_ram and vram_gb <= 0) \
         else available_memory
-    unified_pool = max(0, unified_avail - info["dense_bytes"] - runtime_bytes)
+    # a DFlash2 drafter's memory (dflash_device_bytes) and the prefix store's (prefix_store_bytes) are the shared
+    # pool's too: Qwen3.8-Flash-Next UD-Q6_K_XL with its drafter at 128K left a GB10 3 GB of its memory after a long
+    # prompt, the tier sized as if neither were there
+    later_bytes = (dflash_device_bytes(env_now, context) + prefix_store_bytes(env_now)) if placement_unified else 0
+    unified_pool = max(0, unified_avail - info["dense_bytes"] - runtime_bytes - later_bytes)
     # ... and the RAM tier keeps a cache of its own before the tier takes the rest: the experts read from the disk
     # pass through it (the same model with the tier given the whole pool: 0 slots a layer, a plan the engine refuses)
     ram_floor = 0
