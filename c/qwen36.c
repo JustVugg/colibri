@@ -1276,7 +1276,11 @@ typedef struct { int eid; int pinned; int is_int4; int8_t *g, *u, *d; uint8_t *g
                  int8_t *t8; float *t8s; int t8_eid;   /* GGUF mode, the Vulkan tier: gqe as int8 with one scale per 32 weights (gq_slot_i8),
                                                           or as the file's rows when gqe holds them interleaved (vk_slot_src), for expert t8_eid - 1 */
 #ifdef QWEN36_METAL_GRAPH
-                 q36_tensor *gpu; /* Metal graph: the slot itself, weights then scales */
+                 q36_tensor *gpu; /* Metal graph: the slot itself, weights then scales; with the experts read in
+                                     place (qwen_in_place_open) the expert's window (a GGUF's: its gate's) */
+                 q36_tensor *own; /* read in place: storage of the slot's own, made when it takes an expert of the
+                                     MTP head, which is read from the checkpoint */
+                 int xkey;         /* read in place, QWEN36_EXPERTS_IN_PLACE=2: the key + 1 whose windows it holds */
 #endif
                } Slot;
 #ifdef QWEN36_METAL_GRAPH
@@ -4829,7 +4833,8 @@ static int qwen_graph_eligible(Model *m) {
     if (!why) {
         const char *device = q36_gpu_default_device_name();
         if (!*device) why = "no Metal device";
-        else if (strstr(device, "Apple Paravirtual device")) why = "the Apple Paravirtual device of a virtual machine";
+        else if (!q36_gpu_completes(5.0)) why = "the Metal device does not finish work (as the Apple Paravirtual device of "
+                                                "GitHub's macOS runners)";
         else if (!q36_gpu_init()) why = "the Metal device cannot run the graph's kernels";
     }
     if (why) fprintf(stderr, "[qwen36-metal] the Metal graph is off: %s; the CPU engine runs the model\n", why);
@@ -5166,6 +5171,8 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
 #ifdef QWEN36_METAL_GRAPH
 static int qwen_global_cache_init(Model *m);
 static void qwen_expert_file_open(Model *m, const char *snap);
+static void qwen_in_place_open(Model *m);
+static int qwen_slot_storage(Model *m, Slot *s);
 static void qwen_prefetch_open(Model *m);
 #endif
 #ifdef QWEN36_METAL_GRAPH
@@ -5339,6 +5346,7 @@ static void model_init(Model *m, const char *snap, int cap, int bits) {
         }
         qwen_expert_file_open(m, snap);
         qwen36_graph_mtp_load(m);
+        qwen_in_place_open(m);
         if (!qwen_global_cache_init(m) || !qg_create(m)) exit(1);
         qwen_prefetch_open(m);
         m->dense_load_s += now_s() - built;
@@ -5495,6 +5503,138 @@ static int qwen_planar_record(Model *m, int layer, int eid, Slot *s, char *error
     return qef_read(&m->expert_file, (uint32_t)layer, (uint32_t)eid,
                     s->pw, q36_tensor_bytes(s->gpu), error, cap);
 }
+
+/* The routed experts read in place (QWEN36_EXPERTS_IN_PLACE, on unless 0): the GPU reads an expert from the
+ * file's pages, in windows over the mapping made on the expert's first read and kept (a GGUF's three
+ * matrices, experts.qc's record), so a cache slot holds no bytes: a load only reads the pages the system's
+ * file cache does not hold, and an expert it holds costs no copy. One window an expert, since the GPU makes
+ * a window resident whole. A GGUF whose experts are held interleaved for the CPU, and experts.qc with its
+ * scales as codes, are copied into the slots as before. */
+static q36_tensor **g_xp;            /* per key, g_xp_parts windows; NULL until the expert is first read */
+static int g_xp_parts;               /* 3 (a GGUF: gate, up, down) or 1 (experts.qc's record) */
+static q36_map **g_xp_map;           /* per GGUF part, or experts.qc */
+static int g_xp_maps;
+static const uint8_t *g_xq_base;     /* experts.qc mapped */
+static size_t g_xq_bytes;
+static size_t g_xp_keys;
+static unsigned long long g_xp_cold, g_xp_warm;   /* loads that read pages from the disk, that found them all */
+static int g_xp_bounded;   /* 2: an expert's windows released when its slot takes another (as many as the slots) */
+
+/* Whether every page of [p, p + bytes) is in memory (mincore); a range too long to ask counts as out. */
+static int qwen_pages_in(const uint8_t *p, size_t bytes) {
+    size_t page = (size_t)getpagesize();
+    uintptr_t a = (uintptr_t)p & ~(uintptr_t)(page - 1), e = ((uintptr_t)p + bytes + page - 1) & ~(uintptr_t)(page - 1);
+    char vec[1024];
+    size_t n = (e - a) / page;
+    if (!bytes || n > sizeof vec || mincore((void *)a, e - a, vec)) return 0;
+    for (size_t i = 0; i < n; i++) if (!(vec[i] & 1)) return 0;
+    return 1;
+}
+
+static void qwen_in_place_report(void) {
+    size_t made = 0;
+    for (size_t i = 0; g_xp && i < g_xp_keys * (size_t)g_xp_parts; i++) made += g_xp[i] != NULL;
+    fprintf(stderr, "[qwen-experts] read in place: %llu loads found the expert's pages in memory, %llu read them "
+                    "from the disk; %zu windows over the file\n", g_xp_warm, g_xp_cold, made);
+}
+
+static void qwen_in_place_open(Model *m) {
+    const char *env = getenv("QWEN36_EXPERTS_IN_PLACE"), *why = NULL;
+    if (env && !strcmp(env, "0")) return;
+    if (g_gguf) {
+        if (!g_gg_map) why = "the GGUF is not mapped";
+        for (int l = 0; !why && l < m->c.n_layers; l++)
+            if (gguf_expert_ilv(&m->gqx[l])) why = "its experts are held interleaved by 16 for the CPU";
+        g_xp_parts = 3; g_xp_maps = g_gg.n_files;
+    } else if (m->expert_file.opened) {
+        const QefHeader *h = &m->expert_file.h;
+        struct stat st;
+        if (h->layout == QEF_LAYOUT_CODES) why = "experts.qc keeps its scales as codes, which a read turns into floats";
+        else if (fstat(m->expert_file.fd, &st) || st.st_size <= 0) why = strerror(errno);
+        else {
+            void *base = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, m->expert_file.fd, 0);
+            if (base == MAP_FAILED) why = strerror(errno);
+            else { g_xq_base = base; g_xq_bytes = (size_t)st.st_size; }
+        }
+        g_xp_parts = 1; g_xp_maps = 1;
+    } else return;   /* the experts come from the checkpoint's tensors */
+    g_xp_keys = (size_t)m->c.n_layers * (size_t)m->c.n_experts;
+    if (!why && !(g_xp_map = calloc((size_t)g_xp_maps, sizeof *g_xp_map))) why = "out of memory";
+    for (int p = 0; !why && p < g_xp_maps; p++)
+        if (!(g_xp_map[p] = g_gguf ? q36_map_new(g_gg_map[p], g_gg_map_bytes[p]) : q36_map_new(g_xq_base, g_xq_bytes)))
+            why = "the device cannot see the file's pages";
+    if (!why && !(g_xp = calloc(g_xp_keys * (size_t)g_xp_parts, sizeof *g_xp))) why = "out of memory";
+    if (why) {
+        for (int p = 0; g_xp_map && p < g_xp_maps; p++) q36_map_free(g_xp_map[p]);
+        free(g_xp_map); g_xp_map = NULL;
+        if (g_xq_base) munmap((void *)g_xq_base, g_xq_bytes);
+        g_xq_base = NULL; g_xp = NULL;
+        fprintf(stderr, "[qwen-experts] the experts are copied into the cache's slots: %s\n", why);
+        return;
+    }
+    g_xp_bounded = env && !strcmp(env, "2");
+    atexit(qwen_in_place_report);
+    fprintf(stderr, "[qwen-experts] the GPU reads the routed experts in place, from the file's pages; a cache slot "
+                    "holds none of their bytes (QWEN36_EXPERTS_IN_PLACE=0 copies them)\n");
+}
+
+/* An expert read in place: the pages the file cache does not hold read from the disk (into a buffer of the
+ * thread's, which leaves them in the cache), its windows made once, the slot pointing at them. */
+static void qwen_expert_in_place(Model *m, int layer, int eid, Slot *s) {
+    static _Thread_local uint8_t *buf; static _Thread_local size_t cap;
+    size_t key = (size_t)layer * (size_t)m->c.n_experts + (size_t)eid;
+    q36_tensor **w = g_xp + (size_t)g_xp_parts * key;
+    int cold = 0;
+    if (g_xp_bounded && s->xkey && (size_t)(s->xkey - 1) != key) {   /* the GPU is done with the slot's last expert */
+        q36_tensor **old = g_xp + (size_t)g_xp_parts * (size_t)(s->xkey - 1);
+        for (int k = 0; k < g_xp_parts; k++) { q36_tensor_free(old[k]); old[k] = NULL; }
+    }
+    s->xkey = (int)key + 1;
+    for (int k = 0; k < g_xp_parts; k++) {
+        const gguf_tensor *t = NULL;
+        int file = 0;
+        int64_t rel = 0, bytes;
+        uint64_t at;
+        if (g_gguf) {
+            const GqExp *x = &m->gqx[layer];
+            const int64_t eb[3] = {x->eb_g, x->eb_u, x->eb_d};
+            if (x->packed) { t = x->packed; rel = (int64_t)eid * x->stride + (k > 0 ? x->eb_g : 0) + (k > 1 ? x->eb_u : 0); }
+            else { t = k == 0 ? x->g : k == 1 ? x->u : x->d; rel = (int64_t)eid * eb[k]; }
+            file = t->file; at = t->off + (uint64_t)rel; bytes = eb[k];
+        } else {
+            const QefHeader *h = &m->expert_file.h;
+            at = h->data_offset + (uint64_t)key * h->stride; bytes = (int64_t)qef_payload_bytes(h);
+        }
+        const uint8_t *p = (g_gguf ? g_gg_map[file] : g_xq_base) + at;
+        if (!qwen_pages_in(p, (size_t)bytes)) {
+            char error[256] = "";
+            cold = 1;
+            if (cap < (size_t)bytes) {
+                free(buf); buf = malloc((size_t)bytes); cap = buf ? (size_t)bytes : 0;
+                if (!buf) { fprintf(stderr, "OOM reading an expert\n"); exit(1); }
+            }
+            if (g_gguf ? gguf_read(&g_gg, t, buf, rel, bytes) != 0
+                       : !qef_pread_all(m->expert_file.fd, buf, (size_t)bytes, (off_t)at, error, sizeof error)) {
+                fprintf(stderr, "[qwen-experts] reading layer %d expert %d failed %s\n", layer, eid, error); exit(1);
+            }
+        }
+        q36_tensor *v = __atomic_load_n(&w[k], __ATOMIC_ACQUIRE);
+        if (!v) {
+            q36_tensor *made = q36_map_piece(g_xp_map[file], (size_t)at, (size_t)bytes);
+            if (!made) {
+                fprintf(stderr, "[qwen-experts] layer %d expert %d: the device refused a window over its pages\n",
+                        layer, eid);
+                exit(1);
+            }
+            if (__atomic_compare_exchange_n(&w[k], &v, made, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) v = made;
+            else q36_tensor_free(made);
+        }
+    }
+    __atomic_fetch_add(cold ? &g_xp_cold : &g_xp_warm, 1ULL, __ATOMIC_RELAXED);
+    s->gpu = w[0];
+    s->gqe = NULL;
+    s->is_int4 = !g_gguf;
+}
 #endif
 
 static void load_expert_merged(Model *m, int layer, int eid, Slot *s) {
@@ -5503,6 +5643,9 @@ static void load_expert_merged(Model *m, int layer, int eid, Slot *s) {
      * warm start reads every expert through one slot a thread whose eid never changes,
      * and handed the device the first expert's rows for all of them. */
     s->t8_eid = 0;
+#ifdef QWEN36_METAL_GRAPH
+    if (g_xp && layer < m->c.n_layers && !s->gqe && !s->g && !s->g4 && (!s->pw || s->own)) {   /* a cache slot */ qwen_expert_in_place(m, layer, eid, s); return; }
+#endif
     if (g_gguf) {
         /* three reads, one per fused tensor: expert eid's gate, up, down rows */
         const GqExp *x = &m->gqx[layer]; const int ilv = gguf_expert_ilv(x);
@@ -5546,7 +5689,17 @@ static void load_expert_merged(Model *m, int layer, int eid, Slot *s) {
         return;
     }
 #ifdef QWEN36_METAL_GRAPH
-    if (layer == m->c.n_layers && m->mtp) { qwen36_graph_mtp_expert(m, eid, s); return; }
+    if (layer == m->c.n_layers && m->mtp) {
+        if (g_xp) {   /* the slot's own storage, kept for the MTP head's experts that come back to it */
+            if (!s->own) {
+                if (!qwen_slot_storage(m, s)) { fprintf(stderr, "Error: OOM allocating slot weights\n"); exit(1); }
+                s->own = s->gpu;
+            }
+            s->gpu = s->own;
+        }
+        qwen36_graph_mtp_expert(m, eid, s);
+        return;
+    }
     if (m->expert_file.opened) {
         char error[320];
         if (!qwen_planar_record(m, layer, eid, s, error, sizeof error)) {
@@ -5726,6 +5879,7 @@ static int qwen_slot_storage(Model *m, Slot *s) {
 }
 static void *qwen_global_allocate(void *context, size_t index) {
     Model *m = context; Slot *s = &m->global_slots[index];
+    if (g_xp) { s->eid = -1; return s; }   /* read in place: the expert's windows, no bytes of the slot's */
     return qwen_slot_storage(m, s) ? s : NULL;
 }
 /* Ask the kernel to start reading an expert into the page cache (F_RDADVISE
@@ -5899,7 +6053,8 @@ static int qwen_global_load_many(void *context, const int *keys, void *const *pa
 }
 static void qwen_global_free(void *context, void *payload) {
     Slot *s = payload; (void)context;
-    if (s->gpu) q36_tensor_free(s->gpu);
+    if (g_xp) { if (s->own) q36_tensor_free(s->own); }   /* the windows are g_xp's */
+    else if (s->gpu) q36_tensor_free(s->gpu);
     memset(s, 0, sizeof(*s));
 }
 static int qwen_global_cache_init(Model *m) {
@@ -6034,6 +6189,11 @@ static void qwen_prefetch_open(Model *m) {
     }
     if (!m->expert_file.opened || !m->global_cache) {
         fprintf(stderr, "[qwen-experts] QWEN36_PREFETCH=1 ignored: it copies from experts.qc, which is not in use\n");
+        return;
+    }
+    if (g_xp) {
+        fprintf(stderr, "[qwen-experts] QWEN36_PREFETCH=1 ignored: the experts are read in place, nothing is copied "
+                        "(QWEN36_EXPERTS_IN_PLACE=0 copies them)\n");
         return;
     }
     if (fstat(m->expert_file.fd, &info)) why = strerror(errno);

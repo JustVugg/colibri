@@ -633,7 +633,7 @@ jobs:
         run: |
           cd c
           rc=0
-          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash mimo qwenimage laya gliner_decide"
+          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 hy4_flash ergo mimo qwenimage laya gliner_decide"
           if [ "${{ matrix.v4 }}" = "1" ]; then ENGINES="$ENGINES deepseek-v4"; fi
           # -j: deepseek-v4 is a dozen units, and the macOS and Windows runners have the cores
           # (one engine a call, so a failure still names its engine)
@@ -706,7 +706,7 @@ jobs:
         run: |
           cd c
           rc=0
-          for t in colibri inkling kimi_k3 qwen36; do
+          for t in colibri inkling kimi_k3 qwen36 qwen38; do
             echo "::group::$t METAL=1"
             make clean >/dev/null 2>&1 || true
             make $t METAL=1 || { echo "FAILED: $t METAL=1"; rc=1; }
@@ -740,13 +740,23 @@ jobs:
           cd c
           make test-qwen36-kernels
       - if: matrix.os == 'macos-latest'
+        name: Metal chain ops
+        # vk_chain.h's calls on Metal (vk_metal.c, vk_metal_tier.c, metal/chain.metal) against the CPU
+        # (tests/test_metal_chain.c), every chain engine's path on Apple's GPU. On a device whose
+        # fill does not finish it prints SKIPPED.
+        timeout-minutes: 10
+        run: |
+          cd c
+          make metal-chain-check METAL=1
+      - if: matrix.os == 'macos-latest'
         name: qwen36 Metal graph
         # The graph against the CPU engine on a model the test writes
-        # (tests/test_qwen36_graph.py), not part of `make check` either. On the
-        # runner's Apple Paravirtual device the graph steps aside at start: the
-        # test checks that the CPU engine takes over with its line, and skips
-        # the comparisons.
-        timeout-minutes: 10
+        # (tests/test_qwen36_graph.py), not part of `make check` either. The
+        # runner's Apple Paravirtual device finishes the graph's work, so every
+        # comparison runs on it (about 14 minutes); on a device that does not,
+        # the graph steps aside at start and the test checks that the CPU engine
+        # takes over with its line.
+        timeout-minutes: 25
         run: |
           cd c
           make test-qwen36-graph METAL=1 PYTHON=python3
@@ -1678,6 +1688,21 @@ jobs:
       - name: Generate the fixture, build laya, compare with the committed reference
         run: make -C c laya-tiny-check
 
+  ergo-tiny-check:
+    name: Ergo tiny oracle (vs transformers' Ergo) and its prefix store served
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the fixture generator's one dependency
+        run: pip install numpy
+      - name: Generate the fixture, build ergo, compare with the committed reference
+        run: make -C c ergo-tiny-check
+      - name: The prefix store against a cold engine
+        run: make -C c ergo-tiny-serve-check
+
   gliner-decide-tiny-check:
     name: GLiNER2.5-Decide tiny oracle (vs the gliner2 package) and POST /v1/systemone end to end
     runs-on: ubuntu-latest
@@ -2403,6 +2428,9 @@ jobs:
           make hy4_flash.exe CUDA_DLL=1
           test -f hy4_flash.exe || { echo "hy4_flash CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "hy4_flash.exe built against the DLL loader"
+          make ergo.exe CUDA_DLL=1
+          test -f ergo.exe || { echo "ergo CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
+          echo "ergo.exe built against the DLL loader"
           make mimo.exe CUDA_DLL=1
           test -f mimo.exe || { echo "mimo CUDA_DLL=1 reported success but produced no exe" >&2; exit 1; }
           echo "mimo.exe built against the DLL loader"
@@ -2478,6 +2506,7 @@ jobs:
             c/qwen38.exe
             c/deepseek_v41.exe
             c/hy4_flash.exe
+            c/ergo.exe
             c/mimo.exe
             c/inkling.exe
             c/olmoe.exe
@@ -2500,7 +2529,7 @@ jobs:
       # rieseguiva un binario non strumentato. Uno di quei test era rosso da
       # settimane senza che nessuno potesse vederlo.
       - name: Build the engines those tests exercise
-        run: make -C c -j"$(nproc)" kimi_k3 inkling colibri olmoe qwen38 qwen36 deepseek_v41 qwenimage glm53 mimo
+        run: make -C c -j"$(nproc)" kimi_k3 inkling colibri olmoe qwen38 qwen36 deepseek_v41 qwenimage glm53 mimo ergo
       - name: Python test suite
         run: cd c && python3 -m unittest discover -s tests -p 'test_*.py'
 

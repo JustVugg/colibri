@@ -826,6 +826,63 @@ def mistral_large4_config(meta, tensors, overrides=None):
     return cfg, layers
 
 
+def ergo_config(meta, tensors, overrides=None):
+    """Amazon Ergo as the ergo engine's config.json, the release's shape, from llama.cpp's GGUFs and
+    from antirez's DwarfStar one (antirez/ergo-gguf): the layer kinds from llama.cpp's sliding-window
+    pattern (true = sliding, false = global, no RoPE) or from DwarfStar's global period (every
+    period-th layer global); the residual gates folded in llama.cpp's (attn_resid_scale), as
+    released in DwarfStar's (attn_residual)."""
+    p = "ergo."
+    need = lambda k: meta[p + k] if (p + k) in meta else sys.exit(f"GGUF metadata lacks {p + k}")
+    layers = int(need("block_count"))
+    if p + "attention.sliding_window_pattern" in meta:
+        pattern = [bool(x) for x in meta[p + "attention.sliding_window_pattern"]][:layers]
+    elif p + "attention.global_period" in meta:
+        period = int(meta[p + "attention.global_period"])
+        pattern = [(i + 1) % period != 0 for i in range(layers)] if period > 0 else []
+    else:
+        sys.exit("GGUF metadata lacks ergo.attention.sliding_window_pattern or ergo.attention.global_period")
+    if len(pattern) != layers:
+        sys.exit("ergo: the sliding-window pattern does not list every layer")
+    folded = "blk.0.attn_resid_scale.weight" in tensors
+    if not folded and "blk.0.attn_residual.weight" not in tensors:
+        sys.exit("ergo: neither llama.cpp's residual scales (attn_resid_scale) nor the released gates (attn_residual)")
+    emb = tensors.get("token_embd.weight") or sys.exit("GGUF has no token_embd.weight")
+    hidden, heads = int(need("embedding_length")), int(need("attention.head_count"))
+    if int(need("attention.key_length")) * heads != hidden:
+        sys.exit("ergo: the head dim is not hidden_size / heads")
+    cfg = {
+        "architectures": ["ErgoForCausalLM"], "model_type": "ergo",
+        "vocab_size": int(emb["dims"][1]), "hidden_size": hidden, "head_dim": hidden // heads,
+        "num_hidden_layers": layers, "num_attention_heads": heads,
+        "num_key_value_heads": int(need("attention.head_count_kv")),
+        "num_dense_blocks": int(meta.get(p + "leading_dense_block_count", 1)),
+        "first_dense_intermediate_size": int(need("feed_forward_length")),
+        "moe_intermediate_size": int(need("expert_feed_forward_length")),
+        "intermediate_size": int(need("expert_feed_forward_length")),
+        "shared_intermediate_size": int(need("expert_shared_feed_forward_length")),
+        "num_experts": int(need("expert_count")), "num_experts_per_tok": int(need("expert_used_count")),
+        "moe_routed_scaling_factor": float(need("expert_weights_scale")),
+        "rms_norm_eps": float(need("attention.layer_norm_rms_epsilon")),
+        "rope_theta": float(need("rope.freq_base")),
+        "local_attention_window": int(need("attention.sliding_window")),
+        "layer_types": ["sliding_attention" if pattern[i] else "full_attention" for i in range(layers)],
+        "max_position_embeddings": int(meta.get(p + "context_length", 1048576)),
+        "tie_word_embeddings": "output.weight" not in tensors,
+        "bos_token_id": meta.get("tokenizer.ggml.bos_token_id"), "eos_token_id": meta.get("tokenizer.ggml.eos_token_id"),
+    }
+    if folded:
+        # llama.cpp's converter folds each residual gate: the norm after a branch times sig(w), and
+        # the residual's scale sqrt(1 + sig(w)) * exp(-softplus(w) / 2) as the tensor (checked on
+        # the IQ2_XXS GGUF against the release: within 4e-7)
+        cfg["residual_gates"] = "folded"
+    if p + "expert_preload_order" in meta:
+        # DwarfStar's calibrated hot experts, layer * experts + expert, hottest first: the engine's
+        # warm start when no history of its own is there yet
+        cfg["expert_preload_order"] = [int(x) for x in meta[p + "expert_preload_order"]]
+    return cfg, layers
+
+
 def mimo2_config(meta, tensors, overrides=None):
     """MiMo-V2 (llama.cpp's mimo2) as the mimo engine's config.json, the shape of Xiaomi's
     (MiMoV2FlashForCausalLM): the layer kinds from the sliding-window pattern, the MoE layers
@@ -1368,8 +1425,8 @@ def hy_v4_flash_engram(meta, cfg):
     }
 
 
-COPY_UNREAD = {"qwen4exp", "qwen4moe"}   # their engine does not read the colibri container (copy mode)
-ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "inkling2": inkling2_config, "inkling2_loop": inkling2_loop_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "deepseek41": deepseek41_config, "hy_v4_flash": hy_v4_flash_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config, "qwen4moe": qwen4exp_config}
+COPY_UNREAD = {"ergo", "qwen4exp", "qwen4moe"}   # their engine does not read the colibri container (copy mode)
+ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "inkling2": inkling2_config, "inkling2_loop": inkling2_loop_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "ergo": ergo_config, "deepseek41": deepseek41_config, "hy_v4_flash": hy_v4_flash_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config, "qwen4moe": qwen4exp_config}
 
 # unsloth ships Qwen3.8-Flash-Next's MTP head apart, in an MTP/ folder of the repository:
 # shared-* borrow token_embd and output from the model (the engine always does), the
@@ -1662,6 +1719,74 @@ def pre_tokenizer(pre):
             [{"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False}]}
 
 
+def spm_merges_from_scores(toks, kinds, scores):
+    """The BPE merges of a GGUF that carries only the pieces' scores (llama.cpp's SentencePiece
+    form), rebuilt as HF's SentencePieceExtractor builds them: every split of a normal piece into
+    two pieces of the vocabulary, the splits of one piece by their halves' ids, all of them by the
+    piece's score, highest first. On Ergo's IQ2_XXS GGUF they are the 549,662 merges of the
+    release's tokenizer.json, in its order."""
+    vocab = {t: i for i, t in enumerate(toks)}
+    merges = []
+    for piece, i in vocab.items():
+        if kinds[i] != 1:
+            continue
+        local = [(piece[:k], piece[k:]) for k in range(1, len(piece)) if piece[:k] in vocab and piece[k:] in vocab]
+        local.sort(key=lambda m: (vocab[m[0]], vocab[m[1]]))
+        merges.extend((a, b, float(scores[i])) for a, b in local)
+    merges.sort(key=lambda m: m[2], reverse=True)
+    return [[a, b] for a, b, _ in merges]   # pairs, not "a b": a piece may hold a space
+
+
+def spm_tokenizer_files(meta):
+    """A SentencePiece-style BPE (llama.cpp's "llama" model with merges, Amazon Ergo's) as HF
+    writes it: spaces to U+2581 by a Replace normalizer, no pre-tokenizer, the merges over
+    characters, byte_fallback on the <0xXX> tokens, CONTROL tokens (type 3) matched on the raw
+    text and USER_DEFINED ones (type 4: runs of U+2581, newlines, tabs, tags) after the
+    normalizer, every token in model.vocab as the checkpoint has it. tok.h reads it (spm)."""
+    toks = meta["tokenizer.ggml.tokens"]
+    types = meta.get("tokenizer.ggml.token_type") or [1] * len(toks)
+    kinds = [int(types[i]) if i < len(types) else 1 for i in range(len(toks))]
+    vocab = {t: i for i, t in enumerate(toks)}
+    # llama.cpp's converter writes Ergo's normalized added tokens (runs of U+2581, newlines and
+    # tabs, tags) as NORMAL: they are the ids before the byte tokens that are not CONTROL, and the
+    # unknown token is a special one, as in the release's tokenizer.json
+    first_byte = vocab.get("<0x00>", 0)
+    kinds = [4 if k == 1 and i < first_byte else 3 if k == 2 else k for i, k in enumerate(kinds)]
+    added = [{"id": i, "content": t, "single_word": False, "lstrip": False, "rstrip": False,
+              "normalized": kinds[i] == 4, "special": kinds[i] == 3}
+             for i, t in enumerate(toks) if kinds[i] in (3, 4)]
+    unk = meta.get("tokenizer.ggml.unknown_token_id")
+    merges = list(meta.get("tokenizer.ggml.merges") or []) or spm_merges_from_scores(toks, kinds, meta["tokenizer.ggml.scores"])
+    tok = {"version": "1.0", "truncation": None, "padding": None, "added_tokens": added,
+           "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u2581"},
+           "pre_tokenizer": None, "post_processor": None,
+           "decoder": {"type": "Sequence", "decoders": [
+               {"type": "Replace", "pattern": {"String": "\u2581"}, "content": " "},
+               {"type": "ByteFallback"}, {"type": "Fuse"}]},
+           "model": {"type": "BPE", "dropout": None,
+                     "unk_token": toks[int(unk)] if unk is not None else None,
+                     "continuing_subword_prefix": None, "end_of_word_suffix": None, "fuse_unk": True,
+                     "byte_fallback": True, "ignore_merges": False,
+                     "vocab": vocab, "merges": merges}}
+    ids = {k: meta.get(f"tokenizer.ggml.{k}_token_id") for k in ("bos", "eos", "padding")}
+    name = lambda i: toks[int(i)] if i is not None and int(i) < len(toks) else None
+    tcfg = {"chat_template": meta.get("tokenizer.chat_template"),
+            "bos_token": name(ids["bos"]), "eos_token": name(ids["eos"]), "pad_token": name(ids["padding"]),
+            "add_bos_token": bool(meta.get("tokenizer.ggml.add_bos_token", False))}
+    eos = [int(ids["eos"])] if ids["eos"] is not None else []
+    for k in ("eot", "eom"):
+        i = meta.get(f"tokenizer.ggml.{k}_token_id")
+        if i is not None and int(i) not in eos:
+            eos.append(int(i))
+    for i in meta.get("tokenizer.ggml.eog_token_ids") or []:
+        if int(i) not in eos:
+            eos.append(int(i))
+    if "<eos>" in vocab and vocab["<eos>"] not in eos:   # Ergo's generation_config ends on <eos> and <ctrl100>
+        eos.append(vocab["<eos>"])
+    gen = {"eos_token_id": eos, "bos_token_id": ids["bos"], "pad_token_id": ids["padding"]}
+    return tok, tcfg, gen
+
+
 def tokenizer_files(meta):
     """tokenizer.json in HF's shape: added tokens (token_type 3 CONTROL = special,
     4 USER_DEFINED = not special) live only in added_tokens, the rest in
@@ -1670,6 +1795,15 @@ def tokenizer_files(meta):
     if not toks:
         sys.exit("GGUF carries no tokenizer (tokenizer.ggml.tokens)")
     model = meta.get("tokenizer.ggml.model", "gpt2")
+    if model == "llama" and (meta.get("tokenizer.ggml.merges") or meta.get("tokenizer.ggml.scores")):
+        if meta.get("tokenizer.ggml.add_space_prefix", True):
+            sys.exit("tokenizer model 'llama' with a space prefix (Llama-2's SentencePiece): not supported")
+        return spm_tokenizer_files(meta)
+    # antirez's DwarfStar GGUF of Amazon Ergo: the same SentencePiece-style BPE, its merges and the
+    # added tokens typed (105 CONTROL, 144 USER_DEFINED), named "bpe" with Ergo's pre-tokenizer: the
+    # tokenizer.json it gives is the release's (vocab, the 549,662 merges, the 249 added tokens)
+    if model == "bpe" and meta.get("tokenizer.ggml.pre") == "ergo" and meta.get("tokenizer.ggml.merges"):
+        return spm_tokenizer_files(meta)
     if model != "gpt2":
         sys.exit(f"tokenizer model {model!r} is not byte-level BPE (gpt2): not supported")
     types = meta.get("tokenizer.ggml.token_type") or [1] * len(toks)

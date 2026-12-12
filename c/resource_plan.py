@@ -344,13 +344,17 @@ def _q36_dense_tensors(info, env):
     return dict(info, dense_bytes=total, embed_bytes=embedding, dense_tensors=adjusted)
 
 
-def _engine_state_bytes(family_id, state_bytes, env):
+def _engine_state_bytes(family_id, state_bytes, env, halved=0):
     """The KV the engine allocates for the planner's float32 state of a context: qwen36.c keeps
-    K and V as float16 (kv16.h) unless Q36_KV=f32. Only the cache's sizing takes it; chat_context
-    keeps the float32 steps, so the default context stays what it was: a wider one would grow
-    the CUDA chain's mirrors on the card further at a request without max_tokens (#2900)."""
+    K and V as float16 (kv16.h) unless Q36_KV=f32, a served qwen38 its K and V (halved: their
+    float32 bytes, PlannerGeometry.halved_state_bytes; the index keys stay float32) unless
+    Q38_KV=f32. Only the cache's sizing takes it; chat_context keeps the float32 steps, so the
+    default context stays what it was: a wider one would grow the CUDA chain's mirrors on the card
+    further at a request without max_tokens (#2900)."""
     if family_id == "qwen36" and (env.get("Q36_KV") or "").strip() != "f32":
         return state_bytes // 2
+    if family_id == "qwen38" and (env.get("Q38_KV") or "").strip() != "f32":
+        return state_bytes - min(halved, state_bytes) // 2
     return state_bytes
 
 
@@ -3783,7 +3787,8 @@ def chat_context(model, env=None, kv_slots=1, available=None):
     limits = family.limits
     if family.modality != "text" or checkpoint_decides(resolved) or not limits.context_env:
         return None, "not a chat model"
-    for name in (limits.context_env,) + (("MIMO_CTX",) if family.id == "mimo" else ()):
+    own = {"mimo": ("MIMO_CTX",), "ergo": ("ERGO_CTX",)}.get(family.id, ())
+    for name in (limits.context_env,) + own:
         if env.get(name):
             return None, f"{name} is set"
     ram = env.get("RAM_GB", "")
@@ -3949,7 +3954,8 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     unified = placement_unified or _host_unified_memory() or bool(shared_dense_bytes)
     typical = info["typical_expert_bytes"]
     max_expert = info["max_expert_bytes"] or typical
-    state_bytes = _engine_state_bytes(family_id, geometry.context_state_bytes, env_now)
+    state_bytes = _engine_state_bytes(family_id, geometry.context_state_bytes, env_now,
+                                      getattr(geometry, "halved_state_bytes", 0))
     kv_bytes = (state_bytes + geometry.fixed_state_bytes) * kv_slots
     kv_buffer = geometry.workspace_bytes
     # expert_fixed_bytes is retained once per model (currently Qwen3.8's
@@ -3959,7 +3965,14 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
     # The base is colibri.c's slack (expert_avail: 1.2 + 2.5 GB and 64 experts in
     # flight). olmoe.c sets aside 0.5 GB of activations beside its resident dense
     # (model_init_range, #2785).
-    base_reserve = 0.5 * GB if family_id == "olmoe" else 1.2 * GB + 2.5 * GB + 64 * max_expert
+    # On macOS Qwen3.8's engine reads a GGUF's experts past the file cache (F_NOCACHE,
+    # Q38_DIRECT): the reads add nothing to the cache that slack was for, and half of it
+    # is enough. Qwen4 UD-Q4_K_XL on a 16 GB Mac: 54 slots a layer with the whole slack,
+    # 68 with half; 75 decoded fastest, 90 swapped.
+    slack = 2.5 * GB
+    if sys.platform == "darwin" and family_id == "qwen38" and str(env_now.get("Q38_DIRECT", "")).strip() != "0":
+        slack = 1.25 * GB
+    base_reserve = 0.5 * GB if family_id == "olmoe" else 1.2 * GB + slack + 64 * max_expert
     runtime_bytes = int(base_reserve +
                         info["expert_fixed_bytes"] + kv_bytes + kv_buffer + shared_dense_bytes)
     per_cap = info["per_cap_bytes"]
