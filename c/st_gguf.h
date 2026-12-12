@@ -638,8 +638,9 @@ static int st_gguf_index(shards *S, const gguf_ctx *G, const st_gg_map *map, con
         if (packed && sscanf(t->name, "blk.%d.ffn_exps_colibri%n", &pl, &pn) == 1 && !t->name[pn]) {
             /* a layer's packed experts: each kind's matrices at their place in every slot */
             static const char *kinds[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
-            if (pl < 0 || pl >= pk.layers || t->n_dims != 2 || (uint64_t)t->ne[0] != pk.stride[pl])
-                coli_load_fail(COLI_LOAD_FAIL_FORMAT, "GGUF %s: disagrees with the container's layout", t->name);
+            if (pl < 0 || pl >= pk.layers || !gguf_packed_tensor_ok(t, pk.stride[pl]))
+                coli_load_fail(COLI_LOAD_FAIL_FORMAT, "GGUF %s: disagrees with the container's layout (an I8 tensor "
+                                                      "[stride, experts])", t->name);
             uint64_t inner = 0;
             for (int k = 0; k < 3; k++) {
                 const char *kh = NULL;
@@ -648,8 +649,11 @@ static int st_gguf_index(shards *S, const gguf_ctx *G, const st_gg_map *map, con
                     coli_load_fail(COLI_LOAD_FAIL_FORMAT, "%s: this engine reads %s's routed experts as whole tensors, not "
                                                           "a colibri container: import with --mode link", path, arch);
                 const uint64_t b = pk.bytes[3 * pl + k], cols = pk.dims[6 * pl + 2 * k], rows = pk.dims[6 * pl + 2 * k + 1];
-                const int64_t rb = gq_row_bytes((int)pk.types[3 * pl + k], (int64_t)cols);
-                if (rb < 0 || (uint64_t)rb * rows != b || inner + b > pk.stride[pl])
+                const int ty = (int)pk.types[3 * pl + k];
+                if (!gguf_file_type_ok(ty))
+                    coli_load_fail(COLI_LOAD_FAIL_FORMAT, "GGUF %s: matrix %d: type %d (%s) is not one a file holds",
+                                   t->name, k, ty, gq_type_name(ty));
+                if (!gguf_packed_matrix_ok(ty, cols, rows, b, pk.stride[pl] - inner))
                     coli_load_fail(COLI_LOAD_FAIL_FORMAT, "GGUF %s: matrix %d disagrees with the container's layout", t->name, k);
                 for (int64_t x = 0; x < t->ne[1]; x++) {
                     char rest[256], pre[64];
@@ -657,7 +661,7 @@ static int st_gguf_index(shards *S, const gguf_ctx *G, const st_gg_map *map, con
                     snprintf(nm, sizeof nm, "%s%s", pre, rest);
                     st_tensor *s = st_gguf_add(S, nm);
                     s->fd = fds[t->file]; s->off = (int64_t)(t->off + (uint64_t)x * pk.stride[pl] + inner); s->nbytes = (int64_t)b;
-                    s->dtype = st_gguf_dtype((int)pk.types[3 * pl + k]);
+                    s->dtype = st_gguf_dtype(ty);
                     s->rank = 2; s->shape[0] = (int64_t)rows; s->shape[1] = (int64_t)cols; s->numel = (int64_t)(rows * cols);
                 }
                 inner += b;

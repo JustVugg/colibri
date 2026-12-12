@@ -271,12 +271,19 @@ static DeviceContext *find_ctx(int device) {
 /* cudaSetDevice on every call doubles expert-matmul time on 2 GPUs when the
  * serial expert loop alternates devices (measured on RTX 5090 + 4090: 14.3s
  * -> 25.4s per 32 tokens). The current device is per-thread in the CUDA
- * runtime, so a thread-local cache skips the redundant switches. */
+ * runtime, so a thread-local cache skips the redundant switches. A hit is
+ * confirmed with cudaGetDevice, a cheap per-thread read: cu_xb.cu and
+ * cuda_chain.cu, in the same library, call cudaSetDevice directly, which the
+ * cache does not see (#3379). */
 static thread_local int g_current_device = -1;
 
 static int select_ctx(DeviceContext *ctx, bool force = false) {
     if (!ctx) return 0;
-    if (!force && g_current_device == ctx->device) return 1;
+    if (!force && g_current_device == ctx->device) {
+        int cur = -1;
+        if (cudaGetDevice(&cur) != cudaSuccess) (void)cudaGetLastError();   /* switch below */
+        else if (cur == ctx->device) return 1;
+    }
     if (!cuda_ok(cudaSetDevice(ctx->device), "select device")) {
         g_current_device = -1;
         return 0;
@@ -3919,6 +3926,26 @@ extern "C" int coli_cuda_attention_project_ragged(ColiCudaTensor *w,ColiCudaTens
     return cuda_ok(cudaGetLastError(),"ragged attention launch")&&
            cuda_ok(cudaMemcpyAsync(out,dc->y,ob,cudaMemcpyDeviceToHost,dc->stream),"ragged output download")&&
            cuda_ok(cudaStreamSynchronize(dc->stream),"ragged attention synchronize");
+}
+
+extern "C" void coli_cuda_ragged_forget(ColiCudaTensor *w,const void *key,int from_pos){
+    if(!w||!key)return;
+    for(int i=0;i<w->ragged_count;i++){
+        RaggedKVEntry *e=&w->ragged[i];
+        if(e->key!=key)continue;
+        if(from_pos<=0){
+            if(e->page_count>0){
+                DeviceContext *dc=find_ctx(w->device);
+                if(dc)select_ctx(dc);
+            }
+            ragged_kv_clear(e);
+            e->host_l=nullptr;
+            e->host_r=nullptr;
+        }else if(e->length>from_pos){
+            e->length=from_pos;
+        }
+        break;
+    }
 }
 
 extern "C" void coli_cuda_tensor_free(ColiCudaTensor *tensor) {

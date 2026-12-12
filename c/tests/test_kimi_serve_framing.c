@@ -70,7 +70,7 @@ static void test_controls_match_only_active_request(void)
 
 static void test_errors_and_busy_payload_are_byte_exact(void)
 {
-    static const char bad[]="SUBMIT bad 0 -1 4 0.7 0.95\n";
+    static const char bad[]="SUBMIT bad 0 1 0 0.7 0.95\nx\n";
     FILE *in=bytes_input(bad,sizeof(bad)-1);
     FILE *out=tmpfile(); assert(out); binary_stream(out);
     ServeReq request={0};
@@ -95,19 +95,25 @@ static void test_errors_and_busy_payload_are_byte_exact(void)
 
 static void test_malformed_submit_cannot_become_a_control(void)
 {
-    static const char *frames[]={
-        "SUBMIT bad 0 12 0 0.7 0.95\nCANCEL live\n",
-        "SUBMIT bad 0 12 4 0.7 0.95 extra extra\nCANCEL live\n",
-    };
-    for(size_t i=0;i<sizeof(frames)/sizeof(frames[0]);i++){
-        FILE *in=bytes_input(frames[i],strlen(frames[i]));
+    {
+        static const char framed[]="SUBMIT bad 0 12 0 0.7 0.95\nCANCEL live\n\n";
+        FILE *in=bytes_input(framed,sizeof(framed)-1);
+        FILE *out=tmpfile(); assert(out); binary_stream(out);
+        ServeReq request={0};
+        assert(serve_read_req(in,out,&request,"live")==-2);
+        assert(fgetc(in)==EOF);
+        char output[64]; size_t count=read_output(out,output,sizeof(output));
+        static const char want[]="ERROR bad bad submit header\n";
+        assert(count==sizeof(want)-1&&memcmp(output,want,count)==0);
+        fclose(in); fclose(out);
+    }
+    {
+        static const char unframed[]="SUBMIT bad 0 12 4 0.7 0.95 extra extra\nCANCEL live\n\n";
+        FILE *in=bytes_input(unframed,sizeof(unframed)-1);
         FILE *out=tmpfile(); assert(out); binary_stream(out);
         ServeReq request={0};
         assert(serve_read_req(in,out,&request,"live")==-2);
         assert(fgetc(in)=='C');
-        char output[64]; size_t count=read_output(out,output,sizeof(output));
-        static const char want[]="ERROR bad bad submit header\n";
-        assert(count==sizeof(want)-1&&memcmp(output,want,count)==0);
         fclose(in); fclose(out);
     }
 

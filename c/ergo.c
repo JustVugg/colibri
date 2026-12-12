@@ -2352,7 +2352,8 @@ static int serve_budget(int prompt, int requested, int context, int logprobs) {
     if (budget > 0 && room == 0) return -1;
     return budget < room ? budget : room;
 }
-typedef struct { double started, disk0, expert0, attn0; uint64_t hits0, miss0, fw0; int n_prompt, budget; } ErgoReq;
+/* decode0: when the request's decode began, DONE's tok_s being the decode rate */
+typedef struct { double started, decode0, disk0, expert0, attn0; uint64_t hits0, miss0, fw0; int n_prompt, budget; } ErgoReq;
 
 /* a served prompt reads its STOP or CANCEL between two blocks: control 1 CANCEL, 2 STOP */
 static int ergo_prompt_poll(ColiPromptBreak *b) {
@@ -2593,7 +2594,7 @@ static int ergo_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int
         return 0;
     }
     if (cmd->pin) pin_save(m, ids, n_prompt, logits);
-    rq->started = started; rq->disk0 = disk0; rq->expert0 = expert0; rq->attn0 = attn0;
+    rq->started = started; rq->decode0 = now_s(); rq->disk0 = disk0; rq->expert0 = expert0; rq->attn0 = attn0;
     rq->hits0 = hits0; rq->miss0 = miss0; rq->fw0 = fw0; rq->n_prompt = n_prompt; rq->budget = budget;
     return 1;
 }
@@ -2671,9 +2672,9 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
             coli_serve_command_dispose(&command);
             continue;
         }
-        double wall = now_s() - rq.started;
+        const double now = now_s(), wall = now - rq.started, dec = now - rq.decode0;   /* the turn; its decode, for tok_s */
         uint64_t th = m->hits - rq.hits0, tm = m->miss - rq.miss0;
-        ColiServeDone done = { emitted, wall > 0 ? emitted / wall : 0.0,
+        ColiServeDone done = { emitted, dec > 0 ? emitted / dec : 0.0,
                                (th + tm) ? 100.0 * th / (double)(th + tm) : 0.0, rss_gb(), rq.n_prompt, limited };
         coli_serve_write_done(stdout, command.id, &done);
         if (g_spec.verifies > sv0)

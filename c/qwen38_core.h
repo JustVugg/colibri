@@ -4217,15 +4217,33 @@ static int q38_block_desc(const void *aa,const void *bb){
  * Vulkan chains' (CC_EW_F16, VKC_EW_F16), so every backend holds the same values; the host's
  * caches keep them as floats and the CUDA chain's mirrors as halves (cc_attn_h: half the device
  * memory a context takes, the rest for the experts). Q38_KV=f32 keeps float32, f16 rounds;
- * unset, a served model rounds and an argv run (its .json references are float32) does not.
- * The index keys stay float32: they choose the positions. */
+ * unset, a served model rounds and an argv run (its .json references are float32) does not --
+ * nor a served model whose attention runs on Metal: those kernels (q38m_attn, q38m_dec_attn,
+ * q38m_dec_qsa) read and write the caches as floats (#3366). The index keys stay float32: they
+ * choose the positions. */
 static int g_q38_kv16=-1;
+static inline int q38_kv16_policy(const char *kv,const char *serve,int metal){
+    return kv&&*kv?strcmp(kv,"f32")!=0:(serve&&serve[0]=='1'&&!metal);
+}
 static inline int q38_kv16(void){
     if(g_q38_kv16<0){
-        const char *e=getenv("Q38_KV"),*s=getenv("SERVE");
-        g_q38_kv16=e&&*e?strcmp(e,"f32")!=0:(s&&s[0]=='1');
+#ifdef Q38_METAL
+        const int metal=q38m_ready();
+#else
+        const int metal=0;
+#endif
+        g_q38_kv16=q38_kv16_policy(getenv("Q38_KV"),getenv("SERVE"),metal);
     }
     return g_q38_kv16;
+}
+/* 1 when the Metal attention may take the caches: floats. Q38_KV=f16 set by hand alongside Metal
+ * keeps halves, which it would read and write at a float's stride: the CPU's attention then. */
+static inline int q38_kv_metal_ok(void){
+    static int told;
+    if(!q38_kv16())return 1;
+    if(!told){told=1;fprintf(stderr,"[qwen38] Q38_KV=f16: the K/V caches hold halves, which the Metal attention "
+                                     "does not read -- attention on the CPU (Q38_KV=f32 or unset keeps it on the GPU)\n");}
+    return 0;
 }
 /* the host's K/V caches (Q38Kv): a half an element where q38_kv16 rounds, a float otherwise */
 static inline size_t q38_kv_es(void){return q38_kv16()?sizeof(uint16_t):sizeof(float);}
@@ -4350,7 +4368,7 @@ static void q38_attn_core(Model *m,Layer *l,int layer,int S,int pos_base,float *
 #ifdef Q38_METAL
     /* COLI_METAL=1: a prompt chunk's attention over its selections on the GPU (q38m_attn): the
      * queries normed and roped here as below, the caches' rows up to the chunk's last position */
-    if(S>=q38m_min_rows()&&!mr&&q38m_ready()){
+    if(S>=q38m_min_rows()&&!mr&&q38m_ready()&&q38_kv_metal_ok()){
         float *qn=falloc((int64_t)S*QH*D);
         #pragma omp parallel for schedule(static)
         for(int t=0;t<S*QH;t++){
@@ -4358,21 +4376,21 @@ static void q38_attn_core(Model *m,Layer *l,int layer,int S,int pos_base,float *
             memcpy(qd,qp+(int64_t)s*QH*2*D+(int64_t)h*2*D,(size_t)D*sizeof(float));
             q38_rms0(qd,qd,l->qn,D,c->eps);q38_rope_pos(m,qd,D,c->rotary_dim,pos_base+s,theta);
         }
-        attn_gpu=q38m_attn(qn,qp,m->K[layer],m->V[layer],(size_t)m->kv_cap,pos_base+S,selected,nsel,maxsel,
+        attn_gpu=q38m_attn(qn,qp,(const float*)m->K[layer],(const float*)m->V[layer],(size_t)m->kv_cap,pos_base+S,selected,nsel,maxsel,
                            S,QH,KVH,D,heads);
         free(qn);
     }
     /* decode on the GPU (q38_metal_decode): the attention goes into the step's command buffer, the
      * queries normed and roped here into its buffer, the caches read in place; heads is the buffer
      * the o projection reads there */
-    float *dqn=dec&&!mr?q38m_dec_buf(Q38D_QN,(size_t)S*QH*D):NULL;
+    float *dqn=dec&&!mr&&q38_kv_metal_ok()?q38m_dec_buf(Q38D_QN,(size_t)S*QH*D):NULL;
     if(dqn){
         for(int t=0;t<S*QH;t++){
             const int s=t/QH,h=t%QH;float *qd=dqn+(int64_t)t*D;
             memcpy(qd,qp+(int64_t)s*QH*2*D+(int64_t)h*2*D,(size_t)D*sizeof(float));
             q38_rms0(qd,qd,l->qn,D,c->eps);q38_rope_pos(m,qd,D,c->rotary_dim,pos_base+s,theta);
         }
-        attn_gpu=q38m_dec_attn(Q38D_QN,Q38D_QP,m->K[layer],m->V[layer],(size_t)m->kv_cap,selected,nsel,maxsel,
+        attn_gpu=q38m_dec_attn(Q38D_QN,Q38D_QP,(const float*)m->K[layer],(const float*)m->V[layer],(size_t)m->kv_cap,selected,nsel,maxsel,
                                S,QH,KVH,D,Q38D_HEADS);
     }
 #else
@@ -6911,11 +6929,11 @@ static int q38_metal_decode(Model *m,float *hyper,const int *ids,int S,int pos_b
                 q38_mdec_fatal(i,"attention projections");
             /* QSA on the GPU: the caches' rows, the selection and the attention behind the projections */
             if(q38_mqsa_on()&&!m->mpos&&c->rotary_dim%2==0&&c->rotary_dim/2<=256&&c->idx_kheads==1&&m->IK&&m->IK[i]&&
-               m->K[i]&&m->V[i]){
+               m->K[i]&&m->V[i]&&q38_kv_metal_ok()){
                 const float theta=i<c->layers?c->theta:c->mtp_theta;const int half=c->rotary_dim/2;
                 float base[256];
                 for(int z=0;z<half;z++)base[z]=powf(theta,(float)(2*z)/c->rotary_dim);
-                if(q38m_dec_qsa(Q38D_QP,Q38D_KP,Q38D_VP,Q38D_IP,m->K[i],m->V[i],m->IK[i],(size_t)m->kv_cap,l->kn,l->qn,
+                if(q38m_dec_qsa(Q38D_QP,Q38D_KP,Q38D_VP,Q38D_IP,(float*)m->K[i],(float*)m->V[i],m->IK[i],(size_t)m->kv_cap,l->kn,l->qn,
                                 l->idx_kn,l->idx_qn,base,half,pos_base,S,QH,KVH,D,IQ,ID,c->idx_ratio,c->idx_budget,
                                 q38_kv16(),c->eps,Q38D_QN,Q38D_HEADS)){
                     if(!q38m_dec_mm(&mo,Q38D_HEADS,0,Q38D_BLOCK,0,S))q38_mdec_fatal(i,"attention output");

@@ -101,7 +101,7 @@ static void test_cancel_only_matches_active_request(void)
 
 static void test_errors_are_byte_exact_and_frames_are_consumed(void)
 {
-    static const char bad[] = "SUBMIT bad 0 -1 4 0.7 0.95\n";
+    static const char bad[] = "SUBMIT bad 0 1 0 0.7 0.95\nx\n";
     FILE *bad_in = bytes_input(bad, sizeof(bad) - 1);
     FILE *bad_out = tmpfile();
     assert(bad_out);
@@ -134,23 +134,36 @@ static void test_errors_are_byte_exact_and_frames_are_consumed(void)
 
 static void test_invalid_submit_does_not_parse_its_payload_as_control(void)
 {
-    static const char *frames[] = {
-        "SUBMIT bad 0 13 0 0.7 0.95\nCANCEL live\n\n",
-        "SUBMIT bad 0 13 4 0.7 0.95 extra extra\nCANCEL live\n\n",
-    };
-    for (size_t i = 0; i < sizeof(frames) / sizeof(frames[0]); i++) {
-        FILE *input = bytes_input(frames[i], strlen(frames[i]));
+    /* Framed rejection: payload is consumed so the next read sees EOF, not 'C'. */
+    {
+        static const char framed[] = "SUBMIT bad 0 12 0 0.7 0.95\nCANCEL live\n\n";
+        FILE *input = bytes_input(framed, sizeof(framed) - 1);
+        FILE *output = tmpfile();
+        assert(output);
+        binary_stream(output);
+
+        assert(serve_read_cmd(input, output, "live") == -1);
+        assert(fgetc(input) == EOF);
+        char bytes[64];
+        size_t count = read_output(output, bytes, sizeof(bytes));
+        static const char want[] = "ERROR bad bad submit header\n";
+        assert(count == sizeof(want) - 1);
+        assert(memcmp(bytes, want, count) == 0);
+        fclose(input);
+        fclose(output);
+    }
+
+    /* Unframed rejection (extra positional fields when allow_extension_bytes=0):
+     * returns BAD_FRAME so serve_read_cmd stops before reading payload bytes. */
+    {
+        static const char unframed[] = "SUBMIT bad 0 13 4 0.7 0.95 extra extra\nCANCEL live\n\n";
+        FILE *input = bytes_input(unframed, sizeof(unframed) - 1);
         FILE *output = tmpfile();
         assert(output);
         binary_stream(output);
 
         assert(serve_read_cmd(input, output, "live") == -1);
         assert(fgetc(input) == 'C');
-        char bytes[64];
-        size_t count = read_output(output, bytes, sizeof(bytes));
-        static const char want[] = "ERROR bad bad submit header\n";
-        assert(count == sizeof(want) - 1);
-        assert(memcmp(bytes, want, count) == 0);
         fclose(input);
         fclose(output);
     }
@@ -200,11 +213,28 @@ static void test_max_tokens_is_a_ceiling(void)
     assert(coli_serve_budget(4096, 0, 4096, 1) == 0);
 }
 
+static void test_stop_matches_active_request_and_idle(void)
+{
+    static const char frame[] = "STOP other\nSTOP live\n";
+    FILE *in = bytes_input(frame, sizeof(frame) - 1);
+    FILE *out = tmpfile();
+    assert(out);
+    binary_stream(out);
+
+    assert(serve_read_cmd(in, out, NULL) == 0);
+    rewind(in);
+    assert(serve_read_cmd(in, out, "live") == 0);
+    assert(serve_read_cmd(in, out, "live") == 1);
+    fclose(in);
+    fclose(out);
+}
+
 int main(void)
 {
     test_submit_moves_exact_payload_into_queue();
     test_token_ids_never_enter_text_queue();
     test_cancel_only_matches_active_request();
+    test_stop_matches_active_request_and_idle();
     test_errors_are_byte_exact_and_frames_are_consumed();
     test_invalid_submit_does_not_parse_its_payload_as_control();
     test_bad_frame_stops_before_the_next_command();

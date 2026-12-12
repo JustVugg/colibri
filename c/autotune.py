@@ -42,7 +42,8 @@ TUNABLE_KEYS = frozenset({
     "RAM_GB", "K3_EXPERT_GB",
 })
 
-GIB = 1024 ** 3
+# RAM_GB is decimal GB everywhere (resource_plan, colibri.c, coli --ram) (#3372).
+GB = 1_000_000_000
 CAP_ARCHES = frozenset({"glm", "inkling", "olmoe", "qwen36", "qwen38"})
 
 
@@ -128,7 +129,7 @@ def load_profile(plan: dict, model: str, engine: str, profile_dir: str | None = 
                 or not isinstance(safe_cap, int) or cap > safe_cap):
             return None
     for key, divisor, plan_key in (
-            ("RAM_GB", GIB, "budget_bytes"),
+            ("RAM_GB", GB, "budget_bytes"),
             ("K3_EXPERT_GB", 1_000_000_000, "expert_cache_bytes")):
         if key not in env:
             continue
@@ -239,7 +240,7 @@ def _scaled_ram_budget(plan: dict, fraction: float) -> float | None:
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
     fixed = max(0, budget - cache)
-    return (fixed + int(cache * fraction)) / GIB
+    return (fixed + int(cache * fraction)) / GB
 
 
 def resource_candidate_steps(plan: dict, base_env: dict, arch: str, cap: int,

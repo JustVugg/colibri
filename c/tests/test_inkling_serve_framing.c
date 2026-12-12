@@ -68,7 +68,7 @@ static void test_controls_and_queue_full_preserve_behavior(void)
     assert(serve_read_cmd(input,output,"live")==1); fclose(input);
     static const char stop[]="STOP live\n";
     input=bytes_input(stop,sizeof(stop)-1);
-    assert(serve_read_cmd(input,output,"live")==0); fclose(input);
+    assert(serve_read_cmd(input,output,"live")==2); fclose(input);   /* STOP ends the turn through DONE (#3368) */
 
     g_qn=SRV_QMAX;
     static const char full[]="SUBMIT full 0 1 1 0 1 4\nxWXYZ\n";
@@ -84,11 +84,11 @@ static void test_controls_and_queue_full_preserve_behavior(void)
 static void test_malformed_submit_cannot_become_control(void)
 {
     static const char frame[]=
-        "SUBMIT bad 0 12 0 0.7 0.95 4\nCANCEL liveWXYZ\n";
+        "SUBMIT bad 0 12 0 0.7 0.95 4\nCANCEL live\nWXYZ\n";
     FILE *input=bytes_input(frame,sizeof(frame)-1);
     FILE *output=tmpfile(); assert(output); binary_stream(output);
     assert(serve_read_cmd(input,output,"live")==-2);
-    assert(fgetc(input)=='C');
+    assert(fgetc(input)==EOF);
     fclose(input); fclose(output);
 
     static const char bad_term[]=

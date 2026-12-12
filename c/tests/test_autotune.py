@@ -158,10 +158,10 @@ class AutotuneUnitTest(unittest.TestCase):
         self.assertEqual([name for name, _ in steps if name.startswith("omp-")], ["omp-3"])
 
     def test_resource_candidates_only_shrink_the_safe_expert_cache(self):
-        p = plan(cores=16, gpu=False, cold=40 * (1024 ** 3))
+        p = plan(cores=16, gpu=False, cold=40_000_000_000)
         p["tiers"]["ram"] = {
-            "budget_bytes": 60 * (1024 ** 3),
-            "expert_cache_bytes": 40 * (1024 ** 3),
+            "budget_bytes": 60_000_000_000,      # RAM_GB is decimal GB (#3372)
+            "expert_cache_bytes": 40_000_000_000,
             "cache_slots_per_layer": 100,
         }
         glm = resource_candidate_steps(p, {"RAM_GB": "60.000"}, "glm", 100)
