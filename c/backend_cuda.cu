@@ -5673,6 +5673,16 @@ static unsigned *ink2_sem_alloc(DeviceContext *ctx, size_t n_tiles) {
     return ret;
 }
 
+/* the split-K slices' L2 lines dropped once summed (never read again: no write-back to DRAM). Not inlined: inlined
+ * after hcm_body<8, BM, 128>, ptxas 12.8 for Windows dies on sm_120 with an ACCESS_VIOLATION ("Internal error";
+ * hcm_dense_q8_l2sk_k<128> and <256, true>, hcm_dense_q8_5mat_k<128>), the CUDA 12.8.1 MSVC build of the CI. */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __noinline__ static void ink2_l2_discard_slices(char *base_p, size_t total_bytes, int threads) {
+    for (size_t b = (size_t)threadIdx.x * 128u; b < total_bytes; b += (size_t)threads * 128u)
+        asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(base_p + b) : "memory");
+}
+#endif
+
 template<int THREADS, int BM, int BN>
 __device__ __forceinline__ void ink2_last_cta_sum_l2(float *__restrict__ y, int ldy, int m0, int M, int n0, int O,
                                                      float *__restrict__ tile_part, int ns, unsigned *__restrict__ sem_ptr) {
@@ -5717,12 +5727,7 @@ __device__ __forceinline__ void ink2_last_cta_sum_l2(float *__restrict__ y, int 
     }
 #if __CUDA_ARCH__ >= 800
     __syncthreads();
-    const size_t total_bytes = (size_t)ns * TILE_ELEMS * sizeof(float);
-    char *base_p = reinterpret_cast<char *>(tile_part);
-    for (size_t b = (size_t)tid * 128u; b < total_bytes; b += (size_t)THREADS * 128u) {
-        char *line = base_p + b;
-        asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(line) : "memory");
-    }
+    ink2_l2_discard_slices(reinterpret_cast<char *>(tile_part), (size_t)ns * TILE_ELEMS * sizeof(float), THREADS);
 #endif
 #else
     (void)y; (void)ldy; (void)m0; (void)M; (void)n0; (void)O; (void)tile_part; (void)ns; (void)sem_ptr;
@@ -5797,12 +5802,7 @@ __device__ __forceinline__ void ink2_last_cta_sum_l2_pre(float *__restrict__ y, 
     }
 #if __CUDA_ARCH__ >= 800
     __syncthreads();
-    const size_t total_bytes = (size_t)ns * TILE_ELEMS * sizeof(float);
-    char *base_p = reinterpret_cast<char *>(tile_part);
-    for (size_t b = (size_t)tid * 128u; b < total_bytes; b += (size_t)THREADS * 128u) {
-        char *line = base_p + b;
-        asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(line) : "memory");
-    }
+    ink2_l2_discard_slices(reinterpret_cast<char *>(tile_part), (size_t)ns * TILE_ELEMS * sizeof(float), THREADS);
 #endif
 #else
     (void)y; (void)ldy; (void)m0; (void)M; (void)n0; (void)O; (void)tile_part; (void)ns; (void)sem_ptr;
