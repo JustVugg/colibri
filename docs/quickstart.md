@@ -13,6 +13,28 @@ Use an AI coding assistant? Ask it to set up colibri following [docs/AI_SETUP.md
 
 ---
 
+## The download way: nothing to build
+
+Each release has a **terminal bundle** for your system: the launcher with its own Python, so nothing has to
+be installed (no Python, no compiler, no CUDA toolkit).
+
+| System | Download |
+|---|---|
+| Linux (x86-64) | `colibri-terminal-<version>-linux-x86_64.tar.gz` |
+| Linux (arm64) | `colibri-terminal-<version>-linux-aarch64.tar.gz` |
+| Windows | `colibri-terminal-<version>-windows-x86_64.zip` |
+| macOS (Apple silicon) | `colibri-terminal-<version>-macos-arm64.tar.gz` |
+
+Unpack it and run `bin/colibri launch` (on Windows `bin\colibri launch`). It finds your hardware, lets you
+pick a model, fetches the **engine package** for your machine from the same release, checks it, downloads the
+model and opens the chat:
+
+- an NVIDIA card on Linux: CUDA (every card from the RTX 30 series on; the NVIDIA driver is all it needs);
+- another GPU, and Windows: Vulkan (`--backend cuda` takes CUDA on Windows);
+- Apple silicon: Metal; no GPU: the CPU.
+
+Later, `bin/colibri start` starts it straight away and `bin/colibri stop` stops it.
+
 ## The one-step way
 
 **Windows:** download the repository (on GitHub: **Code**, then **Download ZIP**,

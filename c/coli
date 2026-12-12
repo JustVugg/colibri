@@ -133,10 +133,22 @@ _EXE = ".exe" if sys.platform == "win32" else ""
 _LIBEXEC = os.path.join(os.path.dirname(HERE), "libexec", "colibri")
 _here_colibri = os.path.join(HERE, "colibri" + _EXE)
 _here_glm = os.path.join(HERE, "glm" + _EXE)
+# A terminal bundle's engines are a package of their own (setup_components.py): COLI_ENGINE_DIR is its folder,
+# the Python tools stay beside this script.
+_ENGINE_DIR = os.environ.get("COLI_ENGINE_DIR") or ""
+if not _ENGINE_DIR and os.environ.get("COLIBRI_TERMINAL") == "1":
+    try:   # a bare `colibri serve` or `chat`: the engine package `colibri launch` installed
+        import setup_components
+        _ENGINE_DIR = setup_components.current_engine_dir() or ""
+    except Exception:
+        _ENGINE_DIR = ""
 
 if os.environ.get("COLI_ENGINE"):
     GLM = os.environ["COLI_ENGINE"]
     TOOLS = os.path.join(os.path.dirname(GLM), "tools")
+elif _ENGINE_DIR and os.path.exists(os.path.join(_ENGINE_DIR, "colibri" + _EXE)):
+    GLM = os.path.join(_ENGINE_DIR, "colibri" + _EXE)
+    TOOLS = os.path.join(HERE, "tools")
 elif os.path.exists(_here_colibri):
     GLM = _here_colibri
     TOOLS = os.path.join(HERE, "tools")
@@ -479,6 +491,16 @@ def engine_for(model):
     if family.id == "glm":
         return GLM
     name = family.engine_artifact
+    if _ENGINE_DIR and os.path.exists(os.path.join(_ENGINE_DIR, name + _EXE)):
+        return os.path.join(_ENGINE_DIR, name + _EXE)
+    if os.environ.get("COLIBRI_TERMINAL") == "1":   # a CUDA package carries one engine: the model's is in another
+        try:
+            import setup_components
+            found = setup_components.find_engine(name)
+        except Exception:
+            found = None
+        if found:
+            return found
     local = os.path.join(HERE, name + _EXE)
     return local if os.path.exists(local) else os.path.join(_LIBEXEC, name + _EXE)
 
@@ -924,9 +946,14 @@ def cuda_binary(engine=None):
         try:
             linked=subprocess.run(["ldd",engine],capture_output=True,text=True,timeout=3)
             # Detect both CUDA (libcudart) and HIP (libamdhip64) builds.
-            return any(("libcudart" in line or "libamdhip64" in line) and "not found" not in line
-                       for line in linked.stdout.splitlines())
+            if any(("libcudart" in line or "libamdhip64" in line) and "not found" not in line
+                   for line in linked.stdout.splitlines()):
+                return True
         except (OSError,subprocess.SubprocessError): return False
+        # the CUDA runtime linked in (CUDA_STATIC=1, a release's engine package): it opens the driver by name
+        try:
+            with open(engine,"rb") as f: return b"libcuda.so.1" in f.read()
+        except OSError: return False
     if sys.platform == "win32":
         # Windows CUDA_DLL/HIP_DLL hosts never link the GPU runtime directly:
         # the engine LoadLibrary's its backend (backend_loader.c). The host
@@ -1245,7 +1272,7 @@ def env_for(a):
         # CUDA_* sizing vars).
         # COLI_VULKAN=1 is a backend choice too (coli setup's, on a card the CUDA
         # DLL does not run on): CUDA does not stack on it unasked.
-        if (sys.platform == "win32" and a.gpu is None and not a.vram
+        if ((sys.platform == "win32" or os.environ.get("COLIBRI_TERMINAL") == "1") and a.gpu is None and not a.vram
                 and e.get("COLI_CUDA") != "0"
                 and str(e.get("COLI_VULKAN","")).strip() in ("","0")):
             if cuda_binary():
@@ -4580,8 +4607,9 @@ def main():
     pui.add_argument("--no-browser",action="store_true",help="don't open the browser")
     # One-step setup (setup_flow.py). No `common` parent: --model here names a
     # catalog entry, not a model directory, and nothing below loads an engine.
-    pset=sub.add_parser("setup",help="one step: detect hardware, pick a model, build or fetch "
-                        "the engine, download with resume, then start the chat")
+    pset=sub.add_parser("setup",aliases=["launch"],help="one step: detect hardware, pick a model, build or fetch "
+                        "the engine, download with resume, then start the chat (launch: the same, a terminal "
+                        "bundle's name for it)")
     pset.add_argument("--yes","-y",action="store_true",
                       help="non-interactive: take the recommendation and every default")
     pset.add_argument("--model",dest="pick",default=None,metavar="ID",
@@ -4610,6 +4638,9 @@ def main():
     pset.add_argument("--via-windows",choices=("auto","yes","no"),default="auto",
                       help="WSL only: download through Windows' curl.exe (auto: when it measures faster)")
     pset.add_argument("--no-verify",action="store_true",help="skip the checksum of downloaded files")
+    pset.add_argument("--no-measure",action="store_true",
+                      help="from a terminal bundle: take the first backend instead of timing the candidates "
+                           "(an integrated GPU against the CPU, Vulkan against CUDA on Windows)")
     pset.add_argument("--json",action="store_true",
                       help="machine-readable result; implies --yes and a background start")
     pstart=sub.add_parser("start",help="start what `coli setup` configured")
@@ -4669,9 +4700,9 @@ def main():
              "doctor":cmd_doctor,"tune":cmd_tune,
              "run":cmd_run,"chat":cmd_chat,"tui":cmd_tui,"serve":cmd_serve,"stop":cmd_stop,"bench":cmd_bench,
              "convert":cmd_convert,"import":cmd_import,"web":cmd_web,"ui":cmd_ui}.get(a.cmd)
-    if a.cmd in ("setup","start","status","logs"):
+    if a.cmd in ("setup","launch","start","status","logs"):
         import setup_flow
-        flow={"setup":setup_flow.cmd_setup,"start":setup_flow.cmd_start,
+        flow={"setup":setup_flow.cmd_setup,"launch":setup_flow.cmd_setup,"start":setup_flow.cmd_start,
               "status":setup_flow.cmd_status,"logs":setup_flow.cmd_logs}[a.cmd]
         sys.exit(setup_flow.run(flow,a))
     if a.cmd=="mcp":
