@@ -648,7 +648,7 @@ static size_t q38cc_reserve_plan(Model *m, const Q38CCPlan *p) {
     size_t kv_one = p->kvh == 2 ? (size_t)c->kv_heads * cap * ((size_t)c->head_dim + 4u)
                                 : kvo * cap * (p->kvh ? 2u : F);
     b += (size_t)n_attn * (2 * kv_one + (idx * cap + idx * nb) * F);
-    b += (size_t)(L + head - n_attn) * 2 * ((size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim + (size_t)c->dn_conv_dim * (c->dn_convk - 1)) * F;
+    b += (size_t)(L + head - n_attn) * ((size_t)c->dn_vheads * c->dn_kdim * c->dn_vdim + (size_t)c->dn_conv_dim * (c->dn_convk - 1)) * F;   /* the state once */
     size_t W = c->hc_width, H = c->hidden, E = c->experts;
     b += (size_t)p->rows * q38cc_row_floats(c, cap) * F + 2 * (size_t)c->vocab * F;
     /* a verify's copies of the DeltaNet state and rings (q38cc_spec_slots), the routed experts'
@@ -3728,7 +3728,7 @@ static int q38cc_dm_layer(Q38CChain *ch, Model *m, Layer *l, int i, int n, unsig
     const int stg = q38cc_dm_tab(ch, n) == ch->dm_tabb && ch->dm_frn && ch->dm_frn[i] > 0;
     const int ok = (vw == 0 && !stg) ? q38cc_dm_card_sum(ch, m, i, n)
                                      : (q38cc_dm_card(ch, m, i, n) && q38cc_dm_layer_b(ch, m, i, n, vw));
-    *v = *posted ? 0 : vw;
+    *v = posted && *posted ? 0 : vw;   /* posted NULL: a graph segment's call (q38cc_seg_ops), nothing handed over */
     return ok;
 }
 /* np pooled slots on the CPU, their rows where the pool holds them (g[p]: gate, up and down at

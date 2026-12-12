@@ -303,7 +303,7 @@ static int t_forward_features(int mode, float *features) {
     ch->dm_fmt=1;
     ch->dm_read=1;
     ch->dm_epoch=qt_chain_epoch();
-    int rows=mode==2 ? N/2 : N;
+    int rows=mode==2 ? Q38CC_DM_ROWS+1 : N;   /* layer-major: chunks of more rows than a decode step or a verify takes */
     int ok=q38cc_mirror(ch,&m,m.kv_cap) && q38cc_scratch(ch,&m,rows) && q38cc_dm_begin(ch,&m,rows);
     DfDrafter *d=&g_q38_df;
     d->on=1; d->D=H; d->nt=TAPS; d->tl[0]=0; d->tl[1]=2; d->next_layer_mix=1;

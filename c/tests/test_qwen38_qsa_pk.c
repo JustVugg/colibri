@@ -57,8 +57,10 @@ static int blocks_match(const Q38PkCache *e,const float *IKl,int visible,const P
     free(ref);return 1;
 }
 
+/* a Model without a picture's positions (mpos NULL): the 1D rotation ref_pool turns by */
+static const Model g_pk_m;
 static void pk_sync(Q38PkCache *e,const float *IKl,int first,int visible,const PoolCfg *p){
-    q38_qsa_pk_sync(e,IKl,first,visible,p->R,p->ID,p->kn,p->eps,p->rotary_dim,p->theta);
+    q38_qsa_pk_sync(&g_pk_m,e,IKl,first,visible,p->R,p->ID,p->kn,p->eps,p->rotary_dim,p->theta);
 }
 
 static int part1(int R,int ID,int rotary_dim){
@@ -373,7 +375,7 @@ int main(void){
         float kn[64],IK[8*64],a[64],b[64];fill(kn,64,0.3f);fill(IK,8*64,2.f);
         for(int blk=0;blk<2;blk++){
             ref_pool(a,IK,blk,4,64,kn,1e-6f,32,10000000.f);
-            q38_qsa_pool_block(b,IK,blk,4,64,kn,1e-6f,32,10000000.f);
+            q38_qsa_pool_block(&g_pk_m,b,IK,blk,4,64,kn,1e-6f,32,10000000.f);
             CHECK(!memcmp(a,b,sizeof a));
         }
     }
