@@ -244,8 +244,8 @@ static int mirror_is_host(Model *m, Q38CChain *ch, int upto) {
         for (int h = 0; h < c->kv_heads; h++)
             for (int t = 0; t < upto; t++) {
                 float k[256], v[256];
-                q38_kv_get(q38_kv16(), k, m->K[i], ((int64_t)h * m->kv_cap + t) * D, D);
-                q38_kv_get(q38_kv16(), v, m->V[i], ((int64_t)h * m->kv_cap + t) * D, D);
+                q38_kv_get(k, m->K[i], ((size_t)h * m->kv_cap + t) * D, (size_t)D);
+                q38_kv_get(v, m->V[i], ((size_t)h * m->kv_cap + t) * D, (size_t)D);
                 bad += memcmp(k, ch->kc[i]->d + ((size_t)h * ch->cap + t) * D, (size_t)D * 4) != 0;
                 bad += memcmp(v, ch->vc[i]->d + ((size_t)h * ch->cap + t) * D, (size_t)D * 4) != 0;
             }

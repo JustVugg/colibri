@@ -224,6 +224,7 @@ Starting colibri
 | **GLM-5.3-Flash**（321B）：視覺與工具 | 328 GB，逐 shard 轉換為 195 GB | 25 GB | CUDA、Vulkan | 暖機後每個 token 約 20 秒，冷啟動 44 秒（6 核心，25 GB，普通硬碟） |
 | **DeepSeek V4.1 Flash**（552B）：視覺與工具，不需轉換，但需要一次性的準備步驟 | 510 GB | 約 18 GB 加上專家快取（每層 8 個時峰值 24.8 GB） | Vulkan | 0.21-0.24 tok/s（16 執行緒的 CPU 伺服器，容納 68% 的專家） |
 | **Hy4-Flash** | 220B-A12B | LatentMoE + Gated-MLA/DSA + SWA + iHC + Engram (hy4_flash, int4g64 / GGUF) |
+| **Ergo** | 1.1T-A55B | GQA, sliding window + global NoPE layers, relu² MoE with per-expert norms (ergo, the MXFP4 release as it is / GGUF, CPU and CUDA) |
 
 <a id="from-a-gguf"></a>
 

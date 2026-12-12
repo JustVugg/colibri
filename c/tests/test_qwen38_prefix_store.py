@@ -163,9 +163,27 @@ class Qwen38PrefixStoreTest(unittest.TestCase):
         first = log[:log.index("[PREFIX] reusing")]
         saves = [(int(p), k) for p, k in re.findall(r"\[PREFIX\] store: checkpoint at (\d+) (kept|not kept)", first)]
         end = ntok(chat(Q1)) + len(a) - (len(a) == 6)
-        self.assertEqual(saves, [(ntok(SYSTEM), "kept"), (end, "kept")], log[-3000:])
+        self.assertEqual(saves[:2], [(ntok(SYSTEM), "kept"), (end, "kept")], log[-3000:])
+        # and, at the turn's end, the prompt's snapshot where its answer starts (COLI_PS_ANSWER), a checkpoint of its own
+        self.assertEqual(len(saves), 3, log[-3000:])
+        self.assertEqual(saves[2][1], "kept", log[-3000:])
+        self.assertTrue(ntok(SYSTEM) < saves[2][0] <= ntok(chat(Q1)), log[-3000:])
         self.same(log, 0, chat(Q1), a)
         self.same(log, 1, chat(Q2), b)
+
+    def test_the_same_prompt_asked_again(self):
+        """A prompt asked again after another conversation had the slot: its answer-start checkpoint (COLI_PS_ANSWER) serves
+        it, and it reads only the answer's opening; the bytes and the logits a fresh read's."""
+        e = self.spawn()
+        # a chat template's reply opening after "<|im_start|>assistant\n" (q38_answer_start): the engine cuts the prompt there
+        p1 = SYSTEM + OPEN + Q1 + OPEN + b"assistant\n="
+        e.ask("a1", p1, max_tok=6)
+        e.ask("o1", chat(Q2, system=OTHER), max_tok=6)
+        a2 = e.ask("a2", p1, max_tok=6)
+        log = e.close()
+        h = self.hits(log)[-1]
+        self.assertEqual(h, (ntok(p1) - 1, ntok(p1)), log[-3000:])   # all but the opening, past the system prompt's checkpoint
+        self.same(log, 2, p1, a2)
 
     def test_back_after_another_system_prompt(self):
         e = self.spawn()

@@ -475,7 +475,12 @@ of them on the device the way a GPU-equipped PC should use its card:
   greedy text is the same with and without (Qwen3.8 IQ2_XS, Qwen3.6 Q4_K_M with
   `COLI_VK_TIER_GB=8`, where the second took 8.6 s against 11.1 s for 400 tokens).
   Without the RAM for every expert, or beside a second device, the tier keeps the warm
-  start's set as before.
+  start's set as before. A pool short of the experts the card leaves is a steeper step: the
+  others come from the engine's RAM cache or the disk at every prompt chunk, so a start with a
+  little less free RAM can read a prompt at half the speed (a 64 GB laptop with a freshly
+  imported Qwen4-35B-A3B UD-Q5_K_M, 8,019 of the 8,563 experts its card left in the pool: 72
+  tok/s against 169 with all of them, #3325). The pool's line then says the size that holds
+  them all (`COLI_VK_TIER_HOST_GB`, or that much more free RAM at the start).
 - **The host pool and the engine's RAM cache share the RAM.** When the pool cannot hold
   every expert the device leaves (a model bigger than RAM and VRAM together), the CPU
   computes the others from the engine's own RAM cache, which the engine sized from the

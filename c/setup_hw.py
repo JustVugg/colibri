@@ -970,6 +970,10 @@ def format_report(report):
     threads = cpu.get("logical_cores")
     core_text = f"{cores} cores ({threads} threads)" if cores and threads and cores != threads \
         else f"{threads or cores or '?'} cores"
+    apple = osi.get("platform") == "darwin" and osi.get("machine") in ("arm64", "aarch64")
+    if apple and cores and threads and cores != threads:
+        # Apple Silicon has no SMT: physical_cpu_count() gives the performance cores, the threads' count
+        core_text = f"{threads} cores ({cores} performance)"
     features = ", ".join(f.upper() for f in cpu.get("features", []) if f in
                          ("avx2", "avx_vnni", "avx512f", "avx512_vnni", "avx512_bf16", "asimddp", "sve"))
     lines.append(f"  CPU     {cpu.get('name') or cpu.get('arch') or '?'}, {core_text}"
@@ -1014,6 +1018,9 @@ def format_report(report):
             lines.append(f"  GPU     {names} (no Vulkan driver answered; the engine will use the CPU)")
         elif cpu_only:
             lines.append(f"  GPU     none usable (Vulkan sees only {cpu_only[0]['name']}, a CPU rasterizer)")
+        elif apple:
+            lines.append(f"  GPU     {(cpu.get('name') or 'Apple')} GPU (Metal, unified memory: qwen38 runs on it, "
+                         "the other engines on the CPU)")
         else:
             lines.append("  GPU     none found (the engine runs on the CPU)")
     system = osi.get("pretty_name") or osi.get("platform")

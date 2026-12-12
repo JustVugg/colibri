@@ -290,6 +290,11 @@ size_t coli_vk_tensor_scale_count(int fmt, int I, int O, int gs);
  * are already E4M3-rounded by the caller, as the CPU kernel rounds x; down's output
  * comes back in f32 for the caller's own bf16 rounding. */
 #define COLI_VK_ACT_SWIGLU_V4 2
+/* An expert with no gate (Amazon Ergo): hidden = relu(up(x))^2. The expert is made with
+ * its up tensor in the gate's place too (coli_vk_xb_expert(up, up, down)), which nothing
+ * reads as a gate: the fused GEMV and the GEMM route compute up alone. Not on the chain's
+ * kernels nor the grouped route, which take the gated activations only. */
+#define COLI_VK_ACT_RELU2 3
 typedef struct ColiVkExpert ColiVkExpert;
 int  coli_vk_xb_init(int D, int I, int act, float limit, float a, float b);   /* again: same D, I, new act */
 int  coli_vk_xb_ready(void);
@@ -298,7 +303,7 @@ int  coli_vk_xb_queue_shared(void);   /* 1 = the batch shares the main queue */
  * in any): writes its descriptor sets once. NULL when the shapes do not match the
  * geometry. Not while a batch is in flight. */
 ColiVkExpert *coli_vk_xb_expert(ColiVkTensor *gate, ColiVkTensor *up, ColiVkTensor *down);
-/* Its sets and its three tensors. Not while a batch is in flight. */
+/* Its sets and its tensors (up once when it is the gate too). Not while a batch is in flight. */
 void coli_vk_xb_expert_free(ColiVkExpert *e);
 /* Its entry in the expert table the dense chain reads (vk_chain.h, vkc_moe), the
  * COLI_VK_XB_ENTRY words of chain_moe.comp: [0..1] gate's rows by device address, [2..3]
@@ -377,6 +382,14 @@ int  coli_vk_xb_sub_busy(int h);
  * coli_vk_tier_tensor hands them out, then coli_vk_tensor_commit. 0 = no memory. Not
  * while a batch that reads it is in flight. */
 int  coli_vk_tensor_refill(ColiVkTensor *t, uint8_t **rows, size_t *stride, float **scales);
+/* A host range (an engine's RAM cache) imported once and kept, so staged uploads from inside it copy
+ * with no import of their own. 0 = not here (mapped memory, no host imports, or refused). */
+int  coli_vk_host_keep(const void *ptr, size_t bytes);
+/* n tier tensors (coli_vk_tier_tensor's) filled again from the caller's rows, unpadded as the CPU
+ * holds them (coli_vk_tensor_row_bytes each), and scales (NULL: a format with none): staged uploads
+ * copy from the caller's pages where they import, in one submission. Not while a batch reads them.
+ * 0 = a copy failed. */
+int  coli_vk_tensor_overwrite_n(ColiVkTensor *const *t, const void *const *weights, const float *const *scales, int n);
 /* coli_vk_tensor_refill in another format, when the tensor's ranges hold it (one made by
  * coli_vk_tier_tensor_pad with room for it). 0 = no room or no memory. */
 int  coli_vk_tensor_refill_as(ColiVkTensor *t, int fmt, int I, int O, int gs,
@@ -422,6 +435,12 @@ int  coli_vk_xb_busy_dev(int dev);
 /* 1 if the selected device is an integrated GPU (shares physical memory with
  * the host), 0 otherwise or when no device is selected. */
 int coli_vk_device_integrated(void);
+/* 1 in a METAL=1 build, where vk_metal.c answers these calls on Apple's GPU (its frames wait 0.4 to 0.7 ms a round
+ * trip on a macOS VM, a discrete card's a few tens of us): 0 here */
+int coli_vk_device_metal(void);
+/* a batch's round trip on the device in microseconds, an empty one measured once (the median of a few); 0 unknown
+ * (Vulkan's: not measured) */
+double coli_vk_device_wait_us(void);
 /* 1 if the selected device is an integrated GPU with many active compute units
  * (COLI_VK_IGPU_MANY_CU, vk_igpu_threshold.h), 0 otherwise or when it reports none. */
 int coli_vk_device_igpu_many_cu(void);

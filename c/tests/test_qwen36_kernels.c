@@ -1649,7 +1649,7 @@ static void test_attention_dominant(int rows, int scratch) {
  * router against matmul_f32.h: the same bits. The fast products and the experts' SwiGLU
  * (whose exp is the GPU's) against a double reference. */
 
-static const int gq_types[] = {GQ_Q8_0, GQ_Q4_K, GQ_Q5_K, GQ_Q6_K, GQ_IQ4_NL, GQ_IQ4_XS};
+static const int gq_types[] = {GQ_Q8_0, GQ_Q4_K, GQ_Q5_K, GQ_Q6_K, GQ_IQ4_NL, GQ_IQ4_XS, GQ_MXFP4, GQ_NVFP4};
 
 static void check_bits(const char *what, const float *got, const float *ref, size_t n) {
     size_t bad = 0, at = 0;
@@ -1672,13 +1672,23 @@ static uint16_t f16_bits(float f) {
 
 /* rows of `in` weights of ggml type t as a quantizer leaves them: random quants and packed scales, the
  * f16 scales of a sensible size and sign (Q4_K's and Q5_K's minimum near the middle of the range), every
- * seventh block's scale subnormal */
+ * seventh block's scale subnormal (MXFP4's a small exponent, one of NVFP4's four E4M3 scales with a zero
+ * exponent; every eleventh NVFP4 block a scale byte of 0 or 0x7F, which decode to 0) */
 static void gq_fill_rows(int t, uint8_t *p, int rows, int in) {
     const int64_t rb = gq_row_bytes(t, in), blocks = (int64_t)rows * (in / GQ_TYPES[t].blck);
     const int bytes = GQ_TYPES[t].bytes;
     for (int64_t i = 0; i < rb * rows; i++) p[i] = rand_byte();
     for (int64_t k = 0; k < blocks; k++) {
         uint8_t *b = p + k * bytes;
+        /* MXFP4: a small exponent every seventh block, not 0 or 1: those scales are subnormal, which the GPU flushes
+         * to zero (weights under 1e-37, the CPU's bits not held there) */
+        if (t == GQ_MXFP4) { b[0] = (uint8_t)(k % 7 == 3 ? 100 + rand_byte() % 4 : 117 + rand_byte() % 8); continue; }
+        if (t == GQ_NVFP4) {
+            for (int g = 0; g < 4; g++) b[g] = (uint8_t)(((1 + rand_byte() % 6) << 3) | (rand_byte() & 7));
+            if (k % 7 == 3) b[1] = (uint8_t)(rand_byte() & 7);
+            if (k % 11 == 5) b[2] = k % 2 ? 0x7F : 0;
+            continue;
+        }
         float d = (frand() + 1.5f) * 0.004f;
         uint16_t dh = k % 7 == 3 ? (uint16_t)(1 + rand_byte()) : f16_bits(frand() < -0.6f ? -d : d);
         if (t == GQ_Q6_K) memcpy(b + 208, &dh, 2);
@@ -1959,14 +1969,14 @@ static void test_gq_experts(int H, int I, int K, int E, int rows, int tg, int tu
 }
 
 int main(void) {
-    /* GitHub's Apple Silicon runners expose Metal through the Apple Paravirtual device, where command
-     * buffers never complete (tests/test_backend_metal.mm skips it too), and which need not meet the
-     * engine's requirements: there only the kernels' compilation is checked. */
+    /* GitHub's Apple Silicon runners expose Metal through an Apple Paravirtual device whose command buffers never
+     * complete (tests/test_backend_metal.mm skips it too): there only the kernels' compilation is checked. A leased
+     * Mac's paravirtual device (instabox) finishes them and runs every case. */
     const char *device = q36_gpu_default_device_name();
     if (!*device) { puts("SKIPPED: no Metal device"); return 0; }
-    if (strstr(device, "Apple Paravirtual device")) {
+    if (!q36_gpu_completes(5.0)) {
         if (!q36_gpu_compile_check()) { printf("FAILED: %s: the kernels did not compile (see above)\n", device); return 1; }
-        printf("SKIPPED: %s: the kernels compile, none runs here\n", device);
+        printf("SKIPPED: %s: the kernels compile, but the device does not finish work, so none runs here\n", device);
         return 0;
     }
     /* The engine needs the same: a Metal device with unified memory, and kernels that compile on it. */
@@ -2135,15 +2145,16 @@ int main(void) {
 
     /* GGUF blocks (after the others, which keep their random inputs) */
     for (size_t i = 0; i < sizeof gq_types / sizeof gq_types[0]; i++) {
-        int t = gq_types[i], k = GQ_TYPES[t].blck == 256;
+        /* the sizes in blocks of 32 (NVFP4's of 64 take the next multiple of 64) */
+        int t = gq_types[i], k = GQ_TYPES[t].blck == 256, w = GQ_TYPES[t].blck == 64;
         test_gq_dequant(t, 3, 2048);
-        test_gq_dequant(t, 2, k ? 256 : 288);                       /* one block, or nine */
+        test_gq_dequant(t, 2, k ? 256 : w ? 320 : 288);             /* one block, or nine (five) */
         test_gq_dot(t, 1, 2048, 512, 1.f);                          /* decode */
-        test_gq_dot(t, 1, k ? 256 : 96, 37, 1.f);                   /* decode of a short row: under 32 lanes */
-        test_gq_dot(t, 3, k ? 768 : 96, 37, 1.25f);                 /* a short verify, three blocks, a factor */
+        test_gq_dot(t, 1, k ? 256 : w ? 128 : 96, 37, 1.f);         /* decode of a short row: under 32 lanes */
+        test_gq_dot(t, 3, k ? 768 : w ? 192 : 96, 37, 1.25f);       /* a short verify, three blocks, a factor */
         test_gq_dot(t, 40, 2048, 300, 1.f);                         /* a prompt batch: partial tiles */
-        test_gq_dot(t, 9, k ? 256 : 32, 129, 0.5f);                 /* one row past a tile, one block */
-        test_gq_rows_bits(t, 5, k ? 512 : 160, 37);
+        test_gq_dot(t, 9, k ? 256 : w ? 64 : 32, 129, 0.5f);        /* one row past a tile, one block */
+        test_gq_rows_bits(t, 5, k ? 512 : w ? 192 : 160, 37);
     }
     test_gq_dot(GQ_Q8_0, 1, 2048, 8192, 1.f);    /* the 35B model's trunk: qkv, the query and its gate */
     test_gq_dot(GQ_Q8_0, 1, 4096, 2048, 1.f);    /* the output projections */
@@ -2164,6 +2175,9 @@ int main(void) {
     test_gq_experts(512, 512, 4, 4, 40, GQ_Q4_K, GQ_Q5_K, GQ_Q6_K, 1);   /* a prompt batch: a tile of 5 row blocks */
     test_gq_experts(256, 256, 4, 4, 90, GQ_Q5_K, GQ_Q4_K, GQ_Q5_K, 1);   /* a full tile and a short one */
     test_gq_experts(96, 96, 4, 5, 12, GQ_Q8_0, GQ_IQ4_NL, GQ_Q8_0, 1);    /* partial output tiles */
+    test_gq_experts(256, 128, 8, 8, 1, GQ_NVFP4, GQ_NVFP4, GQ_NVFP4, 0);  /* Inkling-2's NVFP4 experts in small, decode */
+    test_gq_experts(256, 192, 4, 4, 40, GQ_NVFP4, GQ_NVFP4, GQ_NVFP4, 1); /* a prompt batch */
+    test_gq_experts(64, 64, 4, 13, 5, GQ_MXFP4, GQ_MXFP4, GQ_MXFP4, 1);   /* MXFP4's blocks of 32 */
     /* a GGUF's DeltaNet: every delta kernel with the value heads tiled (q36_shape.tiled, a_direct) */
     test_set_exact(1);
     test_deltanet(1, 2048, 32, 16, 128, 128, 4, 0, 1);  /* q36_dn_aux, q36_dn_delta_row */

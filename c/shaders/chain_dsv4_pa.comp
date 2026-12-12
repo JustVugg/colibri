@@ -62,7 +62,7 @@ void scores() {
     for (int t0 = 0; t0 < n; t0 += 64) {
         barrier();
         if (tid < 64) se[tid] = t0 + tid < n ? l3[lb + t0 + tid] : -1;
-        float acc[4][4];
+        precise float acc[4][4];   // fma written out, as chain_dsv4.comp mode 0's: its bits on any compiler
         for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) acc[a][b] = 0.0;
         for (int c0 = 0; c0 < hd; c0 += 32) {
             barrier();
@@ -78,7 +78,7 @@ void scores() {
                 for (int b = 0; b < 4; b++) kk[b] = sk[(jb + 16 * b) * 33 + ii];
                 for (int a = 0; a < 4; a++) {
                     float qa = sq[(hb + 16 * a) * 32 + ii];
-                    for (int b = 0; b < 4; b++) acc[a][b] += qa * kk[b];
+                    for (int b = 0; b < 4; b++) acc[a][b] = fma(qa, kk[b], acc[a][b]);
                 }
             }
         }
@@ -128,7 +128,7 @@ void outputs() {
     int lb = p.v[5] + s * p.v[6], nwin = p.v[7], woff = p.v[8], coff = p.v[9];
     int flags = p.v[15], sco = p.v[17];
     int hb = tid >> 4, ib = tid & 15;
-    float acc[4][4];
+    precise float acc[4][4];
     for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) acc[a][b] = 0.0;
     for (int t0 = 0; t0 < n; t0 += 32) {
         barrier();
@@ -149,7 +149,7 @@ void outputs() {
             for (int b = 0; b < 4; b++) kk[b] = sk[jj * 65 + ib + 16 * b];
             for (int a = 0; a < 4; a++) {
                 float w = sw[(hb + 16 * a) * 33 + jj];
-                for (int b = 0; b < 4; b++) acc[a][b] += w * kk[b];
+                for (int b = 0; b < 4; b++) acc[a][b] = fma(w, kk[b], acc[a][b]);
             }
         }
     }

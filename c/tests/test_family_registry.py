@@ -1219,6 +1219,10 @@ class FamilyRegistryTest(unittest.TestCase):
             # not a jinja template, so the replay prompt stays the bare text like V4.
             "deepseek_v41": "hello {world}",
             "hy4_flash": "hello {world}",
+            # Ergo: render_chat_ergo's cue with thinking on, after the template's default system turn
+            "ergo": ("System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at "
+                     "everything. Do not present yourself as a real human being; act as a helpful assistant."
+                     "<ctrl100>\nUser<ctrl0>hello {world}<ctrl100>\nAssistant<ctrl0><ctrl1>"),
             # MiMo-V2.6: render_chat_mimo's cue with thinking on (its template's default)
             "mimo": "<|im_start|>user\nhello {world}<|im_end|><|im_start|>assistant\n<think>",
             # An image model has no chat template and nothing to tune; the

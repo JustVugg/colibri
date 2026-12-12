@@ -164,7 +164,7 @@ static void t_host_share(void) {
     fake_chain_table.route = t_op_route; fake_chain_table.moe = t_op_moe;
     fake_chain_table.signal = t_op_signal; fake_chain_table.wait_host = t_op_wait_host;
     fake_chain_table.matmul_glu = NULL; fake_chain_table.matmul_swiglu = NULL;
-    fake_chain_table.side_begin = NULL; fake_chain_table.side_switch = NULL; fake_chain_table.side_end = NULL;
+    fake_chain_table.side_begin = NULL; fake_chain_table.side_end = NULL; fake_chain_table.side_join = NULL;
     fake_chain_up = 1;
     unsetenv("COLI_CUDA_CHAIN_HOST_THREAD");
     printf(" a decode step's hybrid layers' host shares while the recording thread's launches wait for the stream\n");
@@ -304,7 +304,7 @@ static int t_forward_features(int mode, float *features) {
     ch->dm_read=1;
     ch->dm_epoch=qt_chain_epoch();
     int rows=mode==2 ? N/2 : N;
-    int ok=q38cc_mirror(ch,&m) && q38cc_scratch(ch,&m,rows) && q38cc_dm_begin(ch,&m,rows);
+    int ok=q38cc_mirror(ch,&m,m.kv_cap) && q38cc_scratch(ch,&m,rows) && q38cc_dm_begin(ch,&m,rows);
     DfDrafter *d=&g_q38_df;
     d->on=1; d->D=H; d->nt=TAPS; d->tl[0]=0; d->tl[1]=2; d->next_layer_mix=1;
     d->rows=N; d->cap=m.kv_cap; d->feat=fcc_buf(N*TAPS*H*sizeof(float),CC_DEV);
@@ -1632,9 +1632,9 @@ int main(void) {
         /* a growth to 64 positions with room for the first layer's new mirrors only: the last
          * layer's old ones, which dev kept, go too */
         const size_t lay64 = 2 * (2 * 8 * 64 * 2) + 4 * 64 * 4 + 4 * (64 / 4 + 1) * 4;
-        int placed = q38cc_mirror(&rc, &rm) && rc.cap == 32 && fake_chain_dev_bytes == b0 + 3 * lay;
+        int placed = q38cc_mirror(&rc, &rm, rm.kv_cap) && rc.cap == 32 && fake_chain_dev_bytes == b0 + 3 * lay;
         rm.kv_cap = 64; fake_chain_dev_cap = b0 + 2 * lay + lay64;
-        int r4 = q38cc_mirror(&rc, &rm);
+        int r4 = q38cc_mirror(&rc, &rm, rm.kv_cap);
         none = 1;
         for (int i = 0; i < 4; i++) none = none && !kc[i] && !vc[i] && !ik[i] && !pk[i];
         tk(placed && r4 == 0 && rc.cap == 0 && none && fake_chain_dev_bytes == b0, "a refused growth leaves no mirror on the card");

@@ -57,8 +57,10 @@ int main(void){
      * position-indexed prefix without a second allocation or growth peak. */
     m.c.kv_heads=1;m.c.head_dim=2;m.c.idx_dim=2;
     CHECK(q38_serve_ensure_kv(&m,6));CHECK(m.kv_cap==6);m.kv_len=3;
-    float *initial_k=m.K[1],*initial_v=m.V[1],*initial_ik=m.IK[1];
-    for(int i=0;i<6;i++){initial_k[i]=(float)i;initial_v[i]=(float)(10+i);initial_ik[i]=(float)(20+i);}
+    Q38Kv *initial_k=m.K[1],*initial_v=m.V[1];float *initial_ik=m.IK[1];
+    float *K1=(float*)m.K[1],*V1=(float*)m.V[1];   /* floats: no SERVE, no Q38_KV (q38_kv16) */
+    CHECK(q38_kv_es()==sizeof(float));
+    for(int i=0;i<6;i++){K1[i]=(float)i;V1[i]=(float)(10+i);m.IK[1][i]=(float)(20+i);}
 
     const int first[]={1,2,3};float first_logits[8];
     for(int i=0;i<8;i++)first_logits[i]=(float)(100+i);
@@ -70,7 +72,7 @@ int main(void){
     CHECK(q38_serve_ensure_kv(&m,6));CHECK(m.kv_cap==6&&m.kv_len==3);
     CHECK(m.K[1]==initial_k&&m.V[1]==initial_v&&m.IK[1]==initial_ik);
     CHECK(!q38_serve_ensure_kv(&m,7));
-    for(int i=0;i<6;i++){CHECK(initial_k[i]==(float)i);CHECK(initial_v[i]==(float)(10+i));CHECK(initial_ik[i]==(float)(20+i));}
+    for(int i=0;i<6;i++){CHECK(K1[i]==(float)i);CHECK(V1[i]==(float)(10+i));CHECK(m.IK[1][i]==(float)(20+i));}
 
     /* An exact prompt restores the recurrent state and its saved logits. */
     fill_state(&m,55.f);CHECK(q38_prefix_restore(&m,first,3)==3);CHECK(check_state(&m,7.f));

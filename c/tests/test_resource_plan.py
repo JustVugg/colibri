@@ -1275,6 +1275,19 @@ memInfo.free:                     23.50 GB (97%)
         write_shard(self.model / "model-mtp.safetensors", head)
         return config
 
+    def test_qwen38_macos_slack_is_half_with_direct_reads(self):
+        # macOS: Qwen3.8's expert reads skip the file cache (F_NOCACHE), half of colibri.c's 2.5 GB slack
+        import resource_plan
+        self.write_qwen38()
+        kwargs = dict(context=64, available_memory=16 * GB, available_disk=16 * GB, gpus=[])
+        with mock.patch.object(resource_plan.sys, "platform", "linux"):
+            linux = build_plan(self.model, env={}, **kwargs)["tiers"]["ram"]
+        with mock.patch.object(resource_plan.sys, "platform", "darwin"):
+            mac = build_plan(self.model, env={}, **kwargs)["tiers"]["ram"]
+            buffered = build_plan(self.model, env={"Q38_DIRECT": "0"}, **kwargs)["tiers"]["ram"]
+        self.assertEqual(linux["runtime_bytes"] - mac["runtime_bytes"], int(1.25 * GB))
+        self.assertEqual(buffered["runtime_bytes"], linux["runtime_bytes"])
+
     def test_qwen38_mtp_head_is_priced_when_the_engine_attaches_it(self):
         # qwen38_core.h attaches the checkpoint's MTP head by default: its dense
         # tensors stay resident and its experts get a cache of the layers' cap

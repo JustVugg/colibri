@@ -308,7 +308,7 @@ static int q38cc_mtp_gpu_rows(Model *m, const float *streams, const int *next, i
     const int L = c->layers, H = c->hidden, I = c->inter, W = c->hc_width, C = c->hc_count, E = c->experts, K = c->topk, V = c->vocab;
     const int half = c->rotary_dim / 2, R = c->idx_ratio > 0 ? c->idx_ratio : 1;
     if (pos_base + S > m->kv_cap) return 0;
-    if (!q38cc_mirror_ensure(ch, m, pos_base + S) || !ch->kc[L]) return 0;
+    if (!q38cc_mirror(ch, m, pos_base + S) || !ch->kc[L]) return 0;
 
     const int use_q_card = (q_out != NULL && !logit && !greedy_pick &&
                             q_temp > 0.f && q_topp > 0.f && q_topp < 1.f && cc_sample_rows_ready());
@@ -392,9 +392,9 @@ static int q38cc_mtp_gpu_rows(Model *m, const float *streams, const int *next, i
             ok = cc_matmul(q38cc_t(ch, &ml->router), ch->mixed, 0, ch->lg, 0, n) &&
                  cc_route(ch->lg, NULL, ch->hd_ids, ch->hd_w, &rp);
             if (ok && q38cc_side_shared()) {
-                ok = cc_side_begin() && q38cc_shared(ch, m, ml, L, n) && cc_side_switch() &&
+                ok = (cc_side_begin() || !cc_lost()) && q38cc_shared(ch, m, ml, L, n) && cc_side_end() &&
                      cc_moe(ch->mtp_tab, ch->mixed, ch->hd_ids, ch->hd_w, ch->dm_hid, ch->dm_y, NULL, &mp) &&
-                     cc_side_end();
+                     cc_side_join();
             } else if (ok) {
                 ok = q38cc_shared_gu(ch, m, ml, L, n) &&
                      cc_moe(ch->mtp_tab, ch->mixed, ch->hd_ids, ch->hd_w, ch->dm_hid, ch->dm_y, NULL, &mp) &&

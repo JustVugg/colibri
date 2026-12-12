@@ -1336,6 +1336,8 @@ def _parse_family_tool_calls(reply, tools, tool_reply, track_spans):
         return _parse_mimo_tool_calls(reply, tools, track_spans)
     if ARCH == "hy4_flash":
         return parse_hy4_flash_tool_calls(reply, tools) + (None, None)
+    if ARCH == "ergo":
+        return parse_ergo_tool_calls(reply, tools) + (None, None)
     return _parse_tool_calls(reply, tools, track_spans)
 
 
@@ -1357,6 +1359,8 @@ def _tool_stream_markers():
         return (INK2_CALL_OPEN,)
     if ARCH == "hy4_flash":
         return (HY4_TOOL_CALLS_OPEN, HY4_TOOL_CALL_OPEN)
+    if ARCH == "ergo":
+        return (ERGO_TOOL_OPEN,)
     return (BOX_START,)
 
 
@@ -5714,6 +5718,216 @@ def _hy4_render_tools_prompt(tools):
     )
 
 
+# ---- Amazon Ergo ---------------------------------------------------------------------------
+# Ergo's chat format (its chat_template.jinja): each turn is `Label<ctrl0>...<ctrl100>`, turns
+# joined by a newline; an assistant turn always carries its reasoning block
+# `<ctrl1>reasoning<ctrl2>`, then the answer and its calls `<ctrl3>{"name":..,"arguments":..}<ctrl4>`.
+ERGO_TURN = "<ctrl0>"
+ERGO_THINK_OPEN, ERGO_THINK_CLOSE = "<ctrl1>", "<ctrl2>"
+ERGO_TOOL_OPEN, ERGO_TOOL_CLOSE = "<ctrl3>", "<ctrl4>"
+ERGO_END = "<ctrl100>"
+DEFAULT_ERGO_CHAT_STOP_SEQUENCES = (ERGO_END, "<eos>")
+ERGO_LABELS = {"system": "System", "developer": "System", "user": "User", "assistant": "Assistant",
+               "tool": "CodeExecutor", "function": "CodeExecutor"}
+ERGO_DEFAULT_SYSTEM = ("You are Ergo, a model built by Amazon. You are a helpful agent that is good at "
+                       "everything. Do not present yourself as a real human being; act as a helpful assistant.")
+
+
+def _ergo_text(content, param):
+    """The template's text_of: a string, or the text parts of a list; nothing else."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        out = []
+        for index, part in enumerate(content):
+            if isinstance(part, str):
+                out.append(part)
+            elif isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                out.append(part["text"])
+            else:
+                kind = part.get("type") if isinstance(part, dict) else type(part).__name__
+                raise APIError(400, f"Ergo supports text content only, got {kind}.", f"{param}.{index}",
+                               "unsupported_content_type")
+        return "".join(out)
+    raise APIError(400, "`content` must be a string or an array of text parts.", param)
+
+
+def _ergo_tool_definitions(tools):
+    """The template's tool_definitions: each tool's parameters as a JSON object schema, the
+    missing root defaults added in the client's key order."""
+    definitions = []
+    for index, tool in enumerate(tools):
+        function = _tool_function(tool)
+        parameters = function.get("parameters")
+        if parameters is None:
+            parameters = {}
+        if not isinstance(parameters, dict):
+            raise APIError(400, "Tool parameters must be a JSON object.", f"tools.{index}.function.parameters")
+        schema = {}
+        if "type" not in parameters:
+            schema = {"type": "object"}
+            if "properties" not in parameters:
+                schema["properties"] = {}
+        for key, value in parameters.items():
+            schema[key] = value
+            if key == "type" and "properties" not in parameters:
+                schema["properties"] = {}
+        definitions.append({"type": "function", "function": {
+            "name": function.get("name"), "description": function.get("description") or "",
+            "parameters": schema}})
+    return ("\nThe tool definition is:\n\n```json\n"
+            + json.dumps(definitions, ensure_ascii=False, separators=(",", ":")) + "\n```")
+
+
+def _ergo_call(call, index):
+    if not isinstance(call, dict):
+        raise APIError(400, "Each tool call must be an object.", f"messages.{index}.tool_calls")
+    function = call.get("function") if isinstance(call.get("function"), dict) else {}
+    name = function.get("name")
+    arguments = function.get("arguments") or {}
+    if isinstance(arguments, str):   # the client's JSON text, written as it came (the template does)
+        return ERGO_TOOL_OPEN + '{"name":' + json.dumps(name, ensure_ascii=False) + ',"arguments":' + arguments + "}" + ERGO_TOOL_CLOSE
+    return ERGO_TOOL_OPEN + json.dumps({"name": name, "arguments": arguments}, ensure_ascii=False,
+                                       separators=(",", ":")) + ERGO_TOOL_CLOSE
+
+
+def render_chat_ergo(messages, enable_thinking=True, reasoning_effort=None, tools=None,
+                     tool_choice=None, add_generation_prompt=True):
+    """Amazon Ergo's chat template, byte for byte (tests/test_ergo_chat_template.py holds it to
+    the release's chat_template.jinja through recorded renders).
+
+    The tools go at the end of the first system turn; with no system turn the template's own
+    default system prompt opens the conversation and carries them. A tool result has no call
+    id in the format: the results after an assistant turn with calls are written in the order
+    of its calls, then those that match no call. The cue opens the reasoning block
+    (`\\nAssistant<ctrl0><ctrl1>`); with thinking off it closes it too.
+
+    add_generation_prompt=False continues a trailing assistant turn: its past-turn render minus
+    the closing <ctrl100>, and no cue."""
+    if not isinstance(messages, list) or not messages:
+        raise APIError(400, "`messages` must be a non-empty array.", "messages")
+    if tool_choice in ("none",):
+        tools = None
+    if tools is not None and not isinstance(tools, list):
+        raise APIError(400, "`tools` must be an array.", "tools")
+    tools, forced = _forced_tools(tools, tool_choice)
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise APIError(400, "Each message must be an object.", f"messages.{index}")
+        if message.get("role") not in ERGO_LABELS:
+            raise APIError(400, f"Unsupported role {message.get('role')!r}.", f"messages.{index}.role")
+    state = {"started": False, "tools": tools or None}
+    extra = forced_tool_instruction(forced) if forced else (
+        TOOL_CHOICE_REQUIRED_INSTRUCTION if tools and tool_choice == "required" else "")
+    parts = []
+
+    def turn(message, index):
+        role = message["role"]
+        label = ERGO_LABELS[role]
+        out = ("\n" if state["started"] else "") + label + ERGO_TURN
+        state["started"] = True
+        if role == "assistant":
+            reasoning = message.get("reasoning_content")
+            out += (ERGO_THINK_OPEN + _ergo_text(reasoning, f"messages.{index}.reasoning_content")
+                    + ERGO_THINK_CLOSE + _ergo_text(message.get("content"), f"messages.{index}.content"))
+            calls = message.get("tool_calls") or []
+            if not isinstance(calls, list):
+                raise APIError(400, "`tool_calls` must be an array.", f"messages.{index}.tool_calls")
+            for call in calls:
+                out += _ergo_call(call, index)
+        else:
+            out += _ergo_text(message.get("content"), f"messages.{index}.content")
+            if label == "System" and state["tools"]:
+                out += _ergo_tool_definitions(state["tools"]) + extra
+                state["tools"] = None
+        return out + ERGO_END
+
+    if not any(m.get("role") in ("system", "developer") for m in messages):
+        parts.append(turn({"role": "system", "content": ERGO_DEFAULT_SYSTEM}, -1))
+    answered = False
+    last = len(messages) - 1
+    for index, message in enumerate(messages):
+        role = message["role"]
+        if role in ("tool", "function") and answered:
+            continue   # already written right after the assistant turn it answers
+        answered = False
+        text = turn(message, index)
+        if role == "assistant" and not add_generation_prompt and index == last:
+            parts.append(text[:-len(ERGO_END)])   # the open turn: no terminator, no cue
+            return "".join(parts)
+        parts.append(text)
+        if role == "assistant" and message.get("tool_calls"):
+            answered = True
+            results = []
+            for result in messages[index + 1:]:
+                if not isinstance(result, dict) or result.get("role") not in ("tool", "function"):
+                    break
+                results.append(result)
+            call_ids = []
+            for call in message["tool_calls"]:
+                if isinstance(call, dict) and "id" in call and call["id"] not in call_ids:
+                    call_ids.append(call["id"])
+            for call_id in call_ids:
+                for result in results:
+                    if result.get("tool_call_id") == call_id:
+                        parts.append(turn(result, index))
+            for result in results:
+                if result.get("tool_call_id") not in call_ids:
+                    parts.append(turn(result, index))
+    if add_generation_prompt:
+        parts.append("\nAssistant" + ERGO_TURN + ERGO_THINK_OPEN)
+        if enable_thinking is False:
+            parts.append(ERGO_THINK_CLOSE)
+    return "".join(parts)
+
+
+def parse_ergo_tool_calls(reply, tools=None):
+    """Ergo's `<ctrl3>{"name": .., "arguments": ..}<ctrl4>` blocks into OpenAI `tool_calls`:
+    `(content, calls)`. A block that is not a JSON object with a string name, an undeclared
+    name, or an unclosed block leaves the reply as text and no call."""
+    reply = reply or ""
+    first = reply.find(ERGO_TOOL_OPEN)
+    if first < 0:
+        return reply.strip(), []
+    declared = {_tool_function(t).get("name") for t in (tools or [])}
+    calls, cursor, content = [], 0, []
+    while True:
+        start = reply.find(ERGO_TOOL_OPEN, cursor)
+        if start < 0:
+            content.append(reply[cursor:])
+            break
+        end = reply.find(ERGO_TOOL_CLOSE, start)
+        if end < 0:
+            return reply.strip(), []
+        content.append(reply[cursor:start])
+        try:
+            body = json.loads(reply[start + len(ERGO_TOOL_OPEN):end])
+        except ValueError:
+            return reply.strip(), []
+        if not isinstance(body, dict) or not isinstance(body.get("name"), str) or not body["name"]:
+            return reply.strip(), []
+        if tools and body["name"] not in declared:
+            return reply.strip(), []
+        arguments = body.get("arguments", {})
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except ValueError:
+                return reply.strip(), []
+        if not isinstance(arguments, dict):
+            return reply.strip(), []
+        try:   # compact, as the template writes an object: the next turn renders the same bytes
+            text = json.dumps(arguments, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        except ValueError:
+            return reply.strip(), []
+        calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                      "function": {"name": body["name"], "arguments": text}})
+        cursor = end + len(ERGO_TOOL_CLOSE)
+    return "".join(content).strip(), calls
+
+
 def render_chat_hy4_flash(messages, tools=None, reasoning_effort=None, enable_thinking=None,
                           tool_choice=None, add_generation_prompt=True,
                           preserved_thinking=None, raw_last_assistant=False,
@@ -6054,6 +6268,7 @@ def parse_hy4_flash_tool_calls(reply, tools=None):
 class Hy4FlashStreamSplit:
     """Split Hy4-Flash's <think:6124c78e>...</think:6124c78e> reasoning markers into
     reasoning_content and answer text without leaking partial markers across chunks."""
+    OPEN, CLOSE = HY4_THINK_OPEN, HY4_THINK_CLOSE
     MARKERS = (HY4_THINK_OPEN, HY4_THINK_CLOSE)
 
     def __init__(self, on_thinking, on_text, on_thinking_end=None, initial_thinking=True,
@@ -6090,11 +6305,11 @@ class Hy4FlashStreamSplit:
                 self.buf = self.buf[offset + len(marker):]
                 if self.track_spans:
                     self.consumed += len(marker)
-                if marker == HY4_THINK_CLOSE and self.thinking:
+                if marker == self.CLOSE and self.thinking:
                     self.thinking = False
                     if self.on_thinking_end:
                         self.on_thinking_end()
-                elif marker == HY4_THINK_OPEN and not self.thinking:
+                elif marker == self.OPEN and not self.thinking:
                     self.thinking = True
                 continue
 
@@ -6114,6 +6329,13 @@ class Hy4FlashStreamSplit:
         self.buf = ""
 
     close = finish
+
+
+class ErgoStreamSplit(Hy4FlashStreamSplit):
+    """Ergo's reasoning block, <ctrl1>...<ctrl2>, split into reasoning_content and the answer
+    without leaking a partial marker across chunks."""
+    OPEN, CLOSE = ERGO_THINK_OPEN, ERGO_THINK_CLOSE
+    MARKERS = (ERGO_THINK_OPEN, ERGO_THINK_CLOSE)
 
 
 # ---- continuing an unfinished assistant turn (COLI_CONTINUE_ASSISTANT) ----------------
@@ -6145,7 +6367,7 @@ class Hy4FlashStreamSplit:
 # on by default, and a family without its open-turn shape yet must not start rejecting requests
 # nobody opted into. Each renderer adds itself here in the same commit that derives its shape.
 CONTINUATION_FAMILIES = {"glm53", "qwen38", "qwen36", "glm", "olmoe", "deepseek_v4", "inkling",
-                         "kimi", "deepseek_v41", "mimo", "hy4_flash"}
+                         "kimi", "deepseek_v41", "mimo", "hy4_flash", "ergo"}
 
 
 _CPU_LAST = {}
@@ -6347,11 +6569,11 @@ def lift_chat_template_kwargs(body):
 def default_reasoning_effort():
     """The reasoning_effort of a chat request that names neither reasoning_effort nor
     enable_thinking: Qwen3.8's, Muse Spark's and the full GLM-5.3's templates think at their
-    maximum unless told, MiMo-V2.6's and LFM3's think too; the other families keep the older
-    opt-in default (none), which COLI_THINK=1 turns on for all of them."""
+    maximum unless told, MiMo-V2.6's, Ergo's and LFM3's think too; the other families keep the
+    older opt-in default (none), which COLI_THINK=1 turns on for all of them."""
     if chat_flavor() in ("qwen38", "muse", "glm53_full"):
         return "xhigh"
-    if ARCH == "mimo" or chat_flavor() in ("lfm3", "qwen4") or os.environ.get("COLI_THINK", "0") == "1":
+    if ARCH in ("mimo", "ergo") or chat_flavor() in ("lfm3", "qwen4") or os.environ.get("COLI_THINK", "0") == "1":
         return "high"
     return None
 
@@ -6446,6 +6668,9 @@ def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None,
                                  tool_choice, add_generation_prompt)
     if ARCH == "mimo":
         return render_chat_mimo(messages, enable_thinking, reasoning_effort, tools,
+                                tool_choice, add_generation_prompt)
+    if ARCH == "ergo":
+        return render_chat_ergo(messages, enable_thinking, reasoning_effort, tools,
                                 tool_choice, add_generation_prompt)
     if ARCH == "hy4_flash":
         return render_chat_hy4_flash(messages, tools=tools, reasoning_effort=reasoning_effort,
@@ -6593,7 +6818,8 @@ def split_thinking_reply_spans(text, enable_thinking=True, add_generation_prompt
 def _thinking_stream_split(on_thinking, on_text, on_thinking_end=None,
                            initial_thinking=True, track_spans=False):
     """Return the active family's reasoning stream splitter."""
-    cls = Hy4FlashStreamSplit if ARCH == "hy4_flash" else ThinkingStreamSplit
+    cls = (Hy4FlashStreamSplit if ARCH == "hy4_flash" else
+           ErgoStreamSplit if ARCH == "ergo" else ThinkingStreamSplit)
     return cls(on_thinking, on_text, on_thinking_end=on_thinking_end,
                initial_thinking=initial_thinking, track_spans=track_spans)
 
@@ -6960,6 +7186,8 @@ def stop_policy(body, chat):
         return DEFAULT_QWEN36_CHAT_STOP_SEQUENCES, ignore_leading
     if chat and ARCH == "hy4_flash" and not sequences:
         return DEFAULT_HY4_FLASH_CHAT_STOP_SEQUENCES, ignore_leading
+    if chat and ARCH == "ergo" and not sequences:
+        return DEFAULT_ERGO_CHAT_STOP_SEQUENCES, ignore_leading
     return sequences, ignore_leading
 
 
@@ -7807,6 +8035,22 @@ def engine_illegal_instruction(status):
     return status == -4 or status == 0xC000001D
 
 
+def windows_policy_block(error, path=None):
+    """What to do about an engine Windows would not start under an application control policy, or None
+    for any other error (#3331). Smart App Control (Windows 11) and an organization's App Control or
+    AppLocker policy refuse a program that is not code-signed: CreateProcess fails with WinError 4551
+    (the Code Integrity log's event 3077) or 1260, and the engines are not signed."""
+    code = getattr(error, "winerror", None)
+    if code not in (4551, 1260):
+        return None
+    name = os.path.basename(str(path)) if path else "the engine"
+    return (f"Windows blocked {name} (WinError {code}): an application control policy refused it, as Smart App "
+            "Control does on Windows 11 or an organization's App Control or AppLocker policy, because colibri's "
+            "engines are not code-signed. Smart App Control is in Windows Security > App & browser control > "
+            "Smart App Control settings; Microsoft's page on it says whether this Windows can turn it on again "
+            "once it is off. A policy your organization sets: ask its administrator to allow the colibri folder.")
+
+
 class EngineLoadError(RuntimeError):
     """The engine said why it could not load, and exited before READY.
 
@@ -8503,11 +8747,17 @@ class Engine:
         # not reach the engine — the C runtime's default would kill it
         # before its stdin-EOF teardown (atexit -> HEAT_FILE save) can run.
         spawn_flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
-        self.process = subprocess.Popen(
-            [str(executable), str(resolved_cap)], env=child_env,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
-            creationflags=spawn_flags,
-        )
+        try:
+            self.process = subprocess.Popen(
+                [str(executable), str(resolved_cap)], env=child_env,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+                creationflags=spawn_flags,
+            )
+        except OSError as error:
+            blocked = windows_policy_block(error, executable)
+            if blocked:   # serve prints EngineLoadError as one line, not a traceback
+                raise EngineLoadError("blocked", blocked) from None
+            raise
         # Keep the job handle on the instance: KILL_ON_JOB_CLOSE fires when the
         # LAST handle closes, so this reference is what ties the engine (and the
         # OMP re-exec that orphans itself) to the server's lifetime (#1049).
@@ -11843,7 +12093,7 @@ class APIHandler(BaseHTTPRequestHandler):
         model_decides = kind in (None, "adaptive")
         enable_thinking = kind == "enabled"
         if not enable_thinking and model_decides:
-            if chat_flavor() in ("qwen38", "qwen4", "lfm3") or ARCH == "mimo":
+            if chat_flavor() in ("qwen38", "qwen4", "lfm3") or ARCH in ("mimo", "ergo"):
                 enable_thinking = True
             elif os.environ.get("COLI_THINK", "0") == "1":
                 enable_thinking = True

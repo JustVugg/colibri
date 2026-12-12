@@ -225,6 +225,17 @@ static int q38c_kvh_want(void) {
  * the mirror was split (its attention twice the time) and the chunks were 151 rows: on
  * an RTX PRO 4000, Qwen3.8 IQ2_XS at 64K of context decoded at 32 to 36 tok/s beside a
  * 19.8 GiB tier and at 40 beside 16 GiB, its prefill 87 against 115 tok/s. */
+/* a prompt row's chain scratch, counted as q38c_chunk_rows counts it, at a context's capacity */
+static size_t q38c_prompt_row_bytes(Model *m, int ctx) {
+    Q38Chain *ch = q38c_of(m, 0);
+    if (!ch || ctx < 1) return 0;
+    int keep = ch->rows, cap = m->kv_cap;
+    m->kv_cap = ctx;
+    ch->rows = 1; g_q38c_count = 0; q38c_bufs(ch, m, 1); long long b1 = g_q38c_count;
+    ch->rows = 2; g_q38c_count = 0; q38c_bufs(ch, m, 2); long long b2 = g_q38c_count;
+    g_q38c_count = -1; ch->rows = keep; m->kv_cap = cap;
+    return b2 > b1 ? (size_t)(b2 - b1) : 0;
+}
 static size_t q38c_late_bytes(Model *m, int ctx) {
     Q38Chain *ch = q38c_of(m, 0);
     if (!ch || ctx < 1) return 0;
@@ -234,13 +245,7 @@ static size_t q38c_late_bytes(Model *m, int ctx) {
     const size_t es = q38c_kvh_want() ? 2 : sizeof(float);   /* the K/V mirrors' element; the index keys stay float32 */
     size_t kv = (size_t)ch->n_attn * ((2 * kvo * es + idx * sizeof(float)) * (size_t)ctx + idx * nb * sizeof(float)), q = vkc_dev_avail() / 4;
     if (kv > q) kv = q;
-    /* a row's scratch counted as q38c_chunk_rows counts it, at this context's capacity */
-    int keep = ch->rows, cap = m->kv_cap;
-    m->kv_cap = ctx;
-    ch->rows = 1; g_q38c_count = 0; q38c_bufs(ch, m, 1); long long b1 = g_q38c_count;
-    ch->rows = 2; g_q38c_count = 0; q38c_bufs(ch, m, 2); long long b2 = g_q38c_count;
-    g_q38c_count = -1; ch->rows = keep; m->kv_cap = cap;
-    return kv + 512 * (size_t)(b2 - b1);
+    return kv + 512 * q38c_prompt_row_bytes(m, ctx);
 }
 /* Plan and allocate the KV mirror before sizing a prompt chunk. */
 static int q38c_mirror(Q38Chain *ch, Model *m) {
@@ -720,9 +725,12 @@ static void q38c_start(Model *m) {
      * is close: a verify of three rows costs about 2.5 plain steps there, and the head reads
      * every prompt row. Unset, Q38_MTP leaves the head off, before its matrices and its
      * experts' pool take the device's memory; Q38_MTP=1 drafts, the head's layer on the
-     * device unless Q38_MTP_CHAIN=0. */
+     * device unless Q38_MTP_CHAIN=0. On Metal they pay: a forward there waits for its frames (0.4 to 0.7 ms a round
+     * trip, about 80 a forward) and reads the routed experts the RAM leaves from the disk, both once for the step's
+     * rows (an M5 Pro VM, 16 GB, Qwen4 UD-Q4_K_XL: 5.8 tok/s plain, 10.2 with the head's two drafts, 2.6 tokens a
+     * forward), so the head stays on there. */
     const char *mtp_env = getenv("Q38_MTP");
-    if (m->mtp && !(mtp_env && *mtp_env) && g_vk_chain == COLI_VK_CHAIN_ON && !partial && n0 == L) {
+    if (m->mtp && !(mtp_env && *mtp_env) && g_vk_chain == COLI_VK_CHAIN_ON && !partial && n0 == L && !coli_vk_device_metal()) {
         m->mtp = 0;
         fprintf(stderr, "[qwen38] speculative decoding with the MTP head: off (the dense chain runs every layer on the "
                         "device; Q38_MTP=1 drafts, the head's layer on the device too)\n");
@@ -986,6 +994,19 @@ static int q38c_spec_slots(Q38Chain *ch, Model *m, int rows) {
     }
     return 1;
 }
+/* n elements of a host cache from element i (Q38Kv: halves or floats) into a mirror at element at (kvh: halves):
+ * halves into halves and floats into floats as they are, the others packed or widened on the way */
+static int q38c_kv_up(int kvh, VkcBuf *dst, size_t at, const Q38Kv *src, size_t i, size_t n) {
+    if (kvh && q38_kv16()) return vkc_write(dst, at / 2, q38_kv_cat(src, i), n * sizeof(uint16_t));   /* at even */
+    if (!kvh && !q38_kv16()) return vkc_write(dst, at, q38_kv_cat(src, i), n * sizeof(float));
+    void *t = malloc(n * (kvh ? sizeof(uint16_t) : sizeof(float)));
+    if (!t) return 0;
+    int ok;
+    if (kvh) { kv16_pack((uint16_t *)t, (const float *)q38_kv_cat(src, i), (int64_t)n); ok = vkc_write(dst, at / 2, t, n * sizeof(uint16_t)); }
+    else { q38_kv_get((float *)t, src, i, n); ok = vkc_write(dst, at, t, n * sizeof(float)); }
+    free(t);
+    return ok;
+}
 /* Attention layer i's device mirror current up to pos_base before a step of n_rows: the
  * split's window placed and its blocks' rows below pos_base uploaded, or the host's rows
  * past the watermark; the pooled keys of the blocks the step rewrites invalid. */
@@ -1003,12 +1024,8 @@ static int q38c_push_kv(Q38Chain *ch, Model *m, int i, int pos_base, int n_rows)
     int t0 = ch->kv_valid[i], n = pos_base - t0;
     for (int h = 0; h < KVH && ok && !ch->ks.on; h++) {
         size_t src = ((size_t)h * m->kv_cap + t0) * D, dst = ((size_t)h * ch->dev_rows + t0) * D;
-        if (ch->kvh)   /* the host's float16 bank as it is (Q38_KV=f16), at half the offset (D even) */
-            ok = vkc_write(ch->kc[i], dst / 2, q38_kv_at(m->K[i], (int64_t)src), (size_t)n * D * 2) &&
-                 vkc_write(ch->vc[i], dst / 2, q38_kv_at(m->V[i], (int64_t)src), (size_t)n * D * 2);
-        else
-            ok = vkc_kv_write(ch->kc[i], dst, q38_kv_at(m->K[i], (int64_t)src), (size_t)n * D, q38_kv16()) &&
-                 vkc_kv_write(ch->vc[i], dst, q38_kv_at(m->V[i], (int64_t)src), (size_t)n * D, q38_kv16());
+        /* kvh: the host's float16 values as halves, at half the offset (D even) */
+        ok = q38c_kv_up(ch->kvh, ch->kc[i], dst, m->K[i], src, (size_t)n * D) && q38c_kv_up(ch->kvh, ch->vc[i], dst, m->V[i], src, (size_t)n * D);
     }
     ok = ok && vkc_write(ch->ik[i], (size_t)t0 * ID, m->IK[i] + (size_t)t0 * ID, (size_t)n * ID * 4);
     ch->kv_valid[i] = pos_base;
@@ -1234,12 +1251,11 @@ static void q38c_kv_down(Q38Chain *ch, Model *m, int i, int n, int pb) {
     Cfg *c = &m->c; int kvo = c->kv_heads * c->head_dim, ID = c->idx_dim;
     if (!q38c_attn_at(c, i)) return;
     const float *kv = (const float *)vkc_ptr(ch->kvd) + (size_t)ch->attn_ord[i] * q38c_kv_stride(ch, c);
-    const int kv16 = q38_kv16();
     for (int s = 0; s < n; s++) {
         for (int h = 0; h < c->kv_heads; h++) {
             size_t dst = ((size_t)h * m->kv_cap + pb + s) * c->head_dim, src = (size_t)s * kvo + (size_t)h * c->head_dim;
-            q38_kv_put(kv16, m->K[i], (int64_t)dst, kv + src, c->head_dim);
-            q38_kv_put(kv16, m->V[i], (int64_t)dst, kv + (size_t)ch->rows * kvo + src, c->head_dim);
+            q38_kv_put(m->K[i], dst, kv + src, (size_t)c->head_dim);   /* float16's values already (VKC_EW_F16) where halves */
+            q38_kv_put(m->V[i], dst, kv + (size_t)ch->rows * kvo + src, (size_t)c->head_dim);
         }
         memcpy(m->IK[i] + (size_t)(pb + s) * ID, kv + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, ID * sizeof(float));
     }
@@ -1442,8 +1458,15 @@ static int q38c_lm_layers(Model *m, Q38Chain *ch, const int *ids, int S, int pos
  * split takes places (q38c_pool_ok); otherwise serve_mux keeps the chain off, as before. */
 static int g_q38c_places = -1;   /* the planned places, -1 unplanned */
 /* KV_SLOTS > 1 with COLI_KV_PLAN: the places past the chain's own, kept out of the expert tier's budget
- * (vk_tier's chain_bytes): as many as half the device's free memory holds when the tier is sized */
-static size_t q38c_places_bytes(Model *m) {
+ * (vk_tier's chain_bytes): as many as the room past every expert, the dense part and the chain's own mirrors
+ * holds (`taken`), never out of the experts' room, as qwen36's since #3283. Half the device's free memory,
+ * taken first, left a Quadro P5200 16 GB with Qwen4-35B-A3B UD-Q5_K_M at --kv-slots 8 and 65536 positions
+ * 1,677 experts on the card for 4 places no conversation had opened (#3325); a card that holds every expert
+ * keeps its places. */
+#ifndef Q38_PROMPT_ROOM_ROWS
+#define Q38_PROMPT_ROOM_ROWS 2048   /* the prompt chunks' rows a card short of its experts keeps room for */
+#endif
+static size_t q38c_places_bytes(Model *m, size_t taken) {
     if (g_q38_mux_slots < 2 || !coli_kv_plan()) return 0;
     Cfg *c = &m->c;
     const int ctx = m->kv_cap > 0 ? m->kv_cap : m->max_t > 0 ? m->max_t : qwen38_max_ctx();
@@ -1455,13 +1478,19 @@ static size_t q38c_places_bytes(Model *m) {
         per += c->is_attn[i] ? 2 * kvo * cap * (q38c_kvh_want() ? 2 : 4) + ((size_t)c->idx_dim * cap + (size_t)c->idx_dim * nb) * 4
                              : (nr + nc) * 4;
     if (c->ple_layer >= 0) per += 2 * q38c_ple_cells(c) * 4;
-    const size_t margin = (size_t)512 << 20, avail = vkc_dev_avail() / 2;
+    const size_t margin = (size_t)512 << 20, dev = vkc_dev_avail(), avail = dev > taken ? dev - taken : 0;
     int p = 1;
     while (p < g_q38_mux_slots && (size_t)p * per + margin <= avail) p++;
     g_q38c_places = p;
     fprintf(stderr, "[qwen38] KV plan: %d of KV_SLOTS=%d conversations keep their whole context on the device, %.2f GiB each%s\n",
             p, g_q38_mux_slots, per / 1073741824.0, p < g_q38_mux_slots ? "; the others wait for a place (a shorter --ctx holds more)" : "");
-    return p > 1 ? (size_t)(p - 1) * per + margin : 0;
+    size_t b = p > 1 ? (size_t)(p - 1) * per + margin : 0;
+    /* A card short of its experts stages a prompt chunk's host-pool experts once a chunk, so the chunk's rows decide how
+     * often: the experts' room alone left Qwen4-35B-A3B UD-Q4_K_XL at --kv-slots 8 and 65536 positions 1.9 GiB for the
+     * KV mirror and the chunk (a 15K-token prompt 5% slower). Room for 2048-row chunks, twice (vkc_chunk_rows takes half
+     * of what is free), out of the experts such a card could not hold all of anyway, as qwen36's (#3247). */
+    if (c->experts > 0 && dev < taken) b += 2 * (size_t)Q38_PROMPT_ROOM_ROWS * q38c_prompt_row_bytes(m, ctx);
+    return b;
 }
 static size_t q38c_conv_bytes(const Q38Chain *ch, Model *m) {
     Cfg *c = &m->c;
@@ -1678,16 +1707,7 @@ static int q38c_mux_push(Q38Chain *ch, Model *m, int c0, int n) {
             const int t0 = v->kv_valid[i], k = pos - t0;
             for (int h = 0; h < KVH && ok; h++) {
                 const size_t src = ((size_t)h * m->kv_cap + t0) * D, dst = ((size_t)h * v->dev_rows + t0) * D;
-                if (ch->kvh) {
-                    uint16_t *hk = malloc((size_t)k * D * 2 * sizeof(uint16_t)), *hv = hk ? hk + (size_t)k * D : NULL;
-                    ok = hk != NULL;
-                    if (ok) {
-                        kv16_pack(hk, q->K[i] + src, (int64_t)k * D); kv16_pack(hv, q->V[i] + src, (int64_t)k * D);
-                        ok = vkc_write(v->kc[i], dst / 2, hk, (size_t)k * D * 2) && vkc_write(v->vc[i], dst / 2, hv, (size_t)k * D * 2);
-                    }
-                    free(hk);
-                } else
-                    ok = vkc_write(v->kc[i], dst, q->K[i] + src, (size_t)k * D * 4) && vkc_write(v->vc[i], dst, q->V[i] + src, (size_t)k * D * 4);
+                ok = q38c_kv_up(ch->kvh, v->kc[i], dst, q->K[i], src, (size_t)k * D) && q38c_kv_up(ch->kvh, v->vc[i], dst, q->V[i], src, (size_t)k * D);
             }
             ok = ok && vkc_write(v->ik[i], (size_t)t0 * ID, q->IK[i] + (size_t)t0 * ID, (size_t)k * ID * 4);
             v->kv_valid[i] = pos;
@@ -1802,8 +1822,8 @@ static void q38c_kv_down_mx(Q38Chain *ch, Model *m, int i, int n, int c0) {
         const int pos = ch->mx_rows[c0 + s].pos;
         for (int h = 0; h < c->kv_heads; h++) {
             size_t dst = ((size_t)h * m->kv_cap + pos) * c->head_dim, src = (size_t)s * kvo + (size_t)h * c->head_dim;
-            memcpy(q->K[i] + dst, kv + src, c->head_dim * sizeof(float));
-            memcpy(q->V[i] + dst, kv + (size_t)ch->rows * kvo + src, c->head_dim * sizeof(float));
+            q38_kv_put(q->K[i], dst, kv + src, (size_t)c->head_dim);
+            q38_kv_put(q->V[i], dst, kv + (size_t)ch->rows * kvo + src, (size_t)c->head_dim);
         }
         memcpy(q->IK[i] + (size_t)pos * ID, kv + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, ID * sizeof(float));
     }
