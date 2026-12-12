@@ -1867,7 +1867,7 @@ tests/test_hy4_warmstart$(EXE): tests/test_hy4_warmstart.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 tests/test_hy4_vision$(EXE): tests/test_hy4_vision.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
-tests/test_hy4_flash_guards$(EXE): tests/test_hy4_flash_guards.c hy4_flash.c hy4_vision.h $(VK_OBJ)
+tests/test_hy4_flash_guards$(EXE): tests/test_hy4_flash_guards.c hy4_flash.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
 # Tencent Hy4-Flash (hy_v4_flash, 220B-A12B): iHC + hybrid Gated-MLA/DSA + SWA +
@@ -2535,7 +2535,7 @@ tests/xdna_physical_probe$(EXE): tests/xdna_physical_probe.c colibri.c tests/bac
 tests/test_json$(EXE): tests/test_json.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
-tests/test_tok_bpe_heap_equiv$(EXE): tests/test_tok_bpe_heap_equiv.c tok.h
+tests/test_tok_bpe_heap_equiv$(EXE): tests/test_tok_bpe_heap_equiv.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_tok_o200k$(EXE): tests/test_tok_o200k.c
@@ -2972,7 +2972,7 @@ tests/test_qwen36_cache_index$(EXE): tests/test_qwen36_cache_index.c qwen36.c $(
 # The GGUF CPU MoE against the PILOT worker's loads: it computes from held slots.
 tests/test_qwen36_gguf_hold$(EXE): tests/test_qwen36_gguf_hold.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
 	$(CC) $(QWEN36_CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(QWEN36_LDFLAGS)
-tests/test_gguf_packed_container$(EXE): tests/test_gguf_packed_container.c qwen36.c st_gguf.h gguf.h $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
+tests/test_gguf_packed_container$(EXE): tests/test_gguf_packed_container.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
 	$(CC) $(QWEN36_CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(QWEN36_LDFLAGS)
 
 # The qwen36 embedding read in place (qwen36_embedding.h): rows, errors and the
