@@ -1471,6 +1471,35 @@ static void matmul_mxfp4(float *y, const float *x, const uint8_t *q4, const uint
                 y[(int64_t)s*O+o]=hsum256(acc);
                 continue;
             }
+#elif defined(__ARM_NEON)
+            if(I%32==0){
+                /* the AVX2 path on four lanes: a table lookup decodes a group's doubled e2m1 values to int8 (low nibble
+                 * the even column), widened to floats; the scalar loop it replaces read the table a value at a time
+                 * (MiMo-V2.6-Flash's experts on a GB10: about 1 ms a row of 15 MB) */
+                static const int8_t l2t[16]={0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
+                const int8x16_t lut2=vld1q_s8(l2t);
+                const uint8x16_t m4=vdupq_n_u8(0x0F);
+                float32x4_t acc=vdupq_n_f32(0.f);
+                for(int g=0;g<ng;g++){
+                    const uint8x16_t by=vld1q_u8(w+g*16);
+                    const uint8x16x2_t z=vzipq_u8(vandq_u8(by,m4),vshrq_n_u8(by,4));   /* cols g*32 + 0..15, 16..31 */
+                    const int8x16_t n0=vqtbl1q_s8(lut2,z.val[0]), n1=vqtbl1q_s8(lut2,z.val[1]);
+                    const int16x8_t h0=vmovl_s8(vget_low_s8(n0)), h1=vmovl_s8(vget_high_s8(n0));
+                    const int16x8_t h2=vmovl_s8(vget_low_s8(n1)), h3=vmovl_s8(vget_high_s8(n1));
+                    const float *xg=xs+g*32;
+                    float32x4_t ga=vmulq_f32(vld1q_f32(xg),vcvtq_f32_s32(vmovl_s16(vget_low_s16(h0))));
+                    ga=vfmaq_f32(ga,vld1q_f32(xg+4),vcvtq_f32_s32(vmovl_s16(vget_high_s16(h0))));
+                    ga=vfmaq_f32(ga,vld1q_f32(xg+8),vcvtq_f32_s32(vmovl_s16(vget_low_s16(h1))));
+                    ga=vfmaq_f32(ga,vld1q_f32(xg+12),vcvtq_f32_s32(vmovl_s16(vget_high_s16(h1))));
+                    ga=vfmaq_f32(ga,vld1q_f32(xg+16),vcvtq_f32_s32(vmovl_s16(vget_low_s16(h2))));
+                    ga=vfmaq_f32(ga,vld1q_f32(xg+20),vcvtq_f32_s32(vmovl_s16(vget_high_s16(h2))));
+                    ga=vfmaq_f32(ga,vld1q_f32(xg+24),vcvtq_f32_s32(vmovl_s16(vget_low_s16(h3))));
+                    ga=vfmaq_f32(ga,vld1q_f32(xg+28),vcvtq_f32_s32(vmovl_s16(vget_high_s16(h3))));
+                    acc=vfmaq_f32(acc,ga,vdupq_n_f32(mx4_scale(scl[g])*0.5f));
+                }
+                y[(int64_t)s*O+o]=vaddvq_f32(acc);
+                continue;
+            }
 #endif
             for(int g=0;g<ng;g++){
                 int base=g*32, glen=32; if(base+glen>I) glen=I-base;
@@ -1553,6 +1582,22 @@ static void matmul_mxfp4_i8_pre(float *y, const int8_t *xq, const float *xsc,
                                         _mm256_set1_ps(mx4_scale(scl[g])*0.5f*xsr[g]),acc);
                 }
                 y[(int64_t)s*O+o]=hsum256(acc);
+                continue;
+            }
+#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+            {   /* the same integer sums by sdot: a group's 32 products in two dot instructions, exact in int32 */
+                static const int8_t l2t[16]={0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
+                const int8x16_t lut2=vld1q_s8(l2t);
+                const uint8x16_t m4=vdupq_n_u8(0x0F);
+                float a=0;
+                for(int g=0;g<ng;g++){
+                    const uint8x16_t by=vld1q_u8(w+g*16);
+                    const uint8x16x2_t z=vzipq_u8(vandq_u8(by,m4),vshrq_n_u8(by,4));
+                    int32x4_t d=vdotq_s32(vdupq_n_s32(0),vqtbl1q_s8(lut2,z.val[0]),vld1q_s8(xr+g*32));
+                    d=vdotq_s32(d,vqtbl1q_s8(lut2,z.val[1]),vld1q_s8(xr+g*32+16));
+                    a+=(float)vaddvq_s32(d)*(mx4_scale(scl[g])*0.5f*xsr[g]);
+                }
+                y[(int64_t)s*O+o]=a;
                 continue;
             }
 #endif

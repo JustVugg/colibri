@@ -3348,6 +3348,10 @@ tests/deepseek_v4_native_quant.o: deepseek_v4.c .build-config
 tests/test_affine_quant$(EXE): tests/test_affine_quant.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+# quant.h's CPU MXFP4 matmuls (float and int8 activations) against a double reference: AVX2, NEON or the scalar loop
+tests/test_mxfp4_cpu$(EXE): tests/test_mxfp4_cpu.c quant.h
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
 tests/test_qpack$(EXE): tests/test_qpack.c tests/qpack.o
 	$(CC) $(CFLAGS) tests/test_qpack.c tests/qpack.o -o $@ $(LDFLAGS)
 # qpack.c as its own object, compiled with the flags this test gave it on the
