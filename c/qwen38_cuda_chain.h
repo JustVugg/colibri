@@ -6923,18 +6923,20 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
         int ok = 1, pending = 0, pend_i = -1;   /* pend_i: the hybrid layer the host serves after recording the next */
         unsigned pend_v = 0;
         const int hs = dm && q38cc_hs_on(ch, n);   /* a decode step's host shares on their own thread (q38cc_hs_post) */
-        int hs_used = 0;
+        int hs_used = 0, hs_prev = 0;   /* hs_prev: the layer before handed its share to that thread */
         CcBuf *routed = ch->routed;              /* where the layer before left its routed sum */
         /* Q38_CC_GRAPH: a decode step's or a verify's segments as graphs (q38cc_seg) */
         const int gr = ch->g_on && S <= Q38_SPEC_ROWS && !ch->hyp && !q38cc_df(m);
         if (gr) { ch->g_fp0 = q38g_fp0(ch); if (dm) ch->g_fp0 = q38g_buf(ch->g_fp0, q38cc_dm_tab(ch, n)); }
         for (int i = 0; i < L && ok; i++) {
             Layer *l = &m->L[i];
+            const int after_hs = hs_prev;   /* only the next layer stays op by op, as after a share the recording thread serves */
+            hs_prev = 0;
             /* with the routed experts in the frame: a layer whose slots are all the card's, on a table nothing is staged to,
              * with no host share of the layer before still to serve (q38cc_seg may free a graph, which waits for the
              * stream, and the stream waits for that share: the device's 30 s wait, then the chain lost) */
             const int gl = gr && !mx && (!dm || (n <= Q38CC_DM_ROWS && !q38cc_dm_hosted(ch, i, n) && q38cc_dm_tab(ch, n) != ch->dm_tabb &&
-                                          !pend_v && !hs_used && (!pending || routed == ch->dm_y)));
+                                          !pend_v && !after_hs && (!pending || routed == ch->dm_y)));
             const unsigned long long fp = gl ? q38g_fp(ch, m, i) : 0;
             if (gl) {   /* q38cc_seg's segments, in the order of the ops below (the router and its copies in them) */
                 int apply = pending;
@@ -6979,7 +6981,8 @@ static int q38cc_forward(Model *m, const int *ids, int S, int pos_base, int nlog
                         pend_i = -1; routed = ch->dm_y; pending = 1;
                         continue;
                     }
-                    ok = q38cc_dm_step(ch, m, l, i, n, sv, hs, &pend_i, &pend_v, &hs_used);   /* the share handed over at the signal */
+                    ok = q38cc_dm_step(ch, m, l, i, n, sv, hs, &pend_i, &pend_v, &hs_prev);   /* the share handed over at the signal */
+                    hs_used |= hs_prev;
                     routed = ch->dm_y; pending = 1;
                     continue;
                 }
