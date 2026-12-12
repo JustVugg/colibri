@@ -4802,6 +4802,12 @@ static void *hcm_xh_scratch(cudaStream_t st, size_t bytes, BdXqHeld **held) {
     if (on < 0) { const char *e = getenv("COLI_CUDA_HCM_XH"); on = !(e && *e == '0'); }
     int dev = -1;
     if (!on || !bytes || cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    /* a stream being captured gets none: a graph would keep the address after a later growth frees it, and a
+     * conversion skipped at capture is skipped at every replay, whatever the buffer then holds */
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) { (void)cudaGetLastError(); return nullptr; }
+#endif
     std::lock_guard<std::mutex> lk(g_hcm_xh_mu);
     auto &c = g_hcm_xh;
     int i = 0;
