@@ -49,6 +49,14 @@ static_assert(FP8_BLOCK == 128, "fmt=8 on-disk containers carry ceil(dim/128)-ed
 #include <sys/stat.h>
 #endif
 
+/* The ragged KV cache is hosted by the kv_b tensor and only ever touched by
+ * coli_cuda_attention_project_ragged. It is allocated on first use so the
+ * many uploaded expert tensors that never see a ragged decode do not each
+ * carry 28 KiB of empty slots. */
+#ifndef COLI_RAGGED_KV_SLOTS
+#define COLI_RAGGED_KV_SLOTS 512
+#endif
+
 struct RaggedKVEntry {
     const void *key;
     const float *host_l,*host_r;
@@ -86,7 +94,7 @@ struct ColiCudaTensor {
     size_t archive_bytes;
     int compressed;
 #endif
-    RaggedKVEntry ragged[512];
+    RaggedKVEntry *ragged;     /* lazily allocated cache; null until a ragged decode */
     int ragged_count;
 };
 
@@ -3650,6 +3658,10 @@ extern "C" int coli_cuda_attention_project_ragged(ColiCudaTensor *w,ColiCudaTens
        proj->device!=w->device||proj->I!=H*V)return 0;
     DeviceContext *dc=find_ctx(w->device);
     if(!select_ctx(dc))return 0;
+    if(!w->ragged){
+        w->ragged=(RaggedKVEntry*)std::calloc(COLI_RAGGED_KV_SLOTS,sizeof(*w->ragged));
+        if(!w->ragged)return 0;
+    }
     int *old=(int*)std::malloc((size_t)S*sizeof(*old));
     int *add=(int*)std::malloc((size_t)S*sizeof(*add));
     int *off=(int*)std::malloc((size_t)S*sizeof(*off));int packed_n=0;
@@ -3660,7 +3672,7 @@ extern "C" int coli_cuda_attention_project_ragged(ColiCudaTensor *w,ColiCudaTens
         RaggedKVEntry *e=nullptr;
         for(int i=0;i<w->ragged_count;i++)if(w->ragged[i].key==keys[s]){e=&w->ragged[i];break;}
         if(!e){
-            if(w->ragged_count>=512){std::free(old);std::free(add);std::free(off);return 0;}
+            if(w->ragged_count>=COLI_RAGGED_KV_SLOTS){std::free(old);std::free(add);std::free(off);return 0;}
             e=&w->ragged[w->ragged_count++];std::memset(e,0,sizeof(*e));e->key=keys[s];
         }
         if(e->K!=K||e->R!=R||e->host_l!=latent[s]||e->host_r!=rope[s]||lengths[s]<e->length){
@@ -3763,7 +3775,10 @@ extern "C" void coli_cuda_tensor_free(ColiCudaTensor *tensor) {
     }
     if (tensor->weights&&tensor->weights_owned) cudaFree(tensor->weights);
     if (tensor->scales) cudaFree(tensor->scales);
-    for(int i=0;i<tensor->ragged_count;i++)ragged_kv_clear(&tensor->ragged[i]);
+    if (tensor->ragged) {
+        for(int i=0;i<tensor->ragged_count;i++)ragged_kv_clear(&tensor->ragged[i]);
+        std::free(tensor->ragged);
+    }
     std::free(tensor);
 }
 
