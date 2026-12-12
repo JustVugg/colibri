@@ -564,23 +564,6 @@ static void *uploader(void *arg){
                 ok = coli_cuda_tensor_upload(&tg, w,      sg, 7, G.D,  G.Ih, dv)
                   && coli_cuda_tensor_upload(&tu, w+mb,   su, 7, G.D,  G.Ih, dv)
                   && coli_cuda_tensor_upload(&td, w+2*mb, sd, 7, G.Ih, G.D,  dv);
-            } else if(G.wfmt==8){
-                /* e4m3 bytes as they came from the checkpoint, block scales
-                 * [ceil(O/128), ceil(I/128)] per matrix -- the layout #817's
-                 * kernels and tensor_upload(fmt=8) already agree on */
-                ok = coli_cuda_tensor_upload(&tg, w,      sg, 8, G.D,  G.Ih, dv)
-                  && coli_cuda_tensor_upload(&tu, w+mb,   su, 8, G.D,  G.Ih, dv)
-                  && coli_cuda_tensor_upload(&td, w+2*mb, sd, 8, G.Ih, G.D,  dv);
-            } else if(G.wfmt==1){
-                /* int8, scale per riga: qt_init ha gia' rifiutato il caso raggruppato,
-                 * che questo formato non sa esprimere. */
-                ok = coli_cuda_tensor_upload(&tg, w,      sg, 1, G.D,  G.Ih, dv)
-                  && coli_cuda_tensor_upload(&tu, w+mb,   su, 1, G.D,  G.Ih, dv)
-                  && coli_cuda_tensor_upload(&td, w+2*mb, sd, 1, G.Ih, G.D,  dv);
-            } else if(G.egs){
-                ok = coli_cuda_tensor_upload_g(&tg, w,      sg, 4, G.D,  G.Ih, dv, G.egs)
-                  && coli_cuda_tensor_upload_g(&tu, w+mb,   su, 4, G.D,  G.Ih, dv, G.egs)
-                  && coli_cuda_tensor_upload_g(&td, w+2*mb, sd, 4, G.Ih, G.D,  dv, G.egs);
             } else {
                 /* Formats: fp8 (8) e4m3 bytes + block scales [ceil(O/128), ceil(I/128)];
                  * int8 (1) per-row scales (qt_init refused the grouped case); int4
@@ -1184,7 +1167,8 @@ int qt_init(int nl, int ne, int D, int Ih, int cap, int topk, int expert_gs,
     memset(&G_ar,0,sizeof G_ar);
     if(G.wfmt!=QT_GGUF){
         const char *ae=getenv("QT_ARENA");
-        if(ae && *ae=='1' && !G_trunk_only && coli_cuda_tensor_upload_view(NULL,NULL,NULL,0,0,0,0,0,NULL,0,NULL,0)){
+        /* mxfp4 (7) uploads whole: its scales are bytes, the slot's parts are laid out for floats */
+        if(ae && *ae=='1' && !G_trunk_only && G.wfmt!=7 && coli_cuda_tensor_upload_view(NULL,NULL,NULL,0,0,0,0,0,NULL,0,NULL,0)){
             size_t A=QT_AR_ALIGN, w=(mat_bytes+A-1)/A*A,
                    sgu=(G.sc_gu*sizeof(float)+A-1)/A*A, sd=(G.sc_d*sizeof(float)+A-1)/A*A;
             G_ar.o_w=w; G_ar.o_s[0]=3*w; G_ar.o_s[1]=3*w+sgu; G_ar.o_s[2]=3*w+2*sgu;
