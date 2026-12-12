@@ -53,7 +53,9 @@ static_assert(FP8_BLOCK == 128, "fmt=8 on-disk containers carry ceil(dim/128)-ed
  * coli_cuda_attention_project_ragged. It is allocated on first use so the
  * many uploaded expert tensors that never see a ragged decode do not each
  * carry 28 KiB of empty slots. */
+#ifndef COLI_RAGGED_KV_SLOTS
 #define COLI_RAGGED_KV_SLOTS 512
+#endif
 
 struct RaggedKVEntry {
     const void *key;
@@ -3773,8 +3775,10 @@ extern "C" void coli_cuda_tensor_free(ColiCudaTensor *tensor) {
     }
     if (tensor->weights&&tensor->weights_owned) cudaFree(tensor->weights);
     if (tensor->scales) cudaFree(tensor->scales);
-    for(int i=0;i<tensor->ragged_count;i++)ragged_kv_clear(&tensor->ragged[i]);
-    std::free(tensor->ragged);
+    if (tensor->ragged) {
+        for(int i=0;i<tensor->ragged_count;i++)ragged_kv_clear(&tensor->ragged[i]);
+        std::free(tensor->ragged);
+    }
     std::free(tensor);
 }
 
