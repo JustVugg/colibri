@@ -5035,9 +5035,12 @@ static double rng_next(void) {
 
 /* temperature + top-p nucleus sampling; temp<=0 = greedy (the oracle path) */
 typedef struct { float p; int i; } PI;
+/* ties by index: the candidates above the cutoff then sort exactly as they do inside the full
+ * vocabulary, whatever the qsort, so a seeded draw is the full sort's draw (test_inkling_sample) */
 static int pi_desc(const void *a, const void *b) {
-    float d = ((const PI*)b)->p - ((const PI*)a)->p;
-    return d > 0 ? 1 : d < 0 ? -1 : 0;
+    const PI *x = (const PI *)a, *y = (const PI *)b;
+    if (x->p != y->p) return x->p < y->p ? 1 : -1;
+    return (x->i > y->i) - (x->i < y->i);
 }
 static double ink_nucleus_mass(const PI *rank, int count, double cut, int *kept) {
     double mass = 0;
@@ -5097,15 +5100,9 @@ static int sample_logits_u(const float *logit, int n, float temp, float top_p, d
         sum += p;
     }
     if (m <= 0) { if (c != stack_c) free(c); return best; }
-    if (top_p <= 0.f || top_p >= 1.f) {
-        double r = u_rng * sum, run = 0.0;
-        int pick = c[0].i;
-        for (int i = 0; i < m; i++) { run += c[i].p; if (run >= r) { pick = c[i].i; break; } }
-        if (c != stack_c) free(c);
-        return pick;
-    }
+    /* sorted for every top_p: the draw walks the ranked weights, as the full sort does */
     qsort(c, (size_t)m, sizeof(PI), pi_desc);
-    double cut = top_p * sum;
+    double cut = (top_p > 0.f && top_p < 1.f) ? top_p * sum : sum;
     int k;
     double acc = ink_nucleus_mass(c, m, cut, &k);
     double r = u_rng * acc, run = 0.0;
