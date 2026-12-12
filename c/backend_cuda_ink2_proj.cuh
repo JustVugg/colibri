@@ -2304,6 +2304,10 @@ extern "C" int coli_cuda_ink2_f32_bf16_prep(ColiCudaTensor *t, const float *host
     return 1;
 }
 
+/* the five matrices' split-K partial sums held at once (hcg_part_buf): each matrix splits as hcm_gemm alone would (the
+ * fused bits are its bits), so they grow with the SMs: 52.7 MB at S = 512 on a 170-SM card, at most ~5 x 22 MB there.
+ * 48 MiB refused that card's plan; coli_cuda_ink2_vm_reserved_bytes counts past 32 MiB */
+static constexpr size_t INK2_5MAT_PART_CAP = (size_t)128u << 20;
 extern "C" int coli_cuda_ink2_qkrvag_pf_async(ColiCudaTensor *tq, ColiCudaTensor *tk, ColiCudaTensor *tv,
                                               ColiCudaTensor *tr, ColiCudaTensor *tag,
                                               const float *xq, const float *xk, const float *xv,
@@ -2364,7 +2368,12 @@ extern "C" int coli_cuda_ink2_qkrvag_pf_async(ColiCudaTensor *tq, ColiCudaTensor
             }
         }
         cudaStream_t st = (cudaStream_t)stream;
-        void *scr_i8 = hcg_part_buf(ctx, st, need_i8, 48u << 20);
+        void *scr_i8 = hcg_part_buf(ctx, st, need_i8, INK2_5MAT_PART_CAP);
+        if (!scr_i8 && need_i8 > xi8_tot_b) {   /* split K past the cap (or no memory for it): K whole, still IMMA */
+            need_i8 = xi8_tot_b; sem_t_i8 = 0;
+            for (int j = 0; j < 5; j++) { ns_i8[j] = 1; kc_i8[j] = I; poff_i8[j] = need_i8; }
+            scr_i8 = hcg_part_buf(ctx, st, need_i8, INK2_5MAT_PART_CAP);
+        }
         if (scr_i8) {
             unsigned *sem_b = sem_t_i8 ? ink2_sem_alloc(ctx, sem_t_i8) : nullptr;
             char *xi8_p[3] = {
@@ -2452,7 +2461,7 @@ extern "C" int coli_cuda_ink2_qkrvag_pf_async(ColiCudaTensor *tq, ColiCudaTensor
         }
     }
     cudaStream_t st = (cudaStream_t)stream;
-    void *scr = hcg_part_buf(ctx, st, need, 48u << 20);
+    void *scr = hcg_part_buf(ctx, st, need, INK2_5MAT_PART_CAP);
     if (!scr) return -1;
     unsigned *sem_base = sem_tiles ? ink2_sem_alloc(ctx, sem_tiles) : nullptr;
     __half *xh_p[3] = {
@@ -2607,7 +2616,14 @@ extern "C" int coli_cuda_ink2_qkrvag_f16x_pf_async(ColiCudaTensor *tq, ColiCudaT
             }
         }
         cudaStream_t st = (cudaStream_t)stream;
-        void *scr_i8 = (need_i8 > 0) ? hcg_part_buf(ctx, st, need_i8, 48u << 20) : nullptr;
+        void *scr_i8 = (need_i8 > 0) ? hcg_part_buf(ctx, st, need_i8, INK2_5MAT_PART_CAP) : nullptr;
+        if (need_i8 > xi8_tot_b && !scr_i8) {
+            /* split K's partial sums past the cap (or no memory for them): K whole, no partials, rather than a refusal a
+             * pre-quantized x cannot fall back from (0: the chain lost) */
+            need_i8 = xi8_tot_b; sem_t_i8 = 0;
+            for (int j = 0; j < 5; j++) { ns_i8[j] = 1; kc_i8[j] = I; poff_i8[j] = need_i8; }
+            scr_i8 = need_i8 > 0 ? hcg_part_buf(ctx, st, need_i8, INK2_5MAT_PART_CAP) : nullptr;
+        }
         if (need_i8 == 0 || scr_i8) {
             unsigned *sem_b = sem_t_i8 ? ink2_sem_alloc(ctx, sem_t_i8) : nullptr;
             const char *xi8_p[3];
@@ -2701,7 +2717,7 @@ extern "C" int coli_cuda_ink2_qkrvag_f16x_pf_async(ColiCudaTensor *tq, ColiCudaT
     cudaStream_t st = (cudaStream_t)stream;
     void *scr = nullptr;
     if (need > 0) {
-        scr = hcg_part_buf(ctx, st, need, 48u << 20);
+        scr = hcg_part_buf(ctx, st, need, INK2_5MAT_PART_CAP);
         if (!scr) return -1;
     }
     unsigned *sem_base = sem_tiles ? ink2_sem_alloc(ctx, sem_tiles) : nullptr;
