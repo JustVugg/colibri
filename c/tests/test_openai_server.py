@@ -3148,9 +3148,19 @@ class CapSentinelShimTest(unittest.TestCase):
                         patch("openai_server.subprocess.Popen", return_value=process) as popen:
                     engine = Engine("deepseek_v41", model, env=settings)
                     engine.close()
-                planner.assert_called_once_with(model, ram_gb=expected_ram,
-                                                context=8192, gpu_indices=[])
+                planner.assert_called_once()
+                self.assertEqual(planner.call_args.args, (model,))
+                self.assertEqual(planner.call_args.kwargs["ram_gb"], expected_ram)
+                self.assertEqual(planner.call_args.kwargs["context"], 8192)
+                self.assertEqual(planner.call_args.kwargs["gpu_indices"], [])
+                self.assertEqual(planner.call_args.kwargs["env"]["CTX"], "8192")
                 self.assertEqual(popen.call_args[0][0], ["deepseek_v41", "96"])
+
+        env = {"Q36_KV": "f32", "CTX": "4096"}
+        with patch("resource_plan.build_plan", return_value={
+                "tiers": {"ram": {"cache_slots_per_layer": 42}}}) as planner:
+            self.assertEqual(cap_for_arch("deepseek_v41", None, env, model=model), 42)
+        self.assertIs(planner.call_args.kwargs["env"], env)
 
     def test_qwen_ram_plan_reaches_engine_argv(self):
         # Qwen3.6 and Qwen3.8 read only their argv cap. Without --cap, a tune
@@ -3365,6 +3375,36 @@ class EngineRestartTest(unittest.TestCase):
         server.scheduler.resume()
         self.assertEqual(status(), (200, "ok", None))
 
+    def test_health_and_requests_answer_503_while_the_first_engine_loads(self):
+        server = APIServer(("127.0.0.1", 0), None, "test-model", "secret", 16)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(base + "/health", timeout=2)
+        with caught.exception as error:
+            self.assertEqual((error.code, json.load(error)["status"], error.headers["Retry-After"]),
+                             (503, "loading", "1"))
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(Request(base + "/v1/models", headers={"Authorization": "Bearer secret"}),
+                    timeout=2)
+        with caught.exception as error:
+            self.assertEqual((error.code, json.load(error)["error"]["code"],
+                              error.headers["Retry-After"]), (503, "engine_loading", "1"))
+        request = Request(base + "/v1/chat/completions", method="POST",
+                          data=json.dumps({"model": "test-model",
+                                           "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                          headers={"Authorization": "Bearer secret",
+                                   "Content-Type": "application/json"})
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(request, timeout=2)
+        with caught.exception as error:
+            self.assertEqual((error.code, json.load(error)["error"]["code"],
+                              error.headers["Retry-After"]), (503, "engine_loading", "1"))
+
     def _server(self, engine):
         server = APIServer(("127.0.0.1", 0), engine, "test-model", "secret", 16)
         self.addCleanup(server.server_close)
@@ -3561,6 +3601,63 @@ class EngineRestartTest(unittest.TestCase):
         finally:
             process.kill()
             engine.close()
+
+    def test_stalled_engine_is_reaped_only_when_its_stdout_closes(self):
+        """The OMP re-exec outlives the launcher process and keeps the pipe: until the
+        reader sees EOF the old engine still holds its RAM and VRAM, so no replacement."""
+        process = FakeProcess(lambda process, frame: None)
+        with patch("openai_server.subprocess.Popen", return_value=process):
+            engine = Engine("olmoe", "model")
+
+        def launcher_only():
+            process.returncode = 0          # the launcher is gone, its child is not
+        try:
+            with patch.object(process, "kill", side_effect=launcher_only), \
+                 patch("openai_server._ENGINE_REAP_S", 0.05):
+                self.assertFalse(engine.abort_stalled("stalled"))
+                self.assertTrue(engine.dispatcher.is_alive())
+                process.stdout.close()      # the job closed: the child dies, EOF
+                self.assertTrue(engine.abort_stalled("stalled"))
+            self.assertFalse(engine.dispatcher.is_alive())
+        finally:
+            process.stdout.close()
+            engine.close()
+
+    def test_engine_alive_follows_the_reader_not_the_launcher(self):
+        process = FakeProcess(lambda process, frame: None)
+        with patch("openai_server.subprocess.Popen", return_value=process):
+            engine = Engine("olmoe", "model")
+        try:
+            process.returncode = 0          # the launcher exited, its re-exec still writes
+            self.assertTrue(engine.alive)
+            process.stdout.close()
+            engine.dispatcher.join(timeout=2)
+            self.assertFalse(engine.alive)
+        finally:
+            engine.close()
+
+    def test_restart_waits_for_admitted_calls_before_the_swap(self):
+        dead = _DeadableEngine("old")
+        server = self._server(dead)
+        fresh = _DeadableEngine("replacement")
+        stopping = threading.Event()
+        lease = server.scheduler.admit()
+        lease.__enter__()                   # a call admitted on the old engine
+        dead.alive = False
+        watcher = threading.Thread(target=openai_server.keep_engine,
+            args=(server, lambda: fresh, stopping, 0.01, (0.01, 0.02), 0.01), daemon=True)
+        watcher.start()
+        try:
+            time.sleep(0.2)
+            self.assertIs(server.engine, dead)   # its finally has not run yet
+            lease.__exit__(None, None, None)
+            deadline = time.monotonic() + 2
+            while server.engine is not fresh and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIs(server.engine, fresh)
+        finally:
+            stopping.set()
+            watcher.join(timeout=2)
 
     def test_stall_timeout_counts_from_the_requests_last_frame(self):
         process = FakeProcess(lambda process, frame: None)
@@ -8939,6 +9036,23 @@ class EngineCapsTest(unittest.TestCase):
                     engine.close()
 
 
+    def test_caps_ctx_lowers_the_context_limit_and_max_tokens(self):
+        def limits(line, max_tokens=1024):
+            process = FakeProcess(lambda _process, _frame: None)
+            process.stdout = BlockingStream(READY + line + b"STAT 0 0 0 0\n")
+            with patch("openai_server.ARCH", "qwen38"), \
+                 patch("openai_server.chat_context_env", return_value=4096), \
+                 patch("openai_server.subprocess.Popen", return_value=process):
+                engine = Engine("qwen38", "model", max_tokens=max_tokens)
+            engine.close()
+            return engine.context_limit, engine.max_tokens
+        self.assertEqual(limits(b""), (4096, 1024))
+        self.assertEqual(limits(b"CAPS vision=0 ctx=99999\n"), (4096, 1024))   # never raised
+        self.assertEqual(limits(b"CAPS vision=0 ctx=2048\n"), (2048, 1024))
+        self.assertEqual(limits(b"CAPS ctx=512\n"), (512, 512))   # no turn outgrows it
+        self.assertEqual(limits(b"CAPS ctx=bad\n"), (4096, 1024))
+
+
 class EngineLoadFailTest(unittest.TestCase):
     """An engine that cannot load says `LOAD_FAIL kind=<kind> <detail>` and exits
     before READY; the gateway raises the kind, not "exited unexpectedly"."""
@@ -9128,6 +9242,29 @@ class ServedModalityTest(unittest.TestCase):
                     "messages": [{"role": "user", "content": "hello"}]}) as response:
                 self.assertEqual(response.status, 200)
             self.assertEqual(len(engine.calls), 1)
+
+
+class ReleaseEngineJobTest(unittest.TestCase):
+    def test_no_job_or_other_platform_is_a_no_op(self):
+        engine = type("E", (), {})()
+        openai_server._release_engine_job(engine)        # no _win_job attribute
+        engine._win_job = 1234
+        with patch.object(openai_server.sys, "platform", "linux"):
+            openai_server._release_engine_job(engine)
+        self.assertEqual(engine._win_job, 1234)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows job objects")
+    def test_closes_the_job_handle_once(self):
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        engine = type("E", (), {})()
+        engine._win_job = k32.CreateJobObjectW(None, None)
+        self.assertTrue(engine._win_job)
+        openai_server._release_engine_job(engine)
+        self.assertIsNone(engine._win_job)
+        openai_server._release_engine_job(engine)        # second call: nothing left to close
 
 
 if __name__ == "__main__":

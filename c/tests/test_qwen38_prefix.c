@@ -46,7 +46,7 @@ int main(void){
     m.c.ple_convk=3;m.c.ngram_size=1;m.c.is_attn=calloc(2,1);CHECK(m.c.is_attn);
     m.c.is_attn[1]=1;
     m.DN_rec=calloc(2,sizeof(float*));m.DN_conv=calloc(2,sizeof(float*));
-    m.K=calloc(2,sizeof(float*));m.V=calloc(2,sizeof(float*));m.IK=calloc(2,sizeof(float*));
+    m.K=calloc(2,sizeof(void*));m.V=calloc(2,sizeof(void*));m.IK=calloc(2,sizeof(float*));
     CHECK(m.DN_rec&&m.DN_conv&&m.K&&m.V&&m.IK);
     m.DN_rec[0]=calloc(4,sizeof(float));m.DN_conv[0]=calloc(4,sizeof(float));
     m.PLE_conv_state=calloc(4,sizeof(float));m.ple_history=calloc(2,sizeof(int64_t));

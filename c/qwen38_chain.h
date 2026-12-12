@@ -1171,6 +1171,7 @@ static int q38c_deltanet(Q38Chain *ch, Model *m, Layer *l, int i, int n, int c0,
 /* the n-gram rows of n tokens, in order, as q38_ple fills them (history and the verify's snapshot) */
 static void q38c_ple_rows(Model *m, const int *ids, int c0, int n, float *emb) {
     Cfg *c = &m->c; int E = c->ngram_heads * c->ngram_head_dim;
+    q38_pla_need(m, c0 + n);   /* Q38_PLE_AHEAD: the chunk's rows from the thread, waited for here */
     for (int r = 0; r < n; r++) {
         int s = c0 + r; float *e = emb + (size_t)r * E;
         Q38Seq *q = m->mux_rows ? m->mux_rows[s].seq : NULL;   /* a multiplexed step: each row its own conversation's history */
@@ -1193,6 +1194,7 @@ static void q38c_ple_rows(Model *m, const int *ids, int c0, int n, float *emb) {
             m->snap_ple_history_len[s] = m->ple_history_len;
         }
     }
+    q38_ple_trace_rows("PLEC", c0, n, emb, (size_t)n * E);
 }
 /* ns as q38c_deltanet's: the copies of the PLE ring after rows 0..ns-1 go to the ring
  * buffer's slots ple_slot[1+c0+r]. The convolution reads a row's gate and norm outputs
@@ -1257,6 +1259,7 @@ static void q38c_kv_down(Q38Chain *ch, Model *m, int i, int n, int pb) {
         }
         memcpy(m->IK[i] + (size_t)(pb + s) * ID, kv + 2 * (size_t)ch->rows * kvo + (size_t)s * ID, ID * sizeof(float));
     }
+    q38_qsa_pk_drop_from(m->qsa_pk, c->layers, pb, c->idx_ratio);
 }
 
 /* ---- the routed experts in the frame (vk_dmoe.h) ---------------------------------------
@@ -1307,7 +1310,7 @@ static int q38c_pc_take(Q38Chain *ch, Model *m, int S, int rows) {
 }
 static int q38c_dmoe(Q38Chain *ch, Model *m, int rows, int S) {
     Cfg *c = &m->c;
-    if (ch->d || c->experts <= 0 || rt_fp || qt_ready()) return 0;
+    if (ch->d || c->experts <= 0 || rt_fp || qt_ready() || g_q38_mask) return 0;   /* the device's top-k knows no Q38_EXPERT_MASK */
     ch->dm.big = 1;   /* a prompt chunk too: a GGUF's experts and ours through the grouped GEMMs */
     ch->dm.pc_prompt = 0;
     int ok = vkc_dmoe_prepare(&ch->dm, ch->lo, ch->nl, c->experts, c->topk, c->hidden, c->inter, rows);
@@ -1427,7 +1430,7 @@ static int q38c_lm_layers(Model *m, Q38Chain *ch, const int *ids, int S, int pos
                 }
                 double t0 = now_s();
                 ok = ok && vkc_submit(1);
-                m->timers.seconds[Q38_TM_DENSE_MATMUL] += now_s() - t0;
+                m->timers.seconds[Q38_TM_DEV_WAIT] += now_s() - t0;
                 if (!ok) return -1;
                 if (want_streams && i == hi - 1) memcpy(hyper_h + (size_t)c0 * W, vkc_ptr(ch->hypd), (size_t)n * W * 4);   /* the frame is done */
                 if (dl) q38c_dmoe_done(ch, m, i, i + 1, n, pb);
@@ -1964,7 +1967,7 @@ static int q38c_forward_seg(Model *m, Q38Chain *ch, const int *ids, int S, int p
             ok = ok && vkc_submit(0);
             if (ok) vkt_stream_prefetch(i, n);
             ok = ok && vkc_finish();
-            m->timers.seconds[Q38_TM_DENSE_MATMUL] += now_s() - t0;
+            m->timers.seconds[Q38_TM_DEV_WAIT] += now_s() - t0;
             if (!ok) break;
             if (dmoe) q38c_dmoe_done(ch, m, from, i, n, pb);   /* the layers before it in this frame */
             from = i + 1; prev_dev = 0;
@@ -1993,7 +1996,7 @@ static int q38c_forward_seg(Model *m, Q38Chain *ch, const int *ids, int S, int p
         }
         double t0 = now_s();
         ok = ok && vkc_submit(1);
-        m->timers.seconds[Q38_TM_DENSE_MATMUL] += now_s() - t0;
+        m->timers.seconds[Q38_TM_DEV_WAIT] += now_s() - t0;
         if (!ok) goto lost;
         if (dmoe) q38c_dmoe_done(ch, m, from, hi, n, pb);
         if (want_streams) memcpy(hyper_h + (size_t)c0 * W, vkc_ptr(ch->hypd), (size_t)n * W * 4);

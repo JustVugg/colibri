@@ -76,7 +76,7 @@ class V4PeerInitSourceTest(unittest.TestCase):
         self.assertIn("peer query %d -> %d unavailable", init)
         self.assertIn("peer access %d -> %d unavailable", init)
         # the slot's device is known before its first resource is created
-        self.assertLess(init.index("g[i].id=dev[i];"), init.index("cudaStreamCreateWithFlags"))
+        self.assertLess(init.index("g[i].id=dev[i];"), init.index("cudaStreamCreateWithPriority"))
         fail = function_body(self.backend, "static int init_fail(", "return 0;}")
         # release, then drop every context but dev[0]'s (the retry's), then
         # clear the last error the release and the resets may have set

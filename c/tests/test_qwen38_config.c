@@ -129,6 +129,18 @@ static int expect_reference_failure(const char *document){
     int status=0;CHECK(waitpid(child,&status,0)==child);
     CHECK(WIFEXITED(status)&&WEXITSTATUS(status)!=0);return 0;
 }
+
+/* q38_context_total refuses (exits) past min(max_position_embeddings, QWEN38_ATTN_MAX_CTX) */
+static int expect_context_refused(int max_positions,int prompt,int fresh){
+    pid_t child=fork();CHECK(child>=0);
+    if(!child){
+        FILE *sink=fopen("/dev/null","wb");if(sink)dup2(fileno(sink),2);
+        Cfg config;memset(&config,0,sizeof config);config.max_positions=max_positions;
+        (void)q38_context_total(&config,prompt,fresh,"test");_exit(0);
+    }
+    int status=0;CHECK(waitpid(child,&status,0)==child);
+    CHECK(WIFEXITED(status)&&WEXITSTATUS(status)!=0);return 0;
+}
 #endif
 
 int main(void){
@@ -140,6 +152,12 @@ int main(void){
     CHECK(valid_config()==0);
     Cfg config;q38_load_cfg(&config,directory);q38_validate_cfg(&config);
     CHECK(config.rotary_dim==2);free(config.is_attn);
+    /* the context: the model's own bound (128 here), the engine's ceiling above a larger one */
+    CHECK(config.max_positions==128&&q38_context_total(&config,100,28,"test")==128);
+    {
+        Cfg big;memset(&big,0,sizeof big);big.max_positions=1<<21;
+        CHECK(q38_context_total(&big,QWEN38_ATTN_MAX_CTX-1,1,"test")==QWEN38_ATTN_MAX_CTX);
+    }
     /* Qwen4-35B-A3B: qwen4_moe_text + 1M context (1048576) + tokenizer-compat/tokenizer.json + ignore_merges */
     {
         char path[256]; snprintf(path,sizeof path,"%s/config.json",directory);
@@ -232,6 +250,9 @@ int main(void){
     CHECK(expect_vl_failure("2048","[11,11,10]","false")==0);  /* sectioned layout */
     CHECK(expect_vl_failure("2048","[11,11]","true")==0);      /* malformed, with a tower to rotate */
     CHECK(expect_vl_failure("2048","[11,11,-1]","true")==0);
+    CHECK(expect_context_refused(128,100,29)==0);
+    CHECK(expect_context_refused(262144,262144,262144)==0);   /* a 262144-position model takes no 512k request */
+    CHECK(expect_context_refused(1<<21,QWEN38_ATTN_MAX_CTX,1)==0);
     CHECK(expect_reference_failure("{}")==0);
     CHECK(expect_reference_failure("{\"schema_version\":\"2\",\"final_logits\":[0]}")==0);
     CHECK(expect_reference_failure("{\"schema_version\":1.5,\"final_logits\":[0]}")==0);

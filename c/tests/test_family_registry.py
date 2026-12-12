@@ -373,6 +373,17 @@ class FamilyRegistryTest(unittest.TestCase):
         ok = type("R", (), {"descriptor": family, "family_config": exact, "model_dir": "."})()
         self.assertEqual(planner_geometry(ok, 32).configured_experts, 512)
 
+    def test_qwen38_context_within_max_position_embeddings(self):
+        text = dict(_qwen4_exp_text(), rope_parameters={"partial_rotary_factor": 0.25}, max_position_embeddings=524288)
+        family = _build_registry(FAMILIES)[1]["qwen4_exp_text"]
+        self.assertEqual(family.limits.max_context, 1048576)
+        R = lambda cfg: type("R", (), {"descriptor": family, "family_config": cfg, "model_dir": "."})()
+        self.assertGreater(planner_geometry(R(text), 524288).context_state_bytes, 0)
+        with self.assertRaisesRegex(ValueError, "exceeds max_position_embeddings"):
+            planner_geometry(R(dict(text, max_position_embeddings=262144)), 524288)
+        with self.assertRaisesRegex(ValueError, "native engine limits"):
+            planner_geometry(R(dict(text, max_position_embeddings=2097152)), 32)
+
     def test_qwen4_indexed_attention_counts_as_qsa_layer(self):
         # transformers > 5.16.1 saves the QSA layers as indexed_attention.
         family = _build_registry(FAMILIES)[1]["qwen4_exp_text"]
@@ -1109,6 +1120,33 @@ class FamilyRegistryTest(unittest.TestCase):
         self.assertEqual(geometry.context_state_bytes, 0)
         self.assertEqual(geometry.fixed_state_bytes, 4 * 8 * 32 * 4)
 
+    def test_dsv41_geometry_workspace_is_bounded_by_prompt_segment(self):
+        config = {
+            "model_type": "deepseek_v41",
+            "text_config": {
+                "model_type": "deepseek_v41_text",
+                "num_hidden_layers": 40,
+                "n_routed_experts": 384,
+                "hidden_size": 5120,
+                "head_dim": 512,
+                "sliding_window": 128,
+                "index_head_dim": 128,
+                "hc_mult": 4,
+                "compress_ratios": [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0],
+                "kv_source_layer_ids": [2, 8, 14, 20],
+            },
+        }
+        by_id, _ = _build_registry(FAMILIES)
+        family = by_id["deepseek_v41"]
+        resolved = type("R", (), {"descriptor": family, "family_config": config,
+                                   "model_dir": "."})()
+        seg = planner_geometry(resolved, 16384)
+        full = planner_geometry(resolved, 262144)
+        self.assertEqual(full.workspace_bytes, seg.workspace_bytes)
+        self.assertLess(full.workspace_bytes, 4_000_000_000)
+        with mock.patch.dict("os.environ", {"COLI_PROMPT_SEGMENT": "4096"}):
+            self.assertLess(planner_geometry(resolved, 262144).workspace_bytes, full.workspace_bytes)
+
     def test_cli_and_gateway_dispatch_follow_the_registry(self):
         import openai_server
         from importlib.machinery import SourceFileLoader
@@ -1193,6 +1231,7 @@ class FamilyRegistryTest(unittest.TestCase):
             # A decision model answers questions; it has no prompt to replay.
             "laya": "hello {world}",
             "gliner_decide": "hello {world}",
+            "nemotron_h": "hello {world}",
         }
         self.assertEqual(
             {family.id: tuning_replay_prompt(family, prompt) for family in FAMILIES},

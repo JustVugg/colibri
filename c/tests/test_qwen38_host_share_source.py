@@ -72,6 +72,8 @@ class Qwen38HostShareSourceTest(unittest.TestCase):
         self.assertEqual(self.h.count("q38cc_dm_route(ch, m, l, i, n, v, NULL, 0, NULL)"), 2)
         # the forward posts nothing to the pool's server itself any more: the route does
         self.assertEqual(len(re.findall(r"q38cc_srv_post\(sv, i, n,", self.h)), 1)
+        # the layer after a share the thread serves stays op by op, as after one the recording thread serves
+        self.assertIn("!pend_v && !hs_used && (!pending || routed == ch->dm_y)", self.h)
 
     def test_the_forward_serves_only_what_nobody_took(self):
         h = self.h

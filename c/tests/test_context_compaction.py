@@ -160,20 +160,21 @@ class ChatContextTest(unittest.TestCase):
         self.assertEqual(gateway.chat_context_env(env, family, self.model), 12000)
 
     def test_a_cache_the_plan_sizes_keeps_room_for_the_prompt(self):
-        # V4.1's state is 6.4 KB a token, its prompt's workspace 200 KB: the state alone
-        # took 131072 tokens on 16 GB and 262144 on 64 GB, where the plan then reserved
-        # 53.7 GB of workspace and gave the expert cache no slot (the server refused to
-        # start). Counted together: 16384 (3.5 GB), 65536 (13.8 GB of a quarter of 64 GB),
-        # and 131072 (27.7 GB, a tenth) only from 277 GB.
+        # V4.1's state is 6.4 KB a token, its segmented prompt workspace ~3.4 GB (16384 rows):
+        # 8 GB leaves < 3.4 GB + state, 16-32 GB hold 65536 (quarter share), 48 GB holds 131072
+        # (tenth share), and 64 GB holds 262144 (1.6 GB state + 3.4 GB workspace < 6.4 GB).
         (Path(self.tmp.name) / "config.json").write_text(json.dumps(DSV41_FLASH_CONFIG))
-        for available, expected in ((8 * GB, None), (16 * GB, 16384), (64 * GB, 65536),
-                                    (256 * GB, 65536), (512 * GB, 131072),
-                                    (1024 * GB, 262144)):
+        for available, expected in ((8 * GB, None), (16 * GB, 65536),
+                                    (32 * GB, 65536), (48 * GB, 131072),
+                                    (64 * GB, 262144)):
             with self.subTest(gb=available / GB):
                 context, why = chat_context(self.model, {}, available=available)
                 self.assertEqual(context, expected)
                 if context:
                     self.assertIn("GB of prompt workspace", why)
+        with patch.dict("os.environ", {"COLI_PROMPT_SEGMENT": "4096"}):
+            context, _ = chat_context(self.model, {}, available=8 * GB)
+            self.assertEqual(context, 65536)
 
 
 

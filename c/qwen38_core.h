@@ -1,5 +1,6 @@
 #include "qwen36_tier.h"   /* CUDA VRAM expert tier, shared with qwen36; CPU-only builds get the inline no-op stubs */
 #ifdef COLI_CUDA
+#include "backend_cuda.h"   /* coli_cuda_copy_async, coli_cuda_pipe_upload/sync, coli_cuda_host_register */
 #include "cuda_chain.h"     /* cc_moe_block_type: the GGUF types the tier's groups compute; the backend's block formats */
 #endif
 #include "vk_tier.h"       /* Vulkan routed-expert tier (COLI_VULKAN=1); builds without VK=1 get inline no-op stubs */
@@ -18,14 +19,18 @@
 #include "kv16.h"         /* Q38_KV=f16: K and V rounded to float16 (q38_kv16) */
 #include "prompt_break.h"   /* a served prompt that a STOP or CANCEL stops between two layers */
 #include "spec_draft.h"   /* prompt-lookup drafts and the gate that decides when drafting pays */
+#include "spec_exact.h"   /* sampled requests: MTP drafts drawn from the head, kept by min(1, p/q) */
+static double q38_rand01(void) { return (double)rand() / ((double)RAND_MAX + 1.0); }
 #include "draft_vocab.h"  /* the tokens the MTP head scores for a draft (Q38_MTP_VOCAB) */
 #include "expert_ffn.h"   /* the int4-g64 routed experts (experts-int4g64/ sidecar) run through its f32 kernel */
+#include "spin_pool.h"     /* the decode step's small matmuls on a spinning team (MinGW libgomp: ~30-120 us a region) */
 #include "fma_compat.h"   /* coli_fmaf: fmaf where the CPU fuses, else a vectorizable exact product (#2606) */
 #include "int2_g32.h"     /* the int2-g32 routed experts (experts-int2g32/ sidecar) */
 #include "lowbit_g16.h"   /* the int2-g16 and int3-g16 routed experts (experts-int2g16/, experts-int3g16/) */
 #include "vq2_g32.h"     /* the vq2 routed experts: two-stage vector codes (experts-vq2g32/) */
 #include "vq1_g64.h"     /* the vq1 routed experts: 16-dim vector codes at ~1.3 bits (experts-vq1g64/) */
 #include "gguf.h"         /* SNAP = a tools/gguf_import.py directory: llama.cpp's qwen4exp GGUF, read in place */
+#include "q38_trunk_cache.h" /* Q38_TRUNK_CACHE: pre-quantized int8 trunk binary cache */
 #include <pthread.h>   /* q38_ehit_mark publishes the lazy HITS table under a lock */
 #ifdef Q38_METAL
 #include "qwen38_metal.h" /* COLI_METAL=1: the prompt's GGUF matrix products and routed experts on the Apple GPU */
@@ -51,7 +56,7 @@ static int g_vk_dense = 1;  /* COLI_VK_DENSE=0: the trunk stays on the CPU, the 
 /* A speculative verify's rows: the picked token and up to five drafts (three from the
  * MTP head, five from prompt lookup). A rejection after row k restores the state the
  * verify copied after that row: one copy slot per row but the last. */
-#define Q38_SPEC_ROWS 8
+#define Q38_SPEC_ROWS 12
 #define Q38_SPEC_SNAPS (Q38_SPEC_ROWS - 1)
 #define Q38_PREFILL_WORKSPACE_BYTES (64u << 20)
 
@@ -155,6 +160,8 @@ typedef struct {
     const Vq2Books *vqb;           /* Q38_WEIGHT_VQ2: the sidecar's codebooks (borrowed) */
     const Vq1Books *vq1b;          /* Q38_WEIGHT_VQ1: the sidecar's codebooks (borrowed) */
     void *cc;                      /* COLI_CUDA_CHAIN: the chain's own device copy of a matrix the tier did not place (qwen38_cuda_chain.h) */
+    const char *src;               /* its tensor's name (the shard index owns it): to read a dropped host copy back */
+    int q8_gone;                   /* COLI_CUDA_CHAIN: the card holds the int8 rows alone (q38_trunk_card_only) */
 } Q38Weight;
 
 typedef struct { float *norm; Q38Weight down, up, inject; } GatedResidual;
@@ -178,6 +185,8 @@ typedef enum {
     Q38_TM_DN_RECUR,               /* inside deltanet: conv, recurrence, gated norm (no weights) */
     Q38_TM_DN_SNAP,                /* inside deltanet: a verify's per-row state copies */
     Q38_TM_LM_DRAFT,               /* the MTP head's lm-head (its drafts), apart from lm-head */
+    Q38_TM_DEV_WAIT,               /* the CUDA or Vulkan chain waiting for its device frames (not a CPU matmul) */
+    Q38_TM_TIER_IO,                /* the VRAM tier from the host: qt_issue, qt_take (waits for its experts), qt_note */
     Q38_TM_COUNT
 } Q38Timer;
 
@@ -254,6 +263,10 @@ typedef enum {
  * here, and q38_seq_swap trades the two sets of pointers. A multiplexed decode
  * step (q38_forward_rows) parks every conversation here and reads each row's
  * from its Q38Row. */
+/* Q38_QSA_PK: one attention layer's pooled index keys (q38_qsa_pk_sync), block
+ * b = rows b*R..b*R+R-1 of the IK rows `ik` pooled, normed and roped exactly
+ * as the ranking pools them. len blocks valid, cap allocated. */
+typedef struct { const float *ik; float *pk; int len, cap; } Q38PkCache;
 /* The host's K and V caches (the Model's, a Q38Seq's, a park's, a segment session's): halves where q38_kv16
  * rounds them where they are made (a value rounded to float16 is a half exactly: the same values in half the
  * RAM), floats with Q38_KV=f32. Opaque, so that no row is read as floats by mistake: q38_kv_put, q38_kv_get,
@@ -262,6 +275,7 @@ typedef struct Q38Kv Q38Kv;
 typedef struct Q38Seq {
     Q38Kv **K, **V;
     float **IK, **DN_rec, **DN_conv;
+    Q38PkCache *qsa_pk;   /* Q38_QSA_PK: c.layers+1 entries, allocated at first use; NULL = none yet */
     int kv_len;
     kv_prefix kvp;
     int64_t *ple_history;
@@ -295,6 +309,7 @@ typedef struct {
     uint8_t *dn_dev_fresh, *dn_host_stale; int dn_dev;
     Q38Kv **K, **V;                    /* halves or floats (Q38Kv, q38_kv16) */
     float **IK;
+    Q38PkCache *qsa_pk;   /* Q38_QSA_PK: the pooled index keys of IK, c.layers+1 entries (q38_qsa_pk_sync) */
     int kv_len, kv_cap, max_t;
     kv_prefix kvp; /* token identity of the live attention rows, not a snapshot */
     st_tensor *ple_parts[Q38_MAX_PLE_PARTS];
@@ -321,6 +336,12 @@ typedef struct {
     /* PLE prefetto: le righe gia' lette per il chunk in corso, o NULL. */
     float *ple_pref; int ple_pref_rows;
     int *greedy_out, greedy_done;  /* a greedy verify's or step's argmax per logit row, the CUDA chain's (q38cc_greedy_ok): no logits then */
+    int card_want, card_done;      /* Q38_GPU_SAMPLE: nucleus candidates on the card (q38cc_sample_ok): no logits down */
+    float card_temp, card_topp;
+    float pen_pres, pen_rep;       /* Q38_PRESENCE_PENALTY / Q38_REPEAT_PENALTY for current turn */
+    int pen_win, pen_n, pen_ring_pos, pen_ring_len;
+    int *pen_ring, *pen_ids;       /* recent generated tokens + deduplicated unique token IDs */
+    uint32_t *pen_seen; uint32_t pen_stamp;
     Q38Vision vis;
     int vis_ready;
     float *vis_rows;
@@ -396,6 +417,10 @@ static void q38_pf_mark(const char *what, int a, int b) {
     fprintf(stderr, "[pf] %8.1f ms  %s %d %d\n", (now_s() - g_q38_pf_t0) * 1e3, what, a, b);
 }
 
+/* Q38_PF_PROF=1: where a prompt's wall time goes, a line per piece on stderr */
+static int q38_pfprof(void) { static int on = -1; if (on < 0) { const char *e = getenv("Q38_PF_PROF"); on = e && *e == '1'; } return on; }
+#define Q38_PFP(...) do { if (q38_pfprof()) { fprintf(stderr, "[pfprof] " __VA_ARGS__); } } while (0)
+
 static inline void q38_tm_add(Model *m,Q38Timer timer,double started) {
     m->timers.seconds[timer] += now_s() - started;
 }
@@ -412,18 +437,65 @@ static double rss_gb(void) { return compat_rss_gb(); }
 
 static inline float *falloc(int64_t n) { return coli_falloc(n); }
 
-/* W is row-major [O,I], y=x@W^T. */
-static void q38_matmul(float *y, const float *x, const float *W, int S, int I, int O) {
-    #pragma omp parallel for schedule(static)
-    for (int o = 0; o < O; o++) {
-        const float *w = W + (int64_t)o * I;
+/* K and V in float16 (kv16.h): the CPU's rows, the CUDA and Vulkan chains' (CC_EW_F16,
+ * VKC_EW_F16) all hold the same rounded values. When q38_kv16() is active, the host's K and V
+ * banks store float16 (uint16_t, 2 bytes an element: half the K/V host RAM and half the CPU
+ * attention reads) and the CUDA chain's mirrors store halves when the backend supports it.
+ * Q38_KV=f32 keeps float32, f16 uses float16; unset, a served model uses float16 and an argv
+ * run (its .json references are float32) uses float32. The index keys stay float32: they
+ * choose the positions. */
+static int g_q38_kv16=-1;
+static inline int q38_kv16(void){
+    if(g_q38_kv16<0){
+        const char *e=getenv("Q38_KV"),*s=getenv("SERVE");
+        g_q38_kv16=e&&*e?strcmp(e,"f32")!=0:(s&&s[0]=='1');
+    }
+    return g_q38_kv16;
+}
+/* the host's K/V caches (Q38Kv): a half an element where q38_kv16 rounds, a float otherwise */
+static inline size_t q38_kv_es(void){return q38_kv16()?sizeof(uint16_t):sizeof(float);}
+static inline Q38Kv *q38_kv_alloc(size_t n){return n>SIZE_MAX/sizeof(float)?NULL:(Q38Kv*)malloc(n*q38_kv_es());}
+static inline void *q38_kv_at(Q38Kv *b,size_t i){return (char*)b+i*q38_kv_es();}
+static inline const void *q38_kv_cat(const Q38Kv *b,size_t i){return (const char*)b+i*q38_kv_es();}
+/* n floats in at element i: rounded to halves where the cache holds them (exact: they are float16's already) */
+static inline void q38_kv_put(Q38Kv *b,size_t i,const float *src,size_t n){
+    if(q38_kv16())kv16_pack((uint16_t*)b+i,src,(int64_t)n);else memcpy((float*)b+i,src,n*sizeof(float));
+}
+static inline void q38_kv_get(float *dst,const Q38Kv *b,size_t i,size_t n){
+    if(q38_kv16())kv16_unpack(dst,(const uint16_t*)b+i,(int64_t)n);else memcpy(dst,(const float*)b+i,n*sizeof(float));
+}
+/* n elements at i as floats: in place for a cache of floats, else widened into tmp (n floats) */
+static inline const float *q38_kv_row(const Q38Kv *b,size_t i,size_t n,float *tmp){
+    if(!q38_kv16())return (const float*)b+i;
+    kv16_unpack(tmp,(const uint16_t*)b+i,(int64_t)n);
+    return tmp;
+}
+
+/* The small F32 and BF16 matrices the int8 trunk leaves (the hyper-connection inject and
+ * DeltaNet gate projections, a few thousand multiply-adds a token each): under Q38_MM_INLINE
+ * multiply-adds on the caller (a dispatch costs more than the work), larger ones on the
+ * spinning team. Every row keeps its arithmetic: the same bits. */
+#define Q38_MM_INLINE (1<<17)
+typedef struct { float *y; const float *x; const void *W; int S,I,O; } Q38FMM;
+static void q38_fmm(SpFn fn, float *y, const float *x, const void *W, int S, int I, int O) {
+    Q38FMM mm = {y, x, W, S, I, O};
+    if ((int64_t)S * I * O < Q38_MM_INLINE) fn(&mm, 0, O); else sp_for(O, fn, &mm);
+}
+static void q38_f32_rows(void *ctx, int lo, int hi) {
+    const Q38FMM *mm = (const Q38FMM*)ctx; const int S = mm->S, I = mm->I, O = mm->O;
+    for (int o = lo; o < hi; o++) {
+        const float *w = (const float*)mm->W + (int64_t)o * I;
         for (int s = 0; s < S; s++) {
-            const float *xs = x + (int64_t)s * I;
+            const float *xs = mm->x + (int64_t)s * I;
             float a = 0.f;
             for (int i = 0; i < I; i++) a += xs[i] * w[i];
-            y[(int64_t)s * O + o] = a;
+            mm->y[(int64_t)s * O + o] = a;
         }
     }
+}
+/* W is row-major [O,I], y=x@W^T. */
+static void q38_matmul(float *y, const float *x, const float *W, int S, int I, int O) {
+    q38_fmm(q38_f32_rows, y, x, W, S, I, O);
 }
 
 static void q38_weight_free(Q38Weight *weight) {
@@ -517,10 +589,10 @@ static inline __attribute__((always_inline)) void q38_bf16_rows(float *y,int ys,
     }
 }
 #endif
-static void q38_matmul_bf16(float *y,const float *x,const uint16_t *W,
-                            int S,int I,int O) {
-    #pragma omp parallel for schedule(static)
-    for(int o=0;o<O;o++){
+static void q38_bf16_mm_rows(void *ctx,int lo,int hi) {
+    const Q38FMM *mm=(const Q38FMM*)ctx; float *y=mm->y; const float *x=mm->x; const uint16_t *W=(const uint16_t*)mm->W;
+    const int S=mm->S,I=mm->I,O=mm->O;
+    for(int o=lo;o<hi;o++){
         const uint16_t *w=W+(int64_t)o*I;
 #if defined(__AVX2__)&&defined(__FMA__)
         for(int s0=0;s0<S;s0+=4){
@@ -541,6 +613,10 @@ static void q38_matmul_bf16(float *y,const float *x,const uint16_t *W,
 #endif
     }
 }
+static void q38_matmul_bf16(float *y,const float *x,const uint16_t *W,
+                            int S,int I,int O) {
+    q38_fmm(q38_bf16_mm_rows,y,x,W,S,I,O);
+}
 
 /* The routed experts as the checkpoint ships them: e4m3 bytes with one f32
  * scale per 128x128 block. quant.h's matmul_fp8 decodes every byte through a
@@ -557,13 +633,44 @@ static int q38_fp8_vector_on(void) {
     if(v<0){ const char *e=getenv("Q38_FP8_KERNEL"); v=!(e&&!strcmp(e,"scalar")); }
     return v;
 }
+/* a matmul's arguments for its row-range kernel on the spinning team (sp_for) */
+typedef struct { float *y; const float *x; const uint8_t *q8; const float *bscale; int S,I,O; const float **xr; const uint8_t *e8; } Q38MM;
 #ifdef __AVX2__
 #define Q38_FP8_ROWS 8
-static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
-                               const float *bscale,int S,int I,int O) {
+/* Sixteen e4m3 bytes through F16C (x86-64-v3): ((b<<8)&0x8000)|((b<<7)&0x3F80) is the
+ * float16 whose value is the e4m3 value times 2^-8, subnormals included (both formats'
+ * subnormals are the same fractions of their smallest normal), and vcvtph2ps widens it
+ * in hardware; the exact multiply by 2^8 gives e4m3_decode8's floats. Half its integer
+ * work per weight, and no f32 subnormal into a multiply (e4m3_decode8's 2^120 scaling of a
+ * subnormal byte is a microcode assist on Intel cores). The NaN bytes (0x7F/0xFF) would
+ * come out finite: a block holding one takes e4m3_decode8 (q38_fp8_nan_free). */
+static inline void q38_e4m3_f16c16(const uint8_t *p,__m256 *lo,__m256 *hi) {
+#ifndef __F16C__
+    *lo=e4m3_decode8(p); *hi=e4m3_decode8(p+8);   /* an AVX2 build without -mf16c: the same floats */
+#else
+    __m256i b=_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)p));
+    __m256i h=_mm256_or_si256(_mm256_and_si256(_mm256_slli_epi16(b,8),_mm256_set1_epi16((short)0x8000)),
+                              _mm256_and_si256(_mm256_slli_epi16(b,7),_mm256_set1_epi16(0x3F80)));
+    *lo=_mm256_mul_ps(_mm256_cvtph_ps(_mm256_castsi256_si128(h)),_mm256_set1_ps(256.f));
+    *hi=_mm256_mul_ps(_mm256_cvtph_ps(_mm256_extracti128_si256(h,1)),_mm256_set1_ps(256.f));
+#endif
+}
+/* 1: none of the n bytes is an e4m3 NaN */
+static inline int q38_fp8_nan_free(const uint8_t *w,int n) {
+    __m256i any=_mm256_setzero_si256(); int i=0;
+    for(;i+32<=n;i+=32){
+        __m256i v=_mm256_and_si256(_mm256_loadu_si256((const __m256i*)(w+i)),_mm256_set1_epi8(0x7F));
+        any=_mm256_or_si256(any,_mm256_cmpeq_epi8(v,_mm256_set1_epi8(0x7F)));
+    }
+    int ok=_mm256_testz_si256(any,any);
+    for(;i<n;i++)ok&=(w[i]&0x7F)!=0x7F;
+    return ok;
+}
+static void q38_fp8_vec_rows(void *ctx,int lo,int hi) {
+    const Q38MM *mm=(const Q38MM*)ctx; float *y=mm->y; const float *x=mm->x; const uint8_t *q8=mm->q8;
+    const float *bscale=mm->bscale; int S=mm->S,I=mm->I,O=mm->O;
     int64_t nblkI=fp8_nblk(I);
-    #pragma omp parallel for schedule(static)
-    for(int o=0;o<O;o++){
+    for(int o=lo;o<hi;o++){
         const uint8_t *w=q8+(int64_t)o*I;
         const float *scl=bscale+((int64_t)o/FP8_BLOCK)*nblkI;
         if(S==1){
@@ -572,10 +679,15 @@ static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
             for(int64_t bi=0;bi*FP8_BLOCK<I;bi++){
                 int base=(int)(bi*FP8_BLOCK),blen=I-base<FP8_BLOCK?I-base:FP8_BLOCK,i=0;
                 __m256 acc=_mm256_setzero_ps();
+                if(q38_fp8_nan_free(w+base,blen))for(;i+16<=blen;i+=16){   /* the same products into acc in the same order */
+                    __m256 w0,w1; q38_e4m3_f16c16(w+base+i,&w0,&w1);
+                    acc=_mm256_fmadd_ps(w0,_mm256_loadu_ps(x+base+i),acc);
+                    acc=_mm256_fmadd_ps(w1,_mm256_loadu_ps(x+base+i+8),acc);
+                }
                 for(;i+8<=blen;i+=8)
                     acc=_mm256_fmadd_ps(e4m3_decode8(w+base+i),_mm256_loadu_ps(x+base+i),acc);
                 float part=hsum256(acc);
-                for(;i<blen;i++)part+=e4m3_decode(w[base+i])*x[base+i];
+                for(;i<blen;i++)part=fmaf(e4m3_decode(w[base+i]),x[base+i],part);   /* fmaf as below: gcc must not contract one tail and not the other */
                 a+=(double)part*scl[bi];
             }
             y[o]=(float)a; continue;
@@ -585,6 +697,10 @@ static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
             for(int64_t bi=0;bi*FP8_BLOCK<I;bi++){
                 int base=(int)(bi*FP8_BLOCK),blen=I-base<FP8_BLOCK?I-base:FP8_BLOCK,i=0;
                 float wf[FP8_BLOCK];
+                if(q38_fp8_nan_free(w+base,blen))for(;i+16<=blen;i+=16){
+                    __m256 w0,w1; q38_e4m3_f16c16(w+base+i,&w0,&w1);
+                    _mm256_storeu_ps(wf+i,w0); _mm256_storeu_ps(wf+i+8,w1);
+                }
                 for(;i+8<=blen;i+=8)_mm256_storeu_ps(wf+i,e4m3_decode8(w+base+i));
                 for(;i<blen;i++)wf[i]=e4m3_decode(w[base+i]);
                 float sc=scl[bi];
@@ -594,7 +710,7 @@ static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
                     for(;k+8<=blen;k+=8)
                         acc=_mm256_fmadd_ps(_mm256_loadu_ps(wf+k),_mm256_loadu_ps(xs+k),acc);
                     float part=hsum256(acc);
-                    for(;k<blen;k++)part+=wf[k]*xs[k];
+                    for(;k<blen;k++)part=fmaf(wf[k],xs[k],part);
                     a[r]+=(double)part*sc;
                 }
             }
@@ -602,9 +718,119 @@ static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
         }
     }
 }
+static void q38_matmul_fp8_vec(float *y,const float *x,const uint8_t *q8,
+                               const float *bscale,int S,int I,int O) {
+    Q38MM mm={y,x,q8,bscale,S,I,O,NULL,NULL}; sp_for(O,q38_fp8_vec_rows,&mm);
+}
+#endif
+/* The same kernel 16 bytes at a time on AVX-512 (Zen 4/5, Intel server cores), picked at run
+ * time so the x86-64-v3 build keeps its baseline: the bytes decode to the same floats, a
+ * block's partial sum runs over 16 lanes in two accumulators instead of 8 in one (only the
+ * float summation order inside a block differs from the AVX2 kernel; the blocks still add in
+ * double), and decode and the batch path sum a block the same way, so a row has the same
+ * bits whatever S is. Q38_FP8_KERNEL=avx2 keeps the AVX2 kernel; COLI_ISA caps it too. */
+static int q38_isa_cap(void);
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(_MSC_VER)
+#define Q38_FP8_512 1
+#define Q38_T512 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,fma")))
+Q38_T512 static inline __m512 q38_e4m3_decode16(const uint8_t *p) {
+    __m512i b=_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)p));
+    __m512i low=_mm512_and_si512(b,_mm512_set1_epi32(0x7F));
+    __m512i bits=_mm512_or_si512(_mm512_slli_epi32(_mm512_and_si512(b,_mm512_set1_epi32(0x80)),24),
+                                 _mm512_slli_epi32(low,20));
+    __m512 v=_mm512_mul_ps(_mm512_castsi512_ps(bits),_mm512_set1_ps(0x1p120f));
+    return _mm512_mask_blend_ps(_mm512_cmpeq_epi32_mask(low,_mm512_set1_epi32(0x7F)),v,_mm512_set1_ps(NAN));
+}
+/* q38_e4m3_f16c16's float16 trick, sixteen lanes in one register (a NaN-free block only) */
+Q38_T512 static inline __m512 q38_e4m3_f16c512(const uint8_t *p) {
+    __m256i b=_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)p));
+    __m256i h=_mm256_or_si256(_mm256_and_si256(_mm256_slli_epi16(b,8),_mm256_set1_epi16((short)0x8000)),
+                              _mm256_and_si256(_mm256_slli_epi16(b,7),_mm256_set1_epi16(0x3F80)));
+    return _mm512_mul_ps(_mm512_cvtph_ps(h),_mm512_set1_ps(256.f));
+}
+Q38_T512 static float q38_fp8_part512(const uint8_t *w,const float *x,int blen) {
+    __m512 a0=_mm512_setzero_ps(),a1=_mm512_setzero_ps();
+    int i=0;
+    if(q38_fp8_nan_free(w,blen))for(;i+32<=blen;i+=32){
+        a0=_mm512_fmadd_ps(q38_e4m3_f16c512(w+i),_mm512_loadu_ps(x+i),a0);
+        a1=_mm512_fmadd_ps(q38_e4m3_f16c512(w+i+16),_mm512_loadu_ps(x+i+16),a1);
+    }
+    for(;i+32<=blen;i+=32){
+        a0=_mm512_fmadd_ps(q38_e4m3_decode16(w+i),_mm512_loadu_ps(x+i),a0);
+        a1=_mm512_fmadd_ps(q38_e4m3_decode16(w+i+16),_mm512_loadu_ps(x+i+16),a1);
+    }
+    for(;i+16<=blen;i+=16)a0=_mm512_fmadd_ps(q38_e4m3_decode16(w+i),_mm512_loadu_ps(x+i),a0);
+    float part=_mm512_reduce_add_ps(_mm512_add_ps(a0,a1));
+    for(;i<blen;i++)part=fmaf(e4m3_decode(w[i]),x[i],part);
+    return part;
+}
+/* q38_fp8_part512 over a block already decoded (the batch path): the same accumulators and the
+ * same order, so a row gets the same bits whatever S is (an MTP verify replays decode steps) */
+Q38_T512 static float q38_fp8_partf512(const float *wf,const float *x,int blen) {
+    __m512 a0=_mm512_setzero_ps(),a1=_mm512_setzero_ps();
+    int i=0;
+    for(;i+32<=blen;i+=32){
+        a0=_mm512_fmadd_ps(_mm512_loadu_ps(wf+i),_mm512_loadu_ps(x+i),a0);
+        a1=_mm512_fmadd_ps(_mm512_loadu_ps(wf+i+16),_mm512_loadu_ps(x+i+16),a1);
+    }
+    for(;i+16<=blen;i+=16)a0=_mm512_fmadd_ps(_mm512_loadu_ps(wf+i),_mm512_loadu_ps(x+i),a0);
+    float part=_mm512_reduce_add_ps(_mm512_add_ps(a0,a1));
+    for(;i<blen;i++)part=fmaf(wf[i],x[i],part);
+    return part;
+}
+Q38_T512 static void q38_fp8_512_rows(void *ctx,int lo,int hi) {
+    const Q38MM *mm=(const Q38MM*)ctx; float *y=mm->y; const float *x=mm->x; const uint8_t *q8=mm->q8;
+    const float *bscale=mm->bscale; int S=mm->S,I=mm->I,O=mm->O;
+    int64_t nblkI=fp8_nblk(I);
+    for(int o=lo;o<hi;o++){
+        const uint8_t *w=q8+(int64_t)o*I;
+        const float *scl=bscale+((int64_t)o/FP8_BLOCK)*nblkI;
+        if(S==1){
+            double a=0;
+            for(int64_t bi=0;bi*FP8_BLOCK<I;bi++){
+                int base=(int)(bi*FP8_BLOCK),blen=I-base<FP8_BLOCK?I-base:FP8_BLOCK;
+                a+=(double)q38_fp8_part512(w+base,x+base,blen)*scl[bi];
+            }
+            y[o]=(float)a; continue;
+        }
+        for(int s0=0;s0<S;s0+=Q38_FP8_ROWS){
+            int ns=S-s0<Q38_FP8_ROWS?S-s0:Q38_FP8_ROWS; double a[Q38_FP8_ROWS]={0};
+            for(int64_t bi=0;bi*FP8_BLOCK<I;bi++){
+                int base=(int)(bi*FP8_BLOCK),blen=I-base<FP8_BLOCK?I-base:FP8_BLOCK,i=0;
+                float wf[FP8_BLOCK];
+                if(q38_fp8_nan_free(w+base,blen))for(;i+16<=blen;i+=16)_mm512_storeu_ps(wf+i,q38_e4m3_f16c512(w+base+i));
+                for(;i+16<=blen;i+=16)_mm512_storeu_ps(wf+i,q38_e4m3_decode16(w+base+i));
+                for(;i<blen;i++)wf[i]=e4m3_decode(w[base+i]);
+                float sc=scl[bi];
+                for(int r=0;r<ns;r++)a[r]+=(double)q38_fp8_partf512(wf,x+(int64_t)(s0+r)*I+base,blen)*sc;
+            }
+            for(int r=0;r<ns;r++)y[(int64_t)(s0+r)*O+o]=(float)a[r];
+        }
+    }
+}
+static void q38_matmul_fp8_512(float *y,const float *x,const uint8_t *q8,
+                               const float *bscale,int S,int I,int O) {
+    Q38MM mm={y,x,q8,bscale,S,I,O,NULL,NULL}; sp_for(O,q38_fp8_512_rows,&mm);
+}
+/* 1: AVX-512 usable (cpuid and the OS's ZMM state, which __builtin_cpu_supports checks), not
+ * turned off by Q38_FP8_KERNEL=avx2|scalar, and COLI_ISA allows it */
+static int q38_fp8_512_on(void) {
+    static int v=-1;
+    if(v<0){
+        const char *e=getenv("Q38_FP8_KERNEL");
+        __builtin_cpu_init();
+        v=!(e&&(!strcmp(e,"avx2")||!strcmp(e,"scalar")))&&__builtin_cpu_supports("avx512f")&&
+          __builtin_cpu_supports("avx512bw")&&__builtin_cpu_supports("avx512vl")&&__builtin_cpu_supports("avx512dq")&&
+          q38_isa_cap()>=3;
+    }
+    return v;
+}
 #endif
 static void q38_matmul_fp8(float *y,const float *x,const uint8_t *q8,const float *bscale,
                            int S,int I,int O) {
+#ifdef Q38_FP8_512
+    if(q38_fp8_512_on()){ q38_matmul_fp8_512(y,x,q8,bscale,S,I,O); return; }
+#endif
 #ifdef __AVX2__
     if(q38_fp8_vector_on()){ q38_matmul_fp8_vec(y,x,q8,bscale,S,I,O); return; }
 #endif
@@ -618,15 +844,12 @@ static void q38_matmul_fp8(float *y,const float *x,const uint8_t *q8,const float
  * fixtures) keeps its tail in pairs and finishes with the last group's scale.
  * Each output row is computed the same way whatever S is, so decode and the
  * prefill batch give the same bits. */
-static void q38_matmul_int4g64(float *y,const float *x,const uint8_t *codes,
-                               const float *scales,int S,int I,int O) {
+static void q38_int4g64_rows(void *ctx,int lo,int hi) {
+    const Q38MM *mm=(const Q38MM*)ctx; float *y=mm->y; const uint8_t *codes=mm->q8;
+    const float *scales=mm->bscale; const float **xs_rows=mm->xr; int S=mm->S,I=mm->I,O=mm->O;
     int64_t row_bytes=q38_int4_row_bytes(I),groups=q38_int4_groups(I);
     int body=I/XF_BLOCK*XF_BLOCK;
-    const float **xs_rows=(const float**)malloc((size_t)(S>0?S:1)*sizeof(float*));
-    if(!xs_rows){fprintf(stderr,"OOM int4 rows\n");exit(1);}
-    for(int s=0;s<S;s++)xs_rows[s]=x+(int64_t)s*I;
-    #pragma omp parallel for schedule(static)
-    for(int o=0;o<O;o++){
+    for(int o=lo;o<hi;o++){
         const uint8_t *w=codes+(int64_t)o*row_bytes;
         const float *sc=scales+(int64_t)o*groups;
         /* every row at once: the nibbles widened once, each row's bits xf_dot_f32's */
@@ -640,6 +863,13 @@ static void q38_matmul_int4g64(float *y,const float *x,const uint8_t *codes,
             y[(int64_t)s*O+o]=coli_fmaf(tail,sc[groups-1],y[(int64_t)s*O+o]);
         }
     }
+}
+static void q38_matmul_int4g64(float *y,const float *x,const uint8_t *codes,
+                               const float *scales,int S,int I,int O) {
+    const float **xs_rows=(const float**)malloc((size_t)(S>0?S:1)*sizeof(float*));
+    if(!xs_rows){fprintf(stderr,"OOM int4 rows\n");exit(1);}
+    for(int s=0;s<S;s++)xs_rows[s]=x+(int64_t)s*I;
+    Q38MM mm={y,x,codes,scales,S,I,O,xs_rows,NULL}; sp_for(O,q38_int4g64_rows,&mm);
     free(xs_rows);
 }
 
@@ -750,6 +980,262 @@ static void q38_xf16_rows(float *y,int ys,const Q38Weight *w,const gq_act *ga,in
     }
 }
 #endif
+#ifdef COLI_CUDA
+static void q38_trunk_reload(Q38Weight *w);   /* below, beside q38_trunk_place_all */
+#endif
+/* The trunk's int8 rows on the spinning team: matmul_q_idot's arithmetic row by row, and a
+ * decode's interleaved groups as matmul_q_idot_r16 runs them (its static split); a prompt's
+ * groups keep its dynamic schedule. The int8 dot is picked at run time: the x86-64-v3 build
+ * compiles idot.h's AVX2 maddubs/madd path only, so an AVX-512 VNNI CPU (Zen 4/5, Ice Lake
+ * and later server cores) or an AVX-VNNI one (Alder/Raptor Lake: 256-bit VEX vpdpbusd)
+ * never reached vpdpbusd. Integer sums, then the same scaling: every level gives the AVX2
+ * kernel's bits. COLI_ISA=avx512|avxvnni|avx2 caps the level. */
+enum { Q38_ISA_AVX2=1, Q38_ISA_AVXVNNI=2, Q38_ISA_AVX512=3 };
+/* COLI_ISA's cap on the CPU kernels: 3 avx512, 2 avxvnni, 1 avx2; unset 3, anything else said once and 3 */
+static int q38_isa_cap(void) {
+    static int v=0;
+    if(!v){
+        const char *e=getenv("COLI_ISA"); int c=3;
+        if(e&&*e){
+            if(!strcmp(e,"avxvnni"))c=2; else if(!strcmp(e,"avx2"))c=1;
+            else if(strcmp(e,"avx512"))fprintf(stderr,"[qwen38] COLI_ISA=%s is not avx512, avxvnni or avx2: ignored, the CPU's best kernels\n",e);
+        }
+        v=c;
+    }
+    return v;
+}
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(_MSC_VER)
+#include <cpuid.h>
+#endif
+/* 1: the CPU (and the OS's saved register state) has the level; Zen 5 has AVX-512 VNNI but
+ * no VEX AVX-VNNI, so the levels are not a ladder */
+static int q38_isa_has(int level) {
+    if(level<=Q38_ISA_AVX2)return 1;
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(_MSC_VER)
+    __builtin_cpu_init();   /* gcc's cpuinfo checks XGETBV: a level only when the OS saves its registers */
+    if(level==Q38_ISA_AVXVNNI){   /* CPUID 7.1 EAX bit 4: clang before 19 has no "avxvnni" for __builtin_cpu_supports */
+        unsigned a,b,c,d;
+        return __builtin_cpu_supports("avx2")&&__get_cpuid_count(7,1,&a,&b,&c,&d)&&(a>>4&1);
+    }
+    return __builtin_cpu_supports("avx512f")&&__builtin_cpu_supports("avx512bw")&&__builtin_cpu_supports("avx512vl")&&
+           __builtin_cpu_supports("avx512dq")&&__builtin_cpu_supports("avx512vnni");
+#else
+    return 0;
+#endif
+}
+static int q38_isa(void) {
+    static int v=-1;
+    if(v<0){
+        int l=q38_isa_cap();
+        while(l>Q38_ISA_AVX2&&!q38_isa_has(l))l--;
+        v=l;
+    }
+    return v;
+}
+#if defined(__AVX2__) && defined(__GNUC__) && !defined(_MSC_VER)
+#define Q38_VNNI_RT 1
+/* dot_i8i8 with vpdpbusd: |w| times x with w's sign, as idot.h's AVX2 path forms it */
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni")))
+static int32_t q38_dot_i8_512(const int8_t *w,const int8_t *x,int I) {
+    __m512i a0=_mm512_setzero_si512(),a1=_mm512_setzero_si512(); int i=0;
+    for(;i+128<=I;i+=128){
+        __m512i w0=_mm512_loadu_si512((const void*)(w+i)),x0=_mm512_loadu_si512((const void*)(x+i));
+        __m512i w1=_mm512_loadu_si512((const void*)(w+i+64)),x1=_mm512_loadu_si512((const void*)(x+i+64));
+        a0=_mm512_dpbusd_epi32(a0,_mm512_abs_epi8(w0),_mm512_mask_sub_epi8(x0,_mm512_movepi8_mask(w0),_mm512_setzero_si512(),x0));
+        a1=_mm512_dpbusd_epi32(a1,_mm512_abs_epi8(w1),_mm512_mask_sub_epi8(x1,_mm512_movepi8_mask(w1),_mm512_setzero_si512(),x1));
+    }
+    for(;i+64<=I;i+=64){
+        __m512i w0=_mm512_loadu_si512((const void*)(w+i)),x0=_mm512_loadu_si512((const void*)(x+i));
+        a0=_mm512_dpbusd_epi32(a0,_mm512_abs_epi8(w0),_mm512_mask_sub_epi8(x0,_mm512_movepi8_mask(w0),_mm512_setzero_si512(),x0));
+    }
+    int32_t s=_mm512_reduce_add_epi32(_mm512_add_epi32(a0,a1));
+    for(;i<I;i++)s+=(int32_t)w[i]*x[i];
+    return s;
+}
+__attribute__((target("avxvnni,avx2")))
+static int32_t q38_dot_i8_vnni256(const int8_t *w,const int8_t *x,int I) {
+    __m256i a0=_mm256_setzero_si256(),a1=_mm256_setzero_si256(); int i=0;
+    for(;i+64<=I;i+=64){
+        __m256i w0=_mm256_loadu_si256((const __m256i*)(w+i)),x0=_mm256_loadu_si256((const __m256i*)(x+i));
+        __m256i w1=_mm256_loadu_si256((const __m256i*)(w+i+32)),x1=_mm256_loadu_si256((const __m256i*)(x+i+32));
+        a0=_mm256_dpbusd_avx_epi32(a0,_mm256_abs_epi8(w0),_mm256_sign_epi8(x0,w0));
+        a1=_mm256_dpbusd_avx_epi32(a1,_mm256_abs_epi8(w1),_mm256_sign_epi8(x1,w1));
+    }
+    for(;i+32<=I;i+=32){
+        __m256i w0=_mm256_loadu_si256((const __m256i*)(w+i)),x0=_mm256_loadu_si256((const __m256i*)(x+i));
+        a0=_mm256_dpbusd_avx_epi32(a0,_mm256_abs_epi8(w0),_mm256_sign_epi8(x0,w0));
+    }
+    __m256i a=_mm256_add_epi32(a0,a1);
+    __m128i h=_mm_add_epi32(_mm256_castsi256_si128(a),_mm256_extracti128_si256(a,1));
+    h=_mm_add_epi32(h,_mm_shuffle_epi32(h,0x4E)); h=_mm_add_epi32(h,_mm_shuffle_epi32(h,0xB1));
+    int32_t s=_mm_cvtsi128_si32(h);
+    for(;i<I;i++)s+=(int32_t)w[i]*x[i];
+    return s;
+}
+#ifdef IDOT_R16
+/* i8r16_group's vpdpbusd paths for a build without them: the same integer sums (the
+ * unsigned weight bytes against the signed activation quad, 128 * the row's sum off) and
+ * the same scaling, so the AVX2 path's bits */
+__attribute__((target("avx512f,avx512bw,avx512vnni")))
+static void q38_r16_group_512(float *y,int O,const int8_t *grp,const float *sc,const int8_t *xq,
+                              const float *sx,const int32_t *xsum,int I,int n) {
+    __m512i p[8];
+    for(int s=0;s<n;s++)p[s]=_mm512_setzero_si512();
+    for(int j=0;j<I/4;j++){
+        const __m512i c=_mm512_loadu_si512((const void*)(grp+64*(size_t)j));
+        for(int s=0;s<n;s++)p[s]=_mm512_dpbusd_epi32(p[s],c,_mm512_set1_epi32(i8r16_ld32(xq+(size_t)s*I+4*j)));
+    }
+    const __m512 scv=_mm512_loadu_ps(sc);
+    for(int s=0;s<n;s++){
+        const __m512i d=_mm512_sub_epi32(p[s],_mm512_set1_epi32(128*xsum[s]));
+        _mm512_storeu_ps(y+(size_t)s*O,_mm512_mul_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(d),scv),_mm512_set1_ps(sx[s])));
+    }
+}
+__attribute__((target("avxvnni,avx2")))
+static void q38_r16_group_vnni256(float *y,int O,const int8_t *grp,const float *sc,const int8_t *xq,
+                                  const float *sx,const int32_t *xsum,int I,int n) {
+    if(n<=2){   /* decode: one vpdpbusd chain a half is latency-bound; four chains a row, the same integer sums */
+        __m256i p[2][4];
+        for(int s=0;s<n;s++)for(int k=0;k<4;k++)p[s][k]=_mm256_setzero_si256();
+        int j=0;
+        for(;j+2<=I/4;j+=2){
+            const __m256i c0=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j)),c1=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j+32));
+            const __m256i c2=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j+64)),c3=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j+96));
+            for(int s=0;s<n;s++){
+                const __m256i x0=_mm256_set1_epi32(i8r16_ld32(xq+(size_t)s*I+4*j)),x1=_mm256_set1_epi32(i8r16_ld32(xq+(size_t)s*I+4*j+4));
+                p[s][0]=_mm256_dpbusd_avx_epi32(p[s][0],c0,x0); p[s][1]=_mm256_dpbusd_avx_epi32(p[s][1],c1,x0);
+                p[s][2]=_mm256_dpbusd_avx_epi32(p[s][2],c2,x1); p[s][3]=_mm256_dpbusd_avx_epi32(p[s][3],c3,x1);
+            }
+        }
+        for(;j<I/4;j++){
+            const __m256i c0=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j)),c1=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j+32));
+            for(int s=0;s<n;s++){
+                const __m256i x0=_mm256_set1_epi32(i8r16_ld32(xq+(size_t)s*I+4*j));
+                p[s][0]=_mm256_dpbusd_avx_epi32(p[s][0],c0,x0); p[s][1]=_mm256_dpbusd_avx_epi32(p[s][1],c1,x0);
+            }
+        }
+        for(int s=0;s<n;s++)for(int h=0;h<2;h++){
+            const __m256i d=_mm256_sub_epi32(_mm256_add_epi32(p[s][h],p[s][h+2]),_mm256_set1_epi32(128*xsum[s]));
+            _mm256_storeu_ps(y+(size_t)s*O+8*h,_mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(d),_mm256_loadu_ps(sc+8*h)),_mm256_set1_ps(sx[s])));
+        }
+        return;
+    }
+    for(int h=0;h<2;h++){
+        __m256i p[8];
+        for(int s=0;s<n;s++)p[s]=_mm256_setzero_si256();
+        for(int j=0;j<I/4;j++){
+            const __m256i c=_mm256_loadu_si256((const __m256i*)(grp+64*(size_t)j+32*h));
+            for(int s=0;s<n;s++)p[s]=_mm256_dpbusd_avx_epi32(p[s],c,_mm256_set1_epi32(i8r16_ld32(xq+(size_t)s*I+4*j)));
+        }
+        const __m256 scv=_mm256_loadu_ps(sc+8*h);
+        for(int s=0;s<n;s++){
+            const __m256i d=_mm256_sub_epi32(p[s],_mm256_set1_epi32(128*xsum[s]));
+            _mm256_storeu_ps(y+(size_t)s*O+8*h,_mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(d),scv),_mm256_set1_ps(sx[s])));
+        }
+    }
+}
+#endif
+#endif
+typedef struct { float *y; const int8_t *xq; const float *sx; const int32_t *xsum; const int8_t *q; const float *sc; int S,I,O,isa; } Q38QMM;
+static void q38_idot_rows(void *ctx,int lo,int hi) {
+    const Q38QMM *m=(const Q38QMM*)ctx; int S=m->S,I=m->I,O=m->O;
+    for(int o=lo;o<hi;o++){
+        const int8_t *w=m->q+(int64_t)o*I; float sc=m->sc[o];
+#ifdef Q38_VNNI_RT
+        if(m->isa>=Q38_ISA_AVXVNNI){
+            for(int s=0;s<S;s++){
+                const int8_t *xs=m->xq+(int64_t)s*I;
+                int32_t d=m->isa==Q38_ISA_AVX512?q38_dot_i8_512(w,xs,I):q38_dot_i8_vnni256(w,xs,I);
+                m->y[(int64_t)s*O+o]=(float)d*sc*m->sx[s];
+            }
+            continue;
+        }
+#endif
+        for(int s0=0;s0<S;s0+=IDOT_MAX_ROWS){   /* matmul_q_idot's body */
+            int n=S-s0<IDOT_MAX_ROWS?S-s0:IDOT_MAX_ROWS; int32_t d[IDOT_MAX_ROWS];
+            if(n==1)d[0]=dot_i8i8(w,m->xq+(int64_t)s0*I,I);
+            else dot_i8i8_rows(w,m->xq+(int64_t)s0*I,I,n,d);
+            for(int r=0;r<n;r++)m->y[(int64_t)(s0+r)*O+o]=(float)d[r]*sc*m->sx[s0+r];
+        }
+    }
+}
+static void q38_matmul_q_idot(float *y,const int8_t *xq,const float *sx,const int8_t *q,
+                              const float *scale,int S,int I,int O) {
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
+    if(S>=2){ matmul_q_idot_mm(y,xq,sx,q,scale,S,I,O); return; }
+#endif
+    Q38QMM mm={y,xq,sx,NULL,q,scale,S,I,O,q38_isa()}; sp_for(O,q38_idot_rows,&mm);
+}
+#ifdef IDOT_R16
+static void q38_r16_groups(void *ctx,int lo,int hi) {
+    const Q38QMM *m=(const Q38QMM*)ctx; int S=m->S,I=m->I,O=m->O;
+    for(int g=lo;g<hi;g++){   /* matmul_q_idot_r16's decode loop */
+        const int8_t *grp=m->q+(size_t)g*16*I; const float *sc=m->sc+16*g;
+        for(int s0=0;s0<S;s0+=8){
+            const int n=S-s0<8?S-s0:8; float *ys=m->y+(size_t)s0*O+16*g;
+            const int8_t *xs=m->xq+(size_t)s0*I; const float *sxs=m->sx+s0; const int32_t *xss=m->xsum+s0;
+#ifdef Q38_VNNI_RT
+            if(m->isa==Q38_ISA_AVX512){ q38_r16_group_512(ys,O,grp,sc,xs,sxs,xss,I,n); continue; }
+            if(m->isa==Q38_ISA_AVXVNNI){ q38_r16_group_vnni256(ys,O,grp,sc,xs,sxs,xss,I,n); continue; }
+#endif
+            switch(n){
+            case 1: i8r16_group(ys,O,grp,sc,xs,sxs,xss,I,1); break;
+            case 2: i8r16_group(ys,O,grp,sc,xs,sxs,xss,I,2); break;
+            case 3: i8r16_group(ys,O,grp,sc,xs,sxs,xss,I,3); break;
+            default: i8r16_group(ys,O,grp,sc,xs,sxs,xss,I,n); break;
+            }
+        }
+    }
+}
+static void q38_matmul_q_idot_r16(float *y,const int8_t *xq,const float *sx,const int32_t *xsum,
+                                  const int8_t *q,const float *scale,int S,int I,int O) {
+    Q38QMM mm={y,xq,sx,xsum,q,scale,S,I,O,q38_isa()};
+#if defined(Q38_VNNI_RT) && !defined(__AVX512VNNI__)
+    if(S>=4&&mm.isa>=Q38_ISA_AVXVNNI){   /* a prompt's groups: matmul_q_idot_r16's dynamic schedule, vpdpbusd */
+        #pragma omp parallel for schedule(dynamic,1)
+        for(int g=0;g<O/16;g++)q38_r16_groups(&mm,g,g+1);
+        return;
+    }
+#endif
+    if(S>=4){ matmul_q_idot_r16(y,xq,sx,xsum,q,scale,S,I,O); return; }
+    sp_for(O/16,q38_r16_groups,&mm);
+}
+#endif
+#ifdef __AVX2__
+static inline float q38_mx4_dot(const uint8_t *w,const uint8_t *scl,const float *xs,int ng) {
+    /* matmul_mxfp4's AVX2 body (quant.h) for one output: keep the two in step */
+    const __m128i lut2=_mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
+    const __m128i m4=_mm_set1_epi8(0x0F);
+    __m256 acc=_mm256_setzero_ps();
+    for(int g=0;g<ng;g++){
+        __m128i by=_mm_loadu_si128((const __m128i*)(w+g*16));
+        __m128i lo=_mm_and_si128(by,m4), hi=_mm_and_si128(_mm_srli_epi16(by,4),m4);
+        __m128i n0=_mm_shuffle_epi8(lut2,_mm_unpacklo_epi8(lo,hi));
+        __m128i n1=_mm_shuffle_epi8(lut2,_mm_unpackhi_epi8(lo,hi));
+        const float *xg=xs+g*32;
+        __m256 ga=_mm256_mul_ps(_mm256_loadu_ps(xg),_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(n0)));
+        ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+8),_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(n0,8))),ga);
+        ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+16),_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(n1)),ga);
+        ga=_mm256_fmadd_ps(_mm256_loadu_ps(xg+24),_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(n1,8))),ga);
+        acc=_mm256_fmadd_ps(ga,_mm256_set1_ps(mx4_scale(scl[g])*0.5f),acc);
+    }
+    return hsum256(acc);
+}
+/* An MXFP4 matrix's rows on the spinning team (matmul_mxfp4 opens an OpenMP region per
+ * matrix: three per routed expert); each output is q38_mx4_dot, matmul_mxfp4's AVX2 body,
+ * so the bits are its own. */
+static void q38_mx4_rows(void *ctx,int lo,int hi) {
+    const Q38MM *mm=(const Q38MM*)ctx; int I=mm->I,O=mm->O;
+    for(int o=lo;o<hi;o++)for(int s=0;s<mm->S;s++)
+        mm->y[(int64_t)s*O+o]=q38_mx4_dot(mm->q8+(int64_t)o*(I/2),mm->e8+(int64_t)o*(I/32),mm->x+(int64_t)s*I,I/32);
+}
+#endif
+static void q38_matmul_mxfp4(float *y,const float *x,const uint8_t *q4,const uint8_t *e8,int S,int I,int O) {
+#ifdef __AVX2__
+    if(I%32==0){ Q38MM mm={y,x,q4,NULL,S,I,O,NULL,e8}; sp_for(O,q38_mx4_rows,&mm); return; }
+#endif
+    matmul_mxfp4(y,x,q4,e8,S,I,O);
+}
 static void q38_weight_matmul(float *y,const float *x,const Q38Weight *weight,
                               int S,int I,int O) {
     /* Every CPU kernel below computes a row the same way whatever S is, so an
@@ -799,6 +1285,18 @@ static void q38_weight_matmul(float *y,const float *x,const Q38Weight *weight,
     /* the CPU needs a matrix the device holds alone (a lost device): read it back */
     if(weight&&weight->vk_gone)q38_dho_reload((Q38Weight*)weight);
 #endif
+#ifdef COLI_CUDA
+    /* the card holds this matrix alone (q38_trunk_card_only): its batched GEMV, else read it back */
+    if(weight&&weight->q8_gone){
+        /* in pieces of 64 rows: a failed GEMV turns the handle off for good (qt_dense_matmul_batch),
+         * and a whole prompt chunk's input on a card the chain found full would fail on its size */
+        int ok=weight->gpu&&weight->rows==O&&weight->cols==I;
+        for(int s=0;ok&&s<S;s+=64)
+            ok=qt_dense_matmul_batch(weight->gpu-1,y+(int64_t)s*O,x+(int64_t)s*I,S-s<64?S-s:64,I,O);
+        if(ok)return;
+        q38_trunk_reload((Q38Weight*)weight);
+    }
+#endif
 #ifdef Q38_METAL
     /* A prompt chunk's product with a GGUF matrix on the Apple GPU, the file's blocks read in
      * place; a refusal (type, device) falls through to the CPU kernels below. */
@@ -833,13 +1331,13 @@ static void q38_weight_matmul(float *y,const float *x,const Q38Weight *weight,
             int32_t xsum[64],*xs=S<=64?xsum:(int32_t*)malloc((size_t)S*sizeof(int32_t));
             if(!xs){fprintf(stderr,"OOM activation quantization\n");exit(1);}
             for(int s=0;s<S;s++){int32_t t=0;const int8_t *r=xq+(int64_t)s*I;for(int i=0;i<I;i++)t+=r[i];xs[s]=t;}
-            matmul_q_idot_r16(y,xq,sx,xs,weight->q8,weight->q8sc,S,I,O);
+            q38_matmul_q_idot_r16(y,xq,sx,xs,weight->q8,weight->q8sc,S,I,O);
             if(xs!=xsum)free(xs);
             free(xq);free(sx);
             return;
         }
 #endif
-        matmul_q_idot(y,xq,sx,weight->q8,weight->q8sc,S,I,O);
+        q38_matmul_q_idot(y,xq,sx,weight->q8,weight->q8sc,S,I,O);
         free(xq);free(sx);
         return;
     }
@@ -908,7 +1406,7 @@ static void q38_weight_matmul(float *y,const float *x,const Q38Weight *weight,
         }
     }
     else if(weight->kind==Q38_WEIGHT_MXFP4&&weight->x2q)   /* a row's bits do not depend on S */
-        matmul_mxfp4(y,x,(const uint8_t*)weight->data,weight->x2q,S,I,O);
+        q38_matmul_mxfp4(y,x,(const uint8_t*)weight->data,weight->x2q,S,I,O);
     else if(weight->kind==Q38_WEIGHT_GGML){
         if(gq_matmul(y,x,(const uint8_t*)weight->data,weight->gq_type,S,I,O)){
             fprintf(stderr,"qwen38: GGUF matrix of type %s is not supported\n",gq_type_name(weight->gq_type));exit(1);
@@ -1665,6 +2163,17 @@ static Q38Weight q38_load_weight(Model *m,const char *name,int rows,int cols) {
         fprintf(stderr,"%s: invalid matrix shape, expected [%d,%d]\n",name,rows,cols);exit(1);
     }
     if(tensor->dtype==0&&m->native_bf16){
+        if(q38_tc_try_load(name,rows,cols,&weight.q8,&weight.q8sc)){
+            weight.kind=Q38_WEIGHT_BF16; weight.rows=rows; weight.cols=cols;
+            weight.elements=(int64_t)rows*cols;
+            weight.data=NULL; weight.owns_data=0; weight.src=tensor->name;
+            __atomic_fetch_add(&m->resident_weight_bytes,(uint64_t)((size_t)rows*cols+(size_t)rows*sizeof(float)),__ATOMIC_RELAXED);
+#ifdef COLI_VULKAN
+            weight.vk_res=1; weight.vk_name=strdup(name);
+            if(!weight.vk_name){fprintf(stderr,"OOM weight name\n");exit(1);}
+#endif
+            return weight;
+        }
         q38_weight_reserve(&weight,Q38_WEIGHT_BF16,rows,cols);
         if(tensor->nbytes!=weight.elements*(int64_t)sizeof(uint16_t)){
             fprintf(stderr,"%s: invalid BF16 byte count\n",name);exit(1);
@@ -1677,7 +2186,8 @@ static Q38Weight q38_load_weight(Model *m,const char *name,int rows,int cols) {
         q38_weight_reserve(&weight,Q38_WEIGHT_F32,rows,cols);
         st_read_f32(&m->S,name,(float*)weight.data,1);
     }
-    m->resident_weight_bytes+=q38_weight_bytes(&weight);
+    __atomic_fetch_add(&m->resident_weight_bytes, q38_weight_bytes(&weight), __ATOMIC_RELAXED);
+    weight.src=tensor->name;
 #ifdef COLI_VULKAN
     weight.vk_res=1;   /* resident for the life of the model: its rows may live on the device */
     weight.vk_name=strdup(name);   /* to read it back if the device ends up holding it alone */
@@ -2198,6 +2708,7 @@ static void model_init_range(Model *m,const char *snap,int cap,int bits,
     if(layer_end==0) layer_end=c->layers;
     if(layer_begin<0||layer_begin>=layer_end||layer_end>c->layers){fprintf(stderr,"invalid Qwen3.8 layer range [%d,%d)\n",layer_begin,layer_end);exit(1);}
     m->range_begin=layer_begin; m->range_end=layer_end;
+    if(!g_q38_gguf) q38_tc_open(snap);
     if(load_boundaries){
         snprintf(nm,sizeof nm,"%s.embed_tokens.weight",m->prefix); m->embed=q38_load_weight(m,nm,c->vocab,c->hidden);
         m->lm_head=q38_load_weight(m,"lm_head.weight",c->vocab,c->hidden);
@@ -2209,6 +2720,7 @@ static void model_init_range(Model *m,const char *snap,int cap,int bits,
     m->expert_scales=(Q38ExpertScaleCache*)calloc((size_t)c->layers+1,
                                                   sizeof(*m->expert_scales));
     if(!m->L||!m->cache||!m->expert_scales){fprintf(stderr,"OOM model metadata\n");exit(1);}
+    #pragma omp parallel for schedule(dynamic, 1) if(!g_q38_gguf)
     for(int i=layer_begin;i<layer_end;i++) q38_load_layer(m,i,cap);
     if(c->ple_layer>=layer_begin&&c->ple_layer<layer_end) q38_load_ple(m,&m->L[c->ple_layer]);
     /* La torre solo quando il motore possiede la sequenza intera: uno shard che
@@ -2232,6 +2744,26 @@ static void model_init(Model *m,const char *snap,int cap,int bits) {
     model_init_range(m,snap,cap,bits,0,0,1,1);
 }
 
+/* q38_gr_read's element work on the spinning team: the S x C stream norms, then the
+ * mix over S x H outputs. Each norm and each output is computed whole by one thread
+ * in the serial order: the same bits as the loops they replace. Without the team they
+ * stay serial on the caller (sp_run), as before: an OpenMP region costs more than them. */
+typedef struct { const GatedResidual *g; const float *hyper,*mix; float *norm,*mixed; int H,W,C; float eps; } Q38GrJob;
+static void q38_gr_rms_rows(void *ctx,int lo,int hi) {
+    const Q38GrJob *j=(const Q38GrJob*)ctx;
+    for(int i=lo;i<hi;i++){
+        int64_t s=i/j->C,b=i%j->C,at=s*j->W+b*j->H;
+        q38_rms0(j->norm+at,j->hyper+at,j->g->norm+b*j->H,j->H,j->eps);
+    }
+}
+static void q38_gr_mix_rows(void *ctx,int lo,int hi) {
+    const Q38GrJob *j=(const Q38GrJob*)ctx; int H=j->H,W=j->W,C=j->C;
+    for(int i=lo;i<hi;i++){
+        int64_t s=i/H,d=i%H; float v=0.f;
+        for(int b=0;b<C;b++) v+=q38_sigmoid(j->mix[s*W+(int64_t)b*H+d])*j->norm[s*W+(int64_t)b*H+d];
+        j->mixed[s*H+d]=v/C;
+    }
+}
 #ifdef Q38_METAL
 static int q38_mmat(const Q38Weight *w,Q38mMat *o);
 #endif
@@ -2261,21 +2793,22 @@ static void q38_gr_read(Model *m,const GatedResidual *g,const float *hyper,
     /* Makes the initialized-input invariant visible to aggressive interprocedural
      * warning analysis; every element is overwritten by q38_rms0 below. */
     memset(norm,0,(size_t)S*W*sizeof(float));
-    /* a prompt's rows on the team (each row on its own, the arithmetic of one thread): these loops'
-     * sigmoids, 4 an element of the H wide rows, were most of a prompt's time left on the CPU */
-    #pragma omp parallel for schedule(static) if(S>=16)
-    for(int s=0;s<S;s++) for(int b=0;b<C;b++)
-        q38_rms0(norm+(int64_t)s*W+(int64_t)b*H,hyper+(int64_t)s*W+(int64_t)b*H,g->norm+(int64_t)b*H,H,c->eps);
+    Q38GrJob job={g,hyper,mix,norm,mixed,H,W,C,c->eps};
+    /* a prompt's rows on the team (OpenMP, each row on its own, the arithmetic of one thread: these loops'
+     * sigmoids, 4 an element of the H wide rows, were most of a prompt's time left on the CPU); a decode
+     * step's on the spinning team (sp_run, serial on the caller without it). The same bits either way. */
+    if(S>=16){
+        #pragma omp parallel for schedule(static)
+        for(int s=0;s<S;s++)q38_gr_rms_rows(&job,s*C,(s+1)*C);
+    }else sp_run(S*C,q38_gr_rms_rows,&job);
     q38_dense_matmul(m,low,norm,&g->down,S,W,R);
     #pragma omp parallel for schedule(static) if(S>=16)
     for(int64_t z=0;z<(int64_t)S*R;z++) low[z]=q38_silu(low[z]/C);
     q38_dense_matmul(m,mix,low,&g->up,S,R,W);
-    #pragma omp parallel for schedule(static) if(S>=16)
-    for(int s=0;s<S;s++) for(int d=0;d<H;d++){
-        float v=0.f;
-        for(int b=0;b<C;b++) v+=q38_sigmoid(mix[(int64_t)s*W+(int64_t)b*H+d])*norm[(int64_t)s*W+(int64_t)b*H+d];
-        mixed[(int64_t)s*H+d]=v/C;
-    }
+    if(S>=16){
+        #pragma omp parallel for schedule(static)
+        for(int s=0;s<S;s++)q38_gr_mix_rows(&job,s*H,(s+1)*H);
+    }else sp_run(S*H,q38_gr_mix_rows,&job);
     if(inject){
         q38_dense_matmul(m,inject,norm,&g->inject,S,W,C);
         for(int64_t z=0;z<(int64_t)S*C;z++) inject[z]=2.f*q38_sigmoid(inject[z]/C);
@@ -3336,15 +3869,23 @@ static void q38_ehit_mark(Model *m,int layer,int eid) {
 /* The slot a full layer cache gives up: the least recently used outside `protect`
  * (NULL: none protected), and before it the least recently used of those whose expert
  * the Vulkan tier holds (vkt_ram_first: no second copy in RAM when RAM is short).
- * -1 when every slot is protected. */
+ * -1 when every slot is protected.
+ * Q38_RAM_EXCL=1 (default off; g_q38_ram_excl = the CUDA tier's layers, 0 = off): the same
+ * for an expert the CUDA tier holds in VRAM now, so the RAM cache keeps the experts the
+ * card does not have. Which slot is given up never changes an expert's bytes. */
+static int g_q38_ram_excl;
+static unsigned long long g_q38_ram_excl_gave;   /* slots given up so */
 static int q38_victim(const LCache *lc,int layer,const uint8_t *protect){
-    int lru=-1,dev=-1;
+    int lru=-1,dev=-1,excl=layer<g_q38_ram_excl;
     for(int i=0;i<lc->n;i++){
         if(protect&&protect[i])continue;
-        if(lc->slots[i].eid>=0&&vkt_ram_first(layer,lc->slots[i].eid)){if(dev<0||lc->slots[i].used<lc->slots[dev].used)dev=i;continue;}
+        if(lc->slots[i].eid>=0&&(excl?qt_is_resident(layer,lc->slots[i].eid):vkt_ram_first(layer,lc->slots[i].eid))){
+            if(dev<0||lc->slots[i].used<lc->slots[dev].used)dev=i;
+            continue;
+        }
         if(lru<0||lc->slots[i].used<lc->slots[lru].used)lru=i;
     }
-    if(dev>=0){vkt_ram_gave();return dev;}
+    if(dev>=0){if(excl)g_q38_ram_excl_gave++;else vkt_ram_gave();return dev;}
     return lru;
 }
 /* Whether a layer cache may take one more slab. Under the free-RAM floor the
@@ -3552,7 +4093,7 @@ static void q38_ple_rows(Model *m,int p,int64_t local,int count,float *out) {
         Q38_NEED(count>=1&&local>=0&&local<=t->ne[1]-count&&rb>0&&count<=INT64_MAX/rb,
                  "PLE row run out of range");
         int64_t nb=(int64_t)count*rb;
-        uint8_t stack[1024],*raw=nb<=(int64_t)sizeof stack?stack:(uint8_t*)malloc((size_t)nb);
+        uint8_t stack[4096],*raw=nb<=(int64_t)sizeof stack?stack:(uint8_t*)malloc((size_t)nb);
         if(!raw){fprintf(stderr,"OOM PLE rows\n");exit(1);}
         q38_gg_read(t,raw,local*rb,nb);
         for(int i=0;i<count;i++)
@@ -3602,14 +4143,25 @@ static int q38_ple_ref_cmp(const void *a,const void *b) {
     if(x->row!=y->row)return x->row<y->row?-1:1;
     return (x->at>y->at)-(x->at<y->at);
 }
+#define Q38_PLE_STACK 128
+static inline void q38_ple_pref_clear(Model *m) {
+    free(m->ple_pref);
+    m->ple_pref=NULL; m->ple_pref_rows=0;
+}
 static int q38_ple_coalesced(Model *m,const int64_t *rows,int64_t total,float *buffer) {
     Cfg *c=&m->c; int64_t dim=c->ngram_head_dim;
     int64_t run_max=((int64_t)4<<20)/(dim*(int64_t)sizeof(float)); if(run_max<1)run_max=1;
-    Q38PleRef *refs=(Q38PleRef*)malloc((size_t)total*sizeof *refs);
-    int64_t *uniq=(int64_t*)malloc((size_t)total*sizeof *uniq);       /* ref -> its unique row */
-    int64_t *run_first=(int64_t*)malloc((size_t)total*sizeof *run_first);   /* run -> its first unique row */
-    int *run_part=(int*)malloc((size_t)total*sizeof *run_part), *run_n=(int*)malloc((size_t)total*sizeof *run_n);
-    int64_t *run_local=(int64_t*)malloc((size_t)total*sizeof *run_local);
+    Q38PleRef refs_s[Q38_PLE_STACK];
+    int64_t uniq_s[Q38_PLE_STACK],run_first_s[Q38_PLE_STACK],run_local_s[Q38_PLE_STACK];
+    int run_part_s[Q38_PLE_STACK],run_n_s[Q38_PLE_STACK];
+    float rowbuf_s[8192];
+    const int use_stk=total<=Q38_PLE_STACK;
+    Q38PleRef *refs=use_stk?refs_s:(Q38PleRef*)malloc((size_t)total*sizeof *refs);
+    int64_t *uniq=use_stk?uniq_s:(int64_t*)malloc((size_t)total*sizeof *uniq);       /* ref -> its unique row */
+    int64_t *run_first=use_stk?run_first_s:(int64_t*)malloc((size_t)total*sizeof *run_first);   /* run -> its first unique row */
+    int *run_part=use_stk?run_part_s:(int*)malloc((size_t)total*sizeof *run_part);
+    int *run_n=use_stk?run_n_s:(int*)malloc((size_t)total*sizeof *run_n);
+    int64_t *run_local=use_stk?run_local_s:(int64_t*)malloc((size_t)total*sizeof *run_local);
     float *rowbuf=NULL;
     if(!refs||!uniq||!run_first||!run_part||!run_n||!run_local)goto fail;
     for(int64_t i=0;i<total;i++){refs[i].row=rows[i];refs[i].at=i;}
@@ -3622,17 +4174,20 @@ static int q38_ple_coalesced(Model *m,const int64_t *rows,int64_t total,float *b
         else{run_first[runs]=nu;run_part[runs]=p;run_local[runs]=local;run_n[runs]=1;runs++;}
         prev_part=p;prev_local=local;uniq[k]=nu++;
     }
-    rowbuf=(float*)malloc((size_t)nu*(size_t)dim*sizeof(float));
+    const int use_rb_stk=(nu*dim)<=(int64_t)(sizeof rowbuf_s/sizeof rowbuf_s[0]);
+    rowbuf=use_rb_stk?rowbuf_s:(float*)malloc((size_t)nu*(size_t)dim*sizeof(float));
     if(!rowbuf)goto fail;
-    #pragma omp parallel for schedule(dynamic)
+    #pragma omp parallel for schedule(dynamic) if(runs>1)
     for(int64_t r=0;r<runs;r++)q38_ple_rows(m,run_part[r],run_local[r],run_n[r],rowbuf+run_first[r]*dim);
     for(int64_t k=0;k<total;k++)
         memcpy(buffer+refs[k].at*dim,rowbuf+uniq[k]*dim,(size_t)dim*sizeof(float));
     __atomic_fetch_add(&m->ple_rows_wanted,(uint64_t)total,__ATOMIC_RELAXED);
-    free(refs);free(uniq);free(run_first);free(run_part);free(run_n);free(run_local);free(rowbuf);
+    if(!use_stk){free(refs);free(uniq);free(run_first);free(run_part);free(run_n);free(run_local);}
+    if(!use_rb_stk)free(rowbuf);
     return 1;
 fail:
-    free(refs);free(uniq);free(run_first);free(run_part);free(run_n);free(run_local);free(rowbuf);
+    if(!use_stk){free(refs);free(uniq);free(run_first);free(run_part);free(run_n);free(run_local);}
+    if(rowbuf&&rowbuf!=rowbuf_s)free(rowbuf);
     return 0;
 }
 
@@ -3699,11 +4254,159 @@ static void q38_ple_advise(Model *m,const int *ids,int S,int from) {
     for(int64_t i=(int64_t)from*c->ngram_heads;i<(int64_t)S*c->ngram_heads;i++)
         if(rows[i]>=0&&rows[i]<t->ne[1]) gguf_advise(q38_gg_ctx_of(t),t,rows[i]*rb,rb);
 }
+/* Q38_PLE_TRACE=<file> (a check, not a speed-up): every forward's first position and rows, and an
+ * FNV-1a of the PLE rows each reader took, appended as lines; two runs that must agree (Q38_PLE_AHEAD=1
+ * and 0) give the same file */
+static FILE *q38_ple_trace(void) {
+    static int init=0; static FILE *f=NULL;
+    if(!init){ init=1; const char *p=getenv("Q38_PLE_TRACE"); if(p&&*p) f=fopen(p,"a"); }
+    return f;
+}
+static unsigned long long q38_fnv(unsigned long long h,const void *p,size_t n) {
+    const unsigned char *b=(const unsigned char*)p;
+    for(size_t i=0;i<n;i++){ h^=b[i]; h*=0x100000001b3ULL; }
+    return h;
+}
+static void q38_ple_trace_rows(const char *tag,int c0,int n,const float *emb,size_t floats) {
+    FILE *f=q38_ple_trace();
+    if(!f) return;
+    fprintf(f,"%s %d %d %016llx\n",tag,c0,n,q38_fnv(0xcbf29ce484222325ULL,emb,floats*sizeof(float)));
+    fflush(f);
+}
+/* Q38_PLE_AHEAD: a served prompt of several forwards (q38_serve_prefill) has its PLE rows read on a
+ * thread of its own, a piece of `ch` rows at a time and at most `ahead` rows past the last forward's,
+ * while the forwards run; q38_ple_prefetch then waits for its rows and copies them instead of reading
+ * them in line with the card idle. The same rows, hashed from the prompt's start with the same
+ * simulated history: the same bytes as the in-line read. */
+typedef struct {
+    Model *m; const int *ids; int S, ch, ahead;
+    int64_t *rows; float **pc;      /* pc[k]: piece k's rows (positions k*ch..), freed once taken */
+    int done, taken, stop, failed;  /* under mx */
+    float *fb; int foff, fS;        /* the forward m->ple_pref is bound to (q38_pla_take): its buffer, first row, rows */
+    pthread_t th; pthread_mutex_t mx; pthread_cond_t cv; int live;
+} Q38PleAhead;
+static Q38PleAhead g_q38_pla = {.mx = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+static void *q38_pla_main(void *arg) {
+    Q38PleAhead *a=(Q38PleAhead*)arg; Model *m=a->m; Cfg *c=&m->c;
+    const int nh=c->ngram_heads; const int64_t pr=c->ngram_head_dim;
+    for(int b=0,k=0;b<a->S;b+=a->ch,k++){
+        const int n=a->S-b<a->ch?a->S-b:a->ch;
+        pthread_mutex_lock(&a->mx);
+        while(!a->stop&&b+n-a->taken>a->ahead) pthread_cond_wait(&a->cv,&a->mx);
+        const int stop=a->stop;
+        pthread_mutex_unlock(&a->mx);
+        if(stop) break;
+        float *buf=(float*)malloc((size_t)n*nh*pr*sizeof(float));
+        if(buf){
+            const int64_t i0=(int64_t)b*nh,i1=(int64_t)(b+n)*nh;
+            if(m->ple_gg&&q38_env_bool("Q38_PLE_ADVISE",1)){   /* asked of the OS first, as q38_ple_prefetch does */
+                const gguf_tensor *t=m->ple_gg; const int64_t rb=gq_row_bytes(t->type,c->ngram_head_dim);
+                #pragma omp parallel for schedule(static)
+                for(int64_t i=i0;i<i1;i++) if(a->rows[i]>=0&&a->rows[i]<t->ne[1]) gguf_advise(q38_gg_ctx_of(t),t,a->rows[i]*rb,rb);
+            }
+            #pragma omp parallel for schedule(static)
+            for(int64_t i=i0;i<i1;i++) q38_ple_row(m,a->rows[i],buf+(i-i0)*pr);
+        }
+        pthread_mutex_lock(&a->mx);
+        a->pc[k]=buf; if(!buf) a->failed=1;
+        a->done=buf?b+n:a->S; pthread_cond_broadcast(&a->cv);
+        pthread_mutex_unlock(&a->mx);
+        if(!buf) break;
+    }
+    return NULL;
+}
+/* Q38_PLE_AHEAD=1 on, 0 off; unset, on for a GGUF's table read by a chain (`chain`), whose forwards
+ * leave the CPU idle */
+static int q38_pla_on(int chain){
+    const char *e=getenv("Q38_PLE_AHEAD");
+    return e&&*e ? *e=='1' : g_q38_gguf&&chain;
+}
+/* q38_serve_prefill's: ids[0..S) of one prompt read in forwards; 0 = not started (in-line reads) */
+static int q38_pla_start(Model *m,const int *ids,int S,int ch,int ahead,int chain) {
+    Cfg *c=&m->c; Q38PleAhead *a=&g_q38_pla;
+    if(!q38_pla_on(chain)||a->live||m->mux_rows||c->ple_layer<0||c->ngram_heads<1||c->ngram_head_dim<1||S<2||ch<1||
+       !q38_env_bool("Q38_PLE_PREFETCH",1)||S>INT_MAX/c->ngram_heads) return 0;
+    a->rows=(int64_t*)malloc((size_t)S*c->ngram_heads*sizeof(int64_t));
+    a->pc=(float**)calloc((size_t)(S+ch-1)/ch,sizeof(float*));
+    if(!a->rows||!a->pc){free(a->rows);free(a->pc);a->rows=NULL;a->pc=NULL;return 0;}
+    q38_ple_hash_rows(m,ids,S,a->rows);   /* the model's history at the prompt's start, simulated across it */
+    a->m=m; a->ids=ids; a->S=S; a->ch=ch; a->ahead=ahead>ch?ahead:ch; a->done=a->taken=a->stop=a->failed=0;
+    a->fb=NULL; a->foff=a->fS=0;
+    if(pthread_create(&a->th,NULL,q38_pla_main,a)){free(a->rows);free(a->pc);a->rows=NULL;a->pc=NULL;return 0;}
+    a->live=1;
+    return 1;
+}
+/* every exit of the prompt's loop: the thread stopped, its pieces freed */
+static void q38_pla_end(void) {
+    Q38PleAhead *a=&g_q38_pla;
+    if(!a->live) return;
+    pthread_mutex_lock(&a->mx); a->stop=1; pthread_cond_broadcast(&a->cv); pthread_mutex_unlock(&a->mx);
+    pthread_join(a->th,NULL);
+    for(int k=0;k<(a->S+a->ch-1)/a->ch;k++) free(a->pc[k]);
+    free(a->pc); free(a->rows); a->pc=NULL; a->rows=NULL; a->fb=NULL; a->live=0;
+}
+/* ids[0..S) inside the prompt the thread reads, a forward's (q38_ple_prefetch): m->ple_pref bound to
+ * the thread with no rows yet (1), the forward starting at once; q38_pla_need then copies its rows as
+ * the PLE layer reaches them. 0: read in line (outside the prompt, a multiplexed step, rows already
+ * handed over). The forwards are the ones dev runs: a forward's row count picks the chain's path
+ * (layer by layer above COLI_CUDA_CHAIN_ROWS, the pooled experts on the CPU up to
+ * COLI_CUDA_CHAIN_POOL_CPU_ROWS, the lanes), and so its arithmetic. */
+static int q38_pla_take(Model *m,const int *ids,int S) {
+    Q38PleAhead *a=&g_q38_pla;
+    if(!a->live||a->m!=m||m->mux_rows||ids<a->ids||ids+S>a->ids+a->S) return 0;
+    const int off=(int)(ids-a->ids); const size_t pp=(size_t)m->c.ngram_heads*m->c.ngram_head_dim;
+    pthread_mutex_lock(&a->mx);
+    const int again=off<a->taken;   /* rows a forward took already (their pieces may be freed) */
+    pthread_mutex_unlock(&a->mx);
+    if(again) return 0;
+    float *b=(float*)malloc((size_t)S*pp*sizeof(float));
+    if(!b) return 0;
+    pthread_mutex_lock(&a->mx);
+    a->taken=off;   /* the thread may read past a skipped part */
+    if(a->ahead<S+a->ch) a->ahead=S+a->ch;   /* room for this forward's rows whatever its size */
+    pthread_cond_broadcast(&a->cv);
+    pthread_mutex_unlock(&a->mx);
+    a->fb=b; a->foff=off; a->fS=S;
+    m->ple_pref=b; m->ple_pref_rows=0;
+    return 1;
+}
+/* every reader of m->ple_pref (q38_ple, the chains' ple_rows) before rows [0, upto) of the forward: the
+ * thread's rows copied in, waited for. A piece the thread could not read is read in line from the
+ * rows it hashed at the prompt's start, never from the live history: the rows the in-line read takes. */
+static void q38_pla_need(Model *m,int upto) {
+    Q38PleAhead *a=&g_q38_pla;
+    if(!a->live||!a->fb||m->ple_pref!=a->fb) return;
+    if(upto>a->fS) upto=a->fS;
+    const int have=m->ple_pref_rows;
+    if(upto<=have) return;
+    const int nh=m->c.ngram_heads; const int64_t pr=m->c.ngram_head_dim; const size_t pp=(size_t)nh*pr;
+    const int s0=a->foff+have, s1=a->foff+upto;
+    pthread_mutex_lock(&a->mx);
+    while(a->done<s1) pthread_cond_wait(&a->cv,&a->mx);   /* a failed piece ends it: done = S */
+    pthread_mutex_unlock(&a->mx);
+    float *b=a->fb;
+    for(int s=s0;s<s1;){   /* pieces done are not written again: copied outside the lock */
+        const int k=s/a->ch, e=(k+1)*a->ch<s1?(k+1)*a->ch:s1;
+        if(a->pc[k]) memcpy(b+(size_t)(s-a->foff)*pp,a->pc[k]+(size_t)(s-k*a->ch)*pp,(size_t)(e-s)*pp*sizeof(float));
+        else {
+            #pragma omp parallel for schedule(static)
+            for(int64_t i=(int64_t)s*nh;i<(int64_t)e*nh;i++) q38_ple_row(m,a->rows[i],b+(size_t)(i-(int64_t)a->foff*nh)*pr);
+        }
+        s=e;
+    }
+    pthread_mutex_lock(&a->mx);
+    for(int k=0;k<s1/a->ch;k++){free(a->pc[k]);a->pc[k]=NULL;}   /* the pieces wholly read */
+    a->taken=s1; pthread_cond_broadcast(&a->cv);
+    pthread_mutex_unlock(&a->mx);
+    m->ple_pref_rows=upto;
+}
 static void q38_ple_prefetch(Model *m,const int *ids,int S) {
     Cfg *c=&m->c;
-    free(m->ple_pref); m->ple_pref=NULL; m->ple_pref_rows=0;
+    g_q38_pla.fb=NULL;   /* a later buffer at the same address is not the thread's */
+    q38_ple_pref_clear(m);
     if(c->ple_layer<0||S<1||c->ngram_heads<1||c->ngram_head_dim<1) return;
     if(!q38_env_bool("Q38_PLE_PREFETCH",1)) return;
+    if(q38_pla_take(m,ids,S)) return;
 
     int64_t per_row=c->ngram_head_dim, per_pos=(int64_t)c->ngram_heads*per_row;
     if(S>INT_MAX/c->ngram_heads) return;
@@ -3802,7 +4505,9 @@ static void q38_ple(Model *m,const int *ids,int S,const float *hyper,float *out)
     float *kn=falloc(W),*qn=falloc(W),*gated=falloc(W),*norm=falloc(W);
     for(int base=0;base<S;base+=B){
         int rows=S-base<B?S-base:B;
+        q38_pla_need(m,base+rows);   /* Q38_PLE_AHEAD: the block's rows from the thread */
         for(int r=0;r<rows;r++)q38_ple_row_in(m,ids,base+r,embs+(int64_t)r*E);
+        q38_ple_trace_rows("PLE",base,rows,embs,(size_t)rows*E);
         q38_dense_matmul(m,keysb,embs,&l->ple_key,rows,E,W);q38_dense_matmul(m,valueb,embs,&l->ple_value,rows,E,H);
         for(int r=0;r<rows;r++){
             int s=base+r;
@@ -4206,6 +4911,42 @@ static inline void q38_dot8_x4(float *out,const float *q,int64_t qstride,const f
     for(int g=0;g<4;g++)out[g]=q38_dot8(q+g*qstride,b,n);
 #endif
 }
+/* q38_dot8 / q38_dot8_x4 over a float16 key row (Q38_KV=f16): the same 8 lanes in the same
+ * order and the same reduction tree, so bit-identical to widening b to float and calling
+ * q38_dot8 / q38_dot8_x4. */
+static inline float q38_dot8_h(const float *a,const uint16_t *b,int n){
+#if defined(__AVX2__)&&defined(__FMA__)&&defined(__F16C__)
+    __m256 acc=_mm256_setzero_ps();int i=0;
+    for(;i+8<=n;i+=8)acc=_mm256_fmadd_ps(_mm256_loadu_ps(a+i),_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(b+i))),acc);
+    float l[8];_mm256_storeu_ps(l,acc);
+#else
+    float l[8]={0,0,0,0,0,0,0,0};int i=0;
+    for(;i+8<=n;i+=8)for(int k=0;k<8;k++)l[k]=coli_fmaf(a[i+k],kv16_to(b[i+k]),l[k]);
+#endif
+    float r=((l[0]+l[4])+(l[2]+l[6]))+((l[1]+l[5])+(l[3]+l[7]));
+    for(;i<n;i++)r=coli_fmaf(a[i],kv16_to(b[i]),r);
+    return r;
+}
+static inline void q38_dot8_h_x4(float *out,const float *q,int64_t qstride,const uint16_t *b,int n){
+#if defined(__AVX2__)&&defined(__FMA__)&&defined(__F16C__)
+    __m256 a0=_mm256_setzero_ps(),a1=a0,a2=a0,a3=a0;int i=0;
+    const float *q0=q,*q1=q+qstride,*q2=q+2*qstride,*q3=q+3*qstride;
+    for(;i+8<=n;i+=8){
+        const __m256 bv=_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(b+i)));
+        a0=_mm256_fmadd_ps(_mm256_loadu_ps(q0+i),bv,a0);a1=_mm256_fmadd_ps(_mm256_loadu_ps(q1+i),bv,a1);
+        a2=_mm256_fmadd_ps(_mm256_loadu_ps(q2+i),bv,a2);a3=_mm256_fmadd_ps(_mm256_loadu_ps(q3+i),bv,a3);
+    }
+    const __m256 acc[4]={a0,a1,a2,a3};const float *qr[4]={q0,q1,q2,q3};
+    for(int g=0;g<4;g++){
+        float l[8];_mm256_storeu_ps(l,acc[g]);
+        float r=((l[0]+l[4])+(l[2]+l[6]))+((l[1]+l[5])+(l[3]+l[7]));
+        for(int k=i;k<n;k++)r=coli_fmaf(qr[g][k],kv16_to(b[k]),r);
+        out[g]=r;
+    }
+#else
+    for(int g=0;g<4;g++)out[g]=q38_dot8_h(q+g*qstride,b,n);
+#endif
+}
 
 typedef struct { float score; int block; } Q38Block;
 static int q38_block_desc(const void *aa,const void *bb){
@@ -4213,37 +4954,116 @@ static int q38_block_desc(const void *aa,const void *bb){
     if(a->score>b->score)return -1;if(a->score<b->score)return 1;return a->block-b->block;
 }
 
-/* K and V rounded to float16 where they are made (kv16.h): the CPU's rows here, the CUDA and
- * Vulkan chains' (CC_EW_F16, VKC_EW_F16), so every backend holds the same values; the host's
- * caches keep them as floats and the CUDA chain's mirrors as halves (cc_attn_h: half the device
- * memory a context takes, the rest for the experts). Q38_KV=f32 keeps float32, f16 rounds;
- * unset, a served model rounds and an argv run (its .json references are float32) does not.
- * The index keys stay float32: they choose the positions. */
-static int g_q38_kv16=-1;
-static inline int q38_kv16(void){
-    if(g_q38_kv16<0){
-        const char *e=getenv("Q38_KV"),*s=getenv("SERVE");
-        g_q38_kv16=e&&*e?strcmp(e,"f32")!=0:(s&&s[0]=='1');
+/* ---- QSA pooled index keys ---------------------------------------------------
+ * The ranking scores every complete block of R index-key rows by its pooled
+ * key: the R raw rows averaged, normed (idx_kn) and roped at the block's first
+ * position. One place computes it, so the cache below and the re-pooling path
+ * do the same arithmetic in the same order and give the same bits. */
+static void q38_qsa_pool_block(const Model *m,float *pool,const float *IKl,int b,int R,int ID,
+                               const float *kn,float eps,int rotary_dim,float theta) {
+    memset(pool,0,(size_t)ID*sizeof(float));
+    for(int r=0;r<R;r++){const float *raw=IKl+(int64_t)(b*R+r)*ID;for(int d=0;d<ID;d++)pool[d]+=raw[d]/R;}
+    q38_rms0(pool,pool,kn,ID,eps);q38_rope_pos(m,pool,ID,rotary_dim,b*R,theta);
+}
+
+/* Q38_QSA_PK (default 0): 0 = re-pool every block from IK at every step (the
+ * reference); 1 = keep each layer's pooled keys (Q38PkCache) as blocks
+ * complete and rank from them; 2 = keep them, but also re-pool every block,
+ * rank from the re-pooled key and count any block whose cached bits differ
+ * (g_q38_qsa_pk_mism): a check of the cache that cannot change the output.
+ * Read once; a test sets g_q38_qsa_pk directly. */
+static int g_q38_qsa_pk=-1;
+static unsigned long long g_q38_qsa_pk_mism,g_q38_qsa_pk_resets,g_q38_qsa_pk_built;
+static int q38_qsa_pk_mode(void) {
+    if(g_q38_qsa_pk<0){
+        const char *e=getenv("Q38_QSA_PK");
+        int v=e&&*e?atoi(e):0;
+        g_q38_qsa_pk=v==1||v==2?v:0;
+        if(e&&*e&&v!=0&&v!=1&&v!=2)fprintf(stderr,"qwen38: Q38_QSA_PK=%s ignored (0, 1 or 2)\n",e);
     }
-    return g_q38_kv16;
+    return g_q38_qsa_pk;
 }
-/* the host's K/V caches (Q38Kv): a half an element where q38_kv16 rounds, a float otherwise */
-static inline size_t q38_kv_es(void){return q38_kv16()?sizeof(uint16_t):sizeof(float);}
-static inline Q38Kv *q38_kv_alloc(size_t n){return n>SIZE_MAX/sizeof(float)?NULL:(Q38Kv*)malloc(n*q38_kv_es());}
-static inline void *q38_kv_at(Q38Kv *b,size_t i){return (char*)b+i*q38_kv_es();}
-static inline const void *q38_kv_cat(const Q38Kv *b,size_t i){return (const char*)b+i*q38_kv_es();}
-/* n floats in at element i: rounded to halves where the cache holds them (exact: they are float16's already) */
-static inline void q38_kv_put(Q38Kv *b,size_t i,const float *src,size_t n){
-    if(q38_kv16())kv16_pack((uint16_t*)b+i,src,(int64_t)n);else memcpy((float*)b+i,src,n*sizeof(float));
+
+/* The pooled keys of IKl's complete blocks below `visible`, for a step whose
+ * own rows [first, visible) were just written into IKl (first <= visible).
+ *
+ * What stays valid. A block is kept only if all its rows are below `first`
+ * (rows from `first` on are this step's). Rows below `first` may have been
+ * rewritten since the cache was last brought up to date, without the host
+ * attention seeing it: a speculative rollback re-run by the CUDA chain, which
+ * copies its rows back (qwen38_cuda_chain.h), a prefix-store, park or segment
+ * restore, a bank read back from the card. Every such write is either a whole
+ * replacement of the rows or a rollback-and-run-forward, and kv_len only moves
+ * forward by writing rows, so the rows they changed form one suffix ending at
+ * row first-1. A suffix that reaches any kept block reaches the last one: so
+ * the last kept block is pooled again from IKl and compared bit for bit, and
+ * on any difference the whole cache is rebuilt from IKl (the cost of one
+ * re-pooling step, what Q38_QSA_PK=0 pays at every step). A different IK
+ * buffer (q38_seq_swap, a segment swapped in, ensure_kv) starts from empty.
+ * Q38_QSA_PK=2 checks every block on top of this.
+ *
+ * The limit. The suffix is of rows written; the check sees rows whose bits
+ * changed. They are the same set when a rewrite changes every row it writes,
+ * which holds for a different conversation (an attention layer's index keys
+ * depend on every earlier token through the layers below it). It need not
+ * hold when the same tokens are written again by another route (a row the
+ * card ran where the host had run it, a store checkpoint made by the chain):
+ * if such a rewrite leaves the last kept block's bits as they were but not an
+ * older block's, that block keeps its old key. A writer that knows the first
+ * row it writes says so with q38_qsa_pk_drop_from, which is exact. */
+static void q38_qsa_pk_sync(const Model *m,Q38PkCache *e,const float *IKl,int first,int visible,int R,int ID,
+                            const float *kn,float eps,int rotary_dim,float theta) {
+    int need=visible/R,keep=first/R;
+    if(e->ik!=IKl){e->ik=IKl;e->len=0;}
+    if(e->len>keep)e->len=keep;
+    if(e->len>0){
+        float *chk=falloc(ID);
+        q38_qsa_pool_block(m,chk,IKl,e->len-1,R,ID,kn,eps,rotary_dim,theta);
+        if(memcmp(chk,e->pk+(int64_t)(e->len-1)*ID,(size_t)ID*sizeof(float))){e->len=0;g_q38_qsa_pk_resets++;}
+        free(chk);
+    }
+    if(need>e->cap){
+        int cap=e->cap>0?e->cap:64;
+        while(cap<need)cap=cap>INT_MAX/2?need:cap*2;
+        float *pk=(float*)realloc(e->pk,(size_t)cap*ID*sizeof(float));
+        if(!pk){fprintf(stderr,"OOM QSA pooled keys\n");exit(1);}
+        e->pk=pk;e->cap=cap;
+    }
+    int from=e->len;
+    /* blocks are independent and each is computed whole by one thread: bit-identical to serial */
+    #pragma omp parallel for schedule(static) if(need-from>16)
+    for(int b=from;b<need;b++)
+        q38_qsa_pool_block(m,e->pk+(int64_t)b*ID,IKl,b,R,ID,kn,eps,rotary_dim,theta);
+    if(need>from){e->len=need;g_q38_qsa_pk_built+=(unsigned long long)(need-from);}
 }
-static inline void q38_kv_get(float *dst,const Q38Kv *b,size_t i,size_t n){
-    if(q38_kv16())kv16_unpack(dst,(const uint16_t*)b+i,(int64_t)n);else memcpy(dst,(const float*)b+i,n*sizeof(float));
+
+/* the per-layer caches of a Model or a Q38Seq: allocated at first use */
+static Q38PkCache *q38_qsa_pk_table(Q38PkCache **slot,int layers) {
+    if(!*slot){
+        *slot=(Q38PkCache*)calloc((size_t)layers+1,sizeof(Q38PkCache));
+        if(!*slot){fprintf(stderr,"OOM QSA pooled-key table\n");exit(1);}
+    }
+    return *slot;
 }
-/* n elements at i as floats: in place for a cache of floats, else widened into tmp (n floats) */
-static inline const float *q38_kv_row(const Q38Kv *b,size_t i,size_t n,float *tmp){
-    if(!q38_kv16())return (const float*)b+i;
-    kv16_unpack(tmp,(const uint16_t*)b+i,(int64_t)n);
-    return tmp;
+static void q38_qsa_pk_free(Q38PkCache **slot,int layers) {
+    if(!*slot)return;
+    for(int i=0;i<=layers;i++)free((*slot)[i].pk);
+    free(*slot);*slot=NULL;
+}
+/* Every layer's pooled keys forgotten (they are rebuilt from IK at the next
+ * step). For a writer that replaces IK rows in place: the check in
+ * q38_qsa_pk_sync already catches it, this makes it certain. */
+static void q38_qsa_pk_invalidate(Q38PkCache *t,int layers) {
+    if(!t)return;
+    for(int i=0;i<=layers;i++){t[i].len=0;t[i].ik=NULL;}
+}
+/* Rows from `row` on are about to be rewritten in place (every layer's IK, as
+ * a rollback copy-back or a restore writes them): only the blocks wholly below
+ * `row` stay. R is the indexer's block size (c.idx_ratio). */
+static void q38_qsa_pk_drop_from(Q38PkCache *t,int layers,int row,int R) {
+    if(!t)return;
+    int keep=row>0&&R>0?row/R:0;
+    for(int i=0;i<=layers;i++)if(t[i].len>keep)t[i].len=keep;
 }
 
 #ifdef Q38_METAL
@@ -4264,6 +5084,7 @@ static void q38_attn_core(Model *m,Layer *l,int layer,int S,int pos_base,float *
      * ranking, which reads the whole IK[0..pos] prefix.  Guarded on S>1 so
      * decode keeps the serial path it has today. */
     const Q38Row *mr=m->mux_rows;   /* a multiplexed step: each row's own conversation and position */
+    const int kv16=q38_kv16();
     #pragma omp parallel for schedule(static) if(S>1)
     for(int s=0;s<S;s++){
         int pos=mr?mr[s].pos:pos_base+s;
@@ -4287,6 +5108,27 @@ static void q38_attn_core(Model *m,Layer *l,int layer,int S,int pos_base,float *
      *   B  each row's ranking and selection;
      *   C  attention by (row, head). */
     double qsa_started=now_s();
+    /* Q38_QSA_PK: bring each conversation's pooled keys up to its last row,
+     * now that every IK row of this step is written; Phase A below reads
+     * them instead of re-pooling. Serial over conversations (one, unless
+     * multiplexed), parallel over new blocks inside q38_qsa_pk_sync. */
+    const int pk_mode=q38_qsa_pk_mode();
+    if(pk_mode){
+        for(int s=0;s<S;s++){
+            Q38Seq *sq=mr?mr[s].seq:NULL;
+            int dup=0;
+            for(int t=0;t<s&&!dup;t++)dup=(mr?mr[t].seq:NULL)==sq;
+            if(dup)continue;   /* this conversation's rows were taken with its first one */
+            int first=mr?mr[s].pos:pos_base,last=mr?mr[s].pos:pos_base+S-1;
+            if(mr)for(int t=s+1;t<S;t++)if(mr[t].seq==sq){
+                if(mr[t].pos<first)first=mr[t].pos;
+                if(mr[t].pos>last)last=mr[t].pos;
+            }
+            Q38PkCache *tab=q38_qsa_pk_table(sq?&sq->qsa_pk:&m->qsa_pk,c->layers);
+            q38_qsa_pk_sync(m,&tab[layer],sq?sq->IK[layer]:m->IK[layer],first,last+1,R,ID,
+                            l->idx_kn,c->eps,c->rotary_dim,theta);
+        }
+    }
     int maxblocks=0;
     int *nblk=(int*)malloc((size_t)S*sizeof(int)),*nsel=(int*)calloc((size_t)S,sizeof(int));
     float *qidx=falloc((int64_t)S*IQ*ID);
@@ -4309,12 +5151,20 @@ static void q38_attn_core(Model *m,Layer *l,int layer,int S,int pos_base,float *
             const int b=shared_ik?it:it%maxblocks,s0=shared_ik?0:it/maxblocks,s1=shared_ik?S:s0+1;
             if(!shared_ik&&b>=nblk[s0])continue;
             const float *IKl=mr?mr[s0].seq->IK[layer]:m->IK[layer];
-            memset(pool,0,(size_t)ID*sizeof(float));for(int r=0;r<R;r++){const float *raw=IKl+(int64_t)(b*R+r)*ID;for(int d=0;d<ID;d++)pool[d]+=raw[d]/R;}
-            q38_rms0(pool,pool,l->idx_kn,ID,c->eps);q38_rope_pos(m,pool,ID,c->rotary_dim,b*R,theta);   /* the block's first row's position (transformers' group-start M-RoPE) */
+            const float *PKl=pk_mode?(mr?mr[s0].seq->qsa_pk:m->qsa_pk)[layer].pk:NULL;
+            const float *pk=pool;
+            if(pk_mode==1)pk=PKl+(int64_t)b*ID;
+            else {
+                q38_qsa_pool_block(m,pool,IKl,b,R,ID,l->idx_kn,c->eps,c->rotary_dim,theta);
+                if(pk_mode==2&&memcmp(pool,PKl+(int64_t)b*ID,(size_t)ID*sizeof(float))){
+                    #pragma omp atomic
+                    g_q38_qsa_pk_mism++;
+                }
+            }
             for(int s=s0;s<s1;s++){
                 if(b>=nblk[s])continue;
                 const float *qs=qidx+(int64_t)s*IQ*ID;
-                float score=0.f;for(int h=0;h<IQ;h++){float a=q38_dot8(qs+(int64_t)h*ID,pool,ID);if(a>0.f)score+=a;}
+                float score=0.f;for(int h=0;h<IQ;h++){float a=q38_dot8(qs+(int64_t)h*ID,pk,ID);if(a>0.f)score+=a;}
                 rank[(int64_t)s*maxblocks+b]=(Q38Block){score/sqrtf((float)ID),b};
             }
         }
@@ -4396,13 +5246,23 @@ static void q38_attn_core(Model *m,Layer *l,int layer,int S,int pos_base,float *
                 mx[g]=-INFINITY;
             }
             for(int j=0;j<ns;j++){
-                const float *kh=q38_kv_row(Kl,((size_t)kv*m->kv_cap+sel[j])*D,(size_t)D,kvrow);
+                int64_t at=((int64_t)kv*m->kv_cap+sel[j])*D;
                 int g=0;
-                for(;g+4<=gq;g+=4){
-                    float d4[4];q38_dot8_x4(d4,qh+(int64_t)g*D,D,kh,D);
-                    for(int e=0;e<4;e++){float a=d4[e];a/=sqrtf((float)D);score[(int64_t)(g+e)*ns+j]=a;if(a>mx[g+e])mx[g+e]=a;}
+                if(kv16){
+                    const uint16_t *kh=(const uint16_t*)Kl+at;
+                    for(;g+4<=gq;g+=4){
+                        float d4[4];q38_dot8_h_x4(d4,qh+(int64_t)g*D,D,kh,D);
+                        for(int e=0;e<4;e++){float a=d4[e];a/=sqrtf((float)D);score[(int64_t)(g+e)*ns+j]=a;if(a>mx[g+e])mx[g+e]=a;}
+                    }
+                    for(;g<gq;g++){float a=q38_dot8_h(qh+(int64_t)g*D,kh,D);a/=sqrtf((float)D);score[(int64_t)g*ns+j]=a;if(a>mx[g])mx[g]=a;}
+                } else {
+                    const float *kh=(const float*)Kl+at;
+                    for(;g+4<=gq;g+=4){
+                        float d4[4];q38_dot8_x4(d4,qh+(int64_t)g*D,D,kh,D);
+                        for(int e=0;e<4;e++){float a=d4[e];a/=sqrtf((float)D);score[(int64_t)(g+e)*ns+j]=a;if(a>mx[g+e])mx[g+e]=a;}
+                    }
+                    for(;g<gq;g++){float a=q38_dot8(qh+(int64_t)g*D,kh,D);a/=sqrtf((float)D);score[(int64_t)g*ns+j]=a;if(a>mx[g])mx[g]=a;}
                 }
-                for(;g<gq;g++){float a=q38_dot8(qh+(int64_t)g*D,kh,D);a/=sqrtf((float)D);score[(int64_t)g*ns+j]=a;if(a>mx[g])mx[g]=a;}
             }
             for(int g=0;g<gq;g++){
                 float *sc=score+(int64_t)g*ns,dn=0.f;
@@ -4410,8 +5270,26 @@ static void q38_attn_core(Model *m,Layer *l,int layer,int S,int pos_base,float *
                 den[g]=dn;memset(heads+(int64_t)s*QH*D+(int64_t)(h0+g)*D,0,(size_t)D*sizeof(float));
             }
             for(int j=0;j<ns;j++){
-                const float *vh=q38_kv_row(Vl,((size_t)kv*m->kv_cap+sel[j])*D,(size_t)D,kvrow);
-                for(int g=0;g<gq;g++){float a=score[(int64_t)g*ns+j]/den[g];float *oh=heads+(int64_t)s*QH*D+(int64_t)(h0+g)*D;for(int d=0;d<D;d++)oh[d]+=a*vh[d];}
+                int64_t at=((int64_t)kv*m->kv_cap+sel[j])*D;
+                if(kv16){
+                    const uint16_t *vh=(const uint16_t*)Vl+at;
+                    int g=0;
+                    for(;g+4<=gq;g+=4){
+                        float *oh=heads+(int64_t)s*QH*D+(int64_t)(h0+g)*D;
+                        kv16_axpy_x4(oh,oh+D,oh+2*D,oh+3*D,
+                                     score[(int64_t)g*ns+j]/den[g],score[(int64_t)(g+1)*ns+j]/den[g+1],
+                                     score[(int64_t)(g+2)*ns+j]/den[g+2],score[(int64_t)(g+3)*ns+j]/den[g+3],vh,D);
+                    }
+                    for(;g+2<=gq;g+=2){
+                        float *oh=heads+(int64_t)s*QH*D+(int64_t)(h0+g)*D;
+                        kv16_axpy_x2(oh,oh+D,score[(int64_t)g*ns+j]/den[g],score[(int64_t)(g+1)*ns+j]/den[g+1],vh,D);
+                    }
+                    for(;g<gq;g++)
+                        kv16_axpy(heads+(int64_t)s*QH*D+(int64_t)(h0+g)*D,score[(int64_t)g*ns+j]/den[g],vh,D);
+                } else {
+                    const float *vh=(const float*)Vl+at;
+                    for(int g=0;g<gq;g++){float a=score[(int64_t)g*ns+j]/den[g];float *oh=heads+(int64_t)s*QH*D+(int64_t)(h0+g)*D;for(int d=0;d<D;d++)oh[d]+=a*vh[d];}
+                }
             }
             for(int g=0;g<gq;g++){
                 const float *qraw=qp+(int64_t)s*QH*2*D+(int64_t)(h0+g)*2*D;float *oh=heads+(int64_t)s*QH*D+(int64_t)(h0+g)*D;
@@ -4454,7 +5332,16 @@ static void q38_attention(Model *m,Layer *l,int layer,const float *x,int S,int p
 static int g_q38_gguf_tier;   /* the tier holds a GGUF's experts as the file has them (q38_tier_start) */
 static int g_q38_fp8_tier;    /* the tier holds native FP8 experts: the CUDA chain defaults on, as for a GGUF (q38cc_env_on) */
 static int g_q38_i4_tier;     /* the tier holds the int4-g64 sidecar's experts (its int4 copy mode, planar sources) */
+static int g_q38_mx4_tier;    /* the tier holds the experts-mxfp4/ records' matrices, fmt 7 (q38_tier_start) */
 static void q38_tier_note(int layer,int eid,const Slot *ex) {
+    if(g_q38_mx4_tier){
+        /* the record's codes and ue8m0 bytes, where the slot points into it (the tier copies them
+         * before qt_note returns); the bytes ride the float* parameters, as fmt 7 uploads take them */
+        if(!qt_ready()||ex->gate.kind!=Q38_WEIGHT_MXFP4)return;
+        qt_note(layer,eid,(const uint8_t*)ex->gate.data,(const uint8_t*)ex->up.data,(const uint8_t*)ex->down.data,
+                (const float*)ex->gate.x2q,(const float*)ex->up.x2q,(const float*)ex->down.x2q);
+        return;
+    }
     if(g_q38_i4_tier){
         /* the sidecar's planar blocks and their scales per matrix, as the record has them, or back from the CPU's
          * copy interleaved by 16 into a buffer of this thread's (the tier copies before qt_note returns) */
@@ -4535,7 +5422,7 @@ static int q38_cuda_gq_fmt(const Q38Weight *w) {
 }
 static void q38_trunk_add(Q38Weight *w,const char *name,int layer) {
     int gq=g_trunk_offer_gpu&&q38_cuda_gq_fmt(w);   /* a GGUF's matrix goes up as its blocks, nothing for the CPU to convert */
-    if(!w||!w->data||(!gq&&w->kind!=Q38_WEIGHT_BF16&&w->kind!=Q38_WEIGHT_F32))return;
+    if(!w||(!w->data&&!w->q8)||(!gq&&w->kind!=Q38_WEIGHT_BF16&&w->kind!=Q38_WEIGHT_F32))return;
     size_t bytes=gq?(size_t)w->rows*(((size_t)gq_row_bytes(q38_cuda_gq_fmt(w)-100,w->cols)+3)/4*4)
                    :(size_t)w->rows*w->cols+(size_t)w->rows*sizeof(float);
     /* Q38_TRUNK_MIN_KB (default 1024): a round trip costs more than a tiny
@@ -4614,6 +5501,51 @@ static void q38_trunk_quantize(const Q38Weight *w,int8_t **qp,float **scp) {
     int O=w->rows,I=w->cols;
     int8_t *q=(int8_t*)malloc((size_t)O*I); float *sc=(float*)malloc((size_t)O*sizeof(float));
     if(!q||!sc){fprintf(stderr,"OOM trunk quantization\n");exit(1);}
+#if defined(__AVX2__)
+    if(w->kind==Q38_WEIGHT_BF16){
+        const uint16_t *bf=(const uint16_t*)w->data;
+        #pragma omp parallel for schedule(static)
+        for(int r=0;r<O;r++){
+            const uint16_t *srow=bf+(size_t)r*I;
+            int8_t *dst=q+(size_t)r*I;
+            const __m256 abs_mask=_mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+            __m256 vmx=_mm256_setzero_ps();
+            int k=0;
+            for(;k+16<=I;k+=16){
+                __m256 v0=_mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(srow+k))),16));
+                __m256 v1=_mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(srow+k+8))),16));
+                vmx=_mm256_max_ps(vmx,_mm256_max_ps(_mm256_and_ps(v0,abs_mask),_mm256_and_ps(v1,abs_mask)));
+            }
+            __m128 hi=_mm256_extractf128_ps(vmx,1), lo=_mm256_castps256_ps128(vmx);
+            __m128 m4=_mm_max_ps(lo,hi);
+            m4=_mm_max_ps(m4,_mm_movehl_ps(m4,m4));
+            m4=_mm_max_ss(m4,_mm_shuffle_ps(m4,m4,1));
+            float mx=_mm_cvtss_f32(m4);
+            for(;k<I;k++){ float a=fabsf(bf16_to_f32(srow[k])); if(a>mx)mx=a; }
+            float s=mx>0.f?mx/127.f:1.f, inv=1.f/s; sc[r]=s;
+            const __m256 vinv=_mm256_set1_ps(inv);
+            const __m256i vmin=_mm256_set1_epi32(-127), vmax=_mm256_set1_epi32(127);
+            k=0;
+            for(;k+32<=I;k+=32){
+                __m256 f0=_mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(srow+k))),16));
+                __m256 f1=_mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(srow+k+8))),16));
+                __m256 f2=_mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(srow+k+16))),16));
+                __m256 f3=_mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(srow+k+24))),16));
+                __m256i q0=_mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(f0,vinv)),vmin),vmax);
+                __m256i q1=_mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(f1,vinv)),vmin),vmax);
+                __m256i q2=_mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(f2,vinv)),vmin),vmax);
+                __m256i q3=_mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(f3,vinv)),vmin),vmax);
+                __m256i p16_lo=_mm256_permute4x64_epi64(_mm256_packs_epi32(q0,q1),0xD8);
+                __m256i p16_hi=_mm256_permute4x64_epi64(_mm256_packs_epi32(q2,q3),0xD8);
+                __m256i p8=_mm256_permute4x64_epi64(_mm256_packs_epi16(p16_lo,p16_hi),0xD8);
+                _mm256_storeu_si256((__m256i*)(dst+k),p8);
+            }
+            for(;k<I;k++){int v=(int)lrintf(bf16_to_f32(srow[k])*inv); if(v>127)v=127; if(v<-127)v=-127; dst[k]=(int8_t)v;}
+        }
+        *qp=q; *scp=sc;
+        return;
+    }
+#endif
     #pragma omp parallel for schedule(static)
     for(int r=0;r<O;r++){
         float row[8192]; float *src=row; float *heap=NULL;
@@ -4789,6 +5721,27 @@ static void q38_trunk_cpu_int8(Model *m) {
                   n4,bytes4/1073741824.0,weighted);
     fprintf(stderr,"[qwen38] trunk: %d matrices int8 on the CPU (%.2f GiB, %.2f GiB of BF16 released) in %.1fs; Q38_TRUNK_CPU_INT8=0 keeps BF16\n",
             n,bytes/1073741824.0,released/1073741824.0,now_s()-t0);
+    if(g_q38_tc.hit&&g_q38_tc.hits>0)
+        fprintf(stderr,"[qwen38] trunk cache hit: %s (%llu matrices, %.2f GiB pre-quantized int8)\n",
+                g_q38_tc.path,(unsigned long long)g_q38_tc.hits,(double)g_q38_tc.hit_bytes/1073741824.0);
+    else if(g_q38_tc.active&&!g_q38_tc.hit&&g_trunk_n>0){
+        const char **tc_nm=(const char**)calloc((size_t)g_trunk_n,sizeof(const char*));
+        int *tc_r=(int*)calloc((size_t)g_trunk_n,sizeof(int));
+        int *tc_c=(int*)calloc((size_t)g_trunk_n,sizeof(int));
+        const int8_t **tc_q=(const int8_t**)calloc((size_t)g_trunk_n,sizeof(const int8_t*));
+        const float **tc_s=(const float**)calloc((size_t)g_trunk_n,sizeof(const float*));
+        if(tc_nm&&tc_r&&tc_c&&tc_q&&tc_s){
+            for(int i=0;i<g_trunk_n;i++){
+                Q38Weight *w=g_trunk[i].w;
+                if(!g_trunk[i].gq&&w&&w->src&&w->q8&&w->q8sc){
+                    tc_nm[i]=w->src; tc_r[i]=w->rows; tc_c[i]=w->cols; tc_q[i]=w->q8; tc_s[i]=w->q8sc;
+                }
+            }
+            q38_tc_save(g_trunk_n,tc_nm,tc_r,tc_c,tc_q,tc_s);
+        }
+        free(tc_nm); free(tc_r); free(tc_c); free(tc_q); free(tc_s);
+    }
+    q38_tc_close();
 }
 
 /* The trunk's int8 rows interleaved by 16 for the CPU's kernel (idot.h matmul_q_idot_r16):
@@ -4960,6 +5913,57 @@ static void q38_dho_count(Q38Weight *w,size_t *bytes,int *n) {
 }
 #endif
 
+#ifdef COLI_CUDA
+/* ---- the trunk on the card only -------------------------------------------------
+ * With the CUDA chain up, every matrix the tier placed answers from the card: the chain's
+ * steps and a decode GEMV. Its int8 rows on the host (3.97 GiB on Qwen3.8-Flash-Next)
+ * served only prefill rows on the per-matrix path. They go once the chain is up
+ * (Q38_TRUNK_HOST_KEEP=1 keeps them). A CPU that needs such a matrix again takes the
+ * card's batched GEMV first, else reads it back from the checkpoint and quantizes it as
+ * at load (the same bytes), and keeps it. */
+static Model *g_q38_card_only_model;
+static pthread_mutex_t g_q38_card_only_mx=PTHREAD_MUTEX_INITIALIZER;
+static unsigned g_q38_card_only_reloads;
+static int q38_trunk_host_keep(void) { return q38_env_bool("Q38_TRUNK_HOST_KEEP",0); }
+/* The host bytes of the placed matrices' int8 rows; release = 1 frees them. */
+static size_t q38_trunk_card_only(Model *m,int release) {
+    size_t bytes=0; int n=0;
+    for(int i=0;i<g_trunk_n;i++){
+        Q38Weight *w=g_trunk[i].w;
+        if(!w->gpu||!w->q8||!w->src)continue;
+        size_t b=(size_t)w->rows*w->cols+(size_t)w->rows*sizeof(float);
+        bytes+=b; n++;
+        if(!release)continue;
+        free(w->q8); free(w->q8sc); w->q8=NULL; w->q8sc=NULL; w->q8_gone=1;
+        m->resident_weight_bytes-=b;
+    }
+    if(release&&n){
+        g_q38_card_only_model=m;
+        fprintf(stderr,"[qwen38] trunk: %d matrices on the card only, %.2f GiB of host int8 rows released "
+                       "(read back from the checkpoint if the CPU needs one; Q38_TRUNK_HOST_KEEP=1 keeps them)\n",
+                n,bytes/1073741824.0);
+    }
+    return bytes;
+}
+static void q38_trunk_reload(Q38Weight *w) {
+    pthread_mutex_lock(&g_q38_card_only_mx);
+    if(w->q8_gone){
+        Model *m=g_q38_card_only_model;
+        if(!m||!w->src){fprintf(stderr,"qwen38: a trunk matrix the card held alone cannot be read back\n");exit(1);}
+        size_t keep=m->resident_weight_bytes;
+        Q38Weight nw=q38_load_weight(m,w->src,w->rows,w->cols);
+        q38_trunk_quantize(&nw,&w->q8,&w->q8sc);
+        q38_weight_free(&nw);
+        m->resident_weight_bytes=keep+(size_t)w->rows*w->cols+(size_t)w->rows*sizeof(float);
+        w->q8_gone=0;
+        if(!g_q38_card_only_reloads++)
+            fprintf(stderr,"[qwen38] trunk: the CPU needs %s, which the card held alone: read back from the checkpoint "
+                           "(each one read stays)\n",w->src);
+    }
+    pthread_mutex_unlock(&g_q38_card_only_mx);
+}
+#endif
+
 /* after qt_init: quantize and upload what the placer accepted */
 static void q38_trunk_place_all(Model *m) {
     int placed=0,offered=g_trunk_n,release=q38_trunk_cpu_int8_wanted(); size_t placed_bytes=0,released=0; double t0=now_s();
@@ -4976,7 +5980,7 @@ static void q38_trunk_place_all(Model *m) {
                 if(!rows){fprintf(stderr,"OOM GGUF trunk matrix for the device\n");exit(1);}
                 gq_r16_unpack(w->gq_type,rows,(const uint8_t*)w->data,O,I);
             }
-            int h=qt_dense_init_fmt(rows?(const void*)rows:w->data,NULL,NULL,fmt,I,O,dev);
+            int h=qt_dense_init_fmt(rows?(const void*)rows:w->data,NULL,NULL,fmt,I,O,dev,1.f);
             free(rows);
             if(h>=0){ w->gpu=h+1; placed++; placed_bytes+=(size_t)O*gq_row_bytes(fmt-100,I); }
             continue;
@@ -5013,10 +6017,11 @@ static void q38_trunk_place_all(Model *m) {
  * tier reads that itself); it needs every layer's experts in native FP8 with
  * the block-scale bank resident, because the GPU kernels consume exactly the
  * checkpoint layout (e4m3 bytes + [ceil(O/128), ceil(I/128)] scales). */
-/* The CUDA tier's warm start for a GGUF's experts: the history's most used (.coli_usage,
- * qt_heat_order) until the budget is full, read by layer and expert as the file has them
- * (the three matrices' rows) in parallel and handed over (the tier copies them). Before,
- * the tier started empty and filled as the CPU's experts passed, converting each. */
+/* The CUDA tier's warm start for a GGUF's experts and for the experts-mxfp4/ records: the
+ * history's most used (.coli_usage, qt_heat_order) until the budget is full, read by layer and
+ * expert as the files have them (the three matrices' rows, or one record) in parallel and handed
+ * over (the tier copies them). Before, the tier started empty and filled as the CPU's experts
+ * passed, converting each. */
 static void q38_tier_warm(Model *m,int hist) {
     Cfg *c=&m->c; const int L=c->layers,E=c->experts,all=L*E;
     const char *w=getenv("COLI_CUDA_TIER_WARM");   /* 0: the tier fills as experts pass */
@@ -5038,11 +6043,129 @@ static void q38_tier_warm(Model *m,int hist) {
         free(in);
     }
     double t0=now_s();
+    const gguf_tensor *(*lt)[3]=(const gguf_tensor *(*)[3])calloc((size_t)L,sizeof(*lt));
+    int64_t (*leb)[3]=(int64_t (*)[3])calloc((size_t)L,sizeof(*leb));
+    if(lt&&leb){
+        for(int l=0;l<L;l++){
+            q38_gg_expert_tensors(m,l,lt[l]);
+            for(int k=0;k<3;k++) leb[l][k]=lt[l][k]->nbytes/E;
+        }
+    }
+    int start_i=0;
+#ifdef COLI_CUDA
+    {
+        const char *wd_env=getenv("Q38_WARM_DIRECT");
+        int want_wd=!(wd_env&&wd_env[0]=='0');
+        if(want_wd&&n>0&&lt&&leb&&qt_warm_gguf_ready()){
+            enum { Q38_GWAVE = 64 };
+            size_t max_sl=qt_warm_gguf_max_slot();
+            size_t stg_stride=(max_sl*(size_t)Q38_GWAVE+4095u)&~(size_t)4095u;
+            uint8_t *stg_base=NULL;
+            if(max_sl>0){
+#ifdef _WIN32
+                stg_base=(uint8_t*)_aligned_malloc(2*stg_stride,4096);
+#else
+                if(posix_memalign((void**)&stg_base,4096,2*stg_stride)) stg_base=NULL;
+#endif
+            }
+            if(stg_base){
+                memset(stg_base,0,2*stg_stride);
+                uint8_t *stg[2]={stg_base,stg_base+stg_stride};
+                int pinned=coli_cuda_host_register(stg_base,2*stg_stride);
+                int ok_all=1,done_n=0,cur=0;
+                int prev_valid=0,prev_dev=0,prev_cnt=0,prev_l[Q38_GWAVE],prev_e[Q38_GWAVE],prev_aslot[Q38_GWAVE];
+                for(int w0=0;w0<n&&ok_all;){
+                    int l=pl[w0],w1=w0+1;
+                    while(w1<n&&w1-w0<Q38_GWAVE&&pl[w1]==l)w1++;
+                    int cnt=w1-w0,dev=0,aslot[Q38_GWAVE],got=0;
+                    void *dptr[Q38_GWAVE];
+                    size_t ou=0,od=0,sl=0;
+                    for(int k=0;k<cnt;k++){
+                        if(!qt_warm_gguf_begin(l,pe[w0+k],&dev,&dptr[k],&ou,&od,&sl,&aslot[k]))break;
+                        got++;
+                    }
+                    if(got!=cnt){
+                        for(int k=0;k<got;k++)qt_warm_gguf_commit(l,pe[w0+k],aslot[k],0);
+                        ok_all=0; break;
+                    }
+                    const gguf_tensor *tg=lt[l][0],*tu=lt[l][1],*td=lt[l][2];
+                    int64_t ebg=leb[l][0],ebu=leb[l][1],ebd=leb[l][2];
+                    uint8_t *sb=stg[cur];
+                    #pragma omp parallel for schedule(static)
+                    for(int k=0;k<cnt;k++){
+                        int e=pe[w0+k];
+                        uint8_t *dst=sb+(size_t)k*sl;
+                        q38_gg_read(tg,dst,(int64_t)e*ebg,ebg);
+                        q38_gg_read(tu,dst+ou,(int64_t)e*ebu,ebu);
+                        q38_gg_read(td,dst+od,(int64_t)e*ebd,ebd);
+                    }
+                    if(prev_valid){
+                        int sy=coli_cuda_pipe_sync(prev_dev);
+                        for(int k=0;k<prev_cnt;k++){
+                            if(!qt_warm_gguf_commit(prev_l[k],prev_e[k],prev_aslot[k],sy))ok_all=0;
+                            else if(sy)done_n++;
+                        }
+                        prev_valid=0;
+                        if(!sy){
+                            for(int k=0;k<cnt;k++)qt_warm_gguf_commit(l,pe[w0+k],aslot[k],0);
+                            ok_all=0; break;
+                        }
+                        if(ok_all)start_i=w0;   /* the previous wave is in: the CPU loop starts past it */
+                    }
+                    int contig=1;
+                    for(int k=1;k<cnt&&contig;k++)
+                        if((const char*)dptr[k]!=(const char*)dptr[0]+(size_t)k*sl)contig=0;
+                    int async_ok=0;
+                    if(pinned&&contig&&coli_cuda_copy_async(dev,dptr[0],sb,(size_t)cnt*sl)){
+                        async_ok=1;
+                        prev_valid=1; prev_dev=dev; prev_cnt=cnt;
+                        for(int k=0;k<cnt;k++){prev_l[k]=l;prev_e[k]=pe[w0+k];prev_aslot[k]=aslot[k];}
+                        cur^=1;
+                    } else {
+                        int up_ok=1;
+                        if(contig) up_ok=coli_cuda_pipe_upload(dev,dptr[0],sb,(size_t)cnt*sl);
+                        else {
+                            for(int k=0;k<cnt&&up_ok;k++)
+                                up_ok=coli_cuda_pipe_upload(dev,dptr[k],sb+(size_t)k*sl,sl);
+                        }
+                        for(int k=0;k<cnt;k++){
+                            if(!qt_warm_gguf_commit(l,pe[w0+k],aslot[k],up_ok))ok_all=0;
+                            else if(up_ok)done_n++;
+                        }
+                        if(!up_ok){ ok_all=0; break; }
+                        if(ok_all)start_i=w1;
+                    }
+                    (void)async_ok;
+                    w0=w1;
+                }
+                if(prev_valid){
+                    int sy=coli_cuda_pipe_sync(prev_dev);
+                    for(int k=0;k<prev_cnt;k++){
+                        if(!qt_warm_gguf_commit(prev_l[k],prev_e[k],prev_aslot[k],sy))ok_all=0;
+                        else if(sy)done_n++;
+                    }
+                }
+                if(pinned)coli_cuda_host_unregister(stg_base);
+#ifdef _WIN32
+                _aligned_free(stg_base);
+#else
+                free(stg_base);
+#endif
+                if(ok_all&&done_n==n){
+                    fprintf(stderr,"[qtier] qwen38: warm start (direct-to-VRAM async double-buffered GGUF waves of %d, %s): %d/%d experts in VRAM (%s) -- %.2f s\n",
+                            Q38_GWAVE,pinned?"pinned":"pageable",done_n,n,hist?".coli_usage":"no history: in order",now_s()-t0);
+                    free(lt);free(leb);free(pl);free(pe);
+                    return;
+                }
+            }
+        }
+    }
+#endif
     #pragma omp parallel
     {
         uint8_t *buf=NULL; size_t cap=0;
         #pragma omp for schedule(dynamic,4)
-        for(int i=0;i<n;i++){
+        for(int i=start_i;i<n;i++){
             if(g_q38_i4_tier){   /* a sidecar record: the three matrices' planar codes, then their scales */
                 const Q38Int4Experts *x=m->x4;
                 if((size_t)x->record_bytes>cap){uint8_t *nb=(uint8_t*)realloc(buf,(size_t)x->record_bytes);if(!nb){qt_note_planned(pl[i],pe[i],NULL,NULL,NULL,NULL,NULL,NULL);continue;}buf=nb;cap=(size_t)x->record_bytes;}
@@ -5052,9 +6175,24 @@ static void q38_tier_warm(Model *m,int hist) {
                 qt_note_planned(pl[i],pe[i],g,u,d,sg,su,sd);
                 continue;
             }
-            const gguf_tensor *t[3]; q38_gg_expert_tensors(m,pl[i],t);
+            if(g_q38_mx4_tier){   /* one record: its scales and codes where q38_mx4_offsets puts them */
+                const size_t rb=(size_t)m->x4->record_bytes;
+                if(rb>cap){uint8_t *nb=(uint8_t*)realloc(buf,rb);if(nb){buf=nb;cap=rb;}}
+                if(rb>cap||!q38_layer_int4(m,pl[i])){qt_note_planned(pl[i],pe[i],NULL,NULL,NULL,NULL,NULL,NULL);continue;}
+                q38_x4_read(m,pl[i],pe[i],buf,(int64_t)rb,"pread Qwen3.8 mxfp4 expert (tier warm start)");
+                int64_t co[3],so[3]; q38_mx4_offsets(m->x4,co,so);
+                qt_note_planned(pl[i],pe[i],buf+co[0],buf+co[1],buf+co[2],
+                                (const float*)(buf+so[0]),(const float*)(buf+so[1]),(const float*)(buf+so[2]));
+                continue;
+            }
+            const gguf_tensor *t[3];
             int64_t eb[3]; size_t tot=0;
-            for(int k=0;k<3;k++){eb[k]=t[k]->nbytes/E;tot+=(size_t)eb[k];}
+            if(lt&&leb){
+                for(int k=0;k<3;k++){t[k]=lt[pl[i]][k];eb[k]=leb[pl[i]][k];tot+=(size_t)eb[k];}
+            } else {
+                q38_gg_expert_tensors(m,pl[i],t);
+                for(int k=0;k<3;k++){eb[k]=t[k]->nbytes/E;tot+=(size_t)eb[k];}
+            }
             if(tot>cap){uint8_t *nb=(uint8_t*)realloc(buf,tot);if(!nb){qt_note_planned(pl[i],pe[i],NULL,NULL,NULL,NULL,NULL,NULL);continue;}buf=nb;cap=tot;}
             for(int k=0,o=0;k<3;o+=(int)eb[k],k++)q38_gg_read(t[k],buf+o,(int64_t)pe[i]*eb[k],eb[k]);
             qt_note_planned(pl[i],pe[i],buf,buf+eb[0],buf+eb[0]+eb[1],NULL,NULL,NULL);
@@ -5063,8 +6201,8 @@ static void q38_tier_warm(Model *m,int hist) {
     }
     qt_fill_wait();
     fprintf(stderr,"[qtier] qwen38: warm start, %d of the %s experts in VRAM, the history's most used first (%s) -- %.1f s\n",
-            n,g_q38_i4_tier?"int4-g64 sidecar's":"GGUF's",hist?".coli_usage":"no history: expert by expert across the layers",now_s()-t0);
-    free(pl);free(pe);
+            n,g_q38_i4_tier?"int4-g64 sidecar's":g_q38_mx4_tier?"mxfp4":"GGUF's",hist?".coli_usage":"no history: expert by expert across the layers",now_s()-t0);
+    free(lt);free(leb);free(pl);free(pe);
 }
 #ifdef COLI_CUDA
 static size_t q38cc_reserve_bytes(Model *m);   /* qwen38_cuda_chain.h */
@@ -5096,9 +6234,17 @@ static int q38_tier_offer_chain(Model *m) {
     return 1;
 }
 #endif
+static void q38_ram_excl_init(int layers) {
+    if(q38_env_bool("Q38_RAM_EXCL",0)){
+        g_q38_ram_excl=layers;
+        fprintf(stderr,"[qwen38] Q38_RAM_EXCL=1: a full RAM layer gives up first a slot whose expert VRAM holds\n");
+    }
+}
+static void q38_tier_up(Model *m);
 static void q38_tier_start(Model *m,int cap) {
+    g_q38_mx4_tier=0;   /* per load: a process may open another model (the tests do) */
     const char *on=getenv("COLI_CUDA");
-    g_q38_fp8_tier=0; g_q38_i4_tier=0;
+    g_q38_fp8_tier=0; g_q38_i4_tier=0; g_q38_ram_excl=0;
     if(!on||on[0]!='1'||on[1]){
 #ifdef COLI_CUDA
         /* unset only: COLI_CUDA=0, or the Vulkan tier, is a choice */
@@ -5140,6 +6286,7 @@ static void q38_tier_start(Model *m,int cap) {
         if(ok&&qt_init_gguf(L,c->experts,c->hidden,c->inter,cap,c->topk,tg,td,bg,bd,1)){
             atexit(qt_shutdown); g_q38_gguf_tier=1;
             fprintf(stderr,"[qtier] qwen38: the GGUF's experts on the CUDA tier as the file has them (RAM LRU %d/layer; experts go to VRAM as they get hot)\n",cap);
+            q38_ram_excl_init(L);
             q38_trunk_place_all(m);   /* the warm start (q38_tier_warm) once the history is loaded */
         }
         free(tg); free(td); free(bg); free(bd);
@@ -5149,8 +6296,18 @@ static void q38_tier_start(Model *m,int cap) {
         return;
     }
     if(m->x4&&m->x4->lb&&m->x4->lb->mx){
-        fprintf(stderr,"[qtier] qwen38: the expert tier streams native FP8 experts only; the mxfp4 experts stay "
-                       "on the CPU and the tier stays off (its fmt 7 copy mode is not wired yet)\n");
+        /* AMD Quark's MXFP4 records (experts-mxfp4/): the tier streams them as fmt 7 in copy mode,
+         * fed as the FP8 tier is (q38_tier_note), and warmed from the records (q38_tier_warm) */
+        q38_trunk_offer_all(m);
+#ifdef COLI_CUDA
+        q38_tier_offer_chain(m);
+#endif
+        if(qt_init_mxfp4(c->layers,c->experts,c->hidden,c->inter,cap,c->topk)){
+            g_q38_mx4_tier=1;
+            fprintf(stderr,"[qtier] qwen38: mxfp4 expert tier on (RAM LRU %d/layer stays; experts stream to VRAM as they get hot)\n",cap);
+            q38_tier_up(m);
+        } else
+            fprintf(stderr,"[qtier] qwen38: the CUDA expert tier did not start; the mxfp4 experts stay on the CPU\n");
         return;
     }
     /* a build with Vulkan too hands colibri's sidecars to the Vulkan tier (below) unless COLI_VULKAN says otherwise:
@@ -5224,8 +6381,17 @@ static void q38_tier_start(Model *m,int cap) {
     q38_tier_offer_chain(m);                       /* as on a GGUF: the promotions would fill the chain's room */
 #endif
     if(qt_init_fp8(c->layers,c->experts,c->hidden,c->inter,cap,c->topk,E4M3_LUT)){
-        atexit(qt_shutdown);
         fprintf(stderr,"[qtier] qwen38: fp8 expert tier on (RAM LRU %d/layer stays; experts stream to VRAM as they get hot)\n",cap);
+        q38_tier_up(m);
+    } else g_q38_fp8_tier=0;
+}
+/* the FP8 or MXFP4 expert tier is up: the trunk the placer accepted goes to the card, and
+ * Q38_DN_GPU's per-layer DeltaNet step */
+static void q38_tier_up(Model *m) {
+    Cfg *c=&m->c;
+    {
+        atexit(qt_shutdown);
+        q38_ram_excl_init(c->layers);
         q38_trunk_place_all(m);
         /* Q38_DN_GPU=1: where dnqkv, dnz and dnout of a DeltaNet layer all sit
          * on one card, the conv ring, the recurrence and the gated norm go there
@@ -5252,7 +6418,6 @@ static void q38_tier_start(Model *m,int cap) {
             else fprintf(stderr,"[dn] Q38_DN_GPU=1 but no DeltaNet layer has dnqkv, dnz and dnout on one card; the CPU path stands\n");
         }
     }
-    else g_q38_fp8_tier=0;
 }
 
 /* ---- Vulkan routed-expert tier (vk_tier.c) -------------------------------------
@@ -5547,6 +6712,343 @@ static void q38_expert_row(Model *m,int layer,int eid,const float *xs,float *eg,
     q38_tm_add(m,Q38_TM_ROUTED_EXPERT,started);
 }
 
+/* ---- Q38_EXPERT_MASK=<file>: routing restricted to a per-layer allow-list (default off) ----
+ * Before the softmax the router gives every expert outside its layer's list -inf and the
+ * top-k never picks one, so the top-k comes from the allowed experts and the gates are
+ * normalised as without the mask (over the top-k's sum with norm_topk_prob). The shared
+ * expert is untouched. With the CUDA tier up a GGUF's warm start plans the allowed experts
+ * only (qt_plan_allow, heat order kept) and a line says how many are resident; when all
+ * are, no routed expert misses VRAM. The exit report counts routes outside the mask (0)
+ * and the tier's misses.
+ * The CUDA chain routes on the card through the same table (qwen38_cuda_chain.h, a -1e30
+ * bias before the softmax); the Vulkan chain's in-frame route stays off under a mask.
+ * File (text; '#' starts a comment; blank lines ignored), one line per masked layer:
+ *     <layer> <expert> <expert> ...
+ * A layer without a line, and the MTP head's layer, keeps all of its experts. A listed
+ * layer needs at least num_experts_per_tok distinct ids, each listed once.
+ * tools/q38_expert_mask.py builds one from the .coli_usage history.
+ * Two soft variants (default off; both may be set, then FROM_RANK picks and TAU replaces):
+ *   Q38_EXPERT_MASK_FROM_RANK=r (1..top-k): ranks 0..r-1 come from every expert as without
+ *     the mask (they may miss VRAM), ranks r.. from the allowed experts not yet picked;
+ *   Q38_EXPERT_MASK_TAU=t (0<t<1): the normal top-k, then every pick outside the mask whose
+ *     gate (as the model normalises it) is below t gives its slot to the best allowed expert
+ *     not yet picked; a pick at or above t stays and may miss.
+ * Soft gates: the model's softmax over the ORIGINAL logits (no -inf), then the model's own
+ * normalisation over the k experts finally picked (norm_topk_prob: their sum; else the
+ * softmax over every expert), so the gates of a soft route sum to 1 as the model's do.
+ * Under a soft variant the CUDA chain routes on the host (its device route knows the hard
+ * mask only). The counters (exit report, per-request [mask] line) say how many routed picks
+ * of masked layers fell outside the mask and how many TAU replaced. */
+static uint8_t *g_q38_mask;                    /* layers x experts, 1 = allowed; NULL = off */
+static int g_q38_mask_layers,g_q38_mask_experts;
+static unsigned long long g_q38_mask_outside;  /* picks outside the list: hard mask, rt_router_pick's NaN fallback only */
+static unsigned long long g_q38_mask_routed,g_q38_mask_replaced;   /* picks in masked layers; TAU's replacements */
+static int g_q38_mask_from;     /* 0 hard mask; FROM_RANK r: ranks >= r restricted; topk: TAU alone (no rank restricted) */
+static double g_q38_mask_tau;   /* 0 off */
+/* the layer's allow row, NULL when the layer routes over every expert */
+static const uint8_t *q38_mask_row(int layer) {
+    if(!g_q38_mask||layer<0||layer>=g_q38_mask_layers)return NULL;
+    return g_q38_mask+(size_t)layer*g_q38_mask_experts;
+}
+static void q38_mask_logits(const uint8_t *allow,float *logits,int E) {   /* the hard mask only */
+    if(allow&&!g_q38_mask_from)for(int e=0;e<E;e++)if(!allow[e])logits[e]=-INFINITY;
+}
+/* The router's top-k of p (the softmax's exp terms, `all` their sum): strict >, the lower id
+ * on a tie, rt_router_pick's fallback; ranks >= g_q38_mask_from skip experts outside allow
+ * (allow NULL: none skipped, the plain top-k), then TAU's replacements and the counters.
+ * val[z] = p[idx[z]]. */
+static void q38_mask_pick(const uint8_t *allow,const float *p,int E,int K,int layer,int norm_topk,double all,
+                          int *idx,float *val) {
+    for(int z=0;z<K;z++){
+        int best=-1;float bv=-1.f;
+        for(int e=0;e<E;e++){
+            int used=allow&&z>=g_q38_mask_from&&!allow[e];
+            for(int j=0;j<z;j++)if(idx[j]==e){used=1;break;}
+            if(!used&&p[e]>bv){bv=p[e];best=e;}
+        }
+        idx[z]=rt_router_pick(best,z,E,layer);val[z]=p[idx[z]];
+    }
+    if(!allow)return;
+    unsigned long long out=0,rep=0;
+    if(g_q38_mask_tau>0){
+        double den=all;   /* the gates as the model normalises the original top-k */
+        if(norm_topk){den=0;for(int z=0;z<K;z++)den+=val[z];}
+        for(int z=0;z<K;z++){
+            if(allow[idx[z]]||!(val[z]<g_q38_mask_tau*den))continue;
+            int best=-1;float bv=-1.f;
+            for(int e=0;e<E;e++){
+                int used=!allow[e];
+                for(int j=0;j<K;j++)if(idx[j]==e){used=1;break;}
+                if(!used&&p[e]>bv){bv=p[e];best=e;}
+            }
+            if(best<0)continue;   /* every allowed expert already picked: the pick stays */
+            idx[z]=best;val[z]=p[best];rep++;
+        }
+    }
+    for(int z=0;z<K;z++)out+=!allow[idx[z]];
+    __atomic_fetch_add(&g_q38_mask_routed,(unsigned long long)K,__ATOMIC_RELAXED);
+    if(out)__atomic_fetch_add(&g_q38_mask_outside,out,__ATOMIC_RELAXED);
+    if(rep)__atomic_fetch_add(&g_q38_mask_replaced,rep,__ATOMIC_RELAXED);
+}
+/* routed picks of masked layers, outside the mask, replaced by TAU (the per-request line) */
+static void q38_mask_snap(unsigned long long s[3]) {
+    s[0]=__atomic_load_n(&g_q38_mask_routed,__ATOMIC_RELAXED);
+    s[1]=__atomic_load_n(&g_q38_mask_outside,__ATOMIC_RELAXED);
+    s[2]=__atomic_load_n(&g_q38_mask_replaced,__ATOMIC_RELAXED);
+}
+/* Reads Q38_EXPERT_MASK (unset: off). Returns 0 on a bad file (the engine stops). */
+static int q38_mask_load(const Cfg *c) {
+    free(g_q38_mask);g_q38_mask=NULL;g_q38_mask_outside=0;qt_plan_allow(NULL);
+    g_q38_mask_routed=g_q38_mask_replaced=0;g_q38_mask_from=0;g_q38_mask_tau=0;
+    const char *path=getenv("Q38_EXPERT_MASK");
+    const char *rs=getenv("Q38_EXPERT_MASK_FROM_RANK"),*ts=getenv("Q38_EXPERT_MASK_TAU");
+    if(rs&&!*rs)rs=NULL;
+    if(ts&&!*ts)ts=NULL;
+    if(!path||!*path){
+        if(rs||ts)fprintf(stderr,"[mask] Q38_EXPERT_MASK_FROM_RANK / _TAU ignored: no Q38_EXPERT_MASK\n");
+        return 1;
+    }
+    if(rs){
+        char *end;long r=strtol(rs,&end,10);
+        if(*end||r<1||r>c->topk){fprintf(stderr,"[mask] Q38_EXPERT_MASK_FROM_RANK=%s refused (1..%d)\n",rs,c->topk);return 0;}
+        g_q38_mask_from=(int)r;
+    }
+    if(ts){
+        char *end;double t=strtod(ts,&end);
+        if(*end||!(t>0&&t<1)){fprintf(stderr,"[mask] Q38_EXPERT_MASK_TAU=%s refused (0 < t < 1)\n",ts);return 0;}
+        g_q38_mask_tau=t;
+        if(!g_q38_mask_from)g_q38_mask_from=c->topk;   /* TAU alone: the normal top-k first */
+    }
+    int L=c->layers,E=c->experts,ok=1,listed=0,lineno=0;
+    FILE *f=fopen(path,"r");
+    if(!f){fprintf(stderr,"[mask] Q38_EXPERT_MASK: cannot open %s\n",path);return 0;}
+    uint8_t *mask=(uint8_t*)calloc((size_t)L*E,1),*seen=(uint8_t*)calloc((size_t)L,1);
+    static char line[1<<16];
+    while(ok&&mask&&seen&&fgets(line,sizeof line,f)){
+        lineno++;
+        char *hash=strchr(line,'#');if(hash)*hash=0;
+        char *p=line,*end;long v=strtol(p,&end,10);
+        if(end==p){   /* blank, or not a layer number */
+            while(*p==' '||*p=='\t'||*p=='\r'||*p=='\n')p++;
+            if(*p){fprintf(stderr,"[mask] %s:%d: a line starts with its layer number\n",path,lineno);ok=0;break;}
+            continue;
+        }
+        if(v<0||v>=L||seen[v]){fprintf(stderr,"[mask] %s:%d: layer %ld out of range or listed twice\n",path,lineno,v);ok=0;break;}
+        int layer=(int)v,n=0;seen[layer]=1;listed++;
+        for(p=end;;p=end){
+            v=strtol(p,&end,10);
+            if(end==p)break;
+            if(v<0||v>=E||mask[(size_t)layer*E+v]){fprintf(stderr,"[mask] %s:%d: expert %ld out of range or listed twice\n",path,lineno,v);ok=0;break;}
+            mask[(size_t)layer*E+v]=1;n++;
+        }
+        while(ok&&*p){if(*p!=' '&&*p!='\t'&&*p!='\r'&&*p!='\n'){fprintf(stderr,"[mask] %s:%d: not a number: %s",path,lineno,p);ok=0;}p++;}
+        if(ok&&n<c->topk){fprintf(stderr,"[mask] %s:%d: layer %d allows %d experts, fewer than the top-%d\n",path,lineno,layer,n,c->topk);ok=0;}
+    }
+    fclose(f);
+    if(!mask||!seen)ok=0;
+    if(!ok){fprintf(stderr,"[mask] Q38_EXPERT_MASK=%s refused\n",path);free(mask);free(seen);return 0;}
+    long long allowed=0;int lo=E,hi=0;
+    for(int l=0;l<L;l++){
+        int n=0;
+        if(!seen[l])memset(mask+(size_t)l*E,1,(size_t)E);
+        for(int e=0;e<E;e++)n+=mask[(size_t)l*E+e];
+        allowed+=n;if(seen[l]){if(n<lo)lo=n;if(n>hi)hi=n;}
+    }
+    free(seen);
+    g_q38_mask=mask;g_q38_mask_layers=L;g_q38_mask_experts=E;
+    qt_plan_allow(mask);
+    fprintf(stderr,"[mask] Q38_EXPERT_MASK=%s: %d of %d layers masked (%d-%d of %d experts allowed), %lld routed experts allowed in all\n",
+            path,listed,L,listed?lo:E,listed?hi:E,E,allowed);
+    if(g_q38_mask_from)fprintf(stderr,"[mask] soft: ranks 0-%d over every expert%s, TAU %s (picks outside the mask may miss VRAM; the routes on the host)\n",
+                               g_q38_mask_from-1,g_q38_mask_from<c->topk?", the rest allowed only":"",ts?ts:"off");
+    /* saved, a masked run's picks would teach the history (the masks' and the placer's source) its own mask */
+    if(!getenv("USAGE_SAVE")){setenv("USAGE_SAVE","0",1);fprintf(stderr,"[mask] the routing history stays as it was (USAGE_SAVE=1 saves it)\n");}
+    return 1;
+}
+/* ---- Q38_ROUTE_TAU=t: residency-aware routing on the CUDA tier (default off; NOT exact) ----
+ * After the model's normal top-k, a pick the tier does not hold in VRAM at that moment whose
+ * gate (as the model normalises it) is below t gives its slot to the best expert the tier does
+ * hold that is not picked yet; a pick at or above t stays, misses, and earns the heat that
+ * promotes it. It is Q38_EXPERT_MASK_TAU's rule (q38_mask_pick) with "allowed" = "resident
+ * now" (qt_resident_row, one lock a row), so there is no mask file and nothing goes stale.
+ * It changes WHICH experts compute a token: the output is not the model's, and because
+ * residency depends on what ran before and on upload timing, two runs of one prompt can
+ * differ; judge it with a teacher-forced NLL comparison, not text. Refused together with
+ * Q38_EXPERT_MASK; the CUDA chain routes on the host under it (its device route knows no
+ * residency rule). The routing history is not saved under it (USAGE_SAVE=1 saves it): a
+ * replaced pick would teach the history its own residents. */
+static double g_q38_route_tau;   /* 0 off */
+/* Reads Q38_ROUTE_TAU after q38_mask_load (unset, empty or 0: off). 0 = refused (the engine stops). */
+static int q38_route_tau_load(const Cfg *c) {
+    g_q38_route_tau=0;
+    const char *ts=getenv("Q38_ROUTE_TAU");
+    if(!ts||!*ts)return 1;
+    char *end;double t=strtod(ts,&end);
+    if(*end||!(t>=0&&t<1)){fprintf(stderr,"[route-tau] Q38_ROUTE_TAU=%s refused (0 <= t < 1; 0 = off)\n",ts);return 0;}
+    if(!(t>0))return 1;
+    if(g_q38_mask){fprintf(stderr,"[route-tau] Q38_ROUTE_TAU refused together with Q38_EXPERT_MASK\n");return 0;}
+    g_q38_route_tau=t;g_q38_mask_from=c->topk;g_q38_mask_tau=t;   /* q38_mask_pick: the normal top-k, then TAU against the resident row */
+    g_q38_mask_routed=g_q38_mask_outside=g_q38_mask_replaced=0;
+    fprintf(stderr,"[route-tau] Q38_ROUTE_TAU=%s: NOT EXACT: a routed pick VRAM does not hold with gate below %s goes to the best resident "
+                   "expert not picked (the CUDA tier's layers only); the output depends on residency\n",ts,ts);
+    if(!getenv("USAGE_SAVE")){setenv("USAGE_SAVE","0",1);fprintf(stderr,"[route-tau] the routing history stays as it was (USAGE_SAVE=1 saves it)\n");}
+    return 1;
+}
+/* The layer's resident row as q38_mask_pick's allow (res: E bytes of scratch); NULL when the
+ * switch is off or the tier does not hold this layer (the MTP head's, no tier). */
+static const uint8_t *q38_route_tau_row(int layer,uint8_t *res) {
+    return g_q38_route_tau>0&&qt_resident_row(layer,res)?res:NULL;
+}
+/* ---- Q38_ROUTE_BIAS=b, Q38_ROUTE_BIAS_FILE=f: a decode route bias toward the card (default off; NOT exact) ----
+ * Cache-aware routing: a SELECTION-only bias per layer and expert, +b for an expert on the card
+ * and -f for one neither on the card nor in RAM, added to the router's softmax probability for
+ * the top-k only; the gates are the model's own scores of the experts finally picked
+ * (norm_topk_prob: over their sum). DECODE only (a verify's rows too): a prompt routes exactly.
+ * No expert is ever forbidden, unlike Q38_EXPERT_MASK. A flat bias flips many picks, so b is
+ * small and measured (teacher-forced NLL), not guessed.
+ * In the frame (the CUDA chain's routed experts on the card) the device's top-k reads a bias
+ * table (cc_route's pick-only bias, has_bias 1, a row a layer, from the chain's residency: on
+ * the card +b, in the host pool 0, neither -f); on the host's step b applies to the tier's
+ * resident row (qt_resident_row) and f is not used. Refused together with Q38_EXPERT_MASK and
+ * Q38_ROUTE_TAU. The routing history is not saved under it (USAGE_SAVE=1 saves it); the prefix
+ * store's identity carries b and f. */
+static double g_q38_route_bias;        /* 0 off */
+static double g_q38_route_bias_file;   /* 0 off */
+static unsigned long long g_q38_rb_routed,g_q38_rb_moved;   /* host picks under the bias; those it moved onto the card */
+/* Reads Q38_ROUTE_BIAS(_FILE) after q38_mask_load and q38_route_tau_load (unset, empty or 0: off). 0 = refused. */
+static int q38_route_bias_load(const Cfg *c) {
+    (void)c;
+    g_q38_route_bias=g_q38_route_bias_file=0;g_q38_rb_routed=g_q38_rb_moved=0;
+    const char *names[2]={"Q38_ROUTE_BIAS","Q38_ROUTE_BIAS_FILE"};double v[2]={0,0};
+    const char *vals[2]={getenv("Q38_ROUTE_BIAS"),getenv("Q38_ROUTE_BIAS_FILE")};
+    for(int k=0;k<2;k++){
+        const char *s=vals[k];
+        if(!s||!*s)continue;
+        char *end;v[k]=strtod(s,&end);
+        if(*end||!(v[k]>=0&&v[k]<1)){fprintf(stderr,"[route-bias] %s=%s refused (0 <= value < 1; 0 = off)\n",names[k],s);return 0;}
+    }
+    if(!(v[0]>0)&&!(v[1]>0))return 1;
+    if(g_q38_mask||g_q38_route_tau>0){fprintf(stderr,"[route-bias] Q38_ROUTE_BIAS(_FILE) refused together with Q38_EXPERT_MASK or Q38_ROUTE_TAU\n");return 0;}
+    g_q38_route_bias=v[0];g_q38_route_bias_file=v[1];
+    fprintf(stderr,"[route-bias] NOT EXACT, decode only: +%g on the router's probability of every expert on the card, -%g on those neither on "
+                   "the card nor in RAM (the frame's), for the pick only (the gates the model's); the output depends on residency\n",v[0],v[1]);
+    if(!getenv("USAGE_SAVE")){setenv("USAGE_SAVE","0",1);fprintf(stderr,"[route-bias] the routing history stays as it was (USAGE_SAVE=1 saves it)\n");}
+    return 1;
+}
+static int g_q38_rb_decode;   /* the forward running is a decode step or a verify (q38_forward sets it): the bias applies */
+/* The tier's resident row for the host's pick (res: E bytes), NULL when off, in a prompt's
+ * forward, or the layer is not the tier's. */
+static const uint8_t *q38_route_bias_row(int layer,uint8_t *res) {
+    return g_q38_route_bias>0&&g_q38_rb_decode&&qt_resident_row(layer,res)?res:NULL;
+}
+/* The top-k of p (the softmax's exp terms, `all` their sum) with g_q38_route_bias added to the
+ * probability of the experts res holds, for the pick only: the plain top-k's order and fallback
+ * over the biased scores, val[z] = p[idx[z]] (the model's own term). */
+static void q38_bias_pick(const uint8_t *res,const float *p,int E,int K,int layer,double all,int *idx,float *val) {
+    float q[Q38_MAX_EXPERTS];
+    const float add=(float)(g_q38_route_bias*all);
+    for(int e=0;e<E;e++)q[e]=res[e]?p[e]+add:p[e];   /* a NaN stays NaN: the pick skips it as before */
+    q38_mask_pick(NULL,q,E,K,layer,0,all,idx,val);
+    int plain[Q38_MAX_TOPK];float pv[Q38_MAX_TOPK];unsigned long long moved=0;
+    q38_mask_pick(NULL,p,E,K,layer,0,all,plain,pv);
+    for(int z=0;z<K;z++){
+        val[z]=p[idx[z]];
+        int was=0;for(int j=0;j<K;j++)if(plain[j]==idx[z]){was=1;break;}
+        moved+=!was;
+    }
+    __atomic_fetch_add(&g_q38_rb_routed,(unsigned long long)K,__ATOMIC_RELAXED);
+    if(moved)__atomic_fetch_add(&g_q38_rb_moved,moved,__ATOMIC_RELAXED);
+}
+/* After the tier's start (a GGUF's warm start): how many allowed experts it holds. */
+static void q38_mask_tier_report(const Cfg *c) {
+    if(!g_q38_mask||!qt_ready())return;
+    long long allowed=0,resident=0;
+    for(int l=0;l<c->layers;l++)for(int e=0;e<c->experts;e++)
+        if(g_q38_mask[(size_t)l*c->experts+e]){allowed++;resident+=qt_is_resident(l,e);}
+    fprintf(stderr,"[mask] VRAM: %lld of %lld allowed experts resident at start: %s\n",resident,allowed,
+            resident==allowed?(g_q38_mask_from?"all of them, only the soft variant's picks outside the mask can miss":
+                                               "all of them, no routed expert can miss"):
+            "the rest reach VRAM at their first route while the tier's budget lasts (none outside the mask is planned)");
+}
+/* At exit: routes outside the list (0 with the hard mask), TAU's replacements, the tier's misses. */
+static void q38_mask_report(void) {
+    if(g_q38_route_bias>0&&g_q38_rb_routed)   /* Q38_ROUTE_BIAS: the host's picks it moved onto the card */
+        fprintf(stderr,"[route-bias] the host's step: %llu of %llu routed picks moved onto the card (%.2f %%)\n",
+                g_q38_rb_moved,g_q38_rb_routed,100.0*g_q38_rb_moved/g_q38_rb_routed);
+    if(!g_q38_mask&&!(g_q38_route_tau>0))return;
+    QtCounters q;int on=qt_counters(&q);
+    char tier[96]="(no VRAM tier)";
+    if(on)snprintf(tier,sizeof tier,"VRAM tier hits %llu, misses %llu",(unsigned long long)q.hits,(unsigned long long)q.miss);
+    fprintf(stderr,"%s: %llu of %llu routed (%.2f %%), replaced %llu; %s\n",
+            g_q38_mask?"[mask] routes outside the mask":"[route-tau] routes VRAM did not hold, kept (gate >= t)",g_q38_mask_outside,
+            g_q38_mask_routed,g_q38_mask_routed?100.0*g_q38_mask_outside/g_q38_mask_routed:0.0,g_q38_mask_replaced,tier);
+}
+
+/* ---- the router's top-k -------------------------------------------------------
+ * Every MoE path routes a row the same way: the softmax terms of the router's row, the top-k
+ * by strict > (the lower id on a tie, no NaN picked: the -1 floor), rt_router_pick's fallback
+ * for ranks left without a candidate, and the gates over the top-k's sum (norm_topk) or all.
+ * Q38_ROUTE_PAR=1 (default off) picks the top-k in one pass over the experts instead of K
+ * passes with a "used" scan, and routes a block of Q38_ROUTE_PAR_MIN (16) rows or more in one
+ * parallel region. Both are exact: the same ranks, values and gates, and the route trace
+ * (rt_route) still sees the rows in order, after the block is routed. */
+static int g_q38_route_par=-1,g_q38_route_par_min=16;
+static int q38_route_par_on(void) {   /* read once, on the main thread (outside any region) */
+    if(g_q38_route_par<0){
+        g_q38_route_par=q38_env_bool("Q38_ROUTE_PAR",0);
+        const char *v=getenv("Q38_ROUTE_PAR_MIN");
+        if(v&&*v){
+            char *end=NULL;long n=strtol(v,&end,10);
+            if(!end||*end||n<1||n>65536){fprintf(stderr,"Q38_ROUTE_PAR_MIN must be 1 to 65536\n");exit(1);}
+            g_q38_route_par_min=(int)n;
+        }
+    }
+    return g_q38_route_par;
+}
+/* the K-pass's ranks and values: the candidates kept in (p descending, index ascending)
+ * order, the first K of them, then the fallback. An equal p never moves an earlier index
+ * down (strict >), and !(v > -1) skips NaN as the K-pass's floor does. */
+static void q38_topk_onepass(const float *p,int E,int K,int layer,int *idx,float *val) {
+    int n=0;
+    for(int e=0;e<E;e++){
+        float v=p[e];
+        if(!(v>-1.f)||(n==K&&!(v>val[K-1])))continue;
+        int z=n<K?n++:K-1;
+        for(;z>0&&v>val[z-1];z--){val[z]=val[z-1];idx[z]=idx[z-1];}
+        val[z]=v;idx[z]=e;
+    }
+    for(int z=n;z<K;z++){idx[z]=rt_router_pick(-1,z,E,layer);val[z]=p[idx[z]];}
+}
+/* lg: the router's raw row, turned into its softmax terms in place; idx, gates: K each.
+ * Reads nothing shared (rt_router_pick only sets a warn-once flag), so rows may run in
+ * parallel. */
+/* the rows q38_route_probs takes for a layer: allow (the return) is Q38_EXPERT_MASK's, else
+ * Q38_ROUTE_TAU's resident row; *rb is Q38_ROUTE_BIAS's resident row when neither is set. res: E
+ * bytes, read once a call. Both NULL: the plain top-k. */
+static const uint8_t *q38_route_allow(int layer,uint8_t *res,const uint8_t **rb) {
+    const uint8_t *allow=q38_mask_row(layer);
+    if(!allow)allow=q38_route_tau_row(layer,res);
+    *rb=allow?NULL:q38_route_bias_row(layer,res);
+    return allow;
+}
+static void q38_route_probs(float *lg,int E,int K,int layer,int norm_topk,int onepass,const uint8_t *allow,const uint8_t *rb,
+                            int *idx,float *gates) {
+    q38_mask_logits(allow,lg,E);   /* allow: q38_route_allow's row, NULL for the plain top-k */
+    float mx=lg[0];for(int e=1;e<E;e++)if(lg[e]>mx)mx=lg[e];
+    double all=0;for(int e=0;e<E;e++){lg[e]=expf(lg[e]-mx);all+=lg[e];}
+    float val[Q38_MAX_TOPK];
+    if(rb)q38_bias_pick(rb,lg,E,K,layer,all,idx,val);
+    else if(allow)q38_mask_pick(allow,lg,E,K,layer,norm_topk,all,idx,val);
+    else if(onepass)q38_topk_onepass(lg,E,K,layer,idx,val);
+    else for(int z=0;z<K;z++){
+        int best=-1;float bv=-1.f;
+        for(int e=0;e<E;e++){int used=0;for(int j=0;j<z;j++)if(idx[j]==e)used=1;if(!used&&lg[e]>bv){bv=lg[e];best=e;}}
+        idx[z]=rt_router_pick(best,z,E,layer);val[z]=lg[idx[z]];
+    }
+    double top=0;for(int z=0;z<K;z++)top+=val[z];double den=norm_topk?top:all;
+    for(int z=0;z<K;z++)gates[z]=(float)(val[z]/den);
+}
+
 /* ---- decode rows grouped by expert --------------------------------------------
  * The decode loop below runs every routed expert of every row on its own: three
  * parallel regions per expert and row, about 90 a layer for an MTP verify of 3 rows,
@@ -5554,7 +7056,7 @@ static void q38_expert_row(Model *m,int layer,int eid,const float *xs,float *eg,
  * experts loaded as one batch, and one parallel region runs gate+up over (expert, row
  * block) items for all the rows each expert received, the hidden rows, then down.
  * Every output row comes from the per-row kernel q38_weight_matmul calls for that
- * matrix (q38_matmul_int4g64, x2_matmul, xl_matmul, matmul_fp8 without FMA: a row's bits do not depend on how
+ * matrix (q38_matmul_int4g64, x2_matmul, xl_matmul, matmul_fp8 without FMA, matmul_mxfp4: a row's bits do not depend on how
  * many activation rows share the call), and each row's sum is added in rank order as
  * the decode loop adds it, so the output is the decode loop's to the bit.
  * Q38_MOE_GROUPED=0 keeps the decode loop. */
@@ -5568,13 +7070,14 @@ enum { Q38_ROWS_NONE = 0, Q38_ROWS_F32 = 1, Q38_ROWS_X2 = 2, Q38_ROWS_GQ = 3 };
  * dev_in: the assignments the card computes): the misses grouped by expert over the whole chunk,
  * each read once a chunk (in waves of the RAM cache), not once a group of Q38_GROUPED_ROWS */
 #define Q38_HOSTED_ROWS 8192
-/* how a routed expert's matrix takes its input here: f32 (int4-g64), int8 per 32
+/* how a routed expert's matrix takes its input here: f32 (int4-g64, MXFP4), int8 per 32
  * (int2-g32, int2-g16, int3-g16), a GGUF block type's integer form (gq_act), or not
  * at all (GQ_EXACT=1's float path among them) */
 static int q38_rows_kind(const Q38Weight *w) {
     if(!w->data||w->q4||w->q8||w->gpu||w->act2)return Q38_ROWS_NONE;
     if(w->kind==Q38_WEIGHT_INT4G64&&w->r16)return Q38_ROWS_GQ;   /* xf16 rows take gq_act */
     if(w->kind==Q38_WEIGHT_INT4G64&&w->scales)return Q38_ROWS_F32;
+    if(w->kind==Q38_WEIGHT_MXFP4&&w->x2q)return Q38_ROWS_F32;   /* quant.h matmul_mxfp4_rows */
 #ifdef COLI_FP8_NOFMA_LANES
     if(w->kind==Q38_WEIGHT_FP8&&w->scales)return Q38_ROWS_F32;   /* quant.h matmul_fp8_nofma_part */
 #endif
@@ -5602,6 +7105,7 @@ static int q38_layer_fp8_rows(Model *m,int layer) {
  * xq/dx the int8-per-32 ones ([n][I], [n][I/32]), ga the GGUF types' (n rows) */
 static void q38_rows(float *y,int ys,const Q38Weight *w,int I,int r0,int r1,
                      const float *const *xr,const int8_t *xq,const float *dx,const gq_act *ga,int n) {
+    if(w->kind==Q38_WEIGHT_MXFP4){matmul_mxfp4_rows(y,ys,(const uint8_t*)w->data,w->x2q,I,r0,r1,xr,n);return;}
 #ifdef COLI_FP8_NOFMA_LANES
     if(w->kind==Q38_WEIGHT_FP8){matmul_fp8_nofma_part(y,ys,(const uint8_t*)w->data,w->scales,I,r0,r1,xr,n);return;}
 #endif
@@ -5843,19 +7347,20 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
     if(idx_in){memcpy(idx,idx_in,(size_t)np*sizeof(int));memcpy(gates,gates_in,(size_t)np*sizeof(float));}
     else if(logits_in)memcpy(logits,logits_in,(size_t)S*E*sizeof(float));
     else q38_dense_matmul(m,logits,x,&l->router,S,H,E);
-    for(int s=0;s<S&&!idx_in;s++){
-        float *lg=logits+(int64_t)s*E;
-        float mx=lg[0];for(int e=1;e<E;e++)if(lg[e]>mx)mx=lg[e];
-        double all=0;for(int e=0;e<E;e++){lg[e]=expf(lg[e]-mx);all+=lg[e];}
-        int *ix=idx+(int64_t)s*K;float val[Q38_MAX_TOPK];
-        for(int z=0;z<K;z++){int best=-1;float bv=-1.f;for(int e=0;e<E;e++){int used=0;for(int j=0;j<z;j++)if(ix[j]==e)used=1;if(!used&&lg[e]>bv){bv=lg[e];best=e;}}ix[z]=rt_router_pick(best,z,E,layer);val[z]=lg[ix[z]];}
-        double top=0;for(int z=0;z<K;z++)top+=val[z];double den=c->norm_topk?top:all;
-        for(int z=0;z<K;z++)gates[s*K+z]=(float)(val[z]/den);
-        rt_route(layer,row0+s,ix,gates+(int64_t)s*K,K);
+    if(!idx_in){
+        const int onepass=q38_route_par_on(),par=onepass&&S>=g_q38_route_par_min;
+        uint8_t resident[Q38_MAX_EXPERTS];
+        const uint8_t *rb,*allow=q38_route_allow(layer,resident,&rb);
+        #pragma omp parallel for schedule(static) if(par)
+        for(int s=0;s<S;s++)
+            q38_route_probs(logits+(int64_t)s*E,E,K,layer,c->norm_topk,onepass,allow,rb,idx+(int64_t)s*K,gates+(int64_t)s*K);
+        for(int s=0;s<S;s++)rt_route(layer,row0+s,idx+(int64_t)s*K,gates+(int64_t)s*K,K);
     }
     /* the CUDA tier's residents of the row run on the device from here on (qt_take adds them
      * after the CPU's, as the loop does); the rest are this function's */
+    double tier_started=now_s();
     uint32_t qmask=cuda&&!idx_in?qt_issue(layer,idx,K,x):0;
+    if(cuda&&!idx_in)q38_tm_add(m,Q38_TM_TIER_IO,tier_started);
     for(int i=0;i<np;i++)ondev[i]=idx_in?dev_in[i]:(uint8_t)((qmask>>i)&1u);
     /* the distinct experts in first-seen order and each one's assignments, grouped */
     int nu=0,nc=0;   /* nc: the assignments computed here */
@@ -5992,7 +7497,7 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
     }
     /* the tier promotes what the CPU computed (it copies the rows before qt_note returns;
      * the next wave may recycle this one's slots) */
-    if(cuda&&loaded)for(int j=j0;j<j1;j++)q38_tier_note(layer,uniq[j],slot[j]);
+    if(cuda&&loaded){double tn=now_s();for(int j=j0;j<j1;j++)q38_tier_note(layer,uniq[j],slot[j]);q38_tm_add(m,Q38_TM_TIER_IO,tn);}
     }
     q38_tm_add(m,Q38_TM_ROUTED_EXPERT,started);
     static int said;
@@ -6010,7 +7515,10 @@ static int q38_moe_decode_grouped(Model *m,Layer *l,int layer,const float *x,int
             const float g=gates[s*K+z];const float *e=eo+(int64_t)pos[s*K+z]*H;
             for(int d=0;d<H;d++)ys[d]+=g*e[d];
         }
-        if(cuda&&!idx_in&&!qt_take(qmask,gates+(int64_t)s*K,K,ys)){
+        tier_started=now_s();
+        int tier_took=!(cuda&&!idx_in)||qt_take(qmask,gates+(int64_t)s*K,K,ys);
+        if(cuda&&!idx_in)q38_tm_add(m,Q38_TM_TIER_IO,tier_started);
+        if(!tier_took){
             fprintf(stderr,"qwen38: CUDA expert collection failed at layer %d; stopping inference\n",layer);
             exit(1);
         }
@@ -6037,13 +7545,10 @@ static void q38_moe_decode_ex(Model *m,Layer *l,int layer,const float *x,int S,f
         if(g_q38_cov)q38_cov_add(layer,xs,1);
         if(logits_in)memcpy(logits,logits_in+(int64_t)s*E,(size_t)E*sizeof(float));
         else q38_dense_matmul(m,logits,xs,&l->router,1,H,E);
-        float mx=logits[0];for(int e=1;e<E;e++)if(logits[e]>mx)mx=logits[e];
-        double all=0;for(int e=0;e<E;e++){logits[e]=expf(logits[e]-mx);all+=logits[e];}
-        int idx[Q38_MAX_TOPK];float val[Q38_MAX_TOPK];
-        for(int z=0;z<K;z++){int best=-1;float bv=-1.f;for(int e=0;e<E;e++){int used=0;for(int j=0;j<z;j++)if(idx[j]==e)used=1;if(!used&&logits[e]>bv){bv=logits[e];best=e;}}idx[z]=rt_router_pick(best,z,E,layer);val[z]=logits[idx[z]];}
-        double top=0;for(int z=0;z<K;z++)top+=val[z];double den=c->norm_topk?top:all;
-        float route_gates[Q38_MAX_TOPK];
-        for(int z=0;z<K;z++) route_gates[z]=(float)(val[z]/den);
+        int idx[Q38_MAX_TOPK];float route_gates[Q38_MAX_TOPK];
+        uint8_t resident[Q38_MAX_EXPERTS];   /* Q38_ROUTE_TAU: what VRAM holds now, a row at a time */
+        const uint8_t *rb,*allow=q38_route_allow(layer,resident,&rb);
+        q38_route_probs(logits,E,K,layer,c->norm_topk,q38_route_par_on(),allow,rb,idx,route_gates);
         rt_route(layer,s,idx,route_gates,K); /* shared counts + post-normalization trace */
         if(g_q38_dump)q38_dump_add(layer,xs,idx,route_gates,K,H);
         /* Resident experts run on the GPU from here on (asynchronously); the
@@ -6053,7 +7558,9 @@ static void q38_moe_decode_ex(Model *m,Layer *l,int layer,const float *x,int S,f
         uint8_t taken[Q38_MAX_TOPK]={0};
         int ndev=vk?vkt_issue(layer,xs,1,K,idx,taken):0;
         for(int z=0;z<K;z++)if(taken[z])q38_ehit_mark(m,layer,idx[z]);   /* routed this turn, wherever it ran */
+        double tier_started=now_s();
         uint32_t qmask=tiered?qt_issue(layer,idx,K,xs):0;
+        if(tiered)q38_tm_add(m,Q38_TM_TIER_IO,tier_started);
         int cpu_idx[Q38_MAX_TOPK],cpu_rank[Q38_MAX_TOPK],cpu_n=0;
         for(int z=0;z<K;z++)if(!((qmask>>z)&1u)&&!taken[z]){cpu_idx[cpu_n]=idx[z];cpu_rank[cpu_n]=z;cpu_n++;}
         q38_prefetch_experts(m,layer,cpu_idx,cpu_n);
@@ -6080,7 +7587,7 @@ static void q38_moe_decode_ex(Model *m,Layer *l,int layer,const float *x,int S,f
             }
             else for(int d=0;d<H;d++)ys[d]+=route_gates[z]*eo[d];
             q38_tm_add(m,Q38_TM_ROUTED_EXPERT,phase_started);
-            if(tiered)q38_tier_note(layer,cpu_idx[i],ex);
+            if(tiered){double tn=now_s();q38_tier_note(layer,cpu_idx[i],ex);q38_tm_add(m,Q38_TM_TIER_IO,tn);}
         }
         if(vk){
             /* the device's experts, then every rank in order; a batch that failed is
@@ -6097,7 +7604,10 @@ static void q38_moe_decode_ex(Model *m,Layer *l,int layer,const float *x,int S,f
         }
         /* GPU experts land after the CPU ones: same values, one more group in
          * the float sum (that is the only ordering difference to a CPU run). */
-        if(tiered&&!qt_take(qmask,route_gates,K,ys)){
+        tier_started=now_s();
+        int tier_took=!tiered||qt_take(qmask,route_gates,K,ys);
+        if(tiered)q38_tm_add(m,Q38_TM_TIER_IO,tier_started);
+        if(!tier_took){
             fprintf(stderr,"qwen38: CUDA expert collection failed at layer %d; stopping inference\n",layer);
             exit(1);
         }
@@ -6340,47 +7850,22 @@ static void q38_moe_prefill(Model *m,Layer *l,int layer,const float *x,
          * deterministic fallback for invalid logits. */
         if(logits_in)memcpy(logits,logits_in+(int64_t)base*E,(size_t)rows*E*sizeof(float));
         else q38_dense_matmul(m,logits,x+(int64_t)base*H,&l->router,rows,H,E);
-        /* each row's softmax and top-k on the team (a row's own arithmetic, as one thread did it);
-         * the counts and the traces after, in row order */
-        #pragma omp parallel for schedule(static) if(rows>=16)
+        const int onepass=q38_route_par_on(),par=onepass&&rows>=g_q38_route_par_min;
+        uint8_t resident[Q38_MAX_EXPERTS];   /* Q38_ROUTE_TAU, once a chunk */
+        const uint8_t *rb,*allow=q38_route_allow(layer,resident,&rb);
+        /* each row's softmax and top-k on the team (a row's own arithmetic, as one thread did it), a prompt's
+         * rows by default; with a mask or a bias (their counters) only under Q38_ROUTE_PAR. The counts and
+         * the traces after, in row order */
+        #pragma omp parallel for schedule(static) if(par||(rows>=16&&!allow&&!rb))
         for(int s=0;s<rows;s++) {
-            float *probabilities=logits+(int64_t)s*E;
-            float maximum=probabilities[0];
-            for(int e=1;e<E;e++)if(probabilities[e]>maximum)maximum=probabilities[e];
-            double total=0.0;
-            for(int e=0;e<E;e++) {
-                probabilities[e]=expf(probabilities[e]-maximum);
-                total+=probabilities[e];
-            }
-            int selected[Q38_MAX_TOPK];
-            float selected_probability[Q38_MAX_TOPK];
-            for(int rank=0;rank<K;rank++) {
-                int best=-1;float best_value=-1.f;
-                for(int e=0;e<E;e++) {
-                    int used=0;
-                    for(int previous=0;previous<rank;previous++)
-                        if(selected[previous]==e){used=1;break;}
-                    if(!used&&probabilities[e]>best_value){
-                        best_value=probabilities[e];best=e;
-                    }
-                }
-                selected[rank]=rt_router_pick(best,rank,E,layer);
-                selected_probability[rank]=probabilities[selected[rank]];
-            }
-            double top=0.0;
-            for(int rank=0;rank<K;rank++)top+=selected_probability[rank];
-            double denominator=c->norm_topk?top:total;
-            float gates[Q38_MAX_TOPK];
-            for(int rank=0;rank<K;rank++) {
-                gates[rank]=(float)(selected_probability[rank]/denominator);
-                int assignment=s*K+rank;
-                routes[assignment]=(Q38RouteAssignment){selected[rank],gates[rank]};
-            }
+            int selected[Q38_MAX_TOPK];float gates[Q38_MAX_TOPK];
+            q38_route_probs(logits+(int64_t)s*E,E,K,layer,c->norm_topk,onepass,allow,rb,selected,gates);
+            for(int rank=0;rank<K;rank++)routes[s*K+rank]=(Q38RouteAssignment){selected[rank],gates[rank]};
         }
         for(int s=0;s<rows;s++) {
-            int selected[Q38_MAX_TOPK]; float gates[Q38_MAX_TOPK];
-            for(int rank=0;rank<K;rank++){
-                selected[rank]=routes[s*K+rank].expert; gates[rank]=routes[s*K+rank].gate;
+            int selected[Q38_MAX_TOPK];float gates[Q38_MAX_TOPK];
+            for(int rank=0;rank<K;rank++) {
+                selected[rank]=routes[s*K+rank].expert;gates[rank]=routes[s*K+rank].gate;
                 group_counts[selected[rank]]++;
             }
             rt_route(layer,base+s,selected,gates,K);
@@ -6627,6 +8112,32 @@ static void q38_seq_swap(Model *m,Q38Seq *q);   /* below: a lost device rebuilds
 static void q38_embed_row(Model *m,int id,int abs_pos,float *out);   /* below; the chain's MTP head embeds its tokens too */
 #include "qwen38_chain.h"  /* COLI_VK_CHAIN: every layer's dense chain on the device */
 #endif
+/* Q38_KV_HOSTBANK=0 (serve with the CUDA chain, one conversation): the card's K/V mirror is the
+ * only copy of the attention layers' rows, and their host bank (54 KiB a position on Qwen3.8) is
+ * not allocated. A step the host must run brings it back (q38cc_bank_back). The MTP head's rows
+ * (index c.layers) stay on the host: the chain never writes them alone. */
+static int g_q38_kv_defer;
+/* the attention layers' K, V and index-key bytes a position (what g_q38_kv_defer leaves out) */
+static double q38_kv_bank_pos_bytes(const Model *m){
+    const Cfg *c=&m->c;double b=0;
+    for(int i=0;i<c->layers;i++)if(c->is_attn[i])b+=(2.0*c->kv_heads*c->head_dim+c->idx_dim)*sizeof(float);
+    return b;
+}
+/* the deferred rows allocated (uninitialised: the caller fills them); returns the bytes */
+static double q38_kv_bank_alloc(Model *m){
+    Cfg *c=&m->c;double b=0;
+    if(!m->K||m->kv_cap<1)return 0;
+    for(int i=0;i<c->layers;i++)if(c->is_attn[i]&&!m->K[i]){
+        const int64_t kv=(int64_t)c->kv_heads*m->kv_cap*c->head_dim;   /* Q38_KV's element size, as ensure_kv */
+        m->K[i]=q38_kv_alloc((size_t)kv);m->V[i]=q38_kv_alloc((size_t)kv);
+        if(!m->K[i]||!m->V[i]){fprintf(stderr,"OOM allocating the K/V cache (%lld elements a layer)\n",(long long)kv);exit(1);}
+        m->IK[i]=falloc((int64_t)m->kv_cap*c->idx_dim);
+        b+=(2.0*c->kv_heads*c->head_dim*q38_kv_es()+c->idx_dim*sizeof(float))*m->kv_cap;
+    }
+    g_q38_kv_defer=0;
+    return b;
+}
+
 #ifdef COLI_CUDA
 #include "cuda_chain.h"
 #include "dflash_cuda.h"        /* COLI_DFLASH: DFlash2's drafter on the CUDA chain's device */
@@ -6659,9 +8170,10 @@ static void ensure_kv(Model *m) {
     if(m->K)for(int i=0;i<rows;i++){q38m_forget(m->K[i]);q38m_forget(m->V[i]);}   /* decode's views of the caches */
 #endif
     if(m->K){for(int i=0;i<rows;i++){free(m->K[i]);free(m->V[i]);free(m->IK[i]);}free(m->K);free(m->V);free(m->IK);}
+    q38_qsa_pk_invalidate(m->qsa_pk,c->layers);   /* new IK rows: the pooled keys start again */
     /* +1: the MTP head's attention rows at index c.layers */
     m->K=(Q38Kv**)calloc((size_t)c->layers+1,sizeof(Q38Kv*));m->V=(Q38Kv**)calloc((size_t)c->layers+1,sizeof(Q38Kv*));m->IK=(float**)calloc((size_t)c->layers+1,sizeof(float*));
-    for(int i=0;i<rows;i++)if(i==c->layers||c->is_attn[i]){
+    for(int i=0;i<rows;i++)if(i==c->layers||(c->is_attn[i]&&!g_q38_kv_defer)){
         const size_t kv=(size_t)c->kv_heads*m->max_t*c->head_dim;   /* halves or floats (q38_kv16) */
         m->K[i]=q38_kv_alloc(kv);m->V[i]=q38_kv_alloc(kv);m->IK[i]=falloc((int64_t)m->max_t*c->idx_dim);
         if(!m->K[i]||!m->V[i]){fprintf(stderr,"OOM allocating the K/V cache (%zu elements a layer)\n",kv);exit(1);}
@@ -7044,7 +8556,7 @@ static void q38_layer_forward(Model *m,int i,float *hyper,const int *ids,int S,i
         /* consumate: il chunk successivo ha altri token, e riusare queste
          * righe darebbe gli embedding del chunk precedente combaciando in
          * silenzio invece di dare errore. */
-        free(m->ple_pref); m->ple_pref=NULL; m->ple_pref_rows=0;
+        q38_ple_pref_clear(m);
     }
     q38_gr_read(m,&l->attn_gr,hyper,S,mixed,inject);
     if(i>=c->layers||c->is_attn[i]) q38_attention(m,l,i,mixed,S,pos_base,block);
@@ -7098,6 +8610,67 @@ static void q38_embed_row(Model *m,int id,int abs_pos,float *out) {
     else q38_weight_row(&m->embed,id,out);
 }
 
+/* Batch embedding gather + C-stream replication with token deduplication & OpenMP for prefill (S > 8).
+ * one: the first stream only (the CUDA chain writes it into the others on the card, q38cc_hyper_one_ok). */
+static void q38_embed_batch(Model *m,const int *ids,int S,int pos_base,float *hyper,int check_vocab,int one) {
+    Cfg *c=&m->c; int H=c->hidden,W=c->hc_width,C=c->hc_count;
+    if(check_vocab){
+        for(int s=0;s<S;s++)
+            if(ids[s]<0||ids[s]>=c->vocab){fprintf(stderr,"token id %d outside vocabulary\n",ids[s]);exit(1);}
+    }
+    if(S<=8){
+        for(int s=0;s<S;s++){
+            float *e=hyper+(int64_t)s*W;
+            q38_embed_row(m,ids[s],pos_base+s,e);
+            if(!one)for(int b=1;b<C;b++)memcpy(e+(int64_t)b*H,e,(size_t)H*sizeof(float));
+        }
+        return;
+    }
+    int first_stk[2048];
+    int *first_s=S<=2048?first_stk:(int*)malloc((size_t)S*sizeof(int));
+    int ht_cap=16; while(ht_cap<S*2)ht_cap<<=1;
+    int ht_k_stk[4096],ht_v_stk[4096];
+    int *ht_k=ht_cap<=4096?ht_k_stk:(int*)malloc((size_t)ht_cap*sizeof(int));
+    int *ht_v=ht_cap<=4096?ht_v_stk:(int*)malloc((size_t)ht_cap*sizeof(int));
+    if(first_s&&ht_k&&ht_v){
+        int mask=ht_cap-1;
+        for(int i=0;i<ht_cap;i++)ht_k[i]=-1;
+        for(int s=0;s<S;s++){
+            int abs_pos=pos_base+s;
+            int vis=(m->vis_map&&abs_pos>=0&&abs_pos<m->vis_map_len&&m->vis_map[abs_pos]>=0&&m->vis_map[abs_pos]<m->vis_rows_n);
+            if(vis){ first_s[s]=-1; continue; }
+            int id=ids[s];
+            uint32_t h=((uint32_t)id*2654435761u)&(uint32_t)mask;
+            while(ht_k[h]>=0&&ht_k[h]!=id)h=(h+1u)&(uint32_t)mask;
+            if(ht_k[h]<0){ ht_k[h]=id; ht_v[h]=s; first_s[s]=-1; }
+            else first_s[s]=ht_v[h];
+        }
+        #pragma omp parallel for schedule(dynamic,16)
+        for(int s=0;s<S;s++){
+            if(first_s[s]<0)q38_embed_row(m,ids[s],pos_base+s,hyper+(int64_t)s*W);
+        }
+        #pragma omp parallel for schedule(static)
+        for(int s=0;s<S;s++){
+            float *e=hyper+(int64_t)s*W;
+            if(first_s[s]>=0)memcpy(e,hyper+(int64_t)first_s[s]*W,(size_t)H*sizeof(float));
+            if(!one)for(int b=1;b<C;b++)memcpy(e+(int64_t)b*H,e,(size_t)H*sizeof(float));
+        }
+        if(first_s!=first_stk)free(first_s);
+        if(ht_k!=ht_k_stk)free(ht_k);
+        if(ht_v!=ht_v_stk)free(ht_v);
+        return;
+    }
+    if(first_s&&first_s!=first_stk)free(first_s);
+    if(ht_k&&ht_k!=ht_k_stk)free(ht_k);
+    if(ht_v&&ht_v!=ht_v_stk)free(ht_v);
+    #pragma omp parallel for schedule(static)
+    for(int s=0;s<S;s++){
+        float *e=hyper+(int64_t)s*W;
+        q38_embed_row(m,ids[s],pos_base+s,e);
+        if(!one)for(int b=1;b<C;b++)memcpy(e+(int64_t)b*H,e,(size_t)H*sizeof(float));
+    }
+}
+
 /* The forward behind step(): ids[0..S) at pos_base through every layer, the
  * final mixer and lm_head. The logits of the last `nlogits` rows come back
  * (step() asks for one, an MTP verify for two), and with `streams` every
@@ -7106,7 +8679,10 @@ static void q38_embed_row(Model *m,int id,int abs_pos,float *out) {
 static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits,float **streams) {
     Cfg *c=&m->c;int H=c->hidden,W=c->hc_width,C=c->hc_count;
     m->timers.forwards++;
+    if(q38_ple_trace()){ fprintf(q38_ple_trace(),"FWD %d %d\n",pos_base,S); fflush(q38_ple_trace()); }
+    g_q38_rb_decode=S<=Q38_SPEC_ROWS;   /* Q38_ROUTE_BIAS: a decode step's or a verify's rows only, a prompt routes exactly */
     float *hyper=falloc((int64_t)S*W);
+    double pf_t0=now_s();
     /* the CUDA chain's prompt rows: the first stream only, which the chain writes into each on the card
      * (q38cc_hyper_one_ok); its fallback below embeds them whole again */
     int one=0,cprompt=0;   /* cprompt: the CUDA chain takes this forward as a prompt's rows */
@@ -7122,18 +8698,11 @@ static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits
      * farle arrivare dal disco. The CUDA chain's prompt reads them itself at its PLE layer, chunk by
      * chunk while the card runs the chunks before (q38cc_ple_rows): read here first they held the card
      * back 50-60 ms of a 10.6K-token prompt (Qwen4-35B-A3B, RTX PRO 4000; Q38_PLE_PREFETCH=1 reads them here) */
-    free(m->ple_pref); m->ple_pref=NULL; m->ple_pref_rows=0;
     if(!cprompt||q38_env_bool("Q38_PLE_PREFETCH",0))q38_ple_prefetch(m,ids,S);
-    for(int s=0;s<S;s++)
-        if(ids[s]<0||ids[s]>=c->vocab){fprintf(stderr,"token id %d outside vocabulary\n",ids[s]);exit(1);}
-    /* a prompt's rows on the team: a 4180-token prompt's embedding rows and their copies into the
-     * streams' fresh pages (171 MB of Qwen3.8-Flash-Next) took 40 ms on one core */
-    #pragma omp parallel for schedule(static) if(S>=64)
-    for(int s=0;s<S;s++){
-        float *e=hyper+(int64_t)s*W;
-        q38_embed_row(m,ids[s],pos_base+s,e);
-        if(!one)for(int b=1;b<C;b++)memcpy(e+(int64_t)b*H,e,(size_t)H*sizeof(float));
-    }
+    else{g_q38_pla.fb=NULL;q38_ple_pref_clear(m);}
+    double pf_t1=now_s();
+    q38_embed_batch(m,ids,S,pos_base,hyper,1,one);
+    if(S>8)Q38_PFP("forward rows %d: ple prefetch %.1f ms, embed %.1f ms\n",S,(pf_t1-pf_t0)*1e3,(now_s()-pf_t1)*1e3);
     if(S>8)q38_pf_mark("embedded",pos_base,S);
     float *mixed=falloc((int64_t)S*H),*inject=falloc((int64_t)S*C),*block=falloc((int64_t)S*H);
     int first=0;   /* the layers a partial dense chain ran on the device (COLI_VULKAN) */
@@ -7154,20 +8723,16 @@ static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits
         if(took==2){   /* the first N layers: the PLE rows were the chain's when its layer is one of them */
             free(chain_logit); chain_logit=NULL;
             first=q38c_layers(m);
-            if(c->ple_layer<first){free(m->ple_pref); m->ple_pref=NULL; m->ple_pref_rows=0;}
+            if(c->ple_layer<first)q38_ple_pref_clear(m);
         } else if(took){
-            free(m->ple_pref); m->ple_pref=NULL; m->ple_pref_rows=0;   /* consumed, as q38_layer_forward does */
+            q38_ple_pref_clear(m);   /* consumed, as q38_layer_forward does */
         } else {
             free(chain_logit); chain_logit=NULL;
             q38c_cpu_step(m,pos_base);
             /* A completed chunk may already have returned its final streams in
              * hyper. Replay the whole forward from embeddings after a later
              * chunk fails, including rows the device had finished. */
-            for(int s=0;s<S;s++){
-                float *e=hyper+(int64_t)s*W;
-                q38_embed_row(m,ids[s],pos_base+s,e);
-                for(int b=1;b<C;b++)memcpy(e+(int64_t)b*H,e,(size_t)H*sizeof(float));
-            }
+            q38_embed_batch(m,ids,S,pos_base,hyper,0,0);
         }
     }
 #endif
@@ -7175,22 +8740,20 @@ static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits
     /* COLI_CUDA_CHAIN: the same on the CUDA device (qwen38_cuda_chain.h), every layer */
     if(g_cuda_chain&&!chain_logit){
         int echo=g_echo_k>0&&g_echo_id&&S>1;
-        m->greedy_done=0;
-        /* a greedy caller's rows picked on the card (q38cc_greedy_ok): no logits come down */
-        chain_logit=falloc(!echo&&q38cc_greedy_ok(m,S,nlogits)?1:(int64_t)nlogits*c->vocab);
+        m->greedy_done=0; m->card_done=0;
+        /* a greedy or GPU-sampled caller's rows picked on the card: no logits come down */
+        chain_logit=falloc(!echo&&(q38cc_greedy_ok(m,S,nlogits)||q38cc_sample_ok(m,S,nlogits))?1:(int64_t)nlogits*c->vocab);
+        double pf_c=now_s();
         g_q38cc_hyper_one=one?C:0;
         int took=q38cc_forward(m,ids,S,pos_base,nlogits,hyper,streams!=NULL,echo?mixed:NULL,chain_logit);
         g_q38cc_hyper_one=0;
+        if(S>8)Q38_PFP("chain forward rows %d: %.1f ms (took %d)\n",S,(now_s()-pf_c)*1e3,took);
         if(took){
-            free(m->ple_pref); m->ple_pref=NULL; m->ple_pref_rows=0;   /* consumed, as q38_layer_forward does */
+            q38_ple_pref_clear(m);   /* consumed, as q38_layer_forward does */
         } else {
             free(chain_logit); chain_logit=NULL;
             q38cc_cpu_step(m,pos_base);
-            for(int s=0;s<S;s++){
-                float *e=hyper+(int64_t)s*W;
-                q38_embed_row(m,ids[s],pos_base+s,e);
-                for(int b=1;b<C;b++)memcpy(e+(int64_t)b*H,e,(size_t)H*sizeof(float));
-            }
+            q38_embed_batch(m,ids,S,pos_base,hyper,0,0);
         }
     }
 #endif
@@ -7204,7 +8767,7 @@ static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits
          * state back */
         if(coli_prompt_break()){   /* prompt_break.h: set by q38_serve_prefill only */
             free(hyper);free(mixed);free(inject);free(block);
-            free(m->ple_pref); m->ple_pref=NULL; m->ple_pref_rows=0;
+            q38_ple_pref_clear(m);
             if(streams)*streams=NULL;
             return NULL;
         }
@@ -7256,6 +8819,7 @@ static float *q38_forward(Model *m,const int *ids,int S,int pos_base,int nlogits
 static void q38_seq_swap(Model *m,Q38Seq *q) {
 #define Q38_SEQ_SWAP(T,a,b) do{T t_=(a);(a)=(b);(b)=t_;}while(0)
     Q38_SEQ_SWAP(Q38Kv**,m->K,q->K); Q38_SEQ_SWAP(Q38Kv**,m->V,q->V); Q38_SEQ_SWAP(float**,m->IK,q->IK);
+    Q38_SEQ_SWAP(Q38PkCache*,m->qsa_pk,q->qsa_pk);   /* the pooled keys travel with their IK rows */
     Q38_SEQ_SWAP(float**,m->DN_rec,q->DN_rec); Q38_SEQ_SWAP(float**,m->DN_conv,q->DN_conv);
     Q38_SEQ_SWAP(int,m->kv_len,q->kv_len); Q38_SEQ_SWAP(kv_prefix,m->kvp,q->kvp);
     Q38_SEQ_SWAP(int64_t*,m->ple_history,q->ple_history);
@@ -7303,6 +8867,7 @@ static void q38_seq_free(Model *m,Q38Seq *q) {
         if(q->DN_rec)free(q->DN_rec[i]); if(q->DN_conv)free(q->DN_conv[i]);
     }
     free(q->K);free(q->V);free(q->IK);free(q->DN_rec);free(q->DN_conv);
+    q38_qsa_pk_free(&q->qsa_pk,m->c.layers);
     kv_prefix_free(&q->kvp); free(q->ple_history); free(q->PLE_conv_state);
     memset(q,0,sizeof *q);
 }
@@ -7320,6 +8885,7 @@ static float *q38_forward_rows(Model *m,const Q38Row *rows,const int *ids,int S)
 #endif
     Cfg *c=&m->c;int H=c->hidden,W=c->hc_width,C=c->hc_count;
     m->timers.forwards++;
+    g_q38_rb_decode=1;   /* Q38_ROUTE_BIAS: every row is a conversation's next token */
     m->mux_rows=rows;
     float *hyper=falloc((int64_t)S*W);
     q38_ple_prefetch(m,ids,S);
@@ -7460,7 +9026,7 @@ static float q38_draft_p(const float *l,int n,int best) {
     for(int i=0;i<n;i++){float d=l[i]-mx;if(d>-20.0f)s+=exp((double)d);}
     return s>0.0?(float)(1.0/s):0.0f;
 }
-static int q38_mtp_best_token(Model *m,const float *mixed) {
+static int q38_mtp_best_token(Model *m,const float *mixed,SpecQ *q,int drawn,float temp,float top_p) {
     Cfg *c=&m->c;DraftVocab *v=m->draft_vocab;
 #ifdef COLI_VULKAN
     if(g_vk_chain)v=NULL;   /* the chain's device scores the whole vocabulary (q38c_draft_logits): the list is for the CPU */
@@ -7474,6 +9040,11 @@ static int q38_mtp_best_token(Model *m,const float *mixed) {
         for(int j=1;j<v->list_n;j++)
             if(score[j]>best||(score[j]==best&&v->list[j]<pick)){best=score[j];pick=v->list[j];at=j;}
         m->mtp_p=q38_draft_p(score,v->list_n,at);
+        if(q){
+            specq_from_logits(q,score,v->list_n,temp,top_p,SPEC_Q_MAX);
+            for(int j=0;j<q->n;j++) q->id[j]=v->list[q->id[j]];
+            if(drawn) pick=specq_draw(q,q38_rand01());
+        }
         free(score);
         return pick;
     }
@@ -7481,6 +9052,10 @@ static int q38_mtp_best_token(Model *m,const float *mixed) {
     q38_draft_logits(m,logit,mixed);
     pick=q38_argmax(logit,c->vocab);
     m->mtp_p=q38_draft_p(logit,c->vocab,pick);
+    if(q){
+        specq_from_logits(q,logit,c->vocab,temp,top_p,SPEC_Q_MAX);
+        if(drawn) pick=specq_draw(q,q38_rand01());
+    }
     free(logit);
     return pick;
 }
@@ -7513,7 +9088,7 @@ static void q38_mtp_dump_logits(Model *m,const float *mixed,Q38MtpDumpRow at) {
  * do not need a prompt-sized workspace; the head's attention is causal, so
  * chunking changes no result. */
 static void q38_mtp_rows(Model *m,const float *streams,const int *next,int S,int pos_base,int *draft,
-                         float *hidden) {
+                         float *hidden,SpecQ *q,int drawn,float temp,float top_p) {
     Cfg *c=&m->c; int H=c->hidden,W=c->hc_width,C=c->hc_count;
 #ifdef COLI_VULKAN
     float *logit=draft?falloc(c->vocab):NULL;
@@ -7521,6 +9096,7 @@ static void q38_mtp_rows(Model *m,const float *streams,const int *next,int S,int
     if(ran&&draft){
         *draft=q38_argmax(logit,c->vocab);
         m->mtp_p=q38_draft_p(logit,c->vocab,*draft);
+        if(q){specq_from_logits(q,logit,c->vocab,temp,top_p,SPEC_Q_MAX);if(drawn)*draft=specq_draw(q,q38_rand01());}
         if(g_q38_mtp_dump)q38_mtp_dump_record(m,logit,(Q38MtpDumpRow){pos_base+S-1,next[S-1]});
     }
     free(logit);
@@ -7528,14 +9104,24 @@ static void q38_mtp_rows(Model *m,const float *streams,const int *next,int S,int
     q38c_mtp_host(m,pos_base);   /* the head's rows from here are the host's: the device's mirror behind them */
 #endif
 #ifdef COLI_CUDA
+    if(!g_q38_mtp_dump&&q38cc_mtp_gpu_active(m)){
+        if(!draft&&q38cc_mtp_gpu_rows(m,streams,next,S,pos_base,NULL,hidden,NULL,NULL,0.f,0.f,1)) return;
+        if(draft&&!q&&q38cc_mtp_gpu_rows(m,streams,next,S,pos_base,NULL,hidden,draft,NULL,0.f,0.f,1)) return;
+        if(draft&&q&&temp>0.f&&top_p>0.f&&top_p<1.f&&
+           q38cc_mtp_gpu_rows(m,streams,next,S,pos_base,NULL,hidden,NULL,q,temp,top_p,1)){
+            *draft=drawn?specq_draw(q,q38_rand01()):q->id[0];
+            return;
+        }
+    }
     {   /* the CUDA chain runs the head's layer */
         float *lc=draft?falloc(c->vocab):NULL;
         int pk=-1;float pp=0.f;
         int rc=q38cc_mtp_rows(m,streams,next,S,pos_base,lc,hidden,1,draft&&!g_q38_mtp_dump?&pk:NULL,&pp);
-        if(rc==2&&draft){*draft=pk;m->mtp_p=pp;}   /* the draft list scored on the card */
+        if(rc==2&&draft){*draft=pk;m->mtp_p=pp;if(q)specq_point(q,pk);}   /* the draft list scored on the card */
         else if(rc&&draft){
             *draft=q38_argmax(lc,c->vocab);
             m->mtp_p=q38_draft_p(lc,c->vocab,*draft);
+            if(q){specq_from_logits(q,lc,c->vocab,temp,top_p,SPEC_Q_MAX);if(drawn)*draft=specq_draw(q,q38_rand01());}
             if(g_q38_mtp_dump)q38_mtp_dump_record(m,lc,(Q38MtpDumpRow){pos_base+S-1,next[S-1]});
         }
         free(lc);
@@ -7559,7 +9145,7 @@ static void q38_mtp_rows(Model *m,const float *streams,const int *next,int S,int
         if(draft&&base+rows==S){
             double started=now_s();
             q38_gr_read(m,&m->mtp_mixer,hyper+(int64_t)(rows-1)*W,1,mixed,NULL);
-            *draft=q38_mtp_best_token(m,mixed);
+            *draft=q38_mtp_best_token(m,mixed,q,drawn,temp,top_p);
             q38_tm_add(m,Q38_TM_LM_DRAFT,started);
             if(g_q38_mtp_dump)q38_mtp_dump_logits(m,mixed,(Q38MtpDumpRow){pos_base+S-1,next[S-1]});
         }
@@ -7569,11 +9155,11 @@ static void q38_mtp_rows(Model *m,const float *streams,const int *next,int S,int
 
 /* The pending rows meet their next token: the head reads them (each but the
  * last with the token already known in mtp_pend_tok, the last with `tok`). */
-static void q38_mtp_take_pending(Model *m,int tok,int *draft,float *hidden) {
+static void q38_mtp_take_pending(Model *m,int tok,int *draft,float *hidden,SpecQ *q,int drawn,float temp,float top_p) {
     int next[Q38_SPEC_ROWS],n=m->mtp_pend_n;
     for(int j=0;j+1<n;j++)next[j]=m->mtp_pend_tok[j];
     next[n-1]=tok;
-    q38_mtp_rows(m,m->mtp_pend,next,n,m->mtp_len,draft,hidden);
+    q38_mtp_rows(m,m->mtp_pend,next,n,m->mtp_len,draft,hidden,q,drawn,temp,top_p);
     m->mtp_pend_n=0;
 }
 
@@ -7588,21 +9174,27 @@ static void q38_mtp_feed(Model *m,const int *ids,int S,int pos_base,const float 
     if(m->mtp_len+m->mtp_pend_n>pos_base){
         m->mtp_pend_n=0;
         if(m->mtp_len>pos_base-1)m->mtp_len=pos_base>0?pos_base-1:0;
+#ifdef COLI_CUDA
+        q38cc_mtp_gpu_sync_len(m);
+#endif
     }
-    if(m->mtp_pend_n&&m->mtp_len+m->mtp_pend_n==pos_base)q38_mtp_take_pending(m,ids[0],NULL,NULL);
+    if(m->mtp_pend_n&&m->mtp_len+m->mtp_pend_n==pos_base)q38_mtp_take_pending(m,ids[0],NULL,NULL,NULL,0,0.f,1.f);
     if(m->mtp_len!=pos_base){m->mtp_pend_n=0;return;}
-    if(S>1)q38_mtp_rows(m,streams,ids+1,S-1,pos_base,NULL,NULL);
+    if(S>1)q38_mtp_rows(m,streams,ids+1,S-1,pos_base,NULL,NULL,NULL,0,0.f,1.f);
     memcpy(m->mtp_pend,streams+(int64_t)(S-1)*W,(size_t)W*sizeof(float));
     m->mtp_pend_n=1;
 }
 
 /* The draft made by the head for the token after `tok`, which is about to be fed at
  * `pos`: the pending rows take `tok`, and `hidden` gets the streams of the last row.
- * -1 when the head has not read up to pos. */
-static int q38_mtp_draft(Model *m,int tok,int pos,float *hidden) {
+ * -1 when the head has not read up to pos.
+ * q != NULL (a sampled request): the head's distribution at the request's temperature and
+ * nucleus goes to *q, and with drawn the draft is drawn from it (spec_exact.h); without,
+ * the draft stays the argmax and *q only feeds the rule gate. */
+static int q38_mtp_draft(Model *m,int tok,int pos,float *hidden,SpecQ *q,int drawn,float temp,float top_p) {
     if(!m->mtp_pend_n||m->mtp_len+m->mtp_pend_n!=pos)return -1;
     int draft;
-    q38_mtp_take_pending(m,tok,&draft,hidden);
+    q38_mtp_take_pending(m,tok,&draft,hidden,q,drawn,temp,top_p);
     return draft;
 }
 
@@ -7613,23 +9205,48 @@ static int q38_mtp_draft(Model *m,int tok,int pos,float *hidden) {
  * once the verify has run overwrites it before anything reads past it.
  * mtp_len stays where the settled rows end; `hidden` becomes this row's
  * streams, for the draft after. */
-static int q38_mtp_draft_more(Model *m,float *hidden,int tok,int row) {
+static int q38_mtp_draft_more(Model *m,float *hidden,int tok,int row,SpecQ *q,int drawn,float temp,float top_p) {
     Cfg *c=&m->c; int H=c->hidden,W=c->hc_width,C=c->hc_count;
 #ifdef COLI_VULKAN
     {   /* the dense chain runs the head's layer: its tail row at `row`, hidden in and out */
         float *lo=falloc(c->vocab);
-        if(q38c_mtp_rows(m,hidden,&tok,1,row,lo,hidden,0)){int d=q38_argmax(lo,c->vocab);m->mtp_p=q38_draft_p(lo,c->vocab,d);free(lo);return d;}
+        if(q38c_mtp_rows(m,hidden,&tok,1,row,lo,hidden,0)){
+            int d=q38_argmax(lo,c->vocab);m->mtp_p=q38_draft_p(lo,c->vocab,d);
+            if(q){specq_from_logits(q,lo,c->vocab,temp,top_p,SPEC_Q_MAX);if(drawn)d=specq_draw(q,q38_rand01());}
+            free(lo);return d;
+        }
         free(lo);
         q38c_mtp_host(m,row);
     }
 #endif
 #ifdef COLI_CUDA
+    if(q38cc_mtp_gpu_active(m)){
+        if(!q){
+            int draft=-1;
+            if(q38cc_mtp_gpu_rows(m,hidden,&tok,1,row,NULL,hidden,&draft,NULL,0.f,0.f,0)) return draft;
+        } else if(temp>0.f&&top_p>0.f&&top_p<1.f&&q38cc_mtp_gpu_rows(m,hidden,&tok,1,row,NULL,hidden,NULL,q,temp,top_p,0)){
+            return drawn?specq_draw(q,q38_rand01()):q->id[0];
+        } else {
+            float *lo=falloc(c->vocab);
+            if(q38cc_mtp_gpu_rows(m,hidden,&tok,1,row,lo,hidden,NULL,NULL,0.f,0.f,0)){
+                int d=q38_argmax(lo,c->vocab);m->mtp_p=q38_draft_p(lo,c->vocab,d);
+                specq_from_logits(q,lo,c->vocab,temp,top_p,SPEC_Q_MAX);
+                if(drawn)d=specq_draw(q,q38_rand01());
+                free(lo);return d;
+            }
+            free(lo);
+        }
+    }
     {   /* the CUDA chain runs the head's layer: its tail row at `row`, hidden in and out */
         float *lo=falloc(c->vocab);
         int pk=-1;float pp=0.f;
         int rc=q38cc_mtp_rows(m,hidden,&tok,1,row,lo,hidden,0,&pk,&pp);
-        if(rc==2){m->mtp_p=pp;free(lo);return pk;}   /* the draft list scored on the card */
-        if(rc){int d=q38_argmax(lo,c->vocab);m->mtp_p=q38_draft_p(lo,c->vocab,d);free(lo);return d;}
+        if(rc==2){m->mtp_p=pp;if(q)specq_point(q,pk);free(lo);return pk;}   /* the draft list scored on the card */
+        if(rc){
+            int d=q38_argmax(lo,c->vocab);m->mtp_p=q38_draft_p(lo,c->vocab,d);
+            if(q){specq_from_logits(q,lo,c->vocab,temp,top_p,SPEC_Q_MAX);if(drawn)d=specq_draw(q,q38_rand01());}
+            free(lo);return d;
+        }
         free(lo);
         q38cc_mtp_host(m,row);
     }
@@ -7643,7 +9260,7 @@ static int q38_mtp_draft_more(Model *m,float *hidden,int tok,int row) {
     memcpy(hidden,hyper,(size_t)W*sizeof(float));
     double started=now_s();
     q38_gr_read(m,&m->mtp_mixer,hyper,1,mixed,NULL);
-    int draft=q38_mtp_best_token(m,mixed);
+    int draft=q38_mtp_best_token(m,mixed,q,drawn,temp,top_p);
     q38_tm_add(m,Q38_TM_LM_DRAFT,started);
     free(hyper);free(mixed);free(inject);free(block);
     return draft;
@@ -7651,6 +9268,7 @@ static int q38_mtp_draft_more(Model *m,float *hidden,int tok,int row) {
 
 static float *step(Model *m,const int *ids,int S,int pos_base) {
     float *streams=NULL;
+    double tf=now_s();
     if(S>8)q38_pf_mark("step",pos_base,S);
 #ifdef COLI_CUDA
     g_q38cc_streams_lazy=m->mtp!=0;   /* the streams' only reader is q38_mtp_feed, next */
@@ -7659,12 +9277,14 @@ static float *step(Model *m,const int *ids,int S,int pos_base) {
 #ifdef COLI_CUDA
     g_q38cc_streams_lazy=0;
 #endif
+    double tm=now_s();
     if(S>8)q38_pf_mark("forward done",pos_base,S);
     if(logit&&streams){q38_mtp_feed(m,ids,S,pos_base,streams);if(S>8)q38_pf_mark("mtp feed done",pos_base,S);}
 #ifdef COLI_CUDA
     q38cc_streams_drop(m);
 #endif
     free(streams);
+    if(S>8)Q38_PFP("step rows %d at %d: forward %.1f ms, mtp feed %.1f ms\n",S,pos_base,(tm-tf)*1e3,(now_s()-tm)*1e3);
     if(!logit)return NULL;   /* g_q38_breaker stopped it */
     return logit;
 }
@@ -7731,7 +9351,22 @@ typedef struct {
      * ahead_tok: a greedy verify's picks past its first row (its ahead_logit NULL) */
     int greedy, next_tok;
     int ahead_tok[Q38_SPEC_ROWS];
+    /* Q38_GPU_SAMPLE: sampled row's nucleus candidates kept on the card (cc_sample_rows) */
+    int card, card_valid, card_row;
+    Model *card_m;
+    unsigned long long card_seq;
+    float card_t, card_p;
+    /* sampled requests (spec_exact.h): the caller's temperature and nucleus, set before
+     * each step; the verify's MTP/DFlash2 drafts' q, whether they were drawn from it, and
+     * whether q describes them (not under a forced mode, which replaces the drafts) */
+    float temp, top_p;
+    SpecQ q[Q38_SPEC_ROWS];
+    int drawn, q_ok;
 } Q38Spec;
+
+/* The rule the MTP drafts of sampled requests are settled with, for the process
+ * (COLI_SPEC_SOFT, default auto): it learns across requests. */
+static SpecSoftGate g_q38_soft; static int g_q38_soft_ready=0;
 
 /* Copy slots for a verify of up to rows+1 rows: allocated the first time they are
  * needed, kept for the model's life. 0 = out of memory (the caller drafts less). */
@@ -7789,6 +9424,7 @@ static void q38_spec_rollback(Model *m,int len,int keep) {
     }
     m->kv_len=len;
     if(m->kvp.len>len)m->kvp.len=len;
+    q38_qsa_pk_drop_from(m->qsa_pk,c->layers,len,c->idx_ratio);
 }
 
 /* The verify's first `keep` rows stand (rejected: the next one did not): undo
@@ -7839,17 +9475,38 @@ static void q38_spec_hist_push(Q38Spec *sp,int tok,int pos) {
  * `tok`: a verify of k drafts is worth its rows only when k+1 more are wanted.
  * The returned buffer is the caller's (it may hold more rows past the first
  * vocab floats). */
+static void q38_spec_card_want(Model *m, Q38Spec *sp) {
+    m->card_done = 0;
+    m->card_want = sp->card; m->card_temp = sp->temp; m->card_topp = sp->top_p;
+}
+static int q38_spec_card_took(Model *m, Q38Spec *sp) {
+    m->card_want = 0;
+    if (!m->card_done) return 0;
+    m->card_done = 0;
+#ifdef COLI_CUDA
+    sp->card_valid = 1; sp->card_row = 0; sp->card_m = m; sp->card_seq = q38cc_sample_seq(m);
+    sp->card_t = m->card_temp; sp->card_p = m->card_topp;
+    return 1;
+#else
+    (void)sp;
+    return 0;
+#endif
+}
+
 static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
     Cfg *c=&m->c; int V=c->vocab;
     sp->tokens++;
     sp->next_tok=-1;
+    const int card_was=sp->card_valid;
+    sp->card_valid=0;
     q38_spec_hist_push(sp,tok,pos);
     if(sp->ahead_n){
         int i=sp->ahead_i;
         if(tok==sp->ids[i]&&pos==sp->ahead_pos+i&&sp->force!='r'){
-            /* draft i stands: its row's logits answer, with no forward (a greedy verify's: its pick) */
+            /* draft i stands: its row's logits answer, with no forward (greedy: its pick; GPU sample: card row i) */
             float *logit=falloc(sp->ahead_logit?V:1);
             if(sp->ahead_logit)memcpy(logit,sp->ahead_logit+(int64_t)(i-1)*V,(size_t)V*sizeof(float));
+            else if(card_was&&!sp->greedy){sp->card_valid=1;sp->card_row=i;}
             else sp->next_tok=sp->ahead_tok[i-1];
             if(sp->ahead_src==SPEC_SRC_MTP){sp->accepted++;sp->depth_hit[i-1]++;}
             else sp->lk_accepted++;
@@ -7882,7 +9539,11 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
                     if(t<0)break;
                     dl[n++]=t;
                 }
-            else n=spec_lookup(sp->hist,sp->hist_n,2,4,want,dl);
+            else {
+                static int max_ng = -1;
+                if (max_ng < 0) { const char *e = getenv("COLI_LOOKUP_MAX_NGRAM"); max_ng = e && *e ? atoi(e) : 8; if (max_ng < 2) max_ng = 2; if (max_ng > 16) max_ng = 16; }
+                n = spec_lookup_graph(sp->hist, sp->hist_n, 2, max_ng, want, dl);
+            }
             if(n>0)kl=spec_gate_pick(&sp->gate,SPEC_SRC_LOOKUP,n,&vl);
         }
         /* the head's depth: fixed, or the gate's pick */
@@ -7899,12 +9560,16 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
         if(kl>0&&(km==0||sp->lk_force||vl>vm||(vl==vm&&kl>km))){k=kl;src=SPEC_SRC_LOOKUP;memcpy(d,dl,(size_t)k*sizeof(int));}
         else if(km>0)k=km;
         if(k>0&&!q38_spec_alloc(m,k))k=0;   /* no memory for the copies: a plain step */
+        sp->q_ok=sp->drawn=0;
 #ifdef COLI_CUDA
         if(k>0&&src==SPEC_SRC_MTP&&dfl){
             float pr[Q38_SPEC_ROWS],*emb=falloc(c->hidden);
+            if(!g_q38_soft_ready){spec_soft_gate_init(&g_q38_soft,2);g_q38_soft_ready=1;}
+            int sampled=sp->temp>0.f&&g_q38_soft.mode!=0&&!sp->force;
+            sp->q_ok=sampled;sp->drawn=sampled&&spec_soft_gate_drawn(&g_q38_soft,sp->temp);
             t_verify=now_s();   /* the block, then the verify: one cycle */
             q38_embed_row(m,tok,pos,emb);
-            int n=df_draft(&g_q38_df,emb,tok,pos,k,d,pr);
+            int n=df_draft(&g_q38_df,emb,tok,pos,k,d,pr,sampled?sp->q:NULL,sp->drawn,sp->temp,q38_rand01);
             free(emb);
             if(n<k)k=n;
             for(int j=0;j<k;j++)sp->ahead_p[j]=pr[j];
@@ -7921,10 +9586,13 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
 #endif
         if(k>0&&src==SPEC_SRC_MTP){
             float *hidden=falloc(c->hc_width);
+            if(!g_q38_soft_ready){spec_soft_gate_init(&g_q38_soft,2);g_q38_soft_ready=1;}
+            int sampled=sp->temp>0.f&&g_q38_soft.mode!=0&&!sp->force;
+            sp->q_ok=sampled;sp->drawn=sampled&&spec_soft_gate_drawn(&g_q38_soft,sp->temp);
             t_verify=now_s();   /* the head's first draft is the head pass a plain step makes too */
             m->mtp_p=-1.0f;
             q38_ple_advise(m,&tok,1,0);   /* the verify's first row's PLE rows, read while the head drafts */
-            d[0]=q38_mtp_draft(m,tok,pos,hidden);
+            d[0]=q38_mtp_draft(m,tok,pos,hidden,sampled?&sp->q[0]:NULL,sp->drawn,sp->temp,sp->top_p);
             sp->ahead_p[0]=m->mtp_p;
             double t_first=now_s();
             for(int j=1;j<k;j++){
@@ -7933,7 +9601,7 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
                 double t0=now_s();
                 m->mtp_p=-1.0f;
                 {int seq[Q38_SPEC_ROWS];seq[0]=tok;memcpy(seq+1,d,(size_t)j*sizeof(int));q38_ple_advise(m,seq,j+1,j);}   /* the last draft's */
-                d[j]=q38_mtp_draft_more(m,hidden,d[j-1],pos+j-1);
+                d[j]=q38_mtp_draft_more(m,hidden,d[j-1],pos+j-1,sampled?&sp->q[j]:NULL,sp->drawn,sp->temp,sp->top_p);
                 sp->ahead_p[j]=m->mtp_p;
                 spec_gate_draft_cost(&sp->gate,SPEC_SRC_MTP,now_s()-t0);
             }
@@ -7959,9 +9627,11 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
         sp->forwards++;
         double t0=now_s();
         if(sp->greedy){m->greedy_out=&sp->next_tok;m->greedy_done=0;}
+        else if(sp->card)q38_spec_card_want(m,sp);
         float *logit=step(m,&tok,1,pos);
         m->greedy_out=NULL;
         if(sp->greedy&&logit&&!m->greedy_done)sp->next_tok=argmax_first(logit,V);
+        else if(sp->card)q38_spec_card_took(m,sp);
         spec_gate_forward(&sp->gate,1,now_s()-t0);
         return logit;
     }
@@ -7969,7 +9639,7 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
      * lookup verify has them take `tok` here */
     if(!t_verify)t_verify=now_s();
     if(m->mtp&&src!=SPEC_SRC_MTP&&m->mtp_pend_n&&m->mtp_len+m->mtp_pend_n==pos)
-        q38_mtp_take_pending(m,tok,NULL,NULL);
+        q38_mtp_take_pending(m,tok,NULL,NULL,NULL,0,0.f,1.f);
     /* the rows no draft above asked for, asked together: the head's last draft's (known only as
      * the verify starts; a trim leaves one asked for), a lookup proposal's every row's. The
      * verify's reads (q38_ple_prefetch) then wait for one round of the disk, not one a thread:
@@ -7985,8 +9655,10 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
     m->snap_rows=k;g_q38_rowwise=1;
     int picks[Q38_SPEC_ROWS];
     if(sp->greedy){m->greedy_out=picks;m->greedy_done=0;}
+    else if(sp->card)q38_spec_card_want(m,sp);
     float *logit=q38_forward(m,sp->ids,S,pos,S,m->mtp?&streams:NULL);
     m->greedy_out=NULL;
+    int card_ok=(!sp->greedy&&sp->card)?q38_spec_card_took(m,sp):0;
     if(sp->greedy&&logit&&!m->greedy_done)for(int r=0;r<S;r++)picks[r]=argmax_first(logit+(int64_t)r*V,V);
     spec_gate_forward(&sp->gate,S,now_s()-t_verify);
     m->snap_rows=0;g_q38_rowwise=0;
@@ -7998,7 +9670,7 @@ static float *q38_spec_step(Model *m,Q38Spec *sp,int tok,int pos,int more) {
     sp->ahead_n=S;sp->ahead_i=1;sp->ahead_pos=pos;sp->ahead_src=src;
     sp->head_ok=m->mtp&&m->mtp_len==pos&&streams;
     if(sp->greedy){sp->next_tok=picks[0];memcpy(sp->ahead_tok,picks+1,(size_t)k*sizeof(int));}
-    else{
+    else if(!card_ok){
         sp->ahead_logit=falloc((int64_t)k*V);
         memcpy(sp->ahead_logit,logit+V,(size_t)k*V*sizeof(float));
     }
@@ -8207,7 +9879,7 @@ static void q38_tm_report_bank(const Q38Timers *timers,const char *scope) {
     static const char *names[Q38_TM_COUNT]={
         "expert-read","fp8-expand","routed-expert","shared-expert",
         "resident-mm","deltanet","qsa-index","qsa-attn","ple","lm-head",
-        "dn-recur","dn-snap","lm-draft"
+        "dn-recur","dn-snap","lm-draft","dev-wait","vram-tier"
     };
     double per=timers->forwards?1000.0/timers->forwards:0.0;
     fprintf(stderr,"[qwen38 timers] %s: %llu forwards\n",scope,
@@ -8216,7 +9888,8 @@ static void q38_tm_report_bank(const Q38Timers *timers,const char *scope) {
         fprintf(stderr,"[qwen38 timers]   %-14s %9.3f s  %9.3f ms/forward\n",
                 names[i],timers->seconds[i],timers->seconds[i]*per);
     fprintf(stderr,"[qwen38 timers] architecture phases overlap resident-mm; "
-                   "expert-read is disk service and fp8-expand is synchronous miss work\n");
+                   "expert-read is disk service and fp8-expand is synchronous miss work; dev-wait is the "
+                   "device chain (CUDA or Vulkan) waiting for its frames, vram-tier the tier's issue/take/note\n");
 }
 
 /* Snapshot of the timer bank taken when the prompt's forward has finished
@@ -8310,12 +9983,20 @@ static void q38_model_free(Model *m) {
     q38_weight_free(&m->mtp_fc_emb); q38_weight_free(&m->mtp_fc_hid);
     free(m->mtp_mixer.norm); q38_weight_free(&m->mtp_mixer.down); q38_weight_free(&m->mtp_mixer.up);
     if(m->x4){st_destroy(&m->x4->S);free(m->x4->fd);free(m->x4->off);free(m->x4);}
+    if(g_q38_qsa_pk>0)
+        fprintf(stderr,"qwen38: Q38_QSA_PK=%d pooled blocks built %llu, cache rebuilds %llu, checked blocks that differed %llu\n",
+                g_q38_qsa_pk,g_q38_qsa_pk_built,g_q38_qsa_pk_resets,g_q38_qsa_pk_mism);
+    q38_qsa_pk_free(&m->qsa_pk,m->c.layers);
     free(m->L); free(m->cache); free(m->expert_scales); free(m->DN_rec); free(m->DN_conv); free(m->dn_dev_fresh); free(m->dn_host_stale); free(m->K); free(m->V); free(m->IK);
     q38_weight_free(&m->embed);q38_weight_free(&m->lm_head);
     free(m->draft_codes);free(m->draft_sc);m->draft_codes=NULL;m->draft_sc=NULL;
     free(m->final_gr.norm);q38_weight_free(&m->final_gr.down);q38_weight_free(&m->final_gr.up);q38_weight_free(&m->final_gr.inject);
+    q38_ple_pref_clear(m);
     free(m->ple_history); free(m->PLE_conv_state); free(m->c.is_attn); st_destroy(&m->S);
     q38_grouped_scratch_free(m->grp_scr);
+#ifdef COLI_CUDA
+    if(g_q38_card_only_model==m)g_q38_card_only_model=NULL;
+#endif
     memset(m,0,sizeof(*m));
 }
 
