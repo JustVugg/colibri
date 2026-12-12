@@ -2021,7 +2021,7 @@ def qwen38_int4_sidecar(info):
     2.01 MB at 3, 1.32 MB vq2, 0.82 MB vq1 on the release), priced the same way: by the
     record its index states, whatever the name, so a format this list does not know yet is
     never priced with the FP8 bytes (a 188-expert cap where RAM held 512, 2026-10-14).
-    The copy names the sidecar (`qwen38_lowbit`): the CUDA tier streams mxfp4's records.
+    The copy names the sidecar (`qwen38_sidecar`): the CUDA tier streams mxfp4's records.
     A checkpoint whose shards carry no routed experts, the sidecar being their only copy,
     takes its sparse layers from the index (which states the config's): priced by the
     shards' layers it had none, a cap of 0 slots, or with the MTP head on one made of the

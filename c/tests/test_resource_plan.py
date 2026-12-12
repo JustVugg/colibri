@@ -1768,7 +1768,7 @@ memInfo.free:                     23.50 GB (97%)
             plan = build_plan(self.model, gpu_indices=[0], **kwargs)
             model, vram = plan["model"], plan["tiers"]["vram"]
             self.assertTrue(model["qwen38_int4_experts"])
-            self.assertEqual((model["qwen38_lowbit"], model["typical_expert_bytes"], model["per_cap_bytes"]),
+            self.assertEqual((model["qwen38_sidecar"], model["typical_expert_bytes"], model["per_cap_bytes"]),
                              ("mxfp4", record, record))
             self.assertEqual([device["index"] for device in vram["devices"]], [0])
             self.assertEqual(vram["expert_capacity"], 2)   # every expert of the sparse layer fits
