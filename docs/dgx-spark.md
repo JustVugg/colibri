@@ -121,6 +121,7 @@ the model's MTP head, a DFlash2 drafter, or the n-gram lookup (no draft model).
 | Ternary-Bonsai-2.5-27B Q2_0 | MTP | 35-36 | 58-61 | 965 |
 | GLM-5.3-Flash UD-IQ2_XXS | none | 15 | 15 | 356 |
 | DeepSeek V4 Flash REAP 150B (fp4 experts, all on the card) | none | 4.7 | 4.7 | 22 |
+| DeepSeek V4 Flash (167 GB, streamed) | none | 3.2-3.6 | 2.5-3.3 | |
 
 DFlash2 drafters (`COLI_DFLASH=<dir>`): RadixArk/Qwen4-35B-A3B-Dflash2,
 z-lab/Qwen3.8-27B-DFlash2, incoai/Qwen3.8-Flash-Next-DFlash2. They gain most on code;
@@ -128,7 +129,8 @@ on prose the MTP head is as fast or faster.
 
 DeepSeek V4 Flash REAP holds all of its 5,676 experts on the card (76 GB, loaded in 26 s),
 and a prompt's MoE runs in batches on them; its attention still runs on the CPU, which is
-where its decode and prompt time go.
+where its decode and prompt time go. The full V4 Flash (167 GB) streams the experts that
+do not fit and is slower again.
 
 Qwen-Image-2.1 on the CUDA chain, 8 steps of the Turbo checkpoint or 30 of the base one:
 0.66 s a step at 512x512 and 2.83 s at 1024x1024, the VAE 1.8 s and 4.4-5.1 s, the
