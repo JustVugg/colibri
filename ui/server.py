@@ -164,15 +164,27 @@ class Handler(BaseHTTPRequestHandler):
         return bool(name) and (name == host_name(self.headers.get("Host")) or name in LOOPBACK
                                or name in self.allowed_hosts or "*" in self.allowed_hosts)
 
+    def _skip_body(self):
+        """a refused request's body read and dropped when it is small, and the connection closed: a
+        socket closed with bytes still unread is reset on Windows, which can abort the refusal
+        before the client has read it (test_ui_docs, Windows CI)"""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if 0 < n <= 65536:
+            self.rfile.read(n)
+        self.close_connection = True   # a bigger body stays unread
+
     def _origin_refused(self):
         origin = self.headers.get("Origin")
-        self.close_connection = True   # a body may be unread
+        self._skip_body()
         self._json(403, {"error": "Origin %r not allowed. Add its host with --allowed-host (or COLI_ALLOWED_HOSTS) "
                                   "if a page there should call this server." % origin})
 
     def _host_refused(self):
         name = host_name(self.headers.get("Host"))
-        self.close_connection = True   # a body may be unread
+        self._skip_body()
         self._json(403, {"error": "Host header %r not allowed. Add it with --allowed-host %s (or COLI_ALLOWED_HOSTS), "
                                   "or --allowed-host '*' to accept any host when the UI is reached by a name it "
                                   "cannot predict." % (name, name)})
@@ -317,6 +329,7 @@ class Handler(BaseHTTPRequestHandler):
         """a document's text for the chat (docs.py): only this page, which sends X-Colibri-UI (a
         page elsewhere cannot without a CORS preflight this server never grants)"""
         if not self._local_ok(False) or self.headers.get("X-Colibri-UI") != "1":
+            self._skip_body()
             return self._json(403, {"error": "solo dalla pagina di colibri su questa macchina"})
         n = int(self.headers.get("Content-Length") or 0)
         if n <= 0:
