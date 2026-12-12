@@ -10,6 +10,7 @@
  *   loopgate Inkling-2-Mini's loop gate (CC_EW_LOOPGATE), in place too, and the backend's CC_INK2_* bits
  * make CUDA=1 cuda-inkc-check */
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1099,7 +1100,7 @@ static void test_dec_row_bits(void) {
         L4->free(bx); L4->free(bb); L4->free(bp); L4->free(bq8); L4->free(ykv0); L4->free(ykv1);
     }
     if (getenv("RELATTN_BENCH") && *getenv("RELATTN_BENCH") == '1') {
-        auto now_us = []() -> double { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e6 + ts.tv_nsec * 1e-3; };
+        auto now_us = []() -> double { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
         printf("  --- relattn S=1 bench (dev vs fast vs fast+v2; cold-DRAM rotated >=192 MiB!) ---\n");
         struct BCase { int pos, win, cap, nbuf, reps; const char *tag; };
         const BCase bc[] = {
