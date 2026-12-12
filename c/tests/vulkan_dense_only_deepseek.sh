@@ -93,15 +93,15 @@ dho_v4_matrix() {  # <tag> <fixture> <case> <env...>
   dho_v4_check "$tag" v4-vk.err 0 > /dev/null
   echo "OK $tag (${c}): ids = CPU = reference, $lg, $(vk_count deepseek_v4 v4-vk.err) matmuls on the device, $(dho_dropped v4-vk.err) matrices on it only"
 }
-# The RAM limit of the user's case (#1852), on the 8-expert fixture: at LOW GiB the plan
+# The RAM limit of the user's case (#1852), on the 8-expert fixture: at LOW GB the plan
 # with the host copies streams the dense layers (read per forward, the chain declines),
-# on the device only it keeps them there and the chain runs; at MID GiB the host copies
+# on the device only it keeps them there and the chain runs; at MID GB the host copies
 # fit and take RAM the experts' cache gets on the device only (one slot more a layer).
 # The two limits are this fixture's plan arithmetic (found by bisection on --memory-gb;
-# the plan is exact integer arithmetic on the configured limit, no machine reading).
-DHO_V4_LOW=0.500917917
-DHO_V4_MID=0.501555663
-dho_v4_lowram() {  # <tag> <GiB> <expect: stream|slots>
+# the plan is exact integer arithmetic on the configured limit, no machine reading; RAM_GB and --memory-gb are 10^9 bytes, #3372).
+DHO_V4_LOW=0.5378565179
+DHO_V4_MID=0.5385412924
+dho_v4_lowram() {  # <tag> <GB> <expect: stream|slots>
   local tag=$1 gib=$2 expect=$3 fx=deepseek_v4_tiny_e8 c=long
   local p mt side
   p=$(v4_chain_prompt "$fx" "$c")

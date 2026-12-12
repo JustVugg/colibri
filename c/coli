@@ -1904,12 +1904,11 @@ def run_via_gateway(a, family, engine, prompt):
     """coli run for a family the gateway drives (Qwen3.8 and the others without a one-shot
     adapter, #2189): the private server coli chat starts, on a free port, one streamed
     turn printed as it comes, then the server stopped."""
-    import socket, urllib.request, urllib.error
+    import urllib.request, urllib.error
     from family_registry import default_model_id
     resolved=resolve_model(a.model); arch=family.id
     model_id=default_model_id(resolved)
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1",0)); port=probe.getsockname()[1]
+    port=free_local_port()
     base=f"http://127.0.0.1:{port}"
     import openai_server
     cmd=[sys.executable,openai_server.__file__,"--model",a.model,"--engine",engine,"--arch",arch,
@@ -2059,6 +2058,13 @@ def server_probe(base, api_key=None, timeout=1.5):
         return data[0]["id"] if data else None
     except Exception:
         return None
+
+def free_local_port():
+    """A port free on 127.0.0.1 now, for a private gateway: the fixed :8000 could be another
+    coli serve, which the loading probe would then attach to (#3373)."""
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1",0)); return probe.getsockname()[1]
 
 def server_restarting(base, api_key=None, timeout=1.5):
     """Is the coli serve at `base` starting its engine again? Its /health answers 503
@@ -2362,6 +2368,7 @@ def chat_attached(a, base, model_id):
         # --------------------------------------------------------------------
         payload = message_with_images(msg)
         if payload is None: continue          # percorso sbagliato: gia' detto
+        attached = preload   # given back if this turn is rejected or dropped (#3374)
         if preload:   # --file and /file: the documents go with this message
             if isinstance(payload, str): payload = preload + "\n\n" + payload
             else: payload = [{"type":"text","text":preload}] + payload
@@ -2452,7 +2459,10 @@ def chat_attached(a, base, model_id):
                 detail=""
             print(f"\n  {C.yel}[the server rejected the request: HTTP {e.code}"
                   f"{' — '+detail if detail else ''}]{C.r}")
-            msgs.pop(); continue                      # la richiesta non è mai partita: togli il turno e riprova
+            msgs.pop()                                # la richiesta non è mai partita: togli il turno e riprova
+            if attached:
+                preload = attached; print(f"  {C.dim}  the attached file is kept for your next message{C.r}")
+            continue
         except OSError as e:
             sp.stop()
             print(f"\n  {C.yel}[server unreachable: {e}]{C.r}"); break
@@ -2465,7 +2475,10 @@ def chat_attached(a, base, model_id):
         elif not interrupted and not stream_done and finish is None:
             print(f"  {C.yel}[stream closed before the response finished]{C.r}")
         if reply: msgs.append({"role":"assistant","content":"".join(reply)})
-        else: msgs.pop()                              # turno vuoto: non sporcare la history
+        else:
+            msgs.pop()                                # turno vuoto: non sporcare la history
+            if attached:
+                preload = attached; print(f"  {C.dim}  the attached file is kept for your next message{C.r}")
         el=time.time()-t0
         footer=render_gen_stats(gen_stats("".join(reply), el, exact_tokens, interrupted), chat_stats_mode(a))
         if footer: print(f"\r  {C.dgray}└─ {footer}{C.r}")
@@ -3338,8 +3351,9 @@ def cmd_tui(a):
     from family_registry import default_model_id
     model_id = default_model_id(resolved)
     import openai_server
+    port = free_local_port(); private = f"http://127.0.0.1:{port}"
     cmd = [sys.executable, openai_server.__file__, "--model", a.model, "--engine", engine, "--arch", arch,
-           "--model-id", model_id, "--host", "127.0.0.1", "--port", "8000", "--max-tokens", str(serve_max_tokens(a))]
+           "--model-id", model_id, "--host", "127.0.0.1", "--port", str(port), "--max-tokens", str(serve_max_tokens(a))]
     if a.cap is not None: cmd += ["--cap", str(a.cap)]
     if a.api_key: cmd += ["--api-key", a.api_key]
     log_path = os.path.join(tempfile.gettempdir(), "colibri-tui-server.log")
@@ -3351,9 +3365,9 @@ def cmd_tui(a):
         for _ in range(1800):
             if p.poll() is not None:
                 sp.stop(); sys.exit(f"{model_id} server exited while loading: see {log_path}")
-            if server_probe("http://127.0.0.1:8000", a.api_key, timeout=1.0):
+            if server_probe(private, a.api_key, timeout=1.0) == model_id:
                 sp.stop()
-                code = run_tui(a, "http://127.0.0.1:8000")
+                code = run_tui(a, private)
                 print(f"  {C.dim}the server's log: {log_path}{C.r}")
                 sys.exit(code)
             time.sleep(1)
@@ -3435,9 +3449,10 @@ def cmd_chat(a):
         # change); absent stays absent, and openai_server translates the
         # missing flag per model arch (cap_for_arch, #379: non-glm gets the
         # legacy 8, an explicit value -- 0 included -- passes verbatim).
+        port=free_local_port(); private=f"http://127.0.0.1:{port}"
         cmd=[sys.executable,openai_server.__file__,"--model",a.model,
              "--engine",engine,"--arch",arch,"--model-id",model_id,
-             "--host","127.0.0.1","--port","8000","--max-tokens",
+             "--host","127.0.0.1","--port",str(port),"--max-tokens",
              str(serve_max_tokens(a))]
         if a.cap is not None: cmd+=["--cap",str(a.cap)]
         if a.api_key: cmd+=["--api-key",a.api_key]
@@ -3447,9 +3462,9 @@ def cmd_chat(a):
             for _ in range(1800):
                 if p.poll() is not None:
                     sp.stop(); sys.exit(f"{model_id} server exited while loading")
-                if server_probe("http://127.0.0.1:8000",a.api_key,timeout=1.0):
+                if server_probe(private,a.api_key,timeout=1.0)==model_id:
                     sp.stop()
-                    chat_attached(a,"http://127.0.0.1:8000",model_id)
+                    chat_attached(a,private,model_id)
                     return
                 time.sleep(1)
             sp.stop(); sys.exit(f"timed out loading {model_id}")
@@ -3879,47 +3894,80 @@ def cmd_cluster_coordinator(a):
     from cluster import serve
     serve(a.host, a.port, a.stale_after, a.allowed_host)
 
+def wait_for_listen(p, host, port):
+    """True once host:port accepts a connection, False if process `p` exits first."""
+    import socket
+    while p.poll() is None:
+        try:
+            socket.create_connection((host, port), timeout=1).close(); return True
+        except OSError:
+            time.sleep(1)
+    return False
+
+def cluster_register_first(coordinator, node, register):
+    """The first registration, retried while the coordinator starts; one line, not a
+    traceback, when it never answers or refuses the token (#3375)."""
+    for delay in (1, 2, 4, 8, 16, None):
+        try:
+            return register(coordinator, node)
+        except OSError as error:
+            if delay is None or getattr(error, "code", None) in (401, 403):   # a refused token stays refused
+                sys.exit(f"coli cluster worker: cannot register with the coordinator at "
+                         f"{coordinator}: {error} (is it running, and is COLI_CLUSTER_TOKEN "
+                         f"the coordinator's?)")
+            time.sleep(delay)
+
 def cmd_cluster_worker(a):
     engine=need_worker_model(a.model)
     coordinator=a.coordinator or os.environ.get("CLUSTER_COORDINATOR")
     host=a.advertise_host or os.environ.get("CLUSTER_ADVERTISE_HOST", "127.0.0.1")
     node_id=a.node_id or f"{host}:{a.port}"
     stop_heartbeat=threading.Event()
-    if coordinator:
-        from cluster import heartbeat, register
-        node={"node_id":node_id, "host":host, "port":a.port, "role":"expert", "layers":a.layers}
-        register(coordinator, node)
-        def keep_registered():
-            while not stop_heartbeat.wait(10):
-                try: heartbeat(coordinator, node_id)
-                except OSError:
-                    # a restarted coordinator has an empty registry and refuses the
-                    # heartbeat of a node it does not know: register again
-                    try: register(coordinator, node)
-                    except OSError: pass
-        threading.Thread(target=keep_registered, name="colibri-cluster-heartbeat", daemon=True).start()
     glm53 = resolve_model(a.model).descriptor.id == "glm53"
     e=env_for_engine(a,"glm53") if glm53 else env_for(a)
     e.update({"EXPERT_WORKER":"1", "CLUSTER_WORKER_PORT":str(a.port),
               "COLI_MMAP":os.environ.get("COLI_MMAP", "1")})
     print(f"  {C.dim}[CLUSTER] expert worker · {host}:{a.port} · layers {a.layers}{C.r}")
-    try:
-        # cap_for_launch, not a.cap: --cap defaults to None and str(None) is the
-        # literal "None", which the engine's argument parser refuses with
-        # `cache/layer: expected a whole number, got "None"` -- so the worker
-        # could only ever start with an explicit --cap (#1452). Fallback 0 is
-        # what the other GLM launch sites pass: the engine resolves its own cap
-        # when the argument is zero.
-        if glm53:
-            # glm53 takes only the cache/layer cap positionally (every number
-            # is read as a cap), and the model from --model; its expert bits
-            # come from the checkpoint.
-            return subprocess.call([engine,str(cap_for_launch(a.cap,e,0)),
-                                    "--model",os.path.abspath(a.model)],env=e)
-        return subprocess.call([engine,str(cap_for_launch(a.cap,e,0)),
-                                str(a.ebits),str(a.dbits)],env=e)
-    finally:
-        stop_heartbeat.set()
+    # cap_for_launch, not a.cap: --cap defaults to None and str(None) is the
+    # literal "None", which the engine's argument parser refuses with
+    # `cache/layer: expected a whole number, got "None"` -- so the worker
+    # could only ever start with an explicit --cap (#1452). Fallback 0 is
+    # what the other GLM launch sites pass: the engine resolves its own cap
+    # when the argument is zero.
+    if glm53:
+        # glm53 takes only the cache/layer cap positionally (every number
+        # is read as a cap), and the model from --model; its expert bits
+        # come from the checkpoint.
+        cmd=[engine,str(cap_for_launch(a.cap,e,0)),"--model",os.path.abspath(a.model)]
+    else:
+        cmd=[engine,str(cap_for_launch(a.cap,e,0)),str(a.ebits),str(a.dbits)]
+    if not coordinator:
+        return subprocess.call(cmd,env=e)
+    from cluster import heartbeat, register
+    node={"node_id":node_id, "host":host, "port":a.port, "role":"expert", "layers":a.layers}
+    def keep_registered():
+        while not stop_heartbeat.wait(10):
+            try: heartbeat(coordinator, node_id)
+            except OSError:
+                # a restarted coordinator has an empty registry and refuses the
+                # heartbeat of a node it does not know: register again
+                try: register(coordinator, node)
+                except OSError: pass
+    with subprocess.Popen(cmd,env=e) as p:
+        try:
+            # Registered before it listens, a worker still loading is discovered by a
+            # serve that cannot reach it and skips it (#3375).
+            bind = e.get("CLUSTER_WORKER_BIND") or ""
+            if not wait_for_listen(p, "127.0.0.1" if bind in ("", "0.0.0.0", "::") else bind, a.port):
+                return p.returncode
+            cluster_register_first(coordinator, node, register)
+            threading.Thread(target=keep_registered, name="colibri-cluster-heartbeat", daemon=True).start()
+            return p.wait()
+        except BaseException:
+            p.kill()                       # as subprocess.call does: no engine outlives the CLI
+            raise
+        finally:
+            stop_heartbeat.set()
 
 def _stop_proc_table(port):
     """(pid, cmdline, comm) for every process, in /proc's NUL-separated byte format.
@@ -4001,9 +4049,16 @@ def cmd_stop(a):
             a.port=8000
     targets={}  # pid -> descrizione
     pf=serve_pidfile(a.port)
+    stale=False
     try:
         with open(pf) as f: pid=int(f.read().split()[0])
-        if _pid_alive(pid): targets[pid]=f"coli serve (pidfile, port {a.port})"
+        if _pid_alive(pid):
+            from setup_flow import pidfile_outlived_its_serve
+            stale=pidfile_outlived_its_serve(pf,pid)
+            if stale:
+                print(f"  {C.dim}the pidfile names {pid}, a process started after it: "
+                      f"not the serve that wrote it, left alone{C.r}")
+            else: targets[pid]=f"coli serve (pidfile, port {a.port})"
     except (OSError,ValueError,IndexError): pass
     process_names={"exe"}
     for family in all_families(): process_names.update(family.process_names)
@@ -4015,6 +4070,9 @@ def cmd_stop(a):
                 targets.setdefault(pid,f"engine `{comm}` (port {a.port})")
         except (OSError,PermissionError): continue
     if not targets:
+        if stale and not a.dry_run:
+            try: os.unlink(pf)
+            except OSError: pass
         print(f"  nothing running — no serve on port {a.port}, no SERVE engines"); return
     for pid,desc in targets.items(): print(f"  {'would stop' if a.dry_run else 'stopping'} {pid}: {desc}")
     if a.dry_run: return

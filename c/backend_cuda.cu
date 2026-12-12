@@ -271,12 +271,19 @@ static DeviceContext *find_ctx(int device) {
 /* cudaSetDevice on every call doubles expert-matmul time on 2 GPUs when the
  * serial expert loop alternates devices (measured on RTX 5090 + 4090: 14.3s
  * -> 25.4s per 32 tokens). The current device is per-thread in the CUDA
- * runtime, so a thread-local cache skips the redundant switches. */
+ * runtime, so a thread-local cache skips the redundant switches. A hit is
+ * confirmed with cudaGetDevice, a cheap per-thread read: cu_xb.cu and
+ * cuda_chain.cu, in the same library, call cudaSetDevice directly, which the
+ * cache does not see (#3379). */
 static thread_local int g_current_device = -1;
 
 static int select_ctx(DeviceContext *ctx, bool force = false) {
     if (!ctx) return 0;
-    if (!force && g_current_device == ctx->device) return 1;
+    if (!force && g_current_device == ctx->device) {
+        int cur = -1;
+        if (cudaGetDevice(&cur) != cudaSuccess) (void)cudaGetLastError();   /* switch below */
+        else if (cur == ctx->device) return 1;
+    }
     if (!cuda_ok(cudaSetDevice(ctx->device), "select device")) {
         g_current_device = -1;
         return 0;

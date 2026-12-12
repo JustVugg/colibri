@@ -364,9 +364,30 @@ def gateway_connection(backend, timeout=3600):
     return http.client.HTTPConnection(backend.hostname, backend.port or 80, timeout=timeout)
 
 
+def body_length(h):
+    """The request body's length on handler h, by the gateway's rule (read_json): one Content-Length
+    of digits and no Transfer-Encoding (#3381). There is no decoder for either here, and a body read
+    by a guessed length leaves bytes that the kept-alive connection parses as the next request, so
+    anything else gets 400 and the connection closed; None then, the answer already sent."""
+    lengths = h.headers.get_all("Content-Length") or []
+    if h.headers.get_all("Transfer-Encoding"):
+        msg = "Transfer-Encoding is not supported; send one Content-Length."
+    elif len(lengths) > 1:
+        msg = "Multiple Content-Length headers are not supported."
+    elif lengths and not (lengths[0].strip().isascii() and lengths[0].strip().isdigit()):
+        msg = "Invalid Content-Length header."   # int() would take a sign, "_" or other scripts' digits
+    else:
+        return int(lengths[0]) if lengths else 0
+    h.close_connection = True
+    _err(h, 400, msg)
+    return None
+
+
 def serve(h, backend, auth=None):
     """POST /v1/responses on handler h, against the colibri gateway at `backend` (a parsed URL)"""
-    n = int(h.headers.get("Content-Length") or 0)
+    n = body_length(h)
+    if n is None:
+        return
     if n <= 0 or n > MAX_BODY:
         return _err(h, 413 if n > MAX_BODY else 400, "request body missing or too large")
     try:

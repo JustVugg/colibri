@@ -353,7 +353,12 @@ def _engine_state_bytes(family_id, state_bytes, env, halved=0):
     further at a request without max_tokens (#2900)."""
     if family_id == "qwen36" and (env.get("Q36_KV") or "").strip() != "f32":
         return state_bytes // 2
-    if family_id == "qwen38" and (env.get("Q38_KV") or "").strip() != "f32":
+    q38_kv = (env.get("Q38_KV") or "").strip()
+    # a Metal build keeps qwen38's caches float32 unless Q38_KV says otherwise (#3366); on by default
+    # there, so a Mac counts floats unless COLI_METAL=0 (a CPU-only Mac build is overcounted, not short)
+    if family_id == "qwen38" and not q38_kv and sys.platform == "darwin" and (env.get("COLI_METAL") or "").strip() != "0":
+        return state_bytes
+    if family_id == "qwen38" and q38_kv != "f32":
         return state_bytes - min(halved, state_bytes) // 2
     return state_bytes
 

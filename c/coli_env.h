@@ -1250,13 +1250,25 @@ static int coli_env_launcher_only(const char *n) {
 
 static int coli_env_is_ours(const char *n) {
     static const char *const prefixes[] = {
-        "COLI_", "COLIBRI_", "K3_", "KIMI_", "INK_", "GLM53_",
-        "Q38_", "Q36_", "QWEN_", "QWEN36_", "QWENIMAGE_", "QIV_", "DSV4_", "V4_", "V41_", "MIMO_", "ERGO_"
+        "COLI_", "COLIBRI_", "K3_", "KIMI_", "INK_", "INK2_", "GLM53_", "G53_",
+        "Q38_", "Q36_", "QWEN_", "QWEN36_", "QWENIMAGE_", "QIV_", "DSV4_", "V4_", "V41_", "MIMO_", "ERGO_",
+        "HY4_", "ML4_", "PILOT_"
     };
     for (unsigned i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i)
         if (!strncmp(n, prefixes[i], strlen(prefixes[i]))) return 1;
-    return 0;
+    /* Qt's own QT_* (QT_QPA_PLATFORM, QT_IM_MODULE: set in many desktop sessions) share the
+     * expert tier's prefix, so only a near miss of one of ours is a typo */
+    const char *s;
+    return !strncmp(n, "QT_", 3) && (s = coli_env_suggest(n)) && !strncmp(s, "QT_", 3);
 }
+
+/* Each engine bit's binary name, for the messages: every CE_* a row uses has one. */
+static const struct { unsigned short bit; const char *name; } coli_env_owners[] = {
+    {CE_COLIBRI, "colibri"}, {CE_KIMI, "kimi_k3"}, {CE_INKLING, "inkling"},
+    {CE_OLMOE, "olmoe"}, {CE_DSV4, "deepseek-v4"}, {CE_QWEN, "qwen36"},
+    {CE_GLM53, "glm53"}, {CE_QWEN38, "qwen38"}, {CE_DSV41, "deepseek-v41"},
+    {CE_QWENIMAGE, "qwenimage"}, {CE_MIMO, "mimo"}, {CE_LAYA, "laya"},
+    {CE_GLINER, "gliner_decide"}, {CE_HY4, "hy4_flash"}, {CE_ERGO, "ergo"}};
 
 /* A numeric variable's value is meant for it when it reads as a number: Windows sets TEMP to its
  * temporary folder in every process, which is not the old temperature knob (the engines ignore a
@@ -1299,15 +1311,9 @@ static int coli_env_check(unsigned short self, const char *name) {
             continue;
         }
         if (v->engines && !(v->engines & self) && !(v->flags & CE_LAUNCHER)) {
-            static const struct { unsigned short bit; const char *name; } owners[] = {
-                {CE_COLIBRI, "colibri"}, {CE_KIMI, "kimi_k3"}, {CE_INKLING, "inkling"},
-                {CE_OLMOE, "olmoe"}, {CE_DSV4, "deepseek-v4"}, {CE_QWEN, "qwen36"},
-                {CE_GLM53, "glm53"}, {CE_QWEN38, "qwen38"}, {CE_DSV41, "deepseek-v41"},
-                {CE_QWENIMAGE, "qwenimage"}, {CE_MIMO, "mimo"}, {CE_LAYA, "laya"},
-                {CE_GLINER, "gliner_decide"}};
             fprintf(stderr, "[env] %s is not read by %s (it belongs to", key, name);
-            for (unsigned i = 0; i < sizeof(owners) / sizeof(owners[0]); i++)
-                if (v->engines & owners[i].bit) fprintf(stderr, " %s", owners[i].name);
+            for (unsigned i = 0; i < sizeof(coli_env_owners) / sizeof(coli_env_owners[0]); i++)
+                if (v->engines & coli_env_owners[i].bit) fprintf(stderr, " %s", coli_env_owners[i].name);
             fprintf(stderr, ") -- it will have no effect\n");
             bad++;
             continue;

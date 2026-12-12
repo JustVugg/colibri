@@ -4529,7 +4529,8 @@ static void ink_image_attach(SReq *q) {
 }
 
 /* read one control line (+ payload for SUBMIT). cur_id: request in flight;
- * returns 1 if that request was cancelled, 0 otherwise, -1 on stdin EOF. */
+ * returns 1 if that request was cancelled, 2 if it was stopped (a STOP: the
+ * turn ends through DONE), 0 otherwise, -1 on stdin EOF. */
 static int serve_read_cmd(FILE *input, FILE *output, const char *cur_id) {
     ColiServeCommand command;
     ColiServeReadResult result=coli_serve_read_command(input,&inkling_wire,&command);
@@ -4563,7 +4564,8 @@ static int serve_read_cmd(FILE *input, FILE *output, const char *cur_id) {
         coli_serve_command_dispose(&command); return matched;
     }
     if(command.kind==COLI_SERVE_COMMAND_STOP){
-        coli_serve_command_dispose(&command); return 0;
+        int matched=cur_id&&!strcmp(command.id,cur_id);
+        coli_serve_command_dispose(&command); return matched?2:0;
     }
     if(command.kind==COLI_SERVE_COMMAND_IMAGE){ ink_image_hold(&command); coli_serve_command_dispose(&command); return 0; }
     if(command.kind==COLI_SERVE_COMMAND_SUBMIT){
@@ -4606,21 +4608,22 @@ static void serve_hits(Model *m) {
     fflush(stdout); free(hex); free(bm);
 }
 
-/* When a request's prefill began, and the counters then: DONE and PROF report its share. */
-typedef struct { double t0, f0, e0, s0, a0; uint64_t h0, m0; } InkReqClock;
+/* When a request's prefill began, and the counters then: DONE and PROF report its share.
+ * d0: when its decode began, DONE's tok_s being the decode rate. */
+typedef struct { double t0, f0, e0, s0, a0, d0; uint64_t h0, m0; } InkReqClock;
 
 /* A request's prompt into the state the Model holds: its tokens and audio, the
  * budget, the prefix reuse and the photos, the prefill and its read-out. 1 with the
  * prompt's ids and the logits after it; 0 when the request ended here, its ERROR
  * written. serve_one and serve_mux start every request here. */
-/* A lone request's prompt reads its CANCEL between two layers of the CPU's path
- * (prompt_break.h), with the reader its decode loop uses. The multiplexed loop owns its
- * command stream and reads it between steps. */
+/* A lone request's prompt reads its CANCEL or STOP between two layers of the CPU's path
+ * (prompt_break.h), with the reader its decode loop uses: control 1 CANCEL, 2 STOP. The
+ * multiplexed loop owns its command stream and reads it between steps. */
 static int ink_prompt_poll(ColiPromptBreak *b) {
     while (!b->control && !b->eof && coli_stdin_readable()) {
         int r = serve_read_cmd(stdin, stdout, b->id);
         if (r < 0) b->eof = 1;   /* as the decode loop: it stops at its next read */
-        else if (r > 0) b->control = 1;
+        else if (r > 0) b->control = r;
     }
     return b->control;
 }
@@ -5007,9 +5010,12 @@ static int ink_serve_start(Model *m, Tok *T, SReq *q, int **ids_out, int *np_out
          * part of this prompt, so the state starts over and the next request reads its prompt
          * whole; between two segments it is the prompt read so far */
         if (!whole_steps) state_reset(m);
-        coli_prompt_break_log(1, whole_steps ? m->kvp.len : 0, np);
+        coli_prompt_break_log(brk.control != 2, whole_steps ? m->kvp.len : 0, np);
         g_echo_k = 0; g_echo_id = NULL;
-        coli_serve_write_error(stdout, q->id, "CANCELLED");
+        if (brk.control == 2) {   /* a STOP ends the turn through DONE, as in the decode loop */
+            ColiServeDone done = {0, 0.0, 0.0, rss_gb(), np, 0};
+            coli_serve_write_done(stdout, q->id, &done);
+        } else coli_serve_write_error(stdout, q->id, "CANCELLED");
         free(ids);
         return 0;
     }
@@ -5024,6 +5030,7 @@ static int ink_serve_start(Model *m, Tok *T, SReq *q, int **ids_out, int *np_out
         }
     }
     g_echo_k = 0; g_echo_id = NULL;   /* la lettura riguarda il prefill, non la decodifica */
+    clk->d0 = now_s();
     *ids_out = ids; *np_out = np; *logit_out = logit;
     return 1;
 }
@@ -5058,7 +5065,7 @@ static int serve_one(Model *m, Tok *T, SReq *q) {
                 while (coli_stdin_readable()) {
                     int r = serve_read_cmd(stdin, stdout, q->id);
                     if (r < 0) { free(ids); return -1; }
-                    if (r > 0) { cancelled = 1; limited = 0; }
+                    if (r > 0) { cancelled = 1; limited = 0; }   /* CANCEL (1) or STOP (2): DONE either way */
                 }
                 if (cancelled || gen >= q->max_tok) stop = 1;
             }
@@ -5083,15 +5090,15 @@ static int serve_one(Model *m, Tok *T, SReq *q) {
         while (coli_stdin_readable()) {
             int r = serve_read_cmd(stdin, stdout, q->id);
             if (r < 0) { free(ids); return -1; }
-            if (r > 0) { cancelled = 1; limited = 0; }
+            if (r > 0) { cancelled = 1; limited = 0; }   /* CANCEL (1) or STOP (2): DONE either way */
         }
         if (cancelled || s == q->max_tok - 1) break;
         logit = step(m, &tk, 1, len - 1, NULL); forwards++;
     }
     free(logit);
-    double dt = now_s() - t0;
+    const double now = now_s(), dt = now - t0, dec = now - clk.d0;   /* the turn; its decode, for tok_s */
     double tot = (double)(m->hits - h0 + m->miss - m0);
-    ColiServeDone done={gen,dt>0?gen/dt:0.0,
+    ColiServeDone done={gen,dec>0?gen/dec:0.0,
                         tot?100.0*(m->hits-h0)/tot:0.0,rss_gb(),np,limited};
     char done_line[256];
     int done_bytes=coli_serve_format_done(done_line,sizeof(done_line),q->id,&done);
@@ -5208,11 +5215,11 @@ static void serve_tiers_emap(Model *m) {
  * picks the next token of each active request and runs one forward over a row of
  * each (ink_step_rows): the matrices and the experts are read once for all of them.
  * A request's frames are a lone request's; they interleave by id. As alone, CANCEL
- * ends a request with DONE and STOP is not read. */
+ * and STOP end a request with DONE. */
 
 typedef struct {
     SReq q;
-    int active, cancel, limited, forwards;
+    int active, cancel, stop, limited, forwards;
     int *ids, np, gen;
     float *lo;                  /* the logits the next pick reads */
     int hist[128], nhist;       /* the repetition penalty's history, as serve_one keeps it */
@@ -5248,10 +5255,10 @@ static int ink_mux_room(Model *m, int slot) {
 static void ink_mux_finish(Model *m, InkMuxReq *r) {
     free(r->lo); r->lo = NULL; free(r->ids); r->ids = NULL; r->active = 0;
     if (g_ink_mux_busy && r->slot >= 0 && r->slot < g_ink_mux_slots) g_ink_mux_busy[r->slot] = 0;   /* its place may go to a waiting one */
-    if (r->cancel) r->limited = 0;
-    double dt = now_s() - r->clk.t0;
+    if (r->cancel || r->stop) r->limited = 0;
+    const double now = now_s(), dt = now - r->clk.t0, dec = now - r->clk.d0;
     double tot = (double)(m->hits - r->clk.h0 + m->miss - r->clk.m0);
-    ColiServeDone done = {r->gen, dt > 0 ? r->gen/dt : 0.0,
+    ColiServeDone done = {r->gen, dec > 0 ? r->gen/dec : 0.0,
                           tot ? 100.0*(m->hits - r->clk.h0)/tot : 0.0, rss_gb(), r->np, r->limited};
     char done_line[256];
     int done_bytes = coli_serve_format_done(done_line, sizeof(done_line), r->q.id, &done);
@@ -5267,7 +5274,7 @@ static void ink_mux_finish(Model *m, InkMuxReq *r) {
  * with the token when the request goes on, 0 when it ended. */
 static int ink_mux_pick(Model *m, Tok *T, InkMuxReq *r, float rep, int *tk_out) {
     Cfg *c = &m->c;
-    if (r->cancel || r->gen >= r->q.max_tok) { ink_mux_finish(m, r); return 0; }
+    if (r->cancel || r->stop || r->gen >= r->q.max_tok) { ink_mux_finish(m, r); return 0; }
     apply_rep_penalty(r->lo, c->unpad_vocab, r->hist, r->nhist, rep);
     int tk = sample_logits(r->lo, c->unpad_vocab, r->q.temp, r->q.top_p);
     char lptail[1024]; lptail[0] = 0;
@@ -5335,7 +5342,9 @@ static void serve_mux(Model *m, Tok *T) {
                 if (command.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, command.id, "bad submit header");
                 coli_serve_command_dispose(&command);
             } else if (result == COLI_SERVE_READ_OK) {
-                if (command.kind == COLI_SERVE_COMMAND_CANCEL) {
+                if (command.kind == COLI_SERVE_COMMAND_STOP) {   /* a waiting request has no text a stop could match */
+                    for (int i = 0; i < n; i++) if (rq[i].active && !strcmp(rq[i].q.id, command.id)) rq[i].stop = 1;
+                } else if (command.kind == COLI_SERVE_COMMAND_CANCEL) {
                     for (int i = 0; i < n; i++) if (rq[i].active && !strcmp(rq[i].q.id, command.id)) rq[i].cancel = 1;
                     for (int i = 0; i < n; i++) if (rq[i].waiting && !strcmp(rq[i].q.id, command.id)) {   /* before it started */
                         coli_serve_write_error(stdout, rq[i].q.id, "CANCELLED");

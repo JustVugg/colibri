@@ -32,11 +32,16 @@ int main(void) {
     assert(!coli_env_find("V41_DSPAR"));
     const char *const typos[] = {"COLI_PREFIL_CHUNK", "COLIBRI_ENGINE_SUFFI",
         "K3_BIT", "KIMI_DSA_INDEXE", "INK_BIT", "GLM53_BIT", "Q38_TRUNK_GP",
-        "Q36_CTX_MA", "QWEN_EXPERT_KERNL", "DSV4_UNKNOWN", "V4_REPLAY_TRAC", "V41_DSPAR"};
+        "Q36_CTX_MA", "QWEN_EXPERT_KERNL", "DSV4_UNKNOWN", "V4_REPLAY_TRAC", "V41_DSPAR",
+        "G53_LOOKAHED", "INK2_MTP_KK", "HY4_MMPROJJ", "ML4_VISON", "PILOT_THREDS", "QT_LAYER_SPLT"};
     for (unsigned i = 0; i < sizeof(typos) / sizeof(typos[0]); ++i)
         assert(coli_env_is_ours(typos[i]));
     const char *const unrelated[] = {"EDITOR", "MY_VAR", "CUDA_VISIBLE_DEVICES",
-        "OMP_WAIT_POLICY", "QT_QPA_PLATFORM", "VK_ICD_FILENAMES", "QWEN", "V41", "Q38X_FOO"};
+        "OMP_WAIT_POLICY", "QT_QPA_PLATFORM", "VK_ICD_FILENAMES", "QWEN", "V41", "Q38X_FOO",
+        /* Qt's own, set in desktop sessions: QT_ is the expert tier's prefix too */
+        "QT_QPA_PLATFORMTHEME", "QT_IM_MODULE", "QT_ACCESSIBILITY", "QT_SCALE_FACTOR", "QT_AUTO_SCREEN_SCALE_FACTOR",
+        "QT_SCREEN_SCALE_FACTORS", "QT_ENABLE_HIGHDPI_SCALING", "QT_STYLE_OVERRIDE", "QT_PLUGIN_PATH", "QT_LOGGING_RULES",
+        "QT_FONT_DPI", "QT_OPENGL", "QT_XCB_GL_INTEGRATION", "QT_DEBUG_PLUGINS", "QT_WAYLAND_DISABLE_WINDOWDECORATION"};
     for (unsigned i = 0; i < sizeof(unrelated) / sizeof(unrelated[0]); ++i)
         assert(!coli_env_is_ours(unrelated[i]));
     assert(!strcmp(coli_env_suggest("QWEN_EXPERT_KERNL"), "QWEN_EXPERT_KERNEL"));
@@ -60,6 +65,36 @@ int main(void) {
     assert(coli_env_find("TEMP")->flags & CE_DEPRECATED);
     assert(!coli_env_meant(coli_env_find("TEMP"), "C:\\Users\\me\\AppData\\Local\\Temp"));
     assert(coli_env_meant(coli_env_find("TEMP"), "0.7"));
+    /* Every family of registered names (two or more under one prefix) is claimed by
+     * coli_env_is_ours, so a typo in it is flagged (#3384), or is listed here: a common word or
+     * another program's prefix (CUDA_VISIBLE_DEVICES, OMP_WAIT_POLICY), where an unknown name is
+     * not surely a typo of ours. */
+    static const char *const generic[] = {"ABLATE_", "CLEF_", "CLUSTER_", "CONSIST_", "COUPLE_", "CUDA_",
+        "DEGRADE_", "DSA_", "EXPERT_", "GGUF_", "GLM_", "GQ_", "I3_", "I4_", "KVB_", "KV_", "MTP_", "OMP_",
+        "ORACLE_", "PF_", "PIN_", "RANS_", "ROUTE_"};
+    unsigned used = 0;
+    for (int i = 0; i < COLI_ENV_N; i++) {
+        const char *n = coli_env_table[i].name, *us = strchr(n, '_');
+        used |= coli_env_table[i].engines;
+        if (!us) continue;
+        const size_t pl = (size_t)(us - n) + 1;
+        int family = 0, listed = 0;
+        for (int j = 0; j < COLI_ENV_N; j++) family += !strncmp(coli_env_table[j].name, n, pl);
+        for (unsigned g = 0; g < sizeof(generic) / sizeof(generic[0]); g++)
+            listed |= strlen(generic[g]) == pl && !strncmp(generic[g], n, pl);
+        char typo[80];
+        snprintf(typo, sizeof typo, "%sX", n);
+        if (family >= 2 && !listed && !(coli_env_is_ours(n) && coli_env_is_ours(typo))) {
+            fprintf(stderr, "%s: a family of %d names no prefix of coli_env_is_ours claims\n", n, family);
+            return 1;
+        }
+    }
+    /* every engine bit a row uses has a name for "it belongs to ..." */
+    for (unsigned b = 1; b <= used; b <<= 1) {
+        int named = !(used & b);
+        for (unsigned k = 0; k < sizeof(coli_env_owners) / sizeof(coli_env_owners[0]); k++) named |= coli_env_owners[k].bit == b;
+        if (!named) { fprintf(stderr, "engine bit 0x%x has no name in coli_env_owners\n", b); return 1; }
+    }
     puts("test_env_registry: ok");
     return 0;
 }

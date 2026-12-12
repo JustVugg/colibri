@@ -18672,7 +18672,7 @@ typedef struct {
     int greedy;
     int stop_sentence;
     int no_dspark;
-    double memory_gib;
+    double memory_gb;
     ColiDeepSeekV4PromptMode prompt_mode;
 } V4CliOptions;
 
@@ -18682,7 +18682,7 @@ static void v4_cli_usage(FILE *stream, const char *program) {
         "       %s MODEL --prompt-file FILE [options]\n"
         "       %s MODEL --oracle FILE [--teacher-forcing N] [--greedy N] [options]\n"
         "  --max-tokens N       maximum generated tokens (default: 128)\n"
-        "  --memory-gb GiB      cap this process; otherwise use available RAM\n"
+        "  --memory-gb GB       cap this process (10^9 bytes, as RAM_GB); otherwise use available RAM\n"
         "  --prompt-file PATH   read UTF-8 prompt from file (avoids argv encoding issues)\n"
         "  --system TEXT        optional system message\n"
         "  --thinking           enable the official V4 thinking prefix\n"
@@ -18769,7 +18769,7 @@ static int v4_cli_parse(int argc, char **argv, V4CliOptions *options) {
                 v4_cli_positive_int(argv[i], &options->max_new_tokens))
                 return -1;
         } else if (!strcmp(option, "--memory-gb")) {
-            if (++i == argc || v4_cli_memory(argv[i], &options->memory_gib))
+            if (++i == argc || v4_cli_memory(argv[i], &options->memory_gb))
                 return -1;
         } else if (!strcmp(option, "--prompt-file")) {
             if (++i == argc || !argv[i][0]) return -1;
@@ -21216,7 +21216,7 @@ static int v4_serve_main(void) {
     const char *ram = getenv("RAM_GB");
     if (ram && atof(ram) > 0.0)
         open_options.memory_limit_bytes =
-            (uint64_t)(atof(ram) * 1073741824.0);
+            (uint64_t)(atof(ram) * 1e9);   /* GB, as the planner, coli --ram and every other engine */
     v4_vk_hooks();   /* the RAM plan may put the dense layers on the Vulkan device only */
     if (coli_v4_engine_open(&engine, &open_options, error, sizeof(error))) {
         fprintf(stderr, "%s\n", error);
@@ -21472,9 +21472,9 @@ int main(int argc, char **argv) {
              * unset or invalid falls back to the engine default (4096). */
             .context_tokens = getenv("CTX") ? atoi(getenv("CTX")) : 0,
         };
-        if (cli.memory_gib > 0.0)
+        if (cli.memory_gb > 0.0)
             open_opts.memory_limit_bytes =
-                (uint64_t)(cli.memory_gib * 1073741824.0);
+                (uint64_t)(cli.memory_gb * 1e9);
         v4_vk_hooks();   /* the RAM plan may put the dense layers on the Vulkan device only */
         if (coli_v4_engine_open(&engine, &open_opts, error, sizeof(error))) {
             fprintf(stderr, "%s\n", error);
@@ -21595,7 +21595,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "v4_cli mode=%s memory=%s target_only=%d\n",
             cli.prompt_mode == COLI_V4_PROMPT_RAW ? "raw" :
             cli.prompt_mode == COLI_V4_PROMPT_THINKING ? "thinking" : "chat",
-            cli.memory_gib > 0.0 ? "limited" : "auto", target_only);
+            cli.memory_gb > 0.0 ? "limited" : "auto", target_only);
 
     int session_context = engine->runtime.context_tokens;
     ColiV4SessionCreateOptions session_opts = {

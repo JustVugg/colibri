@@ -2512,8 +2512,9 @@ static int serve_budget(int prompt, int requested, int context, int logprobs) {
     return budget < room ? budget : room;
 }
 
-/* When a request was accepted, and the counters then: DONE and PROF report its share. */
-typedef struct { double started, disk0, expert0, attn0; uint64_t hits0, miss0, fw0; int n_prompt, budget; } MimoReq;
+/* When a request was accepted, and the counters then: DONE and PROF report its share.
+ * decode0: when its decode began, DONE's tok_s being the decode rate. */
+typedef struct { double started, decode0, disk0, expert0, attn0; uint64_t hits0, miss0, fw0; int n_prompt, budget; } MimoReq;
 
 /* A request's prompt into the caches the Model's layers hold: its tokens, the budget,
  * the image, the prefix reuse and the photos, ACCEPT, the prefill and its read-out.
@@ -2836,7 +2837,7 @@ static int mimo_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int
         else pin_save(m, ids, n_prompt, logits);
     }
     free(image);
-    rq->started = started; rq->disk0 = disk0; rq->expert0 = expert0; rq->attn0 = attn0;
+    rq->started = started; rq->decode0 = now_s(); rq->disk0 = disk0; rq->expert0 = expert0; rq->attn0 = attn0;
     rq->hits0 = hits0; rq->miss0 = miss0; rq->fw0 = fw0; rq->n_prompt = n_prompt; rq->budget = budget;
     return 1;
 }
@@ -2872,9 +2873,9 @@ static void mimo_mux_finish(Model *m, MimoMuxReq *r) {
     r->active = 0;
     if (r->cancel) { coli_serve_write_error(stdout, r->id, "CANCELLED"); return; }
     if (r->stop) r->limited = 0;
-    double wall = now_s() - r->rq.started;
+    const double now = now_s(), wall = now - r->rq.started, dec = now - r->rq.decode0;
     uint64_t th = m->hits - r->rq.hits0, tm = m->miss - r->rq.miss0;
-    ColiServeDone done = { r->emitted, wall > 0 ? r->emitted / wall : 0.0,
+    ColiServeDone done = { r->emitted, dec > 0 ? r->emitted / dec : 0.0,
                            (th + tm) ? 100.0 * th / (double)(th + tm) : 0.0, rss_gb(), r->rq.n_prompt, r->limited };
     coli_serve_write_done(stdout, r->id, &done);
     serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, r->rq.n_prompt, r->emitted,
@@ -3090,9 +3091,9 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
             coli_serve_command_dispose(&command);
             continue;
         }
-        double wall = now_s() - started;
+        const double now = now_s(), wall = now - started, dec = now - rq.decode0;   /* the turn; its decode, for tok_s */
         uint64_t th = m->hits - hits0, tm = m->miss - miss0;
-        ColiServeDone done = { emitted, wall > 0 ? emitted / wall : 0.0,
+        ColiServeDone done = { emitted, dec > 0 ? emitted / dec : 0.0,
                                (th + tm) ? 100.0 * th / (double)(th + tm) : 0.0, rss_gb(), n_prompt, limited };
         coli_serve_write_done(stdout, command.id, &done);
         serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, n_prompt, emitted,

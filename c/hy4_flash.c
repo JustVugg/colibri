@@ -254,6 +254,13 @@ static void cfg_load(Cfg *c, const char *snap) {
             for (int i = 0; i < 3; i++) c->mrope[i] = (int)ms->kids[i]->num;
     }
 
+    /* before the loops below: they fill swa_pattern[HY4_MAX_LAYERS] up to n_layers */
+    if (c->n_layers < 1 || c->n_layers > HY4_MAX_LAYERS || c->dim < 1 || c->vocab < 1 ||
+        c->hc_mult < 1 || c->hc_mult > HY4_MAX_HC) {
+        fprintf(stderr, "[hy4] invalid model geometry (layers=%d dim=%d vocab=%d hc=%d)\n",
+                c->n_layers, c->dim, c->vocab, c->hc_mult);
+        exit(1);
+    }
     jval *sp_arr = json_get(t, "swa_pattern");
     jval *lt_arr = json_get(t, "layer_types");
     if (sp_arr && sp_arr->t == J_ARR) {
@@ -273,12 +280,6 @@ static void cfg_load(Cfg *c, const char *snap) {
     c->idx_select_tail = jbool(t, "compressed_indexer_select_tail", 1);
     c->use_indexer     = (use_dsa && use_ci && c->idx_topk > 0 && c->idx_kpool >= 2);
 
-    if (c->n_layers < 1 || c->n_layers > HY4_MAX_LAYERS || c->dim < 1 || c->vocab < 1 ||
-        c->hc_mult < 1 || c->hc_mult > HY4_MAX_HC) {
-        fprintf(stderr, "[hy4] invalid model geometry (layers=%d dim=%d vocab=%d hc=%d)\n",
-                c->n_layers, c->dim, c->vocab, c->hc_mult);
-        exit(1);
-    }
     free(arena);
     free(txt);
 }
@@ -2956,6 +2957,11 @@ static void hy4_vision_open(Model *m, const char *snap) {
                 path, vt->cfg.out_hidden, m->c.dim);
         hy4_vision_free(vt); free(vt); return;
     }
+    if (!vt->cfg.append_newline) {   /* the gateway and hy4_place_picture lay a picture out as oh x (ow + 1) */
+        fprintf(stderr, "[hy4] vision tower %s has no image_newline tensor (mm.image_newline or v.image_newline); text only\n",
+                path);
+        hy4_vision_free(vt); free(vt); return;
+    }
     m->vis = vt;
 #ifdef COLI_CUDA
     g_hy4_vis_model = m;
@@ -2983,6 +2989,7 @@ static const char *hy4_place_picture(Model *m, const int *ids, int n) {
     const int H = m->img_h * P, W = m->img_w * P;
     if (m->img_h % M || m->img_w % M) return "IMAGE_GRID the picture's grid is not a multiple of the merge";
     const int want = hy4_vision_n_output_tokens(&m->vis->cfg, H, W);
+    const int oh = m->img_h / M, ow = m->img_w / M;
     int at = -1, run = 0;
     for (int i = 0; i < n; i++) {
         if (ids[i] != c->image_token_id) continue;
@@ -2991,7 +2998,8 @@ static const char *hy4_place_picture(Model *m, const int *ids, int n) {
         run++;
     }
     if (at < 0) return "IMAGE_TOKENS the prompt has no picture tokens for its IMAGE";
-    if (run != want) return "IMAGE_TOKENS the picture's tokens do not match its grid";
+    /* the rope rows below fill oh x (ow + 1) slots from `at`: they must be the run, inside rpos */
+    if (run != want || want != oh * (ow + 1)) return "IMAGE_TOKENS the picture's tokens do not match its grid";
     free(m->img_emb);
     m->img_emb = (float *)xmalloc((size_t)want * (size_t)c->dim * sizeof(float), "picture rows");
     int got = 0;
@@ -2999,7 +3007,6 @@ static const char *hy4_place_picture(Model *m, const int *ids, int n) {
     if (hy4_vision_encode_rgb(m->vis, m->img_pix, H, W, m->img_emb, &got) != 0 || got != want)
         return "IMAGE_ENCODE the vision tower refused the picture";
     fprintf(stderr, "[hy4] picture %dx%d: %d tokens in %.1fs\n", W, H, want, now_s() - t0);
-    const int oh = m->img_h / M, ow = m->img_w / M;
     int p = 0;
     for (int i = 0; i < n; i++) {
         if (i == at) {
@@ -3019,6 +3026,12 @@ static const char *hy4_place_picture(Model *m, const int *ids, int n) {
     m->img_slot0 = at;
     m->img_n = want;
     return NULL;
+}
+
+/* A refused SUBMIT takes its picture with it: left pending, the next request would get it. */
+static void hy4_drop_picture(Model *m) {
+    m->img_pending = 0;
+    free(m->img_pix); m->img_pix = NULL;
 }
 
 /* ----------------------------------------------------------- SERVE=1 loop ---- */
@@ -3069,6 +3082,7 @@ static int run_serve(Model *m, Tok *tok) {
         if (rr == COLI_SERVE_READ_IGNORED) continue;
         if (rr != COLI_SERVE_READ_OK) {
             coli_serve_write_error(stdout, cmd.id[0] ? cmd.id : "0", "BAD_REQUEST");
+            if (cmd.kind == COLI_SERVE_COMMAND_SUBMIT) hy4_drop_picture(m);
             coli_serve_command_dispose(&cmd);
             continue;
         }
@@ -3099,6 +3113,7 @@ static int run_serve(Model *m, Tok *tok) {
         int n_prompt = tok_encode(tok, (const char *)cmd.payload, (int)cmd.payload_bytes, ids, c->ctx + 1);
         if (n_prompt < 1) {
             coli_serve_write_error(stdout, cmd.id, "EMPTY_PROMPT");
+            hy4_drop_picture(m);
             coli_serve_command_dispose(&cmd);
             continue;
         }
@@ -3107,6 +3122,7 @@ static int run_serve(Model *m, Tok *tok) {
             snprintf(msg, sizeof(msg), "CONTEXT_EXCEEDED prompt_tokens=%d requested=%d capacity=%d",
                      n_prompt, cmd.max_tokens, c->ctx);
             coli_serve_write_error(stdout, cmd.id, msg);
+            hy4_drop_picture(m);
             coli_serve_command_dispose(&cmd);
             continue;
         }

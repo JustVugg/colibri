@@ -185,13 +185,16 @@ def missing_for_prebuilt(cpu):
     return [feature for feature in PREBUILT_X86_NEEDS if feature not in features]
 
 
-#: IsProcessorFeaturePresent codes (winnt.h).
-WINDOWS_PF = {"avx2": 40, "avx512f": 41, "asimd": 43}
+#: IsProcessorFeaturePresent codes (winnt.h); 43 is PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE.
+WINDOWS_PF = {"avx2": 40, "avx512f": 41, "asimddp": 43}
 
 
-def cpu_features_from_windows(is_present):
+def cpu_features_from_windows(is_present, arch=None):
     """`is_present(code) -> bool` is kernel32.IsProcessorFeaturePresent."""
-    return [name for name, code in WINDOWS_PF.items() if is_present(code)]
+    flags = {name for name, code in WINDOWS_PF.items() if is_present(code)}
+    if (arch or "").lower() in ("arm64", "aarch64"):
+        flags.add("asimd")      # NEON is baseline on Arm64 and has no PF_ code of its own
+    return [f for f in CPU_FEATURES_OF_INTEREST if f in flags]
 
 
 def _windows_cpu():
@@ -207,7 +210,8 @@ def _windows_cpu():
         k32 = ctypes.windll.kernel32
         k32.IsProcessorFeaturePresent.argtypes = [ctypes.c_uint]
         k32.IsProcessorFeaturePresent.restype = ctypes.c_int
-        features = cpu_features_from_windows(lambda code: bool(k32.IsProcessorFeaturePresent(code)))
+        features = cpu_features_from_windows(lambda code: bool(k32.IsProcessorFeaturePresent(code)),
+                                             platform.machine())
     except (OSError, AttributeError):
         pass
     return {"name": name, "features": features}

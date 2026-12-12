@@ -1294,11 +1294,12 @@ memInfo.free:                     23.50 GB (97%)
         import resource_plan
         self.write_qwen38()
         kwargs = dict(context=64, available_memory=16 * GB, available_disk=16 * GB, gpus=[])
+        kv = {"Q38_KV": "f16"}   # the same caches on both, or a Mac counts Metal's float32 ones (#3366)
         with mock.patch.object(resource_plan.sys, "platform", "linux"):
-            linux = build_plan(self.model, env={}, **kwargs)["tiers"]["ram"]
+            linux = build_plan(self.model, env=dict(kv), **kwargs)["tiers"]["ram"]
         with mock.patch.object(resource_plan.sys, "platform", "darwin"):
-            mac = build_plan(self.model, env={}, **kwargs)["tiers"]["ram"]
-            buffered = build_plan(self.model, env={"Q38_DIRECT": "0"}, **kwargs)["tiers"]["ram"]
+            mac = build_plan(self.model, env=dict(kv), **kwargs)["tiers"]["ram"]
+            buffered = build_plan(self.model, env=dict(kv, Q38_DIRECT="0"), **kwargs)["tiers"]["ram"]
         self.assertEqual(linux["runtime_bytes"] - mac["runtime_bytes"], int(1.25 * GB))
         self.assertEqual(buffered["runtime_bytes"], linux["runtime_bytes"])
 
