@@ -6043,8 +6043,9 @@ static void q38_tier_warm(Model *m,int hist) {
         free(in);
     }
     double t0=now_s();
-    const gguf_tensor *(*lt)[3]=(const gguf_tensor *(*)[3])calloc((size_t)L,sizeof(*lt));
-    int64_t (*leb)[3]=(int64_t (*)[3])calloc((size_t)L,sizeof(*leb));
+    /* a GGUF's layer tensors, once (the sidecars' records need none: their layers hold no ggml tensors) */
+    const gguf_tensor *(*lt)[3]=g_q38_gguf?(const gguf_tensor *(*)[3])calloc((size_t)L,sizeof(*lt)):NULL;
+    int64_t (*leb)[3]=g_q38_gguf?(int64_t (*)[3])calloc((size_t)L,sizeof(*leb)):NULL;
     if(lt&&leb){
         for(int l=0;l<L;l++){
             q38_gg_expert_tensors(m,l,lt[l]);
