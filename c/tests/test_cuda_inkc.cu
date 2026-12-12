@@ -1018,14 +1018,20 @@ static void test_dec_row_bits(void) {
                   L4->matmul(to, bo0, 0, ba0, 0, 1) && L4->submit(1);
         setenv("COLI_CUDA_RELATTN_FAST", "1", 1);
         const int fsplit = rc.use_pdev ? (rc.nc_grid > 1 ? 1 : (rc.win > 0 ? 1 : 0)) : -1;
+        int r_s1 = 0;
         int ok1 = L4->begin() &&
-                  (L4->ink2_relattn_s1(bq, bk, bv, bo1, bq8, bs, brr, bp, bt, rc.gate ? bgt : NULL, bpdev, &a_cand, fsplit, rc.nc_grid) == 1) &&
+                  ((r_s1 = L4->ink2_relattn_s1(bq, bk, bv, bo1, bq8, bs, brr, bp, bt, rc.gate ? bgt : NULL, bpdev, &a_cand, fsplit, rc.nc_grid)) == 1) &&
                   (L4->ink2_q8_s1_preq(to, bq8, ba1) == 1) && L4->submit(1);
-        char what[96];
-        snprintf(what, sizeof what, "%s-ctx", rc.tag);
-        check_bits(down(bo0, 0, (size_t)H * hd), down(bo1, 0, (size_t)H * hd), ok0 && ok1, what);
-        snprintf(what, sizeof what, "%s-oproj-preq", rc.tag);
-        check_bits(down(ba0, 0, (size_t)D), down(ba1, 0, (size_t)D), ok0 && ok1, what);
+        if (r_s1 == -1) {   /* the fused GQA-3 decode attention is sm_89's (fast_gqa3): another card declines it for the plain one */
+            L4->submit(1);
+            printf("  skip %s: the fused decode attention is declined on this card\n", rc.tag);
+        } else {
+            char what[96];
+            snprintf(what, sizeof what, "%s-ctx", rc.tag);
+            check_bits(down(bo0, 0, (size_t)H * hd), down(bo1, 0, (size_t)H * hd), ok0 && ok1, what);
+            snprintf(what, sizeof what, "%s-oproj-preq", rc.tag);
+            check_bits(down(ba0, 0, (size_t)D), down(ba1, 0, (size_t)D), ok0 && ok1, what);
+        }
         CcBuf *all[] = {bq, bk, bv, bs, brr, bp, bt, bgt, bo0, bo1, bq8, ba0, ba1, bpdev};
         for (CcBuf *b : all) if (b) L4->free(b);
     }
