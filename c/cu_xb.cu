@@ -1357,19 +1357,25 @@ static int cu_ats(void) {
     }
     return v;
 }
-/* a tensor over the caller's host bytes, read by the device where they are (cu_ats): a GGUF's blocks, whose rows the
- * tier's form holds as the file has them, 4-byte aligned with whole words a row; the host pool's flag (pool 5), so
- * an expert of them is a host one where an entry tells; freed as a struct alone (tensor_release) */
+/* a tensor over the caller's host bytes, read by the device where they are (cu_ats): rows of whole 4-byte words as
+ * the device holds them (a GGUF's blocks, the per-row and grouped formats whose codes the tier keeps as they come),
+ * and the scales as the device reads them where the format has any (s); the host pool's flag (pool 5), so an expert
+ * of them is a host one where an entry tells; freed as a struct alone (tensor_release) */
 static int cu_tensor_wrap(ColiVkTensor **t, int fmt, int I, int O, int gs, const void *w, const void *s) {
-    (void)s;
-    if (!t || !w || fmt < 100 || !cu_ats() || !cu_fmt_ok(fmt, I, gs) || O < 1 || ((uintptr_t)w & 3)) return 0;
+    if (!t || !w || !cu_ats() || !cu_fmt_ok(fmt, I, gs) || O < 1 || ((uintptr_t)w & 3) || ((uintptr_t)s & 3)) return 0;
     const int rw = cu_row_words(fmt, I);
-    if ((size_t)rw * 4 != cu_tensor_row_bytes(fmt, I)) return 0;   /* rows padded on the device: not the file's bytes */
+    if ((size_t)rw * 4 != cu_tensor_row_bytes(fmt, I)) return 0;   /* rows padded on the device: not the caller's bytes */
+    if (!cu_grouped(fmt)) gs = 0;
+    const size_t sf = cu_scale_floats(fmt, I, O, gs);
+    static float one_scale[1] = {1.0f};   /* a format with no scales of its own reads one (the uploader's sc[0] = 1) */
+    if (sf && !s) { if (sf != 1) return 0; s = one_scale; }
     ColiVkTensor *n = (ColiVkTensor *)calloc(1, sizeof *n);
     if (!n) return 0;
-    n->fmt = fmt; n->I = I; n->O = O; n->gs = 0; n->pool = 5; n->wrap = 1;
+    n->fmt = fmt; n->I = I; n->O = O; n->gs = gs; n->pool = 5; n->wrap = 1;
     n->rowWords = rw; n->wbytes = n->wcap = (size_t)rw * 4 * (size_t)O;
+    n->sbytes = n->scap = sf * sizeof(float);
     n->w = n->hw = (uint8_t *)w;
+    n->s = n->hs = sf ? (float *)s : NULL;
     *t = n;
     return 1;
 }

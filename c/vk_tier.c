@@ -236,7 +236,7 @@ static struct {
     int big, big_fail, big_n, big_taken, said_fwd;
     /* COLI_VK_TIER_ATS (a CUDA device that reads host memory, a GB10): a decode step's routed experts the device does not
      * hold, from the engine's RAM (its load hook, else the disk) read by the device where they are, no copy (ats_take) */
-    int ats, an, aeid[64]; VktExpertSrc asrc[64]; void *ah[64]; ColiVkExpert *aex[64];
+    int ats, an, aeid[64]; VktExpertSrc asrc[64]; void *ah[64]; ColiVkExpert *aex[64]; float *asc[64][3];
     unsigned long long ats_steps, ats_experts, ats_pairs; double ats_load_ms;
     unsigned sk;                          /* sub-batches issued in this step */
     VSub hf[2];                           /* the two in flight */
@@ -2958,21 +2958,50 @@ static void ats_drop(void) {
     for (int j = 0; j < T.an; j++) {
         if (T.aex[j]) coli_vk_xb_expert_free(T.aex[j]);
         if (T.ah[j] && T.c.release) T.c.release(T.c.load_ctx, T.ah[j]);
+        for (int k = 0; k < 3; k++) { free(T.asc[j][k]); T.asc[j][k] = NULL; }
         T.aex[j] = NULL; T.ah[j] = NULL;
     }
     T.an = 0;
 }
-/* a layer whose experts the device can read as the engine holds them: a GGUF's blocks both ways (the form's rows are
- * the file's) */
+/* a RAM form whose codes the device holds as they come (convert_par's "the same bytes"): a GGUF's blocks, int8 rows,
+ * int4 pairs already v + 8, fp4 and fp8, bf16, f32; and rows of whole 4-byte words the same size both sides (a Q6_K
+ * row of 256 inputs is 210 bytes: padded on the device) */
+static int ats_kind_ok(VktFmt f, int fmt, int I) {
+    const VktSrc k = f.kind;
+    const int same = k >= VKT_SRC_GGML || k == VKT_SRC_I8_ROW || k == VKT_SRC_I8_GS || k == VKT_SRC_I4U_PAIRS_ROW ||
+                     k == VKT_SRC_I4U_PAIRS_GS || k == VKT_SRC_MXFP4_F32 || k == VKT_SRC_MXFP4_E8M0 || k == VKT_SRC_FP8_GS ||
+                     k == VKT_SRC_FP8_BLOCK || k == VKT_SRC_BF16 || k == VKT_SRC_F32;
+    const size_t rb = coli_vk_tensor_row_bytes(fmt, I);
+    return same && rb % 4 == 0 && src_row_bytes(k, I) == rb;
+}
 static int ats_form_ok(int layer) {
     const __typeof__(T.form[0]) *f = &T.form[form_of(layer)];
-    /* and rows of whole 4-byte words, as the device holds them (a Q6_K row of 256 inputs is 210 bytes: padded there) */
-    return f->gu.kind >= VKT_SRC_GGML && f->dn.kind >= VKT_SRC_GGML && f->gu_fmt >= 100 && f->dn_fmt >= 100 &&
-           coli_vk_tensor_row_bytes(f->gu_fmt, T.c.hidden) % 4 == 0 && coli_vk_tensor_row_bytes(f->dn_fmt, T.c.inter) % 4 == 0;
+    return ats_kind_ok(f->gu, f->gu_fmt, T.c.hidden) && ats_kind_ok(f->dn, f->dn_fmt, T.c.inter);
+}
+/* a matrix's scales as the device reads them: the engine's where convert_par copies them as they are (NULL: none),
+ * else a float copy made for the step (*own, freed at ats_drop): ue8m0 to f32, fp8's [O/bs][I/bs] blocks a row each */
+static const void *ats_scales(VktFmt f, int I, int O, const void *scales, float **own) {
+    *own = NULL;
+    if (f.kind == VKT_SRC_BF16 || f.kind == VKT_SRC_F32 || f.kind >= VKT_SRC_GGML) return NULL;
+    if (!scales) return NULL;
+    if (f.kind != VKT_SRC_MXFP4_E8M0 && f.kind != VKT_SRC_FP8_BLOCK) return scales;
+    const size_t nb = ((size_t)I + f.gs - 1) / f.gs;
+    float *sc = malloc((size_t)O * nb * sizeof(float));
+    if (!sc) return NULL;
+    if (f.kind == VKT_SRC_MXFP4_E8M0) {
+        const uint8_t *e = scales;
+        for (size_t i = 0; i < (size_t)O * nb; i++) { uint32_t u = (uint32_t)e[i] << 23; memcpy(&sc[i], &u, 4); }
+    } else {
+        const float *b = scales;
+        for (int o = 0; o < O; o++) memcpy(sc + (size_t)o * nb, b + (size_t)(o / f.gs) * nb, nb * 4);
+    }
+    *own = sc;
+    return sc;
 }
 /* COLI_VK_TIER_ATS: a decode step's pairs whose experts the device does not hold (not resident, not in the hybrid
  * pool) but the engine's RAM cache does (in_ram), at most 64 experts: the engine's load hook gives each expert's bytes
- * (held until the join), a tensor over them each (coli_vk_tensor_wrap) and a group as a resident's. The CPU computed
+ * (held until the join), a tensor over them each (coli_vk_tensor_wrap; the scales the step's own float copy where the
+ * device reads them in another form) and a group as a resident's. The CPU computed
  * them before: GLM-5.3-Flash UD-IQ2_XXS on a GB10 with a third of its experts off the device spent 62-121 ms a token
  * there, the disk's reads among them. */
 static int ats_take(int layer, int K, const int *idx, int n, int ng, int *total, int hyb) {
@@ -3005,10 +3034,14 @@ static int ats_take(int layer, int K, const int *idx, int n, int ng, int *total,
     for (int j = 0; j < got; j++) {
         T.aeid[j] = want[j]; T.aex[j] = NULL;
         ColiVkTensor *t[3] = {NULL, NULL, NULL};
-        const void *src[3] = {T.asrc[j].g, T.asrc[j].u, T.asrc[j].d};
+        const void *src[3] = {T.asrc[j].g, T.asrc[j].u, T.asrc[j].d}, *ssrc[3] = {T.asrc[j].gs, T.asrc[j].us, T.asrc[j].ds};
         int ok = 1;
-        for (int k = 0; k < 3 && ok; k++)
-            ok = coli_vk_tensor_wrap(&t[k], k < 2 ? f->gu_fmt : f->dn_fmt, k < 2 ? H : F, k < 2 ? F : H, 0, src[k], NULL);
+        for (int k = 0; k < 3 && ok; k++) {
+            const VktFmt kf = k < 2 ? f->gu : f->dn;
+            const int I = k < 2 ? H : F, O = k < 2 ? F : H;
+            const void *sc = ats_scales(kf, I, O, ssrc[k], &T.asc[j][k]);
+            ok = coli_vk_tensor_wrap(&t[k], k < 2 ? f->gu_fmt : f->dn_fmt, I, O, k < 2 ? f->gu_gs : f->dn_gs, src[k], sc);
+        }
         if (ok) T.aex[j] = coli_vk_xb_expert(t[0], t[1], t[2]);
         if (!T.aex[j]) for (int k = 0; k < 3; k++) if (t[k]) coli_vk_tensor_free(t[k]);
     }

@@ -77,7 +77,8 @@ one). The GPU reads the RAM cache where it is, so the CPU is left with the disk:
   routes have such an expert;
 - the engines on the shared CUDA tier (GLM-5.3-Flash, MiMo, Inkling, Kimi, DeepSeek V4.1)
   hand it a decode step's experts that are in their RAM cache but not on the card through
-  tensors over the cache's bytes (`COLI_VK_TIER_ATS`, a GGUF's blocks); the CPU keeps
+  tensors over the cache's bytes (`COLI_VK_TIER_ATS`: a GGUF's blocks, int8, int4 pairs,
+  MXFP4, FP8); the CPU keeps
   the ones it still has to read from the disk, whose reads run while the GPU computes
   the rest.
 

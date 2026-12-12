@@ -671,12 +671,13 @@ static int ats_load_cb(void *ctx, int layer, int eid, VktExpertSrc *src, void **
     (void)ctx; *src = src_of(&ex[layer][eid]); *h = &ex[layer][eid]; g_ats_held++; return 1;
 }
 static void ats_release_cb(void *ctx, void *h) { (void)ctx; (void)h; g_ats_held--; }
-static void ats_case(void) {
+static void ats_case(VktFmt gu, VktFmt dn, const char *nm) {
     const int H0 = H, F0 = F;
     H = 512; F = 512;   /* rows of whole words both ways (Q6_K's 210 bytes a block: two of them) */
-    const VktFmt gu = {(VktSrc)(VKT_SRC_GGML + GQ_Q4_K), 0}, dn = {(VktSrc)(VKT_SRC_GGML + GQ_Q6_K), 0};
+    const int blk = gu.kind >= VKT_SRC_GGML;
     for (int l = 0; l < L; l++) for (int e = 0; e < E; e++) {
-        mat_make_block(&ex[l][e].g, gu, H, F); mat_make_block(&ex[l][e].u, gu, H, F); mat_make_block(&ex[l][e].d, dn, F, H);
+        if (blk) { mat_make_block(&ex[l][e].g, gu, H, F); mat_make_block(&ex[l][e].u, gu, H, F); mat_make_block(&ex[l][e].d, dn, F, H); }
+        else { mat_make(&ex[l][e].g, gu, H, F); mat_make(&ex[l][e].u, gu, H, F); mat_make(&ex[l][e].d, dn, F, H); }
     }
     g_act = VKT_ACT_SWIGLU; g_limit = 0;
     set_budget(L * E / 3, gu, dn);
@@ -685,7 +686,7 @@ static void ats_case(void) {
     VktConfig vc = cfg_of(gu, dn, VKT_ACT_SWIGLU, 0);
     vc.load = ats_load_cb; vc.release = ats_release_cb; vc.load_ctx = NULL; vc.in_ram = in_ram_cb; vc.ram_ctx = NULL;
     int on = cut_init(&vc, NULL);
-    CHECK(on, "in place: the tier did not start");
+    CHECK(on, "in place %s: the tier did not start", nm);
     if (on) {
         Books bk = {0, 0}; double worst = 0;
         static const int Ss[] = {1, 2, 1, 3};
@@ -700,15 +701,15 @@ static void ats_case(void) {
         const char *ip = strstr(line, "read in place from RAM: ");
         const unsigned long long pairs = ip ? after(ip, "steps, ") : 0;
         if (!ip) {
-            printf("  in place: not on this device (no ATS), skipped; device %llu of %llu assignments\n", bk.dev, bk.routed);
+            printf("  %-12s not on this device (no ATS), skipped; device %llu of %llu assignments\n", nm, bk.dev, bk.routed);
         } else {
-            printf("  in place: device %llu of %llu assignments, %llu experts read from RAM where they are, worst relative error %.2e\n",
-                   bk.dev, bk.routed, pairs, worst);
-            CHECK(bk.dev == bk.routed, "in place: %llu of %llu assignments left to the CPU", bk.routed - bk.dev, bk.routed);
-            CHECK(pairs > 0, "in place: no expert read from RAM");
-            CHECK(worst < 2e-3, "in place: device rows off the reference (%.3g)", worst);
+            printf("  %-12s device %llu of %llu assignments, %llu experts read from RAM where they are, worst relative error %.2e\n",
+                   nm, bk.dev, bk.routed, pairs, worst);
+            CHECK(bk.dev == bk.routed, "in place %s: %llu of %llu assignments left to the CPU", nm, bk.routed - bk.dev, bk.routed);
+            CHECK(pairs > 0, "in place %s: no expert read from RAM", nm);
+            CHECK(worst < 2e-3, "in place %s: device rows off the reference (%.3g)", nm, worst);
         }
-        CHECK(g_ats_held == 0, "in place: %d engine holds not released", g_ats_held);
+        CHECK(g_ats_held == 0, "in place %s: %d engine holds not released", nm, g_ats_held);
         cut_shutdown();
     }
     unsetenv("COLI_VK_TIER_RATE"); unsetenv("COLI_VK_TIER_BALANCE");
@@ -843,7 +844,12 @@ int main(void) {
     v4_gguf((VktFmt){(VktSrc)(VKT_SRC_GGML + GQ_IQ1_S), 0}, (VktFmt){(VktSrc)(VKT_SRC_GGML + GQ_IQ2_XXS), 0}, 4096, 2048, "IQ1_S/IQ2_XXS 4096x2048, V4");
     v4_gguf((VktFmt){VKT_SRC_MXFP4_E8M0, 32}, (VktFmt){VKT_SRC_MXFP4_E8M0, 32}, 4096, 2048, "MXFP4 4096x2048, V4");
     printf("stream:\n"); stream();
-    printf("in place:\n"); ats_case();
+    printf("in place:\n");
+    ats_case((VktFmt){(VktSrc)(VKT_SRC_GGML + GQ_Q4_K), 0}, (VktFmt){(VktSrc)(VKT_SRC_GGML + GQ_Q6_K), 0}, "Q4_K/Q6_K");
+    ats_case((VktFmt){VKT_SRC_FP8_BLOCK, 128}, (VktFmt){VKT_SRC_FP8_BLOCK, 128}, "fp8 blocks");
+    ats_case((VktFmt){VKT_SRC_MXFP4_E8M0, 32}, (VktFmt){VKT_SRC_MXFP4_E8M0, 32}, "mxfp4 ue8m0");
+    ats_case((VktFmt){VKT_SRC_I4U_PAIRS_GS, 64}, (VktFmt){VKT_SRC_I4U_PAIRS_GS, 64}, "int4-g64");
+    ats_case((VktFmt){VKT_SRC_I8_ROW, 0}, (VktFmt){VKT_SRC_I8_ROW, 0}, "int8");
     printf("host pool:\n");
     hybrid_case((VktFmt){(VktSrc)(VKT_SRC_GGML + GQ_Q4_K), 0}, (VktFmt){(VktSrc)(VKT_SRC_GGML + GQ_Q6_K), 0}, "Q4_K/Q6_K");
     hybrid_case((VktFmt){VKT_SRC_I4U_PAIRS_GS, 64}, (VktFmt){VKT_SRC_I4U_PAIRS_GS, 64}, "int4-g64");
