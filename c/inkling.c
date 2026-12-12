@@ -4034,7 +4034,9 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out, c
     }
 #endif
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
-    if (XT(ready)()) {   /* the expert tier (Vulkan's or CUDA's) takes the layer from here (ink_vk_moe) */
+    /* the expert tier (Vulkan's or CUDA's) takes the layer from here (ink_vk_moe); on Metal a prompt's chunks only
+     * (vkt_takes): a decode step on the tier's batch ran 2.3 tok/s on Inkling-2-Mini where the CPU's path below ran 3.0 */
+    if (XT(ready)() && XT(takes)(S)) {
         ink_vk_moe(m, l, layer, x, S, out, idx, keff, wgt, shw != NULL);
         if (!lg_in) free(logits);
         free(idx); free(keff); free(wgt); free(use); free(fill); free(fl); free(fresh);

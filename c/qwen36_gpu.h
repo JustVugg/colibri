@@ -34,6 +34,7 @@ const char *q36_gpu_device_name(void);   /* the initialized device's name, "none
  * like the rest of this layer except q36_tensor_new and q36_tensor_free. */
 const char *q36_gpu_default_device_name(void);
 int q36_gpu_compile_check(void);
+int q36_gpu_completes(double seconds);   /* the default device finishes a small fill within `seconds` */
 
 q36_tensor *q36_tensor_new(size_t bytes);    /* zero filled */
 q36_tensor *q36_tensor_view(q36_tensor *base, size_t offset, size_t bytes);
@@ -52,9 +53,21 @@ q36_tensor *q36_map_view(q36_map *m, size_t offset, size_t bytes);
 /* A view in a window of its own, of the pages it touches only: for a file whose other bytes the
  * GPU must not hold resident (a GGUF keeps its experts between its dense tensors). */
 q36_tensor *q36_map_view_own(q36_map *m, size_t offset, size_t bytes);
+/* A tensor over [offset, offset + bytes) of the mapping in a window of its own pages, released with the tensor
+ * (q36_tensor_free): a routed expert's rows read in place, which a window shared with others would keep
+ * resident whole. NULL when the device refuses the window. */
+q36_tensor *q36_map_piece(q36_map *m, size_t offset, size_t bytes);
 void q36_map_free(q36_map *m);
 
 int q36_gpu_flush(void);
+/* The Vulkan chain's ops on Metal (vk_metal.c): a kernel of metal/chain.metal by name, bufs at buffer indices 0..n-1
+ * (NULL binds a small buffer of zeros), params at index 15, gx*gy*gz threadgroups of tx*ty*tz threads, in the batch
+ * after everything encoded before it; copies and fills in that order too. 0: no such kernel, a bad shape, no device. */
+int q36_chain_ready(const char *kernel);
+int q36_chain_run(const char *kernel, q36_tensor *const *bufs, int nbufs, const void *params, size_t psize,
+                  uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tx, uint32_t ty, uint32_t tz);
+int q36_chain_copy(q36_tensor *dst, size_t doff, q36_tensor *src, size_t soff, size_t bytes);
+int q36_chain_fill(q36_tensor *dst, size_t off, size_t bytes, uint8_t value);
 int q36_gpu_sync(void);
 /* q36_gpu_flush, and q36_gpu_wait_mark(mark) then waits until the GPU has done
  * what was encoded before the mark, while it runs what is encoded after: the
@@ -74,6 +87,8 @@ int q36_gpu_flush_timed(double *ms);
 /* Keeps the GPU clocks up for `seconds` from now, 0 stops: the graph renews
  * it during prefill and at every decode step (see q36_keepalive). */
 void q36_gpu_keepalive(double seconds);
+/* q36_gpu_sync, the CPU spinning on the last batch's status for up to spin_ms first (a short wait's wake) */
+int q36_gpu_sync_spin(double spin_ms);
 uint64_t q36_gpu_keepalive_runs(void);   /* keep-alive dispatches completed so far */
 
 /* Shape of one layer's stateful core (rows = tokens in the batch). */
@@ -200,7 +215,13 @@ int q36_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int rows, int in, i
  * factors (1 without), by slot. Exact mode: a thread per output with the CPU's exact-mode sums.
  * Fast mode: the rows as q36_dot_gq's (a pair's bits do not depend on the others), and prompt
  * batches on the matrix units as q36_expert_gate_up's and q36_expert_down's tiles. */
-typedef struct { int gate, up, down; float sg[8], su[8], sd[8]; } q36_gq_experts;
+typedef struct {
+    int gate, up, down; float sg[8], su[8], sd[8];
+    /* in_place (q36_map_piece): each slot's up and down rows in windows of their own, wu[] and wd[], slots[]
+     * holding its gate rows only; 0: every slot holds gate, up and down. */
+    q36_tensor *wu[8], *wd[8];
+    int in_place;
+} q36_gq_experts;
 int q36_expert_gate_up_gq(q36_tensor *h, q36_tensor *x, q36_tensor *pairs, int first, int n,
                           q36_tensor *const slots[8], int rows, int hidden, int inter, int topk,
                           const q36_gq_experts *t);

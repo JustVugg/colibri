@@ -476,7 +476,7 @@ class MessagesHTTPTest(unittest.TestCase):
 
     def test_adaptive_thinking_keeps_the_models_default(self):
         for arch, flavor, env in (("glm", None, {}), ("glm", None, {"COLI_THINK": "1"}),
-                                  ("qwen36", "qwen38", {}), ("mimo", None, {})):
+                                  ("qwen36", "qwen38", {}), ("mimo", None, {}), ("ergo", None, {})):
             with self.subTest(arch=arch, flavor=flavor, env=env), \
                     patch("openai_server.ARCH", arch), patch("openai_server.CHAT_FLAVOR", flavor), \
                     patch.dict(os.environ, env):
