@@ -190,7 +190,7 @@ static int ink2cc_pf_moe_dev_step(Ink2CuChain *ch, Model *m, const Layer *l, int
 
 /* Keep the owned descriptor even if rebinding it to a new range is refused. */
 static CcBuf *ink2cc_vm_rows_view(CcBuf **owner, CcBuf *base, int off, int rows, size_t width) {
-    CcBuf *v = cc_buf_view(*owner, base, (size_t)off * width * sizeof(float), (size_t)rows * width * sizeof(float));
+    CcBuf *v = cc_ink2_buf_view(*owner, base, (size_t)off * width * sizeof(float), (size_t)rows * width * sizeof(float));
     if (v) *owner = v;
     return v;
 }

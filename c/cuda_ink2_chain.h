@@ -566,7 +566,8 @@ static inline int cc_ink2_discard_l2(CcBuf *buf, size_t byte_off, size_t bytes) 
     return o && o->size >= offsetof(ColiCudaInk2ChainOps, ink2_discard_l2) + sizeof o->ink2_discard_l2 &&
            o->ink2_discard_l2 ? o->ink2_discard_l2(buf, byte_off, bytes) : 1;
 }
-static inline CcBuf *cc_buf_view(CcBuf *view, CcBuf *base, size_t byte_off, size_t bytes) {
+/* cc_ink2_: cuda_chain.h's cc_buf_view (a view over caller-owned device memory) is another call */
+static inline CcBuf *cc_ink2_buf_view(CcBuf *view, CcBuf *base, size_t byte_off, size_t bytes) {
     const ColiCudaInk2ChainOps *o = cc_ink2_ops();
     return o && o->size >= offsetof(ColiCudaInk2ChainOps, buf_view) + sizeof o->buf_view &&
            o->buf_view ? o->buf_view(view, base, byte_off, bytes) : NULL;
