@@ -43,6 +43,7 @@ void cut_ram_gave(void);
 unsigned cut_epoch(void);
 int  cut_dev_table(int layer, uint32_t *entries);
 void cut_dev_count(int layer, int S, int K, const int *idx);
+void cut_dev_count_hist(int layer, int S, int E, const int *cnt);
 void cut_settle(void);
 int  cut_dev_changes(unsigned since, int *slots, int max);
 int  cut_dev_table_hybrid(int layer, uint32_t *entries, VktHostExpert *hx);
@@ -95,6 +96,7 @@ static inline void cut_ram_gave(void){}
 static inline unsigned cut_epoch(void){return 0;}
 static inline int  cut_dev_table(int l,uint32_t *e){(void)l;(void)e;return -1;}
 static inline void cut_dev_count(int l,int S,int K,const int *i){(void)l;(void)S;(void)K;(void)i;}
+static inline void cut_dev_count_hist(int l,int S,int E,const int *c){(void)l;(void)S;(void)E;(void)c;}
 static inline void cut_settle(void){}
 #endif
 #endif

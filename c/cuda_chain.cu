@@ -17,7 +17,7 @@
 #include "backend_cuda.h"
 #include "backend_gpu_compat.h"
 #define COLI_CUDA_CHAIN_NO_WRAPPERS
-#include "cuda_chain.h"
+#include "cuda_ink2_chain.h"   /* includes cuda_chain.h */
 #include "cuda_route.cuh"   /* cc_route_256w_k's picks (cr_route_256w), backend_cuda.cu's router_route_k's too */
 #include <cstdio>
 #include <cstdlib>
@@ -67,7 +67,8 @@ extern "C" void coli_cuda_set_qwen36_mask(int device, unsigned mask);
 extern "C" void coli_cuda_set_l2_fetch(int device, int enabled);
 extern "C" int coli_cuda_qwen36_gemm_seq_async(ColiCudaTensor *, float *, const float *, int, void *, uint64_t);
 
-struct CcBuf { int kind, dev; size_t bytes; float *d; void *h; unsigned long long down_seq; int view; };   /* view: memory the caller owns */
+/* is_view: a view into another CcBuf (cc_free drops the struct only); view: memory the caller owns (buf_view) */
+struct CcBuf { int kind, dev, is_view; size_t bytes; float *d; void *h; unsigned long long down_seq; int view; };
 
 namespace {
 #define CC_UP_MARKS 1024   /* host_up's marks in flight (three a promoted expert) */
@@ -83,6 +84,7 @@ struct CcCtx {
     int f2_b3[2], f2_m3[2], f2_b6[2];   /* the same for its three- and six-warp kernels (12 query heads a kv head), [float16 cache] */
     int f2_w8[2], f2_w8m[2];   /* the eight-warp kernels' (128 rows a block; keys in blocks of 32, of 16), [float16 cache] */
     cudaStream_t stream;
+    const int *ink2_graph_pos;  /* non-null while recording a single-token decode */
     /* side_begin .. side_end: the ops in between on side_st (forked off the frames' stream at side_f), the frames'
      * stream back after them; side_join: the frames' stream waits for them (side_j) */
     cudaStream_t side_st, side_main; cudaEvent_t side_f, side_j; int side_made, side_on, side_pend;
@@ -130,6 +132,10 @@ double cc_now_ms(void) {
  * between them see consecutive counts (cc_matmul: its input unchanged since the last) */
 static std::atomic<unsigned long long> g_cc_seq{0};
 static thread_local unsigned long long t_cc_seq = 0;   /* this thread's last count */
+static int g_ndev = 0;
+static std::atomic<unsigned> g_cc_gen{0};
+static thread_local int t_cc_dev = -1;
+static thread_local unsigned t_cc_gen = 0;
 /* the input of the chain's last matmul on this thread (cc_matmul: its quantization and f16 copy stay for the next) */
 struct CcMmLast { const float *x; int S, I; unsigned long long seq; cudaStream_t st; };
 static thread_local CcMmLast g_mm_last = {nullptr, 0, 0, 0, nullptr};
@@ -144,14 +150,32 @@ enum CcOrdering { CC_ORDERED, CC_OVERLAP_DOWN, CC_FUSE_ROPE };
  * previous readbacks: a host that sees their completion can consume the downloaded data. */
 CcCtx *live(CcCtx *c, CcOrdering order) {
     if (!c || !c->up || c->lost) return nullptr;
-    if (cudaSetDevice(c->device) != cudaSuccess) { c->lost = 1; (void)cudaGetLastError(); return nullptr; }
+    const unsigned gen = g_cc_gen.load(std::memory_order_relaxed);
+    if (!(g_ndev == 1 && t_cc_dev == c->device && t_cc_gen == gen)) {
+        if (cudaSetDevice(c->device) != cudaSuccess) { c->lost = 1; (void)cudaGetLastError(); return nullptr; }
+        t_cc_dev = c->device; t_cc_gen = gen;
+    }
     if (order == CC_ORDERED && c->down_seq != c->down_joined && !cc_join_down(c)) return nullptr;
     if (c->pend_norm && order != CC_FUSE_ROPE && !cc_flush_norm(c)) return nullptr;
     return c;
 }
 CcCtx *live(CcOrdering order = CC_ORDERED) { return live(cur(), order); }
+/* A backend that only returns success/failure cannot tell us why capture failed. Retry
+ * eagerly before marking the chain lost; outside capture the failure is definitive. */
+int cc_backend_failed(CcCtx *c) {
+    if (c->capturing || c->ink2_graph_pos) c->cap_broke = 1;
+    else c->lost = 1;
+    return 0;
+}
 int cc_ok(CcCtx *c, cudaError_t e, const char *what) {
     if (e == cudaSuccess) return 1;
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+    if (c && c->ink2_graph_pos && (e == cudaErrorStreamCaptureUnsupported || e == cudaErrorStreamCaptureInvalidated)) {
+        c->cap_broke = 1;
+        (void)cudaGetLastError();
+        return 0;
+    }
+#endif
     if (c && c->capturing) {   /* graph_end reports it; the caller runs the ops again without a graph */
         std::fprintf(stderr, "[CUDA] chain: %s: %s -- during a graph capture\n", what, cudaGetErrorString(e));
         (void)cudaGetLastError();
@@ -322,6 +346,16 @@ __global__ static void cc_norm_pack_k(const float *__restrict__ x, const float *
         y[yb + i] = x[xb + i] * (pre ? w[wb + i] : wv) * r * p.post;
     }
 }
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+#define cc_shfl_down(v, o) __shfl_down((v), (o), 32)
+#else
+#define cc_shfl_down(v, o) __shfl_down_sync(0xffffffffu, (v), (o), 32)
+#endif
+/* RMSNorm in one pass up to D <= NV * 256 (NV 8: 2048, 12: 3072, Inkling-2's 2304, 16: 4096; NV 0: any D, two
+ * trips): x and the weights in registers, loaded together before the sum, the tid + 256 k order of
+ * shaders/chain_norm.comp and its 256-lane binary tree (the last 32 lanes by shuffles, the same pairs), so the
+ * same bits */
+template <int NV>
 __global__ static void cc_norm_k(const float *__restrict__ x, const float *__restrict__ w, float *__restrict__ y, CcNorm p) {
     COLI_PDL_WAIT();
     __shared__ float red[256];
@@ -334,43 +368,50 @@ __global__ static void cc_norm_k(const float *__restrict__ x, const float *__res
     int tid = threadIdx.x;
     float acc = 0.f;
     const bool pre = (p.flags & 8) != 0, wt = pre || !(p.flags & 2);
-    /* up to 2048 a row: x and the weights in registers, loaded together before the sum (the
-     * weights used to be read after it, a second trip to memory on the step's path); the same
-     * values in the same order, so the same bits */
-    const bool fit = p.D <= 8 * 256;
-    float xv[8], wv8[8];
-    if (fit) {
+    constexpr int NARR = NV > 0 ? NV : 1;
+    float xv[NARR], wv[NARR];
+    (void)wt; (void)xv; (void)wv;   /* NV 0 reads x and w from memory */
+    if constexpr (NV > 0) {
         #pragma unroll
-        for (int k = 0; k < 8; k++) {
+        for (int k = 0; k < NV; k++) {
             const int i = tid + 256 * k;
             xv[k] = i < p.D ? x[xb + i] : 0.f;
-            wv8[k] = wt && i < p.D ? w[wb + i] : 0.f;
+            wv[k] = wt && i < p.D ? w[wb + i] : 0.f;
         }
         #pragma unroll
-        for (int k = 0; k < 8; k++)
-            if (tid + 256 * k < p.D) { float v = pre ? xv[k] * wv8[k] : xv[k]; acc += v * v; }
-    } else
+        for (int k = 0; k < NV; k++)
+            if (tid + 256 * k < p.D) { float v = pre ? xv[k] * wv[k] : xv[k]; acc += v * v; }
+    } else {
         for (int i = tid; i < p.D; i += 256) { float v = pre ? x[xb + i] * w[wb + i] : x[xb + i]; acc += v * v; }
+    }
     red[tid] = acc;
     __syncthreads();
-    for (int off = 128; off > 0; off >>= 1) {
-        if (tid < off) red[tid] += red[tid + off];
-        __syncthreads();
-    }
-    float r = (p.flags & 4) ? 1.f / sqrtf(red[0] + p.eps) : 1.f / sqrtf(red[0] / (float)p.D + p.eps);
-    if (fit) {
+    if (tid < 128) red[tid] += red[tid + 128];
+    __syncthreads();
+    if (tid < 64) red[tid] += red[tid + 64];
+    __syncthreads();
+    if (tid < 32) {
+        float v = red[tid] + red[tid + 32];
         #pragma unroll
-        for (int k = 0; k < 8; k++) {
+        for (int off = 16; off > 0; off >>= 1) v += cc_shfl_down(v, off);
+        if (tid == 0) red[0] = v;
+    }
+    __syncthreads();
+    float r = (p.flags & 4) ? 1.f / sqrtf(red[0] + p.eps) : 1.f / sqrtf(red[0] / (float)p.D + p.eps);
+    if constexpr (NV > 0) {
+        #pragma unroll
+        for (int k = 0; k < NV; k++) {
             const int i = tid + 256 * k;
             if (i >= p.D) continue;
-            float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + wv8[k] : wv8[k]);
-            y[yb + i] = xv[k] * (pre ? wv8[k] : wv) * r * p.post;
+            float wf = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + wv[k] : wv[k]);
+            y[yb + i] = xv[k] * (pre ? wv[k] : wf) * r * p.post;
         }
-    } else
+    } else {
         for (int i = tid; i < p.D; i += 256) {
-            float wv = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + w[wb + i] : w[wb + i]);
-            y[yb + i] = x[xb + i] * (pre ? w[wb + i] : wv) * r * p.post;
+            float wf = (p.flags & 2) ? 1.f : ((p.flags & 1) ? 1.f + w[wb + i] : w[wb + i]);
+            y[yb + i] = x[xb + i] * (pre ? w[wb + i] : wf) * r * p.post;
         }
+    }
 }
 /* cc_norm_k (D <= 2048) then cc_rope_k on the segment it wrote (r: the rope's segments are the norm's), then with F16 each
  * value rounded to float16 (ew's CC_EW_F16): the norm's sums, tree and products, the rope's pairs and the rounding as the
@@ -3806,6 +3847,11 @@ static int cc_init(int device) {
         c->device = device;
     }
     if (cudaSetDevice(device) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    if (g_ndev <= 0) {
+        int nd = 0;
+        if (cudaGetDeviceCount(&nd) == cudaSuccess && nd > 0) g_ndev = nd;
+        else (void)cudaGetLastError();
+    }
     if (!cc_ok(nullptr, cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking), "stream")) return 0;
     if (!cc_ok(nullptr, cudaEventCreateWithFlags(&c->ev, cudaEventDisableTiming), "event")) { cudaStreamDestroy(c->stream); return 0; }
     c->ev_ok = 1; c->up = 1; c->lost = 0; c->in_frame = 0; c->ev_pending = 0;
@@ -3919,6 +3965,7 @@ static void cc_shutdown(void) {
         c->up = 0; c->ev_ok = 0; c->cs_ok = 0;
     }
     g_ncc = 0; g_cur = -1;
+    g_cc_gen.fetch_add(1, std::memory_order_relaxed);
 }
 static int cc_device(int d) {
     int was = g_cur >= 0 ? g_cc[g_cur].device : -1;
@@ -3931,15 +3978,18 @@ static int cc_device_now(void) { return g_cur >= 0 ? g_cc[g_cur].device : -1; }
 /* ---- buffers ---------------------------------------------------------------------- */
 static CcBuf *cc_buf(size_t bytes, int kind) {
     CcCtx *c = live();
-    if (!c || kind < 0 || kind > 2) return nullptr;
+    if (!c || kind < 0 || kind > 3) return nullptr;
     if (!bytes) bytes = 4;
     CcBuf *b = (CcBuf *)std::calloc(1, sizeof *b);
     if (!b) return nullptr;
-    b->kind = kind; b->dev = c->device; b->bytes = bytes;
-    if (kind == CC_DEV) {
+    const bool nozero = (kind == CC_DEV_NOZERO);
+    const int base_kind = nozero ? CC_DEV : kind;
+    b->kind = base_kind; b->dev = c->device; b->bytes = bytes;
+    if (base_kind == CC_DEV) {
         /* zeroed on the chain's stream: a cudaMemset runs on the legacy default stream, which
          * a non-blocking stream does not wait for, and landed after a first write now and then */
-        if (cudaMalloc((void **)&b->d, bytes) != cudaSuccess || cudaMemsetAsync(b->d, 0, bytes, c->stream) != cudaSuccess) {
+        if (cudaMalloc((void **)&b->d, bytes) != cudaSuccess ||
+            (!nozero && cudaMemsetAsync(b->d, 0, bytes, c->stream) != cudaSuccess)) {
             (void)cudaGetLastError();
             if (b->d) cudaFree(b->d);
             std::free(b);
@@ -3970,6 +4020,7 @@ static CcBuf *cc_buf(size_t bytes, int kind) {
 }
 static void cc_free(CcBuf *b) {
     if (!b) return;
+    if (b->is_view) { std::free(b); return; }
     CcCtx *c = ctx_of(b->dev);
     if (c && c->up && cudaSetDevice(c->device) == cudaSuccess) {
         if (c->device_profile) {
@@ -4002,7 +4053,8 @@ static CcBuf *cc_buf_view(void *dev, size_t bytes) {
     return b;
 }
 static int cc_reserve(CcBuf **b, size_t bytes, int kind) {
-    if (*b && (*b)->bytes >= bytes && (*b)->kind == kind) return 1;
+    const int base_kind = (kind == CC_DEV_NOZERO) ? CC_DEV : kind;
+    if (*b && (*b)->bytes >= bytes && (*b)->kind == base_kind) return 1;
     CcBuf *n = cc_buf(bytes, kind);
     if (!n) return 0;
     cc_free(*b);
@@ -4359,8 +4411,7 @@ static int cc_matmul(ColiCudaTensor *t, CcBuf *x, size_t xo, CcBuf *y, size_t yo
             const uint64_t seq = c->in_frame && x->kind == CC_DEV && x != y ? t_cc_seq : 0;
             ok = coli_cuda_qwen36_gemm_seq_async(t, y->d + yo, x->d + xo, S, (void *)c->stream, seq);
         }
-        if (!ok) { c->lost = 1; return 0; }
-        return 1;
+        return ok ? 1 : cc_backend_failed(c);
     }
     /* the input of the last matmul, with no call to the chain between (q, k and v; gate and up): its
      * quantization stays (norm_half's output too: its f16 copy is the GEMM's) */
@@ -4370,7 +4421,7 @@ static int cc_matmul(ColiCudaTensor *t, CcBuf *x, size_t xo, CcBuf *y, size_t yo
     const int ok = coli_cuda_tensor_gemm_async(t, y->d + yo, xp, S, (void *)c->stream);
     coli_cuda_bd_x_same(0);
     last = {xp, S, I, t_cc_seq, c->stream};
-    if (!ok) { if (c->capturing) c->cap_broke = 1; else c->lost = 1; last.x = nullptr; return 0; }
+    if (!ok) { last.x = nullptr; return cc_backend_failed(c); }
     return 1;
 }
 /* cc_norm's warp form with y's f16 copy written beside it into the scratch the backend's next f16 GEMM of y reads
@@ -4569,10 +4620,13 @@ static int cc_norm(CcBuf *x, CcBuf *w, CcBuf *y, const CcNorm *p) {
         if (c->device_profile && ordinary.eps < 0.f) ordinary.eps = -ordinary.eps;
         static int wk = -1;   /* COLI_CUDA_NORM_WARP=0: a block a segment (cc_norm_k) */
         if (wk < 0) { const char *e = getenv("COLI_CUDA_NORM_WARP"); wk = !(e && *e == '0'); }
+        const unsigned g = grid1((size_t)p->nseg, 1);
         if (wk && p->D <= 8 * 256 && p->nseg >= 64)   /* a prompt's many segments; a decode step's few keep 256 threads each */
             coli_launch(cc_norm_wk, grid1((size_t)p->nseg, 8), 256, 0, c->stream, fp(x), fp(w), fpw(y), ordinary, (__half *)nullptr);
-        else
-            coli_launch(cc_norm_k, grid1((size_t)p->nseg, 1), 256, 0, c->stream, fp(x), fp(w), fpw(y), ordinary);
+        else if (p->D <= 8 * 256)  coli_launch(cc_norm_k<8>,  g, 256, 0, c->stream, fp(x), fp(w), fpw(y), ordinary);
+        else if (p->D <= 12 * 256) coli_launch(cc_norm_k<12>, g, 256, 0, c->stream, fp(x), fp(w), fpw(y), ordinary);
+        else if (p->D <= 16 * 256) coli_launch(cc_norm_k<16>, g, 256, 0, c->stream, fp(x), fp(w), fpw(y), ordinary);
+        else                       coli_launch(cc_norm_k<0>,  g, 256, 0, c->stream, fp(x), fp(w), fpw(y), ordinary);
         return launched(c, "norm");
     }
     const bool req_skip_y = p->eps < 0.f;
@@ -5666,9 +5720,9 @@ static int cc_moe_x(CcBuf *tab, CcBuf *x, CcBuf *xq, CcBuf *ids, CcBuf *w, CcBuf
     if ((p->parts & 2) && (!w || !y || (p->h_off >= 0 && !hy))) return 0;
     const int LS = p->lay_S > 0 ? p->lay_S : p->S;
     if (p->lay_S < 0 || p->lay_s0 < 0 || p->lay_s0 > LS - p->S || ((p->parts & 1) && (LS != p->S || p->lay_s0))) return 0;
-    /* CC_INK2_MOE's (the scales' pairs inside the table's buffer; a prompt chunk's rows a GGUF's experts only,
-     * CC_INK2_MOE_ROWS): refused here, not a lost device */
-    if (p->act < 0 || p->act > 1 || p->esc_off < 0 || ((p->act || p->esc_off) && LS > CC_MOE_FRAME_ROWS && p->fmt < 100) ||
+    /* CC_INK2_MOE's (the scales' pairs inside the table's buffer): prompt chunks supported for GGUF experts
+     * (fmt >= 100, CC_INK2_MOE_ROWS) and Inkling-2 grouped MoE (fmt == 4); other formats decode only */
+    if (p->act < 0 || p->act > 1 || p->esc_off < 0 || ((p->act || p->esc_off) && LS > CC_MOE_FRAME_ROWS && p->fmt < 100 && p->fmt != 4) ||
         (p->act == 1 && !(p->act_a > 0.f && p->act_b > 0.f)) ||
         (p->esc_off && (p->esc_off % 8 || p->E < 1 || (size_t)p->esc_off + (size_t)(p->t_off + p->E) * 8 > tab->bytes))) return 0;
     if (LS > CC_MOE_FRAME_ROWS && p->E < 1) return 0;
@@ -5683,15 +5737,13 @@ static int cc_moe_x(CcBuf *tab, CcBuf *x, CcBuf *xq, CcBuf *ids, CcBuf *w, CcBuf
     g_st.ops++;
     if (tiled_experts) {
         if (!coli_cuda_qwen36_moe_async(c->device, (const CcExpert *)fp(tab), fp(x), (const int *)fp(ids), fp(w), fpw(hid),
-                                       fpw(y), fp(hy), p, (void *)c->stream, hid_floats)) {
-            c->lost = 1; return 0;
-        }
+                                       fpw(y), fp(hy), p, (void *)c->stream, hid_floats)) return cc_backend_failed(c);
         return 1;
     }
     if (!(xq && (p->parts & 1) ? coli_cuda_moe_xq_async(c->device, (const CcExpert *)fp(tab), fp(x), (const void *)fp(xq), (const int *)fp(ids), fp(w),
                                                         fpw(hid), fpw(y), fp(hy), p, (void *)c->stream)
                                : coli_cuda_moe_async(c->device, (const CcExpert *)fp(tab), fp(x), (const int *)fp(ids), fp(w), fpw(hid), fpw(y), fp(hy), p,
-                                                     (void *)c->stream))) { c->lost = 1; return 0; }
+                                                     (void *)c->stream))) return cc_backend_failed(c);
     return 1;
 }
 /* a hyper-connection read's up projection and mix (coli_cuda_tensor_gemm_hcmix_async): -1 not taken */
@@ -6603,7 +6655,7 @@ static int cc_preload(void) {
     return 1;
 #else
     cudaFuncAttributes fa;
-    const int own = cudaFuncGetAttributes(&fa, (const void *)cc_norm_k) == cudaSuccess;
+    const int own = cudaFuncGetAttributes(&fa, (const void *)cc_norm_k<8>) == cudaSuccess;
     (void)cudaGetLastError();
     return own && coli_cuda_load_module();
 #endif
@@ -6612,6 +6664,11 @@ static int cc_preload(void) {
 #include "cuda_glm53c.cuh"  /* GLM-5.3's layer ops */
 #include "cuda_k3c.cuh"     /* Kimi K3's residual mix and activation */
 /* COLI_CUDA_RELATTN_SPLIT=0: a decode step's Inkling-2 attention a block a (head, row) (cuda_inkc.cuh) */
+static int cc_relattn_flash_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_CUDA_RELATTN_FLASH"); on = !(e && *e == '0'); }
+    return on;
+}
 static int cc_relattn_split(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_RELATTN_SPLIT"); on = !(e && *e == '0'); }
@@ -6638,7 +6695,7 @@ static int g_cc_rel16;       /* Inkling's rings in float16 (cuda_inkc.cuh, relat
 #if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
 static int cc_graph_begin(void) {
     CcCtx *c = live();
-    if (!c || c->capturing) return 0;
+    if (!c || c->capturing || c->ink2_graph_pos) return 0;
     if (cudaStreamBeginCapture(c->stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
         (void)cudaGetLastError();
         return 0;
@@ -6668,7 +6725,7 @@ static void *cc_graph_end(int *broke) {
 }
 static int cc_graph_launch(void *g) {
     CcCtx *c = live();
-    if (!c || !g || c->capturing) return 0;
+    if (!c || !g || c->capturing || c->ink2_graph_pos) return 0;
     return cc_ok(c, cudaGraphLaunch((cudaGraphExec_t)g, c->stream), "graph launch");
 }
 static void cc_graph_free(void *g) {
@@ -6686,50 +6743,66 @@ static const void *cc_graph_scratch(void) { return nullptr; }
 #define CC_GRAPH_OPS nullptr, nullptr, nullptr, nullptr, nullptr
 #endif
 
-static int cc_ink2_caps_(void) { return CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS; }
+static int cc_ink2_caps_(void) {
+    int caps = CC_INK2_MOE | CC_INK2_LOOPGATE | CC_INK2_MOE_ROWS | CC_INK2_SNAP;
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+    CcCtx *c = live();
+    if (c && c->major < 8) caps |= CC_INK2_NO_Q8_PF;   /* same gate as cc_relattn_q8_packed */
+#endif
+    return caps;
+}
+
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+static int cc_ink2_l4_caps_(void) {
+    return CC_INK2_L4_MOE | CC_INK2_L4_LOOPGATE | CC_INK2_L4_PREFILL_MOE | CC_INK2_L4_FUSIONS | CC_INK2_L4_DEC_ROW |
+           CC_INK2_L4_PF_DEV_ROUTE | CC_INK2_L4_PF_PROJ | CC_INK2_L4_PF_BF16 | CC_INK2_L4_PF_CONV_KV | CC_INK2_L4_PF_MOE_TILES | CC_INK2_L4_PF_VISIT_MAJOR |
+           CC_INK2_L4_MOE_ROWS | (cc_ink2_l4_s1() ? CC_INK2_L4_S1_FUSIONS : 0);
+}
+#endif
+#define CC_CHAIN_PREFIX(relattn_op, mix_op, caps_op) \
+    cc_init, cc_ready, cc_lost_, cc_shutdown, cc_device, cc_device_now, \
+    cc_buf, cc_free, cc_reserve, cc_ptr, cc_bytes, \
+    cc_begin, cc_submit, cc_finish, \
+    cc_copy, cc_zero, cc_copy_regions, cc_write, cc_read, \
+    cc_matmul, cc_norm, cc_rope, cc_attn, cc_dnconv, cc_dnrec, cc_ew, \
+    cc_stats, \
+    cc_qsa, cc_ple, \
+    cc_route, cc_moe, cc_signal, cc_wait_host, coli_cuda_tensor_dev, \
+    cc_fetch, cc_fetch_wait, cc_fetch_done, cc_dev_addr, \
+    cc_moe_stage_op, cc_host_up, cc_host_up_done, \
+    cc_attn_w, \
+    cc_muse, \
+    cc_attn_w2, \
+    cc_kv16, \
+    cc_rope_f16, \
+    cc_pick, \
+    cc_matmul_rows, \
+    cc_kvh, \
+    cc_attn_h, \
+    cc_attn_wh, \
+    cc_copy_regions_h, \
+    cc_enc_norm, cc_enc_bias, cc_enc_geglu, cc_enc_rope, cc_enc_addrow, cc_enc_attn, cc_enc_rel, \
+    cc_lfm3, \
+    cc_matmul_glu, \
+    cc_addnorm, \
+    cc_pick_rows, \
+    cc_host_up_n, \
+    cc_preload, \
+    cc_moe_cols, \
+    cc_matmul_hcmix, \
+    cc_mhc, cc_ds_attn, cc_ds_rope, cc_ds_compress, cc_ds_score, cc_ds_cand, cc_ds_topk, cc_ds_engram, \
+    cc_kda_conv, cc_kda_rec, \
+    cc_mla_core, cc_mla_rope, cc_mla_lnorm, cc_mla_hgemv, cc_dsa_pool_keys, cc_dsa_pool_select, cc_dsa_select, cc_mla_hgemv_q8, \
+    cc_ares_mix, cc_situ, \
+    cc_dflash, cc_dfconv, cc_dftopk, cc_dftap, \
+    cc_wait_host_if, \
+    cc_sconv, relattn_op, mix_op, cc_ink2_clip, cc_ink2_dconv, \
+    cc_fetch_at, cc_fetch_wait_at, cc_fetch_done_at, \
+    caps_op, \
+    cc_ew_norm, cc_matmul_swiglu, cc_select_qwen36_profile, cc_set_kernel_mask_, cc_swiglu_pair_codes, \
+    cc_probe_qwen36_profile_
 static const ColiCudaChainOps g_cc_ops = {
-    sizeof(ColiCudaChainOps),
-    cc_init, cc_ready, cc_lost_, cc_shutdown, cc_device, cc_device_now,
-    cc_buf, cc_free, cc_reserve, cc_ptr, cc_bytes,
-    cc_begin, cc_submit, cc_finish,
-    cc_copy, cc_zero, cc_copy_regions, cc_write, cc_read,
-    cc_matmul, cc_norm, cc_rope, cc_attn, cc_dnconv, cc_dnrec, cc_ew,
-    cc_stats,
-    cc_qsa, cc_ple,
-    cc_route, cc_moe, cc_signal, cc_wait_host, coli_cuda_tensor_dev,
-    cc_fetch, cc_fetch_wait, cc_fetch_done, cc_dev_addr,
-    cc_moe_stage_op, cc_host_up, cc_host_up_done,
-    cc_attn_w,
-    cc_muse,
-    cc_attn_w2,
-    cc_kv16,
-    cc_rope_f16,
-    cc_pick,
-    cc_matmul_rows,
-    cc_kvh,
-    cc_attn_h,
-    cc_attn_wh,
-    cc_copy_regions_h,
-    cc_enc_norm, cc_enc_bias, cc_enc_geglu, cc_enc_rope, cc_enc_addrow, cc_enc_attn, cc_enc_rel,
-    cc_lfm3,
-    cc_matmul_glu,
-    cc_addnorm,
-    cc_pick_rows,
-    cc_host_up_n,
-    cc_preload,
-    cc_moe_cols,
-    cc_matmul_hcmix,
-    cc_mhc, cc_ds_attn, cc_ds_rope, cc_ds_compress, cc_ds_score, cc_ds_cand, cc_ds_topk, cc_ds_engram,
-    cc_kda_conv, cc_kda_rec,
-    cc_mla_core, cc_mla_rope, cc_mla_lnorm, cc_mla_hgemv, cc_dsa_pool_keys, cc_dsa_pool_select, cc_dsa_select, cc_mla_hgemv_q8,
-    cc_ares_mix, cc_situ,
-    cc_dflash, cc_dfconv, cc_dftopk, cc_dftap,
-    cc_wait_host_if,
-    cc_sconv, cc_relattn, cc_ink2_mix, cc_ink2_clip, cc_ink2_dconv,
-    cc_fetch_at, cc_fetch_wait_at, cc_fetch_done_at,
-    cc_ink2_caps_,
-    cc_ew_norm, cc_matmul_swiglu, cc_select_qwen36_profile, cc_set_kernel_mask_, cc_swiglu_pair_codes,
-    cc_probe_qwen36_profile_,
+    sizeof(ColiCudaChainOps), CC_CHAIN_PREFIX(cc_relattn, cc_ink2_mix, cc_ink2_caps_),
     CC_GRAPH_OPS,
     cc_relattn_pb, cc_ink2_kv_put,
     cc_relattn_kv16_set,
@@ -6755,5 +6828,92 @@ static const ColiCudaChainOps g_cc_ops = {
     cc_kv_store,
     cc_router_route,
     cc_moe_xq,
+    cc_sconv_mux, cc_ink2_dconv_mux, cc_relattn_q8, cc_ink2_kv_put_q8, cc_ink2_softcap,
+    cc_sconv_packed, cc_ink2_dconv_packed, cc_relattn_q8_packed, cc_ink2_kv_put_q8_packed,
+    cc_ink2_rnn_gate, cc_ink2_rnn_out,
 };
 extern "C" const ColiCudaChainOps *coli_cuda_chain_ops(void) { return &g_cc_ops; }
+
+/* ROCm serves Inkling through the public table; it has no private NVIDIA kernels. */
+#if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
+static const ColiCudaInk2ChainOps g_ink2_ops = {
+    sizeof(ColiCudaInk2ChainOps), CC_CHAIN_PREFIX(cc_ink2_l4_relattn, cc_ink2_l4_mix, cc_ink2_l4_caps_),
+    cc_ink2_prefill_moe,
+    cc_ink2_prewarm,
+    cc_ink2_loopgate,
+    cc_ink2_sconv_fused,
+    cc_ink2_dconv_pf,
+    cc_ink2_kv_scatter,
+    cc_ink2_norm_multi,
+    cc_ink2_qkrv_prep,
+    cc_ink2_mix_multi,
+    cc_relattn_gated,
+    cc_ink2_mix_norm,
+    cc_ink2_mix_multi_norm,
+    cc_ink2_route_128,
+    cc_ink2_qkrvag_s1,
+    cc_ink2_mix_norm_q8,
+    cc_ink2_mix_multi_norm_q8,
+    cc_ink2_norm_multi_q8,
+    cc_ink2_relattn_s1,
+    cc_ink2_q8_s1_preq,
+    cc_ink2_qkrvag_s1_preq,
+    cc_ink2_moe_s1_preq,
+    cc_ink2_pf_route_dev,
+    cc_ink2_qkrvag_pf,
+    cc_ink2_loopgate_pf,
+    cc_ink2_f32_gemm_pf,
+    cc_ink2_moe_sum_join_s1,
+    cc_ink2_conv_qkrv_s1,
+    cc_ink2_norm_gate_s1,
+    cc_ink2_f32_bf16_prep,
+    cc_ink2_embd_q8,
+    cc_ink2_mix_rms,
+    cc_ink2_mix_multi_rms,
+    cc_ink2_loop_prep_pf,
+    cc_ink2_loopgate_prep_pf,
+    cc_ink2_sconv_pf_1l,
+    cc_ink2_kv_sconv_prep_pf,
+    cc_ink2_kv_dconv_prep_pf,
+    cc_ink2_qr_clip_pf,
+    cc_ink2_relattn_pf,
+    cc_ink2_kv_ring_merge,
+    cc_ink2_expert_repack_,
+    cc_ink2_discard_l2_,
+    cc_buf_view_,
+    cc_ink2_pf_route_win_,
+    cc_ink2_prefill_moe_vm_prep_,
+    cc_ink2_prefill_moe_vm_scatter_,
+    cc_ink2_dense_q8_repack_,
+    cc_relattn_kv16_set,
+    cc_ink2_kv_sconv_prep_pf_h_,
+    cc_ink2_kv_dconv_prep_pf_h_,
+    cc_ink2_f32_to_f16_,
+    cc_ink2_prefill_moe_vm_scatter_sconv_,
+    cc_ink2_relattn_qr_pf,
+    cc_ink2_qkrvag_f16x_ok_,
+    cc_ink2_qkrvag_f16x_pf_,
+    cc_ink2_q8_f16x_ok_,
+    cc_ink2_q8_gemm_f16x_pf_,
+    cc_ink2_relattn_qr_f16o_pf,
+    cc_ink2_mix_norm_f16,
+    cc_ink2_mix_multi_norm_f16,
+    cc_ink2_norm_multi_f16,
+    cc_ink2_discard_l2_3_,
+    cc_ink2_norm_multi_r,
+    cc_ink2_f32_gemm_norm_pf,
+    cc_ink2_pf_router_fused_,
+    cc_ink2_f32_gemm_norm3_pf,
+    cc_ink2_vm_arena_view_,
+    cc_ink2_relattn_batch_pf_,
+    cc_ink2_graph_begin_, cc_ink2_graph_end_, cc_ink2_graph_launch_, cc_ink2_graph_free_,
+    cc_ink2_loopgate3, cc_ink2_sconv_fused_kvs, cc_ink2_mix_pair, cc_ink2_conv_qkrv_sink_s1, cc_ink2_f32_gemv_pair,
+    cc_ink2_device_profile_,
+};
+extern "C" const ColiCudaInk2ChainOps *coli_cuda_ink2_chain_ops(uint32_t version) {
+    return version == CC_INK2_CHAIN_VERSION ? &g_ink2_ops : nullptr;
+}
+#else
+extern "C" const ColiCudaInk2ChainOps *coli_cuda_ink2_chain_ops(uint32_t) { return nullptr; }
+#endif
+#undef CC_CHAIN_PREFIX
