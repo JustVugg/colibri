@@ -1499,6 +1499,10 @@ memInfo.free:                     23.50 GB (97%)
         self.assertEqual(environment_for_plan(plan, {"CUDA_EXPERT_GB": "6"})["CUDA_EXPERT_GB"], "6")   # and where it shares memory
         # DeepSeek V4 on a shared pool that holds every expert: its RAM cache at its least (the engine preloads the
         # experts onto the device through it); on a card of its own, or with experts left off the card, its own size
+        mm = dict(plan, model=dict(plan["model"], family_id="mimo"))   # MiMo on CUDA: int8 dense, the chain's form
+        self.assertEqual(environment_for_plan(mm)["MIMO_DENSE_BITS"], "8")
+        self.assertEqual(environment_for_plan(mm, {"MIMO_DENSE_BITS": "0"})["MIMO_DENSE_BITS"], "0")
+        self.assertNotIn("MIMO_DENSE_BITS", environment_for_plan(mm, cuda_enabled=False))
         ds = dict(plan, model=dict(plan["model"], family_id="deepseek_v4"))
         self.assertEqual(environment_for_plan(ds)["COLI_V4_EXPERT_SLOTS"], "22")
         self.assertEqual(environment_for_plan(ds)["COLI_CUDA_MOE_BATCH"], "1")

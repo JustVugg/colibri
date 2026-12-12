@@ -4283,6 +4283,11 @@ def environment_for_plan(plan, env=None, cuda_enabled=True):
         return result
 
     result.setdefault("COLI_CUDA", "1")
+    # MiMo on CUDA: the dense matrices in int8 (MIMO_DENSE_BITS=8), the form the CUDA dense part and its chain multiply; the
+    # official checkpoint's FP8 left them and the chain on the CPU (MiMo-V2.6-Flash on a GB10: 1.6-1.9 -> 3.8-5.0 tok/s).
+    # A GGUF's blocks go up as they are whatever it says.
+    if plan.get("model", {}).get("family_id") == "mimo" and result.get("COLI_CUDA") == "1":
+        result.setdefault("MIMO_DENSE_BITS", "8")
     # DeepSeek V4 on a shared pool that holds every routed expert: the engine preloads them onto the device (its
     # resident mirrors), each read through its RAM cache, which then keeps its size beside them: 37.5 GB beside DeepSeek
     # V4 Flash REAP's 76 GB on a GB10, 1.8 GB of the memory left. The cache at its least instead (the 16 pinned
