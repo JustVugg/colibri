@@ -128,6 +128,7 @@ the model's MTP head, a DFlash2 drafter, or the n-gram lookup (no draft model).
 | MiMo-V2.6-Flash FP8 (official, streamed; int8 dense) | none | 6.8 | 4.7 | 19 |
 | DeepSeek V4 Flash REAP 150B (fp4 experts, all on the card) | none | 4.7 | 4.7 | 22 |
 | DeepSeek V4 Flash (167 GB, streamed) | none | 3.2-3.6 | 2.5-3.3 | |
+| GLM-5.3 int4-g64 (744B, 419 GB, streamed) | none | 0.4-0.6 | 0.4-0.5 | |
 
 DFlash2 drafters (`COLI_DFLASH=<dir>`): RadixArk/Qwen4-35B-A3B-Dflash2,
 z-lab/Qwen3.8-27B-DFlash2, incoai/Qwen3.8-Flash-Next-DFlash2. They gain most on code;
@@ -171,6 +172,18 @@ DeepSeek V4 Flash REAP holds all of its 5,676 experts on the card (76 GB, loaded
 and a prompt's MoE runs in batches on them; its attention still runs on the CPU, which is
 where its decode and prompt time go. The full V4 Flash (167 GB) streams the experts that
 do not fit and is slower again.
+
+GLM-5.3 (744B, the catalog's int4-g64 container, 419 GB) runs on a 121 GB Spark from its NVMe:
+about 8 GB of experts a token come from the disk (57-86% of the routed experts are in memory),
+and the decode is the disk's. The plan sets colibri.c's expert reads to O_DIRECT, piped,
+prefetched and queued on io_uring with 32 readers where the GPU shares the host's memory and
+the disk is the bottleneck: buffered reads gave 0.6 GB/s and about 20 s a token cold, these
+2.2-3.8 GB/s, a 12-token prompt 44 -> 15 s and the decode 0.3 -> 0.4-0.6 tok/s. The GGUF of
+the same model (unsloth's UD-IQ1_S, 217 GB) runs on the CUDA chain with experts a third the
+size.
+
+The setup's catalog lists the GGUFs measured here beside the official checkpoints (never the
+setup's own pick): `deepseek-v4-flash-q2`, `glm-5.3-flash-iq2` and `mimo-v2.6-flash-iq2`.
 
 Qwen-Image-2.1 on the CUDA chain, 8 steps of the Turbo checkpoint or 30 of the base one:
 0.66 s a step at 512x512 and 2.83 s at 1024x1024, the VAE 1.8 s and 4.4-5.1 s, the

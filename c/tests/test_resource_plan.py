@@ -225,6 +225,23 @@ class ResourcePlanTest(unittest.TestCase):
                 with self.subTest(engine_group=group, case=case[:2]):
                     self.assertEqual(_auto_tune(*case, False, engine_group=group), {})
 
+    def test_unified_memory_streaming_reads_direct_and_queued(self):
+        """A GPU that shares the host's memory, the model streamed from the disk: colibri.c's
+        expert reads O_DIRECT, piped, prefetched and on io_uring (GLM-5.3 on a GB10); a
+        discrete card or a model in memory keeps the generic knobs."""
+        from resource_plan import _auto_tune
+
+        gpu = [{"index": 0, "name": "NVIDIA GB10", "total_bytes": 128 * GB,
+                "free_bytes": 120 * GB}]
+        want = {"DIRECT": "1", "PIPE": "1", "PILOT_REAL": "1", "URING": "1", "PIPE_WORKERS": "32"}
+        tune = _auto_tune("disk", 0.60, gpu, 1, False, engine_group="colibri-core", unified=True)
+        self.assertEqual({k: tune[k]["value"] for k in want}, want)
+        discrete = _auto_tune("disk", 0.60, gpu, 1, False, engine_group="colibri-core", unified=False)
+        self.assertFalse(set(want) & set(discrete))
+        resident = _auto_tune("compute", 1.0, gpu, 1, False, engine_group="colibri-core", unified=True)
+        self.assertFalse(set(want) & set(resident))
+        self.assertEqual(_auto_tune("disk", 0.60, gpu, 1, False, engine_group="glm53", unified=True), {})
+
     def test_v41_gateway_sizes_cap_from_ram_without_auto_tier(self):
         from openai_server import cap_for_arch
 

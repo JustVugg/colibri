@@ -3649,7 +3649,7 @@ def cpu_socket_count():
 
 
 def _auto_tune(bottleneck_class, projected_hit, gpus, cpu_sockets, plan_has_metal,
-               engine_group=None):
+               engine_group=None, unified=False):
     """Derive tuning knobs from the bottleneck classification."""
     tune = {}
     has_gpu = bool(gpus)
@@ -3691,6 +3691,18 @@ def _auto_tune(bottleneck_class, projected_hit, gpus, cpu_sockets, plan_has_meta
     elif not has_gpu and bottleneck_class == "disk":
         tune["PIPE"] = {"value": "1",
                         "reason": "overlap disk reads with resident expert compute"}
+    # A GPU that shares the host's memory (a GB10) streaming from its NVMe: the expert reads
+    # O_DIRECT and queued (the Windows launcher's defaults, plus io_uring's queue). GLM-5.3
+    # int4-g64 (419 GB) on a DGX Spark: buffered reads 0.6 GB/s, ~20 s a token cold; these
+    # 2.2-3.8 GB/s, a 12-token prompt 44 -> 15 s, decode 0.3 -> 0.5 tok/s.
+    if has_gpu and unified and bottleneck_class == "disk":
+        for key, value, reason in (
+                ("DIRECT", "1", "unified-memory GPU streaming from NVMe: O_DIRECT expert reads"),
+                ("PIPE", "1", "overlap disk reads with expert compute"),
+                ("PILOT_REAL", "1", "real cross-layer prefetch loads"),
+                ("URING", "1", "queued expert reads (io_uring)"),
+                ("PIPE_WORKERS", "32", "queue depth for the NVMe")):
+            tune[key] = {"value": value, "reason": reason}
 
     # NUMA: selective interleave for GPU hosts, blanket hint for CPU-only
     if cpu_sockets > 1 and has_gpu:
@@ -4196,7 +4208,7 @@ def build_plan(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0,
 
     tune = _auto_tune(bottleneck_class, projected_hit, planning_gpus, cpu_sockets,
                       plan_has_metal=False,
-                      engine_group=resolved.descriptor.engine_group)
+                      engine_group=resolved.descriptor.engine_group, unified=unified)
     # DRAFT/PIPE/PIN/NUMA stay colibri.c-only (#1585). These two are the
     # opposite leftover: the engines that size the expert LRU from their own
     # *EXPERT_GB variable, which RAM_GB does not set.
