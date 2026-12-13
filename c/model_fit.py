@@ -43,6 +43,15 @@ CPU_EFF = 0.8
 #: as fast as D's (35 GB/s), and Inkling-2-Mini UD-IQ2_XXS decodes there at 2.5-3.1 tok/s against
 #: 8.4 on D: the estimate from the RAM alone said 11.1.
 CPU_PACE_GBS = 900.0
+#: Windows: its C library's memchr (the UCRT's) is not the one glibc picks by the CPU's vector units, so
+#: the scan above reads a fraction of the cores' work there (a Ryzen 7 8745HS: 176-178 GB/s, 947-993
+#: under WSL on the same machine, #3395). There the same processes run CPython's own bytes.isascii, the
+#: same code on every system, and its rate becomes memchr's by the ratio measured where memchr is
+#: glibc's, by the vector units the CPU has: an i7-1355U (AVX2) 407-410 GB/s under WSL against 89-91
+#: with isascii on Windows (4.5); a Ryzen 7 PRO 8700GE (AVX-512) 908-913 and 139 with isascii, both
+#: under Linux (6.6), times the 1.12 the i7-1355U's isascii loses on Windows (7.3); a GB10's Arm cores
+#: 869 and 264 under Linux (3.3). A CPU without AVX2 keeps memchr, which is as wide there.
+WIN_ASCII_TO_FIND = {"avx512": 7.3, "avx2": 4.5, "arm64": 3.3}
 #: An integrated GPU reads the same RAM: what it changes is the compute. Measured on a Radeon 780M
 #: against its Ryzen 7 PRO 8700GE (docs/vulkan.md): decode on the GPU over decode on the CPU, for
 #: that GPU only (another integrated one is estimated as its CPU).
@@ -144,13 +153,15 @@ def driver_gbs(device):
 _CHILD = r'''
 import sys, time
 n, secs = int(sys.argv[1]), float(sys.argv[2])
+ascii_ = len(sys.argv) > 3 and sys.argv[3] == "ascii"
 buf = b"\x02" * n          # written: a page the system has not handed out reads as a cached zero
-buf.find(b"\x01")
+scan = buf.isascii if ascii_ else (lambda: buf.find(b"\x01"))
+scan()
 print("ready", flush=True)
 sys.stdin.readline()
 done, t0 = 0, time.perf_counter()
 while time.perf_counter() - t0 < secs:
-    buf.find(b"\x01")      # memchr over the whole buffer: no byte matches
+    scan()                  # the whole buffer: memchr finds no byte, isascii reads every word
     done += n
 print(done / (time.perf_counter() - t0), flush=True)
 '''
@@ -167,23 +178,50 @@ def measure_ram_bandwidth(cpus=None, avail_bytes=None, mb=128, seconds=0.6, runs
     return _scan_gbs(mb << 20, procs, seconds, runs)
 
 
+def _win_vector_class():
+    """A Windows machine's vector units as the system reports them: "avx512", "avx2", "arm64", or
+    None (none of those, or not Windows)."""
+    if os.name != "nt":
+        return None
+    import platform
+    if platform.machine().upper() in ("ARM64", "AARCH64"):
+        return "arm64"
+    try:
+        import ctypes
+        present = ctypes.windll.kernel32.IsProcessorFeaturePresent
+        if present(41):        # PF_AVX512F_INSTRUCTIONS_AVAILABLE
+            return "avx512"
+        if present(40):        # PF_AVX2_INSTRUCTIONS_AVAILABLE
+            return "avx2"
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
 def measure_cpu_gbs(cpus=None, kib=192, seconds=0.6, runs=2):
     """The cores' vector work in GB/s, the best of `runs`: the RAM probe's memchr over `kib` KiB
     a process, a buffer its L2 keeps, every logical CPU at once. It counts what a decode on the
     CPU needs past the RAM: the cores, their vector width, the clock the power limit leaves (see
-    CPU_PACE_GBS). None if it cannot run."""
-    return _scan_gbs(kib << 10, cpus or os.cpu_count() or 2, seconds, runs)
+    CPU_PACE_GBS). On Windows bytes.isascii's rate in memchr's terms (WIN_ASCII_TO_FIND). None if
+    it cannot run."""
+    procs = cpus or os.cpu_count() or 2
+    vec = _win_vector_class()
+    if vec:
+        gbs = _scan_gbs(kib << 10, procs, seconds, runs, "ascii")
+        return round(gbs * WIN_ASCII_TO_FIND[vec], 1) if gbs else None
+    return _scan_gbs(kib << 10, procs, seconds, runs)
 
 
-def _scan_gbs(nbytes, procs, seconds, runs):
-    """`procs` processes, each scanning its own `nbytes` with memchr for `seconds`, started
-    together: the bytes they read a second in GB/s, the best of `runs`; None if none ran."""
+def _scan_gbs(nbytes, procs, seconds, runs, kernel="find"):
+    """`procs` processes, each scanning its own `nbytes` for `seconds` (kernel "find": memchr;
+    "ascii": CPython's own bytes.isascii), started together: the bytes they read a second in GB/s,
+    the best of `runs`; None if none ran."""
     best = None
     for _ in range(runs):
         children = []
         try:
             for _ in range(procs):
-                children.append(subprocess.Popen([sys.executable, "-c", _CHILD, str(nbytes), str(seconds)],
+                children.append(subprocess.Popen([sys.executable, "-c", _CHILD, str(nbytes), str(seconds), kernel],
                                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
             for c in children:
                 if (c.stdout.readline() or "").strip() != "ready":
