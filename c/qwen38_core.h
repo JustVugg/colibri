@@ -296,6 +296,7 @@ typedef struct {
     Q38Kv **K, **V;                    /* halves or floats (Q38Kv, q38_kv16) */
     float **IK;
     int kv_len, kv_cap, max_t;
+    struct Q38IndexCache *index_cache;
     kv_prefix kvp; /* token identity of the live attention rows, not a snapshot */
     st_tensor *ple_parts[Q38_MAX_PLE_PARTS];
     char ple_part_names[Q38_MAX_PLE_PARTS][320];
@@ -4213,6 +4214,8 @@ static int q38_block_desc(const void *aa,const void *bb){
     if(a->score>b->score)return -1;if(a->score<b->score)return 1;return a->block-b->block;
 }
 
+#include "qwen38_qsa.h"
+
 /* K and V rounded to float16 where they are made (kv16.h): the CPU's rows here, the CUDA and
  * Vulkan chains' (CC_EW_F16, VKC_EW_F16), so every backend holds the same values; the host's
  * caches keep them as floats and the CUDA chain's mirrors as halves (cc_attn_h: half the device
@@ -4300,6 +4303,7 @@ static void q38_attn_core(Model *m,Layer *l,int layer,int S,int pos_base,float *
     if(maxblocks&&!rank){fprintf(stderr,"OOM QSA block ranking\n");exit(1);}
     /* the rows share one conversation's IK unless multiplexed: then the blocks by row */
     const int shared_ik=!mr;
+    Q38IndexCache *cache=q38_index_prepare(m,layer,pos_base,S,!shared_ik,maxblocks);
     const int items=shared_ik?maxblocks:S*maxblocks;
     #pragma omp parallel
     {
@@ -4308,9 +4312,14 @@ static void q38_attn_core(Model *m,Layer *l,int layer,int S,int pos_base,float *
         for(int it=0;it<items;it++){
             const int b=shared_ik?it:it%maxblocks,s0=shared_ik?0:it/maxblocks,s1=shared_ik?S:s0+1;
             if(!shared_ik&&b>=nblk[s0])continue;
-            const float *IKl=mr?mr[s0].seq->IK[layer]:m->IK[layer];
-            memset(pool,0,(size_t)ID*sizeof(float));for(int r=0;r<R;r++){const float *raw=IKl+(int64_t)(b*R+r)*ID;for(int d=0;d<ID;d++)pool[d]+=raw[d]/R;}
-            q38_rms0(pool,pool,l->idx_kn,ID,c->eps);q38_rope_pos(m,pool,ID,c->rotary_dim,b*R,theta);   /* the block's first row's position (transformers' group-start M-RoPE) */
+            float *key=cache?cache->keys+(size_t)b*ID:NULL;
+            if(cache && b<cache->valid)memcpy(pool,key,(size_t)ID*sizeof(float));
+            else {
+                const float *IKl=mr?mr[s0].seq->IK[layer]:m->IK[layer];
+                memset(pool,0,(size_t)ID*sizeof(float));for(int r=0;r<R;r++){const float *raw=IKl+(int64_t)(b*R+r)*ID;for(int d=0;d<ID;d++)pool[d]+=raw[d]/R;}
+                q38_rms0(pool,pool,l->idx_kn,ID,c->eps);q38_rope_pos(m,pool,ID,c->rotary_dim,b*R,theta);   /* the block's first row's position (transformers' group-start M-RoPE) */
+                if(key)memcpy(key,pool,(size_t)ID*sizeof(float));
+            }
             for(int s=s0;s<s1;s++){
                 if(b>=nblk[s])continue;
                 const float *qs=qidx+(int64_t)s*IQ*ID;
@@ -4324,12 +4333,14 @@ static void q38_attn_core(Model *m,Layer *l,int layer,int S,int pos_base,float *
             int pos=mr?mr[s].pos:pos_base+s,visible=pos+1,blocks=nblk[s],tail=blocks*R;
             int take=blocks<c->idx_budget/R?blocks:c->idx_budget/R,n=0;
             Q38Block *rk=rank+(int64_t)s*maxblocks;int *sel=selected+(int64_t)s*maxsel;
-            if(blocks)qsort(rk,(size_t)blocks,sizeof(Q38Block),q38_block_desc);
+            if(cache)q38_index_select(rk,blocks,take);
+            else if(blocks)qsort(rk,(size_t)blocks,sizeof(Q38Block),q38_block_desc);
             for(int z=0;z<take;z++)for(int r=0;r<R;r++)sel[n++]=rk[z].block*R+r;
             for(int t=tail;t<visible;t++)sel[n++]=t;
             nsel[s]=n;
         }
     }
+    if(cache)cache->valid=maxblocks;
     double index_dt=now_s()-qsa_started;qsa_started=now_s();
     /* C by (row, KV head): the query heads that share a KV head read its selected K and V rows
      * once between them, not once each (Qwen3.8: 24 heads over 2 KV heads, so every row was
