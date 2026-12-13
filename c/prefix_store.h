@@ -361,6 +361,9 @@ static inline int coli_ps_save(ColiPrefixStore *s, const int *ids, int P, const 
         cur = b; key = k;
     }
     coli_ps_touch_root(s, cur, d, ids, P);   /* before anything is evicted for this save */
+    /* the new blocks' rows are copied after the books, on the team: a block at a time, each into fresh pages, a
+     * 10.6K-token prompt's 41 blocks (300 MB of Qwen4's rows) held the next request back 86 ms */
+    int *nb_b = (int *)malloc((size_t)(nd - d > 0 ? nd - d : 1) * sizeof(int) * 2), nnb = 0;
     for (; d < nd; d++) {   /* the rest, new: past a new block nothing is stored */
         const int *tk = ids + (size_t)d * B;
         uint64_t k = coli_ps_key(key, tk, B);
@@ -384,12 +387,18 @@ static inline int coli_ps_save(ColiPrefixStore *s, const int *ids, int P, const 
         x->tok = (int *)malloc((size_t)B * sizeof(int)); x->rows = malloc(bb);
         if (!x->tok || !x->rows) { free(x->tok); free(x->rows); memset(x, 0, sizeof *x); ok = 0; break; }
         memcpy(x->tok, tk, (size_t)B * sizeof(int));
-        coli_ps_rows(parts, nparts, d * B, B, (char *)x->rows, 1);
+        if (nb_b) { nb_b[2 * nnb] = b; nb_b[2 * nnb + 1] = d; nnb++; }
+        else coli_ps_rows(parts, nparts, d * B, B, (char *)x->rows, 1);
         x->parent = cur; x->key = k; x->bytes = bb + (size_t)B * sizeof(int); x->live = 1; x->used = s->tick;
         if (cur >= 0) s->blk[cur].refs++;
         s->bytes += x->bytes; s->blocks_new++; added++;
         coli_ps_ht_put(s, k, b);
         cur = b; key = k;
+    }
+    if (nb_b) {
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int j = 0; j < nnb; j++) coli_ps_rows(parts, nparts, nb_b[2 * j + 1] * B, B, (char *)s->blk[nb_b[2 * j]].rows, 1);
+        free(nb_b);
     }
     if (!ok || !state) {
         if (state) { coli_ps_unwind(s, cur, added); if (state_free) state_free(state); }

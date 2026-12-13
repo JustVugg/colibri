@@ -55,6 +55,8 @@ static const CuTierOps *cut_ops(void) {
 /* the CUDA tier has no Vulkan mapped-weights window: the trunk-first ask never ran, the
  * host pool keeps its own sizing */
 #define coli_vk_window_trunk_first_on() (0)
+#define coli_vk_device_metal() (0)   /* a CUDA device */
+#define coli_vk_device_wait_us() (0.0)
 #define VKT_NO_GIVE_BACK 1   /* vkt_give_back: the dense chain that asks is Vulkan's */
 #define coli_vk_block_elems(...) (cut_ops()->block_elems(__VA_ARGS__))
 #define coli_vk_tensor_row_bytes(...) (cut_ops()->tensor_row_bytes(__VA_ARGS__))
@@ -130,6 +132,7 @@ static const CuTierOps *cut_ops(void) {
 #define vkt_init cut_init
 #define vkt_issue cut_issue
 #define vkt_issue_w cut_issue_w
+#define vkt_takes cut_takes
 #define vkt_join cut_join
 #define vkt_join_sum cut_join_sum
 #define vkt_layers cut_layers

@@ -308,6 +308,15 @@ V4_VK_SPV += shaders/chain_norm.spv shaders/chain_rope.spv shaders/chain_attn.sp
 	shaders/chain_kda.spv shaders/chain_mhc.spv shaders/chain_dsv4.spv
 endif
 
+# METAL=1 without VK=1 (macOS): the dense chain on Metal, the parent Makefile's objects (vk_metal.o and the tier's,
+# qwen36_metal.o: CHAIN_METAL_OBJ), passed by its deepseek-v4 target as V4_METAL_OBJS; COLI_VULKAN=1 turns it on.
+V4_METAL_OBJS ?=
+ifneq ($(strip $(V4_METAL_OBJS)),)
+CFLAGS += -DCOLI_VULKAN
+LDFLAGS += -framework Metal -framework Foundation -framework Accelerate -lc++
+V4_VK_OBJ += $(V4_METAL_OBJS)
+endif
+
 include Makefile.deepseek-v4.units
 
 TARGET_OBJS = $(addsuffix .o,$(V4_TARGET_UNITS))

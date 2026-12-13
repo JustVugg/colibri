@@ -59,7 +59,7 @@ typedef struct {
 typedef struct {
     int n_files;
     int *fds;
-    int *dfds;                /* each part opened again with O_DIRECT where there is one (gguf_read_direct), -1 none */
+    int *dfds;                /* each part opened again with O_DIRECT (macOS: F_NOCACHE) where there is one (gguf_read_direct), -1 none */
 #ifdef _WIN32
     HANDLE *wh;               /* each part opened again overlapped: reads that do not queue (gguf_read) */
 #endif
@@ -376,6 +376,9 @@ static int gguf_open(gguf_ctx *g, const char *path) {
         if (g->fds[p] < 0) { snprintf(g->err, sizeof g->err, "%s: %s", pp, strerror(errno)); gguf_close(g); return -1; }
 #if defined(O_DIRECT) && !defined(_WIN32)
         if (g->dfds) g->dfds[p] = open(pp, O_RDONLY | O_DIRECT);   /* refused (tmpfs, some FUSE): -1, buffered reads */
+#elif defined(__APPLE__)
+        /* macOS has no O_DIRECT: F_NOCACHE on a descriptor of its own reads past the unified buffer cache the same way */
+        if (g->dfds && (g->dfds[p] = open(pp, O_RDONLY)) >= 0 && fcntl(g->dfds[p], F_NOCACHE, 1) != 0) { close(g->dfds[p]); g->dfds[p] = -1; }
 #endif
 #ifdef _WIN32
         /* A handle from open() is synchronous, and Windows runs one I/O at a time on a synchronous
@@ -438,7 +441,7 @@ static int gguf_read(const gguf_ctx *g, const gguf_tensor *t, void *dst, int64_t
  * No twin, an aligned buffer refused or a short read: gguf_read. Safe in parallel. */
 #define GGUF_DIRECT_ALIGN 4096
 static int gguf_read_direct(const gguf_ctx *g, const gguf_tensor *t, void *dst, int64_t off, int64_t n) {
-#if defined(O_DIRECT) && !defined(_WIN32)
+#if (defined(O_DIRECT) || defined(__APPLE__)) && !defined(_WIN32)
     if (off < 0 || n < 0 || off > t->nbytes || n > t->nbytes - off) return -1;
     const int fd = g->dfds && t->file < g->n_files ? g->dfds[t->file] : -1;
     if (fd < 0 || n == 0) return gguf_read(g, t, dst, off, n);

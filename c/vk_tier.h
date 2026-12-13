@@ -279,6 +279,12 @@ int  vkt_issue(int layer, const float *x, int S, int K, const int *idx, uint8_t 
 /* vkt_issue with the route weights w[S*K] (beside idx), for VKT_ACT_SWIGLU_V4, which
  * applies them on the device; the other activations ignore them. */
 int  vkt_issue_w(int layer, const float *x, int S, int K, const int *idx, const float *w, uint8_t *taken);
+/* 1 when the tier takes a step of S rows: every step, except a decode-sized one (8 rows or fewer: a decode, a verify)
+ * with COLI_VK_TIER_DECODE=0, the default on Metal. Such a step the engine then runs on the CPU as without the tier (its
+ * grouped decode, its RAM cache whole: vkt_ram_first gives nothing up), and the tier serves the prompt's steps, their
+ * cold experts streamed: on a 16 GB Mac VM the tier's batches and its RAM made Qwen4's decode slower at every budget
+ * (5.2 to 8.2 tok/s against 10.1), its prompts 14.5 s against 25.7. */
+int  vkt_takes(int S);
 /* 1 when vkt_note would take this expert now (not on the device or on its way, the
  * promotion rate not spent, room or a colder resident to displace): for an engine
  * whose RAM form must be converted before vkt_note can read it, so it converts only
@@ -424,6 +430,7 @@ static inline int vkt_dev_changes(unsigned s,int *c,int m){(void)s;(void)c;(void
 static inline int  vkt_wanted(void){return 0;}
 static inline int  vkt_init(const VktConfig *c, uint32_t *const *h){(void)c;(void)h;return 0;}
 static inline int  vkt_ready(void){return 0;}
+static inline int  vkt_takes(int S){(void)S;return 0;}
 static inline void vkt_shutdown(void){}
 static inline int  vkt_plan(int *l,int *e,int m){(void)l;(void)e;(void)m;return 0;}
 static inline void vkt_warm_report(const char *e,int n,double s){(void)e;(void)n;(void)s;}

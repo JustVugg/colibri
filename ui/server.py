@@ -373,7 +373,17 @@ def _alive(pid):
         pass
     except OSError:
         return False
-    return os.path.exists("/proc/%d" % pid)
+    if os.path.isdir("/proc/self"):
+        return os.path.exists("/proc/%d" % pid)
+    try:   # macOS: no /proc; a child that ended was reaped just above
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def _parent_watch(pid):

@@ -1075,6 +1075,30 @@ static int run_train_lora(int S,int I,int O,int rank,const char*name){
   return ok?0:1;
 }
 
+/* Whether the device finishes a small fill within `seconds` (GitHub's paravirtual device never does). */
+static int device_completes(id<MTLDevice> dev, double seconds) {
+  __block int done = 0;
+  @autoreleasepool {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLBuffer> buf = q ? [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared] : nil;
+    if (!buf) return 0;
+    memset(buf.contents, 0, 4096);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit fillBuffer:buf range:NSMakeRange(0, 4096) value:0xA5];
+    [blit endEncoding];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { (void)b; dispatch_semaphore_signal(sem); }];
+    [cb commit];
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * 1e9))) == 0 &&
+        cb.status == MTLCommandBufferStatusCompleted) {
+      const uint8_t *p = (const uint8_t *)buf.contents;
+      done = p[0] == 0xA5 && p[4095] == 0xA5;
+    }
+  }
+  return done;
+}
+
 int main(void) {
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
   if (!dev) { printf("Metal device unavailable (skipping)\n"); return 0; }
@@ -1091,13 +1115,15 @@ int main(void) {
     coli_metal_shutdown();
     return 1;
   }
-  /* GitHub Actions Apple Silicon runners expose Metal through the Apple
-   * Paravirtual device, where Metal submissions never complete (hangs -- the
+  /* GitHub Actions Apple Silicon runners expose Metal through an Apple
+   * Paravirtual device where Metal submissions never complete (hangs -- the
    * #947 CI observation). The shader compile above (coli_metal_init) still
    * runs, keeping this suite's compile coverage -- the class of bug #940
-   * shipped -- while GPU execution is honestly skipped here. (#947 review) */
-  if ([[dev name] containsString:@"Apple Paravirtual device"]) {
-    printf("SKIPPED: paravirtual device (%s) -- compile-only\n",
+   * shipped -- while GPU execution is honestly skipped there. A leased Mac's
+   * paravirtual device (instabox) finishes them and runs the suite: a small
+   * fill, waited for 5 s at most, tells the two apart. (#947 review) */
+  if (!device_completes(dev, 5.0)) {
+    printf("SKIPPED: %s does not finish work -- compile-only\n",
            [[dev name] UTF8String]);
     coli_metal_shutdown();
     return 0;
