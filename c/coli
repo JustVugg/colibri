@@ -598,6 +598,12 @@ def cuda_device_order(env):
     return env
 
 
+def v4_gguf_checkpoint(model):
+    """A model directory tools/gguf_import.py made (its gguf.json names the GGUF), not a
+    safetensors checkpoint."""
+    return bool(model) and os.path.isfile(os.path.join(os.path.expanduser(str(model)), "gguf.json"))
+
+
 def env_for_engine(a, arch, plan=None):
     if arch == "glm":
         return env_for(a)
@@ -673,9 +679,13 @@ def env_for_engine(a, arch, plan=None):
     # tok/s; decode the first answer 5.90-6.08 -> 5.12-5.14, the fourth 6.38-6.69 -> 7.07-7.08 (the
     # promotions place the hot experts as a conversation goes; on average over the four 6.26-6.59 against
     # 6.27-6.29). On Vulkan the same lost (prompt 15.4-19.3 -> 13.8-16.1, decode 6.14-6.31 -> 5.27-5.79), so
-    # the cache keeps its size there.
+    # the cache keeps its size there. A safetensors checkpoint keeps it too: its routed experts go
+    # through the RAM cache to the prompt's expert bank and the decode mirrors, with no host pool to
+    # leave the RAM to, so the cap only shrank the cache (an RTX 5080 with 94 GB, --ram 80, five
+    # 3.3k-token turns: 133 slots a layer -> 22, hit 77% -> 37%, a warm turn 18.4 -> 23.3 s).
     if arch == "deepseek_v4" and env.get("COLI_CUDA") == "1":
-        env.setdefault("COLI_V4_EXPERT_SLOTS", "22")
+        if v4_gguf_checkpoint(getattr(a, "model", None)):
+            env.setdefault("COLI_V4_EXPERT_SLOTS", "22")
         env.setdefault("COLI_VK_TIER_PROMOTE_PARTIAL", "4")
         env.setdefault("COLI_VK_HYBRID_SPLIT", "512")
     if arch in ("deepseek_v41", "glm53") and env.get("COLI_CUDA") == "1":
