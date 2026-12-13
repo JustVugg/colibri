@@ -785,6 +785,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"GLM53_PREFILL_CHUNK",              CE_INT   , CE_GLM53                                        , 0             , NULL},
     {"GLM53_MTP", CE_STR, CE_GLM53, 0, NULL},
     {"GLM53_MTP_CUDA", CE_BOOL, CE_GLM53, 0, NULL},
+    {"GLM53_MTP_P2", CE_STR, CE_GLM53, 0, NULL},
     {"GLM53_MTP_PRENORM", CE_BOOL, CE_GLM53, 0, NULL},
     {"GLM53_MTP_PROF", CE_BOOL, CE_GLM53, 0, NULL},
     {"GLM53_MTP_SWAP", CE_BOOL, CE_GLM53, 0, NULL},

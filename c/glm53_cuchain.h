@@ -78,15 +78,15 @@ typedef struct {
     uint32_t *dm_ent; CcExpert *dm_tabh;
     CcBuf *dm_tab, *dm_ids, *dm_w, *dm_hid, *dm_y;
     unsigned long long dm_steps, dm_layers;
-    /* an MTP verify's two rows (glm53.c's g53_mtp_*): each KDA layer's state and window after the first row kept in kst
-     * and kwin (keep), for g53u_rollback when the draft is rejected; keep_done: the last forward was such a verify, run
-     * here to its end */
+    /* an MTP verify's rows (glm53.c's g53_mtp_*, 2 or 3): each KDA layer's state and window after every row but the last
+     * kept in kst[r] and kwin[r] (keep: the verify's rows), for g53u_rollback to the row a rejected draft leaves;
+     * keep_done: the last forward was such a verify, run here to its end */
     int keep, keep_done;
-    CcBuf **kst, **kwin;
+    CcBuf **kst[2], **kwin[2];
     /* the MTP head on the card (g53u_mtp_*): layer n_layers of the per-layer arrays (its MLA mirror, parameters,
      * router, k_b / v_b, its experts' table entries), its norms in the arena; mtp 1 on, -1 off; mtp_rows the rows of
      * its mirror the current draft window holds (from the window's first row; a regrown mirror has none) */
-    int mtp, mtp_rows;
+    int mtp, mtp_rows, mtp_last;   /* mtp_last: the rows of the last draft's frame (its block's output rows in mx) */
     size_t o_men, o_mhn, o_mno;
     CcBuf *me, *mh, *mcat, *mx, *mlog;
     ColiCudaTensor **mtt;
@@ -786,21 +786,26 @@ static int g53u_kda(G53U *ch, const GModel *m, const GLayer *l, int i, int n) {
              cc_matmul(g53u_tensor(&l->kb), ch->nrm, 0, ch->kb, 0, n) &&
              cc_matmul(g53u_tensor(&l->kga), ch->nrm, 0, ch->klow, 0, n) &&
              cc_matmul(g53u_tensor(&l->kgb), ch->klow, 0, ch->kg, 0, n);
-    if (ch->keep && n == 2) {   /* an MTP verify: a row at a time (the same bits), the state and window after the first kept */
+    if (ch->keep && n == ch->keep && n >= 2 && n <= 3) {   /* an MTP verify: a row at a time (the same bits), the state and
+                                                          * window after each row but the last kept */
         const size_t ns = (size_t)HK * KD * KD, nw = (size_t)3 * P * c->conv_k;
-        if (!ch->kst && (!(ch->kst = (CcBuf **)calloc((size_t)c->n_layers, sizeof(CcBuf *))) ||
-                         !(ch->kwin = (CcBuf **)calloc((size_t)c->n_layers, sizeof(CcBuf *))))) return 0;
-        if (!ch->kst[i] && !(ch->kst[i] = cc_buf(ns * sizeof(float), CC_DEV))) return 0;
-        if (!ch->kwin[i] && !(ch->kwin[i] = cc_buf(nw * sizeof(float), CC_DEV))) return 0;
-        CcKdaConv c0 = cp, c1 = cp; c0.S = c1.S = 1; c1.in_off = P; c1.out_off = 3 * P;
-        CcKdaRec r0 = rp, r1 = rp; r0.S = r1.S = 1;
-        r1.m_off = 3 * P; r1.f_off = P; r1.b_off = HK; r1.g_off = P; r1.y_off = P;
-        return ok && cc_kda_conv(ch->qkv3, ch->prm, ch->win[i], ch->cm, &c0) && cc_copy(ch->kwin[i], 0, ch->win[i], 0, nw) &&
-               cc_kda_conv(ch->qkv3, ch->prm, ch->win[i], ch->cm, &c1) &&
-               cc_kda_rec(KD, ch->cm, ch->kf, ch->kb, ch->kg, ch->prm, ch->st[i], ch->ky, &r0, 0) &&
-               cc_copy(ch->kst[i], 0, ch->st[i], 0, ns) &&
-               cc_kda_rec(KD, ch->cm, ch->kf, ch->kb, ch->kg, ch->prm, ch->st[i], ch->ky, &r1, 0) &&
-               cc_matmul(g53u_tensor(&l->ko), ch->ky, 0, ch->br, 0, n);
+        for (int r = 0; r + 1 < n; r++) {
+            if (!ch->kst[r] && (!(ch->kst[r] = (CcBuf **)calloc((size_t)c->n_layers, sizeof(CcBuf *))) ||
+                                !(ch->kwin[r] = (CcBuf **)calloc((size_t)c->n_layers, sizeof(CcBuf *))))) return 0;
+            if (!ch->kst[r][i] && !(ch->kst[r][i] = cc_buf(ns * sizeof(float), CC_DEV))) return 0;
+            if (!ch->kwin[r][i] && !(ch->kwin[r][i] = cc_buf(nw * sizeof(float), CC_DEV))) return 0;
+        }
+        for (int r = 0; r < n && ok; r++) {
+            CcKdaConv cr = cp; cr.S = 1; cr.in_off = r * P; cr.out_off = r * 3 * P;
+            ok = cc_kda_conv(ch->qkv3, ch->prm, ch->win[i], ch->cm, &cr) && (r + 1 == n || cc_copy(ch->kwin[r][i], 0, ch->win[i], 0, nw));
+        }
+        for (int r = 0; r < n && ok; r++) {
+            CcKdaRec rr = rp; rr.S = 1;
+            rr.m_off = r * 3 * P; rr.f_off = r * P; rr.b_off = r * HK; rr.g_off = r * P; rr.y_off = r * P;
+            ok = cc_kda_rec(KD, ch->cm, ch->kf, ch->kb, ch->kg, ch->prm, ch->st[i], ch->ky, &rr, 0) &&
+                 (r + 1 == n || cc_copy(ch->kst[r][i], 0, ch->st[i], 0, ns));
+        }
+        return ok && cc_matmul(g53u_tensor(&l->ko), ch->ky, 0, ch->br, 0, n);
     }
     return ok && cc_kda_conv(ch->qkv3, ch->prm, ch->win[i], ch->cm, &cp) &&
            cc_kda_rec(KD, ch->cm, ch->kf, ch->kb, ch->kg, ch->prm, ch->st[i], ch->ky, &rp, 0) &&
@@ -1046,13 +1051,15 @@ static int g53u_mtp_setup(G53U *ch, GModel *m) {
             E, bytes / 1073741824.0);
     return 1;
 }
-/* the pairs (h, tok) at the draft window's rows pb.. through the head; its draft (the last row's argmax); -1 the CPU's
- * head from now on, -2 rows the window lacks (a regrown mirror): the caller starts the window again */
-static int g53u_mtp_draft(GModel *m, const GSession *s, const float *h, const int *tok, int rows, int pb) {
+/* the pairs (h, tok) at the draft window's rows pb.. through the head; its draft (the last row's argmax), its probability
+ * under the head in *prob; -1 the CPU's head from now on, -2 rows the window lacks (a regrown mirror): the caller starts
+ * the window again. h NULL: one row after the last draft, its hidden that draft's block output (the head run again on
+ * its own draft, a second draft) */
+static int g53u_mtp_draft(GModel *m, const GSession *s, const float *h, const int *tok, int rows, int pb, float *prob) {
     G53U *ch = g_g53u;
     if (!ch || !ch->ok || ch->failed || ch->owner != s || ch->where != G53U_DEV || rows < 1 || rows > 4 || !g53u_mtp_setup(ch, m))
         return -1;
-    if (pb > ch->mtp_rows) return -2;
+    if (pb > ch->mtp_rows || (!h && (rows != 1 || ch->mtp_last < 1))) return -2;
     const Cfg *c = &m->c; const int L = c->n_layers, D = c->hidden, pool = c->index_kpool, V = c->vocab;
     if (pb + rows > ch->cap) return -2;
     if (ch->pool_valid[L] > pb / pool) ch->pool_valid[L] = pb / pool;   /* the rows from pb change */
@@ -1066,7 +1073,7 @@ static int g53u_mtp_draft(GModel *m, const GSession *s, const float *h, const in
     CcEw add = {CC_EW_ADD, rows * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
     int ok = cc_begin();
     for (int r = 0; r < rows && ok; r++) ok = cc_write(ch->me, (size_t)r * D, m->embed + (size_t)tok[r] * D, (size_t)D * sizeof(float));
-    ok = ok && cc_write(ch->mh, 0, h, (size_t)rows * D * sizeof(float)) &&
+    ok = ok && (h ? cc_write(ch->mh, 0, h, (size_t)rows * D * sizeof(float)) : cc_copy(ch->mh, 0, ch->mx, (size_t)(ch->mtp_last - 1) * D, (size_t)D)) &&
          cc_norm(ch->me, ch->prm, ch->mcat, &ne) && cc_norm(ch->mh, ch->prm, ch->mcat, &nh) &&
          cc_matmul(g53u_tensor(&m->mtp.eh), ch->mcat, 0, ch->mx, 0, rows) &&
          cc_norm(ch->mx, ch->prm, ch->nrm, &ni) && g53u_mla(ch, m, l, L, rows, pb) &&
@@ -1081,10 +1088,15 @@ static int g53u_mtp_draft(GModel *m, const GSession *s, const float *h, const in
         ch->mtp = -1;
         return -1;
     }
-    ch->mtp_rows = pb + rows;
+    ch->mtp_rows = pb + rows; ch->mtp_last = rows;
     const float *lo = (const float *)cc_ptr(ch->mlog);
     int best = 0;
     for (int i = 1; i < V; i++) if (lo[i] > lo[best]) best = i;
+    if (prob) {   /* the draft's probability under the head: scores 20 below the best add under 2e-9 */
+        double z = 0;
+        for (int i = 0; i < V; i++) { const float d = lo[i] - lo[best]; if (d > -20.f) z += exp((double)d); }
+        *prob = z > 0 ? (float)(1.0 / z) : 0.f;
+    }
     ch->mtp_ms += (now_s() - t0) * 1e3; ch->mtp_drafts++;
     return best;
 }
@@ -1377,9 +1389,9 @@ static int g53u_forward(GModel *m, GSession *s, float *streams, int n, int start
         }
     }
     int lost = 0;
-    ch->keep = s->keep == start + 1 && n == 2; ch->keep_done = 0;   /* an MTP verify's rows (g53_mtp_verify) */
+    ch->keep = s->keep == start + 1 && (n == 2 || n == 3) ? n : 0; ch->keep_done = 0;   /* an MTP verify's rows (g53_mtp_verify) */
     const int done = g53u_forward_seg(m, s, ch, streams, n, start, &lost);
-    ch->keep_done = ch->keep && done == L; ch->keep = 0;
+    ch->keep_done = done == L ? ch->keep : 0; ch->keep = 0;   /* the verify's rows, 0 none */
     if (done < 0) { g53u_cpu_one(m, ch, start); return -1; }   /* the chunk is the caller's to throw away */
     if (!done) {
         if (lost) { g53u_recover(m, s, start, dev); return 0; }
@@ -1389,17 +1401,18 @@ static int g53u_forward(GModel *m, GSession *s, float *streams, int n, int start
     }
     return done;
 }
-/* a rejected MTP draft: the KDA state and windows as the verify's first row left them (the latent rows are by position,
- * the next forward writes the draft's again); 0 = not this chain's verify (the CPU's copies, run_layers) */
-static int g53u_rollback(const GModel *m, const GSession *s) {
+/* a rejected MTP draft: the KDA state and windows as the verify's row r left them (the latent rows are by position, the
+ * next forward writes the drafts' again); 0 = not this chain's verify (the CPU's copies, run_layers) */
+static int g53u_rollback(const GModel *m, const GSession *s, int r) {
     G53U *ch = g_g53u;
-    if (!ch || !ch->ok || ch->failed || ch->owner != s || ch->where != G53U_DEV || !ch->keep_done) return 0;
+    if (!ch || !ch->ok || ch->failed || ch->owner != s || ch->where != G53U_DEV || !ch->keep_done || r < 0 || r + 1 >= ch->keep_done)
+        return 0;
     ch->keep_done = 0;
     const Cfg *c = &m->c;
     const size_t ns = (size_t)c->kda_heads * c->kda_hd * c->kda_hd, nw = (size_t)3 * c->kda_proj * c->conv_k;
     int ok = cc_begin();
     for (int i = 0; i < c->n_layers && ok; i++)
-        if (!c->is_full[i]) ok = cc_copy(ch->st[i], 0, ch->kst[i], 0, ns) && cc_copy(ch->win[i], 0, ch->kwin[i], 0, nw);
+        if (!c->is_full[i]) ok = cc_copy(ch->st[i], 0, ch->kst[r][i], 0, ns) && cc_copy(ch->win[i], 0, ch->kwin[r][i], 0, nw);
     ok = ok && cc_submit(1);
     /* a device lost here: the next forward finds it so and rebuilds the state from the recorded rows up to its start,
      * the draft's row past it */

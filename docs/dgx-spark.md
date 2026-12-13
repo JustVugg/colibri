@@ -121,7 +121,7 @@ the model's MTP head, a DFlash2 drafter, or the n-gram lookup (no draft model).
 | Ternary-Bonsai-2-4B Q2_0 | lookup | 113-115 | 134 | 4,245 |
 | Ternary-Bonsai-2-9B Q2_0 | lookup | 67-68 | 80-81 | 2,983 |
 | Ternary-Bonsai-2.5-27B Q2_0 | MTP | 35-36 | 58-61 | 965 |
-| GLM-5.3-Flash UD-IQ2_XXS | MTP | 19.3 | 24.3 | 355 |
+| GLM-5.3-Flash UD-IQ2_XXS | MTP | 19.1-19.3 | 27.3 | 355 |
 | GLM-5.3-Flash UD-IQ2_XXS | none | 16.5 | 16.5 | 356 |
 | DeepSeek V4 Flash UD-Q2_K_XL (all on the card, the GGUF chain) | none | 17.2-18.1 | 17.6-18.0 | 393 |
 | MiMo-V2.6-Flash-MOPD IQ2_XXS (103 GB of experts, 87% on the card) | none | 10.2 | 12.7 | 142 |
@@ -140,7 +140,9 @@ the clamped SwiGLU in the kernels), 15.5 -> 16.5 tok/s. Its MTP head (the GGUF's
 a step in about 4.6 ms; the main model verifies it with the token it picked, two rows for
 about 1.25 times the cost of one, and a rejected draft puts the KDA state back as the
 first row left it. 58% of the drafts are taken on prose, 92% on code, and the text is the
-model's own.
+model's own. Where the head gives its draft a probability of 0.95 or more it drafts a second
+from its own draft and output (`GLM53_MTP_P2`), the verify three rows: code 24.3 -> 27.3
+tok/s, prose as with one draft.
 
 A GGUF of DeepSeek V4 Flash runs on the engine's CUDA chain, attention included; where
 its experts would all fit but for the RAM cache's floor of 32 slots a layer, the plan
