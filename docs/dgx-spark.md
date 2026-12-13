@@ -128,6 +128,7 @@ the model's MTP head, a DFlash2 drafter, or the n-gram lookup (no draft model).
 | MiMo-V2.6-Flash FP8 (official, streamed; int8 dense) | none | 6.8 | 4.7 | 19 |
 | DeepSeek V4 Flash REAP 150B (fp4 experts as MXFP4, all on the card, the CUDA chain) | none | 10.2-10.3 | 10.3 | 408 |
 | DeepSeek V4 Flash (167 GB, streamed) | none | 3.2-3.6 | 2.5-3.3 | |
+| DeepSeek V4.1 Flash UD-IQ1_S (233 GB, 99% of the routed experts on the card) | none | 11.8 | 13.5 | 313 |
 | GLM-5.3 int4-g64 (744B, 419 GB, streamed) | none | 0.4-0.6 | 0.4-0.5 | |
 
 DFlash2 drafters (`COLI_DFLASH=<dir>`): RadixArk/Qwen4-35B-A3B-Dflash2,
@@ -176,6 +177,12 @@ its routed experts in the frame. It ran its attention on the CPU before: 4.7 -> 
 tok/s, the 10.7K-token prompt 485 -> 26 s, the greedy text the CPU's. The full V4 Flash
 (167 GB) streams the experts that do not fit and stays on the FP4 tier: the chain beside it
 gained nothing there (`COLI_CUDA_V4_CHAIN=1` turns it on).
+
+DeepSeek V4.1 Flash UD-IQ1_S (233 GB) holds 11,667 of its 15,360 experts on the card (82 GB)
+and 99% of the routed ones a token land there. Its decode is the card's: 64.5 ms of device
+time a token, the attention's Q6_K and Q5_K matrices read at about 200 GB/s. The memory left
+went down to 6 GB during the 10.7K-token prompt. Its DSpark head (`--mtp` at import) was
+slower on UD-IQ1_S where it was measured, and is not linked by default.
 
 GLM-5.3 (744B, the catalog's int4-g64 container, 419 GB) runs on a 121 GB Spark from its NVMe:
 about 8 GB of experts a token come from the disk (57-86% of the routed experts are in memory),
