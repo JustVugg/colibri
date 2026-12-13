@@ -40,11 +40,24 @@ The release archives carry it next to `coli`.
 ## What it shows
 
 - **The conversations**, on the left: each with its model and how much of the
-  context it holds. They live in the TUI's memory: closing it forgets them.
+  context it holds. They live in the TUI's memory: closing it forgets them. The
+  list scrolls on its own (the wheel over it); an arrow at its top or bottom says
+  how many more there are. A right click on one opens its menu: **Close
+  conversation** closes it, the one you are in stays where it was. Below 90
+  columns, or with the list hidden (`ctrl+b`), `tab` opens the conversations in a
+  list to search and pick from (also `ctrl+p`, "Switch conversation").
 - **The answer** as it streams, its markdown drawn (bold, code, lists). The
   reasoning is folded behind its time; `ctrl+r` opens it. Under the answer, its
   tokens, tok/s and seconds. Each answer has a **copy** button on its first line,
-  and each code block one on its header, which also names the language.
+  and each code block one on its header, which also names the language. A click
+  on the reasoning's time opens or folds it. An answer that failed (the server
+  went away, or refused the request) has a **retry** button: the answer goes and
+  the message before it, with its files, goes to the model again ("Retry the last
+  message" in `ctrl+p`, `/retry`).
+- **The server's state** in the status line: `● live` while it answers, `○ offline`
+  when `/health` fails (a symbol and a word, not a colour alone). When it comes
+  back the TUI asks `/v1/models` again, so a server restarted with another model
+  (a chat model, an image model) is the one it talks to.
 - **A picture**, when the server runs an image model (Qwen-Image): the message
   is the prompt, sent to `/v1/images/generations`, and the answer is the
   picture drawn in half blocks (two pixels a cell, in any 24-bit colour
@@ -92,11 +105,13 @@ choose by hand.
 | key | does |
 |---|---|
 | enter | sends the message |
-| ctrl+j | a new line in the message |
-| ctrl+p (F1) | the commands: a new conversation, the model, the monitor, the map, the language |
+| ctrl+j, shift+enter, alt+enter | a new line in the message (ctrl+enter too where the terminal tells them apart) |
+| / at the start of the message | the commands by name, in a list above the input: up and down choose, tab completes, enter runs, esc hides the list |
+| ctrl+p (F1) | the commands: a new conversation, the model, the monitor, the map, the language; a click runs one, the wheel scrolls |
 | ctrl+n | a new conversation |
-| tab, then the arrows | picks a conversation |
+| tab, then the arrows | picks a conversation (page up and down, home and end through the list); without the sidebar, the list of conversations |
 | tab, then delete | deletes it (enter confirms, esc keeps it) |
+| a right click on a conversation | its menu: Close conversation |
 | F2 or ctrl+o | the monitor; tab switches Overview and Profiling |
 | ctrl+e | the expert map |
 | ctrl+r | shows or hides the reasoning |
@@ -106,9 +121,22 @@ choose by hand.
 | ctrl+y | copies the last answer, whole (a picture's: its file's path) |
 | ctrl+k | copies the last answer's last code block |
 | a click on copy | copies that answer, or that code block |
+| a click in the message | puts the cursor there |
+| ctrl+left, ctrl+right (alt+b, alt+f) | the cursor a word back or ahead; alt+backspace deletes the word before it |
+| up, down | through a message of several lines, then they scroll the chat |
 | a drag over the text | selects it; the release copies it |
 | page up, page down, the wheel | scroll |
 | ctrl+q | quits |
+
+The commands by name: `/new`, `/chats`, `/delete`, `/retry`, `/model`, `/monitor`,
+`/experts`, `/reasoning`, `/copy`, `/code`, `/sidebar`, `/moves`, `/bird`, `/lang`,
+`/quit`. A message of one word starting with `/` that names none says so and is
+not sent; a path (`/tmp/report.pdf`, `/v1/chat/completions`) is a message, or an
+attached file, as before.
+
+F1 to F12 come as xterm, tmux, rxvt, PuTTY and the Linux console send them; enter
+with a modifier as CSI u (kitty, WezTerm, Ghostty, foot, iTerm2) and xterm's
+modifyOtherKeys send it.
 
 ## Files and copying
 
@@ -134,7 +162,8 @@ selection.
 
 Windows Terminal, the Windows 10 and 11 console, and any POSIX terminal with
 24-bit colour. The window needs 60 x 16 cells at least; the conversations show
-from 90 columns. The mouse picks a conversation and plays with the bird.
+from 90 columns. The mouse picks a conversation, opens its menu, runs the
+palette's rows and the monitor's tabs, places the cursor, and plays with the bird.
 
 ## Not yet
 
